@@ -322,6 +322,21 @@ test("PLATFORM_SYSTEM_PROMPT 与 platformToolGuide 共用 PLATFORM_CONTROL_CALLI
   assert.doesNotMatch(PLATFORM_CONTROL_CALLING_RULES, /\[1m\]|dual-hash|tools_manifest|frozen_model|上下文标注/);
 });
 
+test("报告提案通过运行时延后结算时保留原版本和引用", () => {
+  const reportCitations = {
+    report_version: 3,
+    assets: [{ section: "technical_context" as const, version_id: intentNodeId, content_sha256: "b".repeat(64) }],
+  };
+  const events = buildDeferredSemanticTerminalEvents({
+    state: { hub: null, human: null,
+      done: { eventId: "00000000-0000-4000-8000-000000000023", summary: "本版摘要", reportCitations } },
+    isHub: false, isVerify: false, hubDecision: null, maxIntentsPerDecision: 10, factCount: 0, findingCount: 0,
+  });
+  assert.equal(events.length, 1);
+  assert.equal(events[0]?.type, "done");
+  assert.deepEqual((events[0]?.payload as { report_citations?: unknown }).report_citations, reportCitations);
+});
+
 test("deferred Hub terminal events preserve decision-before-done ordering", () => {
   const intent = {
     from: [intentNodeId],

@@ -85,6 +85,7 @@ import {
 } from "../artifacts/index.js";
 import { runFindingResearchBestEffort } from "../finding-research/index.js";
 import { config } from "../../config.js";
+import { resolveReportCitations, type ReportAssetCitation } from "../../report-citations.js";
 import { validateCompletionRecoveryDecision, applyCompletionRecoveryDecision } from "../job-attempt/recovery.js";
 import { selectModelsForRequirements } from "../provider-adapter/index.js";
 import { findCompletionProhibition } from "../../prompt-completion-conflict.js";
@@ -173,6 +174,7 @@ export function resolveHubFindingIntent(
 }
 
 export type EventFinalizeResult = {
+  reportCitations?: ReportAssetCitation[];
   summary?: string;
   error?: string;
   verdict?: string;
@@ -1870,16 +1872,9 @@ export function createEventIngestionSideEffectApplication(
     }
 
     if (type === "done") {
-      await ports.finalizeJob(
-        tx,
-        jobId,
-        "succeeded",
-        validatedPayload as {
-          summary?: string;
-          verdict?: string;
-          missing_evidence?: string[];
-        },
-      );
+      const { report_citations, ...done } = validatedPayload as DonePayload;
+      const reportCitations = report_citations ? await resolveReportCitations(tx, jobId, report_citations) : undefined;
+      await ports.finalizeJob(tx, jobId, "succeeded", { ...done, ...(reportCitations ? { reportCitations } : {}) });
       return;
     }
 

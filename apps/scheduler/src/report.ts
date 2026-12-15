@@ -8,6 +8,7 @@ import path from "node:path";
 import type { TransactionSql } from "postgres";
 import { parseDeclaredQuantities, type QuantityAnchor } from "@deepsonar/shared-types";
 import { config } from "./config.js";
+import { deliveredCitations, freezeReportSources, reportCitationSection, storeReportCitations, type ReportAssetCitation } from "./report-citations.js";
 import { readFrozenReportInput } from "./report-input.js";
 import { CLOSEOUT_EVALUATION_PREFIX } from "./domains/project-knowledge/closeout-evaluation-key.js";
 import { isRetryableDatabaseConflict } from "./db-conflict-retry.js";
@@ -879,6 +880,7 @@ export type ReportMarkdownFallback = "coverage" | "numeric" | "task_outcome" | n
 export function finalizeTaskReportMarkdown(
   input: ReportInput,
   agentText: string,
+  citations: ReportAssetCitation[] = [],
 ): {
   markdown: string;
   numeric: NumericFidelityResult;
@@ -887,11 +889,12 @@ export function finalizeTaskReportMarkdown(
 } {
   if (goalReportRequired(input.task_outcome)) {
     const declared = declaredQuantitiesFromPayloads(input.confirmed_findings, input.facts ?? []);
-    const markdown = withPlanGapReport({ trusted: [goalReportMarkdown(input.task_outcome!, declared, {
+    const body = withPlanGapReport({ trusted: [goalReportMarkdown(input.task_outcome!, declared, {
       task: input.task, scope_and_coverage: input.scope_and_coverage, technical_statistics: input.statistics,
       findings: input.findings, facts: input.facts, seed_findings: input.seed_findings, evidence: input.evidence,
     }), renderKnowledgeRefsSection(input.knowledge_summary)].filter((part) => part.length > 0).join("\n\n") }, input.plan_gaps);
-    return { markdown, numeric: checkReportNumericFidelity(declared, { markdown }), coverageOk: true, usedDefault: "task_outcome" };
+    const markdown = [body, reportCitationSection(deliveredCitations(citations, "task_outcome"))].filter(Boolean).join("\n\n");
+    return { markdown, numeric: checkReportNumericFidelity(declared, { markdown: body }), coverageOk: true, usedDefault: "task_outcome" };
   }
   const candidate = agentText.trim();
   const coverageOk = taskReportCoverageOk(input, candidate);
@@ -916,7 +919,7 @@ export function finalizeTaskReportMarkdown(
   // 模型正文存活时可信区为空：补一段简短的平台结论与下一步，保证「结论先于依据」。
   if (trusted.length === 0) trusted = platformResultSummary(input);
   // #1256：本轮使用的项目知识以精确版本冻结在可信区，随报告一起下载。
-  trusted = [trusted, renderKnowledgeRefsSection(input.knowledge_summary)].filter((part) => part.length > 0).join("\n\n");
+  trusted = [trusted, renderKnowledgeRefsSection(input.knowledge_summary), reportCitationSection(deliveredCitations(citations, usedDefault))].filter((part) => part.length > 0).join("\n\n");
   const markdown = withPlanGapReport({ trusted, untrusted }, input.plan_gaps);
   return { markdown, numeric, coverageOk, usedDefault };
 }
@@ -924,6 +927,7 @@ export function finalizeTaskReportMarkdown(
 export function finalizeFindingReportMarkdown(
   input: FindingReportInput,
   agentText: string,
+  citations: ReportAssetCitation[] = [],
 ): {
   markdown: string;
   numeric: NumericFidelityResult;
@@ -931,11 +935,12 @@ export function finalizeFindingReportMarkdown(
 } {
   if (goalReportRequired(input.task_outcome)) {
     const declared = declaredQuantitiesFromPayloads([input.finding]);
-    const markdown = goalReportMarkdown(input.task_outcome!, declared, {
+    const body = goalReportMarkdown(input.task_outcome!, declared, {
       project: input.project, task: input.task, finding: input.finding,
       verification_rounds: input.verification_rounds, evidence: input.evidence, limitations: input.limitations,
     });
-    return { markdown, numeric: checkReportNumericFidelity(declared, { markdown }), usedDefault: "task_outcome" };
+    const markdown = [body, reportCitationSection(deliveredCitations(citations, "task_outcome"))].filter(Boolean).join("\n\n");
+    return { markdown, numeric: checkReportNumericFidelity(declared, { markdown: body }), usedDefault: "task_outcome" };
   }
   let markdown = agentText.trim();
   const coverageOk = markdown.includes(input.finding.id) || markdown.includes(input.finding.title);
@@ -953,6 +958,7 @@ export function finalizeFindingReportMarkdown(
     usedDefault = "numeric";
     numeric = checkReportNumericFidelity(declared, { markdown });
   }
+  markdown = [reportCitationSection(deliveredCitations(citations, usedDefault)), markdown].filter(Boolean).join("\n\n");
   markdown = attachVulnologyToFindingMarkdown(markdown, input.finding.formal_verification);
   return { markdown, numeric, usedDefault };
 }
@@ -1072,7 +1078,7 @@ export async function maybeDispatchFindingReport(
     // SAFETY: postgres.js transaction handles have the same tagged-template interface.
     tx as unknown as typeof sql, { projectId, type: "report" }, snapshot);
   const input = await buildFindingReportInput(findingId, version, tx as unknown as typeof sql);
-  const inputJson = JSON.stringify(input);
+  const inputJson = freezeReportSources(input, runtimeSnapshot.shared_assets ?? [], input.input_budget_chars);
   const inputSha = sha256(inputJson);
   // Freeze exact bytes with the Job/Report SQL commit; filesystem projection is post-claim.
   const inputUri = path.posix.join("finding-reports", findingId, `v${version}`, "report-input.json");
@@ -1290,8 +1296,24 @@ export async function maybeDispatchReport(
 
   // 先冻结并摘要本轮确定性输入。成功版本只在输入摘要未变化时幂等返回；
   // Finding、验证结论或范围变化后追加新版本，绝不覆盖历史产物。
+  let resolvedSnapshot: Awaited<ReturnType<typeof resolveAgentSnapshotForJob>>;
+  try {
+    resolvedSnapshot = await resolveAgentSnapshotForJob(tx as unknown as typeof sql, projectId, "report");
+  } catch (e) {
+    if (isRetryableDatabaseConflict(e)) throw e;
+    console.warn(`[report] resolve snapshot failed:`, e);
+    return { dispatched: false, reason: "no_report_role" };
+  }
+  const snapshot = await freezeAgentSnapshotNetworkPolicy(
+    tx as unknown as typeof sql,
+    canvasId,
+    resolvedSnapshot,
+  );
+  const { snapshotWithKnobs: runtimeSnapshot, knobs } = await freezeJobRuntimeConfiguration(
+    // SAFETY: postgres.js transaction handles have the same tagged-template interface.
+    tx as unknown as typeof sql, { projectId, type: "report" }, snapshot);
   const reportInput = await buildReportInput(canvasId, tx as unknown as typeof sql);
-  const inputBytes = JSON.stringify(reportInput, null, 2);
+  const inputBytes = freezeReportSources(reportInput, runtimeSnapshot.shared_assets ?? []);
   const inputSha = sha256(inputBytes);
   const versionPlan = planTaskReportVersion(
     existing
@@ -1310,22 +1332,6 @@ export async function maybeDispatchReport(
       WHERE id = ${existing.id as string}`;
   }
 
-  let resolvedSnapshot: Awaited<ReturnType<typeof resolveAgentSnapshotForJob>>;
-  try {
-    resolvedSnapshot = await resolveAgentSnapshotForJob(tx as unknown as typeof sql, projectId, "report");
-  } catch (e) {
-    if (isRetryableDatabaseConflict(e)) throw e;
-    console.warn(`[report] resolve snapshot failed:`, e);
-    return { dispatched: false, reason: "no_report_role" };
-  }
-  const snapshot = await freezeAgentSnapshotNetworkPolicy(
-    tx as unknown as typeof sql,
-    canvasId,
-    resolvedSnapshot,
-  );
-  const { snapshotWithKnobs: runtimeSnapshot, knobs } = await freezeJobRuntimeConfiguration(
-    // SAFETY: postgres.js transaction handles have the same tagged-template interface.
-    tx as unknown as typeof sql, { projectId, type: "report" }, snapshot);
   // 显式创建可运行 Report Job：持有 ingress 的旧终态 Job 先 retire，再 INSERT（不用 ON CONFLICT DO NOTHING 绑回 failed Job）
   const ingressKey = `report:${canvasId}`;
   const [held] = await tx`
@@ -1447,15 +1453,17 @@ export async function maybeDispatchReport(
   return { dispatched: true };
 }
 
+type ReportResult = { summary?: string | null; markdown?: string | null; error?: string | null; failed?: boolean; reportCitations?: ReportAssetCitation[] };
+
 async function finalizeFindingReportJob(
   tx: Tx,
   job: Record<string, unknown>,
-  opts: { summary?: string | null; markdown?: string | null; error?: string | null; failed?: boolean },
+  opts: ReportResult,
 ): Promise<void> {
   const jobId = String(job.id);
   const [report] = await tx`
     SELECT * FROM finding_reports WHERE report_job_id = ${jobId} FOR UPDATE`;
-  if (!report) return;
+  if (!report || report.status === "succeeded") return;
   if (opts.failed) {
     await tx`
       UPDATE finding_reports SET status = 'failed', error = ${opts.error ?? "report_failed"}, updated_at = now()
@@ -1477,7 +1485,7 @@ async function finalizeFindingReportJob(
 
     const resolved = finalizeFindingReportMarkdown(
       input,
-      opts.markdown?.trim() || opts.summary?.trim() || "",
+      opts.markdown?.trim() || opts.summary?.trim() || "", opts.reportCitations,
     );
     const markdown = resolved.markdown;
     const numeric = resolved.numeric;
@@ -1496,7 +1504,9 @@ async function finalizeFindingReportJob(
     await mkdir(dir, { recursive: true });
     await writeFile(path.join(dir, "report.md"), markdown, "utf8");
     const markdownUri = path.posix.join("finding-reports", input.finding.id, `v${input.report_version}`, "report.md");
+    await storeReportCitations(tx, "finding", String(report.id), deliveredCitations(opts.reportCitations, resolved.usedDefault));
     const summary = {
+      asset_citations_recorded: true,
       task_outcome: outcomeSarifProperties(input.task_outcome),
       finding_id: input.finding.id,
       fingerprint: input.finding.fingerprint,
@@ -1635,7 +1645,7 @@ async function settleFailedTaskReport(
 export async function finalizeReportJob(
   tx: Tx,
   jobId: string,
-  opts: { summary?: string | null; markdown?: string | null; error?: string | null; failed?: boolean } = {},
+  opts: ReportResult = {},
 ): Promise<void> {
   const [job] = await tx`SELECT * FROM jobs WHERE id = ${jobId}`;
   if (!job || job.type !== "report" || !job.canvas_id) return;
@@ -1657,11 +1667,12 @@ export async function finalizeReportJob(
   }
 
   const [report] = await tx`
-    SELECT id, version, input_uri, input_sha256
+    SELECT id, version, status, input_uri, input_sha256
     FROM task_reports
     WHERE canvas_id = ${canvasId} AND report_job_id = ${jobId}
     FOR UPDATE`;
   if (!report) throw new Error(`task report not found for job ${jobId}`);
+  if (report.status === "succeeded") return;
   const inputBytes = readFrozenReportInput(job, {
     input_uri: report.input_uri, input_sha256: report.input_sha256, version: report.version,
   });
@@ -1681,7 +1692,7 @@ export async function finalizeReportJob(
   // Agent summary 作 Markdown；覆盖不全、过短或口径被改写时回退确定性模板。
   const resolved = finalizeTaskReportMarkdown(
     input,
-    opts.markdown?.trim() || opts.summary?.trim() || "",
+    opts.markdown?.trim() || opts.summary?.trim() || "", opts.reportCitations,
   );
   const markdown = resolved.markdown;
   if (resolved.usedDefault === "coverage") {
@@ -1701,7 +1712,8 @@ export async function finalizeReportJob(
     console.warn(`[report] job ${jobId} ${error}`);
     return;
   }
-  const reportJsonStr = JSON.stringify(reportJson, null, 2);
+  const citations = deliveredCitations(opts.reportCitations, resolved.usedDefault);
+  const reportJsonStr = JSON.stringify({ ...reportJson, asset_citations: citations }, null, 2);
 
   const reportJsonPath = path.join(dir, "report.json");
   const mdPath = path.join(dir, "report.md");
@@ -1717,7 +1729,9 @@ export async function finalizeReportJob(
   const mdUri = path.posix.join("reports", safeCanvasId, `v${version}`, "report.md");
   const sarifUri = path.posix.join("reports", safeCanvasId, `v${version}`, "report.sarif.json");
 
+  await storeReportCitations(tx, "task", String(report.id), citations);
   const summaryJson = {
+    asset_citations_recorded: true,
     task_outcome: outcomeSarifProperties(input.task_outcome),
     confirmed_count: input.statistics.confirmed_count,
     needs_human_count: input.statistics.needs_human_count,

@@ -11,7 +11,7 @@ import { normalizeArchivedReaFact } from "./domains/cli-capability/rea-cli-fact.
 import { assertFrozenCliCapabilities } from "./domains/cli-capability/frozen.js";
 import { createHash, randomUUID } from "node:crypto";
 import { MODEL_REQUEST_POLICY_BASE_URL, contextIdentity, normalizeRuntimeErrorDetails, requireAgentCliRuntimeAdapter, runRealAgent, type ContextState, type RealAgentResult } from "@deepsonar/runtime-sandbox";
-import { ControlEventEnvelope, EmitFactDirectPayload, EventEnvelope, type EventEnvelopeInput, FindingPayload, HumanPayload, ProgressPayload, AckHumanMessagePayload, allowedPlatformTools, CAPABILITY_DISCOVERY_TOOLS_LIST, type PlatformToolName, type VerifyVerdict, isSafeWorkspacePayloadFile, WORKSPACE_PAYLOAD_FILE_MAX_BYTES, TASK_KNOWLEDGE_SUGGESTION_OPERATION, rejectNonCurrentAgentCli } from "@deepsonar/shared-types";
+import { ControlEventEnvelope, EmitFactDirectPayload, EventEnvelope, type EventEnvelopeInput, FindingPayload, HumanPayload, ProgressPayload, AckHumanMessagePayload, allowedPlatformTools, CAPABILITY_DISCOVERY_TOOLS_LIST, type PlatformToolName, type VerifyVerdict, type ReportCitations, isSafeWorkspacePayloadFile, WORKSPACE_PAYLOAD_FILE_MAX_BYTES, TASK_KNOWLEDGE_SUGGESTION_OPERATION, rejectNonCurrentAgentCli } from "@deepsonar/shared-types";
 import { config } from "./config.js";
 import {
   compactPromptForContextWindowRetry,
@@ -327,7 +327,7 @@ export function recordFirstSemanticDone<T>(state: { done: T | null }, proposal: 
 export interface DeferredSemanticState {
   /** Set only after a current v2 Plan operation commits through ingestion. */
   executionPlan?: { eventId: string };
-  done: { eventId: string; summary: string; verdict?: VerifyVerdict; missingEvidence?: string[] } | null;
+  done: { eventId: string; summary: string; verdict?: VerifyVerdict; missingEvidence?: string[]; reportCitations?: ReportCitations } | null;
   hub: { eventId: string; payload: unknown } | null;
   human: { eventId: string; payload: HumanPayload } | null;
 }
@@ -395,6 +395,7 @@ export function buildDeferredSemanticTerminalEvents(input: {
     type: "done",
     payload: {
       summary: state.done.summary,
+      ...(state.done.reportCitations ? { report_citations: state.done.reportCitations } : {}),
       ...(input.isVerify && verdict ? { verdict } : {}),
       ...(input.isVerify && state.done.missingEvidence ? { missing_evidence: state.done.missingEvidence } : {}),
     },
@@ -1072,17 +1073,12 @@ ${graph.yaml}`;
       throw new Error(`report job ${jobId} 缺少 report_input_uri`);
     }
     const inputBlock = readFrozenReportInput(job).toString("utf8");
-    if (!inputBlock.trim()) throw new Error(`report job ${jobId} 的 report-input.json 为空`);
-    try {
-      JSON.parse(inputBlock);
-    } catch {
-      throw new Error(`report job ${jobId} 的 report-input.json 不是合法 JSON`);
-    }
+    // readFrozenReportInput 已核对 JSON、归属和摘要。
     const findingScoped = payload.kind === "finding_report";
     if (findingScoped && inputBlock.length > Math.max(4_000, config.graph.maxFindingReportInputChars)) {
       throw new Error(`report job ${jobId} 的单 Finding 输入超过服务端预算`);
     }
-    initialInput = findingScoped
+    initialInput = `本次报告是第 ${payload.report_version} 版。只在实际引用时提交 mark_job_done.report_citations 的 report_version 和 assets。逐项复制 shared_asset_sources 的 version_id 与 content_sha256，并填 section。平台技术资料区用 technical_context，草稿独有的用 summary。本版只交付技术资料区引用。不得照抄全部挂载文件。\n\n` + (findingScoped
       ? `根据调度器冻结的单条 Finding 数据撰写独立 Markdown 报告。不要创建新 Finding，不要改变验证结论，也不要从画布或模型常识补造证据。
 ${REPORT_QUANTITY_VERBATIM_NOTE}
 
@@ -1105,7 +1101,7 @@ ${REPORT_QUANTITY_VERBATIM_NOTE}
 ${inputBlock}
 \`\`\`
 ${graph ? `\n任务画布（YAML）：\n${graph.yaml}\n` : ""}
-在 mark_job_done.summary 的 8192 UTF-8 字节上限内提交 Markdown：可容纳完整报告时，使用「已确认问题」「已排除」「未证实」「待人工确认」与「未自动验证（严重度策略）」二级章节，每个 Finding ID 必须在正确状态章节中精确且唯一出现，标题或状态词不能代替 ID；不能容纳时只提交有界摘要，Scheduler 从冻结 report-input.json 生成保留全部 Finding ID 与数值口径的完整确定性模板。策略排除项不等于误报或待人工，未证实不等于已排除。即使没有 confirmed 也要明确「本次未形成已确认漏洞」。SARIF 仅含 confirmed。`;
+在 mark_job_done.summary 的 8192 UTF-8 字节上限内提交 Markdown：可容纳完整报告时，使用「已确认问题」「已排除」「未证实」「待人工确认」与「未自动验证（严重度策略）」二级章节，每个 Finding ID 必须在正确状态章节中精确且唯一出现，标题或状态词不能代替 ID；不能容纳时只提交有界摘要，Scheduler 从冻结 report-input.json 生成保留全部 Finding ID 与数值口径的完整确定性模板。策略排除项不等于误报或待人工，未证实不等于已排除。即使没有 confirmed 也要明确「本次未形成已确认漏洞」。SARIF 仅含 confirmed。`);
   } else {
     initialInput = `执行 Hub 下发的安全审计任务：
 ${workerPrompt}
@@ -1533,6 +1529,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
         summary: p.summary.trim(),
         ...(verdict ? { verdict } : {}),
         ...(missingEvidence ? { missingEvidence } : {}),
+        ...(p.report_citations ? { reportCitations: p.report_citations } : {}),
       });
       return;
     }

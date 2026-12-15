@@ -1,4 +1,5 @@
 import { freezeGoalReviewAssignment } from "./task-goal-review-source.js";
+import type { ReportAssetCitation } from "./report-citations.js";
 import { TaskGoalReviewRequest } from "@deepsonar/shared-types";
 import { invalidControlPayload } from "./control-input.js";
 import { LEFTOVER_RULE_ALIAS_KEYS } from "./settings-validation.js";
@@ -1383,7 +1384,7 @@ export async function finalizeJob(
   tx: Tx,
   jobId: string,
   status: "succeeded" | "failed",
-  result?: { summary?: string; error?: string; verdict?: string },
+  result?: { summary?: string; error?: string; verdict?: string; reportCitations?: ReportAssetCitation[] },
 ) {
   // Terminal convergence is Canvas-first. Read the immutable canvas target
   // without a lock, acquire Canvas, then take the Job row through the guarded
@@ -1490,7 +1491,7 @@ export async function finalizeJob(
   if (job?.type === "report") {
     if (status === "succeeded") {
       await reportConvergence.finalizeReportJob(tx, jobId, {
-        summary: result?.summary ?? null,
+        summary: result?.summary ?? null, reportCitations: result?.reportCitations,
       });
     } else {
       await reportConvergence.finalizeReportJob(tx, jobId, {

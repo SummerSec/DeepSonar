@@ -258,6 +258,7 @@ function projectMarkJobDoneOperation(
     ? inputSchema.required.filter((item): item is string => typeof item === "string")
     : [];
 
+  if (jobType !== "report") delete properties.report_citations;
   if (isVerifyJobType(jobType)) {
     const missingEvidence = properties.missing_evidence;
     if (missingEvidence && typeof missingEvidence === "object" && !Array.isArray(missingEvidence)) {
@@ -284,7 +285,9 @@ function projectMarkJobDoneOperation(
   inputSchema.additionalProperties = false;
   return {
     ...definition,
-    description: MARK_JOB_DONE_NON_VERIFY_DESCRIPTION,
+    description: jobType === "report"
+      ? `提交 summary。只在报告实际引用共享文件时，附上 report_citations，填写本版 report_version，并从 shared_asset_sources 逐项复制 version_id 与 content_sha256 到 assets。section 取 technical_context（技术资料）或 summary（仅草稿），只保留最终交付区块的引用。${MARK_JOB_DONE_RECEIPT_GUIDANCE}`
+      : MARK_JOB_DONE_NON_VERIFY_DESCRIPTION,
     inputSchema,
   };
 }
