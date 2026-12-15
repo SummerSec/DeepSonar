@@ -59,7 +59,7 @@ function makeSql(current: () => Store, onAdmission = () => {}) {
         assert.deepEqual(values, [jobId, jobId]);
         return [{ id: jobId }];
       }
-      if (query === "SELECT id,budget_execution_job_id FROM jobs WHERE id=? FOR UPDATE") {
+      if (query === "SELECT id,budget_execution_job_id FROM jobs WHERE id=? FOR NO KEY UPDATE") {
         assert.deepEqual(values, [jobId]);
         return [{ id: jobId, budget_execution_job_id: jobId }];
       }

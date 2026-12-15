@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { SandboxRunner } from "@deepsonar/runtime-sandbox";
 import { recordDurableSystemAudit } from "./audit.js";
 import { lockCanvasForConvergence } from "./core.js";
@@ -14,12 +15,35 @@ const ACTIVE_FOR_FAIL = ["claimed", "provisioning", "running"];
 export const PROCESS_DESTROY_TIMEOUT_MS = 25_000;
 
 export type RuntimeDestroyOutcome = "confirmed" | "timeout" | "destroy_failed";
+export type ObservedRuntimeCleanupFinishStatus = "confirmed" | "failed" | "stale";
 
 export interface PreparedObservedRuntimeCleanup {
   owner: Owner;
   outcome: RuntimeDestroyOutcome;
   effectId: string;
   observationAuditId: string;
+  prepareId: string;
+}
+
+function matchesPreparedCleanupFence(
+  effect: { effect_id?: unknown; intent_json?: unknown },
+  latestObservationAuditId: string,
+  prepared: Pick<PreparedObservedRuntimeCleanup, "owner" | "effectId" | "observationAuditId" | "prepareId">,
+): boolean {
+  if (String(effect.effect_id) !== prepared.effectId) return false;
+  if (latestObservationAuditId !== prepared.observationAuditId) return false;
+  const intent = effect.intent_json && typeof effect.intent_json === "object"
+    ? effect.intent_json as Record<string, unknown>
+    : null;
+  const fence = intent?.host_cleanup && typeof intent.host_cleanup === "object"
+    ? intent.host_cleanup as Record<string, unknown>
+    : null;
+  return fence?.schema === "deepsonar.runtime-cleanup/v1"
+    && fence?.state === "pending"
+    && fence?.sandbox_id === prepared.owner.sandboxId
+    && fence?.attempt_id === prepared.owner.attemptId
+    && fence?.observation_audit_id === prepared.observationAuditId
+    && fence?.prepare_id === prepared.prepareId;
 }
 
 async function lockOwnerRecords(tx: typeof sql, owner: Owner, allowedJobStatuses: readonly string[], requireActiveAttempt: boolean) {
@@ -121,6 +145,7 @@ export async function destroyObservedRuntimeBeforeFail(
   owner: Owner,
   timeoutMs = PROCESS_DESTROY_TIMEOUT_MS,
 ): Promise<PreparedObservedRuntimeCleanup | null> {
+  const prepareId = randomUUID();
   const prepared = await db.begin(async raw => {
     const tx = raw as unknown as typeof sql;
     const state = await lockOwner(tx, owner, ACTIVE_FOR_FAIL, true);
@@ -128,23 +153,26 @@ export async function destroyObservedRuntimeBeforeFail(
     await revokeOldRuntimeGrants(tx, owner.jobId, "runtime-process-cleanup");
     await tx`UPDATE job_attempt_effects SET intent_json=intent_json || ${tx.json({ host_cleanup: {
       schema: "deepsonar.runtime-cleanup/v1", sandbox_id: owner.sandboxId,
-      attempt_id: owner.attemptId, observation_audit_id: String(state.observation.audit_id), state: "pending",
+      attempt_id: owner.attemptId, observation_audit_id: String(state.observation.audit_id),
+      prepare_id: prepareId, state: "pending",
     } })},updated_at=clock_timestamp() WHERE id=${state.effect.id}`;
     return { effectId: String(state.effect.effect_id), observationAuditId: String(state.observation.audit_id) };
   });
   if (!prepared) return null;
   const outcome = await destroySandboxBounded(runner, owner.sandboxId, timeoutMs);
-  return { owner, outcome, effectId: prepared.effectId, observationAuditId: prepared.observationAuditId };
+  return { owner, outcome, effectId: prepared.effectId, observationAuditId: prepared.observationAuditId, prepareId };
 }
 
 /** Caller already holds Canvas -> ContinuationBudget -> Job -> Attempt locks in canonical order. */
 export async function finishObservedRuntimeCleanupInTx(
   tx: typeof sql,
   prepared: PreparedObservedRuntimeCleanup,
-): Promise<boolean> {
+): Promise<ObservedRuntimeCleanupFinishStatus> {
   const state = await lockOwnerRecords(tx, prepared.owner, TERMINAL, false);
-  if (!state || String(state.effect.effect_id) !== prepared.effectId) return false;
-  return settleObservedRuntimeCleanupInTx(
+  if (!state || !matchesPreparedCleanupFence(state.effect, String(state.observation.audit_id), prepared)) {
+    return "stale";
+  }
+  const settled = await settleObservedRuntimeCleanupInTx(
     tx,
     {
       projectId: String(state.job.project_id),
@@ -156,6 +184,7 @@ export async function finishObservedRuntimeCleanupInTx(
     prepared.owner,
     prepared.outcome,
   );
+  return settled ? "confirmed" : "failed";
 }
 
 /** New host observations only. A terminal label or a PTY DELETE alone cannot settle a run. */
@@ -163,16 +192,18 @@ export async function destroyObservedRuntime(db: typeof sql, runner: Pick<Sandbo
   timeoutMs = PROCESS_DESTROY_TIMEOUT_MS): Promise<boolean> {
   // Commit the fence before IO. Worker release and orphan cleanup retain this exact
   // owner even if destroy succeeds but the final SQL commit fails or times out.
+  const prepareId = randomUUID();
   const prepared = await db.begin(async raw => {
     const tx = raw as unknown as typeof sql;
     const state = await lockOwner(tx, owner);
-    if (!state) return false;
+    if (!state) return null;
     await revokeOldRuntimeGrants(tx, owner.jobId, "runtime-process-cleanup");
     await tx`UPDATE job_attempt_effects SET intent_json=intent_json || ${tx.json({ host_cleanup: {
       schema: "deepsonar.runtime-cleanup/v1", sandbox_id: owner.sandboxId,
-      attempt_id: owner.attemptId, observation_audit_id: String(state.observation.audit_id), state: "pending",
+      attempt_id: owner.attemptId, observation_audit_id: String(state.observation.audit_id),
+      prepare_id: prepareId, state: "pending",
     } })},updated_at=clock_timestamp() WHERE id=${state.effect.id}`;
-    return true;
+    return { effectId: String(state.effect.effect_id), observationAuditId: String(state.observation.audit_id) };
   });
   if (!prepared) return false;
   // Never hold Canvas/Job/Lease row locks across sandbox destruction IO: worker-plane
@@ -182,7 +213,9 @@ export async function destroyObservedRuntime(db: typeof sql, runner: Pick<Sandbo
   return db.begin(async raw => {
     const tx = raw as unknown as typeof sql;
     const state = await lockOwner(tx, owner);
-    if (!state) return false;
+    if (!state || !matchesPreparedCleanupFence(state.effect, String(state.observation.audit_id), { owner, ...prepared, prepareId })) {
+      return false;
+    }
     return settleObservedRuntimeCleanupInTx(
       tx,
       {
@@ -190,7 +223,7 @@ export async function destroyObservedRuntime(db: typeof sql, runner: Pick<Sandbo
         attemptStatus: String(state.attempt.status),
         effectRowId: String(state.effect.id),
         effectId: String(state.effect.effect_id),
-        observationAuditId: String(state.observation.audit_id),
+        observationAuditId: prepared.observationAuditId,
       },
       owner,
       outcome,

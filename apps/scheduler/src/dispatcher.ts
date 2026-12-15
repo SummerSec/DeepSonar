@@ -1521,6 +1521,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         })
       : null;
     // Canvas-first：先锁画布再 fail Job / 写节点 / 推进 Hub，避免和 ingest 交叉成 40P01。
+    let preCleanupStatus: "confirmed" | "failed" | "stale" | null = null;
     const failedRow = await sql.begin(async (txRaw) => {
       // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
       const tx = txRaw as unknown as typeof sql;
@@ -1543,7 +1544,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       const txLifecycle = createSqlJobLifecycleApplication(tx);
       const row = await txLifecycle.failExecution(jobId, attemptId, msg, { reason: failureReason });
       if (!row) return null;
-      if (preCleanup) await finishObservedRuntimeCleanupInTx(tx, preCleanup);
+      if (preCleanup) preCleanupStatus = await finishObservedRuntimeCleanupInTx(tx, preCleanup);
       await tx`
         UPDATE canvas_nodes SET status = 'failed', updated_at = now()
         WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]}) AND status IN ('running','pending')`;
@@ -1564,7 +1565,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       }
       return row;
     });
-    if (preCleanup && failedRow) sandboxCleanupHandled = true;
+    if (preCleanupStatus && preCleanupStatus !== "stale" && failedRow) sandboxCleanupHandled = true;
     if (failedRow) inc("deepsonar_jobs_failed_total", { reason: failureReason });
     const failed = failedRow ? [failedRow] : [];
     if (failed[0]?.type === "verify_finding") {

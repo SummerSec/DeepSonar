@@ -343,7 +343,7 @@ export const config = {
 
   /** 数据库连接治理（§12.3）：池上限、语句/空闲超时 */
   db: {
-    poolMax: int("DEEPSONAR_DB_POOL_MAX", 25),
+    poolMax: int("DEEPSONAR_DB_POOL_MAX", 10),
     statementTimeoutMs: int("DEEPSONAR_DB_STATEMENT_TIMEOUT_MS", 60_000),
     idleTimeoutSec: int("DEEPSONAR_DB_IDLE_TIMEOUT_SEC", 30),
     connectTimeoutSec: int("DEEPSONAR_DB_CONNECT_TIMEOUT_SEC", 10),
