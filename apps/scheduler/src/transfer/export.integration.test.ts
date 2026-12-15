@@ -148,7 +148,11 @@ if (!testDatabaseUrl) {
       const uri = join(transferRoot(), "imports", importId + ".deepsonarpack");
       artifactUris.push(uri);
       const modules = resolveModules("custom", ["tasks"]).modules;
+      const { HISTORY_PATH, describeHistory } = await import("./history.js");
+      const history = { instance_id: randomUUID(), project_id: sourceProject, mode: "references_only" as const,
+        messages: [], reports: [], originals: [] };
       const pack = await writeDeepsonarPack([
+        { path: HISTORY_PATH, content: JSON.stringify(history) },
         { path: "data/project.json", content: JSON.stringify({ name: "foreign-" + sourceProject }) },
         { path: "data/canvases.jsonl", content: toJsonl([{ source_id: sourceCanvas, title: "foreign",
           target_json: { network_policy: { allow_egress: false } } }]) },
@@ -160,7 +164,8 @@ if (!testDatabaseUrl) {
         }))) },
       ], {
         format: FORMAT, format_version: FORMAT_VERSION, created_at: new Date().toISOString(),
-        source: buildManifestSource({ app_version: "fixture", instance_id: randomUUID(),
+        asset_history: describeHistory(history),
+        source: buildManifestSource({ app_version: "fixture", instance_id: history.instance_id,
           project_id: sourceProject, project_name: "foreign" }),
         preset: "custom", modules, counts: { jobs: sourceJobs.length },
         compatibility: { minimum_importer_version: "0.0.0", module_versions: Object.fromEntries(modules.map(m => [m,moduleVersion(m)])) },
@@ -169,7 +174,7 @@ if (!testDatabaseUrl) {
       await sql`INSERT INTO data_imports(id,source_artifact_uri,source_sha256,status)
         VALUES(${importId},${uri},${pack.sha256},'uploaded')`;
       importIds.push(importId);
-      const imported = await applyImport(importId, { mode: "create_new" });
+      const imported = await applyImport(importId, { mode: "create_new" }, false);
       importedProjects.push(imported.project_id);
       const importedIds = (imported.id_map.jobs as Record<string,string>);
       const { readRecoveryFacts, recoveryAdmission, RECOVERY_RESUMED_ACTION } = await import("../domains/job-lifecycle/auto-recovery.js");
