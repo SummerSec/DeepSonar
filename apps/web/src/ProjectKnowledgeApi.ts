@@ -78,6 +78,36 @@ export interface KnowledgeItem {
   eligibility?: KnowledgeEligibility | null;
 }
 
+export interface GlobalKnowledgeItem extends KnowledgeItem {
+  project_name: string;
+}
+
+export interface TaskKnowledgeItem {
+  id: string;
+  project_id: string;
+  project_name: string;
+  canvas_id: string;
+  kind: "memory" | "skill";
+  logical_key: string;
+  title: string;
+  pinned_title: string;
+  pinned_summary: string | null;
+  pinned_version_id: string;
+  pinned_version: number;
+  pinned_content_sha256: string;
+  pinned_created_at: string;
+  pinned_revoked_at: string | null;
+  current_title: string;
+  current_status: string;
+  current_active_version_id: string | null;
+  current_version: number | null;
+  generation: number;
+  updated_at: string;
+  relations: Array<"created" | "revised" | "used">;
+  adopted: boolean;
+  linked_at: string;
+}
+
 export interface KnowledgeVersion {
   id: string;
   version: number;
@@ -205,6 +235,31 @@ export const projectKnowledgeApi = {
       "GET", undefined, { cache: "no-store", signal }),
   activity: (projectId: string, input: { limit?: number; offset?: number } = {}) =>
     request<KnowledgeActivity>(`${base(projectId)}/activity?limit=${input.limit ?? 10}&offset=${input.offset ?? 0}`),
+  listGlobal: (
+    input: { project_id?: string; kind?: string; status?: string; query?: string; offset?: number; limit?: number } = {},
+    signal?: AbortSignal,
+  ) => {
+    const params = new URLSearchParams();
+    if (input.project_id) params.set("project_id", input.project_id);
+    if (input.kind) params.set("kind", input.kind);
+    if (input.status) params.set("status", input.status);
+    if (input.query) params.set("query", input.query);
+    params.set("offset", String(input.offset ?? 0));
+    params.set("limit", String(input.limit ?? 20));
+    return request<Page<GlobalKnowledgeItem>>(`/knowledge?${params}`, "GET", undefined, { signal });
+  },
+  listCanvas: (
+    canvasId: string,
+    input: { kind?: string; query?: string; offset?: number; limit?: number } = {},
+    signal?: AbortSignal,
+  ) => {
+    const params = new URLSearchParams();
+    if (input.kind) params.set("kind", input.kind);
+    if (input.query) params.set("query", input.query);
+    params.set("offset", String(input.offset ?? 0));
+    params.set("limit", String(input.limit ?? 20));
+    return request<Page<TaskKnowledgeItem>>(`/canvases/${encodeURIComponent(canvasId)}/knowledge?${params}`, "GET", undefined, { signal });
+  },
   list: (
     projectId: string,
     input: { kind?: string; status?: string; query?: string; offset?: number; limit?: number },

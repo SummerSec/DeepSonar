@@ -237,7 +237,7 @@ export function ProjectKnowledgePage() {
     createOpen, setCreateOpen, draftTitle, setDraftTitle, draftContent, setDraftContent, draftKey,
     createBusy, createNotice, createError, submitCreate,
     editDraft, setEditDraft, editActive, editBusy, editNotice, editError, submitEdit, openEdit,
-    canUndoArchive, isUndoBarOpen, undoBarReceiptId, dismissUndoBar,
+    canUndoArchive, dismissUndoBar, activeUndoTarget,
     undoBusy, itemActionNotice, itemActionError, archiveItem, undoArchive,
   } = maintenance;
 
@@ -356,17 +356,24 @@ export function ProjectKnowledgePage() {
                 v{entry.version} · {versionAuthor(entry)}{entry.revoked_at ? " · 已撤销" : ""}
               </button>)}
               {nextVersionOffset !== null && <button type="button" className={button} onClick={loadMoreVersions}>加载更多版本</button>}
-              {canWrite && version && version.candidate.kind === "memory" && (!editActive || editDraft?.versionId !== version.id) &&
+              {canWrite && detail.status === "active" && version && version.id === detail.active_version_id
+                && version.candidate.kind === "memory" && (!editActive || editDraft?.versionId !== version.id) &&
                 <button type="button" className={button} onClick={() => openEdit({
                   itemId: detail.id, versionId: version.id, expectedVersion: version.version,
                   title: version.item.title, content: version.candidate.content ?? "",
                 })}>编辑正文（基于 v{version.version}）</button>}
+              {version && detail.active_version_id && version.id !== detail.active_version_id &&
+                <button type="button" className={button} onClick={() => setVersionId(detail.active_version_id)}>切到当前版本</button>}
               {canWrite && editActive && <button type="button" className={button} onClick={() => setEditDraft(null)}>取消编辑</button>}
-              {canWrite && detail.status !== "revoked" && !canUndoArchive(detail.id) &&
-                <button type="button" className={button} disabled={undoBusy} onClick={() => void archiveItem(detail.id).catch(() => {})}>下架知识</button>}
+              {canWrite && detail.status !== "retired" && detail.status !== "revoked" && !canUndoArchive(detail.id) &&
+                <button type="button" className={button} disabled={undoBusy} onClick={() => void archiveItem(detail.id, detail.title).catch(() => {})}>下架知识</button>}
               {canWrite && canUndoArchive(detail.id) &&
                 <button type="button" className={button} disabled={undoBusy} onClick={() => void undoArchive(detail.id).catch(() => {})}>撤销下架</button>}
+              {canWrite && !canUndoArchive(detail.id) && detail.status === "retired" && detail.retirement?.restorable !== false &&
+                <button type="button" className={button} disabled={undoBusy} onClick={() => void undoArchive(detail.id).catch(() => {})}>恢复生效</button>}
             </div>
+            {version && detail.active_version_id && version.id !== detail.active_version_id &&
+              <p className="mt-2 text-[12px] text-[var(--muted)]">正在查看历史版本 v{version.version}（编辑仅基于当前生效版本）。</p>}
             {editNotice && <p role="status" className="ds-inline-success mt-3">{editNotice}</p>}
             {editError && <p role="alert" className="ds-inline-alert mt-3">{editError}</p>}
             {itemActionNotice && <p role="status" className="ds-inline-success mt-3">{itemActionNotice}</p>}
@@ -456,7 +463,7 @@ export function ProjectKnowledgePage() {
     </section>
   ) : null;
 
-  return <div ref={scrollerRef} className="h-full overflow-y-auto">
+  return <div ref={scrollerRef} data-knowledge-scroller="true" className="h-full overflow-y-auto">
     <div className={`mx-auto flex w-full flex-col gap-4 px-5 py-5 ${selectedId ? "max-w-6xl" : "max-w-3xl"}`}>
     <div className="flex flex-wrap items-center gap-2">
       {selectedId && <button type="button" className={`${button} shrink-0`} onClick={closeItem}>返回目录</button>}
@@ -486,7 +493,7 @@ export function ProjectKnowledgePage() {
       <textarea aria-label="知识正文" value={draftContent} rows={4}
         onChange={(event) => setDraftContent(event.target.value)}
         placeholder="正文（≤12288 字节）" className={`${field} ds-input-mono w-full text-xs`} />
-      <button type="button" className="ds-primary-btn" disabled={createBusy || !draftTitle.trim()} onClick={submitCreate}>
+      <button type="button" className="ds-primary-btn" disabled={createBusy || !draftTitle.trim()} onClick={() => submitCreate()}>
         {createBusy ? "提交中…" : "提交新建"}
       </button>
       {createError && <p role="alert" className="ds-field-error">{createError}</p>}
@@ -500,15 +507,15 @@ export function ProjectKnowledgePage() {
         primary={catalogSection}
         secondary={detailSection}
       />
-      {canWrite && detail && (
+      {canWrite && activeUndoTarget && (
         <UndoBar
-          open={isUndoBarOpen(detail.id)}
-          receiptKey={undoBarReceiptId(detail.id) ?? undefined}
-          message={`已下架知识「${detail.title}」`}
+          open={Boolean(activeUndoTarget)}
+          receiptKey={activeUndoTarget.receiptId}
+          message={`已下架知识「${activeUndoTarget.title || detail?.title || activeUndoTarget.itemId}」`}
           undoLabel="撤销下架"
           durationMs={8000}
-          onUndo={() => undoArchive(detail.id)}
-          onDismiss={() => dismissUndoBar(detail.id)}
+          onUndo={() => undoArchive(activeUndoTarget.itemId, activeUndoTarget.projectId)}
+          onDismiss={() => dismissUndoBar(activeUndoTarget.itemId, activeUndoTarget.projectId)}
         />
       )}
     </div>

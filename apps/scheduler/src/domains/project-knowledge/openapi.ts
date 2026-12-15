@@ -8,6 +8,18 @@ const get = (path: string, summary: string, query?: Record<string, unknown>): Op
 const post = (path: string, summary: string, body: Record<string, unknown>): Op =>
   ({ method: "post", path, summary, tags: ["Project knowledge"], scope: "projects:write", body });
 export const KNOWLEDGE_MANAGEMENT_OPERATIONS: Op[] = [
+  get("/knowledge", "全局跨项目知识目录（按当前身份授权项目与版本来源可见性在分页前过滤；返回 project_name、summary、feedback、eligibility 与 usage）", {
+    ...page,
+    project_id: { type: "string", format: "uuid" },
+    kind: { type: "string", enum: ["memory", "skill"] },
+    status: { type: "string", enum: ["draft", "active", "stale", "retired", "revoked"] },
+    query: { type: "string", maxLength: 200 },
+  }),
+  get("/canvases/{id}/knowledge", "任务视角关联知识目录（按任务实际创建/修订/使用的固定版本 pinned_version_id 展示；当前版本编辑不改写任务历史版本指针与正文）", {
+    ...page,
+    kind: { type: "string", enum: ["memory", "skill"] },
+    query: { type: "string", maxLength: 200 },
+  }),
   get(prefix + "/activity", "项目知识来源、积累、复用/反馈摘要及分页整理工作；反馈不是质量认证", {
     limit: { type: "integer", minimum: 1, maximum: 50, default: 10 }, offset: page.offset,
   }),

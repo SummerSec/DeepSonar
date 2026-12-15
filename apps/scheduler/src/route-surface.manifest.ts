@@ -32,6 +32,8 @@ POST /projects/:id/finding-quality/protocols/:protocolId/declarations/:declarati
 POST /projects/:id/finding-quality/protocols/:protocolId/reviews
 POST /projects/:id/finding-quality/protocols/:protocolId/revoke
 GET /projects/:id/knowledge/:itemId/versions
+GET /knowledge
+GET /canvases/:id/knowledge
 GET /projects/:id/knowledge
 GET /projects/:id/knowledge/closeout/:rootId
 GET /projects/:id/knowledge/backfill
@@ -327,6 +329,8 @@ POST /projects/{id}/finding-quality/protocols/{protocolId}/declarations/{declara
 POST /projects/{id}/finding-quality/protocols/{protocolId}/reviews
 POST /projects/{id}/finding-quality/protocols/{protocolId}/revoke
 GET /projects/{id}/knowledge/{itemId}/versions
+GET /knowledge
+GET /canvases/{id}/knowledge
 GET /projects/{id}/knowledge
 GET /projects/{id}/knowledge/closeout/{rootId}
 GET /projects/{id}/knowledge/backfill

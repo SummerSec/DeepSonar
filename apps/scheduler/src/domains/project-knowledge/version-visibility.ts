@@ -9,8 +9,8 @@ import type { KnowledgeDb } from "./types.js";
  * `kind:UUID` + `content_hash`，且当前阶段在该来源的 audience 内。
  * 来源无法定位（引用被删）按原语义隐藏；普通业务来源不受影响。
  */
-export async function readableVersionKeysJson(db: KnowledgeDb, actor: Actor | undefined,
-  projectId: string): Promise<string> {
+export async function readableGlobalVersionKeysJson(db: KnowledgeDb, actor: Actor | undefined,
+  scopedProjectId: string | null): Promise<string> {
   // 能读原始资料的人沿用其既有 scope，不必再持有治理 Job 的冻结清单。
   if (actor && actorHasScope(actor, "tasks:read")) return "*";
   const keys: string[] = [];
@@ -19,8 +19,11 @@ export async function readableVersionKeysJson(db: KnowledgeDb, actor: Actor | un
   const actorJobId = actor && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(actor.id ?? "")
     ? actor.id : null;
   if (actorJobId) {
-    const rows = await db`SELECT stage, input_manifest_json FROM project_knowledge_job_assignments
-      WHERE job_id=${actorJobId} AND project_id=${projectId}`;
+    const rows = scopedProjectId
+      ? await db`SELECT stage, input_manifest_json FROM project_knowledge_job_assignments
+          WHERE job_id=${actorJobId} AND project_id=${scopedProjectId}`
+      : await db`SELECT stage, input_manifest_json FROM project_knowledge_job_assignments
+          WHERE job_id=${actorJobId}`;
     for (const row of rows) {
       const stage = String(row.stage);
       const manifest = Array.isArray(row.input_manifest_json) ? row.input_manifest_json : [];
@@ -36,6 +39,11 @@ export async function readableVersionKeysJson(db: KnowledgeDb, actor: Actor | un
   }
   // 用控制字符拼成一条文本参数，避免 jsonb 解析路径（标量/数组形状都曾踩过）。
   return keys.join("\u0001");
+}
+
+export async function readableVersionKeysJson(db: KnowledgeDb, actor: Actor | undefined,
+  projectId: string): Promise<string> {
+  return readableGlobalVersionKeysJson(db, actor, projectId);
 }
 
 /** 该版本对当前读者是否可见；`v` 是查询里的版本别名。

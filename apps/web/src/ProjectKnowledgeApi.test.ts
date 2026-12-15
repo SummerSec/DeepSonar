@@ -118,3 +118,22 @@ test("#1321 使用统计行：零次、有计数、不可用三态分开显示",
   assert.equal(usageLine({ available: true, reads: 0, adoptions: 0, hits: null }), "使用统计暂不可用",
     "命中数缺失/未知时整体按不可用展示，不能默认成 0");
 });
+
+test("#1609 P2-8 全局与任务视角知识 API 保持查询参数与路径编码", async () => {
+  const originalFetch = globalThis.fetch;
+  const paths: string[] = [];
+  globalThis.fetch = (async (input) => {
+    paths.push(String(input));
+    return new Response(JSON.stringify({ items: [], next_offset: null }), { status: 200 });
+  }) as typeof fetch;
+  try {
+    await projectKnowledgeApi.listGlobal({ project_id: "proj-1", kind: "memory", status: "active", query: "鉴权", offset: 10, limit: 15 });
+    await projectKnowledgeApi.listCanvas("canvas/a", { kind: "memory", query: "固定", offset: 0, limit: 20 });
+    assert.deepEqual(paths, [
+      "/api/knowledge?project_id=proj-1&kind=memory&status=active&query=%E9%89%B4%E6%9D%83&offset=10&limit=15",
+      "/api/canvases/canvas%2Fa/knowledge?kind=memory&query=%E5%9B%BA%E5%AE%9A&offset=0&limit=20",
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

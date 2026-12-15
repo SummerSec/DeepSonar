@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /**
- * 知识页真实浏览器回归（#1472 评审）。
+ * 知识三视角真实浏览器回归（#1472 / #1257 / #1609 P2-8）。
  *
- * 只验 DOM 回归测不出来的部分：真实布局下的滚动位置、焦点顺序与下拉宽度。
- * 复用 test-canvas-browser.mjs 的同一个 headless 浏览器与 CDP 客户端，
- * 服务端仍只提供合成 /api/*，不连真实调度器与数据库。
+ * 覆盖项目视角（/projects/:id/knowledge）、任务视角（/projects/:id/tasks/:canvasId?tab=report）
+ * 与全局视角（/knowledge）：真实布局滚动与焦点恢复、键盘顺序、窄屏边界、连续修订（v1→v2→v3）、
+ * 历史固定版本不可变性、UndoBar 慢响应/失败重试/手动关闭/跨返回目录存活，以及重载后的恢复入口。
+ * 服务端提供有状态合成 /api/*，断言以服务端实际状态为准。
  */
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -16,50 +17,99 @@ import { launchBrowser, sendJson, sleep } from "./test-canvas-browser.mjs";
 const HERE = path.dirname(new URL(import.meta.url).pathname);
 const WEB_DIST_DIR = path.resolve(HERE, "../apps/web/dist");
 const PROJECT_ID = "project-browser";
+const PROJECT_B_ID = "project-browser-b";
+const CANVAS_ID = "canvas-browser-1";
 const NOW = "2026-11-26T00:00:00.000Z";
 
-const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".json": "application/json" };
+const PROJECTS = [
+  { id: PROJECT_ID, name: "项目 A", description: "浏览器回归主项目", status: "active", created_at: NOW, updated_at: NOW },
+  { id: PROJECT_B_ID, name: "项目 B", description: "跨项目知识回归项目", status: "active", created_at: NOW, updated_at: NOW },
+];
+const PROJECT_NAMES = new Map(PROJECTS.map((p) => [p.id, p.name]));
 
-function item(index) {
-  return { id: `item-${index}`, project_id: PROJECT_ID, kind: "memory", logical_key: `key-${index}`,
-    title: `条目 ${index}`, keywords_json: [], status: "active", active_version_id: `version-${index}`,
-    version: 1, content_sha256: null, generation: 1, updated_at: NOW };
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".json": "application/json",
+};
+
+function makeItem(projectId, id, index, title) {
+  return {
+    id,
+    project_id: projectId,
+    kind: "memory",
+    logical_key: `key-${id}`,
+    title: title ?? `条目 ${index}`,
+    keywords_json: [],
+    status: "active",
+    active_version_id: `version-${id}-1`,
+    version: 1,
+    content_sha256: null,
+    generation: 1,
+    updated_at: NOW,
+    summary: `${title ?? `条目 ${index}`} 的正文`,
+  };
 }
 
-function versionOf(index) {
-  return { id: `version-${index}`, version: 1, content_sha256: "c".repeat(64), creator_job_id: null,
-    created_by_type: "human", created_by: "maintainer", revision_reason: null, sources_json: [],
-    revoked_at: null, revoked_reason: null, created_at: NOW,
-    usage: { available: true, reads: 3, adoptions: 1 } };
+function makeVersion(id, title, content) {
+  return {
+    id,
+    version: 1,
+    content_sha256: "c".repeat(64),
+    creator_job_id: null,
+    created_by_type: "human",
+    created_by: "maintainer",
+    revision_reason: null,
+    sources_json: [],
+    revoked_at: null,
+    revoked_reason: null,
+    created_at: NOW,
+    usage: { available: true, reads: 3, adoptions: 1 },
+    title,
+    content,
+  };
 }
 
 function startServer() {
   if (!existsSync(path.join(WEB_DIST_DIR, "index.html"))) {
     throw new Error(`缺少构建产物 ${WEB_DIST_DIR}，先跑 pnpm --filter @deepsonar/web build`);
   }
-  const items = Array.from({ length: 24 }, (_, index) => item(index));
+  const items = [
+    makeItem(PROJECT_B_ID, "item-b-0", 0, "项目B鉴权基线"),
+    makeItem(PROJECT_B_ID, "item-b-1", 1, "项目B支付防重放"),
+    ...Array.from({ length: 24 }, (_, index) => makeItem(PROJECT_ID, `item-${index}`, index, `条目 ${index}`)),
+  ];
   const versionsByItem = new Map(
-    items.map((entry, index) => [
+    items.map((entry) => [
       entry.id,
-      [{ ...versionOf(index), title: entry.title, content: `条目 ${index} 的正文` }],
+      [makeVersion(entry.active_version_id, entry.title, `${entry.title} 的正文`)],
     ]),
   );
-  const state = {
-    failNextRestore: false,
-    restoreDelayMs: 0,
-  };
+  // 任务 canvas-browser-1 固定关联 item-0 的初始 v1 版本，后续对当前版本的任何修订都不改写此固定指针。
+  const taskLinks = [
+    {
+      canvas_id: CANVAS_ID,
+      project_id: PROJECT_ID,
+      item_id: "item-0",
+      pinned_version_id: "version-item-0-1",
+      relations: ["created", "used"],
+      adopted: true,
+      linked_at: NOW,
+    },
+  ];
+  const state = { failNextRestore: false, restoreDelayMs: 0 };
+
   const readJsonBody = (req) => new Promise((resolve) => {
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
-      try {
-        resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {});
-      } catch {
-        resolve({});
-      }
+      try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {}); }
+      catch { resolve({}); }
     });
   });
+
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const pathname = url.pathname;
@@ -67,66 +117,244 @@ function startServer() {
     if (pathname.startsWith("/api/")) {
       const api = pathname.slice("/api".length);
       if (api === "/auth/status") return sendJson(res, 200, { auth_required: false, has_users: true, bootstrap_available: false, default_admin_credentials_active: false, session_ttl_days: 7 });
-      if (api === "/auth/me") return sendJson(res, 200, { auth_required: false, authenticated: true,
-        actor: { type: "api_token", name: "browser-tester", role: "operator", scopes: ["projects:read", "projects:write"] },
-        user: { id: "user-browser", username: "browser-tester", display_name: "Browser Tester", role: "operator", status: "active", last_login_at: NOW, created_at: NOW } });
+      if (api === "/auth/me") return sendJson(res, 200, {
+        auth_required: false,
+        authenticated: true,
+        actor: { type: "api_token", name: "browser-tester", role: "operator", scopes: ["projects:read", "projects:write", "tasks:read", "findings:read"] },
+        user: { id: "user-browser", username: "browser-tester", display_name: "Browser Tester", role: "operator", status: "active", last_login_at: NOW, created_at: NOW },
+      });
       if (api === "/health") return sendJson(res, 200, { ok: true, status: "ok", version: "0.0.0-browser" });
       if (api === "/platform/claims") return sendJson(res, 200, { claims: [], updated_at: NOW });
       if (api === "/platform/updates") return sendJson(res, 200, { status: "current", updated_at: NOW });
-      if (api === "/projects") return sendJson(res, 200, []);
+      if (api === "/projects") return sendJson(res, 200, PROJECTS);
+      const singleProject = /^\/projects\/([^/]+)$/u.exec(api);
+      if (singleProject) {
+        const found = PROJECTS.find((p) => p.id === singleProject[1]);
+        return found ? sendJson(res, 200, found) : sendJson(res, 404, { error: "not found" });
+      }
+      if (/^\/projects\/[^/]+\/reports$/u.test(api)) {
+        return sendJson(res, 200, { project_id: PROJECT_ID, tasks: [] });
+      }
+      if (/^\/projects\/[^/]+\/findings\/summary$/u.test(api)) {
+        return sendJson(res, 200, {
+          project_id: PROJECT_ID, total: 0, project_total: 0, list_window: 500, truncated: false,
+          profiles: [], severity: [], verify_status: [], disposition: [], canvases: [],
+        });
+      }
+      if (api === "/jobs" || api === "/findings") {
+        return sendJson(res, 200, { items: [], after: null, next_cursor: null, has_more: false, watermark: NOW, live: true });
+      }
+      if (api === `/canvases/${CANVAS_ID}/summary`) {
+        return sendJson(res, 200, {
+          canvas_id: CANVAS_ID,
+          revision: "1",
+          floor_revision: "0",
+          projection: "L0",
+          watermark: NOW,
+          live: true,
+          canvas: {
+            id: CANVAS_ID,
+            project_id: PROJECT_ID,
+            title: "任务知识回归画布",
+            status: "active",
+            target_json: { intent: { title: "任务知识回归画布", content: "验证任务视角固定历史版本" } },
+            change_revision: "1",
+            change_floor_revision: "0",
+            active_count: 0,
+            execution_active_count: 0,
+            pending_count: 0,
+            job_count: 1,
+            started_at: NOW,
+            ended_at: NOW,
+            root_status: "succeeded",
+            report_status: null,
+            created_at: NOW,
+          },
+          nodes: [],
+          edges: [],
+          convergence: { hub_paused: false, auto_stopped: false },
+        });
+      }
+      if (api === `/canvases/${CANVAS_ID}/delta`) {
+        return sendJson(res, 200, {
+          canvas_id: CANVAS_ID, since: "0", upper_revision: "1", floor_revision: "0",
+          upsert_nodes: [], delete_node_ids: [], upsert_edges: [], delete_edge_ids: [], upsert_meta: [],
+          active_count: 0, execution_active_count: 0, pending_count: 0, job_count: 1,
+          started_at: NOW, ended_at: NOW, root_status: "succeeded", report_status: null, projection: "L0_DELTA", live: true,
+        });
+      }
+      if (api === `/canvases/${CANVAS_ID}/messages` || api === `/canvases/${CANVAS_ID}/broadcasts`) {
+        return sendJson(res, 200, { canvas_id: CANVAS_ID, items: [], total: 0, truncated: false });
+      }
+      if (api === `/canvases/${CANVAS_ID}/facts`) {
+        return sendJson(res, 200, { items: [], after: null, next_cursor: null, has_more: false, watermark: NOW, live: true });
+      }
+      if (api === `/canvases/${CANVAS_ID}/facts/summary`) {
+        return sendJson(res, 200, { canvas_id: CANVAS_ID, total: 0, verification_status: [], conflict_count: 0, latest_updated_at: NOW });
+      }
+      if (api === `/canvases/${CANVAS_ID}/convergence`) {
+        return sendJson(res, 200, { canvas_id: CANVAS_ID, convergence: { hub_paused: false, auto_stopped: false }, minVerifySeverity: "high", careSeverities: ["critical", "high"] });
+      }
+      if (api === `/canvases/${CANVAS_ID}/report/availability`) {
+        return sendJson(res, 200, {
+          available: false,
+          reason: "no_confirmed_findings",
+          blockers: [],
+          blocking_jobs: [],
+          blocking_findings: [],
+          blocking_effects: [],
+          usage_awaiting_verification: [],
+          min_verify_severity: "high",
+          confirmed_count: 0,
+        });
+      }
+      if (api === `/canvases/${CANVAS_ID}/reports`) {
+        return sendJson(res, 200, []);
+      }
+      if (api === `/canvases/${CANVAS_ID}/report`) {
+        return sendJson(res, 404, {
+          error: "no report",
+          availability: {
+            available: false,
+            reason: "no_confirmed_findings",
+            blockers: [],
+            blocking_jobs: [],
+            blocking_findings: [],
+            blocking_effects: [],
+            usage_awaiting_verification: [],
+            min_verify_severity: "high",
+            confirmed_count: 0,
+          },
+        });
+      }
 
-      // #1609: stateful create / revise / archive / restore endpoints for real browser assertions against server truth.
-      if (req.method === "POST" && /^\/projects\/[^/]+\/knowledge$/u.test(api)) {
+      // 全局视角目录 GET /knowledge
+      if (req.method === "GET" && api === "/knowledge") {
+        const projectFilter = (url.searchParams.get("project_id") ?? "").trim();
+        const kind = (url.searchParams.get("kind") ?? "").trim();
+        const status = (url.searchParams.get("status") ?? "").trim();
+        const query = (url.searchParams.get("query") ?? "").trim();
+        const offset = Number(url.searchParams.get("offset") ?? 0);
+        const limit = Number(url.searchParams.get("limit") ?? 20);
+        const filtered = items.filter((entry) => {
+          if (projectFilter && entry.project_id !== projectFilter) return false;
+          if (kind && entry.kind !== kind) return false;
+          if (status && entry.status !== status) return false;
+          const pName = PROJECT_NAMES.get(entry.project_id) ?? entry.project_id;
+          if (query && !entry.title.includes(query) && !entry.logical_key.includes(query) && !pName.includes(query)) return false;
+          return true;
+        }).map((entry) => ({ ...entry, project_name: PROJECT_NAMES.get(entry.project_id) ?? entry.project_id }));
+        return sendJson(res, 200, {
+          items: filtered.slice(offset, offset + limit),
+          next_offset: offset + limit < filtered.length ? offset + limit : null,
+        });
+      }
+
+      // 任务视角目录 GET /canvases/:id/knowledge（固定历史版本不可变）
+      const canvasKnowledge = req.method === "GET" ? /^\/canvases\/([^/]+)\/knowledge$/u.exec(api) : null;
+      if (canvasKnowledge) {
+        const canvasId = decodeURIComponent(canvasKnowledge[1]);
+        const kind = (url.searchParams.get("kind") ?? "").trim();
+        const query = (url.searchParams.get("query") ?? "").trim();
+        const matched = taskLinks
+          .filter((link) => link.canvas_id === canvasId)
+          .map((link) => {
+            const target = items.find((entry) => entry.id === link.item_id);
+            if (!target) return null;
+            const pinned = (versionsByItem.get(target.id) ?? []).find((v) => v.id === link.pinned_version_id);
+            if (!pinned) return null;
+            return {
+              id: target.id,
+              project_id: target.project_id,
+              project_name: PROJECT_NAMES.get(target.project_id) ?? target.project_id,
+              canvas_id: canvasId,
+              kind: target.kind,
+              logical_key: target.logical_key,
+              title: pinned.title,
+              pinned_title: pinned.title,
+              pinned_summary: pinned.content.slice(0, 240),
+              pinned_version_id: pinned.id,
+              pinned_version: pinned.version,
+              pinned_content_sha256: pinned.content_sha256,
+              pinned_created_at: pinned.created_at,
+              pinned_revoked_at: pinned.revoked_at,
+              current_title: target.title,
+              current_status: target.status,
+              current_active_version_id: target.active_version_id,
+              current_version: target.version,
+              generation: target.generation,
+              updated_at: target.updated_at,
+              relations: link.relations,
+              adopted: link.adopted,
+              linked_at: link.linked_at,
+            };
+          })
+          .filter((row) => row !== null)
+          .filter((row) => {
+            if (kind && row.kind !== kind) return false;
+            if (query && !row.current_title.includes(query) && !row.pinned_title.includes(query) && !row.logical_key.includes(query)) return false;
+            return true;
+          });
+        return sendJson(res, 200, { items: matched, next_offset: null });
+      }
+
+      // 新建、修订、下架、恢复（严格校验 projectId 与 expected_version）
+      const createMatch = req.method === "POST" ? /^\/projects\/([^/]+)\/knowledge$/u.exec(api) : null;
+      if (createMatch) {
+        const projectId = decodeURIComponent(createMatch[1]);
         const body = await readJsonBody(req);
         const id = `item-created-${items.length}`;
-        const versionId = `version-created-${items.length}-1`;
+        const versionId = `version-${id}-1`;
         const created = {
-          id, project_id: PROJECT_ID, kind: body.kind ?? "memory", logical_key: body.logical_key ?? id,
+          id, project_id: projectId, kind: body.kind ?? "memory", logical_key: body.logical_key ?? id,
           title: body.title ?? "新建条目", keywords_json: [], status: "active", active_version_id: versionId,
-          version: 1, content_sha256: null, generation: 1, updated_at: NOW,
+          version: 1, content_sha256: null, generation: 1, updated_at: NOW, summary: (body.content ?? "").slice(0, 240),
         };
         items.unshift(created);
-        versionsByItem.set(id, [{
-          id: versionId, version: 1, content_sha256: "e".repeat(64), creator_job_id: null,
-          created_by_type: "human", created_by: "browser-tester", revision_reason: null, sources_json: [],
-          revoked_at: null, revoked_reason: null, created_at: NOW,
-          usage: { available: true, reads: 0, adoptions: 0 },
-          title: created.title, content: body.content ?? "",
-        }]);
+        versionsByItem.set(id, [makeVersion(versionId, created.title, body.content ?? "")]);
         return sendJson(res, 201, { item_ref: id, version_ref: versionId, version: 1 });
       }
-      const reviseMatch = req.method === "POST" ? /^\/projects\/[^/]+\/knowledge\/([^/]+)\/versions$/u.exec(api) : null;
+      const reviseMatch = req.method === "POST" ? /^\/projects\/([^/]+)\/knowledge\/([^/]+)\/versions$/u.exec(api) : null;
       if (reviseMatch) {
-        const itemId = reviseMatch[1];
-        const target = items.find((entry) => entry.id === itemId);
-        if (!target) return sendJson(res, 404, { error: "not found" });
+        const projectId = decodeURIComponent(reviseMatch[1]);
+        const itemId = decodeURIComponent(reviseMatch[2]);
+        const target = items.find((entry) => entry.id === itemId && entry.project_id === projectId);
+        if (!target) return sendJson(res, 404, { error_code: "KNOWLEDGE_ITEM_NOT_FOUND", error: "not found" });
+        if (target.status === "retired") return sendJson(res, 409, { error_code: "KNOWLEDGE_ITEM_ARCHIVED", error: "archived" });
         const body = await readJsonBody(req);
+        if (Number(body.expected_version) !== Number(target.version)) {
+          return sendJson(res, 409, { error_code: "KNOWLEDGE_VERSION_CONFLICT", error: `expected ${target.version}, got ${body.expected_version}` });
+        }
         const list = versionsByItem.get(itemId) ?? [];
         const nextVersion = target.version + 1;
         const nextId = `${itemId}-v${nextVersion}`;
         list.unshift({
-          id: nextId, version: nextVersion, content_sha256: "f".repeat(64), creator_job_id: null,
-          created_by_type: "human", created_by: "browser-tester", revision_reason: body.reason ?? null, sources_json: [],
-          revoked_at: null, revoked_reason: null, created_at: NOW,
+          ...makeVersion(nextId, body.title ?? target.title, body.content ?? ""),
+          version: nextVersion,
+          content_sha256: "f".repeat(64),
+          created_by: "browser-tester",
+          revision_reason: body.reason ?? null,
           usage: { available: true, reads: 0, adoptions: 0 },
-          title: body.title ?? target.title, content: body.content ?? "",
         });
         versionsByItem.set(itemId, list);
         target.version = nextVersion;
         target.active_version_id = nextId;
         target.title = body.title ?? target.title;
+        target.summary = (body.content ?? "").slice(0, 240);
         return sendJson(res, 201, { item_ref: itemId, version_ref: nextId, version: nextVersion });
       }
-      const archiveMatch = req.method === "POST" ? /^\/projects\/[^/]+\/knowledge\/([^/]+)\/archive$/u.exec(api) : null;
+      const archiveMatch = req.method === "POST" ? /^\/projects\/([^/]+)\/knowledge\/([^/]+)\/archive$/u.exec(api) : null;
       if (archiveMatch) {
-        const target = items.find((entry) => entry.id === archiveMatch[1]);
+        const projectId = decodeURIComponent(archiveMatch[1]);
+        const target = items.find((entry) => entry.id === decodeURIComponent(archiveMatch[2]) && entry.project_id === projectId);
         if (!target) return sendJson(res, 404, { error: "not found" });
         target.status = "retired";
         return sendJson(res, 200, { item_ref: target.id, status: "retired" });
       }
-      const restoreMatch = req.method === "POST" ? /^\/projects\/[^/]+\/knowledge\/([^/]+)\/restore$/u.exec(api) : null;
+      const restoreMatch = req.method === "POST" ? /^\/projects\/([^/]+)\/knowledge\/([^/]+)\/restore$/u.exec(api) : null;
       if (restoreMatch) {
-        const target = items.find((entry) => entry.id === restoreMatch[1]);
+        const projectId = decodeURIComponent(restoreMatch[1]);
+        const target = items.find((entry) => entry.id === decodeURIComponent(restoreMatch[2]) && entry.project_id === projectId);
         if (!target) return sendJson(res, 404, { error: "not found" });
         if (state.restoreDelayMs > 0) await sleep(state.restoreDelayMs);
         if (state.failNextRestore) {
@@ -139,36 +367,55 @@ function startServer() {
 
       const knowledge = /^\/projects\/([^/]+)\/knowledge(?:\/([^/]+))?(?:\/versions(?:\/([^/]+))?(?:\/(feedback|grants))?)?$/u.exec(api);
       if (knowledge) {
-        const [, , itemId, versionId, sub] = knowledge;
-        if (!itemId) {
+        const [, rawProjectId, rawItemId, rawVersionId, sub] = knowledge;
+        const projectId = decodeURIComponent(rawProjectId);
+        const projectItems = items.filter((entry) => entry.project_id === projectId);
+        if (!rawItemId) {
           const query = (url.searchParams.get("query") ?? "").trim();
-          const filtered = query ? items.filter((entry) => entry.title.includes(query)) : items;
+          const kind = (url.searchParams.get("kind") ?? "").trim();
+          const status = (url.searchParams.get("status") ?? "").trim();
+          const filtered = projectItems.filter((entry) => {
+            if (kind && entry.kind !== kind) return false;
+            if (status && entry.status !== status) return false;
+            if (query && !entry.title.includes(query)) return false;
+            return true;
+          });
           const offset = Number(url.searchParams.get("offset") ?? 0);
           const limit = Number(url.searchParams.get("limit") ?? 20);
           return sendJson(res, 200, { items: filtered.slice(offset, offset + limit), next_offset: offset + limit < filtered.length ? offset + limit : null });
         }
-        const found = items.find((entry) => entry.id === itemId);
+        const itemId = decodeURIComponent(rawItemId);
+        const found = projectItems.find((entry) => entry.id === itemId);
         if (!found) return sendJson(res, 404, { error: "not found" });
         const itemVersions = versionsByItem.get(itemId) ?? [];
-        if (versionId) {
+        if (rawVersionId) {
+          const versionId = decodeURIComponent(rawVersionId);
           if (sub === "feedback") return sendJson(res, 200, { counts: { total: 0, success: 0, failure: 0, inapplicable: 0, unrated: 0 }, items: [] });
           if (sub === "grants") return sendJson(res, 200, []);
           const v = itemVersions.find((entry) => entry.id === versionId) ?? itemVersions[0];
           const { usage: _ignored, content, title, ...detail } = v;
-          return sendJson(res, 200, { ...detail, item: { id: itemId, kind: found.kind, title, logical_key: found.logical_key },
-            candidate: { kind: found.kind, content } });
+          return sendJson(res, 200, {
+            ...detail,
+            item: { id: itemId, kind: found.kind, title, logical_key: found.logical_key },
+            candidate: { kind: found.kind, content },
+          });
         }
         return sendJson(res, 200, {
           ...found,
+          retired_reason: found.status === "retired" ? "archived_by_user" : null,
+          retirement: found.status === "retired"
+            ? { status: "retired", retired_reason: "archived_by_user", grace: null, restorable: true, restore_block_reason: null }
+            : null,
           versions: itemVersions.map(({ content: _c, title: _t, ...meta }) => meta),
           versions_next_offset: null,
-          proposals: [], evaluations: [], usages: [],
+          proposals: [],
+          evaluations: [],
+          usages: [],
         });
       }
       return sendJson(res, 200, { items: [], next_offset: null });
     }
 
-    // SPA 回退：静态资源存在就返回文件，其余路径都交给 index.html 由前端路由处理。
     const file = pathname === "/" ? "/index.html" : pathname;
     const candidate = path.join(WEB_DIST_DIR, file);
     const target = candidate.startsWith(WEB_DIST_DIR) && existsSync(candidate) && statSync(candidate).isFile()
@@ -182,22 +429,19 @@ function startServer() {
 
 const KEY_CODES = { Enter: 13, Tab: 9, Escape: 27, ArrowDown: 40, ArrowUp: 38 };
 
-/** 用 CDP 真实按键，而不是在页面里合成 KeyboardEvent：默认焦点行为也一并被验证。 */
 async function pressKey(cdp, key, { shift = false } = {}) {
   const modifiers = shift ? 8 : 0;
-  const base = {
-    key, code: key, windowsVirtualKeyCode: KEY_CODES[key], nativeVirtualKeyCode: KEY_CODES[key], modifiers,
-  };
+  const base = { key, code: key, windowsVirtualKeyCode: KEY_CODES[key], nativeVirtualKeyCode: KEY_CODES[key], modifiers };
   await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", ...base, ...(key === "Enter" ? { text: "\r" } : {}) });
   await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...base });
   await sleep(180);
 }
 
-/** 真实鼠标点击：用于「返回目录」这类用户会点的按钮，焦点效果与键盘不同。 */
 async function clickText(cdp, text) {
   const rect = await cdp.evaluate(`(() => {
     const el = [...document.querySelectorAll("button")].find((b) => (b.textContent ?? "").trim() === ${JSON.stringify(text)});
     if (!el) return null;
+    el.scrollIntoView({ block: "center" });
     const r = el.getBoundingClientRect();
     return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
   })()`);
@@ -207,19 +451,35 @@ async function clickText(cdp, text) {
   await sleep(400);
 }
 
-async function openKnowledgePage(cdp, port, width) {
-  await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
-  await cdp.send("Page.navigate", { url: `http://127.0.0.1:${port}/projects/${PROJECT_ID}/knowledge` });
-  // 目录渲染出来才算就绪。
+async function setInputValue(cdp, selector, value) {
+  const ok = await cdp.evaluate(`(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return false;
+    const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, "value").set.call(el, ${JSON.stringify(value)});
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    return true;
+  })()`);
+  assert.equal(ok, true, `找不到输入控件：${selector}`);
+  await sleep(200);
+}
+
+async function waitForSelector(cdp, selector, label, maxLoops = 150) {
   const ready = await cdp.evaluate(`(async () => {
-    for (let i = 0; i < 150; i += 1) {
-      const rows = document.querySelectorAll("[aria-label='知识目录'] button");
-      if (rows.length > 0) return true;
+    for (let i = 0; i < ${maxLoops}; i += 1) {
+      if (document.querySelector(${JSON.stringify(selector)})) return true;
       await new Promise((r) => setTimeout(r, 100));
     }
     return false;
   })()`);
-  assert.equal(ready, true, "知识目录必须渲染出来");
+  assert.equal(ready, true, `等待超时：${label} (${selector})`);
+}
+
+async function openUrl(cdp, url, width, readySelector, label) {
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+  await cdp.send("Page.navigate", { url });
+  await waitForSelector(cdp, readySelector, label);
+  await sleep(250);
 }
 
 async function run() {
@@ -228,7 +488,8 @@ async function run() {
   const browser = await launchBrowser();
   const { cdp } = browser;
   try {
-    await openKnowledgePage(cdp, port, 1280);
+    const projectUrl = `http://127.0.0.1:${port}/projects/${PROJECT_ID}/knowledge`;
+    await openUrl(cdp, projectUrl, 1280, "[aria-label='知识目录'] button", "项目知识目录");
 
     // 场景 1：只用真实键盘事件打开并选择，Enter 应用后焦点回到触发按钮。
     await cdp.evaluate(`(() => { document.querySelector("[aria-label='知识类型']").focus(); })()`);
@@ -238,8 +499,7 @@ async function run() {
     await pressKey(cdp, "Enter");
     const keyboard = await cdp.evaluate(`(() => {
       const trigger = document.querySelector("[aria-label='知识类型']");
-      return { closed: !document.querySelector("[role='listbox']"),
-        focusBack: document.activeElement === trigger, label: trigger.textContent ?? "" };
+      return { closed: !document.querySelector("[role='listbox']"), focusBack: document.activeElement === trigger, label: trigger.textContent ?? "" };
     })()`);
     assert.equal(keyboard.closed, true, "Enter 后弹层必须关闭");
     assert.equal(keyboard.focusBack, true, "Enter 后焦点必须回到触发按钮");
@@ -249,26 +509,12 @@ async function run() {
     // 场景 2：展开后真实按 Tab / Shift+Tab，菜单关闭且焦点按页面顺序移动，隐藏控件要跳过。
     await cdp.evaluate(`(() => {
       const trigger = document.querySelector("[aria-label='知识类型']");
-      const hiddenRegion = document.createElement("div");
-      hiddenRegion.hidden = true;
-      const inHidden = document.createElement("button");
-      inHidden.id = "ghost-hidden-region";
-      inHidden.textContent = "隐藏区";
-      hiddenRegion.append(inHidden);
-      // 只用样式隐藏的父节点：属性上看不出来，候选过滤要靠真实可聚焦性。
-      const cssRegion = document.createElement("div");
-      cssRegion.style.display = "none";
-      const inCss = document.createElement("button");
-      inCss.id = "ghost-css-region";
-      inCss.textContent = "隐藏区3";
-      cssRegion.append(inCss);
-      const ariaRegion = document.createElement("div");
-      ariaRegion.setAttribute("aria-hidden", "true");
-      const inAria = document.createElement("button");
-      inAria.id = "ghost-aria-region";
-      inAria.textContent = "隐藏区2";
-      ariaRegion.append(inAria);
-      trigger.parentElement.after(hiddenRegion, cssRegion, ariaRegion);
+      const mk = (id, setup) => { const d = document.createElement("div"); setup(d); const b = document.createElement("button"); b.id = id; b.textContent = id; d.append(b); return d; };
+      trigger.parentElement.after(
+        mk("ghost-hidden-region", (d) => { d.hidden = true; }),
+        mk("ghost-css-region", (d) => { d.style.display = "none"; }),
+        mk("ghost-aria-region", (d) => { d.setAttribute("aria-hidden", "true"); }),
+      );
     })()`);
     await pressKey(cdp, "Enter");
     assert.equal(await cdp.evaluate(`!!document.querySelector("[role='listbox']")`), true);
@@ -277,9 +523,8 @@ async function run() {
       closed: !document.querySelector("[role='listbox']"),
       label: document.activeElement?.getAttribute("aria-label") ?? document.activeElement?.id ?? "",
     }))()`);
-    assert.equal(forward.closed, true, "Tab 后弹层必须关闭");
-    assert.equal(forward.label, "知识状态", `Tab 必须落到下一个控件「知识状态」，实际是 ${forward.label}`);
-
+    assert.equal(forward.closed, true);
+    assert.equal(forward.label, "知识状态");
     await cdp.evaluate(`(() => { document.querySelector("[aria-label='知识类型']").focus(); })()`);
     await pressKey(cdp, "Enter");
     await pressKey(cdp, "Tab", { shift: true });
@@ -287,142 +532,272 @@ async function run() {
       closed: !document.querySelector("[role='listbox']"),
       label: document.activeElement?.getAttribute("aria-label") ?? document.activeElement?.id ?? "",
     }))()`);
-    assert.equal(backward.closed, true, "Shift+Tab 后弹层必须关闭");
-    assert.equal(backward.label, "搜索知识", `Shift+Tab 必须落到上一个控件「搜索知识」，实际是 ${backward.label}`);
-    console.log("[knowledge-browser] 场景 2 通过：真实 Tab 落到「知识状态」，Shift+Tab 落到「搜索知识」，隐藏控件被跳过");
+    assert.equal(backward.closed, true);
+    assert.equal(backward.label, "搜索知识");
     await cdp.evaluate(`(() => {
-      document.querySelector("#ghost-hidden-region")?.parentElement?.remove();
-      document.querySelector("#ghost-css-region")?.parentElement?.remove();
-      document.querySelector("#ghost-aria-region")?.parentElement?.remove();
+      for (const id of ["ghost-hidden-region", "ghost-css-region", "ghost-aria-region"]) document.getElementById(id)?.parentElement?.remove();
     })()`);
+    console.log("[knowledge-browser] 场景 2 通过：真实 Tab / Shift+Tab 跳过隐藏控件");
 
-    // 场景 3：滚到目录下方打开条目，返回目录后滚动位置与焦点都回到该条目。
+    // 场景 3：验证真实滚动容器 [data-knowledge-scroller]（saved > 0），返回目录后滚动与焦点同时恢复。
+    await openUrl(cdp, projectUrl, 1280, "[aria-label='知识目录'] button", "项目知识目录（重置筛选）");
     const opened = await cdp.evaluate(`(async () => {
       const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-      const scroller = document.querySelector("main") ?? document.scrollingElement;
-      // 目录分页按钮也在这块区域里，只取带标题行的条目按钮。
+      const scroller = document.querySelector("[data-knowledge-scroller]");
       const rows = [...document.querySelectorAll("[aria-label='知识目录'] button")].filter((b) => b.querySelector("strong"));
       const target = rows[rows.length - 1];
       const expectedTitle = target.querySelector("strong")?.textContent ?? "";
       target.scrollIntoView({ block: "center" });
+      await wait(100);
       const saved = scroller.scrollTop;
       target.click();
       await wait(600);
       return { saved, expectedTitle, heading: document.querySelector("h1")?.textContent ?? "" };
     })()`);
-    assert.equal(String(opened.heading), String(opened.expectedTitle), "打开的就是点的那一条");
-    // 返回按钮用真实鼠标点击：焦点会落到按钮上，和用户实际操作一致。
+    const saved = Number(opened.saved);
+    assert.ok(saved > 0, `真实滚动容器必须产生非零滚动量（saved=${saved}）`);
+    assert.equal(String(opened.heading), String(opened.expectedTitle));
     await clickText(cdp, "返回目录");
     const restore = await cdp.evaluate(`(() => {
-      const scroller = document.querySelector("main") ?? document.scrollingElement;
+      const scroller = document.querySelector("[data-knowledge-scroller]");
       const active = document.activeElement;
-      return { restored: scroller.scrollTop, focusInCatalog: !!active?.closest?.("[aria-label='知识目录']"),
-        focusText: active?.textContent ?? "" };
+      return { restored: scroller.scrollTop, focusInCatalog: !!active?.closest?.("[aria-label='知识目录']"), focusText: active?.textContent ?? "" };
     })()`);
-    const saved = Number(opened.saved);
     assert.ok(Math.abs(Number(restore.restored) - saved) <= 2, `滚动位置必须恢复（saved=${saved} restored=${restore.restored}）`);
-    assert.equal(restore.focusInCatalog, true, "返回后焦点必须回到目录里的条目，而不是掉到 body");
-    assert.ok(String(restore.focusText).includes(String(opened.expectedTitle)), `焦点回到的就是刚看过的那一条（${restore.focusText}）`);
-    console.log("[knowledge-browser] 场景 3 通过：返回目录恢复滚动位置与焦点");
+    assert.equal(restore.focusInCatalog, true);
+    assert.ok(String(restore.focusText).includes(String(opened.expectedTitle)));
+    console.log(`[knowledge-browser] 场景 3 通过：真实滚动容器 saved=${saved} restored=${restore.restored} 与焦点均恢复`);
 
     // 场景 4：窄屏下弹层不超出视口。
-    await openKnowledgePage(cdp, port, 375);
+    await openUrl(cdp, projectUrl, 375, "[aria-label='知识目录'] button", "窄屏项目知识目录");
     const narrow = await cdp.evaluate(`(async () => {
-      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-      const trigger = document.querySelector("[aria-label='知识类型']");
-      trigger.click();
-      await wait(250);
+      document.querySelector("[aria-label='知识类型']").click();
+      await new Promise((r) => setTimeout(r, 250));
       const list = document.querySelector("[role='listbox']");
       if (!list) return { stage: "open" };
       const rect = list.getBoundingClientRect();
       return { stage: "done", left: rect.left, right: rect.right, width: window.innerWidth };
     })()`);
     assert.equal(narrow.stage, "done");
-    assert.ok(narrow.left >= 0, `弹层左边界不能出屏（left=${narrow.left}）`);
-    assert.ok(narrow.right <= narrow.width, `弹层右边界不能出屏（right=${narrow.right} width=${narrow.width}）`);
+    assert.ok(narrow.left >= 0 && narrow.right <= narrow.width);
     console.log(`[knowledge-browser] 场景 4 通过：弹层 ${narrow.left}-${narrow.right} 在 ${narrow.width}px 视口内`);
 
-    // 场景 5（#1609 P2-8 / #1584 / #1257）：就地修订不改写历史版本 + 撤销失败提示与重试 + 关闭浮条保留页内恢复入口（以服务端状态为准）。
-    await openKnowledgePage(cdp, port, 1280);
+    // 场景 5（项目视角）：连续修订 v1→v2→v3（不触发 409）、历史版不可编辑且原文不变、
+    // 下架后返回目录 UndoBar 仍存活、失败重试、以及页面重载后 retired 显示「恢复生效」。
+    await openUrl(cdp, projectUrl, 1280, "[aria-label='知识目录'] button", "项目知识维护视图");
     await cdp.evaluate(`(() => {
-      const target = [...document.querySelectorAll("[aria-label='知识目录'] button")].find((b) => (b.textContent || "").includes("条目 0"));
-      target?.click();
+      [...document.querySelectorAll("[aria-label='知识目录'] button")].find((b) => (b.textContent || "").includes("条目 0"))?.click();
     })()`);
-    await sleep(500);
+    await sleep(450);
     await clickText(cdp, "编辑正文（基于 v1）");
-    await cdp.evaluate(`(() => {
-      const area = document.querySelector("[aria-label='编辑正文']");
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
-      setter.call(area, "浏览器修订后的 v2 正文");
-      area.dispatchEvent(new Event("input", { bubbles: true }));
-    })()`);
+    await setInputValue(cdp, "[aria-label='编辑正文']", "浏览器修订后的 v2 正文");
     await clickText(cdp, "保存为新版本（v2）");
-    await sleep(500);
+    await sleep(450);
     assert.equal(items.find((entry) => entry.id === "item-0")?.version, 2, "服务端必须生成 v2");
-    assert.equal(
-      versionsByItem.get("item-0")?.find((entry) => entry.version === 1)?.content,
-      "条目 0 的正文",
-      "当前版本修订不得改写历史 v1 正文",
-    );
 
-    // 下架 → 浮条出现 → 首次撤销慢且失败（不得显示已撤销，服务端保持 retired）→ 点重试恢复 active。
+    // 第二次连续编辑必须自动推进到基于 v2（无 409 冲突）。
+    await clickText(cdp, "编辑正文（基于 v2）");
+    await setInputValue(cdp, "[aria-label='编辑正文']", "浏览器连续修订后的 v3 正文");
+    await clickText(cdp, "保存为新版本（v3）");
+    await sleep(450);
+    assert.equal(items.find((entry) => entry.id === "item-0")?.version, 3, "连续二次修订必须推进到 v3");
+    assert.equal(versionsByItem.get("item-0")?.find((v) => v.version === 1)?.content, "条目 0 的正文", "历史 v1 正文绝不能被改写");
+
+    // 切换到历史 v1：不得暴露基于 v1 的编辑按钮，且能通过「切到当前版本」回到 v3。
+    await clickText(cdp, "v1 · 人工维护 maintainer");
+    await sleep(300);
+    const v1State = await cdp.evaluate(`(() => ({
+      hasOldEdit: [...document.querySelectorAll("button")].some((b) => (b.textContent || "").includes("编辑正文（基于 v1）")),
+      body: document.body.textContent ?? "",
+    }))()`);
+    assert.equal(v1State.hasOldEdit, false, "历史非生效版本不得暴露编辑入口");
+    assert.match(String(v1State.body), /正在查看历史版本 v1/u);
+    assert.match(String(v1State.body), /条目 0 的正文/u);
+    await clickText(cdp, "切到当前版本");
+    await sleep(300);
+
+    // 下架 → 返回目录后浮条依然存活 → 慢失败 → 重试恢复 active。
     await clickText(cdp, "下架知识");
-    assert.equal(items.find((entry) => entry.id === "item-0")?.status, "retired", "服务端必须落盘 retired");
+    assert.equal(items.find((entry) => entry.id === "item-0")?.status, "retired");
+    await clickText(cdp, "返回目录");
+    assert.equal(await cdp.evaluate(`Boolean(document.querySelector(".ds-undo-pill"))`), true, "点击返回目录后 UndoBar 必须继续存活");
     state.failNextRestore = true;
     state.restoreDelayMs = 250;
-    await cdp.evaluate(`(() => {
-      document.querySelector(".ds-undo-pill .ds-undo-btn")?.click();
-    })()`);
+    await cdp.evaluate(`(() => { document.querySelector(".ds-undo-pill .ds-undo-btn")?.click(); })()`);
     await sleep(60);
     const pendingSnap = await cdp.evaluate(`(() => ({
       status: document.querySelector(".ds-undo-pill")?.getAttribute("data-undo-status") ?? "",
       text: document.querySelector(".ds-undo-pill")?.textContent ?? "",
     }))()`);
-    assert.equal(pendingSnap.status, "pending", "慢响应期间必须保持 pending 而非抢先已撤销");
+    assert.equal(pendingSnap.status, "pending");
     assert.doesNotMatch(String(pendingSnap.text), /已撤销|已恢复上次状态/u);
     await sleep(450);
     const errorSnap = await cdp.evaluate(`(() => ({
       status: document.querySelector(".ds-undo-pill")?.getAttribute("data-undo-status") ?? "",
       text: document.querySelector(".ds-undo-pill")?.textContent ?? "",
     }))()`);
-    assert.equal(errorSnap.status, "error", "撤销失败必须停留在 error 状态并可重试");
+    assert.equal(errorSnap.status, "error");
     assert.match(String(errorSnap.text), /撤销失败/u);
-    assert.match(String(errorSnap.text), /重试/u);
-    assert.equal(items.find((entry) => entry.id === "item-0")?.status, "retired", "撤销失败后服务端仍为 retired");
-
+    assert.equal(items.find((entry) => entry.id === "item-0")?.status, "retired");
     state.restoreDelayMs = 0;
+    await cdp.evaluate(`(() => { document.querySelector(".ds-undo-pill .ds-undo-btn")?.click(); })()`);
+    await sleep(450);
+    assert.equal(items.find((entry) => entry.id === "item-0")?.status, "active");
+
+    // 再次下架并直接刷新页面（清空内存回执）：retired 条目必须显示「恢复生效」而不是「下架知识」。
     await cdp.evaluate(`(() => {
-      document.querySelector(".ds-undo-pill .ds-undo-btn")?.click();
+      [...document.querySelectorAll("[aria-label='知识目录'] button")].find((b) => (b.textContent || "").includes("条目 0"))?.click();
     })()`);
     await sleep(450);
-    assert.equal(items.find((entry) => entry.id === "item-0")?.status, "active", "重试成功后服务端恢复 active");
-
-    // 再次下架 → 手动关闭浮条 → 浮条消失但页内「撤销下架」仍保留且可恢复服务端状态。
     await clickText(cdp, "下架知识");
     assert.equal(items.find((entry) => entry.id === "item-0")?.status, "retired");
-    await cdp.evaluate(`(() => { document.querySelector("[aria-label='关闭撤销提示']")?.click(); })()`);
-    await sleep(250);
-    const afterDismiss = await cdp.evaluate(`(() => ({
-      barVisible: Boolean(document.querySelector(".ds-undo-pill")),
-      inPageRestoreVisible: [...document.querySelectorAll("button")].some((b) => (b.textContent || "").trim() === "撤销下架"),
-    }))()`);
-    assert.equal(afterDismiss.barVisible, false, "手动关闭后浮条必须收起");
-    assert.equal(afterDismiss.inPageRestoreVisible, true, "关闭浮条不得移除页内撤销下架入口");
-    await clickText(cdp, "撤销下架");
-    assert.equal(items.find((entry) => entry.id === "item-0")?.status, "active", "页内恢复按钮必须能恢复服务端状态");
-    console.log("[knowledge-browser] 场景 5 通过：修订不改历史版、撤销失败提示与重试、关闭浮条保留恢复入口均以服务端状态通过");
+    await openUrl(cdp, `${projectUrl}?item=item-0`, 1280, "[aria-label='知识详情'] h1", "重载后的已下架条目详情");
+    const retiredAfterReload = await cdp.evaluate(`(() => {
+      const labels = [...document.querySelectorAll("button")].map((b) => (b.textContent ?? "").trim());
+      return { hasArchive: labels.includes("下架知识"), hasRestore: labels.includes("恢复生效") };
+    })()`);
+    assert.equal(retiredAfterReload.hasArchive, false, "重载后的 retired 条目不得再显示下架知识");
+    assert.equal(retiredAfterReload.hasRestore, true, "重载后的 retired 条目必须显示恢复生效");
+    await clickText(cdp, "恢复生效");
+    assert.equal(items.find((entry) => entry.id === "item-0")?.status, "active", "重载后点击恢复生效必须恢复服务端状态");
+    console.log("[knowledge-browser] 场景 5 通过：项目视角连续修订、历史版只读、跨返回目录 UndoBar 与重载恢复均通过");
 
-    console.log("[knowledge-browser] 全部场景通过");
+    // 场景 6（任务视角 /projects/:id/tasks/:canvasId?tab=report）：
+    // 验证任务视角固定展示 v1、就地编辑当前版本（v3→v4）不改写任务固定 v1、就地新建自动归属本项目、下架/撤销与筛选焦点恢复。
+    const taskReportUrl = `http://127.0.0.1:${port}/projects/${PROJECT_ID}/tasks/${CANVAS_ID}?tab=report`;
+    await openUrl(cdp, taskReportUrl, 1280, "[aria-label='本任务关联知识'] button", "任务报告页关联知识分区");
+    await setInputValue(cdp, "[aria-label='筛选任务知识']", "条目 0");
+    await sleep(300);
+    await cdp.evaluate(`(() => {
+      [...document.querySelectorAll("[aria-label='本任务关联知识'] button")].find((b) => (b.textContent || "").includes("任务固定 v1"))?.click();
+    })()`);
+    await waitForSelector(cdp, "[data-task-pinned-content]", "任务固定历史版本内容");
+    const taskBefore = await cdp.evaluate(`(() => ({
+      pinned: document.querySelector("[data-task-pinned-content]")?.textContent ?? "",
+      current: document.querySelector("[data-task-current-content]")?.textContent ?? "",
+    }))()`);
+    assert.equal(taskBefore.pinned.trim(), "条目 0 的正文", "任务视角必须锁定展示历史 v1 正文");
+    assert.equal(taskBefore.current.trim(), "浏览器连续修订后的 v3 正文", "任务视角同时显示当前最新 v3 正文");
+
+    await clickText(cdp, "编辑当前版本（基于 v3）");
+    await setInputValue(cdp, "[aria-label='编辑当前正文']", "任务视角就地修订的 v4 正文");
+    await clickText(cdp, "保存为新版本（v4）");
+    await sleep(500);
+    assert.equal(items.find((entry) => entry.id === "item-0")?.version, 4, "任务视角修订必须将服务端推进到 v4");
+    const taskAfter = await cdp.evaluate(`(() => ({
+      pinned: document.querySelector("[data-task-pinned-content]")?.textContent ?? "",
+      current: document.querySelector("[data-task-current-content]")?.textContent ?? "",
+    }))()`);
+    assert.equal(taskAfter.pinned.trim(), "条目 0 的正文", "任务视角修订当前版本绝不能改写任务固定历史 v1 正文");
+    assert.equal(taskAfter.current.trim(), "任务视角就地修订的 v4 正文");
+
+    // 任务视角就地新建（自动归属当前项目，无需选择项目）。
+    await clickText(cdp, "新建知识");
+    await setInputValue(cdp, "[aria-label='任务知识标题']", "任务页新建知识");
+    await setInputValue(cdp, "[aria-label='任务知识正文']", "自动绑定当前任务项目的正文");
+    await clickText(cdp, "提交新建");
+    await sleep(400);
+    assert.ok(items.some((entry) => entry.project_id === PROJECT_ID && entry.title === "任务页新建知识"), "任务视角新建必须自动落入当前项目");
+
+    // 任务视角下架 → UndoBar 撤销失败 → 重试恢复 active → 收起详情保留筛选与焦点。
+    await clickText(cdp, "下架知识");
+    assert.equal(items.find((entry) => entry.id === "item-0")?.status, "retired");
+    state.failNextRestore = true;
+    await cdp.evaluate(`(() => { document.querySelector(".ds-undo-pill .ds-undo-btn")?.click(); })()`);
+    await sleep(400);
+    assert.equal(await cdp.evaluate(`document.querySelector(".ds-undo-pill")?.getAttribute("data-undo-status")`), "error");
+    assert.equal(items.find((entry) => entry.id === "item-0")?.status, "retired");
+    await cdp.evaluate(`(() => { document.querySelector(".ds-undo-pill .ds-undo-btn")?.click(); })()`);
+    await sleep(400);
+    assert.equal(items.find((entry) => entry.id === "item-0")?.status, "active");
+    await clickText(cdp, "收起详情");
+    const taskReturn = await cdp.evaluate(`(() => ({
+      filter: document.querySelector("[aria-label='筛选任务知识']")?.value ?? "",
+      focused: document.activeElement?.textContent ?? "",
+    }))()`);
+    assert.equal(taskReturn.filter, "条目 0", "收起任务知识详情必须保留筛选词");
+    assert.ok(String(taskReturn.focused).includes("条目 0"), "收起任务知识详情必须恢复条目焦点");
+    console.log("[knowledge-browser] 场景 6 通过：任务视角固定历史版、就地修订/新建/撤销与筛选焦点恢复全部通过");
+
+    // 场景 7（全局视角 /knowledge）：
+    // 跨项目列表（项目 A + 项目 B）、真实滚动恢复（saved > 0）、项目筛选保留、选归属项目就地新建、修订与跨返回目录 UndoBar。
+    const globalUrl = `http://127.0.0.1:${port}/knowledge`;
+    await openUrl(cdp, globalUrl, 1280, "[aria-label='全局知识目录'] button", "全局跨项目知识目录");
+    const globalProjectsSeen = await cdp.evaluate(`document.querySelector("[aria-label='全局知识目录']")?.textContent ?? ""`);
+    assert.ok(globalProjectsSeen.includes("项目 A") && globalProjectsSeen.includes("项目 B"), "全局视角必须同时展示多个授权项目");
+
+    // 全局视角真实滚动恢复（saved > 0）。
+    const globalOpened = await cdp.evaluate(`(async () => {
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      const scroller = document.querySelector("[data-knowledge-scroller]");
+      const rows = [...document.querySelectorAll("[aria-label='全局知识目录'] button")].filter((b) => b.querySelector("strong"));
+      const target = rows[rows.length - 1];
+      const expectedTitle = target.querySelector("strong")?.textContent ?? "";
+      target.scrollIntoView({ block: "center" });
+      await wait(100);
+      const saved = scroller.scrollTop;
+      target.click();
+      await wait(500);
+      return { saved, expectedTitle };
+    })()`);
+    assert.ok(Number(globalOpened.saved) > 0, `全局视角滚动量必须 > 0（saved=${globalOpened.saved}）`);
+    await clickText(cdp, "返回目录");
+    const globalRestore = await cdp.evaluate(`(() => ({
+      restored: document.querySelector("[data-knowledge-scroller]")?.scrollTop ?? 0,
+      focusText: document.activeElement?.textContent ?? "",
+    }))()`);
+    assert.ok(Math.abs(Number(globalRestore.restored) - Number(globalOpened.saved)) <= 2, "全局视角返回目录必须恢复滚动位置");
+    assert.ok(String(globalRestore.focusText).includes(String(globalOpened.expectedTitle)), "全局视角返回目录必须恢复焦点");
+
+    // 全局视角按关键字筛选项目 B → 打开 → 修订 → 下架 → 返回目录 UndoBar 恢复且保留搜索词。
+    await setInputValue(cdp, "[aria-label='搜索全局知识']", "项目B鉴权");
+    await sleep(400);
+    await cdp.evaluate(`(() => {
+      [...document.querySelectorAll("[aria-label='全局知识目录'] button")].find((b) => (b.textContent || "").includes("项目B鉴权基线"))?.click();
+    })()`);
+    await sleep(450);
+    await clickText(cdp, "编辑正文（基于 v1）");
+    await setInputValue(cdp, "[aria-label='编辑正文']", "全局视角修订后的项目 B 正文");
+    await clickText(cdp, "保存为新版本（v2）");
+    await sleep(450);
+    assert.equal(items.find((entry) => entry.id === "item-b-0")?.version, 2, "全局视角修订必须写入项目 B 服务端 v2");
+    await clickText(cdp, "下架知识");
+    assert.equal(items.find((entry) => entry.id === "item-b-0")?.status, "retired");
+    await clickText(cdp, "返回目录");
+    assert.equal(await cdp.evaluate(`document.querySelector("[aria-label='搜索全局知识']")?.value`), "项目B鉴权", "全局视角返回目录必须保留搜索词");
+    assert.equal(await cdp.evaluate(`Boolean(document.querySelector(".ds-undo-pill"))`), true, "全局视角返回目录后 UndoBar 必须存活");
+    await cdp.evaluate(`(() => { document.querySelector(".ds-undo-pill .ds-undo-btn")?.click(); })()`);
+    await sleep(450);
+    assert.equal(items.find((entry) => entry.id === "item-b-0")?.status, "active", "全局视角 UndoBar 必须恢复项目 B 服务端状态");
+
+    // 全局视角清空搜索后通过「归属项目」SearchableSelect 在项目 B 新建知识。
+    await setInputValue(cdp, "[aria-label='搜索全局知识']", "");
+    await sleep(300);
+    await clickText(cdp, "新建知识");
+    await cdp.evaluate(`(() => { document.querySelector("[aria-label='归属项目']")?.click(); })()`);
+    await sleep(250);
+    await cdp.evaluate(`(() => {
+      [...document.querySelectorAll("[role='listbox'] [role='option'], [role='listbox'] button")].find((el) => (el.textContent || "").includes("项目 B"))?.click();
+    })()`);
+    await sleep(250);
+    await setInputValue(cdp, "[aria-label='知识标题']", "全局视角新建项目B知识");
+    await setInputValue(cdp, "[aria-label='知识正文']", "跨项目视角新建并写入项目 B 的正文");
+    await clickText(cdp, "提交新建");
+    await sleep(500);
+    assert.ok(items.some((entry) => entry.project_id === PROJECT_B_ID && entry.title === "全局视角新建项目B知识"), "全局视角新建必须按所选归属项目写入项目 B");
+    console.log("[knowledge-browser] 场景 7 通过：全局视角跨项目检索、滚动焦点恢复、就地新建/修订/撤销全部通过");
+
+    console.log("[knowledge-browser] 全部三视角场景通过");
   } finally {
     await browser.close();
+    server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
   }
 }
 
-export { run, startServer, PROJECT_ID };
+export { run, startServer, PROJECT_ID, PROJECT_B_ID, CANVAS_ID };
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  // 窄屏场景在同一页面里用设备度量模拟，最后一步会设置 375px。
   run().catch((error) => {
     console.error("[knowledge-browser] FAILED:", error);
     process.exit(1);

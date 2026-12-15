@@ -46,7 +46,7 @@ export interface MaintenanceInput {
   selectedId: string | null;
   versionId: string | null;
   refreshKey: number;
-  onSelectItem: (itemId: string) => void;
+  onSelectItem: (itemId: string, projectId?: string) => void;
   onSelectVersion?: (versionId: string) => void;
   onRefresh: () => void;
 }
@@ -100,8 +100,9 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
   // 拆开「可恢复资格 archiveReceipts」与「短时浮条已关闭 dismissedArchiveReceipts」：
   // 关掉浮条只收起短时提示，不删页内「撤销下架」恢复入口。
   const archiveSeqRef = useRef(0);
-  const [archiveReceipts, setArchiveReceipts] = useState<Record<string, { receiptId: string }>>({});
+  const [archiveReceipts, setArchiveReceipts] = useState<Record<string, { receiptId: string; projectId: string; itemId: string; title: string }>>({});
   const [dismissedArchiveReceipts, setDismissedArchiveReceipts] = useState<Record<string, string>>({});
+  const [latestArchiveKey, setLatestArchiveKey] = useState<string | null>(null);
   const [itemActionBusy, setItemActionBusy] = useState(false);
   const [itemActionNotice, setItemActionNotice] = useState<string | null>(null);
   const [itemActionError, setItemActionError] = useState<string | null>(null);
@@ -126,17 +127,41 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
   const busyKey = (project: string, itemId: string | null | undefined) => `${project}:${itemId ?? ""}`;
   const editBusy = Boolean(busyEdits[busyKey(projectId, editDraft?.itemId ?? selectedId)]);
   const draftKey = useMemo(() => generatedLogicalKey(draftTitle, draftSuffix), [draftTitle, draftSuffix]);
-  const canUndoArchive = useCallback((itemId: string) => Boolean(archiveReceipts[itemId]), [archiveReceipts]);
-  const undoBarReceiptId = useCallback((itemId: string) => archiveReceipts[itemId]?.receiptId ?? null, [archiveReceipts]);
-  const isUndoBarOpen = useCallback((itemId: string) => {
-    const receipt = archiveReceipts[itemId];
-    return Boolean(receipt && dismissedArchiveReceipts[itemId] !== receipt.receiptId);
-  }, [archiveReceipts, dismissedArchiveReceipts]);
-  const dismissUndoBar = useCallback((itemId: string) => {
-    const receipt = archiveReceipts[itemId];
+  const canUndoArchive = useCallback(
+    (itemId: string, targetProject = projectId) => Boolean(archiveReceipts[busyKey(targetProject, itemId)]),
+    [archiveReceipts, projectId],
+  );
+  const undoBarReceiptId = useCallback(
+    (itemId: string, targetProject = projectId) => archiveReceipts[busyKey(targetProject, itemId)]?.receiptId ?? null,
+    [archiveReceipts, projectId],
+  );
+  const isUndoBarOpen = useCallback((itemId: string, targetProject = projectId) => {
+    const key = busyKey(targetProject, itemId);
+    const receipt = archiveReceipts[key];
+    return Boolean(receipt && dismissedArchiveReceipts[key] !== receipt.receiptId);
+  }, [archiveReceipts, dismissedArchiveReceipts, projectId]);
+  const dismissUndoBar = useCallback((itemId: string, targetProject = projectId) => {
+    const key = busyKey(targetProject, itemId);
+    const receipt = archiveReceipts[key];
     if (!receipt) return;
-    setDismissedArchiveReceipts((map) => ({ ...map, [itemId]: receipt.receiptId }));
-  }, [archiveReceipts]);
+    setDismissedArchiveReceipts((map) => ({ ...map, [key]: receipt.receiptId }));
+  }, [archiveReceipts, projectId]);
+  const activeUndoTarget = useMemo(() => {
+    if (selectedId) {
+      const selectedKey = busyKey(projectId, selectedId);
+      const selectedReceipt = archiveReceipts[selectedKey];
+      if (selectedReceipt && dismissedArchiveReceipts[selectedKey] !== selectedReceipt.receiptId) {
+        return selectedReceipt;
+      }
+    }
+    if (latestArchiveKey) {
+      const latest = archiveReceipts[latestArchiveKey];
+      if (latest && (!projectId || latest.projectId === projectId) && dismissedArchiveReceipts[latestArchiveKey] !== latest.receiptId) {
+        return latest;
+      }
+    }
+    return null;
+  }, [archiveReceipts, dismissedArchiveReceipts, latestArchiveKey, projectId, selectedId]);
 
   const currentProject = useRef(projectId);
   const selectedIdRef = useRef(selectedId);
@@ -144,41 +169,42 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
   currentProject.current = projectId;
 
   // 提交成功后的处理：判断草稿是否被继续编辑过、必要时保留草稿并换新标识。
-  const settleCreate = useCallback((requestProject: string, snapshot: { title: string; content: string },
+  const settleCreate = useCallback((requestProject: string, draftOwnerProject: string, snapshot: { title: string; content: string },
     itemRef: string, suffixAfterSubmit: string): void => {
-    const current = draftsRef.current[requestProject];
+    const current = draftsRef.current[draftOwnerProject];
     const unchanged = !current || (current.title === snapshot.title && current.content === snapshot.content);
     setDrafts((map) => {
       if (unchanged) {
         const next = { ...map };
-        delete next[requestProject];
+        delete next[draftOwnerProject];
         return next;
       }
-      const kept = map[requestProject];
+      const kept = map[draftOwnerProject];
       if (!kept) return map;
-      return { ...map, [requestProject]: { ...kept, suffix: suffixAfterSubmit } };
+      return { ...map, [draftOwnerProject]: { ...kept, suffix: suffixAfterSubmit } };
     });
-    if (currentProject.current !== requestProject) {
-      patchSubmit(requestProject, { busy: false, notice: "新建知识成功（已在对应项目保存）" });
+    if (currentProject.current !== draftOwnerProject) {
+      patchSubmit(draftOwnerProject, { busy: false, notice: "新建知识成功（已在对应项目保存）" });
       return;
     }
     if (!unchanged) {
-      patchSubmit(requestProject, { busy: false, notice: "上一次提交已成功；当前草稿已保留，可继续提交" });
+      patchSubmit(draftOwnerProject, { busy: false, notice: "上一次提交已成功；当前草稿已保留，可继续提交" });
       return;
     }
-    patchSubmit(requestProject, { busy: false, notice: "新建知识成功，已打开该条目" });
-    onSelectItem(itemRef);
+    patchSubmit(draftOwnerProject, { busy: false, notice: "新建知识成功，已打开该条目" });
+    onSelectItem(itemRef, requestProject);
     onRefresh();
   }, [patchSubmit, onSelectItem, onRefresh]);
 
-  const submitCreate = useCallback(() => {
-    const requestProject = projectId;
+  const submitCreate = useCallback((overrideProjectId?: string) => {
+    const draftOwnerProject = projectId;
+    const requestProject = typeof overrideProjectId === "string" && overrideProjectId ? overrideProjectId : projectId;
     const snapshot = { title: draftTitle, content: draftContent };
-    patchSubmit(requestProject, { busy: true, notice: null, error: null });
+    patchSubmit(draftOwnerProject, { busy: true, notice: null, error: null });
     projectKnowledgeApi.create(requestProject, {
       kind: "memory", logical_key: draftKey, title: draftTitle.trim(), content: draftContent,
-    }).then((result) => settleCreate(requestProject, snapshot, result.item_ref, newSuffix()))
-      .catch((error) => patchSubmit(requestProject, { busy: false, error: formatKnowledgeError(error) }));
+    }).then((result) => settleCreate(requestProject, draftOwnerProject, snapshot, result.item_ref, newSuffix()))
+      .catch((error) => patchSubmit(draftOwnerProject, { busy: false, error: formatKnowledgeError(error) }));
   }, [projectId, draftTitle, draftContent, draftKey, patchSubmit, settleCreate]);
 
   const editRequest = useRef<{ requestId: number; projectId: string; itemId: string } | null>(null);
@@ -193,7 +219,8 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
     const keptDraft = Boolean(next && next !== editDraftRef.current);
     keepRebasedDraft.current = keptDraft;
     setEditDraft(next);
-    if (keptDraft) onSelectVersion?.(result.version_ref);
+    // 无论草稿是否收起，保存成功后都把视图版本推进到刚生成的最新版本，避免停留在旧版触发二次编辑 409。
+    onSelectVersion?.(result.version_ref);
     setEditNotice(`已生成 v${result.version}`);
     onRefresh();
   }, [onRefresh, onSelectVersion]);
@@ -227,19 +254,21 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
       .finally(() => { editBusyRef.current = false; });
   }, [projectId, editDraft, settleEdit, failEdit]);
 
-  const archiveItem = useCallback(async (itemId: string): Promise<void> => {
+  const archiveItem = useCallback(async (itemId: string, title = ""): Promise<void> => {
     const requestProject = projectId;
+    const key = busyKey(requestProject, itemId);
     setItemActionBusy(true);
     setItemActionNotice(null);
     setItemActionError(null);
     try {
       await projectKnowledgeApi.archive(requestProject, itemId);
-      const receiptId = `${itemId}:${Date.now()}:${++archiveSeqRef.current}`;
-      setArchiveReceipts((map) => ({ ...map, [itemId]: { receiptId } }));
+      const receiptId = `${key}:${Date.now()}:${++archiveSeqRef.current}`;
+      setArchiveReceipts((map) => ({ ...map, [key]: { receiptId, projectId: requestProject, itemId, title } }));
+      setLatestArchiveKey(key);
       setDismissedArchiveReceipts((map) => {
-        if (!(itemId in map)) return map;
+        if (!(key in map)) return map;
         const next = { ...map };
-        delete next[itemId];
+        delete next[key];
         return next;
       });
       if (currentProject.current === requestProject && selectedIdRef.current === itemId) {
@@ -258,20 +287,22 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
     }
   }, [projectId, onRefresh]);
 
-  const restoreItem = useCallback(async (itemId: string): Promise<void> => {
-    const requestProject = projectId;
+  const restoreItem = useCallback(async (itemId: string, targetProject?: string): Promise<void> => {
+    const requestProject = targetProject ?? projectId;
+    const key = busyKey(requestProject, itemId);
     setItemActionBusy(true);
     setItemActionNotice(null);
     setItemActionError(null);
     try {
       await projectKnowledgeApi.restore(requestProject, itemId);
-      setArchiveReceipts((map) => { const next = { ...map }; delete next[itemId]; return next; });
+      setArchiveReceipts((map) => { const next = { ...map }; delete next[key]; return next; });
       setDismissedArchiveReceipts((map) => {
-        if (!(itemId in map)) return map;
+        if (!(key in map)) return map;
         const next = { ...map };
-        delete next[itemId];
+        delete next[key];
         return next;
       });
+      setLatestArchiveKey((current) => (current === key ? null : current));
       if (currentProject.current === requestProject && selectedIdRef.current === itemId) {
         setItemActionNotice("已恢复生效。");
       }
@@ -297,7 +328,7 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
     createOpen, setCreateOpen, draftTitle, setDraftTitle, draftContent, setDraftContent, draftKey,
     createBusy, createNotice, createError, submitCreate,
     editDraft, setEditDraft, editActive, editBusy, editNotice, editError, submitEdit, openEdit,
-    archiveReceipts, canUndoArchive, isUndoBarOpen, undoBarReceiptId, dismissUndoBar,
+    archiveReceipts, canUndoArchive, isUndoBarOpen, undoBarReceiptId, dismissUndoBar, activeUndoTarget,
     undoBusy: itemActionBusy, itemActionBusy, itemActionNotice, itemActionError,
     archiveItem, restoreItem, undoArchive: restoreItem,
   };

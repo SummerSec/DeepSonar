@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, TaskReportUnavailableError, type ProjectFindingReportItem, type TaskReport, type TaskReportAvailability } from "./api";
 import { canAccessAnyScope } from "./permissions";
 import { FindingReportList } from "./FindingReportList";
+import { TaskKnowledgeSection } from "./components/TaskKnowledgeSection";
 import { MarkdownView } from "./MarkdownView";
 import { CitationChip } from "./components/interactions/CitationChip";
 import { ScrollSpyToc } from "./components/interactions/ScrollSpyToc";
@@ -460,6 +461,7 @@ export function ReportPanel({
             ? <EmptyState title="正在读取 Finding 报告" />
             : <FindingReportList items={findingReports} onOpenFinding={onOpenFinding} />}
         </section>
+        <TaskKnowledgeSection projectId={projectId} canvasId={canvasId} />
       </div>
     </div>
   );
