@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import fs, { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -210,6 +211,57 @@ test("项目包在两套数据库和独立文件目录之间复查原件", { ski
       assert.equal(after.status,"cancelled");
       assert.equal(after.artifact_uri,null);
       await assert.rejects(access(join(transferRoot(),"exports",id+".deepsonarpack")),{code:"ENOENT"});
+    });
+  }
+  for (const failure of ["ENOSPC", "EEXIST"]) {
+    await t.test(`报告写入失败 ${failure} 时回滚项目，只清理本次创建的文件`, async () => {
+      const request = await upload(refs);
+      assert.equal((await post(request + "/preview", {})).statusCode, 200);
+      const before = await sql`SELECT id FROM projects ORDER BY id`;
+      const reports = async () => (await fs.readdir(join(dir, "target"), { recursive: true, withFileTypes: true }))
+        .filter(entry => entry.isFile()).map(entry => join(entry.parentPath, entry.name)).sort();
+      const existing = await reports();
+      const targets: string[] = [];
+      const originalOpen = fs.open;
+      const handles: fs.FileHandle[] = [];
+      fs.open = async (path, flags, mode) => {
+        if (!String(path).endsWith("/report.md") || targets.push(String(path)) !== 2) {
+          return originalOpen(path, flags, mode);
+        }
+        assert.equal(flags, "wx");
+        if (failure === "EEXIST") {
+          await fs.writeFile(path, "保留已有文件", { flag: "wx" });
+          return originalOpen(path, flags, mode);
+        }
+        const file = await originalOpen(path, flags, mode);
+        handles.push(file);
+        file.writeFile = async () => {
+          await file.write("部分字节");
+          throw Object.assign(new Error("模拟磁盘空间不足"), { code: failure });
+        };
+        return file;
+      };
+      syncBuiltinESMExports();
+      try {
+        const result = await post(request + "/apply", { mode: "create_new" });
+        assert.equal(result.statusCode, 400, result.payload);
+      } finally {
+        fs.open = originalOpen;
+        syncBuiltinESMExports();
+      }
+      if (failure === "ENOSPC") assert.equal(handles[0]?.fd, -1);
+      assert.equal(targets.length, 2);
+      const state = (await get(request)).json();
+      assert.equal(state.status, "failed");
+      assert.equal(state.error_code, failure);
+      assert.match(state.error, failure === "ENOSPC" ? /存储空间不足/ : /未被覆盖/);
+      assert.ok(!state.error.includes(dir));
+      assert.deepEqual(await sql`SELECT id FROM projects ORDER BY id`, before);
+      if (failure === "EEXIST") {
+        assert.equal(await readFile(targets[1]!, "utf8"), "保留已有文件");
+        existing.push(targets[1]!);
+      }
+      assert.deepEqual(await reports(), existing.sort());
     });
   }
   for (const change of ["缺件","改字节","改版本映射","删去引用","篡改声明"]) {
