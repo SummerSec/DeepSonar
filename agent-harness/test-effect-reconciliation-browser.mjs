@@ -303,11 +303,11 @@ function startServer() {
 async function waitForText(cdp, pattern, timeoutMs = 12_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const text = await cdp.evaluate("document.body.textContent ?? ''");
+    const text = await cdp.evaluate("document.body?.textContent ?? ''");
     if (pattern.test(String(text))) return String(text);
     await sleep(150);
   }
-  const last = await cdp.evaluate("document.body.textContent ?? ''");
+  const last = await cdp.evaluate("document.body?.textContent ?? ''");
   throw new Error(`Timed out waiting for ${pattern}; body snippet=${String(last).slice(0, 400)}`);
 }
 
