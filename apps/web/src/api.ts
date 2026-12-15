@@ -275,6 +275,15 @@ export class AssetReadError extends Error {
   }
 }
 
+async function readReportPart(reportId: string, part: "citations" | "markdown", signal: AbortSignal) {
+  const res = await fetch(`/api/reports/${encodeURIComponent(reportId)}/${part}`, { headers: authHeaders(), cache: "no-store", signal });
+  if (res.ok) return res;
+  if (res.status === 401) throw new AssetReadError("登录已失效，请重新登录。");
+  if (res.status === 403) throw new AssetReadError("当前账号无权读取这版报告。");
+  if (res.status === 404) throw new AssetReadError(part === "markdown" ? "找不到该版报告正文。" : "找不到对应的报告记录。");
+  throw new AssetReadError(part === "markdown" ? "报告正文暂时无法读取。" : "引用清单暂时无法读取。", "retry");
+}
+
 async function readAsset(path: string, signal?: AbortSignal): Promise<Response> {
   const res = await fetch(`/api${path}`, { headers: authHeaders(), cache: "no-store", signal });
   if (res.ok) return res;
@@ -287,13 +296,18 @@ async function readAsset(path: string, signal?: AbortSignal): Promise<Response> 
     case "asset_version_conflict": throw new AssetReadError("文件已更新，请刷新目录后重新选择。", "refresh");
     case "asset_integrity_mismatch": throw new AssetReadError("内容校验不一致，已停止读取。请联系项目管理员。");
     case "asset_quarantined": throw new AssetReadError("文件已隔离，暂时无法查看或下载。");
-    case "asset_archived": throw new AssetReadError("文件已归档。若原消息附有此文件，可从该消息查看。");
+    case "asset_archived": throw new AssetReadError("文件已归档。可从原消息或报告的引用查看。");
     default: throw new AssetReadError("暂时无法复查，请稍后重试。", "retry");
   }
 }
 
-function attachmentPath(canvasId: string, messageId: string, versionId: string) {
-  return `/canvases/${canvasId}/messages/${messageId}/attachments/${versionId}`;
+export type AttachmentOwner = { reportId: string } | { canvasId: string; messageId: string };
+
+export function attachmentPath(owner: AttachmentOwner, versionId: string) {
+  const version = encodeURIComponent(versionId);
+  return "reportId" in owner
+    ? `/reports/${encodeURIComponent(owner.reportId)}/citations/${version}`
+    : `/canvases/${encodeURIComponent(owner.canvasId)}/messages/${encodeURIComponent(owner.messageId)}/attachments/${version}`;
 }
 
 export interface SharedAssetUpdateBody {
@@ -423,12 +437,20 @@ export interface CanvasBroadcastPage {
 
 export type CanvasHumanMessageStatus = "planned" | "injected" | "acknowledged" | "unknown" | "failed";
 
-export interface CanvasHumanMessageAttachment {
+export interface HistoricalFile {
   version_id: string;
   filename: string;
-  workspace_path: string;
   content_sha256: string;
   bytes: number;
+  version?: number;
+  reference_only?: boolean;
+  source_instance_id?: string | null;
+  source_project_id?: string | null;
+  source_version_id?: string | null;
+}
+
+export interface CanvasHumanMessageAttachment extends HistoricalFile {
+  workspace_path: string;
 }
 
 export interface CanvasHubResumeInfo {
@@ -1347,6 +1369,8 @@ export interface GlobalSettings {
 }
 
 export interface DataExportRow {
+  asset_history?: AssetHistorySummary | null;
+  download_allowed?: boolean;
   id: string;
   project_id: string;
   preset: string;
@@ -1373,7 +1397,26 @@ export interface DataImportRow {
   created_at: string;
 }
 
+export interface AssetHistorySummary {
+  mode: "references_only" | "with_originals";
+  messages: number;
+  reports: number;
+  unrecorded_reports: number;
+  references: number;
+  originals: number;
+  original_bytes: number;
+}
+
+export interface ProjectExportBody {
+  preset: "configuration" | "project_full" | "evidence_archive" | "custom";
+  modules?: string[];
+  allow_active_jobs?: boolean;
+  include_blobs?: boolean;
+  credentials?: { mode?: "excluded" | "metadata" };
+}
+
 export interface ImportPreview {
+  asset_history?: AssetHistorySummary;
   compatible: boolean;
   kind?: "platform" | string;
   source: { project_name?: string; project_id?: string; app_version?: string };
@@ -2349,7 +2392,7 @@ export interface LoginResult {
   expires_at: string;
 }
 
-async function send<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function send<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   // 无 body 时不要带 application/json，否则 Fastify 会因空 JSON body 直接 400
   // （FST_ERR_CTP_EMPTY_JSON_BODY）—— 凭据测试/同步/取消/归档等无参 POST 都会踩中
   const headers: Record<string, string> = { ...authHeaders() };
@@ -2358,7 +2401,7 @@ async function send<T>(method: string, path: string, body?: unknown): Promise<T>
     headers["content-type"] = "application/json";
     payload = JSON.stringify(body);
   }
-  const res = await fetch(`/api${path}`, { method, headers, body: payload });
+  const res = await fetch(`/api${path}`, { method, headers, body: payload, signal });
   if (!res.ok) {
     let errorBody: ApiErrorBody | null = null;
     try {
@@ -2653,12 +2696,12 @@ export const api = {
       })),
     };
   },
-  previewMessageAttachment: async (canvasId: string, messageId: string, versionId: string, signal: AbortSignal) => {
-    const res = await readAsset(`${attachmentPath(canvasId, messageId, versionId)}/preview`, signal);
+  previewAttachment: async (path: string, signal: AbortSignal) => {
+    const res = await readAsset(`${path}/preview`, signal);
     return res.json() as Promise<MessageAttachmentPreview>;
   },
-  downloadMessageAttachment: async (canvasId: string, messageId: string, versionId: string, signal: AbortSignal) => {
-    const res = await readAsset(`${attachmentPath(canvasId, messageId, versionId)}/content`, signal);
+  downloadAttachment: async (path: string, signal: AbortSignal) => {
+    const res = await readAsset(`${path}/content`, signal);
     return saveFileResponse(res, "attachment");
   },
   createCanvasMessage: async (canvasId: string, message: CreateCanvasHumanMessage) => {
@@ -2870,7 +2913,8 @@ export const api = {
     }
     await saveFileResponse(res, safeDownloadFilename(asset.logical_key.split("/").at(-1), "asset"));
   },
-  findingReport: (id: string) => get<FindingReport>(`/findings/${id}/report`),
+  findingReports: (id: string) =>
+    get<Pick<FindingReport, "id" | "version" | "status" | "summary_json" | "created_at" | "error">[]>(`/findings/${encodeURIComponent(id)}/reports`),
   createFindingReport: (id: string) =>
     send<{ dispatched: boolean; reason?: string; report_id?: string; job_id?: string; version?: number }>(
       "POST",
@@ -2992,12 +3036,9 @@ export const api = {
     send<{ ok: boolean; report_id: string }>("POST", `/canvases/${canvasId}/report/retry`),
   refreshReport: (canvasId: string) =>
     send<{ ok: boolean; report_id?: string; reason?: string }>("POST", `/canvases/${canvasId}/report/refresh`),
-  /** 报告 Markdown 正文（text/markdown；带认证头） */
-  reportMarkdown: async (reportId: string): Promise<string> => {
-    const res = await fetch(`/api/reports/${encodeURIComponent(reportId)}/markdown`, { headers: authHeaders() });
-    if (!res.ok) throw new Error(await responseErrorDetail(res));
-    return res.text();
-  },
+  reportCitations: async (id: string, signal: AbortSignal) =>
+    (await readReportPart(id, "citations", signal)).json() as Promise<{ recorded: boolean; items: HistoricalFile[] }>,
+  reportMarkdown: async (id: string, signal: AbortSignal) => (await readReportPart(id, "markdown", signal)).text(),
   /** 报告二进制下载（Bearer 不进 URL，成功后才触发 Blob 下载）。 */
   downloadReport: (reportId: string, format: "markdown" | "sarif"): Promise<void> =>
     downloadAuthenticatedFile(
@@ -3006,15 +3047,10 @@ export const api = {
     ),
   projectRoles: (projectId: string) => get<ProjectRole[]>(`/projects/${projectId}/roles`),
   /** 项目数据包导出 */
-  createExport: (
-    projectId: string,
-    body: {
-      preset: "configuration" | "project_full" | "evidence_archive" | "custom";
-      modules?: string[];
-      allow_active_jobs?: boolean;
-      credentials?: { mode?: "excluded" | "metadata" };
-    },
-  ) => send<DataExportRow>("POST", `/projects/${projectId}/exports`, body),
+  previewExport: (projectId: string, body: ProjectExportBody, signal: AbortSignal) =>
+    send<{ modules: string[]; asset_history: AssetHistorySummary | null }>("POST", `/projects/${projectId}/exports/preview`, body, signal),
+  createExport: (projectId: string, body: ProjectExportBody) =>
+    send<DataExportRow>("POST", `/projects/${projectId}/exports`, body),
   listExports: (projectId: string) => get<DataExportRow[]>(`/projects/${projectId}/exports`),
   /** 平台配置导出（全局规则 / 角色 / Skill 源等） */
   createPlatformExport: (body?: {
@@ -3024,10 +3060,16 @@ export const api = {
   }) => send<DataExportRow>("POST", `/platform/exports`, body ?? { preset: "platform_full" }),
   listPlatformExports: () => get<DataExportRow[]>(`/platform/exports`),
   getExport: (id: string) => get<DataExportRow>(`/exports/${id}`),
-  downloadExport: async (id: string): Promise<Blob> => {
-    const res = await fetch(`/api/exports/${id}/download`, { headers: authHeaders() });
-    if (!res.ok) throw new Error(`download -> ${res.status}`);
-    return res.blob();
+  downloadExport: async (id: string): Promise<void> => {
+    const res = await fetch(`/api/exports/${id}/download`, { headers: authHeaders(), cache: "no-store" });
+    if (res.status === 403) throw new Error("当前账号无权下载该数据包。");
+    if (res.status === 410) throw new Error("数据包已过期，请重新导出。");
+    if (res.status === 409) {
+      const data = await res.json().catch(() => null);
+      throw new Error(data?.error_code === "ASSET_HISTORY_INVALID" ? data.error : "数据包暂时不可下载，请检查状态或重新导出。");
+    }
+    if (!res.ok) throw new Error(await responseErrorDetail(res));
+    return saveFileResponse(res, `export-${id}.deepsonarpack`);
   },
   cancelExport: (id: string) => send<DataExportRow>("POST", `/exports/${id}/cancel`),
   deleteExport: (id: string) => send<{ ok: boolean }>("DELETE", `/exports/${id}`),
