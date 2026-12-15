@@ -986,17 +986,15 @@ if (!testDatabaseUrl) {
       // 真实 HTTP 鉴权与收口门联动
       const prevAuth = process.env.DEEPSONAR_AUTH_REQUIRED;
       process.env.DEEPSONAR_AUTH_REQUIRED = "true";
-      const [{ default: Fastify }, { registerJobControlRoutes }, { registerEffectSettlementRoutes }, { authHook, generateToken }, { getTaskReportAvailability }] = await Promise.all([
+      const [{ default: Fastify }, { registerJobControlRoutes }, { authHook, generateToken }, { getTaskReportAvailability }] = await Promise.all([
         import("fastify"),
         import("../job-control/routes.js"),
-        import("../job-control/effect-settlement-routes.js"),
         import("../../auth.js"),
         import("../../report.js"),
       ]);
       const httpApp = Fastify({ logger: false });
       httpApp.addHook("onRequest", authHook);
       registerJobControlRoutes(httpApp);
-      registerEffectSettlementRoutes(httpApp);
       await httpApp.ready();
       const adminTok = generateToken();
       const opTok = generateToken();
@@ -1020,7 +1018,7 @@ if (!testDatabaseUrl) {
         assert.equal(jobJson.effect_reconciliation.usage_awaiting_verification.length, 25);
 
         const availBefore = await getTaskReportAvailability(canvasId);
-        assert.equal(availBefore.reason, "unsettled_effect");
+        assert.equal(availBefore.blockers.includes("unsettled_effect"), true);
         assert.equal(availBefore.blocking_effects?.length, 1);
         assert.equal(availBefore.blocking_effects?.[0]?.effect_row_id, unmatchedUnknown.id);
         assert.equal(availBefore.usage_awaiting_verification?.length, 20);
