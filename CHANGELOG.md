@@ -9,14 +9,14 @@
 
 ### 修复
 
-- **观测沙箱事务外销毁、清理围栏跨事务强绑定与高频外键锁冲突修复**：将 `destroyObservedRuntime` 的有界沙箱销毁移出第二阶段事务（先在首事务提交旧凭据撤销与带唯一 `prepare_id` 的 `host_cleanup=pending` 围栏，释放数据库连接与 `canvases` / `jobs` / `worker_sandbox_leases` 行锁后再执行销毁，第二事务重核同一份 pending 围栏与最新 `job.runtime_process` 观测审计未变化后结清，围栏缺失、被替换或出现更新观测时拒绝用旧返回值收口并保留未确认状态，独立 `unknown` 效果保持不变），保持 `DEEPSONAR_DB_POOL_MAX` 默认值 `10` 不变并在隔离 PostgreSQL 中以 `max=1` 单连接池验证消除重入自锁；同步将高频热路径（Gateway 准入/签发、续做预算、Attempt 效果登记、进程观测与失败收口）对 `jobs` / `job_attempts` 的行锁由 `FOR UPDATE` 调整为 `FOR NO KEY UPDATE`，消除与并发 `traffic_evidence_records` 外键写入交叉引发的 `40P01` 死锁（#1654）。
+- **观测沙箱事务外销毁、清理围栏跨事务强绑定与热路径外键锁冲突收紧**：将 `destroyObservedRuntime` 的有界沙箱销毁移出第二阶段事务（先在首事务提交旧凭据撤销与带唯一 `prepare_id` 的 `host_cleanup=pending` 围栏，释放数据库连接与 `canvases` / `jobs` / `worker_sandbox_leases` 行锁后再执行销毁，第二事务重核同一份 pending 围栏与最新 `job.runtime_process` 观测审计未变化后结清，围栏缺失、被替换或出现更新观测时拒绝用旧返回值收口并保留未确认状态，独立 `unknown` 效果保持不变），保持 `DEEPSONAR_DB_POOL_MAX` 默认值 `10` 不变并在隔离 PostgreSQL 中以 `max=1` 单连接池验证消除重入自锁；同步将高频热路径（Gateway 准入/签发、续做预算、Attempt 效果登记、进程观测与失败收口）对 `jobs` / `job_attempts` 的行锁由 `FOR UPDATE` 调整为 `FOR NO KEY UPDATE`，避免上述已覆盖热路径与并发 `traffic_evidence_records` 外键写入（`FOR KEY SHARE`）直接冲突（已在隔离 PostgreSQL 验证指定并发外键写入不阻塞，不宣称消除所有宿主机与锁序的 `40P01`，也不替代生产实测，#1654）。
 - **Dispatcher 失败路径先清理已观测沙箱再推进 Plan v2**：新增 `destroyObservedRuntimeBeforeFail` 与 `finishObservedRuntimeCleanupInTx`，使 Dispatcher 在 `failExecution` 标终态前先对已观测活跃沙箱执行围栏与事务外销毁，并在 `failExecution` 同事务内、`advancePlanTaskAfterTerminalJob` 之前完成 `agent_run` 结算；已确认清理的子任务失败按精确 `task_failed` 与 `stopped_job_id` 记录（不再误报为 `unknown_external_effect`），真实销毁失败或围栏过期仍保留 `unknown` 与 `unknown_external_effect`（#1654）。
 - **OpenSandbox PTY 未建连握手瞬态失败有界重试**：新增 `isRetryablePtyConnectFailure` 与 `openOpenSandboxPtyWithConnectRetry`（最多 3 次、退避 250ms / 750ms）并接入 `opensandbox-sdk-client.ts` `runAsync`，严格限定仅在 `phase="connect"`、`connection_lifetime_ms=null`（未建连、未发送 stdin）、非宿主主动终止/关闭且旧 PTY 已收到 `DELETE` 2xx 确认清理时重试；`create_error`、未确认清理与已建连 `phase="stream"` 保持严格不重试（本修复仅覆盖未建连握手重试，不关闭 #1339 或 #1309，#1654）。
 
 ### 升级
 
 - **数据库基线与 `v0.8.7` 保持一致（Schema 92）**：本版本未修改 `database/schema.sql` 与 `SCHEMA_VERSION`；已处于 `v0.8.7`（Schema 92）的实例可按同基线不可变平台镜像方式升级（无需重建表结构）；仍处于 Schema 91（`v0.8.5` / `v0.8.6`）及更早版本的非空库升级前仍须先备份、验证备份可还原，并遵循 `v0.8.7` 升级说明中的受控候选库重建路径与未验收边界。
-- **OpenSandbox Server 容器切换说明**：受控维护升级（`platform-upgrade apply`）仅升级 `scheduler`、`web`、`image-admission` 三项应用面服务，不会自动重建独立执行面 overlay（`deploy/docker-compose.opensandbox.prod.yml`）中的 `opensandbox` 容器；如需将既有宿主机上的 `deepsonar-opensandbox` 切换至 `1.3.1`，须先备份 OpenSandbox 持久卷再通过 `deploy.sh` / `deploy.ps1` 或显式双 `-f` 的 `docker compose up -d opensandbox` 重建。
+- **OpenSandbox Server 容器切换与回退安全前置**：受控维护升级（`platform-upgrade apply`）仅升级 `scheduler`、`web`、`image-admission` 三项应用面服务，不会自动重建独立执行面 overlay（`deploy/docker-compose.opensandbox.prod.yml`）中的 `opensandbox` 容器，且本版本未包含 OpenSandbox 自动停机备份/回滚编排（见独立演进议题）。既有宿主机在未验收既有 SQLite 原地升级前不建议裸重建切换 `1.3.1`；如需切换，必须按 [OpenSandbox 升级专题](docs/OPENSANDBOX_1_2_UPGRADE.md) 完整执行：先排空在途任务并停服、对 OpenSandbox 持久卷执行一致备份并验证可还原、再完成执行面切换；若需回退至 `1.3.0`，必须同步恢复升级前 SQLite 备份，禁止让 `1.3.0` 读取已由 `1.3.1` 迁移的持久卷。
 - 首次安装、升级与核对同版本不可变平台镜像 digest 时，须以对应 GitHub Release 附件 `runtime-image-registry.json`（`platform` 段）为准，勿依赖 tag 快照内的 `deploy/.env.example`。本轮工程验收在 GitHub Actions 隔离环境（含单连接池清理回归、三种过期围栏回归、Plan v2 预清理与外键并发插入 PostgreSQL 回归）完成，生产宿主机部署与真实模型/OpenSandbox 生产流量未执行实测。
 
 ## [0.8.7] - 2026-12-15
