@@ -1,14 +1,9 @@
 import { Check, DownloadSimple, PencilSimple, SpinnerGap, Trash, X } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { api, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPreview } from "../api";
+import { api, AssetReadError, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPreview } from "../api";
+import { formatBytes } from "../shared-asset-display";
 import { MarkdownView } from "../MarkdownView";
-
-function formatBytes(value: number): string {
-  if (value < 1024) return `${value} B`;
-  if (value < 1024 ** 2) return `${(value / 1024).toFixed(1)} KB`;
-  return `${(value / 1024 ** 2).toFixed(1)} MB`;
-}
 
 function formatJsonPreview(raw: string): string {
   try {
@@ -23,6 +18,7 @@ export function SharedAssetDetailDrawer({
   writable,
   initialEditing = false,
   onClose,
+  onRefresh,
   onUpdated,
   onDeleted,
 }: {
@@ -30,16 +26,20 @@ export function SharedAssetDetailDrawer({
   writable: boolean;
   initialEditing?: boolean;
   onClose: () => void;
+  onRefresh: () => void;
   onUpdated: (updated: SharedAsset) => void;
   onDeleted: (result: SharedAssetDeleteResult) => void;
 }) {
   const [preview, setPreview] = useState<SharedAssetPreview | null>(null);
   const [loading, setLoading] = useState(true);
+  const [retry, setRetry] = useState(0);
+  const [readError, setReadError] = useState<AssetReadError | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [rawMarkdown, setRawMarkdown] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draftSummary, setDraftSummary] = useState(asset.labels_json?.summary ?? "");
   const [draftContent, setDraftContent] = useState("");
+  const [downloading, setDownloading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -47,20 +47,22 @@ export function SharedAssetDetailDrawer({
   useEffect(() => {
     let active = true;
     setLoading(true);
+    setPreview(null);
+    setReadError(null);
     setError(null);
     setConfirmDelete(false);
     setDraftSummary(asset.labels_json?.summary ?? "");
-    api.previewSharedAsset(asset.id)
+    api.previewSharedAsset(asset)
       .then((res) => {
         if (!active) return;
         setPreview(res);
         setDraftContent(res.content ?? "");
         setEditing(Boolean(initialEditing && writable));
       })
-      .catch((err) => { if (active) setError(err instanceof Error ? err.message : String(err)); })
+      .catch((err) => { if (active) setReadError(AssetReadError.from(err)); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [asset.id, asset.version, asset.labels_json, initialEditing, writable]);
+  }, [asset, initialEditing, writable, retry]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -71,6 +73,21 @@ export function SharedAssetDetailDrawer({
   }, [onClose]);
 
   const canEditContent = Boolean(writable && preview?.previewable && !preview.truncated);
+
+  async function download() {
+    if (downloading) return;
+    setDownloading(true);
+    setReadError(null);
+    try {
+      await api.downloadSharedAsset(asset);
+    } catch (err) {
+      const failure = AssetReadError.from(err);
+      if (failure.action !== "retry") setPreview(null);
+      setReadError(failure);
+    } finally {
+      setDownloading(false);
+    }
+  }
 
   const handleSave = async () => {
     setSaving(true);
@@ -98,7 +115,11 @@ export function SharedAssetDetailDrawer({
       const result = await api.deleteSharedAsset(asset.id);
       onDeleted(result);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (err instanceof AssetReadError) {
+        setConfirmDelete(false);
+        setPreview(null);
+        setReadError(err);
+      } else setError(err instanceof Error ? err.message : String(err));
       setDeleting(false);
     }
   };
@@ -135,15 +156,17 @@ export function SharedAssetDetailDrawer({
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
-            {writable && !editing && (
+            {writable && preview && !editing && (
               <button type="button" onClick={() => setEditing(true)} className="ds-chip-btn">
                 <PencilSimple size={14} />编辑
               </button>
             )}
-            <button type="button" onClick={() => void api.downloadSharedAsset(asset)} className="ds-chip-btn">
-              <DownloadSimple size={14} />下载
-            </button>
-            {writable && (
+            {preview && (
+              <button type="button" aria-disabled={downloading} onClick={() => void download()} className="ds-chip-btn">
+                <DownloadSimple size={14} />{downloading ? "下载中…" : readError?.action === "retry" ? "重试下载" : "下载"}
+              </button>
+            )}
+            {writable && preview && (
               <button
                 type="button"
                 onClick={() => setConfirmDelete((current) => !current)}
@@ -166,7 +189,8 @@ export function SharedAssetDetailDrawer({
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4 space-y-4">
           {error && <div role="alert" className="ds-inline-alert">{error}</div>}
 
-          {confirmDelete && (
+          {readError && <div role="alert" className="ds-inline-alert">{readError.message}</div>}
+          {confirmDelete && preview && (
             <div className="rounded-xl border border-red-400/30 bg-red-400/10 p-3.5 text-[13px]">
               <p className="font-medium text-[var(--text)]">确认删除「{asset.logical_key}」？</p>
               <p className="mt-1 text-[12px] text-[var(--muted)]">
@@ -181,7 +205,7 @@ export function SharedAssetDetailDrawer({
             </div>
           )}
 
-          {!editing && (asset.labels_json?.summary || extraLabels.length > 0) && (
+          {preview && !editing && (asset.labels_json?.summary || extraLabels.length > 0) && (
             <div className="rounded-xl border border-[var(--line)] bg-[var(--surface-tint)] p-3 text-[12px] space-y-1.5">
               {asset.labels_json?.summary && (
                 <div>
@@ -203,6 +227,9 @@ export function SharedAssetDetailDrawer({
             <div className="flex items-center justify-center gap-2 py-12 text-[13px] text-[var(--muted)]">
               <SpinnerGap size={16} className="animate-spin" />正在加载预览…
             </div>
+          ) : !preview ? (
+            readError?.action === "refresh" ? <button type="button" className="ds-chip-btn" onClick={onRefresh}>刷新目录</button>
+              : readError?.action === "retry" && <button type="button" className="ds-chip-btn" onClick={() => setRetry(n => n + 1)}>重新查阅</button>
           ) : editing ? (
             <div className="space-y-3">
               <label className="ds-field">
@@ -272,7 +299,7 @@ export function SharedAssetDetailDrawer({
           ) : (
             <div className="rounded-xl border border-[var(--line)] bg-[var(--surface-tint)] p-6 text-center space-y-3">
               <p className="text-[13px] text-[var(--muted)]">{preview?.reason ?? "该文件不支持在线预览，请下载查看。"}</p>
-              <button type="button" onClick={() => void api.downloadSharedAsset(asset)} className="ds-primary-btn">
+              <button type="button" aria-disabled={downloading} onClick={() => void download()} className="ds-primary-btn">
                 <DownloadSimple size={15} />下载完整文件（{formatBytes(Number(asset.bytes))}）
               </button>
             </div>

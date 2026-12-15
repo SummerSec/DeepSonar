@@ -1,17 +1,12 @@
 import { DownloadSimple, Eye, FileArrowUp, LockSimple, MagnifyingGlass, PencilSimple, SpinnerGap, Trash, X } from "@phosphor-icons/react";
 import { useCallback, useEffect, useState } from "react";
-import { api, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPolicy } from "./api";
+import { api, AssetReadError, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPolicy } from "./api";
+import { formatBytes } from "./shared-asset-display";
 import { useAuth } from "./auth";
 import { SharedAssetDetailDrawer } from "./components/SharedAssetDetailDrawer";
 import { canAccessAnyScope } from "./permissions";
 
 const PAGE_SIZE = 50;
-
-function formatBytes(value: number): string {
-  if (value < 1024) return `${value} B`;
-  if (value < 1024 ** 2) return `${(value / 1024).toFixed(1)} KB`;
-  return `${(value / 1024 ** 2).toFixed(1)} MB`;
-}
 
 function AssetRows({
   assets,
@@ -19,6 +14,7 @@ function AssetRows({
   pendingDeleteId,
   busy,
   onInspect,
+  onRefresh,
   onEdit,
   onRequestDelete,
   onConfirmDelete,
@@ -29,11 +25,26 @@ function AssetRows({
   pendingDeleteId: string | null;
   busy: boolean;
   onInspect: (asset: SharedAsset) => void;
+  onRefresh: () => void;
   onEdit?: (asset: SharedAsset) => void;
   onRequestDelete?: (asset: SharedAsset) => void;
   onConfirmDelete?: (asset: SharedAsset) => void;
   onCancelDelete?: () => void;
 }) {
+  const [downloading, setDownloading] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<{ versionId: string; error: AssetReadError } | null>(null);
+  async function download(asset: SharedAsset) {
+    if (downloading) return;
+    setDownloading(asset.id);
+    setDownloadError(null);
+    try {
+      await api.downloadSharedAsset(asset);
+    } catch (err) {
+      setDownloadError({ versionId: asset.version_id, error: AssetReadError.from(err) });
+    } finally {
+      setDownloading(null);
+    }
+  }
   if (!assets.length) return <p className="py-6 text-center text-[13px] text-[var(--muted)]">暂无数据文件</p>;
   return (
     <div className="divide-y divide-[var(--line)]">
@@ -89,12 +100,13 @@ function AssetRows({
                 )}
                 <button
                   type="button"
+                  aria-disabled={!!downloading}
                   title="下载文件"
                   aria-label={`下载 ${asset.logical_key}`}
-                  onClick={() => void api.downloadSharedAsset(asset)}
+                  onClick={() => void download(asset)}
                   className="rounded-md p-2 text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
                 >
-                  <DownloadSimple size={15} />
+                  {downloading === asset.id ? <span role="status">下载中…</span> : <DownloadSimple size={15} />}
                 </button>
                 {writable && onRequestDelete && (
                   <button
@@ -109,6 +121,14 @@ function AssetRows({
                 )}
               </div>
             </div>
+            {downloadError?.versionId === asset.version_id && (
+              <div role="alert" className="ds-inline-alert">
+                {downloadError.error.message}
+                {downloadError.error.action === "refresh" && (
+                  <button type="button" className="ds-chip-btn" onClick={() => { setDownloadError(null); onRefresh(); }}>刷新目录</button>
+                )}
+              </div>
+            )}
             {confirming && onConfirmDelete && onCancelDelete && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-400/30 bg-red-400/10 px-3 py-2 text-[12px]">
                 <span className="text-[var(--text)]">
@@ -185,9 +205,16 @@ export function SharedAssetsPanel({ projectId }: { projectId: string | null }) {
       if (selected?.asset.id === asset.id) setSelected(null);
       setNotice(res.mode === "archived" ? (res.reason ?? "已转为归档并移出活跃列表。") : `已删除 ${asset.logical_key}。`);
       await loadPage(0, true, appliedQuery);
-    } catch (e) { setError(e instanceof Error ? e.message : String(e)); } finally { setBusy(false); }
+    } catch (e) {
+      if (e instanceof AssetReadError) {
+        setPendingDeleteId(null);
+        await loadPage(0, true, appliedQuery);
+      }
+      setError(e instanceof Error ? e.message : String(e));
+    } finally { setBusy(false); }
   };
 
+  const refresh = () => { setSelected(null); void loadPage(0, true, appliedQuery); };
   return (
     <div className="ds-settings-column">
       <section className="ds-surface">
@@ -289,6 +316,7 @@ export function SharedAssetsPanel({ projectId }: { projectId: string | null }) {
             writable={writable}
             pendingDeleteId={pendingDeleteId}
             busy={busy}
+            onRefresh={refresh}
             onInspect={(asset) => setSelected({ asset, editing: false })}
             onEdit={(asset) => setSelected({ asset, editing: true })}
             onRequestDelete={(asset) => setPendingDeleteId((cur) => cur === asset.id ? null : asset.id)}
@@ -316,6 +344,7 @@ export function SharedAssetsPanel({ projectId }: { projectId: string | null }) {
           asset={selected.asset}
           writable={writable}
           initialEditing={selected.editing}
+          onRefresh={refresh}
           onClose={() => setSelected(null)}
           onUpdated={(updated) => {
             setSelected({ asset: updated, editing: false });
@@ -349,6 +378,7 @@ export function FindingSharedAssets({ findingId }: { findingId: string }) {
       setHasMore(page.items.length === PAGE_SIZE);
     } catch (e) { if (isLive()) setError(String(e)); } finally { if (isLive()) setBusy(false); }
   }, [findingId]);
+  const refresh = () => { setSelected(null); void loadPage(0, true); };
   useEffect(() => { let live = true; void loadPage(0, true, () => live); return () => { live = false; }; }, [loadPage]);
   return (
     <section className="mt-6" aria-label="Finding 只读工作包">
@@ -366,6 +396,7 @@ export function FindingSharedAssets({ findingId }: { findingId: string }) {
             writable={false}
             pendingDeleteId={null}
             busy={false}
+            onRefresh={refresh}
             onInspect={(asset) => setSelected(asset)}
           />
           {hasMore && (
@@ -379,6 +410,7 @@ export function FindingSharedAssets({ findingId }: { findingId: string }) {
         <SharedAssetDetailDrawer
           asset={selected}
           writable={false}
+          onRefresh={refresh}
           onClose={() => setSelected(null)}
           onUpdated={() => {}}
           onDeleted={() => {}}

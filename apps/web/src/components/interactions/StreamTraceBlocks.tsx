@@ -1,6 +1,7 @@
-import { Brain, CaretDown, Check, CircleNotch, Clock, File, WarningCircle, Wrench, X } from "@phosphor-icons/react";
+import { Brain, CaretDown, Check, CircleNotch, Clock, WarningCircle, Wrench, X } from "@phosphor-icons/react";
 import { Bot, Radio, User } from "kubai-icons-react";
 import { useEffect, useState } from "react";
+import { MessageAttachments } from "../MessageAttachments";
 import type { CanvasHumanMessage } from "../../api";
 import { humanMessageStatusLabel } from "../../human-messages";
 import type { StreamBlock, StreamKindFilter } from "../../LiveStream";
@@ -226,16 +227,7 @@ export function UserMessageCard({
       ) : (
         <div className="ds-pi-msg-body">
           <MarkdownView markdown={block.text || "（无正文）"} controls={false} scrollable={false} />
-          {ledgerMessage && ledgerMessage.attachments.length > 0 && (
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {ledgerMessage.attachments.map((att) => (
-                <span key={att.version_id} className="ds-pi-file-chip">
-                  <File size={11} />
-                  <span>{att.filename ?? att.logical_key ?? att.version_id}</span>
-                </span>
-              ))}
-            </div>
-          )}
+          {ledgerMessage && <MessageAttachments message={ledgerMessage} />}
           {ledgerMessage?.ack_summary && (
             <div className="mt-1.5 font-mono text-[10px] text-[var(--badge-success)]">
               Agent 确认摘要：{ledgerMessage.ack_summary}
