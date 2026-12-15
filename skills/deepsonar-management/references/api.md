@@ -205,10 +205,10 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 | GET | /canvases/:id/report | tasks:read | 任务报告元数据（status / markdown_uri / sarif_uri） |
 | GET | /canvases/:id/reports | tasks:read | 画布任务报告版本历史 |
 | GET | /projects/:id/reports | tasks:read | 项目报告聚合（按任务编组总报告版本 + confirmed Finding 独立报告；可选 `canvas_id`） |
-| GET | /reports/:id/citations | tasks:read 或 findings:read | 按报告类型授权。`recorded` 为假表示未记录，`items` 列出定稿引用及来源，`reference_only` 表示无本地原件 |
-| GET | /reports/:id/citations/:versionId/preview | 报告读权限 + assets:read | 校验原引用和完整字节，平台来源还需启用项目平台策略 |
-| GET | /reports/:id/citations/:versionId/content | 报告读权限 + assets:read | 重新判权并下载同一版本，隔离或校验失败拒绝交付 |
-| GET | /reports/:id/markdown | tasks:read 或 findings:read | **非 JSON attachment**，`text/markdown; charset=utf-8`，`Content-Disposition: attachment; filename="report-<id>.md"` |
+| GET | /reports/:id/citations | report:read | 任务报告检查 `tasks:read`，单项报告检查 `findings:read`。`recorded` 为假表示未记录，`items` 列出定稿引用及来源，`reference_only` 表示无本地原件 |
+| GET | /reports/:id/citations/:versionId/preview | report:read + assets:read | 校验原引用和完整字节，平台来源还需启用项目平台策略 |
+| GET | /reports/:id/citations/:versionId/content | report:read + assets:read | 重新判权并下载同一版本，隔离或校验失败拒绝交付 |
+| GET | /reports/:id/markdown | report:read | 任务报告检查 `tasks:read`，单项报告检查 `findings:read`。**非 JSON attachment**，`text/markdown; charset=utf-8`，`Content-Disposition: attachment; filename="report-<id>.md"` |
 | GET | /reports/:id/sarif | tasks:read | **非 JSON attachment**，`application/sarif+json; charset=utf-8`，`Content-Disposition: attachment; filename="report-<id>.sarif"` |
 | POST | /canvases/:id/report/retry | jobs:control | 仅 `failed` 可重试，否则 409 |
 | GET | /canvases/:id/report/availability | tasks:read | 报告可生成性投影：缺什么输入、是否冻结可投影；`GET /canvases/:id/report` 为 404 时同一份 availability 随错误返回 |
