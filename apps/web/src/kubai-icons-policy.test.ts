@@ -1,6 +1,7 @@
 /**
- * 前端 Kubai Icons 与动效可访问性守卫：
- * 把 .agents/skills/kubai-icons/SKILL.md 与 Web 动效规范中可机检的边界固化为 CI 断言。
+ * 前端 Kubai Icons 静态边界守卫与动效文件级提醒：
+ * 把 .agents/skills/kubai-icons/SKILL.md 中可静态校验的边界固化为 CI 断言；
+ * 其中的 prefers-reduced-motion 检查仅为文件级存在性提醒，不替代浏览器真实 Reduce Motion 行为验收。
  */
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
@@ -69,8 +70,19 @@ function findKubaiIconAttrViolations(source: string): string[] {
   return violations;
 }
 
-function cssDefinesKeyframesWithoutReducedMotion(css: string): boolean {
-  return /@keyframes\b/.test(css) && !/prefers-reduced-motion/.test(css);
+function stripCssComments(css: string): string {
+  return css.replace(/\/\*[\s\S]*?\*\//g, "");
+}
+
+/**
+ * 文件级存在性检查：忽略注释后判断含 @keyframes 的样式文件是否至少声明了
+ * `@media (...prefers-reduced-motion: ...)` 块。
+ * 注意：该检查无法证明文件中每个新动效在运行时都已正确停止或降级，
+ * 仅作防遗漏提醒，不替代隔离环境 / 浏览器 Reduce Motion 实测。
+ */
+function cssDefinesKeyframesWithoutReducedMotionMedia(css: string): boolean {
+  const active = stripCssComments(css);
+  return /@keyframes\b/.test(active) && !/@media\b[^{]*prefers-reduced-motion\s*:/.test(active);
 }
 
 test("专属品牌、画布轮廓与 CLI 图标资产不得引入 kubai-icons", () => {
@@ -125,15 +137,23 @@ test("Kubai 图标遵循主题颜色继承与无障碍边界（不传 color 或 
   );
 });
 
-test("声明 @keyframes 的样式文件必须包含 prefers-reduced-motion 规则", () => {
+test("文件级存在性提醒：声明 @keyframes 的样式文件须包含 prefers-reduced-motion 媒体查询（不替代真实动效降级验收）", () => {
   const cssFiles = walkFiles(webSrcRoot, (rel) => rel.endsWith(".css"));
   assert.ok(cssFiles.length > 0, "必须扫描到前端样式文件");
-  const missing = cssFiles.filter((rel) => cssDefinesKeyframesWithoutReducedMotion(readFileSync(path.join(webSrcRoot, rel), "utf8")));
-  assert.deepEqual(missing, [], "包含 @keyframes 的 CSS 必须声明 prefers-reduced-motion 降级");
+  const missing = cssFiles.filter((rel) => cssDefinesKeyframesWithoutReducedMotionMedia(readFileSync(path.join(webSrcRoot, rel), "utf8")));
+  assert.deepEqual(missing, [], "包含 @keyframes 的 CSS 缺少 @media (prefers-reduced-motion: ...) 声明");
 
-  assert.equal(cssDefinesKeyframesWithoutReducedMotion("@keyframes spin { to { transform: rotate(360deg); } }"), true);
+  assert.equal(cssDefinesKeyframesWithoutReducedMotionMedia("@keyframes spin { to { transform: rotate(360deg); } }"), true);
   assert.equal(
-    cssDefinesKeyframesWithoutReducedMotion("@keyframes spin { to { transform: rotate(360deg); } }\n@media (prefers-reduced-motion: reduce) { .s { animation: none; } }"),
+    cssDefinesKeyframesWithoutReducedMotionMedia("/* prefers-reduced-motion: reduce */\n@keyframes spin { to { transform: rotate(360deg); } }"),
+    true,
+  );
+  assert.equal(
+    cssDefinesKeyframesWithoutReducedMotionMedia("@keyframes spin { to { transform: rotate(360deg); } }\n@media (prefers-reduced-motion: reduce) { .s { animation: none; } }"),
+    false,
+  );
+  assert.equal(
+    cssDefinesKeyframesWithoutReducedMotionMedia("@keyframes spin { to { transform: rotate(360deg); } }\n@media (prefers-reduced-motion: no-preference) { .s { animation: spin 1s; } }"),
     false,
   );
 });
