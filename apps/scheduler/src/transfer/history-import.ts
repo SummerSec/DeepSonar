@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, open } from "node:fs/promises";
 import path from "node:path";
 import { config } from "../config.js";
 import { getSharedAssetBlobStore, sharedAssetBlobUri } from "../blob-store/index.js";
@@ -83,13 +83,27 @@ export async function importHistory(
     if (!canvas || (r.finding_id && !finding)) historyError("无法将原报告映射到导入的任务或单项记录。");
     reports[r.id] = id;
     const dir = path.posix.join(finding ? "finding-reports" : "reports", finding ?? canvas, "v"+r.version);
-    await mkdir(path.join(config.storage.blobDir, dir), { recursive: true });
     async function copy(suffix: string) {
       const uri = path.posix.join(dir, "report."+suffix);
       const target = path.join(config.storage.blobDir, uri);
-      await writeFile(target, pack.files.get(`reports/${r.id}.${suffix}`)!, { flag: "wx", mode: 0o600 });
-      createdFiles.push(target);
-      return uri;
+      try {
+        await mkdir(path.dirname(target), { recursive: true });
+        const file = await open(target, "wx", 0o600);
+        // 独占创建成功才归本次导入所有。写入中途失败时也必须回收。
+        createdFiles.push(target);
+        try {
+          await file.writeFile(pack.files.get(`reports/${r.id}.${suffix}`)!);
+        } finally {
+          await file.close();
+        }
+        return uri;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code ?? "REPORT_WRITE_FAILED";
+        const message = code === "ENOSPC" ? "存储空间不足，无法写入报告。请释放空间后重试。"
+          : code === "EEXIST" ? "报告文件已存在，已停止导入，原文件未被覆盖。"
+          : "报告写入失败，请检查目标存储后重试。";
+        throw Object.assign(new Error(message), { code });
+      }
     }
     const summary = { asset_citations_recorded: r.citations !== null, import_origin: {
       instance_id: data.instance_id, project_id: data.project_id, report_id: r.id,
