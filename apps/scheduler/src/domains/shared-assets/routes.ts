@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { audit, recordDurableAudit } from "../../audit.js";
@@ -11,12 +10,12 @@ import {
   createSharedAsset,
   deleteSharedAsset,
   listSharedAssets,
-  readSharedAssetBlob,
   sharedAssetMetadataEtag,
   updateSharedAsset,
   type SharedAssetScope,
 } from "./application.js";
 import { buildSharedAssetPreview } from "./preview.js";
+import { withVerifiedAssetRead } from "./verified-read.js";
 
 const Id = z.string().uuid();
 const ListQuery = z.object({
@@ -167,47 +166,73 @@ async function serveAsset(
         result: "denied", errorCode: "ASSETS_READ_REQUIRED" });
       return reply.code(403).send({ error: "查看附件需要资产读取权限", error_code: "ASSETS_READ_REQUIRED" });
     }
-    const asset = source === "attachment" ? await resolveAttachment(req)
-      : await resolveAsset(req, Id.parse((req.params as { id: string }).id));
+    const resolve = () => source === "attachment" ? resolveAttachment(req)
+      : resolveAsset(req, Id.parse((req.params as { id: string }).id));
+    const asset = await resolve();
     const entry = { action: `shared_asset.${operation}`, projectId: asset.project_id as string | null,
       resourceType: "shared_asset", resourceId: String(asset.id) };
     const reference = { version_id: asset.version_id, message_id: asset.message_id };
     const reject = async (code: string, result: "denied" | "error") => {
       await audit(req, { ...entry, result, errorCode: code, after: reference });
-      return reply.code(code === "asset_unavailable" ? 503 : 409).send({ error: code });
+      if (code === "asset_read_busy") reply.header("retry-after", "1");
+      return reply.code(code === "asset_unavailable" || code === "asset_read_busy" ? 503 : 409).send({ error: code });
     };
-    if (asset.status === "quarantined") return reject("asset_quarantined", "denied");
-    if (source === "current" && asset.status === "archived") return reject("asset_archived", "denied");
+    const blocked = (row: typeof asset) => {
+      if (row.status === "quarantined") return "asset_quarantined";
+      if (source === "current" && row.status === "archived") return "asset_archived";
+      return null;
+    };
+    const initial = blocked(asset);
+    if (initial) return reject(initial, "denied");
 
     const size = Number(asset.bytes);
     if (size !== Number(asset.blob_bytes) || (source === "attachment" &&
       (size !== Number(asset.attachment_bytes) || asset.content_sha256 !== asset.attachment_sha256))) {
       return reject("asset_integrity_mismatch", "error");
     }
-    const bytes = await readSharedAssetBlob(String(asset.blob_uri)).catch(() => null);
-    if (!bytes) return reject("asset_unavailable", "error");
-    // 只对本次已核验的同一份字节做截断或下载，不能仅校验预览范围。
-    if (bytes.length !== size || createHash("sha256").update(bytes).digest("hex") !== asset.content_sha256) {
-      return reject("asset_integrity_mismatch", "error");
+    const controller = new AbortController();
+    const abort = () => { if (!reply.raw.writableFinished) controller.abort(); };
+    if (reply.raw.destroyed) return;
+    reply.raw.once("close", abort);
+    try {
+      await withVerifiedAssetRead({
+        uri: String(asset.blob_uri), size, sha256: String(asset.content_sha256), operation, signal: controller.signal,
+      }, async (body) => {
+        if ("error" in body) return reject(body.error, "error");
+        const after = { ...reference, sha256: asset.content_sha256, bytes: size };
+        const contentType = String(asset.content_type);
+        const meta = { version: Number(asset.version), content_sha256: String(asset.content_sha256),
+          content_type: contentType, total_bytes: size };
+        const preview = "prefix" in body ? buildSharedAssetPreview(source === "attachment"
+          ? { ...meta, filename: String(asset.filename), version_id: String(asset.version_id) }
+          : { ...meta, id: String(asset.id), logical_key: String(asset.logical_key),
+              metadata_etag: sharedAssetMetadataEtag(meta.version, asset.labels_json) }, body.prefix) : null;
+
+        // 以提交响应前的最后一次查询为准。慢读期间不持有数据库锁，复查后不再等待存储或审计。
+        const live = await resolve();
+        if (controller.signal.aborted) return;
+        const denied = blocked(live);
+        if (denied) return reject(denied, "denied");
+        if (live.version_id !== asset.version_id) return reject("asset_version_conflict", "denied");
+        if ("file" in body) {
+          const name = source === "attachment" ? String(asset.filename) : String(asset.logical_key).split("/").at(-1) ?? "asset";
+          reply.header("content-type", contentType).header("content-length", size)
+            .header("x-shared-asset-version-id", String(asset.version_id))
+            .header("content-disposition", `attachment; filename*=UTF-8''${encodeURIComponent(name)}`)
+            .send(body.file.createReadStream({ start: 0, autoClose: false, signal: controller.signal }));
+        } else {
+          reply.send(preview);
+        }
+        await Promise.all([reply, audit(req, { ...entry, after: preview
+          ? { ...after, previewable: preview.previewable, truncated: preview.truncated } : after })]);
+      });
+    } finally {
+      reply.raw.off("close", abort);
     }
-    const after = { ...reference, sha256: asset.content_sha256, bytes: size };
-    const contentType = String(asset.content_type);
-    if (operation === "download") {
-      const name = source === "attachment" ? String(asset.filename) : String(asset.logical_key).split("/").at(-1) ?? "asset";
-      await audit(req, { ...entry, after });
-      return reply.header("content-type", contentType)
-        .header("x-shared-asset-version-id", String(asset.version_id))
-        .header("content-disposition", `attachment; filename*=UTF-8''${encodeURIComponent(name)}`).send(bytes);
-    }
-    const meta = { version: Number(asset.version), content_sha256: String(asset.content_sha256),
-      content_type: contentType, total_bytes: size };
-    const preview = buildSharedAssetPreview(source === "attachment"
-      ? { ...meta, filename: String(asset.filename), version_id: String(asset.version_id) }
-      : { ...meta, id: String(asset.id), logical_key: String(asset.logical_key),
-          metadata_etag: sharedAssetMetadataEtag(meta.version, asset.labels_json) }, bytes);
-    await audit(req, { ...entry, after: { ...after, previewable: preview.previewable, truncated: preview.truncated } });
-    return reply.send(preview);
-  } catch (error) { return errorReply(reply, error); }
+  } catch (error) {
+    if (!reply.sent && !reply.raw.destroyed) return errorReply(reply, error);
+    req.log.warn("共享资产响应中断，已停止读取");
+  }
 }
 
 export function registerSharedAssetRoutes(app: FastifyInstance): void {

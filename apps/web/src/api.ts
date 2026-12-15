@@ -283,6 +283,8 @@ async function readAsset(path: string, signal?: AbortSignal): Promise<Response> 
   if (res.status === 404) throw new AssetReadError("找不到对应的文件记录。");
   const body = await res.json().catch(() => null);
   switch (body?.error) {
+    case "asset_read_busy": throw new AssetReadError("文件读取繁忙，请稍后重试。", "retry");
+    case "asset_version_conflict": throw new AssetReadError("文件已更新，请刷新目录后重新选择。", "refresh");
     case "asset_integrity_mismatch": throw new AssetReadError("内容校验不一致，已停止读取。请联系项目管理员。");
     case "asset_quarantined": throw new AssetReadError("文件已隔离，暂时无法查看或下载。");
     case "asset_archived": throw new AssetReadError("文件已归档。若原消息附有此文件，可从该消息查看。");

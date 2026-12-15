@@ -74,8 +74,8 @@ const ErrorSchema = {
 };
 
 const AssetReadErrors = {
-  "409": { description: "资产状态不允许查阅，或原件与记录的长度、SHA-256 不一致", content: { "application/json": { schema: ErrorSchema } } },
-  "503": { description: "原件暂时不可用或平台维护中，可稍后重试", content: { "application/json": { schema: ErrorSchema } } },
+  "409": { description: "资产状态不允许查阅、读取中换版，或原件与记录的长度、SHA-256 不一致", content: { "application/json": { schema: ErrorSchema } } },
+  "503": { description: "原件暂时不可用、读取繁忙（asset_read_busy）或平台维护中，可稍后重试", content: { "application/json": { schema: ErrorSchema } } },
 };
 const AssetContentResponses = {
   "200": {
@@ -85,7 +85,7 @@ const AssetContentResponses = {
   },
   ...AssetReadErrors,
 };
-const AttachmentReadDescription = "同时需要 tasks:read 与 assets:read。按画布、消息、版本三者的关联复查发送时的项目附件。允许原引用读取归档版本，隔离时拒绝。每次先核对完整文件的长度和 SHA-256。";
+const AttachmentReadDescription = "同时需要 tasks:read 与 assets:read。按画布、消息、版本三者的关联复查发送时的项目附件。允许原引用读取归档版本，隔离时拒绝。按块核对完整文件的长度和 SHA-256，发送前复查资产状态。";
 const AttachmentPreviewSchema = {
   type: "object", additionalProperties: false,
   required: ["filename", "version_id", "version", "content_sha256", "content_type", "total_bytes", "previewable", "format", "truncated", "preview_bytes", "reason", "content"],
