@@ -31,12 +31,17 @@ export async function remoteNodeAction(request, testDependencies = {}) {
   const fs = await import("node:fs/promises");
   const path = await import("node:path");
   const { randomUUID } = await import("node:crypto");
-  const { execFile: exec } = await import("node:child_process");
+  const { execFile: exec, spawnSync } = await import("node:child_process");
   const { promisify } = await import("node:util");
   const execute = promisify(exec);
   const run = testDependencies.run ?? (async (args) => {
     try { return (await execute("docker", args, { timeout: 180_000, maxBuffer: 16 * 1024 * 1024 })).stdout; }
     catch { throw new Error("managed node Docker operation failed; target remains fenced"); }
+  });
+  const runBinary = testDependencies.runBinary ?? ((args, input) => {
+    const result = spawnSync("docker", args, { input, timeout: 180_000, maxBuffer: 64 * 1024 * 1024 });
+    if (result.error || result.status !== 0) throw new Error("managed node Docker operation failed; target remains fenced");
+    return result.stdout;
   });
   const { node, generation, action, inventoryBindingHash } = request;
   validateNodeInventory({ nodes: [node] });
@@ -83,7 +88,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     }
     return rows;
   }
-  await containers(compose);
+  const beforeRows = await containers(compose);
   if (action === "fence") {
     await run([...compose, "stop", ...services]);
     return { node_id: node.id, kind: node.kind, generation, binding_hash: binding, inventory_binding_hash: inventoryBindingHash, stopped: true };
@@ -119,6 +124,19 @@ export async function remoteNodeAction(request, testDependencies = {}) {
         { type: "bind", source: path.join(directory, "worker-register.mjs"), target: "/agent/worker-register.mjs", read_only: true },
         { type: "bind", source: path.join(directory, "worker-register-contract.mjs"), target: "/agent/worker-register-contract.mjs", read_only: true },
       ] };
+      if (request.opensandboxImage !== undefined) {
+        if (typeof request.opensandboxImage !== "string" || !/^docker\.io\/opensandbox\/server@sha256:[a-f0-9]{64}$/.test(request.opensandboxImage)) {
+          throw new Error("candidate opensandbox digest reference is required");
+        }
+        evidence.opensandbox_image = request.opensandboxImage;
+        overlay.services.opensandbox = { image: request.opensandboxImage };
+        if (existing.services["opensandbox-resource-preflight"]) {
+          overlay.services["opensandbox-resource-preflight"] = { image: request.opensandboxImage };
+        }
+      }
+      if (request.restoreOpensandboxBackupFromGeneration !== undefined && !/^[a-f0-9-]{36}$/.test(request.restoreOpensandboxBackupFromGeneration)) {
+        throw new Error("invalid opensandbox rollback backup generation");
+      }
     } else {
       let databaseUrl = request.databaseUrl;
       if (request.databaseIdentity !== undefined) {
@@ -153,8 +171,113 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     const requestHash = sha(JSON.stringify(evidence));
     if (metadata && metadata.request_hash !== requestHash) throw new Error("generation already bound to a different candidate");
     await run([...compose, "stop", ...services]);
+    if (node.kind === "worker" && request.opensandboxImage) {
+      const beforeOpenSandbox = beforeRows.find(row => row.Config?.Labels?.["com.docker.compose.service"] === "opensandbox");
+      const osMounts = (beforeOpenSandbox?.Mounts ?? []).filter(mount => mount?.Destination === "/var/lib/opensandbox");
+      const declaresDataVolume = (existing.services.opensandbox?.volumes ?? []).some(v =>
+        typeof v === "string" ? v.includes(":/var/lib/opensandbox") : v?.target === "/var/lib/opensandbox");
+      const workerMountSpec = (mount, readonly) => {
+        if (mount.Type === "volume" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,255}$/.test(mount.Name ?? "")) {
+          return `type=volume,source=${mount.Name},target=/opensandbox-data${readonly ? ",readonly" : ""}`;
+        }
+        if (mount.Type === "bind" && typeof mount.Source === "string" && mount.Source && !/[,\r\n\0]/.test(mount.Source)) {
+          return `type=bind,source=${mount.Source},target=/opensandbox-data${readonly ? ",readonly" : ""}`;
+        }
+        throw new Error("worker opensandbox storage mount unsupported");
+      };
+      const verifyWorkerArchive = (helperImage, bytes, expectedSha) => {
+        if (!Buffer.isBuffer(bytes) || !bytes.length) throw new Error("worker opensandbox backup archive is empty");
+        const digest = sha(bytes);
+        if (expectedSha !== undefined && digest !== expectedSha) throw new Error("worker opensandbox backup sha256 mismatch");
+        const listing = runBinary([
+          "run", "--rm", "-i", "--network=none", "--read-only", "--cap-drop=ALL",
+          "--security-opt=no-new-privileges", "--pids-limit=64", "--memory=256m",
+          "--entrypoint=tar", helperImage, "-tzf", "-",
+        ], bytes).toString();
+        const entries = listing.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+        if (!entries.length || entries.some(entry => {
+          const normalized = entry.replaceAll("\\", "/");
+          return normalized.startsWith("/") || normalized.split("/").includes("..");
+        })) throw new Error("worker opensandbox backup archive contains unsafe entry");
+        return digest;
+      };
+      const readNonSymlink = async (file, encoding) => {
+        const info = await fs.lstat(file);
+        if (info.isSymbolicLink() || !info.isFile()) throw new Error("refusing managed file symlink");
+        return fs.readFile(file, encoding);
+      };
+      const helperImage = existing.services["worker-agent"]?.image;
+      const backupMetaPath = path.join(directory, "opensandbox-backup.json");
+      const backupFilePath = path.join(directory, "opensandbox-data.tar.gz");
+      if (request.restoreOpensandboxBackupFromGeneration) {
+        const sourceDir = path.join(upgradeRoot, request.restoreOpensandboxBackupFromGeneration);
+        const realSourceDir = await fs.realpath(sourceDir).catch(error => {
+          if (error.code === "ENOENT") return null;
+          throw new Error("invalid worker opensandbox backup directory");
+        });
+        if (realSourceDir !== null && realSourceDir !== sourceDir) throw new Error("worker opensandbox backup directory must not be a symlink");
+        const origMeta = realSourceDir === null ? null : await readNonSymlink(path.join(sourceDir, "opensandbox-backup.json"), "utf8").then(JSON.parse).catch(error => {
+          if (error.code === "ENOENT") return null;
+          throw new Error("invalid worker opensandbox backup receipt");
+        });
+        if (origMeta) {
+          if (origMeta.generation !== request.restoreOpensandboxBackupFromGeneration || origMeta.binding_hash !== binding
+            || origMeta.previous_opensandbox_image !== request.opensandboxImage || !/^[a-f0-9]{64}$/.test(origMeta.backup_sha256 ?? "")) {
+            throw new Error("worker opensandbox rollback backup binding mismatch");
+          }
+          if (osMounts.length !== 1 || typeof helperImage !== "string" || !helperImage) throw new Error("worker opensandbox durable storage mount unavailable");
+          const bytes = await readNonSymlink(path.join(sourceDir, "opensandbox-data.tar.gz"));
+          verifyWorkerArchive(helperImage, bytes, origMeta.backup_sha256);
+          runBinary([
+            "run", "--rm", "-i", "--network=none", "--read-only", "--cap-drop=ALL",
+            "--security-opt=no-new-privileges", "--pids-limit=64", "--memory=256m",
+            "--mount", workerMountSpec(osMounts[0], false),
+            "--entrypoint=sh", helperImage, "-eu", "-c",
+            "find /opensandbox-data -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && tar -xzf - -C /opensandbox-data",
+          ], bytes);
+        }
+      } else {
+        const existingBackup = await readNonSymlink(backupMetaPath, "utf8").then(JSON.parse).catch(error => {
+          if (error.code === "ENOENT") return null;
+          throw new Error("invalid worker opensandbox backup receipt");
+        });
+        if (existingBackup) {
+          if (existingBackup.generation !== generation || existingBackup.binding_hash !== binding
+            || existingBackup.target_opensandbox_image !== request.opensandboxImage || !/^[a-f0-9]{64}$/.test(existingBackup.backup_sha256 ?? "")) {
+            throw new Error("worker opensandbox backup binding mismatch");
+          }
+          if (typeof helperImage !== "string" || !helperImage) throw new Error("worker helper image unavailable");
+          verifyWorkerArchive(helperImage, await readNonSymlink(backupFilePath), existingBackup.backup_sha256);
+        } else if (beforeOpenSandbox && beforeOpenSandbox.Config?.Image && beforeOpenSandbox.Config.Image !== request.opensandboxImage) {
+          if (osMounts.length === 1) {
+            if (typeof helperImage !== "string" || !helperImage) throw new Error("worker helper image unavailable");
+            const raw = runBinary([
+              "run", "--rm", "--network=none", "--read-only", "--cap-drop=ALL",
+              "--security-opt=no-new-privileges", "--pids-limit=64", "--memory=256m",
+              "--mount", workerMountSpec(osMounts[0], true),
+              "--entrypoint=tar", helperImage, "-czf", "-", "-C", "/opensandbox-data", ".",
+            ]);
+            const bytes = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+            const backupSha = verifyWorkerArchive(helperImage, bytes);
+            await privateWrite(backupFilePath, bytes);
+            await privateWrite(backupMetaPath, JSON.stringify({
+              generation, binding_hash: binding,
+              previous_opensandbox_image: beforeOpenSandbox.Config.Image,
+              target_opensandbox_image: request.opensandboxImage,
+              backup_sha256: backupSha,
+            }));
+          } else if (declaresDataVolume) {
+            throw new Error("worker opensandbox durable storage mount unavailable");
+          }
+        }
+      }
+    }
     // Compose performs interpolation even in JSON. Escape every dollar so credentials stay literal.
-    for (const service of Object.values(overlay.services)) service.environment = Object.fromEntries(Object.entries(service.environment).map(([key, value]) => [key, value.replaceAll("$", () => "$$")]));
+    for (const service of Object.values(overlay.services)) {
+      if (service.environment) {
+        service.environment = Object.fromEntries(Object.entries(service.environment).map(([key, value]) => [key, value.replaceAll("$", () => "$$")]));
+      }
+    }
     if (node.kind === "worker") {
       await privateWrite(path.join(directory, "worker-register.mjs"), request.workerScript);
       await privateWrite(path.join(directory, "worker-register-contract.mjs"), request.workerContract);
@@ -164,6 +287,9 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     await privateWrite(metadataPath, JSON.stringify(metadata));
     const target = [...base, "--file", overlayPath];
     await run([...target, "config", "--quiet"]);
+    if (node.kind === "worker" && request.opensandboxImage && existing.services["opensandbox-resource-preflight"]) {
+      await run([...target, "up", "--force-recreate", "--no-deps", "--exit-code-from", "opensandbox-resource-preflight", "opensandbox-resource-preflight"]);
+    }
     // Worker-agent may restart while preparing; opensandbox health and inspected byte/env identity establish readiness.
     await run([...target, "up", "--detach", "--wait", "--force-recreate", "--no-deps", ...services]);
   }
@@ -173,7 +299,12 @@ export async function remoteNodeAction(request, testDependencies = {}) {
   for (const row of rows) {
     const service = row.Config.Labels["com.docker.compose.service"];
     if (!row.State?.Running && !(node.kind === "worker" && service === "worker-agent" && row.State?.Restarting)) throw new Error("prepared service is not running");
-    if (node.kind === "worker" && service === "opensandbox") continue;
+    if (node.kind === "worker" && service === "opensandbox") {
+      if (metadata.opensandbox_image && row.Config.Image !== metadata.opensandbox_image) {
+        throw new Error("running worker opensandbox image mismatch");
+      }
+      continue;
+    }
     const env = Object.fromEntries((row.Config.Env ?? []).map(line => { const at = line.indexOf("="); return [line.slice(0, at), line.slice(at + 1)]; }));
     if (env.DEEPSONAR_VERSION !== metadata.version || env[node.kind === "worker" ? "DEEPSONAR_DEPLOYMENT_GENERATION" : "DEEPSONAR_UPGRADE_GENERATION"] !== generation) throw new Error("running service version or generation mismatch");
     if (node.kind === "worker") {
@@ -184,7 +315,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
       }
     } else if (row.Config.Image !== metadata.images[service] || sha(env.DATABASE_URL ?? "") !== metadata.database_sha256 || env.DEEPSONAR_RUNTIME_ROLE !== metadata.runtime_role) throw new Error("running control service candidate identity mismatch");
   }
-  const evidence = Object.fromEntries(["node_id", "kind", "generation", "version", "binding_hash", "inventory_binding_hash", "script_sha256", "contract_sha256", "token_sha256", "database_sha256", "runtime_role", "images"].filter(key => Object.hasOwn(metadata, key)).map(key => [key, metadata[key]]));
+  const evidence = Object.fromEntries(["node_id", "kind", "generation", "version", "binding_hash", "inventory_binding_hash", "script_sha256", "contract_sha256", "token_sha256", "opensandbox_image", "database_sha256", "runtime_role", "images"].filter(key => Object.hasOwn(metadata, key)).map(key => [key, metadata[key]]));
   evidence.services = services;
   if (node.kind === "control") {
     const scheduler = rows.find(row => row.Config.Labels["com.docker.compose.service"] === "scheduler");
