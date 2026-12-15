@@ -1196,3 +1196,117 @@ test('rollbackPreparing leaves original volume untouched and services stopped wh
   assert.equal(upCalled, false, 'failed restore must never recreate or start old opensandbox');
   assert.equal(await readFile(envPath, 'utf8'), initialEnv, '.env must not be mutated before restore succeeds');
 });
+
+test('STAGED_RESTORE_PY preserves prev_dir and original bytes when both swap and reverse-move fail, and blocks subsequent attempts', async t => {
+  const pyCheck = spawnSync('python3', ['--version'], {encoding: 'utf8'});
+  if (pyCheck.status !== 0) {
+    t.skip('python3 unavailable');
+    return;
+  }
+  const {mkdir, readdir} = await import('node:fs/promises');
+  const workDir = await mkdtemp(join(tmpdir(), 'os-swap-fail-'));
+  t.after(() => rm(workDir, {recursive: true, force: true}));
+  const seedDir = join(workDir, 'seed');
+  const liveCleanRollback = join(workDir, 'live-clean-rollback');
+  const liveIncompleteRollback = join(workDir, 'live-incomplete-rollback');
+  await mkdir(seedDir, {recursive: true});
+  await mkdir(liveCleanRollback, {recursive: true});
+  await mkdir(liveIncompleteRollback, {recursive: true});
+
+  const prep = spawnSync('python3', ['-c', `
+import os, sqlite3, sys, tarfile
+seed, live1, live2, work = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+def make_db(path, label):
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE state (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+    conn.execute("INSERT INTO state VALUES ('ver', ?)", (label,))
+    conn.commit()
+    conn.close()
+
+make_db(os.path.join(seed, "opensandbox.db"), "1.3.0")
+with open(os.path.join(seed, "b-second.txt"), "w") as f:
+    f.write("second-1.3.0")
+
+for live in (live1, live2):
+    make_db(os.path.join(live, "opensandbox.db"), "1.3.1-original")
+    with open(os.path.join(live, "extra-1.3.1.txt"), "w") as f:
+        f.write("original-extra-bytes")
+
+with tarfile.open(os.path.join(work, "valid.tar.gz"), "w:gz") as tar:
+    tar.add(seed, arcname=".")
+`, seedDir, liveCleanRollback, liveIncompleteRollback, workDir], {encoding: 'utf8'});
+  assert.equal(prep.status, 0, prep.stderr);
+
+  const origDbBytes = await readFile(join(liveCleanRollback, 'opensandbox.db'));
+  const origExtraBytes = await readFile(join(liveCleanRollback, 'extra-1.3.1.txt'));
+  const tarBytes = readFileSync(join(workDir, 'valid.tar.gz'));
+
+  // Harness injects OSError during stage->live swap without adding any test hook to STAGED_RESTORE_PY.
+  const runWithFault = (dir, failReverseMove) => spawnSync('python3', ['-c', `
+import os, sys
+real_replace = os.replace
+stage_moves = 0
+reverse_failed = False
+fail_reverse = sys.argv[1] == "1"
+def faulty_replace(src, dst):
+    global stage_moves, reverse_failed
+    if ".deepsonar-restore-stage-" in src:
+        stage_moves += 1
+        if stage_moves == 2:
+            raise OSError("injected swap failure on 2nd entry")
+    if fail_reverse and ".deepsonar-restore-prev-" in src and not reverse_failed:
+        reverse_failed = True
+        raise OSError("injected reverse-move failure")
+    return real_replace(src, dst)
+os.replace = faulty_replace
+exec(compile(sys.argv[2], "STAGED_RESTORE_PY", "exec"), {"__name__": "__main__"})
+`, failReverseMove ? '1' : '0', STAGED_RESTORE_PY], {
+    input: tarBytes,
+    env: {PATH: process.env.PATH, OPENSANDBOX_RESTORE_DIR: dir},
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+
+  // Case A: Swap fails on 2nd entry, reverse-move succeeds -> clean revert, prev_dir removed via rmdir, original bytes intact.
+  const cleanRes = runWithFault(liveCleanRollback, false);
+  assert.equal(cleanRes.status, 1);
+  assert.equal(cleanRes.stdout.trim(), 'OPENSANDBOX_RESTORE_SWAP_FAILED');
+  assert.deepEqual(await readFile(join(liveCleanRollback, 'opensandbox.db')), origDbBytes);
+  assert.deepEqual(await readFile(join(liveCleanRollback, 'extra-1.3.1.txt')), origExtraBytes);
+  assert.deepEqual((await readdir(liveCleanRollback)).filter(name => name.startsWith('.deepsonar-restore-')), []);
+
+  // Case B: Both swap AND reverse-move fail -> prev_dir MUST be preserved with the unmoved original bytes intact,
+  // and subsequent restore attempts MUST fail closed with OPENSANDBOX_PRIOR_RESTORE_INCOMPLETE.
+  const incRes = runWithFault(liveIncompleteRollback, true);
+  assert.equal(incRes.status, 1);
+  assert.equal(incRes.stdout.trim(), 'OPENSANDBOX_RESTORE_SWAP_INCOMPLETE');
+  const entries = await readdir(liveIncompleteRollback);
+  const prevDirs = entries.filter(name => name.startsWith('.deepsonar-restore-prev-'));
+  assert.equal(prevDirs.length, 1, 'incomplete reverse-move must preserve .deepsonar-restore-prev-* marker');
+  assert.deepEqual(entries.filter(name => name.startsWith('.deepsonar-restore-stage-')), []);
+
+  const prevDirPath = join(liveIncompleteRollback, prevDirs[0]);
+  const prevFiles = await readdir(prevDirPath);
+  assert.equal(prevFiles.length >= 1, true, 'unmoved original file must remain recoverable inside prev_dir');
+
+  // Verify EVERY original file is recoverable byte-for-byte across live directory + prev_dir (zero bytes lost).
+  const readRecovered = async filename => {
+    if (prevFiles.includes(filename)) return readFile(join(prevDirPath, filename));
+    return readFile(join(liveIncompleteRollback, filename));
+  };
+  assert.deepEqual(await readRecovered('opensandbox.db'), origDbBytes);
+  assert.deepEqual(await readRecovered('extra-1.3.1.txt'), origExtraBytes);
+
+  // Subsequent restore attempt sees preserved prev_dir marker and refuses to proceed.
+  const retryRes = spawnSync('python3', ['-c', STAGED_RESTORE_PY], {
+    input: tarBytes,
+    env: {PATH: process.env.PATH, OPENSANDBOX_RESTORE_DIR: liveIncompleteRollback},
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  assert.equal(retryRes.status, 1);
+  assert.equal(retryRes.stdout.trim(), 'OPENSANDBOX_PRIOR_RESTORE_INCOMPLETE');
+  assert.deepEqual(await readRecovered('opensandbox.db'), origDbBytes);
+  assert.deepEqual(await readRecovered('extra-1.3.1.txt'), origExtraBytes);
+});

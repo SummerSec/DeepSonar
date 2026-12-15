@@ -75,6 +75,8 @@ test('real Docker isolated non-empty SQLite volume: 1.3.0 -> backup -> 1.3.1 upg
         condition: service_completed_successfully
     image: \${OPENSANDBOX_SERVER_IMAGE}
     restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       SANDBOX_CONFIG_PATH: /etc/opensandbox/config.toml
       OPENSANDBOX_SERVER_API_KEY: \${OPEN_SANDBOX_API_KEY}
