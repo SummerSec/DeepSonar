@@ -40,9 +40,9 @@ export async function recordRuntimeProcessEvidence(db: typeof sql, scope: Scope,
     cleanup: cleanup ? { outcome: cleanup.outcome, http_status: cleanup.http_status,
       requested_at: cleanup.requested_at, completed_at: cleanup.completed_at } : null };
   const recorded = await db.begin(async tx => {
-    const [job] = await tx`SELECT project_id,sandbox_id FROM jobs WHERE id=${scope.jobId} FOR UPDATE`;
+    const [job] = await tx`SELECT project_id,sandbox_id FROM jobs WHERE id=${scope.jobId} FOR NO KEY UPDATE`;
     const [attempt] = await tx`SELECT id,sandbox_id,attempt_no FROM job_attempts
-      WHERE id=${scope.attemptId} AND job_id=${scope.jobId} FOR UPDATE`;
+      WHERE id=${scope.attemptId} AND job_id=${scope.jobId} FOR NO KEY UPDATE`;
     if (!job || !attempt || attempt.sandbox_id !== scope.sandboxId) throw new Error("RUNTIME_PROCESS_OWNER_MISMATCH");
     const [effect] = await tx`SELECT id,effect_id,intent_json FROM job_attempt_effects
       WHERE job_id=${scope.jobId} AND attempt_id=${scope.attemptId} AND effect_kind='agent_run'

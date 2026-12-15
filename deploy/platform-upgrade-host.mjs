@@ -185,7 +185,7 @@ export function hostAdapter(options = {}) {
   const journal = resolve(recovery, 'state.json');
   const commandEnv = { ...process.env };
   // Never let exported platform variables override the journaled dotenv configuration.
-  for (const key of ['DEEPSONAR_VERSION', 'DEEPSONAR_IMAGE_TAG', ...Object.values(keys)]) {
+  for (const key of ['DEEPSONAR_VERSION', 'DEEPSONAR_IMAGE_TAG', 'OPENSANDBOX_SERVER_IMAGE', ...Object.values(keys)]) {
     if (Object.hasOwn(commandEnv, key)) throw new Error(`unset ${key} before upgrade`);
   }
   const composeFiles = (options.composeFiles ?? ['docker-compose.prod.yml', 'docker-compose.real.yml', 'docker-compose.opensandbox.prod.yml']).map(file => resolve(root, file));

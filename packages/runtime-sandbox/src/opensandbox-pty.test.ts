@@ -3,12 +3,14 @@ import test from "node:test";
 import { createServer } from "node:http";
 import { runRealAgent } from "./runtime-agent.js";
 import { createOpenSandboxRuntimeHost, type OpenSandboxSession } from "./opensandbox.js";
-import { ptyCheckpointOutputBlocksCapture } from "./runtime-process-diagnostic.js";
+import { ptyCheckpointOutputBlocksCapture, RuntimeProcessFailure } from "./runtime-process-diagnostic.js";
 import { classifyCliSessionResumeError } from "./runtime-error-classification.js";
 import {
   decodePtyBinary,
   encodePtyStdin,
+  isRetryablePtyConnectFailure,
   openOpenSandboxPty,
+  openOpenSandboxPtyWithConnectRetry,
   parsePtyTextFrame,
   PTY_BIN_STDIN,
   PTY_BIN_STDERR,
@@ -676,4 +678,196 @@ test("#1181 raw Pi tool partials cannot hide behind normalized text",()=>{
     {type:"message_end",message:{role:"toolResult",content:[]}},
   ])assert.equal(ptyCheckpointOutputBlocksCapture(record),true);
   assert.equal(ptyCheckpointOutputBlocksCapture({type:"message_update",assistantMessageEvent:{type:"text_delta",delta:"tool_use is just text"}}),false);
+});
+
+test("openOpenSandboxPtyWithConnectRetry retries transient connect handshake failures only after confirmed DELETE", async () => {
+  for (const mode of ["transport_error", "transport_closed", "connect_timeout"] as const) {
+    let creates = 0;
+    let deletes = 0;
+    const sleeps: number[] = [];
+    const handle = await openOpenSandboxPtyWithConnectRetry(
+      { httpUrl: "http://localhost:44772", headers: {} },
+      { command: "pi --mode rpc", pty: false },
+      {
+        connectMaxAttempts: 3,
+        connectRetryDelaysMs: [10, 20],
+        sleepImpl: async (ms) => { sleeps.push(ms); },
+        fetchImpl: async (_url, options) => {
+          if (options?.method === "DELETE") {
+            deletes += 1;
+            return new Response(null, { status: 200 });
+          }
+          creates += 1;
+          return new Response(JSON.stringify({ session_id: `pty-attempt-${creates}` }));
+        },
+        openWebSocket: () => {
+          const attempt = creates;
+          const listeners = new Map<string, Array<(event: PtyEvent) => void>>();
+          const emit = (type: string, event: PtyEvent = {}) => listeners.get(type)?.forEach((fn) => fn(event));
+          return {
+            readyState: 0,
+            binaryType: "arraybuffer",
+            send() {},
+            close() {},
+            addEventListener(type, listener) {
+              listeners.set(type, [...(listeners.get(type) ?? []), listener]);
+              if (type !== "open") return;
+              if (attempt === 1) {
+                if (mode === "transport_error") {
+                  queueMicrotask(() => {
+                    emit("error", { error: new Error("websocket upgrade failed") });
+                    emit("close", { code: 1006, reason: "", wasClean: false });
+                  });
+                } else if (mode === "transport_closed") {
+                  queueMicrotask(() => emit("close", { code: 1006, reason: "", wasClean: false }));
+                } else {
+                  // Simulate connect timeout quickly by invoking openWebSocket error only? No — trigger close after error is covered above;
+                  // for connect_timeout test synchronous openWebSocket rejection? Let's test explicit failure predicate separately below.
+                  queueMicrotask(() => {
+                    emit("error", { error: new Error("connect timed out") });
+                  });
+                }
+              } else {
+                queueMicrotask(() => emit("open"));
+              }
+            },
+          };
+        },
+      },
+    );
+    assert.equal(handle.id, "pty-attempt-2", mode);
+    assert.equal(creates, 2, mode);
+    assert.equal(deletes, 1, mode);
+    assert.deepEqual(sleeps, [10], mode);
+    await handle.kill("terminal_close");
+  }
+});
+
+test("openOpenSandboxPtyWithConnectRetry bounds attempts and fails closed when DELETE is unconfirmed or stream opened", async () => {
+  // 1. Bounded stop after connectMaxAttempts (3) with confirmed DELETE
+  let boundedCreates = 0;
+  let boundedDeletes = 0;
+  const boundedSleeps: number[] = [];
+  await assert.rejects(
+    openOpenSandboxPtyWithConnectRetry(
+      { httpUrl: "http://localhost:44772", headers: {} },
+      { command: "pi --mode rpc", pty: false },
+      {
+        connectMaxAttempts: 3,
+        connectRetryDelaysMs: [15, 35],
+        sleepImpl: async (ms) => { boundedSleeps.push(ms); },
+        fetchImpl: async (_url, options) => {
+          if (options?.method === "DELETE") {
+            boundedDeletes += 1;
+            return new Response(null, { status: 204 });
+          }
+          boundedCreates += 1;
+          return new Response(JSON.stringify({ session_id: `pty-exhaust-${boundedCreates}` }));
+        },
+        openWebSocket: () => ({
+          readyState: 0,
+          binaryType: "arraybuffer",
+          send() {},
+          close() {},
+          addEventListener(type, listener) {
+            if (type === "close") queueMicrotask(() => listener({ code: 1006, reason: "", wasClean: false }));
+          },
+        }),
+      },
+    ),
+    (err: unknown) => isRetryablePtyConnectFailure(err) && err.code === "OPENSANDBOX_PTY_TRANSPORT_CLOSED",
+  );
+  assert.equal(boundedCreates, 3);
+  assert.equal(boundedDeletes, 3);
+  assert.deepEqual(boundedSleeps, [15, 35]);
+
+  // 2. Fail-closed: DELETE HTTP 503 / transport_error MUST NOT retry
+  for (const deleteBehavior of ["http_503", "network_throw"] as const) {
+    let creates = 0;
+    const sleeps: number[] = [];
+    await assert.rejects(
+      openOpenSandboxPtyWithConnectRetry(
+        { httpUrl: "http://localhost:44772", headers: {} },
+        { command: "pi --mode rpc", pty: false },
+        {
+          connectMaxAttempts: 3,
+          sleepImpl: async (ms) => { sleeps.push(ms); },
+          fetchImpl: async (_url, options) => {
+            if (options?.method === "DELETE") {
+              if (deleteBehavior === "http_503") return new Response("busy", { status: 503 });
+              throw new Error("delete unreachable");
+            }
+            creates += 1;
+            return new Response(JSON.stringify({ session_id: `pty-no-retry-${creates}` }));
+          },
+          openWebSocket: () => ({
+            readyState: 0,
+            binaryType: "arraybuffer",
+            send() {},
+            close() {},
+            addEventListener(type, listener) {
+              if (type === "error") queueMicrotask(() => listener({ error: new Error("upgrade 500") }));
+            },
+          }),
+        },
+      ),
+      (err: unknown) => !isRetryablePtyConnectFailure(err),
+    );
+    assert.equal(creates, 1, deleteBehavior);
+    assert.deepEqual(sleeps, [], deleteBehavior);
+  }
+
+  // 3. Fail-closed: POST /pty create_error MUST NOT retry
+  let createErrorCalls = 0;
+  await assert.rejects(
+    openOpenSandboxPtyWithConnectRetry(
+      { httpUrl: "http://localhost:44772", headers: {} },
+      { command: "pi --mode rpc", pty: false },
+      {
+        connectMaxAttempts: 3,
+        sleepImpl: async () => { throw new Error("must not sleep on create_error"); },
+        fetchImpl: async () => {
+          createErrorCalls += 1;
+          return new Response("bad gateway", { status: 502 });
+        },
+      },
+    ),
+    (err: unknown) => !isRetryablePtyConnectFailure(err),
+  );
+  assert.equal(createErrorCalls, 1);
+
+  // 4. Fail-closed: once stream opened (connection_lifetime_ms !== null), termination is NEVER retryable
+  const { handle, emit } = await ptyFixture();
+  emit("close", { code: 1006, reason: "peer reset" });
+  await assert.rejects(
+    async () => { for await (const _ of handle) { /* drain */ } },
+    (err: unknown) => !isRetryablePtyConnectFailure(err),
+  );
+
+  // 5. Predicate covers connect_timeout with confirmed cleanup and rejects host_kill / close_requested / unconfirmed cleanup
+  const confirmedCleanup = {
+    outcome: "confirmed" as const, http_status: 200,
+    requested_at: "2026-01-01T00:00:00.000Z", completed_at: "2026-01-01T00:00:00.050Z",
+  };
+  const timeoutDiagnostic = {
+    source: "opensandbox_pty" as const, phase: "connect" as const, termination: "connect_timeout" as const,
+    exit_frame: null, websocket_close: null, websocket_error: null,
+    host_kill_requested: false, close_requested: false, connection_lifetime_ms: null,
+  };
+  assert.equal(
+    isRetryablePtyConnectFailure(new RuntimeProcessFailure("OPENSANDBOX_PTY_CONNECT_TIMEOUT", timeoutDiagnostic, "pty-to", confirmedCleanup)),
+    true,
+  );
+  assert.equal(
+    isRetryablePtyConnectFailure(new RuntimeProcessFailure("OPENSANDBOX_PTY_CONNECT_TIMEOUT", { ...timeoutDiagnostic, host_kill_requested: true }, "pty-to", confirmedCleanup)),
+    false,
+  );
+  assert.equal(
+    isRetryablePtyConnectFailure(new RuntimeProcessFailure("OPENSANDBOX_PTY_CONNECT_TIMEOUT", { ...timeoutDiagnostic, close_requested: true }, "pty-to", confirmedCleanup)),
+    false,
+  );
+  assert.equal(
+    isRetryablePtyConnectFailure(new RuntimeProcessFailure("OPENSANDBOX_PTY_CONNECT_TIMEOUT", timeoutDiagnostic, "pty-to", { ...confirmedCleanup, outcome: "timeout", http_status: null })),
+    false,
+  );
 });

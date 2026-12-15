@@ -222,7 +222,7 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 
 ### OpenSandbox PTY 退出与传输中断（#1088）
 
-有效 execd 退出帧、WebSocket close/error、握手失败和宿主主动终止分开记录，没有退出帧不生成 CLI 退出码。首个终止原因与有界后续关闭观察经 RuntimeProcess 与 runner `onEvent` 进入现有 normalized Evidence，关闭码缺失明确记为未知。成功终态后的主动终止沿原协议收尾，意外传输失败不因完成文本而被吞掉，也不触发自动重连或新 CLI。该机制补齐 IR-001 工程诊断，不新增 Job 状态、控制 API、权限或效果结算通道。诊断投影、脱敏与 50ms 收集界限见[CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#opensandbox-pty-退出诊断1088)。
+有效 execd 退出帧、WebSocket close/error、握手失败和宿主主动终止分开记录，没有退出帧不生成 CLI 退出码。首个终止原因与有界后续关闭观察经 RuntimeProcess 与 runner `onEvent` 进入现有 normalized Evidence，关闭码缺失明确记为未知。成功终态后的主动终止沿原协议收尾，建连后（`phase="stream"`）的意外传输失败不因完成文本而被吞掉，也不触发自动重连或新 CLI；仅在 WebSocket 从未建连（`phase="connect"`、`connection_lifetime_ms === null`、未发过任何 stdin）且旧 PTY 已收到 `DELETE` 2xx 确认清理时，`openOpenSandboxPtyWithConnectRetry` 执行最多 3 次有界建连重试（退避 250ms / 750ms），未确认清理或 `create_error` 一律 fail closed。该机制补齐 IR-001 工程诊断与瞬态握手弹性，不新增 Job 状态、控制 API、权限或效果结算通道。诊断投影、脱敏与 50ms 收集界限见[CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#opensandbox-pty-退出诊断1088)。
 
 - **宿主归属（#1339）**：PTY 传输失败（`OPENSANDBOX_PTY_TRANSPORT_ERROR` / `OPENSANDBOX_PTY_TRANSPORT_CLOSED`）收口时，若失败记录尚未带宿主归属，按**当时仍存在的** `worker_sandbox_leases` 补写一次 `worker_id` 至该 Attempt 的 `outcome_json`；无租约或租约已释放时诚实写 `null`，不从代理地址、API URL 或错误文本反推，也不回溯历史记录。该字段仅用于事后排查故障集中度，不直接改变派发、重试或隔离决定。
 - **宿主隔离首版（#1339）**：
@@ -235,7 +235,7 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 
 ### PTY 清理事实与精确对账（#1143）
 
-宿主专用回调把退出/连接观察与 PTY DELETE 结果绑定至原 Job/Attempt/Sandbox/Process/`agent_run` 审计引用。先提交旧凭据撤销与 pending 清理记录，再以相同锁序重核并有界销毁；仅持久指定 worker 的消失确认可结清精确原终态 marker。失败、超时和提交失败均保留归属，独立 unknown 与历史无证据 run 不泛清；实际 caller 与 OOM 未核实分开，Job 详情按需展示证据与恢复限制。详见[CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)。
+宿主专用回调把退出/连接观察与 PTY DELETE 结果绑定至原 Job/Attempt/Sandbox/Process/`agent_run` 审计引用。先提交旧凭据撤销与带唯一 `prepare_id` 的 pending 清理围栏，在事务外有界销毁沙箱（不跨销毁 I/O 持有 Canvas/Job/Lease 行锁，避免与 worker-plane 查询共享连接池时发生重入自锁），再以相同锁序重核同一份 pending 清理围栏与最新观测审计未变更后结清精确原终态 marker；围栏缺失、被替换或出现更新观测时拒绝用旧返回值收口并保留未确认状态。Dispatcher 失败路径在标记终态前先对已观测沙箱执行围栏与事务外销毁，并在 `failExecution` 同事务内、Plan 推进前完成 `agent_run` 结算，避免将已确认清理的失败误判为 `unknown_external_effect`。仅持久指定 worker 的消失确认可结清精确原终态 marker。失败、超时和提交失败均保留归属，独立 unknown 与历史无证据 run 不泛清；实际 caller 与 OOM 未核实分开，Job 详情按需展示证据与恢复限制。详见[CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)。
 
 断点内存 materializer 复用封存端完整 manifest schema、路径与容量限制，逐文件及会话原始字节重验摘要，拒绝文件/目录前缀冲突并独立持有字节；不读取新 owner、不写入沙箱、不消费授权、不启动 CLI，无自动派发。
 

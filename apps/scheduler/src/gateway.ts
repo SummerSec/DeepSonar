@@ -353,7 +353,7 @@ export async function mintJobToken(input: {
     SELECT project_id, agent_snapshot_json, status
     FROM jobs
     WHERE id = ${input.jobId}
-    FOR UPDATE`;
+    FOR NO KEY UPDATE`;
   if (!job) throw new Error("JOB_NOT_FOUND");
   if (String(job.project_id) !== input.projectId) throw new Error("JOB_PROJECT_SCOPE_MISMATCH");
   if (!JOB_ACTIVE.includes(String(job.status))) throw new Error("JOB_INACTIVE");
@@ -1106,7 +1106,7 @@ async function admitGatewayRequest(
   },
 ): Promise<GatewayRequestAdmission> {
   const { jobIds } = await lockContinuationBudget(tx, input.jobId);
-  const [job] = await tx`SELECT status, project_id, agent_snapshot_json, type FROM jobs WHERE id=${input.jobId} FOR UPDATE`;
+  const [job] = await tx`SELECT status, project_id, agent_snapshot_json, type FROM jobs WHERE id=${input.jobId} FOR NO KEY UPDATE`;
   if (!job || !JOB_ACTIVE.includes(String(job.status)) || !await canAdmitNativeSummaryRequest(tx, job.type, input.jobId, input.attemptId)) {
     await tx`UPDATE job_tokens SET status='revoked', revoked_at=now(), revoke_reason=${`job_${String(job?.status ?? "missing")}`} WHERE job_id=${input.jobId} AND status='active'`;
     return { denied: "job_inactive" };

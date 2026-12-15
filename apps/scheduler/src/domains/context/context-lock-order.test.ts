@@ -71,7 +71,7 @@ function database(options: {
           return rows.has("job") ? [read("job")] : [];
         }
         if (query.startsWith("SELECT * FROM job_attempts")) {
-          assert.match(query, /FOR UPDATE$/u);
+          assert.match(query, /FOR (?:NO KEY )?UPDATE$/u);
           assert.equal(values[0], attemptId);
           await lock(transaction, "attempt");
           return [read("attempt")];

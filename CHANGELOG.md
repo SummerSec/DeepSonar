@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+## [0.8.8] - 2026-12-15
+
+### 新增
+
+- **受控维护升级自动同步 OpenSandbox Server 与停机卷备份回滚**：`deploy/platform-upgrade-opensandbox.mjs`、`deploy/platform-upgrade-maintenance-host.mjs` 与 `deploy/platform-upgrade-nodes.mjs` 将本地 Compose 与受管远程 Worker 的 Docker `opensandbox` 服务纳入受控维护升级（`deploy.sh` / `deploy.ps1` `upgrade apply` 与 `upgrade auto`），从已校验目标 `DEEPSONAR_SCHEDULER_IMAGE` 的无网只读容器读取官方不可变 `OPENSANDBOX_SERVER_IMAGE` 并与实际运行容器 `Config.Image` 比对（不修改 `deepsonar.registry/v2` 目录结构；显式排除 `AGENT_MODE=fake`、非 `opensandbox` provider、无 `opensandbox` 布局与外置 Kubernetes，对进程环境变量覆盖、自定义私有镜像 pin、缺失 `/var/lib/opensandbox` 挂载或运行容器与 `.env` 不一致均 fail closed）：
+  - **本地 Docker 宿主机**：仅摘要变化时执行预拉、停业务服务后经 `assertNoActiveOpenSandboxSandboxes` 鉴权只读分页确认无活动/未知状态沙箱、停机只读打包 `/var/lib/opensandbox` 并校验 SHA-256 与路径安全、更新 `.env` 执行 `opensandbox-resource-preflight` 与健康就绪核验；回滚经同文件系统暂存解包、写权限实测与 SQLite `PRAGMA integrity_check` 后逐条切回（切回与回移同时失败时保留 `.deepsonar-restore-prev-*` 与原文件字节并持续阻断启动）。
+  - **受管远程 Worker**：在 `prepare` 阶段对 `opensandbox` 与 `opensandbox-resource-preflight` 写入目标摘要 overlay、停服后备份 `/var/lib/opensandbox` 并写入绑定回执（`backup` / `unchanged` / `no_volume` / `fresh`）、先执行预检再启动并核验运行镜像摘要；回滚缺失备份目录或回执且无容器未离开源镜像正面证据时在 `compose up` 前阻断，恢复同样经暂存目录 SQLite 完整性校验与逐条切回。
+  - 已接入 `pnpm ci:unit:platform-upgrade-maintenance`（含离线本地与远程 Worker 回归）及 `pnpm ci:integration:platform-upgrade` 的 **Linux 本地 Docker 隔离非空 SQLite 卷** `1.3.0 → 1.3.1 → 失败保原卷 → 暂存回退 1.3.0` 回归（不覆盖真实远程 Worker、Windows、Podman 或生产实机验收，#1655）。
+
+### 变更
+
+- **统一标签页与站内蓝鲸图标并适配深浅外观**：`apps/web/public/favicon.svg` 与 `apps/web/src/components/DeepSonarMark.tsx` 复用同一份圆润蓝鲸声波 SVG，移除旧版内联底板与尺寸覆盖，深色外观消除固定近白高光块并同步 `docs/UI_DESIGN_SPEC.md`（#1652）。
+- 同步 `v0.8.7` 内置运行镜像清单与平台镜像 digest 引用（#1651）。
+
+### 修复
+
+- **观测沙箱事务外销毁、清理围栏跨事务强绑定与热路径外键锁冲突收紧**：将 `destroyObservedRuntime` 的有界沙箱销毁移出第二阶段事务（先在首事务提交旧凭据撤销与带唯一 `prepare_id` 的 `host_cleanup=pending` 围栏，释放数据库连接与 `canvases` / `jobs` / `worker_sandbox_leases` 行锁后再执行销毁，第二事务重核同一份 pending 围栏与最新 `job.runtime_process` 观测审计未变化后结清，围栏缺失、被替换或出现更新观测时拒绝用旧返回值收口并保留未确认状态，独立 `unknown` 效果保持不变），保持 `DEEPSONAR_DB_POOL_MAX` 默认值 `10` 不变并在隔离 PostgreSQL 中以 `max=1` 单连接池验证消除重入自锁；同步将高频热路径（Gateway 准入/签发、续做预算、Attempt 效果登记、进程观测与失败收口）对 `jobs` / `job_attempts` 的行锁由 `FOR UPDATE` 调整为 `FOR NO KEY UPDATE`，避免上述已覆盖热路径与并发 `traffic_evidence_records` 外键写入（`FOR KEY SHARE`）直接冲突（已在隔离 PostgreSQL 验证指定并发外键写入不阻塞，不宣称消除所有宿主机与锁序的 `40P01`，也不替代生产实测，#1654）。
+- **Dispatcher 失败路径先清理已观测沙箱再推进 Plan v2**：新增 `destroyObservedRuntimeBeforeFail` 与 `finishObservedRuntimeCleanupInTx`，使 Dispatcher 在 `failExecution` 标终态前先对已观测活跃沙箱执行围栏与事务外销毁，并在 `failExecution` 同事务内、`advancePlanTaskAfterTerminalJob` 之前完成 `agent_run` 结算；已确认清理的子任务失败按精确 `task_failed` 与 `stopped_job_id` 记录（不再误报为 `unknown_external_effect`），真实销毁失败或围栏过期仍保留 `unknown` 与 `unknown_external_effect`（#1654）。
+- **OpenSandbox PTY 未建连握手瞬态失败有界重试**：新增 `isRetryablePtyConnectFailure` 与 `openOpenSandboxPtyWithConnectRetry`（最多 3 次、退避 250ms / 750ms）并接入 `opensandbox-sdk-client.ts` `runAsync`，严格限定仅在 `phase="connect"`、`connection_lifetime_ms=null`（未建连、未发送 stdin）、非宿主主动终止/关闭且旧 PTY 已收到 `DELETE` 2xx 确认清理时重试；`create_error`、未确认清理与已建连 `phase="stream"` 保持严格不重试（本修复仅覆盖未建连握手重试，不关闭 #1339 或 #1309，#1654）。
+
+### 升级
+
+- **数据库基线与 `v0.8.7` 保持一致（Schema 92）**：本版本未修改 `database/schema.sql` 与 `SCHEMA_VERSION`；已处于 `v0.8.7`（Schema 92）的实例可按同基线不可变平台镜像方式升级（无需重建表结构）；仍处于 Schema 91（`v0.8.5` / `v0.8.6`）及更早版本的非空库升级前仍须先备份、验证备份可还原，并遵循 `v0.8.7` 升级说明中的受控候选库重建路径与未验收边界。
+- **OpenSandbox Server 自动同步与回退安全边界（#1655）**：从 `v0.8.8` 起，使用更新后的 `deploy.sh` / `deploy.ps1` 执行受控维护升级（`upgrade apply` / `upgrade auto`）会自动核对本地与受管远程 Worker 的 Docker `opensandbox` 镜像摘要，在镜像变更时按各自适配器路径完成停服备份 `/var/lib/opensandbox`（其中本地宿主机另在停服前执行鉴权只读分页无活动沙箱核查，远程 Worker 写入绑定备份回执并核验运行镜像）、摘要切换、资源预检及失败暂存 SQLite 回滚；仍使用旧版部署脚本或自定义私有 pin / 外置 Kubernetes 布局时不会自动切换。无论自动或手工操作，回退至 `1.3.0` 均必须恢复升级前已验证的 SQLite 备份，禁止让 `1.3.0` 读取已由 `1.3.1` 迁移的持久卷，详见 [OpenSandbox 升级专题](docs/OPENSANDBOX_1_2_UPGRADE.md)。
+- 首次安装、升级与核对同版本不可变平台镜像 digest 时，须以对应 GitHub Release 附件 `runtime-image-registry.json`（`platform` 段）为准，勿依赖 tag 快照内的 `deploy/.env.example`。本轮工程验收在 GitHub Actions 隔离 Linux 环境（含单连接池清理、三种过期围栏、Plan v2 预清理、指定外键并发写入 PostgreSQL 回归，以及 Linux 本地 Docker 隔离非空卷 `1.3.0 ↔ 1.3.1` 升级回滚回归）完成，真实远程 Worker、Windows、Podman、生产宿主机部署与真实模型/OpenSandbox 生产流量未执行实测。
+
 ## [0.8.7] - 2026-12-15
 
 ### 新增
@@ -2282,3 +2308,4 @@
 [0.8.5]: https://github.com/SummerSec/DeepSonar/compare/v0.8.4...v0.8.5
 [0.8.6]: https://github.com/SummerSec/DeepSonar/compare/v0.8.5...v0.8.6
 [0.8.7]: https://github.com/SummerSec/DeepSonar/compare/v0.8.6...v0.8.7
+[0.8.8]: https://github.com/SummerSec/DeepSonar/compare/v0.8.7...v0.8.8
