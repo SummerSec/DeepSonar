@@ -1,7 +1,7 @@
 # 08 数据架构与真相流
 
 > 状态：**as-built**（#741）。说明 schema 基线、核心实体、三类真相流和状态机；列定义以 `database/schema.sql` 与代码为准。
-> 同步日期：2026-12-13
+> 同步日期：2026-12-15
 
 先查数据库基线和实体关系，再按状态机定位写入方。运行过程、审计记录和原始证据的用途见[三类真相流](#三类真相流)。
 
@@ -11,7 +11,7 @@
 
 议题 #1082 未确认用量诊断沿用 `audit_logs.after_json`。宿主绑定 Job/Attempt/token/effect，固定形态及形态哈希总计最多 2 KiB，权限复用原审计入口。诊断与账本独立、尽力写入，不作为用量证明或重试授权，数据边界见[专题](../MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)。
 
-[`database/schema.sql`](../../database/schema.sql) 是唯一基线；[`schema-version.ts`](../../apps/scheduler/src/schema-version.ts) 必须与基线的版本字面量同步，当前 schema v91 是本分支的集成基线，不代表已发布版本。空库启动直接套用基线；非空库的版本或结构不匹配时 fail closed。改表必须先改基线、同步版本、执行 rebuild plan/apply 并验证备份和列交集回填，不能建立未经审计的增量 ALTER 链。稳定状态、外键、幂等键和权限骨架使用定列；开放内容使用 JSONB；状态字段保持可演进字符串而非被数据库 enum 锁死。
+[`database/schema.sql`](../../database/schema.sql) 是唯一基线；[`schema-version.ts`](../../apps/scheduler/src/schema-version.ts) 必须与基线的版本字面量同步，当前 schema v92 是本分支的集成基线，不代表已发布版本。空库启动直接套用基线；非空库的版本或结构不匹配时 fail closed。凡修改 `database/schema.sql`（含表结构、默认值与内置种子）均须同步递增 `SCHEMA_VERSION`（由 [`schema-version-guard.mjs`](../../agent-harness/schema-version-guard.mjs) 在 CI 与发版预检拦截同号异哈希 `STRUCTURE_VERSION_ALIAS`，#1643），执行 rebuild plan/apply 并验证备份和列交集回填，不能建立未经审计的增量 ALTER 链。稳定状态、外键、幂等键和权限骨架使用定列；开放内容使用 JSONB；状态字段保持可演进字符串而非被数据库 enum 锁死。
 
 
 ### 直接重建的授权保全（#1002 P2-13）
@@ -51,7 +51,7 @@
 
 本批从已发布 v0.6.2 的基线推进一次集成基线，纳入身份 manifest、mapping、关系计算及质量协议/观察账本；最终编号与 DDL 只按 [`SCHEMA_VERSION`](../../apps/scheduler/src/schema-version.ts) 和 [`database/schema.sql`](../../database/schema.sql)核对，不为并行未发布编号建立增量迁移链。#831 合入的工程基线 `fdb55a01` 已在 [Actions CI](https://github.com/SummerSec/DeepSonar/actions/runs/41298113058) 完成真实 schema67 rebuild、PGDMP 备份/pg_restore 恢复及 Finding-quality PostgreSQL/HTTP/worker 验收；历史本地结果见[验收矩阵](../TASK_DISPATCH_ACCEPTANCE.md)，不能代替后续 SHA 的检查。
 
-保鲜门禁的单处编号核对：当前 schema v91（#1589 递增基线并在 [`schema-rebuild-plan-objective.ts`](../../apps/scheduler/src/schema-rebuild-plan-objective.ts) 以单条原子 `DO $$` 块将 pre-v91 合法持久化 `plan_objective` 回填为 `origin="user"`、`require_operator_attestation=true`，同步 `canvases.target_json` 与 `root` 节点 `body_json.target`，不降级既有人工签收与审计且不对畸形记录静默修补；承接 schema v90 #1579 `canvas_coverage_items` 定列骨架表、schema v89 #1569 `skill_sources.auto_update`、schema v88 #1512 三类工作区快照类别约束、schema v87 #1512 首切片三表与 schema v86 #1484 三张网络流量审计表），沿用既有基线重建纪律，不自动升级非空库，不改写历史用量或冻结快照。历史 schema 77–90 变更与回填约束保持。
+保鲜门禁的单处编号核对：当前 schema v92（#1643 递增基线解决 `v0.8.6` 修改默认自动验证级别 `059b4910` 与 6 个内置角色知识闭环种子 `afb62435` 后未增版本导致的受控升级 `STRUCTURE_VERSION_ALIAS` 阻断，并接入 [`schema-version-guard.mjs`](../../agent-harness/schema-version-guard.mjs) 防止发布间同号异哈希；承接 schema v91 #1589 在 [`schema-rebuild-plan-objective.ts`](../../apps/scheduler/src/schema-rebuild-plan-objective.ts) 以单条原子 `DO $$` 块将 pre-v91 合法持久化 `plan_objective` 回填为 `origin="user"`、`require_operator_attestation=true`、schema v90 #1579 `canvas_coverage_items` 定列骨架表、schema v89 #1569 `skill_sources.auto_update`、schema v88 #1512 三类工作区快照类别约束、schema v87 #1512 首切片三表与 schema v86 #1484 三张网络流量审计表），沿用既有基线重建纪律，不自动升级非空库，不改写历史用量或冻结快照。历史 schema 77–91 变更与回填约束保持。
 
 
 ### Canvas 节点引用索引（#1002 P1-6）

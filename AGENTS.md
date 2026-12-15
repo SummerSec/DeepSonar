@@ -191,7 +191,7 @@ pnpm ci:images
 ## 数据库与迁移纪律
 
 - [`database/schema.sql`](database/schema.sql) 是唯一 schema 基线；[`apps/scheduler/src/schema-version.ts`](apps/scheduler/src/schema-version.ts) 的 `SCHEMA_VERSION` 必须同步（不写增量 ALTER 链）。
-- 空库启动套用基线；非空库版本或结构不匹配时 fail closed。改表须改基线、bump `SCHEMA_VERSION`，再以 `pnpm db:rebuild -- --plan` / `--apply` 验证备份与列交集回填。
+- 空库启动套用基线；非空库版本或结构不匹配时 fail closed。凡修改 `database/schema.sql`（含表结构、默认值与内置种子）均须同步 bump `SCHEMA_VERSION`（由 [`agent-harness/schema-version-guard.mjs`](agent-harness/schema-version-guard.mjs) 在 CI 与发版预检拦截同号异哈希 `STRUCTURE_VERSION_ALIAS`，#1643），再以 `pnpm db:rebuild -- --plan` / `--apply` 验证备份与列交集回填。
 - 稳定状态、幂等键、外键与权限骨架进定列，开放内容进 JSONB；类型字段用字符串，不用 Postgres enum 锁死演进。
 - `events` 仅存语义事件；原始过程流进 evidence 冷存储；`stream-bus` 仅作非权威实时投递。过程流补读只认可见 `BLOB_DIR`，跨副本无共享卷返回 `visibility=unavailable` / WS `4415`（#388）。
 - API Token、Job token、Provider secret、Session artifact 与 `.deepsonarpack` 导入导出遵守各自脱敏、权限与 provenance 规则。

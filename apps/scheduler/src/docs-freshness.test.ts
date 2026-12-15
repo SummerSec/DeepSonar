@@ -376,3 +376,8 @@ test("#1278 scheduler 源码静态引用的 agent-harness 文件必须出现在�
     !copies.some(copy => source === copy || source.startsWith(`${copy.replace(/\/$/u, "")}/`)));
   assert.deepEqual(missing, [], "镜像构建缺少这些被静态引用的 agent-harness 文件");
 });
+
+test("#1643 database/schema.sql 相对已发布 tag 变化时 SCHEMA_VERSION 必须严格递增", () => {
+  const script = path.join(ROOT, "agent-harness/schema-version-guard.mjs");
+  execFileSync(process.execPath, [script, "--root", ROOT], { cwd: ROOT, encoding: "utf8" });
+});
