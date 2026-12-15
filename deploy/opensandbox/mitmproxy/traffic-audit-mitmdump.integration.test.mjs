@@ -92,6 +92,8 @@ if (!testDatabaseUrl || !dockerEnabled) {
     };
 
     const targetServer = http.createServer((req, res) => {
+      req.on('error', () => {});
+      res.on('error', () => {});
       const reqPath = req.url ?? '/';
       if (reqPath === '/p15-mitm-http') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -137,7 +139,12 @@ if (!testDatabaseUrl || !dockerEnabled) {
       res.end('not found');
     });
 
+    targetServer.on('clientError', (_err, socket) => {
+      socket.destroy();
+    });
+
     targetServer.on('upgrade', (req, socket) => {
+      socket.on('error', () => {});
       if (req.url !== '/p15-mitm-ws') {
         socket.destroy();
         return;
@@ -191,6 +198,8 @@ if (!testDatabaseUrl || !dockerEnabled) {
 
     const upstreamLlmCalls = [];
     const mockUpstreamLlm = http.createServer((req, res) => {
+      req.on('error', () => {});
+      res.on('error', () => {});
       const chunks = [];
       req.on('data', (chunk) => chunks.push(chunk));
       req.on('end', () => {
@@ -208,6 +217,9 @@ if (!testDatabaseUrl || !dockerEnabled) {
           usage: { prompt_tokens: 9, completion_tokens: 3, total_tokens: 12 },
         }));
       });
+    });
+    mockUpstreamLlm.on('clientError', (_err, socket) => {
+      socket.destroy();
     });
 
     t.after(async () => {
