@@ -5,9 +5,9 @@
 export const FORMAT = "deepsonar-project-export";
 export const FORMAT_VERSION = "1.0";
 
-/** 各模块逻辑数据契约版本；tasks v2 增加 Fact verification_status。 */
+/** 各模块逻辑数据契约版本；tasks v3 同步消息、定稿报告、引用和原件声明。 */
 export function moduleVersion(module: ModuleKey): number {
-  return module === "tasks" ? 2 : 1;
+  return module === "tasks" ? 3 : 1;
 }
 
 export type ModuleKey =

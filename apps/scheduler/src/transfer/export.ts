@@ -2,7 +2,8 @@
  * 项目导出：收集模块 → .deepsonarpack
  */
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { checkOriginalAccess, collectHistory, exportInstanceId } from "./history-export.js";
+import type { HistorySummary } from "./history.js";
 import { validateModuleSelectors } from "@deepsonar/shared-types";
 import { sql } from "../db.js";
 import {
@@ -15,6 +16,7 @@ import {
 import {
   buildManifestSource,
   ensureTransferDirs,
+  removeFileSafe,
   toJsonl,
   transferRoot,
   writeDeepsonarPack,
@@ -34,10 +36,6 @@ import {
 } from "./modules.js";
 import { ACTIVE_JOB_STATUSES, filterEnvVars, sanitizeAgentSnapshot } from "./sanitize.js";
 
-function sha256Hex(s: string): string {
-  return createHash("sha256").update(s).digest("hex");
-}
-
 export interface ExportOptions {
   preset: Preset;
   modules?: string[];
@@ -55,6 +53,7 @@ export interface ProjectManifestOptions {
   counts: Record<string, number | boolean>;
   credentialsMode: "excluded" | "metadata";
   instanceId: string;
+  history?: HistorySummary;
   warnings?: string[];
 }
 
@@ -93,10 +92,11 @@ export function buildProjectManifest(options: ProjectManifestOptions): Manifest 
     created_at: new Date().toISOString(),
     source: buildManifestSource({
       app_version: "0.0.1",
-      instance_id: `sha256:${options.instanceId.slice(0, 16)}`,
+      instance_id: options.instanceId,
       project_id: options.projectId,
       project_name: options.projectName,
     }),
+    ...(options.history ? { asset_history: options.history } : {}),
     preset: options.preset,
     modules: options.modules,
     counts: options.counts,
@@ -118,7 +118,7 @@ export async function runExport(exportId: string): Promise<void> {
   const claim = await sql`
     UPDATE data_exports SET status = 'collecting', started_at = coalesce(started_at, now()),
       claimed_at = now(), heartbeat_at = now(), attempts = attempts + 1
-    WHERE id = ${exportId} AND status IN ('pending','collecting')
+    WHERE id = ${exportId} AND status='pending'
     RETURNING *`;
   if (!claim[0]) return;
 
@@ -131,13 +131,17 @@ export async function runExport(exportId: string): Promise<void> {
   try {
     assertExportActiveJobsOption(preset, modules, allowActiveJobs);
 
-    await sql`UPDATE data_exports SET status = 'packaging', heartbeat_at = now() WHERE id = ${exportId}`;
+    const [packaging] = await sql`UPDATE data_exports SET status = 'packaging', heartbeat_at = now()
+      WHERE id = ${exportId} AND status='collecting' RETURNING id`;
+    if (!packaging) return;
 
     const files: PackFile[] = [];
     const counts: Record<string, number | boolean> = {};
     const warnings: string[] = [];
     const credMode = options.credentials?.mode ?? "metadata";
     let projectName = "";
+    const instanceId = await exportInstanceId(sql);
+    let history: Awaited<ReturnType<typeof collectHistory>> | undefined;
 
     await sql.begin(EXPORT_SNAPSHOT_ISOLATION, async (txRaw) => {
       const tx = txRaw as unknown as typeof sql;
@@ -184,6 +188,7 @@ export async function runExport(exportId: string): Promise<void> {
 
       if (modules.includes("tasks") || modules.includes("findings") || modules.includes("events")) {
         await collectTasks(tx, projectId, modules, files, counts, warnings);
+        history = await collectHistory(tx, projectId, instanceId, modules, options.include_blobs === true, files);
       }
 
       if (modules.includes("audit_archive")) {
@@ -195,7 +200,6 @@ export async function runExport(exportId: string): Promise<void> {
       }
     });
 
-    const instanceId = sha256Hex(`deepsonar:${process.env.COMPUTERNAME ?? process.env.HOSTNAME ?? "local"}`);
     const manifest = buildProjectManifest({
       projectId,
       projectName,
@@ -203,18 +207,20 @@ export async function runExport(exportId: string): Promise<void> {
       modules,
       counts,
       credentialsMode: credMode,
-      instanceId,
+      instanceId, history: history?.summary,
       warnings,
     });
 
     await ensureTransferDirs();
     const outPath = path.join(transferRoot(), "exports", `${exportId}.deepsonarpack`);
+    if (history) await checkOriginalAccess(sql, projectId, history.bindings);
     const { sha256, size } = await writeDeepsonarPack(files, manifest, outPath);
     const expires = new Date(Date.now() + 7 * 24 * 3600 * 1000);
 
-    await sql`
+    const [published] = await sql`
       UPDATE data_exports SET
         status = 'succeeded',
+        options_json = ${sql.json({ ...options, history: history?.summary, original_bindings: history?.bindings ?? [] } as never)},
         artifact_uri = ${outPath},
         artifact_sha256 = ${sha256},
         artifact_size = ${size},
@@ -223,14 +229,15 @@ export async function runExport(exportId: string): Promise<void> {
         heartbeat_at = now(),
         error = null,
         error_code = null
-      WHERE id = ${exportId}`;
+      WHERE id = ${exportId} AND status='packaging' RETURNING id`;
+    if (!published) await removeFileSafe(outPath);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     const code = e && typeof e === "object" && "code" in e ? String((e as { code: string }).code) : "EXPORT_FAILED";
     await sql`
       UPDATE data_exports SET status = 'failed', error = ${msg}, error_code = ${code},
         finished_at = now(), heartbeat_at = now()
-      WHERE id = ${exportId}`;
+      WHERE id = ${exportId} AND status IN ('collecting','packaging')`;
   }
 }
 

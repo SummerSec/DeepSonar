@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
-import type { FastifyInstance } from "fastify";
+import { actorHasScope } from "../../auth.js";
+import { collectHistory, checkOriginalAccess, exportInstanceId } from "../../transfer/history-export.js";
+import { EXPORT_SNAPSHOT_ISOLATION } from "../../transfer/export.js";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { audit } from "../../audit.js";
 import { sql } from "../../db.js";
@@ -11,6 +14,19 @@ import { saveImportUpload, loadPackFile, removeFileSafe, sha256Hex, openDeepsona
 import { applyPlatformImport, buildPlatformPreview, PLATFORM_FORMAT, resolvePlatformModules } from "../../transfer/platform.js";
 import { processExportRow } from "../../transfer/worker.js";
 
+function canExportHistory(req: FastifyRequest, modules: string[], originals: boolean) {
+  return !!req.actor && (!modules.includes("tasks") || actorHasScope(req.actor, "tasks:read"))
+    && (!modules.includes("findings") || actorHasScope(req.actor, "findings:read"))
+    && (!originals || actorHasScope(req.actor, "assets:read"));
+}
+
+function exportView(req: FastifyRequest, row: import("postgres").Row) {
+  const { options_json, artifact_uri: _uri, ...visible } = row;
+  if (row.scope !== "project") return visible;
+  const allowed = canExportHistory(req, row.modules_json, !!options_json?.include_blobs);
+  return { ...visible, asset_history: allowed ? options_json?.history ?? null : null, download_allowed: allowed };
+}
+
 export function registerTransferRoutes(app: FastifyInstance): void {
   // ---------- 项目数据包导入导出（.deepsonarpack） ----------
   {
@@ -20,6 +36,28 @@ export function registerTransferRoutes(app: FastifyInstance): void {
       (_req, body, done) => done(null, body),
     );
 
+    app.post("/projects/:id/exports/preview", async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const parsed = parseProjectExportRequest(req.body);
+      if (!parsed.ok) return reply.code(parsed.status).send(parsed.body);
+      const { preset, modules: selected, include_blobs } = parsed.body;
+      const { modules } = resolveModules(preset, selected);
+      if (!canExportHistory(req, modules, !!include_blobs)) return reply.code(403).send({ error: "缺少记录或原件的读取权限。" });
+      const [project] = await sql`SELECT id FROM projects WHERE id=${id}`;
+      if (!project) return reply.code(404).send({ error: "项目不存在。" });
+      if (include_blobs && !modules.includes("tasks")) return reply.code(400).send({ error: "携带原件需要选择任务记录。" });
+      if (!modules.includes("tasks")) return { modules, asset_history: null };
+      try {
+        const instance = await exportInstanceId(sql);
+        const result = await sql.begin(EXPORT_SNAPSHOT_ISOLATION, tx =>
+          collectHistory(tx as unknown as typeof sql, id, instance, modules, !!include_blobs));
+        return reply.header("cache-control","no-store").send({ modules, asset_history: result.summary });
+      } catch (e) {
+        if ((e as { code?: string }).code !== "ASSET_HISTORY_INVALID") throw e;
+        return reply.code(409).send({ error: (e as Error).message, error_code: "ASSET_HISTORY_INVALID" });
+      }
+    });
+
     app.post("/projects/:id/exports", async (req, reply) => {
       const { id } = req.params as { id: string };
       const parsed = parseProjectExportRequest(req.body);
@@ -28,6 +66,8 @@ export function registerTransferRoutes(app: FastifyInstance): void {
       const [project] = await sql`SELECT id, name FROM projects WHERE id = ${id}`;
       if (!project) return reply.code(404).send({ error: "project not found" });
       const { modules } = resolveModules(body.preset, body.modules);
+      if (body.include_blobs && !modules.includes("tasks")) return reply.code(400).send({ error: "携带原件需要选择任务记录。" });
+      if (!canExportHistory(req, modules, !!body.include_blobs)) return reply.code(403).send({ error: "缺少记录或原件的读取权限。" });
       try {
         assertExportActiveJobsOption(body.preset, modules, body.allow_active_jobs === true);
       } catch (e) {
@@ -51,7 +91,7 @@ export function registerTransferRoutes(app: FastifyInstance): void {
         resourceType: "data_export",
         resourceId: row.id as string,
         projectId: id,
-        after: { preset: body.preset, modules, scope: "project" },
+        after: { preset: body.preset, modules, scope: "project", include_blobs: !!body.include_blobs },
       });
       setImmediate(() => {
         void processExportRow(row.id as string, "project");
@@ -61,10 +101,12 @@ export function registerTransferRoutes(app: FastifyInstance): void {
 
     app.get("/projects/:id/exports", async (req, reply) => {
       const { id } = req.params as { id: string };
-      return sql`
+      const rows = await sql`
         SELECT id, project_id, scope, preset, modules_json, status, artifact_sha256, artifact_size,
-               expires_at, error_code, error, created_by, created_at, started_at, finished_at
+               expires_at, error_code, error, created_by, created_at, started_at, finished_at,
+               options_json - 'original_bindings' AS options_json
         FROM data_exports WHERE project_id = ${id} AND scope = 'project' ORDER BY created_at DESC LIMIT 50`;
+      return rows.map(row => exportView(req, row));
     });
 
     // ---------- 平台配置导出 ----------
@@ -123,7 +165,7 @@ export function registerTransferRoutes(app: FastifyInstance): void {
       const { id } = req.params as { id: string };
       const [row] = await sql`SELECT * FROM data_exports WHERE id = ${id}`;
       if (!row) return reply.code(404).send({ error: "not found" });
-      return row;
+      return exportView(req, row);
     });
 
     app.get("/exports/:id/download", async (req, reply) => {
@@ -136,7 +178,25 @@ export function registerTransferRoutes(app: FastifyInstance): void {
       if (row.expires_at && new Date(row.expires_at as string) < new Date()) {
         return reply.code(410).send({ error: "export expired" });
       }
+      const options = row.options_json ?? {};
+      if (row.scope === "project" && !canExportHistory(req, row.modules_json, !!options.include_blobs)) {
+        return reply.code(403).send({ error: "缺少记录或原件的读取权限。" });
+      }
       const buf = await loadPackFile(row.artifact_uri as string);
+      if (sha256Hex(buf) !== row.artifact_sha256) return reply.code(409).send({ error: "数据包内容校验不一致。" });
+      const bindingError = async () => {
+        if (row.scope !== "project" || !options.include_blobs) return;
+        if (!Array.isArray(options.original_bindings) || options.original_bindings.length !== options.history?.originals) {
+          return "原件清单不完整，请重新导出。";
+        }
+        try { await checkOriginalAccess(sql, row.project_id, options.original_bindings); }
+        catch (e) {
+          if ((e as { code?: string }).code !== "ASSET_HISTORY_INVALID") throw e;
+          return (e as Error).message;
+        }
+      };
+      const before = await bindingError();
+      if (before) return reply.code(409).send({ error: before, error_code: "ASSET_HISTORY_INVALID" });
       await audit(req, {
         action: "export.download",
         resourceType: "data_export",
@@ -144,9 +204,14 @@ export function registerTransferRoutes(app: FastifyInstance): void {
         projectId: row.project_id as string,
         after: { sha256: row.artifact_sha256, size: row.artifact_size },
       });
+      const after = await bindingError();
+      if (after) return reply.code(409).send({ error: after, error_code: "ASSET_HISTORY_INVALID" });
+      const label = options.history ? (options.history.originals ? "originals" : "references") : "configuration";
+      const name = row.scope === "project" ? `project-${row.project_id.slice(0, 8)}-${label}-${id.slice(0, 8)}` : `platform-${id.slice(0, 8)}`;
       return reply
+        .header("cache-control", "no-store")
         .header("content-type", "application/x-deepsonarpack")
-        .header("content-disposition", `attachment; filename="project-${row.project_id}.deepsonarpack"`)
+        .header("content-disposition", `attachment; filename="${name}.deepsonarpack"`)
         .header("x-content-sha256", String(row.artifact_sha256 ?? ""))
         .send(buf);
     });
@@ -225,20 +290,10 @@ export function registerTransferRoutes(app: FastifyInstance): void {
     app.post("/imports/:id/preview", async (req, reply) => {
       const { id } = req.params as { id: string };
       try {
-        const [row] = await sql`SELECT scope, source_artifact_uri FROM data_imports WHERE id = ${id}`;
+        const [row] = await sql`SELECT scope FROM data_imports WHERE id = ${id}`;
         if (!row) return reply.code(404).send({ error: "not found" });
-        let scope = row.scope as string;
-        if (scope !== "platform") {
-          try {
-            const buf = await loadPackFile(row.source_artifact_uri as string);
-            const pack = await openDeepsonarPack(buf);
-            if (pack.manifest.format === PLATFORM_FORMAT) scope = "platform";
-          } catch {
-            /* fall through */
-          }
-        }
-        const preview =
-          scope === "platform" ? await buildPlatformPreview(id) : await buildPreview(id);
+        const scope = row.scope;
+        const preview = scope === "platform" ? await buildPlatformPreview(id) : await buildPreview(id);
         await audit(req, {
           action: "import.preview",
           resourceType: "data_import",
@@ -252,7 +307,8 @@ export function registerTransferRoutes(app: FastifyInstance): void {
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         const code = e && typeof e === "object" && "code" in e ? String((e as { code: string }).code) : "PREVIEW_FAILED";
-        await sql`UPDATE data_imports SET status = 'failed', error = ${msg}, error_code = ${code} WHERE id = ${id}`;
+        if (code !== "BAD_STATUS") await sql`UPDATE data_imports SET status = 'failed', error = ${msg}, error_code = ${code}
+          WHERE id = ${id} AND status = 'validating'`;
         return reply.code(400).send({ error: msg, error_code: code });
       }
     });
@@ -270,16 +326,9 @@ export function registerTransferRoutes(app: FastifyInstance): void {
         })
         .parse(req.body ?? {});
       try {
-        const [row] = await sql`SELECT scope, source_artifact_uri FROM data_imports WHERE id = ${id}`;
+        const [row] = await sql`SELECT scope FROM data_imports WHERE id = ${id}`;
         if (!row) return reply.code(404).send({ error: "not found" });
-        let scope = row.scope as string;
-        try {
-          const buf = await loadPackFile(row.source_artifact_uri as string);
-          const pack = await openDeepsonarPack(buf);
-          if (pack.manifest.format === PLATFORM_FORMAT) scope = "platform";
-        } catch {
-          /* use stored scope */
-        }
+        const scope = row.scope;
 
         if (isProjectScopedActor(req.actor?.projectId)) {
           if (scope === "platform" || body.mode === "merge_platform" || body.mode === "create_new" || !body.mode) {
@@ -320,7 +369,7 @@ export function registerTransferRoutes(app: FastifyInstance): void {
           modules: body.modules as never,
           conflict_policy: body.conflict_policy,
           credential_mappings: body.credential_mappings,
-        });
+        }, !!req.actor && actorHasScope(req.actor, "assets:write"));
         await audit(req, {
           action: "import.apply",
           resourceType: "data_import",
@@ -331,6 +380,7 @@ export function registerTransferRoutes(app: FastifyInstance): void {
         return result;
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
+        if ((e as { code?: string }).code === "ASSET_WRITE_REQUIRED") return reply.code(403).send({ error: msg });
         return reply.code(400).send({ error: msg });
       }
     });
