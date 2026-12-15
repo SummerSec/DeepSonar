@@ -28,8 +28,6 @@ html[data-color-scheme="light"] .app-frame .desktop-rail {
 .rail-core .brand-lockup, .mobile-island .brand-lockup { border: 0; margin: 0; padding-inline: 6px; gap: 11px; }
 .rail-core .brand-lockup { min-height: 78px; }
 .app-frame .brand-lockup strong { color: var(--text); font: 650 19px/1.2 var(--font-sans); text-transform: none; letter-spacing: -.035em; }
-.app-frame .brand-lockup .brand-mark { background: none; border: 0; }
-.brand-mark svg { width: 34px; height: 34px; }
 .app-frame .app-nav .nav-copy strong { font-size: 1rem; }
 .app-frame .rail-user-logout { color: var(--text); height: 34px; width: 34px; }
 .app-frame .rail-user { flex-wrap: wrap; }
