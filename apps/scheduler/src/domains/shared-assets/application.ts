@@ -484,6 +484,7 @@ export async function deleteSharedAsset(
         AND (
           EXISTS (SELECT 1 FROM job_shared_asset_versions jv WHERE jv.version_id=v.id)
           OR EXISTS (SELECT 1 FROM human_message_attachments ha WHERE ha.version_id=v.id)
+          OR EXISTS (SELECT 1 FROM report_asset_citations r WHERE r.version_id=v.id)
         )
       LIMIT 1`;
     if (ref) {
@@ -492,7 +493,7 @@ export async function deleteSharedAsset(
         deleted: true as const,
         mode: "archived" as const,
         id,
-        reason: "该数据已被历史任务或人工消息引用，已移出活跃数据列表并保留历史追溯记录。",
+        reason: "该数据已被历史任务、人工消息或报告引用，已移出活跃数据列表并保留历史追溯记录。",
       };
       if (options?.onBeforeCommit) await options.onBeforeCommit(tx as unknown as typeof sql, { before, deleted: outcome });
       return outcome;

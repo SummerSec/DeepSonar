@@ -13,7 +13,7 @@ type ReadInput = {
   uri: string;
   size: number;
   sha256: string;
-  operation: "preview" | "download";
+  operation: "preview" | "download" | "pack" | "verify";
   signal: AbortSignal;
 };
 
@@ -26,7 +26,9 @@ async function verify(input: ReadInput, file: FileHandle | undefined): Promise<R
   const store = getSharedAssetBlobStore();
   if (!store.readStream) return { error: "asset_unavailable" };
   // 多保留一个字节用于判断截断处的 UTF-8 字符边界，复制后不持有来源分块。
-  const prefix = Buffer.alloc(file ? 0 : Math.min(input.size, SHARED_ASSET_PREVIEW_MAX_BYTES + 1));
+  const keep = input.operation === "preview" ? Math.min(input.size, SHARED_ASSET_PREVIEW_MAX_BYTES + 1)
+    : input.operation === "pack" ? input.size : 0;
+  const prefix = Buffer.alloc(keep);
   const hash = createHash("sha256");
   let offset = 0;
   for await (const chunk of store.readStream(assertSharedAssetBlobUri(input.uri), input.signal)) {
