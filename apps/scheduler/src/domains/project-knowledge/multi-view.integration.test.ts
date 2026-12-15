@@ -207,7 +207,7 @@ test("#1609 P2-8 task GET /canvases/:id/knowledge keeps pinned historical versio
           reason: "补充边界条件",
         },
       });
-      assert.equal(res.statusCode, 200, res.body);
+      assert.equal(res.statusCode, 201, res.body);
       const revised = res.json() as { version_ref: string; version: number };
       assert.equal(revised.version, 2);
 
