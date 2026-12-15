@@ -23,6 +23,56 @@ export function stripMarkdownFences(markdown: string): string {
   return lines.join("\n");
 }
 
+/** 按 GitHub 标题锚点规则生成片段标识（保留中英文与空格一一对应短横线）。 */
+export function githubHeadingSlug(heading: string): string {
+  return heading
+    .replace(/<[^>]+>/g, "")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/[`*_~]/g, "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N} _-]/gu, "")
+    .replace(/ /g, "-");
+}
+
+/** 提取文档所有可跳转的标题锚点与显式 HTML id/name 锚点（排除代码块）。 */
+export function extractMarkdownAnchors(markdown: string): Set<string> {
+  const body = stripMarkdownFences(markdown);
+  const seen = new Map<string, number>();
+  const anchors = new Set<string>();
+  for (const line of body.split("\n")) {
+    const heading = /^#{1,6}\s+(.+?)\s*#*\s*$/.exec(line);
+    if (heading) {
+      const base = githubHeadingSlug(heading[1]!);
+      if (base) {
+        const count = seen.get(base) ?? 0;
+        seen.set(base, count + 1);
+        anchors.add(count === 0 ? base : `${base}-${count}`);
+      }
+    }
+    for (const explicit of line.matchAll(/<a\s+[^>]*(?:id|name)=["']([^"']+)["']/gi)) {
+      anchors.add(explicit[1]!);
+    }
+  }
+  return anchors;
+}
+
+const UNATTRIBUTED_DEFAULT_RE = /(?:本\s*PR\s*基线默认|当前默认)\s*\d+/g;
+const BASELINE_ATTRIBUTION_RE = /(?:\b\d{4}-\d{2}-\d{2}\b|\bmain\s+`?[0-9a-f]{7,40}`?)/i;
+
+/** 检出缺少核对基线（日期或 main SHA）的「本 PR 基线默认 N / 当前默认 N」写法。 */
+export function findUnattributedDefaultNumbers(markdown: string): string[] {
+  const hits: string[] = [];
+  for (const line of stripMarkdownFences(markdown).split("\n")) {
+    if (/禁止写|「[^」]*(?:本\s*PR\s*基线默认|当前默认)/.test(line)) continue;
+    const matches = [...line.matchAll(UNATTRIBUTED_DEFAULT_RE)];
+    if (!matches.length) continue;
+    if (BASELINE_ATTRIBUTION_RE.test(line)) continue;
+    for (const match of matches) hits.push(match[0]);
+  }
+  return hits;
+}
+
 export function auditRequirements(spec: string, trace: string, references: readonly string[] = [], deprecatedIds: readonly string[] = []): string[] {
   const errors: string[] = [];
   const definitions = new Set<string>();

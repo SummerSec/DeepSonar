@@ -261,7 +261,7 @@ Scheduler 的[私有注册入口](../../apps/scheduler/src/domains/job-lifecycle
 
 #### Pi 模型消息错误与执行结算（#1072）
 
-Pi RPC 的单次模型错误先等待同进程内部重试与 `agent_settled`，不立即关闭 stdin。重试仅回滚失败消息的输出，保留先前已完成消息；去重与空响应判断限定在当前消息内，新 RPC turn 清除消息基线。实际后续成功消息可清除待判定模型错误，重试成功事件本身不证明完成；耗尽、取消、RPC/扩展/进程错误继续失败，原完成门、Session/Attempt 与累计预算不变。详见[CLI adapters](../AGENT_CLI_RUNTIME_ADAPTERS.md#pi-单次模型失败与内部重试边界1072)。
+Pi RPC 的单次模型错误先等待同进程内部重试与 `agent_settled`，不立即关闭 stdin。重试仅回滚失败消息的输出，保留先前已完成消息；去重与空响应判断限定在当前消息内，新 RPC turn 清除消息基线。实际后续成功消息可清除待判定模型错误，重试成功事件本身不证明完成；耗尽、取消、RPC/扩展/进程错误继续失败，原完成门、Session/Attempt 与累计预算不变。详见[CLI adapters](../AGENT_CLI_RUNTIME_ADAPTERS.md#pi-单次模型失败与内部重试边界1072--1545)。
 
 #### Pi 请求失败诊断与恢复分类（#1083）
 

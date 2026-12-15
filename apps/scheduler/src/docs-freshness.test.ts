@@ -24,7 +24,14 @@ import path from "node:path";
 import test from "node:test";
 import { findBannedCopy } from "../../../agent-harness/doc-copy-guard.mjs";
 import { repoRootFromModuleUrl } from "./file-size-gate.js";
-import { auditRequirements, normalizeDocPath, stripMarkdownFences as stripFences } from "./docs-architecture-gate.js";
+import {
+  auditRequirements,
+  extractMarkdownAnchors,
+  findUnattributedDefaultNumbers,
+  githubHeadingSlug,
+  normalizeDocPath,
+  stripMarkdownFences as stripFences,
+} from "./docs-architecture-gate.js";
 
 const ROOT = repoRootFromModuleUrl();
 
@@ -69,7 +76,6 @@ const HISTORICAL_DOCS = new Set([
  * 其它文件命中即失败——确需在别处解释已删机制时，把文件加进本清单，并在 PR 里说明原因。
  */
 const DEAD_TOKEN_DOCS = new Set([
-  "AGENTS.md",
   "DESIGN.md",
   "CHANGELOG.md",
   "docs/README.md",
@@ -235,22 +241,92 @@ test("#696 角括号链接保留空格与锚点并仍纳入目标校验", () => 
   ]);
 });
 
-test("#696 文档里的相对链接都有目标文件", () => {
-  const broken: string[] = [];
+test("#696 文档里的相对链接都有目标文件且章节锚点有效", () => {
+  const brokenFiles: string[] = [];
+  const brokenAnchors: string[] = [];
+  const anchorCache = new Map<string, Set<string>>();
+  const anchorsFor = (rel: string): Set<string> => {
+    let anchors = anchorCache.get(rel);
+    if (!anchors) {
+      anchors = extractMarkdownAnchors(read(rel));
+      anchorCache.set(rel, anchors);
+    }
+    return anchors;
+  };
   for (const file of docFiles()) {
     if (HISTORICAL_DOCS.has(file)) continue;
     const body = stripFences(read(file));
     for (const link of markdownLinkTargets(body)) {
-      const target = link.split("#")[0]!;
-      if (!target || /^(https?:|mailto:|tel:)/.test(target)) continue;
-      const resolved = path.normalize(path.join(path.dirname(file), target));
-      if (!existsSync(path.join(ROOT, resolved))) broken.push(`${file} -> ${target}`);
+      if (/^(https?:|mailto:|tel:)/.test(link)) continue;
+      const hashIndex = link.indexOf("#");
+      const target = hashIndex >= 0 ? link.slice(0, hashIndex) : link;
+      const rawFragment = hashIndex >= 0 ? link.slice(hashIndex + 1) : "";
+      const resolved = target
+        ? normalizeDocPath(path.normalize(path.join(path.dirname(file), target)))
+        : file;
+      if (!existsSync(path.join(ROOT, resolved))) {
+        brokenFiles.push(`${file} -> ${target}`);
+        continue;
+      }
+      if (!rawFragment || !resolved.endsWith(".md")) continue;
+      let fragment: string;
+      try {
+        fragment = decodeURIComponent(rawFragment);
+      } catch {
+        fragment = rawFragment;
+      }
+      const anchors = anchorsFor(resolved);
+      if (!anchors.has(fragment) && !anchors.has(fragment.toLowerCase())) {
+        brokenAnchors.push(`${file} -> ${link}`);
+      }
     }
   }
   assert.deepEqual(
-    [...new Set(broken)].sort(),
+    [...new Set(brokenFiles)].sort(),
     [],
     "文档里的相对链接指向不存在的文件（请修正路径或去掉链接）",
+  );
+  assert.deepEqual(
+    [...new Set(brokenAnchors)].sort(),
+    [],
+    "文档里的相对链接指向不存在的章节锚点（请按目标标题修正片段标识）",
+  );
+});
+
+test("GitHub 标题锚点与无归属默认数字规则单测覆盖正反例", () => {
+  assert.equal(githubHeadingSlug("Issue / PR 的人类介入标记"), "issue--pr-的人类介入标记");
+  assert.equal(githubHeadingSlug("Pi 单次模型失败与内部重试边界（#1072 / #1545）"), "pi-单次模型失败与内部重试边界1072--1545");
+  const anchors = extractMarkdownAnchors([
+    "# 总览",
+    "## 重复标题",
+    "## 重复标题",
+    '<a id="custom-anchor"></a>',
+    "```md",
+    "## 围栏里的标题",
+    "```",
+  ].join("\n"));
+  assert.ok(anchors.has("总览"));
+  assert.ok(anchors.has("重复标题"));
+  assert.ok(anchors.has("重复标题-1"));
+  assert.ok(anchors.has("custom-anchor"));
+  assert.ok(!anchors.has("围栏里的标题"));
+
+  assert.deepEqual(findUnattributedDefaultNumbers("本 PR 基线默认 30 秒\n当前默认 5 次"), ["本 PR 基线默认 30", "当前默认 5"]);
+  assert.deepEqual(findUnattributedDefaultNumbers("当前默认 5 次（核对 2026-12-15）\n本 PR 基线默认 30（main `44f06c02`）\n```md\n当前默认 9\n```"), []);
+});
+
+test("文档不得写无核对基线的「本 PR 基线默认 N / 当前默认 N」", () => {
+  const offenders: string[] = [];
+  for (const file of docFiles()) {
+    if (HISTORICAL_DOCS.has(file)) continue;
+    for (const hit of findUnattributedDefaultNumbers(read(file))) {
+      offenders.push(`${file}: ${hit}`);
+    }
+  }
+  assert.deepEqual(
+    [...new Set(offenders)].sort(),
+    [],
+    "可变默认数字必须注明核对基线（YYYY-MM-DD 或 main <sha>），或直接链接代码常量",
   );
 });
 
