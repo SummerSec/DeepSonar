@@ -1229,27 +1229,36 @@ if (!testDatabaseUrl) {
 
       await closeTrafficAuditAttempt(jobA1, quotaAtt);
 
-      // 9. #1609 P1-5: Isolated shipper -> live Fastify Scheduler -> PostgreSQL + BlobStore acceptance.
-      // Scope: exercises REAL traffic_audit_addon.py hooks/shipper over live HTTP against local target/Scheduler
-      // without real mitmdump CAP_NET_ADMIN proxy container, external targets, or real model calls.
-      const p15Project = randomUUID();
-      const p15Canvas = randomUUID();
-      const p15Job1 = randomUUID();
-      const p15Job2 = randomUUID();
-      const p15Att1 = randomUUID();
-      const p15Att2 = randomUUID();
-      const p15AttRetry = randomUUID();
-      const p15AttUnknown = randomUUID();
+      // 9. #1609 P1-5: Real Provider credential delivery chain + real traffic_audit_addon.py shipper -> live Fastify Scheduler -> PostgreSQL + BlobStore acceptance.
+      // Real mitmdump --mode transparent + NET_ADMIN + 512 MiB cgroup memory cap is verified in deploy/opensandbox/mitmproxy/traffic-audit-mitmdump.integration.test.mjs.
+      const p15Project = randomUUID(), p15Canvas = randomUUID(), p15CredId = randomUUID();
+      const p15Job1 = randomUUID(), p15Job2 = randomUUID(), p15Att1 = randomUUID(), p15Att2 = randomUUID();
+      const p15AttRetry = randomUUID(), p15AttUnknown = randomUUID();
       const p15ProviderSecret = "sk-p15-longterm-provider-secret-never-archived";
       const p15AddonWorkDir = await mkdtemp(path.join(tmpdir(), "traffic-audit-p15-addon-"));
+      const upstreamLlmCalls: Array<{ authorization: string; path: string }> = [];
+      const mockUpstreamLlm = http.createServer((req, res) => {
+        req.resume();
+        req.on("end", () => {
+          upstreamLlmCalls.push({ authorization: String(req.headers.authorization ?? ""), path: String(req.url ?? "") });
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: "chatcmpl-p15", object: "chat.completion", model: "gpt-p15-test", choices: [{ index: 0, message: { role: "assistant", content: "p15-gateway-ok" }, finish_reason: "stop" }], usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 } }));
+        });
+      });
+      await new Promise<void>((resolve) => mockUpstreamLlm.listen(0, "127.0.0.1", resolve));
+      const mockUpstreamLlmPort = (mockUpstreamLlm.address() as net.AddressInfo).port;
 
       try {
+        const [{ encryptSecret }, gatewayMod, { freezeGatewayProviderBinding }] = await Promise.all([
+          import("../../credentials.js"), import("../../gateway.js"), import("../../gateway-provider-binding.js"),
+        ]);
         await sql`INSERT INTO projects (id, name) VALUES (${p15Project}, 'Project P15 Isolated')`;
-        // Seed a synthetic provider credential row in the isolated project DB boundary
-        // for internal ingest loop-protection and archive-scanner regression checks (not full sandbox delivery isolation).
+        const encryptedP15 = encryptSecret(p15ProviderSecret);
         await sql`
-          INSERT INTO credentials (name, kind, provider, project_id, ciphertext, nonce, auth_tag, fingerprint, last4)
-          VALUES ('p15-synth-provider', 'llm_provider', 'openai', ${p15Project}, 'enc-ciphertext-fixture', 'enc-nonce', 'enc-tag', 'p15-fp', '9999')`;
+          INSERT INTO credentials (id, name, kind, provider, project_id, ciphertext, nonce, auth_tag, fingerprint, last4, public_metadata_json)
+          VALUES (${p15CredId}, 'p15-real-provider', 'llm_provider', 'openai', ${p15Project}, ${encryptedP15.ciphertext}, ${encryptedP15.nonce}, ${encryptedP15.auth_tag}, 'p15-fp', '9999', ${sql.json({ base_url: `http://127.0.0.1:${mockUpstreamLlmPort}/v1` })})`;
+        const [p15CredRow] = await sql`SELECT * FROM credentials WHERE id = ${p15CredId}`;
+        const p15GatewayBinding = freezeGatewayProviderBinding(p15CredRow as never);
         await sql`
           INSERT INTO canvases (id, project_id, title, target_json)
           VALUES (${p15Canvas}, ${p15Project}, 'Task P15 Isolated', ${sql.json({ network_policy: { allow_egress: true } })})`;
@@ -1257,19 +1266,20 @@ if (!testDatabaseUrl) {
           INSERT INTO project_traffic_audit_policies (project_id, enabled, allow_tls_decryption, authorized_scope_json)
           VALUES (${p15Project}, true, true, ${sql.json({ targets: ["127.0.0.1", "p15-target.local"] })})`;
         const p15FrozenSnap = {
-          name: "audit",
-          role_kind: "role",
-          network_policy: { allow_egress: true },
-          traffic_audit: { enabled: true, allow_tls_decryption: true },
+          name: "audit", role_kind: "role", agent_cli: "pi", pi_extensions: [],
+          credential_id: p15CredId, credential_provider: "openai", upstream_model: "gpt-p15-test", settings_config_json: {},
+          runtime_knobs: { job_token_max_requests: 0, stall_sec: 600, timeout_sec: 3600, provision_timeout_sec: 600, sources: {} },
+          gateway_provider_binding: p15GatewayBinding,
+          network_policy: { allow_egress: true }, traffic_audit: { enabled: true, allow_tls_decryption: true },
         };
         await sql`
-          INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json) VALUES
-            (${p15Job1}, ${p15Project}, ${p15Canvas}, 'audit', 'running', ${sql.json(p15FrozenSnap)}),
-            (${p15Job2}, ${p15Project}, ${p15Canvas}, 'verify', 'running', ${sql.json({ ...p15FrozenSnap, name: "verify" })})`;
+          INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, started_at, timeout_sec, lease_expires_at) VALUES
+            (${p15Job1}, ${p15Project}, ${p15Canvas}, 'audit', 'running', ${sql.json(p15FrozenSnap)}, now(), 3600, now() + interval '1 hour'),
+            (${p15Job2}, ${p15Project}, ${p15Canvas}, 'verify', 'running', ${sql.json({ ...p15FrozenSnap, name: "verify" })}, now(), 3600, now() + interval '1 hour')`;
         await sql`
           INSERT INTO job_attempts (id, job_id, attempt_no, status, phase) VALUES
-            (${p15Att1}, ${p15Job1}, 1, 'active', 'agent.ready'),
-            (${p15Att2}, ${p15Job2}, 1, 'active', 'agent.ready')`;
+            (${p15Att1}, ${p15Job1}, 1, 'active', 'agent.ready'), (${p15Att2}, ${p15Job2}, 1, 'active', 'agent.ready')`;
+        const p15JobToken = await gatewayMod.mintJobToken({ jobId: p15Job1, projectId: p15Project, credentialId: p15CredId, maxRequests: 0, maxTokens: 0 });
 
         const p15Token = await createToken("proj-p15-reader", ["projects:read", "projects:write", "tasks:read"], p15Project);
 
@@ -1323,6 +1333,17 @@ if (!testDatabaseUrl) {
         const sandboxSpecJson = JSON.stringify(sandboxSpec);
         assert.equal(sandboxSpecJson.includes(tok1), false, "ingestToken must never enter OpenSandbox main container spec");
         assert.equal(sandboxSpecJson.includes(p15ProviderSecret), false, "provider secret must never enter OpenSandbox spec");
+
+        const gwResp = await fetch(`${schedulerOrigin}/gateway/v1/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${p15JobToken.plaintext}` },
+          body: JSON.stringify({ model: "gpt-p15-test", messages: [{ role: "user", content: "ping" }] }),
+        });
+        assert.equal(gwResp.status, 200, `real gateway delivery call failed: ${await gwResp.clone().text()}`);
+        assert.equal(((await gwResp.json()) as { choices?: Array<{ message?: { content?: string } }> }).choices?.[0]?.message?.content, "p15-gateway-ok");
+        assert.equal(upstreamLlmCalls.length, 1);
+        assert.equal(upstreamLlmCalls[0]?.authorization, `Bearer ${p15ProviderSecret}`);
+        assert.equal(upstreamLlmCalls[0]?.authorization.includes(p15JobToken.plaintext), false);
 
         const addonPath = path.resolve(
           path.dirname(fileURLToPath(import.meta.url)),
@@ -1780,9 +1801,15 @@ for key, path, body in [("retry", "/p15-retry-only", b"retry-ok"), ("unknown", "
           records: await sql`SELECT * FROM traffic_evidence_records WHERE project_id = ${p15Project}`,
           sessions: await sql`SELECT * FROM traffic_capture_sessions WHERE project_id = ${p15Project}`,
           jobs: await sql`SELECT id, agent_snapshot_json FROM jobs WHERE project_id = ${p15Project}`,
+          audit_logs: await sql`SELECT id, action, resource_type, resource_id, before_json, after_json FROM audit_logs WHERE project_id = ${p15Project}`,
         });
         for (const secret of forbiddenSecrets) {
           assert.equal(containsSecretInDecodedArchive(dbDump, secret), false, `secret leaked into PostgreSQL rows: ${secret.slice(0, 12)}`);
+        }
+        // Also verify sidecar ingest.json files themselves NEVER receive the long-term provider secret.
+        for (const cfgFile of ["ingest1.json", "ingest2.json"]) {
+          const cfgText = await readFile(path.join(p15AddonWorkDir, cfgFile), "utf8");
+          assert.equal(cfgText.includes(p15ProviderSecret), false, `provider secret leaked into sidecar ${cfgFile}`);
         }
         const scanDirForSecrets = async (dir: string): Promise<void> => {
           for (const entry of await readdir(dir, { withFileTypes: true })) {
@@ -1806,6 +1833,7 @@ for key, path, body in [("retry", "/p15-retry-only", b"retry-ok"), ("unknown", "
         await scanDirForSecrets(blobDir);
         await scanDirForSecrets(p15AddonWorkDir);
       } finally {
+        await new Promise<void>((resolve) => mockUpstreamLlm.close(() => resolve()));
         await rm(p15AddonWorkDir, { recursive: true, force: true });
       }
 
