@@ -59,16 +59,36 @@ export function extractMarkdownAnchors(markdown: string): Set<string> {
 
 const UNATTRIBUTED_DEFAULT_RE = /(?:本\s*PR\s*基线默认|当前默认)\s*\d+/g;
 const BASELINE_ATTRIBUTION_RE = /(?:\b\d{4}-\d{2}-\d{2}\b|\bmain\s+`?[0-9a-f]{7,40}`?)/i;
+const CODE_SOURCE_EXT_RE = /\.(?:[cm]?[jt]sx?|py|sql|json|ya?ml|toml|sh|ps1)$/i;
 
-/** 检出缺少核对基线（日期或 main SHA）的「本 PR 基线默认 N / 当前默认 N」写法。 */
+/** 判断同一分句是否直接链接或引用了仓库代码/配置源文件（排除外部 URL、HTTP 路径、页内锚点与普通 .md 文档）。 */
+function hasCodeConstantReference(clause: string): boolean {
+  for (const match of clause.matchAll(/\[[^\]]+\]\((?:<([^>\r\n]+)>|([^)\s]+))(?:\s+"[^"]*")?\)/g)) {
+    const rawTarget = (match[1] ?? match[2] ?? "").trim();
+    if (!rawTarget || rawTarget.startsWith("#") || rawTarget.startsWith("/") || /^[a-z][a-z0-9+.-]*:/i.test(rawTarget)) continue;
+    const filePart = rawTarget.split(/[?#]/)[0] ?? "";
+    if (CODE_SOURCE_EXT_RE.test(filePart)) return true;
+  }
+  for (const match of clause.matchAll(/`([^`\r\n]+)`/g)) {
+    const token = match[1]!.trim();
+    if (!token.includes("/") || token.startsWith("/") || /\s/.test(token) || token.includes("://")) continue;
+    const filePart = token.split(/[?#]/)[0]!.replace(/:[0-9]+(?::[0-9]+)?$/, "");
+    if (CODE_SOURCE_EXT_RE.test(filePart)) return true;
+  }
+  return false;
+}
+
+/** 检出缺少核对基线（日期 / main SHA）且未同句引用仓库代码常量文件的「本 PR 基线默认 N / 当前默认 N」写法。 */
 export function findUnattributedDefaultNumbers(markdown: string): string[] {
   const hits: string[] = [];
   for (const line of stripMarkdownFences(markdown).split("\n")) {
     if (/禁止写|「[^」]*(?:本\s*PR\s*基线默认|当前默认)/.test(line)) continue;
-    const matches = [...line.matchAll(UNATTRIBUTED_DEFAULT_RE)];
-    if (!matches.length) continue;
-    if (BASELINE_ATTRIBUTION_RE.test(line)) continue;
-    for (const match of matches) hits.push(match[0]);
+    for (const clause of line.split(/[。！？；;]/)) {
+      const matches = [...clause.matchAll(UNATTRIBUTED_DEFAULT_RE)];
+      if (!matches.length) continue;
+      if (BASELINE_ATTRIBUTION_RE.test(clause) || hasCodeConstantReference(clause)) continue;
+      for (const match of matches) hits.push(match[0]);
+    }
   }
   return hits;
 }

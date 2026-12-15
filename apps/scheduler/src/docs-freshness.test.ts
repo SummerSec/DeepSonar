@@ -312,10 +312,27 @@ test("GitHub 标题锚点与无归属默认数字规则单测覆盖正反例", (
   assert.ok(!anchors.has("围栏里的标题"));
 
   assert.deepEqual(findUnattributedDefaultNumbers("本 PR 基线默认 30 秒\n当前默认 5 次"), ["本 PR 基线默认 30", "当前默认 5"]);
-  assert.deepEqual(findUnattributedDefaultNumbers("当前默认 5 次（核对 2026-12-15）\n本 PR 基线默认 30（main `44f06c02`）\n```md\n当前默认 9\n```"), []);
+  assert.deepEqual(findUnattributedDefaultNumbers([
+    "当前默认 5 次（核对 2026-12-15）",
+    "本 PR 基线默认 30（main `44f06c02`）",
+    "当前默认 5 次（见 [config.ts](apps/scheduler/src/config.ts#L12)）",
+    "当前默认 5 次，定义见 `apps/scheduler/src/config.ts`",
+    "上限详见 [USAGE_LIMITS.md](docs/USAGE_LIMITS.md)",
+    "```md",
+    "当前默认 9",
+    "```",
+  ].join("\n")), []);
+  assert.deepEqual(findUnattributedDefaultNumbers([
+    "当前默认 5 次（见 [外部说明](https://example.invalid/config.ts)）",
+    "当前默认 6 次（见 [设计文档](DESIGN.md)）",
+    "当前默认 7 次（见 [目录](docs/README.md)）",
+    "当前默认 8 次（见 [上节](#overview)）",
+    "当前默认 9 次（接口 `/openapi.json` 或 `GET /api/v1/config.json`）",
+    "当前默认 5 次（见 [config.ts](apps/scheduler/src/config.ts)）；另一项当前默认 10 次",
+  ].join("\n")), ["当前默认 5", "当前默认 6", "当前默认 7", "当前默认 8", "当前默认 9", "当前默认 10"]);
 });
 
-test("文档不得写无核对基线的「本 PR 基线默认 N / 当前默认 N」", () => {
+test("文档不得写缺少核对基线或代码常量引用的「本 PR 基线默认 N / 当前默认 N」", () => {
   const offenders: string[] = [];
   for (const file of docFiles()) {
     if (HISTORICAL_DOCS.has(file)) continue;
@@ -326,7 +343,7 @@ test("文档不得写无核对基线的「本 PR 基线默认 N / 当前默认 N
   assert.deepEqual(
     [...new Set(offenders)].sort(),
     [],
-    "可变默认数字必须注明核对基线（YYYY-MM-DD 或 main <sha>），或直接链接代码常量",
+    "可变默认数字必须在同句注明核对基线（YYYY-MM-DD 或 main <sha>）或链接仓库代码常量文件",
   );
 });
 
