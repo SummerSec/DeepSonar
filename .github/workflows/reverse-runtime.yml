@@ -341,6 +341,7 @@ jobs:
           echo "pinned egress sidecar image could not be pulled: $image" >&2
           exit 1
       - name: Start pinned OpenSandbox for real Job acceptance
+        id: start-opensandbox
         env:
           OPEN_SANDBOX_API_KEY: reverse-ci-ephemeral-fixture-key
         run: |
@@ -364,12 +365,16 @@ jobs:
           export REA_JOB_IMAGE="$(docker image inspect --format '{{.Id}}' deepsonar-reverse:native-ci)"
           pnpm ci:integration:rea-job
       - name: Report OpenSandbox egress startup errors
-        if: ${{ failure() && steps.rea-job-acceptance.outcome == 'failure' }}
+        if: ${{ failure() && (steps.start-opensandbox.outcome == 'failure' || steps.rea-job-acceptance.outcome == 'failure') }}
+        env:
+          START_OUTCOME: ${{ steps.start-opensandbox.outcome }}
         run: |
-          # 在清理服务前记录容器启动错误，只读取本次验收的服务日志。
-          timeout 15s docker logs --tail 400 deepsonar-opensandbox 2>&1 \
-            | grep -E 'action=(create|start|cleanup) egress sidecar .*\| error=|Egress sidecar did not become ready' \
-            | tail -n 30 || true
+          # 在清理服务前按端口冲突 / 镜像拉取 / 服务启动分类输出脱敏摘要。
+          args=(--container deepsonar-opensandbox --tail 400 --timeout-ms 15000)
+          if [ "$START_OUTCOME" = "failure" ]; then
+            args+=(--note "Pinned OpenSandbox server did not become healthy")
+          fi
+          node agent-harness/opensandbox/classify-opensandbox-logs.mjs "${args[@]}"
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
@@ -455,6 +460,7 @@ jobs:
           docker buildx build --builder default --load --platform "${{ matrix.platform }}" \
             --build-arg TOOLSET=base --tag deepsonar-base:reverse-ci --file deploy/Dockerfile.agent .
       - name: Start pinned OpenSandbox for real Job acceptance
+        id: start-opensandbox
         env:
           OPEN_SANDBOX_API_KEY: reverse-ci-ephemeral-fixture-key
         run: |
@@ -482,6 +488,16 @@ jobs:
         run: |
           set -euo pipefail
           pnpm ci:integration:om-provider-headers
+      - name: Report OpenSandbox startup diagnostics
+        if: ${{ failure() && (steps.start-opensandbox.outcome == 'failure' || steps.acceptance.outcome == 'failure') }}
+        env:
+          START_OUTCOME: ${{ steps.start-opensandbox.outcome }}
+        run: |
+          args=(--container deepsonar-opensandbox --tail 400 --timeout-ms 15000)
+          if [ "$START_OUTCOME" = "failure" ]; then
+            args+=(--note "Pinned OpenSandbox server did not become healthy")
+          fi
+          node agent-harness/opensandbox/classify-opensandbox-logs.mjs "${args[@]}"
       - name: Report Pi OM acceptance
         if: ${{ always() }}
         env:

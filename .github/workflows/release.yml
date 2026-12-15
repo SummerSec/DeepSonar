@@ -2766,6 +2766,7 @@ jobs:
           echo "pinned egress sidecar image could not be pulled: $image" >&2
           exit 1
       - name: Start pinned OpenSandbox for real Job acceptance
+        id: start-opensandbox
         env:
           OPEN_SANDBOX_API_KEY: reverse-ci-ephemeral-fixture-key
         run: |
@@ -2778,6 +2779,7 @@ jobs:
           echo "Pinned OpenSandbox server did not become healthy" >&2
           exit 1
       - name: Real dispatched REA Job, Evidence, Fact and independent Verify
+        id: rea-job-acceptance
         env:
           TEST_DATABASE_URL: postgres://deepsonar:deepsonar-ci-pass@127.0.0.1:5432/postgres
           OPEN_SANDBOX_API_KEY: reverse-ci-ephemeral-fixture-key
@@ -2787,6 +2789,16 @@ jobs:
           set -euo pipefail
           export REA_JOB_IMAGE="${{ env.REGISTRY }}/${{ steps.release.outputs.owner }}/deepsonar-reverse@${{ steps.image.outputs.digest }}"
           pnpm ci:integration:rea-job
+      - name: Report OpenSandbox startup diagnostics
+        if: ${{ failure() && (steps.start-opensandbox.outcome == 'failure' || steps.rea-job-acceptance.outcome == 'failure') }}
+        env:
+          START_OUTCOME: ${{ steps.start-opensandbox.outcome }}
+        run: |
+          args=(--container deepsonar-opensandbox --tail 400 --timeout-ms 15000)
+          if [ "$START_OUTCOME" = "failure" ]; then
+            args+=(--note "Pinned OpenSandbox server did not become healthy")
+          fi
+          node agent-harness/opensandbox/classify-opensandbox-logs.mjs "${args[@]}"
       - name: Pin verified native Reverse src cache
         if: ${{ steps.resolve.outputs.skip != 'true' }}
         env:
