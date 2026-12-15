@@ -73,6 +73,31 @@ const ErrorSchema = {
   required: ["error"],
 };
 
+const AssetReadErrors = {
+  "409": { description: "资产状态不允许查阅，或原件与记录的长度、SHA-256 不一致", content: { "application/json": { schema: ErrorSchema } } },
+  "503": { description: "原件暂时不可用或平台维护中，可稍后重试", content: { "application/json": { schema: ErrorSchema } } },
+};
+const AssetContentResponses = {
+  "200": {
+    description: "校验后的完整文件，按版本记录的媒体类型作为附件返回",
+    headers: { "X-Shared-Asset-Version-Id": { description: "本次下载的不可变版本标识", schema: { type: "string", format: "uuid" } } },
+    content: { "*/*": { schema: { type: "string", format: "binary" } } },
+  },
+  ...AssetReadErrors,
+};
+const AttachmentReadDescription = "同时需要 tasks:read 与 assets:read。按画布、消息、版本三者的关联复查发送时的项目附件。允许原引用读取归档版本，隔离时拒绝。每次先核对完整文件的长度和 SHA-256。";
+const AttachmentPreviewSchema = {
+  type: "object", additionalProperties: false,
+  required: ["filename", "version_id", "version", "content_sha256", "content_type", "total_bytes", "previewable", "format", "truncated", "preview_bytes", "reason", "content"],
+  properties: {
+    filename: { type: "string" }, version_id: { type: "string", format: "uuid" }, version: { type: "integer", minimum: 1 },
+    content_sha256: { type: "string", pattern: "^[0-9a-f]{64}$" }, content_type: { type: "string" }, total_bytes: { type: "integer", minimum: 0 },
+    previewable: { type: "boolean" }, format: { type: "string", enum: ["text", "markdown", "json", "binary"] },
+    truncated: { type: "boolean" }, preview_bytes: { type: "integer", minimum: 0 },
+    reason: { type: "string", nullable: true }, content: { type: "string", nullable: true },
+  },
+};
+
 const TaskExecutionControlResponseSchema = {
   type: "object",
   additionalProperties: false,
@@ -990,11 +1015,11 @@ const OPS: Op[] = [
   { method: "post", path: "/findings/{id}/shared-assets", summary: "上传 Finding 共享资产", scope: "assets:write", tags: ["Shared Assets"], bodyContentType: "application/octet-stream", body: { type: "string", format: "binary" } },
   { method: "get", path: "/platform/shared-assets", summary: "平台共享资产目录（管理员）", scope: "assets:manage", tags: ["Shared Assets"] },
   { method: "post", path: "/platform/shared-assets", summary: "上传平台共享资产（管理员）", scope: "assets:manage", tags: ["Shared Assets"], bodyContentType: "application/octet-stream", body: { type: "string", format: "binary" } },
-  { method: "post", path: "/shared-assets/{id}/archive", summary: "归档共享资产（保留历史版本）", scope: "assets:write", tags: ["Shared Assets"] },
-  { method: "get", path: "/shared-assets/{id}/content", summary: "下载共享资产内容", scope: "assets:read", tags: ["Shared Assets"] },
-  { method: "get", path: "/shared-assets/{id}/preview", summary: "预览共享资产有界文本内容（上限 128 KiB）", scope: "assets:read", tags: ["Shared Assets"] },
+  { method: "post", path: "/shared-assets/{id}/archive", summary: "归档共享资产（保留历史版本，拒绝隔离资产）", scope: "assets:write", tags: ["Shared Assets"] },
+  { method: "get", path: "/shared-assets/{id}/content", summary: "下载活跃资产当前版本，校验完整文件后返回", scope: "assets:read", tags: ["Shared Assets"], responses: AssetContentResponses },
+  { method: "get", path: "/shared-assets/{id}/preview", summary: "预览活跃资产当前版本，校验完整文件后截断文本（上限 128 KiB）", scope: "assets:read", tags: ["Shared Assets"], responses: AssetReadErrors },
   { method: "patch", path: "/shared-assets/{id}", summary: "在线编辑共享资产正文、摘要或标签（内容变更追加不可变新版本）", scope: "assets:write", tags: ["Shared Assets"], body: { type: "object", required: ["expected_version", "expected_metadata_etag"], additionalProperties: false, properties: { expected_version: { type: "integer", minimum: 1 }, expected_metadata_etag: { type: "string", pattern: "^[0-9a-f]{64}$" }, content: { type: "string" }, content_type: { type: "string" }, summary: { type: "string", nullable: true }, labels: { type: "object", additionalProperties: { type: "string" } } } } },
-  { method: "delete", path: "/shared-assets/{id}", summary: "删除共享资产（存在历史 Job/消息引用时转为归档保留追溯）", scope: "assets:write", tags: ["Shared Assets"] },
+  { method: "delete", path: "/shared-assets/{id}", summary: "删除共享资产（拒绝隔离资产，存在历史 Job/消息引用时转为归档）", scope: "assets:write", tags: ["Shared Assets"] },
   { method: "get", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots", summary: "Canvas 只读工作区快照清单（#1512）", scope: "assets:read", tags: ["Shared Assets"] },
   { method: "post", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots", summary: "发布 Canvas 只读工作区快照（source_baseline / build_and_index_cache / analysis_context，tar.gz 持久化前硬拒凭据与路径逃逸）", scope: "assets:write", tags: ["Shared Assets"], bodyContentType: "application/gzip", body: { type: "string", format: "binary" } },
   { method: "get", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}", summary: "查看 Canvas 工作区快照元数据", scope: "assets:read", tags: ["Shared Assets"] },
@@ -1208,6 +1233,16 @@ const OPS: Op[] = [
     scope: "tasks:read",
     tags: ["Tasks"],
     query: { limit: { type: "integer", minimum: 1, maximum: 500, default: 100 } },
+  },
+  {
+    method: "get", path: "/canvases/{id}/messages/{messageId}/attachments/{versionId}/preview",
+    summary: "只读预览原消息附件", description: AttachmentReadDescription,
+    scope: "tasks:read", tags: ["Tasks", "Shared Assets"], responses: { "200": AttachmentPreviewSchema, ...AssetReadErrors },
+  },
+  {
+    method: "get", path: "/canvases/{id}/messages/{messageId}/attachments/{versionId}/content",
+    summary: "下载原消息附件", description: AttachmentReadDescription,
+    scope: "tasks:read", tags: ["Tasks", "Shared Assets"], responses: AssetContentResponses,
   },
   {
     method: "post",

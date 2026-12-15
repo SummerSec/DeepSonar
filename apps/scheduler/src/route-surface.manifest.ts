@@ -73,6 +73,8 @@ GET /auth/status
 GET /canvases/:id
 GET /canvases/:id/broadcasts
 GET /canvases/:id/messages
+GET /canvases/:id/messages/:messageId/attachments/:versionId/content
+GET /canvases/:id/messages/:messageId/attachments/:versionId/preview
 GET /canvases/:id/convergence
 GET /canvases/:id/coverage
 GET /control/v1/jobs/:jobId/capabilities
@@ -377,6 +379,8 @@ GET /canvases/{id}/facts/{nodeId}
 GET /canvases/{id}/traffic
 GET /canvases/{id}/finding-research
 GET /canvases/{id}/messages
+GET /canvases/{id}/messages/{messageId}/attachments/{versionId}/content
+GET /canvases/{id}/messages/{messageId}/attachments/{versionId}/preview
 GET /canvases/{id}/nodes/{nodeId}
 GET /canvases/{id}/quality
 GET /canvases/{id}/quality/replay

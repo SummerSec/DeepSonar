@@ -126,6 +126,8 @@ const ROUTE_SCOPES: Record<string, string> = {
   "GET /canvases/:id": "tasks:read",
   "GET /canvases/:id/broadcasts": "tasks:read",
   "GET /canvases/:id/messages": "tasks:read",
+  "GET /canvases/:id/messages/:messageId/attachments/:versionId/content": "tasks:read",
+  "GET /canvases/:id/messages/:messageId/attachments/:versionId/preview": "tasks:read",
   "POST /canvases/:id/messages": "tasks:write",
   "POST /canvases/:id/human-nodes/:nodeId/ignore": "jobs:control",
   // 画布收敛控制与其它画布控制端点同权：读取走 tasks:read，控制走 jobs:control。
