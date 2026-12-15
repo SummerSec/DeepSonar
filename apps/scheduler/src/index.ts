@@ -156,6 +156,7 @@ async function main() {
   // #874：unknown 外部效果在运行期必须有自动对账入口，不能只依赖升级期的人工 CLI。
   let humanWaitCleanupReady = false;
   let humanWaitCleanupCursor: string | undefined;
+  let lastZeroProgressReconcileSig: string | null = null;
   const effectReconcile = startEffectReconcileLoop({
     db: sql as unknown as Parameters<typeof startEffectReconcileLoop>[0]["db"],
     humanWaitReconcile: async () => {
@@ -167,10 +168,20 @@ async function main() {
       if (result.scanned > 0) console.log(`[reconcile] human wait cleanup settled=${result.settled} blocked=${result.blocked}`);
     },
     onResult: (result, operationId) => {
-      if (result.applied === 0 && result.remaining_unknown === 0) return;
+      if (result.applied === 0 && result.remaining_unknown === 0) {
+        lastZeroProgressReconcileSig = null;
+        return;
+      }
+      const undecided = result.summary?.undecided_count ?? "?";
+      const awaitingUsage = result.usage_awaiting_verification_count ?? 0;
+      const blockingUndecided = result.blocking_undecided_count ?? undecided;
+      const sig = `${result.remaining_unknown}:${undecided}:${blockingUndecided}:${awaitingUsage}`;
+      if (result.applied === 0 && sig === lastZeroProgressReconcileSig) return;
+      lastZeroProgressReconcileSig = result.applied === 0 ? sig : null;
       console.log(
         `[reconcile] effects operation=${operationId} applied=${result.applied} ` +
-          `remaining_unknown=${result.remaining_unknown} undecided=${result.summary?.undecided_count ?? "?"}`,
+          `remaining_unknown=${result.remaining_unknown} undecided=${undecided} ` +
+          `blocking_undecided=${blockingUndecided} usage_awaiting_verification=${awaitingUsage}`,
       );
     },
     onError: (error) => {

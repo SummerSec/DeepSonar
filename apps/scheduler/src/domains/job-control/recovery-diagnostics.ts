@@ -14,6 +14,7 @@
 import { sql } from "../../db.js";
 import { COMPLETION_REPAIR_LIMIT, completionReceiptId } from "../event-ingestion/completion-receipt.js";
 import { readRepairTokenBudget, readRepairTokenBudgets, type RepairTokenBudget } from "../event-ingestion/repair-token-budget.js";
+import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 
 type Database = typeof sql;
 
@@ -175,9 +176,15 @@ export async function readWaitingClassification(input: {
         WHERE e.job_id = j.id AND e.type='control_receipt' AND e.payload_json->>'operation'='mark_job_done'
         ORDER BY e.job_seq DESC LIMIT 1) AS last_completion_receipt,
       (SELECT count(*)::int FROM job_attempt_effects e
-        WHERE e.job_id = j.id AND e.status IN ('unknown','effect_pending')) AS unresolved_effects,
+        LEFT JOIN job_usage_ledger l
+          ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = j.project_id
+        WHERE e.job_id = j.id
+          AND (e.status = 'effect_pending' OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(db)}))) AS unresolved_effects,
       (SELECT array_agg(DISTINCT e.effect_kind) FROM job_attempt_effects e
-        WHERE e.job_id = j.id AND e.status IN ('unknown','effect_pending')) AS unresolved_effect_kinds,
+        LEFT JOIN job_usage_ledger l
+          ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = j.project_id
+        WHERE e.job_id = j.id
+          AND (e.status = 'effect_pending' OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(db)}))) AS unresolved_effect_kinds,
       (c.target_json->'plan_objective'->>'status') AS objective_raw_status
     FROM jobs j
     LEFT JOIN canvases c ON c.id = j.canvas_id
@@ -220,6 +227,8 @@ export interface RecoveryDiagnostics {
     signals: WaitingClassificationEntry["signals"];
   };
   unresolved_effects: UnresolvedEffectDiagnosticRow[];
+  /** #1624 / NFR-REL-009：仅用量待核实的网关请求（不阻塞业务收口，不推荐管理员强行结清）。 */
+  usage_awaiting_verification: UnresolvedEffectDiagnosticRow[];
   /** 已由人工结清、但用量账本仍缺失/未知的效果（#1036 D3 的剩余诊断信号）。 */
   settled_usage_unknown: SettledUsageUnknownDiagnosticRow[];
   repair_budget: {
@@ -238,6 +247,8 @@ const OPERATOR_NOTE_SETTLE =
   "同 Job 活动或排队执行仍在时拒绝结清；完成后按现有 governance 以单条 evidence 结清该 effect（不回放、不改用量）";
 const OPERATOR_NOTE_SETTLED_USAGE_UNKNOWN =
   "该效果已由人工结清，但用量账本仍缺失或未知：以 Job 详情/用量账本与 evidence 记录为准，不要重复结清同一效果、不补零也不放宽原预算";
+const OPERATOR_NOTE_AWAITING_USAGE =
+  "该网关模型请求仅用量待核实（不阻塞业务收口），原效果与用量账本保持 unknown 且不得重放；请平台管理员核对上游账单/网关账本，无需对此条执行人工结清";
 const OPERATOR_NOTE_JOB = "Job 行包含 attempt/session/用量与错误摘要；原文/会话走 evidence 端点，不在本诊断复述";
 
 /** 单 Job 诊断（#1036 D item3）：人工结清后 usage 仍未知等场景的可查询下一步。 */
@@ -250,12 +261,14 @@ export async function readRecoveryDiagnostics(db0: Database, jobId: string): Pro
   const effects = await db<UnresolvedEffectDiagnosticRaw[]>`
     SELECT e.id::text AS effect_ref, e.effect_kind, e.status, e.step, e.created_at, e.updated_at,
       e.replay_policy, e.attempt_id::text AS attempt_id, e.settlement_json->>'reconciled_by' AS reconciled_by,
-      l.settlement_status AS ledger_settlement_status, l.total_tokens AS ledger_usage_tokens
+      l.settlement_status AS ledger_settlement_status, l.total_tokens AS ledger_usage_tokens,
+      ${gatewayUsageAwaitingVerification(db)} AS usage_awaiting_verification
     FROM job_attempt_effects e
-    LEFT JOIN job_usage_ledger l ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id
+    LEFT JOIN job_usage_ledger l
+      ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = ${String(job.project_id)}
     WHERE e.job_id = ${jobId} AND e.status IN ('unknown','effect_pending')
     ORDER BY e.created_at ASC LIMIT ${UNRESOLVED_EFFECT_DIAGNOSTICS_MAX}`;
-  const unresolved = effects.map((row: UnresolvedEffectDiagnosticRaw) => ({
+  const toRow = (row: UnresolvedEffectDiagnosticRaw): UnresolvedEffectDiagnosticRow => ({
     effect_id: row.effect_ref,
     effect_kind: row.effect_kind,
     status: row.status as "unknown" | "effect_pending",
@@ -267,7 +280,13 @@ export async function readRecoveryDiagnostics(db0: Database, jobId: string): Pro
     operator_settled: row.reconciled_by === "operator-settlement",
     replay_policy: row.replay_policy,
     attempt_id: row.attempt_id,
-  }));
+  });
+  const unresolved: UnresolvedEffectDiagnosticRow[] = [];
+  const usageAwaiting: UnresolvedEffectDiagnosticRow[] = [];
+  for (const row of effects) {
+    if (row.usage_awaiting_verification === true) usageAwaiting.push(toRow(row));
+    else unresolved.push(toRow(row));
+  }
   const classificationRow: WaitingRow | undefined = waitingRows;
   const entry = classificationRow
     ? waitingRowToEntry(classificationRow, budget,
@@ -301,6 +320,9 @@ export async function readRecoveryDiagnostics(db0: Database, jobId: string): Pro
       note: OPERATOR_NOTE_SETTLE,
     });
   }
+  if (usageAwaiting.length > 0) {
+    next_actions.push({ action: "inspect_usage", path: `/jobs/${jobId}`, note: OPERATOR_NOTE_AWAITING_USAGE });
+  }
   if (settledUsage.length > 0) {
     // 已结清的效果不能再建议结清一次：这里只给出“用 missing/unknown”的读取入口。
     next_actions.push({ action: "inspect_usage", path: `/jobs/${jobId}`, note: OPERATOR_NOTE_SETTLED_USAGE_UNKNOWN });
@@ -320,6 +342,7 @@ export async function readRecoveryDiagnostics(db0: Database, jobId: string): Pro
         completion_accepted: false, plan_objective_stopped: false },
     },
     unresolved_effects: unresolved,
+    usage_awaiting_verification: usageAwaiting,
     settled_usage_unknown: settledUsage,
     repair_budget: budget ? {
       receipt_ref: budget.receipt_ref,
@@ -352,7 +375,7 @@ type UnresolvedEffectDiagnosticRaw = {
   effect_ref: string; effect_kind: string; status: string; step: number;
   created_at: Date; updated_at: Date; reconciled_by: string | null;
   ledger_settlement_status: string | null; ledger_usage_tokens: number | string | null;
-  replay_policy: string; attempt_id: string;
+  replay_policy: string; attempt_id: string; usage_awaiting_verification?: boolean;
 };
 
 /**
@@ -414,9 +437,15 @@ async function readWaitingClassificationRowsForJob(db: Database, jobId: string):
         WHERE e.job_id=${jobId} AND e.type='control_receipt' AND e.payload_json->>'operation'='mark_job_done'
         ORDER BY e.job_seq DESC LIMIT 1) AS last_completion_receipt,
       (SELECT count(*)::int FROM job_attempt_effects e
-        WHERE e.job_id=${jobId} AND e.status IN ('unknown','effect_pending')) AS unresolved_effects,
+        LEFT JOIN job_usage_ledger l
+          ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = j.project_id
+        WHERE e.job_id=${jobId}
+          AND (e.status = 'effect_pending' OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(db)}))) AS unresolved_effects,
       (SELECT array_agg(DISTINCT e.effect_kind) FROM job_attempt_effects e
-        WHERE e.job_id=${jobId} AND e.status IN ('unknown','effect_pending')) AS unresolved_effect_kinds,
+        LEFT JOIN job_usage_ledger l
+          ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = j.project_id
+        WHERE e.job_id=${jobId}
+          AND (e.status = 'effect_pending' OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(db)}))) AS unresolved_effect_kinds,
       (c.target_json->'plan_objective'->>'status') AS objective_raw_status
     FROM jobs j LEFT JOIN canvases c ON c.id = j.canvas_id WHERE j.id=${jobId}`;
   const first = rows[0];

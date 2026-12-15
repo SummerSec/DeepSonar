@@ -138,3 +138,82 @@ test("#1624 结束前存在宿主控制面拒绝时，AGENT_COMPLETION_UNOBSERVE
   assert.match(err.message, /gate_blockers=unsettled_effect/);
   assert.doesNotMatch(err.message, /unknown_extra/);
 });
+
+test("#1624 rejected 完成态与后续 mark_job_done 拒绝不得覆盖早先的 analysis_complete_gate 阻塞项（含 plan_unknown_effect）", async () => {
+  const rejectedWithGate = completionUnobservedMessage({
+    jobId: "job-1624-rej",
+    attemptId: "attempt-1624-rej",
+    diagnostic: "persisted",
+    completionState: "rejected",
+    acceptedReceiptEventId: null,
+    rejectedReceiptEventId: "receipt-rej-1624",
+    rejectionCode: "hub_decision_required",
+    lastHostRejection: {
+      operation: "submit_hub_decision",
+      code: "invalid_payload",
+      gateBlockers: ["unsettled_effect", "plan_unknown_effect"],
+    },
+  });
+  assert.match(rejectedWithGate, /completion_state=rejected/);
+  assert.match(rejectedWithGate, /rejection_code=hub_decision_required/);
+  assert.match(rejectedWithGate, /last_host_rejection=submit_hub_decision:invalid_payload/);
+  assert.match(rejectedWithGate, /gate_blockers=unsettled_effect,plan_unknown_effect/);
+
+  const persisted: Record<string, unknown>[] = [];
+  const diagnostics = createCompletionFailureDiagnostics({
+    jobId: "11111111-1111-4111-8111-111111111111",
+    attemptId: "22222222-2222-4222-8222-222222222222",
+    snapshot: { name: "hub_reason" },
+    writer: {
+      appendNormalized: async (entry) => {
+        persisted.push(entry);
+        return persisted.length;
+      },
+    },
+    database: ((strings: TemplateStringsArray) => {
+      const text = strings.join(" ");
+      if (text.includes("FROM jobs j JOIN job_attempts a")) return Promise.resolve([{ id: "11111111-1111-4111-8111-111111111111" }]);
+      if (text.includes("FROM artifacts a JOIN events")) return Promise.resolve([{ artifacts: 0, findings: 0, facts: 0, unattributed_job_artifacts: 0 }]);
+      return Promise.resolve([]);
+    }) as never,
+  });
+
+  const wrappedGate = diagnostics.wrapControlHandler(async () => {
+    throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "Hub complete rejected", {
+      statusCode: 422,
+      errorCode: "invalid_payload",
+      retryable: true,
+      category: "model_correctable",
+      details: {
+        expected: {
+          kind: "analysis_complete_gate",
+          observed_counts: { unsettled_effect: 1, plan_unknown_effect: 1 },
+        },
+      },
+    });
+  });
+  const wrappedDone = diagnostics.wrapControlHandler(async () => {
+    throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "Done rejected", {
+      statusCode: 409,
+      errorCode: "hub_decision_required",
+      retryable: false,
+      category: "model_correctable",
+    });
+  });
+
+  const baseCtx = {
+    jobId: "11111111-1111-4111-8111-111111111111",
+    projectId: "33333333-3333-4333-8333-333333333333",
+    canvasId: "canvas-1624",
+    input: {},
+    eventId: "44444444-4444-4444-8444-444444444444",
+    tokenId: "55555555-5555-4555-8555-555555555555",
+    idempotencyKey: "66666666-6666-4666-8666-666666666666",
+  };
+  await assert.rejects(wrappedGate({ ...baseCtx, operationId: "submit_hub_decision" }));
+  await assert.rejects(wrappedDone({ ...baseCtx, operationId: "mark_job_done" }));
+  await diagnostics.capture({ phase: "completion_missing", host_done_observed: false });
+  const err = diagnostics.missingCompletionError();
+  assert.match(err.message, /last_host_rejection=submit_hub_decision:invalid_payload/);
+  assert.match(err.message, /gate_blockers=unsettled_effect,plan_unknown_effect/);
+});

@@ -7,6 +7,8 @@ import {
   resolvePlanConvergenceMode,
 } from "@deepsonar/shared-types";
 import { ControlInputError } from "../../control-input.js";
+import type { sql } from "../../db.js";
+import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 import type { EventIngestionTransaction } from "../event-ingestion/application.js";
 import {
   deriveDefaultPlanObjective,
@@ -91,16 +93,19 @@ function immutablePlanV2Shape(plan: V2Plan) {
 }
 
 async function assertNoUnknownPlanEffects(tx: EventIngestionTransaction, canvasId: string, projectId: string): Promise<void> {
+  const db = tx as unknown as typeof sql;
   const [unknown] = await tx`
     SELECT 1
-    FROM job_attempt_effects effect
-    JOIN job_attempts attempt ON attempt.id=effect.attempt_id
-    JOIN jobs job ON job.id=effect.job_id OR job.id=attempt.job_id
+    FROM job_attempt_effects e
+    JOIN job_attempts attempt ON attempt.id=e.attempt_id
+    JOIN jobs job ON job.id=e.job_id OR job.id=attempt.job_id
+    LEFT JOIN job_usage_ledger l
+      ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id AND l.job_id=e.job_id AND l.project_id=job.project_id
     WHERE job.canvas_id=${canvasId} AND job.project_id=${projectId}
       AND (
-        effect.job_id<>attempt.job_id
-        OR effect.status='unknown'
-        OR (effect.status='effect_pending' AND (attempt.status<>'active'
+        e.job_id<>attempt.job_id
+        OR (e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(db)})
+        OR (e.status='effect_pending' AND (attempt.status<>'active'
           OR job.status NOT IN ('pending','claimed','provisioning','running','waiting_human')))
       )
     LIMIT 1`;

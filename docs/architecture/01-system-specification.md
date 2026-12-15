@@ -1012,7 +1012,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 ### NFR-REL-009 平台故障隔离
 
 - **规范要求**：[平台责任原则](../../DESIGN.md#核心原则平台负责平台故障)适用于网关、对账和任务状态。平台必须保留有效结果，并在原授权和预算内继续工作。已结束的模型请求缺少确认用量时，Scheduler 保留待核实账目，并接收通过其余检查的完成提交。同画布收口门（`hasUnsettledWorkEffects`）、跨画布恢复准入（`foreignEffect` / `hubGate`）与 Plan 子任务执行投影复用同一 `gatewayUsageAwaitingVerification` 谓词：仅排除带同作用域 `unknown` 网关账本的待核实用量请求，不得按兄弟 Job 终态一刀切排除未知外部效果，也不得改写 `job_attempt_effects.status`、`job_usage_ledger.settlement_status` 或 `replay_policy='never'`。完成例外仅用于判定业务完成与跨画布准入；账本、单 Job 恢复状态与对账泵保留真实待核实状态，并在只读视图将「待核实用量」与「阻塞外部效果」分列显示。模型调用准入继续校验原有预算；进行中的请求、其他未知外部效果和实际预算耗尽仍按原规则校验。
-- **实现范围**：#1442 覆盖网关故障后有效完成的接收和完成诊断。#1445 统一中断处理、单 Job 对账和全局对账的账本证据。#1624 对齐画布收口门、跨画布恢复准入、Plan 执行投影、报告可用性（区分 `unsettled_effect` 与 `findings_not_converged`）及只读分列展示与前端管理员单条见证入口。上游账单补查和跨阶段的故障恢复另行验证。
+- **实现范围**：#1442 覆盖网关故障后有效完成的接收和完成诊断。#1445 统一中断处理、单 Job 对账和全局对账的账本证据。#1624 全链路对齐画布收口门、Plan 协议与持久回执门（`plan-receipt` / `plan-protocol`）、跨画布与完成恢复状态机、单 Job 执行态与恢复诊断面、画布知识收尾投影、报告可用性（区分 `unsettled_effect` 与 `findings_not_converged`）、人工回复唤醒 Hub 前的纯证据自动对账与未决阻塞状态披露、以及 Job 详情与报告页的分列展示和管理员单条见证入口。上游账单补查和跨阶段的故障恢复另行验证。
 - **验收入口**：`pnpm ci:integration:platform-api` 的网关用量回归验证断线、后续调用成功、接收完成、用量及恢复证据保留未知状态、原请求只执行一次。该回归还验证在途请求和其他未知外部效果阻塞完成，待核实的修正用量继续阻塞新修正调用。`pnpm ci:integration:platform-upgrade` 验证三条对账路径只采用同作用域的已结算用量。`pnpm ci:unit:bounded-contexts`、`pnpm ci:unit:executor-real`、`pnpm ci:unit:web-facts` 与 `event-ingestion.integration.test.ts` 验证画布收口门同源谓词、反例阻塞、报告不误回弹、只读分列投影与完成诊断透传。
 
 ### NFR-REL-004 Durable 事件、Evidence 和补读

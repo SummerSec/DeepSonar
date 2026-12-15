@@ -6,7 +6,8 @@ import { freezeGoalReviewAssignment } from "../../task-goal-review-source.js";
 import { prepareTaskGoalReview } from "../../task-goal-review.js";
 import { assertNoGoalReviewAuthority } from "../../task-goal-review-input.js";
 import { prepareTaskResult } from "../../task-result-ingestion.js";
-import { analysisCompleteGateExpected } from "./completion-feedback.js";
+import { analysisCompleteGateExpected, type AnalysisGateEffectReconciliation } from "./completion-feedback.js";
+import { readCanvasEffectCloseSummary } from "../hub-orchestration/close-gate.js";
 import { createHash } from "node:crypto";
 import { findingSourceDigest } from "../artifacts/model.js";
 import { admitTaskOutcomeCandidate } from "../../task-outcome-admission.js";
@@ -595,11 +596,30 @@ export function createEventIngestionSideEffectApplication(
     if (decision.complete) {
       const gate = await ports.findingVerification.evaluateAnalysisCompleteGate(tx, canvasId, { excludeJobId: jobId });
       if (!gate.ok) {
+        let effectReconciliation: AnalysisGateEffectReconciliation | undefined;
+        if (gate.blockers.includes("unsettled_effect") || gate.blockers.includes("plan_unknown_effect")) {
+          try {
+            const summary = await readCanvasEffectCloseSummary(tx as unknown as typeof sql, canvasId, { excludeJobId: jobId, limit: 5 });
+            if (summary.blocking_effects.length > 0) {
+              const activeStatuses = new Set(["pending", "claimed", "provisioning", "running"]);
+              const hasInactiveBlocker = summary.blocking_effects.some((item) => !activeStatuses.has(item.job_status));
+              effectReconciliation = {
+                blocking_count: summary.blocking_effects.length,
+                truncated: summary.blocking_effects_truncated,
+                requires_admin_settlement: hasInactiveBlocker,
+                owner_role: "admin",
+                verdict: hasInactiveBlocker ? "requires_admin_settlement" : "active_attempt_owned",
+              };
+            }
+          } catch { /* Preserve bounded gate rejection if optional summary read is unavailable in unit mocks. */ }
+        }
         throw new ControlInputError(
           "invalid_payload",
-          "Hub complete 尚未满足当前画布收敛门；请按 expected 补充工作、验证证据或请求人工处理。",
+          effectReconciliation?.requires_admin_settlement
+            ? "Hub complete 被不可自动对账的未决外部效果阻塞；请请求管理员核实宿主证据并单条见证结清，切勿继续空转重提 complete。"
+            : "Hub complete 尚未满足当前画布收敛门；请按 expected 补充工作、验证证据或请求人工处理。",
           "complete",
-          { expected: analysisCompleteGateExpected(gate) },
+          { expected: analysisCompleteGateExpected({ ...gate, ...(effectReconciliation ? { effect_reconciliation: effectReconciliation } : {}) }) },
         );
       }
       return {

@@ -7,6 +7,7 @@ import { canvasExecutionIsPaused } from "../../task-execution-control.js";
 import { hubRoundLimitLabel, isHubRoundWithinBudget } from "../hub-orchestration/policy.js";
 import { previewHubResumeForTarget, type HubResumePreview } from "../hub-orchestration/hub-session-resume.js";
 import { beginEffect, markEffectUnknown, settleEffect } from "../job-attempt/index.js";
+import { readCanvasEffectCloseSummary, type CanvasEffectVisibilityItem } from "../hub-orchestration/close-gate.js";
 import { readSharedAssetBlob } from "../shared-assets/index.js";
 import { pumpHumanContinuations } from "../job-control/human-continuation-pump.js";
 
@@ -76,11 +77,21 @@ function boundedError(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).replace(/[\u0000-\u001f\u007f]/gu, " ").slice(0, 500);
 }
 
-function deliveryText(message: Record<string, unknown>, attachments: HumanMessageAttachment[]): string {
+function deliveryText(
+  message: Record<string, unknown>,
+  attachments: HumanMessageAttachment[],
+  blockingEffects: readonly CanvasEffectVisibilityItem[] = [],
+  blockingTruncated = false,
+): string {
   const attachmentLines = attachments.length === 0
     ? "无"
     : attachments.map((item) => `- ${item.workspace_path} (sha256=${item.content_sha256}, bytes=${item.bytes})`).join("\n");
-  return `[DeepSonar 人工消息]\nmessage_id: ${String(message.id)}\n\n${String(message.body)}\n\n不可变附件：\n${attachmentLines}\n\n请明确处理这条人工消息；完成阅读与纳入工作后，必须调用 ack_human_message({ message_id: \"${String(message.id)}\" })。普通文本回复不会被视为确认。`;
+  const effectStatusBlock = blockingEffects.length === 0
+    ? ""
+    : `\n\n[Scheduler 效果对账状态]\n同画布仍有 ${blockingEffects.length}${blockingTruncated ? "+" : ""} 条无法自动对账的阻塞外部效果（undecided，不会自动重放或结算）：\n`
+      + blockingEffects.map((item) => `- job=${item.job_id} (${item.job_type}/${item.job_status}) effect=${item.effect_row_id} kind=${item.effect_kind} status=${item.status} replay=${item.replay_policy} missing=${item.missing_evidence} settlement_path=${item.settlement_path ?? "none"}`).join("\n")
+      + "\n上述条目无法通过人工回复 reconcile 或 Hub 重提 complete 自动结清，须由管理员核实宿主证据后通过上述单条见证结清路径处理；在未结清前勿重复空转提交 complete。";
+  return `[DeepSonar 人工消息]\nmessage_id: ${String(message.id)}\n\n${String(message.body)}\n\n不可变附件：\n${attachmentLines}${effectStatusBlock}\n\n请明确处理这条人工消息；完成阅读与纳入工作后，必须调用 ack_human_message({ message_id: \"${String(message.id)}\" })。普通文本回复不会被视为确认。`;
 }
 
 async function loadAttachments(messageId: string): Promise<HumanMessageAttachment[]> {
@@ -99,7 +110,7 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
   let sendingAttemptId: string | undefined;
   try {
     const [message] = await sql`
-      SELECT m.*, a.id AS active_attempt_id,a.attempt_no,r.target_attempt_no,r.resumed_at
+      SELECT m.*, j.type AS target_job_type, a.id AS active_attempt_id,a.attempt_no,r.target_attempt_no,r.resumed_at
       FROM human_messages m
       JOIN jobs j ON j.id = m.target_job_id
       LEFT JOIN job_attempts a ON a.job_id = j.id AND a.status = 'active'
@@ -164,7 +175,19 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
     if (!started) return "planned";
 
     sendingAttemptId = attemptId;
-    await activeControl.sendMessage(deliveryText(message, attachments));
+    let blockingEffects: CanvasEffectVisibilityItem[] = [];
+    let blockingTruncated = false;
+    if (message.target_job_type === "hub_reason" && message.canvas_id) {
+      try {
+        const effectSummary = await readCanvasEffectCloseSummary(sql, String(message.canvas_id), {
+          excludeJobId: String(message.target_job_id),
+          limit: 5,
+        });
+        blockingEffects = effectSummary.blocking_effects;
+        blockingTruncated = effectSummary.blocking_effects_truncated;
+      } catch { /* Read-only enrichment must never block human message delivery. */ }
+    }
+    await activeControl.sendMessage(deliveryText(message, attachments, blockingEffects, blockingTruncated));
     return await sql.begin(async (tx) => {
       const [receipt] = await tx`UPDATE human_messages SET delivery_status='injected', delivered_at=now(),
         attempt_id=${attemptId}::uuid, updated_at=now() WHERE id=${messageId} AND delivery_status='planned'

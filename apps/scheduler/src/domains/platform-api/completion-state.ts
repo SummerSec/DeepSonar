@@ -3,6 +3,7 @@ import { readRepairRequeueAdmission } from "../job-control/repair-admission.js";
 import { readJobHumanRequest } from "../job-control/job-human-request.js";
 import { readHumanContinuation } from "../job-control/human-continuation-store.js";
 import { sql } from "../../db.js";
+import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 import { COMPLETION_REPAIR_LIMIT } from "../event-ingestion/completion-receipt.js";
 import { readRepairTokenBudget } from "../event-ingestion/repair-token-budget.js";
 import { listRuntimeHandlers, readRuntimeTerminalState, readRuntimeHumanSubject } from "./registry.js";
@@ -11,7 +12,7 @@ import { listRuntimeHandlers, readRuntimeTerminalState, readRuntimeHumanSubject 
 export async function readCompletionExecutionState(db: typeof sql, jobId: string) {
   return db.begin(async transaction => {
     const tx = transaction as unknown as typeof sql;
-    const [job] = await tx`SELECT id,status,lease_expires_at>clock_timestamp() AS leased,
+    const [job] = await tx`SELECT id,project_id,status,lease_expires_at>clock_timestamp() AS leased,
       COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second')>clock_timestamp() AS within_time
       FROM jobs WHERE id=${jobId} FOR SHARE`;
     if (!job) return null;
@@ -28,9 +29,12 @@ export async function readCompletionExecutionState(db: typeof sql, jobId: string
       ORDER BY CASE WHEN type='human' THEN 1 ELSE 0 END,job_seq DESC LIMIT 1`;
     const humanRequest = await readJobHumanRequest(tx, jobId);
     const continuation=await readHumanContinuation(tx,jobId);
-    const [effects] = await tx`SELECT COUNT(*)::int AS count FROM job_attempt_effects WHERE job_id=${jobId}
-      AND (status='unknown' OR (status='effect_pending' AND NOT
-        (attempt_id=${attempt?.id ?? null} AND effect_kind IN ('agent_run','agent_resume') AND ${job.status === "running"})))`;
+    const [effects] = await tx`SELECT COUNT(*)::int AS count FROM job_attempt_effects e
+      LEFT JOIN job_usage_ledger l
+        ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id AND l.job_id=e.job_id AND l.project_id=${String(job.project_id)}
+      WHERE e.job_id=${jobId}
+        AND ((e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(tx)}) OR (e.status='effect_pending' AND NOT
+          (e.attempt_id=${attempt?.id ?? null} AND e.effect_kind IN ('agent_run','agent_resume') AND ${job.status === "running"})))`;
     const stopped = ["failed", "timeout", "orphan", "waiting_human"].includes(job.status);
     const admission = stopped ? await readRepairRequeueAdmission(tx, jobId) : null;
     const actions: string[] = [];

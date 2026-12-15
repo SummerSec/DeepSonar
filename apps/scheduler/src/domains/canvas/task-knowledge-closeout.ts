@@ -1,5 +1,7 @@
 import type { Sql, TransactionSql } from "postgres";
+import type { sql } from "../../db.js";
 import { TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "@deepsonar/shared-types";
+import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 
 const nodeType = "knowledge_closeout";
 const scanSize = 64;
@@ -28,9 +30,13 @@ function unprojectedCloseout(db: Sql | TransactionSql) {
       WHERE live.canvas_id = canvas.id AND live.status IN ('pending','claimed','provisioning','running','waiting_human')
     )
     AND NOT EXISTS (
-      SELECT 1 FROM jobs job JOIN job_attempt_effects effect ON effect.job_id = job.id
-      WHERE job.canvas_id = canvas.id AND (effect.status IN ('effect_pending','unknown')
-        OR (effect.status = 'planned' AND effect.effect_kind = 'agent_run'))
+      SELECT 1 FROM jobs job JOIN job_attempt_effects e ON e.job_id = job.id
+      LEFT JOIN job_usage_ledger l
+        ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = job.project_id
+      WHERE job.canvas_id = canvas.id AND (
+        e.status = 'effect_pending'
+        OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(db as unknown as typeof sql)})
+        OR (e.status = 'planned' AND e.effect_kind = 'agent_run'))
     )
     AND NOT EXISTS (
       SELECT 1 FROM canvas_nodes existing

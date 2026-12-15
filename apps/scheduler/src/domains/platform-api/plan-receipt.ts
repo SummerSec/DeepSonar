@@ -8,6 +8,7 @@ import { consumeEventRateLimit, EventRateLimitError } from '../event-ingestion/r
 import { invokeRuntimeHandler, type PlatformRuntimeHandlerContext } from './registry.js';
 import type { CapabilityPrincipal } from './tokens.js';
 import { validateCompletionRecoveryDecision, recoveryGrantForHub } from '../job-attempt/recovery.js';
+import { gatewayUsageAwaitingVerification } from '../job-attempt/gateway-usage-evidence.js';
 import { CompletionRecoveryDecision, type CompletionRecoveryGrant } from '@deepsonar/shared-types';
 
 export const PLAN_RECEIPT_OPERATIONS = ['submit_hub_decision', 'request_human'] as const;
@@ -38,9 +39,12 @@ async function canRestore(db:typeof sql, jobId:string, attemptId:string, checkEf
       AND j.status='running' AND j.lease_expires_at>clock_timestamp()
       AND COALESCE(j.execution_deadline_at,j.started_at+j.timeout_sec*interval '1 second')>clock_timestamp()
       AND (${notCheck} OR NOT EXISTS (SELECT 1 FROM job_attempt_effects e JOIN jobs source ON source.id=e.job_id
+        LEFT JOIN job_usage_ledger l
+          ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id AND l.job_id=e.job_id AND l.project_id=source.project_id
         WHERE source.canvas_id=j.canvas_id AND source.project_id=j.project_id
         AND NOT (${recovery} AND e.job_id=${targetJob} AND e.attempt_id=${targetAttempt})
-        AND (e.status='unknown' OR (e.status='effect_pending' AND source.status NOT IN ('pending','claimed','provisioning','running','waiting_human')))))`;
+        AND ((e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(db)})
+          OR (e.status='effect_pending' AND source.status NOT IN ('pending','claimed','provisioning','running','waiting_human')))))`;
   return Boolean(row);
 }
 

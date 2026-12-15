@@ -140,7 +140,7 @@ export async function recordCompletionRecovery(db: typeof sql, job: Job, attempt
     target_job_id: String(job.id), target_attempt_id: attemptId, project_id: String(job.project_id),
     canvas_id: (job.canvas_id as string | null) ?? null, snapshot_sha256: controlInputDigest(job.agent_snapshot_json),
     recovery_revision: prior?.recovery_revision ?? 1, evidence_sha256: evidence.sha256,
-    status: evidence.blocking.unknown + evidence.blocking.pending > 0 || evidence.repairUsageStatus === "unknown"
+    status: evidence.completionBlockingUnknown + evidence.blocking.pending > 0 || evidence.repairUsageStatus === "unknown"
       ? "needed" : "awaiting_completion",
     code, receipt_ref: prior?.receipt_ref ?? receiptRef, first_observed_at: prior?.first_observed_at ?? new Date(observed_at).toISOString(),
     deadline: prior?.deadline ?? new Date(deadline).toISOString(), wake_limit: prior?.wake_limit ?? COMPLETION_RECOVERY_WAKE_LIMIT,

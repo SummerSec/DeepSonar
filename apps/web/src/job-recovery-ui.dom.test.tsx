@@ -292,6 +292,62 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
       assert.equal(settleCalls[0]?.body.outcome, "applied_run_terminated");
       assert.equal(settleCalls[0]?.body.evidence, "verified container destroy receipt");
       assert.equal(refreshed, 1);
+
+      // 服务端返回 403/409 时必须原地保留表单错误与输入，不伪造结清成功
+      const { projectJobActions } = await import("./task-workbench/task-actions");
+      const awaitingOnlyProjection = projectJobActions({
+        job: { id: "ok-job", type: "audit", status: "succeeded", error: null, execution_state: null },
+        effects: [
+          {
+            id: "eff-row-usage",
+            effect_id: "gateway_model_request:tok-1:103",
+            effect_kind: "gateway_model_request",
+            status: "unknown",
+            usage_awaiting_verification: true,
+          },
+        ],
+      });
+      assert.equal(awaitingOnlyProjection.repair, null, "仅含待核实用量的成功 Job 不得误报需要确认横幅");
+      assert.equal(awaitingOnlyProjection.actions.length, 0);
+
+      api.settleJobEffect = async () => {
+        throw new Error("OPERATOR_SETTLEMENT_FORBIDDEN");
+      };
+      await act(async () => {
+        root.render(
+          <EffectReconciliationView
+            blockingEffects={fallbackSplit.blocking_effects}
+            usageAwaitingVerification={[]}
+            canAdminSettle
+            onSettled={() => { refreshed += 1; }}
+          />,
+        );
+      });
+      const retryToggle = [...dom.window.document.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("管理员单条见证结清"),
+      );
+      assert.ok(retryToggle);
+      await act(async () => { retryToggle.click(); });
+      const errInputs = [...dom.window.document.querySelectorAll("input")];
+      await act(async () => {
+        nativeValueSetter.call(errInputs[0]!, "admin evidence after 403 check");
+        errInputs[0]!.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      });
+      const errTrigger = dom.window.document.querySelector('button[aria-label="结清结论"]') as HTMLButtonElement | null;
+      assert.ok(errTrigger);
+      await act(async () => { errTrigger.click(); });
+      const errOpt = [...dom.window.document.querySelectorAll('[role="option"]')].find((el) =>
+        el.textContent?.includes("not_applied"),
+      ) as HTMLElement | undefined;
+      assert.ok(errOpt);
+      await act(async () => { errOpt.click(); });
+      const errSubmit = [...dom.window.document.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("确认提交管理员见证"),
+      );
+      assert.ok(errSubmit && !errSubmit.hasAttribute("disabled"));
+      await act(async () => { errSubmit.click(); });
+      assert.match(dom.window.document.body.textContent!, /OPERATOR_SETTLEMENT_FORBIDDEN/);
+      assert.equal(refreshed, 1, "服务端 403 拒绝后不得触发成功刷新");
     });
   } finally {
     await act(async () => root.unmount()); Object.assign(api, original); dom.window.close();
