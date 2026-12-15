@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-14
+> 同步日期：2026-12-15
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -468,10 +468,10 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 ### FR-CANVAS-004 人工消息两阶段 ACK
 
-- **规范要求**：人工消息必须区分 planned/injected/acknowledged/unknown/failed；`injected` 只表示写入 Agent 输入，ACK 必须来自显式 `ack_human_message` operation，普通文本不得隐式确认。人工回复、消息账本写入、恢复准入、Agent ACK 与 Job 完成保持独立语义；回复不表示授权、执行恢复、已读或完成。
+- **规范要求**：人工消息必须区分 planned/injected/acknowledged/unknown/failed；`injected` 只表示写入 Agent 输入，ACK 必须来自显式 `ack_human_message` operation，普通文本不得隐式确认。人工回复、消息账本写入、恢复准入、Agent ACK 与 Job 完成保持独立语义；回复不表示授权、执行恢复、已读或完成。复查原附件也不触发投递、确认或恢复。
 - **决策来源**：运输成功不等于模型读取和处理成功，人工介入必须可追踪。
 - **实现状态**：as-built；消息与 ACK 有独立时间戳和审计字段。#1012 补齐所有 waiting_human 回复/忽略的共享安全准入；只有修正根存在时追加代际：宿主先以原 sandbox 已消失的清理结果收口同一 Attempt 的正常人工等待 run，不改变未知用量；Canvas → Job 锁内复用原额度、期限、暂停与效果门，核对并保存原冻结请求策略，有修正根时建立 resume-frozen 代际，再关闭旧 Attempt、原子撤销旧 Gateway/Control 凭证和入队；拒绝回滚消息/节点/状态，重复提交不重复代际，不重置历史根或预算。
-- **代码入口**：[human messages](../../apps/scheduler/src/domains/canvas/human-messages.ts)、[schema](../../database/schema.sql)、[Web message tests](../../apps/web/src/human-messages.test.ts)。
+- **代码入口**：[human messages](../../apps/scheduler/src/domains/canvas/human-messages.ts)、[schema](../../database/schema.sql)、[Web message tests](../../apps/web/src/human-messages.test.ts)、[附件复查](../../apps/web/src/components/MessageAttachments.tsx)。
 - **验证证据**：`pnpm ci:unit:canvas-facts`、`pnpm ci:unit:web-facts`、`pnpm ci:integration:canvas-facts`；`pnpm ci:integration:recovery` 的真实 HTTP 回复/忽略 → 领取/新 owner → Gateway → 完成，以及阻塞无写入回归。
 
 ### FR-CANVAS-005 覆盖前沿定列骨架、Plan v2 收敛模式与带前提负向 Fact
@@ -866,10 +866,11 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 ### FR-ASSET-001 Shared Asset scope 与 CAS
 
 - **规范要求**：shared asset 必须声明 platform/project/finding scope、origin、logical key、版本和 SHA-256 CAS Blob；finding asset 必须与 Finding 同项目，key 必须拒绝绝对路径、`.`/`..`、反斜杠和控制字符。
+- 消息附件只能按原引用复查。先校验项目归属和读取权限，再判断隔离、归档及完整性。隔离覆盖全部版本，禁止通过归档或删除改写其状态。
 - **决策来源**：资产可能是 PoC、证书、二进制或报告附件，需内容寻址和项目/Finding 隔离。
-- **实现状态**：as-built；数据库 trigger、key/MIME/size 校验共同约束 scope。
-- **代码入口**：[Shared asset application](../../apps/scheduler/src/domains/shared-assets/application.ts)、[shared asset schema](../../database/schema.sql)、[BlobStore](../../apps/scheduler/src/blob-store)。
-- **验证证据**：`pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets`。
+- **实现状态**：as-built；数据库 trigger、key/MIME/size 校验共同约束 scope。#1649 在用户查阅时核对历史引用、版本及完整字节。普通目录和通用读取只接受活跃资产。
+- **代码入口**：[Shared asset application](../../apps/scheduler/src/domains/shared-assets/application.ts)、[shared asset schema](../../database/schema.sql)、[BlobStore](../../apps/scheduler/src/blob-store)、[查阅路由](../../apps/scheduler/src/domains/shared-assets/routes.ts)。
+- **验证证据**：`pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets`、`pnpm ci:unit:web-facts`。
 
 ### FR-ASSET-002 Agent 发布必须持有有效 Lease
 
@@ -917,7 +918,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：所有管理路由必须按认证主体、scope、project/resource ownership 执行最小权限检查；项目 Token 不得签发全局/跨项目权限，Control token 不得访问管理面。Job Token/Control API 必须拒绝读写其它项目的 Canvas、Finding、凭据和资产。
 - **决策来源**：多项目隔离和 Agent/人类职责分离是平台安全前提。
-- **实现状态**：as-built；OpenAPI scope 与 route surface 有 characterization 对账。
+- **实现状态**：as-built；OpenAPI scope 与 route surface 有 characterization 对账。消息附件读取在 `tasks:read` 之上再校验 `assets:read`。
 - **代码入口**：[auth](../../apps/scheduler/src/auth.ts)、[platform claims](../../apps/scheduler/src/domains/platform-claims)、[event authorization test](../../apps/scheduler/src/domains/event-ingestion/authorization.integration.test.ts)、[authorization tests](../../apps/scheduler/src/authorization-boundaries.integration.test.ts)。
 - **验证证据**：`pnpm ci:unit:authz`、`pnpm ci:integration:authz-boundaries`、`pnpm ci:integration:users-auth`。
 
@@ -1338,7 +1339,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：已创建 Job 的 snapshot、Attempt、Evidence、Audit、Artifact revision、Report input/version 和导入来源必须保持可追溯；新契约变化只能影响新运行时，不得静默重写历史结果或按当前配置解释旧证据。
 - **决策来源**：审计、回归和发布证据依赖历史不可变身份。
-- **实现状态**：as-built；版本/sha/快照字段和 supersede 语义已落地。
+- **实现状态**：as-built；版本/sha/快照字段和 supersede 语义已落地。人工消息复查复用发送时的附件记录，不按现行版本或标签补写历史。
 - **代码入口**：[schema history columns](../../database/schema.sql)、[Report version](../../apps/scheduler/src/task-report-version.ts)、[Transfer pack](../../apps/scheduler/src/transfer/pack.ts)。
 - **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:unit:verify-eligibility`、`pnpm ci:integration:transfer-export`。
 

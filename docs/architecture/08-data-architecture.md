@@ -54,6 +54,10 @@
 保鲜门禁的单处编号核对：当前 schema v92（#1643 递增基线解决 `v0.8.6` 修改默认自动验证级别 `059b4910` 与 6 个内置角色知识闭环种子 `afb62435` 后未增版本导致的受控升级 `STRUCTURE_VERSION_ALIAS` 阻断，并接入 [`schema-version-guard.mjs`](../../agent-harness/schema-version-guard.mjs) 防止发布间同号异哈希；承接 schema v91 #1589 在 [`schema-rebuild-plan-objective.ts`](../../apps/scheduler/src/schema-rebuild-plan-objective.ts) 以单条原子 `DO $$` 块将 pre-v91 合法持久化 `plan_objective` 回填为 `origin="user"`、`require_operator_attestation=true`、schema v90 #1579 `canvas_coverage_items` 定列骨架表、schema v89 #1569 `skill_sources.auto_update`、schema v88 #1512 三类工作区快照类别约束、schema v87 #1512 首切片三表与 schema v86 #1484 三张网络流量审计表），沿用既有基线重建纪律，不自动升级非空库，不改写历史用量或冻结快照。历史 schema 77–91 变更与回填约束保持。
 
 
+### 人工消息固定的文件版本（#1649）
+
+`human_message_attachments` 用 `(message_id, version_id)` 标识附件，保存发送时的安全文件名、工作区路径、字节数和 SHA-256。复查从所属画布和原消息联查固定版本及同项目资产。当前版本指针和 `labels_json` 不参与历史投影。归档保留引用，隔离状态作用于整份资产。读失败不改文件记录或业务结论。参见[表定义](../../database/schema.sql)与[查阅入口](../../apps/scheduler/src/domains/shared-assets/routes.ts)。
+
 ### Canvas 节点引用索引（#1002 P1-6）
 
 边的起点/终点与人工消息的 human/target 节点外键均有前导列索引，避免任务 retry 删除节点时逐节点扫描其它 Canvas 的引用。Finding 候选 sources 与 edges 的左右端级联外键另有完整 `(project_id, finding_id/left_id/right_id)` 前缀索引，不再依赖中间含 `generation` 的排序索引；跨 generation 无匹配 DELETE 对照实际 buffer，并将候选行完整回滚/清理与无关项目保全接入同一 HTTP 回归。

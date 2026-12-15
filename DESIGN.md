@@ -326,6 +326,7 @@ pending → claimed → provisioning → running → succeeded
 - **语义事件 vs 过程流（#388）**：`events` 是唯一可触发控制副作用的账本；原始过程流写本机 evidence NDJSON/manifest，确认点为 `JobEvidenceWriter.appendNormalized` 落盘完成（排序/去重键 `attempt_id:seq`）；`stream-bus` 仅进程内实时投递。跨副本无共享 `BLOB_DIR` 时明确 `visibility=unavailable` / WS `4415`。
 - **广播账本与 Session 查看器**：`canvas_broadcasts` 记录 `planned`/`injected`/`failed`/`unknown`；`injected` 仅证明写入 CLI 输入通道，ACK 必须来自显式受治理 operation。Session 查看器按 CLI 方言解析并保留原始归档下载；Session usage 与 Gateway `job_usage_ledger` 为独立口径，互不冒充。
 - **人工消息、可行动请求与断点续做（#1011 / #1012 / #1074 / #1180 / #1182 / #1223）**：
+  - **原消息附件复查（#1649）**。消息固定发送时的项目文件版本。每次打开都重新核对消息与资产读取权限、隔离状态和完整文件。归档后只能从已有消息引用查阅，点开附件不改变投递或确认状态。详见[共享资产复查规则](docs/SHARED_ASSET_BLOB_STORE.md#按原消息查阅附件1649)。
   - 人工消息进 durable inbox ledger，附件写共享资产后按 UUID 注入 `/workspace/.deepsonar/inbox/`；新 `request_human` 强制要求严格 `guidance` 对象（[可行动人工请求](docs/architecture/09-interface-specs.md#可行动人工请求2026-11-09)），Agent 提问前须先在已授权范围内有界核对资源并复用有效答案（[#1182](docs/HUMAN_CONTINUATION.md#提问前核对已授权资源1182)）。
   - `waiting_human` 与累计执行时钟分离等待、封存与执行：超时仅记 `overdue` 并经可信清理关闭旧 Attempt（`#1011` 由对账 loop 重入校验归属后收口）。
   - 晚回复先持久化，经原检查点、权限、任务暂停、预算与效果准入后恢复业务文件（清单 v2 仅 `0600`/`0700`）与已 ACK 决定，按能力矩阵使用 structured 或绑定受限原生会话续做（断点凭据来源按受管精确集合脱敏保护，[#1223](docs/HUMAN_CONTINUATION.md#断点凭据候选的来源1223)）。

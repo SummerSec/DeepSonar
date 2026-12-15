@@ -1,7 +1,7 @@
 # Shared Asset BlobStore
 
-> 状态：**as-built（#41/#158/#871/#1039/#1144/#1489/#1512）**；索引见 [`README.md`](README.md)。
-> 同步日期：2026-12-14
+> 状态：**as-built（#41/#158/#871/#1039/#1144/#1489/#1512/#1649）**；索引见 [`README.md`](README.md)。
+> 同步日期：2026-12-15
 
 共享资产采用**元数据存 PostgreSQL、字节存可插拔 BlobStore** 的分层存储方案：
 
@@ -98,15 +98,32 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 ## 运行时行为
 
 1. **上传 / Agent 发布**：HTTP 上传或 Agent 调用 `publish_shared_asset`（支持可选 `summary` 摘要，落入 `labels.summary`）→ Scheduler 读取 `/workspace/...` → BlobStore 按 CAS 键写入（`put`）→ 写入 Postgres 元数据。
-2. **人工预览、编辑、删除与下载**：
-   - `GET /shared-assets/:id/preview`（`assets:read`）：按 UTF-8 128 KiB 有界截断返回 `markdown | json | text | binary` 预览，拒绝二进制/压缩包/NUL 字节/非法 UTF-8 并附 `x-content-type-options: nosniff`。
-   - `PATCH /shared-assets/:id`（`assets:write` / 平台级需 `assets:manage`）：带 `expected_version` 乐观锁；仅改元数据/摘要时就地更新，修改文本内容时追加不可变新版本（`origin="human"`）并复核空间配额。
-   - `DELETE /shared-assets/:id`（`assets:write` / 平台级需 `assets:manage`）：未被历史 Job 或人类消息附件引用时硬删资产元数据行（CAS Blob 保留供后续 GC）；已被引用时切换 `status='archived'`，保全历史外键与审计。
-   - `GET /shared-assets/:id/download`：人工下载 API → BlobStore `get`。列表查询支持可选 `query` 模糊搜索（匹配 `logical_key` 与 `labels_json`）。
-   - Web 项目级共享数据入口位于项目一级导航「数据」（`/projects/:projectId/data`）；`.deepsonarpack` 项目包入口独立为「导入导出」（`/projects/:projectId/transfer`）。
+2. **人工查阅与修改**。项目「数据」页位于 `/projects/:projectId/data`。普通目录只列出活跃资产，`query` 可匹配逻辑键和标签。消息中可以直接打开原附件。
+   - `PATCH /shared-assets/:id` 要求内容版本和元数据校验值同时匹配。只改说明和标签时原地更新，改正文时创建不可变新版本并复查配额。
+   - `DELETE /shared-assets/:id` 在无引用时删除资产元数据，保留内容供后续回收。有作业或消息引用时转为归档。隔离资产拒绝归档和删除，无论是否存在历史引用。
+   - 项目包导入导出仍在 `/projects/:projectId/transfer`。本次未扩大原件导出范围。
 3. **Job 准备**：Job provision → BlobStore `materializeLocal`（S3 模式下载至 `BLOB_S3_CACHE_DIR`）→ 写入命名卷并以只读（`:ro`）挂载至 `/workspace/.deepsonar/shared`，同时在目录清单中投影 `summary` 与 `updated_at`。
 
 数据库中的 `blob_uri` 始终保存逻辑 CAS 路径；设置 `BLOB_S3_PREFIX` 后，桶内实际对象键为 `BLOB_S3_PREFIX` 与该逻辑路径的拼接。
+
+### 按原消息查阅附件（#1649）
+
+消息附上第 1 版后，目录更新到第 2 版。点开原消息仍然看到第 1 版。用户不需要选版，查阅不改变投递、确认或业务状态。目录说明和标签可以修改，历史视图只展示消息保存的安全文件名、大小及版本事实。文件名经过发送流程规范化。
+
+| 入口 | 读取资格 | 版本与状态 |
+|---|---|---|
+| `GET /shared-assets/:id/preview`、`/content` | `assets:read`。项目限定主体访问平台资产时须启用本项目的 `platform_enabled` | 仅活跃资产的当前版本 |
+| `GET /canvases/:id/messages/:messageId/attachments/:versionId/preview`、同路径的 `/content` | 同时具备 `tasks:read`、`assets:read`，核实画布归属和原消息的项目附件 | 仅原引用的版本，允许已归档资产 |
+
+每次请求先核对当前权限和归属，再检查隔离。隔离资产所有版本均不可读。消息引用的长度和 SHA-256 必须与版本一致。两类入口从本地或 S3 读取完整字节，复核长度和 SHA-256，之后才允许截取预览或下载。预览上限以[预览实现](../apps/scheduler/src/domains/shared-assets/preview.ts)为准。二进制、压缩包或无效文本不作文本预览。浏览器按只读文本显示历史内容。
+
+下载响应带 `X-Shared-Asset-Version-Id`。目录标题与返回版本不符时，Web 提示刷新，不混用两版内容。预览与下载使用 `Cache-Control: no-store`，下载会独立重新判权。已交付副本无法追回。
+
+- 无权读取返回 `403`，未匹配原引用返回 `404`。前者不披露隔离状态。
+- 已归档的通用读取返回 `409 asset_archived`，隔离返回 `409 asset_quarantined`。记录或原件校验失败返回 `409 asset_integrity_mismatch`，不提供正文片段。
+- 临时读取失败返回 `503 asset_unavailable`，可重试原请求。读取失败不记作撤回或删除，审计不复制文件内容。
+
+用独立的 `TEST_DATABASE_URL` 运行 `pnpm ci:integration:shared-assets`，用 `pnpm ci:unit:web-facts` 检查浏览器交互逻辑。测试库预置隔离状态，不增加隔离管理接口。
 
 ### 逻辑键不能「既当文件又当目录」（#1144）
 

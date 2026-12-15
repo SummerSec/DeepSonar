@@ -1,7 +1,7 @@
 # 10 安全与信任边界
 
 > 状态：**as-built**（#741；#767/#775 同步）。标出用户、模型、执行环境、镜像、导入包和设备之间的信任边界及跨界校验点。
-> 同步日期：2026-12-14
+> 同步日期：2026-12-15
 
 DeepSonar 把用户输入、模型输出、第三方镜像、导入包、设备和外部 Provider 都当作不可信或可能失效的边界对象。Scheduler 是可信执行内核，持有最小必要的控制权；PostgreSQL、Canvas、Evidence 和 Sandbox 各自保存不同真相。安全设计事实见 [DESIGN.md](../../DESIGN.md)、[DEVICE_ACCESS.md](../DEVICE_ACCESS.md) 和 [AI_NATIVE_TRUSTED_KERNEL.md](../AI_NATIVE_TRUSTED_KERNEL.md)。
 
@@ -58,6 +58,12 @@ flowchart LR
 普通无同伴且可运行 root 才允许整体暂停投影。不借 directed grant 操作 target，不改历史快照/额度/回执或其他效果；pending/unknown 仍按既有失败语义保留 unknown，销毁不是用量证据。
 
 accepted human/完成与人工等待不替换，Agent 的 platform_blocker/business_decision 标签或 reason 不能取得停止授权。详见[生命周期](../AGENT_REPAIR_LIFECYCLE.md#kernel-平台门禁出口1002-p0-3)，任意历史人工请求的自动分类未交付。
+
+## 共享资产按版本查阅（#1649）
+
+1. 管理 API 先验项目归属与当前权限。原消息同时要求 `tasks:read` 和 `assets:read`，只认同项目、同画布下已登记的消息附件。通用入口对项目限定主体读取平台文件重查 `platform_enabled`。授权不足不披露隔离状态。
+2. 目录、通用预览与下载只接受活跃资产。历史消息可查归档版。隔离时拒绝所有版本的用户查阅，归档和删除须在事务行锁内检查隔离状态。无引用也不能删除隔离资产。
+3. 核对记录后，先校验完整字节的长度和 SHA-256，再截取预览或返回同一份字节。存储错误或不一致不返回正文，不在审计中复制文件内容。每次请求重新检查，不承诺收回已交付副本。参见[专题](../SHARED_ASSET_BLOB_STORE.md#按原消息查阅附件1649)。
 
 ## Pi RPC 归档引用不是管理授权（#990 切片）
 

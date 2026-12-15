@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-14
+> 同步日期：2026-12-15
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -325,7 +325,9 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 
 ### 共享资产预览、编辑、删除与发现增强
 
-- **Management API**：项目/平台/Finding 列表接口支持可选 `query`（按 `logical_key` 与 `labels_json` 过滤）并返回 `metadata_etag`；新增 `GET /shared-assets/:id/preview`（`assets:read`，UTF-8 128 KiB 有界文本/Markdown/JSON 预览并附带 `metadata_etag`，二进制或非法 UTF-8 明确返回 `previewable=false`，`x-content-type-options: nosniff`）、`PATCH /shared-assets/:id`（`assets:write`，平台资产须 `assets:manage`；要求 `expected_version` 与独立 `expected_metadata_etag` 双重条件更新，仅改 `summary`/`labels` 不推进内容版本号但拒绝过期并发写入返回 `409`，改内容追加不可变新版本并复核配额）与 `DELETE /shared-assets/:id`（未引用硬删元数据行、已被 Job 或消息附件引用时归档保留历史外键与审计）。`PATCH` 与 `DELETE` 按作用域校验项目边界并与 `audit_logs` 同事务原子提交，审计写入失败时整笔回滚。
+- **目录**。项目、平台和 Finding 的普通目录只列出 `active` 资产，支持按逻辑键和标签搜索，返回 `metadata_etag`。通用 `GET /shared-assets/:id/preview` 和 `/content` 只读活跃资产的当前版本，要求 `assets:read`。
+- **历史附件（#1649）**。`GET /canvases/:id/messages/:messageId/attachments/:versionId/preview` 和同路径的 `/content` 同时要求 `tasks:read` 与 `assets:read`。校验原消息、项目文件版本及完整原件后，允许从已有引用复查归档版。预览返回消息保存的文件名、版本、SHA-256 和有界文本或二进制提示。下载响应头 `X-Shared-Asset-Version-Id` 标明本次版本。详见[响应与失败语义](../SHARED_ASSET_BLOB_STORE.md#按原消息查阅附件1649)。
+- **修改**。`PATCH /shared-assets/:id` 同时核对 `expected_version` 和 `expected_metadata_etag`。仅改说明或标签不推进内容版本，修改内容时追加不可变版本并复核配额。过期写入返回 `409`。删除无引用的资产可移除元数据，有 Job 或消息引用则归档。隔离资产拒绝归档和删除。修改要求 `assets:write`，平台资产还须管理员身份。编辑、归档、删除与各自审计同事务提交。
 - **Job Control API**：`publish_shared_asset` 支持可选 `summary`（1–200 字符，落入 `labels.summary`）；`list_shared_assets` 在冻结快照内支持 `query`、`labels` 与 `sort`（`key` / `newest`），目录投影 `summary` 与 `updated_at`，不扩大只读授权边界。详见[共享资产专题](../SHARED_ASSET_BLOB_STORE.md)。
 
 ### Skill 条件建议接口（#778）
