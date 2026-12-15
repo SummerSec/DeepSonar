@@ -151,10 +151,14 @@ const ROUTE_SCOPES: Record<string, string> = {
   "GET /canvases/:id/reports": "tasks:read",
   "GET /projects/:id/reports": "tasks:read",
   "GET /findings/:id/report": "findings:read",
+  "GET /findings/:id/reports": "findings:read",
   "POST /findings/:id/report": "jobs:control",
   // Internal resolver marker: authHook maps it to tasks:read or findings:read
   // after resolving the report scope. It is not an assignable token scope.
   "GET /reports/:id/markdown": "report:read",
+  "GET /reports/:id/citations": "report:read",
+  "GET /reports/:id/citations/:versionId/content": "report:read",
+  "GET /reports/:id/citations/:versionId/preview": "report:read",
   "GET /reports/:id/sarif": "tasks:read",
   "POST /canvases/:id/report/retry": "jobs:control",
   "POST /canvases/:id/report/refresh": "jobs:control",
@@ -343,6 +347,7 @@ const ROUTE_SCOPES: Record<string, string> = {
   "GET /ws": "tasks:read",
   "GET /terminal-ws": "jobs:control",
   "POST /projects/:id/exports": "exports:write",
+  "POST /projects/:id/exports/preview": "exports:write",
   "GET /projects/:id/exports": "exports:read",
   "POST /platform/exports": "exports:write",
   "GET /platform/exports": "exports:read",

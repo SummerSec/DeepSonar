@@ -98,6 +98,38 @@ const AttachmentPreviewSchema = {
   },
 };
 
+const ProjectExportSchema = {
+  type: "object",
+  properties: {
+    preset: { type: "string", default: "configuration", enum: ["configuration", "project_full", "evidence_archive", "custom"] },
+    modules: { type: "array", items: { type: "string" } },
+    include_blobs: { type: "boolean", default: false, description: "仅携带消息或已定稿报告明确引用的原件。默认只带引用。" },
+    allow_active_jobs: { type: "boolean" },
+    credentials: {
+      type: "object",
+      properties: { mode: { type: "string", enum: ["excluded", "metadata"] } },
+    },
+  },
+};
+const HistorySummarySchema = {
+  type: "object", nullable: true, additionalProperties: false,
+  required: ["mode", "messages", "reports", "unrecorded_reports", "references", "originals", "original_bytes"],
+  properties: {
+    mode: { type: "string", enum: ["references_only", "with_originals"] },
+    messages: { type: "integer", minimum: 0 }, reports: { type: "integer", minimum: 0 },
+    unrecorded_reports: { type: "integer", minimum: 0 }, references: { type: "integer", minimum: 0 },
+    originals: { type: "integer", minimum: 0 }, original_bytes: { type: "integer", minimum: 0 },
+  },
+};
+const ExportViewSchema = {
+  type: "object", required: ["id", "status", "scope"],
+  properties: {
+    id: { type: "string", format: "uuid" }, scope: { type: "string" }, status: { type: "string" },
+    download_allowed: { type: "boolean", description: "项目包是否具备所需的记录和原件读取权限，实际下载前再次核对。" },
+    asset_history: HistorySummarySchema,
+  },
+};
+
 const TaskExecutionControlResponseSchema = {
   type: "object",
   additionalProperties: false,
@@ -2158,6 +2190,16 @@ const OPS: Op[] = [
   },
   {
     method: "get",
+    path: "/findings/{id}/reports",
+    summary: "按版本倒序列出单项报告，供历史查阅",
+    scope: "findings:read",
+    tags: ["Reports"],
+    responses: { "200": { type: "array", items: { type: "object", required: ["id", "version", "status", "summary_json", "created_at"],
+      properties: { id: { type: "string", format: "uuid" }, version: { type: "integer" }, status: { type: "string" },
+        summary_json: { type: "object" }, error: { type: "string", nullable: true }, created_at: { type: "string", format: "date-time" } } } } },
+  },
+  {
+    method: "get",
     path: "/findings/{id}/report",
     summary: "读取最新单 Finding 报告元数据",
     scope: "findings:read",
@@ -2314,6 +2356,29 @@ const OPS: Op[] = [
         },
       },
     },
+  },
+  {
+    method: "get", path: "/reports/{id}/citations", summary: "列出定稿时明确引用的共享资产",
+    description: "按任务或单项报告的读取权限返回 recorded 与 items。旧版未记录与已记录但没有引用分开表达。reference_only 表示只迁移了引用。",
+    scope: "tasks:read | findings:read", tags: ["Reports"], responses: { "200": { type: "object", required: ["recorded", "items"], properties: {
+      recorded: { type: "boolean" }, items: { type: "array", items: { type: "object",
+        required: ["version_id", "content_sha256", "version", "filename", "bytes", "reference_only", "source_instance_id", "source_project_id", "source_version_id"], properties: {
+        version_id: { type: "string", format: "uuid" }, content_sha256: { type: "string" }, version: { type: "integer" },
+        filename: { type: "string" }, bytes: { type: "integer" }, reference_only: { type: "boolean" },
+        source_instance_id: { type: "string", format: "uuid", nullable: true }, source_project_id: { type: "string", format: "uuid", nullable: true },
+        source_version_id: { type: "string", format: "uuid", nullable: true },
+      } } },
+    } } },
+  },
+  {
+    method: "get", path: "/reports/{id}/citations/{versionId}/preview", summary: "预览报告引用的固定版本",
+    description: "同时要求报告可读和 assets:read。复核当前项目策略、隔离状态和完整内容。仅保留引用时不查找替代文件。",
+    scope: "tasks:read | findings:read", tags: ["Reports", "Shared Assets"], responses: { "200": AttachmentPreviewSchema, ...AssetReadErrors },
+  },
+  {
+    method: "get", path: "/reports/{id}/citations/{versionId}/content", summary: "下载报告引用的固定版本",
+    description: "同时要求报告可读和 assets:read。下载重新核对引用、权限、隔离与完整内容。",
+    scope: "tasks:read | findings:read", tags: ["Reports", "Shared Assets"], responses: AssetContentResponses,
   },
   {
     method: "get",
@@ -3515,27 +3580,24 @@ const OPS: Op[] = [
 
   // ---------- 平台导入导出（.deepsonarpack） ----------
   {
+    method: "post", path: "/projects/{id}/exports/preview", summary: "预览项目数据包的记录、固定引用和原件范围",
+    description: "与创建导出使用同一请求。响应包括 modules 和 asset_history，显示消息、报告、引用、原件、原件字节及未记录版本的报告数量。预览不读取原件正文。",
+    scope: "exports:write", tags: ["Transfer"],
+    body: ProjectExportSchema,
+    responses: { "200": { type: "object", required: ["modules", "asset_history"], properties: {
+      modules: { type: "array", items: { type: "string" } }, asset_history: HistorySummarySchema,
+    } } },
+  },
+  {
     method: "post",
     path: "/projects/{id}/exports",
     summary: "创建项目导出",
     description:
-      "preset=configuration|project_full|evidence_archive|custom。未知模块、或存在活动 Job 且未勾选 allow_active_jobs 时返回 400（带稳定 error_code）。产物落盘后用 GET /exports/:id/download 下载。",
+      "preset=configuration|project_full|evidence_archive|custom。选择任务包含消息与成功的任务报告，选择 findings 还包含单项报告。创建和下载需相应记录读权限，携带原件还需 assets:read。产物落盘后用 GET /exports/:id/download 下载。",
     scope: "exports:write",
     tags: ["Transfer"],
     successStatus: "201",
-    body: {
-      type: "object",
-      properties: {
-        preset: { type: "string", enum: ["configuration", "project_full", "evidence_archive", "custom"] },
-        modules: { type: "array", items: { type: "string" } },
-        include_blobs: { type: "boolean" },
-        allow_active_jobs: { type: "boolean" },
-        credentials: {
-          type: "object",
-          properties: { mode: { type: "string", enum: ["excluded", "metadata"] } },
-        },
-      },
-    },
+    body: ProjectExportSchema,
   },
   {
     method: "get",
@@ -3543,6 +3605,7 @@ const OPS: Op[] = [
     summary: "项目导出列表（最近 50 条）",
     scope: "exports:read",
     tags: ["Transfer"],
+    responses: { "200": { type: "array", items: ExportViewSchema } },
   },
   {
     method: "post",
@@ -3573,13 +3636,18 @@ const OPS: Op[] = [
     scope: "exports:read",
     tags: ["Transfer"],
   },
-  { method: "get", path: "/exports/{id}", summary: "导出详情", scope: "exports:read", tags: ["Transfer"] },
+  { method: "get", path: "/exports/{id}", summary: "导出详情", scope: "exports:read", tags: ["Transfer"], responses: { "200": ExportViewSchema } },
   {
     method: "get",
     path: "/exports/{id}/download",
     summary: "下载导出包",
     description:
-      "content-type: application/x-deepsonarpack，响应头 x-content-sha256 为产物摘要。未成功 409，已过期 410；下载会写 audit。",
+      "交付前再次核对项目、记录读权限和包摘要。携带原件时还要核对 assets:read、平台开关及隔离状态。未就绪或校验不符返回 409，过期返回 410。",
+    responses: {
+      "200": { description: "项目或平台数据包", headers: { "X-Content-SHA256": { schema: { type: "string" } } },
+        content: { "application/x-deepsonarpack": { schema: { type: "string", format: "binary" } } } },
+      "410": { description: "数据包已过期", content: { "application/json": { schema: ErrorSchema } } },
+    },
     scope: "exports:read",
     tags: ["Transfer"],
   },
@@ -3617,6 +3685,7 @@ const OPS: Op[] = [
     summary: "导入预检",
     description: "无 body。预检失败写 data_imports.status=failed 与 error_code，并返回 400。",
     scope: "imports:write",
+    responses: { "200": { type: "object", properties: { asset_history: HistorySummarySchema } } },
     tags: ["Transfer"],
   },
   {
@@ -3624,7 +3693,7 @@ const OPS: Op[] = [
     path: "/imports/{id}/apply",
     summary: "应用导入",
     description:
-      "mode=create_new|merge_configuration|merge_platform。项目作用域 token 只能 merge_configuration 到自己的项目，否则 403 PROJECT_SCOPE_FORBIDDEN / PROJECT_MISMATCH。",
+      "mode=create_new|merge_configuration|merge_platform。含原件时需要 assets:write。任务历史只能随新项目导入。项目作用域 token 只能 merge_configuration 到自己的项目，否则 403 PROJECT_SCOPE_FORBIDDEN / PROJECT_MISMATCH。",
     scope: "imports:write",
     tags: ["Transfer"],
     body: {

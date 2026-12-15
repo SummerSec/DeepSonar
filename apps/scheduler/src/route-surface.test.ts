@@ -200,12 +200,15 @@ test("every registered management route is documented in OpenAPI (#492)", () => 
 });
 
 /**
- * OpenAPI 里无法用单一 scope 表达的两处例外（#492）：
- * - `/reports/{id}/markdown` 的 scope 在 authHook 里按报告归属解析为 tasks:read 或 findings:read；
+ * OpenAPI 中按报告类型解析的读取权限（#492）：
+ * - 报告正文、引用及原件的基础 scope 在 authHook 里按报告归属解析为 tasks:read 或 findings:read；
  * - 其余所有已登记路由都必须与 requiredScopeForRoute 一致（null 记为 authenticated）。
  */
 const DOCUMENTED_SCOPE_EXCEPTIONS: Record<string, string> = {
   "GET /reports/{id}/markdown": "tasks:read | findings:read",
+  "GET /reports/{id}/citations": "tasks:read | findings:read",
+  "GET /reports/{id}/citations/{versionId}/content": "tasks:read | findings:read",
+  "GET /reports/{id}/citations/{versionId}/preview": "tasks:read | findings:read",
 };
 
 test("OpenAPI operations map to registered routes and the enforced scope (#492)", () => {
@@ -223,6 +226,7 @@ test("OpenAPI operations map to registered routes and the enforced scope (#492)"
       // 豁免端点（/health、/auth/login、/workers/register 等）由 authHook 白名单放行，不走 scope 表。
       if (documentedScope === "exempt") continue;
       if (DOCUMENTED_SCOPE_EXCEPTIONS[key]) {
+        assert.equal(requiredScopeForRoute(upper, path.replace(/\{(\w+)\}/g, ":$1")), "report:read");
         assert.equal(documentedScope, DOCUMENTED_SCOPE_EXCEPTIONS[key], `${key} exception scope drifted`);
         continue;
       }
