@@ -2,6 +2,13 @@
 
 ## [0.8.8] - 2026-12-15
 
+### 新增
+
+- **受控维护升级自动同步 OpenSandbox Server 与停机卷备份回滚**：`deploy/platform-upgrade-opensandbox.mjs`、`deploy/platform-upgrade-maintenance-host.mjs` 与 `deploy/platform-upgrade-nodes.mjs` 将本地 Compose 与受管远程 Worker 的 Docker `opensandbox` 服务纳入受控维护升级（`deploy.sh` / `deploy.ps1` `upgrade apply` 与 `upgrade auto`），从已校验目标 `DEEPSONAR_SCHEDULER_IMAGE` 的无网只读容器读取官方不可变 `OPENSANDBOX_SERVER_IMAGE` 并与实际运行容器 `Config.Image` 比对（不修改 `deepsonar.registry/v2` 目录结构；显式排除 `AGENT_MODE=fake`、非 `opensandbox` provider、无 `opensandbox` 布局与外置 Kubernetes，对进程环境变量覆盖、自定义私有镜像 pin、缺失 `/var/lib/opensandbox` 挂载或运行容器与 `.env` 不一致均 fail closed）：
+  - **本地 Docker 宿主机**：仅摘要变化时执行预拉、停业务服务后经 `assertNoActiveOpenSandboxSandboxes` 鉴权只读分页确认无活动/未知状态沙箱、停机只读打包 `/var/lib/opensandbox` 并校验 SHA-256 与路径安全、更新 `.env` 执行 `opensandbox-resource-preflight` 与健康就绪核验；回滚经同文件系统暂存解包、写权限实测与 SQLite `PRAGMA integrity_check` 后逐条切回（切回与回移同时失败时保留 `.deepsonar-restore-prev-*` 与原文件字节并持续阻断启动）。
+  - **受管远程 Worker**：在 `prepare` 阶段对 `opensandbox` 与 `opensandbox-resource-preflight` 写入目标摘要 overlay、停服后备份 `/var/lib/opensandbox` 并写入绑定回执（`backup` / `unchanged` / `no_volume` / `fresh`）、先执行预检再启动并核验运行镜像摘要；回滚缺失备份目录或回执且无容器未离开源镜像正面证据时在 `compose up` 前阻断，恢复同样经暂存目录 SQLite 完整性校验与逐条切回。
+  - 已接入 `pnpm ci:unit:platform-upgrade-maintenance`（含离线本地与远程 Worker 回归）及 `pnpm ci:integration:platform-upgrade` 的 **Linux 本地 Docker 隔离非空 SQLite 卷** `1.3.0 → 1.3.1 → 失败保原卷 → 暂存回退 1.3.0` 回归（不覆盖真实远程 Worker、Windows、Podman 或生产实机验收，#1655）。
+
 ### 变更
 
 - **统一标签页与站内蓝鲸图标并适配深浅外观**：`apps/web/public/favicon.svg` 与 `apps/web/src/components/DeepSonarMark.tsx` 复用同一份圆润蓝鲸声波 SVG，移除旧版内联底板与尺寸覆盖，深色外观消除固定近白高光块并同步 `docs/UI_DESIGN_SPEC.md`（#1652）。
@@ -16,8 +23,8 @@
 ### 升级
 
 - **数据库基线与 `v0.8.7` 保持一致（Schema 92）**：本版本未修改 `database/schema.sql` 与 `SCHEMA_VERSION`；已处于 `v0.8.7`（Schema 92）的实例可按同基线不可变平台镜像方式升级（无需重建表结构）；仍处于 Schema 91（`v0.8.5` / `v0.8.6`）及更早版本的非空库升级前仍须先备份、验证备份可还原，并遵循 `v0.8.7` 升级说明中的受控候选库重建路径与未验收边界。
-- **OpenSandbox Server 容器切换与回退安全前置**：受控维护升级（`platform-upgrade apply`）仅升级 `scheduler`、`web`、`image-admission` 三项应用面服务，不会自动重建独立执行面 overlay（`deploy/docker-compose.opensandbox.prod.yml`）中的 `opensandbox` 容器，且本版本未包含 OpenSandbox 自动停机备份/回滚编排（见独立演进议题）。既有宿主机在未验收既有 SQLite 原地升级前不建议裸重建切换 `1.3.1`；如需切换，必须按 [OpenSandbox 升级专题](docs/OPENSANDBOX_1_2_UPGRADE.md) 完整执行：先排空在途任务并停服、对 OpenSandbox 持久卷执行一致备份并验证可还原、再完成执行面切换；若需回退至 `1.3.0`，必须同步恢复升级前 SQLite 备份，禁止让 `1.3.0` 读取已由 `1.3.1` 迁移的持久卷。
-- 首次安装、升级与核对同版本不可变平台镜像 digest 时，须以对应 GitHub Release 附件 `runtime-image-registry.json`（`platform` 段）为准，勿依赖 tag 快照内的 `deploy/.env.example`。本轮工程验收在 GitHub Actions 隔离环境（含单连接池清理回归、三种过期围栏回归、Plan v2 预清理与外键并发插入 PostgreSQL 回归）完成，生产宿主机部署与真实模型/OpenSandbox 生产流量未执行实测。
+- **OpenSandbox Server 自动同步与回退安全边界（#1655）**：从 `v0.8.8` 起，使用更新后的 `deploy.sh` / `deploy.ps1` 执行受控维护升级（`upgrade apply` / `upgrade auto`）会自动核对本地与受管远程 Worker 的 Docker `opensandbox` 镜像摘要，在镜像变更时按各自适配器路径完成停服备份 `/var/lib/opensandbox`（其中本地宿主机另在停服前执行鉴权只读分页无活动沙箱核查，远程 Worker 写入绑定备份回执并核验运行镜像）、摘要切换、资源预检及失败暂存 SQLite 回滚；仍使用旧版部署脚本或自定义私有 pin / 外置 Kubernetes 布局时不会自动切换。无论自动或手工操作，回退至 `1.3.0` 均必须恢复升级前已验证的 SQLite 备份，禁止让 `1.3.0` 读取已由 `1.3.1` 迁移的持久卷，详见 [OpenSandbox 升级专题](docs/OPENSANDBOX_1_2_UPGRADE.md)。
+- 首次安装、升级与核对同版本不可变平台镜像 digest 时，须以对应 GitHub Release 附件 `runtime-image-registry.json`（`platform` 段）为准，勿依赖 tag 快照内的 `deploy/.env.example`。本轮工程验收在 GitHub Actions 隔离 Linux 环境（含单连接池清理、三种过期围栏、Plan v2 预清理、指定外键并发写入 PostgreSQL 回归，以及 Linux 本地 Docker 隔离非空卷 `1.3.0 ↔ 1.3.1` 升级回滚回归）完成，真实远程 Worker、Windows、Podman、生产宿主机部署与真实模型/OpenSandbox 生产流量未执行实测。
 
 ## [0.8.7] - 2026-12-15
 
