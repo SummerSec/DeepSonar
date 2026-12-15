@@ -25,6 +25,7 @@ export type ActionJobEffect = {
   effect_id: string;
   effect_kind?: string | null;
   status?: string | null;
+  usage_awaiting_verification?: boolean;
 };
 
 export type ActionJob = {
@@ -122,8 +123,12 @@ function isUnknownEffect(effect: ActionJobEffect): boolean {
   return effect.status === "unknown" || effect.status === "effect_pending";
 }
 
+function isBlockingUnknownEffect(effect: ActionJobEffect): boolean {
+  return isUnknownEffect(effect) && effect.usage_awaiting_verification !== true;
+}
+
 export function jobUnknownEffects(effects: readonly ActionJobEffect[] | undefined): ActionJobEffect[] {
-  return (effects ?? []).filter(isUnknownEffect);
+  return (effects ?? []).filter(isBlockingUnknownEffect);
 }
 
 /** Replay is allowed only when a ledger exists and proves no unknown/pending effects. */

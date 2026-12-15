@@ -1,6 +1,7 @@
 import { Download, FileDown, FileText, RotateCw } from "kubai-icons-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, TaskReportUnavailableError, type ProjectFindingReportItem, type TaskReport, type TaskReportAvailability } from "./api";
+import { canAccessAnyScope } from "./permissions";
 import { FindingReportList } from "./FindingReportList";
 import { MarkdownView } from "./MarkdownView";
 import { CitationChip } from "./components/interactions/CitationChip";
@@ -36,6 +37,8 @@ export function ReportPanel({
   const [refreshing, setRefreshing] = useState(false);
   const [downloading, setDownloading] = useState<"markdown" | "sarif" | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [adminAllowed, setAdminAllowed] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const selectedVersionIdRef = useRef<string | null>(null);
   selectedVersionIdRef.current = selectedVersionId;
@@ -64,6 +67,20 @@ export function ReportPanel({
     setSelectedVersionId(null);
     setFindingReports([]);
   }, [canvasId]);
+
+  useEffect(() => {
+    let alive = true;
+    api.authMe()
+      .then((me) => {
+        if (alive) setAdminAllowed(canAccessAnyScope(me, ["admin"]));
+      })
+      .catch(() => {
+        if (alive) setAdminAllowed(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   useEffect(() => {
     let stop = false;
@@ -104,7 +121,7 @@ export function ReportPanel({
       stop = true;
       clearInterval(t);
     };
-  }, [canvasId, projectId, guard]);
+  }, [canvasId, projectId, guard, reloadNonce]);
 
   useEffect(() => {
     setReport(resolveSelectedTaskReport(versions, selectedVersionId));
@@ -217,6 +234,8 @@ export function ReportPanel({
                 usageAwaitingVerification={missing.usage_awaiting_verification ?? []}
                 usageAwaitingVerificationTruncated={missing.usage_awaiting_verification_truncated === true}
                 showJobMeta
+                canAdminSettle={adminAllowed}
+                onSettled={() => setReloadNonce((n) => n + 1)}
               />
             </div>
           )}
