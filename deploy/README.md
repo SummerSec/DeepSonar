@@ -141,7 +141,7 @@ JSON
 .\deploy\deploy.ps1 upgrade resume-rollback
 ```
 
-API 默认 `http://127.0.0.1:8080/api/`，保留自定义路径前缀。Shell 使用 `--api` / `--web-url`，PowerShell 使用 `-ApiUrl` / `-WebUrl`。API 仅使用 HTTPS 或本机 HTTP。升级前清除进程环境中的平台镜像/版本及数据库身份/generation 覆盖变量，避免覆盖 `.env`。token、数据库密码和主密钥不进入诊断输出或普通 journal。
+API 默认 `http://127.0.0.1:8080/api/`，保留自定义路径前缀。Shell 使用 `--api` / `--web-url`，PowerShell 使用 `-ApiUrl` / `-WebUrl`。API 仅使用 HTTPS 或本机 HTTP。升级前清除进程环境中的平台镜像/版本、`OPENSANDBOX_SERVER_IMAGE` 及数据库身份/generation 覆盖变量，避免覆盖 `.env`。token、数据库密码和主密钥不进入诊断输出或普通 journal。
 
 `check` 拉取并核对官方 manifest/digest 后，读取数据库一致性只读配置快照和目标 Compose 环境。离线配置验证通过 stdin 交给无网络、只读且无宿主挂载的目标容器；schema 计划则使用受控 PostgreSQL 连接和只读事务。返回 `plan.plan_hash`、`plan.risks`、`plan.blocking_errors` 及 `plan.preflight` 的覆盖/未检报告。阻断在暂停前处理；普通运维暂停不应被升级覆盖。风险批准必须匹配本次固定目标与结构计划，不能复用其他计划 hash。
 
@@ -156,7 +156,7 @@ API 默认 `http://127.0.0.1:8080/api/`，保留自定义路径前缀。Shell �
 ./deploy/deploy.sh upgrade apply --to vX.Y.Z --reset-role-identity --approve-plan-hash <reviewed-reset-plan-hash>
 ```
 
-通过预检后暂停领取并排空 Job 与全部 Attempt 的未结算/未知效果，不自动杀 Job。排空超时返回 `MAINTENANCE_AWAITING_DRAIN`，保留原服务和暂停状态，结算后可对同一目标续做；此时尚未回滚或隔离旧数据库身份。独立维护身份禁止旧数据库运行角色登录并清退会话，建立备份切点；验证 gzip custom dump 后恢复到本操作的候选库，只重建候选，源库冻结保全。备份当前使用至多 512 MiB 内存缓冲。目标 preparing 阶段关闭业务入口和后台执行，全部目标服务/节点验证后才激活。激活前失败回源并保持暂停；激活已经发生或结果不明时，不回旧数据，保留当前代并对账/前向修复。
+通过预检后暂停领取并排空 Job 与全部 Attempt 的未结算/未知效果，不自动杀 Job。排空超时返回 `MAINTENANCE_AWAITING_DRAIN`，保留原服务和暂停状态，结算后可对同一目标续做；此时尚未回滚或隔离旧数据库身份。独立维护身份禁止旧数据库运行角色登录并清退会话，建立备份切点；验证 gzip custom dump 后恢复到本操作的候选库，只重建候选，源库冻结保全。备份当前使用至多 512 MiB 内存缓冲。对于受管本地 Docker OpenSandbox（及受管远程 Worker 的 `opensandbox`），控制器同时从目标 `DEEPSONAR_SCHEDULER_IMAGE` 读取官方 `OPENSANDBOX_SERVER_IMAGE` 摘要：摘要变化时先在停领前预拉目标镜像，停服后确认无活动沙箱再停机打包校验 `/var/lib/opensandbox`（`.upgrade/opensandbox-data-<generation>.tar.gz`），通过 `.env` 同步切换并执行 `opensandbox-resource-preflight` 与 `management-health.py` 就绪校验；`fake` 模式与外置 Kubernetes（`OPEN_SANDBOX_KUBERNETES=1`）不改写，`.env` 中非官方自定义镜像 pin 会在 `plan` 阶段阻断。目标 preparing 阶段关闭业务入口和后台执行，全部目标服务/节点验证后才激活。激活前失败回源（同步校验恢复 `/var/lib/opensandbox` 并将 `.env` 写回原 `OPENSANDBOX_SERVER_IMAGE`）并保持暂停；激活已经发生或结果不明时，不回旧数据，保留当前代并对账/前向修复。
 
 `.upgrade/` 保存私有逐步记录、身份文件和备份，已排除 Git；恢复绑定 Compose 内容、PostgreSQL 存储、Docker 目标、节点清单、目标 digest、计划和 generation。中断后同目标 `apply` 根据实际回执续做，不能移植 journal 到另一部署。硬中断遗留锁时先确认无活跃升级进程，再处理 `.upgrade/lock`。回滚后通过 `resume-rollback` 明确激活源代的新受限身份；已激活后的响应丢失只能续验当前源代，不能再次恢复旧数据。
 
