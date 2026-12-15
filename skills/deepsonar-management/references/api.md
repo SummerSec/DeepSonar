@@ -106,8 +106,8 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | PATCH | /canvases/:id/facts/:nodeId/verification | jobs:control | Fact 证据信任收口 `{status: verified\|rejected\|needs_human, note?}`；不能写 `unverified`/`verifying`；`rejected→verified` 须先 `needs_human`。不改 Finding `verify_status`。数量门禁只认 `verified` |
 | GET | /canvases/:id/broadcasts | tasks:read | Fact/Finding 广播投递账本；`injected` 仅表示已注入会话，不表示 Agent 已阅读 |
 | GET | /canvases/:id/messages | tasks:read | 读取人工消息账本，`limit` 为 1–500 |
-| GET | /canvases/:id/messages/:messageId/attachments/:versionId/preview | tasks:read + assets:read | 核对项目、画布与原消息引用后只读预览固定版本。允许已归档资产，隔离或校验失败返回 409，存储不可用返回 503 |
-| GET | /canvases/:id/messages/:messageId/attachments/:versionId/content | tasks:read + assets:read | 重新判权并验证完整内容后下载原附件，响应头 `X-Shared-Asset-Version-Id` 标明版本 |
+| GET | /canvases/:id/messages/:messageId/attachments/:versionId/preview | tasks:read + assets:read | 核对项目、画布与原消息引用后只读预览固定版本。允许已归档资产，隔离或校验失败返回 409，存储不可用或读取繁忙返回 503 |
+| GET | /canvases/:id/messages/:messageId/attachments/:versionId/content | tasks:read + assets:read | 重新判权，完整校验后复查状态并下载原附件。繁忙时按 `Retry-After` 重试。响应头 `X-Shared-Asset-Version-Id` 标明版本 |
 | POST | /canvases/:id/messages | tasks:write | 发送人工消息 `{message_id,target:{kind:hub\|job,node_id?},body,attachment_version_ids}`；带附件还要求 `assets:read` |
 | POST | /canvases/:id/human-nodes/:nodeId/ignore | jobs:control | 忽略仍为 open 的人工介入节点；若对应 Job 为 waiting_human 则关闭旧 Attempt 并恢复 pending |
 | GET | /canvases/:id/convergence | tasks:read | 画布收敛状态：`convergence` 与项目规则（`minVerifySeverity`/`maxVerificationRounds`）、`careSeverities` |

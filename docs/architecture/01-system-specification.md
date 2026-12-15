@@ -866,7 +866,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 ### FR-ASSET-001 Shared Asset scope 与 CAS
 
 - **规范要求**：shared asset 必须声明 platform/project/finding scope、origin、logical key、版本和 SHA-256 CAS Blob；finding asset 必须与 Finding 同项目，key 必须拒绝绝对路径、`.`/`..`、反斜杠和控制字符。
-- 消息附件只能按原引用复查。先校验项目归属和读取权限，再判断隔离、归档及完整性。隔离覆盖全部版本，禁止通过归档或删除改写其状态。
+- 消息附件只能按原引用复查。先校验项目归属和读取权限，再判断隔离、归档及完整性。隔离覆盖全部版本，禁止通过归档或删除改写其状态。按块校验完整原件，限制并发查阅，提交响应前再次核对隔离状态。
 - **决策来源**：资产可能是 PoC、证书、二进制或报告附件，需内容寻址和项目/Finding 隔离。
 - **实现状态**：as-built；数据库 trigger、key/MIME/size 校验共同约束 scope。#1649 在用户查阅时核对历史引用、版本及完整字节。普通目录和通用读取只接受活跃资产。
 - **代码入口**：[Shared asset application](../../apps/scheduler/src/domains/shared-assets/application.ts)、[shared asset schema](../../database/schema.sql)、[BlobStore](../../apps/scheduler/src/blob-store)、[查阅路由](../../apps/scheduler/src/domains/shared-assets/routes.ts)。

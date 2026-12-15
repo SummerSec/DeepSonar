@@ -117,11 +117,18 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 每次请求先核对当前权限和归属，再检查隔离。隔离资产所有版本均不可读。消息引用的长度和 SHA-256 必须与版本一致。两类入口从本地或 S3 读取完整字节，复核长度和 SHA-256，之后才允许截取预览或下载。预览上限以[预览实现](../apps/scheduler/src/domains/shared-assets/preview.ts)为准。二进制、压缩包或无效文本不作文本预览。浏览器按只读文本显示历史内容。
 
+消息列表、发送和附件路径都沿用[管理端点校验](../apps/scheduler/src/project-scope-hook.ts)。尽管 `canvases.id` 存为文本，路径中的画布标识仍要求 UUID。非 UUID 画布在处理消息或读取附件前统一返回 `400 INVALID_ID`。
+
+读取本地和 S3 原件时按块计算长度和 SHA-256。预览只保留有界前缀和判定 UTF-8 边界所需的一个字节。下载使用权限为 `0600` 的独占临时文件，打开后立即移除目录项，校验通过后从同一文件句柄发送。临时目录须可写且有足够的存储空间。满载时不排队。校验失败、请求中断或发送结束都会关闭句柄并释放名额。并发上限由[查阅实现](../apps/scheduler/src/domains/shared-assets/verified-read.ts)统一控制，目录与原消息共用，每个 Scheduler 进程单独计数。
+
+**隔离何时生效。** 完整读取期间不持有数据库锁。在提交响应前再次查询原引用或当前版本，复核项目范围、适用的平台策略和资产状态。以这次查询可见的已提交状态为准。读取中已完成隔离的文件不返回任何正文。已经开始发送的响应不会因之后的状态变化被追溯撤销。
+
 下载响应带 `X-Shared-Asset-Version-Id`。目录标题与返回版本不符时，Web 提示刷新，不混用两版内容。预览与下载使用 `Cache-Control: no-store`，下载会独立重新判权。已交付副本无法追回。
 
 - 无权读取返回 `403`，未匹配原引用返回 `404`。前者不披露隔离状态。
 - 已归档的通用读取返回 `409 asset_archived`，隔离返回 `409 asset_quarantined`。记录或原件校验失败返回 `409 asset_integrity_mismatch`，不提供正文片段。
-- 临时读取失败返回 `503 asset_unavailable`，可重试原请求。读取失败不记作撤回或删除，审计不复制文件内容。
+- 目录读取期间换版返回 `409 asset_version_conflict`，须刷新后重新选择。已固定的消息附件不随目录换版。
+- 读取名额已满时返回 `503 asset_read_busy` 和 `Retry-After`。原件或暂存空间不可用时返回 `503 asset_unavailable`，可重试原请求。读取失败不记作撤回或删除，审计不复制文件内容。
 
 用独立的 `TEST_DATABASE_URL` 运行 `pnpm ci:integration:shared-assets`，用 `pnpm ci:unit:web-facts` 检查浏览器交互逻辑。测试库预置隔离状态，不增加隔离管理接口。
 

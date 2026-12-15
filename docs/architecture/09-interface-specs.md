@@ -326,7 +326,7 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 ### 共享资产预览、编辑、删除与发现增强
 
 - **目录**。项目、平台和 Finding 的普通目录只列出 `active` 资产，支持按逻辑键和标签搜索，返回 `metadata_etag`。通用 `GET /shared-assets/:id/preview` 和 `/content` 只读活跃资产的当前版本，要求 `assets:read`。
-- **历史附件（#1649）**。`GET /canvases/:id/messages/:messageId/attachments/:versionId/preview` 和同路径的 `/content` 同时要求 `tasks:read` 与 `assets:read`。校验原消息、项目文件版本及完整原件后，允许从已有引用复查归档版。预览返回消息保存的文件名、版本、SHA-256 和有界文本或二进制提示。下载响应头 `X-Shared-Asset-Version-Id` 标明本次版本。详见[响应与失败语义](../SHARED_ASSET_BLOB_STORE.md#按原消息查阅附件1649)。
+- **历史附件（#1649）**。`GET /canvases/:id/messages/:messageId/attachments/:versionId/preview` 和同路径的 `/content` 同时要求 `tasks:read` 与 `assets:read`。校验原消息、项目文件版本及完整原件后，允许从已有引用复查归档版。预览返回消息保存的文件名、版本、SHA-256 和有界文本或二进制提示。下载响应头 `X-Shared-Asset-Version-Id` 标明本次版本。提交响应前复核状态。读取名额已满时返回 `503 asset_read_busy` 和 `Retry-After`。详见[响应与失败语义](../SHARED_ASSET_BLOB_STORE.md#按原消息查阅附件1649)。
 - **修改**。`PATCH /shared-assets/:id` 同时核对 `expected_version` 和 `expected_metadata_etag`。仅改说明或标签不推进内容版本，修改内容时追加不可变版本并复核配额。过期写入返回 `409`。删除无引用的资产可移除元数据，有 Job 或消息引用则归档。隔离资产拒绝归档和删除。修改要求 `assets:write`，平台资产还须管理员身份。编辑、归档、删除与各自审计同事务提交。
 - **Job Control API**：`publish_shared_asset` 支持可选 `summary`（1–200 字符，落入 `labels.summary`）；`list_shared_assets` 在冻结快照内支持 `query`、`labels` 与 `sort`（`key` / `newest`），目录投影 `summary` 与 `updated_at`，不扩大只读授权边界。详见[共享资产专题](../SHARED_ASSET_BLOB_STORE.md)。
 
