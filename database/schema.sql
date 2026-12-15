@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 92);
+INSERT INTO schema_meta (id, version) VALUES ('global', 93);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1175,6 +1175,32 @@ CREATE TABLE shared_asset_project_policies (
   CONSTRAINT shared_asset_project_policies_revision_check CHECK (revision >= 1)
 );
 
+-- 只保存最终报告列出的引用。报告删除时一并清理，历史引用独立于作业挂载清单。
+CREATE TABLE report_asset_citations (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  task_report_id uuid REFERENCES task_reports(id) ON DELETE CASCADE,
+  section text NOT NULL CHECK (section IN ('technical_context', 'summary')),
+  finding_report_id uuid REFERENCES finding_reports(id) ON DELETE CASCADE,
+  version_id uuid REFERENCES shared_asset_versions(id),
+  source_instance_id uuid,
+  source_project_id uuid,
+  source_version_id uuid,
+  scope_type text NOT NULL CHECK (scope_type IN ('project', 'platform', 'finding')),
+  version integer NOT NULL CHECK (version >= 1),
+  filename text NOT NULL CHECK (char_length(filename) BETWEEN 1 AND 240),
+  content_sha256 text NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
+  bytes bigint NOT NULL CHECK (bytes >= 0),
+  position integer NOT NULL CHECK (position >= 0),
+  CHECK (num_nonnulls(task_report_id, finding_report_id) = 1),
+  CHECK ((num_nonnulls(source_instance_id, source_project_id, source_version_id) = 0 AND version_id IS NOT NULL)
+    OR num_nonnulls(source_instance_id, source_project_id, source_version_id) = 3),
+  UNIQUE (task_report_id, position),
+  UNIQUE (finding_report_id, position),
+  UNIQUE (task_report_id, version_id),
+  UNIQUE (finding_report_id, version_id)
+);
+CREATE INDEX report_asset_citations_version_idx ON report_asset_citations (version_id);
+
 CREATE TABLE job_shared_asset_versions (
   job_id uuid NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
   -- Job snapshots disappear with their asset version; the immutable CAS blob
@@ -1348,6 +1374,7 @@ CREATE UNIQUE INDEX canvas_nodes_root_uniq
 -- distinct: injected means transport into the session only.
 CREATE TABLE human_messages (
   id uuid PRIMARY KEY,
+  import_origin jsonb,
   request_id uuid REFERENCES human_requests(id),
   request_revision integer,
   canvas_id text NOT NULL REFERENCES canvases(id) ON DELETE CASCADE,
@@ -1383,14 +1410,23 @@ CREATE INDEX human_messages_target_idx ON human_messages (target_job_id, deliver
 CREATE INDEX human_messages_human_node_idx ON human_messages (human_node_id);
 CREATE INDEX human_messages_target_node_idx ON human_messages (target_node_id);
 
+-- 导入时只把包内核实过的原件关联到本地版本。来源标识仅供追溯。
 CREATE TABLE human_message_attachments (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   message_id uuid NOT NULL REFERENCES human_messages(id) ON DELETE CASCADE,
-  version_id uuid NOT NULL REFERENCES shared_asset_versions(id),
+  version_id uuid REFERENCES shared_asset_versions(id),
+  source_instance_id uuid,
+  source_project_id uuid,
+  source_version_id uuid,
+  source_version integer,
   filename text NOT NULL,
   workspace_path text NOT NULL,
   content_sha256 text NOT NULL,
   bytes bigint NOT NULL,
-  PRIMARY KEY (message_id, version_id),
+  UNIQUE (message_id, version_id),
+  UNIQUE (message_id, source_instance_id, source_project_id, source_version_id),
+  CHECK ((num_nonnulls(source_instance_id, source_project_id, source_version_id, source_version) = 0 AND version_id IS NOT NULL)
+    OR (num_nonnulls(source_instance_id, source_project_id, source_version_id, source_version) = 4 AND source_version >= 1)),
   CONSTRAINT human_message_attachments_filename_check CHECK (char_length(filename) BETWEEN 1 AND 240),
   CONSTRAINT human_message_attachments_path_check CHECK (
     workspace_path LIKE '/workspace/.deepsonar/inbox/%'
@@ -1579,6 +1615,7 @@ INSERT INTO platform_upgrade_state (id) VALUES ('global');
 
 CREATE TABLE global_settings (
   id text PRIMARY KEY DEFAULT 'global',
+  transfer_instance_id uuid NOT NULL DEFAULT gen_random_uuid(),
   -- Claim advisory lock serializes service numbering and bounded scan progress.
   dispatch_service_sequence bigint NOT NULL DEFAULT 0 CHECK (dispatch_service_sequence >= 0),
   dispatch_scan_served bigint,
