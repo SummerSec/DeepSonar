@@ -15,6 +15,22 @@ import {readSourceActivation, resumeRollback} from './platform-upgrade-maintenan
 import {loadManagedInventory, maintenanceNodes} from './platform-upgrade-maintenance-nodes.mjs';
 import {createMaintenanceTransport, durablePrivateWrite, readPrivateJson, assertDirectoryDurability} from './platform-upgrade-maintenance-transport.mjs';
 import {PLATFORM_IMAGE_KEYS, platformImageKey, resolvePlatformImageValues} from './platform-release-catalog.mjs';
+import {
+  OPENSANDBOX_ENV_KEY,
+  assertNoActiveOpenSandboxSandboxes,
+  backupOpenSandboxData,
+  ensureOpenSandboxImagePulled,
+  inspectOpenSandboxContainer,
+  parseOpenSandboxEnvOverride,
+  planLocalOpenSandbox,
+  readTargetOpenSandboxImage,
+  recreateStoppedOpenSandbox,
+  restoreOpenSandboxData,
+  startAndVerifyOpenSandbox,
+  stopOpenSandbox,
+  verifyOpenSandboxBackup,
+  verifyOpenSandboxContainer,
+} from './platform-upgrade-opensandbox.mjs';
 
 const services = [...PLATFORM_IMAGE_KEYS];
 const imageKeys = services.map(platformImageKey);
@@ -82,6 +98,7 @@ export function maintenanceHostAdapter(options = {}) {
       const entries = env.split(/\r?\n/).filter(line => new RegExp(`^\\s*(?:export\\s+)?${key}(?:\\s*[=:]|\\s*$)`).test(line));
       if (entries.length > 1 || (entries.length === 1 && !entries[0].startsWith(`${key}=`))) throw new Error('ambiguous deployment database configuration');
     }
+    parseOpenSandboxEnvOverride(env);
     const config = rendered(values), url = new URL(resolveComposeEnvironment(config.services.scheduler.environment).DATABASE_URL);
     const postgres = config.services.postgres;
     const hostMode = postgres?.network_mode === 'host' && config.services.scheduler.network_mode === 'host';
@@ -234,9 +251,16 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
       const sourceClaims = await transport.scalar({image: values.DEEPSONAR_SCHEDULER_IMAGE, ...prior, sql: claimsSql});
       const blocking_errors = [...cli.plan.blocking_errors, ...preflight.blocking_errors.filter(error => error.code !== 'DATABASE_SCHEMA_MISMATCH')];
       try {maintenanceNodes({inventory, registeredWorkerIds, transport: options.nodeTransport, sshOptions: options.sshOptions, run, commandEnv});} catch {blocking_errors.push({code: 'MANAGED_NODE_INVENTORY_MISMATCH'});}
+      const opensandbox = planLocalOpenSandbox({dc, run, commandEnv, composeConfig: rendered(prior.values), rendered, targetValues: values, targetSchedulerImage: values.DEEPSONAR_SCHEDULER_IMAGE, envContents: prior.env, recovering});
+      blocking_errors.push(...opensandbox.blocking_errors);
+      if (!opensandbox.managed && inventory.nodes.some(node => node.kind === 'worker')) {
+        try {readTargetOpenSandboxImage({run, commandEnv, schedulerImage: values.DEEPSONAR_SCHEDULER_IMAGE});} catch {
+          blocking_errors.push({code: 'OPENSANDBOX_TARGET_IMAGE_UNAVAILABLE', message: 'Target scheduler image does not declare an official immutable OpenSandbox Server digest.'});
+        }
+      }
       if (!forwardVersion(prior.values.DEEPSONAR_VERSION, target.version)) blocking_errors.push({code: 'TARGET_NOT_NEWER'});
       if (sourceClaims.claims_paused && !recovering) blocking_errors.push({code: 'SOURCE_ALREADY_PAUSED'});
-      return {...cli.plan, reset_role_identity: resetRoleIdentity, source_schema_sha256, source_environment_sha256: hash(prior.env), blocking_errors, preflight, preflight_projection: resetRoleIdentity ? 'planned_role_identity_reset' : 'none'};
+      return {...cli.plan, reset_role_identity: resetRoleIdentity, source_schema_sha256, source_environment_sha256: hash(prior.env), blocking_errors, preflight, preflight_projection: resetRoleIdentity ? 'planned_role_identity_reset' : 'none', opensandbox_upgrade: opensandbox.summary};
     },
     async prepareIdentity(state) {
       let saved = await readPrivateJson(secretPath(state));
@@ -244,14 +268,26 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
         const prior = await source();
         if (hash(prior.env) !== state.plan.source_environment_sha256) throw new Error('source deployment changed after the approved plan');
         const cluster = await readPrivateJson(resolve(recovery, 'cluster-admin.json'));
+        const inventory = await loadManagedInventory(options.nodes);
+        const opensandboxPlan = planLocalOpenSandbox({dc, run, commandEnv, composeConfig: rendered(prior.values), rendered, targetValues: valuesFor(state.target), targetSchedulerImage: image(state), envContents: prior.env, recovering: Boolean(state.previousGeneration)});
+        if (opensandboxPlan.blocking_errors.length) throw new Error(opensandboxPlan.blocking_errors[0].code);
+        let workerTargetImage, workerSourceImage;
+        if (inventory.nodes.some(node => node.kind === 'worker')) {
+          workerTargetImage = opensandboxPlan.targetImage ?? readTargetOpenSandboxImage({run, commandEnv, schedulerImage: image(state)});
+          workerSourceImage = readTargetOpenSandboxImage({run, commandEnv, schedulerImage: prior.values.DEEPSONAR_SCHEDULER_IMAGE});
+        }
         saved = {generation: state.generation, bindingHash: hash(JSON.stringify(state.binding)), source: prior, sourceClaims: await transport.scalar({image: image(state), ...prior, sql: claimsSql}),
           admin: cluster?.admin ?? databaseIdentity('ds_maintenance'), adminOperationId: cluster?.operationId ?? state.generation, clusterId: cluster?.clusterId,
           candidateDatabase: `ds_upgrade_${state.generation.replaceAll('-', '')}`, runtime: databaseIdentity('ds_runtime'), rollbackRuntime: databaseIdentity('ds_rollback'),
-          workerToken: randomBytes(32).toString('hex'), inventory: await loadManagedInventory(options.nodes),
+          workerToken: randomBytes(32).toString('hex'), inventory,
+          opensandbox: {managed: opensandboxPlan.managed, sourceImage: opensandboxPlan.sourceImage, targetImage: opensandboxPlan.targetImage, changed: opensandboxPlan.changed, hasPreflight: opensandboxPlan.hasPreflight, storageMount: opensandboxPlan.storageMount,
+            ...(workerTargetImage ? {workerTargetImage, workerSourceImage} : {})},
           registeredWorkerIds: await transport.scalar({image: image(state), ...prior, sql: "SELECT coalesce(json_agg(id ORDER BY id),'[]'::json) FROM worker_nodes WHERE kind='remote'"})};
         await durablePrivateWrite(secretPath(state), JSON.stringify(saved));
       }
       await secrets(state);
+      // Pre-pull the immutable OpenSandbox digest before pausing claims so a registry failure leaves live work untouched.
+      if (saved.opensandbox?.changed) ensureOpenSandboxImagePulled({run, commandEnv, targetImage: saved.opensandbox.targetImage});
       const receipt = await (await fenceFor(state)).bootstrap();
       const clusterId = await adminScalar(state, {database: 'postgres', sql: 'SELECT system_identifier::text FROM pg_control_system()'});
       const cluster = await readPrivateJson(resolve(recovery, 'cluster-admin.json'));
@@ -269,7 +305,19 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
       if (!claims.claims_paused) await legacy.pause();
       await legacy.drain(); await checkClaims(state); return {paused: true};
     },
-    async fence(state) {await checkClaims(state); const receipt = await (await fenceFor(state)).fence(); stop(); await (await nodesFor(state)).fence(state.generation); await checkClaims(state); return receipt;},
+    async fence(state) {
+      await checkClaims(state);
+      const receipt = await (await fenceFor(state)).fence();
+      stop();
+      await (await nodesFor(state)).fence(state.generation);
+      const saved = await secrets(state);
+      if (saved.opensandbox?.changed) {
+        assertNoActiveOpenSandboxSandboxes({dc, run});
+        stopOpenSandbox({dc, run});
+      }
+      await checkClaims(state);
+      return receipt;
+    },
     async backup(state) {
       const saved = await secrets(state), file = `maintenance-${state.generation}.dump.gz`, path = resolve(recovery, file);
       if (state.receipts.backup) {await adapter.verifyBackup(state, state.receipts.backup); return state.receipts.backup;}
@@ -277,6 +325,9 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
       const bytes = gzipSync(transport.archive({action: 'pg_dump', ...saved.admin, port: saved.source.port, database: saved.source.database}));
       const {hash: sha256} = verifyBackup(bytes); await durablePrivateWrite(path, bytes);
       const receipt = {file, sha256, operation_id: state.generation.replaceAll('-', ''), source_database: saved.source.database, fence_epoch: state.generation};
+      if (saved.opensandbox?.changed) {
+        receipt.opensandbox_backup = await backupOpenSandboxData({dc, run, commandEnv, schedulerImage: image(state), recovery, generation: state.generation, storageMount: saved.opensandbox.storageMount, durablePrivateWrite});
+      }
       await adapter.verifyBackup(state, receipt); return receipt;
     },
     async verifyBackup(state, backup) {
@@ -284,6 +335,10 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
       const {dump} = verifyBackup(await readFile(resolve(recovery, backup.file)), backup.sha256);
       const list = run(['exec', '-i', transport.pgContainer(), 'pg_restore', '--list'], dump).toString();
       if (!list.includes('TABLE DATA public global_settings') || !list.includes('TABLE DATA public schema_meta')) throw new Error('backup required tables missing');
+      const saved = await readPrivateJson(secretPath(state));
+      if (saved?.opensandbox?.changed || backup.opensandbox_backup) {
+        await verifyOpenSandboxBackup({run, commandEnv, schedulerImage: image(state), recovery, generation: state.generation, backup: backup.opensandbox_backup});
+      }
       return {...backup, ok: true};
     },
     async candidate(state) {
@@ -311,16 +366,22 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
       const saved = await secrets(state);
       await adminRows(state, {database: saved.candidateDatabase, sql: `UPDATE platform_upgrade_state SET phase='preparing',generation=${literal(state.generation)},runtime_role=${literal(saved.runtime.role)},target_version=${literal(state.target.version)},worker_generation_token_hash=${literal(hash(saved.workerToken))} WHERE id='global'`});
       await (await fenceFor(state)).createRuntime({...saved.runtime, database: saved.candidateDatabase});
-      await patchEnv(saved.source.env, {...valuesFor(state.target), DEEPSONAR_DATABASE_USER: saved.runtime.role, DEEPSONAR_DATABASE_PASSWORD: saved.runtime.password, DEEPSONAR_DATABASE_NAME: saved.candidateDatabase, DEEPSONAR_UPGRADE_GENERATION: state.generation});
-      return {configured: true, database: saved.candidateDatabase};
+      await patchEnv(saved.source.env, {...valuesFor(state.target), ...(saved.opensandbox?.changed ? {[OPENSANDBOX_ENV_KEY]: saved.opensandbox.targetImage} : {}), DEEPSONAR_DATABASE_USER: saved.runtime.role, DEEPSONAR_DATABASE_PASSWORD: saved.runtime.password, DEEPSONAR_DATABASE_NAME: saved.candidateDatabase, DEEPSONAR_UPGRADE_GENERATION: state.generation});
+      return {configured: true, database: saved.candidateDatabase, ...(saved.opensandbox?.changed ? {opensandbox_image: saved.opensandbox.targetImage} : {})};
     },
     async startPreparing(state) {
-    // #845: podman does not run the periodic healthcheck on its own, so `compose up
-    // --wait` blocks until timeout even though /health is already green. Readiness is
-    // asserted over HTTP afterwards (health + version + schema), which is the stronger
-    // check; do not reintroduce --wait here.
-    dc(['up', '-d', '--no-deps', ...services]);
-      await (await nodesFor(state)).prepare({generation: state.generation, target: state.target, values: valuesFor(state.target), saved: await secrets(state)}); return {started: true};},
+      const saved = await secrets(state);
+      if (saved.opensandbox?.changed) {
+        await startAndVerifyOpenSandbox({dc, run, expectedImage: saved.opensandbox.targetImage, readyTimeoutMs: options.readyTimeoutMs, pollIntervalMs: options.readyIntervalMs});
+      }
+      // #845: podman does not run the periodic healthcheck on its own, so `compose up
+      // --wait` blocks until timeout even though /health is already green. Readiness is
+      // asserted over HTTP afterwards (health + version + schema), which is the stronger
+      // check; do not reintroduce --wait here.
+      dc(['up', '-d', '--no-deps', ...services]);
+      await (await nodesFor(state)).prepare({generation: state.generation, target: state.target, values: valuesFor(state.target), saved, opensandboxImage: saved.opensandbox?.workerTargetImage});
+      return {started: true, ...(saved.opensandbox?.changed ? {opensandbox_image: saved.opensandbox.targetImage} : {})};
+    },
     async verifyPreparing(state) {
       const deadline = Date.now() + (options.readyTimeoutMs ?? 180000);
       while (true) {
@@ -333,7 +394,9 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
       const preflight = await configurationPreflight({target: state.target, identity: {...saved.admin, port: saved.source.port, database: saved.candidateDatabase}});
       if (!preflight.ok) throw new Error('candidate configuration preflight blocked');
       await verifyMaintenanceWeb({dc, webUrl: options.webUrl});
-      verifyContainers(state); const nodes = await (await nodesFor(state)).verify({generation: state.generation, target: state.target, active: false}); return {ok: true, nodes};
+      verifyContainers(state);
+      if (saved.opensandbox?.managed) verifyOpenSandboxContainer({dc, run, expectedImage: saved.opensandbox.targetImage});
+      const nodes = await (await nodesFor(state)).verify({generation: state.generation, target: state.target, active: false}); return {ok: true, nodes};
     },
     async inspectActivation(state) {
       const saved = await readPrivateJson(secretPath(state));
@@ -396,7 +459,9 @@ UPDATE platform_upgrade_state SET phase='active' WHERE id='global'; COMMIT; SELE
         await new Promise(resolve => setTimeout(resolve, 1000));
       }
       await verifyDatabase(state, 'active'); await verifyMaintenanceWeb({dc, webUrl: options.webUrl});
-      verifyContainers(state); const nodes = await (await nodesFor(state)).verify({generation: state.generation, target: state.target, active: true}); return {ok: true, nodes};
+      verifyContainers(state);
+      if (saved.opensandbox?.managed) verifyOpenSandboxContainer({dc, run, expectedImage: saved.opensandbox.targetImage});
+      const nodes = await (await nodesFor(state)).verify({generation: state.generation, target: state.target, active: true}); return {ok: true, nodes};
     },
     async archiveCompleted(state) {
       if (state.status === 'complete') await adapter.verifyActive(state);
@@ -411,11 +476,14 @@ UPDATE platform_upgrade_state SET phase='active' WHERE id='global'; COMMIT; SELE
         // Existing activation receipts authorize forward repair, never a changed
         // .env pointing the same source image at a different database.
         assertRollbackConnection(await source(), saved);
+        if (saved.opensandbox?.changed) {
+          await startAndVerifyOpenSandbox({dc, run, expectedImage: saved.opensandbox.sourceImage, readyTimeoutMs: options.readyTimeoutMs, pollIntervalMs: options.readyIntervalMs});
+        }
         // #845: podman does not run the periodic healthcheck on its own, so `compose up
-    // --wait` blocks until timeout even though /health is already green. Readiness is
-    // asserted over HTTP afterwards (health + version + schema), which is the stronger
-    // check; do not reintroduce --wait here.
-    dc(['up', '-d', '--no-deps', ...services]);
+        // --wait` blocks until timeout even though /health is already green. Readiness is
+        // asserted over HTTP afterwards (health + version + schema), which is the stronger
+        // check; do not reintroduce --wait here.
+        dc(['up', '-d', '--no-deps', ...services]);
       };
       const waitSource = async preparing => {
         const deadline = Date.now() + (options.readyTimeoutMs ?? 180000);
@@ -450,6 +518,7 @@ UPDATE platform_upgrade_state SET phase='active' WHERE id='global'; COMMIT; SELE
 ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM platform_upgrade_state p WHERE p.id='global'" : ''}`});
         assertRollbackDatabase(rows[0], {state, saved, preparing, maintenance});
         await verifyMaintenanceWeb({dc, webUrl: options.webUrl}); verifyContainers({target: sourceTarget});
+        if (saved.opensandbox?.managed) verifyOpenSandboxContainer({dc, run, expectedImage: saved.opensandbox.sourceImage});
         await nodes.verify({generation: saved.rollbackGeneration, target: sourceTarget, active: !preparing});
       };
       return resumeRollback({state, saved, scalar: input => adminScalar(state, input), rows: input => adminRows(state, input),
@@ -460,10 +529,13 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
           await databaseFence.verify(); await databaseFence.revokeRuntime(saved.runtime.role);
           await databaseFence.createRuntime({...saved.rollbackRuntime, database: saved.source.database});
           if (maintenance) await adminRows(state, {database: saved.source.database, sql: `UPDATE platform_upgrade_state SET phase='preparing',generation=${literal(saved.rollbackGeneration)},runtime_role=${literal(saved.rollbackRuntime.role)},target_version=${literal(sourceTarget.version)},worker_generation_token_hash=${literal(hash(saved.rollbackWorkerToken))} WHERE id='global'`});
-          await patchEnv(saved.source.env, {DEEPSONAR_DATABASE_USER: saved.rollbackRuntime.role, DEEPSONAR_DATABASE_PASSWORD: saved.rollbackRuntime.password, DEEPSONAR_DATABASE_NAME: saved.source.database, DEEPSONAR_UPGRADE_GENERATION: maintenance ? saved.rollbackGeneration : ''});
+          await patchEnv(saved.source.env, {...(saved.opensandbox?.changed ? {[OPENSANDBOX_ENV_KEY]: saved.opensandbox.sourceImage} : {}), DEEPSONAR_DATABASE_USER: saved.rollbackRuntime.role, DEEPSONAR_DATABASE_PASSWORD: saved.rollbackRuntime.password, DEEPSONAR_DATABASE_NAME: saved.source.database, DEEPSONAR_UPGRADE_GENERATION: maintenance ? saved.rollbackGeneration : ''});
           if (maintenance) {
             await startSource();
+            const workerChanged = Boolean(saved.opensandbox?.workerTargetImage && saved.opensandbox?.workerSourceImage && saved.opensandbox.workerTargetImage !== saved.opensandbox.workerSourceImage);
             await nodes.prepare({generation: saved.rollbackGeneration, target: sourceTarget, values: saved.source.values,
+              opensandboxImage: saved.opensandbox?.workerSourceImage,
+              restoreOpensandboxBackupFromGeneration: workerChanged ? state.generation : undefined,
               saved: {...saved, runtime: saved.rollbackRuntime, candidateDatabase: saved.source.database, workerToken: saved.rollbackWorkerToken}});
             await waitSource(true);
           }
@@ -507,10 +579,24 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
       }
       // Even a failed pause response may have taken effect. Preserve the source,
       // stop all writers, retire target identity and leave rollback apps stopped.
-      stop(); await (await nodesFor(state)).fence(state.generation); await databaseFence.bootstrap(); await databaseFence.fence(); await databaseFence.revokeRuntime(saved.runtime.role);
+      stop(); await (await nodesFor(state)).fence(state.generation);
+      if (saved.opensandbox?.changed) {
+        const beforeStop = inspectOpenSandboxContainer({dc, run});
+        stopOpenSandbox({dc, run});
+        const opensandboxBackup = state.receipts.backup?.opensandbox_backup;
+        const targetMayHaveRun = Boolean(state.receipts.configurePreparing || state.receipts.startPreparing || state.intent === 'startPreparing'
+          || (beforeStop && beforeStop.image !== saved.opensandbox.sourceImage));
+        if (opensandboxBackup) {
+          await restoreOpenSandboxData({dc, run, commandEnv, schedulerImage: image(state), recovery, generation: state.generation, storageMount: saved.opensandbox.storageMount, backup: opensandboxBackup});
+        } else if (targetMayHaveRun) {
+          throw new Error('missing verified OpenSandbox backup for rollback');
+        }
+      }
+      await databaseFence.bootstrap(); await databaseFence.fence(); await databaseFence.revokeRuntime(saved.runtime.role);
       await adminRows(state, {database: saved.source.database, sql: "UPDATE global_settings SET claims_paused=true,claims_pause_reason='platform_upgrade',claims_pause_note=NULL,claims_paused_by='platform_upgrade_host',claims_paused_at=now() WHERE id='global'"});
       await databaseFence.createRuntime({...saved.rollbackRuntime, database: saved.source.database});
-      await patchEnv(saved.source.env, {DEEPSONAR_DATABASE_USER: saved.rollbackRuntime.role, DEEPSONAR_DATABASE_PASSWORD: saved.rollbackRuntime.password, DEEPSONAR_DATABASE_NAME: saved.source.database, DEEPSONAR_UPGRADE_GENERATION: ''});
+      await patchEnv(saved.source.env, {...(saved.opensandbox?.changed ? {[OPENSANDBOX_ENV_KEY]: saved.opensandbox.sourceImage} : {}), DEEPSONAR_DATABASE_USER: saved.rollbackRuntime.role, DEEPSONAR_DATABASE_PASSWORD: saved.rollbackRuntime.password, DEEPSONAR_DATABASE_NAME: saved.source.database, DEEPSONAR_UPGRADE_GENERATION: ''});
+      if (saved.opensandbox?.changed) recreateStoppedOpenSandbox({dc, run, expectedImage: saved.opensandbox.sourceImage});
       await checkClaims(state);
       return {paused: true, source_selected: true, apps_stopped: true, receipt_id: state.generation};
     },
