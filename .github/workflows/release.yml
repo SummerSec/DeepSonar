@@ -115,6 +115,7 @@ jobs:
             --previous-version "$previous_version" \
             --tag "$release_tag" \
             --output release-notes.md
+          node agent-harness/schema-version-guard.mjs --root .
           printf 'previous_version=%s\n' "$previous_version" >> "$GITHUB_OUTPUT"
           echo "CHANGELOG validated for ${release_tag} against ${previous_tag}" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4

@@ -117,7 +117,8 @@ jobs:
             agent-harness/reverse-base-identity.test.mjs \
             agent-harness/reverse-suite-plan.test.mjs \
             agent-harness/image-cache-trust.test.mjs \
-            agent-harness/generate-official-skill-catalog.test.mjs
+            agent-harness/generate-official-skill-catalog.test.mjs \
+            agent-harness/schema-version-guard.test.mjs
 
       - uses: pnpm/action-setup@v4
 
