@@ -534,6 +534,8 @@ AgentPack（`deepsonar.agentpack/v1`）是 Web 本地导入/安装格式；当�
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
+| GET | /knowledge | projects:read | 全局跨项目知识目录：`?project_id=&kind=&status=&query=&limit=&offset=`；项目作用域与版本来源可见性均在分页前过滤，自动排除已归档项目，每项附带 `project_name`、`summary`、`feedback`、`eligibility` 与 `usage` |
+| GET | /canvases/:id/knowledge | projects:read | 任务视角知识目录：`?kind=&query=&limit=&offset=`；返回该任务创建/修订/使用的固定版本（`pinned_version_id`、`pinned_version`、`pinned_title`、`pinned_summary`、`relations`、`adopted`）与当前版本元数据，后续对当前版本的编辑不改写任务固定版本 |
 | GET | /projects/:id/knowledge | projects:read | 目录：`?kind=&status=&query=&limit=&offset=`（`limit+1` 探测 `next_offset`）；只列元数据与 active 版本 hash |
 | GET | /projects/:id/knowledge/backfill | projects:read | 只读查询历史任务沉淀：来源登记/采集/跳过审计与旧收尾状态；不判定资格、不触发整理 |
 | GET | /projects/:id/knowledge/closeout/:rootId | projects:read | 按任务根节点读取候选与评测摘要，详情还要求来源与修订目标读取权限 |

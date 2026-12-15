@@ -18,6 +18,7 @@ import { registerTaskKnowledgeCloseoutRoutes } from "./closeout-routes.js";
 import { registerKnowledgeHistoryRoutes } from "./history-routes.js";
 import { registerKnowledgeActivityRoutes } from "./activity-routes.js";
 import { registerHumanKnowledgeRoutes } from "./human-routes.js";
+import { registerKnowledgeMultiViewRoutes } from "./multi-view-routes.js";
 
 const Id = z.string().uuid();
 const Page = z.object({
@@ -43,7 +44,7 @@ function publicReceipt(row: Row): Row {
   return { ...row, result_json: { accepted: true, operation: row.operation, receipt_ref: row.id, receipt_status: row.state } };
 }
 
-function errorReply(reply: FastifyReply, error: unknown): FastifyReply {
+export function errorReply(reply: FastifyReply, error: unknown): FastifyReply {
   const validation = validationHttpError(error);
   if (validation) return reply.code(validation.statusCode).send(validation.body);
   // Never expose a database error or a referenced Evidence body to the client.
@@ -72,12 +73,12 @@ function redactVersionSources(rows: Row[], actor: Actor | undefined): Row[] {
   });
 }
 
-function publicKnowledgeVersion(db: Db) {
+export function publicKnowledgeVersion(db: Db) {
   return db`NOT EXISTS (SELECT 1 FROM project_knowledge_proposals p JOIN project_knowledge_work w ON w.id=p.work_id
     WHERE p.project_id=v.project_id AND p.candidate_version_id=v.id AND w.trigger_key LIKE ${CLOSEOUT_EVALUATION_PREFIX + "%"})`;
 }
 
-function publicKnowledgeItem(db: Db) {
+export function publicKnowledgeItem(db: Db) {
   return db`(i.active_version_id IS NOT NULL OR NOT EXISTS (
     SELECT 1 FROM project_knowledge_versions v WHERE v.project_id=i.project_id AND v.item_id=i.id AND NOT (${publicKnowledgeVersion(db)})))`;
 }
@@ -212,7 +213,7 @@ async function itemDetail(db: Db, projectId: string, itemId: string, actor?: Act
 }
 
 /** 评价 JSON 是不可信历史内容，只读已知字段，缺失即 null。 */
-function recordField(value: unknown, key: string): string | null {
+export function recordField(value: unknown, key: string): string | null {
   if (typeof value !== "object" || value === null || !(key in value)) return null;
   const field = Object.getOwnPropertyDescriptor(value, key)?.value;
   return typeof field === "string" ? field : null;
@@ -264,11 +265,11 @@ import {
 } from "./version-usage.js";
 export { KNOWLEDGE_RETIRE_IDLE_DAYS, KNOWLEDGE_RETIRE_NEGATIVE_TASKS } from "./eligibility.js";
 export type KnowledgeEligibility = Eligibility;
-const EMPTY_ELIGIBILITY: KnowledgeEligibility = {
+export const EMPTY_ELIGIBILITY: KnowledgeEligibility = {
   negative_distinct_tasks: 0, confirmed_negative_distinct_tasks: 0, last_success_feedback_at: null,
   idle_status: "unproven", idle_days: null, idle_basis: "provisional",
 };
-const EMPTY_FEEDBACK: FeedbackCounts = { total: 0, success: 0, failure: 0, inapplicable: 0, unrated: 0 };
+export const EMPTY_FEEDBACK: FeedbackCounts = { total: 0, success: 0, failure: 0, inapplicable: 0, unrated: 0 };
 const CARD_SUMMARY_READ_LIMIT = 50;
 
 /**
@@ -281,7 +282,7 @@ async function readVersionEligibility(db: Db, projectId: string,
   return eligibility;
 }
 
-async function knowledgeCardFacts(db: Db, projectId: string, rows: Row[]): Promise<{
+export async function knowledgeCardFacts(db: Db, projectId: string, rows: Row[]): Promise<{
   summaries: Map<string, string>; feedback: Map<string, FeedbackCounts>; eligibility: Map<string, KnowledgeEligibility>;
   usage: Map<string, VersionUsage>; usageAvailable: boolean;
 }> {
@@ -349,6 +350,7 @@ export function registerProjectKnowledgeRoutes(
   registerKnowledgeHistoryRoutes(app, deps);
   registerTaskKnowledgeCloseoutRoutes(app, deps);
   registerKnowledgeActivityRoutes(app, deps);
+  registerKnowledgeMultiViewRoutes(app, deps);
   const db = deps.db ?? sql;
   const recordAudit = deps.recordAudit ?? audit;
   app.get("/projects/:id/knowledge", async (req, reply) => {
