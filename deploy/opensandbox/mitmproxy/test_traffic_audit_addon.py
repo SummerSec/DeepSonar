@@ -2266,5 +2266,134 @@ class TlsFailureRequestRetentionSecurityTests(unittest.TestCase):
             server.server_close()
 
 
+class MemoryCapAndQueueBoundsTests(unittest.TestCase):
+    def test_stream_large_bodies_option_and_size_parser(self) -> None:
+        self.assertEqual(_MOD.normalize_stream_large_bodies(None), "16m")
+        self.assertEqual(_MOD.normalize_stream_large_bodies("4M"), "4m")
+        self.assertEqual(_MOD.normalize_stream_large_bodies("512k"), "512k")
+        self.assertEqual(_MOD.normalize_stream_large_bodies("invalid;rm -rf"), "16m")
+        self.assertEqual(_MOD.normalize_stream_large_bodies("0m"), "16m")
+        self.assertEqual(_MOD.parse_size_bytes("16m", 1024), 16 * 1024 * 1024)
+        self.assertEqual(_MOD.parse_size_bytes("256k", 1024), 256 * 1024)
+        self.assertEqual(_MOD.parse_size_bytes("bad", 4096), 4096)
+
+        opts = SimpleNamespace(stream_large_bodies=None)
+        self.assertEqual(_MOD.apply_stream_large_bodies_option(opts, "8m"), "8m")
+        self.assertEqual(opts.stream_large_bodies, "8m")
+        self.assertIsNone(_MOD.apply_stream_large_bodies_option(SimpleNamespace(), "8m"))
+
+    def test_responseheaders_streams_large_content_length_without_buffering_past_cap(self) -> None:
+        old_env = os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_STREAM_LARGE_BODIES")
+        os.environ["DEEPSONAR_TRAFFIC_AUDIT_STREAM_LARGE_BODIES"] = "4k"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                addon = DeepSonarTrafficAuditAddon(output_dir=tmp, max_bytes=8 * 1024, stream_segment_bytes=0)
+                flow = SimpleNamespace(
+                    request=SimpleNamespace(
+                        host="large.local",
+                        pretty_host="large.local",
+                        port=80,
+                        scheme="http",
+                        method="GET",
+                        path="/huge.bin",
+                        pretty_url="http://large.local/huge.bin",
+                        headers=_Headers({}),
+                        raw_content=b"",
+                    ),
+                    response=SimpleNamespace(
+                        status_code=200,
+                        headers=_Headers({
+                            "Content-Type": "application/octet-stream",
+                            "Content-Length": str(32 * 1024),
+                        }),
+                        raw_content=b"",
+                        stream=False,
+                    ),
+                    server_conn=SimpleNamespace(peername=("127.0.0.1", 80), sockname=("127.0.0.1", 50000)),
+                    error=None,
+                    metadata={},
+                )
+                addon.responseheaders(flow)
+                self.assertTrue(callable(flow.response.stream))
+                for _ in range(16):
+                    chunk = b"X" * 2048
+                    self.assertEqual(flow.response.stream(chunk), chunk)
+                self.assertEqual(flow.response.stream(b""), b"")
+                rec = addon.record_http_flow(flow)
+                self.assertIsNotNone(rec)
+                assert rec is not None
+                self.assertIs(flow.metadata.get("deepsonar_stream_truncated"), True)
+                self.assertEqual(rec["capture_status"], "truncated")
+                self.assertIn(rec["visibility_reason"], ("stream_capture_limit_exceeded", "storage_quota_exceeded"))
+                self.assertLessEqual(rec["summary"]["response_bytes"], 8 * 1024)
+        finally:
+            if old_env is None:
+                os.environ.pop("DEEPSONAR_TRAFFIC_AUDIT_STREAM_LARGE_BODIES", None)
+            else:
+                os.environ["DEEPSONAR_TRAFFIC_AUDIT_STREAM_LARGE_BODIES"] = old_env
+
+    def test_shipper_enforces_max_queue_bytes_and_reports_honest_drops(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        received: list[dict[str, object]] = []
+        allow_ship = threading.Event()
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args: object) -> None:
+                return None
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if self.path.endswith("/ingest"):
+                    allow_ship.wait(timeout=5.0)
+                    received.append(body)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            shipper = _MOD._SchedulerIngestShipper(
+                ingest_url=f"http://127.0.0.1:{port}/internal/traffic-audit/v1/attempts/att-cap",
+                ingest_token="ds_ta_cap_test_token_0001",
+                max_queue=50,
+                max_queue_bytes=4096,
+                max_record_bytes=8192,
+                poll_interval_s=0.02,
+                retry_delays_s=(),
+            )
+            # Enqueue while background thread is NOT started yet so queue accumulates deterministically.
+            big_payload = {"body": "A" * 1800}
+            shipper.enqueue({"seq": 1}, big_payload)
+            shipper.enqueue({"seq": 2}, big_payload)
+            shipper.enqueue({"seq": 3}, big_payload)
+            self.assertLessEqual(shipper.queue_bytes, 4096)
+            self.assertEqual(shipper._total_dropped, 1)
+            self.assertEqual(shipper._last_error, "shipper_queue_bytes_full")
+
+            allow_ship.set()
+            shipper.start()
+            self.assertTrue(shipper.flush(timeout_s=5.0))
+            self.assertEqual(shipper.queue_bytes, 0)
+            shipper.close(flush_timeout_s=2.0)
+
+            self.assertTrue(any(batch.get("alert_code") == "shipper_dropped" and batch.get("dropped_delta") == 1 for batch in received))
+            self.assertTrue(any(batch.get("session_status") == "incomplete" for batch in received))
+        finally:
+            allow_ship.set()
+            server.shutdown()
+            server.server_close()
+
+    def test_entrypoint_sets_stream_large_bodies(self) -> None:
+        entrypoint = (_ADDON_PATH.with_name("deepsonar-egress-entrypoint.sh")).read_text(encoding="utf-8")
+        self.assertIn("stream_large_bodies=${DEEPSONAR_TRAFFIC_AUDIT_STREAM_LARGE_BODIES:-16m}", entrypoint)
+
+
 if __name__ == "__main__":
     unittest.main()

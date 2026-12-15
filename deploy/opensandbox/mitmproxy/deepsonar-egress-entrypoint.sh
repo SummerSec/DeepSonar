@@ -10,6 +10,6 @@ if [ -f "$addon" ] && {
   [ -n "${DEEPSONAR_TRAFFIC_AUDIT_CONFIG_PATH:-}" ] ||
   [ "${OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT:-}" = "true" ];
 }; then
-  set -- "$@" -s "$addon"
+  set -- "$@" --set "stream_large_bodies=${DEEPSONAR_TRAFFIC_AUDIT_STREAM_LARGE_BODIES:-16m}" -s "$addon"
 fi
 exec /usr/local/bin/mitmdump-real "$@"
