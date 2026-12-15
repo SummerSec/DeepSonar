@@ -587,7 +587,7 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
         const targetMayHaveRun = Boolean(state.receipts.configurePreparing || state.receipts.startPreparing || state.intent === 'startPreparing'
           || (beforeStop && beforeStop.image !== saved.opensandbox.sourceImage));
         if (opensandboxBackup) {
-          await restoreOpenSandboxData({dc, run, commandEnv, schedulerImage: image(state), recovery, generation: state.generation, storageMount: saved.opensandbox.storageMount, backup: opensandboxBackup});
+          await restoreOpenSandboxData({dc, run, commandEnv, schedulerImage: image(state), restoreImage: saved.opensandbox.sourceImage, recovery, generation: state.generation, storageMount: saved.opensandbox.storageMount, backup: opensandboxBackup});
         } else if (targetMayHaveRun) {
           throw new Error('missing verified OpenSandbox backup for rollback');
         }

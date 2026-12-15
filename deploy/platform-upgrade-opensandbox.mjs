@@ -70,6 +70,175 @@ def check():
         return 1
 raise SystemExit(check())`;
 
+// Staged, SQLite-verified, transactional restore executed inside the rollback OpenSandbox image.
+// Extracts into a sibling staging directory on the target volume first, verifies real disk write
+// capability and SQLite PRAGMA integrity_check before touching any live file, then swaps atomically
+// on the same filesystem with rollback-on-error. Never leaks file contents or secrets on stdout.
+export const STAGED_RESTORE_PY = `import json, os, secrets, shutil, sqlite3, sys, tarfile, urllib.parse
+STAGE_PREFIX = ".deepsonar-restore-stage-"
+PREV_PREFIX = ".deepsonar-restore-prev-"
+SQLITE_MAGIC = b"SQLite format 3\\x00"
+SQLITE_EXTS = (".db", ".sqlite", ".sqlite3")
+
+def fail(code):
+    print(code)
+    return 1
+
+def fsync_dir(path):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+def is_sqlite_candidate(full_path, name):
+    lower = name.lower()
+    if lower.endswith(("-wal", "-shm", "-journal")):
+        return False
+    if lower.endswith(SQLITE_EXTS):
+        return True
+    try:
+        with open(full_path, "rb") as fh:
+            return fh.read(len(SQLITE_MAGIC)) == SQLITE_MAGIC
+    except OSError:
+        return False
+
+def verify_sqlite_files(stage_dir):
+    verified = 0
+    for root, _dirs, files in os.walk(stage_dir):
+        for name in sorted(files):
+            full_path = os.path.join(root, name)
+            if not is_sqlite_candidate(full_path, name):
+                continue
+            with open(full_path, "rb") as fh:
+                header = fh.read(len(SQLITE_MAGIC))
+            if header != SQLITE_MAGIC:
+                raise ValueError("invalid sqlite header")
+            if os.path.exists(full_path + "-wal"):
+                conn = sqlite3.connect(full_path)
+            else:
+                uri = f"file:{urllib.parse.quote(full_path)}?mode=ro"
+                conn = sqlite3.connect(uri, uri=True)
+            try:
+                rows = conn.execute("PRAGMA integrity_check").fetchall()
+                if rows != [("ok",)]:
+                    raise ValueError("sqlite integrity check failed")
+                conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            finally:
+                conn.close()
+            verified += 1
+    return verified
+
+def restore():
+    target_dir = os.environ.get("OPENSANDBOX_RESTORE_DIR", "/opensandbox-data")
+    if not os.path.isdir(target_dir) or os.path.islink(target_dir):
+        return fail("OPENSANDBOX_RESTORE_TARGET_INVALID")
+    target_real = os.path.realpath(target_dir)
+    existing_entries = os.listdir(target_real)
+    if any(name.startswith(PREV_PREFIX) for name in existing_entries):
+        return fail("OPENSANDBOX_PRIOR_RESTORE_INCOMPLETE")
+    # Stale pre-cutover staging directories never mutated live files; clear before retrying.
+    for name in list(existing_entries):
+        if name.startswith(STAGE_PREFIX):
+            shutil.rmtree(os.path.join(target_real, name))
+            existing_entries.remove(name)
+    nonce = secrets.token_hex(8)
+    stage_name = STAGE_PREFIX + nonce
+    prev_name = PREV_PREFIX + nonce
+    stage_dir = os.path.join(target_real, stage_name)
+    prev_dir = os.path.join(target_real, prev_name)
+    try:
+        os.mkdir(stage_dir, 0o700)
+        stage_real = os.path.realpath(stage_dir)
+        member_count = 0
+        with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as tar:
+            for member in tar:
+                raw_name = member.name
+                if raw_name.startswith("/") or "\\\\" in raw_name:
+                    raise ValueError("unsafe path")
+                rel = os.path.normpath(raw_name)
+                if rel == ".":
+                    member_count += 1
+                    continue
+                parts = rel.split(os.sep)
+                if rel.startswith("..") or os.path.isabs(rel) or ".." in parts:
+                    raise ValueError("unsafe path")
+                if parts[0].startswith(STAGE_PREFIX) or parts[0].startswith(PREV_PREFIX):
+                    raise ValueError("reserved entry")
+                if member.issym() or member.islnk() or member.isdev():
+                    raise ValueError("unsupported member type")
+                dest = os.path.realpath(os.path.join(stage_real, rel))
+                if dest != stage_real and not dest.startswith(stage_real + os.sep):
+                    raise ValueError("path escape")
+                if member.isdir():
+                    os.makedirs(dest, exist_ok=True)
+                    os.chmod(dest, member.mode & 0o777)
+                    member_count += 1
+                elif member.isfile():
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    src = tar.extractfile(member)
+                    if src is None:
+                        raise ValueError("unreadable member")
+                    with open(dest, "wb") as out:
+                        shutil.copyfileobj(src, out)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    os.chmod(dest, member.mode & 0o777)
+                    member_count += 1
+                else:
+                    raise ValueError("unsupported member type")
+        if member_count == 0:
+            raise ValueError("empty archive")
+        fsync_dir(stage_real)
+    except Exception:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        return fail("OPENSANDBOX_RESTORE_STAGE_FAILED")
+    try:
+        sqlite_verified = verify_sqlite_files(stage_dir)
+    except Exception:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        return fail("OPENSANDBOX_RESTORE_SQLITE_INVALID")
+    moved_to_prev = []
+    moved_to_live = []
+    try:
+        os.mkdir(prev_dir, 0o700)
+        for name in existing_entries:
+            os.replace(os.path.join(target_real, name), os.path.join(prev_dir, name))
+            moved_to_prev.append(name)
+        for name in os.listdir(stage_dir):
+            os.replace(os.path.join(stage_dir, name), os.path.join(target_real, name))
+            moved_to_live.append(name)
+        fsync_dir(target_real)
+    except Exception:
+        for name in moved_to_live:
+            live_path = os.path.join(target_real, name)
+            if os.path.isdir(live_path) and not os.path.islink(live_path):
+                shutil.rmtree(live_path, ignore_errors=True)
+            elif os.path.lexists(live_path):
+                try:
+                    os.unlink(live_path)
+                except OSError:
+                    pass
+        for name in reversed(moved_to_prev):
+            try:
+                os.replace(os.path.join(prev_dir, name), os.path.join(target_real, name))
+            except OSError:
+                pass
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        shutil.rmtree(prev_dir, ignore_errors=True)
+        fsync_dir(target_real)
+        return fail("OPENSANDBOX_RESTORE_SWAP_FAILED")
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    shutil.rmtree(prev_dir, ignore_errors=True)
+    fsync_dir(target_real)
+    print(json.dumps({"restored": True, "sqlite_verified": sqlite_verified}))
+    return 0
+
+raise SystemExit(restore())`;
+
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 
 export const isOfficialOpenSandboxServerImage = value =>
@@ -400,22 +569,33 @@ export async function verifyOpenSandboxBackup({run, commandEnv, schedulerImage, 
 }
 
 export async function restoreOpenSandboxData({
-  dc, run, commandEnv, schedulerImage, recovery, generation, storageMount, backup,
+  dc, run, commandEnv, schedulerImage, restoreImage, recovery, generation, storageMount, backup,
 }) {
   const container = inspectOpenSandboxContainer({dc, run});
   if (!container || container.running || container.restarting) {
     throw new Error('OpenSandbox container must be stopped before restoring /var/lib/opensandbox');
   }
+  if (!isOfficialOpenSandboxServerImage(restoreImage)) {
+    throw new Error('unsupported OpenSandbox rollback image reference');
+  }
   const validMount = validateOpenSandboxStorageMount(storageMount);
   const {bytes} = await readVerifiedOpenSandboxBackup({run, commandEnv, schedulerImage, recovery, generation, backup});
-  run([
+  const output = run([
     'run', '--rm', '-i', '--network=none', '--read-only', '--cap-drop=ALL',
     '--security-opt=no-new-privileges', '--pids-limit=64', '--memory=256m',
     '--mount', mountArgument(validMount, {readonly: false}),
-    '--entrypoint=sh', schedulerImage, '-eu', '-c',
-    'find /opensandbox-data -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && tar -xzf - -C /opensandbox-data',
-  ], bytes, commandEnv);
-  return {restored: true, file: backup.file, sha256: backup.sha256};
+    `--entrypoint=${OPENSANDBOX_PYTHON}`, restoreImage, '-c', STAGED_RESTORE_PY,
+  ], bytes, commandEnv).toString().trim();
+  let parsed;
+  try {
+    parsed = JSON.parse(output);
+  } catch {
+    throw new Error('OpenSandbox staged restore returned invalid receipt');
+  }
+  if (parsed?.restored !== true || !Number.isSafeInteger(parsed.sqlite_verified) || parsed.sqlite_verified < 0) {
+    throw new Error('OpenSandbox staged restore verification failed');
+  }
+  return {restored: true, sqlite_verified: parsed.sqlite_verified, file: backup.file, sha256: backup.sha256};
 }
 
 export function verifyOpenSandboxContainer({dc, run, expectedImage}) {
