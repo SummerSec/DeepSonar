@@ -2,10 +2,35 @@
 
 # OpenSandbox 升级与恢复边界
 
-> 状态：**源码已升级，受管资源声明预检和 provision 失败诊断已接入。当前版本见 [1.3.0 兼容性验收](#正式版-130-兼容性验收1485)。** 历史验收、逐容器执行、远端、在线服务和原生平台的证据分别记录，不能据此推断现场故障原因。
-> 同步日期：2026-12-14
+> 状态：**源码已升级，受管资源声明预检、provision 失败诊断与 CI 日志分类已接入。当前默认 Server 见 [1.3.1 升级与端口冲突验收](#server-131-升级与-linux-宿主端口冲突验收1645)，SDK/execd 见 [1.3.0 兼容性验收](#正式版-130-兼容性验收1485)。** 历史验收、逐容器执行、远端、在线服务和原生平台的证据分别记录，不能据此推断现场故障原因。
+> 同步日期：2026-12-15
 
 **验证基线**：2026-11-01 的集成工作树，不代表已发布或已在原生平台验证的部署。升级涉及 [IR-001](architecture/01-system-specification.md#ir-001-scheduler-runtime-adapter-与-model-gateway) 和 [IR-003](architecture/01-system-specification.md#ir-003-opensandbox-与-worker-node)，不改变 Scheduler 的恢复职责或执行权限。参见[运行时视图](architecture/06-runtime-view.md)、[部署视图](architecture/07-deployment-view.md)和[安全视图](architecture/10-security-and-trust-boundaries.md)。
+
+## Server 1.3.1 升级与 Linux 宿主端口冲突验收（#1645）
+
+本单仅将默认 OpenSandbox Server 不可变镜像引用升级至[官方 release-1.3.1 发布清单](https://github.com/opensandbox-group/OpenSandbox/blob/release-1.3.1/docs/releases/1.3.1.yaml)（`gitCommit` `32f4a2d710abb3f07c7439281514cb2ee5bac5ee`，纳入上游 [#3424](https://github.com/opensandbox-group/OpenSandbox/pull/3424) 的 Docker egress sidecar 宿主端口发布冲突换端口重试修复）。SDK（`1.3.0`）、`execd`（`1.3.0`）、自定义 `deepsonar-egress` 镜像、Scheduler 任务重试/重放/结算策略、`#1309` 范围与生产部署均不改动。
+
+**已验证镜像摘要与回退引用**（涉及 [opensandbox-version.ts](../packages/runtime-sandbox/src/opensandbox-version.ts)、[docker-compose.opensandbox.yml](../deploy/docker-compose.opensandbox.yml)、[docker-compose.opensandbox.prod.yml](../deploy/docker-compose.opensandbox.prod.yml)、[docker-compose.worker.yml](../deploy/docker-compose.worker.yml) 与 [docker-compose.opensandbox.k8s.yml](../deploy/docker-compose.opensandbox.k8s.yml)）：
+
+| 角色 | 多架构 OCI 索引摘要 | `linux/amd64` manifest 摘要 | `linux/arm64` manifest 摘要 |
+| --- | --- | --- | --- |
+| 当前默认（1.3.1） | `docker.io/opensandbox/server@sha256:2e529fbadc4ac4758303a08020bb4661b98f2d594b758fa895d30d7b2aaa2985` | `sha256:c34746cdd4abe7e8081d99f19adcf41469c45b8d3618891f90fa8bb952b7eda4` | `sha256:429170a3f2524b041e4cee993b1f00e3e50aa6a270fcfafd4696250ff7a3e7cc` |
+| 回退引用（1.3.0） | `docker.io/opensandbox/server@sha256:7b7b314cc7e5e9c04f315d7b159ea2fd23cf473b09e9a50079991062a422c160` | `sha256:9ed70dca26d7872628683b650f614e5c44e927dcab5d242c2747d7848ff6608d` | `sha256:743f743d3f898f5bae6ca6df9c560d3f65e2e57332b99b59c33a904750d8f18b` |
+
+**Linux 双架构隔离对照**：[Actions 对照 49494864291](https://github.com/SummerSec/DeepSonar/actions/runs/49494864291)（试验提交 `7a8a9a0d45f770bcc129ba4094956cb694e5ccb9`，原生 `ubuntu-24.04` `x86_64` 与 `ubuntu-24.04-arm` `aarch64`）使用普通多架构测试容器（`docker.io/library/busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23`）、仓库固定 `execd` 与 `deepsonar-egress` 镜像及合成窄端口窗口（`43200–43300`），四组结果如下：
+
+| 场景（amd64 / arm64 均实测） | 1.3.0 | 1.3.1 |
+| --- | --- | --- |
+| 三份部署 TOML `load_config`、非法 gateway 拒绝、`resource-preflight.py`、`/health` 与 `management-health.py` | 通过 | 通过 |
+| 基线 `busybox` + DNS `networkPolicy` 创建与删除清理 | HTTP 202 → `Running`，删除后 0 残留 | HTTP 202 → `Running`，删除后 0 残留 |
+| 瞬态宿主端口冲突（占满 `43200–43300` 并在首次冲突日志后释放） | HTTP 500（`port_bind_conflict=1, retried=0`），0 残留 | HTTP 202 → `Running`（`port_bind_conflict=1, retried=1`），仅 1 个 sidecar，删除后 0 残留 |
+| 持续宿主端口冲突耗尽（全程占满 `43200–43300`） | HTTP 500（`port_bind_conflict=1, retried=0`），0 残留 | HTTP 500（`port_bind_conflict=3, retried=2`），失败 sidecar 与受管卷均清理归零 |
+| 镜像拉取失败（不可达回环 digest）与服务启动失败（坏配置）日志分类 | 分别命中 `image_pull_failed` / `service_startup_failed`，脱敏无泄露 | 分别命中 `image_pull_failed` / `service_startup_failed`，脱敏无泄露 |
+
+**CI 日志分类与脱敏**：[日志分类脚本](../agent-harness/opensandbox/classify-opensandbox-logs.mjs)（单测 [classify-opensandbox-logs.test.mjs](../agent-harness/opensandbox/classify-opensandbox-logs.test.mjs) 接入 `ci.yml` 的 `docs-freshness`）明确区分 `port_bind_conflict`（含 `retried` 计数）、`image_pull_failed`（排除冷缓存 `action=inspect image` 404）与 `service_startup_failed`，丢弃原始 HTTP 流量与 PEM 私钥行并对 API Key / Token / Bearer / JWT / URL 凭据脱敏。已在 [ci.yml](../.github/workflows/ci.yml)、[reverse-runtime.yml](../.github/workflows/reverse-runtime.yml) 与 [release.yml](../.github/workflows/release.yml) 的 OpenSandbox 失败诊断步骤替换原始日志转储。
+
+**回退条件与边界**：仅当 Compose 配置、健康检查、清理或上游兼容出现回归时回退。回退前先停领并排空在途工作、对账未知创建并验证升级前 SQLite 一致性备份（1.3.1 采用原子快照表迁移），再将五处默认 Server 引用恢复为上表 1.3.0 不可变摘要。本轮未验证生产升级、真实模型、Windows/Podman 实机及 Kubernetes/Kata 集群运行。
 
 **独立 SDK 的历史来源**：同级工作树 `DeepSonar-opensandbox-1.2` 使用分支 `agent/opensandbox-1.2-upgrade`，基于 2026-11-01 的干净 main 提交 `e219b53f1e4101b1b64fc97537c15f8eb582d87f`。
 
