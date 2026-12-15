@@ -11,6 +11,7 @@ COPY deploy/runtime-image-registry.json deploy/runtime-image-registry.json
 COPY deploy/worker-register.mjs deploy/worker-register-contract.mjs deploy/
 COPY deploy/web-server.mjs web-server.mjs
 COPY agent-harness/demo-repo agent-harness/demo-repo
+COPY --chmod=0444 agent-harness/official-skill-catalog.json agent-harness/official-skill-catalog.json
 RUN cp -a apps/web/dist /app/public
 ARG SERVICE
 ARG GIT_REVISION
