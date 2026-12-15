@@ -119,6 +119,7 @@ jobs:
             agent-harness/image-cache-trust.test.mjs \
             agent-harness/generate-official-skill-catalog.test.mjs \
             agent-harness/schema-version-guard.test.mjs \
+            agent-harness/repo-policy-guards.test.mjs \
             agent-harness/opensandbox/classify-opensandbox-logs.test.mjs
 
       - uses: pnpm/action-setup@v4
