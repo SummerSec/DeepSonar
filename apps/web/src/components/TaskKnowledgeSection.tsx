@@ -1,0 +1,463 @@
+import { useEffect, useRef, useState } from "react";
+import { useAuth } from "../auth";
+import { canAccessAnyScope } from "../permissions";
+import { SearchableSelect } from "../SearchableSelect";
+import { UndoBar } from "./interactions/UndoBar";
+import { generatedLogicalKey } from "../pages/useProjectKnowledgeMaintenance";
+import { formatKnowledgeError, knowledgeKindLabel, knowledgeStatusLabel } from "../project-knowledge-card.js";
+import {
+  projectKnowledgeApi,
+  type KnowledgeDetail,
+  type KnowledgeVersionDetail,
+  type TaskKnowledgeItem,
+} from "../ProjectKnowledgeApi";
+
+const field = "theme-input-surface ds-input text-sm";
+const button = "ds-chip-btn rounded-lg";
+
+const RELATION_LABEL: Record<string, string> = {
+  created: "本轮新增",
+  revised: "本轮修订",
+  used: "本轮使用",
+};
+
+/**
+ * #1609 P2-8 / #1257：任务视角关联知识分区（嵌入任务报告页，不增加第 9 个顶层 Tab）。
+ *
+ * - 默认展示该任务实际创建/修订/使用的固定历史版本（pinned_version_id）；
+ * - 就地编辑始终作用于知识条目的当前生效版本，绝不改写任务固定的历史版本；
+ * - 就地新建自动归属当前任务所在项目；下架后通过可关闭/可重试 UndoBar 与页内恢复入口管理。
+ */
+export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: string; canvasId: string }) {
+  const { me } = useAuth();
+  const canRead = canAccessAnyScope(me, ["projects:read"]);
+  const canWrite = canAccessAnyScope(me, ["projects:write"]) && me?.actor?.role !== "viewer";
+
+  const [query, setQuery] = useState("");
+  const [kind, setKind] = useState("");
+  const [items, setItems] = useState<TaskKnowledgeItem[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [refresh, setRefresh] = useState(0);
+
+  const [selected, setSelected] = useState<TaskKnowledgeItem | null>(null);
+  const [pinnedVersion, setPinnedVersion] = useState<KnowledgeVersionDetail | null>(null);
+  const [detail, setDetail] = useState<KnowledgeDetail | null>(null);
+  const [activeVersion, setActiveVersion] = useState<KnowledgeVersionDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+
+  const [editOpen, setEditOpen] = useState(false);
+  const [editTitle, setEditTitle] = useState("");
+  const [editContent, setEditContent] = useState("");
+  const [editReason, setEditReason] = useState("");
+  const [editBusy, setEditBusy] = useState(false);
+  const [editNotice, setEditNotice] = useState<string | null>(null);
+  const [editError, setEditError] = useState<string | null>(null);
+
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createTitle, setCreateTitle] = useState("");
+  const [createContent, setCreateContent] = useState("");
+  const [createSuffix, setCreateSuffix] = useState(() => Math.random().toString(36).slice(2, 8));
+  const [createBusy, setCreateBusy] = useState(false);
+  const [createNotice, setCreateNotice] = useState<string | null>(null);
+  const [createError, setCreateError] = useState<string | null>(null);
+
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const archiveSeqRef = useRef(0);
+  const [undoReceipts, setUndoReceipts] = useState<Record<string, { receiptId: string; itemId: string; title: string }>>({});
+  const [dismissedReceipts, setDismissedReceipts] = useState<Record<string, string>>({});
+  const [latestUndoItemId, setLatestUndoItemId] = useState<string | null>(null);
+
+  const rowRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const lastOpenedKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!canRead || !canvasId) return;
+    let active = true;
+    setLoading(true);
+    setError(null);
+    projectKnowledgeApi.listCanvas(canvasId, { query: query || undefined, kind: kind || undefined, limit: 20, offset: 0 })
+      .then((res) => {
+        if (!active) return;
+        setItems(res.items);
+        setLoading(false);
+        setSelected((current) => {
+          if (!current) return null;
+          return res.items.find((row) => row.id === current.id && row.pinned_version_id === current.pinned_version_id) ?? current;
+        });
+      })
+      .catch((err) => {
+        if (!active) return;
+        setError(formatKnowledgeError(err));
+        setLoading(false);
+      });
+    return () => { active = false; };
+  }, [canRead, canvasId, query, kind, refresh]);
+
+  useEffect(() => {
+    if (!canRead || !selected) {
+      setPinnedVersion(null);
+      setDetail(null);
+      setActiveVersion(null);
+      return;
+    }
+    let active = true;
+    setDetailLoading(true);
+    setDetailError(null);
+    Promise.all([
+      projectKnowledgeApi.version(selected.project_id, selected.id, selected.pinned_version_id),
+      projectKnowledgeApi.detail(selected.project_id, selected.id),
+    ])
+      .then(async ([pinned, itemDetail]) => {
+        if (!active) return;
+        setPinnedVersion(pinned);
+        setDetail(itemDetail);
+        if (itemDetail.active_version_id && itemDetail.active_version_id !== selected.pinned_version_id) {
+          try {
+            const currentVer = await projectKnowledgeApi.version(selected.project_id, selected.id, itemDetail.active_version_id);
+            if (active) setActiveVersion(currentVer);
+          } catch {
+            if (active) setActiveVersion(null);
+          }
+        } else {
+          setActiveVersion(pinned);
+        }
+        setDetailLoading(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setDetailError(formatKnowledgeError(err));
+        setDetailLoading(false);
+      });
+    return () => { active = false; };
+  }, [canRead, selected, refresh]);
+
+  if (!canRead) return null;
+
+  const openTaskItem = (item: TaskKnowledgeItem) => {
+    lastOpenedKeyRef.current = `${item.id}:${item.pinned_version_id}`;
+    setSelected(item);
+    setEditOpen(false);
+    setEditNotice(null);
+    setEditError(null);
+    setActionNotice(null);
+    setActionError(null);
+  };
+
+  const closeDetail = () => {
+    setSelected(null);
+    setEditOpen(false);
+    const key = lastOpenedKeyRef.current;
+    if (key) {
+      queueMicrotask(() => { rowRefs.current.get(key)?.focus({ preventScroll: true }); });
+    }
+  };
+
+  const openEditCurrent = () => {
+    if (!detail || !activeVersion || detail.status !== "active") return;
+    setEditTitle(detail.title);
+    setEditContent(activeVersion.candidate.content ?? "");
+    setEditReason("");
+    setEditError(null);
+    setEditNotice(null);
+    setEditOpen(true);
+  };
+
+  const submitEditCurrent = async () => {
+    if (!detail || !activeVersion || editBusy) return;
+    setEditBusy(true);
+    setEditError(null);
+    try {
+      const res = await projectKnowledgeApi.revise(detail.project_id, detail.id, {
+        expected_version: activeVersion.version,
+        title: editTitle.trim(),
+        content: editContent,
+        ...(editReason.trim() ? { reason: editReason.trim() } : {}),
+      });
+      setEditOpen(false);
+      setEditNotice(`已生成当前版本 v${res.version}（任务固定版本 v${selected?.pinned_version ?? "—"} 保持不变）`);
+      setRefresh((v) => v + 1);
+    } catch (err) {
+      setEditError(formatKnowledgeError(err));
+    } finally {
+      setEditBusy(false);
+    }
+  };
+
+  const submitTaskCreate = async () => {
+    if (!createTitle.trim() || createBusy) return;
+    setCreateBusy(true);
+    setCreateError(null);
+    setCreateNotice(null);
+    try {
+      const logicalKey = generatedLogicalKey(createTitle, createSuffix);
+      const res = await projectKnowledgeApi.create(projectId, {
+        kind: "memory",
+        logical_key: logicalKey,
+        title: createTitle.trim(),
+        content: createContent,
+      });
+      setCreateTitle("");
+      setCreateContent("");
+      setCreateSuffix(Math.random().toString(36).slice(2, 8));
+      setCreateOpen(false);
+      setCreateNotice(`已在本项目新建知识（v${res.version}）`);
+      setRefresh((v) => v + 1);
+    } catch (err) {
+      setCreateError(formatKnowledgeError(err));
+    } finally {
+      setCreateBusy(false);
+    }
+  };
+
+  const archiveSelected = async (target: KnowledgeDetail) => {
+    setActionBusy(true);
+    setActionNotice(null);
+    setActionError(null);
+    try {
+      await projectKnowledgeApi.archive(target.project_id, target.id);
+      const receiptId = `${target.id}:${Date.now()}:${++archiveSeqRef.current}`;
+      setUndoReceipts((map) => ({ ...map, [target.id]: { receiptId, itemId: target.id, title: target.title } }));
+      setDismissedReceipts((map) => {
+        if (!(target.id in map)) return map;
+        const next = { ...map };
+        delete next[target.id];
+        return next;
+      });
+      setLatestUndoItemId(target.id);
+      setEditOpen(false);
+      setActionNotice("已下架该条目，可随时恢复生效。");
+      setRefresh((v) => v + 1);
+    } catch (err) {
+      setActionError(formatKnowledgeError(err));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const restoreById = async (itemId: string) => {
+    setActionBusy(true);
+    setActionNotice(null);
+    setActionError(null);
+    try {
+      await projectKnowledgeApi.restore(projectId, itemId);
+      setUndoReceipts((map) => { const next = { ...map }; delete next[itemId]; return next; });
+      setDismissedReceipts((map) => {
+        if (!(itemId in map)) return map;
+        const next = { ...map };
+        delete next[itemId];
+        return next;
+      });
+      setLatestUndoItemId((cur) => (cur === itemId ? null : cur));
+      setActionNotice("已恢复生效。");
+      setRefresh((v) => v + 1);
+    } catch (err) {
+      const msg = formatKnowledgeError(err);
+      setActionError(msg);
+      throw new Error(msg);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const activeUndo = (() => {
+    const id = selected?.id ?? latestUndoItemId;
+    if (!id) return null;
+    const receipt = undoReceipts[id];
+    if (!receipt || dismissedReceipts[id] === receipt.receiptId) return null;
+    return receipt;
+  })();
+
+  const hasUndoReceipt = (itemId: string) => Boolean(undoReceipts[itemId]);
+
+  return (
+    <section className="min-w-0 space-y-3" aria-label="本任务关联知识">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="text-[15px] font-medium text-zinc-200">本任务关联知识</h2>
+          <p className="text-xs text-[var(--muted)]">展示本轮任务创建、修订与使用的固定历史版本；编辑当前版本不改写历史记录。</p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {selected && <button type="button" className={button} onClick={closeDetail}>收起详情</button>}
+          <button type="button" className={button} onClick={() => setRefresh((v) => v + 1)}>刷新知识</button>
+          {canWrite && (
+            <button type="button" className={button} aria-expanded={createOpen}
+              onClick={() => setCreateOpen(!createOpen)}>新建知识</button>
+          )}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          aria-label="筛选任务知识"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          placeholder="筛选本任务关联知识"
+          className={`${field} min-w-48 flex-1 py-1.5`}
+        />
+        <div className="shrink-0">
+          <SearchableSelect
+            ariaLabel="任务知识类型"
+            searchable={false}
+            value={kind}
+            onChange={setKind}
+            placeholder="全部类型"
+            options={[{ value: "memory", label: "记忆" }, { value: "skill", label: "Skill" }]}
+          />
+        </div>
+      </div>
+
+      {canWrite && createOpen && (
+        <div className="ds-surface space-y-2.5 p-4">
+          <p className="ds-field-hint">自动归属当前任务所在项目（逻辑键：{generatedLogicalKey(createTitle, createSuffix)}）</p>
+          <input aria-label="任务知识标题" value={createTitle} onChange={(e) => setCreateTitle(e.target.value)}
+            placeholder="标题" className={`${field} w-full`} />
+          <textarea aria-label="任务知识正文" value={createContent} rows={4} onChange={(e) => setCreateContent(e.target.value)}
+            placeholder="正文（≤12288 字节）" className={`${field} ds-input-mono w-full text-xs`} />
+          <button type="button" className="ds-primary-btn" disabled={createBusy || !createTitle.trim()} onClick={submitTaskCreate}>
+            {createBusy ? "提交中…" : "提交新建"}
+          </button>
+          {createError && <p role="alert" className="ds-field-error">{createError}</p>}
+        </div>
+      )}
+      {createNotice && <p role="status" className="ds-inline-success">{createNotice}</p>}
+
+      {error && <div role="alert" className="ds-inline-alert">{error}</div>}
+      {loading && <p className="text-sm text-[var(--muted)]">正在加载任务关联知识…</p>}
+      {!loading && !error && items.length === 0 && (
+        <p className="ds-surface px-4 py-4 text-xs text-[var(--muted)]">本任务当前筛选下没有关联知识记录。</p>
+      )}
+      {items.length > 0 && (
+        <div className="ds-surface overflow-hidden">
+          {items.map((item) => {
+            const key = `${item.id}:${item.pinned_version_id}`;
+            const isSelected = selected?.id === item.id && selected?.pinned_version_id === item.pinned_version_id;
+            return (
+              <button
+                key={key}
+                type="button"
+                ref={(node) => {
+                  if (node) rowRefs.current.set(key, node);
+                  else rowRefs.current.delete(key);
+                }}
+                onClick={() => openTaskItem(item)}
+                aria-current={isSelected ? "true" : undefined}
+                className={`block w-full border-b border-[var(--line)] px-4 py-3 text-left transition-colors last:border-b-0 hover:bg-[var(--surface-hover)] ${
+                  isSelected ? "bg-[var(--surface-selected)]" : ""
+                }`}
+              >
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <strong className="text-sm font-medium text-[var(--text)]">{item.pinned_title}</strong>
+                  <span className="text-[12px] text-[var(--muted)]">
+                    {item.relations.map((r) => RELATION_LABEL[r] ?? r).join(" / ")}
+                    {item.adopted ? " · 已采纳" : ""}
+                    {` · 任务固定 v${item.pinned_version}`}
+                    {item.current_version && item.current_version !== item.pinned_version ? ` · 当前 v${item.current_version}` : ""}
+                    {` · ${knowledgeKindLabel(item.kind)} · ${knowledgeStatusLabel(item.current_status)}`}
+                  </span>
+                </div>
+                {item.pinned_summary && (
+                  <p className="mt-1 text-xs text-[var(--muted)]">{item.pinned_summary}</p>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {selected && (
+        <div aria-label="任务知识详情" className="ds-surface space-y-3 p-4">
+          {detailLoading && <p className="text-xs text-[var(--muted)]">正在加载固定版本与当前状态…</p>}
+          {detailError && <p role="alert" className="ds-inline-alert">{detailError}</p>}
+          {pinnedVersion && (
+            <div className="space-y-2 rounded-lg border border-[var(--line)] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-medium text-[var(--text)]">
+                  任务固定版本（v{pinnedVersion.version}）：{pinnedVersion.item.title}
+                </h3>
+                <span className="text-[11px] text-[var(--muted)]">历史版本不可修改</span>
+              </div>
+              {pinnedVersion.candidate.kind === "memory" && (
+                <pre data-task-pinned-content="true" className="max-h-60 overflow-auto whitespace-pre-wrap break-words text-xs leading-6 text-[var(--text)]">
+                  {pinnedVersion.candidate.content}
+                </pre>
+              )}
+            </div>
+          )}
+
+          {detail && (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs text-[var(--muted)]">
+                  当前知识状态：{detail.title} · {knowledgeStatusLabel(detail.status)} · 当前 v{detail.version ?? "—"}
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  {canWrite && detail.status === "active" && activeVersion && activeVersion.candidate.kind === "memory" && !editOpen && (
+                    <button type="button" className={button} onClick={openEditCurrent}>
+                      编辑当前版本（基于 v{activeVersion.version}）
+                    </button>
+                  )}
+                  {canWrite && editOpen && (
+                    <button type="button" className={button} onClick={() => setEditOpen(false)}>取消编辑</button>
+                  )}
+                  {canWrite && detail.status !== "retired" && detail.status !== "revoked" && !hasUndoReceipt(detail.id) && (
+                    <button type="button" className={button} disabled={actionBusy}
+                      onClick={() => void archiveSelected(detail)}>下架知识</button>
+                  )}
+                  {canWrite && hasUndoReceipt(detail.id) && (
+                    <button type="button" className={button} disabled={actionBusy}
+                      onClick={() => void restoreById(detail.id).catch(() => {})}>撤销下架</button>
+                  )}
+                  {canWrite && !hasUndoReceipt(detail.id) && detail.status === "retired" && detail.retirement?.restorable !== false && (
+                    <button type="button" className={button} disabled={actionBusy}
+                      onClick={() => void restoreById(detail.id).catch(() => {})}>恢复生效</button>
+                  )}
+                </div>
+              </div>
+              {activeVersion && pinnedVersion && activeVersion.id !== pinnedVersion.id && activeVersion.candidate.kind === "memory" && (
+                <div className="rounded-lg border border-[var(--line)] p-3">
+                  <p className="mb-1 text-xs font-medium text-[var(--muted)]">当前生效版本（v{activeVersion.version}）正文</p>
+                  <pre data-task-current-content="true" className="max-h-48 overflow-auto whitespace-pre-wrap break-words text-xs leading-6 text-[var(--text)]">
+                    {activeVersion.candidate.content}
+                  </pre>
+                </div>
+              )}
+              {editNotice && <p role="status" className="ds-inline-success">{editNotice}</p>}
+              {editError && <p role="alert" className="ds-inline-alert">{editError}</p>}
+              {actionNotice && <p role="status" className="ds-inline-success">{actionNotice}</p>}
+              {actionError && <p role="alert" className="ds-inline-alert">{actionError}</p>}
+              {canWrite && editOpen && activeVersion && (
+                <div className="space-y-2 rounded-lg border border-[var(--line)] p-3">
+                  <p className="ds-field-hint">正在编辑当前版本 v{activeVersion.version}；保存后生成新版本，任务历史固定版本保持不变。</p>
+                  <input aria-label="编辑当前标题" value={editTitle} onChange={(e) => setEditTitle(e.target.value)} className={`${field} w-full`} />
+                  <textarea aria-label="编辑当前正文" value={editContent} rows={5}
+                    onChange={(e) => setEditContent(e.target.value)} className={`${field} ds-input-mono w-full text-xs`} />
+                  <input aria-label="修订原因" value={editReason} onChange={(e) => setEditReason(e.target.value)}
+                    placeholder="修订原因（可选）" className={`${field} w-full`} />
+                  <button type="button" className="ds-primary-btn" disabled={editBusy || !editTitle.trim()} onClick={submitEditCurrent}>
+                    {editBusy ? "保存中…" : `保存为新版本（v${activeVersion.version + 1}）`}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {canWrite && activeUndo && (
+        <UndoBar
+          open={Boolean(activeUndo)}
+          receiptKey={activeUndo.receiptId}
+          message={`已下架知识「${activeUndo.title}」`}
+          undoLabel="撤销下架"
+          durationMs={8000}
+          onUndo={() => restoreById(activeUndo.itemId)}
+          onDismiss={() => setDismissedReceipts((map) => ({ ...map, [activeUndo.itemId]: activeUndo.receiptId }))}
+        />
+      )}
+    </section>
+  );
+}

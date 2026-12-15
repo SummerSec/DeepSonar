@@ -15,6 +15,7 @@ const SettingsPage = lazy(() => import("./pages/SettingsPage").then((module) => 
 const ProjectDataPage = lazy(() => import("./pages/ProjectDataPage").then((module) => ({ default: module.ProjectDataPage })));
 const ProjectTransferPage = lazy(() => import("./pages/ProjectTransferPage").then((module) => ({ default: module.ProjectTransferPage })));
 const ProjectKnowledgePage = lazy(() => import("./pages/ProjectKnowledgePage").then((module) => ({ default: module.ProjectKnowledgePage })));
+const GlobalKnowledgePage = lazy(() => import("./pages/GlobalKnowledgePage").then((module) => ({ default: module.GlobalKnowledgePage })));
 const ProjectUsagePage = lazy(() => import("./pages/ProjectUsagePage").then((module) => ({ default: module.ProjectUsagePage })));
 const ProjectDeliveryPage = lazy(() => import("./pages/ProjectDeliveryPage").then((module) => ({ default: module.ProjectDeliveryPage })));
 const ProjectTrafficPage = lazy(() => import("./pages/ProjectTrafficPage").then((module) => ({ default: module.ProjectTrafficPage })));
@@ -93,6 +94,14 @@ export default function App() {
           element={
             <Deferred>
               <TrafficAuditPage />
+            </Deferred>
+          }
+        />
+        <Route
+          path="knowledge"
+          element={
+            <Deferred>
+              <GlobalKnowledgePage />
             </Deferred>
           }
         />

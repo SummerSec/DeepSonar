@@ -766,7 +766,8 @@ test("a historical version opened from page two stays selected after a refresh",
     await click(byText(/加载更多版本/u));
     await click(byText(/^v1 · /u));
     await click(byText("刷新"));
-    assert.ok(byText(/编辑正文（基于 v1）/u), "只存在于第二页的历史版本，刷新后仍应保持选中");
+    assert.ok(byText(/正在查看历史版本 v1/u), "只存在于第二页的历史版本，刷新后仍应保持选中");
+    assert.ok(!byText(/编辑正文（基于 v1）/u), "历史非生效版本不得暴露基于旧版编辑入口");
   } finally {
     Object.assign(api, originalApi);
     Object.assign(projectKnowledgeApi, originalKnowledge);

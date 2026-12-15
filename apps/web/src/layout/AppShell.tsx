@@ -64,6 +64,7 @@ const PLATFORM_NAV: { to: string; label: string; caption: string; icon: Icon; sc
 const SECONDARY_COMMANDS = [
   { label: "跨项目发现", caption: "全局证据检索", to: "/findings", icon: ShieldAlert, group: "跨项目检索" },
   { label: "跨项目运行", caption: "调度与恢复队列", to: "/jobs", icon: Activity, group: "跨项目检索" },
+  { label: "跨项目知识", caption: "全局记忆与 Skill 检索", to: "/knowledge", icon: BookOpen, group: "跨项目检索" },
   { label: "审计", caption: "跨项目网络流量证据", to: "/traffic-audit", icon: ActivitySearch, group: "跨项目检索" },
 ];
 const PROJECT_TABS: { seg: string; label: string; caption: string; icon: Icon }[] = [
