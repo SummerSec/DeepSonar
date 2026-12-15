@@ -13,7 +13,8 @@ test("#1143 host observation → terminal finally → exact destroy → HTTP evi
   process.env.DATABASE_URL = url.toString(); process.env.AGENT_MODE = "fake";
   process.env.DEEPSONAR_AUTH_REQUIRED = "true"; process.env.DEEPSONAR_MASTER_KEY = "34".repeat(32);
   const [{ default: Fastify }, { default: websocket }, { sql, migrate }, { registerRoutes }, attempts,
-    { recordRuntimeProcessEvidence }, { cleanupDispatcherSandbox }, { destroyObservedRuntime, reconcileObservedRuntimeCleanup },
+    { recordRuntimeProcessEvidence }, { cleanupDispatcherSandbox },
+    { destroyObservedRuntime, destroyObservedRuntimeBeforeFail, finishObservedRuntimeCleanupInTx, reconcileObservedRuntimeCleanup },
     { generateToken }, { releaseOrphanSandboxLeases }, { resolveAgentSnapshotForJob },
     { freezeAgentSnapshotNetworkPolicy }, { freezeJobRuntimeConfiguration }] = await Promise.all([
     import("fastify"), import("@fastify/websocket"), import("./db.js"), import("./routes.js"), import("./domains/job-attempt/index.js"),
@@ -65,7 +66,7 @@ test("#1143 host observation → terminal finally → exact destroy → HTTP evi
         await attempts.settleAttemptTerminal(sql, jobId, "failed");
         await sql`UPDATE jobs SET status='failed',finished_at=now() WHERE id=${jobId}`;
       }
-      return { jobId, attemptId, sandboxId };
+      return { jobId, attemptId, sandboxId, canvasId };
     };
     const effect = async (jobId: string) => (await sql`SELECT * FROM job_attempt_effects WHERE job_id=${jobId} AND effect_kind='agent_run'`)[0];
     const assertFenced = async (jobId: string) => {
@@ -268,6 +269,110 @@ test("#1143 host observation → terminal finally → exact destroy → HTTP evi
       assert.equal((await effect(owner.jobId)).status, "settled");
       assert.equal((await effect(owner.jobId)).intent_json.host_cleanup.state, "confirmed");
       assert.equal(await workers.lookupSandboxLease(owner.sandboxId), null);
+    });
+    await t.test("destroyObservedRuntime does not hold Canvas/Job/Lease locks across worker-plane destroy IO", async () => {
+      const owner = await fixture();
+      const workers = await import("./domains/worker-nodes/registry.js");
+      const { createWorkerPlaneOpenSandboxClient } = await import("./domains/worker-nodes/multiplex-client.js");
+      const { OpenSandboxRunner } = await import("@deepsonar/runtime-sandbox");
+      const workerId = `nonblocking-${randomUUID()}`;
+      await sql`INSERT INTO worker_nodes(id,endpoint,api_key_fingerprint,node_token_hash,node_token_prefix)
+        VALUES(${workerId},'127.0.0.1:18083','controlled-fingerprint',${randomUUID()},'controlled')`;
+      await workers.recordSandboxLease({ ...owner, workerId });
+      workers.rememberWorkerApiKey(workerId, "controlled-nonblocking-key");
+      let enterDestroy!: () => void;
+      const inDestroy = new Promise<void>(resolve => { enterDestroy = resolve; });
+      let resumeDestroy!: () => void;
+      const allowDestroyFinish = new Promise<void>(resolve => { resumeDestroy = resolve; });
+      let present = true;
+      const runner = new OpenSandboxRunner(createWorkerPlaneOpenSandboxClient({
+        listWorkers: async () => { const node = await workers.getWorkerNode(workerId); return node ? [node] : []; },
+        createClient: () => ({ create: async () => { throw new Error("must not provision"); }, connect: async () => undefined,
+          destroy: async () => {
+            await assertFenced(owner.jobId);
+            enterDestroy();
+            await allowDestroyFinish;
+            present = false;
+          },
+          list: async () => present ? [{ resourceId: owner.sandboxId, jobId: owner.jobId, attemptId: owner.attemptId, state: "running" }] : [],
+        }),
+      }));
+      const cleanupPromise = destroyObservedRuntime(sql, runner, owner, 5_000);
+      await inDestroy;
+      // While sandbox destroy IO is in flight, Canvas/Job locks must NOT be held (prevents pool self-deadlock),
+      // while the durable host_cleanup=pending fence still preserves the worker lease until Phase 2 commits.
+      const [canvasLockOk] = await sql.begin(async tx => tx`SELECT id FROM canvases WHERE id=${owner.canvasId} FOR UPDATE NOWAIT`);
+      assert.equal(canvasLockOk.id, owner.canvasId);
+      const [jobLockOk] = await sql.begin(async tx => tx`SELECT id FROM jobs WHERE id=${owner.jobId} FOR NO KEY UPDATE NOWAIT`);
+      assert.equal(jobLockOk.id, owner.jobId);
+      assert.equal(await workers.lookupSandboxLease(owner.sandboxId), workerId);
+      resumeDestroy();
+      assert.equal(await cleanupPromise, true);
+      assert.equal((await effect(owner.jobId)).status, "settled");
+      assert.equal((await effect(owner.jobId)).intent_json.host_cleanup.state, "confirmed");
+      assert.equal(await workers.lookupSandboxLease(owner.sandboxId), null);
+    });
+    await t.test("destroyObservedRuntimeBeforeFail settles agent_run atomically with failExecution", async () => {
+      const { createSqlJobLifecycleApplication } = await import("./domains/job-lifecycle/application.js");
+      const { lockCanvasForConvergence } = await import("./core.js");
+      const { lockContinuationBudget } = await import("./domains/job-control/continuation-budget.js");
+      for (const ok of [true, false]) {
+        const owner = await fixture(false, false);
+        const pre = await destroyObservedRuntimeBeforeFail(sql, {
+          destroy: async () => {
+            await assertFenced(owner.jobId);
+            const [canvasLockOk] = await sql.begin(async tx => tx`SELECT id FROM canvases WHERE id=${owner.canvasId} FOR UPDATE NOWAIT`);
+            assert.equal(canvasLockOk.id, owner.canvasId);
+            if (!ok) throw new Error("controlled pre-fail destroy error");
+          },
+        }, owner, 5_000);
+        assert.ok(pre);
+        assert.equal(pre.outcome, ok ? "confirmed" : "destroy_failed");
+        const settled = await sql.begin(async txRaw => {
+          const tx = txRaw as unknown as typeof sql;
+          await lockCanvasForConvergence(tx, owner.canvasId);
+          await lockContinuationBudget(tx, owner.jobId, false);
+          const row = await createSqlJobLifecycleApplication(tx).failExecution(owner.jobId, owner.attemptId, "runtime failure", { reason: "runtime_error" });
+          assert.ok(row);
+          return finishObservedRuntimeCleanupInTx(tx, pre);
+        });
+        assert.equal(settled, ok);
+        assert.equal((await effect(owner.jobId)).status, ok ? "settled" : "unknown");
+        assert.equal((await effect(owner.jobId)).intent_json.host_cleanup.state, ok ? "confirmed" : "pending");
+        if (!ok) {
+          await reconcileObservedRuntimeCleanup(sql, { destroy: async () => {} }, 4);
+          assert.equal((await effect(owner.jobId)).status, "settled");
+        }
+      }
+    });
+    await t.test("FOR NO KEY UPDATE on jobs/job_attempts does not block concurrent traffic_evidence_records FK inserts", async () => {
+      const owner = await fixture(false, false);
+      const holder = postgres(url.toString(), { max: 1 });
+      let holdReady!: () => void;
+      const ready = new Promise<void>(resolve => { holdReady = resolve; });
+      let releaseHold!: () => void;
+      const done = new Promise<void>(resolve => { releaseHold = resolve; });
+      const lockPromise = holder.begin(async tx => {
+        await tx`SELECT id FROM jobs WHERE id=${owner.jobId} FOR NO KEY UPDATE`;
+        await tx`SELECT id FROM job_attempts WHERE id=${owner.attemptId} AND job_id=${owner.jobId} FOR NO KEY UPDATE`;
+        holdReady();
+        await done;
+      });
+      try {
+        await ready;
+        await sql`
+          INSERT INTO traffic_evidence_records (
+            project_id, canvas_id, job_id, attempt_id, seq,
+            traffic_class, protocol, capture_status, expires_at
+          ) VALUES (
+            ${projectId}, ${owner.canvasId}, ${owner.jobId}, ${owner.attemptId}, 1,
+            'model_gateway', 'https', 'complete', now() + interval '1 day'
+          )`;
+      } finally {
+        releaseHold();
+        await lockPromise;
+        await holder.end({ timeout: 2 });
+      }
     });
   } finally {
     await app.close(); await sql.end({ timeout: 5 });

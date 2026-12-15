@@ -111,7 +111,7 @@ async function updateState(
   patch: Partial<AttemptState> & { phase?: AttemptPhase },
   statePatch: Record<string, unknown> = {},
 ): Promise<AttemptRow | null> {
-  const [row] = await db`SELECT * FROM job_attempts WHERE id = ${attemptId} FOR UPDATE`;
+  const [row] = await db`SELECT * FROM job_attempts WHERE id = ${attemptId} FOR NO KEY UPDATE`;
   if (!row) return null;
   const current = stateFromRow(row as AttemptRow);
   if (patch.session_id !== undefined && current.session_id !== null && patch.session_id !== current.session_id) {
@@ -138,7 +138,7 @@ async function updateState(
 
 export async function beginEffect(db: AttemptDatabase, attemptId: string, descriptor: EffectDescriptor): Promise<AttemptRow | null> {
   const normalized = validateEffectDescriptor(descriptor);
-  const [attempt] = await db`SELECT * FROM job_attempts WHERE id = ${attemptId} FOR UPDATE`;
+  const [attempt] = await db`SELECT * FROM job_attempts WHERE id = ${attemptId} FOR NO KEY UPDATE`;
   if (!attempt || attempt.status !== "active") return null;
   const state = stateFromRow(attempt as AttemptRow);
   if (state.cancel_requested) throw new Error("Attempt 已持久化取消，禁止启动新的外部效果");
@@ -280,7 +280,7 @@ export async function updateAttemptContext(
   context: ContextState,
 ): Promise<AttemptRow | null> {
   validateContextState(context);
-  const [row] = await db`SELECT * FROM job_attempts WHERE id = ${attemptId} FOR UPDATE`;
+  const [row] = await db`SELECT * FROM job_attempts WHERE id = ${attemptId} FOR NO KEY UPDATE`;
   if (!row) return null;
   const current = stateFromRow(row as AttemptRow);
   const next = { ...current, runtime_context: context } satisfies AttemptState;

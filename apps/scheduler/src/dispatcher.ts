@@ -4,6 +4,7 @@ import { runPendingWorkerHealthChecks, startWorkerHealthCheckLoop } from "./doma
 import { lockContinuationBudget } from "./domains/job-control/continuation-budget.js";
 import { sanitizeTerminalMessage } from "./db-conflict-retry.js";
 import { cleanupDispatcherSandbox } from "./dispatcher-human-wait.js";
+import { destroyObservedRuntimeBeforeFail, finishObservedRuntimeCleanupInTx } from "./runtime-process-cleanup.js";
 import { humanExecutionStartedAt } from "./domains/job-control/human-continuation-clock.js";
 import { preflightHumanContinuation, assertContinuationExecutionOwner, hasHumanOrRepairBoundary, lockCurrentProvisioningAttempt, lockProvisioningAttemptOwner } from "./domains/job-control/human-continuation-dispatch.js";
 import { assertPtyRecoveryExecutionAuthorized, UnauthorizedPtyRecoveryError } from "./domains/job-lifecycle/auto-recovery.js";
@@ -977,6 +978,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
   let platformCapability: PreparedPlatformCapability | null = null;
   /** 设备租约（#495）：申请到之后必须在 finally 释放，Reaper 兜底过期。 */
   let deviceLease: DeviceLeaseHandle | null = null;
+  let sandboxCleanupHandled = false;
   try {
     const [job] = await sql`SELECT * FROM jobs WHERE id = ${jobId}`;
     if (!job) return;
@@ -1510,6 +1512,14 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         },
       });
     }
+    // Destroy an observed sandbox before marking the Job terminal so `agent_run` settles in the
+    // same transaction as `failExecution` and Plan advancement never trips a false unknown effect.
+    const preCleanup = !nativeStatus && handle && attemptId
+      ? await destroyObservedRuntimeBeforeFail(sql, runner, { jobId, attemptId, sandboxId: handle.sandboxId }).catch((err) => {
+          console.error(`[dispatcher] 失败前观测沙箱清理失败 ${handle!.sandboxId}:`, err);
+          return null;
+        })
+      : null;
     // Canvas-first：先锁画布再 fail Job / 写节点 / 推进 Hub，避免和 ingest 交叉成 40P01。
     const failedRow = await sql.begin(async (txRaw) => {
       // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
@@ -1524,14 +1534,16 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         SELECT id, type, canvas_id, project_id, priority FROM jobs WHERE id = ${jobId}`;
       const canvasId = (locator?.canvas_id as string | null) ?? null;
       await lockCanvasForConvergence(tx, canvasId);
+      if (preCleanup) await lockContinuationBudget(tx, jobId, false);
       const [owner] = await tx`
         SELECT j.canvas_id, j.project_id, (SELECT id FROM job_attempts WHERE job_id = j.id ORDER BY attempt_no DESC LIMIT 1) AS latest_attempt_id
-        FROM jobs j WHERE j.id = ${jobId} FOR UPDATE OF j`;
+        FROM jobs j WHERE j.id = ${jobId} FOR NO KEY UPDATE OF j`;
       if (!owner || owner.canvas_id !== canvasId || owner.project_id !== locator?.project_id
         || owner.latest_attempt_id !== attemptId) return null;
       const txLifecycle = createSqlJobLifecycleApplication(tx);
       const row = await txLifecycle.failExecution(jobId, attemptId, msg, { reason: failureReason });
       if (!row) return null;
+      if (preCleanup) await finishObservedRuntimeCleanupInTx(tx, preCleanup);
       await tx`
         UPDATE canvas_nodes SET status = 'failed', updated_at = now()
         WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]}) AND status IN ('running','pending')`;
@@ -1552,6 +1564,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       }
       return row;
     });
+    if (preCleanup && failedRow) sandboxCleanupHandled = true;
     if (failedRow) inc("deepsonar_jobs_failed_total", { reason: failureReason });
     const failed = failedRow ? [failedRow] : [];
     if (failed[0]?.type === "verify_finding") {
@@ -1567,7 +1580,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     }
   } finally {
     stopLease?.();
-    if (handle) {
+    if (handle && !sandboxCleanupHandled) {
       const h = handle;
       await cleanupDispatcherSandbox(sql, runner, { jobId, attemptId, sandboxId: h.sandboxId }).catch((e) => {
         inc("deepsonar_sandbox_cleanup_failed_total");
