@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
@@ -9,6 +9,9 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 const dockerEnabled = process.env.CI === 'true' || process.env.DEEPSONAR_EGRESS_DOCKER_TEST === '1';
@@ -311,7 +314,7 @@ if (!testDatabaseUrl || !dockerEnabled) {
       VALUES (${canvasId}, ${projectId}, 'P15 Mitmdump Task', ${sql.json({ network_policy: { allow_egress: true } })})`;
     await sql`
       INSERT INTO project_traffic_audit_policies (project_id, enabled, allow_tls_decryption, authorized_scope_json)
-      VALUES (${projectId}, true, true, ${sql.json({ targets: ['p15-target.local', hostGwIp] })})`;
+      VALUES (${projectId}, true, true, ${sql.json({ targets: ['p15-target.test', hostGwIp] })})`;
     await sql`
       INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, started_at, timeout_sec, lease_expires_at)
       VALUES (
@@ -415,7 +418,7 @@ if (!testDatabaseUrl || !dockerEnabled) {
       '--cap-add', 'NET_ADMIN',
       '--memory=512m',
       '--memory-swap=512m',
-      '--add-host', `p15-target.local:${hostGwIp}`,
+      '--add-host', `p15-target.test:${hostGwIp}`,
       '--add-host', `deepsonar-gateway-proxy:${hostGwIp}`,
       '-v', `${sidecarDir}:/run/deepsonar-traffic-audit:ro`,
       '-e', 'OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=true',
@@ -428,6 +431,27 @@ if (!testDatabaseUrl || !dockerEnabled) {
       '-c', startScript,
     ], { stdio: 'pipe', timeout: 30_000 });
     containerStarted = true;
+
+    const execDockerAsync = async (args, { timeout = 30_000, label = args.slice(0, 4).join(' ') } = {}) => {
+      try {
+        const { stdout } = await execFileAsync('docker', args, {
+          encoding: 'utf8',
+          timeout,
+          maxBuffer: 4 * 1024 * 1024,
+        });
+        return stdout;
+      } catch (err) {
+        let logs = '';
+        try {
+          logs = execFileSync('docker', ['logs', '--tail', '80', containerName], { encoding: 'utf8' });
+        } catch {}
+        const stderr = typeof err?.stderr === 'string' ? err.stderr : '';
+        const stdout = typeof err?.stdout === 'string' ? err.stdout : '';
+        throw new Error(
+          `docker ${label} failed: ${err?.message ?? err}\nstdout=${stdout}\nstderr=${stderr}\n=== container logs ===\n${logs}`,
+        );
+      }
+    };
 
     // Wait for mitmdump transparent listener on :18081 to come up.
     let mitmReady = false;
@@ -464,10 +488,11 @@ if (!testDatabaseUrl || !dockerEnabled) {
     };
 
     // 1) Transparent HTTP request (NO HTTP_PROXY env var; uid 65534 transparently redirected by iptables -> mitmdump).
-    const httpOut = execFileSync('docker', [
+    // IMPORTANT: use async execFile so targetServer/app in this Node process keep serving requests!
+    const httpOut = await execDockerAsync([
       'exec', '--user', '65534:65534', containerName, 'python3', '-c',
-      `import urllib.request; print(urllib.request.urlopen("http://p15-target.local:${targetPort}/p15-mitm-http", timeout=10).read().decode())`,
-    ], { encoding: 'utf8', timeout: 20_000 });
+      `import urllib.request; print(urllib.request.urlopen("http://p15-target.test:${targetPort}/p15-mitm-http", timeout=15).read().decode())`,
+    ], { timeout: 25_000, label: 'transparent-http' });
     assert.ok(httpOut.includes('real-mitmdump-transparent'));
 
     const taskHttp = await waitForRecords(
@@ -491,7 +516,7 @@ if (!testDatabaseUrl || !dockerEnabled) {
     const sseProc = spawn('docker', [
       'exec', '--user', '65534:65534', containerName, 'python3', '-c',
       `import urllib.request
-with urllib.request.urlopen("http://p15-target.local:${targetPort}/p15-mitm-sse", timeout=20) as r:
+with urllib.request.urlopen("http://p15-target.test:${targetPort}/p15-mitm-sse", timeout=20) as r:
     data = r.read()
 print(len(data))`,
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -525,11 +550,11 @@ print(len(data))`,
     // 3) Live WebSocket (text + binary frames) through real mitmdump with mid-connection segment persistence.
     const wsClientPy = `
 import base64, os, socket, struct, time
-s = socket.create_connection(("p15-target.local", ${targetPort}), timeout=10)
+s = socket.create_connection(("p15-target.test", ${targetPort}), timeout=10)
 key = base64.b64encode(os.urandom(16)).decode()
 req = (
     "GET /p15-mitm-ws HTTP/1.1\\r\\n"
-    "Host: p15-target.local:${targetPort}\\r\\n"
+    "Host: p15-target.test:${targetPort}\\r\\n"
     "Upgrade: websocket\\r\\n"
     "Connection: Upgrade\\r\\n"
     f"Sec-WebSocket-Key: {key}\\r\\n"
@@ -557,9 +582,9 @@ s.recv(1024)
 s.close()
 print("ws-ok")
 `;
-    const wsOut = execFileSync('docker', [
+    const wsOut = await execDockerAsync([
       'exec', '--user', '65534:65534', containerName, 'python3', '-c', wsClientPy,
-    ], { encoding: 'utf8', timeout: 20_000 });
+    ], { timeout: 25_000, label: 'transparent-ws' });
     assert.ok(wsOut.includes('ws-ok'));
 
     const finalWs = await waitForRecords(
@@ -586,9 +611,9 @@ req = urllib.request.Request(
 with urllib.request.urlopen(req, timeout=15) as r:
     print(r.read().decode())
 `;
-    const gwOut = execFileSync('docker', [
+    const gwOut = await execDockerAsync([
       'exec', '--user', '65534:65534', containerName, 'python3', '-c', gwClientPy,
-    ], { encoding: 'utf8', timeout: 20_000 });
+    ], { timeout: 25_000, label: 'transparent-gateway' });
     assert.ok(gwOut.includes('mitm-gateway-ok'));
     assert.equal(upstreamLlmCalls.length, 1);
     assert.equal(upstreamLlmCalls[0].authorization, `Bearer ${providerSecret}`);
@@ -605,7 +630,7 @@ with urllib.request.urlopen(req, timeout=15) as r:
 import hashlib, urllib.request
 h = hashlib.sha256()
 total = 0
-with urllib.request.urlopen("http://p15-target.local:${targetPort}/p15-mitm-large-24m", timeout=60) as r:
+with urllib.request.urlopen("http://p15-target.test:${targetPort}/p15-mitm-large-24m", timeout=60) as r:
     while True:
         chunk = r.read(65536)
         if not chunk:
@@ -614,9 +639,9 @@ with urllib.request.urlopen("http://p15-target.local:${targetPort}/p15-mitm-larg
         total += len(chunk)
 print(f"{total} {h.hexdigest()}")
 `;
-    const largeOut = execFileSync('docker', [
+    const largeOut = (await execDockerAsync([
       'exec', '--user', '65534:65534', containerName, 'python3', '-c', largeClientPy,
-    ], { encoding: 'utf8', timeout: 90_000 }).trim();
+    ], { timeout: 90_000, label: 'transparent-large-24m' })).trim();
     const [recvBytesStr, recvSha] = largeOut.split(' ');
     assert.equal(Number(recvBytesStr), expectedLargeBytes, 'client must receive all 24 MiB intact through transparent mitmdump');
     assert.equal(recvSha, expectedLargeSha256, '24 MiB stream SHA-256 must match exactly');
