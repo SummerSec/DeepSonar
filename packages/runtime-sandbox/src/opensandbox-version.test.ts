@@ -25,6 +25,10 @@ test("OpenSandbox upgrades only accept pinned SDK and digest refs", () => {
   );
   const pin = readOpenSandboxPin({ sdk: "1.3.0" });
   assert.equal(pin.schema, "deepsonar.opensandbox/v1");
+  assert.equal(
+    pin.serverImage,
+    "docker.io/opensandbox/server@sha256:2e529fbadc4ac4758303a08020bb4661b98f2d594b758fa895d30d7b2aaa2985",
+  );
   assert.equal(pin.serverImage, OPENSANDBOX_SERVER_IMAGE);
   assert.equal(pin.execdImage, OPENSANDBOX_EXECD_IMAGE);
   assert.equal(pin.egressImage, OPENSANDBOX_EGRESS_IMAGE);
