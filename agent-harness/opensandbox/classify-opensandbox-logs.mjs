@@ -1,18 +1,17 @@
 #!/usr/bin/env node
 /**
- * Classify and sanitize OpenSandbox startup / egress failure logs (#1645).
+ * Classify OpenSandbox startup / egress failure logs (#1645).
  *
- * Explicitly separates:
- *   - port_bind_conflict: host port binding / publish conflicts (and 1.3.1 retries)
- *   - image_pull_failed: OCI image pull / manifest / auth / rate-limit failures
- *   - service_startup_failed: preflight, config, health, readiness, or non-port start errors
- *
- * Never prints raw HTTP traffic payloads or credentials.
+ * Strictly emits allowlisted categories, fixed error codes, and finite integer
+ * counts only. Never prints matched raw log lines, free-text excerpts, HTTP
+ * traffic payloads, or credentials in either text or JSON output.
  */
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+
+export const LOG_CLASSIFICATION_SCHEMA = "deepsonar.opensandbox-log-classification/v1";
 
 export const LOG_CATEGORIES = Object.freeze({
   PORT_BIND_CONFLICT: "port_bind_conflict",
@@ -20,6 +19,45 @@ export const LOG_CATEGORIES = Object.freeze({
   SERVICE_STARTUP_FAILED: "service_startup_failed",
   NONE: "none",
 });
+
+export const LOG_ERROR_CODES = Object.freeze({
+  PORT_BIND_CONFLICT_RETRIED: "PORT_BIND_CONFLICT_RETRIED",
+  PORT_BIND_ADDRESS_IN_USE: "PORT_BIND_ADDRESS_IN_USE",
+  PORT_BIND_ALREADY_ALLOCATED: "PORT_BIND_ALREADY_ALLOCATED",
+  PORT_BIND_PERMISSION_DENIED: "PORT_BIND_PERMISSION_DENIED",
+  PORT_BIND_ALLOCATION_FAILED: "PORT_BIND_ALLOCATION_FAILED",
+  PORT_BIND_UNAVAILABLE: "PORT_BIND_UNAVAILABLE",
+
+  IMAGE_PULL_EGRESS_PREPULL_FAILED: "IMAGE_PULL_EGRESS_PREPULL_FAILED",
+  IMAGE_PULL_RATE_LIMITED: "IMAGE_PULL_RATE_LIMITED",
+  IMAGE_PULL_MANIFEST_NOT_FOUND: "IMAGE_PULL_MANIFEST_NOT_FOUND",
+  IMAGE_PULL_AUTH_DENIED: "IMAGE_PULL_AUTH_DENIED",
+  IMAGE_PULL_DAEMON_FAILED: "IMAGE_PULL_DAEMON_FAILED",
+
+  SERVICE_RESOURCE_LIMITS_UNSUPPORTED: "SERVICE_RESOURCE_LIMITS_UNSUPPORTED",
+  SERVICE_RESOURCE_LIMITS_UNKNOWN: "SERVICE_RESOURCE_LIMITS_UNKNOWN",
+  SERVICE_MANAGEMENT_KEY_MISSING: "SERVICE_MANAGEMENT_KEY_MISSING",
+  SERVICE_MANAGEMENT_UNAVAILABLE: "SERVICE_MANAGEMENT_UNAVAILABLE",
+  SERVICE_HEALTHCHECK_TIMEOUT: "SERVICE_HEALTHCHECK_TIMEOUT",
+  SERVICE_EGRESS_NOT_READY: "SERVICE_EGRESS_NOT_READY",
+  SERVICE_CONFIG_INVALID: "SERVICE_CONFIG_INVALID",
+  SERVICE_SQLITE_ERROR: "SERVICE_SQLITE_ERROR",
+  SERVICE_CONTAINER_START_FAILED: "SERVICE_CONTAINER_START_FAILED",
+});
+
+const ALLOWED_CONTAINER_STATUSES = new Set([
+  "created",
+  "running",
+  "paused",
+  "restarting",
+  "removing",
+  "exited",
+  "dead",
+  "unavailable",
+  "unknown",
+]);
+const SAFE_CONTAINER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/u;
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;]*[A-Za-z]/gu;
 
 const RAW_TRAFFIC_OR_KEY_RE = [
   /\b(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+\S+\s+HTTP\/1\.[01]\b/iu,
@@ -29,84 +67,157 @@ const RAW_TRAFFIC_OR_KEY_RE = [
   /-----BEGIN [A-Z0-9 ]*(?:PRIVATE|EC|RSA|OPENSSH)?\s*KEY-----/iu,
 ];
 
-const SECRET_ASSIGN_RE =
-  /\b(open[-_]sandbox[-_]api[-_]key|opensandbox[-_](?:server[-_]api[-_]key|egress[-_](?:auth[-_])?token)|x[-_]execd[-_]access[-_]token|x[-_]api[-_]key|api[-_]?key|access[-_]?token|auth[-_]?token|token|password|secret|authorization|proxy[-_]authorization|cookie|set[-_]cookie)(\s*[=:]\s*)(?:(?:Bearer|Basic)\s+[^\s"',;}\]]+|"[^"]*"|'[^']*'|[^\s"',;}\]]+)/giu;
-const BEARER_OR_BASIC_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._\-+=\/]+/giu;
-const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/gu;
-const URL_USERINFO_RE = /(https?:\/\/)([^:@\s/]+):([^@\s/]+)@/giu;
-const HOME_PATH_RE = /\/(?:home|Users)\/[^\s"',;}\]]+/gu;
+const JSON_SAFE_TEXT_KEYS = ["message", "msg", "error", "err", "detail", "reason", "code", "event", "action"];
+const JSON_TRAFFIC_INDICATOR_KEYS = ["request_body", "response_body", "raw_http", "http_flow", "mitmproxy_flow"];
 
 const PORT_RETRY_RE =
   /egress sidecar start failed on attempt\s+\d+\/\d+\s+due to host port conflict.*retrying with fresh ports/iu;
-const PORT_CONFLICT_RE =
-  /failed to bind host port|address already in use|port is already allocated|ports are not available|due to host port conflict|failed to allocate host ports|bind:[^\n]*(?:forbidden|permission denied)/iu;
-const IMAGE_PULL_RE =
-  /pinned egress sidecar image could not be pulled|failed to pull image|DOCKER::IMAGE_PULL_FAILED|\bIMAGE_PULL_FAILED\b|action=pull image\b[^\n]*\|\s*error=|\/images\/create[^\n]*error|manifest unknown|pull access denied|repository does not exist|toomanyrequests|pull rate limit|unauthorized:[^\n]*authentication required|imagepullerror|not found:[^\n]*manifest|error response from daemon:[^\n]*(?:pull|manifest|tls handshake timeout|dial tcp|i\/o timeout)/iu;
-const SERVICE_STARTUP_RE =
-  /SANDBOX_RESOURCE_LIMITS_(?:UNSUPPORTED|UNKNOWN)|OPENSANDBOX_MANAGEMENT_(?:UNAVAILABLE|KEY_MISSING)|pinned opensandbox server did not become healthy|opensandbox did not become healthy|egress sidecar did not become ready|action=(?:create|start|cleanup|inject egress signing key) egress sidecar[^\n]*\|\s*error=|action=(?:create|start) (?:sandbox|container)[^\n]*\|\s*error=|DOCKER::SANDBOX_START_FAILED|OCI runtime create failed|ValidationError|failed to load config|sqlite3\.OperationalError|permission denied while starting container|container exited with status|service [^\n]* is unhealthy/iu;
 
-const MAX_LINE_LEN = 768;
-const ANSI_ESCAPE_RE = /\u001b\[[0-9;]*[A-Za-z]/gu;
+const PORT_CONFLICT_RULES = [
+  { code: LOG_ERROR_CODES.PORT_BIND_ADDRESS_IN_USE, pattern: /address already in use/iu },
+  { code: LOG_ERROR_CODES.PORT_BIND_ALREADY_ALLOCATED, pattern: /port is already allocated/iu },
+  { code: LOG_ERROR_CODES.PORT_BIND_PERMISSION_DENIED, pattern: /bind:[^\n]*(?:forbidden|permission denied)/iu },
+  { code: LOG_ERROR_CODES.PORT_BIND_ALLOCATION_FAILED, pattern: /failed to allocate host ports/iu },
+  { code: LOG_ERROR_CODES.PORT_BIND_UNAVAILABLE, pattern: /failed to bind host port|ports are not available|due to host port conflict/iu },
+];
+
+const IMAGE_PULL_RULES = [
+  { code: LOG_ERROR_CODES.IMAGE_PULL_EGRESS_PREPULL_FAILED, pattern: /pinned egress sidecar image could not be pulled/iu },
+  { code: LOG_ERROR_CODES.IMAGE_PULL_RATE_LIMITED, pattern: /toomanyrequests|pull rate limit/iu },
+  { code: LOG_ERROR_CODES.IMAGE_PULL_MANIFEST_NOT_FOUND, pattern: /manifest unknown|repository does not exist|not found:[^\n]*manifest/iu },
+  { code: LOG_ERROR_CODES.IMAGE_PULL_AUTH_DENIED, pattern: /pull access denied|unauthorized:[^\n]*authentication required/iu },
+  {
+    code: LOG_ERROR_CODES.IMAGE_PULL_DAEMON_FAILED,
+    pattern:
+      /failed to pull image|DOCKER::IMAGE_PULL_FAILED|\bIMAGE_PULL_FAILED\b|action=pull image\b[^\n]*\|\s*error=|\/images\/create[^\n]*error|imagepullerror|error response from daemon:[^\n]*(?:pull|manifest|tls handshake timeout|dial tcp|i\/o timeout)/iu,
+  },
+];
+
+const SERVICE_STARTUP_RULES = [
+  { code: LOG_ERROR_CODES.SERVICE_RESOURCE_LIMITS_UNSUPPORTED, pattern: /SANDBOX_RESOURCE_LIMITS_UNSUPPORTED/u },
+  { code: LOG_ERROR_CODES.SERVICE_RESOURCE_LIMITS_UNKNOWN, pattern: /SANDBOX_RESOURCE_LIMITS_UNKNOWN/u },
+  { code: LOG_ERROR_CODES.SERVICE_MANAGEMENT_KEY_MISSING, pattern: /OPENSANDBOX_MANAGEMENT_KEY_MISSING/u },
+  { code: LOG_ERROR_CODES.SERVICE_MANAGEMENT_UNAVAILABLE, pattern: /OPENSANDBOX_MANAGEMENT_UNAVAILABLE/u },
+  {
+    code: LOG_ERROR_CODES.SERVICE_HEALTHCHECK_TIMEOUT,
+    pattern: /pinned opensandbox server did not become healthy|opensandbox did not become healthy|service [^\n]* is unhealthy/iu,
+  },
+  { code: LOG_ERROR_CODES.SERVICE_EGRESS_NOT_READY, pattern: /egress sidecar did not become ready/iu },
+  { code: LOG_ERROR_CODES.SERVICE_CONFIG_INVALID, pattern: /ValidationError|failed to load config/iu },
+  { code: LOG_ERROR_CODES.SERVICE_SQLITE_ERROR, pattern: /sqlite3\.OperationalError/iu },
+  {
+    code: LOG_ERROR_CODES.SERVICE_CONTAINER_START_FAILED,
+    pattern:
+      /action=(?:create|start|cleanup|inject egress signing key) egress sidecar[^\n]*\|\s*error=|action=(?:create|start) (?:sandbox|container)[^\n]*\|\s*error=|DOCKER::SANDBOX_START_FAILED|OCI runtime create failed|permission denied while starting container|container exited with status/iu,
+  },
+];
 
 export function isRawTrafficOrKeyLine(line) {
   const text = String(line ?? "");
   return RAW_TRAFFIC_OR_KEY_RE.some((pattern) => pattern.test(text));
 }
 
-function redactFullLogLine(line) {
-  const raw = String(line ?? "").replace(/\r/gu, "").replace(ANSI_ESCAPE_RE, "");
-  if (!raw.trim() || isRawTrafficOrKeyLine(raw)) return null;
-  const cleaned = raw
-    .replace(URL_USERINFO_RE, "$1<redacted>@")
-    .replace(SECRET_ASSIGN_RE, (_match, key, sep) => `${key}${sep}<redacted>`)
-    .replace(BEARER_OR_BASIC_RE, "$1 <redacted>")
-    .replace(JWT_RE, "<redacted-jwt>")
-    .replace(HOME_PATH_RE, "<redacted-home-path>")
-    .replace(/\s+/gu, " ")
-    .trim();
-  return cleaned || null;
+function extractStructuredLogText(trimmed) {
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return { isJson: false, text: trimmed, ignoredTraffic: false };
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { isJson: false, text: trimmed, ignoredTraffic: false };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { isJson: false, text: trimmed, ignoredTraffic: false };
+  }
+  const fragments = [];
+  for (const key of JSON_SAFE_TEXT_KEYS) {
+    const value = parsed[key];
+    if (typeof value === "string" && value.trim()) {
+      fragments.push(value);
+    } else if (value && typeof value === "object" && !Array.isArray(value)) {
+      for (const nestedKey of ["code", "message", "msg", "reason", "detail"]) {
+        if (typeof value[nestedKey] === "string" && value[nestedKey].trim()) {
+          fragments.push(value[nestedKey]);
+        }
+      }
+    }
+  }
+  if (fragments.length === 0) {
+    const looksLikeTraffic = JSON_TRAFFIC_INDICATOR_KEYS.some((key) => key in parsed) || isRawTrafficOrKeyLine(trimmed);
+    return { isJson: true, text: "", ignoredTraffic: looksLikeTraffic };
+  }
+  const joined = fragments.join(" | ");
+  if (isRawTrafficOrKeyLine(joined)) {
+    return { isJson: true, text: "", ignoredTraffic: true };
+  }
+  return { isJson: true, text: joined, ignoredTraffic: false };
 }
 
-export function sanitizeLogLine(line) {
-  const cleaned = redactFullLogLine(line);
-  if (cleaned === null) return null;
-  return cleaned.length > MAX_LINE_LEN ? `${cleaned.slice(0, MAX_LINE_LEN - 3)}...` : cleaned;
+function matchRule(rules, text) {
+  for (const rule of rules) {
+    if (rule.pattern.test(text)) return rule.code;
+  }
+  return null;
 }
 
 export function classifyLogLine(line) {
-  const full = redactFullLogLine(line);
-  if (full === null) {
-    return { dropped: Boolean(String(line ?? "").trim()), match: null };
+  const cleaned = String(line ?? "").replace(/\r/gu, "").replace(ANSI_ESCAPE_RE, "").trim();
+  if (!cleaned) return { ignoredTraffic: false, match: null };
+
+  const extracted = extractStructuredLogText(cleaned);
+  if (extracted.ignoredTraffic) return { ignoredTraffic: true, match: null };
+  if (!extracted.isJson && isRawTrafficOrKeyLine(cleaned)) {
+    return { ignoredTraffic: true, match: null };
   }
-  const display = full.length > MAX_LINE_LEN ? `${full.slice(0, MAX_LINE_LEN - 3)}...` : full;
-  if (PORT_RETRY_RE.test(full)) {
-    return { dropped: false, match: { category: LOG_CATEGORIES.PORT_BIND_CONFLICT, retried: true, line: display } };
+  const target = extracted.text;
+  if (!target) return { ignoredTraffic: false, match: null };
+
+  if (PORT_RETRY_RE.test(target)) {
+    return {
+      ignoredTraffic: false,
+      match: {
+        category: LOG_CATEGORIES.PORT_BIND_CONFLICT,
+        retried: true,
+        code: LOG_ERROR_CODES.PORT_BIND_CONFLICT_RETRIED,
+      },
+    };
   }
-  if (PORT_CONFLICT_RE.test(full)) {
-    return { dropped: false, match: { category: LOG_CATEGORIES.PORT_BIND_CONFLICT, retried: false, line: display } };
+  const portCode = matchRule(PORT_CONFLICT_RULES, target);
+  if (portCode) {
+    return {
+      ignoredTraffic: false,
+      match: { category: LOG_CATEGORIES.PORT_BIND_CONFLICT, retried: false, code: portCode },
+    };
   }
-  if (IMAGE_PULL_RE.test(full)) {
-    return { dropped: false, match: { category: LOG_CATEGORIES.IMAGE_PULL_FAILED, retried: false, line: display } };
+  const pullCode = matchRule(IMAGE_PULL_RULES, target);
+  if (pullCode) {
+    return {
+      ignoredTraffic: false,
+      match: { category: LOG_CATEGORIES.IMAGE_PULL_FAILED, retried: false, code: pullCode },
+    };
   }
-  if (SERVICE_STARTUP_RE.test(full)) {
-    return { dropped: false, match: { category: LOG_CATEGORIES.SERVICE_STARTUP_FAILED, retried: false, line: display } };
+  const startupCode = matchRule(SERVICE_STARTUP_RULES, target);
+  if (startupCode) {
+    return {
+      ignoredTraffic: false,
+      match: { category: LOG_CATEGORIES.SERVICE_STARTUP_FAILED, retried: false, code: startupCode },
+    };
   }
-  return { dropped: false, match: null };
+  return { ignoredTraffic: false, match: null };
 }
 
-export function classifyOpenSandboxLogs(text, options = {}) {
-  const maxSamples = Math.max(1, Number(options.maxSamples ?? 30));
+export function classifyOpenSandboxLogs(text) {
   const counts = {
     port_bind_conflict: 0,
     port_bind_conflict_retried: 0,
     image_pull_failed: 0,
     service_startup_failed: 0,
-    dropped_sensitive_lines: 0,
+    ignored_raw_traffic_lines: 0,
   };
-  const matched = [];
+  const codeCounts = new Map();
+
   for (const rawLine of String(text ?? "").split(/\r?\n/u)) {
-    const { dropped, match } = classifyLogLine(rawLine);
-    if (dropped) counts.dropped_sensitive_lines += 1;
+    const { ignoredTraffic, match } = classifyLogLine(rawLine);
+    if (ignoredTraffic) counts.ignored_raw_traffic_lines += 1;
     if (!match) continue;
     if (match.category === LOG_CATEGORIES.PORT_BIND_CONFLICT) {
       if (match.retried) counts.port_bind_conflict_retried += 1;
@@ -116,7 +227,7 @@ export function classifyOpenSandboxLogs(text, options = {}) {
     } else if (match.category === LOG_CATEGORIES.SERVICE_STARTUP_FAILED) {
       counts.service_startup_failed += 1;
     }
-    matched.push(match);
+    codeCounts.set(match.code, (codeCounts.get(match.code) ?? 0) + 1);
   }
 
   const unrecoveredPortConflicts = Math.max(0, counts.port_bind_conflict - counts.port_bind_conflict_retried);
@@ -133,29 +244,50 @@ export function classifyOpenSandboxLogs(text, options = {}) {
   else if (counts.service_startup_failed > 0) primary = LOG_CATEGORIES.SERVICE_STARTUP_FAILED;
   else if (counts.port_bind_conflict_retried > 0) primary = LOG_CATEGORIES.PORT_BIND_CONFLICT;
 
+  const errorCodes = [...codeCounts.keys()].sort();
+  const errorCodeCounts = Object.fromEntries(errorCodes.map((code) => [code, codeCounts.get(code)]));
+
   return {
-    schema: "deepsonar.opensandbox-log-classification/v1",
+    schema: LOG_CLASSIFICATION_SCHEMA,
     primary_category: primary,
     categories,
+    error_codes: errorCodes,
+    error_code_counts: errorCodeCounts,
     recovered_port_conflicts: counts.port_bind_conflict_retried > 0 && unrecoveredPortConflicts === 0,
     unrecovered_port_conflicts: unrecoveredPortConflicts,
     counts,
-    samples: matched.slice(-maxSamples),
   };
 }
 
+function normalizeContainerStatusEntries(entries) {
+  if (!Array.isArray(entries)) return [];
+  return entries.map((entry) => {
+    const rawName = String(entry?.container ?? "");
+    const container = SAFE_CONTAINER_NAME_RE.test(rawName) ? rawName : "invalid_container";
+    const rawStatus = String(entry?.status ?? "").trim().toLowerCase();
+    const [base, suffix] = rawStatus.split(":");
+    const normalizedBase = ALLOWED_CONTAINER_STATUSES.has(base) ? base : "unknown";
+    const status = suffix === "log_timeout" ? `${normalizedBase}:log_timeout` : normalizedBase;
+    return { container, status };
+  });
+}
+
 export function formatClassificationReport(result, meta = {}) {
+  const codeSummary = result.error_codes.length
+    ? result.error_codes.map((code) => `${code}:${result.error_code_counts[code] ?? 0}`).join(",")
+    : "none";
   const lines = [
+    `opensandbox_log_schema=${result.schema}`,
     `opensandbox_log_primary_category=${result.primary_category}`,
     `opensandbox_log_categories=${result.categories.join(",") || "none"}`,
-    `opensandbox_log_counts=port_bind_conflict:${result.counts.port_bind_conflict},port_bind_conflict_retried:${result.counts.port_bind_conflict_retried},image_pull_failed:${result.counts.image_pull_failed},service_startup_failed:${result.counts.service_startup_failed},dropped_sensitive_lines:${result.counts.dropped_sensitive_lines}`,
+    `opensandbox_log_error_codes=${codeSummary}`,
+    `opensandbox_log_recovered_port_conflicts=${result.recovered_port_conflicts}`,
+    `opensandbox_log_unrecovered_port_conflicts=${result.unrecovered_port_conflicts}`,
+    `opensandbox_log_counts=port_bind_conflict:${result.counts.port_bind_conflict},port_bind_conflict_retried:${result.counts.port_bind_conflict_retried},image_pull_failed:${result.counts.image_pull_failed},service_startup_failed:${result.counts.service_startup_failed},ignored_raw_traffic_lines:${result.counts.ignored_raw_traffic_lines}`,
   ];
-  if (meta.containerStatus) {
-    lines.push(`opensandbox_container_status=${meta.containerStatus}`);
-  }
-  for (const sample of result.samples) {
-    const tag = sample.retried ? `${sample.category}:retried` : sample.category;
-    lines.push(`[${tag}] ${sample.line}`);
+  const statuses = normalizeContainerStatusEntries(meta.containerStatuses);
+  if (statuses.length > 0) {
+    lines.push(`opensandbox_container_status=${statuses.map((item) => `${item.container}:${item.status}`).join(",")}`);
   }
   return `${lines.join("\n")}\n`;
 }
@@ -168,6 +300,8 @@ function readDockerLogs(container, tail, timeoutMs) {
   if (inspect.error || inspect.status !== 0) {
     return { status: "unavailable", text: "" };
   }
+  const rawState = String(inspect.stdout ?? "").trim().toLowerCase();
+  const baseState = ALLOWED_CONTAINER_STATUSES.has(rawState) ? rawState : "unknown";
   const logs = spawnSync("docker", ["logs", "--tail", String(tail), container], {
     encoding: "utf8",
     timeout: timeoutMs,
@@ -175,9 +309,9 @@ function readDockerLogs(container, tail, timeoutMs) {
   });
   const text = `${logs.stdout || ""}\n${logs.stderr || ""}`;
   if (logs.error && logs.error.code === "ETIMEDOUT") {
-    return { status: `${inspect.stdout.trim() || "unknown"}:log_timeout`, text };
+    return { status: `${baseState}:log_timeout`, text };
   }
-  return { status: inspect.stdout.trim() || "unknown", text };
+  return { status: baseState, text };
 }
 
 function parseArgs(argv) {
@@ -206,10 +340,10 @@ function parseArgs(argv) {
 function main(argv) {
   const options = parseArgs(argv);
   const chunks = [...options.notes];
-  const statuses = [];
+  const rawStatuses = [];
   for (const container of options.containers) {
     const res = readDockerLogs(container, options.tail, options.timeoutMs);
-    statuses.push(`${container}:${res.status}`);
+    rawStatuses.push({ container, status: res.status });
     if (res.text) chunks.push(res.text);
   }
   if (options.file) chunks.push(readFileSync(options.file, "utf8"));
@@ -217,10 +351,11 @@ function main(argv) {
     chunks.push(readFileSync(0, "utf8"));
   }
   const result = classifyOpenSandboxLogs(chunks.join("\n"));
+  const containerStatuses = normalizeContainerStatusEntries(rawStatuses);
   if (options.json) {
-    process.stdout.write(`${JSON.stringify({ ...result, container_status: statuses.join(",") || null }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ ...result, container_statuses: containerStatuses }, null, 2)}\n`);
   } else {
-    process.stdout.write(formatClassificationReport(result, { containerStatus: statuses.join(",") || undefined }));
+    process.stdout.write(formatClassificationReport(result, { containerStatuses }));
   }
 }
 
