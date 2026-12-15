@@ -2,6 +2,24 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildOpenApiDocument } from "./openapi.js";
 
+test("消息附件契约要求双重读取权限，预览只含固定字段，下载返回文件", () => {
+  const paths = buildOpenApiDocument().paths as Record<string, Record<string, any>>;
+  const path = "/canvases/{id}/messages/{messageId}/attachments/{versionId}";
+  for (const suffix of ["/preview", "/content"]) {
+    const operation = paths[path + suffix].get;
+    assert.equal(operation["x-deepsonar-scope"], "tasks:read");
+    assert.match(operation.description, /assets:read/);
+    assert.deepEqual(operation.parameters.map((p: { name: string }) => p.name), ["id", "messageId", "versionId"]);
+    assert.match(operation.responses["409"].description, /SHA-256/);
+    assert.match(operation.responses["503"].description, /暂时不可用/);
+  }
+  const preview = paths[path + "/preview"].get.responses["200"].content["application/json"].schema;
+  assert.ok(preview.required.includes("version_id") && preview.required.includes("content_sha256"));
+  assert.equal(preview.properties.metadata_etag, undefined);
+  assert.equal(preview.additionalProperties, false);
+  assert.equal(paths[path + "/content"].get.responses["200"].content["*/*"].schema.format, "binary");
+});
+
 test("Job detail documents a nullable durable human request outside event paging", () => {
   const document = buildOpenApiDocument();
   const paths = document.paths as Record<string, Record<string, any>>;
