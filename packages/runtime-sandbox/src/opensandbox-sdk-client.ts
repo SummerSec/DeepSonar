@@ -14,7 +14,7 @@ import {
 import { WebSocket as UndiciWebSocket } from "undici";
 import { DEFAULT_OPENSANDBOX_READY_TIMEOUT_SECONDS, type OpenSandboxClient, type OpenSandboxConnection, type OpenSandboxCreateInput, type OpenSandboxSession } from "./opensandbox.js";
 import { OPENSANDBOX_ATTEMPT_META, OPENSANDBOX_JOB_META, OPENSANDBOX_SDK_VERSION, assertOpenSandboxSdkVersion } from "./opensandbox-version.js";
-import { openOpenSandboxPty } from "./opensandbox-pty.js";
+import { openOpenSandboxPtyWithConnectRetry } from "./opensandbox-pty.js";
 import { shellQuote } from "./runtime-host.js";
 
 export function installedOpenSandboxSdkVersion(): string {
@@ -238,7 +238,7 @@ function wrapSandbox(sandbox: Sandbox, connection: OpenSandboxConnection): OpenS
       const live = current.sandbox;
       const endpoint = await live.getEndpoint(DEFAULT_EXECD_PORT);
       const headers = ptyHeaders(connection, endpoint.headers);
-      return openOpenSandboxPty({
+      return openOpenSandboxPtyWithConnectRetry({
         httpUrl: `${live.connectionConfig.protocol}://${endpoint.endpoint}`,
         headers,
       }, {

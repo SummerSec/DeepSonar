@@ -50,6 +50,13 @@ export interface OpenSandboxPtyDeps {
   nowMs?: () => number;
 }
 
+export interface OpenSandboxPtyRetryDeps extends OpenSandboxPtyDeps {
+  /** 仅针对 connect 握手失败且旧 PTY DELETE 已确认时的最大尝试次数（含首次）。 */
+  connectMaxAttempts?: number;
+  connectRetryDelaysMs?: readonly number[];
+  sleepImpl?: (ms: number) => Promise<void>;
+}
+
 export function toWebSocketUrl(httpUrl: string): string {
   if (httpUrl.startsWith("https://")) return `wss://${httpUrl.slice("https://".length)}`;
   if (httpUrl.startsWith("http://")) return `ws://${httpUrl.slice("http://".length)}`;
@@ -108,7 +115,44 @@ export function connectionLifetimeMs(
 }
 
 export const PTY_CONNECT_TIMEOUT_MS = 15_000;
+export const PTY_CONNECT_MAX_ATTEMPTS = 3;
+export const PTY_CONNECT_RETRY_DELAYS_MS = [250, 750] as const;
 const PTY_CLEANUP_TIMEOUT_MS = 1_000;
+
+/**
+ * 仅允许在 WebSocket 从未建连（connection_lifetime_ms === null、未发过任何 stdin）
+ * 且旧 PTY 会话已收到 DELETE 2xx 确认清理后重试 connect 握手瞬态失败。
+ */
+export function isRetryablePtyConnectFailure(error: unknown): error is RuntimeProcessFailure {
+  if (!(error instanceof RuntimeProcessFailure)) return false;
+  const d = error.diagnostic;
+  return d.source === "opensandbox_pty"
+    && d.phase === "connect"
+    && d.connection_lifetime_ms === null
+    && !d.host_kill_requested
+    && !d.close_requested
+    && (d.termination === "transport_error" || d.termination === "transport_closed" || d.termination === "connect_timeout")
+    && error.cleanup?.outcome === "confirmed";
+}
+
+export async function openOpenSandboxPtyWithConnectRetry(
+  endpoint: OpenSandboxPtyEndpoint,
+  input: OpenSandboxPtyOpenInput,
+  deps: OpenSandboxPtyRetryDeps = {},
+): Promise<OpenSandboxExecHandle> {
+  const maxAttempts = Math.max(1, Math.trunc(deps.connectMaxAttempts ?? PTY_CONNECT_MAX_ATTEMPTS));
+  const delays = deps.connectRetryDelaysMs ?? PTY_CONNECT_RETRY_DELAYS_MS;
+  const sleep = deps.sleepImpl ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await openOpenSandboxPty(endpoint, input, deps);
+    } catch (error) {
+      if (attempt >= maxAttempts || !isRetryablePtyConnectFailure(error)) throw error;
+      const delayMs = delays[Math.min(attempt - 1, delays.length - 1)] ?? 250;
+      if (delayMs > 0) await sleep(delayMs);
+    }
+  }
+}
 
 export async function openOpenSandboxPty(
   endpoint: OpenSandboxPtyEndpoint,
