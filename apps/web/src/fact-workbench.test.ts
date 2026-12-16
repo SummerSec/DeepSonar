@@ -306,6 +306,7 @@ test("人工介入只读取 human 节点结构化关联且有界展示", () => {
   assert.match(composer, /mountedRef\.current = true;[\s\S]*?mountedRef\.current = false;/);
   assert.match(composer, /isReplyableHumanMessageTarget\(selectedNode, jobs\)/);
   assert.match(composer, /nodeEligible \? "job" : null/);
-  assert.match(composer, /targetKind === "hub" \? \{ kind: "hub" as const \} : null/);
+  assert.match(composer, /waitingHumanHubJob\(jobs\)/);
+  assert.match(composer, /targetKind === "hub" \? hubTarget : null/);
   assert.doesNotMatch(composer, /nodeEligible \? "job" : "hub"/);
 });

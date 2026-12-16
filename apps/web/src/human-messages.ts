@@ -68,7 +68,33 @@ export function isActiveHumanMessageTarget(node: CanvasNode | null | undefined):
   );
 }
 
-export type HumanMessageJobRef = { id: string; status?: string | null };
+export type HumanMessageJobRef = {
+  id: string;
+  type?: string | null;
+  status?: string | null;
+  created_at?: string | null;
+};
+
+/** 对齐后端 target.kind="hub" 的活跃 Hub 解析顺序，返回处于 waiting_human 的最新活跃 Hub。 */
+export function waitingHumanHubJob(
+  jobs?: readonly HumanMessageJobRef[] | null,
+): HumanMessageJobRef | null {
+  if (!jobs || jobs.length === 0) return null;
+  let latestActiveHub: HumanMessageJobRef | null = null;
+  for (const job of jobs) {
+    if (job.type !== "hub_reason" || !job.status || !HUMAN_MESSAGE_ACTIVE_STATUSES.has(job.status)) continue;
+    if (!latestActiveHub) {
+      latestActiveHub = job;
+      continue;
+    }
+    const nextCreated = job.created_at ?? "";
+    const prevCreated = latestActiveHub.created_at ?? "";
+    if (nextCreated && (!prevCreated || nextCreated.localeCompare(prevCreated) > 0)) {
+      latestActiveHub = job;
+    }
+  }
+  return latestActiveHub?.status === "waiting_human" ? latestActiveHub : null;
+}
 
 /** 节点本身可投，或账本 Job 仍为 waiting_human（画布节点被刷成 failed 时仍可回复）。 */
 export function isReplyableHumanMessageTarget(

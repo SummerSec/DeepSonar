@@ -360,3 +360,107 @@ test("HumanMessageComposer sends valid UUID v4 message_id over plain HTTP when c
     }
   }
 });
+
+test("HumanMessageComposer binds durable request reference when targeting Hub in waiting_human (#1670)", async () => {
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://127.0.0.1" });
+  const globals: Record<string, unknown> = {
+    window: dom.window, document: dom.window.document, navigator: dom.window.navigator,
+    HTMLElement: dom.window.HTMLElement, Element: dom.window.Element, Node: dom.window.Node,
+    HTMLTextAreaElement: dom.window.HTMLTextAreaElement, IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { value, configurable: true });
+  const { createRoot } = await import("react-dom/client");
+  const { HumanMessageComposer } = await import("./HumanMessageComposer.js");
+  const container = dom.window.document.getElementById("root")!;
+  const root = createRoot(container);
+  let resolveHubJob!: (value: Awaited<ReturnType<typeof api.job>>) => void;
+  let hubJobPromise = new Promise<Awaited<ReturnType<typeof api.job>>>((resolve) => { resolveHubJob = resolve; });
+  const readJob = mock.method(api, "job", (jobId: string) => {
+    assert.equal(jobId, "hub-wait-1");
+    return hubJobPromise;
+  });
+  const createMessage = mock.method(api, "createCanvasMessage", async (_canvasId: string, msg: CreateCanvasHumanMessage) => ({
+    id: msg.message_id, canvas_id: "canvas-hub", human_node_id: "human-hub",
+    target_kind: "job" as const, target_node_id: null, target_job_id: "hub-wait-1",
+    body: msg.body, status: "planned" as const, attachments: [],
+    planned_at: "2026-12-16T12:50:00.000Z", delivered_at: null,
+    acknowledged_at: null, ack_summary: null, error: null,
+  }));
+  const runningWorker = { id: "node-w", job_id: "worker-1", node_type: "job", status: "running", title: "探索 Worker", body_json: {} } as CanvasNode;
+  const jobs = [
+    { id: "hub-old", type: "hub_reason", status: "succeeded", created_at: "2026-12-16T12:00:00.000Z" },
+    { id: "hub-wait-1", type: "hub_reason", status: "waiting_human", created_at: "2026-12-16T12:20:00.000Z" },
+    { id: "worker-1", type: "explore", status: "running", created_at: "2026-12-16T12:10:00.000Z" },
+  ];
+  const sendButton = () => [...container.querySelectorAll("button")].find((btn) => btn.textContent?.trim() === "发送消息")!;
+  const type = (value: string) => {
+    const textarea = container.querySelector("textarea")!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, value);
+      textarea.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    });
+  };
+  try {
+    act(() => root.render(createElement(HumanMessageComposer, {
+      canvasId: "canvas-hub", projectId: "project-hub", selectedNode: runningWorker, jobs,
+      onClose: () => {}, onSent: () => {},
+    })));
+    type("管理员已核实效果，可以继续");
+    const hubRadio = container.querySelectorAll<HTMLInputElement>('input[type="radio"]')[0]!;
+    act(() => hubRadio.click());
+    assert.equal(readJob.mock.callCount(), 1, "selecting Hub in waiting_human must fetch the Hub request");
+    assert.equal(sendButton().disabled, true, "Hub reply must wait for authoritative request_id/revision instead of sending bare hub");
+    assert.equal(createMessage.mock.callCount(), 0);
+
+    await act(async () => {
+      resolveHubJob({
+        job: { id: "hub-wait-1", canvas_id: "canvas-hub", status: "waiting_human" },
+        human_request: { event_id: "hub-req-1", current: true, payload: { reason: "Hub 等待管理员核对 4 条效果" } },
+        human_continuation: { id: "hub-req-1", revision: 2, status: "open" },
+      } as Awaited<ReturnType<typeof api.job>>);
+      await hubJobPromise;
+    });
+    assert.match(container.textContent ?? "", /Hub 等待管理员核对 4 条效果/);
+    assert.equal(sendButton().disabled, false);
+
+    // If Hub leaves waiting_human before submit, keep draft and block silent downgrade to bare { kind: "hub" }.
+    act(() => root.render(createElement(HumanMessageComposer, {
+      canvasId: "canvas-hub", projectId: "project-hub", selectedNode: runningWorker,
+      jobs: jobs.map((j) => (j.id === "hub-wait-1" ? { ...j, status: "running" } : j)),
+      onClose: () => {}, onSent: () => {},
+    })));
+    assert.equal(sendButton().disabled, true);
+    assert.match(container.textContent ?? "", /不再等待/);
+    assert.equal(createMessage.mock.callCount(), 0);
+
+    // Restore waiting_human Hub with same revision and verify target carries request_id + expected_revision.
+    hubJobPromise = Promise.resolve({
+      job: { id: "hub-wait-1", canvas_id: "canvas-hub", status: "waiting_human" },
+      human_request: { event_id: "hub-req-1", current: true, payload: { reason: "Hub 等待管理员核对 4 条效果" } },
+      human_continuation: { id: "hub-req-1", revision: 2, status: "open" },
+    } as Awaited<ReturnType<typeof api.job>>);
+    await act(async () => {
+      root.render(createElement(HumanMessageComposer, {
+        canvasId: "canvas-hub", projectId: "project-hub", selectedNode: runningWorker, jobs,
+        onClose: () => {}, onSent: () => {},
+      }));
+      await hubJobPromise;
+    });
+    assert.equal(sendButton().disabled, false);
+    await act(async () => { sendButton().click(); });
+    assert.equal(createMessage.mock.callCount(), 1);
+    assert.deepEqual(createMessage.mock.calls[0]!.arguments[1].target, {
+      kind: "request", request_id: "hub-req-1", expected_revision: 2,
+    });
+  } finally {
+    act(() => root.unmount());
+    createMessage.mock.restore();
+    readJob.mock.restore();
+    dom.window.close();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete (globalThis as Record<string, unknown>)[key];
+    }
+  }
+});
