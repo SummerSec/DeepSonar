@@ -1,4 +1,5 @@
 import { DISPATCH_CLAIM_ADVISORY_KEY, maybeTriggerHub, rulesForProject } from "../../core.js";
+import { isStdinClosedBeforeWriteError } from "@deepsonar/runtime-sandbox";
 import { lockContinuationBudget } from "../job-control/continuation-budget.js";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
@@ -108,6 +109,7 @@ async function loadAttachments(messageId: string): Promise<HumanMessageAttachmen
 export async function deliverHumanMessage(messageId: string, control?: HumanMessageRuntimeControl): Promise<HumanMessageStatus> {
   const effectId = `human_message:${messageId}`;
   let sendingAttemptId: string | undefined;
+  let sent = false;
   try {
     const [message] = await sql`
       SELECT m.*, j.type AS target_job_type, a.id AS active_attempt_id,a.attempt_no,r.target_attempt_no,r.resumed_at
@@ -188,6 +190,7 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
       } catch { /* Read-only enrichment must never block human message delivery. */ }
     }
     await activeControl.sendMessage(deliveryText(message, attachments, blockingEffects, blockingTruncated));
+    sent = true;
     return await sql.begin(async (tx) => {
       const [receipt] = await tx`UPDATE human_messages SET delivery_status='injected', delivered_at=now(),
         attempt_id=${attemptId}::uuid, updated_at=now() WHERE id=${messageId} AND delivery_status='planned'
@@ -202,7 +205,8 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
     });
   } catch (error) {
     const safeError = boundedError(error);
-    const status: HumanMessageStatus = sendingAttemptId ? "unknown" : "failed";
+    const preWriteClosed = Boolean(sendingAttemptId && !sent && isStdinClosedBeforeWriteError(error));
+    const status: HumanMessageStatus = sendingAttemptId && !preWriteClosed ? "unknown" : "failed";
     try {
       await sql.begin(async (tx) => {
         const [current] = await tx`SELECT human_node_id FROM human_messages WHERE id=${messageId} AND delivery_status='planned' FOR UPDATE`;
@@ -210,7 +214,15 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
           await tx`UPDATE human_messages SET delivery_status=${status}, error=${safeError}, updated_at=now() WHERE id=${messageId} AND delivery_status='planned'`;
           await tx`UPDATE canvas_nodes SET status=${status}, updated_at=now() WHERE id=${String(current.human_node_id)}`;
         }
-        if (sendingAttemptId) await markEffectUnknown(tx as unknown as typeof sql, sendingAttemptId, effectId, safeError);
+        if (preWriteClosed && sendingAttemptId) {
+          await settleEffect(tx as unknown as typeof sql, sendingAttemptId, effectId, {
+            status: "settled",
+            error: safeError,
+            outcome: { delivery_status: "not_sent", external_effect: false, reason: "stdin_closed_before_write" },
+          });
+        } else if (sendingAttemptId) {
+          await markEffectUnknown(tx as unknown as typeof sql, sendingAttemptId, effectId, safeError);
+        }
       });
     } catch (settlementError) {
       console.error(`[human-message] delivery settlement failed message=${messageId}:`, boundedError(settlementError));

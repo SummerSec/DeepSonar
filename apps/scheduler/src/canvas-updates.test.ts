@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { StdinClosedBeforeWriteError } from "@deepsonar/runtime-sandbox";
 import { deliverCanvasMessage, formatCanvasBroadcastMessage } from "./canvas-updates.js";
 
 test("Canvas 投递只在 send 成功后提交 injected", async () => {
@@ -31,10 +32,43 @@ test("Canvas 发送失败时不写 injected 并进入 unknown", async () => {
   const status = await deliverCanvasMessage({
     send: async () => { order.push("send"); throw new Error("发送结果未知"); },
     settleInjected: async () => { order.push("injected"); },
+    settleNotSent: async () => { order.push("not_sent"); },
     settleUnknown: async () => { order.push("unknown"); },
   });
   assert.equal(status, "unknown");
   assert.deepEqual(order, ["send", "unknown"]);
+});
+
+test("#1671 Canvas 写前 stdin 已关闭时结算为 failed(not_sent)，发后或落库失败仍守住 unknown", async () => {
+  const order: string[] = [];
+  const status = await deliverCanvasMessage({
+    send: async () => { order.push("send"); throw new StdinClosedBeforeWriteError(); },
+    settleInjected: async () => { order.push("injected"); },
+    settleNotSent: async (reason) => { order.push(`not_sent:${reason}`); },
+    settleUnknown: async () => { order.push("unknown"); },
+  });
+  assert.equal(status, "failed");
+  assert.deepEqual(order, ["send", "not_sent:stdin_closed_before_write"]);
+
+  const fallbackOrder: string[] = [];
+  const fallbackStatus = await deliverCanvasMessage({
+    send: async () => { fallbackOrder.push("send"); throw new StdinClosedBeforeWriteError(); },
+    settleInjected: async () => { fallbackOrder.push("injected"); },
+    settleNotSent: async () => { fallbackOrder.push("not_sent"); throw new Error("db failed"); },
+    settleUnknown: async () => { fallbackOrder.push("unknown"); },
+  });
+  assert.equal(fallbackStatus, "unknown");
+  assert.deepEqual(fallbackOrder, ["send", "not_sent", "unknown"]);
+
+  const postSendOrder: string[] = [];
+  const postSendStatus = await deliverCanvasMessage({
+    send: async () => { postSendOrder.push("send"); },
+    settleInjected: async () => { postSendOrder.push("injected"); throw new StdinClosedBeforeWriteError(); },
+    settleNotSent: async () => { postSendOrder.push("not_sent"); },
+    settleUnknown: async () => { postSendOrder.push("unknown"); },
+  });
+  assert.equal(postSendStatus, "unknown");
+  assert.deepEqual(postSendOrder, ["send", "injected", "unknown"]);
 });
 
 test("跨角色画布广播显式标注 source_role 并区分线索交接与同角色去重", () => {

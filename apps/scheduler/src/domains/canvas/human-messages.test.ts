@@ -45,6 +45,8 @@ test("human replies reference a versioned request and ignore cannot enqueue exec
   assert.match(source, /HUMAN_REQUEST_REFERENCE_REQUIRED/);
   assert.match(source, /HUMAN_REPLY_REQUIRED/);
   assert.match(source, /pumpHumanContinuations/);
+  assert.match(source, /isStdinClosedBeforeWriteError/);
+  assert.match(source, /delivery_status:\s*"not_sent",\s*external_effect:\s*false,\s*reason:\s*"stdin_closed_before_write"/);
   assert.doesNotMatch(source, /async function resumeWaitingHumanJob/);
 });
 

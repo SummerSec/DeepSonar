@@ -132,6 +132,30 @@ test("Canvas 同目标并发建账只重试已回滚的意图，不重发未知�
     }
     assert.doesNotMatch(failedSettlement, /private settlement marker/);
     unsubscribeNew();
+
+    // #1671: pre-write StdinClosedBeforeWriteError settles canvas_delivery as settled(external_effect=false) + failed.
+    const { StdinClosedBeforeWriteError } = await import("@deepsonar/runtime-sandbox");
+    const preWriteNode = randomUUID();
+    await sql`INSERT INTO canvas_nodes(id, canvas_id, job_id, node_type, title, verification_status)
+      VALUES (${preWriteNode}, ${canvas}, ${source}, 'fact', 'pre-write closed stdin', 'unverified')`;
+    const unsubscribeClosed = await subscribeCanvasUpdates(canvas, a, replacement, async () => {
+      throw new StdinClosedBeforeWriteError();
+    });
+    await forward(preWriteNode);
+    await forward(preWriteNode);
+    const [closedRow] = await sql`
+      SELECT b.delivery_status, b.delivered_at, e.status, e.settlement_json
+      FROM canvas_broadcasts b JOIN job_attempt_effects e USING (attempt_id, effect_id)
+      WHERE b.source_node_id = ${preWriteNode}`;
+    assert.equal(closedRow.delivery_status, "failed");
+    assert.equal(closedRow.delivered_at, null);
+    assert.equal(closedRow.status, "settled");
+    assert.deepEqual(closedRow.settlement_json, {
+      delivery_status: "not_sent",
+      external_effect: false,
+      reason: "stdin_closed_before_write",
+    });
+    unsubscribeClosed();
   } finally {
     await sql.end({ timeout: 2 });
     await admin.unsafe(`DROP DATABASE "${name}" WITH (FORCE)`);

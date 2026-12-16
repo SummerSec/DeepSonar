@@ -1,20 +1,48 @@
 import { createHash } from "node:crypto";
+import { isStdinClosedBeforeWriteError } from "@deepsonar/runtime-sandbox";
 import { sql } from "./db.js";
 import { databaseConflictSummary, withOperationConflictRetry } from "./db-conflict-retry.js";
 import { beginEffect, markEffectUnknown, settleEffect } from "./domains/job-attempt/index.js";
 
 type Sender = (message: string) => Promise<void>;
 
+class CanvasDeliveryNotStartedError extends Error {
+  readonly reason: string;
+  constructor(reason: string, message: string) {
+    super(message);
+    this.name = "CanvasDeliveryNotStartedError";
+    this.reason = reason;
+  }
+}
+
+function deliveryNotStartedReason(error: unknown): string | null {
+  if (error instanceof CanvasDeliveryNotStartedError) return error.reason;
+  if (isStdinClosedBeforeWriteError(error)) return "stdin_closed_before_write";
+  return null;
+}
+
 export async function deliverCanvasMessage(input: {
   send: () => Promise<void>;
   settleInjected: () => Promise<void>;
+  settleNotSent?: (reason: string, error: unknown) => Promise<void>;
   settleUnknown: (error: unknown) => Promise<void>;
-}): Promise<"injected" | "unknown"> {
+}): Promise<"injected" | "failed" | "unknown"> {
+  let sent = false;
   try {
     await input.send();
+    sent = true;
     await input.settleInjected();
     return "injected";
   } catch (error) {
+    const notSentReason = !sent ? deliveryNotStartedReason(error) : null;
+    if (notSentReason && input.settleNotSent) {
+      try {
+        await input.settleNotSent(notSentReason, error);
+        return "failed";
+      } catch {
+        // 写前未发送结算未能落库时回退至 unknown，绝不把未收口效果当作已清理。
+      }
+    }
     await input.settleUnknown(error);
     return "unknown";
   }
@@ -181,7 +209,9 @@ export async function forwardCanvasEvent(raw: string): Promise<void> {
     });
     await deliverCanvasMessage({
       send: async () => {
-        if (targets.get(jobId) !== subscription) throw new Error("目标订阅已变更，停止投递");
+        if (targets.get(jobId) !== subscription) {
+          throw new CanvasDeliveryNotStartedError("subscription_closed_before_write", "目标订阅已变更，停止投递");
+        }
         await send(message);
       },
       settleInjected: () => sql.begin(async (tx) => {
@@ -194,6 +224,21 @@ export async function forwardCanvasEvent(raw: string): Promise<void> {
           outcome: { delivery_status: "injected" },
         });
       }).then(() => undefined),
+      settleNotSent: async (reason) => {
+        const safeError = "目标运行输入已关闭，广播未发送";
+        await sql.begin(async (tx) => {
+          await tx`
+            UPDATE canvas_broadcasts
+               SET delivery_status = 'failed', error = ${safeError}, updated_at = now()
+             WHERE id = ${plannedId} AND delivery_status = 'planned'`;
+          await settleEffect(tx as unknown as typeof sql, attemptId, effectId, {
+            status: "settled",
+            error: safeError,
+            outcome: { delivery_status: "not_sent", external_effect: false, reason },
+          });
+        });
+        console.warn("[canvas-update] " + safeError, { ...delivery, stage: "delivery_not_sent", reason });
+      },
       settleUnknown: async () => {
         const safeError = "画布消息投递或结算结果未知，禁止重放";
         await sql.begin(async (tx) => {
