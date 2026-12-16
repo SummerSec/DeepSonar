@@ -23,14 +23,22 @@ const DEFAULT_POLL_INTERVAL_MS = 1000;
 const TARGET_OPENSANDBOX_PINS_PROGRAM =
   "import('/app/packages/runtime-sandbox/dist/opensandbox-version.js').then(m=>{if(typeof m.OPENSANDBOX_SERVER_IMAGE!=='string'||typeof m.OPENSANDBOX_EGRESS_IMAGE!=='string')process.exit(1);process.stdout.write(JSON.stringify({serverImage:m.OPENSANDBOX_SERVER_IMAGE,egressImage:m.OPENSANDBOX_EGRESS_IMAGE}));}).catch(()=>process.exit(1));";
 
-export const EGRESS_CONFIG_CHECK_PY = `import tomllib
+export const EGRESS_CONFIG_CHECK_PY = `import base64, hashlib, json, tomllib
+MAX_BYTES = 1048576
 with open("/etc/opensandbox/config.toml", "rb") as fh:
-    data = tomllib.load(fh)
+    raw = fh.read(MAX_BYTES + 1)
+if len(raw) > MAX_BYTES:
+    raise SystemExit(1)
+data = tomllib.loads(raw.decode("utf-8"))
 egress = data.get("egress") if isinstance(data, dict) else None
 image = egress.get("image") if isinstance(egress, dict) else None
 if not isinstance(image, str) or not image.strip():
     raise SystemExit(1)
-print(image.strip())`;
+print(json.dumps({
+    "image": image.strip(),
+    "sha256": hashlib.sha256(raw).hexdigest(),
+    "bytes_base64": base64.b64encode(raw).decode("ascii"),
+}))`;
 
 // Same authenticated loopback List contract as deploy/opensandbox/management-health.py.
 // Prints only a sanitized active count or a fixed error code; never emits secrets or bodies.
@@ -356,12 +364,24 @@ export function validateOpenSandboxConfigMount(mount, platform = process.platfor
   };
 }
 
-function readHostOpenSandboxConfigSync(configPath) {
+function readHostOpenSandboxConfigBytesSync(configPath) {
   const info = lstatSync(configPath);
   if (info.isSymbolicLink() || !info.isFile() || info.size > OPENSANDBOX_CONFIG_MAX_BYTES) {
     throw new Error('OpenSandbox config.toml host file is invalid or a symlink');
   }
-  return readFileSync(configPath, 'utf8');
+  return readFileSync(configPath);
+}
+
+export function isEgressOnlyConfigRewrite(sourceBytes, candidateBytes, targetEgressImage) {
+  if (!Buffer.isBuffer(sourceBytes) || !Buffer.isBuffer(candidateBytes) || !isOfficialOpenSandboxEgressImage(targetEgressImage)) {
+    return false;
+  }
+  try {
+    const rewritten = rewriteOpenSandboxEgressImageInToml(sourceBytes.toString('utf8'), targetEgressImage);
+    return Buffer.from(rewritten, 'utf8').equals(candidateBytes);
+  } catch {
+    return false;
+  }
 }
 
 async function atomicWriteRegularFile(targetPath, bytes) {
@@ -509,6 +529,7 @@ export function planLocalOpenSandbox({
       serverChanged: false,
       sourceEgressImage: null,
       targetEgressImage: null,
+      sourceConfigSha256: null,
       egressChanged: false,
       changed: false,
       hasPreflight: false,
@@ -548,6 +569,7 @@ export function planLocalOpenSandbox({
   }
   let sourceImage = null;
   let sourceEgressImage = null;
+  let sourceConfigSha256 = null;
   let storageMount = null;
   let configMount = null;
   if (!container) {
@@ -599,8 +621,8 @@ export function planLocalOpenSandbox({
     } else {
       try {
         configMount = validateOpenSandboxConfigMount(container.configMounts[0]);
-        const rawConfig = readHostOpenSandboxConfigSync(configMount.source);
-        const hostEgressImage = parseOpenSandboxEgressImageFromToml(rawConfig);
+        const hostBytes = readHostOpenSandboxConfigBytesSync(configMount.source);
+        const hostEgressImage = parseOpenSandboxEgressImageFromToml(hostBytes.toString('utf8'));
         if (!isOfficialOpenSandboxEgressImage(hostEgressImage)) {
           blocking_errors.push({
             code: 'OPENSANDBOX_EGRESS_IMAGE_UNSUPPORTED',
@@ -608,9 +630,9 @@ export function planLocalOpenSandbox({
           });
         }
         if (container.running && !container.restarting) {
-          let liveEgressImage;
+          let liveConfig;
           try {
-            liveEgressImage = readLiveOpenSandboxEgressImage({dc});
+            liveConfig = readLiveOpenSandboxConfig({dc});
           } catch (liveErr) {
             if (liveErr instanceof Error && liveErr.message.includes('unsupported')) {
               blocking_errors.push({
@@ -620,21 +642,30 @@ export function planLocalOpenSandbox({
             } else {
               blocking_errors.push({
                 code: 'OPENSANDBOX_CONFIG_UNAVAILABLE',
-                message: 'Unable to read live /etc/opensandbox/config.toml [egress].image from running opensandbox container.',
+                message: 'Unable to read live /etc/opensandbox/config.toml from running opensandbox container.',
               });
             }
           }
-          if (liveEgressImage) {
-            sourceEgressImage = liveEgressImage;
-            if (isOfficialOpenSandboxEgressImage(hostEgressImage) && liveEgressImage !== hostEgressImage && hostEgressImage !== targetEgressImage) {
-              blocking_errors.push({
-                code: 'OPENSANDBOX_EGRESS_CONFIG_MISMATCH',
-                message: 'Host config.toml [egress].image disagrees with both running opensandbox container and target release.',
-              });
+          if (liveConfig) {
+            sourceEgressImage = liveConfig.egressImage;
+            sourceConfigSha256 = liveConfig.sha256;
+            if (!liveConfig.bytes.equals(hostBytes)) {
+              const onlyEgressMovedToTarget = Boolean(
+                targetEgressImage
+                && hostEgressImage === targetEgressImage
+                && isEgressOnlyConfigRewrite(liveConfig.bytes, hostBytes, targetEgressImage),
+              );
+              if (!onlyEgressMovedToTarget) {
+                blocking_errors.push({
+                  code: 'OPENSANDBOX_EGRESS_CONFIG_MISMATCH',
+                  message: 'Host config.toml bytes disagree with running opensandbox container beyond [egress].image; align or restore original config.toml before upgrade.',
+                });
+              }
             }
           }
         } else {
           sourceEgressImage = hostEgressImage;
+          sourceConfigSha256 = sha256(hostBytes);
         }
       } catch {
         blocking_errors.push({
@@ -666,6 +697,7 @@ export function planLocalOpenSandbox({
     serverChanged,
     sourceEgressImage,
     targetEgressImage,
+    sourceConfigSha256,
     egressChanged,
     changed,
     hasPreflight,
@@ -714,8 +746,69 @@ export function opensandboxConfigBackupFilename(generation) {
   return `opensandbox-config-${generation}.toml`;
 }
 
+export function opensandboxLiveConfigCaptureFilename(generation) {
+  if (typeof generation !== 'string' || !UUID_RE.test(generation)) {
+    throw new Error('invalid maintenance generation for OpenSandbox live config capture');
+  }
+  return `opensandbox-config-live-${generation}.toml`;
+}
+
+export async function captureLiveOpenSandboxConfig({
+  dc, run, configMount, recovery, generation, expectedEgressImage, expectedConfigSha256, targetEgressImage, durablePrivateWrite,
+}) {
+  const validMount = validateOpenSandboxConfigMount(configMount);
+  if (!isOfficialOpenSandboxEgressImage(expectedEgressImage)) {
+    throw new Error('unsupported source OpenSandbox egress image reference');
+  }
+  const hostInfo = await lstat(validMount.source);
+  if (hostInfo.isSymbolicLink() || !hostInfo.isFile() || hostInfo.size > OPENSANDBOX_CONFIG_MAX_BYTES) {
+    throw new Error('OpenSandbox config.toml host file is invalid or a symlink');
+  }
+  const hostBytes = await readFile(validMount.source);
+  const capturePath = resolve(recovery, opensandboxLiveConfigCaptureFilename(generation));
+  const container = inspectOpenSandboxContainer({dc, run});
+  if (!container) throw new Error('expected one Compose-managed opensandbox container');
+  if (!container.running && !container.restarting) {
+    // Container already stopped (e.g. crash-recovery re-entry): require either previously captured live bytes
+    // or an unmodified host config.toml whose exact SHA-256 matches the planned source config.
+    if (expectedConfigSha256 && sha256(hostBytes) === expectedConfigSha256) {
+      if (parseOpenSandboxEgressImageFromToml(hostBytes.toString('utf8')) !== expectedEgressImage) {
+        throw new Error('OpenSandbox config.toml [egress].image mismatch');
+      }
+      await durablePrivateWrite(capturePath, hostBytes);
+      return {captured: true, sha256: expectedConfigSha256, source: 'host_exact'};
+    }
+    const existingInfo = await lstat(capturePath).catch(() => null);
+    if (!existingInfo || existingInfo.isSymbolicLink() || !existingInfo.isFile() || existingInfo.size > OPENSANDBOX_CONFIG_MAX_BYTES) {
+      throw new Error('OpenSandbox stopped before capturing exact live config.toml bytes');
+    }
+    const capturedBytes = await readFile(capturePath);
+    const capturedSha = sha256(capturedBytes);
+    if ((expectedConfigSha256 && capturedSha !== expectedConfigSha256)
+      || parseOpenSandboxEgressImageFromToml(capturedBytes.toString('utf8')) !== expectedEgressImage) {
+      throw new Error('OpenSandbox captured live config.toml verification failed');
+    }
+    if (!capturedBytes.equals(hostBytes) && !(targetEgressImage && isEgressOnlyConfigRewrite(capturedBytes, hostBytes, targetEgressImage))) {
+      throw new Error('OpenSandbox host config.toml differs from captured live config beyond [egress].image');
+    }
+    return {captured: true, sha256: capturedSha, source: 'prior_capture'};
+  }
+  const live = readLiveOpenSandboxConfig({dc});
+  if (live.egressImage !== expectedEgressImage) {
+    throw new Error('live OpenSandbox container [egress].image changed before stop');
+  }
+  if (expectedConfigSha256 && live.sha256 !== expectedConfigSha256) {
+    throw new Error('live OpenSandbox container config.toml sha256 changed before stop');
+  }
+  if (!live.bytes.equals(hostBytes) && !(targetEgressImage && isEgressOnlyConfigRewrite(live.bytes, hostBytes, targetEgressImage))) {
+    throw new Error('OpenSandbox host config.toml differs from running container beyond [egress].image');
+  }
+  await durablePrivateWrite(capturePath, live.bytes);
+  return {captured: true, sha256: live.sha256, source: 'live_container'};
+}
+
 export async function backupOpenSandboxConfig({
-  configMount, recovery, generation, expectedEgressImage, targetEgressImage, durablePrivateWrite,
+  configMount, recovery, generation, expectedEgressImage, expectedConfigSha256, targetEgressImage, durablePrivateWrite,
 }) {
   const validMount = validateOpenSandboxConfigMount(configMount);
   if (!isOfficialOpenSandboxEgressImage(expectedEgressImage)) {
@@ -726,17 +819,32 @@ export async function backupOpenSandboxConfig({
     throw new Error('OpenSandbox config.toml host file is invalid or a symlink');
   }
   const hostBytes = await readFile(validMount.source);
-  const hostText = hostBytes.toString('utf8');
-  const actualEgressImage = parseOpenSandboxEgressImageFromToml(hostText);
-  let bytes = hostBytes;
-  if (actualEgressImage !== expectedEgressImage) {
-    if (targetEgressImage && actualEgressImage === targetEgressImage) {
-      // Git pull already updated host config.toml to targetEgressImage while the running container
-      // still used expectedEgressImage; synthesize the rollback config pinned to expectedEgressImage.
-      bytes = Buffer.from(rewriteOpenSandboxEgressImageInToml(hostText, expectedEgressImage), 'utf8');
-    } else {
+  const hostSha = sha256(hostBytes);
+  let bytes;
+  if (expectedConfigSha256 ? hostSha === expectedConfigSha256 : parseOpenSandboxEgressImageFromToml(hostBytes.toString('utf8')) === expectedEgressImage) {
+    if (parseOpenSandboxEgressImageFromToml(hostBytes.toString('utf8')) !== expectedEgressImage) {
       throw new Error('OpenSandbox config.toml [egress].image changed before backup');
     }
+    bytes = hostBytes;
+  } else {
+    // Never synthesize a rollback backup from a modified host config.toml.
+    // Only exact pre-stop live container bytes proven equivalent to hostBytes (except [egress].image) are accepted.
+    const capturePath = resolve(recovery, opensandboxLiveConfigCaptureFilename(generation));
+    const capInfo = await lstat(capturePath).catch(() => null);
+    if (!capInfo || capInfo.isSymbolicLink() || !capInfo.isFile() || capInfo.size > OPENSANDBOX_CONFIG_MAX_BYTES) {
+      throw new Error('OpenSandbox config.toml changed before backup and exact live container bytes are unavailable');
+    }
+    const capturedBytes = await readFile(capturePath);
+    if (expectedConfigSha256 && sha256(capturedBytes) !== expectedConfigSha256) {
+      throw new Error('OpenSandbox captured live config.toml sha256 mismatch');
+    }
+    if (parseOpenSandboxEgressImageFromToml(capturedBytes.toString('utf8')) !== expectedEgressImage) {
+      throw new Error('OpenSandbox captured live config.toml [egress].image mismatch');
+    }
+    if (!targetEgressImage || !isEgressOnlyConfigRewrite(capturedBytes, hostBytes, targetEgressImage)) {
+      throw new Error('OpenSandbox host config.toml differs from running container beyond [egress].image; refusing synthetic rollback backup');
+    }
+    bytes = capturedBytes;
   }
   const file = opensandboxConfigBackupFilename(generation);
   const digest = sha256(bytes);
@@ -945,12 +1053,39 @@ export async function restoreOpenSandboxData({
   return {restored: true, sqlite_verified: parsed.sqlite_verified, file: backup.file, sha256: backup.sha256};
 }
 
-export function readLiveOpenSandboxEgressImage({dc}) {
-  const image = dc(['exec', '-T', 'opensandbox', OPENSANDBOX_PYTHON, '-c', EGRESS_CONFIG_CHECK_PY]).toString().trim();
+export function parseLiveOpenSandboxConfigOutput(rawOutput) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(rawOutput ?? '').trim());
+  } catch {
+    throw new Error('live OpenSandbox container config.toml response is invalid');
+  }
+  const image = typeof parsed?.image === 'string' ? parsed.image.trim() : '';
+  const expectedSha = typeof parsed?.sha256 === 'string' ? parsed.sha256.trim() : '';
+  const b64 = typeof parsed?.bytes_base64 === 'string' ? parsed.bytes_base64.trim() : '';
+  if (!image || !SHA256_RE.test(expectedSha) || !b64) {
+    throw new Error('live OpenSandbox container config.toml response is incomplete');
+  }
+  const bytes = Buffer.from(b64, 'base64');
+  if (bytes.length === 0 || bytes.length > OPENSANDBOX_CONFIG_MAX_BYTES || sha256(bytes) !== expectedSha) {
+    throw new Error('live OpenSandbox container config.toml integrity check failed');
+  }
+  if (parseOpenSandboxEgressImageFromToml(bytes.toString('utf8')) !== image) {
+    throw new Error('live OpenSandbox container config.toml [egress].image mismatch');
+  }
   if (!isOfficialOpenSandboxEgressImage(image)) {
     throw new Error('live OpenSandbox container config.toml [egress].image is unsupported');
   }
-  return image;
+  return {egressImage: image, sha256: expectedSha, bytes};
+}
+
+export function readLiveOpenSandboxConfig({dc}) {
+  const output = dc(['exec', '-T', 'opensandbox', OPENSANDBOX_PYTHON, '-c', EGRESS_CONFIG_CHECK_PY]).toString();
+  return parseLiveOpenSandboxConfigOutput(output);
+}
+
+export function readLiveOpenSandboxEgressImage({dc}) {
+  return readLiveOpenSandboxConfig({dc}).egressImage;
 }
 
 export function verifyOpenSandboxContainer({dc, run, expectedImage, expectedEgressImage}) {

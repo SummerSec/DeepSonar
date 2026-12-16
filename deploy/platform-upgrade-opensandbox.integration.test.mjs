@@ -135,7 +135,8 @@ volumes:
   assert.equal(initialContainer?.image, SOURCE_1_3_0);
   const storageMount = validateOpenSandboxStorageMount(initialContainer.storageMounts[0]);
   const configMount = validateOpenSandboxConfigMount(initialContainer.configMounts[0]);
-  const sourceEgressImage = parseOpenSandboxEgressImageFromToml(await readFile(configMount.source, 'utf8'));
+  const originalConfigBytes = await readFile(configMount.source);
+  const sourceEgressImage = parseOpenSandboxEgressImageFromToml(originalConfigBytes.toString('utf8'));
   const targetEgressImage = `ghcr.io/summersec/deepsonar-egress@sha256:${'a'.repeat(64)}`;
   verifyOpenSandboxContainer({dc, run, expectedImage: SOURCE_1_3_0, expectedEgressImage: sourceEgressImage});
 
@@ -234,7 +235,10 @@ print(hashlib.sha256(open("/opensandbox-data/opensandbox.db", "rb").read()).hexd
   assert.equal(restored.sqlite_verified, 1);
 
   await writeEnv(SOURCE_1_3_0);
+  // Also mutate an unrelated setting before restore to verify byte-exact rollback restoration.
+  await writeFile(configMount.source, `${await readFile(configMount.source, 'utf8')}\n# unrelated-preparing-edit\n`, 'utf8');
   await restoreOpenSandboxConfig({configMount, recovery, generation, backup: configBackupReceipt, expectedEgressImage: sourceEgressImage});
+  assert.deepEqual(await readFile(configMount.source), originalConfigBytes, 'rollback must restore original config.toml byte-for-byte');
   recreateStoppedOpenSandbox({dc, run, expectedImage: SOURCE_1_3_0, forceRecreate: true});
   await startAndVerifyOpenSandbox({dc, run, expectedImage: SOURCE_1_3_0, expectedEgressImage: sourceEgressImage, readyTimeoutMs: 120_000, pollIntervalMs: 1000});
   verifyOpenSandboxContainer({dc, run, expectedImage: SOURCE_1_3_0, expectedEgressImage: sourceEgressImage});

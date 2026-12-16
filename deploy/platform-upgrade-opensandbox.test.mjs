@@ -17,11 +17,14 @@ import {
   assertNoActiveOpenSandboxSandboxes,
   backupOpenSandboxConfig,
   backupOpenSandboxData,
+  captureLiveOpenSandboxConfig,
   ensureOpenSandboxEgressImagePulled,
   ensureOpenSandboxImagePulled,
   isManagedLocalOpenSandbox,
   opensandboxBackupFilename,
   opensandboxConfigBackupFilename,
+  opensandboxLiveConfigCaptureFilename,
+  parseLiveOpenSandboxConfigOutput,
   parseOpenSandboxEgressImageFromToml,
   parseOpenSandboxEnvOverride,
   planLocalOpenSandbox,
@@ -56,16 +59,25 @@ const SCHED_CONTAINER_ID = '7'.repeat(64);
 const WEB_CONTAINER_ID = '6'.repeat(64);
 const ADMISSION_CONTAINER_ID = '5'.repeat(64);
 
-const sampleConfigToml = (egressImage = SOURCE_EGRESS_IMAGE) => [
+const sampleConfigToml = (egressImage = SOURCE_EGRESS_IMAGE, {disableIpv6 = true} = {}) => [
   '[server]',
   'host = "0.0.0.0"',
   'port = 8080',
   '',
   '[egress]',
   `image = "${egressImage}"  # pinned digest`,
-  'disable_ipv6 = true',
+  `disable_ipv6 = ${disableIpv6 ? 'true' : 'false'}`,
   '',
 ].join('\n');
+
+const liveConfigPayload = tomlText => {
+  const bytes = Buffer.isBuffer(tomlText) ? tomlText : Buffer.from(tomlText, 'utf8');
+  return Buffer.from(JSON.stringify({
+    image: parseOpenSandboxEgressImageFromToml(bytes.toString('utf8')),
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    bytes_base64: bytes.toString('base64'),
+  }));
+};
 
 const pinsJson = (serverImage = TARGET_OS_IMAGE, egressImage = TARGET_EGRESS_IMAGE) =>
   Buffer.from(JSON.stringify({serverImage, egressImage}));
@@ -200,14 +212,15 @@ test('parseOpenSandboxEgressImageFromToml and rewriteOpenSandboxEgressImageInTom
   assert.throws(() => parseOpenSandboxEgressImageFromToml(`[egress]\nimage = "${SOURCE_EGRESS_IMAGE}"\n[egress]\nimage = "${TARGET_EGRESS_IMAGE}"\n`), /malformed or duplicated/);
 });
 
-test('planLocalOpenSandbox detects version and egress bumps from running container even when compose and config.toml already moved after git pull', async t => {
+test('planLocalOpenSandbox detects version and egress bumps from running container even when compose and config.toml already moved after git pull, and blocks unrelated config edits', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'plan-os-'));
   t.after(() => rm(dir, {recursive: true, force: true}));
   const configPath = join(dir, 'config.toml');
-  await writeFile(configPath, sampleConfigToml(SOURCE_EGRESS_IMAGE));
+  const sourceConfigText = sampleConfigToml(SOURCE_EGRESS_IMAGE);
+  await writeFile(configPath, sourceConfigText);
   const dc = args => {
     if (args[0] === 'ps' && args.includes('opensandbox')) return Buffer.from(OS_CONTAINER_ID);
-    if (args[0] === 'exec' && args.includes(EGRESS_CONFIG_CHECK_PY)) return Buffer.from(`${SOURCE_EGRESS_IMAGE}\n`);
+    if (args[0] === 'exec' && args.includes(EGRESS_CONFIG_CHECK_PY)) return liveConfigPayload(sourceConfigText);
     throw new Error(`unexpected dc: ${args.join(' ')}`);
   };
   const run = args => {
@@ -232,6 +245,7 @@ test('planLocalOpenSandbox detects version and egress bumps from running contain
   assert.equal(plan.targetImage, TARGET_OS_IMAGE);
   assert.equal(plan.sourceEgressImage, SOURCE_EGRESS_IMAGE);
   assert.equal(plan.targetEgressImage, TARGET_EGRESS_IMAGE);
+  assert.equal(plan.sourceConfigSha256, createHash('sha256').update(sourceConfigText).digest('hex'));
   assert.deepEqual(plan.storageMount, {type: 'volume', name: 'deepsonar_opensandbox-data', destination: '/var/lib/opensandbox'});
   assert.deepEqual(plan.configMount, {type: 'bind', source: configPath, destination: '/etc/opensandbox/config.toml'});
   assert.deepEqual(plan.blocking_errors, []);
@@ -246,7 +260,7 @@ test('planLocalOpenSandbox detects version and egress bumps from running contain
     changed: true,
   });
 
-  // git pull already updated host config.toml to TARGET_EGRESS_IMAGE while running container still serves SOURCE_EGRESS_IMAGE.
+  // git pull updated ONLY [egress].image to TARGET_EGRESS_IMAGE while running container still holds sourceConfigText.
   await writeFile(configPath, sampleConfigToml(TARGET_EGRESS_IMAGE));
   const gitPullPlan = planLocalOpenSandbox({
     dc, run, commandEnv: {},
@@ -259,16 +273,30 @@ test('planLocalOpenSandbox detects version and egress bumps from running contain
   assert.deepEqual(gitPullPlan.blocking_errors, []);
   assert.equal(gitPullPlan.egressChanged, true);
   assert.equal(gitPullPlan.sourceEgressImage, SOURCE_EGRESS_IMAGE);
+  assert.equal(gitPullPlan.sourceConfigSha256, createHash('sha256').update(sourceConfigText).digest('hex'));
+
+  // Host config.toml changed BOTH [egress].image AND an unrelated setting (disable_ipv6) -> MUST fail closed, never synthesize backup.
+  await writeFile(configPath, sampleConfigToml(TARGET_EGRESS_IMAGE, {disableIpv6: false}));
+  const unrelatedDriftPlan = planLocalOpenSandbox({
+    dc, run, commandEnv: {},
+    composeConfig: rendered({}),
+    rendered,
+    targetValues: {DEEPSONAR_SCHEDULER_IMAGE: TARGET_SCHEDULER_IMAGE},
+    targetSchedulerImage: TARGET_SCHEDULER_IMAGE,
+    envContents: 'DEEPSONAR_VERSION=0.8.7\n',
+  });
+  assert.ok(unrelatedDriftPlan.blocking_errors.some(e => e.code === 'OPENSANDBOX_EGRESS_CONFIG_MISMATCH'));
 });
 
 test('planLocalOpenSandbox blocks custom .env mirror pin, non-parameterized compose, missing mounts, symlinked/custom egress config, and stopped non-recovery container', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'plan-os-block-'));
   t.after(() => rm(dir, {recursive: true, force: true}));
   const configPath = join(dir, 'config.toml');
-  await writeFile(configPath, sampleConfigToml(SOURCE_EGRESS_IMAGE));
+  const sourceConfigText = sampleConfigToml(SOURCE_EGRESS_IMAGE);
+  await writeFile(configPath, sourceConfigText);
   const dc = args => {
     if (args[0] === 'ps') return Buffer.from(OS_CONTAINER_ID);
-    if (args[0] === 'exec' && args.includes(EGRESS_CONFIG_CHECK_PY)) return Buffer.from(`${SOURCE_EGRESS_IMAGE}\n`);
+    if (args[0] === 'exec' && args.includes(EGRESS_CONFIG_CHECK_PY)) return liveConfigPayload(sourceConfigText);
     throw new Error(`unexpected dc: ${args.join(' ')}`);
   };
   const run = args => {
@@ -594,7 +622,7 @@ test('maintenanceHostAdapter orchestrates OpenSandbox upgrade, quiesced backup, 
 
   const osVolumeState = {payload: Buffer.from('sqlite-1.3.0-bytes')};
   const containers = {
-    opensandbox: {image: SOURCE_OS_IMAGE, running: true, liveEgressImage: SOURCE_EGRESS_IMAGE},
+    opensandbox: {image: SOURCE_OS_IMAGE, running: true, liveEgressImage: SOURCE_EGRESS_IMAGE, liveConfigText: initialConfig},
     scheduler: {image: SOURCE_SCHEDULER_IMAGE, running: true},
     web: {image: SOURCE_WEB_IMAGE, running: true},
     'image-admission': {image: SOURCE_ADMISSION_IMAGE, running: true},
@@ -658,7 +686,9 @@ test('maintenanceHostAdapter orchestrates OpenSandbox upgrade, quiesced backup, 
           if (svc === 'opensandbox') {
             const nextImage = readEnvKey(envText, OPENSANDBOX_ENV_KEY) || TARGET_OS_IMAGE;
             containers.opensandbox.image = nextImage;
-            containers.opensandbox.liveEgressImage = parseOpenSandboxEgressImageFromToml(readFileSync(configPath, 'utf8'));
+            const hostConfigText = readFileSync(configPath, 'utf8');
+            containers.opensandbox.liveConfigText = hostConfigText;
+            containers.opensandbox.liveEgressImage = parseOpenSandboxEgressImageFromToml(hostConfigText);
             containers.opensandbox.running = !noStart;
             if (!noStart && nextImage === TARGET_OS_IMAGE) {
               // Simulate 1.3.1 mutating SQLite on first startup.
@@ -679,7 +709,7 @@ test('maintenanceHostAdapter orchestrates OpenSandbox upgrade, quiesced backup, 
         }
         if (rest.includes('opensandbox') && rest.includes(EGRESS_CONFIG_CHECK_PY)) {
           events.push(`os-egress:${containers.opensandbox.liveEgressImage}`);
-          return Buffer.from(`${containers.opensandbox.liveEgressImage}\n`);
+          return liveConfigPayload(containers.opensandbox.liveConfigText);
         }
         if (rest.includes('opensandbox')) {
           events.push('os-active-check');
@@ -1027,7 +1057,7 @@ test('unchanged OpenSandbox server and egress digests skip stop/backup/recreate 
       if (sub === 'up') {for (const svc of rest.filter(token => !token.startsWith('-'))) events.push(`up:${svc}`); return Buffer.from('');}
       if (sub === 'exec') {
         if (rest.includes('opensandbox') && rest.includes('/etc/opensandbox/management-health.py')) {events.push('os-health'); return Buffer.from('');}
-        if (rest.includes('opensandbox') && rest.includes(EGRESS_CONFIG_CHECK_PY)) {events.push('os-egress'); return Buffer.from(`${TARGET_EGRESS_IMAGE}\n`);}
+        if (rest.includes('opensandbox') && rest.includes(EGRESS_CONFIG_CHECK_PY)) {events.push('os-egress'); return liveConfigPayload(sampleConfigToml(TARGET_EGRESS_IMAGE));}
         if (rest.includes('scheduler')) return Buffer.from(JSON.stringify({ok: true, ready: false, maintenance: true, maintenance_ready: true, upgrade_generation: GENERATION, version: '0.8.9'}));
         if (rest.includes('web')) return Buffer.from('');
       }
@@ -1139,7 +1169,7 @@ test('egress-only OpenSandbox update skips SQLite backup, syncs config.toml, rec
 
   const events = [];
   const cachedImages = new Set();
-  const osState = {image: TARGET_OS_IMAGE, running: true, liveEgressImage: SOURCE_EGRESS_IMAGE};
+  const osState = {image: TARGET_OS_IMAGE, running: true, liveEgressImage: SOURCE_EGRESS_IMAGE, liveConfigText: initialConfig};
   let envCache = initialEnv;
   const mockFence = createMockFenceSql();
   const run = (args, input, _env = {}, allowed = [0]) => {
@@ -1177,7 +1207,9 @@ test('egress-only OpenSandbox update skips SQLite backup, syncs config.toml, rec
         for (const svc of rest.filter(token => !token.startsWith('-'))) {
           events.push(`${noStart ? 'create' : 'up'}:${svc}`);
           if (svc === 'opensandbox') {
-            osState.liveEgressImage = parseOpenSandboxEgressImageFromToml(readFileSync(configPath, 'utf8'));
+            const hostConfigText = readFileSync(configPath, 'utf8');
+            osState.liveConfigText = hostConfigText;
+            osState.liveEgressImage = parseOpenSandboxEgressImageFromToml(hostConfigText);
             osState.running = !noStart;
           }
         }
@@ -1185,7 +1217,7 @@ test('egress-only OpenSandbox update skips SQLite backup, syncs config.toml, rec
       }
       if (sub === 'exec') {
         if (rest.includes('opensandbox') && rest.includes('/etc/opensandbox/management-health.py')) {events.push('os-health'); return Buffer.from('');}
-        if (rest.includes('opensandbox') && rest.includes(EGRESS_CONFIG_CHECK_PY)) {events.push(`os-egress:${osState.liveEgressImage}`); return Buffer.from(`${osState.liveEgressImage}\n`);}
+        if (rest.includes('opensandbox') && rest.includes(EGRESS_CONFIG_CHECK_PY)) {events.push(`os-egress:${osState.liveEgressImage}`); return liveConfigPayload(osState.liveConfigText);}
         if (rest.includes('opensandbox')) {events.push('os-active-check'); return Buffer.from(JSON.stringify({ok: true, active: 0}));}
         if (rest.includes('scheduler')) return Buffer.from(JSON.stringify({ok: true, ready: false, maintenance: true, maintenance_ready: true, upgrade_generation: GENERATION, version: '0.8.10'}));
         if (rest.includes('web')) return Buffer.from('');
@@ -1288,34 +1320,72 @@ test('egress-only OpenSandbox update skips SQLite backup, syncs config.toml, rec
   await assert.rejects(io.rollbackPreparing(stateMissingConfigBackup), /missing verified OpenSandbox config backup for rollback/);
 });
 
-test('backupOpenSandboxConfig, verifyOpenSandboxConfigBackup, applyOpenSandboxEgressConfig, restoreOpenSandboxConfig, and ensureOpenSandboxEgressImagePulled enforce integrity and reject tampering', async t => {
+test('backupOpenSandboxConfig, captureLiveOpenSandboxConfig, verifyOpenSandboxConfigBackup, applyOpenSandboxEgressConfig, restoreOpenSandboxConfig, and ensureOpenSandboxEgressImagePulled enforce byte-exact integrity and refuse synthetic backups', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'os-egress-cfg-'));
   t.after(() => rm(dir, {recursive: true, force: true}));
   const recovery = join(dir, 'recovery');
   const configPath = join(dir, 'config.toml');
-  const original = sampleConfigToml(SOURCE_EGRESS_IMAGE);
+  const original = sampleConfigToml(SOURCE_EGRESS_IMAGE, {disableIpv6: true});
+  const originalSha = createHash('sha256').update(original).digest('hex');
   await writeFile(configPath, original);
   const configMount = {type: 'bind', source: configPath, destination: '/etc/opensandbox/config.toml'};
 
   const receipt = await backupOpenSandboxConfig({
-    configMount, recovery, generation: GENERATION, expectedEgressImage: SOURCE_EGRESS_IMAGE, durablePrivateWrite,
+    configMount, recovery, generation: GENERATION, expectedEgressImage: SOURCE_EGRESS_IMAGE, expectedConfigSha256: originalSha, durablePrivateWrite,
   });
   assert.equal(receipt.file, opensandboxConfigBackupFilename(GENERATION));
   await verifyOpenSandboxConfigBackup({recovery, generation: GENERATION, backup: receipt, expectedEgressImage: SOURCE_EGRESS_IMAGE});
 
-  // git pull case: host config already moved to TARGET_EGRESS_IMAGE -> backup synthesizes rollback pinned to SOURCE_EGRESS_IMAGE.
+  // git pull updated ONLY [egress].image on disk while live container still held original bytes:
+  // captureLiveOpenSandboxConfig captures exact container bytes before stop, and backup uses exact captured bytes (never synthetic).
   const applied = await applyOpenSandboxEgressConfig({configMount, targetEgressImage: TARGET_EGRESS_IMAGE});
   assert.equal(applied.updated, true);
   assert.equal(parseOpenSandboxEgressImageFromToml(await readFile(configPath, 'utf8')), TARGET_EGRESS_IMAGE);
 
   const gen2 = '22222222-2222-4222-8222-222222222222';
-  const synthesized = await backupOpenSandboxConfig({
-    configMount, recovery, generation: gen2, expectedEgressImage: SOURCE_EGRESS_IMAGE, targetEgressImage: TARGET_EGRESS_IMAGE, durablePrivateWrite,
+  // Without captured live bytes, backup MUST fail closed (never synthesize from modified host file).
+  await assert.rejects(() => backupOpenSandboxConfig({
+    configMount, recovery, generation: gen2, expectedEgressImage: SOURCE_EGRESS_IMAGE, expectedConfigSha256: originalSha, targetEgressImage: TARGET_EGRESS_IMAGE, durablePrivateWrite,
+  }), /exact live container bytes are unavailable/);
+
+  const liveDc = args => {
+    if (args[0] === 'ps') return Buffer.from(OS_CONTAINER_ID);
+    if (args[0] === 'exec' && args.includes(EGRESS_CONFIG_CHECK_PY)) return liveConfigPayload(original);
+    throw new Error(`unexpected dc: ${args.join(' ')}`);
+  };
+  const liveRun = () => inspectPayload({image: SOURCE_OS_IMAGE, running: true, configPath});
+  const captured = await captureLiveOpenSandboxConfig({
+    dc: liveDc, run: liveRun, configMount, recovery, generation: gen2,
+    expectedEgressImage: SOURCE_EGRESS_IMAGE, expectedConfigSha256: originalSha, targetEgressImage: TARGET_EGRESS_IMAGE, durablePrivateWrite,
   });
-  assert.equal(parseOpenSandboxEgressImageFromToml(await readFile(join(recovery, synthesized.file), 'utf8')), SOURCE_EGRESS_IMAGE);
+  assert.equal(captured.source, 'live_container');
+  assert.equal(captured.sha256, originalSha);
+  assert.equal(await readFile(join(recovery, opensandboxLiveConfigCaptureFilename(gen2)), 'utf8'), original);
+
+  const capturedBackup = await backupOpenSandboxConfig({
+    configMount, recovery, generation: gen2, expectedEgressImage: SOURCE_EGRESS_IMAGE, expectedConfigSha256: originalSha, targetEgressImage: TARGET_EGRESS_IMAGE, durablePrivateWrite,
+  });
+  assert.equal(await readFile(join(recovery, capturedBackup.file), 'utf8'), original);
+
+  // Acceptance case (P1 #1): modify BOTH [egress].image AND an unrelated setting (disable_ipv6=false):
+  // 1) captureLiveOpenSandboxConfig & backupOpenSandboxConfig MUST fail closed and refuse synthetic backup;
+  // 2) rollback from verified pre-upgrade backup MUST restore exact original bytes (both image and disable_ipv6=true).
+  await writeFile(configPath, sampleConfigToml(TARGET_EGRESS_IMAGE, {disableIpv6: false}));
+  await assert.rejects(() => captureLiveOpenSandboxConfig({
+    dc: liveDc, run: liveRun, configMount, recovery, generation: '33333333-3333-4333-8333-333333333333',
+    expectedEgressImage: SOURCE_EGRESS_IMAGE, expectedConfigSha256: originalSha, targetEgressImage: TARGET_EGRESS_IMAGE, durablePrivateWrite,
+  }), /differs from running container beyond \[egress\]\.image/);
+  await assert.rejects(() => backupOpenSandboxConfig({
+    configMount, recovery, generation: gen2, expectedEgressImage: SOURCE_EGRESS_IMAGE, expectedConfigSha256: originalSha, targetEgressImage: TARGET_EGRESS_IMAGE, durablePrivateWrite,
+  }), /refusing synthetic rollback backup/);
 
   await restoreOpenSandboxConfig({configMount, recovery, generation: GENERATION, backup: receipt, expectedEgressImage: SOURCE_EGRESS_IMAGE});
-  assert.equal(await readFile(configPath, 'utf8'), original);
+  assert.deepEqual(await readFile(configPath), Buffer.from(original, 'utf8'));
+
+  // parseLiveOpenSandboxConfigOutput rejects tampered sha256 and unsupported image.
+  assert.throws(() => parseLiveOpenSandboxConfigOutput(JSON.stringify({
+    image: SOURCE_EGRESS_IMAGE, sha256: '0'.repeat(64), bytes_base64: Buffer.from(original).toString('base64'),
+  })), /integrity check failed/);
 
   // Tampered backup must fail sha256 verification.
   await writeFile(join(recovery, receipt.file), sampleConfigToml(TARGET_EGRESS_IMAGE));
