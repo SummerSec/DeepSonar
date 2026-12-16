@@ -34,6 +34,7 @@ const NEW_TABLES = [
   "job_workspace_snapshots",
   "canvas_coverage_items",
   "report_asset_citations",
+  "shared_asset_version_classifications",
 ];
 const CANDIDATE_INDEXES = ["project_finding_candidate_work_due", "project_finding_candidate_edges_right"];
 

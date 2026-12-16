@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 93);
+INSERT INTO schema_meta (id, version) VALUES ('global', 94);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1134,6 +1134,17 @@ CREATE TABLE shared_asset_versions (
   UNIQUE (asset_id, content_sha256)
 );
 CREATE INDEX shared_asset_versions_blob_idx ON shared_asset_versions (content_sha256);
+
+-- 每版独立的目录投影。检索值仅由观察与更正计算，不参与权限、内容摘要或作业冻结。
+CREATE TABLE shared_asset_version_classifications (
+  version_id uuid PRIMARY KEY REFERENCES shared_asset_versions(id) ON DELETE CASCADE,
+  rule_revision integer NOT NULL CHECK (rule_revision >= 0),
+  revision integer NOT NULL CHECK (revision > 0),
+  observations_json jsonb NOT NULL CHECK (jsonb_typeof(observations_json) = 'object'),
+  corrections_json jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(corrections_json) = 'object'),
+  effective_json jsonb NOT NULL CHECK (jsonb_typeof(effective_json) = 'object'),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
 
 -- Agent writes are accepted only while the publishing execution still owns a
 -- live lease. The row lock makes this check linearize with terminal/cancel
