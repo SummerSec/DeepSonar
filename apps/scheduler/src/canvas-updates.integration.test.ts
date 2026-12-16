@@ -32,7 +32,7 @@ test("Canvas 同目标并发建账只重试已回滚的意图，不重发未知�
     const start = async (job: string) => String((await sql.begin(tx => createAttempt(tx as unknown as typeof sql, job))).id);
     const first = await start(a), second = await start(b);
     // Commit before subscribing so each notice below can be awaited deterministically.
-    const nodes = Array.from({ length: 5 }, () => randomUUID());
+    const nodes = Array.from({ length: 6 }, () => randomUUID());
     for (const id of nodes) {
       await sql`INSERT INTO canvas_nodes(id, canvas_id, job_id, node_type, title, verification_status)
         VALUES (${id}, ${canvas}, ${source}, 'fact', 'fixture', 'unverified')`;
@@ -103,6 +103,34 @@ test("Canvas 同目标并发建账只重试已回滚的意图，不重发未知�
     await forward(nodes[4]);
     assert.equal(sends.length, 6);
     assert.equal((await sql`SELECT attempt_id FROM canvas_broadcasts WHERE source_node_id = ${nodes[4]}`)[0].attempt_id, replacement);
+
+    // send resolves, but neither injected nor the fallback unknown can be committed.
+    const errors = t.mock.method(console, "error", () => {});
+    await sql.unsafe(`
+      CREATE FUNCTION fail_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        RAISE EXCEPTION 'private settlement marker' USING ERRCODE = '40P01';
+      END $$;
+      CREATE TRIGGER reject_settlement BEFORE UPDATE OF delivery_status ON canvas_broadcasts
+        FOR EACH ROW WHEN (NEW.source_node_id = '${nodes[5]}') EXECUTE FUNCTION fail_settlement();
+    `);
+    await forward(nodes[5]);
+    await forward(nodes[5]);
+    assert.equal(sends.filter(pair => pair === `${nodes[5]}:${a}`).length, 1);
+    const pending = await sql`SELECT b.delivery_status, b.delivered_at, e.status, e.replay_policy, e.effect_id
+      FROM canvas_broadcasts b JOIN job_attempt_effects e USING (attempt_id, effect_id)
+      WHERE b.source_node_id = ${nodes[5]}`;
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].delivery_status, "planned");
+    assert.equal(pending[0].delivered_at, null);
+    assert.equal(pending[0].status, "effect_pending");
+    assert.equal(pending[0].replay_policy, "never");
+    assert.equal(errors.mock.callCount(), 1);
+    const failedSettlement = JSON.stringify(errors.mock.calls[0].arguments);
+    for (const value of ["unknown_settlement", nodes[5], a, replacement, pending[0].effect_id]) {
+      assert.ok(failedSettlement.includes(value));
+    }
+    assert.doesNotMatch(failedSettlement, /private settlement marker/);
     unsubscribeNew();
   } finally {
     await sql.end({ timeout: 2 });
