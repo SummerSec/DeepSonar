@@ -4,7 +4,7 @@
  * 覆盖四类零依赖契约：
  *   1. database/ 仅允许 database/schema.sql 作为唯一 SQL 基线，且不得声明 Postgres ENUM；
  *   2. .github/workflows/*.yml 不得包含无 merge queue 的死 merge_group 触发器；
- *   3. deploy/Dockerfile* 与 deploy/docker-compose*.yml 不得引用可变 :latest 镜像标签（含 FROM 引用的 ARG 默认值与 Compose 变量默认值）；
+ *   3. deploy/Dockerfile* 与 deploy/docker-compose*.yml 不得引用可变 latest 镜像标签（含显式 `:latest`、未带标签/摘要的隐式 latest、变量默认值、引号键与 YAML 流式映射）；
  *   4. 仓库跟踪文件不得包含 *.poc.* 残留或 docs/ 下 .pptx/.pdf/.zip 大体积非代码二进制（含非 ASCII / 中文文件名）。
  */
 import assert from "node:assert/strict";
@@ -59,9 +59,35 @@ function unquote(value) {
   return trimmed;
 }
 
-/** 展开变量表达式中的默认值（${VAR:-default}、${VAR-default} 与已声明 ARG 默认值），忽略 :?/? 报错提示。 */
+/** 剥离未位于引号内的行尾 `# ...` 注释（保留引号内包含 `#` 的字符串）。 */
+function stripInlineComment(line) {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (inSingle) {
+      if (ch === "'") {
+        if (line[i + 1] === "'") i += 1;
+        else inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\") i += 1;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) return line.slice(0, i);
+  }
+  return line;
+}
+
+/** 展开变量表达式中的默认值（${VAR:-default}、${VAR-default} 与已声明 ARG 默认值），忽略 :?/? 报错提示，并标记是否存在无默认值的未解析变量。 */
 function expandDefaultImageRef(expr, argDefaults = new Map()) {
   let resolved = unquote(expr);
+  let hasUnresolvedVar = false;
   for (let pass = 0; pass < 4; pass += 1) {
     const next = resolved
       .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\}/g, (_match, name, fallback) => {
@@ -69,14 +95,197 @@ function expandDefaultImageRef(expr, argDefaults = new Map()) {
           const argVal = argDefaults.get(name);
           if (argVal !== "") return argVal;
         }
-        return fallback !== undefined ? fallback : "";
+        if (fallback !== undefined) return fallback;
+        hasUnresolvedVar = true;
+        return "";
       })
-      .replace(/\$\{[A-Za-z_][A-Za-z0-9_]*:?\?[^}]*\}/g, "")
-      .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_match, name) => argDefaults.get(name) ?? "");
+      .replace(/\$\{[A-Za-z_][A-Za-z0-9_]*:?\?[^}]*\}/g, () => {
+        hasUnresolvedVar = true;
+        return "";
+      })
+      .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_match, name) => {
+        if (argDefaults.has(name)) return argDefaults.get(name);
+        hasUnresolvedVar = true;
+        return "";
+      });
     if (next === resolved) break;
     resolved = next;
   }
-  return resolved.trim();
+  return { resolved: resolved.trim(), hasUnresolvedVar };
+}
+
+/**
+ * 判断镜像引用是否属于可变 latest（显式 `:latest` 或缺省标签/摘要的隐式 `:latest`）。
+ * 显式豁免 `scratch`、Dockerfile 前序已声明构建阶段及 `@sha256:` 不可变摘要引用。
+ */
+function isMutableLatestImageRef(ref, stages = new Set()) {
+  const cleaned = unquote(ref);
+  if (!cleaned) return false;
+  const lower = cleaned.toLowerCase();
+  if (lower === "scratch" || stages.has(lower)) return false;
+  if (LATEST_TAG_RE.test(cleaned)) return true;
+  if (cleaned.includes("@")) return false;
+  const lastSegment = cleaned.slice(cleaned.lastIndexOf("/") + 1);
+  if (!lastSegment) return false;
+  if (!lastSegment.includes(":")) return true;
+  return lastSegment.endsWith(":");
+}
+
+/** 跳过 `${...}` 插值花括号，把一行 YAML 流式映射拆分为顶层逗号分段。 */
+function splitFlowEntries(text) {
+  const entries = [];
+  let start = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let nestedFlow = 0;
+  let nestedSeq = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inSingle) {
+      if (ch === "'") {
+        if (text[i + 1] === "'") i += 1;
+        else inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\") i += 1;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === "$" && text[i + 1] === "{") {
+      const close = text.indexOf("}", i + 2);
+      if (close !== -1) i = close;
+    } else if (ch === "{") nestedFlow += 1;
+    else if (ch === "}" && nestedFlow > 0) nestedFlow -= 1;
+    else if (ch === "[") nestedSeq += 1;
+    else if (ch === "]" && nestedSeq > 0) nestedSeq -= 1;
+    else if (ch === "," && nestedFlow === 0 && nestedSeq === 0) {
+      entries.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  entries.push(text.slice(start));
+  return entries;
+}
+
+/** 递归扫描流式 YAML 映射 `{ ... }` 中的 `image` 键（含 `"image"` / `'image'`，不误匹配引号值内的文本）。 */
+function collectFlowImageEntries(flowBody, lineNo, results) {
+  for (const rawEntry of splitFlowEntries(flowBody)) {
+    const entry = rawEntry.trim();
+    if (!entry) continue;
+    let inSingle = false;
+    let inDouble = false;
+    let colonIdx = -1;
+    for (let i = 0; i < entry.length; i += 1) {
+      const ch = entry[i];
+      if (inSingle) {
+        if (ch === "'") {
+          if (entry[i + 1] === "'") i += 1;
+          else inSingle = false;
+        }
+        continue;
+      }
+      if (inDouble) {
+        if (ch === "\\") i += 1;
+        else if (ch === '"') inDouble = false;
+        continue;
+      }
+      if (ch === "'") inSingle = true;
+      else if (ch === '"') inDouble = true;
+      else if (ch === "$" && entry[i + 1] === "{") {
+        const close = entry.indexOf("}", i + 2);
+        if (close !== -1) i = close;
+      } else if (ch === ":") {
+        colonIdx = i;
+        break;
+      }
+    }
+    if (colonIdx === -1) continue;
+    const key = unquote(entry.slice(0, colonIdx)).toLowerCase();
+    const val = entry.slice(colonIdx + 1).trim();
+    if (!val) continue;
+    if (val.startsWith("{") && val.endsWith("}")) {
+      collectFlowImageEntries(val.slice(1, -1), lineNo, results);
+    } else if (key === "image") {
+      results.push({ lineNo, codeOnly: entry, rawValue: val });
+    }
+  }
+}
+
+/** 从 Compose YAML 提取所有 `image` 字段值：覆盖未引号键、引号键与流式映射（单行/多行）。 */
+function extractComposeImageEntries(content) {
+  const results = [];
+  const lines = content.replace(/\r\n/g, "\n").split("\n");
+  let flowDepth = 0;
+
+  for (const [idx, rawLine] of lines.entries()) {
+    const codeOnly = stripInlineComment(rawLine).trim();
+    if (!codeOnly) continue;
+
+    const startedInFlow = flowDepth > 0;
+    let inSingle = false;
+    let inDouble = false;
+    const flowSpans = [];
+    let spanStart = -1;
+    let spanDepth = 0;
+    let trimEndIdx = codeOnly.length;
+    for (let i = 0; i < codeOnly.length; i += 1) {
+      const ch = codeOnly[i];
+      if (inSingle) {
+        if (ch === "'") {
+          if (codeOnly[i + 1] === "'") i += 1;
+          else inSingle = false;
+        }
+        continue;
+      }
+      if (inDouble) {
+        if (ch === "\\") i += 1;
+        else if (ch === '"') inDouble = false;
+        continue;
+      }
+      if (ch === "'") inSingle = true;
+      else if (ch === '"') inDouble = true;
+      else if (ch === "$" && codeOnly[i + 1] === "{") {
+        const close = codeOnly.indexOf("}", i + 2);
+        if (close !== -1) i = close;
+      } else if (ch === "{") {
+        if (spanDepth === 0) spanStart = i;
+        spanDepth += 1;
+        flowDepth += 1;
+      } else if (ch === "}") {
+        if (spanDepth > 0) {
+          spanDepth -= 1;
+          if (spanDepth === 0 && spanStart !== -1) {
+            flowSpans.push(codeOnly.slice(spanStart + 1, i));
+            spanStart = -1;
+          }
+        } else if (startedInFlow && trimEndIdx === codeOnly.length) {
+          trimEndIdx = i;
+        }
+        if (flowDepth > 0) flowDepth -= 1;
+      }
+    }
+
+    if (flowSpans.length > 0) {
+      for (const body of flowSpans) collectFlowImageEntries(body, idx + 1, results);
+      continue;
+    }
+
+    const cleanedLine = startedInFlow
+      ? codeOnly.slice(0, trimEndIdx).replace(/,\s*$/, "").trim()
+      : codeOnly;
+    const keyMatch = /^(?:-\s+)?(?:image|"image"|'image')\s*:\s*(.+)$/i.exec(cleanedLine);
+    if (keyMatch) {
+      const rawValue = keyMatch[1].trim();
+      if (rawValue && !rawValue.startsWith("{") && !rawValue.startsWith("[")) {
+        results.push({ lineNo: idx + 1, codeOnly, rawValue });
+      }
+    }
+  }
+  return results;
 }
 
 export function findMutableLatestRefs(filePath, content) {
@@ -85,13 +294,13 @@ export function findMutableLatestRefs(filePath, content) {
   const isDockerfile = base.startsWith("Dockerfile");
   const isCompose = /^docker-compose.*\.(?:ya?ml)$/.test(base);
   const argDefaults = new Map();
+  const stages = new Set();
 
-  for (const [idx, line] of content.replace(/\r\n/g, "\n").split("\n").entries()) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const codeOnly = trimmed.replace(/\s+#.*$/, "");
+  if (isDockerfile) {
+    for (const [idx, line] of content.replace(/\r\n/g, "\n").split("\n").entries()) {
+      const codeOnly = stripInlineComment(line).trim();
+      if (!codeOnly) continue;
 
-    if (isDockerfile) {
       const argMatch = /^ARG\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/i.exec(codeOnly);
       if (argMatch) {
         argDefaults.set(argMatch[1], unquote(argMatch[2]));
@@ -100,24 +309,38 @@ export function findMutableLatestRefs(filePath, content) {
       if (/^FROM\s+/i.test(codeOnly)) {
         const tokens = codeOnly.replace(/^FROM\s+/i, "").split(/\s+/);
         let refToken = "";
-        for (const token of tokens) {
-          if (token.startsWith("--")) continue;
-          refToken = token;
+        let refIdx = -1;
+        for (let i = 0; i < tokens.length; i += 1) {
+          if (tokens[i].startsWith("--")) continue;
+          refToken = tokens[i];
+          refIdx = i;
           break;
         }
-        const resolved = expandDefaultImageRef(refToken, argDefaults);
-        const inlineFallback = expandDefaultImageRef(refToken, new Map());
-        if (LATEST_TAG_RE.test(refToken) || LATEST_TAG_RE.test(resolved) || LATEST_TAG_RE.test(inlineFallback)) {
-          hits.push(`${filePath}:L${idx + 1}: ${codeOnly} (resolved: ${resolved || inlineFallback || refToken})`);
+        const resolvedMeta = expandDefaultImageRef(refToken, argDefaults);
+        const inlineMeta = expandDefaultImageRef(refToken, new Map());
+        const explicitLatest =
+          LATEST_TAG_RE.test(resolvedMeta.resolved)
+          || LATEST_TAG_RE.test(inlineMeta.resolved);
+        const implicitLatest =
+          (!resolvedMeta.hasUnresolvedVar && isMutableLatestImageRef(resolvedMeta.resolved, stages))
+          || (!inlineMeta.hasUnresolvedVar && isMutableLatestImageRef(inlineMeta.resolved, stages));
+        if (explicitLatest || implicitLatest) {
+          hits.push(`${filePath}:L${idx + 1}: ${codeOnly} (resolved: ${resolvedMeta.resolved || inlineMeta.resolved || refToken})`);
+        }
+        if (refIdx !== -1 && tokens[refIdx + 1]?.toUpperCase() === "AS" && tokens[refIdx + 2]) {
+          stages.add(tokens[refIdx + 2].toLowerCase());
         }
       }
     }
+  }
 
-    if (isCompose && /^image\s*:/i.test(codeOnly)) {
-      const rawValue = codeOnly.replace(/^image\s*:\s*/i, "");
-      const resolved = expandDefaultImageRef(rawValue);
-      if (LATEST_TAG_RE.test(unquote(rawValue)) || LATEST_TAG_RE.test(resolved)) {
-        hits.push(`${filePath}:L${idx + 1}: ${codeOnly} (resolved: ${resolved || rawValue})`);
+  if (isCompose) {
+    for (const { lineNo, codeOnly, rawValue } of extractComposeImageEntries(content)) {
+      const resolvedMeta = expandDefaultImageRef(rawValue);
+      const explicitLatest = LATEST_TAG_RE.test(resolvedMeta.resolved);
+      const implicitLatest = !resolvedMeta.hasUnresolvedVar && isMutableLatestImageRef(resolvedMeta.resolved);
+      if (explicitLatest || implicitLatest) {
+        hits.push(`${filePath}:L${lineNo}: ${codeOnly} (resolved: ${resolvedMeta.resolved || rawValue})`);
       }
     }
   }
@@ -235,6 +458,52 @@ test("生产 Dockerfile 与 docker-compose 不得引用可变 :latest 镜像标�
     findMutableLatestRefs(
       "deploy/docker-compose.prod.yml",
       "  postgres:\n    image: ${POSTGRES_IMAGE:-postgres:16-alpine}\n  web:\n    image: ${DEEPSONAR_WEB_IMAGE:?set digest ref, never :latest}\n",
+    ).length,
+    0,
+  );
+  // 隐式 latest（Dockerfile/Compose 缺省标签与摘要）、引号键、流式 YAML 映射，以及 scratch / 已有构建阶段 / digest 豁免
+  assert.equal(findMutableLatestRefs("deploy/Dockerfile.demo", "FROM alpine\n").length, 1);
+  assert.equal(findMutableLatestRefs("deploy/Dockerfile.demo", "FROM registry.internal:5000/team/app AS app\n").length, 1);
+  assert.equal(
+    findMutableLatestRefs("deploy/Dockerfile.demo", "ARG BASE=alpine\nFROM ${BASE} AS runtime\n").length,
+    1,
+  );
+  assert.equal(findMutableLatestRefs("deploy/Dockerfile.demo", "FROM ${BASE:-alpine}\n").length, 1);
+  assert.equal(
+    findMutableLatestRefs(
+      "deploy/Dockerfile.demo",
+      [
+        "FROM scratch",
+        "FROM docker.io/opensandbox/egress@sha256:754647d1dd87a177b53e724bfab15ca1d631251489b44283f3296e5423bcb67d AS base-stage",
+        "FROM base-stage AS final-stage",
+        "FROM --platform=$BUILDPLATFORM BASE-STAGE AS cross-stage",
+      ].join("\n"),
+    ).length,
+    0,
+  );
+  assert.equal(
+    findMutableLatestRefs("deploy/docker-compose.prod.yml", '  app:\n    "image": alpine:latest\n').length,
+    1,
+  );
+  assert.equal(
+    findMutableLatestRefs("deploy/docker-compose.prod.yml", "  app:\n    'image': alpine\n").length,
+    1,
+  );
+  assert.equal(
+    findMutableLatestRefs("deploy/docker-compose.prod.yml", "  app: {image: 'alpine:latest'}\n").length,
+    1,
+  );
+  assert.equal(
+    findMutableLatestRefs("deploy/docker-compose.prod.yml", '  app: { ports: ["80:80"], "image": "${APP_IMAGE:-alpine}" }\n').length,
+    1,
+  );
+  assert.equal(
+    findMutableLatestRefs(
+      "deploy/docker-compose.prod.yml",
+      [
+        "  app: { image: 'postgres:16-alpine', environment: { NOTE: \"image: alpine:latest\" } }",
+        "  pinned: { \"image\": \"ghcr.io/demo/app@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }",
+      ].join("\n"),
     ).length,
     0,
   );
