@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { StdinClosedBeforeWriteError } from "@deepsonar/runtime-sandbox";
+import { STDIN_CLOSED_BEFORE_WRITE_CODE, StdinClosedBeforeWriteError } from "@deepsonar/runtime-sandbox";
 import { deliverCanvasMessage, formatCanvasBroadcastMessage } from "./canvas-updates.js";
 
 test("Canvas 投递只在 send 成功后提交 injected", async () => {
@@ -69,6 +69,26 @@ test("#1671 Canvas 写前 stdin 已关闭时结算为 failed(not_sent)，发后�
   });
   assert.equal(postSendStatus, "unknown");
   assert.deepEqual(postSendOrder, ["send", "injected", "unknown"]);
+
+  // #1671 [P2]: 带相同 code 与 externalEffect 字段的普通 Error 不得被误认为写前证明，必须保持 unknown 且不重放。
+  const forgedOrder: string[] = [];
+  let forgedSends = 0;
+  const forgedStatus = await deliverCanvasMessage({
+    send: async () => {
+      forgedSends += 1;
+      forgedOrder.push("send");
+      throw Object.assign(new Error("agent stdin 已关闭，无法追加消息"), {
+        code: STDIN_CLOSED_BEFORE_WRITE_CODE,
+        externalEffect: false,
+      });
+    },
+    settleInjected: async () => { forgedOrder.push("injected"); },
+    settleNotSent: async () => { forgedOrder.push("not_sent"); },
+    settleUnknown: async () => { forgedOrder.push("unknown"); },
+  });
+  assert.equal(forgedStatus, "unknown");
+  assert.equal(forgedSends, 1);
+  assert.deepEqual(forgedOrder, ["send", "unknown"]);
 });
 
 test("跨角色画布广播显式标注 source_role 并区分线索交接与同角色去重", () => {

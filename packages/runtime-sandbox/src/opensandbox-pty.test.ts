@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer } from "node:http";
 import { runRealAgent } from "./runtime-agent.js";
-import { isStdinClosedBeforeWriteError } from "./runtime-host.js";
+import {
+  STDIN_CLOSED_BEFORE_WRITE_CODE,
+  StdinClosedBeforeWriteError,
+  isStdinClosedBeforeWriteError,
+} from "./runtime-host.js";
 import { createOpenSandboxRuntimeHost, type OpenSandboxSession } from "./opensandbox.js";
 import { ptyCheckpointOutputBlocksCapture, RuntimeProcessFailure } from "./runtime-process-diagnostic.js";
 import { classifyCliSessionResumeError } from "./runtime-error-classification.js";
@@ -947,4 +951,27 @@ test("#1671 runRealAgent detaches message intake before closeStdin and rejects l
   assert.deepEqual(events, ["closeMessageIntake", "closeStdin", "dispose"],
     "message intake must detach synchronously before closeStdin, while full dispose waits for finally");
   assert.equal(wsSendsAfterClose, 1, "only the terminal_result SIGTERM kill frame (zero stdin writes) may touch ws after closeStdin");
+});
+
+test("#1671 isStdinClosedBeforeWriteError rejects structural duck-typing and prototype spoofing", () => {
+  const genuine = new StdinClosedBeforeWriteError();
+  assert.equal(isStdinClosedBeforeWriteError(genuine), true);
+
+  const plainObject = { code: STDIN_CLOSED_BEFORE_WRITE_CODE, externalEffect: false };
+  const forgedError = Object.assign(new Error("agent stdin 已关闭，无法追加消息"), {
+    code: STDIN_CLOSED_BEFORE_WRITE_CODE,
+    externalEffect: false,
+  });
+  const spoofedProto = Object.setPrototypeOf(
+    Object.assign(new Error("spoofed"), { code: STDIN_CLOSED_BEFORE_WRITE_CODE, externalEffect: false }),
+    StdinClosedBeforeWriteError.prototype,
+  );
+  const forgedInstance = Object.create(StdinClosedBeforeWriteError.prototype);
+
+  assert.equal(isStdinClosedBeforeWriteError(plainObject), false);
+  assert.equal(isStdinClosedBeforeWriteError(forgedError), false);
+  assert.equal(isStdinClosedBeforeWriteError(spoofedProto), false);
+  assert.equal(isStdinClosedBeforeWriteError(forgedInstance), false);
+  assert.equal(isStdinClosedBeforeWriteError(null), false);
+  assert.equal(isStdinClosedBeforeWriteError(undefined), false);
 });
