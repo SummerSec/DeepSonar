@@ -20,7 +20,7 @@ import {
   parseTrafficSortDir,
   resolveAttribution,
 } from "./contract.js";
-import { queryTrafficEvidence } from "./store.js";
+import { ingestTrafficRecordIdempotent, queryTrafficEvidence } from "./store.js";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
 import os from "node:os";
@@ -406,7 +406,7 @@ test("traffic sort_dir validation fails closed and ingest route raises bodyLimit
   assert.equal(parseTrafficSortDir("ASC"), null);
   assert.equal(parseTrafficSortDir("random"), null);
 
-  assert.ok(TRAFFIC_AUDIT_INGEST_BODY_LIMIT_BYTES >= 16 * 1024 * 1024);
+  assert.ok(TRAFFIC_AUDIT_INGEST_BODY_LIMIT_BYTES >= 24 * 1024 * 1024);
   const routesSrc = readFileSync(new URL("./routes.ts", import.meta.url), "utf8");
   assert.match(
     routesSrc,
@@ -943,4 +943,62 @@ test("keyset cursor preserves microsecond ordering, rejects tampered/mismatched 
   assert.deepEqual(postPage2.items.map((i) => i.seq), [3, 4]);
   assert.equal(postPage2.has_more, true);
   assert.ok(postPage2.next_cursor);
+});
+
+test("ingestTrafficRecordIdempotent keeps zero-drop sessions active on target interrupted while degrading truncated and failing capture_failed", async () => {
+  const projectId = "11111111-1111-4111-8111-111111111111";
+  const canvasId = "canvas-session-status";
+  const jobId = "22222222-2222-4222-8222-222222222222";
+  const attemptId = "33333333-3333-4333-8333-333333333333";
+
+  async function runCase(captureStatus: "interrupted" | "truncated" | "capture_failed", seq: number) {
+    let sessionSqlValues: unknown[] = [];
+    const tx = Object.assign((strings: TemplateStringsArray, ...values: unknown[]) => {
+      const q = strings.join("?");
+      if (q.includes("FROM project_traffic_audit_policies")) {
+        return Promise.resolve([{ project_id: projectId, enabled: true, allow_tls_decryption: true, retention_days: 30, max_bytes_per_attempt: 64 * 1024 * 1024, max_bytes_per_project: 1024 * 1024 * 1024 }]);
+      }
+      if (q.includes("pg_advisory_xact_lock")) return Promise.resolve([]);
+      if (q.includes("FROM traffic_evidence_records") && q.includes("SELECT *")) return Promise.resolve([]);
+      if (q.includes("SELECT COALESCE(SUM(blob_bytes)")) return Promise.resolve([{ total: "0" }]);
+      if (q.includes("INSERT INTO traffic_evidence_records")) {
+        return Promise.resolve([{
+          id: `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}`,
+          project_id: projectId, canvas_id: canvasId, job_id: jobId, attempt_id: attemptId,
+          seq, agent_instance_id: "agent-1", agent_role: "explore", attribution_status: "verified",
+          traffic_class: "target", protocol: "https", capture_status: captureStatus, visibility_reason: "test_reason",
+          method: "GET", scheme: "https", target_host: "target.internal", target_port: 443, path_query: "/test",
+          status_code: null, observed_proxy_entry: null, observed_target_ip: null, observed_egress_ip: null,
+          path_evidence_json: { target_host: "target.internal", target_port: 443, dns_candidates: [], configured_proxy_hops: [], observed_proxy_entry: null, observed_target_ip: null, observed_egress_ip: null, evidence_sources: { dns: "unavailable", proxy_config: "unavailable", proxy_entry: "unavailable", target_ip: "unavailable", egress_ip: "unavailable" } },
+          dns_evidence_json: null, summary_json: {}, blob_key: null, blob_sha256: null, blob_bytes: 0,
+          retention_until: new Date("2027-01-15T00:00:00.000Z"), expires_at: new Date("2027-01-15T00:00:00.000Z"), deleted_at: null, deleted_by: null, deletion_reason: null,
+          observed_at: new Date("2026-12-16T12:00:00.000Z"), created_at: new Date("2026-12-16T12:00:00.000Z"),
+        }]);
+      }
+      if (q.includes("INSERT INTO traffic_capture_sessions")) {
+        sessionSqlValues = values;
+        return Promise.resolve([]);
+      }
+      return Promise.resolve([]);
+    }, { json: (v: unknown) => v }) as unknown as Parameters<typeof ingestTrafficRecordIdempotent>[1] extends { db?: infer D } ? D : never;
+    const mockDb = Object.assign(tx, {
+      begin: async <T>(fn: (txSql: typeof tx) => Promise<T>) => fn(tx),
+    }) as unknown as NonNullable<Parameters<typeof ingestTrafficRecordIdempotent>[1]>["db"];
+
+    await ingestTrafficRecordIdempotent({
+      projectId, canvasId, jobId, attemptId, seq,
+      agentInstanceId: "agent-1", agentRole: "explore", trafficClass: "target", protocol: "https",
+      captureStatus, visibilityReason: "test_reason", method: "GET", scheme: "https",
+      targetHost: "target.internal", targetPort: 443, pathQuery: "/test", statusCode: null,
+      observedAt: "2026-12-16T12:00:00.000Z",
+    }, { db: mockDb });
+    // Values layout in INSERT INTO traffic_capture_sessions:
+    // [0..6]=ids/mode, [7]=insertStatus, [8..13]=flags/counters/alerts,
+    // [14]=quotaHit(update), [15]=blobBytes(update), [16]=Boolean(quotaHit), [17]=isCaptureFailed, [18]=isTruncated
+    return { insertStatus: sessionSqlValues[7], isCaptureFailed: sessionSqlValues[17], isTruncated: sessionSqlValues[18] };
+  }
+
+  assert.deepEqual(await runCase("interrupted", 1), { insertStatus: "active", isCaptureFailed: false, isTruncated: false });
+  assert.deepEqual(await runCase("truncated", 2), { insertStatus: "incomplete", isCaptureFailed: false, isTruncated: true });
+  assert.deepEqual(await runCase("capture_failed", 3), { insertStatus: "failed", isCaptureFailed: true, isTruncated: false });
 });

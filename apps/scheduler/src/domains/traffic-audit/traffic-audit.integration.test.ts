@@ -1941,6 +1941,37 @@ for key, path, body in [("retry", "/p15-retry-only", b"retry-ok"), ("unknown", "
       });
       assert.equal(mixedCursorOffsetRes.statusCode, 400);
       assert.equal(mixedCursorOffsetRes.json().error_code, "INVALID_CURSOR");
+
+      // Target TLS handshake reset (interrupted, 0 drops, not truncated) keeps the zero-drop session complete/observed;
+      // a 7 MiB raw (~9.4 MiB base64 JSON) response ingests intact under the 24 MiB ceiling.
+      const interruptedAtt = randomUUID();
+      await sql`UPDATE job_attempts SET status = 'succeeded', phase = 'terminal' WHERE id = ${cursorAtt}`;
+      await sql`INSERT INTO job_attempts (id, job_id, attempt_no, status, phase) VALUES (${interruptedAtt}, ${jobA1}, 103, 'active', 'agent.ready')`;
+      await openTrafficCaptureSession({ projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: interruptedAtt, agentInstanceId: "audit:tls-reset", agentRole: "explore", captureMode: "mitmproxy_transparent", decryptionAuthorized: true }, sql);
+      const { token: interruptedToken } = issueTrafficAuditIngestToken({ projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: interruptedAtt, agentInstanceId: "audit:tls-reset", agentRole: "explore", maxBytes: 64 * 1024 * 1024 });
+      const largeBundleB64 = Buffer.alloc(7 * 1024 * 1024, 0x42).toString("base64");
+      const interruptedIngestRes = await app.inject({
+        method: "POST", url: `/internal/traffic-audit/v1/attempts/${interruptedAtt}/ingest`, headers: { authorization: `Bearer ${interruptedToken}` },
+        payload: {
+          records: [
+            { seq: 0, agent_instance_id: "audit:tls-reset", agent_role: "explore", traffic_class: "target", protocol: "https", capture_status: "interrupted", visibility_reason: "tls_handshake_failed:curl: (35) SSL_ERROR_SYSCALL", method: "GET", scheme: "https", target_host: "reset.lab.internal", target_port: 443, path_query: "/config.json", status_code: null, observed_at: "2026-12-16T12:03:00.000Z", raw_payload: { kind: "https", request: { method: "GET", url: "https://reset.lab.internal/config.json", headers: [], body_base64: "" }, response: null } },
+            { seq: 1, agent_instance_id: "audit:tls-reset", agent_role: "explore", traffic_class: "target", protocol: "https", capture_status: "complete", visibility_reason: null, method: "GET", scheme: "https", target_host: "bundle.lab.internal", target_port: 443, path_query: "/vendors.js.map", status_code: 200, observed_at: "2026-12-16T12:03:05.000Z", raw_payload: { kind: "https", request: { method: "GET", url: "https://bundle.lab.internal/vendors.js.map", headers: [], body_base64: "" }, response: { status_code: 200, headers: [["Content-Type", "application/json"]], body_base64: largeBundleB64 } } },
+          ],
+        },
+      });
+      assert.equal(interruptedIngestRes.statusCode, 200, interruptedIngestRes.payload);
+      assert.equal(interruptedIngestRes.json().ingested, 2);
+      await closeTrafficAuditAttempt(jobA1, interruptedAtt);
+      const interruptedQueryRes = await app.inject({ method: "GET", url: `/canvases/${canvasA1}/traffic?attempt_id=${interruptedAtt}`, headers: { authorization: tokenA.header } });
+      assert.equal(interruptedQueryRes.statusCode, 200, interruptedQueryRes.payload);
+      const interruptedQuery = interruptedQueryRes.json();
+      assert.equal(interruptedQuery.capture_state, "observed");
+      assert.equal(interruptedQuery.sessions[0].status, "complete");
+      assert.equal(interruptedQuery.sessions[0].records_dropped, 0);
+      const bySeqInt = new Map<number, { capture_status: string; has_raw_payload: boolean }>(interruptedQuery.items.map((i: { seq: number; capture_status: string; has_raw_payload: boolean }) => [i.seq, i]));
+      assert.equal(bySeqInt.get(0)?.capture_status, "interrupted");
+      assert.equal(bySeqInt.get(1)?.capture_status, "complete");
+      assert.equal(bySeqInt.get(1)?.has_raw_payload, true);
     } finally {
       targetServer.close();
       if (closeApp) await closeApp();
