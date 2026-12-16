@@ -121,9 +121,13 @@ test('existing PostgreSQL volume survives probe replacement with a Compose overr
   const config = JSON.parse(dc('config', '--format', 'json'));
   const mounts = config.services.postgres.volumes;
   const probe = mounts.find(v => v.target === bind.target);
+  // Compose can omit false flags from config --format json. Check the explicit
+  // policy in the source and reject an override that enables directory creation.
+  assert.equal(bind.bind.create_host_path, false);
+  assert.equal(probe.type, 'bind');
   assert.equal(probe.source, script);
   assert.equal(probe.read_only, true);
-  assert.equal(probe.bind.create_host_path, false);
+  assert.notEqual(probe.bind?.create_host_path, true);
   assert.equal(config.volumes[mounts.find(v => v.target === dataPath).source].name, volume);
   dc('up', '-d', '--wait', '--wait-timeout', '40', '--force-recreate', '--no-deps', 'postgres');
   const current = dc('ps', '-q', 'postgres');
