@@ -23,31 +23,58 @@ export function stripMarkdownFences(markdown: string): string {
   return lines.join("\n");
 }
 
-/** 按 GitHub 标题锚点规则生成片段标识（保留中英文与空格一一对应短横线）。 */
-export function githubHeadingSlug(heading: string): string {
-  return heading
+/** 按 Markdown 行内渲染语义提取标题纯文本：保留代码片段与标识符内的下划线，只剥离链接壳与成对强调标记。 */
+function renderHeadingInlineText(heading: string): string {
+  const codeSpans: string[] = [];
+  const withPlaceholders = heading.replace(/(`+)([\s\S]*?)\1/g, (_match, _ticks: string, code: string) => {
+    const index = codeSpans.push(code) - 1;
+    return `\u0000CODE${index}\u0000`;
+  });
+
+  let text = withPlaceholders
     .replace(/<[^>]+>/g, "")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/[`*_~]/g, "")
+    .replace(/~~([\s\S]+?)~~/g, "$1")
+    .replace(/(\*\*|\*)([^\s*](?:[\s\S]*?[^\s*])?)\1/g, "$2");
+
+  // 仅剥离词边界处的 _em_ / __strong__，保留标识符内部下划线（如 observed_shape）。
+  const underscoreEmphasis = /(^|[^\p{L}\p{N}_])(__?)(?=\S)(.+?)(?<=\S)\2(?=[^\p{L}\p{N}_]|$)/gu;
+  for (let prev = ""; prev !== text; ) {
+    prev = text;
+    text = text.replace(underscoreEmphasis, "$1$3");
+  }
+
+  return text.replace(/\u0000CODE(\d+)\u0000/g, (_match, idx: string) => codeSpans[Number(idx)] ?? "");
+}
+
+/** 按 GitHub 标题锚点规则生成片段标识（保留中英文、标识符下划线与空格一一对应短横线）。 */
+export function githubHeadingSlug(heading: string): string {
+  return renderHeadingInlineText(heading)
     .trim()
     .toLowerCase()
     .replace(/[^\p{L}\p{N} _-]/gu, "")
     .replace(/ /g, "-");
 }
 
-/** 提取文档所有可跳转的标题锚点与显式 HTML id/name 锚点（排除代码块）。 */
+/** 提取文档所有可跳转的标题锚点与显式 HTML id/name 锚点（排除代码块，按已占用完整锚点集合去重）。 */
 export function extractMarkdownAnchors(markdown: string): Set<string> {
   const body = stripMarkdownFences(markdown);
-  const seen = new Map<string, number>();
+  const occurrences = new Map<string, number>();
   const anchors = new Set<string>();
   for (const line of body.split("\n")) {
     const heading = /^#{1,6}\s+(.+?)\s*#*\s*$/.exec(line);
     if (heading) {
       const base = githubHeadingSlug(heading[1]!);
       if (base) {
-        const count = seen.get(base) ?? 0;
-        seen.set(base, count + 1);
-        anchors.add(count === 0 ? base : `${base}-${count}`);
+        let suffix = occurrences.get(base) ?? 0;
+        let candidate = suffix === 0 ? base : `${base}-${suffix}`;
+        while (anchors.has(candidate)) {
+          suffix += 1;
+          candidate = `${base}-${suffix}`;
+        }
+        occurrences.set(base, suffix + 1);
+        anchors.add(candidate);
       }
     }
     for (const explicit of line.matchAll(/<a\s+[^>]*(?:id|name)=["']([^"']+)["']/gi)) {
@@ -59,34 +86,22 @@ export function extractMarkdownAnchors(markdown: string): Set<string> {
 
 const UNATTRIBUTED_DEFAULT_RE = /(?:本\s*PR\s*基线默认|当前默认)\s*\d+/g;
 const BASELINE_ATTRIBUTION_RE = /(?:\b\d{4}-\d{2}-\d{2}\b|\bmain\s+`?[0-9a-f]{7,40}`?)/i;
-const CODE_SOURCE_EXT_RE = /\.(?:[cm]?[jt]sx?|py|sql|json|ya?ml|toml|sh|ps1)$/i;
 
-/** 判断同一分句是否直接链接或引用了仓库代码/配置源文件（排除外部 URL、HTTP 路径、页内锚点与普通 .md 文档）。 */
-function hasCodeConstantReference(clause: string): boolean {
-  for (const match of clause.matchAll(/\[[^\]]+\]\((?:<([^>\r\n]+)>|([^)\s]+))(?:\s+"[^"]*")?\)/g)) {
-    const rawTarget = (match[1] ?? match[2] ?? "").trim();
-    if (!rawTarget || rawTarget.startsWith("#") || rawTarget.startsWith("/") || /^[a-z][a-z0-9+.-]*:/i.test(rawTarget)) continue;
-    const filePart = rawTarget.split(/[?#]/)[0] ?? "";
-    if (CODE_SOURCE_EXT_RE.test(filePart)) return true;
-  }
-  for (const match of clause.matchAll(/`([^`\r\n]+)`/g)) {
-    const token = match[1]!.trim();
-    if (!token.includes("/") || token.startsWith("/") || /\s/.test(token) || token.includes("://")) continue;
-    const filePart = token.split(/[?#]/)[0]!.replace(/:[0-9]+(?::[0-9]+)?$/, "");
-    if (CODE_SOURCE_EXT_RE.test(filePart)) return true;
-  }
-  return false;
-}
-
-/** 检出缺少核对基线（日期 / main SHA）且未同句引用仓库代码常量文件的「本 PR 基线默认 N / 当前默认 N」写法。 */
+/**
+ * 检出缺少核对基线（日期或 main SHA）的「本 PR 基线默认 N / 当前默认 N」写法。
+ * 与 docs/architecture/11-engineering-specs.md §5 保持一致：
+ * 写出具体可变数字时同句必须注明 YYYY-MM-DD 或 main <sha>；不复制数字时才可仅链接代码或权威文档。
+ * 匹配前剥离行内反引号与星号强调，避免 `5` 或 **5** 绕过检出。
+ */
 export function findUnattributedDefaultNumbers(markdown: string): string[] {
   const hits: string[] = [];
   for (const line of stripMarkdownFences(markdown).split("\n")) {
     if (/禁止写|「[^」]*(?:本\s*PR\s*基线默认|当前默认)/.test(line)) continue;
     for (const clause of line.split(/[。！？；;]/)) {
-      const matches = [...clause.matchAll(UNATTRIBUTED_DEFAULT_RE)];
+      const normalized = clause.replace(/[`*]/g, "");
+      const matches = [...normalized.matchAll(UNATTRIBUTED_DEFAULT_RE)];
       if (!matches.length) continue;
-      if (BASELINE_ATTRIBUTION_RE.test(clause) || hasCodeConstantReference(clause)) continue;
+      if (BASELINE_ATTRIBUTION_RE.test(clause)) continue;
       for (const match of matches) hits.push(match[0]);
     }
   }

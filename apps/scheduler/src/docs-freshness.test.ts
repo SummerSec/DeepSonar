@@ -296,43 +296,65 @@ test("#696 文档里的相对链接都有目标文件且章节锚点有效", () 
 test("GitHub 标题锚点与无归属默认数字规则单测覆盖正反例", () => {
   assert.equal(githubHeadingSlug("Issue / PR 的人类介入标记"), "issue--pr-的人类介入标记");
   assert.equal(githubHeadingSlug("Pi 单次模型失败与内部重试边界（#1072 / #1545）"), "pi-单次模型失败与内部重试边界1072--1545");
+  assert.equal(githubHeadingSlug("FR-CTRL-003 `observed_shape` 脱敏"), "fr-ctrl-003-observed_shape-脱敏");
+  assert.equal(githubHeadingSlug("FR-CTRL-003 observed_shape 脱敏"), "fr-ctrl-003-observed_shape-脱敏");
+  assert.equal(githubHeadingSlug("_强调_ 与 **粗体** `foo_bar`"), "强调-与-粗体-foo_bar");
+
   const anchors = extractMarkdownAnchors([
     "# 总览",
-    "## 重复标题",
-    "## 重复标题",
+    "## Foo",
+    "## Foo",
+    "## Foo-1",
     '<a id="custom-anchor"></a>',
     "```md",
     "## 围栏里的标题",
     "```",
   ].join("\n"));
   assert.ok(anchors.has("总览"));
-  assert.ok(anchors.has("重复标题"));
-  assert.ok(anchors.has("重复标题-1"));
+  assert.ok(anchors.has("foo"));
+  assert.ok(anchors.has("foo-1"));
+  assert.ok(anchors.has("foo-1-1"));
   assert.ok(anchors.has("custom-anchor"));
   assert.ok(!anchors.has("围栏里的标题"));
 
-  assert.deepEqual(findUnattributedDefaultNumbers("本 PR 基线默认 30 秒\n当前默认 5 次"), ["本 PR 基线默认 30", "当前默认 5"]);
+  const collisionAnchors = extractMarkdownAnchors(["## Foo-1", "## Foo", "## Foo"].join("\n"));
+  assert.deepEqual([...collisionAnchors].sort(), ["foo", "foo-1", "foo-2"]);
+
   assert.deepEqual(findUnattributedDefaultNumbers([
     "当前默认 5 次（核对 2026-12-15）",
     "本 PR 基线默认 30（main `44f06c02`）",
-    "当前默认 5 次（见 [config.ts](apps/scheduler/src/config.ts#L12)）",
-    "当前默认 5 次，定义见 `apps/scheduler/src/config.ts`",
+    "当前默认次数见 [config.ts](apps/scheduler/src/config.ts)",
     "上限详见 [USAGE_LIMITS.md](docs/USAGE_LIMITS.md)",
     "```md",
     "当前默认 9",
     "```",
   ].join("\n")), []);
   assert.deepEqual(findUnattributedDefaultNumbers([
-    "当前默认 5 次（见 [外部说明](https://example.invalid/config.ts)）",
-    "当前默认 6 次（见 [设计文档](DESIGN.md)）",
-    "当前默认 7 次（见 [目录](docs/README.md)）",
-    "当前默认 8 次（见 [上节](#overview)）",
-    "当前默认 9 次（接口 `/openapi.json` 或 `GET /api/v1/config.json`）",
-    "当前默认 5 次（见 [config.ts](apps/scheduler/src/config.ts)）；另一项当前默认 10 次",
-  ].join("\n")), ["当前默认 5", "当前默认 6", "当前默认 7", "当前默认 8", "当前默认 9", "当前默认 10"]);
+    "本 PR 基线默认 30 秒",
+    "当前默认 5 次",
+    "当前默认 `5` 次",
+    "当前默认 **5** 次",
+    "本 PR 基线默认 `30` 秒",
+    "当前默认 5 次，见 `apps/not-a-real-path/config.ts`",
+    "当前默认 6 次（见 [config.ts](apps/scheduler/src/config.ts)）",
+    "当前默认 7 次（见 [外部说明](https://example.invalid/config.ts)）",
+    "当前默认 8 次（见 [目录](docs/README.md)）",
+    "当前默认 5 次（核对 2026-12-15）；另一项当前默认 10 次",
+  ].join("\n")), [
+    "本 PR 基线默认 30",
+    "当前默认 5",
+    "当前默认 5",
+    "当前默认 5",
+    "本 PR 基线默认 30",
+    "当前默认 5",
+    "当前默认 6",
+    "当前默认 7",
+    "当前默认 8",
+    "当前默认 10",
+  ]);
 });
 
-test("文档不得写缺少核对基线或代码常量引用的「本 PR 基线默认 N / 当前默认 N」", () => {
+test("文档不得写缺少核对基线的「本 PR 基线默认 N / 当前默认 N」", () => {
   const offenders: string[] = [];
   for (const file of docFiles()) {
     if (HISTORICAL_DOCS.has(file)) continue;
@@ -343,7 +365,7 @@ test("文档不得写缺少核对基线或代码常量引用的「本 PR 基线�
   assert.deepEqual(
     [...new Set(offenders)].sort(),
     [],
-    "可变默认数字必须在同句注明核对基线（YYYY-MM-DD 或 main <sha>）或链接仓库代码常量文件",
+    "写出具体可变默认数字时同句必须注明核对基线（YYYY-MM-DD 或 main <sha>），不复制数字时才可仅链接代码或权威文档（见 docs/architecture/11-engineering-specs.md §5）",
   );
 });
 
