@@ -86,22 +86,24 @@ export function extractMarkdownAnchors(markdown: string): Set<string> {
 
 const UNATTRIBUTED_DEFAULT_RE = /(?:本\s*PR\s*基线默认|当前默认)\s*\d+/g;
 const BASELINE_ATTRIBUTION_RE = /(?:\b\d{4}-\d{2}-\d{2}\b|\bmain\s+`?[0-9a-f]{7,40}`?)/i;
+const QUOTED_EXAMPLE_SPAN_RE = /(?:禁止(?:使用|写)|(?:正|反|引用)?示例|反例|引用原文)\s*[:：]?\s*(?:(?:「[^」\n]*」|“[^”\n]*”|"[^"\n]*")(?:[、,，/\s]*(?:或|与|和)?\s*)?)+/g;
 
 /**
  * 检出缺少核对基线（日期或 main SHA）的「本 PR 基线默认 N / 当前默认 N」写法。
  * 与 docs/architecture/11-engineering-specs.md §5 保持一致：
  * 写出具体可变数字时同句必须注明 YYYY-MM-DD 或 main <sha>；不复制数字时才可仅链接代码或权威文档。
+ * 仅剥离显式标注的带引号示例/禁写片段，绝不跳过同一行或同一句中的正常正文；
  * 匹配前剥离行内反引号与星号强调，避免 `5` 或 **5** 绕过检出。
  */
 export function findUnattributedDefaultNumbers(markdown: string): string[] {
   const hits: string[] = [];
   for (const line of stripMarkdownFences(markdown).split("\n")) {
-    if (/禁止写|「[^」]*(?:本\s*PR\s*基线默认|当前默认)/.test(line)) continue;
     for (const clause of line.split(/[。！？；;]/)) {
-      const normalized = clause.replace(/[`*]/g, "");
+      const withoutExamples = clause.replace(QUOTED_EXAMPLE_SPAN_RE, "");
+      const normalized = withoutExamples.replace(/[`*]/g, "");
       const matches = [...normalized.matchAll(UNATTRIBUTED_DEFAULT_RE)];
       if (!matches.length) continue;
-      if (BASELINE_ATTRIBUTION_RE.test(clause)) continue;
+      if (BASELINE_ATTRIBUTION_RE.test(withoutExamples)) continue;
       for (const match of matches) hits.push(match[0]);
     }
   }
