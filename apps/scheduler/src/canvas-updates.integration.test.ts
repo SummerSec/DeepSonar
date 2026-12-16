@@ -179,7 +179,7 @@ test("Canvas 同目标并发建账只重试已回滚的意图，不重发未知�
     assert.equal(forgedRow.delivery_status, "unknown");
     assert.equal(forgedRow.delivered_at, null);
     assert.equal(forgedRow.status, "unknown");
-    assert.equal(forgedRow.settlement_json, null);
+    assert.deepEqual(forgedRow.settlement_json, { result: "unknown_effect" });
     unsubscribeForged();
   } finally {
     await sql.end({ timeout: 2 });
