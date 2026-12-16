@@ -1,7 +1,7 @@
 # 05 构建块与所有权
 
 > 状态：**as-built**（#741）。列出四个应用、三个共享包和 Scheduler 域的责任边界及依赖方向；领域状态机由专题文档维护。
-> 同步日期：2026-12-15
+> 同步日期：2026-12-16
 
 构建块按照“入口组装、领域负责规则、基础设施负责外部效果”分层。所有权以目录、注册入口和运行时依赖为事实；完整 bounded-context 说明见 [ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -74,7 +74,7 @@ flowchart LR
 | `role-runtime-snapshot` | 创建期 CLI、Provider、技能、镜像、网络、凭据和 knobs 快照 | → dispatcher、job-attempt；不拥有 Job 状态 |
 | `runtime-image` | 运行时镜像目录、摘要、渠道、扫描和信任关联 | → image-admission、runtime snapshot、sandbox |
 | `settings` | 平台配置和 guardrail 默认值 | → config、platform-claims、audit |
-| `shared-assets` | 内容寻址、版本、作用域、配额、作业绑定与原引用校验 | → canvas、dispatcher、evidence |
+| `shared-assets` | 内容寻址、版本、作用域、配额、作业绑定、原引用校验和[人用目录分类](../SHARED_ASSET_BLOB_STORE.md#目录分类和更新)。域内识别、补算和更正共用版本写入约束。Web 只提交选择，Scheduler 计算有效值 | → canvas、dispatcher、evidence |
 | `skill-source` | Skill 来源、trusted/enabled 状态、选择和内容 hash | → platform-api、extension-materialization |
 | `stream` | WS ticket、Evidence catch-up、过程流可见性和背压 | → evidence、auth、job-lifecycle |
 | `system` | 健康、schema/启动检查和系统级装配 | → 所有应用基础设施 |

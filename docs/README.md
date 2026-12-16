@@ -1,7 +1,7 @@
 # DeepSonar 文档索引
 
 > 状态：**现行文档与历史资料索引**。代码实现、工程验收、独立质量验收与正式发行分别记录。
-> 同步日期：2026-12-15
+> 同步日期：2026-12-16
 
 | 你要解决的问题 | 阅读顺序 |
 | --- | --- |
@@ -73,6 +73,7 @@
 | [数据库操作](../database/README.md)、[候选库回收](../deploy/GENERATION_GC.md) | 基线重建、验证与安全回收；当前 schema 编号查[代码](../apps/scheduler/src/schema-version.ts)。 |
 | [发布与运行镜像](RELEASE_RUNTIME_IMAGES.md)、[失败发布恢复](runbooks/failed-release-tag-recovery.md)、[镜像目录](RUNTIME_IMAGE_REGISTRY_CONTRACT.md)、[退役](DEPRECATIONS.md) | 发布硬门、不可变产物、失败 tag 应急恢复、签名、镜像准入与退休边界。独立核对正式发行与生产部署。 |
 | [运行镜像治理](RUNTIME_IMAGE_GOVERNANCE_979.md)、[契约部署与自检](RUNTIME_IMAGE_CONTRACT_DEPLOY.md)、[角色镜像矩阵](RUNTIME_ROLE_IMAGE_MATRIX.md)、[工具链](RUNTIME_TEST_TOOLCHAINS.md)、[工具手册](RUNTIME_TOOL_MANUALS.md) | 镜像角色、构建前置、部署生效与启动校验、验证工具及离线说明书。 |
+| [共享文件分类和更新](SHARED_ASSET_BLOB_STORE.md#目录分类和更新) | 上传和更新文件、按多个领域查阅、纠正建议、处理并发冲突。首版只改人用目录。 |
 | [OpenSandbox](OPENSANDBOX_1_2_UPGRADE.md)、[共享资产](SHARED_ASSET_BLOB_STORE.md)、[消息附件](SHARED_ASSET_BLOB_STORE.md#按原消息查阅附件1649)、[报告引用](SHARED_ASSET_BLOB_STORE.md#按报告版本复查)、[跨实例迁移](SHARED_ASSET_BLOB_STORE.md#跨实例带走引用或原件)、[历史卷归属核对](SHARED_ASSET_BLOB_STORE.md#历史-docker-卷只读归属核对1489)、[镜像部分拉取失败](runbooks/runtime-image-pull-partial-failure.md) | SDK、鉴权与创建熔断；[1.3.1 Server 升级与恢复边界](OPENSANDBOX_1_2_UPGRADE.md#server-131-升级与-linux-宿主端口冲突验收1645)及 [1.3.0 验收](OPENSANDBOX_1_2_UPGRADE.md#正式版-130-兼容性验收1485)；资源准入、共享卷归属和恢复操作。 |
 | [CI 成本验收](CI_COST_ACCEPTANCE_992.md)、[运行镜像构建量测](RUNTIME_BUILD_TIMING.md)、[集成测试池收尾](INTEGRATION_POOL_TEARDOWN.md) | 测试分片和构建样本的观测范围；不以少量样本推导提速或替代验收。 |
 
