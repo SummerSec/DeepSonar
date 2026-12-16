@@ -300,9 +300,14 @@ test("only completion requires revision; completion and Plan operations offer re
   assert.equal(progress.get.parameters.some((p: any) => p.name === "receipt_key"), false);
   for(const operation of ["submit_hub_decision", "request_human"]) {
     const path=paths[`/control/v1/jobs/{jobId}/operations/${operation}`];
-    assert.equal(path.get.parameters.find((p:any)=>p.name==="receipt_key").required,false);
+    const receiptParam = path.get.parameters.find((p:any)=>p.name==="receipt_key");
+    assert.equal(receiptParam.required,false);
+    assert.match(receiptParam.description, /404.*never authorizes replaying with a new Idempotency-Key/i);
     assert.equal(path.post.parameters.some((p:any)=>p.name==="X-DeepSonar-Proposal-Revision"),false);
   }
+  const hubPost = paths["/control/v1/jobs/{jobId}/operations/submit_hub_decision"].post;
+  assert.match(hubPost.description, /payload_file must be the only top-level field/i);
+  assert.match(hubPost.description, /expected_revision/i);
 });
 
 

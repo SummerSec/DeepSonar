@@ -166,9 +166,21 @@ type ZodIssueLike = {
   maximum?: number | bigint;
   minimum?: number | bigint;
   expected?: unknown;
+  params?: Record<string, unknown>;
 };
 
+function isPayloadFileExclusiveIssue(issue: ZodIssueLike): boolean {
+  return issue.code === "custom" && issue.params?.kind === "payload_file_exclusive";
+}
+
 function expectedFromZodIssue(issue: ZodIssueLike, operation: string, path: string | undefined): unknown {
+  if (isPayloadFileExclusiveIssue(issue)) {
+    return {
+      kind: "payload_file_exclusive",
+      allowed_top_level_fields: ["payload_file"],
+      ...(path ? { move_inside_file: path } : {}),
+    };
+  }
   if (isUtf8ByteLimitIssue(issue, operation, path)) {
     return {
       kind: "utf8_bytes_max",
@@ -192,6 +204,9 @@ function isUtf8ByteLimitIssue(issue: ZodIssueLike, operation: string, path: stri
 }
 
 function sanitizedZodMessage(issue: ZodIssueLike, operation: string, path: string | undefined, expected: unknown): string {
+  if (isPayloadFileExclusiveIssue(issue)) {
+    return `payload_file 必须是唯一顶层字段。请将 ${path ?? "其他字段"} 放进 JSON 文件内部。本次拒绝只说明本次输入未执行。`;
+  }
   if (isUtf8ByteLimitIssue(issue, operation, path)) {
     const max = expected && typeof expected === "object" && "max" in expected
       ? Number((expected as { max: number }).max)
@@ -247,6 +262,10 @@ function nextActionFor(input: {
   }
   if (input.code === "graph_query_budget_exceeded") {
     return "收窄查询或改用 overview；不要试图一次拉全图。预算耗尽后停止 graph_query。";
+  }
+  if (input.expected && typeof input.expected === "object" && input.expected !== null && "kind" in input.expected
+    && (input.expected as { kind?: string }).kind === "payload_file_exclusive") {
+    return `外层仅保留 {"payload_file":"<relative-path>"}，将 ${input.path ?? "其他字段"} 写入该 JSON 文件顶层。若先前提交的结果仍未知，停止并对账，不得自动重试或换 key 重放。`;
   }
   if (input.expected && typeof input.expected === "object" && input.expected !== null && "kind" in input.expected
     && (input.expected as { kind?: string }).kind === "utf8_bytes_max") {

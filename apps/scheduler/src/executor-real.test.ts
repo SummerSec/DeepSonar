@@ -187,6 +187,86 @@ test("payload_file expansion uses the semantic byte ceiling and returns stable r
       && error.retryable
       && error.path === "payload_file",
   );
+
+  let multiFieldReads = 0;
+  await assert.rejects(
+    expandWorkspacePayloadFile("submit_hub_decision", {
+      payload_file: "example.json",
+      expected_revision: "hrev:0000000000000000",
+    }, {
+      async readWorkspaceFile() {
+        multiFieldReads++;
+        return Buffer.from("{}");
+      },
+    }),
+    (error: unknown) => error instanceof ControlInputError
+      && error.code === "invalid_payload"
+      && error.retryable
+      && error.path === "payload_file",
+  );
+  assert.equal(multiFieldReads, 0, "multi-field payload_file input must fail before reading workspace file");
+
+  let validReads = 0;
+  const expandedDecision = await expandWorkspacePayloadFile("submit_hub_decision", { payload_file: "example.json" }, {
+    async readWorkspaceFile(path) {
+      validReads++;
+      assert.equal(path, "/workspace/example.json");
+      return Buffer.from(JSON.stringify({
+        expected_revision: "hrev:0000000000000000",
+        complete: { from: [], description: "All scoped checks completed cleanly." },
+      }));
+    },
+  });
+  assert.equal(validReads, 1);
+  assert.deepEqual(expandedDecision, {
+    expected_revision: "hrev:0000000000000000",
+    complete: { from: [], description: "All scoped checks completed cleanly." },
+  });
+});
+
+test("resolve-phase ControlInputError preserves stable host diagnostic code while unknown errors stay unclassified", async () => {
+  const { controlInputRuntimeRejection } = await import("./executor-real.js");
+  const { PlatformRuntimeHandlerError } = await import("./domains/platform-api/registry.js");
+  const normalized: Record<string, unknown>[] = [];
+  const diagnostics = createCompletionFailureDiagnostics({
+    jobId: "00000000-0000-4000-8000-000000000165",
+    attemptId: "00000000-0000-4000-8000-000000000166",
+    snapshot: { name: "hub_reason" },
+    writer: { async appendNormalized(event) { normalized.push(event); return 1; } },
+    database: Object.assign(async () => [], {}) as never,
+  });
+  const resolveHandler = diagnostics.wrapControlHandler(async (context) => {
+    try {
+      return {
+        resolved_plan_input: await expandWorkspacePayloadFile("submit_hub_decision", context.input, {
+          async readWorkspaceFile() { throw new Error("ENOENT"); },
+        }),
+      };
+    } catch (error) {
+      if (error instanceof ControlInputError) throw controlInputRuntimeRejection(error);
+      throw error;
+    }
+  });
+  await assert.rejects(
+    resolveHandler({
+      jobId: "00000000-0000-4000-8000-000000000165",
+      projectId: "00000000-0000-4000-8000-000000000167",
+      canvasId: "00000000-0000-4000-8000-000000000168",
+      operationId: "submit_hub_decision",
+      input: { payload_file: "missing.json" },
+      eventId: "00000000-0000-4000-8000-000000000169",
+      tokenId: "00000000-0000-4000-8000-000000000170",
+      idempotencyKey: "00000000-0000-4000-8000-000000000169",
+      planPhase: "resolve",
+    }),
+    (error: unknown) => error instanceof PlatformRuntimeHandlerError
+      && error.code === "OPERATION_REJECTED"
+      && error.rejection?.statusCode === 422
+      && error.rejection?.errorCode === "invalid_payload"
+      && error.rejection?.path === "payload_file",
+  );
+  await diagnostics.capture({ phase: "completion_missing", host_done_observed: false });
+  assert.equal((normalized.at(-1)?.last_host_rejection as { code?: string })?.code, "invalid_payload");
 });
 
 test("共享资产已知业务与唯一冲突转换为可重试控制错误，基础设施故障保持失败关闭", () => {
