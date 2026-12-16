@@ -8,7 +8,7 @@ description: 在 DeepSonar 前端引入、查询和规范使用 Kubai Icons（ku
 
 # Kubai Icons 选型与动效规范
 
-> 专属资产边界（`DeepSonarMark.tsx`、`BusinessIcons.tsx`、`CliBadge.tsx`、`nodes.tsx`）、仅允许 `kubai-icons-react`、禁止硬编码 `color` 与装饰图标禁止传 `title` 已由 `apps/web/src/kubai-icons-policy.test.ts`（`pnpm ci:unit:web-facts`）强制校验。
+> 专属资产边界（`DeepSonarMark.tsx`、`BusinessIcons.tsx`、`CliBadge.tsx`、`nodes.tsx`）、仅允许 `kubai-icons-react`、禁止硬编码脱离主题的 `color` 与在带名称交互控件内传装饰性 `title` 已由 `apps/web/src/kubai-icons-policy.test.ts`（`pnpm ci:unit:web-facts`）通过 TypeScript AST 强制校验。
 
 ## 选型与交互规则
 
