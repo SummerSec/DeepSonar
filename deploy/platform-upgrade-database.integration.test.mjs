@@ -3,6 +3,11 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
+import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createDatabaseFence, databaseIdentity } from './platform-upgrade-database.mjs';
 
 // Explicit opt-in: this suite creates and removes only its unique disposable PG container.
@@ -46,6 +51,105 @@ test('PostgreSQL stays healthy across role switch and rollback without rejected 
   } finally {
     run('rm', '-f', name);
   }
+});
+
+test('existing PostgreSQL volume survives probe replacement with a Compose override (#1663)', {
+  skip: !enabled, timeout: 150_000,
+}, async t => {
+  const require = createRequire(new URL('../apps/scheduler/package.json', import.meta.url));
+  const yaml = require('yaml');
+  const { services } = yaml.parse(await readFile(new URL('./docker-compose.prod.yml', import.meta.url), 'utf8'));
+  const cwd = await mkdtemp(join(tmpdir(), 'pg-probe-replace-'));
+  const project = `probe-${randomBytes(8).toString('hex')}`;
+  const image = 'postgres:16-alpine';
+  const runtime = databaseIdentity('ds_runtime');
+  const env = { ...process.env, POSTGRES_PASSWORD: randomBytes(24).toString('hex'),
+    DEEPSONAR_DATABASE_USER: runtime.role, DEEPSONAR_DATABASE_PASSWORD: runtime.password, DEEPSONAR_DATABASE_NAME: 'deepsonar' };
+  const run = (args, input) => execFileSync('docker', args, {
+    cwd, env, input, encoding: 'utf8', stdio: 'pipe', timeout: 60_000,
+  }).trim();
+  const files = ['-f', 'compose.yml', '-f', 'site.yml'];
+  const dc = (...args) => run(['compose', '-p', project, ...files, ...args]);
+  const inspect = (id, field) => JSON.parse(run(['inspect', '--format', `{{json .${field}}}`, id]));
+  const logs = id => {
+    const result = spawnSync('docker', ['logs', id], { encoding: 'utf8', timeout: 10_000 });
+    assert.equal(result.status, 0);
+    return result.stdout + result.stderr;
+  };
+  const pg = { ...services.postgres, image, ports: ['127.0.0.1::5432'],
+    healthcheck: { ...services.postgres.healthcheck, interval: '1s' } };
+  const setup = async (server, override) => {
+    await writeFile(join(cwd, 'compose.yml'), yaml.stringify({
+      services: { postgres: server, backup: { ...services.backup, image },
+        scheduler: { image, environment: { DATABASE_URL: services.scheduler.environment.DATABASE_URL } } },
+      networks: { deepsonar: {} }, volumes: { postgres_data: {}, backup_data: {} },
+    }));
+    await writeFile(join(cwd, 'site.yml'), yaml.stringify({ services: { postgres: override } }));
+  };
+  const dataPath = '/var/lib/postgresql/data';
+  const dataVolume = id => inspect(id, 'Mounts').find(m => m.Destination === dataPath)?.Name;
+  const oldTest = ['CMD-SHELL', 'pg_isready -U deepsonar -d deepsonar'];
+  await setup({ ...pg, volumes: [`postgres_data:${dataPath}`], healthcheck: { test: oldTest, interval: '1s' } }, {});
+  t.after(async () => {
+    try { dc('down', '--volumes'); } finally { await rm(cwd, { recursive: true, force: true }); }
+  });
+  dc('up', '-d', '--wait', '--wait-timeout', '40', 'postgres');
+  const old = dc('ps', '-q', 'postgres');
+  const volume = dataVolume(old);
+  assert.equal(volume, `${project}_postgres_data`);
+  assert.deepEqual(inspect(old, 'Config.Healthcheck.Test'), oldTest);
+  // The old socket probe can pass during the entrypoint's temporary server.
+  dc('exec', '-T', 'postgres', 'sh', '-ec',
+    'for i in $(seq 1 30); do pg_isready -qh 127.0.0.1 -U deepsonar -d deepsonar && exit 0; sleep 1; done; exit 1');
+  const marker = randomBytes(16).toString('hex');
+  run(['exec', '-i', old, 'psql', '-Xq', '-v', 'ON_ERROR_STOP=1', '-U', 'deepsonar', '-d', 'deepsonar'], `
+    CREATE ROLE "${runtime.role}" LOGIN PASSWORD '${runtime.password}';
+    CREATE TABLE probe_marker(value text);
+    INSERT INTO probe_marker VALUES ('${marker}');
+    GRANT SELECT ON probe_marker TO "${runtime.role}";
+    ALTER ROLE deepsonar NOLOGIN;`);
+  for (let i = 0; i < 30 && !logs(old).includes('is not permitted to log in'); i++) await delay(250);
+  assert.match(logs(old), /FATAL:.*role "deepsonar" is not permitted to log in/);
+  assert.equal(inspect(old, 'State.Health.Status'), 'healthy');
+
+  // Resolve the actual -f override before replacing anything. Only this disposable
+  // project is recreated; the maintenance controller never restarts PostgreSQL.
+  const script = join(cwd, 'site-probe.sh');
+  await copyFile(new URL('./postgres-ready.sh', import.meta.url), script);
+  const bind = pg.volumes.find(v => v.type === 'bind');
+  await setup(pg, { volumes: [{ ...bind, source: './site-probe.sh' }] });
+  const config = JSON.parse(dc('config', '--format', 'json'));
+  const mounts = config.services.postgres.volumes;
+  const probe = mounts.find(v => v.target === bind.target);
+  assert.equal(probe.source, script);
+  assert.equal(probe.read_only, true);
+  assert.equal(probe.bind.create_host_path, false);
+  assert.equal(config.volumes[mounts.find(v => v.target === dataPath).source].name, volume);
+  dc('up', '-d', '--wait', '--wait-timeout', '40', '--force-recreate', '--no-deps', 'postgres');
+  const current = dc('ps', '-q', 'postgres');
+  assert.notEqual(current, old);
+  assert.equal(dataVolume(current), volume);
+  const mounted = inspect(current, 'Mounts').find(v => v.Destination === bind.target);
+  assert.equal(mounted.Source, script);
+  assert.equal(mounted.RW, false);
+  assert.deepEqual(inspect(current, 'Config.Healthcheck.Test'), pg.healthcheck.test);
+  const url = new URL(config.services.scheduler.environment.DATABASE_URL);
+  url.hostname = '127.0.0.1';
+  url.port = dc('port', 'postgres', '5432').split(':').at(-1);
+  const app = require('postgres')(url.href, { max: 1, connect_timeout: 5 });
+  try {
+    const [row] = await app`SELECT current_user, value, (SELECT rolcanlogin FROM pg_roles WHERE rolname='deepsonar') AS old_login FROM probe_marker`;
+    assert.deepEqual(row, { current_user: runtime.role, value: marker, old_login: false });
+  } finally { await app.end({ timeout: 2 }); }
+  dc('up', '-d', '--no-deps', 'backup');
+  for (let i = 0; i < 60 && !dc('logs', 'backup').includes('[backup] done'); i++) await delay(250);
+  assert.match(dc('logs', 'backup'), /\[backup\] done/);
+  assert.ok(dc('exec', '-T', 'backup', 'sh', '-ec', 'gzip -dc /backups/*.sql.gz').includes(marker));
+  const successes = () => inspect(current, 'State.Health.Log').filter(entry => entry.ExitCode === 0).length;
+  for (let i = 0; i < 40 && successes() < 3; i++) await delay(250);
+  assert.ok(successes() >= 3);
+  assert.equal(inspect(current, 'State.Health.Status'), 'healthy');
+  assert.doesNotMatch(logs(current), /FATAL:.*(?:role|authentication failed)/i);
 });
 
 test('isolated PostgreSQL role fencing, DML-only generation and interruption retries', {skip: !enabled}, async () => {

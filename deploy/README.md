@@ -29,6 +29,8 @@ DEEPSONAR_IMAGE_ADMISSION_IMAGE=<registry>/deepsonar-image-admission@sha256:<dig
 
 部署时保留 Compose 文件旁的 `postgres-ready.sh`，以只读方式挂入容器。既有容器在按新配置重建后才采用新探针。只切换业务角色或重启旧容器不会替换检查命令。请在维护窗口核对数据卷和备份后安排重建，保留原数据卷及旧角色的 `NOLOGIN` 状态。升级或回滚进行中不要替换绑定的 Compose 文件。
 
+验收时使用部署实际的项目名和全部 `-f` 文件核对合并配置中的脚本来源与数据卷。重建后对照运行容器的挂载和 `Healthcheck.Test`，确认仍使用原卷且已加载新探针。连续多轮健康检查后，核对数据库日志没有探针登录拒绝，应用能读到原有数据，新生成的备份也包含这些数据。维护升级控制器不会代为重建 PostgreSQL 容器。
+
 ## 受控升级与中断恢复（#740）
 
 Shell 和 PowerShell 共用维护升级控制器 `platform-upgrade-maintenance-host.mjs`，宿主需 Node.js >=22、Docker Compose/buildx，以及进程环境中的 `DEEPSONAR_ADMIN_TOKEN`。目标必须是官方 Release 清单（`runtime-image-registry.json`）中的同版本不可变平台镜像和向前的稳定版本；更换镜像不会替换宿主机 Compose 文件，开始维护前必须对照目标版本更新并核对实际生效的 Compose（含所有 `-f` 覆盖文件，例如 #1604 对 `docker-compose.prod.yml` 中 `backup` 服务的修复），激活后须以受限运行角色产出新 `deepsonar-*.sql.gz` 归档并在独立空库恢复核验通过为准，不能以容器已启动代替。维护路径已接入数据库身份隔离、候选库 schema 重建、同目标续做和受管 SSH 节点；**真实单机/多节点成功场景已通过，选定 11 项中断、排空、备份损坏与多节点恢复场景已通过，最终组合基线镜像待验收；证据范围见 [隔离演练](UPGRADE_REHEARSAL.md)**。默认使用 prod + real + OpenSandbox overlay；其他布局由 Node CLI 重复 `--compose-file` 明确绑定。
