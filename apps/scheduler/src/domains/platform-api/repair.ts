@@ -87,7 +87,7 @@ export function attachAllowlistedRejectionDetails(
 export function controlSchemaRejection(input: {
   operation: string;
   code: string;
-  issues: readonly { code?: string; path?: readonly unknown[]; message?: string; origin?: string; maximum?: number | bigint; minimum?: number | bigint; expected?: unknown }[];
+  issues: readonly { code?: string; path?: readonly unknown[]; message?: string; origin?: string; maximum?: number | bigint; minimum?: number | bigint; expected?: unknown; params?: Record<string, unknown> }[];
   rawInput?: unknown;
   idempotencyKey?: string;
 }): ControlOperationRejectionBody {
