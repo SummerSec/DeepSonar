@@ -18,7 +18,12 @@ services:
       POSTGRES_DB: deepsonar
       PGPORT: ${POSTGRES_BIND_PORT:-15432}
     volumes:
-      - ./postgres-ready.sh:/usr/local/bin/deepsonar-postgres-ready.sh:ro
+      - type: bind
+        source: ./postgres-ready.sh
+        target: /usr/local/bin/deepsonar-postgres-ready.sh
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
       test: ["CMD", "bash", "/usr/local/bin/deepsonar-postgres-ready.sh"]
       interval: 5s

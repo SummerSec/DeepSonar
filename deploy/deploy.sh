@@ -85,6 +85,12 @@ if [ "$MODE" = "worker-join" ] && [ -z "$CONTROL_PLANE" ]; then
 fi
 case "$SOURCE" in pull|build) ;; *) echo "镜像来源只能是 pull（阿里云）或 build（本地 Dockerfile）" >&2; exit 2 ;; esac
 
+if [ "$MODE" != "worker-join" ] && { [ "$ACTION" = up ] || [ "$ACTION" = check ]; }; then
+  if [ ! -f "$SCRIPT_DIR/postgres-ready.sh" ] || [ ! -s "$SCRIPT_DIR/postgres-ready.sh" ]; then
+    echo "[deploy] Restore deploy/postgres-ready.sh from the matching release before deployment." >&2
+    exit 1
+  fi
+fi
 command -v docker >/dev/null 2>&1 || { echo "缺少 docker" >&2; exit 1; }
 docker compose version >/dev/null
 

@@ -102,7 +102,13 @@ const composeFixture = `services:
       POSTGRES_USER: deepsonar
       POSTGRES_DB: deepsonar
       POSTGRES_PASSWORD: \${POSTGRES_PASSWORD}
-    volumes: ["postgres_data:/var/lib/postgresql/data", "./postgres-ready.sh:/usr/local/bin/deepsonar-postgres-ready.sh:ro"]
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - type: bind
+        source: ./postgres-ready.sh
+        target: /usr/local/bin/deepsonar-postgres-ready.sh
+        read_only: true
+        bind: {create_host_path: false}
     healthcheck:
       test: ["CMD", "bash", "/usr/local/bin/deepsonar-postgres-ready.sh"]
       interval: 2s

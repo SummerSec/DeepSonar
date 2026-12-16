@@ -24,7 +24,10 @@ test("PostgreSQL probes require a ready TCP server without sending a login (#166
   for (const file of [prodCompose, join(deployDir, "docker-compose.opensandbox.host.yml")]) {
     const { postgres } = yaml.parse(readFileSync(file, "utf8")).services;
     assert.deepEqual(postgres.healthcheck.test, ["CMD", "bash", path]);
-    assert.ok(postgres.volumes.includes(`./postgres-ready.sh:${path}:ro`));
+    assert.deepEqual(postgres.volumes.find(volume => volume.target === path), {
+      type: "bind", source: "./postgres-ready.sh", target: path,
+      read_only: true, bind: { create_host_path: false },
+    });
   }
   const wait = readFileSync(boundedWait, "utf8");
   assert.equal(wait.split(`exec -T postgres bash ${path}`).length, 3);

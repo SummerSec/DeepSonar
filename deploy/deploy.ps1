@@ -68,6 +68,12 @@ if ($Mode -notin @("fake", "real", "worker-join")) { throw "invalid deployment m
 if ($NoBuild) { $Source = "pull" }
 
 $DeployDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+if ($Mode -ne "worker-join" -and $Action -in @("up", "check")) {
+  $probePath = Join-Path $DeployDir "postgres-ready.sh"
+  if (-not (Test-Path -LiteralPath $probePath -PathType Leaf) -or (Get-Item -LiteralPath $probePath).Length -eq 0) {
+    throw "Restore deploy/postgres-ready.sh from the matching release before deployment."
+  }
+}
 $RepoRoot = (Resolve-Path (Join-Path $DeployDir "..")).Path
 $EnvFile = Join-Path $DeployDir ".env"
 $EnvExample = Join-Path $DeployDir ".env.example"

@@ -70,7 +70,7 @@ function makeDeployCopy() {
   const bin = join(root, "bin");
   mkdirSync(dir);
   mkdirSync(bin);
-  for (const file of ["deploy.sh", "deploy.ps1", "bounded-wait.sh", "platform-images.sh", ".env.example"]) {
+  for (const file of ["deploy.sh", "deploy.ps1", "bounded-wait.sh", "platform-images.sh", "postgres-ready.sh", ".env.example"]) {
     copyFileSync(join(deployDir, file), join(dir, file));
   }
   writeFileSync(join(bin, "docker"), FAKE_DOCKER, { mode: 0o755 });
@@ -130,6 +130,21 @@ function scenario(kind, title, fn) {
 }
 
 for (const kind of Object.keys(RUNNERS)) {
+  scenario(kind, "missing or invalid PostgreSQL probe stops before Docker and initialization (#1663)", copy => {
+    const probe = join(copy.dir, "postgres-ready.sh");
+    rmSync(probe);
+    for (const state of ["missing", "empty", "directory"]) {
+      if (state === "empty") writeFileSync(probe, "");
+      if (state === "directory") { rmSync(probe); mkdirSync(probe); }
+      const result = run(kind, copy, ["up", "fake"]);
+      assert.notEqual(result.status, 0, state);
+      assert.match(result.out, /postgres-ready\.sh/);
+      assert.equal(existsSync(copy.log), false, "no Compose invocation");
+      assert.equal(existsSync(join(copy.dir, ".env")), false, "no deployment initialization");
+      if (state === "missing") assert.equal(existsSync(probe), false);
+    }
+  });
+
   scenario(kind, "fresh install copies digest refs from .env.example and passes check", (copy) => {
     const r = run(kind, copy, ["check", "fake"]);
     assert.equal(r.status, 0, r.out);
