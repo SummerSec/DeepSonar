@@ -21,6 +21,7 @@ import {
   assertNoActiveOpenSandboxSandboxes,
   backupOpenSandboxConfig,
   backupOpenSandboxData,
+  captureLiveOpenSandboxConfig,
   ensureOpenSandboxEgressImagePulled,
   ensureOpenSandboxImagePulled,
   inspectOpenSandboxContainer,
@@ -255,12 +256,25 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
       const inventory = await loadManagedInventory(options.nodes);
       const sourceClaims = await transport.scalar({image: values.DEEPSONAR_SCHEDULER_IMAGE, ...prior, sql: claimsSql});
       const blocking_errors = [...cli.plan.blocking_errors, ...preflight.blocking_errors.filter(error => error.code !== 'DATABASE_SCHEMA_MISMATCH')];
-      try {maintenanceNodes({inventory, registeredWorkerIds, transport: options.nodeTransport, sshOptions: options.sshOptions, run, commandEnv});} catch {blocking_errors.push({code: 'MANAGED_NODE_INVENTORY_MISMATCH'});}
+      let managedNodes = null;
+      try {managedNodes = maintenanceNodes({inventory, registeredWorkerIds, transport: options.nodeTransport, sshOptions: options.sshOptions, run, commandEnv});} catch {blocking_errors.push({code: 'MANAGED_NODE_INVENTORY_MISMATCH'});}
       const opensandbox = planLocalOpenSandbox({dc, run, commandEnv, composeConfig: rendered(prior.values), rendered, targetValues: values, targetSchedulerImage: values.DEEPSONAR_SCHEDULER_IMAGE, envContents: prior.env, recovering});
       blocking_errors.push(...opensandbox.blocking_errors);
-      if (!opensandbox.managed && inventory.nodes.some(node => node.kind === 'worker')) {
-        try {readTargetOpenSandboxPins({run, commandEnv, schedulerImage: values.DEEPSONAR_SCHEDULER_IMAGE});} catch {
-          blocking_errors.push({code: 'OPENSANDBOX_TARGET_IMAGE_UNAVAILABLE', message: 'Target scheduler image does not declare official immutable OpenSandbox Server and Egress digests.'});
+      if (inventory.nodes.some(node => node.kind === 'worker')) {
+        if (!opensandbox.managed) {
+          try {readTargetOpenSandboxPins({run, commandEnv, schedulerImage: values.DEEPSONAR_SCHEDULER_IMAGE});} catch {
+            blocking_errors.push({code: 'OPENSANDBOX_TARGET_IMAGE_UNAVAILABLE', message: 'Target scheduler image does not declare official immutable OpenSandbox Server and Egress digests.'});
+          }
+        }
+        if (managedNodes) {
+          try {
+            await managedNodes.inspectSources({generation: '00000000-0000-4000-8000-000000000000'});
+          } catch {
+            blocking_errors.push({
+              code: 'WORKER_OPENSANDBOX_SOURCE_UNSUPPORTED',
+              message: 'One or more remote workers have an unsupported or drifted OpenSandbox Server/Egress configuration.',
+            });
+          }
         }
       }
       if (!forwardVersion(prior.values.DEEPSONAR_VERSION, target.version)) blocking_errors.push({code: 'TARGET_NOT_NEWER'});
@@ -276,26 +290,40 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
         const inventory = await loadManagedInventory(options.nodes);
         const opensandboxPlan = planLocalOpenSandbox({dc, run, commandEnv, composeConfig: rendered(prior.values), rendered, targetValues: valuesFor(state.target), targetSchedulerImage: image(state), envContents: prior.env, recovering: Boolean(state.previousGeneration)});
         if (opensandboxPlan.blocking_errors.length) throw new Error(opensandboxPlan.blocking_errors[0].code);
-        let workerTargetImage, workerSourceImage, workerTargetEgressImage, workerSourceEgressImage;
+        const registeredWorkerIds = await transport.scalar({image: image(state), ...prior, sql: "SELECT coalesce(json_agg(id ORDER BY id),'[]'::json) FROM worker_nodes WHERE kind='remote'"});
+        let workerTargetImage, workerTargetEgressImage, workerSourceImages, workerSourceEgressImages, workerSourceConfigSha256s;
         if (inventory.nodes.some(node => node.kind === 'worker')) {
           const targetPins = opensandboxPlan.targetImage && opensandboxPlan.targetEgressImage
             ? {serverImage: opensandboxPlan.targetImage, egressImage: opensandboxPlan.targetEgressImage}
             : readTargetOpenSandboxPins({run, commandEnv, schedulerImage: image(state)});
           const sourcePins = readTargetOpenSandboxPins({run, commandEnv, schedulerImage: prior.values.DEEPSONAR_SCHEDULER_IMAGE});
+          const preStopNodes = maintenanceNodes({inventory, registeredWorkerIds, transport: options.nodeTransport, sshOptions: options.sshOptions, run, commandEnv});
+          const nodeSources = await preStopNodes.inspectSources({generation: state.generation});
           workerTargetImage = targetPins.serverImage;
-          workerSourceImage = sourcePins.serverImage;
           workerTargetEgressImage = targetPins.egressImage;
-          workerSourceEgressImage = sourcePins.egressImage;
+          workerSourceImages = {};
+          workerSourceEgressImages = {};
+          workerSourceConfigSha256s = {};
+          for (const node of inventory.nodes) {
+            if (node.kind !== 'worker') continue;
+            const actual = nodeSources[node.id];
+            if (!actual?.opensandbox_egress_image || !actual?.opensandbox_config_sha256) {
+              throw new Error(`worker ${node.id} actual OpenSandbox egress source unavailable before stop`);
+            }
+            workerSourceImages[node.id] = actual.opensandbox_image || sourcePins.serverImage;
+            workerSourceEgressImages[node.id] = actual.opensandbox_egress_image;
+            workerSourceConfigSha256s[node.id] = actual.opensandbox_config_sha256;
+          }
         }
         saved = {generation: state.generation, bindingHash: hash(JSON.stringify(state.binding)), source: prior, sourceClaims: await transport.scalar({image: image(state), ...prior, sql: claimsSql}),
           admin: cluster?.admin ?? databaseIdentity('ds_maintenance'), adminOperationId: cluster?.operationId ?? state.generation, clusterId: cluster?.clusterId,
           candidateDatabase: `ds_upgrade_${state.generation.replaceAll('-', '')}`, runtime: databaseIdentity('ds_runtime'), rollbackRuntime: databaseIdentity('ds_rollback'),
           workerToken: randomBytes(32).toString('hex'), inventory,
           opensandbox: {managed: opensandboxPlan.managed, sourceImage: opensandboxPlan.sourceImage, targetImage: opensandboxPlan.targetImage, serverChanged: opensandboxPlan.serverChanged,
-            sourceEgressImage: opensandboxPlan.sourceEgressImage, targetEgressImage: opensandboxPlan.targetEgressImage, egressChanged: opensandboxPlan.egressChanged,
+            sourceEgressImage: opensandboxPlan.sourceEgressImage, targetEgressImage: opensandboxPlan.targetEgressImage, sourceConfigSha256: opensandboxPlan.sourceConfigSha256, egressChanged: opensandboxPlan.egressChanged,
             changed: opensandboxPlan.changed, hasPreflight: opensandboxPlan.hasPreflight, storageMount: opensandboxPlan.storageMount, configMount: opensandboxPlan.configMount,
-            ...(workerTargetImage ? {workerTargetImage, workerSourceImage, workerTargetEgressImage, workerSourceEgressImage} : {})},
-          registeredWorkerIds: await transport.scalar({image: image(state), ...prior, sql: "SELECT coalesce(json_agg(id ORDER BY id),'[]'::json) FROM worker_nodes WHERE kind='remote'"})};
+            ...(workerTargetImage ? {workerTargetImage, workerTargetEgressImage, workerSourceImages, workerSourceEgressImages, workerSourceConfigSha256s} : {})},
+          registeredWorkerIds};
         await durablePrivateWrite(secretPath(state), JSON.stringify(saved));
       }
       await secrets(state);
@@ -327,6 +355,15 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
       const saved = await secrets(state);
       if (saved.opensandbox?.changed) {
         assertNoActiveOpenSandboxSandboxes({dc, run});
+        if (saved.opensandbox.egressChanged) {
+          await captureLiveOpenSandboxConfig({
+            dc, run, configMount: saved.opensandbox.configMount, recovery, generation: state.generation,
+            expectedEgressImage: saved.opensandbox.sourceEgressImage,
+            expectedConfigSha256: saved.opensandbox.sourceConfigSha256,
+            targetEgressImage: saved.opensandbox.targetEgressImage,
+            durablePrivateWrite,
+          });
+        }
         stopOpenSandbox({dc, run});
       }
       await checkClaims(state);
@@ -343,7 +380,13 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
         receipt.opensandbox_backup = await backupOpenSandboxData({dc, run, commandEnv, schedulerImage: image(state), recovery, generation: state.generation, storageMount: saved.opensandbox.storageMount, durablePrivateWrite});
       }
       if (saved.opensandbox?.egressChanged) {
-        receipt.opensandbox_config_backup = await backupOpenSandboxConfig({configMount: saved.opensandbox.configMount, recovery, generation: state.generation, expectedEgressImage: saved.opensandbox.sourceEgressImage, targetEgressImage: saved.opensandbox.targetEgressImage, durablePrivateWrite});
+        receipt.opensandbox_config_backup = await backupOpenSandboxConfig({
+          configMount: saved.opensandbox.configMount, recovery, generation: state.generation,
+          expectedEgressImage: saved.opensandbox.sourceEgressImage,
+          expectedConfigSha256: saved.opensandbox.sourceConfigSha256,
+          targetEgressImage: saved.opensandbox.targetEgressImage,
+          durablePrivateWrite,
+        });
       }
       await adapter.verifyBackup(state, receipt); return receipt;
     },
@@ -402,7 +445,13 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
       // asserted over HTTP afterwards (health + version + schema), which is the stronger
       // check; do not reintroduce --wait here.
       dc(['up', '-d', '--no-deps', ...services]);
-      await (await nodesFor(state)).prepare({generation: state.generation, target: state.target, values: valuesFor(state.target), saved, opensandboxImage: saved.opensandbox?.workerTargetImage, opensandboxEgressImage: saved.opensandbox?.workerTargetEgressImage});
+      await (await nodesFor(state)).prepare({
+        generation: state.generation, target: state.target, values: valuesFor(state.target), saved,
+        opensandboxImage: saved.opensandbox?.workerTargetImage,
+        opensandboxEgressImage: saved.opensandbox?.workerTargetEgressImage,
+        expectedSourceOpensandboxEgressImagesByNode: saved.opensandbox?.workerSourceEgressImages,
+        expectedSourceOpensandboxConfigSha256sByNode: saved.opensandbox?.workerSourceConfigSha256s,
+      });
       return {started: true, ...(saved.opensandbox?.serverChanged ? {opensandbox_image: saved.opensandbox.targetImage} : {}), ...(saved.opensandbox?.egressChanged ? {opensandbox_egress_image: saved.opensandbox.targetEgressImage} : {})};
     },
     async verifyPreparing(state) {
@@ -560,12 +609,21 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
           }
           if (maintenance) {
             await startSource();
-            const workerChanged = Boolean(saved.opensandbox?.workerTargetImage && saved.opensandbox?.workerSourceImage && saved.opensandbox.workerTargetImage !== saved.opensandbox.workerSourceImage);
-            await nodes.prepare({generation: saved.rollbackGeneration, target: sourceTarget, values: saved.source.values,
-              opensandboxImage: saved.opensandbox?.workerSourceImage,
-              opensandboxEgressImage: saved.opensandbox?.workerSourceEgressImage,
-              restoreOpensandboxBackupFromGeneration: workerChanged ? state.generation : undefined,
-              saved: {...saved, runtime: saved.rollbackRuntime, candidateDatabase: saved.source.database, workerToken: saved.rollbackWorkerToken}});
+            const restoreBackupByNode = saved.opensandbox?.workerSourceImages
+              ? Object.fromEntries(Object.entries(saved.opensandbox.workerSourceImages).map(([nodeId, srcImage]) => [
+                nodeId,
+                saved.opensandbox.workerTargetImage && srcImage && saved.opensandbox.workerTargetImage !== srcImage ? state.generation : undefined,
+              ]))
+              : undefined;
+            const hasWorkerEgress = Boolean(saved.opensandbox?.workerSourceEgressImages && Object.keys(saved.opensandbox.workerSourceEgressImages).length);
+            await nodes.prepare({
+              generation: saved.rollbackGeneration, target: sourceTarget, values: saved.source.values,
+              opensandboxImagesByNode: saved.opensandbox?.workerSourceImages,
+              opensandboxEgressImagesByNode: saved.opensandbox?.workerSourceEgressImages,
+              restoreOpensandboxBackupByNode: restoreBackupByNode,
+              restoreOpensandboxEgressFromGeneration: hasWorkerEgress ? state.generation : undefined,
+              saved: {...saved, runtime: saved.rollbackRuntime, candidateDatabase: saved.source.database, workerToken: saved.rollbackWorkerToken},
+            });
             await waitSource(true);
           }
         },
