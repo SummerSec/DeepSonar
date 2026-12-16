@@ -23,19 +23,16 @@ const DEFAULT_POLL_INTERVAL_MS = 1000;
 const TARGET_OPENSANDBOX_PINS_PROGRAM =
   "import('/app/packages/runtime-sandbox/dist/opensandbox-version.js').then(m=>{if(typeof m.OPENSANDBOX_SERVER_IMAGE!=='string'||typeof m.OPENSANDBOX_EGRESS_IMAGE!=='string')process.exit(1);process.stdout.write(JSON.stringify({serverImage:m.OPENSANDBOX_SERVER_IMAGE,egressImage:m.OPENSANDBOX_EGRESS_IMAGE}));}).catch(()=>process.exit(1));";
 
-export const EGRESS_CONFIG_CHECK_PY = `import base64, hashlib, json, tomllib
+// Reads raw /etc/opensandbox/config.toml bytes using Python 3 stdlib only (no tomllib,
+// so OpenSandbox Server 1.3.0 on Python 3.10 and 1.3.1+ both work). TOML parsing and
+// digest validation happen once in Node via parseLiveOpenSandboxConfigOutput.
+export const EGRESS_CONFIG_CHECK_PY = `import base64, hashlib, json
 MAX_BYTES = 1048576
 with open("/etc/opensandbox/config.toml", "rb") as fh:
     raw = fh.read(MAX_BYTES + 1)
-if len(raw) > MAX_BYTES:
-    raise SystemExit(1)
-data = tomllib.loads(raw.decode("utf-8"))
-egress = data.get("egress") if isinstance(data, dict) else None
-image = egress.get("image") if isinstance(egress, dict) else None
-if not isinstance(image, str) or not image.strip():
+if len(raw) == 0 or len(raw) > MAX_BYTES:
     raise SystemExit(1)
 print(json.dumps({
-    "image": image.strip(),
     "sha256": hashlib.sha256(raw).hexdigest(),
     "bytes_base64": base64.b64encode(raw).decode("ascii"),
 }))`;
@@ -1060,19 +1057,16 @@ export function parseLiveOpenSandboxConfigOutput(rawOutput) {
   } catch {
     throw new Error('live OpenSandbox container config.toml response is invalid');
   }
-  const image = typeof parsed?.image === 'string' ? parsed.image.trim() : '';
   const expectedSha = typeof parsed?.sha256 === 'string' ? parsed.sha256.trim() : '';
   const b64 = typeof parsed?.bytes_base64 === 'string' ? parsed.bytes_base64.trim() : '';
-  if (!image || !SHA256_RE.test(expectedSha) || !b64) {
+  if (!SHA256_RE.test(expectedSha) || !b64) {
     throw new Error('live OpenSandbox container config.toml response is incomplete');
   }
   const bytes = Buffer.from(b64, 'base64');
   if (bytes.length === 0 || bytes.length > OPENSANDBOX_CONFIG_MAX_BYTES || sha256(bytes) !== expectedSha) {
     throw new Error('live OpenSandbox container config.toml integrity check failed');
   }
-  if (parseOpenSandboxEgressImageFromToml(bytes.toString('utf8')) !== image) {
-    throw new Error('live OpenSandbox container config.toml [egress].image mismatch');
-  }
+  const image = parseOpenSandboxEgressImageFromToml(bytes.toString('utf8'));
   if (!isOfficialOpenSandboxEgressImage(image)) {
     throw new Error('live OpenSandbox container config.toml [egress].image is unsupported');
   }
