@@ -48,6 +48,8 @@ test("HubDecisionPayload rejects mixing payload_file with expected_revision and 
   assert.match(repair.message, /expected_revision/);
   assert.match(String(repair.next_action), /payload_file/);
   assert.match(String(repair.next_action), /expected_revision/);
+  assert.match(String(repair.next_action), /先前.*未知.*停止.*重放/);
+  assert.doesNotMatch(`${repair.message} ${repair.next_action}`, /后重试|使用新的 Idempotency-Key|重新提交/);
   assert.equal(JSON.stringify(repair).includes("hrev:0000000000000000"), false);
 });
 

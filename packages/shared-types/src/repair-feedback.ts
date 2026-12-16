@@ -205,7 +205,7 @@ function isUtf8ByteLimitIssue(issue: ZodIssueLike, operation: string, path: stri
 
 function sanitizedZodMessage(issue: ZodIssueLike, operation: string, path: string | undefined, expected: unknown): string {
   if (isPayloadFileExclusiveIssue(issue)) {
-    return `payload_file 必须是唯一顶层字段；请将 ${path ?? "其他字段"} 放进 payload_file 文件内部，外层仅保留 payload_file 后重试。`;
+    return `payload_file 必须是唯一顶层字段。请将 ${path ?? "其他字段"} 放进 JSON 文件内部。本次拒绝只说明本次输入未执行。`;
   }
   if (isUtf8ByteLimitIssue(issue, operation, path)) {
     const max = expected && typeof expected === "object" && "max" in expected
@@ -265,7 +265,7 @@ function nextActionFor(input: {
   }
   if (input.expected && typeof input.expected === "object" && input.expected !== null && "kind" in input.expected
     && (input.expected as { kind?: string }).kind === "payload_file_exclusive") {
-    return `外层仅保留 {"payload_file":"<relative-path>"}，将 ${input.path ?? "其他字段"} 写入该 JSON 文件顶层，再使用新的 Idempotency-Key 重新提交。`;
+    return `外层仅保留 {"payload_file":"<relative-path>"}，将 ${input.path ?? "其他字段"} 写入该 JSON 文件顶层。若先前提交的结果仍未知，停止并对账，不得自动重试或换 key 重放。`;
   }
   if (input.expected && typeof input.expected === "object" && input.expected !== null && "kind" in input.expected
     && (input.expected as { kind?: string }).kind === "utf8_bytes_max") {

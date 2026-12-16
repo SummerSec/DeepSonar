@@ -311,7 +311,8 @@ async function executeInvocation(
         message: "Platform operation failed",
         idempotencyKey: key,
       }),
-      cacheable: false,
+      // A missing durable receipt or a later input error cannot authorize another execution.
+      cacheable: operationId === "submit_hub_decision",
     };
   }
 }
@@ -478,7 +479,7 @@ export function registerPlatformControlRoutes(app: FastifyInstance): void {
           retryable: false,
           category: "unknown_external_effect",
           idempotencyKey: isUuid(receiptKey) ? receiptKey : undefined,
-          next_action: "未查到该 receipt_key 的持久回执不代表未产生外部效果；不要因 404 换新 Idempotency-Key 重放或假设预算已重置。请先核对当前画布状态，确认无未知效果后再按受治理恢复路径处理。",
+          next_action: "未查到该 receipt_key 的持久回执不代表未产生外部效果，不要因 404 换新 Idempotency-Key 重放或假设预算已重置。仅查看画布或后续输入被拒都不能证明先前请求未执行。结果未知时停止自动重试，保留原 key 并对账。",
         });
         body.repair.remaining_budget = {};
         return reply.header("cache-control", "no-store").code(404).send(body);

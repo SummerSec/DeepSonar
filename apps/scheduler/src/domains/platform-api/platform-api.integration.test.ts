@@ -545,10 +545,13 @@ if (!testDatabaseUrl) {
       // and subsequent 404 receipt lookup stays unknown_external_effect with no replay inducement or budget reset.
       const unknownKey = randomUUID();
       nextExecutionMode = "unknown_crash";
-      const crashRes = await hubPost(unknownKey, {
+      const unknownInput = {
         expected_revision: "hrev:1111111111111111",
         complete: { from: [], description: "All scoped checks completed cleanly." },
-      });
+      };
+      const beforeCrash = decisionExecutions;
+      const crashRes = await hubPost(unknownKey, unknownInput);
+      assert.equal(decisionExecutions, beforeCrash + 1);
       assert.equal(crashRes.statusCode, 500, crashRes.payload);
       const crashBody = crashRes.json();
       assert.equal(crashBody.accepted, false);
@@ -571,6 +574,21 @@ if (!testDatabaseUrl) {
       assert.deepEqual(receiptBody.repair.remaining_budget, {});
       assert.match(String(receiptBody.repair.next_action), /不代表未产生外部效果/);
       assert.match(String(receiptBody.repair.next_action), /不要因 404 换新 Idempotency-Key 重放/);
+      assert.match(String(receiptBody.repair.next_action), /画布.*不能证明/);
+
+      // A later malformed request cannot clear the uncertainty of the original decision.
+      const readsBeforeRejection = fileReads;
+      nextExecutionMode = "accept";
+      const subsequent = await hubPost(randomUUID(), {
+        payload_file: "example.json", expected_revision: unknownInput.expected_revision,
+      });
+      assert.equal(subsequent.statusCode, 422, subsequent.payload);
+      assert.match(subsequent.json().repair.next_action, /先前.*未知.*停止.*重放/);
+      assert.equal(fileReads, readsBeforeRejection);
+      const duplicate = await hubPost(unknownKey, unknownInput);
+      assert.equal(duplicate.statusCode, 500, duplicate.payload);
+      assert.deepEqual(duplicate.json(), crashBody);
+      assert.equal(decisionExecutions, beforeCrash + 1, "404 and 422 must not unlock a second execution");
       unregisterRuntimeHandler(hubJobId);
 
       const narrowGrant = await mintJobCapabilityToken(jobId, { operationIds: ["emit_fact"] });
