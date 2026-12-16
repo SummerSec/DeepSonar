@@ -4,6 +4,11 @@
  */
 
 import type { RuntimeHost, RuntimeResource } from "./runtime-host.js";
+export {
+  STDIN_CLOSED_BEFORE_WRITE_CODE,
+  StdinClosedBeforeWriteError,
+  isStdinClosedBeforeWriteError,
+} from "./runtime-host.js";
 export type { RuntimeProcessObservation, RuntimeProcessDiagnostic, RuntimeCleanupDiagnostic, RuntimeKillCaller } from "./runtime-process-diagnostic.js";
 
 export interface TrafficAuditProvisionConfig {

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer } from "node:http";
 import { runRealAgent } from "./runtime-agent.js";
+import { isStdinClosedBeforeWriteError } from "./runtime-host.js";
 import { createOpenSandboxRuntimeHost, type OpenSandboxSession } from "./opensandbox.js";
 import { ptyCheckpointOutputBlocksCapture, RuntimeProcessFailure } from "./runtime-process-diagnostic.js";
 import { classifyCliSessionResumeError } from "./runtime-error-classification.js";
@@ -870,4 +871,80 @@ test("openOpenSandboxPtyWithConnectRetry bounds attempts and fails closed when D
     isRetryablePtyConnectFailure(new RuntimeProcessFailure("OPENSANDBOX_PTY_CONNECT_TIMEOUT", timeoutDiagnostic, "pty-to", { ...confirmedCleanup, outcome: "timeout", http_status: null })),
     false,
   );
+});
+
+test("#1671 runRealAgent detaches message intake before closeStdin and rejects late sends pre-write", async () => {
+  const events: string[] = [];
+  let sendMessageRef: ((content: string) => Promise<void>) | undefined;
+  let wsSendsAfterClose = 0;
+  let stdinClosedObserved = false;
+  let prompted = false;
+  const fixture = await ptyFixture((data, emit) => {
+    if (stdinClosedObserved) wsSendsAfterClose += 1;
+    if (!(data instanceof Uint8Array)) return;
+    const payload = data[0] === PTY_BIN_STDIN ? data.subarray(1) : data;
+    for (const rawLine of Buffer.from(payload).toString("utf8").split("\n")) {
+      const line = rawLine.trim();
+      if (!line.startsWith("{")) continue;
+      let frame: { id?: string; type?: string };
+      try { frame = JSON.parse(line); } catch { continue; }
+      if (frame.type === "get_state") {
+        const resp = JSON.stringify({ id: frame.id, type: "response", command: "get_state", success: true, data: { sessionId: "session-1671", sessionFile: "/workspace/.deepsonar-home/.pi/agent/session-1671.jsonl" } }) + "\n";
+        emit("message", { data: Buffer.concat([Buffer.from([PTY_BIN_STDOUT]), Buffer.from(resp)]) });
+      } else if (frame.type === "prompt" && !prompted) {
+        prompted = true;
+        const lines: Record<string, unknown>[] = [
+          { id: frame.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } },
+          { type: "agent_start" },
+          { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] } },
+          { type: "agent_end" },
+          { type: "agent_settled" },
+        ];
+        const output = lines.map(record => JSON.stringify(record) + "\n").join("");
+        emit("message", { data: Buffer.concat([Buffer.from([PTY_BIN_STDOUT]), Buffer.from(output)]) });
+      }
+    }
+  });
+  const originalCloseStdin = fixture.handle.closeStdin.bind(fixture.handle);
+  let lateSendCheck: Promise<void> | undefined;
+  fixture.handle.closeStdin = async () => {
+    events.push("closeStdin");
+    stdinClosedObserved = true;
+    await originalCloseStdin();
+    // Simulate a concurrent sibling broadcast that raced right into sendMessage after closeStdin during stdinCloseKillMs.
+    lateSendCheck = assert.rejects(
+      async () => sendMessageRef?.("late sibling broadcast"),
+      (error) => isStdinClosedBeforeWriteError(error),
+    );
+  };
+  const session: OpenSandboxSession = {
+    id: "sandbox-1671",
+    async run() { return { exitCode: 0, stdout: "", stderr: "" }; },
+    async runAsync() { return fixture.handle; },
+    async writeFile() {},
+    async readFile() { return Buffer.from(""); },
+    async getState() { return "Running"; },
+    async kill() {},
+    async close() {},
+  };
+  const result = await runRealAgent(createOpenSandboxRuntimeHost(session), {
+    provider: "pi",
+    env: {},
+    input: "initial",
+    stdinCloseKillMs: 30,
+    onRunReady: ({ sendMessage }) => {
+      sendMessageRef = sendMessage;
+      return {
+        closeMessageIntake: () => { events.push("closeMessageIntake"); },
+        dispose: () => { events.push("dispose"); },
+      };
+    },
+  });
+  assert.ok(lateSendCheck, "closeStdin must run on terminal_result");
+  await lateSendCheck;
+  assert.equal(result.terminalOutcome, "success");
+  assert.equal(result.error, undefined);
+  assert.deepEqual(events, ["closeMessageIntake", "closeStdin", "dispose"],
+    "message intake must detach synchronously before closeStdin, while full dispose waits for finally");
+  assert.equal(wsSendsAfterClose, 1, "only the terminal_result SIGTERM kill frame (zero stdin writes) may touch ws after closeStdin");
 });
