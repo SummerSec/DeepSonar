@@ -11,6 +11,7 @@ import {
   isReplyableHumanMessageTarget,
   humanInterventionKindLabel,
   humanInterventionSubjectKind,
+  waitingHumanHubJob,
   type HumanInterventionItem,
   type HumanMessageJobRef,
 } from "./human-messages";
@@ -50,29 +51,47 @@ export function HumanMessageComposer({
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState("");
   const [error, setError] = useState("");
-  const [draftRequest, setDraftRequest] = useState<Extract<CreateCanvasHumanMessage["target"], { kind: "request" }> | null>(null);
+  const [draftRequests, setDraftRequests] = useState<Partial<Record<"job" | "hub", Extract<CreateCanvasHumanMessage["target"], { kind: "request" }>>>>({});
   const trimmed = body.trim();
   const jobId = selectedNode?.job_id ?? (typeof selectedNode?.body_json.job_id === "string" ? selectedNode.body_json.job_id : null);
   const waitingJob = selectedNode?.status === "waiting_human"
     || jobs?.some(job => job.id === jobId && job.status === "waiting_human");
-  const [replyPurpose, setReplyPurpose] = useState(Boolean(waitingJob));
-  useEffect(() => { if (waitingJob) setReplyPurpose(true); }, [waitingJob]);
-  const request = useHumanMessageRequest(canvasId, targetKind === "job" && waitingJob ? jobId : null, intervention?.node.updated_at);
+  const waitingHubJob = useMemo(() => waitingHumanHubJob(jobs), [jobs]);
+  const waitingHub = Boolean(waitingHubJob);
+  const [replyPurposes, setReplyPurposes] = useState<{ job: boolean; hub: boolean }>({
+    job: Boolean(waitingJob),
+    hub: Boolean(!nodeEligible && waitingHub),
+  });
   useEffect(() => {
-    if (!draftRequest && request.target) setDraftRequest(request.target);
-  }, [draftRequest, request.target]);
+    if (targetKind === "job" && waitingJob) setReplyPurposes((cur) => (cur.job ? cur : { ...cur, job: true }));
+    if (targetKind === "hub" && waitingHub) setReplyPurposes((cur) => (cur.hub ? cur : { ...cur, hub: true }));
+  }, [targetKind, waitingHub, waitingJob]);
+  const activeWaiting = targetKind === "job" ? Boolean(waitingJob) : targetKind === "hub" ? waitingHub : false;
+  const activeReplyPurpose = targetKind === "job" ? replyPurposes.job : targetKind === "hub" ? replyPurposes.hub : false;
+  const activeRequestJobId = targetKind === "job" && waitingJob ? jobId : targetKind === "hub" && waitingHubJob ? waitingHubJob.id : null;
+  const matchingIntervention = targetKind === "hub"
+    ? (intervention && waitingHubJob && intervention.node.job_id === waitingHubJob.id ? intervention : null)
+    : (intervention ?? null);
+  const request = useHumanMessageRequest(canvasId, activeRequestJobId, matchingIntervention?.node.updated_at);
+  const draftRequest = targetKind ? draftRequests[targetKind] ?? null : null;
+  useEffect(() => {
+    if (targetKind && !draftRequests[targetKind] && request.target) {
+      setDraftRequests((cur) => (cur[targetKind] ? cur : { ...cur, [targetKind]: request.target! }));
+    }
+  }, [draftRequests, request.target, targetKind]);
   const requestChanged = Boolean(request.target && draftRequest && (request.target.request_id !== draftRequest.request_id
     || request.target.expected_revision !== draftRequest.expected_revision));
-  const jobTarget = nodeEligible ? waitingJob || replyPurpose ? request.target : humanMessageTargetForNode(selectedNode, jobs) : null;
-  const target = targetKind === "job" ? jobTarget : targetKind === "hub" ? { kind: "hub" as const } : null;
-  const waitingForCurrentRequest = targetKind === "job" && (Boolean(replyPurpose && !waitingJob)
-    || Boolean(waitingJob && (!request.target || !draftRequest || requestChanged))
-    || Boolean(intervention?.pending && (intervention.detailStatus !== "loaded" || intervention.detailVersionMatches !== true)));
+  const jobTarget = nodeEligible ? waitingJob || replyPurposes.job ? request.target : humanMessageTargetForNode(selectedNode, jobs) : null;
+  const hubTarget = waitingHub || replyPurposes.hub ? request.target : { kind: "hub" as const };
+  const target = targetKind === "job" ? jobTarget : targetKind === "hub" ? hubTarget : null;
+  const waitingForCurrentRequest = Boolean(targetKind) && (Boolean(activeReplyPurpose && !activeWaiting)
+    || Boolean(activeWaiting && (!request.target || !draftRequest || requestChanged))
+    || Boolean(matchingIntervention?.pending && (matchingIntervention.detailStatus !== "loaded" || matchingIntervention.detailVersionMatches !== true)));
   const canSubmit = Boolean(projectId && target && trimmed.length >= 1 && trimmed.length <= HUMAN_MESSAGE_MAX_LENGTH && !busy && !waitingForCurrentRequest);
   const targetTitle = targetKind === "hub" ? "Hub" : targetKind === "job" ? selectedNode?.title ?? "当前运行" : "未选择";
-  const currentPayload = targetKind === "job" && waitingJob ? request.request?.payload : null;
-  const showCurrentRequest = targetKind === "job" && waitingJob;
-  const canvasDetailFailed = intervention?.pending && intervention.detailStatus === "error";
+  const currentPayload = activeWaiting ? request.request?.payload : null;
+  const showCurrentRequest = activeWaiting;
+  const canvasDetailFailed = matchingIntervention?.pending && matchingIntervention.detailStatus === "error";
   const retryRequest = () => { request.retry(); onRetryIntervention?.(); setError(""); };
   const totalBytes = useMemo(() => files.reduce((sum, file) => sum + file.size, 0), [files]);
 
@@ -149,18 +168,18 @@ export function HumanMessageComposer({
         </header>
 
         <div className="human-message-composer-body">
-          {(intervention || showCurrentRequest) && (
+          {(matchingIntervention || showCurrentRequest) && (
             <section className="rounded-xl bg-amber-400/[.04] p-3 ring-1 ring-amber-300/15" aria-label="关联人工请求">
-              <div className="font-mono text-[10px] text-amber-300">关联请求 · {intervention ? humanInterventionKindLabel(intervention.node) : "当前人工请求"}</div>
+              <div className="font-mono text-[10px] text-amber-300">关联请求 · {matchingIntervention ? humanInterventionKindLabel(matchingIntervention.node) : "当前人工请求"}</div>
               <HumanRequestDetails
-                reason={currentPayload?.reason ?? intervention?.reason ?? ""}
-                guidance={currentPayload ? currentPayload.guidance ?? null : intervention?.guidance ?? null}
-                guidanceStatus={showCurrentRequest ? request.status === "loaded" ? currentPayload?.guidance ? "available" : "missing" : request.status : intervention?.guidanceStatus ?? "loading"}
-                detailStatus={canvasDetailFailed ? "error" : showCurrentRequest ? request.status : intervention?.detailStatus ?? "loading"}
-                detailVersionMatches={showCurrentRequest ? request.status === "loaded" && (!intervention || intervention.detailVersionMatches === true) : intervention?.detailVersionMatches === true}
-                detailError={canvasDetailFailed ? intervention.detailError : showCurrentRequest ? request.error : intervention?.detailError}
+                reason={currentPayload?.reason ?? matchingIntervention?.reason ?? ""}
+                guidance={currentPayload ? currentPayload.guidance ?? null : matchingIntervention?.guidance ?? null}
+                guidanceStatus={showCurrentRequest ? request.status === "loaded" ? currentPayload?.guidance ? "available" : "missing" : request.status : matchingIntervention?.guidanceStatus ?? "loading"}
+                detailStatus={canvasDetailFailed ? "error" : showCurrentRequest ? request.status : matchingIntervention?.detailStatus ?? "loading"}
+                detailVersionMatches={showCurrentRequest ? request.status === "loaded" && (!matchingIntervention || matchingIntervention.detailVersionMatches === true) : matchingIntervention?.detailVersionMatches === true}
+                detailError={canvasDetailFailed ? matchingIntervention.detailError : showCurrentRequest ? request.error : matchingIntervention?.detailError}
                 subjectKind={currentPayload ? (currentPayload.subject?.type === "platform_blocker" ? currentPayload.subject.kind : null)
-                  : intervention ? humanInterventionSubjectKind(intervention.node) : null}
+                  : matchingIntervention ? humanInterventionSubjectKind(matchingIntervention.node) : null}
                 onRetry={showCurrentRequest ? retryRequest : onRetryIntervention}
               />
               <p className="mt-2 text-[10px] leading-5 text-zinc-500">
@@ -168,13 +187,13 @@ export function HumanMessageComposer({
               </p>
             </section>
           )}
-          {targetKind === "job" && replyPurpose && !waitingJob && <div className="human-message-feedback" role="alert">
+          {Boolean(targetKind) && activeReplyPurpose && !activeWaiting && <div className="human-message-feedback" role="alert">
             当前运行已不再等待人工回复，暂停发送。草稿和附件已保留，不会自动作为普通运行消息发送；请核对运行状态，或显式选择其他消息目标。
           </div>}
           {showCurrentRequest && requestChanged && <div className="human-message-feedback" role="alert">
             人工问题或版本已变化。草稿和附件已保留，请核对上方当前问题，确认后再发送。
-            <button type="button" disabled={busy || !request.target || Boolean(intervention?.pending && (intervention.detailStatus !== "loaded" || !intervention.detailVersionMatches))}
-              onClick={() => setDraftRequest(request.target)}>确认用此草稿回复当前问题</button>
+            <button type="button" disabled={busy || !request.target || Boolean(matchingIntervention?.pending && (matchingIntervention.detailStatus !== "loaded" || !matchingIntervention.detailVersionMatches))}
+              onClick={() => targetKind && request.target && setDraftRequests((cur) => ({ ...cur, [targetKind]: request.target! }))}>确认用此草稿回复当前问题</button>
           </div>}
           <fieldset disabled={busy}>
             <legend>发送目标</legend>
