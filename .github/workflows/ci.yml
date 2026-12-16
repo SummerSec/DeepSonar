@@ -151,6 +151,9 @@ jobs:
       - name: CI routing and failure propagation regression
         run: pnpm ci:unit:ci-routing
 
+      - name: Repository static policy guards
+        run: node --test agent-harness/repo-policy-guards.test.mjs
+
       - name: OM fixture completion receipt regression
         run: python3 agent-harness/opensandbox/om-provider-headers-completion.test.py
 
