@@ -178,6 +178,7 @@ GET /runtime-images/registry/pull-status
 GET /runtime-image-versions/:id/usage
 GET /schema
 GET /schema.md
+GET /shared-assets/:id
 GET /shared-assets/:id/content
 GET /shared-assets/:id/preview
 GET /skill-sources
@@ -209,6 +210,7 @@ PATCH /projects/:id/shared-assets/policy
 PATCH /runtime-images/registry/channel
 PATCH /runtime-images/:id([0-9a-fA-F-]{36})/visibility
 PATCH /shared-assets/:id
+PATCH /shared-assets/:id/classification
 PATCH /skill-sources/:id/auto-update
 PATCH /tasks/:canvasId
 PATCH /users/:id
@@ -284,6 +286,7 @@ POST /runtime-images/registry/sync
 POST /runtime-image-versions/:id/rescan
 POST /runtime-image-versions/:id/status
 POST /shared-assets/:id/archive
+POST /shared-assets/:id/versions
 POST /skill-sources
 POST /skill-sources/:id/sync
 POST /skill-sources/:id/trust
@@ -473,6 +476,7 @@ GET /runtime-images/registry/pull-status
 GET /runtime-images/{id}
 GET /schema
 GET /schema.md
+GET /shared-assets/{id}
 GET /shared-assets/{id}/content
 GET /shared-assets/{id}/preview
 GET /tasks/{canvasId}/retry-availability
@@ -502,6 +506,7 @@ PATCH /role-configs/{id}/runtime-image
 PATCH /runtime-images/registry/channel
 PATCH /runtime-images/{id}/visibility
 PATCH /shared-assets/{id}
+PATCH /shared-assets/{id}/classification
 PATCH /skill-sources/{id}/auto-update
 PATCH /tasks/{canvasId}
 PATCH /users/{id}
@@ -573,6 +578,7 @@ POST /runtime-images/{id}/adopt-local
 POST /runtime-images/{id}/detect-local
 POST /runtime-images/{id}/official-digest
 POST /shared-assets/{id}/archive
+POST /shared-assets/{id}/versions
 POST /skill-sources
 POST /skill-sources/{id}/sync
 POST /skill-sources/{id}/trust

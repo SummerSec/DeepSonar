@@ -5,6 +5,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
+import { assetCorrection, assetDetails, assetDirectory, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
 import { HumanRequestGuidance, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody } from "@deepsonar/shared-types";
 import { PlanGoalReviewBinding } from "./domains/plan-protocol/criterion-model.js";
 import path from "node:path";
@@ -60,6 +61,7 @@ export interface Op {
   query?: Record<string, unknown>;
   requiredQuery?: readonly string[];
   headers?: Record<string, unknown>;
+  requiredHeaders?: readonly string[];
   responses?: Record<string, unknown>;
   successStatus?: "200" | "201" | "202";
 }
@@ -1039,18 +1041,21 @@ const OPS: Op[] = [
   { method: "post", path: "/projects/{id}/archive", summary: "归档项目", scope: "projects:write", tags: ["Projects"] },
 
   // shared assets
-  { method: "get", path: "/projects/{id}/shared-assets", summary: "项目共享资产目录", scope: "assets:read", tags: ["Shared Assets"] },
-  { method: "post", path: "/projects/{id}/shared-assets", summary: "上传项目共享资产（x-asset-key 指定逻辑路径）", scope: "assets:write", tags: ["Shared Assets"], bodyContentType: "application/octet-stream", body: { type: "string", format: "binary" } },
+  { method: "get", path: "/projects/{id}/shared-assets", summary: "项目共享资产目录", scope: "assets:read", tags: ["Shared Assets"], ...assetDirectory },
+  { method: "post", path: "/projects/{id}/shared-assets", summary: "上传项目共享资产（x-asset-key 指定逻辑路径）", scope: "assets:write", tags: ["Shared Assets"], ...assetUpload },
   { method: "get", path: "/projects/{id}/shared-assets/policy", summary: "项目共享资产策略", scope: "assets:read", tags: ["Shared Assets"] },
   { method: "patch", path: "/projects/{id}/shared-assets/policy", summary: "更新平台资产 opt-in", scope: "assets:write", tags: ["Shared Assets"], body: { type: "object", required: ["platform_enabled"], additionalProperties: false, properties: { platform_enabled: { type: "boolean" } } } },
-  { method: "get", path: "/findings/{id}/shared-assets", summary: "Finding 只读工作包目录", scope: "assets:read", tags: ["Shared Assets"] },
-  { method: "post", path: "/findings/{id}/shared-assets", summary: "上传 Finding 共享资产", scope: "assets:write", tags: ["Shared Assets"], bodyContentType: "application/octet-stream", body: { type: "string", format: "binary" } },
-  { method: "get", path: "/platform/shared-assets", summary: "平台共享资产目录（管理员）", scope: "assets:manage", tags: ["Shared Assets"] },
-  { method: "post", path: "/platform/shared-assets", summary: "上传平台共享资产（管理员）", scope: "assets:manage", tags: ["Shared Assets"], bodyContentType: "application/octet-stream", body: { type: "string", format: "binary" } },
+  { method: "get", path: "/findings/{id}/shared-assets", summary: "Finding 只读工作包目录", scope: "assets:read", tags: ["Shared Assets"], ...assetDirectory },
+  { method: "post", path: "/findings/{id}/shared-assets", summary: "上传 Finding 共享资产", scope: "assets:write", tags: ["Shared Assets"], ...assetUpload },
+  { method: "get", path: "/platform/shared-assets", summary: "平台共享资产目录（管理员）", scope: "assets:manage", tags: ["Shared Assets"], ...assetDirectory },
+  { method: "post", path: "/platform/shared-assets", summary: "上传平台共享资产（管理员）", scope: "assets:manage", tags: ["Shared Assets"], ...assetUpload },
   { method: "post", path: "/shared-assets/{id}/archive", summary: "归档共享资产（保留历史版本，拒绝隔离资产）", scope: "assets:write", tags: ["Shared Assets"] },
   { method: "get", path: "/shared-assets/{id}/content", summary: "下载活跃资产当前版本，校验完整文件后返回", scope: "assets:read", tags: ["Shared Assets"], responses: AssetContentResponses },
   { method: "get", path: "/shared-assets/{id}/preview", summary: "预览活跃资产当前版本，校验完整文件后截断文本（上限 128 KiB）", scope: "assets:read", tags: ["Shared Assets"], responses: AssetReadErrors },
-  { method: "patch", path: "/shared-assets/{id}", summary: "在线编辑共享资产正文、摘要或标签（内容变更追加不可变新版本）", scope: "assets:write", tags: ["Shared Assets"], body: { type: "object", required: ["expected_version", "expected_metadata_etag"], additionalProperties: false, properties: { expected_version: { type: "integer", minimum: 1 }, expected_metadata_etag: { type: "string", pattern: "^[0-9a-f]{64}$" }, content: { type: "string" }, content_type: { type: "string" }, summary: { type: "string", nullable: true }, labels: { type: "object", additionalProperties: { type: "string" } } } } },
+  { method: "get", path: "/shared-assets/{id}", summary: "只读当前文件信息和分类依据，不读取正文", scope: "assets:read", tags: ["Shared Assets"], responses: { "200": assetDetails } },
+  { method: "patch", path: "/shared-assets/{id}", summary: "编辑共享资产正文或说明", scope: "assets:write", tags: ["Shared Assets"], ...assetUpdate },
+  { method: "patch", path: "/shared-assets/{id}/classification", summary: "更正当前版本分类", scope: "assets:write", tags: ["Shared Assets"], ...assetCorrection },
+  { method: "post", path: "/shared-assets/{id}/versions", summary: "上传共享资产新版本", scope: "assets:write", tags: ["Shared Assets"], ...assetVersion },
   { method: "delete", path: "/shared-assets/{id}", summary: "删除共享资产（拒绝隔离资产，存在历史 Job/消息引用时转为归档）", scope: "assets:write", tags: ["Shared Assets"] },
   { method: "get", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots", summary: "Canvas 只读工作区快照清单（#1512）", scope: "assets:read", tags: ["Shared Assets"] },
   { method: "post", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots", summary: "发布 Canvas 只读工作区快照（source_baseline / build_and_index_cache / analysis_context，tar.gz 持久化前硬拒凭据与路径逃逸）", scope: "assets:write", tags: ["Shared Assets"], bodyContentType: "application/gzip", body: { type: "string", format: "binary" } },
@@ -3990,7 +3995,9 @@ export function buildOpenApiDocument(): Record<string, unknown> {
     const item = paths[op.path] ?? (paths[op.path] = {});
     const parameters = [
       ...pathParams(op.path),
-      ...Object.entries(op.headers ?? {}).map(([name, schema]) => ({name, in: "header" as const, required: false, schema})),
+      ...Object.entries(op.headers ?? {}).map(([name, schema]) => ({
+        name, in: "header" as const, required: op.requiredHeaders?.includes(name) ?? false, schema,
+      })),
       ...Object.entries(op.query ?? {}).map(([name, schema]) => ({
         name,
         in: "query" as const,
@@ -4033,7 +4040,9 @@ export function buildOpenApiDocument(): Record<string, unknown> {
     if (op.body) {
       operation.requestBody = {
         required: true,
-        content: { [op.bodyContentType ?? "application/json"]: { schema: op.body } },
+        content: {
+          [op.bodyContentType ?? "application/json"]: { schema: op.body },
+        },
       };
     }
     item[op.method] = operation;
