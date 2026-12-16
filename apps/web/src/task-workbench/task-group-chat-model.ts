@@ -553,6 +553,8 @@ export interface GroupDraftRequestRef {
 
 export interface GroupDraftRequestLock {
   jobId: string;
+  versionHint?: string;
+  hintChanged?: boolean;
   request: GroupDraftRequestRef | null;
 }
 
@@ -574,6 +576,37 @@ export function waitingRequestVersionForJob(nodes: readonly CanvasNode[], jobId:
 }
 
 /**
+ * Reconcile the group-chat draft lock against the active waiting Job, canvas version hint, and authoritative request read.
+ * While the initial authoritative request is still loading (`request === null`), any change in `versionHint` latches
+ * `hintChanged: true` so a replacement request B on the same Job is never silently bound into A's draft.
+ */
+export function reconcileGroupDraftRequestLock(input: {
+  current: GroupDraftRequestLock | null;
+  hasDraftContent: boolean;
+  waitingRequestJobId: string | null;
+  versionHint?: string;
+  boundTarget: Extract<CreateCanvasHumanMessage["target"], { kind: "request" }> | null;
+}): GroupDraftRequestLock | null {
+  const { current, hasDraftContent, waitingRequestJobId, versionHint, boundTarget } = input;
+  if (!hasDraftContent) return null;
+  if (!waitingRequestJobId) return current;
+  const nextReq = boundTarget ? { jobId: waitingRequestJobId, ...boundTarget } : null;
+  if (!current) {
+    return { jobId: waitingRequestJobId, versionHint, hintChanged: false, request: nextReq };
+  }
+  if (current.jobId !== waitingRequestJobId) return current;
+  if (!current.request) {
+    if (current.hintChanged || current.versionHint !== versionHint) {
+      return current.hintChanged ? current : { ...current, hintChanged: true };
+    }
+    if (nextReq) {
+      return { jobId: waitingRequestJobId, versionHint, hintChanged: false, request: nextReq };
+    }
+  }
+  return current;
+}
+
+/**
  * Guard a group-chat draft that was started while targeting a waiting_human request.
  * Prevents silently redirecting the draft to a replacement request/revision or downgrading to a generic Hub/Job message.
  */
@@ -581,12 +614,16 @@ export function evaluateGroupDraftRequestGuard(input: {
   lock: GroupDraftRequestLock | null;
   hasDraftContent: boolean;
   waitingRequestJobId: string | null;
+  versionHint?: string;
   boundTarget: Extract<CreateCanvasHumanMessage["target"], { kind: "request" }> | null;
 }): GroupDraftRequestGuard {
-  const { lock, hasDraftContent, waitingRequestJobId, boundTarget } = input;
+  const { lock, hasDraftContent, waitingRequestJobId, versionHint, boundTarget } = input;
   if (!hasDraftContent || !lock) return { blocked: false, kind: "none" };
   if (!waitingRequestJobId) return { blocked: true, kind: "ended" };
   if (waitingRequestJobId !== lock.jobId) return { blocked: true, kind: "changed" };
+  if (!lock.request && (lock.hintChanged || lock.versionHint !== versionHint)) {
+    return { blocked: true, kind: "changed" };
+  }
   if (
     lock.request
     && boundTarget

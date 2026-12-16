@@ -16,6 +16,7 @@ import {
   formatHubResumeFeedback,
   mergeOptimisticHubJobs,
   parseGroupChatMention,
+  reconcileGroupDraftRequestLock,
   resolveHubMessageTarget,
   resolveNextChannelAfterHubSend,
   waitingRequestVersionForJob,
@@ -566,5 +567,48 @@ test("evaluateGroupDraftRequestGuard and waitingRequestVersionForJob detect A->B
       boundTarget: null,
     }),
     { blocked: false, kind: "none" },
+  );
+
+  // #1670 [P2]: 首次读取 A 尚未返回时（request === null），同 Job 节点版本提示从 A 变为 B，
+  // 必须锁死 hintChanged，拒绝把晚到的 B 自动写入旧草稿锁，且评估为 blocked(changed)。
+  const pendingLockA = reconcileGroupDraftRequestLock({
+    current: null,
+    hasDraftContent: true,
+    waitingRequestJobId: "hub-1",
+    versionHint: "h-a:2026-12-16T12:00:00.000Z",
+    boundTarget: null,
+  });
+  assert.deepEqual(pendingLockA, {
+    jobId: "hub-1",
+    versionHint: "h-a:2026-12-16T12:00:00.000Z",
+    hintChanged: false,
+    request: null,
+  });
+  const switchedPendingLock = reconcileGroupDraftRequestLock({
+    current: pendingLockA,
+    hasDraftContent: true,
+    waitingRequestJobId: "hub-1",
+    versionHint: "h-b:2026-12-16T12:05:00.000Z",
+    boundTarget: null,
+  });
+  assert.equal(switchedPendingLock?.hintChanged, true);
+  assert.equal(switchedPendingLock?.request, null);
+  const afterBLoaded = reconcileGroupDraftRequestLock({
+    current: switchedPendingLock,
+    hasDraftContent: true,
+    waitingRequestJobId: "hub-1",
+    versionHint: "h-b:2026-12-16T12:05:00.000Z",
+    boundTarget: { kind: "request", request_id: "req-b", expected_revision: 0 },
+  });
+  assert.equal(afterBLoaded?.request, null, "版本提示已变化时不得将 B 自动补进旧锁");
+  assert.deepEqual(
+    evaluateGroupDraftRequestGuard({
+      lock: afterBLoaded,
+      hasDraftContent: true,
+      waitingRequestJobId: "hub-1",
+      versionHint: "h-b:2026-12-16T12:05:00.000Z",
+      boundTarget: { kind: "request", request_id: "req-b", expected_revision: 0 },
+    }),
+    { blocked: true, kind: "changed" },
   );
 });

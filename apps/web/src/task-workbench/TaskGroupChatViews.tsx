@@ -16,6 +16,7 @@ import { useHumanMessageRequest } from "../use-human-message-request";
 import {
   describeHubResumeHint,
   evaluateGroupDraftRequestGuard,
+  reconcileGroupDraftRequestLock,
   waitingRequestVersionForJob,
   type GroupChatMember,
   type GroupChatTimelineEntry,
@@ -560,35 +561,40 @@ export function useGroupDraftRequestGuard(input: {
   const bound = useHumanMessageRequest(canvasId, waitingRequestJobId, version);
   useEffect(() => { setLock(null); }, [canvasId]);
   useEffect(() => {
-    if (!hasDraftContent) { setLock(null); return; }
-    if (!waitingRequestJobId) return;
-    setLock((cur) => {
-      const nextReq = bound.target ? { jobId: waitingRequestJobId, ...bound.target } : null;
-      if (!cur) return { jobId: waitingRequestJobId, request: nextReq };
-      if (!cur.request && cur.jobId === waitingRequestJobId && nextReq) return { jobId: waitingRequestJobId, request: nextReq };
-      return cur;
-    });
-  }, [bound.target, hasDraftContent, waitingRequestJobId]);
+    setLock((cur) => reconcileGroupDraftRequestLock({
+      current: cur,
+      hasDraftContent,
+      waitingRequestJobId,
+      versionHint: version,
+      boundTarget: bound.target,
+    }));
+  }, [bound.target, hasDraftContent, version, waitingRequestJobId]);
   const guard = useMemo(
-    () => evaluateGroupDraftRequestGuard({ lock, hasDraftContent, waitingRequestJobId, boundTarget: bound.target }),
-    [bound.target, hasDraftContent, lock, waitingRequestJobId],
+    () => evaluateGroupDraftRequestGuard({ lock, hasDraftContent, waitingRequestJobId, versionHint: version, boundTarget: bound.target }),
+    [bound.target, hasDraftContent, lock, version, waitingRequestJobId],
   );
   const matchedRequestTarget = useMemo(() => {
     if (guard.blocked || !waitingRequestJobId || !bound.target) return null;
     if (lock && (lock.jobId !== waitingRequestJobId
+      || (!lock.request && (lock.hintChanged || lock.versionHint !== version))
       || (lock.request && (lock.request.request_id !== bound.target.request_id
         || lock.request.expected_revision !== bound.target.expected_revision)))) {
       return null;
     }
     return bound.target;
-  }, [bound.target, guard.blocked, lock, waitingRequestJobId]);
+  }, [bound.target, guard.blocked, lock, version, waitingRequestJobId]);
   return {
     bound,
     guard,
     matchedRequestTarget,
     confirmChanged: () => {
       if (waitingRequestJobId && bound.target) {
-        setLock({ jobId: waitingRequestJobId, request: { jobId: waitingRequestJobId, ...bound.target } });
+        setLock({
+          jobId: waitingRequestJobId,
+          versionHint: version,
+          hintChanged: false,
+          request: { jobId: waitingRequestJobId, ...bound.target },
+        });
       }
     },
     confirmEnded: () => setLock(null),

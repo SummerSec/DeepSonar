@@ -903,3 +903,152 @@ test("#1670 群聊已有草稿与附件时，waiting_human 结束回退为普通
     attachment_version_ids: ["ver-1"],
   });
 });
+
+test("#1670 首次读取 A 尚未返回时同 Job 切到 B 且 B 先返回，必须拦截静默改投并保留正文与附件", async (t) => {
+  const { dom, container, root, TaskGroupChat } = await setupDom(t);
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+
+  const waitingHub = makeJob({ id: "hub-wait-1", type: "hub_reason", role_name: "Hub", status: "waiting_human" });
+  const nodeA = makeNode({
+    id: "human-node-a",
+    node_type: "human",
+    job_id: "hub-wait-1",
+    status: "open",
+    title: "问题 A",
+    updated_at: "2026-12-16T13:20:00.000Z",
+    body_json: { reason: "问题 A：是否放行灰度扫描" },
+  });
+  const nodeB = makeNode({
+    id: "human-node-b",
+    node_type: "human",
+    job_id: "hub-wait-1",
+    status: "open",
+    title: "问题 B",
+    updated_at: "2026-12-16T13:21:00.000Z",
+    body_json: { reason: "问题 B：是否批准生产回放" },
+  });
+
+  const readA = deferred<Awaited<ReturnType<typeof api.job>>>();
+  const readB = deferred<Awaited<ReturnType<typeof api.job>>>();
+  let jobReads = 0;
+  const uploadedFiles: string[] = [];
+  const sentPayloads: Array<{ target: unknown; body: string; attachment_version_ids?: string[] }> = [];
+
+  Object.assign(api, {
+    canvasMessages: async () => ({ items: [], limit: 200 }),
+    canvasBroadcasts: async () => ({ items: [], limit: 500 }),
+    job: async (jobId: string) => {
+      assert.equal(jobId, "hub-wait-1");
+      jobReads += 1;
+      return jobReads === 1 ? readA.promise : readB.promise;
+    },
+    uploadProjectSharedAsset: async (_projectId: string, file: File) => {
+      uploadedFiles.push(file.name);
+      return { version_id: `ver-${uploadedFiles.length}` };
+    },
+    createCanvasMessage: async (
+      _canvasId: string,
+      body: { message_id: string; target: unknown; body: string; attachment_version_ids?: string[] },
+    ) => {
+      sentPayloads.push({ target: body.target, body: body.body, attachment_version_ids: body.attachment_version_ids });
+      return {
+        id: body.message_id,
+        canvas_id: "canvas-1",
+        human_node_id: "hn-reply-b",
+        target_kind: "job" as const,
+        target_node_id: null,
+        target_job_id: "hub-wait-1",
+        body: body.body,
+        status: "planned" as const,
+        delivery_status: "planned" as const,
+        planned_at: "2026-12-16T13:22:00.000Z",
+        delivered_at: null,
+        acknowledged_at: null,
+        ack_summary: null,
+        error: null,
+        attachments: [],
+      };
+    },
+  });
+
+  await act(async () => {
+    root.render(createElement(TaskGroupChat, {
+      canvasId: "canvas-1",
+      projectId: "proj-1",
+      jobs: [waitingHub],
+      nodes: [nodeA],
+      onOpenJob: () => {},
+    }));
+  });
+  assert.equal(jobReads, 1);
+
+  const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+  const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+  const sendBtn = () => Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent?.trim() === "发送") as HTMLButtonElement;
+
+  // 在 A 的权威详情尚在途时填写正文与附件，锁定的是 A 的版本提示。
+  await setTextareaValue(dom, textarea, "写给问题 A 的草稿");
+  await attachFiles(dom, fileInput, [new dom.window.File(["pending-a"], "pending-a.txt", { type: "text/plain" })]);
+  assert.equal(sendBtn().disabled, true, "A 尚未返回权威引用前禁止发送");
+
+  // 同一个 waiting_human Hub 切到问题 B，且 B 的详情先返回。
+  await act(async () => {
+    root.render(createElement(TaskGroupChat, {
+      canvasId: "canvas-1",
+      projectId: "proj-1",
+      jobs: [waitingHub],
+      nodes: [{ ...nodeA, status: "closed" }, nodeB],
+      onOpenJob: () => {},
+    }));
+  });
+  assert.equal(jobReads, 2, "同 Job 节点版本提示变化必须重新读取权威请求");
+
+  await act(async () => {
+    readB.resolve({
+      job: { id: "hub-wait-1", canvas_id: "canvas-1", status: "waiting_human" },
+      human_request: { event_id: "req-hub-b", current: true, payload: { reason: "问题 B：是否批准生产回放" } },
+      human_continuation: { id: "req-hub-b", revision: 0, status: "open" },
+    } as Awaited<ReturnType<typeof api.job>>);
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  assert.equal(sendBtn().disabled, true, "A 未返回期间切到 B 且 B 先返回，不得静默把 B 补进旧草稿锁");
+  assert.equal(textarea.value, "写给问题 A 的草稿", "拦截后必须保留已输入正文");
+  assert.match(container.textContent ?? "", /pending-a\.txt/, "拦截后必须保留已添加附件");
+  assert.match(container.textContent ?? "", /人工请求或版本已变化/);
+  await act(async () => { sendBtn().click(); });
+  assert.equal(uploadedFiles.length, 0);
+  assert.equal(sentPayloads.length, 0);
+
+  // 即使迟到的 A 响应随后返回，也绝不能解除阻断或覆盖 B。
+  await act(async () => {
+    readA.resolve({
+      job: { id: "hub-wait-1", canvas_id: "canvas-1", status: "waiting_human" },
+      human_request: { event_id: "req-hub-a", current: true, payload: { reason: "问题 A：是否放行灰度扫描" } },
+      human_continuation: { id: "req-hub-a", revision: 0, status: "open" },
+    } as Awaited<ReturnType<typeof api.job>>);
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  assert.equal(sendBtn().disabled, true);
+  assert.equal(uploadedFiles.length, 0);
+  assert.equal(sentPayloads.length, 0);
+
+  // 仅在人工核对并显式确认后解锁（不自动发送），手动点击发送才提交到 B。
+  const confirmBtn = Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent?.includes("确认用此草稿回复当前请求")) as HTMLButtonElement;
+  assert.ok(confirmBtn, "必须提供显式确认按钮");
+  await act(async () => { confirmBtn.click(); });
+  assert.equal(uploadedFiles.length, 0);
+  assert.equal(sentPayloads.length, 0);
+  assert.equal(sendBtn().disabled, false);
+
+  await act(async () => { sendBtn().click(); });
+  assert.deepEqual(uploadedFiles, ["pending-a.txt"]);
+  assert.equal(sentPayloads.length, 1);
+  assert.deepEqual(sentPayloads[0], {
+    target: { kind: "request", request_id: "req-hub-b", expected_revision: 0 },
+    body: "写给问题 A 的草稿",
+    attachment_version_ids: ["ver-1"],
+  });
+});
