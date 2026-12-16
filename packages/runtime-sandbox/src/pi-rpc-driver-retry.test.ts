@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ACK_MEMORY, MAX_ACK_RETRIES, PiRpcDriver } from "./pi-rpc-driver.js";
-import type { RuntimeProcess, RuntimeProcessChunk } from "./runtime-host.js";
+import { isStdinClosedBeforeWriteError, type RuntimeProcess, type RuntimeProcessChunk } from "./runtime-host.js";
 
 const sessionFile = "/workspace/.deepsonar-home/.pi/agent/session.jsonl";
 
@@ -98,6 +98,40 @@ test("an unacknowledged prompt is never retransmitted", async () => {
     assert.ok(driver.error, "the driver gives up");
     assert.equal(proc.writes.length, 2, "the prompt is written exactly once");
     assert.equal(proc.killed, true);
+  } finally {
+    driver.dispose();
+  }
+});
+
+test("#1671 send/queryState fail fast with StdinClosedBeforeWriteError when stdin is already closed", async () => {
+  const proc = new SilentProcess();
+  let resetCalls = 0;
+  const driver = new PiRpcDriver(proc, () => { resetCalls += 1; }, undefined, 10);
+  try {
+    await driver.initialize("initial");
+    const stateId = JSON.parse(proc.writes[0]!).id as string;
+    await driver.observe({ type: "response", id: stateId, command: "get_state", success: true, data: { sessionId: "s1", sessionFile } });
+    const promptId = JSON.parse(proc.writes[1]!).id as string;
+    await driver.observe({ type: "response", id: promptId, command: "prompt", success: true, data: { disposition: "started" } });
+    await driver.observe({ type: "agent_start" });
+    await driver.observe({ type: "agent_settled" });
+    await proc.closeStdin();
+
+    const writesBefore = proc.writes.length;
+    const resetsBefore = resetCalls;
+    await assert.rejects(
+      async () => driver.send("late canvas broadcast"),
+      (error) => isStdinClosedBeforeWriteError(error),
+    );
+    await assert.rejects(
+      async () => driver.queryState(),
+      (error) => isStdinClosedBeforeWriteError(error),
+    );
+    assert.equal(proc.writes.length, writesBefore, "closed stdin must not write any bytes");
+    assert.equal(resetCalls, resetsBefore, "closed stdin must not mutate turn state");
+    await wait(40);
+    assert.equal(driver.error, undefined, "closed stdin pre-write rejection must not arm ACK/start timers");
+    assert.equal(proc.killed, false);
   } finally {
     driver.dispose();
   }

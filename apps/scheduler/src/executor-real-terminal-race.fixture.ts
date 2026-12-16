@@ -173,7 +173,8 @@ mock.module("@deepsonar/runtime-sandbox", { namedExports: { ...runtime,
     } as Parameters<NonNullable<typeof options.onRunReady>>[0]);
     try { return await scenario() ?? { text: "", files: {} }; } finally {
       if (omitRunnerDispose) assert.ok(listRuntimeHandlers(jobId).length > 0, "handler remains live before executor fallback cleanup");
-      else await dispose?.();
+      else if (typeof dispose === "function") await dispose();
+      else await dispose?.dispose();
     }
   },
 } });

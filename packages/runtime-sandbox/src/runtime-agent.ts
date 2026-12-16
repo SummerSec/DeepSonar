@@ -24,7 +24,7 @@ import {
   type AdapterRuntimeState,
 } from "./runtime-adapters.js";
 import type { AgentRuntimeLaunchSpecification } from "./agent-runtime-profile-adapters.js";
-import { assertWorkspaceWritePath, shellQuote, type RuntimeHost } from "./runtime-host.js";
+import { StdinClosedBeforeWriteError, assertWorkspaceWritePath, shellQuote, type RuntimeHost } from "./runtime-host.js";
 import { PiRpcDriver } from "./pi-rpc-driver.js";
 import { PiLengthRecovery, PI_LENGTH_RECOVERY_MESSAGE, PI_LENGTH_COMPACTION_INSTRUCTIONS,
   piRecoveryGuardReason, type PiRecoveryAction, type RuntimeModelBudget } from "./pi-length-recovery.js";
@@ -102,7 +102,7 @@ export interface RealAgentSpec {
     /** Scheduler-only binary write into the immutable human-message inbox. */
     writeWorkspaceFile(filePath: string, bytes: Buffer): Promise<void>;
   }) =>
-    void | (() => void | Promise<void>) | Promise<void | (() => void | Promise<void>)>;
+    void | RunReadyCleanup | Promise<void | RunReadyCleanup>;
   /**
    * 完成门禁：result 事件到达时调用。返回 false 表示协议要求的语义事件（如
    * mark_job_done）还没齐，驱动层会用 nudgeMessage 催促同一会话继续，最多 3 次。
@@ -145,6 +145,13 @@ export interface RealAgentSpec {
    */
   stdinCloseKillMs?: number;
 }
+export type RunReadyCleanup =
+  | (() => void | Promise<void>)
+  | {
+      /** 关闭 stdin 前同步摘除入站增量消息订阅（广播与人工消息），保留控制面 handler 至进程退出。 */
+      closeMessageIntake?: () => void | Promise<void>;
+      dispose: () => void | Promise<void>;
+    };
 export interface RealAgentResult {
   text: string;
   files: Record<string, string>;
@@ -1328,6 +1335,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   // CLI stdin 在 result 后会 closeStdin()；画布增量仍可能异步 sendMessage。
   const writeEncoded = async (encoded: string) => {
     if (!encoded) return;
+    if (exec.stdinClosed) throw new StdinClosedBeforeWriteError();
     await exec.write(encoded);
   };
   const resetPiTurn = () => {
@@ -1354,8 +1362,20 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     if (piDriver) await piDriver.send(content);
     else await writeEncoded(adapter.encodeFollowUp ? adapter.encodeFollowUp(content, adapterState) : adapter.encodeInput(content, adapterState));
   };
-  let disposeMessageSource: void | (() => void | Promise<void>);
-  const disposeSource = async () => { if (typeof disposeMessageSource === "function") await disposeMessageSource(); };
+  let disposeMessageSource: void | RunReadyCleanup;
+  let messageIntakeClosed = false;
+  const closeMessageIntake = () => {
+    if (messageIntakeClosed) return;
+    messageIntakeClosed = true;
+    if (disposeMessageSource && typeof disposeMessageSource === "object" && typeof disposeMessageSource.closeMessageIntake === "function") {
+      void Promise.resolve(disposeMessageSource.closeMessageIntake()).catch(() => {});
+    }
+  };
+  const disposeSource = async () => {
+    closeMessageIntake();
+    if (typeof disposeMessageSource === "function") await disposeMessageSource();
+    else if (disposeMessageSource && typeof disposeMessageSource === "object") await disposeMessageSource.dispose();
+  };
   const registerMessageSource = async () => { disposeMessageSource = await spec.onRunReady?.({
     sendMessage: writeSteerMessage,
     readWorkspaceFile: (filePath, maxBytes) => host.readWorkspaceFile(filePath, maxBytes),
@@ -1444,6 +1464,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   });
   const closeStdin = (reason?: TerminalAttemptCloseReason) => {
     if (reason) attemptCloseReason = reason;
+    if (reason === "terminal_result") closeMessageIntake();
     void exec.closeStdin().catch(() => {});
     stdinCloseKiller.afterClose(reason);
   };
@@ -1727,6 +1748,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
                     resumedInput = nudge;
                   }
                 } else if (adapter.encodeShutdown) {
+                  closeMessageIntake();
                   await writeEncoded(adapter.encodeShutdown(adapterState));
                 } else {
                   closeStdin("terminal_result");
