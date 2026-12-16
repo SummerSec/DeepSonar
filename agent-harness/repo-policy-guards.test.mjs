@@ -1,21 +1,23 @@
 /**
  * 仓库静态策略守卫：把原本仅靠 AGENTS.md 文字提醒的机械约束变成 CI 硬门禁。
  *
- * 覆盖四类零依赖契约：
+ * 覆盖四类契约：
  *   1. database/ 仅允许 database/schema.sql 作为唯一 SQL 基线，且不得声明 Postgres ENUM；
  *   2. .github/workflows/*.yml 不得包含无 merge queue 的死 merge_group 触发器；
- *   3. deploy/Dockerfile* 与 deploy/docker-compose*.yml 不得引用可变 latest 镜像标签（含显式 `:latest`、未带标签/摘要的隐式 latest、变量默认值、引号键与 YAML 流式映射）；
+ *   3. deploy/Dockerfile* 与 deploy/docker-compose*.yml 不得引用可变 latest 镜像标签（Dockerfile 覆盖显式 `:latest`、缺省标签/摘要的隐式 latest 与 ARG/变量默认值；Compose 经现有 `yaml` 解析器仅校验 `services.<name>.image`，支持引号键、流式映射、折叠/块标量与 anchor merge，不误报环境变量或非镜像字段）；
  *   4. 仓库跟踪文件不得包含 *.poc.* 残留或 docs/ 下 .pptx/.pdf/.zip 大体积非代码二进制（含非 ASCII / 中文文件名）。
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const { parse: parseYaml } = createRequire(new URL("../apps/scheduler/package.json", import.meta.url))("yaml");
 
 function walkFiles(relDir) {
   const absDir = path.join(ROOT, relDir);
@@ -131,161 +133,31 @@ function isMutableLatestImageRef(ref, stages = new Set()) {
   return lastSegment.endsWith(":");
 }
 
-/** 跳过 `${...}` 插值花括号，把一行 YAML 流式映射拆分为顶层逗号分段。 */
-function splitFlowEntries(text) {
-  const entries = [];
-  let start = 0;
-  let inSingle = false;
-  let inDouble = false;
-  let nestedFlow = 0;
-  let nestedSeq = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (inSingle) {
-      if (ch === "'") {
-        if (text[i + 1] === "'") i += 1;
-        else inSingle = false;
-      }
+/** 合并 Dockerfile 反斜杠续行并保留指令起始行号。 */
+function logicalDockerfileLines(content) {
+  const rawLines = content.replace(/\r\n/g, "\n").split("\n");
+  const logical = [];
+  let acc = "";
+  let startLine = 0;
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const trimmed = rawLines[i].trim();
+    if (!acc) {
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      startLine = i + 1;
+    } else if (trimmed.startsWith("#")) {
       continue;
     }
-    if (inDouble) {
-      if (ch === "\\") i += 1;
-      else if (ch === '"') inDouble = false;
-      continue;
-    }
-    if (ch === "'") inSingle = true;
-    else if (ch === '"') inDouble = true;
-    else if (ch === "$" && text[i + 1] === "{") {
-      const close = text.indexOf("}", i + 2);
-      if (close !== -1) i = close;
-    } else if (ch === "{") nestedFlow += 1;
-    else if (ch === "}" && nestedFlow > 0) nestedFlow -= 1;
-    else if (ch === "[") nestedSeq += 1;
-    else if (ch === "]" && nestedSeq > 0) nestedSeq -= 1;
-    else if (ch === "," && nestedFlow === 0 && nestedSeq === 0) {
-      entries.push(text.slice(start, i));
-      start = i + 1;
+    if (/\\$/.test(trimmed)) {
+      acc += `${acc ? " " : ""}${trimmed.slice(0, -1).trimEnd()}`;
+    } else {
+      acc += `${acc ? " " : ""}${trimmed}`;
+      logical.push({ lineNo: startLine, text: acc });
+      acc = "";
+      startLine = 0;
     }
   }
-  entries.push(text.slice(start));
-  return entries;
-}
-
-/** 递归扫描流式 YAML 映射 `{ ... }` 中的 `image` 键（含 `"image"` / `'image'`，不误匹配引号值内的文本）。 */
-function collectFlowImageEntries(flowBody, lineNo, results) {
-  for (const rawEntry of splitFlowEntries(flowBody)) {
-    const entry = rawEntry.trim();
-    if (!entry) continue;
-    let inSingle = false;
-    let inDouble = false;
-    let colonIdx = -1;
-    for (let i = 0; i < entry.length; i += 1) {
-      const ch = entry[i];
-      if (inSingle) {
-        if (ch === "'") {
-          if (entry[i + 1] === "'") i += 1;
-          else inSingle = false;
-        }
-        continue;
-      }
-      if (inDouble) {
-        if (ch === "\\") i += 1;
-        else if (ch === '"') inDouble = false;
-        continue;
-      }
-      if (ch === "'") inSingle = true;
-      else if (ch === '"') inDouble = true;
-      else if (ch === "$" && entry[i + 1] === "{") {
-        const close = entry.indexOf("}", i + 2);
-        if (close !== -1) i = close;
-      } else if (ch === ":") {
-        colonIdx = i;
-        break;
-      }
-    }
-    if (colonIdx === -1) continue;
-    const key = unquote(entry.slice(0, colonIdx)).toLowerCase();
-    const val = entry.slice(colonIdx + 1).trim();
-    if (!val) continue;
-    if (val.startsWith("{") && val.endsWith("}")) {
-      collectFlowImageEntries(val.slice(1, -1), lineNo, results);
-    } else if (key === "image") {
-      results.push({ lineNo, codeOnly: entry, rawValue: val });
-    }
-  }
-}
-
-/** 从 Compose YAML 提取所有 `image` 字段值：覆盖未引号键、引号键与流式映射（单行/多行）。 */
-function extractComposeImageEntries(content) {
-  const results = [];
-  const lines = content.replace(/\r\n/g, "\n").split("\n");
-  let flowDepth = 0;
-
-  for (const [idx, rawLine] of lines.entries()) {
-    const codeOnly = stripInlineComment(rawLine).trim();
-    if (!codeOnly) continue;
-
-    const startedInFlow = flowDepth > 0;
-    let inSingle = false;
-    let inDouble = false;
-    const flowSpans = [];
-    let spanStart = -1;
-    let spanDepth = 0;
-    let trimEndIdx = codeOnly.length;
-    for (let i = 0; i < codeOnly.length; i += 1) {
-      const ch = codeOnly[i];
-      if (inSingle) {
-        if (ch === "'") {
-          if (codeOnly[i + 1] === "'") i += 1;
-          else inSingle = false;
-        }
-        continue;
-      }
-      if (inDouble) {
-        if (ch === "\\") i += 1;
-        else if (ch === '"') inDouble = false;
-        continue;
-      }
-      if (ch === "'") inSingle = true;
-      else if (ch === '"') inDouble = true;
-      else if (ch === "$" && codeOnly[i + 1] === "{") {
-        const close = codeOnly.indexOf("}", i + 2);
-        if (close !== -1) i = close;
-      } else if (ch === "{") {
-        if (spanDepth === 0) spanStart = i;
-        spanDepth += 1;
-        flowDepth += 1;
-      } else if (ch === "}") {
-        if (spanDepth > 0) {
-          spanDepth -= 1;
-          if (spanDepth === 0 && spanStart !== -1) {
-            flowSpans.push(codeOnly.slice(spanStart + 1, i));
-            spanStart = -1;
-          }
-        } else if (startedInFlow && trimEndIdx === codeOnly.length) {
-          trimEndIdx = i;
-        }
-        if (flowDepth > 0) flowDepth -= 1;
-      }
-    }
-
-    if (flowSpans.length > 0) {
-      for (const body of flowSpans) collectFlowImageEntries(body, idx + 1, results);
-      continue;
-    }
-
-    const cleanedLine = startedInFlow
-      ? codeOnly.slice(0, trimEndIdx).replace(/,\s*$/, "").trim()
-      : codeOnly;
-    const keyMatch = /^(?:-\s+)?(?:image|"image"|'image')\s*:\s*(.+)$/i.exec(cleanedLine);
-    if (keyMatch) {
-      const rawValue = keyMatch[1].trim();
-      if (rawValue && !rawValue.startsWith("{") && !rawValue.startsWith("[")) {
-        results.push({ lineNo: idx + 1, codeOnly, rawValue });
-      }
-    }
-  }
-  return results;
+  if (acc) logical.push({ lineNo: startLine, text: acc });
+  return logical;
 }
 
 export function findMutableLatestRefs(filePath, content) {
@@ -293,12 +165,12 @@ export function findMutableLatestRefs(filePath, content) {
   const base = path.posix.basename(filePath);
   const isDockerfile = base.startsWith("Dockerfile");
   const isCompose = /^docker-compose.*\.(?:ya?ml)$/.test(base);
-  const argDefaults = new Map();
-  const stages = new Set();
 
   if (isDockerfile) {
-    for (const [idx, line] of content.replace(/\r\n/g, "\n").split("\n").entries()) {
-      const codeOnly = stripInlineComment(line).trim();
+    const argDefaults = new Map();
+    const stages = new Set();
+    for (const { lineNo, text } of logicalDockerfileLines(content)) {
+      const codeOnly = stripInlineComment(text).trim();
       if (!codeOnly) continue;
 
       const argMatch = /^ARG\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/i.exec(codeOnly);
@@ -325,7 +197,7 @@ export function findMutableLatestRefs(filePath, content) {
           (!resolvedMeta.hasUnresolvedVar && isMutableLatestImageRef(resolvedMeta.resolved, stages))
           || (!inlineMeta.hasUnresolvedVar && isMutableLatestImageRef(inlineMeta.resolved, stages));
         if (explicitLatest || implicitLatest) {
-          hits.push(`${filePath}:L${idx + 1}: ${codeOnly} (resolved: ${resolvedMeta.resolved || inlineMeta.resolved || refToken})`);
+          hits.push(`${filePath}:L${lineNo}: ${codeOnly} (resolved: ${resolvedMeta.resolved || inlineMeta.resolved || refToken})`);
         }
         if (refIdx !== -1 && tokens[refIdx + 1]?.toUpperCase() === "AS" && tokens[refIdx + 2]) {
           stages.add(tokens[refIdx + 2].toLowerCase());
@@ -335,12 +207,20 @@ export function findMutableLatestRefs(filePath, content) {
   }
 
   if (isCompose) {
-    for (const { lineNo, codeOnly, rawValue } of extractComposeImageEntries(content)) {
-      const resolvedMeta = expandDefaultImageRef(rawValue);
-      const explicitLatest = LATEST_TAG_RE.test(resolvedMeta.resolved);
-      const implicitLatest = !resolvedMeta.hasUnresolvedVar && isMutableLatestImageRef(resolvedMeta.resolved);
-      if (explicitLatest || implicitLatest) {
-        hits.push(`${filePath}:L${lineNo}: ${codeOnly} (resolved: ${resolvedMeta.resolved || rawValue})`);
+    const doc = parseYaml(content, { merge: true });
+    const services = doc && typeof doc === "object" && !Array.isArray(doc) ? doc.services : null;
+    if (services && typeof services === "object" && !Array.isArray(services)) {
+      for (const [serviceName, serviceDef] of Object.entries(services)) {
+        if (!serviceDef || typeof serviceDef !== "object" || Array.isArray(serviceDef)) continue;
+        if (typeof serviceDef.image !== "string") continue;
+        const rawValue = serviceDef.image.trim();
+        if (!rawValue) continue;
+        const resolvedMeta = expandDefaultImageRef(rawValue);
+        const explicitLatest = LATEST_TAG_RE.test(resolvedMeta.resolved);
+        const implicitLatest = !resolvedMeta.hasUnresolvedVar && isMutableLatestImageRef(resolvedMeta.resolved);
+        if (explicitLatest || implicitLatest) {
+          hits.push(`${filePath}:services.${serviceName}.image: ${rawValue} (resolved: ${resolvedMeta.resolved || rawValue})`);
+        }
       }
     }
   }
@@ -436,14 +316,14 @@ test("生产 Dockerfile 与 docker-compose 不得引用可变 :latest 镜像标�
   assert.equal(
     findMutableLatestRefs(
       "deploy/docker-compose.prod.yml",
-      "  postgres:\n    image: ${POSTGRES_IMAGE:-postgres:latest}\n",
+      "services:\n  postgres:\n    image: ${POSTGRES_IMAGE:-postgres:latest}\n",
     ).length,
     1,
   );
   assert.equal(
     findMutableLatestRefs(
       "deploy/docker-compose.prod.yml",
-      '  app:\n    image: "${APP_REPO:-ghcr.io/demo/app}:${APP_TAG-latest}"\n',
+      'services:\n  app:\n    image: "${APP_REPO:-ghcr.io/demo/app}:${APP_TAG-latest}"\n',
     ).length,
     1,
   );
@@ -457,12 +337,13 @@ test("生产 Dockerfile 与 docker-compose 不得引用可变 :latest 镜像标�
   assert.equal(
     findMutableLatestRefs(
       "deploy/docker-compose.prod.yml",
-      "  postgres:\n    image: ${POSTGRES_IMAGE:-postgres:16-alpine}\n  web:\n    image: ${DEEPSONAR_WEB_IMAGE:?set digest ref, never :latest}\n",
+      "services:\n  postgres:\n    image: ${POSTGRES_IMAGE:-postgres:16-alpine}\n  web:\n    image: ${DEEPSONAR_WEB_IMAGE:?set digest ref, never :latest}\n",
     ).length,
     0,
   );
-  // 隐式 latest（Dockerfile/Compose 缺省标签与摘要）、引号键、流式 YAML 映射，以及 scratch / 已有构建阶段 / digest 豁免
+  // 隐式 latest（Dockerfile/Compose 缺省标签与摘要）、引号键、流式 YAML 映射、折叠标量与 anchor merge，以及合法环境变量/折叠标量/scratch/构建阶段/digest 放行
   assert.equal(findMutableLatestRefs("deploy/Dockerfile.demo", "FROM alpine\n").length, 1);
+  assert.equal(findMutableLatestRefs("deploy/Dockerfile.demo", "FROM \\\n  alpine\n").length, 1);
   assert.equal(findMutableLatestRefs("deploy/Dockerfile.demo", "FROM registry.internal:5000/team/app AS app\n").length, 1);
   assert.equal(
     findMutableLatestRefs("deploy/Dockerfile.demo", "ARG BASE=alpine\nFROM ${BASE} AS runtime\n").length,
@@ -482,26 +363,47 @@ test("生产 Dockerfile 与 docker-compose 不得引用可变 :latest 镜像标�
     0,
   );
   assert.equal(
-    findMutableLatestRefs("deploy/docker-compose.prod.yml", '  app:\n    "image": alpine:latest\n').length,
+    findMutableLatestRefs("deploy/docker-compose.prod.yml", 'services:\n  app:\n    "image": alpine:latest\n').length,
     1,
   );
   assert.equal(
-    findMutableLatestRefs("deploy/docker-compose.prod.yml", "  app:\n    'image': alpine\n").length,
+    findMutableLatestRefs("deploy/docker-compose.prod.yml", "services:\n  app:\n    'image': alpine\n").length,
     1,
   );
   assert.equal(
-    findMutableLatestRefs("deploy/docker-compose.prod.yml", "  app: {image: 'alpine:latest'}\n").length,
+    findMutableLatestRefs("deploy/docker-compose.prod.yml", "services:\n  app: {image: 'alpine:latest'}\n").length,
     1,
   );
   assert.equal(
-    findMutableLatestRefs("deploy/docker-compose.prod.yml", '  app: { ports: ["80:80"], "image": "${APP_IMAGE:-alpine}" }\n').length,
+    findMutableLatestRefs("deploy/docker-compose.prod.yml", 'services:\n  app: { ports: ["80:80"], "image": "${APP_IMAGE:-alpine}" }\n').length,
+    1,
+  );
+  assert.equal(
+    findMutableLatestRefs("deploy/docker-compose.prod.yml", "services:\n  app:\n    image: >-\n      alpine:latest\n").length,
+    1,
+  );
+  assert.equal(
+    findMutableLatestRefs(
+      "deploy/docker-compose.prod.yml",
+      "x-base: &base\n  image: alpine:latest\nservices:\n  app:\n    <<: *base\n",
+    ).length,
     1,
   );
   assert.equal(
     findMutableLatestRefs(
       "deploy/docker-compose.prod.yml",
       [
-        "  app: { image: 'postgres:16-alpine', environment: { NOTE: \"image: alpine:latest\" } }",
+        "services:",
+        "  worker:",
+        "    image: alpine:3.21",
+        "    environment:",
+        "      image: thumbnail",
+        "    labels:",
+        "      image: latest",
+        "  folded:",
+        "    image: >-",
+        "      alpine:3.21",
+        "  flow: { image: 'postgres:16-alpine', environment: { NOTE: \"image: alpine:latest\", image: thumbnail } }",
         "  pinned: { \"image\": \"ghcr.io/demo/app@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }",
       ].join("\n"),
     ).length,
