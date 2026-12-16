@@ -154,12 +154,12 @@ export function SharedAssetDetailDrawer({
     } else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
   }
 
-  async function reviewLatest() {
+  async function reviewLatest(readBody = false) {
     if (saving) return;
     setSaving(true);
     try {
       const latest = await api.sharedAssetDetails(row.id);
-      const body = changedText ? await api.previewSharedAsset(latest)
+      const body = changedText || readBody ? await api.previewSharedAsset(latest)
         : preview?.version_id === latest.version_id ? preview : null;
       if (!changedText) setDraftContent(body?.content ?? "");
       if (!changedSummary) setDraftSummary(latest.labels_json?.summary ?? "");
@@ -167,7 +167,7 @@ export function SharedAssetDetailDrawer({
       setPreview(body);
       setWantBody(false);
       setBodyError(null);
-      setError(""); setReadError(null); setConflict(false); setReviewing(true);
+      setError(""); setReadError(null); setConflict(false); setReviewing(!readBody || changedSummary);
       onRefresh();
     } catch (err) {
       setError(AssetReadError.from(err).message);
@@ -228,6 +228,11 @@ export function SharedAssetDetailDrawer({
   }
 
   const bodyAction = wantBody ? <p role="status" className="text-[13px]">正在加载正文…</p> :
+    bodyError?.action === "refresh" ? (
+      <button type="button" className="ds-chip-btn min-h-11" disabled={saving || conflict} onClick={() => void reviewLatest(true)}>
+        {saving ? "读取中…" : "刷新并读取正文"}
+      </button>
+    ) : bodyError && !bodyError.action ? null :
     <button type="button" className="ds-chip-btn min-h-11" disabled={saving || conflict}
       onClick={() => { heading.current?.focus({ preventScroll: true }); setBodyError(null); setWantBody(true); }}>
       {bodyError ? "重新读取正文" : editing ? "编辑正文" : "预览正文"}

@@ -2929,7 +2929,8 @@ export const api = {
   previewSharedAsset: async (asset: SharedAsset, signal?: AbortSignal) => {
     const res = await readAsset(`/shared-assets/${asset.id}/preview`, signal);
     const preview = await res.json() as SharedAssetPreview;
-    if (preview.version_id !== asset.version_id || preview.version !== asset.version || preview.content_sha256 !== asset.content_sha256) {
+    if (preview.version_id !== asset.version_id || preview.version !== asset.version ||
+        preview.content_sha256 !== asset.content_sha256 || preview.metadata_etag !== asset.metadata_etag) {
       throw new AssetReadError("文件或说明已更新，请刷新目录后重新选择。", "refresh");
     }
     return preview;

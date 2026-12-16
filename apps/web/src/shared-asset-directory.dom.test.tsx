@@ -270,6 +270,32 @@ test("文件详情不取原件，预览繁忙时仍能编辑摘要、更正分�
   assert.equal(read.mock.callCount(), 1);
 });
 
+test("预览发现说明已更新时，重查当前版并保留正在编辑的摘要", async (t) => {
+  const { root, click, document, dom } = await setup(t);
+  const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
+  const first = preview(1);
+  const latest = { ...first, labels_json: { summary: "他人修改" }, metadata_etag: "changed" };
+  const details = t.mock.method(api, "sharedAssetDetails", async () => asAsset(latest));
+  details.mock.mockImplementationOnce(async () => asAsset(first));
+  const read = t.mock.method(globalThis, "fetch", async () => Response.json(latest));
+  await act(async () => root.render(<SharedAssetDetailDrawer asset={asAsset(first)} writable initialEditing
+    onRefresh={() => {}} onClose={() => {}} onDeleted={() => {}} onUpdated={() => assert.fail("不应自动写入")} />));
+  const field = document.querySelector<HTMLInputElement>('input[placeholder^="简述文件"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(field, "未保存的草稿");
+    field.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  await click("编辑正文");
+  assert.match(document.body.textContent!, /说明已更新/);
+  assert.equal(document.querySelector("textarea"), null);
+  await click("刷新并读取正文");
+  assert.equal(details.mock.callCount(), 2);
+  assert.equal(read.mock.callCount(), 2);
+  assert.equal(field.value, "未保存的草稿");
+  assert.match(document.body.textContent!, /当前摘要为他人修改/);
+  assert.equal(document.querySelector("textarea")?.value, first.content);
+});
+
 test("目录参数重复传入，中文路径只编码一次，原始文件更新不改路径", async (t) => {
   await setup(t);
   const seen: { url: string; headers: Headers; body: unknown }[] = [];
