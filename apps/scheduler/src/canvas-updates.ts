@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { sql } from "./db.js";
+import { databaseConflictSummary, withOperationConflictRetry } from "./db-conflict-retry.js";
 import { beginEffect, markEffectUnknown, settleEffect } from "./domains/job-attempt/index.js";
 
 type Sender = (message: string) => Promise<void>;
@@ -64,7 +65,8 @@ created_at: ${safeText(input.createdAt ?? "未知", 120)}
 data: ${input.preview}`;
 }
 
-const subscribers = new Map<string, Map<string, Sender>>();
+type Subscription = { attemptId: string; send: Sender };
+const subscribers = new Map<string, Map<string, Subscription>>();
 let listenerReady: Promise<void> | null = null;
 
 function ensureListener(): Promise<void> {
@@ -77,7 +79,7 @@ function ensureListener(): Promise<void> {
   return listenerReady;
 }
 
-async function forwardCanvasEvent(raw: string): Promise<void> {
+export async function forwardCanvasEvent(raw: string): Promise<void> {
   let notice: { canvas_id?: string; node_id?: string; job_id?: string; node_type?: string };
   try {
     notice = JSON.parse(raw) as typeof notice;
@@ -85,7 +87,8 @@ async function forwardCanvasEvent(raw: string): Promise<void> {
     return;
   }
   if (!notice.canvas_id || !notice.node_id || !["fact", "finding"].includes(notice.node_type ?? "")) return;
-  const targets = subscribers.get(notice.canvas_id);
+  const canvasId = notice.canvas_id;
+  const targets = subscribers.get(canvasId);
   if (!targets || targets.size === 0) return;
 
   const [node] = await sql`
@@ -101,42 +104,40 @@ async function forwardCanvasEvent(raw: string): Promise<void> {
   const payloadSha256 = createHash("sha256").update(sourcePayload).digest("hex");
   const sourceRole = roleFromSnapshot(node.source_snapshot_json, node.source_job_type);
 
-  for (const [jobId, send] of [...targets.entries()].filter(([id]) => id !== notice.job_id)) {
-    const [target] = await sql`
-      SELECT j.type AS target_job_type, j.agent_snapshot_json, a.id AS attempt_id, a.attempt_no
-      FROM jobs j
-      LEFT JOIN job_attempts a ON a.job_id = j.id AND a.status = 'active'
-      WHERE j.id = ${jobId} AND j.status IN ('claimed', 'provisioning', 'running', 'waiting_human')`;
-    const snapshot = target?.agent_snapshot_json && typeof target.agent_snapshot_json === "object" && !Array.isArray(target.agent_snapshot_json)
-      ? target.agent_snapshot_json as Record<string, unknown>
-      : {};
+  for (const [jobId, subscription] of [...targets]) {
+    if (jobId === node.job_id) continue;
+    const { attemptId, send } = subscription;
     const effectId = `canvas_delivery:${String(node.id)}:${jobId}:1`;
-    const attemptNo = Math.max(1, Number(target?.attempt_no ?? 1));
-    const targetRole = roleFromSnapshot(snapshot, target?.target_job_type);
-    const targetRoleKind = typeof snapshot.role_kind === "string" ? safeText(snapshot.role_kind, 100) : null;
-    const message = formatCanvasBroadcastMessage({
-      nodeId: String(node.id),
-      nodeType: String(node.node_type),
-      title: node.title,
-      sourceJobId: node.job_id,
-      sourceRole,
-      targetRole,
-      createdAt: node.created_at,
-      preview,
-    });
-    // 没有活动 Attempt 时不制造虚假的终态行；只有实际抢到发送
-    // 账本行的目标才进入 planned，未满足条件的目标不属于投递集合。
-    if (!target?.attempt_id) continue;
-    let planned: { id: unknown; delivery_status: unknown } | null = null;
+    const delivery = {
+      source_node_id: node.id, source_job_id: node.job_id, target_job_id: jobId, attempt_id: attemptId, effect_id: effectId,
+    };
+    let planned: { id: string; targetRole: string | null } | null;
     try {
-      planned = await sql.begin(async (tx) => {
+      // 仅重试发送前的纯 SQL 事务。先锁 Canvas、按 id 排序的 Job、订阅绑定的
+      // Attempt，再插入带外键的广播行，避免先持有外键共享锁再升级行锁。
+      planned = await withOperationConflictRetry("canvas_broadcast_intent", () => sql.begin(async (tx) => {
+        const [canvas] = await tx`SELECT id FROM canvases WHERE id = ${canvasId} FOR KEY SHARE`;
+        if (!canvas) return null;
+        const jobs = await tx`
+          SELECT id, type, status, agent_snapshot_json->'name' AS role_name, agent_snapshot_json->'role_kind' AS role_kind FROM jobs
+          WHERE canvas_id = ${canvas.id} AND id IN (${node.job_id}, ${jobId})
+          ORDER BY id FOR NO KEY UPDATE`;
+        const target = jobs.find(job => job.id === jobId);
+        if (jobs.length !== 2 || !target || !["claimed", "provisioning", "running", "waiting_human"].includes(target.status)) return null;
+        const [attempt] = await tx`
+          SELECT attempt_no FROM job_attempts WHERE job_id = ${jobId} AND id = ${attemptId}
+            AND status = 'active' AND NOT cancel_requested FOR NO KEY UPDATE`;
+        if (!attempt || targets.get(jobId) !== subscription) return null;
+        const attemptNo = Number(attempt.attempt_no);
+        const targetRole = roleFromSnapshot({ name: target.role_name }, target.type);
+        const targetRoleKind = typeof target.role_kind === "string" ? safeText(target.role_kind, 100) : null;
         const [row] = await tx`
           INSERT INTO canvas_broadcasts ${tx({
-            canvas_id: notice.canvas_id,
+            canvas_id: canvasId,
             source_job_id: String(node.job_id),
             source_node_id: String(node.id),
             target_job_id: jobId,
-            attempt_id: target.attempt_id,
+            attempt_id: attemptId,
             effect_id: effectId,
             source_node_type: String(node.node_type),
             target_role: targetRole,
@@ -149,53 +150,62 @@ async function forwardCanvasEvent(raw: string): Promise<void> {
             payload_chars: Math.min(sourcePayload.length, 6_000),
             delivered_at: null,
           })}
-          ON CONFLICT (source_node_id, target_job_id, attempt) DO NOTHING
-          RETURNING id, delivery_status`;
+          ON CONFLICT DO NOTHING
+          RETURNING id`;
         if (!row) return null;
-        const started = await beginEffect(tx as unknown as typeof sql, String(target.attempt_id), {
+        const started = await beginEffect(tx as unknown as typeof sql, attemptId, {
           effectId,
           kind: "canvas_delivery",
           inputDigest: payloadSha256,
           resourceIdentity: {
-            canvas_id: notice.canvas_id,
+            canvas_id: canvasId,
             source_node_id: String(node.id),
             target_job_id: jobId,
           },
           intent: { source_node_type: String(node.node_type), attempt: attemptNo },
         });
         if (!started) throw new Error("目标 Job 的活动 Attempt 已结束");
-        return row as { id: unknown; delivery_status: unknown };
-      });
+        return { id: String(row.id), targetRole };
+      }));
     } catch (error) {
-      console.warn(`[canvas-update] 无法为运行中 job ${jobId} 建立投递意图:`, safeText(error instanceof Error ? error.message : error, 500));
+      console.warn("[canvas-update] 无法建立投递意图", {
+        ...delivery, stage: "canvas_broadcast_intent", reason: databaseConflictSummary(error) ?? "建账失败，未发送",
+      });
       continue;
     }
     if (!planned) continue;
-    const plannedId = String(planned.id);
+    const { id: plannedId, targetRole } = planned;
+    const message = formatCanvasBroadcastMessage({
+      nodeId: String(node.id), nodeType: String(node.node_type), title: node.title,
+      sourceJobId: node.job_id, sourceRole, targetRole, createdAt: node.created_at, preview,
+    });
     await deliverCanvasMessage({
-      send: () => send(message),
+      send: async () => {
+        if (targets.get(jobId) !== subscription) throw new Error("目标订阅已变更，停止投递");
+        await send(message);
+      },
       settleInjected: () => sql.begin(async (tx) => {
         await tx`
           UPDATE canvas_broadcasts
              SET delivery_status = 'injected', delivered_at = now(), updated_at = now()
            WHERE id = ${plannedId} AND delivery_status = 'planned'`;
-        await settleEffect(tx as unknown as typeof sql, String(target.attempt_id), effectId, {
+        await settleEffect(tx as unknown as typeof sql, attemptId, effectId, {
           status: "settled",
           outcome: { delivery_status: "injected" },
         });
       }).then(() => undefined),
-      settleUnknown: async (error) => {
-        const safeError = safeText(error instanceof Error ? error.message : error, 500);
+      settleUnknown: async () => {
+        const safeError = "画布消息投递或结算结果未知，禁止重放";
         await sql.begin(async (tx) => {
           await tx`
             UPDATE canvas_broadcasts
                SET delivery_status = 'unknown', error = ${safeError}, updated_at = now()
              WHERE id = ${plannedId} AND delivery_status = 'planned'`;
-          await markEffectUnknown(tx as unknown as typeof sql, String(target.attempt_id), effectId, safeError);
-        }).catch((settlementError) => {
-          console.error(`[canvas-update] 投递结果无法结算 effect=${effectId}:`, settlementError);
+          await markEffectUnknown(tx as unknown as typeof sql, attemptId, effectId, safeError);
+        }).catch(() => {
+          console.error("[canvas-update] 投递结果无法结算", { ...delivery, stage: "unknown_settlement" });
         });
-        console.warn(`[canvas-update] 向运行中 job ${jobId} 的追加消息结果无法确认:`, safeError);
+        console.warn("[canvas-update] " + safeError, { ...delivery, stage: "delivery_unknown" });
       },
     });
   }
@@ -207,6 +217,7 @@ async function forwardCanvasEvent(raw: string): Promise<void> {
 export async function subscribeCanvasUpdates(
   canvasId: string,
   jobId: string,
+  attemptId: string,
   send: Sender,
 ): Promise<() => void> {
   await ensureListener();
@@ -215,10 +226,12 @@ export async function subscribeCanvasUpdates(
     canvasSubscribers = new Map();
     subscribers.set(canvasId, canvasSubscribers);
   }
-  canvasSubscribers.set(jobId, send);
+  const subscription = { attemptId, send };
+  canvasSubscribers.set(jobId, subscription);
   return () => {
     const current = subscribers.get(canvasId);
-    current?.delete(jobId);
-    if (current?.size === 0) subscribers.delete(canvasId);
+    if (current?.get(jobId) !== subscription) return;
+    current.delete(jobId);
+    if (current.size === 0) subscribers.delete(canvasId);
   };
 }

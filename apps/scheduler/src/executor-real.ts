@@ -1886,7 +1886,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
         };
         const disposeHumanMessages = await registerHumanMessageRuntime(jobId, { sendMessage: sendRecorded("human"), writeWorkspaceFile },attemptId!);
         const disposeCanvas = canvasId && snapshot.agent_runtime?.capabilities.incrementalMessages === true
-          ? await subscribeCanvasUpdates(canvasId, jobId, sendRecorded("broadcast"))
+          ? await subscribeCanvasUpdates(canvasId, jobId, attemptId, sendRecorded("broadcast"))
           : undefined;
         return async () => {
           await disposeHumanMessages();

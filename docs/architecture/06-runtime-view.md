@@ -1,7 +1,7 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2026-12-15
+> 同步日期：2026-12-16
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -384,6 +384,7 @@ Gateway `503` 仅在内核明确证明请求尚未启动时可降级；`unknown`
 
 ### 数据库锁序、共享卷与完成恢复（#871/#873/#874）
 
+- **画布广播（#1664）**：订阅绑定具体 Attempt。每个目标按 Canvas、按 ID 排序的来源和目标 Job、目标 Attempt 的顺序锁定，核对画布归属、活动状态、取消标记及订阅后，在同一事务写入 `planned` 和投递效果。仅发送前已回滚的数据库冲突可有界重试，每次重查原订阅。耗尽后记录来源节点、来源和目标 Job、Attempt 及阶段，继续处理其他目标。提交后才发送，发送或结算结果未知时不重发。见 [投递实现](../../apps/scheduler/src/canvas-updates.ts) 和 [并发回归](../../apps/scheduler/src/canvas-updates.integration.test.ts)。
 - **图锁序与 claim 分页**：涉及图投影的事务按 `Canvas → Job → Attempt → effects` 获取锁；节点/边触发器同样锁 Canvas，禁止在持 Job 锁后再更新节点。claim 按有界 keyset 候选页独立成事务，每页重新获取 claim advisory lock 并读取平台暂停、活动数与配额；先排序锁 Canvas，再锁 Project/Job/Attempt 核验 scope 与调度条件，仅成功领取计入配额（忙锁候选不占槽）。需续扫时先提交释放本页锁，下一页按同一锁序重来。context 的 Job-only 写入在同一 `Job → Attempt` 事务更新两份投影。仅已回滚纯数据库事务可按 [DB conflict helper](../../apps/scheduler/src/db-conflict-retry.ts) 有界重试；Gateway 在 admission 提交后只向上游发一次请求，不重放请求或未知效果。
 - **工具进度投影与事务冲突重试（#945）**：工具活动进度投影复用 [Canvas-first writer](../../apps/scheduler/src/domains/canvas/job-tool-progress.ts)，同事务先锁 Canvas 再按 Canvas/Job/`node_type` 更新 `last_progress`（保留其余 body，Canvas 缺失不回退 Job-only）；该可选 UI 投影失败不替换 Agent 结果，仅对已回滚纯 DB 写入做有界冲突重试。`ci:integration:canvas-lifecycle` 含真实 PostgreSQL 负对照，`ci:unit:executor-real` 覆无服务边界。同一冲突重试器已接入 Job 创建、任务画布创建与 deferred 语义预检三个纯数据库入口：`40P01` / `40001` / `55P03`（含 cause）原样抛回事务边界（`25P02` 本身不证明安全重试），耗尽保留稳定错误码与 operation 指标。
 - **Report 混合 I/O 拆分与纯 SQL 收口（#945）**：Task/Finding Report 在同一 SQL 事务冻结精确 JSON 字符串、SHA-256、scope/version/URI，随 Job 与 Report 行提交，不在事务内建目录或写文件。Dispatcher 在领取提交后、runtime I/O 前调用[输入投影](../../apps/scheduler/src/report-input.ts)校验摘要与 Job 身份后发布文件（同摘要复用，异摘要失败并保留旧文件）；Executor 与报告模板读同一 SQL 冻结字节并重核 Report 身份，历史缺字节 Job 拒绝执行。Verify 终态恢复与 orphan 收口由此成为纯 SQL 边界并复用 `withOperationConflictRetry`（按 `Canvas → 当前 Job → 全部 Attempts` 加锁重核 scope/终态）；token 撤销、资源清理、输入投影与模型运行保持在重试之外，成功报告输出文件生成仍为混合 I/O 不整体重试。
