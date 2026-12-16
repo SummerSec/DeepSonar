@@ -126,6 +126,24 @@ export function canSettleHumanMessageNotSent(input: {
   );
 }
 
+/**
+ * 任何已建账或已开始向运行工作区写入附件的投递在失败时都不得降级为普通 `failed`，
+ * 仅在满足 `canSettleHumanMessageNotSent` 时才允许结算为无外部副作用的 `failed`。
+ */
+export function resolveHumanMessageFailureStatus(input: {
+  sendingAttemptId: string | undefined;
+  sent: boolean;
+  attachmentCount: number;
+  workspaceAttachmentWriteStarted: boolean;
+  error: unknown;
+}): { status: "unknown" | "failed"; preWriteClosed: boolean } {
+  const preWriteClosed = canSettleHumanMessageNotSent(input);
+  const status = (input.sendingAttemptId || input.workspaceAttachmentWriteStarted) && !preWriteClosed
+    ? "unknown"
+    : "failed";
+  return { status, preWriteClosed };
+}
+
 export async function deliverHumanMessage(messageId: string, control?: HumanMessageRuntimeControl): Promise<HumanMessageStatus> {
   const effectId = `human_message:${messageId}`;
   let sendingAttemptId: string | undefined;
@@ -176,11 +194,8 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
       attachmentBytes.push({ attachment, bytes });
     }
 
-    for (const { attachment, bytes } of attachmentBytes) {
-      workspaceAttachmentWriteStarted = true;
-      await activeControl.writeWorkspaceFile(attachment.workspace_path, bytes);
-    }
-
+    // 先认领投递并写入 effect_pending 账本，再执行任何工作区附件写入或 stdin 投递，
+    // 确保附件写入中途失败时始终保留 durable unknown 效果且禁止自动重放。
     const started = await sql.begin(async (tx) => {
       const claimed = await tx`
         UPDATE human_messages SET delivery_started_at=now(), updated_at=now()
@@ -201,6 +216,10 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
     if (!started) return "planned";
 
     sendingAttemptId = attemptId;
+    for (const { attachment, bytes } of attachmentBytes) {
+      workspaceAttachmentWriteStarted = true;
+      await activeControl.writeWorkspaceFile(attachment.workspace_path, bytes);
+    }
     let blockingEffects: CanvasEffectVisibilityItem[] = [];
     let blockingTruncated = false;
     if (message.target_job_type === "hub_reason" && message.canvas_id) {
@@ -229,14 +248,13 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
     });
   } catch (error) {
     const safeError = boundedError(error);
-    const preWriteClosed = canSettleHumanMessageNotSent({
+    const { status, preWriteClosed } = resolveHumanMessageFailureStatus({
       sendingAttemptId,
       sent,
       attachmentCount,
       workspaceAttachmentWriteStarted,
       error,
     });
-    const status: HumanMessageStatus = sendingAttemptId && !preWriteClosed ? "unknown" : "failed";
     try {
       await sql.begin(async (tx) => {
         const [current] = await tx`SELECT human_node_id FROM human_messages WHERE id=${messageId} AND delivery_status='planned' FOR UPDATE`;

@@ -166,6 +166,45 @@ test(
           effect_status: "unknown",
           settlement_json: null,
         });
+
+        // #1671 [P2]: failure during workspace attachment write MUST already be bound to effect_pending
+        // and stay unknown (never ordinary failed) without replaying.
+        const partialWriteMsg = randomUUID();
+        await createHumanMessage({
+          id: partialWriteMsg,
+          canvasId: canvas,
+          target: { kind: "job", node_id: String(node.id) },
+          body: "附件写入中途异常必须保留 unknown 且禁止重放",
+          attachmentVersionIds: [String(dummyAsset.version_id)],
+        });
+        let partialWrites = 0;
+        let partialSends = 0;
+        const partialStatus = await deliverHumanMessage(partialWriteMsg, {
+          writeWorkspaceFile: async () => {
+            partialWrites += 1;
+            throw new Error("synthetic workspace write interrupted");
+          },
+          sendMessage: async () => { partialSends += 1; },
+        });
+        const partialReplay = await deliverHumanMessage(partialWriteMsg, {
+          writeWorkspaceFile: async () => { partialWrites += 1; },
+          sendMessage: async () => { partialSends += 1; },
+        });
+        assert.equal(partialWrites, 1);
+        assert.equal(partialSends, 0);
+        assert.equal(partialStatus, "unknown");
+        assert.equal(partialReplay, "unknown");
+        const [partialLedger] = await sql`SELECT m.delivery_status, n.status AS node_status,
+            e.status AS effect_status, e.settlement_json
+          FROM human_messages m JOIN canvas_nodes n ON n.id=m.human_node_id
+          JOIN job_attempt_effects e ON e.attempt_id=${attemptId} AND e.effect_id='human_message:' || m.id::text
+          WHERE m.id=${partialWriteMsg}`;
+        assert.deepEqual({ ...partialLedger }, {
+          delivery_status: "unknown",
+          node_status: "unknown",
+          effect_status: "unknown",
+          settlement_json: null,
+        });
       }
 
       // #1671: zero-attachment genuine StdinClosedBeforeWriteError settles as failed + settled(external_effect=false)

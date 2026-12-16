@@ -11,6 +11,7 @@ import {
   humanIgnoreBodyPatch,
   humanMessageWorkspacePath,
   isAlreadyIgnoredHumanNode,
+  resolveHumanMessageFailureStatus,
   safeHumanMessageFilename,
 } from "./human-messages.js";
 import { actorHasScope, requiredScopeForRoute, type Actor } from "../../auth.js";
@@ -221,4 +222,31 @@ test("#1671 canSettleHumanMessageNotSent requires zero attachments, unsent state
     false,
     "携带相同字段的普通 Error 不得绕过宿主写前证明",
   );
+  assert.deepEqual(
+    resolveHumanMessageFailureStatus({
+      sendingAttemptId: undefined,
+      sent: false,
+      attachmentCount: 1,
+      workspaceAttachmentWriteStarted: true,
+      error: new Error("attachment write failed before ledger"),
+    }),
+    { status: "unknown", preWriteClosed: false },
+    "一旦开始向工作区写附件，即使建账前失败也不得降级为普通 failed",
+  );
+  assert.deepEqual(
+    resolveHumanMessageFailureStatus({
+      sendingAttemptId: undefined,
+      sent: false,
+      attachmentCount: 1,
+      workspaceAttachmentWriteStarted: false,
+      error: new Error("目标 Job 的活动 Attempt 已结束"),
+    }),
+    { status: "failed", preWriteClosed: false },
+    "未开始写附件且建账失败时无外部副作用，可保留 failed",
+  );
+
+  const source = readFileSync(new URL("./human-messages.ts", import.meta.url), "utf8");
+  const beginIdx = source.indexOf("await beginEffect(");
+  const writeIdx = source.indexOf("await activeControl.writeWorkspaceFile(");
+  assert.ok(beginIdx > 0 && writeIdx > beginIdx, "必须先写入 effect_pending 账本再向运行工作区写入附件");
 });
