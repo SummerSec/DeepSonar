@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { STAGED_RESTORE_PY } from "./platform-upgrade-opensandbox.mjs";
+import {
+  OFFICIAL_OPENSANDBOX_EGRESS_RE,
+  STAGED_RESTORE_PY,
+  isOfficialOpenSandboxEgressImage,
+  parseOpenSandboxEgressImageFromToml,
+  rewriteOpenSandboxEgressImageInToml,
+} from "./platform-upgrade-opensandbox.mjs";
 
 export function validateNodeInventory(inventory, registeredWorkerIds) {
   if (!inventory || Object.keys(inventory).some(key => key !== "nodes") || !Array.isArray(inventory.nodes)) throw new Error("explicit node inventory is required");
@@ -113,6 +119,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     const environment = { DEEPSONAR_VERSION: version, [node.kind === "worker" ? "DEEPSONAR_DEPLOYMENT_GENERATION" : "DEEPSONAR_UPGRADE_GENERATION"]: generation };
     const overlay = { services: {} };
     const evidence = { node_id: node.id, kind: node.kind, generation, version, binding_hash: binding, inventory_binding_hash: inventoryBindingHash };
+    let rewrittenOpensandboxConfig = null;
     if (node.kind === "worker") {
       if (typeof request.generationToken !== "string" || request.generationToken.length < 32 || request.generationToken.length > 512) throw new Error("worker generation enrollment token is required");
       for (const key of ["workerScript", "workerContract"]) if (typeof request[key] !== "string" || !request[key] || request[key].length > 1024 * 1024) throw new Error("trusted candidate worker scripts are required");
@@ -130,10 +137,47 @@ export async function remoteNodeAction(request, testDependencies = {}) {
           throw new Error("candidate opensandbox digest reference is required");
         }
         evidence.opensandbox_image = request.opensandboxImage;
-        overlay.services.opensandbox = { image: request.opensandboxImage };
+        overlay.services.opensandbox = { ...(overlay.services.opensandbox ?? {}), image: request.opensandboxImage };
         if (existing.services["opensandbox-resource-preflight"]) {
           overlay.services["opensandbox-resource-preflight"] = { image: request.opensandboxImage };
         }
+      }
+      if (request.opensandboxEgressImage !== undefined) {
+        if (!isOfficialOpenSandboxEgressImage(request.opensandboxEgressImage)) {
+          throw new Error("candidate opensandbox egress digest reference is required");
+        }
+        const configVolume = (existing.services.opensandbox?.volumes ?? []).find(entry => {
+          if (typeof entry === "string") {
+            const parts = entry.split(":");
+            return parts.length >= 2 && parts[1] === "/etc/opensandbox/config.toml";
+          }
+          return entry && typeof entry === "object" && entry.target === "/etc/opensandbox/config.toml";
+        });
+        const rawConfigSource = typeof configVolume === "string"
+          ? configVolume.split(":")[0]
+          : configVolume?.source;
+        if (typeof rawConfigSource !== "string" || !rawConfigSource) {
+          throw new Error("worker opensandbox config.toml mount unavailable");
+        }
+        const resolvedConfigSource = path.isAbsolute(rawConfigSource) ? rawConfigSource : path.resolve(root, rawConfigSource);
+        const configStat = await fs.lstat(resolvedConfigSource).catch(() => null);
+        if (!configStat || configStat.isSymbolicLink() || !configStat.isFile()) {
+          throw new Error("worker opensandbox config.toml mount unavailable");
+        }
+        const rawConfigText = await fs.readFile(resolvedConfigSource, "utf8");
+        const currentEgressImage = parseOpenSandboxEgressImageFromToml(rawConfigText);
+        if (!isOfficialOpenSandboxEgressImage(currentEgressImage)) {
+          throw new Error("worker opensandbox config.toml [egress].image is unsupported");
+        }
+        rewrittenOpensandboxConfig = rewriteOpenSandboxEgressImageInToml(rawConfigText, request.opensandboxEgressImage);
+        evidence.opensandbox_egress_image = request.opensandboxEgressImage;
+        evidence.opensandbox_config_sha256 = sha(rewrittenOpensandboxConfig);
+        overlay.services.opensandbox = {
+          ...(overlay.services.opensandbox ?? {}),
+          volumes: [
+            { type: "bind", source: path.join(directory, "opensandbox-config.toml"), target: "/etc/opensandbox/config.toml", read_only: true },
+          ],
+        };
       }
       if (request.restoreOpensandboxBackupFromGeneration !== undefined && !/^[a-f0-9-]{36}$/.test(request.restoreOpensandboxBackupFromGeneration)) {
         throw new Error("invalid opensandbox rollback backup generation");
@@ -171,6 +215,14 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     }
     const requestHash = sha(JSON.stringify(evidence));
     if (metadata && metadata.request_hash !== requestHash) throw new Error("generation already bound to a different candidate");
+    if (node.kind === "worker" && request.opensandboxEgressImage) {
+      let cached = true;
+      try { await run(["image", "inspect", request.opensandboxEgressImage]); } catch { cached = false; }
+      if (!cached) {
+        await run(["pull", request.opensandboxEgressImage]);
+        await run(["image", "inspect", request.opensandboxEgressImage]);
+      }
+    }
     await run([...compose, "stop", ...services]);
     if (node.kind === "worker" && request.opensandboxImage) {
       const beforeOpenSandbox = beforeRows.find(row => row.Config?.Labels?.["com.docker.compose.service"] === "opensandbox");
@@ -341,6 +393,9 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     if (node.kind === "worker") {
       await privateWrite(path.join(directory, "worker-register.mjs"), request.workerScript);
       await privateWrite(path.join(directory, "worker-register-contract.mjs"), request.workerContract);
+      if (rewrittenOpensandboxConfig !== null) {
+        await privateWrite(path.join(directory, "opensandbox-config.toml"), rewrittenOpensandboxConfig);
+      }
     }
     await privateWrite(overlayPath, JSON.stringify(overlay));
     metadata = { ...evidence, request_hash: requestHash };
@@ -363,6 +418,13 @@ export async function remoteNodeAction(request, testDependencies = {}) {
       if (metadata.opensandbox_image && row.Config.Image !== metadata.opensandbox_image) {
         throw new Error("running worker opensandbox image mismatch");
       }
+      if (metadata.opensandbox_config_sha256) {
+        const configSource = path.join(directory, "opensandbox-config.toml");
+        if (!row.Mounts?.some(mount => mount.Type === "bind" && mount.Source === configSource && mount.Destination === "/etc/opensandbox/config.toml" && mount.RW === false)
+          || sha(await fs.readFile(configSource)) !== metadata.opensandbox_config_sha256) {
+          throw new Error("running worker opensandbox config bytes or readonly mount mismatch");
+        }
+      }
       continue;
     }
     const env = Object.fromEntries((row.Config.Env ?? []).map(line => { const at = line.indexOf("="); return [line.slice(0, at), line.slice(at + 1)]; }));
@@ -375,7 +437,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
       }
     } else if (row.Config.Image !== metadata.images[service] || sha(env.DATABASE_URL ?? "") !== metadata.database_sha256 || env.DEEPSONAR_RUNTIME_ROLE !== metadata.runtime_role) throw new Error("running control service candidate identity mismatch");
   }
-  const evidence = Object.fromEntries(["node_id", "kind", "generation", "version", "binding_hash", "inventory_binding_hash", "script_sha256", "contract_sha256", "token_sha256", "opensandbox_image", "database_sha256", "runtime_role", "images"].filter(key => Object.hasOwn(metadata, key)).map(key => [key, metadata[key]]));
+  const evidence = Object.fromEntries(["node_id", "kind", "generation", "version", "binding_hash", "inventory_binding_hash", "script_sha256", "contract_sha256", "token_sha256", "opensandbox_image", "opensandbox_egress_image", "opensandbox_config_sha256", "database_sha256", "runtime_role", "images"].filter(key => Object.hasOwn(metadata, key)).map(key => [key, metadata[key]]));
   evidence.services = services;
   if (node.kind === "control") {
     const scheduler = rows.find(row => row.Config.Labels["com.docker.compose.service"] === "scheduler");
@@ -391,7 +453,7 @@ export const NODE_ACTOR_BOOTSTRAP = "let s='';process.stdin.setEncoding('utf8');
 export function createManagedNodeRunner({ inventory, registeredWorkerIds, transport, sshOptions = {} }) {
   if (!Array.isArray(registeredWorkerIds)) throw new Error("registered remote worker IDs are required to bind the inventory");
   const { nodes, bindingHash } = validateNodeInventory(inventory, registeredWorkerIds);
-  const module = `import {createHash} from 'node:crypto';\nconst STAGED_RESTORE_PY = ${JSON.stringify(STAGED_RESTORE_PY)};\nconst validateNodeInventory = ${validateNodeInventory.toString()};\nexport const execute = ${remoteNodeAction.toString()};`;
+  const module = `import {createHash} from 'node:crypto';\nconst OFFICIAL_OPENSANDBOX_EGRESS_RE = ${OFFICIAL_OPENSANDBOX_EGRESS_RE.toString()};\nconst isOfficialOpenSandboxEgressImage = ${isOfficialOpenSandboxEgressImage.toString()};\nconst parseOpenSandboxEgressImageFromToml = ${parseOpenSandboxEgressImageFromToml.toString()};\nconst rewriteOpenSandboxEgressImageInToml = ${rewriteOpenSandboxEgressImageInToml.toString()};\nconst STAGED_RESTORE_PY = ${JSON.stringify(STAGED_RESTORE_PY)};\nconst validateNodeInventory = ${validateNodeInventory.toString()};\nexport const execute = ${remoteNodeAction.toString()};`;
   const module_sha256 = createHash("sha256").update(module).digest("hex");
   const sshArgs = [];
   if (Object.keys(sshOptions).some(key => !["port", "identityFile", "knownHostsFile", "isolatedConfig"].includes(key))) throw new Error("invalid SSH transport option");

@@ -10,13 +10,14 @@ const generation = "12345678-1234-1234-1234-123456789abc";
 const digest = `sha256:${"a".repeat(64)}`;
 const token = "fixture-generation-token-not-production";
 const images = Object.fromEntries(["scheduler", "web", "image-admission"].map(key => [key, `ghcr.io/summersec/deepsonar-${key}@${digest}`]));
-async function fixture(kind = "worker", { withPreflight = false, initialOpenSandboxImage = null, opensandboxMounts = [], onBinaryRun } = {}) {
+async function fixture(kind = "worker", { withPreflight = false, initialOpenSandboxImage = null, opensandboxMounts = [], opensandboxConfigPath = null, onBinaryRun } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "managed-node-"));
   await writeFile(join(directory, "compose.yml"), "services: {}\n");
   const node = { id: "fixture", kind, ssh_host: "fixture@managed.example", directory, project: `managed-fixture-${directory.split("/").at(-1).toLowerCase()}`, compose_files: ["compose.yml"] };
   const services = kind === "worker" ? ["worker-agent", "opensandbox"] : ["scheduler", "web", "image-admission"];
   const calls = [];
   const binaryCalls = [];
+  const cachedImages = new Set();
   let rows = initialOpenSandboxImage ? [{
     Id: "2".repeat(64),
     Config: {
@@ -31,6 +32,14 @@ async function fixture(kind = "worker", { withPreflight = false, initialOpenSand
   let lastEnvelope;
   const run = async args => {
     calls.push(args);
+    if (args[0] === "image" && args[1] === "inspect") {
+      if (!cachedImages.has(args[2])) throw new Error("image not cached");
+      return "";
+    }
+    if (args[0] === "pull") {
+      cachedImages.add(args[1]);
+      return "";
+    }
     if (args[0] === "inspect") return JSON.stringify(rows);
     if (args[0] === "exec") return JSON.stringify({ version: "0.5.7", schema_version: 60, generation, runtime_role: "candidate_role", phase: "preparing", unrelated: "must-not-leak" });
     assert.equal(args[0], "compose");
@@ -40,7 +49,12 @@ async function fixture(kind = "worker", { withPreflight = false, initialOpenSand
       services: {
         ...Object.fromEntries(services.map(service => [service, {
           ...(service === "worker-agent" ? { image: "node:22-bookworm-slim@sha256:f32b81066cde10a75dbac96646099533316d94bac4150c55da1636e1f0ffdc46" } : {}),
-          ...(service === "opensandbox" && opensandboxMounts.length ? { volumes: [{ type: "volume", target: "/var/lib/opensandbox" }] } : {}),
+          ...(service === "opensandbox" && (opensandboxMounts.length || opensandboxConfigPath) ? {
+            volumes: [
+              ...(opensandboxMounts.length ? [{ type: "volume", target: "/var/lib/opensandbox" }] : []),
+              ...(opensandboxConfigPath ? [{ type: "bind", source: opensandboxConfigPath, target: "/etc/opensandbox/config.toml", read_only: true }] : []),
+            ],
+          } : {}),
           environment: service === "worker-agent" ? { DEEPSONAR_WORKER_NODE_ID: node.id } : service === "scheduler" ? { DATABASE_URL: "postgres://old:old@remote-db:5432/original?sslmode=require" } : {},
         }])),
         ...(withPreflight ? { "opensandbox-resource-preflight": { image: initialOpenSandboxImage ?? "docker.io/opensandbox/server@sha256:" + "0".repeat(64) } } : {}),
@@ -55,10 +69,11 @@ async function fixture(kind = "worker", { withPreflight = false, initialOpenSand
       rows = services.map((service, i) => {
         const entry = overlay.services[service] ?? {};
         const prev = rows.find(row => row.Config.Labels["com.docker.compose.service"] === service);
+        const overlayMounts = (entry.volumes ?? []).map(volume => ({ Type: "bind", Source: volume.source, Destination: volume.target, RW: !volume.read_only }));
         return { Id: String(i + 1).repeat(64), Config: {
           Labels: { "com.docker.compose.project": node.project, "com.docker.compose.project.working_dir": directory, "com.docker.compose.service": service },
           Env: Object.entries(entry.environment ?? {}).map(([key, value]) => `${key}=${value.replaceAll("$$", "$")}`), Image: entry.image ?? prev?.Config.Image,
-        }, State: { Running: true }, Mounts: service === "opensandbox" ? opensandboxMounts : (entry.volumes ?? []).map(volume => ({ Type: "bind", Source: volume.source, Destination: volume.target, RW: !volume.read_only })) };
+        }, State: { Running: true }, Mounts: service === "opensandbox" ? [...opensandboxMounts, ...overlayMounts] : overlayMounts };
       });
       return "";
     }
@@ -361,4 +376,50 @@ test('worker rollback fails closed when switched worker is missing backup receip
     assert.equal(f4.calls.filter(args => args.includes("up")).length, upsBefore, 'failed worker restore must never start old image');
     assert.equal(f4.rows().every(row => !row.State.Running), true, 'worker services must remain stopped');
   } finally { await f4.cleanup(); }
+});
+
+test('worker preparation syncs OpenSandbox egress config via generation overlay, pre-pulls egress digest, verifies readonly mount & bytes, and rolls back cleanly', async () => {
+  const sourceOs = `docker.io/opensandbox/server@sha256:${"1".repeat(64)}`;
+  const sourceEgress = `ghcr.io/summersec/deepsonar-egress@sha256:${"3".repeat(64)}`;
+  const targetEgress = `ghcr.io/summersec/deepsonar-egress@sha256:${"4".repeat(64)}`;
+  const rollbackGen = "44444444-4444-4444-8444-444444444444";
+  const f = await fixture("worker", {
+    initialOpenSandboxImage: sourceOs,
+    opensandboxMounts: [{ Type: "volume", Name: "worker_opensandbox-data", Destination: "/var/lib/opensandbox" }],
+    opensandboxConfigPath: "./config.toml",
+  });
+  try {
+    await writeFile(join(f.directory, "config.toml"), `[server]\nport = 8080\n\n[egress]\nimage = "${sourceEgress}"\ndisable_ipv6 = true\n`);
+    await assert.rejects(
+      () => f.runner.prepareWorker({ ...workerRequest, opensandboxImage: sourceOs, opensandboxEgressImage: "mirror.example/deepsonar-egress:latest" }),
+      /candidate opensandbox egress digest/,
+    );
+
+    const result = await f.runner.prepareWorker({ ...workerRequest, opensandboxImage: sourceOs, opensandboxEgressImage: targetEgress });
+    assert.equal(result.opensandbox_egress_image, targetEgress);
+    assert.ok(f.calls.some(args => args[0] === "pull" && args[1] === targetEgress));
+    const genConfigPath = join(f.directory, ".upgrade", generation, "opensandbox-config.toml");
+    assert.equal((await stat(genConfigPath)).mode & 0o777, 0o600);
+    const writtenConfig = await readFile(genConfigPath, "utf8");
+    assert.ok(writtenConfig.includes(`image = "${targetEgress}"`));
+    assert.equal(result.opensandbox_config_sha256, createHash("sha256").update(writtenConfig).digest("hex"));
+    assert.deepEqual(await f.runner.inspect({ id: "fixture", generation }), result);
+
+    // Tampered generation config must fail inspect.
+    await writeFile(genConfigPath, `[egress]\nimage = "${sourceEgress}"\n`);
+    await assert.rejects(() => f.runner.inspect({ id: "fixture", generation }), /opensandbox config bytes or readonly mount mismatch/);
+    await writeFile(genConfigPath, writtenConfig);
+
+    // Rollback generation pins egress back to sourceEgress cleanly.
+    const rb = await f.runner.prepareWorker({
+      ...workerRequest,
+      generation: rollbackGen,
+      version: "0.5.6",
+      opensandboxImage: sourceOs,
+      opensandboxEgressImage: sourceEgress,
+    });
+    assert.equal(rb.opensandbox_egress_image, sourceEgress);
+    const rbConfig = await readFile(join(f.directory, ".upgrade", rollbackGen, "opensandbox-config.toml"), "utf8");
+    assert.ok(rbConfig.includes(`image = "${sourceEgress}"`));
+  } finally { await f.cleanup(); }
 });

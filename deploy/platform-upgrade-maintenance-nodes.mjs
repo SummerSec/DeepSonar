@@ -12,7 +12,7 @@ export function maintenanceNodes({inventory, registeredWorkerIds, transport, run
   return {
     bindingHash: runner.bindingHash,
     async fence(generation) {for (const node of runner.nodes) await runner.fence({id: node.id, generation});},
-    async prepare({generation, target, values, saved, opensandboxImage, restoreOpensandboxBackupFromGeneration}) {
+    async prepare({generation, target, values, saved, opensandboxImage, opensandboxEgressImage, restoreOpensandboxBackupFromGeneration}) {
       let workerScript, workerContract;
       if (runner.nodes.some(node => node.kind === 'worker')) {
         const output = run(['run', '--rm', '--network=none', '--read-only', '--entrypoint=node', values.DEEPSONAR_SCHEDULER_IMAGE, '-e', "const fs=require('fs');console.log(JSON.stringify({script:fs.readFileSync('/app/deploy/worker-register.mjs','utf8'),contract:fs.readFileSync('/app/deploy/worker-register-contract.mjs','utf8')}))"], undefined, commandEnv);
@@ -24,6 +24,7 @@ export function maintenanceNodes({inventory, registeredWorkerIds, transport, run
         if (node.kind === 'worker') await runner.prepareWorker({...common, generationToken: saved.workerToken,
           workerScript, workerContract, workerScriptSha256: hash(workerScript), workerContractSha256: hash(workerContract),
           ...(opensandboxImage ? {opensandboxImage} : {}),
+          ...(opensandboxEgressImage ? {opensandboxEgressImage} : {}),
           ...(restoreOpensandboxBackupFromGeneration ? {restoreOpensandboxBackupFromGeneration} : {})});
         else await runner.prepareControl({...common, images: {scheduler: values.DEEPSONAR_SCHEDULER_IMAGE, web: values.DEEPSONAR_WEB_IMAGE, 'image-admission': values.DEEPSONAR_IMAGE_ADMISSION_IMAGE},
           runtimeRole: saved.runtime.role, databaseIdentity: {...saved.runtime, database: saved.candidateDatabase}});
