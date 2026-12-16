@@ -4,9 +4,11 @@
  * - platform：平台配置（全局规则、角色、Skill 源、全局 RoleConfig、凭据元数据）
  */
 import { DownloadSimple, UploadSimple, ArrowsClockwise } from "@phosphor-icons/react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type DataExportRow, type ImportPreview } from "./api";
-import { HelpTip } from "./ui";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api, type AssetHistorySummary, type DataExportRow, type ImportPreview, type ProjectExportBody } from "./api";
+import { ApiRequestError } from "./login-error";
+import { formatBytes } from "./shared-asset-display";
+import { formatTime, HelpTip } from "./ui";
 import { FeedbackNotice } from "./FeedbackNotice";
 import { useOperationFeedback } from "./use-operation-feedback";
 import {
@@ -72,6 +74,82 @@ function ModulePicker<T extends string>({
   );
 }
 
+function transferError(error: unknown) {
+  if (error instanceof ApiRequestError && error.serverMessage) return error.serverMessage;
+  return error instanceof Error ? error.message : "操作失败，请稍后重试。";
+}
+
+const moduleLabels: Record<string, string> = {
+  ...Object.fromEntries([...PROJECT_EXPORT_MODULES, ...PLATFORM_MODULES].map(m => [m.id, m.label])),
+  platform: "平台", project: "项目", role_configs: "角色配置", audit_logs: "审计记录", canvases: "任务",
+  jobs: "作业", nodes: "节点", edges: "连线", events_truncated: "事件已截断",
+};
+
+const exportStatus: Record<string, string> = {
+  pending: "等待中", collecting: "收集中", packaging: "打包中", succeeded: "已生成", failed: "失败",
+  cancelled: "已取消", expired: "已过期",
+};
+
+function ExportRecord({ ex }: { ex: DataExportRow }) {
+  const [downloading, setDownloading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  async function download() {
+    if (downloading) return;
+    setDownloading(true);
+    setError(null);
+    try {
+      await api.downloadExport(ex.id);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "下载失败，请稍后重试。");
+    } finally {
+      setDownloading(false);
+    }
+  }
+  return (
+    <div className="ds-list-row flex-wrap">
+      <div className="min-w-0">
+        <div>{PROJECT_PRESETS.find(p => p.id === ex.preset)?.label ?? (ex.preset === "platform_full" ? "平台配置" : ex.preset)}</div>
+        <div className="ds-field-hint">{formatTime(ex.finished_at ?? ex.created_at)} · {ex.id.slice(0, 8)}</div>
+      </div>
+      {ex.asset_history && <span className="ds-pill">
+        {ex.asset_history.originals ? `含 ${ex.asset_history.originals} 份原件` : ex.asset_history.references ? "仅保留引用" : "不含原件"}
+      </span>}
+      <span className="ds-pill">{exportStatus[ex.status] ?? ex.status}</span>
+      {ex.error && <span className="ds-field-error">{ex.error}</span>}
+      {ex.status === "succeeded" && ex.download_allowed === false && <span className="ds-field-hint">无权下载</span>}
+      {ex.status === "succeeded" && ex.download_allowed !== false && (
+        <button
+          type="button"
+          aria-label={`下载数据包 ${ex.id.slice(0, 8)}，${ex.asset_history?.originals ? "含原件" : "不含原件"}`}
+          aria-disabled={downloading}
+          onClick={() => void download()}
+          className="ds-field-link ml-auto"
+        >
+          {downloading ? "正在下载…" : "下载"}
+        </button>
+      )}
+      {error && <span role="alert" className="ds-field-error basis-full break-words">{error}</span>}
+      {(ex.status === "pending" || ex.status === "collecting" || ex.status === "packaging") && (
+        <ArrowsClockwise size={13} className="ml-auto animate-spin text-[var(--muted)]" />
+      )}
+    </div>
+  );
+}
+
+function HistorySummary({ value }: { value: AssetHistorySummary }) {
+  return (
+    <div className="ds-field-hint" role="status">
+      <div>含 {value.messages} 条人工消息、{value.reports} 份定稿报告正文和 {value.references} 处文件引用。</div>
+      {value.references > 0 && (
+        value.mode === "with_originals"
+          ? <div>携带 {value.originals} 份原件，共 {formatBytes(value.original_bytes)}。导入后可从原记录复查。</div>
+          : <div>仅保留引用。导入后可查看版本信息，无法打开原件。</div>
+      )}
+      {value.unrecorded_reports > 0 && <div>其中 {value.unrecorded_reports} 份报告未记录引用版本。</div>}
+    </div>
+  );
+}
+
 type Scope = "project" | "platform";
 
 export function TransferPanel({
@@ -82,6 +160,10 @@ export function TransferPanel({
   projectId: string | null;
   scope?: Scope;
 }) {
+  return <TransferForm key={scope + projectId} projectId={projectId} scope={scope} />;
+}
+
+function TransferForm({ projectId, scope }: { projectId: string | null; scope: Scope }) {
   const isPlatform = scope === "platform" || !projectId;
   const [preset, setPreset] = useState<ProjectExportPreset>("configuration");
   const [projectModules, setProjectModules] = useState<Set<ProjectExportModuleId>>(defaultProjectExportModules);
@@ -97,6 +179,31 @@ export function TransferPanel({
   const [preview, setPreview] = useState<ImportPreview | null>(null);
   const [importId, setImportId] = useState<string | null>(null);
   const [importName, setImportName] = useState("");
+
+  const selection = useMemo(() => buildProjectExportRequest(preset, projectModules), [preset, projectModules]);
+  const [choice, setChoice] = useState<{ selection: ProjectExportBody; include: boolean } | null>(null);
+  const includeOriginals = choice?.selection === selection && choice.include;
+  const options = useMemo(() => ({ ...selection, include_blobs: includeOriginals }), [selection, includeOriginals]);
+  const hasHistory = !isPlatform && (preset === "project_full" || preset === "evidence_archive" ||
+    (preset === "custom" && (projectModules.has("tasks") || projectModules.has("events") || projectModules.has("findings"))));
+  const [range, setRange] = useState<{ options: ProjectExportBody; value?: AssetHistorySummary; error?: string } | null>(null);
+  const [refreshRange, setRefreshRange] = useState(0);
+  const currentRange = range?.options === options ? range : null;
+  useEffect(() => {
+    if (!hasHistory || !projectId) return;
+    const controller = new AbortController();
+    setRange(null);
+    api.previewExport(projectId, options, controller.signal).then(({ asset_history }) => {
+      if (!asset_history) throw new Error("缺少导出范围");
+      if (!controller.signal.aborted) setRange({ options, value: asset_history });
+    }).catch((error) => {
+      if (controller.signal.aborted) return;
+      const detail = error instanceof ApiRequestError && (error.status === 403 || error.errorCode === "ASSET_HISTORY_INVALID")
+        ? error.serverMessage : null;
+      setRange({ options, error: detail || "导出范围暂时无法读取，请重试。" });
+    });
+    return () => controller.abort();
+  }, [hasHistory, projectId, options, refreshRange]);
 
   const reload = useCallback(() => {
     const requestId = ++loadRequestId.current;
@@ -124,6 +231,7 @@ export function TransferPanel({
   };
 
   const createExport = async () => {
+    if (busy || (hasHistory && !currentRange?.value)) return;
     setBusy(true);
     try {
       if (isPlatform) {
@@ -139,35 +247,19 @@ export function TransferPanel({
           credentials: { mode: modules.includes("credentials") ? "metadata" : "excluded" },
         });
       } else {
-        const body = buildProjectExportRequest(preset, projectModules);
-        if (preset === "custom" && (body.modules?.length ?? 0) === 0) {
+        if (preset === "custom" && (selection.modules?.length ?? 0) === 0) {
           flash("请至少选择一个导出模块", "error");
           return;
         }
-        await api.createExport(projectId!, body);
+        await api.createExport(projectId!, options);
+        setChoice(null);
       }
       flash("导出已开始");
       reload();
     } catch (e) {
-      flash(e instanceof Error ? e.message : String(e), "error");
+      flash(transferError(e), "error");
     } finally {
       setBusy(false);
-    }
-  };
-
-  const download = async (id: string) => {
-    try {
-      const blob = await api.downloadExport(id);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = isPlatform
-        ? `platform-${id.slice(0, 8)}.deepsonarpack`
-        : `project-${projectId!.slice(0, 8)}.deepsonarpack`;
-      a.click();
-      URL.revokeObjectURL(url);
-    } catch (e) {
-      flash(e instanceof Error ? e.message : String(e), "error");
     }
   };
 
@@ -202,7 +294,7 @@ export function TransferPanel({
       }
       flash("预览就绪");
     } catch (e) {
-      flash(e instanceof Error ? e.message : String(e), "error");
+      flash(transferError(e), "error");
     } finally {
       setBusy(false);
     }
@@ -220,7 +312,7 @@ export function TransferPanel({
       setPreview(null);
       setImportId(null);
     } catch (e) {
-      flash(e instanceof Error ? e.message : String(e), "error");
+      flash(transferError(e), "error");
     } finally {
       setBusy(false);
     }
@@ -239,7 +331,7 @@ export function TransferPanel({
       setPreview(null);
       setImportId(null);
     } catch (e) {
-      flash(e instanceof Error ? e.message : String(e), "error");
+      flash(transferError(e), "error");
     } finally {
       setBusy(false);
     }
@@ -257,7 +349,7 @@ export function TransferPanel({
       setPreview(null);
       setImportId(null);
     } catch (e) {
-      flash(e instanceof Error ? e.message : String(e), "error");
+      flash(transferError(e), "error");
     } finally {
       setBusy(false);
     }
@@ -290,6 +382,7 @@ export function TransferPanel({
             type="button"
             disabled={
               busy
+              || (hasHistory && !currentRange?.value)
               || (isPlatform && platformModules.size === 0)
               || (!isPlatform && preset === "custom" && projectModules.size === 0)
             }
@@ -344,27 +437,32 @@ export function TransferPanel({
             />
           )}
 
+          {hasHistory && (
+            <div className="ds-divider-top">
+              {currentRange?.value && <HistorySummary value={currentRange.value} />}
+              {!currentRange && <div className="ds-field-hint" role="status">正在核对导出范围…</div>}
+              {currentRange?.error && (
+                <div className="ds-field-error" role="alert">
+                  {currentRange.error} <button type="button" className="ds-chip-btn" onClick={() => setRefreshRange(n => n + 1)}>重试</button>
+                </div>
+              )}
+              {(choice?.selection === selection || !!currentRange?.value?.references) && (
+                <label className="mt-2 flex items-start gap-2 text-[13px] text-[var(--text)]">
+                  <input className="mt-1" type="checkbox" disabled={busy} checked={includeOriginals}
+                    onChange={e => setChoice({ selection, include: e.target.checked })} />
+                  <span>同时携带引用的原件
+                    <span className="block text-[12px] text-[var(--muted)]">获得数据包的人可读取其中的文件，请只交给获准接收的人。</span>
+                  </span>
+                </label>
+              )}
+            </div>
+          )}
+
           <div className="ds-divider-top">
             {exports.length === 0 ? (
               <div className="ds-field-hint">暂无导出记录</div>
             ) : exports.map((ex) => (
-              <div key={ex.id} className="ds-list-row">
-                <span className="font-mono text-[12px] text-[var(--text)]">{ex.preset}</span>
-                <span className="ds-pill">{ex.status}</span>
-                {ex.error && <span className="ds-field-error">{ex.error}</span>}
-                {ex.status === "succeeded" && (
-                  <button
-                    type="button"
-                    onClick={() => download(ex.id)}
-                    className="ds-field-link ml-auto"
-                  >
-                    下载
-                  </button>
-                )}
-                {(ex.status === "pending" || ex.status === "collecting" || ex.status === "packaging") && (
-                  <ArrowsClockwise size={13} className="ml-auto animate-spin text-[var(--muted)]" />
-                )}
-              </div>
+              <ExportRecord key={ex.id} ex={ex} />
             ))}
           </div>
         </div>
@@ -388,7 +486,11 @@ export function TransferPanel({
               accept=".deepsonarpack,application/zip,application/octet-stream"
               className="hidden"
               disabled={busy}
-              onChange={(e) => onUpload(e.target.files?.[0] ?? null)}
+              onChange={(e) => {
+                const file = e.currentTarget.files?.[0] ?? null;
+                e.currentTarget.value = "";
+                void onUpload(file);
+              }}
             />
           </label>
         </div>
@@ -396,30 +498,35 @@ export function TransferPanel({
         {preview && (
           <div className="ds-surface-body">
             <div className="flex flex-wrap items-center gap-2 text-[14px] font-medium text-[var(--text)]">
-              <span>{isPlatformPreview ? "平台配置包" : `来源：${preview.source?.project_name ?? "—"}`}</span>
+              <span className="[overflow-wrap:anywhere]">{isPlatformPreview ? "平台配置包" : `来源项目 ${preview.source?.project_name ?? "—"}`}</span>
               {preview.source?.project_id && (
                 <span className="ds-pill font-mono">{preview.source.project_id.slice(0, 12)}</span>
               )}
             </div>
-            <div className="ds-field-hint font-mono">
-              模块：{preview.selected_modules.join(", ")}
-            </div>
-            {Object.keys(preview.counts ?? {}).length > 0 && (
-              <div className="ds-field-hint font-mono">
-                计数：{JSON.stringify(preview.counts)}
-              </div>
-            )}
+            {preview.asset_history && <HistorySummary value={preview.asset_history} />}
+            <details className="ds-field-hint [overflow-wrap:anywhere]">
+              <summary className="cursor-pointer">模块与数量</summary>
+              <p className="my-2">{preview.selected_modules.map(key => moduleLabels[key] ?? key).join("、")}</p>
+              <dl className="flex flex-wrap gap-x-5 gap-y-1">
+                {Object.entries(preview.counts ?? {}).map(([key, value]) => (
+                  <div key={key} className="flex min-w-0 gap-1">
+                    <dt>{moduleLabels[key] ?? key}</dt>
+                    <dd className="tabular-nums">{typeof value === "boolean" ? value ? "是" : "否" : value}</dd>
+                  </div>
+                ))}
+              </dl>
+            </details>
             {preview.warnings?.map((w) => (
               <div key={w} className="ds-field-warn">· {w}</div>
             ))}
             {preview.conflicts?.map((c) => (
               <div key={`${c.module}-${c.key}`} className="ds-field-hint">
-                冲突 [{c.module}] {c.message}
+                {c.message}
               </div>
             ))}
             {preview.credential_mappings_required?.length > 0 && (
               <div className="ds-field-hint">
-                Credential 待映射：{preview.credential_mappings_required.map((c) => c.name).join(", ")}
+                待绑定的凭据有 {preview.credential_mappings_required.map((c) => c.name).join("、")}
               </div>
             )}
 
@@ -443,7 +550,7 @@ export function TransferPanel({
                   <button type="button" disabled={busy} onClick={applyCreate} className="ds-primary-btn">
                     创建为新项目
                   </button>
-                  {projectId && (
+                  {projectId && !preview.asset_history && (
                     <button type="button" disabled={busy} onClick={applyMergeProject} className="ds-chip-btn">
                       合并配置到当前项目
                     </button>

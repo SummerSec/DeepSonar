@@ -51,6 +51,11 @@ export function sanitizeAgentSnapshot(snap: unknown): Record<string, unknown> {
     s.modules = validateModuleSelectors(s.modules, "Job.modules");
   }
   delete s.sandbox_id;
+  // 历史作业的清单只证明提供过这些文件。源实例存储路径不能用于目标实例读取。
+  if (Array.isArray(s.shared_assets)) {
+    s.shared_assets = s.shared_assets.map(({ version_id, sha256, mount_path, version, bytes }) =>
+      ({ version_id, sha256, mount_path, version, bytes }));
+  }
   if (s.credential_provider !== undefined && s.credential_provider !== null && s.credential_provider !== "") {
     const projection = projectCredentialProvider("llm_provider", s.credential_provider);
     s.credential_provider = projection.provider;

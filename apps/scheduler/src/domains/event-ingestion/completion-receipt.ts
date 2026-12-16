@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { DonePayload, projectCompletionRecovery, type RepairFeedback } from "@deepsonar/shared-types";
 import { sql } from "../../db.js";
 import { ControlInputError } from "../../control-input.js";
+import { resolveReportCitations } from "../../report-citations.js";
 import { consumeEventRateLimit } from "./rate-limit.js";
 import { configuredRepairTokenLimit, readCompletionRepairTokenBudget, assertRepairTokenBudget, RepairTokenBudgetError } from "./repair-token-budget.js";
 import { readCompletionRecovery, readCompletionRecoveryEvidence, recordCompletionRecovery, recordCompletionRecoveryAccepted, completionRecoveryFeedback } from "../job-attempt/recovery.js";
@@ -184,6 +185,21 @@ export async function recordCompletionProposal(input: {
     const receiptRef = completionReceiptId(input.jobId, input.key);
     const recoveryState = blockerCode
       ? await recordCompletionRecovery(tx, job, String(attempt.id), receiptRef, blockerCode, evidence) : undefined;
+    let citationFailure: CompletionResult | undefined;
+    if (!recoveryState && !input.schemaFailure && !replyFailure) {
+      const proposal = DonePayload.safeParse(input.rawInput);
+      if (proposal.success && proposal.data.report_citations) {
+        try {
+          await resolveReportCitations(tx, input.jobId, proposal.data.report_citations);
+        } catch (error) {
+          if (!(error instanceof ControlInputError)) throw error;
+          citationFailure = { statusCode: 409, body: { ...controlRuntimeRejection({
+            operation: "mark_job_done", code: "INVALID_REPORT_CITATIONS", message: error.message,
+            path: error.path, category: "model_correctable", retryable: true, idempotencyKey: input.key,
+          }) } };
+        }
+      }
+    }
     let result: CompletionResult = recoveryState ? { ...reject(blockerCode!, "External effects require governed reconciliation before completion"), body: {
       ...reject(blockerCode!, "External effects require governed reconciliation before completion").body,
       recovery: projectCompletionRecovery(recoveryState), repair: completionRecoveryFeedback({
@@ -192,7 +208,7 @@ export async function recordCompletionProposal(input: {
         remainingTokens: tokenBudget ? tokenBudget.remaining_tokens : (configuredRepairTokenLimit() || null),
         remainingWallTime: Math.floor((Date.parse(recoveryState.deadline) - Date.now()) / 1000),
       }),
-    } } : input.schemaFailure ?? replyFailure ?? await input.prepare(String(attempt.id));
+    } } : input.schemaFailure ?? replyFailure ?? citationFailure ?? await input.prepare(String(attempt.id));
     if (result.statusCode >= 500 || result.statusCode === 429) return result;
     const accepted = result.statusCode === 200 && result.body.completion_prepared === true;
     if (result.statusCode === 200 && !accepted) return reject("COMPLETION_PREPARE_UNSUPPORTED", "Runtime does not support durable completion preparation");

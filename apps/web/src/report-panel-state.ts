@@ -22,11 +22,8 @@ export function resetReportPanelState() {
     report: null,
     missing: null as TaskReportAvailability | null,
     loading: true,
-    markdown: null,
     error: null,
     retrying: false,
-    downloading: null,
-    downloadError: null,
   } as const;
 }
 

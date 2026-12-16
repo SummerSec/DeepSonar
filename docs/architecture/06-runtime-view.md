@@ -1,7 +1,7 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2026-12-14
+> 同步日期：2026-12-15
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -116,6 +116,14 @@ Hub/Report follow-on admission 在 savepoint 内处理该拒绝：回滚本批�
 - **Hub 跨轮双模式续接（#1629）**：人工消息唤醒新 Hub 时可选择全新干净轮次（`hub_mode=fresh`）或续接同画布指定终态历史 Hub（`hub_mode=resume` + `resume_from_job_id`）。不保活旧容器，也不原地修改历史终态 Job / Attempt / Evidence；新容器创建独立执行身份，导入范围严格限定于所选历史 Hub 自身对话与发往该历史 Hub 的消息记录（`scope=selected_hub_only`，默认绝不混入同画布其他成员私聊或其他历史轮次消息）。符合 `projectNativeHumanSession` 边界的 Pi 历史归档优先复用 `evidence` 中的 `session.jsonl` 经 `spec.humanSession` 做受限原生对话导入（`restricted_native`），DSH 及含压缩/OM/超限的历史 Hub 自动降级为结构化对话摘录与该历史 Hub 自身近期人工消息（`structured_excerpt`），并强制在初始输入声明所有决策与 `from` 引用以本轮最新画布 YAML / `graph_query` 为准。实现见 [`hub-session-resume.ts`](../../apps/scheduler/src/domains/hub-orchestration/hub-session-resume.ts)。
 
 平台暂停领取的排空判定同时检查在途 Job 与所有 Attempt（含已终结 Attempt）的 `effect_pending` / `unknown` 外部效果；Attempt 结束不等于效果已结算，全部结算前保持 `pausing`（FR-JOB-004 / FR-JOB-006 / FR-JOB-010）。
+
+### 报告引用的接纳与结算（#1649）
+
+报告作业先解析资产快照，再将可申报来源写入精确的报告输入。冻结输入和挂载清单分别用于辨认交付版本与作业实际可用的文件。只把两者与作业快照一致的版本交给[引用校验](../../apps/scheduler/src/report-citations.ts)。
+
+1. [完成回执](../../apps/scheduler/src/domains/event-ingestion/completion-receipt.ts)在准备前校验 `mark_job_done.report_citations`。错版、重复、来源或摘要不符时拒绝本次提案，按 RepairFeedback 在同一会话用新键和新修订号纠正。传输重试仍使用原键与原载荷。
+2. 回执接纳后，运行时把原结构传到 [done 事件结算](../../apps/scheduler/src/domains/event-ingestion/side-effects.ts)。Scheduler 在结算事务中重新核对来源。平台冻结数据不一致时停止定稿，不让作业改猜版本。
+3. [定稿逻辑](../../apps/scheduler/src/report.ts)只为保留的区块生成引用区并登记同一批版本。目录更新、作业清单替换和后续查阅均不改变这批记录。清空任务时，报告所属的引用随报告一起删除。
 
 ## 调度、配额与领取
 

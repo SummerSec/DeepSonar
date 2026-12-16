@@ -1,4 +1,4 @@
-import { Download, FileDown, FileText, RotateCw } from "kubai-icons-react";
+import { FileText, RotateCw } from "kubai-icons-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, TaskReportUnavailableError, type ProjectFindingReportItem, type TaskReport, type TaskReportAvailability } from "./api";
 import { canAccessAnyScope } from "./permissions";
@@ -6,13 +6,13 @@ import { FindingReportList } from "./FindingReportList";
 import { TaskKnowledgeSection } from "./components/TaskKnowledgeSection";
 import { MarkdownView } from "./MarkdownView";
 import { CitationChip } from "./components/interactions/CitationChip";
-import { ScrollSpyToc } from "./components/interactions/ScrollSpyToc";
+import { ReportContent, ReportDownloads } from "./components/ReportContent";
 import { ReportPanelAsyncGuard, resetReportPanelState, taskReportAvailabilityLabel } from "./report-panel-state";
 import { EffectReconciliationView } from "./components/EffectReconciliationView";
 import { resolveSelectedTaskReport } from "./report-views";
 import { SEVERITY_COLOR } from "./semantics";
 import { SearchableSelect } from "./SearchableSelect";
-import { EmptyState, formatTime } from "./ui";
+import { EmptyState, formatTime, STATUS_LABEL } from "./ui";
 
 /**
  * 任务级报告聚合（#408）：上方任务总报告（可切换版本），下方本任务 confirmed Finding 独立报告。
@@ -32,12 +32,9 @@ export function ReportPanel({
   const [findingReports, setFindingReports] = useState<ProjectFindingReportItem[]>([]);
   const [missing, setMissing] = useState<TaskReportAvailability | null>(null);
   const [loading, setLoading] = useState(true);
-  const [markdown, setMarkdown] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [downloading, setDownloading] = useState<"markdown" | "sarif" | null>(null);
-  const [downloadError, setDownloadError] = useState<string | null>(null);
   const [adminAllowed, setAdminAllowed] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -58,12 +55,9 @@ export function ReportPanel({
     setReport(reset.report);
     setMissing(reset.missing);
     setLoading(reset.loading);
-    setMarkdown(reset.markdown);
     setError(reset.error);
     setRetrying(reset.retrying);
     setRefreshing(false);
-    setDownloading(reset.downloading);
-    setDownloadError(reset.downloadError);
     setVersions([]);
     setSelectedVersionId(null);
     setFindingReports([]);
@@ -128,50 +122,13 @@ export function ReportPanel({
     setReport(resolveSelectedTaskReport(versions, selectedVersionId));
   }, [versions, selectedVersionId]);
 
-  useEffect(() => {
-    const expectedContext = guard.currentContext;
-    if (report?.status !== "succeeded") {
-      if (guard.isCurrentContext(expectedContext)) setMarkdown(null);
-      return;
-    }
-    let stop = false;
-    api
-      .reportMarkdown(report.id)
-      .then((md) => {
-        if (!stop && guard.isCurrentContext(expectedContext)) setMarkdown(md);
-      })
-      .catch(() => {
-        if (!stop && guard.isCurrentContext(expectedContext)) setMarkdown(null);
-      });
-    return () => {
-      stop = true;
-    };
-  }, [canvasId, guard, report?.id, report?.status]);
-
-  const handleDownload = async (format: "markdown" | "sarif") => {
-    if (!report) return;
-    const expectedContext = guard.currentContext;
-    const reportId = report.id;
-    setDownloadError(null);
-    setDownloading(format);
-    try {
-      await api.downloadReport(reportId, format);
-    } catch (e) {
-      if (guard.isCurrentContext(expectedContext)) {
-        setDownloadError(e instanceof Error ? e.message : String(e));
-      }
-    } finally {
-      if (guard.isCurrentContext(expectedContext)) setDownloading(null);
-    }
-  };
-
   const versionSwitcher = versions.length > 0 && (
     <SearchableSelect
       label="版本"
       ariaLabel="任务报告版本"
       value={report?.id ?? ""}
       onChange={(value) => setSelectedVersionId(value || null)}
-      options={versions.map((item) => ({ value: item.id, label: `v${item.version} · ${item.status}` }))}
+      options={versions.map((item) => ({ value: item.id, label: `第 ${item.version} 版 · ${STATUS_LABEL[item.status]}` }))}
       placeholder="选择版本"
       clearable={false}
       className="min-w-[12rem]"
@@ -324,7 +281,7 @@ export function ReportPanel({
           <div className="theme-surface rounded-[20px] px-4 py-4 ring-1">
             <div className="font-mono text-[12px] uppercase tracking-[0.14em] text-zinc-500">已确认漏洞</div>
             <div className="mt-1.5 text-[24px] font-semibold tabular-nums text-zinc-100">
-              {s.confirmed_count ?? 0}
+              {s.confirmed_count ?? "—"}
             </div>
           </div>
           <div className="theme-surface rounded-[20px] px-4 py-4 ring-1">
@@ -345,39 +302,19 @@ export function ReportPanel({
           <div className="theme-surface rounded-[20px] px-4 py-4 ring-1">
             <div className="font-mono text-[12px] uppercase tracking-[0.14em] text-zinc-500">未自动验证</div>
             <div className="mt-1.5 text-[24px] font-semibold tabular-nums text-zinc-100">
-              {s.excluded_count ?? 0}
+              {s.excluded_count ?? "—"}
             </div>
           </div>
           <div className="theme-surface rounded-[20px] px-4 py-4 ring-1">
             <div className="font-mono text-[12px] uppercase tracking-[0.14em] text-zinc-500">生成时间</div>
             <div className="mt-1.5 text-[14px] leading-snug text-zinc-300">
-              {formatTime(s.generated_at ?? report.updated_at)}
+              {s.generated_at ? formatTime(s.generated_at) : "未记录"}
             </div>
           </div>
         </div>
 
         <div className="theme-surface flex flex-wrap items-center gap-2 rounded-[20px] px-4 py-3 ring-1">
-          <button
-            type="button"
-            onClick={() => void handleDownload("markdown")}
-            disabled={downloading !== null}
-            className="theme-chip flex items-center gap-1.5 rounded-full px-3 py-2 font-mono text-[10px] text-zinc-300 ring-1 transition-colors hover:bg-acc-500/[.07] hover:text-acc-300"
-          >
-            <FileDown size={13} trigger="auto" /> {downloading === "markdown" ? "下载中…" : "下载 Markdown"}
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleDownload("sarif")}
-            disabled={downloading !== null}
-            className="theme-chip flex items-center gap-1.5 rounded-full px-3 py-2 font-mono text-[10px] text-zinc-300 ring-1 transition-colors hover:bg-acc-500/[.07] hover:text-acc-300"
-          >
-            <Download size={13} trigger="auto" /> {downloading === "sarif" ? "下载中…" : "下载 SARIF"}
-          </button>
-          {downloadError && (
-            <div role="alert" className="basis-full break-words text-[12px] text-red-300">
-              报告下载失败：{downloadError}
-            </div>
-          )}
+          <ReportDownloads key={report.id} reportId={report.id} hasSarif={!!report.sarif_uri && !!report.sarif_sha256} />
           {report.markdown_sha256 && (
             <span
               className="ml-auto truncate font-mono text-[11px] text-zinc-600"
@@ -405,37 +342,7 @@ export function ReportPanel({
           </div>
         )}
 
-        <div className="flex min-w-0 flex-col gap-5 lg:flex-row lg:items-start">
-          <div className="theme-surface min-w-0 flex-1 rounded-[24px] px-5 py-5 ring-1 sm:px-8 sm:py-7">
-            {markdown === null ? (
-              <div className="flex items-center gap-2 py-4 text-[14px] text-zinc-500">
-                <RotateCw size={14} trigger="none" className="animate-spin" /> 加载报告正文…
-              </div>
-            ) : (
-              <>
-                <div className="lg:hidden">
-                  <ScrollSpyToc
-                    markdown={markdown}
-                    anchorPrefix={`report-${report.id.slice(0, 8)}`}
-                    scrollContainer={scrollContainerRef.current}
-                  />
-                </div>
-                <MarkdownView
-                  markdown={markdown}
-                  scrollable={false}
-                  headingAnchorPrefix={`report-${report.id.slice(0, 8)}`}
-                />
-              </>
-            )}
-          </div>
-          {markdown !== null && (
-            <ScrollSpyToc
-              markdown={markdown}
-              anchorPrefix={`report-${report.id.slice(0, 8)}`}
-              scrollContainer={scrollContainerRef.current}
-            />
-          )}
-        </div>
+        <ReportContent reportId={report.id} scrollContainer={scrollContainerRef.current} />
       </div>
     );
   };

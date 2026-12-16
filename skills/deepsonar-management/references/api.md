@@ -1,7 +1,7 @@
 # DeepSonar Management API 契约
 
 > 状态：当前集成分支 API 参考；字段与授权以运行时 schema 和宿主实现为准，未验收范围明确保留。
-> 同步日期：2026-11-08
+> 同步日期：2026-12-15
 
 > **权威机器可读 schema（运行时）**：调度器提供以下豁免鉴权端点，优先以此为准。
 > - `GET /openapi.json` — OpenAPI 3.0.3 完整 JSON
@@ -106,6 +106,8 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | PATCH | /canvases/:id/facts/:nodeId/verification | jobs:control | Fact 证据信任收口 `{status: verified\|rejected\|needs_human, note?}`；不能写 `unverified`/`verifying`；`rejected→verified` 须先 `needs_human`。不改 Finding `verify_status`。数量门禁只认 `verified` |
 | GET | /canvases/:id/broadcasts | tasks:read | Fact/Finding 广播投递账本；`injected` 仅表示已注入会话，不表示 Agent 已阅读 |
 | GET | /canvases/:id/messages | tasks:read | 读取人工消息账本，`limit` 为 1–500 |
+| GET | /canvases/:id/messages/:messageId/attachments/:versionId/preview | tasks:read + assets:read | 核对项目、画布与原消息引用后只读预览固定版本。允许已归档资产，隔离或校验失败返回 409，存储不可用或读取繁忙返回 503 |
+| GET | /canvases/:id/messages/:messageId/attachments/:versionId/content | tasks:read + assets:read | 重新判权，完整校验后复查状态并下载原附件。繁忙时按 `Retry-After` 重试。响应头 `X-Shared-Asset-Version-Id` 标明版本 |
 | POST | /canvases/:id/messages | tasks:write | 发送人工消息 `{message_id,target:{kind:hub\|job,node_id?},body,attachment_version_ids}`；带附件还要求 `assets:read` |
 | POST | /canvases/:id/human-nodes/:nodeId/ignore | jobs:control | 忽略仍为 open 的人工介入节点；若对应 Job 为 waiting_human 则关闭旧 Attempt 并恢复 pending |
 | GET | /canvases/:id/convergence | tasks:read | 画布收敛状态：`convergence` 与项目规则（`minVerifySeverity`/`maxVerificationRounds`）、`careSeverities` |
@@ -124,11 +126,11 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | GET / PATCH | /projects/:id/shared-assets/policy | assets:read / assets:write | 读取或设置 `{platform_enabled}` |
 | GET / POST | /findings/:id/shared-assets | assets:read / assets:write | Finding 工作包；GET 支持 `query/limit/offset`，服务端校验 Finding 归属项目 |
 | GET / POST | /platform/shared-assets | assets:manage + admin actor | 平台管理员目录与上传；GET 支持 `query/limit/offset` |
-| GET | /shared-assets/:id/content | assets:read | 鉴权下载；项目 token 读取 platform 资产还要求项目 opt-in |
-| GET | /shared-assets/:id/preview | assets:read | 有界文本预览（128 KiB UTF-8 截断，显式拒绝二进制与非法 UTF-8）；项目 token 读取 platform 资产要求项目 opt-in |
+| GET | /shared-assets/:id/content | assets:read | 只下载活跃资产当前版，先核对长度与 SHA-256。项目限定主体读取平台资产需要启用平台策略。响应头 `X-Shared-Asset-Version-Id` 标明版本 |
+| GET | /shared-assets/:id/preview | assets:read | 同下载资格与完整性校验。按 UTF-8 字符边界截断，二进制或非法文本不作文本预览 |
 | PATCH | /shared-assets/:id | assets:write | 更新元数据/摘要或文本内容（要求 `expected_version` 与 `expected_metadata_etag` 并发条件更新；改内容追加不可变新版本；变更与审计同事务提交；platform 资产另须 `assets:manage` + admin） |
-| DELETE | /shared-assets/:id | assets:write | 删除资产（无历史 Job/消息引用时硬删，已被引用时归档；变更与审计同事务提交；platform 资产另须 `assets:manage` + admin） |
-| POST | /shared-assets/:id/archive | assets:write | 归档逻辑对象，保留不可变版本和 Job 引用 |
+| DELETE | /shared-assets/:id | assets:write | 隔离时拒绝。无历史引用时删除元数据，有引用时归档。平台资产另需管理员权限 |
+| POST | /shared-assets/:id/archive | assets:write | 保留原引用和版本，拒绝归档隔离资产。平台资产另需管理员权限 |
 
 Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻结的 `list_shared_assets` / `publish_shared_asset`。前者支持 `scope/prefix/query/labels/sort/limit/offset` 并投影 `summary/updated_at`，后者支持可选 `summary` 且只能发布普通 `/workspace` 正则文件到 project 或当前绑定 Finding，不能写 platform。
 
@@ -198,11 +200,15 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 | POST | /findings/:id/links | findings:write | `{url, title?, link_type?}` |
 | DELETE | /findings/:id/links/:linkId | findings:write | 删除链接 |
 | GET | /findings/:id/report | findings:read | Finding 报告详情 |
+| GET | /findings/:id/reports | findings:read | 按版本倒序列出单项报告 |
 | POST | /findings/:id/report | jobs:control | 生成/重算 Finding 报告 |
 | GET | /canvases/:id/report | tasks:read | 任务报告元数据（status / markdown_uri / sarif_uri） |
 | GET | /canvases/:id/reports | tasks:read | 画布任务报告版本历史 |
 | GET | /projects/:id/reports | tasks:read | 项目报告聚合（按任务编组总报告版本 + confirmed Finding 独立报告；可选 `canvas_id`） |
-| GET | /reports/:id/markdown | report:read | **非 JSON attachment**，`text/markdown; charset=utf-8`，`Content-Disposition: attachment; filename="report-<id>.md"` |
+| GET | /reports/:id/citations | report:read | 任务报告检查 `tasks:read`，单项报告检查 `findings:read`。`recorded` 为假表示未记录，`items` 列出定稿引用及来源，`reference_only` 表示无本地原件 |
+| GET | /reports/:id/citations/:versionId/preview | report:read + assets:read | 校验原引用和完整字节，平台来源还需启用项目平台策略 |
+| GET | /reports/:id/citations/:versionId/content | report:read + assets:read | 重新判权并下载同一版本，隔离或校验失败拒绝交付 |
+| GET | /reports/:id/markdown | report:read | 任务报告检查 `tasks:read`，单项报告检查 `findings:read`。**非 JSON attachment**，`text/markdown; charset=utf-8`，`Content-Disposition: attachment; filename="report-<id>.md"` |
 | GET | /reports/:id/sarif | tasks:read | **非 JSON attachment**，`application/sarif+json; charset=utf-8`，`Content-Disposition: attachment; filename="report-<id>.sarif"` |
 | POST | /canvases/:id/report/retry | jobs:control | 仅 `failed` 可重试，否则 409 |
 | GET | /canvases/:id/report/availability | tasks:read | 报告可生成性投影：缺什么输入、是否冻结可投影；`GET /canvases/:id/report` 为 404 时同一份 availability 随错误返回 |
@@ -476,17 +482,18 @@ LLM `provider` 表示 Gateway wire protocol：`anthropic` = Anthropic Messages�
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
-| POST | /projects/:id/exports | exports:write | 项目包；`preset=configuration\|project_full\|evidence_archive\|custom`，可选 `modules/include_blobs/allow_active_jobs/credentials.mode`。`custom` 的 `modules` 只认已实现白名单（rules/roles/skills/runtime_images/environment/credentials/tasks/findings/events/audit_archive）；未知值 400 `UNKNOWN_EXPORT_MODULES` 并列出 `rejected`。`allow_active_jobs` 仅 `evidence_archive` 或 `custom` 含 `events` 可设为 true；`project_full` 携带则 `400 ACTIVE_JOBS_NOT_ALLOWED` |
-| GET | /projects/:id/exports | exports:read | 项目导出任务列表 |
+| POST | /projects/:id/exports/preview | exports:write | 与创建导出同一请求。`asset_history` 分列消息、成功报告、未记录引用的报告、引用和原件范围。需相应记录读权限，携带原件另需 assets:read |
+| POST | /projects/:id/exports | exports:write | 项目包；`preset=configuration\|project_full\|evidence_archive\|custom`，可选 `modules/include_blobs/allow_active_jobs/credentials.mode`。`custom` 的 `modules` 只认已实现白名单（rules/roles/skills/runtime_images/environment/credentials/tasks/findings/events/audit_archive）；未知值 400 `UNKNOWN_EXPORT_MODULES` 并列出 `rejected`。`allow_active_jobs` 仅 `evidence_archive` 或 `custom` 含 `events` 可设为 true；`project_full` 携带则 `400 ACTIVE_JOBS_NOT_ALLOWED`。默认只带引用，选择任务且显式启用 `include_blobs` 才携带原件 |
+| GET | /projects/:id/exports | exports:read | 项目导出任务列表，含实际范围 asset_history 与下载资格 download_allowed |
 | POST | /platform/exports | exports:write | `{preset: platform_full\|custom, modules?: string[], credentials?: {mode}}`；`custom` 时 `modules` 可自由勾选：`global_rules` / `agent_roles` / `global_role_configs` / `skill_sources` / `credentials` |
 | GET | /platform/exports | exports:read | 平台导出任务列表 |
 | GET | /exports/:id | exports:read | 导出详情（pending/collecting/packaging/succeeded/failed/cancelled） |
-| GET | /exports/:id/download | exports:read | 下载 pack |
+| GET | /exports/:id/download | exports:read | 下载前重查业务记录及原件权限、平台开关、隔离状态与包摘要 |
 | POST | /exports/:id/cancel | exports:write | 取消未完成导出 |
 | DELETE | /exports/:id | exports:write | 删除导出记录及 artifact |
 | POST | /imports | imports:write | 上传 `.deepsonarpack`（raw body，`application/zip`/`application/x-deepsonarpack`） |
 | GET | /imports/:id | imports:read | 导入详情/状态 |
-| POST | /imports/:id/preview | imports:write | 预览可导入模块与冲突 |
+| POST | /imports/:id/preview | imports:write | 预览模块、冲突和所选历史范围。任务记录只能导入新项目，导入原件还需 assets:write |
 | POST | /imports/:id/apply | imports:write | `{mode: create_new\|merge_configuration\|merge_platform, project_name?, target_project_id?, modules?, conflict_policy?, credential_mappings?}` |
 | POST | /imports/:id/cancel | imports:write | 取消未应用导入 |
 | DELETE | /imports/:id | imports:write | 删除上传包及记录 |

@@ -6,24 +6,24 @@ export const SHARED_ASSET_PREVIEW_MAX_BYTES = 131_072;
 
 export type SharedAssetPreviewFormat = "markdown" | "json" | "text" | "binary";
 
-export interface SharedAssetPreviewMeta {
-  id: string;
-  logical_key: string;
+export type SharedAssetPreviewMeta = {
   version: number;
-  metadata_etag: string;
   content_sha256: string;
   content_type: string;
   total_bytes: number;
-}
+} & (
+  | { id: string; logical_key: string; metadata_etag: string }
+  | { version_id: string; filename: string }
+);
 
-export interface SharedAssetPreviewResult extends SharedAssetPreviewMeta {
+export type SharedAssetPreviewResult = SharedAssetPreviewMeta & {
   previewable: boolean;
   format: SharedAssetPreviewFormat;
   truncated: boolean;
   preview_bytes: number;
   reason: string | null;
   content: string | null;
-}
+};
 
 const BINARY_EXTENSIONS = new Set([
   ".tar", ".gz", ".tgz", ".zip", ".7z", ".rar", ".bz2", ".xz", ".zst",
@@ -100,7 +100,8 @@ export function buildSharedAssetPreview(
   bytes: Buffer,
   maxBytes = SHARED_ASSET_PREVIEW_MAX_BYTES,
 ): SharedAssetPreviewResult {
-  if (isExplicitBinary(meta.logical_key, meta.content_type)) {
+  const name = "filename" in meta ? meta.filename : meta.logical_key;
+  if (isExplicitBinary(name, meta.content_type)) {
     return {
       ...meta,
       previewable: false,
@@ -141,7 +142,7 @@ export function buildSharedAssetPreview(
   return {
     ...meta,
     previewable: true,
-    format: detectFormat(meta.logical_key, meta.content_type),
+    format: detectFormat(name, meta.content_type),
     truncated,
     preview_bytes: slice.byteLength,
     reason: null,

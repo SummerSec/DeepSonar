@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { assertManagedBlobUri } from "./keys.js";
@@ -51,6 +52,10 @@ export class LocalBlobStore implements BlobStore {
 
   async get(key: string): Promise<Buffer> {
     return readFile(absolutePath(this.rootDir, key));
+  }
+
+  async *readStream(key: string, signal: AbortSignal): AsyncGenerator<Uint8Array> {
+    yield* createReadStream(absolutePath(this.rootDir, key), { signal, highWaterMark: 64 * 1024 });
   }
 
   async exists(key: string): Promise<boolean> {

@@ -73,6 +73,63 @@ const ErrorSchema = {
   required: ["error"],
 };
 
+const AssetReadErrors = {
+  "409": { description: "资产状态不允许查阅、读取中换版，或原件与记录的长度、SHA-256 不一致", content: { "application/json": { schema: ErrorSchema } } },
+  "503": { description: "原件暂时不可用、读取繁忙（asset_read_busy）或平台维护中，可稍后重试", content: { "application/json": { schema: ErrorSchema } } },
+};
+const AssetContentResponses = {
+  "200": {
+    description: "校验后的完整文件，按版本记录的媒体类型作为附件返回",
+    headers: { "X-Shared-Asset-Version-Id": { description: "本次下载的不可变版本标识", schema: { type: "string", format: "uuid" } } },
+    content: { "*/*": { schema: { type: "string", format: "binary" } } },
+  },
+  ...AssetReadErrors,
+};
+const AttachmentReadDescription = "同时需要 tasks:read 与 assets:read。按画布、消息、版本三者的关联复查发送时的项目附件。允许原引用读取归档版本，隔离时拒绝。按块核对完整文件的长度和 SHA-256，发送前复查资产状态。";
+const AttachmentPreviewSchema = {
+  type: "object", additionalProperties: false,
+  required: ["filename", "version_id", "version", "content_sha256", "content_type", "total_bytes", "previewable", "format", "truncated", "preview_bytes", "reason", "content"],
+  properties: {
+    filename: { type: "string" }, version_id: { type: "string", format: "uuid" }, version: { type: "integer", minimum: 1 },
+    content_sha256: { type: "string", pattern: "^[0-9a-f]{64}$" }, content_type: { type: "string" }, total_bytes: { type: "integer", minimum: 0 },
+    previewable: { type: "boolean" }, format: { type: "string", enum: ["text", "markdown", "json", "binary"] },
+    truncated: { type: "boolean" }, preview_bytes: { type: "integer", minimum: 0 },
+    reason: { type: "string", nullable: true }, content: { type: "string", nullable: true },
+  },
+};
+
+const ProjectExportSchema = {
+  type: "object",
+  properties: {
+    preset: { type: "string", default: "configuration", enum: ["configuration", "project_full", "evidence_archive", "custom"] },
+    modules: { type: "array", items: { type: "string" } },
+    include_blobs: { type: "boolean", default: false, description: "仅携带消息或已定稿报告明确引用的原件。默认只带引用。" },
+    allow_active_jobs: { type: "boolean" },
+    credentials: {
+      type: "object",
+      properties: { mode: { type: "string", enum: ["excluded", "metadata"] } },
+    },
+  },
+};
+const HistorySummarySchema = {
+  type: "object", nullable: true, additionalProperties: false,
+  required: ["mode", "messages", "reports", "unrecorded_reports", "references", "originals", "original_bytes"],
+  properties: {
+    mode: { type: "string", enum: ["references_only", "with_originals"] },
+    messages: { type: "integer", minimum: 0 }, reports: { type: "integer", minimum: 0 },
+    unrecorded_reports: { type: "integer", minimum: 0 }, references: { type: "integer", minimum: 0 },
+    originals: { type: "integer", minimum: 0 }, original_bytes: { type: "integer", minimum: 0 },
+  },
+};
+const ExportViewSchema = {
+  type: "object", required: ["id", "status", "scope"],
+  properties: {
+    id: { type: "string", format: "uuid" }, scope: { type: "string" }, status: { type: "string" },
+    download_allowed: { type: "boolean", description: "项目包是否具备所需的记录和原件读取权限，实际下载前再次核对。" },
+    asset_history: HistorySummarySchema,
+  },
+};
+
 const TaskExecutionControlResponseSchema = {
   type: "object",
   additionalProperties: false,
@@ -990,11 +1047,11 @@ const OPS: Op[] = [
   { method: "post", path: "/findings/{id}/shared-assets", summary: "上传 Finding 共享资产", scope: "assets:write", tags: ["Shared Assets"], bodyContentType: "application/octet-stream", body: { type: "string", format: "binary" } },
   { method: "get", path: "/platform/shared-assets", summary: "平台共享资产目录（管理员）", scope: "assets:manage", tags: ["Shared Assets"] },
   { method: "post", path: "/platform/shared-assets", summary: "上传平台共享资产（管理员）", scope: "assets:manage", tags: ["Shared Assets"], bodyContentType: "application/octet-stream", body: { type: "string", format: "binary" } },
-  { method: "post", path: "/shared-assets/{id}/archive", summary: "归档共享资产（保留历史版本）", scope: "assets:write", tags: ["Shared Assets"] },
-  { method: "get", path: "/shared-assets/{id}/content", summary: "下载共享资产内容", scope: "assets:read", tags: ["Shared Assets"] },
-  { method: "get", path: "/shared-assets/{id}/preview", summary: "预览共享资产有界文本内容（上限 128 KiB）", scope: "assets:read", tags: ["Shared Assets"] },
+  { method: "post", path: "/shared-assets/{id}/archive", summary: "归档共享资产（保留历史版本，拒绝隔离资产）", scope: "assets:write", tags: ["Shared Assets"] },
+  { method: "get", path: "/shared-assets/{id}/content", summary: "下载活跃资产当前版本，校验完整文件后返回", scope: "assets:read", tags: ["Shared Assets"], responses: AssetContentResponses },
+  { method: "get", path: "/shared-assets/{id}/preview", summary: "预览活跃资产当前版本，校验完整文件后截断文本（上限 128 KiB）", scope: "assets:read", tags: ["Shared Assets"], responses: AssetReadErrors },
   { method: "patch", path: "/shared-assets/{id}", summary: "在线编辑共享资产正文、摘要或标签（内容变更追加不可变新版本）", scope: "assets:write", tags: ["Shared Assets"], body: { type: "object", required: ["expected_version", "expected_metadata_etag"], additionalProperties: false, properties: { expected_version: { type: "integer", minimum: 1 }, expected_metadata_etag: { type: "string", pattern: "^[0-9a-f]{64}$" }, content: { type: "string" }, content_type: { type: "string" }, summary: { type: "string", nullable: true }, labels: { type: "object", additionalProperties: { type: "string" } } } } },
-  { method: "delete", path: "/shared-assets/{id}", summary: "删除共享资产（存在历史 Job/消息引用时转为归档保留追溯）", scope: "assets:write", tags: ["Shared Assets"] },
+  { method: "delete", path: "/shared-assets/{id}", summary: "删除共享资产（拒绝隔离资产，存在历史 Job/消息引用时转为归档）", scope: "assets:write", tags: ["Shared Assets"] },
   { method: "get", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots", summary: "Canvas 只读工作区快照清单（#1512）", scope: "assets:read", tags: ["Shared Assets"] },
   { method: "post", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots", summary: "发布 Canvas 只读工作区快照（source_baseline / build_and_index_cache / analysis_context，tar.gz 持久化前硬拒凭据与路径逃逸）", scope: "assets:write", tags: ["Shared Assets"], bodyContentType: "application/gzip", body: { type: "string", format: "binary" } },
   { method: "get", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}", summary: "查看 Canvas 工作区快照元数据", scope: "assets:read", tags: ["Shared Assets"] },
@@ -1208,6 +1265,16 @@ const OPS: Op[] = [
     scope: "tasks:read",
     tags: ["Tasks"],
     query: { limit: { type: "integer", minimum: 1, maximum: 500, default: 100 } },
+  },
+  {
+    method: "get", path: "/canvases/{id}/messages/{messageId}/attachments/{versionId}/preview",
+    summary: "只读预览原消息附件", description: AttachmentReadDescription,
+    scope: "tasks:read", tags: ["Tasks", "Shared Assets"], responses: { "200": AttachmentPreviewSchema, ...AssetReadErrors },
+  },
+  {
+    method: "get", path: "/canvases/{id}/messages/{messageId}/attachments/{versionId}/content",
+    summary: "下载原消息附件", description: AttachmentReadDescription,
+    scope: "tasks:read", tags: ["Tasks", "Shared Assets"], responses: AssetContentResponses,
   },
   {
     method: "post",
@@ -2123,6 +2190,16 @@ const OPS: Op[] = [
   },
   {
     method: "get",
+    path: "/findings/{id}/reports",
+    summary: "按版本倒序列出单项报告，供历史查阅",
+    scope: "findings:read",
+    tags: ["Reports"],
+    responses: { "200": { type: "array", items: { type: "object", required: ["id", "version", "status", "summary_json", "created_at"],
+      properties: { id: { type: "string", format: "uuid" }, version: { type: "integer" }, status: { type: "string" },
+        summary_json: { type: "object" }, error: { type: "string", nullable: true }, created_at: { type: "string", format: "date-time" } } } } },
+  },
+  {
+    method: "get",
     path: "/findings/{id}/report",
     summary: "读取最新单 Finding 报告元数据",
     scope: "findings:read",
@@ -2279,6 +2356,29 @@ const OPS: Op[] = [
         },
       },
     },
+  },
+  {
+    method: "get", path: "/reports/{id}/citations", summary: "列出定稿时明确引用的共享资产",
+    description: "按任务或单项报告的读取权限返回 recorded 与 items。旧版未记录与已记录但没有引用分开表达。reference_only 表示只迁移了引用。",
+    scope: "tasks:read | findings:read", tags: ["Reports"], responses: { "200": { type: "object", required: ["recorded", "items"], properties: {
+      recorded: { type: "boolean" }, items: { type: "array", items: { type: "object",
+        required: ["version_id", "content_sha256", "version", "filename", "bytes", "reference_only", "source_instance_id", "source_project_id", "source_version_id"], properties: {
+        version_id: { type: "string", format: "uuid" }, content_sha256: { type: "string" }, version: { type: "integer" },
+        filename: { type: "string" }, bytes: { type: "integer" }, reference_only: { type: "boolean" },
+        source_instance_id: { type: "string", format: "uuid", nullable: true }, source_project_id: { type: "string", format: "uuid", nullable: true },
+        source_version_id: { type: "string", format: "uuid", nullable: true },
+      } } },
+    } } },
+  },
+  {
+    method: "get", path: "/reports/{id}/citations/{versionId}/preview", summary: "预览报告引用的固定版本",
+    description: "同时要求报告可读和 assets:read。复核当前项目策略、隔离状态和完整内容。仅保留引用时不查找替代文件。",
+    scope: "tasks:read | findings:read", tags: ["Reports", "Shared Assets"], responses: { "200": AttachmentPreviewSchema, ...AssetReadErrors },
+  },
+  {
+    method: "get", path: "/reports/{id}/citations/{versionId}/content", summary: "下载报告引用的固定版本",
+    description: "同时要求报告可读和 assets:read。下载重新核对引用、权限、隔离与完整内容。",
+    scope: "tasks:read | findings:read", tags: ["Reports", "Shared Assets"], responses: AssetContentResponses,
   },
   {
     method: "get",
@@ -3480,27 +3580,24 @@ const OPS: Op[] = [
 
   // ---------- 平台导入导出（.deepsonarpack） ----------
   {
+    method: "post", path: "/projects/{id}/exports/preview", summary: "预览项目数据包的记录、固定引用和原件范围",
+    description: "与创建导出使用同一请求。响应包括 modules 和 asset_history，显示消息、报告、引用、原件、原件字节及未记录版本的报告数量。预览不读取原件正文。",
+    scope: "exports:write", tags: ["Transfer"],
+    body: ProjectExportSchema,
+    responses: { "200": { type: "object", required: ["modules", "asset_history"], properties: {
+      modules: { type: "array", items: { type: "string" } }, asset_history: HistorySummarySchema,
+    } } },
+  },
+  {
     method: "post",
     path: "/projects/{id}/exports",
     summary: "创建项目导出",
     description:
-      "preset=configuration|project_full|evidence_archive|custom。未知模块、或存在活动 Job 且未勾选 allow_active_jobs 时返回 400（带稳定 error_code）。产物落盘后用 GET /exports/:id/download 下载。",
+      "preset=configuration|project_full|evidence_archive|custom。选择任务包含消息与成功的任务报告，选择 findings 还包含单项报告。创建和下载需相应记录读权限，携带原件还需 assets:read。产物落盘后用 GET /exports/:id/download 下载。",
     scope: "exports:write",
     tags: ["Transfer"],
     successStatus: "201",
-    body: {
-      type: "object",
-      properties: {
-        preset: { type: "string", enum: ["configuration", "project_full", "evidence_archive", "custom"] },
-        modules: { type: "array", items: { type: "string" } },
-        include_blobs: { type: "boolean" },
-        allow_active_jobs: { type: "boolean" },
-        credentials: {
-          type: "object",
-          properties: { mode: { type: "string", enum: ["excluded", "metadata"] } },
-        },
-      },
-    },
+    body: ProjectExportSchema,
   },
   {
     method: "get",
@@ -3508,6 +3605,7 @@ const OPS: Op[] = [
     summary: "项目导出列表（最近 50 条）",
     scope: "exports:read",
     tags: ["Transfer"],
+    responses: { "200": { type: "array", items: ExportViewSchema } },
   },
   {
     method: "post",
@@ -3538,13 +3636,18 @@ const OPS: Op[] = [
     scope: "exports:read",
     tags: ["Transfer"],
   },
-  { method: "get", path: "/exports/{id}", summary: "导出详情", scope: "exports:read", tags: ["Transfer"] },
+  { method: "get", path: "/exports/{id}", summary: "导出详情", scope: "exports:read", tags: ["Transfer"], responses: { "200": ExportViewSchema } },
   {
     method: "get",
     path: "/exports/{id}/download",
     summary: "下载导出包",
     description:
-      "content-type: application/x-deepsonarpack，响应头 x-content-sha256 为产物摘要。未成功 409，已过期 410；下载会写 audit。",
+      "交付前再次核对项目、记录读权限和包摘要。携带原件时还要核对 assets:read、平台开关及隔离状态。未就绪或校验不符返回 409，过期返回 410。",
+    responses: {
+      "200": { description: "项目或平台数据包", headers: { "X-Content-SHA256": { schema: { type: "string" } } },
+        content: { "application/x-deepsonarpack": { schema: { type: "string", format: "binary" } } } },
+      "410": { description: "数据包已过期", content: { "application/json": { schema: ErrorSchema } } },
+    },
     scope: "exports:read",
     tags: ["Transfer"],
   },
@@ -3582,6 +3685,7 @@ const OPS: Op[] = [
     summary: "导入预检",
     description: "无 body。预检失败写 data_imports.status=failed 与 error_code，并返回 400。",
     scope: "imports:write",
+    responses: { "200": { type: "object", properties: { asset_history: HistorySummarySchema } } },
     tags: ["Transfer"],
   },
   {
@@ -3589,7 +3693,7 @@ const OPS: Op[] = [
     path: "/imports/{id}/apply",
     summary: "应用导入",
     description:
-      "mode=create_new|merge_configuration|merge_platform。项目作用域 token 只能 merge_configuration 到自己的项目，否则 403 PROJECT_SCOPE_FORBIDDEN / PROJECT_MISMATCH。",
+      "mode=create_new|merge_configuration|merge_platform。含原件时需要 assets:write。任务历史只能随新项目导入。项目作用域 token 只能 merge_configuration 到自己的项目，否则 403 PROJECT_SCOPE_FORBIDDEN / PROJECT_MISMATCH。",
     scope: "imports:write",
     tags: ["Transfer"],
     body: {

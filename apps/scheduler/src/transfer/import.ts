@@ -1,6 +1,9 @@
 /**
  * 项目导入：预览 + create_new / merge_configuration
  */
+import { unlink } from "node:fs/promises";
+import { describeHistory, historyError, validateHistory, type AssetHistory, type HistorySummary } from "./history.js";
+import { importHistory } from "./history-import.js";
 import { randomUUID } from "node:crypto";
 import { FactVerificationStatus, validateModuleSelectors } from "@deepsonar/shared-types";
 import {
@@ -87,13 +90,16 @@ export interface PreviewResult {
   disabled_integrations: string[];
   estimated_database_bytes: number;
   estimated_blob_bytes: number;
+  asset_history?: HistorySummary;
 }
 
 export async function buildPreview(importId: string): Promise<PreviewResult> {
   const [row] = await sql`SELECT * FROM data_imports WHERE id = ${importId}`;
   if (!row) throw Object.assign(new Error("import not found"), { code: "NOT_FOUND" });
 
-  await sql`UPDATE data_imports SET status = 'validating', started_at = coalesce(started_at, now()) WHERE id = ${importId}`;
+  const [claimed] = await sql`UPDATE data_imports SET status = 'validating', started_at = coalesce(started_at, now())
+    WHERE id = ${importId} AND status IN ('uploaded','preview_ready','failed') RETURNING id`;
+  if (!claimed) throw Object.assign(new Error("此数据包已处理或正在处理中，请查看导入记录。"), { code: "BAD_STATUS" });
 
   const buf = await loadPackFile(row.source_artifact_uri as string);
   const pack = await openDeepsonarPack(buf);
@@ -101,6 +107,8 @@ export async function buildPreview(importId: string): Promise<PreviewResult> {
     ? (row.selected_modules_json as ModuleKey[])
     : pack.manifest.modules;
 
+  if (pack.packageSha256 !== row.source_sha256) historyError("上传后的数据包发生变化，请重新上传。");
+  const history = validateHistory(pack, modules);
   const warnings: string[] = [];
   const conflicts: PreviewResult["conflicts"] = [];
   const creds = readJsonl(pack.files, "data/credentials.jsonl");
@@ -113,7 +121,7 @@ export async function buildPreview(importId: string): Promise<PreviewResult> {
       conflicts.push({
         module: "project",
         key: project.name,
-        message: "同名项目已存在，create_new 将自动追加后缀",
+        message: "已有同名项目，创建时会自动添加名称后缀。",
       });
     }
   }
@@ -124,9 +132,9 @@ export async function buildPreview(importId: string): Promise<PreviewResult> {
     }
   }
 
-  warnings.push("导入默认创建新项目并重映射 ID；外部集成与 Credential 需在目标环境重新绑定");
+  warnings.push("外部集成与凭据需在目标环境重新绑定。");
   if (modules.includes("tasks")) {
-    warnings.push("活动 Job 将归档为 cancelled，不会自动继续执行");
+    warnings.push("运行中的作业将按已取消状态归档，不会自动继续执行。");
   }
   if (modules.includes("findings")) {
     warnings.push(
@@ -176,18 +184,19 @@ export async function buildPreview(importId: string): Promise<PreviewResult> {
     nonportable_paths: [],
     disabled_integrations: [],
     estimated_database_bytes: buf.length,
-    estimated_blob_bytes: 0,
+    estimated_blob_bytes: history ? describeHistory(history).original_bytes : 0,
+    ...(history ? { asset_history: describeHistory(history) } : {}),
   };
 
-  await sql`
+  const [ready] = await sql`
     UPDATE data_imports SET
       status = 'preview_ready',
       source_manifest_json = ${sql.json(pack.manifest as never)},
       preview_json = ${sql.json(preview as never)},
       selected_modules_json = ${sql.json(modules as never)},
       heartbeat_at = now()
-    WHERE id = ${importId}`;
-
+    WHERE id = ${importId} AND status='validating' RETURNING id`;
+  if (!ready) throw Object.assign(new Error("导入状态已变化，请查看导入记录。"), { code: "BAD_STATUS" });
   return preview;
 }
 
@@ -200,7 +209,7 @@ export interface ApplyBody {
   credential_mappings?: Record<string, string>;
 }
 
-export async function applyImport(importId: string, body: ApplyBody): Promise<{
+export async function applyImport(importId: string, body: ApplyBody, canWriteAssets: boolean): Promise<{
   project_id: string;
   id_map: Record<string, unknown>;
   warnings: string[];
@@ -208,6 +217,9 @@ export async function applyImport(importId: string, body: ApplyBody): Promise<{
   const [row] = await sql`SELECT * FROM data_imports WHERE id = ${importId}`;
   if (!row) throw Object.assign(new Error("import not found"), { code: "NOT_FOUND" });
   if (row.status === "succeeded") {
+    if (Object.keys(row.id_map_json?.versions ?? {}).length && !canWriteAssets) {
+      throw Object.assign(new Error("查阅带原件的导入回执需要资产写入权限。"), { code: "ASSET_WRITE_REQUIRED" });
+    }
     return {
       project_id: row.target_project_id as string,
       id_map: (row.id_map_json as Record<string, unknown>) ?? {},
@@ -218,6 +230,15 @@ export async function applyImport(importId: string, body: ApplyBody): Promise<{
     throw Object.assign(new Error(`import status ${row.status} cannot apply`), { code: "BAD_STATUS" });
   }
 
+  // 先按本次实际选择核验同一份数据包。权限不足不消耗申请，也不改变导入状态。
+  const pack = await openDeepsonarPack(await loadPackFile(row.source_artifact_uri as string));
+  if (pack.packageSha256 !== row.source_sha256) historyError("上传后的数据包发生变化，请重新上传。");
+  const modules = body.modules?.length ? body.modules
+    : ((row.selected_modules_json as ModuleKey[])?.length ? row.selected_modules_json as ModuleKey[] : pack.manifest.modules);
+  const history = validateHistory(pack, modules);
+  if (history?.originals.length && !canWriteAssets) {
+    throw Object.assign(new Error("导入共享资产原件需要资产写入权限。"), { code: "ASSET_WRITE_REQUIRED" });
+  }
   const claim = await sql`
     UPDATE data_imports SET status = 'applying', started_at = coalesce(started_at, now()),
       claimed_at = now(), heartbeat_at = now(), attempts = attempts + 1,
@@ -227,14 +248,6 @@ export async function applyImport(importId: string, body: ApplyBody): Promise<{
   if (!claim[0]) throw Object.assign(new Error("failed to claim import"), { code: "CLAIM_FAILED" });
 
   try {
-    const buf = await loadPackFile(row.source_artifact_uri as string);
-    const pack = await openDeepsonarPack(buf);
-    const modules = body.modules?.length
-      ? body.modules
-      : ((row.selected_modules_json as ModuleKey[])?.length
-          ? (row.selected_modules_json as ModuleKey[])
-          : pack.manifest.modules);
-
     if (body.mode === "merge_configuration") {
       if (!body.target_project_id) {
         throw Object.assign(new Error("merge_configuration requires target_project_id"), { code: "NO_TARGET" });
@@ -250,25 +263,13 @@ export async function applyImport(importId: string, body: ApplyBody): Promise<{
       return { project_id: body.target_project_id, id_map: merged.id_map, warnings: merged.warnings };
     }
 
-    // create_new
-    const result = await createNewProject(pack, modules, body);
-    const preview = (row.preview_json as PreviewResult | null) ?? null;
-    const previewWarnings = [
-      ...new Set([...(preview?.warnings ?? []), ...result.warnings]),
-    ];
-    await sql`
-      UPDATE data_imports SET status = 'succeeded', target_project_id = ${result.project_id},
-        id_map_json = ${sql.json(result.id_map as never)},
-        preview_json = ${sql.json({ ...(preview ?? {}), warnings: previewWarnings } as never)},
-        finished_at = now(), error = null
-      WHERE id = ${importId}`;
-    return result;
+    return await createNewProject(pack, modules, body, history, importId, row.preview_json as PreviewResult | null);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     const code = e && typeof e === "object" && "code" in e ? String((e as { code: string }).code) : "APPLY_FAILED";
     await sql`
       UPDATE data_imports SET status = 'failed', error = ${msg}, error_code = ${code}, finished_at = now()
-      WHERE id = ${importId}`;
+      WHERE id = ${importId} AND status='applying'`;
     throw e;
   }
 }
@@ -277,6 +278,9 @@ async function createNewProject(
   pack: OpenedPack,
   modules: ModuleKey[],
   body: ApplyBody,
+  history: AssetHistory | undefined,
+  importId: string,
+  preview: PreviewResult | null,
 ): Promise<{ project_id: string; id_map: Record<string, unknown>; warnings: string[] }> {
   const srcProject = readJson<{
     name?: string;
@@ -319,6 +323,7 @@ async function createNewProject(
     credentials: { ...(body.credential_mappings ?? {}) },
   };
 
+  const createdFiles: string[] = [];
   return await sql.begin(async (tx) => {
     const [project] = await tx`
       INSERT INTO projects ${tx({
@@ -339,8 +344,23 @@ async function createNewProject(
       await importTasks(tx as Tx, projectId, pack, modules, id_map, warnings);
     }
 
-    // 来源审计只作为 provenance，不写入 audit_logs 业务行（由路由写 project.import）
+    if (history) Object.assign(id_map, await importHistory(tx as unknown as typeof sql, projectId, pack, history, id_map, createdFiles));
+    // 项目、来源映射与成功回执同时提交，避免重试创建第二份项目。
+    const previewWarnings = [...new Set([...(preview?.warnings ?? []), ...warnings])];
+    const [applied] = await tx`UPDATE data_imports SET status='succeeded', target_project_id=${projectId},
+        id_map_json=${tx.json(id_map as never)},
+        preview_json=${tx.json({ ...(preview ?? {}), warnings: previewWarnings } as never)},
+        finished_at=now(),error=null,error_code=null WHERE id=${importId} AND status='applying' RETURNING id`;
+    if (!applied) historyError("导入状态已改变，未应用项目。");
     return { project_id: projectId, id_map, warnings };
+  }).catch(async error => {
+    // 连接中断时先核对提交结果，不能清理已经交付的报告。
+    const [receipt] = await sql`SELECT status,target_project_id,id_map_json FROM data_imports WHERE id=${importId}`;
+    if (receipt?.status === "succeeded") {
+      return { project_id: String(receipt.target_project_id), id_map: receipt.id_map_json as Record<string, unknown>, warnings: [] };
+    }
+    await Promise.all(createdFiles.map(file => unlink(file).catch(() => {})));
+    throw error;
   });
 }
 
@@ -633,7 +653,7 @@ async function importTasks(
       ? FactVerificationStatus.safeParse(n.verification_status)
       : null;
     if (n.node_type === "fact" && !verificationStatus?.success) {
-      throw Object.assign(new Error("Fact verification_status 不符合 tasks v2 契约"), {
+      throw Object.assign(new Error("Fact verification_status 不符合 tasks v3 契约"), {
         code: "BAD_FACT_VERIFICATION_STATUS",
       });
     }

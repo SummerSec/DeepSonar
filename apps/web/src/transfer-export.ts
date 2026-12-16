@@ -18,9 +18,9 @@ export const PROJECT_EXPORT_MODULES = [
   { id: "runtime_images", label: "运行镜像", hint: "平台目录缺省引用" },
   { id: "environment", label: "环境变量", hint: "变量键与脱敏值，不含密钥" },
   { id: "credentials", label: "凭据元数据", hint: "仅名称、provider 与指纹，不含密钥" },
-  { id: "tasks", label: "任务", hint: "画布、任务与节点" },
-  { id: "findings", label: "Finding", hint: "已提交的 Finding" },
-  { id: "events", label: "事件", hint: "语义事件流；超出上限会标记截断" },
+  { id: "tasks", label: "任务", hint: "画布、任务、节点、人工消息与定稿任务报告" },
+  { id: "findings", label: "Finding", hint: "含所属任务、记录和已定稿的单项报告" },
+  { id: "events", label: "事件", hint: "含所属任务和语义事件流，超出上限会标记截断" },
   { id: "audit_archive", label: "审计归档", hint: "项目审计日志（脱敏）" },
 ] as const;
 

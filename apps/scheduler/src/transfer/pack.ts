@@ -2,7 +2,9 @@
  * .deepsonarpack = ZIP（JSZip）+ manifest + checksums.sha256
  */
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile, unlink } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { mkdir, writeFile, unlink } from "node:fs/promises";
+import { Readable } from "node:stream";
 import path from "node:path";
 import JSZip from "jszip";
 import { SCHEMA_VERSION } from "../schema-version.js";
@@ -14,6 +16,7 @@ export interface PackFile {
 }
 
 export interface Manifest {
+  asset_history?: import("./history.js").HistorySummary;
   /** deepsonar-project-export | deepsonar-platform-export */
   format: string;
   format_version: string;
@@ -87,9 +90,14 @@ export async function writeDeepsonarPack(
   const zip = new JSZip();
   const checksumLines: string[] = [];
 
+  let bytes = 0;
   const sorted = [...files].sort((a, b) => a.path.localeCompare(b.path));
   for (const f of sorted) {
     const buf = Buffer.isBuffer(f.content) ? f.content : Buffer.from(f.content, "utf8");
+    bytes += buf.length;
+    if (buf.length > MAX_ENTRY || bytes > MAX_TOTAL || files.length + 2 > MAX_FILES) {
+      throw Object.assign(new Error("数据包超过导入上限，请缩小范围后重试。"), { code: "PACK_TOO_LARGE" });
+    }
     zip.file(f.path, buf, { binary: true });
     checksumLines.push(`${sha256Hex(buf)}  ${f.path}`);
   }
@@ -108,6 +116,9 @@ export async function writeDeepsonarPack(
     compression: "DEFLATE",
     compressionOptions: { level: 6 },
   });
+  if (packed.length > MAX_PACK || bytes + Buffer.byteLength(manifestBody) + Buffer.byteLength(checksumBody) > MAX_TOTAL) {
+    throw Object.assign(new Error("数据包超过导入上限，请缩小范围后重试。"), { code: "PACK_TOO_LARGE" });
+  }
   await mkdir(path.dirname(outPath), { recursive: true });
   await writeFile(outPath, packed);
   return { sha256: sha256Hex(packed), size: packed.length };
@@ -119,12 +130,25 @@ export interface OpenedPack {
   packageSha256: string;
 }
 
+const MAX_PACK = 256 * 1024 * 1024;
 const MAX_FILES = 50_000;
-const MAX_ENTRY = 64 * 1024 * 1024; // 64MB per entry
-const MAX_TOTAL = 512 * 1024 * 1024; // 512MB uncompressed
+export const MAX_ENTRY = 64 * 1024 * 1024; // 64MB per entry
+export const MAX_TOTAL = 512 * 1024 * 1024; // 512MB uncompressed
+
+/** 读入时即按实际长度停止，不依赖压缩包声明的长度。 */
+export async function readBounded(source: Readable, limit: number, code = "PACK_TOO_LARGE"): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let length = 0;
+  for await (const chunk of source) {
+    length += chunk.length;
+    if (length > limit) throw Object.assign(new Error("数据包或其中的文件超过大小限制。"), { code });
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, length);
+}
 
 export async function openDeepsonarPack(buf: Buffer): Promise<OpenedPack> {
-  if (buf.length > 256 * 1024 * 1024) throw Object.assign(new Error("package too large"), { code: "PACK_TOO_LARGE" });
+  if (buf.length > MAX_PACK) throw Object.assign(new Error("package too large"), { code: "PACK_TOO_LARGE" });
   const packageSha256 = sha256Hex(buf);
   const zip = await JSZip.loadAsync(buf);
   const files = new Map<string, Buffer>();
@@ -139,10 +163,10 @@ export async function openDeepsonarPack(buf: Buffer): Promise<OpenedPack> {
     }
     count++;
     if (count > MAX_FILES) throw Object.assign(new Error("too many files"), { code: "TOO_MANY_FILES" });
-    const data = Buffer.from(await entry.async("nodebuffer"));
-    if (data.length > MAX_ENTRY) throw Object.assign(new Error(`entry too large: ${name}`), { code: "ENTRY_TOO_LARGE" });
+    const remaining = MAX_TOTAL - total;
+    const data = await readBounded(new Readable().wrap(entry.nodeStream()), Math.min(MAX_ENTRY, remaining),
+      remaining < MAX_ENTRY ? "UNPACK_TOO_LARGE" : "ENTRY_TOO_LARGE");
     total += data.length;
-    if (total > MAX_TOTAL) throw Object.assign(new Error("uncompressed size too large"), { code: "UNPACK_TOO_LARGE" });
     files.set(normalized, data);
   }
 
@@ -165,10 +189,15 @@ export async function openDeepsonarPack(buf: Buffer): Promise<OpenedPack> {
 
   const checksumBuf = files.get("checksums.sha256");
   if (!checksumBuf) throw Object.assign(new Error("checksums.sha256 missing"), { code: "NO_CHECKSUMS" });
+  if (manifest.asset_history && manifest.content_sha256 !== sha256Hex(checksumBuf)) {
+    throw Object.assign(new Error("数据包校验清单与声明不一致。"), { code: "CHECKSUM_MISMATCH" });
+  }
   const expected = new Map<string, string>();
   for (const line of checksumBuf.toString("utf8").split(/\r?\n/)) {
     const m = line.match(/^([a-f0-9]{64})\s{2}(.+)$/i);
-    if (m) expected.set(m[2], m[1].toLowerCase());
+    if (!line) continue;
+    if (!m || expected.has(m[2])) throw Object.assign(new Error("数据包校验清单包含损坏或重复的条目。"), { code: "CHECKSUM_MISMATCH" });
+    expected.set(m[2], m[1].toLowerCase());
   }
   for (const [p, data] of files) {
     if (p === "checksums.sha256" || p === "manifest.json") continue;
@@ -179,6 +208,9 @@ export async function openDeepsonarPack(buf: Buffer): Promise<OpenedPack> {
     }
   }
 
+  for (const p of expected.keys()) {
+    if (!files.has(p)) throw Object.assign(new Error("数据包缺少校验清单中的文件。"), { code: "CHECKSUM_MISSING" });
+  }
   return { manifest, files, packageSha256 };
 }
 
@@ -212,7 +244,7 @@ export async function saveImportUpload(id: string, buf: Buffer): Promise<string>
 }
 
 export async function loadPackFile(uri: string): Promise<Buffer> {
-  return readFile(uri);
+  return readBounded(createReadStream(uri), MAX_PACK);
 }
 
 export async function removeFileSafe(uri: string | null | undefined): Promise<void> {
