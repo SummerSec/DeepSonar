@@ -399,12 +399,12 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
   }
   if (planRequest) {
     if (parsed.eventId !== key) return sendInputError(400,"PLAN_EVENT_ID_CONFLICT","Plan event id must equal Idempotency-Key");
-    const previous=idempotencyCache.get(idempotencyCacheKey(jobId,key));
-    if(!owned && previous && (previous.operationId!==definition.operationId || previous.inputHash!==inputHash(parsed.input))) return sendInputError(409,"IDEMPOTENCY_KEY_CONFLICT","Key belongs to another input or operation");
-    if(!owned && previous) {const cached=await previous.result;return reply.code(cached.statusCode).send(cached.body);}
-    const result=await executeInvocation(principal,jobId,definition.operationId,parsed.input,parsed.eventId,key);
-    if(result.cacheable) idempotencyCache.set(idempotencyCacheKey(jobId,key),{operationId:definition.operationId,inputHash:inputHash(parsed.input),result:Promise.resolve(result)});
-    return reply.code(result.statusCode).send(result.body);
+    // A durable receipt takes precedence. Otherwise join the in-flight invocation
+    // below, before a duplicate can resolve a workspace file or execute a decision.
+    if (owned) {
+      const result = await executeInvocation(principal, jobId, definition.operationId, parsed.input, parsed.eventId, key);
+      return reply.code(result.statusCode).send(result.body);
+    }
   }
 
   // Read authorization can shrink after a successful request. Knowledge mutations

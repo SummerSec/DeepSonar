@@ -445,6 +445,7 @@ if (!testDatabaseUrl) {
       let fileReads = 0;
       let decisionExecutions = 0;
       let nextFileContent: string | null = null;
+      let pauseNextRead: (() => Promise<void>) | undefined;
       let nextExecutionMode: "accept" | "revision_conflict" | "unknown_crash" = "accept";
       const seenDecisions: unknown[] = [];
       registerRuntimeHandler(hubJobId, async (context) => {
@@ -454,6 +455,9 @@ if (!testDatabaseUrl) {
               resolved_plan_input: await expandWorkspacePayloadFile("submit_hub_decision", context.input, {
                 async readWorkspaceFile() {
                   fileReads++;
+                  const pause = pauseNextRead;
+                  pauseNextRead = undefined;
+                  await pause?.();
                   if (nextFileContent === null) throw new Error("ENOENT: /workspace/private-secret.json");
                   return Buffer.from(nextFileContent);
                 },
@@ -589,6 +593,39 @@ if (!testDatabaseUrl) {
       assert.equal(duplicate.statusCode, 500, duplicate.payload);
       assert.deepEqual(duplicate.json(), crashBody);
       assert.equal(decisionExecutions, beforeCrash + 1, "404 and 422 must not unlock a second execution");
+
+      // Hold the first file expansion open. Its key must already be reserved before any I/O.
+      const fileKey = randomUUID();
+      const fileInput = { payload_file: "decision.json" };
+      let signalRead!: () => void, releaseRead!: () => void;
+      const entered = new Promise<void>(resolve => { signalRead = resolve; });
+      const released = new Promise<void>(resolve => { releaseRead = resolve; });
+      const readsBefore = fileReads, executionsBefore = decisionExecutions;
+      nextExecutionMode = "unknown_crash";
+      pauseNextRead = () => { signalRead(); return released; };
+      const original = hubPost(fileKey, fileInput);
+      await Promise.race([entered, original.then(() => assert.fail("expected file expansion"))]);
+      const concurrent = hubPost(fileKey, fileInput);
+      try {
+        const conflict = await hubPost(fileKey, { payload_file: "different.json" });
+        assert.equal(conflict.statusCode, 409, conflict.payload);
+        assert.equal(conflict.json().error_code, "IDEMPOTENCY_KEY_CONFLICT");
+        assert.equal(fileReads, readsBefore + 1);
+        assert.equal(decisionExecutions, executionsBefore);
+      } finally {
+        releaseRead();
+      }
+      const [initial, joined] = await Promise.all([original, concurrent]);
+      assert.equal(initial.statusCode, 500, initial.payload);
+      assert.equal(initial.json().repair.category, "unknown_external_effect");
+      assert.equal(joined.statusCode, 500);
+      assert.deepEqual(joined.json(), initial.json());
+      nextExecutionMode = "accept";
+      const afterUnknown = await hubPost(fileKey, fileInput);
+      assert.equal(afterUnknown.statusCode, 500);
+      assert.deepEqual(afterUnknown.json(), initial.json());
+      assert.equal(fileReads, readsBefore + 1);
+      assert.equal(decisionExecutions, executionsBefore + 1);
       unregisterRuntimeHandler(hubJobId);
 
       const narrowGrant = await mintJobCapabilityToken(jobId, { operationIds: ["emit_fact"] });
