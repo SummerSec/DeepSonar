@@ -164,7 +164,7 @@ test(
           delivery_status: "unknown",
           node_status: "unknown",
           effect_status: "unknown",
-          settlement_json: null,
+          settlement_json: { result: "unknown_effect" },
         });
 
         // #1671 [P2]: failure during workspace attachment write MUST already be bound to effect_pending
@@ -203,7 +203,7 @@ test(
           delivery_status: "unknown",
           node_status: "unknown",
           effect_status: "unknown",
-          settlement_json: null,
+          settlement_json: { result: "unknown_effect" },
         });
       }
 
@@ -281,7 +281,7 @@ test(
           delivery_status: "unknown",
           node_status: "unknown",
           effect_status: "unknown",
-          settlement_json: null,
+          settlement_json: { result: "unknown_effect" },
         });
       }
 
