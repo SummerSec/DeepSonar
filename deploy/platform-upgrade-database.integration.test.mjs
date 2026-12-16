@@ -1,11 +1,53 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { createDatabaseFence, databaseIdentity } from './platform-upgrade-database.mjs';
 
 // Explicit opt-in: this suite creates and removes only its unique disposable PG container.
 const enabled = process.env.DEEPSONAR_FENCE_PG_TEST === '1';
+test('PostgreSQL stays healthy across role switch and rollback without rejected probe logins (#1663)', {
+  skip: !enabled, timeout: 90_000,
+}, async () => {
+  const name = `pg-probe-${randomBytes(8).toString('hex')}`;
+  const script = fileURLToPath(new URL('./postgres-ready.sh', import.meta.url));
+  const probe = 'bash /usr/local/bin/deepsonar-postgres-ready.sh';
+  const run = (...args) => execFileSync('docker', args, {encoding: 'utf8', timeout: 30_000}).trim();
+  const sql = (role, query) => run('exec', name, 'psql', '-XAt', '-v', 'ON_ERROR_STOP=1', '-U', role, '-d', 'postgres', '-c', query);
+  const health = () => JSON.parse(run('inspect', '--format', '{{json .State.Health}}', name));
+  const check = async () => {
+    const previous = health().Log.at(-1)?.End;
+    for (let i = 0; i < 80; i++) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      const { Status, Log } = health();
+      const last = Log.at(-1);
+      if (Status === 'healthy' && last?.ExitCode === 0 && last.End !== previous) return;
+    }
+    assert.fail('expected a fresh successful PostgreSQL health check');
+  };
+  run('run', '-d', '--name', name, '--network', 'none', '--tmpfs', '/var/lib/postgresql/data',
+    '-e', 'POSTGRES_USER=deepsonar', '-e', 'POSTGRES_HOST_AUTH_METHOD=trust',
+    '--mount', `type=bind,src=${script},dst=/usr/local/bin/deepsonar-postgres-ready.sh,readonly`,
+    '--health-cmd', probe, '--health-interval', '1s', '--health-timeout', '3s', 'postgres:16-alpine');
+  try {
+    await check();
+    sql('deepsonar', 'CREATE ROLE maintenance LOGIN SUPERUSER; CREATE ROLE candidate LOGIN;');
+    sql('maintenance', 'ALTER ROLE deepsonar NOLOGIN;');
+    await check();
+    assert.equal(sql('candidate', 'SELECT 1'), '1');
+    sql('maintenance', 'ALTER ROLE candidate NOLOGIN; CREATE ROLE restored LOGIN;');
+    await check();
+    assert.equal(sql('restored', "SELECT count(*) FROM pg_roles WHERE rolname IN ('deepsonar','candidate') AND rolcanlogin"), '0');
+    const logs = spawnSync('docker', ['logs', name], {encoding: 'utf8', timeout: 10_000});
+    assert.equal(logs.status, 0);
+    assert.doesNotMatch(logs.stdout + logs.stderr, /FATAL:.*(?:role|authentication failed)/i);
+    assert.doesNotMatch(run('inspect', '--format', '{{json .Config.Healthcheck}}', name), /password|deepsonar\s+-d/i);
+  } finally {
+    run('rm', '-f', name);
+  }
+});
+
 test('isolated PostgreSQL role fencing, DML-only generation and interruption retries', {skip: !enabled}, async () => {
   const name = `pr747-fence-${randomBytes(8).toString('hex')}`;
   const docker = (args, input) => execFileSync('docker', args, {input, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 30_000});

@@ -189,7 +189,7 @@ function Invoke-DockerBounded {
   return [pscustomobject]@{ExitCode=$rc; Output=$output}
 }
 if (-not (Wait-InfraReady -ComposeArgs @('compose') -TimeoutSec 3)) { throw 'Healthy dependencies rejected' }
-if (-not (($script:Calls -join ';') -match 'exec -T postgres pg_isready')) { throw 'Postgres not probed' }
+if (-not (($script:Calls -join ';') -match 'exec -T postgres bash /usr/local/bin/deepsonar-postgres-ready.sh')) { throw 'Postgres not probed' }
 if (-not (($script:Calls -join ';') -match 'exec -T silo silo healthcheck ready')) { throw 'Silo not probed' }
 $script:FailSilo = $true
 if (Wait-InfraReady -ComposeArgs @('compose') -TimeoutSec 2) { throw 'Failed Silo accepted' }

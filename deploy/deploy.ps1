@@ -217,7 +217,7 @@ function Write-DeployDiagnostics {
 function Wait-InfraReady {
   param([string[]]$ComposeArgs, [int]$TimeoutSec)
   $clock = [Diagnostics.Stopwatch]::StartNew()
-  foreach ($probe in @(@("exec", "-T", "postgres", "pg_isready", "-U", "deepsonar", "-d", "deepsonar"), @("exec", "-T", "silo", "silo", "healthcheck", "ready"))) {
+  foreach ($probe in @(@("exec", "-T", "postgres", "bash", "/usr/local/bin/deepsonar-postgres-ready.sh"), @("exec", "-T", "silo", "silo", "healthcheck", "ready"))) {
     while ($true) {
       $remaining = $TimeoutSec - [int][Math]::Ceiling($clock.Elapsed.TotalSeconds)
       if ($remaining -le 0) { return $false }

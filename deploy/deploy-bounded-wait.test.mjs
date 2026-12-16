@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { mkdtempSync, symlinkSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { createRequire } from "node:module";
+import { createServer } from "node:net";
+import { promisify } from "node:util";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -14,6 +17,62 @@ const deploySh = join(deployDir, "deploy.sh");
 const prodCompose = join(deployDir, "docker-compose.prod.yml");
 const podmanCompat = join(deployDir, "docker-compose.podman-compat.yml");
 const podmanCompatOs = join(deployDir, "docker-compose.podman-compat.opensandbox.yml");
+
+test("PostgreSQL probes require a ready TCP server without sending a login (#1663)", async () => {
+  const yaml = createRequire(new URL("../apps/scheduler/package.json", import.meta.url))("yaml");
+  const path = "/usr/local/bin/deepsonar-postgres-ready.sh";
+  for (const file of [prodCompose, join(deployDir, "docker-compose.opensandbox.host.yml")]) {
+    const { postgres } = yaml.parse(readFileSync(file, "utf8")).services;
+    assert.deepEqual(postgres.healthcheck.test, ["CMD", "bash", path]);
+    assert.ok(postgres.volumes.includes(`./postgres-ready.sh:${path}:ro`));
+  }
+  const wait = readFileSync(boundedWait, "utf8");
+  assert.equal(wait.split(`exec -T postgres bash ${path}`).length, 3);
+  const dir = mkdtempSync(join(tmpdir(), "pg-ready-"));
+  const requests = [];
+  let response = "N";
+  const server = createServer(socket => {
+    socket.on("data", chunk => {
+      requests.push(chunk);
+      if (response) socket.write(response);
+    });
+  });
+  try {
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const port = String(server.address().port);
+    const run = () => promisify(execFile)("bash", [join(deployDir, "postgres-ready.sh")], {
+      env: { ...process.env, PGDATA: dir, PGPORT: port }, timeout: 4000,
+    });
+    const state = (value, host = "*", bound = port) => writeFileSync(join(dir, "postmaster.pid"),
+      [process.pid, dir, "1", bound, "", host, "", value, ""].join("\n"));
+    await assert.rejects(run());
+    for (const value of ["starting", "stopping", "standby", ""]) {
+      state(value);
+      await assert.rejects(run(), value);
+    }
+    state("ready   ", "");
+    await assert.rejects(run(), "socket-only bootstrap");
+    state("ready   ", "*", "0");
+    await assert.rejects(run(), "wrong server port");
+    state("ready   ");
+    await run();
+    response = "S";
+    await run();
+    response = "E";
+    await assert.rejects(run(), "unexpected protocol reply");
+    response = "";
+    await assert.rejects(run(), error => !error.killed, "silent listener must time out inside the probe");
+    await new Promise(resolve => server.close(resolve));
+    const sslRequest = Buffer.alloc(8);
+    sslRequest.writeInt32BE(8);
+    sslRequest.writeInt32BE(80877103, 4);
+    assert.deepEqual(Buffer.concat(requests), Buffer.concat(Array(4).fill(sslRequest)));
+    await assert.rejects(run(), "stale ready file with no listener");
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("bounded-wait.sh and deploy.sh are POSIX-sh parseable", () => {
   for (const file of [boundedWait, platformImages, deploySh]) {

@@ -187,14 +187,14 @@ ds_dump_deploy_diagnostics() {
 
 ds_infra_really_ready() (
   # Probe the actual compose services; a host port can belong to another stack.
-  ds_run_bounded 3 "$@" exec -T postgres pg_isready -U deepsonar -d deepsonar >/dev/null 2>&1 || return 1
+  ds_run_bounded 3 "$@" exec -T postgres bash /usr/local/bin/deepsonar-postgres-ready.sh >/dev/null 2>&1 || return 1
   ds_run_bounded 3 "$@" exec -T silo silo healthcheck ready >/dev/null 2>&1
 )
 
 ds_wait_infra_ready() (
   # Both dependencies share the same deadline.
   deadline=$(($(date +%s) + ${DEEPSONAR_READY_TIMEOUT_SEC:-180}))
-  ds_wait_cmd "${DEEPSONAR_READY_TIMEOUT_SEC:-180}" postgres -- "$@" exec -T postgres pg_isready -U deepsonar -d deepsonar || return 1
+  ds_wait_cmd "${DEEPSONAR_READY_TIMEOUT_SEC:-180}" postgres -- "$@" exec -T postgres bash /usr/local/bin/deepsonar-postgres-ready.sh || return 1
   remaining=$((deadline - $(date +%s)))
   [ "$remaining" -gt 0 ] || return 1
   ds_wait_cmd "$remaining" silo -- "$@" exec -T silo silo healthcheck ready || return 1
