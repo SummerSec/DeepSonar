@@ -775,6 +775,17 @@ export const HumanPayload = z
   });
 export type HumanPayload = z.infer<typeof HumanPayload>;
 
+/** 只接受冻结来源的版本和校验值。名称、路径及归属由调度器确定。 */
+export const ReportCitations = z.object({
+  report_version: z.number().int().positive(),
+  assets: z.array(z.object({
+    section: z.enum(["technical_context", "summary"]),
+    version_id: z.string().uuid(),
+    content_sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  }).strict()).min(1).max(256),
+}).strict();
+export type ReportCitations = z.infer<typeof ReportCitations>;
+
 export const DonePayload = z
   .object({
     summary: meaningfulText(8, DONE_SUMMARY_MAX_BYTES).refine(
@@ -782,6 +793,7 @@ export const DonePayload = z
       `summary must not exceed ${DONE_SUMMARY_MAX_BYTES} UTF-8 bytes`,
     ),
     verdict: VerifyVerdict.optional(),
+    report_citations: ReportCitations.optional(),
     // Keep evidence labels canonical at the shared boundary: surrounding
     // whitespace is removed, while blank/whitespace-only entries are rejected.
     missing_evidence: z.array(z.string().trim().min(1).max(200).regex(/\S/)).max(8).optional(),
@@ -1460,7 +1472,10 @@ export const HubDecisionPayload = z
         ctx.addIssue({ code: "custom", path: ["plan_basis"], message: "Plan decisions require exactly one continue Intent or one complete proposal; file basis belongs inside the file" });
       }
     }
-    if (hasFile) return;
+    if (hasFile) {
+      if (value.expected_revision !== undefined) ctx.addIssue({ code: "custom", path: ["expected_revision"], message: "payload_file must be the only top-level field; put expected_revision inside the payload file", params: { kind: "payload_file_exclusive" } });
+      return;
+    }
     const violation = hubReferenceBudgetViolation(value);
     if (!violation || violation.kind !== "total_unique") return;
     ctx.addIssue({

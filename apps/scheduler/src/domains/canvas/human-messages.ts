@@ -116,7 +116,7 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
       LEFT JOIN job_attempts a ON a.job_id = j.id AND a.status = 'active'
       LEFT JOIN human_requests r ON r.id=m.request_id
       WHERE m.id = ${messageId}`;
-    if (!message || message.delivery_status !== "planned") return (message?.delivery_status ?? "failed") as HumanMessageStatus;
+    if (!message || message.import_origin || message.delivery_status !== "planned") return (message?.delivery_status ?? "failed") as HumanMessageStatus;
     if (message.delivery_started_at) {
       return await sql.begin(async tx => {
         const [changed] = await tx`UPDATE human_messages SET delivery_status='unknown',
@@ -527,7 +527,7 @@ export async function acknowledgeHumanMessage(jobId: string, messageId: string, 
   return sql.begin(async (tx) => {
     const [job] = await tx`SELECT id, status FROM jobs WHERE id=${jobId} FOR UPDATE`;
     const [message] = await tx`SELECT * FROM human_messages WHERE id=${messageId} FOR UPDATE`;
-    if (!message || String(message.target_job_id) !== jobId) throw Object.assign(new Error("消息不属于当前 Job"), { code: "HUMAN_MESSAGE_NOT_TARGET" });
+    if (!message || message.import_origin || String(message.target_job_id) !== jobId) throw Object.assign(new Error("消息不属于当前 Job"), { code: "HUMAN_MESSAGE_NOT_TARGET" });
     if (message.delivery_status === "acknowledged") return message;
     if (!job || !["running", "waiting_human"].includes(String(job.status))) {
       throw Object.assign(new Error("目标 Job 已非可确认状态"), { code: "HUMAN_MESSAGE_JOB_NOT_ACTIVE" });
@@ -640,9 +640,12 @@ export async function listHumanMessages(canvasId: string, limit: number): Promis
   const [count] = await sql`SELECT COUNT(*)::int AS total FROM human_messages WHERE canvas_id=${canvasId}`;
   const items = await sql`
     SELECT m.*, COALESCE(jsonb_agg(jsonb_build_object(
-      'version_id', a.version_id, 'filename', a.filename, 'workspace_path', a.workspace_path,
+      'version_id', COALESCE(a.version_id,a.source_version_id), 'filename', a.filename, 'workspace_path', a.workspace_path,
       'content_sha256', a.content_sha256, 'bytes', a.bytes
-    ) ORDER BY a.workspace_path) FILTER (WHERE a.version_id IS NOT NULL), '[]'::jsonb) AS attachments
+    ) || CASE WHEN a.source_version_id IS NOT NULL THEN jsonb_build_object(
+      'reference_only', a.version_id IS NULL, 'source_instance_id', a.source_instance_id, 'source_project_id', a.source_project_id,
+      'source_version_id', a.source_version_id, 'version', a.source_version
+    ) ELSE '{}'::jsonb END ORDER BY a.workspace_path) FILTER (WHERE a.id IS NOT NULL), '[]'::jsonb) AS attachments
     FROM human_messages m LEFT JOIN human_message_attachments a ON a.message_id=m.id
     WHERE m.canvas_id=${canvasId} GROUP BY m.id ORDER BY m.planned_at DESC, m.id DESC LIMIT ${limit}`;
   const total = Number(count?.total ?? 0);

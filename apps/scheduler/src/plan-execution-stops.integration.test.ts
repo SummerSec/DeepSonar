@@ -146,6 +146,60 @@ test("Plan v2 rejects unretained/mismatched outputs, unauthorized partial routes
       assert.equal((await h.state(f.canvas)).plan_execution.stop_reason, `task_${status}`);
     }
 
+    // Dispatcher pre-fail cleanup settles observed `agent_run` atomically in the fail tx
+    // so Plan records accurate `task_failed` + `stopped_job_id` instead of false `unknown_external_effect`,
+    // while an actual destroy failure still preserves `unknown_external_effect`.
+    {
+      const [{ recordRuntimeProcessEvidence }, { destroyObservedRuntimeBeforeFail, finishObservedRuntimeCleanupInTx }, attempts, { createSqlJobLifecycleApplication }, { lockContinuationBudget }] = await Promise.all([
+        import("./runtime-process-evidence.js"),
+        import("./runtime-process-cleanup.js"),
+        import("./domains/job-attempt/index.js"),
+        import("./domains/job-lifecycle/application.js"),
+        import("./domains/job-control/continuation-budget.js"),
+      ]);
+      for (const destroySucceeds of [true, false]) {
+        const f = await h.fixture(), p = h.proposal(f, [h.task("single", f.root)]);
+        assert.equal((await h.invoke(f.hub, "submit_plan", p)).statusCode, 200);
+        const child = String((await h.children(f.hub))[0].id);
+        const runtime = await h.start(child);
+        const sandboxId = `plan-prefail-${randomUUID()}`;
+        await h.sql`UPDATE jobs SET sandbox_id=${sandboxId} WHERE id=${child}`;
+        await attempts.updateAttemptResource(h.sql, runtime.attempt, { sandboxId, phase: "provisioned" });
+        await attempts.beginEffect(h.sql, runtime.attempt, {
+          effectId: "agent_run:1", kind: "agent_run",
+          resourceIdentity: { job_id: child, attempt_id: runtime.attempt, sandbox_id: sandboxId },
+        });
+        await recordRuntimeProcessEvidence(h.sql, { jobId: child, attemptId: runtime.attempt, sandboxId }, {
+          process_sequence: 1, process_id: "plan-pty",
+          diagnostic: { source: "opensandbox_pty", phase: "stream", termination: "transport_error",
+            exit_frame: null, websocket_close: { code: 1006, reason: "", was_clean: false },
+            websocket_error: null, connection_lifetime_ms: 500, host_kill_requested: false, close_requested: false },
+          cleanup: { outcome: "confirmed", http_status: 200, requested_at: new Date().toISOString(), completed_at: new Date().toISOString() },
+        });
+        const preCleanup = await destroyObservedRuntimeBeforeFail(h.sql, {
+          destroy: async () => { if (!destroySucceeds) throw new Error("destroy failed"); },
+        }, { jobId: child, attemptId: runtime.attempt, sandboxId });
+        assert.ok(preCleanup);
+        assert.equal(preCleanup.outcome, destroySucceeds ? "confirmed" : "destroy_failed");
+        await h.sql.begin(async (txRaw) => {
+          const tx = txRaw as unknown as typeof h.sql;
+          await h.core.lockCanvasForConvergence(tx, f.canvas);
+          await lockContinuationBudget(tx, child, false);
+          const row = await createSqlJobLifecycleApplication(tx).failExecution(child, runtime.attempt, "OPENSANDBOX_PTY_TRANSPORT_ERROR", { reason: "runtime_error" });
+          assert.ok(row);
+          await finishObservedRuntimeCleanupInTx(tx, preCleanup);
+          await h.core.advancePlanTaskAfterTerminalJob(tx, child);
+        });
+        const execution = (await h.state(f.canvas)).plan_execution;
+        if (destroySucceeds) {
+          assert.equal(execution.stop_reason, "task_failed");
+          assert.equal(execution.stopped_job_id, child);
+        } else {
+          assert.equal(execution.stop_reason, "unknown_external_effect");
+        }
+      }
+    }
+
     for (const noProgressLimit of [0, 1]) {
       const patch = executionObjective(); patch.completion.mode = "explicit_result";
       patch.budget.max_no_progress_rounds = noProgressLimit;

@@ -1,5 +1,5 @@
-import { ArrowsClockwise, ArrowRight, ArrowSquareOut, ChatCircle, DownloadSimple, FileText, HandPalm, Link as LinkIcon, Trash, TreeStructure, X } from "@phosphor-icons/react";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { ArrowsClockwise, ArrowRight, ArrowSquareOut, ChatCircle, FileText, HandPalm, Link as LinkIcon, Trash, TreeStructure, X } from "@phosphor-icons/react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Link } from "react-router-dom";
 import {
@@ -8,10 +8,10 @@ import {
   type FindingDetail,
   type FindingDisposition,
   type FindingLink,
-  type FindingReport,
 } from "./api";
 import { FindingLocation } from "./FindingLocation";
 import { MarkdownView } from "./MarkdownView";
+import { ReportContent, ReportDownloads } from "./components/ReportContent";
 import { FindingVerificationClose } from "./FindingVerificationClose";
 import { FindingDispositionEditor } from "./FindingDispositionEditor";
 import { FINDING_VERIFY_LABELS } from "./finding-verification";
@@ -130,8 +130,11 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
   const [linkTitle, setLinkTitle] = useState("");
   const [linkType, setLinkType] = useState<FindingLink["link_type"]>("related");
   const [showLinkForm, setShowLinkForm] = useState(false);
-  const [findingReport, setFindingReport] = useState<FindingReport | null>(null);
-  const [reportMarkdown, setReportMarkdown] = useState<string | null>(null);
+  const [reportVersions, setReportVersions] = useState<Awaited<ReturnType<typeof api.findingReports>> | null>(null);
+  const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
+  const reportRequest = useRef({ serial: 0, busy: false });
+  const latestReport = reportVersions?.[0];
+  const findingReport = reportVersions?.find(r => r.id === selectedReportId) ?? latestReport;
   const [reportBusy, setReportBusy] = useState(false);
   const [reportError, setReportError] = useState<string | null>(null);
 
@@ -162,49 +165,33 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
     };
   }, [findingId]);
 
-  const reportEligible = detail?.finding.verify_status === "confirmed";
+  const reportEligible = detail?.finding.id === findingId && detail.finding.verify_status === "confirmed";
   useEffect(() => {
-    setFindingReport(null);
-    setReportMarkdown(null);
+    setReportVersions(null);
+    setSelectedReportId(null);
     setReportError(null);
-    if (!reportEligible) {
-      return;
-    }
-    let stopped = false;
+    setReportBusy(false);
+    const context = reportRequest.current;
+    if (!reportEligible) return;
     const poll = async () => {
+      if (context.busy) return;
+      const request = ++context.serial;
       try {
-        const report = await api.findingReport(findingId);
-        if (!stopped) {
-          setFindingReport(report);
-          setReportError(null);
-        }
-      } catch (error) {
-        if (stopped) return;
-        if (String(error).includes("404")) setFindingReport(null);
-        else setReportError(String(error));
+        const versions = await api.findingReports(findingId);
+        if (context !== reportRequest.current || request !== context.serial) return;
+        setReportVersions(versions);
+        setReportError(null);
+      } catch {
+        if (context === reportRequest.current && request === context.serial) setReportError("报告版本暂时无法读取，稍后自动重试。");
       }
     };
     void poll();
     const timer = setInterval(poll, 5000);
     return () => {
-      stopped = true;
+      reportRequest.current = { serial: 0, busy: false };
       clearInterval(timer);
     };
   }, [findingId, reportEligible]);
-
-  useEffect(() => {
-    if (findingReport?.status !== "succeeded") {
-      setReportMarkdown(null);
-      return;
-    }
-    let stopped = false;
-    api.reportMarkdown(findingReport.id)
-      .then((markdown) => !stopped && setReportMarkdown(markdown))
-      .catch((error) => !stopped && setReportError(String(error)));
-    return () => {
-      stopped = true;
-    };
-  }, [findingReport?.id, findingReport?.status]);
 
   const f = detail?.finding;
   const comments: FindingComment[] = detail?.comments ?? [];
@@ -348,17 +335,25 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
   };
 
   const generateFindingReport = async () => {
+    const context = reportRequest.current;
+    if (context.busy) return;
+    context.busy = true;
+    context.serial++;
     setReportBusy(true);
     setReportError(null);
     try {
-      await api.createFindingReport(findingId);
-      const report = await api.findingReport(findingId);
-      setFindingReport(report);
-      flash(findingReport ? "已创建新的报告版本" : "报告已开始生成");
+      const result = await api.createFindingReport(findingId);
+      if (context !== reportRequest.current) return;
+      setSelectedReportId(null);
+      if (result.dispatched) flash(findingReport ? "已创建新的报告版本" : "报告已开始生成");
+      else flash(result.reason === "report_in_flight" ? "已有报告正在生成" : "当前报告已生成");
+      const versions = await api.findingReports(findingId);
+      if (context === reportRequest.current) setReportVersions(versions);
     } catch (error) {
-      setReportError(error instanceof Error ? error.message : String(error));
+      if (context === reportRequest.current) setReportError(error instanceof Error ? error.message : String(error));
     } finally {
-      setReportBusy(false);
+      context.busy = false;
+      if (context === reportRequest.current) setReportBusy(false);
     }
   };
 
@@ -523,13 +518,17 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                       {findingReport && (
                         <>
                           <StatusBadge status={findingReport.status} />
-                          <span className="font-mono text-[10px] text-zinc-600">v{findingReport.version}</span>
+                          {reportVersions && reportVersions.length > 1 ? (
+                            <SearchableSelect label="版本" ariaLabel="单项报告版本" placeholder="选择版本" value={findingReport.id}
+                              options={reportVersions.map(r => ({ value: r.id, label: `第 ${r.version} 版` }))}
+                              clearable={false} onChange={setSelectedReportId} />
+                          ) : <span className="font-mono text-[10px] text-zinc-600">v{findingReport.version}</span>}
                         </>
                       )}
                       <button
                         type="button"
                         onClick={() => void generateFindingReport()}
-                        disabled={reportBusy || findingReport?.status === "pending" || findingReport?.status === "generating"}
+                        disabled={!reportVersions || reportBusy || latestReport?.status === "pending" || latestReport?.status === "generating"}
                         className="ml-auto inline-flex items-center gap-1.5 rounded-lg bg-acc-500 px-3 py-1.5 text-[11px] font-medium text-ink-950 disabled:opacity-40"
                       >
                         <ArrowsClockwise size={12} className={reportBusy ? "animate-spin" : ""} />
@@ -538,9 +537,8 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                     </div>
                     <div className="px-4 py-4">
                       {reportError && <p role="alert" className="mb-3 break-words text-[12px] text-red-300">{reportError}</p>}
-                      {!findingReport && (
-                        <p className="text-[12px] leading-5 text-zinc-500">确认完成后会自动生成；也可立即手动创建。</p>
-                      )}
+                      {!reportError && !reportVersions && <p role="status" className="ds-field-hint">正在读取报告版本…</p>}
+                      {!reportError && reportVersions?.length === 0 && <p className="ds-field-hint">尚无报告，可立即生成。</p>}
                       {(findingReport?.status === "pending" || findingReport?.status === "generating") && (
                         <div className="flex items-center gap-2 text-[12px] text-zinc-400">
                           <ArrowsClockwise size={13} className="animate-spin text-acc-400" />
@@ -556,20 +554,14 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                         <>
                           <div className="mb-4 flex flex-wrap items-center gap-3 border-b border-white/[.06] pb-3">
                             <span className="font-mono text-[10px] text-zinc-600">
-                              冻结 {formatTime(findingReport.summary_json.frozen_at ?? findingReport.created_at)}
+                              {findingReport.summary_json.frozen_at ? "冻结 " + formatTime(findingReport.summary_json.frozen_at) : "创建 " + formatTime(findingReport.created_at)}
                             </span>
                             <span className="font-mono text-[10px] text-zinc-600">
-                              Verify {findingReport.summary_json.verification_attempts ?? 0} 轮
+                              {findingReport.summary_json.verification_attempts != null && "验证 " + findingReport.summary_json.verification_attempts + " 轮"}
                             </span>
-                            <button
-                              type="button"
-                              onClick={() => void api.downloadReport(findingReport.id, "markdown").catch((error) => setReportError(String(error)))}
-                              className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] text-acc-300 ring-1 ring-acc-400/20 hover:bg-acc-500/[.07]"
-                            >
-                              <DownloadSimple size={12} /> 下载 Markdown
-                            </button>
+                            <ReportDownloads key={findingReport.id} reportId={findingReport.id} />
                           </div>
-                          {reportMarkdown ? <MarkdownView markdown={reportMarkdown} scrollable={false} /> : <p className="text-[12px] text-zinc-600">正在读取报告正文…</p>}
+                          <ReportContent reportId={findingReport.id} />
                         </>
                       )}
                     </div>

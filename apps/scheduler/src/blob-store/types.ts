@@ -16,6 +16,8 @@ export interface BlobStore {
   /** Persist bytes at the logical key (idempotent for identical CAS content). */
   put(key: string, bytes: Buffer, options?: BlobPutOptions): Promise<void>;
   get(key: string): Promise<Buffer>;
+  /** 用户只读查阅必须分块读取。缺少流式能力时拒绝查阅，禁止回退到整件缓冲。 */
+  readStream?(key: string, signal: AbortSignal): AsyncIterable<Uint8Array>;
   exists(key: string): Promise<boolean>;
   /** Delete bytes at a managed blob key (used for traffic evidence retention/deletion). */
   delete?(key: string): Promise<boolean>;

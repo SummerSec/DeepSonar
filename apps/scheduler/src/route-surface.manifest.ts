@@ -73,6 +73,8 @@ GET /auth/status
 GET /canvases/:id
 GET /canvases/:id/broadcasts
 GET /canvases/:id/messages
+GET /canvases/:id/messages/:messageId/attachments/:versionId/content
+GET /canvases/:id/messages/:messageId/attachments/:versionId/preview
 GET /canvases/:id/convergence
 GET /canvases/:id/coverage
 GET /control/v1/jobs/:jobId/capabilities
@@ -114,6 +116,7 @@ GET /findings/:id/candidates
 GET /findings/:id/evidence-trace
 GET /findings/:id/lexical-search
 GET /findings/:id/report
+GET /findings/:id/reports
 GET /findings/:id/shared-assets
 GET /gateway/*
 GET /global-settings
@@ -157,6 +160,9 @@ GET /projects/:id/shared-assets
 GET /projects/:id/shared-assets/policy
 GET /projects/:id/skill-sources
 GET /readiness
+GET /reports/:id/citations
+GET /reports/:id/citations/:versionId/content
+GET /reports/:id/citations/:versionId/preview
 GET /reports/:id/markdown
 GET /reports/:id/sarif
 GET /role-configs/bindable
@@ -263,6 +269,7 @@ POST /projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId/archive
 POST /projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId/revoke
 POST /projects/:id/events
 POST /projects/:id/exports
+POST /projects/:id/exports/preview
 POST /projects/:id/shared-assets
 POST /projects/:id/tasks
 POST /runtime-images/:id([0-9a-fA-F-]{36})/adopt-local
@@ -377,6 +384,8 @@ GET /canvases/{id}/facts/{nodeId}
 GET /canvases/{id}/traffic
 GET /canvases/{id}/finding-research
 GET /canvases/{id}/messages
+GET /canvases/{id}/messages/{messageId}/attachments/{versionId}/content
+GET /canvases/{id}/messages/{messageId}/attachments/{versionId}/preview
 GET /canvases/{id}/nodes/{nodeId}
 GET /canvases/{id}/quality
 GET /canvases/{id}/quality/replay
@@ -406,6 +415,7 @@ GET /findings/{id}/candidates
 GET /findings/{id}/evidence-trace
 GET /findings/{id}/lexical-search
 GET /findings/{id}/report
+GET /findings/{id}/reports
 GET /findings/{id}/shared-assets
 GET /global-settings
 GET /health
@@ -448,6 +458,9 @@ GET /projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}
 GET /projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}/archive
 GET /projects/{id}/skill-sources
 GET /readiness
+GET /reports/{id}/citations
+GET /reports/{id}/citations/{versionId}/content
+GET /reports/{id}/citations/{versionId}/preview
 GET /reports/{id}/markdown
 GET /reports/{id}/sarif
 GET /role-configs/bindable
@@ -545,6 +558,7 @@ POST /projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}/archive
 POST /projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}/revoke
 POST /projects/{id}/events
 POST /projects/{id}/exports
+POST /projects/{id}/exports/preview
 POST /projects/{id}/shared-assets
 POST /projects/{id}/tasks
 POST /runtime-image-versions/{id}/rescan

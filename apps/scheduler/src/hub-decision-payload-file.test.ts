@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { HubDecisionPayload, HubDecisionPayloadFile } from "@deepsonar/shared-types";
+import { HubDecisionPayload, HubDecisionPayloadFile, repairFeedbackFromZodIssues } from "@deepsonar/shared-types";
 
 const rootId = "8b82371b-8e33-447f-98f9-013208f714c5";
 
@@ -20,6 +20,39 @@ test("HubDecisionPayload accepts payload_file alone (tool_use truncation bypass)
   assert.equal(parsed.success, true);
 });
 
+test("HubDecisionPayload rejects mixing payload_file with expected_revision and emits actionable RepairFeedback", () => {
+  const raw = {
+    payload_file: "example.json",
+    expected_revision: "hrev:0000000000000000",
+  };
+  const parsed = HubDecisionPayload.safeParse(raw);
+  assert.equal(parsed.success, false);
+  if (parsed.success) return;
+  assert.deepEqual(parsed.error.issues[0]?.path, ["expected_revision"]);
+  const repair = repairFeedbackFromZodIssues({
+    operation: "submit_hub_decision",
+    code: "invalid_payload",
+    issues: parsed.error.issues,
+    rawInput: raw,
+    idempotency_key: "00000000-0000-4000-8000-000000000165",
+  });
+  assert.equal(repair.category, "model_correctable");
+  assert.equal(repair.code, "invalid_payload");
+  assert.equal(repair.path, "expected_revision");
+  assert.deepEqual(repair.expected, {
+    kind: "payload_file_exclusive",
+    allowed_top_level_fields: ["payload_file"],
+    move_inside_file: "expected_revision",
+  });
+  assert.match(repair.message, /payload_file/);
+  assert.match(repair.message, /expected_revision/);
+  assert.match(String(repair.next_action), /payload_file/);
+  assert.match(String(repair.next_action), /expected_revision/);
+  assert.match(String(repair.next_action), /先前.*未知.*停止.*重放/);
+  assert.doesNotMatch(`${repair.message} ${repair.next_action}`, /后重试|使用新的 Idempotency-Key|重新提交/);
+  assert.equal(JSON.stringify(repair).includes("hrev:0000000000000000"), false);
+});
+
 test("HubDecisionPayload rejects mixing payload_file with intents", () => {
   const parsed = HubDecisionPayload.safeParse({
     payload_file: "hub_decision_payload.json",
@@ -35,8 +68,10 @@ test("HubDecisionPayload rejects mixing payload_file with intents", () => {
   assert.equal(parsed.success, false);
 });
 
-test("HubDecisionPayload still accepts normal intents without payload_file", () => {
+test("HubDecisionPayload still accepts normal intents and complete with expected_revision", () => {
+  const rev = "hrev:0123456789abcdef";
   const parsed = HubDecisionPayload.safeParse({
+    expected_revision: rev,
     intents: [
       {
         from: [rootId],
@@ -47,6 +82,16 @@ test("HubDecisionPayload still accepts normal intents without payload_file", () 
     ],
   });
   assert.equal(parsed.success, true);
+  assert.equal(parsed.success && parsed.data.expected_revision, rev);
+  const complete = HubDecisionPayload.safeParse({
+    expected_revision: rev,
+    complete: {
+      from: [rootId],
+      description: "All scoped checks completed cleanly.",
+    },
+  });
+  assert.equal(complete.success, true);
+  assert.equal(complete.success && complete.data.expected_revision, rev);
 });
 
 test("HubDecisionPayload accepts a task-level role_prompt override", () => {

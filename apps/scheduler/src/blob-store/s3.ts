@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { addAbortSignal, Readable } from "node:stream";
 import {
   DeleteObjectCommand,
   GetObjectCommand,
@@ -117,6 +118,14 @@ export class S3BlobStore implements BlobStore {
       Key: this.objectKey(key),
     }));
     return streamToBuffer(result.Body);
+  }
+
+  async *readStream(key: string, signal: AbortSignal): AsyncGenerator<Uint8Array> {
+    const { Body } = await this.client.send(new GetObjectCommand({
+      Bucket: this.bucket, Key: this.objectKey(key),
+    }), { abortSignal: signal });
+    if (!(Body instanceof Readable)) throw new Error("asset_stream_unavailable");
+    yield* addAbortSignal(signal, Body);
   }
 
   async exists(key: string): Promise<boolean> {

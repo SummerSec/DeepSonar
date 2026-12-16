@@ -1,7 +1,7 @@
 # 07 部署视图
 
 > 状态：**as-built**（#741）。描述生产 Compose、运行时网络、镜像准入、远程 Worker/设备和多副本限制；地址与凭据由部署环境提供。
-> 同步日期：2026-12-15
+> 同步日期：2026-12-16
 
 部署事实来自 `deploy/` 下的 Compose 文件、运行时包和镜像准入代码。下图省略环境变量值、镜像摘要和密钥，仅保留拓扑和连接方向。
 
@@ -25,6 +25,7 @@
 
 ### 健康探针与人工等待重建边界
 
+- **PostgreSQL 就绪（#1663）**：生产 Compose 与部署脚本共用[无登录探针](../../deploy/postgres-ready.sh)，核对 PostgreSQL 16 的就绪状态、监听端口和 SSLRequest 协议响应。初装、维护身份隔离和回滚期间均无需启用已禁用角色。业务身份与数据访问仍由服务就绪门和 [ADR 0008](adr/0008-maintenance-candidate-upgrade.md) 的维护流程核验。见[部署说明](../../deploy/README.md#postgresql-就绪检查1663)与[隔离容器回归](../../deploy/platform-upgrade-database.integration.test.mjs)。
 - **OpenSandbox 鉴权探针（#1119 / #1046 / #1176）**：生产、远程 Worker 及外置 Kubernetes 的 OpenSandbox healthcheck 共用只读 Python 脚本，以容器环境中的管理 key 请求 `/v1/sandboxes?page=1&pageSize=1`。`OPENSANDBOX_PROBE_PORT` 对齐各自 server TOML 的管理端口并核验范围；超时、认证、重定向及响应格式失败返回固定码，响应字节受限。隔离 smoke 复制该脚本，试运行包携带管理探针与资源预检脚本并绑定摘要。List 就绪与实际 create 成功分别观测；Podman `service_started` overlay 沿用原配置，部署成功仍受最终 readiness 检查约束。详见 [OpenSandbox 专题](../OPENSANDBOX_1_2_UPGRADE.md#创建熔断与鉴权管理探测1119--1046)。
 - **人工等待与数据库重建豁免（#1074）**：人工等待仅在断点未过期、原执行可信退出并已释放资源、最新 Attempt 为 `interrupted`、效果全部结清且旧 token 与设备/Worker 租约均已撤销时，才可从数据库重建的活动任务阻塞项中排除。预检直接检查过期时间，清理循环尚未把过期断点标为 `blocked` 时也拒绝豁免。隔离 PostgreSQL 回归接入 `pnpm ci:unit:migrations`（工程验收以最终 SHA 的 GitHub Actions 为准）。文件在目标副本的可读性仍由恢复前的 blob/hash 核验判断，详见[人工续做](../HUMAN_CONTINUATION.md)。
 
@@ -92,6 +93,7 @@ OpenHarmony Fuzz 的工具链与发布检查（核对 2026-11-01）见[发布契
 ## OpenSandbox 升级部署基线（IR-001 / IR-003）
 
 - **Server 1.3.1 端口冲突修复升级（#1645）与 1.3.0 基线（#1485）**：SDK、execd、定制 egress 基底与外置 Kubernetes Compose（`docker-compose.opensandbox.k8s.yml`）继续固定在 1.3.0，四处 Docker 默认 Server 引用升级为官方 1.3.1 不可变多架构摘要（含 Docker egress 宿主端口冲突重试）并记录 1.3.0 上一镜像引用（非带现有持久化 SQLite 数据的已验证回退路径；严禁将 1.3.0 直接读取 1.3.1 已迁移持久卷当作回退方案，生产或远程 Worker 采纳前须先用含既有状态的可丢弃副本验收升级与备份恢复）；三份部署配置继续显式保留 `execd_run_as_init = false`，入口、出站模式、健康探针、资源预检与权限不变。双架构端口冲突对照、CI 日志白名单分类输出和持久状态回退边界见 [1.3.1 升级验收](../OPENSANDBOX_1_2_UPGRADE.md#server-131-升级与-linux-宿主端口冲突验收1645) 与 [1.3.0 正式版验收](../OPENSANDBOX_1_2_UPGRADE.md#正式版-130-兼容性验收1485)。
+- **维护升级自动同步 OpenSandbox Server**：[维护升级控制器](../../deploy/platform-upgrade-opensandbox.mjs) 在执行 `upgrade apply` / `upgrade auto` 时，从目标 `DEEPSONAR_SCHEDULER_IMAGE` 读取固定官方 `OPENSANDBOX_SERVER_IMAGE` 摘要并同步本地 Docker Compose 与受管远程 Worker 的 `opensandbox` 服务（不改 `deepsonar.registry/v2` 目录结构，跳过 `fake` 模式与 `OPEN_SANDBOX_KUBERNETES=1` 外置 K8s）；变更前先预拉镜像、在停服后核验无活动沙箱并停机打包校验 `/var/lib/opensandbox`，切换时执行 `opensandbox-resource-preflight` 与 `management-health.py` 就绪校验，回滚时恢复已校验备份并将 `.env` 写回原摘要。详见[维护升级自动同步边界](../OPENSANDBOX_1_2_UPGRADE.md#维护升级中的-opensandbox-server-自动同步与回滚)。
 - **版本与网络基线**：已安装 SDK 与 server/execd/egress 镜像索引由 [版本定义](../../packages/runtime-sandbox/src/opensandbox-version.ts) 成组锁定，与 [`package.json`](../../packages/runtime-sandbox/package.json)、[`pnpm-lock.yaml`](../../pnpm-lock.yaml)、Compose/配置和夹具同步升级。
 
   所有 Docker、Kubernetes 及外部集群 TOML 均保持直连，版本锁定升级不会自动开启 gateway；未来切换 gateway 须先做嵌套 `ingress.gateway`/`route` 预检与目标后端独立验证。

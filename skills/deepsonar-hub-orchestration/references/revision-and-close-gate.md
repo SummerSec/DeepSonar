@@ -12,7 +12,7 @@
 
 ## 冲突恢复闭环（同会话修复）
 
-1. Hub 提交 `submit_hub_decision` 携带 `expected_revision`。
+1. Hub 提交 `submit_hub_decision` 携带 `expected_revision`（使用 `payload_file` 模式时外层仅保留 `payload_file`，将 `expected_revision` 放进文件内部）。
 2. Scheduler 在 `preflight` 与最终 `apply` 事务中均校验 `expected_revision === current_revision`。
 3. 不一致时返回 `error_code = hub_decision_revision_conflict`、`retryable = true`、`repair.category = model_correctable`，并在已授权 `graph_query` 时返回 `repair.current_state_ref` 与 `details.current_revision`。
 4. Hub 在同一会话内重新调用 `graph_query`（例如携带上次已完整交付的 `delivered_revision` 调用 `{"kind":"delta","since_revision":"<rev>"}` 或调用 `{"kind":"overview"}`），确认新到达的 Worker 结果、Finding（含人工处置）或人工答复后调整决策，携带新 `expected_revision` 和新的 `Idempotency-Key` 重提。

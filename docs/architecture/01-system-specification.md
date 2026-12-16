@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-14
+> 同步日期：2026-12-16
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -260,7 +260,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 ### FR-CTRL-001 API-only Control 与 RepairFeedback
 
-- **规范要求**：Agent 控制面必须 API-only，不得回退 MCP、普通文本或 CLI 控制文件；对 schema、权限、工具不允许和作用域失败的严格拒绝路径，必须返回版本化 `RepairFeedback`。
+- **规范要求**：Agent 控制面必须 API-only，不得回退 MCP、普通文本或 CLI 控制文件；对 schema、权限、工具不允许和作用域失败的严格拒绝路径，必须返回版本化 `RepairFeedback`。报告引用错误只拒绝本次提案并给出字段、修正方法和重提要求。
 - **决策来源**：控制面是 Agent 提案边界，结构化拒绝才能保持 Job scope、审计和修复闭环。
 - **实现状态**：部分达标（Phase 1）；部分 Control schema/语义 payload 拒绝路径已返回 RepairFeedback，但 Hub、Verify、Completion Gate 和完整 Proposal/Receipt/Settlement 尚未统一，不把覆盖缺口写成 as-built。
 - **代码入口**：[RepairFeedback 类型](../../packages/shared-types/src/repair-feedback.ts)、[平台修复构造](../../apps/scheduler/src/domains/platform-api/repair.ts)、[Control routes](../../apps/scheduler/src/domains/platform-api/routes.ts)。
@@ -308,7 +308,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 ### FR-CTRL-004 受治理语义事件写入
 
-- **规范要求**：Agent 必须通过 `emit_progress`、`emit_fact`、`emit_finding`、`mark_job_done`、`request_human` 等注册 operation 提案语义事件；普通文本、CLI 输出、伪造工具调用、Shell 控制文件或管理 API 不得被当作语义状态。新的 `request_human` 必须带严格 `guidance` 对象，说明问题、用户具体要做的动作、回复方式或可选项，以及回复后的业务计划。Hub 动态提示、固定 Control Skill 和内置角色提问示例都必须遵循同一要求；凭据不得要求用户贴入聊天，也不得捏造配置入口。
+- **规范要求**：Agent 必须通过 `emit_progress`、`emit_fact`、`emit_finding`、`mark_job_done`、`request_human` 等注册 operation 提案语义事件；普通文本、CLI 输出、伪造工具调用、Shell 控制文件或管理 API 不得被当作语义状态。新的 `request_human` 必须带严格 `guidance` 对象，说明问题、用户具体要做的动作、回复方式或可选项，以及回复后的业务计划。Hub 动态提示、固定 Control Skill 和内置角色提问示例都必须遵循同一要求；凭据不得要求用户贴入聊天，也不得捏造配置入口。报告作业经 `mark_job_done.report_citations` 申报共享资产引用，准备与结算时分别核对。不得从 Markdown 或挂载清单推断引用。
 - **决策来源**：只有结构化、带 Job 身份的事件才能进入事实和状态机；人工请求要能直接指导用户完成下一步，不让用户从泛化的阻塞描述中猜测操作。
 - **实现状态**：受治理 Control operation 与拒绝路径 as-built。本轮已为 `request_human` 增加指导契约和提示约束；最终 SHA 的实现核对与 Actions 验收待完成。
 - **代码入口**：[operation definitions](../../apps/scheduler/src/domains/platform-api/operations.ts)、[shared request guidance](../../packages/shared-types/src/human-request.ts)、[event ingestion](../../apps/scheduler/src/domains/event-ingestion/side-effects.ts)、[平台控制 Skill](../../apps/scheduler/src/platform-control-skill.ts)、[Hub 动态提示](../../apps/scheduler/src/executor-real.ts)、[内置角色提示](../../apps/scheduler/src/domains/role-runtime-snapshot/application.ts)。
@@ -462,16 +462,16 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：Canvas 节点/边变化必须进入 durable change log；向运行中 Worker 广播必须先记录 planned，再记录 injected/failed/unknown，不得因进程崩溃把未知投递当作已成功或自动重复注入。
 - **决策来源**：实时 bus 只能加速，数据库和 evidence 才能补读和审计。
-- **实现状态**：as-built；`canvas_broadcasts` 保存 effect_id、payload sha 和投递状态。
+- **实现状态**：as-built。`canvas_broadcasts` 保存 effect_id、payload sha 和投递状态。订阅绑定原 Attempt，发送前的建账事务遇到可恢复数据库冲突时有界重试（#1664）。
 - **代码入口**：[Canvas updates](../../apps/scheduler/src/canvas-updates.ts)、[Canvas delta](../../apps/scheduler/src/canvas-delta.ts)、[broadcast contract](../../apps/scheduler/src/domains/canvas/broadcast-contract.ts)。
-- **验证证据**：`pnpm ci:unit:recovery`、`pnpm ci:unit:web-facts`、`pnpm ci:unit:canvas-facts`。
+- **验证证据**：`pnpm ci:unit:recovery`、`pnpm ci:unit:web-facts`、`pnpm ci:unit:canvas-facts`、`pnpm ci:integration:canvas-lifecycle`。
 
 ### FR-CANVAS-004 人工消息两阶段 ACK
 
-- **规范要求**：人工消息必须区分 planned/injected/acknowledged/unknown/failed；`injected` 只表示写入 Agent 输入，ACK 必须来自显式 `ack_human_message` operation，普通文本不得隐式确认。人工回复、消息账本写入、恢复准入、Agent ACK 与 Job 完成保持独立语义；回复不表示授权、执行恢复、已读或完成。
+- **规范要求**：人工消息必须区分 planned/injected/acknowledged/unknown/failed；`injected` 只表示写入 Agent 输入，ACK 必须来自显式 `ack_human_message` operation，普通文本不得隐式确认。人工回复、消息账本写入、恢复准入、Agent ACK 与 Job 完成保持独立语义；回复不表示授权、执行恢复、已读或完成。复查原附件也不触发投递、确认或恢复。跨实例带入的消息只保留历史，禁止再次投递或补写确认。
 - **决策来源**：运输成功不等于模型读取和处理成功，人工介入必须可追踪。
 - **实现状态**：as-built；消息与 ACK 有独立时间戳和审计字段。#1012 补齐所有 waiting_human 回复/忽略的共享安全准入；只有修正根存在时追加代际：宿主先以原 sandbox 已消失的清理结果收口同一 Attempt 的正常人工等待 run，不改变未知用量；Canvas → Job 锁内复用原额度、期限、暂停与效果门，核对并保存原冻结请求策略，有修正根时建立 resume-frozen 代际，再关闭旧 Attempt、原子撤销旧 Gateway/Control 凭证和入队；拒绝回滚消息/节点/状态，重复提交不重复代际，不重置历史根或预算。
-- **代码入口**：[human messages](../../apps/scheduler/src/domains/canvas/human-messages.ts)、[schema](../../database/schema.sql)、[Web message tests](../../apps/web/src/human-messages.test.ts)。
+- **代码入口**：[human messages](../../apps/scheduler/src/domains/canvas/human-messages.ts)、[schema](../../database/schema.sql)、[Web message tests](../../apps/web/src/human-messages.test.ts)、[附件复查](../../apps/web/src/components/MessageAttachments.tsx)。
 - **验证证据**：`pnpm ci:unit:canvas-facts`、`pnpm ci:unit:web-facts`、`pnpm ci:integration:canvas-facts`；`pnpm ci:integration:recovery` 的真实 HTTP 回复/忽略 → 领取/新 owner → Gateway → 完成，以及阻塞无写入回归。
 
 ### FR-CANVAS-005 覆盖前沿定列骨架、Plan v2 收敛模式与带前提负向 Fact
@@ -664,11 +664,11 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 议题 #775 A 将同 Canvas/项目 Plan 审计与明确操作员判据绑定纳入冻结报告。绑定需版本校验、成功 Job/Attempt 与实际留存 Evidence；撤销、过期、冲突和预算不足不得提升为满足。整体完成仍 unknown，模型 done/complete 不构成满足证明；详见 [实现范围](../PLAN_GAP_PROJECTION.md)。
 
-- **规范要求**：Finding 确认后必须能生成冻结输入的 Finding Report；Canvas 收敛后必须能生成带 `report-input.json` 和 SHA-256 的版本化 Task Report。相同输入幂等复用，输入变化追加版本；报告投影失败不得改写内部 Fact/Finding/Artifact，覆盖门必须按精确 Finding ID 核对章节。
+- **规范要求**：Finding 确认后必须能生成冻结输入的 Finding Report；Canvas 收敛后必须能生成带 `report-input.json` 和 SHA-256 的版本化 Task Report。相同输入幂等复用，输入变化追加版本；报告投影失败不得改写内部 Fact/Finding/Artifact，覆盖门必须按精确 Finding ID 核对章节。明确引用时按冻结来源核对版本和 SHA-256，只有最终交付区块的引用可随报告登记。
 - **决策来源**：报告是投影，不应改变产生它的事实；版本和摘要是可重建、可审计的交付身份。
 - **实现状态**：as-built；相同成功输入返回已有版本，失败/进行中同输入可复用版本。#767 报告片将完整任务契约/摘要、来源快照、研究准入/技术状态与判据缺口纳入冻结输入与 hash，变化追加版本。新报告统一确定性正文；接入来源隔离的普通 Job 评审后，逐判据区分 satisfied/contradicted/insufficient/conflict/not_assessed，整体可表示部分/全部判据已评价满足但不授权 Plan 完成；无有效依据时仍 blocked/not_assessed，无契约明确未评估；技术数据仅作附录，模型不得覆盖目标结论。历史无投影输入不回写，见[报告防误报](../TASK_OUTCOME_REPORT.md)。
-- **代码入口**：[Report implementation](../../apps/scheduler/src/report.ts)、[Report frozen input](../../apps/scheduler/src/report-input.ts)、[Report version](../../apps/scheduler/src/task-report-version.ts)、[schema](../../database/schema.sql)。
-- **验证证据**：`pnpm ci:unit:verify-eligibility`、`pnpm ci:unit:bounded-contexts`、`pnpm ci:integration:report-download`。
+- **代码入口**：[Report implementation](../../apps/scheduler/src/report.ts)、[Report frozen input](../../apps/scheduler/src/report-input.ts)、[Report version](../../apps/scheduler/src/task-report-version.ts)、[schema](../../database/schema.sql)、[版本引用](../../apps/scheduler/src/report-citations.ts)。
+- **验证证据**：`pnpm ci:unit:verify-eligibility`、`pnpm ci:unit:bounded-contexts`、`pnpm ci:integration:report-download`。引用定稿与修正链另见 `pnpm ci:integration:shared-assets`。
 
 来源隔离评审通过既有 Job/HubIntent 请求和 emit_fact.artifact.goal_review 保存版本化 Artifact；maker 与候选证据源 Job 不得自评，最新成功 Attempt、无未知效果及实际留存字节必须重核。有效矛盾为 conflict，失效记录保留缺口；不要求普通 Fact 先人工 verified，不新增整体完成门。详见[判据评审](../TASK_GOAL_REVIEW.md)。
 
@@ -676,11 +676,11 @@ Plan 可选显式关联目标评审已接线：plan_binding.goal_review 记录�
 
 ### FR-RPT-002 Finding Report 独立轨
 
-- **规范要求**：单 Finding Report 必须绑定一条 Finding 和冻结输入，拥有独立版本/状态/markdown hash；不得推进 Canvas Root 或改写 Finding verify_status。
+- **规范要求**：单 Finding Report 必须绑定一条 Finding 和冻结输入，拥有独立版本/状态/markdown hash；不得推进 Canvas Root 或改写 Finding verify_status。单项报告的引用与任务报告分开登记，使用本版所属项目和单项记录的冻结来源。
 - **决策来源**：单项交付和任务级汇总有不同触发与失败边界。
 - **实现状态**：as-built；`finding_reports` 与 `task_reports` 双轨保存。新 Finding Report 同样冻结目标投影并使用确定性正文，保留技术来源；不因单条 Finding 技术 confirmed 推导任务目标或提交资格达标。
 - **代码入口**：[Report implementation](../../apps/scheduler/src/report.ts)、[Finding report routes](../../apps/scheduler/src/domains/report-convergence/routes.ts)、[schema](../../database/schema.sql)。
-- **验证证据**：`pnpm ci:integration:finding-report`、`pnpm ci:unit:verify-eligibility`。
+- **验证证据**：`pnpm ci:integration:finding-report`、`pnpm ci:unit:verify-eligibility`。引用和单项权限另见 `pnpm ci:integration:shared-assets`。
 
 ### FR-RPT-003 报告失败有界恢复
 
@@ -692,7 +692,7 @@ Plan 可选显式关联目标评审已接线：plan_binding.goal_review 记录�
 
 ### FR-RPT-004 报告下载与格式投影
 
-- **规范要求**：系统必须提供经 project/Finding scope 授权的 Markdown 和 SARIF 下载，下载内容只能由冻结 Report 输入和已持久化结果生成；不得把 SARIF 当作模型内部唯一真相。
+- **规范要求**：系统必须提供经 project/Finding scope 授权的 Markdown 和 SARIF 下载，下载内容只能由冻结 Report 输入和已持久化结果生成；不得把 SARIF 当作模型内部唯一真相。按版查阅引用清单需要对应报告读权限，访问原件另需资产读权限。
 - **决策来源**：人和工具需要不同交付格式，内部 Artifact/Fact/Finding 仍需保留。
 - **实现状态**：as-built；Task Report 提供 Markdown/SARIF，Finding Report 提供 Markdown。#767 目标投影为 contracted/invalid 时 SARIF results 为空并保留评价原因；无契约路径保留技术 confirmed 结果并标记 technical-only/任务未评估。两者均不能计任务达标，空结果不表示无技术问题。
 - **代码入口**：[OpenAPI report operations](../../apps/scheduler/src/openapi.ts)、[Report routes](../../apps/scheduler/src/domains/report-convergence/routes.ts)、[下载测试](../../apps/scheduler/src/report-download.openapi.test.ts)。
@@ -866,10 +866,11 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 ### FR-ASSET-001 Shared Asset scope 与 CAS
 
 - **规范要求**：shared asset 必须声明 platform/project/finding scope、origin、logical key、版本和 SHA-256 CAS Blob；finding asset 必须与 Finding 同项目，key 必须拒绝绝对路径、`.`/`..`、反斜杠和控制字符。
+- 消息附件和报告列出的文件只能按原引用复查。先校验项目归属和读取权限，再判断隔离、归档及完整性。隔离覆盖全部版本，禁止通过归档或删除改写其状态。按块校验完整原件，限制并发查阅，提交响应前再次核对隔离状态。
 - **决策来源**：资产可能是 PoC、证书、二进制或报告附件，需内容寻址和项目/Finding 隔离。
-- **实现状态**：as-built；数据库 trigger、key/MIME/size 校验共同约束 scope。
-- **代码入口**：[Shared asset application](../../apps/scheduler/src/domains/shared-assets/application.ts)、[shared asset schema](../../database/schema.sql)、[BlobStore](../../apps/scheduler/src/blob-store)。
-- **验证证据**：`pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets`。
+- **实现状态**：as-built；数据库 trigger、key/MIME/size 校验共同约束 scope。#1649 在用户查阅时核对历史引用、版本及完整字节。普通目录和通用读取只接受活跃资产。
+- **代码入口**：[Shared asset application](../../apps/scheduler/src/domains/shared-assets/application.ts)、[shared asset schema](../../database/schema.sql)、[BlobStore](../../apps/scheduler/src/blob-store)、[查阅路由](../../apps/scheduler/src/domains/shared-assets/routes.ts)。
+- **验证证据**：`pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets`、`pnpm ci:unit:web-facts`。
 
 ### FR-ASSET-002 Agent 发布必须持有有效 Lease
 
@@ -881,7 +882,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 ### FR-ASSET-003 Job 资产选择和只读挂载冻结
 
-- **规范要求**：Job 必须按 project/Finding scope 解析当前 asset versions，计算 selection revision，记录 `job_shared_asset_versions` 并以只读路径挂载；进行中 Job 不得因后续资产版本变化而漂移。
+- **规范要求**：Job 必须按 project/Finding scope 解析当前 asset versions，计算 selection revision，记录 `job_shared_asset_versions` 并以只读路径挂载；进行中 Job 不得因后续资产版本变化而漂移。挂载只证明提供了文件。作业清单随后变化不得改写消息或报告已固定的引用。
 - **决策来源**：执行需要稳定材料，资产更新应影响下一次 Job 而不是当前快照。
 - **实现状态**：mount path 固定在 `/workspace/.deepsonar/shared/` 下；#871 修复分支用独立 PG session 持有同 Job 的准备/清理锁直至只读 mount 与绑定提交，删除时重验最新 Attempt 与 Docker generation。main 616d7a36 工程验收见[发布基线](../RELEASE_RUNTIME_IMAGES.md#v0615-集成证据与升级边界)；后续 SHA 另验。
 - **代码入口**：[Asset selection](../../apps/scheduler/src/domains/shared-assets/application.ts)、[runtime sandbox volume](../../packages/runtime-sandbox/src/shared-assets-volume.ts)、[生命周期锁](../../apps/scheduler/src/shared-asset-lifecycle.ts)、[资产专题](../SHARED_ASSET_BLOB_STORE.md#跨-attempt-共享卷生命周期871)。
@@ -889,15 +890,15 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 ### FR-XFER-001 `.deepsonarpack` 导出格式和校验
 
-- **规范要求**：应用级 transfer 必须使用带 manifest、format/version、当前 schema_version、模块清单和 `checksums.sha256` 的 `.deepsonarpack`；导出文件必须按路径排序并计算内容/包 SHA-256。
+- **规范要求**：应用级 transfer 必须使用带 manifest、format/version、当前 schema_version、模块清单和 `checksums.sha256` 的 `.deepsonarpack`；导出文件必须按路径排序并计算内容/包 SHA-256。项目任务模块须同时列明业务记录、固定引用、原件范围及来源。默认不带原件。
 - **决策来源**：跨实例导入需要可验证的来源、版本和完整性，不能依赖 pg_dump 或隐式数据库结构。
-- **实现状态**：as-built；manifest 绑定源码导出的 `SCHEMA_VERSION`。
+- **实现状态**：as-built；manifest 绑定源码导出的 `SCHEMA_VERSION`。`tasks` v3 随消息和成功任务报告带出引用。含 `findings` 时还带出成功单项报告。
 - **代码入口**：[Pack implementation](../../apps/scheduler/src/transfer/pack.ts)、[Transfer routes](../../apps/scheduler/src/domains/transfer/routes.ts)、[schema](../../database/schema.sql)。
 - **验证证据**：`pnpm ci:test:transfer-schema`、`pnpm ci:unit:credential-compatibility`、`pnpm ci:integration:transfer-export`。
 
 ### FR-XFER-002 Transfer 脱敏与范围
 
-- **规范要求**：导出必须按 project/platform scope 和 preset 授权，凭据只允许 excluded/metadata，环境变量敏感 key、token、password、API key、cookie 和类 secret value 必须过滤；导出不得包含 sandbox/runtime 状态或长期密钥。
+- **规范要求**：导出必须按 project/platform scope 和 preset 授权，凭据只允许 excluded/metadata，环境变量敏感 key、token、password、API key、cookie 和类 secret value 必须过滤；导出不得包含 sandbox/runtime 状态或长期密钥。项目包需对应业务读权限。显式携带原件另需资产读权限，实际下载还须重查项目策略与隔离状态。
 - **决策来源**：数据包可离开原实例，需保留配置可迁移性而不泄漏秘密。
 - **实现状态**：as-built；credential 仅保留逻辑引用和 metadata。
 - **代码入口**：[Transfer sanitize](../../apps/scheduler/src/transfer/sanitize.ts)、[export contract](../../apps/scheduler/src/transfer/export-request.ts)、[transfer tests](../../apps/scheduler/src/transfer/sanitize.test.ts)。
@@ -905,9 +906,9 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 ### FR-XFER-003 Import fail closed 与路径边界
 
-- **规范要求**：导入必须拒绝错误 schema、过高 format major、缺 manifest/checksum、checksum mismatch、Zip Slip、超文件数/单项/总解压大小和未知模块；应用前必须支持 preview/显式 apply，不能自动迁移旧契约。
+- **规范要求**：导入必须拒绝错误 schema、过高 format major、缺 manifest/checksum、checksum mismatch、Zip Slip、超文件数/单项/总解压大小和未知模块；应用前必须支持 preview/显式 apply，不能自动迁移旧契约。承诺携带原件时逐份核对来源、版本、长度和摘要。缺件或不一致时停止，禁止猜测映射或静默改为仅带引用。
 - **决策来源**：导入是外部文件写入和配置变更，必须先完整验证再应用当前契约。
-- **实现状态**：as-built；当前 schema 不匹配直接返回 `BAD_SCHEMA_VERSION`。
+- **实现状态**：as-built；当前 schema 不匹配直接返回 `BAD_SCHEMA_VERSION`。目标项目保留来源三元组。写入原件另需资产写权限，导入版本保持归档。
 - **代码入口**：[Pack reader](../../apps/scheduler/src/transfer/pack.ts)、[Import application](../../apps/scheduler/src/transfer/import.ts)、[import tests](../../apps/scheduler/src/transfer/import-findings.test.ts)。
 - **验证证据**：`pnpm ci:test:transfer-schema`、`pnpm ci:unit:credential-compatibility`、`pnpm ci:integration:transfer-export`。
 
@@ -917,7 +918,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：所有管理路由必须按认证主体、scope、project/resource ownership 执行最小权限检查；项目 Token 不得签发全局/跨项目权限，Control token 不得访问管理面。Job Token/Control API 必须拒绝读写其它项目的 Canvas、Finding、凭据和资产。
 - **决策来源**：多项目隔离和 Agent/人类职责分离是平台安全前提。
-- **实现状态**：as-built；OpenAPI scope 与 route surface 有 characterization 对账。
+- **实现状态**：as-built；OpenAPI scope 与 route surface 有 characterization 对账。消息附件读取在 `tasks:read` 之上再校验 `assets:read`。报告引用按对应业务记录和原件分别鉴权。携带原件的项目包在下载前复查当前访问资格。
 - **代码入口**：[auth](../../apps/scheduler/src/auth.ts)、[platform claims](../../apps/scheduler/src/domains/platform-claims)、[event authorization test](../../apps/scheduler/src/domains/event-ingestion/authorization.integration.test.ts)、[authorization tests](../../apps/scheduler/src/authorization-boundaries.integration.test.ts)。
 - **验证证据**：`pnpm ci:unit:authz`、`pnpm ci:integration:authz-boundaries`、`pnpm ci:integration:users-auth`。
 
@@ -1338,7 +1339,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：已创建 Job 的 snapshot、Attempt、Evidence、Audit、Artifact revision、Report input/version 和导入来源必须保持可追溯；新契约变化只能影响新运行时，不得静默重写历史结果或按当前配置解释旧证据。
 - **决策来源**：审计、回归和发布证据依赖历史不可变身份。
-- **实现状态**：as-built；版本/sha/快照字段和 supersede 语义已落地。
+- **实现状态**：as-built；版本/sha/快照字段和 supersede 语义已落地。人工消息复查复用发送时的附件记录，不按现行版本或标签补写历史。旧报告未记录引用时不得回填。导入及再次导出必须保留来源实例、项目和版本身份。
 - **代码入口**：[schema history columns](../../database/schema.sql)、[Report version](../../apps/scheduler/src/task-report-version.ts)、[Transfer pack](../../apps/scheduler/src/transfer/pack.ts)。
 - **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:unit:verify-eligibility`、`pnpm ci:integration:transfer-export`。
 

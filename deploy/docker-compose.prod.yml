@@ -17,8 +17,14 @@ services:
       - "${POSTGRES_BIND:-127.0.0.1:5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - type: bind
+        source: ./postgres-ready.sh
+        target: /usr/local/bin/deepsonar-postgres-ready.sh
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U deepsonar -d deepsonar"]
+      test: ["CMD", "bash", "/usr/local/bin/deepsonar-postgres-ready.sh"]
       interval: 5s
       timeout: 3s
       retries: 20

@@ -235,7 +235,7 @@ async function executeInvocation(
         const resolved=await invokeRuntimeHandler({...context,planPhase:'resolve'}) as {resolved_plan_input:unknown};
         const parsed=ControlToolPayloadSchemas.submit_hub_decision.safeParse(resolved.resolved_plan_input);
         if(!parsed.success) return {statusCode:422,cacheable:false,body:controlSchemaRejection({operation:operationId,code:controlInputCodeForOperation(operationId),issues:parsed.error.issues,rawInput:resolved.resolved_plan_input,idempotencyKey:key})};
-        if('payload_file' in parsed.data) throw new Error('Invalid expanded Plan input');
+        if('payload_file' in parsed.data) return {statusCode:422,cacheable:false,body:controlRuntimeRejection({operation:operationId,code:controlInputCodeForOperation(operationId),message:'payload_file 内容不得再嵌套 payload_file',retryable:true,statusCode:422,path:'payload_file',idempotencyKey:key})};
         input=parsed.data;
       }catch(error) {
         if(error instanceof PlatformRuntimeHandlerError && error.code==='HANDLER_NOT_REGISTERED') {
@@ -311,7 +311,8 @@ async function executeInvocation(
         message: "Platform operation failed",
         idempotencyKey: key,
       }),
-      cacheable: false,
+      // A missing durable receipt or a later input error cannot authorize another execution.
+      cacheable: operationId === "submit_hub_decision",
     };
   }
 }
@@ -398,12 +399,12 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
   }
   if (planRequest) {
     if (parsed.eventId !== key) return sendInputError(400,"PLAN_EVENT_ID_CONFLICT","Plan event id must equal Idempotency-Key");
-    const previous=idempotencyCache.get(idempotencyCacheKey(jobId,key));
-    if(!owned && previous && (previous.operationId!==definition.operationId || previous.inputHash!==inputHash(parsed.input))) return sendInputError(409,"IDEMPOTENCY_KEY_CONFLICT","Key belongs to another input or operation");
-    if(!owned && previous) {const cached=await previous.result;return reply.code(cached.statusCode).send(cached.body);}
-    const result=await executeInvocation(principal,jobId,definition.operationId,parsed.input,parsed.eventId,key);
-    if(result.cacheable) idempotencyCache.set(idempotencyCacheKey(jobId,key),{operationId:definition.operationId,inputHash:inputHash(parsed.input),result:Promise.resolve(result)});
-    return reply.code(result.statusCode).send(result.body);
+    // A durable receipt takes precedence. Otherwise join the in-flight invocation
+    // below, before a duplicate can resolve a workspace file or execute a decision.
+    if (owned) {
+      const result = await executeInvocation(principal, jobId, definition.operationId, parsed.input, parsed.eventId, key);
+      return reply.code(result.statusCode).send(result.body);
+    }
   }
 
   // Read authorization can shrink after a successful request. Knowledge mutations
@@ -469,14 +470,28 @@ export function registerPlatformControlRoutes(app: FastifyInstance): void {
     if (!isAllowed(principal, definition.operationId)) return sendError(reply, 403, "OPERATION_NOT_ALLOWED", "Operation is not allowed for this Job");
     const receiptKey = (typed.query as { receipt_key?: unknown })?.receipt_key;
     if (receiptKey !== undefined) {
+      const sendPlanReceiptNotFound = (message: string) => {
+        const body = controlRuntimeRejection({
+          operation: definition.operationId,
+          code: "PLAN_RECEIPT_NOT_FOUND",
+          message,
+          statusCode: 404,
+          retryable: false,
+          category: "unknown_external_effect",
+          idempotencyKey: isUuid(receiptKey) ? receiptKey : undefined,
+          next_action: "未查到该 receipt_key 的持久回执不代表未产生外部效果，不要因 404 换新 Idempotency-Key 重放或假设预算已重置。仅查看画布或后续输入被拒都不能证明先前请求未执行。结果未知时停止自动重试，保留原 key 并对账。",
+        });
+        body.repair.remaining_budget = {};
+        return reply.header("cache-control", "no-store").code(404).send(body);
+      };
       if (definition.operationId === "submit_plan" && isUuid(receiptKey)) {
         const receipt=await planRevisionReceipt(principal.jobId,receiptKey);
-        if (!receipt) return sendError(reply,404,"PLAN_RECEIPT_NOT_FOUND","Committed route revision not found");
+        if (!receipt) return sendPlanReceiptNotFound("Committed route revision not found; 404 does not prove the operation had no side effects");
         return reply.header("cache-control","no-store").code(receipt.statusCode).send(receipt.body);
       }
       if (PLAN_RECEIPT_OPERATIONS.includes(definition.operationId as PlanReceiptOperation) && isUuid(receiptKey)) {
         const receipt=await readPlanReceipt(sql,principal.jobId,receiptKey);
-        if(!receipt || receipt.operation!==definition.operationId) return sendError(reply,404,"PLAN_RECEIPT_NOT_FOUND","Plan receipt not found");
+        if(!receipt || receipt.operation!==definition.operationId) return sendPlanReceiptNotFound("Plan receipt not found; 404 does not prove the operation had no side effects");
         if(receipt.snapshot_digest!==principal.snapshotSha256) return sendError(reply,409,"PLAN_RECEIPT_SCOPE_INVALID","Plan snapshot changed");
         return reply.header("cache-control","no-store").send(receipt.result.body);
       }

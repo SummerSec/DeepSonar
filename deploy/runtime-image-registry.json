@@ -1,31 +1,31 @@
 {
   "schema": "deepsonar.registry/v2",
   "schema_version": 2,
-  "platform_version": "0.8.7",
+  "platform_version": "0.8.9",
   "platform": {
-    "version": "0.8.7",
-    "commit_sha": "44f06c02f85908e660f636f3b9232e9c17896b25",
-    "schema_version": 92,
+    "version": "0.8.9",
+    "commit_sha": "8120ea8cab243c6709c5f58eb93ff7ac1b212f0f",
+    "schema_version": 93,
     "images": {
       "scheduler": {
-        "digest": "sha256:06152b2519eb44845128519246922458898f8214d06081a8ddcf918927ce7aca",
+        "digest": "sha256:bae5a7fc1218e63c74eb2f0a42f6fc221ba9b4f34f27fa81c40f106b3e006018",
         "platforms": [
           "linux/amd64",
           "linux/arm64"
         ],
         "child_digests": {
-          "linux/amd64": "sha256:2eb3d2d4cace5229f4600d69d0de3ddd2d75c573e39e5cf8c2ff4a427a9e2a5b",
-          "linux/arm64": "sha256:f87648be2a68dd13dbe65eaef35b56a8ebc4bc7ec5284262287a66151190b1b1"
+          "linux/amd64": "sha256:3dd80839e74f4351963eebfa89a7f9a35e3cf9199958ee444cdfaab85854cecb",
+          "linux/arm64": "sha256:34cc3a5d71b5d86b231151a1bec800a6341f309c3a260524cbc5f040f24068d7"
         },
         "registry_refs": {
-          "github": "ghcr.io/summersec/deepsonar-scheduler@sha256:06152b2519eb44845128519246922458898f8214d06081a8ddcf918927ce7aca",
-          "aliyun-acr": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-scheduler@sha256:06152b2519eb44845128519246922458898f8214d06081a8ddcf918927ce7aca"
+          "github": "ghcr.io/summersec/deepsonar-scheduler@sha256:bae5a7fc1218e63c74eb2f0a42f6fc221ba9b4f34f27fa81c40f106b3e006018",
+          "aliyun-acr": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-scheduler@sha256:bae5a7fc1218e63c74eb2f0a42f6fc221ba9b4f34f27fa81c40f106b3e006018"
         },
         "registry_evidence": {
           "github": {
             "available": true,
-            "ref": "ghcr.io/summersec/deepsonar-scheduler@sha256:06152b2519eb44845128519246922458898f8214d06081a8ddcf918927ce7aca",
-            "inspect_digest": "sha256:06152b2519eb44845128519246922458898f8214d06081a8ddcf918927ce7aca",
+            "ref": "ghcr.io/summersec/deepsonar-scheduler@sha256:bae5a7fc1218e63c74eb2f0a42f6fc221ba9b4f34f27fa81c40f106b3e006018",
+            "inspect_digest": "sha256:bae5a7fc1218e63c74eb2f0a42f6fc221ba9b4f34f27fa81c40f106b3e006018",
             "provenance": "build-push+inspect"
           },
           "dockerhub": {
@@ -35,31 +35,31 @@
           },
           "aliyun-acr": {
             "available": true,
-            "ref": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-scheduler@sha256:06152b2519eb44845128519246922458898f8214d06081a8ddcf918927ce7aca",
-            "inspect_digest": "sha256:06152b2519eb44845128519246922458898f8214d06081a8ddcf918927ce7aca",
+            "ref": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-scheduler@sha256:bae5a7fc1218e63c74eb2f0a42f6fc221ba9b4f34f27fa81c40f106b3e006018",
+            "inspect_digest": "sha256:bae5a7fc1218e63c74eb2f0a42f6fc221ba9b4f34f27fa81c40f106b3e006018",
             "provenance": "cross-registry-copy+inspect"
           }
         }
       },
       "web": {
-        "digest": "sha256:3d7c9a7091227bab23229343ef56f45a2539b95e826e2648fce50e94941e2723",
+        "digest": "sha256:25ccb8150f08f447a8a72b576286331adae0a8250995bf023f1605cb20f4cb48",
         "platforms": [
           "linux/amd64",
           "linux/arm64"
         ],
         "child_digests": {
-          "linux/amd64": "sha256:96b775e9465001102c7ab702a47446af722b9a7d847d3c848ec307b27af00c92",
-          "linux/arm64": "sha256:b5784eb68ee78277916fd0b91bcaa310b59e9535ccb937b5011cc93d08f36b4d"
+          "linux/amd64": "sha256:14421e7f45e72d7d847065049e5fa4042762ce0696c43d4b2362628a9bf7ce1a",
+          "linux/arm64": "sha256:cba8c92d44270c1439416a287ce5c710fb4821a9b20c4c747eead7b865b63f82"
         },
         "registry_refs": {
-          "github": "ghcr.io/summersec/deepsonar-web@sha256:3d7c9a7091227bab23229343ef56f45a2539b95e826e2648fce50e94941e2723",
-          "aliyun-acr": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-web@sha256:3d7c9a7091227bab23229343ef56f45a2539b95e826e2648fce50e94941e2723"
+          "github": "ghcr.io/summersec/deepsonar-web@sha256:25ccb8150f08f447a8a72b576286331adae0a8250995bf023f1605cb20f4cb48",
+          "aliyun-acr": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-web@sha256:25ccb8150f08f447a8a72b576286331adae0a8250995bf023f1605cb20f4cb48"
         },
         "registry_evidence": {
           "github": {
             "available": true,
-            "ref": "ghcr.io/summersec/deepsonar-web@sha256:3d7c9a7091227bab23229343ef56f45a2539b95e826e2648fce50e94941e2723",
-            "inspect_digest": "sha256:3d7c9a7091227bab23229343ef56f45a2539b95e826e2648fce50e94941e2723",
+            "ref": "ghcr.io/summersec/deepsonar-web@sha256:25ccb8150f08f447a8a72b576286331adae0a8250995bf023f1605cb20f4cb48",
+            "inspect_digest": "sha256:25ccb8150f08f447a8a72b576286331adae0a8250995bf023f1605cb20f4cb48",
             "provenance": "build-push+inspect"
           },
           "dockerhub": {
@@ -69,31 +69,31 @@
           },
           "aliyun-acr": {
             "available": true,
-            "ref": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-web@sha256:3d7c9a7091227bab23229343ef56f45a2539b95e826e2648fce50e94941e2723",
-            "inspect_digest": "sha256:3d7c9a7091227bab23229343ef56f45a2539b95e826e2648fce50e94941e2723",
+            "ref": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-web@sha256:25ccb8150f08f447a8a72b576286331adae0a8250995bf023f1605cb20f4cb48",
+            "inspect_digest": "sha256:25ccb8150f08f447a8a72b576286331adae0a8250995bf023f1605cb20f4cb48",
             "provenance": "cross-registry-copy+inspect"
           }
         }
       },
       "image-admission": {
-        "digest": "sha256:7be589a9aae28937e62d17fd81f7831212f702c9538b1e85b2aff74e1dec36d9",
+        "digest": "sha256:b3db715e7866da170b42e76b2a0b3a271511490622486d663a54a94cf539d52c",
         "platforms": [
           "linux/amd64",
           "linux/arm64"
         ],
         "child_digests": {
-          "linux/amd64": "sha256:eb3d93a9d3033dcfd4927ce7382efb34953628cfe0f4486e1d5307ae931f91e6",
-          "linux/arm64": "sha256:243e345bb468f939f5774c5eb31314820b8d0d4128dca6b3d7f14e18f68bd45a"
+          "linux/amd64": "sha256:53dfc4f30b308bfa9782113bec35cd14bb7911bf65331b13c21efbf3c9e56900",
+          "linux/arm64": "sha256:137cf3720fe1910f89218bd5b363ec463e9579d938fd693d11204a94e2c724eb"
         },
         "registry_refs": {
-          "github": "ghcr.io/summersec/deepsonar-image-admission@sha256:7be589a9aae28937e62d17fd81f7831212f702c9538b1e85b2aff74e1dec36d9",
-          "aliyun-acr": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-image-admission@sha256:7be589a9aae28937e62d17fd81f7831212f702c9538b1e85b2aff74e1dec36d9"
+          "github": "ghcr.io/summersec/deepsonar-image-admission@sha256:b3db715e7866da170b42e76b2a0b3a271511490622486d663a54a94cf539d52c",
+          "aliyun-acr": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-image-admission@sha256:b3db715e7866da170b42e76b2a0b3a271511490622486d663a54a94cf539d52c"
         },
         "registry_evidence": {
           "github": {
             "available": true,
-            "ref": "ghcr.io/summersec/deepsonar-image-admission@sha256:7be589a9aae28937e62d17fd81f7831212f702c9538b1e85b2aff74e1dec36d9",
-            "inspect_digest": "sha256:7be589a9aae28937e62d17fd81f7831212f702c9538b1e85b2aff74e1dec36d9",
+            "ref": "ghcr.io/summersec/deepsonar-image-admission@sha256:b3db715e7866da170b42e76b2a0b3a271511490622486d663a54a94cf539d52c",
+            "inspect_digest": "sha256:b3db715e7866da170b42e76b2a0b3a271511490622486d663a54a94cf539d52c",
             "provenance": "build-push+inspect"
           },
           "dockerhub": {
@@ -103,8 +103,8 @@
           },
           "aliyun-acr": {
             "available": true,
-            "ref": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-image-admission@sha256:7be589a9aae28937e62d17fd81f7831212f702c9538b1e85b2aff74e1dec36d9",
-            "inspect_digest": "sha256:7be589a9aae28937e62d17fd81f7831212f702c9538b1e85b2aff74e1dec36d9",
+            "ref": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-image-admission@sha256:b3db715e7866da170b42e76b2a0b3a271511490622486d663a54a94cf539d52c",
+            "inspect_digest": "sha256:b3db715e7866da170b42e76b2a0b3a271511490622486d663a54a94cf539d52c",
             "provenance": "cross-registry-copy+inspect"
           }
         }

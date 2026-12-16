@@ -291,10 +291,10 @@ export async function listSharedAssets(input: { scope: SharedAssetScope; project
   const query = input.query?.trim();
   const pattern = query ? `%${query.replace(/[\\%_]/g, "\\$&")}%` : null;
   const rows = input.scope === "platform"
-    ? await sql`SELECT a.*,v.id AS version_id,v.version,v.content_sha256,v.bytes,v.content_type,v.created_by_job_id,v.created_at AS updated_at FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version WHERE a.scope_type='platform' AND a.status<>'archived' AND (${pattern}::text IS NULL OR a.logical_key ILIKE ${pattern} ESCAPE '\' OR a.labels_json::text ILIKE ${pattern} ESCAPE '\') ORDER BY v.created_at DESC,a.id DESC LIMIT ${limit} OFFSET ${offset}`
+    ? await sql`SELECT a.*,v.id AS version_id,v.version,v.content_sha256,v.bytes,v.content_type,v.created_by_job_id,v.created_at AS updated_at FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version WHERE a.scope_type='platform' AND a.status='active' AND (${pattern}::text IS NULL OR a.logical_key ILIKE ${pattern} ESCAPE '\' OR a.labels_json::text ILIKE ${pattern} ESCAPE '\') ORDER BY v.created_at DESC,a.id DESC LIMIT ${limit} OFFSET ${offset}`
     : input.scope === "finding"
-      ? await sql`SELECT a.*,v.id AS version_id,v.version,v.content_sha256,v.bytes,v.content_type,v.created_by_job_id,v.created_at AS updated_at FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version WHERE a.scope_type='finding' AND a.project_id=${input.projectId!} AND a.finding_id=${input.findingId!} AND a.status<>'archived' AND (${pattern}::text IS NULL OR a.logical_key ILIKE ${pattern} ESCAPE '\' OR a.labels_json::text ILIKE ${pattern} ESCAPE '\') ORDER BY v.created_at DESC,a.id DESC LIMIT ${limit} OFFSET ${offset}`
-      : await sql`SELECT a.*,v.id AS version_id,v.version,v.content_sha256,v.bytes,v.content_type,v.created_by_job_id,v.created_at AS updated_at FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version WHERE a.scope_type='project' AND a.project_id=${input.projectId!} AND a.status<>'archived' AND (${pattern}::text IS NULL OR a.logical_key ILIKE ${pattern} ESCAPE '\' OR a.labels_json::text ILIKE ${pattern} ESCAPE '\') ORDER BY v.created_at DESC,a.id DESC LIMIT ${limit} OFFSET ${offset}`;
+      ? await sql`SELECT a.*,v.id AS version_id,v.version,v.content_sha256,v.bytes,v.content_type,v.created_by_job_id,v.created_at AS updated_at FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version WHERE a.scope_type='finding' AND a.project_id=${input.projectId!} AND a.finding_id=${input.findingId!} AND a.status='active' AND (${pattern}::text IS NULL OR a.logical_key ILIKE ${pattern} ESCAPE '\' OR a.labels_json::text ILIKE ${pattern} ESCAPE '\') ORDER BY v.created_at DESC,a.id DESC LIMIT ${limit} OFFSET ${offset}`
+      : await sql`SELECT a.*,v.id AS version_id,v.version,v.content_sha256,v.bytes,v.content_type,v.created_by_job_id,v.created_at AS updated_at FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version WHERE a.scope_type='project' AND a.project_id=${input.projectId!} AND a.status='active' AND (${pattern}::text IS NULL OR a.logical_key ILIKE ${pattern} ESCAPE '\' OR a.labels_json::text ILIKE ${pattern} ESCAPE '\') ORDER BY v.created_at DESC,a.id DESC LIMIT ${limit} OFFSET ${offset}`;
   return {
     items: rows.map((row) => ({
       ...row,
@@ -471,6 +471,7 @@ export async function deleteSharedAsset(
 
     const [existing] = await tx`SELECT id, status, logical_key, current_version FROM shared_assets WHERE id=${id} FOR UPDATE`;
     if (!existing) throw new Error("asset_not_found");
+    if (existing.status === "quarantined") throw new Error("asset_quarantined");
     const before = {
       status: String(existing.status),
       key: String(existing.logical_key),
@@ -483,6 +484,7 @@ export async function deleteSharedAsset(
         AND (
           EXISTS (SELECT 1 FROM job_shared_asset_versions jv WHERE jv.version_id=v.id)
           OR EXISTS (SELECT 1 FROM human_message_attachments ha WHERE ha.version_id=v.id)
+          OR EXISTS (SELECT 1 FROM report_asset_citations r WHERE r.version_id=v.id)
         )
       LIMIT 1`;
     if (ref) {
@@ -491,7 +493,7 @@ export async function deleteSharedAsset(
         deleted: true as const,
         mode: "archived" as const,
         id,
-        reason: "该数据已被历史任务或人工消息引用，已移出活跃数据列表并保留历史追溯记录。",
+        reason: "该数据已被历史任务、人工消息或报告引用，已移出活跃数据列表并保留历史追溯记录。",
       };
       if (options?.onBeforeCommit) await options.onBeforeCommit(tx as unknown as typeof sql, { before, deleted: outcome });
       return outcome;

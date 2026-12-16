@@ -73,6 +73,7 @@ test('#1609 P1-2: single isolated instance v0.8.2 real control-plane /health mai
   const restoredDb = `ds_restored_${randomBytes(8).toString('hex')}`;
 
   await copyFile(new URL('./docker-compose.prod.yml', import.meta.url), join(directory, 'docker-compose.prod.yml'));
+  await copyFile(new URL('./postgres-ready.sh', import.meta.url), join(directory, 'postgres-ready.sh'));
   await writeFile(join(directory, 'master.key'), `${masterKeyHex}\n`, { mode: 0o600 });
   await mkdir(join(directory, 'bootstrap-admin'), { recursive: true, mode: 0o700 });
   await writeFile(join(directory, 'bootstrap-admin', 'password'), 'RehearsalAdminPass!2026\n', { mode: 0o600 });
@@ -172,11 +173,12 @@ test('#1609 P1-2: single isolated instance v0.8.2 real control-plane /health mai
     try { dc(['down', '--volumes']); } finally { await rm(directory, { recursive: true, force: true }); }
   });
 
+  const probePostgres = () => dc(['exec', '-T', 'postgres', 'bash', '/usr/local/bin/deepsonar-postgres-ready.sh']);
   dc(['up', '-d', 'postgres']);
   let ready = false;
   for (let i = 0; i < 80 && !ready; i += 1) {
     try {
-      dc(['exec', '-T', 'postgres', 'pg_isready', '-h', '127.0.0.1', '-U', 'deepsonar', '-d', sourceDb]);
+      probePostgres();
       ready = true;
     } catch {
       await delay(500);
@@ -693,6 +695,7 @@ SELECT true;`,
     startBackup: () => host.startActiveBackup(rolledBackJournal, 'source'),
   });
   assert.equal(rollbackResumed.status, 'rollback_resumed');
+  probePostgres();
   const rollbackArchives = await waitForNewArchive(0);
   assert.equal(rollbackArchives.length, 1);
   dc(['rm', '-sf', 'backup']);
@@ -724,6 +727,7 @@ SELECT true;`,
   });
   assert.equal(completed.status, 'complete');
   assert.equal(completed.activation.active, true);
+  probePostgres();
 
   // 激活后严禁再走回滚分支（控制器与 resumeRollback 均须 fail closed）。
   await assert.rejects(

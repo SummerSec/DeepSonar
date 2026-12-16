@@ -1,4 +1,5 @@
 import { CaretDown, CaretRight } from "@phosphor-icons/react";
+import { MessageAttachments } from "./components/MessageAttachments";
 import type { CanvasHumanMessage } from "./api";
 import { humanMessageStatusLabel, toggleExpandedId } from "./human-messages";
 
@@ -35,16 +36,7 @@ export function HumanMessageList({
                 </div>
               </button>
               <p className={expanded ? undefined : "is-preview"}>{message.body}</p>
-              {expanded && message.attachments.length > 0 && (
-                <ul>
-                  {message.attachments.map((attachment) => (
-                    <li key={attachment.version_id}>
-                      {attachment.filename ?? attachment.logical_key ?? attachment.version_id}
-                      <small>{attachment.bytes.toLocaleString()} bytes · {attachment.content_type ?? attachment.content_sha256.slice(0, 12)}</small>
-                    </li>
-                  ))}
-                </ul>
-              )}
+              {expanded && <MessageAttachments message={message} />}
               {expanded && message.delivered_at && <small>投递：{new Date(message.delivered_at).toLocaleString()}</small>}
               {expanded && message.acknowledged_at && <small>ACK：{new Date(message.acknowledged_at).toLocaleString()}{message.ack_summary ? ` · ${message.ack_summary}` : ""}</small>}
               {expanded && message.error && <small className="is-error">{message.error}</small>}

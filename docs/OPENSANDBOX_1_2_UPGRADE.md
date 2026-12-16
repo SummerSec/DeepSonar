@@ -32,6 +32,26 @@
 
 **上一镜像引用、持久化边界与回退条件**：上表 1.3.0 摘要是**上一镜像引用**，不是带现有数据的已验证回退路径。生产（`docker-compose.opensandbox.prod.yml`）与远程 Worker（`docker-compose.worker.yml`）均挂载 `opensandbox-data:/var/lib/opensandbox` 持久化 OpenSandbox SQLite，而本单双架构对照试验中各版本均使用全新隔离卷；1.3.1 纳入上游 [PR #3304](https://github.com/opensandbox-group/OpenSandbox/pull/3304) 的原子快照表迁移变更，属于持久状态边界。仅当 Docker Compose 配置、健康检查、清理或上游兼容出现回归时执行回退，并必须严格区分两条路径：（1）完整回退须先停领并排空在途工作、对账未知创建，**恢复升级前经验证的 SQLite 一致性备份状态**，再将四处 Docker 默认 Server 引用切回上表 1.3.0 不可变摘要（外置 K8s Compose 本身保持在 1.3.0）；（2）**严禁将「用 1.3.0 镜像直接读取已由 1.3.1 迁移的持久卷」、只换镜像、清库或改写历史 Job 快照当作回退方案**（1.3.0 读取 1.3.1 已迁移非空卷未验证）。若后续推荐生产或远程 Worker 采纳 1.3.1，必须先用携带既有 SQLite 状态的可丢弃副本独立验收升级与备份恢复流程。本轮未验证含既有 SQLite 状态的升级与备份恢复、生产升级、真实模型、Windows/Podman 实机及 Kubernetes/Kata 集群运行。
 
+### 维护升级中的 OpenSandbox Server 自动同步与回滚
+
+受控维护升级控制器（[platform-upgrade-opensandbox.mjs](../deploy/platform-upgrade-opensandbox.mjs)、[platform-upgrade-maintenance-host.mjs](../deploy/platform-upgrade-maintenance-host.mjs) 与 [platform-upgrade-nodes.mjs](../deploy/platform-upgrade-nodes.mjs)）现已纳入 Docker 受管 OpenSandbox Server（本地 Compose `opensandbox` 服务及受管远程 Worker 的 `opensandbox` 服务），无需额外手动执行全量 Compose 重建或修改 `deepsonar.registry/v2` 目录 schema：
+
+- **权威目标来源与作用域**：`plan` 从已拉取并通过摘要校验的目标 `DEEPSONAR_SCHEDULER_IMAGE` 在无网只读容器内读取 `/app/packages/runtime-sandbox/dist/opensandbox-version.js` 导出的官方 `OPENSANDBOX_SERVER_IMAGE`（仅接受 `docker.io/opensandbox/server@sha256:<64 hex>`），并与当前实际运行容器的 `Config.Image` 比对（即使管理员升级前已 `git pull` 更新默认 Compose 模板，仍以运行容器镜像识别变更）。`AGENT_MODE=fake`、非 `opensandbox` provider、未包含 `opensandbox` 服务的 Compose 布局及外置 Kubernetes（`OPEN_SANDBOX_KUBERNETES=1` / `docker-compose.opensandbox.k8s.yml`）显式不纳入自动同步。
+- **配置边界与静默覆盖禁止**：进程环境中导出的 `OPENSANDBOX_SERVER_IMAGE` 在升级前直接拒绝；`.env` 重复或非规范赋值拒绝；`.env` 中自定义私有镜像、可变标签、运行容器与 `.env` 不一致、缺少唯一 `/var/lib/opensandbox` 持久化挂载或未参数化 `OPENSANDBOX_SERVER_IMAGE` 的 Compose 均在 `plan.blocking_errors` 中 fail closed，不静默覆盖运维自定 pin。
+- **预拉、停机备份、预检启动与回滚恢复**：仅当运行镜像与目标摘要不同（`changed=true`）时执行变更流程；摘要一致时跳过停机与备份，仅在 `verifyPreparing` / `verifyActive` / `resumeRollback` 复核容器摘要与 `management-health.py`：
+  1. `prepareIdentity` 在暂停领取前检查本地镜像缓存并预拉目标不可变摘要，拉取失败不打扰现网业务；
+  2. `fence` 在停止平台业务服务后，在容器内复用鉴权只读 `GET /v1/sandboxes` 分页核查确认无活动/未知状态沙箱（仅忽略 `Terminated` / `Failed`，未知状态 fail closed），随后停止 `opensandbox`；
+  3. `backup` 在确认 `opensandbox` 已停止后，以无网只读容器只读挂载 `/var/lib/opensandbox` 打包至 `.upgrade/opensandbox-data-<generation>.tar.gz`（私有权限），并在 `verifyBackup` 校验 SHA-256、非符号链接与 `tar -tzf` 路径安全（拒绝绝对路径与 `..`）；
+  4. `configurePreparing` / `startPreparing` 将目标摘要写入 `.env` 的 `OPENSANDBOX_SERVER_IMAGE`，不带 `--no-deps` 与 `--wait` 启动 `opensandbox`（同步以目标镜像执行 `opensandbox-resource-preflight` 并兼容 Podman），轮询核验 `Config.Image` 与 `management-health.py` 后再启动业务服务；
+  5. `rollbackPreparing` 停止目标 `opensandbox`、校验 `.upgrade/opensandbox-data-<generation>.tar.gz` 并在目标卷同文件系统临时暂存目录完成解包、磁盘写权限实测与 SQLite `PRAGMA integrity_check` 校验后才执行同文件系统逐条切回（目标可能已启动但缺已验证备份，或暂存解包/SQLite 校验失败时 fail closed，保持原卷原样与停机；切回中途失败时回移原条目，仅在全部原条目确认移回后才以 `rmdir` 移除 `.deepsonar-restore-prev-*`，若回移同样失败则保留该目录与原文件字节并持续阻断后续启动与恢复），随后将 `.env` 的 `OPENSANDBOX_SERVER_IMAGE` 显式写回 `sourceImage` 并以 `--no-start` 重建停机容器；`resume-rollback` 按 `sourceImage` 重启并核验就绪，源代激活后的前向修复不再覆盖现网卷数据；
+  6. 受管远程 Worker 在 `prepare` 阶段对 `opensandbox` 与 `opensandbox-resource-preflight` 写入目标摘要 overlay、变更前打包受保护备份 `.upgrade/<generation>/opensandbox-data.tar.gz` 并写入区分 `backup`/`unchanged`/`no_volume`/`fresh` 的绑定回执、先执行 `opensandbox-resource-preflight` 再启动并核验运行镜像；回滚时缺失备份目录或回执且缺少「容器未离开源镜像」的正面证据一律在 `compose up` 前阻断，恢复同样采用暂存目录 SQLite 校验与逐条切回（回移未完成时保留 `.deepsonar-restore-prev-*` 与原文件并保持停机）。
+
+| 注意力成本 | 自动处理 | 保留给人的判断 |
+| --- | --- | --- |
+| 升级后 OpenSandbox 版本对齐与回滚 | 维护与自动补丁升级同步拉取、验活停机、打包 `/var/lib/opensandbox`、切换 `OPENSANDBOX_SERVER_IMAGE`、执行资源预检与健康校验，失败按备份完整回退；不新增配置项、通知或人工确认步骤 | 自定义私有镜像 pin、外置 Kubernetes 集群升级与排空受阻时的运维处置 |
+
+**验证范围与边界**：离线单测与受控生命周期回归见 [platform-upgrade-opensandbox.test.mjs](../deploy/platform-upgrade-opensandbox.test.mjs) 与 [platform-upgrade-nodes.test.mjs](../deploy/platform-upgrade-nodes.test.mjs)（接入 `pnpm ci:unit:platform-upgrade-maintenance`），覆盖 `.env` 规范校验、作用域排除、`git pull` 后版本差识别、真实 `python3` 本机 HTTP 分页探针与脱敏、真实 `python3`/`sqlite3` 暂存恢复（中途截断/只读/损坏 SQLite/符号链接/未完成切回均保原卷不变）、回滚停机保护，以及远程 Worker 预检/备份恢复/缺回执与缺目录阻断/镜像校验。真实 Docker 隔离非空 SQLite 卷 `1.3.0 → 1.3.1 → 失败恢复保原卷 → 暂存回退 1.3.0` 回归见 [platform-upgrade-opensandbox.integration.test.mjs](../deploy/platform-upgrade-opensandbox.integration.test.mjs)（接入 `pnpm ci:integration:platform-upgrade`，在 `gate-db-core` 的 `DEEPSONAR_FENCE_PG_TEST=1` 隔离 Docker 中执行）。上述回归不代替 Windows、Podman 或生产实机升级与回滚验收，最终工程验收以对应 SHA 的 GitHub Actions 为准。
+
 **独立 SDK 的历史来源**：同级工作树 `DeepSonar-opensandbox-1.2` 使用分支 `agent/opensandbox-1.2-upgrade`，基于 2026-11-01 的干净 main 提交 `e219b53f1e4101b1b64fc97537c15f8eb582d87f`。
 
 该工作树仅从混合提交 `7f9241f2373bb25f73f230ab7580eab19803678d` 移植了 SDK、版本固定、配置、测试和 OpenSandbox 文档相关的改动。未引入更早的提交历史，也未引入 Plan、Finding 研究、授权或 Pi 打包方面的改动。此范围不适用于后续集成工作树。

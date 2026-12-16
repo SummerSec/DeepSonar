@@ -451,6 +451,7 @@ test("preflight ROW_KEYS covers every full-row schema column including dispatch 
   // Explicit regression for the 7 dispatch fairness columns that broke v0.7.4 -> v0.7.6 preflight.
   const snapshot = fixture();
   Object.assign(snapshot.global_settings[0], {
+    transfer_instance_id: "bf4e70ed-b107-4729-a65c-2432bd80e620",
     dispatch_service_sequence: 42,
     dispatch_scan_served: 1,
     dispatch_scan_project_id: projectId,

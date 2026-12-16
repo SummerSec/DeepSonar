@@ -1,7 +1,7 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2026-12-14
+> 同步日期：2026-12-16
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -117,6 +117,14 @@ Hub/Report follow-on admission 在 savepoint 内处理该拒绝：回滚本批�
 
 平台暂停领取的排空判定同时检查在途 Job 与所有 Attempt（含已终结 Attempt）的 `effect_pending` / `unknown` 外部效果；Attempt 结束不等于效果已结算，全部结算前保持 `pausing`（FR-JOB-004 / FR-JOB-006 / FR-JOB-010）。
 
+### 报告引用的接纳与结算（#1649）
+
+报告作业先解析资产快照，再将可申报来源写入精确的报告输入。冻结输入和挂载清单分别用于辨认交付版本与作业实际可用的文件。只把两者与作业快照一致的版本交给[引用校验](../../apps/scheduler/src/report-citations.ts)。
+
+1. [完成回执](../../apps/scheduler/src/domains/event-ingestion/completion-receipt.ts)在准备前校验 `mark_job_done.report_citations`。错版、重复、来源或摘要不符时拒绝本次提案，按 RepairFeedback 在同一会话用新键和新修订号纠正。传输重试仍使用原键与原载荷。
+2. 回执接纳后，运行时把原结构传到 [done 事件结算](../../apps/scheduler/src/domains/event-ingestion/side-effects.ts)。Scheduler 在结算事务中重新核对来源。平台冻结数据不一致时停止定稿，不让作业改猜版本。
+3. [定稿逻辑](../../apps/scheduler/src/report.ts)只为保留的区块生成引用区并登记同一批版本。目录更新、作业清单替换和后续查阅均不改变这批记录。清空任务时，报告所属的引用随报告一起删除。
+
 ## 调度、配额与领取
 
 配额如何继承、何时暂停领取，见[调度配额](#默认不限的调度配额1123)。
@@ -214,7 +222,7 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 
 ### OpenSandbox PTY 退出与传输中断（#1088）
 
-有效 execd 退出帧、WebSocket close/error、握手失败和宿主主动终止分开记录，没有退出帧不生成 CLI 退出码。首个终止原因与有界后续关闭观察经 RuntimeProcess 与 runner `onEvent` 进入现有 normalized Evidence，关闭码缺失明确记为未知。成功终态后的主动终止沿原协议收尾，意外传输失败不因完成文本而被吞掉，也不触发自动重连或新 CLI。该机制补齐 IR-001 工程诊断，不新增 Job 状态、控制 API、权限或效果结算通道。诊断投影、脱敏与 50ms 收集界限见[CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#opensandbox-pty-退出诊断1088)。
+有效 execd 退出帧、WebSocket close/error、握手失败和宿主主动终止分开记录，没有退出帧不生成 CLI 退出码。首个终止原因与有界后续关闭观察经 RuntimeProcess 与 runner `onEvent` 进入现有 normalized Evidence，关闭码缺失明确记为未知。成功终态后的主动终止沿原协议收尾，建连后（`phase="stream"`）的意外传输失败不因完成文本而被吞掉，也不触发自动重连或新 CLI；仅在 WebSocket 从未建连（`phase="connect"`、`connection_lifetime_ms === null`、未发过任何 stdin）且旧 PTY 已收到 `DELETE` 2xx 确认清理时，`openOpenSandboxPtyWithConnectRetry` 执行最多 3 次有界建连重试（退避 250ms / 750ms），未确认清理或 `create_error` 一律 fail closed。该机制补齐 IR-001 工程诊断与瞬态握手弹性，不新增 Job 状态、控制 API、权限或效果结算通道。诊断投影、脱敏与 50ms 收集界限见[CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#opensandbox-pty-退出诊断1088)。
 
 - **宿主归属（#1339）**：PTY 传输失败（`OPENSANDBOX_PTY_TRANSPORT_ERROR` / `OPENSANDBOX_PTY_TRANSPORT_CLOSED`）收口时，若失败记录尚未带宿主归属，按**当时仍存在的** `worker_sandbox_leases` 补写一次 `worker_id` 至该 Attempt 的 `outcome_json`；无租约或租约已释放时诚实写 `null`，不从代理地址、API URL 或错误文本反推，也不回溯历史记录。该字段仅用于事后排查故障集中度，不直接改变派发、重试或隔离决定。
 - **宿主隔离首版（#1339）**：
@@ -227,7 +235,7 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 
 ### PTY 清理事实与精确对账（#1143）
 
-宿主专用回调把退出/连接观察与 PTY DELETE 结果绑定至原 Job/Attempt/Sandbox/Process/`agent_run` 审计引用。先提交旧凭据撤销与 pending 清理记录，再以相同锁序重核并有界销毁；仅持久指定 worker 的消失确认可结清精确原终态 marker。失败、超时和提交失败均保留归属，独立 unknown 与历史无证据 run 不泛清；实际 caller 与 OOM 未核实分开，Job 详情按需展示证据与恢复限制。详见[CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)。
+宿主专用回调把退出/连接观察与 PTY DELETE 结果绑定至原 Job/Attempt/Sandbox/Process/`agent_run` 审计引用。先提交旧凭据撤销与带唯一 `prepare_id` 的 pending 清理围栏，在事务外有界销毁沙箱（不跨销毁 I/O 持有 Canvas/Job/Lease 行锁，避免与 worker-plane 查询共享连接池时发生重入自锁），再以相同锁序重核同一份 pending 清理围栏与最新观测审计未变更后结清精确原终态 marker；围栏缺失、被替换或出现更新观测时拒绝用旧返回值收口并保留未确认状态。Dispatcher 失败路径在标记终态前先对已观测沙箱执行围栏与事务外销毁，并在 `failExecution` 同事务内、Plan 推进前完成 `agent_run` 结算，避免将已确认清理的失败误判为 `unknown_external_effect`。仅持久指定 worker 的消失确认可结清精确原终态 marker。失败、超时和提交失败均保留归属，独立 unknown 与历史无证据 run 不泛清；实际 caller 与 OOM 未核实分开，Job 详情按需展示证据与恢复限制。详见[CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)。
 
 断点内存 materializer 复用封存端完整 manifest schema、路径与容量限制，逐文件及会话原始字节重验摘要，拒绝文件/目录前缀冲突并独立持有字节；不读取新 owner、不写入沙箱、不消费授权、不启动 CLI，无自动派发。
 
@@ -376,6 +384,7 @@ Gateway `503` 仅在内核明确证明请求尚未启动时可降级；`unknown`
 
 ### 数据库锁序、共享卷与完成恢复（#871/#873/#874）
 
+- **画布广播（#1664）**：订阅绑定具体 Attempt。每个目标按 Canvas、按 ID 排序的来源和目标 Job、目标 Attempt 的顺序锁定，核对画布归属、活动状态、取消标记及订阅后，在同一事务写入 `planned` 和投递效果。仅发送前已回滚的数据库冲突可有界重试，每次重查原订阅。耗尽后记录来源节点、来源和目标 Job、Attempt 及阶段，继续处理其他目标。提交后才发送，发送或结算结果未知时不重发。若连 `unknown` 也无法写入，记录 `unknown_settlement`。此时残留的 `planned` 与 `effect_pending` 无法证明是否已发送，禁止自动重放或判成功。见 [投递实现](../../apps/scheduler/src/canvas-updates.ts) 和 [并发回归](../../apps/scheduler/src/canvas-updates.integration.test.ts)。
 - **图锁序与 claim 分页**：涉及图投影的事务按 `Canvas → Job → Attempt → effects` 获取锁；节点/边触发器同样锁 Canvas，禁止在持 Job 锁后再更新节点。claim 按有界 keyset 候选页独立成事务，每页重新获取 claim advisory lock 并读取平台暂停、活动数与配额；先排序锁 Canvas，再锁 Project/Job/Attempt 核验 scope 与调度条件，仅成功领取计入配额（忙锁候选不占槽）。需续扫时先提交释放本页锁，下一页按同一锁序重来。context 的 Job-only 写入在同一 `Job → Attempt` 事务更新两份投影。仅已回滚纯数据库事务可按 [DB conflict helper](../../apps/scheduler/src/db-conflict-retry.ts) 有界重试；Gateway 在 admission 提交后只向上游发一次请求，不重放请求或未知效果。
 - **工具进度投影与事务冲突重试（#945）**：工具活动进度投影复用 [Canvas-first writer](../../apps/scheduler/src/domains/canvas/job-tool-progress.ts)，同事务先锁 Canvas 再按 Canvas/Job/`node_type` 更新 `last_progress`（保留其余 body，Canvas 缺失不回退 Job-only）；该可选 UI 投影失败不替换 Agent 结果，仅对已回滚纯 DB 写入做有界冲突重试。`ci:integration:canvas-lifecycle` 含真实 PostgreSQL 负对照，`ci:unit:executor-real` 覆无服务边界。同一冲突重试器已接入 Job 创建、任务画布创建与 deferred 语义预检三个纯数据库入口：`40P01` / `40001` / `55P03`（含 cause）原样抛回事务边界（`25P02` 本身不证明安全重试），耗尽保留稳定错误码与 operation 指标。
 - **Report 混合 I/O 拆分与纯 SQL 收口（#945）**：Task/Finding Report 在同一 SQL 事务冻结精确 JSON 字符串、SHA-256、scope/version/URI，随 Job 与 Report 行提交，不在事务内建目录或写文件。Dispatcher 在领取提交后、runtime I/O 前调用[输入投影](../../apps/scheduler/src/report-input.ts)校验摘要与 Job 身份后发布文件（同摘要复用，异摘要失败并保留旧文件）；Executor 与报告模板读同一 SQL 冻结字节并重核 Report 身份，历史缺字节 Job 拒绝执行。Verify 终态恢复与 orphan 收口由此成为纯 SQL 边界并复用 `withOperationConflictRetry`（按 `Canvas → 当前 Job → 全部 Attempts` 加锁重核 scope/终态）；token 撤销、资源清理、输入投影与模型运行保持在重试之外，成功报告输出文件生成仍为混合 I/O 不整体重试。

@@ -1,11 +1,17 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const deployDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(deployDir, "..");
 const envFile = path.join(deployDir, ".env");
+
+const probe = statSync(path.join(deployDir, "postgres-ready.sh"), { throwIfNoEntry: false });
+if (!probe?.isFile() || !probe.size) {
+  console.error("[db:up:deploy] restore deploy/postgres-ready.sh from the matching release before deployment");
+  process.exit(1);
+}
 
 if (!existsSync(envFile)) {
   console.error("[db:up:deploy] missing deploy/.env; start the deploy stack first (deploy.ps1 / deploy.sh up)");

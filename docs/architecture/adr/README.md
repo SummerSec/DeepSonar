@@ -82,6 +82,7 @@ ADR 记录**已定案**的架构决策及其理由，让「为什么这样建」
 | [0029](0029-coverage-frontier-and-convergence-mode.md) | Canvas 覆盖前沿采用定列骨架并与 Plan v2 收敛模式联动 | 已采纳；真实模型召回率收益保持 unknown | #1578 / #1579 / FR-CANVAS-005 |
 | [0030](0030-plan-v2-autonomous-dag-and-attestation-gate.md) | 解耦 Plan v2 DAG 编排与人工签收门，允许 Hub 按默认预算自主启用 | 已采纳；扩展细化 0012，分离 `origin`（`user`/`scheduler_default`）与 `require_operator_attestation` | #1589 / FR-CAP-006 / FR-CANVAS-002 / NFR-UX-001 |
 | [0031](0031-project-surface-ledger.md) | 项目级目标对象台账采用对象观测分离、版本固定证据与读时基线比对 | 提议（2026-12-15 修订）；已采纳 #1631/#1635 评审并同步 #1632 前端基线，待首版静态双样本实现验收后转已采纳 | #1631 / FR-CANVAS-005 / FR-CTRL-001 / FR-ASSET-001 / NFR-UX-001 |
+| [0032](0032-shared-asset-version-references.md) | 消息与报告各自固定共享资产版本，跨实例保留来源 | 已采纳，工程验收以最终提交为准 | #1649 / FR-ASSET-001 / FR-RPT-001 / FR-RPT-002 / FR-XFER-001 |
 
 ---
 

@@ -1,7 +1,7 @@
 // Only the opt-in maintenance rehearsal imports this fixture; no production CLI seam.
 import assert from 'node:assert/strict';
 import {randomBytes, randomUUID} from 'node:crypto';
-import {mkdir, readFile, writeFile} from 'node:fs/promises';
+import {copyFile, mkdir, readFile, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:net';
 import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
@@ -69,6 +69,7 @@ export async function createFixture(config, output, name) {
     DEEPSONAR_MASTER_KEY: randomBytes(32).toString('hex'), TEST_WEB_PORT: String(port)};
   await writeFile(join(directory, '.env'), Object.entries(env).map(([key,value]) => `${key}=${value}`).join('\n') + '\n', {mode: 0o600});
   await writeFile(join(directory, 'compose.yml'), composeFixture, {mode: 0o600});
+  await copyFile(new URL('./postgres-ready.sh', import.meta.url), join(directory, 'postgres-ready.sh'));
   return {project, directory, api: `http://127.0.0.1:${port}/api/`, token};
 }
 export function dc(fixture, args, input) {
@@ -101,9 +102,15 @@ const composeFixture = `services:
       POSTGRES_USER: deepsonar
       POSTGRES_DB: deepsonar
       POSTGRES_PASSWORD: \${POSTGRES_PASSWORD}
-    volumes: ["postgres_data:/var/lib/postgresql/data"]
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - type: bind
+        source: ./postgres-ready.sh
+        target: /usr/local/bin/deepsonar-postgres-ready.sh
+        read_only: true
+        bind: {create_host_path: false}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U deepsonar -d deepsonar"]
+      test: ["CMD", "bash", "/usr/local/bin/deepsonar-postgres-ready.sh"]
       interval: 2s
       timeout: 3s
       retries: 30

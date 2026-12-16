@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-14
+> 同步日期：2026-12-16
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -276,6 +276,13 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 - **权限与严格校验**：`GET /program-materials` 与单材料读需 `projects:read`，登记/撤销需 `projects:write`（平台材料另要求未绑定项目管理员，项目材料受 actor 项目边界约束）；资格/历史读需 `findings:read`，评审写需 `findings:write` 并校验操作员与 maker 隔离，Job capability 不可写。输入由 [shared strict schema](../../packages/shared-types/src/program-eligibility.ts) 约束，主体/权限由宿主推导，幂等重放仍检项目范围，字段以[域 OpenAPI](../../apps/scheduler/src/domains/program-eligibility/openapi.ts)为准。
 - **读侧重核与语义边界**：当前资格在 repeatable-read 快照中重核 Finding/Artifact/Verify Attempt、材料版本与可重读证据；来源/证据变化、材料替代/撤销、多条有效评审冲突、历史损坏/截断或预算不足均保持 `blocked`，不由最后写入覆盖。该评审为操作员见证，不认证外部官方规则或物理独立性，不改技术 Verify、任务判据或执行授权，见[程序资格专题](../PROGRAM_ELIGIBILITY.md)与 [ADR-0010](adr/0010-program-eligibility-authority.md)。
 
+### 报告的共享资产引用（#1649）
+
+报告作业的 `mark_job_done` 可带 `report_citations`。其中 `report_version` 必须等于本版，`assets` 为非空列表，每项只含 `version_id`、`content_sha256` 和 `section`。版本和摘要必须来自本作业的 `shared_asset_sources`。技术资料区使用 `technical_context`，仅作业正文使用 `summary`。同版文件只能列一次。没有引用时省略整个字段。可修正错误经原通道反馈，不从正文、链接或挂载清单推断引用。
+
+- `GET /findings/:id/reports` 按版本倒序列出单项报告。`GET /reports/:id/citations` 按报告种类要求 `tasks:read` 或 `findings:read`，只返回已定稿报告的 `recorded` 和 `items`。`recorded=false` 表示旧报告没有记录。`reference_only=true` 时没有本地原件。
+- `GET /reports/:id/citations/:versionId/preview` 和同路径的 `/content` 还要求 `assets:read`。平台来源另查本项目开关。只允许该报告实际列出的版本，读时约束与原消息相同。见[端点契约](../../apps/scheduler/src/openapi.ts)。
+
 ### 任务总报告的读者口径（#1250、#1251，2026-11-24）
 
 任务总报告同时承载结果、可信度与下一步，正文顺序固定为：**平台结果摘要 → 审计摘要 → 原始投影 → 不可信正文**（页面渲染与「下载 Markdown」共用同一份正文）。
@@ -325,7 +332,9 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 
 ### 共享资产预览、编辑、删除与发现增强
 
-- **Management API**：项目/平台/Finding 列表接口支持可选 `query`（按 `logical_key` 与 `labels_json` 过滤）并返回 `metadata_etag`；新增 `GET /shared-assets/:id/preview`（`assets:read`，UTF-8 128 KiB 有界文本/Markdown/JSON 预览并附带 `metadata_etag`，二进制或非法 UTF-8 明确返回 `previewable=false`，`x-content-type-options: nosniff`）、`PATCH /shared-assets/:id`（`assets:write`，平台资产须 `assets:manage`；要求 `expected_version` 与独立 `expected_metadata_etag` 双重条件更新，仅改 `summary`/`labels` 不推进内容版本号但拒绝过期并发写入返回 `409`，改内容追加不可变新版本并复核配额）与 `DELETE /shared-assets/:id`（未引用硬删元数据行、已被 Job 或消息附件引用时归档保留历史外键与审计）。`PATCH` 与 `DELETE` 按作用域校验项目边界并与 `audit_logs` 同事务原子提交，审计写入失败时整笔回滚。
+- **目录**。项目、平台和 Finding 的普通目录只列出 `active` 资产，支持按逻辑键和标签搜索，返回 `metadata_etag`。通用 `GET /shared-assets/:id/preview` 和 `/content` 只读活跃资产的当前版本，要求 `assets:read`。
+- **历史附件（#1649）**。`GET /canvases/:id/messages/:messageId/attachments/:versionId/preview` 和同路径的 `/content` 同时要求 `tasks:read` 与 `assets:read`。校验原消息、项目文件版本及完整原件后，允许从已有引用复查归档版。预览返回消息保存的文件名、版本、SHA-256 和有界文本或二进制提示。下载响应头 `X-Shared-Asset-Version-Id` 标明本次版本。提交响应前复核状态。读取名额已满时返回 `503 asset_read_busy` 和 `Retry-After`。详见[响应与失败语义](../SHARED_ASSET_BLOB_STORE.md#按原消息查阅附件1649)。
+- **修改**。`PATCH /shared-assets/:id` 同时核对 `expected_version` 和 `expected_metadata_etag`。仅改说明或标签不推进内容版本，修改内容时追加不可变版本并复核配额。过期写入返回 `409`。删除无引用的资产可移除元数据，有 Job 或消息引用则归档。隔离资产拒绝归档和删除。修改要求 `assets:write`，平台资产还须管理员身份。编辑、归档、删除与各自审计同事务提交。
 - **Job Control API**：`publish_shared_asset` 支持可选 `summary`（1–200 字符，落入 `labels.summary`）；`list_shared_assets` 在冻结快照内支持 `query`、`labels` 与 `sort`（`key` / `newest`），目录投影 `summary` 与 `updated_at`，不扩大只读授权边界。详见[共享资产专题](../SHARED_ASSET_BLOB_STORE.md)。
 
 ### Skill 条件建议接口（#778）
@@ -339,6 +348,8 @@ Control API 由 Scheduler 动态注册 operation、schema 与当前 Job 的 allo
 - **认证与逐层校验**：Agent 持短期 capability Bearer token 访问 `/control/v1/jobs/{jobId}/capabilities`、`/openapi.json` 与 `/control/v1/jobs/{jobId}/operations/{operationId}`。宿主依次校验 token hash、Job/project/canvas、Job active 状态、过期/撤销、snapshot hash、operation allowlist、共享 Zod schema、可见引用与业务状态；Job 终态后 token 失效，只读 graph/capability/Skill 查询同样受预算与脱敏约束。
 - **幂等键与两类操作**：全部 operation POST（含只读查询与 Skill 拉取）均要求 UUID `Idempotency-Key`。同 Scheduler 进程内接口缓存存活时，同 key、同 operation、同输入返回已有结果，改变 operation 或输入返回冲突；只读 key 仅作进程内请求缓存/冲突检查，不生成 durable receipt 且不跨重启保证幂等；改变语义或外部效果的操作依赖领域事件 dedup、唯一键或 effect settlement。
 - **读写分离**：能力发现、graph 查询与 Skill 拉取返回受治理只读结果；`emit_progress`、`emit_fact`、`emit_finding`、`submit_hub_decision`、`mark_job_done`、`request_human`、人工 ACK 与 Plan/PlanResult 为语义提交。其中 `emit_fact.verification.vulnology` 与 `emit_finding.vulnology` 接受严格有界 [VulnologyEvidenceRequest](../../packages/shared-types/src/vulnology.ts)（未知字段、非法路径、空前提或超出键数/深度/16 KiB 体积上限返回 `model_correctable` `RepairFeedback`）；Verify Prompt 仅投影受限只读元数据而不暴露原始 `evidence` 值；仅独立成功、修订版匹配的支持 Fact 在完成源码 SHA-256 核验并匹配该选定 Fact 精确绑定的平台 CAS 权威冻结清单（按 `fact_id`、`source_job_id`、当前 `finding_id` 与 `subject_revision` 解析 `job_shared_asset_versions`，不跨其它复核 Job 合并，不采信提交方自报摘要字段）后才计入 `formal_verified=true`（无源码锚定或无权威清单记为 `deduction_only`，摘要与权威清单不符记为 `rejected`，创建方 `emit_finding.vulnology` 仅作只读候选，历史缺字段投影保持未知不推断）。v2 Plan/Result 在事件事务内复用 Hub Intent admission/materializer 派发依赖任务，complete/报告仍经全判据 authority 校验；v1 历史只读不作新执行输入。operation 不直接暴露数据库、容器、长期凭据、快照或终态修改。
+
+- **Hub 决策文件与未知结果（#1659）**：`submit_hub_decision` 文件模式外层只允许 `payload_file`，`expected_revision` 放在 JSON 文件内。外层混传在读文件前返回可修正的 422。该拒绝仅针对本次输入。先前的 `HANDLER_FAILED` 仍按效果未知处理，回执查询 404、画布现状和后续 422 均不授权重放或重置额度。持久回执优先。无持久回执且同进程缓存仍在时，原 key 和原输入共享进行中的文件读取及决策执行，已有未知结果时返回原错误，不再次执行决策。
 
 ### 可行动人工请求（2026-11-09）
 
@@ -456,6 +467,10 @@ WS 使用一次性 ticket、项目/Job scope 与本地 Evidence catch-up。`stre
 ### 导入/导出与修复基线
 
 transfer 域校验格式、hash、版本/计数、项目 scope、路径与 provenance。导入可保留历史 Job 终态、旧 Attempt/effect 与 provenance，但不能恢复历史 token、沙箱或 secret，也不直接授权新 active execution；重跑须按当前 admission 与 snapshot 重新治理，导入与导出均写审计。
+
+项目 `POST /projects/:id/exports/preview` 和 `POST /projects/:id/exports` 使用同一请求。`include_blobs` 默认为假。`tasks` v3 迁移消息、成功任务报告和固定引用，选中 `findings` 还迁移成功的单项报告。预览的 `asset_history` 分列记录、未记录引用的报告、引用数、原件数和字节数，选项中没有任务时为空。列表和详情用实际导出结果及 `download_allowed` 描述当前可下载范围。
+
+携带原件仅适用于任务记录，下载前重新核对权限和包摘要。导入预检与应用都校验包内声明。任务记录只能导入新项目。`asset_history.mode` 为 `references_only` 或 `with_originals`，承诺原件却缺件时报错。授权与复查规则见[迁移专题](../SHARED_ASSET_BLOB_STORE.md#跨实例带走引用或原件)。
 
 [#776 A 基线](../REPAIR_FEEDBACK_BASELINE.md)冻结当前字段完整性与 operation/error/effect 恢复矩阵（进程内幂等缓存与广告预算不构成持久修正链）；[#776 B](../REPAIR_FEEDBACK_DONE_REPAIR.md) 为 `mark_job_done` 增加必填 proposal revision header、原 key 只读回执查询与持久拒绝计数（`accepted` / `persisted_deferred` 不是终态或效果结算）。
 

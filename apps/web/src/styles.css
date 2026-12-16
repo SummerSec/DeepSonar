@@ -1411,8 +1411,6 @@ html[data-color-scheme="light"] .kind-badge-system { background: rgba(217, 119, 
 .human-message-detail-meta strong { color: var(--live); font: 500 10px var(--font-mono); }
 .human-message-detail-meta span { margin-left: auto; color: var(--muted); font: 400 9px var(--font-mono); }
 .human-message-detail-section p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); font-size: 11px; line-height: 1.6; }
-.human-message-detail-section ul { margin: 0; padding: 0; list-style: none; }
-.human-message-detail-section ul li { display: flex; color: var(--text); font: 400 9px var(--font-mono); flex-direction: column; }
 .human-message-detail-section small { color: var(--muted); font: 400 9px var(--font-mono); overflow-wrap: anywhere; }
 .human-message-detail-section small.is-error { color: var(--red-bright); }
 

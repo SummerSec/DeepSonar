@@ -1,4 +1,5 @@
-import { ArrowLeft, ArrowSquareOut, CaretDown, CaretRight, File } from "@phosphor-icons/react";
+import { ArrowLeft, ArrowSquareOut, CaretDown, CaretRight } from "@phosphor-icons/react";
+import { MessageAttachments } from "../components/MessageAttachments";
 import { Bot, Radio, ShieldAlert, User, UserAlert } from "kubai-icons-react";
 import { useEffect, useMemo, useState } from "react";
 import { api, type CanvasHumanMessage } from "../api";
@@ -176,16 +177,7 @@ export function GroupTimelineCard({
         </header>
         <div className="ds-chat-card-body">
           <MarkdownView markdown={msg.body} controls={false} scrollable={false} />
-          {msg.attachments.length > 0 && (
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {msg.attachments.map((att) => (
-                <span key={att.version_id} className="ds-pi-file-chip">
-                  <File size={11} />
-                  <span>{att.filename ?? att.logical_key ?? att.version_id}</span>
-                </span>
-              ))}
-            </div>
-          )}
+          <MessageAttachments message={msg} />
           {msg.ack_summary && (
             <div className="mt-1.5 font-mono text-[10px] text-emerald-400/90">
               Agent 确认摘要：{msg.ack_summary}

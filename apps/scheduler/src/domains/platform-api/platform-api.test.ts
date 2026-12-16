@@ -300,9 +300,14 @@ test("only completion requires revision; completion and Plan operations offer re
   assert.equal(progress.get.parameters.some((p: any) => p.name === "receipt_key"), false);
   for(const operation of ["submit_hub_decision", "request_human"]) {
     const path=paths[`/control/v1/jobs/{jobId}/operations/${operation}`];
-    assert.equal(path.get.parameters.find((p:any)=>p.name==="receipt_key").required,false);
+    const receiptParam = path.get.parameters.find((p:any)=>p.name==="receipt_key");
+    assert.equal(receiptParam.required,false);
+    assert.match(receiptParam.description, /404.*never authorizes replaying with a new Idempotency-Key/i);
     assert.equal(path.post.parameters.some((p:any)=>p.name==="X-DeepSonar-Proposal-Revision"),false);
   }
+  const hubPost = paths["/control/v1/jobs/{jobId}/operations/submit_hub_decision"].post;
+  assert.match(hubPost.description, /payload_file must be the only top-level field/i);
+  assert.match(hubPost.description, /expected_revision/i);
 });
 
 
@@ -333,12 +338,14 @@ test("mark_job_done projection prunes verdict and missing_evidence for non-verif
     });
     const op = projection.operations[0]!;
     const props = op.input_schema.properties as Record<string, unknown>;
-    assert.deepEqual(Object.keys(props), ["summary"], `jobType=${String(jobType)} must only expose summary`);
+    const expected = jobType === "report" ? ["summary", "report_citations"] : ["summary"];
+    const usage = jobType === "report" ? /shared_asset_sources/ : /only summary is accepted/i;
+    assert.deepEqual(Object.keys(props), expected);
     assert.equal("verdict" in props, false);
     assert.equal("missing_evidence" in props, false);
     assert.deepEqual(op.input_schema.required, ["summary"]);
     assert.equal(op.input_schema.additionalProperties, false);
-    assert.match(op.description, /only summary is accepted/i);
+    assert.match(op.description, usage);
     assert.doesNotMatch(op.description, /optional verification verdict/i);
 
     const openapi = buildPlatformOpenApiDocument({
@@ -349,15 +356,15 @@ test("mark_job_done projection prunes verdict and missing_evidence for non-verif
     const postOp = (openapi.paths as Record<string, any>)["/control/v1/jobs/{jobId}/operations/mark_job_done"].post;
     const postSchema = postOp.requestBody.content["application/json"].schema;
     const compSchema = (openapi.components as any).schemas.mark_job_done;
-    assert.deepEqual(Object.keys(postSchema.properties), ["summary"]);
-    assert.deepEqual(Object.keys(compSchema.properties), ["summary"]);
+    assert.deepEqual(Object.keys(postSchema.properties), expected);
+    assert.deepEqual(Object.keys(compSchema.properties), expected);
     assert.deepEqual(postSchema.required, ["summary"]);
     assert.equal(postSchema.additionalProperties, false);
-    assert.match(postOp.description, /only summary is accepted/i);
+    assert.match(postOp.description, usage);
 
     const single = getPlatformOperation("mark_job_done", { jobType });
     assert.ok(single);
-    assert.deepEqual(Object.keys(single.inputSchema.properties as Record<string, unknown>), ["summary"]);
+    assert.deepEqual(Object.keys(single.inputSchema.properties as Record<string, unknown>), expected);
     assert.equal(single.inputSchema.additionalProperties, false);
   }
 });
@@ -414,5 +421,5 @@ test("mark_job_done projection keeps required verdict and rework-only missing_ev
   }
 
   const sharedProps = (ControlToolInputSchemasJson.mark_job_done as Record<string, any>).properties;
-  assert.deepEqual(Object.keys(sharedProps).sort(), ["missing_evidence", "summary", "verdict"]);
+  assert.deepEqual(Object.keys(sharedProps).sort(), ["missing_evidence", "report_citations", "summary", "verdict"]);
 });

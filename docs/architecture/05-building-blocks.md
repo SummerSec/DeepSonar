@@ -1,7 +1,7 @@
 # 05 构建块与所有权
 
 > 状态：**as-built**（#741）。列出四个应用、三个共享包和 Scheduler 域的责任边界及依赖方向；领域状态机由专题文档维护。
-> 同步日期：2026-11-01
+> 同步日期：2026-12-15
 
 构建块按照“入口组装、领域负责规则、基础设施负责外部效果”分层。所有权以目录、注册入口和运行时依赖为事实；完整 bounded-context 说明见 [ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -69,17 +69,17 @@ flowchart LR
 | `project-task` | 项目任务入口、Canvas 根和 ingress 幂等 | → canvas、hub、job-lifecycle |
 | `provider-adapter` | Provider/model 目录、兼容性和网关选择 | → credential、gateway、runtime snapshot |
 | `program-eligibility` | 可信程序材料的操作员准入、append-only 评审、当前 Finding/Verify/Evidence 只读投影和历史失效 | → finding、finding-verification、audit；不认证外部官方来源，不授予执行权限 |
-| `report-convergence` | Task/Finding 报告输入门、版本、SARIF 和失败状态 | → context、canvas、research |
+| `report-convergence` | 任务与单项报告冻结输入、版本、定稿引用、SARIF 和失败状态 | → context、canvas、research、shared-assets |
 | `role-config` | 角色/项目候选配置和管理投影 | → runtime snapshot、auth |
 | `role-runtime-snapshot` | 创建期 CLI、Provider、技能、镜像、网络、凭据和 knobs 快照 | → dispatcher、job-attempt；不拥有 Job 状态 |
 | `runtime-image` | 运行时镜像目录、摘要、渠道、扫描和信任关联 | → image-admission、runtime snapshot、sandbox |
 | `settings` | 平台配置和 guardrail 默认值 | → config、platform-claims、audit |
-| `shared-assets` | 内容寻址 Blob、版本、作用域、配额和 Job 绑定 | → canvas、dispatcher、evidence |
+| `shared-assets` | 内容寻址、版本、作用域、配额、作业绑定与原引用校验 | → canvas、dispatcher、evidence |
 | `skill-source` | Skill 来源、trusted/enabled 状态、选择和内容 hash | → platform-api、extension-materialization |
 | `stream` | WS ticket、Evidence catch-up、过程流可见性和背压 | → evidence、auth、job-lifecycle |
 | `system` | 健康、schema/启动检查和系统级装配 | → 所有应用基础设施 |
 | `target-authorization` | Scheduler-owned 只读目标授权协议、平台配置 identity、freshness/binding/revision 和 Job grant 账本 | → project-task、role-runtime-snapshot、audit；不执行目标写入，客户端声明不能替代 authority |
-| `transfer` | 导入/导出包的格式、校验、作用域和审计 | → auth、project、shared-assets、audit |
+| `transfer` | 项目包、消息与报告的来源映射、可选原件校验、作用域和审计 | → auth、project、shared-assets、audit |
 | `worker-nodes` | 远程 Worker 注册、心跳和节点能力 | → dispatcher、runtime-sandbox、audit |
 
 领域之间不共享私有表写入规则；跨域写入由拥有者提供事务入口。锁顺序、Canvas-first 规则和禁止的反向依赖以 [Scheduler bounded contexts](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md) 的锁序章节为单一权威。

@@ -60,6 +60,13 @@ export function registerReportRoutes(app: FastifyInstance): void {
     return report;
   });
 
+  app.get("/findings/:id/reports", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!isUuid(id)) return reply.code(400).send({ error: "单项记录标识无效" });
+    return sql`SELECT id, version, status, summary_json, error, created_at FROM finding_reports
+      WHERE finding_id = ${id} ORDER BY version DESC`;
+  });
+
   app.get("/findings/:id/report", async (req, reply) => {
     const { id } = req.params as { id: string };
     const report = await getFindingReport(id);
@@ -86,6 +93,19 @@ export function registerReportRoutes(app: FastifyInstance): void {
       return reply.code(409).send(result);
     }
     return result;
+  });
+
+  app.get("/reports/:id/citations", async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    const { id } = req.params as { id: string };
+    const report = await getTaskReportById(id) ?? await getFindingReportById(id);
+    if (!report) return reply.code(404).send({ error: "report not found" });
+    if (report.status !== "succeeded") return reply.code(409).send({ error: "报告尚未定稿" });
+    const items = await sql`SELECT COALESCE(version_id,source_version_id) AS version_id, filename, version,
+      content_sha256, bytes::float8 AS bytes, version_id IS NULL AS reference_only,
+      source_instance_id,source_project_id,source_version_id
+      FROM report_asset_citations WHERE task_report_id=${id} OR finding_report_id=${id} ORDER BY position`;
+    return { recorded: (report.summary_json as Record<string, unknown>).asset_citations_recorded === true, items };
   });
 
   app.get("/reports/:id/markdown", async (req, reply) => {

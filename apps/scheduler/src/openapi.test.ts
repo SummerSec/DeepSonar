@@ -2,6 +2,56 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildOpenApiDocument } from "./openapi.js";
 
+test("报告引用和迁移预览明确来源、原件范围及实际下载权限", () => {
+  const paths = buildOpenApiDocument().paths as Record<string, Record<string, any>>;
+  const json = (op: any) => op.responses["200"].content["application/json"].schema;
+  const report = "/reports/{id}/citations";
+  const refs = json(paths[report].get);
+  assert.deepEqual(refs.required, ["recorded", "items"]);
+  const item = refs.properties.items.items;
+  assert.ok(item.required.includes("reference_only"));
+  for (const source of ["source_instance_id", "source_project_id", "source_version_id"]) {
+    assert.equal(item.properties[source].nullable, true);
+    assert.equal(item.properties[source].format, "uuid");
+  }
+  const version = report + "/{versionId}";
+  assert.match(paths[version + "/preview"].get.description, /assets:read/);
+  assert.equal(paths[version + "/content"].get.responses["200"].content["*/*"].schema.format, "binary");
+  assert.equal(paths["/findings/{id}/reports"].get["x-deepsonar-scope"], "findings:read");
+  const path = "/projects/{id}/exports";
+  const preview = paths[path + "/preview"].post;
+  assert.deepEqual(preview.requestBody, paths[path].post.requestBody);
+  assert.equal(preview.requestBody.content["application/json"].schema.properties.include_blobs.default, false);
+  const history = json(preview).properties.asset_history;
+  assert.deepEqual(history.properties.mode.enum, ["references_only", "with_originals"]);
+  assert.ok(history.required.includes("unrecorded_reports") && history.required.includes("original_bytes"));
+  assert.deepEqual(json(paths["/imports/{id}/preview"].post).properties.asset_history, history);
+  assert.equal(json(paths[path].get).items.properties.download_allowed.type, "boolean");
+  assert.equal(paths["/exports/{id}/download"].get.responses["200"].content["application/x-deepsonarpack"].schema.format, "binary");
+});
+
+test("消息附件契约要求双重读取权限，预览只含固定字段，下载返回文件", () => {
+  const paths = buildOpenApiDocument().paths as Record<string, Record<string, any>>;
+  const path = "/canvases/{id}/messages/{messageId}/attachments/{versionId}";
+  for (const suffix of ["/preview", "/content"]) {
+    const operation = paths[path + suffix].get;
+    assert.equal(operation["x-deepsonar-scope"], "tasks:read");
+    assert.match(operation.description, /assets:read/);
+    assert.deepEqual(operation.parameters.map((p: { name: string }) => p.name), ["id", "messageId", "versionId"]);
+    assert.deepEqual(operation.parameters.map((p: { schema: { format: string } }) => p.schema.format), ["uuid", "uuid", "uuid"]);
+    assert.match(operation.responses["409"].description, /SHA-256/);
+    assert.match(operation.responses["503"].description, /暂时不可用/);
+    assert.match(operation.responses["503"].description, /asset_read_busy/);
+  }
+  const preview = paths[path + "/preview"].get.responses["200"].content["application/json"].schema;
+  assert.ok(preview.required.includes("version_id") && preview.required.includes("content_sha256"));
+  assert.equal(preview.properties.metadata_etag, undefined);
+  assert.equal(preview.additionalProperties, false);
+  const download = paths[path + "/content"].get.responses["200"];
+  assert.equal(download.content["*/*"].schema.format, "binary");
+  assert.equal(download.headers["X-Shared-Asset-Version-Id"].schema.format, "uuid");
+});
+
 test("Job detail documents a nullable durable human request outside event paging", () => {
   const document = buildOpenApiDocument();
   const paths = document.paths as Record<string, Record<string, any>>;
