@@ -541,3 +541,101 @@ test("#1633 TaskCanvasPage 群聊发消息仅触发单次 jobs 刷新，且早�
   assert.match(container.textContent ?? "", /Hub准备环境/, "晚到的旧 jobs 轮询响应不得回退新唤醒 Hub 状态");
   assert.match(container.textContent ?? "", /Hub 准备沙箱中/, "晚到的旧 jobs 轮询响应不得回退消息卡片上的新 Hub 阶段");
 });
+
+test("#1670 Hub 处于 waiting_human 时，群聊直接发送或点击 @回复此请求 必须携带权威 request_id 和 expected_revision", async (t) => {
+  const { dom, container, root, TaskGroupChat } = await setupDom(t);
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+
+  const waitingHub = makeJob({ id: "hub-wait-1", type: "hub_reason", role_name: "Hub", status: "waiting_human" });
+  const interventionNode = makeNode({
+    id: "human-node-1",
+    node_type: "human",
+    job_id: "hub-wait-1",
+    status: "open",
+    title: "需要人工结清阻塞效果",
+    body_json: { reason: "完成提案被 4 条未决效果阻塞" },
+  });
+
+  const jobDetailDeferred = deferred<Awaited<ReturnType<typeof api.job>>>();
+  let readJobCalls = 0;
+  const sentPayloads: Array<{ target: unknown; body: string }> = [];
+
+  Object.assign(api, {
+    canvasMessages: async () => ({ items: [], limit: 200 }),
+    canvasBroadcasts: async () => ({ items: [], limit: 500 }),
+    job: async (jobId: string) => {
+      readJobCalls += 1;
+      assert.equal(jobId, "hub-wait-1");
+      return jobDetailDeferred.promise;
+    },
+    createCanvasMessage: async (_canvasId: string, body: { message_id: string; target: unknown; body: string }) => {
+      sentPayloads.push({ target: body.target, body: body.body });
+      return {
+        id: body.message_id,
+        canvas_id: "canvas-1",
+        human_node_id: "hn-reply-1",
+        target_kind: "job" as const,
+        target_node_id: null,
+        target_job_id: "hub-wait-1",
+        body: body.body,
+        status: "planned" as const,
+        delivery_status: "planned" as const,
+        planned_at: "2026-12-16T12:50:12.000Z",
+        delivered_at: null,
+        acknowledged_at: null,
+        ack_summary: null,
+        error: null,
+        attachments: [],
+      };
+    },
+  });
+
+  await act(async () => {
+    root.render(createElement(TaskGroupChat, {
+      canvasId: "canvas-1",
+      projectId: "proj-1",
+      jobs: [waitingHub],
+      nodes: [interventionNode],
+      onOpenJob: () => {},
+    }));
+  });
+  await act(async () => { await Promise.resolve(); });
+
+  assert.equal(readJobCalls, 1, "Hub 处于 waiting_human 时群聊必须立即读取权威人工请求");
+  const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+  const sendBtn = Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent?.includes("发送")) as HTMLButtonElement;
+  await setTextareaValue(dom, textarea, "已核实并保持阻塞");
+  assert.equal(sendBtn.disabled, true, "请求版本加载完成前禁止以裸 hub 目标发送");
+  assert.match(container.textContent ?? "", /绑定人工请求/);
+
+  await act(async () => {
+    jobDetailDeferred.resolve({
+      job: { id: "hub-wait-1", canvas_id: "canvas-1", status: "waiting_human" },
+      human_request: { event_id: "req-hub-1", current: true, payload: { reason: "完成提案被 4 条未决效果阻塞" } },
+      human_continuation: { id: "req-hub-1", revision: 0, status: "open" },
+    } as Awaited<ReturnType<typeof api.job>>);
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  assert.equal(sendBtn.disabled, false);
+  await act(async () => { sendBtn.click(); });
+  assert.equal(sentPayloads.length, 1);
+  assert.deepEqual(sentPayloads[0], {
+    target: { kind: "request", request_id: "req-hub-1", expected_revision: 0 },
+    body: "已核实并保持阻塞",
+  });
+
+  // 点击人工求助卡片上的「@ 回复此请求」按钮，写入 @hub 后依然绑定 request 引用而非裸 { kind: "hub" }。
+  const replyBtn = Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent?.includes("@ 回复此请求")) as HTMLButtonElement;
+  assert.ok(replyBtn, "人工求助卡片应提供 @ 回复此请求 快捷按钮");
+  await act(async () => { replyBtn.click(); });
+  assert.equal(textarea.value, "@hub ");
+  await setTextareaValue(dom, textarea, "@hub 确认按原计划继续");
+  await act(async () => { sendBtn.click(); });
+  assert.equal(sentPayloads.length, 2);
+  assert.deepEqual(sentPayloads[1], {
+    target: { kind: "request", request_id: "req-hub-1", expected_revision: 0 },
+    body: "确认按原计划继续",
+  });
+});

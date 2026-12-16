@@ -170,8 +170,8 @@ export function buildGroupChatMembers(
 
 /**
  * 解析群聊输入框的 `@目标` 路由规则：
- * - 不带 `@`：默认发给 Hub（无活跃 Hub 时由后端自动唤醒）
- * - `@hub`：发给 Hub
+ * - 不带 `@`：默认发给 Hub（Hub 处于 waiting_human 时自动走人工请求绑定；无活跃 Hub 时由后端自动唤醒）
+ * - `@hub`：发给 Hub（waiting_human 时同样走请求绑定）
  * - `@all` / `@everyone` / `@所有人`：显式拒绝，避免打断全部并行 Worker
  * - `@<活跃成员handle>`：定向注入该成员（waiting_human 走请求绑定）
  */
@@ -181,10 +181,12 @@ export function parseGroupChatMention(
 ): GroupChatMentionResolution {
   const trimmed = rawText.trim();
   const latestHub = members.find((member) => member.isHub) ?? null;
+  const hubResolutionTarget = (hub: GroupChatMember | null): NonNullable<GroupChatMentionResolution["target"]> =>
+    hub?.waitingHuman ? { kind: "waiting_request", jobId: hub.jobId } : { kind: "hub" };
   const match = trimmed.match(/^@([^\s@]+)(?:\s+([\s\S]*))?$/u);
   if (!match) {
     return {
-      target: { kind: "hub" },
+      target: hubResolutionTarget(latestHub),
       member: latestHub,
       body: trimmed,
       mentionToken: null,
@@ -207,7 +209,7 @@ export function parseGroupChatMention(
   }
   if (lower === "hub") {
     return {
-      target: { kind: "hub" },
+      target: hubResolutionTarget(latestHub),
       member: latestHub,
       body: rest,
       mentionToken,
@@ -224,13 +226,20 @@ export function parseGroupChatMention(
       error: `未找到成员 ${mentionToken}；请选择活跃成员，或去掉 @ 默认发给 Hub。`,
     };
   }
-  if (found.isHub) {
-    return { target: { kind: "hub" }, member: found, body: rest, mentionToken, error: null };
-  }
   if (found.waitingHuman) {
     return {
       target: { kind: "waiting_request", jobId: found.jobId },
       member: found,
+      body: rest,
+      mentionToken,
+      error: null,
+    };
+  }
+  if (found.isHub) {
+    const waitingHub = latestHub?.waitingHuman ? latestHub : null;
+    return {
+      target: waitingHub ? { kind: "waiting_request", jobId: waitingHub.jobId } : { kind: "hub" },
+      member: waitingHub ?? found,
       body: rest,
       mentionToken,
       error: null,

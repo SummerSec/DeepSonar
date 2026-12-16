@@ -117,6 +117,42 @@ test("parseGroupChatMention defaults to Hub, routes @active worker, binds waitin
   assert.match(unknownBlocked.error ?? "", /未找到成员/);
 });
 
+test("parseGroupChatMention routes default, @hub, and historical hub handles to waiting_request when Hub is waiting_human (#1670)", () => {
+  const members = buildGroupChatMembers(
+    [
+      makeJob({ id: "hub-old", type: "hub_reason", status: "succeeded", created_at: "2026-12-16T10:00:00.000Z" }),
+      makeJob({ id: "hub-wait", type: "hub_reason", status: "waiting_human", created_at: "2026-12-16T12:20:00.000Z" }),
+      makeJob({ id: "w-run", type: "role_run", role_name: "explore", status: "running", created_at: "2026-12-16T12:10:00.000Z" }),
+    ],
+    [
+      makeNode({ id: "n-run", node_type: "job", job_id: "w-run", title: "探索" }),
+    ],
+  );
+  const oldHub = members.find((m) => m.jobId === "hub-old")!;
+
+  const plain = parseGroupChatMention("已核对效果，可以继续结案", members);
+  assert.deepEqual(plain.target, { kind: "waiting_request", jobId: "hub-wait" });
+  assert.equal(plain.member?.jobId, "hub-wait");
+  assert.equal(plain.body, "已核对效果，可以继续结案");
+  assert.equal(plain.error, null);
+
+  const explicitHub = parseGroupChatMention("@hub 暂不结清，保持阻塞", members);
+  assert.deepEqual(explicitHub.target, { kind: "waiting_request", jobId: "hub-wait" });
+  assert.equal(explicitHub.member?.jobId, "hub-wait");
+  assert.equal(explicitHub.body, "暂不结清，保持阻塞");
+  assert.equal(explicitHub.error, null);
+
+  const historicalHub = parseGroupChatMention(`@${oldHub.handle} 沿用新回复`, members);
+  assert.deepEqual(historicalHub.target, { kind: "waiting_request", jobId: "hub-wait" });
+  assert.equal(historicalHub.member?.jobId, "hub-wait");
+  assert.equal(historicalHub.body, "沿用新回复");
+  assert.equal(historicalHub.error, null);
+
+  const activeWorker = parseGroupChatMention("@explore 继续查接口", members);
+  assert.deepEqual(activeWorker.target, { kind: "job", node_id: "n-run", jobId: "w-run" });
+  assert.equal(activeWorker.error, null);
+});
+
 test("buildGroupChatTimeline aggregates human messages, grouped broadcasts, interventions, and milestones in order", () => {
   const members = buildGroupChatMembers(
     [
