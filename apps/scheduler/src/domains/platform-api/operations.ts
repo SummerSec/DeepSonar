@@ -161,7 +161,7 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
   },
   submit_hub_decision: {
     summary: "Submit a Hub decision proposal",
-    description: "Submit the current Hub round's complete or intent decision. With plan_basis (including payload_file), acceptance returns a durable persisted_deferred receipt. GET receipt_key reads it without execution; unchanged POST may restore only the original active Attempt.",
+    description: "Submit the current Hub round's complete or intent decision. When using payload_file, payload_file must be the only top-level field; put expected_revision and plan_basis inside the JSON file. With plan_basis (including payload_file), acceptance returns a durable persisted_deferred receipt. GET receipt_key reads it without execution; unchanged POST may restore only the original active Attempt.",
     readOnly: false,
     eventType: "hub_decision",
   },
@@ -479,7 +479,7 @@ export function buildPlatformOpenApiDocument(input: {
         security: [{ capabilityBearer: [] }],
         parameters: [
           { name: "jobId", in: "path", required: true, schema: { type: "string", format: "uuid" } },
-          ...(["mark_job_done", "submit_hub_decision", "request_human"].includes(definition.operationId) ? [{ name: "receipt_key", in: "query", required: false, schema: { type: "string", format: "uuid" }, description: "Read the original durable result only; this does not restore live state. After response loss and persisted_deferred lookup, POST the unchanged original key/payload (and completion revision when applicable) to restore only the original active Attempt handler. Plan receipts require plan_basis on the accepted proposal. Requires the active Job capability." }] : []),
+          ...(["mark_job_done", "submit_hub_decision", "request_human"].includes(definition.operationId) ? [{ name: "receipt_key", in: "query", required: false, schema: { type: "string", format: "uuid" }, description: "Read the original durable result only; this does not restore live state. A 404 receipt lookup does not prove no side effects occurred and never authorizes replaying with a new Idempotency-Key. After response loss and persisted_deferred lookup, POST the unchanged original key/payload (and completion revision when applicable) to restore only the original active Attempt handler. Plan receipts require plan_basis on the accepted proposal. Requires the active Job capability." }] : []),
         ],
         responses: {
           "200": {

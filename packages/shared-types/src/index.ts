@@ -1472,7 +1472,10 @@ export const HubDecisionPayload = z
         ctx.addIssue({ code: "custom", path: ["plan_basis"], message: "Plan decisions require exactly one continue Intent or one complete proposal; file basis belongs inside the file" });
       }
     }
-    if (hasFile) return;
+    if (hasFile) {
+      if (value.expected_revision !== undefined) ctx.addIssue({ code: "custom", path: ["expected_revision"], message: "payload_file must be the only top-level field; put expected_revision inside the payload file", params: { kind: "payload_file_exclusive" } });
+      return;
+    }
     const violation = hubReferenceBudgetViolation(value);
     if (!violation || violation.kind !== "total_unique") return;
     ctx.addIssue({

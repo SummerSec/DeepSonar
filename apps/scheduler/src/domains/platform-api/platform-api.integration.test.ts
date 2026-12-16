@@ -429,6 +429,150 @@ if (!testDatabaseUrl) {
       assert.ok(humanJobNode.id);
       unregisterRuntimeHandler(humanJobId);
 
+      // #1659: submit_hub_decision payload_file + expected_revision entry rejection, valid file mode,
+      // resolve-phase 422, revision mismatch, and unknown_external_effect + 404 receipt non-replay.
+      const hubJobId = randomUUID();
+      await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, started_at, timeout_sec, lease_expires_at)
+        VALUES (${hubJobId}, ${projectId}, ${canvasId}, 'hub_reason', 'provisioning',
+          ${sql.json({ name: "hub_reason", role_kind: "hub", platform_tools: ["submit_hub_decision", "graph_query", "mark_job_done"] })},
+          now(), 3600, now() + interval '1 hour')`;
+      await sql.begin(tx => createAttempt(tx as unknown as typeof sql, hubJobId));
+      const hubGrant = await mintJobCapabilityToken(hubJobId);
+      await sql`UPDATE jobs SET status = 'running', started_at = now() WHERE id = ${hubJobId}`;
+      assert.equal(await activateProvisionedJobCapabilityTokens(hubJobId), 1);
+      const { expandWorkspacePayloadFile, controlInputRuntimeRejection } = await import("../../executor-real.js");
+      const { ControlInputError } = await import("../../control-input.js");
+      let fileReads = 0;
+      let decisionExecutions = 0;
+      let nextFileContent: string | null = null;
+      let nextExecutionMode: "accept" | "revision_conflict" | "unknown_crash" = "accept";
+      const seenDecisions: unknown[] = [];
+      registerRuntimeHandler(hubJobId, async (context) => {
+        if (context.planPhase === "resolve" && context.operationId === "submit_hub_decision") {
+          try {
+            return {
+              resolved_plan_input: await expandWorkspacePayloadFile("submit_hub_decision", context.input, {
+                async readWorkspaceFile() {
+                  fileReads++;
+                  if (nextFileContent === null) throw new Error("ENOENT: /workspace/private-secret.json");
+                  return Buffer.from(nextFileContent);
+                },
+              }),
+            };
+          } catch (error) {
+            if (error instanceof ControlInputError) throw controlInputRuntimeRejection(error);
+            throw error;
+          }
+        }
+        decisionExecutions++;
+        seenDecisions.push(context.input);
+        if (nextExecutionMode === "revision_conflict") {
+          throw controlInputRuntimeRejection(new ControlInputError(
+            "hub_decision_revision_conflict",
+            "画布决策态已变更，expected_revision 与当前语义版本不一致。",
+            "expected_revision",
+            { expected_revision: "hrev:0000000000000000", current_revision: "hrev:1111111111111111" },
+          ));
+        }
+        if (nextExecutionMode === "unknown_crash") {
+          throw new Error("downstream-internal-secret-marker: socket closed after write");
+        }
+        return { accepted: true, event_id: context.eventId };
+      }, ["submit_hub_decision", "mark_job_done"]);
+
+      const hubBase = `/control/v1/jobs/${hubJobId}`;
+      const hubAuth = { authorization: `Bearer ${hubGrant.token}` };
+      const hubPost = (key: string, payload: Record<string, unknown>) => app.inject({
+        method: "POST",
+        url: `${hubBase}/operations/submit_hub_decision`,
+        headers: { ...hubAuth, "idempotency-key": key },
+        payload,
+      }) as unknown as Promise<InjectResponse>;
+
+      // Security assertion (1): outer payload_file + expected_revision rejected at ingress with 422, 0 reads, 0 executions, 0 completion receipts.
+      const mixedRes = await hubPost(randomUUID(), {
+        payload_file: "example.json",
+        expected_revision: "hrev:0000000000000000",
+      });
+      assert.equal(mixedRes.statusCode, 422, mixedRes.payload);
+      const mixedBody = mixedRes.json();
+      assert.equal(mixedBody.accepted, false);
+      assert.equal(mixedBody.error_code, "invalid_payload");
+      assert.equal(mixedBody.retryable, true);
+      assert.equal(mixedBody.path, "expected_revision");
+      assert.equal(mixedBody.repair.category, "model_correctable");
+      assert.equal(mixedBody.repair.expected.kind, "payload_file_exclusive");
+      assert.equal(fileReads, 0, "entry rejection must not read workspace files");
+      assert.equal(decisionExecutions, 0, "entry rejection must not execute decision handler");
+      const hubDoneEvents = await sql`SELECT id FROM events WHERE job_id = ${hubJobId} AND type IN ('done', 'control_receipt')`;
+      assert.equal(hubDoneEvents.length, 0, "entry rejection must not write completion or control receipts");
+
+      // Resolve-phase missing file returns 422 model_correctable (not 500 HANDLER_FAILED) without leaking downstream error text.
+      nextFileContent = null;
+      const missingFileRes = await hubPost(randomUUID(), { payload_file: "missing.json" });
+      assert.equal(missingFileRes.statusCode, 422, missingFileRes.payload);
+      assert.equal(missingFileRes.json().error_code, "invalid_payload");
+      assert.equal(missingFileRes.json().path, "payload_file");
+      assert.equal(missingFileRes.json().repair.category, "model_correctable");
+      assert.equal(missingFileRes.payload.includes("private-secret"), false);
+      assert.equal(fileReads, 1);
+      assert.equal(decisionExecutions, 0);
+
+      // Valid payload_file with expected_revision inside file preserves expected_revision and surfaces revision conflict as 422.
+      nextFileContent = JSON.stringify({
+        expected_revision: "hrev:0000000000000000",
+        complete: { from: [], description: "All scoped checks completed cleanly." },
+      });
+      nextExecutionMode = "revision_conflict";
+      const staleFileRes = await hubPost(randomUUID(), { payload_file: "decision.json" });
+      assert.equal(staleFileRes.statusCode, 422, staleFileRes.payload);
+      assert.equal(staleFileRes.json().error_code, "hub_decision_revision_conflict");
+      assert.equal(staleFileRes.json().path, "expected_revision");
+      assert.equal(staleFileRes.json().repair.category, "model_correctable");
+      assert.equal((seenDecisions.at(-1) as { expected_revision?: string })?.expected_revision, "hrev:0000000000000000");
+
+      // Valid payload_file with refreshed expected_revision succeeds.
+      nextFileContent = JSON.stringify({
+        expected_revision: "hrev:1111111111111111",
+        complete: { from: [], description: "All scoped checks completed cleanly." },
+      });
+      nextExecutionMode = "accept";
+      const okFileRes = await hubPost(randomUUID(), { payload_file: "decision.json" });
+      assert.equal(okFileRes.statusCode, 200, okFileRes.payload);
+      assert.equal(okFileRes.json().accepted, true);
+
+      // Security assertion (2): unknown execution failure returns 500 without raw error echo,
+      // and subsequent 404 receipt lookup stays unknown_external_effect with no replay inducement or budget reset.
+      const unknownKey = randomUUID();
+      nextExecutionMode = "unknown_crash";
+      const crashRes = await hubPost(unknownKey, {
+        expected_revision: "hrev:1111111111111111",
+        complete: { from: [], description: "All scoped checks completed cleanly." },
+      });
+      assert.equal(crashRes.statusCode, 500, crashRes.payload);
+      const crashBody = crashRes.json();
+      assert.equal(crashBody.accepted, false);
+      assert.equal(crashBody.error_code, "HANDLER_FAILED");
+      assert.equal(crashBody.retryable, false);
+      assert.equal(crashBody.repair.category, "unknown_external_effect");
+      assert.equal(crashRes.payload.includes("downstream-internal-secret-marker"), false);
+
+      const receiptRes = await app.inject({
+        method: "GET",
+        url: `${hubBase}/operations/submit_hub_decision?receipt_key=${unknownKey}`,
+        headers: hubAuth,
+      }) as unknown as InjectResponse;
+      assert.equal(receiptRes.statusCode, 404, receiptRes.payload);
+      const receiptBody = receiptRes.json();
+      assert.equal(receiptBody.accepted, false);
+      assert.equal(receiptBody.error_code, "PLAN_RECEIPT_NOT_FOUND");
+      assert.equal(receiptBody.retryable, false);
+      assert.equal(receiptBody.repair.category, "unknown_external_effect");
+      assert.deepEqual(receiptBody.repair.remaining_budget, {});
+      assert.match(String(receiptBody.repair.next_action), /不代表未产生外部效果/);
+      assert.match(String(receiptBody.repair.next_action), /不要因 404 换新 Idempotency-Key 重放/);
+      unregisterRuntimeHandler(hubJobId);
+
       const narrowGrant = await mintJobCapabilityToken(jobId, { operationIds: ["emit_fact"] });
       const denied = await app.inject({
         method: "POST",

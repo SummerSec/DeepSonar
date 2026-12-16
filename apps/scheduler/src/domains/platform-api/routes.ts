@@ -235,7 +235,7 @@ async function executeInvocation(
         const resolved=await invokeRuntimeHandler({...context,planPhase:'resolve'}) as {resolved_plan_input:unknown};
         const parsed=ControlToolPayloadSchemas.submit_hub_decision.safeParse(resolved.resolved_plan_input);
         if(!parsed.success) return {statusCode:422,cacheable:false,body:controlSchemaRejection({operation:operationId,code:controlInputCodeForOperation(operationId),issues:parsed.error.issues,rawInput:resolved.resolved_plan_input,idempotencyKey:key})};
-        if('payload_file' in parsed.data) throw new Error('Invalid expanded Plan input');
+        if('payload_file' in parsed.data) return {statusCode:422,cacheable:false,body:controlRuntimeRejection({operation:operationId,code:controlInputCodeForOperation(operationId),message:'payload_file 内容不得再嵌套 payload_file',retryable:true,statusCode:422,path:'payload_file',idempotencyKey:key})};
         input=parsed.data;
       }catch(error) {
         if(error instanceof PlatformRuntimeHandlerError && error.code==='HANDLER_NOT_REGISTERED') {
@@ -469,14 +469,28 @@ export function registerPlatformControlRoutes(app: FastifyInstance): void {
     if (!isAllowed(principal, definition.operationId)) return sendError(reply, 403, "OPERATION_NOT_ALLOWED", "Operation is not allowed for this Job");
     const receiptKey = (typed.query as { receipt_key?: unknown })?.receipt_key;
     if (receiptKey !== undefined) {
+      const sendPlanReceiptNotFound = (message: string) => {
+        const body = controlRuntimeRejection({
+          operation: definition.operationId,
+          code: "PLAN_RECEIPT_NOT_FOUND",
+          message,
+          statusCode: 404,
+          retryable: false,
+          category: "unknown_external_effect",
+          idempotencyKey: isUuid(receiptKey) ? receiptKey : undefined,
+          next_action: "未查到该 receipt_key 的持久回执不代表未产生外部效果；不要因 404 换新 Idempotency-Key 重放或假设预算已重置。请先核对当前画布状态，确认无未知效果后再按受治理恢复路径处理。",
+        });
+        body.repair.remaining_budget = {};
+        return reply.header("cache-control", "no-store").code(404).send(body);
+      };
       if (definition.operationId === "submit_plan" && isUuid(receiptKey)) {
         const receipt=await planRevisionReceipt(principal.jobId,receiptKey);
-        if (!receipt) return sendError(reply,404,"PLAN_RECEIPT_NOT_FOUND","Committed route revision not found");
+        if (!receipt) return sendPlanReceiptNotFound("Committed route revision not found; 404 does not prove the operation had no side effects");
         return reply.header("cache-control","no-store").code(receipt.statusCode).send(receipt.body);
       }
       if (PLAN_RECEIPT_OPERATIONS.includes(definition.operationId as PlanReceiptOperation) && isUuid(receiptKey)) {
         const receipt=await readPlanReceipt(sql,principal.jobId,receiptKey);
-        if(!receipt || receipt.operation!==definition.operationId) return sendError(reply,404,"PLAN_RECEIPT_NOT_FOUND","Plan receipt not found");
+        if(!receipt || receipt.operation!==definition.operationId) return sendPlanReceiptNotFound("Plan receipt not found; 404 does not prove the operation had no side effects");
         if(receipt.snapshot_digest!==principal.snapshotSha256) return sendError(reply,409,"PLAN_RECEIPT_SCOPE_INVALID","Plan snapshot changed");
         return reply.header("cache-control","no-store").send(receipt.result.body);
       }
