@@ -1,7 +1,7 @@
 # 07 部署视图
 
 > 状态：**as-built**（#741）。描述生产 Compose、运行时网络、镜像准入、远程 Worker/设备和多副本限制；地址与凭据由部署环境提供。
-> 同步日期：2026-12-15
+> 同步日期：2026-12-16
 
 部署事实来自 `deploy/` 下的 Compose 文件、运行时包和镜像准入代码。下图省略环境变量值、镜像摘要和密钥，仅保留拓扑和连接方向。
 
@@ -25,6 +25,7 @@
 
 ### 健康探针与人工等待重建边界
 
+- **PostgreSQL 就绪（#1663）**：生产 Compose 与部署脚本共用[无登录探针](../../deploy/postgres-ready.sh)，核对 PostgreSQL 16 的就绪状态、监听端口和 SSLRequest 协议响应。初装、维护身份隔离和回滚期间均无需启用已禁用角色。业务身份与数据访问仍由服务就绪门和 [ADR 0008](adr/0008-maintenance-candidate-upgrade.md) 的维护流程核验。见[部署说明](../../deploy/README.md#postgresql-就绪检查1663)与[隔离容器回归](../../deploy/platform-upgrade-database.integration.test.mjs)。
 - **OpenSandbox 鉴权探针（#1119 / #1046 / #1176）**：生产、远程 Worker 及外置 Kubernetes 的 OpenSandbox healthcheck 共用只读 Python 脚本，以容器环境中的管理 key 请求 `/v1/sandboxes?page=1&pageSize=1`。`OPENSANDBOX_PROBE_PORT` 对齐各自 server TOML 的管理端口并核验范围；超时、认证、重定向及响应格式失败返回固定码，响应字节受限。隔离 smoke 复制该脚本，试运行包携带管理探针与资源预检脚本并绑定摘要。List 就绪与实际 create 成功分别观测；Podman `service_started` overlay 沿用原配置，部署成功仍受最终 readiness 检查约束。详见 [OpenSandbox 专题](../OPENSANDBOX_1_2_UPGRADE.md#创建熔断与鉴权管理探测1119--1046)。
 - **人工等待与数据库重建豁免（#1074）**：人工等待仅在断点未过期、原执行可信退出并已释放资源、最新 Attempt 为 `interrupted`、效果全部结清且旧 token 与设备/Worker 租约均已撤销时，才可从数据库重建的活动任务阻塞项中排除。预检直接检查过期时间，清理循环尚未把过期断点标为 `blocked` 时也拒绝豁免。隔离 PostgreSQL 回归接入 `pnpm ci:unit:migrations`（工程验收以最终 SHA 的 GitHub Actions 为准）。文件在目标副本的可读性仍由恢复前的 blob/hash 核验判断，详见[人工续做](../HUMAN_CONTINUATION.md)。
 

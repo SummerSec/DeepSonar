@@ -1,2 +1,3 @@
 deploy/vendor/gitcode-repo-py3 text eol=lf
+deploy/postgres-ready.sh text eol=lf
 packages/runtime-sandbox/src/pi-main-request-budget.ts text eol=lf

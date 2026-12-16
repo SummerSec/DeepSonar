@@ -17,8 +17,15 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
       POSTGRES_DB: deepsonar
       PGPORT: ${POSTGRES_BIND_PORT:-15432}
+    volumes:
+      - type: bind
+        source: ./postgres-ready.sh
+        target: /usr/local/bin/deepsonar-postgres-ready.sh
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U deepsonar -d deepsonar -p ${POSTGRES_BIND_PORT:-15432}"]
+      test: ["CMD", "bash", "/usr/local/bin/deepsonar-postgres-ready.sh"]
       interval: 5s
       timeout: 3s
       retries: 20
