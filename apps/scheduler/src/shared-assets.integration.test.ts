@@ -10,7 +10,7 @@ const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 if (!testDatabaseUrl) {
   test("shared asset integration requires TEST_DATABASE_URL", { skip: "TEST_DATABASE_URL is not set" }, () => {});
 } else {
-  test("shared assets enforce scope, immutable versions, CAS, audit, and frozen Job references", async () => {
+  test("shared assets enforce scope, immutable versions, CAS, audit, and frozen Job references", async (t) => {
     const adminUrl = new URL(testDatabaseUrl); adminUrl.pathname = "/postgres"; adminUrl.search = "";
     const admin = postgres(adminUrl.toString(), { max: 1 });
     const databaseName = `deepsonar_shared_assets_${process.pid}_${Date.now()}_${randomUUID().slice(0, 8)}`;
@@ -193,6 +193,269 @@ if (!testDatabaseUrl) {
         /shared_asset_publish_job_not_running/,
       );
 
+      await t.test("目录按版本分类、补算、更正、跨领域筛选与上传新版本", async () => {
+        // 目录分类只属于当前文件版本。主测试在后面才创建批量目录，此处可单独核实补算范围。
+        const { backfillAssetClassifications } = await import("./domains/shared-assets/classification-backfill.js");
+        const { ASSET_RULE_REVISION } = await import("./domains/shared-assets/recognition.js");
+        const backfill = () => backfillAssetClassifications(new AbortController().signal);
+        const auth = { authorization: headers.authorization };
+        const owner = { authorization: "Bearer issue41-admin" };
+        const directory = `/projects/${projectId}/shared-assets`;
+        const apiDoc = Buffer.from(JSON.stringify({ openapi: "3.1.0", info: { title: "订单", version: "1" }, paths: {} }));
+        const key = "资料/订单 100%.json";
+        const uploadHeaders = { ...auth, "content-type": "application/octet-stream",
+          "x-asset-key": encodeURIComponent(key), "x-asset-key-encoding": "percent" };
+        const create = () => app.inject({ method: "POST", url: directory, headers: uploadHeaders, payload: apiDoc });
+        const created = await create();
+        assert.equal(created.statusCode, 201, created.payload);
+        const file = created.json();
+        assert.equal(file.logical_key, key);
+        assert.deepEqual(file.classification.kinds, []);
+        assert.deepEqual(file.classification.suggestions.kinds, ["api"]);
+        assert.deepEqual(file.classification.domains, []);
+        const duplicate = await create();
+        assert.equal(duplicate.statusCode, 409);
+        assert.equal(duplicate.json().asset_id, file.id);
+        assert.equal(duplicate.json().current_version, 1);
+        const itemUrl = `/shared-assets/${file.id}`;
+        const guard = { expected_version: 1, expected_metadata_etag: file.metadata_etag };
+        const patch = (body: object) => app.inject({ method: "PATCH", url: itemUrl, headers: auth, payload: { ...guard, ...body } });
+        const correct = (revision: number, changes: object) => app.inject({
+          method: "PATCH", url: itemUrl + "/classification", headers: auth,
+          payload: { version_id: file.version_id, expected_classification_revision: revision, classification_changes: changes },
+        });
+        const filter = (query: string) => app.inject({ method: "GET", url: `${directory}?${query}`, headers: auth });
+        const catalog = await filter("kinds=api&unclassified=domains&limit=1&match=suggested");
+        assert.equal((await filter("kinds=api")).json().items.length, 0);
+        assert.equal((await filter("match=suggested")).statusCode, 400);
+        for (const invalidKey of ["%2Fdocs%2Forders", "docs%5Corders", "a%0Ab", "%xx"]) {
+          assert.equal((await app.inject({ method: "POST", url: directory,
+            headers: { ...uploadHeaders, "x-asset-key": invalidKey }, payload: apiDoc })).statusCode, 400);
+        }
+        const mobile = await app.inject({ method: "POST", url: directory,
+          headers: { ...uploadHeaders, "x-asset-key": "mobile.xml" },
+          payload: Buffer.from('<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application/></manifest>') });
+        const sample = mobile.json();
+        assert.deepEqual(sample.classification.suggestions.domains, ["mobile"]);
+        assert.deepEqual(sample.classification.domains, []);
+        assert.equal((await filter("domains=mobile")).json().items.length, 0);
+        assert.equal((await filter("query=mobile.xml&unclassified=domains")).json().items[0].id, sample.id);
+        assert.equal((await filter("domains=mobile&match=suggested")).json().items[0].id, sample.id);
+        const decision = (revision: number, add: string[], remove: string[]) => app.inject({
+          method: "PATCH", url: `/shared-assets/${sample.id}/classification`, headers: auth, payload: {
+            version_id: sample.version_id,
+            expected_classification_revision: revision, classification_changes: { domains: { add, remove } },
+          },
+        });
+        assert.equal((await decision(1, ["mobile"], [])).statusCode, 200);
+        assert.equal((await filter("domains=mobile")).json().items[0].id, sample.id);
+        assert.equal((await filter("domains=mobile&match=suggested")).json().items.length, 0);
+        assert.equal((await filter("query=mobile.xml&unclassified=domains")).json().items.length, 0);
+        assert.equal((await decision(2, [], ["mobile"])).statusCode, 200);
+        assert.equal((await filter("domains=mobile&match=suggested")).json().items.length, 0);
+        assert.equal((await filter("domains=mobile")).json().items.length, 0);
+        assert.equal(catalog.statusCode, 200, catalog.payload);
+        assert.equal(catalog.json().items[0].version_id, file.version_id);
+        assert.equal(catalog.json().items[0].classification.observations, undefined);
+        assert.equal((await filter("domains=mobile&unclassified=domains")).statusCode, 400);
+        assert.equal((await filter("platforms=unknown")).statusCode, 400);
+        const detail = (await app.inject({ method: "GET", url: itemUrl, headers: auth })).json();
+        assert.equal("content" in detail || "blob_uri" in detail, false);
+        assert.equal(detail.classification.observations.evidence, "openapi");
+        assert.equal(detail.version_id, file.version_id);
+        const snapshot = async () => {
+          const result = await coreModule.createJob({ projectId, canvasId, type: "audit", payload: {} });
+          assert.ok(result.job);
+          const [row] = await sql`SELECT agent_snapshot_json->'shared_assets' AS files,
+            agent_snapshot_json->>'shared_assets_revision' AS revision FROM jobs WHERE id=${result.job.id as string}`;
+          assert.ok(row.revision && row.files.some((r: { version_id: string }) => r.version_id === file.version_id));
+          assert.ok(row.files.every((r: object) => !("classification" in r)));
+          return { files: row.files, revision: row.revision };
+        };
+        const beforeChanges = await snapshot();
+        // 跨领域精确查询用两个明确添加的领域。文件自身只有资料类型建议。
+        const dual = { domains: { add: ["mobile", "web"], remove: [] }, platforms: { add: ["ios"], remove: [] } };
+        assert.equal((await patch({ version_id: file.version_id, expected_classification_revision: 1,
+          classification_changes: dual, content: "混写" })).statusCode, 400);
+        const attempts = await Promise.all([correct(1, dual), correct(1, dual)]);
+        assert.deepEqual(attempts.map((v) => v.statusCode).sort(), [200, 409]);
+        assert.equal(attempts.find((v) => v.statusCode === 409)!.json().classification_revision, 2);
+        for (const query of ["domains=web", "domains=mobile", "domains=web&domains=mobile",
+          "domains=web&domains=mobile&platforms=ios", "domains=web&kinds=api&match=suggested"]) {
+          const result = (await filter(query)).json();
+          assert.deepEqual(result.items.map((r: { version_id: string }) => r.version_id), [file.version_id]);
+        }
+        assert.equal((await filter("domains=web&kinds=api")).json().items.length, 0);
+        assert.equal((await filter("domains=web&match=suggested")).json().items.length, 0);
+        await sql`UPDATE shared_asset_version_classifications SET rule_revision=0 WHERE version_id=${sample.version_id}`;
+        await backfill();
+        assert.deepEqual(await snapshot(), beforeChanges);
+        assert.equal((await filter("domains=web&kinds=document")).json().items.length, 0);
+        assert.equal((await filter("domains=mobile&query=100%25")).json().items.length, 1);
+
+        // 同摘要、同路径归属不同，另一个项目与单个 Finding 的目录不共享更正。
+        const other = await app.inject({ method: "POST", url: `/projects/${otherProjectId}/shared-assets`,
+          headers: { ...uploadHeaders, ...owner }, payload: apiDoc });
+        assert.equal(other.statusCode, 201, other.payload);
+        assert.notEqual(other.json().version_id, file.version_id);
+        assert.deepEqual(other.json().classification.domains, []);
+        const projectDenied = await app.inject({ method: "GET", url: `/projects/${otherProjectId}/shared-assets?kinds=api`, headers: auth });
+        assert.equal(projectDenied.statusCode, 403);
+        assert.equal(projectDenied.json().items, undefined);
+        assert.equal((await app.inject({ method: "PATCH", url: `/shared-assets/${other.json().id}`, headers: auth,
+          payload: { ...guard, summary: "忽略" } })).statusCode, 403);
+        const findingCopy = await app.inject({ method: "POST", url: `/findings/${findingId}/shared-assets`,
+          headers: uploadHeaders, payload: apiDoc });
+        assert.equal(findingCopy.statusCode, 201);
+        const findingDirectory = await app.inject({ method: "GET", url: `/findings/${findingId}/shared-assets?kinds=api&match=suggested`, headers: auth });
+        assert.deepEqual(findingDirectory.json().items.map((a: { id: string }) => a.id), [findingCopy.json().id]);
+        const platform = platformUpload.json();
+        const platformEdit = { method: "PATCH" as const, url: `/shared-assets/${platform.id}/classification`, payload: {
+          expected_classification_revision: 1,
+          version_id: platform.version_id, classification_changes: dual,
+        } };
+        assert.equal((await app.inject({ ...platformEdit, headers: auth })).statusCode, 403);
+        assert.equal((await app.inject({ ...platformEdit, headers: owner })).statusCode, 200);
+        assert.equal((await app.inject({ method: "GET", url: "/platform/shared-assets?domains=mobile", headers: owner })).json().items[0].id, platform.id);
+
+        // 人工排除独立于识别规则。存量缺行允许先编辑，重算只合入自动证据。
+        const removed = await correct(2, { kinds: { add: [], remove: ["api"] } });
+        assert.equal(removed.statusCode, 200);
+        await sql`UPDATE shared_asset_version_classifications SET rule_revision=0 WHERE version_id=${file.version_id}`;
+        await sql`DELETE FROM shared_asset_version_classifications WHERE version_id=${other.json().version_id}`;
+        const pending = await app.inject({ method: "PATCH", url: `/shared-assets/${other.json().id}/classification`, headers: owner,
+          payload: { version_id: other.json().version_id, expected_classification_revision: 0, classification_changes: dual } });
+        assert.equal(pending.statusCode, 200, pending.payload);
+        assert.equal(pending.json().classification.pending, true);
+        assert.equal(await backfill(), 0);
+        assert.equal(await backfill(), 0);
+        const [recomputed] = await sql`SELECT * FROM shared_asset_version_classifications WHERE version_id=${file.version_id}`;
+        assert.equal(recomputed.revision, 4);
+        assert.equal(recomputed.rule_revision, ASSET_RULE_REVISION);
+        assert.deepEqual(recomputed.observations_json.kinds, ["api"]);
+        assert.deepEqual(recomputed.effective_json.kinds, []);
+        const [filled] = await sql`SELECT * FROM shared_asset_version_classifications WHERE version_id=${other.json().version_id}`;
+        assert.deepEqual(filled.effective_json.suggestions.kinds, ["api"]);
+        assert.deepEqual(filled.effective_json.domains, ["mobile", "web"]);
+        const restored = await correct(4, { kinds: null });
+        assert.deepEqual(restored.json().classification.suggestions.kinds, ["api"]);
+        assert.deepEqual(restored.json().classification.kinds, []);
+        assert.deepEqual(restored.json().classification.domains, ["mobile", "web"]);
+        assert.equal(restored.json().current_version, 1);
+        assert.equal(restored.json().metadata_etag, file.metadata_etag);
+
+        // 更新始终基于明确版本。重复当前内容不推进修订，历史内容不能重新成为当前版本。
+        const summary = await patch({ summary: "并发写入的说明" });
+        assert.equal(summary.statusCode, 200, summary.payload);
+        const reclassified = await correct(5, { platforms: null });
+        assert.equal(reclassified.statusCode, 200, reclassified.payload);
+        assert.equal(reclassified.json().labels_json.summary, "并发写入的说明");
+        assert.equal((await patch({ summary: "过期说明" })).statusCode, 409);
+        const largeEdit = await app.inject({ method: "PATCH", url: itemUrl + "/classification", headers: auth,
+          payload: { classification_changes: { kinds: ["占".repeat(8192)] } } });
+        assert.equal(largeEdit.statusCode, 413);
+        const rawHeaders = (version: number) => ({
+          ...auth, "content-type": "application/octet-stream", "x-asset-content-type": "application/octet-stream",
+          "x-expected-version": String(version),
+        });
+        const replace = (payload: Buffer, version = 1) =>
+          app.inject({ method: "POST", url: itemUrl + "/versions", headers: rawHeaders(version), payload });
+        const binary = Buffer.from([255, 0, 122, 44, 9]);
+        const invalid = await app.inject({ method: "POST", url: itemUrl + "/versions", payload: binary,
+          headers: { ...rawHeaders(1), "x-asset-key": "renamed.bin" } });
+        assert.equal(invalid.statusCode, 400);
+        assert.equal((await replace(apiDoc)).json().classification.revision, 6);
+        const updates = await Promise.all([replace(binary), replace(binary)]);
+        assert.deepEqual(updates.map((v) => v.statusCode).sort(), [200, 409]);
+        const current = updates.find((v) => v.statusCode === 200)!.json();
+        assert.equal(current.current_version, 2);
+        assert.equal(current.labels_json.summary, "并发写入的说明");
+        assert.equal(current.version_origin, "human");
+        assert.deepEqual([current.id, current.logical_key, current.project_id], [file.id, key, projectId]);
+        assert.deepEqual(current.classification.domains, []);
+        assert.equal(current.classification.corrected, false);
+        assert.equal(current.classification.observations.format, "binary");
+        assert.equal((await correct(6, dual)).statusCode, 409);
+        assert.deepEqual((await app.inject({ method: "GET", url: itemUrl + "/content", headers: auth })).rawPayload, binary);
+        // 尚未比较内容就必须拒绝只写调用方。历史、当前、新内容和两种媒体类型的响应一致。
+        const writer = authModule.generateToken();
+        await sql`INSERT INTO api_tokens (name,project_id,token_prefix,token_hash,scopes)
+          VALUES ('file-writer',${projectId},${writer.prefix},${writer.hash},${["assets:write"]})`;
+        const writerAuth = { authorization: `Bearer ${writer.plaintext}` };
+        assert.equal((await app.inject({ method: "GET", url: itemUrl, headers: writerAuth })).statusCode, 403);
+        assert.equal((await app.inject({ method: "PATCH", url: itemUrl + "/classification", headers: writerAuth,
+          payload: { version_id: current.version_id, expected_classification_revision: 1, classification_changes: dual } })).statusCode, 403);
+        for (const payload of [apiDoc, binary, Buffer.from("未出现过")]) {
+          const denied = await app.inject({ method: "POST", url: itemUrl + "/versions", payload,
+            headers: { ...rawHeaders(2), ...writerAuth } });
+          assert.equal(denied.statusCode, 403);
+          assert.deepEqual(denied.json(), { error: "ASSETS_READ_REQUIRED" });
+          const textDenied = await app.inject({ method: "PATCH", url: itemUrl, headers: writerAuth,
+            payload: { expected_version: 2, expected_metadata_etag: current.metadata_etag, content: payload.toString() } });
+          assert.equal(textDenied.statusCode, 403);
+          assert.equal(textDenied.payload, denied.payload);
+        }
+        const old = await replace(apiDoc, 2);
+        assert.equal(old.statusCode, 409);
+        assert.equal(old.json().duplicate_version, 1);
+        assert.equal((await replace(binary, 2)).json().current_version, 2);
+        assert.equal((await sql`SELECT id FROM shared_asset_versions WHERE asset_id=${file.id}`).length, 2);
+        assert.equal((await sql`SELECT revision FROM shared_asset_version_classifications WHERE version_id=${file.version_id}`)[0].revision, 6);
+        assert.equal((await sql`SELECT count(*)::int AS n FROM shared_asset_version_classifications
+          WHERE version_id IN (${agentFirst.version_id as string},${second.version_id as string})`)[0].n, 2);
+        assert.equal("classification" in agentFirst, false);
+        const fromJob = `/shared-assets/${second.id}`;
+        const byMember = await app.inject({ method: "POST", url: fromJob + "/versions", headers: rawHeaders(2),
+          payload: Buffer.from("人工替换后的版本") });
+        assert.equal(byMember.statusCode, 200, byMember.payload);
+        const latest = (await app.inject({ method: "GET", url: fromJob, headers: auth })).json();
+        assert.equal(latest.origin, "agent");
+        assert.equal(latest.version_origin, "human");
+        assert.equal(latest.created_by_job_id, null);
+        assert.equal(latest.version, 3);
+        assert.equal((await filter("query=dist%2Fbuild")).json().items[0].version_origin, "human");
+        await sql`UPDATE shared_assets SET status='quarantined' WHERE id=${file.id}`;
+        await sql`DELETE FROM shared_asset_version_classifications WHERE version_id=${current.version_id}`;
+        assert.equal((await app.inject({ method: "GET", url: itemUrl, headers: auth })).statusCode, 409);
+        assert.equal((await filter("query=100%25")).json().items.length, 0);
+        assert.ok((await replace(apiDoc, 2)).statusCode >= 400);
+        await backfill();
+        assert.equal((await sql`SELECT * FROM shared_asset_version_classifications WHERE version_id=${current.version_id}`).length, 0);
+      });
+
+      await t.test("补算读完旧文件后才收到结果，期间上传的新版本保留自己的判断", async () => {
+        const { backfillAssetClassifications } = await import("./domains/shared-assets/classification-backfill.js");
+        const upload = await app.inject({ method: "POST", url: `/projects/${projectId}/shared-assets`,
+          headers: { ...headers, "x-asset-key": "updates/late.txt" }, payload: Buffer.from("# 旧版\n\n旧说明") });
+        assert.equal(upload.statusCode, 201, upload.payload);
+        const old = upload.json();
+        assert.deepEqual(old.classification.suggestions.kinds, ["document"]);
+        await sql`DELETE FROM shared_asset_version_classifications WHERE version_id=${old.version_id}`;
+        let updated = 0;
+        blobStoreModule.setSharedAssetBlobStoreForTests({
+          kind: store.kind, exists: store.exists.bind(store), put: store.put.bind(store),
+          get: store.get.bind(store), materializeLocal: store.materializeLocal.bind(store),
+          async *readStream(key, signal) {
+            yield* store.readStream!(key, signal);
+            if (updated || !key.includes(old.content_sha256)) return;
+            const response = await app.inject({ method: "PATCH", url: `/shared-assets/${old.id}`,
+              headers: { authorization: headers.authorization },
+              payload: { expected_version: old.version, expected_metadata_etag: old.metadata_etag,
+                content: JSON.stringify({ openapi: "3.1.0", info: { title: "新版", version: "2" }, paths: {} }) } });
+            updated = response.statusCode;
+          },
+        });
+        try {
+          assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
+        } finally { blobStoreModule.setSharedAssetBlobStoreForTests(store); }
+        assert.equal(updated, 200);
+        const rows = await sql`SELECT v.version, c.revision, c.observations_json FROM shared_asset_versions v
+          LEFT JOIN shared_asset_version_classifications c ON c.version_id=v.id
+          WHERE v.asset_id=${old.id} ORDER BY v.version`;
+        assert.deepEqual(rows.map((row) => [row.version, row.revision, row.observations_json?.evidence]),
+          [[1, null, undefined], [2, 1, "openapi"]]);
+      });
+
       await sql`DELETE FROM findings WHERE id=${findingId}`;
       assert.equal((await sql`SELECT count(*)::int AS count FROM shared_assets WHERE finding_id=${findingId}`)[0].count, 0);
       assert.equal((await sql`SELECT count(*)::int AS count FROM shared_asset_versions WHERE id=${findingVersionId}`)[0].count, 0);
@@ -292,6 +555,20 @@ if (!testDatabaseUrl) {
           FOR EACH ROW EXECUTE FUNCTION shared_asset_test_fail_audit();
       `);
       try {
+        const editVersion = contentPatch.json().version_id;
+        const classificationFailure = await app.inject({ method: "PATCH", url: `/shared-assets/${editable.id}/classification`,
+          headers: { authorization: headers.authorization }, payload: {
+            version_id: editVersion, expected_classification_revision: 1,
+            classification_changes: { domains: { add: ["web"], remove: [] } },
+          } });
+        assert.equal(classificationFailure.statusCode, 500);
+        assert.equal((await sql`SELECT revision FROM shared_asset_version_classifications WHERE version_id=${editVersion}`)[0].revision, 1);
+        const fileFailure = await app.inject({ method: "POST", url: `/shared-assets/${editable.id}/versions`,
+          headers: { authorization: headers.authorization, "content-type": "application/octet-stream",
+            "x-expected-version": "2" },
+          payload: Buffer.from([0, 1, 2, 3]) });
+        assert.equal(fileFailure.statusCode, 500);
+        assert.equal((await sql`SELECT id FROM shared_asset_versions WHERE asset_id=${editable.id}`).length, 2);
         const failedUpdate = await app.inject({
           method: "PATCH",
           url: `/shared-assets/${editable.id}`,

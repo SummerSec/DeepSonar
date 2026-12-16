@@ -174,6 +174,7 @@ test("共享资产按消息固定版本只读查阅", { skip: !base && "需要 T
     await checkDenied(file.current, 403, "asset_scope_forbidden", outsider);
     for (const asset of [file, unused]) {
       await checkDenied(asset.current, 409, "asset_quarantined");
+      assert.equal((await get(asset.current)).statusCode, 409);
       for (const method of ["POST", "DELETE"] as const) {
         const result = await app.inject({ method, url: asset.current + (method === "POST" ? "/archive" : ""), headers: owner });
         assert.equal(result.statusCode, 409, result.payload);
@@ -194,6 +195,7 @@ test("共享资产按消息固定版本只读查阅", { skip: !base && "需要 T
       assert.equal(result.statusCode, 200, result.payload);
       if (method === "DELETE") assert.equal(result.json().mode, "archived");
       await checkDenied(archived.current, 409, "asset_archived");
+      assert.equal((await get(archived.current)).statusCode, 409);
       assert.equal((await get(`${pinned.path}/preview`)).json().version_id, archived.version);
       assert.deepEqual((await get(`${pinned.path}/content`)).rawPayload, original);
       await assert.rejects(attach(archived.version), /active project/);
@@ -295,6 +297,10 @@ test("共享资产按消息固定版本只读查阅", { skip: !base && "需要 T
       assert.equal(busy.statusCode, 503);
       assert.equal(busy.json().error, "asset_read_busy");
       assert.equal(busy.headers["retry-after"], "1");
+      const details = await get(sample.current);
+      assert.equal(details.statusCode, 200, details.payload);
+      assert.equal(details.json().version_id, sample.version);
+      assert.equal("content" in details.json() || "blob_uri" in details.json(), false);
       assert.equal(read.mock.callCount(), slots);
     } finally {
       release.resolve();
