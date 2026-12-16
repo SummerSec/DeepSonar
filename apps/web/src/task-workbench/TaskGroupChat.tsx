@@ -25,7 +25,6 @@ import {
 } from "../human-messages";
 import { STATUS_COLOR } from "../semantics";
 import { STATUS_LABEL } from "../ui";
-import { useHumanMessageRequest } from "../use-human-message-request";
 import {
   buildGroupChatMembers,
   buildGroupChatTimeline,
@@ -40,7 +39,7 @@ import {
   type GroupChatMember,
   type HubWakeSelectionMode,
 } from "./task-group-chat-model";
-import { GroupHubWakeModePicker, GroupTimelineCard, SelectedMemberChatPane } from "./TaskGroupChatViews";
+import { GroupDraftRequestBanner, GroupHubWakeModePicker, GroupTimelineCard, SelectedMemberChatPane, useGroupDraftRequestGuard } from "./TaskGroupChatViews";
 
 const MAX_ATTACHMENTS = 20;
 const CHAT_RAIL_COLLAPSE_KEY = "deepsonar:chat-rail-collapsed";
@@ -233,7 +232,12 @@ export function TaskGroupChat({
 
   const mention = useMemo(() => parseGroupChatMention(draft, members), [draft, members]);
   const waitingRequestJobId = mention.target?.kind === "waiting_request" ? mention.target.jobId : null;
-  const boundRequest = useHumanMessageRequest(canvasId, waitingRequestJobId);
+  const requestGuard = useGroupDraftRequestGuard({
+    canvasId,
+    nodes,
+    waitingRequestJobId,
+    hasDraftContent: mention.body.length > 0 || files.length > 0,
+  });
   const hasWaitingHuman = useMemo(() => members.some((m) => m.status === "waiting_human"), [members]);
   const offerParallelDispatch = useMemo(() => canOfferParallelHubDispatch({
     targetKind: mention.target?.kind ?? null, hasActiveHub, activeWorkerCount: activeWorkers.length, hasWaitingHuman, executionPaused,
@@ -247,7 +251,7 @@ export function TaskGroupChat({
   }, [offerParallelDispatch]);
 
   const resolvedTarget: CreateCanvasHumanMessage["target"] | null = useMemo(() => {
-    if (mention.error || !mention.target) return null;
+    if (requestGuard.guard.blocked || mention.error || !mention.target) return null;
     if (mention.target.kind === "hub") {
       return resolveHubMessageTarget({
         hasActiveHub,
@@ -257,11 +261,11 @@ export function TaskGroupChat({
       });
     }
     if (mention.target.kind === "job") return { kind: "job", node_id: mention.target.node_id };
-    return boundRequest.target;
-  }, [boundRequest.target, groupHubMode, hasActiveHub, mention.error, mention.target, offerParallelDispatch, parallelDispatch, selectedResumeHub?.jobId]);
+    return requestGuard.matchedRequestTarget;
+  }, [groupHubMode, hasActiveHub, mention.error, mention.target, offerParallelDispatch, parallelDispatch, requestGuard.guard.blocked, requestGuard.matchedRequestTarget, selectedResumeHub?.jobId]);
 
   const canSendGroup = Boolean(
-    projectId && resolvedTarget && mention.body.length >= 1 && mention.body.length <= HUMAN_MESSAGE_MAX_LENGTH && !busy,
+    projectId && resolvedTarget && !requestGuard.guard.blocked && mention.body.length >= 1 && mention.body.length <= HUMAN_MESSAGE_MAX_LENGTH && !busy,
   );
 
   const insertMention = (handle: string) => {
@@ -293,7 +297,7 @@ export function TaskGroupChat({
   };
 
   const submitGroupMessage = async () => {
-    if (!canSendGroup || !projectId || !resolvedTarget) return;
+    if (!canSendGroup || !projectId || !resolvedTarget || requestGuard.guard.blocked) return;
     setBusy(true);
     setFeedback({ tone: "info", text: files.length ? `正在上传 0 / ${files.length} 个附件…` : "正在写入群聊消息账本…" });
     let messageId: string;
@@ -343,6 +347,7 @@ export function TaskGroupChat({
       registerAwakenedHub(normalized);
       setDraft("");
       setFiles([]);
+      requestGuard.reset();
       setParallelDispatch(false);
       const targetJobHasActiveAttempt = Boolean(
         (created.target_job_id
@@ -634,18 +639,20 @@ export function TaskGroupChat({
                 />
               )}
 
-              {waitingRequestJobId && (
-                <div className="ds-pi-composer-request">
-                  <span className="font-mono text-[10px] uppercase text-amber-400">绑定人工请求</span>
-                  <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--text)]">
-                    {boundRequest.status === "loading"
-                      ? "正在核对当前请求版本…"
-                      : boundRequest.error
-                        ? `读取失败：${boundRequest.error}`
-                        : boundRequest.request?.payload.reason ?? "回复后将由平台核验并恢复该运行"}
-                  </span>
-                </div>
-              )}
+              <GroupDraftRequestBanner
+                waitingRequestJobId={waitingRequestJobId}
+                boundStatus={requestGuard.bound.status}
+                boundError={requestGuard.bound.error}
+                boundReason={requestGuard.bound.request?.payload.reason}
+                hasBoundTarget={Boolean(requestGuard.bound.target)}
+                showRetry={feedback?.tone === "error"}
+                guard={requestGuard.guard}
+                canRepurposeOrdinary={Boolean(mention.target && !mention.error)}
+                busy={busy}
+                onRetry={requestGuard.bound.retry}
+                onConfirmChanged={requestGuard.confirmChanged}
+                onConfirmEnded={requestGuard.confirmEnded}
+              />
 
               {files.length > 0 && (
                 <div className="ds-pi-composer-files">

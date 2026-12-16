@@ -544,3 +544,55 @@ export function canOfferParallelHubDispatch(input: {
     && !input.executionPaused
   );
 }
+
+export interface GroupDraftRequestRef {
+  jobId: string;
+  request_id: string;
+  expected_revision: number;
+}
+
+export interface GroupDraftRequestLock {
+  jobId: string;
+  request: GroupDraftRequestRef | null;
+}
+
+export type GroupDraftRequestGuard =
+  | { blocked: false; kind: "none" }
+  | { blocked: true; kind: "changed" }
+  | { blocked: true; kind: "ended" };
+
+/** Derive a stable version key from open human intervention nodes for the waiting Job so A→B replacement re-reads authority. */
+export function waitingRequestVersionForJob(nodes: readonly CanvasNode[], jobId: string | null): string | undefined {
+  if (!jobId) return undefined;
+  const versions = nodes
+    .filter((node) => node.node_type === "human" && !node.body_json?.message_id
+      && (node.job_id ?? (typeof node.body_json?.job_id === "string" ? node.body_json.job_id : null)) === jobId
+      && isPendingHumanIntervention(node))
+    .map((node) => `${node.id}:${node.updated_at}`)
+    .sort();
+  return versions.length > 0 ? versions.join("|") : undefined;
+}
+
+/**
+ * Guard a group-chat draft that was started while targeting a waiting_human request.
+ * Prevents silently redirecting the draft to a replacement request/revision or downgrading to a generic Hub/Job message.
+ */
+export function evaluateGroupDraftRequestGuard(input: {
+  lock: GroupDraftRequestLock | null;
+  hasDraftContent: boolean;
+  waitingRequestJobId: string | null;
+  boundTarget: Extract<CreateCanvasHumanMessage["target"], { kind: "request" }> | null;
+}): GroupDraftRequestGuard {
+  const { lock, hasDraftContent, waitingRequestJobId, boundTarget } = input;
+  if (!hasDraftContent || !lock) return { blocked: false, kind: "none" };
+  if (!waitingRequestJobId) return { blocked: true, kind: "ended" };
+  if (waitingRequestJobId !== lock.jobId) return { blocked: true, kind: "changed" };
+  if (
+    lock.request
+    && boundTarget
+    && (boundTarget.request_id !== lock.request.request_id || boundTarget.expected_revision !== lock.request.expected_revision)
+  ) {
+    return { blocked: true, kind: "changed" };
+  }
+  return { blocked: false, kind: "none" };
+}

@@ -11,12 +11,14 @@ import {
   canOfferParallelHubDispatch,
   describeHubResumeHint,
   describeHumanMessageTargetStage,
+  evaluateGroupDraftRequestGuard,
   filterGroupChatTimeline,
   formatHubResumeFeedback,
   mergeOptimisticHubJobs,
   parseGroupChatMention,
   resolveHubMessageTarget,
   resolveNextChannelAfterHubSend,
+  waitingRequestVersionForJob,
 } from "./task-group-chat-model";
 import { GroupTimelineCard } from "./TaskGroupChatViews";
 
@@ -498,4 +500,71 @@ test("dual-mode Hub target builder and archived Hub composer expose fresh vs res
     allowWakeHub: true,
   }));
   assert.match(dshHtml, /DSH 不支持原生会话导入/);
+});
+
+test("evaluateGroupDraftRequestGuard and waitingRequestVersionForJob detect A->B replacement, revision bump, and wait-ended (#1670)", () => {
+  const openA = makeNode({ id: "h-a", node_type: "human", job_id: "hub-1", status: "open", title: "问题 A", updated_at: "2026-12-16T12:00:00.000Z" });
+  const openB = makeNode({ id: "h-b", node_type: "human", job_id: "hub-1", status: "open", title: "问题 B", updated_at: "2026-12-16T12:05:00.000Z" });
+  assert.equal(waitingRequestVersionForJob([openA], "hub-1"), "h-a:2026-12-16T12:00:00.000Z");
+  assert.notEqual(
+    waitingRequestVersionForJob([openA], "hub-1"),
+    waitingRequestVersionForJob([openB], "hub-1"),
+  );
+  assert.equal(waitingRequestVersionForJob([openA], null), undefined);
+
+  const lockA = { jobId: "hub-1", request: { jobId: "hub-1", request_id: "req-a", expected_revision: 0 } };
+  assert.deepEqual(
+    evaluateGroupDraftRequestGuard({
+      lock: lockA,
+      hasDraftContent: true,
+      waitingRequestJobId: "hub-1",
+      boundTarget: { kind: "request", request_id: "req-a", expected_revision: 0 },
+    }),
+    { blocked: false, kind: "none" },
+  );
+  assert.deepEqual(
+    evaluateGroupDraftRequestGuard({
+      lock: lockA,
+      hasDraftContent: true,
+      waitingRequestJobId: "hub-1",
+      boundTarget: { kind: "request", request_id: "req-b", expected_revision: 0 },
+    }),
+    { blocked: true, kind: "changed" },
+  );
+  assert.deepEqual(
+    evaluateGroupDraftRequestGuard({
+      lock: lockA,
+      hasDraftContent: true,
+      waitingRequestJobId: "hub-1",
+      boundTarget: { kind: "request", request_id: "req-a", expected_revision: 1 },
+    }),
+    { blocked: true, kind: "changed" },
+  );
+  assert.deepEqual(
+    evaluateGroupDraftRequestGuard({
+      lock: lockA,
+      hasDraftContent: true,
+      waitingRequestJobId: "hub-2",
+      boundTarget: { kind: "request", request_id: "req-b", expected_revision: 0 },
+    }),
+    { blocked: true, kind: "changed" },
+  );
+  assert.deepEqual(
+    evaluateGroupDraftRequestGuard({
+      lock: { jobId: "hub-1", request: null },
+      hasDraftContent: true,
+      waitingRequestJobId: null,
+      boundTarget: null,
+    }),
+    { blocked: true, kind: "ended" },
+  );
+  assert.deepEqual(
+    evaluateGroupDraftRequestGuard({
+      lock: lockA,
+      hasDraftContent: false,
+      waitingRequestJobId: null,
+      boundTarget: null,
+    }),
+    { blocked: false, kind: "none" },
+  );
 });
