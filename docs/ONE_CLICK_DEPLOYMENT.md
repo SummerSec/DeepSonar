@@ -336,7 +336,7 @@ docker compose -p deepsonar --env-file deploy/.env \
 
 1. **镜像来源固定为官方 Release 清单**：受控维护 `upgrade check/apply --to vX.Y.Z`（或 `--catalog` 指定的同一份官方清单副本）直接读取目标版本 GitHub Release 附件 `runtime-image-registry.json` 中的同版本不可变平台镜像引用；切勿以 `vX.Y.Z` tag 里的 `deploy/.env.example` 作为版本真相源。
 2. **开始维护前核对实际生效的宿主 Compose（含全部覆盖文件）**：更换镜像不会自动替换宿主机上的 Compose 文件。例如 #1604 对 `backup` 服务排除非 `public` schema 的修复位于宿主机 `deploy/docker-compose.prod.yml`；若宿主仍保留旧版 Compose 或自定义覆盖文件覆盖了 `backup` / `scheduler` / `postgres` 片段，升级后旧配置会继续生效。执行 `upgrade check` 前，先对照目标版本仓库中的 `deploy/docker-compose*.yml` 更新宿主机编排文件，并用 `docker compose -p deepsonar --env-file deploy/.env -f ... config` 核对最终合并结果（含所有 `-f` 覆盖文件）确已生效。
-3. **同时同步 PostgreSQL 探针（#1663）**。把目标版本的 [postgres-ready.sh](../deploy/postgres-ready.sh) 与 Compose 一并复制到宿主机 `deploy/`。检查它是非空文件，确认生效配置将它只读挂入 PostgreSQL 且 `create_host_path: false`。若该路径已是目录，先查明来源并妥善保留内容，再恢复正确文件。运行 `deploy.sh check` 或 `deploy.ps1 check` 核对，缺文件时先停止部署。既有容器需在维护窗口核对备份和数据卷后按新配置重建，单独重启或切换角色不会更换探针。升级和回滚进行中不要替换已绑定的文件。
+3. **同时同步 PostgreSQL 探针（#1663）**。把目标版本的 [postgres-ready.sh](../deploy/postgres-ready.sh) 与 Compose 一并复制到宿主机 `deploy/`。检查它是非空文件，并核对全部覆盖文件中探针来源和只读挂载，源配置须设 `create_host_path: false`。若该路径已是目录，先查明来源并妥善保留内容，再恢复正确文件。运行 `deploy.sh check` 或 `deploy.ps1 check` 核对，缺文件时先停止部署。既有容器需在维护窗口核对备份和数据卷后按新配置重建，单独重启或切换角色不会更换探针。**独立 host 模式可能使用匿名卷**，须先按[重建前的数据核对说明](../deploy/README.md#postgresql-就绪检查1663)确认原数据可接回，禁止直接 `down` 后 `up` 或挂接空卷。升级和回滚进行中不要替换已绑定的文件。
 4. **激活后必须以「新归档产出且可独立恢复」收口**：升级激活完成后，除 `/api/health` 就绪外，必须确认生成新的 `deepsonar-*.sql.gz` 备份归档并在独立空库恢复核验通过，不能以容器已启动代替。
 
 **受控维护边界**：

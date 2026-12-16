@@ -29,6 +29,8 @@ DEEPSONAR_IMAGE_ADMISSION_IMAGE=<registry>/deepsonar-image-admission@sha256:<dig
 
 部署时保留 Compose 文件旁的 `postgres-ready.sh`，以只读方式挂入容器。既有容器在按新配置重建后才采用新探针。只切换业务角色或重启旧容器不会替换检查命令。请在维护窗口核对数据卷和备份后安排重建，保留原数据卷及旧角色的 `NOLOGIN` 状态。升级或回滚进行中不要替换绑定的 Compose 文件。
 
+**host 模式重建前先确认数据位置。** [独立 host 配置](docker-compose.opensandbox.host.yml) 默认只挂载探针脚本，未显式挂载 PostgreSQL 数据目录。没有额外覆盖文件时，数据可能在匿名卷上。生产 Compose 的命名卷演练不覆盖这种情况。[Docker Compose 文档](https://docs.docker.com/reference/cli/docker/compose/down/#description)说明，执行 `down` 后再 `up` 不会自动接回匿名卷。不要用这组命令直接替换容器，也不要改接空命名卷。先核对运行容器的 `PGDATA` 和 `Mounts`，记录原卷标识或宿主路径，验证备份可恢复。无法确认新容器会使用原数据时，停止重建。
+
 验收时使用部署实际的项目名和全部 `-f` 文件核对合并配置中的脚本来源与数据卷。重建后对照运行容器的挂载和 `Healthcheck.Test`，确认仍使用原卷且已加载新探针。连续多轮健康检查后，核对数据库日志没有探针登录拒绝，应用能读到原有数据，新生成的备份也包含这些数据。维护升级控制器不会代为重建 PostgreSQL 容器。
 
 ## 受控升级与中断恢复（#740）
