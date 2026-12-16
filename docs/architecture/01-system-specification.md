@@ -462,7 +462,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：Canvas 节点/边变化必须进入 durable change log；向运行中 Worker 广播必须先记录 planned，再记录 injected/failed/unknown，不得因进程崩溃把未知投递当作已成功或自动重复注入。
 - **决策来源**：实时 bus 只能加速，数据库和 evidence 才能补读和审计。
-- **实现状态**：as-built。`canvas_broadcasts` 保存 effect_id、payload sha 和投递状态。订阅绑定原 Attempt，发送前的建账事务遇到可恢复数据库冲突时有界重试（#1664）；运行尾段在关闭 stdin 前同步摘除入站广播与人工消息订阅，仅写前本地明确证明 0 字节未发送（订阅已失效或 `stdinClosed`）时结算为 `failed` / `settled(external_effect=false)`，发后与落库失败仍保持 `unknown`（#1671）。
+- **实现状态**：as-built。`canvas_broadcasts` 保存 effect_id、payload sha 和投递状态。订阅绑定原 Attempt，发送前的建账事务遇到可恢复数据库冲突时有界重试（#1664）；运行尾段在关闭 stdin 前同步摘除入站广播与人工消息订阅，仅写前经宿主不可伪造品牌证明 0 字节未发送（订阅已失效或 `StdinClosedBeforeWriteError`，且人工消息未写入任何工作区附件）时结算为 `failed` / `settled(external_effect=false)`，已写工作区附件、伪造错误、发后与落库失败仍保持 `unknown`（#1671）。
 - **代码入口**：[Canvas updates](../../apps/scheduler/src/canvas-updates.ts)、[Canvas delta](../../apps/scheduler/src/canvas-delta.ts)、[broadcast contract](../../apps/scheduler/src/domains/canvas/broadcast-contract.ts)。
 - **验证证据**：`pnpm ci:unit:recovery`、`pnpm ci:unit:web-facts`、`pnpm ci:unit:canvas-facts`、`pnpm ci:integration:canvas-lifecycle`。
 
