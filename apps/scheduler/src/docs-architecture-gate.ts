@@ -92,18 +92,19 @@ const QUOTED_EXAMPLE_SPAN_RE = /(?:禁止(?:使用|写)|(?:正|反|引用)?示�
  * 检出缺少核对基线（日期或 main SHA）的「本 PR 基线默认 N / 当前默认 N」写法。
  * 与 docs/architecture/11-engineering-specs.md §5 保持一致：
  * 写出具体可变数字时同句必须注明 YYYY-MM-DD 或 main <sha>；不复制数字时才可仅链接代码或权威文档。
- * 仅剥离显式标注的带引号示例/禁写片段，绝不跳过同一行或同一句中的正常正文；
+ * 按标点拆分子句前，先剥离整行中显式标注的完整带引号示例/禁写片段，
+ * 既避免引号内分号/句号截断示例造成误报，也不跳过同一行或同一句中的正常正文；
  * 匹配前剥离行内反引号与星号强调，避免 `5` 或 **5** 绕过检出。
  */
 export function findUnattributedDefaultNumbers(markdown: string): string[] {
   const hits: string[] = [];
   for (const line of stripMarkdownFences(markdown).split("\n")) {
-    for (const clause of line.split(/[。！？；;]/)) {
-      const withoutExamples = clause.replace(QUOTED_EXAMPLE_SPAN_RE, "");
-      const normalized = withoutExamples.replace(/[`*]/g, "");
+    const withoutExamples = line.replace(QUOTED_EXAMPLE_SPAN_RE, " ");
+    for (const clause of withoutExamples.split(/[。！？；;]/)) {
+      const normalized = clause.replace(/[`*]/g, "");
       const matches = [...normalized.matchAll(UNATTRIBUTED_DEFAULT_RE)];
       if (!matches.length) continue;
-      if (BASELINE_ATTRIBUTION_RE.test(withoutExamples)) continue;
+      if (BASELINE_ATTRIBUTION_RE.test(clause)) continue;
       for (const match of matches) hits.push(match[0]);
     }
   }
