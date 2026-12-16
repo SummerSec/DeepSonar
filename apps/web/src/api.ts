@@ -1,4 +1,8 @@
-import type { FindingInconclusiveBody, FindingVerificationControl } from "@deepsonar/shared-types";
+import {
+  assetFacets, type AssetClassification, type AssetClassificationChanges, type AssetClassificationDetail,
+  type AssetFacet, type AssetSelections, type FindingInconclusiveBody, type FindingVerificationControl,
+} from "@deepsonar/shared-types";
+import { AssetWriteError } from "./shared-asset-display";
 /** 调度器 API 类型与请求（vite proxy /api → :3100） */
 
 import type { PlatformClaimsStatus } from "./platform-claims";
@@ -225,6 +229,8 @@ export interface Project {
 }
 
 export interface SharedAsset {
+  version_origin: "human" | "agent" | "system";
+  classification: AssetClassification;
   id: string;
   scope_type: "platform" | "project" | "finding";
   project_id: string | null;
@@ -246,7 +252,10 @@ export interface SharedAsset {
   updated_at?: string;
 }
 
+export type SavedAsset = SharedAsset & { classification: AssetClassificationDetail };
+
 export interface SharedAssetPreview {
+  version_id: string;
   id: string;
   logical_key: string;
   version: number;
@@ -308,6 +317,16 @@ export function attachmentPath(owner: AttachmentOwner, versionId: string) {
   return "reportId" in owner
     ? `/reports/${encodeURIComponent(owner.reportId)}/citations/${version}`
     : `/canvases/${encodeURIComponent(owner.canvasId)}/messages/${encodeURIComponent(owner.messageId)}/attachments/${version}`;
+}
+
+export type SharedAssetFilter = Partial<AssetSelections> & { query?: string; unclassified?: AssetFacet; match?: "suggested" };
+type SharedAssetQuery = SharedAssetFilter & { limit?: number; offset?: number };
+export type AssetVersionGuard = Pick<SharedAsset, "id" | "version" | "metadata_etag">;
+
+export interface SharedAssetCorrection {
+  version_id: string;
+  expected_classification_revision: number;
+  classification_changes: AssetClassificationChanges;
 }
 
 export interface SharedAssetUpdateBody {
@@ -2177,11 +2196,33 @@ async function getTaskReport(path: string): Promise<TaskReport> {
   return res.json() as Promise<TaskReport>;
 }
 
+async function readDirectory(path: string) {
+  const res = await fetch(`/api${path}`, { headers: authHeaders(), cache: "no-store" });
+  if (res.status === 401 || res.status === 403) throw new AssetReadError("当前账号无权查看这个文件目录。");
+  if (!res.ok) throw new AssetReadError("目录暂时无法加载。", "retry");
+  return res.json() as Promise<SharedAssetPage>;
+}
+
+function directoryQuery(page: SharedAssetQuery) {
+  const params = new URLSearchParams();
+  for (const key of ["query", "unclassified", "match", "offset", "limit"] as const) {
+    if (page[key] != null && page[key] !== "") params.set(key, String(page[key]));
+  }
+  for (const key of assetFacets) for (const value of page[key] ?? []) params.append(key, value);
+  return params.size ? `?${params}` : "";
+}
+
+async function writeAsset(path: string, method: "POST" | "PATCH", headers: Record<string, string>, body: File | string) {
+  const res = await fetch(`/api${path}`, { method, headers: { ...authHeaders(), ...headers }, body });
+  if (!res.ok) throw new AssetWriteError(res.status, await res.json().catch(() => null));
+  return res.json() as Promise<SavedAsset>;
+}
+
 async function uploadSharedAsset(path: string, file: File, key: string, labels: Record<string, string> = {}): Promise<SharedAsset> {
   const headers: Record<string, string> = {
-    ...authHeaders(),
     "content-type": "application/octet-stream",
-    "x-asset-key": key,
+    "x-asset-key": encodeURIComponent(key),
+    "x-asset-key-encoding": "percent",
   };
   if (file.type) headers["x-asset-content-type"] = file.type;
   if (Object.keys(labels).length) {
@@ -2190,9 +2231,7 @@ async function uploadSharedAsset(path: string, file: File, key: string, labels: 
       (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
     );
   }
-  const res = await fetch(`/api${path}`, { method: "POST", headers, body: file });
-  if (!res.ok) throw new Error(await responseErrorDetail(res));
-  return res.json() as Promise<SharedAsset>;
+  return writeAsset(path, "POST", headers, file);
 }
 
 /**
@@ -2870,12 +2909,12 @@ export const api = {
     if (!response.ok) throw Object.assign(new Error("词法检索读取失败"), { status: response.status });
     return response.json() as Promise<FindingLexicalSearchResult>;
   },
-  projectSharedAssets: (projectId: string, page: { query?: string; limit?: number; offset?: number } = {}) =>
-    get<SharedAssetPage>(`/projects/${projectId}/shared-assets${qs({ query: page.query, limit: page.limit?.toString(), offset: page.offset?.toString() })}`),
-  findingSharedAssets: (findingId: string, page: { query?: string; limit?: number; offset?: number } = {}) =>
-    get<SharedAssetPage>(`/findings/${findingId}/shared-assets${qs({ query: page.query, limit: page.limit?.toString(), offset: page.offset?.toString() })}`),
-  platformSharedAssets: (page: { query?: string; limit?: number; offset?: number } = {}) =>
-    get<SharedAssetPage>(`/platform/shared-assets${qs({ query: page.query, limit: page.limit?.toString(), offset: page.offset?.toString() })}`),
+  projectSharedAssets: (projectId: string, page: SharedAssetQuery = {}) =>
+    readDirectory(`/projects/${projectId}/shared-assets${directoryQuery(page)}`),
+  findingSharedAssets: (findingId: string, page: SharedAssetQuery = {}) =>
+    readDirectory(`/findings/${findingId}/shared-assets${directoryQuery(page)}`),
+  platformSharedAssets: (page: SharedAssetQuery = {}) =>
+    readDirectory(`/platform/shared-assets${directoryQuery(page)}`),
   sharedAssetPolicy: (projectId: string) => get<SharedAssetPolicy>(`/projects/${projectId}/shared-assets/policy`),
   updateSharedAssetPolicy: (projectId: string, platform_enabled: boolean) =>
     send<SharedAssetPolicy>("PATCH", `/projects/${projectId}/shared-assets/policy`, { platform_enabled }),
@@ -2885,16 +2924,26 @@ export const api = {
     uploadSharedAsset(`/findings/${findingId}/shared-assets`, file, key, labels),
   uploadPlatformSharedAsset: (file: File, key: string, labels?: Record<string, string>) =>
     uploadSharedAsset("/platform/shared-assets", file, key, labels),
-  previewSharedAsset: async (asset: SharedAsset) => {
-    const res = await readAsset(`/shared-assets/${asset.id}/preview`);
+  sharedAssetDetails: async (id: string, signal?: AbortSignal) =>
+    (await readAsset(`/shared-assets/${id}`, signal)).json() as Promise<SavedAsset>,
+  previewSharedAsset: async (asset: SharedAsset, signal?: AbortSignal) => {
+    const res = await readAsset(`/shared-assets/${asset.id}/preview`, signal);
     const preview = await res.json() as SharedAssetPreview;
-    if (preview.version !== asset.version || preview.content_sha256 !== asset.content_sha256 ||
-        preview.metadata_etag !== asset.metadata_etag) {
+    if (preview.version_id !== asset.version_id || preview.version !== asset.version || preview.content_sha256 !== asset.content_sha256) {
       throw new AssetReadError("文件或说明已更新，请刷新目录后重新选择。", "refresh");
     }
     return preview;
   },
-  updateSharedAsset: (id: string, body: SharedAssetUpdateBody) => send<SharedAsset>("PATCH", `/shared-assets/${id}`, body),
+  correctSharedAsset: (id: string, body: SharedAssetCorrection) =>
+    writeAsset(`/shared-assets/${id}/classification`, "PATCH", { "content-type": "application/json" }, JSON.stringify(body)),
+  updateSharedAsset: (id: string, body: SharedAssetUpdateBody) =>
+    writeAsset(`/shared-assets/${id}`, "PATCH", { "content-type": "application/json" }, JSON.stringify(body)),
+  uploadSharedAssetVersion: (asset: AssetVersionGuard, file: File) =>
+    writeAsset(`/shared-assets/${asset.id}/versions`, "POST", {
+      "content-type": "application/octet-stream",
+      "x-expected-version": String(asset.version),
+      "x-asset-content-type": file.type || "application/octet-stream",
+    }, file),
   deleteSharedAsset: async (id: string) => {
     try {
       return await send<SharedAssetDeleteResult>("DELETE", `/shared-assets/${id}`);

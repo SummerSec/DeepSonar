@@ -1,0 +1,298 @@
+import assert from "node:assert/strict";
+import test, { type TestContext } from "node:test";
+import { JSDOM } from "jsdom";
+import { act, useState } from "react";
+import { api, AssetReadError, type SavedAsset, type SharedAsset, type SharedAssetCorrection, type SharedAssetPreview } from "./api";
+import { AssetWriteError } from "./shared-asset-display";
+
+async function setup(t: TestContext) {
+  const dom = new JSDOM("<div id='root'></div>", { url: "http://127.0.0.1" });
+  const { document, HTMLElement, Node } = dom.window;
+  const globals = { window: dom.window, document, HTMLElement, Node, IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = new Map(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { value, configurable: true });
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(document.getElementById("root")!);
+  t.after(() => {
+    act(() => root.unmount());
+    dom.window.close();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  });
+  const button = (name: string) => [...document.querySelectorAll("button")].find((b) =>
+    (b.getAttribute("aria-label") ?? b.textContent?.replace("✓", "").trim()) === name);
+  const click = async (name: string) => {
+    const b = button(name);
+    assert.ok(b && !b.disabled, name + "应可用");
+    await act(async () => { b.focus(); b.click(); });
+  };
+  return { dom, document, root, button, click };
+}
+
+type Sample = SharedAssetPreview & Pick<SavedAsset, "classification" | "labels_json">;
+
+function preview(version: number, domains: ("web" | "mobile" | "iot")[] = [], revision = 1): Sample {
+  return {
+    id: "file", version_id: `version-${version}`, version, metadata_etag: String(version), logical_key: "订单.txt",
+    labels_json: {}, total_bytes: 6, preview_bytes: 6, content: "说明", content_type: "text/plain",
+    content_sha256: "a".repeat(64), previewable: true, truncated: false, format: "text", reason: null,
+    classification: {
+      suggestions: { domains: [], kinds: [], platforms: [] },
+      domains, kinds: [], platforms: [], revision, rule_revision: 1, pending: false, corrected: domains.length > 0,
+      observations: { format: "text", evidence: "unknown", domains: [], kinds: [], platforms: [] },
+      corrections: domains.length ? { domains: { add: domains, remove: [] } } : {},
+    },
+  };
+}
+
+function asAsset(data: Sample): SavedAsset {
+  return { ...data, scope_type: "project", project_id: "project", finding_id: null, origin: "human", version_origin: "human", immutable: true,
+    status: "active", current_version: data.version, bytes: data.total_bytes, created_by_job_id: null, created_at: "" };
+}
+
+test("撤回选择后不移除他人的更正，核对新版后仍能按修订撤销", async (t) => {
+  const { root, click, button, document } = await setup(t);
+  const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
+  const initial = preview(1);
+  const latest = preview(2, ["web"], 2);
+  const written: SharedAssetCorrection[] = [];
+  t.mock.method(api, "sharedAssetDetails", async () => asAsset(latest)).mock.mockImplementationOnce(async () => asAsset(initial));
+  t.mock.method(api, "correctSharedAsset", async (_: string, input: SharedAssetCorrection) => {
+    written.push(input);
+    if (written.length === 1) throw new AssetWriteError(409, { error: "asset_version_conflict", current_version: 2 });
+    return asAsset(written.length === 2 ? preview(2, ["web", "mobile"], 3) : preview(2, ["web"], 4));
+  });
+  function Drawer() {
+    const [asset, setAsset] = useState<SharedAsset>(asAsset(initial));
+    return <SharedAssetDetailDrawer asset={asset} writable onUpdated={setAsset}
+      onRefresh={() => {}} onClose={() => {}} onDeleted={() => {}} />;
+  }
+  await act(async () => root.render(<Drawer />));
+  await click("更正分类");
+  await click("Web");
+  await click("Web");
+  await click("移动端");
+  await click("保存分类");
+  assert.equal(document.activeElement?.getAttribute("role"), "alert");
+  assert.ok(button("保存分类")?.disabled);
+  await click("查看最新内容");
+  assert.equal(written.length, 1);
+  assert.equal(button("Web")?.getAttribute("aria-pressed"), "true");
+  assert.equal(button("移动端")?.getAttribute("aria-pressed"), "true");
+  await click("保存分类");
+  assert.equal(written[1].version_id, latest.version_id);
+  assert.equal(written[1].expected_classification_revision, 2);
+  assert.deepEqual(written[1].classification_changes, { domains: { add: ["web", "mobile"], remove: [] } });
+  await click("撤销更正");
+  assert.equal(written[2].expected_classification_revision, 3);
+  assert.deepEqual(written[2].classification_changes, { domains: { add: ["web"], remove: [] } });
+});
+
+test("恢复自动判断只清除当时的人工值，并发更正保留", async (t) => {
+  const { root, click, button } = await setup(t);
+  const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
+  const initial = preview(1, ["web"], 2);
+  t.mock.method(api, "sharedAssetDetails", async () => asAsset(preview(1, ["web", "iot"], 3)))
+    .mock.mockImplementationOnce(async () => asAsset(initial));
+  t.mock.method(api, "correctSharedAsset", async () => { throw new AssetWriteError(409, { error: "asset_classification_conflict" }); });
+  await act(async () => root.render(<SharedAssetDetailDrawer asset={asAsset(initial)} writable
+    onRefresh={() => {}} onClose={() => {}} onDeleted={() => {}} onUpdated={() => {}} />));
+  await click("更正分类"); await click("领域恢复自动判断"); await click("保存分类"); await click("查看最新内容");
+  assert.equal(button("Web")?.getAttribute("aria-pressed"), "false");
+  assert.equal(button("IoT")?.getAttribute("aria-pressed"), "true");
+});
+
+test("建议未被自动选中，采纳、恢复和排除分别提交；文件移出结果时回到本目录搜索框", async (t) => {
+  const { root, click, button, document } = await setup(t);
+  const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
+  const initial = preview(1);
+  initial.classification.observations.kinds = ["api"];
+  initial.classification.suggestions.kinds = ["api"];
+  t.mock.method(api, "sharedAssetDetails", async () => asAsset(initial));
+  const written: SharedAssetCorrection[] = [];
+  t.mock.method(api, "correctSharedAsset", async (_: string, input: SharedAssetCorrection) => {
+    written.push(input);
+    const next = preview(1, [], 1 + written.length);
+    const kinds = input.classification_changes.kinds;
+    next.classification.observations.kinds = ["api"];
+    if (kinds) {
+      next.classification.corrections.kinds = kinds;
+      next.classification.kinds = kinds.add;
+    } else next.classification.suggestions.kinds = ["api"];
+    return asAsset(next);
+  });
+  function Directory() {
+    const [open, setOpen] = useState(false);
+    const [listed, setListed] = useState(true);
+    return <section className="asset-directory">
+      <div className="asset-search"><input aria-label="搜索文件" /></div>
+      {listed && <button onClick={() => setOpen(true)}>查看文件</button>}
+      {open && <SharedAssetDetailDrawer asset={asAsset(initial)} writable onUpdated={() => setListed(false)}
+        onRefresh={() => {}} onClose={() => setOpen(false)} onDeleted={() => {}} />}
+    </section>;
+  }
+  await act(async () => root.render(<Directory />));
+  await click("查看文件");
+  await click("更正分类");
+  assert.equal(button("接口定义")?.getAttribute("aria-pressed"), "false");
+  await click("采纳接口定义建议");
+  assert.equal(button("接口定义")?.getAttribute("aria-pressed"), "true");
+  await click("保存分类");
+  await click("更正分类"); await click("资料类型恢复自动判断"); await click("保存分类");
+  await click("更正分类"); await click("排除接口定义建议"); await click("保存分类");
+  assert.deepEqual(written.map((entry) => entry.classification_changes), [
+    { kinds: { add: ["api"], remove: [] } }, { kinds: null }, { kinds: { add: [], remove: ["api"] } },
+  ]);
+  assert.deepEqual(written.map((entry) => entry.expected_classification_revision), [1, 2, 3]);
+  await click("关闭抽屉");
+  assert.equal(document.activeElement?.getAttribute("aria-label"), "搜索文件");
+});
+
+test("中文输入法、Esc 和遮罩不清空草稿，明确取消后才能离开编辑，查看者不能修改", async (t) => {
+  const { root, click, button, document, dom } = await setup(t);
+  const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
+  const file = preview(1);
+  t.mock.method(api, "sharedAssetDetails", async () => asAsset(file));
+  t.mock.method(api, "previewSharedAsset", async () => file);
+  const view = (writable: boolean) => <SharedAssetDetailDrawer key={String(writable)} asset={asAsset(file)}
+    writable={writable} onClose={() => {}} onRefresh={() => {}} onUpdated={() => {}} onDeleted={() => {}} />;
+  await act(async () => root.render(view(true)));
+  await click("编辑");
+  await click("编辑正文");
+  const area = document.querySelector("textarea")!;
+  const input = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value")!.set!;
+  await act(async () => {
+    input.call(area, "正在填写的正文");
+    area.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  for (const isComposing of [true, false]) {
+    await act(async () => {
+      area.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", isComposing, bubbles: true }));
+    });
+    assert.equal(document.querySelector("textarea")?.value, "正在填写的正文");
+    if (isComposing) assert.doesNotMatch(document.body.textContent!, /修改仍保留/);
+  }
+  await act(async () => document.querySelector<HTMLElement>(".theme-overlay")!.click());
+  assert.equal(document.querySelector("textarea")?.value, "正在填写的正文");
+  await click("取消");
+  await click("编辑");
+  assert.equal(document.querySelector("textarea")?.value, "说明");
+  await act(async () => root.render(view(false)));
+  for (const name of ["更正分类", "编辑", "上传新版本", "删除"]) assert.equal(button(name), undefined);
+  assert.ok(button("下载"));
+});
+
+test("更新响应丢失时原地核对，保留正文，服务端已保存则无需重发", async (t) => {
+  const { root, click, button, dom, document } = await setup(t);
+  const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
+  const file = preview(1);
+  const latest = { ...preview(2), content: "补充说明" };
+  const read = t.mock.method(api, "previewSharedAsset", async (row: SharedAsset) => row.version === 1 ? file : latest);
+  const check = t.mock.method(api, "sharedAssetDetails", async () => asAsset(latest));
+  check.mock.mockImplementationOnce(async () => asAsset(file));
+  const write = t.mock.method(api, "updateSharedAsset", async () => { throw new TypeError("连接中断"); });
+  const refresh = t.mock.fn();
+  await act(async () => root.render(<SharedAssetDetailDrawer asset={asAsset(file)} writable initialEditing
+    onRefresh={refresh} onClose={() => {}} onDeleted={() => {}} onUpdated={() => assert.fail("未收到写入回执")} />));
+  assert.equal(read.mock.callCount(), 0);
+  await click("编辑正文");
+  const area = document.querySelector("textarea")!;
+  assert.equal(document.activeElement, area);
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value")!.set!.call(area, latest.content);
+    area.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  await click("保存修改");
+  assert.equal(area.value, latest.content);
+  assert.match(document.body.textContent!, /保存结果尚未确认/);
+  assert.ok(button("保存修改")?.disabled);
+  await click("查看最新内容");
+  assert.equal(area.value, latest.content);
+  assert.match(document.body.textContent!, /当前为第 2 版.*无需再次保存/);
+  assert.ok(button("保存修改")?.disabled);
+  assert.equal(refresh.mock.callCount(), 1);
+  assert.equal(check.mock.callCount(), 2);
+  assert.equal(write.mock.callCount(), 1);
+});
+
+test("文件更新遇到网关超时仍可核对同一份已选文件，不自动重发", async (t) => {
+  const { root, click, button, dom, document } = await setup(t);
+  const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
+  const file = preview(1);
+  const selected = new dom.window.File(["文件内容"], "指南.bin");
+  t.mock.method(api, "sharedAssetDetails", async () => asAsset(file));
+  const write = t.mock.method(api, "uploadSharedAssetVersion", async () => { throw new AssetWriteError(504, null); });
+  await act(async () => root.render(<SharedAssetDetailDrawer asset={asAsset(file)} writable
+    onRefresh={() => {}} onClose={() => {}} onDeleted={() => {}} onUpdated={() => assert.fail("写入结果未知")} />));
+  await click("上传新版本");
+  const picker = document.querySelector<HTMLInputElement>("input[type=file]")!;
+  await act(async () => {
+    Object.defineProperty(picker, "files", { value: [selected] });
+    picker.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  });
+  await click("提交新版本");
+  assert.ok(button("提交新版本")?.disabled);
+  await click("查看最新内容");
+  assert.equal(document.querySelector<HTMLInputElement>("input[type=file]")?.files?.[0], selected);
+  assert.equal(button("提交新版本")?.disabled, false);
+  assert.equal(write.mock.callCount(), 1);
+  await click("取消");
+  assert.equal(write.mock.callCount(), 1);
+});
+
+test("文件详情不取原件，预览繁忙时仍能编辑摘要、更正分类和上传新版", async (t) => {
+  const { root, click, button, document } = await setup(t);
+  const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
+  const asset = asAsset(preview(2));
+  asset.origin = "agent";
+  t.mock.method(api, "sharedAssetDetails", async () => asset);
+  const read = t.mock.method(api, "previewSharedAsset", async () => {
+    throw new AssetReadError("文件读取繁忙", "retry");
+  });
+  await act(async () => root.render(<SharedAssetDetailDrawer asset={asset} writable
+    onRefresh={() => {}} onClose={() => {}} onDeleted={() => {}} onUpdated={() => {}} />));
+  assert.equal(read.mock.callCount(), 0);
+  assert.match(document.body.textContent!, /成员上传/);
+  assert.doesNotMatch(document.body.textContent!, /作业发布/);
+  await click("预览正文");
+  assert.match(document.body.textContent!, /文件读取繁忙/);
+  assert.equal(document.activeElement?.getAttribute("role"), "alert");
+  await click("更正分类");
+  assert.ok(button("Web"));
+  await click("取消");
+  await click("编辑");
+  assert.ok(document.querySelector('input[placeholder^="简述文件"]'));
+  await click("取消");
+  await click("上传新版本");
+  assert.ok(document.querySelector('input[type=file]'));
+  assert.equal(read.mock.callCount(), 1);
+});
+
+test("目录参数重复传入，中文路径只编码一次，原始文件更新不改路径", async (t) => {
+  await setup(t);
+  const seen: { url: string; headers: Headers; body: unknown }[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
+    seen.push({ url: input, headers: new Headers(init.headers), body: init.body });
+    if (init.method === "POST" && !String(input).endsWith("/versions")) return Response.json({ error: "immutable_asset_key_exists", asset_id: "file",
+      current_version: 2, metadata_etag: "etag" }, { status: 409 });
+    return Response.json({});
+  });
+  await api.projectSharedAssets("project", { domains: ["web", "iot"], kinds: ["document"], query: "说明", match: "suggested" });
+  const params = new URL(seen[0].url, "http://127.0.0.1").searchParams;
+  assert.deepEqual(params.getAll("domains"), ["web", "iot"]);
+  assert.equal(params.get("query"), "说明");
+  assert.equal(params.get("match"), "suggested");
+  const uploaded = new File(["说明"], "中文 100%.txt");
+  await assert.rejects(api.uploadProjectSharedAsset("project", uploaded, uploaded.name), (e) =>
+    e instanceof AssetWriteError && e.existing?.version === 2 && e.existing?.metadata_etag === "etag");
+  assert.equal(decodeURIComponent(seen[1].headers.get("x-asset-key")!), uploaded.name);
+  assert.equal(seen[1].headers.get("x-asset-key-encoding"), "percent");
+  await api.uploadSharedAssetVersion({ id: "file", version: 2, metadata_etag: "etag" }, uploaded);
+  assert.equal(seen[2].url, "/api/shared-assets/file/versions");
+  assert.equal(seen[2].headers.get("x-asset-key"), null);
+  assert.equal(seen[2].headers.get("x-expected-version"), "2");
+  assert.equal(seen[2].headers.get("x-expected-metadata-etag"), null);
+  assert.equal(seen[2].body, uploaded);
+});
