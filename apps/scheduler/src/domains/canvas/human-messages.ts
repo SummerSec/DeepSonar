@@ -106,10 +106,32 @@ async function loadAttachments(messageId: string): Promise<HumanMessageAttachmen
   return rows.map((row) => ({ ...row, bytes: Number(row.bytes) })) as unknown as HumanMessageAttachment[];
 }
 
+/**
+ * 仅当未写入任何工作区附件、尚未完成 sendMessage、且捕获到宿主不可伪造的写前 stdin 关闭证明时，
+ * 才允许将已建账的 `human_message` 投递结算为无外部副作用的 `failed / settled(external_effect=false)`。
+ */
+export function canSettleHumanMessageNotSent(input: {
+  sendingAttemptId: string | undefined;
+  sent: boolean;
+  attachmentCount: number;
+  workspaceAttachmentWriteStarted: boolean;
+  error: unknown;
+}): boolean {
+  return Boolean(
+    input.sendingAttemptId
+    && !input.sent
+    && input.attachmentCount === 0
+    && !input.workspaceAttachmentWriteStarted
+    && isStdinClosedBeforeWriteError(input.error),
+  );
+}
+
 export async function deliverHumanMessage(messageId: string, control?: HumanMessageRuntimeControl): Promise<HumanMessageStatus> {
   const effectId = `human_message:${messageId}`;
   let sendingAttemptId: string | undefined;
   let sent = false;
+  let attachmentCount = 0;
+  let workspaceAttachmentWriteStarted = false;
   try {
     const [message] = await sql`
       SELECT m.*, j.type AS target_job_type, a.id AS active_attempt_id,a.attempt_no,r.target_attempt_no,r.resumed_at
@@ -140,6 +162,7 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
     if (!activeControl || ((!control || message.request_id) && registered?.attemptId !== attemptId)) return "planned";
     if(message.request_id&&(!message.resumed_at||message.attempt_no!==message.target_attempt_no)) return "planned";
     const attachments = await loadAttachments(messageId);
+    attachmentCount = attachments.length;
     const inputDigest = createHash("sha256")
       .update(JSON.stringify({ id: messageId, body: message.body, attachments: attachments.map(({ version_id, content_sha256, bytes }) => ({ version_id, content_sha256, bytes })) }))
       .digest("hex");
@@ -154,6 +177,7 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
     }
 
     for (const { attachment, bytes } of attachmentBytes) {
+      workspaceAttachmentWriteStarted = true;
       await activeControl.writeWorkspaceFile(attachment.workspace_path, bytes);
     }
 
@@ -205,7 +229,13 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
     });
   } catch (error) {
     const safeError = boundedError(error);
-    const preWriteClosed = Boolean(sendingAttemptId && !sent && isStdinClosedBeforeWriteError(error));
+    const preWriteClosed = canSettleHumanMessageNotSent({
+      sendingAttemptId,
+      sent,
+      attachmentCount,
+      workspaceAttachmentWriteStarted,
+      error,
+    });
     const status: HumanMessageStatus = sendingAttemptId && !preWriteClosed ? "unknown" : "failed";
     try {
       await sql.begin(async (tx) => {

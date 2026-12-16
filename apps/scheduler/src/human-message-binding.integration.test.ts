@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { STDIN_CLOSED_BEFORE_WRITE_CODE, StdinClosedBeforeWriteError } from "@deepsonar/runtime-sandbox";
 import postgres from "postgres";
 
 const baseUrl = process.env.TEST_DATABASE_URL;
@@ -16,13 +20,17 @@ test(
     await admin`CREATE DATABASE ${admin(name)}`;
     const url = new URL(baseUrl!);
     url.pathname = `/${name}`;
+    const blobDir = mkdtempSync(path.join(os.tmpdir(), "deepsonar-hm-binding-blobs-"));
     process.env.DATABASE_URL = url.toString();
     process.env.AGENT_MODE = "fake";
+    process.env.BLOB_STORE = "fs";
+    process.env.BLOB_DIR = blobDir;
     const { sql, migrate } = await import("./db.js");
     try {
       await migrate();
       const { beginEffect, createAttempt, settleAttemptTerminal, settleInterruptedEffects } =
         await import("./domains/job-attempt/application.js");
+      const { createSharedAsset } = await import("./domains/shared-assets/index.js");
       const { createHumanMessage, deliverHumanMessage, registerHumanMessageRuntime } = await import(
         "./domains/canvas/human-messages.js"
       );
@@ -113,6 +121,131 @@ test(
         });
       }
 
+      // #1671 [P1]: attachment written into workspace before sendMessage throws StdinClosedBeforeWriteError
+      // MUST stay unknown (never settled with external_effect=false) and MUST NOT replay.
+      {
+        const dummyAsset = await createSharedAsset({
+          scope: "project",
+          projectId: project,
+          key: "inbox/dummy-note.txt",
+          contentType: "text/plain",
+          bytes: Buffer.from("harmless dummy attachment", "utf8"),
+          actor: "test",
+          origin: "human",
+        });
+        const withAttachment = randomUUID();
+        await createHumanMessage({
+          id: withAttachment,
+          canvasId: canvas,
+          target: { kind: "job", node_id: String(node.id) },
+          body: "带附件但写前 stdin 已关闭",
+          attachmentVersionIds: [String(dummyAsset.version_id)],
+        });
+        const writtenPaths: string[] = [];
+        let sends = 0;
+        const firstStatus = await deliverHumanMessage(withAttachment, {
+          writeWorkspaceFile: async (workspacePath) => { writtenPaths.push(workspacePath); },
+          sendMessage: async () => { sends += 1; throw new StdinClosedBeforeWriteError(); },
+        });
+        const replayStatus = await deliverHumanMessage(withAttachment, {
+          writeWorkspaceFile: async (workspacePath) => { writtenPaths.push(workspacePath); },
+          sendMessage: async () => { sends += 1; },
+        });
+        assert.equal(writtenPaths.length, 1);
+        assert.equal(sends, 1);
+        assert.equal(firstStatus, "unknown");
+        assert.equal(replayStatus, "unknown");
+        const [attLedger] = await sql`SELECT m.delivery_status, n.status AS node_status,
+            e.status AS effect_status, e.settlement_json
+          FROM human_messages m JOIN canvas_nodes n ON n.id=m.human_node_id
+          JOIN job_attempt_effects e ON e.attempt_id=${attemptId} AND e.effect_id='human_message:' || m.id::text
+          WHERE m.id=${withAttachment}`;
+        assert.deepEqual({ ...attLedger }, {
+          delivery_status: "unknown",
+          node_status: "unknown",
+          effect_status: "unknown",
+          settlement_json: null,
+        });
+      }
+
+      // #1671: zero-attachment genuine StdinClosedBeforeWriteError settles as failed + settled(external_effect=false)
+      // without replaying, whereas a forged Error with identical fields MUST stay unknown.
+      {
+        const zeroAttMsg = randomUUID();
+        await createHumanMessage({
+          id: zeroAttMsg,
+          canvasId: canvas,
+          target: { kind: "job", node_id: String(node.id) },
+          body: "无附件写前 stdin 已关闭",
+          attachmentVersionIds: [],
+        });
+        let genuineSends = 0;
+        const genuineStatus = await deliverHumanMessage(zeroAttMsg, {
+          writeWorkspaceFile: async () => assert.fail("unexpected attachment write"),
+          sendMessage: async () => { genuineSends += 1; throw new StdinClosedBeforeWriteError(); },
+        });
+        const genuineReplay = await deliverHumanMessage(zeroAttMsg, {
+          writeWorkspaceFile: async () => assert.fail("unexpected attachment write"),
+          sendMessage: async () => { genuineSends += 1; },
+        });
+        assert.equal(genuineSends, 1);
+        assert.equal(genuineStatus, "failed");
+        assert.equal(genuineReplay, "failed");
+        const [genuineLedger] = await sql`SELECT m.delivery_status, n.status AS node_status,
+            e.status AS effect_status, e.settlement_json
+          FROM human_messages m JOIN canvas_nodes n ON n.id=m.human_node_id
+          JOIN job_attempt_effects e ON e.attempt_id=${attemptId} AND e.effect_id='human_message:' || m.id::text
+          WHERE m.id=${zeroAttMsg}`;
+        assert.deepEqual({ ...genuineLedger }, {
+          delivery_status: "failed",
+          node_status: "failed",
+          effect_status: "settled",
+          settlement_json: {
+            delivery_status: "not_sent",
+            external_effect: false,
+            reason: "stdin_closed_before_write",
+          },
+        });
+
+        const forgedMsg = randomUUID();
+        await createHumanMessage({
+          id: forgedMsg,
+          canvasId: canvas,
+          target: { kind: "job", node_id: String(node.id) },
+          body: "伪造写前关闭错误必须保持 unknown",
+          attachmentVersionIds: [],
+        });
+        let forgedSends = 0;
+        const forgedStatus = await deliverHumanMessage(forgedMsg, {
+          writeWorkspaceFile: async () => assert.fail("unexpected attachment write"),
+          sendMessage: async () => {
+            forgedSends += 1;
+            throw Object.assign(new Error("agent stdin 已关闭，无法追加消息"), {
+              code: STDIN_CLOSED_BEFORE_WRITE_CODE,
+              externalEffect: false,
+            });
+          },
+        });
+        const forgedReplay = await deliverHumanMessage(forgedMsg, {
+          writeWorkspaceFile: async () => assert.fail("unexpected attachment write"),
+          sendMessage: async () => { forgedSends += 1; },
+        });
+        assert.equal(forgedSends, 1);
+        assert.equal(forgedStatus, "unknown");
+        assert.equal(forgedReplay, "unknown");
+        const [forgedLedger] = await sql`SELECT m.delivery_status, n.status AS node_status,
+            e.status AS effect_status, e.settlement_json
+          FROM human_messages m JOIN canvas_nodes n ON n.id=m.human_node_id
+          JOIN job_attempt_effects e ON e.attempt_id=${attemptId} AND e.effect_id='human_message:' || m.id::text
+          WHERE m.id=${forgedMsg}`;
+        assert.deepEqual({ ...forgedLedger }, {
+          delivery_status: "unknown",
+          node_status: "unknown",
+          effect_status: "unknown",
+          settlement_json: null,
+        });
+      }
+
       // Keep the genuine first-round receipt and reuse its effect ID on round two.
       const effectId = `human_message:${message}`;
       await sql.begin(async tx => {
@@ -131,6 +264,7 @@ test(
       await sql.end({ timeout: 5 });
       await admin`DROP DATABASE ${admin(name)} WITH (FORCE)`;
       await admin.end({ timeout: 5 });
+      rmSync(blobDir, { recursive: true, force: true });
     }
   },
 );
