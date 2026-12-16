@@ -41,6 +41,7 @@
 | `project_finding_identity_mappings` | Finding 字段到已登记身份来源的显式绑定 | source revision、mapping version、项目/Finding 外键及 CAS；撤销和来源变化在当前读时失效 |
 | `project_finding_relation_*` | Scheduler 所有、可重建的跨 Finding 强关系计算与来源检查点 | generation、source/identity fingerprint、rule version、read 状态和质量门；`published` 物理保持关闭 |
 | `task_reports`、`finding_reports` | 冻结输入后的版本化 Projection | 一条 scope 只有一个 active 版本；输入/输出 hash 使变化追加版本 |
+| `shared_asset_version_classifications` | `version_id` 为主键及版本外键，随版本删除。`rule_revision` 表示规则版本，`revision` 保护并发更新 | `observations_json` 只存结构依据代码和建议，`corrections_json` 按维度存增减集合。两者在资产行锁下更新，由同一事务派生 `effective_json`，其中有效集合和 `suggestions` 分开保存，供分页前筛选。缺行视为待识别，仍可按修订零更正。详见[共享文件目录](../SHARED_ASSET_BLOB_STORE.md#目录分类和更新) |
 | `shared_assets*` | 内容寻址共享资产和 Job 版本绑定 | scope、配额、版本和 Blob hash 分离；不把文件内容直接当语义事件 |
 | `workspace_snapshot_blobs`、`canvas_workspace_snapshots`、`job_workspace_snapshots` | Canvas 级三类只读工作区快照（`source_baseline`/`build_and_index_cache`/`analysis_context`）、冻结引用与活跃引用护栏（#1512） | 复合外键绑定 `(project_id, canvas_id)`；`(kind, mount_path)` 一致性检查；`job_workspace_snapshots.snapshot_id` 为 `ON DELETE RESTRICT`；撤销阻断新交付，Reaper 按宽限期与零引用回收孤儿 blob |
 | `project_knowledge_*` | 项目 Memory/Skill、不可变版本、work/assignment、proposal/evaluation/receipt、精确 grant 与 usage | 草稿/候选不进普通目录；复合项目/Job/Attempt 外键校验 provenance；版本正文留在 CAS，历史版本含 revoked 保留，不自动 GC |
