@@ -8,17 +8,23 @@ import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {
   OPENSANDBOX_ENV_KEY,
+  applyOpenSandboxEgressConfig,
   assertNoActiveOpenSandboxSandboxes,
+  backupOpenSandboxConfig,
   backupOpenSandboxData,
   ensureOpenSandboxImagePulled,
   inspectOpenSandboxContainer,
   opensandboxBackupFilename,
+  parseOpenSandboxEgressImageFromToml,
   recreateStoppedOpenSandbox,
+  restoreOpenSandboxConfig,
   restoreOpenSandboxData,
   startAndVerifyOpenSandbox,
   stopOpenSandbox,
+  validateOpenSandboxConfigMount,
   validateOpenSandboxStorageMount,
   verifyOpenSandboxBackup,
+  verifyOpenSandboxConfigBackup,
   verifyOpenSandboxContainer,
 } from './platform-upgrade-opensandbox.mjs';
 import {createMaintenanceTransport, durablePrivateWrite} from './platform-upgrade-maintenance-transport.mjs';
@@ -128,6 +134,11 @@ volumes:
   const initialContainer = inspectOpenSandboxContainer({dc, run});
   assert.equal(initialContainer?.image, SOURCE_1_3_0);
   const storageMount = validateOpenSandboxStorageMount(initialContainer.storageMounts[0]);
+  const configMount = validateOpenSandboxConfigMount(initialContainer.configMounts[0]);
+  const originalConfigBytes = await readFile(configMount.source);
+  const sourceEgressImage = parseOpenSandboxEgressImageFromToml(originalConfigBytes.toString('utf8'));
+  const targetEgressImage = `ghcr.io/summersec/deepsonar-egress@sha256:${'a'.repeat(64)}`;
+  verifyOpenSandboxContainer({dc, run, expectedImage: SOURCE_1_3_0, expectedEgressImage: sourceEgressImage});
 
   // 2. Verify zero active sandboxes, stop 1.3.0, assert real upstream SQLite DB exists, seed sentinel row, and take quiesced backup.
   assert.deepEqual(assertNoActiveOpenSandboxSandboxes({dc, run}), {stopped: false, active: 0});
@@ -157,11 +168,18 @@ print(json.dumps({"tables": tables, "schema": schema_sql, "sha": sha}))
   await verifyOpenSandboxBackup({
     run, commandEnv, schedulerImage: HELPER_TAR_IMAGE, recovery, generation, backup: backupReceipt,
   });
+  const configBackupReceipt = await backupOpenSandboxConfig({
+    configMount, recovery, generation, expectedEgressImage: sourceEgressImage, durablePrivateWrite,
+  });
+  await verifyOpenSandboxConfigBackup({
+    recovery, generation, backup: configBackupReceipt, expectedEgressImage: sourceEgressImage,
+  });
 
-  // 3. Upgrade the SAME non-empty SQLite volume from 1.3.0 -> 1.3.1 and confirm real readiness & migration.
+  // 3. Upgrade the SAME non-empty SQLite volume from 1.3.0 -> 1.3.1 + egress config rewrite and confirm real readiness & live config verification.
   await writeEnv(target131);
-  await startAndVerifyOpenSandbox({dc, run, expectedImage: target131, readyTimeoutMs: 120_000, pollIntervalMs: 1000});
-  verifyOpenSandboxContainer({dc, run, expectedImage: target131});
+  await applyOpenSandboxEgressConfig({configMount, targetEgressImage});
+  await startAndVerifyOpenSandbox({dc, run, expectedImage: target131, expectedEgressImage: targetEgressImage, readyTimeoutMs: 120_000, pollIntervalMs: 1000});
+  verifyOpenSandboxContainer({dc, run, expectedImage: target131, expectedEgressImage: targetEgressImage});
 
   // 4. Stop 1.3.1 and record migrated volume state (adding a 1.3.1-only marker write).
   stopOpenSandbox({dc, run});
@@ -217,9 +235,13 @@ print(hashlib.sha256(open("/opensandbox-data/opensandbox.db", "rb").read()).hexd
   assert.equal(restored.sqlite_verified, 1);
 
   await writeEnv(SOURCE_1_3_0);
-  recreateStoppedOpenSandbox({dc, run, expectedImage: SOURCE_1_3_0});
-  await startAndVerifyOpenSandbox({dc, run, expectedImage: SOURCE_1_3_0, readyTimeoutMs: 120_000, pollIntervalMs: 1000});
-  verifyOpenSandboxContainer({dc, run, expectedImage: SOURCE_1_3_0});
+  // Also mutate an unrelated setting before restore to verify byte-exact rollback restoration.
+  await writeFile(configMount.source, `${await readFile(configMount.source, 'utf8')}\n# unrelated-preparing-edit\n`, 'utf8');
+  await restoreOpenSandboxConfig({configMount, recovery, generation, backup: configBackupReceipt, expectedEgressImage: sourceEgressImage});
+  assert.deepEqual(await readFile(configMount.source), originalConfigBytes, 'rollback must restore original config.toml byte-for-byte');
+  recreateStoppedOpenSandbox({dc, run, expectedImage: SOURCE_1_3_0, forceRecreate: true});
+  await startAndVerifyOpenSandbox({dc, run, expectedImage: SOURCE_1_3_0, expectedEgressImage: sourceEgressImage, readyTimeoutMs: 120_000, pollIntervalMs: 1000});
+  verifyOpenSandboxContainer({dc, run, expectedImage: SOURCE_1_3_0, expectedEgressImage: sourceEgressImage});
 
   stopOpenSandbox({dc, run});
   const afterRollback = JSON.parse(inspectVolumeSql(storageMount, SOURCE_1_3_0, `

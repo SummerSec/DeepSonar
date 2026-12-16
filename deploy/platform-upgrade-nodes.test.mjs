@@ -1,22 +1,29 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, writeFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createManagedNodeRunner, validateNodeInventory, NODE_ACTOR_BOOTSTRAP } from "./platform-upgrade-nodes.mjs";
+import { maintenanceHostAdapter } from "./platform-upgrade-maintenance-host.mjs";
+import { EGRESS_CONFIG_CHECK_PY, OPENSANDBOX_ENV_KEY, parseOpenSandboxEgressImageFromToml } from "./platform-upgrade-opensandbox.mjs";
+import { PREFLIGHT_RESULT_SCHEMA } from "./platform-upgrade-preflight.mjs";
 
 const generation = "12345678-1234-1234-1234-123456789abc";
 const digest = `sha256:${"a".repeat(64)}`;
 const token = "fixture-generation-token-not-production";
 const images = Object.fromEntries(["scheduler", "web", "image-admission"].map(key => [key, `ghcr.io/summersec/deepsonar-${key}@${digest}`]));
-async function fixture(kind = "worker", { withPreflight = false, initialOpenSandboxImage = null, opensandboxMounts = [], onBinaryRun } = {}) {
+async function fixture(kind = "worker", { withPreflight = false, initialOpenSandboxImage = null, opensandboxMounts = [], opensandboxConfigPath = null, onBinaryRun } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "managed-node-"));
   await writeFile(join(directory, "compose.yml"), "services: {}\n");
   const node = { id: "fixture", kind, ssh_host: "fixture@managed.example", directory, project: `managed-fixture-${directory.split("/").at(-1).toLowerCase()}`, compose_files: ["compose.yml"] };
   const services = kind === "worker" ? ["worker-agent", "opensandbox"] : ["scheduler", "web", "image-admission"];
   const calls = [];
   const binaryCalls = [];
+  const cachedImages = new Set();
+  const opensandboxConfigAbs = opensandboxConfigPath ? join(directory, opensandboxConfigPath) : null;
+  let liveWorkerConfigText = null;
   let rows = initialOpenSandboxImage ? [{
     Id: "2".repeat(64),
     Config: {
@@ -25,14 +32,39 @@ async function fixture(kind = "worker", { withPreflight = false, initialOpenSand
       Image: initialOpenSandboxImage,
     },
     State: { Running: true },
-    Mounts: opensandboxMounts,
+    Mounts: [
+      ...opensandboxMounts,
+      ...(opensandboxConfigAbs ? [{ Type: "bind", Source: opensandboxConfigAbs, Destination: "/etc/opensandbox/config.toml", RW: false }] : []),
+    ],
   }] : [];
   let failUp = false;
   let lastEnvelope;
   const run = async args => {
     calls.push(args);
+    if (args[0] === "image" && args[1] === "inspect") {
+      if (!cachedImages.has(args[2])) throw new Error("image not cached");
+      return "";
+    }
+    if (args[0] === "pull") {
+      cachedImages.add(args[1]);
+      return "";
+    }
     if (args[0] === "inspect") return JSON.stringify(rows);
-    if (args[0] === "exec") return JSON.stringify({ version: "0.5.7", schema_version: 60, generation, runtime_role: "candidate_role", phase: "preparing", unrelated: "must-not-leak" });
+    if (args[0] === "exec") {
+      if (args.includes("/app/.venv/bin/python3")) {
+        const osRow = rows.find(row => row.Config.Labels["com.docker.compose.service"] === "opensandbox");
+        const cfgMount = osRow?.Mounts?.find(m => m.Destination === "/etc/opensandbox/config.toml");
+        const text = liveWorkerConfigText ?? (cfgMount ? await readFile(cfgMount.Source, "utf8") : "");
+        const imgMatch = text.match(/image\s*=\s*"([^"]+)"/);
+        const bytes = Buffer.from(text, "utf8");
+        return JSON.stringify({
+          image: imgMatch?.[1] ?? "",
+          sha256: createHash("sha256").update(bytes).digest("hex"),
+          bytes_base64: bytes.toString("base64"),
+        });
+      }
+      return JSON.stringify({ version: "0.5.7", schema_version: 60, generation, runtime_role: "candidate_role", phase: "preparing", unrelated: "must-not-leak" });
+    }
     assert.equal(args[0], "compose");
     assert.ok(args.includes(node.project));
     assert.ok(args.includes(directory));
@@ -40,7 +72,12 @@ async function fixture(kind = "worker", { withPreflight = false, initialOpenSand
       services: {
         ...Object.fromEntries(services.map(service => [service, {
           ...(service === "worker-agent" ? { image: "node:22-bookworm-slim@sha256:f32b81066cde10a75dbac96646099533316d94bac4150c55da1636e1f0ffdc46" } : {}),
-          ...(service === "opensandbox" && opensandboxMounts.length ? { volumes: [{ type: "volume", target: "/var/lib/opensandbox" }] } : {}),
+          ...(service === "opensandbox" && (opensandboxMounts.length || opensandboxConfigPath) ? {
+            volumes: [
+              ...(opensandboxMounts.length ? [{ type: "volume", target: "/var/lib/opensandbox" }] : []),
+              ...(opensandboxConfigPath ? [{ type: "bind", source: opensandboxConfigPath, target: "/etc/opensandbox/config.toml", read_only: true }] : []),
+            ],
+          } : {}),
           environment: service === "worker-agent" ? { DEEPSONAR_WORKER_NODE_ID: node.id } : service === "scheduler" ? { DATABASE_URL: "postgres://old:old@remote-db:5432/original?sslmode=require" } : {},
         }])),
         ...(withPreflight ? { "opensandbox-resource-preflight": { image: initialOpenSandboxImage ?? "docker.io/opensandbox/server@sha256:" + "0".repeat(64) } } : {}),
@@ -55,10 +92,15 @@ async function fixture(kind = "worker", { withPreflight = false, initialOpenSand
       rows = services.map((service, i) => {
         const entry = overlay.services[service] ?? {};
         const prev = rows.find(row => row.Config.Labels["com.docker.compose.service"] === service);
+        const overlayMounts = (entry.volumes ?? []).map(volume => ({ Type: "bind", Source: volume.source, Destination: volume.target, RW: !volume.read_only }));
+        if (service === "opensandbox") {
+          const nextCfg = overlayMounts.find(m => m.Destination === "/etc/opensandbox/config.toml");
+          if (nextCfg) liveWorkerConfigText = null;
+        }
         return { Id: String(i + 1).repeat(64), Config: {
           Labels: { "com.docker.compose.project": node.project, "com.docker.compose.project.working_dir": directory, "com.docker.compose.service": service },
           Env: Object.entries(entry.environment ?? {}).map(([key, value]) => `${key}=${value.replaceAll("$$", "$")}`), Image: entry.image ?? prev?.Config.Image,
-        }, State: { Running: true }, Mounts: service === "opensandbox" ? opensandboxMounts : (entry.volumes ?? []).map(volume => ({ Type: "bind", Source: volume.source, Destination: volume.target, RW: !volume.read_only })) };
+        }, State: { Running: true }, Mounts: service === "opensandbox" ? [...opensandboxMounts, ...overlayMounts] : overlayMounts };
       });
       return "";
     }
@@ -82,6 +124,7 @@ async function fixture(kind = "worker", { withPreflight = false, initialOpenSand
     return module.execute(envelope.request, { run, runBinary });
   } });
   return { directory, node, inventory, runner, calls, binaryCalls, rows: () => rows, envelope: () => lastEnvelope,
+    setLiveWorkerConfigText: value => { liveWorkerConfigText = value; },
     failUp: value => { failUp = value; }, cleanup: () => rm(directory, { recursive: true, force: true }) };
 }
 const workerRequest = { id: "fixture", generation, version: "0.5.7", generationToken: token, workerScript: "// trusted worker candidate\n", workerContract: "// trusted worker contract\n" };
@@ -361,4 +404,330 @@ test('worker rollback fails closed when switched worker is missing backup receip
     assert.equal(f4.calls.filter(args => args.includes("up")).length, upsBefore, 'failed worker restore must never start old image');
     assert.equal(f4.rows().every(row => !row.State.Running), true, 'worker services must remain stopped');
   } finally { await f4.cleanup(); }
+});
+
+test('worker preparation syncs OpenSandbox egress config via generation overlay, pre-pulls egress digest, binds rollback to node actual pre-upgrade source (not old scheduler default), and rejects unsupported or drifted sources before stop', async () => {
+  const sourceOs = `docker.io/opensandbox/server@sha256:${"1".repeat(64)}`;
+  const oldSchedulerDefaultEgress = `ghcr.io/summersec/deepsonar-egress@sha256:${"2".repeat(64)}`;
+  const workerActualSourceEgress = `ghcr.io/summersec/deepsonar-egress@sha256:${"3".repeat(64)}`;
+  const targetEgress = `ghcr.io/summersec/deepsonar-egress@sha256:${"4".repeat(64)}`;
+  const rollbackGen = "44444444-4444-4444-8444-444444444444";
+  const f = await fixture("worker", {
+    initialOpenSandboxImage: sourceOs,
+    opensandboxMounts: [{ Type: "volume", Name: "worker_opensandbox-data", Destination: "/var/lib/opensandbox" }],
+    opensandboxConfigPath: "config.toml",
+  });
+  try {
+    const workerOriginalConfig = `[server]\nport = 8080\n\n[egress]\nimage = "${workerActualSourceEgress}"  # worker-specific official pin\ndisable_ipv6 = false\n`;
+    await writeFile(join(f.directory, "config.toml"), workerOriginalConfig);
+
+    // 1. Pre-stop inspectSource reads worker's actual running egress digest and exact config SHA-256 without stopping containers.
+    const inspected = await f.runner.inspectSource({ id: "fixture", generation });
+    assert.equal(inspected.opensandbox_image, sourceOs);
+    assert.equal(inspected.opensandbox_egress_image, workerActualSourceEgress);
+    assert.equal(inspected.opensandbox_config_sha256, createHash("sha256").update(workerOriginalConfig).digest("hex"));
+    assert.equal(f.calls.some(args => args.includes("stop")), false);
+
+    // 2. Host config drift vs running container MUST fail closed before stopping containers.
+    f.setLiveWorkerConfigText(workerOriginalConfig);
+    await writeFile(join(f.directory, "config.toml"), workerOriginalConfig.replace("disable_ipv6 = false", "disable_ipv6 = true"));
+    await assert.rejects(() => f.runner.inspectSource({ id: "fixture", generation }), /differs from running container/);
+    await assert.rejects(
+      () => f.runner.prepareWorker({ ...workerRequest, opensandboxImage: sourceOs, opensandboxEgressImage: targetEgress }),
+      /differs from running container/,
+    );
+    assert.equal(f.calls.some(args => args.includes("stop")), false);
+    await writeFile(join(f.directory, "config.toml"), workerOriginalConfig);
+    f.setLiveWorkerConfigText(null);
+
+    // 3. Expected source digest mismatch or unsupported candidate digest MUST fail closed before stopping containers.
+    await assert.rejects(
+      () => f.runner.prepareWorker({ ...workerRequest, opensandboxImage: sourceOs, opensandboxEgressImage: "mirror.example/deepsonar-egress:latest" }),
+      /candidate opensandbox egress digest/,
+    );
+    await assert.rejects(
+      () => f.runner.prepareWorker({
+        ...workerRequest, opensandboxImage: sourceOs, opensandboxEgressImage: targetEgress,
+        expectedSourceOpensandboxEgressImage: oldSchedulerDefaultEgress,
+      }),
+      /disagrees with expected pre-upgrade source/,
+    );
+    assert.equal(f.calls.some(args => args.includes("stop")), false);
+
+    // 4. Forward prepare binds to workerActualSourceEgress (NOT oldSchedulerDefaultEgress), preserves custom disable_ipv6=false, and persists exact source backup.
+    const result = await f.runner.prepareWorker({
+      ...workerRequest,
+      opensandboxImage: sourceOs,
+      opensandboxEgressImage: targetEgress,
+      expectedSourceOpensandboxEgressImage: workerActualSourceEgress,
+      expectedSourceOpensandboxConfigSha256: inspected.opensandbox_config_sha256,
+    });
+    assert.equal(result.opensandbox_egress_image, targetEgress);
+    assert.equal(result.previous_opensandbox_egress_image, workerActualSourceEgress);
+    assert.equal(result.opensandbox_egress_source_sha256, inspected.opensandbox_config_sha256);
+    assert.ok(f.calls.some(args => args[0] === "pull" && args[1] === targetEgress));
+    const genConfigPath = join(f.directory, ".upgrade", generation, "opensandbox-config.toml");
+    assert.equal((await stat(genConfigPath)).mode & 0o777, 0o600);
+    const writtenConfig = await readFile(genConfigPath, "utf8");
+    assert.ok(writtenConfig.includes(`image = "${targetEgress}"`));
+    assert.ok(writtenConfig.includes("disable_ipv6 = false"));
+    assert.equal(result.opensandbox_config_sha256, createHash("sha256").update(writtenConfig).digest("hex"));
+    assert.deepEqual(await f.runner.inspect({ id: "fixture", generation }), result);
+    // Idempotent retry of same generation stays stable after container switched to generation overlay.
+    assert.deepEqual(await f.runner.prepareWorker({
+      ...workerRequest,
+      opensandboxImage: sourceOs,
+      opensandboxEgressImage: targetEgress,
+      expectedSourceOpensandboxEgressImage: workerActualSourceEgress,
+      expectedSourceOpensandboxConfigSha256: inspected.opensandbox_config_sha256,
+    }), result);
+
+    // Tampered generation config must fail inspect.
+    await writeFile(genConfigPath, `[egress]\nimage = "${workerActualSourceEgress}"\n`);
+    await assert.rejects(() => f.runner.inspect({ id: "fixture", generation }), /opensandbox config bytes or readonly mount mismatch/);
+    await writeFile(genConfigPath, writtenConfig);
+
+    // 5. Rollback attempting to switch worker onto oldSchedulerDefaultEgress instead of workerActualSourceEgress MUST fail closed before compose up.
+    const upsBeforeBadRb = f.calls.filter(args => args.includes("up")).length;
+    await assert.rejects(() => f.runner.prepareWorker({
+      ...workerRequest,
+      generation: rollbackGen,
+      version: "0.5.6",
+      opensandboxImage: sourceOs,
+      opensandboxEgressImage: oldSchedulerDefaultEgress,
+      restoreOpensandboxEgressFromGeneration: generation,
+    }), /disagrees with node actual pre-upgrade source/);
+    assert.equal(f.calls.filter(args => args.includes("up")).length, upsBeforeBadRb);
+
+    // 6. Rollback bound to workerActualSourceEgress restores EXACT original worker config bytes byte-for-byte.
+    const rb = await f.runner.prepareWorker({
+      ...workerRequest,
+      generation: rollbackGen,
+      version: "0.5.6",
+      opensandboxImage: sourceOs,
+      opensandboxEgressImage: workerActualSourceEgress,
+      restoreOpensandboxEgressFromGeneration: generation,
+    });
+    assert.equal(rb.opensandbox_egress_image, workerActualSourceEgress);
+    const rbConfig = await readFile(join(f.directory, ".upgrade", rollbackGen, "opensandbox-config.toml"));
+    assert.deepEqual(rbConfig, Buffer.from(workerOriginalConfig, "utf8"));
+  } finally { await f.cleanup(); }
+});
+
+test('worker inspectSource rejects unsupported custom egress mirror before any container stop', async () => {
+  const sourceOs = `docker.io/opensandbox/server@sha256:${"1".repeat(64)}`;
+  const f = await fixture("worker", {
+    initialOpenSandboxImage: sourceOs,
+    opensandboxMounts: [{ Type: "volume", Name: "worker_opensandbox-data", Destination: "/var/lib/opensandbox" }],
+    opensandboxConfigPath: "config.toml",
+  });
+  try {
+    await writeFile(join(f.directory, "config.toml"), `[egress]\nimage = "mirror.corp/deepsonar-egress@sha256:${"9".repeat(64)}"\n`);
+    await assert.rejects(() => f.runner.inspectSource({ id: "fixture", generation }), /\[egress\]\.image is unsupported/);
+    assert.equal(f.calls.some(args => args.includes("stop")), false);
+  } finally { await f.cleanup(); }
+});
+
+test('maintenanceHostAdapter binds remote worker rollback to node actual official egress digest rather than old scheduler default, and blocks unsupported worker before stop', async t => {
+  const TARGET_OS = `docker.io/opensandbox/server@sha256:${"2".repeat(64)}`;
+  const OLD_SCHED_EGRESS = `ghcr.io/summersec/deepsonar-egress@sha256:${"3".repeat(64)}`;
+  const TARGET_EGRESS = `ghcr.io/summersec/deepsonar-egress@sha256:${"4".repeat(64)}`;
+  const WORKER_ACTUAL_EGRESS = `ghcr.io/summersec/deepsonar-egress@sha256:${"5".repeat(64)}`;
+  const SRC_SCHED = `ghcr.io/summersec/deepsonar-scheduler@sha256:${"a".repeat(64)}`;
+  const TGT_SCHED = `ghcr.io/summersec/deepsonar-scheduler@sha256:${"b".repeat(64)}`;
+  const SRC_WEB = `ghcr.io/summersec/deepsonar-web@sha256:${"c".repeat(64)}`;
+  const TGT_WEB = `ghcr.io/summersec/deepsonar-web@sha256:${"d".repeat(64)}`;
+  const SRC_ADM = `ghcr.io/summersec/deepsonar-image-admission@sha256:${"e".repeat(64)}`;
+  const TGT_ADM = `ghcr.io/summersec/deepsonar-image-admission@sha256:${"f".repeat(64)}`;
+  const GEN = "11111111-1111-4111-8111-111111111111";
+  const makeToml = (img, disableIpv6 = true) => `[server]\nport = 8080\n\n[egress]\nimage = "${img}"\ndisable_ipv6 = ${disableIpv6 ? "true" : "false"}\n`;
+  const liveJson = text => {
+    const buf = Buffer.isBuffer(text) ? text : Buffer.from(text, "utf8");
+    return Buffer.from(JSON.stringify({ image: parseOpenSandboxEgressImageFromToml(buf.toString("utf8")), sha256: createHash("sha256").update(buf).digest("hex"), bytes_base64: buf.toString("base64") }));
+  };
+
+  const directory = await mkdtemp(join(tmpdir(), "maint-worker-egress-"));
+  const workerDir = await mkdtemp(join(tmpdir(), "maint-worker-node-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  t.after(() => rm(workerDir, { recursive: true, force: true }));
+  const envPath = join(directory, ".env");
+  const hostConfigPath = join(directory, "config.toml");
+  const hostConfig = makeToml(OLD_SCHED_EGRESS, true);
+  await writeFile(hostConfigPath, hostConfig);
+  const workerConfigPath = join(workerDir, "config.toml");
+  const workerOrigConfig = makeToml(WORKER_ACTUAL_EGRESS, false);
+  await writeFile(workerConfigPath, workerOrigConfig);
+  await writeFile(join(workerDir, "compose.yml"), "services: {}\n");
+  const sourceValues = { DEEPSONAR_VERSION: "0.8.9", DEEPSONAR_SCHEDULER_IMAGE: SRC_SCHED, DEEPSONAR_WEB_IMAGE: SRC_WEB, DEEPSONAR_IMAGE_ADMISSION_IMAGE: SRC_ADM };
+  const targetValues = { DEEPSONAR_VERSION: "0.8.10", DEEPSONAR_SCHEDULER_IMAGE: TGT_SCHED, DEEPSONAR_WEB_IMAGE: TGT_WEB, DEEPSONAR_IMAGE_ADMISSION_IMAGE: TGT_ADM };
+  await writeFile(envPath, [...Object.entries(sourceValues).map(([k, v]) => `${k}=${v}`), `${OPENSANDBOX_ENV_KEY}=${TARGET_OS}`, "DEEPSONAR_DATABASE_USER=deepsonar", "DEEPSONAR_DATABASE_PASSWORD=source_pw", "DEEPSONAR_DATABASE_NAME=deepsonar"].join("\n") + "\n");
+
+  const workerNode = { id: "worker-1", kind: "worker", ssh_host: "ops@worker.example", directory: workerDir, project: "worker-proj", compose_files: ["compose.yml"] };
+  const nodesPath = join(directory, "nodes.json");
+  await writeFile(nodesPath, JSON.stringify({ nodes: [workerNode] }));
+
+  const workerCached = new Set();
+  const workerCalls = [];
+  let workerRows = [{
+    Id: "2".repeat(64),
+    Config: { Labels: { "com.docker.compose.project": workerNode.project, "com.docker.compose.project.working_dir": workerDir, "com.docker.compose.service": "opensandbox" }, Env: [], Image: TARGET_OS },
+    State: { Running: true },
+    Mounts: [{ Type: "volume", Name: "w_os_data", Destination: "/var/lib/opensandbox" }, { Type: "bind", Source: workerConfigPath, Destination: "/etc/opensandbox/config.toml", RW: false }],
+  }];
+  const nodeTransport = async ({ envelope }) => {
+    const mod = await import(`data:text/javascript;base64,${Buffer.from(envelope.module).toString("base64")}`);
+    return mod.execute(envelope.request, {
+      run: async args => {
+        workerCalls.push(args);
+        if (args[0] === "image" && args[1] === "inspect") { if (!workerCached.has(args[2])) throw new Error("miss"); return ""; }
+        if (args[0] === "pull") { workerCached.add(args[1]); return ""; }
+        if (args[0] === "inspect") return JSON.stringify(workerRows);
+        if (args[0] === "exec" && args.includes("/app/.venv/bin/python3")) {
+          const m = workerRows.find(r => r.Config.Labels["com.docker.compose.service"] === "opensandbox")?.Mounts.find(x => x.Destination === "/etc/opensandbox/config.toml");
+          return liveJson(await readFile(m.Source)).toString();
+        }
+        if (args.includes("config") && args.includes("--format")) {
+          return JSON.stringify({ name: workerNode.project, services: {
+            "worker-agent": { image: "node:22-bookworm-slim@sha256:f32b81066cde10a75dbac96646099533316d94bac4150c55da1636e1f0ffdc46", environment: { DEEPSONAR_WORKER_NODE_ID: "worker-1" } },
+            opensandbox: { image: TARGET_OS, volumes: [{ type: "volume", target: "/var/lib/opensandbox" }, { type: "bind", source: workerConfigPath, target: "/etc/opensandbox/config.toml", read_only: true }] },
+          } });
+        }
+        if (args.includes("ps")) return workerRows.map(r => r.Id).join("\n");
+        if (args.includes("stop")) { for (const r of workerRows) r.State.Running = false; return ""; }
+        if (args.includes("up")) {
+          const ov = JSON.parse(await readFile(args[args.lastIndexOf("--file") + 1], "utf8"));
+          workerRows = ["worker-agent", "opensandbox"].map((svc, idx) => {
+            const entry = ov.services[svc] ?? {};
+            const ovMounts = (entry.volumes ?? []).map(v => ({ Type: "bind", Source: v.source, Destination: v.target, RW: !v.read_only }));
+            return {
+              Id: String(idx + 1).repeat(64),
+              Config: { Labels: { "com.docker.compose.project": workerNode.project, "com.docker.compose.project.working_dir": workerDir, "com.docker.compose.service": svc }, Env: Object.entries(entry.environment ?? {}).map(([k, v]) => `${k}=${v.replaceAll("$$", "$")}`), Image: entry.image ?? TARGET_OS },
+              State: { Running: true },
+              Mounts: svc === "opensandbox" ? [{ Type: "volume", Name: "w_os_data", Destination: "/var/lib/opensandbox" }, ...ovMounts] : ovMounts,
+            };
+          });
+          return "";
+        }
+        if (args.includes("config")) return "";
+        throw new Error(`unexpected worker docker: ${args.join(" ")}`);
+      },
+      runBinary: () => Buffer.from(""),
+    });
+  };
+
+  const roles = new Map([["deepsonar", { oid: 10, name: "deepsonar", login: true, inherit: true, superuser: true, createdb: true, createrole: true, replication: false, bypassrls: false, marker: null }]]);
+  const handleFenceSql = (conn, sql) => {
+    if (conn?.username && (!roles.has(conn.username) || !roles.get(conn.username).login)) throw new Error("refused");
+    if (sql.includes("json_agg(json_build_object('oid',oid")) return Buffer.from(JSON.stringify([{ value: [...roles.values()] }]));
+    if (sql.includes("json_build_object('id',system_identifier::text)")) return Buffer.from(JSON.stringify([{ value: { id: "741234567890" } }]));
+    if (sql.includes("json_build_object('runtimeRoleOid'")) return Buffer.from(JSON.stringify([{ value: { runtimeRoleOid: 10, clusterSystemIdentifier: "741234567890" } }]));
+    if (sql.includes("FROM pg_subscription") || sql.includes("FROM pg_stat_activity") || sql.includes("FROM pg_prepared_xacts") || sql.includes("FROM pg_auth_members")) return Buffer.from(JSON.stringify([{ value: 0 }]));
+    if (sql.includes("has_schema_privilege")) return Buffer.from(JSON.stringify([{ value: false }]));
+    const ca = sql.match(/CREATE ROLE "([^"]+)" LOGIN SUPERUSER.*COMMENT ON ROLE "[^"]+" IS E'([^']+)'/s);
+    if (ca) { roles.set(ca[1], { oid: 20, name: ca[1], login: true, inherit: false, superuser: true, createdb: false, createrole: false, replication: false, bypassrls: false, marker: ca[2] }); return Buffer.from(JSON.stringify([{ value: true }])); }
+    const cr = sql.match(/CREATE ROLE "([^"]+)" NOLOGIN NOINHERIT.*COMMENT ON ROLE "[^"]+" IS E'([^']+)'/s);
+    if (cr) { roles.set(cr[1], { oid: 30 + roles.size, name: cr[1], login: false, inherit: false, superuser: false, createdb: false, createrole: false, replication: false, bypassrls: false, marker: cr[2] }); return Buffer.from(JSON.stringify([{ value: true }])); }
+    const gl = sql.match(/ALTER ROLE "([^"]+)" LOGIN;/); if (gl && roles.has(gl[1])) { roles.get(gl[1]).login = true; return Buffer.from(JSON.stringify([{ value: true }])); }
+    const rv = sql.match(/ALTER ROLE "([^"]+)" NOLOGIN; COMMENT ON ROLE "[^"]+" IS E'([^']+)'/); if (rv && roles.has(rv[1])) { roles.get(rv[1]).login = false; roles.get(rv[1]).marker = rv[2]; return Buffer.from(JSON.stringify([{ value: true }])); }
+    const af = sql.match(/ALTER ROLE "([^"]+)" NOLOGIN/); if (af && roles.has(af[1])) { Object.assign(roles.get(af[1]), { login: false, createdb: false, createrole: false, replication: false, bypassrls: false }); return Buffer.from(JSON.stringify([{ value: true }])); }
+    if (sql.includes("pg_terminate_backend") || sql.includes("REVOKE") || sql.includes("GRANT")) return Buffer.from(JSON.stringify([{ value: true }]));
+    return null;
+  };
+
+  const osState = { image: TARGET_OS, running: true, liveConfigText: hostConfig };
+  const hostCached = new Set();
+  let envTextCache = await readFile(envPath, "utf8");
+  let claimsPaused = false, claimsReason = null, rollbackGeneration = null, rollbackRole = null, sourceActivationComment = null, phase = "preparing";
+  const OS_ID = "9".repeat(64), PG_ID = "8".repeat(64), SC_ID = "7".repeat(64), WB_ID = "6".repeat(64), AD_ID = "5".repeat(64);
+  const run = (args, input, _env = {}, allowed = [0]) => {
+    if (args[0] === "compose") {
+      const subIdx = args.findIndex(tok => ["config", "ps", "stop", "up", "exec"].includes(tok));
+      const sub = args[subIdx], rest = args.slice(subIdx + 1);
+      if (sub === "config") {
+        const cur = readFileSync(envPath, "utf8");
+        const u = cur.match(/^DEEPSONAR_DATABASE_USER=(.*)$/m)?.[1] || "deepsonar", p = cur.match(/^DEEPSONAR_DATABASE_PASSWORD=(.*)$/m)?.[1] || "source_pw", d = cur.match(/^DEEPSONAR_DATABASE_NAME=(.*)$/m)?.[1] || "deepsonar";
+        return Buffer.from(JSON.stringify({ services: { postgres: {}, scheduler: { environment: { DATABASE_URL: `postgres://${u}:${p}@postgres:5432/${d}`, AGENT_MODE: "real", SANDBOX_PROVIDER: "opensandbox" } }, opensandbox: { image: TARGET_OS } } }));
+      }
+      if (sub === "ps") return Buffer.from({ postgres: PG_ID, opensandbox: OS_ID, scheduler: SC_ID, web: WB_ID, "image-admission": AD_ID }[rest.at(-1)]);
+      if (sub === "stop") { if (rest.includes("opensandbox")) osState.running = false; return Buffer.from(""); }
+      if (sub === "up") { if (rest.includes("opensandbox")) { osState.liveConfigText = readFileSync(hostConfigPath, "utf8"); osState.running = !rest.includes("--no-start"); } envTextCache = readFileSync(envPath, "utf8"); return Buffer.from(""); }
+      if (sub === "exec") {
+        if (rest.includes("opensandbox") && rest.includes("/etc/opensandbox/management-health.py")) return Buffer.from("");
+        if (rest.includes("opensandbox") && rest.includes(EGRESS_CONFIG_CHECK_PY)) return liveJson(osState.liveConfigText);
+        if (rest.includes("opensandbox")) return Buffer.from(JSON.stringify({ ok: true, active: 0 }));
+        if (rest.includes("scheduler")) { const cur = readFileSync(envPath, "utf8"); return Buffer.from(JSON.stringify({ ok: true, ready: !claimsPaused, maintenance: claimsPaused, maintenance_ready: claimsPaused, upgrade_generation: cur.match(/^DEEPSONAR_UPGRADE_GENERATION=(.*)$/m)?.[1], version: cur.match(/^DEEPSONAR_VERSION=(.*)$/m)?.[1] })); }
+        if (rest.includes("web")) return Buffer.from("");
+      }
+    }
+    if (args[0] === "image" && args[1] === "inspect") return allowed.length > 1 ? { stdout: Buffer.from(""), status: hostCached.has(args[2]) ? 0 : 1 } : Buffer.from("");
+    if (args[0] === "pull") { hostCached.add(args[1]); return Buffer.from(""); }
+    if (args[0] === "inspect") {
+      const id = args.at(-1);
+      if (args.includes("{{.HostConfig.NetworkMode}}")) return Buffer.from("bridge");
+      if (args.includes("{{.Config.Image}}")) return Buffer.from({ [SC_ID]: envTextCache.includes(TGT_SCHED) ? TGT_SCHED : SRC_SCHED, [WB_ID]: envTextCache.includes(TGT_WEB) ? TGT_WEB : SRC_WEB, [AD_ID]: envTextCache.includes(TGT_ADM) ? TGT_ADM : SRC_ADM }[id]);
+      if (args.includes("{{json .Config.Env}}")) { const cur = readFileSync(envPath, "utf8"); return Buffer.from(JSON.stringify([`DATABASE_URL=postgres://${cur.match(/^DEEPSONAR_DATABASE_USER=(.*)$/m)?.[1]}:${cur.match(/^DEEPSONAR_DATABASE_PASSWORD=(.*)$/m)?.[1]}@postgres:5432/${cur.match(/^DEEPSONAR_DATABASE_NAME=(.*)$/m)?.[1]}`, `DEEPSONAR_UPGRADE_GENERATION=${cur.match(/^DEEPSONAR_UPGRADE_GENERATION=(.*)$/m)?.[1]}`])); }
+      if (id === OS_ID) return Buffer.from(JSON.stringify([{ Id: OS_ID, Config: { Image: osState.image }, State: { Running: osState.running, Restarting: false }, Mounts: [{ Type: "volume", Name: "deepsonar_opensandbox-data", Destination: "/var/lib/opensandbox" }, { Type: "bind", Source: hostConfigPath, Destination: "/etc/opensandbox/config.toml" }] }]));
+    }
+    if (args[0] === "exec" && args.includes("pg_dump")) return Buffer.from("PGDMP-fixture");
+    if (args[0] === "exec" && args.includes("pg_restore")) return Buffer.from("TABLE DATA public global_settings\nTABLE DATA public schema_meta\n");
+    if (args[0] === "run") {
+      if (args.includes("/app/apps/scheduler/dist/platform-upgrade-schema-cli.js")) { const r = { schema: "deepsonar.schema-upgrade-result/v1", ok: true, plan: { plan_hash: "3".repeat(64), source_schema_version: 85, target_schema_version: 85, target_sql_sha256: "4".repeat(64), risks: [], blocking_errors: [] } }; return allowed.length > 1 ? { stdout: Buffer.from(JSON.stringify(r)), status: 0 } : Buffer.from(JSON.stringify(r)); }
+      if (args.includes("/app/apps/scheduler/dist/platform-upgrade-preflight-cli.js")) { const r = { schema: PREFLIGHT_RESULT_SCHEMA, ok: true, blocking_errors: [], coverage: [], not_checked: [] }; return allowed.length > 1 ? { stdout: Buffer.from(JSON.stringify(r)), status: 0 } : Buffer.from(JSON.stringify(r)); }
+      if (args.includes("-e") && String(args.at(-1)).includes("opensandbox-version.js")) return Buffer.from(JSON.stringify({ serverImage: TARGET_OS, egressImage: args.includes(SRC_SCHED) ? OLD_SCHED_EGRESS : TARGET_EGRESS }));
+      if (args.includes("-e") && String(args.at(-1)).includes("worker-register.mjs")) return Buffer.from(JSON.stringify({ script: "// worker\n", contract: "// contract\n" }));
+      if (args.includes("-e") && String(args.at(-1)).includes("schema.sql")) return Buffer.from("4".repeat(64));
+      if (input) {
+        const { connection, sql } = JSON.parse(input);
+        const fr = handleFenceSql(connection, sql); if (fr) return fr;
+        if (sql.includes("'claims_paused'")) return Buffer.from(JSON.stringify([{ value: { claims_paused: claimsPaused, reason: claimsReason, drained: true, in_flight: { total: 0 }, effect_pending_attempts: 0, unknown_effect_attempts: 0 } }]));
+        if (sql.includes("FROM runtime_image_scans")) return Buffer.from(JSON.stringify([{ value: JSON.stringify({ active: 0, stale: 0 }) }]));
+        if (sql.includes("FROM worker_nodes WHERE kind='remote'") && sql.includes("json_agg")) return Buffer.from(JSON.stringify([{ value: ["worker-1"] }]));
+        if (sql.includes("SELECT id,platform_version,deployment_generation")) return Buffer.from(JSON.stringify([{ id: "worker-1", platform_version: "0.8.9", deployment_generation: rollbackGeneration, status: "online", protocol_version: 1, fresh: true }]));
+        if (sql.includes("pg_control_system")) return Buffer.from(JSON.stringify([{ value: "741234567890" }]));
+        if (sql.includes("shobj_description")) return Buffer.from(JSON.stringify([{ value: sourceActivationComment }]));
+        if (sql.includes("COMMENT ON DATABASE")) { sourceActivationComment = sql.match(/COMMENT ON DATABASE "[^"]+" IS '(.+)'; COMMIT;/s)[1].replaceAll("''", "'"); claimsPaused = false; claimsReason = null; phase = "active"; return Buffer.from("[]"); }
+        if (sql.includes("AS old_role_login")) return Buffer.from(JSON.stringify([{ schema_version: 85, claims_paused: claimsPaused, old_role_login: false, runtime_login: true, runtime_superuser: false, phase, generation: rollbackGeneration, runtime_role: rollbackRole, target_version: "0.8.9" }]));
+        if (sql.includes("SELECT rolcanlogin")) return Buffer.from(JSON.stringify([{ value: false }]));
+        if (sql.includes("EXISTS(SELECT 1 FROM pg_database") || sql.includes("EXISTS(SELECT 1 FROM pg_roles")) return Buffer.from(JSON.stringify([{ value: false }]));
+        if (sql.includes("to_regclass('public.platform_upgrade_state')")) return Buffer.from(JSON.stringify([{ value: true }]));
+        if (sql.includes("claims_paused AND claims_pause_reason='platform_upgrade'")) return Buffer.from(JSON.stringify([{ value: claimsPaused && claimsReason === "platform_upgrade" }]));
+        if (sql.includes("UPDATE platform_upgrade_state SET phase=")) { phase = "preparing"; const gm = sql.match(/generation='([^']+)'/); if (gm && gm[1] !== GEN) rollbackGeneration = gm[1]; return Buffer.from("[]"); }
+        return Buffer.from(JSON.stringify([{ value: true }]));
+      }
+    }
+    throw new Error(`unhandled docker: ${args.join(" ")}`);
+  };
+
+  const io = maintenanceHostAdapter({ directory, nodes: nodesPath, nodeTransport, run, readyTimeoutMs: 5000, readyIntervalMs: 10 });
+  const target = { version: "0.8.10", schema_version: 85, values: targetValues };
+
+  await writeFile(workerConfigPath, makeToml(`mirror.corp/deepsonar-egress@sha256:${"9".repeat(64)}`));
+  const badPlan = await io.plan(target);
+  assert.ok(badPlan.blocking_errors.some(e => e.code === "WORKER_OPENSANDBOX_SOURCE_UNSUPPORTED"));
+  assert.equal(workerCalls.some(args => args.includes("stop")), false);
+  await writeFile(workerConfigPath, workerOrigConfig);
+
+  const plan = await io.plan(target);
+  assert.deepEqual(plan.blocking_errors, []);
+  const state = { schema: "deepsonar.maintenance-upgrade/v1", generation: GEN, binding: { fixture: true }, target, plan, status: "preparing", intent: null, receipts: {} };
+  await io.prepareIdentity(state);
+  const saved = JSON.parse(await readFile(join(directory, ".upgrade", `identity-${GEN}.json`), "utf8"));
+  rollbackRole = saved.rollbackRuntime.role;
+  assert.equal(saved.opensandbox.workerSourceEgressImages["worker-1"], WORKER_ACTUAL_EGRESS);
+
+  claimsPaused = true; claimsReason = "platform_upgrade";
+  await io.fence(state);
+  state.receipts.backup = await io.backup(state);
+  await io.configurePreparing(state);
+  state.receipts.configurePreparing = { configured: true };
+  await io.startPreparing(state);
+  state.receipts.startPreparing = { started: true };
+  assert.ok((await readFile(join(workerDir, ".upgrade", GEN, "opensandbox-config.toml"), "utf8")).includes(TARGET_EGRESS));
+
+  await io.rollbackPreparing(state);
+  state.status = "rolled_back";
+  const resumed = await io.resumeRollback(state);
+  assert.equal(resumed.status, "rollback_resumed");
+  const rolledBackWorkerConfig = await readFile(join(workerDir, ".upgrade", rollbackGeneration, "opensandbox-config.toml"));
+  assert.deepEqual(rolledBackWorkerConfig, Buffer.from(workerOrigConfig, "utf8"));
 });

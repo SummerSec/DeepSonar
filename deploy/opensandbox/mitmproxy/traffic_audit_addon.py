@@ -184,6 +184,7 @@ _STREAM_BODY_TIMEOUT_S = 30
 _IMPERSONATE_CONNECT_TIMEOUT_S = 30
 _IMPERSONATE_STREAM_IDLE_TIMEOUT_S = 300
 _IMPERSONATE_HANDSHAKE_RETRY_DELAYS_S = (0.15, 0.4)
+_IMPERSONATE_POOL_MAX_IDLE = 8
 _MAX_IMPERSONATED_BODY_BYTES = 16 * 1024 * 1024
 _BRIDGE_TOKEN_HEADER = "x-deepsonar-bridge-token"
 _BRIDGE_PATH_PREFIX = "/_deepsonar_stream/"
@@ -196,7 +197,7 @@ _SHIPPER_MAX_QUEUE = 2000
 _SHIPPER_MAX_QUEUE_BYTES = 32 * 1024 * 1024
 _SHIPPER_BATCH_SIZE = 20
 _SHIPPER_MAX_BATCH_BYTES = 4 * 1024 * 1024
-_SHIPPER_MAX_RECORD_BYTES = 8 * 1024 * 1024
+_SHIPPER_MAX_RECORD_BYTES = 22 * 1024 * 1024
 _SHIPPER_SPLIT_RETRY_MIN_BYTES = 256 * 1024
 _SHIPPER_WRITE_CHUNK_BYTES = 64 * 1024
 _SHIPPER_MAX_BATCH_REQUEUES = 3
@@ -249,11 +250,15 @@ class ImpersonatedStreamHandle:
         primary_ip: str | None = None,
         local_ip: str | None = None,
         tls_profile: str | None = None,
+        prefix_chunks: list[bytes] | None = None,
+        chunk_iter: Any = None,
     ) -> None:
         self.status_code = status_code
         self.headers = headers
         self._session = session
         self._response = response
+        self._prefix_chunks = list(prefix_chunks or ())
+        self._chunk_iter = chunk_iter
         self.primary_ip = primary_ip
         self.local_ip = local_ip
         self.tls_profile = tls_profile
@@ -264,6 +269,14 @@ class ImpersonatedStreamHandle:
         self.flow_meta: dict[str, Any] | None = None
 
     async def iter_chunks(self):
+        for chunk in self._prefix_chunks:
+            if chunk:
+                yield bytes(chunk)
+        if self._chunk_iter is not None:
+            async for chunk in self._chunk_iter:
+                if chunk:
+                    yield bytes(chunk)
+            return
         if hasattr(self._response, "aiter_content"):
             async for chunk in self._response.aiter_content():
                 if chunk:
@@ -282,6 +295,11 @@ class ImpersonatedStreamHandle:
         if self.closed:
             return
         self.closed = True
+        try:
+            if self._chunk_iter is not None and hasattr(self._chunk_iter, "aclose"):
+                await self._chunk_iter.aclose()
+        except Exception:
+            pass
         try:
             if hasattr(self._response, "aclose"):
                 await self._response.aclose()
@@ -717,21 +735,74 @@ def _parse_content_length(raw_headers: Any) -> int | None:
     return parsed if parsed >= 0 else None
 
 
+def _clear_session_cookies(entered_sess: Any) -> None:
+    cookies = getattr(entered_sess, "cookies", None)
+    if cookies is not None and hasattr(cookies, "clear"):
+        try:
+            cookies.clear()
+        except Exception:
+            pass
+
+
+def _checkout_pooled_session(
+    session_pool: dict[tuple[int, str, str | None], Any] | None,
+    pool_key: tuple[int, str, str | None],
+) -> tuple[Any, Any] | None:
+    if session_pool is None:
+        return None
+    bucket = session_pool.get(pool_key)
+    if bucket is None:
+        return None
+    if isinstance(bucket, deque):
+        if not bucket:
+            session_pool.pop(pool_key, None)
+            return None
+        pair = bucket.popleft()
+        if not bucket:
+            session_pool.pop(pool_key, None)
+        return pair
+    if isinstance(bucket, tuple) and len(bucket) == 2:
+        session_pool.pop(pool_key, None)
+        return bucket
+    session_pool.pop(pool_key, None)
+    return None
+
+
+def _checkin_pooled_session(
+    session_pool: dict[tuple[int, str, str | None], Any] | None,
+    pool_key: tuple[int, str, str | None],
+    raw_sess: Any,
+    entered_sess: Any,
+) -> bool:
+    if session_pool is None:
+        return False
+    _clear_session_cookies(entered_sess)
+    bucket = session_pool.get(pool_key)
+    if not isinstance(bucket, deque):
+        bucket = deque([bucket]) if isinstance(bucket, tuple) and len(bucket) == 2 else deque()
+        session_pool[pool_key] = bucket
+    if len(bucket) >= _IMPERSONATE_POOL_MAX_IDLE:
+        return False
+    bucket.append((raw_sess, entered_sess))
+    return True
+
+
 async def forward_with_tls_impersonation(
     req: Any,
     profile: str,
     async_session_factory: Any = None,
     upstream_proxy: str | None = None,
     *,
-    session_pool: dict[tuple[int, str, str | None], tuple[Any, Any]] | None = None,
+    session_pool: dict[tuple[int, str, str | None], Any] | None = None,
     handshake_retry_delays_s: tuple[float, ...] = _IMPERSONATE_HANDSHAKE_RETRY_DELAYS_S,
     stream_large_body_bytes: int | None = None,
 ) -> ImpersonatedResponse | ImpersonatedStreamHandle | None:
     """Send one HTTP/HTTPS request asynchronously via curl_cffi with browser ClientHello and strict TLS verification.
 
-    Non-streaming responses reuse a pooled AsyncSession (keep-alive / HTTP/2 / TLS resumption) when
-    session_pool is provided, and retry transient SSL_connect handshake resets (curl 35) before any
-    HTTP bytes are transmitted. Streaming responses detach session ownership into ImpersonatedStreamHandle.
+    Non-streaming responses check out an exclusive AsyncSession from session_pool (for keep-alive /
+    HTTP/2 / TLS resumption) and clear its cookie jar before returning it so concurrent requests never
+    close each other's session or bleed cookies. Streaming and oversized chunked responses detach
+    session ownership into ImpersonatedStreamHandle.
     """
     if async_session_factory is None:
         try:
@@ -758,22 +829,22 @@ async def forward_with_tls_impersonation(
     loop_key = id(asyncio.get_running_loop())
     pool_key = (loop_key, profile, proxy)
     max_attempts = len(handshake_retry_delays_s) + 1
+    stream_threshold = (
+        min(max(1024, int(stream_large_body_bytes)), _MAX_IMPERSONATED_BODY_BYTES)
+        if stream_large_body_bytes is not None
+        else _MAX_IMPERSONATED_BODY_BYTES
+    )
 
     for attempt in range(max_attempts):
-        pooled = False
-        raw_sess: Any = None
-        entered_sess: Any = None
-        if session_pool is not None and pool_key in session_pool:
-            raw_sess, entered_sess = session_pool[pool_key]
-            pooled = True
+        checked_out = _checkout_pooled_session(session_pool, pool_key)
+        if checked_out is not None:
+            raw_sess, entered_sess = checked_out
         else:
             raw_sess = async_session_factory(impersonate=profile)
             entered_sess = await raw_sess.__aenter__() if hasattr(raw_sess, "__aenter__") else raw_sess
-            if session_pool is not None:
-                session_pool[pool_key] = (raw_sess, entered_sess)
-                pooled = True
 
         resp: Any = None
+        chunk_iter: Any = None
         try:
             resp = await entered_sess.request(
                 method=method,
@@ -797,10 +868,7 @@ async def forward_with_tls_impersonation(
                 and content_length >= stream_large_body_bytes
             )
             if _is_streaming_content_type(content_type) or is_large_stream:
-                # Detach long-lived streaming / large-body session from the shared pool so aborting
-                # or streaming does not buffer unbounded bodies or affect other pooled requests.
-                if pooled and session_pool is not None and session_pool.get(pool_key) == (raw_sess, entered_sess):
-                    session_pool.pop(pool_key, None)
+                # Session is already checked out exclusively; hand ownership directly to the handle.
                 return ImpersonatedStreamHandle(
                     status_code=int(resp.status_code),
                     headers=resp_headers,
@@ -812,20 +880,40 @@ async def forward_with_tls_impersonation(
                 )
 
             if hasattr(resp, "aiter_content"):
-                async def _read_chunks() -> bytes:
-                    chunks: list[bytes] = []
-                    total = 0
-                    async for chunk in resp.aiter_content():
-                        if not chunk:
-                            continue
-                        raw_chunk = bytes(chunk)
-                        if total + len(raw_chunk) > _MAX_IMPERSONATED_BODY_BYTES:
-                            raise ValueError("impersonated_response_too_large")
+                chunk_iter = resp.aiter_content().__aiter__()
+                chunks: list[bytes] = []
+                total = 0
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + _STREAM_BODY_TIMEOUT_S
+                while True:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise asyncio.TimeoutError("impersonated_body_timeout")
+                    try:
+                        chunk = await asyncio.wait_for(chunk_iter.__anext__(), remaining)
+                    except StopAsyncIteration:
+                        break
+                    if not chunk:
+                        continue
+                    raw_chunk = bytes(chunk)
+                    if total + len(raw_chunk) > stream_threshold:
+                        # Seamless promotion for large chunked responses without Content-Length:
+                        # keep already-read prefix bytes + live iterator and stream via loopback bridge.
                         chunks.append(raw_chunk)
-                        total += len(raw_chunk)
-                    return b"".join(chunks)
-
-                content = await asyncio.wait_for(_read_chunks(), _STREAM_BODY_TIMEOUT_S)
+                        return ImpersonatedStreamHandle(
+                            status_code=int(resp.status_code),
+                            headers=resp_headers,
+                            session=raw_sess,
+                            response=resp,
+                            primary_ip=primary_ip,
+                            local_ip=local_ip,
+                            tls_profile=profile,
+                            prefix_chunks=chunks,
+                            chunk_iter=chunk_iter,
+                        )
+                    chunks.append(raw_chunk)
+                    total += len(raw_chunk)
+                content = b"".join(chunks)
             elif hasattr(resp, "acontent"):
                 content = bytes(await asyncio.wait_for(resp.acontent(), _STREAM_BODY_TIMEOUT_S) or b"")
             else:
@@ -834,12 +922,15 @@ async def forward_with_tls_impersonation(
             status_code = int(resp.status_code)
         except Exception as exc:
             try:
+                if chunk_iter is not None and hasattr(chunk_iter, "aclose"):
+                    await chunk_iter.aclose()
+            except Exception:
+                pass
+            try:
                 if resp is not None and hasattr(resp, "aclose"):
                     await resp.aclose()
             except Exception:
                 pass
-            if pooled and session_pool is not None and session_pool.get(pool_key) == (raw_sess, entered_sess):
-                session_pool.pop(pool_key, None)
             await _close_async_session(raw_sess)
             if resp is None and attempt < len(handshake_retry_delays_s) and _is_retryable_tls_handshake_error(exc):
                 delay = handshake_retry_delays_s[attempt]
@@ -852,7 +943,7 @@ async def forward_with_tls_impersonation(
             if hasattr(resp, "aclose"):
                 await resp.aclose()
         finally:
-            if not pooled:
+            if not _checkin_pooled_session(session_pool, pool_key, raw_sess, entered_sess):
                 await _close_async_session(raw_sess)
 
         return ImpersonatedResponse(
@@ -1445,7 +1536,7 @@ class DeepSonarTrafficAuditAddon:
         self._response_factory = response_factory
         self._async_session_factory = async_session_factory
         self._handshake_retry_delays_s = handshake_retry_delays_s
-        self._impersonate_sessions: dict[tuple[int, str, str | None], tuple[Any, Any]] = {}
+        self._impersonate_sessions: dict[tuple[int, str, str | None], deque[tuple[Any, Any]]] = {}
         self._stream_bridge = _LoopbackStreamBridge()
         env_out_dir = os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR")
         env_ingest_url = os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_INGEST_URL")
@@ -1912,7 +2003,7 @@ class DeepSonarTrafficAuditAddon:
             capture_status = capture_status_override or "interrupted"
             visibility_reason = error_override
         elif not is_intermediate_segment and stream_err:
-            capture_status = "interrupted"
+            capture_status = "capture_failed" if stream_err == "bridge_claim_timeout" else "interrupted"
             visibility_reason = str(stream_err)
         elif not is_intermediate_segment and getattr(flow, "error", None) is not None:
             capture_status = "interrupted"
@@ -2181,10 +2272,15 @@ class DeepSonarTrafficAuditAddon:
             self.record_http_flow(flow)
 
     async def _close_impersonate_sessions(self) -> None:
-        sessions = list(self._impersonate_sessions.values())
+        buckets = list(self._impersonate_sessions.values())
         self._impersonate_sessions.clear()
-        for raw_sess, _entered in sessions:
-            await _close_async_session(raw_sess)
+        for bucket in buckets:
+            if isinstance(bucket, deque):
+                while bucket:
+                    raw_sess, _entered = bucket.popleft()
+                    await _close_async_session(raw_sess)
+            elif isinstance(bucket, tuple) and len(bucket) == 2:
+                await _close_async_session(bucket[0])
 
     async def aclose(self) -> None:
         await self._close_impersonate_sessions()
