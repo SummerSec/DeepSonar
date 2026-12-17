@@ -673,7 +673,7 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
     // 不产生新的上游调用、effect 或账本费用，且不改写原回执与 Job 状态。
     const budgetedAccepted = await setup(100, 100);
     const rejectedForBudget = await budgetedAccepted.propose(0, "x".repeat(8193));
-    assert.equal(rejectedForBudget.statusCode, 409, rejectedForBudget.body);
+    assert.equal(rejectedForBudget.statusCode, 422, rejectedForBudget.body);
     const budgetBeforeAccept = await budgetedAccepted.read();
     assert.ok(budgetBeforeAccept?.receipt_ref);
     const acceptedUnderBudget = await budgetedAccepted.propose(1, "valid completion under repair budget");
@@ -681,7 +681,7 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
     assert.equal(acceptedUnderBudget.json().receipt_status, "persisted_deferred");
 
     await sql`UPDATE job_attempts SET status='interrupted',finished_at=now() WHERE id=${String(budgetedAccepted.attempt.id)}`;
-    await admitRepairGeneration(sql, budgetedAccepted.jobId, budgetBeforeAccept.receipt_ref, new Date(Date.now() + 60_000).toISOString(), "resume-frozen");
+    await sql.begin(tx => admitRepairGeneration(tx as unknown as typeof sql, budgetedAccepted.jobId, budgetBeforeAccept.receipt_ref, new Date(Date.now() + 60_000).toISOString(), "resume-frozen"));
     const budgetedAttempt2 = await sql.begin(tx => createAttempt(tx as unknown as typeof sql, budgetedAccepted.jobId));
     await budgetedAccepted.rotate();
 
