@@ -558,7 +558,11 @@ export async function admitGatewayRepair(db: typeof sql, jobId: string, attemptI
   if (!job || job.status !== "running" || !job.leased || !job.within_time || !attempt) {
     throw new RepairTokenBudgetError("REPAIR_JOB_INACTIVE", "Repair requires an active Job, Attempt, lease and time budget", budget);
   }
-  if (await hasTrustedAcceptedCompletionForAttempt(db, jobId, attemptId, snapshotDigest)) {
+  // 保持已有修复预算分支对同 Job 已接受完成回执的保守拒绝，与 completion-receipt.ts 保持一致：
+  // 即使 Attempt 切换或存在 repair_generation，也不再放行新的上游调用或费用。
+  const [accepted] = await db`SELECT event_id FROM events WHERE job_id=${jobId} AND type='control_receipt'
+    AND payload_json->>'operation'='mark_job_done' AND payload_json->>'status'='persisted_deferred' LIMIT 1`;
+  if (accepted) {
     throw new RepairTokenBudgetError("COMPLETION_ALREADY_ACCEPTED", "Completion already accepted; reconcile its receipt", budget);
   }
   assertRepairTokenBudget(budget, true, assessment.onlyAccountingPending, {
