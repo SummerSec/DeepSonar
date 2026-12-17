@@ -30,10 +30,18 @@ export function trafficEvidenceBlobUri(projectId: string, attemptId: string, sha
   return `traffic-evidence/${pid}/${aid}/${hex.slice(0, 2)}/${hex}`;
 }
 
-export function assertSharedAssetBlobUri(blobUri: string): string {
+// 暂存和发布使用同一不可变对象。完整摘要和独占编号均来自调度器。
+export function sharedAssetUploadUri(sha256: string, id: string): string {
+  if (!UUID_LOWER_RE.test(id)) throw new Error("invalid_asset_upload_id");
+  return `${sharedAssetBlobUri(sha256)}.${id}`;
+}
+
+export function assertSharedAssetBlobUri(blobUri: string, sha256?: string): string {
   const normalized = blobUri.replaceAll("\\", "/").replace(/^\/+/, "");
-  const match = SHARED_ASSET_BLOB_URI_RE.exec(normalized);
-  if (!match) throw new Error("invalid_asset_blob_uri");
+  const [key, upload, ...rest] = normalized.split(".");
+  const match = SHARED_ASSET_BLOB_URI_RE.exec(key!);
+  if (!match || (sha256 !== undefined && match[2] !== sha256) || rest.length ||
+      (upload !== undefined && !UUID_LOWER_RE.test(upload))) throw new Error("invalid_asset_blob_uri");
   if (match[1] !== match[2]!.slice(0, 2)) throw new Error("invalid_asset_blob_uri");
   return normalized;
 }

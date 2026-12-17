@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -14,6 +14,7 @@ import {
   objectKeyFor,
   parseBlobStoreKind,
   sharedAssetBlobUri,
+  sharedAssetUploadUri,
   trafficEvidenceBlobUri,
 } from "./index.js";
 
@@ -24,6 +25,47 @@ test("shared asset blob uri is CAS path", () => {
   assert.throws(() => sharedAssetBlobUri("not-a-hash"), /invalid_asset_blob_sha256/);
   assert.throws(() => assertSharedAssetBlobUri("shared-assets/sha256/bb/" + "a".repeat(64)), /invalid_asset_blob_uri/);
   assert.throws(() => assertSharedAssetBlobUri("../etc/passwd"), /invalid_asset_blob_uri/);
+});
+
+test("共享文件独占键只接受完整摘要、正确分片和单个预留编号", () => {
+  const sha = "b".repeat(64);
+  const id = randomUUID();
+  const uri = sharedAssetUploadUri(sha, id);
+  assert.equal(assertSharedAssetBlobUri(uri, sha), uri);
+  assert.equal(objectKeyFor("files", uri), `files/${uri}`);
+  assert.throws(() => sharedAssetUploadUri(sha, "foo"), /invalid_asset_upload_id/);
+  assert.throws(() => assertSharedAssetBlobUri(uri, "a".repeat(64)), /invalid_asset_blob_uri/);
+  for (const bad of [uri.replace("/bb/", "/cc/"), uri + ".bak", uri.slice(0, -1), uri + "/" + id]) {
+    assert.throws(() => assertSharedAssetBlobUri(bad), /invalid_asset_blob_uri/);
+  }
+});
+
+test("清理未登记的本地原件时只接受确实不存在，其他错误留给后续重试", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "asset-key-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new LocalBlobStore(root);
+  const uri = sharedAssetUploadUri("a".repeat(64), randomUUID());
+  assert.equal(await store.delete(uri), false);
+  await mkdir(path.join(root, uri), { recursive: true });
+  await assert.rejects(store.delete(uri));
+});
+
+test("S3 预留使用独占写入并按同一键回收", async t => {
+  const cacheDir = await mkdtemp(path.join(os.tmpdir(), "asset-key-"));
+  t.after(() => rm(cacheDir, { recursive: true, force: true }));
+  const bytes = Buffer.from("样本");
+  const uri = sharedAssetUploadUri(createHash("sha256").update(bytes).digest("hex"), randomUUID());
+  const calls: string[] = [];
+  const client = { async send(command: { input: { Key: string; IfNoneMatch?: string } }) {
+    calls.push(command.constructor.name);
+    assert.equal(command.input.Key, uri);
+    if (command.constructor.name === "PutObjectCommand") assert.equal(command.input.IfNoneMatch, "*");
+    return {};
+  } } as unknown as S3Client;
+  const store = new S3BlobStore({ bucket: "fixtures", cacheDir, client });
+  await store.put(uri, bytes, { unpublished: true });
+  assert.equal(await store.delete(uri), true);
+  assert.deepEqual(calls, ["PutObjectCommand", "HeadObjectCommand", "DeleteObjectCommand"]);
 });
 
 test("objectKeyFor applies optional prefix", () => {

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { assertManagedBlobUri } from "./keys.js";
 import type { BlobPutOptions, BlobStore } from "./types.js";
@@ -22,9 +22,14 @@ export class LocalBlobStore implements BlobStore {
     if (!rootDir) throw new Error("blob_store_root_required");
   }
 
-  async put(key: string, bytes: Buffer, _options?: BlobPutOptions): Promise<void> {
+  async put(key: string, bytes: Buffer, options?: BlobPutOptions): Promise<void> {
     const absolute = absolutePath(this.rootDir, key);
     await mkdir(path.dirname(absolute), { recursive: true });
+    if (options?.unpublished) {
+      // 失败时由持久化预留定位半写对象，不再产生无人认领的随机临时文件。
+      await writeFile(absolute, bytes, { flag: "wx", mode: 0o600 });
+      return;
+    }
     const existing = await stat(absolute).catch(() => null);
     if (existing?.isFile()) {
       const current = await readFile(absolute);
@@ -59,16 +64,22 @@ export class LocalBlobStore implements BlobStore {
   }
 
   async exists(key: string): Promise<boolean> {
-    const st = await stat(absolutePath(this.rootDir, key)).catch(() => null);
-    return Boolean(st?.isFile());
+    try {
+      return (await stat(absolutePath(this.rootDir, key))).isFile();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
   }
 
   async delete(key: string): Promise<boolean> {
-    const absolute = absolutePath(this.rootDir, key);
-    const existed = await stat(absolute).then((s) => s.isFile()).catch(() => false);
-    if (!existed) return false;
-    await rm(absolute, { force: true });
-    return true;
+    try {
+      await unlink(absolutePath(this.rootDir, key));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
   }
 
   async materializeLocal(key: string): Promise<string> {
