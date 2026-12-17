@@ -10,8 +10,10 @@ const GITHUB_ACTIONS_ID = 41898282;
 const CATALOG_PATH = "agent-harness/official-skill-catalog.json";
 const BUNDLED_SHA256 = "164a8708feb192bf413982c34176853d4e487cec91c2138929df7021949d8443";
 const MAX_BYTES = 2 * 1024 * 1024;
+/** 缺少或收到异常上游时间值时的本地有界默认退避（15 分钟）。 */
 export const OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS = 15 * 60_000;
-export const OFFICIAL_RATE_LIMIT_MAX_BACKOFF_MS = 2 * 60 * 60_000;
+/** 视为有效上游重置时间的合理上限（24 小时）；超过此值（如误传毫秒时间戳）按异常时间值回落本地有界退避。 */
+export const OFFICIAL_RATE_LIMIT_MAX_UPSTREAM_WINDOW_MS = 24 * 60 * 60_000;
 const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
 export type OfficialCatalogErrorCode = "official_release_unverified" | "official_download_failed"
@@ -47,30 +49,52 @@ function isRateLimitedResponse(status: number, headers: Headers): boolean {
   return Boolean(retryAfter);
 }
 
-/** Parse Retry-After / x-ratelimit-reset into a bounded positive backoff window. */
-export function resolveOfficialRateLimitBackoff(headers: Headers, nowMs: number): { retry_after_ms: number; next_check_at: string } {
-  let candidateMs: number | null = null;
+function validUpstreamWaitMs(candidateMs: number | null): number | null {
+  if (candidateMs === null || !Number.isFinite(candidateMs) || candidateMs <= 0) return null;
+  if (candidateMs > OFFICIAL_RATE_LIMIT_MAX_UPSTREAM_WINDOW_MS) return null;
+  return Math.max(1_000, Math.ceil(candidateMs));
+}
+
+/**
+ * 解析上游 Retry-After / x-ratelimit-reset：
+ * - 明确有效的未来重置时间原样保留为最早允许联网时间，不截短；
+ * - 缺失、过期、非法或超合理上限的异常时间值回落到本地有界退避。
+ */
+export function resolveOfficialRateLimitBackoff(headers: Headers, nowMs: number): {
+  retry_after_ms: number;
+  next_check_at: string;
+  source: "upstream" | "local_fallback";
+} {
+  let upstreamWaitMs: number | null = null;
   const retryAfter = headers.get("retry-after")?.trim();
   if (retryAfter) {
     if (/^\d+$/.test(retryAfter)) {
       const secs = Number(retryAfter);
-      if (Number.isFinite(secs) && secs > 0) candidateMs = secs * 1000;
+      upstreamWaitMs = validUpstreamWaitMs(Number.isFinite(secs) ? secs * 1000 : null);
     } else {
       const parsed = Date.parse(retryAfter);
-      if (Number.isFinite(parsed) && parsed > nowMs) candidateMs = parsed - nowMs;
+      upstreamWaitMs = validUpstreamWaitMs(Number.isFinite(parsed) ? parsed - nowMs : null);
     }
   }
-  if (candidateMs === null) {
+  if (upstreamWaitMs === null) {
     const reset = headers.get("x-ratelimit-reset")?.trim();
     if (reset && /^\d+$/.test(reset)) {
       const epochMs = Number(reset) * 1000;
-      if (Number.isFinite(epochMs) && epochMs > nowMs) candidateMs = epochMs - nowMs;
+      upstreamWaitMs = validUpstreamWaitMs(Number.isFinite(epochMs) ? epochMs - nowMs : null);
     }
   }
-  const bounded = candidateMs !== null && Number.isFinite(candidateMs) && candidateMs > 0
-    ? Math.min(Math.max(1_000, Math.ceil(candidateMs)), OFFICIAL_RATE_LIMIT_MAX_BACKOFF_MS)
-    : OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS;
-  return { retry_after_ms: bounded, next_check_at: new Date(nowMs + bounded).toISOString() };
+  if (upstreamWaitMs !== null) {
+    return {
+      retry_after_ms: upstreamWaitMs,
+      next_check_at: new Date(nowMs + upstreamWaitMs).toISOString(),
+      source: "upstream",
+    };
+  }
+  return {
+    retry_after_ms: OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS,
+    next_check_at: new Date(nowMs + OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS).toISOString(),
+    source: "local_fallback",
+  };
 }
 
 function decode(bytes: Buffer, expectedHash: string): OfficialCatalog {

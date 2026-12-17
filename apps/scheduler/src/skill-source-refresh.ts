@@ -19,7 +19,7 @@ import { probeSkillSourceRemoteHead } from "./skill-source-drift.js";
 import { runWithTimeout, syncSkillSource } from "./skill-sources.js";
 import {
   OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS,
-  OFFICIAL_RATE_LIMIT_MAX_BACKOFF_MS,
+  OFFICIAL_RATE_LIMIT_MAX_UPSTREAM_WINDOW_MS,
   OfficialCatalogError,
 } from "./domains/skill-source/official-catalog-release.js";
 
@@ -58,6 +58,7 @@ export interface SkillSourceRefreshOutcome {
 export interface SkillSourceRateLimitWindow {
   untilMs: number;
   warnedWindowUntilMs: number | null;
+  sourceName?: string;
 }
 
 export interface SkillSourceRefreshDeps {
@@ -130,13 +131,21 @@ interface RefreshContext {
 
 function computeRateLimitUntilMs(error: OfficialCatalogError, nowMs: number): number {
   const parsedNext = error.nextCheckAt ? Date.parse(error.nextCheckAt) : NaN;
-  const candidateMs = Number.isFinite(parsedNext) && parsedNext > nowMs
-    ? parsedNext - nowMs
-    : (typeof error.retryAfterMs === "number" && Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0
-      ? error.retryAfterMs
-      : OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS);
-  const bounded = Math.min(Math.max(1_000, Math.ceil(candidateMs)), OFFICIAL_RATE_LIMIT_MAX_BACKOFF_MS);
-  return nowMs + bounded;
+  if (Number.isFinite(parsedNext) && parsedNext > nowMs) {
+    const waitMs = parsedNext - nowMs;
+    if (waitMs <= OFFICIAL_RATE_LIMIT_MAX_UPSTREAM_WINDOW_MS) {
+      return nowMs + Math.max(1_000, Math.ceil(waitMs));
+    }
+  }
+  if (
+    typeof error.retryAfterMs === "number"
+    && Number.isFinite(error.retryAfterMs)
+    && error.retryAfterMs > 0
+    && error.retryAfterMs <= OFFICIAL_RATE_LIMIT_MAX_UPSTREAM_WINDOW_MS
+  ) {
+    return nowMs + Math.max(1_000, Math.ceil(error.retryAfterMs));
+  }
+  return nowMs + OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS;
 }
 
 /** 单源刷新：有界重试后落成三态（unchanged / updated / failed）。 */
@@ -197,7 +206,7 @@ async function refreshOneSource(
         const nextCheckAt = new Date(untilMs).toISOString();
         const prev = ctx.rateLimitWindows.get(source.id);
         const alreadyWarned = prev?.warnedWindowUntilMs === untilMs;
-        ctx.rateLimitWindows.set(source.id, { untilMs, warnedWindowUntilMs: untilMs });
+        ctx.rateLimitWindows.set(source.id, { untilMs, warnedWindowUntilMs: untilMs, sourceName: source.name });
         if (!alreadyWarned) {
           ctx.warn(
             `[skills] 模块源 ${source.name} 触发上游限流（official_rate_limited），将在 ${nextCheckAt} 后恢复检查；当前已批准目录保持不变`,
@@ -264,30 +273,50 @@ export async function refreshTrustedSkillSourcesOnce(
   return outcomes;
 }
 
+function isInActiveRateLimitWindow(
+  row: { id?: string; name: string },
+  nowMs: number,
+  rateLimitWindows?: ReadonlyMap<string, SkillSourceRateLimitWindow>,
+): boolean {
+  if (!rateLimitWindows || rateLimitWindows.size === 0) return false;
+  if (row.id) {
+    const byId = rateLimitWindows.get(row.id);
+    if (byId) return nowMs < byId.untilMs;
+  }
+  for (const window of rateLimitWindows.values()) {
+    if (window.sourceName === row.name && nowMs < window.untilMs) return true;
+  }
+  return false;
+}
+
 /**
  * 陈旧告警：`age > 2 × refreshIntervalSec` 的 trusted+enabled 源打 warn。
  * 阈值与指标 `deepsonar_skill_source_age_seconds` 同源（都以 `synced_at` 为准），
  * 便于「指标告警」和「日志告警」给出同一个判断。
+ * 处于有效限流退避窗口内的源保留真实 `stale` 目录年龄统计，但在同一限流窗口内不重复发 `[skills][alert]` 人工告警。
  */
 export async function warnStaleSkillSources(input: {
   intervalSec: number;
   db?: typeof sql;
   warn?: (message: string) => void;
   now?: () => number;
+  rateLimitWindows?: ReadonlyMap<string, SkillSourceRateLimitWindow>;
 }): Promise<{ stale: string[]; checked: number }> {
   const db = input.db ?? sql;
   const warn = input.warn ?? ((message: string) => console.warn(message));
   const now = input.now ?? Date.now;
+  const nowMs = now();
   const rows = await db`
-    SELECT name, synced_at FROM skill_sources
+    SELECT id, name, synced_at FROM skill_sources
     WHERE enabled = true AND trust_status = 'trusted'
-    ORDER BY name ASC` as Array<{ name: string; synced_at: string | Date | null }>;
+    ORDER BY name ASC` as Array<{ id?: string; name: string; synced_at: string | Date | null }>;
   const thresholdSec = Math.max(1, input.intervalSec) * 2;
   const stale: string[] = [];
   for (const row of rows) {
-    const ageSec = skillSourceAgeSeconds(row.synced_at, now());
+    const ageSec = skillSourceAgeSeconds(row.synced_at, nowMs);
     if (ageSec !== null && ageSec <= thresholdSec) continue;
     stale.push(row.name);
+    if (isInActiveRateLimitWindow(row, nowMs, input.rateLimitWindows)) continue;
     warn(
       `[skills][alert] 模块源 ${row.name} 的已批准目录 ${
         ageSec === null ? "从未成功同步" : `已 ${Math.round(ageSec)}s 未刷新`
@@ -295,6 +324,27 @@ export async function warnStaleSkillSources(input: {
     );
   }
   return { stale, checked: rows.length };
+}
+
+/** 执行完整一轮周期刷新与陈旧告警检查，共享同一份限流退避窗口与时钟。 */
+export async function runSkillSourceRefreshPass(deps: SkillSourceRefreshDeps & {
+  intervalSec: number;
+  runStaleAlert?: boolean;
+  staleDb?: typeof sql;
+}): Promise<{ outcomes: SkillSourceRefreshOutcome[]; stale: { stale: string[]; checked: number } | null }> {
+  const now = deps.now ?? Date.now;
+  const rateLimitWindows = deps.rateLimitWindows ?? defaultRateLimitWindows;
+  const outcomes = await refreshTrustedSkillSourcesOnce({ ...deps, now, rateLimitWindows });
+  const stale = deps.runStaleAlert !== false
+    ? await warnStaleSkillSources({
+      intervalSec: deps.intervalSec,
+      db: deps.staleDb,
+      warn: deps.warn,
+      now,
+      rateLimitWindows,
+    })
+    : null;
+  return { outcomes, stale };
 }
 
 /** 启动校验：启动同步与周期刷新全关时明确 warn（不阻塞启动）。 */
@@ -320,6 +370,7 @@ export function startSkillSourceRefreshLoop(deps: SkillSourceRefreshDeps & {
   intervalSec?: number;
   enabled?: boolean;
   runStaleAlert?: boolean;
+  staleDb?: typeof sql;
 } = {}): () => void {
   const intervalSec = deps.intervalSec ?? config.skillSources.refreshIntervalSec;
   const enabled = deps.enabled ?? true;
@@ -328,6 +379,7 @@ export function startSkillSourceRefreshLoop(deps: SkillSourceRefreshDeps & {
     return () => {};
   }
   const warn = deps.warn ?? ((message: string) => console.warn(message));
+  const rateLimitWindows = deps.rateLimitWindows ?? defaultRateLimitWindows;
   const controller = new AbortController();
   let running = false;
   let stopped = false;
@@ -337,13 +389,12 @@ export function startSkillSourceRefreshLoop(deps: SkillSourceRefreshDeps & {
     if (running || stopped) return;
     running = true;
     try {
-      await refreshTrustedSkillSourcesOnce({ ...deps, signal: controller.signal });
-      if (deps.runStaleAlert !== false) {
-        await warnStaleSkillSources({
-          intervalSec,
-          warn: deps.warn,
-        });
-      }
+      await runSkillSourceRefreshPass({
+        ...deps,
+        intervalSec,
+        rateLimitWindows,
+        signal: controller.signal,
+      });
     } catch (error) {
       if (!controller.signal.aborted) {
         warn(`[skills] 周期刷新本轮失败（不影响调度主循环）: ${errorMessage(error)}`);

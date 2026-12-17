@@ -3,6 +3,7 @@ import test from "node:test";
 import { isSkillCatalogStale, skillSourceAgeSeconds, staleSkillCatalogMessage } from "./skill-freshness.js";
 import {
   refreshTrustedSkillSourcesOnce,
+  runSkillSourceRefreshPass,
   SKILL_SOURCE_FAILURE_ALERT_THRESHOLD,
   startSkillSourceRefreshLoop,
   warnIfSkillSourcesNeverRefresh,
@@ -291,4 +292,104 @@ test("#1678 限流窗口内不重复下载也不刷人工告警，到期恢复�
   assert.equal(pass3[0]?.status, "updated");
   assert.equal(pass3[0]?.error, null);
   assert.equal(pass3[0]?.attempts, 1);
+});
+
+test("#1678 完整周期入口：超 2 小时有效上游窗口不提前下载，且同限流窗口内不重复发陈旧人工告警", async () => {
+  const { OfficialCatalogError } = await import("./domains/skill-source/official-catalog-release.js");
+  let clock = Date.parse("2026-12-17T09:00:00.000Z");
+  // 两个源的 synced_at 均已超过 2×3600s 告警阈值，保持真实目录年龄不伪造刷新。
+  let builtinSyncedAt = new Date(clock - 3 * 3600_000);
+  const otherStaleSyncedAt = new Date(clock - 4 * 3600_000);
+  const windows = new Map();
+  const warned: string[] = [];
+  const calls = { builtin: 0, skills: 0 };
+  let builtinMode: "rate_limit_3h" | "http_fail" | "ok" = "rate_limit_3h";
+
+  const staleDb = (async () => [
+    { id: "builtin", name: "DeepSonar-Builtin", synced_at: builtinSyncedAt },
+    { id: "skills", name: "DeepSonar-Skills", synced_at: otherStaleSyncedAt },
+  ]) as never;
+
+  const runFullPass = () => runSkillSourceRefreshPass({
+    intervalSec: 3600,
+    staleDb,
+    listSources: async () => [target("builtin", "DeepSonar-Builtin"), target("skills", "DeepSonar-Skills")],
+    sync: async (id) => {
+      if (id === "builtin") {
+        calls.builtin += 1;
+        if (builtinMode === "rate_limit_3h") {
+          throw new OfficialCatalogError("official_rate_limited", {
+            http_status: 429,
+            retry_after_ms: 10_800_000,
+            next_check_at: new Date(clock + 10_800_000).toISOString(),
+            detail: "rate_limited",
+          });
+        }
+        if (builtinMode === "http_fail") {
+          throw new OfficialCatalogError("official_download_failed", { http_status: 502, detail: "http_error" });
+        }
+        builtinSyncedAt = new Date(clock);
+        return { modules: 2, changed: true, skipped: false, candidate_hash: null };
+      }
+      calls.skills += 1;
+      return { modules: 5, changed: false, skipped: true };
+    },
+    maxAttempts: 3,
+    retryDelaysMs: [1, 1],
+    sleep: noSleep,
+    warn: (message) => warned.push(message),
+    now: () => clock,
+    rateLimitWindows: windows,
+  });
+
+  // 第 1 轮（T=0）：触发 3 小时限流（10800s）。
+  // - Builtin 仅记录 1 条限流 warn，不触发 [skills][alert] 人工排查告警；
+  // - stale 结果仍真实包含 Builtin（保留真实目录年龄）；
+  // - 另一个过期源 DeepSonar-Skills 仍照常独立刷新并触发 [skills][alert]。
+  const pass1 = await runFullPass();
+  assert.equal(calls.builtin, 1);
+  assert.equal(calls.skills, 1);
+  assert.equal(pass1.outcomes[0]?.next_check_at, "2026-12-17T12:00:00.000Z");
+  assert.deepEqual(pass1.stale?.stale, ["DeepSonar-Builtin", "DeepSonar-Skills"]);
+  assert.equal(warned.filter((m) => m.includes("[skills][alert]") && m.includes("DeepSonar-Builtin")).length, 0);
+  assert.equal(warned.filter((m) => m.includes("DeepSonar-Builtin") && m.includes("触发上游限流")).length, 1);
+  assert.equal(warned.filter((m) => m.includes("[skills][alert]") && m.includes("DeepSonar-Skills")).length, 1);
+
+  // 第 2 轮（T=+2h，11:00）：曾被错误截短的 2 小时边界，仍在 3 小时有效上游窗口内。
+  // - 必须跳过下载，不得提前请求；
+  // - 不得对 DeepSonar-Builtin 重复打限流 warn 或 [skills][alert]；
+  // - DeepSonar-Skills 继续独立刷新并照常告警。
+  clock += 2 * 3600_000;
+  const warnedBeforePass2 = warned.length;
+  const pass2 = await runFullPass();
+  assert.equal(calls.builtin, 1, "有效的 3 小时 Retry-After 在第 2 小时不得提前下载");
+  assert.equal(calls.skills, 2);
+  assert.equal(pass2.outcomes[0]?.skipped_rate_limit, true);
+  assert.equal(pass2.outcomes[0]?.next_check_at, "2026-12-17T12:00:00.000Z");
+  assert.deepEqual(pass2.stale?.stale, ["DeepSonar-Builtin", "DeepSonar-Skills"]);
+  const pass2Warnings = warned.slice(warnedBeforePass2);
+  assert.equal(pass2Warnings.filter((m) => m.includes("DeepSonar-Builtin")).length, 0);
+  assert.equal(pass2Warnings.filter((m) => m.includes("[skills][alert]") && m.includes("DeepSonar-Skills")).length, 1);
+
+  // 第 3 轮（T=+2h59m59s）：仍早于上游重置时间 1 秒，不得提前下载。
+  clock += 3599_000;
+  const pass3 = await runFullPass();
+  assert.equal(calls.builtin, 1, "早于上游重置时间 1 秒仍不得下载");
+  assert.equal(pass3.outcomes[0]?.skipped_rate_limit, true);
+
+  // 第 4 轮（T=+3h，12:00）：窗口到期。若改为非限流错误，恢复下载并恢复 [skills][alert]。
+  clock += 1_000;
+  builtinMode = "http_fail";
+  const warnedBeforePass4 = warned.length;
+  const pass4 = await runFullPass();
+  assert.equal(calls.builtin, 4, "窗口到期后恢复重试（非限流错误走满 3 次尝试）");
+  assert.equal(pass4.outcomes[0]?.error, "official_download_failed");
+  const pass4Warnings = warned.slice(warnedBeforePass4);
+  assert.ok(pass4Warnings.some((m) => m.includes("[skills][alert]") && m.includes("DeepSonar-Builtin")));
+
+  // 第 5 轮：上游恢复正常，刷新成功并更新 synced_at 后，Builtin 不再处于 stale。
+  builtinMode = "ok";
+  const pass5 = await runFullPass();
+  assert.equal(pass5.outcomes[0]?.status, "updated");
+  assert.deepEqual(pass5.stale?.stale, ["DeepSonar-Skills"]);
 });
