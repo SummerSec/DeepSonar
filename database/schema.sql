@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 94);
+INSERT INTO schema_meta (id, version) VALUES ('global', 95);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1060,6 +1060,17 @@ CREATE TABLE shared_asset_blobs (
   CONSTRAINT shared_asset_blobs_sha_check CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
   CONSTRAINT shared_asset_blobs_bytes_check CHECK (bytes >= 0)
 );
+
+-- 预留先于文件写入。即使请求断开，清理仍能定位未发布的独占对象。
+CREATE TABLE shared_asset_uploads (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  quota_scope text NOT NULL,
+  content_sha256 text NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
+  bytes bigint NOT NULL CHECK (bytes >= 0),
+  expires_at timestamptz NOT NULL DEFAULT (clock_timestamp() + interval '15 minutes')
+);
+CREATE INDEX shared_asset_uploads_scope_idx ON shared_asset_uploads (quota_scope);
+CREATE INDEX shared_asset_uploads_expiry_idx ON shared_asset_uploads (expires_at, id);
 
 CREATE TABLE shared_assets (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),

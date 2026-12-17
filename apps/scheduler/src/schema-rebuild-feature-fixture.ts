@@ -37,6 +37,7 @@ const DERIVED_TABLES = [
   "canvas_coverage_items",
   "report_asset_citations",
   "shared_asset_version_classifications",
+  "shared_asset_uploads",
 ];
 const FEATURE_INDEXES = ["project_finding_feature_work_due", "project_finding_features_project", "findings_project_scan_idx"];
 
