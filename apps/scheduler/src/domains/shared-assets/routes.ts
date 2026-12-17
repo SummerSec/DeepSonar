@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   assetDomains, assetFacets, assetKinds, assetPlatforms, type AssetClassificationDetail,
 } from "@deepsonar/shared-types";
+import { lockAssetWriteAccess } from "./write-access.js";
 import { AssetConflict, classificationDetail } from "./classification.js";
 import { audit, recordDurableAudit } from "../../audit.js";
 import { actorHasScope } from "../../auth.js";
@@ -144,8 +145,13 @@ async function upload(req: FastifyRequest, reply: FastifyReply, input: {
       origin: "human",
       actor: req.actor?.name ?? "anonymous",
       labels: parseLabels(headers["x-asset-labels"]),
+      checkAccess: tx => lockAssetWriteAccess(tx, req, input.scope, input.projectId ?? null, false),
+      onBeforeCommit: (tx, assetId, sha256) => recordDurableAudit(req, {
+        action: "shared_asset.upload", projectId: input.projectId ?? null,
+        resourceType: "shared_asset", resourceId: assetId,
+        after: { scope: input.scope, key, sha256, bytes: bytes.byteLength },
+      }, tx),
     });
-    await audit(req, { action: "shared_asset.upload", projectId: input.projectId ?? null, resourceType: "shared_asset", resourceId: String(created.id), after: { scope: input.scope, key, sha256: created.content_sha256, bytes: created.bytes } });
     return reply.code(201).send(created);
   } catch (error) {
     await audit(req, { action: "shared_asset.upload", projectId: input.projectId ?? null, resourceType: "shared_asset", result: "denied", errorCode: error instanceof Error ? error.message : "shared_asset_error", after: { scope: input.scope, key: key ?? null } });
@@ -417,7 +423,8 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
       if (asset.status !== "active") throw new Error("asset_not_found");
       const change = parseUpdate(req, kind);
       const updated = await updateSharedAsset({
-        id, actor: req.actor?.name ?? "anonymous", ...change,
+        id, actor: req.actor.name, ...change,
+        checkAccess: (tx, scope, projectId) => lockAssetWriteAccess(tx, req, scope, projectId, true),
         onBeforeCommit: async (tx, { before, updated: next }) => {
           await recordDurableAudit(req, {
             action: "shared_asset.update",

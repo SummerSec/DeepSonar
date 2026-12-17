@@ -54,6 +54,7 @@ export interface Actor {
 declare module "fastify" {
   interface FastifyRequest {
     actor?: Actor;
+    authenticatedSessionId?: string;
   }
 }
 
@@ -467,6 +468,7 @@ export async function authHook(req: FastifyRequest, reply: FastifyReply): Promis
       }
       return denyAudited(401, "会话无效或已过期", "bad_session");
     }
+    req.authenticatedSessionId = sess.sessionId;
     actor = {
       type: "user",
       id: sess.user.id,
