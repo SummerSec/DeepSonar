@@ -238,7 +238,9 @@ if (!testDatabaseUrl) {
         const sample = mobile.json();
         assert.deepEqual(sample.classification.suggestions.domains, ["mobile"]);
         assert.deepEqual(sample.classification.domains, []);
-        assert.equal((await filter("domains=mobile")).json().items.length, 0);
+        const exactMobile = (await filter("domains=mobile")).json();
+        assert.equal(exactMobile.items.length, 0);
+        assert.deepEqual(exactMobile.counts, { exact: 0, suggested: 1, domains: {}, kinds: {}, platforms: {} });
         assert.equal((await filter("query=mobile.xml&unclassified=domains")).json().items[0].id, sample.id);
         assert.equal((await filter("domains=mobile&match=suggested")).json().items[0].id, sample.id);
         const decision = (revision: number, add: string[], remove: string[]) => app.inject({
@@ -248,7 +250,9 @@ if (!testDatabaseUrl) {
           },
         });
         assert.equal((await decision(1, ["mobile"], [])).statusCode, 200);
-        assert.equal((await filter("domains=mobile")).json().items[0].id, sample.id);
+        const acceptedMobile = (await filter("domains=mobile")).json();
+        assert.equal(acceptedMobile.items[0].id, sample.id);
+        assert.deepEqual(acceptedMobile.counts, { exact: 1, suggested: 0, domains: { mobile: 1 }, kinds: {}, platforms: {} });
         assert.equal((await filter("domains=mobile&match=suggested")).json().items.length, 0);
         assert.equal((await filter("query=mobile.xml&unclassified=domains")).json().items.length, 0);
         assert.equal((await decision(2, [], ["mobile"])).statusCode, 200);
@@ -285,7 +289,12 @@ if (!testDatabaseUrl) {
           const result = (await filter(query)).json();
           assert.deepEqual(result.items.map((r: { version_id: string }) => r.version_id), [file.version_id]);
         }
-        assert.equal((await filter("domains=web&kinds=api")).json().items.length, 0);
+        const emptyPage = (await filter("domains=web&domains=mobile&offset=1")).json();
+        assert.deepEqual(emptyPage.items, []);
+        assert.deepEqual(emptyPage.counts, { exact: 1, suggested: 0, domains: { web: 1, mobile: 1 }, kinds: {}, platforms: { ios: 1 } });
+        const mixed = (await filter("domains=web&kinds=api")).json();
+        assert.equal(mixed.items.length, 0);
+        assert.deepEqual(mixed.counts, { exact: 0, suggested: 1, domains: {}, kinds: {}, platforms: {} });
         assert.equal((await filter("domains=web&match=suggested")).json().items.length, 0);
         await sql`UPDATE shared_asset_version_classifications SET rule_revision=0 WHERE version_id=${sample.version_id}`;
         await backfill();
@@ -302,12 +311,15 @@ if (!testDatabaseUrl) {
         const projectDenied = await app.inject({ method: "GET", url: `/projects/${otherProjectId}/shared-assets?kinds=api`, headers: auth });
         assert.equal(projectDenied.statusCode, 403);
         assert.equal(projectDenied.json().items, undefined);
+        assert.equal(projectDenied.json().counts, undefined);
         assert.equal((await app.inject({ method: "PATCH", url: `/shared-assets/${other.json().id}`, headers: auth,
           payload: { ...guard, summary: "忽略" } })).statusCode, 403);
         const findingCopy = await app.inject({ method: "POST", url: `/findings/${findingId}/shared-assets`,
           headers: uploadHeaders, payload: apiDoc });
         assert.equal(findingCopy.statusCode, 201);
         const findingDirectory = await app.inject({ method: "GET", url: `/findings/${findingId}/shared-assets?kinds=api&match=suggested`, headers: auth });
+        assert.deepEqual(findingDirectory.json().counts, { exact: 0, suggested: 1, domains: {}, kinds: {}, platforms: {} });
+        assert.deepEqual((await filter("kinds=api")).json().counts, { exact: 0, suggested: 1, domains: {}, kinds: {}, platforms: {} });
         assert.deepEqual(findingDirectory.json().items.map((a: { id: string }) => a.id), [findingCopy.json().id]);
         const platform = platformUpload.json();
         const platformEdit = { method: "PATCH" as const, url: `/shared-assets/${platform.id}/classification`, payload: {
