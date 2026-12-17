@@ -2,7 +2,7 @@
 
 > **实现状态：已落地（Issue #100、Pi #140、DSH 0.2.1-rc.2 迁移）。**
 > CLI 版本固定在 `agent-harness/runtime-images.json` 和 `packages/runtime-sandbox/src/runtime-adapters.ts`。接入新 CLI 时，还必须实现 Session 归档和 Web 会话查看器（见下文）。索引：[`README.md`](README.md)。
-> 同步日期：2026-12-14；停用 `claude-code` 运行时，默认 CLI 收敛为 `pi`（仅保留 `pi` / `dsh`），新增跨 CLI 平台统一单条 Shell 命令超时契约（`shellCommandTimeoutSec`）。
+> 同步日期：2026-12-18；#1684 增加 Pi 主会话流中断后的单次续做。2026-12-14 停用 `claude-code` 运行时，默认 CLI 收敛为 `pi`（仅保留 `pi` / `dsh`），新增跨 CLI 平台统一单条 Shell 命令超时契约（`shellCommandTimeoutSec`）。
 
 Issue #100 划分了 Scheduler 执行策略与各 Provider 的 CLI 协议之间的职责。
 
@@ -381,6 +381,8 @@ Executor 把平台生成的 stub 写到
 ### Pi 单次模型失败与内部重试边界（#1072 / #1545）
 
 Pi 的模型消息失败与整个 RPC 执行结束是两个边界。`message_update` 中结构化 assistant 错误和 `message_end(stopReason=error)` 只保留当前模型消息失败，等待同一进程的重试结果和 `agent_settled`，不能据此关闭 stdin 或提前返回执行失败。原生重试只回滚失败消息贡献的文本，保留此前已完成消息的合法输出；文本与思考去重按消息隔离，空响应判定只使用当前消息，不能因历史成功文本非空而放行。
+
+**Pi 回复流中断（#1684）**。遇到 `message_end(error)` 中的 `Error reading response: malformed server-sent event JSON.`，先等原生重试结束。只有未取消的 `agent_settled` 仍保留该错误、原进程空闲、主会话可写、工具没有半截参数或未决结果、完成门未通过，才向 Scheduler 请求专项核验。核验条件见[运行时视图](architecture/06-runtime-view.md)。通过后，同一次运行最多发送一条新指令，要求在原会话核对进度、工具结果与回执后只继续未完成的步骤。记录 `PI_STREAM_CONTINUATION_SENT`，最终结果仍按原完成门判定。核验失败或再次中断保留原错误，记录 `PI_STREAM_CONTINUATION_BLOCKED`。自动压缩失败、进程故障与只读会话不走此路径。
 
 当正常 `stop` 且未接纳完成时，若本轮响应形状为 `thinking_only`（例如模型把原始工具调用标签写进 `thinking` 块而未产生结构化工具调用或正文，#1545），非只读运行在复用 `completionGate` 与 `recoveryGuard`（校验 `waiting_human` / `completion_accepted` / `cancelled` / `timeout` / `budget_exhausted` / `unknown_external_effect` / 身份与租约，缺省守卫 fail-closed）通过后，允许在同一 Session 内发送短纠偏提示（连续上限 2 次、单次运行总上限 6 次，记录 `PI_THINKING_ONLY_RECOVERY_SENT` 诊断）。正常输出回合重置连续计数；平台不解析或代执行 `thinking` 块中的私有 XML 标签，不扩容预算，不改写原始 Session/Evidence，也不重放未知外部效果，且不覆盖未解决的 `piPendingMessageError`。当纠偏次数耗尽、守卫拒绝、只读会话、或响应形状为 `empty`（保持零重试）时，以 `PI_MODEL_RESPONSE_WITHOUT_OUTPUT` 结束，记录响应形状与纠偏次数并停止催交；DSH 的 `DSH_MODEL_RESPONSE_WITHOUT_OUTPUT` 保持零重试（另行评估）。新 RPC turn 清除消息基线；原始 Session/Evidence 不改写。后续成功 assistant 消息才能清除待判定错误；仅 `auto_retry_end(success=true)`、`context_edit` 删除失败消息或新请求已发出都不能证明恢复成功。
 

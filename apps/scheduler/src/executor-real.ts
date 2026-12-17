@@ -775,7 +775,7 @@ emit_finding 必须遵守以上范围；Scheduler 会校验 profile、重算受�
   const materializedProviderConfig = hasMaterializedProviderConfig(snapshot.settings_config_json);
   let runtimeConfigFiles = snapshot.config_files.map((item) => ({ ...item }));
   let runtimeGatewayRouted = false;
-  let gatewayToken: string | null = null;
+  let gatewayToken: string | null = null, gatewayTokenId: string | undefined;
   let observationalMemoryGatewayToken: string | null = null;
   let activeCredentialProvider: string | null = null;
   const frozenPiExtensions = provider === "pi" ? parseFrozenPiExtensions(snapshot.pi_extensions) : [];
@@ -821,6 +821,7 @@ emit_finding 必须遵守以上范围；Scheduler 会校验 profile、重算受�
       workload: "main",
     });
     gatewayToken = jt.plaintext;
+    gatewayTokenId = jt.id;
     registerJobEvidenceSecrets(jobId, [gatewayToken]);
     if (observationalMemory) {
       const omToken = await mintJobToken({
@@ -1818,7 +1819,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       ...(provider === "pi" ? { modelBudget: snapshot.model_budget,
         recoveryGuard: createPiRuntimeRecoveryGuard(sql, jobId, attemptId ?? "", () => ({
           done: semanticState.done, human: semanticState.human, prepared: Boolean(completionReservation || planReservation),
-        })) } : {}),
+        }), gatewayTokenId) } : {}),
       reasoning,
       dshProvider,
       dshTaskMode: snapshot.dsh_task_mode,

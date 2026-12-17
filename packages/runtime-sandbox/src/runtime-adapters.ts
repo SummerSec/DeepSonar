@@ -152,7 +152,7 @@ export interface AdapterRuntimeState {
   /** Model-message rejection awaiting native retry or settlement; never a hard runtime failure. */
   piPendingMessageError?: Record<string, unknown>;
   /** Turn output before the current assistant message; dedupe ledgers are message-local. */
-  piMessageOutput?: { baseline?: string; complete: boolean; streamedToolCall?: boolean; stopWithoutOutput?: "thinking_only" | "empty" };
+  piMessageOutput?: { baseline?: string; complete: boolean; streamedToolCall?: boolean; partialToolCall?: boolean; stopWithoutOutput?: "thinking_only" | "empty" };
   errorDetail?: string;
   runnerErrorSource?: "structured_terminal" | "process";
 }
@@ -445,6 +445,7 @@ function piTextFromMessageEvent(line: Record<string, unknown>, state: AdapterRun
     const unseen = unseenCompleteText(state, "reasoning", event.content);
     return unseen ? [{ type: "assistant", message: { content: [{ type: "thinking", thinking: unseen }] } }] : [];
   }
+  if (type === "toolcall_start" || type === "toolcall_delta") beginPiMessageOutput(state).partialToolCall = true;
   if (type === "toolcall_end") {
     const toolCall = event.toolCall;
     if (toolCall && typeof toolCall === "object" && !Array.isArray(toolCall)) {
@@ -611,6 +612,9 @@ function decodePi(line: Record<string, unknown>, state: AdapterRuntimeState): Re
       const raw = piMessageEndErrorRaw(line, message);
       const fallback = `Pi message ended: ${stopReason}`;
       if (stopReason === "aborted") return failRuntime(raw ? `${fallback}: ${raw}` : undefined, fallback, "process");
+      if (Array.isArray(message?.content) && message.content.some(block => block?.type === "toolCall")) {
+        messageOutput.partialToolCall = true;
+      }
       state.piPendingMessageError = runtimeErrorResult(raw ? `${fallback}: ${raw}` : undefined, fallback);
       return [];
     }

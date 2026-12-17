@@ -719,3 +719,78 @@ test("#1545 Pi 未解决的上游模型错误不被 thinking_only 纠偏掩盖�
   assert.equal(readOnlyResult.terminalOutcome, "failure");
   assert.equal(readOnlyResult.error, "PI_MODEL_RESPONSE_WITHOUT_OUTPUT: stop_reason=stop content=thinking_only");
 });
+
+const malformed = { ...failedMessage, errorMessage: "Error reading response: malformed server-sent event JSON." };
+const interrupted = [
+  { type: "message_update", assistantMessageEvent: { type: "error", error: malformed } },
+  { type: "message_end", message: malformed },
+  { type: "agent_end", willRetry: false },
+  { type: "agent_settled", aborted: false },
+];
+const verified = { allowed: true, streamVerified: true } as const;
+
+test("#1684 after settlement a new turn continues the same session, without replaying the prompt or earlier tools", async () => {
+  const { runtime, processes } = fakeRuntime({ turnFrames: [[
+    { type: "tool_execution_start", toolCallId: "one", toolName: "read", args: {} },
+    { type: "tool_execution_end", toolCallId: "one", toolName: "read", result: "previous work" },
+    { type: "message_start", message: { role: "assistant" } },
+    { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "partial" } },
+    ...interrupted,
+  ], [{ type: "message_end", message: successMessage }, { type: "agent_settled", aborted: false }]] });
+  const events: Record<string, unknown>[] = [];
+  const checks: unknown[] = [];
+  const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "original-private",
+    recoveryGuard: kind => { checks.push(kind); return verified; },
+    completionGate: () => processes[0]!.commands.length >= 3, onEvent: event => events.push(event) });
+  assert.deepEqual(checks, ["stream_interrupted"]);
+  assert.equal(processes.length, 1);
+  assert.deepEqual(processes[0]!.commands.map(c => c.type), ["get_state", "prompt", "prompt"]);
+  const followup = String(processes[0]!.commands[2]?.message);
+  assert.match(followup, /只继续未完成的步骤/);
+  assert.doesNotMatch(followup, /original-private|partial|previous work/);
+  assert.equal(events.filter(e => e.type === "tool.call.started").length, 1);
+  assert.equal(events.filter(e => e.code === "PI_STREAM_CONTINUATION_SENT").length, 1);
+  assert.equal(result.terminalOutcome, "success");
+  assert.equal(result.text, "recovered");
+  assert.equal(result.error, undefined);
+});
+
+test("#1684 repeated interruption stops after one new turn, preserving original error", async () => {
+  const { runtime, processes } = fakeRuntime({ turnFrames: [interrupted, interrupted] });
+  const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "initial",
+    recoveryGuard: () => verified, completionGate: () => false });
+  assert.equal(processes.length, 1);
+  assert.equal(processes[0]!.commands.length, 3);
+  assert.equal(result.terminalOutcome, "failure");
+  assert.match(result.error ?? "", /malformed server-sent event JSON/);
+});
+
+for (const scenario of ["missing", "generic", "denied", "cancel", "accepted", "guard_error", "tool", "tool_partial",
+  "aborted", "process", "wrong_error", "compaction", "update_only", "read_only", "tool_in_message"] as const) {
+  test(`#1684 no continuation for ${scenario}`, { timeout: 5000 }, async () => {
+    const frames: Record<string, unknown>[] = [...interrupted];
+    if (scenario === "tool") frames.unshift({ type: "tool_execution_start", toolCallId: "pending", toolName: "read", args: {} });
+    if (scenario === "tool_in_message") frames[1] = { type: "message_end", message: { ...malformed, content: [{ type: "toolCall" }] } };
+    if (scenario === "tool_partial") frames.unshift({ type: "message_update", assistantMessageEvent: { type: "toolcall_start" } });
+    if (scenario === "aborted") frames[3] = { type: "agent_settled", aborted: true };
+    if (scenario === "process") frames.unshift({ type: "extension_error", error: "fatal" });
+    if (scenario === "wrong_error") frames[1] = { type: "message_end", message: failedMessage };
+    if (scenario === "compaction") frames.unshift({ type: "compaction_end", errorMessage: malformed.errorMessage });
+    if (scenario === "update_only") frames.splice(1, 1);
+    const { runtime, processes } = fakeRuntime({ turnFrames: [frames] });
+    let accepted = false;
+    const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "initial",
+      readOnlyConversation: scenario === "read_only" ? true : undefined,
+      completionGate: scenario === "read_only" ? undefined : () => accepted,
+      recoveryGuard: scenario === "missing" ? undefined : async () => {
+        if (scenario === "guard_error") throw new Error("private database error");
+        if (scenario === "accepted") accepted = true;
+        if (scenario === "generic") return { allowed: true };
+        if (scenario === "denied" || scenario === "cancel") return { allowed: false, reason: scenario };
+        return verified;
+      } });
+    assert.equal(processes[0]!.commands.length, 2);
+    assert.equal(result.terminalOutcome, "failure");
+    assert.doesNotMatch(result.error ?? "", /private database error/);
+  });
+}

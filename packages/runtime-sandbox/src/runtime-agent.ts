@@ -25,6 +25,7 @@ import {
 } from "./runtime-adapters.js";
 import type { AgentRuntimeLaunchSpecification } from "./agent-runtime-profile-adapters.js";
 import { StdinClosedBeforeWriteError, assertWorkspaceWritePath, shellQuote, type RuntimeHost } from "./runtime-host.js";
+import { PiStreamContinuation } from "./pi-stream-continuation.js";
 import { PiRpcDriver } from "./pi-rpc-driver.js";
 import { PiLengthRecovery, PI_LENGTH_RECOVERY_MESSAGE, PI_LENGTH_COMPACTION_INSTRUCTIONS,
   piRecoveryGuardReason, type PiRecoveryAction, type RuntimeModelBudget } from "./pi-length-recovery.js";
@@ -109,7 +110,7 @@ export interface RealAgentSpec {
    */
   completionGate?: () => boolean;
   /** Scheduler-owned lifecycle/effect/budget authority, rechecked before each Pi recovery command. */
-  recoveryGuard?: () => { allowed: boolean; reason?: string } | Promise<{ allowed: boolean; reason?: string }>;
+  recoveryGuard?: (kind?: "stream_interrupted") => { allowed: boolean; reason?: string; streamVerified?: true } | Promise<{ allowed: boolean; reason?: string; streamVerified?: true }>;
   /** Diagnostic copy of immutable Job model limits; never used to expand a request allowance. */
   modelBudget?: RuntimeModelBudget;
   /** 门禁未过时的催促消息（executor 按角色协议给出） */
@@ -1339,14 +1340,10 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     await exec.write(encoded);
   };
   const resetPiTurn = () => {
-    adapterState.piPendingMessageError = undefined;
-    adapterState.piMessageOutput = undefined;
-    adapterState.failed = false;
-    adapterState.errorDetail = undefined;
-    adapterState.runnerErrorSource = undefined;
-    adapterState.finalText = undefined;
-    adapterState.streamedText = undefined;
-    adapterState.streamedReasoning = undefined;
+    Object.assign(adapterState, {
+      piPendingMessageError: undefined, piMessageOutput: undefined, failed: false, errorDetail: undefined,
+      runnerErrorSource: undefined, finalText: undefined, streamedText: undefined, streamedReasoning: undefined,
+    });
   };
   let piDriver = spec.provider === "pi" ? new PiRpcDriver(exec, resetPiTurn,
     importedSession && importedSessionFile ? {sessionId:importedSession.sessionId,sessionFile:importedSessionFile} : undefined) : undefined;
@@ -1410,6 +1407,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   let nudgesLeft = maxCompletionNudges;
   const piRecovery = spec.provider === "pi" && !spec.readOnlyConversation ? new PiLengthRecovery(spec.modelBudget,
     value => redactToolTelemetry(redactRuntimeSecrets(value, secretValues), undefined, 0, secretValues)) : undefined;
+  const streamContinuation = new PiStreamContinuation();
   let piRecoveryStopped = false;
   let piThinkingOnlyConsecutive = 0;
   let piThinkingOnlyRecoveriesTotal = 0;
@@ -1595,6 +1593,12 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
               continue;
             }
             for (const event of decodedEvents) {
+              if (piDriver && rawParsed.type === "agent_settled" && rawParsed.aborted === false
+                && await streamContinuation.tryContinue(spec, piDriver, adapterState, semanticToolState, event)) {
+                checkpointBlocked = true;
+                progressBuffer = "";
+                continue;
+              }
               let parsed = event;
               const emptyStop = event.type === "agent_settled" && (
                 adapter.id === "dsh"
@@ -1606,13 +1610,8 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
               }
               if (emptyStop && spec.completionGate?.() !== true) {
                 let thinkingOnlyGuardReason: string | undefined;
-                if (
-                  adapter.id === "pi"
-                  && emptyStop === "thinking_only"
-                  && !spec.readOnlyConversation
-                  && !adapterState.failed
-                  && !adapterState.piPendingMessageError
-                  && !piRecoveryStopped
+                if (adapter.id === "pi" && emptyStop === "thinking_only" && !spec.readOnlyConversation
+                  && !adapterState.failed && !adapterState.piPendingMessageError && !piRecoveryStopped
                   && piThinkingOnlyConsecutive < PI_THINKING_ONLY_MAX_RECOVERIES
                   && piThinkingOnlyRecoveriesTotal < PI_THINKING_ONLY_MAX_TOTAL_RECOVERIES
                 ) {
