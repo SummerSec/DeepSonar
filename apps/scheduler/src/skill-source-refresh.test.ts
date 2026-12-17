@@ -393,3 +393,100 @@ test("#1678 完整周期入口：超 2 小时有效上游窗口不提前下载�
   assert.equal(pass5.outcomes[0]?.status, "updated");
   assert.deepEqual(pass5.stale?.stale, ["DeepSonar-Skills"]);
 });
+
+test("#1678 超过 24 小时的明确有效窗口（25 小时）绝不绕回 15 分钟，无法安全表示时停自动检查且不影响其他源", async () => {
+  const { OfficialCatalogError } = await import("./domains/skill-source/official-catalog-release.js");
+  let clock = Date.parse("2026-12-17T08:00:00.000Z");
+  const builtinSyncedAt = new Date(clock - 3 * 3600_000);
+  const skillsSyncedAt = new Date(clock - 4 * 3600_000);
+  const windows = new Map();
+  const warned: string[] = [];
+  const calls = { builtin: 0, skills: 0 };
+  let mode: "rate_limit_25h" | "ok" | "unrepresentable" = "rate_limit_25h";
+
+  const staleDb = (async () => [
+    { id: "builtin", name: "DeepSonar-Builtin", synced_at: builtinSyncedAt },
+    { id: "skills", name: "DeepSonar-Skills", synced_at: skillsSyncedAt },
+  ]) as never;
+
+  const runPass = () => runSkillSourceRefreshPass({
+    intervalSec: 3600,
+    staleDb,
+    listSources: async () => [target("builtin", "DeepSonar-Builtin"), target("skills", "DeepSonar-Skills")],
+    sync: async (id) => {
+      if (id === "builtin") {
+        calls.builtin += 1;
+        if (mode === "rate_limit_25h") {
+          throw new OfficialCatalogError("official_rate_limited", {
+            http_status: 429,
+            retry_after_ms: 90_000_000,
+            next_check_at: new Date(clock + 90_000_000).toISOString(),
+            pause_auto_check: false,
+            detail: "rate_limited",
+          });
+        }
+        if (mode === "unrepresentable") {
+          throw new OfficialCatalogError("official_rate_limited", {
+            http_status: 429,
+            retry_after_ms: null,
+            next_check_at: null,
+            pause_auto_check: true,
+            detail: "rate_limited",
+          });
+        }
+        return { modules: 2, changed: false, skipped: true, candidate_hash: null };
+      }
+      calls.skills += 1;
+      return { modules: 5, changed: false, skipped: true };
+    },
+    maxAttempts: 3,
+    retryDelaysMs: [1, 1],
+    sleep: noSleep,
+    warn: (message) => warned.push(message),
+    now: () => clock,
+    rateLimitWindows: windows,
+  });
+
+  // 1. 触发 25 小时有效窗口（无其他 reset 头）
+  const p1 = await runPass();
+  assert.equal(calls.builtin, 1);
+  assert.equal(calls.skills, 1);
+  assert.equal(p1.outcomes[0]?.next_check_at, "2026-12-18T09:00:00.000Z");
+  assert.equal(p1.outcomes[0]?.auto_check_paused, undefined);
+
+  // 2. +15 分钟与 +24 小时均不得绕回提前下载；其他源独立刷新
+  for (const advanceMs of [15 * 60_000, 23 * 3600_000 + 45 * 60_000, 3599_000]) {
+    clock += advanceMs;
+    const p = await runPass();
+    assert.equal(calls.builtin, 1, "25 小时窗口到期前绝不得提前联网");
+    assert.equal(p.outcomes[0]?.skipped_rate_limit, true);
+    assert.equal(p.outcomes[0]?.next_check_at, "2026-12-18T09:00:00.000Z");
+  }
+  assert.equal(calls.skills, 4, "其他模块源必须持续独立刷新");
+
+  // 3. 到 +25 小时恢复检查
+  clock += 1_000;
+  mode = "ok";
+  const pRecovered = await runPass();
+  assert.equal(calls.builtin, 2, "25 小时窗口到期后应恢复检查");
+  assert.equal(pRecovered.outcomes[0]?.status, "unchanged");
+
+  // 4. 收到无法安全表示的上游重置时间：保留已验证目录、停该源自动检查并发明确诊断，不绕回 15 分钟提前联网，不影响其他源
+  mode = "unrepresentable";
+  const warnedBeforePause = warned.length;
+  const pPaused = await runPass();
+  assert.equal(calls.builtin, 3);
+  assert.equal(pPaused.outcomes[0]?.next_check_at, null);
+  assert.equal(pPaused.outcomes[0]?.auto_check_paused, true);
+  assert.match(warned.slice(warnedBeforePause).join("\n"), /无法安全表示.*暂停该源自动检查/);
+
+  for (const advanceMs of [15 * 60_000, 24 * 3600_000, 7 * 24 * 3600_000]) {
+    clock += advanceMs;
+    const p = await runPass();
+    assert.equal(calls.builtin, 3, "无法安全表示的上游重置时间不得绕回默认 15 分钟提前请求");
+    assert.equal(p.outcomes[0]?.skipped_rate_limit, true);
+    assert.equal(p.outcomes[0]?.auto_check_paused, true);
+    assert.equal(p.outcomes[0]?.next_check_at, null);
+  }
+  assert.equal(calls.skills, 9, "暂停内置源自动检查不得影响其他模块源");
+});

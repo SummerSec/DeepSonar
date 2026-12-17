@@ -10,10 +10,10 @@ const GITHUB_ACTIONS_ID = 41898282;
 const CATALOG_PATH = "agent-harness/official-skill-catalog.json";
 const BUNDLED_SHA256 = "164a8708feb192bf413982c34176853d4e487cec91c2138929df7021949d8443";
 const MAX_BYTES = 2 * 1024 * 1024;
-/** 缺少或收到异常上游时间值时的本地有界默认退避（15 分钟）。 */
+/** 缺少或收到过期/非时间值时的本地有界默认退避（15 分钟）。 */
 export const OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS = 15 * 60_000;
-/** 视为有效上游重置时间的合理上限（24 小时）；超过此值（如误传毫秒时间戳）按异常时间值回落本地有界退避。 */
-export const OFFICIAL_RATE_LIMIT_MAX_UPSTREAM_WINDOW_MS = 24 * 60 * 60_000;
+/** 标准 4 位年份 ISO-8601 可安全表示的最大 epoch 毫秒值（9999-12-31T23:59:59.999Z）。 */
+export const OFFICIAL_RATE_LIMIT_MAX_SAFE_EPOCH_MS = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
 const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
 export type OfficialCatalogErrorCode = "official_release_unverified" | "official_download_failed"
@@ -22,20 +22,23 @@ export type OfficialCatalogErrorCode = "official_release_unverified" | "official
 export type OfficialCatalogErrorDetail = "rate_limited" | "http_error" | "network_error" | "empty_body" | "response_too_large";
 export interface OfficialCatalogErrorDetails {
   http_status?: number;
-  retry_after_ms?: number;
-  next_check_at?: string;
+  retry_after_ms?: number | null;
+  next_check_at?: string | null;
+  pause_auto_check?: boolean;
   detail?: OfficialCatalogErrorDetail;
 }
 export class OfficialCatalogError extends Error {
   readonly httpStatus?: number;
-  readonly retryAfterMs?: number;
-  readonly nextCheckAt?: string;
+  readonly retryAfterMs?: number | null;
+  readonly nextCheckAt?: string | null;
+  readonly pauseAutoCheck?: boolean;
   readonly detail?: OfficialCatalogErrorDetail;
   constructor(readonly code: OfficialCatalogErrorCode, details: OfficialCatalogErrorDetails = {}) {
     super(code);
     this.httpStatus = details.http_status;
     this.retryAfterMs = details.retry_after_ms;
     this.nextCheckAt = details.next_check_at;
+    this.pauseAutoCheck = details.pause_auto_check;
     this.detail = details.detail;
   }
 }
@@ -49,51 +52,84 @@ function isRateLimitedResponse(status: number, headers: Headers): boolean {
   return Boolean(retryAfter);
 }
 
-function validUpstreamWaitMs(candidateMs: number | null): number | null {
-  if (candidateMs === null || !Number.isFinite(candidateMs) || candidateMs <= 0) return null;
-  if (candidateMs > OFFICIAL_RATE_LIMIT_MAX_UPSTREAM_WINDOW_MS) return null;
-  return Math.max(1_000, Math.ceil(candidateMs));
-}
-
 /**
  * 解析上游 Retry-After / x-ratelimit-reset：
- * - 明确有效的未来重置时间原样保留为最早允许联网时间，不截短；
- * - 缺失、过期、非法或超合理上限的异常时间值回落到本地有界退避。
+ * - 格式有效且可安全表示为标准 ISO-8601 的未来重置时间原样保留为最早允许联网时间，不截短（即使超过 24 小时）；
+ * - 无法安全表示的正未来时间（如溢出整数或超 4 位年份时间戳）标记 pause_auto_check=true，绝不绕回 15 分钟提前联网；
+ * - 缺失、非日期文本、非正值或过期时间回落到本地 15 分钟有界退避。
  */
 export function resolveOfficialRateLimitBackoff(headers: Headers, nowMs: number): {
-  retry_after_ms: number;
-  next_check_at: string;
-  source: "upstream" | "local_fallback";
+  retry_after_ms: number | null;
+  next_check_at: string | null;
+  source: "upstream" | "local_fallback" | "unrepresentable_upstream_window";
+  pause_auto_check: boolean;
 } {
+  const safeNowMs = Math.floor(nowMs);
+  const maxWaitBig = BigInt(Math.max(0, OFFICIAL_RATE_LIMIT_MAX_SAFE_EPOCH_MS - safeNowMs));
   let upstreamWaitMs: number | null = null;
+  let sawUnrepresentable = false;
+
   const retryAfter = headers.get("retry-after")?.trim();
   if (retryAfter) {
     if (/^\d+$/.test(retryAfter)) {
-      const secs = Number(retryAfter);
-      upstreamWaitMs = validUpstreamWaitMs(Number.isFinite(secs) ? secs * 1000 : null);
+      const secsBig = BigInt(retryAfter);
+      if (secsBig > 0n) {
+        const waitBig = secsBig * 1000n;
+        if (waitBig <= maxWaitBig) {
+          upstreamWaitMs = Math.max(1_000, Number(waitBig));
+        } else {
+          sawUnrepresentable = true;
+        }
+      }
     } else {
       const parsed = Date.parse(retryAfter);
-      upstreamWaitMs = validUpstreamWaitMs(Number.isFinite(parsed) ? parsed - nowMs : null);
+      if (Number.isFinite(parsed) && parsed > nowMs) {
+        if (parsed <= OFFICIAL_RATE_LIMIT_MAX_SAFE_EPOCH_MS) {
+          upstreamWaitMs = Math.max(1_000, Math.ceil(parsed - nowMs));
+        } else {
+          sawUnrepresentable = true;
+        }
+      }
     }
   }
+
   if (upstreamWaitMs === null) {
     const reset = headers.get("x-ratelimit-reset")?.trim();
     if (reset && /^\d+$/.test(reset)) {
-      const epochMs = Number(reset) * 1000;
-      upstreamWaitMs = validUpstreamWaitMs(Number.isFinite(epochMs) ? epochMs - nowMs : null);
+      const epochBig = BigInt(reset) * 1000n;
+      const nowBig = BigInt(safeNowMs);
+      if (epochBig > nowBig) {
+        const waitBig = epochBig - nowBig;
+        if (epochBig <= BigInt(OFFICIAL_RATE_LIMIT_MAX_SAFE_EPOCH_MS) && waitBig <= maxWaitBig) {
+          upstreamWaitMs = Math.max(1_000, Number(waitBig));
+        } else {
+          sawUnrepresentable = true;
+        }
+      }
     }
   }
+
   if (upstreamWaitMs !== null) {
     return {
       retry_after_ms: upstreamWaitMs,
       next_check_at: new Date(nowMs + upstreamWaitMs).toISOString(),
       source: "upstream",
+      pause_auto_check: false,
+    };
+  }
+  if (sawUnrepresentable) {
+    return {
+      retry_after_ms: null,
+      next_check_at: null,
+      source: "unrepresentable_upstream_window",
+      pause_auto_check: true,
     };
   }
   return {
     retry_after_ms: OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS,
     next_check_at: new Date(nowMs + OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS).toISOString(),
     source: "local_fallback",
+    pause_auto_check: false,
   };
 }
 
@@ -128,6 +164,7 @@ async function download(url: string, get: typeof fetch, signal: AbortSignal | un
         http_status: response.status,
         retry_after_ms: backoff.retry_after_ms,
         next_check_at: backoff.next_check_at,
+        pause_auto_check: backoff.pause_auto_check,
         detail: "rate_limited",
       });
     }

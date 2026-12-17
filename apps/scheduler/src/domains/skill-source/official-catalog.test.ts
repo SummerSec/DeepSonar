@@ -306,16 +306,41 @@ test("#1678 官方目录下载区分 GitHub 限流、普通 403/404、网络故�
       && error.detail === "response_too_large",
   );
 
-  // 缺省 / 非法 / 过期 / 超合理上限异常值（如 115 天或毫秒误作秒）回落本地有界退避
+  // 429 + Retry-After: 90000（25 小时，无其他 reset 头）-> 必须完整保留 25 小时，不得截短或绕回 15 分钟
+  await assert.rejects(
+    fetchOfficialCatalog(undefined, async () => new Response("too many requests", {
+      status: 429,
+      headers: { "retry-after": "90000" },
+    }), () => nowMs),
+    (error: unknown) => error instanceof OfficialCatalogError
+      && error.code === "official_rate_limited"
+      && error.httpStatus === 429
+      && error.retryAfterMs === 90_000_000
+      && error.nextCheckAt === "2026-12-18T09:00:00.000Z"
+      && error.pauseAutoCheck === false,
+  );
+
+  // 缺省 / 非法文本 / 过期时间回落本地 15 分钟有界退避
   for (const headers of [
     new Headers(),
     new Headers({ "retry-after": "not-a-date" }),
     new Headers({ "x-ratelimit-reset": "1000" }),
-    new Headers({ "retry-after": "9999999" }),
-    new Headers({ "x-ratelimit-reset": String(nowMs + 1800_000) }),
   ]) {
     const resolved = resolveOfficialRateLimitBackoff(headers, nowMs);
     assert.equal(resolved.source, "local_fallback");
+    assert.equal(resolved.pause_auto_check, false);
     assert.equal(resolved.retry_after_ms, OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS);
+  }
+
+  // 无法安全表示的正未来值（如超安全年份的毫秒误填或超大整数秒）必须暂停自动检查，绝不绕回 15 分钟提前联网
+  for (const headers of [
+    new Headers({ "retry-after": "999999999999999999" }),
+    new Headers({ "x-ratelimit-reset": String(nowMs + 1800_000) }),
+  ]) {
+    const resolved = resolveOfficialRateLimitBackoff(headers, nowMs);
+    assert.equal(resolved.source, "unrepresentable_upstream_window");
+    assert.equal(resolved.pause_auto_check, true);
+    assert.equal(resolved.retry_after_ms, null);
+    assert.equal(resolved.next_check_at, null);
   }
 });

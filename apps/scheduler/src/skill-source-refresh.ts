@@ -19,7 +19,7 @@ import { probeSkillSourceRemoteHead } from "./skill-source-drift.js";
 import { runWithTimeout, syncSkillSource } from "./skill-sources.js";
 import {
   OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS,
-  OFFICIAL_RATE_LIMIT_MAX_UPSTREAM_WINDOW_MS,
+  OFFICIAL_RATE_LIMIT_MAX_SAFE_EPOCH_MS,
   OfficialCatalogError,
 } from "./domains/skill-source/official-catalog-release.js";
 
@@ -53,12 +53,15 @@ export interface SkillSourceRefreshOutcome {
   next_check_at?: string | null;
   /** True when the pass skipped downloading because an active rate-limit window had not expired. */
   skipped_rate_limit?: boolean;
+  /** True when an unrepresentable upstream reset window paused automatic checks for this source. */
+  auto_check_paused?: boolean;
 }
 
 export interface SkillSourceRateLimitWindow {
   untilMs: number;
   warnedWindowUntilMs: number | null;
   sourceName?: string;
+  pausedAutoCheck?: boolean;
 }
 
 export interface SkillSourceRefreshDeps {
@@ -129,23 +132,25 @@ interface RefreshContext {
   signal?: AbortSignal;
 }
 
-function computeRateLimitUntilMs(error: OfficialCatalogError, nowMs: number): number {
+function computeRateLimitWindow(error: OfficialCatalogError, nowMs: number): { untilMs: number; pausedAutoCheck: boolean } {
+  if (error.pauseAutoCheck === true) {
+    return { untilMs: Number.POSITIVE_INFINITY, pausedAutoCheck: true };
+  }
   const parsedNext = error.nextCheckAt ? Date.parse(error.nextCheckAt) : NaN;
   if (Number.isFinite(parsedNext) && parsedNext > nowMs) {
-    const waitMs = parsedNext - nowMs;
-    if (waitMs <= OFFICIAL_RATE_LIMIT_MAX_UPSTREAM_WINDOW_MS) {
-      return nowMs + Math.max(1_000, Math.ceil(waitMs));
+    if (parsedNext <= OFFICIAL_RATE_LIMIT_MAX_SAFE_EPOCH_MS) {
+      return { untilMs: Math.max(nowMs + 1_000, Math.ceil(parsedNext)), pausedAutoCheck: false };
     }
+    return { untilMs: Number.POSITIVE_INFINITY, pausedAutoCheck: true };
   }
-  if (
-    typeof error.retryAfterMs === "number"
-    && Number.isFinite(error.retryAfterMs)
-    && error.retryAfterMs > 0
-    && error.retryAfterMs <= OFFICIAL_RATE_LIMIT_MAX_UPSTREAM_WINDOW_MS
-  ) {
-    return nowMs + Math.max(1_000, Math.ceil(error.retryAfterMs));
+  if (typeof error.retryAfterMs === "number" && error.retryAfterMs > 0) {
+    const targetMs = nowMs + error.retryAfterMs;
+    if (Number.isFinite(targetMs) && targetMs <= OFFICIAL_RATE_LIMIT_MAX_SAFE_EPOCH_MS) {
+      return { untilMs: Math.max(nowMs + 1_000, Math.ceil(targetMs)), pausedAutoCheck: false };
+    }
+    return { untilMs: Number.POSITIVE_INFINITY, pausedAutoCheck: true };
   }
-  return nowMs + OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS;
+  return { untilMs: nowMs + OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS, pausedAutoCheck: false };
 }
 
 /** 单源刷新：有界重试后落成三态（unchanged / updated / failed）。 */
@@ -164,8 +169,9 @@ async function refreshOneSource(
         modules: null,
         attempts: 0,
         error: "official_rate_limited",
-        next_check_at: new Date(activeWindow.untilMs).toISOString(),
+        next_check_at: Number.isFinite(activeWindow.untilMs) ? new Date(activeWindow.untilMs).toISOString() : null,
         skipped_rate_limit: true,
+        ...(activeWindow.pausedAutoCheck ? { auto_check_paused: true } : {}),
       };
     }
     ctx.rateLimitWindows.delete(source.id);
@@ -202,14 +208,21 @@ async function refreshOneSource(
       lastError = errorMessage(error);
       inc("deepsonar_skill_source_sync_failures_total", { source: source.name, reason: lastError });
       if (error instanceof OfficialCatalogError && error.code === "official_rate_limited") {
-        const untilMs = computeRateLimitUntilMs(error, ctx.now());
-        const nextCheckAt = new Date(untilMs).toISOString();
+        const { untilMs, pausedAutoCheck } = computeRateLimitWindow(error, ctx.now());
+        const nextCheckAt = Number.isFinite(untilMs) ? new Date(untilMs).toISOString() : null;
         const prev = ctx.rateLimitWindows.get(source.id);
         const alreadyWarned = prev?.warnedWindowUntilMs === untilMs;
-        ctx.rateLimitWindows.set(source.id, { untilMs, warnedWindowUntilMs: untilMs, sourceName: source.name });
+        ctx.rateLimitWindows.set(source.id, {
+          untilMs,
+          warnedWindowUntilMs: untilMs,
+          sourceName: source.name,
+          pausedAutoCheck,
+        });
         if (!alreadyWarned) {
           ctx.warn(
-            `[skills] 模块源 ${source.name} 触发上游限流（official_rate_limited），将在 ${nextCheckAt} 后恢复检查；当前已批准目录保持不变`,
+            pausedAutoCheck
+              ? `[skills] 模块源 ${source.name} 触发上游限流（official_rate_limited），上游返回的限流重置时间无法安全表示；已保留已批准目录并暂停该源自动检查，不影响其他模块源`
+              : `[skills] 模块源 ${source.name} 触发上游限流（official_rate_limited），将在 ${nextCheckAt} 后恢复检查；当前已批准目录保持不变`,
           );
         }
         return {
@@ -220,6 +233,7 @@ async function refreshOneSource(
           attempts,
           error: "official_rate_limited",
           next_check_at: nextCheckAt,
+          ...(pausedAutoCheck ? { auto_check_paused: true } : {}),
         };
       }
       ctx.warn(
