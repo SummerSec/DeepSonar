@@ -395,7 +395,7 @@ test("#1678 完整周期入口：超 2 小时有效上游窗口不提前下载�
 });
 
 test("#1678 超过 24 小时的明确有效窗口（25 小时）绝不绕回 15 分钟，无法安全表示时停自动检查且不影响其他源", async () => {
-  const { OfficialCatalogError } = await import("./domains/skill-source/official-catalog-release.js");
+  const { OfficialCatalogError, resolveOfficialRateLimitBackoff } = await import("./domains/skill-source/official-catalog-release.js");
   let clock = Date.parse("2026-12-17T08:00:00.000Z");
   const builtinSyncedAt = new Date(clock - 3 * 3600_000);
   const skillsSyncedAt = new Date(clock - 4 * 3600_000);
@@ -426,11 +426,16 @@ test("#1678 超过 24 小时的明确有效窗口（25 小时）绝不绕回 15 
           });
         }
         if (mode === "unrepresentable") {
+          // 模拟不可安全表示的正数 Retry-After 与较早可表示 x-ratelimit-reset 同存：必须优先遵守 Retry-After 暂停该源
+          const backoff = resolveOfficialRateLimitBackoff(new Headers({
+            "retry-after": "999999999999999999",
+            "x-ratelimit-reset": String(Math.floor((clock + 1800_000) / 1000)),
+          }), clock);
           throw new OfficialCatalogError("official_rate_limited", {
             http_status: 429,
-            retry_after_ms: null,
-            next_check_at: null,
-            pause_auto_check: true,
+            retry_after_ms: backoff.retry_after_ms,
+            next_check_at: backoff.next_check_at,
+            pause_auto_check: backoff.pause_auto_check,
             detail: "rate_limited",
           });
         }

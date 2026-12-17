@@ -332,9 +332,11 @@ test("#1678 官方目录下载区分 GitHub 限流、普通 403/404、网络故�
     assert.equal(resolved.retry_after_ms, OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS);
   }
 
-  // 无法安全表示的正未来值（如超安全年份的毫秒误填或超大整数秒）必须暂停自动检查，绝不绕回 15 分钟提前联网
+  // 无法安全表示的正未来值（如超安全年份的毫秒误填或超大整数秒）必须暂停自动检查，绝不绕回 15 分钟提前联网；
+  // 若不可安全表示的正数 Retry-After 与较早的可表示 x-ratelimit-reset 同存，必须优先遵守 Retry-After 直接暂停，不得回退较早的 reset。
   for (const headers of [
     new Headers({ "retry-after": "999999999999999999" }),
+    new Headers({ "retry-after": "999999999999999999", "x-ratelimit-reset": String(resetSec) }),
     new Headers({ "x-ratelimit-reset": String(nowMs + 1800_000) }),
   ]) {
     const resolved = resolveOfficialRateLimitBackoff(headers, nowMs);

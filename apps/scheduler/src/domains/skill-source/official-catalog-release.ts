@@ -93,7 +93,9 @@ export function resolveOfficialRateLimitBackoff(headers: Headers, nowMs: number)
     }
   }
 
-  if (upstreamWaitMs === null) {
+  // 仅在 Retry-After 缺失、过期或非有效时间值时回退 x-ratelimit-reset；
+  // 若 Retry-After 已是明确正值但不可安全表示，必须优先遵守 Retry-After 直接暂停自动检查，不得回退更早的 reset。
+  if (upstreamWaitMs === null && !sawUnrepresentable) {
     const reset = headers.get("x-ratelimit-reset")?.trim();
     if (reset && /^\d+$/.test(reset)) {
       const epochBig = BigInt(reset) * 1000n;
