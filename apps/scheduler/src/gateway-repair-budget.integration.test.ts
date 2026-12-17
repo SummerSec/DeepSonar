@@ -629,6 +629,44 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
     finally { console.error = originalError; }
     await sql.unsafe("DROP TRIGGER reject_usage_fixture ON job_usage_ledger");
     assert.equal((await lostSettlement.request()).json().error.type, "REPAIR_USAGE_PENDING", "failed ledger write retains durable reservation");
+
+    // #1674: first-try accepted mark_job_done (no prior rejected completion receipt / no repair budget)
+    // must still block subsequent main Gateway requests and allowance probes with 0 upstream calls and 0 new cost.
+    const firstTryAccepted = await setup(0, 100);
+    const firstAccept = await firstTryAccepted.propose(0, "valid first-try completion without prior rejection");
+    assert.equal(firstAccept.statusCode, 200, firstAccept.body);
+    assert.equal(firstAccept.json().receipt_status, "persisted_deferred");
+    assert.equal(await firstTryAccepted.read(), null, "no prior rejection means no repair token budget");
+    const callsBeforePostCompletion = calls;
+    const prevStatus = responseStatus;
+    responseStatus = 406;
+    try {
+      const postAllowance = await firstTryAccepted.allowance();
+      assert.equal(postAllowance.statusCode, 409, postAllowance.body);
+      assert.equal(postAllowance.json().error.type, "COMPLETION_ALREADY_ACCEPTED");
+      const postReq = await firstTryAccepted.request();
+      assert.equal(postReq.statusCode, 409, postReq.body);
+      assert.equal(postReq.json().error.type, "COMPLETION_ALREADY_ACCEPTED");
+      assert.equal(postReq.json().retryable, false);
+    } finally {
+      responseStatus = prevStatus;
+    }
+    assert.equal(calls, callsBeforePostCompletion, "accepted completion must block before upstream (0 upstream calls)");
+    const [postTokenRow] = await sql`SELECT used_requests FROM job_tokens WHERE job_id=${firstTryAccepted.jobId}`;
+    assert.equal(Number(postTokenRow.used_requests), 0, "blocked post-completion request must not increment used_requests");
+    const [postEffectCount] = await sql`SELECT count(*)::int AS n FROM job_attempt_effects WHERE job_id=${firstTryAccepted.jobId} AND effect_kind='gateway_model_request'`;
+    assert.equal(postEffectCount.n, 0, "blocked post-completion request must not record a gateway_model_request effect");
+    const [postLedgerCount] = await sql`SELECT count(*)::int AS n FROM job_usage_ledger WHERE job_id=${firstTryAccepted.jobId}`;
+    assert.equal(postLedgerCount.n, 0, "blocked post-completion request must not incur ledger cost");
+
+    // #1674: a historical Attempt's accepted receipt must not match a different Attempt in admitGatewayRepair.
+    await sql`UPDATE job_attempts SET status='interrupted',finished_at=now() WHERE id=${String(firstTryAccepted.attempt.id)}`;
+    const secondAttempt = await sql.begin(tx => createAttempt(tx as unknown as typeof sql, firstTryAccepted.jobId));
+    assert.equal(
+      await budgetApi.admitGatewayRepair(sql, firstTryAccepted.jobId, String(secondAttempt.id), { lock: false }),
+      null,
+      "historical Attempt's accepted completion receipt must not match a new Attempt",
+    );
   } finally {
     await app.close(); await upstream.close(); await sql.end({ timeout: 5 });
     await admin.unsafe(`DROP DATABASE "${name}" WITH (FORCE)`); await admin.end({ timeout: 5 });

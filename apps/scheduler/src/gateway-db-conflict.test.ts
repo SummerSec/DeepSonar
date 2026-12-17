@@ -118,7 +118,7 @@ function makeSql(current: () => Store, onAdmission = () => {}) {
       if (query.startsWith("SELECT workload,max_requests,request_total_limit FROM job_tokens")) return [tokenRow(state)];
       if (query.startsWith("SELECT workload, used_requests, max_requests, request_total_limit FROM job_tokens")) return [tokenRow(state)];
       if (query.startsWith("SELECT count(*)::int AS count FROM job_attempts")) return [{ count: 1 }];
-      if (query.startsWith("SELECT status,lease_expires_at")) return [{ status: "running", leased: true, within_time: true }];
+      if (query.startsWith("SELECT status,lease_expires_at")) return [{ status: "running", leased: true, within_time: true, agent_snapshot_json: snapshot }];
       if (query.startsWith("SELECT event_id,payload_json FROM events")) return [];
       if (query.startsWith("SELECT MIN(")) return [{ cap: null }];
       if (query.startsWith("SELECT COALESCE(SUM(l.total_tokens)")) return [{ total: state.usedTokens,

@@ -8,9 +8,11 @@ import {
   composeRepairTokenBudget,
   computeRepairReservationBound,
   configuredRepairTokenLimit,
+  isTrustedAcceptedCompletionReceipt,
   repairEffectIntent,
   type RepairTokenBudget,
 } from "./domains/event-ingestion/repair-token-budget.js";
+import { completionReceiptId } from "./domains/event-ingestion/control-receipt.js";
 
 const budget = (overrides: Partial<RepairTokenBudget> = {}): RepairTokenBudget => ({
   receipt_ref: "fixture", attempt_id: "fixture", limit_tokens: 0,
@@ -380,4 +382,28 @@ test("#1519 repair_token_limit === 0 with in-flight effect_pending still fails c
     unlimitedPendingAndAccounting.budget, true, unlimitedPendingAndAccounting.onlyAccountingPending,
     { hasPending: unlimitedPendingAndAccounting.hasPending },
   ), { code: "REPAIR_USAGE_PENDING" });
+});
+
+test("#1674 isTrustedAcceptedCompletionReceipt requires exact job/attempt/snapshot/eventId and accepted=true", () => {
+  const jobId = "00000000-0000-4000-8000-000000001674";
+  const attemptId = "00000000-0000-4000-8000-000000000001";
+  const otherAttemptId = "00000000-0000-4000-8000-000000000002";
+  const key = "00000000-0000-4000-8000-000000000099";
+  const snapshotDigest = "sha256-fixture";
+  const eventId = completionReceiptId(jobId, key);
+  const validPayload = {
+    v: 1,
+    operation: "mark_job_done",
+    idempotency_key: key,
+    attempt_id: attemptId,
+    snapshot_digest: snapshotDigest,
+    status: "persisted_deferred",
+    result: { statusCode: 200, body: { accepted: true } },
+  };
+  assert.equal(isTrustedAcceptedCompletionReceipt({ jobId, attemptId, snapshotDigest, eventId, payload: validPayload }), true);
+  assert.equal(isTrustedAcceptedCompletionReceipt({ jobId, attemptId: otherAttemptId, snapshotDigest, eventId, payload: validPayload }), false, "historical attempt receipt must not match current attempt");
+  assert.equal(isTrustedAcceptedCompletionReceipt({ jobId, attemptId, snapshotDigest: "other-snapshot", eventId, payload: validPayload }), false, "mismatched snapshot must not match");
+  assert.equal(isTrustedAcceptedCompletionReceipt({ jobId, attemptId, snapshotDigest, eventId: "00000000-0000-4000-8000-000000000000", payload: validPayload }), false, "forged event_id must not match");
+  assert.equal(isTrustedAcceptedCompletionReceipt({ jobId, attemptId, snapshotDigest, eventId, payload: { ...validPayload, status: "rejected" } }), false);
+  assert.equal(isTrustedAcceptedCompletionReceipt({ jobId, attemptId, snapshotDigest, eventId, payload: { ...validPayload, result: { statusCode: 200, body: { accepted: false } } } }), false);
 });
