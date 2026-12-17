@@ -37,6 +37,26 @@ test("只根据文件结构建议分类，接口不推断产品领域，矛盾�
   assert.equal((await inspectAsset(Buffer.from("AndroidManifest.xml\napplication/json"))).evidence, "unknown");
 });
 
+test("普通说明中的代码示例不能决定整份资料类型，文件开头的独立函数仍给建议", async () => {
+  for (const text of [
+    "使用说明\nexport function count(xs) { return xs.length }\n以上是计数示例。",
+    "单位换算示例\r\ndef as_hours(n):\r\n    return n / 60",
+    "```js\nasync function show() { return '示例' }\n```",
+    "function size(xs) { return xs.length }\n下一节介绍数组。",
+  ]) {
+    assert.deepEqual(await inspectAsset(Buffer.from(text)), { ...unknownAsset(), format: "text" });
+  }
+  for (const text of [
+    "\n  export async function count(xs) {\n  return xs.length;\n}\n",
+    "function size(xs) { return xs.length };",
+    "\uFEFFasync def hours(n):\r\n    return n / 60\r\n",
+  ]) {
+    const result = await inspectAsset(Buffer.from(text));
+    assert.deepEqual(result.kinds, ["source"]);
+    assert.deepEqual(result.domains, []);
+  }
+});
+
 test("仅检查有界目录，混合包、加密、损坏、超限或单个条目均不能决定安装平台", async () => {
   async function archive(names: string[]) {
     const zip = new JSZip();

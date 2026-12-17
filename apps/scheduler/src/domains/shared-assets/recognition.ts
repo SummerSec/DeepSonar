@@ -2,7 +2,7 @@ import type { AssetObservations } from "@deepsonar/shared-types";
 import JSZip from "jszip";
 import { SHARED_ASSET_PREVIEW_MAX_BYTES } from "./preview.js";
 
-export const ASSET_RULE_REVISION = 3;
+export const ASSET_RULE_REVISION = 4;
 export const ASSET_INSPECTION_MAX_BYTES = 256 * 1024;
 const MAX_ARCHIVE_ENTRIES = 256;
 
@@ -108,8 +108,9 @@ export async function inspectAsset(bytes: Buffer): Promise<AssetObservations> {
   if (/^#{1,3} +\S/m.test(text) && /\n[ \t\r]*\n\S/.test(text)) {
     return { ...bare, evidence: "markdown", kinds: ["document"] };
   }
-  if (/^(?:export +)?(?:async +)?function +[\w$]+[ \t]*\([^\n)]*\)[ \t]*\{/m.test(text) && text.includes("}") ||
-      /^(?:async )?def +[a-zA-Z_]\w*\([^\n)]*\):[ \t]*\r?\n[ \t]+\S/m.test(text)) {
+  // 说明书和教程常在正文中引用函数。只用文件开头的声明给出建议，不用中间的一行判定整份文件。
+  if (/^(?:export +)?(?:async +)?function +[\w$]+[ \t]*\([^\n)]*\)[ \t]*\{/.test(text) && /};?$/.test(text) ||
+      /^(?:async )?def +[a-zA-Z_]\w*\([^\n)]*\):[ \t]*\r?\n[ \t]+\S/.test(text)) {
     return { ...bare, evidence: "source", kinds: ["source"] };
   }
   return bare;
