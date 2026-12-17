@@ -2200,7 +2200,11 @@ async function getTaskReport(path: string): Promise<TaskReport> {
 async function readDirectory(path: string) {
   const res = await fetch(`/api${path}`, { headers: authHeaders(), cache: "no-store" });
   if (res.status === 401 || res.status === 403) throw new AssetReadError("当前账号无权查看这个文件目录。");
-  if (!res.ok) throw new AssetReadError("目录暂时无法加载。", "retry");
+  if (res.status === 404 || res.status === 410) throw new AssetReadError("该文件目录已不可用。");
+  if (!res.ok) {
+    const temporary = res.status === 408 || res.status === 429 || res.status >= 500;
+    throw new AssetReadError(temporary ? "目录暂时无法加载。" : "无法读取当前目录，请检查筛选条件。", temporary ? "retry" : undefined);
+  }
   return res.json() as Promise<SharedAssetPage>;
 }
 

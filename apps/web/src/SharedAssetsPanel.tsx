@@ -17,6 +17,7 @@ function AssetRows({
   pendingDeleteId,
   busy,
   onInspect,
+  rowError,
   onRefresh,
   onEdit,
   onRequestDelete,
@@ -24,6 +25,7 @@ function AssetRows({
   onCancelDelete,
 }: {
   assets: SharedAsset[];
+  rowError?: { id: string; content: React.ReactNode };
   writable: boolean;
   pendingDeleteId: string | null;
   busy: boolean;
@@ -57,7 +59,7 @@ function AssetRows({
         const suggestions = [...c.suggestions.domains, ...c.suggestions.kinds, ...c.suggestions.platforms];
         const confirming = pendingDeleteId === asset.id;
         return (
-          <div key={asset.id} className="py-3 space-y-2">
+          <div key={asset.id} data-asset-row={asset.id} className="py-3 space-y-2">
             <div className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
               <button
                 type="button"
@@ -85,7 +87,8 @@ function AssetRows({
                   <span>{formatBytes(Number(asset.bytes))}</span>
                 </div>
               </button>
-              <div className="flex items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1">
+                {rowError?.id === asset.id && rowError.content}
                 <button
                   type="button"
                   title="预览正文"
@@ -173,13 +176,14 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
   const [retryMore, setRetryMore] = useState(false);
   const section = useRef<HTMLElement>(null);
   const moreButton = useRef<HTMLButtonElement>(null);
-  const focusNext = useRef<string | null>(null);
+  const focusNext = useRef<{ from: Element; id?: string; revealRow?: boolean } | null>(null);
   const [loadError, setLoadError] = useState<AssetReadError | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [selected, setSelected] = useState<{ asset: SharedAsset; editing: boolean; preview?: boolean } | null>(null);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
-  const [reload, setReload] = useState(0);
+  const [reload, setReload] = useState<{ assetId?: string }>({});
+  const directoryError = useRef<HTMLDivElement>(null);
   const previousFilter = useRef(filter);
   const loaded = useRef(0);
   const request = useRef(0);
@@ -220,7 +224,15 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
         nextCounts = page.counts;
         if (!page.items.length || offset + items.length >= nextCounts[filter.match ?? "exact"]) break;
       }
-      if (more && moreButton.current === document.activeElement) focusNext.current = items[0]?.id ?? null;
+      const active = document.activeElement;
+      const row = active?.closest<HTMLElement>("[data-asset-row]");
+      if (more && active && moreButton.current === active && items.length) {
+        focusNext.current = { from: active, id: items[0]!.id, revealRow: true };
+      } else if (!more && active && row && section.current?.contains(row) && !items.some(item => item.id === row.dataset.assetRow)) {
+        // 抽屉可能早已关闭。只在当前焦点所在行将被移除时，接续到同一位置或本目录搜索框。
+        const index = Array.from(row.parentElement!.children).indexOf(row);
+        focusNext.current = { from: active, id: items[Math.min(index, items.length - 1)]?.id };
+      }
       loaded.current = offset + items.length;
       setAssets((previous) => [...new Map([...(more ? previous : []), ...items].map((file) => [file.id, file])).values()]);
       setCounts(nextCounts);
@@ -230,8 +242,12 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
       setLoadError(failure);
       setRetryMore(more && !!failure.action);
       if (!failure.action) {
+        const active = document.activeElement;
+        if (active && (active === moreButton.current || (section.current?.contains(active) && active.closest("[data-asset-row]")))) {
+          focusNext.current = { from: active };
+        }
         setAssets([]); setCounts(null); loaded.current = 0;
-        setSelected(null); setPendingDeleteId(null);
+        setSelected(null); setPendingDeleteId(null); setError(null); setNotice(null);
       }
     } finally { if (request.current === id) setLoading(false); }
   }, [projectId, findingId, filter]);
@@ -242,12 +258,16 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
   }, [loadPage, reload]);
 
   useLayoutEffect(() => {
-    if (!focusNext.current) return;
-    section.current?.querySelector<HTMLButtonElement>(`[data-asset-id="${focusNext.current}"]`)?.focus({ preventScroll: true });
+    const next = focusNext.current;
     focusNext.current = null;
+    if (!next || (document.activeElement !== document.body && document.activeElement !== next.from)) return;
+    const target = next.id ? section.current?.querySelector<HTMLButtonElement>(`[data-asset-id="${next.id}"]`) : null;
+    (target ?? directoryError.current ?? section.current?.querySelector<HTMLInputElement>(".asset-search input"))?.focus({ preventScroll: true });
+    // 只在主动翻页时露出第一份新增文件及其按钮，后台刷新不滚动。
+    if (next.revealRow) target?.closest("[data-asset-row]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [assets]);
 
-  function refresh() { setReload((n) => n + 1); }
+  function refresh() { setReload({}); }
   function saved(message: string) {
     setNotice(message);
     setError(null);
@@ -271,6 +291,21 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
 
   const filtered = !!(filter.query || filter.unclassified || assetFacets.some((key) => filter[key]?.length));
   const hasFacet = assetFacets.some((key) => filter[key]?.length);
+  const retryAt = loadError?.action && !retryMore && assets.some(asset => asset.id === reload.assetId) ? reload.assetId : undefined;
+  const failure = loadError && !retryMore && (
+    <div ref={directoryError} role="alert" tabIndex={-1}
+      className={retryAt ? "order-last flex min-w-0 items-center gap-1 text-[12px] text-[var(--badge-failed)] sm:order-first" : "ds-inline-alert"}>
+      {retryAt ? <span className="shrink-0 leading-4" title={loadError.message}>
+        <span className="block text-[var(--muted)]">已保存</span>刷新失败<span className="sr-only">，仍显示上次加载的结果。</span>
+      </span>
+        : <span>{loadError.message}{counts && " 仍显示上次加载的结果。"}</span>}
+      {loadError.action && <button type="button" className="ds-chip-btn shrink-0" onClick={event => {
+        const row = event.currentTarget.closest("[data-asset-row]");
+        (row?.querySelector<HTMLButtonElement>("[data-asset-id]") ?? section.current?.querySelector<HTMLInputElement>(".asset-search input"))?.focus({ preventScroll: true });
+        void loadPage(false);
+      }}>重试</button>}
+    </div>
+  );
   const total = counts?.[filter.match ?? "exact"];
   const hasMore = total !== undefined && loaded.current < total;
   const result = loading ? "正在加载…" : total === undefined || (hasFacet && total === 0) ? "" :
@@ -301,15 +336,13 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
           {notice}<button type="button" aria-label="关闭提示" className="ds-chip-btn" onClick={() => setNotice(null)}><X size={14} /></button>
         </div>}
         <AssetDirectoryFilters value={filter} onChange={setFilter} counts={counts} result={result} />
-        {loadError && !retryMore && <div role="alert" className="ds-inline-alert">
-          {loadError.message}{counts && " 仍显示上次加载的结果。"}
-          {loadError.action && <button type="button" className="ds-chip-btn" onClick={() => void loadPage(false)}>重试</button>}
-        </div>}
+        {!retryAt && failure}
         {!loading && !loadError && !assets.length && <p className="py-6 text-center text-[13px] text-[var(--muted)]">
           {filter.match ? "没有其他建议匹配。" : hasFacet && counts?.suggested ? `没有精确匹配，可查看 ${counts.suggested} 个建议匹配的文件。`
             : filtered ? "没有符合条件的文件，请调整或清空筛选。" : "暂时没有共享文件。"}
         </p>}
         <AssetRows assets={assets} writable={writable} pendingDeleteId={pendingDeleteId} busy={busy}
+          rowError={retryAt ? { id: retryAt, content: failure } : undefined}
           onRefresh={refresh} onInspect={(asset, preview) => setSelected({ asset, editing: false, preview })}
           onEdit={(asset) => setSelected({ asset, editing: true })}
           onRequestDelete={(asset) => setPendingDeleteId((cur) => cur === asset.id ? null : asset.id)}
@@ -326,7 +359,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
         asset={selected.asset} writable={writable} initialEditing={selected.editing} initialPreview={selected.preview}
         onRefresh={refresh}
         onClose={() => setSelected(null)}
-        onUpdated={(updated) => { setSelected({ asset: updated, editing: false }); refresh(); }}
+        onUpdated={(updated) => { setSelected({ asset: updated, editing: false }); setReload({ assetId: updated.id }); }}
         onDeleted={(res) => deleted(selected.asset, res)} />}
     </section>
   );

@@ -91,6 +91,88 @@ test("翻页暂不可用保留上次结果，确认撤权后不再显示名称�
   assert.doesNotMatch(document.body.textContent!, /个文件|订单.txt|暂时没有共享文件/);
 });
 
+async function writableDirectory(t: TestContext, total: number, beforePage: (offset: number) => Promise<number>) {
+  const ui = await setup(t);
+  const { AuthProvider } = await import("./auth");
+  const { SharedAssetsPanel } = await import("./SharedAssetsPanel");
+  t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
+  const file = (index: number, revision = 1) => ({
+    ...asAsset(preview(1, revision > 1 ? ["web"] : [], revision)), id: String(index), logical_key: `文件${index}.txt`,
+  });
+  const offsets: number[] = [];
+  t.mock.method(api, "platformSharedAssets", async ({ offset = 0, limit = 50 }) => {
+    offsets.push(offset);
+    const count = await beforePage(offset);
+    return { offset, limit, counts: { exact: count, suggested: 0, domains: {}, kinds: {}, platforms: {} },
+      items: Array.from({ length: Math.min(count - offset, limit) }, (_, i) => file(i + offset)) };
+  });
+  t.mock.method(api, "sharedAssetDetails", async () => file(total - 1));
+  const save = t.mock.method(api, "correctSharedAsset", async () => file(total - 1, 2));
+  await act(async () => ui.root.render(<AuthProvider><SharedAssetsPanel projectId={null} /></AuthProvider>));
+  for (let offset = 50; offset < total; offset += 50) await ui.click("加载更多");
+  await ui.click(`编辑 文件${total - 1}.txt`);
+  await ui.click("取消操作");
+  await ui.click("更正分类");
+  await ui.click("Web");
+  await ui.click("保存分类");
+  await ui.click("关闭抽屉");
+  return { ...ui, offsets, save };
+}
+
+for (const move of [false, true]) {
+  test(`关闭抽屉后刷新才移走原行，${move ? "不抢回已移动的焦点" : "把焦点留在本目录"}`, async t => {
+    let complete!: (total: number) => void;
+    const refresh = new Promise<number>(resolve => { complete = resolve; });
+    let initial = true;
+    const { document, button, save } = await writableDirectory(t, 2, async () => {
+      if (!initial) return refresh;
+      initial = false;
+      return 2;
+    });
+    assert.equal(document.activeElement, button("编辑 文件1.txt"));
+    const other = button("预览 文件0.txt")!;
+    if (move) other.focus();
+    await act(async () => complete(1));
+    assert.equal(button("编辑 文件1.txt"), undefined);
+    assert.equal(save.mock.callCount(), 1);
+    if (move) assert.equal(document.activeElement, other);
+    else assert.ok(document.activeElement?.closest(".asset-directory"), "刷新移走原行后焦点应留在目录");
+  });
+}
+
+test("更正后刷新第三页暂时失败，保留原范围，重试三页读取且只写一次", async t => {
+  let last = 0;
+  const { button, click, save, document, offsets } = await writableDirectory(t, 101, async offset => {
+    if (offset === 100 && ++last === 2) throw new AssetReadError("连接中断。", "retry");
+    return 101;
+  });
+  assert.match(document.body.textContent!, /上次加载/);
+  assert.ok(button("编辑 文件100.txt"));
+  assert.equal(button("重试")?.closest("[data-asset-row]")?.getAttribute("data-asset-row"), "100");
+  await click("重试");
+  assert.deepEqual(offsets, [0, 50, 100, 0, 50, 100, 0, 50, 100]);
+  assert.equal(save.mock.callCount(), 1);
+  assert.ok(button("编辑 文件100.txt"));
+  assert.equal(document.activeElement?.getAttribute("data-asset-id"), "100");
+  assert.doesNotMatch(document.body.textContent!, /上次加载/);
+});
+
+test("抽屉关闭后才确认失权，清空列表并将原行的焦点交给拒绝提示", async t => {
+  let deny!: () => void;
+  const refresh = new Promise<number>((_, reject) => { deny = () => reject(new AssetReadError("目录已不可见。")); });
+  let initial = true;
+  const { document, button } = await writableDirectory(t, 2, async () => {
+    if (!initial) return refresh;
+    initial = false;
+    return 2;
+  });
+  assert.equal(document.activeElement, button("编辑 文件1.txt"));
+  await act(async () => deny());
+  assert.doesNotMatch(document.body.textContent!, /文件1.txt|文件0.txt|共 2 个文件/);
+  assert.equal(document.activeElement?.getAttribute("role"), "alert");
+  assert.equal(document.activeElement?.textContent, "目录已不可见。");
+});
+
 test("确定值和建议分开计数，加载中不展示假零，重复选择不发送请求", async t => {
   const { root, button, click } = await setup(t);
   const { AssetDirectoryFilters } = await import("./components/AssetDirectoryFilters");
@@ -348,6 +430,16 @@ test("预览发现说明已更新时，重查当前版并保留正在编辑的�
   assert.equal(field.value, "未保存的草稿");
   assert.match(document.body.textContent!, /当前摘要为他人修改/);
   assert.equal(document.querySelector("textarea")?.value, first.content);
+});
+
+test("目录仅在暂时失败时允许重试，失权、目录消失或条件被拒时不保留旧结果", async t => {
+  await setup(t);
+  let status = 200;
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status }));
+  for (status of [400, 401, 403, 404, 410, 408, 429, 503]) {
+    await assert.rejects(api.projectSharedAssets("project"), error =>
+      error instanceof AssetReadError && error.action === ([408, 429, 503].includes(status) ? "retry" : undefined));
+  }
 });
 
 test("目录参数重复传入，中文路径只编码一次，原始文件更新不改路径", async (t) => {
