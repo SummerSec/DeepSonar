@@ -82,6 +82,9 @@ export async function saveClassification(
       effective_json=excluded.effective_json, updated_at=now()
     WHERE shared_asset_version_classifications.revision=${current.revision}
     RETURNING *`;
-  if (!saved) throw new Error("asset_classification_conflict");
+  if (!saved) {
+    const latest = await readClassification(tx, versionId);
+    throw new AssetConflict("asset_classification_conflict", { classification_revision: latest.revision });
+  }
   return classificationDetail(saved);
 }

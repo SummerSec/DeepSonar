@@ -34,17 +34,23 @@ export async function backfillAssetClassifications(signal: AbortSignal) {
       if (signal.aborted) break;
       const id = String(row.id);
       cursor = { at: String(row.at), id };
-      const observed = await observe(row, AbortSignal.any([signal, AbortSignal.timeout(5000)]));
-      if (!observed) { skipped++; continue; }
-      if (signal.aborted) break;
-      await sql.begin(async (tx) => {
-        const [live] = await tx`SELECT a.id FROM shared_assets a JOIN shared_asset_versions v
-          ON v.asset_id=a.id AND v.version=a.current_version
-          WHERE a.id=${String(row.asset_id)} AND a.status='active' AND v.id=${id}
-            AND v.content_sha256=${String(row.content_sha256)} FOR UPDATE OF a`;
-        if (!live || signal.aborted) return;
-        await saveClassification(tx, id, { observed }, await readClassification(tx, id));
-      });
+      try {
+        const observed = await observe(row, AbortSignal.any([signal, AbortSignal.timeout(5000)]));
+        if (signal.aborted) break;
+        if (!observed) { skipped++; continue; }
+        await sql.begin(async (tx) => {
+          const [live] = await tx`SELECT a.id FROM shared_assets a JOIN shared_asset_versions v
+            ON v.asset_id=a.id AND v.version=a.current_version
+            WHERE a.id=${String(row.asset_id)} AND a.status='active' AND v.id=${id}
+              AND v.content_sha256=${String(row.content_sha256)} FOR UPDATE OF a`;
+          if (!live || signal.aborted) return;
+          await saveClassification(tx, id, { observed }, await readClassification(tx, id));
+        });
+      } catch {
+        // 本条事务独立回滚。游标已前进，下一轮只重查仍待补算的版本。
+        if (signal.aborted) break;
+        skipped++;
+      }
     }
   }
   return skipped;
