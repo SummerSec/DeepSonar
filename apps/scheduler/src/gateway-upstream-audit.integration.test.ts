@@ -32,9 +32,32 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
     ]);
     const { sql } = db;
     const app = Fastify();
-    let mode: "plain" | "text" | "gzip" | "truncate" = "plain";
+    let mode: "plain" | "text" | "gzip" | "truncate" | "sse_upstream_error" | "sse_truncated" | "sse_invalid_json" | "sse_complete" = "plain";
     const upstream = http.createServer((req, res) => {
       req.resume();
+      if (mode === "sse_upstream_error") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(`data: ${JSON.stringify({ type: "response.failed", response: { error: { message: marker } } })}\n\n`);
+        return;
+      }
+      if (mode === "sse_truncated") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(`data: ${JSON.stringify({ type: "response.created", response: { id: "resp_1", note: marker } })}\n\n`);
+        return;
+      }
+      if (mode === "sse_invalid_json") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(`data: {"broken": "${marker}\n\n`);
+        return;
+      }
+      if (mode === "sse_complete") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(
+          `data: ${JSON.stringify({ type: "response.created", response: { id: "resp_ok" } })}\n\n` +
+          `data: ${JSON.stringify({ type: "response.completed", response: { id: "resp_ok", object: "response", status: "completed", usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } })}\n\n`,
+        );
+        return;
+      }
       if (mode === "gzip") {
         const body = gzipSync(Buffer.from(JSON.stringify({ error: { message: marker } })));
         res.writeHead(502, { "content-type": "application/json", "content-encoding": "gzip" }).end(body);
@@ -273,6 +296,137 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
       await sql`DROP TRIGGER fixture_fail_upstream_audit ON audit_logs`;
       await sql`DROP FUNCTION fixture_fail_upstream_audit()`;
     }
+
+    // ④ #1677: Responses SSE 流内诊断（upstream_error / truncated / invalid_json / normal / fail-then-succeed）
+    // 关联到同 Attempt、同最后一次请求的 Job 失败详情，保留脱敏计数，不泄露响应正文，且先失败后成功不挪用前一次失败原因。
+    const sendResponsesSse = async (jobId: string, tokenPlaintext?: string) => {
+      const plaintext = tokenPlaintext ?? (await gateway.mintJobToken({ jobId, projectId, credentialId, maxRequests: 10 })).plaintext;
+      return {
+        plaintext,
+        res: await app.inject({
+          method: "POST",
+          url: "/gateway/v1/responses",
+          headers: { authorization: `Bearer ${plaintext}`, "content-type": "application/json" },
+          payload: { model: "main-model", stream: true, input: "fixture" },
+        }),
+      };
+    };
+
+    for (const [sseMode, expectedReason, expectedCategory, attemptError, expectedClientCategory] of [
+      ["sse_upstream_error", "upstream_error", "upstream_error", "Error reading response: malformed server-sent event JSON.", "malformed_sse_json"],
+      ["sse_truncated", "truncated", "stream_truncated", "Error reading response: malformed server-sent event JSON.", "malformed_sse_json"],
+      ["sse_invalid_json", "invalid_json", "malformed_json", "Pi context compaction failed: Error reading response: malformed server-sent event JSON.", "malformed_sse_json"],
+    ] as const) {
+      mode = sseMode;
+      const sseJob = await createJob();
+      const { res } = await sendResponsesSse(sseJob.id);
+      assert.equal(res.statusCode, 200);
+      assert.ok(res.body.endsWith("\n\n"), `${sseMode} 转发帧边界必须保持完整 SSE 帧分隔`);
+      await sql`UPDATE job_attempts SET status = 'failed', error = ${attemptError}, finished_at = now() WHERE id = ${sseJob.attemptId}`;
+      await sql`UPDATE jobs SET status = 'failed', error = ${attemptError}, finished_at = now() WHERE id = ${sseJob.id}`;
+      const jobDetail = await detailApp.inject({
+        method: "GET",
+        url: `/jobs/${sseJob.id}`,
+        headers: { authorization: `Bearer ${readerToken.plaintext}` },
+      });
+      assert.equal(jobDetail.statusCode, 200, jobDetail.body);
+      const diag = (jobDetail.json() as { gateway_stream_diagnostic: Record<string, unknown> | null }).gateway_stream_diagnostic;
+      assert.ok(diag, `${sseMode} 必须产出 gateway_stream_diagnostic`);
+      assert.equal(diag.match_status, "matched");
+      assert.equal(diag.attempt_id, sseJob.attemptId);
+      assert.equal(diag.gateway_reason, expectedReason);
+      assert.equal(diag.category, expectedCategory);
+      assert.equal(diag.client_error_category, expectedClientCategory);
+      assert.equal(diag.protocol, "responses");
+      assert.equal(diag.sse, true);
+      assert.ok(Number(diag.observed_bytes) > 0);
+      assert.ok(Number(diag.scanned_frames) >= 1);
+      assert.equal(diag.final_usage_seen, false);
+      assert.equal(JSON.stringify(diag).includes(marker), false, "诊断不得包含任何上游响应正文");
+    }
+
+    // 先失败后成功：请求 1 为 upstream_error，请求 2 为完整 response.completed；
+    // 随后若 Attempt 因其他原因失败，不得挪用请求 1 的 upstream_error。
+    const mixedJob = await createJob();
+    mode = "sse_upstream_error";
+    const firstSse = await sendResponsesSse(mixedJob.id);
+    assert.equal(firstSse.res.statusCode, 200);
+    mode = "sse_complete";
+    const secondSse = await sendResponsesSse(mixedJob.id, firstSse.plaintext);
+    assert.equal(secondSse.res.statusCode, 200);
+    await sql`UPDATE job_attempts SET status = 'failed', error = 'later runner failure', finished_at = now() WHERE id = ${mixedJob.attemptId}`;
+    await sql`UPDATE jobs SET status = 'failed', error = 'later runner failure', finished_at = now() WHERE id = ${mixedJob.id}`;
+    const mixedDetail = await detailApp.inject({
+      method: "GET",
+      url: `/jobs/${mixedJob.id}`,
+      headers: { authorization: `Bearer ${readerToken.plaintext}` },
+    });
+    assert.equal(mixedDetail.statusCode, 200, mixedDetail.body);
+    const mixedDiag = (mixedDetail.json() as { gateway_stream_diagnostic: Record<string, unknown> | null }).gateway_stream_diagnostic;
+    assert.ok(mixedDiag);
+    assert.equal(mixedDiag.match_status, "unknown", "最后一次请求已完成且无未确认诊断时不得挪用前一次请求的失败原因");
+    assert.equal(mixedDiag.gateway_reason, "unknown");
+    assert.equal(mixedDiag.unmatched_reason, "no_matching_gateway_diagnostic");
+
+    // 超过 20 条不相关审计下，目标唯一仍应准确 matched；同一目标存在冲突审计时必须判 unknown（ambiguous）。
+    const crowdedJob = await createJob();
+    mode = "sse_truncated";
+    const crowdedSse = await sendResponsesSse(crowdedJob.id);
+    assert.equal(crowdedSse.res.statusCode, 200);
+    const [targetEffect] = await sql`
+      SELECT effect_id FROM job_attempt_effects
+      WHERE job_id = ${crowdedJob.id} AND attempt_id = ${crowdedJob.attemptId}
+        AND effect_kind = 'gateway_model_request'
+      ORDER BY step, created_at DESC LIMIT 1`;
+    assert.ok(targetEffect?.effect_id);
+    for (let i = 0; i < 25; i++) {
+      await sql`
+        INSERT INTO audit_logs (actor_type, actor_id, action, project_id, resource_type, resource_id, after_json, result, error_code)
+        VALUES ('system', 'gateway', 'gateway.usage_unconfirmed', ${projectId}, 'job', ${crowdedJob.id}, ${sql.json({
+          job_id: crowdedJob.id,
+          attempt_id: crowdedJob.attemptId,
+          effect_id: `gateway_model_request:noise:${i}`,
+          request_no: 100 + i,
+          workload: "main",
+          http_status: 200,
+          scan: { protocol: "responses", sse: true, reason: "upstream_error", observed_bytes: 16, scanned_frames: 1, final_usage_seen: false, stopped_early: true },
+        })}, 'error', 'upstream_error')`;
+    }
+    await sql`UPDATE job_attempts SET status = 'failed', error = 'Error reading response: malformed server-sent event JSON.', finished_at = now() WHERE id = ${crowdedJob.attemptId}`;
+    await sql`UPDATE jobs SET status = 'failed', error = 'Error reading response: malformed server-sent event JSON.', finished_at = now() WHERE id = ${crowdedJob.id}`;
+    const crowdedUniqueDetail = await detailApp.inject({
+      method: "GET",
+      url: `/jobs/${crowdedJob.id}`,
+      headers: { authorization: `Bearer ${readerToken.plaintext}` },
+    });
+    assert.equal(crowdedUniqueDetail.statusCode, 200, crowdedUniqueDetail.body);
+    const crowdedUniqueDiag = (crowdedUniqueDetail.json() as { gateway_stream_diagnostic: Record<string, unknown> | null }).gateway_stream_diagnostic;
+    assert.equal(crowdedUniqueDiag?.match_status, "matched", "超 20 条无关审计不得挤出唯一目标");
+    assert.equal(crowdedUniqueDiag?.gateway_reason, "truncated");
+    assert.equal(crowdedUniqueDiag?.category, "stream_truncated");
+
+    // 同一目标再写入一条冲突审计（此时两条目标审计之间隔着 25 条无关审计）：必须返回 unknown / ambiguous
+    await sql`
+      INSERT INTO audit_logs (actor_type, actor_id, action, project_id, resource_type, resource_id, after_json, result, error_code)
+      VALUES ('system', 'gateway', 'gateway.usage_unconfirmed', ${projectId}, 'job', ${crowdedJob.id}, ${sql.json({
+        job_id: crowdedJob.id,
+        attempt_id: crowdedJob.attemptId,
+        effect_id: String(targetEffect.effect_id),
+        request_no: 1,
+        workload: "main",
+        http_status: 200,
+        scan: { protocol: "responses", sse: true, reason: "upstream_error", observed_bytes: 32, scanned_frames: 1, final_usage_seen: false, stopped_early: true },
+      })}, 'error', 'upstream_error')`;
+    const crowdedConflictDetail = await detailApp.inject({
+      method: "GET",
+      url: `/jobs/${crowdedJob.id}`,
+      headers: { authorization: `Bearer ${readerToken.plaintext}` },
+    });
+    assert.equal(crowdedConflictDetail.statusCode, 200, crowdedConflictDetail.body);
+    const crowdedConflictDiag = (crowdedConflictDetail.json() as { gateway_stream_diagnostic: Record<string, unknown> | null }).gateway_stream_diagnostic;
+    assert.equal(crowdedConflictDiag?.match_status, "unknown", "同一目标跨超 20 条无关审计存在两条冲突记录时必须判 unknown");
+    assert.equal(crowdedConflictDiag?.gateway_reason, "unknown");
+    assert.equal(crowdedConflictDiag?.unmatched_reason, "ambiguous_gateway_diagnostic");
   } finally {
     await close();
     await admin.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);

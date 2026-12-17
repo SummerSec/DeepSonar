@@ -1,4 +1,5 @@
 import { RuntimeProcessEvidenceView } from "./RuntimeProcessEvidence";
+import { GatewayStreamDiagnosticView } from "./GatewayStreamDiagnosticView";
 import { DeviceBindingView } from "./DeviceBindingView";
 import { CliBadge } from "./components/CliBadge";
 import { useJobRerun, CredentialRepairNotice } from "./useJobRerun";
@@ -754,7 +755,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
           {/* 结果：下发 prompt + 已运行输出摘要 + 产出发现 */}
           {detail && tab === "result" && (
             <div className="min-h-full min-w-0 space-y-4 p-4">
-              {(jobProjection.actions.length > 0 || jobProjection.repair || detail.job.error) && (
+              {(jobProjection.actions.length > 0 || jobProjection.repair || detail.job.error || detail.gateway_stream_diagnostic) && (
                 <div className="space-y-2">
                   {jobProjection.actions.length > 0 && <details>
                     <summary className="cursor-pointer py-2 text-[12px] text-zinc-400">执行状态详情（维护者）</summary>
@@ -770,6 +771,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
                         <MarkdownView markdown={detail.job.error} scrollable={false} />
                       </div>
                     )}
+                  <GatewayStreamDiagnosticView diagnostic={detail.gateway_stream_diagnostic} />
                 </div>
               )}
 

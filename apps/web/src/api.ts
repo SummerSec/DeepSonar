@@ -808,6 +808,7 @@ export interface HumanContinuation {
 export interface JobDetail {
   device_binding?: import("./DeviceBindingView").DeviceBinding;
   process_diagnostics?: import("./RuntimeProcessEvidence").RuntimeProcessEvidence[];
+  gateway_stream_diagnostic?: import("./GatewayStreamDiagnosticView").GatewayStreamFailureDiagnostic | null;
   job: {
     execution_state?: JobExecutionState | null;
     id: string;
