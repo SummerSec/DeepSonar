@@ -367,6 +367,66 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
     assert.equal(mixedDiag.match_status, "unknown", "最后一次请求已完成且无未确认诊断时不得挪用前一次请求的失败原因");
     assert.equal(mixedDiag.gateway_reason, "unknown");
     assert.equal(mixedDiag.unmatched_reason, "no_matching_gateway_diagnostic");
+
+    // 超过 20 条不相关审计下，目标唯一仍应准确 matched；同一目标存在冲突审计时必须判 unknown（ambiguous）。
+    const crowdedJob = await createJob();
+    mode = "sse_truncated";
+    const crowdedSse = await sendResponsesSse(crowdedJob.id);
+    assert.equal(crowdedSse.res.statusCode, 200);
+    const [targetEffect] = await sql`
+      SELECT effect_id FROM job_attempt_effects
+      WHERE job_id = ${crowdedJob.id} AND attempt_id = ${crowdedJob.attemptId}
+        AND effect_kind = 'gateway_model_request'
+      ORDER BY step, created_at DESC LIMIT 1`;
+    assert.ok(targetEffect?.effect_id);
+    for (let i = 0; i < 25; i++) {
+      await sql`
+        INSERT INTO audit_logs (actor_type, actor_id, action, project_id, resource_type, resource_id, after_json, result, error_code)
+        VALUES ('system', 'gateway', 'gateway.usage_unconfirmed', ${projectId}, 'job', ${crowdedJob.id}, ${sql.json({
+          job_id: crowdedJob.id,
+          attempt_id: crowdedJob.attemptId,
+          effect_id: `gateway_model_request:noise:${i}`,
+          request_no: 100 + i,
+          workload: "main",
+          http_status: 200,
+          scan: { protocol: "responses", sse: true, reason: "upstream_error", observed_bytes: 16, scanned_frames: 1, final_usage_seen: false, stopped_early: true },
+        })}, 'error', 'upstream_error')`;
+    }
+    await sql`UPDATE job_attempts SET status = 'failed', error = 'Error reading response: malformed server-sent event JSON.', finished_at = now() WHERE id = ${crowdedJob.attemptId}`;
+    await sql`UPDATE jobs SET status = 'failed', error = 'Error reading response: malformed server-sent event JSON.', finished_at = now() WHERE id = ${crowdedJob.id}`;
+    const crowdedUniqueDetail = await detailApp.inject({
+      method: "GET",
+      url: `/jobs/${crowdedJob.id}`,
+      headers: { authorization: `Bearer ${readerToken.plaintext}` },
+    });
+    assert.equal(crowdedUniqueDetail.statusCode, 200, crowdedUniqueDetail.body);
+    const crowdedUniqueDiag = (crowdedUniqueDetail.json() as { gateway_stream_diagnostic: Record<string, unknown> | null }).gateway_stream_diagnostic;
+    assert.equal(crowdedUniqueDiag?.match_status, "matched", "超 20 条无关审计不得挤出唯一目标");
+    assert.equal(crowdedUniqueDiag?.gateway_reason, "truncated");
+    assert.equal(crowdedUniqueDiag?.category, "stream_truncated");
+
+    // 同一目标再写入一条冲突审计（此时两条目标审计之间隔着 25 条无关审计）：必须返回 unknown / ambiguous
+    await sql`
+      INSERT INTO audit_logs (actor_type, actor_id, action, project_id, resource_type, resource_id, after_json, result, error_code)
+      VALUES ('system', 'gateway', 'gateway.usage_unconfirmed', ${projectId}, 'job', ${crowdedJob.id}, ${sql.json({
+        job_id: crowdedJob.id,
+        attempt_id: crowdedJob.attemptId,
+        effect_id: String(targetEffect.effect_id),
+        request_no: 1,
+        workload: "main",
+        http_status: 200,
+        scan: { protocol: "responses", sse: true, reason: "upstream_error", observed_bytes: 32, scanned_frames: 1, final_usage_seen: false, stopped_early: true },
+      })}, 'error', 'upstream_error')`;
+    const crowdedConflictDetail = await detailApp.inject({
+      method: "GET",
+      url: `/jobs/${crowdedJob.id}`,
+      headers: { authorization: `Bearer ${readerToken.plaintext}` },
+    });
+    assert.equal(crowdedConflictDetail.statusCode, 200, crowdedConflictDetail.body);
+    const crowdedConflictDiag = (crowdedConflictDetail.json() as { gateway_stream_diagnostic: Record<string, unknown> | null }).gateway_stream_diagnostic;
+    assert.equal(crowdedConflictDiag?.match_status, "unknown", "同一目标跨超 20 条无关审计存在两条冲突记录时必须判 unknown");
+    assert.equal(crowdedConflictDiag?.gateway_reason, "unknown");
+    assert.equal(crowdedConflictDiag?.unmatched_reason, "ambiguous_gateway_diagnostic");
   } finally {
     await close();
     await admin.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);

@@ -24,7 +24,7 @@ const VALID_SCAN_REASONS = new Set<UsageScanReason>([
 ]);
 
 const FAILED_ATTEMPT_STATUSES = new Set(["failed", "timeout", "orphan", "interrupted", "unknown"]);
-const GATEWAY_STREAM_AUDIT_LIMIT = 20;
+const GATEWAY_STREAM_CONFLICT_PROBE_LIMIT = 2;
 
 export type GatewayStreamDiagnosticCategory =
   | "upstream_error"
@@ -141,67 +141,89 @@ export function projectGatewayUsageUnconfirmedAudit(value: unknown, at: unknown)
   };
 }
 
+function selectLastAttemptGatewayRequest(
+  attemptId: string,
+  effects: ReadonlyArray<Record<string, unknown>>,
+): Record<string, unknown> | undefined {
+  return effects
+    .filter((e) => String(e.attempt_id) === attemptId && String(e.effect_kind) === "gateway_model_request")
+    .at(-1);
+}
+
+function unknownGatewayStreamDiagnostic(input: {
+  attemptId: string;
+  effectId: string | null;
+  effectStatus: string | null;
+  ledgerStatus: string | null;
+  clientCategory: ClientStreamErrorCategory;
+  unmatchedReason: NonNullable<GatewayStreamFailureDiagnostic["unmatched_reason"]>;
+}): GatewayStreamFailureDiagnostic {
+  return {
+    match_status: "unknown",
+    attempt_id: input.attemptId,
+    effect_id: input.effectId,
+    request_no: null,
+    workload: "unknown",
+    http_status: null,
+    gateway_reason: "unknown",
+    category: "unknown",
+    protocol: null,
+    sse: null,
+    observed_bytes: null,
+    scanned_frames: null,
+    final_usage_seen: null,
+    stopped_early: null,
+    effect_status: input.effectStatus,
+    ledger_settlement_status: input.ledgerStatus,
+    client_error_category: input.clientCategory,
+    observed_at: null,
+    unmatched_reason: input.unmatchedReason,
+  };
+}
+
 export function correlateGatewayStreamFailureDiagnostic(input: {
   attempt: { id: string; status: string; error?: string | null };
   jobError?: string | null;
   effects: ReadonlyArray<Record<string, unknown>>;
   audits: readonly GatewayUsageUnconfirmedAuditRow[];
+  ambiguous?: boolean;
 }): GatewayStreamFailureDiagnostic | null {
   if (!FAILED_ATTEMPT_STATUSES.has(input.attempt.status)) return null;
   const clientCategory = classifyClientStreamError(input.attempt.error ?? input.jobError ?? null);
-  const attemptRequests = input.effects.filter(
-    (e) => String(e.attempt_id) === input.attempt.id && String(e.effect_kind) === "gateway_model_request",
-  );
-  const lastEffect = attemptRequests.at(-1);
+  const lastEffect = selectLastAttemptGatewayRequest(input.attempt.id, input.effects);
   if (!lastEffect) {
-    return {
-      match_status: "unknown",
-      attempt_id: input.attempt.id,
-      effect_id: null,
-      request_no: null,
-      workload: "unknown",
-      http_status: null,
-      gateway_reason: "unknown",
-      category: "unknown",
-      protocol: null,
-      sse: null,
-      observed_bytes: null,
-      scanned_frames: null,
-      final_usage_seen: null,
-      stopped_early: null,
-      effect_status: null,
-      ledger_settlement_status: null,
-      client_error_category: clientCategory,
-      observed_at: null,
-      unmatched_reason: "no_attempt_gateway_request",
-    };
+    return unknownGatewayStreamDiagnostic({
+      attemptId: input.attempt.id,
+      effectId: null,
+      effectStatus: null,
+      ledgerStatus: null,
+      clientCategory,
+      unmatchedReason: "no_attempt_gateway_request",
+    });
   }
   const effectId = String(lastEffect.effect_id);
   const effectStatus = String(lastEffect.status);
   const ledgerStatus = lastEffect.ledger_settlement_status == null ? null : String(lastEffect.ledger_settlement_status);
+  if (input.ambiguous) {
+    return unknownGatewayStreamDiagnostic({
+      attemptId: input.attempt.id,
+      effectId,
+      effectStatus,
+      ledgerStatus,
+      clientCategory,
+      unmatchedReason: "ambiguous_gateway_diagnostic",
+    });
+  }
   const matched = input.audits.filter((a) => a.attempt_id === input.attempt.id && a.effect_id === effectId);
   if (matched.length !== 1) {
-    return {
-      match_status: "unknown",
-      attempt_id: input.attempt.id,
-      effect_id: effectId,
-      request_no: null,
-      workload: "unknown",
-      http_status: null,
-      gateway_reason: "unknown",
-      category: "unknown",
-      protocol: null,
-      sse: null,
-      observed_bytes: null,
-      scanned_frames: null,
-      final_usage_seen: null,
-      stopped_early: null,
-      effect_status: effectStatus,
-      ledger_settlement_status: ledgerStatus,
-      client_error_category: clientCategory,
-      observed_at: null,
-      unmatched_reason: matched.length === 0 ? "no_matching_gateway_diagnostic" : "ambiguous_gateway_diagnostic",
-    };
+    return unknownGatewayStreamDiagnostic({
+      attemptId: input.attempt.id,
+      effectId,
+      effectStatus,
+      ledgerStatus,
+      clientCategory,
+      unmatchedReason: matched.length === 0 ? "no_matching_gateway_diagnostic" : "ambiguous_gateway_diagnostic",
+    });
   }
   const audit = matched[0]!;
   return {
@@ -245,11 +267,33 @@ export async function readGatewayStreamFailureDiagnostic(
     error: typeof latest.error === "string" ? latest.error : null,
   };
   if (!FAILED_ATTEMPT_STATUSES.has(attempt.status)) return null;
+  const lastEffect = selectLastAttemptGatewayRequest(attempt.id, input.effects);
+  if (!lastEffect) {
+    return correlateGatewayStreamFailureDiagnostic({
+      attempt,
+      jobError: input.jobError,
+      effects: input.effects,
+      audits: [],
+    });
+  }
+  const effectId = String(lastEffect.effect_id);
+  // 在 LIMIT 之前按同项目、同 Job、同 Attempt、同 effect 收窄：
+  // 防止同 Job 的其他请求挤出目标记录，也防止两条冲突记录只有一条落入窗口而被误判为 matched。
   const rows = await db<Array<{ after_json: unknown; at: unknown }>>`
     SELECT after_json, at FROM audit_logs
     WHERE action = 'gateway.usage_unconfirmed' AND resource_type = 'job'
       AND project_id = ${input.projectId} AND resource_id = ${input.jobId} AND at >= ${input.since}
-    ORDER BY at DESC, id DESC LIMIT ${GATEWAY_STREAM_AUDIT_LIMIT}`;
+      AND after_json->>'attempt_id' = ${attempt.id} AND after_json->>'effect_id' = ${effectId}
+    ORDER BY at DESC, id DESC LIMIT ${GATEWAY_STREAM_CONFLICT_PROBE_LIMIT}`;
+  if (rows.length > 1) {
+    return correlateGatewayStreamFailureDiagnostic({
+      attempt,
+      jobError: input.jobError,
+      effects: input.effects,
+      audits: [],
+      ambiguous: true,
+    });
+  }
   const audits: GatewayUsageUnconfirmedAuditRow[] = [];
   for (const row of rows) {
     const projected = projectGatewayUsageUnconfirmedAudit(row.after_json, row.at);

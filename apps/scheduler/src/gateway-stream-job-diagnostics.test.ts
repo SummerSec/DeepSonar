@@ -5,6 +5,7 @@ import {
   classifyGatewayStreamCategory,
   correlateGatewayStreamFailureDiagnostic,
   projectGatewayUsageUnconfirmedAudit,
+  readGatewayStreamFailureDiagnostic,
 } from "./gateway-stream-job-diagnostics.js";
 
 test("#1677 网关流诊断映射区分上游报错、流截断与非法 JSON，并保留 Pi 错误类别", () => {
@@ -101,4 +102,137 @@ test("#1677 同 Attempt 同请求唯一匹配返回脱敏计数，无法唯一�
     effects: [],
     audits: [],
   }), null);
+});
+
+test("#1677 readGatewayStreamFailureDiagnostic 在 LIMIT 前按项目/Job/Attempt/effect 收窄，超 20 条无关审计下准确区分唯一与冲突", async () => {
+  const projectId = "00000000-0000-4000-8000-000000000100";
+  const otherProjectId = "00000000-0000-4000-8000-000000000101";
+  const jobId = "00000000-0000-4000-8000-000000000200";
+  const attemptId = "00000000-0000-4000-8000-000000000301";
+  const otherAttemptId = "00000000-0000-4000-8000-000000000302";
+  const targetEffectId = "gateway_model_request:tok:target";
+  const since = "2026-12-17T07:00:00.000Z";
+
+  type AuditFixture = {
+    id: number;
+    action: string;
+    resource_type: string;
+    project_id: string;
+    resource_id: string;
+    at: string;
+    after_json: Record<string, unknown>;
+  };
+
+  let auditTable: AuditFixture[] = [];
+  let queryCount = 0;
+  let lastSql = "";
+
+  const mockDb = ((strings: TemplateStringsArray, ...values: unknown[]) => {
+    queryCount += 1;
+    lastSql = strings.join("?").replace(/\s+/gu, " ").trim();
+    assert.match(lastSql, /after_json->>'attempt_id'\s*=\s*\?/u, "SQL 必须在 LIMIT 前按 attempt_id 收窄");
+    assert.match(lastSql, /after_json->>'effect_id'\s*=\s*\?/u, "SQL 必须在 LIMIT 前按 effect_id 收窄");
+    const [qProjectId, qJobId, qSince, qAttemptId, qEffectId, qLimit] = values as [
+      string, string, string | Date, string, string, number,
+    ];
+    const sinceMs = Date.parse(String(qSince));
+    const filtered = auditTable
+      .filter((row) => row.action === "gateway.usage_unconfirmed"
+        && row.resource_type === "job"
+        && row.project_id === qProjectId
+        && row.resource_id === qJobId
+        && Date.parse(row.at) >= sinceMs
+        && row.after_json.attempt_id === qAttemptId
+        && row.after_json.effect_id === qEffectId)
+      .sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || b.id - a.id)
+      .slice(0, qLimit)
+      .map((row) => ({ after_json: row.after_json, at: row.at }));
+    return Promise.resolve(filtered);
+  }) as unknown as Parameters<typeof readGatewayStreamFailureDiagnostic>[0];
+
+  const makeRow = (id: number, overrides: Partial<AuditFixture> = {}, afterOverrides: Record<string, unknown> = {}): AuditFixture => ({
+    id,
+    action: "gateway.usage_unconfirmed",
+    resource_type: "job",
+    project_id: projectId,
+    resource_id: jobId,
+    at: new Date(Date.parse("2026-12-17T08:00:00.000Z") + id * 1000).toISOString(),
+    after_json: {
+      attempt_id: attemptId,
+      effect_id: targetEffectId,
+      request_no: id,
+      workload: "main",
+      http_status: 200,
+      scan: {
+        protocol: "responses",
+        sse: true,
+        reason: "truncated",
+        observed_bytes: 512,
+        scanned_frames: 4,
+        final_usage_seen: false,
+        stopped_early: false,
+      },
+      ...afterOverrides,
+    },
+    ...overrides,
+  });
+
+  // 1. 当前 Attempt 无模型请求时直接返回 unknown，不触发 audit_logs 查询
+  queryCount = 0;
+  const noReq = await readGatewayStreamFailureDiagnostic(mockDb, {
+    jobId, projectId, since,
+    attempts: [{ id: attemptId, status: "failed", error: "Error reading response: malformed server-sent event JSON." }],
+    effects: [{ attempt_id: otherAttemptId, effect_id: "gateway_model_request:tok:old", effect_kind: "gateway_model_request", status: "settled" }],
+  });
+  assert.equal(queryCount, 0);
+  assert.equal(noReq?.match_status, "unknown");
+  assert.equal(noReq?.unmatched_reason, "no_attempt_gateway_request");
+
+  // 2. 超过 20 条（25 条）较新的不相关审计，不会把早期唯一目标挤出窗口
+  auditTable = [
+    makeRow(1, {}, { scan: { protocol: "responses", sse: true, reason: "upstream_error", observed_bytes: 64, scanned_frames: 1, final_usage_seen: false, stopped_early: true } }),
+    makeRow(2, { project_id: otherProjectId }),
+    ...Array.from({ length: 25 }, (_, i) => makeRow(10 + i, {}, {
+      attempt_id: i % 2 === 0 ? attemptId : otherAttemptId,
+      effect_id: `gateway_model_request:tok:noise-${i}`,
+    })),
+  ];
+  const uniqueOver20 = await readGatewayStreamFailureDiagnostic(mockDb, {
+    jobId, projectId, since,
+    attempts: [{ id: attemptId, status: "failed", error: "Error reading response: malformed server-sent event JSON." }],
+    effects: [{ attempt_id: attemptId, effect_id: targetEffectId, effect_kind: "gateway_model_request", status: "settled", ledger_settlement_status: "not_reported" }],
+  });
+  assert.equal(uniqueOver20?.match_status, "matched");
+  assert.equal(uniqueOver20?.category, "upstream_error");
+  assert.equal(uniqueOver20?.gateway_reason, "upstream_error");
+  assert.equal(uniqueOver20?.observed_bytes, 64);
+
+  // 3. 同一目标的两条冲突审计中间被 25 条无关审计隔开：必须判定 ambiguous -> unknown，绝不误报 matched
+  auditTable = [
+    makeRow(1, {}, { scan: { protocol: "responses", sse: true, reason: "upstream_error", observed_bytes: 64, scanned_frames: 1, final_usage_seen: false, stopped_early: true } }),
+    ...Array.from({ length: 25 }, (_, i) => makeRow(10 + i, {}, { effect_id: `gateway_model_request:tok:noise-${i}` })),
+    makeRow(50, {}, { scan: { protocol: "responses", sse: true, reason: "truncated", observed_bytes: 96, scanned_frames: 2, final_usage_seen: false, stopped_early: false } }),
+  ];
+  const conflictOver20 = await readGatewayStreamFailureDiagnostic(mockDb, {
+    jobId, projectId, since,
+    attempts: [{ id: attemptId, status: "failed", error: "Error reading response: malformed server-sent event JSON." }],
+    effects: [{ attempt_id: attemptId, effect_id: targetEffectId, effect_kind: "gateway_model_request", status: "unknown", ledger_settlement_status: "unknown" }],
+  });
+  assert.equal(conflictOver20?.match_status, "unknown");
+  assert.equal(conflictOver20?.gateway_reason, "unknown");
+  assert.equal(conflictOver20?.category, "unknown");
+  assert.equal(conflictOver20?.unmatched_reason, "ambiguous_gateway_diagnostic");
+
+  // 4. 同一目标 1 条合法 + 1 条损坏审计：仍视为冲突（unknown），绝不因丢弃损坏行而误判唯一匹配
+  auditTable = [
+    makeRow(1),
+    makeRow(2, {}, { scan: { protocol: "responses", sse: true, reason: "not_a_known_reason", observed_bytes: -1, scanned_frames: 0 } }),
+  ];
+  const partialCorruptConflict = await readGatewayStreamFailureDiagnostic(mockDb, {
+    jobId, projectId, since,
+    attempts: [{ id: attemptId, status: "failed", error: "Error reading response: malformed server-sent event JSON." }],
+    effects: [{ attempt_id: attemptId, effect_id: targetEffectId, effect_kind: "gateway_model_request", status: "unknown", ledger_settlement_status: "unknown" }],
+  });
+  assert.equal(partialCorruptConflict?.match_status, "unknown");
+  assert.equal(partialCorruptConflict?.unmatched_reason, "ambiguous_gateway_diagnostic");
 });
