@@ -10,12 +10,67 @@ const GITHUB_ACTIONS_ID = 41898282;
 const CATALOG_PATH = "agent-harness/official-skill-catalog.json";
 const BUNDLED_SHA256 = "164a8708feb192bf413982c34176853d4e487cec91c2138929df7021949d8443";
 const MAX_BYTES = 2 * 1024 * 1024;
+export const OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS = 15 * 60_000;
+export const OFFICIAL_RATE_LIMIT_MAX_BACKOFF_MS = 2 * 60 * 60_000;
 const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
 export type OfficialCatalogErrorCode = "official_release_unverified" | "official_download_failed"
+  | "official_rate_limited" | "official_response_too_large"
   | "official_digest_invalid" | "official_format_invalid" | "official_version_conflict" | "official_check_timeout";
+export type OfficialCatalogErrorDetail = "rate_limited" | "http_error" | "network_error" | "empty_body" | "response_too_large";
+export interface OfficialCatalogErrorDetails {
+  http_status?: number;
+  retry_after_ms?: number;
+  next_check_at?: string;
+  detail?: OfficialCatalogErrorDetail;
+}
 export class OfficialCatalogError extends Error {
-  constructor(readonly code: OfficialCatalogErrorCode) { super(code); }
+  readonly httpStatus?: number;
+  readonly retryAfterMs?: number;
+  readonly nextCheckAt?: string;
+  readonly detail?: OfficialCatalogErrorDetail;
+  constructor(readonly code: OfficialCatalogErrorCode, details: OfficialCatalogErrorDetails = {}) {
+    super(code);
+    this.httpStatus = details.http_status;
+    this.retryAfterMs = details.retry_after_ms;
+    this.nextCheckAt = details.next_check_at;
+    this.detail = details.detail;
+  }
+}
+
+function isRateLimitedResponse(status: number, headers: Headers): boolean {
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  const remaining = headers.get("x-ratelimit-remaining")?.trim();
+  if (remaining === "0") return true;
+  const retryAfter = headers.get("retry-after")?.trim();
+  return Boolean(retryAfter);
+}
+
+/** Parse Retry-After / x-ratelimit-reset into a bounded positive backoff window. */
+export function resolveOfficialRateLimitBackoff(headers: Headers, nowMs: number): { retry_after_ms: number; next_check_at: string } {
+  let candidateMs: number | null = null;
+  const retryAfter = headers.get("retry-after")?.trim();
+  if (retryAfter) {
+    if (/^\d+$/.test(retryAfter)) {
+      const secs = Number(retryAfter);
+      if (Number.isFinite(secs) && secs > 0) candidateMs = secs * 1000;
+    } else {
+      const parsed = Date.parse(retryAfter);
+      if (Number.isFinite(parsed) && parsed > nowMs) candidateMs = parsed - nowMs;
+    }
+  }
+  if (candidateMs === null) {
+    const reset = headers.get("x-ratelimit-reset")?.trim();
+    if (reset && /^\d+$/.test(reset)) {
+      const epochMs = Number(reset) * 1000;
+      if (Number.isFinite(epochMs) && epochMs > nowMs) candidateMs = epochMs - nowMs;
+    }
+  }
+  const bounded = candidateMs !== null && Number.isFinite(candidateMs) && candidateMs > 0
+    ? Math.min(Math.max(1_000, Math.ceil(candidateMs)), OFFICIAL_RATE_LIMIT_MAX_BACKOFF_MS)
+    : OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS;
+  return { retry_after_ms: bounded, next_check_at: new Date(nowMs + bounded).toISOString() };
 }
 
 function decode(bytes: Buffer, expectedHash: string): OfficialCatalog {
@@ -33,11 +88,29 @@ export async function readBundledOfficialCatalog(): Promise<OfficialCatalog> {
   return decode(bytes, BUNDLED_SHA256);
 }
 
-async function download(url: string, get: typeof fetch, signal?: AbortSignal): Promise<Buffer> {
-  const response = await get(url, { redirect: "error", signal, headers: { Accept: "application/json" } });
-  if (!response.ok || !response.body) {
+async function download(url: string, get: typeof fetch, signal: AbortSignal | undefined, now: () => number): Promise<Buffer> {
+  let response: Response;
+  try {
+    response = await get(url, { redirect: "error", signal, headers: { Accept: "application/json" } });
+  } catch (error) {
+    if (signal?.aborted) throw new OfficialCatalogError("official_check_timeout");
+    throw new OfficialCatalogError("official_download_failed", { detail: "network_error" });
+  }
+  if (!response.ok) {
     await response.body?.cancel();
-    throw new OfficialCatalogError("official_download_failed");
+    if (isRateLimitedResponse(response.status, response.headers)) {
+      const backoff = resolveOfficialRateLimitBackoff(response.headers, now());
+      throw new OfficialCatalogError("official_rate_limited", {
+        http_status: response.status,
+        retry_after_ms: backoff.retry_after_ms,
+        next_check_at: backoff.next_check_at,
+        detail: "rate_limited",
+      });
+    }
+    throw new OfficialCatalogError("official_download_failed", { http_status: response.status, detail: "http_error" });
+  }
+  if (!response.body) {
+    throw new OfficialCatalogError("official_download_failed", { http_status: response.status, detail: "empty_body" });
   }
   const reader = response.body.getReader();
   const chunks: Buffer[] = [];
@@ -47,7 +120,7 @@ async function download(url: string, get: typeof fetch, signal?: AbortSignal): P
       const { done, value } = await reader.read();
       if (done) return Buffer.concat(chunks, size);
       size += value.byteLength;
-      if (size > MAX_BYTES) throw new OfficialCatalogError("official_download_failed");
+      if (size > MAX_BYTES) throw new OfficialCatalogError("official_response_too_large", { http_status: response.status, detail: "response_too_large" });
       chunks.push(Buffer.from(value));
     }
   } finally {
@@ -65,9 +138,9 @@ const runShape = z.object({
 });
 
 /** GitHub 的正式发布记录证明来源。只按已成功发布的固定提交取字节，谢绝分支、跳转与可替换附件。 */
-export async function fetchOfficialCatalog(signal?: AbortSignal, get: typeof fetch = fetch): Promise<{ catalog: OfficialCatalog; release: string; commit: string }> {
+export async function fetchOfficialCatalog(signal?: AbortSignal, get: typeof fetch = fetch, now: () => number = Date.now): Promise<{ catalog: OfficialCatalog; release: string; commit: string }> {
   const api = `https://api.github.com/repos/${REPO}`;
-  const json = async (suffix: string): Promise<unknown> => JSON.parse((await download(`${api}${suffix}`, get, signal)).toString("utf8"));
+  const json = async (suffix: string): Promise<unknown> => JSON.parse((await download(`${api}${suffix}`, get, signal, now)).toString("utf8"));
   const release = releaseShape.safeParse(await json("/releases/latest"));
   if (!release.success) throw new OfficialCatalogError("official_release_unverified");
   const tag = release.data.tag_name;
@@ -98,6 +171,6 @@ export async function fetchOfficialCatalog(signal?: AbortSignal, get: typeof fet
     || !completedStep("platform-signatures", "Sign frozen GHCR indexes and verify positive and tampered metadata")) {
     throw new OfficialCatalogError("official_release_unverified");
   }
-  const bytes = await download(`https://raw.githubusercontent.com/${REPO}/${commit}/${CATALOG_PATH}`, get, signal);
+  const bytes = await download(`https://raw.githubusercontent.com/${REPO}/${commit}/${CATALOG_PATH}`, get, signal, now);
   return { catalog: decode(bytes, digest.slice(7)), release: tag, commit };
 }

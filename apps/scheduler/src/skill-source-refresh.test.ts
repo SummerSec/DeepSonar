@@ -227,3 +227,68 @@ test("新鲜度换算：缺值与非法时间返回 null，长度按秒取整", 
   assert.match(staleSkillCatalogMessage(null), /从未成功同步/);
   assert.match(staleSkillCatalogMessage(9 * 86_400), /9 天未刷新/);
 });
+
+test("#1678 限流窗口内不重复下载也不刷人工告警，到期恢复，其它源独立刷新", async () => {
+  const { OfficialCatalogError } = await import("./domains/skill-source/official-catalog-release.js");
+  let clock = Date.parse("2026-12-17T09:00:00.000Z");
+  const windows = new Map();
+  const warned: string[] = [];
+  const calls = { builtin: 0, skills: 0 };
+  let builtinRateLimited = true;
+
+  const runPass = () => refreshTrustedSkillSourcesOnce({
+    listSources: async () => [target("builtin", "DeepSonar-Builtin"), target("skills", "DeepSonar-Skills")],
+    sync: async (id) => {
+      if (id === "builtin") {
+        calls.builtin += 1;
+        if (builtinRateLimited) {
+          throw new OfficialCatalogError("official_rate_limited", {
+            http_status: 403,
+            retry_after_ms: 1800_000,
+            next_check_at: new Date(clock + 1800_000).toISOString(),
+            detail: "rate_limited",
+          });
+        }
+        return { modules: 2, changed: true, skipped: false, candidate_hash: null };
+      }
+      calls.skills += 1;
+      return { modules: 5, changed: false, skipped: true };
+    },
+    maxAttempts: 3,
+    retryDelaysMs: [1, 1],
+    sleep: noSleep,
+    warn: (message) => warned.push(message),
+    now: () => clock,
+    rateLimitWindows: windows,
+  });
+
+  // 第 1 轮：触发限流后立即停止本轮重试（仅 1 次，不再 3 连试），不刷人工介入告警；DeepSonar-Skills 独立刷新成功。
+  const pass1 = await runPass();
+  assert.equal(calls.builtin, 1);
+  assert.equal(calls.skills, 1);
+  assert.equal(pass1[0]?.error, "official_rate_limited");
+  assert.equal(pass1[0]?.attempts, 1);
+  assert.equal(pass1[0]?.next_check_at, "2026-12-17T09:30:00.000Z");
+  assert.equal(pass1[1]?.status, "unchanged");
+  assert.equal(warned.length, 1);
+  assert.doesNotMatch(warned[0] ?? "", /需要人工检查/);
+
+  // 第 2 轮（窗口内，+10 分钟）：跳过 builtin 下载，不重复打告警；skills 仍独立刷新。
+  clock += 600_000;
+  const pass2 = await runPass();
+  assert.equal(calls.builtin, 1, "限流窗口内不得重复下载");
+  assert.equal(calls.skills, 2, "其它模块源仍应独立刷新");
+  assert.equal(pass2[0]?.attempts, 0);
+  assert.equal(pass2[0]?.skipped_rate_limit, true);
+  assert.equal(pass2[0]?.next_check_at, "2026-12-17T09:30:00.000Z");
+  assert.equal(warned.length, 1, "同一限流窗口不重复告警");
+
+  // 第 3 轮（窗口到期后，+30 分钟）：恢复检查并成功更新。
+  clock += 1200_000;
+  builtinRateLimited = false;
+  const pass3 = await runPass();
+  assert.equal(calls.builtin, 2, "限流窗口到期后应恢复检查");
+  assert.equal(pass3[0]?.status, "updated");
+  assert.equal(pass3[0]?.error, null);
+  assert.equal(pass3[0]?.attempts, 1);
+});

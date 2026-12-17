@@ -228,3 +228,74 @@ test("项目 Skill 源绑定接口透出 auto_update 与 effective_auto_update",
   assert.equal(toggled.effective_auto_update, true);
   assert.equal(toggled.project_enabled, false);
 });
+
+test("#1678 官方目录下载区分 GitHub 限流、普通 403/404、网络故障与响应超限，并计算有界重试时间", async () => {
+  const {
+    fetchOfficialCatalog,
+    OfficialCatalogError,
+    OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS,
+    OFFICIAL_RATE_LIMIT_MAX_BACKOFF_MS,
+    resolveOfficialRateLimitBackoff,
+  } = await import("./official-catalog-release.js");
+  const nowMs = Date.parse("2026-12-17T08:00:00.000Z");
+  const resetSec = Math.floor((nowMs + 1800_000) / 1000);
+
+  // 403 + x-ratelimit-remaining=0 + x-ratelimit-reset -> official_rate_limited
+  await assert.rejects(
+    fetchOfficialCatalog(undefined, async () => new Response("rate limit exceeded", {
+      status: 403,
+      headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(resetSec) },
+    }), () => nowMs),
+    (error: unknown) => error instanceof OfficialCatalogError
+      && error.code === "official_rate_limited"
+      && error.httpStatus === 403
+      && error.retryAfterMs === 1800_000
+      && error.nextCheckAt === new Date(nowMs + 1800_000).toISOString(),
+  );
+
+  // 429 + Retry-After: 1800 -> official_rate_limited
+  await assert.rejects(
+    fetchOfficialCatalog(undefined, async () => new Response("too many requests", {
+      status: 429,
+      headers: { "retry-after": "1800" },
+    }), () => nowMs),
+    (error: unknown) => error instanceof OfficialCatalogError
+      && error.code === "official_rate_limited"
+      && error.httpStatus === 429
+      && error.retryAfterMs === 1800_000
+      && error.nextCheckAt === new Date(nowMs + 1800_000).toISOString(),
+  );
+
+  // 普通 403（无额度耗尽信号）与 404 -> official_download_failed (http_error)
+  for (const status of [403, 404]) {
+    await assert.rejects(
+      fetchOfficialCatalog(undefined, async () => new Response("denied", { status }), () => nowMs),
+      (error: unknown) => error instanceof OfficialCatalogError
+        && error.code === "official_download_failed"
+        && error.httpStatus === status
+        && error.detail === "http_error",
+    );
+  }
+
+  // 网络故障 -> official_download_failed (network_error)
+  await assert.rejects(
+    fetchOfficialCatalog(undefined, async () => { throw new TypeError("fetch failed"); }, () => nowMs),
+    (error: unknown) => error instanceof OfficialCatalogError
+      && error.code === "official_download_failed"
+      && error.detail === "network_error",
+  );
+
+  // 响应超过 2MiB -> official_response_too_large
+  await assert.rejects(
+    fetchOfficialCatalog(undefined, async () => new Response(new Uint8Array(2 * 1024 * 1024 + 16), { status: 200 }), () => nowMs),
+    (error: unknown) => error instanceof OfficialCatalogError
+      && error.code === "official_response_too_large"
+      && error.detail === "response_too_large",
+  );
+
+  // 缺省 / 过期 / 异常时间值走有界退避，超大值封顶
+  assert.equal(resolveOfficialRateLimitBackoff(new Headers(), nowMs).retry_after_ms, OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS);
+  assert.equal(resolveOfficialRateLimitBackoff(new Headers({ "retry-after": "not-a-date" }), nowMs).retry_after_ms, OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS);
+  assert.equal(resolveOfficialRateLimitBackoff(new Headers({ "x-ratelimit-reset": "1000" }), nowMs).retry_after_ms, OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS);
+  assert.equal(resolveOfficialRateLimitBackoff(new Headers({ "retry-after": "9999999" }), nowMs).retry_after_ms, OFFICIAL_RATE_LIMIT_MAX_BACKOFF_MS);
+});

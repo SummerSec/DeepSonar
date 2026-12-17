@@ -17,6 +17,11 @@ import { inc } from "./metrics.js";
 import { skillSourceAgeSeconds } from "./skill-freshness.js";
 import { probeSkillSourceRemoteHead } from "./skill-source-drift.js";
 import { runWithTimeout, syncSkillSource } from "./skill-sources.js";
+import {
+  OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS,
+  OFFICIAL_RATE_LIMIT_MAX_BACKOFF_MS,
+  OfficialCatalogError,
+} from "./domains/skill-source/official-catalog-release.js";
 
 export interface SkillSourceRefreshTarget {
   id: string;
@@ -44,6 +49,15 @@ export interface SkillSourceRefreshOutcome {
   error: string | null;
   /** Observation only; neither updated nor unchanged means a candidate was published. */
   source_update_pending?: boolean;
+  /** Earliest next retry timestamp (ISO-8601) when backed off due to upstream rate limit. */
+  next_check_at?: string | null;
+  /** True when the pass skipped downloading because an active rate-limit window had not expired. */
+  skipped_rate_limit?: boolean;
+}
+
+export interface SkillSourceRateLimitWindow {
+  untilMs: number;
+  warnedWindowUntilMs: number | null;
 }
 
 export interface SkillSourceRefreshDeps {
@@ -64,16 +78,19 @@ export interface SkillSourceRefreshDeps {
   sleep?: (ms: number) => Promise<void>;
   signal?: AbortSignal;
   warn?: (message: string) => void;
+  now?: () => number;
+  rateLimitWindows?: Map<string, SkillSourceRateLimitWindow>;
 }
 
 const DEFAULT_RETRY_DELAYS_MS = [5_000, 15_000] as const;
+const defaultRateLimitWindows = new Map<string, SkillSourceRateLimitWindow>();
 /** 连续失败到该次数即视为需要人工介入的告警条件。 */
 export const SKILL_SOURCE_FAILURE_ALERT_THRESHOLD = 3;
 
 const SAFE_SYNC_ERRORS = new Set(["sync_failed", "sync_cancelled", "source_changed", "source_disabled", "manifest_invalid", "lock_lost"]);
 function errorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : "";
-  if (SAFE_SYNC_ERRORS.has(message) || /^official_(release_unverified|download_failed|digest_invalid|format_invalid|version_conflict|check_timeout)$/.test(message)) return message;
+  if (SAFE_SYNC_ERRORS.has(message) || /^official_(release_unverified|download_failed|rate_limited|response_too_large|digest_invalid|format_invalid|version_conflict|check_timeout)$/.test(message)) return message;
   if (/ 在 [0-9]+ms 后超时$/.test(message)) return "sync_timeout";
   return "sync_failed";
 }
@@ -106,7 +123,20 @@ interface RefreshContext {
   delays: readonly number[];
   sleep: (ms: number) => Promise<void>;
   warn: (message: string) => void;
+  now: () => number;
+  rateLimitWindows: Map<string, SkillSourceRateLimitWindow>;
   signal?: AbortSignal;
+}
+
+function computeRateLimitUntilMs(error: OfficialCatalogError, nowMs: number): number {
+  const parsedNext = error.nextCheckAt ? Date.parse(error.nextCheckAt) : NaN;
+  const candidateMs = Number.isFinite(parsedNext) && parsedNext > nowMs
+    ? parsedNext - nowMs
+    : (typeof error.retryAfterMs === "number" && Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0
+      ? error.retryAfterMs
+      : OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS);
+  const bounded = Math.min(Math.max(1_000, Math.ceil(candidateMs)), OFFICIAL_RATE_LIMIT_MAX_BACKOFF_MS);
+  return nowMs + bounded;
 }
 
 /** 单源刷新：有界重试后落成三态（unchanged / updated / failed）。 */
@@ -114,6 +144,23 @@ async function refreshOneSource(
   source: SkillSourceRefreshTarget,
   ctx: RefreshContext,
 ): Promise<SkillSourceRefreshOutcome> {
+  const nowMs = ctx.now();
+  const activeWindow = ctx.rateLimitWindows.get(source.id);
+  if (activeWindow) {
+    if (nowMs < activeWindow.untilMs) {
+      return {
+        source_id: source.id,
+        source: source.name,
+        status: "failed",
+        modules: null,
+        attempts: 0,
+        error: "official_rate_limited",
+        next_check_at: new Date(activeWindow.untilMs).toISOString(),
+        skipped_rate_limit: true,
+      };
+    }
+    ctx.rateLimitWindows.delete(source.id);
+  }
   let attempts = 0;
   let lastError: string | null = null;
   while (attempts < ctx.maxAttempts) {
@@ -125,6 +172,7 @@ async function refreshOneSource(
         `skill-source ${source.name} scheduled sync`,
         ctx.signal,
       );
+      ctx.rateLimitWindows.delete(source.id);
       const status: SkillSourceRefreshStatus = settled.skipped || !settled.changed ? "unchanged" : "updated";
       const catalogState = typeof settled.candidate_hash === "string" ? "candidate_pending"
         : settled.candidate_hash === null ? "live_verified" : "unknown";
@@ -144,6 +192,27 @@ async function refreshOneSource(
       if (ctx.signal?.aborted) throw error;
       lastError = errorMessage(error);
       inc("deepsonar_skill_source_sync_failures_total", { source: source.name, reason: lastError });
+      if (error instanceof OfficialCatalogError && error.code === "official_rate_limited") {
+        const untilMs = computeRateLimitUntilMs(error, ctx.now());
+        const nextCheckAt = new Date(untilMs).toISOString();
+        const prev = ctx.rateLimitWindows.get(source.id);
+        const alreadyWarned = prev?.warnedWindowUntilMs === untilMs;
+        ctx.rateLimitWindows.set(source.id, { untilMs, warnedWindowUntilMs: untilMs });
+        if (!alreadyWarned) {
+          ctx.warn(
+            `[skills] 模块源 ${source.name} 触发上游限流（official_rate_limited），将在 ${nextCheckAt} 后恢复检查；当前已批准目录保持不变`,
+          );
+        }
+        return {
+          source_id: source.id,
+          source: source.name,
+          status: "failed",
+          modules: null,
+          attempts,
+          error: "official_rate_limited",
+          next_check_at: nextCheckAt,
+        };
+      }
       ctx.warn(
         `[skills] 模块源 ${source.name} 周期刷新失败（attempt ${attempts}/${ctx.maxAttempts}）: ${lastError}`,
       );
@@ -182,6 +251,8 @@ export async function refreshTrustedSkillSourcesOnce(
     delays: deps.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS,
     sleep: deps.sleep ?? defaultSleep,
     warn: deps.warn ?? ((message: string) => console.warn(message)),
+    now: deps.now ?? Date.now,
+    rateLimitWindows: deps.rateLimitWindows ?? defaultRateLimitWindows,
     signal: deps.signal,
   };
   const sources = await listSources();
