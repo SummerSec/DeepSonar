@@ -231,7 +231,7 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 当前 `tasks` 模块使用 v3。导入预览与应用均核对包结构、来源映射、计数、报告文件和原件校验值。缺件、冲突、超限或摘要不符即停止，不自动降为仅保留引用。目标存储已有相同字节也要重新校验，不能复用另一项目的版本或授权。再次导出保留原始来源。导入不重发消息，不恢复执行状态。包内摘要验证内容一致性，接收方仍须确认包的来源可信。
 
-参见[项目包校验](../apps/scheduler/src/transfer/history.ts)、[定稿校验](../apps/scheduler/src/report-citations.ts)和[决策 0032](architecture/adr/0032-shared-asset-version-references.md)。用独立测试库执行 `pnpm ci:integration:transfer-export`，覆盖两套数据库、独立原件目录、二次导出、失败与取消。
+参见[项目包校验](../apps/scheduler/src/transfer/history.ts)、[定稿校验](../apps/scheduler/src/report-citations.ts)和[决策 0032](architecture/adr/0032-shared-asset-version-references.md)。用独立测试库执行 `pnpm ci:integration:transfer-export`，覆盖两套数据库、独立原件目录、二次导出、失败与取消。[回传到来源实例](../apps/scheduler/src/transfer/history-source.fixture.ts)时，分别复查原消息、任务报告和单项报告的来源版本与 SHA-256。只带引用时不能重新绑定原件。带原件时按新项目中的版本读取，返回的字节应与原摘要相符。未记录引用的旧报告保持未记录。
 
 ### 逻辑键不能「既当文件又当目录」（#1144）
 
