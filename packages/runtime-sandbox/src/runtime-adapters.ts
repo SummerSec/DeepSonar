@@ -669,7 +669,20 @@ function decodePi(line: Record<string, unknown>, state: AdapterRuntimeState): Re
   if (type === "auto_retry_end" && line.success === false && !state.failed && !state.piPendingMessageError) {
     return failRuntime(textFrom(line.finalError), "Pi automatic retry exhausted", "process");
   }
-  return ["turn_start", "turn_end", "queue_update", "compaction_start", "compaction_end", "auto_retry_start", "auto_retry_end", "model_select", "model_change"].includes(type)
+  return [
+    "turn_start",
+    "turn_end",
+    "queue_update",
+    "compaction_start",
+    "compaction_end",
+    "auto_retry_start",
+    "auto_retry_end",
+    "summarization_retry_scheduled",
+    "summarization_retry_attempt_start",
+    "summarization_retry_finished",
+    "model_select",
+    "model_change",
+  ].includes(type)
     ? []
     : unknownRuntimeEvent();
 }
