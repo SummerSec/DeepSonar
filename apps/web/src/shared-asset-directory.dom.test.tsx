@@ -240,6 +240,22 @@ test("恢复自动判断只清除当时的人工值，并发更正保留", async
   assert.equal(button("IoT")?.getAttribute("aria-pressed"), "true");
 });
 
+test("详情区分依据不一致和依据不足，仍展示已有人工更正且不读取正文", async t => {
+  const { root, document } = await setup(t);
+  const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
+  const asset = asAsset(preview(1, ["web", "mobile"]));
+  asset.classification.observations = { ...asset.classification.observations, format: "json", evidence: "conflict" };
+  t.mock.method(api, "sharedAssetDetails", async () => asset);
+  const previewRead = t.mock.method(api, "previewSharedAsset", async () => assert.fail("无需读取正文"));
+  await act(async () => root.render(<SharedAssetDetailDrawer asset={asset} writable={false}
+    onUpdated={() => {}} onRefresh={() => {}} onClose={() => {}} onDeleted={() => {}} />));
+  const reasons = [...document.querySelectorAll("details")].find(d => d.querySelector("summary")?.textContent === "判断依据");
+  assert.match(reasons?.textContent ?? "", /JSON · .*依据不一致/);
+  assert.match(document.body.textContent!, /含人工更正/);
+  assert.doesNotMatch(document.body.textContent!, /没有足够的分类依据|采纳.*建议/);
+  assert.equal(previewRead.mock.callCount(), 0);
+});
+
 test("建议未被自动选中，采纳、恢复和排除分别提交；文件移出结果时回到本目录搜索框", async (t) => {
   const { root, click, button, document } = await setup(t);
   const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");

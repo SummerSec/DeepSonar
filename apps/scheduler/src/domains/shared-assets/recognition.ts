@@ -2,7 +2,7 @@ import type { AssetObservations } from "@deepsonar/shared-types";
 import JSZip from "jszip";
 import { SHARED_ASSET_PREVIEW_MAX_BYTES } from "./preview.js";
 
-export const ASSET_RULE_REVISION = 2;
+export const ASSET_RULE_REVISION = 3;
 export const ASSET_INSPECTION_MAX_BYTES = 256 * 1024;
 const MAX_ARCHIVE_ENTRIES = 256;
 
@@ -45,7 +45,8 @@ function inspectJson(value: unknown): AssetObservations {
       object(value.spec) && Array.isArray(value.spec.ports) && value.spec.ports.some((p) => object(p) && Number.isInteger(p.port))) {
     matches.push({ ...result, evidence: "service", kinds: ["config"], domains: ["server"] });
   }
-  return matches.length === 1 ? matches[0]! : result;
+  if (matches.length > 1) return { ...result, evidence: "conflict" };
+  return matches[0] ?? result;
 }
 
 // 仅对完整、小型、非分卷的 ZIP 检查目录。不给解析器传入超限目录，不提取条目或递归检查。
@@ -72,7 +73,8 @@ async function inspectArchive(bytes: Buffer): Promise<AssetObservations> {
       const app = /^Payload\/([^/]+)\.app\/Info\.plist$/.exec(n);
       return app && names.has(n.slice(0, -"Info.plist".length) + app[1]);
     });
-    if (android === ios) return result;
+    if (android && ios) return { ...result, evidence: "conflict" };
+    if (!android && !ios) return result;
     return { ...result, kinds: ["package"], domains: ["mobile"], platforms: [android ? "android" : "ios"],
       evidence: android ? "android_package" : "ios_package" };
   } catch {

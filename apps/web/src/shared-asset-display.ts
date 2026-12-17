@@ -27,6 +27,7 @@ export const evidenceText: Record<AssetObservations["evidence"], string> = {
   markdown: "文本包含 Markdown 标题和正文。",
   pdf: "文件包含 PDF 开头和结束标记。",
   archive: "仅凭压缩包的目录无法确定用途。",
+  conflict: "分类依据不一致，未自动建议分类。仍可按名称查找。",
   limit: "文件超出自动识别范围，仍可按名称查找。",
   unknown: "文件中没有足够的分类依据。",
 };

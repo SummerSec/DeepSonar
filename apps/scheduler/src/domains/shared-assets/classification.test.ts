@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import JSZip from "jszip";
-import { AssetClassificationChanges } from "@deepsonar/shared-types";
+import { AssetClassificationChanges, assetEvidenceCodes, assetFormats } from "@deepsonar/shared-types";
 import { classificationDetail, effectiveSelection } from "./classification.js";
 import { ASSET_INSPECTION_MAX_BYTES, inspectAsset, unknownAsset } from "./recognition.js";
 import { buildOpenApiDocument } from "../../openapi.js";
@@ -12,7 +12,11 @@ const api = { openapi: "3.1.0", info: { title: "订单", version: "1" }, paths: 
 
 test("只根据文件结构建议分类，接口不推断产品领域，矛盾或残缺的清单不猜测", async () => {
   assert.deepEqual(await json(api), { ...unknownAsset(), format: "json", evidence: "openapi", kinds: ["api"] });
-  assert.equal((await json({ ...api, ...web })).evidence, "unknown");
+  const mixed = await json({ ...api, ...web });
+  assert.deepEqual(mixed, { ...unknownAsset(), format: "json", evidence: "conflict" });
+  assert.deepEqual(effectiveSelection(mixed, { domains: { add: ["web", "mobile"], remove: [] } }), {
+    domains: ["mobile", "web"], kinds: [], platforms: [], suggestions: { domains: [], kinds: [], platforms: [] },
+  });
   assert.equal((await json({ openapi: "3.0.0", paths: {} })).evidence, "unknown");
   assert.deepEqual((await json(web)).domains, ["web"]);
   assert.deepEqual((await json({ "@context": "https://www.w3.org/2019/wot/td/v1", title: "灯", properties: {} })).domains, ["iot"]);
@@ -44,10 +48,13 @@ test("仅检查有界目录，混合包、加密、损坏、超限或单个条�
   const bytes = await archive(android);
   assert.deepEqual((await inspectAsset(bytes)).platforms, ["android"]);
   assert.deepEqual((await inspectAsset(await archive(ios))).platforms, ["ios"]);
+  assert.deepEqual(await inspectAsset(await archive([...android, ...ios])),
+    { ...unknownAsset(), format: "zip", evidence: "conflict" });
+  assert.equal((await inspectAsset(await archive(["说明.txt"]))).evidence, "archive");
   const encrypted = Buffer.from(bytes);
   encrypted[encrypted.indexOf("PK\x01\x02") + 8] |= 1;
   for (const sample of [encrypted, bytes.subarray(0, -1), await archive(["classes.dex"]),
-    await archive([...android, ...ios]), await archive([...android, ...Array.from({ length: 260 }, (_, i) => String(i))])]) {
+    await archive([...android, ...Array.from({ length: 260 }, (_, i) => String(i))])]) {
     const result = await inspectAsset(sample);
     assert.deepEqual([result.domains, result.platforms, result.kinds], [[], [], []]);
   }
@@ -86,7 +93,13 @@ test("三类目录声明相同的多值筛选，编辑请求明确区分文件�
     const required = paths[path].post.parameters.filter((p) => p.in === "header" && p.required);
     assert.deepEqual(required.map((p) => p.name), ["X-Asset-Key"]);
   }
-  assert.ok(paths["/shared-assets/{id}"].get);
+  const detail = paths["/shared-assets/{id}"].get.responses["200"].content["application/json"].schema.properties as unknown as {
+    classification: { properties: { observations: { required: string[]; properties: Record<string, { enum: string[] }> } } };
+  };
+  const observed = detail.classification.properties.observations;
+  assert.ok(observed.required.includes("evidence"));
+  assert.deepEqual(observed.properties.evidence.enum, assetEvidenceCodes);
+  assert.deepEqual(observed.properties.format.enum, assetFormats);
   const { content } = paths["/shared-assets/{id}"].patch.requestBody;
   assert.deepEqual(Object.keys(content), ["application/json"]);
   assert.deepEqual(content["application/json"].schema.required, ["expected_version", "expected_metadata_etag"]);

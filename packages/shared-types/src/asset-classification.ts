@@ -36,11 +36,14 @@ export const AssetClassificationChanges = z.object({
 export type AssetClassificationChanges = z.infer<typeof AssetClassificationChanges>;
 export type AssetCorrections = { [K in AssetFacet]?: NonNullable<AssetClassificationChanges[K]> };
 
+export const assetFormats = ["text", "json", "pdf", "zip", "binary", "unknown"] as const;
+export const assetEvidenceCodes = [
+  "openapi", "web_manifest", "android_manifest", "desktop_entry", "thing_description", "cloud_template", "service",
+  "source", "markdown", "pdf", "android_package", "ios_package", "archive", "conflict", "limit", "unknown",
+] as const;
 export type AssetObservations = AssetSelections & {
-  format: "text" | "json" | "pdf" | "zip" | "binary" | "unknown";
-  evidence: "openapi" | "web_manifest" | "android_manifest" | "desktop_entry" | "thing_description"
-    | "cloud_template" | "service" | "source" | "markdown" | "pdf" | "android_package" | "ios_package"
-    | "archive" | "limit" | "unknown";
+  format: typeof assetFormats[number];
+  evidence: typeof assetEvidenceCodes[number];
 };
 export type AssetClassification = AssetSelections & {
   // 未经独立质量验收的建议单列，不改变精确结果和未确定状态。

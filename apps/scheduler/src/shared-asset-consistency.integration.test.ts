@@ -358,6 +358,34 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
       error.details.classification_revision === latest.revision);
   });
 
+  await t.test("旧规则补算改为依据不一致，保留跨领域更正、摘要与原件", async () => {
+    const content = JSON.stringify({ name: "手册", display: "browser", start_url: "/home",
+      openapi: "3.0.3", info: { title: "手册", version: "1" }, paths: {} });
+    const file = await upload("说明清单.json", content);
+    const id = String(file.version_id);
+    const initial = await readClassification(sql, id);
+    assert.equal(initial.observations.evidence, "conflict");
+    const corrected = await saveClassification(sql, id, {
+      version_id: id, expected_classification_revision: initial.revision,
+      classification_changes: { domains: { add: ["mobile", "web"], remove: [] } },
+    }, initial);
+    await sql`UPDATE shared_asset_version_classifications SET rule_revision=2,
+      observations_json=jsonb_set(observations_json, '{evidence}', '"unknown"') WHERE version_id=${id}`;
+    assert.equal((await readClassification(sql, id)).pending, true);
+    assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
+    const detail = (await app.inject({ method: "GET", url: `/shared-assets/${file.id}` })).json();
+    assert.equal(detail.version_id, id);
+    assert.equal(detail.content_sha256, file.content_sha256);
+    assert.equal(detail.metadata_etag, file.metadata_etag);
+    assert.equal(detail.classification.observations.evidence, "conflict");
+    assert.equal(detail.classification.observations.format, "json");
+    assert.equal(detail.classification.revision, corrected.revision + 1);
+    assert.deepEqual(detail.classification.domains, ["mobile", "web"]);
+    assert.deepEqual(detail.classification.suggestions, { domains: [], kinds: [], platforms: [] });
+    assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
+    assert.deepEqual(await readClassification(sql, id), detail.classification);
+  });
+
   await t.test("一条写入出错不阻断同批其余文件，下一轮只补缺项", async () => {
     const next = await upload("可完成.txt", "# 说明");
     const first = await upload("暂时不可用.txt", "# 后续补算");
