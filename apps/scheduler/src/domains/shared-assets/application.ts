@@ -136,7 +136,7 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
   if (input.scope !== "platform" && !input.projectId) throw new Error("asset_project_required");
   if (input.scope === "finding" && !input.findingId) throw new Error("asset_finding_required");
   try {
-    const result = await withPreparedBlob(scope, { sha: sha256, content: input.bytes, contentType }, upload => sql.begin(async tx => {
+    const result = await withPreparedBlob(scope, { sha: sha256, content: input.bytes, contentType }, input.checkAccess, upload => sql.begin(async tx => {
       if (!upload) throw new Error("asset_upload_expired");
       if (input.origin === "agent") {
         // Resolve without a lock, then acquire Canvas -> Job -> Attempt. Refuse
@@ -401,116 +401,115 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
   if (bytes && bytes.byteLength > config.sharedAssets.maxFileBytes) throw new Error("asset_file_too_large");
   const sha256 = bytes ? createHash("sha256").update(bytes).digest("hex") : null;
   const [scopeRow] = await sql`
-    SELECT a.scope_type, a.project_id, a.finding_id, a.logical_key, a.current_version,
-      v.content_type, EXISTS (
-        SELECT 1 FROM shared_asset_versions used WHERE used.asset_id=a.id AND used.content_sha256=${sha256}
-      ) AS already_stored
+    SELECT a.scope_type, a.project_id, a.finding_id, a.logical_key, a.current_version, v.content_type
     FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version
     WHERE a.id=${input.id} AND a.status='active'`;
   if (!scopeRow) throw new Error("asset_not_found");
 
   const scope = assetQuotaScope(scopeRow);
-  // 只有可能追加新版本时才准备文件。提交时在权限锁内判断冲突和重复内容。
-  const prepare = bytes && sha256 && !scopeRow.already_stored && Number(scopeRow.current_version) === input.expectedVersion;
+  const prepare = bytes && sha256 && Number(scopeRow.current_version) === input.expectedVersion;
   const contentType = prepare ? validateAssetContentType(input.contentType ?? String(scopeRow.content_type), String(scopeRow.logical_key))
     : String(scopeRow.content_type);
-  const observed = prepare ? await inspectAsset(bytes) : null;
-  return withPreparedBlob(scope, prepare ? { sha: sha256, content: bytes, contentType } : null, upload => sql.begin(async tx => {
-    await lockQuota(tx, scope);
+  const file = prepare ? { sha: sha256, content: bytes, contentType, assetId: input.id } : null;
+  return withPreparedBlob(scope, file, input.checkAccess, async upload => {
+    const observed = upload && bytes ? await inspectAsset(bytes) : null;
+    return sql.begin(async tx => {
+      await lockQuota(tx, scope);
 
-    const [existing] = await tx`
-      SELECT a.*, v.id AS version_id, v.version, v.content_sha256, v.bytes, v.content_type, v.origin AS version_origin, v.created_at AS version_created_at
-      FROM shared_assets a
-      JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version
-      WHERE a.id=${input.id} AND a.status='active'
-      FOR UPDATE OF a`;
-    if (!existing) throw new Error("asset_not_found");
-    await input.checkAccess?.(tx, String(existing.scope_type), existing.project_id as string | null);
-    const currentVersion = Number(existing.current_version);
-    const currentEtag = sharedAssetMetadataEtag(currentVersion, existing.labels_json);
-    if (!input.classification && currentVersion !== input.expectedVersion) {
-      throw new AssetConflict("asset_version_conflict", { current_version: currentVersion });
-    }
-    if (!input.classification && !Buffer.isBuffer(input.content) && currentEtag !== input.expectedMetadataEtag) {
-      throw new AssetConflict("asset_metadata_conflict", { current_version: currentVersion });
-    }
+      const [existing] = await tx`
+        SELECT a.*, v.id AS version_id, v.version, v.content_sha256, v.bytes, v.content_type, v.origin AS version_origin, v.created_at AS version_created_at
+        FROM shared_assets a
+        JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version
+        WHERE a.id=${input.id} AND a.status='active'
+        FOR UPDATE OF a`;
+      if (!existing) throw new Error("asset_not_found");
+      await input.checkAccess?.(tx, String(existing.scope_type), existing.project_id as string | null);
+      const currentVersion = Number(existing.current_version);
+      const currentEtag = sharedAssetMetadataEtag(currentVersion, existing.labels_json);
+      if (!input.classification && currentVersion !== input.expectedVersion) {
+        throw new AssetConflict("asset_version_conflict", { current_version: currentVersion });
+      }
+      if (!input.classification && !Buffer.isBuffer(input.content) && currentEtag !== input.expectedMetadataEtag) {
+        throw new AssetConflict("asset_metadata_conflict", { current_version: currentVersion });
+      }
 
-    const before = { version: currentVersion, sha256: String(existing.content_sha256), metadata_etag: currentEtag };
-    const currentLabels = canonicalizeSharedAssetLabels(existing.labels_json);
-    const nextLabels = input.labels ? { ...input.labels } : currentLabels;
-    if (input.summary !== undefined) {
-      const trimmed = input.summary?.trim() ?? "";
-      if (trimmed) nextLabels.summary = trimmed;
-      else delete nextLabels.summary;
-    }
+      const before = { version: currentVersion, sha256: String(existing.content_sha256), metadata_etag: currentEtag };
+      const currentLabels = canonicalizeSharedAssetLabels(existing.labels_json);
+      const nextLabels = input.labels ? { ...input.labels } : currentLabels;
+      if (input.summary !== undefined) {
+        const trimmed = input.summary?.trim() ?? "";
+        if (trimmed) nextLabels.summary = trimmed;
+        else delete nextLabels.summary;
+      }
 
-    const contentChanged = Boolean(bytes && sha256 && sha256 !== String(existing.content_sha256));
-    if (!contentChanged) {
-      const current = await readClassification(tx, existing.version_id);
-      const classification = input.classification
-        ? await saveClassification(tx, existing.version_id, input.classification, current) : current;
-      const [updated] = input.classification ? [existing] : await tx`
-        UPDATE shared_assets SET labels_json=${tx.json(nextLabels)}
+      const contentChanged = Boolean(bytes && sha256 && sha256 !== String(existing.content_sha256));
+      if (!contentChanged) {
+        const current = await readClassification(tx, existing.version_id);
+        const classification = input.classification
+          ? await saveClassification(tx, existing.version_id, input.classification, current) : current;
+        const [updated] = input.classification ? [existing] : await tx`
+          UPDATE shared_assets SET labels_json=${tx.json(nextLabels)}
+          WHERE id=${existing.id}
+          RETURNING *`;
+        const payload: Record<string, unknown> = {
+          ...updated,
+          classification,
+          current_version: Number(updated.current_version),
+          version_id: existing.version_id,
+          version_origin: existing.version_origin,
+          version: Number(existing.version),
+          content_sha256: existing.content_sha256,
+          bytes: Number(existing.bytes),
+          content_type: existing.content_type,
+          updated_at: existing.version_created_at,
+          metadata_etag: sharedAssetMetadataEtag(Number(updated.current_version), updated.labels_json),
+        };
+        if (input.onBeforeCommit) await input.onBeforeCommit(tx as unknown as typeof sql, {
+          before: { ...before, classification_revision: current.revision }, updated: payload,
+        });
+        return payload;
+      }
+
+      const [sameHistorical] = await tx`
+        SELECT id, version FROM shared_asset_versions
+        WHERE asset_id=${existing.id} AND content_sha256=${sha256!}`;
+      if (sameHistorical) throw new AssetConflict("asset_content_version_exists", { duplicate_version: Number(sameHistorical.version) });
+
+      if (!observed || !upload) throw new Error("asset_version_conflict");
+      await registerPreparedBlob(tx, scope, upload, contentType);
+      const nextVersion = currentVersion + 1;
+      const [createdVersion] = await tx`
+        INSERT INTO shared_asset_versions ${tx({
+          asset_id: existing.id,
+          version: nextVersion,
+          content_sha256: sha256!,
+          bytes: bytes!.byteLength,
+          content_type: contentType,
+          origin: "human",
+          created_by: input.actor,
+          created_by_job_id: null,
+        })} RETURNING id, created_at`;
+      const [updated] = await tx`
+        UPDATE shared_assets SET current_version=${nextVersion}, labels_json=${tx.json(nextLabels)}
         WHERE id=${existing.id}
         RETURNING *`;
       const payload: Record<string, unknown> = {
         ...updated,
-        classification,
-        current_version: Number(updated.current_version),
-        version_id: existing.version_id,
-        version_origin: existing.version_origin,
-        version: Number(existing.version),
-        content_sha256: existing.content_sha256,
-        bytes: Number(existing.bytes),
-        content_type: existing.content_type,
-        updated_at: existing.version_created_at,
-        metadata_etag: sharedAssetMetadataEtag(Number(updated.current_version), updated.labels_json),
-      };
-      if (input.onBeforeCommit) await input.onBeforeCommit(tx as unknown as typeof sql, {
-        before: { ...before, classification_revision: current.revision }, updated: payload,
-      });
-      return payload;
-    }
-
-    const [sameHistorical] = await tx`
-      SELECT id, version FROM shared_asset_versions
-      WHERE asset_id=${existing.id} AND content_sha256=${sha256!}`;
-    if (sameHistorical) throw new AssetConflict("asset_content_version_exists", { duplicate_version: Number(sameHistorical.version) });
-
-    if (!observed || !upload) throw new Error("asset_version_conflict");
-    await registerPreparedBlob(tx, scope, upload, contentType);
-    const nextVersion = currentVersion + 1;
-    const [createdVersion] = await tx`
-      INSERT INTO shared_asset_versions ${tx({
-        asset_id: existing.id,
+        version_origin: "human",
+        classification: await saveClassification(tx, createdVersion.id, { observed }, classificationDetail(undefined)),
+        current_version: nextVersion,
+        version_id: createdVersion.id,
         version: nextVersion,
         content_sha256: sha256!,
         bytes: bytes!.byteLength,
         content_type: contentType,
-        origin: "human",
-        created_by: input.actor,
-        created_by_job_id: null,
-      })} RETURNING id, created_at`;
-    const [updated] = await tx`
-      UPDATE shared_assets SET current_version=${nextVersion}, labels_json=${tx.json(nextLabels)}
-      WHERE id=${existing.id}
-      RETURNING *`;
-    const payload: Record<string, unknown> = {
-      ...updated,
-      version_origin: "human",
-      classification: await saveClassification(tx, createdVersion.id, { observed }, classificationDetail(undefined)),
-      current_version: nextVersion,
-      version_id: createdVersion.id,
-      version: nextVersion,
-      content_sha256: sha256!,
-      bytes: bytes!.byteLength,
-      content_type: contentType,
-      updated_at: createdVersion.created_at,
-      metadata_etag: sharedAssetMetadataEtag(nextVersion, updated.labels_json),
-    };
-    if (input.onBeforeCommit) await input.onBeforeCommit(tx as unknown as typeof sql, { before, updated: payload });
-    return payload;
-  }));
+        updated_at: createdVersion.created_at,
+        metadata_etag: sharedAssetMetadataEtag(nextVersion, updated.labels_json),
+      };
+      if (input.onBeforeCommit) await input.onBeforeCommit(tx as unknown as typeof sql, { before, updated: payload });
+      return payload;
+    });
+  });
 }
 
 export interface DeleteSharedAssetOptions {

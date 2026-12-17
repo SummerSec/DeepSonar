@@ -76,19 +76,42 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     await oldContent();
   });
 
-  await t.test("配额已满时，重复的当前版和历史版不申请新空间，也不写入对象", async () => {
+  for (const full of [true, false]) await t.test(`配额${full ? "已满" : "有余量"}时，重复不计费，撤权在预留前生效`, async t => {
     const owner = randomUUID();
-    await sql`INSERT INTO projects (id,name) VALUES (${owner},'刚好用满')`;
+    await sql`INSERT INTO projects (id,name) VALUES (${owner},${full ? "已用满" : "有余量"})`;
     const first = await createSharedAsset({scope: "project",projectId: owner,key: "计划.txt",bytes: Buffer.from("a"),
       contentType: "text/plain",origin: "human",actor: "验收"});
-    const next = { id: String(first.id), actor: "验收", expectedVersion: 1, content: Buffer.alloc(4095, "b") };
+    const next = { id: String(first.id), actor: "验收", expectedVersion: 1, content: Buffer.alloc(full ? 4095 : 1, "b") };
     await updateSharedAsset(next);
     const before = await files();
     const repeat = await updateSharedAsset({ ...next, expectedVersion: 2 });
     assert.equal(repeat.version, 2);
     await assert.rejects(updateSharedAsset({ ...next, expectedVersion: 2, content: Buffer.from("a") }),
       error => error instanceof AssetConflict && error.details.duplicate_version === 1);
-    await assert.rejects(updateSharedAsset({ ...next, expectedVersion: 2, content: Buffer.from("c") }), /asset_quota_exceeded/);
+    if (full) await assert.rejects(updateSharedAsset({ ...next, expectedVersion: 2, content: Buffer.from("c") }), /asset_quota_exceeded/);
+    assert.deepEqual(await files(), before);
+    // 请求入口取得可读写身份后，预留前权限已被收回。仍要在数据库内重验。
+    const [token] = await sql`INSERT INTO api_tokens(name,project_id,token_prefix,token_hash,scopes)
+      VALUES ('预留复核',${owner},${owner},'test',ARRAY['assets:write']) RETURNING id`;
+    actor = { type: "api_token", id: token.id, name: "预留复核", projectId: owner, scopes: ["assets:read", "assets:write"] };
+    const write = t.mock.method(store, "put");
+    try {
+      for (const payload of [next.content, Buffer.from("a"), Buffer.from("c")]) {
+        const response = await app.inject({ method: "POST", url: `/shared-assets/${next.id}/versions`,
+          headers: { "content-type": "application/octet-stream", "x-expected-version": "2" }, payload });
+        assert.equal(response.statusCode, 403, response.payload);
+        assert.deepEqual(response.json(), { error: "asset_scope_forbidden" });
+      }
+      await sql`UPDATE api_tokens SET revoked_at=now() WHERE id=${token.id}`;
+      const response = await app.inject({ method: "POST", url: `/projects/${owner}/shared-assets`,
+        headers: { "content-type": "application/octet-stream", "x-asset-key": "new.txt" }, payload: Buffer.from("d") });
+      assert.equal(response.statusCode, 403, response.payload);
+      assert.deepEqual(response.json(), { error: "asset_scope_forbidden" });
+    } finally { actor = internal; }
+    assert.equal(write.mock.callCount(), 0);
+    assert.equal((await sql`SELECT id FROM shared_asset_uploads WHERE quota_scope=${"project:" + owner}`).length, 0);
+    assert.equal((await sql`SELECT id FROM audit_logs WHERE project_id=${owner} AND result='ok'`).length, 0);
+    assert.equal((await sql`SELECT id FROM shared_asset_versions WHERE asset_id=${next.id}`).length, 2);
     assert.deepEqual(await files(), before);
     const [saved] = await sql`SELECT current_version FROM shared_assets WHERE id=${next.id}`;
     assert.equal(saved.current_version, 2);
@@ -207,6 +230,31 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     const [saved] = await sql`SELECT current_version FROM shared_assets WHERE id=${String(asset.id)}`;
     assert.equal(Number(saved.current_version), 1);
     assert.equal((await sql`SELECT id FROM audit_logs WHERE resource_id=${String(asset.id)} AND action='shared_asset.update' AND result='ok'`).length, 0);
+  });
+
+  await t.test("只读详情的校验值允许独立更正分类，拒绝覆盖他人的说明", async t => {
+    const asset = await upload("摘要对照.txt", "固定的正文");
+    const url = `/shared-assets/${asset.id}`;
+    const read = t.mock.method(store, "get");
+    const initial = (await app.inject({ method: "GET", url })).json();
+    assert.equal(initial.metadata_etag, asset.metadata_etag);
+    const guard = { expected_version: initial.current_version, expected_metadata_etag: initial.metadata_etag };
+    const correction = await app.inject({ method: "PATCH", url: url + "/classification", payload: {
+      version_id: initial.version_id, expected_classification_revision: initial.classification.revision,
+      classification_changes: { domains: { add: ["mobile"], remove: [] } },
+    } });
+    assert.equal(correction.statusCode, 200, correction.payload);
+    assert.equal(correction.json().metadata_etag, guard.expected_metadata_etag);
+    const save = (summary: string) => app.inject({ method: "PATCH", url, payload: { ...guard, summary } });
+    const first = await save("第一份摘要");
+    assert.equal(first.statusCode, 200, first.payload);
+    assert.notEqual(first.json().metadata_etag, guard.expected_metadata_etag);
+    assert.deepEqual(first.json().classification.domains, ["mobile"]);
+    const second = await save("第二份摘要");
+    assert.equal(second.statusCode, 409);
+    assert.deepEqual(second.json(), { error: "asset_metadata_conflict", current_version: 1 });
+    assert.equal((await app.inject({ method: "GET", url })).json().labels_json.summary, "第一份摘要");
+    assert.equal(read.mock.callCount(), 0);
   });
 
   await t.test("说明和分类更正也必须等候先到的撤权事务，拒绝后不泄露版本", async () => {
