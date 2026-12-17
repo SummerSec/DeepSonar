@@ -69,15 +69,23 @@ export function GatewayStreamDiagnosticView({ diagnostic }: { diagnostic?: Gatew
         {matched && (
           <>
             <p>
-              工作负载：{WORKLOAD_LABELS[diagnostic.workload]} · 协议：{diagnostic.protocol ?? "未知"}
-              {diagnostic.sse ? "（SSE）" : ""}
+              工作负载：{WORKLOAD_LABELS[diagnostic.workload]} · 协议：{diagnostic.protocol ?? "未记录"}
+              {diagnostic.sse === true ? "（SSE）" : diagnostic.sse === false ? "（非 SSE）" : ""}
               {diagnostic.http_status !== null ? ` · HTTP ${diagnostic.http_status}` : ""}
               {diagnostic.request_no !== null ? ` · 第 ${diagnostic.request_no} 次请求` : ""}
             </p>
             <p>
-              脱敏计数：观测 {diagnostic.observed_bytes ?? 0} 字节 · 扫描 {diagnostic.scanned_frames ?? 0} 帧
-              · 终态用量{diagnostic.final_usage_seen ? "已观测" : "未观测"}
-              · {diagnostic.stopped_early ? "提前中止扫描" : "扫描至流结束"}
+              脱敏计数：{diagnostic.observed_bytes !== null ? `观测 ${diagnostic.observed_bytes} 字节` : "观测字节未记录"}
+              {" · "}
+              {diagnostic.scanned_frames !== null ? `扫描 ${diagnostic.scanned_frames} 帧` : "扫描帧数未记录"}
+              {" · "}
+              {diagnostic.final_usage_seen === null
+                ? "终态用量未记录"
+                : diagnostic.final_usage_seen ? "终态用量已观测" : "终态用量未观测"}
+              {" · "}
+              {diagnostic.stopped_early === null
+                ? "扫描停止状态未记录"
+                : diagnostic.stopped_early ? "提前中止扫描" : "扫描至流结束"}
             </p>
           </>
         )}

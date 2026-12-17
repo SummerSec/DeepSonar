@@ -133,6 +133,25 @@ test("网关流失败诊断在详情页区分上游报错、流截断、非法 J
   assert.match(ambiguousHtml, /网关流诊断 · 未知（unknown）/);
   assert.match(ambiguousHtml, /存在多条冲突的网关流诊断/);
   assert.match(ambiguousHtml, /不挪用其他请求的诊断原因/);
+
+  // 唯一同身份匹配但缺计数与布尔标记时，必须显示「未记录」，不得误显示为 0 或「扫描至流结束」
+  const missingFlagsHtml = render({
+    ...base,
+    gateway_reason: "truncated",
+    category: "stream_truncated",
+    protocol: null,
+    sse: null,
+    observed_bytes: null,
+    scanned_frames: null,
+    final_usage_seen: null,
+    stopped_early: null,
+  });
+  assert.match(missingFlagsHtml, /协议：未记录/);
+  assert.match(missingFlagsHtml, /观测字节未记录/);
+  assert.match(missingFlagsHtml, /扫描帧数未记录/);
+  assert.match(missingFlagsHtml, /终态用量未记录/);
+  assert.match(missingFlagsHtml, /扫描停止状态未记录/);
+  assert.doesNotMatch(missingFlagsHtml, /扫描至流结束|终态用量未观测|观测 0 字节|扫描 0 帧/);
 });
 
 test("job detail Escape closes the drawer but defers to a nested confirmation", () => {
