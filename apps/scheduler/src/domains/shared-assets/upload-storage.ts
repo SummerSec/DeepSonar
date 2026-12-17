@@ -53,7 +53,8 @@ async function discard(id: string, expiredOnly: boolean) {
 // 准备时只锁本次预留，不占用项目配额锁、资产行或授权行。
 // 预留独占的对象在登记索引之前不可查阅，成功时只发布指针，无需跨存储复制。
 export async function withPreparedBlob<T>(
-  scope: QuotaScope, file: { sha: string; content: Buffer; contentType: string } | null,
+  scope: QuotaScope, file: { sha: string; content: Buffer; contentType: string; assetId?: string } | null,
+  checkAccess: ((tx: ISql, scope: string, projectId: string | null) => Promise<void>) | undefined,
   commit: (upload: Upload | null) => Promise<T>,
 ): Promise<T> {
   if (!file) return commit(null);
@@ -61,11 +62,18 @@ export async function withPreparedBlob<T>(
   const bytes = content.byteLength;
   const id = await sql.begin(async tx => {
     await lockQuota(tx, scope);
+    // 授权先于历史比较和配额判断。提交时仍须再次复核，不能跨文件准备持有授权锁。
+    await checkAccess?.(tx, scope.type, scope.projectId ?? null);
+    if (file.assetId) {
+      const [known] = await tx`SELECT 1 FROM shared_asset_versions WHERE asset_id=${file.assetId} AND content_sha256=${sha}`;
+      if (known) return null;
+    }
     await checkQuota(tx, scope, bytes);
     const [row] = await tx`INSERT INTO shared_asset_uploads(quota_scope,content_sha256,bytes)
       VALUES (${quotaKey(scope)},${sha},${bytes}) RETURNING id`;
     return String(row.id);
   });
+  if (!id) return commit(null);
   const ownUri = sharedAssetUploadUri(sha, id);
   try {
     const uri = await sql.begin(async tx => {
