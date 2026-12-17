@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import postgres from "postgres";
 import type { Actor } from "./auth.js";
+import { classificationSamples } from "./domains/shared-assets/classification-quality.fixture.js";
 
 const base = process.env.TEST_DATABASE_URL;
 test("共享文件提交、失败清理和按版本补算", { skip: !base && "需要 TEST_DATABASE_URL" }, async (t) => {
@@ -405,5 +406,75 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     } finally { await sql`DROP TRIGGER one_check ON shared_asset_version_classifications`; }
     assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
     for (const id of ids) assert.equal((await readClassification(sql, id)).revision, 1);
+  });
+
+  await t.test("模拟资料更正前后按用户指定条件查找，建议与精确结果互斥，共用文件只返回原版本一次", async t => {
+    t.after(() => { actor = internal; });
+    const samples = (await classificationSamples()).filter((row) => row.split === "留出");
+    const projects = new Map<string, string>();
+    const files = new Map<string, { id: string; version: string }>();
+    for (const sample of samples) {
+      if (!projects.has(sample.project)) {
+        const owner = randomUUID();
+        await sql`INSERT INTO projects (id, name) VALUES (${owner}, ${sample.project})`;
+        projects.set(sample.project, owner);
+      }
+      const file = await createSharedAsset({
+        scope: "project", projectId: projects.get(sample.project)!, origin: "human", actor: "模拟成员",
+        key: sample.id, bytes: sample.bytes, contentType: "application/octet-stream",
+      });
+      files.set(sample.id, { id: String(file.id), version: String(file.version_id) });
+    }
+    const check = async (name: string, filter: string, ...matches: string[]) => {
+      const owner = projects.get(name)!;
+      actor = { ...internal, projectId: owner };
+      const res = await app.inject({ method: "GET", url: `/projects/${owner}/shared-assets?limit=5&${filter}` });
+      assert.equal(res.statusCode, 200, filter);
+      const { items, counts } = res.json();
+      const versions = items.map((item: { version_id: string }) => item.version_id);
+      assert.deepEqual(versions.sort(), matches.map(key => files.get(key)!.version).sort(), filter);
+      assert.equal(filter.includes("match=suggested") ? counts.suggested : counts.exact, matches.length, filter);
+    };
+    await check("展览", "kinds=api");
+    await check("展览", "kinds=api&match=suggested", "藏品接口");
+    await check("步行", "platforms=ios&match=suggested", "步行版", "路线版");
+    await check("展览", "kinds=source&match=suggested");
+
+    // 演练用户明确添加已有标签的过程。未知维度不补值，不向文件写入模拟说明。
+    for (const sample of samples) {
+      const entries = Object.entries(sample.labels).filter(([, values]) => values?.length);
+      if (!entries.length) continue;
+      const file = files.get(sample.id)!;
+      actor = { ...internal, projectId: projects.get(sample.project)! };
+      const res = await app.inject({ method: "PATCH", url: `/shared-assets/${file.id}/classification`, payload: {
+        version_id: file.version, expected_classification_revision: 1,
+        classification_changes: Object.fromEntries(entries.map(([key, add]) => [key, { add, remove: [] }])),
+      } });
+      assert.equal(res.statusCode, 200, sample.id);
+    }
+    await check("展览", "kinds=api&match=suggested");
+    await check("展览", "domains=web&domains=mobile&kinds=api", "藏品接口");
+    await check("展览", "domains=mobile&kinds=api", "藏品接口");
+    await check("步行", "domains=web&domains=desktop&platforms=ios", "轨迹共用函数");
+    await check("步行", "domains=mobile&kinds=package&platforms=ios", "步行版", "路线版");
+    await check("花房", "domains=iot&kinds=firmware", "温度计镜像占位", "湿度计镜像占位");
+    await check("笔记", "domains=desktop&platforms=windows&platforms=macos", "桌面偏好", "笔记偏好");
+    await check("订花", "kinds=api&unclassified=domains", "运输接口");
+    await check("相册", "domains=cloud&kinds=log", "预览记录");
+    await check("相册", "unclassified=domains&query=" + encodeURIComponent("图块"), "未知图块");
+
+    // 复现曾把说明中的示例列为源代码的旧记录。重算同步纠正详情和目录，保留已确认的文档类型。
+    const example = files.get("藏品说明")!.version;
+    await sql`UPDATE shared_asset_version_classifications SET rule_revision=3,
+      observations_json=observations_json || '{"evidence":"source","kinds":["source"]}'::jsonb,
+      effective_json=jsonb_set(effective_json, '{suggestions,kinds}', '["source"]')
+      WHERE version_id=${example}`;
+    await check("展览", "kinds=source&match=suggested", "藏品说明");
+    assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
+    await check("展览", "kinds=source&match=suggested");
+    const current = await readClassification(sql, example);
+    assert.deepEqual(current.suggestions.kinds, []);
+    assert.deepEqual(current.kinds, ["document"]);
+    assert.equal(current.pending, false);
   });
 });
