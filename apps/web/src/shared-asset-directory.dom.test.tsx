@@ -52,6 +52,60 @@ function asAsset(data: Sample): SavedAsset {
     status: "active", current_version: data.version, bytes: data.total_bytes, created_by_job_id: null, created_at: "" };
 }
 
+test("文件总数与已加载数区分，末页正好装满时不再请求空页", async t => {
+  const { root, click, button, document } = await setup(t);
+  const { FindingSharedAssets } = await import("./SharedAssetsPanel");
+  const page = t.mock.method(api, "findingSharedAssets", async (_: string, { offset = 0, limit = 50 }) => ({
+    offset, limit, counts: { exact: 100, suggested: 0, domains: {}, kinds: {}, platforms: {} },
+    items: Array.from({ length: limit }, (_, i) => ({ ...asAsset(preview(1)), id: String(offset + i) })),
+  }));
+  await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
+  assert.match(document.body.textContent!, /已加载 50 \/ 100 个文件/);
+  await click("加载更多");
+  assert.match(document.body.textContent!, /共 100 个文件/);
+  assert.equal(button("加载更多"), undefined);
+  assert.equal(page.mock.callCount(), 2);
+  assert.equal(document.activeElement?.getAttribute("data-asset-id"), "50");
+});
+
+test("翻页暂不可用保留上次结果，确认撤权后不再显示名称和数量", async t => {
+  const { root, click, document } = await setup(t);
+  const { FindingSharedAssets } = await import("./SharedAssetsPanel");
+  let requests = 0;
+  t.mock.method(api, "findingSharedAssets", async () => {
+    requests++;
+    if (requests === 1) return {
+      items: Array.from({ length: 50 }, (_, i) => ({ ...asAsset(preview(1)), id: String(i) })),
+      offset: 0, limit: 50, counts: { exact: 51, suggested: 0, domains: {}, kinds: {}, platforms: {} },
+    };
+    if (requests === 2) throw new AssetReadError("稍后重试。", "retry");
+    throw new AssetReadError("没有权限。");
+  });
+  await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
+  await click("加载更多");
+  assert.match(document.body.textContent!, /上次加载/);
+  assert.equal(document.activeElement?.textContent, "重试");
+  assert.match(document.body.textContent!, /订单.txt/);
+  await click("重试");
+  assert.match(document.body.textContent!, /没有权限/);
+  assert.doesNotMatch(document.body.textContent!, /个文件|订单.txt|暂时没有共享文件/);
+});
+
+test("确定值和建议分开计数，加载中不展示假零，重复选择不发送请求", async t => {
+  const { root, button, click } = await setup(t);
+  const { AssetDirectoryFilters } = await import("./components/AssetDirectoryFilters");
+  const change = t.mock.fn();
+  const filters = (loaded: boolean) => <AssetDirectoryFilters value={{ domains: ["mobile"] }}
+    counts={loaded ? { exact: 0, suggested: 2, domains: {}, kinds: {}, platforms: {} } : null} result="" onChange={change} />;
+  await act(async () => root.render(filters(false)));
+  assert.ok(button("精确匹配") && button("建议匹配"));
+  await act(async () => root.render(filters(true)));
+  await click("精确匹配 0");
+  assert.equal(change.mock.callCount(), 0);
+  await click("建议匹配 2");
+  assert.deepEqual(change.mock.calls[0]!.arguments, [{ domains: ["mobile"], match: "suggested" }]);
+});
+
 test("撤回选择后不移除他人的更正，核对新版后仍能按修订撤销", async (t) => {
   const { root, click, button, document } = await setup(t);
   const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");

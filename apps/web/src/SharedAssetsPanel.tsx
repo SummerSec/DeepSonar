@@ -2,8 +2,8 @@ import { DownloadSimple, Eye, File, PencilSimple, Trash, X } from "@phosphor-ico
 import { assetFacets } from "@deepsonar/shared-types";
 import { AssetDirectoryFilters } from "./components/AssetDirectoryFilters";
 import { SharedAssetUpload } from "./components/SharedAssetUpload";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, AssetReadError, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPolicy, type SharedAssetFilter } from "./api";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { api, AssetReadError, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPolicy, type SharedAssetFilter, type SharedAssetCounts } from "./api";
 import { facetText, formatBytes } from "./shared-asset-display";
 import { useAuth } from "./auth";
 import { SharedAssetDetailDrawer } from "./components/SharedAssetDetailDrawer";
@@ -54,13 +54,14 @@ function AssetRows({
       {assets.map((asset) => {
         const summary = asset.labels_json?.summary;
         const c = asset.classification;
-        const suggestions = [...c.suggestions.kinds, ...c.suggestions.domains, ...c.suggestions.platforms];
+        const suggestions = [...c.suggestions.domains, ...c.suggestions.kinds, ...c.suggestions.platforms];
         const confirming = pendingDeleteId === asset.id;
         return (
           <div key={asset.id} className="py-3 space-y-2">
             <div className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
               <button
                 type="button"
+                data-asset-id={asset.id}
                 onClick={() => onInspect(asset)}
                 className="min-w-0 text-left group"
               >
@@ -78,9 +79,9 @@ function AssetRows({
                 )}
                 <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-[var(--muted)]">
                   {c.kinds.length > 0 && <span title={facetText(c.kinds)}>{facetText(c.kinds, true)}</span>}
-                  <span title={facetText(c.domains)}>{facetText(c.domains, true) || (c.pending ? "待识别" : "领域未确定")}</span>
+                  <span title={facetText(c.domains)}>{facetText(c.domains, c.domains.length > 2) || (c.pending ? "待识别" : "领域未确定")}</span>
                   {c.platforms.length > 0 && <span title={facetText(c.platforms)}>{facetText(c.platforms, true)}</span>}
-                  {suggestions.length > 0 && <span title={facetText(suggestions)}>建议 · {facetText(suggestions, true)}</span>}
+                  {suggestions.length > 0 && <span title={facetText(suggestions)}>建议 · {facetText(suggestions, suggestions.length > 3)}</span>}
                   <span>{formatBytes(Number(asset.bytes))}</span>
                 </div>
               </button>
@@ -168,7 +169,11 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
   const [filter, setFilter] = useState<SharedAssetFilter>({});
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [hasMore, setHasMore] = useState(false);
+  const [counts, setCounts] = useState<SharedAssetCounts | null>(null);
+  const [retryMore, setRetryMore] = useState(false);
+  const section = useRef<HTMLElement>(null);
+  const moreButton = useRef<HTMLButtonElement>(null);
+  const focusNext = useRef<string | null>(null);
   const [loadError, setLoadError] = useState<AssetReadError | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -195,6 +200,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
     if (changed) {
       loaded.current = 0;
       setAssets([]);
+      setCounts(null);
       setPendingDeleteId(null);
     }
     setLoadError(null);
@@ -204,25 +210,29 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
       const offset = more ? loaded.current : 0;
       const count = more ? PAGE_SIZE : Math.max(PAGE_SIZE, loaded.current);
       const items: SharedAsset[] = [];
-      let full = false;
+      let nextCounts: SharedAssetCounts | null = null;
       while (items.length < count) {
         const params = { ...filter, limit: PAGE_SIZE, offset: offset + items.length };
         const page = findingId ? await api.findingSharedAssets(findingId, params)
           : projectId ? await api.projectSharedAssets(projectId, params) : await api.platformSharedAssets(params);
         if (request.current !== id) return;
         items.push(...page.items);
-        full = page.items.length === PAGE_SIZE;
-        if (!full) break;
+        nextCounts = page.counts;
+        if (!page.items.length || offset + items.length >= nextCounts[filter.match ?? "exact"]) break;
       }
+      if (more && moreButton.current === document.activeElement) focusNext.current = items[0]?.id ?? null;
       loaded.current = offset + items.length;
       setAssets((previous) => [...new Map([...(more ? previous : []), ...items].map((file) => [file.id, file])).values()]);
-      setHasMore(full);
+      setCounts(nextCounts);
     } catch (err) {
       if (request.current !== id) return;
       const failure = err instanceof AssetReadError ? err : new AssetReadError("目录暂时无法加载。", "retry");
       setLoadError(failure);
-      if (!failure.action || !more) { setAssets([]); loaded.current = 0; setHasMore(false); }
-      if (!failure.action) setSelected(null);
+      setRetryMore(more && !!failure.action);
+      if (!failure.action) {
+        setAssets([]); setCounts(null); loaded.current = 0;
+        setSelected(null); setPendingDeleteId(null);
+      }
     } finally { if (request.current === id) setLoading(false); }
   }, [projectId, findingId, filter]);
 
@@ -230,6 +240,12 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
     void loadPage(false);
     return () => { request.current++; };
   }, [loadPage, reload]);
+
+  useLayoutEffect(() => {
+    if (!focusNext.current) return;
+    section.current?.querySelector<HTMLButtonElement>(`[data-asset-id="${focusNext.current}"]`)?.focus({ preventScroll: true });
+    focusNext.current = null;
+  }, [assets]);
 
   function refresh() { setReload((n) => n + 1); }
   function saved(message: string) {
@@ -255,10 +271,12 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
 
   const filtered = !!(filter.query || filter.unclassified || assetFacets.some((key) => filter[key]?.length));
   const hasFacet = assetFacets.some((key) => filter[key]?.length);
-  const result = loading ? "正在加载…" : loadError ? "" :
-    `${hasFacet ? (filter.match ? "建议匹配 · " : "精确匹配 · ") : ""}已加载 ${assets.length} 个文件`;
+  const total = counts?.[filter.match ?? "exact"];
+  const hasMore = total !== undefined && loaded.current < total;
+  const result = loading ? "正在加载…" : total === undefined || (hasFacet && total === 0) ? "" :
+    assets.length === total ? `共 ${total} 个文件` : `已加载 ${assets.length} / ${total} 个文件`;
   return (
-    <section className={findingId ? "asset-directory mt-6" : "asset-directory ds-surface"} aria-label={findingId ? "Finding 只读工作包" : undefined}>
+    <section ref={section} className={findingId ? "asset-directory mt-6" : "asset-directory ds-surface"} aria-label={findingId ? "Finding 只读工作包" : undefined}>
       <div className={findingId ? "mb-2" : "ds-surface-head"}>
         <h2 className="ds-surface-title">{findingId ? "只读工作包" : platform ? "平台共享数据" : "共享文件"}</h2>
         {projectId && policy && !policyError && <label className="ds-check-label text-[13px]">
@@ -282,13 +300,13 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
         {notice && <div role="status" className="flex items-center justify-between gap-2 break-all text-[13px]">
           {notice}<button type="button" aria-label="关闭提示" className="ds-chip-btn" onClick={() => setNotice(null)}><X size={14} /></button>
         </div>}
-        <AssetDirectoryFilters value={filter} onChange={setFilter} result={result} />
-        {loadError && <div role="alert" className="ds-inline-alert">
-          {loadError.message}
-          {loadError.action && <button type="button" className="ds-chip-btn" onClick={() => void loadPage(assets.length > 0)}>重试</button>}
+        <AssetDirectoryFilters value={filter} onChange={setFilter} counts={counts} result={result} />
+        {loadError && !retryMore && <div role="alert" className="ds-inline-alert">
+          {loadError.message}{counts && " 仍显示上次加载的结果。"}
+          {loadError.action && <button type="button" className="ds-chip-btn" onClick={() => void loadPage(false)}>重试</button>}
         </div>}
         {!loading && !loadError && !assets.length && <p className="py-6 text-center text-[13px] text-[var(--muted)]">
-          {filter.match ? "没有其他建议匹配。" : hasFacet ? "没有已确定的匹配结果，可查看建议匹配。"
+          {filter.match ? "没有其他建议匹配。" : hasFacet && counts?.suggested ? `没有精确匹配，可查看 ${counts.suggested} 个建议匹配的文件。`
             : filtered ? "没有符合条件的文件，请调整或清空筛选。" : "暂时没有共享文件。"}
         </p>}
         <AssetRows assets={assets} writable={writable} pendingDeleteId={pendingDeleteId} busy={busy}
@@ -296,10 +314,12 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
           onEdit={(asset) => setSelected({ asset, editing: true })}
           onRequestDelete={(asset) => setPendingDeleteId((cur) => cur === asset.id ? null : asset.id)}
           onConfirmDelete={(asset) => void remove(asset)} onCancelDelete={() => setPendingDeleteId(null)} />
-        {hasMore && !loadError && assets.length > 0 && <div>
-          <button type="button" disabled={loading || busy} onClick={() => void loadPage(true)} className="ds-chip-btn min-h-11">
-            {loading ? "加载中…" : "加载更多"}
+        {hasMore && (!loadError || retryMore) && assets.length > 0 && <div className="flex flex-wrap items-center gap-2">
+          <button ref={moreButton} type="button" aria-disabled={loading || busy}
+            onClick={() => { if (!loading && !busy) void loadPage(true); }} className="ds-chip-btn min-h-11">
+            {loading ? "加载中…" : loadError ? "重试" : "加载更多"}
           </button>
+          {loadError && <span role="alert" className="ds-inline-alert flex-1">{loadError.message} 仍显示上次加载的结果。</span>}
         </div>}
       </div>
       {selected && <SharedAssetDetailDrawer

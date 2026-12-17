@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { Funnel, X } from "@phosphor-icons/react";
 import { assetCategoryNames, assetFacets, type AssetFacet } from "@deepsonar/shared-types";
-import type { SharedAssetFilter } from "../api";
+import type { SharedAssetCounts, SharedAssetFilter } from "../api";
 import { facetNames, facetText, facetValues } from "../shared-asset-display";
 import { SearchableMultiSelect, SearchableSelect } from "../SearchableSelect";
 import { FilterBar } from "./FilterBar";
 
-export function AssetDirectoryFilters({ value, onChange, result }: {
-  value: SharedAssetFilter; onChange: (next: SharedAssetFilter) => void; result: string;
+export function AssetDirectoryFilters({ value, onChange, counts, result }: {
+  value: SharedAssetFilter; counts: SharedAssetCounts | null; onChange: (next: SharedAssetFilter) => void; result: string;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [keyword, setKeyword] = useState(value.query ?? "");
@@ -57,17 +57,20 @@ export function AssetDirectoryFilters({ value, onChange, result }: {
           </button>
         </div>
         {assetFacets.some((key) => value[key]?.length) && <div className="flex flex-wrap gap-1.5" role="group" aria-label="匹配方式">
-          <button type="button" className="ds-chip-btn" aria-pressed={!value.match}
-            onClick={() => onChange({ ...value, match: undefined })}>精确匹配</button>
-          <button type="button" className="ds-chip-btn" aria-pressed={value.match === "suggested"}
-            onClick={() => onChange({ ...value, match: "suggested" })}>建议匹配</button>
+          <button type="button" className="ds-chip-btn min-h-11 tabular-nums" aria-pressed={!value.match}
+            onClick={() => value.match && onChange({ ...value, match: undefined })}>精确匹配{counts && ` ${counts.exact}`}</button>
+          <button type="button" className="ds-chip-btn min-h-11 tabular-nums" aria-pressed={value.match === "suggested"}
+            onClick={() => !value.match && onChange({ ...value, match: "suggested" })}>建议匹配{counts && ` ${counts.suggested}`}</button>
         </div>}
         {!expanded && applied.length > 0 && <small className="text-[var(--muted)]">{applied.join(" · ")}</small>}
       </div>
       {expanded && assetFacets.map((key) => (
         <SearchableMultiSelect key={key} value={value[key] ?? []} onChange={(selected) => select(key, selected)}
           label={facetNames[key]} placeholder="全部"
-          options={facetValues[key].map((item) => ({ value: item, label: assetCategoryNames[item] }))} />
+          options={facetValues[key].map((item) => ({
+            value: item, label: assetCategoryNames[item],
+            hint: counts ? `已确定 ${counts[key][item] ?? 0} 个文件` : undefined,
+          }))} />
       ))}
       {expanded && <SearchableSelect label="未确定" placeholder="不限" searchable={false}
         options={assetFacets.map((key) => ({ value: key, label: `${facetNames[key]}未确定` }))}

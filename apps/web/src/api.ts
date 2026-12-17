@@ -352,7 +352,8 @@ export interface SharedAssetPolicy {
   updated_at?: string;
 }
 
-export interface SharedAssetPage { items: SharedAsset[]; limit: number; offset: number }
+export type SharedAssetCounts = Record<AssetFacet, Record<string, number>> & { exact: number; suggested: number };
+export interface SharedAssetPage { items: SharedAsset[]; limit: number; offset: number; counts: SharedAssetCounts }
 
 export interface CanvasNode {
   id: string;

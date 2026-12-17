@@ -127,6 +127,8 @@ html[data-color-scheme] .searchable-select-popup .searchable-select-popup-search
 @container filters (max-width: 18rem) {
   .filter-bar .filter-bar-fields:has(> .asset-search) { grid-template-columns: minmax(0, 1fr); }
 }
+/* 分项数量只显示在菜单中，选中后保持筛选框等高。 */
+.asset-directory .filter-bar .searchable-select-trigger-hint { display: none; }
 .asset-directory :is(.ds-chip-btn, .ds-primary-btn) { min-height: 44px; justify-content: center; }
 .asset-directory .ds-chip-btn[aria-pressed=true] {
   color: var(--text-strong);
