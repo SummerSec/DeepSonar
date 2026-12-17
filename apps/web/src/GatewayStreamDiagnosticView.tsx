@@ -6,7 +6,7 @@ export interface GatewayStreamFailureDiagnostic {
   workload: "main" | "observational_memory" | "unknown";
   http_status: number | null;
   gateway_reason: string;
-  category: "upstream_error" | "stream_truncated" | "malformed_json" | "other_stream_diagnostic" | "unknown";
+  category: "upstream_queue_reported" | "upstream_error" | "stream_truncated" | "malformed_json" | "other_stream_diagnostic" | "unknown";
   protocol: string | null;
   sse: boolean | null;
   observed_bytes: number | null;
@@ -21,6 +21,7 @@ export interface GatewayStreamFailureDiagnostic {
 }
 
 const CATEGORY_LABELS: Record<GatewayStreamFailureDiagnostic["category"], string> = {
+  upstream_queue_reported: "上游提示排队，执行情况未知",
   upstream_error: "上游报错",
   stream_truncated: "流截断",
   malformed_json: "非法 JSON",
@@ -71,7 +72,7 @@ export function GatewayStreamDiagnosticView({ diagnostic }: { diagnostic?: Gatew
             <p>
               工作负载：{WORKLOAD_LABELS[diagnostic.workload]} · 协议：{diagnostic.protocol ?? "未记录"}
               {diagnostic.sse === true ? "（SSE）" : diagnostic.sse === false ? "（非 SSE）" : ""}
-              {diagnostic.http_status !== null ? ` · HTTP ${diagnostic.http_status}` : ""}
+              {diagnostic.http_status !== null ? ` · 网关收到 HTTP ${diagnostic.http_status}` : ""}
               {diagnostic.request_no !== null ? ` · 第 ${diagnostic.request_no} 次请求` : ""}
             </p>
             <p>

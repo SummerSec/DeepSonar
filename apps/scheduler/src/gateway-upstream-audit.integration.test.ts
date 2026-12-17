@@ -32,9 +32,16 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
     ]);
     const { sql } = db;
     const app = Fastify();
+    let queueBody: Record<string, unknown> | null = null;
+    let calls = 0;
     let mode: "plain" | "text" | "gzip" | "truncate" | "sse_upstream_error" | "sse_truncated" | "sse_invalid_json" | "sse_complete" = "plain";
     const upstream = http.createServer((req, res) => {
       req.resume();
+      calls++;
+      if (queueBody) {
+        res.writeHead(406, { "content-type": "application/json" }).end(JSON.stringify(queueBody));
+        return;
+      }
       if (mode === "sse_upstream_error") {
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.end(`data: ${JSON.stringify({ type: "response.failed", response: { error: { message: marker } } })}\n\n`);
@@ -344,6 +351,54 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
       assert.equal(diag.final_usage_seen, false);
       assert.equal(JSON.stringify(diag).includes(marker), false, "诊断不得包含任何上游响应正文");
     }
+
+    // #1665: prior successful usage is retained. Provider claims of a query
+    // handle or no-start are not scheduler receipts and cannot enable replay.
+    for (const [type, fields, queued] of [
+      ["NotAcceptable", {}, false],
+      ["WaitingInLine", {}, true],
+      ["WaitingInLine", { queue_id: marker, queryable: true }, true],
+      ["WaitingInLine", { started: false, retryable: true }, true],
+    ] as const) {
+      const job = await createJob();
+      mode = "sse_complete";
+      const success = await sendResponsesSse(job.id);
+      assert.equal(success.res.statusCode, 200);
+      queueBody = { error: { code: "406", type, message: marker, ...fields } };
+      const before = calls;
+      const captured = await (async () => {
+        console.error = (...args: unknown[]) => { logs.push(args.map(String).join(" ")); };
+        try { return await sendResponsesSse(job.id, success.plaintext); }
+        finally { console.error = originalError; }
+      })();
+      const { res } = captured;
+      assert.equal(res.statusCode, 406);
+      assert.equal(res.body, JSON.stringify(queueBody));
+      queueBody = null;
+      const audit = await auditFor(job.id);
+      assert.equal(audit.after_json.code, queued ? "gateway_upstream_queue_reported" : "gateway_upstream_rejected");
+      assert.equal(JSON.stringify(audit).includes(marker), false);
+      const read = await readAudits(job.id, readerToken.plaintext);
+      assert.equal(read.json().items[0].code, audit.after_json.code);
+      const ledger = await sql`SELECT l.settlement_status, l.total_tokens, e.status, e.replay_policy
+        FROM job_usage_ledger l JOIN job_attempt_effects e ON e.job_id=l.job_id AND e.effect_id=l.effect_id
+        WHERE l.job_id=${job.id} ORDER BY e.step, e.created_at`;
+      assert.deepEqual(ledger.map(row => [row.settlement_status, row.status]), [["settled", "settled"], ["unknown", "unknown"]]);
+      assert.equal(Number(ledger[0]!.total_tokens), 15);
+      assert.equal(ledger[1]!.replay_policy, "never");
+      await sql`UPDATE job_attempts SET status='failed', finished_at=now() WHERE id=${job.attemptId}`;
+      await sql`UPDATE jobs SET status='failed', finished_at=now() WHERE id=${job.id}`;
+      const row = await detailApp.inject({ method: "GET", url: `/jobs/${job.id}`,
+        headers: { authorization: `Bearer ${readerToken.plaintext}` } });
+      const diag = row.json().gateway_stream_diagnostic;
+      assert.equal(diag.http_status, 406);
+      assert.equal(diag.category, queued ? "upstream_queue_reported" : "upstream_error");
+      assert.equal(diag.ledger_settlement_status, "unknown");
+      assert.doesNotMatch(JSON.stringify(diag), /synthetic-upstream-body-marker|WaitingInLine/);
+      assert.equal(calls, before + 1);
+    }
+    assert.match(logs.join("\n"), /gateway_upstream_queue_reported/);
+    assert.doesNotMatch(logs.join("\n"), /synthetic-upstream-body-marker|WaitingInLine/);
 
     // 先失败后成功：请求 1 为 upstream_error，请求 2 为完整 response.completed；
     // 随后若 Attempt 因其他原因失败，不得挪用请求 1 的 upstream_error。

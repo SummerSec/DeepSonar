@@ -3,6 +3,8 @@
  * Historical diagnostics are distinct from host-authorized current actions.
  */
 
+import type { GatewayStreamFailureDiagnostic } from "../GatewayStreamDiagnosticView";
+
 export const REPAIR_CATEGORIES = [
   "model_correctable",
   "transient_retryable",
@@ -121,7 +123,29 @@ export function classifyRepairCategory(input: {
   return "permanent_failure";
 }
 
+function gatewayObservation(error: string, diagnostic?: GatewayStreamFailureDiagnostic | null): string | null {
+  const main = diagnostic?.match_status === "matched" && diagnostic.workload === "main" ? diagnostic : null;
+  if (main?.category === "upstream_queue_reported") {
+    return "上游提示模型正在排队。是否已执行或计费仍未知，请让管理员在提供方核对原请求，平台不会自动重发。";
+  }
+  if (main?.http_status === 406) {
+    return "网关收到 HTTP 406 拒绝，未确认排队。请核对模型和请求格式，再向提供方确认是否执行或计费。";
+  }
+  // Older attempts have no structured status. Describe the client observation
+  // separately, without upgrading its message to a gateway or billing fact.
+  if (main?.http_status == null && /DevEco Code: .{0,160}in position [0-9]{1,10} of the queue[.].{0,100}\(HTTP 406\)/iu.test(error)) {
+    return "客户端提示模型排队（HTTP 406），网关未确认排队状态。请让管理员核对原请求的执行和计费记录。";
+  }
+  if (diagnostic?.client_error_category !== "malformed_sse_json" && !/malformed server-sent event JSON/iu.test(error)) return null;
+  const observed = main?.category === "stream_truncated" ? "网关收到的响应提前结束。"
+    : main?.category === "upstream_error" ? "网关在末次请求中记录到上游报错。"
+    : main?.category === "malformed_json" ? "网关也检测到无效 JSON。"
+    : "网关没有可确认的对应原因。";
+  return "Pi 无法解析模型返回的数据流。" + observed + "请先核对原请求的输出和用量，避免重复执行。";
+}
+
 export function projectRepairFeedback(input: {
+  gatewayDiagnostic?: GatewayStreamFailureDiagnostic | null;
   status?: string | null;
   error?: string | null;
   stage?: string | null;
@@ -144,6 +168,7 @@ export function projectRepairFeedback(input: {
     canRecover: current?.allowed_actions.includes("request_recovery"),
   });
   const { code, message } = parseErrorCode(input.error);
+  const observation = input.status === "failed" ? gatewayObservation(message, input.gatewayDiagnostic) : null;
   const unknownViews: RepairUnknownEffect[] = unknownEffects.map((effect) => ({
     effect_id: effect.effect_id ?? null,
     effect_kind: effect.effect_kind ?? null,
@@ -153,24 +178,24 @@ export function projectRepairFeedback(input: {
     }),
   }));
   return {
-    summary: hasUnknownEffects || current?.allowed_actions.includes("reconcile_effects")
+    summary: observation ?? (hasUnknownEffects || current?.allowed_actions.includes("reconcile_effects")
       ? "这次运行还有未核实的执行结果，需要维护者检查。"
       : input.status === "running" && current?.allowed_actions.includes("correct_proposal") ? "当前执行可以提交修正。"
       : input.status === "timeout" ? "这次运行因超时结束。"
       : input.status === "orphan" ? "这次运行失去连接，已经结束。"
       : ["failed", "cancelled", "succeeded"].includes(input.status ?? "") ? "这次运行已结束。"
-      : "当前执行遇到了问题，请查看运行记录。",
+      : "当前执行遇到了问题，请查看运行记录。"),
     category,
     stage: input.stage ?? (input.status ? `job.${input.status}` : null),
-    field_path: extractFieldPath(input.error),
+    field_path: observation ? null : extractFieldPath(input.error),
     expected: expectedShape(category, code),
-    observed: message || null,
+    observed: observation ? null : message || null,
     accepted_effects: aggregateSettledEffects(input.acceptedEffects ?? []),
     unknown_effects: unknownViews,
     alternatives: alternativesFor(category),
     remaining_budget: input.remainingBudget ?? null,
     next_step: nextStepFor(category, unknownViews),
-    source_error: input.error ?? null,
+    source_error: observation ? null : input.error ?? null,
   };
 }
 

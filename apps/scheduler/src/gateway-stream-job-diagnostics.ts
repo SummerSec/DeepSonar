@@ -27,6 +27,7 @@ const FAILED_ATTEMPT_STATUSES = new Set(["failed", "timeout", "orphan", "interru
 const GATEWAY_STREAM_CONFLICT_PROBE_LIMIT = 2;
 
 export type GatewayStreamDiagnosticCategory =
+  | "upstream_queue_reported"
   | "upstream_error"
   | "stream_truncated"
   | "malformed_json"
@@ -48,6 +49,7 @@ export interface GatewayUsageUnconfirmedAuditRow {
   protocol: string | null;
   sse: boolean | null;
   reason: UsageScanReason;
+  queue_reported: boolean;
   observed_bytes: number | null;
   scanned_frames: number | null;
   final_usage_seen: boolean | null;
@@ -136,6 +138,8 @@ export function projectGatewayUsageUnconfirmedAudit(value: unknown, at: unknown)
     protocol,
     sse,
     reason,
+    queue_reported: value.queue_reported === true && reason === "upstream_error"
+      && (httpStatus === 406 || httpStatus === 429),
     observed_bytes: observedBytes,
     scanned_frames: scannedFrames,
     final_usage_seen: finalUsageSeen,
@@ -237,7 +241,7 @@ export function correlateGatewayStreamFailureDiagnostic(input: {
     workload: audit.workload,
     http_status: audit.http_status,
     gateway_reason: audit.reason,
-    category: classifyGatewayStreamCategory(audit.reason),
+    category: audit.queue_reported ? "upstream_queue_reported" : classifyGatewayStreamCategory(audit.reason),
     protocol: audit.protocol,
     sse: audit.sse,
     observed_bytes: audit.observed_bytes,

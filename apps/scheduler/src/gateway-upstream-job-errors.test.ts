@@ -50,3 +50,11 @@ test("#1346 非 UUID 的关联标识降级为 null，但保留平台稳定码", 
   assert.equal(row?.code, "gateway_upstream_rejected");
   assert.equal(row?.at, "2026-12-02T01:02:03.000Z");
 });
+
+test("#1665 only completed observations of 406/429 may carry a queue hint", () => {
+  const row = { code: "gateway_upstream_queue_reported", status: 406, body_state: "observed" };
+  assert.equal(projectGatewayUpstreamError(row, AT)?.code, row.code);
+  assert.equal(projectGatewayUpstreamError({ ...row, status: 429 }, AT)?.code, row.code);
+  assert.equal(projectGatewayUpstreamError({ ...row, status: 503 }, AT), null);
+  assert.equal(projectGatewayUpstreamError({ ...row, body_state: "incomplete" }, AT), null);
+});
