@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-16
+> 同步日期：2026-12-17
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -336,10 +336,11 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 - **人用筛选（FR-ASSET-004）**。三个目录均接受 `domains`、`kinds`、`platforms` 重复枚举参数，以及指定单个维度的 `unclassified`。同维度取并集、不同维度和关键词取交集。未确定和同一维度具体值不能同时传。先按范围筛选，再分页。列表返回有效集合、`classification.suggestions` 和修订，当前详情另给依据和人工更正。历史预览没有这些字段。
 - **文件详情**。`GET /shared-assets/:id` 要求 `assets:read`，只查当前活跃版元数据和分类依据，不读取原件。`origin` 是资产创建来源，`version_origin` 是当前版本来源。平台文件受原有项目策略限制。
 - **匹配方式**。默认只查有效集合，集合为空即未确定。`match=suggested` 至少要选一个具体分类。在范围、关键词及未确定条件不变的前提下，每个已选维度可由有效值或建议满足，但剔除所有维度均精确命中的文件。
+- **目录计数**。列表和计数来自同一次查询。`counts.exact`、`counts.suggested` 分别给出分页前两组的文件数。即使偏移量超出最后一项，仍返回计数和空数组。`counts.domains`、`counts.kinds`、`counts.platforms` 保留作用域、关键词、未确定条件及其他维度的精确限制，忽略本维度的具体多选。只输出非零的已确定分类，分项可能重叠。列表未获授权时不返回计数。
 - **新建文件**。三个目录的上传请求以 `X-Asset-Key` 传相对路径，层级用正斜杠分隔。中文路径须采用 UTF-8 百分号编码并提供 `X-Asset-Key-Encoding: percent`。
 - **历史附件（#1649）**。`GET /canvases/:id/messages/:messageId/attachments/:versionId/preview` 和同路径的 `/content` 同时要求 `tasks:read` 与 `assets:read`。校验原消息、项目文件版本及完整原件后，允许从已有引用复查归档版。预览返回消息保存的文件名、版本、SHA-256 和有界文本或二进制提示。下载响应头 `X-Shared-Asset-Version-Id` 标明本次版本。提交响应前复核状态。读取名额已满时返回 `503 asset_read_busy` 和 `Retry-After`。详见[响应与失败语义](../SHARED_ASSET_BLOB_STORE.md#按原消息查阅附件1649)。
 - **修改**。`PATCH /shared-assets/:id` 同时核对 `expected_version` 和 `expected_metadata_etag`。仅改说明或标签不推进内容版本，修改内容时追加不可变版本并复核配额。过期写入返回 `409`。删除无引用的资产可移除元数据，有 Job 或消息引用则归档。隔离资产拒绝归档和删除。修改要求 `assets:write`，平台资产还须管理员身份。编辑、更正和单独上传新版均另要求 `assets:read`，缺少该权限时在比较内容前统一返回 `403 ASSETS_READ_REQUIRED`。编辑、归档、删除与各自审计同事务提交。
-- **内容与更正（FR-ASSET-004）**。`PATCH /shared-assets/:id/classification` 只传 `version_id`、`expected_classification_revision` 和 `classification_changes`，禁止与正文或标签混写。每个维度提交完整 `add` 和 `remove` 集合，传 `null` 恢复自动判断。单独上传新版本用 `POST /shared-assets/:id/versions`，正文为 `application/octet-stream`，必传 `X-Expected-Version`，可传 `X-Asset-Content-Type`。在事务外识别并准备内容，提交时复核当前版并保留最新说明。详见[管理契约](../../apps/scheduler/src/domains/shared-assets/management-contract.ts)及[冲突处理](../SHARED_ASSET_BLOB_STORE.md#目录分类和更新)。
+- **内容与更正（FR-ASSET-004）**。`PATCH /shared-assets/:id/classification` 只传 `version_id`、`expected_classification_revision` 和 `classification_changes`，禁止与正文或标签混写。每个维度提交完整 `add` 和 `remove` 集合，传 `null` 恢复自动判断。单独上传新版本用 `POST /shared-assets/:id/versions`，正文为 `application/octet-stream`，必传 `X-Expected-Version`，可传 `X-Asset-Content-Type`。识别和内容准备位于版本提交事务之外。提交时复核权限与当前版，保留最新说明。分类条件写入落空也返回 `409 asset_classification_conflict` 和实际 `classification_revision`。详见[管理契约](../../apps/scheduler/src/domains/shared-assets/management-contract.ts)及[冲突处理](../SHARED_ASSET_BLOB_STORE.md#目录分类和更新)。
 - **Job Control API**：`publish_shared_asset` 支持可选 `summary`（1–200 字符，落入 `labels.summary`）；`list_shared_assets` 在冻结快照内支持 `query`、`labels` 与 `sort`（`key` / `newest`），目录投影 `summary` 与 `updated_at`，不扩大只读授权边界。详见[共享资产专题](../SHARED_ASSET_BLOB_STORE.md)。
 
 ### Skill 条件建议接口（#778）

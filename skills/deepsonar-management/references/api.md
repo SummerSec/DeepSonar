@@ -1,7 +1,7 @@
 # DeepSonar Management API 契约
 
 > 状态：当前集成分支 API 参考；字段与授权以运行时 schema 和宿主实现为准，未验收范围明确保留。
-> 同步日期：2026-12-16
+> 同步日期：2026-12-17
 
 > **权威机器可读 schema（运行时）**：调度器提供以下豁免鉴权端点，优先以此为准。
 > - `GET /openapi.json` — OpenAPI 3.0.3 完整 JSON
@@ -136,6 +136,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | POST | /shared-assets/:id/archive | assets:write | 保留原引用和版本，拒绝归档隔离资产。平台资产另需管理员权限 |
 
 人用目录中，`domains`、`kinds`、`platforms` 可重复传入[枚举值](../../../packages/shared-types/src/asset-classification.ts)。同一维度任一命中即可，不同维度和关键词同时约束结果。`unclassified` 取一个维度名，不能同时指定该维度值。列表返回有效分类、`classification.suggestions` 和修订，当前版详情另给判断依据和更正集合。默认精确匹配不计建议。指定具体分类后可传 `match=suggested`，只列需要建议才能命中的文件。仅有建议的维度仍属未确定。
+分页前的精确与建议匹配数分别见 `counts.exact` 和 `counts.suggested`，按当前匹配方式判断是否还有下一页。`counts.domains`、`counts.kinds`、`counts.platforms` 在其他条件下统计各已确定选项，忽略本维度的具体多选，不列零值。多领域文件可重复出现在分项里，不能将分项相加当作文件数。
 
 - 新建时用 `x-asset-key` 提交相对路径，用正斜杠分隔目录，正文为原始字节。含中文时将路径做 UTF-8 百分号编码并携带 `X-Asset-Key-Encoding: percent`。同名不覆盖。
 - JSON 编辑须带 `expected_version` 与 `expected_metadata_etag`。分类更正仅带 `version_id`、`expected_classification_revision`、`classification_changes`，不得混写正文和说明。每个维度提交完整的 `add` 和 `remove` 数组，传 `null` 恢复自动判断。

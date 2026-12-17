@@ -1,7 +1,7 @@
 # DeepSonar Design
 
 > 状态：**当前主线 as-built 执行摘要与演进边界**。实现、工程验收与独立质量分开记录。
-> 同步日期：2026-12-16
+> 同步日期：2026-12-17
 > **事实入口**：本文为架构执行摘要；详细规格与专题按 [架构归属表](docs/architecture/README.md) 定位，专题状态见 [`docs/README.md`](docs/README.md)，长期 AI-native 演进方案见 [`docs/AI_NATIVE_TRUSTED_KERNEL.md`](docs/AI_NATIVE_TRUSTED_KERNEL.md)。实现事实以代码、[`database/schema.sql`](database/schema.sql)、OpenAPI 和测试为准；规范违约记录为缺陷，不改写规范迎合 bug。
 >
 > **质量验收与历史范围边界**：常规开发按 [`AGENTS.md#豁免范围`](AGENTS.md#豁免范围)不要求生产部署与真实模型试验，但非模型质量验收原则上不豁免。2026-11-01/02 的独立标注、留出集、后续质量门、Host 外部证据认证/当前证书、CAS 晋升和公开强关系暂缓决定仅限 **v0.6.3 / v0.6.4** 历史发布窗口，不作为后续 PR/发布的长期豁免。工程验收以最终 SHA 在 GitHub Actions 的全部适用检查实际全绿为准；质量效果如实保持 `unknown` / `not_evaluated`，强关系保持 `published=false`，**工程完成不等于质量通过**。
@@ -368,7 +368,7 @@ Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。�
 
 | 方向 | 当前状态（as-built） | 开放演进 / 待补边界 |
 | --- | --- | --- |
-| 共享文件目录（FR-ASSET-004） | [项目数据与平台共享数据](docs/SHARED_ASSET_BLOB_STORE.md#目录分类和更新)可按领域、资料类型和适用平台查找同一版本。建议与精确结果分开，有读写权限的用户可更正或撤销。内容变化追加新版，重新判断。 | 识别准确率未经独立评测。分类不授予读取权限，不影响作业挂载、历史引用或项目包。 |
+| 共享文件目录（FR-ASSET-004） | [项目数据与平台共享数据](docs/SHARED_ASSET_BLOB_STORE.md#目录分类和更新)可按领域、资料类型和适用平台查找同一版本。精确和建议分别计数，有读写权限的用户可更正或撤销。上传先预留配额，提交时重验权限。内容变化追加新版，重新判断。 | 识别准确率未经独立评测。分类不授予读取权限，不影响作业挂载、历史引用或项目包。 |
 | 共享资产与工作区快照（#871 / #1489 / #1512） | 单文件 `shared_assets` 与 Canvas 级三类只读工作区快照（schema 88：`source_baseline`、`build_and_index_cache`、`analysis_context`；统一权限判定、撤销阻断新交付、持久化前凭据/路径硬拒、独立复核角色禁读 `analysis_context` 与 maker `build_and_index_cache`、多卷 `:ro` 挂载、三层回收含 CAS blob GC、任务运行页 Web 管理面板与合成 benchmark manifest）已落地 | Kubernetes 只读多挂与真实模型/真实仓库召回收益未实测（`unknown`） |
 | 形式化漏洞验证（#1493 / #1553 / #1581） | 常驻 `deepsonar-vulnology serve` 客户端、Verify 桥接门禁、默认观察兼容模式与 Prometheus 指标、`Dockerfile.scheduler` `node:24-bookworm-slim` 内置构建、Web/Report 只读投影已落地 | 默认切硬门（`ENFORCE=true`）待真实任务观察期数据；独立复核内核（如 `nanoda`）与真实误报拦截收益保持 `unknown` |
 | 架构治理（#741） | 编号规格、十二视图、追溯矩阵、[ADR 索引](docs/architecture/adr/README.md)与文档同步 Skill 已接入 CI 门禁 | 语义一致性与可变数字仍须人工逐条复核 |

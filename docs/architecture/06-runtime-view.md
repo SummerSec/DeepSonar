@@ -1,7 +1,7 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2026-12-16
+> 同步日期：2026-12-17
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -357,6 +357,13 @@ PostgreSQL 生命周期夹具通过真实 `closeVerifyRound` 事务覆盖 0 下�
 - **预算核验边界**：预算来源须核对原版本/拒绝结果、Job-scoped receipt ID、同 Job dedup 与 Attempt 绑定，并验证原 repair owner 授权当前执行，不按未知状态或外来历史计数。不新增模型 stop operation、服务、定时工作流或账本，不把资源清理当作用量或成功证据，也不使用 directed grant 停止 target；已接受 human/完成、人工等待与不确定用量予以保留，失败项轮转至后续 tick 重核。
 
 详细边界与注意力评审见[Kernel 平台门禁出口](../AGENT_REPAIR_LIFECYCLE.md#kernel-平台门禁出口1002-p0-3)。真实 Reaper/SQL/Control 拒绝与隔离历史回归接入 `ci:integration:completion-recovery`（工程验收以最终 SHA 的 GitHub Actions 为准，不代表原 P0-3 全部交付）。
+
+### 共享文件的维护与中断恢复（FR-ASSET-004）
+
+[平台维护门](../../apps/scheduler/src/index.ts)开启时启动[预留回收](../../apps/scheduler/src/domains/shared-assets/upload-storage.ts)和[分类补算](../../apps/scheduler/src/domains/shared-assets/classification-backfill.ts)。停止时取消后续轮次，已开始的事务仍按其提交结果对账。
+
+- 原件在上传预留的行锁下写入。进程中断或提交结果未知时，先查预留和原件索引，再决定能否删除本次独占副本。回收跳过正在使用的预留，单个后端错误不阻断其他文件。未确认删除的副本继续计入配额。
+- 分类补算在事务外读取原件，逐版提交。单个版本读取失败或事务冲突只计入跳过数，继续处理同批文件。只对未完成项作有限重试，用户可以照常按文件名查找。
 
 ## 非正常路径
 

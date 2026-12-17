@@ -1,18 +1,21 @@
 # Shared Asset BlobStore
 
 > 状态：**as-built（#41/#158/#871/#1039/#1144/#1489/#1512/#1649）**；索引见 [`README.md`](README.md)。
-> 同步日期：2026-12-16
+> 同步日期：2026-12-17
 
 共享资产采用**元数据存 PostgreSQL、字节存可插拔 BlobStore** 的分层存储方案：
 
 - **数据库**：`shared_assets`、`shared_asset_versions`、`shared_asset_blobs`（记录 `content_sha256` 与逻辑路径 `blob_uri`）。
-- 目录另用 `shared_asset_version_classifications` 保存版本对应的自动建议和人工更正。
+- 目录另用 `shared_asset_version_classifications` 保存版本对应的自动建议和人工更正。`shared_asset_uploads` 记录本次上传的预留编号、归属范围、摘要、字节数和清理期限。
 - **字节数据**：不写入 Postgres JSONB、Canvas 或 Graph YAML。
 - **逻辑键（与后端无关）**：
 
 ```text
 shared-assets/sha256/<first-2-hex>/<64-hex-sha256>
+shared-assets/sha256/<first-2-hex>/<64-hex-sha256>.<upload-uuid>
 ```
+
+共享文件的物理键由 `shared_asset_blobs.blob_uri` 决定。新上传的独占副本将完整摘要与预留编号放在同一键中。已有原件可直接复用登记的键。同内容只能登记一个索引，读取时不能用摘要拼出路径，也不在两种键之间试读。
 
 Job 快照精确绑定 `version_id` 与 `content_sha256`，切换存储后端不会改变冻结 Job 的语义。
 
@@ -98,7 +101,7 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 ## 运行时行为
 
-1. **上传 / Agent 发布**：HTTP 上传或 Agent 调用 `publish_shared_asset`（支持可选 `summary` 摘要，落入 `labels.summary`）→ Scheduler 读取 `/workspace/...` → BlobStore 按 CAS 键写入（`put`）→ 写入 Postgres 元数据。
+1. **写入文件**。创建文件与更新内容共用[上传预留](../apps/scheduler/src/domains/shared-assets/upload-storage.ts)。先核算已提交版本及在途字节，再准备内容，最后由版本事务发布。不可见的暂存副本没有下载入口。
 2. **人工查阅与修改**。项目「数据」页位于 `/projects/:projectId/data`。普通目录只列出活跃资产，`query` 可匹配逻辑键和标签。消息中可以直接打开原附件。
    - `PATCH /shared-assets/:id` 要求内容版本和元数据校验值同时匹配。只改说明和标签时原地更新，改正文时创建不可变新版本并复查配额。
    - `DELETE /shared-assets/:id` 在无引用时删除资产元数据，保留内容供后续回收。有作业或消息引用时转为归档。隔离资产拒绝归档和删除，无论是否存在历史引用。
@@ -106,6 +109,14 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 3. **Job 准备**：Job provision → BlobStore `materializeLocal`（S3 模式下载至 `BLOB_S3_CACHE_DIR`）→ 写入命名卷并以只读（`:ro`）挂载至 `/workspace/.deepsonar/shared`，同时在目录清单中投影 `summary` 与 `updated_at`。
 
 数据库中的 `blob_uri` 始终保存逻辑 CAS 路径；设置 `BLOB_S3_PREFIX` 后，桶内实际对象键为 `BLOB_S3_PREFIX` 与该逻辑路径的拼接。
+
+### 上传、提交与清理
+
+- 在平台、项目或单项范围锁下，先把同一范围所有版本和未释放预留的字节相加。配额不足时直接拒绝，不写入对象。预留完成后释放范围锁，存储读写只持有该条预留的行锁。共享同一份原件的不同版本各自计入配额。
+- [提交复核](../apps/scheduler/src/domains/shared-assets/write-access.ts)按当前令牌或会话重验权限。创建要求写入权，修改已有内容、说明或分类要求同时可读可写。平台文件另查管理员身份和绑定项目的共享开关。授权行的共享锁保留到事务结束。若撤权先提交，拒绝变更，不透露内容或历史提示。
+- 当前版本、分类和人工写入的成功审计在同一事务提交。索引按摘要唯一。并发写入同一内容时，后来的提交采用已登记原件，单独清理本次多余副本。失败或提交结果未知时先查账。清理仅针对预留对应且未被登记的独占键，未确认删除前继续占用配额。
+- 维护门开启时检查超时预留，之后按[回收周期](../apps/scheduler/src/domains/shared-assets/upload-storage.ts)复查。过期时间见[表定义](../database/schema.sql)。清理跳过仍在写入的对象，单个错误不影响同轮其他文件。对象存储开启版本保留时，旧对象版本的物理占用仍按存储端策略处理。
+- [并发与失败测试](../apps/scheduler/src/shared-asset-consistency.integration.test.ts)覆盖配额拒绝、并发更新、同摘要复用、审计失败、重连存储后回收及提交前撤权。测试均使用隔离数据库和合成文件。
 
 ### 目录分类和更新
 
@@ -121,6 +132,8 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 白盒、黑盒和灰盒描述任务的工作条件。它们不作为文件分类。分类只用于查找，不增加读写权限，不改变任何作业的冻结目录、任务挂载、消息附件、报告引用或项目包。带原件导入的历史引用继续按归档规则查阅。
 
 **精确匹配和建议匹配**
+
+目录的 `counts.exact` 和 `counts.suggested` 分别表示两组在分页前的文件数，空页也保留计数。`counts.domains`、`counts.kinds`、`counts.platforms` 分别统计领域、资料类型和适用平台的确定值。每一项保留其他条件并忽略本维度的具体多选。未列出的值为零。一个文件可以出现在多个领域，联合检索只返回一次。加载失败不会把数量显示为零。翻页暂时失败时在原处重试，确认失去权限时清空文件、数量与详情。
 
 精确匹配只查已确定的分类。首版的自动规则尚未通过独立质量评测，因此只有人工添加的值进入精确结果。有建议但没有确定值的维度仍属“未确定”。选中至少一个具体分类后，可切换到“建议匹配”。同一文件不会同时出现在两组结果中。
 
@@ -138,11 +151,11 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 - [识别规则](../apps/scheduler/src/domains/shared-assets/recognition.ts)只在限定字节数内处理完整输入。它们核对部分 JSON 清单、文本结构、PDF 标志和小型 ZIP 目录，不读取压缩条目正文，不执行或外发文件。具体上限见该文件及[文本预览上限](../apps/scheduler/src/domains/shared-assets/preview.ts)。
 - 接口定义本身不能证明产品领域。多种清单特征冲突、仅有文件后缀、超限或依据不足时，对应维度保留为空。大安装包、固件和通用二进制不保证自动识别。独立标注质量尚未验收，所有自动值仅作为建议。
-- [存量补算](../apps/scheduler/src/domains/shared-assets/classification-backfill.ts)随平台维护门启动，按最近更新顺序分批处理活跃资产当前版。后台串行使用独立读取名额，交互读取满载时让行。超限文件仅记录超限。其余版本先复核字节数与摘要，再在资产行锁内核对活跃状态、版本、摘要和规则修订。缺件或读取失败保留待识别，有限重试后仍可按名称找到。补算不覆盖人工值，不修改内容时间和分类之外的记录。
+- [存量补算](../apps/scheduler/src/domains/shared-assets/classification-backfill.ts)随平台维护门启动，按最近更新顺序分批处理活跃资产当前版。后台串行使用独立读取名额，交互读取满载时让行。超限文件仅记录超限。其余版本先复核字节数与摘要，再在资产行锁内核对活跃状态、版本、摘要和规则修订。缺件、单条读取失败、写入冲突或事务异常只增加跳过数，继续处理后面的版本。有限重试只补缺项，仍可按名称找到。补算不覆盖人工值，不修改内容时间和分类之外的记录。
 
 **如何更正**
 
-有读写权限时，在文件详情选择“更正分类”。采纳建议或自行添加的值进入精确结果。已采纳或已排除的值不再列为建议。恢复自动判断只清除所选维度的更正。保存后可以撤销刚才的操作。两人同时保存时，系统拒绝旧修订并保留本次选择，查看最新内容后由用户核对并再次提交。期间未修改的选项保留他人的更正。撤销也要核对版本和修订。
+有读写权限时，在文件详情选择“更正分类”。采纳建议或自行添加的值进入精确结果。已采纳或已排除的值不再列为建议。恢复自动判断只清除所选维度的更正。保存后可以撤销刚才的操作。并发更正即使发生在条件写入时，也返回实际的当前修订，界面保留用户原有选择供核对。两人同时保存时，系统拒绝旧修订并保留本次选择，查看最新内容后由用户核对并再次提交。期间未修改的选项保留他人的更正。撤销也要核对版本和修订。
 
 **如何更新正文**
 
