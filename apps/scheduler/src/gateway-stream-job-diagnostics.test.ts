@@ -235,4 +235,32 @@ test("#1677 readGatewayStreamFailureDiagnostic 在 LIMIT 前按项目/Job/Attemp
   });
   assert.equal(partialCorruptConflict?.match_status, "unknown");
   assert.equal(partialCorruptConflict?.unmatched_reason, "ambiguous_gateway_diagnostic");
+
+  // 5. 唯一同身份审计但缺少或类型错误的布尔/计数字段：不得伪造为 false 或 0，必须保持 null（未记录）
+  auditTable = [
+    makeRow(1, {}, {
+      scan: {
+        reason: "truncated",
+        protocol: "",
+        sse: "yes",
+        observed_bytes: "invalid",
+        scanned_frames: null,
+        final_usage_seen: undefined,
+        stopped_early: "no",
+      },
+    }),
+  ];
+  const incompleteFields = await readGatewayStreamFailureDiagnostic(mockDb, {
+    jobId, projectId, since,
+    attempts: [{ id: attemptId, status: "failed", error: "Error reading response: malformed server-sent event JSON." }],
+    effects: [{ attempt_id: attemptId, effect_id: targetEffectId, effect_kind: "gateway_model_request", status: "unknown", ledger_settlement_status: "unknown" }],
+  });
+  assert.equal(incompleteFields?.match_status, "matched");
+  assert.equal(incompleteFields?.category, "stream_truncated");
+  assert.equal(incompleteFields?.protocol, null);
+  assert.equal(incompleteFields?.sse, null);
+  assert.equal(incompleteFields?.observed_bytes, null);
+  assert.equal(incompleteFields?.scanned_frames, null);
+  assert.equal(incompleteFields?.final_usage_seen, null);
+  assert.equal(incompleteFields?.stopped_early, null);
 });

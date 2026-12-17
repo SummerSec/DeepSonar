@@ -45,13 +45,13 @@ export interface GatewayUsageUnconfirmedAuditRow {
   request_no: number | null;
   workload: "main" | "observational_memory" | "unknown";
   http_status: number | null;
-  protocol: string;
-  sse: boolean;
+  protocol: string | null;
+  sse: boolean | null;
   reason: UsageScanReason;
-  observed_bytes: number;
-  scanned_frames: number;
-  final_usage_seen: boolean;
-  stopped_early: boolean;
+  observed_bytes: number | null;
+  scanned_frames: number | null;
+  final_usage_seen: boolean | null;
+  stopped_early: boolean | null;
   at: string;
 }
 
@@ -118,25 +118,28 @@ export function projectGatewayUsageUnconfirmedAudit(value: unknown, at: unknown)
   if (!reason) return null;
   const observedBytes = nonNegInt(scan.observed_bytes);
   const scannedFrames = nonNegInt(scan.scanned_frames);
-  if (observedBytes === null || scannedFrames === null) return null;
   const workload = value.workload === "main" || value.workload === "observational_memory" ? value.workload : "unknown";
   const httpStatus = typeof value.http_status === "number" && Number.isInteger(value.http_status)
     && value.http_status >= 100 && value.http_status <= 599
     ? value.http_status
     : null;
+  const protocol = typeof scan.protocol === "string" && scan.protocol.trim().length > 0 ? scan.protocol : null;
+  const sse = typeof scan.sse === "boolean" ? scan.sse : null;
+  const finalUsageSeen = typeof scan.final_usage_seen === "boolean" ? scan.final_usage_seen : null;
+  const stoppedEarly = typeof scan.stopped_early === "boolean" ? scan.stopped_early : null;
   return {
     attempt_id: attemptId,
     effect_id: effectId,
     request_no: nonNegInt(value.request_no),
     workload,
     http_status: httpStatus,
-    protocol: typeof scan.protocol === "string" ? scan.protocol : "unsupported",
-    sse: scan.sse === true,
+    protocol,
+    sse,
     reason,
     observed_bytes: observedBytes,
     scanned_frames: scannedFrames,
-    final_usage_seen: scan.final_usage_seen === true,
-    stopped_early: scan.stopped_early === true,
+    final_usage_seen: finalUsageSeen,
+    stopped_early: stoppedEarly,
     at: observedAt,
   };
 }
