@@ -1936,7 +1936,7 @@ export function registerGateway(app: FastifyInstance): void {
         // Host-owned scope plus a fixed vocabulary projection. No response bytes,
         // arbitrary event/key names or hashes of provider content enter the audit.
         const shape = { job_id: String(jt.job_id), attempt_id: gatewayAttemptId, job_token_id: String(jt.id),
-          effect_id: gatewayEffectId, request_no: requestNo, workload, scan: scanner.diagnostic() };
+          effect_id: gatewayEffectId, request_no: requestNo, workload, http_status: status, scan: scanner.diagnostic() };
         if (Buffer.byteLength(JSON.stringify(shape), "utf8") <= 2048) {
           await recordSystemAudit({ action: "gateway.usage_unconfirmed", projectId: String(jt.project_id),
             resourceType: "job", resourceId: String(jt.job_id), result: "error",

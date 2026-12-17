@@ -1,0 +1,264 @@
+// #1677: Job 失败详情中的同 Attempt、同请求网关流诊断只读投影。
+// 仅消费 gateway.usage_unconfirmed 的固定词表脱敏字段，不回显任何上游正文，
+// 无法唯一匹配当前 Attempt 最后一次模型请求时明确返回 unknown，绝不挪用其他请求的原因。
+import type { sql } from "./db.js";
+import type { UsageScanReason } from "./gateway-usage-shape.js";
+
+const VALID_SCAN_REASONS = new Set<UsageScanReason>([
+  "complete",
+  "unsupported_protocol",
+  "invalid_usage",
+  "usage_regression",
+  "invalid_json",
+  "invalid_envelope",
+  "event_mismatch",
+  "unknown_event",
+  "upstream_error",
+  "missing_final_usage",
+  "invalid_sequence",
+  "truncated",
+  "invalid_utf8",
+  "frame_limit",
+  "response_limit",
+  "push_after_finish",
+]);
+
+const FAILED_ATTEMPT_STATUSES = new Set(["failed", "timeout", "orphan", "interrupted", "unknown"]);
+const GATEWAY_STREAM_AUDIT_LIMIT = 20;
+
+export type GatewayStreamDiagnosticCategory =
+  | "upstream_error"
+  | "stream_truncated"
+  | "malformed_json"
+  | "other_stream_diagnostic"
+  | "unknown";
+
+export type ClientStreamErrorCategory =
+  | "malformed_sse_json"
+  | "compaction_failed"
+  | "runner_error"
+  | "none";
+
+export interface GatewayUsageUnconfirmedAuditRow {
+  attempt_id: string;
+  effect_id: string;
+  request_no: number | null;
+  workload: "main" | "observational_memory" | "unknown";
+  http_status: number | null;
+  protocol: string;
+  sse: boolean;
+  reason: UsageScanReason;
+  observed_bytes: number;
+  scanned_frames: number;
+  final_usage_seen: boolean;
+  stopped_early: boolean;
+  at: string;
+}
+
+export interface GatewayStreamFailureDiagnostic {
+  match_status: "matched" | "unknown";
+  attempt_id: string;
+  effect_id: string | null;
+  request_no: number | null;
+  workload: "main" | "observational_memory" | "unknown";
+  http_status: number | null;
+  gateway_reason: UsageScanReason | "unknown";
+  category: GatewayStreamDiagnosticCategory;
+  protocol: string | null;
+  sse: boolean | null;
+  observed_bytes: number | null;
+  scanned_frames: number | null;
+  final_usage_seen: boolean | null;
+  stopped_early: boolean | null;
+  effect_status: string | null;
+  ledger_settlement_status: string | null;
+  client_error_category: ClientStreamErrorCategory;
+  observed_at: string | null;
+  unmatched_reason?: "no_attempt_gateway_request" | "no_matching_gateway_diagnostic" | "ambiguous_gateway_diagnostic";
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nonNegInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function observedAtOf(value: unknown): string | null {
+  if (typeof value === "string" && value.length > 0) return value;
+  if (value instanceof Date && !Number.isNaN(value.getTime())) return value.toISOString();
+  return null;
+}
+
+export function classifyGatewayStreamCategory(reason: UsageScanReason): Exclude<GatewayStreamDiagnosticCategory, "unknown"> {
+  if (reason === "upstream_error") return "upstream_error";
+  if (reason === "truncated") return "stream_truncated";
+  if (reason === "invalid_json") return "malformed_json";
+  return "other_stream_diagnostic";
+}
+
+export function classifyClientStreamError(error: unknown): ClientStreamErrorCategory {
+  if (typeof error !== "string" || !error.trim()) return "none";
+  if (/malformed server-sent event JSON/iu.test(error)) return "malformed_sse_json";
+  if (/compaction/iu.test(error)) return "compaction_failed";
+  return "runner_error";
+}
+
+export function projectGatewayUsageUnconfirmedAudit(value: unknown, at: unknown): GatewayUsageUnconfirmedAuditRow | null {
+  if (!isRecord(value)) return null;
+  const attemptId = typeof value.attempt_id === "string" && value.attempt_id ? value.attempt_id : null;
+  const effectId = typeof value.effect_id === "string" && value.effect_id ? value.effect_id : null;
+  const scan = isRecord(value.scan) ? value.scan : null;
+  const observedAt = observedAtOf(at);
+  if (!attemptId || !effectId || !scan || !observedAt) return null;
+  const reason = typeof scan.reason === "string" && VALID_SCAN_REASONS.has(scan.reason as UsageScanReason)
+    ? scan.reason as UsageScanReason
+    : null;
+  if (!reason) return null;
+  const observedBytes = nonNegInt(scan.observed_bytes);
+  const scannedFrames = nonNegInt(scan.scanned_frames);
+  if (observedBytes === null || scannedFrames === null) return null;
+  const workload = value.workload === "main" || value.workload === "observational_memory" ? value.workload : "unknown";
+  const httpStatus = typeof value.http_status === "number" && Number.isInteger(value.http_status)
+    && value.http_status >= 100 && value.http_status <= 599
+    ? value.http_status
+    : null;
+  return {
+    attempt_id: attemptId,
+    effect_id: effectId,
+    request_no: nonNegInt(value.request_no),
+    workload,
+    http_status: httpStatus,
+    protocol: typeof scan.protocol === "string" ? scan.protocol : "unsupported",
+    sse: scan.sse === true,
+    reason,
+    observed_bytes: observedBytes,
+    scanned_frames: scannedFrames,
+    final_usage_seen: scan.final_usage_seen === true,
+    stopped_early: scan.stopped_early === true,
+    at: observedAt,
+  };
+}
+
+export function correlateGatewayStreamFailureDiagnostic(input: {
+  attempt: { id: string; status: string; error?: string | null };
+  jobError?: string | null;
+  effects: ReadonlyArray<Record<string, unknown>>;
+  audits: readonly GatewayUsageUnconfirmedAuditRow[];
+}): GatewayStreamFailureDiagnostic | null {
+  if (!FAILED_ATTEMPT_STATUSES.has(input.attempt.status)) return null;
+  const clientCategory = classifyClientStreamError(input.attempt.error ?? input.jobError ?? null);
+  const attemptRequests = input.effects.filter(
+    (e) => String(e.attempt_id) === input.attempt.id && String(e.effect_kind) === "gateway_model_request",
+  );
+  const lastEffect = attemptRequests.at(-1);
+  if (!lastEffect) {
+    return {
+      match_status: "unknown",
+      attempt_id: input.attempt.id,
+      effect_id: null,
+      request_no: null,
+      workload: "unknown",
+      http_status: null,
+      gateway_reason: "unknown",
+      category: "unknown",
+      protocol: null,
+      sse: null,
+      observed_bytes: null,
+      scanned_frames: null,
+      final_usage_seen: null,
+      stopped_early: null,
+      effect_status: null,
+      ledger_settlement_status: null,
+      client_error_category: clientCategory,
+      observed_at: null,
+      unmatched_reason: "no_attempt_gateway_request",
+    };
+  }
+  const effectId = String(lastEffect.effect_id);
+  const effectStatus = String(lastEffect.status);
+  const ledgerStatus = lastEffect.ledger_settlement_status == null ? null : String(lastEffect.ledger_settlement_status);
+  const matched = input.audits.filter((a) => a.attempt_id === input.attempt.id && a.effect_id === effectId);
+  if (matched.length !== 1) {
+    return {
+      match_status: "unknown",
+      attempt_id: input.attempt.id,
+      effect_id: effectId,
+      request_no: null,
+      workload: "unknown",
+      http_status: null,
+      gateway_reason: "unknown",
+      category: "unknown",
+      protocol: null,
+      sse: null,
+      observed_bytes: null,
+      scanned_frames: null,
+      final_usage_seen: null,
+      stopped_early: null,
+      effect_status: effectStatus,
+      ledger_settlement_status: ledgerStatus,
+      client_error_category: clientCategory,
+      observed_at: null,
+      unmatched_reason: matched.length === 0 ? "no_matching_gateway_diagnostic" : "ambiguous_gateway_diagnostic",
+    };
+  }
+  const audit = matched[0]!;
+  return {
+    match_status: "matched",
+    attempt_id: input.attempt.id,
+    effect_id: effectId,
+    request_no: audit.request_no,
+    workload: audit.workload,
+    http_status: audit.http_status,
+    gateway_reason: audit.reason,
+    category: classifyGatewayStreamCategory(audit.reason),
+    protocol: audit.protocol,
+    sse: audit.sse,
+    observed_bytes: audit.observed_bytes,
+    scanned_frames: audit.scanned_frames,
+    final_usage_seen: audit.final_usage_seen,
+    stopped_early: audit.stopped_early,
+    effect_status: effectStatus,
+    ledger_settlement_status: ledgerStatus,
+    client_error_category: clientCategory,
+    observed_at: audit.at,
+  };
+}
+
+export async function readGatewayStreamFailureDiagnostic(
+  db: typeof sql,
+  input: {
+    jobId: string;
+    projectId: string;
+    since: Date | string;
+    jobError?: string | null;
+    attempts: ReadonlyArray<Record<string, unknown>>;
+    effects: ReadonlyArray<Record<string, unknown>>;
+  },
+): Promise<GatewayStreamFailureDiagnostic | null> {
+  const latest = input.attempts[0];
+  if (!latest) return null;
+  const attempt = {
+    id: String(latest.id),
+    status: String(latest.status),
+    error: typeof latest.error === "string" ? latest.error : null,
+  };
+  if (!FAILED_ATTEMPT_STATUSES.has(attempt.status)) return null;
+  const rows = await db<Array<{ after_json: unknown; at: unknown }>>`
+    SELECT after_json, at FROM audit_logs
+    WHERE action = 'gateway.usage_unconfirmed' AND resource_type = 'job'
+      AND project_id = ${input.projectId} AND resource_id = ${input.jobId} AND at >= ${input.since}
+    ORDER BY at DESC, id DESC LIMIT ${GATEWAY_STREAM_AUDIT_LIMIT}`;
+  const audits: GatewayUsageUnconfirmedAuditRow[] = [];
+  for (const row of rows) {
+    const projected = projectGatewayUsageUnconfirmedAudit(row.after_json, row.at);
+    if (projected !== null) audits.push(projected);
+  }
+  return correlateGatewayStreamFailureDiagnostic({
+    attempt,
+    jobError: input.jobError,
+    effects: input.effects,
+    audits,
+  });
+}
