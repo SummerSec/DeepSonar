@@ -122,7 +122,8 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
     const result = await get(endpoint);
     assert.equal(result.statusCode, 200, result.payload);
     assert.equal(result.json().recorded, true);
-    assert.deepEqual(result.json().items.map((i: {version_id: string}) => i.version_id), [a.ref.version_id,b.ref.version_id]);
+    assert.deepEqual(result.json().items.map((i: { version_id: string; content_sha256: string }) => [i.version_id, i.content_sha256]),
+      [[a.ref.version_id, a.ref.content_sha256], [b.ref.version_id, b.ref.content_sha256]]);
     const body = (await get(`/reports/${first.id}/markdown`)).payload;
     assert.match(body, /引用的共享资产/);
     assert.ok(body.includes(a.ref.content_sha256) && body.includes(b.ref.content_sha256));
@@ -185,6 +186,8 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
     assert.ok(!("input_uri" in history[0]));
     const listed = await get(path, reader);
     assert.equal(listed.json().items.length, 1, listed.payload);
+    assert.equal(listed.json().items[0].version_id, c.ref.version_id);
+    assert.equal(listed.json().items[0].content_sha256, c.ref.content_sha256);
     await classify(c);
     assert.deepEqual((await get(path, reader)).json(), listed.json());
     assert.equal("classification" in listed.json().items[0], false);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs, { access, mkdtemp, readFile, rm } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -144,6 +144,7 @@ test("项目包在两套数据库和独立文件目录之间复查原件", { ski
         assert.equal(download.statusCode,200);
         const expected = pack.files.get(`originals/${file.source_instance_id}/${file.source_project_id}/${file.source_version_id}`);
         assert.deepEqual(download.rawPayload,expected);
+        assert.equal(createHash("sha256").update(download.rawPayload).digest("hex"),file.content_sha256);
         const binary = /\.(apk|exe|bin|zip)$/.test(message.body);
         assert.equal(preview.json().previewable,!binary,message.body);
         if (!binary) assert.equal(preview.json().content,expected!.toString("utf8"));
@@ -164,6 +165,7 @@ test("项目包在两套数据库和独立文件目录之间复查原件", { ski
         const [file] = citations.items;
         assert.ok(ids.has(file.version_id));
         assert.equal(file.source_version_id,first.source_version_id);
+        assert.equal(file.content_sha256,first.content_sha256);
         assert.equal(file.reference_only,!include);
         const read = await get(`${path}/citations/${file.version_id}/content`);
         assert.equal(read.statusCode,include ? 200 : 404);
@@ -193,7 +195,7 @@ test("项目包在两套数据库和独立文件目录之间复查原件", { ski
       const [row] = await sql`SELECT status,artifact_uri,error FROM data_exports WHERE id=${next}`;
       assert.equal(row.status,"succeeded",String(row.error));
       const reexport = await openDeepsonarPack(await readFile(row.artifact_uri));
-      await t.test("回传原实例创建新项目，沿用最初的引用且不改变来源分类", async () => {
+      await t.test("回传新项目逐项核对消息、两类报告的版本与摘要，保留来源分类", async () => {
         await runSource(row.artifact_uri, include);
       });
       await removeFileSafe(row.artifact_uri);
