@@ -6,6 +6,7 @@ import {resolveComposeEnvironment} from './platform-upgrade-preflight.mjs';
 
 export const OPENSANDBOX_ENV_KEY = 'OPENSANDBOX_SERVER_IMAGE';
 export const OFFICIAL_OPENSANDBOX_SERVER_RE = /^docker\.io\/opensandbox\/server@sha256:[a-f0-9]{64}$/;
+export const OFFICIAL_OPENSANDBOX_EXECD_RE = /^docker\.io\/opensandbox\/execd@sha256:[a-f0-9]{64}$/;
 export const OFFICIAL_OPENSANDBOX_EGRESS_RE =
   /^(?:docker\.io\/opensandbox\/egress|ghcr\.io\/summersec\/deepsonar-egress)@sha256:[a-f0-9]{64}$/;
 const UUID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
@@ -21,7 +22,7 @@ const DEFAULT_READY_TIMEOUT_MS = 180_000;
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 
 const TARGET_OPENSANDBOX_PINS_PROGRAM =
-  "import('/app/packages/runtime-sandbox/dist/opensandbox-version.js').then(m=>{if(typeof m.OPENSANDBOX_SERVER_IMAGE!=='string'||typeof m.OPENSANDBOX_EGRESS_IMAGE!=='string')process.exit(1);process.stdout.write(JSON.stringify({serverImage:m.OPENSANDBOX_SERVER_IMAGE,egressImage:m.OPENSANDBOX_EGRESS_IMAGE}));}).catch(()=>process.exit(1));";
+  "import('/app/packages/runtime-sandbox/dist/opensandbox-version.js').then(m=>{if(typeof m.OPENSANDBOX_SERVER_IMAGE!=='string'||typeof m.OPENSANDBOX_EXECD_IMAGE!=='string'||typeof m.OPENSANDBOX_EGRESS_IMAGE!=='string')process.exit(1);process.stdout.write(JSON.stringify({serverImage:m.OPENSANDBOX_SERVER_IMAGE,execdImage:m.OPENSANDBOX_EXECD_IMAGE,egressImage:m.OPENSANDBOX_EGRESS_IMAGE}));}).catch(()=>process.exit(1));";
 
 // Reads raw /etc/opensandbox/config.toml bytes using Python 3 stdlib only (no tomllib,
 // so OpenSandbox Server 1.3.0 on Python 3.10 and 1.3.1+ both work). TOML parsing and
@@ -279,43 +280,47 @@ const sha256 = value => createHash('sha256').update(value).digest('hex');
 export const isOfficialOpenSandboxServerImage = value =>
   typeof value === 'string' && OFFICIAL_OPENSANDBOX_SERVER_RE.test(value);
 
+export const isOfficialOpenSandboxExecdImage = value =>
+  typeof value === 'string' && OFFICIAL_OPENSANDBOX_EXECD_RE.test(value);
+
 export const isOfficialOpenSandboxEgressImage = value =>
   typeof value === 'string' && OFFICIAL_OPENSANDBOX_EGRESS_RE.test(value);
 
-export function parseOpenSandboxEgressImageFromToml(tomlText) {
+export function parseTomlSectionImage(tomlText, sectionName, keyName) {
   const lines = String(tomlText ?? '').split(/\r?\n/);
+  const keyPrefixRe = new RegExp(`^\\s*${keyName}\\s*=`);
+  const assignRe = new RegExp(`^\\s*${keyName}\\s*=\\s*"([^"\\r\\n]+)"\\s*(?:#.*)?$`);
   let section = null;
-  let egressSectionCount = 0;
+  let sectionCount = 0;
   let found = null;
   for (const line of lines) {
     const header = line.match(/^\s*\[([^\]]+)\]\s*(?:#.*)?$/);
     if (header) {
       section = header[1].trim();
-      if (section === 'egress') egressSectionCount += 1;
+      if (section === sectionName) sectionCount += 1;
       continue;
     }
-    if (section !== 'egress') continue;
-    if (/^\s*image\s*=/.test(line)) {
-      const assign = line.match(/^\s*image\s*=\s*"([^"\r\n]+)"\s*(?:#.*)?$/);
+    if (section !== sectionName) continue;
+    if (keyPrefixRe.test(line)) {
+      const assign = line.match(assignRe);
       if (!assign || found !== null) {
-        throw new Error('OpenSandbox config.toml [egress].image is malformed or duplicated');
+        throw new Error(`OpenSandbox config.toml [${sectionName}].${keyName} is malformed or duplicated`);
       }
       found = assign[1].trim();
     }
   }
-  if (egressSectionCount !== 1 || !found) {
-    throw new Error('OpenSandbox config.toml missing unique [egress].image');
+  if (sectionCount !== 1 || !found) {
+    throw new Error(`OpenSandbox config.toml missing unique [${sectionName}].${keyName}`);
   }
   return found;
 }
 
-export function rewriteOpenSandboxEgressImageInToml(tomlText, nextImage) {
-  if (!isOfficialOpenSandboxEgressImage(nextImage)) {
-    throw new Error('unsupported OpenSandbox egress image reference');
-  }
-  parseOpenSandboxEgressImageFromToml(tomlText);
+export function rewriteTomlSectionImage(tomlText, sectionName, keyName, nextImage) {
+  parseTomlSectionImage(tomlText, sectionName, keyName);
   const eol = String(tomlText).includes('\r\n') ? '\r\n' : '\n';
   const lines = String(tomlText).split(/\r?\n/);
+  const keyPrefixRe = new RegExp(`^\\s*${keyName}\\s*=`);
+  const assignRe = new RegExp(`^(\\s*${keyName}\\s*=\\s*")([^"\\r\\n]+)("(?:\\s*(?:#.*))?)$`);
   let section = null;
   let replaced = 0;
   const out = lines.map(line => {
@@ -324,19 +329,46 @@ export function rewriteOpenSandboxEgressImageInToml(tomlText, nextImage) {
       section = header[1].trim();
       return line;
     }
-    if (section === 'egress' && /^\s*image\s*=/.test(line)) {
-      const assign = line.match(/^(\s*image\s*=\s*")([^"\r\n]+)("(?:\s*(?:#.*))?)$/);
-      if (!assign) throw new Error('OpenSandbox config.toml [egress].image is malformed');
+    if (section === sectionName && keyPrefixRe.test(line)) {
+      const assign = line.match(assignRe);
+      if (!assign) throw new Error(`OpenSandbox config.toml [${sectionName}].${keyName} is malformed`);
       replaced += 1;
       return `${assign[1]}${nextImage}${assign[3]}`;
     }
     return line;
   });
-  if (replaced !== 1) throw new Error('OpenSandbox config.toml [egress].image rewrite failed');
+  if (replaced !== 1) throw new Error(`OpenSandbox config.toml [${sectionName}].${keyName} rewrite failed`);
   const updated = out.join(eol);
-  if (parseOpenSandboxEgressImageFromToml(updated) !== nextImage) {
-    throw new Error('OpenSandbox config.toml [egress].image verification failed');
+  if (parseTomlSectionImage(updated, sectionName, keyName) !== nextImage) {
+    throw new Error(`OpenSandbox config.toml [${sectionName}].${keyName} verification failed`);
   }
+  return updated;
+}
+
+export const parseOpenSandboxExecdImageFromToml = tomlText =>
+  parseTomlSectionImage(tomlText, 'runtime', 'execd_image');
+
+export const parseOpenSandboxEgressImageFromToml = tomlText =>
+  parseTomlSectionImage(tomlText, 'egress', 'image');
+
+export function rewriteOpenSandboxExecdImageInToml(tomlText, nextImage) {
+  if (!isOfficialOpenSandboxExecdImage(nextImage)) {
+    throw new Error('unsupported OpenSandbox execd image reference');
+  }
+  return rewriteTomlSectionImage(tomlText, 'runtime', 'execd_image', nextImage);
+}
+
+export function rewriteOpenSandboxEgressImageInToml(tomlText, nextImage) {
+  if (!isOfficialOpenSandboxEgressImage(nextImage)) {
+    throw new Error('unsupported OpenSandbox egress image reference');
+  }
+  return rewriteTomlSectionImage(tomlText, 'egress', 'image', nextImage);
+}
+
+export function rewriteOpenSandboxConfigImagesInToml(tomlText, {execdImage, egressImage} = {}) {
+  let updated = String(tomlText ?? '');
+  if (execdImage !== undefined) updated = rewriteOpenSandboxExecdImageInToml(updated, execdImage);
+  if (egressImage !== undefined) updated = rewriteOpenSandboxEgressImageInToml(updated, egressImage);
   return updated;
 }
 
@@ -369,12 +401,24 @@ function readHostOpenSandboxConfigBytesSync(configPath) {
   return readFileSync(configPath);
 }
 
-export function isEgressOnlyConfigRewrite(sourceBytes, candidateBytes, targetEgressImage) {
-  if (!Buffer.isBuffer(sourceBytes) || !Buffer.isBuffer(candidateBytes) || !isOfficialOpenSandboxEgressImage(targetEgressImage)) {
-    return false;
-  }
+export function isManagedOpenSandboxConfigRewrite(sourceBytes, candidateBytes, {targetExecdImage, targetEgressImage} = {}) {
+  if (!Buffer.isBuffer(sourceBytes) || !Buffer.isBuffer(candidateBytes)) return false;
   try {
-    const rewritten = rewriteOpenSandboxEgressImageInToml(sourceBytes.toString('utf8'), targetEgressImage);
+    const sourceText = sourceBytes.toString('utf8');
+    const candidateText = candidateBytes.toString('utf8');
+    const sourceExecd = parseOpenSandboxExecdImageFromToml(sourceText);
+    const sourceEgress = parseOpenSandboxEgressImageFromToml(sourceText);
+    const candidateExecd = parseOpenSandboxExecdImageFromToml(candidateText);
+    const candidateEgress = parseOpenSandboxEgressImageFromToml(candidateText);
+    const execdAllowed = candidateExecd === sourceExecd
+      || (isOfficialOpenSandboxExecdImage(targetExecdImage) && candidateExecd === targetExecdImage);
+    const egressAllowed = candidateEgress === sourceEgress
+      || (isOfficialOpenSandboxEgressImage(targetEgressImage) && candidateEgress === targetEgressImage);
+    if (!execdAllowed || !egressAllowed) return false;
+    const rewritten = rewriteOpenSandboxConfigImagesInToml(sourceText, {
+      execdImage: candidateExecd,
+      egressImage: candidateEgress,
+    });
     return Buffer.from(rewritten, 'utf8').equals(candidateBytes);
   } catch {
     return false;
@@ -447,14 +491,18 @@ export function readTargetOpenSandboxPins({run, commandEnv, schedulerImage}) {
     throw new Error('target OpenSandbox pins unavailable or invalid');
   }
   const serverImage = typeof parsed?.serverImage === 'string' ? parsed.serverImage.trim() : '';
+  const execdImage = typeof parsed?.execdImage === 'string' ? parsed.execdImage.trim() : '';
   const egressImage = typeof parsed?.egressImage === 'string' ? parsed.egressImage.trim() : '';
   if (!isOfficialOpenSandboxServerImage(serverImage)) {
     throw new Error('target OpenSandbox Server digest reference unavailable or unsupported');
   }
+  if (!isOfficialOpenSandboxExecdImage(execdImage)) {
+    throw new Error('target OpenSandbox Execd digest reference unavailable or unsupported');
+  }
   if (!isOfficialOpenSandboxEgressImage(egressImage)) {
     throw new Error('target OpenSandbox Egress digest reference unavailable or unsupported');
   }
-  return {serverImage, egressImage};
+  return {serverImage, execdImage, egressImage};
 }
 
 export function readTargetOpenSandboxImage({run, commandEnv, schedulerImage}) {
@@ -524,10 +572,14 @@ export function planLocalOpenSandbox({
       sourceImage: null,
       targetImage: null,
       serverChanged: false,
+      sourceExecdImage: null,
+      targetExecdImage: null,
+      execdChanged: false,
       sourceEgressImage: null,
       targetEgressImage: null,
       sourceConfigSha256: null,
       egressChanged: false,
+      configChanged: false,
       changed: false,
       hasPreflight: false,
       storageMount: null,
@@ -544,15 +596,16 @@ export function planLocalOpenSandbox({
     });
   }
   let targetImage = null;
+  let targetExecdImage = null;
   let targetEgressImage = null;
   try {
-    ({serverImage: targetImage, egressImage: targetEgressImage} = readTargetOpenSandboxPins({
+    ({serverImage: targetImage, execdImage: targetExecdImage, egressImage: targetEgressImage} = readTargetOpenSandboxPins({
       run, commandEnv, schedulerImage: targetSchedulerImage,
     }));
   } catch {
     blocking_errors.push({
       code: 'OPENSANDBOX_TARGET_IMAGE_UNAVAILABLE',
-      message: 'Target scheduler image does not declare official immutable OpenSandbox Server and Egress digests.',
+      message: 'Target scheduler image does not declare official immutable OpenSandbox Server, Execd, and Egress digests.',
     });
   }
   let container = null;
@@ -565,6 +618,7 @@ export function planLocalOpenSandbox({
     });
   }
   let sourceImage = null;
+  let sourceExecdImage = null;
   let sourceEgressImage = null;
   let sourceConfigSha256 = null;
   let storageMount = null;
@@ -619,7 +673,15 @@ export function planLocalOpenSandbox({
       try {
         configMount = validateOpenSandboxConfigMount(container.configMounts[0]);
         const hostBytes = readHostOpenSandboxConfigBytesSync(configMount.source);
-        const hostEgressImage = parseOpenSandboxEgressImageFromToml(hostBytes.toString('utf8'));
+        const hostText = hostBytes.toString('utf8');
+        const hostExecdImage = parseOpenSandboxExecdImageFromToml(hostText);
+        const hostEgressImage = parseOpenSandboxEgressImageFromToml(hostText);
+        if (!isOfficialOpenSandboxExecdImage(hostExecdImage)) {
+          blocking_errors.push({
+            code: 'OPENSANDBOX_EXECD_IMAGE_UNSUPPORTED',
+            message: 'OpenSandbox config.toml [runtime].execd_image must be an official docker.io/opensandbox/execd@sha256:... digest reference.',
+          });
+        }
         if (!isOfficialOpenSandboxEgressImage(hostEgressImage)) {
           blocking_errors.push({
             code: 'OPENSANDBOX_EGRESS_IMAGE_UNSUPPORTED',
@@ -631,7 +693,12 @@ export function planLocalOpenSandbox({
           try {
             liveConfig = readLiveOpenSandboxConfig({dc});
           } catch (liveErr) {
-            if (liveErr instanceof Error && liveErr.message.includes('unsupported')) {
+            if (liveErr instanceof Error && liveErr.message.includes('[runtime].execd_image')) {
+              blocking_errors.push({
+                code: 'OPENSANDBOX_EXECD_IMAGE_UNSUPPORTED',
+                message: 'Running opensandbox container [runtime].execd_image must be an official docker.io/opensandbox/execd@sha256:... digest reference.',
+              });
+            } else if (liveErr instanceof Error && liveErr.message.includes('[egress].image')) {
               blocking_errors.push({
                 code: 'OPENSANDBOX_EGRESS_IMAGE_UNSUPPORTED',
                 message: 'Running opensandbox container [egress].image must be an official immutable digest reference.',
@@ -644,38 +711,42 @@ export function planLocalOpenSandbox({
             }
           }
           if (liveConfig) {
+            sourceExecdImage = liveConfig.execdImage;
             sourceEgressImage = liveConfig.egressImage;
             sourceConfigSha256 = liveConfig.sha256;
             if (!liveConfig.bytes.equals(hostBytes)) {
-              const onlyEgressMovedToTarget = Boolean(
-                targetEgressImage
-                && hostEgressImage === targetEgressImage
-                && isEgressOnlyConfigRewrite(liveConfig.bytes, hostBytes, targetEgressImage),
+              const onlyManagedImagesMoved = isManagedOpenSandboxConfigRewrite(
+                liveConfig.bytes,
+                hostBytes,
+                {targetExecdImage, targetEgressImage},
               );
-              if (!onlyEgressMovedToTarget) {
+              if (!onlyManagedImagesMoved) {
                 blocking_errors.push({
                   code: 'OPENSANDBOX_EGRESS_CONFIG_MISMATCH',
-                  message: 'Host config.toml bytes disagree with running opensandbox container beyond [egress].image; align or restore original config.toml before upgrade.',
+                  message: 'Host config.toml bytes disagree with running opensandbox container beyond [runtime].execd_image and [egress].image; align or restore original config.toml before upgrade.',
                 });
               }
             }
           }
         } else {
+          sourceExecdImage = hostExecdImage;
           sourceEgressImage = hostEgressImage;
           sourceConfigSha256 = sha256(hostBytes);
         }
       } catch {
         blocking_errors.push({
           code: 'OPENSANDBOX_CONFIG_UNAVAILABLE',
-          message: 'OpenSandbox /etc/opensandbox/config.toml bind source is unreadable, symlinked, or missing [egress].image.',
+          message: 'OpenSandbox /etc/opensandbox/config.toml bind source is unreadable, symlinked, or missing [runtime].execd_image / [egress].image.',
         });
       }
     }
   }
   const hasPreflight = Boolean(composeConfig?.services?.['opensandbox-resource-preflight']);
   const serverChanged = Boolean(sourceImage && targetImage && sourceImage !== targetImage);
+  const execdChanged = Boolean(sourceExecdImage && targetExecdImage && sourceExecdImage !== targetExecdImage);
   const egressChanged = Boolean(sourceEgressImage && targetEgressImage && sourceEgressImage !== targetEgressImage);
-  const changed = serverChanged || egressChanged;
+  const configChanged = execdChanged || egressChanged;
+  const changed = serverChanged || configChanged;
   if (serverChanged && targetImage) {
     const targetConfig = rendered({...targetValues, [OPENSANDBOX_ENV_KEY]: targetImage});
     const opensandboxMatches = targetConfig?.services?.opensandbox?.image === targetImage;
@@ -692,10 +763,14 @@ export function planLocalOpenSandbox({
     sourceImage,
     targetImage,
     serverChanged,
+    sourceExecdImage,
+    targetExecdImage,
+    execdChanged,
     sourceEgressImage,
     targetEgressImage,
     sourceConfigSha256,
     egressChanged,
+    configChanged,
     changed,
     hasPreflight,
     storageMount,
@@ -706,35 +781,35 @@ export function planLocalOpenSandbox({
       source_image: sourceImage,
       target_image: targetImage,
       server_changed: serverChanged,
+      source_execd_image: sourceExecdImage,
+      target_execd_image: targetExecdImage,
+      execd_changed: execdChanged,
       source_egress_image: sourceEgressImage,
       target_egress_image: targetEgressImage,
       egress_changed: egressChanged,
+      config_changed: configChanged,
       changed,
     },
   };
 }
 
-export function ensureOpenSandboxImagePulled({run, commandEnv, targetImage}) {
-  if (!isOfficialOpenSandboxServerImage(targetImage)) {
-    throw new Error('unsupported OpenSandbox target image reference');
-  }
-  const inspected = run(['image', 'inspect', targetImage], undefined, commandEnv, [0, 1]);
-  if ((inspected?.status ?? 0) === 0) return {pulled: false, image: targetImage};
-  run(['pull', targetImage], undefined, commandEnv);
-  run(['image', 'inspect', targetImage], undefined, commandEnv);
-  return {pulled: true, image: targetImage};
+function ensureDigestImagePulled({run, commandEnv, image, valid, errorMessage}) {
+  if (!valid(image)) throw new Error(errorMessage);
+  const inspected = run(['image', 'inspect', image], undefined, commandEnv, [0, 1]);
+  if ((inspected?.status ?? 0) === 0) return {pulled: false, image};
+  run(['pull', image], undefined, commandEnv);
+  run(['image', 'inspect', image], undefined, commandEnv);
+  return {pulled: true, image};
 }
 
-export function ensureOpenSandboxEgressImagePulled({run, commandEnv, targetEgressImage}) {
-  if (!isOfficialOpenSandboxEgressImage(targetEgressImage)) {
-    throw new Error('unsupported OpenSandbox egress target image reference');
-  }
-  const inspected = run(['image', 'inspect', targetEgressImage], undefined, commandEnv, [0, 1]);
-  if ((inspected?.status ?? 0) === 0) return {pulled: false, image: targetEgressImage};
-  run(['pull', targetEgressImage], undefined, commandEnv);
-  run(['image', 'inspect', targetEgressImage], undefined, commandEnv);
-  return {pulled: true, image: targetEgressImage};
-}
+export const ensureOpenSandboxImagePulled = ({run, commandEnv, targetImage}) =>
+  ensureDigestImagePulled({run, commandEnv, image: targetImage, valid: isOfficialOpenSandboxServerImage, errorMessage: 'unsupported OpenSandbox target image reference'});
+
+export const ensureOpenSandboxExecdImagePulled = ({run, commandEnv, targetExecdImage}) =>
+  ensureDigestImagePulled({run, commandEnv, image: targetExecdImage, valid: isOfficialOpenSandboxExecdImage, errorMessage: 'unsupported OpenSandbox execd target image reference'});
+
+export const ensureOpenSandboxEgressImagePulled = ({run, commandEnv, targetEgressImage}) =>
+  ensureDigestImagePulled({run, commandEnv, image: targetEgressImage, valid: isOfficialOpenSandboxEgressImage, errorMessage: 'unsupported OpenSandbox egress target image reference'});
 
 export function opensandboxConfigBackupFilename(generation) {
   if (typeof generation !== 'string' || !UUID_RE.test(generation)) {
@@ -751,9 +826,12 @@ export function opensandboxLiveConfigCaptureFilename(generation) {
 }
 
 export async function captureLiveOpenSandboxConfig({
-  dc, run, configMount, recovery, generation, expectedEgressImage, expectedConfigSha256, targetEgressImage, durablePrivateWrite,
+  dc, run, configMount, recovery, generation, expectedExecdImage, expectedEgressImage, expectedConfigSha256, targetExecdImage, targetEgressImage, durablePrivateWrite,
 }) {
   const validMount = validateOpenSandboxConfigMount(configMount);
+  if (expectedExecdImage !== undefined && !isOfficialOpenSandboxExecdImage(expectedExecdImage)) {
+    throw new Error('unsupported source OpenSandbox execd image reference');
+  }
   if (!isOfficialOpenSandboxEgressImage(expectedEgressImage)) {
     throw new Error('unsupported source OpenSandbox egress image reference');
   }
@@ -765,11 +843,16 @@ export async function captureLiveOpenSandboxConfig({
   const capturePath = resolve(recovery, opensandboxLiveConfigCaptureFilename(generation));
   const container = inspectOpenSandboxContainer({dc, run});
   if (!container) throw new Error('expected one Compose-managed opensandbox container');
+  const targets = {targetExecdImage, targetEgressImage};
   if (!container.running && !container.restarting) {
     // Container already stopped (e.g. crash-recovery re-entry): require either previously captured live bytes
     // or an unmodified host config.toml whose exact SHA-256 matches the planned source config.
     if (expectedConfigSha256 && sha256(hostBytes) === expectedConfigSha256) {
-      if (parseOpenSandboxEgressImageFromToml(hostBytes.toString('utf8')) !== expectedEgressImage) {
+      const hostText = hostBytes.toString('utf8');
+      if (expectedExecdImage !== undefined && parseOpenSandboxExecdImageFromToml(hostText) !== expectedExecdImage) {
+        throw new Error('OpenSandbox config.toml [runtime].execd_image mismatch');
+      }
+      if (parseOpenSandboxEgressImageFromToml(hostText) !== expectedEgressImage) {
         throw new Error('OpenSandbox config.toml [egress].image mismatch');
       }
       await durablePrivateWrite(capturePath, hostBytes);
@@ -780,34 +863,42 @@ export async function captureLiveOpenSandboxConfig({
       throw new Error('OpenSandbox stopped before capturing exact live config.toml bytes');
     }
     const capturedBytes = await readFile(capturePath);
+    const capturedText = capturedBytes.toString('utf8');
     const capturedSha = sha256(capturedBytes);
     if ((expectedConfigSha256 && capturedSha !== expectedConfigSha256)
-      || parseOpenSandboxEgressImageFromToml(capturedBytes.toString('utf8')) !== expectedEgressImage) {
+      || (expectedExecdImage !== undefined && parseOpenSandboxExecdImageFromToml(capturedText) !== expectedExecdImage)
+      || parseOpenSandboxEgressImageFromToml(capturedText) !== expectedEgressImage) {
       throw new Error('OpenSandbox captured live config.toml verification failed');
     }
-    if (!capturedBytes.equals(hostBytes) && !(targetEgressImage && isEgressOnlyConfigRewrite(capturedBytes, hostBytes, targetEgressImage))) {
-      throw new Error('OpenSandbox host config.toml differs from captured live config beyond [egress].image');
+    if (!capturedBytes.equals(hostBytes) && !isManagedOpenSandboxConfigRewrite(capturedBytes, hostBytes, targets)) {
+      throw new Error('OpenSandbox host config.toml differs from captured live config beyond [runtime].execd_image and [egress].image');
     }
     return {captured: true, sha256: capturedSha, source: 'prior_capture'};
   }
   const live = readLiveOpenSandboxConfig({dc});
+  if (expectedExecdImage !== undefined && live.execdImage !== expectedExecdImage) {
+    throw new Error('live OpenSandbox container [runtime].execd_image changed before stop');
+  }
   if (live.egressImage !== expectedEgressImage) {
     throw new Error('live OpenSandbox container [egress].image changed before stop');
   }
   if (expectedConfigSha256 && live.sha256 !== expectedConfigSha256) {
     throw new Error('live OpenSandbox container config.toml sha256 changed before stop');
   }
-  if (!live.bytes.equals(hostBytes) && !(targetEgressImage && isEgressOnlyConfigRewrite(live.bytes, hostBytes, targetEgressImage))) {
-    throw new Error('OpenSandbox host config.toml differs from running container beyond [egress].image');
+  if (!live.bytes.equals(hostBytes) && !isManagedOpenSandboxConfigRewrite(live.bytes, hostBytes, targets)) {
+    throw new Error('OpenSandbox host config.toml differs from running container beyond [runtime].execd_image and [egress].image');
   }
   await durablePrivateWrite(capturePath, live.bytes);
   return {captured: true, sha256: live.sha256, source: 'live_container'};
 }
 
 export async function backupOpenSandboxConfig({
-  configMount, recovery, generation, expectedEgressImage, expectedConfigSha256, targetEgressImage, durablePrivateWrite,
+  configMount, recovery, generation, expectedExecdImage, expectedEgressImage, expectedConfigSha256, targetExecdImage, targetEgressImage, durablePrivateWrite,
 }) {
   const validMount = validateOpenSandboxConfigMount(configMount);
+  if (expectedExecdImage !== undefined && !isOfficialOpenSandboxExecdImage(expectedExecdImage)) {
+    throw new Error('unsupported source OpenSandbox execd image reference');
+  }
   if (!isOfficialOpenSandboxEgressImage(expectedEgressImage)) {
     throw new Error('unsupported source OpenSandbox egress image reference');
   }
@@ -816,33 +907,45 @@ export async function backupOpenSandboxConfig({
     throw new Error('OpenSandbox config.toml host file is invalid or a symlink');
   }
   const hostBytes = await readFile(validMount.source);
+  const hostText = hostBytes.toString('utf8');
   const hostSha = sha256(hostBytes);
+  const hostMatchesExpected = expectedConfigSha256
+    ? hostSha === expectedConfigSha256
+    : parseOpenSandboxEgressImageFromToml(hostText) === expectedEgressImage
+      && (expectedExecdImage === undefined || parseOpenSandboxExecdImageFromToml(hostText) === expectedExecdImage);
   let bytes;
-  if (expectedConfigSha256 ? hostSha === expectedConfigSha256 : parseOpenSandboxEgressImageFromToml(hostBytes.toString('utf8')) === expectedEgressImage) {
-    if (parseOpenSandboxEgressImageFromToml(hostBytes.toString('utf8')) !== expectedEgressImage) {
+  if (hostMatchesExpected) {
+    if (expectedExecdImage !== undefined && parseOpenSandboxExecdImageFromToml(hostText) !== expectedExecdImage) {
+      throw new Error('OpenSandbox config.toml [runtime].execd_image changed before backup');
+    }
+    if (parseOpenSandboxEgressImageFromToml(hostText) !== expectedEgressImage) {
       throw new Error('OpenSandbox config.toml [egress].image changed before backup');
     }
     bytes = hostBytes;
   } else {
-    // Never synthesize a rollback backup from a modified host config.toml.
-    // Only exact pre-stop live container bytes proven equivalent to hostBytes (except [egress].image) are accepted.
+    // 禁止基于已改动的宿主机 config.toml 合成回滚备份，仅接受停机前精确采集且等价于托管镜像改写的原字节。
     const capturePath = resolve(recovery, opensandboxLiveConfigCaptureFilename(generation));
     const capInfo = await lstat(capturePath).catch(() => null);
     if (!capInfo || capInfo.isSymbolicLink() || !capInfo.isFile() || capInfo.size > OPENSANDBOX_CONFIG_MAX_BYTES) {
       throw new Error('OpenSandbox config.toml changed before backup and exact live container bytes are unavailable');
     }
     const capturedBytes = await readFile(capturePath);
+    const capturedText = capturedBytes.toString('utf8');
     if (expectedConfigSha256 && sha256(capturedBytes) !== expectedConfigSha256) {
       throw new Error('OpenSandbox captured live config.toml sha256 mismatch');
     }
-    if (parseOpenSandboxEgressImageFromToml(capturedBytes.toString('utf8')) !== expectedEgressImage) {
+    if (expectedExecdImage !== undefined && parseOpenSandboxExecdImageFromToml(capturedText) !== expectedExecdImage) {
+      throw new Error('OpenSandbox captured live config.toml [runtime].execd_image mismatch');
+    }
+    if (parseOpenSandboxEgressImageFromToml(capturedText) !== expectedEgressImage) {
       throw new Error('OpenSandbox captured live config.toml [egress].image mismatch');
     }
-    if (!targetEgressImage || !isEgressOnlyConfigRewrite(capturedBytes, hostBytes, targetEgressImage)) {
-      throw new Error('OpenSandbox host config.toml differs from running container beyond [egress].image; refusing synthetic rollback backup');
+    if (!isManagedOpenSandboxConfigRewrite(capturedBytes, hostBytes, {targetExecdImage, targetEgressImage})) {
+      throw new Error('OpenSandbox host config.toml differs from running container beyond [runtime].execd_image and [egress].image; refusing synthetic rollback backup');
     }
     bytes = capturedBytes;
   }
+  const sourceExecdImage = parseOpenSandboxExecdImageFromToml(bytes.toString('utf8'));
   const file = opensandboxConfigBackupFilename(generation);
   const digest = sha256(bytes);
   await durablePrivateWrite(resolve(recovery, file), bytes);
@@ -851,11 +954,12 @@ export async function backupOpenSandboxConfig({
     sha256: digest,
     bytes: bytes.length,
     config_path: validMount.source,
+    source_execd_image: sourceExecdImage,
     source_egress_image: expectedEgressImage,
   };
 }
 
-export async function verifyOpenSandboxConfigBackup({recovery, generation, backup, expectedEgressImage}) {
+export async function verifyOpenSandboxConfigBackup({recovery, generation, backup, expectedExecdImage, expectedEgressImage}) {
   const expectedFile = opensandboxConfigBackupFilename(generation);
   if (!backup || backup.file !== expectedFile || !SHA256_RE.test(backup.sha256 ?? '')) {
     throw new Error('OpenSandbox config backup binding mismatch');
@@ -869,16 +973,33 @@ export async function verifyOpenSandboxConfigBackup({recovery, generation, backu
   if (sha256(bytes) !== backup.sha256) {
     throw new Error('OpenSandbox config backup sha256 mismatch');
   }
-  const parsedEgressImage = parseOpenSandboxEgressImageFromToml(bytes.toString('utf8'));
+  const text = bytes.toString('utf8');
+  const parsedExecdImage = parseOpenSandboxExecdImageFromToml(text);
+  if (!isOfficialOpenSandboxExecdImage(parsedExecdImage)) {
+    throw new Error('OpenSandbox config backup execd digest is unsupported');
+  }
+  if (expectedExecdImage && parsedExecdImage !== expectedExecdImage) {
+    throw new Error('OpenSandbox config backup execd digest mismatch');
+  }
+  const parsedEgressImage = parseOpenSandboxEgressImageFromToml(text);
+  if (!isOfficialOpenSandboxEgressImage(parsedEgressImage)) {
+    throw new Error('OpenSandbox config backup egress digest is unsupported');
+  }
   if (expectedEgressImage && parsedEgressImage !== expectedEgressImage) {
     throw new Error('OpenSandbox config backup egress digest mismatch');
   }
   return {ok: true, file: backup.file, sha256: backup.sha256, bytes};
 }
 
-export async function applyOpenSandboxEgressConfig({configMount, targetEgressImage}) {
+export async function applyOpenSandboxConfig({configMount, targetExecdImage, targetEgressImage}) {
   const validMount = validateOpenSandboxConfigMount(configMount);
-  if (!isOfficialOpenSandboxEgressImage(targetEgressImage)) {
+  if (targetExecdImage === undefined && targetEgressImage === undefined) {
+    throw new Error('target OpenSandbox execd or egress image reference is required');
+  }
+  if (targetExecdImage !== undefined && !isOfficialOpenSandboxExecdImage(targetExecdImage)) {
+    throw new Error('unsupported target OpenSandbox execd image reference');
+  }
+  if (targetEgressImage !== undefined && !isOfficialOpenSandboxEgressImage(targetEgressImage)) {
     throw new Error('unsupported target OpenSandbox egress image reference');
   }
   const info = await lstat(validMount.source);
@@ -886,22 +1007,33 @@ export async function applyOpenSandboxEgressConfig({configMount, targetEgressIma
     throw new Error('OpenSandbox config.toml host file is invalid or a symlink');
   }
   const currentText = (await readFile(validMount.source)).toString('utf8');
-  const nextText = rewriteOpenSandboxEgressImageInToml(currentText, targetEgressImage);
+  const nextText = rewriteOpenSandboxConfigImagesInToml(currentText, {
+    execdImage: targetExecdImage,
+    egressImage: targetEgressImage,
+  });
   if (nextText !== currentText) {
     await atomicWriteRegularFile(validMount.source, Buffer.from(nextText, 'utf8'));
   }
   const verifiedText = (await readFile(validMount.source)).toString('utf8');
-  if (parseOpenSandboxEgressImageFromToml(verifiedText) !== targetEgressImage) {
+  if (targetExecdImage !== undefined && parseOpenSandboxExecdImageFromToml(verifiedText) !== targetExecdImage) {
+    throw new Error('OpenSandbox config.toml execd digest verification failed after write');
+  }
+  if (targetEgressImage !== undefined && parseOpenSandboxEgressImageFromToml(verifiedText) !== targetEgressImage) {
     throw new Error('OpenSandbox config.toml egress digest verification failed after write');
   }
-  return {updated: nextText !== currentText, config_path: validMount.source, egress_image: targetEgressImage};
+  return {
+    updated: nextText !== currentText,
+    config_path: validMount.source,
+    ...(targetExecdImage !== undefined ? {execd_image: targetExecdImage} : {}),
+    ...(targetEgressImage !== undefined ? {egress_image: targetEgressImage} : {}),
+  };
 }
 
 export async function restoreOpenSandboxConfig({
-  configMount, recovery, generation, backup, expectedEgressImage,
+  configMount, recovery, generation, backup, expectedExecdImage, expectedEgressImage,
 }) {
   const validMount = validateOpenSandboxConfigMount(configMount);
-  const {bytes} = await verifyOpenSandboxConfigBackup({recovery, generation, backup, expectedEgressImage});
+  const {bytes} = await verifyOpenSandboxConfigBackup({recovery, generation, backup, expectedExecdImage, expectedEgressImage});
   await atomicWriteRegularFile(validMount.source, bytes);
   const after = await readFile(validMount.source);
   if (sha256(after) !== backup.sha256) {
@@ -1066,11 +1198,16 @@ export function parseLiveOpenSandboxConfigOutput(rawOutput) {
   if (bytes.length === 0 || bytes.length > OPENSANDBOX_CONFIG_MAX_BYTES || sha256(bytes) !== expectedSha) {
     throw new Error('live OpenSandbox container config.toml integrity check failed');
   }
-  const image = parseOpenSandboxEgressImageFromToml(bytes.toString('utf8'));
-  if (!isOfficialOpenSandboxEgressImage(image)) {
+  const text = bytes.toString('utf8');
+  const execdImage = parseOpenSandboxExecdImageFromToml(text);
+  if (!isOfficialOpenSandboxExecdImage(execdImage)) {
+    throw new Error('live OpenSandbox container config.toml [runtime].execd_image is unsupported');
+  }
+  const egressImage = parseOpenSandboxEgressImageFromToml(text);
+  if (!isOfficialOpenSandboxEgressImage(egressImage)) {
     throw new Error('live OpenSandbox container config.toml [egress].image is unsupported');
   }
-  return {egressImage: image, sha256: expectedSha, bytes};
+  return {execdImage, egressImage, sha256: expectedSha, bytes};
 }
 
 export function readLiveOpenSandboxConfig({dc}) {
@@ -1078,13 +1215,12 @@ export function readLiveOpenSandboxConfig({dc}) {
   return parseLiveOpenSandboxConfigOutput(output);
 }
 
-export function readLiveOpenSandboxEgressImage({dc}) {
-  return readLiveOpenSandboxConfig({dc}).egressImage;
-}
-
-export function verifyOpenSandboxContainer({dc, run, expectedImage, expectedEgressImage}) {
+export function verifyOpenSandboxContainer({dc, run, expectedImage, expectedExecdImage, expectedEgressImage}) {
   if (!isOfficialOpenSandboxServerImage(expectedImage)) {
     throw new Error('unsupported expected OpenSandbox Server image');
+  }
+  if (expectedExecdImage !== undefined && !isOfficialOpenSandboxExecdImage(expectedExecdImage)) {
+    throw new Error('unsupported expected OpenSandbox Execd image');
   }
   if (expectedEgressImage !== undefined && !isOfficialOpenSandboxEgressImage(expectedEgressImage)) {
     throw new Error('unsupported expected OpenSandbox Egress image');
@@ -1094,31 +1230,51 @@ export function verifyOpenSandboxContainer({dc, run, expectedImage, expectedEgre
     throw new Error('OpenSandbox container image verification failed');
   }
   dc(['exec', '-T', 'opensandbox', OPENSANDBOX_PYTHON, OPENSANDBOX_HEALTH_SCRIPT]);
+  let liveExecdImage;
   let liveEgressImage;
-  if (expectedEgressImage !== undefined) {
-    liveEgressImage = readLiveOpenSandboxEgressImage({dc});
-    if (liveEgressImage !== expectedEgressImage) {
-      throw new Error('OpenSandbox container egress config verification failed');
+  if (expectedExecdImage !== undefined || expectedEgressImage !== undefined) {
+    const liveConfig = readLiveOpenSandboxConfig({dc});
+    if (expectedExecdImage !== undefined) {
+      liveExecdImage = liveConfig.execdImage;
+      if (liveExecdImage !== expectedExecdImage) {
+        throw new Error('OpenSandbox container execd config verification failed');
+      }
+    }
+    if (expectedEgressImage !== undefined) {
+      liveEgressImage = liveConfig.egressImage;
+      if (liveEgressImage !== expectedEgressImage) {
+        throw new Error('OpenSandbox container egress config verification failed');
+      }
     }
   }
-  return {ok: true, image: container.image, ...(liveEgressImage ? {egressImage: liveEgressImage} : {})};
+  return {
+    ok: true,
+    image: container.image,
+    ...(liveExecdImage ? {execdImage: liveExecdImage} : {}),
+    ...(liveEgressImage ? {egressImage: liveEgressImage} : {}),
+  };
 }
 
 export async function startAndVerifyOpenSandbox({
-  dc, run, expectedImage, expectedEgressImage, forceRecreate = false,
+  dc, run, expectedImage, expectedExecdImage, expectedEgressImage, forceRecreate = false,
   readyTimeoutMs = DEFAULT_READY_TIMEOUT_MS, pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
 }) {
   if (!isOfficialOpenSandboxServerImage(expectedImage)) {
     throw new Error('unsupported expected OpenSandbox Server image');
+  }
+  if (expectedExecdImage !== undefined && !isOfficialOpenSandboxExecdImage(expectedExecdImage)) {
+    throw new Error('unsupported expected OpenSandbox Execd image');
   }
   if (expectedEgressImage !== undefined && !isOfficialOpenSandboxEgressImage(expectedEgressImage)) {
     throw new Error('unsupported expected OpenSandbox Egress image');
   }
   const current = inspectOpenSandboxContainer({dc, run});
   let matchesLive = Boolean(current && current.running && !current.restarting && current.image === expectedImage);
-  if (matchesLive && expectedEgressImage !== undefined) {
+  if (matchesLive && (expectedExecdImage !== undefined || expectedEgressImage !== undefined)) {
     try {
-      matchesLive = readLiveOpenSandboxEgressImage({dc}) === expectedEgressImage;
+      const liveConfig = readLiveOpenSandboxConfig({dc});
+      matchesLive = (expectedExecdImage === undefined || liveConfig.execdImage === expectedExecdImage)
+        && (expectedEgressImage === undefined || liveConfig.egressImage === expectedEgressImage);
     } catch {
       matchesLive = false;
     }
@@ -1133,8 +1289,13 @@ export async function startAndVerifyOpenSandbox({
   const interval = Math.max(10, pollIntervalMs);
   while (true) {
     try {
-      verifyOpenSandboxContainer({dc, run, expectedImage, expectedEgressImage});
-      return {started: true, image: expectedImage, ...(expectedEgressImage ? {egressImage: expectedEgressImage} : {})};
+      verifyOpenSandboxContainer({dc, run, expectedImage, expectedExecdImage, expectedEgressImage});
+      return {
+        started: true,
+        image: expectedImage,
+        ...(expectedExecdImage ? {execdImage: expectedExecdImage} : {}),
+        ...(expectedEgressImage ? {egressImage: expectedEgressImage} : {}),
+      };
     } catch {
       /* Bounded readiness polling. */
     }

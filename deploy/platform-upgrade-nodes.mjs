@@ -3,13 +3,20 @@ import { execFile } from "node:child_process";
 import {
   EGRESS_CONFIG_CHECK_PY,
   OFFICIAL_OPENSANDBOX_EGRESS_RE,
+  OFFICIAL_OPENSANDBOX_EXECD_RE,
   OFFICIAL_OPENSANDBOX_SERVER_RE,
   STAGED_RESTORE_PY,
   isOfficialOpenSandboxEgressImage,
+  isOfficialOpenSandboxExecdImage,
   isOfficialOpenSandboxServerImage,
   parseLiveOpenSandboxConfigOutput,
   parseOpenSandboxEgressImageFromToml,
+  parseOpenSandboxExecdImageFromToml,
+  parseTomlSectionImage,
+  rewriteOpenSandboxConfigImagesInToml,
   rewriteOpenSandboxEgressImageInToml,
+  rewriteOpenSandboxExecdImageInToml,
+  rewriteTomlSectionImage,
 } from "./platform-upgrade-opensandbox.mjs";
 
 export function validateNodeInventory(inventory, registeredWorkerIds) {
@@ -109,7 +116,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     if (info.isSymbolicLink() || !info.isFile() || info.size > 1024 * 1024) throw new Error("refusing managed file symlink");
     return fs.readFile(file, encoding);
   };
-  const resolveWorkerActualEgressSource = async () => {
+  const resolveWorkerActualConfigSource = async () => {
     const beforeOpenSandbox = beforeRows.find(row => row.Config?.Labels?.["com.docker.compose.service"] === "opensandbox");
     let configSource = null;
     if (beforeOpenSandbox) {
@@ -140,7 +147,12 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     } catch {
       throw new Error("worker opensandbox config.toml mount unavailable");
     }
-    const hostEgressImage = parseOpenSandboxEgressImageFromToml(hostBytes.toString("utf8"));
+    const hostText = hostBytes.toString("utf8");
+    const hostExecdImage = parseOpenSandboxExecdImageFromToml(hostText);
+    if (!isOfficialOpenSandboxExecdImage(hostExecdImage)) {
+      throw new Error("worker opensandbox config.toml [runtime].execd_image is unsupported");
+    }
+    const hostEgressImage = parseOpenSandboxEgressImageFromToml(hostText);
     if (!isOfficialOpenSandboxEgressImage(hostEgressImage)) {
       throw new Error("worker opensandbox config.toml [egress].image is unsupported");
     }
@@ -153,6 +165,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
       return {
         bytes: live.bytes,
         sha256: live.sha256,
+        execdImage: live.execdImage,
         egressImage: live.egressImage,
         configSource,
         containerImage: typeof beforeOpenSandbox.Config?.Image === "string" ? beforeOpenSandbox.Config.Image.trim() : null,
@@ -161,6 +174,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     return {
       bytes: hostBytes,
       sha256: sha(hostBytes),
+      execdImage: hostExecdImage,
       egressImage: hostEgressImage,
       configSource,
       containerImage: typeof beforeOpenSandbox?.Config?.Image === "string" ? beforeOpenSandbox.Config.Image.trim() : null,
@@ -168,7 +182,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
   };
   if (action === "inspect-source") {
     if (node.kind !== "worker") throw new Error("inspect-source only supports worker nodes");
-    const actual = await resolveWorkerActualEgressSource();
+    const actual = await resolveWorkerActualConfigSource();
     if (actual.containerImage && !isOfficialOpenSandboxServerImage(actual.containerImage)) {
       throw new Error("worker opensandbox container image is unsupported");
     }
@@ -179,6 +193,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
       binding_hash: binding,
       inventory_binding_hash: inventoryBindingHash,
       opensandbox_image: actual.containerImage,
+      opensandbox_execd_image: actual.execdImage,
       opensandbox_egress_image: actual.egressImage,
       opensandbox_config_sha256: actual.sha256,
     };
@@ -207,7 +222,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     const overlay = { services: {} };
     const evidence = { node_id: node.id, kind: node.kind, generation, version, binding_hash: binding, inventory_binding_hash: inventoryBindingHash };
     let rewrittenOpensandboxConfig = null;
-    let workerEgressSourceBackup = null;
+    let workerConfigSourceBackup = null;
     if (node.kind === "worker") {
       if (typeof request.generationToken !== "string" || request.generationToken.length < 32 || request.generationToken.length > 512) throw new Error("worker generation enrollment token is required");
       for (const key of ["workerScript", "workerContract"]) if (typeof request[key] !== "string" || !request[key] || request[key].length > 1024 * 1024) throw new Error("trusted candidate worker scripts are required");
@@ -230,12 +245,18 @@ export async function remoteNodeAction(request, testDependencies = {}) {
           overlay.services["opensandbox-resource-preflight"] = { image: request.opensandboxImage };
         }
       }
-      if (request.restoreOpensandboxEgressFromGeneration !== undefined && !/^[a-f0-9-]{36}$/.test(request.restoreOpensandboxEgressFromGeneration)) {
-        throw new Error("invalid opensandbox egress rollback backup generation");
+      if (request.restoreOpensandboxConfigFromGeneration !== undefined && !/^[a-f0-9-]{36}$/.test(request.restoreOpensandboxConfigFromGeneration)) {
+        throw new Error("invalid opensandbox config rollback backup generation");
       }
-      if (request.opensandboxEgressImage !== undefined || request.restoreOpensandboxEgressFromGeneration !== undefined) {
+      if (request.opensandboxExecdImage !== undefined || request.opensandboxEgressImage !== undefined || request.restoreOpensandboxConfigFromGeneration !== undefined) {
+        if (request.opensandboxExecdImage !== undefined && !isOfficialOpenSandboxExecdImage(request.opensandboxExecdImage)) {
+          throw new Error("candidate opensandbox execd digest reference is required");
+        }
         if (request.opensandboxEgressImage !== undefined && !isOfficialOpenSandboxEgressImage(request.opensandboxEgressImage)) {
           throw new Error("candidate opensandbox egress digest reference is required");
+        }
+        if (request.expectedSourceOpensandboxExecdImage !== undefined && !isOfficialOpenSandboxExecdImage(request.expectedSourceOpensandboxExecdImage)) {
+          throw new Error("expected source opensandbox execd digest reference is invalid");
         }
         if (request.expectedSourceOpensandboxEgressImage !== undefined && !isOfficialOpenSandboxEgressImage(request.expectedSourceOpensandboxEgressImage)) {
           throw new Error("expected source opensandbox egress digest reference is invalid");
@@ -243,78 +264,99 @@ export async function remoteNodeAction(request, testDependencies = {}) {
         if (request.expectedSourceOpensandboxConfigSha256 !== undefined && !/^[a-f0-9]{64}$/.test(request.expectedSourceOpensandboxConfigSha256)) {
           throw new Error("expected source opensandbox config sha256 is invalid");
         }
+        let targetExecdImage = request.opensandboxExecdImage;
         let targetEgressImage = request.opensandboxEgressImage;
-        if (request.restoreOpensandboxEgressFromGeneration) {
-          const sourceDir = path.join(upgradeRoot, request.restoreOpensandboxEgressFromGeneration);
+        if (request.restoreOpensandboxConfigFromGeneration) {
+          const sourceDir = path.join(upgradeRoot, request.restoreOpensandboxConfigFromGeneration);
           let sourceDirExists = true;
           let realSourceDir = null;
           try {
             realSourceDir = await fs.realpath(sourceDir);
           } catch (error) {
             if (error.code === "ENOENT") sourceDirExists = false;
-            else throw new Error("invalid worker opensandbox egress backup directory");
+            else throw new Error("invalid worker opensandbox config backup directory");
           }
           if (!sourceDirExists) {
-            const currentSource = await resolveWorkerActualEgressSource();
-            if (!targetEgressImage || currentSource.egressImage !== targetEgressImage) {
-              throw new Error("worker opensandbox egress rollback backup directory missing; refusing to apply unverified egress digest");
+            const currentSource = await resolveWorkerActualConfigSource();
+            if ((targetExecdImage && currentSource.execdImage !== targetExecdImage)
+              || (targetEgressImage && currentSource.egressImage !== targetEgressImage)
+              || (!targetExecdImage && !targetEgressImage)) {
+              throw new Error("worker opensandbox config rollback backup directory missing; refusing to apply unverified config digest");
             }
             if (request.expectedSourceOpensandboxConfigSha256 && currentSource.sha256 !== request.expectedSourceOpensandboxConfigSha256) {
-              throw new Error("worker opensandbox egress rollback config bytes mismatch");
+              throw new Error("worker opensandbox config rollback bytes mismatch");
             }
+            targetExecdImage = currentSource.execdImage;
+            targetEgressImage = currentSource.egressImage;
             rewrittenOpensandboxConfig = currentSource.bytes;
           } else {
-            if (realSourceDir !== sourceDir) throw new Error("worker opensandbox egress backup directory must not be a symlink");
-            let origEgressMeta;
+            if (realSourceDir !== sourceDir) throw new Error("worker opensandbox config backup directory must not be a symlink");
+            let origConfigMeta;
             try {
-              origEgressMeta = JSON.parse(await readNonSymlink(path.join(sourceDir, "opensandbox-egress-backup.json"), "utf8"));
+              origConfigMeta = JSON.parse(await readNonSymlink(path.join(sourceDir, "opensandbox-config-backup.json"), "utf8"));
             } catch {
-              throw new Error("worker opensandbox egress rollback backup receipt missing");
+              throw new Error("worker opensandbox config rollback backup receipt missing");
             }
-            if (!origEgressMeta
-              || origEgressMeta.generation !== request.restoreOpensandboxEgressFromGeneration
-              || origEgressMeta.binding_hash !== binding
-              || !isOfficialOpenSandboxEgressImage(origEgressMeta.previous_opensandbox_egress_image)
-              || !/^[a-f0-9]{64}$/.test(origEgressMeta.source_config_sha256 ?? "")) {
-              throw new Error("worker opensandbox egress rollback backup binding mismatch");
+            if (!origConfigMeta
+              || origConfigMeta.generation !== request.restoreOpensandboxConfigFromGeneration
+              || origConfigMeta.binding_hash !== binding
+              || !isOfficialOpenSandboxExecdImage(origConfigMeta.previous_opensandbox_execd_image)
+              || !isOfficialOpenSandboxEgressImage(origConfigMeta.previous_opensandbox_egress_image)
+              || !/^[a-f0-9]{64}$/.test(origConfigMeta.source_config_sha256 ?? "")) {
+              throw new Error("worker opensandbox config rollback backup binding mismatch");
             }
-            if (targetEgressImage && targetEgressImage !== origEgressMeta.previous_opensandbox_egress_image) {
+            if (targetExecdImage && targetExecdImage !== origConfigMeta.previous_opensandbox_execd_image) {
+              throw new Error("worker opensandbox execd rollback digest disagrees with node actual pre-upgrade source");
+            }
+            if (targetEgressImage && targetEgressImage !== origConfigMeta.previous_opensandbox_egress_image) {
               throw new Error("worker opensandbox egress rollback digest disagrees with node actual pre-upgrade source");
             }
-            const sourceBytes = await readNonSymlink(path.join(sourceDir, "opensandbox-egress-source.toml"));
-            if (sha(sourceBytes) !== origEgressMeta.source_config_sha256
-              || parseOpenSandboxEgressImageFromToml(sourceBytes.toString("utf8")) !== origEgressMeta.previous_opensandbox_egress_image) {
-              throw new Error("worker opensandbox egress rollback backup integrity mismatch");
+            const sourceBytes = await readNonSymlink(path.join(sourceDir, "opensandbox-config-source.toml"));
+            const sourceText = sourceBytes.toString("utf8");
+            if (sha(sourceBytes) !== origConfigMeta.source_config_sha256
+              || parseOpenSandboxExecdImageFromToml(sourceText) !== origConfigMeta.previous_opensandbox_execd_image
+              || parseOpenSandboxEgressImageFromToml(sourceText) !== origConfigMeta.previous_opensandbox_egress_image) {
+              throw new Error("worker opensandbox config rollback backup integrity mismatch");
             }
-            targetEgressImage = origEgressMeta.previous_opensandbox_egress_image;
+            targetExecdImage = origConfigMeta.previous_opensandbox_execd_image;
+            targetEgressImage = origConfigMeta.previous_opensandbox_egress_image;
             rewrittenOpensandboxConfig = sourceBytes;
           }
         } else {
-          const egressMetaPath = path.join(directory, "opensandbox-egress-backup.json");
-          const egressSourcePath = path.join(directory, "opensandbox-egress-source.toml");
-          const existingEgressMeta = await readNonSymlink(egressMetaPath, "utf8").then(JSON.parse).catch(error => {
+          const configMetaPath = path.join(directory, "opensandbox-config-backup.json");
+          const configSourcePath = path.join(directory, "opensandbox-config-source.toml");
+          const existingConfigMeta = await readNonSymlink(configMetaPath, "utf8").then(JSON.parse).catch(error => {
             if (error.code === "ENOENT") return null;
-            throw new Error("invalid worker opensandbox egress backup receipt");
+            throw new Error("invalid worker opensandbox config backup receipt");
           });
           let baseSourceBytes;
+          let baseSourceExecdImage;
           let baseSourceEgressImage;
           let baseSourceSha;
-          if (existingEgressMeta) {
-            if (existingEgressMeta.generation !== generation
-              || existingEgressMeta.binding_hash !== binding
-              || existingEgressMeta.target_opensandbox_egress_image !== targetEgressImage
-              || !isOfficialOpenSandboxEgressImage(existingEgressMeta.previous_opensandbox_egress_image)
-              || !/^[a-f0-9]{64}$/.test(existingEgressMeta.source_config_sha256 ?? "")) {
-              throw new Error("worker opensandbox egress backup binding mismatch");
+          if (existingConfigMeta) {
+            const effectiveTargetExecd = targetExecdImage ?? existingConfigMeta.previous_opensandbox_execd_image;
+            const effectiveTargetEgress = targetEgressImage ?? existingConfigMeta.previous_opensandbox_egress_image;
+            if (existingConfigMeta.generation !== generation
+              || existingConfigMeta.binding_hash !== binding
+              || existingConfigMeta.target_opensandbox_execd_image !== effectiveTargetExecd
+              || existingConfigMeta.target_opensandbox_egress_image !== effectiveTargetEgress
+              || !isOfficialOpenSandboxExecdImage(existingConfigMeta.previous_opensandbox_execd_image)
+              || !isOfficialOpenSandboxEgressImage(existingConfigMeta.previous_opensandbox_egress_image)
+              || !/^[a-f0-9]{64}$/.test(existingConfigMeta.source_config_sha256 ?? "")) {
+              throw new Error("worker opensandbox config backup binding mismatch");
             }
-            baseSourceBytes = await readNonSymlink(egressSourcePath);
+            baseSourceBytes = await readNonSymlink(configSourcePath);
             baseSourceSha = sha(baseSourceBytes);
-            if (baseSourceSha !== existingEgressMeta.source_config_sha256) {
-              throw new Error("worker opensandbox egress backup integrity mismatch");
+            if (baseSourceSha !== existingConfigMeta.source_config_sha256) {
+              throw new Error("worker opensandbox config backup integrity mismatch");
             }
-            baseSourceEgressImage = existingEgressMeta.previous_opensandbox_egress_image;
+            baseSourceExecdImage = existingConfigMeta.previous_opensandbox_execd_image;
+            baseSourceEgressImage = existingConfigMeta.previous_opensandbox_egress_image;
           } else {
-            const actualSource = await resolveWorkerActualEgressSource();
+            const actualSource = await resolveWorkerActualConfigSource();
+            if (request.expectedSourceOpensandboxExecdImage && actualSource.execdImage !== request.expectedSourceOpensandboxExecdImage) {
+              throw new Error("worker opensandbox actual execd digest disagrees with expected pre-upgrade source");
+            }
             if (request.expectedSourceOpensandboxEgressImage && actualSource.egressImage !== request.expectedSourceOpensandboxEgressImage) {
               throw new Error("worker opensandbox actual egress digest disagrees with expected pre-upgrade source");
             }
@@ -322,27 +364,37 @@ export async function remoteNodeAction(request, testDependencies = {}) {
               throw new Error("worker opensandbox actual config bytes disagree with expected pre-upgrade source");
             }
             baseSourceBytes = actualSource.bytes;
+            baseSourceExecdImage = actualSource.execdImage;
             baseSourceEgressImage = actualSource.egressImage;
             baseSourceSha = actualSource.sha256;
-            workerEgressSourceBackup = {
+            workerConfigSourceBackup = {
               bytes: baseSourceBytes,
               meta: {
                 kind: "backup",
                 generation,
                 binding_hash: binding,
+                previous_opensandbox_execd_image: baseSourceExecdImage,
                 previous_opensandbox_egress_image: baseSourceEgressImage,
                 source_config_sha256: baseSourceSha,
-                target_opensandbox_egress_image: targetEgressImage,
+                target_opensandbox_execd_image: targetExecdImage ?? baseSourceExecdImage,
+                target_opensandbox_egress_image: targetEgressImage ?? baseSourceEgressImage,
               },
             };
           }
+          targetExecdImage = targetExecdImage ?? baseSourceExecdImage;
+          targetEgressImage = targetEgressImage ?? baseSourceEgressImage;
           rewrittenOpensandboxConfig = Buffer.from(
-            rewriteOpenSandboxEgressImageInToml(baseSourceBytes.toString("utf8"), targetEgressImage),
+            rewriteOpenSandboxConfigImagesInToml(baseSourceBytes.toString("utf8"), {
+              execdImage: targetExecdImage,
+              egressImage: targetEgressImage,
+            }),
             "utf8",
           );
+          evidence.previous_opensandbox_execd_image = baseSourceExecdImage;
           evidence.previous_opensandbox_egress_image = baseSourceEgressImage;
-          evidence.opensandbox_egress_source_sha256 = baseSourceSha;
+          evidence.opensandbox_config_source_sha256 = baseSourceSha;
         }
+        evidence.opensandbox_execd_image = targetExecdImage;
         evidence.opensandbox_egress_image = targetEgressImage;
         evidence.opensandbox_config_sha256 = sha(rewrittenOpensandboxConfig);
         overlay.services.opensandbox = {
@@ -388,12 +440,14 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     }
     const requestHash = sha(JSON.stringify(evidence));
     if (metadata && metadata.request_hash !== requestHash) throw new Error("generation already bound to a different candidate");
-    if (node.kind === "worker" && evidence.opensandbox_egress_image) {
-      let cached = true;
-      try { await run(["image", "inspect", evidence.opensandbox_egress_image]); } catch { cached = false; }
-      if (!cached) {
-        await run(["pull", evidence.opensandbox_egress_image]);
-        await run(["image", "inspect", evidence.opensandbox_egress_image]);
+    if (node.kind === "worker") {
+      for (const digestRef of [evidence.opensandbox_execd_image, evidence.opensandbox_egress_image].filter(Boolean)) {
+        let cached = true;
+        try { await run(["image", "inspect", digestRef]); } catch { cached = false; }
+        if (!cached) {
+          await run(["pull", digestRef]);
+          await run(["image", "inspect", digestRef]);
+        }
       }
     }
     await run([...compose, "stop", ...services]);
@@ -561,9 +615,9 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     if (node.kind === "worker") {
       await privateWrite(path.join(directory, "worker-register.mjs"), request.workerScript);
       await privateWrite(path.join(directory, "worker-register-contract.mjs"), request.workerContract);
-      if (workerEgressSourceBackup) {
-        await privateWrite(path.join(directory, "opensandbox-egress-source.toml"), workerEgressSourceBackup.bytes);
-        await privateWrite(path.join(directory, "opensandbox-egress-backup.json"), JSON.stringify(workerEgressSourceBackup.meta));
+      if (workerConfigSourceBackup) {
+        await privateWrite(path.join(directory, "opensandbox-config-source.toml"), workerConfigSourceBackup.bytes);
+        await privateWrite(path.join(directory, "opensandbox-config-backup.json"), JSON.stringify(workerConfigSourceBackup.meta));
       }
       if (rewrittenOpensandboxConfig !== null) {
         await privateWrite(path.join(directory, "opensandbox-config.toml"), rewrittenOpensandboxConfig);
@@ -609,7 +663,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
       }
     } else if (row.Config.Image !== metadata.images[service] || sha(env.DATABASE_URL ?? "") !== metadata.database_sha256 || env.DEEPSONAR_RUNTIME_ROLE !== metadata.runtime_role) throw new Error("running control service candidate identity mismatch");
   }
-  const evidence = Object.fromEntries(["node_id", "kind", "generation", "version", "binding_hash", "inventory_binding_hash", "script_sha256", "contract_sha256", "token_sha256", "opensandbox_image", "opensandbox_egress_image", "opensandbox_config_sha256", "previous_opensandbox_egress_image", "opensandbox_egress_source_sha256", "database_sha256", "runtime_role", "images"].filter(key => Object.hasOwn(metadata, key)).map(key => [key, metadata[key]]));
+  const evidence = Object.fromEntries(["node_id", "kind", "generation", "version", "binding_hash", "inventory_binding_hash", "script_sha256", "contract_sha256", "token_sha256", "opensandbox_image", "opensandbox_execd_image", "opensandbox_egress_image", "opensandbox_config_sha256", "previous_opensandbox_execd_image", "previous_opensandbox_egress_image", "opensandbox_config_source_sha256", "database_sha256", "runtime_role", "images"].filter(key => Object.hasOwn(metadata, key)).map(key => [key, metadata[key]]));
   evidence.services = services;
   if (node.kind === "control") {
     const scheduler = rows.find(row => row.Config.Labels["com.docker.compose.service"] === "scheduler");
@@ -632,10 +686,17 @@ export function createManagedNodeRunner({ inventory, registeredWorkerIds, transp
     "const sha256 = value => createHash('sha256').update(value).digest('hex');",
     `const OFFICIAL_OPENSANDBOX_SERVER_RE = ${OFFICIAL_OPENSANDBOX_SERVER_RE.toString()};`,
     `const isOfficialOpenSandboxServerImage = ${isOfficialOpenSandboxServerImage.toString()};`,
+    `const OFFICIAL_OPENSANDBOX_EXECD_RE = ${OFFICIAL_OPENSANDBOX_EXECD_RE.toString()};`,
+    `const isOfficialOpenSandboxExecdImage = ${isOfficialOpenSandboxExecdImage.toString()};`,
     `const OFFICIAL_OPENSANDBOX_EGRESS_RE = ${OFFICIAL_OPENSANDBOX_EGRESS_RE.toString()};`,
     `const isOfficialOpenSandboxEgressImage = ${isOfficialOpenSandboxEgressImage.toString()};`,
+    `const parseTomlSectionImage = ${parseTomlSectionImage.toString()};`,
+    `const rewriteTomlSectionImage = ${rewriteTomlSectionImage.toString()};`,
+    `const parseOpenSandboxExecdImageFromToml = ${parseOpenSandboxExecdImageFromToml.toString()};`,
     `const parseOpenSandboxEgressImageFromToml = ${parseOpenSandboxEgressImageFromToml.toString()};`,
+    `const rewriteOpenSandboxExecdImageInToml = ${rewriteOpenSandboxExecdImageInToml.toString()};`,
     `const rewriteOpenSandboxEgressImageInToml = ${rewriteOpenSandboxEgressImageInToml.toString()};`,
+    `const rewriteOpenSandboxConfigImagesInToml = ${rewriteOpenSandboxConfigImagesInToml.toString()};`,
     `const EGRESS_CONFIG_CHECK_PY = ${JSON.stringify(EGRESS_CONFIG_CHECK_PY)};`,
     `const parseLiveOpenSandboxConfigOutput = ${parseLiveOpenSandboxConfigOutput.toString()};`,
     `const STAGED_RESTORE_PY = ${JSON.stringify(STAGED_RESTORE_PY)};`,
