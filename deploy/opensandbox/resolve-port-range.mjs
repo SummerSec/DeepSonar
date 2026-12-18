@@ -23,7 +23,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -104,6 +104,123 @@ export function rewritePortRange(toml, min, max) {
   return text
     .replace(/^port_range_min\s*=.*$/mu, `port_range_min = ${min}`)
     .replace(/^port_range_max\s*=.*$/mu, `port_range_max = ${max}`);
+}
+
+/** Linux kernel sysctl paths that OpenSandbox Server 1.3.x writes when [egress].disable_ipv6 = true (#1691). */
+export const LINUX_PROC_IPV4_DIR = "/proc/sys/net/ipv4";
+export const LINUX_IPV6_DISABLE_SYSCTL_PATHS = Object.freeze([
+  "/proc/sys/net/ipv6/conf/all/disable_ipv6",
+  "/proc/sys/net/ipv6/conf/default/disable_ipv6",
+  "/proc/sys/net/ipv6/conf/lo/disable_ipv6",
+]);
+
+/**
+ * Probe a `/proc/sys/net` path while separating ENOENT/ENOTDIR from permission
+ * or I/O errors so an unreadable `/proc` fails closed instead of disabling IPv6 guards.
+ */
+export function probeLinuxProcPath(targetPath) {
+  try {
+    statSync(targetPath);
+    return "present";
+  } catch (error) {
+    const code = error && typeof error === "object" ? error.code : undefined;
+    if (code === "ENOENT" || code === "ENOTDIR") return "missing";
+    return "error";
+  }
+}
+
+/** Read [egress].disable_ipv6 strictly within the [egress] section. */
+export function parseEgressDisableIpv6(toml) {
+  const lines = String(toml ?? "").split(/\r?\n/u);
+  let section = "";
+  for (const line of lines) {
+    const header = /^\s*\[([^\]]+)\]\s*(?:#.*)?$/u.exec(line);
+    if (header) {
+      section = header[1].trim();
+      continue;
+    }
+    if (section !== "egress") continue;
+    const match = /^\s*disable_ipv6\s*=\s*(true|false)\s*(?:#.*)?$/u.exec(line);
+    if (match) return match[1] === "true";
+  }
+  return undefined;
+}
+
+/** Rewrite [egress].disable_ipv6 in place while preserving section layout, CRLF/LF and inline comments. */
+export function rewriteEgressDisableIpv6(toml, disableIpv6) {
+  if (typeof disableIpv6 !== "boolean") {
+    throw new Error("disableIpv6 must be a boolean");
+  }
+  const text = String(toml ?? "");
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const lines = text.split(/\r?\n/u);
+  let section = "";
+  let replaced = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const header = /^\s*\[([^\]]+)\]\s*(?:#.*)?$/u.exec(line);
+    if (header) {
+      section = header[1].trim();
+      continue;
+    }
+    if (section !== "egress") continue;
+    const match = /^(\s*disable_ipv6\s*=\s*)(?:true|false)(\s*(?:#.*)?)$/u.exec(line);
+    if (match) {
+      lines[index] = `${match[1]}${disableIpv6 ? "true" : "false"}${match[2]}`;
+      replaced += 1;
+    }
+  }
+  if (replaced === 0) {
+    throw new Error("config.toml is missing disable_ipv6 under [egress]");
+  }
+  if (replaced > 1) {
+    throw new Error("config.toml has duplicate disable_ipv6 keys under [egress]");
+  }
+  return lines.join(eol);
+}
+
+/**
+ * Decide whether a local Linux Docker host lacks IPv6 kernel sysctls (e.g. ipv6.disable=1).
+ *
+ * When the kernel has no `/proc/sys/net/ipv6/conf/{all,default,lo}/disable_ipv6`,
+ * OpenSandbox Server 1.3.1 injects those sysctls on the egress sidecar and fails at
+ * OCI `start()`. Setting `[egress].disable_ipv6 = false` on an IPv4-only kernel keeps
+ * security intact (IPv6 is already absent in the kernel) while unblocking container start.
+ */
+export function decideLinuxIpv6Config(input = {}) {
+  const {
+    platform = process.platform,
+    env = process.env,
+    probePath = probeLinuxProcPath,
+    dockerRun,
+  } = input;
+  if (platform !== "linux") return { status: "skipped", reason: "host is not linux" };
+  if (targetsRemoteDockerHost(env, { run: dockerRun })) {
+    return {
+      status: "skipped",
+      reason: "the docker endpoint in use is not this host, so local /proc/sys/net/ipv6 is not evidence",
+    };
+  }
+  if (probePath(LINUX_PROC_IPV4_DIR) !== "present") {
+    return { status: "skipped", reason: "/proc/sys/net/ipv4 is unavailable; keeping committed disable_ipv6" };
+  }
+  const missingPaths = [];
+  const errorPaths = [];
+  for (const sysctlPath of LINUX_IPV6_DISABLE_SYSCTL_PATHS) {
+    const state = probePath(sysctlPath);
+    if (state === "missing") missingPaths.push(sysctlPath);
+    else if (state !== "present") errorPaths.push(sysctlPath);
+  }
+  if (errorPaths.length > 0) {
+    return {
+      status: "skipped",
+      reason: `cannot inspect IPv6 sysctl paths (${errorPaths.join(", ")}); keeping committed disable_ipv6`,
+    };
+  }
+  if (missingPaths.length === 0) {
+    return { status: "skipped", reason: "host kernel exposes IPv6 sysctl paths; keeping disable_ipv6 = true" };
+  }
+  return { status: "decided", disableIpv6: false, missingPaths };
 }
 
 /** Local daemons are reachable over a named pipe or a unix socket; anything else is another host. */

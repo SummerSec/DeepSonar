@@ -53,3 +53,92 @@ for (const action of ["status", "logs", "check"]) {
     }
   });
 }
+
+test("#1691 deploy.sh 无 node 纯 IPv4 Linux shell 回退路径生成并核验 config.runtime-ipv4.toml", { timeout: 90_000 }, () => {
+  const copy = makeCopy();
+  try {
+    const procNet = join(copy.root, "proc-net");
+    mkdirSync(join(procNet, "ipv4"), { recursive: true });
+    // 构造不含 /ipv6 的伪 /proc/sys/net，并构造只响应 context / inspect / ps / exec 的假 docker。
+    const targetConfig = join(copy.dir, "opensandbox", "config.runtime-ipv4.toml");
+    writeFileSync(join(copy.bin, "docker"), `#!/bin/sh
+if [ "$1" = "context" ] && [ "$2" = "show" ]; then
+  echo "default"
+  exit 0
+fi
+if [ "$1" = "container" ] && [ "$2" = "inspect" ]; then
+  if [ "\${FAKE_MOUNTED:-0}" = "1" ]; then
+    printf '/etc/opensandbox/config.toml=%s\\n' "${targetConfig}"
+    exit 0
+  fi
+  echo "Error: No such object: deepsonar-opensandbox" >&2
+  exit 1
+fi
+if [ "$1" = "ps" ]; then
+  exit 0
+fi
+if [ "$1" = "exec" ]; then
+  cat "${targetConfig}"
+  exit 0
+fi
+exit 0
+`, { mode: 0o755 });
+
+    // 从 deploy.sh 提取纯 shell 辅助函数，在隔离无 node 场景下直接执行 prepare + verify。
+    const deploySh = readFileSync(join(copy.dir, "deploy.sh"), "utf8");
+    const startIdx = deploySh.indexOf("ds_docker_endpoint_is_local()");
+    const endIdx = deploySh.indexOf("prepare_opensandbox_runtime_config()");
+    assert.ok(startIdx > 0 && endIdx > startIdx, "deploy.sh must define shell IPv4 fallback functions");
+    const snippet = deploySh.slice(startIdx, endIdx);
+    const runner = `
+set -eu
+SCRIPT_DIR=${JSON.stringify(copy.dir)}
+OS_RANGE_CONTAINER="deepsonar-opensandbox"
+OS_RANGE_PROJECT="deepsonar"
+OS_RANGE_PATH=""
+${snippet}
+prepare_opensandbox_ipv4_config_shell
+test "$OPENSANDBOX_CONFIG_FILE" = ${JSON.stringify(targetConfig)}
+FAKE_MOUNTED=1 verify_opensandbox_ipv4_config_shell
+`;
+    const result = spawnSync("/bin/bash", ["-c", runner], {
+      encoding: "utf8",
+      env: {
+        PATH: `${copy.bin}:/usr/bin:/bin`,
+        DEEPSONAR_PROC_NET_ROOT: procNet,
+      },
+      timeout: 30_000,
+    });
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    assert.match(result.stdout, /disable_ipv6=false \(IPv4-only host\)/);
+    const written = readFileSync(targetConfig, "utf8");
+    assert.match(written, /\[egress\][\s\S]*disable_ipv6 = false/);
+    // 双栈（存在 ipv6/conf/{all,default,lo}/disable_ipv6）必须跳过且不生成运行配置。
+    for (const key of ["all", "default", "lo"]) {
+      mkdirSync(join(procNet, "ipv6", "conf", key), { recursive: true });
+      writeFileSync(join(procNet, "ipv6", "conf", key, "disable_ipv6"), "0\n");
+    }
+    rmSync(targetConfig, { force: true });
+    const dualRes = spawnSync("/bin/bash", ["-c", `
+set -eu
+SCRIPT_DIR=${JSON.stringify(copy.dir)}
+OS_RANGE_CONTAINER="deepsonar-opensandbox"
+OS_RANGE_PROJECT="deepsonar"
+OS_RANGE_PATH=""
+${snippet}
+prepare_opensandbox_ipv4_config_shell
+test -z "\${OPENSANDBOX_CONFIG_FILE:-}"
+`], {
+      encoding: "utf8",
+      env: {
+        PATH: `${copy.bin}:/usr/bin:/bin`,
+        DEEPSONAR_PROC_NET_ROOT: procNet,
+      },
+      timeout: 30_000,
+    });
+    assert.equal(dualRes.status, 0, `${dualRes.stdout}\n${dualRes.stderr}`);
+    assert.equal(existsSync(targetConfig), false, "双栈宿主不得生成 config.runtime-ipv4.toml");
+  } finally {
+    copy.cleanup();
+  }
+});
