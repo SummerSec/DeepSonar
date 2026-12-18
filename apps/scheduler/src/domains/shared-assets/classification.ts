@@ -20,11 +20,13 @@ export type ClassificationUpdate = {
 };
 
 // 当前规则均未通过独立质量验收。自动值只进入建议，人工添加值才进入精确结果。
-export function effectiveSelection(observed: AssetObservations, corrections: AssetCorrections): AssetSelections & {
+export function effectiveSelection(
+  observed: AssetObservations, corrections: AssetCorrections, rule = ASSET_RULE_REVISION,
+): AssetSelections & {
   suggestions: AssetSelections;
 } {
   const suggest = <T extends string>(values: T[], delta?: { add: T[]; remove: T[] }) =>
-    values.filter((v) => !delta?.remove.includes(v) && !delta?.add.includes(v));
+    rule < ASSET_RULE_REVISION ? [] : values.filter((v) => !delta?.remove.includes(v) && !delta?.add.includes(v));
   return {
     domains: [...(corrections.domains?.add ?? [])].sort(),
     kinds: [...(corrections.kinds?.add ?? [])].sort(),
@@ -42,7 +44,7 @@ export function classificationDetail(row: Record<string, unknown> | undefined): 
   const corrections = (row?.corrections_json ?? {}) as AssetCorrections;
   const rule = Number(row?.rule_revision ?? 0);
   return {
-    ...effectiveSelection(observations, corrections),
+    ...effectiveSelection(observations, corrections, rule),
     revision: Number(row?.revision ?? 0), pending: rule < ASSET_RULE_REVISION,
     corrected: Object.keys(corrections).length > 0, rule_revision: rule, observations, corrections,
   };
@@ -74,7 +76,7 @@ export async function saveClassification(
   const observed = "observed" in change ? change.observed : undefined;
   const observations = observed ?? current.observations;
   const rule = observed ? ASSET_RULE_REVISION : current.rule_revision;
-  const effective = effectiveSelection(observations, corrections);
+  const effective = effectiveSelection(observations, corrections, rule);
   const [saved] = await tx`
     INSERT INTO shared_asset_version_classifications
       (version_id,rule_revision,revision,observations_json,corrections_json,effective_json)

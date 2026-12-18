@@ -311,7 +311,8 @@ export async function listSharedAssets(input: AssetListQuery & {
     if (!values?.length) return sql`true`;
     const exact = sql`(c.effective_json -> ${key}::text) ?| ${sql.array(values)}::text[]`;
     return suggestions
-      ? sql`(${exact} OR (c.effective_json -> 'suggestions' -> ${key}::text) ?| ${sql.array(values)}::text[])`
+      ? sql`(${exact} OR (c.rule_revision>=${ASSET_RULE_REVISION}
+          AND (c.effective_json -> 'suggestions' -> ${key}::text) ?| ${sql.array(values)}::text[]))`
       : exact;
   };
   // 分项只保留其他维度的精确条件，避免已选领域把其余可选领域显示成零。
@@ -324,7 +325,7 @@ export async function listSharedAssets(input: AssetListQuery & {
   // 一次查询固定授权范围、计数和本页。每份文件只落入一个组，分页为空也返回计数。
   const rows = await sql`
     WITH scoped AS (
-      SELECT a.id,v.id AS version_id,v.created_at,
+      SELECT a.id,v.id AS version_id,v.created_at, coalesce(c.rule_revision,0)<${ASSET_RULE_REVISION} AS pending,
         CASE WHEN ${matches("domains")} AND ${matches("kinds")} AND ${matches("platforms")} THEN 'exact'
           WHEN ${matches("domains", true)} AND ${matches("kinds", true)} AND ${matches("platforms", true)} THEN 'suggested'
         END AS bucket,
@@ -340,6 +341,7 @@ export async function listSharedAssets(input: AssetListQuery & {
     ), counts AS (
       SELECT count(*) FILTER (WHERE bucket='exact')::int AS exact,
         count(*) FILTER (WHERE bucket='suggested')::int AS suggested,
+        count(*) FILTER (WHERE pending)::int AS pending,
         ${facetCounts("domains")} AS domains, ${facetCounts("kinds")} AS kinds, ${facetCounts("platforms")} AS platforms
       FROM scoped
     ), page AS (
@@ -355,11 +357,13 @@ export async function listSharedAssets(input: AssetListQuery & {
     LEFT JOIN shared_asset_versions v ON v.id=page.version_id
     LEFT JOIN shared_asset_version_classifications c ON c.version_id=v.id
     ORDER BY v.created_at DESC,a.id DESC`;
+  const empty = effectiveSelection(unknownAsset(), {});
   return {
     counts: rows[0]!.counts,
     items: rows.filter(row => row.id).map(({ counts, classification_revision, effective_json, pending, corrected, ...row }) => ({
       ...row,
-      classification: { ...(effective_json ?? effectiveSelection(unknownAsset(), {})),
+      // 补算前保留人工确认值，列表和筛选均不再提供旧规则的建议。
+      classification: { ...(effective_json ?? empty), ...(pending ? { suggestions: empty.suggestions } : {}),
         revision: Number(classification_revision ?? 0), pending, corrected },
       metadata_etag: sharedAssetMetadataEtag(Number(row.current_version), row.labels_json),
     })),

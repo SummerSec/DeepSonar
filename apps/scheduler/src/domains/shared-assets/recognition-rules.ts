@@ -17,6 +17,61 @@ function nonempty(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+// 只认清单明示的目标。不从默认值、关联应用、运行环境或文件名补全其他平台。
+function expoTargets(value: unknown): AssetObservations | undefined {
+  if (!object(value) || !nonempty(value.name) || !nonempty(value.slug) || !/^[\w-]+$/.test(value.slug)) return;
+  const targets = value.platforms;
+  if (!Array.isArray(targets) || !targets.length || new Set(targets).size !== targets.length ||
+      !targets.every((item) => item === "web" || item === "android" || item === "ios")) return;
+  const result: AssetObservations = { ...unknownAsset(), format: "json", evidence: "expo_config", kinds: ["config"] };
+  if (targets.includes("web")) result.domains.push("web");
+  if (targets.includes("android")) result.platforms.push("android");
+  if (targets.includes("ios")) result.platforms.push("ios");
+  if (result.platforms.length) result.domains.push("mobile");
+  return result;
+}
+
+const desktopBundles = new Map<string, "windows" | "macos" | "linux">([
+  ["msi", "windows"], ["nsis", "windows"], ["app", "macos"], ["dmg", "macos"],
+  ["deb", "linux"], ["rpm", "linux"], ["appimage", "linux"], ["pacman", "linux"],
+]);
+
+function desktopTargets(value: Record<string, unknown>): AssetObservations | undefined {
+  if (typeof value.$schema !== "string" || !/^https:\/\/schema\.tauri\.app\/config\/2(?:\.\d+\.\d+)?$/.test(value.$schema) ||
+      !nonempty(value.identifier) || value.identifier === "com.tauri.dev" ||
+      !/^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$/.test(value.identifier) ||
+      !object(value.app) || !Array.isArray(value.app.windows) ||
+      !value.app.windows.some((item) => object(item) && nonempty(item.title) && item.create !== false) ||
+      !object(value.bundle) || value.bundle.active !== true) return;
+  const targets = value.bundle.targets;
+  if (!Array.isArray(targets) || !targets.length || !targets.every((item) => desktopBundles.has(item))) return;
+  const platforms = [...new Set(targets.map((item) => desktopBundles.get(item)!))];
+  return { format: "json", evidence: "tauri_config", kinds: ["config"], domains: ["desktop"], platforms };
+}
+
+// 只识别带完整内联记录的表格，绝不跟随数据地址。日志必须逐组、逐条满足同一结构。
+function inlineTable(value: Record<string, unknown>) {
+  if (value.profile !== "tabular-data-resource" || !nonempty(value.name) || "path" in value ||
+      !object(value.schema) || !Array.isArray(value.schema.fields) || !value.schema.fields.length ||
+      !Array.isArray(value.data) || !value.data.length) return false;
+  const names = value.schema.fields.map((field) => object(field) ? field.name : undefined);
+  if (!names.every(nonempty) || new Set(names).size !== names.length) return false;
+  return value.data.every((row) => object(row) && Object.keys(row).length === names.length &&
+    names.every((key) => Object.hasOwn(row, key)));
+}
+
+function logGroups(groups: unknown) {
+  return Array.isArray(groups) && groups.length > 0 && groups.every((group) =>
+    object(group) && Array.isArray(group.scopeLogs) && group.scopeLogs.length > 0 &&
+    group.scopeLogs.every((scope) => object(scope) && Array.isArray(scope.logRecords) && scope.logRecords.length > 0 &&
+      scope.logRecords.every((record) => object(record) &&
+        typeof record.timeUnixNano === "string" && /^[1-9]\d{0,19}$/.test(record.timeUnixNano) &&
+        BigInt(record.timeUnixNano) <= 0xffff_ffff_ffff_ffffn &&
+        typeof record.severityNumber === "number" && Number.isInteger(record.severityNumber) &&
+        record.severityNumber >= 1 && record.severityNumber <= 24 &&
+        object(record.body) && nonempty(record.body.stringValue))));
+}
+
 function inspectMapping(value: unknown, format: "json" | "yaml"): AssetObservations {
   const result: AssetObservations = { ...unknownAsset(), format };
   if (!object(value)) return result;
@@ -45,14 +100,37 @@ function inspectMapping(value: unknown, format: "json" | "yaml"): AssetObservati
         Number.isInteger(p.port) && p.port >= 1 && p.port <= 65535)) {
     matches.push({ ...result, evidence: "service", kinds: ["config"], domains: ["server"] });
   }
+  if (format === "json") {
+    const expo = expoTargets(value.expo);
+    const desktop = desktopTargets(value);
+    if (expo) matches.push(expo);
+    if (desktop) matches.push(desktop);
+    if (inlineTable(value)) matches.push({ ...result, evidence: "tabular_data", kinds: ["dataset"] });
+    if (logGroups(value.resourceLogs)) matches.push({ ...result, evidence: "otlp_logs", kinds: ["log"] });
+  }
   if (matches.length > 1) return { ...result, evidence: "conflict" };
   return matches[0] ?? result;
 }
 
+async function inspectJson(text: string, bare: AssetObservations): Promise<AssetObservations> {
+  let value: unknown;
+  try { value = JSON.parse(text); } catch { return bare; }
+  const json: AssetObservations = { ...bare, format: "json" };
+  if (!object(value)) return json;
+  // JSON.parse 会覆盖前面出现的同名字段。复用清单解析器检查原文，包括转义后同名的键。
+  const { parseDocument } = await import("yaml");
+  try {
+    const doc = parseDocument(text, { schema: "json", uniqueKeys: true, merge: false, prettyErrors: false });
+    if (doc.errors.some((err) => err.code === "DUPLICATE_KEY")) return { ...json, evidence: "conflict" };
+    if (doc.errors.length || doc.warnings.length) return json;
+  } catch { return json; }
+  return inspectMapping(value, "json");
+}
+
 // YAML 只接受单份可识别的清单。重复键、别名、未知标签与多文档均不参与判断。
 async function inspectYaml(text: string): Promise<AssetObservations | undefined> {
+  const { parseDocument } = await import("yaml");
   try {
-    const { parseDocument } = await import("yaml");
     const doc = parseDocument(text, { schema: "core", uniqueKeys: true, merge: false, prettyErrors: false });
     if (doc.errors.length || doc.warnings.length) return;
     const mapping = doc.toJS({ maxAliasCount: 0 });
@@ -111,7 +189,7 @@ async function inspectContents(bytes: Buffer, maxTextBytes: number): Promise<Ass
   if (text.startsWith("{") || text.startsWith("[")) {
     if (text.startsWith("[Desktop Entry]") && /^Type=Application\r?$/m.test(text) && /^Name=.+$/m.test(text) &&
         /^Exec=.+$/m.test(text)) return { ...bare, evidence: "desktop_entry", domains: ["desktop"], kinds: ["config"] };
-    try { return inspectMapping(JSON.parse(text), "json"); } catch { return bare; }
+    return inspectJson(text, bare);
   }
   if (/^(?:openapi|swagger|AWSTemplateFormatVersion|apiVersion):(?:\s|$)/m.test(text)) {
     const yaml = await inspectYaml(text);

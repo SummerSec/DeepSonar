@@ -13,12 +13,14 @@ export function formatBytes(value: number): string {
 export const facetValues = { domains: assetDomains, kinds: assetKinds, platforms: assetPlatforms };
 export const facetNames: Record<AssetFacet, string> = { domains: "领域", kinds: "资料类型", platforms: "适用平台" };
 export const formatNames = { text: "文本", json: "JSON", yaml: "YAML", zip: "ZIP", binary: "二进制", pdf: "PDF", unknown: "格式未确定" };
-export const evidenceText: Record<AssetObservations["evidence"], string> = {
+const explanations: Record<Exclude<AssetObservations["evidence"], "expo_config" | "tauri_config">, string> = {
   openapi: "符合接口定义的版本、说明和路径结构，无法据此确定产品领域。",
   web_manifest: "网页应用清单包含名称、启动地址和显示方式。",
   ios_package: "目录包含 iOS 应用清单和同名程序。",
   android_package: "目录同时包含 Android 应用清单、程序和资源表。",
   android_manifest: "文件包含 Android 应用清单的命名空间和应用声明。",
+  tabular_data: "文件包含表格字段定义，各行数据与字段一一对应。",
+  otlp_logs: "OpenTelemetry 日志按来源分组，每条记录都有时间、级别和正文。",
   desktop_entry: "桌面应用入口包含名称、类型和启动项。",
   cloud_template: "文件声明了云资源模板版本与资源类型。",
   thing_description: "设备描述包含物联网标准标识和设备能力。",
@@ -31,6 +33,17 @@ export const evidenceText: Record<AssetObservations["evidence"], string> = {
   limit: "文件超出自动识别范围，仍可按名称查找。",
   unknown: "文件中没有足够的分类依据。",
 };
+
+export function evidenceText(observed: AssetObservations) {
+  const { evidence, domains, platforms } = observed;
+  if (evidence === "expo_config") {
+    const web = domains.includes("web") ? "Expo 清单将 Web 列为网页端目标。" : "";
+    const mobile = platforms.length ? `移动端明确支持 ${facetText(platforms)}。` : "";
+    return web + mobile;
+  }
+  if (evidence === "tauri_config") return `Tauri 配置声明了桌面窗口，打包目标对应 ${facetText(platforms)}。`;
+  return explanations[evidence];
+}
 
 export function facetText(values: readonly AssetSelections[AssetFacet][number][], short = false) {
   const names = values.map((v) => assetCategoryNames[v]);

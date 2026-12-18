@@ -81,7 +81,7 @@ export function AssetClassificationView({ asset, writable, editing, busy, blocke
         </div>}
       </div>
       {assetFacets.map((key) => {
-        const auto = detail.observations[key];
+        const auto = detail.pending ? [] : detail.observations[key];
         const manual = detail.corrections[key];
         return <div key={key} className="grid min-w-0 gap-1 sm:grid-cols-[6rem_1fr] sm:gap-3">
           <span className="text-[var(--muted)]">{facetNames[key]}</span>
@@ -125,11 +125,11 @@ export function AssetClassificationView({ asset, writable, editing, busy, blocke
       <details className="text-[12px] text-[var(--muted)]">
         <summary className="cursor-pointer">判断依据</summary>
         <p className="mt-2">{detail.pending ? "自动判断尚未完成，已保存的更正仍然生效。" :
-          `${formatNames[detail.observations.format]} · ${evidenceText[detail.observations.evidence]}`}</p>
+          `${formatNames[detail.observations.format]} · ${evidenceText(detail.observations)}`}</p>
         {assetFacets.map((key) => {
           const manual = detail.corrections[key];
           return manual && <p key={key}>
-            {facetNames[key]}原建议为{facetText(detail.observations[key]) || "未确定"}。
+            {!detail.pending && `${facetNames[key]}原建议为${facetText(detail.observations[key]) || "未确定"}。`}
             {manual.add.length > 0 && `已添加${facetText(manual.add)}。`}
             {manual.remove.length > 0 && `已排除${facetText(manual.remove)}。`}
           </p>;

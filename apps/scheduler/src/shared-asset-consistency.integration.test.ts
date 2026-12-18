@@ -343,11 +343,58 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     const read = async (query: string) => (await app.inject({ method: "GET", url: path + query })).json();
     const first = await read("&domains=web&domains=mobile");
     assert.equal(first.items.length, 1);
-    assert.deepEqual(first.counts, { exact: 2, suggested: 0, domains: { web: 2, mobile: 1, desktop: 1 },
+    assert.deepEqual(first.counts, { exact: 2, suggested: 0, pending: 0, domains: { web: 2, mobile: 1, desktop: 1 },
       kinds: { document: 2 }, platforms: { macos: 1, ios: 1 } });
     assert.deepEqual((await read("&platforms=ios&domains=web")).counts, {
-      exact: 1, suggested: 0, domains: { mobile: 1, web: 1 }, kinds: { document: 1 }, platforms: { macos: 1, ios: 1 },
+      exact: 1, suggested: 0, pending: 0, domains: { mobile: 1, web: 1 }, kinds: { document: 1 }, platforms: { macos: 1, ios: 1 },
     });
+  });
+
+  await t.test("跨端配置只有一个版本，待补算期间停用旧建议，人工更正仍可检索", async () => {
+    const content = JSON.stringify({ expo: { name: "明信片", slug: "cards", platforms: ["web", "ios"] } });
+    const file = await upload("展厅/明信片.json", content);
+    const id = String(file.version_id);
+    const directory = async (query: string) => {
+      const res = await app.inject({ method: "GET", url: `/projects/${project}/shared-assets?query=${encodeURIComponent("展厅/")}&${query}` });
+      assert.equal(res.statusCode, 200);
+      return res.json();
+    };
+    const both = "domains=web&domains=mobile&kinds=config&platforms=ios&match=suggested";
+    const first = await directory(both);
+    assert.equal(first.counts.exact, 0);
+    assert.equal(first.counts.suggested, 1);
+    assert.deepEqual(first.items.map((item: { version_id: string }) => item.version_id), [id]);
+    assert.deepEqual(first.items[0].classification.suggestions.domains, ["web", "mobile"]);
+    await sql`UPDATE shared_asset_version_classifications SET rule_revision=1 WHERE version_id=${id}`;
+    const expired = await directory(both);
+    assert.deepEqual(expired.items, []);
+    assert.equal(expired.counts.suggested, 0);
+    assert.equal(expired.counts.pending, 1);
+    const visible = await directory("");
+    assert.equal(visible.items[0].classification.pending, true);
+    assert.deepEqual(visible.items[0].classification.suggestions.domains, []);
+    const current = await readClassification(sql, id);
+    assert.deepEqual(current.suggestions.kinds, []);
+    assert.equal(current.observations.evidence, "expo_config");
+    const correction = await saveClassification(sql, id, {
+      version_id: id, expected_classification_revision: current.revision,
+      classification_changes: { domains: { add: ["mobile"], remove: ["web"] } },
+    }, current);
+    assert.deepEqual(correction.suggestions.platforms, []);
+    const manual = await directory("domains=mobile");
+    assert.equal(manual.counts.exact, 1);
+    assert.equal(manual.counts.pending, 1);
+    assert.deepEqual(manual.counts.domains, { mobile: 1 });
+    assert.equal((await directory("platforms=ios&match=suggested")).counts.suggested, 0);
+    const other = await app.inject({ method: "GET", url: `/projects/${project}/shared-assets?query=outside` });
+    assert.equal(other.json().counts.pending, 0);
+    assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
+    const newPage = await directory(both);
+    assert.equal(newPage.counts.pending, 0);
+    assert.equal(newPage.counts.suggested, 1);
+    assert.equal(newPage.items[0].version_id, id);
+    assert.deepEqual(newPage.items[0].classification.suggestions, { domains: [], kinds: ["config"], platforms: ["ios"] });
+    assert.equal((await directory("domains=web&match=suggested")).counts.suggested, 0);
   });
 
   await t.test("条件写入落空时返回最新分类修订，不回传调用者提供的旧值", async () => {
@@ -596,7 +643,12 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
       observations_json=observations_json || '{"evidence":"source","kinds":["source"]}'::jsonb,
       effective_json=jsonb_set(effective_json, '{suggestions,kinds}', '["source"]')
       WHERE version_id=${example}`;
-    await check("展览", "kinds=source&match=suggested", "藏品说明");
+    const pending = await readClassification(sql, example);
+    assert.equal(pending.pending, true);
+    assert.deepEqual(pending.observations.kinds, ["source"]);
+    assert.deepEqual(pending.suggestions.kinds, []);
+    assert.deepEqual(pending.kinds, ["document"]);
+    await check("展览", "kinds=source&match=suggested");
     assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
     await check("展览", "kinds=source&match=suggested");
     const current = await readClassification(sql, example);

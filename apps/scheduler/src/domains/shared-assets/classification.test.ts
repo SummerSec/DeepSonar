@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { Worker } from "node:worker_threads";
 import JSZip from "jszip";
 import { AssetClassificationChanges, assetEvidenceCodes, assetFormats } from "@deepsonar/shared-types";
 import { classificationDetail, effectiveSelection } from "./classification.js";
@@ -43,6 +44,68 @@ test("只根据文件结构建议分类，接口不推断产品领域，矛盾�
   assert.equal((await inspectAsset(Buffer.from("AndroidManifest.xml\napplication/json"))).evidence, "unknown");
 });
 
+test("同一份 Expo 配置可明确列出网页端和移动端，不靠默认平台或应用名猜测", async () => {
+  const expo = { name: "展览", slug: "gallery", platforms: ["ios", "web", "android"] };
+  const observed = await json({ expo });
+  assert.deepEqual(observed, { format: "json", evidence: "expo_config", domains: ["web", "mobile"],
+    platforms: ["android", "ios"], kinds: ["config"] });
+  assert.deepEqual(effectiveSelection(observed, { domains: { add: ["mobile"], remove: ["web"] } }), {
+    domains: ["mobile"], kinds: [], platforms: [], suggestions: { domains: [], kinds: ["config"], platforms: ["android", "ios"] },
+  });
+  assert.deepEqual((await json({ expo: { ...expo, platforms: ["web"] } })).domains, ["web"]);
+  assert.deepEqual((await json({ expo: { ...expo, platforms: ["ios"] } })).domains, ["mobile"]);
+  for (const platforms of [undefined, [], ["web", "other"], ["android", "android"], "android"]) {
+    assert.equal((await json({ expo: { ...expo, platforms } })).evidence, "unknown");
+  }
+  assert.equal((await json({ expo, ...api })).evidence, "conflict");
+  assert.equal((await json({ ...expo })).evidence, "unknown");
+});
+
+test("桌面应用窗口和明确的打包目标同时成立才提示系统，按平台去重", async () => {
+  const config = { $schema: "https://schema.tauri.app/config/2", identifier: "org.example.gallery",
+    app: { windows: [{ title: "画册" }] }, bundle: { active: true, targets: ["nsis", "msi", "app", "dmg", "deb", "rpm"] } };
+  assert.deepEqual(await json(config), { format: "json", evidence: "tauri_config",
+    domains: ["desktop"], platforms: ["windows", "macos", "linux"], kinds: ["config"] });
+  for (const [target, os] of [["msi", "windows"], ["nsis", "windows"], ["dmg", "macos"], ["app", "macos"],
+    ["appimage", "linux"], ["deb", "linux"], ["rpm", "linux"], ["pacman", "linux"]]) {
+    const observed = await json({ ...config, bundle: { active: true, targets: [target] } });
+    assert.deepEqual(observed.platforms, [os], target);
+  }
+  for (const edit of [{ app: { windows: [] } }, { $schema: undefined }, { identifier: "" },
+    { identifier: "org.example.some_app" }, { identifier: "com.tauri.dev" },
+    { bundle: { ...config.bundle, active: false } }, { bundle: { active: true, targets: "all" } },
+    { bundle: { active: true, targets: ["linux", "msi"] } }]) {
+    assert.equal((await json({ ...config, ...edit })).evidence, "unknown");
+  }
+});
+
+test("内联表格和结构化日志只给出资料类型，不能把链接、残缺行或普通记录当成原始数据", async () => {
+  const table = { name: "gallery", profile: "tabular-data-resource", schema: { fields: [{ name: "id" }, { name: "title" }] },
+    data: [{ id: 1, title: "春" }, { id: 2, title: "夏" }] };
+  assert.deepEqual(await json(table), { ...unknownAsset(), format: "json", evidence: "tabular_data", kinds: ["dataset"] });
+  for (const edit of [{ data: [] }, { data: [...table.data, { id: 3, other: "秋" }] },
+    { path: "other.json" }, { schema: { fields: [{ name: "id" }, { name: "id" }] } }, { profile: undefined }]) {
+    assert.equal((await json({ ...table, ...edit })).evidence, "unknown");
+  }
+  const record = { timeUnixNano: "1735689600000000000", severityNumber: 9, body: { stringValue: "已保存" } };
+  const logs = (...logRecords: object[]) => ({ resourceLogs: [{ scopeLogs: [{ logRecords }] }] });
+  assert.deepEqual(await json(logs(record)), { ...unknownAsset(), format: "json", evidence: "otlp_logs", kinds: ["log"] });
+  for (const bad of [record, logs(), logs(record, {}), logs({ ...record, severityNumber: 25 }),
+    logs({ ...record, timeUnixNano: "18446744073709551616" }), logs({ ...record, body: {} })]) {
+    assert.equal((await json(bad)).evidence, "unknown");
+  }
+  assert.equal((await json({ ...table, ...logs(record) })).evidence, "conflict");
+});
+
+test("JSON 重复字段保留格式并拒绝判断，不能按字段顺序或转义后拼写取舍", async () => {
+  for (const doc of [
+    '{"name":"引用","display":"standalone","start_url":"/a","start_url":"/b"}',
+    '{"openapi":"3.1.0","info":{"title":"甲","\\u0074itle":"乙","version":"1"},"paths":{}}',
+    '{"expo":{"name":"花房","slug":"plant","platforms":["web"],"platforms":["ios"]}}',
+  ]) assert.deepEqual(await inspectAsset(Buffer.from(doc)), { ...unknownAsset(), format: "json", evidence: "conflict" });
+  assert.equal((await json({ ...web, hint: '"display": "browser"' })).evidence, "web_manifest");
+});
+
 test("识别有独立截止时间，停止这一份后仍可处理下一份，互不串用结果", async t => {
   const bytes = Buffer.from(JSON.stringify(web));
   const timer = new AbortController();
@@ -61,6 +124,15 @@ test("识别有独立截止时间，停止这一份后仍可处理下一份，�
   assert.equal(await cancelled, undefined);
   assert.deepEqual((await json(web)).domains, ["web"]);
   assert.deepEqual(bytes, Buffer.from(JSON.stringify(web)));
+});
+
+test("解析线程收到文件后直接退出时保留待补算，后续文件交给新线程", async t => {
+  const stop = t.mock.method(Worker.prototype, "postMessage", function (this: Worker) {
+    void this.terminate();
+  }, { times: 1 });
+  assert.equal(await inspect(Buffer.from(JSON.stringify(api))), undefined);
+  stop.mock.restore();
+  assert.deepEqual((await json(web)).domains, ["web"]);
 });
 
 test("并发识别不无限缓存文件，繁忙时返回待补算，空闲后按原内容识别", async () => {
@@ -176,7 +248,7 @@ test("三类目录声明相同的多值筛选，编辑请求明确区分文件�
     for (const key of ["domains", "kinds", "platforms", "unclassified", "match"]) assert.ok(names.includes(key));
     const listing = paths[path].get.responses["200"].content["application/json"].schema;
     assert.ok(listing.required.includes("counts"));
-    assert.deepEqual(listing.properties.counts.required, ["exact", "suggested", "domains", "kinds", "platforms"]);
+    assert.deepEqual(listing.properties.counts.required, ["exact", "suggested", "pending", "domains", "kinds", "platforms"]);
     const required = paths[path].post.parameters.filter((p) => p.in === "header" && p.required);
     assert.deepEqual(required.map((p) => p.name), ["X-Asset-Key"]);
   }
