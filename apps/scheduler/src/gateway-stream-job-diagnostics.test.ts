@@ -8,6 +8,8 @@ import {
   readGatewayStreamFailureDiagnostic,
 } from "./gateway-stream-job-diagnostics.js";
 
+const mainRequest = { effect_kind: "gateway_model_request", intent_json: { workload: "main" } };
+
 test("#1677 网关流诊断映射区分上游报错、流截断与非法 JSON，并保留 Pi 错误类别", () => {
   assert.equal(classifyGatewayStreamCategory("upstream_error"), "upstream_error");
   assert.equal(classifyGatewayStreamCategory("truncated"), "stream_truncated");
@@ -48,7 +50,7 @@ test("#1677 同 Attempt 同请求唯一匹配返回脱敏计数，无法唯一�
   // 1. 唯一匹配：同 Attempt、同最后一次请求
   const matched = correlateGatewayStreamFailureDiagnostic({
     attempt: { id: attemptId, status: "failed", error: "Error reading response: malformed server-sent event JSON." },
-    effects: [{ attempt_id: attemptId, effect_id: "gateway_model_request:tok:1", effect_kind: "gateway_model_request", status: "settled", ledger_settlement_status: "not_reported" }],
+    effects: [{ attempt_id: attemptId, effect_id: "gateway_model_request:tok:1", ...mainRequest, status: "settled", ledger_settlement_status: "not_reported" }],
     audits: [makeAudit()],
   });
   assert.ok(matched);
@@ -63,8 +65,8 @@ test("#1677 同 Attempt 同请求唯一匹配返回脱敏计数，无法唯一�
   const failThenSucceed = correlateGatewayStreamFailureDiagnostic({
     attempt: { id: attemptId, status: "failed", error: "Error reading response: malformed server-sent event JSON." },
     effects: [
-      { attempt_id: attemptId, effect_id: "gateway_model_request:tok:1", effect_kind: "gateway_model_request", status: "settled", ledger_settlement_status: "not_reported" },
-      { attempt_id: attemptId, effect_id: "gateway_model_request:tok:2", effect_kind: "gateway_model_request", status: "settled", ledger_settlement_status: "settled" },
+      { attempt_id: attemptId, effect_id: "gateway_model_request:tok:1", ...mainRequest, status: "settled", ledger_settlement_status: "not_reported" },
+      { attempt_id: attemptId, effect_id: "gateway_model_request:tok:2", ...mainRequest, status: "settled", ledger_settlement_status: "settled" },
     ],
     audits: [makeAudit({ effect_id: "gateway_model_request:tok:1", request_no: 1 })],
   });
@@ -78,7 +80,7 @@ test("#1677 同 Attempt 同请求唯一匹配返回脱敏计数，无法唯一�
   // 3. 历史 Attempt 的诊断不得匹配当前 Attempt
   const crossAttempt = correlateGatewayStreamFailureDiagnostic({
     attempt: { id: attemptId, status: "failed", error: "Error reading response: malformed server-sent event JSON." },
-    effects: [{ attempt_id: attemptId, effect_id: "gateway_model_request:tok:1", effect_kind: "gateway_model_request", status: "unknown", ledger_settlement_status: "unknown" }],
+    effects: [{ attempt_id: attemptId, effect_id: "gateway_model_request:tok:1", ...mainRequest, status: "unknown", ledger_settlement_status: "unknown" }],
     audits: [makeAudit({ attempt_id: otherAttemptId })],
   });
   assert.equal(crossAttempt?.match_status, "unknown");
@@ -87,7 +89,7 @@ test("#1677 同 Attempt 同请求唯一匹配返回脱敏计数，无法唯一�
   // 4. 同一 effect 出现多条冲突审计 -> ambiguous -> unknown
   const ambiguous = correlateGatewayStreamFailureDiagnostic({
     attempt: { id: attemptId, status: "failed", error: "Error reading response: malformed server-sent event JSON." },
-    effects: [{ attempt_id: attemptId, effect_id: "gateway_model_request:tok:1", effect_kind: "gateway_model_request", status: "settled", ledger_settlement_status: "not_reported" }],
+    effects: [{ attempt_id: attemptId, effect_id: "gateway_model_request:tok:1", ...mainRequest, status: "settled", ledger_settlement_status: "not_reported" }],
     audits: [
       makeAudit({ scan: { protocol: "responses", sse: true, reason: "upstream_error", observed_bytes: 12, scanned_frames: 1, final_usage_seen: false, stopped_early: true } }),
       makeAudit({ scan: { protocol: "responses", sse: true, reason: "truncated", observed_bytes: 12, scanned_frames: 1, final_usage_seen: false, stopped_early: false } }),
@@ -102,6 +104,44 @@ test("#1677 同 Attempt 同请求唯一匹配返回脱敏计数，无法唯一�
     effects: [],
     audits: [],
   }), null);
+});
+
+test("#1683 末次主请求之后的观察记忆不覆盖排队提示，身份不明或冲突时不回推", () => {
+  const attempt = { id: "attempt", status: "failed" };
+  const main = {
+    attempt_id: attempt.id, effect_kind: "gateway_model_request", effect_id: "main:2",
+    intent_json: { workload: "main" }, status: "unknown", ledger_settlement_status: "unknown",
+  };
+  const memory = { ...main, effect_id: "memory:1", intent_json: { workload: "observational_memory" } };
+  const queued = projectGatewayUsageUnconfirmedAudit({
+    attempt_id: attempt.id, effect_id: main.effect_id, workload: "main", request_no: 2,
+    http_status: 406, queue_reported: true, scan: { reason: "upstream_error" },
+  }, "2026-12-18T00:00:00Z")!;
+  const result = correlateGatewayStreamFailureDiagnostic({
+    attempt, effects: [main, memory],
+    audits: [queued, { ...queued, effect_id: memory.effect_id, workload: "observational_memory", queue_reported: false }],
+  });
+  assert.equal(result?.category, "upstream_queue_reported");
+  assert.equal(result?.effect_id, main.effect_id);
+  assert.equal(result?.workload, "main");
+  assert.equal(result?.request_no, 2);
+  for (const effects of [
+    [memory],
+    [main, { ...memory, intent_json: {} }],
+    [main, { ...memory, intent_json: { workload: "unrecognized" } }],
+    [main, { ...main, effect_id: "main:3" }, memory],
+  ]) {
+    const diagnostic = correlateGatewayStreamFailureDiagnostic({ attempt, effects, audits: [queued] });
+    assert.equal(diagnostic?.match_status, "unknown");
+    assert.equal(diagnostic?.category, "unknown");
+  }
+  for (const workload of ["unknown", "observational_memory"] as const) {
+    const mismatch = correlateGatewayStreamFailureDiagnostic({
+      attempt, effects: [main], audits: [{ ...queued, workload }],
+    });
+    assert.equal(mismatch?.match_status, "unknown");
+    assert.equal(mismatch?.http_status, null);
+  }
 });
 
 test("#1677 readGatewayStreamFailureDiagnostic 在 LIMIT 前按项目/Job/Attempt/effect 收窄，超 20 条无关审计下准确区分唯一与冲突", async () => {
@@ -182,7 +222,7 @@ test("#1677 readGatewayStreamFailureDiagnostic 在 LIMIT 前按项目/Job/Attemp
   const noReq = await readGatewayStreamFailureDiagnostic(mockDb, {
     jobId, projectId, since,
     attempts: [{ id: attemptId, status: "failed", error: "Error reading response: malformed server-sent event JSON." }],
-    effects: [{ attempt_id: otherAttemptId, effect_id: "gateway_model_request:tok:old", effect_kind: "gateway_model_request", status: "settled" }],
+    effects: [{ attempt_id: otherAttemptId, effect_id: "gateway_model_request:tok:old", ...mainRequest, status: "settled" }],
   });
   assert.equal(queryCount, 0);
   assert.equal(noReq?.match_status, "unknown");
@@ -200,7 +240,7 @@ test("#1677 readGatewayStreamFailureDiagnostic 在 LIMIT 前按项目/Job/Attemp
   const uniqueOver20 = await readGatewayStreamFailureDiagnostic(mockDb, {
     jobId, projectId, since,
     attempts: [{ id: attemptId, status: "failed", error: "Error reading response: malformed server-sent event JSON." }],
-    effects: [{ attempt_id: attemptId, effect_id: targetEffectId, effect_kind: "gateway_model_request", status: "settled", ledger_settlement_status: "not_reported" }],
+    effects: [{ attempt_id: attemptId, effect_id: targetEffectId, ...mainRequest, status: "settled", ledger_settlement_status: "not_reported" }],
   });
   assert.equal(uniqueOver20?.match_status, "matched");
   assert.equal(uniqueOver20?.category, "upstream_error");
@@ -216,7 +256,7 @@ test("#1677 readGatewayStreamFailureDiagnostic 在 LIMIT 前按项目/Job/Attemp
   const conflictOver20 = await readGatewayStreamFailureDiagnostic(mockDb, {
     jobId, projectId, since,
     attempts: [{ id: attemptId, status: "failed", error: "Error reading response: malformed server-sent event JSON." }],
-    effects: [{ attempt_id: attemptId, effect_id: targetEffectId, effect_kind: "gateway_model_request", status: "unknown", ledger_settlement_status: "unknown" }],
+    effects: [{ attempt_id: attemptId, effect_id: targetEffectId, ...mainRequest, status: "unknown", ledger_settlement_status: "unknown" }],
   });
   assert.equal(conflictOver20?.match_status, "unknown");
   assert.equal(conflictOver20?.gateway_reason, "unknown");
@@ -231,7 +271,7 @@ test("#1677 readGatewayStreamFailureDiagnostic 在 LIMIT 前按项目/Job/Attemp
   const partialCorruptConflict = await readGatewayStreamFailureDiagnostic(mockDb, {
     jobId, projectId, since,
     attempts: [{ id: attemptId, status: "failed", error: "Error reading response: malformed server-sent event JSON." }],
-    effects: [{ attempt_id: attemptId, effect_id: targetEffectId, effect_kind: "gateway_model_request", status: "unknown", ledger_settlement_status: "unknown" }],
+    effects: [{ attempt_id: attemptId, effect_id: targetEffectId, ...mainRequest, status: "unknown", ledger_settlement_status: "unknown" }],
   });
   assert.equal(partialCorruptConflict?.match_status, "unknown");
   assert.equal(partialCorruptConflict?.unmatched_reason, "ambiguous_gateway_diagnostic");
@@ -253,7 +293,7 @@ test("#1677 readGatewayStreamFailureDiagnostic 在 LIMIT 前按项目/Job/Attemp
   const incompleteFields = await readGatewayStreamFailureDiagnostic(mockDb, {
     jobId, projectId, since,
     attempts: [{ id: attemptId, status: "failed", error: "Error reading response: malformed server-sent event JSON." }],
-    effects: [{ attempt_id: attemptId, effect_id: targetEffectId, effect_kind: "gateway_model_request", status: "unknown", ledger_settlement_status: "unknown" }],
+    effects: [{ attempt_id: attemptId, effect_id: targetEffectId, ...mainRequest, status: "unknown", ledger_settlement_status: "unknown" }],
   });
   assert.equal(incompleteFields?.match_status, "matched");
   assert.equal(incompleteFields?.category, "stream_truncated");

@@ -5,7 +5,7 @@ import type { sql } from "./db.js";
 export const GATEWAY_UPSTREAM_ERROR_LIMIT = 10;
 
 export type GatewayUpstreamBodyState = "observed" | "not_counted" | "incomplete";
-export type GatewayUpstreamCode = "gateway_upstream_rejected" | "gateway_upstream_unavailable";
+export type GatewayUpstreamCode = "gateway_upstream_queue_reported" | "gateway_upstream_rejected" | "gateway_upstream_unavailable";
 
 export interface GatewayUpstreamErrorRow {
   status: number;
@@ -43,7 +43,9 @@ export function projectGatewayUpstreamError(value: unknown, at: unknown): Gatewa
   const status = value.status;
   if (typeof status !== "number" || !Number.isInteger(status) || status < 100 || status > 599) return null;
   const code = value.code;
-  if (code !== "gateway_upstream_rejected" && code !== "gateway_upstream_unavailable") return null;
+  if (code === "gateway_upstream_queue_reported") {
+    if ((status !== 406 && status !== 429) || value.body_state === "incomplete") return null;
+  } else if (code !== "gateway_upstream_rejected" && code !== "gateway_upstream_unavailable") return null;
   const bodyState = bodyStateOf(value.body_state);
   if (bodyState === null) return null;
   const observedAt = observedAtOf(at);

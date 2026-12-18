@@ -1,7 +1,7 @@
 # Model Gateway 透明传输（#923）
 
 > 状态：as-built；#928 已合入 main 616d7a36，工程证据见下文；后续 SHA 另验，不代表真实模型、生产或性能验收。
-> 同步日期：2026-12-14
+> 同步日期：2026-12-18
 
 **请求：Gateway 如何转发请求？**
 
@@ -279,7 +279,13 @@ P1-3 的 [分类器](../apps/scheduler/src/credential-refusal.ts)同时处理 Pi
 
 ### 上游 4xx/5xx 的平台稳定码审计
 
-上游 4xx/5xx 另记系统审计 action=`gateway.upstream_error`：只落**平台稳定码**（4xx→`gateway_upstream_rejected`，5xx→`gateway_upstream_unavailable`）、HTTP 状态、`body_bytes` 与 `body_state`（`observed`/`not_counted`/`incomplete`），归属沿用审计行的 project/Job 与 `after.attempt_id`。`caller_request_id` 取自调用方 `x-deepsonar-request-id`，只保留合法 UUID 形状、其余为 `null`，且**不是可信归因**。上游错误正文、`type`/`code`/`param`、`message`、请求头一律不读、不落日志、不落审计——即使字段长得像标识符也可能含敏感值。写入走既有尽力而为路径，审计失败不改变上游响应。
+上游 4xx/5xx 另记系统审计 action=`gateway.upstream_error`：只落**平台稳定码**（普通 4xx→`gateway_upstream_rejected`，结构化排队提示→`gateway_upstream_queue_reported`，5xx→`gateway_upstream_unavailable`）、HTTP 状态、`body_bytes` 与 `body_state`（`observed`/`not_counted`/`incomplete`），归属沿用审计行的 project/Job 与 `after.attempt_id`。`caller_request_id` 取自调用方 `x-deepsonar-request-id`，只保留合法 UUID 形状、其余为 `null`，且**不是可信归因**。上游错误正文、`type`/`code`/`param`、`message`、请求头原文一律不落日志、不落审计——即使字段长得像标识符也可能含敏感值。写入走既有尽力而为路径，审计失败不改变上游响应。
+
+**排队与流异常（#1665、#1677）**。网关复用已有用量扫描器解析的首个 JSON 错误对象或首个 SSE 数据帧。只有未中断、扫描结果为上游报错、顶层 `error.type` 精确匹配 [DevEco 适配器测试](https://github.com/magpie-community/plugins/blob/main/packages/deveco/index.test.mjs)中的 `WaitingInLine` 且 `error.code` 与网关收到的 406 或 429 一致，才记录排队提示。仅在 `gateway.usage_unconfirmed` 增加固定布尔标记，保留扫描原因。网关所见状态可能经过适配器转换，无法据此还原提供方原始状态。提示不证明受理、执行或计费。当前没有可信的队列查询或撤销协议，不跟踪上游提供的链接，不因上游自述未开始而重发。沿用原效果账本、未知用量和禁止重放规则。
+
+失败详情按当前 Attempt 的效果顺序回查末次主请求。只跳过网关在 `intent_json.workload` 中明确标记为 `observational_memory` 的请求。遇到身份不明的请求就停止查找。选定主请求后，同项目、同 Job、同 Attempt、同效果必须只有一条对应审计，且其工作负载也为 `main`。缺少或冲突时保留未知，不借用更早请求的排队记录。
+
+主会话的排队、普通拒绝、上游报错、提前结束和非法 JSON 显示在原反馈区。仅有历史客户端排队文案时明确标为未确认。通用解析错误只描述客户端现象，不凭错误文本推断运行时，也不把网关观测当作失败根因。没有新增弹窗、操作或轮询，恢复权限仍由 Scheduler 决定。
 
 **Job 维度回读（#1346）**：`GET /jobs/{id}/gateway-upstream-errors` 的 `items` 按 `project_id + resource_id` 且 `at >= Job 的 created_at` 投影上述审计行（最多 10 条；项目不一致的审计行与 Job 创建前的记录一律排除）；这些条件可利用 project/at 索引缩小候选范围，但实际扫描成本尚未实测，因此该回读由**显式只读端点**触发，不挂在 4 秒轮询的 Job 详情上，只返回平台稳定码、HTTP 状态、`body_state`、`attempt_id`、`caller_request_id`（由调用方提供、仅用于关联，不是可信归因）与观测时间；上游正文、`type`、`code`、`param` 与他们头都不出站，未知成因保持不出现而不是猜一个值。回读不改变任何重试或分类行为。
 

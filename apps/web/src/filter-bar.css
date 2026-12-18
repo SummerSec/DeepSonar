@@ -34,23 +34,41 @@
   color: var(--text-muted);
 }
 .filter-bar .filter-control > span { padding-inline: 3px; }
-.filter-bar .filter-control :is(.searchable-select-trigger, input) {
+.filter-bar .filter-control :is(.searchable-select-trigger, input:where(:not([type="checkbox"]):not([type="radio"]))) {
   width: 100%;
   min-width: 0;
   min-height: 44px;
   padding: 9px 12px;
   gap: 8px;
   border: 1px solid var(--line-strong);
-  border-radius: 12px;
+  border-radius: 12px !important;
   background: var(--surface-control);
   color: var(--text-strong);
   font: 400 .9375rem/1.45 var(--font-sans);
+}
+html[data-color-scheme="light"][data-effect]:not([data-effect="weak"]) .filter-bar .filter-control :is(.searchable-select-trigger:not([data-selected]), input:where(:not([type="checkbox"]):not([type="radio"]))) {
+  background: var(--glass-input-bg, var(--surface-control)) !important;
+  border-color: rgba(15, 39, 74, .13) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .92), 0 2px 6px -2px rgba(15, 39, 74, .06);
+  -webkit-backdrop-filter: blur(calc(14px * var(--blur-factor, 1))) saturate(175%);
+  backdrop-filter: blur(calc(14px * var(--blur-factor, 1))) saturate(175%);
+}
+html[data-color-scheme="light"][data-effect]:not([data-effect="weak"]) .filter-bar .filter-control input:where(:not([type="checkbox"]):not([type="radio"])):focus {
+  background: var(--glass-input-focus-bg, var(--panel-raised)) !important;
+  border-color: rgb(var(--accent-rgb) / .48) !important;
 }
 .filter-bar .searchable-select-trigger { cursor: pointer; }
 .filter-bar .searchable-select-trigger > svg { width: 16px; height: 16px; }
 .filter-bar .searchable-select-trigger-copy > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .filter-bar .searchable-select-trigger:is(:hover, [aria-expanded="true"]) { border-color: var(--accent); }
 .filter-bar .searchable-select-trigger[data-selected] { background: var(--surface-selected); color: var(--accent); border-color: rgb(var(--accent-rgb) / .55); }
+html[data-color-scheme="light"][data-effect]:not([data-effect="weak"]) .filter-bar .searchable-select-trigger[data-selected] {
+  background: linear-gradient(158deg, rgba(220, 237, 255, .74) 0%, rgba(202, 227, 255, .54) 100%);
+  border-color: rgb(var(--accent-rgb) / .42);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .94), 0 2px 8px -3px rgba(0, 88, 189, .14);
+  -webkit-backdrop-filter: blur(calc(14px * var(--blur-factor, 1))) saturate(180%);
+  backdrop-filter: blur(calc(14px * var(--blur-factor, 1))) saturate(180%);
+}
 .filter-bar .filter-control :is(button, input):focus-visible, .filter-bar-result button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .filter-bar-result { display: flex; flex-direction: column; align-items: end; justify-content: end; min-width: 7rem; font-variant-numeric: tabular-nums; }
 .filter-bar-result output { display: flex; align-items: center; min-height: 44px; white-space: nowrap; }
@@ -58,8 +76,8 @@
 .filter-bar-result button:hover { text-decoration: underline; }
 .filter-bar .project-search { position: relative; }
 .filter-bar .filter-control.project-search input { padding-inline: 36px 44px; }
-.project-search > svg { position: absolute; bottom: 14px; left: 12px; color: var(--text-muted); pointer-events: none; }
-.project-search > button { position: absolute; bottom: 0; right: 0; display: grid; place-items: center; width: 44px; height: 44px; cursor: pointer; }
+.project-search > svg { position: absolute; z-index: 1; bottom: 14px; left: 12px; color: var(--text-muted); pointer-events: none; }
+.project-search > button { position: absolute; z-index: 1; bottom: 0; right: 0; display: grid; place-items: center; width: 44px; height: 44px; cursor: pointer; }
 .searchable-select-popup-search label:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 /* 焦点由包含搜索图标的整行显示，不在输入框内再画一层。 */
 html[data-color-scheme] .searchable-select-popup .searchable-select-popup-search label input:not([type="checkbox"]):not([type="radio"]) {

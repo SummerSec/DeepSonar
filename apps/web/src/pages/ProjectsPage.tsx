@@ -220,9 +220,9 @@ export function ProjectsPage() {
             ].map((item) => (
               <div
                 key={item.label}
-                className="rounded-full bg-white/[.025] px-3 py-1.5 font-mono text-[11px] text-zinc-500 ring-1 ring-white/[.045]"
+                className="theme-surface rounded-full px-3 py-1.5 font-mono text-[11px] text-[var(--text-muted)] ring-1"
               >
-                <strong className="mr-1.5 tabular-nums text-zinc-300">{item.value}</strong>
+                <strong className="mr-1.5 tabular-nums text-[var(--text-strong)]">{item.value}</strong>
                 {item.label}
               </div>
             ))}
@@ -299,7 +299,7 @@ export function ProjectsPage() {
               }`}
               style={{ animationDelay: `${Math.min(index, 12) * 40}ms` }}
             >
-              <div className="surface-core flex h-full flex-col p-3.5">
+              <div className="surface-core flex h-full flex-col p-4">
                 {editing === project.id ? (
                   <form
                     className="flex flex-col gap-2"
@@ -353,27 +353,27 @@ export function ProjectsPage() {
                   </form>
                 ) : (
                   <>
-                    <div className="flex items-start gap-2.5">
-                      <div className="grid size-9 shrink-0 place-items-center rounded-lg bg-white/[.035] text-acc-300 ring-1 ring-white/[.06]">
+                    <div className="flex items-start gap-3">
+                      <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-[rgb(var(--accent-rgb)/.10)] text-[var(--accent)] ring-1 ring-[rgb(var(--accent-rgb)/.16)]">
                         <ProjectIcon size={21} />
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
                           <Link
                             to={`/projects/${project.id}/tasks`}
-                            className="truncate text-[13px] font-medium text-zinc-100 hover:text-acc-300"
+                            className="truncate text-[15px] font-semibold leading-snug text-[var(--text-strong)] transition-colors hover:text-[var(--accent)]"
                             title={project.name}
                           >
                             {project.name}
                           </Link>
                           {project.status === "archived" && (
-                            <span className="shrink-0 rounded bg-white/[.04] px-1.5 py-0.5 font-mono text-[8px] text-zinc-500">
+                            <span className="theme-chip shrink-0 rounded-full px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
                               归档
                             </span>
                           )}
                         </div>
                         <p
-                          className="mt-1 line-clamp-1 text-[11px] leading-4 text-zinc-600"
+                          className="mt-1 line-clamp-1 text-[13px] leading-5 text-[var(--text-muted)]"
                           title={project.description || undefined}
                         >
                           {project.description || "暂无说明"}
@@ -381,23 +381,23 @@ export function ProjectsPage() {
                       </div>
                     </div>
 
-                    <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-white/[.045] pt-2.5">
+                    <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[var(--line)] pt-3">
                       <span
-                        className="font-mono text-[8px] text-zinc-700"
+                        className="font-mono text-[11.5px] tabular-nums text-[var(--text-muted)]"
                         title={formatTime(project.created_at)}
                       >
                         {formatTime(project.created_at)}
                       </span>
                       {typeof project.active_jobs === "number" && project.max_concurrent_jobs !== undefined && (
                         <span
-                          className="font-mono text-[8px] text-zinc-600"
+                          className="font-mono text-[11.5px] tabular-nums text-[var(--text-muted)]"
                           title={project.max_concurrent_jobs_source === "project" ? "项目设置" : "继承全局"}
                         >
                           Job {project.active_jobs}/{project.max_concurrent_jobs ?? "不限"}
                           {project.max_concurrent_jobs_source === "global" ? " · 继承全局" : ""}
                         </span>
                       )}
-                      <div className="ml-auto flex items-center gap-0.5">
+                      <div className="ml-auto flex items-center gap-1">
                         <button
                           type="button"
                           onClick={() => {
@@ -407,10 +407,10 @@ export function ProjectsPage() {
                               description: project.description ?? "",
                             });
                           }}
-                          className="rounded p-1.5 text-zinc-600 transition-colors hover:bg-white/5 hover:text-zinc-200"
+                          className="grid size-8 place-items-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-strong)]"
                           title="编辑"
                         >
-                          <PencilSimple size={13} weight="light" />
+                          <PencilSimple size={15} weight="regular" />
                         </button>
                         {project.status === "active" ? (
                           <button
@@ -422,10 +422,10 @@ export function ProjectsPage() {
                                 reload();
                               } catch (error) { flash(`归档失败：${error instanceof Error ? error.message : error}`, "error"); }
                             }}
-                            className="rounded p-1.5 text-zinc-600 transition-colors hover:bg-red-500/[.07] hover:text-red-300"
+                            className="grid size-8 place-items-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-red-500/[.09] hover:text-[var(--badge-failed)]"
                             title="归档"
                           >
-                            <Archive size={13} weight="light" />
+                            <Archive size={15} weight="regular" />
                           </button>
                         ) : (
                           <button
@@ -437,19 +437,19 @@ export function ProjectsPage() {
                                 reload();
                               } catch (error) { flash(`恢复失败：${error instanceof Error ? error.message : error}`, "error"); }
                             }}
-                            className="rounded p-1.5 text-zinc-600 transition-colors hover:bg-acc-500/[.07] hover:text-acc-300"
+                            className="grid size-8 place-items-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-selected)] hover:text-[var(--accent)]"
                             title="恢复"
                           >
-                            <ArrowCounterClockwise size={13} weight="light" />
+                            <ArrowCounterClockwise size={15} weight="regular" />
                           </button>
                         )}
                         <Link
                           to={`/projects/${project.id}/tasks`}
-                          className="group ml-0.5 inline-flex items-center gap-1 rounded-md bg-white/[.045] px-2 py-1 text-[10px] text-zinc-300 ring-1 ring-white/[.06] transition-all hover:bg-white/[.08] hover:text-white"
+                          className="group ml-0.5 inline-flex h-8 items-center gap-1 rounded-lg bg-[var(--glass-input-bg,var(--surface-tint-strong))] px-3 text-[12px] font-medium text-[var(--text-strong)] ring-1 ring-[var(--line)] transition-all hover:bg-[var(--surface-selected)] hover:text-[var(--accent)] hover:ring-[rgb(var(--accent-rgb)/.35)]"
                         >
                           进入
                           <ArrowUpRight
-                            size={11}
+                            size={13}
                             className="transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
                           />
                         </Link>

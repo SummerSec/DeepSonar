@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-16
+> 同步日期：2026-12-18
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -440,6 +440,8 @@ Control `graph_query` 支持分页只读 `plan_gap`，`submit_hub_decision` / `r
 ## Gateway、流和导入接口
 
 ### Model Gateway
+
+`GET /jobs/{id}/gateway-upstream-errors` 的 `gateway_upstream_queue_reported` 和 Job 详情 `gateway_stream_diagnostic.category` 的 `upstream_queue_reported` 仅表示上游提示排队。详情关联当前 Attempt 末次主请求，后续观察记忆请求不覆盖主会话观测。身份不明或审计不唯一时保留未知。HTTP 状态以网关实际收到的为准。匹配、脱敏与未确认处理见[网关诊断](../MODEL_GATEWAY_TRANSPARENCY.md#上游-4xx5xx-的平台稳定码审计)。
 
 Provider 选择、凭据、网络、模型与用量归 Scheduler 所有。Gateway 上游请求/响应体不落库（usage 计数除外），Job 执行流由 Evidence writer 归档并对已登记运行时 secret 脱敏，Provider 错误不构成 Agent 可伪造语义事件。实现见 [`gateway.ts`](../../apps/scheduler/src/gateway.ts) 与 [`evidence.ts`](../../apps/scheduler/src/evidence.ts)。
 
