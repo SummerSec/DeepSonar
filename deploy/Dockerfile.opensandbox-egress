@@ -28,3 +28,19 @@ RUN chmod 0644 /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py \
     && chmod 0755 "$MITM_BIN" \
     && test -x /usr/local/bin/mitmdump-real \
     && mitmdump --version >/dev/null
+
+# Keep the real xtables multicall basename. BuildKit/QEMU may not provide
+# netfilter, so validate the installation without querying kernel tables.
+COPY deploy/opensandbox/ipv6_support.py deploy/opensandbox/egress/redirect.py /usr/local/libexec/deepsonar-egress/
+RUN set -eu; \
+    root=/usr/local/libexec/deepsonar-egress; \
+    /usr/bin/python3 -I -m py_compile "$root/ipv6_support.py" "$root/redirect.py"; \
+    for tool in ip6tables nft; do \
+      path="$(command -v "$tool")"; test "$path" = "/usr/sbin/$tool"; \
+      test -x "$path"; \
+      if [ -L "$path" ]; then \
+        ln -s "$(readlink -f "$path")" "$root/$tool"; unlink "$path"; \
+      else mv "$path" "$root/$tool"; fi; \
+      install -m 0755 "$root/redirect.py" "$path"; \
+      test -x "$root/$tool" && test -x "$path" || exit 1; \
+    done

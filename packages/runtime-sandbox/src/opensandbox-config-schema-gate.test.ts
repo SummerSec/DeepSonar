@@ -52,7 +52,15 @@ test("managed resource preflight rejects unsupported/unknown Engine limits in th
   if (!runDockerSchemaGate) return;
   const result = runPinnedResourceProbe("resource-preflight.test.py");
   assert.equal(result.status, 0, redactOpenSandboxSchemaError(result.stderr + result.stdout));
-  assert.match(result.stderr, /Ran 6 tests/);
+  assert.match(result.stderr, /Ran 7 tests/);
+  assert.match(result.stderr, /OK/);
+});
+
+test("#1691 pinned Docker Server retains dual-stack sysctls and refuses ambiguous kernels", { skip: skipDockerReason }, () => {
+  if (!runDockerSchemaGate) return;
+  const result = runPinnedResourceProbe("ipv6-pinned.test.py");
+  assert.equal(result.status, 0, redactOpenSandboxSchemaError(result.stdout + result.stderr));
+  assert.match(result.stderr, /Ran 3 tests/);
   assert.match(result.stderr, /OK/);
 });
 

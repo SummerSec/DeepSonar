@@ -929,6 +929,8 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 ### NFR-SEC-002 不可信目标与沙箱隔离
 
+#1691 Docker 纯 IPv4 适配须由运行容器内核证实不支持 IPv6，不能凭部署机、缺少路由或单项 sysctl 缺失放宽防护。默认拒绝、IPv4 和 inet 策略保持有效，详见[部署视图](07-deployment-view.md)。
+
 - **规范要求**：被审计代码、Prompt、Finding 内容、CLI 输出和模型输入必须按不可信数据处理；Sandbox 必须一次性隔离、按冻结网络策略运行，PoC/Verify 不得直接获得 Scheduler 数据库或长期凭据。
 - **决策来源**：Prompt injection、恶意 HTML/JS 和生成 PoC 都可能主动攻击执行环境。
 - **实现状态**：as-built；网络和 sandbox limits 在快照中校验，完整真实环境安全性仍需人工部署验收。
