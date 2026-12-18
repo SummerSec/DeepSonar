@@ -248,6 +248,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：可重试的 provision、stream 传输中断或上下文超限在需要重新执行时，必须以有界策略将 Job 重新排队并创建新 Attempt；不得复用已结束的 Attempt 或把未知 Effect 当成安全重试。模型输出 `stopReason=length` 不等于传输中断：已绑定且仍活动的同 Session 可在原权限、完成门、deadline 和预算内有界修正，不重放原输入或未知工具效果。
 - **决策来源**：一次 Attempt 的资源和证据必须可独立结算，重试需要新的身份和审计链。
+- **存活会话内续做（#1684，2026-12-18）**：Pi 主会话因回复流 JSON 损坏而停下时，只有原进程仍可用、当前请求已结算且网关有对应异常证据、无未决工具或未知效果、生命周期与预算允许时，才可在单次运行中追加一次核对进度的指令。保留原授权、账本、截止时间和完成条件。不得重放失败请求、重启进程或据此恢复已结束的 Attempt。
 - **实现状态**：as-built；Job/Attempt 重试分别计数，外部效果按 replay policy 判定。#958 的 Pi length 走同 Session 状态查询/必要 compact/短反馈，有界计数跨进程恢复不重置，压缩无进展或权限/生命周期停止保留具体原因；[专题](../PI_MODEL_BUDGET_RECOVERY.md)列出源码与回归。
 - **代码入口**：[Attempt application](../../apps/scheduler/src/domains/job-attempt/application.ts)、[Job control rerun](../../apps/scheduler/src/domains/job-control/rerun.ts)、[重试测试](../../apps/scheduler/src/dispatcher-provision-retry.test.ts)。
 - **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:job-lifecycle`、`pnpm ci:integration:recovery`。

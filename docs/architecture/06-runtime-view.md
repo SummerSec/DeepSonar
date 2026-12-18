@@ -285,6 +285,8 @@ Pi 请求包装层保留有界、允许名单化的错误来源与阶段，区�
 
 每次查询、压缩或续写前，[恢复守卫](../../apps/scheduler/src/pi-runtime-recovery-guard.ts)复用既有完成状态（活动 Attempt、原 lease/deadline/预算、预留或已接受终态及未知效果），异步返回后再核本地终态；取消、人工等待或超时不新增恢复请求，最终仍经 Gateway/Control 重验。摘要观测不等于上下文缩小，start/end 或 reasoning-only 不证明压缩有效，无完整上下文身份/digest 保持 `unknown`；耗尽保留 `length`/预算/次数与具体原因，已接受完成按原协议结算，不覆盖真实进程失败。详见[预算与截断恢复专题](../PI_MODEL_BUDGET_RECOVERY.md)。
 
+[Pi 流中断续做](../../packages/runtime-sandbox/src/pi-stream-continuation.ts)（#1684）仅处理主会话在原生重试结束后仍存在的 SSE JSON 解析错误。Scheduler 按当前 Job、Attempt、主令牌和请求计数核对最后一笔请求，要求效果为 `settled`、用量为 `not_reported`、唯一系统审计为 HTTP 200 的 Responses SSE、未见最终用量，且原因为 `upstream_error`、`truncated` 或 `invalid_json`。用量缺报不表示免费。证据不足、另有未决或未知效果、额度不足时停止。通过守卫后再检查进程空闲与完成门，在原进程追加一次核对回执的指令。新请求仍由网关独立准入和记账，原请求与历史记录不变。详见[适配器](../AGENT_CLI_RUNTIME_ADAPTERS.md)。
+
 #### Pi 大输出捕获（#765 / #990）
 
 RPC 按[帧与保存预算](../../packages/runtime-sandbox/src/pi-rpc-output.ts)有界扫描；受支持大事件先在 workspace 与 Attempt evidence 保存完整脱敏 JSON，再生成文本预览。控制字段保持完整，错误响应不得转为成功；恢复进程共享运行级保存预算，写盘、超额或损坏明确失败并记 `capture_complete=false`。元数据与 hash 范围见[CLI 契约](../AGENT_CLI_RUNTIME_ADAPTERS.md#pi-大输出与证据765)。
