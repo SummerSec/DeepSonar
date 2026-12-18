@@ -360,20 +360,66 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
       error.details.classification_revision === latest.revision);
   });
 
+  const waitForClassification = async (id: string) => {
+    for (let i = 0; i < 100; i++) {
+      const value = await readClassification(sql, id);
+      if (!value.pending) return value;
+      await delay(40);
+    }
+    assert.fail("服务没有在本次运行内补算");
+  };
+
+  await t.test("排队只剩一毫秒时仍先保存短文件，空闲后自动补齐建议", async t => {
+    const { inspectAsset, unknownAsset } = await import("./domains/shared-assets/recognition.js");
+    const stop = startAssetClassificationBackfill();
+    t.after(stop);
+    const sent: Worker[] = [];
+    const send = t.mock.method(Worker.prototype, "postMessage", function (this: Worker) { sent.push(this); });
+    // 只接管本次识别的时钟，数据库和维护定时器继续使用真实时间。
+    let now = 0;
+    const timers: { at: number; controller: AbortController }[] = [];
+    const clock = t.mock.method(AbortSignal, "timeout", (ms: number) => {
+      const controller = new AbortController();
+      timers.push({ at: now + ms, controller });
+      return controller.signal;
+    });
+    function advance(ms: number) {
+      now += ms;
+      for (const timer of timers) if (timer.at <= now) timer.controller.abort();
+    }
+    const content = "openapi: 3.1.0\ninfo: {title: 排队, version: '1'}\npaths: {}";
+    const first = inspectAsset(Buffer.from("先到的文件"));
+    const queued = upload("排队.yaml", content);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(sent.length, 1);
+    advance(2999);
+    sent[0]!.emit("message", unknownAsset());
+    await first;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(sent.length, 2);
+    advance(1);
+    clock.mock.restore();
+    send.mock.restore();
+    const file = await queued;
+    const id = String(file.version_id);
+    const initial = await readClassification(sql, id);
+    assert.equal(initial.pending, true, "排队耗时不能判为文件超限");
+    assert.equal(initial.rule_revision, 0);
+    assert.equal(initial.observations.evidence, "unknown");
+    const original = await app.inject({ method: "GET", url: `/shared-assets/${file.id}/content` });
+    assert.equal(original.statusCode, 200);
+    assert.equal(original.body, content);
+    const ready = await waitForClassification(id);
+    assert.equal(ready.revision, initial.revision + 1);
+    assert.deepEqual(ready.suggestions.kinds, ["api"]);
+  });
+
   await t.test("解析线程故障不丢原件，新建和更新均自动补算，保留补算前的人工更正", async t => {
     const stop = startAssetClassificationBackfill();
     t.after(stop);
     const failOnce = () => t.mock.method(Worker.prototype, "postMessage", () => {
       throw new Error("模拟分类线程退出");
     }, { times: 1 });
-    const completed = async (id: string) => {
-      for (let i = 0; i < 100; i++) {
-        const value = await readClassification(sql, id);
-        if (!value.pending) return value;
-        await delay(40);
-      }
-      assert.fail("服务没有在本次运行内补算");
-    };
     const content = "openapi: 3.1.0\ninfo: {title: 清单, version: '1'}\npaths: {}";
     failOnce();
     const file = await upload("资料.yaml", content);
@@ -387,7 +433,7 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
       version_id: id, expected_classification_revision: initial.revision,
       classification_changes: { domains: { add: ["mobile"], remove: [] } },
     }, initial);
-    const ready = await completed(id);
+    const ready = await waitForClassification(id);
     assert.deepEqual(ready.domains, ["mobile"]);
     assert.deepEqual(ready.suggestions.kinds, ["api"]);
     assert.equal(ready.revision, changed.revision + 1);
@@ -405,7 +451,7 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     assert.equal(deferred.pending, true);
     assert.equal(deferred.revision, 1);
     assert.deepEqual(next.classification, deferred);
-    assert.equal((await completed(nextId)).observations.evidence, "markdown");
+    assert.equal((await waitForClassification(nextId)).observations.evidence, "markdown");
     assert.deepEqual(await readClassification(sql, id), ready);
   });
 

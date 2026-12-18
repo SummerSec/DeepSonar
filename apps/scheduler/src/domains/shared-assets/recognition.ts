@@ -5,7 +5,7 @@ import { SHARED_ASSET_PREVIEW_MAX_BYTES } from "./preview.js";
 import { ruleModule, unknownAsset } from "./recognition-rules.js";
 
 export { unknownAsset };
-export const ASSET_RULE_REVISION = 5;
+export const ASSET_RULE_REVISION = 6;
 export const ASSET_INSPECTION_MAX_BYTES = 256 * 1024;
 const MAX_PENDING = 8;
 const DEADLINE_MS = 3000;
@@ -27,7 +27,11 @@ function startWorker() {
   return started;
 }
 
-async function parse(input: Uint8Array<ArrayBuffer>, timeout: AbortSignal, signal?: AbortSignal): Promise<AssetObservations | undefined> {
+async function parse(
+  input: Uint8Array<ArrayBuffer>, queueDeadline?: AbortSignal, signal?: AbortSignal,
+): Promise<AssetObservations | undefined> {
+  // 排队的文件沿用入队时限，不额外等待。只有未排队、独占完整解析预算时才能判断文件超限。
+  const timeout = queueDeadline ?? AbortSignal.timeout(DEADLINE_MS);
   const stop = signal ? AbortSignal.any([timeout, signal]) : timeout;
   if (stop.aborted) return;
   try {
@@ -40,7 +44,7 @@ async function parse(input: Uint8Array<ArrayBuffer>, timeout: AbortSignal, signa
     const failed = worker;
     worker = undefined;
     await failed?.terminate();
-    if (timeout.aborted && !signal?.aborted) return limited();
+    if (!queueDeadline && timeout.aborted && !signal?.aborted) return limited();
     return;
   } finally {
     worker?.unref();
@@ -52,10 +56,10 @@ export async function inspectAsset(bytes: Buffer, signal?: AbortSignal) {
   if (signal?.aborted) return;
   if (bytes.length > ASSET_INSPECTION_MAX_BYTES) return limited();
   if (pending >= MAX_PENDING) return;
+  const queueDeadline = pending ? AbortSignal.timeout(DEADLINE_MS) : undefined;
   pending++;
   const input = new Uint8Array(bytes);
-  const timeout = AbortSignal.timeout(DEADLINE_MS);
-  const result = idle.then(() => parse(input, timeout, signal)).catch(() => undefined);
+  const result = idle.then(() => parse(input, queueDeadline, signal)).catch(() => undefined);
   idle = result.then(() => { pending--; });
   return result;
 }
