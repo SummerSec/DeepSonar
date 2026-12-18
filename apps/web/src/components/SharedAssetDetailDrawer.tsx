@@ -243,7 +243,11 @@ export function SharedAssetDetailDrawer({
     catch (err) {
       if (err instanceof AssetUnavailableError) return onRefresh(err);
       const failure = AssetReadError.from(err);
-      if (failure.action !== "retry") setPreview(null);
+      if (failure.action !== "retry") {
+        setWantBody(false);
+        setPreview(null);
+        setDraftContent("");
+      }
       setReadError(failure);
     } finally { setDownloading(false); }
   }
@@ -260,7 +264,15 @@ export function SharedAssetDetailDrawer({
     }
   }
 
-  const bodyAction = wantBody ? <p role="status" className="text-[13px]">正在加载正文…</p> :
+  const bodyAction = wantBody ? (
+    <p className="flex flex-wrap items-center gap-2 text-[13px]">
+      <span role="status">正在加载正文…</span>
+      <button type="button" className="ds-chip-btn min-h-11" onClick={() => {
+        heading.current?.focus({ preventScroll: true });
+        setWantBody(false);
+      }}>{editing ? "取消读取" : "取消预览"}</button>
+    </p>
+  ) :
     bodyError?.action === "refresh" ? (
       <button type="button" className="ds-chip-btn min-h-11" disabled={saving || conflict} onClick={() => void reviewLatest(true)}>
         {saving ? "读取中…" : "刷新并读取正文"}
@@ -270,6 +282,44 @@ export function SharedAssetDetailDrawer({
       onClick={() => { heading.current?.focus({ preventScroll: true }); setBodyError(null); setWantBody(true); }}>
       {bodyError ? "重新读取正文" : editing ? "编辑正文" : "预览正文"}
     </button>;
+  const bodyView = mode !== "view" ? null : !preview ? bodyAction : preview.previewable ? (
+    <div className="space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--muted)]">
+        <span>
+          {preview.truncated
+            ? `仅预览前 ${formatBytes(preview.preview_bytes)}（总计 ${formatBytes(preview.total_bytes)}），完整内容请下载查看`
+            : `完整文本预览（${formatBytes(preview.preview_bytes)}）`}
+        </span>
+        {preview.format === "markdown" && (
+          <button type="button" onClick={() => setRawMarkdown((value) => !value)} className="ds-chip-btn text-[11px]">
+            {rawMarkdown ? "切换渲染视图" : "查看 Markdown 原文"}
+          </button>
+        )}
+      </div>
+      {preview.format === "markdown" && !rawMarkdown ? (
+        <div className="rounded-xl border border-[var(--line)] bg-[var(--surface-tint)] p-4">
+          <MarkdownView markdown={preview.content ?? ""} />
+        </div>
+      ) : (
+        <pre className="max-h-[68vh] overflow-auto rounded-xl border border-[var(--line)] bg-[var(--surface-tint)] p-4 font-mono text-[12px] leading-relaxed text-[var(--text)] whitespace-pre-wrap break-words">
+          {preview.format === "json" && !preview.truncated
+            ? formatJsonPreview(preview.content ?? "")
+            : (preview.content ?? "")}
+        </pre>
+      )}
+    </div>
+  ) : (
+    <div className="rounded-xl border border-[var(--line)] bg-[var(--surface-tint)] p-6 text-center space-y-3">
+      <p className="text-[13px] text-[var(--muted)]">{preview?.reason ?? "该文件不支持在线预览，请下载查看。"}</p>
+      <button type="button" aria-disabled={downloading} onClick={() => void download()} className="ds-primary-btn">
+        <DownloadSimple size={15} />下载完整文件（{formatBytes(Number(asset.bytes))}）
+      </button>
+    </div>
+  );
+
+  // 直接预览时，先等正文或错误就位，避免把正在阅读的分类推到屏幕外。
+  const showInfo = details && mode === "view" && (!initialPreview || !wantBody || !!preview);
+  const actionsDisabled = !details || saving || downloading;
   const extraLabels = Object.entries(asset.labels_json ?? {}).filter(([key]) => key !== "summary");
 
   return createPortal(
@@ -300,17 +350,19 @@ export function SharedAssetDetailDrawer({
               <X size={18} />
             </button>
           </div>
-          {details && mode === "view" && <div className="mt-3 flex flex-wrap items-center gap-2">
-            {writable && <button type="button" disabled={saving || downloading} onClick={() => selectMode("text")} className="ds-chip-btn min-h-11">
+          {/* 加载时按真实按钮和窗口宽度留位，避免按钮换行把内容推走。 */}
+          {mode === "view" && (details || loading) && <div
+            className={`mt-3 flex flex-wrap items-center gap-2${details ? "" : " invisible"}`} aria-hidden={!details}>
+            {writable && <button type="button" disabled={actionsDisabled} onClick={() => selectMode("text")} className="ds-chip-btn min-h-11">
               <PencilSimple size={15} />编辑
             </button>}
-            {writable && <button type="button" disabled={saving || downloading} onClick={() => selectMode("file")} className="ds-chip-btn min-h-11">
+            {writable && <button type="button" disabled={actionsDisabled} onClick={() => selectMode("file")} className="ds-chip-btn min-h-11">
               <FileArrowUp size={15} />上传新版本
             </button>}
-            <button type="button" disabled={saving || downloading} onClick={() => void download()} className="ds-chip-btn min-h-11">
+            <button type="button" disabled={!details || saving} aria-disabled={downloading} onClick={() => void download()} className="ds-chip-btn min-h-11">
               <DownloadSimple size={15} />{downloading ? "下载中…" : readError?.action === "retry" ? "重试下载" : "下载"}
             </button>
-            {writable && <button type="button" disabled={saving || downloading} onClick={() => selectMode("delete")}
+            {writable && <button type="button" disabled={actionsDisabled} onClick={() => selectMode("delete")}
               className="ds-chip-btn ml-auto min-h-11 text-[var(--badge-failed)]">
               <Trash size={15} />删除
             </button>}
@@ -374,11 +426,12 @@ export function SharedAssetDetailDrawer({
               <button type="button" className="ds-chip-btn min-h-11" disabled={saving} onClick={close}>取消</button>
             </div>
           </section>}
-          {details && (mode === "classification" || mode === "view") && <AssetClassificationView
+          {initialPreview && details && bodyView}
+          {details && (mode === "classification" || showInfo) && <AssetClassificationView
             asset={details} writable={writable} editing={mode === "classification"} busy={saving || downloading}
             blocked={conflict} onEdit={(open) => selectMode(open ? "classification" : "view")} onSave={save} />}
 
-          {details && mode === "view" && <details className="break-all text-[12px] text-[var(--muted)]">
+          {showInfo && <details className="break-all text-[12px] text-[var(--muted)]">
             <summary className="cursor-pointer">文件信息</summary>
             <p className="mt-2">{asset.content_type} · {{ human: "成员上传", agent: "作业发布", system: "系统生成" }[details.version_origin]}</p>
             <p className="font-mono">SHA-256 {asset.content_sha256}</p>
@@ -387,7 +440,7 @@ export function SharedAssetDetailDrawer({
               上传于 {new Date(asset.updated_at ?? asset.created_at).toLocaleString()}</p>}
           </details>}
 
-          {details && mode === "view" && (asset.labels_json?.summary || extraLabels.length > 0) && (
+          {showInfo && (asset.labels_json?.summary || extraLabels.length > 0) && (
             <div className="rounded-xl border border-[var(--line)] bg-[var(--surface-tint)] p-3 text-[12px] space-y-1.5">
               {asset.labels_json?.summary && (
                 <div>
@@ -455,40 +508,7 @@ export function SharedAssetDetailDrawer({
                 </button>
               </div>
             </div>
-          ) : !preview ? bodyAction : preview.previewable ? (
-            <div className="space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--muted)]">
-                <span>
-                  {preview.truncated
-                    ? `仅预览前 ${formatBytes(preview.preview_bytes)}（总计 ${formatBytes(preview.total_bytes)}），完整内容请下载查看`
-                    : `完整文本预览（${formatBytes(preview.preview_bytes)}）`}
-                </span>
-                {preview.format === "markdown" && (
-                  <button type="button" onClick={() => setRawMarkdown((value) => !value)} className="ds-chip-btn text-[11px]">
-                    {rawMarkdown ? "切换渲染视图" : "查看 Markdown 原文"}
-                  </button>
-                )}
-              </div>
-              {preview.format === "markdown" && !rawMarkdown ? (
-                <div className="rounded-xl border border-[var(--line)] bg-[var(--surface-tint)] p-4">
-                  <MarkdownView markdown={preview.content ?? ""} />
-                </div>
-              ) : (
-                <pre className="max-h-[68vh] overflow-auto rounded-xl border border-[var(--line)] bg-[var(--surface-tint)] p-4 font-mono text-[12px] leading-relaxed text-[var(--text)] whitespace-pre-wrap break-words">
-                  {preview.format === "json" && !preview.truncated
-                    ? formatJsonPreview(preview.content ?? "")
-                    : (preview.content ?? "")}
-                </pre>
-              )}
-            </div>
-          ) : (
-            <div className="rounded-xl border border-[var(--line)] bg-[var(--surface-tint)] p-6 text-center space-y-3">
-              <p className="text-[13px] text-[var(--muted)]">{preview?.reason ?? "该文件不支持在线预览，请下载查看。"}</p>
-              <button type="button" aria-disabled={downloading} onClick={() => void download()} className="ds-primary-btn">
-                <DownloadSimple size={15} />下载完整文件（{formatBytes(Number(asset.bytes))}）
-              </button>
-            </div>
-          )}
+          ) : !initialPreview && bodyView}
         </div>
       </div>
     </div>,
