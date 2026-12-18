@@ -2,8 +2,8 @@
 
 # OpenSandbox 升级与恢复边界
 
-> 状态：**源码已升级，受管资源声明预检、provision 失败诊断与 CI 日志分类已接入。当前默认 Server 见 [1.3.1 升级与端口冲突验收](#server-131-升级与-linux-宿主端口冲突验收1645)，SDK/execd 见 [1.3.0 兼容性验收](#正式版-130-兼容性验收1485)。** 历史验收、逐容器执行、远端、在线服务和原生平台的证据分别记录，不能据此推断现场故障原因。
-> 同步日期：2026-12-16
+> 状态：**源码已升级，受管资源声明预检、provision 失败诊断与 CI 日志分类已接入。当前默认 Server 见 [1.3.1 升级与端口冲突验收](#server-131-升级与-linux-宿主端口冲突验收1645)，SDK/execd 见 [1.3.0 兼容性验收](#正式版-130-兼容性验收1485)，后续成组同步升级约束见 [#1693](#后续成组同步升级约束1693)。** 历史验收、逐容器执行、远端、在线服务和原生平台的证据分别记录，不能据此推断现场故障原因。
+> 同步日期：2026-12-19
 
 **验证基线**：2026-11-01 的集成工作树，不代表已发布或已在原生平台验证的部署。升级涉及 [IR-001](architecture/01-system-specification.md#ir-001-scheduler-runtime-adapter-与-model-gateway) 和 [IR-003](architecture/01-system-specification.md#ir-003-opensandbox-与-worker-node)，不改变 Scheduler 的恢复职责或执行权限。参见[运行时视图](architecture/06-runtime-view.md)、[部署视图](architecture/07-deployment-view.md)和[安全视图](architecture/10-security-and-trust-boundaries.md)。
 
@@ -31,6 +31,14 @@
 **CI 日志白名单分类输出**：[日志分类脚本](../agent-harness/opensandbox/classify-opensandbox-logs.mjs)（单测 [classify-opensandbox-logs.test.mjs](../agent-harness/opensandbox/classify-opensandbox-logs.test.mjs) 接入 `ci.yml` 的 `docs-freshness`）明确区分 `port_bind_conflict`（含 `retried` 计数）、`image_pull_failed`（排除冷缓存 `action=inspect image` 404）与 `service_startup_failed`；文本与 JSON 两条输出均严格仅序列化白名单分类、受控固定错误码、有限计数与受控容器状态，不输出任何匹配原行、自由文本错误片段、原始 HTTP 流量或凭据（含结构化 JSON 引号键名与不透明错误字段合成回归）。已在 [ci.yml](../.github/workflows/ci.yml)、[reverse-runtime.yml](../.github/workflows/reverse-runtime.yml) 与 [release.yml](../.github/workflows/release.yml) 的 OpenSandbox 失败诊断步骤替换原始日志转储。
 
 **上一镜像引用、持久化边界与回退条件**：上表 1.3.0 摘要是**上一镜像引用**，不是带现有数据的已验证回退路径。生产（`docker-compose.opensandbox.prod.yml`）与远程 Worker（`docker-compose.worker.yml`）均挂载 `opensandbox-data:/var/lib/opensandbox` 持久化 OpenSandbox SQLite，而本单双架构对照试验中各版本均使用全新隔离卷；1.3.1 纳入上游 [PR #3304](https://github.com/opensandbox-group/OpenSandbox/pull/3304) 的原子快照表迁移变更，属于持久状态边界。仅当 Docker Compose 配置、健康检查、清理或上游兼容出现回归时执行回退，并必须严格区分两条路径：（1）完整回退须先停领并排空在途工作、对账未知创建，**恢复升级前经验证的 SQLite 一致性备份状态**，再将四处 Docker 默认 Server 引用切回上表 1.3.0 不可变摘要（外置 K8s Compose 本身保持在 1.3.0）；（2）**严禁将「用 1.3.0 镜像直接读取已由 1.3.1 迁移的持久卷」、只换镜像、清库或改写历史 Job 快照当作回退方案**（1.3.0 读取 1.3.1 已迁移非空卷未验证）。若后续推荐生产或远程 Worker 采纳 1.3.1，必须先用携带既有 SQLite 状态的可丢弃副本独立验收升级与备份恢复流程。本轮未验证含既有 SQLite 状态的升级与备份恢复、生产升级、真实模型、Windows/Podman 实机及 Kubernetes/Kata 集群运行。
+
+### 后续成组同步升级约束（#1693）
+
+`#1645` 造成的「Docker Server `1.3.1` + SDK / 外置 K8s Server / `execd` / `deepsonar-egress` 基底 `1.3.0`」分裂已被冻结为一次性过渡基线，由 [`opensandbox-version.ts`](../packages/runtime-sandbox/src/opensandbox-version.ts) 的 `assertOpenSandboxUpstreamVersionsAligned` 与 [`opensandbox-deploy.test.ts`](../packages/runtime-sandbox/src/opensandbox-deploy.test.ts)（接入 `pnpm ci:unit:runtime-sandbox`）强制守卫：
+
+- **禁止再次单升单个上游组件**：只要后续改动触及 SDK、Docker Server、外置 K8s Server、`execd` 或 `deploy/Dockerfile.opensandbox-egress` 的 `FROM` 基底（`OPENSANDBOX_EGRESS_BASE_IMAGE`）中的任意一项，CI 门禁即要求全部五项同步升级到同一官方 BOM 版本，并拒绝在统一新版下继续引用 `1.3.0` 旧摘要或让 Docker 与 K8s Server 摘要漂移。仅更新 `deepsonar-egress` 自研审计层而未改 `FROM` 基底的改动不受阻断。
+- **下一轮统一升级触发点**：等待上游 `opensandbox-group/OpenSandbox` 发布包含纯 IPv4 宿主机修复提交 `0b51b7509e` 的正式版与官方 BOM 后，按 `#1693` 一次性成组升级全部组件、重构建并验收集成后的 `deepsonar-egress`，并删除 `opensandbox-version.ts` 中的 `#1645` 冻结过渡基线。
+- **维护升级控制器前置缺口**：当前 [`platform-upgrade-opensandbox.mjs`](../deploy/platform-upgrade-opensandbox.mjs) 仅同步 `OPENSANDBOX_SERVER_IMAGE` 与 `[egress].image`，尚未纳入 `[runtime].execd_image`；执行 `#1693` 成组升级前须同步补齐本地与远程 Worker 的 `execd_image` 预拉、配置改写与回滚校验，避免 `config.toml` 触发 `OPENSANDBOX_EGRESS_CONFIG_MISMATCH` 或遗留旧版 `execd`。
 
 ### 维护升级中的 OpenSandbox Server 自动同步与回滚
 
