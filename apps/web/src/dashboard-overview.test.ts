@@ -6,15 +6,14 @@ import {
   dashboardEmptyKind,
   defaultDashboardSignalTab,
   distributionLabel,
-  donutSegments,
   formatDurationMs,
+  formatFreshClock,
+  formatSharePercent,
   formatTrendDay,
   newProjectHref,
-  periodHint,
-  stackedPercents,
+  niceIntegerTicks,
   summarizeDashboardMetrics,
   toSlices,
-  trendBarHeight,
   trendPeak,
 } from "./dashboard-overview.js";
 
@@ -32,7 +31,7 @@ test("create-project empty state opens the project form, not a task rail", () =>
   assert.equal(activityHref({ kind: "job", project_id: "p1", canvas_id: null }), "/projects/p1/tasks");
 });
 
-test("distribution slices drop zeros and keep readable labels for light/dark charts", () => {
+test("distribution slices drop zeros and share/integer-tick helpers stay honest", () => {
   const slices = toSlices("jobs", [
     { key: "running", count: 2 },
     { key: "succeeded", count: 0 },
@@ -42,14 +41,21 @@ test("distribution slices drop zeros and keep readable labels for light/dark cha
   assert.equal(distributionLabel("tasks", "completed"), "已完成");
   assert.equal(distributionLabel("findings", "needs_human"), "待人工");
   assert.equal(distributionLabel("projects", "active"), "活跃");
-  const donut = donutSegments(slices, 100);
-  assert.equal(Math.round((donut[0]?.dash ?? 0) * 100) / 100, 66.67);
-  assert.equal(donut[0]?.offset, 25);
-  assert.equal(Math.round((stackedPercents(slices)[0]?.percent ?? 0) * 100) / 100, 66.67);
-  assert.equal(periodHint(1, 4), "今日 1 · 近 7 日 4");
+
+  // 整数型刻度不得出现 2.5 等小数
+  assert.deepEqual(niceIntegerTicks(9, 4), [0, 3, 6, 9]);
+  assert.deepEqual(niceIntegerTicks(11, 4), [0, 3, 6, 9, 12]);
+  assert.deepEqual(niceIntegerTicks(0, 4), [0, 1]);
+
+  // 占比格式：不输出 0.0% 或 1.0%
+  assert.equal(formatSharePercent(0), "0%");
+  assert.equal(formatSharePercent(0.04), "<0.1%");
+  assert.equal(formatSharePercent(0.52), "0.5%");
+  assert.equal(formatSharePercent(0.96), "1%");
+  assert.equal(formatSharePercent(33.4), "33%");
 });
 
-test("趋势按选中指标缩放，空序列不除以零", () => {
+test("趋势峰值、日期与刷新时间格式化可靠处理边界值", () => {
   const days = [
     { new_tasks: 0, completed_tasks: 2, new_findings: 1 },
     { new_tasks: 4, completed_tasks: 0, new_findings: 0 },
@@ -57,12 +63,12 @@ test("趋势按选中指标缩放，空序列不除以零", () => {
   assert.equal(trendPeak(days, "new_tasks"), 4);
   assert.equal(trendPeak(days, "completed_tasks"), 2);
   assert.equal(trendPeak([], "new_findings"), 1);
-  assert.equal(trendBarHeight(2, 4, 80), 40);
-  assert.equal(trendBarHeight(0, 4, 80), 0);
   assert.equal(formatTrendDay("2026-08-19"), "8/19");
+  assert.equal(formatFreshClock("2026-12-18T11:28:00.000Z", "Asia/Shanghai"), "19:28");
+  assert.equal(formatFreshClock(null), "—");
 });
 
-test("severity distribution, duration formatting, and default signal tab prioritize key signals", () => {
+test("severity distribution, duration formatting, and status-board default tab prioritize actionable work", () => {
   const sev = toSlices("severity", [
     { key: "critical", count: 1 },
     { key: "high", count: 3 },
@@ -72,34 +78,62 @@ test("severity distribution, duration formatting, and default signal tab priorit
   assert.equal(formatDurationMs(null), "—");
   assert.equal(formatDurationMs(450), "450ms");
   assert.equal(formatDurationMs(125_000), "2m 5s");
-  assert.equal(defaultDashboardSignalTab({ highRisk: 2, attention: 3, notableJobs: 1 }), "high_risk");
-  assert.equal(defaultDashboardSignalTab({ highRisk: 0, attention: 2, notableJobs: 1 }), "attention");
+
+  // Status board 优先响应待人工与阻塞，再看高危、活跃运行与项目
+  assert.equal(defaultDashboardSignalTab({ highRisk: 2, attention: 3, notableJobs: 1 }), "attention");
+  assert.equal(defaultDashboardSignalTab({ highRisk: 2, attention: 0, notableJobs: 1 }), "high_risk");
   assert.equal(defaultDashboardSignalTab({ highRisk: 0, attention: 0, notableJobs: 3 }), "jobs");
   assert.equal(defaultDashboardSignalTab({ highRisk: 0, attention: 0, notableJobs: 0 }), "projects");
 });
 
-test("dashboard leads with data board, links chart slices to key signals, and opens an inspection drawer", () => {
+test("dashboard follows Status-board hierarchy: KPIs + 24-run uptime + priority queue above analytics, without duplicate chips or donuts", () => {
   const page = readFileSync(new URL("./pages/DashboardPage.tsx", import.meta.url), "utf8");
   const signals = readFileSync(new URL("./components/dashboard/DashboardKeySignals.tsx", import.meta.url), "utf8");
+  const charts = readFileSync(new URL("./dashboard-charts.tsx", import.meta.url), "utf8");
+
   assert.match(page, /api\.dashboardOps\(\)/);
   assert.match(page, /summarizeDashboardMetrics/);
   assert.match(page, /projectDashboardActions/);
-  assert.match(signals, /<TaskActionCard/);
-  assert.doesNotMatch(page, /type: "人工介入"/);
   assert.doesNotMatch(page, /projectDashboardActions\([^)]*\)\.slice\(/, "待处理总数不得被提前静默截断");
-  // 数据看板（核心指标 + 趋势图 + 分布图）位于关键内容发现与速览抽屉之前
-  const boardIdx = page.indexOf('aria-label="运行态势数据看板"');
-  const trendIdx = page.indexOf("<TrendChart");
-  const distIdx = page.indexOf("<DistributionChart");
+  assert.doesNotMatch(page, /HealthTelemetryStrip/, "不得保留重复的 24 格点与 24 柱双视图");
+  assert.doesNotMatch(page, /aria-label="全局实时摘要"/, "顶栏不得重复渲染与 KPI 相同的数字芯片");
+  assert.doesNotMatch(charts, /dashboard-donut/, "分布面板不得回退为甜甜圈图");
+  assert.doesNotMatch(signals, /点击上方指标卡/, "队列标题不得保留解释性操作说明句");
+
+  // 状态看板首屏顺序：KPI 指标卡 → 近 24 次运行状态条 → 优先待处理队列 → 趋势与结构分析 → 速览抽屉
+  const kpiIdx = page.indexOf("<DashboardKpiGrid");
+  const uptimeIdx = page.indexOf("<DashboardUptimeStrip");
   const signalsIdx = page.indexOf("<DashboardKeySignals");
+  const trendIdx = page.indexOf("<TrendChart");
+  const distIdx = page.indexOf("<DistributionBreakdownCard");
+  const roleIdx = page.indexOf("<RoleExecutionLeaderboard");
   const drawerIdx = page.indexOf("<DashboardSignalDrawer");
-  assert.ok(boardIdx > 0 && trendIdx > boardIdx && distIdx > trendIdx, "数据看板必须展示核心指标、趋势与状态分布");
-  assert.ok(signalsIdx > distIdx, "关键内容发现必须承接在数据看板下方并受图表筛选驱动");
-  assert.ok(drawerIdx > signalsIdx, "关键内容速览抽屉必须接线");
-  // 消除重复的「活跃项目」与「项目空间」双列表
-  assert.doesNotMatch(page, /title="活跃项目"/);
-  assert.doesNotMatch(page, /title="项目空间"/);
+
+  assert.ok(kpiIdx > 0 && uptimeIdx > kpiIdx && signalsIdx > uptimeIdx, "首屏必须依次展示指标卡、24 次运行状态条与优先待处理队列");
+  assert.ok(trendIdx > signalsIdx && distIdx > trendIdx && roleIdx > distIdx, "趋势、分段占比与角色排行必须承接在优先队列下方");
+  assert.ok(drawerIdx > roleIdx, "就地速览抽屉必须接线");
   assert.match(signals, /aria-label="项目工作区"/);
+});
+
+test("low-base throughput hides noisy percentages while larger samples evaluate against 85% target", () => {
+  const tiny = summarizeDashboardMetrics({
+    overview: {
+      totals: { projects: 1, tasks: 2, jobs: 3, findings: 0 },
+      distributions: {
+        projects: [{ key: "active", count: 1 }],
+        tasks: [{ key: "completed", count: 2 }],
+        jobs: [{ key: "succeeded", count: 2 }, { key: "failed", count: 1 }],
+        findings: [],
+      },
+    },
+    ops: null,
+    jobs: [{ status: "succeeded" }, { status: "succeeded" }, { status: "failed" }],
+    findings: [],
+    loadedFocusCount: 1,
+  });
+  assert.equal(tiny.throughput.tinyBase, true);
+  assert.equal(tiny.throughput.belowTarget, false, "终态样本小于 5 时不得触发低通过率告警");
+  assert.equal(tiny.throughput.rateText, "样本 3");
 });
 
 test("older pending/failed items outside the 200-job window are never reported as zero and fallback metrics use server aggregates", () => {
@@ -145,4 +179,5 @@ test("older pending/failed items outside the 200-job window are never reported a
   assert.equal(summary.throughput.title, "全量终态通过率");
   assert.equal(summary.throughput.succeeded, 240);
   assert.equal(summary.throughput.failed, 3);
+  assert.equal(summary.throughput.belowTarget, false);
 });

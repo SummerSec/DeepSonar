@@ -1,4 +1,4 @@
-/* 只让工具层透出背景。内容区不参与模糊合成。 */
+/* 全站统一沉浸光感玻璃与浮层材质，弱档及降透明/高对比回退稳态实底。 */
 :root {
   --glass-base: #1e2e45;
   --rim: rgb(224 242 255 / .24);
@@ -6,6 +6,12 @@
   --glass-shadow: rgb(6 14 28 / .34);
   --halo: rgb(147 210 255 / .34);
   --blur-factor: 1;
+  --glass-card-bg: linear-gradient(158deg, rgba(196, 228, 255, .09) 0%, rgba(21, 33, 50, .62) 44%, rgba(14, 24, 39, .74) 100%);
+  --glass-card-bg-strong: linear-gradient(162deg, rgba(196, 228, 255, .08) 0%, rgba(20, 31, 48, .80) 42%, rgba(14, 23, 37, .88) 100%);
+  --glass-card-border: rgba(206, 232, 255, .14);
+  --glass-card-shadow: inset 0 1px 0 rgba(226, 244, 255, .18), inset 0 0 0 1px rgba(255, 255, 255, .025), 0 14px 32px -18px rgba(2, 8, 18, .64);
+  --glass-input-bg: rgba(11, 19, 32, .56);
+  --glass-input-focus-bg: rgba(15, 26, 44, .82);
 }
 html[data-color-scheme="light"] {
   --glass-base: #ffffff;
@@ -13,6 +19,31 @@ html[data-color-scheme="light"] {
   --shine: rgb(255 255 255 / .78);
   --glass-shadow: rgb(15 23 42 / .08);
   --halo: rgb(62 155 255 / .22);
+  --glass-card-bg: linear-gradient(155deg, rgba(255, 255, 255, .64) 0%, rgba(244, 249, 255, .42) 52%, rgba(232, 243, 255, .52) 100%);
+  --glass-card-bg-strong: linear-gradient(158deg, rgba(255, 255, 255, .74) 0%, rgba(246, 250, 255, .58) 54%, rgba(238, 246, 255, .66) 100%);
+  --glass-card-border: rgba(255, 255, 255, .78);
+  --glass-card-shadow: inset 0 1px 0.5px rgba(255, 255, 255, .96), inset 1px 0 0 rgba(255, 255, 255, .58), inset 0 -1px 0 rgba(18, 52, 108, .05), 0 0 0 1px rgba(18, 54, 114, .075), 0 12px 28px -14px rgba(18, 56, 114, .16), 0 2px 6px -2px rgba(15, 39, 74, .06);
+  --glass-input-bg: rgba(255, 255, 255, .50);
+  --glass-input-focus-bg: rgba(255, 255, 255, .82);
+}
+html[data-effect="weak"] {
+  --glass-card-bg: var(--panel-raised);
+  --glass-card-bg-strong: var(--panel-raised);
+  --glass-card-border: var(--line);
+  --glass-card-shadow: inset 0 0 0 1px var(--line);
+  --glass-input-bg: var(--surface-control);
+  --glass-input-focus-bg: var(--panel-raised);
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  :root,
+  html[data-color-scheme="light"] {
+    --glass-card-bg: var(--panel-raised);
+    --glass-card-bg-strong: var(--panel-raised);
+    --glass-card-border: var(--line-strong);
+    --glass-card-shadow: none;
+    --glass-input-bg: var(--panel-raised);
+    --glass-input-focus-bg: var(--panel-raised);
+  }
 }
 html[data-effect="balanced"] { --blur-factor: .55; }
 [data-glass="ultra-thin"] { --density: 32%; --blur: 10px; }
@@ -50,12 +81,12 @@ html[data-effect] :is(.command-panel, .searchable-select-popup) button:focus-vis
 }
 
 /* 光晕只覆盖控件本身，不给输入或滚动添加延迟。 */
-:is(.nav-item, .command-trigger, .primary-button, .secondary-button, .searchable-select-trigger, .trend-measures button, [data-glass] button):not(.absolute, .fixed) {
+:is(.nav-item, .command-trigger, .primary-button, .secondary-button, .searchable-select-trigger, [data-glass] button):not(.absolute, .fixed) {
   position: relative;
   transition: scale 320ms linear(0, .46 15%, .88 32%, 1.035 53%, 1), background-color 140ms var(--ease-decel), color 140ms var(--ease-decel);
 }
 @media (prefers-reduced-motion: no-preference) {
-  :is(.nav-item, .command-trigger, .primary-button, .secondary-button, .trend-measures button, [data-glass] button):not(:disabled, .searchable-select-trigger):active { scale: .97; transition-duration: 85ms; }
+  :is(.nav-item, .command-trigger, .primary-button, .secondary-button, [data-glass] button):not(:disabled, .searchable-select-trigger):active { scale: .97; transition-duration: 85ms; }
   html:not([data-effect="weak"]) [data-lit]::after {
     content: '';
     position: absolute;
@@ -90,6 +121,72 @@ html[data-effect] :is(.command-panel, .searchable-select-popup) button:focus-vis
   to { --touch-radius: 160px; }
   0%, 100% { background: radial-gradient(var(--touch-radius) circle at var(--light-x) var(--light-y), var(--halo), transparent); }
 }
+html[data-effect]:not([data-effect="weak"]) .surface-shell:not(.is-selected, .desktop-rail) {
+  padding: 0;
+  background: transparent;
+}
+html[data-effect]:not([data-effect="weak"]) :is(
+  .surface-shell:not(.is-selected, .desktop-rail) > .surface-core:not(.rail-core),
+  .intent-launch-core,
+  .role-card,
+  .metrics-strip,
+  .task-workbench-header,
+  .task-workbench-scope,
+  .task-workbench-tabs,
+  .task-overview-hero,
+  .task-overview-card,
+  .task-overview-stat,
+  .task-action-card,
+  .traffic-kpi-strip,
+  .traffic-filter-bar,
+  .theme-surface-raised,
+  .mobile-island
+) {
+  background: var(--glass-card-bg);
+  border-color: var(--glass-card-border);
+  box-shadow: var(--glass-card-shadow);
+  -webkit-backdrop-filter: blur(calc(20px * var(--blur-factor, 1))) saturate(180%);
+  backdrop-filter: blur(calc(20px * var(--blur-factor, 1))) saturate(180%);
+}
+html[data-effect]:not([data-effect="weak"]) .traffic-kpi-strip .traffic-kpi-cell {
+  background: transparent;
+}
+html[data-effect]:not([data-effect="weak"]) .traffic-filter-group {
+  background: transparent;
+}
+html[data-effect]:not([data-effect="weak"]) :is(
+  .ds-surface,
+  .provider-surface,
+  .traffic-table-wrap,
+  .table-shell,
+  .task-workbench-content,
+  .ds-chat-shell,
+  .ds-chat-card,
+  .ds-trace-group,
+  .theme-drawer
+) {
+  background: var(--glass-card-bg-strong);
+  border-color: var(--glass-card-border);
+  box-shadow: var(--glass-card-shadow);
+  -webkit-backdrop-filter: blur(calc(18px * var(--blur-factor, 1))) saturate(170%);
+  backdrop-filter: blur(calc(18px * var(--blur-factor, 1))) saturate(170%);
+}
+html[data-color-scheme="light"][data-effect]:not([data-effect="weak"]) .surface-shell:not(.is-selected, .desktop-rail):hover > .surface-core:not(.rail-core) {
+  background: linear-gradient(155deg, rgba(255, 255, 255, .74) 0%, rgba(244, 249, 255, .54) 52%, rgba(234, 244, 255, .64) 100%);
+  box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 1), inset 1px 0 0 rgba(255, 255, 255, .72), 0 0 0 1px rgba(0, 88, 189, .14), 0 16px 34px -14px rgba(18, 56, 114, .20);
+}
+html[data-color-scheme="light"][data-effect]:not([data-effect="weak"]) :is(
+  .filter-bar .filter-control .searchable-select-trigger:not([data-selected]),
+  .secondary-button,
+  .theme-surface
+) {
+  background: var(--glass-input-bg);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .92), 0 1px 3px rgba(15, 39, 74, .04);
+}
+html[data-color-scheme="light"][data-effect]:not([data-effect="weak"]) :is(.secondary-button:hover, .filter-bar .filter-control .searchable-select-trigger:not([data-selected]):hover) {
+  background: var(--glass-input-focus-bg);
+}
+
 html[data-effect="weak"] .theme-overlay { backdrop-filter: none; }
 html[data-effect="weak"] :is([data-glass], .canvas-filter-panel, .react-flow__controls, .broadcast-status-panel, .human-message-status-panel, [role="alertdialog"].theme-drawer),
 html[data-effect="weak"] .command-panel {
@@ -97,7 +194,38 @@ html[data-effect="weak"] .command-panel {
   -webkit-backdrop-filter: none; backdrop-filter: none;
 }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
-  html[data-effect] :is([data-glass], .canvas-filter-panel, .react-flow__controls, .broadcast-status-panel, .human-message-status-panel, [role="alertdialog"].theme-drawer) {
+  html[data-effect] :is(
+    [data-glass],
+    .canvas-filter-panel,
+    .react-flow__controls,
+    .broadcast-status-panel,
+    .human-message-status-panel,
+    [role="alertdialog"].theme-drawer,
+    .surface-core:not(.rail-core),
+    .intent-launch-core,
+    .role-card,
+    .metrics-strip,
+    .ds-surface,
+    .provider-surface,
+    .traffic-kpi-strip,
+    .traffic-filter-bar,
+    .traffic-table-wrap,
+    .table-shell,
+    .task-workbench-header,
+    .task-workbench-scope,
+    .task-workbench-tabs,
+    .task-workbench-content,
+    .task-overview-hero,
+    .task-overview-card,
+    .task-overview-stat,
+    .task-action-card,
+    .ds-chat-shell,
+    .ds-chat-card,
+    .ds-trace-group,
+    .theme-surface-raised,
+    .theme-drawer,
+    .mobile-island
+  ) {
     background: var(--panel-raised); border: 1px solid var(--text-muted); box-shadow: none;
     -webkit-backdrop-filter: none; backdrop-filter: none;
   }

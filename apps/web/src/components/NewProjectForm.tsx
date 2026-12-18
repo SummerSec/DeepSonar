@@ -134,41 +134,41 @@ export function NewProjectForm({ onProjectCreated, onCancel, canCancel = false }
                   placeholder="简述项目范围或背景（可选）"
                 />
               </div>
-              <div className="intent-launch-field intent-launch-field-wide space-y-2">
-                <label className="flex items-start gap-2 text-[12px] text-zinc-200">
-                  <input
-                    type="checkbox"
-                    checked={trafficAuditEnabled}
-                    onChange={(event) => {
-                      const next = event.target.checked;
-                      setTrafficAuditEnabled(next);
-                      if (!next) setTrafficAuditTlsDecrypt(false);
-                    }}
-                    disabled={busy}
-                    className="mt-0.5"
-                  />
-                  <span>
-                    默认开启网络流量审计（创建前可取消）
-                    <small className="mt-0.5 block text-[11px] font-normal text-zinc-500">
-                      未取消时开启基础流量审计；仅在任务允许外部网络时生效，创建后可在项目流量页随时关闭。
-                    </small>
-                  </span>
-                </label>
-                <label className={`flex items-start gap-2 pl-5 text-[12px] ${trafficAuditEnabled ? "text-zinc-200" : "text-zinc-500"}`}>
-                  <input
-                    type="checkbox"
-                    checked={trafficAuditEnabled && trafficAuditTlsDecrypt}
-                    onChange={(event) => setTrafficAuditTlsDecrypt(event.target.checked)}
-                    disabled={busy || !trafficAuditEnabled}
-                    className="mt-0.5"
-                  />
-                  <span>
-                    同时授权 TLS 解密（可选，默认关闭）
-                    <small className="mt-0.5 block text-[11px] font-normal text-zinc-500">
-                      需独立勾选才会解密加密流量；未勾选时仅采集元信息与明文，禁止外部网络时不启动采集。
-                    </small>
-                  </span>
-                </label>
+              <div className="intent-launch-field intent-launch-field-wide">
+                <div className="intent-launch-checkbox-group">
+                  <label className="intent-launch-checkbox">
+                    <input
+                      type="checkbox"
+                      checked={trafficAuditEnabled}
+                      onChange={(event) => {
+                        const next = event.target.checked;
+                        setTrafficAuditEnabled(next);
+                        if (!next) setTrafficAuditTlsDecrypt(false);
+                      }}
+                      disabled={busy}
+                    />
+                    <span className="intent-launch-checkbox-copy">
+                      <strong className="intent-launch-checkbox-title">默认开启网络流量审计（创建前可取消）</strong>
+                      <small className="intent-launch-checkbox-hint">
+                        未取消时开启基础流量审计；仅在任务允许外部网络时生效，创建后可在项目流量页随时关闭。
+                      </small>
+                    </span>
+                  </label>
+                  <label className={`intent-launch-checkbox is-nested${trafficAuditEnabled ? "" : " is-disabled"}`}>
+                    <input
+                      type="checkbox"
+                      checked={trafficAuditEnabled && trafficAuditTlsDecrypt}
+                      onChange={(event) => setTrafficAuditTlsDecrypt(event.target.checked)}
+                      disabled={busy || !trafficAuditEnabled}
+                    />
+                    <span className="intent-launch-checkbox-copy">
+                      <strong className="intent-launch-checkbox-title">同时授权 TLS 解密（可选，默认关闭）</strong>
+                      <small className="intent-launch-checkbox-hint">
+                        需独立勾选才会解密加密流量；未勾选时仅采集元信息与明文，禁止外部网络时不启动采集。
+                      </small>
+                    </span>
+                  </label>
+                </div>
               </div>
             </div>
 
