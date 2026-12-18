@@ -330,36 +330,46 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
                   clearable={false}
                   className="block [&>button]:min-h-[42px] [&>button]:w-full"
                 />
-                <small>{selectedProject ? `上次使用或当前默认 · ${selectedProject.name}` : "没有可用项目，将在这里创建一个本地项目空间"}</small>
+                <small>
+                  {selectedProject
+                    ? `上次使用或当前默认 · ${selectedProject.name}`
+                    : activeProjects.length > 0
+                      ? "将在提交任务时新建一个项目空间"
+                      : "没有可用项目，将在这里创建一个本地项目空间"}
+                </small>
               </div>
               {isCreatingProject && <div className="intent-launch-field">
                 <label htmlFor={`quick-start-new-project-${instanceId}`}>新项目名称 <span>必填</span></label>
                 <input id={`quick-start-new-project-${instanceId}`} value={newProjectName} onChange={(event) => setNewProjectName(event.target.value)} maxLength={120} placeholder="例如：登录边界复核" required autoComplete="off" />
                 <input className="intent-launch-secondary-input" value={newProjectDescription} onChange={(event) => setNewProjectDescription(event.target.value)} maxLength={500} placeholder="一句话说明（可选）" autoComplete="off" aria-label="项目说明，可选" />
-                <label className="mt-2 flex items-start gap-2 text-[12px] text-[var(--muted)]">
-                  <input
-                    type="checkbox"
-                    checked={newProjectTrafficAudit}
-                    onChange={(event) => {
-                      const next = event.target.checked;
-                      setNewProjectTrafficAudit(next);
-                      if (!next) setNewProjectTrafficTlsDecrypt(false);
-                    }}
-                    disabled={busy}
-                    className="mt-0.5 accent-[var(--accent)]"
-                  />
-                  <span>默认开启网络流量审计（创建前可取消；仅在允许外部网络时生效）</span>
-                </label>
-                <label className={`mt-1.5 flex items-start gap-2 pl-5 text-[12px] ${newProjectTrafficAudit ? "text-[var(--muted)]" : "opacity-60 text-[var(--muted)]"}`}>
-                  <input
-                    type="checkbox"
-                    checked={newProjectTrafficAudit && newProjectTrafficTlsDecrypt}
-                    onChange={(event) => setNewProjectTrafficTlsDecrypt(event.target.checked)}
-                    disabled={busy || !newProjectTrafficAudit}
-                    className="mt-0.5 accent-[var(--accent)]"
-                  />
-                  <span>同时授权 TLS 解密（可选，默认关闭；未勾选时仅采集元信息与明文）</span>
-                </label>
+                <div className="intent-launch-checkbox-group is-compact">
+                  <label className="intent-launch-checkbox">
+                    <input
+                      type="checkbox"
+                      checked={newProjectTrafficAudit}
+                      onChange={(event) => {
+                        const next = event.target.checked;
+                        setNewProjectTrafficAudit(next);
+                        if (!next) setNewProjectTrafficTlsDecrypt(false);
+                      }}
+                      disabled={busy}
+                    />
+                    <span className="intent-launch-checkbox-copy">
+                      <strong className="intent-launch-checkbox-title">默认开启网络流量审计（创建前可取消；仅在允许外部网络时生效）</strong>
+                    </span>
+                  </label>
+                  <label className={`intent-launch-checkbox is-nested${newProjectTrafficAudit ? "" : " is-disabled"}`}>
+                    <input
+                      type="checkbox"
+                      checked={newProjectTrafficAudit && newProjectTrafficTlsDecrypt}
+                      onChange={(event) => setNewProjectTrafficTlsDecrypt(event.target.checked)}
+                      disabled={busy || !newProjectTrafficAudit}
+                    />
+                    <span className="intent-launch-checkbox-copy">
+                      <strong className="intent-launch-checkbox-title">同时授权 TLS 解密（可选，默认关闭；未勾选时仅采集元信息与明文）</strong>
+                    </span>
+                  </label>
+                </div>
               </div>}
             </div>
 
