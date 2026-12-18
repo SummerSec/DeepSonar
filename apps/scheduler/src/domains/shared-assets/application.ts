@@ -342,15 +342,17 @@ export async function listSharedAssets(input: AssetListQuery & {
       SELECT count(*) FILTER (WHERE bucket='exact')::int AS exact,
         count(*) FILTER (WHERE bucket='suggested')::int AS suggested,
         count(*) FILTER (WHERE pending)::int AS pending,
-        encode(sha256(coalesce(string_agg(uuid_send(version_id), ''::bytea ORDER BY created_at DESC,id DESC)
-          FILTER (WHERE bucket=${input.match ?? "exact"}), ''::bytea)), 'hex') AS result_revision,
+        (SELECT encode(sha256(coalesce(string_agg(uuid_send(version_id), ''::bytea ORDER BY created_at DESC,id DESC),
+          ''::bytea)), 'hex') FROM scoped WHERE bucket=${input.match ?? "exact"}) AS result_revision,
         ${facetCounts("domains")} AS domains, ${facetCounts("kinds")} AS kinds, ${facetCounts("platforms")} AS platforms
       FROM scoped
     ), page AS (
       SELECT id, version_id FROM scoped WHERE bucket=${input.match ?? "exact"}
       ORDER BY created_at DESC,id DESC LIMIT ${limit} OFFSET ${offset}
     )
-    SELECT to_jsonb(counts) AS counts, a.*, v.id AS version_id, v.version, v.content_sha256, v.bytes, v.content_type,
+    -- 计数与修订只在首行返回。空页由左连接保留这一行。
+    SELECT CASE WHEN row_number() OVER (ORDER BY v.created_at DESC,a.id DESC)=1 THEN to_jsonb(counts) END AS counts,
+      a.*, v.id AS version_id, v.version, v.content_sha256, v.bytes, v.content_type,
       v.created_by_job_id, v.origin AS version_origin, v.created_at AS updated_at, c.revision AS classification_revision,
       c.effective_json, coalesce(c.rule_revision,0)<${ASSET_RULE_REVISION} AS pending,
       coalesce(c.corrections_json <> '{}'::jsonb,false) AS corrected

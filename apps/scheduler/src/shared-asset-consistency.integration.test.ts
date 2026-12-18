@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -594,6 +594,17 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     const start = await page(0);
     assert.match(start.result_revision, /^[0-9a-f]{64}$/);
     assert.equal(start.counts.exact, 2);
+    const both = await page(0, 50);
+    const expected = new Map([[first.id, first.version_id], [second.id, second.version_id]]);
+    const digest = createHash("sha256");
+    for (const file of both.items) {
+      assert.equal(file.version_id, expected.get(file.id));
+      expected.delete(file.id);
+      digest.update(Buffer.from(file.version_id.replaceAll("-", ""), "hex"));
+    }
+    assert.equal(expected.size, 0);
+    assert.equal(start.result_revision, digest.digest("hex"));
+    assert.deepEqual(both.counts, start.counts);
     assert.equal((await page(1)).result_revision, start.result_revision);
     assert.equal((await page(2, 10)).result_revision, start.result_revision);
     await upload("日记/秋.txt", "秋");
@@ -601,7 +612,7 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     assert.equal((await page(0, 50)).result_revision, start.result_revision);
     const empty = await page(0, 10, "&domains=mobile");
     assert.equal(empty.counts.exact, 0);
-    assert.match(empty.result_revision, /^[0-9a-f]{64}$/);
+    assert.equal(empty.result_revision, createHash("sha256").digest("hex"));
     await sql`UPDATE shared_assets SET status='archived' WHERE id=${String(first.id)}`;
     const removed = await page(1);
     assert.equal(removed.items.length, 0);
