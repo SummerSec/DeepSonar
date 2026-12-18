@@ -474,8 +474,11 @@ test('worker rollback fails closed when switched worker is missing backup receip
   } finally { await f4.cleanup(); }
 });
 
-test('worker preparation syncs OpenSandbox egress config via generation overlay, pre-pulls egress digest, binds rollback to node actual pre-upgrade source (not old scheduler default), and rejects unsupported or drifted sources before stop', async () => {
+test('worker preparation syncs OpenSandbox execd and egress config via generation overlay, pre-pulls both digests, binds rollback to node actual pre-upgrade source (not old scheduler default), and rejects unsupported or drifted sources before stop', async () => {
   const sourceOs = `docker.io/opensandbox/server@sha256:${"1".repeat(64)}`;
+  const oldSchedulerDefaultExecd = `docker.io/opensandbox/execd@sha256:${"6".repeat(64)}`;
+  const workerActualSourceExecd = `docker.io/opensandbox/execd@sha256:${"7".repeat(64)}`;
+  const targetExecd = `docker.io/opensandbox/execd@sha256:${"8".repeat(64)}`;
   const oldSchedulerDefaultEgress = `ghcr.io/summersec/deepsonar-egress@sha256:${"2".repeat(64)}`;
   const workerActualSourceEgress = `ghcr.io/summersec/deepsonar-egress@sha256:${"3".repeat(64)}`;
   const targetEgress = `ghcr.io/summersec/deepsonar-egress@sha256:${"4".repeat(64)}`;
@@ -486,12 +489,13 @@ test('worker preparation syncs OpenSandbox egress config via generation overlay,
     opensandboxConfigPath: "config.toml",
   });
   try {
-    const workerOriginalConfig = `[server]\nport = 8080\n\n[egress]\nimage = "${workerActualSourceEgress}"  # worker-specific official pin\ndisable_ipv6 = false\n`;
+    const workerOriginalConfig = `[server]\nport = 8080\n\n[runtime]\ntype = "docker"\nexecd_image = "${workerActualSourceExecd}"  # worker-specific official execd\n\n[egress]\nimage = "${workerActualSourceEgress}"  # worker-specific official pin\ndisable_ipv6 = false\n`;
     await writeFile(join(f.directory, "config.toml"), workerOriginalConfig);
 
-    // 1. Pre-stop inspectSource reads worker's actual running egress digest and exact config SHA-256 without stopping containers.
+    // 1. Pre-stop inspectSource reads worker's actual running execd/egress digests and exact config SHA-256 without stopping containers.
     const inspected = await f.runner.inspectSource({ id: "fixture", generation });
     assert.equal(inspected.opensandbox_image, sourceOs);
+    assert.equal(inspected.opensandbox_execd_image, workerActualSourceExecd);
     assert.equal(inspected.opensandbox_egress_image, workerActualSourceEgress);
     assert.equal(inspected.opensandbox_config_sha256, createHash("sha256").update(workerOriginalConfig).digest("hex"));
     assert.equal(f.calls.some(args => args.includes("stop")), false);
@@ -501,7 +505,7 @@ test('worker preparation syncs OpenSandbox egress config via generation overlay,
     await writeFile(join(f.directory, "config.toml"), workerOriginalConfig.replace("disable_ipv6 = false", "disable_ipv6 = true"));
     await assert.rejects(() => f.runner.inspectSource({ id: "fixture", generation }), /differs from running container/);
     await assert.rejects(
-      () => f.runner.prepareWorker({ ...workerRequest, opensandboxImage: sourceOs, opensandboxEgressImage: targetEgress }),
+      () => f.runner.prepareWorker({ ...workerRequest, opensandboxImage: sourceOs, opensandboxExecdImage: targetExecd, opensandboxEgressImage: targetEgress }),
       /differs from running container/,
     );
     assert.equal(f.calls.some(args => args.includes("stop")), false);
@@ -510,33 +514,50 @@ test('worker preparation syncs OpenSandbox egress config via generation overlay,
 
     // 3. Expected source digest mismatch or unsupported candidate digest MUST fail closed before stopping containers.
     await assert.rejects(
-      () => f.runner.prepareWorker({ ...workerRequest, opensandboxImage: sourceOs, opensandboxEgressImage: "mirror.example/deepsonar-egress:latest" }),
+      () => f.runner.prepareWorker({ ...workerRequest, opensandboxImage: sourceOs, opensandboxExecdImage: "mirror.example/execd:latest", opensandboxEgressImage: targetEgress }),
+      /candidate opensandbox execd digest/,
+    );
+    await assert.rejects(
+      () => f.runner.prepareWorker({ ...workerRequest, opensandboxImage: sourceOs, opensandboxExecdImage: targetExecd, opensandboxEgressImage: "mirror.example/deepsonar-egress:latest" }),
       /candidate opensandbox egress digest/,
     );
     await assert.rejects(
       () => f.runner.prepareWorker({
-        ...workerRequest, opensandboxImage: sourceOs, opensandboxEgressImage: targetEgress,
+        ...workerRequest, opensandboxImage: sourceOs, opensandboxExecdImage: targetExecd, opensandboxEgressImage: targetEgress,
+        expectedSourceOpensandboxExecdImage: oldSchedulerDefaultExecd,
+      }),
+      /actual execd digest disagrees with expected pre-upgrade source/,
+    );
+    await assert.rejects(
+      () => f.runner.prepareWorker({
+        ...workerRequest, opensandboxImage: sourceOs, opensandboxExecdImage: targetExecd, opensandboxEgressImage: targetEgress,
         expectedSourceOpensandboxEgressImage: oldSchedulerDefaultEgress,
       }),
-      /disagrees with expected pre-upgrade source/,
+      /actual egress digest disagrees with expected pre-upgrade source/,
     );
     assert.equal(f.calls.some(args => args.includes("stop")), false);
 
-    // 4. Forward prepare binds to workerActualSourceEgress (NOT oldSchedulerDefaultEgress), preserves custom disable_ipv6=false, and persists exact source backup.
+    // 4. Forward prepare binds to worker actual execd & egress sources, pre-pulls both target digests, preserves custom disable_ipv6=false, and persists exact source backup.
     const result = await f.runner.prepareWorker({
       ...workerRequest,
       opensandboxImage: sourceOs,
+      opensandboxExecdImage: targetExecd,
       opensandboxEgressImage: targetEgress,
+      expectedSourceOpensandboxExecdImage: workerActualSourceExecd,
       expectedSourceOpensandboxEgressImage: workerActualSourceEgress,
       expectedSourceOpensandboxConfigSha256: inspected.opensandbox_config_sha256,
     });
+    assert.equal(result.opensandbox_execd_image, targetExecd);
     assert.equal(result.opensandbox_egress_image, targetEgress);
+    assert.equal(result.previous_opensandbox_execd_image, workerActualSourceExecd);
     assert.equal(result.previous_opensandbox_egress_image, workerActualSourceEgress);
-    assert.equal(result.opensandbox_egress_source_sha256, inspected.opensandbox_config_sha256);
+    assert.equal(result.opensandbox_config_source_sha256, inspected.opensandbox_config_sha256);
+    assert.ok(f.calls.some(args => args[0] === "pull" && args[1] === targetExecd));
     assert.ok(f.calls.some(args => args[0] === "pull" && args[1] === targetEgress));
     const genConfigPath = join(f.directory, ".upgrade", generation, "opensandbox-config.toml");
     assert.equal((await stat(genConfigPath)).mode & 0o777, 0o600);
     const writtenConfig = await readFile(genConfigPath, "utf8");
+    assert.ok(writtenConfig.includes(`execd_image = "${targetExecd}"`));
     assert.ok(writtenConfig.includes(`image = "${targetEgress}"`));
     assert.ok(writtenConfig.includes("disable_ipv6 = false"));
     assert.equal(result.opensandbox_config_sha256, createHash("sha256").update(writtenConfig).digest("hex"));
@@ -545,59 +566,80 @@ test('worker preparation syncs OpenSandbox egress config via generation overlay,
     assert.deepEqual(await f.runner.prepareWorker({
       ...workerRequest,
       opensandboxImage: sourceOs,
+      opensandboxExecdImage: targetExecd,
       opensandboxEgressImage: targetEgress,
+      expectedSourceOpensandboxExecdImage: workerActualSourceExecd,
       expectedSourceOpensandboxEgressImage: workerActualSourceEgress,
       expectedSourceOpensandboxConfigSha256: inspected.opensandbox_config_sha256,
     }), result);
 
     // Tampered generation config must fail inspect.
-    await writeFile(genConfigPath, `[egress]\nimage = "${workerActualSourceEgress}"\n`);
+    await writeFile(genConfigPath, `[runtime]\nexecd_image = "${workerActualSourceExecd}"\n[egress]\nimage = "${workerActualSourceEgress}"\n`);
     await assert.rejects(() => f.runner.inspect({ id: "fixture", generation }), /opensandbox config bytes or readonly mount mismatch/);
     await writeFile(genConfigPath, writtenConfig);
 
-    // 5. Rollback attempting to switch worker onto oldSchedulerDefaultEgress instead of workerActualSourceEgress MUST fail closed before compose up.
+    // 5. Rollback attempting to switch worker onto old scheduler default execd or egress MUST fail closed before compose up.
     const upsBeforeBadRb = f.calls.filter(args => args.includes("up")).length;
     await assert.rejects(() => f.runner.prepareWorker({
       ...workerRequest,
       generation: rollbackGen,
       version: "0.5.6",
       opensandboxImage: sourceOs,
+      opensandboxExecdImage: oldSchedulerDefaultExecd,
+      opensandboxEgressImage: workerActualSourceEgress,
+      restoreOpensandboxConfigFromGeneration: generation,
+    }), /execd rollback digest disagrees with node actual pre-upgrade source/);
+    await assert.rejects(() => f.runner.prepareWorker({
+      ...workerRequest,
+      generation: rollbackGen,
+      version: "0.5.6",
+      opensandboxImage: sourceOs,
+      opensandboxExecdImage: workerActualSourceExecd,
       opensandboxEgressImage: oldSchedulerDefaultEgress,
-      restoreOpensandboxEgressFromGeneration: generation,
-    }), /disagrees with node actual pre-upgrade source/);
+      restoreOpensandboxConfigFromGeneration: generation,
+    }), /egress rollback digest disagrees with node actual pre-upgrade source/);
     assert.equal(f.calls.filter(args => args.includes("up")).length, upsBeforeBadRb);
 
-    // 6. Rollback bound to workerActualSourceEgress restores EXACT original worker config bytes byte-for-byte.
+    // 6. Rollback bound to worker actual execd & egress restores EXACT original worker config bytes byte-for-byte.
     const rb = await f.runner.prepareWorker({
       ...workerRequest,
       generation: rollbackGen,
       version: "0.5.6",
       opensandboxImage: sourceOs,
+      opensandboxExecdImage: workerActualSourceExecd,
       opensandboxEgressImage: workerActualSourceEgress,
-      restoreOpensandboxEgressFromGeneration: generation,
+      restoreOpensandboxConfigFromGeneration: generation,
     });
+    assert.equal(rb.opensandbox_execd_image, workerActualSourceExecd);
     assert.equal(rb.opensandbox_egress_image, workerActualSourceEgress);
     const rbConfig = await readFile(join(f.directory, ".upgrade", rollbackGen, "opensandbox-config.toml"));
     assert.deepEqual(rbConfig, Buffer.from(workerOriginalConfig, "utf8"));
   } finally { await f.cleanup(); }
 });
 
-test('worker inspectSource rejects unsupported custom egress mirror before any container stop', async () => {
+test('worker inspectSource rejects unsupported custom execd or egress mirror before any container stop', async () => {
   const sourceOs = `docker.io/opensandbox/server@sha256:${"1".repeat(64)}`;
+  const validExecd = `docker.io/opensandbox/execd@sha256:${"7".repeat(64)}`;
+  const validEgress = `ghcr.io/summersec/deepsonar-egress@sha256:${"3".repeat(64)}`;
   const f = await fixture("worker", {
     initialOpenSandboxImage: sourceOs,
     opensandboxMounts: [{ Type: "volume", Name: "worker_opensandbox-data", Destination: "/var/lib/opensandbox" }],
     opensandboxConfigPath: "config.toml",
   });
   try {
-    await writeFile(join(f.directory, "config.toml"), `[egress]\nimage = "mirror.corp/deepsonar-egress@sha256:${"9".repeat(64)}"\n`);
+    await writeFile(join(f.directory, "config.toml"), `[runtime]\nexecd_image = "mirror.corp/opensandbox/execd@sha256:${"9".repeat(64)}"\n[egress]\nimage = "${validEgress}"\n`);
+    await assert.rejects(() => f.runner.inspectSource({ id: "fixture", generation }), /\[runtime\]\.execd_image is unsupported/);
+    await writeFile(join(f.directory, "config.toml"), `[runtime]\nexecd_image = "${validExecd}"\n[egress]\nimage = "mirror.corp/deepsonar-egress@sha256:${"9".repeat(64)}"\n`);
     await assert.rejects(() => f.runner.inspectSource({ id: "fixture", generation }), /\[egress\]\.image is unsupported/);
     assert.equal(f.calls.some(args => args.includes("stop")), false);
   } finally { await f.cleanup(); }
 });
 
-test('maintenanceHostAdapter binds remote worker rollback to node actual official egress digest rather than old scheduler default, and blocks unsupported worker before stop', async t => {
+test('maintenanceHostAdapter binds remote worker rollback to node actual official execd and egress digests rather than old scheduler defaults, and blocks unsupported worker before stop', async t => {
   const TARGET_OS = `docker.io/opensandbox/server@sha256:${"2".repeat(64)}`;
+  const OLD_SCHED_EXECD = `docker.io/opensandbox/execd@sha256:${"6".repeat(64)}`;
+  const TARGET_EXECD = `docker.io/opensandbox/execd@sha256:${"7".repeat(64)}`;
+  const WORKER_ACTUAL_EXECD = `docker.io/opensandbox/execd@sha256:${"8".repeat(64)}`;
   const OLD_SCHED_EGRESS = `ghcr.io/summersec/deepsonar-egress@sha256:${"3".repeat(64)}`;
   const TARGET_EGRESS = `ghcr.io/summersec/deepsonar-egress@sha256:${"4".repeat(64)}`;
   const WORKER_ACTUAL_EGRESS = `ghcr.io/summersec/deepsonar-egress@sha256:${"5".repeat(64)}`;
@@ -608,10 +650,10 @@ test('maintenanceHostAdapter binds remote worker rollback to node actual officia
   const SRC_ADM = `ghcr.io/summersec/deepsonar-image-admission@sha256:${"e".repeat(64)}`;
   const TGT_ADM = `ghcr.io/summersec/deepsonar-image-admission@sha256:${"f".repeat(64)}`;
   const GEN = "11111111-1111-4111-8111-111111111111";
-  const makeToml = (img, disableIpv6 = true) => `[server]\nport = 8080\n\n[egress]\nimage = "${img}"\ndisable_ipv6 = ${disableIpv6 ? "true" : "false"}\n`;
+  const makeToml = (egressImg, execdImg = OLD_SCHED_EXECD, disableIpv6 = true) => `[server]\nport = 8080\n\n[runtime]\ntype = "docker"\nexecd_image = "${execdImg}"\n\n[egress]\nimage = "${egressImg}"\ndisable_ipv6 = ${disableIpv6 ? "true" : "false"}\n`;
   const liveJson = text => {
     const buf = Buffer.isBuffer(text) ? text : Buffer.from(text, "utf8");
-    return Buffer.from(JSON.stringify({ image: parseOpenSandboxEgressImageFromToml(buf.toString("utf8")), sha256: createHash("sha256").update(buf).digest("hex"), bytes_base64: buf.toString("base64") }));
+    return Buffer.from(JSON.stringify({ sha256: createHash("sha256").update(buf).digest("hex"), bytes_base64: buf.toString("base64") }));
   };
 
   const directory = await mkdtemp(join(tmpdir(), "maint-worker-egress-"));
@@ -620,10 +662,10 @@ test('maintenanceHostAdapter binds remote worker rollback to node actual officia
   t.after(() => rm(workerDir, { recursive: true, force: true }));
   const envPath = join(directory, ".env");
   const hostConfigPath = join(directory, "config.toml");
-  const hostConfig = makeToml(OLD_SCHED_EGRESS, true);
+  const hostConfig = makeToml(OLD_SCHED_EGRESS, OLD_SCHED_EXECD, true);
   await writeFile(hostConfigPath, hostConfig);
   const workerConfigPath = join(workerDir, "config.toml");
-  const workerOrigConfig = makeToml(WORKER_ACTUAL_EGRESS, false);
+  const workerOrigConfig = makeToml(WORKER_ACTUAL_EGRESS, WORKER_ACTUAL_EXECD, false);
   await writeFile(workerConfigPath, workerOrigConfig);
   await writeFile(join(workerDir, "compose.yml"), "services: {}\n");
   const sourceValues = { DEEPSONAR_VERSION: "0.8.9", DEEPSONAR_SCHEDULER_IMAGE: SRC_SCHED, DEEPSONAR_WEB_IMAGE: SRC_WEB, DEEPSONAR_IMAGE_ADMISSION_IMAGE: SRC_ADM };
@@ -741,7 +783,7 @@ test('maintenanceHostAdapter binds remote worker rollback to node actual officia
     if (args[0] === "run") {
       if (args.includes("/app/apps/scheduler/dist/platform-upgrade-schema-cli.js")) { const r = { schema: "deepsonar.schema-upgrade-result/v1", ok: true, plan: { plan_hash: "3".repeat(64), source_schema_version: 85, target_schema_version: 85, target_sql_sha256: "4".repeat(64), risks: [], blocking_errors: [] } }; return allowed.length > 1 ? { stdout: Buffer.from(JSON.stringify(r)), status: 0 } : Buffer.from(JSON.stringify(r)); }
       if (args.includes("/app/apps/scheduler/dist/platform-upgrade-preflight-cli.js")) { const r = { schema: PREFLIGHT_RESULT_SCHEMA, ok: true, blocking_errors: [], coverage: [], not_checked: [] }; return allowed.length > 1 ? { stdout: Buffer.from(JSON.stringify(r)), status: 0 } : Buffer.from(JSON.stringify(r)); }
-      if (args.includes("-e") && String(args.at(-1)).includes("opensandbox-version.js")) return Buffer.from(JSON.stringify({ serverImage: TARGET_OS, egressImage: args.includes(SRC_SCHED) ? OLD_SCHED_EGRESS : TARGET_EGRESS }));
+      if (args.includes("-e") && String(args.at(-1)).includes("opensandbox-version.js")) return Buffer.from(JSON.stringify({ serverImage: TARGET_OS, execdImage: args.includes(SRC_SCHED) ? OLD_SCHED_EXECD : TARGET_EXECD, egressImage: args.includes(SRC_SCHED) ? OLD_SCHED_EGRESS : TARGET_EGRESS }));
       if (args.includes("-e") && String(args.at(-1)).includes("worker-register.mjs")) return Buffer.from(JSON.stringify({ script: "// worker\n", contract: "// contract\n" }));
       if (args.includes("-e") && String(args.at(-1)).includes("schema.sql")) return Buffer.from("4".repeat(64));
       if (input) {
@@ -769,7 +811,10 @@ test('maintenanceHostAdapter binds remote worker rollback to node actual officia
   const io = maintenanceHostAdapter({ directory, nodes: nodesPath, nodeTransport, run, readyTimeoutMs: 5000, readyIntervalMs: 10 });
   const target = { version: "0.8.10", schema_version: 85, values: targetValues };
 
-  await writeFile(workerConfigPath, makeToml(`mirror.corp/deepsonar-egress@sha256:${"9".repeat(64)}`));
+  await writeFile(workerConfigPath, makeToml(WORKER_ACTUAL_EGRESS, `mirror.corp/opensandbox/execd@sha256:${"9".repeat(64)}`));
+  const badExecdPlan = await io.plan(target);
+  assert.ok(badExecdPlan.blocking_errors.some(e => e.code === "WORKER_OPENSANDBOX_SOURCE_UNSUPPORTED"));
+  await writeFile(workerConfigPath, makeToml(`mirror.corp/deepsonar-egress@sha256:${"9".repeat(64)}`, WORKER_ACTUAL_EXECD));
   const badPlan = await io.plan(target);
   assert.ok(badPlan.blocking_errors.some(e => e.code === "WORKER_OPENSANDBOX_SOURCE_UNSUPPORTED"));
   assert.equal(workerCalls.some(args => args.includes("stop")), false);
@@ -781,6 +826,7 @@ test('maintenanceHostAdapter binds remote worker rollback to node actual officia
   await io.prepareIdentity(state);
   const saved = JSON.parse(await readFile(join(directory, ".upgrade", `identity-${GEN}.json`), "utf8"));
   rollbackRole = saved.rollbackRuntime.role;
+  assert.equal(saved.opensandbox.workerSourceExecdImages["worker-1"], WORKER_ACTUAL_EXECD);
   assert.equal(saved.opensandbox.workerSourceEgressImages["worker-1"], WORKER_ACTUAL_EGRESS);
 
   claimsPaused = true; claimsReason = "platform_upgrade";
@@ -790,7 +836,9 @@ test('maintenanceHostAdapter binds remote worker rollback to node actual officia
   state.receipts.configurePreparing = { configured: true };
   await io.startPreparing(state);
   state.receipts.startPreparing = { started: true };
-  assert.ok((await readFile(join(workerDir, ".upgrade", GEN, "opensandbox-config.toml"), "utf8")).includes(TARGET_EGRESS));
+  const preparedWorkerConfig = await readFile(join(workerDir, ".upgrade", GEN, "opensandbox-config.toml"), "utf8");
+  assert.ok(preparedWorkerConfig.includes(TARGET_EXECD));
+  assert.ok(preparedWorkerConfig.includes(TARGET_EGRESS));
 
   await io.rollbackPreparing(state);
   state.status = "rolled_back";

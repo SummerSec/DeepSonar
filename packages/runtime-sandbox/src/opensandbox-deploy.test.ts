@@ -8,8 +8,10 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import {
+  OPENSANDBOX_EGRESS_BASE_IMAGE,
   OPENSANDBOX_EGRESS_IMAGE,
   OPENSANDBOX_EXECD_IMAGE,
+  OPENSANDBOX_K8S_SERVER_IMAGE,
   OPENSANDBOX_SERVER_IMAGE,
 } from "./opensandbox-version.js";
 
@@ -271,7 +273,10 @@ test("OpenSandbox Kubernetes overlay pins Kata BatchSandbox and official schema"
   assert.match(external, /k8s_runtime_class = "kata-qemu"/);
   assert.match(external, /kubeconfig_path = "\/etc\/opensandbox\/kubeconfig"/);
   assert.match(external, /port = 18084/);
+  assert.match(external, new RegExp(OPENSANDBOX_EXECD_IMAGE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.match(external, new RegExp(OPENSANDBOX_EGRESS_IMAGE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   assert.doesNotMatch(external, /(?:^|\s)latest(?:\s|$)|workload_provider = "agent-sandbox"|type = "gvisor"/m);
+  assert.match(k8sCompose, new RegExp(OPENSANDBOX_K8S_SERVER_IMAGE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   assert.match(k8sCompose, /config\.k8s\.external\.toml/);
   assert.match(k8sCompose, /OPEN_SANDBOX_KUBECONFIG/);
   assert.match(k8sCompose, /OPEN_SANDBOX_KUBERNETES=1/);
@@ -393,4 +398,24 @@ test("OpenSandbox config schema gate is wired into unit and CI gates (#583)", ()
   assert.doesNotMatch(gate, /\/var\/run\/docker\.sock/);
   assert.match(gate, /No docker\.sock/);
   assert.match(gate, /OPENSANDBOX_SCHEMA_GATE_REQUIRED|schemaGateRequiredInThisEnvironment/);
+});
+
+test("OpenSandbox egress Dockerfile FROM base and config fixtures stay aligned with opensandbox-version.ts (#1693)", () => {
+  const egressDockerfile = readFileSync(join(root, "deploy/Dockerfile.opensandbox-egress"), "utf8");
+  const fromMatches = [...egressDockerfile.matchAll(/^FROM\s+(\S+)/gm)].map((match) => match[1]);
+  assert.deepEqual(fromMatches, [OPENSANDBOX_EGRESS_BASE_IMAGE]);
+
+  const fixtureDir = join(root, "packages/runtime-sandbox/src/fixtures/opensandbox-config");
+  for (const name of [
+    "docker-gateway-missing-block.toml",
+    "k8s-gateway-missing-address.toml",
+    "k8s-gateway-missing-route-mode.toml",
+    "k8s-gateway-valid.toml",
+  ]) {
+    const content = readFileSync(join(fixtureDir, name), "utf8");
+    assert.match(content, new RegExp(OPENSANDBOX_EXECD_IMAGE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), name);
+    if (/^\[egress\]$/m.test(content)) {
+      assert.match(content, new RegExp(OPENSANDBOX_EGRESS_IMAGE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), name);
+    }
+  }
 });
