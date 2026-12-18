@@ -1,6 +1,6 @@
 // #1677: Job 失败详情中的同 Attempt、同请求网关流诊断只读投影。
 // 仅消费 gateway.usage_unconfirmed 的固定词表脱敏字段，不回显任何上游正文，
-// 无法唯一匹配当前 Attempt 最后一次模型请求时明确返回 unknown，绝不挪用其他请求的原因。
+// 无法唯一匹配当前 Attempt 末次主请求时返回 unknown，绝不挪用其他请求的原因。
 import type { sql } from "./db.js";
 import type { UsageScanReason } from "./gateway-usage-shape.js";
 
@@ -27,6 +27,7 @@ const FAILED_ATTEMPT_STATUSES = new Set(["failed", "timeout", "orphan", "interru
 const GATEWAY_STREAM_CONFLICT_PROBE_LIMIT = 2;
 
 export type GatewayStreamDiagnosticCategory =
+  | "upstream_queue_reported"
   | "upstream_error"
   | "stream_truncated"
   | "malformed_json"
@@ -48,6 +49,7 @@ export interface GatewayUsageUnconfirmedAuditRow {
   protocol: string | null;
   sse: boolean | null;
   reason: UsageScanReason;
+  queue_reported: boolean;
   observed_bytes: number | null;
   scanned_frames: number | null;
   final_usage_seen: boolean | null;
@@ -136,6 +138,8 @@ export function projectGatewayUsageUnconfirmedAudit(value: unknown, at: unknown)
     protocol,
     sse,
     reason,
+    queue_reported: value.queue_reported === true && reason === "upstream_error"
+      && (httpStatus === 406 || httpStatus === 429),
     observed_bytes: observedBytes,
     scanned_frames: scannedFrames,
     final_usage_seen: finalUsageSeen,
@@ -144,13 +148,20 @@ export function projectGatewayUsageUnconfirmedAudit(value: unknown, at: unknown)
   };
 }
 
-function selectLastAttemptGatewayRequest(
+function selectLastMainRequest(
   attemptId: string,
   effects: ReadonlyArray<Record<string, unknown>>,
 ): Record<string, unknown> | undefined {
-  return effects
-    .filter((e) => String(e.attempt_id) === attemptId && String(e.effect_kind) === "gateway_model_request")
-    .at(-1);
+  // Job 详情按 step、created_at 升序读取。只跳过网关明确标记的观察记忆请求。
+  // 身份不明的后续请求也可能属于主会话，不能越过它借用较早的排队提示。
+  for (let i = effects.length - 1; i >= 0; i--) {
+    const effect = effects[i]!;
+    if (effect.attempt_id !== attemptId || effect.effect_kind !== "gateway_model_request") continue;
+    const workload = isRecord(effect.intent_json) ? effect.intent_json.workload : undefined;
+    if (workload === "observational_memory") continue;
+    return workload === "main" ? effect : undefined;
+  }
+  return undefined;
 }
 
 function unknownGatewayStreamDiagnostic(input: {
@@ -193,7 +204,7 @@ export function correlateGatewayStreamFailureDiagnostic(input: {
 }): GatewayStreamFailureDiagnostic | null {
   if (!FAILED_ATTEMPT_STATUSES.has(input.attempt.status)) return null;
   const clientCategory = classifyClientStreamError(input.attempt.error ?? input.jobError ?? null);
-  const lastEffect = selectLastAttemptGatewayRequest(input.attempt.id, input.effects);
+  const lastEffect = selectLastMainRequest(input.attempt.id, input.effects);
   if (!lastEffect) {
     return unknownGatewayStreamDiagnostic({
       attemptId: input.attempt.id,
@@ -218,7 +229,7 @@ export function correlateGatewayStreamFailureDiagnostic(input: {
     });
   }
   const matched = input.audits.filter((a) => a.attempt_id === input.attempt.id && a.effect_id === effectId);
-  if (matched.length !== 1) {
+  if (matched.length !== 1 || matched[0]?.workload !== "main") {
     return unknownGatewayStreamDiagnostic({
       attemptId: input.attempt.id,
       effectId,
@@ -237,7 +248,7 @@ export function correlateGatewayStreamFailureDiagnostic(input: {
     workload: audit.workload,
     http_status: audit.http_status,
     gateway_reason: audit.reason,
-    category: classifyGatewayStreamCategory(audit.reason),
+    category: audit.queue_reported ? "upstream_queue_reported" : classifyGatewayStreamCategory(audit.reason),
     protocol: audit.protocol,
     sse: audit.sse,
     observed_bytes: audit.observed_bytes,
@@ -270,7 +281,7 @@ export async function readGatewayStreamFailureDiagnostic(
     error: typeof latest.error === "string" ? latest.error : null,
   };
   if (!FAILED_ATTEMPT_STATUSES.has(attempt.status)) return null;
-  const lastEffect = selectLastAttemptGatewayRequest(attempt.id, input.effects);
+  const lastEffect = selectLastMainRequest(attempt.id, input.effects);
   if (!lastEffect) {
     return correlateGatewayStreamFailureDiagnostic({
       attempt,

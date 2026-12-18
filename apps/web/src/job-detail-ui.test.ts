@@ -6,6 +6,8 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { RuntimeProcessEvidenceView } from "./RuntimeProcessEvidence";
 import { GatewayStreamDiagnosticView, type GatewayStreamFailureDiagnostic } from "./GatewayStreamDiagnosticView";
+import { projectJobActions } from "./task-workbench/task-actions";
+import { RepairFeedbackPanel } from "./task-workbench/RepairFeedbackPanel";
 import { DeviceBindingView, type DeviceBinding } from "./DeviceBindingView";
 
 const sourceRoot = path.resolve(import.meta.dirname);
@@ -99,7 +101,32 @@ test("网关流失败诊断在详情页区分上游报错、流截断、非法 J
     observed_at: "2026-12-17T08:00:00.000Z",
   };
 
+  const repair = (gatewayDiagnostic: GatewayStreamFailureDiagnostic | null, error = "malformed server-sent event JSON") => {
+    const result = projectJobActions({ job: { id: "failed", status: "failed", error, execution_state: {
+      authority: "scheduler", status: "failed", allowed_actions: ["request_recovery"], blocker: null,
+    } }, effects: [], gatewayDiagnostic });
+    assert.equal(result.repair?.category, "transient_retryable", "diagnostics never grant or revoke recovery");
+    return renderToStaticMarkup(createElement(RepairFeedbackPanel, { feedback: result.repair! }));
+  };
+  const queue = { ...base, category: "upstream_queue_reported" as const, http_status: 406, client_error_category: "runner_error" as const };
+  const privateText = "DevEco Code: synthetic-private in position 4 of the queue. (HTTP 406)";
+  assert.match(render(queue), /上游提示排队，执行情况未知/);
+  assert.match(repair(queue, privateText), /是否已执行或计费仍未知/);
+  assert.match(repair({ ...queue, category: "upstream_error" }, privateText), /收到 HTTP 406 拒绝，未确认排队/);
+  assert.match(repair(null, privateText), /客户端提示模型排队/);
+  assert.doesNotMatch(repair(queue, privateText) + repair(null, privateText), /synthetic-private/);
+  const dshError = "DSH: Error reading response: malformed server-sent event JSON.";
+  for (const message of [repair(base), repair(base, dshError), repair(null, dshError)]) {
+    assert.match(message, /客户端无法解析模型返回的数据流/);
+    assert.doesNotMatch(message, /Pi 无法解析/);
+  }
+  assert.match(repair(base), /末次主请求中记录到上游报错/);
+  assert.match(repair({ ...base, category: "stream_truncated" }), /响应提前结束/);
+  assert.match(repair({ ...base, category: "malformed_json" }), /无效 JSON/);
+  assert.match(repair({ ...base, match_status: "unknown" }), /没有可确认的对应原因/);
+  assert.match(repair({ ...base, workload: "observational_memory" }), /没有可确认的对应原因/);
   const upstreamHtml = render(base);
+  assert.match(upstreamHtml, /末次主请求/);
   assert.match(upstreamHtml, /网关流诊断 · 上游报错（upstream_error）/);
   assert.match(upstreamHtml, /客户端 SSE JSON 解析失败/);
   assert.match(upstreamHtml, /观测 256 字节 · 扫描 3 帧/);
@@ -108,6 +135,7 @@ test("网关流失败诊断在详情页区分上游报错、流截断、非法 J
   const truncatedHtml = render({ ...base, gateway_reason: "truncated", category: "stream_truncated", workload: "observational_memory", client_error_category: "compaction_failed" });
   assert.match(truncatedHtml, /网关流诊断 · 流截断（truncated）/);
   assert.match(truncatedHtml, /观察记忆/);
+  assert.doesNotMatch(truncatedHtml, /末次主请求/);
   assert.match(truncatedHtml, /客户端上下文压缩失败/);
 
   const malformedHtml = render({ ...base, gateway_reason: "invalid_json", category: "malformed_json" });
@@ -131,7 +159,7 @@ test("网关流失败诊断在详情页区分上游报错、流截断、非法 J
     unmatched_reason: "ambiguous_gateway_diagnostic",
   });
   assert.match(ambiguousHtml, /网关流诊断 · 未知（unknown）/);
-  assert.match(ambiguousHtml, /存在多条冲突的网关流诊断/);
+  assert.match(ambiguousHtml, /末次主请求的身份或网关诊断记录存在冲突/);
   assert.match(ambiguousHtml, /不挪用其他请求的诊断原因/);
 
   // 唯一同身份匹配但缺计数与布尔标记时，必须显示「未记录」，不得误显示为 0 或「扫描至流结束」

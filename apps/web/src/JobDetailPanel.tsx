@@ -368,6 +368,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
         canvas_id: null,
       },
       effects: detail.effects,
+      gatewayDiagnostic: detail.gateway_stream_diagnostic,
     })
     : { actions: [], repair: null };
   const allowJobRetry = terminalAllowed && detail?.job.execution_state?.authority === "scheduler"
