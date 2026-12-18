@@ -21,6 +21,7 @@ export function SharedAssetDetailDrawer({
   initialEditing = false,
   initialPreview = false,
   onClose,
+  onDownload,
   onRefresh,
   onUpdated,
   onDeleted,
@@ -30,6 +31,7 @@ export function SharedAssetDetailDrawer({
   initialEditing?: boolean;
   initialPreview?: boolean;
   onClose: () => void;
+  onDownload: (asset: SharedAsset) => Promise<void>;
   onRefresh: (unavailable?: AssetReadError) => void;
   onUpdated: (updated: SharedAsset) => void;
   onDeleted: (result: SharedAssetDeleteResult) => void;
@@ -222,6 +224,7 @@ export function SharedAssetDetailDrawer({
       onUpdated(updated);
       return updated;
     } catch (err) {
+      if (err instanceof AssetUnavailableError) { onRefresh(err); return; }
       setError(writeFailure(err));
       setConflict(needsAssetReview(err));
     } finally { setSaving(false); }
@@ -239,7 +242,7 @@ export function SharedAssetDetailDrawer({
     if (downloading) return;
     setDownloading(true);
     setReadError(null);
-    try { await api.downloadSharedAsset(asset); }
+    try { await onDownload(asset); }
     catch (err) {
       if (err instanceof AssetUnavailableError) return onRefresh(err);
       const failure = AssetReadError.from(err);
@@ -257,9 +260,8 @@ export function SharedAssetDetailDrawer({
     setSaving(true); setError("");
     try { onDeleted(await api.deleteSharedAsset(asset.id)); }
     catch (err) {
-      if (err instanceof AssetReadError) {
-        setMode("view"); setDetails(null); setPreview(null); setReadError(err);
-      } else setError("删除结果暂无确认，请刷新目录。");
+      if (err instanceof AssetUnavailableError) return onRefresh(err);
+      setError("删除结果暂无确认，请刷新目录。");
       setSaving(false);
     }
   }

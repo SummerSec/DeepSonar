@@ -31,6 +31,8 @@ async function setup(t: TestContext) {
   return { dom, document, root, button, click };
 }
 
+const unexpectedDownload = async () => assert.fail("此操作不应触发下载");
+
 async function showCatalog(root: import("react-dom/client").Root) {
   const { FindingSharedAssets } = await import("./SharedAssetsPanel");
   await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
@@ -143,7 +145,7 @@ test("详情中不提供过期建议，编辑时暂停，取消后补入同版�
   t.mock.method(api, "sharedAssetDetails", async () => ready).mock.mockImplementationOnce(async () => first);
   t.mock.method(api, "previewSharedAsset", () => assert.fail("分类复查不应触发原件读取"));
   const refresh = t.mock.fn();
-  await act(async () => root.render(<SharedAssetDetailDrawer asset={first} writable
+  await act(async () => root.render(<SharedAssetDetailDrawer onDownload={unexpectedDownload} asset={first} writable
     onUpdated={() => {}} onRefresh={refresh} onClose={() => {}} onDeleted={() => {}} />));
   await click("更正分类");
   assert.ok(!button("采纳源代码建议"));
@@ -174,7 +176,7 @@ test("查看中打开更正，已发出的分类检查要取消，迟到的答�
     return reply;
   }).mock.mockImplementationOnce(async () => first);
   const refreshed = t.mock.fn();
-  await act(async () => root.render(<SharedAssetDetailDrawer asset={first} writable
+  await act(async () => root.render(<SharedAssetDetailDrawer onDownload={unexpectedDownload} asset={first} writable
     onUpdated={() => {}} onRefresh={refreshed} onClose={() => {}} onDeleted={() => {}} />));
   const checking = [...clock.timers.values()][0]!();
   await click("更正分类");
@@ -219,7 +221,7 @@ test("等待识别时收到更新版本，只提示重新核对，不自动切�
   const first = pendingFile();
   const latest = asAsset(preview(2, ["mobile"]));
   t.mock.method(api, "sharedAssetDetails", async () => latest).mock.mockImplementationOnce(async () => first);
-  await act(async () => root.render(<SharedAssetDetailDrawer asset={first} writable={false}
+  await act(async () => root.render(<SharedAssetDetailDrawer onDownload={unexpectedDownload} asset={first} writable={false}
     onUpdated={() => {}} onRefresh={() => {}} onClose={() => {}} onDeleted={() => {}} />));
   await clock.next();
   assert.match(document.body.textContent!, /第 1 版/);
@@ -856,7 +858,7 @@ test("撤回选择后不移除他人的更正，核对新版后仍能按修订�
   });
   function Drawer() {
     const [asset, setAsset] = useState<SharedAsset>(asAsset(initial));
-    return <SharedAssetDetailDrawer asset={asset} writable onUpdated={setAsset}
+    return <SharedAssetDetailDrawer onDownload={unexpectedDownload} asset={asset} writable onUpdated={setAsset}
       onRefresh={() => {}} onClose={() => {}} onDeleted={() => {}} />;
   }
   await act(async () => root.render(<Drawer />));
@@ -887,7 +889,7 @@ test("恢复自动判断只清除当时的人工值，并发更正保留", async
   t.mock.method(api, "sharedAssetDetails", async () => asAsset(preview(1, ["web", "iot"], 3)))
     .mock.mockImplementationOnce(async () => asAsset(initial));
   t.mock.method(api, "correctSharedAsset", async () => { throw new AssetWriteError(409, { error: "asset_classification_conflict" }); });
-  await act(async () => root.render(<SharedAssetDetailDrawer asset={asAsset(initial)} writable
+  await act(async () => root.render(<SharedAssetDetailDrawer onDownload={unexpectedDownload} asset={asAsset(initial)} writable
     onRefresh={() => {}} onClose={() => {}} onDeleted={() => {}} onUpdated={() => {}} />));
   await click("更正分类"); await click("领域恢复自动判断"); await click("保存分类"); await click("查看最新内容");
   assert.equal(button("Web")?.getAttribute("aria-pressed"), "false");
@@ -901,7 +903,7 @@ test("详情区分依据不一致和依据不足，仍展示已有人工更正�
   asset.classification.observations = { ...asset.classification.observations, format: "json", evidence: "conflict" };
   t.mock.method(api, "sharedAssetDetails", async () => asset);
   const previewRead = t.mock.method(api, "previewSharedAsset", async () => assert.fail("无需读取正文"));
-  await act(async () => root.render(<SharedAssetDetailDrawer asset={asset} writable={false}
+  await act(async () => root.render(<SharedAssetDetailDrawer onDownload={unexpectedDownload} asset={asset} writable={false}
     onUpdated={() => {}} onRefresh={() => {}} onClose={() => {}} onDeleted={() => {}} />));
   const reasons = [...document.querySelectorAll("details")].find(d => d.querySelector("summary")?.textContent === "判断依据");
   assert.match(reasons?.textContent ?? "", /JSON · .*依据不一致/);
@@ -937,7 +939,7 @@ test("建议未被自动选中，采纳、恢复和排除分别提交；文件�
     return <section className="asset-directory">
       <div className="asset-search"><input aria-label="搜索文件" /></div>
       {listed && <button onClick={() => setOpen(true)}>查看文件</button>}
-      {open && <SharedAssetDetailDrawer asset={asAsset(initial)} writable onUpdated={() => setListed(false)}
+      {open && <SharedAssetDetailDrawer onDownload={unexpectedDownload} asset={asAsset(initial)} writable onUpdated={() => setListed(false)}
         onRefresh={() => {}} onClose={() => setOpen(false)} onDeleted={() => {}} />}
     </section>;
   }
@@ -965,7 +967,7 @@ test("中文输入法、Esc 和遮罩不清空草稿，明确取消后才能离�
   const file = preview(1);
   t.mock.method(api, "sharedAssetDetails", async () => asAsset(file));
   t.mock.method(api, "previewSharedAsset", async () => file);
-  const view = (writable: boolean) => <SharedAssetDetailDrawer key={String(writable)} asset={asAsset(file)}
+  const view = (writable: boolean) => <SharedAssetDetailDrawer onDownload={unexpectedDownload} key={String(writable)} asset={asAsset(file)}
     writable={writable} onClose={() => {}} onRefresh={() => {}} onUpdated={() => {}} onDeleted={() => {}} />;
   await act(async () => root.render(view(true)));
   await click("编辑");
@@ -1003,7 +1005,7 @@ test("更新响应丢失时原地核对，保留正文，服务端已保存则�
   check.mock.mockImplementationOnce(async () => asAsset(file));
   const write = t.mock.method(api, "updateSharedAsset", async () => { throw new TypeError("连接中断"); });
   const refresh = t.mock.fn();
-  await act(async () => root.render(<SharedAssetDetailDrawer asset={asAsset(file)} writable initialEditing
+  await act(async () => root.render(<SharedAssetDetailDrawer onDownload={unexpectedDownload} asset={asAsset(file)} writable initialEditing
     onRefresh={refresh} onClose={() => {}} onDeleted={() => {}} onUpdated={() => assert.fail("未收到写入回执")} />));
   assert.equal(read.mock.callCount(), 0);
   await click("编辑正文");
@@ -1033,7 +1035,7 @@ test("文件更新遇到网关超时仍可核对同一份已选文件，不自�
   const selected = new dom.window.File(["文件内容"], "指南.bin");
   t.mock.method(api, "sharedAssetDetails", async () => asAsset(file));
   const write = t.mock.method(api, "uploadSharedAssetVersion", async () => { throw new AssetWriteError(504, null); });
-  await act(async () => root.render(<SharedAssetDetailDrawer asset={asAsset(file)} writable
+  await act(async () => root.render(<SharedAssetDetailDrawer onDownload={unexpectedDownload} asset={asAsset(file)} writable
     onRefresh={() => {}} onClose={() => {}} onDeleted={() => {}} onUpdated={() => assert.fail("写入结果未知")} />));
   await click("上传新版本");
   const picker = document.querySelector<HTMLInputElement>("input[type=file]")!;
@@ -1069,7 +1071,7 @@ test("预览直接读正文，点文件名先查分类。加载详情时操作�
     await new Promise<void>(resolve => { complete = resolve; });
     return preview(1);
   });
-  const render = (direct: boolean) => <SharedAssetDetailDrawer key={String(direct)} asset={file} writable initialPreview={direct}
+  const render = (direct: boolean) => <SharedAssetDetailDrawer onDownload={unexpectedDownload} key={String(direct)} asset={file} writable initialPreview={direct}
     onRefresh={() => {}} onClose={() => {}} onDeleted={() => {}} onUpdated={() => {}} />;
   await act(async () => root.render(render(true)));
   const download = button("下载");
@@ -1103,7 +1105,7 @@ test("文件详情不取原件，预览繁忙时仍能编辑摘要、更正分�
   const read = t.mock.method(api, "previewSharedAsset", async () => {
     throw new AssetReadError("文件读取繁忙", "retry");
   });
-  await act(async () => root.render(<SharedAssetDetailDrawer asset={asset} writable
+  await act(async () => root.render(<SharedAssetDetailDrawer onDownload={unexpectedDownload} asset={asset} writable
     onRefresh={() => {}} onClose={() => {}} onDeleted={() => {}} onUpdated={() => {}} />));
   assert.equal(read.mock.callCount(), 0);
   assert.match(document.body.textContent!, /成员上传/);
@@ -1130,7 +1132,7 @@ test("预览发现说明已更新时，重查当前版并保留正在编辑的�
   const details = t.mock.method(api, "sharedAssetDetails", async () => asAsset(latest));
   details.mock.mockImplementationOnce(async () => asAsset(first));
   const read = t.mock.method(globalThis, "fetch", async () => Response.json(latest));
-  await act(async () => root.render(<SharedAssetDetailDrawer asset={asAsset(first)} writable initialEditing
+  await act(async () => root.render(<SharedAssetDetailDrawer onDownload={unexpectedDownload} asset={asAsset(first)} writable initialEditing
     onRefresh={() => {}} onClose={() => {}} onDeleted={() => {}} onUpdated={() => assert.fail("不应自动写入")} />));
   const field = document.querySelector<HTMLInputElement>('input[placeholder^="简述文件"]')!;
   await act(async () => {

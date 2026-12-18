@@ -17,6 +17,7 @@ function AssetRows({
   pendingDeleteId,
   busy,
   onInspect,
+  onDownload,
   rowError,
   onRefresh,
   onEdit,
@@ -30,6 +31,7 @@ function AssetRows({
   pendingDeleteId: string | null;
   busy: boolean;
   onInspect: (asset: SharedAsset, preview?: boolean) => void;
+  onDownload: (asset: SharedAsset) => Promise<void>;
   onRefresh: (unavailable?: AssetUnavailableError, assetId?: string) => void;
   onEdit?: (asset: SharedAsset) => void;
   onRequestDelete?: (asset: SharedAsset) => void;
@@ -43,7 +45,7 @@ function AssetRows({
     setDownloading(asset.id);
     setDownloadError(null);
     try {
-      await api.downloadSharedAsset(asset);
+      await onDownload(asset);
     } catch (err) {
       if (err instanceof AssetUnavailableError) onRefresh(err, asset.id);
       else setDownloadError({ versionId: asset.version_id, error: AssetReadError.from(err) });
@@ -187,6 +189,28 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
   const directoryError = useRef<HTMLDivElement>(null);
   const previousFilter = useRef(filter);
   const request = useRef(0);
+  // 关闭抽屉不取消已发起的下载。离开目录、失权或文件下架时，由目录按范围中止。
+  const downloads = useRef(new Map<AbortController, string>());
+
+  function cancelDownloads(assetId?: string) {
+    for (const [controller, id] of downloads.current) {
+      if (assetId === undefined || assetId === id) controller.abort();
+    }
+  }
+
+  useLayoutEffect(() => () => cancelDownloads(), []);
+
+  async function downloadFile(asset: SharedAsset) {
+    const controller = new AbortController();
+    downloads.current.set(controller, asset.id);
+    try {
+      await api.downloadSharedAsset(asset, controller.signal);
+    } catch (err) {
+      if (!controller.signal.aborted) throw err;
+    } finally {
+      downloads.current.delete(controller);
+    }
+  }
 
   useEffect(() => {
     if (!projectId) return;
@@ -253,6 +277,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
       const losingPager = active instanceof HTMLElement && active.dataset.assetPage && active.dataset.assetPage !== retry && section.current?.contains(active);
       const losingRow = !failure.action && active?.closest("[data-asset-row]") && section.current?.contains(active);
       if (active && (losingPager || losingRow)) focusNext.current = { from: active };
+      if (failure instanceof AssetUnavailableError) cancelDownloads();
       if (!failure.action) clearDirectory();
     } finally { if (request.current === id) setLoading(false); }
   }
@@ -294,6 +319,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
     const denied = unavailable instanceof AssetUnavailableError && unavailable.scope === "directory";
     const active = document.activeElement;
     if (active) focusNext.current = { from: active };
+    if (unavailable instanceof AssetUnavailableError) cancelDownloads(denied ? undefined : assetId);
     clearDirectory(denied ? undefined : assetId);
     setRetryPage(null);
     if (denied) {
@@ -311,6 +337,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
     refresh();
   }
   function deleted(asset: SharedAsset, res: SharedAssetDeleteResult) {
+    cancelDownloads(asset.id);
     setSelected(null);
     saved(res.mode === "archived" ? "已移出目录，原引用仍可复查。" : `已删除 ${asset.logical_key}。`);
   }
@@ -320,8 +347,8 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
     try { deleted(asset, await api.deleteSharedAsset(asset.id)); }
     catch (err) {
       setPendingDeleteId(null);
-      if (err instanceof AssetReadError) refresh();
-      setError(err instanceof AssetReadError ? err.message : "删除结果尚未确认，请刷新目录。");
+      if (err instanceof AssetUnavailableError) return refreshFile(err, asset.id);
+      setError("删除结果尚未确认，请刷新目录。");
     } finally { setBusy(false); }
   }
 
@@ -408,7 +435,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
         </p>}
         <AssetRows assets={assets} writable={writable} pendingDeleteId={pendingDeleteId} busy={busy}
           rowError={retryAt ? { id: retryAt, content: failure } : undefined}
-          onRefresh={refreshFile} onInspect={(asset, preview) => setSelected({ asset, editing: false, preview })}
+          onRefresh={refreshFile} onDownload={downloadFile} onInspect={(asset, preview) => setSelected({ asset, editing: false, preview })}
           onEdit={(asset) => setSelected({ asset, editing: true })}
           onRequestDelete={(asset) => setPendingDeleteId((cur) => cur === asset.id ? null : asset.id)}
           onConfirmDelete={(asset) => void remove(asset)} onCancelDelete={() => setPendingDeleteId(null)} />
@@ -425,7 +452,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
       </div>
       {selected && <SharedAssetDetailDrawer
         asset={selected.asset} writable={writable} initialEditing={selected.editing} initialPreview={selected.preview}
-        onRefresh={failure => refreshFile(failure, selected.asset.id)}
+        onDownload={downloadFile} onRefresh={failure => refreshFile(failure, selected.asset.id)}
         onClose={() => setSelected(null)}
         onUpdated={(updated) => { setSelected({ asset: updated, editing: false }); setReload({ assetId: updated.id }); }}
         onDeleted={(res) => deleted(selected.asset, res)} />}

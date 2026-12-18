@@ -289,6 +289,19 @@ export class AssetUnavailableError extends AssetReadError {
   constructor(message: string, readonly scope: "directory" | "file") { super(message); }
 }
 
+// 写入被拒不能单独证明读取资格消失。只采信明确的失权或文件下架结果。
+function checkAssetVisibility(operation: "read" | "write", status: number, code?: string | null) {
+  if (status === 401) throw new AssetUnavailableError("登录已失效，请重新登录。", "directory");
+  if (status === 403 && (operation === "read" || code === "ASSETS_READ_REQUIRED")) {
+    throw new AssetUnavailableError("当前账号无权查看此文件。", "directory");
+  }
+  if ((status === 404 || status === 410) && (operation === "read" || code === "asset_not_found")) {
+    throw new AssetUnavailableError("找不到对应的文件记录。", "file");
+  }
+  if (status === 409 && code === "asset_quarantined") throw new AssetUnavailableError("文件已隔离，暂时无法查看或下载。", "file");
+  if (status === 409 && code === "asset_archived") throw new AssetUnavailableError("文件已归档。可从原消息或报告的引用查看。", "file");
+}
+
 async function readReportPart(reportId: string, part: "citations" | "markdown", signal: AbortSignal) {
   const res = await fetch(`/api/reports/${encodeURIComponent(reportId)}/${part}`, { headers: authHeaders(), cache: "no-store", signal });
   if (res.ok) return res;
@@ -301,16 +314,12 @@ async function readReportPart(reportId: string, part: "citations" | "markdown", 
 async function readAsset(path: string, signal?: AbortSignal): Promise<Response> {
   const res = await fetch(`/api${path}`, { headers: authHeaders(), cache: "no-store", signal });
   if (res.ok) return res;
-  if (res.status === 401) throw new AssetUnavailableError("登录已失效，请重新登录。", "directory");
-  if (res.status === 403) throw new AssetUnavailableError("当前账号无权查看此文件。", "directory");
-  if (res.status === 404 || res.status === 410) throw new AssetUnavailableError("找不到对应的文件记录。", "file");
-  const body = await res.json().catch(() => null);
+  const body = [401, 403, 404, 410].includes(res.status) ? null : await res.json().catch(() => null);
+  checkAssetVisibility("read", res.status, body?.error);
   switch (body?.error) {
     case "asset_read_busy": throw new AssetReadError("文件读取繁忙，请稍后重试。", "retry");
     case "asset_version_conflict": throw new AssetReadError("文件已更新，请刷新目录后重新选择。", "refresh");
     case "asset_integrity_mismatch": throw new AssetReadError("内容校验不一致，已停止读取。请联系项目管理员。");
-    case "asset_quarantined": throw new AssetUnavailableError("文件已隔离，暂时无法查看或下载。", "file");
-    case "asset_archived": throw new AssetUnavailableError("文件已归档。可从原消息或报告的引用查看。", "file");
     default: throw new AssetReadError("暂时无法复查，请稍后重试。", "retry");
   }
 }
@@ -2229,7 +2238,11 @@ function directoryQuery(page: SharedAssetQuery) {
 
 async function writeAsset(path: string, method: "POST" | "PATCH", headers: Record<string, string>, body: File | string) {
   const res = await fetch(`/api${path}`, { method, headers: { ...authHeaders(), ...headers }, body });
-  if (!res.ok) throw new AssetWriteError(res.status, await res.json().catch(() => null));
+  if (!res.ok) {
+    const problem = await res.json().catch(() => null);
+    checkAssetVisibility("write", res.status, problem?.error);
+    throw new AssetWriteError(res.status, problem);
+  }
   return res.json() as Promise<SavedAsset>;
 }
 
@@ -2304,9 +2317,12 @@ export async function downloadAuthenticatedFile(path: string, fallbackFilename: 
   return saveFileResponse(res, fallbackFilename);
 }
 
-async function saveFileResponse(res: Response, fallbackFilename: string): Promise<void> {
+async function saveFileResponse(res: Response, fallbackFilename: string, signal?: AbortSignal): Promise<void> {
   const safeFallback = safeDownloadFilename(fallbackFilename, "download");
+  signal?.throwIfAborted();
   const blob = await res.blob();
+  // 响应头到达后可能失权。直到交给浏览器前，取消都必须生效。
+  signal?.throwIfAborted();
   const filename = parseContentDispositionFilename(res.headers.get("content-disposition") ?? "", safeFallback);
   const objectUrl = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
@@ -2756,7 +2772,7 @@ export const api = {
   },
   downloadAttachment: async (path: string, signal: AbortSignal) => {
     const res = await readAsset(`${path}/content`, signal);
-    return saveFileResponse(res, "attachment");
+    return saveFileResponse(res, "attachment", signal);
   },
   createCanvasMessage: async (canvasId: string, message: CreateCanvasHumanMessage) => {
     const created = await send<CanvasHumanMessageWire>("POST", `/canvases/${canvasId}/messages`, message);
@@ -2964,19 +2980,17 @@ export const api = {
     try {
       return await send<SharedAssetDeleteResult>("DELETE", `/shared-assets/${id}`);
     } catch (err) {
-      if (err instanceof ApiRequestError && err.serverMessage === "asset_quarantined") {
-        throw new AssetReadError("文件已隔离，无法删除。", "refresh");
-      }
+      if (err instanceof ApiRequestError) checkAssetVisibility("write", err.status, err.serverMessage);
       throw err;
     }
   },
   archiveSharedAsset: (id: string) => send<SharedAsset>("POST", `/shared-assets/${id}/archive`),
-  downloadSharedAsset: async (asset: SharedAsset) => {
-    const res = await readAsset(`/shared-assets/${asset.id}/content`);
+  downloadSharedAsset: async (asset: SharedAsset, signal: AbortSignal) => {
+    const res = await readAsset(`/shared-assets/${asset.id}/content`, signal);
     if (res.headers.get("x-shared-asset-version-id") !== asset.version_id) {
       throw new AssetReadError("文件已更新，请刷新目录后重新选择。", "refresh");
     }
-    await saveFileResponse(res, safeDownloadFilename(asset.logical_key.split("/").at(-1), "asset"));
+    await saveFileResponse(res, safeDownloadFilename(asset.logical_key.split("/").at(-1), "asset"), signal);
   },
   findingReports: (id: string) =>
     get<Pick<FindingReport, "id" | "version" | "status" | "summary_json" | "created_at" | "error">[]>(`/findings/${encodeURIComponent(id)}/reports`),

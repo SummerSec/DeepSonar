@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { JSDOM } from "jsdom";
 import { act, createElement } from "react";
-import { api, AssetReadError, type CanvasHumanMessage, type SharedAsset } from "./api.js";
+import { api, AssetReadError, type CanvasHumanMessage, type SavedAsset, type SharedAsset } from "./api.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -13,7 +13,8 @@ function deferred<T>() {
 
 async function renderRoot(t: TestContext) {
   const dom = new JSDOM("<div id='root'></div>", { url: "http://127.0.0.1" });
-  const globals = { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true };
+  const globals = { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement,
+    Node: dom.window.Node, IS_REACT_ACT_ENVIRONMENT: true };
   const previous = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { value, configurable: true });
   const { createRoot } = await import("react-dom/client");
@@ -218,10 +219,157 @@ test("目录更新后不混合旧标题和新内容，也不保存意外版本",
   fetch.mock.mockImplementation(async () => Response.json({ ...file, version: 2 }));
   await assert.rejects(api.previewSharedAsset(file), changed);
   fetch.mock.mockImplementation(async () => new Response("第二版", { headers: { "x-shared-asset-version-id": "second" } }));
-  await assert.rejects(api.downloadSharedAsset(file), changed);
+  await assert.rejects(api.downloadSharedAsset(file, new AbortController().signal), changed);
   fetch.mock.mockImplementation(async () => Response.json({ error: "asset_version_conflict" }, { status: 409 }));
-  await assert.rejects(api.downloadSharedAsset(file), changed);
+  await assert.rejects(api.downloadSharedAsset(file, new AbortController().signal), changed);
   fetch.mock.mockImplementation(async () => Response.json({ error: "asset_read_busy" }, { status: 503 }));
   await assert.rejects(api.previewSharedAsset(file),
     (error: unknown) => error instanceof AssetReadError && error.action === "retry" && error.message.includes("繁忙"));
 });
+
+function catalogFile(index: number): SavedAsset {
+  const empty = { domains: [], kinds: [], platforms: [] };
+  return {
+    id: String(index), version_id: `v${index}`, version: 1, current_version: 1, metadata_etag: "m",
+    logical_key: `展册/${index}.txt`, content_type: "text/plain", content_sha256: "a".repeat(64), bytes: 6,
+    scope_type: "finding", project_id: "project", finding_id: "catalog", labels_json: {}, immutable: true,
+    origin: "human", version_origin: "human", created_by_job_id: null, created_at: "", status: "active",
+    classification: { ...empty, revision: 1, rule_revision: 1, suggestions: empty, pending: false, corrected: false,
+      observations: { ...empty, format: "text", evidence: "unknown" }, corrections: {} },
+  };
+}
+
+for (const [result, saved] of [
+  ["翻页失权", []], ["登录失效", []], ["切换目录", []],
+  ["归档", ["1.txt"]], ["隔离", ["1.txt"]], ["移除", ["1.txt"]], ["读取繁忙", ["0.txt", "1.txt"]],
+] as const) {
+  test(`下载已收到响应头，${result}时按实际失效范围阻止迟到的正文保存`, async t => {
+    const { root } = await renderRoot(t);
+    const { FindingSharedAssets } = await import("./SharedAssetsPanel.js");
+    const click = async (selector: string) => {
+      const control = document.querySelector<HTMLButtonElement>(selector);
+      assert.ok(control && !control.disabled, selector);
+      await act(async () => { control.focus(); control.click(); });
+    };
+    const clicked: string[] = [];
+    const urls = t.mock.method(URL, "createObjectURL");
+    t.mock.method(window.HTMLAnchorElement.prototype, "click", function(this: HTMLAnchorElement) { clicked.push(this.download); });
+    const signals: (AbortSignal | null | undefined)[] = [];
+    const bodies = [deferred<Blob>(), deferred<Blob>()];
+    const started: number[] = [];
+    let removed = false;
+    t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+      if (path.startsWith("/api/findings/")) {
+        if (path.includes("offset=50")) return new Response(null, { status: 403 });
+        const total = result === "翻页失权" ? 51 : removed ? 1 : 2;
+        return Response.json({ offset: 0, limit: 50, result_revision: (removed ? "b" : "a").repeat(64),
+          items: Array.from({ length: Math.min(total, 50) }, (_, i) => catalogFile(i + Number(removed))),
+          counts: { exact: total, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} } });
+      }
+      if (path.endsWith("/content")) {
+        const i = Number(path.split("/").at(-2));
+        signals[i] = init.signal;
+        const res = new Response(null, { headers: { "x-shared-asset-version-id": `v${i}` } });
+        // 即使底层读取忽略了取消信号，浏览器保存前也必须再次检查。
+        res.blob = () => { started.push(i); return bodies[i].promise; };
+        return res;
+      }
+      if (path.endsWith("/1")) return Response.json(catalogFile(1));
+      if (result === "登录失效") return new Response(null, { status: 401 });
+      if (result === "读取繁忙") return Response.json({ error: "asset_read_busy" }, { status: 503 });
+      removed = true;
+      if (result === "移除") return new Response(null, { status: 404 });
+      return Response.json({ error: result === "归档" ? "asset_archived" : "asset_quarantined" }, { status: 409 });
+    });
+    const open = (findingId: string) => act(async () => root.render(createElement(FindingSharedAssets, { findingId })));
+    await open("catalog");
+    await click('[aria-label="下载 展册/0.txt"]');
+    await click('[data-asset-id="1"]');
+    await click('[role="dialog"] button.ds-chip-btn');
+    await click('[aria-label="关闭抽屉"]');
+    assert.deepEqual(started, [0, 1]);
+    if (result === "切换目录") await open("other");
+    else if (result === "翻页失权") await click('[data-asset-page="next"]');
+    else await click('[data-asset-id="0"]');
+    await act(async () => { for (const body of bodies) body.resolve(new Blob(["说明"])); });
+    assert.deepEqual(clicked, saved);
+    assert.equal(urls.mock.callCount(), saved.length);
+    assert.deepEqual(signals.map(signal => signal?.aborted), [saved.length < 2, saved.length === 0]);
+    assert.doesNotMatch(document.body.textContent!, /暂时无法复查/);
+  });
+}
+
+test("历史附件在正文返回前关闭，迟到响应不能再触发浏览器保存", async t => {
+  await renderRoot(t);
+  const controller = new AbortController();
+  const pending = deferred<Blob>();
+  const reading = deferred<void>();
+  const response = new Response(null);
+  response.blob = () => { reading.resolve(); return pending.promise; };
+  const urls = t.mock.method(URL, "createObjectURL");
+  t.mock.method(window.HTMLAnchorElement.prototype, "click", () => {});
+  t.mock.method(globalThis, "fetch", async () => response);
+  const download = api.downloadAttachment("/files/example", controller.signal);
+  await reading.promise;
+  controller.abort();
+  pending.resolve(new Blob(["说明"]));
+  await assert.rejects(download, { name: "AbortError" });
+  assert.equal(urls.mock.callCount(), 0);
+});
+
+for (const [method, status, error, allowed] of [
+  ["DELETE", 200, "", false], ["DELETE", 409, "asset_quarantined", false], ["DELETE", 404, "asset_not_found", false],
+  ["PATCH", 401, "", false], ["PATCH", 403, "ASSETS_READ_REQUIRED", false], ["PATCH", 403, "asset_write_forbidden", true],
+  ["PATCH", 404, "asset_not_found", false],
+] as const) {
+  test(`下载等候正文期间收到 ${method} ${status} ${error}，${allowed ? "仅写入被拒仍能保存" : "停止保存"}`, async t => {
+    const { root } = await renderRoot(t);
+    const { AuthProvider } = await import("./auth.js");
+    const { SharedAssetsPanel } = await import("./SharedAssetsPanel.js");
+    const file = catalogFile(0);
+    const pending = deferred<Blob>();
+    const started = deferred<void>();
+    const saved = t.mock.method(window.HTMLAnchorElement.prototype, "click", () => {});
+    t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
+    let writes = 0;
+    t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+      if (init.method === method) {
+        writes++;
+        return Response.json(status === 200 ? { mode: "archived" } : { error }, { status });
+      }
+      if (path.endsWith("/content")) {
+        const response = new Response(null, { headers: { "x-shared-asset-version-id": file.version_id } });
+        response.blob = () => { started.resolve(); return pending.promise; };
+        return response;
+      }
+      if (path.endsWith("/0")) return Response.json(file);
+      const items = writes && !allowed ? [] : [file];
+      return Response.json({ items, offset: 0, limit: 50, result_revision: "a".repeat(64),
+        counts: { exact: items.length, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} } });
+    });
+    const click = async (name: string) => {
+      const button = [...document.querySelectorAll("button")].find(b => (b.getAttribute("aria-label") ?? b.textContent?.trim()) === name);
+      assert.ok(button && !button.disabled, name);
+      await act(async () => button.click());
+    };
+    await act(async () => root.render(createElement(AuthProvider, { children: createElement(SharedAssetsPanel, { projectId: null }) })));
+    await click("下载 展册/0.txt");
+    await started.promise;
+    if (method === "DELETE") {
+      await click("删除 展册/0.txt");
+      await click("确认删除");
+    } else {
+      await click("编辑 展册/0.txt");
+      const field = document.querySelector<HTMLInputElement>('input[placeholder^="简述文件"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(field, "草稿");
+        field.dispatchEvent(new window.Event("input", { bubbles: true }));
+      });
+      await click("保存修改");
+    }
+    await act(async () => pending.resolve(new Blob(["说明"])));
+    assert.equal(writes, 1);
+    assert.equal(saved.mock.callCount(), Number(allowed));
+    assert.equal(!!document.querySelector("[data-asset-row]"), allowed);
+  });
+}

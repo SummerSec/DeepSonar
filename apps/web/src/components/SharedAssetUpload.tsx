@@ -70,6 +70,10 @@ export function SharedAssetUpload({ projectId, busy, setBusy, onStart, onSaved, 
       choose(null);
       onSaved(`${saved.logical_key} · ${target ? versionResult(target.version, saved.version) : "已上传"}`);
     } catch (err) {
+      if (err instanceof AssetUnavailableError) {
+        resetTarget();
+        return onReviewed(err, target?.id);
+      }
       if (err instanceof AssetWriteError && err.existing) setExisting(err.existing);
       else {
         if (needsAssetReview(err)) {
