@@ -7,6 +7,7 @@ import { api, AssetReadError, type SharedAsset, type SharedAssetDeleteResult, ty
 import { facetText, formatBytes } from "./shared-asset-display";
 import { useAuth } from "./auth";
 import { SharedAssetDetailDrawer } from "./components/SharedAssetDetailDrawer";
+import { usePendingClassification } from "./usePendingClassification";
 import { canAccessAnyScope } from "./permissions";
 
 const PAGE_SIZE = 50;
@@ -56,7 +57,10 @@ function AssetRows({
       {assets.map((asset) => {
         const summary = asset.labels_json?.summary;
         const c = asset.classification;
-        const suggestions = [...c.suggestions.domains, ...c.suggestions.kinds, ...c.suggestions.platforms];
+        const confirmed = assetFacets.map(key => facetText(c[key], c[key].length > 2)).filter(Boolean);
+        const suggestions = assetFacets.map(key => facetText(c.suggestions[key], c.suggestions[key].length > 2)).filter(Boolean);
+        const status = c.pending ? "待识别" : !c.domains.length && !c.suggestions.domains.length ? "领域未确定" : "";
+        const labels = [...confirmed, ...(suggestions.length ? ["建议", ...suggestions] : []), status].filter(Boolean).join(" · ");
         const confirming = pendingDeleteId === asset.id;
         return (
           <div key={asset.id} data-asset-row={asset.id} className="py-3 space-y-2">
@@ -79,12 +83,10 @@ function AssetRows({
                     {summary}
                   </p>
                 )}
-                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-[var(--muted)]">
-                  {c.kinds.length > 0 && <span title={facetText(c.kinds)}>{facetText(c.kinds, true)}</span>}
-                  <span title={facetText(c.domains)}>{facetText(c.domains, c.domains.length > 2) || (c.pending ? "待识别" : "领域未确定")}</span>
-                  {c.platforms.length > 0 && <span title={facetText(c.platforms)}>{facetText(c.platforms, true)}</span>}
-                  {suggestions.length > 0 && <span title={facetText(suggestions)}>建议 · {facetText(suggestions, suggestions.length > 3)}</span>}
-                  <span>{formatBytes(Number(asset.bytes))}</span>
+                {/* 补算完成时只换同一行的分类，避免把下方操作按钮推走。 */}
+                <div className="mt-1 flex min-w-0 items-center gap-3 text-[12px] text-[var(--muted)]">
+                  <span className="shrink-0">{formatBytes(Number(asset.bytes))}</span>
+                  <span className="truncate" title={labels}>{labels}</span>
                 </div>
               </button>
               <div className="flex flex-wrap items-center gap-1">
@@ -197,7 +199,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
     return () => { active = false; };
   }, [projectId, reload]);
 
-  const loadPage = useCallback(async (more: boolean) => {
+  const loadPage = useCallback(async (more: boolean, signal?: AbortSignal) => {
     const id = ++request.current;
     const changed = previousFilter.current !== filter;
     previousFilter.current = filter;
@@ -207,8 +209,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
       setCounts(null);
       setPendingDeleteId(null);
     }
-    setLoadError(null);
-    setLoading(true);
+    if (!signal) { setLoadError(null); setLoading(true); }
     try {
       // 更正或更新后重查已加载的范围，保持当前条件和滚动位置。
       const offset = more ? loaded.current : 0;
@@ -217,9 +218,9 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
       let nextCounts: SharedAssetCounts | null = null;
       while (items.length < count) {
         const params = { ...filter, limit: PAGE_SIZE, offset: offset + items.length };
-        const page = findingId ? await api.findingSharedAssets(findingId, params)
-          : projectId ? await api.projectSharedAssets(projectId, params) : await api.platformSharedAssets(params);
-        if (request.current !== id) return;
+        const page = findingId ? await api.findingSharedAssets(findingId, params, signal)
+          : projectId ? await api.projectSharedAssets(projectId, params, signal) : await api.platformSharedAssets(params, signal);
+        if (request.current !== id || signal?.aborted) return;
         items.push(...page.items);
         nextCounts = page.counts;
         if (!page.items.length || offset + items.length >= nextCounts[filter.match ?? "exact"]) break;
@@ -237,7 +238,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
       setAssets((previous) => [...new Map([...(more ? previous : []), ...items].map((file) => [file.id, file])).values()]);
       setCounts(nextCounts);
     } catch (err) {
-      if (request.current !== id) return;
+      if (request.current !== id || signal?.aborted) return;
       const failure = err instanceof AssetReadError ? err : new AssetReadError("目录暂时无法加载。", "retry");
       setLoadError(failure);
       setRetryMore(more && !!failure.action);
@@ -291,6 +292,11 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
 
   const filtered = !!(filter.query || filter.unclassified || assetFacets.some((key) => filter[key]?.length));
   const hasFacet = assetFacets.some((key) => filter[key]?.length);
+  // 有筛选时，待识别文件尚未进入建议结果，即使空页也要检查。长列表不在后台反复重读多页。
+  const pending = !!counts?.pending && (hasFacet || assets.some(item => item.classification.pending));
+  const canCheck = pending && !selected && !loading && !loadError && !busy && !pendingDeleteId;
+  const longList = assets.length > 2 * PAGE_SIZE;
+  const paused = usePendingClassification(canCheck && !longList, signal => loadPage(false, signal));
   const retryAt = loadError?.action && !retryMore && assets.some(asset => asset.id === reload.assetId) ? reload.assetId : undefined;
   const failure = loadError && !retryMore && (
     <div ref={directoryError} role="alert" tabIndex={-1}
@@ -338,7 +344,8 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
         <AssetDirectoryFilters value={filter} onChange={setFilter} counts={counts} result={result} />
         {!retryAt && failure}
         {!loading && !loadError && !assets.length && <p className="py-6 text-center text-[13px] text-[var(--muted)]">
-          {filter.match ? "没有其他建议匹配。" : hasFacet && counts?.suggested ? `没有精确匹配，可查看 ${counts.suggested} 个建议匹配的文件。`
+          {pending && hasFacet && (filter.match || !counts?.suggested) ? "有文件待识别，建议匹配可能更新。"
+            : filter.match ? "没有其他建议匹配。" : hasFacet && counts?.suggested ? `没有精确匹配，可查看 ${counts.suggested} 个建议匹配的文件。`
             : filtered ? "没有符合条件的文件，请调整或清空筛选。" : "暂时没有共享文件。"}
         </p>}
         <AssetRows assets={assets} writable={writable} pendingDeleteId={pendingDeleteId} busy={busy}
@@ -354,10 +361,14 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
           </button>
           {loadError && <span role="alert" className="ds-inline-alert flex-1">{loadError.message} 仍显示上次加载的结果。</span>}
         </div>}
+        {canCheck && (paused || longList) && <button type="button" className="ds-chip-btn min-h-11" onClick={refresh}>刷新分类</button>}
       </div>
       {selected && <SharedAssetDetailDrawer
         asset={selected.asset} writable={writable} initialEditing={selected.editing} initialPreview={selected.preview}
-        onRefresh={refresh}
+        onRefresh={(clear) => {
+          if (clear) { setAssets([]); setCounts(null); loaded.current = 0; setPendingDeleteId(null); setNotice(null); }
+          refresh();
+        }}
         onClose={() => setSelected(null)}
         onUpdated={(updated) => { setSelected({ asset: updated, editing: false }); setReload({ assetId: updated.id }); }}
         onDeleted={(res) => deleted(selected.asset, res)} />}

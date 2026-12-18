@@ -352,7 +352,7 @@ export interface SharedAssetPolicy {
   updated_at?: string;
 }
 
-export type SharedAssetCounts = Record<AssetFacet, Record<string, number>> & { exact: number; suggested: number };
+export type SharedAssetCounts = Record<AssetFacet, Record<string, number>> & { exact: number; suggested: number; pending: number };
 export interface SharedAssetPage { items: SharedAsset[]; limit: number; offset: number; counts: SharedAssetCounts }
 
 export interface CanvasNode {
@@ -2197,8 +2197,8 @@ async function getTaskReport(path: string): Promise<TaskReport> {
   return res.json() as Promise<TaskReport>;
 }
 
-async function readDirectory(path: string) {
-  const res = await fetch(`/api${path}`, { headers: authHeaders(), cache: "no-store" });
+async function readDirectory(path: string, signal?: AbortSignal) {
+  const res = await fetch(`/api${path}`, { headers: authHeaders(), cache: "no-store", signal });
   if (res.status === 401 || res.status === 403) throw new AssetReadError("当前账号无权查看这个文件目录。");
   if (res.status === 404 || res.status === 410) throw new AssetReadError("该文件目录已不可用。");
   if (!res.ok) {
@@ -2914,12 +2914,12 @@ export const api = {
     if (!response.ok) throw Object.assign(new Error("词法检索读取失败"), { status: response.status });
     return response.json() as Promise<FindingLexicalSearchResult>;
   },
-  projectSharedAssets: (projectId: string, page: SharedAssetQuery = {}) =>
-    readDirectory(`/projects/${projectId}/shared-assets${directoryQuery(page)}`),
-  findingSharedAssets: (findingId: string, page: SharedAssetQuery = {}) =>
-    readDirectory(`/findings/${findingId}/shared-assets${directoryQuery(page)}`),
-  platformSharedAssets: (page: SharedAssetQuery = {}) =>
-    readDirectory(`/platform/shared-assets${directoryQuery(page)}`),
+  projectSharedAssets: (projectId: string, page: SharedAssetQuery = {}, signal?: AbortSignal) =>
+    readDirectory(`/projects/${projectId}/shared-assets${directoryQuery(page)}`, signal),
+  findingSharedAssets: (findingId: string, page: SharedAssetQuery = {}, signal?: AbortSignal) =>
+    readDirectory(`/findings/${findingId}/shared-assets${directoryQuery(page)}`, signal),
+  platformSharedAssets: (page: SharedAssetQuery = {}, signal?: AbortSignal) =>
+    readDirectory(`/platform/shared-assets${directoryQuery(page)}`, signal),
   sharedAssetPolicy: (projectId: string) => get<SharedAssetPolicy>(`/projects/${projectId}/shared-assets/policy`),
   updateSharedAssetPolicy: (projectId: string, platform_enabled: boolean) =>
     send<SharedAssetPolicy>("PATCH", `/projects/${projectId}/shared-assets/policy`, { platform_enabled }),

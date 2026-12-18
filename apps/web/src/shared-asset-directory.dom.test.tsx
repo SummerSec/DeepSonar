@@ -52,11 +52,187 @@ function asAsset(data: Sample): SavedAsset {
     status: "active", current_version: data.version, bytes: data.total_bytes, created_by_job_id: null, created_at: "" };
 }
 
+function pendingClock(t: TestContext, dom: JSDOM) {
+  const timers = new Map<number, () => Promise<void>>();
+  let id = 0;
+  t.mock.method(dom.window, "setTimeout", (fn: () => Promise<void>) => { timers.set(++id, fn); return id; });
+  t.mock.method(dom.window, "clearTimeout", (key: number) => { timers.delete(key); });
+  const hide = (hidden: boolean) => act(() => {
+    Object.defineProperty(dom.window.document, "hidden", { value: hidden, configurable: true });
+    dom.window.document.dispatchEvent(new dom.window.Event("visibilitychange"));
+  });
+  return { timers, hide, next: async () => {
+    assert.equal(timers.size, 1);
+    const [key, run] = [...timers][0]!;
+    timers.delete(key);
+    await act(async () => { await run(); });
+  } };
+}
+
+function pendingFile() {
+  const file = asAsset(preview(1));
+  file.classification.pending = true;
+  file.classification.observations = { ...file.classification.observations, kinds: ["source"], evidence: "source" };
+  return file;
+}
+
+test("目录只在可见时检查待识别结果，更新后停止，保留所在行焦点", async t => {
+  const { root, dom, document } = await setup(t);
+  const { FindingSharedAssets } = await import("./SharedAssetsPanel");
+  const clock = pendingClock(t, dom);
+  const ready = asAsset(preview(1, [], 2));
+  ready.classification.suggestions = { domains: ["web", "mobile"], kinds: ["config"], platforms: ["android", "ios"] };
+  let pending = true;
+  const list = t.mock.method(api, "findingSharedAssets", async () => ({
+    offset: 0, limit: 50, items: [pending ? pendingFile() : ready],
+    counts: { exact: 1, suggested: 0, pending: Number(pending), domains: {}, kinds: {}, platforms: {} },
+  }));
+  await clock.hide(true);
+  await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
+  assert.match(document.body.textContent!, /待识别/);
+  assert.equal(clock.timers.size, 0);
+  const row = document.querySelector<HTMLButtonElement>("[data-asset-id]")!;
+  row.focus();
+  await clock.hide(false);
+  assert.equal(clock.timers.size, 1);
+  await clock.hide(true);
+  assert.equal(clock.timers.size, 0);
+  pending = false;
+  await clock.hide(false);
+  await clock.next();
+  assert.match(document.body.textContent!, /建议 · Web、移动端 · 配置 · Android、iOS/);
+  assert.equal(clock.timers.size, 0);
+  assert.equal(list.mock.callCount(), 2);
+  assert.ok(document.activeElement === row);
+});
+
+test("后台补算迟迟未完成时停止自动读取，可手动刷新，撤权清空旧目录", async t => {
+  const { root, dom, document, click } = await setup(t);
+  const { FindingSharedAssets } = await import("./SharedAssetsPanel");
+  const clock = pendingClock(t, dom);
+  await clock.hide(false);
+  let denied = false;
+  const list = t.mock.method(api, "findingSharedAssets", async () => {
+    if (denied) throw new AssetReadError("无法继续查看。");
+    return { offset: 0, limit: 50, items: [pendingFile()],
+      counts: { exact: 1, suggested: 0, pending: 1, domains: {}, kinds: {}, platforms: {} } };
+  });
+  await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
+  for (let i = 0; i < 3; i++) await clock.next();
+  assert.equal(clock.timers.size, 0);
+  assert.equal(list.mock.callCount(), 4);
+  denied = true;
+  await click("刷新分类");
+  assert.match(document.body.textContent!, /无法继续查看/);
+  assert.doesNotMatch(document.body.textContent!, /订单.txt|待识别|个文件/);
+});
+
+test("详情中不提供过期建议，编辑时暂停，取消后补入同版跨端依据且不读取正文", async t => {
+  const { root, dom, document, click, button } = await setup(t);
+  const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
+  const clock = pendingClock(t, dom);
+  await clock.hide(false);
+  const first = pendingFile();
+  const ready = asAsset(preview(1, [], 2));
+  const selections = { domains: ["web", "mobile"], kinds: ["config"], platforms: ["ios"] } as SavedAsset["classification"]["suggestions"];
+  ready.classification.suggestions = selections;
+  ready.classification.observations = { format: "json", evidence: "expo_config", ...selections };
+  t.mock.method(api, "sharedAssetDetails", async () => ready).mock.mockImplementationOnce(async () => first);
+  t.mock.method(api, "previewSharedAsset", () => assert.fail("分类复查不应触发原件读取"));
+  const refresh = t.mock.fn();
+  await act(async () => root.render(<SharedAssetDetailDrawer asset={first} writable
+    onUpdated={() => {}} onRefresh={refresh} onClose={() => {}} onDeleted={() => {}} />));
+  await click("更正分类");
+  assert.ok(!button("采纳源代码建议"));
+  await click("Web");
+  assert.equal(clock.timers.size, 0);
+  assert.equal(button("Web")?.getAttribute("aria-pressed"), "true");
+  await click("取消");
+  await clock.next();
+  const section = document.querySelector('[aria-label="文件分类"]')!;
+  assert.match(section.textContent!, /建议 · Web、移动端/);
+  assert.match(section.textContent!, /Web.*网页/);
+  assert.match(section.textContent!, /移动端.*iOS/);
+  assert.equal(refresh.mock.callCount(), 1);
+  assert.equal(clock.timers.size, 0);
+});
+
+test("查看中打开更正，已发出的分类检查要取消，迟到的答复不能覆盖选择", async t => {
+  const { root, dom, click, button } = await setup(t);
+  const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
+  const clock = pendingClock(t, dom);
+  await clock.hide(false);
+  const first = pendingFile();
+  let finish!: (value: SavedAsset) => void;
+  let check: AbortSignal | undefined;
+  const reply = new Promise<SavedAsset>(resolve => { finish = resolve; });
+  t.mock.method(api, "sharedAssetDetails", async (_id: string, signal: AbortSignal) => {
+    check = signal;
+    return reply;
+  }).mock.mockImplementationOnce(async () => first);
+  const refreshed = t.mock.fn();
+  await act(async () => root.render(<SharedAssetDetailDrawer asset={first} writable
+    onUpdated={() => {}} onRefresh={refreshed} onClose={() => {}} onDeleted={() => {}} />));
+  const checking = [...clock.timers.values()][0]!();
+  await click("更正分类");
+  await click("移动端");
+  assert.equal(check?.aborted, true);
+  await act(async () => { finish(asAsset(preview(1, ["web"], 2))); await checking; });
+  assert.equal(button("移动端")?.getAttribute("aria-pressed"), "true");
+  assert.equal(button("Web")?.getAttribute("aria-pressed"), "false");
+  assert.equal(refreshed.mock.callCount(), 0);
+});
+
+test("补算检查遇到短暂故障不丢文件，确认撤权时关闭详情、清除旧结果", async t => {
+  const { root, dom, document } = await setup(t);
+  const { FindingSharedAssets } = await import("./SharedAssetsPanel");
+  const clock = pendingClock(t, dom);
+  await clock.hide(false);
+  const file = pendingFile();
+  const list = t.mock.method(api, "findingSharedAssets", async () => { throw new AssetReadError("目录已不可见。"); });
+  list.mock.mockImplementationOnce(async () => ({ offset: 0, limit: 50, items: [file],
+    counts: { exact: 1, suggested: 0, pending: 1, domains: {}, kinds: {}, platforms: {} } }));
+  let visits = 0;
+  t.mock.method(api, "sharedAssetDetails", async () => {
+    if (++visits === 1) return file;
+    if (visits === 2) throw new AssetReadError("读取繁忙。", "retry");
+    throw new AssetReadError("文件已不可见。");
+  });
+  await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
+  await act(async () => document.querySelector<HTMLButtonElement>("[data-asset-id]")!.click());
+  await clock.next();
+  assert.match(document.querySelector('[role="dialog"]')!.textContent!, /订单.txt/);
+  await clock.next();
+  assert.ok(!document.querySelector('[role="dialog"]'));
+  assert.doesNotMatch(document.body.textContent!, /订单.txt|待识别/);
+  assert.match(document.body.textContent!, /目录已不可见/);
+  assert.equal(clock.timers.size, 0);
+});
+
+test("等待识别时收到更新版本，只提示重新核对，不自动切换原件", async t => {
+  const { root, dom, document, click } = await setup(t);
+  const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
+  const clock = pendingClock(t, dom);
+  await clock.hide(false);
+  const first = pendingFile();
+  const latest = asAsset(preview(2, ["mobile"]));
+  t.mock.method(api, "sharedAssetDetails", async () => latest).mock.mockImplementationOnce(async () => first);
+  await act(async () => root.render(<SharedAssetDetailDrawer asset={first} writable={false}
+    onUpdated={() => {}} onRefresh={() => {}} onClose={() => {}} onDeleted={() => {}} />));
+  await clock.next();
+  assert.match(document.body.textContent!, /第 1 版/);
+  assert.doesNotMatch(document.body.textContent!, /移动端/);
+  await click("查看当前版本");
+  assert.match(document.body.textContent!, /第 2 版/);
+  assert.match(document.body.textContent!, /移动端/);
+  assert.equal(clock.timers.size, 0);
+});
+
 test("文件总数与已加载数区分，末页正好装满时不再请求空页", async t => {
   const { root, click, button, document } = await setup(t);
   const { FindingSharedAssets } = await import("./SharedAssetsPanel");
   const page = t.mock.method(api, "findingSharedAssets", async (_: string, { offset = 0, limit = 50 }) => ({
-    offset, limit, counts: { exact: 100, suggested: 0, domains: {}, kinds: {}, platforms: {} },
+    offset, limit, counts: { exact: 100, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
     items: Array.from({ length: limit }, (_, i) => ({ ...asAsset(preview(1)), id: String(offset + i) })),
   }));
   await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
@@ -76,7 +252,7 @@ test("翻页暂不可用保留上次结果，确认撤权后不再显示名称�
     requests++;
     if (requests === 1) return {
       items: Array.from({ length: 50 }, (_, i) => ({ ...asAsset(preview(1)), id: String(i) })),
-      offset: 0, limit: 50, counts: { exact: 51, suggested: 0, domains: {}, kinds: {}, platforms: {} },
+      offset: 0, limit: 50, counts: { exact: 51, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
     };
     if (requests === 2) throw new AssetReadError("稍后重试。", "retry");
     throw new AssetReadError("没有权限。");
@@ -103,7 +279,7 @@ async function writableDirectory(t: TestContext, total: number, beforePage: (off
   t.mock.method(api, "platformSharedAssets", async ({ offset = 0, limit = 50 }) => {
     offsets.push(offset);
     const count = await beforePage(offset);
-    return { offset, limit, counts: { exact: count, suggested: 0, domains: {}, kinds: {}, platforms: {} },
+    return { offset, limit, counts: { exact: count, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
       items: Array.from({ length: Math.min(count - offset, limit) }, (_, i) => file(i + offset)) };
   });
   t.mock.method(api, "sharedAssetDetails", async () => file(total - 1));
@@ -178,7 +354,7 @@ test("确定值和建议分开计数，加载中不展示假零，重复选择�
   const { AssetDirectoryFilters } = await import("./components/AssetDirectoryFilters");
   const change = t.mock.fn();
   const filters = (loaded: boolean) => <AssetDirectoryFilters value={{ domains: ["mobile"] }}
-    counts={loaded ? { exact: 0, suggested: 2, domains: {}, kinds: {}, platforms: {} } : null} result="" onChange={change} />;
+    counts={loaded ? { exact: 0, suggested: 2, pending: 0, domains: {}, kinds: {}, platforms: {} } : null} result="" onChange={change} />;
   await act(async () => root.render(filters(false)));
   assert.ok(button("精确匹配") && button("建议匹配"));
   await act(async () => root.render(filters(true)));

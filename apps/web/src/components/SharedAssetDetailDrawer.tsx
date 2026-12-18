@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import { api, AssetReadError, type SavedAsset, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPreview } from "../api";
 import { facetText, formatBytes, needsAssetReview, versionResult, writeFailure } from "../shared-asset-display";
 import { AssetClassificationView } from "./AssetClassificationView";
+import { usePendingClassification } from "../usePendingClassification";
 import { MarkdownView } from "../MarkdownView";
 
 function formatJsonPreview(raw: string): string {
@@ -29,7 +30,7 @@ export function SharedAssetDetailDrawer({
   initialEditing?: boolean;
   initialPreview?: boolean;
   onClose: () => void;
-  onRefresh: () => void;
+  onRefresh: (clearDirectory?: boolean) => void;
   onUpdated: (updated: SharedAsset) => void;
   onDeleted: (result: SharedAssetDeleteResult) => void;
 }) {
@@ -118,6 +119,29 @@ export function SharedAssetDetailDrawer({
     else if (preview && editing) panel.current?.querySelector("textarea")?.focus();
   }, [preview, editing, bodyError]);
 
+  // 只更新当前版本的分类。正在编辑、加载预览或处理错误时暂停，保留草稿和阅读位置。
+  const waiting = !!details?.classification.pending && mode === "view" && !saving && !downloading &&
+    !loading && !readError && !bodyError && (!wantBody || !!preview);
+  const paused = usePendingClassification(waiting, async (signal) => {
+    if (!details) return;
+    try {
+      const next = await api.sharedAssetDetails(details.id, signal);
+      if (signal.aborted) return;
+      if (next.version_id !== details.version_id || next.metadata_etag !== details.metadata_etag) {
+        setReadError(new AssetReadError("文件已有更新，仍显示打开时的内容。", "refresh"));
+      } else if (next.classification.revision > details.classification.revision) {
+        setDetails({ ...details, classification: next.classification });
+        onRefresh();
+      }
+    } catch (err) {
+      if (signal.aborted) return;
+      const failure = AssetReadError.from(err);
+      if (failure.action === "retry") return;
+      if (failure.action === "refresh") setReadError(failure);
+      else { onClose(); onRefresh(true); }
+    }
+  });
+
   function selectMode(next: typeof mode) {
     setError(""); setNotice(""); setConflict(false); setReviewing(false);
     setMode(next);
@@ -167,7 +191,7 @@ export function SharedAssetDetailDrawer({
       setPreview(body);
       setWantBody(false);
       setBodyError(null);
-      setError(""); setReadError(null); setConflict(false); setReviewing(!readBody || changedSummary);
+      setError(""); setReadError(null); setConflict(false); setReviewing(mode !== "view" && (!readBody || changedSummary));
       onRefresh();
     } catch (err) {
       setError(AssetReadError.from(err).message);
@@ -292,7 +316,14 @@ export function SharedAssetDetailDrawer({
               {saving ? "读取中…" : "查看最新内容"}
             </button>}
           </div>}
-          {readError && <div role="alert" className="ds-inline-alert">{readError.message}</div>}
+          {readError && <div role="alert" className="ds-inline-alert">{readError.message}
+            {details && mode === "view" && readError.action === "refresh" &&
+              <button type="button" className="ds-chip-btn min-h-11" disabled={saving} onClick={() => void reviewLatest()}>查看当前版本</button>}
+          </div>}
+          {paused && <p className="flex items-center gap-2 text-[13px]">
+            暂时无法确认新的分类。
+            <button type="button" className="ds-chip-btn min-h-11" onClick={() => void reviewLatest()}>查看当前版本</button>
+          </p>}
           {bodyError && <p role="alert" tabIndex={-1} className="ds-inline-alert">{bodyError.message}</p>}
           {reviewing && details && <div role="status" className="space-y-2 border-l-2 border-[var(--line-strong)] pl-3 text-[13px]">
             <p>当前为第 {details.version} 版。{editing && !changedText && !changedSummary
