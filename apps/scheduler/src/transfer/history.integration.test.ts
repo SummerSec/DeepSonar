@@ -11,6 +11,62 @@ import test from "node:test";
 import postgres from "postgres";
 
 const base = process.env.TEST_DATABASE_URL;
+// 可选本地实服复验。每次只操作新建的随机桶，不采用开发环境中的存储配置或默认凭据。
+async function testStores(t: import("node:test").TestContext, root: string) {
+  const endpoint = process.env.TEST_HISTORY_S3_ENDPOINT;
+  if (!endpoint) return { source: { BLOB_STORE: "fs" }, target: { BLOB_STORE: "fs" }, returned: { BLOB_STORE: "fs" } };
+  assert.match(endpoint, /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/, "历史复验只连接本机独立 S3 测试服务");
+  const { TEST_HISTORY_S3_ACCESS_KEY: accessKeyId, TEST_HISTORY_S3_SECRET_KEY: secretAccessKey } = process.env;
+  assert.ok(accessKeyId && secretAccessKey, "请提供本轮测试服务独立的访问标识和密钥");
+  const { S3Client, CreateBucketCommand, ListObjectsV2Command, GetObjectCommand, DeleteObjectCommand, DeleteBucketCommand } =
+    await import("@aws-sdk/client-s3");
+  const client = new S3Client({ endpoint, region: "us-east-1", forcePathStyle: true, credentials: { accessKeyId, secretAccessKey } });
+  const buckets: string[] = [];
+  t.after(async () => {
+    try {
+      const cleaned = await Promise.allSettled(buckets.map(async Bucket => {
+        const page = await client.send(new ListObjectsV2Command({ Bucket }));
+        assert.ok(!page.IsTruncated, "测试桶内对象数量超出预期，保留现场");
+        for (const item of page.Contents ?? []) await client.send(new DeleteObjectCommand({ Bucket, Key: item.Key }));
+        await client.send(new DeleteBucketCommand({ Bucket }));
+      }));
+      for (const result of cleaned) if (result.status === "rejected") throw result.reason;
+    } finally { client.destroy(); }
+  });
+  async function prepare(name: string) {
+    const Bucket = `ds-history-${name}-${randomUUID()}`;
+    await client.send(new CreateBucketCommand({ Bucket }));
+    buckets.push(Bucket);
+    return {
+      BLOB_STORE: "s3", BLOB_S3_ENDPOINT: endpoint, BLOB_S3_REGION: "us-east-1", BLOB_S3_FORCE_PATH_STYLE: "true",
+      BLOB_S3_BUCKET: Bucket, BLOB_S3_PREFIX: "history", BLOB_S3_CACHE_DIR: join(root, name + "-cache"),
+      BLOB_S3_ACCESS_KEY_ID: accessKeyId, BLOB_S3_SECRET_ACCESS_KEY: secretAccessKey, BLOB_S3_SESSION_TOKEN: "",
+    };
+  }
+  const source = await prepare("source"), target = await prepare("target"), returned = await prepare("return");
+  async function checkObjects(files: Map<string, Buffer>, include: boolean, localHash: string) {
+    const expected = new Set([...files].filter(([key]) => key.startsWith("originals/"))
+      .map(([, value]) => createHash("sha256").update(value).digest("hex")));
+    const current = createHash("sha256").update("目录新版").digest("hex");
+    assert.ok(expected.size > 0 && !expected.has(current), "未被引用的新版不得进入项目包");
+    for (const Bucket of buckets) {
+      const page = await client.send(new ListObjectsV2Command({ Bucket, Prefix: "history/" }));
+      assert.ok(!page.IsTruncated);
+      const wanted = Bucket === source.BLOB_S3_BUCKET ? new Set([...expected, current])
+        : include ? expected : new Set(Bucket === target.BLOB_S3_BUCKET ? [localHash] : []);
+      const actual = new Set<string>();
+      for (const item of page.Contents ?? []) {
+        const object = await client.send(new GetObjectCommand({ Bucket, Key: item.Key }));
+        assert.ok(object.Body);
+        actual.add(createHash("sha256").update(await object.Body.transformToByteArray()).digest("hex"));
+      }
+      assert.deepEqual(actual, wanted, "测试桶内的原件与本次传输范围不一致");
+    }
+    t.diagnostic(include ? `三个独立桶逐项复算 ${expected.size} 份被引用内容，未被引用的新版仅在来源桶` : "只带引用时接收桶仅保留原有文件，回传桶为空");
+  }
+  return { source, target, returned, checkObjects };
+}
+
 test("按实际读取长度限制包体，跨过边界就停止", async () => {
   const { Readable } = await import("node:stream");
   const { readBounded } = await import("./pack.js");
@@ -19,7 +75,7 @@ test("按实际读取长度限制包体，跨过边界就停止", async () => {
   await assert.rejects(readBounded(stream(), 5), { code: "PACK_TOO_LARGE" });
 });
 
-test("项目包在两套数据库和独立文件目录之间复查原件", { skip: !base && "需要 TEST_DATABASE_URL" }, async t => {
+test("项目包在两套数据库和独立存储之间复查原件", { skip: !base && "需要 TEST_DATABASE_URL" }, async t => {
   const admin = postgres(base!, { max:1 });
   const dir = await mkdtemp(join(tmpdir(), "asset-transfer-"));
   const source = "src_"+randomUUID().replaceAll("-",""), target = "dst_"+randomUUID().replaceAll("-","");
@@ -33,14 +89,15 @@ test("项目包在两套数据库和独立文件目录之间复查原件", { ski
     await admin.end();
     await rm(dir, { recursive:true, force:true });
   });
-  Object.assign(process.env, { AGENT_MODE:"fake", BLOB_DIR:join(dir,"target"), BLOB_STORE:"fs", DEEPSONAR_AUTH_REQUIRED:"true" });
+  const stores = await testStores(t, dir);
+  Object.assign(process.env, { AGENT_MODE:"fake", BLOB_DIR:join(dir,"target"), ...stores.target, DEEPSONAR_AUTH_REQUIRED:"true" });
   url.pathname = "/"+source;
   url.search = "";
   const sourceDir = join(dir,"source");
   const sourceUrl = url.href;
   const runSource = (pack?: string, originals = false) => promisify(execFile)(process.execPath,
     ["--import","tsx",fileURLToPath(new URL("./history-source.fixture.ts",import.meta.url))], {
-      env: { ...process.env, DATABASE_URL: sourceUrl, HISTORY_SOURCE_DATABASE: source, BLOB_DIR: sourceDir,
+      env: { ...process.env, ...(pack ? stores.returned : stores.source), DATABASE_URL: sourceUrl, HISTORY_SOURCE_DATABASE: source, BLOB_DIR: sourceDir,
         HISTORY_RETURN_PACK: pack, HISTORY_EXPECT_ORIGINALS: originals ? "yes" : "no" },
     });
   await runSource();
@@ -197,6 +254,7 @@ test("项目包在两套数据库和独立文件目录之间复查原件", { ski
       const reexport = await openDeepsonarPack(await readFile(row.artifact_uri));
       await t.test("回传新项目逐项核对消息、两类报告的版本与摘要，保留来源分类", async () => {
         await runSource(row.artifact_uri, include);
+        await stores.checkObjects?.(pack.files, include, String(collision.content_sha256));
       });
       await removeFileSafe(row.artifact_uri);
       assert.equal(reexport.manifest.source.instance_id,settings.transfer_instance_id);
