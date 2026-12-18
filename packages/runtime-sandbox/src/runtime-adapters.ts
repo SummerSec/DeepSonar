@@ -7,7 +7,6 @@ import type { RuntimeHost, RuntimeProcess } from "./runtime-host.js";
 import { PI_MEMORY_IMAGE_GUARD_SOURCE } from "./pi-memory-image-guard.js";
 import { isPiObservationalMemoryCustomType, redactPiObservationalMemoryText } from "@deepsonar/shared-types";
 import { isPiObservationalMemoryExpectedWorkerFailure } from "./pi-observational-memory.js";
-import { confirmNativeTurn, observeAutoCompaction, type PiAutoCompaction } from "./pi-auto-compaction.js";
 import { isCorrectablePiCompactionError } from "./pi-length-recovery.js";
 import { PI_MAIN_REQUEST_BUDGET_PATH } from "./pi-main-request-budget.js";
 import { modelRequestPolicyCommand } from "./model-request-policy.js";
@@ -149,12 +148,11 @@ export interface AdapterRuntimeState {
   dshChildParents?: Map<string, string>;
   dshActiveChildren?: Set<string>;
   failed?: boolean;
-  piAutoCompaction?: PiAutoCompaction;
   piLengthTruncated?: boolean;
   /** Model-message rejection awaiting native retry or settlement; never a hard runtime failure. */
   piPendingMessageError?: Record<string, unknown>;
   /** Turn output before the current assistant message; dedupe ledgers are message-local. */
-  piMessageOutput?: { baseline?: string; complete: boolean; streamedToolCall?: boolean; partialToolCall?: boolean; stopWithoutOutput?: "thinking_only" | "empty" };
+  piMessageOutput?: { baseline?: string; complete: boolean; streamedToolCall?: boolean; stopWithoutOutput?: "thinking_only" | "empty" };
   errorDetail?: string;
   runnerErrorSource?: "structured_terminal" | "process";
 }
@@ -447,7 +445,6 @@ function piTextFromMessageEvent(line: Record<string, unknown>, state: AdapterRun
     const unseen = unseenCompleteText(state, "reasoning", event.content);
     return unseen ? [{ type: "assistant", message: { content: [{ type: "thinking", thinking: unseen }] } }] : [];
   }
-  if (type === "toolcall_start" || type === "toolcall_delta") beginPiMessageOutput(state).partialToolCall = true;
   if (type === "toolcall_end") {
     const toolCall = event.toolCall;
     if (toolCall && typeof toolCall === "object" && !Array.isArray(toolCall)) {
@@ -535,14 +532,9 @@ function decodePi(line: Record<string, unknown>, state: AdapterRuntimeState): Re
     state.runnerErrorSource = runnerErrorSource;
     return [{ ...event, ...(runnerErrorSource ? { runnerErrorSource } : {}) }];
   };
-  const automatic = state.piAutoCompaction;
-  if (automatic && !state.failed && !state.piLengthTruncated && !state.piPendingMessageError
-    && observeAutoCompaction(automatic, line)) {
-    return [...contextObservationFromProviderLine(line),
-      { type: "runtime.diagnostic", code: "PI_AUTO_COMPACTION_STREAM_INTERRUPTED" }];
-  }
   if (type === "compaction_end" && line.aborted === true) return fail("Pi context compaction aborted", "process");
-  if (type === "compaction_end" && line.result === null && !state.piLengthTruncated) return fail("Pi context compaction failed");
+  if (type === "compaction_end" && line.result === null && !state.piLengthTruncated
+    && !(typeof line.errorMessage === "string" && /malformed server-sent event JSON/iu.test(line.errorMessage))) return fail("Pi context compaction failed");
   if (type === "compaction_end" && !line.result && typeof line.errorMessage === "string"
     && !isCorrectablePiCompactionError(line.errorMessage)) {
     return failRuntime(line.errorMessage, "Pi context compaction failed", "process");
@@ -620,9 +612,6 @@ function decodePi(line: Record<string, unknown>, state: AdapterRuntimeState): Re
       const raw = piMessageEndErrorRaw(line, message);
       const fallback = `Pi message ended: ${stopReason}`;
       if (stopReason === "aborted") return failRuntime(raw ? `${fallback}: ${raw}` : undefined, fallback, "process");
-      if (Array.isArray(message?.content) && message.content.some(block => block?.type === "toolCall")) {
-        messageOutput.partialToolCall = true;
-      }
       state.piPendingMessageError = runtimeErrorResult(raw ? `${fallback}: ${raw}` : undefined, fallback);
       return [];
     }
@@ -649,20 +638,12 @@ function decodePi(line: Record<string, unknown>, state: AdapterRuntimeState): Re
       }
     }
     state.piPendingMessageError = undefined;
-    const events: Record<string, unknown>[] = unseen ? [{ type: "assistant", message: { content: [{ type: "text", text: unseen }] } }] : [];
-    if (automatic && confirmNativeTurn(automatic, message)) {
-      events.push({ type: "runtime.diagnostic", code: "PI_AUTO_COMPACTION_TURN_CONTINUED" });
-    }
-    return events;
+    return unseen ? [{ type: "assistant", message: { content: [{ type: "text", text: unseen }] } }] : [];
   }
   if (type === "agent_settled") {
     if (line.aborted === true) return fail("Pi agent aborted", "process");
     if (state.failed) return [{ type: "result", subtype: "error", is_error: true, result: state.errorDetail ?? "Pi runtime failed",
       ...(state.runnerErrorSource ? { runnerErrorSource: state.runnerErrorSource } : {}) }];
-    if (automatic?.pending) {
-      const nextError = state.piPendingMessageError?.result;
-      return fail(typeof nextError === "string" ? nextError : automatic.pending, "process");
-    }
     if (state.piPendingMessageError) return [state.piPendingMessageError];
     return [{ type: "agent_settled", session_id: state.sessionId, session_file: state.sessionFile, result: state.finalText ?? "",
       ...(state.piLengthTruncated ? { truncated: true, stop_reason: "length" } : {}) }];

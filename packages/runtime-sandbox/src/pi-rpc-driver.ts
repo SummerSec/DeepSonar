@@ -147,10 +147,6 @@ export class PiRpcDriver {
     await this.command({ type: "compact", customInstructions }, 120_000);
   }
 
-  get idle(): boolean {
-    return this.ready && !this.active && !this.error && !this.process.stdinClosed && !this.timers.size && !this.startPending;
-  }
-
   async send(content: string): Promise<void> {
     if (this.error) throw this.error;
     if (this.process.stdinClosed) throw new StdinClosedBeforeWriteError();

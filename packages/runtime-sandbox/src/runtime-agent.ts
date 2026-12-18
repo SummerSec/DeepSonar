@@ -25,7 +25,6 @@ import {
 } from "./runtime-adapters.js";
 import type { AgentRuntimeLaunchSpecification } from "./agent-runtime-profile-adapters.js";
 import { StdinClosedBeforeWriteError, assertWorkspaceWritePath, shellQuote, type RuntimeHost } from "./runtime-host.js";
-import { PiStreamContinuation } from "./pi-stream-continuation.js";
 import { PiRpcDriver } from "./pi-rpc-driver.js";
 import { PiLengthRecovery, PI_LENGTH_RECOVERY_MESSAGE, PI_LENGTH_COMPACTION_INSTRUCTIONS,
   piRecoveryGuardReason, type PiRecoveryAction, type RuntimeModelBudget } from "./pi-length-recovery.js";
@@ -110,7 +109,7 @@ export interface RealAgentSpec {
    */
   completionGate?: () => boolean;
   /** Scheduler-owned lifecycle/effect/budget authority, rechecked before each Pi recovery command. */
-  recoveryGuard?: (kind?: "stream_interrupted") => { allowed: boolean; reason?: string; streamVerified?: true } | Promise<{ allowed: boolean; reason?: string; streamVerified?: true }>;
+  recoveryGuard?: () => { allowed: boolean; reason?: string } | Promise<{ allowed: boolean; reason?: string }>;
   /** Diagnostic copy of immutable Job model limits; never used to expand a request allowance. */
   modelBudget?: RuntimeModelBudget;
   /** 门禁未过时的催促消息（executor 按角色协议给出） */
@@ -1327,7 +1326,6 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   const adapterState: AdapterRuntimeState = {
     sessionId: importedSession?.sessionId ?? spec.contextIdentity?.session_id,
     sessionFile: importedSessionFile ?? spec.contextIdentity?.session_file,
-    piAutoCompaction: spec.provider === "pi" && !spec.readOnlyConversation && spec.completionGate ? {} : undefined,
     model: spec.dshProvider?.model ?? spec.model,
     modelProvider: spec.dshProvider?.provider,
     cwd: "/workspace",
@@ -1352,6 +1350,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     else await writeEncoded(adapter.encodeInput(content, adapterState));
   };
   const writeSteerMessage = async (content: string) => {
+    if (piDriver && messageIntakeClosed) throw new StdinClosedBeforeWriteError();
     if (piDriver) await piDriver.send(content);
     else await writeEncoded(adapter.encodeSteer ? adapter.encodeSteer(content, adapterState) : adapter.encodeInput(content, adapterState));
   };
@@ -1407,7 +1406,6 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   let nudgesLeft = maxCompletionNudges;
   const piRecovery = spec.provider === "pi" && !spec.readOnlyConversation ? new PiLengthRecovery(spec.modelBudget,
     value => redactToolTelemetry(redactRuntimeSecrets(value, secretValues), undefined, 0, secretValues)) : undefined;
-  const streamContinuation = new PiStreamContinuation();
   let piRecoveryStopped = false;
   let piThinkingOnlyConsecutive = 0;
   let piThinkingOnlyRecoveriesTotal = 0;
@@ -1586,6 +1584,15 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
             if (piRecovery) adapterState.piLengthTruncated = piRecovery.truncated;
             const decodedEvents = recoveryAction && rawParsed.type === "response" && rawParsed.command === "compact"
               ? [] : applyRuntimeOutput(adapter, rawParsed, adapterState);
+            // A terminal broken stream cannot authorize another model or tool turn (#1695).
+            if (piDriver && decodedEvents.some(e => e.is_error === true && typeof e.result === "string" && /malformed server-sent event JSON/iu.test(e.result))) {
+              piRecoveryStopped = true;
+              closeMessageIntake();
+              const summary = rawParsed.type === "compaction_end";
+              if (summary) void exec.kill("terminal_result").catch(() => {});
+              spec.onEvent?.({ type: "runtime.diagnostic", code: summary ? "PI_AUTO_COMPACTION_STREAM_INTERRUPTED" : "PI_RESPONSE_STREAM_INTERRUPTED",
+                execution: "unknown", usage: "unknown", host_action: "stop" });
+            }
             await observeSessionIdentity({ sessionId: adapterState.sessionId, sessionFile: adapterState.sessionFile });
             bindObservedResumeIdentity();
             if (recoveryAction) {
@@ -1593,12 +1600,6 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
               continue;
             }
             for (const event of decodedEvents) {
-              if (piDriver && rawParsed.type === "agent_settled" && rawParsed.aborted === false
-                && await streamContinuation.tryContinue(spec, piDriver, adapterState, semanticToolState, event)) {
-                checkpointBlocked = true;
-                progressBuffer = "";
-                continue;
-              }
               let parsed = event;
               const emptyStop = event.type === "agent_settled" && (
                 adapter.id === "dsh"

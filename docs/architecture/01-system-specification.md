@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-17
+> 同步日期：2026-12-19
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -194,7 +194,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 ### FR-JOB-005 未知外部效果禁止重放
 
-#1686（2026-12-18）Pi 工具轮次之间的可选摘要流损坏时，[适配器](../AGENT_CLI_RUNTIME_ADAPTERS.md)在原进程中最多一次等待已由 Pi 自行推进的下一轮。不得追加请求、重放既有操作或据此结清未知效果。无后续有效输出不得判定成功。
+#1695 收紧 #1686。Pi 自动摘要流损坏时，[运行器](../AGENT_CLI_RUNTIME_ADAPTERS.md)记录只读诊断并请求停止，不为等待后续回复保留可写会话。请求是否执行、用量和清理状态须分别核验。
 
 议题 #1143 首片补充 [PTY 宿主清理证据](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)。通用对账不以 Attempt 终态证明运行退出，新观察仅在精确 owner、先提交凭据撤销、受管销毁确认后结清原终态 marker。
 
@@ -248,7 +248,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：可重试的 provision、stream 传输中断或上下文超限在需要重新执行时，必须以有界策略将 Job 重新排队并创建新 Attempt；不得复用已结束的 Attempt 或把未知 Effect 当成安全重试。模型输出 `stopReason=length` 不等于传输中断：已绑定且仍活动的同 Session 可在原权限、完成门、deadline 和预算内有界修正，不重放原输入或未知工具效果。
 - **决策来源**：一次 Attempt 的资源和证据必须可独立结算，重试需要新的身份和审计链。
-- **存活会话内续做（#1684，2026-12-18）**：Pi 主会话因回复流 JSON 损坏而停下时，只有原进程仍可用、当前请求已结算且网关有对应异常证据、无未决工具或未知效果、生命周期与预算允许时，才可在单次运行中追加一次核对进度的指令。保留原授权、账本、截止时间和完成条件。不得重放失败请求、重启进程或据此恢复已结束的 Attempt。
+- **Pi 回复断流（#1684、#1695）**：原生重试结束后仍有 SSE 解析错误时，宿主按失败收口，不追加新一轮指令，不以网关流诊断作为自动重放或继续调用工具的授权。
 - **实现状态**：as-built；Job/Attempt 重试分别计数，外部效果按 replay policy 判定。#958 的 Pi length 走同 Session 状态查询/必要 compact/短反馈，有界计数跨进程恢复不重置，压缩无进展或权限/生命周期停止保留具体原因；[专题](../PI_MODEL_BUDGET_RECOVERY.md)列出源码与回归。
 - **代码入口**：[Attempt application](../../apps/scheduler/src/domains/job-attempt/application.ts)、[Job control rerun](../../apps/scheduler/src/domains/job-control/rerun.ts)、[重试测试](../../apps/scheduler/src/dispatcher-provision-retry.test.ts)。
 - **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:job-lifecycle`、`pnpm ci:integration:recovery`。
@@ -1291,6 +1291,8 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **验证证据**：`pnpm ci:unit:platform-upgrade-preflight`、`pnpm ci:unit:deploy-ps1`、`pnpm ci:test:transfer-schema`、`pnpm ci:unit:credential-compatibility`、`pnpm ci:unit:docs-freshness`；人工检查新代码没有兼容 shim。
 
 ### CON-003 单一 schema 基线
+
+受管远端 Worker 的 OpenSandbox 卷备份在首次捕获、同代复核和回滚时统一限制为压缩后 64 MiB，配置和回执仍限 1 MiB。归档无法核实则保持停机，不带着未确认的卷启动旧镜像（#1695）。详见[部署视图](07-deployment-view.md)。
 
 - **规范要求**：`database/schema.sql` 必须是唯一 schema 基线且与 `SCHEMA_VERSION` 同步；改表必须修改基线、bump 版本并重建/验证，不得添加启动时增量 ALTER 链或按旧版本隐式迁移。
 - **决策来源**：稳定列、外键、唯一约束和权限骨架需要可审计的单一来源。

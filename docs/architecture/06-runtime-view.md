@@ -1,7 +1,7 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2026-12-18
+> 同步日期：2026-12-19
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -275,17 +275,15 @@ Pi RPC 的单次模型错误先等待同进程内部重试与 `agent_settled`，
 
 Pi 请求包装层保留有界、允许名单化的错误来源与阶段，区分 allowance、SDK 与内核 no-start 见证查询。错误类别不授予恢复权；已接受完成仍仅由私有宿主身份证明，取消、权限、预算、partial/unknown 或缺少见证均停止。SDK 内恢复沿用原 live owner、冻结预算与持久 `not_started` 见证，不得借恢复分类触发额外 CLI 进程重启；诊断不输出异常原文、URL、凭据或堆栈。详见[CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pi-请求失败诊断与分类1083)。
 
-#### 工具轮次间的自动压缩（#1686）
+#### Pi 流中断（#1684、#1686、#1695）
 
-[运行器](../../packages/runtime-sandbox/src/runtime-agent.ts)在原会话内区分可选摘要流中断和进程终止。[观察逻辑](../../packages/runtime-sandbox/src/pi-auto-compaction.ts)只在成功工具轮后匹配一次阈值压缩的特定错误，保留原生下一轮的输入通道。等待期间沿用原租约、预算、网关准入和完成门。没有新指令、额外重试或压缩成功回执，未决效果仍须对账。详见[适配器专题](../AGENT_CLI_RUNTIME_ADAPTERS.md)。
+[运行器](../../packages/runtime-sandbox/src/runtime-agent.ts)在主回复最终失败或自动摘要流损坏时关闭输入，保留已记录的工具结果。摘要失败主动请求停止进程，不等待原生下一轮。诊断不授予重试、继续执行或恢复会话的权限，宿主停止动作不证明上游执行、用量或清理结果。详见[适配器专题](../AGENT_CLI_RUNTIME_ADAPTERS.md)。
 
 #### Pi 预算与截断恢复（#958）
 
 创建期保留同账号、同模型的 Provider 声明限制与来源（显式配置优先），逐字段冻结 `model_budget` 并投影 Pi `contextWindow` / `maxTokens`；原生 `get_state` 实际限制只并列诊断，不改写快照或额度。`length` 不触发通用完成催促，runner 在精确同 Session 内检查状态后按压力做必要 compact 与短续写，累计恢复次数有界。
 
 每次查询、压缩或续写前，[恢复守卫](../../apps/scheduler/src/pi-runtime-recovery-guard.ts)复用既有完成状态（活动 Attempt、原 lease/deadline/预算、预留或已接受终态及未知效果），异步返回后再核本地终态；取消、人工等待或超时不新增恢复请求，最终仍经 Gateway/Control 重验。摘要观测不等于上下文缩小，start/end 或 reasoning-only 不证明压缩有效，无完整上下文身份/digest 保持 `unknown`；耗尽保留 `length`/预算/次数与具体原因，已接受完成按原协议结算，不覆盖真实进程失败。详见[预算与截断恢复专题](../PI_MODEL_BUDGET_RECOVERY.md)。
-
-[Pi 流中断续做](../../packages/runtime-sandbox/src/pi-stream-continuation.ts)（#1684）仅处理主会话在原生重试结束后仍存在的 SSE JSON 解析错误。Scheduler 按当前 Job、Attempt、主令牌和请求计数核对最后一笔请求，要求效果为 `settled`、用量为 `not_reported`、唯一系统审计为 HTTP 200 的 Responses SSE、未见最终用量，且原因为 `upstream_error`、`truncated` 或 `invalid_json`。用量缺报不表示免费。证据不足、另有未决或未知效果、额度不足时停止。通过守卫后再检查进程空闲与完成门，在原进程追加一次核对回执的指令。新请求仍由网关独立准入和记账，原请求与历史记录不变。详见[适配器](../AGENT_CLI_RUNTIME_ADAPTERS.md)。
 
 #### Pi 大输出捕获（#765 / #990）
 

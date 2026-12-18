@@ -17,6 +17,9 @@ test("#1677 网关流诊断映射区分上游报错、流截断与非法 JSON，
   assert.equal(classifyGatewayStreamCategory("missing_final_usage"), "other_stream_diagnostic");
 
   assert.equal(classifyClientStreamError("Pi message ended: error: Error reading response: malformed server-sent event JSON."), "malformed_sse_json");
+  for (const kind of ["Summarization", "Turn prefix summarization"]) {
+    assert.equal(classifyClientStreamError(`Auto-compaction failed: ${kind} failed: Error reading response: malformed server-sent event JSON.`), "compaction_failed");
+  }
   assert.equal(classifyClientStreamError("Pi context compaction failed"), "compaction_failed");
   assert.equal(classifyClientStreamError("upstream timeout"), "runner_error");
   assert.equal(classifyClientStreamError(null), "none");

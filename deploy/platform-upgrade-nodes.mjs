@@ -49,11 +49,32 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     try { return (await execute("docker", args, { timeout: 180_000, maxBuffer: 16 * 1024 * 1024 })).stdout; }
     catch { throw new Error("managed node Docker operation failed; target remains fenced"); }
   });
+  const archiveMaxBytes = 64 * 1024 * 1024;
   const runBinary = testDependencies.runBinary ?? ((args, input) => {
-    const result = spawnSync("docker", args, { input, timeout: 180_000, maxBuffer: 64 * 1024 * 1024 });
+    const result = spawnSync("docker", args, { input, timeout: 180_000, maxBuffer: archiveMaxBytes });
     if (result.error || result.status !== 0) throw new Error("managed node Docker operation failed; target remains fenced");
     return result.stdout;
   });
+  // The compressed volume backup shares the capture limit, not the TOML/receipt limit.
+  const readArchive = async file => {
+    const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+    const handle = await fs.open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.size > archiveMaxBytes) throw new Error("invalid worker opensandbox backup file or size");
+      const bytes = Buffer.alloc(info.size);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+        if (!bytesRead) throw new Error("worker opensandbox backup truncated while reading");
+        offset += bytesRead;
+      }
+      if ((await handle.stat()).size !== info.size) throw new Error("worker opensandbox backup size changed");
+      return bytes;
+    } finally {
+      await handle.close();
+    }
+  };
   const { node, generation, action, inventoryBindingHash } = request;
   validateNodeInventory({ nodes: [node] });
   if (!/^[a-f0-9-]{36}$/.test(generation) || !/^[a-f0-9]{64}$/.test(inventoryBindingHash)) throw new Error("invalid upgrade generation or inventory binding");
@@ -106,7 +127,8 @@ export async function remoteNodeAction(request, testDependencies = {}) {
   const beforeRows = await containers(compose);
   const readNonSymlink = async (file, encoding) => {
     const info = await fs.lstat(file);
-    if (info.isSymbolicLink() || !info.isFile() || info.size > 1024 * 1024) throw new Error("refusing managed file symlink");
+    if (info.isSymbolicLink() || !info.isFile()) throw new Error("refusing managed file symlink");
+    if (info.size > 1024 * 1024) throw new Error("managed file exceeds 1 MiB");
     return fs.readFile(file, encoding);
   };
   const resolveWorkerActualEgressSource = async () => {
@@ -413,6 +435,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
       };
       const verifyWorkerArchive = (helperImage, bytes, expectedSha) => {
         if (!Buffer.isBuffer(bytes) || !bytes.length) throw new Error("worker opensandbox backup archive is empty");
+        if (bytes.length > archiveMaxBytes) throw new Error("worker opensandbox backup exceeds 64 MiB");
         const digest = sha(bytes);
         if (expectedSha !== undefined && digest !== expectedSha) throw new Error("worker opensandbox backup sha256 mismatch");
         const listing = runBinary([
@@ -469,7 +492,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
               throw new Error("worker opensandbox rollback backup binding mismatch");
             }
             if (osMounts.length !== 1 || typeof helperImage !== "string" || !helperImage) throw new Error("worker opensandbox durable storage mount unavailable");
-            const bytes = await readNonSymlink(path.join(sourceDir, "opensandbox-data.tar.gz"));
+            const bytes = await readArchive(path.join(sourceDir, "opensandbox-data.tar.gz"));
             verifyWorkerArchive(helperImage, bytes, origMeta.backup_sha256);
             const restoreOutput = runBinary([
               "run", "--rm", "-i", "--network=none", "--read-only", "--cap-drop=ALL",
@@ -506,7 +529,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
               throw new Error("worker opensandbox backup binding mismatch");
             }
             if (typeof helperImage !== "string" || !helperImage) throw new Error("worker helper image unavailable");
-            verifyWorkerArchive(helperImage, await readNonSymlink(backupFilePath), existingBackup.backup_sha256);
+            verifyWorkerArchive(helperImage, await readArchive(backupFilePath), existingBackup.backup_sha256);
           }
         } else if (beforeOpenSandbox && beforeOpenSandbox.Config?.Image && beforeOpenSandbox.Config.Image !== request.opensandboxImage) {
           if (osMounts.length === 1) {

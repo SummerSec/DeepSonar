@@ -172,7 +172,8 @@ class PiProcess implements RuntimeProcess {
     this.wake?.();
   }
   async closeStdin() { this.stdinClosed = true; this.ended = true; this.wake?.(); }
-  async kill() { this.ended = true; this.wake?.(); }
+  killed = false;
+  async kill() { this.killed = true; this.ended = true; this.wake?.(); }
   async *[Symbol.asyncIterator](): AsyncGenerator<RuntimeProcessChunk> {
     while (!this.ended) {
       const frame = this.queue.shift();
@@ -696,53 +697,36 @@ const settled = { type: "agent_settled", aborted: false };
 const reply = { type: "message_end", message: successMessage };
 
 for (const kind of ["Summarization", "Turn prefix summarization"]) {
-  test(`#1686 Pi retains its native turn after ${kind} breaks, without a second prompt`, async () => {
+  test('#1695 Pi stops at ' + kind + ' failure even with queued native progress', async () => {
     const { runtime, processes } = fakeRuntime({ turnFrames: [[
       { type: "message_end", message: toolTurn },
       { type: "tool_execution_start", toolCallId: "call-1", toolName: "read", args: {} },
       { type: "tool_execution_end", toolCallId: "call-1", toolName: "read", isError: false, result: "sample" },
-      completed, threshold, summaryFailure(kind), nextTurn, reply, settled,
+      completed, threshold, summaryFailure(kind), nextTurn,
+      { type: "tool_execution_start", toolCallId: "late", toolName: "read", args: {} }, reply, settled,
     ]] });
     const events: Record<string, unknown>[] = [];
     const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "original",
-      completionGate: () => events.some(event => event.code === "PI_AUTO_COMPACTION_TURN_CONTINUED"),
-      onEvent: e => events.push(e) });
-    assert.equal(result.terminalOutcome, "success");
-    assert.equal(result.text, "recovered");
+      completionGate: () => false, recoveryGuard: () => ({ allowed: true }), onEvent: e => events.push(e) });
+    assert.equal(result.terminalOutcome, "failure");
+    assert.match(result.error ?? "", /Auto-compaction failed/);
     assert.equal(processes.length, 1);
+    assert.equal(processes[0]!.stdinClosed, true);
     assert.deepEqual(processes[0]!.commands.map(c => c.type), ["get_state", "prompt"]);
     assert.equal(events.filter(e => e.type === "tool.call.started").length, 1);
     assert.equal(events.filter(e => e.type === "context.compacted").length, 0);
-    assert.equal(events.filter(e => e.code === "PI_AUTO_COMPACTION_STREAM_INTERRUPTED").length, 1);
+    assert.equal(processes[0]!.killed, true);
+    const diag = events.filter(e => e.code === "PI_AUTO_COMPACTION_STREAM_INTERRUPTED");
+    assert.equal(diag.length, 1);
+    assert.equal(diag[0]!.host_action, "stop");
+    assert.equal(diag[0]!.execution, "unknown");
+    assert.equal(diag[0]!.usage, "unknown");
   });
 }
 
-test("#1686 a valid subsequent tool turn is progress, but cannot renew the one interruption allowance", async () => {
-  const frames = [completed, threshold, summaryFailure(), nextTurn, { type: "message_end", message: toolTurn },
-    completed, threshold, summaryFailure("Turn prefix summarization"), nextTurn, reply, settled];
-  const { runtime, processes } = fakeRuntime({ turnFrames: [frames] });
-  const codes: unknown[] = [];
-  const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "original",
-    completionGate: () => false, onEvent: e => { if (e.code) codes.push(e.code); } });
-  assert.equal(result.terminalOutcome, "failure");
-  assert.match(result.error ?? "", /Turn prefix summarization/);
-  assert.equal(processes[0]!.commands.length, 2);
-  assert.deepEqual(codes, ["PI_AUTO_COMPACTION_STREAM_INTERRUPTED", "PI_AUTO_COMPACTION_TURN_CONTINUED"]);
-});
-
-test("#1686 a native reply after interrupted compaction still needs the normal completion gate", async () => {
-  const { runtime, processes } = fakeRuntime({ turnFrames: [
-    [completed, threshold, summaryFailure(), nextTurn, reply, settled],
-    [reply, settled],
-  ] });
-  const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "initial",
-    nudgeMessage: "ordinary completion check", completionGate: () => processes[0]!.commands.length === 3 });
-  assert.equal(result.terminalOutcome, "success");
-  assert.equal(processes[0]!.commands[2]?.message, "ordinary completion check");
-});
-
 const failedSummary = summaryFailure();
 for (const [scenario, frames, expected] of [
+  ["null result", [completed, threshold, { ...failedSummary, result: null }, nextTurn, reply, settled], /Auto-compaction failed/],
   ["no paired start", [completed, failedSummary, nextTurn, reply, settled], /Auto-compaction failed/],
   ["stale response", [completed, threshold, failedSummary, reply, settled], /Auto-compaction failed/],
   ["incomplete tool", [completed, threshold, failedSummary, nextTurn, { type: "message_end",
@@ -759,8 +743,8 @@ for (const [scenario, frames, expected] of [
   ["other error", [completed, threshold, { ...failedSummary, errorMessage: "Auto-compaction failed: 403" }, nextTurn, reply, settled], /403/],
   ["thinking", [completed, threshold, failedSummary, nextTurn, { type: "message_end", message: thinkingWithRawXmlMessage }, settled], /Auto-compaction failed/],
   ["subsequent failure", [completed, threshold, failedSummary, nextTurn, { type: "message_end",
-    message: { ...failedMessage, errorMessage: "403 Forbidden" } }, settled], /403 Forbidden/],
-  ["cancelled", [completed, threshold, failedSummary, nextTurn, { ...settled, aborted: true }], /Pi agent aborted/],
+    message: { ...failedMessage, errorMessage: "403 Forbidden" } }, settled], /Auto-compaction failed/],
+  ["cancelled", [completed, threshold, failedSummary, nextTurn, { ...settled, aborted: true }], /Auto-compaction failed/],
 ] as const) {
   test(`#1686 no false success or extra input on ${scenario}`, { timeout: 5000 }, async () => {
     const { runtime, processes } = fakeRuntime({ turnFrames: [frames] });
@@ -818,9 +802,8 @@ const interrupted = [
   { type: "agent_end", willRetry: false },
   { type: "agent_settled", aborted: false },
 ];
-const verified = { allowed: true, streamVerified: true } as const;
 
-test("#1684 after settlement a new turn continues the same session, without replaying the prompt or earlier tools", async () => {
+test("#1695 after settlement malformed SSE is diagnostic only, even with prior completed tools", async () => {
   const { runtime, processes } = fakeRuntime({ turnFrames: [[
     { type: "tool_execution_start", toolCallId: "one", toolName: "read", args: {} },
     { type: "tool_execution_end", toolCallId: "one", toolName: "read", result: "previous work" },
@@ -831,32 +814,23 @@ test("#1684 after settlement a new turn continues the same session, without repl
   const events: Record<string, unknown>[] = [];
   const checks: unknown[] = [];
   const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "original-private",
-    recoveryGuard: kind => { checks.push(kind); return verified; },
+    recoveryGuard: () => { checks.push(true); return { allowed: true }; },
     completionGate: () => processes[0]!.commands.length >= 3, onEvent: event => events.push(event) });
-  assert.deepEqual(checks, ["stream_interrupted"]);
+  assert.deepEqual(checks, []);
   assert.equal(processes.length, 1);
-  assert.deepEqual(processes[0]!.commands.map(c => c.type), ["get_state", "prompt", "prompt"]);
-  const followup = String(processes[0]!.commands[2]?.message);
-  assert.match(followup, /只继续未完成的步骤/);
-  assert.doesNotMatch(followup, /original-private|partial|previous work/);
+  assert.deepEqual(processes[0]!.commands.map(c => c.type), ["get_state", "prompt"]);
+  assert.equal(processes[0]!.stdinClosed, true);
   assert.equal(events.filter(e => e.type === "tool.call.started").length, 1);
-  assert.equal(events.filter(e => e.code === "PI_STREAM_CONTINUATION_SENT").length, 1);
-  assert.equal(result.terminalOutcome, "success");
-  assert.equal(result.text, "recovered");
-  assert.equal(result.error, undefined);
-});
-
-test("#1684 repeated interruption stops after one new turn, preserving original error", async () => {
-  const { runtime, processes } = fakeRuntime({ turnFrames: [interrupted, interrupted] });
-  const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "initial",
-    recoveryGuard: () => verified, completionGate: () => false });
-  assert.equal(processes.length, 1);
-  assert.equal(processes[0]!.commands.length, 3);
+  const diag = events.filter(e => e.code === "PI_RESPONSE_STREAM_INTERRUPTED");
+  assert.equal(diag.length, 1);
+  assert.equal(diag[0]!.execution, "unknown");
+  assert.equal(diag[0]!.usage, "unknown");
+  assert.doesNotMatch(JSON.stringify(diag), /original-private|partial|previous work/);
   assert.equal(result.terminalOutcome, "failure");
   assert.match(result.error ?? "", /malformed server-sent event JSON/);
 });
 
-for (const scenario of ["missing", "generic", "denied", "cancel", "accepted", "guard_error", "tool", "tool_partial",
+for (const scenario of ["missing", "accepted", "tool", "tool_partial",
   "aborted", "process", "wrong_error", "compaction", "update_only", "read_only", "tool_in_message"] as const) {
   test(`#1684 no continuation for ${scenario}`, { timeout: 5000 }, async () => {
     const frames: Record<string, unknown>[] = [...interrupted];
@@ -869,19 +843,11 @@ for (const scenario of ["missing", "generic", "denied", "cancel", "accepted", "g
     if (scenario === "compaction") frames.unshift({ type: "compaction_end", errorMessage: malformed.errorMessage });
     if (scenario === "update_only") frames.splice(1, 1);
     const { runtime, processes } = fakeRuntime({ turnFrames: [frames] });
-    let accepted = false;
     const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "initial",
       readOnlyConversation: scenario === "read_only" ? true : undefined,
-      completionGate: scenario === "read_only" ? undefined : () => accepted,
-      recoveryGuard: scenario === "missing" ? undefined : async () => {
-        if (scenario === "guard_error") throw new Error("private database error");
-        if (scenario === "accepted") accepted = true;
-        if (scenario === "generic") return { allowed: true };
-        if (scenario === "denied" || scenario === "cancel") return { allowed: false, reason: scenario };
-        return verified;
-      } });
+      completionGate: scenario === "read_only" ? undefined : () => scenario === "accepted",
+      recoveryGuard: scenario === "missing" ? undefined : () => ({ allowed: true }) });
     assert.equal(processes[0]!.commands.length, 2);
     assert.equal(result.terminalOutcome, "failure");
-    assert.doesNotMatch(result.error ?? "", /private database error/);
   });
 }
