@@ -1,7 +1,7 @@
 import { Check, DownloadSimple, FileArrowUp, PencilSimple, SpinnerGap, Trash, X } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { api, AssetReadError, type SavedAsset, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPreview } from "../api";
+import { api, AssetReadError, AssetUnavailableError, type SavedAsset, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPreview } from "../api";
 import { facetText, formatBytes, needsAssetReview, versionResult, writeFailure } from "../shared-asset-display";
 import { AssetClassificationView } from "./AssetClassificationView";
 import { usePendingClassification } from "../usePendingClassification";
@@ -30,7 +30,7 @@ export function SharedAssetDetailDrawer({
   initialEditing?: boolean;
   initialPreview?: boolean;
   onClose: () => void;
-  onRefresh: (clearDirectory?: boolean) => void;
+  onRefresh: (unavailable?: AssetReadError) => void;
   onUpdated: (updated: SharedAsset) => void;
   onDeleted: (result: SharedAssetDeleteResult) => void;
 }) {
@@ -73,7 +73,11 @@ export function SharedAssetDetailDrawer({
         setDetails(res);
         setDraftSummary(res.labels_json.summary ?? "");
       })
-      .catch((err) => { if (active) setReadError(AssetReadError.from(err)); })
+      .catch((err) => {
+        if (!active) return;
+        if (err instanceof AssetUnavailableError) onRefresh(err);
+        else setReadError(AssetReadError.from(err));
+      })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; controller.abort(); };
   }, [row.id, retry]);
@@ -90,6 +94,7 @@ export function SharedAssetDetailDrawer({
       })
       .catch((err) => {
         if (!active) return;
+        if (err instanceof AssetUnavailableError) return onRefresh(err);
         setWantBody(false);
         setBodyError(AssetReadError.from(err));
       });
@@ -102,6 +107,7 @@ export function SharedAssetDetailDrawer({
     heading.current?.focus({ preventScroll: true });
     return () => {
       // 采纳建议后，原来的文件可能已移出筛选结果。
+      if (document.activeElement !== document.body) return;
       if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
       else directory?.querySelector<HTMLInputElement>(".asset-search input")?.focus({ preventScroll: true });
     };
@@ -138,7 +144,7 @@ export function SharedAssetDetailDrawer({
       const failure = AssetReadError.from(err);
       if (failure.action === "retry") return;
       if (failure.action === "refresh") setReadError(failure);
-      else { onClose(); onRefresh(true); }
+      else onRefresh(failure);
     }
   });
 
@@ -194,7 +200,8 @@ export function SharedAssetDetailDrawer({
       setError(""); setReadError(null); setConflict(false); setReviewing(mode !== "view" && (!readBody || changedSummary));
       onRefresh();
     } catch (err) {
-      setError(AssetReadError.from(err).message);
+      if (err instanceof AssetUnavailableError) onRefresh(err);
+      else setError(AssetReadError.from(err).message);
     } finally { setSaving(false); }
   }
 
@@ -204,6 +211,7 @@ export function SharedAssetDetailDrawer({
     setError(""); setNotice("");
     try {
       const updated = await write();
+      if (!panel.current) return;
       selectMode("view");
       setDetails(updated);
       if (updated.version_id !== details.version_id) {
@@ -233,6 +241,7 @@ export function SharedAssetDetailDrawer({
     setReadError(null);
     try { await api.downloadSharedAsset(asset); }
     catch (err) {
+      if (err instanceof AssetUnavailableError) return onRefresh(err);
       const failure = AssetReadError.from(err);
       if (failure.action !== "retry") setPreview(null);
       setReadError(failure);

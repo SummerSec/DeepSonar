@@ -1,10 +1,10 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { FileArrowUp } from "@phosphor-icons/react";
-import { api, AssetReadError, type AssetVersionGuard, type SavedAsset } from "../api";
+import { api, AssetReadError, AssetUnavailableError, type AssetVersionGuard, type SavedAsset } from "../api";
 import { AssetWriteError, formatBytes, needsAssetReview, versionResult, writeFailure } from "../shared-asset-display";
 
 export function SharedAssetUpload({ projectId, busy, setBusy, onStart, onSaved, onReviewed }: {
-  onStart: () => void; onReviewed: () => void;
+  onStart: () => void; onReviewed: (unavailable?: AssetUnavailableError, assetId?: string) => void;
   projectId: string | null; busy: boolean; setBusy: (value: boolean) => void; onSaved: (message: string) => void;
 }) {
   const picker = useRef<HTMLInputElement>(null);
@@ -50,8 +50,12 @@ export function SharedAssetUpload({ projectId, busy, setBusy, onStart, onSaved, 
       onReviewed();
       setConflict(false);
       setError("");
-    } catch (err) { setError(AssetReadError.from(err).message); }
-    finally { setBusy(false); }
+    } catch (err) {
+      if (err instanceof AssetUnavailableError) {
+        resetTarget();
+        onReviewed(err, target.id);
+      } else setError(AssetReadError.from(err).message);
+    } finally { setBusy(false); }
   }
 
   async function submit(target?: AssetVersionGuard) {

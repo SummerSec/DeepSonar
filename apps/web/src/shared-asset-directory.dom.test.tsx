@@ -303,6 +303,177 @@ function directoryPage(ids: string[], offset: number, revision: string) {
   };
 }
 
+for (const [action, status] of [["详情", 401], ["预览", 403], ["行内下载", 403], ["抽屉下载", 403], ["刷新正文", 403]] as const) {
+  test(`${action}确认不能读取时清空旧目录，不再显示文件名、摘要、正文或数量`, async t => {
+    const { root, document, click } = await setup(t);
+    const { FindingSharedAssets } = await import("./SharedAssetsPanel");
+    const page = directoryPage(["插画"], 0, "a");
+    const file = { ...page.items[0], labels_json: { summary: "旧摘要" }, content: "旧正文" };
+    const list = t.mock.method(api, "findingSharedAssets", async () => ({ ...page, items: [file] }));
+    const reads: string[] = [];
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      reads.push(url);
+      if (url.endsWith("/插画") && action !== "详情") return Response.json(file);
+      if (url.endsWith("/preview")) {
+        if (action === "抽屉下载") return Response.json(file);
+        if (action === "刷新正文" && reads.length === 2) return Response.json({ ...file, version: 2 });
+      }
+      return Response.json({}, { status });
+    });
+    await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
+    assert.match(document.body.textContent!, /旧摘要/);
+    if (action === "详情") {
+      const row = document.querySelector<HTMLButtonElement>("[data-asset-id]")!;
+      await act(async () => { row.focus(); row.click(); });
+    } else if (action === "行内下载") await click("下载 展册/插画.txt");
+    else {
+      await click("预览 展册/插画.txt");
+      if (action === "抽屉下载") {
+        assert.match(document.querySelector('[role="dialog"]')!.textContent!, /旧正文/);
+        await click("下载");
+      }
+      if (action === "刷新正文") await click("刷新并读取正文");
+    }
+    assert.match(document.body.textContent!, status === 401 ? /登录已失效/ : /无权查看/);
+    assert.doesNotMatch(document.body.textContent!, /插画|旧摘要|旧正文|个文件|仍显示|重试/);
+    assert.ok(!document.querySelector('[role="dialog"], [data-asset-row]'));
+    assert.ok(document.activeElement === document.querySelector('[role="alert"]'));
+    assert.equal(list.mock.callCount(), 1);
+    assert.equal(reads.length, { 详情: 1, 预览: 2, 行内下载: 1, 抽屉下载: 3, 刷新正文: 4 }[action]);
+  });
+}
+
+for (const [status, error, reason] of [[404, "", /找不到/], [410, "", /找不到/],
+  [409, "asset_archived", /已归档/], [409, "asset_quarantined", /已隔离/]] as const) {
+  test(`单份文件不可见（${error || status}）时关闭详情，重新核对仍可见的列表`, async t => {
+    const { root, document, click } = await setup(t);
+    const { FindingSharedAssets } = await import("./SharedAssetsPanel");
+    const list = t.mock.method(api, "findingSharedAssets", async () => directoryPage(["封面"], 0, "b"));
+    list.mock.mockImplementationOnce(async () => directoryPage(["插画", "封面"], 0, "a"));
+    const read = t.mock.method(globalThis, "fetch", async () => Response.json({ error }, { status }));
+    await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
+    await click("预览 展册/插画.txt");
+    assert.ok(!document.querySelector('[role="dialog"]'));
+    assert.doesNotMatch(document.body.textContent!, /插画|共 2 个文件/);
+    assert.match(document.body.textContent!, /封面/);
+    assert.match(document.body.textContent!, reason);
+    assert.equal(list.mock.callCount(), 2);
+    assert.equal(read.mock.callCount(), 1);
+  });
+}
+
+test("内容校验不一致只停正文，仍能查看说明和目录", async t => {
+  const { root, document, click } = await setup(t);
+  const { FindingSharedAssets } = await import("./SharedAssetsPanel");
+  const page = directoryPage(["插画"], 0, "a");
+  const list = t.mock.method(api, "findingSharedAssets", async () => page);
+  t.mock.method(globalThis, "fetch", async (url: string) => url.endsWith("/preview")
+    ? Response.json({ error: "asset_integrity_mismatch" }, { status: 409 }) : Response.json(page.items[0]));
+  await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
+  await click("预览 展册/插画.txt");
+  assert.match(document.querySelector('[role="dialog"]')!.textContent!, /内容校验不一致/);
+  assert.match(document.querySelector("[data-asset-row]")!.textContent!, /插画/);
+  assert.equal(list.mock.callCount(), 1);
+});
+
+test("确认失权后，先前的翻页成功也不能恢复文件或数量", async t => {
+  const { root, document, click } = await setup(t);
+  const { FindingSharedAssets } = await import("./SharedAssetsPanel");
+  const ids = Array.from({ length: 51 }, (_, i) => String(i));
+  let finish!: () => void;
+  const list = t.mock.method(api, "findingSharedAssets", async () => {
+    await new Promise<void>(resolve => { finish = resolve; });
+    return directoryPage(ids, 50, "a");
+  });
+  list.mock.mockImplementationOnce(async () => directoryPage(ids, 0, "a"));
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 403 }));
+  await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
+  await click("加载更多");
+  await click("下载 展册/0.txt");
+  assert.match(document.body.textContent!, /无权查看/);
+  await act(async () => finish());
+  assert.doesNotMatch(document.body.textContent!, /展册|个文件|加载中|重试/);
+  assert.equal(document.activeElement?.getAttribute("role"), "alert");
+  assert.equal(list.mock.callCount(), 2);
+});
+
+test("另一份文件的下载迟到才报归档，不关闭正在阅读的文件或移走焦点", async t => {
+  const { root, document, click } = await setup(t);
+  const { FindingSharedAssets } = await import("./SharedAssetsPanel");
+  const page = directoryPage(["封面"], 0, "b");
+  const list = t.mock.method(api, "findingSharedAssets", async () => page);
+  list.mock.mockImplementationOnce(async () => directoryPage(["插画", "封面"], 0, "a"));
+  let finish!: () => void;
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (!url.endsWith("/content")) return Response.json(page.items[0]);
+    await new Promise<void>(resolve => { finish = resolve; });
+    return Response.json({ error: "asset_archived" }, { status: 409 });
+  });
+  await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
+  await click("下载 展册/插画.txt");
+  const row = document.querySelectorAll<HTMLButtonElement>("[data-asset-id]")[1];
+  await act(async () => { row.focus(); row.click(); });
+  const heading = document.activeElement;
+  assert.equal(heading?.textContent, "展册/封面.txt");
+  await act(async () => finish());
+  assert.doesNotMatch(document.body.textContent!, /插画/);
+  assert.ok(document.activeElement === heading);
+  assert.match(document.querySelector('[role="dialog"]')!.textContent!, /封面/);
+});
+
+test("同名文件核对时失权，清除旧版号和上传入口，不重发上传", async t => {
+  const { root, dom, document, click } = await setup(t);
+  const { AuthProvider } = await import("./auth");
+  const { SharedAssetsPanel } = await import("./SharedAssetsPanel");
+  t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
+  t.mock.method(api, "platformSharedAssets", async () => directoryPage(["插画"], 0, "a"));
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    requests.push(init.method ?? "GET");
+    if (url.endsWith("/versions")) return Response.json({ error: "asset_version_conflict" }, { status: 409 });
+    if (init.method === "POST") return Response.json({ error: "immutable_asset_key_exists", asset_id: "插画",
+      current_version: 7, metadata_etag: "etag" }, { status: 409 });
+    return new Response(null, { status: 403 });
+  });
+  await act(async () => root.render(<AuthProvider><SharedAssetsPanel projectId={null} /></AuthProvider>));
+  const picker = document.querySelector<HTMLInputElement>("input[type=file]")!;
+  await act(async () => {
+    Object.defineProperty(picker, "files", { value: [new dom.window.File(["说明"], "插画.txt")] });
+    picker.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  });
+  await click("上传");
+  assert.match(document.body.textContent!, /同名文件已有第 7 版/);
+  await click("作为新版本上传");
+  await click("查看最新内容");
+  assert.match(document.body.textContent!, /无权查看/);
+  assert.doesNotMatch(document.body.textContent!, /插画|第 7 版|上传文件|个文件/);
+  assert.equal(document.activeElement?.getAttribute("role"), "alert");
+  assert.deepEqual(requests, ["POST", "POST", "GET"]);
+});
+
+test("只拒绝写入时仍保留摘要草稿和可读目录", async t => {
+  const { root, dom, document, click } = await setup(t);
+  const { AuthProvider } = await import("./auth");
+  const { SharedAssetsPanel } = await import("./SharedAssetsPanel");
+  const page = directoryPage(["封面"], 0, "a");
+  t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
+  t.mock.method(api, "platformSharedAssets", async () => page);
+  t.mock.method(api, "sharedAssetDetails", async () => page.items[0]);
+  const write = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 403 }));
+  await act(async () => root.render(<AuthProvider><SharedAssetsPanel projectId={null} /></AuthProvider>));
+  await click("编辑 展册/封面.txt");
+  const field = document.querySelector<HTMLInputElement>('input[placeholder^="简述文件"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(field, "未提交的草稿");
+    field.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  await click("保存修改");
+  assert.equal(write.mock.callCount(), 1);
+  assert.ok(field.isConnected);
+  assert.equal(field.value, "未提交的草稿");
+  assert.match(document.querySelector("[data-asset-row]")!.textContent!, /封面/);
+});
+
 for (const change of ["页首新增", "页首移除", "等量替换", "移除上页末行", "清空"]) {
   test(`两次分页之间${change}，按原条件取回完整结果`, async t => {
     const { root, button, click, document } = await setup(t);

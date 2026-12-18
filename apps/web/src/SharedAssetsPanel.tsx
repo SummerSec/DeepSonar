@@ -3,7 +3,7 @@ import { assetFacets } from "@deepsonar/shared-types";
 import { AssetDirectoryFilters } from "./components/AssetDirectoryFilters";
 import { SharedAssetUpload } from "./components/SharedAssetUpload";
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
-import { api, AssetReadError, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPolicy, type SharedAssetFilter } from "./api";
+import { api, AssetReadError, AssetUnavailableError, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPolicy, type SharedAssetFilter } from "./api";
 import { PAGE_SIZE, readAssetWindow, type AssetWindow, type PageAction } from "./shared-asset-directory";
 import { facetText, formatBytes } from "./shared-asset-display";
 import { useAuth } from "./auth";
@@ -30,7 +30,7 @@ function AssetRows({
   pendingDeleteId: string | null;
   busy: boolean;
   onInspect: (asset: SharedAsset, preview?: boolean) => void;
-  onRefresh: () => void;
+  onRefresh: (unavailable?: AssetUnavailableError, assetId?: string) => void;
   onEdit?: (asset: SharedAsset) => void;
   onRequestDelete?: (asset: SharedAsset) => void;
   onConfirmDelete?: (asset: SharedAsset) => void;
@@ -45,7 +45,8 @@ function AssetRows({
     try {
       await api.downloadSharedAsset(asset);
     } catch (err) {
-      setDownloadError({ versionId: asset.version_id, error: AssetReadError.from(err) });
+      if (err instanceof AssetUnavailableError) onRefresh(err, asset.id);
+      else setDownloadError({ versionId: asset.version_id, error: AssetReadError.from(err) });
     } finally {
       setDownloading(null);
     }
@@ -252,10 +253,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
       const losingPager = active instanceof HTMLElement && active.dataset.assetPage && active.dataset.assetPage !== retry && section.current?.contains(active);
       const losingRow = !failure.action && active?.closest("[data-asset-row]") && section.current?.contains(active);
       if (active && (losingPager || losingRow)) focusNext.current = { from: active };
-      if (!failure.action) {
-        setDirectory(null);
-        setSelected(null); setPendingDeleteId(null); setError(null); setNotice(null);
-      }
+      if (!failure.action) clearDirectory();
     } finally { if (request.current === id) setLoading(false); }
   }
 
@@ -268,7 +266,8 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
   useLayoutEffect(() => {
     const next = focusNext.current;
     focusNext.current = null;
-    if (!next || (document.activeElement !== document.body && document.activeElement !== next.from)) return;
+    // 只在焦点随旧内容消失时接管。主动翻页需按版本接续到目标行。
+    if (!next || (document.activeElement !== document.body && (!next.id || document.activeElement !== next.from))) return;
     const target = next.id ? section.current?.querySelector<HTMLButtonElement>(`[data-asset-id="${next.id}"]`) : null;
     (target ?? directoryError.current ?? section.current?.querySelector<HTMLInputElement>(".asset-search input"))?.focus({ preventScroll: true });
     // 只有主动翻页才滚动。原位置消失时同时露出新范围说明和第一行。
@@ -279,7 +278,32 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
     }
   }, [assets, loadError]);
 
+  function clearDirectory(removedId?: string) {
+    setDirectory(null);
+    setSelected(current => removedId && current?.asset.id !== removedId ? current : null);
+    setPendingDeleteId(null);
+    setError(null);
+    setNotice(null);
+  }
+
   function refresh() { setReload({}); }
+  function refreshFile(unavailable?: AssetReadError, assetId?: string) {
+    if (!unavailable) return refresh();
+    // 旧分页即使稍后成功，也不能把已失权的内容放回页面。
+    request.current++;
+    const denied = unavailable instanceof AssetUnavailableError && unavailable.scope === "directory";
+    const active = document.activeElement;
+    if (active) focusNext.current = { from: active };
+    clearDirectory(denied ? undefined : assetId);
+    setRetryPage(null);
+    if (denied) {
+      setLoadError(unavailable);
+      setLoading(false);
+    } else {
+      setError(unavailable.message);
+      refresh();
+    }
+  }
   function saved(message: string) {
     setNotice(message);
     setError(null);
@@ -362,8 +386,8 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
         {policyError && <div role="alert" className="ds-inline-alert">
           暂时无法确认平台共享数据是否启用。<button type="button" className="ds-chip-btn" onClick={refresh}>重新加载</button>
         </div>}
-        {writable && <SharedAssetUpload projectId={projectId} busy={busy} setBusy={setBusy} onSaved={saved}
-          onReviewed={refresh} onStart={() => { setNotice(null); setError(null); }} />}
+        {writable && !(loadError instanceof AssetUnavailableError) && <SharedAssetUpload projectId={projectId} busy={busy} setBusy={setBusy} onSaved={saved}
+          onReviewed={refreshFile} onStart={() => { setNotice(null); setError(null); }} />}
         {error && <div role="alert" className="ds-inline-alert">{error}</div>}
         {notice && <div role="status" className="flex items-center justify-between gap-2 break-all text-[13px]">
           {notice}<button type="button" aria-label="关闭提示" className="ds-chip-btn" onClick={() => setNotice(null)}><X size={14} /></button>
@@ -384,7 +408,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
         </p>}
         <AssetRows assets={assets} writable={writable} pendingDeleteId={pendingDeleteId} busy={busy}
           rowError={retryAt ? { id: retryAt, content: failure } : undefined}
-          onRefresh={refresh} onInspect={(asset, preview) => setSelected({ asset, editing: false, preview })}
+          onRefresh={refreshFile} onInspect={(asset, preview) => setSelected({ asset, editing: false, preview })}
           onEdit={(asset) => setSelected({ asset, editing: true })}
           onRequestDelete={(asset) => setPendingDeleteId((cur) => cur === asset.id ? null : asset.id)}
           onConfirmDelete={(asset) => void remove(asset)} onCancelDelete={() => setPendingDeleteId(null)} />
@@ -401,10 +425,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
       </div>
       {selected && <SharedAssetDetailDrawer
         asset={selected.asset} writable={writable} initialEditing={selected.editing} initialPreview={selected.preview}
-        onRefresh={(clear) => {
-          if (clear) { setDirectory(null); setPendingDeleteId(null); setNotice(null); }
-          refresh();
-        }}
+        onRefresh={failure => refreshFile(failure, selected.asset.id)}
         onClose={() => setSelected(null)}
         onUpdated={(updated) => { setSelected({ asset: updated, editing: false }); setReload({ assetId: updated.id }); }}
         onDeleted={(res) => deleted(selected.asset, res)} />}

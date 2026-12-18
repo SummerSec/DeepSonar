@@ -284,6 +284,11 @@ export class AssetReadError extends Error {
   }
 }
 
+// 原件校验失败不影响元数据可见性。只有明确失权或文件下架才清理旧结果。
+export class AssetUnavailableError extends AssetReadError {
+  constructor(message: string, readonly scope: "directory" | "file") { super(message); }
+}
+
 async function readReportPart(reportId: string, part: "citations" | "markdown", signal: AbortSignal) {
   const res = await fetch(`/api/reports/${encodeURIComponent(reportId)}/${part}`, { headers: authHeaders(), cache: "no-store", signal });
   if (res.ok) return res;
@@ -296,16 +301,16 @@ async function readReportPart(reportId: string, part: "citations" | "markdown", 
 async function readAsset(path: string, signal?: AbortSignal): Promise<Response> {
   const res = await fetch(`/api${path}`, { headers: authHeaders(), cache: "no-store", signal });
   if (res.ok) return res;
-  if (res.status === 401) throw new AssetReadError("登录已失效，请重新登录。");
-  if (res.status === 403) throw new AssetReadError("当前账号无权查看此文件。");
-  if (res.status === 404) throw new AssetReadError("找不到对应的文件记录。");
+  if (res.status === 401) throw new AssetUnavailableError("登录已失效，请重新登录。", "directory");
+  if (res.status === 403) throw new AssetUnavailableError("当前账号无权查看此文件。", "directory");
+  if (res.status === 404 || res.status === 410) throw new AssetUnavailableError("找不到对应的文件记录。", "file");
   const body = await res.json().catch(() => null);
   switch (body?.error) {
     case "asset_read_busy": throw new AssetReadError("文件读取繁忙，请稍后重试。", "retry");
     case "asset_version_conflict": throw new AssetReadError("文件已更新，请刷新目录后重新选择。", "refresh");
     case "asset_integrity_mismatch": throw new AssetReadError("内容校验不一致，已停止读取。请联系项目管理员。");
-    case "asset_quarantined": throw new AssetReadError("文件已隔离，暂时无法查看或下载。");
-    case "asset_archived": throw new AssetReadError("文件已归档。可从原消息或报告的引用查看。");
+    case "asset_quarantined": throw new AssetUnavailableError("文件已隔离，暂时无法查看或下载。", "file");
+    case "asset_archived": throw new AssetUnavailableError("文件已归档。可从原消息或报告的引用查看。", "file");
     default: throw new AssetReadError("暂时无法复查，请稍后重试。", "retry");
   }
 }
@@ -2200,8 +2205,8 @@ async function getTaskReport(path: string): Promise<TaskReport> {
 
 async function readDirectory(path: string, signal?: AbortSignal) {
   const res = await fetch(`/api${path}`, { headers: authHeaders(), cache: "no-store", signal });
-  if (res.status === 401 || res.status === 403) throw new AssetReadError("当前账号无权查看这个文件目录。");
-  if (res.status === 404 || res.status === 410) throw new AssetReadError("该文件目录已不可用。");
+  if (res.status === 401 || res.status === 403) throw new AssetUnavailableError("当前账号无权查看这个文件目录。", "directory");
+  if (res.status === 404 || res.status === 410) throw new AssetUnavailableError("该文件目录已不可用。", "directory");
   if (!res.ok) {
     const temporary = res.status === 408 || res.status === 429 || res.status >= 500;
     throw new AssetReadError(temporary ? "目录暂时无法加载。" : "无法读取当前目录，请检查筛选条件。", temporary ? "retry" : undefined);
