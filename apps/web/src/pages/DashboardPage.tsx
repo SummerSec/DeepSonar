@@ -163,6 +163,16 @@ export function DashboardPage() {
     setPendingQueueFocusTab(null);
   }, [pendingQueueFocusTab, activeTab]);
 
+  function scrollQueueIntoView() {
+    const reducedMotion = typeof window !== "undefined"
+      && typeof window.matchMedia === "function"
+      && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    signalsRef.current?.scrollIntoView?.({
+      behavior: reducedMotion ? "auto" : "smooth",
+      block: "nearest",
+    });
+  }
+
   function handleSelectKpi(selection: DashboardKpiSelection, options?: { focusQueue?: boolean }) {
     setSelectedKpi(selection);
     const targetTab: DashboardSignalTab = selection === "failed_jobs" ? "jobs" : selection;
@@ -177,7 +187,7 @@ export function DashboardPage() {
       setUserTab(selection);
       setSliceFilter(null);
     }
-    signalsRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    scrollQueueIntoView();
     if (options?.focusQueue) setPendingQueueFocusTab(targetTab);
   }
 
@@ -194,7 +204,7 @@ export function DashboardPage() {
         ? null
         : { group, key, label }
     ));
-    signalsRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    scrollQueueIntoView();
   }
 
   const distributionGroups = useMemo<SegmentedDistributionGroup[]>(() => {

@@ -256,21 +256,21 @@ test("DashboardKeySignals tablist supports roving tabIndex, Arrow/Home/End keys,
 
     const assertPanelWired = (expectedIndex: number) => {
       const list = tabs();
-      const current = list[expectedIndex]!;
-      assert.equal(current.getAttribute("aria-selected"), "true");
-      assert.equal(current.getAttribute("tabindex"), "0");
       for (let i = 0; i < list.length; i += 1) {
-        if (i !== expectedIndex) {
-          assert.equal(list[i]!.getAttribute("aria-selected"), "false");
-          assert.equal(list[i]!.getAttribute("tabindex"), "-1");
-        }
+        const tab = list[i]!;
+        const isCurrent = i === expectedIndex;
+        assert.equal(tab.getAttribute("aria-selected"), isCurrent ? "true" : "false");
+        assert.equal(tab.getAttribute("tabindex"), isCurrent ? "0" : "-1");
+        const panelId = tab.getAttribute("aria-controls");
+        assert.ok(panelId, `tab ${i} must declare aria-controls`);
+        const panel = doc.getElementById(panelId);
+        assert.ok(panel, `tab ${i} aria-controls (${panelId}) must resolve to a mounted tabpanel`);
+        assert.equal(panel.getAttribute("role"), "tabpanel");
+        assert.equal(panel.getAttribute("aria-labelledby"), tab.id);
+        assert.equal(panel.hidden, !isCurrent, `only active tabpanel (${expectedIndex}) may be visible`);
+        assert.equal(panel.classList.contains("hidden"), !isCurrent, "inactive tabpanel must apply display:none class to prevent grid/flex override");
+        assert.equal(panel.getAttribute("tabindex"), isCurrent ? "0" : null);
       }
-      const panelId = current.getAttribute("aria-controls");
-      assert.ok(panelId, "active tab must declare aria-controls");
-      const panel = doc.getElementById(panelId);
-      assert.ok(panel, "controlled tabpanel must render");
-      assert.equal(panel.getAttribute("role"), "tabpanel");
-      assert.equal(panel.getAttribute("aria-labelledby"), current.id);
     };
 
     assertPanelWired(0);
@@ -405,6 +405,25 @@ test("DashboardPage keyboard activation from KPI jumps into queue tablist and sw
   });
 
   const doc = env.dom.window.document;
+  const scrollCalls: Array<ScrollIntoViewOptions | boolean | undefined> = [];
+  let reducedMotion = true;
+  Object.defineProperty(env.dom.window, "matchMedia", {
+    configurable: true,
+    writable: true,
+    value: (query: string) => ({
+      matches: query.includes("prefers-reduced-motion: reduce") ? reducedMotion : false,
+      media: query,
+      addEventListener() {},
+      removeEventListener() {},
+    }),
+  });
+  Object.defineProperty(env.dom.window.HTMLElement.prototype, "scrollIntoView", {
+    configurable: true,
+    writable: true,
+    value(options?: ScrollIntoViewOptions | boolean) {
+      scrollCalls.push(options);
+    },
+  });
   const root = createRoot(doc.getElementById("root")!);
 
   try {
@@ -423,27 +442,45 @@ test("DashboardPage keyboard activation from KPI jumps into queue tablist and sw
     assert.equal(kpiButtons.length, 4);
     const highRiskKpi = kpiButtons[0]!;
     await act(async () => { highRiskKpi.focus(); });
-    // detail === 0 models keyboard Enter/Space activation on a native button.
+    // Reduced-motion mode: keyboard Enter/Space activation must use non-animated scroll ("auto").
     await act(async () => {
       highRiskKpi.dispatchEvent(new env.dom.window.MouseEvent("click", { bubbles: true, cancelable: true, detail: 0 }));
     });
+    assert.deepEqual(scrollCalls.at(-1), { behavior: "auto", block: "nearest" });
 
     const activeTab = doc.activeElement as HTMLButtonElement | null;
     assert.equal(activeTab?.getAttribute("role"), "tab", "keyboard KPI activation must move focus into queue tablist");
     assert.equal(activeTab?.getAttribute("aria-selected"), "true");
     assert.match(activeTab?.textContent ?? "", /高危未闭环/);
 
-    // From focused high_risk tab, ArrowRight switches to jobs tab and updates controlled tabpanel.
+    // Verify all 4 aria-controls references resolve even on full DashboardPage.
+    for (const tabBtn of doc.querySelectorAll<HTMLButtonElement>('[role="tablist"] [role="tab"]')) {
+      const panel = doc.getElementById(tabBtn.getAttribute("aria-controls") ?? "");
+      assert.ok(panel, "every tab aria-controls must resolve in DOM");
+      assert.equal(panel.getAttribute("role"), "tabpanel");
+    }
+
+    // Standard motion mode: scrollIntoView may use smooth scrolling.
+    reducedMotion = false;
     await act(async () => {
-      activeTab?.dispatchEvent(new env.dom.window.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+      kpiButtons[1]!.dispatchEvent(new env.dom.window.MouseEvent("click", { bubbles: true, cancelable: true, detail: 0 }));
+    });
+    assert.deepEqual(scrollCalls.at(-1), { behavior: "smooth", block: "nearest" });
+
+    // From focused attention tab, ArrowRight switches to high_risk tab and updates controlled tabpanel.
+    const focusedTab = doc.activeElement as HTMLButtonElement | null;
+    assert.equal(focusedTab?.getAttribute("role"), "tab");
+    await act(async () => {
+      focusedTab?.dispatchEvent(new env.dom.window.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
     });
     const nextTab = doc.activeElement as HTMLButtonElement | null;
     assert.equal(nextTab?.getAttribute("role"), "tab");
     assert.equal(nextTab?.getAttribute("aria-selected"), "true");
-    assert.match(nextTab?.textContent ?? "", /异常与活跃运行/);
+    assert.match(nextTab?.textContent ?? "", /高危未闭环/);
     const controlledPanel = doc.getElementById(nextTab?.getAttribute("aria-controls") ?? "");
     assert.equal(controlledPanel?.getAttribute("role"), "tabpanel");
     assert.equal(controlledPanel?.getAttribute("aria-labelledby"), nextTab?.id);
+    assert.equal(controlledPanel?.hidden, false);
   } finally {
     await act(async () => root.unmount());
     Object.assign(api, origApi);

@@ -201,7 +201,7 @@ export function DashboardUptimeStrip({
                 if (!handoffInFlightRef.current) setHandoffNotice(null);
               }}
               onBlur={(event) => {
-                if (!job || !event.currentTarget.isConnected) return;
+                if (!job || !event.currentTarget.isConnected || buttonMapRef.current.get(job.id) !== event.currentTarget) return;
                 const next = event.relatedTarget as Node | null;
                 if (next && groupRef.current?.contains(next)) return;
                 focusedJobIdRef.current = null;

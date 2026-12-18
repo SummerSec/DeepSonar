@@ -112,24 +112,44 @@ function PanelLink({ to, children }: { to: string; children: React.ReactNode }) 
   );
 }
 
+const TABPANEL_FOCUS =
+  "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]";
+
+function SignalTabPanel(props: {
+  active: boolean;
+  id: string;
+  labelledBy: string;
+  className: string;
+  children: React.ReactNode;
+}) {
+  const { active, id, labelledBy, className, children } = props;
+  return (
+    <div
+      id={id}
+      role="tabpanel"
+      aria-labelledby={labelledBy}
+      hidden={!active}
+      tabIndex={active ? 0 : undefined}
+      className={active ? `${className} ${TABPANEL_FOCUS}` : "hidden"}
+    >
+      {active ? children : null}
+    </div>
+  );
+}
+
 /** 保持悬停中的列表排序稳定：悬停时冻结行序，待移开或用户手动点刷新后再应用新排序。 */
 function useStableHoverOrder<T extends { id: string }>(items: readonly T[]) {
   const [hovered, setHovered] = useState(false);
   const frozenIdsRef = useRef<string[] | null>(null);
-
   const liveIds = useMemo(() => items.map((item) => item.id), [items]);
   const liveMap = useMemo(() => new Map(items.map((item) => [item.id, item])), [items]);
 
   const ordered = useMemo(() => {
     if (!hovered || !frozenIdsRef.current) return items;
     const result: T[] = [];
-    const used = new Set<string>();
     for (const id of frozenIdsRef.current) {
       const hit = liveMap.get(id);
-      if (hit) {
-        result.push(hit);
-        used.add(id);
-      }
+      if (hit) result.push(hit);
     }
     return result;
   }, [hovered, items, liveMap]);
@@ -140,23 +160,23 @@ function useStableHoverOrder<T extends { id: string }>(items: readonly T[]) {
     return liveIds.filter((id) => !frozen.has(id)).length;
   }, [hovered, liveIds]);
 
-  function onEnter() {
-    if (!hovered) {
+  return {
+    ordered,
+    pendingNewCount,
+    onEnter: () => {
+      if (!hovered) {
+        frozenIdsRef.current = liveIds;
+        setHovered(true);
+      }
+    },
+    onLeave: () => {
+      frozenIdsRef.current = null;
+      setHovered(false);
+    },
+    flushOrder: () => {
       frozenIdsRef.current = liveIds;
-      setHovered(true);
-    }
-  }
-
-  function onLeave() {
-    frozenIdsRef.current = null;
-    setHovered(false);
-  }
-
-  function flushOrder() {
-    frozenIdsRef.current = liveIds;
-  }
-
-  return { ordered, pendingNewCount, onEnter, onLeave, flushOrder };
+    },
+  };
 }
 
 export function DashboardKeySignals({
@@ -407,8 +427,7 @@ export function DashboardKeySignals({
         </div>
       </div>
 
-      {activeTab === "attention" && (
-        <div id={panelId("attention")} role="tabpanel" aria-labelledby={tabId("attention")} tabIndex={0} className="space-y-2.5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]">
+      <SignalTabPanel active={activeTab === "attention"} id={panelId("attention")} labelledBy={tabId("attention")} className="space-y-2.5">
           {windowSummary.hasOutsideWindowAttention && (
             <div className="ds-sb-alert-bar is-warn" role="status">
               <span className="ds-sb-alert-l">
@@ -444,44 +463,30 @@ export function DashboardKeySignals({
                     item.reason,
                     item.evidence_refs.slice(0, 2).map(formatEvidenceRef).join(" · "),
                   ].filter(Boolean).join(" · ");
+                  const rowContent = (
+                    <>
+                      <span className={`ds-sb-qico is-${meta.tone}`} aria-hidden="true">
+                        <KindIcon size={15} trigger="none" />
+                      </span>
+                      <span className="ds-sb-qmain">
+                        <span className="ds-sb-qtitle">{item.title}</span>
+                        <span className="ds-sb-qmeta">{metaLine}</span>
+                      </span>
+                    </>
+                  );
 
                   return (
                     <li key={item.id} className={`ds-sb-qrow${isSelected ? " is-selected" : ""}`}>
                       {target ? (
-                        <button
-                          type="button"
-                          className="ds-sb-qrow-hit"
-                          title={item.impact}
-                          onClick={() => onInspect(target)}
-                        >
-                          <span className={`ds-sb-qico is-${meta.tone}`} aria-hidden="true">
-                            <KindIcon size={15} trigger="none" />
-                          </span>
-                          <span className="ds-sb-qmain">
-                            <span className="ds-sb-qtitle">{item.title}</span>
-                            <span className="ds-sb-qmeta">{metaLine}</span>
-                          </span>
+                        <button type="button" className="ds-sb-qrow-hit" title={item.impact} onClick={() => onInspect(target)}>
+                          {rowContent}
                         </button>
                       ) : item.href ? (
                         <Link to={item.href} className="ds-sb-qrow-hit" title={item.impact}>
-                          <span className={`ds-sb-qico is-${meta.tone}`} aria-hidden="true">
-                            <KindIcon size={15} trigger="none" />
-                          </span>
-                          <span className="ds-sb-qmain">
-                            <span className="ds-sb-qtitle">{item.title}</span>
-                            <span className="ds-sb-qmeta">{metaLine}</span>
-                          </span>
+                          {rowContent}
                         </Link>
                       ) : (
-                        <div className="ds-sb-qrow-hit" title={item.impact}>
-                          <span className={`ds-sb-qico is-${meta.tone}`} aria-hidden="true">
-                            <KindIcon size={15} trigger="none" />
-                          </span>
-                          <span className="ds-sb-qmain">
-                            <span className="ds-sb-qtitle">{item.title}</span>
-                            <span className="ds-sb-qmeta">{metaLine}</span>
-                          </span>
-                        </div>
+                        <div className="ds-sb-qrow-hit" title={item.impact}>{rowContent}</div>
                       )}
 
                       <span className="ds-sb-qtags">
@@ -526,11 +531,9 @@ export function DashboardKeySignals({
               </span>
             </div>
           ) : null}
-        </div>
-      )}
+      </SignalTabPanel>
 
-      {activeTab === "high_risk" && (
-        <div id={panelId("high_risk")} role="tabpanel" aria-labelledby={tabId("high_risk")} tabIndex={0} className="space-y-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]">
+      <SignalTabPanel active={activeTab === "high_risk"} id={panelId("high_risk")} labelledBy={tabId("high_risk")} className="space-y-2">
           {ops?.findings.open_high_risk.truncated && !sliceFilter && (
             <div className="ds-sb-alert-bar is-warn" role="status">
               <span className="font-mono text-[12px]">
@@ -604,11 +607,9 @@ export function DashboardKeySignals({
               hint={sliceFilter ? "清除筛选后显示全部发现。" : "任务产出高危发现后会按严重度排在此处。"}
             />
           )}
-        </div>
-      )}
+      </SignalTabPanel>
 
-      {activeTab === "jobs" && (
-        <div id={panelId("jobs")} role="tabpanel" aria-labelledby={tabId("jobs")} tabIndex={0} className="space-y-2.5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]">
+      <SignalTabPanel active={activeTab === "jobs"} id={panelId("jobs")} labelledBy={tabId("jobs")} className="space-y-2.5">
           {ops && ops.jobs.failure_reasons.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5" aria-label="高频失败原因">
               {ops.jobs.failure_reasons.slice(0, 4).map((reason) => (
@@ -688,11 +689,9 @@ export function DashboardKeySignals({
               hint="清除筛选或前往全部运行查看完整记录。"
             />
           )}
-        </div>
-      )}
+      </SignalTabPanel>
 
-      {activeTab === "projects" && (
-        <div id={panelId("projects")} role="tabpanel" aria-labelledby={tabId("projects")} tabIndex={0} className="ds-sb-proj-split focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]">
+      <SignalTabPanel active={activeTab === "projects"} id={panelId("projects")} labelledBy={tabId("projects")} className="ds-sb-proj-split">
           <div className="min-w-0" aria-label="项目工作区">
             <div className="ds-sb-proj-col-head">
               <span>项目工作区</span>
@@ -771,8 +770,7 @@ export function DashboardKeySignals({
               <p className="py-6 text-[13px] text-[var(--text-muted)]">暂无活动记录</p>
             )}
           </div>
-        </div>
-      )}
+      </SignalTabPanel>
     </section>
   );
 }
