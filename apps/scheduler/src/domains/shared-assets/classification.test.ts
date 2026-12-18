@@ -3,8 +3,14 @@ import test from "node:test";
 import JSZip from "jszip";
 import { AssetClassificationChanges, assetEvidenceCodes, assetFormats } from "@deepsonar/shared-types";
 import { classificationDetail, effectiveSelection } from "./classification.js";
-import { ASSET_INSPECTION_MAX_BYTES, inspectAsset, unknownAsset } from "./recognition.js";
+import { ASSET_INSPECTION_MAX_BYTES, inspectAsset as inspect, unknownAsset } from "./recognition.js";
 import { buildOpenApiDocument } from "../../openapi.js";
+
+async function inspectAsset(bytes: Buffer) {
+  const observed = await inspect(bytes);
+  assert.ok(observed, "正常负载下应在预算内完成识别");
+  return observed;
+}
 
 const json = (value: object) => inspectAsset(Buffer.from(JSON.stringify(value)));
 const web = { name: "订单", start_url: "/orders", display: "browser" };
@@ -35,6 +41,55 @@ test("只根据文件结构建议分类，接口不推断产品领域，矛盾�
   assert.equal((await inspectAsset(Buffer.from([0xff, 0, 14]))).format, "binary");
   assert.equal((await inspectAsset(Buffer.alloc(ASSET_INSPECTION_MAX_BYTES + 1))).evidence, "limit");
   assert.equal((await inspectAsset(Buffer.from("AndroidManifest.xml\napplication/json"))).evidence, "unknown");
+});
+
+test("识别有独立截止时间，停止这一份后仍可处理下一份，互不串用结果", async t => {
+  const bytes = Buffer.from(JSON.stringify(web));
+  const timer = new AbortController();
+  const clock = t.mock.method(AbortSignal, "timeout", () => timer.signal);
+  const started = inspect(bytes);
+  // 让工作线程收到输入，再模拟本次时限耗尽，不依赖机器负载或真实等待。
+  await Promise.resolve();
+  timer.abort();
+  clock.mock.restore();
+  assert.deepEqual(await started, { ...unknownAsset(), evidence: "limit" });
+  assert.deepEqual((await json(api)).kinds, ["api"]);
+  const stop = new AbortController();
+  const cancelled = inspect(bytes, stop.signal);
+  await Promise.resolve();
+  stop.abort();
+  assert.equal(await cancelled, undefined);
+  assert.deepEqual((await json(web)).domains, ["web"]);
+  assert.deepEqual(bytes, Buffer.from(JSON.stringify(web)));
+});
+
+test("并发识别不无限缓存文件，繁忙时返回待补算，空闲后按原内容识别", async () => {
+  const batch = Array.from({ length: 16 }, (_, i) => inspect(Buffer.from(JSON.stringify(i % 2 ? api : web))));
+  const results = await Promise.all(batch);
+  assert.ok(results.includes(undefined));
+  assert.ok(results.some(Boolean));
+  results.forEach((item, i) => {
+    if (item) assert.equal(item.evidence, i % 2 ? "openapi" : "web_manifest");
+  });
+  assert.equal((await json(api)).evidence, "openapi");
+});
+
+test("同一接口定义和服务清单的 JSON、YAML 版本给出相同建议，严格拒绝歧义", async () => {
+  const yaml = (value: string) => inspectAsset(Buffer.from(value));
+  const apiYaml = "openapi: 3.1.0\ninfo:\n  title: 阅读进度\n  version: '1'\npaths: {}\n";
+  assert.deepEqual(await yaml(apiYaml), { ...unknownAsset(), format: "yaml", evidence: "openapi", kinds: ["api"] });
+  const service = "kind: Service\napiVersion: v1\nmetadata: {name: books}\nspec:\n  ports:\n    - port: 8080\n";
+  assert.deepEqual(await yaml(service),
+    { ...unknownAsset(), format: "yaml", evidence: "service", domains: ["server"], kinds: ["config"] });
+  assert.deepEqual(await yaml(apiYaml + service), { ...unknownAsset(), format: "yaml", evidence: "conflict" });
+  assert.deepEqual((await yaml("AWSTemplateFormatVersion: '2010-09-09'\nResources: {Book: {Type: 'AWS::S3::Bucket'}}")).domains,
+    ["cloud"]);
+  for (const text of [apiYaml + "paths: {}\n", apiYaml + "---\n" + service, apiYaml + "items: *missing",
+    apiYaml + "a: &title 进度\nb: *title", apiYaml + "extra: !custom value", "openapi: 3.1.0\npaths: {}",
+    "说明\n```yaml\n" + apiYaml + "```", "name: 网页\nstart_url: /\ndisplay: browser", service.replace("8080", "-1")]) {
+    const result = await yaml(text);
+    assert.deepEqual([result.domains, result.kinds, result.platforms], [[], [], []]);
+  }
 });
 
 test("普通说明中的代码示例不能决定整份资料类型，文件开头的独立函数仍给建议", async () => {

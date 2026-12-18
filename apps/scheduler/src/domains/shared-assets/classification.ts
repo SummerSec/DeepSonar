@@ -55,7 +55,7 @@ export async function readClassification(tx: ISql, versionId: string) {
 
 // 三条写入路径都持有逻辑资产行锁。按修订再做条件写，防止晚到的旧计算覆盖人工更正。
 export async function saveClassification(
-  tx: ISql, versionId: string, change: { observed: AssetObservations } | ClassificationUpdate,
+  tx: ISql, versionId: string, change: { observed: AssetObservations | undefined } | ClassificationUpdate,
   current: AssetClassificationDetail,
 ) {
   const corrections = { ...current.corrections };
@@ -70,8 +70,10 @@ export async function saveClassification(
       else Object.assign(corrections, { [facet]: value });
     }
   } else if (!current.pending) return current;
-  const observations = "observed" in change ? change.observed : current.observations;
-  const rule = "observed" in change ? ASSET_RULE_REVISION : current.rule_revision;
+  // 新版暂时无法识别时也写入待补算记录，保留规则修订 0，后续更正有明确的并发基线。
+  const observed = "observed" in change ? change.observed : undefined;
+  const observations = observed ?? current.observations;
+  const rule = observed ? ASSET_RULE_REVISION : current.rule_revision;
   const effective = effectiveSelection(observations, corrections);
   const [saved] = await tx`
     INSERT INTO shared_asset_version_classifications

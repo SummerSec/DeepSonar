@@ -36,7 +36,7 @@ export const AssetClassificationChanges = z.object({
 export type AssetClassificationChanges = z.infer<typeof AssetClassificationChanges>;
 export type AssetCorrections = { [K in AssetFacet]?: NonNullable<AssetClassificationChanges[K]> };
 
-export const assetFormats = ["text", "json", "pdf", "zip", "binary", "unknown"] as const;
+export const assetFormats = ["text", "json", "yaml", "pdf", "zip", "binary", "unknown"] as const;
 export const assetEvidenceCodes = [
   "openapi", "web_manifest", "android_manifest", "desktop_entry", "thing_description", "cloud_template", "service",
   "source", "markdown", "pdf", "android_package", "ios_package", "archive", "conflict", "limit", "unknown",

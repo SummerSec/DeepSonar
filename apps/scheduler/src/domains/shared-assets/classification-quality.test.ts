@@ -38,7 +38,9 @@ test("校准组在读取留出结果前验证覆盖范围，未标注的领域�
   const rows = await classificationSamples();
   const seen = new Set<string>();
   for (const sample of rows.filter((row) => row.split === "校准")) {
-    const { suggestions } = effectiveSelection(await inspectAsset(sample.bytes), {});
+    const observed = await inspectAsset(sample.bytes);
+    assert.ok(observed, sample.id);
+    const { suggestions } = effectiveSelection(observed, {});
     for (const key of assetFacets) {
       const expected: readonly string[] = sample.labels[key] ?? [];
       for (const value of suggestions[key]) {
@@ -92,6 +94,7 @@ test("模拟留出集分别评测建议和确定值，模拟更正不回填自�
   const conflicts: string[] = [];
   for (const sample of held) {
     const observed = await inspectAsset(sample.bytes);
+    assert.ok(observed, sample.id);
     const { suggestions, ...confirmed } = effectiveSelection(observed, {});
     const { domains, kinds, platforms } = sample.labels;
     assert.deepEqual(confirmed, { domains: [], kinds: [], platforms: [] }, sample.id);

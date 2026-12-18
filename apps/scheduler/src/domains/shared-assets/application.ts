@@ -10,6 +10,7 @@ import { SHARED_ASSETS_READONLY_ROOT } from "./catalog.js";
 import type { AssetFacet, AssetSelections } from "@deepsonar/shared-types";
 import { AssetConflict, classificationDetail, effectiveSelection, readClassification, saveClassification, type ClassificationUpdate } from "./classification.js";
 import { ASSET_RULE_REVISION, inspectAsset, unknownAsset } from "./recognition.js";
+import { requestAssetClassificationBackfill } from "./classification-backfill.js";
 
 export type SharedAssetScope = "platform" | "project" | "finding";
 /**
@@ -135,6 +136,7 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
   if (input.scope !== "platform" && !input.projectId) throw new Error("asset_project_required");
   if (input.scope === "finding" && !input.findingId) throw new Error("asset_finding_required");
   try {
+    let deferred = false;
     const result = await withPreparedBlob(scope, { sha: sha256, content: input.bytes, contentType }, input.checkAccess, upload => sql.begin(async tx => {
       if (!upload) throw new Error("asset_upload_expired");
       if (input.origin === "agent") {
@@ -236,6 +238,7 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
         created_by_job_id: input.jobId ?? null,
       })} RETURNING *`;
       const classification = await saveClassification(tx, createdVersion.id, { observed }, classificationDetail(undefined));
+      deferred = classification.pending;
       const finalLabels = existing ? (input.labels ?? existing.labels_json ?? {}) : (input.labels ?? {});
       if (existing) await tx`UPDATE shared_assets SET current_version=${version}, labels_json=${tx.json(finalLabels)} WHERE id=${asset.id}`;
       await input.onBeforeCommit?.(tx as unknown as typeof sql, String(asset.id), sha256);
@@ -253,6 +256,7 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
       };
     }));
     const output = result as Record<string, unknown>;
+    if (deferred) requestAssetClassificationBackfill();
     if (input.origin === "agent" && input.jobId) {
       await sql`INSERT INTO audit_logs (actor_type,actor_id,action,project_id,resource_type,resource_id,after_json,result) VALUES ('internal',${`job:${input.jobId}`},'shared_asset.publish',${input.projectId ?? null},'shared_asset',${String(output.id)},${sql.json({ scope: input.scope, key, sha256, bytes: input.bytes.byteLength } as never)},'ok')`.catch((error) => console.error("[shared-assets] publish audit failed", error));
     }
@@ -405,8 +409,9 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
   const contentType = prepare ? validateAssetContentType(input.contentType ?? String(scopeRow.content_type), String(scopeRow.logical_key))
     : String(scopeRow.content_type);
   const file = prepare ? { sha: sha256, content: bytes, contentType, assetId: input.id } : null;
-  return withPreparedBlob(scope, file, input.checkAccess, async upload => {
-    const observed = upload && bytes ? await inspectAsset(bytes) : null;
+  let deferred = false;
+  const result = await withPreparedBlob(scope, file, input.checkAccess, async upload => {
+    const observed = upload && bytes ? await inspectAsset(bytes) : undefined;
     return sql.begin(async tx => {
       await lockQuota(tx, scope);
 
@@ -469,7 +474,7 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
         WHERE asset_id=${existing.id} AND content_sha256=${sha256!}`;
       if (sameHistorical) throw new AssetConflict("asset_content_version_exists", { duplicate_version: Number(sameHistorical.version) });
 
-      if (!observed || !upload) throw new Error("asset_version_conflict");
+      if (!upload) throw new Error("asset_version_conflict");
       await registerPreparedBlob(tx, scope, upload, contentType);
       const nextVersion = currentVersion + 1;
       const [createdVersion] = await tx`
@@ -487,10 +492,12 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
         UPDATE shared_assets SET current_version=${nextVersion}, labels_json=${tx.json(nextLabels)}
         WHERE id=${existing.id}
         RETURNING *`;
+      const classification = await saveClassification(tx, createdVersion.id, { observed }, classificationDetail(undefined));
+      deferred = classification.pending;
       const payload: Record<string, unknown> = {
         ...updated,
         version_origin: "human",
-        classification: await saveClassification(tx, createdVersion.id, { observed }, classificationDetail(undefined)),
+        classification,
         current_version: nextVersion,
         version_id: createdVersion.id,
         version: nextVersion,
@@ -504,6 +511,8 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
       return payload;
     });
   });
+  if (deferred) requestAssetClassificationBackfill();
+  return result;
 }
 
 export interface DeleteSharedAssetOptions {

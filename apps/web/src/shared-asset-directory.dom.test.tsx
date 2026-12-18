@@ -260,7 +260,9 @@ test("建议未被自动选中，采纳、恢复和排除分别提交；文件�
   const { root, click, button, document } = await setup(t);
   const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
   const initial = preview(1);
-  initial.classification.observations.kinds = ["api"];
+  initial.classification.observations = {
+    ...initial.classification.observations, format: "yaml", evidence: "openapi", kinds: ["api"],
+  };
   initial.classification.suggestions.kinds = ["api"];
   t.mock.method(api, "sharedAssetDetails", async () => asAsset(initial));
   const written: SharedAssetCorrection[] = [];
@@ -268,7 +270,7 @@ test("建议未被自动选中，采纳、恢复和排除分别提交；文件�
     written.push(input);
     const next = preview(1, [], 1 + written.length);
     const kinds = input.classification_changes.kinds;
-    next.classification.observations.kinds = ["api"];
+    next.classification.observations = initial.classification.observations;
     if (kinds) {
       next.classification.corrections.kinds = kinds;
       next.classification.kinds = kinds.add;
@@ -287,6 +289,7 @@ test("建议未被自动选中，采纳、恢复和排除分别提交；文件�
   }
   await act(async () => root.render(<Directory />));
   await click("查看文件");
+  assert.match(document.body.textContent!, /YAML · 符合接口定义.*无法据此确定产品领域/);
   await click("更正分类");
   assert.equal(button("接口定义")?.getAttribute("aria-pressed"), "false");
   await click("采纳接口定义建议");

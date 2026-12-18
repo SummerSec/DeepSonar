@@ -1,117 +1,61 @@
+import { once } from "node:events";
+import { Worker } from "node:worker_threads";
 import type { AssetObservations } from "@deepsonar/shared-types";
-import JSZip from "jszip";
 import { SHARED_ASSET_PREVIEW_MAX_BYTES } from "./preview.js";
+import { ruleModule, unknownAsset } from "./recognition-rules.js";
 
-export const ASSET_RULE_REVISION = 4;
+export { unknownAsset };
+export const ASSET_RULE_REVISION = 5;
 export const ASSET_INSPECTION_MAX_BYTES = 256 * 1024;
-const MAX_ARCHIVE_ENTRIES = 256;
+const MAX_PENDING = 8;
+const DEADLINE_MS = 3000;
+const limited = (): AssetObservations => ({ ...unknownAsset(), evidence: "limit" });
 
-export function unknownAsset(): AssetObservations {
-  return { format: "unknown", evidence: "unknown", domains: [], kinds: [], platforms: [] };
+// 一个进程只用一个解析线程。逐份处理，超时销毁当前线程，迟到的结果不能交给下一份文件。
+let worker: Worker | undefined;
+let idle = Promise.resolve();
+let pending = 0;
+
+function startWorker() {
+  const started = new Worker(ruleModule, {
+    execArgv: [], env: {}, resourceLimits: { maxOldGenerationSizeMb: 48, maxYoungGenerationSizeMb: 8 },
+    workerData: { role: "shared-file-classification", maxTextBytes: SHARED_ASSET_PREVIEW_MAX_BYTES },
+  });
+  const clear = () => { if (worker === started) worker = undefined; };
+  started.once("exit", clear);
+  started.once("error", clear);
+  return started;
 }
 
-function object(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function nonempty(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0;
-}
-
-function inspectJson(value: unknown): AssetObservations {
-  const result: AssetObservations = { ...unknownAsset(), format: "json" };
-  if (!object(value)) return result;
-  const matches: AssetObservations[] = [];
-  if (((typeof value.openapi === "string" && /^3\.\d+\.\d+$/.test(value.openapi)) || value.swagger === "2.0") &&
-      object(value.info) && nonempty(value.info.title) && nonempty(value.info.version) && object(value.paths)) {
-    matches.push({ ...result, evidence: "openapi", kinds: ["api"] });
-  }
-  if ((nonempty(value.name) || nonempty(value.short_name)) && nonempty(value.start_url) &&
-      /^(?:\/|\.\/|https?:\/\/)/.test(value.start_url) && typeof value.display === "string" &&
-      ["fullscreen", "standalone", "minimal-ui", "browser"].includes(value.display)) {
-    matches.push({ ...result, evidence: "web_manifest", kinds: ["config"], domains: ["web"] });
-  }
-  const ctx = value["@context"];
-  const contexts = Array.isArray(ctx) ? ctx : [ctx];
-  if (contexts.some((c) => c === "https://www.w3.org/2019/wot/td/v1" || c === "https://www.w3.org/2022/wot/td/v1.1") &&
-      nonempty(value.title) && (object(value.properties) || object(value.actions) || object(value.events))) {
-    matches.push({ ...result, evidence: "thing_description", kinds: ["config"], domains: ["iot"] });
-  }
-  if (value.AWSTemplateFormatVersion === "2010-09-09" && object(value.Resources) &&
-      Object.values(value.Resources).some((r) => object(r) && nonempty(r.Type) && r.Type.startsWith("AWS::"))) {
-    matches.push({ ...result, evidence: "cloud_template", kinds: ["config"], domains: ["cloud"] });
-  }
-  if (value.apiVersion === "v1" && value.kind === "Service" && object(value.metadata) && nonempty(value.metadata.name) &&
-      object(value.spec) && Array.isArray(value.spec.ports) && value.spec.ports.some((p) => object(p) && Number.isInteger(p.port))) {
-    matches.push({ ...result, evidence: "service", kinds: ["config"], domains: ["server"] });
-  }
-  if (matches.length > 1) return { ...result, evidence: "conflict" };
-  return matches[0] ?? result;
-}
-
-// 仅对完整、小型、非分卷的 ZIP 检查目录。不给解析器传入超限目录，不提取条目或递归检查。
-async function inspectArchive(bytes: Buffer): Promise<AssetObservations> {
-  const result: AssetObservations = { ...unknownAsset(), format: "zip", evidence: "archive" };
-  const end = bytes.length - 22;
-  if (end < 0 || bytes.readUInt32LE(end) !== 0x06054b50 || bytes.readUInt32LE(end + 4) !== 0 ||
-      bytes.readUInt16LE(end + 20) !== 0 || bytes.readUInt32LE(end + 12) + bytes.readUInt32LE(end + 16) !== end) return result;
-  const entries = bytes.readUInt16LE(end + 10);
-  if (!entries || entries > MAX_ARCHIVE_ENTRIES || bytes.readUInt16LE(end + 8) !== entries) return result;
-  // 对照实际目录签名数量，不能只信文件尾声明的条目数。
-  let count = 0;
-  for (let pos = bytes.indexOf("PK\x01\x02"); pos !== -1; pos = bytes.indexOf("PK\x01\x02", pos + 4)) {
-    if (++count > entries) return result;
-  }
-  if (count !== entries) return result;
+async function parse(input: Uint8Array<ArrayBuffer>, timeout: AbortSignal, signal?: AbortSignal): Promise<AssetObservations | undefined> {
+  const stop = signal ? AbortSignal.any([timeout, signal]) : timeout;
+  if (stop.aborted) return;
   try {
-    const zip = await JSZip.loadAsync(bytes, { checkCRC32: false });
-    const files = Object.values(zip.files);
-    if (files.length !== entries || files.some((f) => f.unsafeOriginalName && f.unsafeOriginalName !== f.name)) return result;
-    const names = new Set(files.filter((f) => !f.dir).map((f) => f.name));
-    const android = names.has("AndroidManifest.xml") && names.has("classes.dex") && names.has("resources.arsc");
-    const ios = [...names].some((n) => {
-      const app = /^Payload\/([^/]+)\.app\/Info\.plist$/.exec(n);
-      return app && names.has(n.slice(0, -"Info.plist".length) + app[1]);
-    });
-    if (android && ios) return { ...result, evidence: "conflict" };
-    if (!android && !ios) return result;
-    return { ...result, kinds: ["package"], domains: ["mobile"], platforms: [android ? "android" : "ios"],
-      evidence: android ? "android_package" : "ios_package" };
-  } catch {
+    const parser = worker ??= startWorker();
+    parser.ref();
+    parser.postMessage(input, [input.buffer]);
+    const [result] = await once(parser, "message", { signal: stop });
     return result;
+  } catch {
+    const failed = worker;
+    worker = undefined;
+    await failed?.terminate();
+    if (timeout.aborted && !signal?.aborted) return limited();
+    return;
+  } finally {
+    worker?.unref();
   }
 }
 
-export async function inspectAsset(bytes: Buffer): Promise<AssetObservations> {
-  if (bytes.length > ASSET_INSPECTION_MAX_BYTES) return { ...unknownAsset(), evidence: "limit" };
-  if (bytes.length >= 4 && bytes.readUInt32LE(0) === 0x04034b50) return inspectArchive(bytes);
-  if (bytes.subarray(0, 5).toString("latin1") === "%PDF-" && bytes.subarray(-1024).includes("%%EOF")) {
-    return { ...unknownAsset(), format: "pdf", kinds: ["document"], evidence: "pdf" };
-  }
-  if (bytes.length > SHARED_ASSET_PREVIEW_MAX_BYTES) return { ...unknownAsset(), evidence: "limit" };
-  const binary: AssetObservations = { ...unknownAsset(), format: "binary" };
-  if (bytes.includes(0)) return binary;
-  let text: string;
-  try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes).trim(); }
-  catch { return binary; }
-  const bare: AssetObservations = { ...unknownAsset(), format: "text" };
-  if (text.startsWith("{") || text.startsWith("[")) {
-    if (text.startsWith("[Desktop Entry]") && /^Type=Application\r?$/m.test(text) && /^Name=.+$/m.test(text) &&
-        /^Exec=.+$/m.test(text)) return { ...bare, evidence: "desktop_entry", domains: ["desktop"], kinds: ["config"] };
-    try { return inspectJson(JSON.parse(text)); } catch { return bare; }
-  }
-  if (text.startsWith("<") && !text.includes("<!") && /^(?:<\?xml[^>]*>\s*)?<manifest\s/.test(text) &&
-      text.includes('xmlns:android="http://schemas.android.com/apk/res/android"') &&
-      /<application[\s/>]/.test(text) && text.endsWith("</manifest>")) {
-    return { ...bare, evidence: "android_manifest", kinds: ["config"], platforms: ["android"], domains: ["mobile"] };
-  }
-  if (/^#{1,3} +\S/m.test(text) && /\n[ \t\r]*\n\S/.test(text)) {
-    return { ...bare, evidence: "markdown", kinds: ["document"] };
-  }
-  // 说明书和教程常在正文中引用函数。只用文件开头的声明给出建议，不用中间的一行判定整份文件。
-  if (/^(?:export +)?(?:async +)?function +[\w$]+[ \t]*\([^\n)]*\)[ \t]*\{/.test(text) && /};?$/.test(text) ||
-      /^(?:async )?def +[a-zA-Z_]\w*\([^\n)]*\):[ \t]*\r?\n[ \t]+\S/.test(text)) {
-    return { ...bare, evidence: "source", kinds: ["source"] };
-  }
-  return bare;
+// 字节或单次解析超限有确定结论。排队饱和、取消、线程故障则留待维护补算，不影响原件入库。
+export async function inspectAsset(bytes: Buffer, signal?: AbortSignal) {
+  if (signal?.aborted) return;
+  if (bytes.length > ASSET_INSPECTION_MAX_BYTES) return limited();
+  if (pending >= MAX_PENDING) return;
+  pending++;
+  const input = new Uint8Array(bytes);
+  const timeout = AbortSignal.timeout(DEADLINE_MS);
+  const result = idle.then(() => parse(input, timeout, signal)).catch(() => undefined);
+  idle = result.then(() => { pending--; });
+  return result;
 }

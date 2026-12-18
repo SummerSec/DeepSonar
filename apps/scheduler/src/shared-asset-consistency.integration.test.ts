@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { Worker } from "node:worker_threads";
 import postgres from "postgres";
 import type { Actor } from "./auth.js";
 import { classificationSamples } from "./domains/shared-assets/classification-quality.fixture.js";
@@ -36,7 +37,7 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
   await migrate();
   const { createSharedAsset, updateSharedAsset } = await import("./domains/shared-assets/application.js");
   const { registerSharedAssetRoutes } = await import("./domains/shared-assets/routes.js");
-  const { backfillAssetClassifications } = await import("./domains/shared-assets/classification-backfill.js");
+  const { backfillAssetClassifications, startAssetClassificationBackfill } = await import("./domains/shared-assets/classification-backfill.js");
   const { AssetConflict, readClassification, saveClassification } = await import("./domains/shared-assets/classification.js");
   const { reclaimAssetUploads } = await import("./domains/shared-assets/upload-storage.js");
   const { getSharedAssetBlobStore, setSharedAssetBlobStoreForTests, LocalBlobStore } = await import("./blob-store/index.js");
@@ -357,6 +358,55 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     await assert.rejects(saveClassification(sql, id, change, stale), error =>
       error instanceof AssetConflict && error.message === "asset_classification_conflict" &&
       error.details.classification_revision === latest.revision);
+  });
+
+  await t.test("解析线程故障不丢原件，新建和更新均自动补算，保留补算前的人工更正", async t => {
+    const stop = startAssetClassificationBackfill();
+    t.after(stop);
+    const failOnce = () => t.mock.method(Worker.prototype, "postMessage", () => {
+      throw new Error("模拟分类线程退出");
+    }, { times: 1 });
+    const completed = async (id: string) => {
+      for (let i = 0; i < 100; i++) {
+        const value = await readClassification(sql, id);
+        if (!value.pending) return value;
+        await delay(40);
+      }
+      assert.fail("服务没有在本次运行内补算");
+    };
+    const content = "openapi: 3.1.0\ninfo: {title: 清单, version: '1'}\npaths: {}";
+    failOnce();
+    const file = await upload("资料.yaml", content);
+    const id = String(file.version_id);
+    const initial = await readClassification(sql, id);
+    assert.equal(initial.pending, true);
+    assert.equal(initial.revision, 1, "待补算的分类应与新版本一起提交");
+    assert.equal(initial.rule_revision, 0);
+    assert.deepEqual(file.classification, initial);
+    const changed = await saveClassification(sql, id, {
+      version_id: id, expected_classification_revision: initial.revision,
+      classification_changes: { domains: { add: ["mobile"], remove: [] } },
+    }, initial);
+    const ready = await completed(id);
+    assert.deepEqual(ready.domains, ["mobile"]);
+    assert.deepEqual(ready.suggestions.kinds, ["api"]);
+    assert.equal(ready.revision, changed.revision + 1);
+    const original = await app.inject({ method: "GET", url: `/shared-assets/${file.id}/content` });
+    assert.equal(original.statusCode, 200);
+    assert.equal(original.body, content);
+
+    failOnce();
+    const next = await updateSharedAsset({
+      id: String(file.id), expectedVersion: 1, actor: "验收", content: Buffer.from("# 新版说明\n\n正文"),
+    });
+    const nextId = String(next.version_id);
+    assert.notEqual(nextId, id);
+    const deferred = await readClassification(sql, nextId);
+    assert.equal(deferred.pending, true);
+    assert.equal(deferred.revision, 1);
+    assert.deepEqual(next.classification, deferred);
+    assert.equal((await completed(nextId)).observations.evidence, "markdown");
+    assert.deepEqual(await readClassification(sql, id), ready);
   });
 
   await t.test("旧规则补算改为依据不一致，保留跨领域更正、摘要与原件", async () => {

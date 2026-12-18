@@ -12,7 +12,7 @@ export function formatBytes(value: number): string {
 
 export const facetValues = { domains: assetDomains, kinds: assetKinds, platforms: assetPlatforms };
 export const facetNames: Record<AssetFacet, string> = { domains: "领域", kinds: "资料类型", platforms: "适用平台" };
-export const formatNames = { text: "文本", json: "JSON", zip: "ZIP", binary: "二进制", pdf: "PDF", unknown: "格式未确定" };
+export const formatNames = { text: "文本", json: "JSON", yaml: "YAML", zip: "ZIP", binary: "二进制", pdf: "PDF", unknown: "格式未确定" };
 export const evidenceText: Record<AssetObservations["evidence"], string> = {
   openapi: "符合接口定义的版本、说明和路径结构，无法据此确定产品领域。",
   web_manifest: "网页应用清单包含名称、启动地址和显示方式。",
