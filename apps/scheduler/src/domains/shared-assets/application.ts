@@ -342,23 +342,29 @@ export async function listSharedAssets(input: AssetListQuery & {
       SELECT count(*) FILTER (WHERE bucket='exact')::int AS exact,
         count(*) FILTER (WHERE bucket='suggested')::int AS suggested,
         count(*) FILTER (WHERE pending)::int AS pending,
-        (SELECT encode(sha256(coalesce(string_agg(uuid_send(version_id), ''::bytea ORDER BY created_at DESC,id DESC),
-          ''::bytea)), 'hex') FROM scoped WHERE bucket=${input.match ?? "exact"}) AS result_revision,
         ${facetCounts("domains")} AS domains, ${facetCounts("kinds")} AS kinds, ${facetCounts("platforms")} AS platforms
       FROM scoped
+    ), ranked AS (
+      SELECT id, version_id, created_at, row_number() OVER (ORDER BY created_at DESC,id DESC) AS ordinal
+      FROM scoped WHERE bucket=${input.match ?? "exact"}
     ), page AS (
-      SELECT id, version_id FROM scoped WHERE bucket=${input.match ?? "exact"}
-      ORDER BY created_at DESC,id DESC LIMIT ${limit} OFFSET ${offset}
+      -- 修订覆盖整组有序版本。用同一顺序选出本页，避免深页再排序一次。
+      SELECT encode(sha256(coalesce(string_agg(uuid_send(version_id), ''::bytea ORDER BY created_at DESC,id DESC),
+          ''::bytea)), 'hex') AS result_revision,
+        array_agg(version_id) FILTER (WHERE ordinal BETWEEN ${offset + 1} AND ${offset + limit}) AS ids
+      FROM ranked
     )
     -- 计数与修订只在首行返回。空页由左连接保留这一行。
-    SELECT CASE WHEN row_number() OVER (ORDER BY v.created_at DESC,a.id DESC)=1 THEN to_jsonb(counts) END AS counts,
+    SELECT CASE WHEN row_number() OVER (ORDER BY v.created_at DESC,a.id DESC)=1
+      THEN to_jsonb(counts) || jsonb_build_object('result_revision',page.result_revision) END AS counts,
       a.*, v.id AS version_id, v.version, v.content_sha256, v.bytes, v.content_type,
       v.created_by_job_id, v.origin AS version_origin, v.created_at AS updated_at, c.revision AS classification_revision,
       c.effective_json, coalesce(c.rule_revision,0)<${ASSET_RULE_REVISION} AS pending,
       coalesce(c.corrections_json <> '{}'::jsonb,false) AS corrected
-    FROM counts LEFT JOIN page ON true
-    LEFT JOIN shared_assets a ON a.id=page.id
-    LEFT JOIN shared_asset_versions v ON v.id=page.version_id
+    FROM counts CROSS JOIN page
+    LEFT JOIN LATERAL unnest(page.ids) AS entry(version_id) ON true
+    LEFT JOIN shared_asset_versions v ON v.id=entry.version_id
+    LEFT JOIN shared_assets a ON a.id=v.asset_id
     LEFT JOIN shared_asset_version_classifications c ON c.version_id=v.id
     ORDER BY v.created_at DESC,a.id DESC`;
   const empty = effectiveSelection(unknownAsset(), {});

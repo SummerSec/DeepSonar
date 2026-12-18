@@ -643,6 +643,31 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     assert.equal((await page(1, 10, suggestions)).result_revision, suggested.result_revision);
   });
 
+  await t.test("同一时刻创建的文件按资产标识稳定分页，末页、非整页偏移和空页共用整组修订", async () => {
+    const expected: { id: string; version_id: string }[] = [];
+    for (let i = 0; i < 7; i++) {
+      const file = await upload(`同刻/${i}.md`, "# 标题\n\n正文");
+      expected.push({ id: String(file.id), version_id: String(file.version_id) });
+    }
+    await sql`UPDATE shared_asset_versions SET created_at=now() WHERE id IN ${sql(expected.map(f => f.version_id))}`;
+    expected.sort((a, b) => a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
+    const digest = createHash("sha256");
+    for (const file of expected) digest.update(Buffer.from(file.version_id.replaceAll("-", ""), "hex"));
+    const revision = digest.digest("hex");
+    for (const match of ["", "&match=suggested&kinds=document"]) {
+      for (const offset of [0, 1, 3, 6, 7, 9950]) {
+        const query = new URLSearchParams({ query: "同刻/", limit: "3", offset: String(offset) });
+        const response = await app.inject({ method: "GET", url: `/projects/${project}/shared-assets?${query}${match}` });
+        assert.equal(response.statusCode, 200);
+        const { items, counts, result_revision } = response.json();
+        assert.equal(counts[match ? "suggested" : "exact"], expected.length);
+        assert.equal(result_revision, revision);
+        assert.deepEqual(items.map(({ id, version_id }: typeof expected[number]) => ({ id, version_id })),
+          expected.slice(offset, offset + 3));
+      }
+    }
+  });
+
   await t.test("模拟资料更正前后按用户指定条件查找，建议与精确结果互斥，共用文件只返回原版本一次", async t => {
     t.after(() => { actor = internal; });
     const samples = (await classificationSamples()).filter((row) => row.split === "留出");
