@@ -16,8 +16,13 @@ RUN PIP_INDEX_URL="${PIP_INDEX_URL}" pip3 install --no-cache-dir --break-system-
 
 COPY deploy/opensandbox/mitmproxy/traffic_audit_addon.py /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py
 COPY deploy/opensandbox/mitmproxy/deepsonar-egress-entrypoint.sh /usr/local/bin/deepsonar-egress-entrypoint
+COPY deploy/opensandbox/egress/ip6tables-wrapper.sh /usr/local/bin/deepsonar-egress-ip6tables
+COPY deploy/opensandbox/egress/nft-wrapper.sh /usr/local/bin/deepsonar-egress-nft
 RUN chmod 0644 /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py \
     && chmod 0755 /usr/local/bin/deepsonar-egress-entrypoint \
+        /usr/local/bin/deepsonar-egress-ip6tables \
+        /usr/local/bin/deepsonar-egress-nft \
+    && mkdir -p /usr/local/libexec/deepsonar-egress \
     && python3 -m py_compile /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py \
     && MITM_BIN="$(command -v mitmdump)" \
     && test -n "$MITM_BIN" && test -x "$MITM_BIN" \
@@ -27,4 +32,32 @@ RUN chmod 0644 /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py \
     && printf '%s\n' '#!/bin/sh' 'exec /usr/local/bin/deepsonar-egress-entrypoint "$@"' > "$MITM_BIN" \
     && chmod 0755 "$MITM_BIN" \
     && test -x /usr/local/bin/mitmdump-real \
-    && mitmdump --version >/dev/null
+    && mitmdump --version >/dev/null \
+    && IP6_BIN="$(command -v ip6tables)" \
+    && test -n "$IP6_BIN" && test -x "$IP6_BIN" \
+    && if [ ! -e /usr/local/libexec/deepsonar-egress/ip6tables ]; then \
+         if [ -L "$IP6_BIN" ]; then \
+           ln -s "$(readlink -f "$IP6_BIN")" /usr/local/libexec/deepsonar-egress/ip6tables; \
+           rm -f "$IP6_BIN"; \
+         else \
+           mv "$IP6_BIN" /usr/local/libexec/deepsonar-egress/ip6tables; \
+         fi; \
+       fi \
+    && printf '%s\n' '#!/bin/sh' 'exec /usr/local/bin/deepsonar-egress-ip6tables "$@"' > "$IP6_BIN" \
+    && chmod 0755 "$IP6_BIN" \
+    && test -x /usr/local/libexec/deepsonar-egress/ip6tables \
+    && ip6tables --version >/dev/null \
+    && NFT_BIN="$(command -v nft)" \
+    && test -n "$NFT_BIN" && test -x "$NFT_BIN" \
+    && if [ ! -e /usr/local/libexec/deepsonar-egress/nft ]; then \
+         if [ -L "$NFT_BIN" ]; then \
+           ln -s "$(readlink -f "$NFT_BIN")" /usr/local/libexec/deepsonar-egress/nft; \
+           rm -f "$NFT_BIN"; \
+         else \
+           mv "$NFT_BIN" /usr/local/libexec/deepsonar-egress/nft; \
+         fi; \
+       fi \
+    && printf '%s\n' '#!/bin/sh' 'exec /usr/local/bin/deepsonar-egress-nft "$@"' > "$NFT_BIN" \
+    && chmod 0755 "$NFT_BIN" \
+    && test -x /usr/local/libexec/deepsonar-egress/nft \
+    && nft --version >/dev/null
