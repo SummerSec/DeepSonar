@@ -1,0 +1,452 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { act, createElement, useState } from "react";
+import { JSDOM } from "jsdom";
+import {
+  api,
+  type DashboardOps,
+  type DashboardOverview,
+  type FindingSummary,
+  type JobSummary,
+  type Project,
+} from "./api";
+import type { DashboardSignalTab } from "./dashboard-overview";
+
+function installDom() {
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", {
+    url: "http://127.0.0.1/",
+    pretendToBeVisual: true,
+  });
+  const globals: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    HTMLButtonElement: dom.window.HTMLButtonElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    Event: dom.window.Event,
+    MouseEvent: dom.window.MouseEvent,
+    KeyboardEvent: dom.window.KeyboardEvent,
+    FocusEvent: dom.window.FocusEvent,
+    localStorage: dom.window.localStorage,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = new Map(Object.keys(globals).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+  for (const [k, v] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, k, { value: v, writable: true, configurable: true });
+  }
+  return {
+    dom,
+    restore() {
+      dom.window.close();
+      for (const [k, desc] of previous) {
+        if (desc) Object.defineProperty(globalThis, k, desc);
+        else Reflect.deleteProperty(globalThis, k);
+      }
+    },
+  };
+}
+
+function makeJob(index: number, overrides: Partial<JobSummary> = {}): JobSummary {
+  const num = String(index).padStart(2, "0");
+  const created = new Date(Date.UTC(2026, 11, 18, 10, index, 0)).toISOString();
+  return {
+    id: `job-${num}-aaaa-bbbb-cccc`,
+    project_id: "proj-1",
+    project_name: "pay-gateway",
+    canvas_id: `canvas-${num}`,
+    canvas_title: `任务 ${num}`,
+    type: "verify",
+    role_name: "verify",
+    status: "succeeded",
+    priority: 0,
+    created_at: created,
+    started_at: created,
+    finished_at: new Date(Date.UTC(2026, 11, 18, 10, index, 30)).toISOString(),
+    error: null,
+    ...overrides,
+  };
+}
+
+function makeFinding(overrides: Partial<FindingSummary> = {}): FindingSummary {
+  return {
+    id: "finding-1",
+    project_id: "proj-1",
+    project_name: "pay-gateway",
+    job_id: "job-01-aaaa-bbbb-cccc",
+    node_id: null,
+    canvas_id: "canvas-01",
+    fingerprint: "fp-1",
+    title: "高危签名绕过",
+    severity: "critical",
+    profile: "security",
+    category: "auth",
+    tags_json: [],
+    evidence_refs_json: [],
+    scoring_json: {},
+    location: "pkg/webhook/signature.go:88",
+    summary: "签名校验缺少时间戳窗口",
+    verify_status: "confirmed",
+    disposition: "open",
+    created_at: "2026-12-18T11:00:00.000Z",
+    ...overrides,
+  };
+}
+
+test("DashboardUptimeStrip keeps focus on the same Job across background inserts and hands off explicitly on eviction", async () => {
+  const env = installDom();
+  const { createRoot } = await import("react-dom/client");
+  const { DashboardUptimeStrip } = await import("./components/dashboard/DashboardUptimeStrip");
+
+  const initialJobs = Array.from({ length: 24 }, (_, idx) => makeJob(idx + 1));
+  const selected: string[] = [];
+  const doc = env.dom.window.document;
+  const rootEl = doc.getElementById("root")!;
+  const root = createRoot(rootEl);
+
+  const renderWith = async (jobs: JobSummary[]) => {
+    await act(async () => {
+      root.render(
+        createElement(
+          "div",
+          null,
+          createElement("button", { type: "button", id: "outside-control" }, "外部控件"),
+          createElement(DashboardUptimeStrip, {
+            jobs,
+            freshClock: "10:30",
+            onSelectJob: (job) => selected.push(job.id),
+          }),
+        ),
+      );
+    });
+  };
+
+  try {
+    await renderWith(initialJobs);
+
+    // 场景 1：聚焦中间运行 A (job-10) -> 后台刷新插入 job-25 -> 焦点仍停在 A 且触发 Enter/Click 打开的是 A。
+    const job10Id = initialJobs[9]!.id;
+    const job10Btn = doc.querySelector<HTMLButtonElement>(`button[data-job-id="${job10Id}"]`);
+    assert.ok(job10Btn, "job-10 button must render");
+    await act(async () => { job10Btn.focus(); });
+    assert.equal((doc.activeElement as HTMLElement | null)?.dataset.jobId, job10Id);
+
+    const afterInsert = [...initialJobs, makeJob(25, { status: "running", finished_at: null })];
+    await renderWith(afterInsert);
+
+    const activeAfterInsert = doc.activeElement as HTMLButtonElement | null;
+    assert.equal(activeAfterInsert?.dataset.jobId, job10Id, "focus must stay on job-10 after new job arrives");
+    assert.match(doc.querySelector(".ds-sb-uptime-scrub")?.textContent ?? "", /#job-10-/);
+
+    await act(async () => { activeAfterInsert?.click(); });
+    assert.deepEqual(selected, [job10Id], "activating focused bar after refresh must open job-10, not shifted neighbor");
+
+    // 场景 2：聚焦窗口最老运行 (job-02) -> 再次插入 job-26 使其离开 24 次视窗 -> 显式移交焦点到最近邻并播报。
+    const oldestVisibleId = afterInsert[1]!.id; // job-02 (job-01 already evicted by job-25)
+    const nextOldestId = afterInsert[2]!.id; // job-03
+    const oldestBtn = doc.querySelector<HTMLButtonElement>(`button[data-job-id="${oldestVisibleId}"]`);
+    assert.ok(oldestBtn, "job-02 button must render at left edge");
+    await act(async () => { oldestBtn.focus(); });
+    assert.equal((doc.activeElement as HTMLElement | null)?.dataset.jobId, oldestVisibleId);
+
+    const afterEvict = [...afterInsert, makeJob(26, { status: "running", finished_at: null })];
+    await renderWith(afterEvict);
+
+    const activeAfterEvict = doc.activeElement as HTMLButtonElement | null;
+    assert.equal(activeAfterEvict?.dataset.jobId, nextOldestId, "evicted focused job must hand focus to nearest remaining bar");
+    assert.match(
+      doc.querySelector(".ds-sb-uptime-scrub")?.textContent ?? "",
+      new RegExp(`原聚焦运行 #${oldestVisibleId.slice(0, 8)} 已移出近 24 次窗口，焦点已移至 #${nextOldestId.slice(0, 8)}`),
+    );
+
+    // 场景 3：原聚焦运行离开且窗口完全清空 -> 焦点显式落到条组容器，不掉回 body。
+    await renderWith([]);
+    assert.equal(doc.activeElement, doc.querySelector(".ds-sb-ubars"), "empty eviction must place focus on strip group");
+    assert.match(
+      doc.querySelector(".ds-sb-uptime-scrub")?.textContent ?? "",
+      new RegExp(`原聚焦运行 #${nextOldestId.slice(0, 8)} 已移出近 24 次窗口`),
+    );
+
+    // 场景 4：用户主动将焦点移出运行条后，后台刷新不得抢夺焦点。
+    await renderWith(initialJobs);
+    const barBtn = doc.querySelector<HTMLButtonElement>(`button[data-job-id="${job10Id}"]`)!;
+    const outsideBtn = doc.getElementById("outside-control") as HTMLButtonElement;
+    await act(async () => { barBtn.focus(); });
+    await act(async () => {
+      barBtn.dispatchEvent(new env.dom.window.FocusEvent("blur", { bubbles: true, relatedTarget: outsideBtn }));
+      outsideBtn.focus();
+    });
+    assert.equal(doc.activeElement, outsideBtn);
+    await renderWith(afterInsert);
+    assert.equal(doc.activeElement, outsideBtn, "background refresh must never steal focus from outside control");
+  } finally {
+    await act(async () => root.unmount());
+    env.restore();
+  }
+});
+
+test("DashboardKeySignals tablist supports roving tabIndex, Arrow/Home/End keys, and tabpanel association", async () => {
+  const env = installDom();
+  const { createRoot } = await import("react-dom/client");
+  const { MemoryRouter } = await import("react-router-dom");
+  const { DashboardKeySignals } = await import("./components/dashboard/DashboardKeySignals");
+  const { summarizeDashboardMetrics } = await import("./dashboard-overview");
+
+  const overview: DashboardOverview = {
+    generated_at: "2026-12-18T12:00:00.000Z",
+    calendar_timezone: "Asia/Shanghai",
+    totals: { projects: 1, tasks: 2, jobs: 2, findings: 1 },
+    distributions: {
+      projects: [{ key: "active", count: 1 }],
+      tasks: [{ key: "running", count: 1 }],
+      jobs: [{ key: "running", count: 1 }, { key: "failed", count: 1 }],
+      findings: [{ key: "confirmed", count: 1 }],
+    },
+    periods: {
+      today: { new_tasks: 1, completed_tasks: 0, new_findings: 1 },
+      last_7d: { new_tasks: 2, completed_tasks: 1, new_findings: 1 },
+    },
+    trend_7d: [{ date: "2026-12-18", new_tasks: 1, completed_tasks: 0, new_findings: 1 }],
+    active_projects: [],
+    recent_activity: [],
+  };
+  const job = makeJob(1, { status: "failed", error: "pull timeout" });
+  const finding = makeFinding();
+  const metrics = summarizeDashboardMetrics({ overview, ops: null, jobs: [job], findings: [finding], loadedFocusCount: 0 });
+
+  function Harness() {
+    const [tab, setTab] = useState<DashboardSignalTab>("attention");
+    return createElement(
+      MemoryRouter,
+      null,
+      createElement(DashboardKeySignals, {
+        activeTab: tab,
+        onSelectTab: setTab,
+        focusItems: [],
+        findings: [finding],
+        jobs: [job],
+        projects: [{ id: "proj-1", name: "pay-gateway", activeJobs: 0, failedJobs: 1, taskCount: 2, findingCount: 1, lastAt: "2026-12-18T11:00:00.000Z" }],
+        recentActivity: [],
+        ops: null,
+        windowSummary: metrics,
+        sliceFilter: null,
+        onClearSliceFilter: () => {},
+        inspected: null,
+        onInspect: () => {},
+      }),
+    );
+  }
+
+  const doc = env.dom.window.document;
+  const root = createRoot(doc.getElementById("root")!);
+  const press = async (key: string) => {
+    const active = doc.activeElement as HTMLElement | null;
+    assert.ok(active, "a tab must be focused before sending key");
+    await act(async () => {
+      active.dispatchEvent(new env.dom.window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    });
+  };
+
+  try {
+    await act(async () => { root.render(createElement(Harness)); });
+
+    const tabs = () => [...doc.querySelectorAll<HTMLButtonElement>('[role="tablist"] [role="tab"]')];
+    assert.equal(tabs().length, 4);
+    assert.deepEqual(tabs().map((t) => t.getAttribute("tabindex")), ["0", "-1", "-1", "-1"]);
+
+    const assertPanelWired = (expectedIndex: number) => {
+      const list = tabs();
+      const current = list[expectedIndex]!;
+      assert.equal(current.getAttribute("aria-selected"), "true");
+      assert.equal(current.getAttribute("tabindex"), "0");
+      for (let i = 0; i < list.length; i += 1) {
+        if (i !== expectedIndex) {
+          assert.equal(list[i]!.getAttribute("aria-selected"), "false");
+          assert.equal(list[i]!.getAttribute("tabindex"), "-1");
+        }
+      }
+      const panelId = current.getAttribute("aria-controls");
+      assert.ok(panelId, "active tab must declare aria-controls");
+      const panel = doc.getElementById(panelId);
+      assert.ok(panel, "controlled tabpanel must render");
+      assert.equal(panel.getAttribute("role"), "tabpanel");
+      assert.equal(panel.getAttribute("aria-labelledby"), current.id);
+    };
+
+    assertPanelWired(0);
+    await act(async () => { tabs()[0]!.focus(); });
+
+    await press("ArrowRight");
+    assert.equal(doc.activeElement, tabs()[1]);
+    assertPanelWired(1);
+
+    await press("End");
+    assert.equal(doc.activeElement, tabs()[3]);
+    assertPanelWired(3);
+
+    await press("ArrowRight");
+    assert.equal(doc.activeElement, tabs()[0], "ArrowRight on last tab wraps to first tab");
+    assertPanelWired(0);
+
+    await press("ArrowLeft");
+    assert.equal(doc.activeElement, tabs()[3], "ArrowLeft on first tab wraps to last tab");
+    assertPanelWired(3);
+
+    await press("Home");
+    assert.equal(doc.activeElement, tabs()[0]);
+    assertPanelWired(0);
+  } finally {
+    await act(async () => root.unmount());
+    env.restore();
+  }
+});
+
+test("DashboardPage keyboard activation from KPI jumps into queue tablist and switches dimensions with Arrow keys", async () => {
+  const env = installDom();
+  const { createRoot } = await import("react-dom/client");
+  const { MemoryRouter } = await import("react-router-dom");
+  const { AuthProvider } = await import("./auth");
+  const { DashboardPage } = await import("./pages/DashboardPage");
+
+  const origApi = { ...api };
+  const project: Project = { id: "proj-1", name: "pay-gateway", description: "支付审计", status: "active", created_at: "2026-12-18T10:00:00.000Z" };
+  const job = makeJob(1, { status: "waiting_human", finished_at: null });
+  const finding = makeFinding();
+  const overview: DashboardOverview = {
+    generated_at: "2026-12-18T12:00:00.000Z",
+    calendar_timezone: "Asia/Shanghai",
+    totals: { projects: 1, tasks: 1, jobs: 1, findings: 1 },
+    distributions: {
+      projects: [{ key: "active", count: 1 }],
+      tasks: [{ key: "running", count: 1 }],
+      jobs: [{ key: "waiting_human", count: 1 }],
+      findings: [{ key: "confirmed", count: 1 }],
+    },
+    periods: {
+      today: { new_tasks: 1, completed_tasks: 0, new_findings: 1 },
+      last_7d: { new_tasks: 1, completed_tasks: 0, new_findings: 1 },
+    },
+    trend_7d: [{ date: "2026-12-18", new_tasks: 1, completed_tasks: 0, new_findings: 1 }],
+    active_projects: [{ id: "proj-1", name: "pay-gateway", status: "active", active_jobs: 1, task_count: 1, finding_count: 1, last_activity_at: "2026-12-18T11:00:00.000Z" }],
+    recent_activity: [],
+  };
+  const ops: DashboardOps = {
+    generated_at: "2026-12-18T12:00:00.000Z",
+    calendar_timezone: "Asia/Shanghai",
+    query_planes: { snapshot: "current", throughput: "history" },
+    totals: overview.totals,
+    findings: {
+      severity: [{ key: "critical", count: 1 }],
+      disposition: [{ key: "open", count: 1 }],
+      verify_status: [{ key: "confirmed", count: 1 }],
+      open_high_risk: {
+        total: 1,
+        truncated: false,
+        limit: 20,
+        items: [{
+          id: finding.id,
+          title: finding.title,
+          severity: "critical",
+          verify_status: "confirmed",
+          disposition: "open",
+          project_id: "proj-1",
+          project_name: "pay-gateway",
+          canvas_id: "canvas-01",
+          created_at: finding.created_at,
+        }],
+      },
+      coverage: { projects_with_findings: 1, projects: 1, tasks_with_findings: 1, tasks: 1 },
+    },
+    jobs: {
+      statuses: [{ key: "waiting_human", count: 1 }],
+      throughput: { window: "last_7d", timezone: "Asia/Shanghai", finished: 0, succeeded: 0, failed: 0, cancelled: 0, success_rate: null },
+      duration: { count: 0, avg_ms: null, p50_ms: null, p95_ms: null },
+      by_role: [],
+      concurrency: { active: 1, waiting_human: 1, global_cap: 8, utilization: 0.125 },
+      failure_reasons: [],
+    },
+  };
+
+  Object.assign(api, {
+    authStatus: async () => ({
+      auth_required: false,
+      has_users: true,
+      bootstrap_available: false,
+      default_admin_credentials_active: false,
+      session_ttl_days: 7,
+    }),
+    authMe: async () => ({
+      auth_required: false,
+      authenticated: true,
+      user: null,
+      actor: { type: "internal", name: "tester", role: "admin", scopes: ["admin"] },
+    }),
+    dashboardOverview: async () => overview,
+    dashboardOps: async () => ops,
+    dashboardUsage: async () => ({
+      generated_at: "2026-12-18T12:00:00.000Z",
+      calendar_timezone: "Asia/Shanghai",
+      period: "week" as const,
+      range: { start: "2026-12-12", end: "2026-12-18", days: ["2026-12-18"] },
+      totals: { requests: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, settled: 0, unknown: 0, not_reported: 0 },
+      workloads: {
+        main: { requests: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, settled: 0, unknown: 0, not_reported: 0 },
+        observational_memory: { requests: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, settled: 0, unknown: 0, not_reported: 0 },
+      },
+      series: [],
+      projects: [],
+      tasks: [],
+      models: [],
+      unconfirmed_models: [],
+    }),
+    projects: async () => [project],
+    jobs: async () => [job],
+    findings: async () => [finding],
+  });
+
+  const doc = env.dom.window.document;
+  const root = createRoot(doc.getElementById("root")!);
+
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          MemoryRouter,
+          { initialEntries: ["/"] },
+          createElement(AuthProvider, null, createElement(DashboardPage)),
+        ),
+      );
+    });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+
+    const kpiButtons = [...doc.querySelectorAll<HTMLButtonElement>(".ds-sb-kpi-grid button")];
+    assert.equal(kpiButtons.length, 4);
+    const highRiskKpi = kpiButtons[0]!;
+    await act(async () => { highRiskKpi.focus(); });
+    // detail === 0 models keyboard Enter/Space activation on a native button.
+    await act(async () => {
+      highRiskKpi.dispatchEvent(new env.dom.window.MouseEvent("click", { bubbles: true, cancelable: true, detail: 0 }));
+    });
+
+    const activeTab = doc.activeElement as HTMLButtonElement | null;
+    assert.equal(activeTab?.getAttribute("role"), "tab", "keyboard KPI activation must move focus into queue tablist");
+    assert.equal(activeTab?.getAttribute("aria-selected"), "true");
+    assert.match(activeTab?.textContent ?? "", /高危未闭环/);
+
+    // From focused high_risk tab, ArrowRight switches to jobs tab and updates controlled tabpanel.
+    await act(async () => {
+      activeTab?.dispatchEvent(new env.dom.window.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+    });
+    const nextTab = doc.activeElement as HTMLButtonElement | null;
+    assert.equal(nextTab?.getAttribute("role"), "tab");
+    assert.equal(nextTab?.getAttribute("aria-selected"), "true");
+    assert.match(nextTab?.textContent ?? "", /异常与活跃运行/);
+    const controlledPanel = doc.getElementById(nextTab?.getAttribute("aria-controls") ?? "");
+    assert.equal(controlledPanel?.getAttribute("role"), "tabpanel");
+    assert.equal(controlledPanel?.getAttribute("aria-labelledby"), nextTab?.id);
+  } finally {
+    await act(async () => root.unmount());
+    Object.assign(api, origApi);
+    env.restore();
+  }
+});

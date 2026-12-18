@@ -13,7 +13,7 @@ import {
   Wrench,
   type KubaiIconComponent,
 } from "kubai-icons-react";
-import { useMemo, useRef, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import type {
   DashboardActivityItem,
@@ -320,21 +320,47 @@ export function DashboardKeySignals({
     return null;
   }
 
+  const tabsBaseId = useId();
+  const tabRefs = useRef<Map<DashboardSignalTab, HTMLButtonElement>>(new Map());
+  const tabId = (key: DashboardSignalTab) => `${tabsBaseId}-tab-${key}`;
+  const panelId = (key: DashboardSignalTab) => `${tabsBaseId}-panel-${key}`;
+
+  function handleTabKeyDown(event: React.KeyboardEvent<HTMLButtonElement>, index: number) {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
+    else if (event.key === "ArrowLeft") nextIndex = (index - 1 + tabs.length) % tabs.length;
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = tabs.length - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const target = tabs[nextIndex]!;
+    onSelectTab(target.key);
+    tabRefs.current.get(target.key)?.focus();
+  }
+
   return (
     <section id="key-signals" className="ds-sb-card ds-sb-queue" tabIndex={-1} aria-label="优先待处理队列">
       <div className="ds-sb-queue-head">
         <div className="ds-sb-seg-tabs" role="tablist" aria-label="关键内容维度">
-          {tabs.map((tab) => {
+          {tabs.map((tab, index) => {
             const selected = activeTab === tab.key;
             return (
               <button
                 key={tab.key}
+                ref={(node) => {
+                  if (node) tabRefs.current.set(tab.key, node);
+                  else tabRefs.current.delete(tab.key);
+                }}
+                id={tabId(tab.key)}
                 type="button"
                 role="tab"
+                tabIndex={selected ? 0 : -1}
                 aria-selected={selected}
+                aria-controls={panelId(tab.key)}
                 title={tab.label}
                 className="ds-sb-seg-tab has-short"
                 onClick={() => onSelectTab(tab.key)}
+                onKeyDown={(event) => handleTabKeyDown(event, index)}
               >
                 {tab.alert && <i className={`ds-sb-seg-dot is-${tab.alert}`} aria-hidden="true" />}
                 <span className="ds-sb-tlabel">{tab.label}</span>
@@ -382,7 +408,7 @@ export function DashboardKeySignals({
       </div>
 
       {activeTab === "attention" && (
-        <div id="attention" className="space-y-2.5">
+        <div id={panelId("attention")} role="tabpanel" aria-labelledby={tabId("attention")} tabIndex={0} className="space-y-2.5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]">
           {windowSummary.hasOutsideWindowAttention && (
             <div className="ds-sb-alert-bar is-warn" role="status">
               <span className="ds-sb-alert-l">
@@ -504,7 +530,7 @@ export function DashboardKeySignals({
       )}
 
       {activeTab === "high_risk" && (
-        <div className="space-y-2">
+        <div id={panelId("high_risk")} role="tabpanel" aria-labelledby={tabId("high_risk")} tabIndex={0} className="space-y-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]">
           {ops?.findings.open_high_risk.truncated && !sliceFilter && (
             <div className="ds-sb-alert-bar is-warn" role="status">
               <span className="font-mono text-[12px]">
@@ -582,7 +608,7 @@ export function DashboardKeySignals({
       )}
 
       {activeTab === "jobs" && (
-        <div className="space-y-2.5">
+        <div id={panelId("jobs")} role="tabpanel" aria-labelledby={tabId("jobs")} tabIndex={0} className="space-y-2.5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]">
           {ops && ops.jobs.failure_reasons.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5" aria-label="高频失败原因">
               {ops.jobs.failure_reasons.slice(0, 4).map((reason) => (
@@ -666,7 +692,7 @@ export function DashboardKeySignals({
       )}
 
       {activeTab === "projects" && (
-        <div className="ds-sb-proj-split">
+        <div id={panelId("projects")} role="tabpanel" aria-labelledby={tabId("projects")} tabIndex={0} className="ds-sb-proj-split focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]">
           <div className="min-w-0" aria-label="项目工作区">
             <div className="ds-sb-proj-col-head">
               <span>项目工作区</span>

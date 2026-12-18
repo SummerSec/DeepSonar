@@ -50,7 +50,7 @@ export function DashboardKpiGrid({
   blockerFocusCount: number;
   loadedFocusCount: number;
   selectedKpi: DashboardKpiSelection;
-  onSelectKpi: (selection: DashboardKpiSelection) => void;
+  onSelectKpi: (selection: DashboardKpiSelection, options?: { focusQueue?: boolean }) => void;
 }) {
   const hr = metrics.openHighRisk;
   const hrAlert = hr.count > 0 || hr.windowPartial;
@@ -117,7 +117,7 @@ export function DashboardKpiGrid({
         className="ds-sb-kpi-tile"
         aria-pressed={selectedKpi === "high_risk"}
         title={hrTooltip}
-        onClick={() => onSelectKpi("high_risk")}
+        onClick={(event) => onSelectKpi("high_risk", { focusQueue: event.detail === 0 })}
       >
         <div className="ds-sb-kpi-top">
           <span className="ds-sb-kpi-label">
@@ -155,7 +155,7 @@ export function DashboardKpiGrid({
         className="ds-sb-kpi-tile"
         aria-pressed={selectedKpi === "attention"}
         title={attentionTooltip}
-        onClick={() => onSelectKpi("attention")}
+        onClick={(event) => onSelectKpi("attention", { focusQueue: event.detail === 0 })}
       >
         <div className="ds-sb-kpi-top">
           <span className="ds-sb-kpi-label">
@@ -201,7 +201,7 @@ export function DashboardKpiGrid({
         className="ds-sb-kpi-tile"
         aria-pressed={selectedKpi === "jobs"}
         title={concTooltip}
-        onClick={() => onSelectKpi("jobs")}
+        onClick={(event) => onSelectKpi("jobs", { focusQueue: event.detail === 0 })}
       >
         <div className="ds-sb-kpi-top">
           <span className="ds-sb-kpi-label">
@@ -244,7 +244,7 @@ export function DashboardKpiGrid({
         className="ds-sb-kpi-tile"
         aria-pressed={selectedKpi === "failed_jobs"}
         title={tpTooltip}
-        onClick={() => onSelectKpi("failed_jobs")}
+        onClick={(event) => onSelectKpi("failed_jobs", { focusQueue: event.detail === 0 })}
       >
         <div className="ds-sb-kpi-top">
           <span className="ds-sb-kpi-label">

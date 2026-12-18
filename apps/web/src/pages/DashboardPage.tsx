@@ -154,8 +154,18 @@ export function DashboardPage() {
     return rows.slice(0, 8);
   }, [findings, jobs, overview?.active_projects, projects]);
 
-  function handleSelectKpi(selection: DashboardKpiSelection) {
+  const [pendingQueueFocusTab, setPendingQueueFocusTab] = useState<DashboardSignalTab | null>(null);
+
+  useEffect(() => {
+    if (!pendingQueueFocusTab) return;
+    const activeTabButton = signalsRef.current?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]');
+    activeTabButton?.focus({ preventScroll: true });
+    setPendingQueueFocusTab(null);
+  }, [pendingQueueFocusTab, activeTab]);
+
+  function handleSelectKpi(selection: DashboardKpiSelection, options?: { focusQueue?: boolean }) {
     setSelectedKpi(selection);
+    const targetTab: DashboardSignalTab = selection === "failed_jobs" ? "jobs" : selection;
     if (selection === "failed_jobs") {
       setUserTab("jobs");
       setSliceFilter(
@@ -167,7 +177,8 @@ export function DashboardPage() {
       setUserTab(selection);
       setSliceFilter(null);
     }
-    signalsRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    signalsRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    if (options?.focusQueue) setPendingQueueFocusTab(targetTab);
   }
 
   function toggleSliceFilter(
@@ -183,7 +194,7 @@ export function DashboardPage() {
         ? null
         : { group, key, label }
     ));
-    signalsRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    signalsRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
   }
 
   const distributionGroups = useMemo<SegmentedDistributionGroup[]>(() => {

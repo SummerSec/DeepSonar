@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { JobSummary } from "../../api";
 import { formatDurationMs } from "../../dashboard-overview";
 import { STATUS_LABEL, relativeTime } from "../../ui";
@@ -22,7 +22,7 @@ function jobDurationMs(job: JobSummary): number | null {
   return end - start;
 }
 
-/** 近 24 次运行状态条（Status board 紧凑条，替代重复的 24 柱+24 格双视图）。 */
+/** 近 24 次运行状态条（按稳定 Job ID 绑定焦点与检查状态，防止轮询静默换目标）。 */
 export function DashboardUptimeStrip({
   jobs,
   freshClock,
@@ -34,26 +34,78 @@ export function DashboardUptimeStrip({
   selectedJobId?: string | null;
   onSelectJob: (job: JobSummary) => void;
 }) {
-  const [scrubIndex, setScrubIndex] = useState<number | null>(null);
+  const [scrubJobId, setScrubJobId] = useState<string | null>(null);
+  const [handoffNotice, setHandoffNotice] = useState<string | null>(null);
+  const focusedJobIdRef = useRef<string | null>(null);
+  const focusedOrderIndexRef = useRef<number>(0);
+  const handoffInFlightRef = useRef(false);
+  const buttonMapRef = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const groupRef = useRef<HTMLDivElement | null>(null);
+
+  const orderedJobs = useMemo(
+    () =>
+      [...jobs]
+        .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.id.localeCompare(b.id))
+        .slice(-24),
+    [jobs],
+  );
 
   const slots = useMemo(() => {
-    const ordered = [...jobs]
-      .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
-      .slice(-24);
-    const pad = Math.max(0, 24 - ordered.length);
+    const pad = Math.max(0, 24 - orderedJobs.length);
     return [
       ...Array.from({ length: pad }, (_, idx) => ({
-        index: idx,
+        key: `empty-${idx}`,
+        orderIndex: -1,
         state: "empty" as BarState,
         job: null as JobSummary | null,
       })),
-      ...ordered.map((job, idx) => ({
-        index: pad + idx,
+      ...orderedJobs.map((job, idx) => ({
+        key: job.id,
+        orderIndex: idx,
         state: barState(job.status),
         job,
       })),
     ];
-  }, [jobs]);
+  }, [orderedJobs]);
+
+  useLayoutEffect(() => {
+    const focusedId = focusedJobIdRef.current;
+    if (!focusedId) return;
+
+    const currentIndex = orderedJobs.findIndex((job) => job.id === focusedId);
+    if (currentIndex >= 0) {
+      focusedOrderIndexRef.current = currentIndex;
+      const targetButton = buttonMapRef.current.get(focusedId);
+      if (targetButton && document.activeElement !== targetButton) {
+        handoffInFlightRef.current = true;
+        targetButton.focus({ preventScroll: true });
+        handoffInFlightRef.current = false;
+      }
+      return;
+    }
+
+    // 原聚焦运行已离开近 24 次窗口：显式将焦点移交到最近邻运行或容器，并播报目标变更。
+    if (orderedJobs.length > 0) {
+      const nextIndex = Math.min(Math.max(0, focusedOrderIndexRef.current), orderedJobs.length - 1);
+      const nextJob = orderedJobs[nextIndex]!;
+      focusedJobIdRef.current = nextJob.id;
+      focusedOrderIndexRef.current = nextIndex;
+      setScrubJobId(nextJob.id);
+      setHandoffNotice(`原聚焦运行 #${focusedId.slice(0, 8)} 已移出近 24 次窗口，焦点已移至 #${nextJob.id.slice(0, 8)}`);
+      const nextButton = buttonMapRef.current.get(nextJob.id);
+      if (nextButton) {
+        handoffInFlightRef.current = true;
+        nextButton.focus({ preventScroll: true });
+        handoffInFlightRef.current = false;
+      }
+      return;
+    }
+
+    focusedJobIdRef.current = null;
+    setScrubJobId(null);
+    setHandoffNotice(`原聚焦运行 #${focusedId.slice(0, 8)} 已移出近 24 次窗口，当前无近期运行`);
+    groupRef.current?.focus({ preventScroll: true });
+  }, [orderedJobs]);
 
   const counts = useMemo(() => {
     let ok = 0;
@@ -71,7 +123,10 @@ export function DashboardUptimeStrip({
     return { ok, running, pending, warn, failed };
   }, [slots]);
 
-  const scrubbed = scrubIndex !== null ? slots[scrubIndex]?.job ?? null : null;
+  const scrubbed = useMemo(
+    () => (scrubJobId ? orderedJobs.find((job) => job.id === scrubJobId) ?? null : null),
+    [orderedJobs, scrubJobId],
+  );
 
   return (
     <section className="ds-sb-card ds-sb-uptime" aria-label="近 24 次运行状态">
@@ -79,7 +134,9 @@ export function DashboardUptimeStrip({
         <div className="ds-sb-card-title">
           <h2>近 24 次运行状态</h2>
           <span className="ds-sb-uptime-scrub" aria-live="polite">
-            {scrubbed ? (
+            {handoffNotice ? (
+              <span>{handoffNotice}</span>
+            ) : scrubbed ? (
               <>
                 <strong>#{scrubbed.id.slice(0, 8)}</strong>
                 <span>
@@ -100,32 +157,62 @@ export function DashboardUptimeStrip({
       </div>
 
       <div
-        className={`ds-sb-ubars${scrubIndex !== null ? " is-scrubbing" : ""}`}
+        ref={groupRef}
+        tabIndex={-1}
+        className={`ds-sb-ubars${scrubbed !== null ? " is-scrubbing" : ""}`}
         role="group"
         aria-label="近 24 次运行柱条"
-        onPointerLeave={() => setScrubIndex(null)}
+        onPointerLeave={() => setScrubJobId(focusedJobIdRef.current)}
       >
         {slots.map((slot) => {
           const job = slot.job;
           const isSelected = Boolean(job && selectedJobId && job.id === selectedJobId);
+          const isScrubbed = Boolean(job && scrubJobId === job.id);
           const statusLabel = job ? (STATUS_LABEL[job.status] ?? job.status) : "无记录";
           const tip = job
             ? `#${job.id.slice(0, 8)} · ${job.canvas_title || job.role_name || job.type} · ${statusLabel} · ${formatDurationMs(jobDurationMs(job))}`
             : "该槽位无运行记录";
           return (
             <button
-              key={slot.index}
+              key={slot.key}
+              ref={(node) => {
+                if (!job) return;
+                if (node) buttonMapRef.current.set(job.id, node);
+                else buttonMapRef.current.delete(job.id);
+              }}
               type="button"
               disabled={!job}
+              data-job-id={job?.id}
               data-state={slot.state}
               aria-pressed={isSelected}
               aria-label={job ? `${job.project_name || job.project_id.slice(0, 8)} ${job.role_name || job.type} ${statusLabel}` : "无运行记录"}
               title={tip}
-              className={`ds-sb-ubar${scrubIndex === slot.index || isSelected ? " is-active" : ""}`}
-              onPointerEnter={() => job && setScrubIndex(slot.index)}
-              onFocus={() => job && setScrubIndex(slot.index)}
-              onBlur={() => setScrubIndex(null)}
-              onClick={() => job && onSelectJob(job)}
+              className={`ds-sb-ubar${isScrubbed || isSelected ? " is-active" : ""}`}
+              onPointerEnter={() => {
+                if (!job) return;
+                setHandoffNotice(null);
+                setScrubJobId(job.id);
+              }}
+              onFocus={() => {
+                if (!job) return;
+                focusedJobIdRef.current = job.id;
+                focusedOrderIndexRef.current = slot.orderIndex;
+                setScrubJobId(job.id);
+                if (!handoffInFlightRef.current) setHandoffNotice(null);
+              }}
+              onBlur={(event) => {
+                if (!job || !event.currentTarget.isConnected) return;
+                const next = event.relatedTarget as Node | null;
+                if (next && groupRef.current?.contains(next)) return;
+                focusedJobIdRef.current = null;
+                setScrubJobId(null);
+                setHandoffNotice(null);
+              }}
+              onClick={() => {
+                if (!job) return;
+                setHandoffNotice(null);
+                onSelectJob(job);
+              }}
             >
               <span className="ds-sb-ubar-fill" />
             </button>
