@@ -2,15 +2,14 @@ import { DownloadSimple, Eye, File, PencilSimple, Trash, X } from "@phosphor-ico
 import { assetFacets } from "@deepsonar/shared-types";
 import { AssetDirectoryFilters } from "./components/AssetDirectoryFilters";
 import { SharedAssetUpload } from "./components/SharedAssetUpload";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, AssetReadError, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPolicy, type SharedAssetFilter, type SharedAssetCounts } from "./api";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import { api, AssetReadError, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPolicy, type SharedAssetFilter } from "./api";
+import { PAGE_SIZE, readAssetWindow, type AssetWindow, type PageAction } from "./shared-asset-directory";
 import { facetText, formatBytes } from "./shared-asset-display";
 import { useAuth } from "./auth";
 import { SharedAssetDetailDrawer } from "./components/SharedAssetDetailDrawer";
 import { usePendingClassification } from "./usePendingClassification";
 import { canAccessAnyScope } from "./permissions";
-
-const PAGE_SIZE = 50;
 
 function AssetRows({
   assets,
@@ -168,16 +167,15 @@ type DirectoryProps = { projectId: string | null; findingId?: string; writable: 
 
 function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
   const platform = projectId === null && !findingId;
-  const [assets, setAssets] = useState<SharedAsset[]>([]);
+  const [directory, setDirectory] = useState<(AssetWindow & { rangeChanged: boolean }) | null>(null);
+  const { items: assets = [], counts = null, offset = 0 } = directory ?? {};
   const [policy, setPolicy] = useState<SharedAssetPolicy | null>(null);
   const [policyError, setPolicyError] = useState(false);
   const [filter, setFilter] = useState<SharedAssetFilter>({});
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [counts, setCounts] = useState<SharedAssetCounts | null>(null);
-  const [retryMore, setRetryMore] = useState(false);
+  const [retryPage, setRetryPage] = useState<PageAction | null>(null);
   const section = useRef<HTMLElement>(null);
-  const moreButton = useRef<HTMLButtonElement>(null);
   const focusNext = useRef<{ from: Element; id?: string; revealRow?: boolean } | null>(null);
   const [loadError, setLoadError] = useState<AssetReadError | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -187,7 +185,6 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
   const [reload, setReload] = useState<{ assetId?: string }>({});
   const directoryError = useRef<HTMLDivElement>(null);
   const previousFilter = useRef(filter);
-  const loaded = useRef<{ items: SharedAsset[]; revision: string } | null>(null);
   const request = useRef(0);
 
   useEffect(() => {
@@ -199,87 +196,74 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
     return () => { active = false; };
   }, [projectId, reload]);
 
-  const loadPage = useCallback(async (more: boolean, signal?: AbortSignal) => {
+  async function loadPage(action: PageAction, signal?: AbortSignal) {
     const id = ++request.current;
     const changed = previousFilter.current !== filter;
     previousFilter.current = filter;
     if (changed) {
-      loaded.current = null;
-      setAssets([]);
-      setCounts(null);
+      setDirectory(null);
       setPendingDeleteId(null);
     }
     if (!signal) { setLoadError(null); setLoading(true); }
     try {
-      // 只拼接同一组有序版本。遇到并发增删或换版，丢弃本次读到的页，按原条件重读一次。
-      const previous = loaded.current;
-      const visible = previous?.items.length ?? 0;
-      const wanted = more ? visible + PAGE_SIZE : Math.max(PAGE_SIZE, visible);
-      const items = more && previous ? [...previous.items] : [];
-      let revision = more ? previous?.revision : undefined;
-      let restarted = false;
-      let nextCounts: SharedAssetCounts;
-      for (;;) {
-        const params = { ...filter, limit: PAGE_SIZE, offset: items.length };
+      const next = await readAssetWindow(changed ? null : directory, action, filter.match ?? "exact", async offset => {
+        const params = { ...filter, limit: PAGE_SIZE, offset };
         const page = findingId ? await api.findingSharedAssets(findingId, params, signal)
           : projectId ? await api.projectSharedAssets(projectId, params, signal) : await api.platformSharedAssets(params, signal);
-        if (request.current !== id || signal?.aborted) return;
-        if (revision !== undefined && revision !== page.result_revision) {
-          if (restarted) throw new AssetReadError("目录仍在变化，请重试。", "retry");
-          restarted = true;
-          revision = undefined;
-          items.length = 0;
-          continue;
-        }
-        revision = page.result_revision;
-        nextCounts = page.counts;
-        items.push(...page.items);
-        if (!page.items.length || items.length >= Math.min(wanted, nextCounts[filter.match ?? "exact"])) break;
-      }
+        return request.current === id && !signal?.aborted ? page : undefined;
+      });
+      if (!next || request.current !== id || signal?.aborted) return;
+      const paging = action === "next" || action === "previous";
+      const rangeChanged = paging && assets.length > 0 && next.items.length > 0 &&
+        directory?.result_revision !== next.result_revision &&
+        !next.items.some(item => item.version_id === assets[0].version_id || item.version_id === assets.at(-1)?.version_id);
       const active = document.activeElement;
       const row = active?.closest<HTMLElement>("[data-asset-row]");
-      if (active && moreButton.current === active) {
-        // 页首有增删时，原行号会偏移。从最后一份仍可见的旧版本之后继续。
-        let firstNew = visible;
-        if (more && restarted && previous) {
-          const seen = new Set(previous.items.map(item => item.version_id));
-          firstNew = items.length;
-          while (firstNew && !seen.has(items[firstNew - 1].version_id)) firstNew--;
+      const pager = active instanceof HTMLElement && section.current?.contains(active) && active.dataset.assetPage;
+      if (active && pager) {
+        const atEnd = next.offset + next.items.length >= next.counts[filter.match ?? "exact"];
+        if (rangeChanged) {
+          focusNext.current = { from: active, id: next.items[0].id, revealRow: true };
+        } else if (paging) {
+          // 从原末行之后或原首行之前继续阅读。即使并发换版或裁掉远页，也不依赖旧行号。
+          const seen = new Map(assets.map(item => [item.id, item.version_id]));
+          const forward = action === "next";
+          const rows = forward ? next.items : [...next.items].reverse();
+          let index = rows.length;
+          while (index && seen.get(rows[index - 1].id) !== rows[index - 1].version_id) index--;
+          focusNext.current = { from: active, id: (rows[index] ?? rows.at(-1))?.id, revealRow: true };
+        } else if (action === "first" || (pager === "next" ? atEnd : pager === "first" ? next.offset <= PAGE_SIZE : !next.offset)) {
+          focusNext.current = { from: active, id: (pager === "next" ? next.items.at(-1) : next.items[0])?.id };
         }
-        if (more && items[firstNew]) {
-          focusNext.current = { from: active, id: items[firstNew].id, revealRow: true };
-        } else if (items.length >= nextCounts[filter.match ?? "exact"]) {
-          // 重读后可能只剩一页。按钮即将移除，接续到末行，空列表回到搜索框。
-          focusNext.current = { from: active, id: items.at(-1)?.id };
-        }
-      } else if (active && row && section.current?.contains(row) && !items.some(item => item.id === row.dataset.assetRow)) {
+      } else if (active && row && section.current?.contains(row) && !next.items.some(item => item.id === row.dataset.assetRow)) {
         // 抽屉可能早已关闭。只在当前焦点所在行将被移除时，接续到同一位置或本目录搜索框。
         const index = Array.from(row.parentElement!.children).indexOf(row);
-        focusNext.current = { from: active, id: items[Math.min(index, items.length - 1)]?.id };
+        focusNext.current = { from: active, id: next.items[Math.min(index, next.items.length - 1)]?.id };
       }
-      loaded.current = { items, revision };
-      setAssets(items);
-      setCounts(nextCounts);
+      setDirectory({ ...next, rangeChanged });
+      if (pendingDeleteId && !next.items.some(item => item.id === pendingDeleteId)) setPendingDeleteId(null);
     } catch (err) {
       if (request.current !== id || signal?.aborted) return;
       const failure = err instanceof AssetReadError ? err : new AssetReadError("目录暂时无法加载。", "retry");
       setLoadError(failure);
-      setRetryMore(more && !!failure.action);
+      const retry = action !== "refresh" && failure.action ? action : null;
+      setRetryPage(retry);
       const active = document.activeElement;
-      const losingMore = active === moreButton.current && !(more && failure.action);
+      const losingPager = active instanceof HTMLElement && active.dataset.assetPage && active.dataset.assetPage !== retry && section.current?.contains(active);
       const losingRow = !failure.action && active?.closest("[data-asset-row]") && section.current?.contains(active);
-      if (active && (losingMore || losingRow)) focusNext.current = { from: active };
+      if (active && (losingPager || losingRow)) focusNext.current = { from: active };
       if (!failure.action) {
-        setAssets([]); setCounts(null); loaded.current = null;
+        setDirectory(null);
         setSelected(null); setPendingDeleteId(null); setError(null); setNotice(null);
       }
     } finally { if (request.current === id) setLoading(false); }
-  }, [projectId, findingId, filter]);
+  }
 
+  const readCurrent = useEffectEvent(() => loadPage("refresh"));
   useEffect(() => {
-    void loadPage(false);
+    void readCurrent();
     return () => { request.current++; };
-  }, [loadPage, reload]);
+  }, [projectId, findingId, filter, reload]);
 
   useLayoutEffect(() => {
     const next = focusNext.current;
@@ -287,8 +271,12 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
     if (!next || (document.activeElement !== document.body && document.activeElement !== next.from)) return;
     const target = next.id ? section.current?.querySelector<HTMLButtonElement>(`[data-asset-id="${next.id}"]`) : null;
     (target ?? directoryError.current ?? section.current?.querySelector<HTMLInputElement>(".asset-search input"))?.focus({ preventScroll: true });
-    // 只在主动翻页时露出第一份新增文件及其按钮，后台刷新不滚动。
-    if (next.revealRow) target?.closest("[data-asset-row]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    // 只有主动翻页才滚动。原位置消失时同时露出新范围说明和第一行。
+    if (next.revealRow) {
+      const range = section.current?.querySelector("[data-asset-range]");
+      if (range) range.scrollIntoView?.({ block: "start", inline: "nearest" });
+      else target?.closest("[data-asset-row]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
   }, [assets, loadError]);
 
   function refresh() { setReload({}); }
@@ -320,9 +308,9 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
   const pending = assets.some(item => item.classification.pending) || (hasFacet && !!counts?.pending);
   const canCheck = pending && !selected && !loading && !loadError && !busy && !pendingDeleteId;
   const longList = assets.length > 2 * PAGE_SIZE;
-  const paused = usePendingClassification(canCheck && !longList, signal => loadPage(false, signal));
-  const retryAt = loadError?.action && !retryMore && assets.some(asset => asset.id === reload.assetId) ? reload.assetId : undefined;
-  const failure = loadError && !retryMore && (
+  const paused = usePendingClassification(canCheck && !longList, signal => loadPage("refresh", signal));
+  const retryAt = loadError?.action && !retryPage && assets.some(asset => asset.id === reload.assetId) ? reload.assetId : undefined;
+  const failure = loadError && !retryPage && (
     <div ref={directoryError} role="alert" tabIndex={-1}
       className={retryAt ? "order-last flex min-w-0 items-center gap-1 text-[12px] text-[var(--badge-failed)] sm:order-first" : "ds-inline-alert"}>
       {retryAt ? <span className="shrink-0 leading-4" title={loadError.message}>
@@ -332,14 +320,29 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
       {loadError.action && <button type="button" className="ds-chip-btn shrink-0" onClick={event => {
         const row = event.currentTarget.closest("[data-asset-row]");
         (row?.querySelector<HTMLButtonElement>("[data-asset-id]") ?? section.current?.querySelector<HTMLInputElement>(".asset-search input"))?.focus({ preventScroll: true });
-        void loadPage(false);
+        void loadPage("refresh");
       }}>重试</button>}
     </div>
   );
   const total = counts?.[filter.match ?? "exact"];
-  const hasMore = total !== undefined && assets.length < total;
+  const hasMore = total !== undefined && offset + assets.length < total;
   const result = loading ? "正在加载…" : total === undefined || (hasFacet && total === 0) ? "" :
+    offset ? `第 ${offset + 1}–${offset + assets.length} 个，共 ${total} 个文件` :
     assets.length === total ? `共 ${total} 个文件` : `已加载 ${assets.length} / ${total} 个文件`;
+  function pageButton(action: Exclude<PageAction, "refresh">, label: string) {
+    if (loadError && retryPage !== action) return null;
+    return <>
+      <button type="button" data-asset-page={action} aria-disabled={loading || busy}
+        onClick={event => {
+          if (loading || busy) return;
+          event.currentTarget.focus({ preventScroll: true });
+          void loadPage(action);
+        }} className="ds-chip-btn min-h-11">
+        {loading ? "加载中…" : loadError ? "重试" : label}
+      </button>
+      {loadError && <span role="alert" className="ds-inline-alert flex-1">{loadError.message} 仍显示上次加载的结果。</span>}
+    </>;
+  }
   return (
     <section ref={section} className={findingId ? "asset-directory mt-6" : "asset-directory ds-surface"} aria-label={findingId ? "Finding 只读工作包" : undefined}>
       <div className={findingId ? "mb-2" : "ds-surface-head"}>
@@ -372,18 +375,21 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
             : filter.match ? "没有其他建议匹配。" : hasFacet && counts?.suggested ? `没有精确匹配，可查看 ${counts.suggested} 个建议匹配的文件。`
             : filtered ? "没有符合条件的文件，请调整或清空筛选。" : "暂时没有共享文件。"}
         </p>}
+        {offset > 0 && <div className="flex flex-wrap items-center gap-2">
+          {pageButton("previous", `查看前 ${PAGE_SIZE} 个`)}
+          {offset > PAGE_SIZE && pageButton("first", "回到开头")}
+        </div>}
+        {directory?.rangeChanged && <p role="status" data-asset-range="" className="text-[13px] text-[var(--muted)]">
+          目录已变化，原位置已不在当前范围。现显示第 {offset + 1}–{offset + assets.length} 个文件。
+        </p>}
         <AssetRows assets={assets} writable={writable} pendingDeleteId={pendingDeleteId} busy={busy}
           rowError={retryAt ? { id: retryAt, content: failure } : undefined}
           onRefresh={refresh} onInspect={(asset, preview) => setSelected({ asset, editing: false, preview })}
           onEdit={(asset) => setSelected({ asset, editing: true })}
           onRequestDelete={(asset) => setPendingDeleteId((cur) => cur === asset.id ? null : asset.id)}
           onConfirmDelete={(asset) => void remove(asset)} onCancelDelete={() => setPendingDeleteId(null)} />
-        {hasMore && (!loadError || retryMore) && assets.length > 0 && <div className="flex flex-wrap items-center gap-2">
-          <button ref={moreButton} type="button" aria-disabled={loading || busy}
-            onClick={() => { if (!loading && !busy) void loadPage(true); }} className="ds-chip-btn min-h-11">
-            {loading ? "加载中…" : loadError ? "重试" : "加载更多"}
-          </button>
-          {loadError && <span role="alert" className="ds-inline-alert flex-1">{loadError.message} 仍显示上次加载的结果。</span>}
+        {hasMore && assets.length > 0 && <div className="flex flex-wrap items-center gap-2">
+          {pageButton("next", "加载更多")}
         </div>}
         {canCheck && (paused || longList) && <button type="button" className="ds-chip-btn min-h-11" onClick={event => {
           if (event.currentTarget === document.activeElement) {
@@ -396,7 +402,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
       {selected && <SharedAssetDetailDrawer
         asset={selected.asset} writable={writable} initialEditing={selected.editing} initialPreview={selected.preview}
         onRefresh={(clear) => {
-          if (clear) { setAssets([]); setCounts(null); loaded.current = null; setPendingDeleteId(null); setNotice(null); }
+          if (clear) { setDirectory(null); setPendingDeleteId(null); setNotice(null); }
           refresh();
         }}
         onClose={() => setSelected(null)}

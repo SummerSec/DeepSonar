@@ -332,6 +332,138 @@ for (const change of ["页首新增", "页首移除", "等量替换", "移除上
   });
 }
 
+test("万条目录末页发生页首等量替换，重读只涉及相邻三页，反向翻页不重复", async () => {
+  const { readAssetWindow } = await import("./shared-asset-directory");
+  const original = Array.from({ length: 10_000 }, (_, i) => String(i));
+  const offsets: number[] = [];
+  let ids = original;
+  const read = async (offset: number) => {
+    offsets.push(offset);
+    return directoryPage(ids, offset, ids === original ? "a" : "b");
+  };
+  let page = (await readAssetWindow(null, "refresh", "exact", read))!;
+  for (let end = 100; end <= 9950; end += 50) {
+    page = (await readAssetWindow(page, "next", "exact", read))!;
+    assert.deepEqual(page.items.map(item => item.id), original.slice(Math.max(0, end - 150), end));
+  }
+  assert.deepEqual(offsets.splice(0), Array.from({ length: 199 }, (_, i) => i * 50));
+  const last = (await readAssetWindow(page, "next", "exact", read))!;
+  assert.deepEqual(offsets.splice(0), [9950]);
+  assert.equal(last.offset, 9850);
+  ids = ["新", ...original.slice(1)];
+  page = (await readAssetWindow(page, "next", "exact", read))!;
+  assert.deepEqual(offsets.splice(0), [9950, 9850, 9900, 9950]);
+  assert.equal(page.result_revision, "b".repeat(64));
+  assert.deepEqual(page.items.map(item => item.id), ids.slice(9850));
+  page = (await readAssetWindow(page, "refresh", "exact", read))!;
+  assert.deepEqual(offsets.splice(0), [9850, 9900, 9950]);
+  for (let start = 9800; start >= 0; start -= 50) {
+    page = (await readAssetWindow(page, "previous", "exact", read))!;
+    assert.deepEqual(offsets.splice(0), [start]);
+    assert.deepEqual(page.items.map(item => item.id), ids.slice(start, start + 150));
+  }
+});
+
+test("首批重读之前还有一次更新，以重读首个返回页为准，后续页必须一致", async () => {
+  const { readAssetWindow } = await import("./shared-asset-directory");
+  const ids = Array.from({ length: 99 }, (_, i) => String(i));
+  const first = directoryPage(ids, 0, "a");
+  const changed = ["二", "一", ...ids];
+  const offsets: number[] = [];
+  const page = (await readAssetWindow(first, "next", "exact", async offset => {
+    offsets.push(offset);
+    return offsets.length === 1 ? directoryPage(changed.slice(1), offset, "b") : directoryPage(changed, offset, "c");
+  }))!;
+  assert.deepEqual(offsets, [50, 0, 50]);
+  assert.equal(page.result_revision, "c".repeat(64));
+  assert.deepEqual(page.items.map(item => item.id), changed.slice(0, 100));
+});
+
+test("重读后原首尾版本均不在新范围，显示实际行号，从该范围开头继续", async t => {
+  const { root, click, document } = await setup(t);
+  const { FindingSharedAssets } = await import("./SharedAssetsPanel");
+  const before = Array.from({ length: 240 }, (_, i) => "旧" + i);
+  const after = Array.from({ length: 240 }, (_, i) => "新" + i);
+  const offsets: number[] = [];
+  t.mock.method(api, "findingSharedAssets", async (_: string, { offset = 0 }) => {
+    offsets.push(offset);
+    return offsets.length <= 4 ? directoryPage(before, offset, "a") : directoryPage(after, offset, "b");
+  });
+  await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
+  for (let i = 0; i < 4; i++) await click("加载更多");
+  assert.deepEqual(offsets, [0, 50, 100, 150, 200, 100, 150, 200]);
+  assert.match(document.querySelector("[role=status]")?.textContent ?? "", /目录已变化.*第 101–240 个文件/);
+  assert.deepEqual([...document.querySelectorAll("[data-asset-row]")].map(e => e.getAttribute("data-asset-row")), after.slice(100));
+  assert.equal(document.activeElement?.getAttribute("data-asset-id"), "新100");
+  await click("查看前 50 个");
+  assert.doesNotMatch(document.body.textContent!, /目录已变化/);
+  assert.equal(document.activeElement?.getAttribute("data-asset-id"), "新99");
+});
+
+test("深页读到第二次变动、残页、取消或范围消失，不发布混合清单", async () => {
+  const { readAssetWindow } = await import("./shared-asset-directory");
+  const ids = Array.from({ length: 262 }, (_, i) => String(i));
+  const current = { ...directoryPage(ids, 100, "a"), items: directoryPage(ids, 100, "a").items
+    .concat(directoryPage(ids, 150, "a").items, directoryPage(ids, 200, "a").items) };
+  const offsets: number[] = [];
+  await assert.rejects(readAssetWindow(current, "next", "exact", async offset => {
+    offsets.push(offset);
+    return directoryPage(ids.slice(1), offset, offsets.length > 2 ? "c" : "b");
+  }), /仍在变化/);
+  assert.deepEqual(offsets.splice(0), [250, 150, 200]);
+  assert.equal(current.items.length, 150);
+  await assert.rejects(readAssetWindow(current, "next", "exact", async offset =>
+    ({ ...directoryPage(ids, offset, "a"), items: [] })), /完整的一页/);
+  assert.equal(await readAssetWindow(current, "previous", "exact", async () => undefined), undefined);
+  for (const remaining of [53, 0]) {
+    const result = (await readAssetWindow(current, "next", "exact", async offset => {
+      offsets.push(offset);
+      return directoryPage(ids.slice(0, remaining), offset, "b");
+    }))!;
+    assert.deepEqual(offsets.splice(0), [250, remaining ? 50 : 0]);
+    assert.deepEqual(result.items.map(item => item.id), ids.slice(50, remaining));
+  }
+});
+
+test("深页按原方向重试、向前查看与回到开头都接续焦点，撤权清空所有页", async t => {
+  const { root, click, document, button } = await setup(t);
+  const { FindingSharedAssets } = await import("./SharedAssetsPanel");
+  const ids = Array.from({ length: 240 }, (_, i) => String(i));
+  const offsets: number[] = [];
+  let failure: AssetReadError | undefined;
+  t.mock.method(api, "findingSharedAssets", async (_: string, { offset = 0 }) => {
+    offsets.push(offset);
+    if (failure) throw failure;
+    return directoryPage(ids, offset, "a");
+  });
+  await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
+  for (let i = 0; i < 4; i++) await click("加载更多");
+  const active = () => document.activeElement?.getAttribute("data-asset-id");
+  assert.match(document.body.textContent!, /第 101–240 个，共 240 个文件/);
+  assert.equal(document.querySelectorAll("[data-asset-row]").length, 140);
+  assert.equal(active(), "200");
+  assert.ok(!button("加载更多"));
+  failure = new AssetReadError("目录暂时无法加载。", "retry");
+  await click("查看前 50 个");
+  assert.equal(document.activeElement, button("重试"));
+  assert.equal(document.querySelectorAll("[data-asset-row]").length, 140);
+  failure = undefined;
+  await click("重试");
+  assert.equal(active(), "99");
+  assert.match(document.body.textContent!, /第 51–200 个，共 240 个文件/);
+  await click("加载更多");
+  assert.equal(active(), "200");
+  await click("回到开头");
+  assert.equal(active(), "0");
+  assert.equal(document.querySelectorAll("[data-asset-row]").length, 50);
+  assert.deepEqual(offsets, [0, 50, 100, 150, 200, 50, 50, 200, 0]);
+  for (let i = 0; i < 3; i++) await click("加载更多");
+  failure = new AssetReadError("当前目录无权查看。");
+  await click("查看前 50 个");
+  assert.doesNotMatch(document.body.textContent!, /展册|个文件|加载更多|查看前|回到开头/);
+  assert.equal(document.activeElement?.getAttribute("role"), "alert");
+});
+
 test("重读时目录再次变动，保留原列表供重试，不拼接新旧结果", async t => {
   const { root, click, document, button } = await setup(t);
   const { FindingSharedAssets } = await import("./SharedAssetsPanel");
@@ -468,6 +600,21 @@ for (const move of [false, true]) {
     else assert.ok(document.activeElement?.closest(".asset-directory"), "刷新移走原行后焦点应留在目录");
   });
 }
+
+test("第五页保存后的刷新只重读当前三页，暂时失败不丢旧行，也不重复提交", async t => {
+  let reads = 0;
+  const { document, offsets, save, click, button } = await writableDirectory(t, 240, async () => {
+    if (++reads === 7) throw new AssetReadError("目录暂时无法加载。", "retry");
+    return 240;
+  });
+  assert.deepEqual(offsets, [0, 50, 100, 150, 200, 100, 150]);
+  assert.ok(button("编辑 文件239.txt") && !button("编辑 文件99.txt"));
+  await click("重试");
+  assert.deepEqual(offsets.slice(7), [100, 150, 200]);
+  assert.equal(save.mock.callCount(), 1);
+  assert.equal(document.activeElement?.getAttribute("data-asset-id"), "239");
+  assert.equal(document.querySelectorAll("[data-asset-row]").length, 140);
+});
 
 test("保存后重读多页遇到目录变化，自动从第一页重查且只保存一次", async t => {
   let reads = 0;
