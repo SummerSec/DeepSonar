@@ -84,7 +84,7 @@ test("目录只在可见时检查待识别结果，更新后停止，保留所�
   ready.classification.suggestions = { domains: ["web", "mobile"], kinds: ["config"], platforms: ["android", "ios"] };
   let pending = true;
   const list = t.mock.method(api, "findingSharedAssets", async () => ({
-    offset: 0, limit: 50, items: [pending ? pendingFile() : ready],
+    offset: 0, limit: 50, result_revision: "a".repeat(64), items: [pending ? pendingFile() : ready],
     counts: { exact: 1, suggested: 0, pending: Number(pending), domains: {}, kinds: {}, platforms: {} },
   }));
   await clock.hide(true);
@@ -114,7 +114,7 @@ test("后台补算迟迟未完成时停止自动读取，可手动刷新，撤�
   let denied = false;
   const list = t.mock.method(api, "findingSharedAssets", async () => {
     if (denied) throw new AssetReadError("无法继续查看。");
-    return { offset: 0, limit: 50, items: [pendingFile()],
+    return { offset: 0, limit: 50, result_revision: "a".repeat(64), items: [pendingFile()],
       counts: { exact: 1, suggested: 0, pending: 1, domains: {}, kinds: {}, platforms: {} } };
   });
   await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
@@ -190,7 +190,7 @@ test("补算检查遇到短暂故障不丢文件，确认撤权时关闭详情�
   await clock.hide(false);
   const file = pendingFile();
   const list = t.mock.method(api, "findingSharedAssets", async () => { throw new AssetReadError("目录已不可见。"); });
-  list.mock.mockImplementationOnce(async () => ({ offset: 0, limit: 50, items: [file],
+  list.mock.mockImplementationOnce(async () => ({ offset: 0, limit: 50, result_revision: "a".repeat(64), items: [file],
     counts: { exact: 1, suggested: 0, pending: 1, domains: {}, kinds: {}, platforms: {} } }));
   let visits = 0;
   t.mock.method(api, "sharedAssetDetails", async () => {
@@ -231,7 +231,7 @@ test("等待识别时收到更新版本，只提示重新核对，不自动切�
 function pendingPage(total: number, offset: number, pending: boolean) {
   const items = Array.from({ length: Math.min(50, total - offset) }, (_, i) =>
     ({ ...(pending && i + offset === 0 ? pendingFile() : asAsset(preview(1))), id: String(i + offset) }));
-  return { offset, limit: 50, items, counts: { exact: total, suggested: 0, pending: Number(pending), domains: {}, kinds: {}, platforms: {} } };
+  return { offset, limit: 50, result_revision: "a".repeat(64), items, counts: { exact: total, suggested: 0, pending: Number(pending), domains: {}, kinds: {}, platforms: {} } };
 }
 
 for (const outcome of ["缩短", "清空", "已移焦", "暂时失败"]) {
@@ -293,11 +293,99 @@ for (const total of [75, 108]) {
   });
 }
 
+function directoryPage(ids: string[], offset: number, revision: string) {
+  return {
+    result_revision: revision.repeat(64), offset, limit: 50,
+    counts: { exact: ids.length, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
+    items: ids.slice(offset, offset + 50).map(id => ({
+      ...asAsset(preview(1)), id, version_id: `版本-${id}`, logical_key: `展册/${id}.txt`,
+    })),
+  };
+}
+
+for (const change of ["页首新增", "页首移除", "等量替换", "移除上页末行", "清空"]) {
+  test(`两次分页之间${change}，按原条件取回完整结果`, async t => {
+    const { root, button, click, document } = await setup(t);
+    const { FindingSharedAssets } = await import("./SharedAssetsPanel");
+    const before = Array.from({ length: 99 }, (_, i) => String(i));
+    const after = change === "页首新增" ? ["新", ...before] : change === "页首移除" ? before.slice(1)
+      : change === "等量替换" ? ["新", ...before.slice(1)]
+      : change === "移除上页末行" ? before.filter(id => id !== "49") : [];
+    const offsets: number[] = [];
+    t.mock.method(api, "findingSharedAssets", async (scope: string, { offset = 0 }) => {
+      assert.equal(scope, "catalog");
+      offsets.push(offset);
+      return offsets.length === 1 ? directoryPage(before, offset, "a") : directoryPage(after, offset, "b");
+    });
+    await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
+    await click("加载更多");
+    const rows = [...document.querySelectorAll("[data-asset-row]")].map(row => row.getAttribute("data-asset-row"));
+    assert.deepEqual(rows, after);
+    assert.deepEqual(offsets, after.length ? [0, 50, 0, 50] : [0, 50, 0]);
+    assert.ok(!button("加载更多"));
+    if (after.length) {
+      assert.ok(document.body.textContent!.includes(`共 ${after.length} 个文件`));
+      assert.equal(document.activeElement?.getAttribute("data-asset-id"), "50", "从翻页前末行之后继续阅读");
+    } else {
+      assert.equal(document.activeElement?.getAttribute("aria-label"), "搜索文件");
+    }
+  });
+}
+
+test("重读时目录再次变动，保留原列表供重试，不拼接新旧结果", async t => {
+  const { root, click, document, button } = await setup(t);
+  const { FindingSharedAssets } = await import("./SharedAssetsPanel");
+  const original = Array.from({ length: 60 }, (_, i) => String(i));
+  const offsets: number[] = [];
+  t.mock.method(api, "findingSharedAssets", async (_: string, { offset = 0 }) => {
+    offsets.push(offset);
+    const revision = offsets.length === 1 ? "a" : offsets.length <= 3 ? "b" : "c";
+    return directoryPage([revision, ...original], offset, revision);
+  });
+  await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
+  await click("加载更多");
+  assert.deepEqual(offsets, [0, 50, 0, 50]);
+  assert.match(document.body.textContent!, /目录仍在变化/);
+  assert.ok(button("预览 展册/a.txt") && !button("预览 展册/b.txt"));
+  assert.equal(document.querySelectorAll("[data-asset-row]").length, 50);
+  assert.equal(document.activeElement, button("重试"));
+  await click("重试");
+  assert.ok(button("预览 展册/c.txt") && !button("预览 展册/a.txt"));
+  assert.match(document.body.textContent!, /共 61 个文件/);
+  assert.ok(!button("重试") && !button("加载更多"));
+});
+
+test("翻页重读不抢回已移出的焦点，确认失权时清除旧结果", async t => {
+  const { root, document, button } = await setup(t);
+  const { FindingSharedAssets } = await import("./SharedAssetsPanel");
+  const ids = Array.from({ length: 70 }, (_, i) => String(i));
+  let finish!: () => void;
+  const delayed = new Promise<void>(resolve => { finish = resolve; });
+  const offsets: number[] = [];
+  t.mock.method(api, "findingSharedAssets", async (_: string, { offset = 0 }) => {
+    offsets.push(offset);
+    if (offsets.length === 1) return directoryPage(ids, 0, "a");
+    if (offsets.length === 2) return directoryPage(ids.slice(1), offset, "b");
+    await delayed;
+    throw new AssetReadError("当前目录无权查看。");
+  });
+  await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
+  const more = button("加载更多")!;
+  await act(async () => { more.focus(); more.click(); });
+  const elsewhere = document.body.appendChild(document.createElement("button"));
+  elsewhere.focus();
+  await act(async () => finish());
+  assert.deepEqual(offsets, [0, 50, 0]);
+  assert.equal(document.activeElement, elsewhere);
+  assert.match(document.body.textContent!, /当前目录无权查看/);
+  assert.doesNotMatch(document.body.textContent!, /展册|个文件|加载更多/);
+});
+
 test("文件总数与已加载数区分，末页正好装满时不再请求空页", async t => {
   const { root, click, button, document } = await setup(t);
   const { FindingSharedAssets } = await import("./SharedAssetsPanel");
   const page = t.mock.method(api, "findingSharedAssets", async (_: string, { offset = 0, limit = 50 }) => ({
-    offset, limit, counts: { exact: 100, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
+    offset, limit, result_revision: "a".repeat(64), counts: { exact: 100, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
     items: Array.from({ length: limit }, (_, i) => ({ ...asAsset(preview(1)), id: String(offset + i) })),
   }));
   await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
@@ -317,7 +405,7 @@ test("翻页暂不可用保留上次结果，确认撤权后不再显示名称�
     requests++;
     if (requests === 1) return {
       items: Array.from({ length: 50 }, (_, i) => ({ ...asAsset(preview(1)), id: String(i) })),
-      offset: 0, limit: 50, counts: { exact: 51, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
+      offset: 0, limit: 50, result_revision: "a".repeat(64), counts: { exact: 51, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
     };
     if (requests === 2) throw new AssetReadError("稍后重试。", "retry");
     throw new AssetReadError("没有权限。");
@@ -344,7 +432,7 @@ async function writableDirectory(t: TestContext, total: number, beforePage: (off
   t.mock.method(api, "platformSharedAssets", async ({ offset = 0, limit = 50 }) => {
     offsets.push(offset);
     const count = await beforePage(offset);
-    return { offset, limit, counts: { exact: count, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
+    return { offset, limit, result_revision: String(count).padStart(64, "0"), counts: { exact: count, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
       items: Array.from({ length: Math.min(count - offset, limit) }, (_, i) => file(i + offset)) };
   });
   t.mock.method(api, "sharedAssetDetails", async () => file(total - 1));
@@ -380,6 +468,15 @@ for (const move of [false, true]) {
     else assert.ok(document.activeElement?.closest(".asset-directory"), "刷新移走原行后焦点应留在目录");
   });
 }
+
+test("保存后重读多页遇到目录变化，自动从第一页重查且只保存一次", async t => {
+  let reads = 0;
+  const { offsets, save, document } = await writableDirectory(t, 101, async () => ++reads <= 4 ? 101 : 100);
+  assert.deepEqual(offsets, [0, 50, 100, 0, 50, 0, 50]);
+  assert.equal(save.mock.callCount(), 1);
+  assert.match(document.body.textContent!, /共 100 个文件/);
+  assert.ok(document.activeElement?.closest(".asset-directory"));
+});
 
 test("更正后刷新第三页暂时失败，保留原范围，重试三页读取且只写一次", async t => {
   let last = 0;
@@ -692,6 +789,17 @@ test("预览发现说明已更新时，重查当前版并保留正在编辑的�
   assert.equal(document.querySelector("textarea")?.value, first.content);
 });
 
+test("目录响应缺少有效的结果修订时，拒绝拼接无法核对的文件", async t => {
+  await setup(t);
+  for (const value of [undefined, "a", "g".repeat(64), 1]) {
+    const mock = t.mock.method(globalThis, "fetch", async () =>
+      Response.json({ ...directoryPage(["一"], 0, "a"), result_revision: value }));
+    await assert.rejects(api.projectSharedAssets("project"), error =>
+      error instanceof AssetReadError && !error.action && error.message.includes("目录版本"));
+    mock.mock.restore();
+  }
+});
+
 test("目录仅在暂时失败时允许重试，失权、目录消失或条件被拒时不保留旧结果", async t => {
   await setup(t);
   let status = 200;
@@ -709,7 +817,7 @@ test("目录参数重复传入，中文路径只编码一次，原始文件更�
     seen.push({ url: input, headers: new Headers(init.headers), body: init.body });
     if (init.method === "POST" && !String(input).endsWith("/versions")) return Response.json({ error: "immutable_asset_key_exists", asset_id: "file",
       current_version: 2, metadata_etag: "etag" }, { status: 409 });
-    return Response.json({});
+    return Response.json(init.method === "POST" ? {} : directoryPage([], 0, "a"));
   });
   await api.projectSharedAssets("project", { domains: ["web", "iot"], kinds: ["document"], query: "说明", match: "suggested" });
   const params = new URL(seen[0].url, "http://127.0.0.1").searchParams;

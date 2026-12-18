@@ -187,7 +187,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
   const [reload, setReload] = useState<{ assetId?: string }>({});
   const directoryError = useRef<HTMLDivElement>(null);
   const previousFilter = useRef(filter);
-  const loaded = useRef(0);
+  const loaded = useRef<{ items: SharedAsset[]; revision: string } | null>(null);
   const request = useRef(0);
 
   useEffect(() => {
@@ -204,43 +204,61 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
     const changed = previousFilter.current !== filter;
     previousFilter.current = filter;
     if (changed) {
-      loaded.current = 0;
+      loaded.current = null;
       setAssets([]);
       setCounts(null);
       setPendingDeleteId(null);
     }
     if (!signal) { setLoadError(null); setLoading(true); }
     try {
-      // 更正或更新后重查已加载的范围，保持当前条件和滚动位置。
-      const offset = more ? loaded.current : 0;
-      const count = more ? PAGE_SIZE : Math.max(PAGE_SIZE, loaded.current);
-      const items: SharedAsset[] = [];
-      let nextCounts: SharedAssetCounts | null = null;
-      while (items.length < count) {
-        const params = { ...filter, limit: PAGE_SIZE, offset: offset + items.length };
+      // 只拼接同一组有序版本。遇到并发增删或换版，丢弃本次读到的页，按原条件重读一次。
+      const previous = loaded.current;
+      const visible = previous?.items.length ?? 0;
+      const wanted = more ? visible + PAGE_SIZE : Math.max(PAGE_SIZE, visible);
+      const items = more && previous ? [...previous.items] : [];
+      let revision = more ? previous?.revision : undefined;
+      let restarted = false;
+      let nextCounts: SharedAssetCounts;
+      for (;;) {
+        const params = { ...filter, limit: PAGE_SIZE, offset: items.length };
         const page = findingId ? await api.findingSharedAssets(findingId, params, signal)
           : projectId ? await api.projectSharedAssets(projectId, params, signal) : await api.platformSharedAssets(params, signal);
         if (request.current !== id || signal?.aborted) return;
-        items.push(...page.items);
+        if (revision !== undefined && revision !== page.result_revision) {
+          if (restarted) throw new AssetReadError("目录仍在变化，请重试。", "retry");
+          restarted = true;
+          revision = undefined;
+          items.length = 0;
+          continue;
+        }
+        revision = page.result_revision;
         nextCounts = page.counts;
-        if (!page.items.length || offset + items.length >= nextCounts[filter.match ?? "exact"]) break;
+        items.push(...page.items);
+        if (!page.items.length || items.length >= Math.min(wanted, nextCounts[filter.match ?? "exact"])) break;
       }
       const active = document.activeElement;
       const row = active?.closest<HTMLElement>("[data-asset-row]");
       if (active && moreButton.current === active) {
-        if (more && items.length) {
-          focusNext.current = { from: active, id: items[0]!.id, revealRow: true };
-        } else if (offset + items.length >= (nextCounts?.[filter.match ?? "exact"] ?? 0)) {
-          // 补算后可能只剩一页。按钮即将移除，接续到末行，空列表回到搜索框。
+        // 页首有增删时，原行号会偏移。从最后一份仍可见的旧版本之后继续。
+        let firstNew = visible;
+        if (more && restarted && previous) {
+          const seen = new Set(previous.items.map(item => item.version_id));
+          firstNew = items.length;
+          while (firstNew && !seen.has(items[firstNew - 1].version_id)) firstNew--;
+        }
+        if (more && items[firstNew]) {
+          focusNext.current = { from: active, id: items[firstNew].id, revealRow: true };
+        } else if (items.length >= nextCounts[filter.match ?? "exact"]) {
+          // 重读后可能只剩一页。按钮即将移除，接续到末行，空列表回到搜索框。
           focusNext.current = { from: active, id: items.at(-1)?.id };
         }
-      } else if (!more && active && row && section.current?.contains(row) && !items.some(item => item.id === row.dataset.assetRow)) {
+      } else if (active && row && section.current?.contains(row) && !items.some(item => item.id === row.dataset.assetRow)) {
         // 抽屉可能早已关闭。只在当前焦点所在行将被移除时，接续到同一位置或本目录搜索框。
         const index = Array.from(row.parentElement!.children).indexOf(row);
         focusNext.current = { from: active, id: items[Math.min(index, items.length - 1)]?.id };
       }
-      loaded.current = offset + items.length;
-      setAssets((previous) => [...new Map([...(more ? previous : []), ...items].map((file) => [file.id, file])).values()]);
+      loaded.current = { items, revision };
+      setAssets(items);
       setCounts(nextCounts);
     } catch (err) {
       if (request.current !== id || signal?.aborted) return;
@@ -252,7 +270,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
       const losingRow = !failure.action && active?.closest("[data-asset-row]") && section.current?.contains(active);
       if (active && (losingMore || losingRow)) focusNext.current = { from: active };
       if (!failure.action) {
-        setAssets([]); setCounts(null); loaded.current = 0;
+        setAssets([]); setCounts(null); loaded.current = null;
         setSelected(null); setPendingDeleteId(null); setError(null); setNotice(null);
       }
     } finally { if (request.current === id) setLoading(false); }
@@ -319,7 +337,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
     </div>
   );
   const total = counts?.[filter.match ?? "exact"];
-  const hasMore = total !== undefined && loaded.current < total;
+  const hasMore = total !== undefined && assets.length < total;
   const result = loading ? "正在加载…" : total === undefined || (hasFacet && total === 0) ? "" :
     assets.length === total ? `共 ${total} 个文件` : `已加载 ${assets.length} / ${total} 个文件`;
   return (
@@ -378,7 +396,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
       {selected && <SharedAssetDetailDrawer
         asset={selected.asset} writable={writable} initialEditing={selected.editing} initialPreview={selected.preview}
         onRefresh={(clear) => {
-          if (clear) { setAssets([]); setCounts(null); loaded.current = 0; setPendingDeleteId(null); setNotice(null); }
+          if (clear) { setAssets([]); setCounts(null); loaded.current = null; setPendingDeleteId(null); setNotice(null); }
           refresh();
         }}
         onClose={() => setSelected(null)}

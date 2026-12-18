@@ -353,7 +353,7 @@ export interface SharedAssetPolicy {
 }
 
 export type SharedAssetCounts = Record<AssetFacet, Record<string, number>> & { exact: number; suggested: number; pending: number };
-export interface SharedAssetPage { items: SharedAsset[]; limit: number; offset: number; counts: SharedAssetCounts }
+export interface SharedAssetPage { items: SharedAsset[]; limit: number; offset: number; result_revision: string; counts: SharedAssetCounts }
 
 export interface CanvasNode {
   id: string;
@@ -2206,7 +2206,11 @@ async function readDirectory(path: string, signal?: AbortSignal) {
     const temporary = res.status === 408 || res.status === 429 || res.status >= 500;
     throw new AssetReadError(temporary ? "目录暂时无法加载。" : "无法读取当前目录，请检查筛选条件。", temporary ? "retry" : undefined);
   }
-  return res.json() as Promise<SharedAssetPage>;
+  const page = await res.json() as SharedAssetPage;
+  if (typeof page.result_revision !== "string" || !/^[0-9a-f]{64}$/.test(page.result_revision)) {
+    throw new AssetReadError("无法核对目录版本，请刷新页面。");
+  }
+  return page;
 }
 
 function directoryQuery(page: SharedAssetQuery) {
