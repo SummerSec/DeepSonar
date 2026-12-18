@@ -1,5 +1,5 @@
 import { lockContinuationBudget } from "../job-control/continuation-budget.js";
-import { readControlReceiptByKey, controlInputDigest } from "./control-receipt.js";
+import { readControlReceiptByKey, controlInputDigest, completionReceiptId } from "./control-receipt.js";
 import { scrubPostgresJson } from "./pg-text-safety.js";
 import { createHash } from "node:crypto";
 import { DonePayload, projectCompletionRecovery, type RepairFeedback } from "@deepsonar/shared-types";
@@ -27,11 +27,11 @@ export type CompletionReceipt = {
 };
 
 /** Both identities are Job-scoped because event_dedup has a global primary key. */
-function completionIdentity(kind: "receipt" | "done", jobId: string, key: string): string {
+function completionIdentity(kind: "done", jobId: string, key: string): string {
   const hex = createHash("sha256").update(`deepsonar:completion-${kind}:v1:${jobId}:${key}`).digest("hex");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
-export const completionReceiptId = (jobId: string, key: string): string => completionIdentity("receipt", jobId, key);
+export { completionReceiptId };
 export const completionDoneEventId = (jobId: string, key: string): string => completionIdentity("done", jobId, key);
 export const completionInputDigest = controlInputDigest;
 /** Match the executor's final payload without retaining either request or summary text. */

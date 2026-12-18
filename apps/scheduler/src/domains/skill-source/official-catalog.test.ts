@@ -228,3 +228,121 @@ test("项目 Skill 源绑定接口透出 auto_update 与 effective_auto_update",
   assert.equal(toggled.effective_auto_update, true);
   assert.equal(toggled.project_enabled, false);
 });
+
+test("#1678 官方目录下载区分 GitHub 限流、普通 403/404、网络故障与响应超限，并保留有效上游重置时间", async () => {
+  const {
+    fetchOfficialCatalog,
+    OfficialCatalogError,
+    OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS,
+    resolveOfficialRateLimitBackoff,
+  } = await import("./official-catalog-release.js");
+  const nowMs = Date.parse("2026-12-17T08:00:00.000Z");
+  const resetSec = Math.floor((nowMs + 1800_000) / 1000);
+
+  // 403 + x-ratelimit-remaining=0 + x-ratelimit-reset -> official_rate_limited
+  await assert.rejects(
+    fetchOfficialCatalog(undefined, async () => new Response("rate limit exceeded", {
+      status: 403,
+      headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(resetSec) },
+    }), () => nowMs),
+    (error: unknown) => error instanceof OfficialCatalogError
+      && error.code === "official_rate_limited"
+      && error.httpStatus === 403
+      && error.retryAfterMs === 1800_000
+      && error.nextCheckAt === new Date(nowMs + 1800_000).toISOString(),
+  );
+
+  // 429 + Retry-After: 10800（3 小时）-> 必须完整保留 3 小时，不得截短到 2 小时
+  await assert.rejects(
+    fetchOfficialCatalog(undefined, async () => new Response("too many requests", {
+      status: 429,
+      headers: { "retry-after": "10800" },
+    }), () => nowMs),
+    (error: unknown) => error instanceof OfficialCatalogError
+      && error.code === "official_rate_limited"
+      && error.httpStatus === 429
+      && error.retryAfterMs === 10_800_000
+      && error.nextCheckAt === "2026-12-17T11:00:00.000Z",
+  );
+
+  // HTTP-date 与 x-ratelimit-reset 指向 3 小时后也完整保留；异常 Retry-After 回退到有效 x-ratelimit-reset
+  const threeHoursLater = new Date(nowMs + 10_800_000);
+  const byHttpDate = resolveOfficialRateLimitBackoff(new Headers({ "retry-after": threeHoursLater.toUTCString() }), nowMs);
+  assert.equal(byHttpDate.source, "upstream");
+  assert.equal(byHttpDate.retry_after_ms, 10_800_000);
+  assert.equal(byHttpDate.next_check_at, "2026-12-17T11:00:00.000Z");
+
+  const fallbackReset = resolveOfficialRateLimitBackoff(new Headers({
+    "retry-after": "not-a-date",
+    "x-ratelimit-reset": String(Math.floor(threeHoursLater.getTime() / 1000)),
+  }), nowMs);
+  assert.equal(fallbackReset.source, "upstream");
+  assert.equal(fallbackReset.retry_after_ms, 10_800_000);
+
+  // 普通 403（无额度耗尽信号）与 404 -> official_download_failed (http_error)
+  for (const status of [403, 404]) {
+    await assert.rejects(
+      fetchOfficialCatalog(undefined, async () => new Response("denied", { status }), () => nowMs),
+      (error: unknown) => error instanceof OfficialCatalogError
+        && error.code === "official_download_failed"
+        && error.httpStatus === status
+        && error.detail === "http_error",
+    );
+  }
+
+  // 网络故障 -> official_download_failed (network_error)
+  await assert.rejects(
+    fetchOfficialCatalog(undefined, async () => { throw new TypeError("fetch failed"); }, () => nowMs),
+    (error: unknown) => error instanceof OfficialCatalogError
+      && error.code === "official_download_failed"
+      && error.detail === "network_error",
+  );
+
+  // 响应超过 2MiB -> official_response_too_large
+  await assert.rejects(
+    fetchOfficialCatalog(undefined, async () => new Response(new Uint8Array(2 * 1024 * 1024 + 16), { status: 200 }), () => nowMs),
+    (error: unknown) => error instanceof OfficialCatalogError
+      && error.code === "official_response_too_large"
+      && error.detail === "response_too_large",
+  );
+
+  // 429 + Retry-After: 90000（25 小时，无其他 reset 头）-> 必须完整保留 25 小时，不得截短或绕回 15 分钟
+  await assert.rejects(
+    fetchOfficialCatalog(undefined, async () => new Response("too many requests", {
+      status: 429,
+      headers: { "retry-after": "90000" },
+    }), () => nowMs),
+    (error: unknown) => error instanceof OfficialCatalogError
+      && error.code === "official_rate_limited"
+      && error.httpStatus === 429
+      && error.retryAfterMs === 90_000_000
+      && error.nextCheckAt === "2026-12-18T09:00:00.000Z"
+      && error.pauseAutoCheck === false,
+  );
+
+  // 缺省 / 非法文本 / 过期时间回落本地 15 分钟有界退避
+  for (const headers of [
+    new Headers(),
+    new Headers({ "retry-after": "not-a-date" }),
+    new Headers({ "x-ratelimit-reset": "1000" }),
+  ]) {
+    const resolved = resolveOfficialRateLimitBackoff(headers, nowMs);
+    assert.equal(resolved.source, "local_fallback");
+    assert.equal(resolved.pause_auto_check, false);
+    assert.equal(resolved.retry_after_ms, OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS);
+  }
+
+  // 无法安全表示的正未来值（如超安全年份的毫秒误填或超大整数秒）必须暂停自动检查，绝不绕回 15 分钟提前联网；
+  // 若不可安全表示的正数 Retry-After 与较早的可表示 x-ratelimit-reset 同存，必须优先遵守 Retry-After 直接暂停，不得回退较早的 reset。
+  for (const headers of [
+    new Headers({ "retry-after": "999999999999999999" }),
+    new Headers({ "retry-after": "999999999999999999", "x-ratelimit-reset": String(resetSec) }),
+    new Headers({ "x-ratelimit-reset": String(nowMs + 1800_000) }),
+  ]) {
+    const resolved = resolveOfficialRateLimitBackoff(headers, nowMs);
+    assert.equal(resolved.source, "unrepresentable_upstream_window");
+    assert.equal(resolved.pause_auto_check, true);
+    assert.equal(resolved.retry_after_ms, null);
+    assert.equal(resolved.next_check_at, null);
+  }
+});

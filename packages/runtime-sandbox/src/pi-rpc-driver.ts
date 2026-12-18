@@ -1,4 +1,4 @@
-import type { RuntimeProcess } from "./runtime-host.js";
+import { StdinClosedBeforeWriteError, type RuntimeProcess } from "./runtime-host.js";
 
 /** #944: how many times an unacknowledged input is resent before the Job fails. */
 export const MAX_ACK_RETRIES = 3;
@@ -115,6 +115,7 @@ export class PiRpcDriver {
   }
 
   private command(command: Record<string, unknown>, timeoutMs = this.timeoutMs): Promise<void> {
+    if (this.process.stdinClosed) return Promise.reject(new StdinClosedBeforeWriteError());
     const id = `deepsonar-${++this.serial}`;
     this.commands.set(id, String(command.type));
     this.commandTimeouts.set(id, timeoutMs);
@@ -148,6 +149,7 @@ export class PiRpcDriver {
 
   async send(content: string): Promise<void> {
     if (this.error) throw this.error;
+    if (this.process.stdinClosed) throw new StdinClosedBeforeWriteError();
     if (!this.ready) throw new Error("PI_SESSION_NOT_READY");
     if ([...this.commands.values()].includes("compact")) throw new Error("PI_RPC_COMPACTION_IN_PROGRESS");
     // prompt with streamingBehavior is atomic in Pi: it starts an idle loop or

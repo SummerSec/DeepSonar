@@ -3,14 +3,17 @@ import test from "node:test";
 import type { ModelTokenBudget } from "@deepsonar/shared-types";
 import { config } from "./config.js";
 import {
+  admitGatewayRepair,
   assertRepairTokenBudget,
   boundRepairOutput,
   composeRepairTokenBudget,
   computeRepairReservationBound,
   configuredRepairTokenLimit,
+  isTrustedAcceptedCompletionReceipt,
   repairEffectIntent,
   type RepairTokenBudget,
 } from "./domains/event-ingestion/repair-token-budget.js";
+import { completionReceiptId, controlInputDigest } from "./domains/event-ingestion/control-receipt.js";
 
 const budget = (overrides: Partial<RepairTokenBudget> = {}): RepairTokenBudget => ({
   receipt_ref: "fixture", attempt_id: "fixture", limit_tokens: 0,
@@ -380,4 +383,115 @@ test("#1519 repair_token_limit === 0 with in-flight effect_pending still fails c
     unlimitedPendingAndAccounting.budget, true, unlimitedPendingAndAccounting.onlyAccountingPending,
     { hasPending: unlimitedPendingAndAccounting.hasPending },
   ), { code: "REPAIR_USAGE_PENDING" });
+});
+
+test("#1674 isTrustedAcceptedCompletionReceipt requires exact job/attempt/snapshot/eventId and accepted=true", () => {
+  const jobId = "00000000-0000-4000-8000-000000001674";
+  const attemptId = "00000000-0000-4000-8000-000000000001";
+  const otherAttemptId = "00000000-0000-4000-8000-000000000002";
+  const key = "00000000-0000-4000-8000-000000000099";
+  const snapshotDigest = "sha256-fixture";
+  const eventId = completionReceiptId(jobId, key);
+  const validPayload = {
+    v: 1,
+    operation: "mark_job_done",
+    idempotency_key: key,
+    attempt_id: attemptId,
+    snapshot_digest: snapshotDigest,
+    status: "persisted_deferred",
+    result: { statusCode: 200, body: { accepted: true } },
+  };
+  assert.equal(isTrustedAcceptedCompletionReceipt({ jobId, attemptId, snapshotDigest, eventId, payload: validPayload }), true);
+  assert.equal(isTrustedAcceptedCompletionReceipt({ jobId, attemptId: otherAttemptId, snapshotDigest, eventId, payload: validPayload }), false, "historical attempt receipt must not match current attempt");
+  assert.equal(isTrustedAcceptedCompletionReceipt({ jobId, attemptId, snapshotDigest: "other-snapshot", eventId, payload: validPayload }), false, "mismatched snapshot must not match");
+  assert.equal(isTrustedAcceptedCompletionReceipt({ jobId, attemptId, snapshotDigest, eventId: "00000000-0000-4000-8000-000000000000", payload: validPayload }), false, "forged event_id must not match");
+  assert.equal(isTrustedAcceptedCompletionReceipt({ jobId, attemptId, snapshotDigest, eventId, payload: { ...validPayload, status: "rejected" } }), false);
+  assert.equal(isTrustedAcceptedCompletionReceipt({ jobId, attemptId, snapshotDigest, eventId, payload: { ...validPayload, result: { statusCode: 200, body: { accepted: false } } } }), false);
+});
+
+test("#1674 admitGatewayRepair 已有修复预算分支保持同 Job 保守拒绝，跨 Attempt 与 repair_generation 仍返回 COMPLETION_ALREADY_ACCEPTED", async () => {
+  const jobId = "00000000-0000-4000-8000-000000001674";
+  const attempt1 = "00000000-0000-4000-8000-000000000001";
+  const attempt2 = "00000000-0000-4000-8000-000000000002";
+  const key = "00000000-0000-4000-8000-000000000099";
+  const snapshot = { agent_cli: "pi", model: "fixture" };
+  const snapshotDigest = controlInputDigest(snapshot);
+  const acceptedEventId = completionReceiptId(jobId, key);
+
+  const makeMockDb = (opts: {
+    hasRejectedBudget: boolean;
+    generationOwnerAttemptId?: string;
+    acceptedAttemptId: string;
+  }) => ((strings: TemplateStringsArray, ...values: unknown[]) => {
+    const query = strings.join("?").replace(/\s+/gu, " ").trim();
+    if (query.startsWith("SELECT status,lease_expires_at")) {
+      return Promise.resolve([{ status: "running", leased: true, within_time: true, agent_snapshot_json: snapshot }]);
+    }
+    if (query === "SELECT COALESCE(budget_owner_job_id,id) AS root FROM jobs WHERE id=?") {
+      return Promise.resolve([{ root: jobId }]);
+    }
+    if (query === "SELECT id FROM jobs WHERE id=? OR budget_owner_job_id=? ORDER BY created_at,id") {
+      return Promise.resolve([{ id: jobId }]);
+    }
+    if (query.includes("payload_json->>'status'='rejected'")) {
+      return Promise.resolve(opts.hasRejectedBudget ? [{
+        event_id: "00000000-0000-4000-8000-000000000010",
+        payload_json: { attempt_id: attempt1, repair_token_limit: 1000, execution_deadline: new Date(Date.now() + 60_000).toISOString() },
+      }] : []);
+    }
+    if (query.startsWith("COALESCE(e.status='unknown'")) {
+      return query;
+    }
+    if (query.includes("FROM job_attempt_effects e")) {
+      return Promise.resolve([]);
+    }
+    if (query.includes("subtype'='repair_generation'")) {
+      return Promise.resolve(opts.generationOwnerAttemptId ? [{
+        event_id: "00000000-0000-4000-8000-000000000020",
+        payload_json: { deadline: new Date(Date.now() + 60_000).toISOString() },
+        owner: opts.generationOwnerAttemptId,
+      }] : []);
+    }
+    if (query.startsWith("SELECT id FROM job_attempts")) {
+      return Promise.resolve([{ id: values[0] }]);
+    }
+    if (query.includes("AND attempt_id=?") && query.includes("payload_json->>'status'='persisted_deferred'")) {
+      return Promise.resolve(values[1] === opts.acceptedAttemptId ? [{
+        event_id: acceptedEventId,
+        payload_json: {
+          v: 1, operation: "mark_job_done", idempotency_key: key,
+          attempt_id: opts.acceptedAttemptId, snapshot_digest: snapshotDigest,
+          status: "persisted_deferred", result: { statusCode: 200, body: { accepted: true } },
+        },
+      }] : []);
+    }
+    if (query.startsWith("SELECT event_id FROM events WHERE job_id=?") && query.includes("payload_json->>'status'='persisted_deferred'")) {
+      return Promise.resolve([{ event_id: acceptedEventId }]);
+    }
+    throw new Error(`Unexpected query in #1674 unit test: ${query}`);
+  }) as unknown as Parameters<typeof admitGatewayRepair>[0];
+
+  for (const lock of [true, false]) {
+    // 1. 已有修复预算 + repair_generation 移交到 attempt2，但 Job 已有 attempt1 的 persisted_deferred 回执：仍保守拒绝
+    await assert.rejects(
+      admitGatewayRepair(makeMockDb({ hasRejectedBudget: true, generationOwnerAttemptId: attempt2, acceptedAttemptId: attempt1 }), jobId, attempt2, { lock }),
+      { code: "COMPLETION_ALREADY_ACCEPTED" },
+    );
+
+    // 2. 已有修复预算 + 未移交 repair_generation，attempt 变化：在预算归属检查即拒绝
+    await assert.rejects(
+      admitGatewayRepair(makeMockDb({ hasRejectedBudget: true, acceptedAttemptId: attempt1 }), jobId, attempt2, { lock }),
+      { code: "REPAIR_ATTEMPT_CHANGED" },
+    );
+
+    // 3. 无修复预算 + 当前 attempt1 有可信 accepted 回执：拒绝；历史 attempt1 回执不匹配 attempt2
+    await assert.rejects(
+      admitGatewayRepair(makeMockDb({ hasRejectedBudget: false, acceptedAttemptId: attempt1 }), jobId, attempt1, { lock }),
+      { code: "COMPLETION_ALREADY_ACCEPTED" },
+    );
+    assert.equal(
+      await admitGatewayRepair(makeMockDb({ hasRejectedBudget: false, acceptedAttemptId: attempt1 }), jobId, attempt2, { lock }),
+      null,
+    );
+  }
 });

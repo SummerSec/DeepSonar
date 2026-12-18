@@ -3,7 +3,7 @@
  * (upstream #1078); this module is the DeepSonar-owned mapping to RuntimeProcess.
  */
 import type { OpenSandboxExecHandle } from "./opensandbox.js";
-import type { RuntimeProcessChunk } from "./runtime-host.js";
+import { StdinClosedBeforeWriteError, type RuntimeProcessChunk } from "./runtime-host.js";
 import { projectProcessError, RuntimeProcessFailure, safeProcessDiagnosticText, type RuntimeProcessDiagnostic, type RuntimeCleanupDiagnostic, type RuntimeKillCaller } from "./runtime-process-diagnostic.js";
 import { createRuntimeStreamCheckpoint } from "./runtime-stream-fairness.js";
 
@@ -339,7 +339,7 @@ export async function openOpenSandboxPty(
         if (!done) await new Promise<void>(resolve => waiters.add(resolve));
         throw failure();
       }
-      if (stdinClosed) throw new Error("agent stdin 已关闭，无法追加消息");
+      if (stdinClosed) throw new StdinClosedBeforeWriteError();
       try { ws.send(encodePtyStdin(data)); }
       catch (error) {
         websocketError ??= projectProcessError(error, secrets);

@@ -1,4 +1,5 @@
 import { DISPATCH_CLAIM_ADVISORY_KEY, maybeTriggerHub, rulesForProject } from "../../core.js";
+import { isStdinClosedBeforeWriteError } from "@deepsonar/runtime-sandbox";
 import { lockContinuationBudget } from "../job-control/continuation-budget.js";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
@@ -105,9 +106,50 @@ async function loadAttachments(messageId: string): Promise<HumanMessageAttachmen
   return rows.map((row) => ({ ...row, bytes: Number(row.bytes) })) as unknown as HumanMessageAttachment[];
 }
 
+/**
+ * 仅当未写入任何工作区附件、尚未完成 sendMessage、且捕获到宿主不可伪造的写前 stdin 关闭证明时，
+ * 才允许将已建账的 `human_message` 投递结算为无外部副作用的 `failed / settled(external_effect=false)`。
+ */
+export function canSettleHumanMessageNotSent(input: {
+  sendingAttemptId: string | undefined;
+  sent: boolean;
+  attachmentCount: number;
+  workspaceAttachmentWriteStarted: boolean;
+  error: unknown;
+}): boolean {
+  return Boolean(
+    input.sendingAttemptId
+    && !input.sent
+    && input.attachmentCount === 0
+    && !input.workspaceAttachmentWriteStarted
+    && isStdinClosedBeforeWriteError(input.error),
+  );
+}
+
+/**
+ * 任何已建账或已开始向运行工作区写入附件的投递在失败时都不得降级为普通 `failed`，
+ * 仅在满足 `canSettleHumanMessageNotSent` 时才允许结算为无外部副作用的 `failed`。
+ */
+export function resolveHumanMessageFailureStatus(input: {
+  sendingAttemptId: string | undefined;
+  sent: boolean;
+  attachmentCount: number;
+  workspaceAttachmentWriteStarted: boolean;
+  error: unknown;
+}): { status: "unknown" | "failed"; preWriteClosed: boolean } {
+  const preWriteClosed = canSettleHumanMessageNotSent(input);
+  const status = (input.sendingAttemptId || input.workspaceAttachmentWriteStarted) && !preWriteClosed
+    ? "unknown"
+    : "failed";
+  return { status, preWriteClosed };
+}
+
 export async function deliverHumanMessage(messageId: string, control?: HumanMessageRuntimeControl): Promise<HumanMessageStatus> {
   const effectId = `human_message:${messageId}`;
   let sendingAttemptId: string | undefined;
+  let sent = false;
+  let attachmentCount = 0;
+  let workspaceAttachmentWriteStarted = false;
   try {
     const [message] = await sql`
       SELECT m.*, j.type AS target_job_type, a.id AS active_attempt_id,a.attempt_no,r.target_attempt_no,r.resumed_at
@@ -138,6 +180,7 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
     if (!activeControl || ((!control || message.request_id) && registered?.attemptId !== attemptId)) return "planned";
     if(message.request_id&&(!message.resumed_at||message.attempt_no!==message.target_attempt_no)) return "planned";
     const attachments = await loadAttachments(messageId);
+    attachmentCount = attachments.length;
     const inputDigest = createHash("sha256")
       .update(JSON.stringify({ id: messageId, body: message.body, attachments: attachments.map(({ version_id, content_sha256, bytes }) => ({ version_id, content_sha256, bytes })) }))
       .digest("hex");
@@ -151,10 +194,8 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
       attachmentBytes.push({ attachment, bytes });
     }
 
-    for (const { attachment, bytes } of attachmentBytes) {
-      await activeControl.writeWorkspaceFile(attachment.workspace_path, bytes);
-    }
-
+    // 先认领投递并写入 effect_pending 账本，再执行任何工作区附件写入或 stdin 投递，
+    // 确保附件写入中途失败时始终保留 durable unknown 效果且禁止自动重放。
     const started = await sql.begin(async (tx) => {
       const claimed = await tx`
         UPDATE human_messages SET delivery_started_at=now(), updated_at=now()
@@ -175,6 +216,10 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
     if (!started) return "planned";
 
     sendingAttemptId = attemptId;
+    for (const { attachment, bytes } of attachmentBytes) {
+      workspaceAttachmentWriteStarted = true;
+      await activeControl.writeWorkspaceFile(attachment.workspace_path, bytes);
+    }
     let blockingEffects: CanvasEffectVisibilityItem[] = [];
     let blockingTruncated = false;
     if (message.target_job_type === "hub_reason" && message.canvas_id) {
@@ -188,6 +233,7 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
       } catch { /* Read-only enrichment must never block human message delivery. */ }
     }
     await activeControl.sendMessage(deliveryText(message, attachments, blockingEffects, blockingTruncated));
+    sent = true;
     return await sql.begin(async (tx) => {
       const [receipt] = await tx`UPDATE human_messages SET delivery_status='injected', delivered_at=now(),
         attempt_id=${attemptId}::uuid, updated_at=now() WHERE id=${messageId} AND delivery_status='planned'
@@ -202,7 +248,13 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
     });
   } catch (error) {
     const safeError = boundedError(error);
-    const status: HumanMessageStatus = sendingAttemptId ? "unknown" : "failed";
+    const { status, preWriteClosed } = resolveHumanMessageFailureStatus({
+      sendingAttemptId,
+      sent,
+      attachmentCount,
+      workspaceAttachmentWriteStarted,
+      error,
+    });
     try {
       await sql.begin(async (tx) => {
         const [current] = await tx`SELECT human_node_id FROM human_messages WHERE id=${messageId} AND delivery_status='planned' FOR UPDATE`;
@@ -210,7 +262,15 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
           await tx`UPDATE human_messages SET delivery_status=${status}, error=${safeError}, updated_at=now() WHERE id=${messageId} AND delivery_status='planned'`;
           await tx`UPDATE canvas_nodes SET status=${status}, updated_at=now() WHERE id=${String(current.human_node_id)}`;
         }
-        if (sendingAttemptId) await markEffectUnknown(tx as unknown as typeof sql, sendingAttemptId, effectId, safeError);
+        if (preWriteClosed && sendingAttemptId) {
+          await settleEffect(tx as unknown as typeof sql, sendingAttemptId, effectId, {
+            status: "settled",
+            error: safeError,
+            outcome: { delivery_status: "not_sent", external_effect: false, reason: "stdin_closed_before_write" },
+          });
+        } else if (sendingAttemptId) {
+          await markEffectUnknown(tx as unknown as typeof sql, sendingAttemptId, effectId, safeError);
+        }
       });
     } catch (settlementError) {
       console.error(`[human-message] delivery settlement failed message=${messageId}:`, boundedError(settlementError));

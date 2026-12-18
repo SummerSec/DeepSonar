@@ -11,12 +11,15 @@ import {
   canOfferParallelHubDispatch,
   describeHubResumeHint,
   describeHumanMessageTargetStage,
+  evaluateGroupDraftRequestGuard,
   filterGroupChatTimeline,
   formatHubResumeFeedback,
   mergeOptimisticHubJobs,
   parseGroupChatMention,
+  reconcileGroupDraftRequestLock,
   resolveHubMessageTarget,
   resolveNextChannelAfterHubSend,
+  waitingRequestVersionForJob,
 } from "./task-group-chat-model";
 import { GroupTimelineCard } from "./TaskGroupChatViews";
 
@@ -115,6 +118,42 @@ test("parseGroupChatMention defaults to Hub, routes @active worker, binds waitin
   const unknownBlocked = parseGroupChatMention("@ghost hi", members);
   assert.equal(unknownBlocked.target, null);
   assert.match(unknownBlocked.error ?? "", /未找到成员/);
+});
+
+test("parseGroupChatMention routes default, @hub, and historical hub handles to waiting_request when Hub is waiting_human (#1670)", () => {
+  const members = buildGroupChatMembers(
+    [
+      makeJob({ id: "hub-old", type: "hub_reason", status: "succeeded", created_at: "2026-12-16T10:00:00.000Z" }),
+      makeJob({ id: "hub-wait", type: "hub_reason", status: "waiting_human", created_at: "2026-12-16T12:20:00.000Z" }),
+      makeJob({ id: "w-run", type: "role_run", role_name: "explore", status: "running", created_at: "2026-12-16T12:10:00.000Z" }),
+    ],
+    [
+      makeNode({ id: "n-run", node_type: "job", job_id: "w-run", title: "探索" }),
+    ],
+  );
+  const oldHub = members.find((m) => m.jobId === "hub-old")!;
+
+  const plain = parseGroupChatMention("已核对效果，可以继续结案", members);
+  assert.deepEqual(plain.target, { kind: "waiting_request", jobId: "hub-wait" });
+  assert.equal(plain.member?.jobId, "hub-wait");
+  assert.equal(plain.body, "已核对效果，可以继续结案");
+  assert.equal(plain.error, null);
+
+  const explicitHub = parseGroupChatMention("@hub 暂不结清，保持阻塞", members);
+  assert.deepEqual(explicitHub.target, { kind: "waiting_request", jobId: "hub-wait" });
+  assert.equal(explicitHub.member?.jobId, "hub-wait");
+  assert.equal(explicitHub.body, "暂不结清，保持阻塞");
+  assert.equal(explicitHub.error, null);
+
+  const historicalHub = parseGroupChatMention(`@${oldHub.handle} 沿用新回复`, members);
+  assert.deepEqual(historicalHub.target, { kind: "waiting_request", jobId: "hub-wait" });
+  assert.equal(historicalHub.member?.jobId, "hub-wait");
+  assert.equal(historicalHub.body, "沿用新回复");
+  assert.equal(historicalHub.error, null);
+
+  const activeWorker = parseGroupChatMention("@explore 继续查接口", members);
+  assert.deepEqual(activeWorker.target, { kind: "job", node_id: "n-run", jobId: "w-run" });
+  assert.equal(activeWorker.error, null);
 });
 
 test("buildGroupChatTimeline aggregates human messages, grouped broadcasts, interventions, and milestones in order", () => {
@@ -462,4 +501,114 @@ test("dual-mode Hub target builder and archived Hub composer expose fresh vs res
     allowWakeHub: true,
   }));
   assert.match(dshHtml, /DSH 不支持原生会话导入/);
+});
+
+test("evaluateGroupDraftRequestGuard and waitingRequestVersionForJob detect A->B replacement, revision bump, and wait-ended (#1670)", () => {
+  const openA = makeNode({ id: "h-a", node_type: "human", job_id: "hub-1", status: "open", title: "问题 A", updated_at: "2026-12-16T12:00:00.000Z" });
+  const openB = makeNode({ id: "h-b", node_type: "human", job_id: "hub-1", status: "open", title: "问题 B", updated_at: "2026-12-16T12:05:00.000Z" });
+  assert.equal(waitingRequestVersionForJob([openA], "hub-1"), "h-a:2026-12-16T12:00:00.000Z");
+  assert.notEqual(
+    waitingRequestVersionForJob([openA], "hub-1"),
+    waitingRequestVersionForJob([openB], "hub-1"),
+  );
+  assert.equal(waitingRequestVersionForJob([openA], null), undefined);
+
+  const lockA = { jobId: "hub-1", request: { jobId: "hub-1", request_id: "req-a", expected_revision: 0 } };
+  assert.deepEqual(
+    evaluateGroupDraftRequestGuard({
+      lock: lockA,
+      hasDraftContent: true,
+      waitingRequestJobId: "hub-1",
+      boundTarget: { kind: "request", request_id: "req-a", expected_revision: 0 },
+    }),
+    { blocked: false, kind: "none" },
+  );
+  assert.deepEqual(
+    evaluateGroupDraftRequestGuard({
+      lock: lockA,
+      hasDraftContent: true,
+      waitingRequestJobId: "hub-1",
+      boundTarget: { kind: "request", request_id: "req-b", expected_revision: 0 },
+    }),
+    { blocked: true, kind: "changed" },
+  );
+  assert.deepEqual(
+    evaluateGroupDraftRequestGuard({
+      lock: lockA,
+      hasDraftContent: true,
+      waitingRequestJobId: "hub-1",
+      boundTarget: { kind: "request", request_id: "req-a", expected_revision: 1 },
+    }),
+    { blocked: true, kind: "changed" },
+  );
+  assert.deepEqual(
+    evaluateGroupDraftRequestGuard({
+      lock: lockA,
+      hasDraftContent: true,
+      waitingRequestJobId: "hub-2",
+      boundTarget: { kind: "request", request_id: "req-b", expected_revision: 0 },
+    }),
+    { blocked: true, kind: "changed" },
+  );
+  assert.deepEqual(
+    evaluateGroupDraftRequestGuard({
+      lock: { jobId: "hub-1", request: null },
+      hasDraftContent: true,
+      waitingRequestJobId: null,
+      boundTarget: null,
+    }),
+    { blocked: true, kind: "ended" },
+  );
+  assert.deepEqual(
+    evaluateGroupDraftRequestGuard({
+      lock: lockA,
+      hasDraftContent: false,
+      waitingRequestJobId: null,
+      boundTarget: null,
+    }),
+    { blocked: false, kind: "none" },
+  );
+
+  // #1670 [P2]: 首次读取 A 尚未返回时（request === null），同 Job 节点版本提示从 A 变为 B，
+  // 必须锁死 hintChanged，拒绝把晚到的 B 自动写入旧草稿锁，且评估为 blocked(changed)。
+  const pendingLockA = reconcileGroupDraftRequestLock({
+    current: null,
+    hasDraftContent: true,
+    waitingRequestJobId: "hub-1",
+    versionHint: "h-a:2026-12-16T12:00:00.000Z",
+    boundTarget: null,
+  });
+  assert.deepEqual(pendingLockA, {
+    jobId: "hub-1",
+    versionHint: "h-a:2026-12-16T12:00:00.000Z",
+    hintChanged: false,
+    request: null,
+  });
+  const switchedPendingLock = reconcileGroupDraftRequestLock({
+    current: pendingLockA,
+    hasDraftContent: true,
+    waitingRequestJobId: "hub-1",
+    versionHint: "h-b:2026-12-16T12:05:00.000Z",
+    boundTarget: null,
+  });
+  assert.equal(switchedPendingLock?.hintChanged, true);
+  assert.equal(switchedPendingLock?.request, null);
+  const afterBLoaded = reconcileGroupDraftRequestLock({
+    current: switchedPendingLock,
+    hasDraftContent: true,
+    waitingRequestJobId: "hub-1",
+    versionHint: "h-b:2026-12-16T12:05:00.000Z",
+    boundTarget: { kind: "request", request_id: "req-b", expected_revision: 0 },
+  });
+  assert.equal(afterBLoaded?.request, null, "版本提示已变化时不得将 B 自动补进旧锁");
+  assert.deepEqual(
+    evaluateGroupDraftRequestGuard({
+      lock: afterBLoaded,
+      hasDraftContent: true,
+      waitingRequestJobId: "hub-1",
+      versionHint: "h-b:2026-12-16T12:05:00.000Z",
+      boundTarget: { kind: "request", request_id: "req-b", expected_revision: 0 },
+    }),
+    { blocked: true, kind: "changed" },
+  );
 });

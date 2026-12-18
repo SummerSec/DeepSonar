@@ -186,3 +186,44 @@ test("real pi-ai adaptive branches retain reasoning across the legacy threshold 
     } finally { await f.close(); }
   }
 });
+
+test("#1677 locked Pi reports malformed SSE JSON without replaying unknown requests", async () => {
+  const module = await loadRealSdkExtension();
+  let requests = 0;
+  const server = http.createServer((req, res) => {
+    req.resume();
+    if (req.url === "/gateway/_allowance") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ policy_required: true, remaining_tokens: null }));
+    } else if (req.url?.startsWith("/gateway/_settlement/")) {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ status: "unknown" }));
+    } else if (req.url === "/v1/responses") {
+      requests++;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write('data: {"type":"response.created","response":{"id":"fixture"}}\r\n\r\n');
+      res.end('data: {"broken":\n\n');
+    } else res.writeHead(404).end();
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const model = { id: "synthetic-model", name: "Synthetic", provider: "synthetic-provider", api: "openai-responses",
+      baseUrl: base + "/v1", reasoning: false, input: ["text"], contextWindow: 100000, maxTokens: 4096,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+    let start: any, wrapped: any;
+    module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: base + "/gateway",
+      DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "3", ...privateAuth.environment })({
+      on(_name: string, handler: any) { start = handler; },
+      registerProvider(_name: string, config: any) { wrapped = config.streamSimple; },
+    });
+    start({}, { model, modelRegistry: { getRegisteredProviderConfig() { return undefined; }, getAll: () => [] } });
+    const events = [];
+    for await (const event of wrapped(model, { messages: [{ role: "user", content: "synthetic", timestamp: 1 }] },
+      { signal: AbortSignal.timeout(10000) })) events.push(event);
+    assert.equal(events.at(-1)?.type, "error");
+    assert.match(events.at(-1).error.errorMessage, /malformed server-sent event JSON/);
+    assert.equal(requests, 1);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});

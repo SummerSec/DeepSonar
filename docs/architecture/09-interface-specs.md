@@ -447,6 +447,8 @@ Control `graph_query` 支持分页只读 `plan_gap`，`submit_hub_decision` / `r
 
 ### Model Gateway
 
+`GET /jobs/{id}/gateway-upstream-errors` 的 `gateway_upstream_queue_reported` 和 Job 详情 `gateway_stream_diagnostic.category` 的 `upstream_queue_reported` 仅表示上游提示排队。详情关联当前 Attempt 末次主请求，后续观察记忆请求不覆盖主会话观测。身份不明或审计不唯一时保留未知。HTTP 状态以网关实际收到的为准。匹配、脱敏与未确认处理见[网关诊断](../MODEL_GATEWAY_TRANSPARENCY.md#上游-4xx5xx-的平台稳定码审计)。
+
 Provider 选择、凭据、网络、模型与用量归 Scheduler 所有。Gateway 上游请求/响应体不落库（usage 计数除外），Job 执行流由 Evidence writer 归档并对已登记运行时 secret 脱敏，Provider 错误不构成 Agent 可伪造语义事件。实现见 [`gateway.ts`](../../apps/scheduler/src/gateway.ts) 与 [`evidence.ts`](../../apps/scheduler/src/evidence.ts)。
 
 - **透明数据面（#923）**：Model Gateway 转发原始方法、相对路径/query、未知端到端头与原始 body，保留上游状态、错误、头与 SSE，不隐式重试或重定向；Host、认证与必要逐跳/framing 在内核边界处理。预算准入可返 `GATEWAY_OUTPUT_BUDGET_REQUIRED` 要求显式提供受预算约束的输出参数；流缓冲、HEAD/OPTIONS、编码与升级限制见[透明传输契约](../MODEL_GATEWAY_TRANSPARENCY.md)。

@@ -462,7 +462,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：Canvas 节点/边变化必须进入 durable change log；向运行中 Worker 广播必须先记录 planned，再记录 injected/failed/unknown，不得因进程崩溃把未知投递当作已成功或自动重复注入。
 - **决策来源**：实时 bus 只能加速，数据库和 evidence 才能补读和审计。
-- **实现状态**：as-built。`canvas_broadcasts` 保存 effect_id、payload sha 和投递状态。订阅绑定原 Attempt，发送前的建账事务遇到可恢复数据库冲突时有界重试（#1664）。
+- **实现状态**：as-built。`canvas_broadcasts` 保存 effect_id、payload sha 和投递状态。订阅绑定原 Attempt，发送前的建账事务遇到可恢复数据库冲突时有界重试（#1664）；运行尾段在关闭 stdin 前同步摘除入站广播与人工消息订阅，仅写前经宿主不可伪造品牌证明 0 字节未发送（订阅已失效或 `StdinClosedBeforeWriteError`，且人工消息未写入任何工作区附件）时结算为 `failed` / `settled(external_effect=false)`，已写工作区附件、伪造错误、发后与落库失败仍保持 `unknown`（#1671）。
 - **代码入口**：[Canvas updates](../../apps/scheduler/src/canvas-updates.ts)、[Canvas delta](../../apps/scheduler/src/canvas-delta.ts)、[broadcast contract](../../apps/scheduler/src/domains/canvas/broadcast-contract.ts)。
 - **验证证据**：`pnpm ci:unit:recovery`、`pnpm ci:unit:web-facts`、`pnpm ci:unit:canvas-facts`、`pnpm ci:integration:canvas-lifecycle`。
 
@@ -760,6 +760,8 @@ CLI 启用范围不等于模型默认值；解析继续采用显式任务/Hub �
 Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随 `pnpm ci:unit:capability-pack` / `pnpm ci:integration:recovery`；main 616d7a36 工程验收见[发布基线](../RELEASE_RUNTIME_IMAGES.md#v0615-集成证据与升级边界)；后续 SHA 另验。
 
 ### FR-CRED-003 Model Gateway 唯一出口
+
+[#1665、#1677 失败诊断](../MODEL_GATEWAY_TRANSPARENCY.md#上游-4xx5xx-的平台稳定码审计)区分结构化排队提示、一般拒绝和响应流异常。客户端提示、网关观测及执行与用量结算相互独立，均不授予重放权限。
 
 议题 #1252 的[Responses 完成尾部与结算时序](../MODEL_GATEWAY_TRANSPARENCY.md#responses-完成尾部与结算时序1252)支持已验证最终完成后的单个精确结束标记。未压缩 SSE 的完成块有界保留至原流结束与结算处理，前序字节继续及时转发。异常尾部和未知效果仍拒绝，原始现场帧与最终 SHA Actions 分别核验。
 

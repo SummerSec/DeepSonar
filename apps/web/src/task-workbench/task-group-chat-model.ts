@@ -170,8 +170,8 @@ export function buildGroupChatMembers(
 
 /**
  * 解析群聊输入框的 `@目标` 路由规则：
- * - 不带 `@`：默认发给 Hub（无活跃 Hub 时由后端自动唤醒）
- * - `@hub`：发给 Hub
+ * - 不带 `@`：默认发给 Hub（Hub 处于 waiting_human 时自动走人工请求绑定；无活跃 Hub 时由后端自动唤醒）
+ * - `@hub`：发给 Hub（waiting_human 时同样走请求绑定）
  * - `@all` / `@everyone` / `@所有人`：显式拒绝，避免打断全部并行 Worker
  * - `@<活跃成员handle>`：定向注入该成员（waiting_human 走请求绑定）
  */
@@ -181,10 +181,12 @@ export function parseGroupChatMention(
 ): GroupChatMentionResolution {
   const trimmed = rawText.trim();
   const latestHub = members.find((member) => member.isHub) ?? null;
+  const hubResolutionTarget = (hub: GroupChatMember | null): NonNullable<GroupChatMentionResolution["target"]> =>
+    hub?.waitingHuman ? { kind: "waiting_request", jobId: hub.jobId } : { kind: "hub" };
   const match = trimmed.match(/^@([^\s@]+)(?:\s+([\s\S]*))?$/u);
   if (!match) {
     return {
-      target: { kind: "hub" },
+      target: hubResolutionTarget(latestHub),
       member: latestHub,
       body: trimmed,
       mentionToken: null,
@@ -207,7 +209,7 @@ export function parseGroupChatMention(
   }
   if (lower === "hub") {
     return {
-      target: { kind: "hub" },
+      target: hubResolutionTarget(latestHub),
       member: latestHub,
       body: rest,
       mentionToken,
@@ -224,13 +226,20 @@ export function parseGroupChatMention(
       error: `未找到成员 ${mentionToken}；请选择活跃成员，或去掉 @ 默认发给 Hub。`,
     };
   }
-  if (found.isHub) {
-    return { target: { kind: "hub" }, member: found, body: rest, mentionToken, error: null };
-  }
   if (found.waitingHuman) {
     return {
       target: { kind: "waiting_request", jobId: found.jobId },
       member: found,
+      body: rest,
+      mentionToken,
+      error: null,
+    };
+  }
+  if (found.isHub) {
+    const waitingHub = latestHub?.waitingHuman ? latestHub : null;
+    return {
+      target: waitingHub ? { kind: "waiting_request", jobId: waitingHub.jobId } : { kind: "hub" },
+      member: waitingHub ?? found,
       body: rest,
       mentionToken,
       error: null,
@@ -534,4 +543,93 @@ export function canOfferParallelHubDispatch(input: {
     && !input.hasWaitingHuman
     && !input.executionPaused
   );
+}
+
+export interface GroupDraftRequestRef {
+  jobId: string;
+  request_id: string;
+  expected_revision: number;
+}
+
+export interface GroupDraftRequestLock {
+  jobId: string;
+  versionHint?: string;
+  hintChanged?: boolean;
+  request: GroupDraftRequestRef | null;
+}
+
+export type GroupDraftRequestGuard =
+  | { blocked: false; kind: "none" }
+  | { blocked: true; kind: "changed" }
+  | { blocked: true; kind: "ended" };
+
+/** Derive a stable version key from open human intervention nodes for the waiting Job so A→B replacement re-reads authority. */
+export function waitingRequestVersionForJob(nodes: readonly CanvasNode[], jobId: string | null): string | undefined {
+  if (!jobId) return undefined;
+  const versions = nodes
+    .filter((node) => node.node_type === "human" && !node.body_json?.message_id
+      && (node.job_id ?? (typeof node.body_json?.job_id === "string" ? node.body_json.job_id : null)) === jobId
+      && isPendingHumanIntervention(node))
+    .map((node) => `${node.id}:${node.updated_at}`)
+    .sort();
+  return versions.length > 0 ? versions.join("|") : undefined;
+}
+
+/**
+ * Reconcile the group-chat draft lock against the active waiting Job, canvas version hint, and authoritative request read.
+ * While the initial authoritative request is still loading (`request === null`), any change in `versionHint` latches
+ * `hintChanged: true` so a replacement request B on the same Job is never silently bound into A's draft.
+ */
+export function reconcileGroupDraftRequestLock(input: {
+  current: GroupDraftRequestLock | null;
+  hasDraftContent: boolean;
+  waitingRequestJobId: string | null;
+  versionHint?: string;
+  boundTarget: Extract<CreateCanvasHumanMessage["target"], { kind: "request" }> | null;
+}): GroupDraftRequestLock | null {
+  const { current, hasDraftContent, waitingRequestJobId, versionHint, boundTarget } = input;
+  if (!hasDraftContent) return null;
+  if (!waitingRequestJobId) return current;
+  const nextReq = boundTarget ? { jobId: waitingRequestJobId, ...boundTarget } : null;
+  if (!current) {
+    return { jobId: waitingRequestJobId, versionHint, hintChanged: false, request: nextReq };
+  }
+  if (current.jobId !== waitingRequestJobId) return current;
+  if (!current.request) {
+    if (current.hintChanged || current.versionHint !== versionHint) {
+      return current.hintChanged ? current : { ...current, hintChanged: true };
+    }
+    if (nextReq) {
+      return { jobId: waitingRequestJobId, versionHint, hintChanged: false, request: nextReq };
+    }
+  }
+  return current;
+}
+
+/**
+ * Guard a group-chat draft that was started while targeting a waiting_human request.
+ * Prevents silently redirecting the draft to a replacement request/revision or downgrading to a generic Hub/Job message.
+ */
+export function evaluateGroupDraftRequestGuard(input: {
+  lock: GroupDraftRequestLock | null;
+  hasDraftContent: boolean;
+  waitingRequestJobId: string | null;
+  versionHint?: string;
+  boundTarget: Extract<CreateCanvasHumanMessage["target"], { kind: "request" }> | null;
+}): GroupDraftRequestGuard {
+  const { lock, hasDraftContent, waitingRequestJobId, versionHint, boundTarget } = input;
+  if (!hasDraftContent || !lock) return { blocked: false, kind: "none" };
+  if (!waitingRequestJobId) return { blocked: true, kind: "ended" };
+  if (waitingRequestJobId !== lock.jobId) return { blocked: true, kind: "changed" };
+  if (!lock.request && (lock.hintChanged || lock.versionHint !== versionHint)) {
+    return { blocked: true, kind: "changed" };
+  }
+  if (
+    lock.request
+    && boundTarget
+    && (boundTarget.request_id !== lock.request.request_id || boundTarget.expected_revision !== lock.request.expected_revision)
+  ) {
+    return { blocked: true, kind: "changed" };
+  }
+  return { blocked: false, kind: "none" };
 }

@@ -66,6 +66,7 @@ export function createRepairUsageScanner(path: string, isSse: boolean): {
   push: (chunk: Uint8Array | string) => void;
   finish: () => UsageBreakdown | null;
   hasCompletedResponse: () => boolean;
+  queueReported: (status: number) => boolean;
   diagnostic: () => ReturnType<ReturnType<typeof createUsageShapeDiagnostic>["snapshot"]>;
 } {
   const normalized = path.replace(/^\//u, "");
@@ -75,6 +76,18 @@ export function createRepairUsageScanner(path: string, isSse: boolean): {
   const completionObject = normalized.endsWith("chat/completions") ? "chat.completion" : "text_completion";
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let failed = protocol === null, finished = false, ended = false, totalBytes = 0;
+  // #1665: inspect only the first envelope already decoded for usage. A queue
+  // signal never proves acceptance, billing or retry authority.
+  let firstEnvelope = true;
+  let queueCode: number | null = null;
+  const inspectQueue = (value: RecordValue | null): void => {
+    if (!firstEnvelope) return;
+    firstEnvelope = false;
+    const error = record(value?.error);
+    if (error?.type !== "WaitingInLine") return;
+    if (error.code === "406" || error.code === 406) queueCode = 406;
+    if (error.code === "429" || error.code === 429) queueCode = 429;
+  };
   let responsesDone = false;
   let reason: UsageScanReason = protocol === null ? "unsupported_protocol" : "complete";
   const diagnostic = createUsageShapeDiagnostic(protocol, isSse);
@@ -110,6 +123,7 @@ export function createRepairUsageScanner(path: string, isSse: boolean): {
       return;
     }
     const value = parse(text);
+    inspectQueue(value);
     diagnostic.frame(value, name);
     if (!value) { fail("invalid_json"); return; }
     if (value.error !== undefined || name === "error") { fail("upstream_error"); return; }
@@ -209,6 +223,7 @@ export function createRepairUsageScanner(path: string, isSse: boolean): {
           if (buffer.trim() || data.length || eventName || !ended) fail("truncated");
         } else {
           const value = parse(buffer);
+          inspectQueue(value);
           diagnostic.frame(value, "");
           if (!value) fail("invalid_json");
           else if (value.error != null) fail("upstream_error");
@@ -226,6 +241,7 @@ export function createRepairUsageScanner(path: string, isSse: boolean): {
       return failed || !observed ? null : { ...observed };
     },
     hasCompletedResponse: () => isSse && protocol === "responses" && ended && !failed && observed !== null,
+    queueReported: status => finished && reason === "upstream_error" && queueCode === status,
     diagnostic: () => diagnostic.snapshot(reason, failed),
   };
 }

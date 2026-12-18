@@ -16,9 +16,10 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
   process.env.DATABASE_URL = url.toString(); process.env.AGENT_MODE = "fake";
   process.env.DEEPSONAR_MASTER_KEY = "00".repeat(32);
   process.env.DEEPSONAR_REPAIR_MAX_TOKENS = "10";
-  const [{ default: Fastify }, { sql, migrate }, api, gateway, { config }, { encryptSecret }, { createAttempt }, budgetApi] = await Promise.all([
+  const [{ default: Fastify }, { sql, migrate }, api, gateway, { config }, { encryptSecret }, { createAttempt }, { admitRepairGeneration }, budgetApi] = await Promise.all([
     import("fastify"), import("./db.js"), import("./domains/platform-api/index.js"), import("./gateway.js"),
     import("./config.js"), import("./credentials.js"), import("./domains/job-attempt/application.js"),
+    import("./domains/job-attempt/repair-generation.js"),
     import("./domains/event-ingestion/repair-token-budget.js"),
   ]);
   const { freezeGatewayProviderBinding } = await import("./gateway-provider-binding.js");
@@ -629,6 +630,87 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
     finally { console.error = originalError; }
     await sql.unsafe("DROP TRIGGER reject_usage_fixture ON job_usage_ledger");
     assert.equal((await lostSettlement.request()).json().error.type, "REPAIR_USAGE_PENDING", "failed ledger write retains durable reservation");
+
+    // #1674: first-try accepted mark_job_done (no prior rejected completion receipt / no repair budget)
+    // must still block subsequent main Gateway requests and allowance probes with 0 upstream calls and 0 new cost.
+    const firstTryAccepted = await setup(0, 100);
+    const firstAccept = await firstTryAccepted.propose(0, "valid first-try completion without prior rejection");
+    assert.equal(firstAccept.statusCode, 200, firstAccept.body);
+    assert.equal(firstAccept.json().receipt_status, "persisted_deferred");
+    assert.equal(await firstTryAccepted.read(), null, "no prior rejection means no repair token budget");
+    const callsBeforePostCompletion = calls;
+    const prevStatus = responseStatus;
+    responseStatus = 406;
+    try {
+      const postAllowance = await firstTryAccepted.allowance();
+      assert.equal(postAllowance.statusCode, 409, postAllowance.body);
+      assert.equal(postAllowance.json().error.type, "COMPLETION_ALREADY_ACCEPTED");
+      const postReq = await firstTryAccepted.request();
+      assert.equal(postReq.statusCode, 409, postReq.body);
+      assert.equal(postReq.json().error.type, "COMPLETION_ALREADY_ACCEPTED");
+      assert.equal(postReq.json().retryable, false);
+    } finally {
+      responseStatus = prevStatus;
+    }
+    assert.equal(calls, callsBeforePostCompletion, "accepted completion must block before upstream (0 upstream calls)");
+    const [postTokenRow] = await sql`SELECT used_requests FROM job_tokens WHERE job_id=${firstTryAccepted.jobId}`;
+    assert.equal(Number(postTokenRow.used_requests), 0, "blocked post-completion request must not increment used_requests");
+    const [postEffectCount] = await sql`SELECT count(*)::int AS n FROM job_attempt_effects WHERE job_id=${firstTryAccepted.jobId} AND effect_kind='gateway_model_request'`;
+    assert.equal(postEffectCount.n, 0, "blocked post-completion request must not record a gateway_model_request effect");
+    const [postLedgerCount] = await sql`SELECT count(*)::int AS n FROM job_usage_ledger WHERE job_id=${firstTryAccepted.jobId}`;
+    assert.equal(postLedgerCount.n, 0, "blocked post-completion request must not incur ledger cost");
+
+    // #1674: a historical Attempt's accepted receipt must not match a different Attempt in admitGatewayRepair.
+    await sql`UPDATE job_attempts SET status='interrupted',finished_at=now() WHERE id=${String(firstTryAccepted.attempt.id)}`;
+    const secondAttempt = await sql.begin(tx => createAttempt(tx as unknown as typeof sql, firstTryAccepted.jobId));
+    assert.equal(
+      await budgetApi.admitGatewayRepair(sql, firstTryAccepted.jobId, String(secondAttempt.id), { lock: false }),
+      null,
+      "historical Attempt's accepted completion receipt must not match a new Attempt",
+    );
+
+    // #1674: 已有修复预算时，即使 Attempt 变化并伴随 repair_generation 移交，同 Job 已接受的完成回执仍保守拒绝，
+    // 不产生新的上游调用、effect 或账本费用，且不改写原回执与 Job 状态。
+    const budgetedAccepted = await setup(100, 100);
+    const rejectedForBudget = await budgetedAccepted.propose(0, "x".repeat(8193));
+    assert.equal(rejectedForBudget.statusCode, 422, rejectedForBudget.body);
+    const budgetBeforeAccept = await budgetedAccepted.read();
+    assert.ok(budgetBeforeAccept?.receipt_ref);
+    const acceptedUnderBudget = await budgetedAccepted.propose(1, "valid completion under repair budget");
+    assert.equal(acceptedUnderBudget.statusCode, 200, acceptedUnderBudget.body);
+    assert.equal(acceptedUnderBudget.json().receipt_status, "persisted_deferred");
+
+    await sql`UPDATE job_attempts SET status='interrupted',finished_at=now() WHERE id=${String(budgetedAccepted.attempt.id)}`;
+    await sql.begin(tx => admitRepairGeneration(tx as unknown as typeof sql, budgetedAccepted.jobId, budgetBeforeAccept.receipt_ref, new Date(Date.now() + 60_000).toISOString(), "resume-frozen"));
+    const budgetedAttempt2 = await sql.begin(tx => createAttempt(tx as unknown as typeof sql, budgetedAccepted.jobId));
+    await budgetedAccepted.rotate();
+
+    const callsBeforeCrossAttemptBudget = calls;
+    await assert.rejects(
+      budgetApi.admitGatewayRepair(sql, budgetedAccepted.jobId, String(budgetedAttempt2.id), { lock: false }),
+      { code: "COMPLETION_ALREADY_ACCEPTED" },
+    );
+    await assert.rejects(
+      sql.begin(tx => budgetApi.admitGatewayRepair(tx as unknown as typeof sql, budgetedAccepted.jobId, String(budgetedAttempt2.id), { lock: true })),
+      { code: "COMPLETION_ALREADY_ACCEPTED" },
+    );
+    const crossAllowance = await budgetedAccepted.allowance();
+    assert.equal(crossAllowance.statusCode, 409, crossAllowance.body);
+    assert.equal(crossAllowance.json().error.type, "COMPLETION_ALREADY_ACCEPTED");
+    const crossReq = await budgetedAccepted.request();
+    assert.equal(crossReq.statusCode, 409, crossReq.body);
+    assert.equal(crossReq.json().error.type, "COMPLETION_ALREADY_ACCEPTED");
+    assert.equal(calls, callsBeforeCrossAttemptBudget, "已有修复预算且 Job 已接受完成时，跨 Attempt 不得产生新上游调用");
+    const [crossUsage] = await sql`SELECT COALESCE(SUM(used_requests),0)::int AS used FROM job_tokens WHERE job_id=${budgetedAccepted.jobId}`;
+    assert.equal(crossUsage.used, 0);
+    const [crossEffects] = await sql`SELECT count(*)::int AS n FROM job_attempt_effects WHERE job_id=${budgetedAccepted.jobId} AND effect_kind='gateway_model_request'`;
+    assert.equal(crossEffects.n, 0);
+    const [crossLedger] = await sql`SELECT count(*)::int AS n FROM job_usage_ledger WHERE job_id=${budgetedAccepted.jobId}`;
+    assert.equal(crossLedger.n, 0);
+    const [preservedJob] = await sql`SELECT status FROM jobs WHERE id=${budgetedAccepted.jobId}`;
+    assert.equal(preservedJob.status, "running", "拒绝新请求不得自动改写 Job 状态");
+    const [preservedReceipts] = await sql`SELECT count(*)::int AS n FROM events WHERE job_id=${budgetedAccepted.jobId} AND type='control_receipt' AND payload_json->>'operation'='mark_job_done' AND payload_json->>'status'='persisted_deferred'`;
+    assert.equal(preservedReceipts.n, 1, "原有已接受完成回执必须原样保留");
   } finally {
     await app.close(); await upstream.close(); await sql.end({ timeout: 5 });
     await admin.unsafe(`DROP DATABASE "${name}" WITH (FORCE)`); await admin.end({ timeout: 5 });
