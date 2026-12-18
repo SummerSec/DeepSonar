@@ -1,7 +1,7 @@
 # Shared Asset BlobStore
 
 > 状态：**as-built（#41/#158/#871/#1039/#1144/#1489/#1512/#1649）**；索引见 [`README.md`](README.md)。
-> 同步日期：2026-12-17
+> 同步日期：2026-12-18
 
 共享资产采用**元数据存 PostgreSQL、字节存可插拔 BlobStore** 的分层存储方案：
 
@@ -68,18 +68,17 @@ PROVISION_CONCURRENCY=2
 
 凭据回退规则：若 `BLOB_S3_ACCESS_KEY_ID` / `BLOB_S3_SECRET_ACCESS_KEY` 为空，客户端会继续读取 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`。
 
-## 可选 MinIO 示例（非必需）
+## 在本地复验对象存储
 
-MinIO 仅作为便于演示的自托管 S3 API 示例，**不是** DeepSonar 的依赖，也未内置于产物二进制中。
+[项目包往返测试](../apps/scheduler/src/transfer/history.integration.test.ts)默认使用独立的本地文件目录。若要实测 S3 兼容存储，先准备隔离 PostgreSQL 和仅监听回环地址的测试服务。可使用 MinIO 等兼容服务。测试服务账号须能创建、列出和删除本轮测试桶，并能在桶内读写、列出和删除对象。
 
-通过 Compose overlay 启用（详见 `deploy/docker-compose.blob-s3.yml`）：
+在同一终端中配置 `TEST_DATABASE_URL`、`TEST_HISTORY_S3_ENDPOINT`、`TEST_HISTORY_S3_ACCESS_KEY`、`TEST_HISTORY_S3_SECRET_KEY`。端点只接受 `http://127.0.0.1:端口`。请使用临时账号。测试不会采用生产桶或默认存储凭据。
 
 ```bash
-# 在 deploy/ 目录执行
-docker compose -f docker-compose.prod.yml -f docker-compose.blob-s3.yml up -d
+pnpm --filter @deepsonar/scheduler exec tsx --test src/transfer/history.integration.test.ts
 ```
 
-生产使用前请自行核对 MinIO 许可证与条款；替换为任意其他 S3 兼容存储时，只需修改 endpoint 与凭据。
+检查输出包含接收桶和回传桶的诊断行，确认本次确实使用了对象存储。测试分别为来源、接收、回传创建随机桶和独立缓存目录。只带引用时接收端原有文件保持不变，回传桶为空。携带原件时，逐桶取回对象并复算内容摘要，未被引用的新版只留在来源桶。结束后只清理本次创建的资源。该测试验证项目包往返。恢复完整实例还需要与数据库对应的对象备份。
 
 ### 最小单机 MinIO 启动示例
 
@@ -151,9 +150,10 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 文件创建和正文更新时，Scheduler 用本次提交的字节做本地判断。已通过原发布校验的文件走同一版本写入逻辑。目录页展示结果，详情的“判断依据”说明来源。数据库只保存结构代码、建议值和规则修订，不收录内部文件名、原文片段或模型判断。
 
-- [识别规则](../apps/scheduler/src/domains/shared-assets/recognition.ts)只在限定字节数内处理完整输入。它们核对部分 JSON 清单、文本结构、PDF 标志和小型 ZIP 目录，不读取压缩条目正文，不执行或外发文件。具体上限见该文件及[文本预览上限](../apps/scheduler/src/domains/shared-assets/preview.ts)。
-- 接口定义本身不能证明产品领域。同一个 JSON 同时符合多类清单，或同一个 ZIP 同时包含两种移动包结构时，详情显示“分类依据不一致”。依据不足会单独说明。两种情况都不会新增建议或清除人工分类。文件后缀或正文中的一段函数示例不足以判断类型。普通文本仅在开头符合受支持的函数声明结构时才建议“源代码”，带前言或导入语句的源码可能没有建议。大安装包、固件和通用二进制不保证自动识别。独立标注质量尚未验收，所有自动值仅作为建议。
-- [存量补算](../apps/scheduler/src/domains/shared-assets/classification-backfill.ts)随平台维护门启动，按最近更新顺序分批处理活跃资产当前版。后台串行使用独立读取名额，交互读取满载时让行。超限文件仅记录超限。其余版本先复核字节数与摘要，再在资产行锁内核对活跃状态、版本、摘要和规则修订。缺件、单条读取失败、写入冲突或事务异常只增加跳过数，继续处理后面的版本。有限重试只补缺项，仍可按名称找到。补算不覆盖人工值，不修改内容时间和分类之外的记录。
+- [识别线程](../apps/scheduler/src/domains/shared-assets/recognition.ts)只处理限定大小的完整字节副本。文件或单次解析超限时，保留超限原因。排队超时、队列已满或线程故障时，原件照常保存，分类显示待补算。具体预算见该文件及[文本预览上限](../apps/scheduler/src/domains/shared-assets/preview.ts)。
+- [结构规则](../apps/scheduler/src/domains/shared-assets/recognition-rules.ts)核对部分 JSON 与 YAML 清单、文本结构、PDF 标志和小型 ZIP 目录。接口定义、服务清单和云资源声明可按相同结构给出建议。YAML 只检查单份清单，含别名、重复键或未知标签时不建议分类。不读取压缩条目正文，不执行文件、不访问外部引用。
+- 接口定义本身不能证明产品领域。同一个 JSON 或 YAML 同时符合多类清单，或同一个 ZIP 同时包含两种移动包结构时，详情显示“分类依据不一致”。依据不足会单独说明。两种情况都不会新增建议或清除人工分类。文件后缀或正文中的一段函数示例不足以判断类型。普通文本仅在开头符合受支持的函数声明结构时才建议“源代码”，带前言或导入语句的源码可能没有建议。大安装包、固件和通用二进制不保证自动识别。独立标注质量尚未验收，所有自动值仅作为建议。
+- [存量补算](../apps/scheduler/src/domains/shared-assets/classification-backfill.ts)随平台维护门启动，按最近更新顺序分批处理活跃资产当前版。待补算的新版本提交后会唤醒维护服务，同批请求合并处理，扫描中途到达的请求由下一轮处理。服务重启后从数据库找回缺项。后台串行使用独立读取名额，交互读取满载时让行。超限文件仅记录超限。其余版本先复核字节数与摘要，再在资产行锁内核对活跃状态、版本、摘要和规则修订。缺件、单条读取失败、写入冲突或事务异常只增加跳过数，继续处理后面的版本。有限重试只补缺项，仍可按名称找到。补算不覆盖人工值，不修改内容时间和分类之外的记录。
 
 **如何更正**
 
@@ -175,7 +175,7 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 #### 复跑目录分类评测
 
-运行 `pnpm ci:unit:shared-assets`。测试直接调用[识别规则](../apps/scheduler/src/domains/shared-assets/recognition.ts)和[有效分类计算](../apps/scheduler/src/domains/shared-assets/classification.ts)。[模拟资料](../apps/scheduler/src/domains/shared-assets/classification-quality.fixture.ts)只含合成文本、合成二进制和目录占位。按项目、产品家族及字节摘要隔离校准组与留出组。[评测代码](../apps/scheduler/src/domains/shared-assets/classification-quality.test.ts)校验包含标签和分组的指纹，跨组复用会失败。更改样本需重新记录基线，已看过结果的样本今后只作回归。
+运行 `pnpm ci:unit:shared-assets`。测试直接调用[识别入口](../apps/scheduler/src/domains/shared-assets/recognition.ts)和[有效分类计算](../apps/scheduler/src/domains/shared-assets/classification.ts)。[模拟资料](../apps/scheduler/src/domains/shared-assets/classification-quality.fixture.ts)只含合成文本、合成二进制和目录占位。按项目、产品家族及字节摘要隔离校准组与留出组。[评测代码](../apps/scheduler/src/domains/shared-assets/classification-quality.test.ts)校验包含标签和分组的指纹，跨组复用会失败。更改样本需重新记录基线，已看过结果的样本今后只作回归。
 
 - “结构”组标明文件本身可见的特征。“归属”组还包含模拟的产品背景。“边界”组包含反例、未知和相互冲突的特征。总表保留三组。未知维度（`null`）不参与该维计分，明确无适用值（`[]`）计作负例。同一文件可有多个正例。
 - 每个类别分别列出建议和确定值。精确率是命中数除以给出该值的次数，召回率是命中数除以正例数。拒判率统计正例中该维度完全没有输出的比例。分母为零时显示“—”。模拟补改率是误报与漏报之和除以该维度有标签的文件数，表示理想对照下需添加或排除该值的比例。真实用户纠错率仍未知。

@@ -1,7 +1,7 @@
 # DeepSonar 系统架构设计
 
 > 状态：**as-built 与规范索引**。实现、规范和验证证据分别记录。
-> 同步日期：2026-12-17
+> 同步日期：2026-12-18
 
 先读 [DESIGN 摘要](../../DESIGN.md)了解系统如何执行任务。要定位具体规则，按下表选择视图；要判断由谁维护，查[权威归属与迁移表](#2-权威归属与迁移表)。
 
@@ -55,7 +55,7 @@
 | Model Gateway | FR-CRED-003 / FR-CRED-004；06 / 08 / 09 / 10；[透明传输](../MODEL_GATEWAY_TRANSPARENCY.md)、[ADR 0017](adr/0017-transparent-gateway-settlement.md) | 原字节传输与结算分离；额度咨询无锁、无预留；结算探针 `404` 不提供可重试证明。 |
 | Pi 模型预算与观测记忆 | FR-CAP-009 / FR-JOB-009 / FR-JOB-013 / FR-JOB-014；[Pi 预算与恢复](../PI_MODEL_BUDGET_RECOVERY.md)、[观测记忆](../PI_OBSERVATIONAL_MEMORY_INTEGRATION.md)、[ADR 0013](adr/0013-governed-pi-memory.md) | 冻结预算、独立 workload 与脱敏；模型和成本收益须独立验证。 |
 | 镜像与部署 | FR-IMG-001 / FR-IMG-002 / FR-IMG-003；07；[镜像目录](../RUNTIME_IMAGE_REGISTRY_CONTRACT.md)、[部署](../ONE_CLICK_DEPLOYMENT.md)、[发布](../RELEASE_RUNTIME_IMAGES.md)、[退役](../DEPRECATIONS.md) | 不可变 digest、准入和退休；目录或源码状态不代表正式产物可用。 |
-| 共享文件分类和更新 | FR-ASSET-004，05 / 06 / 08 / 09 / 10，[目录分类](../SHARED_ASSET_BLOB_STORE.md#目录分类和更新)、[模拟评测](../SHARED_ASSET_BLOB_STORE.md#复跑目录分类评测) | 上传预留、提交复核、清理和补算。分类按版本保存，精确和建议分开计数，不改变作业权限和冻结清单。 |
+| 共享文件分类和更新 | FR-ASSET-004，05 / 06 / 08 / 09 / 10，[目录分类](../SHARED_ASSET_BLOB_STORE.md#目录分类和更新)、[模拟评测](../SHARED_ASSET_BLOB_STORE.md#复跑目录分类评测) | 上传预留、提交复核、清理、独立线程识别和补算。分类按版本保存，精确和建议分开计数，不改变作业权限和冻结清单。 |
 | 共享资产版本、消息、报告与项目包 | FR-ASSET-001 / FR-ASSET-003 / FR-CANVAS-004 / FR-CTRL-001 / FR-CTRL-004 / FR-RPT-001 / FR-RPT-002 / FR-XFER-001 至 003 / NFR-SEC-001 / CON-009，05 / 06 / 08 / 09 / 10，[ADR 0032](adr/0032-shared-asset-version-references.md)、[复查与迁移](../SHARED_ASSET_BLOB_STORE.md#按原消息查阅附件1649) | 消息与报告各自固定版本，项目包保留来源。打开原件时重新判权。 |
 | OpenSandbox 与安全资源 | IR-001 / IR-003；06 / 07 / 10；[SDK 与资源](../OPENSANDBOX_1_2_UPGRADE.md)、[设备](../DEVICE_ACCESS.md)、[共享资产](../SHARED_ASSET_BLOB_STORE.md) | 资源 init、鉴权和创建熔断分开；只读探活先于凭据写入，未知写入不重试。 |
 | 全局 Git Skill 源 | IR-007 / FR-CAP-003 / FR-KNOW-002；[候选数据](08-data-architecture.md#skill-源已批准目录与候选960)、[审批接口](09-interface-specs.md#全局-skill-源候选审批960) | 官方发行目录自动发布。第三方沿用精确候选审批。旧 Job 保留冻结版本。 |
