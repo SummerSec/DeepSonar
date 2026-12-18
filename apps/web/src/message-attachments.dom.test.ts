@@ -317,6 +317,12 @@ test("历史附件在正文返回前关闭，迟到响应不能再触发浏览�
   assert.equal(urls.mock.callCount(), 0);
 });
 
+async function click(name: string) {
+  const button = [...document.querySelectorAll("button")].find(b => (b.getAttribute("aria-label") ?? b.textContent?.trim()) === name);
+  assert.ok(button && !button.disabled, name);
+  await act(async () => button.click());
+}
+
 for (const [method, status, error, allowed] of [
   ["DELETE", 200, "", false], ["DELETE", 409, "asset_quarantined", false], ["DELETE", 404, "asset_not_found", false],
   ["PATCH", 401, "", false], ["PATCH", 403, "ASSETS_READ_REQUIRED", false], ["PATCH", 403, "asset_write_forbidden", true],
@@ -347,11 +353,6 @@ for (const [method, status, error, allowed] of [
       return Response.json({ items, offset: 0, limit: 50, result_revision: "a".repeat(64),
         counts: { exact: items.length, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} } });
     });
-    const click = async (name: string) => {
-      const button = [...document.querySelectorAll("button")].find(b => (b.getAttribute("aria-label") ?? b.textContent?.trim()) === name);
-      assert.ok(button && !button.disabled, name);
-      await act(async () => button.click());
-    };
     await act(async () => root.render(createElement(AuthProvider, { children: createElement(SharedAssetsPanel, { projectId: null }) })));
     await click("下载 展册/0.txt");
     await started.promise;
@@ -371,5 +372,72 @@ for (const [method, status, error, allowed] of [
     assert.equal(writes, 1);
     assert.equal(saved.mock.callCount(), Number(allowed));
     assert.equal(!!document.querySelector("[data-asset-row]"), allowed);
+  });
+}
+
+for (const [action, restored] of [["上传", false], ["列表删除", false], ["详情删除", false], ["上传", true]] as const) {
+  test(`等待${action}回执时目录已失权${restored ? "又恢复" : ""}，迟到成功不能恢复文件信息或发起刷新`, async t => {
+    const { root } = await renderRoot(t);
+    const { AuthProvider } = await import("./auth.js");
+    const { SharedAssetsPanel } = await import("./SharedAssetsPanel.js");
+    t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
+    const file = { ...catalogFile(0), scope_type: "platform", project_id: null, finding_id: null };
+    const read = deferred<Response>();
+    const write = deferred<Response>();
+    const writes: string[] = [];
+    let pages = 0;
+    t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+      if (path.endsWith("/1/content")) return new Response("新版", { headers: { "x-shared-asset-version-id": "v1" } });
+      if (path.endsWith("/content")) return read.promise;
+      if (init.method === "POST" || init.method === "DELETE") {
+        writes.push(init.method);
+        return write.promise;
+      }
+      if (path.endsWith("/0")) return Response.json(file);
+      if (++pages === 2) return new Response(null, { status: 503 });
+      const current = pages === 1 ? file : { ...file, id: "1", version_id: "v1", logical_key: "新目录.txt" };
+      return Response.json({ items: [current], offset: 0, limit: 50, result_revision: "a".repeat(64),
+        counts: { exact: 1, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} } });
+    });
+    await act(async () => root.render(createElement(AuthProvider, { children: createElement(SharedAssetsPanel, { projectId: null }) })));
+    await click("下载 展册/0.txt");
+    if (action === "上传") {
+      const picker = document.querySelector<HTMLInputElement>("input[type=file]")!;
+      await act(async () => {
+        Object.defineProperty(picker, "files", { value: [new window.File(["封面"], "新封面.txt")] });
+        picker.dispatchEvent(new window.Event("change", { bubbles: true }));
+      });
+      await click("上传");
+    } else {
+      if (action === "详情删除") {
+        await act(async () => document.querySelector<HTMLButtonElement>('[data-asset-id="0"]')!.click());
+        await click("删除");
+      } else await click("删除 展册/0.txt");
+      await click("确认删除");
+    }
+    assert.deepEqual(writes, [action === "上传" ? "POST" : "DELETE"]);
+    await act(async () => read.resolve(new Response(null, { status: 403 })));
+    assert.match(document.body.textContent!, /无权查看/);
+    if (restored) {
+      const search = document.querySelector<HTMLInputElement>(".asset-search input")!;
+      await act(async () => { search.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+      assert.match(document.body.textContent!, /重试/);
+      assert.doesNotMatch(document.body.textContent!, /上传文件/);
+      await click("重试");
+      assert.match(document.body.textContent!, /新目录\.txt/);
+      assert.ok(document.querySelector("input[type=file]"));
+    }
+    await act(async () => write.resolve(Response.json(action === "上传" ? { ...file, logical_key: "新封面.txt" } : { mode: "deleted" })));
+    assert.doesNotMatch(document.body.textContent!, /新封面|展册|已删除|已上传/);
+    if (restored) {
+      const download = t.mock.method(window.HTMLAnchorElement.prototype, "click", () => {});
+      await click("下载 新目录.txt");
+      assert.equal(download.mock.callCount(), 1);
+    } else {
+      assert.match(document.body.textContent!, /无权查看/);
+      assert.doesNotMatch(document.body.textContent!, /上传文件/);
+    }
+    assert.equal(pages, restored ? 3 : 1);
+    assert.equal(writes.length, 1);
   });
 }
