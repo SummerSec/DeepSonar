@@ -190,6 +190,14 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 管理接口见[接口规格](architecture/09-interface-specs.md#共享资产预览编辑删除与发现增强)和[契约](../apps/scheduler/src/domains/shared-assets/management-contract.ts)。复核时分别测试跨项目同名文件、同一版本多领域命中、更正与补算并发、更新后查阅旧版引用、审计失败回滚、只读和平台权限。界面复核还要检查小屏筛选、输入法、取消、撤销和空结果。
 
+#### 翻页时目录有变化
+
+读到一半，有人上传、移除或更新文件时，原来的页码可能已经错位。项目、平台和单项的文件列表会核对每页对应的版本和顺序。列表变化时，页面保留筛选，从头重读到当前请求的那一页。如果重读期间又有变化，页面保留上次完整结果并显示“重试”。重试只查列表，不会再次提交更正或上传文件。确认失权时清除先前的结果。
+
+键盘焦点还在“加载更多”时，页面从仍可见的最后一份旧版本之后继续。没有下一行时，焦点留在末行。列表清空时回到搜索框。已移到其他位置的焦点保持原位。
+
+客户端只在相同查询和匹配组下比较 `result_revision`。目录在同一条查询里生成[结果修订](architecture/09-interface-specs.md#共享资产预览编辑删除与发现增强)、计数和当前页。它不需要额外存储快照，也不读取原件。
+
 #### 复跑目录分类评测
 
 运行 `pnpm ci:unit:shared-assets`。测试直接调用[识别入口](../apps/scheduler/src/domains/shared-assets/recognition.ts)和[有效分类计算](../apps/scheduler/src/domains/shared-assets/classification.ts)。[模拟资料](../apps/scheduler/src/domains/shared-assets/classification-quality.fixture.ts)只含合成文本、合成二进制和目录占位。按项目、产品家族及字节摘要隔离校准组与留出组。[评测代码](../apps/scheduler/src/domains/shared-assets/classification-quality.test.ts)校验包含标签和分组的指纹，跨组复用会失败。更改样本需重新记录基线，已看过结果的样本今后只作回归。
