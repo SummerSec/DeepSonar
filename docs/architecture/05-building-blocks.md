@@ -74,7 +74,7 @@ flowchart LR
 | `role-runtime-snapshot` | 创建期 CLI、Provider、技能、镜像、网络、凭据和 knobs 快照 | → dispatcher、job-attempt；不拥有 Job 状态 |
 | `runtime-image` | 运行时镜像目录、摘要、渠道、扫描和信任关联 | → image-admission、runtime snapshot、sandbox |
 | `settings` | 平台配置和 guardrail 默认值 | → config、platform-claims、audit |
-| `shared-assets` | 内容寻址、版本、作用域、配额、作业绑定、原引用校验和[人用目录分类](../SHARED_ASSET_BLOB_STORE.md#目录分类和更新)。[上传预留](../../apps/scheduler/src/domains/shared-assets/upload-storage.ts)管理配额与回收，[提交前复核](../../apps/scheduler/src/domains/shared-assets/write-access.ts)沿用现行权限。[识别线程](../../apps/scheduler/src/domains/shared-assets/recognition.ts)逐份运行[结构规则](../../apps/scheduler/src/domains/shared-assets/recognition-rules.ts)。补算和更正共用版本约束。Scheduler 计算有效值，Web [按需重查](../../apps/web/src/usePendingClassification.ts)待识别的分类 | → canvas、dispatcher、evidence |
+| `shared-assets` | 内容寻址、版本、作用域、配额、作业绑定、原引用校验和[人用目录分类](../SHARED_ASSET_BLOB_STORE.md#目录分类和更新)。[上传预留](../../apps/scheduler/src/domains/shared-assets/upload-storage.ts)管理配额与回收，[提交前复核](../../apps/scheduler/src/domains/shared-assets/write-access.ts)沿用现行权限。[识别线程](../../apps/scheduler/src/domains/shared-assets/recognition.ts)逐份运行[结构规则](../../apps/scheduler/src/domains/shared-assets/recognition-rules.ts)。补算和更正共用版本约束。Scheduler 计算有效值，Web [按需重查](../../apps/web/src/usePendingClassification.ts)待识别的分类，[目录分页](../../apps/web/src/shared-asset-directory.ts)只合并同一修订的相邻页 | → canvas、dispatcher、evidence |
 | `skill-source` | Skill 来源、trusted/enabled 状态、选择和内容 hash | → platform-api、extension-materialization |
 | `stream` | WS ticket、Evidence catch-up、过程流可见性和背压 | → evidence、auth、job-lifecycle |
 | `system` | 健康、schema/启动检查和系统级装配 | → 所有应用基础设施 |
