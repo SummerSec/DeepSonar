@@ -128,7 +128,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | GET / POST | /platform/shared-assets | assets:manage + admin actor | 平台管理员目录与上传；GET 支持 `query/limit/offset` |
 | GET | /shared-assets/:id/content | assets:read | 只下载活跃资产当前版，先核对长度与 SHA-256。项目限定主体读取平台资产需要启用平台策略。响应头 `X-Shared-Asset-Version-Id` 标明版本 |
 | GET | /shared-assets/:id/preview | assets:read | 同下载资格与完整性校验。按 UTF-8 字符边界截断，二进制或非法文本不作文本预览 |
-| GET | /shared-assets/:id | assets:read | 读取当前版文件信息和分类依据，不加载正文。`classification.pending` 表示待补算。`observations.format` 支持 `yaml`，建议不等于人工确认 |
+| GET | /shared-assets/:id | assets:read | 读取当前版文件信息和分类依据，不加载正文。`classification.pending` 表示待补算。期间保留此前的观察与人工值，建议列表为空。`observations.format` 支持 `yaml`，建议不等于人工确认 |
 | PATCH | /shared-assets/:id | assets:read + assets:write | 编辑正文和说明，更新与审计原子提交。平台文件的各项更新另查管理员身份 |
 | PATCH | /shared-assets/:id/classification | assets:read + assets:write | 只更正当前版本分类 |
 | POST | /shared-assets/:id/versions | assets:read + assets:write | 上传新版本，保留当前路径和提交时的最新说明 |
@@ -136,7 +136,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | POST | /shared-assets/:id/archive | assets:write | 保留原引用和版本，拒绝归档隔离资产。平台资产另需管理员权限 |
 
 人用目录中，`domains`、`kinds`、`platforms` 可重复传入[枚举值](../../../packages/shared-types/src/asset-classification.ts)。同一维度任一命中即可，不同维度和关键词同时约束结果。`unclassified` 取一个维度名，不能同时指定该维度值。列表返回有效分类、`classification.suggestions` 和修订，当前版详情另给判断依据和更正集合。默认精确匹配不计建议。指定具体分类后可传 `match=suggested`，只列需要建议才能命中的文件。仅有建议的维度仍属未确定。
-分页前的精确与建议匹配数分别见 `counts.exact` 和 `counts.suggested`，按当前匹配方式判断是否还有下一页。`counts.domains`、`counts.kinds`、`counts.platforms` 在其他条件下统计各已确定选项，忽略本维度的具体多选，不列零值。多领域文件可重复出现在分项里，不能将分项相加当作文件数。
+分页前的精确与建议匹配数分别见 `counts.exact` 和 `counts.suggested`，按当前匹配方式判断是否还有下一页。`counts.pending` 统计当前范围、关键词与未确定条件下的待识别文件，忽略具体分类值和匹配方式，不能与匹配数相加。`counts.domains`、`counts.kinds`、`counts.platforms` 在其他条件下统计各已确定选项，忽略本维度的具体多选，不列零值。多领域文件可重复出现在分项里，不能将分项相加当作文件数。
 
 - 新建时用 `x-asset-key` 提交相对路径，用正斜杠分隔目录，正文为原始字节。含中文时将路径做 UTF-8 百分号编码并携带 `X-Asset-Key-Encoding: percent`。同名不覆盖。
 - 从只读详情取得 `current_version` 和 `metadata_etag`，在 JSON 编辑时分别提交 `expected_version` 与 `expected_metadata_etag`。单独更正或重算分类不改变元数据校验值，摘要更新冲突时重读有权查看的详情再核对。分类更正仅带 `version_id`、`expected_classification_revision`、`classification_changes`，不得混写正文和说明。每个维度提交完整的 `add` 和 `remove` 数组，传 `null` 恢复自动判断。
