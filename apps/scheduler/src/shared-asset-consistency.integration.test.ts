@@ -582,6 +582,56 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     for (const id of ids) assert.equal((await readClassification(sql, id)).revision, 1);
   });
 
+  await t.test("目录分页核对整组可见版本，替换同数量的文件也会改变结果修订", async () => {
+    const page = async (offset: number, limit = 1, filter = "") => {
+      const query = new URLSearchParams({ query: "图册/", offset: String(offset), limit: String(limit) });
+      const response = await app.inject({ method: "GET", url: `/projects/${project}/shared-assets?${query}${filter}` });
+      assert.equal(response.statusCode, 200);
+      return response.json();
+    };
+    const first = await upload("图册/春.txt", "春");
+    const second = await upload("图册/夏.txt", "夏");
+    const start = await page(0);
+    assert.match(start.result_revision, /^[0-9a-f]{64}$/);
+    assert.equal(start.counts.exact, 2);
+    assert.equal((await page(1)).result_revision, start.result_revision);
+    assert.equal((await page(2, 10)).result_revision, start.result_revision);
+    await upload("日记/秋.txt", "秋");
+    await upload("图册/冬.txt", "冬", true);
+    assert.equal((await page(0, 50)).result_revision, start.result_revision);
+    const empty = await page(0, 10, "&domains=mobile");
+    assert.equal(empty.counts.exact, 0);
+    assert.match(empty.result_revision, /^[0-9a-f]{64}$/);
+    await sql`UPDATE shared_assets SET status='archived' WHERE id=${String(first.id)}`;
+    const removed = await page(1);
+    assert.equal(removed.items.length, 0);
+    assert.notEqual(removed.result_revision, start.result_revision);
+    await upload("图册/新增.txt", "春");
+    const replaced = await page(0);
+    assert.equal(replaced.counts.exact, start.counts.exact);
+    assert.notEqual(replaced.result_revision, start.result_revision);
+    assert.equal((await page(0, 10, "&domains=mobile")).result_revision, empty.result_revision);
+    await updateSharedAsset({ id: String(second.id), actor: "验收", expectedVersion: 1, content: Buffer.from("夏至") });
+    const updated = await page(1);
+    assert.equal(updated.counts.exact, start.counts.exact);
+    assert.notEqual(updated.result_revision, replaced.result_revision);
+    // 同一组版本顺序改变必须换修订。分类建议组只受匹配集合影响。
+    const active = (await page(0, 10)).items;
+    await sql`UPDATE shared_asset_versions SET created_at=created_at - interval '1 day' WHERE id=${active[0].version_id}`;
+    const reordered = await page(0, 10);
+    assert.equal(reordered.items[0].version_id, active[1].version_id);
+    assert.notEqual(reordered.result_revision, updated.result_revision);
+    const suggestions = "&domains=mobile&match=suggested";
+    const absent = await page(0, 10, suggestions);
+    const mobile = await upload("图册/应用.json", JSON.stringify({ expo: { name: "图册", slug: "book", platforms: ["ios"] } }));
+    const suggested = await page(0, 10, suggestions);
+    assert.deepEqual(suggested.items.map((item: { id: string }) => item.id), [mobile.id]);
+    assert.notEqual(suggested.result_revision, absent.result_revision);
+    assert.equal((await page(0, 10, "&domains=mobile")).result_revision, empty.result_revision);
+    await upload("图册/补录.txt", "冬");
+    assert.equal((await page(1, 10, suggestions)).result_revision, suggested.result_revision);
+  });
+
   await t.test("模拟资料更正前后按用户指定条件查找，建议与精确结果互斥，共用文件只返回原版本一次", async t => {
     t.after(() => { actor = internal; });
     const samples = (await classificationSamples()).filter((row) => row.split === "留出");

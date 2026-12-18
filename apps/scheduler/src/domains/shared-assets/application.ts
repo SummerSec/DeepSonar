@@ -342,6 +342,8 @@ export async function listSharedAssets(input: AssetListQuery & {
       SELECT count(*) FILTER (WHERE bucket='exact')::int AS exact,
         count(*) FILTER (WHERE bucket='suggested')::int AS suggested,
         count(*) FILTER (WHERE pending)::int AS pending,
+        encode(sha256(coalesce(string_agg(uuid_send(version_id), ''::bytea ORDER BY created_at DESC,id DESC)
+          FILTER (WHERE bucket=${input.match ?? "exact"}), ''::bytea)), 'hex') AS result_revision,
         ${facetCounts("domains")} AS domains, ${facetCounts("kinds")} AS kinds, ${facetCounts("platforms")} AS platforms
       FROM scoped
     ), page AS (
@@ -358,8 +360,11 @@ export async function listSharedAssets(input: AssetListQuery & {
     LEFT JOIN shared_asset_version_classifications c ON c.version_id=v.id
     ORDER BY v.created_at DESC,a.id DESC`;
   const empty = effectiveSelection(unknownAsset(), {});
+  // 修订只标识当前结果组内的有序版本，不含其他筛选的文件，也不参与写入校验。
+  const { result_revision, ...counts } = rows[0]!.counts;
   return {
-    counts: rows[0]!.counts,
+    result_revision,
+    counts,
     items: rows.filter(row => row.id).map(({ counts, classification_revision, effective_json, pending, corrected, ...row }) => ({
       ...row,
       // 补算前保留人工确认值，列表和筛选均不再提供旧规则的建议。

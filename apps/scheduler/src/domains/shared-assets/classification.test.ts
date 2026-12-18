@@ -248,6 +248,7 @@ test("三类目录声明相同的多值筛选，编辑请求明确区分文件�
     for (const key of ["domains", "kinds", "platforms", "unclassified", "match"]) assert.ok(names.includes(key));
     const listing = paths[path].get.responses["200"].content["application/json"].schema;
     assert.ok(listing.required.includes("counts"));
+    assert.ok(listing.required.includes("result_revision"));
     assert.deepEqual(listing.properties.counts.required, ["exact", "suggested", "pending", "domains", "kinds", "platforms"]);
     const required = paths[path].post.parameters.filter((p) => p.in === "header" && p.required);
     assert.deepEqual(required.map((p) => p.name), ["X-Asset-Key"]);
