@@ -673,7 +673,14 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     await check("展览", "kinds=api");
     await check("展览", "kinds=api&match=suggested", "藏品接口");
     await check("步行", "platforms=ios&match=suggested", "步行版", "路线版");
-    await check("展览", "kinds=source&match=suggested");
+    // 完整的页面可以建议源码，含函数示例的说明不可以。两者都还没有用户确认的类型。
+    await check("展览", "kinds=source");
+    await check("展览", "kinds=source&match=suggested", "展品页面");
+    await check("展览", "kinds=source&match=suggested&query=" + encodeURIComponent("藏品说明"));
+    await check("展览", "kinds=dataset&match=suggested", "展签清单");
+    await check("花房", "kinds=dataset&unclassified=domains&match=suggested", "采集记录");
+    await check("订花", "kinds=log&unclassified=platforms&match=suggested", "库存记录");
+    await check("相册", "kinds=log&unclassified=domains&match=suggested", "预览记录");
 
     // 演练用户明确添加已有标签的过程。未知维度不补值，不向文件写入模拟说明。
     for (const sample of samples) {
@@ -688,6 +695,12 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
       assert.equal(res.statusCode, 200, sample.id);
     }
     await check("展览", "kinds=api&match=suggested");
+    await check("展览", "domains=web&kinds=source", "展品页面");
+    await check("展览", "kinds=dataset", "展签清单");
+    await check("展览", "kinds=dataset&match=suggested");
+    await check("花房", "kinds=dataset&domains=iot&domains=server", "采集记录");
+    await check("订花", "kinds=log&platforms=linux", "库存记录");
+    await check("相册", "kinds=log&match=suggested");
     await check("展览", "domains=web&domains=mobile&kinds=api", "藏品接口");
     await check("展览", "domains=mobile&kinds=api", "藏品接口");
     await check("步行", "domains=web&domains=desktop&platforms=ios", "轨迹共用函数");

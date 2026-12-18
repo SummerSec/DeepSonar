@@ -1,5 +1,6 @@
 import type { AssetObservations } from "@deepsonar/shared-types";
 import JSZip from "jszip";
+import type { DefaultTreeAdapterTypes } from "parse5";
 import { parentPort, workerData } from "node:worker_threads";
 
 export const ruleModule = new URL(import.meta.url);
@@ -174,6 +175,93 @@ async function inspectArchive(bytes: Buffer): Promise<AssetObservations> {
   }
 }
 
+// 桌面入口只能取主组的字段，附加动作中的名称和启动项不属于主入口。
+function desktopEntry(text: string) {
+  const [header, ...lines] = text.split(/\r?\n/);
+  if (header !== "[Desktop Entry]") return false;
+  const main = new Map<string, string>();
+  let inMain = true;
+  for (const line of lines) {
+    if (line === "[Desktop Entry]") return false;
+    if (line.startsWith("[")) inMain = false;
+    if (!inMain || !line.trim() || line.startsWith("#")) continue;
+    const split = line.indexOf("=");
+    const key = line.slice(0, split).trim();
+    if (split <= 0 || !key || main.has(key)) return false;
+    main.set(key, line.slice(split + 1).trim());
+  }
+  return main.get("Type") === "Application" && !!main.get("Name") && !!main.get("Exec");
+}
+
+async function delimitedTable(input: string) {
+  const newline = input.indexOf("\n");
+  if (newline < 1) return false;
+  const header = input.slice(0, newline);
+  const delimiter = header.includes("\t") ? "\t" : ",";
+  if (!header.includes(delimiter)) return false;
+  const { parse } = await import("csv-parse/sync");
+  try {
+    // 完整解析带引号和换行的单元格。表头不重复，至少两条等宽记录，并有一列都是数值。
+    const [fields, ...rows] = parse(input, { delimiter });
+    if (!fields || fields.length < 2 || rows.length < 2) return false;
+    const names = fields.map(field => field.trim().toLowerCase());
+    if (!names.every(name => /\p{L}/u.test(name) && !/[\r\n\t]/.test(name)) || new Set(names).size !== names.length) return false;
+    return rows.every(row => row.every(nonempty)) &&
+      fields.some((_, i) => rows.every(row => /^[+-]?\d+(?:\.\d+)?$/.test(row[i].trim())));
+  } catch {
+    return false;
+  }
+}
+
+function timestampedLog(text: string) {
+  const record = /^(\d{4}-\d{2}-\d{2})[ T](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,9})?)?(?:Z|[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))?[ \t]+(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL)[ \t]+\S/;
+  return text.split(/\r?\n/).every(line => {
+    const date = record.exec(line)?.[1];
+    if (!date) return false;
+    const day = new Date(date);
+    return Number.isFinite(day.valueOf()) && day.toISOString().startsWith(date);
+  });
+}
+
+// 不接受解析器自动补出的根、正文或结束标签。解析过程不执行脚本，也不加载引用。
+async function htmlPage(text: string) {
+  const { parse } = await import("parse5");
+  let invalid = false;
+  const document = parse(text, { sourceCodeLocationInfo: true, scriptingEnabled: false, onParseError: () => { invalid = true; } });
+  if (invalid) return false;
+  const child = (parent: DefaultTreeAdapterTypes.ParentNode, tag: string) => parent.childNodes.find(
+    (node): node is DefaultTreeAdapterTypes.Element => "tagName" in node && node.tagName === tag,
+  );
+  const html = child(document, "html");
+  if (html?.sourceCodeLocation?.endTag?.endOffset !== text.length) return false;
+  const head = child(html, "head"), body = child(html, "body");
+  const title = head && child(head, "title");
+  if (!body?.sourceCodeLocation?.endTag || text.slice(body.sourceCodeLocation.endTag.endOffset, html.sourceCodeLocation.endTag.startOffset).trim()) {
+    return false;
+  }
+  return !!title?.sourceCodeLocation?.endTag && title.childNodes.some(node => "value" in node && nonempty(node.value)) &&
+    body.childNodes.some(node => "tagName" in node || ("value" in node && nonempty(node.value)));
+}
+
+async function androidManifest(text: string) {
+  if (text.includes("<!DOCTYPE") || text.includes("<!ENTITY")) return false;
+  const { SaxesParser } = await import("saxes");
+  const xml = new SaxesParser({ xmlns: true });
+  let depth = 0, manifest = false, apps = 0;
+  xml.on("opentag", tag => {
+    depth++;
+    if (depth === 1) manifest = tag.name === "manifest" && !tag.uri && tag.ns.android === "http://schemas.android.com/apk/res/android";
+    if (depth === 2 && tag.name === "application" && !tag.uri) apps++;
+  });
+  xml.on("closetag", () => { depth--; });
+  try {
+    xml.write(text).close();
+    return manifest && apps === 1;
+  } catch {
+    return false;
+  }
+}
+
 async function inspectContents(bytes: Buffer, maxTextBytes: number): Promise<AssetObservations> {
   if (bytes.length >= 4 && bytes.readUInt32LE(0) === 0x04034b50) return inspectArchive(bytes);
   if (bytes.subarray(0, 5).toString("latin1") === "%PDF-" && bytes.subarray(-1024).includes("%%EOF")) {
@@ -182,22 +270,25 @@ async function inspectContents(bytes: Buffer, maxTextBytes: number): Promise<Ass
   if (bytes.length > maxTextBytes) return { ...unknownAsset(), evidence: "limit" };
   const binary: AssetObservations = { ...unknownAsset(), format: "binary" };
   if (bytes.includes(0)) return binary;
-  let text: string;
-  try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes).trim(); }
+  let input: string;
+  try { input = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
   catch { return binary; }
+  const text = input.trim();
   const bare: AssetObservations = { ...unknownAsset(), format: "text" };
   if (text.startsWith("{") || text.startsWith("[")) {
-    if (text.startsWith("[Desktop Entry]") && /^Type=Application\r?$/m.test(text) && /^Name=.+$/m.test(text) &&
-        /^Exec=.+$/m.test(text)) return { ...bare, evidence: "desktop_entry", domains: ["desktop"], kinds: ["config"] };
+    if (text.startsWith("[Desktop Entry]") && desktopEntry(text)) {
+      return { ...bare, evidence: "desktop_entry", domains: ["desktop"], kinds: ["config"] };
+    }
     return inspectJson(text, bare);
   }
   if (/^(?:openapi|swagger|AWSTemplateFormatVersion|apiVersion):(?:\s|$)/m.test(text)) {
     const yaml = await inspectYaml(text);
     if (yaml) return yaml;
   }
-  if (text.startsWith("<") && !text.includes("<!") && /^(?:<\?xml[^>]*>\s*)?<manifest\s/.test(text) &&
-      text.includes('xmlns:android="http://schemas.android.com/apk/res/android"') &&
-      /<application[\s/>]/.test(text) && text.endsWith("</manifest>")) {
+  if (/^<!doctype\s+html\s*>/i.test(text)) {
+    return await htmlPage(text) ? { ...bare, evidence: "html_page", domains: ["web"], kinds: ["source"] } : bare;
+  }
+  if (/^(?:<\?xml[^>]*>\s*)?<manifest\s/.test(text) && await androidManifest(text)) {
     return { ...bare, evidence: "android_manifest", kinds: ["config"], platforms: ["android"], domains: ["mobile"] };
   }
   if (/^#{1,3} +\S/m.test(text) && /\n[ \t\r]*\n\S/.test(text)) {
@@ -208,6 +299,8 @@ async function inspectContents(bytes: Buffer, maxTextBytes: number): Promise<Ass
       /^(?:async )?def +[a-zA-Z_]\w*\([^\n)]*\):[ \t]*\r?\n[ \t]+\S/.test(text)) {
     return { ...bare, evidence: "source", kinds: ["source"] };
   }
+  if (/^\d{4}-/.test(text) && timestampedLog(text)) return { ...bare, evidence: "timestamped_log", kinds: ["log"] };
+  if (await delimitedTable(input)) return { ...bare, evidence: "delimited_table", kinds: ["dataset"] };
   return bare;
 }
 

@@ -97,6 +97,62 @@ test("内联表格和结构化日志只给出资料类型，不能把链接、�
   assert.equal((await json({ ...table, ...logs(record) })).evidence, "conflict");
 });
 
+const textSample = (text: string) => inspectAsset(Buffer.from(text));
+
+test("分隔表格核对表头、引用单元格、列宽和数据，只建议资料类型", async () => {
+  for (const data of [
+    "编号,书架\n01,甲\n02,乙",
+    '\uFEFF名称,得分\r\n"春,夏",8.5\r\n"秋""冬",-1\r\n',
+    '图名\t册数\n"海\n岛"\t12\n森林\t6',
+  ]) assert.deepEqual(await textSample(data), { ...unknownAsset(), format: "text", evidence: "delimited_table", kinds: ["dataset"] });
+  for (const data of [
+    "项目,数目\n苹果,1", "编号,编号\n1,2\n2,3", "编号, 编号 \n1,2\n2,3",
+    "标题,价格\n甲,1\n乙,2,3", '名称,价格\n"甲,1\n乙,2', "1,2\n3,4\n5,6",
+    "清晨,天气晴朗\n午后,有时下雨\n晚上,月上柳梢", "物品,数量\n水,1\n米,",
+    "\t名称\t金额\n甲\t1\n乙\t2", "名称\t数量\n甲\t1\n乙\t2\t", "名称,数量\n甲,1\n乙\t2",
+    "名称,数量\n甲,1\n乙,2\n备注",
+  ]) assert.equal((await textSample(data)).evidence, "unknown", data);
+});
+
+test("文本日志逐行核对日期、时间、级别与正文，不由事件推断所属领域或系统", async () => {
+  const line = "2024-02-29T07:13:06.087Z INFO library.return=ok";
+  for (const body of [line, "2025-03-11 12:00 WARN 书架已满", line + "\r\n2025-02-25T11:18:19+08:00 ERROR 出借中"]) {
+    assert.deepEqual(await textSample(body), { ...unknownAsset(), format: "text", evidence: "timestamped_log", kinds: ["log"] });
+  }
+  for (const data of [line.replace("2024", "2023"), line.replace("07:", "24:"), line.replace("Z", "+29:00"),
+    line.replace("INFO", "摘要"), "2024-02-29T07:13:06Z INFO", "其中一条\n" + line, line + "\n其他说明",
+  ]) assert.equal((await textSample(data)).evidence, "unknown", data);
+});
+
+test("完整网页与说明中的标签片段分开，不按网页里的内容推断其他领域", async () => {
+  const html = "<!doctype html><html><head><title>读书会</title></head><body><p>活动日历</p></body></html>";
+  assert.deepEqual(await textSample(html), { ...unknownAsset(), format: "text", evidence: "html_page", domains: ["web"], kinds: ["source"] });
+  for (const page of [html.replace("<!doctype html>", ""), html.replace("读书会", " "),
+    html.replace("</body>", ""), html.replace("<p>活动日历</p>", ""), html + "附录", "摘录\n" + html,
+    html.replace("</html>", "附录</html>"), "<!doctype html><html><title>读书会</title><p>活动日历</p></html>",
+  ]) assert.equal((await textSample(page)).evidence, "unknown", page);
+});
+
+test("桌面入口必须在同一组内完整声明，不能从其他段落借字段", async () => {
+  const base = "[Desktop Entry]\nName=图书借阅\nType=Application\n";
+  const action = "[Desktop Action Print]\nName=打印\nExec=print";
+  assert.deepEqual((await textSample(base + "Exec=library\n" + action)).domains, ["desktop"]);
+  for (const sample of [base + action, base + "Exec=  ", base + "Exec=library\nName=又名",
+    base + "Exec=library\n[Desktop Entry]\nType=Link", base.replace("Entry]", "Entry]附录") + "Exec=library",
+  ]) assert.deepEqual((await textSample(sample)).domains, [], sample);
+});
+
+test("应用声明须绑定 XML 根和直属元素，残缺、重名、错层和外部声明不产生建议", async () => {
+  const root = '<manifest xmlns:android="http://schemas.android.com/apk/res/android">';
+  const manifest = (body: string) => root + body + "</manifest>";
+  assert.deepEqual((await textSample(manifest('<application android:label="阅览室"/>'))).platforms, ["android"]);
+  assert.deepEqual((await textSample(manifest('<!-- 版本说明 --><application/>'))).platforms, ["android"]);
+  for (const input of [manifest("<application>"), manifest("<application/><application/>"),
+    manifest("<extra><application/></extra>"), manifest("<!-- <application/> -->"), manifest("<application/>") + manifest("<application/>"),
+    "<!DOCTYPE manifest>" + manifest("<application/>"), manifest('<application xmlns="urn:example"/>'),
+  ]) assert.equal((await textSample(input)).evidence, "unknown", input);
+});
+
 test("JSON 重复字段保留格式并拒绝判断，不能按字段顺序或转义后拼写取舍", async () => {
   for (const doc of [
     '{"name":"引用","display":"standalone","start_url":"/a","start_url":"/b"}',

@@ -5,7 +5,7 @@ import { SHARED_ASSET_PREVIEW_MAX_BYTES } from "./preview.js";
 import { ruleModule, unknownAsset } from "./recognition-rules.js";
 
 export { unknownAsset };
-export const ASSET_RULE_REVISION = 8;
+export const ASSET_RULE_REVISION = 9;
 export const ASSET_INSPECTION_MAX_BYTES = 256 * 1024;
 const MAX_PENDING = 8;
 const DEADLINE_MS = 3000;
