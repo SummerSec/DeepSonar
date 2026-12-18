@@ -62,7 +62,7 @@ function AssetRows({
         const labels = [...confirmed, ...(suggestions.length ? ["建议", ...suggestions] : []), status].filter(Boolean).join(" · ");
         const confirming = pendingDeleteId === asset.id;
         return (
-          <div key={asset.id} data-asset-row={asset.id} className="py-3 space-y-2">
+          <div key={asset.id} data-asset-row={asset.id} className="scroll-my-1 py-3 space-y-2">
             <div className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
               <button
                 type="button"
