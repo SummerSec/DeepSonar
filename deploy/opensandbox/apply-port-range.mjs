@@ -4,29 +4,14 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import {
-  decideLinuxIpv6Config,
-  decidePortRange,
-  parseEgressDisableIpv6,
-  rewriteEgressDisableIpv6,
-  rewritePortRange,
-  targetsRemoteDockerHost,
-  writeFileAtomic,
-} from "./resolve-port-range.mjs";
+import { decidePortRange, rewritePortRange, targetsRemoteDockerHost, writeFileAtomic } from "./resolve-port-range.mjs";
 
 export const DOCKER_TIMEOUT_MS = 10_000;
 export const OPEN_SANDBOX_CONTAINER = "deepsonar-opensandbox";
-export const OPEN_SANDBOX_COMPOSE_PROJECT = "deepsonar";
-export const IPV4_CONFIG_FILENAME = "config.runtime-ipv4.toml";
 
 /** 文件名带范围：Compose 靠挂载源变化识别「需要重建」。 */
 export function rangeConfigPath(outputDir, min, max) {
   return path.join(outputDir, `config.runtime-${min}-${max}.toml`);
-}
-
-/** 纯 IPv4 Linux 宿主机运行配置：关闭冗余的 IPv6 sysctl 注入（#1691）。 */
-export function ipv4ConfigPath(outputDir) {
-  return path.join(outputDir, IPV4_CONFIG_FILENAME);
 }
 
 function defaultRun(args, timeoutMs = DOCKER_TIMEOUT_MS) {
@@ -87,48 +72,9 @@ function clientPath(source, platform) {
 }
 
 export function preparePortRange(input) {
-  const {
-    configPath,
-    outputDir,
-    platform = process.platform,
-    env = process.env,
-    readRanges,
-    probePath,
-    run = defaultRun,
-    container = OPEN_SANDBOX_CONTAINER,
-    composeProject = OPEN_SANDBOX_COMPOSE_PROJECT,
-  } = input;
-
-  if (platform === "linux") {
-    const ipv6Decision = decideLinuxIpv6Config({ platform, env, probePath, dockerRun: input.dockerRun });
-    if (ipv6Decision.status !== "decided") return { status: "skipped", reason: ipv6Decision.reason };
-    const mount = currentConfigMountSource(run, container);
-    if (mount.state === "unknown") throw new Error("无法确认 OpenSandbox 配置挂载，已停止本轮部署：" + mount.reason);
-    if (mount.state === "mounted") {
-      return {
-        status: "skipped",
-        retained: mount.source,
-        reason: "保留现有容器的配置挂载；纯 IPv4 宿主机配置变更须在排空并移除旧服务的维护窗口生效",
-      };
-    }
-    const existing = run([
-      "ps",
-      "--all",
-      "--filter",
-      `label=com.docker.compose.project=${composeProject}`,
-      "--filter",
-      "label=com.docker.compose.service=opensandbox",
-      "--format",
-      "{{.ID}}",
-    ]);
-    if (String(existing).trim()) throw new Error("Compose 项目仍有旧 OpenSandbox 服务，请在维护窗口核实容器名");
-    const target = ipv4ConfigPath(outputDir);
-    const rewritten = rewriteEgressDisableIpv6(readFileSync(configPath, "utf8"), ipv6Decision.disableIpv6);
-    writeFileAtomic(target, rewritten);
-    return { status: "written", path: target, disableIpv6: ipv6Decision.disableIpv6 };
-  }
-
-  if (platform !== "win32") return { status: "skipped", reason: "host is neither win32 nor linux" };
+  const { configPath, outputDir, platform = process.platform, env = process.env, readRanges,
+    run = defaultRun, container = OPEN_SANDBOX_CONTAINER } = input;
+  if (platform !== "win32") return { status: "skipped", reason: "host is not win32" };
   const mount = currentConfigMountSource(run, container);
   if (mount.state === "unknown") throw new Error("无法确认 OpenSandbox 配置挂载，已停止本轮部署：" + mount.reason);
   if (mount.state === "mounted") {
@@ -139,7 +85,7 @@ export function preparePortRange(input) {
       reason: "保留现有容器的配置挂载；端口范围变更须在排空并移除旧服务的维护窗口生效" };
   }
   // A changed container_name can make inspect miss the existing Compose service.
-  const existing = run(["ps", "--all", "--filter", `label=com.docker.compose.project=${composeProject}`,
+  const existing = run(["ps", "--all", "--filter", "label=com.docker.compose.project=deepsonar",
     "--filter", "label=com.docker.compose.service=opensandbox", "--format", "{{.ID}}"]);
   if (String(existing).trim()) throw new Error("Compose 项目仍有旧 OpenSandbox 服务，请在维护窗口核实容器名");
   const decision = decidePortRange({ platform, env, readRanges, dockerRun: input.dockerRun });
@@ -152,13 +98,12 @@ export function preparePortRange(input) {
 }
 
 
-/** 部署后核对：容器挂载的是新文件，容器里读到的就是期望配置（端口范围或 IPv4-only disable_ipv6）。 */
+/** 部署后核对：容器挂载的是新文件，容器里读到的就是新范围。 */
 export function verifyAppliedPortRange(input) {
   const {
     expectedPath,
     min,
     max,
-    disableIpv6,
     container = OPEN_SANDBOX_CONTAINER,
     platform = process.platform,
     run = defaultRun,
@@ -168,34 +113,19 @@ export function verifyAppliedPortRange(input) {
   if (mount.state !== "mounted" || pathApi.relative(clientPath(mount.source, platform), expectedPath) !== "") {
     return { ok: false, reason: `${container} 的配置挂载与部署选定的文件不符` };
   }
-  if (min === undefined && max === undefined && disableIpv6 === undefined) return { ok: true };
+  if (min === undefined && max === undefined) return { ok: true };
   let inside;
   try {
     inside = run(["exec", container, "cat", "/etc/opensandbox/config.toml"]);
   } catch (error) {
     return { ok: false, reason: `无法读取容器内配置：${error instanceof Error ? error.message : String(error)}` };
   }
-  if (min !== undefined || max !== undefined) {
-    const minMatch = /^port_range_min\s*=\s*(\d+)\s*(?:#.*)?$/mu.exec(String(inside ?? ""));
-    const maxMatch = /^port_range_max\s*=\s*(\d+)\s*(?:#.*)?$/mu.exec(String(inside ?? ""));
-    if (!minMatch || !maxMatch || Number(minMatch[1]) !== min || Number(maxMatch[1]) !== max) {
-      return { ok: false, reason: `容器内范围是 ${minMatch?.[1] ?? "?"}-${maxMatch?.[1] ?? "?"}，期望 ${min}-${max}` };
-    }
+  const minMatch = /^port_range_min\s*=\s*(\d+)\s*(?:#.*)?$/mu.exec(String(inside ?? ""));
+  const maxMatch = /^port_range_max\s*=\s*(\d+)\s*(?:#.*)?$/mu.exec(String(inside ?? ""));
+  if (!minMatch || !maxMatch || Number(minMatch[1]) !== min || Number(maxMatch[1]) !== max) {
+    return { ok: false, reason: `容器内范围是 ${minMatch?.[1] ?? "?"}-${maxMatch?.[1] ?? "?"}，期望 ${min}-${max}` };
   }
-  if (disableIpv6 !== undefined) {
-    const actualDisableIpv6 = parseEgressDisableIpv6(inside);
-    if (actualDisableIpv6 !== disableIpv6) {
-      return {
-        ok: false,
-        reason: `容器内 [egress].disable_ipv6 是 ${actualDisableIpv6 ?? "?"}，期望 ${disableIpv6}`,
-      };
-    }
-  }
-  return {
-    ok: true,
-    ...(min !== undefined && max !== undefined ? { min, max } : {}),
-    ...(disableIpv6 !== undefined ? { disableIpv6 } : {}),
-  };
+  return { ok: true, min, max };
 }
 
 function parseArgs(argv) {
@@ -213,56 +143,42 @@ function main(argv) {
   const [command, ...rest] = argv;
   const args = parseArgs(rest);
   const container = args.get("container") || OPEN_SANDBOX_CONTAINER;
-  const composeProject = args.get("compose-project") || OPEN_SANDBOX_COMPOSE_PROJECT;
   if (command === "prepare") {
     const result = preparePortRange({
       configPath: args.get("config"),
       outputDir: args.get("output-dir"),
       container,
-      composeProject,
     });
     if (result.status === "written") {
       // 最后一行是路径，部署脚本据此导出 OPENSANDBOX_CONFIG_FILE。
       process.stdout.write(`${result.path}\n`);
       return 0;
     }
-    process.stderr.write(`[opensandbox-config] ${result.reason}\n`);
+    process.stderr.write(`[port-range] ${result.reason}\n`);
     // 忙时跳过要沿用容器实际挂着的那一份，挂载源不变，Compose 才不会重建。
     if (result.retained) process.stdout.write(`${result.retained}\n`);
     return 0;
   }
   if (command === "verify") {
     const expectedPath = args.get("path");
-    const baseName = path.basename(expectedPath);
-    const range = /^config\.runtime-(\d+)-(\d+)\.toml$/u.exec(baseName);
+    const range = /^config\.runtime-(\d+)-(\d+)\.toml$/u.exec(path.basename(expectedPath));
     const min = args.get("min") ?? range?.[1];
     const max = args.get("max") ?? range?.[2];
-    const disableIpv6Arg = args.get("disable-ipv6");
-    const disableIpv6 = disableIpv6Arg !== undefined
-      ? disableIpv6Arg === "true"
-      : baseName === IPV4_CONFIG_FILENAME
-        ? false
-        : undefined;
     const result = verifyAppliedPortRange({
       expectedPath,
       min: min === undefined ? undefined : Number(min),
       max: max === undefined ? undefined : Number(max),
-      disableIpv6,
       container,
     });
     if (result.ok) {
-      const detail = result.min !== undefined
-        ? `${result.min}-${result.max}`
-        : result.disableIpv6 !== undefined
-          ? `disable_ipv6=${result.disableIpv6} (IPv4-only host)`
-          : "retained bind source";
-      process.stdout.write(`[opensandbox-config] running container uses ${detail}\n`);
+      const detail = result.min === undefined ? "retained bind source" : `${result.min}-${result.max}`;
+      process.stdout.write(`[port-range] running container uses ${detail}\n`);
       return 0;
     }
-    process.stderr.write(`[opensandbox-config] NOT APPLIED: ${result.reason}\n`);
+    process.stderr.write(`[port-range] NOT APPLIED: ${result.reason}\n`);
     return 1;
   }
-  throw new Error("usage: apply-port-range.mjs prepare|verify --config … --output-dir … [--container …] [--compose-project …]");
+  throw new Error("usage: apply-port-range.mjs prepare|verify --config … --output-dir … [--container …]");
 }
 
 const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;

@@ -53,10 +53,6 @@ test("only `up` rewrites the OpenSandbox runtime config (#1474 review)", () => {
   assert.match(sh, /apply-port-range\.mjs" prepare/);
   assert.match(sh, /apply-port-range\.mjs" verify/);
   assert.match(sh, /OPENSANDBOX_CONFIG_FILE="\$_os_path"/);
-  assert.match(sh, /--compose-project "\$OS_RANGE_PROJECT"/);
-  assert.match(text, /--compose-project \$composeProject/);
-  const workerCompose = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "docker-compose.worker.yml"), "utf8");
-  assert.match(workerCompose, /source: \$\{OPENSANDBOX_CONFIG_FILE:-\.\/opensandbox\/config\.toml\}/);
 });
 
 test("deploy.ps1 pins platform images by digest and never derives a platform tag (#740)", () => {

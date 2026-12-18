@@ -4,8 +4,8 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { currentConfigMountSource, ipv4ConfigPath, preparePortRange, rangeConfigPath, verifyAppliedPortRange } from "./apply-port-range.mjs";
-import { CANDIDATE_MAX, LINUX_PROC_IPV4_DIR, parseEgressDisableIpv6, parseExclusionTable } from "./resolve-port-range.mjs";
+import { currentConfigMountSource, preparePortRange, rangeConfigPath, verifyAppliedPortRange } from "./apply-port-range.mjs";
+import { CANDIDATE_MAX, parseExclusionTable } from "./resolve-port-range.mjs";
 
 const OBSERVED = parseExclusionTable([
   "Protocol tcp Port Exclusion Ranges",
@@ -17,11 +17,6 @@ const CONFIG = [
   "# keep me",
   "port_range_min = 40000",
   "port_range_max = 49000",
-  "",
-  "[egress]",
-  'image = "ghcr.io/summersec/deepsonar-egress@sha256:abc"',
-  'mode = "dns"',
-  "disable_ipv6 = true",
 ].join("\n");
 
 function withDir(body) {
@@ -288,104 +283,4 @@ test("已有容器跳过改范围时保留实际挂载，挂载源不能回落�
     assert.equal(result.retained, previous, "保留容器实际挂着的那份");
     assert.equal(existsSync(rangeConfigPath(dir, 43493, CANDIDATE_MAX)), false, "本轮不生成新范围文件");
   });
-});
-
-test("#1691 纯 IPv4 Linux 首次安装写入 config.runtime-ipv4.toml 且不改已提交 config.toml", () => {
-  withDir(({ dir, configPath }) => {
-    const calls = [];
-    const run = (args) => {
-      if (isContainerInspect(args)) throw new Error("Error: No such object: deepsonar-worker-opensandbox");
-      calls.push(args);
-      return "";
-    };
-    const result = preparePortRange({
-      platform: "linux",
-      env: {},
-      configPath,
-      outputDir: dir,
-      container: "deepsonar-worker-opensandbox",
-      composeProject: "deepsonar-worker",
-      dockerRun: (args) => (args[1] === "show" ? "default\n" : ""),
-      probePath: (p) => (p === LINUX_PROC_IPV4_DIR ? "present" : "missing"),
-      run,
-    });
-    assert.deepEqual(calls, [[
-      "ps", "--all",
-      "--filter", "label=com.docker.compose.project=deepsonar-worker",
-      "--filter", "label=com.docker.compose.service=opensandbox",
-      "--format", "{{.ID}}",
-    ]]);
-    assert.equal(result.status, "written");
-    assert.equal(result.disableIpv6, false);
-    assert.equal(result.path, ipv4ConfigPath(dir));
-    assert.equal(parseEgressDisableIpv6(readFileSync(result.path, "utf8")), false);
-    assert.equal(parseEgressDisableIpv6(readFileSync(configPath, "utf8")), true, "已提交 config.toml 不得被修改");
-    assert.deepEqual(readdirSync(dir).filter((name) => name.endsWith(".tmp")), []);
-  });
-});
-
-test("#1691 纯 IPv4 Linux 已有容器保留挂载、挂载不明或双栈宿主分别按契约处理", () => {
-  withDir(({ dir, configPath }) => {
-    const live = join(dir, "config.toml");
-    const retained = preparePortRange({
-      platform: "linux",
-      env: {},
-      configPath,
-      outputDir: dir,
-      dockerRun: (args) => (args[1] === "show" ? "default\n" : ""),
-      probePath: (p) => (p === LINUX_PROC_IPV4_DIR ? "present" : "missing"),
-      run: (args) => (isContainerInspect(args) ? mountedAt(live) : ""),
-    });
-    assert.equal(retained.status, "skipped");
-    assert.equal(retained.retained, live);
-    assert.equal(existsSync(ipv4ConfigPath(dir)), false);
-
-    assert.throws(() => preparePortRange({
-      platform: "linux",
-      env: {},
-      configPath,
-      outputDir: dir,
-      dockerRun: (args) => (args[1] === "show" ? "default\n" : ""),
-      probePath: (p) => (p === LINUX_PROC_IPV4_DIR ? "present" : "missing"),
-      run: () => { throw new Error("Cannot connect to the Docker daemon"); },
-    }), /已停止本轮部署/u);
-
-    let dockerCalled = false;
-    const dualStack = preparePortRange({
-      platform: "linux",
-      env: {},
-      configPath,
-      outputDir: dir,
-      dockerRun: (args) => (args[1] === "show" ? "default\n" : ""),
-      probePath: () => "present",
-      run: () => { dockerCalled = true; return ""; },
-    });
-    assert.equal(dualStack.status, "skipped");
-    assert.equal(dockerCalled, false, "双栈 Linux 不触发容器巡检或改写");
-  });
-});
-
-test("#1691 verifyAppliedPortRange 核验纯 IPv4 容器挂载与 [egress].disable_ipv6 = false", () => {
-  const expectedPath = "/srv/deploy/opensandbox/config.runtime-ipv4.toml";
-  const ok = verifyAppliedPortRange({
-    platform: "linux",
-    expectedPath,
-    disableIpv6: false,
-    run: (args) => (isContainerInspect(args)
-      ? mountedAt(expectedPath)
-      : "[egress]\r\ndisable_ipv6 = false  # ipv4-only\r\n"),
-  });
-  assert.equal(ok.ok, true);
-  assert.equal(ok.disableIpv6, false);
-
-  const stale = verifyAppliedPortRange({
-    platform: "linux",
-    expectedPath,
-    disableIpv6: false,
-    run: (args) => (isContainerInspect(args)
-      ? mountedAt(expectedPath)
-      : "[egress]\ndisable_ipv6 = true\n"),
-  });
-  assert.equal(stale.ok, false);
-  assert.match(stale.reason, /disable_ipv6/u);
 });

@@ -388,7 +388,6 @@ CONTROL_PLANE=http://127.0.0.1:3100
 ds_run_bounded() { return ${code}; }
 ds_dump_deploy_diagnostics() { :; }
 attach_opensandbox_default_bridge() { :; }
-verify_opensandbox_port_range() { :; }
 ${branch}
 `);
       assert.equal(result.status, code, result.stderr);

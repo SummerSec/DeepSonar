@@ -576,32 +576,21 @@ function Pull-OfficialSilo {
   if ($LASTEXITCODE -ne 0) { throw "Failed to pull SILO_IMAGE: $fallback" }
 }
 
-# #349 / #1691: only `up` rewrites the OpenSandbox runtime config. status/logs/check/down are
+# #349: only `up` rewrites the OpenSandbox runtime config. status/logs/check/down are
 # read-only or stop commands and must never touch config.runtime.toml on disk.
 function Initialize-OpenSandboxRuntimeConfig {
-  if ($Mode -eq "worker-join") {
-    $composeProject = "deepsonar-worker"
-    $defaultContainer = "deepsonar-worker-opensandbox"
-  } elseif ($Mode -eq "real" -and $openSandboxOverlay) {
-    $composeProject = "deepsonar"
-    $defaultContainer = "deepsonar-opensandbox"
-  } else {
-    return
-  }
-  $explicitConfig = Get-EffectiveEnvValue "OPENSANDBOX_CONFIG_FILE"
-  if (-not [string]::IsNullOrWhiteSpace($explicitConfig)) { return }
+  if (-not $openSandboxOverlay) { return }
+  if ($Mode -ne "real") { return }
   $node = Get-Command node -ErrorAction SilentlyContinue
   if (-not $node) {
     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { throw "OpenSandbox config check requires Node.js" }
     return
   }
   $script:OpenSandboxContainer = Get-EffectiveEnvValue "OPEN_SANDBOX_CONTAINER_NAME"
-  if (-not $script:OpenSandboxContainer) { $script:OpenSandboxContainer = $defaultContainer }
+  if (-not $script:OpenSandboxContainer) { $script:OpenSandboxContainer = "deepsonar-opensandbox" }
   $out = & $node.Source (Join-Path $DeployDir "opensandbox/apply-port-range.mjs") prepare `
     --config (Join-Path $DeployDir "opensandbox/config.toml") `
-    --output-dir (Join-Path $DeployDir "opensandbox") `
-    --container $script:OpenSandboxContainer `
-    --compose-project $composeProject
+    --output-dir (Join-Path $DeployDir "opensandbox") --container $script:OpenSandboxContainer
   if ($LASTEXITCODE -ne 0) { throw "OpenSandbox config mount check failed" }
   if ($out) {
     $script:OpenSandboxRangeConfig = ([string]$out).Trim()
@@ -710,7 +699,6 @@ try {
           Write-DeployDiagnostics -ComposeArgs $ComposeArgs
           throw "Failed to start worker-join services (exit=$upRc; 124=timeout)"
         }
-        Test-OpenSandboxPortRange
         Write-Host "[deploy] worker-join started (compose project=deepsonar-worker)"
         Write-Host "[deploy] control-plane=$ControlPlane"
         break

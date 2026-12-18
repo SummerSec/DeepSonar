@@ -26,6 +26,7 @@ services:
     depends_on:
       opensandbox-resource-preflight:
         condition: service_completed_successfully
+    entrypoint: ["/app/.venv/bin/python3", "-I", "/etc/opensandbox/ipv6_support.py"]
     image: ${OPENSANDBOX_SERVER_IMAGE:-docker.io/opensandbox/server@sha256:2e529fbadc4ac4758303a08020bb4661b98f2d594b758fa895d30d7b2aaa2985}  # yamllint disable-line rule:line-length
     container_name: ${OPEN_SANDBOX_CONTAINER_NAME:-deepsonar-worker-opensandbox}
     restart: unless-stopped
@@ -37,14 +38,10 @@ services:
       OPENSANDBOX_PROBE_PORT: "8080"
     volumes:
       - ${DEEPSONAR_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
-      # Long syntax keeps variable default out of short-entry mount lists while
-      # honoring OPENSANDBOX_CONFIG_FILE on IPv4-only Linux / Windows hosts (#1474, #1691).
-      - type: bind
-        source: ${OPENSANDBOX_CONFIG_FILE:-./opensandbox/config.toml}
-        target: /etc/opensandbox/config.toml
-        read_only: true
+      - ./opensandbox/config.toml:/etc/opensandbox/config.toml:ro
       - ./opensandbox/management-health.py:/etc/opensandbox/management-health.py:ro
       # Official server only checks /.dockerenv; Podman needs this marker (#422).
+      - ./opensandbox/ipv6_support.py:/etc/opensandbox/ipv6_support.py:ro
       - ./opensandbox/dockerenv:/.dockerenv:ro
       - opensandbox-data:/var/lib/opensandbox
     ports:

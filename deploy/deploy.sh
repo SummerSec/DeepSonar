@@ -396,206 +396,21 @@ pull_official_silo() {
   docker pull "$SILO_IMAGE"
 }
 
-# #349 / #1474 / #1691：只有 up 会重写 OpenSandbox 的运行配置。status/logs/check/down 是查询或
+# #349 / #1474：只有 up 会重写 OpenSandbox 的运行配置。status/logs/check/down 是查询或
 # 停机命令，它们读的是运行中的 compose 项目，绝不改动磁盘上的运行配置。
-# 已有服务始终沿用实际挂载的配置文件，首次创建时才按宿主环境生成运行配置
-# （Windows 选择可用端口范围；纯 IPv4 Linux 宿主机关闭冗余的 [egress].disable_ipv6 sysctl）。
+# 已有服务始终沿用实际挂载的配置文件，首次创建时才选择端口范围。
 OS_RANGE_PATH=""
-OS_RANGE_CONTAINER=""
-OS_RANGE_PROJECT=""
-
-ds_docker_endpoint_is_local() {
-  _ep=${DOCKER_HOST:-}
-  if [ -z "$_ep" ]; then
-    _ctx=${DOCKER_CONTEXT:-}
-    if [ -z "$_ctx" ]; then
-      _ctx=$(docker context show 2>/dev/null || true)
-      [ -n "$_ctx" ] || return 1
-    fi
-    if [ "$_ctx" = "default" ]; then
-      return 0
-    fi
-    _ep=$(docker context inspect "$_ctx" --format '{{json .Endpoints.docker.Host}}' 2>/dev/null | tr -d '"' || true)
-    [ -n "$_ep" ] || return 1
-  fi
-  case "$_ep" in
-    unix://*|npipe://*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
-ds_host_lacks_ipv6_sysctls() {
-  _proc_net=${DEEPSONAR_PROC_NET_ROOT:-/proc/sys/net}
-  [ -d "$_proc_net/ipv4" ] && [ -r "$_proc_net" ] || return 1
-  if [ ! -e "$_proc_net/ipv6" ]; then
-    return 0
-  fi
-  [ -r "$_proc_net/ipv6/conf" ] || return 1
-  for _k in all default lo; do
-    [ -e "$_proc_net/ipv6/conf/$_k/disable_ipv6" ] || return 0
-  done
-  return 1
-}
-
-ds_opensandbox_mount_source_shell() {
-  _container=$1
-  _err_file=$(mktemp)
-  if _out=$(docker container inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Destination}}={{.Source}}
-{{end}}{{end}}' "$_container" 2>"$_err_file"); then
-    rm -f "$_err_file"
-    _src=$(printf '%s\n' "$_out" | awk -F= '$1=="/etc/opensandbox/config.toml" {sub(/^[^=]*=/,""); print; exit}')
-    if [ -n "$_src" ]; then
-      printf 'mounted:%s\n' "$_src"
-      return 0
-    fi
-    printf 'unknown:%s 没有挂载 /etc/opensandbox/config.toml\n' "$_container"
-    return 0
-  fi
-  _diag=$(tr -d '\r' < "$_err_file" | tr '[:upper:]' '[:lower:]' | awk 'NF && $0 !~ /^warning:/ { print }')
-  rm -f "$_err_file"
-  _lc_name=$(printf '%s' "$_container" | tr '[:upper:]' '[:lower:]')
-  _line_count=$(printf '%s\n' "$_diag" | awk 'NF { c++ } END { print c+0 }')
-  if [ "$_line_count" = "1" ]; then
-    case "$_diag" in
-      "error: no such object: $_lc_name"|"error: no such container: $_lc_name"|"error response from daemon: no such container: $_lc_name"|"error response from daemon: no such object: $_lc_name")
-        printf 'absent:\n'
-        return 0
-        ;;
-    esac
-  fi
-  printf 'unknown:%s\n' "$_diag"
-}
-
-prepare_opensandbox_ipv4_config_shell() {
-  ds_host_lacks_ipv6_sysctls || return 0
-  ds_docker_endpoint_is_local || return 0
-  _mount_res=$(ds_opensandbox_mount_source_shell "$OS_RANGE_CONTAINER")
-  case "$_mount_res" in
-    unknown:*)
-      echo "无法确认 OpenSandbox 配置挂载，已停止本轮部署：${_mount_res#unknown:}" >&2
-      return 1
-      ;;
-    mounted:*)
-      _retained=${_mount_res#mounted:}
-      [ -f "$_retained" ] || { echo "Cannot reuse OpenSandbox bind source: $_retained" >&2; return 1; }
-      echo "[opensandbox-config] 保留现有容器的配置挂载；纯 IPv4 宿主机配置变更须在排空并移除旧服务的维护窗口生效" >&2
-      OS_RANGE_PATH="$_retained"
-      OPENSANDBOX_CONFIG_FILE="$_retained"
-      export OPENSANDBOX_CONFIG_FILE
-      return 0
-      ;;
-    absent:) ;;
-  esac
-  _existing=$(docker ps --all \
-    --filter "label=com.docker.compose.project=$OS_RANGE_PROJECT" \
-    --filter "label=com.docker.compose.service=opensandbox" \
-    --format '{{.ID}}') || return 1
-  if [ -n "$_existing" ]; then
-    echo "Compose 项目仍有旧 OpenSandbox 服务，请在维护窗口核实容器名" >&2
-    return 1
-  fi
-  _target="$SCRIPT_DIR/opensandbox/config.runtime-ipv4.toml"
-  _tmp="$SCRIPT_DIR/opensandbox/.config.runtime-ipv4.toml.$$.tmp"
-  if ! awk '
-    BEGIN { sec = ""; replaced = 0 }
-    {
-      cr = (substr($0, length($0), 1) == "\r") ? "\r" : ""
-      line = cr ? substr($0, 1, length($0) - 1) : $0
-      if (line ~ /^[[:space:]]*\[[^]]+\][[:space:]]*(#.*)?$/) {
-        s = line
-        sub(/^[[:space:]]*\[/, "", s)
-        sub(/\][[:space:]]*(#.*)?$/, "", s)
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
-        sec = s
-        print line cr
-        next
-      }
-      if (sec == "egress" && line ~ /^[[:space:]]*disable_ipv6[[:space:]]*=[[:space:]]*(true|false)([[:space:]]*(#.*)?)?$/) {
-        sub(/=[[:space:]]*(true|false)/, "= false", line)
-        replaced++
-      }
-      print line cr
-    }
-    END { if (replaced != 1) exit 2 }
-  ' "$SCRIPT_DIR/opensandbox/config.toml" > "$_tmp"; then
-    rm -f "$_tmp"
-    echo "无法改写 config.toml 的 [egress].disable_ipv6（缺少或重复）" >&2
-    return 1
-  fi
-  mv "$_tmp" "$_target" || { rm -f "$_tmp"; return 1; }
-  OS_RANGE_PATH="$_target"
-  OPENSANDBOX_CONFIG_FILE="$_target"
-  export OPENSANDBOX_CONFIG_FILE
-}
-
-verify_opensandbox_ipv4_config_shell() {
-  _mount_res=$(ds_opensandbox_mount_source_shell "$OS_RANGE_CONTAINER")
-  case "$_mount_res" in
-    mounted:*)
-      _actual_src=${_mount_res#mounted:}
-      if [ "$_actual_src" != "$OS_RANGE_PATH" ]; then
-        echo "[opensandbox-config] NOT APPLIED: $OS_RANGE_CONTAINER 的配置挂载与部署选定的文件不符" >&2
-        return 1
-      fi
-      ;;
-    *)
-      echo "[opensandbox-config] NOT APPLIED: $OS_RANGE_CONTAINER 的配置挂载与部署选定的文件不符" >&2
-      return 1
-      ;;
-  esac
-  if [ "$(basename "$OS_RANGE_PATH")" = "config.runtime-ipv4.toml" ]; then
-    _inside=$(docker exec "$OS_RANGE_CONTAINER" cat /etc/opensandbox/config.toml) || {
-      echo "[opensandbox-config] NOT APPLIED: 无法读取容器内配置" >&2
-      return 1
-    }
-    if ! printf '%s\n' "$_inside" | tr -d '\r' | awk '
-      BEGIN { sec = ""; ok = 0 }
-      /^[[:space:]]*\[[^]]+\][[:space:]]*(#.*)?$/ {
-        s = $0
-        sub(/^[[:space:]]*\[/, "", s)
-        sub(/\][[:space:]]*(#.*)?$/, "", s)
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
-        sec = s
-        next
-      }
-      sec == "egress" && /^[[:space:]]*disable_ipv6[[:space:]]*=[[:space:]]*false([[:space:]]*(#.*)?)?$/ { ok = 1 }
-      END { exit ok ? 0 : 1 }
-    '; then
-      echo "[opensandbox-config] NOT APPLIED: 容器内 [egress].disable_ipv6 不是 false" >&2
-      return 1
-    fi
-    echo "[opensandbox-config] running container uses disable_ipv6=false (IPv4-only host)"
-  else
-    echo "[opensandbox-config] running container uses retained bind source"
-  fi
-}
-
 prepare_opensandbox_runtime_config() {
-  if [ "$MODE" = "worker-join" ]; then
-    OS_RANGE_PROJECT="deepsonar-worker"
-    _default_os_container="deepsonar-worker-opensandbox"
-  elif [ "$MODE" = "real" ] && [ "$opensandbox_overlay" = "1" ]; then
-    OS_RANGE_PROJECT="deepsonar"
-    _default_os_container="deepsonar-opensandbox"
-  else
-    return 0
-  fi
-  _explicit_os_cfg=$(ds_effective_env_value "$ENV_FILE" OPENSANDBOX_CONFIG_FILE)
-  if [ -n "$_explicit_os_cfg" ]; then
+  [ "$opensandbox_overlay" = "1" ] || return 0
+  [ "$MODE" = "real" ] || return 0
+  if ! command -v node >/dev/null 2>&1; then
+    case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) echo "Windows OpenSandbox config check requires Node.js" >&2; return 1 ;; esac
     return 0
   fi
   OS_RANGE_CONTAINER=$(ds_effective_env_value "$ENV_FILE" OPEN_SANDBOX_CONTAINER_NAME)
-  OS_RANGE_CONTAINER=${OS_RANGE_CONTAINER:-$_default_os_container}
-  if ! command -v node >/dev/null 2>&1; then
-    case "$(uname -s)" in
-      MINGW*|MSYS*|CYGWIN*) echo "Windows OpenSandbox config check requires Node.js" >&2; return 1 ;;
-      Linux) prepare_opensandbox_ipv4_config_shell; return $? ;;
-    esac
-    return 0
-  fi
+  OS_RANGE_CONTAINER=${OS_RANGE_CONTAINER:-deepsonar-opensandbox}
   _os_out=$(node "$SCRIPT_DIR/opensandbox/apply-port-range.mjs" prepare \
-    --config "$SCRIPT_DIR/opensandbox/config.toml" --output-dir "$SCRIPT_DIR/opensandbox" \
-    --container "$OS_RANGE_CONTAINER" --compose-project "$OS_RANGE_PROJECT") || return 1
+    --config "$SCRIPT_DIR/opensandbox/config.toml" --output-dir "$SCRIPT_DIR/opensandbox" --container "$OS_RANGE_CONTAINER") || return 1
   _os_path=$(printf '%s\n' "$_os_out" | tail -n 1)
   if [ -n "$_os_path" ]; then
     [ -f "$_os_path" ] || { echo "Cannot reuse OpenSandbox bind source: $_os_path" >&2; return 1; }
@@ -605,15 +420,9 @@ prepare_opensandbox_runtime_config() {
   fi
 }
 
-# 部署后核对运行中的容器确实挂了新文件、容器里读到的就是期望配置。
+# 部署后核对运行中的容器确实挂了新文件、容器里读到的就是新范围。
 verify_opensandbox_port_range() {
   [ -n "$OS_RANGE_PATH" ] || return 0
-  if ! command -v node >/dev/null 2>&1; then
-    case "$(uname -s)" in
-      Linux) verify_opensandbox_ipv4_config_shell; return $? ;;
-    esac
-    return 0
-  fi
   node "$SCRIPT_DIR/opensandbox/apply-port-range.mjs" verify \
     --path "$OS_RANGE_PATH" --container "$OS_RANGE_CONTAINER"
 }
@@ -670,7 +479,6 @@ case "$ACTION" in
         fi
       fi
       attach_opensandbox_default_bridge
-      verify_opensandbox_port_range
       echo "[deploy] worker-join 已启动（compose project=deepsonar-worker）"
       echo "[deploy] control-plane=$CONTROL_PLANE endpoint=${DEEPSONAR_WORKER_ENDPOINT:-unset}"
       echo "[deploy] 单机控制面仍用 ./deploy/deploy.sh up real；同宿主即一个 local worker"

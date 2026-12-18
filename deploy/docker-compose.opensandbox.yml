@@ -18,6 +18,7 @@ services:
     depends_on:
       opensandbox-resource-preflight:
         condition: service_completed_successfully
+    entrypoint: ["/app/.venv/bin/python3", "-I", "/etc/opensandbox/ipv6_support.py"]
     image: ${OPENSANDBOX_SERVER_IMAGE:-docker.io/opensandbox/server@sha256:2e529fbadc4ac4758303a08020bb4661b98f2d594b758fa895d30d7b2aaa2985}  # yamllint disable-line rule:line-length
     container_name: deepsonar-opensandbox
     restart: unless-stopped
@@ -30,6 +31,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./opensandbox/config.toml:/etc/opensandbox/config.toml:ro
       # Official server only checks /.dockerenv; Podman needs this marker (#422).
+      - ./opensandbox/ipv6_support.py:/etc/opensandbox/ipv6_support.py:ro
       - ./opensandbox/dockerenv:/.dockerenv:ro
       # Pinned OpenSandbox server does not bind extra paths into the egress sidecar.
       # A mount here is not a sidecar mount. Do not treat it as capture attached.

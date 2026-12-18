@@ -20,6 +20,7 @@ services:
     depends_on:
       opensandbox-resource-preflight:
         condition: service_completed_successfully
+    entrypoint: ["/app/.venv/bin/python3", "-I", "/etc/opensandbox/ipv6_support.py"]
     image: ${OPENSANDBOX_SERVER_IMAGE:-docker.io/opensandbox/server@sha256:2e529fbadc4ac4758303a08020bb4661b98f2d594b758fa895d30d7b2aaa2985}  # yamllint disable-line rule:line-length
     container_name: ${OPEN_SANDBOX_CONTAINER_NAME:-deepsonar-opensandbox}
     restart: unless-stopped
@@ -40,6 +41,7 @@ services:
         read_only: true
       - ./opensandbox/management-health.py:/etc/opensandbox/management-health.py:ro
       # Official server only checks /.dockerenv; Podman needs this marker (#422).
+      - ./opensandbox/ipv6_support.py:/etc/opensandbox/ipv6_support.py:ro
       - ./opensandbox/dockerenv:/.dockerenv:ro
       - opensandbox-data:/var/lib/opensandbox
     ports:

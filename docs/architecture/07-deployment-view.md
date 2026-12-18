@@ -98,7 +98,7 @@ OpenHarmony Fuzz 的工具链与发布检查（核对 2026-11-01）见[发布契
 
   所有 Docker、Kubernetes 及外部集群 TOML 均保持直连，版本锁定升级不会自动开启 gateway；未来切换 gateway 须先做嵌套 `ingress.gateway`/`route` 预检与目标后端独立验证。
 
-  既有 capabilities、`no-new-privileges`、资源限制、create TTL null、`renew=false`、DNS/IPv6 与 Kata/PVC 策略保持不变；其中仅支持 IPv4 且内核缺失 `/proc/sys/net/ipv6/conf/{all,default,lo}/disable_ipv6` 的本机 Linux 宿主机（#1691）在 `deploy.sh` / `deploy.ps1` 首次启动本地或 `worker-join` OpenSandbox 时自动生成只读挂载的 `config.runtime-ipv4.toml`（`[egress].disable_ipv6 = false`，不改仓库默认模板且保留双栈宿主 `disable_ipv6 = true`），定制 `deepsonar-egress` 镜像仅在 `/proc/sys/net/ipv4` 存在且 `/proc/sys/net/ipv6` 不存在时跳过 `ip6tables` 与 `ip6 opensandbox_{dns,mitm}_redirect` nft 规则行（双栈内核全部原样透传）。制品 descriptor 检查与本地单测不代表固定 server 解析、原生/实机 PTY 或精确 SHA CI，详见 [OpenSandbox 升级记录](../OPENSANDBOX_1_2_UPGRADE.md)。
+  既有 capabilities、`no-new-privileges`、资源限制、create TTL null、`renew=false`、DNS/IPv6 与 Kata/PVC 策略保持不变；#1691 在 Docker Server 与 Egress 内共用[内核探测](../../deploy/opensandbox/ipv6_support.py)，只在 IPv6 目录整体缺失且内核明确不支持 IPv6 时按纯 IPv4 运行。Server 先向本机 Engine 核对自身身份，再使用容器内私有副本省略 IPv6 sysctl。挂载的配置与升级回滚契约保持不变。Egress 只跳过特定 IPv6 重定向，保留 IPv4 与 inet 策略。未知态拒绝，参见[部署说明](../ONE_CLICK_DEPLOYMENT.md)。制品 descriptor 检查与本地单测不代表固定 server 解析、原生/实机 PTY 或精确 SHA CI，详见 [OpenSandbox 升级记录](../OPENSANDBOX_1_2_UPGRADE.md)。
 
 ## 受管 Docker 资源声明预检（#1002 P2-11）
 

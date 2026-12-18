@@ -87,9 +87,11 @@ pwsh -NoProfile -File .\deploy\deploy.ps1                  # 等价于 up real p
 
 ### 纯 IPv4 Linux 宿主机的 OpenSandbox 配置与 Egress 兼容（#1691）
 
-- **自动检测与配置生成**：在仅启用 IPv4、内核缺失 `/proc/sys/net/ipv6/conf/{all,default,lo}/disable_ipv6`（例如内核参数 `ipv6.disable=1`）的本机 Linux Docker 宿主机上，`deploy.sh up real`、`deploy.sh up worker-join` 与 `deploy.ps1` 首次创建 OpenSandbox 服务时，会自动生成 `deploy/opensandbox/config.runtime-ipv4.toml`（仅将 `[egress].disable_ipv6` 设为 `false`，不修改仓库内的 `config.toml`）并通过 `OPENSANDBOX_CONFIG_FILE` 挂载，随后核验容器内实际生效值；无 Node.js 的最小 Linux 宿主机由 `deploy.sh` 内置 POSIX shell 路径完成同等检测、生成与核验。
-- **双栈宿主与失败关闭**：宿主机内核存在完整 IPv6 sysctl 路径、`/proc/sys/net/ipv4` 不可读、遇到权限错误或目标为远程 Docker 守护进程时，均保持已提交的 `disable_ipv6 = true` 不变；已有运行中 OpenSandbox 容器沿用原挂载，不在忙时重建。显式设置 `OPENSANDBOX_CONFIG_FILE` 时优先生效。
-- **定制 `deepsonar-egress` 镜像兼容**：[`Dockerfile.opensandbox-egress`](../deploy/Dockerfile.opensandbox-egress) 包装 `ip6tables` 与 `nft`，仅在内核存在 `/proc/sys/net/ipv4` 且不存在 `/proc/sys/net/ipv6` 时跳过 `ip6tables` 及 `nft -f -` 中的 `ip6 opensandbox_{dns,mitm}_redirect` 规则行，避免纯 IPv4 内核启动 egress sidecar 时因 `ip6tables` / `ip6` nat 链失败；双栈内核下全部原样透传真程序。
+Docker 默认、本地 real 和 Worker 的 [Server 启动入口](../deploy/opensandbox/ipv6_support.py)与 [Egress 入口](../deploy/opensandbox/egress/redirect.py)共用容器内核探测。仅当整个 IPv6 sysctl 目录缺失、IPv4 sysctl 可读、IPv4 数据报套接字可创建、IPv6 套接字明确返回地址族不支持时判为纯 IPv4。探测不向外发包。双栈、仅无 IPv6 公网路由或接口禁用仍保留 IPv6 防护。目录残缺、权限受限或证据冲突均报错停止。
+
+纯 IPv4 时，Server 还要求挂载的 Docker Socket 能核对自身容器身份，随后仅在容器内存目录生成私有配置副本，解析验证只改动 `[egress].disable_ipv6`。原始只读挂载、受控升级的镜像摘要校验和备份回滚路径不变。每次启动重新检测，无部署机探测或持久化开关。外部管理的 Server 与 Kubernetes 不使用该 Docker 启动入口。
+
+定制 Egress 仅在上述纯 IPv4 条件下略过上游 DNS 的 IPv6 NAT 操作以及两张指定的 IPv6 重定向表。IPv4、inet 网络策略及其他调用仍交给原程序，失败继续上报。发现 `SERVICE_IPV6_UNAVAILABLE` 或 `OPENSANDBOX_IPV6_PROBE_FAILED` 时，先核实目标 Engine 的容器身份、内核协议栈、sysctl 可见性及 NAT 模块。若内核支持 IPv6 但缺少 IPv6 NAT，请补齐相应内核能力，勿手动关闭隔离。仅有通用启动错误不能判断为 IPv6 问题。
 
 ### Podman 与依赖就绪（#726）
 

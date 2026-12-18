@@ -11,18 +11,13 @@ import { fileURLToPath } from "node:url";
 import {
   CANDIDATE_MAX,
   CANDIDATE_MIN,
-  LINUX_IPV6_DISABLE_SYSCTL_PATHS,
-  LINUX_PROC_IPV4_DIR,
   MIN_GAP_PORTS,
   NETSH_TIMEOUT_MS,
-  decideLinuxIpv6Config,
-  parseEgressDisableIpv6,
   parseExcludedRanges,
   parseExclusionTable,
   parseWindowsExclusionOutput,
   pickWidestGap,
   resolveRuntimeConfig,
-  rewriteEgressDisableIpv6,
   rewritePortRange,
   targetsRemoteDockerHost,
 } from "./resolve-port-range.mjs";
@@ -301,85 +296,4 @@ test("CRLF 与行尾空格/注释的 port_range 行也能匹配", () => {
   assert.doesNotThrow(() => rewritePortRange(spaces, 43493, 49000));
   assert.doesNotThrow(() => rewritePortRange(comments, 43493, 49000));
   assert.ok(rewritePortRange(crlf, 43493, 49000).includes("port_range_min = 43493"));
-});
-
-test("#1691 rewriteEgressDisableIpv6 只改写 [egress] 节并保留注释与 CRLF", () => {
-  const sample = [
-    "[docker]",
-    "disable_ipv6 = true # unrelated section",
-    "[egress]",
-    'image = "ghcr.io/summersec/deepsonar-egress@sha256:abc"',
-    "disable_ipv6 = true  # keep comment",
-    "[storage]",
-    "allowed_host_paths = []",
-  ].join("\r\n");
-  assert.equal(parseEgressDisableIpv6(sample), true);
-  const rewritten = rewriteEgressDisableIpv6(sample, false);
-  assert.equal(parseEgressDisableIpv6(rewritten), false);
-  assert.ok(rewritten.includes("[docker]\r\ndisable_ipv6 = true # unrelated section"));
-  assert.ok(rewritten.includes("disable_ipv6 = false  # keep comment"));
-  assert.throws(() => rewriteEgressDisableIpv6("[docker]\ndisable_ipv6 = true\n", false), /missing disable_ipv6 under \[egress\]/);
-  assert.throws(
-    () => rewriteEgressDisableIpv6("[egress]\ndisable_ipv6 = true\ndisable_ipv6 = false\n", false),
-    /duplicate disable_ipv6/,
-  );
-});
-
-test("#1691 decideLinuxIpv6Config 仅在本机纯 IPv4 Linux 核缺 IPv6 sysctl 时关闭 disable_ipv6，其余 fail closed", () => {
-  const ipv4Only = decideLinuxIpv6Config({
-    platform: "linux",
-    env: {},
-    dockerRun: defaultContext().run,
-    probePath: (p) => (p === LINUX_PROC_IPV4_DIR ? "present" : "missing"),
-  });
-  assert.equal(ipv4Only.status, "decided");
-  assert.equal(ipv4Only.disableIpv6, false);
-  assert.deepEqual(ipv4Only.missingPaths, [...LINUX_IPV6_DISABLE_SYSCTL_PATHS]);
-
-  // 只要三个 IPv6 sysctl 路径全部存在，双栈宿主保持 disable_ipv6 = true。
-  const dualStack = decideLinuxIpv6Config({
-    platform: "linux",
-    env: {},
-    dockerRun: defaultContext().run,
-    probePath: () => "present",
-  });
-  assert.equal(dualStack.status, "skipped");
-  assert.match(dualStack.reason, /keeping disable_ipv6 = true/u);
-
-  // /proc/sys/net/ipv4 不可用或权限错误（EACCES）必须 fail closed。
-  const noProc = decideLinuxIpv6Config({
-    platform: "linux",
-    env: {},
-    dockerRun: defaultContext().run,
-    probePath: () => "missing",
-  });
-  assert.equal(noProc.status, "skipped");
-  assert.match(noProc.reason, /ipv4 is unavailable/u);
-
-  const eacces = decideLinuxIpv6Config({
-    platform: "linux",
-    env: {},
-    dockerRun: defaultContext().run,
-    probePath: (p) => (p === LINUX_PROC_IPV4_DIR ? "present" : "error"),
-  });
-  assert.equal(eacces.status, "skipped");
-  assert.match(eacces.reason, /cannot inspect IPv6 sysctl/u);
-
-  // 远程 Docker 守护进程和非 Linux 宿主跳过。
-  const remote = decideLinuxIpv6Config({
-    platform: "linux",
-    env: { DOCKER_HOST: "tcp://10.0.0.5:2375" },
-    dockerRun: defaultContext().run,
-    probePath: (p) => (p === LINUX_PROC_IPV4_DIR ? "present" : "missing"),
-  });
-  assert.equal(remote.status, "skipped");
-  assert.match(remote.reason, /not this host/u);
-
-  const nonLinux = decideLinuxIpv6Config({
-    platform: "darwin",
-    env: {},
-    dockerRun: defaultContext().run,
-    probePath: (p) => (p === LINUX_PROC_IPV4_DIR ? "present" : "missing"),
-  });
-  assert.equal(nonLinux.status, "skipped");
 });

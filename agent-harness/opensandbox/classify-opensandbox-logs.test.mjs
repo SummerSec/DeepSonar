@@ -124,6 +124,7 @@ test("service startup failures classify distinctly from port conflict and image 
   const cases = [
     ["SANDBOX_RESOURCE_LIMITS_UNSUPPORTED: Engine reports unenforceable resource limits", LOG_ERROR_CODES.SERVICE_RESOURCE_LIMITS_UNSUPPORTED],
     ["OPENSANDBOX_MANAGEMENT_UNAVAILABLE", LOG_ERROR_CODES.SERVICE_MANAGEMENT_UNAVAILABLE],
+    ["OPENSANDBOX_IPV6_PROBE_FAILED: check kernel and redirect rules", LOG_ERROR_CODES.SERVICE_IPV6_UNAVAILABLE],
     ["Pinned OpenSandbox server did not become healthy", LOG_ERROR_CODES.SERVICE_HEALTHCHECK_TIMEOUT],
     ["ERROR: Egress sidecar did not become ready within 60s for sandbox sbx-4", LOG_ERROR_CODES.SERVICE_EGRESS_NOT_READY],
     [

@@ -5,6 +5,7 @@ on:
     paths:
       - "deploy/Dockerfile.opensandbox-egress"
       - "deploy/opensandbox/egress/**"
+      - "deploy/opensandbox/ipv6_support.py"
       - "deploy/opensandbox/mitmproxy/requirements-egress-extra.txt"
       - "deploy/opensandbox/mitmproxy/traffic_audit_addon.py"
       - "deploy/opensandbox/mitmproxy/deepsonar-egress-entrypoint.sh"
@@ -14,6 +15,7 @@ on:
     paths:
       - "deploy/Dockerfile.opensandbox-egress"
       - "deploy/opensandbox/egress/**"
+      - "deploy/opensandbox/ipv6_support.py"
       - "deploy/opensandbox/mitmproxy/requirements-egress-extra.txt"
       - "deploy/opensandbox/mitmproxy/traffic_audit_addon.py"
       - "deploy/opensandbox/mitmproxy/deepsonar-egress-entrypoint.sh"
