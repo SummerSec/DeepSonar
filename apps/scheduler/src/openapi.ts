@@ -1712,7 +1712,7 @@ const OPS: Op[] = [
         properties: {
           gateway_stream_diagnostic: {
             type: "object", nullable: true,
-            description: "同一次执行末次请求的只读观测。HTTP 为网关所见，可能已由适配器转换。排队信号不能证明请求受理、执行、计费或允许重试。",
+            description: "同一次执行末次主请求的只读观测。仅跳过已确认的观察记忆请求，身份不明或审计无法唯一匹配时返回未知。HTTP 为网关所见，可能已由适配器转换。排队信号不能证明请求受理、执行、计费或允许重试。",
             properties: {
               match_status: { type: "string", enum: ["matched", "unknown"] },
               category: { type: "string", enum: ["upstream_queue_reported", "upstream_error", "stream_truncated", "malformed_json", "other_stream_diagnostic", "unknown"] },

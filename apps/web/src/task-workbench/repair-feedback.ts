@@ -138,10 +138,10 @@ function gatewayObservation(error: string, diagnostic?: GatewayStreamFailureDiag
   }
   if (diagnostic?.client_error_category !== "malformed_sse_json" && !/malformed server-sent event JSON/iu.test(error)) return null;
   const observed = main?.category === "stream_truncated" ? "网关收到的响应提前结束。"
-    : main?.category === "upstream_error" ? "网关在末次请求中记录到上游报错。"
+    : main?.category === "upstream_error" ? "网关在末次主请求中记录到上游报错。"
     : main?.category === "malformed_json" ? "网关也检测到无效 JSON。"
     : "网关没有可确认的对应原因。";
-  return "Pi 无法解析模型返回的数据流。" + observed + "请先核对原请求的输出和用量，避免重复执行。";
+  return "客户端无法解析模型返回的数据流。" + observed + "请先核对原请求的输出和用量，避免重复执行。";
 }
 
 export function projectRepairFeedback(input: {

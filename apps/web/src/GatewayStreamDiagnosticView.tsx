@@ -37,9 +37,9 @@ const CLIENT_ERROR_LABELS: Record<GatewayStreamFailureDiagnostic["client_error_c
 };
 
 const UNMATCHED_LABELS: Record<NonNullable<GatewayStreamFailureDiagnostic["unmatched_reason"]>, string> = {
-  no_attempt_gateway_request: "当前执行未记录模型请求",
-  no_matching_gateway_diagnostic: "末次模型请求未匹配到网关流诊断",
-  ambiguous_gateway_diagnostic: "末次模型请求存在多条冲突的网关流诊断",
+  no_attempt_gateway_request: "无法确认当前执行的末次主请求",
+  no_matching_gateway_diagnostic: "末次主请求未匹配到网关流诊断",
+  ambiguous_gateway_diagnostic: "末次主请求的身份或网关诊断记录存在冲突",
 };
 
 const WORKLOAD_LABELS: Record<GatewayStreamFailureDiagnostic["workload"], string> = {
@@ -53,7 +53,7 @@ export function GatewayStreamDiagnosticView({ diagnostic }: { diagnostic?: Gatew
   const matched = diagnostic.match_status === "matched";
   const categoryLabel = matched ? CATEGORY_LABELS[diagnostic.category] : CATEGORY_LABELS.unknown;
   const clientLabel = CLIENT_ERROR_LABELS[diagnostic.client_error_category];
-  const unmatchedLabel = diagnostic.unmatched_reason ? UNMATCHED_LABELS[diagnostic.unmatched_reason] : "无法唯一匹配当前执行末次请求";
+  const unmatchedLabel = diagnostic.unmatched_reason ? UNMATCHED_LABELS[diagnostic.unmatched_reason] : "无法唯一匹配当前执行的末次主请求";
 
   return (
     <details className="theme-surface rounded-xl px-4 py-3 text-[12px] text-zinc-400 ring-1">
@@ -63,7 +63,7 @@ export function GatewayStreamDiagnosticView({ diagnostic }: { diagnostic?: Gatew
       <div className="mt-2 space-y-1.5 break-all">
         <p className="text-zinc-300">
           {matched
-            ? `已唯一关联当前执行末次模型请求：${categoryLabel}（${diagnostic.gateway_reason}）。`
+            ? `已唯一关联当前执行的${diagnostic.workload === "main" ? "末次主请求" : "模型请求"}。${categoryLabel}（${diagnostic.gateway_reason}）。`
             : `关联状态：未知（${unmatchedLabel}）。不挪用其他请求的诊断原因。`}
         </p>
         <p>客户端错误类别：{clientLabel}（{diagnostic.client_error_category}）</p>

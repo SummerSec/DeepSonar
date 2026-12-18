@@ -386,11 +386,25 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
       assert.deepEqual(ledger.map(row => [row.settlement_status, row.status]), [["settled", "settled"], ["unknown", "unknown"]]);
       assert.equal(Number(ledger[0]!.total_tokens), 15);
       assert.equal(ledger[1]!.replay_policy, "never");
+      if (queued) {
+        // A later background request has its own diagnostic and must not mask the queued main request.
+        const memoryEffect = `gateway_model_request:${randomUUID()}:1`;
+        await sql`INSERT INTO job_attempt_effects (job_id, attempt_id, effect_id, effect_kind, intent_json, status)
+          VALUES (${job.id}, ${job.attemptId}, ${memoryEffect}, 'gateway_model_request',
+                  ${sql.json({ workload: "observational_memory" })}, 'settled')`;
+        await sql`INSERT INTO audit_logs (actor_type, actor_id, action, project_id, resource_type, resource_id, after_json, result, error_code)
+          VALUES ('system', 'gateway', 'gateway.usage_unconfirmed', ${projectId}, 'job', ${job.id}, ${sql.json({
+            attempt_id: job.attemptId, effect_id: memoryEffect, request_no: 1,
+            workload: "observational_memory", http_status: 200, scan: { reason: "truncated" },
+          })}, 'error', 'truncated')`;
+      }
       await sql`UPDATE job_attempts SET status='failed', finished_at=now() WHERE id=${job.attemptId}`;
       await sql`UPDATE jobs SET status='failed', finished_at=now() WHERE id=${job.id}`;
       const row = await detailApp.inject({ method: "GET", url: `/jobs/${job.id}`,
         headers: { authorization: `Bearer ${readerToken.plaintext}` } });
       const diag = row.json().gateway_stream_diagnostic;
+      assert.equal(diag.workload, "main");
+      assert.equal(diag.request_no, 2);
       assert.equal(diag.http_status, 406);
       assert.equal(diag.category, queued ? "upstream_queue_reported" : "upstream_error");
       assert.equal(diag.ledger_settlement_status, "unknown");
