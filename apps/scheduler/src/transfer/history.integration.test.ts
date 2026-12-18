@@ -180,9 +180,9 @@ test("项目包在两套数据库和独立存储之间复查原件", { skip: !ba
     version_id: String(collision.version_id), expected_classification_revision: 1,
     classification_changes: { domains: { add: ["desktop"], remove: [] } },
   } });
+  const excluded = /"classification"|"effective_json"|"corrections_json"|"observations_json"|"rule_revision"|"suggestions"|仅供当前目录展示/;
   for (const exported of [pack,packRefs]) {
-    assert.doesNotMatch(exported.files.get("data/asset-history.json")!.toString(),
-      /"classification"|"effective_json"|"corrections_json"|仅供当前目录展示/);
+    assert.doesNotMatch(exported.files.get("data/asset-history.json")!.toString(), excluded);
   }
   for (const [label,content,include] of [["只带引用",refs,false],["携带原件",bytes,true]] as const) {
     await t.test(label+"保留来源，跨项目同名同摘要不关联，重复应用不增加记录",async t => {
@@ -205,6 +205,21 @@ test("项目包在两套数据库和独立存储之间复查原件", { skip: !ba
       const again = await post(path+"/apply",{mode:"create_new"});
       assert.equal(again.json().project_id,project,again.payload);
       const [canvas] = await sql`SELECT id FROM canvases WHERE project_id=${project}`;
+      await t.test("接收项目不继承待识别计数，同内容的本地文件补算不激活归档", async () => {
+        const { backfillAssetClassifications } = await import("../domains/shared-assets/classification-backfill.js");
+        await sql`UPDATE shared_asset_version_classifications SET rule_revision=0 WHERE version_id=${String(collision.version_id)}`;
+        const check = async () => {
+          const page = await get(`/projects/${project}/shared-assets?unclassified=domains`);
+          assert.equal(page.statusCode, 200, page.payload);
+          assert.deepEqual(page.json().items, []);
+          assert.deepEqual(page.json().counts, { exact: 0, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} });
+        };
+        assert.equal((await get(`/projects/${local.id}/shared-assets`)).json().counts.pending, 1);
+        await check();
+        assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
+        assert.equal((await get(`/projects/${local.id}/shared-assets`)).json().counts.pending, 0);
+        await check();
+      });
       const messages = (await get(`/canvases/${canvas.id}/messages`)).json().items;
       assert.equal(messages.length,8);
       const ids = new Set<string>();
@@ -286,7 +301,9 @@ test("项目包在两套数据库和独立存储之间复查原件", { skip: !ba
       await removeFileSafe(row.artifact_uri);
       assert.equal(reexport.manifest.source.instance_id,settings.transfer_instance_id);
       assert.equal(reexport.manifest.source.project_id,project);
-      const data = JSON.parse(reexport.files.get("data/asset-history.json")!.toString());
+      const history = reexport.files.get("data/asset-history.json")!.toString();
+      assert.doesNotMatch(history, excluded);
+      const data = JSON.parse(history);
       const [file] = data.messages.find((m:{body:string}) => m.body==="web.txt").attachments;
       assert.deepEqual(file,first);
       assert.equal("classification" in file, false);
