@@ -89,6 +89,8 @@ pwsh -NoProfile -File .\deploy\deploy.ps1                  # 等价于 up real p
 
 Docker 默认、本地 real 和 Worker 的 [Server 启动入口](../deploy/opensandbox/ipv6_support.py)与 [Egress 入口](../deploy/opensandbox/egress/redirect.py)共用容器内核探测。仅当整个 IPv6 sysctl 目录缺失、IPv4 sysctl 可读、IPv4 数据报套接字可创建、IPv6 套接字明确返回地址族不支持时判为纯 IPv4。探测不向外发包。双栈、仅无 IPv6 公网路由或接口禁用仍保留 IPv6 防护。目录残缺、权限受限或证据冲突均报错停止。
 
+这三种 Docker Compose 部署都会先执行探测入口，包括双栈。双栈仍以原参数启动固定的 `opensandbox-server`，读取原始配置。显式设置 `OPENSANDBOX_SERVER_IMAGE` 时，资源预检还会核对不可变镜像引用、原入口、默认参数和可执行文件路径。使用不同初始化脚本、非固定标签或无法核验的镜像会在启动前报 `OPENSANDBOX_SERVER_ENTRYPOINT_UNVERIFIED`，请恢复官方固定镜像。受控升级仍只接受官方 Server 摘要。
+
 纯 IPv4 时，Server 还要求挂载的 Docker Socket 能核对自身容器身份，随后仅在容器内存目录生成私有配置副本，解析验证只改动 `[egress].disable_ipv6`。原始只读挂载、受控升级的镜像摘要校验和备份回滚路径不变。每次启动重新检测，无部署机探测或持久化开关。外部管理的 Server 与 Kubernetes 不使用该 Docker 启动入口。
 
 定制 Egress 仅在上述纯 IPv4 条件下略过上游 DNS 的 IPv6 NAT 操作以及两张指定的 IPv6 重定向表。IPv4、inet 网络策略及其他调用仍交给原程序，失败继续上报。发现 `SERVICE_IPV6_UNAVAILABLE` 或 `OPENSANDBOX_IPV6_PROBE_FAILED` 时，先核实目标 Engine 的容器身份、内核协议栈、sysctl 可见性及 NAT 模块。若内核支持 IPv6 但缺少 IPv6 NAT，请补齐相应内核能力，勿手动关闭隔离。仅有通用启动错误不能判断为 IPv6 问题。

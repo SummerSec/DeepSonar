@@ -1,6 +1,9 @@
 """Read only the managed OpenSandbox Engine's declared resource capabilities (#1002)."""
 import http.client
 import json
+import os
+import re
+import shutil
 import socket
 
 SOCKET_PATH = "/var/run/docker.sock"
@@ -66,6 +69,23 @@ def validate_limits(info):
         raise ResourcePreflightError("SANDBOX_RESOURCE_LIMITS_UNKNOWN", "Unconfirmed limits: " + ", ".join(unknown))
 
 
+def check_server_entrypoint(image):
+    """An override cannot silently lose an image-specific init or command."""
+    import docker
+
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}", image) or ".." in image:
+        raise ValueError("immutable reference required")
+    client = docker.DockerClient(base_url="unix:///var/run/docker.sock", timeout=10)
+    try:
+        config = client.images.get(image).attrs["Config"]
+        if (config.get("Entrypoint") != ["opensandbox-server"] or
+                config.get("Cmd") != ["--config", "/etc/opensandbox/config.toml"] or
+                shutil.which("opensandbox-server") != "/app/.venv/bin/opensandbox-server"):
+            raise ValueError("unexpected server startup contract")
+    finally:
+        client.close()
+
+
 def main():
     try:
         validate_limits(read_engine_info())
@@ -76,6 +96,13 @@ def main():
         # Never print Engine payloads, socket/driver details or credentials.
         print("SANDBOX_RESOURCE_LIMITS_UNKNOWN: cannot verify the managed OpenSandbox Engine")
         return 1
+    image = os.environ.get("OPENSANDBOX_CHECK_IMAGE")
+    if image:
+        try:
+            check_server_entrypoint(image)
+        except Exception:
+            print("OPENSANDBOX_SERVER_ENTRYPOINT_UNVERIFIED: use the pinned Server image or an immutable mirror with the same entrypoint and command")
+            return 1
     print("SANDBOX_RESOURCE_PREFLIGHT_OK: Engine declares CPU/memory/PIDs support; not per-container enforcement proof")
     return 0
 

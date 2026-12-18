@@ -18,6 +18,8 @@ services:
     security_opt:
       - no-new-privileges:true
     entrypoint: ["/app/.venv/bin/python3", "/etc/opensandbox/resource-preflight.py"]
+    environment:
+      OPENSANDBOX_CHECK_IMAGE: ${OPENSANDBOX_SERVER_IMAGE:-}
     volumes:
       - ./opensandbox/resource-preflight.py:/etc/opensandbox/resource-preflight.py:ro
       - ${DEEPSONAR_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock:ro
@@ -40,8 +42,8 @@ services:
       - ${DEEPSONAR_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
       - ./opensandbox/config.toml:/etc/opensandbox/config.toml:ro
       - ./opensandbox/management-health.py:/etc/opensandbox/management-health.py:ro
-      # Official server only checks /.dockerenv; Podman needs this marker (#422).
       - ./opensandbox/ipv6_support.py:/etc/opensandbox/ipv6_support.py:ro
+      # Official server only checks /.dockerenv; Podman needs this marker (#422).
       - ./opensandbox/dockerenv:/.dockerenv:ro
       - opensandbox-data:/var/lib/opensandbox
     ports:

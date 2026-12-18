@@ -10,6 +10,7 @@ const read = path => readFileSync(new URL(path, deploy), "utf8");
 test("#1691 Server and sidecar use the same probe inside the target engine", () => {
   for (const file of ["opensandbox", "opensandbox.prod", "worker"]) {
     const compose = read("docker-compose." + file + ".yml");
+    assert.ok(compose.includes("OPENSANDBOX_CHECK_IMAGE: ${OPENSANDBOX_SERVER_IMAGE:-}"));
     assert.ok(compose.includes('entrypoint: ["/app/.venv/bin/python3", "-I", "/etc/opensandbox/ipv6_support.py"]'));
     assert.ok(compose.includes("./opensandbox/ipv6_support.py:/etc/opensandbox/ipv6_support.py:ro"));
     assert.doesNotMatch(compose, /config\.runtime-ipv4/);

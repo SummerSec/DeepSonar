@@ -10,6 +10,8 @@ services:
     security_opt:
       - no-new-privileges:true
     entrypoint: ["/app/.venv/bin/python3", "/etc/opensandbox/resource-preflight.py"]
+    environment:
+      OPENSANDBOX_CHECK_IMAGE: ${OPENSANDBOX_SERVER_IMAGE:-}
     volumes:
       - ./opensandbox/resource-preflight.py:/etc/opensandbox/resource-preflight.py:ro
       - /var/run/docker.sock:/var/run/docker.sock:ro
@@ -30,8 +32,8 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./opensandbox/config.toml:/etc/opensandbox/config.toml:ro
-      # Official server only checks /.dockerenv; Podman needs this marker (#422).
       - ./opensandbox/ipv6_support.py:/etc/opensandbox/ipv6_support.py:ro
+      # Official server only checks /.dockerenv; Podman needs this marker (#422).
       - ./opensandbox/dockerenv:/.dockerenv:ro
       # Pinned OpenSandbox server does not bind extra paths into the egress sidecar.
       # A mount here is not a sidecar mount. Do not treat it as capture attached.
