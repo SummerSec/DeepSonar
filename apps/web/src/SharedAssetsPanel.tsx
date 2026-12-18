@@ -227,8 +227,13 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
       }
       const active = document.activeElement;
       const row = active?.closest<HTMLElement>("[data-asset-row]");
-      if (more && active && moreButton.current === active && items.length) {
-        focusNext.current = { from: active, id: items[0]!.id, revealRow: true };
+      if (active && moreButton.current === active) {
+        if (more && items.length) {
+          focusNext.current = { from: active, id: items[0]!.id, revealRow: true };
+        } else if (offset + items.length >= (nextCounts?.[filter.match ?? "exact"] ?? 0)) {
+          // 补算后可能只剩一页。按钮即将移除，接续到末行，空列表回到搜索框。
+          focusNext.current = { from: active, id: items.at(-1)?.id };
+        }
       } else if (!more && active && row && section.current?.contains(row) && !items.some(item => item.id === row.dataset.assetRow)) {
         // 抽屉可能早已关闭。只在当前焦点所在行将被移除时，接续到同一位置或本目录搜索框。
         const index = Array.from(row.parentElement!.children).indexOf(row);
@@ -242,11 +247,11 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
       const failure = err instanceof AssetReadError ? err : new AssetReadError("目录暂时无法加载。", "retry");
       setLoadError(failure);
       setRetryMore(more && !!failure.action);
+      const active = document.activeElement;
+      const losingMore = active === moreButton.current && !(more && failure.action);
+      const losingRow = !failure.action && active?.closest("[data-asset-row]") && section.current?.contains(active);
+      if (active && (losingMore || losingRow)) focusNext.current = { from: active };
       if (!failure.action) {
-        const active = document.activeElement;
-        if (active && (active === moreButton.current || (section.current?.contains(active) && active.closest("[data-asset-row]")))) {
-          focusNext.current = { from: active };
-        }
         setAssets([]); setCounts(null); loaded.current = 0;
         setSelected(null); setPendingDeleteId(null); setError(null); setNotice(null);
       }
@@ -266,7 +271,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
     (target ?? directoryError.current ?? section.current?.querySelector<HTMLInputElement>(".asset-search input"))?.focus({ preventScroll: true });
     // 只在主动翻页时露出第一份新增文件及其按钮，后台刷新不滚动。
     if (next.revealRow) target?.closest("[data-asset-row]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-  }, [assets]);
+  }, [assets, loadError]);
 
   function refresh() { setReload({}); }
   function saved(message: string) {
@@ -293,7 +298,8 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
   const filtered = !!(filter.query || filter.unclassified || assetFacets.some((key) => filter[key]?.length));
   const hasFacet = assetFacets.some((key) => filter[key]?.length);
   // 有筛选时，待识别文件尚未进入建议结果，即使空页也要检查。长列表不在后台反复重读多页。
-  const pending = !!counts?.pending && (hasFacet || assets.some(item => item.classification.pending));
+  // 翻页时后端可能已完成补算。新页的待识别数归零也不能遗留首屏旧行。
+  const pending = assets.some(item => item.classification.pending) || (hasFacet && !!counts?.pending);
   const canCheck = pending && !selected && !loading && !loadError && !busy && !pendingDeleteId;
   const longList = assets.length > 2 * PAGE_SIZE;
   const paused = usePendingClassification(canCheck && !longList, signal => loadPage(false, signal));
@@ -361,7 +367,13 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
           </button>
           {loadError && <span role="alert" className="ds-inline-alert flex-1">{loadError.message} 仍显示上次加载的结果。</span>}
         </div>}
-        {canCheck && (paused || longList) && <button type="button" className="ds-chip-btn min-h-11" onClick={refresh}>刷新分类</button>}
+        {canCheck && (paused || longList) && <button type="button" className="ds-chip-btn min-h-11" onClick={event => {
+          if (event.currentTarget === document.activeElement) {
+            const last = section.current?.querySelector<HTMLButtonElement>("[data-asset-row]:last-child [data-asset-id]");
+            (last ?? section.current?.querySelector<HTMLInputElement>(".asset-search input"))?.focus({ preventScroll: true });
+          }
+          refresh();
+        }}>刷新分类</button>}
       </div>
       {selected && <SharedAssetDetailDrawer
         asset={selected.asset} writable={writable} initialEditing={selected.editing} initialPreview={selected.preview}

@@ -228,6 +228,71 @@ test("等待识别时收到更新版本，只提示重新核对，不自动切�
   assert.equal(clock.timers.size, 0);
 });
 
+function pendingPage(total: number, offset: number, pending: boolean) {
+  const items = Array.from({ length: Math.min(50, total - offset) }, (_, i) =>
+    ({ ...(pending && i + offset === 0 ? pendingFile() : asAsset(preview(1))), id: String(i + offset) }));
+  return { offset, limit: 50, items, counts: { exact: total, suggested: 0, pending: Number(pending), domains: {}, kinds: {}, platforms: {} } };
+}
+
+for (const outcome of ["缩短", "清空", "已移焦", "暂时失败"]) {
+  test(`后台重查后加载更多消失，${outcome}时只接续仍在原按钮上的焦点`, async t => {
+    const { root, dom, button, document } = await setup(t);
+    const { FindingSharedAssets } = await import("./SharedAssetsPanel");
+    const clock = pendingClock(t, dom);
+    await clock.hide(false);
+    let finish!: () => void;
+    const delayed = new Promise<void>(resolve => { finish = resolve; });
+    const list = t.mock.method(api, "findingSharedAssets", async () => {
+      await delayed;
+      if (outcome === "暂时失败") throw new AssetReadError("目录繁忙。", "retry");
+      return pendingPage(outcome === "清空" ? 0 : 3, 0, false);
+    });
+    list.mock.mockImplementationOnce(async () => pendingPage(51, 0, true));
+    await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
+    button("加载更多")!.focus();
+    const reading = [...clock.timers.values()][0]!();
+    const outside = document.body.appendChild(document.createElement("button"));
+    if (outcome === "已移焦") outside.focus();
+    await act(async () => { finish(); await reading; });
+    assert.ok(!button("加载更多"));
+    const focus = document.activeElement!;
+    if (outcome === "已移焦") assert.ok(focus === outside);
+    else if (outcome === "清空") assert.equal(focus.getAttribute("aria-label"), "搜索文件");
+    else if (outcome === "暂时失败") assert.equal(focus.getAttribute("role"), "alert");
+    else assert.equal(focus.getAttribute("data-asset-id"), "2");
+  });
+}
+
+for (const total of [75, 108]) {
+  test(`翻页时后台完成补算，已加载 ${total} 项仍能更新旧行且不连续重查长列表`, async t => {
+    const { root, dom, click, document } = await setup(t);
+    const { FindingSharedAssets } = await import("./SharedAssetsPanel");
+    const clock = pendingClock(t, dom);
+    await clock.hide(false);
+    const offsets: number[] = [];
+    t.mock.method(api, "findingSharedAssets", async (_: string, { offset = 0 }) => {
+      offsets.push(offset);
+      return pendingPage(total, offset, offsets.length === 1);
+    });
+    await act(async () => root.render(<FindingSharedAssets findingId="catalog" />));
+    await click("加载更多");
+    assert.match(document.body.textContent!, /待识别/);
+    if (total === 108) {
+      await click("加载更多");
+      assert.equal(clock.timers.size, 0);
+      await click("刷新分类");
+      assert.deepEqual(offsets, [0, 50, 100, 0, 50, 100]);
+      assert.equal(document.activeElement?.getAttribute("data-asset-id"), "107");
+    } else {
+      await clock.next();
+      assert.deepEqual(offsets, [0, 50, 0, 50]);
+      assert.equal(document.activeElement?.getAttribute("data-asset-id"), "50");
+    }
+    assert.doesNotMatch(document.body.textContent!, /待识别/);
+    assert.equal(clock.timers.size, 0);
+  });
+}
+
 test("文件总数与已加载数区分，末页正好装满时不再请求空页", async t => {
   const { root, click, button, document } = await setup(t);
   const { FindingSharedAssets } = await import("./SharedAssetsPanel");
