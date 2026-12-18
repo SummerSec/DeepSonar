@@ -170,7 +170,7 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 旧规则的观察仍留在原版本上。在补算完成前，目录不再用旧建议筛选、计数或提供采纳按钮。已确认的值和人工排除仍有效。此时也能继续按名称查询或更正。
 
-[目录](../apps/web/src/SharedAssetsPanel.tsx)和[文件详情](../apps/web/src/components/SharedAssetDetailDrawer.tsx)在页面可见且有待识别项时[有限次重查](../apps/web/src/usePendingClassification.ts)。筛选后暂无结果，也可以等到建议出现。用户展开长列表或自动重查结束后，仍可手动刷新。编辑时暂停，自动更新只改同一版的分类，不读取正文。遇到新版或摘要变动时，保留已打开的内容，由读者选择是否查看当前版。
+[目录](../apps/web/src/SharedAssetsPanel.tsx)和[文件详情](../apps/web/src/components/SharedAssetDetailDrawer.tsx)在页面可见且有待识别项时[有限次重查](../apps/web/src/usePendingClassification.ts)。筛选后暂无结果，也可以等到建议出现。翻到下一页时，先前加载的待识别行也会参与复查。长列表或自动重查结束后，可在列表底部选择“刷新分类”。焦点仍在即将消失的“加载更多”上时，重查后转到最后一份文件，列表为空时转到搜索框，读取失败时转到错误提示。编辑时暂停，自动更新只改同一版的分类，不读取正文。遇到新版或摘要变动时，保留已打开的内容，由读者选择是否查看当前版。
 
 **如何更正**
 
