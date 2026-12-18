@@ -9,16 +9,17 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
 import postgres from "postgres";
+import { objectKeyFor } from "../blob-store/keys.js";
 
 const base = process.env.TEST_DATABASE_URL;
 // 可选本地实服复验。每次只操作新建的随机桶，不采用开发环境中的存储配置或默认凭据。
-async function testStores(t: import("node:test").TestContext, root: string) {
+async function testStores(t: import("node:test").TestContext, root: string, sourceUrl: string, targetUrl: string) {
   const endpoint = process.env.TEST_HISTORY_S3_ENDPOINT;
   if (!endpoint) return { source: { BLOB_STORE: "fs" }, target: { BLOB_STORE: "fs" }, returned: { BLOB_STORE: "fs" } };
   assert.match(endpoint, /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/, "历史复验只连接本机独立 S3 测试服务");
   const { TEST_HISTORY_S3_ACCESS_KEY: accessKeyId, TEST_HISTORY_S3_SECRET_KEY: secretAccessKey } = process.env;
   assert.ok(accessKeyId && secretAccessKey, "请提供本轮测试服务独立的访问标识和密钥");
-  const { S3Client, CreateBucketCommand, ListObjectsV2Command, GetObjectCommand, DeleteObjectCommand, DeleteBucketCommand } =
+  const { S3Client, CreateBucketCommand, ListObjectsV2Command, GetObjectCommand, PutObjectCommand, DeleteObjectCommand, DeleteBucketCommand } =
     await import("@aws-sdk/client-s3");
   const client = new S3Client({ endpoint, region: "us-east-1", forcePathStyle: true, credentials: { accessKeyId, secretAccessKey } });
   const buckets: string[] = [];
@@ -44,27 +45,56 @@ async function testStores(t: import("node:test").TestContext, root: string) {
     };
   }
   const source = await prepare("source"), target = await prepare("target"), returned = await prepare("return");
-  async function checkObjects(files: Map<string, Buffer>, include: boolean, localHash: string) {
+  async function registered(url: string) {
+    const db = postgres(url, { max: 1 });
+    try {
+      return await db`SELECT DISTINCT a.project_id,b.blob_uri,b.content_sha256,b.bytes
+        FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id
+        JOIN shared_asset_blobs b ON b.content_sha256=v.content_sha256`;
+    } finally { await db.end(); }
+  }
+  async function verifyTransfer(files: Map<string, Buffer>, include: boolean, localHash: string, sourceProject: string) {
+    const original = await registered(sourceUrl);
+    const received = await registered(targetUrl);
     const expected = new Set([...files].filter(([key]) => key.startsWith("originals/"))
       .map(([, value]) => createHash("sha256").update(value).digest("hex")));
     const current = createHash("sha256").update("目录新版").digest("hex");
     assert.ok(expected.size > 0 && !expected.has(current), "未被引用的新版不得进入项目包");
-    for (const Bucket of buckets) {
-      const page = await client.send(new ListObjectsV2Command({ Bucket, Prefix: "history/" }));
+    // 回传使用来源库里的新项目和独立空桶。同一对象可以被多个项目或版本引用。
+    async function check(store: typeof source, rows: typeof original[number][], wanted: Set<string>) {
+      const Bucket = store.BLOB_S3_BUCKET;
+      const byKey = new Map(rows.map(r => [objectKeyFor(store.BLOB_S3_PREFIX, r.blob_uri), r]));
+      assert.deepEqual(new Set(rows.map(r => r.content_sha256)), wanted, "库内登记范围不一致");
+      const page = await client.send(new ListObjectsV2Command({ Bucket }));
       assert.ok(!page.IsTruncated);
-      const wanted = Bucket === source.BLOB_S3_BUCKET ? new Set([...expected, current])
-        : include ? expected : new Set(Bucket === target.BLOB_S3_BUCKET ? [localHash] : []);
-      const actual = new Set<string>();
-      for (const item of page.Contents ?? []) {
-        const object = await client.send(new GetObjectCommand({ Bucket, Key: item.Key }));
+      const objects = page.Contents ?? [];
+      assert.equal(objects.length, byKey.size, "对象键清单不一致");
+      assert.deepEqual(objects.map(o => o.Key).sort(), [...byKey.keys()].sort(), "对象键清单不一致");
+      for (const [Key, row] of byKey) {
+        const object = await client.send(new GetObjectCommand({ Bucket, Key }));
         assert.ok(object.Body);
-        actual.add(createHash("sha256").update(await object.Body.transformToByteArray()).digest("hex"));
+        const bytes = await object.Body.transformToByteArray();
+        assert.equal(bytes.length, Number(row.bytes));
+        assert.equal(createHash("sha256").update(bytes).digest("hex"), row.content_sha256);
       }
-      assert.deepEqual(actual, wanted, "测试桶内的原件与本次传输范围不一致");
     }
-    t.diagnostic(include ? `三个独立桶逐项复算 ${expected.size} 份被引用内容，未被引用的新版仅在来源桶` : "只带引用时接收桶仅保留原有文件，回传桶为空");
+    await check(source, original.filter(r => r.project_id === sourceProject), new Set([...expected, current]));
+    await check(target, received, include ? expected : new Set([localHash]));
+    const verifyReturn = () => check(returned, original.filter(r => r.project_id !== sourceProject), include ? expected : new Set());
+    if (include) {
+      const location = { Bucket: returned.BLOB_S3_BUCKET, Key: "history/unregistered-" + randomUUID() };
+      await client.send(new PutObjectCommand({ ...location, Body: Buffer.from("页面说明") }));
+      try {
+        await assert.rejects(verifyReturn, /对象键清单不一致/);
+      } finally {
+        await client.send(new DeleteObjectCommand(location));
+      }
+    }
+    await verifyReturn();
+    t.diagnostic(include ? `三个独立桶逐键核对数量、长度和摘要。被引用内容 ${expected.size} 份，未引用的新版仅在来源桶。同字节的额外键已检出`
+      : "只带引用时接收桶仅保留原有文件，回传桶为空");
   }
-  return { source, target, returned, checkObjects };
+  return { source, target, returned, verifyTransfer };
 }
 
 test("按实际读取长度限制包体，跨过边界就停止", async () => {
@@ -79,7 +109,8 @@ test("项目包在两套数据库和独立存储之间复查原件", { skip: !ba
   const admin = postgres(base!, { max:1 });
   const dir = await mkdtemp(join(tmpdir(), "asset-transfer-"));
   const source = "src_"+randomUUID().replaceAll("-",""), target = "dst_"+randomUUID().replaceAll("-","");
-  const url = new URL(base!);
+  const sourceUrl = new URL("/" + source, base!).href;
+  const targetUrl = new URL("/" + target, base!).href;
   await admin`CREATE DATABASE ${admin(source)}`;
   await admin`CREATE DATABASE ${admin(target)}`;
   let closeTarget = async () => {};
@@ -89,12 +120,9 @@ test("项目包在两套数据库和独立存储之间复查原件", { skip: !ba
     await admin.end();
     await rm(dir, { recursive:true, force:true });
   });
-  const stores = await testStores(t, dir);
+  const stores = await testStores(t, dir, sourceUrl, targetUrl);
   Object.assign(process.env, { AGENT_MODE:"fake", BLOB_DIR:join(dir,"target"), ...stores.target, DEEPSONAR_AUTH_REQUIRED:"true" });
-  url.pathname = "/"+source;
-  url.search = "";
   const sourceDir = join(dir,"source");
-  const sourceUrl = url.href;
   const runSource = (pack?: string, originals = false) => promisify(execFile)(process.execPath,
     ["--import","tsx",fileURLToPath(new URL("./history-source.fixture.ts",import.meta.url))], {
       env: { ...process.env, ...(pack ? stores.returned : stores.source), DATABASE_URL: sourceUrl, HISTORY_SOURCE_DATABASE: source, BLOB_DIR: sourceDir,
@@ -103,8 +131,7 @@ test("项目包在两套数据库和独立存储之间复查原件", { skip: !ba
   await runSource();
   const bytes = await readFile(join(sourceDir,"originals.pack")), refs = await readFile(join(sourceDir,"references.pack"));
   await rm(sourceDir, {recursive:true,force:true});
-  url.pathname = "/"+target;
-  process.env.DATABASE_URL = url.href;
+  process.env.DATABASE_URL = targetUrl;
   const { default: Fastify } = await import("fastify");
   const { sql, migrate } = await import("../db.js");
   const { authHook, generateToken } = await import("../auth.js");
@@ -254,7 +281,7 @@ test("项目包在两套数据库和独立存储之间复查原件", { skip: !ba
       const reexport = await openDeepsonarPack(await readFile(row.artifact_uri));
       await t.test("回传新项目逐项核对消息、两类报告的版本与摘要，保留来源分类", async () => {
         await runSource(row.artifact_uri, include);
-        await stores.checkObjects?.(pack.files, include, String(collision.content_sha256));
+        await stores.verifyTransfer?.(pack.files, include, String(collision.content_sha256), pack.manifest.source.project_id);
       });
       await removeFileSafe(row.artifact_uri);
       assert.equal(reexport.manifest.source.instance_id,settings.transfer_instance_id);
