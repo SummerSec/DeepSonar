@@ -1,5 +1,5 @@
-import { ArrowRight } from "kubai-icons-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowRight, TriangleAlert } from "kubai-icons-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   api,
@@ -14,16 +14,23 @@ import {
   type DashboardSliceFilter,
   type UnifiedProjectRow,
 } from "../components/dashboard/DashboardKeySignals";
+import { DashboardKpiGrid, type DashboardKpiSelection } from "../components/dashboard/DashboardKpiGrid";
 import {
   DashboardSignalDrawer,
   type DashboardInspectedItem,
 } from "../components/dashboard/DashboardSignalDrawer";
-import { ActionButton, SemanticChip } from "../components/interactions/ActionPrimitives";
-import { HealthTelemetryStrip } from "../components/interactions/HealthTelemetryStrip";
-import { DistributionChart, TrendChart } from "../dashboard-charts";
+import { DashboardUptimeStrip } from "../components/dashboard/DashboardUptimeStrip";
+import { ActionButton } from "../components/interactions/ActionPrimitives";
+import {
+  DistributionBreakdownCard,
+  RoleExecutionLeaderboard,
+  TrendChart,
+  type SegmentedDistributionGroup,
+} from "../dashboard-charts";
 import {
   dashboardEmptyKind,
   defaultDashboardSignalTab,
+  formatFreshClock,
   newProjectHref,
   summarizeDashboardMetrics,
   toSlices,
@@ -39,16 +46,20 @@ const FAILURE = new Set(["failed", "timeout", "orphan"]);
 
 function SectionLink({ to, children }: { to: string; children: React.ReactNode }) {
   return (
-    <Link
-      to={to}
-      className="group inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium text-[var(--accent)] transition-opacity hover:opacity-80"
-    >
-      {children}
+    <Link to={to} className="ds-sb-inline-link group">
+      <span>{children}</span>
       <ArrowRight size={13} trigger="auto" className="transition-transform group-hover:translate-x-0.5" />
     </Link>
   );
 }
 
+/**
+ * 运行态势页（Status board 布局，遵循 dashboard-design 规范）：
+ * 1. 核心问题：平台当前有无高危未闭环、待人工或失败阻塞，下一步点哪一项；
+ * 2. 首屏（1440×900）依次呈现 4 张刻度指标卡、近 24 次运行状态条与优先待处理队列；
+ * 3. 下方承接 7 日趋势、分段占比结构、角色执行排行与可收起用量账本；
+ * 4. 沿用 DeepSonar 既有深浅主题令牌与蓝鲸标识，不修改后端接口。
+ */
 export function DashboardPage() {
   const [overview, setOverview] = useState<DashboardOverview | null>(null);
   const [ops, setOps] = useState<DashboardOps | null>(null);
@@ -58,13 +69,15 @@ export function DashboardPage() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [userTab, setUserTab] = useState<DashboardSignalTab | null>(null);
+  const [selectedKpi, setSelectedKpi] = useState<DashboardKpiSelection | null>(null);
   const [sliceFilter, setSliceFilter] = useState<DashboardSliceFilter | null>(null);
   const [inspected, setInspected] = useState<DashboardInspectedItem | null>(null);
+  const seqRef = useRef(0);
   const signalsRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    let stop = false;
-    const tick = () => Promise.all([
+  const loadSnapshot = useCallback(() => {
+    const seq = ++seqRef.current;
+    return Promise.all([
       api.dashboardOverview(),
       api.dashboardOps().catch(() => null),
       api.projects(),
@@ -72,21 +85,30 @@ export function DashboardPage() {
       api.findings(),
     ])
       .then(([board, opsBoard, ps, js, fs]) => {
-        if (!stop) {
-          setOverview(board);
-          setOps(opsBoard);
-          setProjects(ps);
-          setJobs(js);
-          setFindings(fs);
-          setError(null);
-          setLoading(false);
-        }
+        if (seq !== seqRef.current) return;
+        setOverview(board);
+        setOps(opsBoard);
+        setProjects(ps);
+        setJobs(js);
+        setFindings(fs);
+        setError(null);
+        setLoading(false);
       })
-      .catch((e) => { if (!stop) { setError(String(e)); setLoading(false); } });
-    tick();
-    const timer = setInterval(tick, 5000);
-    return () => { stop = true; clearInterval(timer); };
+      .catch((err) => {
+        if (seq !== seqRef.current) return;
+        setError(String(err));
+        setLoading(false);
+      });
   }, []);
+
+  useEffect(() => {
+    loadSnapshot();
+    const timer = setInterval(loadSnapshot, 5000);
+    return () => {
+      seqRef.current += 1;
+      clearInterval(timer);
+    };
+  }, [loadSnapshot]);
 
   // 诚实口径：保留全量待处理动作总数，不在数据源层提前截断；同时对照服务端全量聚合识别 200 条列表窗口外的更早待办。
   const allFocusItems = useMemo(() => projectDashboardActions({ jobs, findings }), [jobs, findings]);
@@ -112,8 +134,9 @@ export function DashboardPage() {
     attention: allFocusItems.length + (metrics?.outsideWindowAttentionCount ?? 0),
     notableJobs: notableJobCount,
   });
-
+  const effectiveSelectedKpi: DashboardKpiSelection = selectedKpi ?? activeTab;
   const emptyKind = overview ? dashboardEmptyKind(overview.totals) : "none";
+  const freshClock = formatFreshClock(overview?.generated_at, overview?.calendar_timezone);
 
   const unifiedProjects = useMemo<UnifiedProjectRow[]>(() => {
     const activeById = new Map((overview?.active_projects ?? []).map((item) => [item.id, item]));
@@ -131,21 +154,89 @@ export function DashboardPage() {
     return rows.slice(0, 8);
   }, [findings, jobs, overview?.active_projects, projects]);
 
-  function drillToSignals(tab: DashboardSignalTab, filter: DashboardSliceFilter | null = null) {
-    setUserTab(tab);
-    setSliceFilter(filter);
-    signalsRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  const [pendingQueueFocusTab, setPendingQueueFocusTab] = useState<DashboardSignalTab | null>(null);
+
+  useEffect(() => {
+    if (!pendingQueueFocusTab) return;
+    const activeTabButton = signalsRef.current?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]');
+    activeTabButton?.focus({ preventScroll: true });
+    setPendingQueueFocusTab(null);
+  }, [pendingQueueFocusTab, activeTab]);
+
+  function scrollQueueIntoView() {
+    const reducedMotion = typeof window !== "undefined"
+      && typeof window.matchMedia === "function"
+      && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    signalsRef.current?.scrollIntoView?.({
+      behavior: reducedMotion ? "auto" : "smooth",
+      block: "nearest",
+    });
   }
 
-  function toggleSliceFilter(group: DashboardSliceFilter["group"], slice: DashboardSlice, targetTab: DashboardSignalTab) {
-    setUserTab(targetTab);
-    setSliceFilter((current) => (
-      current && current.group === group && current.key === slice.key
-        ? null
-        : { group, key: slice.key, label: slice.label }
-    ));
-    signalsRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  function handleSelectKpi(selection: DashboardKpiSelection, options?: { focusQueue?: boolean }) {
+    setSelectedKpi(selection);
+    const targetTab: DashboardSignalTab = selection === "failed_jobs" ? "jobs" : selection;
+    if (selection === "failed_jobs") {
+      setUserTab("jobs");
+      setSliceFilter(
+        (metrics?.throughput.failed ?? 0) > 0
+          ? { group: "jobs", key: "failed", label: "异常" }
+          : null,
+      );
+    } else {
+      setUserTab(selection);
+      setSliceFilter(null);
+    }
+    scrollQueueIntoView();
+    if (options?.focusQueue) setPendingQueueFocusTab(targetTab);
   }
+
+  function toggleSliceFilter(
+    group: DashboardSliceFilter["group"],
+    key: string,
+    label: string,
+    targetTab: DashboardSignalTab,
+  ) {
+    setUserTab(targetTab);
+    setSelectedKpi(targetTab);
+    setSliceFilter((current) => (
+      current && current.group === group && current.key === key
+        ? null
+        : { group, key, label }
+    ));
+    scrollQueueIntoView();
+  }
+
+  const distributionGroups = useMemo<SegmentedDistributionGroup[]>(() => {
+    if (!overview) return [];
+    const items: SegmentedDistributionGroup[] = [];
+    if (ops) {
+      items.push({
+        groupKey: "severity",
+        title: "严重度",
+        total: ops.totals.findings,
+        slices: toSlices("severity", ops.findings.severity),
+        activeSliceKey: sliceFilter?.group === "severity" ? sliceFilter.key : null,
+        onSelectSlice: (slice: DashboardSlice) => toggleSliceFilter("severity", slice.key, slice.label, "high_risk"),
+      });
+    } else {
+      items.push({
+        groupKey: "tasks",
+        title: "任务状态",
+        total: overview.totals.tasks,
+        slices: toSlices("tasks", overview.distributions.tasks),
+      });
+    }
+    items.push({
+      groupKey: "findings",
+      title: "验证状态",
+      total: overview.totals.findings,
+      slices: toSlices("findings", ops?.findings.verify_status ?? overview.distributions.findings),
+      activeSliceKey: sliceFilter?.group === "findings" ? sliceFilter.key : null,
+      onSelectSlice: (slice: DashboardSlice) => toggleSliceFilter("findings", slice.key, slice.label, "high_risk"),
+    });
+    return items;
+  }, [ops, overview, sliceFilter]);
 
   if (loading) return <PageSkeleton />;
   if (error && !overview) return (
@@ -162,221 +253,145 @@ export function DashboardPage() {
 
   return (
     <div className="page-scroll overview-page ds-dashboard">
-      <header className="ds-dash-header">
-        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
-          <h1>运行态势</h1>
-          {overview && metrics && emptyKind === "none" && (
-            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="全局实时摘要">
-              <SemanticChip
-                label="运行中"
-                value={metrics.activeJobCount}
-                tone={metrics.activeJobCount > 0 ? "running" : "neutral"}
-                dot={metrics.activeJobCount > 0}
-                live={metrics.activeJobCount > 0}
-                compact
-                onClick={() => drillToSignals("jobs")}
+      <div className="ds-sb-wrap">
+        <header className="ds-dash-header">
+          <div className="flex min-w-0 flex-wrap items-center gap-3">
+            <h1>运行态势</h1>
+          </div>
+          <div className="ds-sb-head-actions">
+            {overview && (
+              <span
+                className={`ds-sb-fresh-pill${error ? " is-error" : ""}`}
+                title={`每 5 秒轮询 · 时区 ${overview.calendar_timezone}`}
+              >
+                <i className={`ds-sb-live-dot${error ? " is-error" : ""}`} aria-hidden="true" />
+                <span>{error ? `刷新失败 · ${freshClock}` : `更新于 ${freshClock}`}</span>
+              </span>
+            )}
+            <SectionLink to="/projects">管理项目</SectionLink>
+            <Link to={newProjectHref()} className="no-underline">
+              <ActionButton variant="primary" size="sm">新建项目</ActionButton>
+            </Link>
+          </div>
+        </header>
+
+        {error && (
+          <div className="ds-sb-alert-bar is-error" role="alert">
+            <span className="ds-sb-alert-l">
+              <TriangleAlert size={15} trigger="none" className="shrink-0 text-[var(--badge-failed)]" />
+              <span>刷新失败 · 保留 {freshClock} 数据</span>
+            </span>
+            <button type="button" className="ds-sb-inline-link" onClick={() => void loadSnapshot()}>
+              立即重试
+            </button>
+          </div>
+        )}
+
+        {overview && (
+          <>
+            {emptyKind !== "none" && (
+              <p className="theme-text-muted text-[13px] font-mono">
+                项目 {overview.totals.projects} · 任务 {overview.totals.tasks} · 运行 {overview.totals.jobs} · 发现 {overview.totals.findings}
+              </p>
+            )}
+            {emptyKind === "no_projects" && (
+              <EmptyState
+                title="还没有项目"
+                hint="创建项目后，运行态势、风险发现与执行记录会显示在此页。"
+                action={<Link to={newProjectHref()}><PrimaryButton>创建项目</PrimaryButton></Link>}
               />
-              <SemanticChip
-                label="高危未闭环"
-                value={metrics.openHighRisk.displayValue}
-                tone={metrics.openHighRisk.count > 0 || metrics.openHighRisk.windowPartial ? "danger" : "neutral"}
-                dot={metrics.openHighRisk.count > 0}
-                compact
-                onClick={() => drillToSignals("high_risk")}
+            )}
+            {emptyKind === "no_runs" && (
+              <EmptyState
+                title="还没有任务"
+                hint="进入项目空间后可以发起第一项安全审计任务。"
+                action={<SectionLink to="/projects">前往项目</SectionLink>}
               />
-              <SemanticChip
-                label={metrics.attentionWindowPartial ? `待人工与阻塞（近 ${metrics.jobsLoaded} 条）` : "待人工与阻塞"}
-                value={metrics.attentionDisplayValue}
-                tone={allFocusItems.length > 0 || metrics.hasOutsideWindowAttention ? (blockerFocusCount > 0 || metrics.outsideWindowFailedJobs > 0 ? "danger" : "warn") : "neutral"}
-                dot={allFocusItems.length > 0 || metrics.hasOutsideWindowAttention}
-                live={humanFocusCount > 0 || metrics.outsideWindowWaitingHuman > 0}
-                compact
-                onClick={() => drillToSignals("attention")}
-              />
-            </div>
-          )}
-        </div>
-        <div className="flex shrink-0 items-center gap-3">
-          <SectionLink to="/projects">管理项目</SectionLink>
-          <Link to={newProjectHref()} className="no-underline">
-            <ActionButton variant="primary" size="sm">新建项目</ActionButton>
-          </Link>
-        </div>
-      </header>
+            )}
 
-      {error && <p className="app-feedback is-error" role="alert">刷新失败，当前保留上次数据。连接恢复后会自动更新。</p>}
+            {/* 第一层（1440×900 首屏）：4 张刻度指标卡 + 24 次运行状态条 */}
+            {emptyKind === "none" && metrics && (
+              <section className="ds-sb-monitor-core" aria-label="运行态势核心监控">
+                <DashboardKpiGrid
+                  overview={overview}
+                  ops={ops}
+                  metrics={metrics}
+                  humanFocusCount={humanFocusCount}
+                  blockerFocusCount={blockerFocusCount}
+                  loadedFocusCount={allFocusItems.length}
+                  selectedKpi={effectiveSelectedKpi}
+                  onSelectKpi={handleSelectKpi}
+                />
+                <DashboardUptimeStrip
+                  jobs={jobs}
+                  freshClock={freshClock}
+                  selectedJobId={inspected?.kind === "job" ? inspected.item.id : null}
+                  onSelectJob={(job) => setInspected({ kind: "job", item: job })}
+                />
+              </section>
+            )}
 
-      {overview && (
-        <>
-          {emptyKind !== "none" && (
-            <p className="theme-text-muted mb-2 text-[13px]">
-              项目 {overview.totals.projects} · 任务 {overview.totals.tasks} · 运行 {overview.totals.jobs} · 发现 {overview.totals.findings}
-            </p>
-          )}
-          {emptyKind === "no_projects" && (
-            <EmptyState
-              title="还没有项目"
-              hint="创建项目后即可发起安全审计任务。"
-              action={<Link to={newProjectHref()}><PrimaryButton>创建项目</PrimaryButton></Link>}
-            />
-          )}
-          {emptyKind === "no_runs" && (
-            <EmptyState
-              title="还没有任务"
-              hint="进入项目空间后可以发起第一项任务。"
-              action={<SectionLink to="/projects">前往项目</SectionLink>}
-            />
-          )}
-
-          {/* 第一层：数据看板（核心指标 + 趋势与稳定性 + 可下钻状态分布） */}
-          {emptyKind === "none" && metrics && (
-            <section className="ds-dash-section" aria-label="运行态势数据看板">
-              <div className="ds-dash-kpi-grid" role="group" aria-label="核心运行指标">
-                <button
-                  type="button"
-                  className={`ds-dash-kpi-card${metrics.openHighRisk.count > 0 ? " is-danger" : metrics.openHighRisk.windowPartial ? " is-warn" : " is-live"}${activeTab === "high_risk" ? " is-active" : ""}`}
-                  onClick={() => drillToSignals("high_risk")}
-                >
-                  <span className="ds-dash-kpi-label">
-                    {metrics.openHighRisk.windowPartial ? `高危未闭环（近 ${metrics.findingsLoaded} 条发现）` : "高危未闭环"}
-                  </span>
-                  <strong className="ds-dash-kpi-value">{metrics.openHighRisk.displayValue}</strong>
-                  <span className="ds-dash-kpi-meta">
-                    已确认 {metrics.confirmedFindingCount} · 总发现 {overview.totals.findings}
-                    {ops?.findings.coverage ? ` · 覆盖 ${ops.findings.coverage.projects_with_findings}/${ops.findings.coverage.projects} 项目` : ""}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  className={`ds-dash-kpi-card${blockerFocusCount > 0 || metrics.outsideWindowFailedJobs > 0 ? " is-danger" : humanFocusCount > 0 || metrics.hasOutsideWindowAttention ? " is-warn" : " is-neutral"}${activeTab === "attention" ? " is-active" : ""}`}
-                  onClick={() => drillToSignals("attention")}
-                >
-                  <span className="ds-dash-kpi-label">
-                    {metrics.attentionWindowPartial ? `待人工与阻塞（最近 ${metrics.jobsLoaded} 条运行）` : "待人工与阻塞"}
-                  </span>
-                  <strong className="ds-dash-kpi-value">{metrics.attentionDisplayValue}</strong>
-                  <span className="ds-dash-kpi-meta">
-                    {metrics.hasOutsideWindowAttention
-                      ? `窗口内 ${allFocusItems.length} · 窗口外更早 ${metrics.outsideWindowAttentionCount} 项未展开`
-                      : `待人工 ${humanFocusCount} · 异常阻塞 ${blockerFocusCount}${metrics.jobsTruncated ? ` · 全量 ${metrics.jobsTotal} 条运行` : " · 点击查看"}`}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  className={`ds-dash-kpi-card${metrics.activeJobCount > 0 ? " is-running" : " is-neutral"}${activeTab === "jobs" && !sliceFilter ? " is-active" : ""}`}
-                  onClick={() => drillToSignals("jobs")}
-                >
-                  <span className="ds-dash-kpi-label">当前执行并发</span>
-                  <strong className="ds-dash-kpi-value">{metrics.activeJobCount}</strong>
-                  <span className="ds-dash-kpi-meta">
-                    待人工 {metrics.waitingHumanCount}
-                    {ops?.jobs.concurrency.global_cap
-                      ? ` · 配额 ${metrics.activeJobCount}/${ops.jobs.concurrency.global_cap} (${Math.round((ops.jobs.concurrency.utilization ?? 0) * 100)}%)`
-                      : ` · 累计运行 ${overview.totals.jobs}`}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  className={`ds-dash-kpi-card${metrics.throughput.failed > 0 ? " is-warn" : metrics.throughput.rateNum != null && metrics.throughput.rateNum >= 0.85 ? " is-live" : " is-neutral"}`}
-                  onClick={() => drillToSignals(
-                    "jobs",
-                    metrics.throughput.failed > 0 ? { group: "jobs", key: "failed", label: "失败" } : null,
-                  )}
-                >
-                  <span className="ds-dash-kpi-label">{metrics.throughput.title}</span>
-                  <strong className="ds-dash-kpi-value">{metrics.throughput.rateText}</strong>
-                  <span className="ds-dash-kpi-meta">
-                    成 {metrics.throughput.succeeded} · 败 {metrics.throughput.failed}
-                    {metrics.throughput.p50Text ? ` · P50 ${metrics.throughput.p50Text}` : ` · 任务 ${overview.totals.tasks}`}
-                  </span>
-                </button>
+            {/* 首屏承接：优先待处理与关键队列 */}
+            {emptyKind !== "no_projects" && metrics && (
+              <div ref={signalsRef}>
+                <DashboardKeySignals
+                  activeTab={activeTab}
+                  onSelectTab={(tab) => {
+                    setUserTab(tab);
+                    setSelectedKpi(tab);
+                    setSliceFilter(null);
+                  }}
+                  sliceFilter={sliceFilter}
+                  onClearSliceFilter={() => setSliceFilter(null)}
+                  ops={ops}
+                  windowSummary={metrics}
+                  findings={findings}
+                  jobs={jobs}
+                  focusItems={allFocusItems}
+                  projects={unifiedProjects}
+                  recentActivity={overview.recent_activity}
+                  inspected={inspected}
+                  onInspect={setInspected}
+                />
               </div>
+            )}
 
-              <div className="ds-dash-board-lead">
-                <article className="ds-dash-panel overview-trend">
-                  <TrendChart days={overview.trend_7d} periods={overview.periods} />
-                </article>
-                <div className="ds-dash-telemetry-col">
-                  <HealthTelemetryStrip
-                    jobs={jobs}
-                    stacked
-                    selectedJobId={inspected?.kind === "job" ? inspected.item.id : null}
-                    onSelectJob={(job) => setInspected({ kind: "job", item: job })}
+            {/* 第二层：近 7 日趋势 + 分段占比分布 + 角色执行排行 */}
+            {emptyKind === "none" && metrics && (
+              <section className="ds-sb-analytics-grid" aria-label="趋势与结构分析">
+                <TrendChart days={overview.trend_7d} periods={overview.periods} />
+                <div className="ds-sb-analytics-side">
+                  <DistributionBreakdownCard
+                    title={ops ? "发现结构" : "状态分布"}
+                    subtitle={
+                      ops?.findings.coverage
+                        ? `覆盖 ${ops.findings.coverage.projects_with_findings}/${ops.findings.coverage.projects} 项目`
+                        : `共 ${overview.totals.findings} 发现`
+                    }
+                    groups={distributionGroups}
+                  />
+                  <RoleExecutionLeaderboard
+                    roles={ops?.jobs.by_role ?? []}
+                    totalFinished={metrics.throughput.finished}
+                    activeRoleKey={sliceFilter?.group === "role" ? sliceFilter.key : null}
+                    onSelectRole={(roleKey) => toggleSliceFilter("role", roleKey, roleKey, "jobs")}
+                    fallbackSlices={toSlices("jobs", overview.distributions.jobs)}
+                    fallbackTitle="运行状态分布"
+                    fallbackTotal={overview.totals.jobs}
+                    activeFallbackKey={sliceFilter?.group === "jobs" ? sliceFilter.key : null}
+                    onSelectFallback={(slice) => toggleSliceFilter("jobs", slice.key, slice.label, "jobs")}
                   />
                 </div>
-              </div>
+              </section>
+            )}
 
-              <div className="dashboard-chart-grid ds-dash-dist-grid">
-                {ops ? (
-                  <DistributionChart
-                    title="发现严重度"
-                    hint="点击筛选下钻"
-                    totalCount={ops.totals.findings}
-                    slices={toSlices("severity", ops.findings.severity)}
-                    activeSliceKey={sliceFilter?.group === "severity" ? sliceFilter.key : null}
-                    onSelectSlice={(slice) => toggleSliceFilter("severity", slice, "high_risk")}
-                  />
-                ) : (
-                  <DistributionChart
-                    title="项目状态"
-                    totalCount={overview.totals.projects}
-                    slices={toSlices("projects", overview.distributions.projects)}
-                  />
-                )}
-                <DistributionChart
-                  title="发现验证"
-                  hint="点击筛选下钻"
-                  totalCount={overview.totals.findings}
-                  slices={toSlices("findings", overview.distributions.findings)}
-                  activeSliceKey={sliceFilter?.group === "findings" ? sliceFilter.key : null}
-                  onSelectSlice={(slice) => toggleSliceFilter("findings", slice, "high_risk")}
-                />
-                <DistributionChart
-                  title="运行状态"
-                  hint="点击筛选下钻"
-                  totalCount={overview.totals.jobs}
-                  slices={toSlices("jobs", overview.distributions.jobs)}
-                  activeSliceKey={sliceFilter?.group === "jobs" ? sliceFilter.key : null}
-                  onSelectSlice={(slice) => toggleSliceFilter("jobs", slice, "jobs")}
-                />
-                <DistributionChart
-                  title="任务状态"
-                  totalCount={overview.totals.tasks}
-                  slices={toSlices("tasks", overview.distributions.tasks)}
-                />
-              </div>
-            </section>
-          )}
+            {/* 底部资源与消耗明细：复用 UsageLedgerBoard 自带收起能力 */}
+            {emptyKind === "none" && <UsageLedgerBoard scope="global" />}
+          </>
+        )}
+      </div>
 
-          {/* 第二层：从数据中发现关键内容（按视角切换 + 分布图切片联动下钻） */}
-          {emptyKind !== "no_projects" && metrics && (
-            <div ref={signalsRef}>
-              <DashboardKeySignals
-                activeTab={activeTab}
-                onSelectTab={(tab) => { setUserTab(tab); setSliceFilter(null); }}
-                sliceFilter={sliceFilter}
-                onClearSliceFilter={() => setSliceFilter(null)}
-                ops={ops}
-                windowSummary={metrics}
-                findings={findings}
-                jobs={jobs}
-                focusItems={allFocusItems}
-                projects={unifiedProjects}
-                recentActivity={overview.recent_activity}
-                onInspect={setInspected}
-              />
-            </div>
-          )}
-
-          {/* 底部资源与消耗明细：复用 UsageLedgerBoard 自带收起能力，避免双层折叠 */}
-          {emptyKind === "none" && <UsageLedgerBoard scope="global" />}
-        </>
-      )}
-
-      {/* 第三层：就地速览抽屉，查看关键内容详情并一键直达所属任务 */}
+      {/* 第三层：就地速览抽屉（保持既有运行详情与异常块，不改后端契约） */}
       <DashboardSignalDrawer inspected={inspected} onClose={() => setInspected(null)} />
     </div>
   );

@@ -176,3 +176,14 @@ test("dark terminal host semantics stay outside the light-theme interaction fix"
   assert.doesNotMatch(cssBlock(".selector-icon"), /#120c0c/);
   assert.doesNotMatch(cssBlock(".selected-modules"), /#0b0d0e/);
 });
+
+test("launch form inputs exclude checkboxes and primary buttons stay centered", () => {
+  assert.doesNotMatch(
+    styles,
+    /\.intent-launch-field\s+input\s*,/,
+    "broad .intent-launch-field input selectors must exclude checkbox/radio inputs",
+  );
+  assert.match(styles, /\.intent-launch-field\s+input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\)/);
+  assert.match(styles, /\.intent-launch-checkbox\s+input\[type="checkbox"\]\s*\{[^}]*width:\s*16px;/);
+  assert.match(cssBlock(".primary-button"), /justify-content:\s*center;/);
+});

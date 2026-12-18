@@ -20,11 +20,6 @@ export interface DashboardSlice {
   color: string;
 }
 
-export interface DonutSegment extends DashboardSlice {
-  dash: number;
-  offset: number;
-}
-
 const PROJECT_LABELS: Record<string, string> = { active: "活跃", archived: "已归档" };
 const SEVERITY_LABELS: Record<string, string> = {
   critical: "严重",
@@ -42,7 +37,7 @@ const FINDING_LABELS: Record<string, string> = {
   false_positive: "已排除",
 };
 const JOB_LABELS: Record<string, string> = {
-  pending: "等待中",
+  pending: "排队中",
   claimed: "已领取",
   provisioning: "准备环境",
   running: "执行中",
@@ -116,31 +111,26 @@ export function toSlices(
     }));
 }
 
-export function donutSegments(slices: readonly DashboardSlice[], circumference: number): DonutSegment[] {
-  const total = slices.reduce((sum, slice) => sum + slice.count, 0);
-  let cursor = circumference * 0.25;
-  return slices.map((slice) => {
-    const dash = total > 0 ? (slice.count / total) * circumference : 0;
-    const offset = cursor;
-    cursor -= dash;
-    return { ...slice, dash, offset };
-  });
+/** 整数型 Y 轴刻度（避免任务/发现数量出现 2.5 等小数刻度）。 */
+export function niceIntegerTicks(max: number, count = 4): number[] {
+  if (!(max > 0)) return [0, 1];
+  const raw = max / Math.max(1, count);
+  const pow = 10 ** Math.floor(Math.log10(raw));
+  const candidate = [1, 2, 3, 4, 5, 10].map((m) => m * pow).find((s) => s >= raw) ?? pow * 10;
+  const step = Math.max(1, Math.ceil(candidate));
+  return Array.from({ length: Math.ceil(max / step) + 1 }, (_, i) => i * step);
 }
 
-export function stackedPercents(slices: readonly DashboardSlice[]): Array<DashboardSlice & { percent: number }> {
-  const total = slices.reduce((sum, slice) => sum + slice.count, 0);
-  return slices.map((slice) => ({
-    ...slice,
-    percent: total > 0 ? (slice.count / total) * 100 : 0,
-  }));
+/** 占比格式化：极小正占比显示 `<0.1%`，避免误报 `0.0%` 或 `1.0%`。 */
+export function formatSharePercent(percent: number): string {
+  if (!Number.isFinite(percent) || percent <= 0) return "0%";
+  if (percent < 0.1) return "<0.1%";
+  if (percent < 0.95) return `${percent.toFixed(1)}%`;
+  return `${Math.round(percent)}%`;
 }
 
 export function trendPeak(days: readonly DashboardPeriodCounts[], metric: keyof DashboardPeriodCounts): number {
-  return Math.max(1, ...days.map(day => day[metric]));
-}
-
-export function trendBarHeight(value: number, peak: number, maxHeight: number): number {
-  return peak > 0 ? (Math.max(0, value) / peak) * maxHeight : 0;
+  return Math.max(1, ...days.map((day) => day[metric]));
 }
 
 export function formatTrendDay(date: string): string {
@@ -148,8 +138,20 @@ export function formatTrendDay(date: string): string {
   return match ? `${Number(match[2])}/${Number(match[3])}` : date;
 }
 
-export function periodHint(today: number, week: number): string {
-  return `今日 ${today} · 近 7 日 ${week}`;
+export function formatFreshClock(iso: string | null | undefined, timeZone?: string): string {
+  if (!iso) return "—";
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return "—";
+  try {
+    return parsed.toLocaleTimeString("zh-CN", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+      ...(timeZone ? { timeZone } : {}),
+    });
+  } catch {
+    return parsed.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+  }
 }
 
 export function formatDurationMs(ms: number | null | undefined): string {
@@ -165,15 +167,16 @@ export function formatDurationMs(ms: number | null | undefined): string {
   return remMin > 0 ? `${hour}h ${remMin}m` : `${hour}h`;
 }
 
-export type DashboardSignalTab = "high_risk" | "attention" | "jobs" | "projects";
+export type DashboardSignalTab = "attention" | "high_risk" | "jobs" | "projects";
 
+/** 状态看板默认优先聚焦需立即介入的待人工与阻塞，其次高危发现、活跃运行与项目工作区。 */
 export function defaultDashboardSignalTab(counts: {
   highRisk: number;
   attention: number;
   notableJobs: number;
 }): DashboardSignalTab {
-  if (counts.highRisk > 0) return "high_risk";
   if (counts.attention > 0) return "attention";
+  if (counts.highRisk > 0) return "high_risk";
   if (counts.notableJobs > 0) return "jobs";
   return "projects";
 }
@@ -191,6 +194,8 @@ export interface DashboardWindowSummary {
   findingsTotal: number;
   findingsTruncated: boolean;
   activeJobCount: number;
+  runningJobCount: number;
+  pendingJobCount: number;
   waitingHumanCount: number;
   confirmedFindingCount: number;
   outsideWindowWaitingHuman: number;
@@ -202,6 +207,8 @@ export interface DashboardWindowSummary {
   attentionWindowPartial: boolean;
   openHighRisk: {
     count: number;
+    criticalCount: number;
+    highCount: number;
     displayValue: string;
     exact: boolean;
     windowPartial: boolean;
@@ -210,12 +217,20 @@ export interface DashboardWindowSummary {
     title: string;
     rateText: string;
     rateNum: number | null;
+    tinyBase: boolean;
+    belowTarget: boolean;
+    gapPp: number | null;
     succeeded: number;
     failed: number;
     finished: number;
     p50Text: string | null;
+    p95Text: string | null;
   };
 }
+
+export const CONCURRENCY_WARN_RATIO = 0.8;
+export const THROUGHPUT_TARGET_RATIO = 0.85;
+export const THROUGHPUT_MIN_SAMPLE = 5;
 
 /**
  * 严格区分服务端同权限全量聚合（overview / ops）与前端有限列表窗口（jobs 最多 200 条、findings 窗口）：
@@ -239,6 +254,8 @@ export function summarizeDashboardMetrics(input: {
     ?? bucketCount(overview.distributions.jobs, ["pending", "claimed", "provisioning", "running", "waiting_human"]);
   const waitingHumanCount = ops?.jobs.concurrency.waiting_human
     ?? bucketCount(overview.distributions.jobs, ["waiting_human"]);
+  const pendingJobCount = bucketCount(overview.distributions.jobs, ["pending"]);
+  const runningJobCount = Math.max(0, activeJobCount - waitingHumanCount - pendingJobCount);
   const confirmedFindingCount = bucketCount(verifyBuckets, ["confirmed"]);
 
   const serverWaitingHumanJobs = bucketCount(overview.distributions.jobs, ["waiting_human"]);
@@ -264,19 +281,29 @@ export function summarizeDashboardMetrics(input: {
 
   const openHighRisk = (() => {
     if (ops?.findings.open_high_risk) {
+      const items = ops.findings.open_high_risk.items;
+      const criticalCount = items.filter((item) => item.severity.toLowerCase() === "critical").length;
+      const highCount = items.filter((item) => item.severity.toLowerCase() === "high").length;
       return {
         count: ops.findings.open_high_risk.total,
+        criticalCount,
+        highCount,
         displayValue: String(ops.findings.open_high_risk.total),
         exact: true,
         windowPartial: false,
       };
     }
-    const loadedHighRisk = findings.filter(
+    const loadedHighRiskItems = findings.filter(
       (f) => ["critical", "high"].includes((f.severity ?? "").toLowerCase()) && f.disposition !== "false_positive",
-    ).length;
+    );
+    const criticalCount = loadedHighRiskItems.filter((f) => (f.severity ?? "").toLowerCase() === "critical").length;
+    const highCount = loadedHighRiskItems.filter((f) => (f.severity ?? "").toLowerCase() === "high").length;
+    const loadedHighRisk = loadedHighRiskItems.length;
     if (findingsTruncated) {
       return {
         count: loadedHighRisk,
+        criticalCount,
+        highCount,
         displayValue: loadedHighRisk > 0 ? `${loadedHighRisk}+` : "未全量加载",
         exact: false,
         windowPartial: true,
@@ -284,39 +311,66 @@ export function summarizeDashboardMetrics(input: {
     }
     return {
       count: loadedHighRisk,
+      criticalCount,
+      highCount,
       displayValue: String(loadedHighRisk),
       exact: true,
       windowPartial: false,
     };
   })();
 
+  const buildThroughput = (
+    title: string,
+    succeeded: number,
+    failed: number,
+    finished: number,
+    rateNum: number | null,
+    p50Ms: number | null,
+    p95Ms: number | null,
+  ) => {
+    const tinyBase = finished > 0 && finished < THROUGHPUT_MIN_SAMPLE;
+    const ratePct = rateNum != null ? Math.round(rateNum * 100) : null;
+    const rateText = finished === 0 || rateNum == null
+      ? "—"
+      : tinyBase
+        ? `样本 ${finished}`
+        : `${ratePct}%`;
+    const belowTarget = !tinyBase && rateNum != null && rateNum < THROUGHPUT_TARGET_RATIO;
+    const gapPp = belowTarget && ratePct != null ? Math.max(1, Math.round(THROUGHPUT_TARGET_RATIO * 100) - ratePct) : null;
+    return {
+      title,
+      rateText,
+      rateNum,
+      tinyBase,
+      belowTarget,
+      gapPp,
+      succeeded,
+      failed,
+      finished,
+      p50Text: p50Ms != null ? formatDurationMs(p50Ms) : null,
+      p95Text: p95Ms != null ? formatDurationMs(p95Ms) : null,
+    };
+  };
+
   const throughput = (() => {
     if (ops?.jobs.throughput) {
       const t = ops.jobs.throughput;
-      return {
-        title: "近 7 日执行通过率",
-        rateText: t.success_rate == null ? "暂无终态" : `${Math.round(t.success_rate * 100)}%`,
-        rateNum: t.success_rate,
-        succeeded: t.succeeded,
-        failed: t.failed,
-        finished: t.finished,
-        p50Text: ops.jobs.duration.p50_ms != null ? formatDurationMs(ops.jobs.duration.p50_ms) : null,
-      };
+      return buildThroughput(
+        "近 7 日通过率",
+        t.succeeded,
+        t.failed,
+        t.finished,
+        t.success_rate,
+        ops.jobs.duration.p50_ms,
+        ops.jobs.duration.p95_ms,
+      );
     }
     const succeeded = bucketCount(overview.distributions.jobs, ["succeeded", "completed"]);
     const failed = serverFailedJobs;
     const cancelled = bucketCount(overview.distributions.jobs, ["cancelled"]);
     const finished = succeeded + failed + cancelled;
     const rateNum = finished > 0 ? succeeded / finished : null;
-    return {
-      title: "全量终态通过率",
-      rateText: rateNum == null ? "暂无终态" : `${Math.round(rateNum * 100)}%`,
-      rateNum,
-      succeeded,
-      failed,
-      finished,
-      p50Text: null,
-    };
+    return buildThroughput("全量终态通过率", succeeded, failed, finished, rateNum, null, null);
   })();
 
   return {
@@ -327,6 +381,8 @@ export function summarizeDashboardMetrics(input: {
     findingsTotal,
     findingsTruncated,
     activeJobCount,
+    runningJobCount,
+    pendingJobCount,
     waitingHumanCount,
     confirmedFindingCount,
     outsideWindowWaitingHuman,
