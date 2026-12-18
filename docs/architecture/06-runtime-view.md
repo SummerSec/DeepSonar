@@ -1,7 +1,7 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2026-12-16
+> 同步日期：2026-12-18
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -274,6 +274,10 @@ Pi RPC 的单次模型错误先等待同进程内部重试与 `agent_settled`，
 #### Pi 请求失败诊断与恢复分类（#1083）
 
 Pi 请求包装层保留有界、允许名单化的错误来源与阶段，区分 allowance、SDK 与内核 no-start 见证查询。错误类别不授予恢复权；已接受完成仍仅由私有宿主身份证明，取消、权限、预算、partial/unknown 或缺少见证均停止。SDK 内恢复沿用原 live owner、冻结预算与持久 `not_started` 见证，不得借恢复分类触发额外 CLI 进程重启；诊断不输出异常原文、URL、凭据或堆栈。详见[CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pi-请求失败诊断与分类1083)。
+
+#### 工具轮次间的自动压缩（#1686）
+
+[运行器](../../packages/runtime-sandbox/src/runtime-agent.ts)在原会话内区分可选摘要流中断和进程终止。[观察逻辑](../../packages/runtime-sandbox/src/pi-auto-compaction.ts)只在成功工具轮后匹配一次阈值压缩的特定错误，保留原生下一轮的输入通道。等待期间沿用原租约、预算、网关准入和完成门。没有新指令、额外重试或压缩成功回执，未决效果仍须对账。详见[适配器专题](../AGENT_CLI_RUNTIME_ADAPTERS.md)。
 
 #### Pi 预算与截断恢复（#958）
 
