@@ -54,6 +54,22 @@ test("校准组在读取留出结果前验证覆盖范围，未标注的领域�
 
 type Decision = { expected: readonly string[] | null; actual: readonly string[] };
 
+// 每份有正例的文件只计一次。只猜中一项、额外多猜一项都不算整份匹配。
+function scoreFiles(cases: Decision[]) {
+  let positives = 0, exact = 0, multi = 0, multiExact = 0;
+  for (const { expected, actual } of cases) {
+    if (!expected?.length) continue;
+    positives++;
+    const match = actual.length === expected.length && expected.every((v) => actual.includes(v));
+    if (match) exact++;
+    if (expected.length > 1) {
+      multi++;
+      if (match) multiExact++;
+    }
+  }
+  return { positives, exact, multi, multiExact };
+}
+
 function score(cases: Decision[], value: string) {
   let known = 0, tp = 0, fp = 0, fn = 0, abstain = 0;
   for (const { expected, actual } of cases) {
@@ -80,6 +96,37 @@ test("多领域逐项计分，未知不计分，明确不适用计误报，错�
   ], "web"), { known: 4, tp: 1, fp: 1, fn: 2, abstain: 1 });
   assert.equal(rate(0, 0), "—");
   assert.equal(rate(0, 4), "0.0%");
+});
+
+test("按文件计分忽略顺序，部分命中、多选和空建议均不算整份匹配", () => {
+  assert.deepEqual(scoreFiles([
+    { expected: ["web", "mobile"], actual: ["mobile", "web"] },
+    { expected: ["web", "mobile"], actual: ["mobile"] },
+    { expected: ["web"], actual: ["mobile", "web"] },
+    { expected: ["web"], actual: [] },
+    { expected: ["web"], actual: ["web"] },
+    { expected: null, actual: ["web"] },
+    { expected: [], actual: [] },
+  ]), { positives: 5, exact: 2, multi: 2, multiExact: 1 });
+});
+
+test("补充正例单独验证跨领域声明，更正一个领域后保留另一个领域的建议", async () => {
+  // 固定留出组的多领域标注依赖模拟产品背景。另测文件自己声明适用范围，不回填留出组。
+  for (const platforms of [["web", "android"], ["ios", "web"], ["ios", "android", "web"]]) {
+    const expo = { name: "图书馆", slug: "library", platforms };
+    const observed = await inspectAsset(Buffer.from(JSON.stringify({ expo })));
+    assert.ok(observed);
+    const initial = effectiveSelection(observed, {});
+    assert.deepEqual(initial.domains, []);
+    assert.deepEqual(initial.suggestions.domains, ["web", "mobile"]);
+    const accepted = effectiveSelection(observed, { domains: { add: ["mobile"], remove: [] } });
+    assert.deepEqual(accepted.domains, ["mobile"]);
+    assert.deepEqual(accepted.suggestions, { ...initial.suggestions, domains: ["web"] });
+    const excluded = effectiveSelection(observed, { domains: { add: [], remove: ["web"] } });
+    assert.deepEqual(excluded.domains, []);
+    assert.deepEqual(excluded.suggestions, { ...initial.suggestions, domains: ["mobile"] });
+    assert.deepEqual(effectiveSelection(observed, {}), initial);
+  }
 });
 
 function changes<T extends string>(expected: T[] | null, suggested: T[]) {
@@ -125,6 +172,13 @@ test("模拟留出集分别评测建议和确定值，模拟更正不回填自�
       const subset = results.filter(({ sample }) => group === "全部" || sample.group === group);
       for (const facet of assetFacets) {
         const cases = subset.map((r) => ({ expected: r.sample.labels[facet], actual: r[output][facet] }));
+        if (group === "全部") {
+          const { positives, exact, multi, multiExact } = scoreFiles(cases);
+          const title = output === "suggestions" ? "建议" : "确定";
+          const dimension = { domains: "领域", kinds: "资料类型", platforms: "平台" }[facet];
+          const multiple = multi ? `${multiExact}/${multi}` : "无样本";
+          t.diagnostic(`${title} · ${dimension} · 正例文件完全匹配 ${exact}/${positives} 份，其中多值文件 ${multiple}`);
+        }
         for (const value of categories[facet]) {
           const { known, tp, fp, fn, abstain } = score(cases, value);
           const positives = tp + fn;
