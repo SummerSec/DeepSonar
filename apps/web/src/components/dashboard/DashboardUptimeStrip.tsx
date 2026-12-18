@@ -203,7 +203,7 @@ export function DashboardUptimeStrip({
               onBlur={(event) => {
                 if (!job || !event.currentTarget.isConnected || buttonMapRef.current.get(job.id) !== event.currentTarget) return;
                 const next = event.relatedTarget as Node | null;
-                if (next && groupRef.current?.contains(next)) return;
+                if (next instanceof HTMLButtonElement && next.dataset.jobId && groupRef.current?.contains(next)) return;
                 focusedJobIdRef.current = null;
                 setScrubJobId(null);
                 setHandoffNotice(null);

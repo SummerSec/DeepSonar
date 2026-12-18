@@ -179,6 +179,19 @@ test("DashboardUptimeStrip keeps focus on the same Job across background inserts
     assert.equal(doc.activeElement, outsideBtn);
     await renderWith(afterInsert);
     assert.equal(doc.activeElement, outsideBtn, "background refresh must never steal focus from outside control");
+
+    // 场景 5：用户点击运行条容器空白间隙（焦点落到 tabIndex=-1 的 groupRef 本身）后，后台刷新不得抢回旧柱条焦点。
+    const barBtnAgain = doc.querySelector<HTMLButtonElement>(`button[data-job-id="${job10Id}"]`)!;
+    const groupEl = doc.querySelector<HTMLDivElement>(".ds-sb-ubars")!;
+    await act(async () => { barBtnAgain.focus(); });
+    assert.equal((doc.activeElement as HTMLElement | null)?.dataset.jobId, job10Id);
+    await act(async () => {
+      barBtnAgain.dispatchEvent(new env.dom.window.FocusEvent("blur", { bubbles: true, relatedTarget: groupEl }));
+      groupEl.focus();
+    });
+    assert.equal(doc.activeElement, groupEl);
+    await renderWith([...afterInsert, makeJob(27, { status: "running", finished_at: null })]);
+    assert.equal(doc.activeElement, groupEl, "background refresh must not steal focus back after clicking strip container gap");
   } finally {
     await act(async () => root.unmount());
     env.restore();
