@@ -904,74 +904,6 @@
   box-shadow: 0 14px 32px var(--glass-shadow);
 }
 
-/* 14. 服务可用性 24 柱状条与容器健康网格 */
-.ds-telemetry-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-  gap: 14px;
-}
-.ds-telemetry-card {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 16px 18px;
-  border-radius: 18px;
-  border: 1px solid var(--line);
-  background: var(--panel-raised);
-}
-.ds-uptime-bars {
-  display: grid;
-  grid-template-columns: repeat(24, minmax(0, 1fr));
-  gap: 4px;
-  align-items: end;
-  height: 34px;
-}
-.ds-uptime-bar {
-  height: 100%;
-  border-radius: 4px;
-  border: 0;
-  padding: 0;
-  background: var(--surface-control);
-  cursor: pointer;
-  transition: transform 130ms var(--ease-snap), filter 130ms var(--ease-decel);
-}
-.ds-uptime-bar:hover,
-.ds-uptime-bar:focus-visible,
-.ds-uptime-bar.is-active {
-  transform: scaleY(1.12);
-  filter: brightness(1.15);
-  outline: none;
-}
-.ds-uptime-bar.is-ok { background: var(--badge-success); }
-.ds-uptime-bar.is-warn { background: var(--badge-warn); }
-.ds-uptime-bar.is-failed { background: var(--badge-failed); }
-.ds-uptime-bar.is-running { background: var(--badge-running); }
-
-.ds-pod-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(22px, 1fr));
-  gap: 6px;
-}
-.ds-pod-cell {
-  aspect-ratio: 1;
-  border-radius: 6px;
-  border: 1px solid var(--line);
-  background: var(--surface-control);
-  cursor: pointer;
-  transition: transform 130ms var(--ease-snap), border-color 130ms var(--ease-decel);
-}
-.ds-pod-cell:hover,
-.ds-pod-cell:focus-visible,
-.ds-pod-cell.is-active {
-  transform: scale(1.12);
-  border-color: var(--text);
-  outline: none;
-}
-.ds-pod-cell.is-ok { background: color-mix(in srgb, var(--badge-success) 75%, transparent); }
-.ds-pod-cell.is-running { background: color-mix(in srgb, var(--badge-running) 80%, transparent); }
-.ds-pod-cell.is-warn { background: color-mix(in srgb, var(--badge-warn) 80%, transparent); }
-.ds-pod-cell.is-failed { background: color-mix(in srgb, var(--badge-failed) 82%, transparent); }
-
 /* 15. 危险操作二步确认条 */
 .ds-danger-arm {
   display: flex;
@@ -1022,9 +954,7 @@ html[data-effect="weak"] .ds-glide-tooltip {
   .ds-split-grip,
   .app-toast-stack.is-stacked .app-toast,
   .ds-glide-tooltip,
-  .ds-segbar-slice,
-  .ds-uptime-bar,
-  .ds-pod-cell {
+  .ds-segbar-slice {
     transition: none !important;
   }
 }

@@ -680,6 +680,97 @@ test("#1545 Pi 正常输出回合重置连续 thinking_only 计数，跨回合�
   assert.equal(result.text, "final-done");
 });
 
+const toolTurn = {
+  role: "assistant", stopReason: "toolUse",
+  content: [{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "sample.txt" } }],
+};
+const completed = { type: "turn_end", message: toolTurn,
+  toolResults: [{ role: "toolResult", toolCallId: "call-1", isError: false }] };
+const threshold = { type: "compaction_start", reason: "threshold" };
+const summaryFailure = (kind = "Summarization") => ({
+  type: "compaction_end", reason: "threshold", aborted: false, willRetry: false,
+  errorMessage: `Auto-compaction failed: ${kind} failed: Error reading response: malformed server-sent event JSON.`,
+});
+const nextTurn = { type: "turn_start" };
+const settled = { type: "agent_settled", aborted: false };
+const reply = { type: "message_end", message: successMessage };
+
+for (const kind of ["Summarization", "Turn prefix summarization"]) {
+  test(`#1686 Pi retains its native turn after ${kind} breaks, without a second prompt`, async () => {
+    const { runtime, processes } = fakeRuntime({ turnFrames: [[
+      { type: "message_end", message: toolTurn },
+      { type: "tool_execution_start", toolCallId: "call-1", toolName: "read", args: {} },
+      { type: "tool_execution_end", toolCallId: "call-1", toolName: "read", isError: false, result: "sample" },
+      completed, threshold, summaryFailure(kind), nextTurn, reply, settled,
+    ]] });
+    const events: Record<string, unknown>[] = [];
+    const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "original",
+      completionGate: () => events.some(event => event.code === "PI_AUTO_COMPACTION_TURN_CONTINUED"),
+      onEvent: e => events.push(e) });
+    assert.equal(result.terminalOutcome, "success");
+    assert.equal(result.text, "recovered");
+    assert.equal(processes.length, 1);
+    assert.deepEqual(processes[0]!.commands.map(c => c.type), ["get_state", "prompt"]);
+    assert.equal(events.filter(e => e.type === "tool.call.started").length, 1);
+    assert.equal(events.filter(e => e.type === "context.compacted").length, 0);
+    assert.equal(events.filter(e => e.code === "PI_AUTO_COMPACTION_STREAM_INTERRUPTED").length, 1);
+  });
+}
+
+test("#1686 a valid subsequent tool turn is progress, but cannot renew the one interruption allowance", async () => {
+  const frames = [completed, threshold, summaryFailure(), nextTurn, { type: "message_end", message: toolTurn },
+    completed, threshold, summaryFailure("Turn prefix summarization"), nextTurn, reply, settled];
+  const { runtime, processes } = fakeRuntime({ turnFrames: [frames] });
+  const codes: unknown[] = [];
+  const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "original",
+    completionGate: () => false, onEvent: e => { if (e.code) codes.push(e.code); } });
+  assert.equal(result.terminalOutcome, "failure");
+  assert.match(result.error ?? "", /Turn prefix summarization/);
+  assert.equal(processes[0]!.commands.length, 2);
+  assert.deepEqual(codes, ["PI_AUTO_COMPACTION_STREAM_INTERRUPTED", "PI_AUTO_COMPACTION_TURN_CONTINUED"]);
+});
+
+test("#1686 a native reply after interrupted compaction still needs the normal completion gate", async () => {
+  const { runtime, processes } = fakeRuntime({ turnFrames: [
+    [completed, threshold, summaryFailure(), nextTurn, reply, settled],
+    [reply, settled],
+  ] });
+  const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "initial",
+    nudgeMessage: "ordinary completion check", completionGate: () => processes[0]!.commands.length === 3 });
+  assert.equal(result.terminalOutcome, "success");
+  assert.equal(processes[0]!.commands[2]?.message, "ordinary completion check");
+});
+
+const failedSummary = summaryFailure();
+for (const [scenario, frames, expected] of [
+  ["no paired start", [completed, failedSummary, nextTurn, reply, settled], /Auto-compaction failed/],
+  ["stale response", [completed, threshold, failedSummary, reply, settled], /Auto-compaction failed/],
+  ["incomplete tool", [completed, threshold, failedSummary, nextTurn, { type: "message_end",
+    message: { ...toolTurn, content: [{ type: "toolCall", name: "read" }] } }, settled], /Auto-compaction failed/],
+  ["no turn", [completed, threshold, failedSummary, settled], /Auto-compaction failed/],
+  ["no new response", [completed, threshold, failedSummary, nextTurn, settled], /Auto-compaction failed/],
+  ["no tool receipt", [{ ...completed, toolResults: [] }, threshold, failedSummary, nextTurn, reply, settled], /Auto-compaction failed/],
+  ["wrong tool", [{ ...completed, toolResults: [{ ...completed.toolResults[0], toolCallId: "other" }] }, threshold, failedSummary, nextTurn, reply, settled], /Auto-compaction failed/],
+  ["manual", [completed, threshold, { ...failedSummary, reason: "manual" }, nextTurn, reply, settled], /Auto-compaction failed/],
+  ["overflow", [completed, threshold, { ...failedSummary, reason: "overflow" }, nextTurn, reply, settled], /Auto-compaction failed/],
+  ["aborted", [completed, threshold, { ...failedSummary, aborted: true }, nextTurn, reply, settled], /aborted/],
+  ["terminal", [completed, { type: "agent_end" }, threshold, failedSummary, nextTurn, reply, settled], /Auto-compaction failed/],
+  ["native retry", [completed, threshold, { ...failedSummary, willRetry: true }, nextTurn, reply, settled], /Auto-compaction failed/],
+  ["other error", [completed, threshold, { ...failedSummary, errorMessage: "Auto-compaction failed: 403" }, nextTurn, reply, settled], /403/],
+  ["thinking", [completed, threshold, failedSummary, nextTurn, { type: "message_end", message: thinkingWithRawXmlMessage }, settled], /Auto-compaction failed/],
+  ["subsequent failure", [completed, threshold, failedSummary, nextTurn, { type: "message_end",
+    message: { ...failedMessage, errorMessage: "403 Forbidden" } }, settled], /403 Forbidden/],
+  ["cancelled", [completed, threshold, failedSummary, nextTurn, { ...settled, aborted: true }], /Pi agent aborted/],
+] as const) {
+  test(`#1686 no false success or extra input on ${scenario}`, { timeout: 5000 }, async () => {
+    const { runtime, processes } = fakeRuntime({ turnFrames: [frames] });
+    const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "original", completionGate: () => false });
+    assert.equal(result.terminalOutcome, "failure");
+    assert.match(result.error ?? "", expected);
+    assert.equal(processes[0]!.commands.length, 2);
+  });
+}
+
 test("#1545 Pi 未解决的上游模型错误不被 thinking_only 纠偏掩盖，只读会话不触发纠偏", { timeout: 5_000 }, async () => {
   const { runtime, processes } = fakeRuntime({
     turnFrames: [[

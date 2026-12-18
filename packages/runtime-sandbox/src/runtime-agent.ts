@@ -1327,7 +1327,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   const adapterState: AdapterRuntimeState = {
     sessionId: importedSession?.sessionId ?? spec.contextIdentity?.session_id,
     sessionFile: importedSessionFile ?? spec.contextIdentity?.session_file,
-    finalText: undefined as string | undefined,
+    piAutoCompaction: spec.provider === "pi" && !spec.readOnlyConversation && spec.completionGate ? {} : undefined,
     model: spec.dshProvider?.model ?? spec.model,
     modelProvider: spec.dshProvider?.provider,
     cwd: "/workspace",

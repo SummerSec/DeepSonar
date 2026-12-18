@@ -7,6 +7,7 @@ import type { RuntimeHost, RuntimeProcess } from "./runtime-host.js";
 import { PI_MEMORY_IMAGE_GUARD_SOURCE } from "./pi-memory-image-guard.js";
 import { isPiObservationalMemoryCustomType, redactPiObservationalMemoryText } from "@deepsonar/shared-types";
 import { isPiObservationalMemoryExpectedWorkerFailure } from "./pi-observational-memory.js";
+import { confirmNativeTurn, observeAutoCompaction, type PiAutoCompaction } from "./pi-auto-compaction.js";
 import { isCorrectablePiCompactionError } from "./pi-length-recovery.js";
 import { PI_MAIN_REQUEST_BUDGET_PATH } from "./pi-main-request-budget.js";
 import { modelRequestPolicyCommand } from "./model-request-policy.js";
@@ -148,6 +149,7 @@ export interface AdapterRuntimeState {
   dshChildParents?: Map<string, string>;
   dshActiveChildren?: Set<string>;
   failed?: boolean;
+  piAutoCompaction?: PiAutoCompaction;
   piLengthTruncated?: boolean;
   /** Model-message rejection awaiting native retry or settlement; never a hard runtime failure. */
   piPendingMessageError?: Record<string, unknown>;
@@ -533,6 +535,12 @@ function decodePi(line: Record<string, unknown>, state: AdapterRuntimeState): Re
     state.runnerErrorSource = runnerErrorSource;
     return [{ ...event, ...(runnerErrorSource ? { runnerErrorSource } : {}) }];
   };
+  const automatic = state.piAutoCompaction;
+  if (automatic && !state.failed && !state.piLengthTruncated && !state.piPendingMessageError
+    && observeAutoCompaction(automatic, line)) {
+    return [...contextObservationFromProviderLine(line),
+      { type: "runtime.diagnostic", code: "PI_AUTO_COMPACTION_STREAM_INTERRUPTED" }];
+  }
   if (type === "compaction_end" && line.aborted === true) return fail("Pi context compaction aborted", "process");
   if (type === "compaction_end" && line.result === null && !state.piLengthTruncated) return fail("Pi context compaction failed");
   if (type === "compaction_end" && !line.result && typeof line.errorMessage === "string"
@@ -641,12 +649,20 @@ function decodePi(line: Record<string, unknown>, state: AdapterRuntimeState): Re
       }
     }
     state.piPendingMessageError = undefined;
-    return unseen ? [{ type: "assistant", message: { content: [{ type: "text", text: unseen }] } }] : [];
+    const events: Record<string, unknown>[] = unseen ? [{ type: "assistant", message: { content: [{ type: "text", text: unseen }] } }] : [];
+    if (automatic && confirmNativeTurn(automatic, message)) {
+      events.push({ type: "runtime.diagnostic", code: "PI_AUTO_COMPACTION_TURN_CONTINUED" });
+    }
+    return events;
   }
   if (type === "agent_settled") {
     if (line.aborted === true) return fail("Pi agent aborted", "process");
     if (state.failed) return [{ type: "result", subtype: "error", is_error: true, result: state.errorDetail ?? "Pi runtime failed",
       ...(state.runnerErrorSource ? { runnerErrorSource: state.runnerErrorSource } : {}) }];
+    if (automatic?.pending) {
+      const nextError = state.piPendingMessageError?.result;
+      return fail(typeof nextError === "string" ? nextError : automatic.pending, "process");
+    }
     if (state.piPendingMessageError) return [state.piPendingMessageError];
     return [{ type: "agent_settled", session_id: state.sessionId, session_file: state.sessionFile, result: state.finalText ?? "",
       ...(state.piLengthTruncated ? { truncated: true, stop_reason: "length" } : {}) }];

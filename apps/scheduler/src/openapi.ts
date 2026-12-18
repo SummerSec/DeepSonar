@@ -1710,6 +1710,16 @@ const OPS: Op[] = [
         type: "object",
         required: ["human_request", "human_continuation"],
         properties: {
+          gateway_stream_diagnostic: {
+            type: "object", nullable: true,
+            description: "同一次执行末次主请求的只读观测。仅跳过已确认的观察记忆请求，身份不明或审计无法唯一匹配时返回未知。HTTP 为网关所见，可能已由适配器转换。排队信号不能证明请求受理、执行、计费或允许重试。",
+            properties: {
+              match_status: { type: "string", enum: ["matched", "unknown"] },
+              category: { type: "string", enum: ["upstream_queue_reported", "upstream_error", "stream_truncated", "malformed_json", "other_stream_diagnostic", "unknown"] },
+              http_status: { type: "integer", nullable: true },
+              client_error_category: { type: "string", enum: ["malformed_sse_json", "compaction_failed", "runner_error", "none"] },
+            },
+          },
           device_binding: {
             type: "object",
             description: "#1211 设备绑定诊断：区分未声明需求、申请未发生、角色无需设备、已申请但未记录租约、设备失败码导致的申请失败、非设备 provision 失败的可疑未记录、有租约但无连接结果，并按 Attempt 分档（最多 20 个 Attempt、32 条租约，超出显式截断）。acquire_failed 只认 job_attempts.outcome_json.reason 里的设备失败码，不从「Attempt 失败」反推调用过 broker；lease_unrecorded 覆盖 job_attempts.status 中除 active 外的全部终态（succeeded/failed/timeout/orphan/cancelled/interrupted/unknown）与带错误记录的无租约情形，终态原因不复读原文。只读投影，不申请租约、不改调度判断；connection_result_recorded 为 false 时不得解释为连接失败。",
@@ -1873,7 +1883,7 @@ const OPS: Op[] = [
                     required: ["status", "code", "body_state", "at"],
                     properties: {
                       status: { type: "integer", minimum: 100, maximum: 599 },
-                      code: { type: "string", enum: ["gateway_upstream_rejected", "gateway_upstream_unavailable"] },
+                      code: { type: "string", enum: ["gateway_upstream_rejected", "gateway_upstream_unavailable", "gateway_upstream_queue_reported"] },
                       body_state: { type: "string", enum: ["observed", "not_counted", "incomplete"] },
                       caller_request_id: { type: "string", format: "uuid", nullable: true },
                       attempt_id: { type: "string", format: "uuid", nullable: true },

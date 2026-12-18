@@ -275,6 +275,10 @@ Pi RPC 的单次模型错误先等待同进程内部重试与 `agent_settled`，
 
 Pi 请求包装层保留有界、允许名单化的错误来源与阶段，区分 allowance、SDK 与内核 no-start 见证查询。错误类别不授予恢复权；已接受完成仍仅由私有宿主身份证明，取消、权限、预算、partial/unknown 或缺少见证均停止。SDK 内恢复沿用原 live owner、冻结预算与持久 `not_started` 见证，不得借恢复分类触发额外 CLI 进程重启；诊断不输出异常原文、URL、凭据或堆栈。详见[CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pi-请求失败诊断与分类1083)。
 
+#### 工具轮次间的自动压缩（#1686）
+
+[运行器](../../packages/runtime-sandbox/src/runtime-agent.ts)在原会话内区分可选摘要流中断和进程终止。[观察逻辑](../../packages/runtime-sandbox/src/pi-auto-compaction.ts)只在成功工具轮后匹配一次阈值压缩的特定错误，保留原生下一轮的输入通道。等待期间沿用原租约、预算、网关准入和完成门。没有新指令、额外重试或压缩成功回执，未决效果仍须对账。详见[适配器专题](../AGENT_CLI_RUNTIME_ADAPTERS.md)。
+
 #### Pi 预算与截断恢复（#958）
 
 创建期保留同账号、同模型的 Provider 声明限制与来源（显式配置优先），逐字段冻结 `model_budget` 并投影 Pi `contextWindow` / `maxTokens`；原生 `get_state` 实际限制只并列诊断，不改写快照或额度。`length` 不触发通用完成催促，runner 在精确同 Session 内检查状态后按压力做必要 compact 与短续写，累计恢复次数有界。

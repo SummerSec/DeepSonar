@@ -1819,7 +1819,6 @@ export function registerGateway(app: FastifyInstance): void {
       const hasEntity = req.method !== "HEAD" && status !== 204 && status !== 304;
       const compressed = hasEntity && Boolean(upstream.headers["content-encoding"] && upstream.headers["content-encoding"] !== "identity");
       const observation: Buffer[] = []; let observationBytes = 0;
-      // #1346：上游 >=400 时有界采集未压缩错误体，供结构化摘录（不落正文）。
       // 只累计字节数，不保留上游错误正文（#1346 评审：不持久化上游自由文本）。
       let errorBodyBytes = 0;
       let errorBodyState: "observed" | "not_counted" | "incomplete" = "observed";
@@ -1892,8 +1891,10 @@ export function registerGateway(app: FastifyInstance): void {
         upstream.destroy();
       }
       responseGuard?.destroy();
+      const trusted = scanner.finish();
+      const queueReported = !interrupted && scanner.queueReported(status);
       if (status >= 400) {
-        const code = stableUpstreamCode(status);
+        const code = queueReported ? "gateway_upstream_queue_reported" : stableUpstreamCode(status);
         if (code) {
           // 调用方头是外部可控文本：只保留 UUID 形状，其余不落日志/审计（#1346 人工复核）。
           const detail = { status, code, body_bytes: errorBodyBytes, body_state: errorBodyState,
@@ -1910,7 +1911,6 @@ export function registerGateway(app: FastifyInstance): void {
           }).catch(() => undefined);
         }
       }
-      const trusted = scanner.finish();
       let protocolFailure = false;
       if (workload === "observational_memory") {
         try {
@@ -1936,7 +1936,7 @@ export function registerGateway(app: FastifyInstance): void {
         // Host-owned scope plus a fixed vocabulary projection. No response bytes,
         // arbitrary event/key names or hashes of provider content enter the audit.
         const shape = { job_id: String(jt.job_id), attempt_id: gatewayAttemptId, job_token_id: String(jt.id),
-          effect_id: gatewayEffectId, request_no: requestNo, workload, http_status: status, scan: scanner.diagnostic() };
+          effect_id: gatewayEffectId, request_no: requestNo, workload, http_status: status, ...(queueReported && { queue_reported: true }), scan: scanner.diagnostic() };
         if (Buffer.byteLength(JSON.stringify(shape), "utf8") <= 2048) {
           await recordSystemAudit({ action: "gateway.usage_unconfirmed", projectId: String(jt.project_id),
             resourceType: "job", resourceId: String(jt.job_id), result: "error",

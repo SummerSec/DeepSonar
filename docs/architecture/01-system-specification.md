@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-16
+> 同步日期：2026-12-17
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -193,6 +193,8 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 - **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:unit:runtime-cleanup`、`pnpm ci:unit:runtime-sandbox`、`pnpm ci:integration:dispatch-limits`、`pnpm ci:integration:shared-assets-volume`。
 
 ### FR-JOB-005 未知外部效果禁止重放
+
+#1686（2026-12-18）Pi 工具轮次之间的可选摘要流损坏时，[适配器](../AGENT_CLI_RUNTIME_ADAPTERS.md)在原进程中最多一次等待已由 Pi 自行推进的下一轮。不得追加请求、重放既有操作或据此结清未知效果。无后续有效输出不得判定成功。
 
 议题 #1143 首片补充 [PTY 宿主清理证据](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)。通用对账不以 Attempt 终态证明运行退出，新观察仅在精确 owner、先提交凭据撤销、受管销毁确认后结清原终态 marker。
 
@@ -761,6 +763,8 @@ CLI 启用范围不等于模型默认值；解析继续采用显式任务/Hub �
 Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随 `pnpm ci:unit:capability-pack` / `pnpm ci:integration:recovery`；main 616d7a36 工程验收见[发布基线](../RELEASE_RUNTIME_IMAGES.md#v0615-集成证据与升级边界)；后续 SHA 另验。
 
 ### FR-CRED-003 Model Gateway 唯一出口
+
+[#1665、#1677 失败诊断](../MODEL_GATEWAY_TRANSPARENCY.md#上游-4xx5xx-的平台稳定码审计)区分结构化排队提示、一般拒绝和响应流异常。客户端提示、网关观测及执行与用量结算相互独立，均不授予重放权限。
 
 议题 #1252 的[Responses 完成尾部与结算时序](../MODEL_GATEWAY_TRANSPARENCY.md#responses-完成尾部与结算时序1252)支持已验证最终完成后的单个精确结束标记。未压缩 SSE 的完成块有界保留至原流结束与结算处理，前序字节继续及时转发。异常尾部和未知效果仍拒绝，原始现场帧与最终 SHA Actions 分别核验。
 
