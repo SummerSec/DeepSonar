@@ -85,6 +85,12 @@ pwsh -NoProfile -File .\deploy\deploy.ps1                  # 等价于 up real p
 - **端口范围选择**：首次创建本机服务时，脚本按 Windows 排除端口表选择可用端口段（段内个别端口仍可能被其他进程占用）。
 - **变更端口段与普通发布**：需更换已有服务的端口范围时，请在维护窗口排空任务、移除旧服务后再部署。普通发布不会根据瞬时空闲租约数切换挂载；保留挂载仅避免端口探测误触发切换，其他 Compose 配置或镜像更新仍由 `docker compose up -d` 正常处理。
 
+### 纯 IPv4 Linux 宿主机的 OpenSandbox 配置与 Egress 兼容（#1691）
+
+- **自动检测与配置生成**：在仅启用 IPv4、内核缺失 `/proc/sys/net/ipv6/conf/{all,default,lo}/disable_ipv6`（例如内核参数 `ipv6.disable=1`）的本机 Linux Docker 宿主机上，`deploy.sh up real`、`deploy.sh up worker-join` 与 `deploy.ps1` 首次创建 OpenSandbox 服务时，会自动生成 `deploy/opensandbox/config.runtime-ipv4.toml`（仅将 `[egress].disable_ipv6` 设为 `false`，不修改仓库内的 `config.toml`）并通过 `OPENSANDBOX_CONFIG_FILE` 挂载，随后核验容器内实际生效值；无 Node.js 的最小 Linux 宿主机由 `deploy.sh` 内置 POSIX shell 路径完成同等检测、生成与核验。
+- **双栈宿主与失败关闭**：宿主机内核存在完整 IPv6 sysctl 路径、`/proc/sys/net/ipv4` 不可读、遇到权限错误或目标为远程 Docker 守护进程时，均保持已提交的 `disable_ipv6 = true` 不变；已有运行中 OpenSandbox 容器沿用原挂载，不在忙时重建。显式设置 `OPENSANDBOX_CONFIG_FILE` 时优先生效。
+- **定制 `deepsonar-egress` 镜像兼容**：[`Dockerfile.opensandbox-egress`](../deploy/Dockerfile.opensandbox-egress) 包装 `ip6tables` 与 `nft`，仅在内核存在 `/proc/sys/net/ipv4` 且不存在 `/proc/sys/net/ipv6` 时跳过 `ip6tables` 及 `nft -f -` 中的 `ip6 opensandbox_{dns,mitm}_redirect` 规则行，避免纯 IPv4 内核启动 egress sidecar 时因 `ip6tables` / `ip6` nat 链失败；双栈内核下全部原样透传真程序。
+
 ### Podman 与依赖就绪（#726）
 
 部分 Podman / Compose 组合下，依赖服务的 healthcheck 可能长期停留在 `starting`，导致 `depends_on: service_healthy` 无限阻塞，`web` / `scheduler` 停在 `Created` 且入口端口不可达。部署脚本通过以下参数与门禁收口：

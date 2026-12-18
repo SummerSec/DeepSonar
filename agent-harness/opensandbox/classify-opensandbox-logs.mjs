@@ -42,6 +42,7 @@ export const LOG_ERROR_CODES = Object.freeze({
   SERVICE_EGRESS_NOT_READY: "SERVICE_EGRESS_NOT_READY",
   SERVICE_CONFIG_INVALID: "SERVICE_CONFIG_INVALID",
   SERVICE_SQLITE_ERROR: "SERVICE_SQLITE_ERROR",
+  SERVICE_IPV6_UNAVAILABLE: "SERVICE_IPV6_UNAVAILABLE",
   SERVICE_CONTAINER_START_FAILED: "SERVICE_CONTAINER_START_FAILED",
 });
 
@@ -105,6 +106,11 @@ const SERVICE_STARTUP_RULES = [
   { code: LOG_ERROR_CODES.SERVICE_EGRESS_NOT_READY, pattern: /egress sidecar did not become ready/iu },
   { code: LOG_ERROR_CODES.SERVICE_CONFIG_INVALID, pattern: /ValidationError|failed to load config/iu },
   { code: LOG_ERROR_CODES.SERVICE_SQLITE_ERROR, pattern: /sqlite3\.OperationalError/iu },
+  {
+    code: LOG_ERROR_CODES.SERVICE_IPV6_UNAVAILABLE,
+    pattern:
+      /\/proc\/sys\/net\/ipv6\/[^\n]*no such file or directory|net\.ipv6\.conf\.[^\n]*disable_ipv6[^\n]*(?:no such file or directory|sysctl|error|failed)|ip6tables[^\n]*(?:address family not supported|protocol not supported|table ['"]?nat['"]? is incompatible|can'?t initialize|cannot initialize|failed)|nft (?:dns|transparent) redirect[^\n]*ip6[^\n]*(?:operation not supported|address family not supported|no such file or directory|failed)/iu,
+  },
   {
     code: LOG_ERROR_CODES.SERVICE_CONTAINER_START_FAILED,
     pattern:
