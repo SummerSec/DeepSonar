@@ -92,6 +92,18 @@ test("同一接口定义和服务清单的 JSON、YAML 版本给出相同建议�
   }
 });
 
+test("说明中的 YAML 示例不改变文档类别，完整清单仍可识别", async () => {
+  const example = "apiVersion: v1\nkind: Service\nmetadata: {name: books}\nspec: {ports: [{port: 8080}]}";
+  for (const text of [
+    "# 说明\n\n示例如下\n\n```yaml\n" + example + "\n```",
+    "# 说明\n\n接口节选\nopenapi: 3.1.0\n详见下一节",
+  ]) {
+    assert.deepEqual(await inspectAsset(Buffer.from(text)),
+      { ...unknownAsset(), format: "text", evidence: "markdown", kinds: ["document"] });
+  }
+  assert.equal((await inspectAsset(Buffer.from("# 清单注释\n\n" + example))).evidence, "service");
+});
+
 test("普通说明中的代码示例不能决定整份资料类型，文件开头的独立函数仍给建议", async () => {
   for (const text of [
     "使用说明\nexport function count(xs) { return xs.length }\n以上是计数示例。",

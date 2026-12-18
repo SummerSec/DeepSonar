@@ -50,16 +50,16 @@ function inspectMapping(value: unknown, format: "json" | "yaml"): AssetObservati
 }
 
 // YAML 只接受单份可识别的清单。重复键、别名、未知标签与多文档均不参与判断。
-async function inspectYaml(text: string): Promise<AssetObservations> {
-  const undecided: AssetObservations = { ...unknownAsset(), format: "text" };
+async function inspectYaml(text: string): Promise<AssetObservations | undefined> {
   try {
     const { parseDocument } = await import("yaml");
     const doc = parseDocument(text, { schema: "core", uniqueKeys: true, merge: false, prettyErrors: false });
-    if (doc.errors.length || doc.warnings.length) return undecided;
+    if (doc.errors.length || doc.warnings.length) return;
     const mapping = doc.toJS({ maxAliasCount: 0 });
-    return inspectMapping(mapping, "yaml");
+    if (object(mapping)) return inspectMapping(mapping, "yaml");
   } catch {
-    return undecided;
+    // 整份文本可能是包含 YAML 示例的说明，交给后续文本规则判断。
+    return;
   }
 }
 
@@ -113,7 +113,10 @@ async function inspectContents(bytes: Buffer, maxTextBytes: number): Promise<Ass
         /^Exec=.+$/m.test(text)) return { ...bare, evidence: "desktop_entry", domains: ["desktop"], kinds: ["config"] };
     try { return inspectMapping(JSON.parse(text), "json"); } catch { return bare; }
   }
-  if (/^(?:openapi|swagger|AWSTemplateFormatVersion|apiVersion):(?:\s|$)/m.test(text)) return inspectYaml(text);
+  if (/^(?:openapi|swagger|AWSTemplateFormatVersion|apiVersion):(?:\s|$)/m.test(text)) {
+    const yaml = await inspectYaml(text);
+    if (yaml) return yaml;
+  }
   if (text.startsWith("<") && !text.includes("<!") && /^(?:<\?xml[^>]*>\s*)?<manifest\s/.test(text) &&
       text.includes('xmlns:android="http://schemas.android.com/apk/res/android"') &&
       /<application[\s/>]/.test(text) && text.endsWith("</manifest>")) {
