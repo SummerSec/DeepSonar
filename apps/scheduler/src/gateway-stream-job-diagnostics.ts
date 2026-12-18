@@ -102,6 +102,8 @@ export function classifyGatewayStreamCategory(reason: UsageScanReason): Exclude<
 
 export function classifyClientStreamError(error: unknown): ClientStreamErrorCategory {
   if (typeof error !== "string" || !error.trim()) return "none";
+  // A summary can fail with the same SSE parser error as a main response.
+  if (/Auto-compaction failed: (?:Turn prefix summarization|Summarization) failed:/iu.test(error)) return "compaction_failed";
   if (/malformed server-sent event JSON/iu.test(error)) return "malformed_sse_json";
   if (/compaction/iu.test(error)) return "compaction_failed";
   return "runner_error";

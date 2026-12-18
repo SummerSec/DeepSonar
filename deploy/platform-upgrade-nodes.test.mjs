@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { mkdtemp, readFile, writeFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile, rm, stat, symlink, truncate } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -266,6 +267,73 @@ test('control digest references support bounded registry ports without relaxing 
     const portImages = Object.fromEntries(Object.entries(images).map(([service, ref]) => [service, ref.replace(/^[^/]+/, '127.0.0.1:55000')]));
     assert.deepEqual((await f.runner.prepareControl({...input, images: portImages})).images, portImages);
   } finally { await f.cleanup(); }
+});
+
+test("#1695 isolated worker verifies and restores a real compressed SQLite backup above 1 MiB", async t => {
+  const source = "docker.io/opensandbox/server@sha256:" + "1".repeat(64);
+  const target = "docker.io/opensandbox/server@sha256:" + "2".repeat(64);
+  const volume = await mkdtemp(join(tmpdir(), "worker-sqlite-"));
+  t.after(() => rm(volume, { recursive: true, force: true }));
+  const db = join(volume, "opensandbox.db");
+  execFileSync("python3", ["-c", [
+    "import sqlite3, sys",
+    "db = sqlite3.connect(sys.argv[1])",
+    "db.execute('CREATE TABLE fixture AS SELECT randomblob(1200000) AS payload')",
+    "db.commit()",
+    "db.close()",
+  ].join("\n"), db]);
+  const original = await readFile(db);
+  const f = await fixture("worker", {
+    withPreflight: true, initialOpenSandboxImage: source,
+    opensandboxMounts: [{ Type: "volume", Name: "isolated-data", Destination: "/var/lib/opensandbox" }],
+    onBinaryRun(args, input) {
+      if (args.includes("-czf")) return execFileSync("tar", ["-czf", "-", "-C", volume, "."], { maxBuffer: 4 * 1024 * 1024 });
+      if (args.includes("-tzf")) return execFileSync("tar", ["-tzf", "-"], { input });
+      assert.ok(args.includes("--entrypoint=/app/.venv/bin/python3"));
+      return execFileSync("python3", ["-c", args.at(-1)], {
+        input, env: { ...process.env, OPENSANDBOX_RESTORE_DIR: volume },
+      });
+    },
+  });
+  t.after(f.cleanup);
+  const prepare = () => f.runner.prepareWorker({ ...workerRequest, opensandboxImage: target });
+  const first = await prepare();
+  const archive = join(f.directory, ".upgrade", generation, "opensandbox-data.tar.gz");
+  assert.ok((await stat(archive)).size > 1024 * 1024);
+  await writeFile(db, "post-upgrade data");
+  assert.deepEqual(await prepare(), first);
+  assert.equal(f.binaryCalls.filter(c => c.args.includes("-czf")).length, 1);
+  await f.runner.prepareWorker({ ...workerRequest, generation: "22222222-2222-4222-8222-222222222222",
+    opensandboxImage: source, restoreOpensandboxBackupFromGeneration: generation });
+  assert.deepEqual(await readFile(db), original);
+  assert.equal(f.binaryCalls.filter(c => c.args.includes("--entrypoint=/app/.venv/bin/python3")).length, 1);
+});
+
+test("#1695 invalid worker archive or oversized receipt keeps the worker stopped", async t => {
+  const source = "docker.io/opensandbox/server@sha256:" + "1".repeat(64);
+  const target = "docker.io/opensandbox/server@sha256:" + "2".repeat(64);
+  const f = await fixture("worker", { initialOpenSandboxImage: source,
+    opensandboxMounts: [{ Type: "volume", Name: "isolated-data", Destination: "/var/lib/opensandbox" }] });
+  t.after(f.cleanup);
+  const prepare = () => f.runner.prepareWorker({ ...workerRequest, opensandboxImage: target });
+  await prepare();
+  const dir = join(f.directory, ".upgrade", generation);
+  const archive = join(dir, "opensandbox-data.tar.gz");
+  const receipt = join(dir, "opensandbox-backup.json");
+  const starts = () => f.calls.filter(args => args.includes("up")).length;
+  const before = starts();
+  await truncate(archive, 64 * 1024 * 1024 + 1);
+  await assert.rejects(prepare, /backup file or size/);
+  await assert.rejects(() => f.runner.prepareWorker({ ...workerRequest, generation: "22222222-2222-4222-8222-222222222222",
+    opensandboxImage: source, restoreOpensandboxBackupFromGeneration: generation }), /backup file or size/);
+  await rm(archive);
+  await symlink(receipt, archive);
+  await assert.rejects(prepare, { code: "ELOOP" });
+  await truncate(receipt, 1024 * 1024 + 1);
+  await assert.rejects(prepare, /invalid worker opensandbox backup receipt/);
+  assert.equal(starts(), before);
+  assert.ok(f.rows().every(row => !row.State.Running));
+  assert.ok(!f.binaryCalls.some(c => c.args.includes("--entrypoint=/app/.venv/bin/python3")));
 });
 
 test('worker preparation upgrades OpenSandbox with preflight, backs up and restores data volume on rollback, and verifies image digest', async () => {

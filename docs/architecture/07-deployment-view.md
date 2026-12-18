@@ -1,7 +1,7 @@
 # 07 部署视图
 
 > 状态：**as-built**（#741）。描述生产 Compose、运行时网络、镜像准入、远程 Worker/设备和多副本限制；地址与凭据由部署环境提供。
-> 同步日期：2026-12-18
+> 同步日期：2026-12-19
 
 部署事实来自 `deploy/` 下的 Compose 文件、运行时包和镜像准入代码。下图省略环境变量值、镜像摘要和密钥，仅保留拓扑和连接方向。
 
@@ -63,6 +63,8 @@ flowchart TB
 - **维护期备份隔离**：维护升级在隔离原数据库时停止周期备份；候选验证期间备份卷保持原状，目标或回滚源激活并验证后才按已生效的连接配置恢复备份。
 - **服务访问边界**：Web 仅通过 Scheduler 访问管理接口；Scheduler 连接 PostgreSQL、Silo 和网关代理；`image-admission` 作为独立 Worker 连接同一 PostgreSQL 写入镜像扫描与准入状态，Scheduler 不通过 HTTP 调用它。
 - **沙箱与网络边界**：OpenSandbox 由 `docker-compose.opensandbox.prod.yml` overlay 加入，其管理 API 和凭据由部署环境注入。沙箱 `gateway` / `restricted` 网络由 Scheduler 创建，不能把 Compose 业务网络误当成任务 egress 策略。
+
+远端 Worker 在停服后读取持久卷的压缩归档（#1695）。[受管节点执行器](../../deploy/platform-upgrade-nodes.mjs)对首次写入、同代复核和回滚均使用 64 MiB 上限，配置与回执维持 1 MiB。读取归档时拒绝跟随符号链接，核对常规文件、长度、原代次和 SHA-256，再检查目录项与分阶段恢复结果。校验失败保持停机。
 
 远程执行使用 `docker-compose.worker.yml`：Worker Agent 注册、心跳并按控制面安排运行时；Scheduler 仍拥有 Job/Attempt、token、快照和 settlement。设备使用 `docker-compose.device-broker.yml` 的独立 rig，Broker 通过短期租约和 allowlist 访问设备，Compose 不给容器 USB passthrough 或 privileged 权限。
 

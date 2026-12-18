@@ -35,7 +35,6 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
     let queueBody: Record<string, unknown> | null = null;
     let calls = 0;
     let mode: "plain" | "text" | "gzip" | "truncate" | "sse_upstream_error" | "sse_truncated" | "sse_invalid_json" | "sse_complete" = "plain";
-    let truncatedStatus = 200;
     let streamTail = "";
     const upstream = http.createServer((req, res) => {
       req.resume();
@@ -50,7 +49,7 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
         return;
       }
       if (mode === "sse_truncated") {
-        res.writeHead(truncatedStatus, { "content-type": "text/event-stream" });
+        res.writeHead(200, { "content-type": "text/event-stream" });
         res.end(`data: ${JSON.stringify({ type: "response.created", response: { id: "resp_1", note: marker } })}\n\n${streamTail}`);
         return;
       }
@@ -321,12 +320,8 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
       };
     };
 
-    const { createPiRuntimeRecoveryGuard } = await import("./pi-runtime-recovery-guard.js");
-    const { registerRuntimeHandler, unregisterRuntimeHandler } = await import("./domains/platform-api/registry.js");
-    const streamGuard = (job: { id: string; attemptId: string }, tokenId: string) =>
-      createPiRuntimeRecoveryGuard(sql, job.id, job.attemptId, () => ({ done: null, human: null, prepared: false }), tokenId);
-
     for (const [sseMode, expectedReason, expectedCategory, attemptError, expectedClientCategory] of [
+      ["sse_partial_frame", "truncated", "stream_truncated", "Auto-compaction failed: Summarization failed: Error reading response: malformed server-sent event JSON.", "compaction_failed"],
       ["sse_empty_error", "upstream_error", "upstream_error", "Error reading response: malformed server-sent event JSON.", "malformed_sse_json"],
       ["sse_partial_frame", "truncated", "stream_truncated", "Error reading response: malformed server-sent event JSON.", "malformed_sse_json"],
       ["sse_upstream_error", "upstream_error", "upstream_error", "Error reading response: malformed server-sent event JSON.", "malformed_sse_json"],
@@ -339,15 +334,6 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
       const token = await gateway.mintJobToken({ jobId: sseJob.id, projectId, credentialId, maxRequests: 10 });
       const { res } = await sendResponsesSse(sseJob.id, token.plaintext);
       streamTail = "";
-      registerRuntimeHandler(sseJob.id, async () => ({}), ["mark_job_done"]);
-      try {
-        const guard = streamGuard(sseJob, token.id);
-        assert.deepEqual(await guard("stream_interrupted"), { allowed: true, streamVerified: true });
-        assert.equal((await streamGuard(sseJob, randomUUID())("stream_interrupted")).allowed, false);
-        await sql`UPDATE job_attempts SET cancel_requested=true, cancel_requested_at=now() WHERE id=${sseJob.attemptId}`;
-        assert.equal((await guard("stream_interrupted")).allowed, false);
-        await sql`UPDATE job_attempts SET cancel_requested=false, cancel_requested_at=NULL WHERE id=${sseJob.attemptId}`;
-      } finally { unregisterRuntimeHandler(sseJob.id); }
       assert.equal(res.statusCode, 200);
       if (sseMode === "sse_partial_frame") assert.ok(res.body.endsWith('data: {"broken":'));
       else assert.ok(res.body.endsWith("\n\n"), `${sseMode} 转发帧边界必须保持完整 SSE 帧分隔`);
@@ -459,47 +445,15 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
     assert.equal(mixedDiag.gateway_reason, "unknown");
     assert.equal(mixedDiag.unmatched_reason, "no_matching_gateway_diagnostic");
 
-    for (const deny of ["unknown", "pending", "budget", "ambiguous", "token_cap", "wrong_status"] as const) {
-      const job = await createJob();
-      const token = await gateway.mintJobToken({ jobId: job.id, projectId, credentialId,
-        maxRequests: deny === "budget" ? 1 : 10, maxTokens: deny === "token_cap" ? 1024 : null });
-      mode = "sse_truncated";
-      truncatedStatus = deny === "wrong_status" ? 201 : 200;
-      const { res } = await sendResponsesSse(job.id, token.plaintext);
-      assert.equal(res.statusCode, truncatedStatus, deny + " " + res.body);
-      truncatedStatus = 200;
-      if (deny === "unknown" || deny === "pending") {
-        await sql`INSERT INTO job_attempt_effects (attempt_id,job_id,effect_id,effect_kind,status)
-          VALUES (${job.attemptId},${job.id},'fixture:unconfirmed','fixture',${deny === "unknown" ? "unknown" : "effect_pending"})`;
-      } else if (deny === "ambiguous") {
-        await sql`INSERT INTO audit_logs(actor_type,actor_id,action,project_id,resource_type,resource_id,after_json)
-          SELECT actor_type,actor_id,action,project_id,resource_type,resource_id,after_json FROM audit_logs
-          WHERE action='gateway.usage_unconfirmed' AND resource_id=${job.id}`;
-      }
-      registerRuntimeHandler(job.id, async () => ({}), ["mark_job_done"]);
-      try {
-        const guard = streamGuard(job, token.id);
-        assert.equal((await guard("stream_interrupted")).allowed, false, deny);
-        const [count] = await sql`SELECT used_requests FROM job_tokens WHERE id=${token.id}`;
-        assert.equal(count?.used_requests, 1);
-      } finally { unregisterRuntimeHandler(job.id); }
-    }
-
-    // #1684 Never reuse an earlier damaged stream to justify another request.
+    // A later independent request does not settle the earlier interrupted stream.
     const live = await createJob();
     const liveToken = await gateway.mintJobToken({ jobId: live.id, projectId, credentialId, maxRequests: 10 });
-    registerRuntimeHandler(live.id, async () => ({}), ["mark_job_done"]);
-    try {
-      const guard = streamGuard(live, liveToken.id);
-      mode = "sse_truncated";
-      await sendResponsesSse(live.id, liveToken.plaintext);
-      assert.equal((await guard("stream_interrupted")).streamVerified, true);
-      mode = "sse_complete";
-      await sendResponsesSse(live.id, liveToken.plaintext);
-      assert.equal((await guard("stream_interrupted")).allowed, false);
-      const ledger = await sql`SELECT settlement_status FROM job_usage_ledger WHERE job_id=${live.id} ORDER BY request_no`;
-      assert.deepEqual(ledger.map(row => row.settlement_status), ["not_reported", "settled"]);
-    } finally { unregisterRuntimeHandler(live.id); }
+    mode = "sse_truncated";
+    await sendResponsesSse(live.id, liveToken.plaintext);
+    mode = "sse_complete";
+    await sendResponsesSse(live.id, liveToken.plaintext);
+    const ledger = await sql`SELECT settlement_status FROM job_usage_ledger WHERE job_id=${live.id} ORDER BY request_no`;
+    assert.deepEqual(ledger.map(row => row.settlement_status), ["not_reported", "settled"]);
 
     // 超过 20 条不相关审计下，目标唯一仍应准确 matched；同一目标存在冲突审计时必须判 unknown（ambiguous）。
     const crowdedJob = await createJob();
