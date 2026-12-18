@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { EventEmitter, once } from "node:events";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -369,18 +370,21 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     assert.fail("服务没有在本次运行内补算");
   };
 
-  await t.test("排队只剩一毫秒时仍先保存短文件，空闲后自动补齐建议", async t => {
+  await t.test("排队只剩一毫秒时仍先保存短文件，空闲后自动补齐建议", { timeout: 10_000 }, async t => {
     const { inspectAsset, unknownAsset } = await import("./domains/shared-assets/recognition.js");
     const stop = startAssetClassificationBackfill();
     t.after(stop);
-    const sent: Worker[] = [];
-    const send = t.mock.method(Worker.prototype, "postMessage", function (this: Worker) { sent.push(this); });
+    const events = new EventEmitter();
+    const send = t.mock.method(Worker.prototype, "postMessage", function (this: Worker) { events.emit("sent", this); });
     // 只接管本次识别的时钟，数据库和维护定时器继续使用真实时间。
     let now = 0;
     const timers: { at: number; controller: AbortController }[] = [];
+    const realTimeout = AbortSignal.timeout;
     const clock = t.mock.method(AbortSignal, "timeout", (ms: number) => {
+      if (ms !== 3000) return realTimeout(ms);
       const controller = new AbortController();
       timers.push({ at: now + ms, controller });
+      events.emit("deadline");
       return controller.signal;
     });
     function advance(ms: number) {
@@ -388,15 +392,20 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
       for (const timer of timers) if (timer.at <= now) timer.controller.abort();
     }
     const content = "openapi: 3.1.0\ninfo: {title: 排队, version: '1'}\npaths: {}";
+    const firstSent = once(events, "sent", { signal: t.signal });
     const first = inspectAsset(Buffer.from("先到的文件"));
+    const [parser] = await firstSent;
+    const enqueued = once(events, "deadline", { signal: t.signal });
     const queued = upload("排队.yaml", content);
-    await new Promise<void>(resolve => setImmediate(resolve));
-    assert.equal(sent.length, 1);
+    await enqueued;
+    assert.deepEqual(timers.map(timer => timer.at), [3000, 3000]);
+    assert.equal(send.mock.callCount(), 1);
     advance(2999);
-    sent[0]!.emit("message", unknownAsset());
+    const secondSent = once(events, "sent", { signal: t.signal });
+    parser.emit("message", unknownAsset());
     await first;
-    await new Promise<void>(resolve => setImmediate(resolve));
-    assert.equal(sent.length, 2);
+    await secondSent;
+    assert.equal(send.mock.callCount(), 2);
     advance(1);
     clock.mock.restore();
     send.mock.restore();
@@ -412,6 +421,28 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     const ready = await waitForClassification(id);
     assert.equal(ready.revision, initial.revision + 1);
     assert.deepEqual(ready.suggestions.kinds, ["api"]);
+  });
+
+  await t.test("线程内存超限只记一次，保留原件且不重复补算", async t => {
+    let failed: Worker | undefined;
+    t.after(async () => { await failed?.terminate(); });
+    const failure = Object.assign(new Error("模拟工作线程内存耗尽"), { code: "ERR_WORKER_OUT_OF_MEMORY" });
+    t.mock.method(Worker.prototype, "postMessage", function (this: Worker) {
+      failed = this;
+      queueMicrotask(() => this.emit("error", failure));
+    }, { times: 1 });
+    const file = await upload("超限说明.md", "# 示例\n\n正文");
+    const id = String(file.version_id);
+    const initial = await readClassification(sql, id);
+    assert.equal(initial.observations.evidence, "limit");
+    assert.equal(initial.pending, false);
+    assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
+    assert.deepEqual(await readClassification(sql, id), initial);
+    const original = await app.inject({ method: "GET", url: `/shared-assets/${file.id}/content` });
+    assert.equal(original.statusCode, 200);
+    assert.equal(original.body, "# 示例\n\n正文");
+    const next = await upload("普通说明.md", "# 说明\n\n下一份");
+    assert.equal((await readClassification(sql, String(next.version_id))).observations.evidence, "markdown");
   });
 
   await t.test("解析线程故障不丢原件，新建和更新均自动补算，保留补算前的人工更正", async t => {

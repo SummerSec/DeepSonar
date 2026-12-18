@@ -5,7 +5,7 @@ import { SHARED_ASSET_PREVIEW_MAX_BYTES } from "./preview.js";
 import { ruleModule, unknownAsset } from "./recognition-rules.js";
 
 export { unknownAsset };
-export const ASSET_RULE_REVISION = 6;
+export const ASSET_RULE_REVISION = 7;
 export const ASSET_INSPECTION_MAX_BYTES = 256 * 1024;
 const MAX_PENDING = 8;
 const DEADLINE_MS = 3000;
@@ -30,24 +30,28 @@ function startWorker() {
 async function parse(
   input: Uint8Array<ArrayBuffer>, queueDeadline?: AbortSignal, signal?: AbortSignal,
 ): Promise<AssetObservations | undefined> {
-  // 排队的文件沿用入队时限，不额外等待。只有未排队、独占完整解析预算时才能判断文件超限。
+  // 排队的文件沿用入队时限，不额外等待。只有未排队、独占完整时限时才能判定解析超时。
   const timeout = queueDeadline ?? AbortSignal.timeout(DEADLINE_MS);
   const stop = signal ? AbortSignal.any([timeout, signal]) : timeout;
   if (stop.aborted) return;
+  let parser: Worker | undefined;
   try {
-    const parser = worker ??= startWorker();
+    parser = worker ??= startWorker();
     parser.ref();
     parser.postMessage(input, [input.buffer]);
     const [result] = await once(parser, "message", { signal: stop });
     return result;
-  } catch {
-    const failed = worker;
-    worker = undefined;
-    await failed?.terminate();
-    if (!queueDeadline && timeout.aborted && !signal?.aborted) return limited();
+  } catch (error) {
+    const timedOut = !queueDeadline && timeout.aborted;
+    // 错误事件可能已经清除了全局引用，仍要结束本次解析持有的线程。
+    if (worker === parser) worker = undefined;
+    await parser?.terminate();
+    if (signal?.aborted) return;
+    const outOfMemory = error instanceof Error && "code" in error && error.code === "ERR_WORKER_OUT_OF_MEMORY";
+    if (outOfMemory || timedOut) return limited();
     return;
   } finally {
-    worker?.unref();
+    parser?.unref();
   }
 }
 
