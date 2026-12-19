@@ -143,15 +143,15 @@ test("细粒度权限分裂与隔离：无 findings:read 时彻底隐藏 Finding
   assert.equal(builtForbidden.nodes.some((n) => n.data.kind === "finding"), false);
   const goal = builtForbidden.nodes.find((n) => n.data.kind === "goal");
   assert.equal(goal?.data.kind === "goal" ? goal.data.findingCount : -1, null);
-  // 跨画布条目不出现，敏感 query 不泄漏
+  // 跨画布条目不出现，敏感 query 与未命中公开覆盖模板的未知路径（如 /api/shadow/health）绝不展开为叶节点或泄露到节点数据
   const serialized = JSON.stringify(builtForbidden.nodes);
-  assert.doesNotMatch(serialized, /other-canvas|HIDE_ME|LEAK_TOKEN/);
-  // 分层：/api/orders/{id} 为 coverage_with_traffic，/api/shadow/health 为 traffic_only（不计入覆盖分母）
+  assert.doesNotMatch(serialized, /other-canvas|HIDE_ME|LEAK_TOKEN|shadow\/health/);
+  // 分层：命中已确认公开模板的 /api/orders/{id} 为 coverage_with_traffic；未命中的未知路径仅记入粗粒度统计 trafficOnlyPathCount=1
   const orderNode = builtForbidden.nodes.find((n) => n.data.kind === "surface" && n.data.fullPath === "/api/orders/{id}");
   const shadowNode = builtForbidden.nodes.find((n) => n.data.kind === "surface" && n.data.fullPath === "/api/shadow/health");
   assert.equal(orderNode?.data.kind === "surface" ? orderNode.data.layer : "", "coverage_with_traffic");
-  assert.equal(shadowNode?.data.kind === "surface" ? shadowNode.data.layer : "", "traffic_only");
-  assert.equal(shadowNode?.data.kind === "surface" ? shadowNode.data.subtreeSummary.total : -1, 0);
+  assert.equal(shadowNode, undefined);
+  assert.equal(builtForbidden.stats.trafficOnlyPathCount, 1);
 
   // 有 findings:read 时展示 Finding 节点与焦点高亮，且开启 reduceMotion 时关闭连线动画
   const builtAllowed = buildSurfaceTreeModel({

@@ -167,7 +167,10 @@ export function SurfaceTreeToolbar({
           <span>覆盖前沿：{describeCoverageFiveStateSummary(effectiveSummary)}</span>
           {trafficData && (
             <span>
-              流量观测（只读）：{trafficData.total_paths} 条脱敏路径 · {trafficData.total_observations} 次
+              流量观测（只读）：已匹配公开模板 {trafficData.total_paths} 条 · {trafficData.matched_observations ?? trafficData.total_observations} 次
+              {(trafficData.unmatched_observations ?? 0) > 0
+                ? `；未定列未知路径合计 ${trafficData.unmatched_observations} 次（不展开原始路径）`
+                : ""}
               （{TRAFFIC_CAPTURE_STATE_LABELS[trafficData.capture_state]}
               {trafficData.truncated ? "，已按上限截断" : ""}）
             </span>

@@ -189,10 +189,29 @@ function makeTrafficResponse(): CanvasSurfaceTrafficResponse {
         status_counts: { "2xx": 7 },
         last_observed_at: "2026-12-18T08:00:00Z",
       },
+      // 防御性测试：即便有未命中模板的合成短标记（含普通与百分号编码形式）混入流量层，也不得渲染到 DOM
+      {
+        host: "api.local",
+        normalized_path: "/private/mk-plain/mk%2Denc",
+        observation_count: 2,
+        methods: ["GET"],
+        status_classes: ["2xx"],
+        status_counts: { "2xx": 2 },
+        last_observed_at: "2026-12-18T08:01:00Z",
+      },
     ],
     total_paths: 1,
-    total_observations: 7,
-    scanned_records: 7,
+    total_observations: 9,
+    matched_observations: 7,
+    unmatched_observations: 2,
+    unmatched_summary: {
+      observation_count: 2,
+      methods: ["GET"],
+      status_classes: ["2xx"],
+      status_counts: { "2xx": 2 },
+      last_observed_at: "2026-12-18T08:01:00Z",
+    },
+    scanned_records: 9,
     truncated: false,
   };
 }
@@ -248,8 +267,9 @@ test("场景 1/4/5：细粒度权限分裂（有 tasks:read 无 findings:read）
     assert.match(trio, /筛选结果\s*4/);
     assert.match(trio, /当前页\s*2\s*条/);
 
-    // 3. 首屏脱敏：不泄露 query 中的敏感 token
-    assert.doesNotMatch(text, /LEAK_IN_KEY/);
+    // 3. 首屏防泄漏：不回显 query 中的敏感 token，也不展开未命中公开模板的合成短标记（普通与编码形式）
+    assert.doesNotMatch(text, /LEAK_IN_KEY|mk-plain|mk-enc|mk%2Denc/i);
+    assert.match(caption, /未定列未知路径合计 2 次/);
   } finally {
     env.cleanup();
   }
@@ -258,8 +278,10 @@ test("场景 1/4/5：细粒度权限分裂（有 tasks:read 无 findings:read）
 test("场景 2：撤权与晚到响应竞态立即清空旧数据，晚到响应绝不恢复受限视图", async () => {
   const env = await setupDom();
   const { SurfaceTreeView } = env;
-  let resolveLateCoverage: ((value: CanvasCoverageResponse) => void) | null = null;
-  let resolveLateTraffic: ((value: CanvasSurfaceTrafficResponse) => void) | null = null;
+  const lateResolvers: {
+    coverage?: (value: CanvasCoverageResponse) => void;
+    traffic?: (value: CanvasSurfaceTrafficResponse) => void;
+  } = {};
   let callIndex = 0;
 
   const apiClient: SurfaceTreeApiClient = {
@@ -267,13 +289,13 @@ test("场景 2：撤权与晚到响应竞态立即清空旧数据，晚到响应
       callIndex += 1;
       if (callIndex === 1) return Promise.resolve(makeCoverageResponse());
       return new Promise<CanvasCoverageResponse>((resolve) => {
-        resolveLateCoverage = resolve;
+        lateResolvers.coverage = resolve;
       });
     },
     getSurfaceTraffic: () => {
       if (callIndex === 1) return Promise.resolve(makeTrafficResponse());
       return new Promise<CanvasSurfaceTrafficResponse>((resolve) => {
-        resolveLateTraffic = resolve;
+        lateResolvers.traffic = resolve;
       });
     },
     listCanvasFindings: async () => ({ items: [], truncated: false }),
@@ -327,8 +349,8 @@ test("场景 2：撤权与晚到响应竞态立即清空旧数据，晚到响应
     assert.equal(env.container.querySelector('[data-testid="surface-count-trio"]'), null);
 
     // 晚到响应此时 resolve，必须被请求代际/撤权守卫丢弃，绝不恢复受限视图
-    resolveLateCoverage?.(makeCoverageResponse());
-    resolveLateTraffic?.(makeTrafficResponse());
+    lateResolvers.coverage?.(makeCoverageResponse());
+    lateResolvers.traffic?.(makeTrafficResponse());
     await env.flush();
     assert.ok(env.container.querySelector('[data-testid="surface-tree-access-denied"]'));
     assert.equal(env.container.querySelector('[data-testid="surface-count-trio"]'), null);

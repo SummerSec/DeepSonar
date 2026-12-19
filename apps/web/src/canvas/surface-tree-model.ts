@@ -624,7 +624,7 @@ export function buildSurfaceTreeModel(input: BuildSurfaceTreeInput): BuiltSurfac
     }
   }
 
-  // 2. 叠加只读流量观测层（绝不改写覆盖状态，不计入覆盖分母）
+  // 2. 叠加只读流量观测层（严格只叠加已匹配本画布公开覆盖模板的观测；未定列路径绝不渲染为叶节点或筛选键）
   let totalTrafficObservations = 0;
   let trafficOnlyPathCount = 0;
 
@@ -640,16 +640,12 @@ export function buildSurfaceTreeModel(input: BuildSurfaceTreeInput): BuiltSurfac
 
     const locator = parseTrafficLocator(cleanObs, multiHost);
     const treeKey = `/${locator.treeSegments.join("/")}`;
-    for (const [k, label] of locator.segmentDisplayOverrides) {
-      displayOverrides.set(k, label);
-    }
 
     const existing = entries.get(treeKey) ?? (!multiHost ? singleHostCoverageByPath.get(normalizedPath) : undefined);
     if (existing) {
       if (!existing.traffic) {
         existing.traffic = cleanObs;
       } else {
-        // 合并重复规范化后的同路径流量观测
         const mergedCounts: Partial<Record<keyof typeof cleanObs.status_counts, number>> = {
           ...existing.traffic.status_counts,
         };
@@ -671,17 +667,8 @@ export function buildSurfaceTreeModel(input: BuildSurfaceTreeInput): BuiltSurfac
         };
       }
     } else {
+      // 未命中当前画布已确认覆盖模板的未知路径绝不展开为叶节点，仅记入粗粒度统计
       trafficOnlyPathCount += 1;
-      if (input.showTrafficOnly) {
-        entries.set(treeKey, {
-          treeKey,
-          displayPath: locator.displayPath,
-          host,
-          matchPath: normalizedPath,
-          coverageItems: [],
-          traffic: cleanObs,
-        });
-      }
     }
   }
 

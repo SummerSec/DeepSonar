@@ -65,6 +65,14 @@ export interface SurfaceTrafficObservation {
   last_observed_at: string;
 }
 
+export interface SurfaceTrafficUnmatchedSummary {
+  observation_count: number;
+  methods: string[];
+  status_classes: SurfaceTrafficStatusClass[];
+  status_counts: Partial<Record<SurfaceTrafficStatusClass, number>>;
+  last_observed_at: string;
+}
+
 export interface CanvasSurfaceTrafficResponse {
   canvas_id: string;
   readonly: true;
@@ -73,6 +81,9 @@ export interface CanvasSurfaceTrafficResponse {
   items: SurfaceTrafficObservation[];
   total_paths: number;
   total_observations: number;
+  matched_observations?: number;
+  unmatched_observations?: number;
+  unmatched_summary?: SurfaceTrafficUnmatchedSummary;
   scanned_records: number;
   truncated: boolean;
 }
