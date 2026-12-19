@@ -356,6 +356,7 @@ export interface SharedAssetDeleteResult {
   deleted: true;
   mode: "deleted" | "archived";
   id: string;
+  version_id: string;
   reason: string | null;
 }
 
@@ -2236,14 +2237,14 @@ function directoryQuery(page: SharedAssetQuery) {
   return params.size ? `?${params}` : "";
 }
 
-async function writeAsset(path: string, method: "POST" | "PATCH", headers: Record<string, string>, body: File | string) {
+async function writeAsset<T = SavedAsset>(path: string, method: "POST" | "PATCH" | "DELETE", headers: Record<string, string>, body?: File | string) {
   const res = await fetch(`/api${path}`, { method, headers: { ...authHeaders(), ...headers }, body });
   if (!res.ok) {
     const problem = await res.json().catch(() => null);
     checkAssetVisibility("write", res.status, problem?.error);
     throw new AssetWriteError(res.status, problem);
   }
-  return res.json() as Promise<SavedAsset>;
+  return res.json() as Promise<T>;
 }
 
 async function uploadSharedAsset(path: string, file: File, key: string, labels: Record<string, string> = {}): Promise<SharedAsset> {
@@ -2976,17 +2977,15 @@ export const api = {
       "x-expected-version": String(asset.version),
       "x-asset-content-type": file.type || "application/octet-stream",
     }, file),
-  deleteSharedAsset: async (id: string) => {
-    try {
-      const result = await send<SharedAssetDeleteResult>("DELETE", `/shared-assets/${id}`);
-      if (result?.deleted !== true || result.id !== id || (result.mode !== "deleted" && result.mode !== "archived")) {
-        throw new Error("无法确认这份文件的删除结果。");
-      }
-      return result;
-    } catch (err) {
-      if (err instanceof ApiRequestError) checkAssetVisibility("write", err.status, err.serverMessage);
-      throw err;
+  deleteSharedAsset: async ({ id, version_id }: Pick<SharedAsset, "id" | "version_id">) => {
+    const result = await writeAsset<SharedAssetDeleteResult>(`/shared-assets/${id}`, "DELETE", {
+      "x-expected-version-id": version_id,
+    });
+    if (result?.deleted !== true || result.id !== id || result.version_id !== version_id ||
+        (result.mode !== "deleted" && result.mode !== "archived")) {
+      throw new Error("无法确认这份文件的删除结果。");
     }
+    return result;
   },
   archiveSharedAsset: (id: string) => send<SharedAsset>("POST", `/shared-assets/${id}/archive`),
   downloadSharedAsset: async (asset: SharedAsset, signal: AbortSignal) => {

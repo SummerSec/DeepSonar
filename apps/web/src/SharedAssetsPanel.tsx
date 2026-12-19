@@ -5,7 +5,7 @@ import { SharedAssetUpload } from "./components/SharedAssetUpload";
 import { memo, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
 import { api, AssetReadError, AssetUnavailableError, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPolicy, type SharedAssetFilter } from "./api";
 import { PAGE_SIZE, readAssetWindow, type AssetWindow, type PageAction } from "./shared-asset-directory";
-import { facetText, formatBytes } from "./shared-asset-display";
+import { AssetWriteError, facetText, formatBytes } from "./shared-asset-display";
 import { useAuth } from "./auth";
 import { SharedAssetDetailDrawer } from "./components/SharedAssetDetailDrawer";
 import { usePendingClassification } from "./usePendingClassification";
@@ -44,11 +44,12 @@ const FileSummary = memo(function FileSummary({ asset }: { asset: SharedAsset })
 function AssetRows({
   assets,
   writable,
-  pendingDeleteId,
+  pendingDelete,
   busy,
   onInspect,
   onDownload,
   rowError,
+  staleVersions,
   onRefresh,
   onEdit,
   onRequestDelete,
@@ -56,9 +57,10 @@ function AssetRows({
   onCancelDelete,
 }: {
   assets: SharedAsset[];
-  rowError?: { id: string; content: React.ReactNode };
+  rowError?: { id: string; content: React.ReactNode; below?: boolean };
+  staleVersions?: string[];
   writable: boolean;
-  pendingDeleteId: string | null;
+  pendingDelete: Pick<SharedAsset, "id" | "version_id"> | null;
   busy: boolean;
   onInspect: (asset: SharedAsset, preview?: boolean) => void;
   onDownload: (asset: SharedAsset) => Promise<void>;
@@ -92,7 +94,9 @@ function AssetRows({
   return (
     <div className="divide-y divide-[var(--line)]">
       {assets.map((asset) => {
-        const confirming = pendingDeleteId === asset.id;
+        const issue = rowError?.id === asset.id ? rowError : undefined;
+        const stale = staleVersions?.includes(asset.version_id);
+        const confirming = pendingDelete?.id === asset.id && pendingDelete.version_id === asset.version_id;
         return (
           <div key={asset.id} data-asset-row={asset.id} className="scroll-my-1 py-3 space-y-2">
             <div className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
@@ -117,10 +121,10 @@ function AssetRows({
                 </div> : <FileSummary asset={asset} />}
               </button>
               <div className="flex flex-wrap items-center gap-1">
-                {rowError?.id === asset.id && rowError.content}
+                {!issue?.below && issue?.content}
                 {confirming && onConfirmDelete && onCancelDelete ? (
                   // 保留原来四个操作和三处间隔的宽度，原位再点一次落在“取消”。
-                  <div role="group" aria-label={`删除「${asset.logical_key}」`} aria-describedby={warning}
+                  <div role="group" data-delete-version={asset.version_id} aria-label={`删除「${asset.logical_key}」`} aria-describedby={warning}
                     className="flex w-[11.75rem] max-w-full flex-wrap items-center justify-end gap-1.5" onKeyDown={event => {
                       if (busy || event.key !== "Escape") return;
                       event.preventDefault();
@@ -175,7 +179,8 @@ function AssetRows({
                   {writable && onRequestDelete && (
                     <button
                       type="button"
-                      title="删除数据"
+                      disabled={stale}
+                      title={stale ? "请先刷新目录" : "删除数据"}
                       aria-label={`删除 ${asset.logical_key}`}
                       onClick={() => onRequestDelete(asset)}
                       className="inline-grid min-h-11 min-w-11 place-items-center rounded-md p-2 text-[var(--muted)] hover:bg-red-400/10 hover:text-[var(--badge-failed)]"
@@ -186,6 +191,7 @@ function AssetRows({
                 </>}
               </div>
             </div>
+            {issue?.below && issue.content}
             {downloadError?.versionId === asset.version_id && (
               <div role="alert" className="ds-inline-alert">
                 {downloadError.error.message}
@@ -201,11 +207,13 @@ function AssetRows({
   );
 }
 
+const deleteVersionChanged = "文件已更新，未删除。请核对新版本后重新确认。";
+
 type DirectoryProps = { projectId: string | null; findingId?: string; writable: boolean };
 
 function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
   const platform = projectId === null && !findingId;
-  const [directory, setDirectory] = useState<(AssetWindow & { rangeChanged: boolean; awaitingCounts?: boolean }) | null>(null);
+  const [directory, setDirectory] = useState<(AssetWindow & { rangeChanged: boolean; awaitingCounts?: boolean; staleVersions?: string[] }) | null>(null);
   const { items: assets = [], offset = 0 } = directory ?? {};
   const counts = directory?.awaitingCounts ? null : directory?.counts ?? null;
   const [policy, setPolicy] = useState<SharedAssetPolicy | null>(null);
@@ -217,10 +225,18 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
   const section = useRef<HTMLElement>(null);
   const focusNext = useRef<{ from: Element; id?: string; revealRow?: boolean } | null>(null);
   const [loadError, setLoadError] = useState<AssetReadError | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; id?: string } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [selected, setSelected] = useState<{ asset: SharedAsset; editing: boolean; preview?: boolean } | null>(null);
-  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<Pick<SharedAsset, "id" | "version_id"> | null>(null);
+  // 目录请求可能早于确认发出，返回时要核对屏幕上正在确认的版本。
+  useLayoutEffect(() => {
+    if (!pendingDelete) return;
+    const current = assets.find(item => item.id === pendingDelete.id);
+    if (current?.version_id === pendingDelete.version_id) return;
+    setPendingDelete(null);
+    if (current && !busy) setError({ id: current.id, message: deleteVersionChanged });
+  }, [assets, pendingDelete, busy]);
   const [reload, setReload] = useState<{ assetId?: string }>({});
   const directoryError = useRef<HTMLDivElement>(null);
   const previousFilter = useRef(filter);
@@ -279,7 +295,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
     previousFilter.current = filter;
     if (changed) {
       setDirectory(null);
-      setPendingDeleteId(null);
+      setPendingDelete(null);
     }
     if (!signal) { setLoadError(null); setLoading(true); }
     try {
@@ -312,14 +328,18 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
         } else if (action === "first" || (pager === "next" ? atEnd : pager === "first" ? next.offset <= PAGE_SIZE : !next.offset)) {
           focusNext.current = { from: active, id: (pager === "next" ? next.items.at(-1) : next.items[0])?.id };
         }
-      } else if (active && row && section.current?.contains(row) && !next.items.some(item => item.id === row.dataset.assetRow)) {
-        // 抽屉可能早已关闭。只在当前焦点所在行将被移除时，接续到同一位置或本目录搜索框。
-        const index = Array.from(row.parentElement!.children).indexOf(row);
-        focusNext.current = { from: active, id: next.items[Math.min(index, next.items.length - 1)]?.id };
+      } else if (active && row && section.current?.contains(row)) {
+        const current = next.items.find(item => item.id === row.dataset.assetRow);
+        const confirming = active.closest<HTMLElement>("[data-delete-version]")?.dataset.deleteVersion;
+        if (!current) {
+          const index = Array.from(row.parentElement!.children).indexOf(row);
+          focusNext.current = { from: active, id: next.items[Math.min(index, next.items.length - 1)]?.id };
+        } else if (confirming && current.version_id !== confirming) {
+          focusNext.current = { from: active, id: current.id };
+        }
       }
       if (!access) setAccess(new AbortController());
       setDirectory({ ...next, rangeChanged });
-      if (pendingDeleteId && !next.items.some(item => item.id === pendingDeleteId)) setPendingDeleteId(null);
     } catch (err) {
       if (request.current !== id || signal?.aborted) return;
       const failure = err instanceof AssetReadError ? err : new AssetReadError("目录暂时无法加载。", "retry");
@@ -359,7 +379,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
   function clearDirectory(removedId?: string) {
     setDirectory(null);
     setSelected(current => removedId && current?.asset.id !== removedId ? current : null);
-    setPendingDeleteId(null);
+    setPendingDelete(null);
     setError(null);
     setNotice(null);
   }
@@ -381,7 +401,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
       setLoadError(unavailable);
       setLoading(false);
     } else {
-      setError(unavailable.message);
+      setError({ message: unavailable.message });
       refresh();
     }
   }
@@ -389,7 +409,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
     if (!canUpdate()) return;
     setNotice(message);
     setError(null);
-    setPendingDeleteId(null);
+    setPendingDelete(null);
     refresh();
   }
   function deleted(asset: SharedAsset, res: SharedAssetDeleteResult) {
@@ -413,13 +433,19 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
   async function remove(asset: SharedAsset) {
     if (busy) return;
     setBusy(true); setError(null); setNotice(null);
-    try { deleted(asset, await api.deleteSharedAsset(asset.id)); }
+    try { deleted(asset, await api.deleteSharedAsset(asset)); }
     catch (err) {
       if (!canUpdate()) return;
-      setPendingDeleteId(null);
+      setPendingDelete(null);
       if (err instanceof AssetUnavailableError) return refreshFile(err, asset.id);
       setSelected(current => current?.asset.id === asset.id ? null : current);
-      setError("删除结果尚未确认。请核对当前目录，避免重复删除。");
+      const changed = err instanceof AssetWriteError && err.versionConflict;
+      if (changed) {
+        // 失效的是本次目录中的旧版本。操作别行或关闭提示都不能让旧确认重新生效。
+        request.current++;
+        setDirectory(current => current && { ...current, staleVersions: [...(current.staleVersions ?? []), asset.version_id] });
+      }
+      setError({ id: asset.id, message: changed ? deleteVersionChanged : "删除结果尚未确认。请核对当前目录，避免重复删除。" });
       refresh();
     } finally { setBusy(false); }
   }
@@ -429,10 +455,12 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
   // 有筛选时，待识别文件尚未进入建议结果，即使空页也要检查。长列表不在后台反复重读多页。
   // 翻页时后端可能已完成补算。新页的待识别数归零也不能遗留首屏旧行。
   const pending = assets.some(item => item.classification.pending) || (hasFacet && !!counts?.pending);
-  const canCheck = pending && !selected && !loading && !loadError && !busy && !pendingDeleteId;
+  const canCheck = pending && !selected && !loading && !loadError && !busy && !pendingDelete;
   const longList = assets.length > 2 * PAGE_SIZE;
   const paused = usePendingClassification(canCheck && !longList, signal => loadPage("refresh", signal));
   const retryAt = loadError?.action && !retryPage && assets.some(asset => asset.id === reload.assetId) ? reload.assetId : undefined;
+  const errorAt = !retryAt && error?.id && assets.some(item => item.id === error.id) ? error.id : undefined;
+  const message = error && <div role="alert" className="ds-inline-alert">{error.message}</div>;
   const failure = loadError && !retryPage && (
     <div ref={directoryError} role="alert" tabIndex={-1}
       className={retryAt ? "order-last flex min-w-0 items-center gap-1 text-[12px] text-[var(--badge-failed)] sm:order-first" : "ds-inline-alert"}>
@@ -487,12 +515,12 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
         </div>}
         {writable && access && <SharedAssetUpload ref={forgetUploadTarget} projectId={projectId} busy={busy} setBusy={setBusy} onSaved={saved}
           onReviewed={refreshFile} onStart={() => { setNotice(null); setError(null); }} />}
-        {error && <div role="alert" className="ds-inline-alert">{error}</div>}
+        {!errorAt && message}
         {notice && <div role="status" className="flex items-center justify-between gap-2 break-all text-[13px]">
           {notice}<button type="button" aria-label="关闭提示" className="ds-chip-btn" onClick={() => setNotice(null)}><X size={14} /></button>
         </div>}
         <AssetDirectoryFilters value={filter} onChange={setFilter} counts={counts} result={result} />
-        {!retryAt && failure}
+        {!retryAt && !errorAt && failure}
         {!loading && !loadError && !assets.length && <p className="py-6 text-center text-[13px] text-[var(--muted)]">
           {pending && hasFacet && (filter.match || !counts?.suggested) ? "有文件待识别，建议匹配可能更新。"
             : filter.match ? "没有其他建议匹配。" : hasFacet && counts?.suggested ? `没有精确匹配，可查看 ${counts.suggested} 个建议匹配的文件。`
@@ -505,12 +533,19 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
         {directory?.rangeChanged && <p role="status" data-asset-range="" className="text-[13px] text-[var(--muted)]">
           目录已变化，原位置已不在当前范围。现显示第 {offset + 1}–{offset + assets.length} 个文件。
         </p>}
-        <AssetRows assets={assets} writable={writable} pendingDeleteId={pendingDeleteId} busy={busy}
-          rowError={retryAt ? { id: retryAt, content: failure } : undefined}
-          onRefresh={refreshFile} onDownload={downloadFile} onInspect={(asset, preview) => setSelected({ asset, editing: false, preview })}
-          onEdit={(asset) => setSelected({ asset, editing: true })}
-          onRequestDelete={(asset) => setPendingDeleteId((cur) => cur === asset.id ? null : asset.id)}
-          onConfirmDelete={(asset) => void remove(asset)} onCancelDelete={() => setPendingDeleteId(null)} />
+        <AssetRows assets={assets} writable={writable} pendingDelete={pendingDelete} busy={busy}
+          staleVersions={directory?.staleVersions}
+          rowError={retryAt ? { id: retryAt, content: failure } : errorAt
+            ? { id: errorAt, below: true, content: <>{message}{failure}</> }
+            : undefined}
+          onRefresh={refreshFile} onDownload={downloadFile}
+          onInspect={(asset, preview) => { setPendingDelete(null); setSelected({ asset, editing: false, preview }); }}
+          onEdit={asset => { setPendingDelete(null); setSelected({ asset, editing: true }); }}
+          onRequestDelete={({ id, version_id }) => {
+            setError(current => current?.id === id ? null : current);
+            setPendingDelete({ id, version_id });
+          }}
+          onConfirmDelete={(asset) => void remove(asset)} onCancelDelete={() => setPendingDelete(null)} />
         {hasMore && assets.length > 0 && <div className="flex flex-wrap items-center gap-2">
           {pageButton("next", "加载更多")}
         </div>}
@@ -525,7 +560,11 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
       {selected && <SharedAssetDetailDrawer
         asset={selected.asset} writable={writable} initialEditing={selected.editing} initialPreview={selected.preview}
         onDownload={downloadFile} onRefresh={failure => refreshFile(failure, selected.asset.id)}
-        onClose={() => setSelected(null)}
+        listedAsset={assets.find(item => item.id === selected.asset.id)}
+        onClose={reason => {
+          setSelected(null);
+          if (reason === "version_changed") setError({ id: selected.asset.id, message: deleteVersionChanged });
+        }}
         onUpdated={updated => {
           if (!canUpdate()) return;
           setSelected({ asset: updated, editing: false });

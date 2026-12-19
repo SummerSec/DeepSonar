@@ -341,7 +341,7 @@ for (const [method, status, error, allowed] of [
     t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
       if (init.method === method) {
         writes++;
-        return Response.json(status === 200 ? { deleted: true, mode: "archived", id: file.id, reason: "referenced" } : { error }, { status });
+        return Response.json(status === 200 ? { deleted: true, mode: "archived", id: file.id, version_id: file.version_id, reason: "referenced" } : { error }, { status });
       }
       if (path.endsWith("/content")) {
         const response = new Response(null, { headers: { "x-shared-asset-version-id": file.version_id } });
@@ -427,7 +427,7 @@ for (const [action, restored] of [["上传", false], ["列表删除", false], ["
       assert.match(document.body.textContent!, /新目录\.txt/);
       assert.ok(document.querySelector("input[type=file]"));
     }
-    await act(async () => write.resolve(Response.json(action === "上传" ? { ...file, logical_key: "新封面.txt" } : { deleted: true, mode: "deleted", id: file.id, reason: null })));
+    await act(async () => write.resolve(Response.json(action === "上传" ? { ...file, logical_key: "新封面.txt" } : { deleted: true, mode: "deleted", id: file.id, version_id: file.version_id, reason: null })));
     assert.doesNotMatch(document.body.textContent!, /新封面|展册|已删除|已上传/);
     if (restored) {
       const download = t.mock.method(window.HTMLAnchorElement.prototype, "click", () => {});
@@ -470,7 +470,7 @@ for (const scenario of ["移除", "归档", "隔离", "删除", "迟到的重名
       if (init.method === "DELETE") {
         gone = true;
         writes.push("删除");
-        return Response.json({ deleted: true, mode: "deleted", id: "0", reason: null });
+        return Response.json({ deleted: true, mode: "deleted", id: "0", version_id: files[0].version_id, reason: null });
       }
       if (path.endsWith("/content")) {
         gone = true;
@@ -592,7 +592,7 @@ for (const scenario of ["取消", "按 Esc 取消", "确认默认焦点", "删�
     if (other) await inspect(1);
     const focused = document.activeElement;
     await act(async () => pending.resolve(Response.json({ deleted: true, mode: archive ? "archived" : "deleted",
-      id: String(target), reason: archive ? "referenced" : null })));
+      id: String(target), version_id: files[target].version_id, reason: archive ? "referenced" : null })));
     assert.equal(reads, 2);
     assert.equal(!!row(target), false, "已移除的文件不应继续显示在列表中");
     assert.doesNotMatch(document.body.textContent!, /共 2 个文件/);
@@ -629,7 +629,7 @@ test("深页删除只复查当前范围，较早的翻页响应和临时错误�
   t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
     if (init.method === "DELETE") {
       writes++;
-      return Response.json({ deleted: true, mode: "deleted", id: "100", reason: null });
+      return Response.json({ deleted: true, mode: "deleted", id: "100", version_id: "v100", reason: null });
     }
     const offset = Number(new URL(path, "http://127.0.0.1").searchParams.get("offset"));
     offsets.push(offset);
@@ -654,7 +654,7 @@ test("深页删除只复查当前范围，较早的翻页响应和临时错误�
   assert.equal(writes, 1);
 });
 
-for (const origin of ["列表", "详情"]) for (const outcome of ["断流", "对象不一致", "缺少确认", "处理方式未知"]) {
+for (const origin of ["列表", "详情"]) for (const outcome of ["断流", "对象不一致", "版本不一致", "缺少版本", "缺少确认", "处理方式未知"]) {
   test(`${origin}删除回执${outcome}时不宣称成功，只重新核对目录一次`, async t => {
     const { root } = await renderRoot(t);
     const { AuthProvider } = await import("./auth.js");
@@ -667,6 +667,7 @@ for (const origin of ["列表", "详情"]) for (const outcome of ["断流", "对
         writes++;
         if (outcome === "断流") throw new TypeError("连接已中断");
         return Response.json({ deleted: outcome === "缺少确认" ? undefined : true,
+          version_id: outcome === "缺少版本" ? undefined : outcome === "版本不一致" ? "其他版本" : file.version_id,
           id: outcome === "对象不一致" ? "1" : "0", mode: outcome === "处理方式未知" ? "unknown" : "deleted", reason: null });
       }
       if (path.endsWith("/0")) return Response.json(file);
@@ -685,5 +686,82 @@ for (const origin of ["列表", "详情"]) for (const outcome of ["断流", "对
     assert.match(document.body.textContent!, /删除结果尚未确认/);
     assert.equal(reads, 2);
     assert.equal(document.querySelectorAll("[data-asset-row]").length, outcome === "断流" ? 0 : 1);
+  });
+}
+
+for (const origin of ["列表", "详情"]) for (const change of ["确认前换版", "确认后换版", "换版后刷新失败", "仅改说明"]) {
+  test(`${origin}删除遇到${change}，只允许提交已核对的版本`, async t => {
+    const { root } = await renderRoot(t);
+    const { AuthProvider } = await import("./auth.js");
+    const { SharedAssetsPanel } = await import("./SharedAssetsPanel.js");
+    t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
+    const file = { ...catalogFile(0), version_id: crypto.randomUUID(), scope_type: "platform", project_id: null, finding_id: null };
+    const other = { ...file, id: "1", version_id: crypto.randomUUID(), logical_key: "展册/1.txt" };
+    const next = change === "仅改说明" ? { ...file, metadata_etag: "n", labels_json: { summary: "补充说明" } }
+      : { ...file, version: 2, current_version: 2, version_id: crypto.randomUUID() };
+    const page = (items: typeof file[]) => Response.json({ items, offset: 0, limit: 50,
+      result_revision: (items[0] === file ? "a" : "b").repeat(64),
+      counts: { exact: items.length, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} } });
+    const refresh = deferred<Response>(), receipt = deferred<Response>();
+    const fail = change === "换版后刷新失败", after = change === "确认后换版" || fail;
+    const sent: (string | null)[] = [];
+    let reads = 0, current = file, gone = false;
+    t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+      if (init.method === "DELETE") {
+        sent.push(new Headers(init.headers).get("x-expected-version-id"));
+        if (after && sent.length === 1) return receipt.promise;
+        gone = true;
+        return Response.json({ deleted: true, mode: "deleted", id: current.id, version_id: current.version_id, reason: null });
+      }
+      if (path.endsWith("/content")) return Response.json({ error: "asset_version_conflict" }, { status: 409 });
+      if (path.endsWith("/0")) return Response.json(current);
+      if (++reads === 2 && fail) return new Response(null, { status: 503 });
+      if (reads === 2 && !after) return refresh.promise;
+      return page([...(gone ? [] : [current]), ...(fail ? [other] : [])]);
+    });
+    await act(async () => root.render(createElement(AuthProvider, { children: createElement(SharedAssetsPanel, { projectId: null }) })));
+    const row = () => document.querySelector<HTMLButtonElement>('[data-asset-id="0"]')!;
+    async function request() {
+      if (origin === "详情") await act(async () => { row().focus(); row().click(); });
+      await click(origin === "详情" ? "删除" : "删除 展册/0.txt");
+      assert.match(document.body.textContent!, /确认删除/);
+    }
+    if (!after) {
+      await click("下载 展册/0.txt");
+      await click("刷新目录");
+    }
+    await request();
+    if (after) await click("确认删除");
+    current = next;
+    await act(async () => {
+      if (after) receipt.resolve(Response.json({ error: "asset_version_conflict" }, { status: 409 }));
+      else refresh.resolve(page([next]));
+    });
+    const previous = after ? [file.version_id] : [];
+    assert.deepEqual(sent, previous);
+    assert.equal(reads, 2);
+    if (change !== "仅改说明") {
+      assert.doesNotMatch(document.body.textContent!, /确认删除|已删除|已移出目录|删除结果尚未确认/);
+      const inRow = () => row().closest("[data-asset-row]")!;
+      assert.match(inRow().textContent!, /文件已更新.*重新确认/);
+      assert.equal(document.querySelectorAll('[role="alert"]').length, fail ? 2 : 1);
+      if (fail) {
+        assert.match(inRow().textContent!, /仍显示上次加载的结果.*重试/);
+        assert.doesNotMatch(inRow().textContent!, /已保存/);
+        assert.ok(inRow().querySelector<HTMLButtonElement>('[aria-label="删除 展册/0.txt"]')?.disabled);
+        await click("删除 展册/1.txt");
+        await click("取消");
+        assert.ok(inRow().querySelector<HTMLButtonElement>('[aria-label="删除 展册/0.txt"]')?.disabled, "操作另一行不恢复过期版本");
+        await click("重试");
+        assert.deepEqual(sent, previous);
+      }
+      assert.match(row().textContent!, /v2/);
+      assert.equal(document.activeElement === row(), true);
+      await request();
+    }
+    await click("确认删除");
+    assert.deepEqual(sent, [...previous, next.version_id]);
+    assert.equal(reads, fail ? 4 : 3);
+    assert.match(document.body.textContent!, /已删除/);
   });
 }

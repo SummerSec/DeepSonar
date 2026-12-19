@@ -85,10 +85,12 @@ function writeProblem(status: number, info: WriteProblem | null) {
 export class AssetWriteError extends Error {
   readonly existing?: AssetVersionGuard;
   readonly needsReview: boolean;
+  readonly versionConflict: boolean;
   constructor(status: number, info: WriteProblem | null) {
     super(writeProblem(status, info));
-    this.needsReview = status === 408 || status >= 500 || status === 409 && ["asset_version_conflict", "asset_metadata_conflict",
-      "asset_classification_conflict"].includes(info?.error ?? "");
+    this.versionConflict = status === 409 && info?.error === "asset_version_conflict";
+    this.needsReview = status === 408 || status >= 500 || this.versionConflict ||
+      status === 409 && ["asset_metadata_conflict", "asset_classification_conflict"].includes(info?.error ?? "");
     if (info?.error === "immutable_asset_key_exists" && info.asset_id && info.current_version && info.metadata_etag) {
       this.existing = { id: info.asset_id, version: info.current_version, metadata_etag: info.metadata_etag };
     }

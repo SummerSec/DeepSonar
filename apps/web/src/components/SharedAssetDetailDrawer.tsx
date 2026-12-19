@@ -1,5 +1,5 @@
 import { Check, DownloadSimple, FileArrowUp, PencilSimple, SpinnerGap, Trash, X } from "@phosphor-icons/react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, AssetReadError, AssetUnavailableError, type SavedAsset, type SharedAsset, type SharedAssetPreview } from "../api";
 import { facetText, formatBytes, needsAssetReview, versionResult, writeFailure } from "../shared-asset-display";
@@ -17,6 +17,7 @@ function formatJsonPreview(raw: string): string {
 
 export function SharedAssetDetailDrawer({
   asset: row,
+  listedAsset,
   writable,
   initialEditing = false,
   initialPreview = false,
@@ -27,10 +28,11 @@ export function SharedAssetDetailDrawer({
   onDelete,
 }: {
   asset: SharedAsset;
+  listedAsset?: SharedAsset;
   writable: boolean;
   initialEditing?: boolean;
   initialPreview?: boolean;
-  onClose: () => void;
+  onClose: (reason?: "version_changed") => void;
   onDownload: (asset: SharedAsset) => Promise<void>;
   onRefresh: (unavailable?: AssetReadError) => void;
   onUpdated: (updated: SharedAsset) => void;
@@ -46,7 +48,7 @@ export function SharedAssetDetailDrawer({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [rawMarkdown, setRawMarkdown] = useState(false);
-  const [mode, setMode] = useState<"view" | "text" | "classification" | "file" | "delete">(
+  const [mode, setMode] = useState<"view" | "text" | "classification" | "file" | { deleting: SharedAsset }>(
     initialEditing && writable ? "text" : "view",
   );
   const [draftSummary, setDraftSummary] = useState(row.labels_json?.summary ?? "");
@@ -60,6 +62,13 @@ export function SharedAssetDetailDrawer({
   const heading = useRef<HTMLHeadingElement>(null);
   const editing = mode === "text";
   const asset = details ?? row;
+  const deleting = typeof mode === "object" ? mode.deleting : null;
+  // 详情可能比目录新。已发出的删除由事务裁定，未提交的旧确认立即撤销。
+  const staleDelete = deleting && (deleting.version_id !== asset.version_id ||
+    listedAsset && listedAsset.version >= deleting.version && listedAsset.version_id !== deleting.version_id);
+  useLayoutEffect(() => {
+    if (staleDelete && !saving) onClose("version_changed");
+  }, [staleDelete, saving, onClose]);
   const canEditContent = Boolean(writable && preview?.previewable && !preview.truncated);
   const changedText = draftContent !== (preview?.content ?? "");
   const changedSummary = draftSummary.trim() !== (asset.labels_json?.summary ?? "");
@@ -256,9 +265,9 @@ export function SharedAssetDetailDrawer({
   }
 
   async function handleDelete() {
-    if (saving || !onDelete) return;
+    if (saving || !onDelete || !deleting || staleDelete) return;
     setSaving(true); setError("");
-    try { await onDelete(asset); }
+    try { await onDelete(deleting); }
     finally { setSaving(false); }
   }
 
@@ -360,7 +369,7 @@ export function SharedAssetDetailDrawer({
             <button type="button" disabled={!details || saving} aria-disabled={downloading} onClick={() => void download()} className="ds-chip-btn min-h-11">
               <DownloadSimple size={15} />{downloading ? "下载中…" : readError?.action === "retry" ? "重试下载" : "下载"}
             </button>
-            {writable && <button type="button" disabled={actionsDisabled || !onDelete} onClick={() => selectMode("delete")}
+            {writable && <button type="button" disabled={actionsDisabled || !onDelete} onClick={() => selectMode({ deleting: asset })}
               className="ds-chip-btn ml-auto min-h-11 text-[var(--badge-failed)]">
               <Trash size={15} />删除
             </button>}
@@ -395,9 +404,9 @@ export function SharedAssetDetailDrawer({
               <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-words">{preview.content}</pre>
             </details>}
           </div>}
-          {mode === "delete" && details && (
+          {deleting && (
             <div className="rounded-xl border border-red-400/30 bg-red-400/10 p-3.5 text-[13px]">
-              <p className="break-all font-medium text-[var(--text)]">确认删除「{asset.logical_key}」？</p>
+              <p className="break-all font-medium text-[var(--text)]">确认删除「{deleting.logical_key}」（当前第 {deleting.version} 版）？</p>
               <p className="mt-1 text-[12px] text-[var(--muted)]">
                 文件会移出目录。有历史引用时转为归档，否则永久删除，无法撤销。
               </p>
@@ -463,7 +472,7 @@ export function SharedAssetDetailDrawer({
           ) : !details ? (
             readError?.action === "refresh" ? <button type="button" className="ds-chip-btn" onClick={() => { onClose(); onRefresh(); }}>刷新目录</button>
               : readError?.action === "retry" && <button type="button" className="ds-chip-btn" onClick={() => setRetry(n => n + 1)}>重新查阅</button>
-          ) : mode === "file" || mode === "delete" || mode === "classification" ? null : editing ? (
+          ) : mode === "file" || deleting || mode === "classification" ? null : editing ? (
             <div className="space-y-3">
               <label className="ds-field">
                 <span className="ds-field-label">摘要（选填，最多 200 字）</span>
