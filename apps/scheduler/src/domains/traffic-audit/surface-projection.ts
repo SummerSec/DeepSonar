@@ -1,10 +1,12 @@
 /**
  * #1698 暴露面树（Surface Tree）只读流量观测脱敏归一化与聚合（纯函数）。
  *
- * 硬边界：
+ * 硬边界（严格响应 PR #1703 评审）：
  * - 仅接受 `traffic_class === "target"` 且未删除的观测记录；
- * - 彻底剥离 query 参数、fragment、userinfo、矩阵令牌（如 `;jsessionid=`）与动态标识段；
- * - 严禁在输出中透出原始 query、Header、Cookie、Token 或请求/响应正文；
+ * - 路径归一化不是脱敏：未知/未定列路径绝不解码后原样回显（同项目合法流量仍可能含姓名、短凭据或业务标识）；
+ * - 仅当流量路径命中本画布已确认公开的受控覆盖模板（`knownTemplatePaths`）时，才按该模板路径聚合输出叶节点；
+ * - 任何未命中已知公开模板的流量路径一律不返回原始路径、不参与节点/筛选/分组键，仅汇总到粗粒度 `unmatched_observations` 合计中；
+ * - 严禁在输出中透出原始 query、Header、Cookie、Token、未确认路径段或请求/响应正文；
  * - 本模块为纯只读投影，绝不写入 `canvas_coverage_items` 或修改覆盖收口门。
  */
 
@@ -41,10 +43,21 @@ export interface SurfaceTrafficObservation {
   last_observed_at: string;
 }
 
+export interface SurfaceTrafficUnmatchedSummary {
+  observation_count: number;
+  methods: string[];
+  status_classes: SurfaceTrafficStatusClass[];
+  status_counts: Partial<Record<SurfaceTrafficStatusClass, number>>;
+  last_observed_at: string;
+}
+
 export interface SurfaceTrafficAggregationResult {
   items: SurfaceTrafficObservation[];
   total_paths: number;
   total_observations: number;
+  matched_observations: number;
+  unmatched_observations: number;
+  unmatched_summary: SurfaceTrafficUnmatchedSummary;
   truncated: boolean;
 }
 
@@ -59,6 +72,7 @@ const PLACEHOLDER_RE = /^(?::\w+|\[\w+\]|\{\w+\})$/;
 const JWT_SEGMENT_RE = /^eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*)?$/;
 const PREFIXED_TOKEN_RE = /^(?:sk|pk|tok|pat|ghp|gho|glpat|xoxb|xoxp|deepsonar|bearer)[_-][A-Za-z0-9_-]{8,}$/i;
 const OPAQUE_TOKEN_RE = /^[A-Za-z0-9_-]{24,}$/;
+const HTTP_METHOD_PREFIX_RE = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT)\s+/i;
 
 function stripControlChars(input: string): string {
   return input.replace(/[\u0000-\u001f\u007f]/g, "");
@@ -86,7 +100,6 @@ function isDynamicOrTokenSegment(segment: string): boolean {
   if (PLACEHOLDER_RE.test(segment)) return true;
   if (JWT_SEGMENT_RE.test(segment)) return true;
   if (PREFIXED_TOKEN_RE.test(segment)) return true;
-  // 识别高熵不透明令牌段（>= 24 字符且同时包含字母与数字，避免误伤常规英文路径如 update-user-profile）
   if (
     OPAQUE_TOKEN_RE.test(segment)
     && /[0-9]/.test(segment)
@@ -109,10 +122,8 @@ function normalizePathSegments(rawPathname: string): string {
   const normalizedParts: string[] = [];
 
   for (const rawPart of rawParts) {
-    // 剥离路径段内矩阵参数（例如 `/login;jsessionid=SECRET`）
     const withoutMatrix = rawPart.split(";")[0] ?? "";
     if (!withoutMatrix) continue;
-    // 防御路径段内混入 `user:pass@` 形态凭据
     const withoutUserinfo = withoutMatrix.includes("@")
       ? withoutMatrix.slice(withoutMatrix.lastIndexOf("@") + 1)
       : withoutMatrix;
@@ -140,8 +151,8 @@ function normalizePathSegments(rawPathname: string): string {
 }
 
 /**
- * 将原始 `path_query`（可能是相对路径或完整 URL）脱敏归一化为 `{ host, normalizedPath }`。
- * 保证输出不含任何 query 参数、fragment、userinfo 或敏感令牌段。
+ * 将原始 `path_query`（可能是相对路径或完整 URL）解析为 `{ host, normalizedPath }`，
+ * 仅用于与已知受控路由模板做匹配（绝不将未命中的原始/解码段透出到 API 响应）。
  */
 export function normalizeSurfaceTrafficPath(
   rawPathQuery: string | null | undefined,
@@ -152,9 +163,8 @@ export function normalizeSurfaceTrafficPath(
     return { host: fallback, normalizedPath: "/" };
   }
 
-  const trimmed = stripControlChars(String(rawPathQuery)).trim();
+  const trimmed = stripControlChars(String(rawPathQuery)).trim().replace(HTTP_METHOD_PREFIX_RE, "").trim();
 
-  // 完整 URL（含协议头）优先通过 URL 解析剥离 userinfo、query 与 fragment
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
@@ -164,7 +174,6 @@ export function normalizeSurfaceTrafficPath(
         normalizedPath: normalizePathSegments(parsed.pathname),
       };
     } catch {
-      // URL 解析失败时手工剥离协议头、userinfo、主机、query 和 fragment
       const withoutScheme = trimmed.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
       const bare = withoutScheme.split(/[?#]/, 1)[0] ?? "";
       const slashIdx = bare.indexOf("/");
@@ -177,7 +186,6 @@ export function normalizeSurfaceTrafficPath(
     }
   }
 
-  // 协议相对 URL（`//user:pass@host/path?token=1`）
   if (trimmed.startsWith("//")) {
     const bare = trimmed.slice(2).split(/[?#]/, 1)[0] ?? "";
     const slashIdx = bare.indexOf("/");
@@ -189,12 +197,67 @@ export function normalizeSurfaceTrafficPath(
     };
   }
 
-  // 普通相对路径：在第一个 `?` 或 `#` 处彻底截断
   const barePath = trimmed.split(/[?#]/, 1)[0] ?? "/";
   return {
     host: fallback,
     normalizedPath: normalizePathSegments(barePath),
   };
+}
+
+interface CompiledRouteTemplate {
+  templatePath: string;
+  segments: string[];
+  staticCount: number;
+}
+
+/**
+ * 将本画布已确认的公开路由模板（来自覆盖前沿或受控路由清单）编译为安全模板列表。
+ * 含占位符（`{id}` / `:id` / `[id]`）的段可匹配单段动态值，输出恒定使用已确认模板文本，绝不回显请求原值。
+ */
+export function compileKnownSurfaceTemplates(rawTemplates: readonly string[]): CompiledRouteTemplate[] {
+  const seen = new Set<string>();
+  const compiled: CompiledRouteTemplate[] = [];
+  for (const raw of rawTemplates) {
+    const trimmed = stripControlChars(String(raw ?? "")).trim().replace(HTTP_METHOD_PREFIX_RE, "").trim();
+    if (!trimmed) continue;
+    const looksLikePath =
+      trimmed.startsWith("/")
+      || /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)
+      || trimmed.startsWith("//");
+    if (!looksLikePath) continue;
+    const { normalizedPath } = normalizeSurfaceTrafficPath(trimmed);
+    if (seen.has(normalizedPath)) continue;
+    seen.add(normalizedPath);
+    const segments = normalizedPath.split("/").filter(Boolean);
+    const staticCount = segments.filter((seg) => seg !== "{id}").length;
+    compiled.push({ templatePath: normalizedPath, segments, staticCount });
+  }
+  // 静态段越多越优先匹配，确保更具体的模板胜过泛化模板
+  compiled.sort((a, b) => b.staticCount - a.staticCount || b.segments.length - a.segments.length || a.templatePath.localeCompare(b.templatePath));
+  return compiled;
+}
+
+function matchKnownRouteTemplate(
+  normalizedPath: string,
+  templates: readonly CompiledRouteTemplate[],
+): string | null {
+  if (templates.length === 0) return null;
+  const candidateSegments = normalizedPath.split("/").filter(Boolean);
+  for (const tpl of templates) {
+    if (tpl.segments.length !== candidateSegments.length) continue;
+    let matched = true;
+    for (let i = 0; i < tpl.segments.length; i += 1) {
+      const tplSeg = tpl.segments[i]!;
+      const candSeg = candidateSegments[i]!;
+      if (tplSeg === "{id}") continue;
+      if (tplSeg !== candSeg) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return tpl.templatePath;
+  }
+  return null;
 }
 
 export function classifySurfaceStatusCode(statusCode: number | null | undefined): SurfaceTrafficStatusClass {
@@ -221,14 +284,18 @@ function toIsoTimestamp(raw: string | Date | null | undefined): string {
 }
 
 /**
- * 将原始流量观测行脱敏并按 `(host, normalized_path)` 聚合。
- * 仅处理 `traffic_class === "target"` 且未软删除记录。
+ * 将原始流量观测行按已确认公开模板（`knownTemplatePaths`）聚合。
+ * - 仅处理 `traffic_class === "target"` 且未软删除记录；
+ * - 命中已知模板的观测归入对应模板路径（输出仅含模板文本，绝不回显请求段原文）；
+ * - 未命中任何已知公开模板的流量仅累加到 `unmatched_observations` 与 `unmatched_summary` 粗粒度合计，
+ *   绝不在 `items` 中回显未确认路径、编码段或未知业务标识。
  */
 export function aggregateSurfaceTrafficRecords(
   rows: readonly SurfaceTrafficSourceRow[],
-  options: { limit?: number } = {},
+  options: { limit?: number; knownTemplatePaths?: readonly string[] } = {},
 ): SurfaceTrafficAggregationResult {
   const limit = Math.min(Math.max(1, Math.trunc(options.limit ?? 500)), 1000);
+  const compiledTemplates = compileKnownSurfaceTemplates(options.knownTemplatePaths ?? []);
 
   interface Bucket {
     host: string;
@@ -241,18 +308,42 @@ export function aggregateSurfaceTrafficRecords(
 
   const buckets = new Map<string, Bucket>();
   let totalObservations = 0;
+  let matchedObservations = 0;
+  let unmatchedObservations = 0;
+  const unmatchedMethods = new Set<string>();
+  const unmatchedStatusCounts: Partial<Record<SurfaceTrafficStatusClass, number>> = {};
+  let unmatchedLastObservedAt = "";
 
   for (const row of rows) {
     if (row.traffic_class !== "target") continue;
     if (row.deleted_at) continue;
 
     const { host, normalizedPath } = normalizeSurfaceTrafficPath(row.path_query, row.target_host);
-    const key = `${host}\u0000${normalizedPath}`;
+    const method = normalizeHttpMethod(row.method);
+    const statusClass = classifySurfaceStatusCode(row.status_code);
+    const observedIso = toIsoTimestamp(row.observed_at);
+
+    totalObservations += 1;
+    const matchedTemplate = matchKnownRouteTemplate(normalizedPath, compiledTemplates);
+
+    if (!matchedTemplate) {
+      // 未命中已确认公开模板：只计粗粒度合计，绝不透出路径或解码段
+      unmatchedObservations += 1;
+      if (method) unmatchedMethods.add(method);
+      unmatchedStatusCounts[statusClass] = (unmatchedStatusCounts[statusClass] ?? 0) + 1;
+      if (observedIso && (!unmatchedLastObservedAt || observedIso > unmatchedLastObservedAt)) {
+        unmatchedLastObservedAt = observedIso;
+      }
+      continue;
+    }
+
+    matchedObservations += 1;
+    const key = `${host}\u0000${matchedTemplate}`;
     let bucket = buckets.get(key);
     if (!bucket) {
       bucket = {
         host,
-        normalizedPath,
+        normalizedPath: matchedTemplate,
         observationCount: 0,
         methods: new Set<string>(),
         statusCounts: {},
@@ -262,15 +353,8 @@ export function aggregateSurfaceTrafficRecords(
     }
 
     bucket.observationCount += 1;
-    totalObservations += 1;
-
-    const method = normalizeHttpMethod(row.method);
     if (method) bucket.methods.add(method);
-
-    const statusClass = classifySurfaceStatusCode(row.status_code);
     bucket.statusCounts[statusClass] = (bucket.statusCounts[statusClass] ?? 0) + 1;
-
-    const observedIso = toIsoTimestamp(row.observed_at);
     if (observedIso && (!bucket.lastObservedAt || observedIso > bucket.lastObservedAt)) {
       bucket.lastObservedAt = observedIso;
     }
@@ -299,6 +383,17 @@ export function aggregateSurfaceTrafficRecords(
     items: truncated ? allItems.slice(0, limit) : allItems,
     total_paths: allItems.length,
     total_observations: totalObservations,
+    matched_observations: matchedObservations,
+    unmatched_observations: unmatchedObservations,
+    unmatched_summary: {
+      observation_count: unmatchedObservations,
+      methods: [...unmatchedMethods].sort(),
+      status_classes: SURFACE_TRAFFIC_STATUS_CLASSES.filter(
+        (cls) => (unmatchedStatusCounts[cls] ?? 0) > 0,
+      ),
+      status_counts: unmatchedStatusCounts,
+      last_observed_at: unmatchedLastObservedAt,
+    },
     truncated,
   };
 }

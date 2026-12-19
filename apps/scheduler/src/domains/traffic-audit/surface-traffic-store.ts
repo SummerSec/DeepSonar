@@ -12,6 +12,7 @@ import {
   aggregateSurfaceTrafficRecords,
   type SurfaceTrafficObservation,
   type SurfaceTrafficSourceRow,
+  type SurfaceTrafficUnmatchedSummary,
 } from "./surface-projection.js";
 
 type Db = typeof defaultSql;
@@ -28,6 +29,9 @@ export interface CanvasSurfaceTrafficResponse {
   items: SurfaceTrafficObservation[];
   total_paths: number;
   total_observations: number;
+  matched_observations: number;
+  unmatched_observations: number;
+  unmatched_summary: SurfaceTrafficUnmatchedSummary;
   scanned_records: number;
   truncated: boolean;
 }
@@ -74,7 +78,7 @@ export async function queryCanvasSurfaceTraffic(
     SURFACE_TRAFFIC_MAX_LIMIT,
   );
 
-  const [rows, countRows, sessionRows] = await Promise.all([
+  const [rows, countRows, sessionRows, coverageTemplateRows] = await Promise.all([
     db<Array<SurfaceTrafficSourceRow>>`
       SELECT
         r.traffic_class,
@@ -137,11 +141,18 @@ export async function queryCanvasSurfaceTraffic(
         )
       ORDER BY s.started_at DESC
       LIMIT 100`,
+    db<Array<{ item_key: string }>>`
+      SELECT item_key
+      FROM canvas_coverage_items
+      WHERE project_id = ${projectId}
+        AND canvas_id = ${canvasId}
+      LIMIT 2000`,
   ]);
 
   const totalTargetRecords = Number(countRows[0]?.total ?? rows.length);
   const sessions = sessionRows.map((row) => mapSessionRow(row));
-  const aggregated = aggregateSurfaceTrafficRecords(rows, { limit });
+  const knownTemplatePaths = coverageTemplateRows.map((row) => String(row.item_key ?? ""));
+  const aggregated = aggregateSurfaceTrafficRecords(rows, { limit, knownTemplatePaths });
   const scanTruncated = totalTargetRecords > rows.length;
 
   return {
@@ -152,6 +163,9 @@ export async function queryCanvasSurfaceTraffic(
     items: aggregated.items,
     total_paths: aggregated.total_paths,
     total_observations: aggregated.total_observations,
+    matched_observations: aggregated.matched_observations,
+    unmatched_observations: aggregated.unmatched_observations,
+    unmatched_summary: aggregated.unmatched_summary,
     scanned_records: rows.length,
     truncated: aggregated.truncated || scanTruncated,
   };

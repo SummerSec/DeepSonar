@@ -36,47 +36,72 @@ test("normalizeSurfaceTrafficPath 剥离 query、fragment、userinfo、矩阵令
   }
 });
 
-test("aggregateSurfaceTrafficRecords 仅聚合未软删除的 target 流量并保持零原文泄漏", () => {
-  const result = aggregateSurfaceTrafficRecords([
-    {
-      traffic_class: "target",
-      target_host: "app.local",
-      method: "get",
-      path_query: "/api/orders/1001?api_key=leak_1",
-      status_code: 200,
-      observed_at: "2026-12-18T10:00:00.000Z",
-    },
-    {
-      traffic_class: "target",
-      target_host: "app.local",
-      method: "POST",
-      path_query: "/api/orders/2002?api_key=leak_2",
-      status_code: 403,
-      observed_at: "2026-12-18T10:05:00.000Z",
-    },
-    // 非 target（LLM/平台）记录必须被过滤
-    {
-      traffic_class: "llm",
-      target_host: "llm.local",
-      method: "POST",
-      path_query: "/v1/responses?secret=llm",
-      status_code: 200,
-      observed_at: "2026-12-18T10:06:00.000Z",
-    },
-    // 已软删除记录必须被过滤
-    {
-      traffic_class: "target",
-      deleted_at: "2026-12-18T10:07:00.000Z",
-      target_host: "app.local",
-      method: "DELETE",
-      path_query: "/api/admin/drop",
-      status_code: 500,
-      observed_at: "2026-12-18T10:07:00.000Z",
-    },
-  ]);
+test("aggregateSurfaceTrafficRecords 仅输出已确认公开模板路径，未知路径含普通与编码短标记绝不回显且仅计粗粒度合计", () => {
+  const result = aggregateSurfaceTrafficRecords(
+    [
+      {
+        traffic_class: "target",
+        target_host: "app.local",
+        method: "get",
+        path_query: "/api/orders/1001?api_key=leak_1",
+        status_code: 200,
+        observed_at: "2026-12-18T10:00:00.000Z",
+      },
+      {
+        traffic_class: "target",
+        target_host: "app.local",
+        method: "POST",
+        path_query: "/api/orders/mk-order-ref?api_key=leak_2",
+        status_code: 403,
+        observed_at: "2026-12-18T10:05:00.000Z",
+      },
+      // 未知路径：含无敏感意义的合成短标记（普通形式与百分号编码形式）
+      {
+        traffic_class: "target",
+        target_host: "app.local",
+        method: "GET",
+        path_query: "/unknown/mk-plain-7a/profile",
+        status_code: 200,
+        observed_at: "2026-12-18T10:06:00.000Z",
+      },
+      {
+        traffic_class: "target",
+        target_host: "app.local",
+        method: "GET",
+        path_query: "/unknown/mk%2Denc%2D9b/profile",
+        status_code: 404,
+        observed_at: "2026-12-18T10:06:30.000Z",
+      },
+      // 非 target（LLM/平台）记录必须被过滤
+      {
+        traffic_class: "llm",
+        target_host: "llm.local",
+        method: "POST",
+        path_query: "/v1/responses?secret=llm",
+        status_code: 200,
+        observed_at: "2026-12-18T10:06:00.000Z",
+      },
+      // 已软删除记录必须被过滤
+      {
+        traffic_class: "target",
+        deleted_at: "2026-12-18T10:07:00.000Z",
+        target_host: "app.local",
+        method: "DELETE",
+        path_query: "/api/orders/999",
+        status_code: 500,
+        observed_at: "2026-12-18T10:07:00.000Z",
+      },
+    ],
+    { knownTemplatePaths: ["GET /api/orders/{id}"] },
+  );
 
   assert.equal(result.total_paths, 1);
-  assert.equal(result.total_observations, 2);
+  assert.equal(result.total_observations, 4);
+  assert.equal(result.matched_observations, 2);
+  assert.equal(result.unmatched_observations, 2);
+  assert.equal(result.unmatched_summary.observation_count, 2);
+  assert.deepEqual(result.unmatched_summary.methods, ["GET"]);
+  assert.deepEqual(result.unmatched_summary.status_classes, ["2xx", "4xx"]);
   assert.equal(result.truncated, false);
   assert.equal(result.items.length, 1);
   const item = result.items[0]!;
@@ -87,7 +112,11 @@ test("aggregateSurfaceTrafficRecords 仅聚合未软删除的 target 流量并�
   assert.deepEqual(item.status_classes, ["2xx", "4xx"]);
   assert.deepEqual(item.status_counts, { "2xx": 1, "4xx": 1 });
   assert.equal(item.last_observed_at, "2026-12-18T10:05:00.000Z");
-  assert.doesNotMatch(JSON.stringify(result), /leak_1|leak_2|llm\.local|\/api\/admin\/drop/);
+  // 响应中严禁回显 query、非 target、未命中模板路径与普通/编码合成短标记
+  assert.doesNotMatch(
+    JSON.stringify(result),
+    /leak_1|leak_2|llm\.local|mk-order-ref|mk-plain-7a|mk-enc-9b|mk%2Denc%2D9b|unknown/i,
+  );
 });
 
 test("aggregateSurfaceTrafficRecords 尊重 limit 截断并正确分类状态码", () => {
@@ -103,7 +132,7 @@ test("aggregateSurfaceTrafficRecords 尊重 limit 截断并正确分类状态码
     { traffic_class: "target", target_host: "app.local", method: "GET", path_query: "/b", status_code: 200 },
     { traffic_class: "target", target_host: "app.local", method: "GET", path_query: "/b", status_code: 200 },
   ];
-  const limited = aggregateSurfaceTrafficRecords(rows, { limit: 1 });
+  const limited = aggregateSurfaceTrafficRecords(rows, { limit: 1, knownTemplatePaths: ["/a", "/b"] });
   assert.equal(limited.truncated, true);
   assert.equal(limited.total_paths, 2);
   assert.equal(limited.items.length, 1);
