@@ -129,7 +129,23 @@ export function factProposalToArtifact(fact: {
       statement: fact.verification.actual ?? fact.description,
       polarity: verificationPolarity(fact.verification.outcome),
     });
+    if (fact.verification.control_check) {
+      const firstControlRef = fact.verification.control_check.artifact_refs?.[0];
+      evidence.push({
+        kind: "control_check",
+        statement: fact.verification.control_check.actual,
+        polarity: verificationPolarity(fact.verification.control_check.outcome),
+        uri: firstControlRef?.uri,
+        sha256: firstControlRef?.sha256,
+      });
+    }
   }
+  const extensions: Record<string, Record<string, unknown>> = {
+    ...(input.extensions ?? {}),
+    ...(fact.verification?.control_check
+      ? { "verification.control_check": { ...fact.verification.control_check } }
+      : {}),
+  };
   return {
     kind: input.kind ?? ARTIFACT_KIND_OBSERVATION,
     schema_version: input.schema_version ?? ARTIFACT_SCHEMA_VERSION_DEFAULT,
@@ -137,7 +153,7 @@ export function factProposalToArtifact(fact: {
     claims,
     evidence,
     relations: input.relations ?? [],
-    extensions: input.extensions ?? {},
+    extensions,
     body: compact({
       title: fact.title,
       description: fact.description,
@@ -147,7 +163,11 @@ export function factProposalToArtifact(fact: {
   };
 }
 
-export function findingProposalToArtifact(finding: NormalizedFindingProposal, outcomeAdmission?: Record<string, unknown>): ArtifactWrite {
+export function findingProposalToArtifact(
+  finding: NormalizedFindingProposal,
+  outcomeAdmission?: Record<string, unknown>,
+  relations: ArtifactRelationInput[] = [],
+): ArtifactWrite {
   const profile = finding.profile;
   const evidenceRefs = finding.evidence_refs ?? [];
   return {
@@ -171,7 +191,7 @@ export function findingProposalToArtifact(finding: NormalizedFindingProposal, ou
       polarity: "unknown" as const,
       uri: ref,
     })),
-    relations: [],
+    relations,
     extensions: {
       ...(outcomeAdmission ? { task_outcome_admission: outcomeAdmission } : {}),
       [profile]: compact({
@@ -185,6 +205,7 @@ export function findingProposalToArtifact(finding: NormalizedFindingProposal, ou
         quantities: finding.quantities,
         impact: finding.impact,
         vulnology: finding.vulnology,
+        derived_from_finding_ids: finding.derived_from_finding_ids,
       }),
     },
     body: compact({

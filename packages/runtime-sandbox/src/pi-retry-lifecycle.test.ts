@@ -172,7 +172,8 @@ class PiProcess implements RuntimeProcess {
     this.wake?.();
   }
   async closeStdin() { this.stdinClosed = true; this.ended = true; this.wake?.(); }
-  async kill() { this.ended = true; this.wake?.(); }
+  killed = false;
+  async kill() { this.killed = true; this.ended = true; this.wake?.(); }
   async *[Symbol.asyncIterator](): AsyncGenerator<RuntimeProcessChunk> {
     while (!this.ended) {
       const frame = this.queue.shift();
@@ -680,6 +681,80 @@ test("#1545 Pi 正常输出回合重置连续 thinking_only 计数，跨回合�
   assert.equal(result.text, "final-done");
 });
 
+const toolTurn = {
+  role: "assistant", stopReason: "toolUse",
+  content: [{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "sample.txt" } }],
+};
+const completed = { type: "turn_end", message: toolTurn,
+  toolResults: [{ role: "toolResult", toolCallId: "call-1", isError: false }] };
+const threshold = { type: "compaction_start", reason: "threshold" };
+const summaryFailure = (kind = "Summarization") => ({
+  type: "compaction_end", reason: "threshold", aborted: false, willRetry: false,
+  errorMessage: `Auto-compaction failed: ${kind} failed: Error reading response: malformed server-sent event JSON.`,
+});
+const nextTurn = { type: "turn_start" };
+const settled = { type: "agent_settled", aborted: false };
+const reply = { type: "message_end", message: successMessage };
+
+for (const kind of ["Summarization", "Turn prefix summarization"]) {
+  test('#1695 Pi stops at ' + kind + ' failure even with queued native progress', async () => {
+    const { runtime, processes } = fakeRuntime({ turnFrames: [[
+      { type: "message_end", message: toolTurn },
+      { type: "tool_execution_start", toolCallId: "call-1", toolName: "read", args: {} },
+      { type: "tool_execution_end", toolCallId: "call-1", toolName: "read", isError: false, result: "sample" },
+      completed, threshold, summaryFailure(kind), nextTurn,
+      { type: "tool_execution_start", toolCallId: "late", toolName: "read", args: {} }, reply, settled,
+    ]] });
+    const events: Record<string, unknown>[] = [];
+    const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "original",
+      completionGate: () => false, recoveryGuard: () => ({ allowed: true }), onEvent: e => events.push(e) });
+    assert.equal(result.terminalOutcome, "failure");
+    assert.match(result.error ?? "", /Auto-compaction failed/);
+    assert.equal(processes.length, 1);
+    assert.equal(processes[0]!.stdinClosed, true);
+    assert.deepEqual(processes[0]!.commands.map(c => c.type), ["get_state", "prompt"]);
+    assert.equal(events.filter(e => e.type === "tool.call.started").length, 1);
+    assert.equal(events.filter(e => e.type === "context.compacted").length, 0);
+    assert.equal(processes[0]!.killed, true);
+    const diag = events.filter(e => e.code === "PI_AUTO_COMPACTION_STREAM_INTERRUPTED");
+    assert.equal(diag.length, 1);
+    assert.equal(diag[0]!.host_action, "stop");
+    assert.equal(diag[0]!.execution, "unknown");
+    assert.equal(diag[0]!.usage, "unknown");
+  });
+}
+
+const failedSummary = summaryFailure();
+for (const [scenario, frames, expected] of [
+  ["null result", [completed, threshold, { ...failedSummary, result: null }, nextTurn, reply, settled], /Auto-compaction failed/],
+  ["no paired start", [completed, failedSummary, nextTurn, reply, settled], /Auto-compaction failed/],
+  ["stale response", [completed, threshold, failedSummary, reply, settled], /Auto-compaction failed/],
+  ["incomplete tool", [completed, threshold, failedSummary, nextTurn, { type: "message_end",
+    message: { ...toolTurn, content: [{ type: "toolCall", name: "read" }] } }, settled], /Auto-compaction failed/],
+  ["no turn", [completed, threshold, failedSummary, settled], /Auto-compaction failed/],
+  ["no new response", [completed, threshold, failedSummary, nextTurn, settled], /Auto-compaction failed/],
+  ["no tool receipt", [{ ...completed, toolResults: [] }, threshold, failedSummary, nextTurn, reply, settled], /Auto-compaction failed/],
+  ["wrong tool", [{ ...completed, toolResults: [{ ...completed.toolResults[0], toolCallId: "other" }] }, threshold, failedSummary, nextTurn, reply, settled], /Auto-compaction failed/],
+  ["manual", [completed, threshold, { ...failedSummary, reason: "manual" }, nextTurn, reply, settled], /Auto-compaction failed/],
+  ["overflow", [completed, threshold, { ...failedSummary, reason: "overflow" }, nextTurn, reply, settled], /Auto-compaction failed/],
+  ["aborted", [completed, threshold, { ...failedSummary, aborted: true }, nextTurn, reply, settled], /aborted/],
+  ["terminal", [completed, { type: "agent_end" }, threshold, failedSummary, nextTurn, reply, settled], /Auto-compaction failed/],
+  ["native retry", [completed, threshold, { ...failedSummary, willRetry: true }, nextTurn, reply, settled], /Auto-compaction failed/],
+  ["other error", [completed, threshold, { ...failedSummary, errorMessage: "Auto-compaction failed: 403" }, nextTurn, reply, settled], /403/],
+  ["thinking", [completed, threshold, failedSummary, nextTurn, { type: "message_end", message: thinkingWithRawXmlMessage }, settled], /Auto-compaction failed/],
+  ["subsequent failure", [completed, threshold, failedSummary, nextTurn, { type: "message_end",
+    message: { ...failedMessage, errorMessage: "403 Forbidden" } }, settled], /Auto-compaction failed/],
+  ["cancelled", [completed, threshold, failedSummary, nextTurn, { ...settled, aborted: true }], /Auto-compaction failed/],
+] as const) {
+  test(`#1686 no false success or extra input on ${scenario}`, { timeout: 5000 }, async () => {
+    const { runtime, processes } = fakeRuntime({ turnFrames: [frames] });
+    const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "original", completionGate: () => false });
+    assert.equal(result.terminalOutcome, "failure");
+    assert.match(result.error ?? "", expected);
+    assert.equal(processes[0]!.commands.length, 2);
+  });
+}
+
 test("#1545 Pi 未解决的上游模型错误不被 thinking_only 纠偏掩盖，只读会话不触发纠偏", { timeout: 5_000 }, async () => {
   const { runtime, processes } = fakeRuntime({
     turnFrames: [[
@@ -719,3 +794,60 @@ test("#1545 Pi 未解决的上游模型错误不被 thinking_only 纠偏掩盖�
   assert.equal(readOnlyResult.terminalOutcome, "failure");
   assert.equal(readOnlyResult.error, "PI_MODEL_RESPONSE_WITHOUT_OUTPUT: stop_reason=stop content=thinking_only");
 });
+
+const malformed = { ...failedMessage, errorMessage: "Error reading response: malformed server-sent event JSON." };
+const interrupted = [
+  { type: "message_update", assistantMessageEvent: { type: "error", error: malformed } },
+  { type: "message_end", message: malformed },
+  { type: "agent_end", willRetry: false },
+  { type: "agent_settled", aborted: false },
+];
+
+test("#1695 after settlement malformed SSE is diagnostic only, even with prior completed tools", async () => {
+  const { runtime, processes } = fakeRuntime({ turnFrames: [[
+    { type: "tool_execution_start", toolCallId: "one", toolName: "read", args: {} },
+    { type: "tool_execution_end", toolCallId: "one", toolName: "read", result: "previous work" },
+    { type: "message_start", message: { role: "assistant" } },
+    { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "partial" } },
+    ...interrupted,
+  ], [{ type: "message_end", message: successMessage }, { type: "agent_settled", aborted: false }]] });
+  const events: Record<string, unknown>[] = [];
+  const checks: unknown[] = [];
+  const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "original-private",
+    recoveryGuard: () => { checks.push(true); return { allowed: true }; },
+    completionGate: () => processes[0]!.commands.length >= 3, onEvent: event => events.push(event) });
+  assert.deepEqual(checks, []);
+  assert.equal(processes.length, 1);
+  assert.deepEqual(processes[0]!.commands.map(c => c.type), ["get_state", "prompt"]);
+  assert.equal(processes[0]!.stdinClosed, true);
+  assert.equal(events.filter(e => e.type === "tool.call.started").length, 1);
+  const diag = events.filter(e => e.code === "PI_RESPONSE_STREAM_INTERRUPTED");
+  assert.equal(diag.length, 1);
+  assert.equal(diag[0]!.execution, "unknown");
+  assert.equal(diag[0]!.usage, "unknown");
+  assert.doesNotMatch(JSON.stringify(diag), /original-private|partial|previous work/);
+  assert.equal(result.terminalOutcome, "failure");
+  assert.match(result.error ?? "", /malformed server-sent event JSON/);
+});
+
+for (const scenario of ["missing", "accepted", "tool", "tool_partial",
+  "aborted", "process", "wrong_error", "compaction", "update_only", "read_only", "tool_in_message"] as const) {
+  test(`#1684 no continuation for ${scenario}`, { timeout: 5000 }, async () => {
+    const frames: Record<string, unknown>[] = [...interrupted];
+    if (scenario === "tool") frames.unshift({ type: "tool_execution_start", toolCallId: "pending", toolName: "read", args: {} });
+    if (scenario === "tool_in_message") frames[1] = { type: "message_end", message: { ...malformed, content: [{ type: "toolCall" }] } };
+    if (scenario === "tool_partial") frames.unshift({ type: "message_update", assistantMessageEvent: { type: "toolcall_start" } });
+    if (scenario === "aborted") frames[3] = { type: "agent_settled", aborted: true };
+    if (scenario === "process") frames.unshift({ type: "extension_error", error: "fatal" });
+    if (scenario === "wrong_error") frames[1] = { type: "message_end", message: failedMessage };
+    if (scenario === "compaction") frames.unshift({ type: "compaction_end", errorMessage: malformed.errorMessage });
+    if (scenario === "update_only") frames.splice(1, 1);
+    const { runtime, processes } = fakeRuntime({ turnFrames: [frames] });
+    const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "initial",
+      readOnlyConversation: scenario === "read_only" ? true : undefined,
+      completionGate: scenario === "read_only" ? undefined : () => scenario === "accepted",
+      recoveryGuard: scenario === "missing" ? undefined : () => ({ allowed: true }) });
+    assert.equal(processes[0]!.commands.length, 2);
+    assert.equal(result.terminalOutcome, "failure");
+  });
+}

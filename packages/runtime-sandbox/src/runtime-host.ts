@@ -29,6 +29,29 @@ export interface RuntimeAsyncRunOptions extends RuntimeRunOptions {
   diagnosticSecrets?: readonly string[];
 }
 
+export const STDIN_CLOSED_BEFORE_WRITE_CODE = "STDIN_CLOSED_BEFORE_WRITE" as const;
+
+const STDIN_CLOSED_BEFORE_WRITE_BRANDS = new WeakSet<object>();
+
+/**
+ * 宿主本地写前证明：在任何字节交给底层传输或 WebSocket 之前，进程 stdin 已关闭。
+ * 严禁在写入 I/O 启动后再构造或抛出此错误。
+ */
+export class StdinClosedBeforeWriteError extends Error {
+  readonly code = STDIN_CLOSED_BEFORE_WRITE_CODE;
+  readonly externalEffect = false as const;
+
+  constructor(message = "agent stdin 已关闭，无法追加消息") {
+    super(message);
+    this.name = "StdinClosedBeforeWriteError";
+    STDIN_CLOSED_BEFORE_WRITE_BRANDS.add(this);
+  }
+}
+
+export function isStdinClosedBeforeWriteError(error: unknown): error is StdinClosedBeforeWriteError {
+  return error instanceof StdinClosedBeforeWriteError && STDIN_CLOSED_BEFORE_WRITE_BRANDS.has(error);
+}
+
 export interface RuntimeProcess extends AsyncIterable<RuntimeProcessChunk> {
   readonly id?: string;
   getTerminationDiagnostic?(): RuntimeProcessDiagnostic | undefined;

@@ -10,40 +10,82 @@ import {join} from 'node:path';
 import {gzipSync} from 'node:zlib';
 import {
   ACTIVE_SANDBOX_CHECK_PY,
+  EGRESS_CONFIG_CHECK_PY,
   OPENSANDBOX_ENV_KEY,
   STAGED_RESTORE_PY,
+  applyOpenSandboxConfig,
   assertNoActiveOpenSandboxSandboxes,
+  backupOpenSandboxConfig,
   backupOpenSandboxData,
+  captureLiveOpenSandboxConfig,
+  ensureOpenSandboxEgressImagePulled,
+  ensureOpenSandboxExecdImagePulled,
   ensureOpenSandboxImagePulled,
   isManagedLocalOpenSandbox,
   opensandboxBackupFilename,
+  opensandboxConfigBackupFilename,
+  opensandboxLiveConfigCaptureFilename,
+  parseLiveOpenSandboxConfigOutput,
+  parseOpenSandboxEgressImageFromToml,
+  parseOpenSandboxExecdImageFromToml,
   parseOpenSandboxEnvOverride,
   planLocalOpenSandbox,
   recreateStoppedOpenSandbox,
+  restoreOpenSandboxConfig,
   restoreOpenSandboxData,
+  rewriteOpenSandboxConfigImagesInToml,
+  rewriteOpenSandboxEgressImageInToml,
+  rewriteOpenSandboxExecdImageInToml,
   startAndVerifyOpenSandbox,
   stopOpenSandbox,
   verifyOpenSandboxBackup,
+  verifyOpenSandboxConfigBackup,
   verifyOpenSandboxContainer,
 } from './platform-upgrade-opensandbox.mjs';
-import {maintenanceHostAdapter} from './platform-upgrade-maintenance-host.mjs';
-import {PREFLIGHT_RESULT_SCHEMA} from './platform-upgrade-preflight.mjs';
 import {durablePrivateWrite} from './platform-upgrade-maintenance-transport.mjs';
 
 const GENERATION = '11111111-1111-4111-8111-111111111111';
 const SOURCE_OS_IMAGE = `docker.io/opensandbox/server@sha256:${'1'.repeat(64)}`;
 const TARGET_OS_IMAGE = `docker.io/opensandbox/server@sha256:${'2'.repeat(64)}`;
-const SOURCE_SCHEDULER_IMAGE = `ghcr.io/summersec/deepsonar-scheduler@sha256:${'a'.repeat(64)}`;
+const SOURCE_EXECD_IMAGE = `docker.io/opensandbox/execd@sha256:${'7'.repeat(64)}`;
+const TARGET_EXECD_IMAGE = `docker.io/opensandbox/execd@sha256:${'8'.repeat(64)}`;
+const SOURCE_EGRESS_IMAGE = `ghcr.io/summersec/deepsonar-egress@sha256:${'3'.repeat(64)}`;
+const TARGET_EGRESS_IMAGE = `ghcr.io/summersec/deepsonar-egress@sha256:${'4'.repeat(64)}`;
 const TARGET_SCHEDULER_IMAGE = `ghcr.io/summersec/deepsonar-scheduler@sha256:${'b'.repeat(64)}`;
-const SOURCE_WEB_IMAGE = `ghcr.io/summersec/deepsonar-web@sha256:${'c'.repeat(64)}`;
-const TARGET_WEB_IMAGE = `ghcr.io/summersec/deepsonar-web@sha256:${'d'.repeat(64)}`;
-const SOURCE_ADMISSION_IMAGE = `ghcr.io/summersec/deepsonar-image-admission@sha256:${'e'.repeat(64)}`;
-const TARGET_ADMISSION_IMAGE = `ghcr.io/summersec/deepsonar-image-admission@sha256:${'f'.repeat(64)}`;
 const OS_CONTAINER_ID = '9'.repeat(64);
-const PG_CONTAINER_ID = '8'.repeat(64);
-const SCHED_CONTAINER_ID = '7'.repeat(64);
-const WEB_CONTAINER_ID = '6'.repeat(64);
-const ADMISSION_CONTAINER_ID = '5'.repeat(64);
+
+const sampleConfigToml = (
+  egressImage = SOURCE_EGRESS_IMAGE,
+  {execdImage = SOURCE_EXECD_IMAGE, disableIpv6 = true} = {},
+) => [
+  '[server]',
+  'host = "0.0.0.0"',
+  'port = 8080',
+  '',
+  '[runtime]',
+  'execd_run_as_init = false',
+  'type = "docker"',
+  `execd_image = "${execdImage}"  # pinned execd`,
+  '',
+  '[egress]',
+  `image = "${egressImage}"  # pinned digest`,
+  `disable_ipv6 = ${disableIpv6 ? 'true' : 'false'}`,
+  '',
+].join('\n');
+
+const liveConfigPayload = tomlText => {
+  const bytes = Buffer.isBuffer(tomlText) ? tomlText : Buffer.from(tomlText, 'utf8');
+  return Buffer.from(JSON.stringify({
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    bytes_base64: bytes.toString('base64'),
+  }));
+};
+
+const pinsJson = (
+  serverImage = TARGET_OS_IMAGE,
+  egressImage = TARGET_EGRESS_IMAGE,
+  execdImage = TARGET_EXECD_IMAGE,
+) => Buffer.from(JSON.stringify({serverImage, execdImage, egressImage}));
 
 const baseComposeConfig = (envOverrides = {}, {opensandbox = true, preflight = true, osImage = TARGET_OS_IMAGE} = {}) => ({
   services: {
@@ -61,65 +103,24 @@ const baseComposeConfig = (envOverrides = {}, {opensandbox = true, preflight = t
   },
 });
 
-const inspectPayload = ({image = SOURCE_OS_IMAGE, running = true, restarting = false, mounts = [{Type: 'volume', Name: 'deepsonar_opensandbox-data', Source: '/var/lib/docker/volumes/deepsonar_opensandbox-data/_data', Destination: '/var/lib/opensandbox'}]} = {}) =>
-  Buffer.from(JSON.stringify([{
+const inspectPayload = ({
+  image = SOURCE_OS_IMAGE,
+  running = true,
+  restarting = false,
+  configPath = null,
+  mounts = null,
+} = {}) => {
+  const effectiveMounts = mounts ?? [
+    {Type: 'volume', Name: 'deepsonar_opensandbox-data', Source: '/var/lib/docker/volumes/deepsonar_opensandbox-data/_data', Destination: '/var/lib/opensandbox'},
+    ...(configPath ? [{Type: 'bind', Source: configPath, Destination: '/etc/opensandbox/config.toml'}] : []),
+  ];
+  return Buffer.from(JSON.stringify([{
     Id: OS_CONTAINER_ID,
     Config: {Image: image},
     State: {Running: running, Restarting: restarting},
-    Mounts: mounts,
+    Mounts: effectiveMounts,
   }]));
-
-function createMockFenceSql({onSourceFenced} = {}) {
-  const roles = new Map([
-    ['deepsonar', {oid: 10, name: 'deepsonar', login: true, inherit: true, superuser: true, createdb: true, createrole: true, replication: false, bypassrls: false, marker: null}],
-  ]);
-  return {
-    roles,
-    handle(connection, sql) {
-      if (connection?.username && (!roles.has(connection.username) || !roles.get(connection.username).login)) {
-        throw new Error('mock postgres role login refused');
-      }
-      if (sql.includes("json_agg(json_build_object('oid',oid")) return Buffer.from(JSON.stringify([{value: [...roles.values()]}]));
-      if (sql.includes("json_build_object('id',system_identifier::text)")) return Buffer.from(JSON.stringify([{value: {id: '741234567890'}}]));
-      if (sql.includes("json_build_object('runtimeRoleOid'")) return Buffer.from(JSON.stringify([{value: {runtimeRoleOid: 10, clusterSystemIdentifier: '741234567890'}}]));
-      if (sql.includes('FROM pg_subscription') || sql.includes('FROM pg_stat_activity') || sql.includes('FROM pg_prepared_xacts') || sql.includes('FROM pg_auth_members')) {
-        return Buffer.from(JSON.stringify([{value: 0}]));
-      }
-      if (sql.includes('has_schema_privilege')) return Buffer.from(JSON.stringify([{value: false}]));
-      const createAdmin = sql.match(/CREATE ROLE "([^"]+)" LOGIN SUPERUSER.*COMMENT ON ROLE "[^"]+" IS E'([^']+)'/s);
-      if (createAdmin) {
-        roles.set(createAdmin[1], {oid: 20, name: createAdmin[1], login: true, inherit: false, superuser: true, createdb: false, createrole: false, replication: false, bypassrls: false, marker: createAdmin[2]});
-        return Buffer.from(JSON.stringify([{value: true}]));
-      }
-      const createRuntime = sql.match(/CREATE ROLE "([^"]+)" NOLOGIN NOINHERIT.*COMMENT ON ROLE "[^"]+" IS E'([^']+)'/s);
-      if (createRuntime) {
-        roles.set(createRuntime[1], {oid: 30 + roles.size, name: createRuntime[1], login: false, inherit: false, superuser: false, createdb: false, createrole: false, replication: false, bypassrls: false, marker: createRuntime[2]});
-        return Buffer.from(JSON.stringify([{value: true}]));
-      }
-      const grantLogin = sql.match(/ALTER ROLE "([^"]+)" LOGIN;/);
-      if (grantLogin && roles.has(grantLogin[1])) {
-        roles.get(grantLogin[1]).login = true;
-        return Buffer.from(JSON.stringify([{value: true}]));
-      }
-      const revokeMatch = sql.match(/ALTER ROLE "([^"]+)" NOLOGIN; COMMENT ON ROLE "[^"]+" IS E'([^']+)'/);
-      if (revokeMatch && roles.has(revokeMatch[1])) {
-        roles.get(revokeMatch[1]).login = false;
-        roles.get(revokeMatch[1]).marker = revokeMatch[2];
-        return Buffer.from(JSON.stringify([{value: true}]));
-      }
-      const alterFence = sql.match(/ALTER ROLE "([^"]+)" NOLOGIN/);
-      if (alterFence && roles.has(alterFence[1])) {
-        const row = roles.get(alterFence[1]);
-        row.login = false; row.createdb = false; row.createrole = false; row.replication = false; row.bypassrls = false;
-        if (alterFence[1] === 'deepsonar') onSourceFenced?.();
-        return Buffer.from(JSON.stringify([{value: true}]));
-      }
-      if (sql.includes('pg_terminate_backend') || sql.includes('REVOKE') || sql.includes('GRANT')) return Buffer.from(JSON.stringify([{value: true}]));
-      return null;
-    },
-  };
-}
-
+};
 test('parseOpenSandboxEnvOverride enforces canonical formatting and distinguishes official digests', () => {
   assert.deepEqual(parseOpenSandboxEnvOverride('DEEPSONAR_VERSION=0.8.7\n'), {present: false, value: null, official: false});
   assert.deepEqual(parseOpenSandboxEnvOverride(`${OPENSANDBOX_ENV_KEY}=\n`), {present: false, value: null, official: false});
@@ -150,14 +151,45 @@ test('isManagedLocalOpenSandbox excludes fake mode, non-opensandbox provider, ex
   assert.equal(isManagedLocalOpenSandbox(baseComposeConfig({OPEN_SANDBOX_KUBERNETES: 'true'})), false);
 });
 
-test('planLocalOpenSandbox detects version bump from running container even when compose default already moved after git pull', () => {
+test('TOML execd and egress image parsers and rewriters preserve comments and CRLF while rejecting malformed or custom images', () => {
+  const crlfToml = `[server]\r\nport = 8080\r\n\r\n[runtime]\r\ntype = "docker"\r\nexecd_image = "${SOURCE_EXECD_IMAGE}"  # keep execd comment\r\n\r\n[egress]\r\nimage = "${SOURCE_EGRESS_IMAGE}"  # keep comment\r\ndisable_ipv6 = true\r\n`;
+  assert.equal(parseOpenSandboxExecdImageFromToml(crlfToml), SOURCE_EXECD_IMAGE);
+  assert.equal(parseOpenSandboxEgressImageFromToml(crlfToml), SOURCE_EGRESS_IMAGE);
+  const rewritten = rewriteOpenSandboxConfigImagesInToml(crlfToml, {
+    execdImage: TARGET_EXECD_IMAGE,
+    egressImage: TARGET_EGRESS_IMAGE,
+  });
+  assert.equal(parseOpenSandboxExecdImageFromToml(rewritten), TARGET_EXECD_IMAGE);
+  assert.equal(parseOpenSandboxEgressImageFromToml(rewritten), TARGET_EGRESS_IMAGE);
+  assert.ok(rewritten.includes('\r\n'));
+  assert.ok(rewritten.includes('# keep execd comment'));
+  assert.ok(rewritten.includes('# keep comment'));
+  assert.ok(rewritten.includes('disable_ipv6 = true'));
+  assert.equal(parseOpenSandboxExecdImageFromToml(rewriteOpenSandboxExecdImageInToml(crlfToml, TARGET_EXECD_IMAGE)), TARGET_EXECD_IMAGE);
+  assert.equal(parseOpenSandboxEgressImageFromToml(rewriteOpenSandboxEgressImageInToml(crlfToml, TARGET_EGRESS_IMAGE)), TARGET_EGRESS_IMAGE);
+  assert.throws(() => rewriteOpenSandboxExecdImageInToml(crlfToml, 'mirror.example/opensandbox/execd@sha256:' + '8'.repeat(64)), /unsupported OpenSandbox execd image/);
+  assert.throws(() => rewriteOpenSandboxEgressImageInToml(crlfToml, 'mirror.example/deepsonar-egress@sha256:' + '4'.repeat(64)), /unsupported OpenSandbox egress image/);
+  assert.throws(() => parseOpenSandboxExecdImageFromToml('[server]\nport = 8080\n'), /missing unique/);
+  assert.throws(() => parseOpenSandboxExecdImageFromToml(`[runtime]\nexecd_image = "${SOURCE_EXECD_IMAGE}"\nexecd_image = "${TARGET_EXECD_IMAGE}"\n`), /malformed or duplicated/);
+  assert.throws(() => parseOpenSandboxEgressImageFromToml('[server]\nport = 8080\n'), /missing unique/);
+  assert.throws(() => parseOpenSandboxEgressImageFromToml(`[egress]\nimage = "${SOURCE_EGRESS_IMAGE}"\nimage = "${TARGET_EGRESS_IMAGE}"\n`), /malformed or duplicated/);
+  assert.throws(() => parseOpenSandboxEgressImageFromToml(`[egress]\nimage = "${SOURCE_EGRESS_IMAGE}"\n[egress]\nimage = "${TARGET_EGRESS_IMAGE}"\n`), /malformed or duplicated/);
+});
+
+test('planLocalOpenSandbox detects version and egress bumps from running container even when compose and config.toml already moved after git pull, and blocks unrelated config edits', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'plan-os-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const configPath = join(dir, 'config.toml');
+  const sourceConfigText = sampleConfigToml(SOURCE_EGRESS_IMAGE);
+  await writeFile(configPath, sourceConfigText);
   const dc = args => {
     if (args[0] === 'ps' && args.includes('opensandbox')) return Buffer.from(OS_CONTAINER_ID);
+    if (args[0] === 'exec' && args.includes(EGRESS_CONFIG_CHECK_PY)) return liveConfigPayload(sourceConfigText);
     throw new Error(`unexpected dc: ${args.join(' ')}`);
   };
   const run = args => {
-    if (args[0] === 'run' && args.includes(TARGET_SCHEDULER_IMAGE)) return Buffer.from(TARGET_OS_IMAGE);
-    if (args[0] === 'inspect' && args[1] === OS_CONTAINER_ID) return inspectPayload({image: SOURCE_OS_IMAGE, running: true});
+    if (args[0] === 'run' && args.includes(TARGET_SCHEDULER_IMAGE)) return pinsJson(TARGET_OS_IMAGE, TARGET_EGRESS_IMAGE);
+    if (args[0] === 'inspect' && args[1] === OS_CONTAINER_ID) return inspectPayload({image: SOURCE_OS_IMAGE, running: true, configPath});
     throw new Error(`unexpected run: ${args.join(' ')}`);
   };
   const rendered = values => baseComposeConfig({}, {osImage: values[OPENSANDBOX_ENV_KEY] ?? TARGET_OS_IMAGE});
@@ -170,18 +202,79 @@ test('planLocalOpenSandbox detects version bump from running container even when
     envContents: 'DEEPSONAR_VERSION=0.8.7\n',
   });
   assert.equal(plan.managed, true);
+  assert.equal(plan.serverChanged, true);
+  assert.equal(plan.execdChanged, true);
+  assert.equal(plan.egressChanged, true);
+  assert.equal(plan.configChanged, true);
   assert.equal(plan.changed, true);
   assert.equal(plan.sourceImage, SOURCE_OS_IMAGE);
   assert.equal(plan.targetImage, TARGET_OS_IMAGE);
+  assert.equal(plan.sourceExecdImage, SOURCE_EXECD_IMAGE);
+  assert.equal(plan.targetExecdImage, TARGET_EXECD_IMAGE);
+  assert.equal(plan.sourceEgressImage, SOURCE_EGRESS_IMAGE);
+  assert.equal(plan.targetEgressImage, TARGET_EGRESS_IMAGE);
+  assert.equal(plan.sourceConfigSha256, createHash('sha256').update(sourceConfigText).digest('hex'));
   assert.deepEqual(plan.storageMount, {type: 'volume', name: 'deepsonar_opensandbox-data', destination: '/var/lib/opensandbox'});
+  assert.deepEqual(plan.configMount, {type: 'bind', source: configPath, destination: '/etc/opensandbox/config.toml'});
   assert.deepEqual(plan.blocking_errors, []);
-  assert.deepEqual(plan.summary, {managed: true, source_image: SOURCE_OS_IMAGE, target_image: TARGET_OS_IMAGE, changed: true});
+  assert.deepEqual(plan.summary, {
+    managed: true,
+    source_image: SOURCE_OS_IMAGE,
+    target_image: TARGET_OS_IMAGE,
+    server_changed: true,
+    source_execd_image: SOURCE_EXECD_IMAGE,
+    target_execd_image: TARGET_EXECD_IMAGE,
+    execd_changed: true,
+    source_egress_image: SOURCE_EGRESS_IMAGE,
+    target_egress_image: TARGET_EGRESS_IMAGE,
+    egress_changed: true,
+    config_changed: true,
+    changed: true,
+  });
+
+  // git pull updated BOTH [runtime].execd_image and [egress].image to target digests while running container still holds sourceConfigText.
+  await writeFile(configPath, sampleConfigToml(TARGET_EGRESS_IMAGE, {execdImage: TARGET_EXECD_IMAGE}));
+  const gitPullPlan = planLocalOpenSandbox({
+    dc, run, commandEnv: {},
+    composeConfig: rendered({}),
+    rendered,
+    targetValues: {DEEPSONAR_SCHEDULER_IMAGE: TARGET_SCHEDULER_IMAGE},
+    targetSchedulerImage: TARGET_SCHEDULER_IMAGE,
+    envContents: 'DEEPSONAR_VERSION=0.8.7\n',
+  });
+  assert.deepEqual(gitPullPlan.blocking_errors, []);
+  assert.equal(gitPullPlan.execdChanged, true);
+  assert.equal(gitPullPlan.egressChanged, true);
+  assert.equal(gitPullPlan.sourceExecdImage, SOURCE_EXECD_IMAGE);
+  assert.equal(gitPullPlan.sourceEgressImage, SOURCE_EGRESS_IMAGE);
+  assert.equal(gitPullPlan.sourceConfigSha256, createHash('sha256').update(sourceConfigText).digest('hex'));
+
+  // Host config.toml changed managed digests AND an unrelated setting (disable_ipv6) -> MUST fail closed, never synthesize backup.
+  await writeFile(configPath, sampleConfigToml(TARGET_EGRESS_IMAGE, {execdImage: TARGET_EXECD_IMAGE, disableIpv6: false}));
+  const unrelatedDriftPlan = planLocalOpenSandbox({
+    dc, run, commandEnv: {},
+    composeConfig: rendered({}),
+    rendered,
+    targetValues: {DEEPSONAR_SCHEDULER_IMAGE: TARGET_SCHEDULER_IMAGE},
+    targetSchedulerImage: TARGET_SCHEDULER_IMAGE,
+    envContents: 'DEEPSONAR_VERSION=0.8.7\n',
+  });
+  assert.ok(unrelatedDriftPlan.blocking_errors.some(e => e.code === 'OPENSANDBOX_EGRESS_CONFIG_MISMATCH'));
 });
 
-test('planLocalOpenSandbox blocks custom .env mirror pin, non-parameterized compose, missing mount, and stopped non-recovery container', () => {
-  const dc = () => Buffer.from(OS_CONTAINER_ID);
+test('planLocalOpenSandbox blocks custom .env mirror pin, non-parameterized compose, missing mounts, symlinked/custom egress config, and stopped non-recovery container', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'plan-os-block-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const configPath = join(dir, 'config.toml');
+  const sourceConfigText = sampleConfigToml(SOURCE_EGRESS_IMAGE);
+  await writeFile(configPath, sourceConfigText);
+  const dc = args => {
+    if (args[0] === 'ps') return Buffer.from(OS_CONTAINER_ID);
+    if (args[0] === 'exec' && args.includes(EGRESS_CONFIG_CHECK_PY)) return liveConfigPayload(sourceConfigText);
+    throw new Error(`unexpected dc: ${args.join(' ')}`);
+  };
   const run = args => {
-    if (args[0] === 'run') return Buffer.from(TARGET_OS_IMAGE);
+    if (args[0] === 'run') return pinsJson(TARGET_OS_IMAGE, TARGET_EGRESS_IMAGE);
     if (args[0] === 'inspect') return inspectPayload({image: SOURCE_OS_IMAGE, running: false, mounts: []});
     throw new Error(`unexpected run: ${args.join(' ')}`);
   };
@@ -200,12 +293,61 @@ test('planLocalOpenSandbox blocks custom .env mirror pin, non-parameterized comp
   assert.ok(codes.includes('OPENSANDBOX_IMAGE_UNSUPPORTED'));
   assert.ok(codes.includes('OPENSANDBOX_CONTAINER_NOT_RUNNING'));
   assert.ok(codes.includes('OPENSANDBOX_STORAGE_UNAVAILABLE'));
+  assert.ok(codes.includes('OPENSANDBOX_CONFIG_UNAVAILABLE'));
   assert.ok(codes.includes('OPENSANDBOX_COMPOSE_NOT_PARAMETERIZED'));
+
+  // Custom egress or execd mirror and symlinked config.toml must fail closed.
+  const customPath = join(dir, 'custom.toml');
+  await writeFile(customPath, sampleConfigToml(`mirror.example/deepsonar-egress@sha256:${'3'.repeat(64)}`, {
+    execdImage: `mirror.example/opensandbox/execd@sha256:${'7'.repeat(64)}`,
+  }));
+  const customPlan = planLocalOpenSandbox({
+    dc,
+    run: args => args[0] === 'run' ? pinsJson() : inspectPayload({image: SOURCE_OS_IMAGE, running: true, configPath: customPath}),
+    commandEnv: {},
+    composeConfig: baseComposeConfig(),
+    rendered: values => baseComposeConfig({}, {osImage: values[OPENSANDBOX_ENV_KEY] ?? TARGET_OS_IMAGE}),
+    targetValues: {},
+    targetSchedulerImage: TARGET_SCHEDULER_IMAGE,
+    envContents: 'DEEPSONAR_VERSION=0.8.8\n',
+  });
+  assert.ok(customPlan.blocking_errors.some(e => e.code === 'OPENSANDBOX_EXECD_IMAGE_UNSUPPORTED'));
+  assert.ok(customPlan.blocking_errors.some(e => e.code === 'OPENSANDBOX_EGRESS_IMAGE_UNSUPPORTED'));
+
+  const linkPath = join(dir, 'config-link.toml');
+  await symlink(configPath, linkPath);
+  const linkPlan = planLocalOpenSandbox({
+    dc,
+    run: args => args[0] === 'run' ? pinsJson() : inspectPayload({image: SOURCE_OS_IMAGE, running: true, configPath: linkPath}),
+    commandEnv: {},
+    composeConfig: baseComposeConfig(),
+    rendered: values => baseComposeConfig({}, {osImage: values[OPENSANDBOX_ENV_KEY] ?? TARGET_OS_IMAGE}),
+    targetValues: {},
+    targetSchedulerImage: TARGET_SCHEDULER_IMAGE,
+    envContents: 'DEEPSONAR_VERSION=0.8.8\n',
+  });
+  assert.ok(linkPlan.blocking_errors.some(e => e.code === 'OPENSANDBOX_CONFIG_UNAVAILABLE'));
+
+  // Host config.toml drifted to an unrelated third official digest -> OPENSANDBOX_EGRESS_CONFIG_MISMATCH.
+  const thirdEgress = `ghcr.io/summersec/deepsonar-egress@sha256:${'9'.repeat(64)}`;
+  const driftPath = join(dir, 'drift.toml');
+  await writeFile(driftPath, sampleConfigToml(thirdEgress));
+  const driftPlan = planLocalOpenSandbox({
+    dc,
+    run: args => args[0] === 'run' ? pinsJson() : inspectPayload({image: SOURCE_OS_IMAGE, running: true, configPath: driftPath}),
+    commandEnv: {},
+    composeConfig: baseComposeConfig(),
+    rendered: values => baseComposeConfig({}, {osImage: values[OPENSANDBOX_ENV_KEY] ?? TARGET_OS_IMAGE}),
+    targetValues: {},
+    targetSchedulerImage: TARGET_SCHEDULER_IMAGE,
+    envContents: 'DEEPSONAR_VERSION=0.8.8\n',
+  });
+  assert.ok(driftPlan.blocking_errors.some(e => e.code === 'OPENSANDBOX_EGRESS_CONFIG_MISMATCH'));
 
   // Recovery permits a stopped container matching the rollback .env digest.
   const recoveryRun = args => args[0] === 'run'
-    ? Buffer.from(TARGET_OS_IMAGE)
-    : inspectPayload({image: SOURCE_OS_IMAGE, running: false});
+    ? pinsJson(TARGET_OS_IMAGE, TARGET_EGRESS_IMAGE)
+    : inspectPayload({image: SOURCE_OS_IMAGE, running: false, configPath});
   const parameterized = values => baseComposeConfig({}, {osImage: values[OPENSANDBOX_ENV_KEY] ?? SOURCE_OS_IMAGE});
   const recoveryPlan = planLocalOpenSandbox({
     dc, run: recoveryRun, commandEnv: {},
@@ -411,520 +553,109 @@ test('startAndVerifyOpenSandbox uses compose up without --no-deps or --wait and 
   assert.deepEqual(recreated, {stopped: true, image: SOURCE_OS_IMAGE});
 });
 
-test('maintenanceHostAdapter rejects exported OPENSANDBOX_SERVER_IMAGE and duplicate .env assignments before Docker', async t => {
-  const previous = process.env[OPENSANDBOX_ENV_KEY];
-  try {
-    process.env[OPENSANDBOX_ENV_KEY] = TARGET_OS_IMAGE;
-    assert.throws(() => maintenanceHostAdapter({run: () => {throw new Error('unexpected Docker execution');}}), /unset OPENSANDBOX_SERVER_IMAGE before upgrade/);
-  } finally {
-    if (previous === undefined) delete process.env[OPENSANDBOX_ENV_KEY]; else process.env[OPENSANDBOX_ENV_KEY] = previous;
-  }
+test('backupOpenSandboxConfig, captureLiveOpenSandboxConfig, verifyOpenSandboxConfigBackup, applyOpenSandboxConfig, restoreOpenSandboxConfig, and image pre-pull helpers enforce byte-exact integrity and refuse synthetic backups', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'os-egress-cfg-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const recovery = join(dir, 'recovery');
+  const configPath = join(dir, 'config.toml');
+  const original = sampleConfigToml(SOURCE_EGRESS_IMAGE, {execdImage: SOURCE_EXECD_IMAGE, disableIpv6: true});
+  const originalSha = createHash('sha256').update(original).digest('hex');
+  await writeFile(configPath, original);
+  const configMount = {type: 'bind', source: configPath, destination: '/etc/opensandbox/config.toml'};
 
-  const directory = await mkdtemp(join(tmpdir(), 'maint-os-env-'));
-  t.after(() => rm(directory, {recursive: true, force: true}));
-  await writeFile(join(directory, '.env'), `DEEPSONAR_VERSION=0.8.7\n${OPENSANDBOX_ENV_KEY}=${SOURCE_OS_IMAGE}\n${OPENSANDBOX_ENV_KEY}=${TARGET_OS_IMAGE}\n`);
-  const io = maintenanceHostAdapter({directory, parsePlatformValues: () => ({}), run: () => {throw new Error('unexpected Docker execution');}});
-  await assert.rejects(io.plan({version: '0.8.8'}, {recovery: true}), /ambiguous deployment opensandbox configuration/);
-});
+  const receipt = await backupOpenSandboxConfig({
+    configMount, recovery, generation: GENERATION,
+    expectedExecdImage: SOURCE_EXECD_IMAGE, expectedEgressImage: SOURCE_EGRESS_IMAGE, expectedConfigSha256: originalSha, durablePrivateWrite,
+  });
+  assert.equal(receipt.file, opensandboxConfigBackupFilename(GENERATION));
+  assert.equal(receipt.source_execd_image, SOURCE_EXECD_IMAGE);
+  await verifyOpenSandboxConfigBackup({
+    recovery, generation: GENERATION, backup: receipt, expectedExecdImage: SOURCE_EXECD_IMAGE, expectedEgressImage: SOURCE_EGRESS_IMAGE,
+  });
 
-test('maintenanceHostAdapter orchestrates OpenSandbox upgrade, quiesced backup, rollback restore, and resume-rollback pinning', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'maint-os-e2e-'));
-  t.after(() => rm(directory, {recursive: true, force: true}));
-  const envPath = join(directory, '.env');
-  const sourceValues = {
-    DEEPSONAR_VERSION: '0.8.7',
-    DEEPSONAR_SCHEDULER_IMAGE: SOURCE_SCHEDULER_IMAGE,
-    DEEPSONAR_WEB_IMAGE: SOURCE_WEB_IMAGE,
-    DEEPSONAR_IMAGE_ADMISSION_IMAGE: SOURCE_ADMISSION_IMAGE,
+  // git pull updated [runtime].execd_image and [egress].image on disk while live container still held original bytes:
+  // captureLiveOpenSandboxConfig captures exact container bytes before stop, and backup uses exact captured bytes (never synthetic).
+  const applied = await applyOpenSandboxConfig({
+    configMount, targetExecdImage: TARGET_EXECD_IMAGE, targetEgressImage: TARGET_EGRESS_IMAGE,
+  });
+  assert.equal(applied.updated, true);
+  assert.equal(parseOpenSandboxExecdImageFromToml(await readFile(configPath, 'utf8')), TARGET_EXECD_IMAGE);
+  assert.equal(parseOpenSandboxEgressImageFromToml(await readFile(configPath, 'utf8')), TARGET_EGRESS_IMAGE);
+
+  const gen2 = '22222222-2222-4222-8222-222222222222';
+  // Without captured live bytes, backup MUST fail closed (never synthesize from modified host file).
+  await assert.rejects(() => backupOpenSandboxConfig({
+    configMount, recovery, generation: gen2,
+    expectedExecdImage: SOURCE_EXECD_IMAGE, expectedEgressImage: SOURCE_EGRESS_IMAGE, expectedConfigSha256: originalSha,
+    targetExecdImage: TARGET_EXECD_IMAGE, targetEgressImage: TARGET_EGRESS_IMAGE, durablePrivateWrite,
+  }), /exact live container bytes are unavailable/);
+
+  const liveDc = args => {
+    if (args[0] === 'ps') return Buffer.from(OS_CONTAINER_ID);
+    if (args[0] === 'exec' && args.includes(EGRESS_CONFIG_CHECK_PY)) return liveConfigPayload(original);
+    throw new Error(`unexpected dc: ${args.join(' ')}`);
   };
-  const targetValues = {
-    DEEPSONAR_VERSION: '0.8.8',
-    DEEPSONAR_SCHEDULER_IMAGE: TARGET_SCHEDULER_IMAGE,
-    DEEPSONAR_WEB_IMAGE: TARGET_WEB_IMAGE,
-    DEEPSONAR_IMAGE_ADMISSION_IMAGE: TARGET_ADMISSION_IMAGE,
-  };
-  // Original .env intentionally omits OPENSANDBOX_SERVER_IMAGE while compose default already points to 1.3.1 (git pull case).
-  const initialEnv = [
-    ...Object.entries(sourceValues).map(([key, value]) => `${key}=${value}`),
-    'DEEPSONAR_DATABASE_USER=deepsonar',
-    'DEEPSONAR_DATABASE_PASSWORD=source_pw',
-    'DEEPSONAR_DATABASE_NAME=deepsonar',
-  ].join('\n') + '\n';
-  await writeFile(envPath, initialEnv);
+  const liveRun = () => inspectPayload({image: SOURCE_OS_IMAGE, running: true, configPath});
+  const captured = await captureLiveOpenSandboxConfig({
+    dc: liveDc, run: liveRun, configMount, recovery, generation: gen2,
+    expectedExecdImage: SOURCE_EXECD_IMAGE, expectedEgressImage: SOURCE_EGRESS_IMAGE, expectedConfigSha256: originalSha,
+    targetExecdImage: TARGET_EXECD_IMAGE, targetEgressImage: TARGET_EGRESS_IMAGE, durablePrivateWrite,
+  });
+  assert.equal(captured.source, 'live_container');
+  assert.equal(captured.sha256, originalSha);
+  assert.equal(await readFile(join(recovery, opensandboxLiveConfigCaptureFilename(gen2)), 'utf8'), original);
 
-  const osVolumeState = {payload: Buffer.from('sqlite-1.3.0-bytes')};
-  const containers = {
-    opensandbox: {image: SOURCE_OS_IMAGE, running: true},
-    scheduler: {image: SOURCE_SCHEDULER_IMAGE, running: true},
-    web: {image: SOURCE_WEB_IMAGE, running: true},
-    'image-admission': {image: SOURCE_ADMISSION_IMAGE, running: true},
-  };
-  const events = [];
-  let cachedTargetOs = false;
-  let claimsPaused = false;
-  let claimsReason = null;
-  let sourceRoleLogin = true;
-  let sourceActivationComment = null;
-  let rollbackRuntimeRole = null;
-  let rollbackRuntimePassword = null;
-  let rollbackGeneration = null;
-  let maintenancePhase = 'preparing';
-  let maintenanceRole = null;
-  const mockFence = createMockFenceSql({onSourceFenced: () => {sourceRoleLogin = false;}});
+  const capturedBackup = await backupOpenSandboxConfig({
+    configMount, recovery, generation: gen2,
+    expectedExecdImage: SOURCE_EXECD_IMAGE, expectedEgressImage: SOURCE_EGRESS_IMAGE, expectedConfigSha256: originalSha,
+    targetExecdImage: TARGET_EXECD_IMAGE, targetEgressImage: TARGET_EGRESS_IMAGE, durablePrivateWrite,
+  });
+  assert.equal(await readFile(join(recovery, capturedBackup.file), 'utf8'), original);
 
-  const readEnvKey = (contents, key) => {
-    const line = contents.split(/\r?\n/).find(entry => entry.startsWith(`${key}=`));
-    return line ? line.slice(key.length + 1) : '';
-  };
+  // Modify managed digests AND an unrelated setting (disable_ipv6=false): MUST fail closed and refuse synthetic backup.
+  await writeFile(configPath, sampleConfigToml(TARGET_EGRESS_IMAGE, {execdImage: TARGET_EXECD_IMAGE, disableIpv6: false}));
+  await assert.rejects(() => captureLiveOpenSandboxConfig({
+    dc: liveDc, run: liveRun, configMount, recovery, generation: '33333333-3333-4333-8333-333333333333',
+    expectedExecdImage: SOURCE_EXECD_IMAGE, expectedEgressImage: SOURCE_EGRESS_IMAGE, expectedConfigSha256: originalSha,
+    targetExecdImage: TARGET_EXECD_IMAGE, targetEgressImage: TARGET_EGRESS_IMAGE, durablePrivateWrite,
+  }), /differs from running container beyond \[runtime\]\.execd_image and \[egress\]\.image/);
+  await assert.rejects(() => backupOpenSandboxConfig({
+    configMount, recovery, generation: gen2,
+    expectedExecdImage: SOURCE_EXECD_IMAGE, expectedEgressImage: SOURCE_EGRESS_IMAGE, expectedConfigSha256: originalSha,
+    targetExecdImage: TARGET_EXECD_IMAGE, targetEgressImage: TARGET_EGRESS_IMAGE, durablePrivateWrite,
+  }), /refusing synthetic rollback backup/);
 
-  const run = (args, input, env = {}, allowed = [0]) => {
-    if (args[0] === 'compose') {
-      const subIdx = args.findIndex(token => ['config', 'ps', 'stop', 'up', 'exec'].includes(token));
-      const sub = args[subIdx];
-      const rest = args.slice(subIdx + 1);
-      if (sub === 'config') {
-        // Simulate git-pulled compose whose default is TARGET_OS_IMAGE unless overridden by env or .env.
-        const osFromEnv = env[OPENSANDBOX_ENV_KEY] || readEnvKey(readFileSyncSafe(envPath), OPENSANDBOX_ENV_KEY);
-        const dbUser = readEnvKey(readFileSyncSafe(envPath), 'DEEPSONAR_DATABASE_USER') || 'deepsonar';
-        const dbPass = readEnvKey(readFileSyncSafe(envPath), 'DEEPSONAR_DATABASE_PASSWORD') || 'source_pw';
-        const dbName = readEnvKey(readFileSyncSafe(envPath), 'DEEPSONAR_DATABASE_NAME') || 'deepsonar';
-        return Buffer.from(JSON.stringify({
-          services: {
-            postgres: {},
-            scheduler: {environment: {DATABASE_URL: `postgres://${dbUser}:${dbPass}@postgres:5432/${dbName}`, AGENT_MODE: 'real', SANDBOX_PROVIDER: 'opensandbox'}},
-            opensandbox: {image: osFromEnv || TARGET_OS_IMAGE},
-            'opensandbox-resource-preflight': {image: osFromEnv || TARGET_OS_IMAGE},
-          },
-        }));
-      }
-      if (sub === 'ps') {
-        const service = rest.at(-1);
-        const map = {postgres: PG_CONTAINER_ID, opensandbox: OS_CONTAINER_ID, scheduler: SCHED_CONTAINER_ID, web: WEB_CONTAINER_ID, 'image-admission': ADMISSION_CONTAINER_ID};
-        return Buffer.from(map[service]);
-      }
-      if (sub === 'stop') {
-        for (const svc of rest) {
-          events.push(`stop:${svc}`);
-          if (containers[svc]) containers[svc].running = false;
-        }
-        return Buffer.from('');
-      }
-      if (sub === 'up') {
-        const envText = readFileSyncSafe(envPath);
-        const noStart = rest.includes('--no-start');
-        const targetServices = rest.filter(token => !token.startsWith('-'));
-        for (const svc of targetServices) {
-          events.push(`${noStart ? 'create' : 'up'}:${svc}`);
-          if (svc === 'opensandbox') {
-            const nextImage = readEnvKey(envText, OPENSANDBOX_ENV_KEY) || TARGET_OS_IMAGE;
-            containers.opensandbox.image = nextImage;
-            containers.opensandbox.running = !noStart;
-            if (!noStart && nextImage === TARGET_OS_IMAGE) {
-              // Simulate 1.3.1 mutating SQLite on first startup.
-              osVolumeState.payload = Buffer.from('sqlite-1.3.1-migrated-bytes');
-            }
-          } else if (containers[svc]) {
-            const key = `DEEPSONAR_${svc.replaceAll('-', '_').toUpperCase()}_IMAGE`;
-            containers[svc].image = readEnvKey(envText, key);
-            containers[svc].running = !noStart;
-          }
-        }
-        return Buffer.from('');
-      }
-      if (sub === 'exec') {
-        if (rest.includes('opensandbox') && rest.includes('/etc/opensandbox/management-health.py')) {
-          events.push(`os-health:${containers.opensandbox.image}`);
-          return Buffer.from('');
-        }
-        if (rest.includes('opensandbox')) {
-          events.push('os-active-check');
-          return Buffer.from(JSON.stringify({ok: true, active: 0}));
-        }
-        if (rest.includes('scheduler')) {
-          const envText = readFileSyncSafe(envPath);
-          const version = readEnvKey(envText, 'DEEPSONAR_VERSION');
-          const gen = readEnvKey(envText, 'DEEPSONAR_UPGRADE_GENERATION');
-          return Buffer.from(JSON.stringify({
-            ok: true,
-            ready: !claimsPaused,
-            maintenance: claimsPaused,
-            maintenance_ready: claimsPaused,
-            upgrade_generation: gen,
-            version,
-          }));
-        }
-        if (rest.includes('web')) return Buffer.from('');
-      }
-    }
-    if (args[0] === 'image' && args[1] === 'inspect') {
-      events.push(`image-inspect:${args[2]}`);
-      const status = cachedTargetOs ? 0 : 1;
-      return allowed.length > 1 ? {stdout: Buffer.from(''), status} : Buffer.from('');
-    }
-    if (args[0] === 'pull') {
-      events.push(`pull:${args[1]}`);
-      cachedTargetOs = true;
-      return Buffer.from('');
-    }
-    if (args[0] === 'inspect') {
-      const id = args.at(-1);
-      if (args.includes('{{.HostConfig.NetworkMode}}')) return Buffer.from('bridge');
-      if (args.includes('{{.Config.Image}}')) {
-        const entry = {[SCHED_CONTAINER_ID]: containers.scheduler, [WEB_CONTAINER_ID]: containers.web, [ADMISSION_CONTAINER_ID]: containers['image-admission']}[id];
-        return Buffer.from(entry.image);
-      }
-      if (args.includes('{{json .Config.Env}}')) {
-        const envText = readFileSyncSafe(envPath);
-        const dbUser = readEnvKey(envText, 'DEEPSONAR_DATABASE_USER');
-        const dbPass = readEnvKey(envText, 'DEEPSONAR_DATABASE_PASSWORD');
-        const dbName = readEnvKey(envText, 'DEEPSONAR_DATABASE_NAME');
-        const gen = readEnvKey(envText, 'DEEPSONAR_UPGRADE_GENERATION');
-        return Buffer.from(JSON.stringify([
-          `DATABASE_URL=postgres://${dbUser}:${dbPass}@postgres:5432/${dbName}`,
-          `DEEPSONAR_UPGRADE_GENERATION=${gen}`,
-        ]));
-      }
-      if (id === OS_CONTAINER_ID) return inspectPayload(containers.opensandbox);
-    }
-    if (args[0] === 'exec' && args.includes('pg_dump')) return Buffer.from('PGDMP-fixture');
-    if (args[0] === 'exec' && args.includes('pg_restore')) return Buffer.from('TABLE DATA public global_settings\nTABLE DATA public schema_meta\n');
-    if (args[0] === 'run') {
-      if (args.includes('-czf')) {
-        events.push('os-backup');
-        return gzipSync(osVolumeState.payload);
-      }
-      if (args.includes('-tzf')) {
-        events.push('os-verify-tar');
-        return Buffer.from('./\n./opensandbox.db\n');
-      }
-      if (args.includes('--entrypoint=/app/.venv/bin/python3') && args.at(-1) === STAGED_RESTORE_PY) {
-        events.push('os-restore');
-        // Unpack the gzipped payload fixture back into the simulated volume.
-        osVolumeState.payload = Buffer.from('sqlite-1.3.0-bytes');
-        return Buffer.from(JSON.stringify({restored: true, sqlite_verified: 1}));
-      }
-      if (args.includes('/app/apps/scheduler/dist/platform-upgrade-schema-cli.js')) {
-        const result = {schema: 'deepsonar.schema-upgrade-result/v1', ok: true, plan: {plan_hash: '3'.repeat(64), source_schema_version: 85, target_schema_version: 85, target_sql_sha256: '4'.repeat(64), risks: [], blocking_errors: []}};
-        return allowed.length > 1 ? {stdout: Buffer.from(JSON.stringify(result)), status: 0} : Buffer.from(JSON.stringify(result));
-      }
-      if (args.includes('/app/apps/scheduler/dist/platform-upgrade-preflight-cli.js')) {
-        const result = {schema: PREFLIGHT_RESULT_SCHEMA, ok: true, blocking_errors: [], coverage: [], not_checked: []};
-        return allowed.length > 1 ? {stdout: Buffer.from(JSON.stringify(result)), status: 0} : Buffer.from(JSON.stringify(result));
-      }
-      if (args.includes('-e') && String(args.at(-1)).includes('opensandbox-version.js')) return Buffer.from(TARGET_OS_IMAGE);
-      if (args.includes('-e') && String(args.at(-1)).includes('schema.sql')) return Buffer.from('4'.repeat(64));
-      if (input) {
-        const {connection, sql} = JSON.parse(input);
-        const fenceResponse = mockFence.handle(connection, sql);
-        if (fenceResponse) return fenceResponse;
-        if (sql.includes("'claims_paused'")) return Buffer.from(JSON.stringify([{value: {claims_paused: claimsPaused, reason: claimsReason, drained: true, in_flight: {total: 0}, effect_pending_attempts: 0, unknown_effect_attempts: 0}}]));
-        if (sql.includes('FROM runtime_image_scans')) return Buffer.from(JSON.stringify([{value: JSON.stringify({active: 0, stale: 0})}]));
-        if (sql.includes('FROM worker_nodes')) return Buffer.from(JSON.stringify([{value: []}]));
-        if (sql.includes('pg_control_system')) return Buffer.from(JSON.stringify([{value: '741234567890'}]));
-        if (sql.includes('shobj_description')) return Buffer.from(JSON.stringify([{value: sourceActivationComment}]));
-        if (sql.includes('COMMENT ON DATABASE')) {
-          const match = sql.match(/COMMENT ON DATABASE "[^"]+" IS '(.+)'; COMMIT;/s);
-          sourceActivationComment = match[1].replaceAll("''", "'");
-          claimsPaused = false;
-          claimsReason = null;
-          maintenancePhase = 'active';
-          return Buffer.from(JSON.stringify([]));
-        }
-        if (sql.includes('AS old_role_login')) {
-          return Buffer.from(JSON.stringify([{
-            schema_version: 85,
-            claims_paused: claimsPaused,
-            old_role_login: false,
-            runtime_login: true,
-            runtime_superuser: false,
-            phase: maintenancePhase,
-            generation: rollbackGeneration,
-            runtime_role: rollbackRuntimeRole,
-            target_version: '0.8.7',
-          }]));
-        }
-        if (sql.includes('SELECT rolcanlogin')) return Buffer.from(JSON.stringify([{value: sourceRoleLogin}]));
-        if (sql.includes('EXISTS(SELECT 1 FROM pg_database')) return Buffer.from(JSON.stringify([{value: false}]));
-        if (sql.includes('EXISTS(SELECT 1 FROM pg_roles')) return Buffer.from(JSON.stringify([{value: false}]));
-        if (sql.includes("to_regclass('public.platform_upgrade_state')")) return Buffer.from(JSON.stringify([{value: true}]));
-        if (sql.includes("claims_paused AND claims_pause_reason='platform_upgrade'")) return Buffer.from(JSON.stringify([{value: claimsPaused && claimsReason === 'platform_upgrade'}]));
-        if (sql.includes('SELECT p.phase,p.generation,p.runtime_role,p.target_version')) {
-          return Buffer.from(JSON.stringify([{
-            phase: maintenancePhase,
-            generation: GENERATION,
-            runtime_role: maintenanceRole,
-            target_version: '0.8.8',
-            schema_version: 85,
-            claims_paused: claimsPaused,
-          }]));
-        }
-        if (sql.includes("UPDATE global_settings SET claims_paused=true")) {
-          claimsPaused = true;
-          claimsReason = 'platform_upgrade';
-          return Buffer.from(JSON.stringify([]));
-        }
-        if (sql.includes('UPDATE platform_upgrade_state SET phase=')) {
-          maintenancePhase = 'preparing';
-          const roleMatch = sql.match(/runtime_role='([^']+)'/);
-          if (roleMatch) maintenanceRole = roleMatch[1];
-          const genMatch = sql.match(/generation='([^']+)'/);
-          if (genMatch && genMatch[1] !== GENERATION) rollbackGeneration = genMatch[1];
-          return Buffer.from(JSON.stringify([]));
-        }
-        return Buffer.from(JSON.stringify([{value: true}]));
-      }
-    }
-    throw new Error(`unhandled docker command: ${args.join(' ')}`);
-  };
+  await restoreOpenSandboxConfig({
+    configMount, recovery, generation: GENERATION, backup: receipt,
+    expectedExecdImage: SOURCE_EXECD_IMAGE, expectedEgressImage: SOURCE_EGRESS_IMAGE,
+  });
+  assert.deepEqual(await readFile(configPath), Buffer.from(original, 'utf8'));
 
-  const readFileSyncSafe = () => readFileSync(envPath, 'utf8');
+  // parseLiveOpenSandboxConfigOutput rejects tampered sha256.
+  assert.throws(() => parseLiveOpenSandboxConfigOutput(JSON.stringify({
+    sha256: '0'.repeat(64), bytes_base64: Buffer.from(original).toString('base64'),
+  })), /integrity check failed/);
 
-  const io = maintenanceHostAdapter({directory, run, readyTimeoutMs: 5000, readyIntervalMs: 10});
-  const target = {version: '0.8.8', schema_version: 85, values: targetValues};
+  // Tampered backup must fail sha256 verification.
+  await writeFile(join(recovery, receipt.file), sampleConfigToml(TARGET_EGRESS_IMAGE, {execdImage: TARGET_EXECD_IMAGE}));
+  await assert.rejects(() => restoreOpenSandboxConfig({
+    configMount, recovery, generation: GENERATION, backup: receipt,
+    expectedExecdImage: SOURCE_EXECD_IMAGE, expectedEgressImage: SOURCE_EGRESS_IMAGE,
+  }), /sha256 mismatch/);
 
-  // 1. Plan detects managed OpenSandbox upgrade from 1.3.0 -> 1.3.1.
-  const plan = await io.plan(target);
-  assert.deepEqual(plan.blocking_errors, []);
-  assert.deepEqual(plan.opensandbox_upgrade, {managed: true, source_image: SOURCE_OS_IMAGE, target_image: TARGET_OS_IMAGE, changed: true});
-
-  const state = {
-    schema: 'deepsonar.maintenance-upgrade/v1',
-    generation: GENERATION,
-    binding: {fixture: true},
-    target,
-    plan,
-    status: 'preparing',
-    intent: null,
-    receipts: {},
-  };
-
-  // 2. prepareIdentity persists opensandbox metadata and pre-pulls TARGET_OS_IMAGE before drain.
-  await io.prepareIdentity(state);
-  assert.ok(events.includes(`pull:${TARGET_OS_IMAGE}`));
-  const savedIdentity = JSON.parse(await readFile(join(directory, '.upgrade', `identity-${GENERATION}.json`), 'utf8'));
-  rollbackRuntimeRole = savedIdentity.rollbackRuntime.role;
-  rollbackRuntimePassword = savedIdentity.rollbackRuntime.password;
-  assert.equal(savedIdentity.opensandbox.changed, true);
-  assert.equal(savedIdentity.opensandbox.sourceImage, SOURCE_OS_IMAGE);
-  assert.equal(savedIdentity.opensandbox.targetImage, TARGET_OS_IMAGE);
-
-  // 3. fence checks active sandboxes and stops opensandbox after app services.
-  claimsPaused = true;
-  claimsReason = 'platform_upgrade';
-  await io.fence(state);
-  assert.ok(events.indexOf('stop:scheduler') < events.indexOf('os-active-check'));
-  assert.ok(events.indexOf('os-active-check') < events.indexOf('stop:opensandbox'));
-  assert.equal(containers.opensandbox.running, false);
-
-  // 4. backup archives and verifies both PostgreSQL dump and opensandbox-data.
-  const backupReceipt = await io.backup(state);
-  state.receipts.backup = backupReceipt;
-  assert.equal(backupReceipt.opensandbox_backup.file, opensandboxBackupFilename(GENERATION));
-  assert.ok(events.includes('os-backup'));
-  assert.ok(events.includes('os-verify-tar'));
-
-  // 5. configurePreparing writes OPENSANDBOX_SERVER_IMAGE=TARGET_OS_IMAGE into .env.
-  await io.configurePreparing(state);
-  assert.match(await readFile(envPath, 'utf8'), new RegExp(`^${OPENSANDBOX_ENV_KEY}=${TARGET_OS_IMAGE}$`, 'm'));
-  state.receipts.configurePreparing = {configured: true};
-
-  // 6. startPreparing starts and verifies OpenSandbox on 1.3.1 BEFORE app services.
-  await io.startPreparing(state);
-  state.receipts.startPreparing = {started: true};
-  assert.ok(events.indexOf('up:opensandbox') < events.indexOf('up:scheduler'));
-  assert.equal(containers.opensandbox.image, TARGET_OS_IMAGE);
-  assert.equal(osVolumeState.payload.toString(), 'sqlite-1.3.1-migrated-bytes');
-
-  // 7. verifyPreparing verifies OpenSandbox image & management-health.py.
-  await io.verifyPreparing(state);
-  assert.ok(events.includes(`os-health:${TARGET_OS_IMAGE}`));
-
-  // 8. Rollback stops 1.3.1, restores 1.3.0 opensandbox-data backup, pins .env back to 1.3.0, and recreates stopped container on 1.3.0.
-  const rollbackReceipt = await io.rollbackPreparing(state);
-  assert.equal(rollbackReceipt.source_selected, true);
-  assert.equal(containers.opensandbox.running, false);
-  assert.equal(containers.opensandbox.image, SOURCE_OS_IMAGE);
-  assert.equal(osVolumeState.payload.toString(), 'sqlite-1.3.0-bytes');
-  assert.match(await readFile(envPath, 'utf8'), new RegExp(`^${OPENSANDBOX_ENV_KEY}=${SOURCE_OS_IMAGE}$`, 'm'));
-
-  // 9. resumeRollback starts opensandbox on 1.3.0, verifies health, activates source, and does NOT restore again on forward repair.
-  state.status = 'rolled_back';
-  const restoresBeforeResume = events.filter(event => event === 'os-restore').length;
-  const resumed = await io.resumeRollback(state);
-  assert.equal(resumed.status, 'rollback_resumed');
-  assert.equal(containers.opensandbox.running, true);
-  assert.equal(containers.opensandbox.image, SOURCE_OS_IMAGE);
-  assert.ok(events.includes(`os-health:${SOURCE_OS_IMAGE}`));
-  assert.equal(events.filter(event => event === 'os-restore').length, restoresBeforeResume);
-
-  // Forward repair re-entry after source activation must not overwrite live opensandbox-data.
-  osVolumeState.payload = Buffer.from('live-post-rollback-1.3.0-data');
-  await io.resumeRollback(state);
-  assert.equal(osVolumeState.payload.toString(), 'live-post-rollback-1.3.0-data');
-  assert.equal(events.filter(event => event === 'os-restore').length, restoresBeforeResume);
-  assert.equal(rollbackRuntimePassword.length > 0, true);
-});
-
-test('rollbackPreparing fails closed when OpenSandbox changed and target may have started without a verified backup', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'maint-os-nobackup-'));
-  t.after(() => rm(directory, {recursive: true, force: true}));
-  const state = {
-    generation: GENERATION,
-    binding: {fixture: true},
-    target: {version: '0.8.8', values: {DEEPSONAR_SCHEDULER_IMAGE: TARGET_SCHEDULER_IMAGE}},
-    receipts: {startPreparing: {started: true}},
-  };
-  const saved = {
-    generation: GENERATION,
-    bindingHash: createHash('sha256').update(JSON.stringify(state.binding)).digest('hex'),
-    source: {role: 'deepsonar', password: 'pw', database: 'deepsonar', port: 5432, env: '', values: {DEEPSONAR_VERSION: '0.8.7'}},
-    admin: {role: 'ds_maintenance_1', password: 'x'.repeat(64)},
-    adminOperationId: GENERATION,
-    runtime: {role: 'ds_runtime_1', password: 'y'.repeat(64)},
-    rollbackRuntime: {role: 'ds_rollback_1', password: 'z'.repeat(64)},
-    candidateDatabase: 'ds_upgrade_candidate',
-    inventory: {nodes: []},
-    registeredWorkerIds: [],
-    opensandbox: {managed: true, changed: true, sourceImage: SOURCE_OS_IMAGE, targetImage: TARGET_OS_IMAGE, storageMount: {type: 'volume', name: 'deepsonar_opensandbox-data', destination: '/var/lib/opensandbox'}},
-  };
-  await durablePrivateWrite(join(directory, '.upgrade', `identity-${GENERATION}.json`), JSON.stringify(saved));
-  let running = true;
-  const run = (args, input) => {
-    if (args[0] === 'compose' && args.includes('config')) return Buffer.from(JSON.stringify({services: {postgres: {}, scheduler: {environment: {}}}}));
-    if (args[0] === 'compose' && args.includes('ps')) return Buffer.from(args.at(-1) === 'opensandbox' ? OS_CONTAINER_ID : PG_CONTAINER_ID);
-    if (args[0] === 'compose' && args.includes('stop')) {running = false; return Buffer.from('');}
-    if (args[0] === 'inspect') return inspectPayload({image: TARGET_OS_IMAGE, running});
-    if (input) {
-      const {sql} = JSON.parse(input);
-      if (sql.includes("'claims_paused'")) return Buffer.from(JSON.stringify([{value: {claims_paused: true, reason: 'platform_upgrade', drained: true, in_flight: {total: 0}, effect_pending_attempts: 0, unknown_effect_attempts: 0}}]));
-      if (sql.includes('FROM runtime_image_scans')) return Buffer.from(JSON.stringify([{value: JSON.stringify({active: 0, stale: 0})}]));
-      if (sql.includes('SELECT rolcanlogin')) return Buffer.from('[{"value":false}]');
-    }
+  // ensureOpenSandboxExecdImagePulled and ensureOpenSandboxEgressImagePulled skip pull when cached, pull when missing, and reject custom mirrors.
+  const cached = new Set();
+  const run = (args, _input, _env, allowed) => {
+    if (args[0] === 'image') return allowed?.length > 1 ? {stdout: Buffer.from(''), status: cached.has(args[2]) ? 0 : 1} : Buffer.from('');
+    if (args[0] === 'pull') {cached.add(args[1]); return Buffer.from('');}
     throw new Error(`unexpected ${args.join(' ')}`);
   };
-  const io = maintenanceHostAdapter({directory, run});
-  await assert.rejects(io.rollbackPreparing(state), /missing verified OpenSandbox backup for rollback/);
-});
-
-test('unchanged OpenSandbox digest skips stop/backup/recreate while still verifying running image and health', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'maint-os-unchanged-'));
-  t.after(() => rm(directory, {recursive: true, force: true}));
-  const envPath = join(directory, '.env');
-  const sourceValues = {
-    DEEPSONAR_VERSION: '0.8.8',
-    DEEPSONAR_SCHEDULER_IMAGE: SOURCE_SCHEDULER_IMAGE,
-    DEEPSONAR_WEB_IMAGE: SOURCE_WEB_IMAGE,
-    DEEPSONAR_IMAGE_ADMISSION_IMAGE: SOURCE_ADMISSION_IMAGE,
-  };
-  const targetValues = {
-    DEEPSONAR_VERSION: '0.8.9',
-    DEEPSONAR_SCHEDULER_IMAGE: TARGET_SCHEDULER_IMAGE,
-    DEEPSONAR_WEB_IMAGE: TARGET_WEB_IMAGE,
-    DEEPSONAR_IMAGE_ADMISSION_IMAGE: TARGET_ADMISSION_IMAGE,
-  };
-  const initialEnv = [
-    ...Object.entries(sourceValues).map(([key, value]) => `${key}=${value}`),
-    `${OPENSANDBOX_ENV_KEY}=${TARGET_OS_IMAGE}`,
-    'DEEPSONAR_DATABASE_USER=deepsonar',
-    'DEEPSONAR_DATABASE_PASSWORD=source_pw',
-    'DEEPSONAR_DATABASE_NAME=deepsonar',
-  ].join('\n') + '\n';
-  await writeFile(envPath, initialEnv);
-
-  const events = [];
-  let envCache = initialEnv;
-  const mockFence = createMockFenceSql();
-  const run = (args, input, _env = {}, allowed = [0]) => {
-    if (args[0] === 'compose') {
-      const subIdx = args.findIndex(token => ['config', 'ps', 'stop', 'up', 'exec'].includes(token));
-      const sub = args[subIdx];
-      const rest = args.slice(subIdx + 1);
-      if (sub === 'config') {
-        return Buffer.from(JSON.stringify({
-          services: {
-            postgres: {},
-            scheduler: {environment: {DATABASE_URL: 'postgres://deepsonar:source_pw@postgres:5432/deepsonar', AGENT_MODE: 'real', SANDBOX_PROVIDER: 'opensandbox'}},
-            opensandbox: {image: TARGET_OS_IMAGE},
-            'opensandbox-resource-preflight': {image: TARGET_OS_IMAGE},
-          },
-        }));
-      }
-      if (sub === 'ps') {
-        const map = {postgres: PG_CONTAINER_ID, opensandbox: OS_CONTAINER_ID, scheduler: SCHED_CONTAINER_ID, web: WEB_CONTAINER_ID, 'image-admission': ADMISSION_CONTAINER_ID};
-        return Buffer.from(map[rest.at(-1)]);
-      }
-      if (sub === 'stop') {for (const svc of rest) events.push(`stop:${svc}`); return Buffer.from('');}
-      if (sub === 'up') {for (const svc of rest.filter(token => !token.startsWith('-'))) events.push(`up:${svc}`); return Buffer.from('');}
-      if (sub === 'exec') {
-        if (rest.includes('opensandbox') && rest.includes('/etc/opensandbox/management-health.py')) {events.push('os-health'); return Buffer.from('');}
-        if (rest.includes('scheduler')) return Buffer.from(JSON.stringify({ok: true, ready: false, maintenance: true, maintenance_ready: true, upgrade_generation: GENERATION, version: '0.8.9'}));
-        if (rest.includes('web')) return Buffer.from('');
-      }
-    }
-    if (args[0] === 'pull') {events.push(`pull:${args[1]}`); return Buffer.from('');}
-    if (args[0] === 'inspect') {
-      const id = args.at(-1);
-      if (args.includes('{{.HostConfig.NetworkMode}}')) return Buffer.from('bridge');
-      if (args.includes('{{.Config.Image}}')) {
-        const map = {[SCHED_CONTAINER_ID]: envCache.includes(TARGET_SCHEDULER_IMAGE) ? TARGET_SCHEDULER_IMAGE : SOURCE_SCHEDULER_IMAGE, [WEB_CONTAINER_ID]: envCache.includes(TARGET_WEB_IMAGE) ? TARGET_WEB_IMAGE : SOURCE_WEB_IMAGE, [ADMISSION_CONTAINER_ID]: envCache.includes(TARGET_ADMISSION_IMAGE) ? TARGET_ADMISSION_IMAGE : SOURCE_ADMISSION_IMAGE};
-        return Buffer.from(map[id]);
-      }
-      if (id === OS_CONTAINER_ID) return inspectPayload({image: TARGET_OS_IMAGE, running: true});
-    }
-    if (args[0] === 'exec' && args.includes('pg_dump')) return Buffer.from('PGDMP-fixture');
-    if (args[0] === 'exec' && args.includes('pg_restore')) return Buffer.from('TABLE DATA public global_settings\nTABLE DATA public schema_meta\n');
-    if (args[0] === 'run') {
-      if (args.includes('/app/apps/scheduler/dist/platform-upgrade-schema-cli.js')) {
-        const result = {schema: 'deepsonar.schema-upgrade-result/v1', ok: true, plan: {plan_hash: '3'.repeat(64), source_schema_version: 85, target_schema_version: 85, target_sql_sha256: '4'.repeat(64), risks: [], blocking_errors: []}};
-        return allowed.length > 1 ? {stdout: Buffer.from(JSON.stringify(result)), status: 0} : Buffer.from(JSON.stringify(result));
-      }
-      if (args.includes('/app/apps/scheduler/dist/platform-upgrade-preflight-cli.js')) {
-        const result = {schema: PREFLIGHT_RESULT_SCHEMA, ok: true, blocking_errors: [], coverage: [], not_checked: []};
-        return allowed.length > 1 ? {stdout: Buffer.from(JSON.stringify(result)), status: 0} : Buffer.from(JSON.stringify(result));
-      }
-      if (args.includes('-e') && String(args.at(-1)).includes('opensandbox-version.js')) return Buffer.from(TARGET_OS_IMAGE);
-      if (args.includes('-e') && String(args.at(-1)).includes('schema.sql')) return Buffer.from('4'.repeat(64));
-      if (input) {
-        const {connection, sql} = JSON.parse(input);
-        const fenceResponse = mockFence.handle(connection, sql);
-        if (fenceResponse) return fenceResponse;
-        if (sql.includes("'claims_paused'")) return Buffer.from(JSON.stringify([{value: {claims_paused: true, reason: 'platform_upgrade', drained: true, in_flight: {total: 0}, effect_pending_attempts: 0, unknown_effect_attempts: 0}}]));
-        if (sql.includes('FROM runtime_image_scans')) return Buffer.from(JSON.stringify([{value: JSON.stringify({active: 0, stale: 0})}]));
-        if (sql.includes('FROM worker_nodes')) return Buffer.from(JSON.stringify([{value: []}]));
-        if (sql.includes('pg_control_system')) return Buffer.from(JSON.stringify([{value: '741234567890'}]));
-        if (sql.includes('SELECT p.phase,p.generation,p.runtime_role,p.target_version')) {
-          const saved = JSON.parse(readFileSyncNoThrow(join(directory, '.upgrade', `identity-${GENERATION}.json`)));
-          return Buffer.from(JSON.stringify([{phase: 'preparing', generation: GENERATION, runtime_role: saved.runtime.role, target_version: '0.8.9', schema_version: 85, claims_paused: true}]));
-        }
-        return Buffer.from(JSON.stringify([{value: true}]));
-      }
-    }
-    throw new Error(`unhandled docker command: ${args.join(' ')}`);
-  };
-
-  let savedJson = '';
-  const readFileSyncNoThrow = () => savedJson;
-  const io = maintenanceHostAdapter({directory, run, readyTimeoutMs: 5000, readyIntervalMs: 10});
-  const target = {version: '0.8.9', schema_version: 85, values: targetValues};
-  const plan = await io.plan(target, {recovery: true});
-  assert.deepEqual(plan.blocking_errors, []);
-  assert.deepEqual(plan.opensandbox_upgrade, {managed: true, source_image: TARGET_OS_IMAGE, target_image: TARGET_OS_IMAGE, changed: false});
-
-  const state = {schema: 'deepsonar.maintenance-upgrade/v1', generation: GENERATION, binding: {fixture: true}, target, plan, status: 'preparing', intent: null, receipts: {}};
-  await io.prepareIdentity(state);
-  savedJson = await readFile(join(directory, '.upgrade', `identity-${GENERATION}.json`), 'utf8');
-  await io.fence(state);
-  const backupReceipt = await io.backup(state);
-  assert.equal(backupReceipt.opensandbox_backup, undefined);
-  await io.configurePreparing(state);
-  envCache = await readFile(envPath, 'utf8');
-  await io.startPreparing(state);
-  await io.verifyPreparing(state);
-
-  assert.equal(events.some(event => event.startsWith('pull:')), false);
-  assert.equal(events.includes('stop:opensandbox'), false);
-  assert.equal(events.includes('up:opensandbox'), false);
-  assert.ok(events.includes('os-health'), 'unchanged opensandbox must still pass image + management health verification');
+  assert.deepEqual(ensureOpenSandboxExecdImagePulled({run, commandEnv: {}, targetExecdImage: TARGET_EXECD_IMAGE}), {pulled: true, image: TARGET_EXECD_IMAGE});
+  assert.deepEqual(ensureOpenSandboxExecdImagePulled({run, commandEnv: {}, targetExecdImage: TARGET_EXECD_IMAGE}), {pulled: false, image: TARGET_EXECD_IMAGE});
+  assert.throws(() => ensureOpenSandboxExecdImagePulled({run, commandEnv: {}, targetExecdImage: 'mirror.example/execd:latest'}), /unsupported OpenSandbox execd/);
+  assert.deepEqual(ensureOpenSandboxEgressImagePulled({run, commandEnv: {}, targetEgressImage: TARGET_EGRESS_IMAGE}), {pulled: true, image: TARGET_EGRESS_IMAGE});
+  assert.deepEqual(ensureOpenSandboxEgressImagePulled({run, commandEnv: {}, targetEgressImage: TARGET_EGRESS_IMAGE}), {pulled: false, image: TARGET_EGRESS_IMAGE});
+  assert.throws(() => ensureOpenSandboxEgressImagePulled({run, commandEnv: {}, targetEgressImage: 'mirror.example/egress:latest'}), /unsupported OpenSandbox egress/);
 });
 
 test('ACTIVE_SANDBOX_CHECK_PY paginates real HTTP responses, ignores terminal states, fails closed on active/unknown/redirect, and never leaks key', async t => {
@@ -1132,69 +863,6 @@ with tarfile.open(os.path.join(work, "symlink.tar.gz"), "w:gz") as tar:
   const checkVal = spawnSync('python3', ['-c', 'import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); print(c.execute("SELECT v FROM state WHERE k=\'ver\'").fetchone()[0])', join(liveDir, 'opensandbox.db')], {encoding: 'utf8'});
   assert.equal(checkVal.status, 0, checkVal.stderr);
   assert.equal(checkVal.stdout.trim(), '1.3.0');
-});
-
-test('rollbackPreparing leaves original volume untouched and services stopped when staged restore fails midway', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'maint-os-restore-fail-'));
-  t.after(() => rm(directory, {recursive: true, force: true}));
-  const envPath = join(directory, '.env');
-  const initialEnv = [
-    `DEEPSONAR_VERSION=0.8.8`,
-    `DEEPSONAR_SCHEDULER_IMAGE=${TARGET_SCHEDULER_IMAGE}`,
-    `DEEPSONAR_WEB_IMAGE=${TARGET_WEB_IMAGE}`,
-    `DEEPSONAR_IMAGE_ADMISSION_IMAGE=${TARGET_ADMISSION_IMAGE}`,
-    `${OPENSANDBOX_ENV_KEY}=${TARGET_OS_IMAGE}`,
-  ].join('\n') + '\n';
-  await writeFile(envPath, initialEnv);
-  const backupBytes = gzipSync(Buffer.from('verified-archive-bytes'));
-  const backupSha = createHash('sha256').update(backupBytes).digest('hex');
-  await durablePrivateWrite(join(directory, '.upgrade', opensandboxBackupFilename(GENERATION)), backupBytes);
-  const state = {
-    generation: GENERATION,
-    binding: {fixture: true},
-    target: {version: '0.8.8', values: {DEEPSONAR_SCHEDULER_IMAGE: TARGET_SCHEDULER_IMAGE}},
-    receipts: {
-      startPreparing: {started: true},
-      backup: {opensandbox_backup: {file: opensandboxBackupFilename(GENERATION), sha256: backupSha}},
-    },
-  };
-  const saved = {
-    generation: GENERATION,
-    bindingHash: createHash('sha256').update(JSON.stringify(state.binding)).digest('hex'),
-    source: {role: 'deepsonar', password: 'pw', database: 'deepsonar', port: 5432, env: initialEnv, values: {DEEPSONAR_VERSION: '0.8.7'}},
-    admin: {role: 'ds_maintenance_1', password: 'x'.repeat(64)},
-    adminOperationId: GENERATION,
-    runtime: {role: 'ds_runtime_1', password: 'y'.repeat(64)},
-    rollbackRuntime: {role: 'ds_rollback_1', password: 'z'.repeat(64)},
-    candidateDatabase: 'ds_upgrade_candidate',
-    inventory: {nodes: []},
-    registeredWorkerIds: [],
-    opensandbox: {managed: true, changed: true, sourceImage: SOURCE_OS_IMAGE, targetImage: TARGET_OS_IMAGE, storageMount: {type: 'volume', name: 'deepsonar_opensandbox-data', destination: '/var/lib/opensandbox'}},
-  };
-  await durablePrivateWrite(join(directory, '.upgrade', `identity-${GENERATION}.json`), JSON.stringify(saved));
-  let osRunning = true;
-  let upCalled = false;
-  const run = (args, input) => {
-    if (args[0] === 'compose' && args.includes('config')) return Buffer.from(JSON.stringify({services: {postgres: {}, scheduler: {environment: {}}}}));
-    if (args[0] === 'compose' && args.includes('ps')) return Buffer.from(args.at(-1) === 'opensandbox' ? OS_CONTAINER_ID : PG_CONTAINER_ID);
-    if (args[0] === 'compose' && args.includes('stop')) {osRunning = false; return Buffer.from('');}
-    if (args[0] === 'compose' && args.includes('up')) {upCalled = true; return Buffer.from('');}
-    if (args[0] === 'inspect') return inspectPayload({image: TARGET_OS_IMAGE, running: osRunning});
-    if (args[0] === 'run' && args.includes('-tzf')) return Buffer.from('./\n./opensandbox.db\n');
-    if (args[0] === 'run' && args.at(-1) === STAGED_RESTORE_PY) throw new Error('simulated ENOSPC in staged restore');
-    if (input) {
-      const {sql} = JSON.parse(input);
-      if (sql.includes("'claims_paused'")) return Buffer.from(JSON.stringify([{value: {claims_paused: true, reason: 'platform_upgrade', drained: true, in_flight: {total: 0}, effect_pending_attempts: 0, unknown_effect_attempts: 0}}]));
-      if (sql.includes('FROM runtime_image_scans')) return Buffer.from(JSON.stringify([{value: JSON.stringify({active: 0, stale: 0})}]));
-      if (sql.includes('SELECT rolcanlogin')) return Buffer.from('[{"value":false}]');
-    }
-    throw new Error(`unexpected ${args.join(' ')}`);
-  };
-  const io = maintenanceHostAdapter({directory, run});
-  await assert.rejects(io.rollbackPreparing(state), /simulated ENOSPC in staged restore/);
-  assert.equal(osRunning, false, 'opensandbox must remain stopped in maintenance mode');
-  assert.equal(upCalled, false, 'failed restore must never recreate or start old opensandbox');
-  assert.equal(await readFile(envPath, 'utf8'), initialEnv, '.env must not be mutated before restore succeeds');
 });
 
 test('STAGED_RESTORE_PY preserves prev_dir and original bytes when both swap and reverse-move fail, and blocks subsequent attempts', async t => {

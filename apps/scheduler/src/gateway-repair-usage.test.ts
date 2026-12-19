@@ -264,3 +264,24 @@ test("#1082 diagnostics contain only fixed shapes, bounded counts and a non-cont
   assert.equal(long.events.ping, 4000);
   assert.ok(Buffer.byteLength(JSON.stringify(long)) <= 2048);
 });
+
+test("#1665 queue hints require the first structured error and a matching gateway status", () => {
+  const queue = { type: "WaitingInLine", code: "406", message: "synthetic-private" };
+  for (const [body, status, sse, expected] of [
+    [JSON.stringify({ error: queue }), 406, false, true],
+    [event({ error: { ...queue, code: 429 } }), 429, true, true],
+    [JSON.stringify({ error: { ...queue, type: "NotAcceptable" } }), 406, false, false],
+    [JSON.stringify({ error: { message: "WaitingInLine", code: 406 } }), 406, false, false],
+    [JSON.stringify({ error: queue }), 429, false, false],
+    [JSON.stringify({ error: queue }), 200, false, false],
+    [JSON.stringify({ error: queue }).slice(0, -1), 406, false, false],
+    [event({ type: "response.created" }) + event({ error: queue }), 406, true, false],
+  ] as const) {
+    const scanner = createRepairUsageScanner("/v1/responses", sse);
+    for (const char of body) scanner.push(char);
+    assert.equal(scanner.queueReported(status), false);
+    assert.equal(scanner.finish(), null);
+    assert.equal(scanner.queueReported(status), expected);
+    assert.doesNotMatch(JSON.stringify(scanner.diagnostic()), /synthetic-private|WaitingInLine/);
+  }
+});

@@ -2489,6 +2489,225 @@ class MemoryCapAndQueueBoundsTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_chunked_large_response_without_content_length_promotes_to_stream_handle(self) -> None:
+        class _ChunkedLargeResp:
+            status_code = 200
+            headers = SimpleNamespace(
+                fields=[
+                    (b"Content-Type", b"application/javascript"),
+                    (b"Transfer-Encoding", b"chunked"),
+                ]
+            )
+            primary_ip = "203.0.113.56"
+            local_ip = "172.17.0.3"
+
+            async def aiter_content(self):
+                yield b"1" * 1024
+                yield b"2" * 1024
+                yield b"3" * 1024
+                yield b"4" * 1024
+
+            async def aclose(self) -> None:
+                return None
+
+        class _ChunkedSession:
+            def __init__(self, impersonate: str) -> None:
+                self.impersonate = impersonate
+                self.closed = False
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args: object) -> None:
+                self.closed = True
+
+            async def request(self, **_kwargs: object):
+                return _ChunkedLargeResp()
+
+        async def _run() -> None:
+            pool: dict[tuple[int, str, str | None], object] = {}
+            req = SimpleNamespace(
+                method="GET",
+                scheme="https",
+                host="cdn.test",
+                pretty_host="cdn.test",
+                port=443,
+                path="/bundle.js",
+                pretty_url="https://cdn.test/bundle.js",
+                headers=[],
+                raw_content=b"",
+            )
+            handle = await _MOD.forward_with_tls_impersonation(
+                req,
+                "chrome",
+                async_session_factory=_ChunkedSession,
+                session_pool=pool,
+                stream_large_body_bytes=2048,
+            )
+            self.assertIsInstance(handle, _MOD.ImpersonatedStreamHandle)
+            self.assertEqual(len(pool), 0)
+            chunks = [c async for c in handle.iter_chunks()]
+            self.assertEqual(b"".join(chunks), b"1" * 1024 + b"2" * 1024 + b"3" * 1024 + b"4" * 1024)
+            await handle.aclose()
+            self.assertTrue(handle.closed)
+
+        asyncio.run(_run())
+
+    def test_concurrent_impersonate_pool_isolates_failures_and_clears_cookies(self) -> None:
+        async def _run() -> None:
+            gate = asyncio.Event()
+            sessions: list[object] = []
+
+            class _IsolatedSession:
+                def __init__(self, impersonate: str) -> None:
+                    self.impersonate = impersonate
+                    self.closed = False
+                    self.cookies: dict[str, str] = {}
+                    self.seen_cookies_on_entry: list[dict[str, str]] = []
+                    sessions.append(self)
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *_args: object) -> None:
+                    self.closed = True
+
+                async def request(self, **kwargs: object):
+                    self.seen_cookies_on_entry.append(dict(self.cookies))
+                    url = str(kwargs.get("url", ""))
+                    if "/slow-ok" in url:
+                        await gate.wait()
+                        if self.closed:
+                            raise RuntimeError("session_closed_while_in_flight")
+                        self.cookies["sid"] = "leaked-cookie"
+
+                        async def _acontent() -> bytes:
+                            return b"slow-ok"
+
+                        async def _aclose() -> None:
+                            return None
+
+                        return SimpleNamespace(
+                            status_code=200,
+                            headers=SimpleNamespace(fields=[(b"Content-Type", b"text/plain")]),
+                            primary_ip="203.0.113.10",
+                            local_ip="172.17.0.2",
+                            acontent=_acontent,
+                            aclose=_aclose,
+                        )
+                    if "/fail-fast" in url:
+                        gate.set()
+                        raise RuntimeError("Failed to perform, curl: (35) BoringSSL SSL_connect: SSL_ERROR_SYSCALL")
+
+                    async def _acontent() -> bytes:
+                        return b"reused-ok"
+
+                    async def _aclose() -> None:
+                        return None
+
+                    return SimpleNamespace(
+                        status_code=200,
+                        headers=SimpleNamespace(fields=[(b"Content-Type", b"text/plain")]),
+                        primary_ip="203.0.113.10",
+                        local_ip="172.17.0.2",
+                        acontent=_acontent,
+                        aclose=_aclose,
+                    )
+
+            def _make_req(path: str) -> SimpleNamespace:
+                return SimpleNamespace(
+                    method="GET",
+                    scheme="https",
+                    host="target.test",
+                    pretty_host="target.test",
+                    port=443,
+                    path=path,
+                    pretty_url=f"https://target.test{path}",
+                    headers=[],
+                    raw_content=b"",
+                )
+
+            pool: dict[tuple[int, str, str | None], object] = {}
+            task_ok = asyncio.create_task(
+                _MOD.forward_with_tls_impersonation(
+                    _make_req("/slow-ok"),
+                    "chrome",
+                    async_session_factory=_IsolatedSession,
+                    session_pool=pool,
+                    handshake_retry_delays_s=(),
+                )
+            )
+            await asyncio.sleep(0)
+            with self.assertRaises(RuntimeError):
+                await _MOD.forward_with_tls_impersonation(
+                    _make_req("/fail-fast"),
+                    "chrome",
+                    async_session_factory=_IsolatedSession,
+                    session_pool=pool,
+                    handshake_retry_delays_s=(),
+                )
+            resp_ok = await task_ok
+            self.assertIsInstance(resp_ok, _MOD.ImpersonatedResponse)
+            self.assertEqual(resp_ok.content, b"slow-ok")
+            # Next sequential request reuses the healthy checked-in session with cleared cookies.
+            resp_reused = await _MOD.forward_with_tls_impersonation(
+                _make_req("/after-reuse"),
+                "chrome",
+                async_session_factory=_IsolatedSession,
+                session_pool=pool,
+                handshake_retry_delays_s=(),
+            )
+            self.assertIsInstance(resp_reused, _MOD.ImpersonatedResponse)
+            self.assertEqual(len(sessions), 2)
+            healthy = sessions[0]
+            failed = sessions[1]
+            self.assertFalse(healthy.closed)
+            self.assertTrue(failed.closed)
+            self.assertEqual(healthy.seen_cookies_on_entry, [{}, {}])
+            await _MOD._close_async_session(healthy)
+
+        asyncio.run(_run())
+
+    def test_shipper_default_record_ceiling_preserves_7mib_base64_response_and_bridge_timeout_marks_capture_failed(self) -> None:
+        self.assertGreaterEqual(_MOD._SHIPPER_MAX_RECORD_BYTES, 22 * 1024 * 1024)
+        # 7 MiB raw payload encodes to ~9.33 MiB base64 JSON; default shipper must not strip it.
+        shipper = _MOD._SchedulerIngestShipper(
+            ingest_url="http://127.0.0.1:1/internal/traffic-audit/v1/attempts/test",
+            ingest_token="tok",
+        )
+        body_b64 = "A" * (9_600_000)
+        shipper.enqueue(
+            {"seq": 0, "capture_status": "complete", "visibility_reason": None},
+            raw_payload={"kind": "https", "response": {"status_code": 200, "headers": [], "body_base64": body_b64}},
+        )
+        self.assertEqual(len(shipper._queue), 1)
+        self.assertEqual(shipper._queue[0]["capture_status"], "complete")
+        self.assertIn("raw_payload", shipper._queue[0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            addon = DeepSonarTrafficAuditAddon(output_dir=tmp)
+            flow = SimpleNamespace(
+                request=SimpleNamespace(
+                    pretty_host="example.test",
+                    host="example.test",
+                    port=443,
+                    scheme="https",
+                    method="GET",
+                    path="/stream",
+                    pretty_url="https://example.test/stream",
+                    headers=[],
+                    raw_content=b"",
+                ),
+                response=None,
+                error=None,
+                server_conn=None,
+                metadata={"deepsonar_stream_error": "bridge_claim_timeout"},
+            )
+            rec = addon.record_http_flow(flow)
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec["capture_status"], "capture_failed")
+            self.assertEqual(rec["visibility_reason"], "bridge_claim_timeout")
+
 
 if __name__ == "__main__":
     unittest.main()

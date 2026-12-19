@@ -4,6 +4,7 @@ import { config } from "../../config.js";
 import { sql } from "../../db.js";
 import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 import { readRepairGenerationOwner } from "../job-attempt/repair-generation.js";
+import { completionReceiptId, controlInputDigest } from "./control-receipt.js";
 
 export type RepairTokenBudget = {
   receipt_ref: string;
@@ -478,6 +479,51 @@ export function assertRepairTokenBudget(
     "REPAIR_TOKEN_EXHAUSTED", "Repair token allowance exhausted; stop and request human intervention", budget);
 }
 
+/**
+ * #1674: Verify that a persisted `mark_job_done` receipt belongs to the exact
+ * `(jobId, attemptId)` and frozen snapshot before using it to gate Gateway
+ * admission. Historical Attempt receipts and forged/mismatched records never
+ * qualify.
+ */
+export function isTrustedAcceptedCompletionReceipt(input: {
+  jobId: string;
+  attemptId: string;
+  snapshotDigest: string | null;
+  eventId: string;
+  payload: unknown;
+}): boolean {
+  if (!input.payload || typeof input.payload !== "object" || Array.isArray(input.payload)) return false;
+  const p = input.payload as Record<string, unknown>;
+  if (p.v !== 1 || p.operation !== "mark_job_done" || p.status !== "persisted_deferred") return false;
+  if (p.attempt_id !== input.attemptId) return false;
+  if (input.snapshotDigest !== null && p.snapshot_digest !== input.snapshotDigest) return false;
+  if (typeof p.idempotency_key !== "string" || input.eventId !== completionReceiptId(input.jobId, p.idempotency_key)) return false;
+  const result = p.result as { statusCode?: unknown; body?: { accepted?: unknown } } | undefined;
+  return result?.statusCode === 200 && result?.body?.accepted === true;
+}
+
+async function hasTrustedAcceptedCompletionForAttempt(
+  db: typeof sql,
+  jobId: string,
+  attemptId: string,
+  snapshotDigest: string | null,
+): Promise<boolean> {
+  const rows = await db<Array<{ event_id: string; payload_json: unknown }>>`SELECT event_id,payload_json FROM events
+    WHERE job_id=${jobId}
+      AND attempt_id=${attemptId}
+      AND type='control_receipt'
+      AND payload_json->>'operation'='mark_job_done'
+      AND payload_json->>'status'='persisted_deferred'
+    ORDER BY job_seq DESC LIMIT 5`;
+  return rows.some((row) => isTrustedAcceptedCompletionReceipt({
+    jobId,
+    attemptId,
+    snapshotDigest,
+    eventId: String(row.event_id),
+    payload: row.payload_json,
+  }));
+}
+
 /** The Job lock also serializes admission against the first rejection and terminal acceptance. */
 /** #1260: the advisory allowance read passes `lock: false` so it never queues behind
  * admission's Job/Attempt locks; authoritative admission keeps the locked form. */
@@ -486,14 +532,22 @@ export async function admitGatewayRepair(db: typeof sql, jobId: string, attemptI
   // 仓库约定：不把 postgres.js 片段嵌套进另一个模板，因此两条静态语句分开写。
   const [job] = options.lock === false
     ? await db`SELECT status,lease_expires_at>clock_timestamp() AS leased,
-        COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second')>clock_timestamp() AS within_time
+        COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second')>clock_timestamp() AS within_time,
+        agent_snapshot_json
         FROM jobs WHERE id=${jobId}`
     : await db`SELECT status,lease_expires_at>clock_timestamp() AS leased,
-        COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second')>clock_timestamp() AS within_time
+        COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second')>clock_timestamp() AS within_time,
+        agent_snapshot_json
         FROM jobs WHERE id=${jobId} FOR UPDATE`;
+  const snapshotDigest = job ? controlInputDigest(job.agent_snapshot_json) : null;
   const assessment = await readRepairTokenBudgetAssessment(db, jobId);
   const budget = assessment?.budget ?? null;
-  if (!budget || !assessment) return null;
+  if (!budget || !assessment) {
+    if (await hasTrustedAcceptedCompletionForAttempt(db, jobId, attemptId, snapshotDigest)) {
+      throw new RepairTokenBudgetError("COMPLETION_ALREADY_ACCEPTED", "Completion already accepted; reconcile its receipt");
+    }
+    return null;
+  }
   if (budget.attempt_id !== attemptId) throw new RepairTokenBudgetError(
     "REPAIR_ATTEMPT_CHANGED", "Another Attempt cannot resume the original repair session", budget);
   const [attempt] = options.lock === false
@@ -504,9 +558,13 @@ export async function admitGatewayRepair(db: typeof sql, jobId: string, attemptI
   if (!job || job.status !== "running" || !job.leased || !job.within_time || !attempt) {
     throw new RepairTokenBudgetError("REPAIR_JOB_INACTIVE", "Repair requires an active Job, Attempt, lease and time budget", budget);
   }
+  // 保持已有修复预算分支对同 Job 已接受完成回执的保守拒绝，与 completion-receipt.ts 保持一致：
+  // 即使 Attempt 切换或存在 repair_generation，也不再放行新的上游调用或费用。
   const [accepted] = await db`SELECT event_id FROM events WHERE job_id=${jobId} AND type='control_receipt'
     AND payload_json->>'operation'='mark_job_done' AND payload_json->>'status'='persisted_deferred' LIMIT 1`;
-  if (accepted) throw new RepairTokenBudgetError("COMPLETION_ALREADY_ACCEPTED", "Completion already accepted; reconcile its receipt", budget);
+  if (accepted) {
+    throw new RepairTokenBudgetError("COMPLETION_ALREADY_ACCEPTED", "Completion already accepted; reconcile its receipt", budget);
+  }
   assertRepairTokenBudget(budget, true, assessment.onlyAccountingPending, {
     reservedTokens: assessment.reservedTokens,
     allUnknownBounded: assessment.allUnknownBounded,

@@ -24,7 +24,7 @@ import {
   type AdapterRuntimeState,
 } from "./runtime-adapters.js";
 import type { AgentRuntimeLaunchSpecification } from "./agent-runtime-profile-adapters.js";
-import { assertWorkspaceWritePath, shellQuote, type RuntimeHost } from "./runtime-host.js";
+import { StdinClosedBeforeWriteError, assertWorkspaceWritePath, shellQuote, type RuntimeHost } from "./runtime-host.js";
 import { PiRpcDriver } from "./pi-rpc-driver.js";
 import { PiLengthRecovery, PI_LENGTH_RECOVERY_MESSAGE, PI_LENGTH_COMPACTION_INSTRUCTIONS,
   piRecoveryGuardReason, type PiRecoveryAction, type RuntimeModelBudget } from "./pi-length-recovery.js";
@@ -102,7 +102,7 @@ export interface RealAgentSpec {
     /** Scheduler-only binary write into the immutable human-message inbox. */
     writeWorkspaceFile(filePath: string, bytes: Buffer): Promise<void>;
   }) =>
-    void | (() => void | Promise<void>) | Promise<void | (() => void | Promise<void>)>;
+    void | RunReadyCleanup | Promise<void | RunReadyCleanup>;
   /**
    * 完成门禁：result 事件到达时调用。返回 false 表示协议要求的语义事件（如
    * mark_job_done）还没齐，驱动层会用 nudgeMessage 催促同一会话继续，最多 3 次。
@@ -145,6 +145,13 @@ export interface RealAgentSpec {
    */
   stdinCloseKillMs?: number;
 }
+export type RunReadyCleanup =
+  | (() => void | Promise<void>)
+  | {
+      /** 关闭 stdin 前同步摘除入站增量消息订阅（广播与人工消息），保留控制面 handler 至进程退出。 */
+      closeMessageIntake?: () => void | Promise<void>;
+      dispose: () => void | Promise<void>;
+    };
 export interface RealAgentResult {
   text: string;
   files: Record<string, string>;
@@ -1319,7 +1326,6 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   const adapterState: AdapterRuntimeState = {
     sessionId: importedSession?.sessionId ?? spec.contextIdentity?.session_id,
     sessionFile: importedSessionFile ?? spec.contextIdentity?.session_file,
-    finalText: undefined as string | undefined,
     model: spec.dshProvider?.model ?? spec.model,
     modelProvider: spec.dshProvider?.provider,
     cwd: "/workspace",
@@ -1328,17 +1334,14 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   // CLI stdin 在 result 后会 closeStdin()；画布增量仍可能异步 sendMessage。
   const writeEncoded = async (encoded: string) => {
     if (!encoded) return;
+    if (exec.stdinClosed) throw new StdinClosedBeforeWriteError();
     await exec.write(encoded);
   };
   const resetPiTurn = () => {
-    adapterState.piPendingMessageError = undefined;
-    adapterState.piMessageOutput = undefined;
-    adapterState.failed = false;
-    adapterState.errorDetail = undefined;
-    adapterState.runnerErrorSource = undefined;
-    adapterState.finalText = undefined;
-    adapterState.streamedText = undefined;
-    adapterState.streamedReasoning = undefined;
+    Object.assign(adapterState, {
+      piPendingMessageError: undefined, piMessageOutput: undefined, failed: false, errorDetail: undefined,
+      runnerErrorSource: undefined, finalText: undefined, streamedText: undefined, streamedReasoning: undefined,
+    });
   };
   let piDriver = spec.provider === "pi" ? new PiRpcDriver(exec, resetPiTurn,
     importedSession && importedSessionFile ? {sessionId:importedSession.sessionId,sessionFile:importedSessionFile} : undefined) : undefined;
@@ -1347,6 +1350,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     else await writeEncoded(adapter.encodeInput(content, adapterState));
   };
   const writeSteerMessage = async (content: string) => {
+    if (piDriver && messageIntakeClosed) throw new StdinClosedBeforeWriteError();
     if (piDriver) await piDriver.send(content);
     else await writeEncoded(adapter.encodeSteer ? adapter.encodeSteer(content, adapterState) : adapter.encodeInput(content, adapterState));
   };
@@ -1354,8 +1358,20 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     if (piDriver) await piDriver.send(content);
     else await writeEncoded(adapter.encodeFollowUp ? adapter.encodeFollowUp(content, adapterState) : adapter.encodeInput(content, adapterState));
   };
-  let disposeMessageSource: void | (() => void | Promise<void>);
-  const disposeSource = async () => { if (typeof disposeMessageSource === "function") await disposeMessageSource(); };
+  let disposeMessageSource: void | RunReadyCleanup;
+  let messageIntakeClosed = false;
+  const closeMessageIntake = () => {
+    if (messageIntakeClosed) return;
+    messageIntakeClosed = true;
+    if (disposeMessageSource && typeof disposeMessageSource === "object" && typeof disposeMessageSource.closeMessageIntake === "function") {
+      void Promise.resolve(disposeMessageSource.closeMessageIntake()).catch(() => {});
+    }
+  };
+  const disposeSource = async () => {
+    closeMessageIntake();
+    if (typeof disposeMessageSource === "function") await disposeMessageSource();
+    else if (disposeMessageSource && typeof disposeMessageSource === "object") await disposeMessageSource.dispose();
+  };
   const registerMessageSource = async () => { disposeMessageSource = await spec.onRunReady?.({
     sendMessage: writeSteerMessage,
     readWorkspaceFile: (filePath, maxBytes) => host.readWorkspaceFile(filePath, maxBytes),
@@ -1444,6 +1460,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   });
   const closeStdin = (reason?: TerminalAttemptCloseReason) => {
     if (reason) attemptCloseReason = reason;
+    if (reason === "terminal_result") closeMessageIntake();
     void exec.closeStdin().catch(() => {});
     stdinCloseKiller.afterClose(reason);
   };
@@ -1567,6 +1584,15 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
             if (piRecovery) adapterState.piLengthTruncated = piRecovery.truncated;
             const decodedEvents = recoveryAction && rawParsed.type === "response" && rawParsed.command === "compact"
               ? [] : applyRuntimeOutput(adapter, rawParsed, adapterState);
+            // A terminal broken stream cannot authorize another model or tool turn (#1695).
+            if (piDriver && decodedEvents.some(e => e.is_error === true && typeof e.result === "string" && /malformed server-sent event JSON/iu.test(e.result))) {
+              piRecoveryStopped = true;
+              closeMessageIntake();
+              const summary = rawParsed.type === "compaction_end";
+              if (summary) void exec.kill("terminal_result").catch(() => {});
+              spec.onEvent?.({ type: "runtime.diagnostic", code: summary ? "PI_AUTO_COMPACTION_STREAM_INTERRUPTED" : "PI_RESPONSE_STREAM_INTERRUPTED",
+                execution: "unknown", usage: "unknown", host_action: "stop" });
+            }
             await observeSessionIdentity({ sessionId: adapterState.sessionId, sessionFile: adapterState.sessionFile });
             bindObservedResumeIdentity();
             if (recoveryAction) {
@@ -1585,13 +1611,8 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
               }
               if (emptyStop && spec.completionGate?.() !== true) {
                 let thinkingOnlyGuardReason: string | undefined;
-                if (
-                  adapter.id === "pi"
-                  && emptyStop === "thinking_only"
-                  && !spec.readOnlyConversation
-                  && !adapterState.failed
-                  && !adapterState.piPendingMessageError
-                  && !piRecoveryStopped
+                if (adapter.id === "pi" && emptyStop === "thinking_only" && !spec.readOnlyConversation
+                  && !adapterState.failed && !adapterState.piPendingMessageError && !piRecoveryStopped
                   && piThinkingOnlyConsecutive < PI_THINKING_ONLY_MAX_RECOVERIES
                   && piThinkingOnlyRecoveriesTotal < PI_THINKING_ONLY_MAX_TOTAL_RECOVERIES
                 ) {
@@ -1727,6 +1748,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
                     resumedInput = nudge;
                   }
                 } else if (adapter.encodeShutdown) {
+                  closeMessageIntake();
                   await writeEncoded(adapter.encodeShutdown(adapterState));
                 } else {
                   closeStdin("terminal_result");

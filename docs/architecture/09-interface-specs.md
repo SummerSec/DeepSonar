@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-16
+> 同步日期：2026-12-18
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -234,7 +234,7 @@ Finding 记录保持不可变历史真相：重复仅体现在查询与计数口
 
 ### 证据追踪诊断修复
 
-`GET /findings/:id/evidence-trace` 与详情诊断逐 Fact 增加 `execution_assurance: not_attested`、`runtime_claim_structured`、`retained_bytes_verified`，且 `runtime_proof=false`、`replay.kind=evidence_integrity_check`（不执行命令），详见[证据追踪](../EVIDENCE_TRACE.md)。`plan_gap` 的 `supplementation_execution` 只读提供单次补证状态、来源与独立 `source_sha256`，不改判据授权摘要或已见引用，Agent 报告的 blocker 类别不认证环境条件，见[Plan 执行投影](../PLAN_GAP_PROJECTION.md#一次补证的执行投影)。
+`GET /findings/:id/evidence-trace` 与详情诊断逐 Fact 增加 `execution_assurance: not_attested`、`runtime_claim_structured`、`retained_bytes_verified`，且 `runtime_proof=false`、`replay.kind=evidence_integrity_check`（不执行命令），详见[证据追踪](../EVIDENCE_TRACE.md)。同时 `GET /findings/:id/evidence-trace`、`GET /findings/:id` 与 `GET /canvases/:id/facts/:nodeId` 返回纯人工只读三维诊断 `control_check_diagnosis`（拆分 `material_claim`、`retained_integrity` 与 `execution_assurance: "not_attested"`；首期不进 Verify Prompt、不改角色引导与确认硬门，无独立结论来源时结论恒保持 `insufficient_evidence`，详见[对照检查观察模式](../EVIDENCE_TRACE.md#对照检查观察模式1697)）。`plan_gap` 的 `supplementation_execution` 只读提供单次补证状态、来源与独立 `source_sha256`，不改判据授权摘要或已见引用，Agent 报告的 blocker 类别不认证环境条件，见[Plan 执行投影](../PLAN_GAP_PROJECTION.md#一次补证的执行投影)。
 
 ### Finding 操作员见证身份与强关系接口（#819）
 
@@ -347,7 +347,7 @@ Control API 由 Scheduler 动态注册 operation、schema 与当前 Job 的 allo
 
 - **认证与逐层校验**：Agent 持短期 capability Bearer token 访问 `/control/v1/jobs/{jobId}/capabilities`、`/openapi.json` 与 `/control/v1/jobs/{jobId}/operations/{operationId}`。宿主依次校验 token hash、Job/project/canvas、Job active 状态、过期/撤销、snapshot hash、operation allowlist、共享 Zod schema、可见引用与业务状态；Job 终态后 token 失效，只读 graph/capability/Skill 查询同样受预算与脱敏约束。
 - **幂等键与两类操作**：全部 operation POST（含只读查询与 Skill 拉取）均要求 UUID `Idempotency-Key`。同 Scheduler 进程内接口缓存存活时，同 key、同 operation、同输入返回已有结果，改变 operation 或输入返回冲突；只读 key 仅作进程内请求缓存/冲突检查，不生成 durable receipt 且不跨重启保证幂等；改变语义或外部效果的操作依赖领域事件 dedup、唯一键或 effect settlement。
-- **读写分离**：能力发现、graph 查询与 Skill 拉取返回受治理只读结果；`emit_progress`、`emit_fact`、`emit_finding`、`submit_hub_decision`、`mark_job_done`、`request_human`、人工 ACK 与 Plan/PlanResult 为语义提交。其中 `emit_fact.verification.vulnology` 与 `emit_finding.vulnology` 接受严格有界 [VulnologyEvidenceRequest](../../packages/shared-types/src/vulnology.ts)（未知字段、非法路径、空前提或超出键数/深度/16 KiB 体积上限返回 `model_correctable` `RepairFeedback`）；Verify Prompt 仅投影受限只读元数据而不暴露原始 `evidence` 值；仅独立成功、修订版匹配的支持 Fact 在完成源码 SHA-256 核验并匹配该选定 Fact 精确绑定的平台 CAS 权威冻结清单（按 `fact_id`、`source_job_id`、当前 `finding_id` 与 `subject_revision` 解析 `job_shared_asset_versions`，不跨其它复核 Job 合并，不采信提交方自报摘要字段）后才计入 `formal_verified=true`（无源码锚定或无权威清单记为 `deduction_only`，摘要与权威清单不符记为 `rejected`，创建方 `emit_finding.vulnology` 仅作只读候选，历史缺字段投影保持未知不推断）。v2 Plan/Result 在事件事务内复用 Hub Intent admission/materializer 派发依赖任务，complete/报告仍经全判据 authority 校验；v1 历史只读不作新执行输入。operation 不直接暴露数据库、容器、长期凭据、快照或终态修改。
+- **读写分离**：能力发现、graph 查询与 Skill 拉取返回受治理只读结果；`emit_progress`、`emit_fact`、`emit_finding`、`submit_hub_decision`、`mark_job_done`、`request_human`、人工 ACK 与 Plan/PlanResult 为语义提交。其中 `emit_finding` 支持可选 `derived_from_finding_ids`（1–8 条去重 UUID，见 [finding-derivation.ts](../../packages/shared-types/src/finding-derivation.ts) 与 [finding-derivation.ts](../../apps/scheduler/src/finding-derivation.ts)，#1699），事务内强校验同项目与当前画布/compose 冻结种子作用域并拒绝悬空、重复、自引用与跨项目 UUID（返回可修正 `RepairFeedback`，绝不回显跨项目信息），写入 `artifact_relations('derived_from')` 与同画布 `canvas_edges('derived_from')` 而不改写来源 Finding，新复合 Finding 独立走 Fact-first Verify，并在 `GET /findings/:id` 只读投影 `derived_from_findings`（受 `findings:read` 与项目隔离约束）；`emit_fact.verification.vulnology` 与 `emit_finding.vulnology` 接受严格有界 [VulnologyEvidenceRequest](../../packages/shared-types/src/vulnology.ts)（未知字段、非法路径、空前提或超出键数/深度/16 KiB 体积上限返回 `model_correctable` `RepairFeedback`）；Verify Prompt 仅投影受限只读元数据而不暴露原始 `evidence` 值；仅独立成功、修订版匹配的支持 Fact 在完成源码 SHA-256 核验并匹配该选定 Fact 精确绑定的平台 CAS 权威冻结清单（按 `fact_id`、`source_job_id`、当前 `finding_id` 与 `subject_revision` 解析 `job_shared_asset_versions`，不跨其它复核 Job 合并，不采信提交方自报摘要字段）后才计入 `formal_verified=true`（无源码锚定或无权威清单记为 `deduction_only`，摘要与权威清单不符记为 `rejected`，创建方 `emit_finding.vulnology` 仅作只读候选，历史缺字段投影保持未知不推断）。v2 Plan/Result 在事件事务内复用 Hub Intent admission/materializer 派发依赖任务，complete/报告仍经全判据 authority 校验；v1 历史只读不作新执行输入。operation 不直接暴露数据库、容器、长期凭据、快照或终态修改。
 
 - **Hub 决策文件与未知结果（#1659）**：`submit_hub_decision` 文件模式外层只允许 `payload_file`，`expected_revision` 放在 JSON 文件内。外层混传在读文件前返回可修正的 422。该拒绝仅针对本次输入。先前的 `HANDLER_FAILED` 仍按效果未知处理，回执查询 404、画布现状和后续 422 均不授权重放或重置额度。持久回执优先。无持久回执且同进程缓存仍在时，原 key 和原输入共享进行中的文件读取及决策执行，已有未知结果时返回原错误，不再次执行决策。
 
@@ -441,6 +441,8 @@ Control `graph_query` 支持分页只读 `plan_gap`，`submit_hub_decision` / `r
 
 ### Model Gateway
 
+`GET /jobs/{id}/gateway-upstream-errors` 的 `gateway_upstream_queue_reported` 和 Job 详情 `gateway_stream_diagnostic.category` 的 `upstream_queue_reported` 仅表示上游提示排队。详情关联当前 Attempt 末次主请求，后续观察记忆请求不覆盖主会话观测。身份不明或审计不唯一时保留未知。HTTP 状态以网关实际收到的为准。匹配、脱敏与未确认处理见[网关诊断](../MODEL_GATEWAY_TRANSPARENCY.md#上游-4xx5xx-的平台稳定码审计)。
+
 Provider 选择、凭据、网络、模型与用量归 Scheduler 所有。Gateway 上游请求/响应体不落库（usage 计数除外），Job 执行流由 Evidence writer 归档并对已登记运行时 secret 脱敏，Provider 错误不构成 Agent 可伪造语义事件。实现见 [`gateway.ts`](../../apps/scheduler/src/gateway.ts) 与 [`evidence.ts`](../../apps/scheduler/src/evidence.ts)。
 
 - **透明数据面（#923）**：Model Gateway 转发原始方法、相对路径/query、未知端到端头与原始 body，保留上游状态、错误、头与 SSE，不隐式重试或重定向；Host、认证与必要逐跳/framing 在内核边界处理。预算准入可返 `GATEWAY_OUTPUT_BUDGET_REQUIRED` 要求显式提供受预算约束的输出参数；流缓冲、HEAD/OPTIONS、编码与升级限制见[透明传输契约](../MODEL_GATEWAY_TRANSPARENCY.md)。
@@ -479,8 +481,10 @@ transfer 域校验格式、hash、版本/计数、项目 scope、路径与 prove
 - **管理 API**（`/projects/:id/canvases/:canvasId/workspace-snapshots`、`/:snapshotId`、`/:snapshotId/archive`、`/:snapshotId/revoke`）：清单（支持 `kind`、`include_inactive` 并返回 `active_ref_count`/`total_ref_count`）、详情与归档下载共用 `authorizeCanvasWorkspaceSnapshotAccess`（强制 `project_id` + `canvas_id` 同源，`assets:read`/`assets:write` scope）；撤销立即阻止新冻结、provision 挂载与正文下载，响应如实标注 `existing_running_jobs_not_recalled=true`；归档在存在活跃 Job/Attempt 引用时返回 `409 workspace_snapshot_active_refs`。
 - **Control API**：`publish_workspace_snapshot` 支持 `source_baseline`、`build_and_index_cache`、`analysis_context` 三类提案（可选 `toolchain_digest`/`tool_version`），由宿主扫描并打包为确定性 `tar.gz`；命中路径穿越、`symlink`/`hardlink`、凭据文件/内嵌 token 或配额/版本数超限时返回脱敏可修正 `RepairFeedback`，零写入落盘。Hub Intent 通过 `workspace_snapshot_ids` / `workspace_snapshot_id`（及可选 `expected_workspace_snapshot_sha256`）显式冻结精确版本（同类最多 1 个，不自动选最新）；`review`/`verify` 禁止挂载 `analysis_context` 与 `agent` 产出的 `build_and_index_cache`。详见 [SHARED_ASSET_BLOB_STORE.md](../SHARED_ASSET_BLOB_STORE.md#canvas-级只读工作区快照1512)。
 
-### 覆盖前沿与带前提负向 Fact 接口（#1579）
+### 覆盖前沿与暴露面树只读接口（#1579 / #1698）
 
-- **管理只读 API**：`GET /canvases/{id}/coverage`（`tasks:read` 与项目范围校验）按 `status` / `surface_kind` 与 `limit` / `offset` 分页读取 `canvas_coverage_items` 及全画布五态计数汇总。
+- **管理只读 API**：
+  - `GET /canvases/{id}/coverage`（`tasks:read` 与同项目 `projectScopeAllows` 校验）按 `status` / `surface_kind` 与 `limit` / `offset` 分页读取 `canvas_coverage_items` 及全画布五态计数汇总（含 `summary`、`filtered_total` 与当前页 `items`）。
+  - `GET /canvases/{id}/surface-traffic`（`tasks:read` 与同项目校验，#1698）仅读取本画布同项目未软删除的 `traffic_class=target` 记录，仅消费具备显式公开依据的可信路由模板（普通 `canvas_coverage_items` 不赋予公开模板语义；缺少显式公开模板来源时仅返回粗粒度 `unmatched_observations` / `unmatched_summary` 合计）；HTTP 方法按固定标准枚举输出，未知方法一律合并为 `OTHER`；绝不展开未确认路径为叶节点、筛选值或分组键，绝不回写 `canvas_coverage_items` 或泄露原始 query/Header/Cookie/Token/正文。
 - **Control API**：`list_coverage_frontier`（只读）与 `upsert_coverage_items`（事务内行锁迁移、跨画布 `evidence_fact_id` 校验并写 `coverage` 语义事件；均禁止携带 `canvas_id` / `project_id`，`verify`/`report` 系统角色不含写入权限）；`emit_fact` 支持可选严格字段 `preconditions`（身份、角色、环境、请求上下文、阻塞原因、未测维度），非法/空对象返回可修正 `RepairFeedback`，并在 Artifact 与图投影透传。
-- **Plan v2 与完成门**：`CompletionPolicy.convergence_mode` 支持 `reachability`（默认）与 `coverage`（随用户 CAS 锁定）；`coverage` 模式下未清零且预算未耗尽时，Hub `complete` 返回 `coverage_frontier_incomplete` 与固定结构五态汇总（不泄露自由文本，不绕过 `goal_review` 与 `Verify`）。
+- **Plan v2 与完成门**：`CompletionPolicy.convergence_mode` 支持 `reachability`（默认）与 `coverage`（随用户 CAS 锁定）；`coverage` 模式下未清零且预算未耗尽时，Hub `complete` 返回 `coverage_frontier_incomplete` 与固定结构五态汇总（不泄露自由文本，不绕过 `goal_review` 与 `Verify`）。暴露面树视图（前端「研究地图」页签内 `?map=surface`）严格保持只读分层，细粒度权限分裂（仅有 `tasks:read` 无 `findings:read`）时隐藏 Finding 节点与数量，遇撤权或 401/403 立即清空已加载数据并丢弃晚到响应。

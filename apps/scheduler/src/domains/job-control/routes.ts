@@ -36,6 +36,7 @@ import { readEvidenceManifestOrInflight, readNormalizedStreamPage, readSessionAr
 import { releaseDeviceLeasesForJobQuietly } from "../device/index.js";
 import { readDeviceBindingDiagnostics } from "../device/binding-diagnostics.js";
 import { readGatewayUpstreamErrors } from "../../gateway-upstream-job-errors.js";
+import { readGatewayStreamFailureDiagnostic } from "../../gateway-stream-job-diagnostics.js";
 import { CursorError, cursorErrorHttpStatus, decodeCursor, encodeCursor, page, pageLimit } from "../../pagination.js";
 import { runner } from "../../runtime.js";
 import { PROJECT_MISMATCH, resolveActorProjectId } from "../../project-scope.js";
@@ -304,7 +305,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
     const queryStartedAt = performance.now();
     let queryResult: "success" | "error" = "success";
     const rows = await (async () => sql<Array<Record<string, unknown> & { id: string; status: string; cursor_created_at: string }>>`
-      SELECT j.id, j.project_id, j.canvas_id, j.type, j.status, j.priority, j.error,
+      SELECT j.id, j.project_id, j.canvas_id, j.parent_job_id, j.type, j.status, j.priority, j.error,
              j.started_at, j.finished_at, j.created_at,
              to_char(j.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at,
              p.name AS project_name, c.title AS canvas_title,
@@ -690,6 +691,14 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
       attempts,
       provision_diagnostics: provisionDiagnostics,
       process_diagnostics: await readRuntimeProcessEvidence(sql, String(job.id), String(job.project_id)),
+      gateway_stream_diagnostic: await readGatewayStreamFailureDiagnostic(sql, {
+        jobId: String(job.id),
+        projectId: String(job.project_id),
+        since: job.created_at as Date | string,
+        jobError: typeof job.error === "string" ? job.error : null,
+        attempts,
+        effects,
+      }),
       effects,
       effect_reconciliation: {
         blocking_effects: blockingEffects,

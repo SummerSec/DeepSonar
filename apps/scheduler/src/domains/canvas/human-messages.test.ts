@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { STDIN_CLOSED_BEFORE_WRITE_CODE, StdinClosedBeforeWriteError } from "@deepsonar/runtime-sandbox";
 import { AckHumanMessagePayload, resolvePlatformTools } from "@deepsonar/shared-types";
 import { readFileSync } from "node:fs";
 import {
   canIgnoreHumanNode,
+  canSettleHumanMessageNotSent,
   classifyHubWakeBlocker,
   HUMAN_IGNORE_CONTINUE_HINT,
   humanIgnoreBodyPatch,
   humanMessageWorkspacePath,
   isAlreadyIgnoredHumanNode,
+  resolveHumanMessageFailureStatus,
   safeHumanMessageFilename,
 } from "./human-messages.js";
 import { actorHasScope, requiredScopeForRoute, type Actor } from "../../auth.js";
@@ -45,6 +48,8 @@ test("human replies reference a versioned request and ignore cannot enqueue exec
   assert.match(source, /HUMAN_REQUEST_REFERENCE_REQUIRED/);
   assert.match(source, /HUMAN_REPLY_REQUIRED/);
   assert.match(source, /pumpHumanContinuations/);
+  assert.match(source, /isStdinClosedBeforeWriteError/);
+  assert.match(source, /delivery_status:\s*"not_sent",\s*external_effect:\s*false,\s*reason:\s*"stdin_closed_before_write"/);
   assert.doesNotMatch(source, /async function resumeWaitingHumanJob/);
 });
 
@@ -146,4 +151,102 @@ test("parallel_dispatch authorization is explicit, idempotency-checked, audited,
   assert.match(service, /if \(parallelDispatch && String\(targetJob\.status\) === "pending"\)/);
   assert.match(service, /parallel_dispatch_authorized/);
   assert.doesNotMatch(service, /human_message_attached/);
+});
+
+test("#1671 canSettleHumanMessageNotSent requires zero attachments, unsent state, and an unforgeable host proof", () => {
+  const genuine = new StdinClosedBeforeWriteError();
+  const forged = Object.assign(new Error("agent stdin 已关闭，无法追加消息"), {
+    code: STDIN_CLOSED_BEFORE_WRITE_CODE,
+    externalEffect: false,
+  });
+
+  assert.equal(
+    canSettleHumanMessageNotSent({
+      sendingAttemptId: "attempt-1",
+      sent: false,
+      attachmentCount: 0,
+      workspaceAttachmentWriteStarted: false,
+      error: genuine,
+    }),
+    true,
+  );
+  assert.equal(
+    canSettleHumanMessageNotSent({
+      sendingAttemptId: "attempt-1",
+      sent: false,
+      attachmentCount: 1,
+      workspaceAttachmentWriteStarted: true,
+      error: genuine,
+    }),
+    false,
+    "已向运行工作区写入附件后不得声称 external_effect=false",
+  );
+  assert.equal(
+    canSettleHumanMessageNotSent({
+      sendingAttemptId: "attempt-1",
+      sent: false,
+      attachmentCount: 1,
+      workspaceAttachmentWriteStarted: false,
+      error: genuine,
+    }),
+    false,
+  );
+  assert.equal(
+    canSettleHumanMessageNotSent({
+      sendingAttemptId: "attempt-1",
+      sent: false,
+      attachmentCount: 0,
+      workspaceAttachmentWriteStarted: true,
+      error: genuine,
+    }),
+    false,
+  );
+  assert.equal(
+    canSettleHumanMessageNotSent({
+      sendingAttemptId: "attempt-1",
+      sent: true,
+      attachmentCount: 0,
+      workspaceAttachmentWriteStarted: false,
+      error: genuine,
+    }),
+    false,
+  );
+  assert.equal(
+    canSettleHumanMessageNotSent({
+      sendingAttemptId: "attempt-1",
+      sent: false,
+      attachmentCount: 0,
+      workspaceAttachmentWriteStarted: false,
+      error: forged,
+    }),
+    false,
+    "携带相同字段的普通 Error 不得绕过宿主写前证明",
+  );
+  assert.deepEqual(
+    resolveHumanMessageFailureStatus({
+      sendingAttemptId: undefined,
+      sent: false,
+      attachmentCount: 1,
+      workspaceAttachmentWriteStarted: true,
+      error: new Error("attachment write failed before ledger"),
+    }),
+    { status: "unknown", preWriteClosed: false },
+    "一旦开始向工作区写附件，即使建账前失败也不得降级为普通 failed",
+  );
+  assert.deepEqual(
+    resolveHumanMessageFailureStatus({
+      sendingAttemptId: undefined,
+      sent: false,
+      attachmentCount: 1,
+      workspaceAttachmentWriteStarted: false,
+      error: new Error("目标 Job 的活动 Attempt 已结束"),
+    }),
+    { status: "failed", preWriteClosed: false },
+    "未开始写附件且建账失败时无外部副作用，可保留 failed",
+  );
+
+  const source = readFileSync(new URL("./human-messages.ts", import.meta.url), "utf8");
+  const beginIdx = source.indexOf("await beginEffect(");
+  const writeIdx = source.indexOf("await activeControl.writeWorkspaceFile(");
+  assert.ok(beginIdx > 0 && writeIdx > beginIdx, "必须先写入 effect_pending 账本再向运行工作区写入附件");
 });

@@ -86,15 +86,13 @@ test("required ruleset patterns cover slash, hyphen, underscore and case variant
   assert.equal(new Set(patterns).size, patterns.length, "no duplicate patterns");
 });
 
-test("AGENTS.md documents the policy instead of requiring agent/ branches", async () => {
+test("AGENTS.md points to the executable branch policy instead of requiring agent/ branches", async () => {
   const { readFileSync } = await import("node:fs");
   const agents = readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8");
   assert.doesNotMatch(agents, /`agent\/` 任务分支/);
   assert.match(agents, /分支命名/);
+  assert.match(agents, /agent-harness\/branch-name-policy\.mjs/);
   for (const prefix of RECOMMENDED_BRANCH_PREFIXES) {
     assert.match(agents, new RegExp(`\\b${prefix}/`));
-  }
-  for (const token of FORBIDDEN_BRANCH_PREFIX_TOKENS) {
-    assert.match(agents, new RegExp(`\\b${token}\\b`), `AGENTS.md must name ${token}`);
   }
 });

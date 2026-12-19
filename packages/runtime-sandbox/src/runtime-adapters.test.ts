@@ -622,6 +622,84 @@ test("#1141 Pi 1.6.0 的 user/toolResult message_start 是已知会话边界，�
   assert.deepEqual(warnings, [], "1.6.0 的会话边界序列不应产生任何 unknown_runtime_event");
 });
 
+test("#1679 Pi 1.10.0 摘要重试三类事件按已知边界解码，保留真实压缩失败且不误判完成", () => {
+  const adapter = AGENT_CLI_RUNTIME_ADAPTERS.pi;
+  const retryTypes = [
+    ["summarization_retry_scheduled", "ff97650747fb0aeb"],
+    ["summarization_retry_attempt_start", "6978db77064e448f"],
+    ["summarization_retry_finished", "241b161ae484839c"],
+  ] as const;
+
+  for (const [type, expectedHash] of retryTypes) {
+    assert.equal(createHash("sha256").update(type).digest("hex").slice(0, 16), expectedHash);
+    const record = parsePiJsonlRecord(JSON.stringify({ type, attempt: 1, summary: "never-log-summary-body" }));
+    assert.deepEqual(adapter.decodeOutput(record, {}), [], `${type} 必须按已知边界解码，不产生 unknown_runtime`);
+  }
+
+  // 序列 1：摘要重试后成功，三类重试事件不产生 unknown_runtime_event，也不把 retry_finished 当作任务完成。
+  const successState: Record<string, unknown> = {};
+  const successWarnings: unknown[] = [];
+  const successEvents: Record<string, unknown>[] = [];
+  for (const raw of [
+    { type: "compaction_start", reason: "threshold" },
+    { type: "summarization_retry_scheduled", attempt: 1, delayMs: 1000 },
+    { type: "summarization_retry_attempt_start", attempt: 1 },
+    { type: "summarization_retry_finished", attempt: 1, success: true },
+    { type: "compaction_end", reason: "threshold", result: { summary: "compacted" }, aborted: false },
+  ]) {
+    const parsed = parsePiJsonlRecord(JSON.stringify(raw));
+    const decoded = adapter.decodeOutput(parsed, successState);
+    for (const ev of decoded) {
+      successEvents.push(ev);
+      if (raw.type.startsWith("summarization_retry_")) {
+        successWarnings.push(...mapCliEvent(ev, () => {}).warnings);
+      }
+    }
+    if (raw.type.startsWith("summarization_retry_")) {
+      assert.deepEqual(decoded, []);
+    }
+  }
+  assert.deepEqual(successWarnings, []);
+  assert.equal(successEvents.some(ev => ev.type === "agent_settled" || ev.type === "result"), false);
+
+  // 序列 2：摘要重试最终失败，保留真实压缩失败原因，retry_finished 不会覆盖或放行失败态。
+  const failState: Record<string, unknown> = {};
+  const failWarnings: unknown[] = [];
+  let failureEvent: Record<string, unknown> | undefined;
+  for (const raw of [
+    { type: "compaction_start", reason: "threshold" },
+    { type: "summarization_retry_scheduled", attempt: 1, delayMs: 1000 },
+    { type: "summarization_retry_attempt_start", attempt: 1 },
+    { type: "summarization_retry_finished", attempt: 1, success: false },
+    { type: "compaction_end", reason: "threshold", aborted: false, errorMessage: "Auto-compaction failed: upstream 503" },
+  ]) {
+    const parsed = parsePiJsonlRecord(JSON.stringify(raw));
+    const decoded = adapter.decodeOutput(parsed, failState);
+    for (const ev of decoded) {
+      if (ev.is_error === true) failureEvent = ev;
+      if (raw.type.startsWith("summarization_retry_")) {
+        failWarnings.push(...mapCliEvent(ev, () => {}).warnings);
+      }
+    }
+    if (raw.type.startsWith("summarization_retry_")) {
+      assert.deepEqual(decoded, []);
+    }
+  }
+  assert.deepEqual(failWarnings, []);
+  assert.equal(failureEvent?.is_error, true);
+  assert.match(String(failureEvent?.result), /Auto-compaction failed: upstream 503/);
+  // retry_finished 之后再收到 agent_settled 仍保持失败，不会翻成成功。
+  const settled = adapter.decodeOutput({ type: "agent_settled", aborted: false }, failState);
+  assert.equal(settled[0]?.type, "result");
+  assert.equal(settled[0]?.is_error, true);
+
+  // 未知类型与非法输入仍保持 fail-closed 校验。
+  assert.throws(() => parsePiJsonlRecord(JSON.stringify({ type: "summarization_retry_unknown" })), /PI_RPC_UNEXPECTED_EVENT/);
+  assert.throws(() => parsePiJsonlRecord("not-json"), /PI_RPC_INVALID_JSON/);
+  const unknownDecoded = adapter.decodeOutput({ type: "summarization_retry_unknown" }, {});
+  assert.equal(unknownDecoded[0]?.type, "unknown_runtime");
+});
+
 test("适配器只接受带完整身份的压缩事件，缺字段时记录未知", () => {
   const adapter = AGENT_CLI_RUNTIME_ADAPTERS.pi;
   const state = {

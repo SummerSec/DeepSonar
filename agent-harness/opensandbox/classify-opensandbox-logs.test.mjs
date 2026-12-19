@@ -124,8 +124,17 @@ test("service startup failures classify distinctly from port conflict and image 
   const cases = [
     ["SANDBOX_RESOURCE_LIMITS_UNSUPPORTED: Engine reports unenforceable resource limits", LOG_ERROR_CODES.SERVICE_RESOURCE_LIMITS_UNSUPPORTED],
     ["OPENSANDBOX_MANAGEMENT_UNAVAILABLE", LOG_ERROR_CODES.SERVICE_MANAGEMENT_UNAVAILABLE],
+    ["OPENSANDBOX_IPV6_PROBE_FAILED: check kernel and redirect rules", LOG_ERROR_CODES.SERVICE_IPV6_UNAVAILABLE],
     ["Pinned OpenSandbox server did not become healthy", LOG_ERROR_CODES.SERVICE_HEALTHCHECK_TIMEOUT],
     ["ERROR: Egress sidecar did not become ready within 60s for sandbox sbx-4", LOG_ERROR_CODES.SERVICE_EGRESS_NOT_READY],
+    [
+      'WARNING: sandbox=sbx-v4 | action=start egress sidecar | error=500 ("OCI runtime create failed: open /proc/sys/net/ipv6/conf/all/disable_ipv6: no such file or directory")',
+      LOG_ERROR_CODES.SERVICE_IPV6_UNAVAILABLE,
+    ],
+    [
+      "ERROR: failed to install iptables redirect: iptables command failed: exit status 3 (output: ip6tables v1.8.9 (nf_tables): can't initialize ip6tables table `nat': Address family not supported by protocol)",
+      LOG_ERROR_CODES.SERVICE_IPV6_UNAVAILABLE,
+    ],
     ["WARNING: sandbox=sbx-5 | action=start egress sidecar | error=500 permission denied while starting container", LOG_ERROR_CODES.SERVICE_CONTAINER_START_FAILED],
     ["pydantic_core._pydantic_core.ValidationError: 1 validation error for AppConfig", LOG_ERROR_CODES.SERVICE_CONFIG_INVALID],
   ];

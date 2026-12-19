@@ -457,7 +457,7 @@ export async function ingestTrafficRecordIdempotent(
         ${input.projectId}, ${input.canvasId}, ${input.jobId}, ${input.attemptId},
         ${agentInstanceId}, ${input.agentRole ?? "unknown"},
         ${policy?.allow_tls_decryption ? "mitmproxy_transparent" : "metadata_only"},
-        ${quotaHit ? "storage_full" : captureStatus === "capture_failed" ? "failed" : "active"},
+        ${quotaHit ? "storage_full" : captureStatus === "capture_failed" ? "failed" : captureStatus === "truncated" ? "incomplete" : "active"},
         ${Boolean(policy?.allow_tls_decryption)},
         1, ${quotaHit ? 1 : 0}, ${blobBytes}, ${maxAttemptBytes},
         ${quotaHit ? visibilityReason : null},
@@ -470,7 +470,7 @@ export async function ingestTrafficRecordIdempotent(
         status = CASE
           WHEN ${Boolean(quotaHit)} THEN 'storage_full'
           WHEN ${captureStatus === "capture_failed"} THEN 'failed'
-          WHEN ${captureStatus === "truncated" || captureStatus === "interrupted"} AND traffic_capture_sessions.status = 'active' THEN 'incomplete'
+          WHEN ${captureStatus === "truncated"} AND traffic_capture_sessions.status = 'active' THEN 'incomplete'
           ELSE traffic_capture_sessions.status
         END,
         alert_code = COALESCE(${quotaHit ? visibilityReason : null}, traffic_capture_sessions.alert_code),

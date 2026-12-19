@@ -31,7 +31,9 @@ import type { RuntimeProcessDiagnostic } from "./runtime-process-diagnostic.js";
 import type { ProvisionFailureDiagnostic, ProvisionHostAbsenceProof, ProvisionInput, RunHandle, SandboxLimits, SandboxRunner, SandboxTerminalSession, TerminalOpenInput } from "./index.js";
 import { isManagedRuntimeResource, OPENSANDBOX_ATTEMPT_META, OPENSANDBOX_JOB_META, type OpenSandboxPin } from "./opensandbox-version.js";
 import {
+  StdinClosedBeforeWriteError,
   assertWorkspaceWritePath,
+  isStdinClosedBeforeWriteError,
   shellQuote,
   type RuntimeHost,
   type RuntimeProcess,
@@ -415,11 +417,12 @@ function wrapOpenSandboxProcess(handle: OpenSandboxExecHandle): RuntimeProcess {
       return closed;
     },
     async write(data) {
-      if (closed) throw new Error("agent stdin 已关闭，无法追加消息");
+      if (closed) throw new StdinClosedBeforeWriteError();
       try {
         await handle.write(data);
       } catch (error) {
         closed = true;
+        if (isStdinClosedBeforeWriteError(error)) throw error;
         const msg = error instanceof Error ? error.message : String(error);
         throw new Error(`agent stdin 写入失败: ${msg}`, { cause: error });
       }

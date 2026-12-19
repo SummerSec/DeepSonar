@@ -132,6 +132,55 @@ test("Canvas 同目标并发建账只重试已回滚的意图，不重发未知�
     }
     assert.doesNotMatch(failedSettlement, /private settlement marker/);
     unsubscribeNew();
+
+    // #1671: pre-write StdinClosedBeforeWriteError settles canvas_delivery as settled(external_effect=false) + failed.
+    const { STDIN_CLOSED_BEFORE_WRITE_CODE, StdinClosedBeforeWriteError } = await import("@deepsonar/runtime-sandbox");
+    const preWriteNode = randomUUID();
+    await sql`INSERT INTO canvas_nodes(id, canvas_id, job_id, node_type, title, verification_status)
+      VALUES (${preWriteNode}, ${canvas}, ${source}, 'fact', 'pre-write closed stdin', 'unverified')`;
+    const unsubscribeClosed = await subscribeCanvasUpdates(canvas, a, replacement, async () => {
+      throw new StdinClosedBeforeWriteError();
+    });
+    await forward(preWriteNode);
+    await forward(preWriteNode);
+    const [closedRow] = await sql`
+      SELECT b.delivery_status, b.delivered_at, e.status, e.settlement_json
+      FROM canvas_broadcasts b JOIN job_attempt_effects e USING (attempt_id, effect_id)
+      WHERE b.source_node_id = ${preWriteNode}`;
+    assert.equal(closedRow.delivery_status, "failed");
+    assert.equal(closedRow.delivered_at, null);
+    assert.equal(closedRow.status, "settled");
+    assert.deepEqual(closedRow.settlement_json, {
+      delivery_status: "not_sent",
+      external_effect: false,
+      reason: "stdin_closed_before_write",
+    });
+    unsubscribeClosed();
+
+    // #1671 [P2]: ordinary Error carrying matching code/externalEffect fields must stay unknown and never replay.
+    const forgedNode = randomUUID();
+    await sql`INSERT INTO canvas_nodes(id, canvas_id, job_id, node_type, title, verification_status)
+      VALUES (${forgedNode}, ${canvas}, ${source}, 'fact', 'forged closed stdin', 'unverified')`;
+    let forgedCalls = 0;
+    const unsubscribeForged = await subscribeCanvasUpdates(canvas, a, replacement, async () => {
+      forgedCalls += 1;
+      throw Object.assign(new Error("agent stdin 已关闭，无法追加消息"), {
+        code: STDIN_CLOSED_BEFORE_WRITE_CODE,
+        externalEffect: false,
+      });
+    });
+    await forward(forgedNode);
+    await forward(forgedNode);
+    assert.equal(forgedCalls, 1);
+    const [forgedRow] = await sql`
+      SELECT b.delivery_status, b.delivered_at, e.status, e.settlement_json
+      FROM canvas_broadcasts b JOIN job_attempt_effects e USING (attempt_id, effect_id)
+      WHERE b.source_node_id = ${forgedNode}`;
+    assert.equal(forgedRow.delivery_status, "unknown");
+    assert.equal(forgedRow.delivered_at, null);
+    assert.equal(forgedRow.status, "unknown");
+    assert.deepEqual(forgedRow.settlement_json, { result: "unknown_effect" });
+    unsubscribeForged();
   } finally {
     await sql.end({ timeout: 2 });
     await admin.unsafe(`DROP DATABASE "${name}" WITH (FORCE)`);

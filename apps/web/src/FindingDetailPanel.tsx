@@ -23,6 +23,8 @@ import { SearchableSelect } from "./SearchableSelect";
 import { DISPOSITION_OPTIONS, SeverityBadge, StatusBadge, formatTime } from "./ui";
 import { FindingDispositionHistory } from "./FindingDispositionHistory";
 import { FindingVulnologyPanel } from "./FindingVulnologyPanel";
+import { DerivedFromFindingsSection } from "./components/DerivedFromFindingsSection";
+import { FindingControlCheckPanel } from "./ControlCheckDiagnosisPanel";
 import { FindingSharedAssets } from "./SharedAssetsPanel";
 import { useConfirmDialog } from "./components/ConfirmDialog";
 import { MotionDrawerShell } from "./components/interactions/ActionPrimitives";
@@ -484,6 +486,8 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                   )}
                 </section>
 
+                <DerivedFromFindingsSection projectId={f.project_id} items={detail.derived_from_findings} />
+
                 {(detail.cluster_members?.length || detail.last_research_run) && (
                   <section className="theme-surface mt-4 rounded-xl px-4 py-4 ring-1" aria-label="语义去重与研究优先级">
                     <h2 className="text-[14px] font-medium text-zinc-200">语义去重</h2>
@@ -569,6 +573,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                 )}
 
                 <FindingVulnologyPanel detail={detail} />
+                <FindingControlCheckPanel detail={detail} />
                 <section className="mt-6" aria-label="验证追踪">
                   <div className="mb-4 flex flex-wrap items-center gap-2">
                     <TreeStructure size={16} className="text-acc-400" />

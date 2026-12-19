@@ -23,6 +23,94 @@ export function stripMarkdownFences(markdown: string): string {
   return lines.join("\n");
 }
 
+/** 按 Markdown 行内渲染语义提取标题纯文本：保留代码片段与标识符内的下划线，只剥离链接壳与成对强调标记。 */
+function renderHeadingInlineText(heading: string): string {
+  const codeSpans: string[] = [];
+  const withPlaceholders = heading.replace(/(`+)([\s\S]*?)\1/g, (_match, _ticks: string, code: string) => {
+    const index = codeSpans.push(code) - 1;
+    return `\u0000CODE${index}\u0000`;
+  });
+
+  let text = withPlaceholders
+    .replace(/<[^>]+>/g, "")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/~~([\s\S]+?)~~/g, "$1")
+    .replace(/(\*\*|\*)([^\s*](?:[\s\S]*?[^\s*])?)\1/g, "$2");
+
+  // 仅剥离词边界处的 _em_ / __strong__，保留标识符内部下划线（如 observed_shape）。
+  const underscoreEmphasis = /(^|[^\p{L}\p{N}_])(__?)(?=\S)(.+?)(?<=\S)\2(?=[^\p{L}\p{N}_]|$)/gu;
+  for (let prev = ""; prev !== text; ) {
+    prev = text;
+    text = text.replace(underscoreEmphasis, "$1$3");
+  }
+
+  return text.replace(/\u0000CODE(\d+)\u0000/g, (_match, idx: string) => codeSpans[Number(idx)] ?? "");
+}
+
+/** 按 GitHub 标题锚点规则生成片段标识（保留中英文、标识符下划线与空格一一对应短横线）。 */
+export function githubHeadingSlug(heading: string): string {
+  return renderHeadingInlineText(heading)
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N} _-]/gu, "")
+    .replace(/ /g, "-");
+}
+
+/** 提取文档所有可跳转的标题锚点与显式 HTML id/name 锚点（排除代码块，按已占用完整锚点集合去重）。 */
+export function extractMarkdownAnchors(markdown: string): Set<string> {
+  const body = stripMarkdownFences(markdown);
+  const occurrences = new Map<string, number>();
+  const anchors = new Set<string>();
+  for (const line of body.split("\n")) {
+    const heading = /^#{1,6}\s+(.+?)\s*#*\s*$/.exec(line);
+    if (heading) {
+      const base = githubHeadingSlug(heading[1]!);
+      if (base) {
+        let suffix = occurrences.get(base) ?? 0;
+        let candidate = suffix === 0 ? base : `${base}-${suffix}`;
+        while (anchors.has(candidate)) {
+          suffix += 1;
+          candidate = `${base}-${suffix}`;
+        }
+        occurrences.set(base, suffix + 1);
+        anchors.add(candidate);
+      }
+    }
+    for (const explicit of line.matchAll(/<a\s+[^>]*(?:id|name)=["']([^"']+)["']/gi)) {
+      anchors.add(explicit[1]!);
+    }
+  }
+  return anchors;
+}
+
+const UNATTRIBUTED_DEFAULT_RE = /(?:本\s*PR\s*基线默认|当前默认)\s*\d+/g;
+const BASELINE_ATTRIBUTION_RE = /(?:\b\d{4}-\d{2}-\d{2}\b|\bmain\s+`?[0-9a-f]{7,40}`?)/i;
+const QUOTED_EXAMPLE_SPAN_RE = /(?:禁止(?:使用|写)|(?:正|反|引用)?示例|反例|引用原文)\s*[:：]?\s*(?:(?:「[^」\n]*」|“[^”\n]*”|"[^"\n]*")(?:[、,，/\s]*(?:或|与|和)?\s*)?)+/g;
+
+/**
+ * 检出缺少核对基线（日期或 main SHA）的「本 PR 基线默认 N / 当前默认 N」写法。
+ * 与 docs/architecture/11-engineering-specs.md §5 保持一致：
+ * 写出具体可变数字时同句必须注明 YYYY-MM-DD 或 main <sha>；不复制数字时才可仅链接代码或权威文档。
+ * 按标点拆分子句前，先剥离整行中显式标注的完整带引号示例/禁写片段，
+ * 既避免引号内分号/句号截断示例造成误报，也不跳过同一行或同一句中的正常正文；
+ * 匹配前剥离行内反引号与星号强调，避免 `5` 或 **5** 绕过检出。
+ */
+export function findUnattributedDefaultNumbers(markdown: string): string[] {
+  const hits: string[] = [];
+  for (const line of stripMarkdownFences(markdown).split("\n")) {
+    const withoutExamples = line.replace(QUOTED_EXAMPLE_SPAN_RE, " ");
+    for (const clause of withoutExamples.split(/[。！？；;]/)) {
+      const normalized = clause.replace(/[`*]/g, "");
+      const matches = [...normalized.matchAll(UNATTRIBUTED_DEFAULT_RE)];
+      if (!matches.length) continue;
+      if (BASELINE_ATTRIBUTION_RE.test(clause)) continue;
+      for (const match of matches) hits.push(match[0]);
+    }
+  }
+  return hits;
+}
+
 export function auditRequirements(spec: string, trace: string, references: readonly string[] = [], deprecatedIds: readonly string[] = []): string[] {
   const errors: string[] = [];
   const definitions = new Set<string>();

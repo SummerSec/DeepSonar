@@ -2,7 +2,7 @@ import { ArrowLeft, ArrowSquareOut, CaretDown, CaretRight } from "@phosphor-icon
 import { MessageAttachments } from "../components/MessageAttachments";
 import { Bot, Radio, ShieldAlert, User, UserAlert } from "kubai-icons-react";
 import { useEffect, useMemo, useState } from "react";
-import { api, type CanvasHumanMessage } from "../api";
+import { api, type CanvasHumanMessage, type CanvasNode } from "../api";
 import { broadcastStatusLabel } from "../canvas-broadcasts";
 import { InlineJobMessageComposer } from "../components/InlineJobMessageComposer";
 import { ActionButton, SemanticChip, SmoothCollapse } from "../components/interactions/ActionPrimitives";
@@ -12,10 +12,16 @@ import { describeProcessStreamPage, mergeStreamRecords, recordsToStreamBlocks } 
 import { MarkdownView } from "../MarkdownView";
 import { STATUS_COLOR } from "../semantics";
 import { SeverityBadge, STATUS_LABEL } from "../ui";
+import { useHumanMessageRequest } from "../use-human-message-request";
 import {
   describeHubResumeHint,
+  evaluateGroupDraftRequestGuard,
+  reconcileGroupDraftRequestLock,
+  waitingRequestVersionForJob,
   type GroupChatMember,
   type GroupChatTimelineEntry,
+  type GroupDraftRequestGuard,
+  type GroupDraftRequestLock,
   type HubWakeSelectionMode,
 } from "./task-group-chat-model";
 
@@ -117,7 +123,7 @@ export function ArchivedMemberChat({
               jobStatus={member.status}
               agentCli={member.cli}
               targetNodeId={member.nodeId}
-              targetLabel={member.isHub ? "Hub" : `@${member.handle}`}
+              targetLabel={member.label}
               allowWakeHub={member.isHub}
               offerParallelDispatch={member.isHub && offerParallelDispatch}
               onHandoffToHub={!member.isHub && onHandoffToHub ? () => onHandoffToHub(member) : undefined}
@@ -363,6 +369,7 @@ export function GroupTimelineCard({
 export function SelectedMemberChatPane({
   member,
   memberCount,
+  memberCountLabel,
   railCollapsed,
   toggleRailCollapsed,
   canvasId,
@@ -377,6 +384,7 @@ export function SelectedMemberChatPane({
 }: {
   member: GroupChatMember;
   memberCount: number;
+  memberCountLabel?: string;
   railCollapsed: boolean;
   toggleRailCollapsed: () => void;
   canvasId: string;
@@ -402,7 +410,7 @@ export function SelectedMemberChatPane({
             className="ds-chat-rail-toggle"
           >
             <CaretRight size={11} />
-            <span>成员 ({memberCount})</span>
+            <span>成员 ({memberCountLabel ?? memberCount})</span>
           </button>
         )}
         <button
@@ -418,8 +426,11 @@ export function SelectedMemberChatPane({
           style={{ background: STATUS_COLOR[member.status] ?? "#71717a" }}
         />
         <strong className="font-mono text-[13px] text-[var(--text)]">
-          {member.isHub ? "Hub" : `@${member.handle}`}
+          {member.label}
         </strong>
+        {member.roundNumber !== null && (
+          <span className="ds-chat-round-pill">第 {member.roundNumber} 轮</span>
+        )}
         <span className="font-mono text-[11px] text-[var(--muted)]">
           {STATUS_LABEL[member.status] ?? member.status}
           {member.cli ? ` · ${member.cli}` : ""}
@@ -452,7 +463,7 @@ export function SelectedMemberChatPane({
                 jobType={member.jobType}
                 jobStatus={member.status}
                 targetNodeId={member.nodeId}
-                targetLabel={member.isHub ? "Hub" : `@${member.handle}`}
+                targetLabel={member.label}
                 allowWakeHub={member.isHub}
                 onSent={onSent}
               />
@@ -531,7 +542,7 @@ export function GroupHubWakeModePicker({
                 : "border-[var(--line)] text-[var(--muted)] hover:text-[var(--text)]"
             }`}
           >
-            Hub {hub.jobId.slice(0, 8)}{hub.cli ? ` · ${hub.cli}` : ""}
+            {hub.label} · {hub.jobId.slice(0, 8)}{hub.cli ? ` · ${hub.cli}` : ""}
           </button>
         );
       })}
@@ -539,5 +550,143 @@ export function GroupHubWakeModePicker({
         <span className="w-full text-[var(--muted)]">{describeHubResumeHint(selectedResumeHub.cli)}</span>
       )}
     </div>
+  );
+}
+
+/** 锁定群聊草稿针对的人工请求身份与版本，避免静默改投或降级为普通消息（#1670）。 */
+export function useGroupDraftRequestGuard(input: {
+  canvasId: string;
+  nodes: readonly CanvasNode[];
+  waitingRequestJobId: string | null;
+  hasDraftContent: boolean;
+}) {
+  const { canvasId, nodes, waitingRequestJobId, hasDraftContent } = input;
+  const [lock, setLock] = useState<GroupDraftRequestLock | null>(null);
+  const version = useMemo(() => waitingRequestVersionForJob(nodes, waitingRequestJobId), [nodes, waitingRequestJobId]);
+  const bound = useHumanMessageRequest(canvasId, waitingRequestJobId, version);
+  useEffect(() => { setLock(null); }, [canvasId]);
+  useEffect(() => {
+    setLock((cur) => reconcileGroupDraftRequestLock({
+      current: cur,
+      hasDraftContent,
+      waitingRequestJobId,
+      versionHint: version,
+      boundTarget: bound.target,
+    }));
+  }, [bound.target, hasDraftContent, version, waitingRequestJobId]);
+  const guard = useMemo(
+    () => evaluateGroupDraftRequestGuard({ lock, hasDraftContent, waitingRequestJobId, versionHint: version, boundTarget: bound.target }),
+    [bound.target, hasDraftContent, lock, version, waitingRequestJobId],
+  );
+  const matchedRequestTarget = useMemo(() => {
+    if (guard.blocked || !waitingRequestJobId || !bound.target) return null;
+    if (lock && (lock.jobId !== waitingRequestJobId
+      || (!lock.request && (lock.hintChanged || lock.versionHint !== version))
+      || (lock.request && (lock.request.request_id !== bound.target.request_id
+        || lock.request.expected_revision !== bound.target.expected_revision)))) {
+      return null;
+    }
+    return bound.target;
+  }, [bound.target, guard.blocked, lock, version, waitingRequestJobId]);
+  return {
+    bound,
+    guard,
+    matchedRequestTarget,
+    confirmChanged: () => {
+      if (waitingRequestJobId && bound.target) {
+        setLock({
+          jobId: waitingRequestJobId,
+          versionHint: version,
+          hintChanged: false,
+          request: { jobId: waitingRequestJobId, ...bound.target },
+        });
+      }
+    },
+    confirmEnded: () => setLock(null),
+    reset: () => setLock(null),
+  };
+}
+
+/** 群聊人工请求绑定提示与草稿防静默改投/降级护栏（#1670）。 */
+export function GroupDraftRequestBanner({
+  waitingRequestJobId,
+  boundStatus,
+  boundError,
+  boundReason,
+  hasBoundTarget,
+  showRetry = false,
+  guard,
+  canRepurposeOrdinary,
+  busy,
+  onRetry,
+  onConfirmChanged,
+  onConfirmEnded,
+}: {
+  waitingRequestJobId: string | null;
+  boundStatus: "loading" | "loaded" | "error";
+  boundError?: string;
+  boundReason?: string;
+  hasBoundTarget: boolean;
+  showRetry?: boolean;
+  guard: GroupDraftRequestGuard;
+  canRepurposeOrdinary: boolean;
+  busy: boolean;
+  onRetry: () => void;
+  onConfirmChanged: () => void;
+  onConfirmEnded: () => void;
+}) {
+  return (
+    <>
+      {waitingRequestJobId && (
+        <div className="ds-pi-composer-request">
+          <span className="font-mono text-[10px] uppercase text-amber-400">绑定人工请求</span>
+          <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--text)]">
+            {boundStatus === "loading"
+              ? "正在核对当前请求版本…"
+              : boundError
+                ? `读取失败：${boundError}`
+                : boundReason ?? "回复后将由平台核验并恢复该运行"}
+          </span>
+          {(boundError || showRetry) && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onRetry}
+              className="rounded border border-amber-400/40 px-2 py-0.5 font-mono text-[10px] text-amber-300 hover:bg-amber-400/10"
+            >
+              重新读取当前请求
+            </button>
+          )}
+        </div>
+      )}
+      {guard.blocked && guard.kind === "changed" && (
+        <div role="alert" className="ds-pi-composer-feedback is-error flex flex-wrap items-center justify-between gap-2">
+          <span>人工请求或版本已变化，已暂停发送。草稿和附件已保留，请核对上方当前请求，确认后再手动发送。</span>
+          <button
+            type="button"
+            disabled={busy || !hasBoundTarget}
+            onClick={onConfirmChanged}
+            className="rounded border border-amber-400/50 bg-amber-500/15 px-2 py-0.5 font-mono text-[11px] text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+          >
+            确认用此草稿回复当前请求
+          </button>
+        </div>
+      )}
+      {guard.blocked && guard.kind === "ended" && (
+        <div role="alert" className="ds-pi-composer-feedback is-error flex flex-wrap items-center justify-between gap-2">
+          <span>当前运行已不再等待人工回复，已暂停发送。草稿和附件已保留，不会自动作为普通消息发送；请核对运行状态后再确认。</span>
+          {canRepurposeOrdinary && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onConfirmEnded}
+              className="rounded border border-amber-400/50 bg-amber-500/15 px-2 py-0.5 font-mono text-[11px] text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+            >
+              确认改作普通消息
+            </button>
+          )}
+        </div>
+      )}
+    </>
   );
 }

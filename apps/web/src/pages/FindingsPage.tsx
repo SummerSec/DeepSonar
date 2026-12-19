@@ -3,7 +3,9 @@ import { GitMerge, Search } from "kubai-icons-react";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, type FindingSummary, type Project, type ProjectFindingsSummary } from "../api";
+import { useOptionalAuth } from "../auth";
 import { FindingDetailPanel } from "../FindingDetailPanel";
+import { ComposeChainToolbar } from "../components/ComposeChainToolbar";
 import { FilterBar } from "../components/FilterBar";
 import { BulkSelectBar } from "../components/interactions/BulkSelectBar";
 import {
@@ -25,7 +27,14 @@ const FINDING_COLUMNS: readonly TableColumnToggleOption[] = [
 ];
 import { SearchableMultiSelect } from "../SearchableSelect";
 import { readMultiSearchParam } from "../searchable-select-model";
-import { composeSeedTaskUrl, isComposeSeedCandidate, MAX_COMPOSE_SEEDS } from "../composeTaskModel";
+import {
+  canLaunchComposeChain,
+  composeChainTaskUrl,
+  composeSeedTaskUrl,
+  isComposeChainSelectionValid,
+  isComposeSeedCandidate,
+  MAX_COMPOSE_SEEDS,
+} from "../composeTaskModel";
 import {
   dispositionBadgeTone,
   PROJECT_DELIVERY_TITLE,
@@ -93,6 +102,8 @@ function FindingStateBadges({ finding }: { finding: FindingSummary }) {
 export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global" | "project"; hidePageChrome?: boolean }) {
   const { projectId } = useParams<{ projectId: string }>();
   const navigate = useNavigate();
+  const auth = useOptionalAuth();
+  const canLaunchCompose = scope === "project" && Boolean(projectId) && (auth ? canLaunchComposeChain(auth.me, projectId) : true);
   const [searchParams, setSearchParams] = useSearchParams();
   const severities = readMultiSearchParam(searchParams, "severity");
   const profiles = readMultiSearchParam(searchParams, "profile");
@@ -210,7 +221,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
     return next;
   });
   const showCol = (key: string) => !hiddenCols.has(key);
-  const visibleColCount = (scope === "project" ? 1 : 0) + (FINDING_COLUMNS.length - hiddenCols.size);
+  const visibleColCount = (canLaunchCompose ? 1 : 0) + (FINDING_COLUMNS.length - hiddenCols.size);
 
   const commitSearch = () => {
     setParam("q", searchDraft.trim());
@@ -366,35 +377,24 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
         <button type="button" disabled={!nextCursor || Boolean(error)} onClick={() => changePage(nextCursor)} className="hover:text-zinc-200 disabled:opacity-40">下一页</button>
       </div>
 
-      {scope === "project" && (
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-2.5 border-y border-white/[.05] py-2.5">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <label className="flex items-center gap-2 text-[11px] text-zinc-500">
-              <input
-                type="checkbox"
-                checked={visibleSelectableCandidates.length > 0 && visibleSelectableCandidates.every((finding) => selectedIds.has(finding.id))}
-                onChange={() => setSelectedIds((current) => {
-                  const next = new Set(current);
-                  const allSelected = visibleSelectableCandidates.length > 0 && visibleSelectableCandidates.every((finding) => next.has(finding.id));
-                  if (allSelected) visibleSelectableCandidates.forEach((finding) => next.delete(finding.id));
-                  else for (const finding of visibleSelectableCandidates) { if (next.size < MAX_COMPOSE_SEEDS) next.add(finding.id); }
-                  return next;
-                })}
-                className="accent-emerald-400"
-              />
-              选择当前可代入结果（最多 {MAX_COMPOSE_SEEDS} 条，含未确认）
-            </label>
-            <span className="font-mono text-[10px] text-zinc-600">{selectedCandidates.length} / {MAX_COMPOSE_SEEDS}</span>
-          </div>
-          <button
-            type="button"
-            disabled={!projectId || selectedCandidates.length === 0}
-            onClick={() => projectId && navigate(composeSeedTaskUrl(projectId, selectedCandidates.map((finding) => finding.id)))}
-            className="inline-flex items-center gap-2 rounded-md bg-acc-500/[.1] px-3 py-2 text-[11px] font-medium text-acc-200 ring-1 ring-acc-400/20 hover:bg-acc-500/[.16] disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <GitMerge size={14} trigger="auto" />用这些开组合任务
-          </button>
-        </div>
+      {canLaunchCompose && (
+        <ComposeChainToolbar
+          selectedCount={selectedCandidates.length}
+          selectableCount={visibleSelectableCandidates.length}
+          allSelectableChecked={visibleSelectableCandidates.length > 0 && visibleSelectableCandidates.every((finding) => selectedIds.has(finding.id))}
+          selectAllLabel={`选择当前可代入结果（最多 ${MAX_COMPOSE_SEEDS} 条，含未确认）`}
+          onToggleAll={() => setSelectedIds((current) => {
+            const next = new Set(current);
+            const allSelected = visibleSelectableCandidates.length > 0 && visibleSelectableCandidates.every((finding) => next.has(finding.id));
+            if (allSelected) visibleSelectableCandidates.forEach((finding) => next.delete(finding.id));
+            else for (const finding of visibleSelectableCandidates) { if (next.size < MAX_COMPOSE_SEEDS) next.add(finding.id); }
+            return next;
+          })}
+          onClear={() => setSelectedIds(new Set())}
+          onLaunchCompose={() => projectId && navigate(composeSeedTaskUrl(projectId, selectedCandidates.map((finding) => finding.id)))}
+          onLaunchChain={() => projectId && navigate(composeChainTaskUrl(projectId, selectedCandidates.map((finding) => finding.id)))}
+          disabled={!projectId}
+        />
       )}
 
       {error && (
@@ -409,7 +409,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
           <table className="w-full min-w-[780px]">
             <thead>
               <tr>
-                {scope === "project" && <th className={`${thCls} w-10`}><span className="sr-only">选择</span></th>}
+                {canLaunchCompose && <th className={`${thCls} w-10`}><span className="sr-only">选择</span></th>}
                 <th className={`${thCls} whitespace-nowrap`}>风险等级</th>
                 <th className={`${thCls} min-w-[220px]`}>标题</th>
                 {showCol("source") && scope === "global" && <th className={`${thCls} whitespace-nowrap`}>项目</th>}
@@ -439,7 +439,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                     aria-selected={selectedFinding === f.id}
                     onClick={() => openFinding(f.id)}
                   >
-                    {scope === "project" && (
+                    {canLaunchCompose && (
                       <td className={`${tdCls} align-top`}>
                         <input
                           type="checkbox"
@@ -448,7 +448,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                           disabled={!isComposeSeedCandidate(f) || (!selectedIds.has(f.id) && selectedIds.size >= MAX_COMPOSE_SEEDS)}
                           onClick={(event) => event.stopPropagation()}
                           onChange={() => toggleSelected(f.id)}
-                          className="accent-emerald-400 disabled:opacity-30"
+                          className="accent-[var(--accent)] disabled:opacity-30"
                         />
                       </td>
                     )}
@@ -534,14 +534,14 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                 <div className="surface-core p-4">
                   <div className="flex items-center justify-between gap-3">
                     <div className="flex items-center gap-2">
-                      {scope === "project" && (
+                      {canLaunchCompose && (
                         <input
                           type="checkbox"
                           aria-label={`选择 ${finding.title}`}
                           checked={selectedIds.has(finding.id)}
                           disabled={!isComposeSeedCandidate(finding) || (!selectedIds.has(finding.id) && selectedIds.size >= MAX_COMPOSE_SEEDS)}
                           onChange={() => toggleSelected(finding.id)}
-                          className="accent-emerald-400 disabled:opacity-30"
+                          className="accent-[var(--accent)] disabled:opacity-30"
                         />
                       )}
                       <SeverityBadge severity={finding.severity} />
@@ -573,22 +573,33 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
       {selectedFinding && !error && (
         <FindingDetailPanel findingId={selectedFinding} onClose={() => openFinding(null)} />
       )}
-      {scope === "project" && (
+      {canLaunchCompose && (
         <BulkSelectBar
           count={selectedCandidates.length}
           max={MAX_COMPOSE_SEEDS}
           unit="条发现"
           onClear={() => setSelectedIds(new Set())}
           actions={(
-            <button
-              type="button"
-              disabled={!projectId || selectedCandidates.length === 0}
-              onClick={() => projectId && navigate(composeSeedTaskUrl(projectId, selectedCandidates.map((finding) => finding.id)))}
-              className="inline-flex items-center gap-1.5 rounded-full bg-acc-500/[.18] px-3 py-1.5 text-[11px] font-medium text-acc-200 ring-1 ring-acc-400/35 hover:bg-acc-500/[.26] disabled:opacity-40"
-            >
-              <GitMerge size={14} trigger="auto" />
-              用这些开组合任务
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={!projectId || selectedCandidates.length === 0}
+                onClick={() => projectId && navigate(composeSeedTaskUrl(projectId, selectedCandidates.map((finding) => finding.id)))}
+                className="theme-surface inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-medium text-[var(--text)] ring-1 hover:opacity-90 disabled:opacity-40"
+              >
+                <GitMerge size={14} trigger="auto" />
+                用这些开组合任务
+              </button>
+              <button
+                type="button"
+                disabled={!projectId || !isComposeChainSelectionValid(selectedCandidates.length)}
+                onClick={() => projectId && navigate(composeChainTaskUrl(projectId, selectedCandidates.map((finding) => finding.id)))}
+                className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent)] px-3 py-1.5 text-[11px] font-medium text-[var(--bg)] hover:opacity-90 disabled:opacity-40"
+              >
+                <GitMerge size={14} trigger="auto" />
+                发起串链组合任务
+              </button>
+            </div>
           )}
         />
       )}

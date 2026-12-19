@@ -87,14 +87,16 @@ async function recordOfficialCheckFailure(source: SkillSourceState, error: unkno
 }
 
 export async function syncOfficialSkillCatalog(source: SkillSourceState, actor: string, signal: AbortSignal | undefined,
-  assertLock: () => Promise<void>, db: typeof sql, get?: typeof fetch): Promise<SkillSourceSyncResult> {
+  assertLock: () => Promise<void>, db: typeof sql, get?: typeof fetch, now?: () => number): Promise<SkillSourceSyncResult> {
   if (!canPublish(source)) throw new SkillSourceCandidateError("SKILL_SOURCE_DISABLED");
   const bounded = signal ?? AbortSignal.timeout(20_000);
   try {
-    const release = await fetchOfficialCatalog(bounded, get);
+    const release = await fetchOfficialCatalog(bounded, get, now);
     return await publish({ captured: source, ...release, actor, signal: bounded, assertLock }, db);
   } catch (error) {
     if (error instanceof SkillSourceCandidateError && !bounded.aborted) throw error;
-    throw new Error(await recordOfficialCheckFailure(source, error, db, bounded));
+    const reason = await recordOfficialCheckFailure(source, error, db, bounded);
+    if (error instanceof OfficialCatalogError && !bounded.aborted) throw error;
+    throw new Error(reason);
   }
 }

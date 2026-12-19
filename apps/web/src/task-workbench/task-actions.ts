@@ -473,6 +473,7 @@ export function projectFindingActions(input: {
 export function projectJobActions(input: {
   job: ActionJob;
   effects?: readonly ActionJobEffect[];
+  gatewayDiagnostic?: import("../GatewayStreamDiagnosticView").GatewayStreamFailureDiagnostic | null;
 }): { actions: TaskAction[]; repair: RepairFeedback | null } {
   const ledger = input.effects;
   const hasLedger = Array.isArray(ledger);
@@ -493,6 +494,7 @@ export function projectJobActions(input: {
       acceptedEffects: settled,
       hasEffectLedger: hasLedger,
       currentState: job.execution_state,
+      gatewayDiagnostic: input.gatewayDiagnostic,
     })
     : null;
   return { actions: projectTaskActions({ jobs: [job] }), repair };

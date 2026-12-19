@@ -1,5 +1,7 @@
 import { TaskGoalReviewRequest, TaskGoalReviewResult } from "./task-goal-review.js";
 export * from "./finding-verification.js";
+import { DerivedFromFindingIds } from "./finding-derivation.js";
+export * from "./finding-derivation.js";
 export * from "./task-goal-review.js";
 export * from "./runtime-image-retirement.js";
 import { PublishWorkspaceSnapshotPayload } from "./workspace-snapshots.js";
@@ -15,6 +17,8 @@ import {
 } from "./coverage.js";
 export * from "./vulnology.js";
 import { VulnologyEvidenceRequest } from "./vulnology.js";
+export * from "./verification-control-check.js";
+import { VerificationControlCheck } from "./verification-control-check.js";
 import { CandidateOutcomeClaim } from "./task-outcome.js";
 export * from "./task-outcome.js";
 import { ACTIVE_KNOWLEDGE_OPERATION_IDS, KnowledgeControlPayloadSchemas, KNOWLEDGE_OPERATION_IDS, KnowledgeMutationPayload, TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "./project-knowledge.js";
@@ -392,6 +396,8 @@ export const VerificationEvidence = z
   limitations: z.array(z.string().max(1000).regex(/\S/)).max(20).optional(),
   /** 显式提交的 DeepSonar-Vulnology Lean 4 形式化验证请求块。 */
   vulnology: VulnologyEvidenceRequest.optional(),
+  /** 可选独立对照检查证据（观察模式，#1697）。 */
+  control_check: VerificationControlCheck.optional(),
   })
   .strict();
 export type VerificationEvidence = z.infer<typeof VerificationEvidence>;
@@ -523,6 +529,7 @@ export const FindingPayload = z
     impact: FindingImpact.optional(),
     outcome_claim: CandidateOutcomeClaim.optional(),
     vulnology: VulnologyEvidenceRequest.optional(),
+    derived_from_finding_ids: DerivedFromFindingIds.optional(),
     raw: z.record(z.string(), z.unknown()).optional(), // SARIF result 原文
   })
   .strict()
@@ -551,6 +558,7 @@ export const EmitFindingDirectPayload = z
     impact: FindingImpact.optional(),
     outcome_claim: CandidateOutcomeClaim.optional(),
     vulnology: VulnologyEvidenceRequest.optional(),
+    derived_from_finding_ids: DerivedFromFindingIds.optional(),
   })
   .strict();
 export type EmitFindingDirectPayload = z.infer<typeof EmitFindingDirectPayload>;
@@ -571,6 +579,7 @@ export const EmitFindingPayload = z
     impact: FindingImpact.optional(),
     outcome_claim: CandidateOutcomeClaim.optional(),
     vulnology: VulnologyEvidenceRequest.optional(),
+    derived_from_finding_ids: DerivedFromFindingIds.optional(),
     payload_file: z.string().min(1).max(200).regex(/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._/-]+$/).optional(),
   })
   .strict()

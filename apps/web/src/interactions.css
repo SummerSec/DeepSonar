@@ -904,74 +904,6 @@
   box-shadow: 0 14px 32px var(--glass-shadow);
 }
 
-/* 14. 服务可用性 24 柱状条与容器健康网格 */
-.ds-telemetry-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-  gap: 14px;
-}
-.ds-telemetry-card {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 16px 18px;
-  border-radius: 18px;
-  border: 1px solid var(--line);
-  background: var(--panel-raised);
-}
-.ds-uptime-bars {
-  display: grid;
-  grid-template-columns: repeat(24, minmax(0, 1fr));
-  gap: 4px;
-  align-items: end;
-  height: 34px;
-}
-.ds-uptime-bar {
-  height: 100%;
-  border-radius: 4px;
-  border: 0;
-  padding: 0;
-  background: var(--surface-control);
-  cursor: pointer;
-  transition: transform 130ms var(--ease-snap), filter 130ms var(--ease-decel);
-}
-.ds-uptime-bar:hover,
-.ds-uptime-bar:focus-visible,
-.ds-uptime-bar.is-active {
-  transform: scaleY(1.12);
-  filter: brightness(1.15);
-  outline: none;
-}
-.ds-uptime-bar.is-ok { background: var(--badge-success); }
-.ds-uptime-bar.is-warn { background: var(--badge-warn); }
-.ds-uptime-bar.is-failed { background: var(--badge-failed); }
-.ds-uptime-bar.is-running { background: var(--badge-running); }
-
-.ds-pod-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(22px, 1fr));
-  gap: 6px;
-}
-.ds-pod-cell {
-  aspect-ratio: 1;
-  border-radius: 6px;
-  border: 1px solid var(--line);
-  background: var(--surface-control);
-  cursor: pointer;
-  transition: transform 130ms var(--ease-snap), border-color 130ms var(--ease-decel);
-}
-.ds-pod-cell:hover,
-.ds-pod-cell:focus-visible,
-.ds-pod-cell.is-active {
-  transform: scale(1.12);
-  border-color: var(--text);
-  outline: none;
-}
-.ds-pod-cell.is-ok { background: color-mix(in srgb, var(--badge-success) 75%, transparent); }
-.ds-pod-cell.is-running { background: color-mix(in srgb, var(--badge-running) 80%, transparent); }
-.ds-pod-cell.is-warn { background: color-mix(in srgb, var(--badge-warn) 80%, transparent); }
-.ds-pod-cell.is-failed { background: color-mix(in srgb, var(--badge-failed) 82%, transparent); }
-
 /* 15. 危险操作二步确认条 */
 .ds-danger-arm {
   display: flex;
@@ -1022,9 +954,7 @@ html[data-effect="weak"] .ds-glide-tooltip {
   .ds-split-grip,
   .app-toast-stack.is-stacked .app-toast,
   .ds-glide-tooltip,
-  .ds-segbar-slice,
-  .ds-uptime-bar,
-  .ds-pod-cell {
+  .ds-segbar-slice {
     transition: none !important;
   }
 }
@@ -1337,7 +1267,7 @@ html[data-effect="weak"] .ds-glide-tooltip {
 /* 16. 任务工作台多 Agent 群聊（Orca 协调模式） */
 .ds-chat-shell {
   display: grid;
-  grid-template-columns: 240px minmax(0, 1fr);
+  grid-template-columns: 256px minmax(0, 1fr);
   width: 100%;
   min-width: 0;
   height: 100%;
@@ -1391,6 +1321,7 @@ html[data-effect="weak"] .ds-glide-tooltip {
 .ds-chat-rail-section {
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   gap: 4px;
 }
 .ds-chat-rail-title {
@@ -1403,6 +1334,128 @@ html[data-effect="weak"] .ds-glide-tooltip {
   text-transform: uppercase;
   letter-spacing: 0.08em;
   color: var(--muted);
+}
+.ds-chat-history-toggle {
+  border-radius: 8px;
+  padding: 5px 6px;
+  border: 1px solid transparent;
+  text-transform: none;
+  letter-spacing: 0.02em;
+  transition: background-color 140ms var(--ease-decel), border-color 140ms var(--ease-decel), color 140ms var(--ease-decel);
+}
+.ds-chat-history-toggle:hover {
+  background: var(--surface-hover);
+}
+.ds-chat-history-toggle.has-selected {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--accent) 8%, var(--panel));
+  color: var(--text);
+}
+.ds-chat-round {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+.ds-chat-round.is-ended {
+  background: transparent;
+  border-color: color-mix(in srgb, var(--line) 78%, transparent);
+}
+.ds-chat-round.has-selected {
+  border-color: color-mix(in srgb, var(--accent) 52%, var(--line));
+  background: color-mix(in srgb, var(--accent) 8%, var(--panel));
+}
+.ds-chat-round-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-decel);
+}
+.ds-chat-round-toggle:hover {
+  background: var(--surface-hover);
+}
+.ds-chat-round-toggle:focus-visible,
+.ds-chat-history-toggle:focus-visible,
+.ds-chat-rail-more-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.ds-chat-round-caret {
+  color: var(--muted);
+  transition: transform 160ms var(--ease-decel);
+}
+.ds-chat-round-caret.is-collapsed {
+  transform: rotate(-90deg);
+}
+.ds-chat-round-label {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.ds-chat-round.is-ended .ds-chat-round-label {
+  font-weight: 500;
+}
+.ds-chat-round-count {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.ds-chat-round-members {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 3px 4px 5px 6px;
+  border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+}
+.ds-chat-round-pill {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-control);
+  padding: 1px 7px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.ds-chat-rail-more {
+  padding-top: 2px;
+}
+.ds-chat-rail-more-btn {
+  width: 100%;
+  border-radius: 8px;
+  border: 1px dashed var(--line-strong);
+  background: var(--surface-control);
+  padding: 6px 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--muted);
+  cursor: pointer;
+  text-align: center;
+  transition: background-color 140ms var(--ease-decel), border-color 140ms var(--ease-decel), color 140ms var(--ease-decel);
+}
+.ds-chat-rail-more-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  color: var(--text);
+}
+.ds-chat-rail-more-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 .ds-chat-member {
   display: flex;

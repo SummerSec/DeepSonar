@@ -5,6 +5,9 @@ import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { RuntimeProcessEvidenceView } from "./RuntimeProcessEvidence";
+import { GatewayStreamDiagnosticView, type GatewayStreamFailureDiagnostic } from "./GatewayStreamDiagnosticView";
+import { projectJobActions } from "./task-workbench/task-actions";
+import { RepairFeedbackPanel } from "./task-workbench/RepairFeedbackPanel";
 import { DeviceBindingView, type DeviceBinding } from "./DeviceBindingView";
 
 const sourceRoot = path.resolve(import.meta.dirname);
@@ -68,6 +71,115 @@ test("process cleanup evidence renders distinct results and the recovery boundar
   assert.match(html, /正常结果收尾/); assert.match(html, /HTTP 拒绝/); assert.match(html, /503/);
   assert.match(html, /超时，结果未知/); assert.match(html, /自动恢复整个任务尚未交付/);
   assert.match(panel, /RuntimeProcessEvidenceView rows=\{detail.process_diagnostics\}/);
+});
+
+test("网关流失败诊断在详情页区分上游报错、流截断、非法 JSON 与未知，并保留脱敏边界", () => {
+  const render = (diagnostic?: GatewayStreamFailureDiagnostic | null) =>
+    renderToStaticMarkup(createElement(GatewayStreamDiagnosticView, { diagnostic }));
+  assert.match(panel, /<GatewayStreamDiagnosticView diagnostic=\{detail\.gateway_stream_diagnostic\} \/>/);
+  assert.equal(render(null), "");
+  assert.equal(render(undefined), "");
+
+  const base: GatewayStreamFailureDiagnostic = {
+    match_status: "matched",
+    attempt_id: "00000000-0000-4000-8000-000000000001",
+    effect_id: "gateway_model_request:tok:1",
+    request_no: 7,
+    workload: "main",
+    http_status: 200,
+    gateway_reason: "upstream_error",
+    category: "upstream_error",
+    protocol: "responses",
+    sse: true,
+    observed_bytes: 256,
+    scanned_frames: 3,
+    final_usage_seen: false,
+    stopped_early: true,
+    effect_status: "settled",
+    ledger_settlement_status: "not_reported",
+    client_error_category: "malformed_sse_json",
+    observed_at: "2026-12-17T08:00:00.000Z",
+  };
+
+  const repair = (gatewayDiagnostic: GatewayStreamFailureDiagnostic | null, error = "malformed server-sent event JSON") => {
+    const result = projectJobActions({ job: { id: "failed", status: "failed", error, execution_state: {
+      authority: "scheduler", status: "failed", allowed_actions: ["request_recovery"], blocker: null,
+    } }, effects: [], gatewayDiagnostic });
+    assert.equal(result.repair?.category, "transient_retryable", "diagnostics never grant or revoke recovery");
+    return renderToStaticMarkup(createElement(RepairFeedbackPanel, { feedback: result.repair! }));
+  };
+  const queue = { ...base, category: "upstream_queue_reported" as const, http_status: 406, client_error_category: "runner_error" as const };
+  const privateText = "DevEco Code: synthetic-private in position 4 of the queue. (HTTP 406)";
+  assert.match(render(queue), /上游提示排队，执行情况未知/);
+  assert.match(repair(queue, privateText), /是否已执行或计费仍未知/);
+  assert.match(repair({ ...queue, category: "upstream_error" }, privateText), /收到 HTTP 406 拒绝，未确认排队/);
+  assert.match(repair(null, privateText), /客户端提示模型排队/);
+  assert.doesNotMatch(repair(queue, privateText) + repair(null, privateText), /synthetic-private/);
+  const dshError = "DSH: Error reading response: malformed server-sent event JSON.";
+  for (const message of [repair(base), repair(base, dshError), repair(null, dshError)]) {
+    assert.match(message, /客户端无法解析模型返回的数据流/);
+    assert.doesNotMatch(message, /Pi 无法解析/);
+  }
+  assert.match(repair(base), /末次主请求中记录到上游报错/);
+  assert.match(repair({ ...base, category: "stream_truncated" }), /响应提前结束/);
+  assert.match(repair({ ...base, category: "malformed_json" }), /无效 JSON/);
+  assert.match(repair({ ...base, match_status: "unknown" }), /没有可确认的对应原因/);
+  assert.match(repair({ ...base, workload: "observational_memory" }), /没有可确认的对应原因/);
+  const upstreamHtml = render(base);
+  assert.match(upstreamHtml, /末次主请求/);
+  assert.match(upstreamHtml, /网关流诊断 · 上游报错（upstream_error）/);
+  assert.match(upstreamHtml, /客户端 SSE JSON 解析失败/);
+  assert.match(upstreamHtml, /观测 256 字节 · 扫描 3 帧/);
+  assert.match(upstreamHtml, /不推断任务失败根因，也不触发自动重放/);
+
+  const truncatedHtml = render({ ...base, gateway_reason: "truncated", category: "stream_truncated", workload: "observational_memory", client_error_category: "compaction_failed" });
+  assert.match(truncatedHtml, /网关流诊断 · 流截断（truncated）/);
+  assert.match(truncatedHtml, /观察记忆/);
+  assert.doesNotMatch(truncatedHtml, /末次主请求/);
+  assert.match(truncatedHtml, /客户端上下文压缩失败/);
+
+  const malformedHtml = render({ ...base, gateway_reason: "invalid_json", category: "malformed_json" });
+  assert.match(malformedHtml, /网关流诊断 · 非法 JSON（invalid_json）/);
+
+  const ambiguousHtml = render({
+    ...base,
+    match_status: "unknown",
+    gateway_reason: "unknown",
+    category: "unknown",
+    request_no: null,
+    workload: "unknown",
+    http_status: null,
+    protocol: null,
+    sse: null,
+    observed_bytes: null,
+    scanned_frames: null,
+    final_usage_seen: null,
+    stopped_early: null,
+    observed_at: null,
+    unmatched_reason: "ambiguous_gateway_diagnostic",
+  });
+  assert.match(ambiguousHtml, /网关流诊断 · 未知（unknown）/);
+  assert.match(ambiguousHtml, /末次主请求的身份或网关诊断记录存在冲突/);
+  assert.match(ambiguousHtml, /不挪用其他请求的诊断原因/);
+
+  // 唯一同身份匹配但缺计数与布尔标记时，必须显示「未记录」，不得误显示为 0 或「扫描至流结束」
+  const missingFlagsHtml = render({
+    ...base,
+    gateway_reason: "truncated",
+    category: "stream_truncated",
+    protocol: null,
+    sse: null,
+    observed_bytes: null,
+    scanned_frames: null,
+    final_usage_seen: null,
+    stopped_early: null,
+  });
+  assert.match(missingFlagsHtml, /协议：未记录/);
+  assert.match(missingFlagsHtml, /观测字节未记录/);
+  assert.match(missingFlagsHtml, /扫描帧数未记录/);
+  assert.match(missingFlagsHtml, /终态用量未记录/);
+  assert.match(missingFlagsHtml, /扫描停止状态未记录/);
+  assert.doesNotMatch(missingFlagsHtml, /扫描至流结束|终态用量未观测|观测 0 字节|扫描 0 帧/);
 });
 
 test("job detail Escape closes the drawer but defers to a nested confirmation", () => {

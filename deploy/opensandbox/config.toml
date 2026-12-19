@@ -37,7 +37,7 @@ pids_limit = 4096
 mode = "direct"
 
 [egress]
-image = "ghcr.io/summersec/deepsonar-egress@sha256:74668494e254f9e64dc84c86e18613a0adc02e7194156e7f9ab17232a4fbbbbf"
+image = "ghcr.io/summersec/deepsonar-egress@sha256:851d7d6fe12ec41d356968b4cff3ee3c78cd0addc19a9572befeb1dba02f4b09"
 mode = "dns"
 disable_ipv6 = true
 readiness_timeout_seconds = 60.0

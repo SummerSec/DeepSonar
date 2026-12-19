@@ -1891,13 +1891,14 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
         const disposeCanvas = canvasId && snapshot.agent_runtime?.capabilities.incrementalMessages === true
           ? await subscribeCanvasUpdates(canvasId, jobId, attemptId, sendRecorded("broadcast"))
           : undefined;
-        return async () => {
-          await disposeHumanMessages();
-          if (typeof disposeCanvas === "function") await disposeCanvas();
-          if (platformRuntimeRegistered) {
-            unregisterRuntimeHandler(jobId);
-            platformRuntimeRegistered = false;
-          }
+        let intakeClosed = false;
+        const closeMessageIntake = () => { if (intakeClosed) return; intakeClosed = true; disposeHumanMessages(); disposeCanvas?.(); };
+        return {
+          closeMessageIntake,
+          dispose: () => {
+            closeMessageIntake();
+            if (platformRuntimeRegistered) { unregisterRuntimeHandler(jobId); platformRuntimeRegistered = false; }
+          },
         };
       },
       // 协议完成门禁：mark_job_done 未到时由驱动层催促同一会话补齐（最多 3 次）

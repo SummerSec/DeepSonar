@@ -12,7 +12,32 @@ export function maintenanceNodes({inventory, registeredWorkerIds, transport, run
   return {
     bindingHash: runner.bindingHash,
     async fence(generation) {for (const node of runner.nodes) await runner.fence({id: node.id, generation});},
-    async prepare({generation, target, values, saved, opensandboxImage, restoreOpensandboxBackupFromGeneration}) {
+    async inspectSources({generation, opensandboxImage}) {
+      const results = {};
+      for (const node of runner.nodes) {
+        if (node.kind === 'worker') {
+          try {
+            results[node.id] = await runner.inspectSource({id: node.id, generation, opensandboxImage});
+          } catch (error) {
+            if (!opensandboxImage) throw error;
+            throw new Error(`Worker ${node.id} preflight failed before drain. Check SSH, source configuration, cached helper and the 64 MiB compressed backup limit.`);
+          }
+        }
+      }
+      return results;
+    },
+    async prepare({
+      generation, target, values, saved,
+      opensandboxImage, opensandboxImagesByNode,
+      opensandboxExecdImage, opensandboxExecdImagesByNode,
+      opensandboxEgressImage, opensandboxEgressImagesByNode,
+      expectedSourceOpensandboxExecdImagesByNode,
+      expectedSourceOpensandboxEgressImagesByNode,
+      expectedSourceOpensandboxConfigSha256sByNode,
+      restoreOpensandboxBackupFromGeneration,
+      restoreOpensandboxBackupByNode,
+      restoreOpensandboxConfigFromGeneration,
+    }) {
       let workerScript, workerContract;
       if (runner.nodes.some(node => node.kind === 'worker')) {
         const output = run(['run', '--rm', '--network=none', '--read-only', '--entrypoint=node', values.DEEPSONAR_SCHEDULER_IMAGE, '-e', "const fs=require('fs');console.log(JSON.stringify({script:fs.readFileSync('/app/deploy/worker-register.mjs','utf8'),contract:fs.readFileSync('/app/deploy/worker-register-contract.mjs','utf8')}))"], undefined, commandEnv);
@@ -21,12 +46,30 @@ export function maintenanceNodes({inventory, registeredWorkerIds, transport, run
       }
       for (const node of runner.nodes) {
         const common = {id: node.id, generation, version: target.version};
-        if (node.kind === 'worker') await runner.prepareWorker({...common, generationToken: saved.workerToken,
-          workerScript, workerContract, workerScriptSha256: hash(workerScript), workerContractSha256: hash(workerContract),
-          ...(opensandboxImage ? {opensandboxImage} : {}),
-          ...(restoreOpensandboxBackupFromGeneration ? {restoreOpensandboxBackupFromGeneration} : {})});
-        else await runner.prepareControl({...common, images: {scheduler: values.DEEPSONAR_SCHEDULER_IMAGE, web: values.DEEPSONAR_WEB_IMAGE, 'image-admission': values.DEEPSONAR_IMAGE_ADMISSION_IMAGE},
-          runtimeRole: saved.runtime.role, databaseIdentity: {...saved.runtime, database: saved.candidateDatabase}});
+        if (node.kind === 'worker') {
+          const nodeOsImage = opensandboxImagesByNode?.[node.id] ?? opensandboxImage;
+          const nodeExecdImage = opensandboxExecdImagesByNode?.[node.id] ?? opensandboxExecdImage;
+          const nodeEgressImage = opensandboxEgressImagesByNode?.[node.id] ?? opensandboxEgressImage;
+          const expectedSrcExecd = expectedSourceOpensandboxExecdImagesByNode?.[node.id];
+          const expectedSrcEgress = expectedSourceOpensandboxEgressImagesByNode?.[node.id];
+          const expectedSrcCfgSha = expectedSourceOpensandboxConfigSha256sByNode?.[node.id];
+          const restoreBackupGen = restoreOpensandboxBackupByNode ? restoreOpensandboxBackupByNode[node.id] : restoreOpensandboxBackupFromGeneration;
+          const identity = saved.opensandbox?.workerSourceVolumes?.[node.id];
+          await runner.prepareWorker({...common, generationToken: saved.workerToken,
+            ...(identity ? {sourceVolume: { identity, configSha256: saved.opensandbox.workerSourceConfigSha256s[node.id] }} : {}),
+            workerScript, workerContract, workerScriptSha256: hash(workerScript), workerContractSha256: hash(workerContract),
+            ...(nodeOsImage ? {opensandboxImage: nodeOsImage} : {}),
+            ...(nodeExecdImage ? {opensandboxExecdImage: nodeExecdImage} : {}),
+            ...(nodeEgressImage ? {opensandboxEgressImage: nodeEgressImage} : {}),
+            ...(expectedSrcExecd ? {expectedSourceOpensandboxExecdImage: expectedSrcExecd} : {}),
+            ...(expectedSrcEgress ? {expectedSourceOpensandboxEgressImage: expectedSrcEgress} : {}),
+            ...(expectedSrcCfgSha ? {expectedSourceOpensandboxConfigSha256: expectedSrcCfgSha} : {}),
+            ...(restoreBackupGen ? {restoreOpensandboxBackupFromGeneration: restoreBackupGen} : {}),
+            ...(restoreOpensandboxConfigFromGeneration ? {restoreOpensandboxConfigFromGeneration} : {})});
+        } else {
+          await runner.prepareControl({...common, images: {scheduler: values.DEEPSONAR_SCHEDULER_IMAGE, web: values.DEEPSONAR_WEB_IMAGE, 'image-admission': values.DEEPSONAR_IMAGE_ADMISSION_IMAGE},
+            runtimeRole: saved.runtime.role, databaseIdentity: {...saved.runtime, database: saved.candidateDatabase}});
+        }
       }
     },
     async verify({generation, target, active}) {

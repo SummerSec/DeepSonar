@@ -26,3 +26,9 @@ export function planSettlementDigest(operation:string, input:unknown) {
   }))});
   return controlInputDigest(payload);
 }
+
+/** Deterministic Job-scoped completion receipt event_id (shared across receipt writer and Gateway admission). */
+export function completionReceiptId(jobId: string, key: string): string {
+  const hex = createHash("sha256").update(`deepsonar:completion-receipt:v1:${jobId}:${key}`).digest("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}

@@ -2,7 +2,7 @@
 
 > **实现状态：已落地（Issue #100、Pi #140、DSH 0.2.1-rc.2 迁移）。**
 > CLI 版本固定在 `agent-harness/runtime-images.json` 和 `packages/runtime-sandbox/src/runtime-adapters.ts`。接入新 CLI 时，还必须实现 Session 归档和 Web 会话查看器（见下文）。索引：[`README.md`](README.md)。
-> 同步日期：2026-12-14；停用 `claude-code` 运行时，默认 CLI 收敛为 `pi`（仅保留 `pi` / `dsh`），新增跨 CLI 平台统一单条 Shell 命令超时契约（`shellCommandTimeoutSec`）。
+> 同步日期：2026-12-19；#1695 收紧 Pi 主回复和自动压缩断流处理。2026-12-14 停用 `claude-code` 运行时，默认 CLI 收敛为 `pi`（仅保留 `pi` / `dsh`），新增跨 CLI 平台统一单条 Shell 命令超时契约（`shellCommandTimeoutSec`）。
 
 Issue #100 划分了 Scheduler 执行策略与各 Provider 的 CLI 协议之间的职责。
 
@@ -382,6 +382,8 @@ Executor 把平台生成的 stub 写到
 
 Pi 的模型消息失败与整个 RPC 执行结束是两个边界。`message_update` 中结构化 assistant 错误和 `message_end(stopReason=error)` 只保留当前模型消息失败，等待同一进程的重试结果和 `agent_settled`，不能据此关闭 stdin 或提前返回执行失败。原生重试只回滚失败消息贡献的文本，保留此前已完成消息的合法输出；文本与思考去重按消息隔离，空响应判定只使用当前消息，不能因历史成功文本非空而放行。
 
+**Pi 回复流中断（#1684、#1695）**。Pi 原生重试生命周期结束后，若仍以 SSE JSON 解析失败结算，宿主记录 `PI_RESPONSE_STREAM_INTERRUPTED` 并按失败收口。既有工具结果、网关效果与用量记录各自保留，诊断本身不能证明上游请求完成、未执行或未计费。即使原会话仍存在、预算充足，也不追加模型轮次、不提示重发、不重放工具。正常的长度截断和只输出思考内容的处理规则独立。
+
 当正常 `stop` 且未接纳完成时，若本轮响应形状为 `thinking_only`（例如模型把原始工具调用标签写进 `thinking` 块而未产生结构化工具调用或正文，#1545），非只读运行在复用 `completionGate` 与 `recoveryGuard`（校验 `waiting_human` / `completion_accepted` / `cancelled` / `timeout` / `budget_exhausted` / `unknown_external_effect` / 身份与租约，缺省守卫 fail-closed）通过后，允许在同一 Session 内发送短纠偏提示（连续上限 2 次、单次运行总上限 6 次，记录 `PI_THINKING_ONLY_RECOVERY_SENT` 诊断）。正常输出回合重置连续计数；平台不解析或代执行 `thinking` 块中的私有 XML 标签，不扩容预算，不改写原始 Session/Evidence，也不重放未知外部效果，且不覆盖未解决的 `piPendingMessageError`。当纠偏次数耗尽、守卫拒绝、只读会话、或响应形状为 `empty`（保持零重试）时，以 `PI_MODEL_RESPONSE_WITHOUT_OUTPUT` 结束，记录响应形状与纠偏次数并停止催交；DSH 的 `DSH_MODEL_RESPONSE_WITHOUT_OUTPUT` 保持零重试（另行评估）。新 RPC turn 清除消息基线；原始 Session/Evidence 不改写。后续成功 assistant 消息才能清除待判定错误；仅 `auto_retry_end(success=true)`、`context_edit` 删除失败消息或新请求已发出都不能证明恢复成功。
 
 `agent_settled` 时仍有待判定错误则失败；重试耗尽、aborted、RPC/扩展错误以及进程非零退出或传输中断继续失败，后续模型成功不能清除独立进程/协议错误。恢复后的运行仍经过原完成门，只有 Scheduler 接受的 durable receipt 决定业务完成；原 Session/Attempt、累计预算、lease/deadline 与未知效果边界不变。本修复不新增模型请求、持久会话重启或 Job 自动重跑，也不将裸 `terminated` 认定为无条件可重试错误。
@@ -448,6 +450,12 @@ workspace 文件可用现有 shell/read 工具按字节/行读取；evidence 文
 与项目 `.pi` 扩展禁止自动加载。可用 `DEEPSONAR_PI_BINARY` 指定本地 Pi 1.4.0 二进制运行，
 未指定时使用官方镜像。2026-10-10 已通过本地真实 CLI 路径；这不代替容器构建、镜像体积、
 沙箱网络隔离或真实厂商模型 E2E。
+
+### 工具轮次间的自动压缩中断（#1686、#1695）
+
+Pi 的普通摘要或回合前缀摘要流损坏时，宿主记录 `PI_AUTO_COMPACTION_STREAM_INTERRUPTED`，关闭消息接收并请求停止进程，不等待下一轮或再发指令。迟到的回复和工具帧不能将中断改判为成功。停止请求仅表示宿主采取的动作，进程是否退出和沙箱是否清理由独立回执判定。
+
+任务详情使用已有压缩失败分类。网关的末次请求观测与客户端压缩错误分开记录，即使看到后续请求也不能据此推断原请求已结算。运行时诊断中执行与用量均标为未知，不代替网关账本。
 
 ## New adapter onboarding checklist
 

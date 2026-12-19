@@ -1446,6 +1446,7 @@ const OPS: Op[] = [
           plan_criterion_source: { type: "object", nullable: true, additionalProperties: true, description: "当前 Artifact/Job/Attempt 与留存文件内容版本、eligible 和不可用原因；不包含文件原文。" },
           plan_bindings: { type: "object", additionalProperties: true, description: "最近 32 条操作员判据绑定审计及 truncated；完整决策留在 append-only audit_logs。" },
           goal_review_options: { type: "object", additionalProperties: true, description: "最多20条可显式关联的目标评审身份、判据、expected_review_sha256及阻塞原因；与证据来源共享8MiB预算。可选项不是操作员授权。" },
+          control_check_diagnosis: { type: "object", nullable: true, additionalProperties: true, description: "观察模式只读对照检查三维诊断（material_claim / retained_integrity / execution_assurance=not_attested）；普通观察 Fact 为 null，不阻断既有确认硬门。" },
           trace: {
             type: "object",
             additionalProperties: false,
@@ -1692,7 +1693,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/jobs",
     summary: "Job 列表",
-    description: "按冻结快照投影 agent_cli、model、upstream_model、role_name、credential_provider、role_config_version 与 runtime_image_key。waiting_human 项包含与详情同源的 Scheduler execution_state，区分人工决定、配置/授权等待和未知效果对账；该建议不是恢复授权。分页不变，其他状态不额外读取恢复投影。",
+    description: "返回 Job 基础列（含 parent_job_id 用于关联 Hub 轮次与派生子运行），并按冻结快照投影 agent_cli、model、upstream_model、role_name、credential_provider、role_config_version 与 runtime_image_key。waiting_human 项包含与详情同源的 Scheduler execution_state，区分人工决定、配置/授权等待和未知效果对账；该建议不是恢复授权。分页不变，其他状态不额外读取恢复投影。",
     scope: "tasks:read",
     tags: ["Jobs"],
     query: { project_id: { type: "string", format: "uuid" }, status: { type: "string" } },
@@ -1710,6 +1711,16 @@ const OPS: Op[] = [
         type: "object",
         required: ["human_request", "human_continuation"],
         properties: {
+          gateway_stream_diagnostic: {
+            type: "object", nullable: true,
+            description: "同一次执行末次主请求的只读观测。仅跳过已确认的观察记忆请求，身份不明或审计无法唯一匹配时返回未知。HTTP 为网关所见，可能已由适配器转换。排队信号不能证明请求受理、执行、计费或允许重试。",
+            properties: {
+              match_status: { type: "string", enum: ["matched", "unknown"] },
+              category: { type: "string", enum: ["upstream_queue_reported", "upstream_error", "stream_truncated", "malformed_json", "other_stream_diagnostic", "unknown"] },
+              http_status: { type: "integer", nullable: true },
+              client_error_category: { type: "string", enum: ["malformed_sse_json", "compaction_failed", "runner_error", "none"] },
+            },
+          },
           device_binding: {
             type: "object",
             description: "#1211 设备绑定诊断：区分未声明需求、申请未发生、角色无需设备、已申请但未记录租约、设备失败码导致的申请失败、非设备 provision 失败的可疑未记录、有租约但无连接结果，并按 Attempt 分档（最多 20 个 Attempt、32 条租约，超出显式截断）。acquire_failed 只认 job_attempts.outcome_json.reason 里的设备失败码，不从「Attempt 失败」反推调用过 broker；lease_unrecorded 覆盖 job_attempts.status 中除 active 外的全部终态（succeeded/failed/timeout/orphan/cancelled/interrupted/unknown）与带错误记录的无租约情形，终态原因不复读原文。只读投影，不申请租约、不改调度判断；connection_result_recorded 为 false 时不得解释为连接失败。",
@@ -1873,7 +1884,7 @@ const OPS: Op[] = [
                     required: ["status", "code", "body_state", "at"],
                     properties: {
                       status: { type: "integer", minimum: 100, maximum: 599 },
-                      code: { type: "string", enum: ["gateway_upstream_rejected", "gateway_upstream_unavailable"] },
+                      code: { type: "string", enum: ["gateway_upstream_rejected", "gateway_upstream_unavailable", "gateway_upstream_queue_reported"] },
                       body_state: { type: "string", enum: ["observed", "not_counted", "incomplete"] },
                       caller_request_id: { type: "string", format: "uuid", nullable: true },
                       attempt_id: { type: "string", format: "uuid", nullable: true },
@@ -2057,7 +2068,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/findings/{id}",
     summary: "Finding 完整详情与结构化验证追踪",
-    description: "project_research_features 仅显示当前来源匹配的特征计算状态/字段覆盖；权威身份不足且关系质量门未验收，不返回跨任务同问题建议。trace 仅投影同画布的结构化来源、review/test 证据、Fact/Intent 有向流、Verify 轮次与 exact Hub 关联；不从 prompt 推断关系。research / cluster_members / last_research_run 是语义去重与相对优先级，不改写 verify_status、severity 或报告门禁。disposition_history 给出逐次人工处置（取自 finding.disposition 审计记录）与该次追加的证据目标（evidence_id/artifact_id/job_id/canvas_id/statement/kind，不含原始 uri），仅在调用方具备 tasks:read 时返回；缺该权限时整段省略，且人工追加过的引用会从 evidence_refs_json 里摘除，避免受限证据顺着旧字段漏出。",
+    description: "project_research_features 仅显示当前来源匹配的特征计算状态/字段覆盖；权威身份不足且关系质量门未验收，不返回跨任务同问题建议。trace 仅投影同画布的结构化来源、review/test 证据、Fact/Intent 有向流、Verify 轮次与 exact Hub 关联；不从 prompt 推断关系。research / cluster_members / last_research_run 是语义去重与相对优先级，不改写 verify_status、severity 或报告门禁。derived_from_findings 为只读同项目来源发现摘要（id/title/severity/verify_status/disposition/canvas_id），严格受 findings:read 与同项目作用域约束，绝不泄露跨项目记录且不改写来源发现状态。disposition_history 给出逐次人工处置（取自 finding.disposition 审计记录）与该次追加的证据目标（evidence_id/artifact_id/job_id/canvas_id/statement/kind，不含原始 uri），仅在调用方具备 tasks:read 时返回；缺该权限时整段省略，且人工追加过的引用会从 evidence_refs_json 里摘除，避免受限证据顺着旧字段漏出。",
     scope: "findings:read",
     tags: ["Findings"],
   },
@@ -2095,7 +2106,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/findings/{id}/evidence-trace",
     summary: "Finding Fact↔Evidence 只读溯源（确认依据可复查）",
-    description: "按 used_fact_ids 解析 canvas Fact 节点（非 artifact_evidence FK）；诊断缺失引用、错误类型、跨项目/画布、来源失败、修订不符；source_event 绑定真实当前成功 Attempt，精确 URI 以共享 8 MiB 预算重读保留字节，不以 manifest 摘要或后缀匹配冒充观测。facts.retained_bytes_verified 仅表示字节核验；runtime_claim_structured 表示 Agent 声明形状，execution_assurance 固定 not_attested，runtime_proof=false。replay.kind=evidence_integrity_check，不运行命令，也不改写 Verify、Plan 或提交资格。content_integrity_digest 为历史冻结摘要，与 Hub gate_fingerprint / evidence_signature 分离。不扩大 findings:read 权限。",
+    description: "按 used_fact_ids 解析 canvas Fact 节点（非 artifact_evidence FK）；诊断缺失引用、错误类型、跨项目/画布、来源失败、修订不符；source_event 绑定真实当前成功 Attempt，精确 URI 以共享 8 MiB 预算重读保留字节，不以 manifest 摘要或后缀匹配冒充观测。facts.retained_bytes_verified 仅表示字节核验；runtime_claim_structured 表示 Agent 声明形状，execution_assurance 固定 not_attested，runtime_proof=false；每条 Fact 附带观察模式只读 control_check_diagnosis（material_claim / retained_integrity / execution_assurance=not_attested，分离引用记录是否同一记录、双方宿主实测字节是否相同与未实测未知态，不阻断既有确认硬门）。replay.kind=evidence_integrity_check，不运行命令，也不改写 Verify、Plan 或提交资格。content_integrity_digest 为历史冻结摘要，与 Hub gate_fingerprint / evidence_signature 分离。不扩大 findings:read 权限。",
     scope: "findings:read",
     tags: ["Findings"],
   },
@@ -3487,6 +3498,24 @@ const OPS: Op[] = [
     description: "更新项目级流量审计策略；无策略行默认关闭，仅在显式授权后开启采集与 TLS 解密（仍受 allow_egress=true 约束）；关闭审计时同步关闭解密。变更与 audit_logs 同事务落库。",
     scope: "projects:write",
     tags: ["TrafficAudit"],
+  },
+  {
+    method: "get",
+    path: "/canvases/{id}/surface-traffic",
+    summary: "暴露面树只读脱敏流量路径聚合（#1698）",
+    description:
+      "仅查询当前画布同项目下未软删除的 traffic_class=target 记录，只消费带显式公开依据的可信路由模板（普通 canvas_coverage_items 不充当公开模板来源；尚无此类来源时仅返回粗粒度合计 unmatched_observations / unmatched_summary 与空 items）；HTTP 方法仅返回固定标准枚举，其余一律合并为 OTHER；绝不回显原始请求段、未知方法、query、Header、Cookie、Token 或正文，绝不回写 canvas_coverage_items。",
+    scope: "tasks:read",
+    tags: ["TrafficAudit"],
+    query: {
+      limit: { type: "integer", minimum: 1, maximum: 1000, default: 500 },
+    },
+    responses: {
+      "200": { description: "脱敏归一化后的目标流量路径聚合列表（只读）" },
+      "400": { description: "画布 ID 或查询参数非法" },
+      "403": { description: "权限不足或跨项目访问被拒绝" },
+      "404": { description: "画布不存在" },
+    },
   },
   {
     method: "get",
