@@ -956,6 +956,7 @@ export function TaskCanvasPage() {
       view={tab}
       tabs={tabs}
       onViewChange={setTab}
+      tabBarExtra={tab === "canvas" ? <ResearchMapModeBar mode={mapMode} onChange={setMapMode} /> : null}
       header={(
         <TaskWorkbenchHeader
           projectId={projectId}
@@ -1212,8 +1213,7 @@ export function TaskCanvasPage() {
         </>
       )}
     >
-        <div className={`${taskWorkbenchCanvasLayerClass(tab === "canvas")} flex flex-col`} aria-hidden={tab !== "canvas"}>
-          <ResearchMapModeBar mode={mapMode} onChange={setMapMode} />
+        <div className={taskWorkbenchCanvasLayerClass(tab === "canvas")} aria-hidden={tab !== "canvas"}>
           <div className="relative h-full min-h-0 flex-1">
             <CanvasView
               canvasId={canvasId}

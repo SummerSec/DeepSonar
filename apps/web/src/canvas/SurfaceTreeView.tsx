@@ -415,6 +415,7 @@ export function SurfaceTreeView({
         coverageItems: coverageData?.items ?? [],
         coverageSummary: effectiveSummary,
         trafficItems: trafficData?.items ?? [],
+        trafficTotalObservations: trafficData?.total_observations,
         captureState: trafficData?.capture_state ?? null,
         findings,
         findingsAccess,
@@ -435,6 +436,7 @@ export function SurfaceTreeView({
       toggledKeys,
       trafficData?.capture_state,
       trafficData?.items,
+      trafficData?.total_observations,
     ],
   );
 

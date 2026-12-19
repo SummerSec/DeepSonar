@@ -55,11 +55,23 @@ export interface CanvasCoverageResponse {
 
 export type SurfaceTrafficStatusClass = "1xx" | "2xx" | "3xx" | "4xx" | "5xx" | "other";
 
+export type SurfaceTrafficMethod =
+  | "GET"
+  | "POST"
+  | "PUT"
+  | "PATCH"
+  | "DELETE"
+  | "HEAD"
+  | "OPTIONS"
+  | "TRACE"
+  | "CONNECT"
+  | "OTHER";
+
 export interface SurfaceTrafficObservation {
   host: string;
   normalized_path: string;
   observation_count: number;
-  methods: string[];
+  methods: SurfaceTrafficMethod[];
   status_classes: SurfaceTrafficStatusClass[];
   status_counts: Partial<Record<SurfaceTrafficStatusClass, number>>;
   last_observed_at: string;
@@ -67,7 +79,7 @@ export interface SurfaceTrafficObservation {
 
 export interface SurfaceTrafficUnmatchedSummary {
   observation_count: number;
-  methods: string[];
+  methods: SurfaceTrafficMethod[];
   status_classes: SurfaceTrafficStatusClass[];
   status_counts: Partial<Record<SurfaceTrafficStatusClass, number>>;
   last_observed_at: string;

@@ -22,6 +22,7 @@ import {
   COVERAGE_SURFACE_KIND_LABELS,
   TRAFFIC_CAPTURE_STATE_LABELS,
   formatFiveStateBreakdown,
+  formatSurfaceTrafficMethods,
   sanitizeSurfaceDisplayPath,
   type ResearchMapMode,
   type SurfaceFindingFlowData,
@@ -31,7 +32,7 @@ import {
 } from "./surface-tree-model";
 
 /**
- * 研究地图顶部分段切换栏：保持既有任务一级导航不变，在「研究地图」页签内切换「执行图 / 暴露面树」。
+ * 研究地图顶部分段切换栏：嵌入任务视图栏右侧，不挤占画布垂直高度。
  */
 export function ResearchMapModeBar({
   mode,
@@ -50,7 +51,7 @@ export function ResearchMapModeBar({
           onClick={() => onChange("execution")}
           className={`research-map-segment${mode === "execution" ? " is-active" : ""}`}
         >
-          <Network size={15} trigger="auto" />
+          <Network size={14} trigger="auto" />
           执行图
         </button>
         <button
@@ -60,15 +61,10 @@ export function ResearchMapModeBar({
           onClick={() => onChange("surface")}
           className={`research-map-segment${mode === "surface" ? " is-active" : ""}`}
         >
-          <GitBranch size={15} trigger="auto" />
+          <GitBranch size={14} trigger="auto" />
           暴露面树
         </button>
       </div>
-      <span className="research-map-mode-hint">
-        {mode === "surface"
-          ? "只读暴露面树：分层展示覆盖前沿与脱敏目标流量观测，不改写覆盖分母与收口门"
-          : "执行图：展示任务推演拓扑、证据脉络与协作过程"}
-      </span>
     </div>
   );
 }
@@ -107,8 +103,10 @@ export const SurfaceGoalNode = memo(function SurfaceGoalNode({
       <span className="st-node-meta">覆盖前沿：{breakdown}</span>
       <span className="st-node-meta">
         流量观测：{data.trafficPathCount > 0
-          ? `${data.trafficPathCount} 条路径 · ${data.trafficObservationCount} 次`
-          : captureText}
+          ? `${data.trafficPathCount} 条公开模板 · ${data.trafficObservationCount} 次`
+          : data.trafficObservationCount > 0
+            ? `合计 ${data.trafficObservationCount} 次（不展开未授权公开路径）`
+            : captureText}
       </span>
       {data.findingsAccess === "allowed" && data.findingCount !== null ? (
         <span className="st-node-meta">关联发现：{data.findingCount} 条</span>
@@ -137,7 +135,7 @@ export const SurfacePathNode = memo(function SurfacePathNode({
         ? `覆盖前沿：${formatFiveStateBreakdown(data.subtreeSummary)}`
         : null,
     data.ownTraffic
-      ? `流量观测：${data.ownTraffic.observation_count} 次 · ${data.ownTraffic.methods.join("/") || "未知方法"}`
+      ? `流量观测：${data.ownTraffic.observation_count} 次 · ${formatSurfaceTrafficMethods(data.ownTraffic.methods, "/") || "未知方法"}`
       : data.subtreeTrafficObservations > 0
         ? `子树流量观测：${data.subtreeTrafficObservations} 次`
         : "无流量观测（不代表未测或安全）",
@@ -367,7 +365,7 @@ export function SurfaceDetailDrawer({
               {data.ownTraffic ? (
                 <div className="flex flex-col gap-1 text-[var(--text)]">
                   <div>观测次数：{data.ownTraffic.observation_count} 次</div>
-                  <div>HTTP 方法：{data.ownTraffic.methods.join(" / ") || "未记录"}</div>
+                  <div>HTTP 方法：{formatSurfaceTrafficMethods(data.ownTraffic.methods) || "未记录"}</div>
                   <div>
                     状态码分类：
                     {data.ownTraffic.status_classes

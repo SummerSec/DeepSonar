@@ -78,7 +78,7 @@ export async function queryCanvasSurfaceTraffic(
     SURFACE_TRAFFIC_MAX_LIMIT,
   );
 
-  const [rows, countRows, sessionRows, coverageTemplateRows] = await Promise.all([
+  const [rows, countRows, sessionRows] = await Promise.all([
     db<Array<SurfaceTrafficSourceRow>>`
       SELECT
         r.traffic_class,
@@ -141,17 +141,13 @@ export async function queryCanvasSurfaceTraffic(
         )
       ORDER BY s.started_at DESC
       LIMIT 100`,
-    db<Array<{ item_key: string }>>`
-      SELECT item_key
-      FROM canvas_coverage_items
-      WHERE project_id = ${projectId}
-        AND canvas_id = ${canvasId}
-      LIMIT 2000`,
   ]);
 
   const totalTargetRecords = Number(countRows[0]?.total ?? rows.length);
   const sessions = sessionRows.map((row) => mapSessionRow(row));
-  const knownTemplatePaths = coverageTemplateRows.map((row) => String(row.item_key ?? ""));
+  // 严格遵守 PR #1703 评审：普通 canvas_coverage_items.item_key 无公开路由分类依据，绝不直接充当公开模板白名单。
+  // 在引入带显式公开依据的可信模板来源前，此处仅返回粗粒度合计，绝不从流量或普通覆盖条目展开路径。
+  const knownTemplatePaths: readonly string[] = [];
   const aggregated = aggregateSurfaceTrafficRecords(rows, { limit, knownTemplatePaths });
   const scanTruncated = totalTargetRecords > rows.length;
 

@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   aggregateSurfaceTrafficRecords,
   classifySurfaceStatusCode,
+  normalizeSurfaceHttpMethod,
   normalizeSurfaceTrafficPath,
   sanitizeSurfaceHost,
 } from "./surface-projection.js";
@@ -137,4 +138,42 @@ test("aggregateSurfaceTrafficRecords 尊重 limit 截断并正确分类状态码
   assert.equal(limited.total_paths, 2);
   assert.equal(limited.items.length, 1);
   assert.equal(limited.items[0]?.normalized_path, "/b");
+});
+
+test("normalizeSurfaceHttpMethod 与 aggregateSurfaceTrafficRecords 仅放行固定方法枚举，未知方法合并为 OTHER 不回显", () => {
+  assert.equal(normalizeSurfaceHttpMethod("get"), "GET");
+  assert.equal(normalizeSurfaceHttpMethod("OPTIONS"), "OPTIONS");
+  assert.equal(normalizeSurfaceHttpMethod("MKMETH7A"), "OTHER");
+  assert.equal(normalizeSurfaceHttpMethod("X_CUSTOM_9B"), "OTHER");
+  assert.equal(normalizeSurfaceHttpMethod("   "), null);
+
+  // 无公开模板来源时（knownTemplatePaths 为空），不展开任何路径且未知方法一律合并为 OTHER
+  const agg = aggregateSurfaceTrafficRecords(
+    [
+      {
+        traffic_class: "target",
+        target_host: "app.local",
+        method: "MKMETH7A",
+        path_query: "/private/mk-cov-7a/item",
+        status_code: 200,
+        observed_at: "2026-12-18T11:00:00.000Z",
+      },
+      {
+        traffic_class: "target",
+        target_host: "app.local",
+        method: "GET",
+        path_query: "/private/mk%2Dcov%2D9b/item",
+        status_code: 403,
+        observed_at: "2026-12-18T11:01:00.000Z",
+      },
+    ],
+    { knownTemplatePaths: [] },
+  );
+  assert.equal(agg.total_paths, 0);
+  assert.deepEqual(agg.items, []);
+  assert.equal(agg.total_observations, 2);
+  assert.equal(agg.matched_observations, 0);
+  assert.equal(agg.unmatched_observations, 2);
+  assert.deepEqual(agg.unmatched_summary.methods, ["GET", "OTHER"]);
+  assert.doesNotMatch(JSON.stringify(agg), /MKMETH7A|X_CUSTOM_9B|mk-cov-7a|mk-cov-9b|mk%2Dcov%2D9b|private/i);
 });

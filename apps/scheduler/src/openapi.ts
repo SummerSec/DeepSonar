@@ -3503,7 +3503,7 @@ const OPS: Op[] = [
     path: "/canvases/{id}/surface-traffic",
     summary: "暴露面树只读脱敏流量路径聚合（#1698）",
     description:
-      "仅查询当前画布同项目下未软删除的 traffic_class=target 记录，并与本画布已确认的公开覆盖模板（canvas_coverage_items）匹配聚合；命中模板输出模板路径及观测次数、HTTP 方法、状态码分类与最近观测时间，绝不回显原始请求段；未命中任何已知公开模板的流量路径仅汇总到粗粒度 unmatched_observations / unmatched_summary，绝不展开为叶节点、筛选值或分组键，绝不透出原始 query、Header、Cookie、Token 或正文，绝不回写 canvas_coverage_items。",
+      "仅查询当前画布同项目下未软删除的 traffic_class=target 记录，只消费带显式公开依据的可信路由模板（普通 canvas_coverage_items 不充当公开模板来源；尚无此类来源时仅返回粗粒度合计 unmatched_observations / unmatched_summary 与空 items）；HTTP 方法仅返回固定标准枚举，其余一律合并为 OTHER；绝不回显原始请求段、未知方法、query、Header、Cookie、Token 或正文，绝不回写 canvas_coverage_items。",
     scope: "tasks:read",
     tags: ["TrafficAudit"],
     query: {

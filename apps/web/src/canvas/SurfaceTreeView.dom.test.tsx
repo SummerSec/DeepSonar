@@ -206,7 +206,8 @@ function makeTrafficResponse(): CanvasSurfaceTrafficResponse {
     unmatched_observations: 2,
     unmatched_summary: {
       observation_count: 2,
-      methods: ["GET"],
+      // 防御性测试：即便有未知方法合成标记流入，前端也必须按固定枚举合并为「其他」而不回显
+      methods: ["GET", "MKMETH7A" as unknown as "OTHER"],
       status_classes: ["2xx"],
       status_counts: { "2xx": 2 },
       last_observed_at: "2026-12-18T08:01:00Z",
@@ -267,9 +268,10 @@ test("场景 1/4/5：细粒度权限分裂（有 tasks:read 无 findings:read）
     assert.match(trio, /筛选结果\s*4/);
     assert.match(trio, /当前页\s*2\s*条/);
 
-    // 3. 首屏防泄漏：不回显 query 中的敏感 token，也不展开未命中公开模板的合成短标记（普通与编码形式）
-    assert.doesNotMatch(text, /LEAK_IN_KEY|mk-plain|mk-enc|mk%2Denc/i);
+    // 3. 首屏防泄漏：不回显 query 中的敏感 token、未命中模板路径合成短标记（普通与编码）与未知 HTTP 方法合成标记
+    assert.doesNotMatch(text, /LEAK_IN_KEY|mk-plain|mk-enc|mk%2Denc|MKMETH7A/i);
     assert.match(caption, /未定列未知路径合计 2 次/);
+    assert.match(caption, /方法 GET \/ 其他/);
   } finally {
     env.cleanup();
   }

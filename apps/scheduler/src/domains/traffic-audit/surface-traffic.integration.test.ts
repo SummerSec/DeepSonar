@@ -76,32 +76,33 @@ if (!testDatabaseUrl) {
           (${attA}, ${jobA}, 1, 'active', 'agent.ready'),
           (${attB}, ${jobB}, 1, 'active', 'agent.ready')`;
 
-      // 预置已确认公开覆盖模板 `/api/orders/{id}`（用于验证仅匹配已知公开模板聚合，未知路径仅归粗粒度合计）
+      // 预置普通覆盖条目（无公开分类依据），其中包含无害合成短标记 mk-cov-priv-7a，
+      // 用于回归验证：即便合成标记同时出现在观测与普通未授权公开的覆盖条目里，surface-traffic 接口也绝不展开或回显
       await sql`
         INSERT INTO canvas_coverage_items (
           project_id, canvas_id, item_key, surface_kind, title, status, source_job_id, last_job_id
         ) VALUES (
-          ${projectA}, ${canvasA}, 'GET /api/orders/{id}', 'endpoint', '订单读取模板', 'tested', ${jobA}, ${jobA}
+          ${projectA}, ${canvasA}, 'GET /api/private/mk-cov-priv-7a/orders', 'endpoint', '普通覆盖条目', 'tested', ${jobA}, ${jobA}
         )`;
 
-      // 插入含已匹配公开模板路径、含普通与百分号编码合成短标记的未知路径、非 target (llm) 记录及另一项目记录
+      // 插入：命中普通覆盖条目的合成标记路径、普通/百分号编码未知路径、含未知方法合成标记、非 target (model_gateway) 与另一项目记录
       await sql`
         INSERT INTO traffic_evidence_records (
           project_id, canvas_id, job_id, attempt_id, seq,
-          agent_instance_id, agent_role, attribution_confidence,
+          agent_instance_id, agent_role, attribution_status,
           traffic_class, protocol, capture_status, method, scheme,
           target_host, target_port, path_query, status_code, observed_at, expires_at
         ) VALUES
           (${projectA}, ${canvasA}, ${jobA}, ${attA}, 1, 'audit:1', 'audit', 'verified',
            'target', 'https', 'complete', 'GET', 'https',
-           'api.a.local', 443, '/api/orders/12345?token=SUPER_SECRET_A', 200,
+           'api.a.local', 443, '/api/private/mk-cov-priv-7a/orders?token=SUPER_SECRET_A', 200,
            '2026-12-18T10:00:00Z'::timestamptz, '2027-01-01T00:00:00Z'::timestamptz),
           (${projectA}, ${canvasA}, ${jobA}, ${attA}, 2, 'audit:1', 'audit', 'verified',
            'target', 'https', 'complete', 'POST', 'https',
            'api.a.local', 443, '/api/orders/mk-slug-1?api_key=ANOTHER_SECRET', 403,
            '2026-12-18T10:01:00Z'::timestamptz, '2027-01-01T00:00:00Z'::timestamptz),
           (${projectA}, ${canvasA}, ${jobA}, ${attA}, 3, 'audit:1', 'audit', 'verified',
-           'target', 'https', 'complete', 'GET', 'https',
+           'target', 'https', 'complete', 'MKMETH7A', 'https',
            'api.a.local', 443, '/unlisted/mk-plain-7a/detail', 200,
            '2026-12-18T10:01:30Z'::timestamptz, '2027-01-01T00:00:00Z'::timestamptz),
           (${projectA}, ${canvasA}, ${jobA}, ${attA}, 4, 'audit:1', 'audit', 'verified',
@@ -109,7 +110,7 @@ if (!testDatabaseUrl) {
            'api.a.local', 443, '/unlisted/mk%2Denc%2D9b/detail', 404,
            '2026-12-18T10:01:45Z'::timestamptz, '2027-01-01T00:00:00Z'::timestamptz),
           (${projectA}, ${canvasA}, ${jobA}, ${attA}, 5, 'audit:1', 'audit', 'verified',
-           'llm', 'https', 'complete', 'POST', 'https',
+           'model_gateway', 'https', 'complete', 'POST', 'https',
            'llm.internal', 443, '/v1/responses?secret=LLM_SECRET', 200,
            '2026-12-18T10:02:00Z'::timestamptz, '2027-01-01T00:00:00Z'::timestamptz),
           (${projectB}, ${canvasB}, ${jobB}, ${attB}, 1, 'audit:2', 'audit', 'verified',
@@ -129,7 +130,8 @@ if (!testDatabaseUrl) {
       const tokenBOnlyTasks = await makeTok(["tasks:read"], projectB);
       const tokenAOnlyFindings = await makeTok(["findings:read"], projectA);
 
-      // 1. 仅具备 tasks:read 的项目 A 令牌可读取 surface-traffic：只返回已确认公开模板，未知路径（普通/编码短标记）仅计粗粒度合计
+      // 1. 仅具备 tasks:read 的项目 A 令牌可读取 surface-traffic：
+      //    无明确公开模板来源时仅返回粗粒度合计，普通覆盖条目与未知路径/未知方法合成标记均绝不回显
       const resA = await app.inject({
         method: "GET",
         url: `/canvases/${canvasA}/surface-traffic`,
@@ -139,16 +141,17 @@ if (!testDatabaseUrl) {
       const bodyA = resA.json();
       assert.equal(bodyA.readonly, true);
       assert.equal(bodyA.source, "traffic_audit_target");
-      assert.equal(bodyA.total_paths, 1);
+      assert.equal(bodyA.total_paths, 0);
+      assert.deepEqual(bodyA.items, []);
       assert.equal(bodyA.total_observations, 4);
-      assert.equal(bodyA.matched_observations, 2);
-      assert.equal(bodyA.unmatched_observations, 2);
-      assert.equal(bodyA.items[0].host, "api.a.local");
-      assert.equal(bodyA.items[0].normalized_path, "/api/orders/{id}");
-      assert.deepEqual(bodyA.items[0].methods, ["GET", "POST"]);
+      assert.equal(bodyA.matched_observations, 0);
+      assert.equal(bodyA.unmatched_observations, 4);
+      assert.equal(bodyA.unmatched_summary.observation_count, 4);
+      assert.deepEqual(bodyA.unmatched_summary.methods, ["GET", "POST", "OTHER"]);
+      assert.deepEqual(bodyA.unmatched_summary.status_classes, ["2xx", "4xx"]);
       assert.doesNotMatch(
         resA.payload,
-        /SUPER_SECRET_A|ANOTHER_SECRET|LLM_SECRET|api\.b\.local|mk-slug-1|mk-plain-7a|mk-enc-9b|mk%2Denc%2D9b|unlisted/i,
+        /SUPER_SECRET_A|ANOTHER_SECRET|LLM_SECRET|api\.b\.local|mk-cov-priv-7a|mk-slug-1|mk-plain-7a|mk-enc-9b|mk%2Denc%2D9b|MKMETH7A|unlisted|private/i,
       );
 
       // 2. 零副作用：读取 surface-traffic 绝不向 canvas_coverage_items 追加任何新行

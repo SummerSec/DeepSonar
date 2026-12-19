@@ -15,6 +15,7 @@ import type { FindingSummary } from "../api";
 import type {
   CoverageFrontierItem,
   CoverageFrontierSummary,
+  SurfaceTrafficMethod,
   SurfaceTrafficObservation,
   TaskTrafficCaptureState,
 } from "./surface-tree-api";
@@ -63,6 +64,39 @@ export const COVERAGE_SURFACE_KIND_LABELS: Readonly<Record<CoverageSurfaceKind, 
   asset: "目标对象",
   other: "其他",
 };
+
+export const SURFACE_TRAFFIC_METHOD_ORDER: readonly SurfaceTrafficMethod[] = [
+  "GET",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "HEAD",
+  "OPTIONS",
+  "TRACE",
+  "CONNECT",
+  "OTHER",
+];
+
+const KNOWN_SURFACE_METHODS = new Set<string>(SURFACE_TRAFFIC_METHOD_ORDER.filter((m) => m !== "OTHER"));
+
+/** 防御性白名单归一化 HTTP 方法：未知方法一律合并为 `OTHER`，绝不回显原始值。 */
+export function sanitizeSurfaceTrafficMethods(rawMethods: readonly string[] | null | undefined): SurfaceTrafficMethod[] {
+  if (!Array.isArray(rawMethods) || rawMethods.length === 0) return [];
+  const allowed = new Set<SurfaceTrafficMethod>();
+  for (const raw of rawMethods) {
+    const cleaned = stripControlChars(String(raw ?? "")).trim().toUpperCase();
+    if (!cleaned) continue;
+    allowed.add(KNOWN_SURFACE_METHODS.has(cleaned) ? (cleaned as SurfaceTrafficMethod) : "OTHER");
+  }
+  return SURFACE_TRAFFIC_METHOD_ORDER.filter((m) => allowed.has(m));
+}
+
+export function formatSurfaceTrafficMethods(rawMethods: readonly string[] | null | undefined, separator = " / "): string {
+  const safe = sanitizeSurfaceTrafficMethods(rawMethods);
+  if (safe.length === 0) return "";
+  return safe.map((m) => (m === "OTHER" ? "其他" : m)).join(separator);
+}
 
 export const TRAFFIC_CAPTURE_STATE_LABELS: Readonly<Record<TaskTrafficCaptureState, string>> = {
   observed: "已观测到目标流量",
@@ -529,6 +563,7 @@ export interface BuildSurfaceTreeInput {
   coverageItems: readonly CoverageFrontierItem[];
   coverageSummary: CoverageFrontierSummary;
   trafficItems: readonly SurfaceTrafficObservation[];
+  trafficTotalObservations?: number;
   captureState: TaskTrafficCaptureState | null;
   findings: readonly FindingSummary[];
   findingsAccess: SurfaceFindingsAccess;
@@ -635,6 +670,7 @@ export function buildSurfaceTreeModel(input: BuildSurfaceTreeInput): BuiltSurfac
       ...rawObs,
       host,
       normalized_path: normalizedPath,
+      methods: sanitizeSurfaceTrafficMethods(rawObs.methods),
     };
     totalTrafficObservations += cleanObs.observation_count;
 
@@ -657,7 +693,7 @@ export function buildSurfaceTreeModel(input: BuildSurfaceTreeInput): BuiltSurfac
           host: existing.traffic.host || cleanObs.host,
           normalized_path: existing.traffic.normalized_path,
           observation_count: existing.traffic.observation_count + cleanObs.observation_count,
-          methods: [...new Set([...existing.traffic.methods, ...cleanObs.methods])].sort(),
+          methods: sanitizeSurfaceTrafficMethods([...existing.traffic.methods, ...cleanObs.methods]),
           status_classes: [...new Set([...existing.traffic.status_classes, ...cleanObs.status_classes])],
           status_counts: mergedCounts,
           last_observed_at:
@@ -890,7 +926,7 @@ export function buildSurfaceTreeModel(input: BuildSurfaceTreeInput): BuiltSurfac
       children: topChildren.length,
       summary: input.coverageSummary,
       trafficPathCount: input.trafficItems.length,
-      trafficObservationCount: totalTrafficObservations,
+      trafficObservationCount: input.trafficTotalObservations ?? totalTrafficObservations,
       captureState: input.captureState,
       findingsAccess: input.findingsAccess,
       findingCount: input.findingsAccess === "allowed" ? scopedFindings.length : null,

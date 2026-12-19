@@ -33,11 +33,38 @@ export interface SurfaceTrafficSourceRow {
   observed_at?: string | Date | null;
 }
 
+export const SURFACE_TRAFFIC_METHODS = [
+  "GET",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "HEAD",
+  "OPTIONS",
+  "TRACE",
+  "CONNECT",
+  "OTHER",
+] as const;
+
+export type SurfaceTrafficMethod = (typeof SURFACE_TRAFFIC_METHODS)[number];
+
+const KNOWN_HTTP_METHODS = new Set<SurfaceTrafficMethod>([
+  "GET",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "HEAD",
+  "OPTIONS",
+  "TRACE",
+  "CONNECT",
+]);
+
 export interface SurfaceTrafficObservation {
   host: string;
   normalized_path: string;
   observation_count: number;
-  methods: string[];
+  methods: SurfaceTrafficMethod[];
   status_classes: SurfaceTrafficStatusClass[];
   status_counts: Partial<Record<SurfaceTrafficStatusClass, number>>;
   last_observed_at: string;
@@ -45,7 +72,7 @@ export interface SurfaceTrafficObservation {
 
 export interface SurfaceTrafficUnmatchedSummary {
   observation_count: number;
-  methods: string[];
+  methods: SurfaceTrafficMethod[];
   status_classes: SurfaceTrafficStatusClass[];
   status_counts: Partial<Record<SurfaceTrafficStatusClass, number>>;
   last_observed_at: string;
@@ -270,11 +297,17 @@ export function classifySurfaceStatusCode(statusCode: number | null | undefined)
   return "other";
 }
 
-function normalizeHttpMethod(raw: string | null | undefined): string | null {
+/**
+ * 固定 HTTP 方法枚举白名单：仅放行已知标准方法，其余任意未知方法一律合并为 `OTHER`，绝不回显原始值。
+ */
+export function normalizeSurfaceHttpMethod(raw: string | null | undefined): SurfaceTrafficMethod | null {
   if (!raw) return null;
   const cleaned = stripControlChars(String(raw)).trim().toUpperCase();
-  if (!cleaned || !/^[A-Z0-9_-]{1,16}$/.test(cleaned)) return null;
-  return cleaned;
+  if (!cleaned) return null;
+  if (KNOWN_HTTP_METHODS.has(cleaned as SurfaceTrafficMethod)) {
+    return cleaned as SurfaceTrafficMethod;
+  }
+  return "OTHER";
 }
 
 function toIsoTimestamp(raw: string | Date | null | undefined): string {
@@ -301,7 +334,7 @@ export function aggregateSurfaceTrafficRecords(
     host: string;
     normalizedPath: string;
     observationCount: number;
-    methods: Set<string>;
+    methods: Set<SurfaceTrafficMethod>;
     statusCounts: Partial<Record<SurfaceTrafficStatusClass, number>>;
     lastObservedAt: string;
   }
@@ -310,7 +343,7 @@ export function aggregateSurfaceTrafficRecords(
   let totalObservations = 0;
   let matchedObservations = 0;
   let unmatchedObservations = 0;
-  const unmatchedMethods = new Set<string>();
+  const unmatchedMethods = new Set<SurfaceTrafficMethod>();
   const unmatchedStatusCounts: Partial<Record<SurfaceTrafficStatusClass, number>> = {};
   let unmatchedLastObservedAt = "";
 
@@ -319,7 +352,7 @@ export function aggregateSurfaceTrafficRecords(
     if (row.deleted_at) continue;
 
     const { host, normalizedPath } = normalizeSurfaceTrafficPath(row.path_query, row.target_host);
-    const method = normalizeHttpMethod(row.method);
+    const method = normalizeSurfaceHttpMethod(row.method);
     const statusClass = classifySurfaceStatusCode(row.status_code);
     const observedIso = toIsoTimestamp(row.observed_at);
 
@@ -345,7 +378,7 @@ export function aggregateSurfaceTrafficRecords(
         host,
         normalizedPath: matchedTemplate,
         observationCount: 0,
-        methods: new Set<string>(),
+        methods: new Set<SurfaceTrafficMethod>(),
         statusCounts: {},
         lastObservedAt: "",
       };
@@ -365,7 +398,7 @@ export function aggregateSurfaceTrafficRecords(
       host: bucket.host,
       normalized_path: bucket.normalizedPath,
       observation_count: bucket.observationCount,
-      methods: [...bucket.methods].sort(),
+      methods: SURFACE_TRAFFIC_METHODS.filter((m) => bucket.methods.has(m)),
       status_classes: SURFACE_TRAFFIC_STATUS_CLASSES.filter(
         (cls) => (bucket.statusCounts[cls] ?? 0) > 0,
       ),
@@ -387,7 +420,7 @@ export function aggregateSurfaceTrafficRecords(
     unmatched_observations: unmatchedObservations,
     unmatched_summary: {
       observation_count: unmatchedObservations,
-      methods: [...unmatchedMethods].sort(),
+      methods: SURFACE_TRAFFIC_METHODS.filter((m) => unmatchedMethods.has(m)),
       status_classes: SURFACE_TRAFFIC_STATUS_CLASSES.filter(
         (cls) => (unmatchedStatusCounts[cls] ?? 0) > 0,
       ),
