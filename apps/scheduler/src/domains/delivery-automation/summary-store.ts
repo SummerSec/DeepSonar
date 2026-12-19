@@ -36,8 +36,17 @@ import {
   type TaskResultSummaryInput,
 } from "./summary-model.js";
 
+export interface DeliverySummarySourcePermissions {
+  canReadProjects: boolean;
+  canReadAssets: boolean;
+  canReadFindings: boolean;
+  canReadPlatformClaims: boolean;
+  canReadPlatformAdmin: boolean;
+}
+
 export interface DeliverySummaryQueryOptions {
   actorProjectId: string | null | undefined;
+  actorPermissions: DeliverySummarySourcePermissions;
   requestedProjectId?: string | null;
   deliveryBatch?: string | null;
   baselineStatus?: string | null;
@@ -132,10 +141,12 @@ export async function readDeliverySummary(
   if (!scope.ok) return { ok: false, errorCode: scope.error_code };
 
   const scopedProjectId = scope.projectId;
+  const perms = options.actorPermissions;
   const limit = Math.min(Math.max(1, options.limit ?? DEFAULT_LIMIT), MAX_LIMIT);
   const requestedBatch = asTrimmed(options.deliveryBatch);
 
   // 1. Load authorized canvases (pushing delivery_batch filter into SQL before LIMIT) & distinct batches.
+  // Only expose projects.name when caller holds projects:read; otherwise project_name falls back to project_id.
   const [canvasRows, batchRows] = await Promise.all([
     db<{
       id: string;
@@ -149,7 +160,9 @@ export async function readDeliverySummary(
       created_at: string | Date;
       root_status: string | null;
     }[]>`
-      SELECT c.id, c.project_id, p.name AS project_name, c.title, c.status,
+      SELECT c.id, c.project_id,
+             CASE WHEN ${perms.canReadProjects}::boolean THEN p.name ELSE c.project_id::text END AS project_name,
+             c.title, c.status,
              c.target_json, c.trigger_source, c.trigger_payload_json, c.created_at,
              (SELECT n.status FROM canvas_nodes n WHERE n.canvas_id = c.id AND n.node_type = 'root' LIMIT 1) AS root_status
       FROM canvases c
@@ -174,17 +187,18 @@ export async function readDeliverySummary(
   const canvasIds = canvases.map((c) => c.id);
   const projectIds = [...new Set(canvases.map((c) => c.project_id))];
 
-  // 2. Load catalog assets for authorized projects (read-only informational reference, never substitutes baseline).
+  // 2. Load catalog assets ONLY when caller holds assets:read (zero unauthorized metadata leakage).
   const catalogByProjectId = new Map<string, {
     byId: Map<string, CatalogAssetSnapshot>;
     byKey: Map<string, CatalogAssetSnapshot>;
   }>();
-  if (projectIds.length > 0) {
+  if (perms.canReadAssets && projectIds.length > 0) {
     const assetRows = await db<{ id: string; project_id: string; logical_key: string; current_version: number }[]>`
       SELECT id::text AS id, project_id::text AS project_id, logical_key, current_version
       FROM shared_assets
       WHERE project_id = ANY(${projectIds}::uuid[])
-        AND status = 'active'`;
+        AND status = 'active'
+        AND (${perms.canReadFindings}::boolean OR scope_type <> 'finding')`;
     for (const row of assetRows) {
       let bucket = catalogByProjectId.get(row.project_id);
       if (!bucket) {
@@ -201,7 +215,7 @@ export async function readDeliverySummary(
     }
   }
 
-  // 3. Batch-load jobs, latest attempt error codes, findings, report citations, job shared asset bindings, and task.result artifacts.
+  // 3. Batch-load per-source records strictly gated by caller's source scopes.
   const jobsByCanvas = new Map<string, Array<{
     id: string;
     type: string;
@@ -216,6 +230,7 @@ export async function readDeliverySummary(
   const findingsByCanvas = new Map<string, Array<{ id: string; verify_status: string; severity: string }>>();
   const citationsByCanvas = new Map<string, DeliveryCitationEvidence[]>();
   const taskResultsByCanvas = new Map<string, TaskResultSummaryInput[]>();
+  const declaredBaselineByCanvas = new Map<string, string>();
 
   if (canvasIds.length > 0) {
     const [jobRows, findingRows, reportCitationRows, jobAssetRows, taskResultRows] = await Promise.all([
@@ -241,52 +256,60 @@ export async function readDeliverySummary(
         WHERE j.canvas_id = ANY(${canvasIds}::text[])
         ORDER BY j.created_at ASC, j.id ASC`,
 
-      db<{ id: string; canvas_id: string; verify_status: string; severity: string }[]>`
-        SELECT f.id::text AS id, j.canvas_id, f.verify_status, f.severity
-        FROM findings f
-        JOIN jobs j ON j.id = f.job_id
-        WHERE j.canvas_id = ANY(${canvasIds}::text[])`,
+      perms.canReadFindings
+        ? db<{ id: string; canvas_id: string; verify_status: string; severity: string }[]>`
+            SELECT f.id::text AS id, j.canvas_id, f.verify_status, f.severity
+            FROM findings f
+            JOIN jobs j ON j.id = f.job_id
+            WHERE j.canvas_id = ANY(${canvasIds}::text[])`
+        : Promise.resolve([]),
 
-      db<{
-        canvas_id: string;
-        citation_id: string;
-        asset_id: string | null;
-        logical_key: string | null;
-        version: number;
-        filename: string;
-        created_at: string | Date;
-      }[]>`
-        SELECT tr.canvas_id, rac.id::text AS citation_id,
-               sav.asset_id::text AS asset_id,
-               COALESCE(sa.logical_key, rac.filename) AS logical_key,
-               rac.version, rac.filename, tr.created_at
-        FROM report_asset_citations rac
-        JOIN task_reports tr ON tr.id = rac.task_report_id
-        LEFT JOIN shared_asset_versions sav ON sav.id = rac.version_id
-        LEFT JOIN shared_assets sa ON sa.id = sav.asset_id
-        WHERE tr.canvas_id = ANY(${canvasIds}::text[])
-        ORDER BY tr.created_at DESC, rac.position ASC`,
+      perms.canReadAssets
+        ? db<{
+            canvas_id: string;
+            citation_id: string;
+            asset_id: string | null;
+            logical_key: string | null;
+            version: number;
+            filename: string;
+            created_at: string | Date;
+          }[]>`
+            SELECT tr.canvas_id, rac.id::text AS citation_id,
+                   sav.asset_id::text AS asset_id,
+                   COALESCE(sa.logical_key, rac.filename) AS logical_key,
+                   rac.version, rac.filename, tr.created_at
+            FROM report_asset_citations rac
+            JOIN task_reports tr ON tr.id = rac.task_report_id
+            LEFT JOIN shared_asset_versions sav ON sav.id = rac.version_id
+            LEFT JOIN shared_assets sa ON sa.id = sav.asset_id
+            WHERE tr.canvas_id = ANY(${canvasIds}::text[])
+              AND (${perms.canReadFindings}::boolean OR rac.scope_type <> 'finding')
+            ORDER BY tr.created_at DESC, rac.position ASC`
+        : Promise.resolve([]),
 
-      db<{
-        canvas_id: string;
-        job_id: string;
-        version_id: string;
-        asset_id: string;
-        logical_key: string;
-        version: number;
-        created_at: string | Date;
-      }[]>`
-        SELECT j.canvas_id, j.id::text AS job_id,
-               jsav.version_id::text AS version_id,
-               sav.asset_id::text AS asset_id,
-               sa.logical_key, sav.version, j.created_at
-        FROM job_shared_asset_versions jsav
-        JOIN jobs j ON j.id = jsav.job_id
-        JOIN shared_asset_versions sav ON sav.id = jsav.version_id
-        JOIN shared_assets sa ON sa.id = sav.asset_id
-        WHERE j.canvas_id = ANY(${canvasIds}::text[])
-          AND j.status IN ('succeeded', 'running', 'waiting_human', 'failed', 'timeout')
-        ORDER BY j.created_at DESC`,
+      perms.canReadAssets
+        ? db<{
+            canvas_id: string;
+            job_id: string;
+            version_id: string;
+            asset_id: string;
+            logical_key: string;
+            version: number;
+            created_at: string | Date;
+          }[]>`
+            SELECT j.canvas_id, j.id::text AS job_id,
+                   jsav.version_id::text AS version_id,
+                   sav.asset_id::text AS asset_id,
+                   sa.logical_key, sav.version, j.created_at
+            FROM job_shared_asset_versions jsav
+            JOIN jobs j ON j.id = jsav.job_id
+            JOIN shared_asset_versions sav ON sav.id = jsav.version_id
+            JOIN shared_assets sa ON sa.id = sav.asset_id
+            WHERE j.canvas_id = ANY(${canvasIds}::text[])
+              AND j.status IN ('succeeded', 'running', 'waiting_human', 'failed', 'timeout')
+              AND (${perms.canReadFindings}::boolean OR sa.scope_type <> 'finding')
+            ORDER BY j.created_at DESC`
+        : Promise.resolve([]),
 
       db<{
         id: string;
@@ -371,20 +394,11 @@ export async function readDeliverySummary(
         });
         taskResultsByCanvas.set(row.canvas_id, list);
 
+        // Keep self-declared proposal.baseline strictly separated from verifiable citations;
+        // it is informational only and NEVER enters baseline_status='matched' evaluation.
         const declaredBaseline = asTrimmed(proposal.baseline);
-        if (declaredBaseline) {
-          const citations = citationsByCanvas.get(row.canvas_id) ?? [];
-          citations.push({
-            source: "task_result_declaration",
-            asset_id: null,
-            logical_key: null,
-            version: null,
-            version_label: declaredBaseline,
-            source_id: row.id,
-            job_id: row.job_id,
-            created_at: new Date(row.created_at).toISOString(),
-          });
-          citationsByCanvas.set(row.canvas_id, citations);
+        if (declaredBaseline && !declaredBaselineByCanvas.has(row.canvas_id)) {
+          declaredBaselineByCanvas.set(row.canvas_id, declaredBaseline);
         }
       }
     }
@@ -405,11 +419,14 @@ export async function readDeliverySummary(
       byKey: new Map<string, CatalogAssetSnapshot>(),
     };
     const citations = citationsByCanvas.get(canvas.id) ?? [];
+    const declaredBaseline = declaredBaselineByCanvas.get(canvas.id) ?? null;
     const baselineEval = evaluateTaskBaselineStatus({
       expected,
       citations,
       catalogById: catalog.byId,
       catalogByKey: catalog.byKey,
+      assetsReadable: perms.canReadAssets,
+      declaredBaseline,
     });
 
     const goalReviewData = await loadTaskGoalReviews(db, canvas.project_id, canvas.id);
@@ -443,6 +460,7 @@ export async function readDeliverySummary(
       hubPaused,
       hubPausedReason,
       planAttestationPending,
+      findingsReadable: perms.canReadFindings,
     });
 
     const latestJob = jobs[jobs.length - 1] ?? null;
@@ -465,6 +483,7 @@ export async function readDeliverySummary(
       delivery_batch: deliveryBatch,
       check_item_key: checkItemKey,
       expected_baseline: expected,
+      declared_baseline: declaredBaseline,
       actual_citation: baselineEval.actual_citation,
       catalog_latest: baselineEval.catalog_latest,
       baseline_status: baselineEval.baseline_status,
@@ -491,57 +510,91 @@ export async function readDeliverySummary(
     });
   }
 
-  // 5. Read platform-level blocker states (claims pause, pause/resume audit window, worker nodes, circuits).
-  const [claimsControl, recentClaimsAudits, pausedWorkers] = await Promise.all([
-    readPlatformClaimsControl(db),
-    db<{ action: string; created_at: string | Date }[]>`
-      SELECT action, created_at
-      FROM audit_logs
-      WHERE action IN ('platform.claims.paused', 'platform.claims.resumed')
-        AND created_at >= now() - interval '7 days'
-      ORDER BY created_at DESC
-      LIMIT 10`,
-    db<{ name: string }[]>`
-      SELECT name FROM worker_nodes WHERE dispatch_paused_at IS NOT NULL ORDER BY name ASC`,
-  ]);
+  // 5. Read platform-level blocker states ONLY when caller holds platform-level read permissions
+  // (project-scoped tokens cannot access GET /platform/claims; non-admin cannot access worker_nodes/audit_logs).
+  const platformOpsReadable = perms.canReadPlatformClaims;
+  let sharedBlockers: DeliverySummaryResponse["shared_blockers"] = [];
 
-  let lastPauseWindowStart: string | null = null;
-  let lastPauseWindowEnd: string | null = null;
-  if (!claimsControl.paused && recentClaimsAudits.length > 0) {
-    const latestResume = recentClaimsAudits.find((row) => row.action === "platform.claims.resumed");
-    if (latestResume) {
-      const resumeMs = new Date(latestResume.created_at).getTime();
-      const priorPause = recentClaimsAudits.find(
-        (row) => row.action === "platform.claims.paused" && new Date(row.created_at).getTime() <= resumeMs,
-      );
-      if (priorPause) {
-        lastPauseWindowStart = new Date(priorPause.created_at).toISOString();
-        lastPauseWindowEnd = new Date(latestResume.created_at).toISOString();
+  if (platformOpsReadable) {
+    const [claimsControl, recentClaimsAudits, pausedWorkers] = await Promise.all([
+      readPlatformClaimsControl(db),
+      perms.canReadPlatformAdmin
+        ? db<{ action: string; created_at: string | Date }[]>`
+            SELECT action, created_at
+            FROM audit_logs
+            WHERE action IN ('platform.claims.paused', 'platform.claims.resumed')
+              AND created_at >= now() - interval '7 days'
+            ORDER BY created_at DESC
+            LIMIT 10`
+        : Promise.resolve([]),
+      perms.canReadPlatformAdmin
+        ? db<{ name: string }[]>`
+            SELECT name FROM worker_nodes WHERE dispatch_paused_at IS NOT NULL ORDER BY name ASC`
+        : Promise.resolve([]),
+    ]);
+
+    let lastPauseWindowStart: string | null = null;
+    let lastPauseWindowEnd: string | null = null;
+    if (!claimsControl.paused && recentClaimsAudits.length > 0) {
+      const latestResume = recentClaimsAudits.find((row) => row.action === "platform.claims.resumed");
+      if (latestResume) {
+        const resumeMs = new Date(latestResume.created_at).getTime();
+        const priorPause = recentClaimsAudits.find(
+          (row) => row.action === "platform.claims.paused" && new Date(row.created_at).getTime() <= resumeMs,
+        );
+        if (priorPause) {
+          lastPauseWindowStart = new Date(priorPause.created_at).toISOString();
+          lastPauseWindowEnd = new Date(latestResume.created_at).toISOString();
+        }
       }
     }
+
+    const osHealth = openSandboxServerStatus();
+    const osCreateCircuit = openSandboxCreateCircuitStatus();
+    const osUploadCircuit = openSandboxUploadCircuitStatus();
+    const diskStatus = hostDiskPressureStatus();
+
+    const platformSnapshot: PlatformStateSnapshot = {
+      claimsPaused: claimsControl.paused,
+      claimsPauseReason: claimsControl.reason,
+      claimsPausedAt: claimsControl.paused_at ? new Date(claimsControl.paused_at).toISOString() : null,
+      lastPauseWindowStart,
+      lastPauseWindowEnd,
+      pausedWorkerCount: pausedWorkers.length,
+      pausedWorkerNames: pausedWorkers.map((w) => w.name),
+      opensandboxHealthLevel: osHealth.level,
+      opensandboxHealthError: osHealth.error,
+      opensandboxCreateCircuitState: osCreateCircuit.state,
+      opensandboxUploadCircuitState: osUploadCircuit.state,
+      hostDiskLevel: diskStatus.level,
+    };
+
+    const preFilteredForBlockers = options.deliveryBatch || options.search
+      ? taskBlockerInputs.filter((t) => {
+          const item = allItems.find((i) => i.canvas_id === t.canvas_id);
+          if (!item) return false;
+          if (options.deliveryBatch && item.delivery_batch !== options.deliveryBatch) return false;
+          if (options.search?.trim()) {
+            const q = options.search.trim().toLowerCase();
+            const hay = [
+              item.title,
+              perms.canReadProjects ? item.project_name : "",
+              item.delivery_batch ?? "",
+              item.check_item_key ?? "",
+              item.expected_baseline.object_key ?? "",
+              item.expected_baseline.target_version ?? "",
+              perms.canReadAssets ? (item.actual_citation.logical_key ?? "") : "",
+            ].join(" ").toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        })
+      : taskBlockerInputs;
+
+    sharedBlockers = aggregateSharedPlatformBlockers(platformSnapshot, preFilteredForBlockers);
   }
 
-  const osHealth = openSandboxServerStatus();
-  const osCreateCircuit = openSandboxCreateCircuitStatus();
-  const osUploadCircuit = openSandboxUploadCircuitStatus();
-  const diskStatus = hostDiskPressureStatus();
-
-  const platformSnapshot: PlatformStateSnapshot = {
-    claimsPaused: claimsControl.paused,
-    claimsPauseReason: claimsControl.reason,
-    claimsPausedAt: claimsControl.paused_at ? new Date(claimsControl.paused_at).toISOString() : null,
-    lastPauseWindowStart,
-    lastPauseWindowEnd,
-    pausedWorkerCount: pausedWorkers.length,
-    pausedWorkerNames: pausedWorkers.map((w) => w.name),
-    opensandboxHealthLevel: osHealth.level,
-    opensandboxHealthError: osHealth.error,
-    opensandboxCreateCircuitState: osCreateCircuit.state,
-    opensandboxUploadCircuitState: osUploadCircuit.state,
-    hostDiskLevel: diskStatus.level,
-  };
-
-  // 6. Apply read-only query filters consistently to items and counts.
+  // 6. Apply read-only query filters consistently to items and counts (never probing unauthorized sources).
   const searchLower = options.search?.trim().toLowerCase() ?? "";
   const filteredItems = allItems.filter((item) => {
     if (options.deliveryBatch && item.delivery_batch !== options.deliveryBatch) return false;
@@ -550,25 +603,17 @@ export async function readDeliverySummary(
     if (searchLower) {
       const haystack = [
         item.title,
-        item.project_name,
+        perms.canReadProjects ? item.project_name : "",
         item.delivery_batch ?? "",
         item.check_item_key ?? "",
         item.expected_baseline.object_key ?? "",
         item.expected_baseline.target_version ?? "",
-        item.actual_citation.logical_key ?? "",
+        perms.canReadAssets ? (item.actual_citation.logical_key ?? "") : "",
       ].join(" ").toLowerCase();
       if (!haystack.includes(searchLower)) return false;
     }
     return true;
   });
-
-  const filteredCanvasSet = new Set(filteredItems.map((i) => i.canvas_id));
-  const sharedBlockers = aggregateSharedPlatformBlockers(
-    platformSnapshot,
-    options.deliveryBatch || options.search
-      ? taskBlockerInputs.filter((t) => filteredCanvasSet.has(t.canvas_id))
-      : taskBlockerInputs,
-  );
 
   const stillBlockedUnique = new Set<string>();
   for (const group of sharedBlockers) {
@@ -599,6 +644,11 @@ export async function readDeliverySummary(
         mode: scopedProjectId ? "project" : "global",
         project_id: scopedProjectId,
         delivery_batch: options.deliveryBatch ?? null,
+      },
+      source_access: {
+        assets_readable: perms.canReadAssets,
+        findings_readable: perms.canReadFindings,
+        platform_ops_readable: platformOpsReadable,
       },
       counts,
       available_batches: [...batchesSet].sort().reverse(),

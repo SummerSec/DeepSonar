@@ -11,15 +11,36 @@ import {
   normalizeTaskContract,
 } from "@deepsonar/shared-types";
 import { audit } from "../../audit.js";
+import { actorHasScope, type Actor } from "../../auth.js";
 import { sql } from "../../db.js";
 import { PROJECT_MISMATCH, isUuid } from "../../project-scope.js";
 import { assertValidTimeZone, nextCronOccurrence, parseCronExpression } from "./cron.js";
 import { evaluateAndDispatchRule, type AutomationRuleRow } from "./dispatch.js";
-import { readDeliverySummary } from "./summary-store.js";
+import { readDeliverySummary, type DeliverySummarySourcePermissions } from "./summary-store.js";
 import { notifyAutomationWake } from "./worker.js";
 
 function actorIdentity(req: { actor?: { id?: string | null; name?: string | null } }): string {
   return req.actor?.name ?? req.actor?.id ?? "operator";
+}
+
+function summaryPermissionsForActor(actor: Actor | undefined): DeliverySummarySourcePermissions {
+  if (!actor) {
+    return {
+      canReadProjects: false,
+      canReadAssets: false,
+      canReadFindings: false,
+      canReadPlatformClaims: false,
+      canReadPlatformAdmin: false,
+    };
+  }
+  const isProjectScoped = Boolean(actor.projectId);
+  return {
+    canReadProjects: actorHasScope(actor, "projects:read"),
+    canReadAssets: actorHasScope(actor, "assets:read"),
+    canReadFindings: actorHasScope(actor, "findings:read"),
+    canReadPlatformClaims: !isProjectScoped && actorHasScope(actor, "tasks:read"),
+    canReadPlatformAdmin: !isProjectScoped && actorHasScope(actor, "admin"),
+  };
 }
 
 function projectRuleRow(row: AutomationRuleRow & {
@@ -391,6 +412,7 @@ export function registerDeliveryAutomationRoutes(app: FastifyInstance): void {
 
     const res = await readDeliverySummary(sql, {
       actorProjectId: req.actor?.projectId ?? null,
+      actorPermissions: summaryPermissionsForActor(req.actor),
       requestedProjectId: id,
       deliveryBatch: query.delivery_batch ?? null,
       baselineStatus: query.baseline_status ?? null,
@@ -418,6 +440,7 @@ export function registerDeliveryAutomationRoutes(app: FastifyInstance): void {
     }
     const res = await readDeliverySummary(sql, {
       actorProjectId: req.actor?.projectId ?? null,
+      actorPermissions: summaryPermissionsForActor(req.actor),
       requestedProjectId: query.project_id ?? null,
       deliveryBatch: query.delivery_batch ?? null,
       baselineStatus: query.baseline_status ?? null,

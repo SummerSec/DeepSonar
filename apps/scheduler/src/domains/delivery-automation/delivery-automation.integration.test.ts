@@ -510,20 +510,30 @@ if (!testDatabaseUrl) {
       const assetBId = String(assetB.id);
       const [verA1] = await sql`SELECT id, content_sha256 FROM shared_asset_versions WHERE asset_id = ${assetAId}::uuid AND version = 1`;
       const [verA2] = await sql`SELECT id, content_sha256 FROM shared_asset_versions WHERE asset_id = ${assetAId}::uuid AND version = 2`;
+      const [verA3] = await sql`SELECT id, content_sha256 FROM shared_asset_versions WHERE asset_id = ${assetAId}::uuid AND version = 3`;
       const [verB2] = await sql`SELECT id, content_sha256 FROM shared_asset_versions WHERE asset_id = ${assetBId}::uuid AND version = 2`;
 
       const createSyntheticTask = async (opts: {
         projectId: string;
         title: string;
         delivery?: { delivery_batch?: string; object_key?: string; target_asset_id?: string; target_version?: string; check_item_key?: string };
+        legacyBaseline?: string;
+        emptyAcceptance?: boolean;
+        declaredResultBaseline?: string;
+        findingVerifyStatus?: "confirmed" | "needs_human";
         mountedVersion?: { versionId: string; sha256: string; mountPath: string };
         jobStatus?: string;
       }) => {
         const cid = randomUUID();
         const jid = randomUUID();
-        const target = opts.delivery
-          ? { title: opts.title, task_contract: makeReadOnlyContract(opts.delivery) }
-          : { title: opts.title };
+        const contract = opts.delivery || opts.legacyBaseline
+          ? {
+              ...makeReadOnlyContract(opts.delivery),
+              ...(opts.legacyBaseline ? { baseline: opts.legacyBaseline } : {}),
+              ...(opts.emptyAcceptance ? { acceptance: [] } : {}),
+            }
+          : null;
+        const target = contract ? { title: opts.title, task_contract: contract } : { title: opts.title };
         await sql`INSERT INTO canvases (id, project_id, title, target_json) VALUES (${cid}, ${opts.projectId}::uuid, ${opts.title}, ${sql.json(target as never)})`;
         await sql`INSERT INTO canvas_nodes (canvas_id, node_type, title, status, body_json) VALUES (${cid}, 'root', ${opts.title}, 'succeeded', '{}'::jsonb)`;
         await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json) VALUES (${jid}, ${opts.projectId}::uuid, ${cid}, 'hub_reason', ${opts.jobStatus ?? "succeeded"}, '{}'::jsonb)`;
@@ -531,6 +541,23 @@ if (!testDatabaseUrl) {
           await sql`
             INSERT INTO job_shared_asset_versions (job_id, version_id, mount_path, content_sha256)
             VALUES (${jid}::uuid, ${opts.mountedVersion.versionId}::uuid, ${opts.mountedVersion.mountPath}, ${opts.mountedVersion.sha256})`;
+        }
+        if (opts.declaredResultBaseline) {
+          await sql`
+            INSERT INTO artifacts (project_id, canvas_id, job_id, artifact_key, kind, source_operation, extensions_json)
+            VALUES (
+              ${opts.projectId}::uuid, ${cid}, ${jid}::uuid, ${`task-result:${jid}`}, 'task.result', 'emit_fact',
+              ${sql.json({
+                task_result: {
+                  proposal: { kind: "delivery", target: "legacy-target", baseline: opts.declaredResultBaseline },
+                },
+              } as never)}
+            )`;
+        }
+        if (opts.findingVerifyStatus) {
+          await sql`
+            INSERT INTO findings (project_id, job_id, fingerprint, title, severity, verify_status)
+            VALUES (${opts.projectId}::uuid, ${jid}::uuid, ${`fp-${cid}`}, ${`Secret Finding ${cid}`}, 'high', ${opts.findingVerifyStatus})`;
         }
         return { cid, jid };
       };
@@ -557,6 +584,32 @@ if (!testDatabaseUrl) {
         projectId: projectA,
         title: "A-未声明基线任务",
       });
+      // Review #2 P1 negative case: frozen legacy v3 + independent accepted verdict (confirmed Finding),
+      // ONLY self-declared proposal.baseline="v3" and ZERO verifiable citations -> MUST stay unverified & NOT period_compliant!
+      const taskSelfDeclaredOnlyV3 = await createSyntheticTask({
+        projectId: projectA,
+        title: "A-仅自述v3无实际引用",
+        legacyBaseline: "v3",
+        emptyAcceptance: true,
+        declaredResultBaseline: "v3",
+        findingVerifyStatus: "confirmed",
+      });
+      // Review #2 positive case: frozen legacy v3 + independent accepted verdict + real verifiable v3 mount -> matched & period_compliant!
+      const taskVerifiedV3 = await createSyntheticTask({
+        projectId: projectA,
+        title: "A-真实引用v3且已验收",
+        legacyBaseline: "v3",
+        emptyAcceptance: true,
+        declaredResultBaseline: "v3",
+        findingVerifyStatus: "confirmed",
+        mountedVersion: { versionId: String(verA3.id), sha256: String(verA3.content_sha256), mountPath: "/workspace/.deepsonar/shared/project/release/spec.md" },
+      });
+      // Task with needs_human finding to verify tasks:read-only identity never learns about Finding status.
+      const taskFindingNeedsHuman = await createSyntheticTask({
+        projectId: projectA,
+        title: "A-含待人工Finding任务",
+        findingVerifyStatus: "needs_human",
+      });
       const taskProjB = await createSyntheticTask({
         projectId: projectB,
         title: "B-专属任务",
@@ -569,7 +622,7 @@ if (!testDatabaseUrl) {
         .update(JSON.stringify(await sql`SELECT id, target_json, change_revision FROM canvases ORDER BY id`))
         .digest("hex");
 
-      // Global identity reads A + B delivery summary.
+      // Global identity (admin) reads A + B delivery summary with all source scopes.
       const globalSummaryRes = await app.inject({
         method: "GET",
         url: "/delivery-summary",
@@ -577,6 +630,11 @@ if (!testDatabaseUrl) {
       });
       assert.equal(globalSummaryRes.statusCode, 200, globalSummaryRes.payload);
       const globalSummary = globalSummaryRes.json() as DeliverySummaryResponse;
+      assert.deepEqual(globalSummary.source_access, {
+        assets_readable: true,
+        findings_readable: true,
+        platform_ops_readable: true,
+      });
       const byCanvas = new Map(globalSummary.items.map((i) => [i.canvas_id, i]));
 
       const mItem = byCanvas.get(taskMatched.cid)!;
@@ -588,6 +646,20 @@ if (!testDatabaseUrl) {
       assert.equal(byCanvas.get(taskVersionMismatch.cid)!.baseline_status, "version_mismatch");
       assert.equal(byCanvas.get(taskObjectMismatch.cid)!.baseline_status, "object_mismatch");
       assert.equal(byCanvas.get(taskNoBaseline.cid)!.baseline_status, "unverified_missing_baseline");
+
+      // Review #2 P1 assertions: self-declared v3 NEVER yields matched / period_compliant; verifiable v3 DOES!
+      const selfDeclItem = byCanvas.get(taskSelfDeclaredOnlyV3.cid)!;
+      assert.equal(selfDeclItem.declared_baseline, "v3");
+      assert.equal(selfDeclItem.baseline_status, "unverified_missing_version", "仅自述 v3 无实际引用必须保持未核实");
+      assert.equal(selfDeclItem.delivery_verdict, "accepted");
+      assert.equal(selfDeclItem.period_compliant, false, "仅自述 v3 绝不能计入本期达标");
+
+      const verifiedV3Item = byCanvas.get(taskVerifiedV3.cid)!;
+      assert.equal(verifiedV3Item.baseline_status, "matched", "真实固定版本引用 v3 应匹配冻结基线");
+      assert.equal(verifiedV3Item.delivery_verdict, "accepted");
+      assert.equal(verifiedV3Item.period_compliant, true);
+
+      assert.equal(byCanvas.get(taskFindingNeedsHuman.cid)!.delivery_verdict, "needs_human");
       assert.ok(byCanvas.has(taskProjB.cid), "全局身份应同时可见项目 A 与项目 B");
 
       // Zero writes verified!
@@ -595,6 +667,50 @@ if (!testDatabaseUrl) {
         .update(JSON.stringify(await sql`SELECT id, target_json, change_revision FROM canvases ORDER BY id`))
         .digest("hex");
       assert.equal(afterSummaryHash, beforeSummaryHash, "只读交付摘要严禁改写任何画布或历史记录");
+
+      // Review #1: Same-project synthetic identity with ONLY tasks:read (NO assets:read, findings:read, projects:read, admin)
+      // MUST NOT leak asset citations, catalog versions, findings, project display names, or platform ops state on EITHER route!
+      const projATasksOnlyTok = generateToken();
+      const [projATasksOnlyRow] = await sql`
+        INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
+        VALUES ('project-a-tasks-only', ${projectA}, ${projATasksOnlyTok.prefix}, ${projATasksOnlyTok.hash}, ${["tasks:read"]})
+        RETURNING id`;
+      const projATasksOnlyHeaders = { authorization: `Bearer ${projATasksOnlyTok.plaintext}` };
+
+      for (const routeUrl of [`/projects/${projectA}/delivery-summary`, "/delivery-summary"]) {
+        const res = await app.inject({ method: "GET", url: routeUrl, headers: projATasksOnlyHeaders });
+        assert.equal(res.statusCode, 200, `${routeUrl}: ${res.payload}`);
+        const body = res.json() as DeliverySummaryResponse;
+        assert.deepEqual(body.source_access, {
+          assets_readable: false,
+          findings_readable: false,
+          platform_ops_readable: false,
+        });
+        assert.equal(body.shared_blockers.length, 0);
+        assert.ok(body.items.every((item) => item.project_id === projectA));
+        assert.ok(body.items.every((item) => item.actual_citation.citations.length === 0));
+        assert.ok(body.items.every((item) => item.actual_citation.logical_key === null && item.actual_citation.version === null));
+        assert.ok(body.items.every((item) => item.catalog_latest.current_version === null && item.catalog_latest.logical_key === null));
+        assert.ok(body.items.every((item) => item.verdict_sources.every((s) => s.kind !== "finding_verify")));
+        const serialized = JSON.stringify(body);
+        assert.equal(serialized.includes("Project Alpha Delivery"), false, "缺 projects:read 不得暴露项目名称");
+        assert.equal(serialized.includes("release/other.md"), false, "缺 assets:read 不得暴露未声明的引用文件名");
+        assert.equal(serialized.includes("Secret Finding"), false, "缺 findings:read 不得暴露 Finding 信息");
+
+        const map = new Map(body.items.map((i) => [i.canvas_id, i]));
+        assert.equal(map.get(taskMatched.cid)!.baseline_status, "unverified_missing_version");
+        assert.match(map.get(taskMatched.cid)!.baseline_reason, /assets:read/);
+        assert.equal(map.get(taskVerifiedV3.cid)!.baseline_status, "unverified_missing_version");
+        assert.equal(map.get(taskVerifiedV3.cid)!.delivery_verdict, "insufficient_evidence", "缺 findings:read 不得通过 Finding 暴露 accepted");
+        assert.equal(map.get(taskVerifiedV3.cid)!.period_compliant, false);
+        assert.equal(map.get(taskFindingNeedsHuman.cid)!.delivery_verdict, "insufficient_evidence", "缺 findings:read 不得暴露 needs_human Finding");
+        assert.match(map.get(taskFindingNeedsHuman.cid)!.verdict_reason, /findings:read/);
+      }
+
+      // Revoking the tasks:read-only token MUST return 401 on BOTH routes!
+      await sql`UPDATE api_tokens SET revoked_at = now() WHERE id = ${projATasksOnlyRow.id}::uuid`;
+      assert.equal((await app.inject({ method: "GET", url: `/projects/${projectA}/delivery-summary`, headers: projATasksOnlyHeaders })).statusCode, 401);
+      assert.equal((await app.inject({ method: "GET", url: "/delivery-summary", headers: projATasksOnlyHeaders })).statusCode, 401);
 
       // Project-B-only api_token requests the EXACT SAME /delivery-summary URL -> MUST ONLY return Project B!
       const projBSummaryRes = await app.inject({

@@ -194,7 +194,7 @@ export const ManualTriggerAutomationRuleBodySchema = z.object({
 export type ManualTriggerAutomationRuleBody = z.infer<typeof ManualTriggerAutomationRuleBodySchema>;
 
 export interface DeliveryCitationEvidence {
-  source: "report_citation" | "job_shared_asset" | "task_result_declaration";
+  source: "report_citation" | "job_shared_asset";
   asset_id: string | null;
   logical_key: string | null;
   version: number | null;
@@ -220,6 +220,8 @@ export interface DeliverySummaryItem {
     target_version: string | null;
     source: "task_contract_delivery" | "task_contract_baseline" | "none";
   };
+  /** Self-declared baseline from task.result proposal; informational only and never used to satisfy baseline_status. */
+  declared_baseline: string | null;
   actual_citation: {
     asset_id: string | null;
     logical_key: string | null;
@@ -279,6 +281,12 @@ export interface SharedPlatformBlockerGroup {
   resumed_tasks: SharedBlockerTaskRef[];
 }
 
+export interface DeliverySummarySourceAccess {
+  assets_readable: boolean;
+  findings_readable: boolean;
+  platform_ops_readable: boolean;
+}
+
 export interface DeliverySummaryResponse {
   generated_at: string;
   scope: {
@@ -286,6 +294,7 @@ export interface DeliverySummaryResponse {
     project_id: string | null;
     delivery_batch: string | null;
   };
+  source_access: DeliverySummarySourceAccess;
   counts: {
     total_tasks: number;
     period_compliant: number;

@@ -293,8 +293,8 @@ test("#1689 Phase 2 基线冻结反例：目录上传 v3 不影响 v2 达标，�
   const missingAssetIdentity = evaluateTaskBaselineStatus({
     expected: expectedA2,
     citations: [{
-      source: "task_result_declaration", asset_id: null, logical_key: null,
-      version: null, version_label: "v2", source_id: "art-legacy", job_id: "job-legacy", created_at: "2026-12-18T10:00:00Z",
+      source: "report_citation", asset_id: null, logical_key: null,
+      version: 2, version_label: "v2", source_id: "cit-legacy", job_id: null, created_at: "2026-12-18T10:00:00Z",
     }],
     catalogById,
     catalogByKey,
@@ -321,6 +321,55 @@ test("#1689 Phase 2 基线冻结反例：目录上传 v3 不影响 v2 达标，�
     catalogByKey,
   });
   assert.equal(noBaseline.baseline_status, "unverified_missing_baseline");
+
+  // 7. Review #2 P1 negative case: legacy baseline "v3" + self-declared "v3" ONLY (no verifiable citation)
+  //    MUST stay unverified_missing_version and MUST NOT count as matched/period_compliant!
+  const expectedLegacyV3 = {
+    declared: true,
+    target_asset_id: null,
+    object_key: null,
+    target_version: "v3",
+    source: "task_contract_baseline" as const,
+  };
+  const selfDeclaredOnly = evaluateTaskBaselineStatus({
+    expected: expectedLegacyV3,
+    citations: [],
+    catalogById,
+    catalogByKey,
+    declaredBaseline: "v3",
+  });
+  assert.equal(selfDeclaredOnly.baseline_status, "unverified_missing_version");
+  assert.match(selfDeclaredOnly.baseline_reason, /自述版本不参与基线匹配/);
+
+  // 8. Review #2 positive case: legacy baseline "v3" + real verifiable fixed-version citation v3 -> matched!
+  const realVerifiableV3 = evaluateTaskBaselineStatus({
+    expected: expectedLegacyV3,
+    citations: [{
+      source: "report_citation", asset_id: assetA, logical_key: "spec-A.md",
+      version: 3, version_label: "v3", source_id: "cit-v3", job_id: null, created_at: "2026-12-19T11:00:00Z",
+    }],
+    catalogById,
+    catalogByKey,
+    declaredBaseline: "v3",
+  });
+  assert.equal(realVerifiableV3.baseline_status, "matched");
+
+  // 9. Review #1 scope gating: assetsReadable=false MUST NOT leak catalog or citation details.
+  const withoutAssetsScope = evaluateTaskBaselineStatus({
+    expected: expectedA2,
+    citations: [{
+      source: "report_citation", asset_id: assetA, logical_key: "spec-A.md",
+      version: 2, version_label: "v2", source_id: "cit-1", job_id: null, created_at: "2026-12-19T10:00:00Z",
+    }],
+    catalogById,
+    catalogByKey,
+    assetsReadable: false,
+  });
+  assert.equal(withoutAssetsScope.baseline_status, "unverified_missing_version");
+  assert.equal(withoutAssetsScope.actual_citation.citations.length, 0);
+  assert.equal(withoutAssetsScope.actual_citation.logical_key, null);
+  assert.equal(withoutAssetsScope.catalog_latest.current_version, null);
+  assert.match(withoutAssetsScope.baseline_reason, /assets:read/);
 });
 
 test("#1689 Comment 2 合成验收：同批 v2 三项分别显示「已验收」「证据不足」「不满足」", () => {
@@ -398,6 +447,28 @@ test("#1689 Comment 2 合成验收：同批 v2 三项分别显示「已验收」
     planAttestationPending: false,
   });
   assert.equal(findingWithoutGoalReview.delivery_verdict, "insufficient_evidence");
+
+  // Review #1 scope gating: findingsReadable=false MUST NOT leak confirmed or needs_human findings.
+  const withoutFindingsScope = evaluateTaskDeliveryVerdict({
+    expectedCriteriaIds: [],
+    goalReviews: [],
+    goalReviewBlockedReasons: [],
+    taskResults: [],
+    findings: [
+      { id: "f-secret-1", verify_status: "needs_human", severity: "critical" },
+      { id: "f-secret-2", verify_status: "confirmed", severity: "high" },
+    ],
+    jobs: [{ id: "job-5", type: "hub_reason", status: "succeeded", error: null }],
+    rootStatus: "succeeded",
+    hubPaused: false,
+    hubPausedReason: null,
+    planAttestationPending: false,
+    findingsReadable: false,
+  });
+  assert.equal(withoutFindingsScope.delivery_verdict, "insufficient_evidence");
+  assert.equal(withoutFindingsScope.needs_human_reason, null);
+  assert.equal(withoutFindingsScope.verdict_sources.some((s) => s.kind === "finding_verify"), false);
+  assert.match(withoutFindingsScope.verdict_reason, /findings:read/);
 });
 
 test("#1689 Phase 2 共同平台阻塞归并：平台恢复后明确区分已恢复推进与仍受阻任务", () => {

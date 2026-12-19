@@ -44,7 +44,6 @@ export interface BaselineEvaluationResult {
 const CITATION_SOURCE_RANK: Record<DeliveryCitationEvidence["source"], number> = {
   report_citation: 0,
   job_shared_asset: 1,
-  task_result_declaration: 2,
 };
 
 function sortCitations(citations: readonly DeliveryCitationEvidence[]): DeliveryCitationEvidence[] {
@@ -97,16 +96,25 @@ function matchesExpectedAsset(expected: ExpectedBaselineInput, citation: Deliver
 
 /**
  * Evaluate material version compliance strictly against the task's frozen expected baseline.
+ * Only verifiable citations (report_citation, job_shared_asset) participate in matching;
+ * self-declared task.result baselines NEVER satisfy baseline_status='matched'.
  */
 export function evaluateTaskBaselineStatus(input: {
   expected: ExpectedBaselineInput;
   citations: readonly DeliveryCitationEvidence[];
   catalogById: ReadonlyMap<string, CatalogAssetSnapshot>;
   catalogByKey: ReadonlyMap<string, CatalogAssetSnapshot>;
+  /** True only when the caller holds assets:read permission to inspect shared assets & citations. */
+  assetsReadable?: boolean;
+  /** Informational self-declared baseline from task.result proposal; NEVER used for matching. */
+  declaredBaseline?: string | null;
 }): BaselineEvaluationResult {
-  const sorted = sortCitations(input.citations);
+  const assetsReadable = input.assetsReadable !== false;
+  const sorted = assetsReadable ? sortCitations(input.citations) : [];
   const expected = input.expected;
-  const catalogAsset = findCatalogAsset(expected, input.catalogById, input.catalogByKey);
+  const catalogAsset = assetsReadable
+    ? findCatalogAsset(expected, input.catalogById, input.catalogByKey)
+    : null;
   const expectedVersionNumeric = parseNumericVersionToken(expected.target_version);
   const expectedVersionCanonical = canonicalDeliveryVersionKey(expected.target_version);
 
@@ -141,11 +149,25 @@ export function evaluateTaskBaselineStatus(input: {
     };
   }
 
-  // 2. No recorded citations at all -> unverified_missing_version.
-  if (sorted.length === 0) {
+  // 1b. Caller lacks assets:read permission: fail closed without leaking whether citations/assets exist.
+  if (!assetsReadable) {
     return {
       baseline_status: "unverified_missing_version",
-      baseline_reason: "历史结果未固定资产或版本引用，保持未核实（不改写历史报告或 Plan 状态）。",
+      baseline_reason: "当前凭据缺少 assets:read 权限，未读取共享资产与版本引用，保持未核实（不表示引用或资产不存在）。",
+      actual_citation: makeActual(null),
+      catalog_latest,
+    };
+  }
+
+  // 2. No verifiable recorded citations at all -> unverified_missing_version.
+  // Self-declared task.result baseline never substitutes for verifiable actual citations.
+  if (sorted.length === 0) {
+    const declaredNote = input.declaredBaseline
+      ? `任务仅自述基线 ${input.declaredBaseline}，缺少可核对的共享资产或报告固定版本引用；自述版本不参与基线匹配，保持未核实。`
+      : "历史结果未固定资产或版本引用，保持未核实（不改写历史报告或 Plan 状态）。";
+    return {
+      baseline_status: "unverified_missing_version",
+      baseline_reason: declaredNote,
       actual_citation: makeActual(null),
       catalog_latest,
     };
@@ -208,18 +230,24 @@ export function evaluateTaskBaselineStatus(input: {
     };
   }
 
-  // Fallback when baseline declared a version string without pinning a specific shared asset.
-  const withVersion = sorted.filter((c) => canonicalDeliveryVersionKey(c.version ?? c.version_label) !== null);
+  // Fallback when baseline declared a version string without pinning a specific shared asset:
+  // ONLY verifiable citations carrying a fixed integer version from report_citation / job_shared_asset qualify.
+  const withVersion = sorted.filter(
+    (c) => (c.source === "report_citation" || c.source === "job_shared_asset")
+      && c.version !== null
+      && Number.isInteger(c.version)
+      && canonicalDeliveryVersionKey(c.version) !== null,
+  );
   if (withVersion.length === 0) {
     return {
       baseline_status: "unverified_missing_version",
-      baseline_reason: "历史结果未固定版本引用，保持未核实。",
+      baseline_reason: "缺少固定版本号的可核对资产或报告引用，保持未核实。",
       actual_citation: makeActual(sorted[0] ?? null),
       catalog_latest,
     };
   }
   const primary = withVersion[0];
-  const actualCanonical = canonicalDeliveryVersionKey(primary.version ?? primary.version_label)!;
+  const actualCanonical = canonicalDeliveryVersionKey(primary.version)!;
   if (actualCanonical === expectedVersionCanonical) {
     return {
       baseline_status: "matched",
@@ -267,6 +295,8 @@ export interface VerdictEvaluationInput {
   hubPaused: boolean;
   hubPausedReason: string | null;
   planAttestationPending: boolean;
+  /** True only when the caller holds findings:read permission; false omits Finding queries without implying absence. */
+  findingsReadable?: boolean;
 }
 
 export interface VerdictEvaluationResult {
@@ -350,9 +380,12 @@ export function evaluateTaskDeliveryVerdict(input: VerdictEvaluationInput): Verd
     };
   }
 
+  const findingsReadable = input.findingsReadable !== false;
+  const visibleFindings = findingsReadable ? input.findings : [];
+
   // 2. Check active human decision requirements.
   const waitingHumanJob = input.jobs.find((j) => j.status === "waiting_human");
-  const needsHumanFinding = input.findings.find((f) => f.verify_status === "needs_human");
+  const needsHumanFinding = visibleFindings.find((f) => f.verify_status === "needs_human");
   if (waitingHumanJob || input.hubPaused || needsHumanFinding || input.planAttestationPending) {
     const reasons: string[] = [];
     if (waitingHumanJob) {
@@ -440,10 +473,11 @@ export function evaluateTaskDeliveryVerdict(input: VerdictEvaluationInput): Verd
   }
 
   // 6. Security Finding independent verify path when no explicit contract acceptance criteria require goal_review.
-  const confirmedFindings = input.findings.filter((f) => f.verify_status === "confirmed");
-  const pendingFindings = input.findings.filter((f) => f.verify_status === "pending" || f.verify_status === "verifying");
+  const confirmedFindings = visibleFindings.filter((f) => f.verify_status === "confirmed");
+  const pendingFindings = visibleFindings.filter((f) => f.verify_status === "pending" || f.verify_status === "verifying");
   if (
-    input.expectedCriteriaIds.length === 0
+    findingsReadable
+    && input.expectedCriteriaIds.length === 0
     && !hasReviewScanGap
     && confirmedFindings.length > 0
     && pendingFindings.length === 0
@@ -462,9 +496,12 @@ export function evaluateTaskDeliveryVerdict(input: VerdictEvaluationInput): Verd
   }
 
   // 7. Fail closed: even if material version matches or task_result exists, lack of independent verification = insufficient_evidence.
+  const findingScopeHint = !findingsReadable
+    ? "（当前凭据缺少 findings:read 权限，未读取 Finding 来源，不表示不存在 Finding）"
+    : "";
   const reason = input.taskResults.length > 0
-    ? "已有任务声明但尚缺独立判据复核结果，不能仅凭版本相符或自述计为已验收。"
-    : "缺少独立验收证据或判据评审记录，保持证据不足。";
+    ? `已有任务声明但尚缺独立判据复核结果${findingScopeHint}，不能仅凭版本相符或自述计为已验收。`
+    : `缺少独立验收证据或判据评审记录${findingScopeHint}，保持证据不足。`;
   return {
     delivery_verdict: "insufficient_evidence",
     verdict_reason: reason,
