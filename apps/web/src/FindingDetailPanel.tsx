@@ -24,6 +24,7 @@ import { DISPOSITION_OPTIONS, SeverityBadge, StatusBadge, formatTime } from "./u
 import { FindingDispositionHistory } from "./FindingDispositionHistory";
 import { FindingVulnologyPanel } from "./FindingVulnologyPanel";
 import { DerivedFromFindingsSection } from "./components/DerivedFromFindingsSection";
+import { FindingControlCheckPanel } from "./ControlCheckDiagnosisPanel";
 import { FindingSharedAssets } from "./SharedAssetsPanel";
 import { useConfirmDialog } from "./components/ConfirmDialog";
 import { MotionDrawerShell } from "./components/interactions/ActionPrimitives";
@@ -572,6 +573,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                 )}
 
                 <FindingVulnologyPanel detail={detail} />
+                <FindingControlCheckPanel detail={detail} />
                 <section className="mt-6" aria-label="验证追踪">
                   <div className="mb-4 flex flex-wrap items-center gap-2">
                     <TreeStructure size={16} className="text-acc-400" />

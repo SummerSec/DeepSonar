@@ -3,6 +3,7 @@ import { attestPlanCriterion, CriterionBindingError, listFactPlanBindings } from
 import { loadCriterionSource } from "../plan-protocol/criterion-source.js";
 import { criterionEvidenceBudget } from "../plan-protocol/criterion-evidence.js";
 import { loadPlanGoalReviewOptions } from "../plan-protocol/goal-review-binding.js";
+import { loadFactDetailControlCheckDiagnosis } from "../../verify-control-check.js";
 import { audit } from "../../audit.js";
 import { sql } from "../../db.js";
 import { decodeCursor, encodeCursor, page } from "../../pagination.js";
@@ -345,8 +346,13 @@ export function registerCanvasFactRoutes(app: FastifyInstance): void {
       sql, id, String(fact.source_project_id), String(fact.id),
       usageBatch.byFactId.get(String(fact.id))!, usageBatch, evidenceBudget,
     );
+    const control_check_diagnosis = await loadFactDetailControlCheckDiagnosis(
+      sql,
+      { nodeId: String(fact.id), canvasId: id, projectId: String(fact.source_project_id), bodyJson: fact.body_json },
+      evidenceBudget,
+    );
     const { finding, job, source_project_id, quantities: _quantities, usage_evidence_kind: _kind, ...factBody } = fact;
-    return { fact: { ...factBody, usage }, finding, job, plan_criterion_source, plan_bindings, goal_review_options, trace: { nodes: traceNodes, edges: traceEdges } };
+    return { fact: { ...factBody, usage }, finding, job, plan_criterion_source, plan_bindings, goal_review_options, control_check_diagnosis, trace: { nodes: traceNodes, edges: traceEdges } };
   });
 
   app.patch("/canvases/:id/facts/:nodeId/verification", async (req, reply) => {

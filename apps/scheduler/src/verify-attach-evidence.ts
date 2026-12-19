@@ -123,6 +123,7 @@ export async function attachVerificationEvidence(
         limitations: ver.limitations ?? [],
         attempted_refutation: ver.attempted_refutation ?? [],
         ...(ver.vulnology ? { vulnology: ver.vulnology } : {}),
+        ...(ver.control_check ? { control_check: ver.control_check } : {}),
         source_job_id: String(job.id),
         source_role: String(job.type),
       },

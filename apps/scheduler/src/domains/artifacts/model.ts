@@ -129,7 +129,23 @@ export function factProposalToArtifact(fact: {
       statement: fact.verification.actual ?? fact.description,
       polarity: verificationPolarity(fact.verification.outcome),
     });
+    if (fact.verification.control_check) {
+      const firstControlRef = fact.verification.control_check.artifact_refs?.[0];
+      evidence.push({
+        kind: "control_check",
+        statement: fact.verification.control_check.actual,
+        polarity: verificationPolarity(fact.verification.control_check.outcome),
+        uri: firstControlRef?.uri,
+        sha256: firstControlRef?.sha256,
+      });
+    }
   }
+  const extensions: Record<string, Record<string, unknown>> = {
+    ...(input.extensions ?? {}),
+    ...(fact.verification?.control_check
+      ? { "verification.control_check": { ...fact.verification.control_check } }
+      : {}),
+  };
   return {
     kind: input.kind ?? ARTIFACT_KIND_OBSERVATION,
     schema_version: input.schema_version ?? ARTIFACT_SCHEMA_VERSION_DEFAULT,
@@ -137,7 +153,7 @@ export function factProposalToArtifact(fact: {
     claims,
     evidence,
     relations: input.relations ?? [],
-    extensions: input.extensions ?? {},
+    extensions,
     body: compact({
       title: fact.title,
       description: fact.description,
