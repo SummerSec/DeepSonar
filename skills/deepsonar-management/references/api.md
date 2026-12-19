@@ -130,7 +130,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | DELETE | /projects/:id/automation-rules/:ruleId | tasks:write | 删除触发规则；关联的历史不可变回执完整保留（`rule_id` 置空并保留 `rule_name_snapshot`） |
 | POST | /projects/:id/automation-rules/:ruleId/trigger | tasks:write | 人工显式放行重跑 `{reason, client_override_key?, delivery_batch?, object_key?, target_asset_id?, target_version?, check_item_key?}`；生成递增 `manual_override_seq` 独立回执，保留历史回执不可变，支持 `client_override_key` 失联重放查回 |
 | GET | /projects/:id/automation-receipts | tasks:read | 查询项目不可变触发回执流水；支持 `rule_id`/`outcome`/`trigger_kind`/`delivery_batch`/`limit` |
-| GET | /projects/:id/delivery-summary | tasks:read | 项目级严格只读交付基线核对摘要；按源前置校验 `projects:read`/`assets:read`/`findings:read`/平台运维权限并回传 `source_access`（缺权限跳过读取且不暗示不存在），仅凭归属到该次成功交付结果的可核对引用（成功 `task_reports` 引用或归属成功 Job 的 `job_shared_asset_versions`，排除任务自述与非归属/失败 Job 的背景挂载 `context_asset_bindings`）正交返回 `baseline_status`、`delivery_verdict`、目录新版非追溯提示及共同平台阻塞分层；支持 `delivery_batch`/`baseline_status`/`delivery_verdict`/`search`/`limit` |
+| GET | /projects/:id/delivery-summary | tasks:read | 项目级严格只读交付基线核对摘要；按源前置校验 `projects:read`/`assets:read`/`findings:read`/平台运维权限并回传 `source_access`（缺权限跳过读取且不暗示不存在），仅凭明确绑定到本次交付/验收结果的成功报告引用（`task_reports`/`finding_reports` 下的 `report_asset_citations` 且 `asset_citations_recorded=true`）判定基线；全部 `job_shared_asset_versions` 挂载、未绑定旧报告与任务自述均隔离在 `context_asset_bindings`/`declared_baseline` 仅作背景展示；支持 `delivery_batch`/`baseline_status`/`delivery_verdict`/`search`/`limit` |
 | GET | /delivery-summary | tasks:read | 全局/当前授权范围只读交付摘要；沿用按源权限核对与 `project-scope.ts` 隔离，项目级 token 自动收窄到所属项目且不读取平台运维来源，传跨项目 `project_id` 返回 `403 PROJECT_MISMATCH` |
 
 ### 共享资产

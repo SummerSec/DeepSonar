@@ -554,7 +554,7 @@ function DeliverySummaryRow({
           )}
           {item.context_asset_bindings && item.context_asset_bindings.length > 0 && (
             <div>
-              <strong>其他运行挂载背景（不参与基线达标匹配）：</strong>
+              <strong>作业挂载与未绑定报告背景（不参与基线达标匹配）：</strong>
               <span className="da-mono">
                 {item.context_asset_bindings
                   .map((b) => `${b.logical_key ?? b.asset_id ?? "资产"} ${b.version_label ?? ""}`.trim())
