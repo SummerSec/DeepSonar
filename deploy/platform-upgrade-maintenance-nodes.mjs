@@ -54,7 +54,9 @@ export function maintenanceNodes({inventory, registeredWorkerIds, transport, run
           const expectedSrcEgress = expectedSourceOpensandboxEgressImagesByNode?.[node.id];
           const expectedSrcCfgSha = expectedSourceOpensandboxConfigSha256sByNode?.[node.id];
           const restoreBackupGen = restoreOpensandboxBackupByNode ? restoreOpensandboxBackupByNode[node.id] : restoreOpensandboxBackupFromGeneration;
+          const identity = saved.opensandbox?.workerSourceVolumes?.[node.id];
           await runner.prepareWorker({...common, generationToken: saved.workerToken,
+            ...(identity ? {sourceVolume: { identity, configSha256: saved.opensandbox.workerSourceConfigSha256s[node.id] }} : {}),
             workerScript, workerContract, workerScriptSha256: hash(workerScript), workerContractSha256: hash(workerContract),
             ...(nodeOsImage ? {opensandboxImage: nodeOsImage} : {}),
             ...(nodeExecdImage ? {opensandboxExecdImage: nodeExecdImage} : {}),

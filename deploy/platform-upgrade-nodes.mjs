@@ -57,8 +57,10 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     catch { throw new Error("managed node Docker operation failed; target remains fenced"); }
   });
   const archiveMaxBytes = 64 * 1024 * 1024;
+  const archiveLimitError = () => Object.assign(new Error("worker opensandbox backup exceeds 64 MiB"), {code: "ARCHIVE_TOO_LARGE"});
   const runBinary = testDependencies.runBinary ?? ((args, input) => {
     const result = spawnSync("docker", args, { input, timeout: 180_000, maxBuffer: archiveMaxBytes });
+    if (args.includes("-czf") && result.stdout?.length > archiveMaxBytes) throw archiveLimitError();
     if (result.error || result.status !== 0) throw new Error("managed node Docker operation failed; target remains fenced");
     return result.stdout;
   });
@@ -153,7 +155,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
   };
   const verifyWorkerArchive = (helperImage, bytes, expectedSha, preflight = false) => {
     if (!Buffer.isBuffer(bytes) || !bytes.length) throw new Error("worker opensandbox backup archive is empty");
-    if (bytes.length > archiveMaxBytes) throw new Error("worker opensandbox backup exceeds 64 MiB");
+    if (bytes.length > archiveMaxBytes) throw archiveLimitError();
     const digest = sha(bytes);
     if (expectedSha !== undefined && digest !== expectedSha) throw new Error("worker opensandbox backup sha256 mismatch");
     const listing = runBinary([
@@ -180,6 +182,27 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     const bytes = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
     const backupSha = verifyWorkerArchive(helperImage, bytes, undefined, preflight);
     return { bytes, backupSha };
+  };
+  // A stopped, never-replaced source instance can be resumed only with a
+  // matching pre-drain identity and a newly verified, unchanged volume.
+  const sourceVolumeIdentity = () => {
+    if (osMounts.length !== 1 || !/^[a-f0-9]{64}$/.test(beforeOpenSandbox?.Id ?? "")
+      || !beforeOpenSandbox.State?.StartedAt) return null;
+    return sha(JSON.stringify([beforeOpenSandbox.Id, beforeOpenSandbox.State.StartedAt,
+      beforeOpenSandbox.Config.Image, workerMountSpec(osMounts[0], true), osMounts[0].Source]));
+  };
+  const stoppedSourceMatches = () => beforeOpenSandbox?.State?.Status === "exited"
+    && beforeOpenSandbox.State.Running === false && Boolean(request.sourceVolume?.identity)
+    && sourceVolumeIdentity() === request.sourceVolume.identity;
+  const volumeDigest = () => {
+    const digest = runBinary([
+      "run", "--rm", "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL",
+      "--security-opt=no-new-privileges", "--pids-limit=64", "--memory=256m",
+      "--mount", workerMountSpec(osMounts[0], true), "--entrypoint=/bin/bash", helperImage,
+      "-o", "pipefail", "-c", "tar --sort=name -cf - -C /opensandbox-data . | sha256sum",
+    ]).toString().trim().split(/\s+/)[0];
+    if (!/^[a-f0-9]{64}$/.test(digest)) throw new Error("worker source volume digest unavailable");
+    return digest;
   };
   const resolveWorkerActualConfigSource = async () => {
     let configSource = null;
@@ -264,6 +287,8 @@ export async function remoteNodeAction(request, testDependencies = {}) {
       generation,
       binding_hash: binding,
       inventory_binding_hash: inventoryBindingHash,
+      source_volume_identity: request.opensandboxImage && actual.containerImage !== request.opensandboxImage
+        ? sourceVolumeIdentity() : null,
       opensandbox_image: actual.containerImage,
       opensandbox_execd_image: actual.execdImage,
       opensandbox_egress_image: actual.egressImage,
@@ -552,7 +577,24 @@ export async function remoteNodeAction(request, testDependencies = {}) {
           if (!origMeta || origMeta.generation !== request.restoreOpensandboxBackupFromGeneration || origMeta.binding_hash !== binding) {
             throw new Error("worker opensandbox rollback backup binding mismatch");
           }
-          if (origMeta.kind === "unchanged") {
+          if (origMeta.kind === "capture_failed") {
+            const exists = async file => fs.lstat(path.join(sourceDir, file)).then(() => true).catch(error => {
+              if (error.code === "ENOENT") return false;
+              throw error;
+            });
+            if (!stoppedSourceMatches() || !["over_limit", "capture_error"].includes(origMeta.reason)
+              || origMeta.inventory_binding_hash !== inventoryBindingHash
+              || origMeta.source_identity !== request.sourceVolume.identity
+              || origMeta.previous_opensandbox_image !== request.opensandboxImage
+              || beforeOpenSandbox.Config.Image !== request.opensandboxImage
+              || request.restoreOpensandboxConfigFromGeneration !== origMeta.generation
+              || evidence.opensandbox_config_sha256 !== request.sourceVolume.configSha256
+              || origMeta.source_config_sha256 !== request.sourceVolume.configSha256
+              || await exists("node.json") || await exists("compose.json")
+              || await exists("opensandbox-data.tar.gz") || volumeDigest() !== origMeta.volume_sha256) {
+              throw new Error("worker capture failure does not prove unchanged stopped source");
+            }
+          } else if (origMeta.kind === "unchanged") {
             if (origMeta.opensandbox_image !== request.opensandboxImage || beforeOpenSandbox?.Config?.Image !== request.opensandboxImage) {
               throw new Error("worker opensandbox rollback unchanged receipt contradicts running container image");
             }
@@ -591,6 +633,9 @@ export async function remoteNodeAction(request, testDependencies = {}) {
           if (existingBackup.generation !== generation || existingBackup.binding_hash !== binding) {
             throw new Error("worker opensandbox backup binding mismatch");
           }
+          if (existingBackup.kind === "capture_failed") {
+            throw new Error("worker backup capture failed; resume rollback before a new upgrade");
+          }
           if (existingBackup.kind === "unchanged") {
             if (existingBackup.opensandbox_image !== request.opensandboxImage) throw new Error("worker opensandbox backup binding mismatch");
           } else if (existingBackup.kind === "no_volume") {
@@ -606,7 +651,25 @@ export async function remoteNodeAction(request, testDependencies = {}) {
           }
         } else if (beforeOpenSandbox && beforeOpenSandbox.Config?.Image && beforeOpenSandbox.Config.Image !== request.opensandboxImage) {
           if (osMounts.length === 1) {
-            const { bytes, backupSha } = captureWorkerArchive();
+            let captured;
+            try { captured = captureWorkerArchive(); } catch (error) {
+              // Only a first, read-only capture can issue this receipt. It can
+              // never authorize a candidate start, even on a same-generation retry.
+              if (!metadata && stoppedSourceMatches() && workerConfigSourceBackup
+                && workerConfigSourceBackup.meta.source_config_sha256 === request.sourceVolume.configSha256) {
+                const receipt = {
+                  kind: "capture_failed", reason: error.code === "ARCHIVE_TOO_LARGE" ? "over_limit" : "capture_error",
+                  generation, binding_hash: binding, inventory_binding_hash: inventoryBindingHash,
+                  source_identity: request.sourceVolume.identity, source_config_sha256: request.sourceVolume.configSha256,
+                  previous_opensandbox_image: beforeOpenSandbox.Config.Image, volume_sha256: volumeDigest(),
+                };
+                await privateWrite(path.join(directory, "opensandbox-config-source.toml"), workerConfigSourceBackup.bytes);
+                await privateWrite(path.join(directory, "opensandbox-config-backup.json"), JSON.stringify(workerConfigSourceBackup.meta));
+                await privateWrite(backupMetaPath, JSON.stringify(receipt));
+              }
+              throw error;
+            }
+            const { bytes, backupSha } = captured;
             await privateWrite(backupFilePath, bytes);
             await privateWrite(backupMetaPath, JSON.stringify({
               kind: "backup",

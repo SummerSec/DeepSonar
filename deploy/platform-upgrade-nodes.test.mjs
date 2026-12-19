@@ -494,7 +494,12 @@ test("#1695 only a Server change samples the compressed volume before stopping t
     initialOpenSandboxImage: source, opensandboxConfigPath: "config.toml",
     opensandboxMounts: [{ Type: "volume", Name: "isolated-data", Destination: "/var/lib/opensandbox" }],
     onBinaryRun(args, input) {
-      assert.ok(args.includes("--pull=never") && args.includes("--network=none"));
+      assert.ok(args.includes("--network=none"));
+      if (f.rows()[0].State.Running) assert.ok(args.includes("--pull=never"));
+      if (args.includes("--entrypoint=/bin/bash")) {
+        assert.ok(args[args.indexOf("--mount") + 1].endsWith(",readonly"));
+        return execFileSync("bash", ["-o", "pipefail", "-c", args.at(-1).replace("/opensandbox-data", ".")], { cwd: volume });
+      }
       if (args.includes("-tzf")) return execFileSync("tar", ["-tzf", "-"], { input });
       assert.ok(args.includes("-czf") && args[args.indexOf("--mount") + 1].endsWith(",readonly"));
       const bytes = execFileSync("tar", ["-czf", "-", "-C", volume, "."], { maxBuffer: 80 * 1024 * 1024 });
@@ -512,7 +517,9 @@ test("#1695 only a Server change samples the compressed volume before stopping t
   await inspect(source);
   assert.equal(sizes.length, 0);
   writePayload(63);
-  assert.equal((await inspect(target)).opensandbox_image, source);
+  f.rows()[0].State.StartedAt = "2026-12-19T01:00:00Z";
+  const preflight = await inspect(target);
+  assert.equal(preflight.opensandbox_image, source);
   writePayload(65);
   const digest = () => createHash("sha256").update(readFileSync(db)).digest("hex");
   const before = digest();
@@ -522,6 +529,70 @@ test("#1695 only a Server change samples the compressed volume before stopping t
   assert.ok(f.rows().every(row => row.State.Running));
   assert.equal(f.calls.some(args => args.includes("stop") || args.includes("up")), false);
   await assert.rejects(stat(join(f.directory, ".upgrade")), { code: "ENOENT" });
+
+  // Use the earlier, successful inspection. The volume grew before drain.
+  const bound = { ...workerRequest, opensandboxExecdImage: preflight.opensandbox_execd_image,
+    opensandboxEgressImage: preflight.opensandbox_egress_image,
+    sourceVolume: { identity: preflight.source_volume_identity, configSha256: preflight.opensandbox_config_sha256 } };
+  await f.runner.fence({ id: "fixture", generation });
+  f.rows()[0].State.Status = "exited";
+  await assert.rejects(f.runner.prepareWorker({ ...bound, opensandboxImage: target }), /exceeds 64 MiB/);
+  const receipt = JSON.parse(await readFile(join(f.directory, ".upgrade", generation, "opensandbox-backup.json"), "utf8"));
+  assert.equal(receipt.kind, "capture_failed");
+  assert.equal(receipt.reason, "over_limit");
+  const restore = () => f.runner.prepareWorker({ ...bound, generation: "22222222-2222-4222-8222-222222222222",
+    opensandboxImage: source, restoreOpensandboxBackupFromGeneration: generation, restoreOpensandboxConfigFromGeneration: generation });
+  f.rows()[0].State.StartedAt = "2026-12-19T01:01:00Z";
+  await assert.rejects(restore(), /unchanged stopped source/);
+  f.rows()[0].State.StartedAt = "2026-12-19T01:00:00Z";
+  await assert.rejects(f.runner.prepareWorker({ ...bound, opensandboxImage: target }), /resume rollback/);
+  assert.equal(f.calls.some(args => args.includes("up")), false);
+  await restore();
+  assert.ok(f.rows().every(row => row.State.Running));
+  assert.equal(digest(), before);
+});
+
+test("#1695 transient capture error cannot be treated as oversize or authorize a changed volume", async t => {
+  const source = "docker.io/opensandbox/server@sha256:" + "1".repeat(64);
+  const target = "docker.io/opensandbox/server@sha256:" + "2".repeat(64);
+  let failCapture = false;
+  let volumeHash = "a".repeat(64);
+  const f = await fixture("worker", {
+    initialOpenSandboxImage: source, opensandboxConfigPath: "config.toml",
+    opensandboxMounts: [{ Type: "volume", Name: "worker-data", Destination: "/var/lib/opensandbox" }],
+    onBinaryRun(args) {
+      if (args.includes("--entrypoint=/bin/bash")) return Buffer.from(volumeHash + "  -");
+      if (args.includes("-tzf")) return Buffer.from("./opensandbox.db\n");
+      assert.ok(args.includes("-czf"));
+      if (failCapture) throw new Error("transient read error");
+      return Buffer.from("sample");
+    },
+  });
+  t.after(f.cleanup);
+  await writeFile(join(f.directory, "config.toml"), [
+    "[runtime]", `execd_image = "docker.io/opensandbox/execd@sha256:${"3".repeat(64)}"`,
+    "[egress]", `image = "ghcr.io/summersec/deepsonar-egress@sha256:${"4".repeat(64)}"`,
+  ].join("\n"));
+  f.rows()[0].State.StartedAt = "2026-12-19T01:00:00Z";
+  const initial = await f.runner.inspectSource({ id: "fixture", generation, opensandboxImage: target });
+  await f.runner.fence({ id: "fixture", generation });
+  f.rows()[0].State.Status = "exited";
+  const bound = { ...workerRequest, opensandboxExecdImage: initial.opensandbox_execd_image,
+    opensandboxEgressImage: initial.opensandbox_egress_image,
+    sourceVolume: { identity: initial.source_volume_identity, configSha256: initial.opensandbox_config_sha256 } };
+  failCapture = true;
+  await assert.rejects(f.runner.prepareWorker({ ...bound, opensandboxImage: target }), /transient read error/);
+  const dir = join(f.directory, ".upgrade", generation);
+  assert.equal(JSON.parse(await readFile(join(dir, "opensandbox-backup.json"), "utf8")).reason, "capture_error");
+  const restore = () => f.runner.prepareWorker({ ...bound, generation: "22222222-2222-4222-8222-222222222222",
+    opensandboxImage: source, restoreOpensandboxBackupFromGeneration: generation, restoreOpensandboxConfigFromGeneration: generation });
+  volumeHash = "b".repeat(64);
+  await assert.rejects(restore(), /unchanged stopped source/);
+  volumeHash = "a".repeat(64);
+  await writeFile(join(dir, "node.json"), "{}");
+  await assert.rejects(restore(), /unchanged stopped source/);
+  assert.equal(f.calls.some(args => args.includes("up")), false);
+  assert.ok(f.rows().every(row => !row.State.Running));
 });
 
 test('worker preparation syncs OpenSandbox execd and egress config via generation overlay, pre-pulls both digests, binds rollback to node actual pre-upgrade source (not old scheduler default), and rejects unsupported or drifted sources before stop', async () => {

@@ -1186,7 +1186,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 ### IR-003 OpenSandbox 与 Worker Node
 
-受管远端 Worker 切换 OpenSandbox Server 且已有持久卷时，在暂停领取前只读试打包。试打包失败或压缩后超过 64 MiB 时拒绝继续。试打包不产生可用于回滚的备份，停机后仍须重新捕获并核验（#1695）。
+受管远端 Worker 切换 OpenSandbox Server 且已有持久卷时，在暂停领取前只读试打包。试打包失败或压缩后超过 64 MiB 时拒绝继续。试打包不产生可用于回滚的备份，停机后仍须重新捕获并核验。若首次正式捕获失败，只有在原容器、卷、配置和未启动目标的证据齐全时，才允许不覆盖卷而恢复原服务（#1695）。
 
 - **规范要求**：Scheduler 必须通过受治理 OpenSandbox/Worker Node adapter 创建、监视、取消和清理 Sandbox；节点注册、heartbeat、endpoint、capacity 和 sandbox lease 必须写入 Worker registry，Scheduler 不得把 Worker 当作第二状态真相。
 - **决策来源**：执行资源可能远程、多副本或短暂不可用，控制面需要可替换 adapter 和持久节点目录。
