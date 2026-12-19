@@ -128,7 +128,7 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 | --- | --- | --- | --- | --- |
 | **Pi Coding Agent**（`@earendil-works/pi-coding-agent` 及 `@earendil-works/pi-*`） | https://github.com/earendil-works/pi | `1.10.0` | 受治理 Agent CLI 执行器（支持 RPC、Control API 与扩展） | `MIT` |
 | **DeepSeek Harness (DSH)**（`@deepseek-ai/dsh` 及系列子包） | https://github.com/deepseek-ai/deepseek-harness | `0.2.2-rc.1` | 受治理 Agent CLI 执行器（JSON-RPC、Skill、PTC 与子代理运行时） | `MIT` |
-| **pi-web-access** | https://github.com/nicobailon/pi-web-access | `0.29.0` | Pi 审计/Kali 运行时扩展（网页检索与内容抓取，需显式开启 egress） | `MIT` |
+| **pi-web-access** | https://github.com/nicobailon/pi-web-access | `0.49.0` | Pi 审计/Kali 运行时扩展（网页检索与内容抓取，需显式开启 egress） | `MIT` |
 | **pi-observational-memory** | https://github.com/elpapi42/pi-observational-memory | `3.1.4` | Pi 观测记忆与上下文压缩扩展（经 DeepSonar 受审 wrapper 接入 Gateway） | `MIT` |
 | **Claude Code**（`@anthropic-ai/claude-code`） | https://www.npmjs.com/package/@anthropic-ai/claude-code | `2.1.312` | 受治理 Agent CLI 执行器（**非开源，适用 Anthropic 商业许可条款**） | `Commercial`（`SEE LICENSE IN README.md`） |
 
@@ -142,13 +142,13 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 
 | 组件 / 工具 | 上游仓库或官网 | 钉选版本 / 来源 | 用途 | 许可证 |
 | --- | --- | --- | --- | --- |
-| **fd** | https://github.com/sharkdp/fd | `10.3.0`（[`deploy/Dockerfile.agent`](deploy/Dockerfile.agent)） | 快速文件检索（供 Pi 等工具使用，镜像内保留 `LICENSE-MIT` / `LICENSE-APACHE`） | `MIT OR Apache-2.0` |
+| **fd** | https://github.com/sharkdp/fd | `10.5.2`（[`deploy/Dockerfile.agent`](deploy/Dockerfile.agent)） | 快速文件检索（供 Pi 等工具使用，镜像内保留 `LICENSE-MIT` / `LICENSE-APACHE`） | `MIT OR Apache-2.0` |
 | **ripgrep (`rg`)** | https://github.com/BurntSushi/ripgrep | `13.0.0-4+b2` / Debian & Kali `dpkg` | 高性能代码全文正则搜索 | `MIT OR Unlicense` |
 | **jq** | https://github.com/jqlang/jq | `1.6-2.1+deb12u3` / `dpkg` | 结构化 JSON 处理与协议校验 | `MIT` |
-| **uv** | https://github.com/astral-sh/uv | `0.11.32` | Python 版本与包管理工具 | `Apache-2.0 OR MIT` |
+| **uv** | https://github.com/astral-sh/uv | `0.14.0` | Python 版本与包管理工具 | `Apache-2.0 OR MIT` |
 | **Python & python-build-standalone** | https://github.com/python/cpython · https://github.com/astral-sh/python-build-standalone | `3.10`–`3.14` | 多版本 Python 脚本与测试运行时 | `PSF-2.0` |
-| **Apache Maven** | https://github.com/apache/maven | `3.9.16` | Java 项目构建工具（`deepsonar-kali-minimal`） | `Apache-2.0` |
-| **Eclipse Temurin JDK** | https://github.com/adoptium/temurin-build | JDK `8` / `11` / `17` / `21`（按 OCI digest 钉选） | Java 运行时与编译环境（含 Ghidra / JADX / Apktool 依赖） | `GPL-2.0-only WITH Classpath-exception-2.0` |
+| **Apache Maven** | https://github.com/apache/maven | `3.10.3` | Java 项目构建工具（`deepsonar-kali-minimal`） | `Apache-2.0` |
+| **Eclipse Temurin JDK** | https://github.com/adoptium/temurin-build | JDK `8` / `11` / `17` / `25`（按 OCI digest 钉选） | Java 运行时与编译环境（含 Ghidra / JADX / Apktool 依赖） | `GPL-2.0-only WITH Classpath-exception-2.0` |
 | **Git / curl / file / unzip / xz-utils / binutils / ca-certificates** | Debian Bookworm & Kali 官方包仓库 | 见 `runtime-images.json` 与 `kali-minimal-runtime.json` | 源码检出、HTTP 客户端、文件识别、归档与二进制基础检查 | `GPL-2.0-only`、`curl`、`BSD-2-Clause`、`Info-ZIP`、`0BSD/LGPL-2.1+/GPL-2.0+`、`GPL-3.0-or-later`、`MPL-2.0` |
 | **Go / Rust & Cargo / build-essential / pkg-config** | Debian / Kali 官方包仓库 | `dpkg`（`deepsonar-kali-minimal`） | 常用多语言编译与 PoC 构建工具链 | `BSD-3-Clause`、`Apache-2.0 OR MIT`、`GPL-2.0-or-later` |
 | **netcat-openbsd / socat / OpenSSL / bind9-dnsutils / iproute2 / procps / sqlite3** | Kali 官方包仓库 | `dpkg`（`deepsonar-kali-minimal`） | 网络探测、TLS/协议调试、DNS 查询、进程与本地 SQLite 验证 | `BSD-3-Clause`、`GPL-2.0-only`、`Apache-2.0`、`MPL-2.0`、`GPL-2.0-or-later AND LGPL-2.1-or-later`、`blessing` |
@@ -159,8 +159,8 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 
 | 组件 / 工具 | 上游仓库 | 钉选版本 | 用途 | 许可证 |
 | --- | --- | --- | --- | --- |
-| **Ghidra** | https://github.com/NationalSecurityAgency/ghidra | `12.1.4` | 无头二进制反编译、反汇编与交叉引用分析 | `Apache-2.0` |
-| **REA CLI（`rea-agents`）** | https://github.com/morluto/rea | `6.4.0` | 面向 Agent 的本地二进制逆向 CLI（仅 CLI 模式，不启用 MCP） | `MIT`（并含其随包第三方声明） |
+| **Ghidra** | https://github.com/NationalSecurityAgency/ghidra | `12.2` | 无头二进制反编译、反汇编与交叉引用分析 | `Apache-2.0` |
+| **REA CLI（`rea-agents`）** | https://github.com/morluto/rea | `7.2.0` | 面向 Agent 的本地二进制逆向 CLI（仅 CLI 模式，不启用 MCP） | `MIT`（并含其随包第三方声明） |
 
 ### 4.3 移动端安全审计运行时（`deepsonar-mobile`）
 
@@ -168,20 +168,20 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 
 | 组件 / 工具 | 上游仓库或来源 | 钉选版本 | 用途 | 许可证 |
 | --- | --- | --- | --- | --- |
-| **JADX** | https://github.com/skylot/jadx | `1.5.6` | APK / DEX 反编译 CLI | `Apache-2.0` |
+| **JADX** | https://github.com/skylot/jadx | `1.5.7` | APK / DEX 反编译 CLI | `Apache-2.0` |
 | **Apktool** | https://github.com/iBotPeaches/Apktool | `3.0.3` | APK 资源解码与反汇编 | `Apache-2.0` |
 | **bundletool** | https://github.com/google/bundletool | `1.18.3` | Android App Bundle（AAB）解析工具 | `Apache-2.0` |
-| **apkeep** | https://github.com/EFForg/apkeep | `1.0.0` | APK 样本获取工具 | `MIT` |
-| **radare2** | https://github.com/radareorg/radare2 | `6.2.0` | 轻量级 ELF / `.so` 反汇编分析 | `LGPL-3.0-only` |
-| **rust_ASC** | https://github.com/MG1937/rust_ASC | `v0.1.1`（commit `236dd096669c`） | APK 类、Manifest 与交叉引用快速查询 CLI | `Apache-2.0`（注：内含 `MG1937/radguard` 子模块无独立许可证声明，覆盖范围未确认） |
-| **droidasc（ASC）** | https://github.com/MG1937/ASC | `0.1.1.post1` | APK 静态查询 Python 回退 CLI | `Apache-2.0` |
-| **Frida（`frida` / `frida-server` / `frida-tools`）** | https://github.com/frida/frida | `17.17.0` / `14.10.4` | 移动端动态插桩与设备伴随端 | `wxWindows Library Licence 3.1` |
+| **apkeep** | https://github.com/EFForg/apkeep | `1.1.0` | APK 样本获取工具 | `MIT` |
+| **radare2** | https://github.com/radareorg/radare2 | `6.2.6` | 轻量级 ELF / `.so` 反汇编分析 | `LGPL-3.0-only` |
+| **rust_ASC** | https://github.com/MG1937/rust_ASC | `v0.1.2-post1`（commit `0daddfb832b2`） | APK 类、Manifest 与交叉引用快速查询 CLI | `Apache-2.0`（注：内含 `MG1937/radguard` 子模块无独立许可证声明，覆盖范围未确认） |
+| **droidasc（ASC）** | https://github.com/MG1937/ASC | `0.1.2.post6` | APK 静态查询 Python 回退 CLI | `Apache-2.0` |
+| **Frida（`frida` / `frida-server` / `frida-tools`）** | https://github.com/frida/frida | `17.32.1` / `14.13.2` | 移动端动态插桩与设备伴随端 | `wxWindows Library Licence 3.1` |
 | **objection** | https://github.com/sensepost/objection | `1.12.5` | 基于 Frida 的移动应用运行时探测工具 | `GPL-3.0-only` |
 | **Androguard** | https://github.com/androguard/androguard | `4.1.4` | Android APK 静态分析 Python 库 | `Apache-2.0` |
 | **LIEF** | https://github.com/lief-project/LIEF | `1.0.0` | ELF / Mach-O / PE 二进制格式解析库 | `Apache-2.0` |
 | **libimobiledevice 工具集**（`libimobiledevice-utils`、`ideviceinstaller`、`libplist-utils`、`libusbmuxd-tools`） | https://github.com/libimobiledevice/libimobiledevice | Debian `apt` | iOS 设备通信、plist 解析与应用管理 | `LGPL-2.1-or-later` / `GPL-2.0-or-later` |
 | **ApkCheckPack** | https://github.com/moyuwa/ApkCheckPack | `20260618` | APK 加固壳与 SDK 指纹识别 CLI | `NOASSERTION`（上游未声明许可证） |
-| **Android SDK platform-tools (`adb`)** | https://dl.google.com/android/repository/platform-tools_r36.0.0-linux.zip | `36.0.0` | Android 设备调试协议客户端（**非开源**） | `Android SDK License` |
+| **Android SDK platform-tools (`adb`)** | https://dl.google.com/android/repository/platform-tools_r37.0.4-linux.zip | `37.0.4` | Android 设备调试协议客户端（**非开源**） | `Android SDK License` |
 
 ### 4.4 Chrome / V8 审计、测试与 Fuzz 运行时（`deepsonar-chrome-*`）
 
@@ -192,7 +192,7 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 | **Chromium** | https://chromium.googlesource.com/chromium/src | `151.0.7922.71-1~deb12u1`（Debian security snapshot） | 无头浏览器与 CDP 复现验证环境 | `BSD-3-Clause`（含多第三方组件许可） |
 | **V8** | https://chromium.googlesource.com/v8/v8.git | `15.1.206.10`（commit `792d9716fea4`） | 从源码构建 `d8` 与 `v8_json_libfuzzer` 验证目标 | `BSD-3-Clause` |
 | **depot_tools** | https://chromium.googlesource.com/chromium/tools/depot_tools.git | commit `921e61b35fbc` | 构建期 V8 源码检出与 `gn` / `gclient` 引导 | `BSD-3-Clause` |
-| **Playwright Core** | https://github.com/microsoft/playwright | `1.62.1` | CDP 浏览器自动化客户端 | `Apache-2.0` |
+| **Playwright Core** | https://github.com/microsoft/playwright | `1.66.1` | CDP 浏览器自动化客户端 | `Apache-2.0` |
 | **LLVM / Clang / LLD / compiler-rt / libFuzzer** | https://github.com/llvm/llvm-project | Debian `16.0.6` 与 `compiler-rt` commit `53d18800eda3` | C/C++ 静态分析、Sanitizer 与 libFuzzer 编译工具链 | `Apache-2.0 WITH LLVM-exception` |
 | **AFL++** | https://github.com/AFLplusplus/AFLplusplus | Debian snapshot `afl++` | 覆盖率引导模糊测试工具链 | `AGPL-3.0-or-later`（部分文件 `Apache-2.0`） |
 
@@ -203,7 +203,7 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 | 组件 / 工具 | 上游仓库或来源 | 钉选版本 / 提交 | 用途 | 许可证 |
 | --- | --- | --- | --- | --- |
 | **OpenHarmony Public SDK `hdc` & `libusb_shared.so`** | https://gitcode.com/openharmony/manifest.git · OpenHarmony `6.0-Release` Public SDK | `hdc 3.2.0b`（SDK `6.0.0.47`） | OpenHarmony 设备连接与调试协议（同时用于 `deepsonar-mobile`） | `Apache-2.0` |
-| **AFL++** | https://github.com/AFLplusplus/AFLplusplus | commit `c340a022e254`（基于 LLVM 19 源码编译） | OpenHarmony 动态模糊测试与 SanitizerCoverage 插桩（镜像保留 `LICENSE`） | `AGPL-3.0-or-later`（部分文件 `Apache-2.0`） |
+| **AFL++** | https://github.com/AFLplusplus/AFLplusplus | `v5.03c`（commit `dbaf11913c1b`，基于 LLVM 19 源码编译） | OpenHarmony 动态模糊测试与 SanitizerCoverage 插桩（镜像保留 `LICENSE`） | `AGPL-3.0-or-later`（部分文件 `Apache-2.0`） |
 | **LLVM 19 / Clang 19 / LLD 19** | https://github.com/llvm/llvm-project | `1:19.1.7-3~deb12u1` | 内存安全静态分析（`clang-tidy` / `scan-build`）与 ASan/UBSan/libFuzzer 编译 | `Apache-2.0 WITH LLVM-exception` |
 | **Sparse** | https://git.kernel.org/pub/scm/devel/sparse/sparse.git | Debian `apt` | C 语言语义与内核风格静态检查 | `MIT` |
 | **Cppcheck** | https://github.com/danmar/cppcheck | Debian `apt` | C/C++ 静态缺陷分析 | `GPL-3.0-or-later` |
