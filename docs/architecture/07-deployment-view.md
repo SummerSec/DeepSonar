@@ -64,7 +64,7 @@ flowchart TB
 - **服务访问边界**：Web 仅通过 Scheduler 访问管理接口；Scheduler 连接 PostgreSQL、Silo 和网关代理；`image-admission` 作为独立 Worker 连接同一 PostgreSQL 写入镜像扫描与准入状态，Scheduler 不通过 HTTP 调用它。
 - **沙箱与网络边界**：OpenSandbox 由 `docker-compose.opensandbox.prod.yml` overlay 加入，其管理 API 和凭据由部署环境注入。沙箱 `gateway` / `restricted` 网络由 Scheduler 创建，不能把 Compose 业务网络误当成任务 egress 策略。
 
-远端 Worker 停服后，先保存源配置、适用的持久卷备份及回执，再检查或拉取目标 `execd` 与 Egress。拉取失败时，标准回滚先确认源依赖可用，再按停机前绑定的配置摘要和该节点卷回执恢复。已准备的代次若缺失必要回执，同代重试不得重新采集现场作为原始备份（#1695）。[受管节点执行器](../../deploy/platform-upgrade-nodes.mjs)对首次写入、同代复核和回滚均使用 64 MiB 上限，配置与回执维持 1 MiB。读取归档时拒绝跟随符号链接，核对常规文件、长度、原代次和 SHA-256，再检查目录项与分阶段恢复结果。校验失败保持停机。
+远端 Worker 停服后，先保存源配置、适用的持久卷备份及回执，再检查或拉取目标 `execd` 与 Egress。拉取失败后即使还没有 `node.json`，同代重试也须先核对维护主机停机前记录的源配置字节摘要和两个镜像引用。标准回滚先确认源依赖可用，再按停机前绑定的配置摘要和该节点卷回执恢复。已准备的代次若缺失必要回执，同代重试不得重新采集现场作为原始备份（#1695）。[受管节点执行器](../../deploy/platform-upgrade-nodes.mjs)对首次写入、同代复核和回滚均使用 64 MiB 上限，配置与回执维持 1 MiB。读取归档时拒绝跟随符号链接，核对常规文件、长度、原代次和 SHA-256，再检查目录项与分阶段恢复结果。校验失败保持停机。
 
 远程执行使用 `docker-compose.worker.yml`：Worker Agent 注册、心跳并按控制面安排运行时；Scheduler 仍拥有 Job/Attempt、token、快照和 settlement。设备使用 `docker-compose.device-broker.yml` 的独立 rig，Broker 通过短期租约和 allowlist 访问设备，Compose 不给容器 USB passthrough 或 privileged 权限。
 

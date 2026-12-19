@@ -370,7 +370,10 @@ export async function remoteNodeAction(request, testDependencies = {}) {
             }
             baseSourceBytes = await readNonSymlink(configSourcePath);
             baseSourceSha = sha(baseSourceBytes);
-            if (baseSourceSha !== existingConfigMeta.source_config_sha256) {
+            const sourceText = baseSourceBytes.toString("utf8");
+            if (baseSourceSha !== existingConfigMeta.source_config_sha256
+              || parseOpenSandboxExecdImageFromToml(sourceText) !== existingConfigMeta.previous_opensandbox_execd_image
+              || parseOpenSandboxEgressImageFromToml(sourceText) !== existingConfigMeta.previous_opensandbox_egress_image) {
               throw new Error("worker opensandbox config backup integrity mismatch");
             }
             baseSourceExecdImage = existingConfigMeta.previous_opensandbox_execd_image;
@@ -378,19 +381,23 @@ export async function remoteNodeAction(request, testDependencies = {}) {
           } else {
             if (metadata) throw new Error("worker opensandbox config backup receipt missing after preparation");
             const actualSource = await resolveWorkerActualConfigSource();
-            if (request.expectedSourceOpensandboxExecdImage && actualSource.execdImage !== request.expectedSourceOpensandboxExecdImage) {
-              throw new Error("worker opensandbox actual execd digest disagrees with expected pre-upgrade source");
-            }
-            if (request.expectedSourceOpensandboxEgressImage && actualSource.egressImage !== request.expectedSourceOpensandboxEgressImage) {
-              throw new Error("worker opensandbox actual egress digest disagrees with expected pre-upgrade source");
-            }
-            if (request.expectedSourceOpensandboxConfigSha256 && actualSource.sha256 !== request.expectedSourceOpensandboxConfigSha256) {
-              throw new Error("worker opensandbox actual config bytes disagree with expected pre-upgrade source");
-            }
             baseSourceBytes = actualSource.bytes;
             baseSourceExecdImage = actualSource.execdImage;
             baseSourceEgressImage = actualSource.egressImage;
             baseSourceSha = actualSource.sha256;
+          }
+          // A failed cold pull leaves a receipt but no node.json. Always bind the
+          // source to the host's pre-fence snapshot, including same-generation retries.
+          if (request.expectedSourceOpensandboxExecdImage && baseSourceExecdImage !== request.expectedSourceOpensandboxExecdImage) {
+            throw new Error("worker opensandbox actual execd digest disagrees with expected pre-upgrade source");
+          }
+          if (request.expectedSourceOpensandboxEgressImage && baseSourceEgressImage !== request.expectedSourceOpensandboxEgressImage) {
+            throw new Error("worker opensandbox actual egress digest disagrees with expected pre-upgrade source");
+          }
+          if (request.expectedSourceOpensandboxConfigSha256 && baseSourceSha !== request.expectedSourceOpensandboxConfigSha256) {
+            throw new Error("worker opensandbox actual config bytes disagree with expected pre-upgrade source");
+          }
+          if (!existingConfigMeta) {
             workerConfigSourceBackup = {
               bytes: baseSourceBytes,
               meta: {

@@ -54,7 +54,7 @@
   5. `rollbackPreparing` 停止目标 `opensandbox`，按变更面分别恢复 `.upgrade/opensandbox-data-<generation>.tar.gz`（在目标卷同文件系统临时暂存目录完成解包、磁盘写权限实测与 SQLite `PRAGMA integrity_check` 校验后才执行同文件系统逐条切回；目标可能已启动但缺已验证备份，或暂存解包/SQLite 校验失败时 fail closed，保持原卷原样与停机；切回中途失败时回移原条目，仅在全部原条目确认移回后才以 `rmdir` 移除 `.deepsonar-restore-prev-*`，若回移同样失败则保留该目录与原文件字节并持续阻断后续启动与恢复）与 `.upgrade/opensandbox-config-<generation>.toml`（SHA-256 校验后原子写回原 `config.toml` 字节，缺已验证配置备份时 fail closed），随后将 `.env` 的 `OPENSANDBOX_SERVER_IMAGE` 显式写回 `sourceImage`（若变更）并以 `--no-start --force-recreate` 重建停机容器；`resume-rollback` 按 `sourceImage`、`sourceExecdImage` 与 `sourceEgressImage` 重启并核验就绪，源代激活后的前向修复若容器已按源摘要与源配置运行则不再覆盖现网卷数据或无故重建；
   6. 受管远程 Worker 停机前通过 `inspect-source` 核验每个节点实际运行的 Server、`execd`、Egress 摘要和原始配置字节。停机后，`prepare` 在 `.upgrade/<generation>/` 保存 `opensandbox-config-source.toml` 和 `opensandbox-config-backup.json`。卷回执区分 `backup`、`unchanged`、`no_volume`、`fresh`，Server 变更且有持久卷时保存 `opensandbox-data.tar.gz`。
   7. 上述备份和回执落盘后，远端才检查缓存并拉取目标 `execd` 与 Egress。拉取成功后为 `opensandbox` 和 `opensandbox-resource-preflight` 生成目标 Server 覆盖配置，只读挂载 `opensandbox-config.toml`，不改写原文件。先执行预检，再启动并核验运行镜像与挂载。
-  8. 仅远端拉取失败也走标准回滚，先确认原依赖可用，再按每个节点停机前绑定的配置摘要恢复原始字节。卷恢复使用暂存目录校验 SQLite 后逐条切回，未完成时保留 `.deepsonar-restore-prev-*` 与原文件并停机。已有升级目录时缺少必要回执就拒绝恢复，已准备的代次不得从当前现场补造备份。未建立升级目录的节点仍须核实源镜像和配置。详见 [Worker 回滚说明](../deploy/README.md)。
+  8. 远端拉取失败后，同代重试按维护主机停机前保存的每节点配置摘要、`execd` 和 Egress 来源重新校验，拒绝与预检不符的本地备份。选择标准回滚时，先确认原依赖可用，再按每个节点停机前绑定的配置摘要恢复原始字节。卷恢复使用暂存目录校验 SQLite 后逐条切回，未完成时保留 `.deepsonar-restore-prev-*` 与原文件并停机。已有升级目录时缺少必要回执就拒绝恢复，已准备的代次不得从当前现场补造备份。未建立升级目录的节点仍须核实源镜像和配置。详见 [Worker 回滚说明](../deploy/README.md)。
 
 | 注意力成本 | 自动处理 | 保留给人的判断 |
 | --- | --- | --- |

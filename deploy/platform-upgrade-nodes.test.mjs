@@ -644,8 +644,8 @@ test('worker inspectSource rejects unsupported custom execd or egress mirror bef
 });
 
 test('maintenanceHostAdapter binds remote worker rollback to node actual official execd and egress digests rather than old scheduler defaults, and blocks unsupported worker before stop', t => maintenanceWorkerRollback(t, "success"));
-for (const scenario of ["execd", "egress", "missing-config", "missing-volume", "changed-config"]) {
-  test(`#1695 fenced Worker rollback after ${scenario} failure`, t => maintenanceWorkerRollback(t, scenario));
+for (const scenario of ["execd", "egress", "missing-config", "missing-volume", "changed-config", "retry", "retry-changed"]) {
+  test(`#1695 fenced Worker upgrade and rollback: ${scenario}`, t => maintenanceWorkerRollback(t, scenario));
 }
 
 async function maintenanceWorkerRollback(t, scenario) {
@@ -689,9 +689,9 @@ async function maintenanceWorkerRollback(t, scenario) {
   const nodesPath = join(directory, "nodes.json");
   await writeFile(nodesPath, JSON.stringify({ nodes: [workerNode] }));
 
-  const failedPull = { execd: TARGET_EXECD, egress: TARGET_EGRESS }[scenario];
+  let failedPull = { execd: TARGET_EXECD, egress: TARGET_EGRESS, retry: TARGET_EGRESS, "retry-changed": TARGET_EGRESS }[scenario];
   const missingReceipt = { "missing-config": "opensandbox-config-backup.json", "missing-volume": "opensandbox-backup.json" }[scenario];
-  const workerSourceOS = ["execd", "missing-volume"].includes(scenario)
+  const workerSourceOS = ["execd", "missing-volume", "retry", "retry-changed"].includes(scenario)
     ? `docker.io/opensandbox/server@sha256:${"1".repeat(64)}` : TARGET_OS;
   const volume = scenario === "success" ? null : await sqliteWorkerVolume(t);
   const workerCached = new Set([WORKER_ACTUAL_EXECD, WORKER_ACTUAL_EGRESS]);
@@ -864,6 +864,14 @@ async function maintenanceWorkerRollback(t, scenario) {
   state.receipts.configurePreparing = { configured: true };
   state.intent = "startPreparing";
   const workerGeneration = join(workerDir, ".upgrade", GEN);
+  async function replaceBackup() {
+    // A locally consistent replacement still disagrees with the pre-fence host snapshot.
+    const changed = workerOrigConfig + "# changed after preparation\n";
+    const path = join(workerGeneration, "opensandbox-config-backup.json");
+    const meta = JSON.parse(await readFile(path, "utf8"));
+    await writeFile(join(workerGeneration, "opensandbox-config-source.toml"), changed);
+    await writeFile(path, JSON.stringify({ ...meta, source_config_sha256: createHash("sha256").update(changed).digest("hex") }));
+  }
   if (failedPull) {
     await assert.rejects(io.startPreparing(state), /remote target pull failed/);
     assert.ok(workerCalls.some(args => args[0] === "pull" && args[1] === failedPull));
@@ -874,21 +882,29 @@ async function maintenanceWorkerRollback(t, scenario) {
     assert.deepEqual(await readFile(join(workerGeneration, "opensandbox-config-source.toml")), Buffer.from(workerOrigConfig));
     const receipt = JSON.parse(await readFile(join(workerGeneration, "opensandbox-backup.json"), "utf8"));
     assert.equal(receipt.kind, workerSourceOS === TARGET_OS ? "unchanged" : "backup");
-  } else {
+    await assert.rejects(stat(join(workerGeneration, "node.json")), { code: "ENOENT" });
+    if (scenario === "retry-changed") {
+      await replaceBackup();
+      failedPull = null;
+      const pulls = workerCalls.filter(args => args[0] === "pull").length;
+      await assert.rejects(io.startPreparing(state), /config bytes disagree with expected pre-upgrade source/);
+      assert.equal(workerCalls.filter(args => args[0] === "pull").length, pulls);
+      assert.equal(workerCalls.some(args => args.includes("up")), false);
+      assert.ok(workerRows.every(row => !row.State.Running));
+      assert.equal(claimsPaused, true);
+      assert.deepEqual(await readFile(volume.db), volume.original);
+      return;
+    }
+    if (scenario === "retry") failedPull = null;
+  }
+  if (!failedPull) {
     await io.startPreparing(state);
     state.receipts.startPreparing = { started: true };
     state.intent = null;
     const preparedWorkerConfig = await readFile(join(workerGeneration, "opensandbox-config.toml"), "utf8");
     assert.ok(preparedWorkerConfig.includes(TARGET_EXECD));
     assert.ok(preparedWorkerConfig.includes(TARGET_EGRESS));
-    if (scenario === "changed-config") {
-      // A locally consistent replacement still disagrees with the pre-fence host snapshot.
-      const changed = workerOrigConfig + "# changed after preparation\n";
-      const path = join(workerGeneration, "opensandbox-config-backup.json");
-      const meta = JSON.parse(await readFile(path, "utf8"));
-      await writeFile(join(workerGeneration, "opensandbox-config-source.toml"), changed);
-      await writeFile(path, JSON.stringify({ ...meta, source_config_sha256: createHash("sha256").update(changed).digest("hex") }));
-    }
+    if (scenario === "changed-config") await replaceBackup();
     if (missingReceipt) {
       await rm(join(workerGeneration, missingReceipt));
       await assert.rejects(io.startPreparing(state), /backup receipt missing after preparation/);
