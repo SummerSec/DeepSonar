@@ -508,10 +508,10 @@ if (!testDatabaseUrl) {
 
       const assetAId = String(assetA.id);
       const assetBId = String(assetB.id);
-      const [verA1] = await sql`SELECT id, content_sha256 FROM shared_asset_versions WHERE asset_id = ${assetAId}::uuid AND version = 1`;
-      const [verA2] = await sql`SELECT id, content_sha256 FROM shared_asset_versions WHERE asset_id = ${assetAId}::uuid AND version = 2`;
-      const [verA3] = await sql`SELECT id, content_sha256 FROM shared_asset_versions WHERE asset_id = ${assetAId}::uuid AND version = 3`;
-      const [verB2] = await sql`SELECT id, content_sha256 FROM shared_asset_versions WHERE asset_id = ${assetBId}::uuid AND version = 2`;
+      const [verA1] = await sql`SELECT id, content_sha256, bytes FROM shared_asset_versions WHERE asset_id = ${assetAId}::uuid AND version = 1`;
+      const [verA2] = await sql`SELECT id, content_sha256, bytes FROM shared_asset_versions WHERE asset_id = ${assetAId}::uuid AND version = 2`;
+      const [verA3] = await sql`SELECT id, content_sha256, bytes FROM shared_asset_versions WHERE asset_id = ${assetAId}::uuid AND version = 3`;
+      const [verB2] = await sql`SELECT id, content_sha256, bytes FROM shared_asset_versions WHERE asset_id = ${assetBId}::uuid AND version = 2`;
 
       const createSyntheticTask = async (opts: {
         projectId: string;
@@ -522,6 +522,8 @@ if (!testDatabaseUrl) {
         declaredResultBaseline?: string;
         findingVerifyStatus?: "confirmed" | "needs_human";
         mountedVersion?: { versionId: string; sha256: string; mountPath: string };
+        citedTaskReport?: { versionId: string; sha256: string; bytes: number; version: number; filename: string; summaryJson?: Record<string, unknown>; createdAt?: string };
+        citedFindingReport?: { versionId: string; sha256: string; bytes: number; version: number; filename: string };
         jobStatus?: string;
       }) => {
         const cid = randomUUID();
@@ -554,38 +556,77 @@ if (!testDatabaseUrl) {
               } as never)}
             )`;
         }
+        let findingId: string | null = null;
         if (opts.findingVerifyStatus) {
-          await sql`
+          const [fRow] = await sql<{ id: string }[]>`
             INSERT INTO findings (project_id, job_id, fingerprint, title, severity, verify_status)
-            VALUES (${opts.projectId}::uuid, ${jid}::uuid, ${`fp-${cid}`}, ${`Secret Finding ${cid}`}, 'high', ${opts.findingVerifyStatus})`;
+            VALUES (${opts.projectId}::uuid, ${jid}::uuid, ${`fp-${cid}`}, ${`Secret Finding ${cid}`}, 'high', ${opts.findingVerifyStatus})
+            RETURNING id::text AS id`;
+          findingId = fRow.id;
         }
-        return { cid, jid };
+        if (opts.citedTaskReport) {
+          const reportId = randomUUID();
+          const summaryJson = opts.citedTaskReport.summaryJson ?? { asset_citations_recorded: true };
+          await sql`
+            INSERT INTO task_reports (id, canvas_id, project_id, version, status, input_uri, input_sha256, summary_json, created_at)
+            VALUES (
+              ${reportId}::uuid, ${cid}, ${opts.projectId}::uuid, 1, 'succeeded',
+              ${`reports/${cid}/v1/input.json`}, ${"a".repeat(64)},
+              ${sql.json(summaryJson as never)},
+              ${opts.citedTaskReport.createdAt ? new Date(opts.citedTaskReport.createdAt).toISOString() : new Date().toISOString()}::timestamptz
+            )`;
+          await sql`
+            INSERT INTO report_asset_citations (task_report_id, section, version_id, scope_type, version, filename, content_sha256, bytes, position)
+            VALUES (
+              ${reportId}::uuid, 'summary', ${opts.citedTaskReport.versionId}::uuid, 'project',
+              ${opts.citedTaskReport.version}, ${opts.citedTaskReport.filename},
+              ${opts.citedTaskReport.sha256}, ${opts.citedTaskReport.bytes}, 0
+            )`;
+        }
+        if (opts.citedFindingReport && findingId) {
+          const frId = randomUUID();
+          await sql`
+            INSERT INTO finding_reports (id, finding_id, canvas_id, project_id, version, status, input_uri, input_sha256, summary_json)
+            VALUES (
+              ${frId}::uuid, ${findingId}::uuid, ${cid}, ${opts.projectId}::uuid, 1, 'succeeded',
+              ${`finding-reports/${findingId}/v1/input.json`}, ${"b".repeat(64)},
+              ${sql.json({ asset_citations_recorded: true, finding_id: findingId } as never)}
+            )`;
+          await sql`
+            INSERT INTO report_asset_citations (finding_report_id, section, version_id, scope_type, version, filename, content_sha256, bytes, position)
+            VALUES (
+              ${frId}::uuid, 'summary', ${opts.citedFindingReport.versionId}::uuid, 'project',
+              ${opts.citedFindingReport.version}, ${opts.citedFindingReport.filename},
+              ${opts.citedFindingReport.sha256}, ${opts.citedFindingReport.bytes}, 0
+            )`;
+        }
+        return { cid, jid, findingId };
       };
 
       const taskMatched = await createSyntheticTask({
         projectId: projectA,
         title: "A-合规v2-缺独立评审",
         delivery: { delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: String(assetA.id), target_version: "v2", check_item_key: "item-1" },
-        mountedVersion: { versionId: String(verA2.id), sha256: String(verA2.content_sha256), mountPath: "/workspace/.deepsonar/shared/project/release/spec.md" },
+        citedTaskReport: { versionId: String(verA2.id), sha256: String(verA2.content_sha256), bytes: Number(verA2.bytes), version: 2, filename: "spec.md" },
       });
       const taskVersionMismatch = await createSyntheticTask({
         projectId: projectA,
         title: "A-旧版v1缺口",
         delivery: { delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: String(assetA.id), target_version: "v2", check_item_key: "item-2" },
-        mountedVersion: { versionId: String(verA1.id), sha256: String(verA1.content_sha256), mountPath: "/workspace/.deepsonar/shared/project/release/spec.md" },
+        citedTaskReport: { versionId: String(verA1.id), sha256: String(verA1.content_sha256), bytes: Number(verA1.bytes), version: 1, filename: "spec.md" },
       });
       const taskObjectMismatch = await createSyntheticTask({
         projectId: projectA,
         title: "A-错引资产B的v2",
         delivery: { delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: String(assetA.id), target_version: "v2", check_item_key: "item-3" },
-        mountedVersion: { versionId: String(verB2.id), sha256: String(verB2.content_sha256), mountPath: "/workspace/.deepsonar/shared/project/release/other.md" },
+        citedTaskReport: { versionId: String(verB2.id), sha256: String(verB2.content_sha256), bytes: Number(verB2.bytes), version: 2, filename: "other.md" },
       });
       const taskNoBaseline = await createSyntheticTask({
         projectId: projectA,
         title: "A-未声明基线任务",
       });
       // Review #2 P1 negative case: frozen legacy v3 + independent accepted verdict (confirmed Finding),
-      // ONLY self-declared proposal.baseline="v3" and ZERO verifiable citations -> MUST stay unverified & NOT period_compliant!
+      // ONLY self-declared proposal.baseline="v3" and ZERO bound report citations -> MUST stay unverified & NOT period_compliant!
       const taskSelfDeclaredOnlyV3 = await createSyntheticTask({
         projectId: projectA,
         title: "A-仅自述v3无实际引用",
@@ -594,7 +635,7 @@ if (!testDatabaseUrl) {
         declaredResultBaseline: "v3",
         findingVerifyStatus: "confirmed",
       });
-      // Review #2 positive case: frozen legacy v3 + independent accepted verdict + real verifiable v3 mount -> matched & period_compliant!
+      // Review #2 & #4 positive case: frozen legacy v3 + confirmed Finding + bound finding_report explicit citation v3 -> matched & period_compliant!
       const taskVerifiedV3 = await createSyntheticTask({
         projectId: projectA,
         title: "A-真实引用v3且已验收",
@@ -602,7 +643,35 @@ if (!testDatabaseUrl) {
         emptyAcceptance: true,
         declaredResultBaseline: "v3",
         findingVerifyStatus: "confirmed",
+        citedFindingReport: { versionId: String(verA3.id), sha256: String(verA3.content_sha256), bytes: Number(verA3.bytes), version: 3, filename: "spec.md" },
+      });
+      // Review #4 negative case 1: accepted Job ITSELF mounted v3 in workspace (job_shared_asset_versions)
+      // WITHOUT citing it in a bound report -> MUST stay unverified & NOT period_compliant (mount is background only)!
+      const taskMountedOnlyWithoutCitation = await createSyntheticTask({
+        projectId: projectA,
+        title: "A-作业仅挂载v3未引用",
+        delivery: { delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: assetAId, target_version: "v3", check_item_key: "item-r4-mount" },
+        emptyAcceptance: true,
+        findingVerifyStatus: "confirmed",
         mountedVersion: { versionId: String(verA3.id), sha256: String(verA3.content_sha256), mountPath: "/workspace/.deepsonar/shared/project/release/spec.md" },
+      });
+      // Review #4 negative case 2: same Canvas has an UNBOUND earlier completed task_report (confirmed_count=0, predates acceptance)
+      // citing v3 while current accepted Finding has NO bound report -> MUST stay unverified & NOT period_compliant!
+      const taskUnboundEarlierReport = await createSyntheticTask({
+        projectId: projectA,
+        title: "A-旧报告引v3但未绑定本次验收",
+        delivery: { delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: assetAId, target_version: "v3", check_item_key: "item-r4-stale-report" },
+        emptyAcceptance: true,
+        findingVerifyStatus: "confirmed",
+        citedTaskReport: {
+          versionId: String(verA3.id),
+          sha256: String(verA3.content_sha256),
+          bytes: Number(verA3.bytes),
+          version: 3,
+          filename: "spec.md",
+          summaryJson: { asset_citations_recorded: true, confirmed_count: 0 },
+          createdAt: "2026-12-01T00:00:00Z",
+        },
       });
       // Task with needs_human finding to verify tasks:read-only identity never learns about Finding status.
       const taskFindingNeedsHuman = await createSyntheticTask({
@@ -611,8 +680,7 @@ if (!testDatabaseUrl) {
         findingVerifyStatus: "needs_human",
       });
       // Review #3 negative case: same Canvas has Job 1 (failed) mounting v3 AND Job 2 (succeeded) producing
-      // the accepted confirmed Finding with ZERO asset citations -> MUST stay unverified & NOT period_compliant,
-      // while Job 1's v3 mount stays strictly in background context_asset_bindings!
+      // the accepted confirmed Finding with ZERO report citations -> MUST stay unverified & NOT period_compliant!
       const taskFailedJobMountedAcceptedOther = await (async () => {
         const cid = randomUUID();
         const failedJobId = randomUUID();
@@ -677,9 +745,29 @@ if (!testDatabaseUrl) {
       assert.equal(selfDeclItem.period_compliant, false, "仅自述 v3 绝不能计入本期达标");
 
       const verifiedV3Item = byCanvas.get(taskVerifiedV3.cid)!;
-      assert.equal(verifiedV3Item.baseline_status, "matched", "真实固定版本引用 v3 应匹配冻结基线");
+      assert.equal(verifiedV3Item.baseline_status, "matched", "绑定到验收结果的固定版本报告引用 v3 应匹配冻结基线");
       assert.equal(verifiedV3Item.delivery_verdict, "accepted");
       assert.equal(verifiedV3Item.period_compliant, true);
+
+      // Review #4 negative assertion 1: accepted Job's OWN workspace mount (without bound report citation) MUST stay unverified & NOT period_compliant!
+      const mountOnlyItem = byCanvas.get(taskMountedOnlyWithoutCitation.cid)!;
+      assert.equal(mountOnlyItem.delivery_verdict, "accepted");
+      assert.equal(mountOnlyItem.baseline_status, "unverified_missing_version", "作业挂载 v3 但未写入绑定报告引用必须保持未核实");
+      assert.equal(mountOnlyItem.period_compliant, false);
+      assert.equal(mountOnlyItem.actual_citation.citations.length, 0);
+      assert.equal(mountOnlyItem.context_asset_bindings.length, 1);
+      assert.equal(mountOnlyItem.context_asset_bindings[0].source, "job_shared_asset");
+      assert.equal(mountOnlyItem.context_asset_bindings[0].version, 3);
+
+      // Review #4 negative assertion 2: unbound earlier completed report citing v3 MUST NOT auto-attribute to current acceptance!
+      const staleReportItem = byCanvas.get(taskUnboundEarlierReport.cid)!;
+      assert.equal(staleReportItem.delivery_verdict, "accepted");
+      assert.equal(staleReportItem.baseline_status, "unverified_missing_version", "未绑定本次验收的同画布旧报告引用不得自动归属");
+      assert.equal(staleReportItem.period_compliant, false);
+      assert.equal(staleReportItem.actual_citation.citations.length, 0);
+      assert.equal(staleReportItem.context_asset_bindings.length, 1);
+      assert.equal(staleReportItem.context_asset_bindings[0].source, "report_citation");
+      assert.equal(staleReportItem.context_asset_bindings[0].version, 3);
 
       // Review #3 negative assertion: failed job's v3 mount MUST NOT make another accepted job period_compliant!
       const crossJobItem = byCanvas.get(taskFailedJobMountedAcceptedOther.cid)!;

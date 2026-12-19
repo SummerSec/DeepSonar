@@ -18,6 +18,7 @@ import {
 import { sql } from "../../db.js";
 import { PROJECT_MISMATCH, resolveActorProjectId } from "../../project-scope.js";
 import { loadTaskGoalReviews } from "../../task-goal-review.js";
+import { taskContractDigest } from "../../task-outcome-snapshot.js";
 import { readPlatformClaimsControl } from "../platform-claims/store.js";
 import { readPersistedPlanObjective } from "../plan-protocol/objective.js";
 import { readTaskExecutionControl } from "../../task-execution-control.js";
@@ -71,16 +72,20 @@ function extractExpectedBaseline(targetJson: unknown): {
   deliveryBatch: string | null;
   checkItemKey: string | null;
   expectedCriteriaIds: string[];
+  contractSha256: string | null;
 } {
   const target = asObj(targetJson);
   const rawContract = target.task_contract;
   let expectedCriteriaIds: string[] = [];
+  let contractSha256: string | null = null;
   if (rawContract && typeof rawContract === "object" && !Array.isArray(rawContract)) {
     try {
       const normalized = normalizeTaskContract(rawContract);
       expectedCriteriaIds = deriveTaskGoalCriteria(normalized).map((c) => c.id);
+      contractSha256 = taskContractDigest(normalized);
     } catch {
       expectedCriteriaIds = [];
+      contractSha256 = null;
     }
     const c = rawContract as Record<string, unknown>;
     const delivery = asObj(c.delivery);
@@ -101,6 +106,7 @@ function extractExpectedBaseline(targetJson: unknown): {
         deliveryBatch,
         checkItemKey,
         expectedCriteriaIds,
+        contractSha256,
       };
     }
     const legacyBaseline = asTrimmed(c.baseline);
@@ -116,6 +122,7 @@ function extractExpectedBaseline(targetJson: unknown): {
         deliveryBatch,
         checkItemKey,
         expectedCriteriaIds,
+        contractSha256,
       };
     }
     return {
@@ -123,6 +130,7 @@ function extractExpectedBaseline(targetJson: unknown): {
       deliveryBatch,
       checkItemKey,
       expectedCriteriaIds,
+      contractSha256,
     };
   }
   return {
@@ -130,6 +138,7 @@ function extractExpectedBaseline(targetJson: unknown): {
     deliveryBatch: null,
     checkItemKey: null,
     expectedCriteriaIds: [],
+    contractSha256: null,
   };
 }
 
@@ -227,14 +236,31 @@ export async function readDeliverySummary(
     finished_at: string | null;
     attempt_error_code: string | null;
   }>>();
-  const findingsByCanvas = new Map<string, Array<{ id: string; job_id: string; verify_status: string; severity: string }>>();
-  const reportCitationsByCanvas = new Map<string, DeliveryCitationEvidence[]>();
-  const jobAssetBindingsByCanvas = new Map<string, Array<DeliveryCitationEvidence & { job_status: string }>>();
+  const findingsByCanvas = new Map<string, Array<{ id: string; job_id: string; verify_status: string; severity: string; updated_at: string }>>();
+  interface TaskReportMeta {
+    id: string;
+    status: string;
+    summary_json: Record<string, unknown>;
+    created_at: string;
+    citations: DeliveryCitationEvidence[];
+  }
+  interface FindingReportMeta {
+    id: string;
+    finding_id: string;
+    status: string;
+    summary_json: Record<string, unknown>;
+    created_at: string;
+    citations: DeliveryCitationEvidence[];
+  }
+  const latestTaskReportByCanvas = new Map<string, TaskReportMeta>();
+  const findingReportsByCanvas = new Map<string, FindingReportMeta[]>();
+  const jobAssetBindingsByCanvas = new Map<string, DeliveryCitationEvidence[]>();
   const taskResultsByCanvas = new Map<string, TaskResultSummaryInput[]>();
   const declaredBaselineByCanvas = new Map<string, string>();
+  const reviewCreatedAtByCanvas = new Map<string, Map<string, string>>();
 
   if (canvasIds.length > 0) {
-    const [jobRows, findingRows, reportCitationRows, jobAssetRows, taskResultRows] = await Promise.all([
+    const [jobRows, findingRows, latestTaskReportRows, taskReportCitationRows, findingReportRows, findingReportCitationRows, jobAssetRows, taskResultRows, goalReviewTimeRows] = await Promise.all([
       db<{
         id: string;
         canvas_id: string;
@@ -258,16 +284,25 @@ export async function readDeliverySummary(
         ORDER BY j.created_at ASC, j.id ASC`,
 
       perms.canReadFindings
-        ? db<{ id: string; job_id: string; canvas_id: string; verify_status: string; severity: string }[]>`
-            SELECT f.id::text AS id, f.job_id::text AS job_id, j.canvas_id, f.verify_status, f.severity
+        ? db<{ id: string; job_id: string; canvas_id: string; verify_status: string; severity: string; updated_at: string | Date }[]>`
+            SELECT f.id::text AS id, f.job_id::text AS job_id, j.canvas_id, f.verify_status, f.severity, f.updated_at
             FROM findings f
             JOIN jobs j ON j.id = f.job_id
             WHERE j.canvas_id = ANY(${canvasIds}::text[])`
         : Promise.resolve([]),
 
       perms.canReadAssets
+        ? db<{ id: string; canvas_id: string; status: string; summary_json: unknown; created_at: string | Date }[]>`
+            SELECT DISTINCT ON (canvas_id) id::text AS id, canvas_id, status, summary_json, created_at
+            FROM task_reports
+            WHERE canvas_id = ANY(${canvasIds}::text[])
+            ORDER BY canvas_id, version DESC`
+        : Promise.resolve([]),
+
+      perms.canReadAssets
         ? db<{
             canvas_id: string;
+            task_report_id: string;
             citation_id: string;
             asset_id: string | null;
             logical_key: string | null;
@@ -275,7 +310,7 @@ export async function readDeliverySummary(
             filename: string;
             created_at: string | Date;
           }[]>`
-            SELECT tr.canvas_id, rac.id::text AS citation_id,
+            SELECT tr.canvas_id, tr.id::text AS task_report_id, rac.id::text AS citation_id,
                    sav.asset_id::text AS asset_id,
                    COALESCE(sa.logical_key, rac.filename) AS logical_key,
                    rac.version, rac.filename, tr.created_at
@@ -284,7 +319,6 @@ export async function readDeliverySummary(
               SELECT DISTINCT ON (canvas_id) id, canvas_id, created_at
               FROM task_reports
               WHERE canvas_id = ANY(${canvasIds}::text[])
-                AND status = 'succeeded'
               ORDER BY canvas_id, version DESC
             ) tr ON tr.id = rac.task_report_id
             LEFT JOIN shared_asset_versions sav ON sav.id = rac.version_id
@@ -293,18 +327,53 @@ export async function readDeliverySummary(
             ORDER BY tr.created_at DESC, rac.position ASC`
         : Promise.resolve([]),
 
+      perms.canReadAssets && perms.canReadFindings
+        ? db<{ id: string; finding_id: string; canvas_id: string; status: string; summary_json: unknown; created_at: string | Date }[]>`
+            SELECT DISTINCT ON (finding_id) id::text AS id, finding_id::text AS finding_id, canvas_id, status, summary_json, created_at
+            FROM finding_reports
+            WHERE canvas_id = ANY(${canvasIds}::text[])
+            ORDER BY finding_id, version DESC`
+        : Promise.resolve([]),
+
+      perms.canReadAssets && perms.canReadFindings
+        ? db<{
+            canvas_id: string;
+            finding_report_id: string;
+            citation_id: string;
+            asset_id: string | null;
+            logical_key: string | null;
+            version: number;
+            filename: string;
+            created_at: string | Date;
+          }[]>`
+            SELECT fr.canvas_id, fr.id::text AS finding_report_id, rac.id::text AS citation_id,
+                   sav.asset_id::text AS asset_id,
+                   COALESCE(sa.logical_key, rac.filename) AS logical_key,
+                   rac.version, rac.filename, fr.created_at
+            FROM report_asset_citations rac
+            JOIN (
+              SELECT DISTINCT ON (finding_id) id, canvas_id, created_at
+              FROM finding_reports
+              WHERE canvas_id = ANY(${canvasIds}::text[])
+              ORDER BY finding_id, version DESC
+            ) fr ON fr.id = rac.finding_report_id
+            LEFT JOIN shared_asset_versions sav ON sav.id = rac.version_id
+            LEFT JOIN shared_assets sa ON sa.id = sav.asset_id
+            ORDER BY fr.created_at DESC, rac.position ASC`
+        : Promise.resolve([]),
+
+      // Workspace mounts are ALWAYS loaded solely as background context (never used for baseline matching).
       perms.canReadAssets
         ? db<{
             canvas_id: string;
             job_id: string;
-            job_status: string;
             version_id: string;
             asset_id: string;
             logical_key: string;
             version: number;
             created_at: string | Date;
           }[]>`
-            SELECT j.canvas_id, j.id::text AS job_id, j.status AS job_status,
+            SELECT j.canvas_id, j.id::text AS job_id,
                    jsav.version_id::text AS version_id,
                    sav.asset_id::text AS asset_id,
                    sa.logical_key, sav.version, j.created_at
@@ -331,6 +400,14 @@ export async function readDeliverySummary(
           AND status = 'submitted'
           AND superseded_at IS NULL
         ORDER BY created_at DESC`,
+
+      db<{ id: string; canvas_id: string; created_at: string | Date }[]>`
+        SELECT id::text AS id, canvas_id, created_at
+        FROM artifacts
+        WHERE canvas_id = ANY(${canvasIds}::text[])
+          AND kind = 'task.goal_evaluation'
+          AND status = 'submitted'
+          AND superseded_at IS NULL`,
     ]);
 
     for (const row of jobRows) {
@@ -351,12 +428,19 @@ export async function readDeliverySummary(
 
     for (const row of findingRows) {
       const list = findingsByCanvas.get(row.canvas_id) ?? [];
-      list.push({ id: row.id, job_id: row.job_id, verify_status: row.verify_status, severity: row.severity });
+      list.push({
+        id: row.id,
+        job_id: row.job_id,
+        verify_status: row.verify_status,
+        severity: row.severity,
+        updated_at: new Date(row.updated_at).toISOString(),
+      });
       findingsByCanvas.set(row.canvas_id, list);
     }
 
-    for (const row of reportCitationRows) {
-      const list = reportCitationsByCanvas.get(row.canvas_id) ?? [];
+    const taskCitationsByReportId = new Map<string, DeliveryCitationEvidence[]>();
+    for (const row of taskReportCitationRows) {
+      const list = taskCitationsByReportId.get(row.task_report_id) ?? [];
       list.push({
         source: "report_citation",
         asset_id: row.asset_id ? row.asset_id.toLowerCase() : null,
@@ -367,7 +451,44 @@ export async function readDeliverySummary(
         job_id: null,
         created_at: new Date(row.created_at).toISOString(),
       });
-      reportCitationsByCanvas.set(row.canvas_id, list);
+      taskCitationsByReportId.set(row.task_report_id, list);
+    }
+    for (const row of latestTaskReportRows) {
+      latestTaskReportByCanvas.set(row.canvas_id, {
+        id: row.id,
+        status: row.status,
+        summary_json: asObj(row.summary_json),
+        created_at: new Date(row.created_at).toISOString(),
+        citations: taskCitationsByReportId.get(row.id) ?? [],
+      });
+    }
+
+    const findingCitationsByReportId = new Map<string, DeliveryCitationEvidence[]>();
+    for (const row of findingReportCitationRows) {
+      const list = findingCitationsByReportId.get(row.finding_report_id) ?? [];
+      list.push({
+        source: "report_citation",
+        asset_id: row.asset_id ? row.asset_id.toLowerCase() : null,
+        logical_key: row.logical_key ?? row.filename,
+        version: Number(row.version),
+        version_label: `v${Number(row.version)}`,
+        source_id: row.citation_id,
+        job_id: null,
+        created_at: new Date(row.created_at).toISOString(),
+      });
+      findingCitationsByReportId.set(row.finding_report_id, list);
+    }
+    for (const row of findingReportRows) {
+      const list = findingReportsByCanvas.get(row.canvas_id) ?? [];
+      list.push({
+        id: row.id,
+        finding_id: row.finding_id,
+        status: row.status,
+        summary_json: asObj(row.summary_json),
+        created_at: new Date(row.created_at).toISOString(),
+        citations: findingCitationsByReportId.get(row.id) ?? [],
+      });
+      findingReportsByCanvas.set(row.canvas_id, list);
     }
 
     for (const row of jobAssetRows) {
@@ -380,10 +501,18 @@ export async function readDeliverySummary(
         version_label: `v${Number(row.version)}`,
         source_id: `${row.job_id}:${row.version_id}`,
         job_id: row.job_id,
-        job_status: row.job_status,
         created_at: new Date(row.created_at).toISOString(),
       });
       jobAssetBindingsByCanvas.set(row.canvas_id, list);
+    }
+
+    for (const row of goalReviewTimeRows) {
+      let map = reviewCreatedAtByCanvas.get(row.canvas_id);
+      if (!map) {
+        map = new Map<string, string>();
+        reviewCreatedAtByCanvas.set(row.canvas_id, map);
+      }
+      map.set(row.id, new Date(row.created_at).toISOString());
     }
 
     for (const row of taskResultRows) {
@@ -418,7 +547,7 @@ export async function readDeliverySummary(
 
   for (const canvas of canvases) {
     const targetObj = asObj(canvas.target_json);
-    const { expected, deliveryBatch, checkItemKey, expectedCriteriaIds } = extractExpectedBaseline(targetObj);
+    const { expected, deliveryBatch, checkItemKey, expectedCriteriaIds, contractSha256 } = extractExpectedBaseline(targetObj);
     if (deliveryBatch) batchesSet.add(deliveryBatch);
 
     const catalog = catalogByProjectId.get(canvas.project_id) ?? {
@@ -461,19 +590,74 @@ export async function readDeliverySummary(
       findingsReadable: perms.canReadFindings,
     });
 
-    // Partition asset bindings strictly by result attribution:
-    // ONLY finalized report citations (succeeded task_reports) and job_shared_asset_versions
-    // from succeeded jobs attributable to the delivery result qualify for baseline matching.
-    // Bindings from failed/timeout/running or unrelated jobs stay in background context_asset_bindings.
-    const attributableJobIds = new Set(verdictEval.attributable_job_ids);
-    const resultCitations: DeliveryCitationEvidence[] = [...(reportCitationsByCanvas.get(canvas.id) ?? [])];
-    const contextAssetBindings: DeliveryCitationEvidence[] = [];
-    for (const binding of jobAssetBindingsByCanvas.get(canvas.id) ?? []) {
-      const { job_status, ...citation } = binding;
-      if (job_status === "succeeded" && citation.job_id && attributableJobIds.has(citation.job_id)) {
-        resultCitations.push(citation);
+    // Strict citation attribution (#1689 Review #4):
+    // 1. ALL job_shared_asset_versions mounts (maker, reviewer, failed, running) are ALWAYS background context ONLY.
+    // 2. ONLY explicit report_asset_citations on a report explicitly bound to the current delivery/acceptance result
+    //    qualify for baseline_status matching; unbound/stale reports stay in background context_asset_bindings.
+    const resultCitations: DeliveryCitationEvidence[] = [];
+    const contextAssetBindings: DeliveryCitationEvidence[] = [...(jobAssetBindingsByCanvas.get(canvas.id) ?? [])];
+
+    const latestTaskReport = latestTaskReportByCanvas.get(canvas.id) ?? null;
+    const canvasFindingReports = findingReportsByCanvas.get(canvas.id) ?? [];
+
+    const taskReportIsBound = (tr: TaskReportMeta): boolean => {
+      if (tr.status !== "succeeded") return false;
+      if (tr.summary_json.asset_citations_recorded !== true) return false;
+      const reportOutcome = asObj(tr.summary_json.task_outcome);
+      const reportContractSha = asTrimmed(reportOutcome.task_contract_sha256);
+      if (contractSha256 && reportContractSha && reportContractSha !== contractSha256) return false;
+
+      if (verdictEval.acceptance_basis === "goal_review") {
+        // Must explicitly reflect this goal_review outcome & contract digest, and be generated after the accepted reviews.
+        if (reportOutcome.result_semantics !== "task_outcome_review") return false;
+        if (contractSha256 && reportContractSha !== contractSha256) return false;
+        if (Number(reportOutcome.satisfied_criterion_count ?? 0) < verdictEval.satisfied_criteria_count) return false;
+        const reviewTimes = reviewCreatedAtByCanvas.get(canvas.id);
+        const latestReviewMs = verdictEval.accepted_review_artifact_ids.reduce((maxMs, aid) => {
+          const ts = reviewTimes?.get(aid);
+          const ms = ts ? Date.parse(ts) : Number.NaN;
+          return Number.isFinite(ms) ? Math.max(maxMs, ms) : maxMs;
+        }, 0);
+        if (latestReviewMs > 0 && Date.parse(tr.created_at) < latestReviewMs) return false;
+        return true;
+      }
+
+      if (verdictEval.acceptance_basis === "finding_verify") {
+        const acceptedFindingSet = new Set(verdictEval.accepted_finding_ids);
+        const acceptedFindings = findings.filter((f) => acceptedFindingSet.has(f.id));
+        const latestFindingMs = acceptedFindings.reduce((maxMs, f) => {
+          const ms = Date.parse(f.updated_at);
+          return Number.isFinite(ms) ? Math.max(maxMs, ms) : maxMs;
+        }, 0);
+        if (Number(tr.summary_json.confirmed_count ?? 0) < acceptedFindings.length) return false;
+        if (latestFindingMs > 0 && Date.parse(tr.created_at) < latestFindingMs) return false;
+        return true;
+      }
+
+      // Non-accepted delivery (e.g., insufficient_evidence / not_satisfied): latest succeeded report with recorded citations.
+      return true;
+    };
+
+    if (latestTaskReport && latestTaskReport.citations.length > 0) {
+      if (taskReportIsBound(latestTaskReport)) {
+        resultCitations.push(...latestTaskReport.citations);
       } else {
-        contextAssetBindings.push(citation);
+        contextAssetBindings.push(...latestTaskReport.citations);
+      }
+    }
+
+    const acceptedFindingIdSet = new Set(verdictEval.accepted_finding_ids);
+    for (const fr of canvasFindingReports) {
+      if (fr.citations.length === 0) continue;
+      const boundToAcceptedFinding =
+        verdictEval.acceptance_basis === "finding_verify"
+        && fr.status === "succeeded"
+        && fr.summary_json.asset_citations_recorded === true
+        && acceptedFindingIdSet.has(fr.finding_id);
+      if (boundToAcceptedFinding) {
+        resultCitations.push(...fr.citations);
+      } else {
+        contextAssetBindings.push(...fr.citations);
       }
     }
 

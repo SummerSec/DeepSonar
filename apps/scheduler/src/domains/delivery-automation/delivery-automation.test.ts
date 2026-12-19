@@ -268,8 +268,8 @@ test("#1689 Phase 2 基线冻结反例：目录上传 v3 不影响 v2 达标，�
   const versionMismatch = evaluateTaskBaselineStatus({
     expected: expectedA2,
     citations: [{
-      source: "job_shared_asset", asset_id: assetA, logical_key: "spec-A.md",
-      version: 1, version_label: "v1", source_id: "jsa-1", job_id: "job-1", created_at: "2026-12-19T10:00:00Z",
+      source: "report_citation", asset_id: assetA, logical_key: "spec-A.md",
+      version: 1, version_label: "v1", source_id: "cit-v1", job_id: null, created_at: "2026-12-19T10:00:00Z",
     }],
     catalogById,
     catalogByKey,
@@ -369,7 +369,21 @@ test("#1689 Phase 2 基线冻结反例：目录上传 v3 不影响 v2 达标，�
   assert.equal(withoutAssetsScope.actual_citation.citations.length, 0);
   assert.equal(withoutAssetsScope.actual_citation.logical_key, null);
   assert.equal(withoutAssetsScope.catalog_latest.current_version, null);
-  assert.match(withoutAssetsScope.baseline_reason, /assets:read/);
+  // 10. Review #4 negative case: workspace job mount (job_shared_asset, e.g. reviewer or maker Job mounting v3)
+  //     MUST NEVER qualify for baseline_status='matched' even if passed into citations!
+  const mountOnlyNeverMatches = evaluateTaskBaselineStatus({
+    expected: expectedLegacyV3,
+    citations: [{
+      source: "job_shared_asset", asset_id: assetA, logical_key: "spec-A.md",
+      version: 3, version_label: "v3", source_id: "job-rev:ver-3", job_id: "job-rev", created_at: "2026-12-19T11:00:00Z",
+    }],
+    catalogById,
+    catalogByKey,
+    hasContextAssetBindings: true,
+  });
+  assert.equal(mountOnlyNeverMatches.baseline_status, "unverified_missing_version");
+  assert.equal(mountOnlyNeverMatches.actual_citation.citations.length, 0);
+  assert.match(mountOnlyNeverMatches.baseline_reason, /作业挂载或未绑定本次验收的报告/);
 });
 
 test("#1689 Comment 2 合成验收：同批 v2 三项分别显示「已验收」「证据不足」「不满足」", () => {
@@ -470,34 +484,45 @@ test("#1689 Comment 2 合成验收：同批 v2 三项分别显示「已验收」
   assert.equal(withoutFindingsScope.verdict_sources.some((s) => s.kind === "finding_verify"), false);
   assert.match(withoutFindingsScope.verdict_reason, /findings:read/);
 
-  // Review #3 negative case: same canvas has a FAILED job mounting v3 and ANOTHER succeeded job producing accepted verdict
-  // with zero citations -> attributable_job_ids MUST ONLY contain the accepted result's succeeded job (never the failed job)!
-  const acceptedOnJob2 = evaluateTaskDeliveryVerdict({
-    expectedCriteriaIds: [],
-    goalReviews: [],
+  // Review #4 negative case: reviewer Job mounts v3 in its workspace without citing it in a bound report ->
+  // verdict stays accepted (acceptance_basis='goal_review'), while baseline MUST stay unverified & period_compliant=false!
+  const reviewerAccepted = evaluateTaskDeliveryVerdict({
+    expectedCriteriaIds: ["acceptance:0"],
+    goalReviews: [{
+      artifactId: "gr-rev-mount",
+      jobId: "job-reviewer-mounted-v3",
+      sourceJobIds: ["job-maker-1"],
+      blockedReasons: [],
+      criteria: [{ criterion_id: "acceptance:0", assessment: "satisfied", evidence_refs: ["f1"], limitations: [] }],
+    }],
     goalReviewBlockedReasons: [],
     taskResults: [],
-    findings: [{ id: "f-accepted", job_id: "job-accepted-2", verify_status: "confirmed", severity: "high" }],
+    findings: [],
     jobs: [
-      { id: "job-failed-1", type: "audit", status: "failed", error: "transient error" },
-      { id: "job-accepted-2", type: "audit", status: "succeeded", error: null },
+      { id: "job-maker-1", type: "audit", status: "succeeded", error: null },
+      { id: "job-reviewer-mounted-v3", type: "verify", status: "succeeded", error: null },
     ],
     rootStatus: "succeeded",
     hubPaused: false,
     hubPausedReason: null,
     planAttestationPending: false,
   });
-  assert.equal(acceptedOnJob2.delivery_verdict, "accepted");
-  assert.deepEqual(acceptedOnJob2.attributable_job_ids, ["job-accepted-2"]);
+  assert.equal(reviewerAccepted.delivery_verdict, "accepted");
+  assert.equal(reviewerAccepted.acceptance_basis, "goal_review");
+  assert.deepEqual(reviewerAccepted.accepted_review_artifact_ids, ["gr-rev-mount"]);
   const contextOnlyBaseline = evaluateTaskBaselineStatus({
     expected: { declared: true, target_asset_id: null, object_key: "spec-A.md", target_version: "v3", source: "task_contract_delivery" },
-    citations: [],
+    citations: [{
+      source: "job_shared_asset", asset_id: "11111111-1111-1111-1111-111111111111", logical_key: "spec-A.md",
+      version: 3, version_label: "v3", source_id: "job-reviewer-mounted-v3:ver-3", job_id: "job-reviewer-mounted-v3", created_at: "2026-12-19T11:00:00Z",
+    }],
     catalogById: new Map(),
     catalogByKey: new Map(),
     hasContextAssetBindings: true,
   });
   assert.equal(contextOnlyBaseline.baseline_status, "unverified_missing_version");
-  assert.match(contextOnlyBaseline.baseline_reason, /其他运行曾挂载共享材料/);
+  assert.equal(contextOnlyBaseline.actual_citation.citations.length, 0);
+  assert.match(contextOnlyBaseline.baseline_reason, /作业挂载或未绑定本次验收的报告/);
 });
 
 test("#1689 Phase 2 共同平台阻塞归并：平台恢复后明确区分已恢复推进与仍受阻任务", () => {
