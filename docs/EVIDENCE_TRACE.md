@@ -1,7 +1,7 @@
 # Finding 证据追踪与留存完整性（#767）
 
-> 状态：as-built，既有追踪已有历史定向与组合验收，#1019 用途投影的验收结果以对应提交的 CI 记录为准；诊断范围见正文。
-> 同步日期：2026-11-08
+> 状态：as-built，既有追踪已有历史定向与组合验收，#1019 用途投影与 #1697 对照检查观察模式的验收结果以对应提交的 CI 记录为准；诊断范围见正文。
+> 同步日期：2026-12-19
 
 管理 `GET /findings/:id/evidence-trace` 及 Finding 详情诊断追踪确认记录引用的 Fact。用途是核验来源与当前留存字节，不执行复现命令，不改变 Verify verdict、Plan、提交资格或历史记录。
 
@@ -40,3 +40,15 @@ Fact API 的 usage 是当前用途诊断。它区分普通过程观察、图上�
 Web 默认把 unverified 表达为已记录且未经人工确认，verifying 仅静态表达历史验证记录。列表将需要处理的数量标为已加载记录范围，普通内容按需展开。详情显示可行动原因、关联发现和来源执行入口、报告数量核对影响及完成判据入口。原有管理权限、报告数量保真、Plan 授权和终态门继续由各自权威路径判定。
 
 此次编写回归并核对既有 Actions 测试入口，本地未执行测试、构建、typecheck 或浏览器验证。最终提交的 Actions 结果以 PR 为准。
+
+## 对照检查观察模式（#1697）
+
+`VerificationEvidence` 可选携带 `control_check`（[verification-control-check.ts](../packages/shared-types/src/verification-control-check.ts)，严格 `.strict()`，不接受 `proof_path`；非法载荷返回字段级可修正 `RepairFeedback`，不结束 Job）。合法载荷随 Fact 原样存入不可变事件/画布节点与 Artifact 扩展（`verification.control_check`），并在 Verify Prompt 中只读投影且标明 `mode=observation` 与 `execution_assurance=not_attested`。
+
+`GET /findings/:id/evidence-trace`（逐 Fact）、`GET /findings/:id` 与 `GET /canvases/:id/facts/:nodeId` 在共享 8 MiB 预算内计算只读三维诊断 `control_check_diagnosis`（[verify-control-check.ts](../apps/scheduler/src/verify-control-check.ts)）：
+
+1. **材料声明（`material_claim`）**：原样呈现 Agent 提交的 `subject_revision`、`steps`、`expected`、`actual`、`exit_code`、`expected_exit_code`、`artifact_refs`、`limitations` 与声称 `outcome`，不将其视为宿主实证。
+2. **留存附件完整性（`retained_integrity`）**：复用 `inspectFactRetainedEvidence` 在宿主侧重读真实留存字节与 manifest SHA-256；校验来源 Job/Attempt/Artifact 有效且与 Finding 原始产出 Job 独立；校验 `subject_revision` 与冻结修订版一致；按归一化 URI（消除 `jobs/<jobId>/` 前缀变体）与归一化 SHA-256 严格拦截主测试与对照复用同一附件；检测退出码、HTTP 状态码、否定预期与主/对照结论的声明矛盾。
+3. **独立结论与执行保证（`status` + `execution_assurance`）**：输出五态只读状态（`control_supports`、`control_refutes`、`insufficient_evidence`、`unrecorded`、`legacy_unrecorded`）。无可靠旧契约版本证据时一律标 `unrecorded`，不按时间或缺失字段猜测 `legacy_unrecorded`，绝不改写历史不可变 Fact。即使留存字节核验通过且声明自洽，`execution_assurance` 仍恒为 `not_attested`，不构成宿主执行认证，也不阻断既有 `evaluateConfirmGate`。
+
+本片在观察模式运行，真实模型假阳性下降率收益保持 `unknown`。
