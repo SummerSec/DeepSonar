@@ -5,7 +5,8 @@ import { TaskNetworkEditor } from "../components/TaskNetworkEditor";
 import { SnapshotConfigurationNotice } from "../components/SnapshotConfigurationNotice";
 import { parseTaskContractDraft, taskFeedbackItems, type TaskContractFeedback } from "../task-contract-editor";
 import { ApiRequestError } from "../login-error";
-import { CaretRight, GitMerge, Plus, WarningCircle, X } from "@phosphor-icons/react";
+import { CaretRight, Plus, WarningCircle, X } from "@phosphor-icons/react";
+import { GitMerge } from "kubai-icons-react";
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, type CanvasSummary, type EffectiveFindingProtocol, type FindingProtocolConfig, type FindingSummary, type Project } from "../api";
@@ -18,7 +19,7 @@ import { SearchableMultiSelect } from "../SearchableSelect";
 import { useConfirmDialog } from "../components/ConfirmDialog";
 import { deriveTaskLifecycle, readScheduledStartAt } from "../task-lifecycle";
 import { formatBeijingTime, nextBeijing8amLocalValue, parseDatetimeLocalToIso, scheduleTimeIssue } from "../task-schedule";
-import { SEED_SEVERITY_OPTIONS, composeRetryErrorMessage, COMPOSE_SEED_VERIFY_OPTIONS, filterComposeSeedCandidates, MAX_COMPOSE_SEEDS, parseComposeSeedQuery } from "../composeTaskModel";
+import { SEED_SEVERITY_OPTIONS, composeRetryErrorMessage, COMPOSE_SEED_VERIFY_OPTIONS, defaultComposeTaskTemplate, filterComposeSeedCandidates, isComposeChainMode, MAX_COMPOSE_SEEDS, parseComposeSeedQuery } from "../composeTaskModel";
 import { useTaskRetry } from "../use-task-retry";
 import { DISPOSITION_OPTIONS, EmptyState, FilterSelect, PageHeader, PageSkeleton, PrimaryButton, SecondaryButton, SeverityBadge } from "../ui";
 import { TaskEnvironmentFields } from "./TaskEnvironmentFields.js";
@@ -29,11 +30,12 @@ type Filter = "" | "active" | "findings" | "archived" | "knowledge_history";
 /** 立即开始，或指定墙钟时间（按浏览器本地时区选择，提交为 ISO UTC）。 */
 type ScheduleMode = "immediate" | "at";
 
-function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }: { projectId: string; initialSeedIds?: string[]; onDone: (canvasId: string) => void; onCancel: () => void; flash: ReturnType<typeof useOperationFeedback>["flash"] }) {
+function NewTaskForm({ projectId, initialSeedIds = [], initialChainMode = false, onDone, onCancel, flash }: { projectId: string; initialSeedIds?: string[]; initialChainMode?: boolean; onDone: (canvasId: string) => void; onCancel: () => void; flash: ReturnType<typeof useOperationFeedback>["flash"] }) {
   const projectDefault = useProjectDefault(projectId);
+  const initialTemplate = defaultComposeTaskTemplate(initialSeedIds.length, initialChainMode);
   const [form, setForm] = useState<{ title: string; content: string; kind: "standard" | "compose"; network: "project" | "allow" | "deny"; schedule: ScheduleMode; startAtLocal: string; targetSoftware: string; targetVersion: string }>({
-    title: initialSeedIds.length ? "围绕选中 Finding 继续深挖" : "",
-    content: initialSeedIds.length ? "围绕选中 Finding 做确认、补证或组合链分析。" : "",
+    title: initialTemplate.title,
+    content: initialTemplate.content,
     kind: initialSeedIds.length ? "compose" : "standard",
     network: "project",
     schedule: "immediate",
@@ -217,7 +219,7 @@ function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }
                 onClick={() => setForm({ ...form, kind: "compose" })}
                 className="ds-segmented-btn"
               >
-                <GitMerge size={14} aria-hidden="true" />
+                <GitMerge size={14} trigger="auto" />
                 组合续挖
               </button>
             </div>
@@ -256,6 +258,11 @@ function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }
 
           {form.kind === "compose" && (
             <section className="ds-divider-top flex flex-col gap-3" aria-labelledby="compose-seeds-heading">
+              {initialChainMode && (
+                <p className="ds-field-hint">
+                  已按勾选发现预填串链组合种子与任务模板；请确认后手动点击「创建任务」，系统不会自动触发执行。
+                </p>
+              )}
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <h3 id="compose-seeds-heading" className="ds-surface-title">选择要深挖的 Finding（含未确认）</h3>
@@ -475,6 +482,10 @@ export function TasksPage() {
     () => parseComposeSeedQuery(searchParams.get("compose")),
     [searchParams],
   );
+  const initialChainMode = useMemo(
+    () => isComposeChainMode(searchParams.get("mode")),
+    [searchParams],
+  );
   const [project, setProject] = useState<Project | undefined>();
   const [filter, setFilter] = useState<Filter>("");
   const { message, kind, flash, clear } = useOperationFeedback(projectId);
@@ -664,7 +675,7 @@ export function TasksPage() {
       {hasData && <div role="group" aria-label="任务列表统计" className="mb-5 flex flex-wrap gap-2"><span className="rounded-full bg-white/[.025] px-3 py-2 font-mono text-[9px] text-zinc-600 ring-1 ring-white/[.045]"><strong className="mr-2 text-zinc-300">{visibleCount}</strong>{listLabel}</span><span className="rounded-full bg-run-400/[.055] px-3 py-2 font-mono text-[9px] text-run-400 ring-1 ring-run-400/10"><strong className="mr-2">{activeCount}</strong>正在推进</span><span className="rounded-full bg-high-500/[.055] px-3 py-2 font-mono text-[9px] text-high-500 ring-1 ring-high-500/10"><strong className="mr-2">{findingCount}</strong>风险发现</span></div>}
       {error && <div role="alert" className="mb-4 rounded-2xl bg-red-950/20 px-4 py-3 text-[12px] text-red-300 ring-1 ring-red-500/20">{error}</div>}
       <FeedbackNotice message={message} kind={kind} onDismiss={clear} />
-      {creating && <NewTaskForm projectId={projectId} initialSeedIds={initialSeedIds} flash={flash} onCancel={() => { setCreating(false); setSearchParams({}, { replace: true }); }} onDone={(canvasId) => navigate(`/projects/${projectId}/tasks/${canvasId}`)} />}
+      {creating && <NewTaskForm projectId={projectId} initialSeedIds={initialSeedIds} initialChainMode={initialChainMode} flash={flash} onCancel={() => { setCreating(false); setSearchParams({}, { replace: true }); }} onDone={(canvasId) => navigate(`/projects/${projectId}/tasks/${canvasId}`)} />}
 
       {loading ? <div role="status" aria-label="正在加载任务列表"><PageSkeleton rows={3} /></div> : !hasData ? null : filtered.length === 0 ? <EmptyState title={listStatus === "knowledge_history" ? "暂无知识整理历史" : canvases.length ? "没有匹配当前筛选的任务" : "下达第一项任务"} hint={canvases.length || listStatus === "knowledge_history" ? "切换筛选条件查看其它任务。" : "新建任务后将在这里展示进度与发现。"} action={!canvases.length && project?.status === "active" && listStatus === "active" && <PrimaryButton onClick={() => setCreating(true)}>下达任务</PrimaryButton>} /> : (
         <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-3">

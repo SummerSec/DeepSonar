@@ -172,6 +172,7 @@ test("项目二级导航同步展示在左侧边栏并带图标，且全站关�
 
 test("任务工作台顶栏提供一级流量审计页签、任务运行显示镜像 key、任务发现标题列自适应", () => {
   const page = readFileSync(new URL("../pages/TaskCanvasPage.tsx", import.meta.url), "utf8");
+  const findingsTab = readFileSync(new URL("./TaskFindingsTab.tsx", import.meta.url), "utf8");
   const mobileCards = readFileSync(new URL("./TaskWorkbenchMobileCards.tsx", import.meta.url), "utf8");
   const jobsPage = readFileSync(new URL("../pages/JobsPage.tsx", import.meta.url), "utf8");
 
@@ -187,11 +188,11 @@ test("任务工作台顶栏提供一级流量审计页签、任务运行显示�
   assert.match(jobsPage, />镜像<\/th>/);
   assert.match(jobsPage, /j\.runtime_image_key \?\? "—"/);
 
-  assert.match(page, /table className="w-full min-w-\[780px\] table-fixed"/);
-  assert.match(page, /<th className=\{`\$\{thCls\} w-\[136px\] whitespace-nowrap`\}>风险等级<\/th>/);
-  assert.match(page, /<th className=\{`\$\{thCls\} w-\[108px\] whitespace-nowrap`\}>时间<\/th>/);
-  assert.match(page, /<span className="line-clamp-2 break-words \[overflow-wrap:anywhere\]">\{f\.title\}<\/span>/);
-  assert.doesNotMatch(page, /block w-full line-clamp-2/);
+  assert.match(findingsTab, /table className="w-full min-w-\[780px\] table-fixed"/);
+  assert.match(findingsTab, /<th className=\{`\$\{thCls\} w-\[136px\] whitespace-nowrap`\}>风险等级<\/th>/);
+  assert.match(findingsTab, /<th className=\{`\$\{thCls\} w-\[108px\] whitespace-nowrap`\}>时间<\/th>/);
+  assert.match(findingsTab, /<span className="line-clamp-2 break-words \[overflow-wrap:anywhere\]">\{f\.title\}<\/span>/);
+  assert.doesNotMatch(findingsTab, /block w-full line-clamp-2/);
 });
 
 test("发现表格标题正确截断不冲突，设置页采用全尺寸容器查询自适应", () => {

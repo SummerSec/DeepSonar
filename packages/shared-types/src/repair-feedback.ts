@@ -173,12 +173,23 @@ function isPayloadFileExclusiveIssue(issue: ZodIssueLike): boolean {
   return issue.code === "custom" && issue.params?.kind === "payload_file_exclusive";
 }
 
+function isDuplicateDerivedFromIssue(issue: ZodIssueLike): boolean {
+  return issue.code === "custom" && issue.params?.kind === "duplicate_derived_from_finding_id";
+}
+
 function expectedFromZodIssue(issue: ZodIssueLike, operation: string, path: string | undefined): unknown {
   if (isPayloadFileExclusiveIssue(issue)) {
     return {
       kind: "payload_file_exclusive",
       allowed_top_level_fields: ["payload_file"],
       ...(path ? { move_inside_file: path } : {}),
+    };
+  }
+  if (isDuplicateDerivedFromIssue(issue)) {
+    return {
+      kind: "unique_uuids",
+      min: Number(issue.params?.min ?? 1),
+      max: Number(issue.params?.max ?? 8),
     };
   }
   if (isUtf8ByteLimitIssue(issue, operation, path)) {
@@ -206,6 +217,9 @@ function isUtf8ByteLimitIssue(issue: ZodIssueLike, operation: string, path: stri
 function sanitizedZodMessage(issue: ZodIssueLike, operation: string, path: string | undefined, expected: unknown): string {
   if (isPayloadFileExclusiveIssue(issue)) {
     return `payload_file 必须是唯一顶层字段。请将 ${path ?? "其他字段"} 放进 JSON 文件内部。本次拒绝只说明本次输入未执行。`;
+  }
+  if (isDuplicateDerivedFromIssue(issue)) {
+    return `derived_from_finding_ids 存在重复 UUID（${path ?? "derived_from_finding_ids"}）；请去重后仅提交 1-8 条有效来源 Finding UUID 并重试。`;
   }
   if (isUtf8ByteLimitIssue(issue, operation, path)) {
     const max = expected && typeof expected === "object" && "max" in expected

@@ -394,7 +394,7 @@ export interface CanvasEdge {
   id: string;
   from_node_id: string;
   to_node_id: string;
-  edge_type: "child" | "produces" | "verifies" | "reviewed_by" | "tested_by" | "next" | "from" | "to";
+  edge_type: "child" | "produces" | "verifies" | "reviewed_by" | "tested_by" | "next" | "from" | "to" | "depends_on" | "derived_from";
 }
 
 export interface CanvasData {
@@ -887,6 +887,8 @@ export interface JobSummary {
   id: string;
   project_id: string;
   canvas_id: string | null;
+  /** 派生来源父 Job ID（如 Hub 派发 Worker、Worker 派生 Verify）；顶层或旧数据为 null。 */
+  parent_job_id?: string | null;
   type: string;
   status: string;
   /** Scheduler authority for current waiting_human recovery and authorization. */
@@ -1224,6 +1226,15 @@ export interface DispositionHistoryEntry {
   evidence: DispositionEvidenceTarget[];
 }
 
+export interface DerivedFromFindingSummary {
+  id: string;
+  title: string;
+  severity: string | null;
+  verify_status: string;
+  disposition: string;
+  canvas_id: string | null;
+}
+
 export interface FindingFactEvidenceTraceItem {
   ref_id: string;
   ref_kind: string;
@@ -1260,6 +1271,8 @@ export interface FindingDetail {
   verification_control: FindingVerificationControl | null;
   /** 仅在调用方具备 tasks:read 时返回；无权限整段省略 */
   disposition_history?: DispositionHistoryEntry[];
+  /** 只读组合来源发现摘要（同项目作用域，不改写来源发现状态） */
+  derived_from_findings?: DerivedFromFindingSummary[];
   fact_evidence_trace?: FindingFactEvidenceTrace | null;
   finding: FindingSummary & {
     raw_json: Record<string, unknown>;

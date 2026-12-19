@@ -305,7 +305,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
     const queryStartedAt = performance.now();
     let queryResult: "success" | "error" = "success";
     const rows = await (async () => sql<Array<Record<string, unknown> & { id: string; status: string; cursor_created_at: string }>>`
-      SELECT j.id, j.project_id, j.canvas_id, j.type, j.status, j.priority, j.error,
+      SELECT j.id, j.project_id, j.canvas_id, j.parent_job_id, j.type, j.status, j.priority, j.error,
              j.started_at, j.finished_at, j.created_at,
              to_char(j.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at,
              p.name AS project_name, c.title AS canvas_title,

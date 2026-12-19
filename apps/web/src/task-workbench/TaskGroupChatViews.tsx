@@ -123,7 +123,7 @@ export function ArchivedMemberChat({
               jobStatus={member.status}
               agentCli={member.cli}
               targetNodeId={member.nodeId}
-              targetLabel={member.isHub ? "Hub" : `@${member.handle}`}
+              targetLabel={member.label}
               allowWakeHub={member.isHub}
               offerParallelDispatch={member.isHub && offerParallelDispatch}
               onHandoffToHub={!member.isHub && onHandoffToHub ? () => onHandoffToHub(member) : undefined}
@@ -369,6 +369,7 @@ export function GroupTimelineCard({
 export function SelectedMemberChatPane({
   member,
   memberCount,
+  memberCountLabel,
   railCollapsed,
   toggleRailCollapsed,
   canvasId,
@@ -383,6 +384,7 @@ export function SelectedMemberChatPane({
 }: {
   member: GroupChatMember;
   memberCount: number;
+  memberCountLabel?: string;
   railCollapsed: boolean;
   toggleRailCollapsed: () => void;
   canvasId: string;
@@ -408,7 +410,7 @@ export function SelectedMemberChatPane({
             className="ds-chat-rail-toggle"
           >
             <CaretRight size={11} />
-            <span>成员 ({memberCount})</span>
+            <span>成员 ({memberCountLabel ?? memberCount})</span>
           </button>
         )}
         <button
@@ -424,8 +426,11 @@ export function SelectedMemberChatPane({
           style={{ background: STATUS_COLOR[member.status] ?? "#71717a" }}
         />
         <strong className="font-mono text-[13px] text-[var(--text)]">
-          {member.isHub ? "Hub" : `@${member.handle}`}
+          {member.label}
         </strong>
+        {member.roundNumber !== null && (
+          <span className="ds-chat-round-pill">第 {member.roundNumber} 轮</span>
+        )}
         <span className="font-mono text-[11px] text-[var(--muted)]">
           {STATUS_LABEL[member.status] ?? member.status}
           {member.cli ? ` · ${member.cli}` : ""}
@@ -458,7 +463,7 @@ export function SelectedMemberChatPane({
                 jobType={member.jobType}
                 jobStatus={member.status}
                 targetNodeId={member.nodeId}
-                targetLabel={member.isHub ? "Hub" : `@${member.handle}`}
+                targetLabel={member.label}
                 allowWakeHub={member.isHub}
                 onSent={onSent}
               />
@@ -537,7 +542,7 @@ export function GroupHubWakeModePicker({
                 : "border-[var(--line)] text-[var(--muted)] hover:text-[var(--text)]"
             }`}
           >
-            Hub {hub.jobId.slice(0, 8)}{hub.cli ? ` · ${hub.cli}` : ""}
+            {hub.label} · {hub.jobId.slice(0, 8)}{hub.cli ? ` · ${hub.cli}` : ""}
           </button>
         );
       })}

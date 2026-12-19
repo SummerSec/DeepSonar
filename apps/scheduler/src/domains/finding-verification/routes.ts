@@ -20,6 +20,7 @@ import { sql } from "../../db.js";
 import { actorHasScope, type Actor } from "../../auth.js";
 import { loadFindingTrace } from "../../finding-trace.js";
 import { loadFactEvidenceTrace } from "../../fact-evidence-trace.js";
+import { loadDerivedFromFindings } from "../../finding-derivation.js";
 import { FINDINGS_LIST_WINDOW } from "../../finding-disposition.js";
 import { isUuid } from "../../project-scope.js";
 import { decodeCursor, encodeCursor, page, pageLimit, QueryParameterError, CursorError, cursorErrorHttpStatus } from "../../pagination.js";
@@ -628,6 +629,13 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
       : [];
     const trace = await loadFindingTrace(sql, finding, verification_rounds);
     const fact_evidence_trace = await loadFactEvidenceTrace(sql, finding, verification_rounds);
+    const derived_from_findings = await loadDerivedFromFindings(sql, {
+      findingId: id,
+      projectId: String(finding.project_id),
+      artifactId: finding.artifact_id == null ? null : String(finding.artifact_id),
+      rawJson: finding.raw_json,
+      actor: req.actor,
+    });
     // #1264：人工确认的证据按「单次处置」从审计记录取，而不是整列累计值；
     // 只有具备 tasks:read 才解析成可点击目标，并把人工追加的引用从旧字段里摘掉。
     const humanEvidence = await readHumanDispositionHistory(req.actor, { ...finding, ...research });
@@ -638,6 +646,7 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
       research,
       cluster_members: clusterMembers,
       last_research_run: lastRun ?? null,
+      derived_from_findings,
       verification_jobs: verification_jobs.map((verificationJob) => ({
         ...verificationJob,
         error: projectCredentialProviderError(verificationJob.error),

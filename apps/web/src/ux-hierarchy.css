@@ -733,6 +733,19 @@ html[data-color-scheme="light"] .ds-chat-member-status[data-tone="success"] {
 html[data-color-scheme="light"] .ds-chat-member-status[data-tone="danger"] {
   background: color-mix(in srgb, #ef4444 10%, #ffffff);
 }
+html[data-color-scheme="light"] .ds-chat-round {
+  background: rgba(255, 255, 255, .56);
+  border-color: rgba(15, 39, 74, .11);
+}
+html[data-color-scheme="light"] .ds-chat-round.is-ended {
+  background: rgba(255, 255, 255, .32);
+  border-color: rgba(15, 39, 74, .09);
+}
+html[data-color-scheme="light"] .ds-chat-round.has-selected,
+html[data-color-scheme="light"] .ds-chat-history-toggle.has-selected {
+  border-color: color-mix(in srgb, var(--accent) 42%, rgba(15, 39, 74, .12));
+  background: color-mix(in srgb, var(--accent) 8%, rgba(255, 255, 255, .82));
+}
 
 .task-workbench-header.is-collapsed {
   min-height: 46px;
@@ -2116,11 +2129,17 @@ html[data-color-scheme="light"] .ds-sb-sbar-pill {
   .ds-action-btn,
   .ds-pi-composer-send,
   .ds-chat-rail-toggle,
+  .ds-chat-round-toggle,
+  .ds-chat-history-toggle,
+  .ds-chat-rail-more-btn,
   .ds-sb-ubar-fill,
   .ds-sb-trend-rect,
   .ds-sb-trend-cap,
   .ds-sb-sbar-seg {
     transition: none !important;
     transform: none !important;
+  }
+  .ds-chat-round-caret {
+    transition: none !important;
   }
 }

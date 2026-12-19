@@ -266,10 +266,12 @@ export function normalizeFindingProposal(
   );
   const tags = [...new Set([...(proposal.tags ?? []), ...(known.length ? ["known_issue", ...known] : [])])];
   const impact = normalizeFindingImpact(proposal.impact);
+  const derivedFromIds = proposal.derived_from_finding_ids?.map((id) => id.trim().toLowerCase());
   return {
     ...rest,
     tags,
     ...(impact ? { impact } : {}),
+    ...(derivedFromIds && derivedFromIds.length > 0 ? { derived_from_finding_ids: derivedFromIds } : {}),
     title: proposal.title,
     profile,
     ...(proposal.scoring ? { scoring: normalizeFindingScoring(profile, proposal.scoring) } : {}),

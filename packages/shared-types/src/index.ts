@@ -1,6 +1,8 @@
 export * from "./asset-classification.js";
 import { TaskGoalReviewRequest, TaskGoalReviewResult } from "./task-goal-review.js";
 export * from "./finding-verification.js";
+import { DerivedFromFindingIds } from "./finding-derivation.js";
+export * from "./finding-derivation.js";
 export * from "./task-goal-review.js";
 export * from "./runtime-image-retirement.js";
 import { PublishWorkspaceSnapshotPayload } from "./workspace-snapshots.js";
@@ -528,6 +530,7 @@ export const FindingPayload = z
     impact: FindingImpact.optional(),
     outcome_claim: CandidateOutcomeClaim.optional(),
     vulnology: VulnologyEvidenceRequest.optional(),
+    derived_from_finding_ids: DerivedFromFindingIds.optional(),
     raw: z.record(z.string(), z.unknown()).optional(), // SARIF result 原文
   })
   .strict()
@@ -556,6 +559,7 @@ export const EmitFindingDirectPayload = z
     impact: FindingImpact.optional(),
     outcome_claim: CandidateOutcomeClaim.optional(),
     vulnology: VulnologyEvidenceRequest.optional(),
+    derived_from_finding_ids: DerivedFromFindingIds.optional(),
   })
   .strict();
 export type EmitFindingDirectPayload = z.infer<typeof EmitFindingDirectPayload>;
@@ -576,6 +580,7 @@ export const EmitFindingPayload = z
     impact: FindingImpact.optional(),
     outcome_claim: CandidateOutcomeClaim.optional(),
     vulnology: VulnologyEvidenceRequest.optional(),
+    derived_from_finding_ids: DerivedFromFindingIds.optional(),
     payload_file: z.string().min(1).max(200).regex(/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._/-]+$/).optional(),
   })
   .strict()

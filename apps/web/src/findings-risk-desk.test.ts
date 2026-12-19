@@ -42,16 +42,17 @@ test("task finding filters preserve every verification state and reset paginatio
 
 test("task finding page wires translated states to scoped server queries and URL pagination", () => {
   const source = readFileSync(new URL("./pages/TaskCanvasPage.tsx", import.meta.url), "utf8");
+  const tabSource = readFileSync(new URL("./task-workbench/TaskFindingsTab.tsx", import.meta.url), "utf8");
   assert.match(source, /const findingFilters = taskFindingQueryFilters\(searchParams, canvasId\)/);
   assert.match(source, /useFindingsQuery\(\s*"global", undefined, findingFilters, findingCursor/);
   assert.match(source, /const findingList = hasFindingQuery \? filteredFindings : findingHead/);
   assert.match(source, /tab === "findings"/);
   assert.match(source, /const visibleFindings = findingList\.rows/);
   assert.match(source, /updateFindingQuery\(searchParams, key, values\)/);
-  assert.match(source, /label="验证状态"[^\n]+options=\{FINDING_VERIFY_OPTIONS\}/);
-  assert.match(source, /FINDING_VERIFY_LABELS\[f\.verify_status\]/);
+  assert.match(tabSource, /label="验证状态"[\s\S]*?options=\{FINDING_VERIFY_OPTIONS\}/);
+  assert.match(tabSource, /FINDING_VERIFY_LABELS\[f\.verify_status\]/);
   assert.match(source, /\.\.\.findingIndex, \.\.\.findings, \.\.\.visibleFindings/);
-  assert.match(source, /aria-label="任务发现分页"/);
+  assert.match(tabSource, /aria-label="任务发现分页"/);
   assert.match(source, /findingList\.error/);
   assert.doesNotMatch(source, /const visibleFindings = findings\.filter/);
 });
