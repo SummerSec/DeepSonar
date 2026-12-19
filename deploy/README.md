@@ -176,6 +176,8 @@ API 默认 `http://127.0.0.1:8080/api/`，保留自定义路径前缀。Shell �
 
 受管多节点使用 Shell `--nodes /path/to/nodes.json` / PowerShell `-Nodes`；check、apply 和后续恢复须提供同一份绑定清单。清单须准确列出全部登记 remote worker，并显式指定受管 control 节点、SSH 主机、规范目录、Compose 项目和文件；SSH 固定主机身份，缺节点或版本/generation 不符阻断。升级与恢复均先准备/核验全部节点，再激活。旧源版本没有维护状态契约且含受管节点时，`resume-rollback` 仍保持隔离并拒绝放行；支持维护契约的源代已有多节点恢复接线，实际 SSH 连续代故障恢复已通过隔离验收。
 
+切换远端 Worker 的 OpenSandbox Server 且需要备份已有数据卷时，首次准备升级身份会在暂停领取前额外只读压缩一次。若预检失败，请核实 SSH、配置、缓存的辅助镜像和卷状态，确认压缩后归档不超过 64 MiB 再重试。检查期间原服务继续运行，卷可能继续增长，停机后仍以正式备份校验为准。若首次正式捕获失败，保留备份失败回执，按原节点清单执行标准回滚。只有未启动目标且原容器、配置与卷内容均核验通过时，才原样恢复源服务。证据不足时保持停机。
+
 历史同 schema 演练不能覆盖本维护路径。新命令、证据要求和剩余项见 [升级演练](UPGRADE_REHEARSAL.md) 与 [ADR 0008](../docs/architecture/adr/0008-maintenance-candidate-upgrade.md)。
 
 ## 快速开始
