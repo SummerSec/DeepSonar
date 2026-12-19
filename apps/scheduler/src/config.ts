@@ -1,11 +1,12 @@
 import { existsSync, readFileSync } from "node:fs";
+import { isIPv4, isIPv6 } from "node:net";
 import { allDeviceRigs, defaultDeviceRig, parseDeviceRigs } from "./device-rigs.js";
 import path from "node:path";
 import { RUNTIME_IMAGE_REGISTRY_DEFAULT_SYNC_SEC, RUNTIME_IMAGE_REGISTRY_MAX_SYNC_SEC } from "./runtime-image-registry-timing.js";
 import { parsePlatformSandboxLimitsEnv } from "./domains/role-runtime-snapshot/sandbox-limits.js";
 
 const DEFAULT_SHARED_ASSETS_HELPER_IMAGE =
-  "docker.io/library/busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23";
+  "docker.io/library/busybox@sha256:d08c8fa1bd2ff48a2e28bab531d5076edf66eed42730a526557206210ebe529c";
 
 /** 无依赖 .env 加载（Node 20+；不覆盖已有环境变量） */
 function loadEnvFile() {
@@ -147,6 +148,22 @@ function trustProxyHops(name: string, dflt: number): number {
   const v = Number(raw);
   recordConfigInput(name, Number.isSafeInteger(v) && v >= 0 && v <= 8);
   return Number.isSafeInteger(v) && v >= 0 && v <= 8 ? v : dflt;
+}
+
+const PRIVATE_IPV4_RE = /^(?:127\.|10\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[0-1])\.)/;
+const PRIVATE_IPV6_RE = /^(?:::1|(?:0+:){7}0*1|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/;
+
+function isTrustedProxyPeer(address: string): boolean {
+  const normalized = address.trim().toLowerCase().replace(/^::ffff:/, "");
+  if (isIPv4(normalized)) return PRIVATE_IPV4_RE.test(normalized);
+  if (isIPv6(normalized)) return PRIVATE_IPV6_RE.test(normalized);
+  return false;
+}
+
+/** Fastify 5.12+ 移除了纯数字 hop trustProxy；仅在代理对端属于本地/内网且未超跳数上限时信任转发头。 */
+export function buildTrustProxyOption(hops: number): false | ((address: string, hop: number) => boolean) {
+  if (!Number.isSafeInteger(hops) || hops <= 0) return false;
+  return (address: string, hop: number) => hop < hops && isTrustedProxyPeer(address);
 }
 
 const configuredDiskWarningPercent = percent(

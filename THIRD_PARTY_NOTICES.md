@@ -1,6 +1,6 @@
 # 第三方开源产品、仓库引用与许可证声明（Third-Party Notices）
 
-> 核对基准日期：2026-12-13
+> 核对基准日期：2026-12-19
 
 DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库的原创源码。DeepSonar 依赖、打包、内嵌（vendored）或调用的所有第三方开源项目、命令行工具、基础容器镜像与其他外部组件，均继续适用各自上游的许可证与版权条款。DeepSonar 的书面授权不授予任何第三方组件的额外权利；分发者与运维方须自行遵守所有适用第三方许可证义务。
 
@@ -35,11 +35,12 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 | --- | --- | --- | --- | --- |
 | **OpenSandbox**（Server / Egress / SDK） | https://github.com/opensandbox-group/OpenSandbox | SDK `1.3.0`；Server / Egress 镜像按 digest 钉选（[`deploy/docker-compose.opensandbox.yml`](deploy/docker-compose.opensandbox.yml)、[`deploy/Dockerfile.opensandbox-egress`](deploy/Dockerfile.opensandbox-egress)） | Agent 一次性隔离沙箱调度、容器生命周期管理与 Egress 流量管控 | `Apache-2.0` |
 | **PostgreSQL** | https://github.com/postgres/postgres | `postgres:16-alpine`（[`deploy/docker-compose.prod.yml`](deploy/docker-compose.prod.yml)） | 平台关系型数据库，承载项目、任务、状态与 append-only 审计账本 | `PostgreSQL` |
-| **PGSTY Silo** | https://github.com/pgsty/silo | `RELEASE.2026-08-06T00-00-00Z`（[`deploy/Dockerfile.silo`](deploy/Dockerfile.silo)） | 共享资产与证据的 S3 兼容对象存储服务（独立容器运行） | `AGPL-3.0-or-later` |
-| **Node.js** | https://github.com/nodejs/node | `>=24`；镜像基础 `node:24-alpine`、`node:24-bookworm-slim`、`24.22.3` | 平台服务（Scheduler / Web / Image Admission / Device Broker）及 Agent 运行时宿主 | `MIT` |
+| **PGSTY Silo** | https://github.com/pgsty/silo | `RELEASE.2026-12-16T00-00-00Z`（[`deploy/Dockerfile.silo`](deploy/Dockerfile.silo)） | 共享资产与证据的 S3 兼容对象存储服务（独立容器运行） | `AGPL-3.0-or-later` |
+| **Node.js** | https://github.com/nodejs/node | `>=24`；镜像基础 `node:24-alpine`（`24.24.0`）、`node:24-bookworm-slim`（`24.24.0`）、`24.22.3` | 平台服务（Scheduler / Web / Image Admission / Device Broker）及 Agent 运行时宿主 | `MIT` |
 | **pnpm** | https://github.com/pnpm/pnpm | `9.15.9`（[`package.json`](package.json)） | Monorepo 依赖管理与工作区构建 | `MIT` |
-| **BusyBox** | https://git.busybox.net/busybox | `docker.io/library/busybox`（按 digest 钉选，[`deploy/Dockerfile.assets-helper`](deploy/Dockerfile.assets-helper)） | 共享资产卷写入辅助容器 | `GPL-2.0-only` |
-| **Kubernetes `kubectl`** | https://github.com/kubernetes/kubernetes | `v1.36.4`（[`deploy/Dockerfile.scheduler`](deploy/Dockerfile.scheduler)） | OpenSandbox Kubernetes 模式下 Gateway 与 PVC 共享资产初始化 | `Apache-2.0` |
+| **BusyBox** | https://git.busybox.net/busybox | `docker.io/library/busybox:1.38.0-musl`（按 digest 钉选，[`deploy/Dockerfile.assets-helper`](deploy/Dockerfile.assets-helper)） | 共享资产卷写入辅助容器 | `GPL-2.0-only` |
+| **Kubernetes `kubectl`** | https://github.com/kubernetes/kubernetes | `v1.38.0`（[`deploy/Dockerfile.scheduler`](deploy/Dockerfile.scheduler)） | OpenSandbox Kubernetes 模式下 Gateway 与 PVC 共享资产初始化 | `Apache-2.0` |
+| **Docker Static CLI** | https://github.com/docker/cli | `29.10.2`（[`deploy/Dockerfile.scheduler`](deploy/Dockerfile.scheduler)） | OpenSandbox 受管 Docker 清理与共享资产卷生命周期控制 | `Apache-2.0` |
 | **mitmproxy** | https://github.com/mitmproxy/mitmproxy | 随 `opensandbox/egress` 基础镜像内置（[`deploy/Dockerfile.opensandbox-egress`](deploy/Dockerfile.opensandbox-egress)） | 沙箱出口流量审计与透明代理扩展宿主 | `MIT` |
 | **Alpine Linux / Debian / Kali Linux** | https://alpinelinux.org · https://www.debian.org · https://www.kali.org | `alpine`、`bookworm-slim`、`kalilinux/kali-last-release`（按 digest 钉选） | 服务镜像与 Agent 沙箱基础操作系统层 | 多许可证集合（以镜像内包元数据为准） |
 
@@ -49,10 +50,10 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 
 | 组件 / 产品 | 上游仓库 | 默认钉选版本 | 在 DeepSonar 中的用途 | 许可证 |
 | --- | --- | --- | --- | --- |
-| **Sigstore Cosign** | https://github.com/sigstore/cosign | `v3.1.3` | 第三方与发布 OCI 镜像签名校验 | `Apache-2.0` |
-| **Anchore Syft** | https://github.com/anchore/syft | `v1.51.0` | 为准入 OCI 镜像生成 CycloneDX SBOM | `Apache-2.0` |
-| **Aqua Security Trivy** | https://github.com/aquasecurity/trivy | `0.74.0` | OCI 镜像漏洞与配置扫描 | `Apache-2.0` |
-| **ClamAV** | https://github.com/Cisco-Talos/clamav | `1.5.4` | OCI 镜像恶意文件扫描 | `GPL-2.0-only` |
+| **Sigstore Cosign** | https://github.com/sigstore/cosign | `v3.1.7` | 第三方与发布 OCI 镜像签名校验 | `Apache-2.0` |
+| **Anchore Syft** | https://github.com/anchore/syft | `v1.58.0` | 为准入 OCI 镜像生成 CycloneDX SBOM | `Apache-2.0` |
+| **Aqua Security Trivy** | https://github.com/aquasecurity/trivy | `0.77.0` | OCI 镜像漏洞与配置扫描 | `Apache-2.0` |
+| **ClamAV** | https://github.com/Cisco-Talos/clamav | `1.5.5` | OCI 镜像恶意文件扫描 | `GPL-2.0-only` |
 
 ### 1.3 自定义 OpenSandbox Egress Python 依赖
 
@@ -78,32 +79,32 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 | 包名 | 上游仓库 | 当前版本 | 使用位置与用途 | 许可证 |
 | --- | --- | --- | --- | --- |
 | **@alibaba-group/opensandbox** | https://github.com/opensandbox-group/OpenSandbox | `1.3.0` | `runtime-sandbox`：OpenSandbox 客户端 SDK | `Apache-2.0` |
-| **@aws-sdk/client-s3** | https://github.com/aws/aws-sdk-js-v3 | `3.1104.0` | `scheduler`：S3 兼容对象存储（Silo）读写客户端 | `Apache-2.0` |
-| **fastify** | https://github.com/fastify/fastify | `5.11.0` | `scheduler`、`device-broker`：HTTP API 服务框架 | `MIT` |
-| **@fastify/websocket** | https://github.com/fastify/fastify-websocket | `11.3.0` | `scheduler`：实时事件流与终端 WebSocket 支持 | `MIT` |
+| **@aws-sdk/client-s3** | https://github.com/aws/aws-sdk-js-v3 | `3.1194.0` | `scheduler`：S3 兼容对象存储（Silo）读写客户端 | `Apache-2.0` |
+| **fastify** | https://github.com/fastify/fastify | `5.12.10` | `scheduler`、`device-broker`：HTTP API 服务框架 | `MIT` |
+| **@fastify/websocket** | https://github.com/fastify/fastify-websocket | `11.3.8` | `scheduler`：实时事件流与终端 WebSocket 支持 | `MIT` |
 | **postgres** | https://github.com/porsager/postgres | `3.4.9` | `scheduler`、`image-admission`：PostgreSQL 驱动 | `Unlicense` |
 | **undici** | https://github.com/nodejs/undici | `7.30.2` | `runtime-sandbox`：HTTP/1.1 与连接池传输客户端 | `MIT` |
-| **zod** | https://github.com/colinhacks/zod | `4.4.3` | `shared-types`、`scheduler`、`device-broker`：运行时数据与契约校验 | `MIT` |
+| **zod** | https://github.com/colinhacks/zod | `4.6.7` | `shared-types`、`scheduler`、`device-broker`：运行时数据与契约校验 | `MIT` |
 | **ae-cvss-calculator** | https://github.com/org-metaeffekt/metaeffekt-universal-cvss-calculator | `1.0.13` | `scheduler`：CVSS 向量解析与漏洞评分计算 | `Apache-2.0` |
-| **jszip** | https://github.com/Stuk/jszip | `3.10.1` | `scheduler`：报告与产物归档 ZIP 打包/解包 | `MIT OR GPL-3.0-or-later` |
-| **smol-toml** | https://github.com/squirrelchat/smol-toml | `1.7.1` | `scheduler`、`web`：TOML 配置解析与序列化 | `BSD-3-Clause` |
-| **yaml** | https://github.com/eemeli/yaml | `2.9.0` | `scheduler`、`web`、`runtime-sandbox`：YAML 契约与清单解析 | `ISC` |
+| **jszip** | https://github.com/Stuk/jszip | `3.10.2` | `scheduler`：报告与产物归档 ZIP 打包/解包 | `MIT OR GPL-3.0-or-later` |
+| **smol-toml** | https://github.com/squirrelchat/smol-toml | `1.9.1` | `scheduler`、`web`：TOML 配置解析与序列化 | `BSD-3-Clause` |
+| **yaml** | https://github.com/eemeli/yaml | `2.9.1` | `scheduler`、`web`、`runtime-sandbox`：YAML 契约与清单解析 | `ISC` |
 
 ### 2.2 Web 前端运行时依赖（`apps/web`）
 
 | 包名 | 上游仓库 | 当前版本 | 用途 | 许可证 |
 | --- | --- | --- | --- | --- |
-| **react** / **react-dom** | https://github.com/facebook/react | `19.2.8` | 前端 UI 组件与渲染引擎 | `MIT` |
-| **react-router-dom** | https://github.com/remix-run/react-router | `7.18.2` | 客户端路由管理 | `MIT` |
+| **react** / **react-dom** | https://github.com/facebook/react | `19.3.1` | 前端 UI 组件与渲染引擎 | `MIT` |
+| **react-router-dom** | https://github.com/remix-run/react-router | `7.18.8` | 客户端路由管理 | `MIT` |
 | **@xyflow/react** | https://github.com/xyflow/xyflow | `12.11.2` | 任务研究地图（Canvas）节点与边可视化画布 | `MIT` |
-| **elkjs** | https://github.com/kieler/elkjs | `0.12.0` | Canvas 流程图自动布局引擎 | `EPL-2.0 OR GPL-3.0-or-later` |
+| **elkjs** | https://github.com/kieler/elkjs | `0.12.2` | Canvas 流程图自动布局引擎 | `EPL-2.0 OR GPL-3.0-or-later` |
 | **@xterm/xterm** / **@xterm/addon-fit** | https://github.com/xtermjs/xterm.js | `6.0.0` / `0.11.0` | Web 端沙箱 PTY 交互终端与尺寸自适应 | `MIT` |
-| **tailwindcss** / **@tailwindcss/vite** | https://github.com/tailwindlabs/tailwindcss | `4.3.3` | 原子化样式系统与 Vite 集成插件 | `MIT` |
-| **motion** | https://github.com/motiondivision/motion | `15.0.2` | 界面状态过渡动效 | `MIT` |
+| **tailwindcss** / **@tailwindcss/vite** | https://github.com/tailwindlabs/tailwindcss | `4.3.5` | 原子化样式系统与 Vite 集成插件 | `MIT` |
+| **motion** | https://github.com/motiondivision/motion | `15.0.3` | 界面状态过渡动效 | `MIT` |
 | **@phosphor-icons/react** | https://github.com/phosphor-icons/react | `2.1.10` | 界面矢量图标集 | `MIT` |
-| **kubai-icons-react** | https://www.npmjs.com/package/kubai-icons-react | `0.23.1` | 界面动效矢量图标集 | `MIT` |
+| **kubai-icons-react** | https://www.npmjs.com/package/kubai-icons-react | `0.28.2` | 界面动效矢量图标集 | `MIT` |
 | **html-to-image** | https://github.com/bubkoo/html-to-image | `1.11.13` | Canvas / 视图导出为图片 | `MIT` |
-| **@fontsource-variable/noto-sans-sc** / **@fontsource/noto-sans-mono** | https://github.com/fontsource/font-files | `5.3.0` | 内置思源黑体与等宽字体资源 | `OFL-1.1` |
+| **@fontsource-variable/noto-sans-sc** / **@fontsource/noto-sans-mono** | https://github.com/fontsource/font-files | `5.3.2` / `5.3.1` | 内置思源黑体与等宽字体资源 | `OFL-1.1` |
 
 ### 2.3 构建、类型与测试开发依赖（`devDependencies`）
 
@@ -113,7 +114,7 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 | **vite** | https://github.com/vitejs/vite | `6.4.3` | `web` 开发服务器与生产构建打包 | `MIT` |
 | **@vitejs/plugin-react** | https://github.com/vitejs/vite-plugin-react | `4.7.0` | Vite React 构建集成 | `MIT` |
 | **@rollup/wasm-node** | https://github.com/rollup/rollup | `4.62.4` | Rollup WASM 回退支持 | `MIT` |
-| **tsx** | https://github.com/privatenumber/tsx | `4.23.1` | TypeScript 直接运行与测试执行器 | `MIT` |
+| **tsx** | https://github.com/privatenumber/tsx | `4.23.16` | TypeScript 直接运行与测试执行器 | `MIT` |
 | **jsdom** | https://github.com/jsdom/jsdom | `26.1.0` | 前端 DOM 单元测试环境 | `MIT` |
 | **@types/node** / **@types/react** / **@types/react-dom** / **@types/react-router-dom** / **@types/jsdom** | https://github.com/DefinitelyTyped/DefinitelyTyped | 见各 `package.json` | TypeScript 类型定义文件 | `MIT` |
 

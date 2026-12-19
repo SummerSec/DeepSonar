@@ -13,21 +13,21 @@
     "db:rebuild": "tsx src/schema-rebuild-cli.ts"
   },
   "dependencies": {
-    "@aws-sdk/client-s3": "^3.1104.0",
+    "@aws-sdk/client-s3": "^3.1194.0",
     "@deepsonar/runtime-sandbox": "workspace:*",
     "@deepsonar/shared-types": "workspace:*",
-    "@fastify/websocket": "^11.3.0",
+    "@fastify/websocket": "^11.3.8",
     "ae-cvss-calculator": "1.0.13",
-    "fastify": "^5.11.0",
-    "jszip": "^3.10.1",
+    "fastify": "^5.12.10",
+    "jszip": "^3.10.2",
     "postgres": "^3.4.9",
-    "smol-toml": "^1.7.1",
-    "yaml": "^2.9.0",
-    "zod": "^4.4.3"
+    "smol-toml": "^1.9.1",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^26.1.2",
-    "tsx": "^4.23.1",
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
     "typescript": "^5.9.3"
   },
   "description": "",
