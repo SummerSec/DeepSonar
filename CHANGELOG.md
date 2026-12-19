@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+## [0.8.10] - 2026-12-19
+
+### 修复
+
+- **远端 Worker 下载镜像失败后可以按原记录回滚**（#1695、#1701）。升级会先保存原配置和数据卷的备份记录，再拉取目标 execd 或 Egress 镜像。重试和回滚都会核对停机前的来源。配置不符、缺少必要记录或无法确认数据安全时，节点保持停机，避免用错误的备份覆盖现场。
+- **在停机前发现备份过大**（#1700、#1705）。更换远端 OpenSandbox Server 且需要备份持久卷时，先只读试打包。超过[压缩归档上限](https://github.com/SummerSec/DeepSonar/blob/v0.8.10/docs/OPENSANDBOX_1_2_UPGRADE.md#后续成组同步升级约束1693)会中止升级，Worker 继续运行。如果卷在预检后增长导致正式备份失败，只有原实例、配置、卷和失败记录都能相互印证时才可恢复。多节点回滚中断后可核对已恢复的节点并继续，不重复重建它们。
+- **修复纯 IPv4 Linux 主机上受管 Docker 沙箱启动失败**（#1691、#1692）。仅在目标容器确认内核不支持 IPv6 后调整运行时配置，保留磁盘上的原配置。双栈继续启用 IPv6 防护，探测结果不明时停止启动。
+- **任务详情区分模型排队、响应流损坏和自动压缩中断**（#1665、#1677、#1683、#1700）。Pi 主回复或自动摘要断流时，宿主记录原因并请求停止，不额外发起模型轮次。任务仍可能失败，不能据此判断上游是否已执行或计费。任务完成已获确认后，网关拦截后续主请求（#1674）。
+- **群聊回复保留原来的人工请求**（#1670、#1671）。Hub 等待人工回复时，草稿绑定当时的请求。等待对象变更后不再静默改投。会话关闭时，系统区分写入前已拒绝和附件可能已写入的情况，避免重复投递。
+- PostgreSQL 就绪检查不再尝试登录已禁用的初装角色（#1663）。官方技能目录遇到限流时按上游提示延后检查，无法安全确定重试时间时暂停自动检查（#1678）。
+- 修正流量审计对大响应的回传处理，避免仅因目标侧 TLS 中断就把没有记录丢失的会话判为不完整（#1669）。
+
+### 界面
+
+- 运行态势页集中展示核心指标、近期运行情况和优先待处理事项。改善键盘导航和刷新时的焦点保持，修复创建项目与快速启动表单的复选框、按钮错位（#1690）。
+
+### 升级注意事项
+
+- 从 v0.8.9 升级时数据库基线仍为 93。升级前请备份并验证可恢复，按[部署说明](https://github.com/SummerSec/DeepSonar/blob/v0.8.10/docs/ONE_CLICK_DEPLOYMENT.md)同步 Compose、`deploy/postgres-ready.sh` 和 `deploy/opensandbox/ipv6_support.py`。平台镜像摘要以本版 GitHub Release 附件 `runtime-image-registry.json` 的 `platform` 段为准。
+- 自定义 Server 镜像须通过固定摘要和启动入口预检。请使用配套的 Egress 镜像，DNS 模式不提供 IP 层全隔离。内核支持 IPv6 但缺少 IPv6 NAT 时，需补齐内核能力。外部管理的 Server 和 Kubernetes 不使用此次 Docker 启动探测。
+- 旧升级现场缺少必要回执时，新版不会补造记录。请保留原卷与升级目录，核对[受控升级和恢复说明](https://github.com/SummerSec/DeepSonar/blob/v0.8.10/docs/OPENSANDBOX_1_2_UPGRADE.md)后再操作。
+
 ## [0.8.9] - 2026-12-16
 
 ### 新增
@@ -2328,4 +2350,5 @@
 [0.8.6]: https://github.com/SummerSec/DeepSonar/compare/v0.8.5...v0.8.6
 [0.8.7]: https://github.com/SummerSec/DeepSonar/compare/v0.8.6...v0.8.7
 [0.8.8]: https://github.com/SummerSec/DeepSonar/compare/v0.8.7...v0.8.8
+[0.8.10]: https://github.com/SummerSec/DeepSonar/compare/v0.8.9...v0.8.10
 [0.8.9]: https://github.com/SummerSec/DeepSonar/compare/v0.8.8...v0.8.9
