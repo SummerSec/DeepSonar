@@ -5,6 +5,7 @@ import { api, type FactDetail } from "./api";
 import { factHumanActions, type HumanFactVerificationStatus } from "./fact-verification";
 import { VERIFICATION_META } from "./semantics";
 import { FactUsagePanel } from "./FactUsagePanel";
+import { ControlCheckDiagnosisPanel } from "./ControlCheckDiagnosisPanel";
 import { MarkdownView } from "./MarkdownView";
 import { SeverityBadge, StatusBadge, formatTime } from "./ui";
 import { ActionButton, MotionDrawerShell } from "./components/interactions/ActionPrimitives";
@@ -266,6 +267,8 @@ export function FactDetailPanel({
                 )}
               </div>
             </section>
+
+            <ControlCheckDiagnosisPanel diagnosis={detail.control_check_diagnosis} />
 
             <section className="theme-divider mt-6 border-t pt-5" aria-labelledby="fact-trace-heading">
               <h2 id="fact-trace-heading" className="text-[14px] font-medium text-zinc-200">证据链路</h2>
