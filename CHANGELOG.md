@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+## [0.8.11] - 2026-12-19
+
+### 新增
+
+- **验证对照检查观察模式与三维只读诊断**（#1697、#1702）。`VerificationEvidence` 支持可选严格字段 `control_check`（拒绝未知字段与 `proof_path`，非法输入返回可修正 `RepairFeedback`，单次拒绝不结束 Job）。`GET /findings/:id/evidence-trace`、`GET /findings/:id` 与 `GET /canvases/:id/facts/:nodeId` 在共享读取预算（按 2026-12-19 的 [criterion-evidence.ts](https://github.com/SummerSec/DeepSonar/blob/v0.8.11/apps/scheduler/src/domains/plan-protocol/criterion-evidence.ts) 为 8 MiB）内返回纯人工只读三维诊断 `control_check_diagnosis`，并在 Fact 与 Finding 详情页展示材料声明、留存附件完整性与独立结论/执行保证三栏结果。首期仅处于观察模式，不进入 Verify Prompt、不改写历史不可变 Fact、不阻断既有确认门禁；在缺少独立宿主执行结论来源前，`execution_assurance` 恒为 `not_attested`，诊断结论恒保持 `insufficient_evidence`，真实模型假阳性下降率收益保持 `unknown`。
+- **研究地图只读暴露面树视图与脱敏目标流量聚合接口**（#1698、#1703）。在任务工作台「研究地图」页签内新增「执行图 / 暴露面树（`?map=surface`）」二级模式切换，保持八个一级页签不变。暴露面树严格分层展示覆盖前沿（五态保真，区分画布总数、筛选结果数与当前页条数）与目标流量观测；仅流量观测不计入覆盖分母、不回写 `canvas_coverage_items`。新增 `GET /canvases/:id/surface-traffic`（`tasks:read` 与同项目校验），仅聚合未软删除的 `traffic_class=target` 记录，并仅消费具备显式公开依据的可信模板（缺少此类来源时仅返回粗粒度合计与固定标准 HTTP 方法枚举，未知方法合并为 `OTHER`），绝不展开未确认路径或透出原始 query、Header、Cookie、Token 与正文；同步补强 `GET /canvases/:id/coverage` 同项目隔离校验。仅有 `tasks:read` 无 `findings:read` 时隐藏 Finding 层与数量，遇撤权或 401/403 立即清空旧数据并丢弃晚到响应。
+- **显式按需串链组合入口与复合 Finding `derived_from` 关系**（#1699、#1704）。`emit_finding` 新增可选 `derived_from_finding_ids`（按 2026-12-19 的 [finding-derivation.ts](https://github.com/SummerSec/DeepSonar/blob/v0.8.11/packages/shared-types/src/finding-derivation.ts) 为 1–8 条去重 UUID），事务内校验同项目与当前画布/compose 冻结种子作用域，拒绝悬空、重复、自引用与跨项目引用并返回可修正 `RepairFeedback`，写入 `artifact_relations('derived_from')` 与同画布 `canvas_edges('derived_from')`，绝不改写来源发现状态；新复合发现独立走 Fact-first Verify。`GET /findings/:id` 只读投影同项目 `derived_from_findings`，Finding 详情页新增来源发现溯源区块。在任务发现与项目发现页，对具备 `tasks:write` 与 `findings:read` 且同项目权限的用户提供多选入口（按 2026-12-19 的 [composeTaskModel.ts](https://github.com/SummerSec/DeepSonar/blob/v0.8.11/apps/web/src/composeTaskModel.ts) 为 2–8 条发现）与「发起串链组合任务」按钮，仅跳转 `?compose=...&mode=chain` 预填表单，不自动提交，也不阻断普通任务默认完成路径。
+- **群聊成员栏按 Hub 轮次折叠聚合与顺序数字编号**（#1709）。`GET /jobs` 列表返回 `parent_job_id` 以关联每轮 Hub 与派生子运行。任务群聊左侧成员栏按创建顺序为 Hub（`Hub #1`、`Hub #2`…）与同类 Agent（`@explore-1`、`@audit-2`…）分配稳定递增序号，并按 Hub 决策轮次聚合；进行中轮次默认展开，全部结束的历史轮次默认折叠进「历史轮次」。`@` 定向路由支持精确编号与唯一活跃角色简写，锁定草稿不可变接收者身份，禁止非待人工或历史 `@hub-N` 误转交至其他轮次，并在多同名活跃成员时给出带具体编号的可修正提示。
+
+### 变更
+
+- 同步 `v0.8.10` 随附的运行镜像清单与平台镜像摘要（#1707）。
+
+### 升级注意事项
+
+- 从 `v0.8.10` 升级时数据库基线仍为 `93`（零 schema 变更），无需重建数据库；升级前请备份并验证可恢复。
+- 平台镜像摘要与运行时镜像清单以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，请勿以默认分支中的旧版随附清单代替。
+- 本版未升级上游 OpenSandbox 组件，继续沿用 `#1645` 过渡基线；后续成组同步升级仍由 `#1693` 跟踪。
+
 ## [0.8.10] - 2026-12-19
 
 ### 修复
@@ -2352,3 +2371,4 @@
 [0.8.8]: https://github.com/SummerSec/DeepSonar/compare/v0.8.7...v0.8.8
 [0.8.10]: https://github.com/SummerSec/DeepSonar/compare/v0.8.9...v0.8.10
 [0.8.9]: https://github.com/SummerSec/DeepSonar/compare/v0.8.8...v0.8.9
+[0.8.11]: https://github.com/SummerSec/DeepSonar/compare/v0.8.10...v0.8.11
