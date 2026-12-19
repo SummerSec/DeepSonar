@@ -12,11 +12,16 @@ export function maintenanceNodes({inventory, registeredWorkerIds, transport, run
   return {
     bindingHash: runner.bindingHash,
     async fence(generation) {for (const node of runner.nodes) await runner.fence({id: node.id, generation});},
-    async inspectSources({generation}) {
+    async inspectSources({generation, opensandboxImage}) {
       const results = {};
       for (const node of runner.nodes) {
         if (node.kind === 'worker') {
-          results[node.id] = await runner.inspectSource({id: node.id, generation});
+          try {
+            results[node.id] = await runner.inspectSource({id: node.id, generation, opensandboxImage});
+          } catch (error) {
+            if (!opensandboxImage) throw error;
+            throw new Error(`Worker ${node.id} preflight failed before drain. Check SSH, source configuration, cached helper and the 64 MiB compressed backup limit.`);
+          }
         }
       }
       return results;
@@ -49,7 +54,9 @@ export function maintenanceNodes({inventory, registeredWorkerIds, transport, run
           const expectedSrcEgress = expectedSourceOpensandboxEgressImagesByNode?.[node.id];
           const expectedSrcCfgSha = expectedSourceOpensandboxConfigSha256sByNode?.[node.id];
           const restoreBackupGen = restoreOpensandboxBackupByNode ? restoreOpensandboxBackupByNode[node.id] : restoreOpensandboxBackupFromGeneration;
+          const identity = saved.opensandbox?.workerSourceVolumes?.[node.id];
           await runner.prepareWorker({...common, generationToken: saved.workerToken,
+            ...(identity ? {sourceVolume: { identity, configSha256: saved.opensandbox.workerSourceConfigSha256s[node.id] }} : {}),
             workerScript, workerContract, workerScriptSha256: hash(workerScript), workerContractSha256: hash(workerContract),
             ...(nodeOsImage ? {opensandboxImage: nodeOsImage} : {}),
             ...(nodeExecdImage ? {opensandboxExecdImage: nodeExecdImage} : {}),
