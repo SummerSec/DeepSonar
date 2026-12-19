@@ -1292,7 +1292,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 ### CON-003 单一 schema 基线
 
-受管远端 Worker 的 OpenSandbox 卷备份在首次捕获、同代复核和回滚时统一限制为压缩后 64 MiB，配置和回执仍限 1 MiB。归档无法核实则保持停机，不带着未确认的卷启动旧镜像（#1695）。详见[部署视图](07-deployment-view.md)。
+受管远端 Worker 的 OpenSandbox 卷备份在首次捕获、同代复核和回滚时统一限制为压缩后 64 MiB，配置和回执仍限 1 MiB。远端拉取目标 `execd` 或 Egress 前，先持久化原配置、适用的卷备份和回执。拉取失败后按绑定的原配置和卷恢复。已准备的代次缺失必要回执或校验失败时，保持停机，不从可能已切换的现场重建回执（#1695）。详见[部署视图](07-deployment-view.md)。
 
 - **规范要求**：`database/schema.sql` 必须是唯一 schema 基线且与 `SCHEMA_VERSION` 同步；改表必须修改基线、bump 版本并重建/验证，不得添加启动时增量 ALTER 链或按旧版本隐式迁移。
 - **决策来源**：稳定列、外键、唯一约束和权限骨架需要可审计的单一来源。

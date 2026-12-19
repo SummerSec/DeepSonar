@@ -336,6 +336,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
             const sourceBytes = await readNonSymlink(path.join(sourceDir, "opensandbox-config-source.toml"));
             const sourceText = sourceBytes.toString("utf8");
             if (sha(sourceBytes) !== origConfigMeta.source_config_sha256
+              || (request.expectedSourceOpensandboxConfigSha256 && request.expectedSourceOpensandboxConfigSha256 !== origConfigMeta.source_config_sha256)
               || parseOpenSandboxExecdImageFromToml(sourceText) !== origConfigMeta.previous_opensandbox_execd_image
               || parseOpenSandboxEgressImageFromToml(sourceText) !== origConfigMeta.previous_opensandbox_egress_image) {
               throw new Error("worker opensandbox config rollback backup integrity mismatch");
@@ -375,6 +376,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
             baseSourceExecdImage = existingConfigMeta.previous_opensandbox_execd_image;
             baseSourceEgressImage = existingConfigMeta.previous_opensandbox_egress_image;
           } else {
+            if (metadata) throw new Error("worker opensandbox config backup receipt missing after preparation");
             const actualSource = await resolveWorkerActualConfigSource();
             if (request.expectedSourceOpensandboxExecdImage && actualSource.execdImage !== request.expectedSourceOpensandboxExecdImage) {
               throw new Error("worker opensandbox actual execd digest disagrees with expected pre-upgrade source");
@@ -462,7 +464,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     }
     const requestHash = sha(JSON.stringify(evidence));
     if (metadata && metadata.request_hash !== requestHash) throw new Error("generation already bound to a different candidate");
-    if (node.kind === "worker") {
+    const ensureWorkerImages = async () => {
       for (const digestRef of [evidence.opensandbox_execd_image, evidence.opensandbox_egress_image].filter(Boolean)) {
         let cached = true;
         try { await run(["image", "inspect", digestRef]); } catch { cached = false; }
@@ -471,7 +473,11 @@ export async function remoteNodeAction(request, testDependencies = {}) {
           await run(["image", "inspect", digestRef]);
         }
       }
-    }
+    };
+    const restoringWorker = node.kind === "worker"
+      && Boolean(request.restoreOpensandboxBackupFromGeneration || request.restoreOpensandboxConfigFromGeneration);
+    // Verify rollback dependencies before touching the source volume.
+    if (restoringWorker) await ensureWorkerImages();
     await run([...compose, "stop", ...services]);
     if (node.kind === "worker" && request.opensandboxImage) {
       const beforeOpenSandbox = beforeRows.find(row => row.Config?.Labels?.["com.docker.compose.service"] === "opensandbox");
@@ -585,6 +591,8 @@ export async function remoteNodeAction(request, testDependencies = {}) {
             if (typeof helperImage !== "string" || !helperImage) throw new Error("worker helper image unavailable");
             verifyWorkerArchive(helperImage, await readArchive(backupFilePath), existingBackup.backup_sha256);
           }
+        } else if (metadata) {
+          throw new Error("worker opensandbox backup receipt missing after preparation");
         } else if (beforeOpenSandbox && beforeOpenSandbox.Config?.Image && beforeOpenSandbox.Config.Image !== request.opensandboxImage) {
           if (osMounts.length === 1) {
             if (typeof helperImage !== "string" || !helperImage) throw new Error("worker helper image unavailable");
@@ -629,6 +637,13 @@ export async function remoteNodeAction(request, testDependencies = {}) {
         }
       }
     }
+    // The maintenance host has already fenced this Worker. A cold pull can fail,
+    // so persist both rollback receipts before fetching either candidate (#1695).
+    if (workerConfigSourceBackup) {
+      await privateWrite(path.join(directory, "opensandbox-config-source.toml"), workerConfigSourceBackup.bytes);
+      await privateWrite(path.join(directory, "opensandbox-config-backup.json"), JSON.stringify(workerConfigSourceBackup.meta));
+    }
+    if (node.kind === "worker" && !restoringWorker) await ensureWorkerImages();
     // Compose performs interpolation even in JSON. Escape every dollar so credentials stay literal.
     for (const service of Object.values(overlay.services)) {
       if (service.environment) {
@@ -638,10 +653,6 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     if (node.kind === "worker") {
       await privateWrite(path.join(directory, "worker-register.mjs"), request.workerScript);
       await privateWrite(path.join(directory, "worker-register-contract.mjs"), request.workerContract);
-      if (workerConfigSourceBackup) {
-        await privateWrite(path.join(directory, "opensandbox-config-source.toml"), workerConfigSourceBackup.bytes);
-        await privateWrite(path.join(directory, "opensandbox-config-backup.json"), JSON.stringify(workerConfigSourceBackup.meta));
-      }
       if (rewrittenOpensandboxConfig !== null) {
         await privateWrite(path.join(directory, "opensandbox-config.toml"), rewrittenOpensandboxConfig);
       }
