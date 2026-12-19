@@ -1,7 +1,7 @@
 # DeepSonar Design
 
 > 状态：**当前主线 as-built 执行摘要与演进边界**。实现、工程验收与独立质量分开记录。
-> 同步日期：2026-12-15
+> 同步日期：2026-12-19
 > **事实入口**：本文为架构执行摘要；详细规格与专题按 [架构归属表](docs/architecture/README.md) 定位，专题状态见 [`docs/README.md`](docs/README.md)，长期 AI-native 演进方案见 [`docs/AI_NATIVE_TRUSTED_KERNEL.md`](docs/AI_NATIVE_TRUSTED_KERNEL.md)。实现事实以代码、[`database/schema.sql`](database/schema.sql)、OpenAPI 和测试为准；规范违约记录为缺陷，不改写规范迎合 bug。
 >
 > **质量验收与历史范围边界**：常规开发按 [`AGENTS.md#豁免范围`](AGENTS.md#豁免范围)不要求生产部署与真实模型试验，但非模型质量验收原则上不豁免。2026-11-01/02 的独立标注、留出集、后续质量门、Host 外部证据认证/当前证书、CAS 晋升和公开强关系暂缓决定仅限 **v0.6.3 / v0.6.4** 历史发布窗口，不作为后续 PR/发布的长期豁免。工程验收以最终 SHA 在 GitHub Actions 的全部适用检查实际全绿为准；质量效果如实保持 `unknown` / `not_evaluated`，强关系保持 `published=false`，**工程完成不等于质量通过**。
@@ -98,13 +98,13 @@ Project 1 ── * finding dedupe clusters
 | 实体 | 当前语义 |
 | --- | --- |
 | `Project` | 资产范围、配置、凭据绑定与项目级权限边界。 |
-| `Canvas` | 一任务一画布；`kind=standard` 为普通任务，`kind=compose` 为带冻结 Finding 种子的组合任务（支持在任务发现与项目发现显式勾选 2–8 条发现按需预填串链组合表单，不自动执行且不阻断普通任务默认 `complete`，#1699）。 |
+| `Canvas` | 一任务一画布；`kind=standard` 为普通任务，`kind=compose` 为带冻结 Finding 种子的组合任务（支持在任务发现与项目发现显式勾选多条发现按需预填串链组合表单，数量上下限见 [composeTaskModel.ts](apps/web/src/composeTaskModel.ts)，核对日期 2026-12-19 为 2–8 条，不自动执行且不阻断普通任务默认 `complete`，#1699）。 |
 | `Intent` | Hub 对下一步工作的提案：角色/能力、完整 prompt、引用节点、预算与可选运行时镜像。 |
 | `Job` | 一次受调度的沙箱执行（Hub、工作角色、Verify 或 Report）；状态由 Scheduler 判定。 |
 | `Attempt` | Job 的一次领取与执行尝试；持有快照身份、沙箱身份、取消标记与效果账本。 |
 | `Artifact` | 版本化内部写入真相，保存 kind、schema version、claims、evidence、relations 与 provenance。 |
 | `Fact` | 工作角色提交的结构化观察或验证证据；拥有独立的 `verification_status`。 |
-| `Finding` | Artifact 的可查询安全投影，保留 profile、category、severity、scoring、tags、`evidence_refs` 等领域字段；复合 Finding 可通过可选 `derived_from_finding_ids`（1–8 条同画布或当前 compose 冻结种子 UUID）在事务内写入 `artifact_relations('derived_from')` 与同画布 `canvas_edges('derived_from')`，绝不改写来源 Finding 状态，独立进入 Fact-first Verify（#1699）。 |
+| `Finding` | Artifact 的可查询安全投影，保留 profile、category、severity、scoring、tags、`evidence_refs` 等领域字段；复合 Finding 可通过可选 `derived_from_finding_ids`（同画布或当前 compose 冻结种子去重 UUID，数量上下限见 [finding-derivation.ts](packages/shared-types/src/finding-derivation.ts)，核对日期 2026-12-19 为 1–8 条）在事务内写入 `artifact_relations('derived_from')` 与同画布 `canvas_edges('derived_from')`，绝不改写来源 Finding 状态，独立进入 Fact-first Verify（#1699）。 |
 | `Finding research` | 对 Finding 做语义去重、canonical anchor 与相对优先级；不改变技术验证与报告门禁。 |
 | `Report` | Task Report 与 Finding Report 均为冻结输入后的版本化 Projection；SARIF 仅作为人类交付导出投影。 |
 

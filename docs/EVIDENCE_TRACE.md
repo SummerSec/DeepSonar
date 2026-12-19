@@ -45,7 +45,7 @@ Web 默认把 unverified 表达为已记录且未经人工确认，verifying 仅
 
 `VerificationEvidence` 可选携带 `control_check`（[verification-control-check.ts](../packages/shared-types/src/verification-control-check.ts)，严格 `.strict()`，不接受 `proof_path`；非法载荷返回字段级可修正 `RepairFeedback`，不结束 Job）。首期保持纯人工只读诊断，不注入 Verify 模型上下文，也不修改角色提交引导或确认门禁行为。
 
-`GET /findings/:id/evidence-trace`（逐 Fact）、`GET /findings/:id` 与 `GET /canvases/:id/facts/:nodeId` 在共享 8 MiB 预算内计算只读三维诊断 `control_check_diagnosis`（[verify-control-check.ts](../apps/scheduler/src/verify-control-check.ts)）：
+`GET /findings/:id/evidence-trace`（逐 Fact）、`GET /findings/:id` 与 `GET /canvases/:id/facts/:nodeId` 在共享读取预算（[criterion-evidence.ts](../apps/scheduler/src/domains/plan-protocol/criterion-evidence.ts) `criterionEvidenceBudget`，核对日期 2026-12-19 为 8 MiB）内计算只读三维诊断 `control_check_diagnosis`（[verify-control-check.ts](../apps/scheduler/src/verify-control-check.ts)）：
 
 1. **材料声明（`material_claim`）**：原样呈现 Agent 提交的 `subject_revision`、`steps`、`expected`、`actual`、`exit_code`、`expected_exit_code`、`artifact_refs`、`limitations` 与声称 `outcome`，不将其视为宿主实证。
 2. **留存附件完整性（`retained_integrity`）**：复用 `inspectFactRetainedEvidence` 在宿主侧重读真实留存字节与 manifest SHA-256；校验来源 Job/Attempt/Artifact 有效且与 Finding 原始产出 Job 独立；校验 `subject_revision` 与冻结修订版一致；严格分离四项判定——已证实同记录复用（仅来源有效且两边均已定位到同一可信记录 URI 时置 `distinct_from_primary=false` 并报 `control_artifact_reused_from_primary`）、声明引用重复（双方声明同 URI 但来源未核验或记录未定位时，记入 `duplicate_declared_uris` 并报 `control_declared_uri_duplicated`，`distinct_from_primary` 保持 `null`）、不同可信记录独立性（仅来源有效且两边全部声明附件均已定位且无重叠时置 `distinct_from_primary=true`，缺主附件/来源失效/仅部分定位保持 `null`）、以及两边宿主实测字节差异性（`observed_content_distinct_from_primary` 与 `observed_byte_coverage`：`all` / `partial` / `none`）；检测退出码、HTTP 状态码、否定预期与主/对照结论的声明矛盾。
