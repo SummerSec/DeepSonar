@@ -488,3 +488,12 @@ transfer 域校验格式、hash、版本/计数、项目 scope、路径与 prove
   - `GET /canvases/{id}/surface-traffic`（`tasks:read` 与同项目校验，#1698）仅读取本画布同项目未软删除的 `traffic_class=target` 记录，仅消费具备显式公开依据的可信路由模板（普通 `canvas_coverage_items` 不赋予公开模板语义；缺少显式公开模板来源时仅返回粗粒度 `unmatched_observations` / `unmatched_summary` 合计）；HTTP 方法按固定标准枚举输出，未知方法一律合并为 `OTHER`；绝不展开未确认路径为叶节点、筛选值或分组键，绝不回写 `canvas_coverage_items` 或泄露原始 query/Header/Cookie/Token/正文。
 - **Control API**：`list_coverage_frontier`（只读）与 `upsert_coverage_items`（事务内行锁迁移、跨画布 `evidence_fact_id` 校验并写 `coverage` 语义事件；均禁止携带 `canvas_id` / `project_id`，`verify`/`report` 系统角色不含写入权限）；`emit_fact` 支持可选严格字段 `preconditions`（身份、角色、环境、请求上下文、阻塞原因、未测维度），非法/空对象返回可修正 `RepairFeedback`，并在 Artifact 与图投影透传。
 - **Plan v2 与完成门**：`CompletionPolicy.convergence_mode` 支持 `reachability`（默认）与 `coverage`（随用户 CAS 锁定）；`coverage` 模式下未清零且预算未耗尽时，Hub `complete` 返回 `coverage_frontier_incomplete` 与固定结构五态汇总（不泄露自由文本，不绕过 `goal_review` 与 `Verify`）。暴露面树视图（前端「研究地图」页签内 `?map=surface`）严格保持只读分层，细粒度权限分裂（仅有 `tasks:read` 无 `findings:read`）时隐藏 Finding 节点与数量，遇撤权或 401/403 立即清空已加载数据并丢弃晚到响应。
+
+### 服务端交付自动化与只读基线摘要接口（#1689）
+
+- **触发规则与回执管理**：
+  - `GET /projects/{id}/automation-rules`（`tasks:read`）、`POST /projects/{id}/automation-rules`（`tasks:write`）、`PATCH /projects/{id}/automation-rules/{ruleId}`（`tasks:write`）、`DELETE /projects/{id}/automation-rules/{ruleId}`（`tasks:write`，保留历史不可变回执）、`POST /projects/{id}/automation-rules/{ruleId}/trigger`（`tasks:write`，人工显式放行重跑，必填 `reason`，可选 `client_override_key` 支持失联幂等查回）及 `GET /projects/{id}/automation-receipts`（`tasks:read`）。
+  - 模板中的 `task_contract` 支持可选 `delivery` 结构（`delivery_batch`、`object_key`、`target_asset_id`、`target_version`、`check_item_key`），规范化后纳入 `task_contract_sha256` 与 `target_authorization` 绑定；触发时刻在数据库事务外执行外部前置探测与实时重验，在单一事务内原子提交回执、画布与入口 `hub_reason` Job。
+- **只读交付摘要与权限隔离**：
+  - `GET /projects/{id}/delivery-summary` 与 `GET /delivery-summary`（`tasks:read`）严格零写操作、无跨身份共享缓存，并经 `projectScopeHook` 与 `resolveActorProjectId` 强制项目边界：单项目 `api_token` 请求 `/delivery-summary` 仅返回所属项目，跨项目请求返回 `403 PROJECT_MISMATCH`，吊销凭据返回 `401`。
+  - 响应将 `baseline_status`（`matched` / `version_mismatch` / `object_mismatch` / `unverified_missing_version` / `unverified_missing_baseline`）与 `delivery_verdict`（`accepted` / `insufficient_evidence` / `not_satisfied` / `needs_human` / `in_progress`）正交返回，并聚合 `shared_blockers`（显式区分 `platform_status=active|recovered` 与各任务的 `still_blocked_tasks` / `resumed_tasks`）。详见[交付自动化专题](../DELIVERY_AUTOMATION.md)。
