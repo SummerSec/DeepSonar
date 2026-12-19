@@ -1,5 +1,5 @@
-import { CaretDown, CaretLeft, CaretRight, File, UploadSimple, X } from "@phosphor-icons/react";
-import { AtSign, Bot, MessagesSquare, Send, Users } from "kubai-icons-react";
+import { CaretRight, File, UploadSimple, X } from "@phosphor-icons/react";
+import { MessagesSquare, Send } from "kubai-icons-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   api,
@@ -14,8 +14,6 @@ import {
   ActionButton,
   SemanticChip,
   SlidingTabPill,
-  SmoothCollapse,
-  type SemanticTone,
 } from "../components/interactions/ActionPrimitives";
 import {
   ACTIVE_ATTEMPT_JOB_STATUSES,
@@ -23,10 +21,10 @@ import {
   HUMAN_MESSAGE_MAX_LENGTH,
   humanMessageAssetKey,
 } from "../human-messages";
-import { STATUS_COLOR } from "../semantics";
 import { STATUS_LABEL } from "../ui";
 import {
   buildGroupChatMembers,
+  buildGroupChatRounds,
   buildGroupChatTimeline,
   canOfferParallelHubDispatch,
   filterGroupChatTimeline,
@@ -39,18 +37,14 @@ import {
   type GroupChatMember,
   type HubWakeSelectionMode,
 } from "./task-group-chat-model";
+import { GroupDraftRecipientBanner, useGroupDraftRecipientGuard } from "./GroupDraftRecipientGuard";
+import { memberStatusTone, TaskGroupChatRail, useGroupChatRailFoldState } from "./TaskGroupChatRail";
 import { GroupDraftRequestBanner, GroupHubWakeModePicker, GroupTimelineCard, SelectedMemberChatPane, useGroupDraftRequestGuard } from "./TaskGroupChatViews";
+
+export { memberStatusTone };
 
 const MAX_ATTACHMENTS = 20;
 const CHAT_RAIL_COLLAPSE_KEY = "deepsonar:chat-rail-collapsed";
-
-export function memberStatusTone(status: string): SemanticTone {
-  if (status === "running" || status === "claimed" || status === "provisioning") return "running";
-  if (status === "waiting_human") return "warn";
-  if (status === "succeeded") return "success";
-  if (status === "failed" || status === "timeout" || status === "orphan") return "danger";
-  return "neutral";
-}
 
 const FILTER_OPTIONS: ReadonlyArray<{ key: GroupChatFilter; label: string }> = [
   { key: "all", label: "全部" },
@@ -67,6 +61,10 @@ export interface TaskGroupChatProps {
   nodes: readonly CanvasNode[];
   findingIdByNodeId?: ReadonlyMap<string, string>;
   executionPaused?: boolean;
+  hasMoreJobs?: boolean;
+  loadingMoreJobs?: boolean;
+  loadMoreJobsError?: string | null;
+  onLoadMoreJobs?: () => void;
   onOpenJob: (jobId: string) => void;
   onOpenFinding?: (findingId: string) => void;
   onOpenFact?: (factId: string) => void;
@@ -75,7 +73,7 @@ export interface TaskGroupChatProps {
 
 /**
  * 任务工作台「群聊」视图（参考 Orca 协调模式）：
- * - 左侧成员栏：# 任务群聊 + Hub 置顶 + 活跃/已结束 Worker；点成员切换至 Pi 风格单聊
+ * - 左侧成员栏：# 任务群聊 + 按 Hub 轮次聚合（每轮 Hub 与派生 Agent 折叠在一起，活跃轮次展开、历史轮次折叠）
  * - 右侧群聊主时间线：聚合人工消息、跨 Agent 广播、人工求助与关键产出，避免并行工具流刷屏
  * - 底部输入框：默认发给 Hub（无活跃 Hub 时自动唤醒），输入 `@活跃成员` 定向注入，禁止 `@all` 群发打断
  */
@@ -86,6 +84,10 @@ export function TaskGroupChat({
   nodes,
   findingIdByNodeId,
   executionPaused = false,
+  hasMoreJobs = false,
+  loadingMoreJobs = false,
+  loadMoreJobsError = null,
+  onLoadMoreJobs,
   onOpenJob,
   onOpenFinding,
   onOpenFact,
@@ -118,7 +120,6 @@ export function TaskGroupChat({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [filter, setFilter] = useState<GroupChatFilter>("all");
   const [query, setQuery] = useState("");
-  const [showEndedMembers, setShowEndedMembers] = useState(false);
 
   // 群聊输入状态
   const [draft, setDraft] = useState("");
@@ -172,19 +173,27 @@ export function TaskGroupChat({
     [jobs, optimisticHubJobs],
   );
   const members = useMemo(() => buildGroupChatMembers(effectiveJobs, nodes), [effectiveJobs, nodes]);
+  const rounds = useMemo(() => buildGroupChatRounds(members), [members]);
   const hubMembers = useMemo(() => members.filter((m) => m.isHub), [members]);
-  const hasActiveHub = useMemo(() => hubMembers.some((m) => m.active), [hubMembers]);
+  const activeHubs = useMemo(() => hubMembers.filter((m) => m.active), [hubMembers]);
+  const hasActiveHub = activeHubs.length > 0;
   const endedHubs = useMemo(() => hubMembers.filter((m) => !m.active), [hubMembers]);
   const selectedResumeHub = useMemo(
     () => endedHubs.find((m) => m.jobId === resumeHubJobId) ?? endedHubs[0] ?? null,
     [endedHubs, resumeHubJobId],
   );
   const activeWorkers = useMemo(() => members.filter((m) => !m.isHub && m.active), [members]);
-  const endedWorkers = useMemo(() => members.filter((m) => !m.isHub && !m.active), [members]);
+  const activeMemberCount = activeWorkers.length + activeHubs.length;
   const selectedMember = useMemo(
     () => (selectedChannel === "group" ? null : members.find((m) => m.jobId === selectedChannel) ?? null),
     [members, selectedChannel],
   );
+
+  const railFold = useGroupChatRailFoldState(canvasId, members, rounds);
+  const revealMemberInRail = useCallback((jobId: string) => {
+    setSelectedChannel(jobId);
+    railFold.revealMember(jobId);
+  }, [railFold]);
 
   const registerAwakenedHub = useCallback((msg: CanvasHumanMessage) => {
     if (msg.target_kind !== "hub" || !msg.target_job_id) return;
@@ -231,6 +240,8 @@ export function TaskGroupChat({
   }, [visibleTimeline.length, selectedChannel, follow]);
 
   const mention = useMemo(() => parseGroupChatMention(draft, members), [draft, members]);
+  const recipientGuardState = useGroupDraftRecipientGuard({ canvasId, mention, members });
+  const recipientGuard = recipientGuardState.guard;
   const waitingRequestJobId = mention.target?.kind === "waiting_request" ? mention.target.jobId : null;
   const requestGuard = useGroupDraftRequestGuard({
     canvasId,
@@ -251,7 +262,7 @@ export function TaskGroupChat({
   }, [offerParallelDispatch]);
 
   const resolvedTarget: CreateCanvasHumanMessage["target"] | null = useMemo(() => {
-    if (requestGuard.guard.blocked || mention.error || !mention.target) return null;
+    if (recipientGuard.blocked || requestGuard.guard.blocked || mention.error || !mention.target) return null;
     if (mention.target.kind === "hub") {
       return resolveHubMessageTarget({
         hasActiveHub,
@@ -262,29 +273,55 @@ export function TaskGroupChat({
     }
     if (mention.target.kind === "job") return { kind: "job", node_id: mention.target.node_id };
     return requestGuard.matchedRequestTarget;
-  }, [groupHubMode, hasActiveHub, mention.error, mention.target, offerParallelDispatch, parallelDispatch, requestGuard.guard.blocked, requestGuard.matchedRequestTarget, selectedResumeHub?.jobId]);
+  }, [groupHubMode, hasActiveHub, mention.error, mention.target, offerParallelDispatch, parallelDispatch, recipientGuard.blocked, requestGuard.guard.blocked, requestGuard.matchedRequestTarget, selectedResumeHub?.jobId]);
 
   const canSendGroup = Boolean(
-    projectId && resolvedTarget && !requestGuard.guard.blocked && mention.body.length >= 1 && mention.body.length <= HUMAN_MESSAGE_MAX_LENGTH && !busy,
+    projectId && resolvedTarget && !recipientGuard.blocked && !requestGuard.guard.blocked && mention.body.length >= 1 && mention.body.length <= HUMAN_MESSAGE_MAX_LENGTH && !busy,
   );
 
-  const insertMention = (handle: string) => {
+  const insertGenericHubMention = () => {
     setSelectedChannel("group");
-    setDraft((current) => {
-      const stripped = current.replace(/^@[^\s@]+\s*/u, "");
-      return `@${handle} ${stripped}`;
-    });
+    recipientGuardState.reset();
+    setDraft((current) => `@hub ${current.replace(/^@[^\s@]+\s*/u, "")}`);
     setFeedback(null);
     window.setTimeout(() => inputRef.current?.focus(), 0);
   };
 
+  const insertMentionForMember = (member: GroupChatMember) => {
+    if (member.isHub && !member.waitingHuman) {
+      insertGenericHubMention();
+      return;
+    }
+    setSelectedChannel("group");
+    recipientGuardState.lockMember(member);
+    setDraft((current) => `@${member.handle} ${current.replace(/^@[^\s@]+\s*/u, "")}`);
+    setFeedback(null);
+    window.setTimeout(() => inputRef.current?.focus(), 0);
+  };
+
+  const switchBackToOriginalRecipient = () => {
+    if (!recipientGuard.blocked || !recipientGuard.canSwitchBackToOriginal || !recipientGuard.originalMember) return;
+    const targetMember = recipientGuard.originalMember;
+    recipientGuardState.lockMember(targetMember);
+    setDraft((current) => `@${targetMember.handle} ${current.replace(/^@[^\s@]+\s*/u, "")}`);
+    setFeedback(null);
+  };
+
+  const confirmResolvedRecipient = () => {
+    if (!recipientGuard.blocked || !recipientGuard.canConfirmResolved || !recipientGuard.resolvedMember) return;
+    recipientGuardState.lockMember(recipientGuard.resolvedMember, mention.mentionToken ?? undefined);
+    setFeedback(null);
+  };
+
   const handleMentionJob = (jobId: string | null) => {
     const member = jobId ? members.find((m) => m.jobId === jobId) : null;
-    insertMention(member ? member.handle : "hub");
+    if (member && !member.isHub) insertMentionForMember(member);
+    else insertGenericHubMention();
   };
 
   const handoffEndedMemberToHub = (member: GroupChatMember) => {
     setSelectedChannel("group");
+    recipientGuardState.reset();
     setDraft(`@hub 请结合已结束成员 @${member.handle}（Job ${member.jobId.slice(0, 8)}）的产出与可用工作区快照，继续：`);
     setFeedback(null);
     window.setTimeout(() => inputRef.current?.focus(), 0);
@@ -297,7 +334,7 @@ export function TaskGroupChat({
   };
 
   const submitGroupMessage = async () => {
-    if (!canSendGroup || !projectId || !resolvedTarget || requestGuard.guard.blocked) return;
+    if (!canSendGroup || !projectId || !resolvedTarget || recipientGuard.blocked || requestGuard.guard.blocked) return;
     setBusy(true);
     setFeedback({ tone: "info", text: files.length ? `正在上传 0 / ${files.length} 个附件…` : "正在写入群聊消息账本…" });
     let messageId: string;
@@ -347,6 +384,7 @@ export function TaskGroupChat({
       registerAwakenedHub(normalized);
       setDraft("");
       setFiles([]);
+      recipientGuardState.reset();
       requestGuard.reset();
       setParallelDispatch(false);
       const targetJobHasActiveAttempt = Boolean(
@@ -385,130 +423,29 @@ export function TaskGroupChat({
     [messages, selectedMember],
   );
 
-  const renderMemberRow = (member: GroupChatMember) => {
-    const selected = selectedChannel === member.jobId;
-    const dotColor = STATUS_COLOR[member.status] ?? "#71717a";
-    const statusTone = memberStatusTone(member.status);
-    return (
-      <div key={member.jobId} className={`ds-chat-member${selected ? " is-selected" : ""}`}>
-        {selected && <SlidingTabPill layoutId={`chat-rail-${railLayoutId}`} className="ds-chat-rail-selection" />}
-        <button
-          type="button"
-          onClick={() => setSelectedChannel(member.jobId)}
-          className="ds-chat-member-main"
-          aria-pressed={selected}
-        >
-          <span
-            className={`inline-block size-2 shrink-0 rounded-full ${member.active ? "deepsonar-live-dot" : ""}`}
-            style={{ background: dotColor }}
-          />
-          <span className="min-w-0 flex-1 text-left">
-            <span className="flex items-center gap-1.5">
-              <strong className="truncate font-mono text-[12px] text-[var(--text)]">
-                {member.isHub ? "Hub" : `@${member.handle}`}
-              </strong>
-              <span className="ds-chat-member-status" data-tone={statusTone}>
-                {STATUS_LABEL[member.status] ?? member.status}
-              </span>
-            </span>
-            <span className="block truncate font-mono text-[10px] text-[var(--muted)]">
-              {member.lastAction || member.model || member.role}
-            </span>
-          </span>
-        </button>
-        {(member.active || member.isHub) && (
-          <button
-            type="button"
-            title={`在群聊中 @${member.handle}`}
-            aria-label={`在群聊中 @${member.handle}`}
-            onClick={() => insertMention(member.handle)}
-            className="ds-chat-member-at"
-          >
-            <AtSign size={12} trigger="none" />
-          </button>
-        )}
-      </div>
-    );
-  };
-
   return (
     <div className={`ds-chat-shell${railCollapsed ? " is-rail-collapsed" : ""}`}>
       {!railCollapsed && (
-        <aside className="ds-chat-rail" aria-label="群聊成员栏">
-          <div className="ds-chat-rail-head">
-            <span className="ds-chat-rail-title px-0.5">成员频道</span>
-            <button
-              type="button"
-              onClick={toggleRailCollapsed}
-              aria-expanded={true}
-              aria-label="收起成员栏"
-              title="收起成员栏，扩大对话阅读区域"
-              className="ds-chat-rail-toggle"
-            >
-              <CaretLeft size={11} />
-              <span>收起</span>
-            </button>
-          </div>
-          <button
-            type="button"
-            onClick={() => setSelectedChannel("group")}
-            aria-pressed={selectedChannel === "group"}
-            className={`ds-chat-room-btn${selectedChannel === "group" ? " is-selected" : ""}`}
-          >
-            {selectedChannel === "group" && (
-              <SlidingTabPill layoutId={`chat-rail-${railLayoutId}`} className="ds-chat-rail-selection" />
-            )}
-            <MessagesSquare size={15} trigger="auto" />
-            <span className="min-w-0 flex-1 text-left">
-              <strong className="block text-[12px] text-[var(--text)]"># 任务群聊</strong>
-              <span className="block font-mono text-[10px] text-[var(--muted)]">
-                {activeWorkers.length + hubMembers.filter((m) => m.active).length} 活跃 · {members.length} 成员
-              </span>
-            </span>
-            {pendingInterventions > 0 && (
-              <SemanticChip tone="warn" dot live compact value={pendingInterventions} />
-            )}
-          </button>
-
-          <div className="ds-chat-rail-scroll">
-            <div className="ds-chat-rail-section">
-              <div className="ds-chat-rail-title">
-                <Bot size={12} trigger="none" />
-                <span>协调中枢</span>
-              </div>
-              {hubMembers.length > 0 ? hubMembers.map(renderMemberRow) : (
-                <div className="px-2 py-1.5 font-mono text-[10px] text-[var(--muted)]">暂无 Hub 运行；发消息可自动唤醒</div>
-              )}
-            </div>
-
-            <div className="ds-chat-rail-section">
-              <div className="ds-chat-rail-title">
-                <Users size={12} trigger="none" />
-                <span>活跃成员 ({activeWorkers.length})</span>
-              </div>
-              {activeWorkers.length > 0 ? activeWorkers.map(renderMemberRow) : (
-                <div className="px-2 py-1.5 font-mono text-[10px] text-[var(--muted)]">当前无运行中 Worker</div>
-              )}
-            </div>
-
-            {endedWorkers.length > 0 && (
-              <div className="ds-chat-rail-section">
-                <button
-                  type="button"
-                  onClick={() => setShowEndedMembers((v) => !v)}
-                  className="ds-chat-rail-title w-full cursor-pointer hover:text-[var(--text)]"
-                  aria-expanded={showEndedMembers}
-                >
-                  <CaretDown size={11} className={`transition-transform ${showEndedMembers ? "" : "-rotate-90"}`} />
-                  <span>已结束成员 ({endedWorkers.length})</span>
-                </button>
-                <SmoothCollapse open={showEndedMembers}>
-                  <div className="flex flex-col gap-1">{endedWorkers.map(renderMemberRow)}</div>
-                </SmoothCollapse>
-              </div>
-            )}
-          </div>
-        </aside>
+        <TaskGroupChatRail
+          key={canvasId}
+          railLayoutId={railLayoutId}
+          selectedChannel={selectedChannel}
+          members={members}
+          rounds={rounds}
+          activeMemberCount={activeMemberCount}
+          pendingInterventions={pendingInterventions}
+          showEndedRounds={railFold.showEndedRounds}
+          roundOpenOverrides={railFold.roundOpenOverrides}
+          hasMoreJobs={hasMoreJobs}
+          loadingMoreJobs={loadingMoreJobs}
+          loadMoreJobsError={loadMoreJobsError}
+          onLoadMoreJobs={onLoadMoreJobs}
+          onToggleRailCollapsed={toggleRailCollapsed}
+          onSelectChannel={setSelectedChannel}
+          onToggleShowEndedRounds={railFold.toggleShowEndedRounds}
+          onToggleRoundOpen={railFold.toggleRoundOpen}
+          onMentionMember={insertMentionForMember}
+        />
       )}
 
       <section className="ds-chat-main" aria-label={selectedMember ? `成员 ${selectedMember.handle} 单聊` : "任务群聊"}>
@@ -516,6 +453,7 @@ export function TaskGroupChat({
           <SelectedMemberChatPane
             member={selectedMember}
             memberCount={members.length}
+            memberCountLabel={hasMoreJobs ? `${members.length}+` : undefined}
             railCollapsed={railCollapsed}
             toggleRailCollapsed={toggleRailCollapsed}
             canvasId={canvasId}
@@ -542,7 +480,7 @@ export function TaskGroupChat({
                     className="ds-chat-rail-toggle shrink-0"
                   >
                     <CaretRight size={11} />
-                    <span>成员 ({members.length})</span>
+                    <span>成员 ({hasMoreJobs ? `${members.length}+` : members.length})</span>
                     {pendingInterventions > 0 && (
                       <SemanticChip tone="warn" dot live compact value={pendingInterventions} />
                     )}
@@ -608,7 +546,7 @@ export function TaskGroupChat({
                     key={entry.id}
                     entry={entry}
                     onMentionJob={handleMentionJob}
-                    onSelectMember={(jobId) => setSelectedChannel(jobId)}
+                    onSelectMember={revealMemberInRail}
                     onOpenFinding={onOpenFinding}
                     onOpenFact={onOpenFact}
                   />
@@ -619,11 +557,11 @@ export function TaskGroupChat({
             <div className="ds-pi-composer" aria-label="群聊消息输入框">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="font-mono text-[10px] text-[var(--muted)]">快捷定向：</span>
-                <button type="button" onClick={() => insertMention("hub")} className="ds-chat-mention-chip">
+                <button type="button" onClick={insertGenericHubMention} className="ds-chat-mention-chip">
                   @hub
                 </button>
                 {activeWorkers.map((w) => (
-                  <button key={w.jobId} type="button" onClick={() => insertMention(w.handle)} className="ds-chat-mention-chip">
+                  <button key={w.jobId} type="button" onClick={() => insertMentionForMember(w)} className="ds-chat-mention-chip">
                     @{w.handle}
                   </button>
                 ))}
@@ -639,20 +577,29 @@ export function TaskGroupChat({
                 />
               )}
 
-              <GroupDraftRequestBanner
-                waitingRequestJobId={waitingRequestJobId}
-                boundStatus={requestGuard.bound.status}
-                boundError={requestGuard.bound.error}
-                boundReason={requestGuard.bound.request?.payload.reason}
-                hasBoundTarget={Boolean(requestGuard.bound.target)}
-                showRetry={feedback?.tone === "error"}
-                guard={requestGuard.guard}
-                canRepurposeOrdinary={Boolean(mention.target && !mention.error)}
+              <GroupDraftRecipientBanner
+                guard={recipientGuard}
                 busy={busy}
-                onRetry={requestGuard.bound.retry}
-                onConfirmChanged={requestGuard.confirmChanged}
-                onConfirmEnded={requestGuard.confirmEnded}
+                onSwitchBackToOriginal={switchBackToOriginalRecipient}
+                onConfirmResolved={confirmResolvedRecipient}
               />
+
+              {!recipientGuard.blocked && (
+                <GroupDraftRequestBanner
+                  waitingRequestJobId={waitingRequestJobId}
+                  boundStatus={requestGuard.bound.status}
+                  boundError={requestGuard.bound.error}
+                  boundReason={requestGuard.bound.request?.payload.reason}
+                  hasBoundTarget={Boolean(requestGuard.bound.target)}
+                  showRetry={feedback?.tone === "error"}
+                  guard={requestGuard.guard}
+                  canRepurposeOrdinary={Boolean(mention.target && !mention.error)}
+                  busy={busy}
+                  onRetry={requestGuard.bound.retry}
+                  onConfirmChanged={requestGuard.confirmChanged}
+                  onConfirmEnded={requestGuard.confirmEnded}
+                />
+              )}
 
               {files.length > 0 && (
                 <div className="ds-pi-composer-files">
@@ -762,18 +709,20 @@ export function TaskGroupChat({
 
               <div className="ds-pi-composer-meta">
                 <span>
-                  {mention.error
+                  {recipientGuard.blocked
+                    ? <span className="text-red-400">目标已换绑，已暂停发送（请先在上方确认接收者）</span>
+                    : mention.error
                     ? <span className="text-red-400">{mention.error}</span>
                     : mention.target?.kind === "hub"
                       ? `${
                           hasActiveHub
-                            ? "路由：当前活跃 Hub"
+                            ? `路由：当前活跃 ${activeHubs[0]?.label ?? "Hub"}`
                             : groupHubMode === "resume" && selectedResumeHub
-                              ? `路由：续接旧 Hub（${selectedResumeHub.jobId.slice(0, 8)}）`
+                              ? `路由：续接 ${selectedResumeHub.label}（${selectedResumeHub.jobId.slice(0, 8)}）`
                               : "路由：新开干净 Hub"
                         }${executionPaused ? "（当前任务已暂停；消息先保存至账本）" : ""}`
                       : mention.member
-                        ? `路由：定向注入 @${mention.member.handle}（${STATUS_LABEL[mention.member.status] ?? mention.member.status}）`
+                        ? `路由：定向注入 ${mention.member.label}（${STATUS_LABEL[mention.member.status] ?? mention.member.status}）`
                         : "路由：Hub"}
                 </span>
                 <span>{mention.body.length}/{HUMAN_MESSAGE_MAX_LENGTH}</span>

@@ -218,7 +218,7 @@ test("#1633 暂停时给已有活跃成员和 Hub 发消息分别报告事实口
   assert.match(textAfterHub, /消息已保存至 Hub（尚未注入，尚未获 Agent 确认）/);
   assert.match(textAfterHub, /当前任务处于暂停状态，目标当前无活跃运行，实际投递结果以队列与账本状态为准/);
   assert.doesNotMatch(textAfterHub, /恢复执行后将自动启动/);
-  assert.match(textAfterHub, /Hub 待调度（任务已暂停）/);
+  assert.match(textAfterHub, /Hub #2 待调度（任务已暂停）/);
   assert.equal(onMessageCreatedCount, 2);
 });
 
@@ -538,15 +538,15 @@ test("#1633 TaskCanvasPage 群聊发消息仅触发单次 jobs 刷新，且早�
     postSendJobs.resolve({ items: [awakenedHub, archivedHub], after: null, has_more: false, next_cursor: null });
     await Promise.resolve();
   });
-  assert.match(container.textContent ?? "", /Hub准备环境/);
-  assert.match(container.textContent ?? "", /Hub 准备沙箱中/);
+  assert.match(container.textContent ?? "", /Hub #2准备环境/);
+  assert.match(container.textContent ?? "", /Hub #2 准备沙箱中/);
 
   await act(async () => {
     slowPollJobs.resolve({ items: [archivedHub], after: null, has_more: false, next_cursor: null });
     await Promise.resolve();
   });
-  assert.match(container.textContent ?? "", /Hub准备环境/, "晚到的旧 jobs 轮询响应不得回退新唤醒 Hub 状态");
-  assert.match(container.textContent ?? "", /Hub 准备沙箱中/, "晚到的旧 jobs 轮询响应不得回退消息卡片上的新 Hub 阶段");
+  assert.match(container.textContent ?? "", /Hub #2准备环境/, "晚到的旧 jobs 轮询响应不得回退新唤醒 Hub 状态");
+  assert.match(container.textContent ?? "", /Hub #2 准备沙箱中/, "晚到的旧 jobs 轮询响应不得回退消息卡片上的新 Hub 阶段");
 });
 
 test("#1670 Hub 处于 waiting_human 时，群聊直接发送或点击 @回复此请求 必须携带权威 request_id 和 expected_revision", async (t) => {
@@ -1050,5 +1050,389 @@ test("#1670 首次读取 A 尚未返回时同 Job 切到 B 且 B 先返回，必
     target: { kind: "request", request_id: "req-hub-b", expected_revision: 0 },
     body: "写给问题 A 的草稿",
     attachment_version_ids: ["ver-1"],
+  });
+});
+
+test("群聊成员栏按轮次聚合 Hub 与派生 Agent，不活跃历史轮次默认折叠并按数字顺序区分成员", async (t) => {
+  const { container, root, TaskGroupChat } = await setupDom(t);
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+
+  const jobs: JobSummary[] = [
+    makeJob({ id: "hub-1", type: "hub_reason", role_name: "Hub", status: "succeeded", created_at: "2026-12-14T10:00:00.000Z" }),
+    makeJob({ id: "exp-1", parent_job_id: "hub-1", type: "explore", role_name: "Explore", status: "succeeded", created_at: "2026-12-14T10:01:00.000Z" }),
+    makeJob({ id: "hub-2", type: "hub_reason", role_name: "Hub", status: "succeeded", created_at: "2026-12-14T10:10:00.000Z" }),
+    makeJob({ id: "aud-1", parent_job_id: "hub-2", type: "audit", role_name: "Audit", status: "failed", created_at: "2026-12-14T10:11:00.000Z" }),
+    makeJob({ id: "hub-3", type: "hub_reason", role_name: "Hub", status: "succeeded", created_at: "2026-12-14T10:20:00.000Z" }),
+    makeJob({ id: "aud-2", parent_job_id: "hub-3", type: "audit", role_name: "Audit", status: "running", created_at: "2026-12-14T10:21:00.000Z" }),
+  ];
+
+  Object.assign(api, {
+    canvasMessages: async () => ({ items: [], limit: 200 }),
+    canvasBroadcasts: async () => ({ items: [], limit: 500 }),
+    jobStreamPage: async () => ({
+      items: [],
+      next_cursor: null,
+      has_more: false,
+      visibility: "available",
+      live: false,
+      unpersisted: false,
+      truncated: false,
+      gap: false,
+    }),
+  });
+
+  await act(async () => {
+    root.render(createElement(TaskGroupChat, {
+      canvasId: "canvas-rounds",
+      projectId: "proj-1",
+      jobs,
+      nodes: [makeNode({ id: "n-aud-2", job_id: "aud-2", status: "running" })],
+      onOpenJob: () => {},
+    }));
+  });
+
+  const rail = container.querySelector('aside[aria-label="群聊成员栏"]') as HTMLElement;
+  assert.ok(rail, "成员栏必须渲染");
+
+  // 活跃轮次（第 3 轮）默认展开，包含 Hub #3 与 @audit-2
+  assert.match(rail.textContent ?? "", /第 3 轮/);
+  assert.match(rail.textContent ?? "", /Hub #3/);
+  assert.match(rail.textContent ?? "", /@audit-2/);
+
+  // 历史轮次（第 1、2 轮）默认整体折叠：不直接暴露 Hub #1 / Hub #2 / @explore-1 / @audit-1
+  assert.match(rail.textContent ?? "", /历史轮次 \(2 轮 · 4 成员\)/);
+  assert.doesNotMatch(rail.textContent ?? "", /Hub #1|Hub #2|@explore-1|@audit-1/);
+
+  // 展开历史轮次后，每轮先以单行折叠态呈现（避免多轮一次倾泻全部成员）
+  const historyToggle = Array.from(rail.querySelectorAll("button")).find((btn) =>
+    btn.textContent?.includes("历史轮次 (2 轮 · 4 成员)"),
+  ) as HTMLButtonElement;
+  assert.ok(historyToggle);
+  assert.equal(historyToggle.getAttribute("aria-expanded"), "false");
+  await act(async () => { historyToggle.click(); });
+  assert.equal(historyToggle.getAttribute("aria-expanded"), "true");
+  assert.match(rail.textContent ?? "", /第 2 轮/);
+  assert.match(rail.textContent ?? "", /第 1 轮/);
+  assert.match(rail.textContent ?? "", /1 异常/);
+  assert.doesNotMatch(rail.textContent ?? "", /Hub #2|@audit-1|Hub #1|@explore-1/);
+
+  // 点击展开第 2 轮：Hub #2 与该轮的 @audit-1 一起展开，第 1 轮仍保持折叠
+  const round2Toggle = Array.from(rail.querySelectorAll("button")).find((btn) =>
+    btn.getAttribute("aria-label")?.startsWith("第 2 轮"),
+  ) as HTMLButtonElement;
+  assert.ok(round2Toggle);
+  await act(async () => { round2Toggle.click(); });
+  assert.equal(round2Toggle.getAttribute("aria-expanded"), "true");
+  assert.match(rail.textContent ?? "", /Hub #2/);
+  assert.match(rail.textContent ?? "", /@audit-1/);
+  assert.doesNotMatch(rail.textContent ?? "", /Hub #1|@explore-1/);
+
+  // 点击进入 Hub #2 单聊，顶栏展示 Hub #2 与 第 2 轮 标识
+  const hub2Btn = Array.from(rail.querySelectorAll("button")).find((btn) =>
+    btn.textContent?.includes("Hub #2"),
+  ) as HTMLButtonElement;
+  assert.ok(hub2Btn);
+  await act(async () => { hub2Btn.click(); });
+  const mainHeader = container.querySelector(".ds-chat-header") as HTMLElement;
+  assert.match(mainHeader.textContent ?? "", /Hub #2/);
+  assert.match(mainHeader.textContent ?? "", /第 2 轮/);
+
+  // 第 3 轮全部结束后，所有轮次都自动折叠到历史轮次，不再残留展开的不活跃 Hub
+  const allEndedJobs = jobs.map((job) => ({ ...job, status: job.id === "aud-1" ? "failed" : "succeeded" }));
+  await act(async () => {
+    root.render(createElement(TaskGroupChat, {
+      canvasId: "canvas-rounds-done",
+      projectId: "proj-1",
+      jobs: allEndedJobs,
+      nodes: [],
+      onOpenJob: () => {},
+    }));
+  });
+  const doneRail = container.querySelector('aside[aria-label="群聊成员栏"]') as HTMLElement;
+  assert.match(doneRail.textContent ?? "", /暂无活跃轮次/);
+  assert.match(doneRail.textContent ?? "", /历史轮次 \(3 轮 · 6 成员\)/);
+  assert.doesNotMatch(doneRail.textContent ?? "", /Hub #1|Hub #2|Hub #3/);
+});
+
+test("PR #1709 P1：选中合成成员 A 写草稿后翻旧页追加同角色成员 B，点击发送不得静默写给 B，须保留草稿并要求重新确认", async (t) => {
+  const { dom, container, root, TaskGroupChat } = await setupDom(t);
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+
+  const hub2 = makeJob({ id: "hub-2222-0002", type: "hub_reason", role_name: "Hub", status: "succeeded", created_at: "2026-12-16T10:09:00.000Z" });
+  const jobA = makeJob({ id: "aaaa-1111-0001", parent_job_id: hub2.id, type: "audit", role_name: "audit", status: "running", created_at: "2026-12-16T10:10:00.000Z" });
+  const hub1 = makeJob({ id: "hub-1111-0001", type: "hub_reason", role_name: "Hub", status: "succeeded", created_at: "2026-12-16T09:59:00.000Z" });
+  const jobB = makeJob({ id: "bbbb-2222-0002", parent_job_id: hub1.id, type: "audit", role_name: "audit", status: "running", created_at: "2026-12-16T10:00:00.000Z" });
+  const nodeA = makeNode({ id: "node-a", job_id: jobA.id, title: "合成审计 A", status: "running" });
+  const nodeB = makeNode({ id: "node-b", job_id: jobB.id, title: "合成审计 B", status: "running" });
+
+  const uploadedFiles: string[] = [];
+  const sentPayloads: Array<{ target: unknown; body: string; attachment_version_ids?: string[] }> = [];
+
+  Object.assign(api, {
+    canvasMessages: async () => ({ items: [], limit: 200 }),
+    canvasBroadcasts: async () => ({ items: [], limit: 500 }),
+    uploadProjectSharedAsset: async (_projectId: string, file: File) => {
+      uploadedFiles.push(file.name);
+      return { version_id: `ver-${uploadedFiles.length}` };
+    },
+    createCanvasMessage: async (
+      _canvasId: string,
+      body: { message_id: string; target: unknown; body: string; attachment_version_ids?: string[] },
+    ) => {
+      sentPayloads.push({ target: body.target, body: body.body, attachment_version_ids: body.attachment_version_ids });
+      return {
+        id: body.message_id,
+        canvas_id: "canvas-p1-rebind",
+        human_node_id: "hn-p1",
+        target_kind: "job" as const,
+        target_node_id: typeof (body.target as { node_id?: string }).node_id === "string"
+          ? (body.target as { node_id?: string }).node_id!
+          : null,
+        target_job_id: (body.target as { node_id?: string }).node_id === "node-a" ? jobA.id : jobB.id,
+        body: body.body,
+        status: "planned" as const,
+        delivery_status: "planned" as const,
+        planned_at: "2026-12-16T10:15:00.000Z",
+        delivered_at: null,
+        acknowledged_at: null,
+        ack_summary: null,
+        error: null,
+        attachments: [],
+      };
+    },
+  });
+
+  // 1) 第一页仅加载 A（此时展示为 @audit-1），点击成员 A 的 @ 按钮并输入草稿和附件。
+  await act(async () => {
+    root.render(createElement(TaskGroupChat, {
+      canvasId: "canvas-p1-rebind",
+      projectId: "proj-1",
+      jobs: [hub2, jobA],
+      nodes: [nodeA],
+      hasMoreJobs: true,
+      onOpenJob: () => {},
+    }));
+  });
+
+  const mentionBtnA = container.querySelector('button[aria-label="在群聊中 @audit-1"]') as HTMLButtonElement;
+  assert.ok(mentionBtnA, "成员 A 在第一页应提供 @audit-1 快捷按钮");
+  await act(async () => { mentionBtnA.click(); });
+
+  const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+  const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+  const sendBtn = () => Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent?.trim() === "发送") as HTMLButtonElement;
+  assert.equal(textarea.value, "@audit-1 ");
+
+  await setTextareaValue(dom, textarea, "@audit-1 仅发给合成成员 A 的核对指令");
+  await attachFiles(dom, fileInput, [new dom.window.File(["proof-a"], "proof-a.txt", { type: "text/plain" })]);
+  assert.equal(sendBtn().disabled, false);
+
+  // 2) 翻旧页加载更早活跃成员 B：B 变为 @audit-1，A 变为 @audit-2。
+  //    草稿前缀仍为 @audit-1，必须阻断发送，绝不得静默写给 B，且保留正文和附件。
+  await act(async () => {
+    root.render(createElement(TaskGroupChat, {
+      canvasId: "canvas-p1-rebind",
+      projectId: "proj-1",
+      jobs: [hub2, jobA, hub1, jobB],
+      nodes: [nodeA, nodeB],
+      hasMoreJobs: false,
+      onOpenJob: () => {},
+    }));
+  });
+
+  assert.equal(sendBtn().disabled, true, "成员编号重排换绑后必须禁用发送按钮");
+  assert.equal(textarea.value, "@audit-1 仅发给合成成员 A 的核对指令", "换绑阻断后必须保留草稿正文");
+  assert.match(container.textContent ?? "", /proof-a\.txt/, "换绑阻断后必须保留已添加附件");
+  assert.match(container.textContent ?? "", /不再指向原目标/);
+  assert.match(container.textContent ?? "", /aaaa-111/);
+  assert.match(container.textContent ?? "", /bbbb-222/);
+
+  await act(async () => { sendBtn().click(); });
+  assert.equal(uploadedFiles.length, 0, "阻断期间点击发送不得上传附件");
+  assert.equal(sentPayloads.length, 0, "阻断期间点击发送绝不得写给成员 B");
+
+  // 3) 点击「切回原目标 @audit-2」只修正草稿前缀和锁，不自动发送；随后人工点击发送才投递给 A（node-a）。
+  const switchBackBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+    btn.textContent?.includes("切回原目标 @audit-2"),
+  ) as HTMLButtonElement;
+  assert.ok(switchBackBtn, "原目标 A 仍活跃时必须提供切回原目标按钮");
+  await act(async () => { switchBackBtn.click(); });
+  assert.equal(textarea.value, "@audit-2 仅发给合成成员 A 的核对指令");
+  assert.equal(uploadedFiles.length, 0, "切回原目标本身不得自动上传附件");
+  assert.equal(sentPayloads.length, 0, "切回原目标本身不得自动发送消息");
+  assert.equal(sendBtn().disabled, false);
+
+  await act(async () => { sendBtn().click(); });
+  assert.deepEqual(uploadedFiles, ["proof-a.txt"]);
+  assert.equal(sentPayloads.length, 1);
+  assert.deepEqual(sentPayloads[0], {
+    target: { kind: "job", node_id: "node-a" },
+    body: "仅发给合成成员 A 的核对指令",
+    attachment_version_ids: ["ver-1"],
+  });
+});
+
+test("PR #1709 P1：编号历史 Hub（@hub-1）不得静默转交给另一轮待回复 Hub 或通用 Hub，且历史 Hub 不暴露 @ 入口", async (t) => {
+  const { dom, container, root, TaskGroupChat } = await setupDom(t);
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+
+  const hub1Ended = makeJob({ id: "hub-round-1", type: "hub_reason", role_name: "Hub", status: "succeeded", created_at: "2026-12-16T10:00:00.000Z" });
+  const hub2Waiting = makeJob({ id: "hub-round-2", type: "hub_reason", role_name: "Hub", status: "waiting_human", created_at: "2026-12-16T10:10:00.000Z" });
+  const waitingNode = makeNode({
+    id: "human-wait-2",
+    node_type: "human",
+    job_id: hub2Waiting.id,
+    status: "open",
+    title: "第 2 轮等待人工确认",
+    body_json: { reason: "请确认第 2 轮高危验证授权" },
+  });
+
+  const uploadedFiles: string[] = [];
+  const sentPayloads: Array<{ target: unknown; body: string }> = [];
+  Object.assign(api, {
+    canvasMessages: async () => ({ items: [], limit: 200 }),
+    canvasBroadcasts: async () => ({ items: [], limit: 500 }),
+    uploadProjectSharedAsset: async (_projectId: string, file: File) => {
+      uploadedFiles.push(file.name);
+      return { version_id: `ver-${uploadedFiles.length}` };
+    },
+    job: async () => ({
+      job: { id: hub2Waiting.id, canvas_id: "canvas-p1-hub", status: "waiting_human" },
+      human_request: { event_id: "req-round-2", current: true, payload: { reason: "请确认第 2 轮高危验证授权" } },
+      human_continuation: { id: "req-round-2", revision: 0, status: "open" },
+    }) as Awaited<ReturnType<typeof api.job>>,
+    createCanvasMessage: async (_canvasId: string, body: { target: unknown; body: string }) => {
+      sentPayloads.push({ target: body.target, body: body.body });
+      throw new Error("should not send for historical @hub-1");
+    },
+  });
+
+  await act(async () => {
+    root.render(createElement(TaskGroupChat, {
+      canvasId: "canvas-p1-hub",
+      projectId: "proj-1",
+      jobs: [hub1Ended, hub2Waiting],
+      nodes: [waitingNode],
+      onOpenJob: () => {},
+    }));
+  });
+  await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+  // 展开历史轮次（单轮直接展开）核对已结束 Hub #1 不暴露 @ 快捷按钮
+  const historyBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+    btn.textContent?.includes("历史轮次 (1 轮 · 1 成员)"),
+  ) as HTMLButtonElement;
+  assert.ok(historyBtn);
+  await act(async () => { historyBtn.click(); });
+  assert.equal(container.querySelector('button[aria-label="在群聊中 @hub-1"]'), null, "已结束历史 Hub 不得展示 @ 快捷按钮");
+  assert.ok(container.querySelector('button[aria-label="在群聊中 @hub-2"]'), "待人工 Hub #2 应保留 @hub-2 快捷按钮");
+
+  // 在输入框明确写入编号历史 @hub-1 并附加文件：必须拒绝并保留草稿与附件，在上传与写入前同时拦截按钮与键盘提交
+  const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+  const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+  const sendBtn = Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent?.trim() === "发送") as HTMLButtonElement;
+  await setTextareaValue(dom, textarea, "@hub-1 补一条第 1 轮说明");
+  await attachFiles(dom, fileInput, [new dom.window.File(["hist-note"], "hist-note.txt", { type: "text/plain" })]);
+  assert.equal(sendBtn.disabled, true, "命中历史编号 @hub-1 时必须禁用发送");
+  assert.match(container.textContent ?? "", /Hub #1（@hub-1）已结束，不会自动转交给通用 Hub 或其他轮次/);
+  await act(async () => {
+    textarea.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true }));
+    textarea.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true }));
+    sendBtn.click();
+  });
+  assert.equal(uploadedFiles.length, 0, "历史 @hub-1 被拒绝时不得上传附件");
+  assert.equal(sentPayloads.length, 0, "点击发送或键盘提交绝不得把历史 @hub-1 转交第 2 轮或通用 Hub");
+  assert.equal(textarea.value, "@hub-1 补一条第 1 轮说明", "拒绝时必须保留用户草稿");
+  assert.match(container.textContent ?? "", /hist-note\.txt/, "拒绝时必须保留用户附件");
+});
+
+test("PR #1709 P1 续评：客户端列表未刷新而服务端已换轮时，活跃非待人工 @hub-2 必须在上传与写入前拦截，改用无编号 @hub 才可发往当前轮", async (t) => {
+  const { dom, container, root, TaskGroupChat } = await setupDom(t);
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+
+  // 客户端仍停留在第 2 轮快照（Hub #2 running），而服务端已切换至第 3 轮（hub-round-3）。
+  const hub1Ended = makeJob({ id: "hub-round-1", type: "hub_reason", role_name: "Hub", status: "succeeded", created_at: "2026-12-16T10:00:00.000Z" });
+  const hub2RunningStale = makeJob({ id: "hub-round-2", type: "hub_reason", role_name: "Hub", status: "running", created_at: "2026-12-16T10:10:00.000Z" });
+  const serverActiveHubId = "hub-round-3";
+
+  const uploadedFiles: string[] = [];
+  const writtenToServerHubs: Array<{ serverHubId: string; target: unknown; body: string }> = [];
+
+  Object.assign(api, {
+    canvasMessages: async () => ({ items: [], limit: 200 }),
+    canvasBroadcasts: async () => ({ items: [], limit: 500 }),
+    uploadProjectSharedAsset: async (_projectId: string, file: File) => {
+      uploadedFiles.push(file.name);
+      return { version_id: `ver-${uploadedFiles.length}` };
+    },
+    createCanvasMessage: async (_canvasId: string, body: { message_id: string; target: unknown; body: string }) => {
+      writtenToServerHubs.push({ serverHubId: serverActiveHubId, target: body.target, body: body.body });
+      return {
+        id: body.message_id,
+        canvas_id: "canvas-p1-server-rotate",
+        human_node_id: "hn-rotate",
+        target_kind: "hub" as const,
+        target_node_id: null,
+        target_job_id: serverActiveHubId,
+        body: body.body,
+        status: "planned" as const,
+        delivery_status: "planned" as const,
+        planned_at: "2026-12-16T10:20:00.000Z",
+        delivered_at: null,
+        acknowledged_at: null,
+        ack_summary: null,
+        error: null,
+        attachments: [],
+      };
+    },
+  });
+
+  await act(async () => {
+    root.render(createElement(TaskGroupChat, {
+      canvasId: "canvas-p1-server-rotate",
+      projectId: "proj-1",
+      jobs: [hub1Ended, hub2RunningStale],
+      nodes: [],
+      onOpenJob: () => {},
+    }));
+  });
+
+  const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+  const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+  const sendBtn = () => Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent?.trim() === "发送") as HTMLButtonElement;
+
+  // 点击成员栏运行中 Hub #2 的 @ 按钮应明确写入无编号 @hub，而不是伪装可锁定单轮的 @hub-2。
+  const activeHubMentionBtn = container.querySelector('button[aria-label="在群聊中 @hub"]') as HTMLButtonElement;
+  assert.ok(activeHubMentionBtn, "活跃非待人工 Hub 的 @ 入口应明确标注 @hub");
+  assert.equal(container.querySelector('button[aria-label="在群聊中 @hub-2"]'), null);
+  await act(async () => { activeHubMentionBtn.click(); });
+  assert.equal(textarea.value, "@hub ");
+
+  // 用户手动输入显式编号 @hub-2 并附带附件：即使客户端列表未变、服务端已换到 hub-round-3，也必须直接阻断。
+  await setTextareaValue(dom, textarea, "@hub-2 只允许第 2 轮执行的指令");
+  await attachFiles(dom, fileInput, [new dom.window.File(["r2-only"], "r2-only.txt", { type: "text/plain" })]);
+  assert.equal(sendBtn().disabled, true, "非待人工显式编号 @hub-2 必须禁用发送");
+  assert.match(container.textContent ?? "", /编号仅用于展示.*改用无编号 @hub/);
+
+  await act(async () => {
+    textarea.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true }));
+    textarea.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true }));
+    sendBtn().click();
+  });
+  assert.equal(uploadedFiles.length, 0, "显式编号 @hub-2 阻断时不得上传附件");
+  assert.equal(writtenToServerHubs.length, 0, "客户端列表未变而服务端已换轮时，绝不得把 @hub-2 写入新轮 hub-round-3");
+  assert.equal(textarea.value, "@hub-2 只允许第 2 轮执行的指令", "阻断时必须保留草稿正文");
+  assert.match(container.textContent ?? "", /r2-only\.txt/, "阻断时必须保留草稿附件");
+
+  // 仅当用户明确改为无编号 @hub 后才允许发送往当前轮。
+  await setTextareaValue(dom, textarea, "@hub 确认改发给当前活跃轮次");
+  assert.equal(sendBtn().disabled, false);
+  await act(async () => { sendBtn().click(); });
+  assert.deepEqual(uploadedFiles, ["r2-only.txt"]);
+  assert.equal(writtenToServerHubs.length, 1);
+  assert.deepEqual(writtenToServerHubs[0], {
+    serverHubId: serverActiveHubId,
+    target: { kind: "hub" },
+    body: "确认改发给当前活跃轮次",
   });
 });
