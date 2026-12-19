@@ -58,7 +58,7 @@ try {
   // Independent Verify materializes shared-assets via DockerSharedAssetsVolumeManager,
   // which inspects the helper with --pull=never. Provision the same pin deploy/CI use.
   const helperImage = (process.env.DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE?.trim()
-    || "docker.io/library/busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23");
+    || "docker.io/library/busybox@sha256:d08c8fa1bd2ff48a2e28bab531d5076edf66eed42730a526557206210ebe529c");
   try {
     execFileSync("docker", ["image", "inspect", helperImage], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   } catch {
