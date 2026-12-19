@@ -9,7 +9,7 @@
  *   5. deploy/opensandbox/mitmproxy/requirements-egress-extra.txt 必须精确钉选并锁定 sha256，Dockerfile 强制 `--require-hashes`，且与 THIRD_PARTY_NOTICES.md 1.3 节保持版本一致。
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -20,6 +20,7 @@ import {
   classifyFreshness,
   parseHashPinnedRequirements,
   parseLatestStableFromPyPiRss,
+  runFreshnessCheck,
   verifyRequirementsNoticesParity,
 } from "./check-dependency-freshness.mjs";
 
@@ -476,6 +477,9 @@ test("Egress Python 锁文件强制 sha256 哈希、--require-hashes 与 THIRD_P
   const rangePin = verifyRequirementsNoticesParity(`curl-cffi>=0.17.1 \\\n  --hash=sha256:${validHash}\n`, sampleNotices, sampleDockerfile);
   assert.ok(rangePin.some((m) => m.includes("必须使用精确 == 版本钉选")), rangePin.join("\n"));
 
+  const wildcardPin = verifyRequirementsNoticesParity(`curl-cffi==0.17.* \\\n  --hash=sha256:${validHash}\n`, sampleNotices, sampleDockerfile);
+  assert.ok(wildcardPin.some((m) => m.includes("非严格精确版本")), wildcardPin.join("\n"));
+
   const drift = verifyRequirementsNoticesParity(`curl-cffi==0.7.4 \\\n  --hash=sha256:${validHash}\n`, sampleNotices, sampleDockerfile);
   assert.ok(drift.some((m) => m.includes("版本漂移")), drift.join("\n"));
 
@@ -506,4 +510,104 @@ test("Egress Python 锁文件强制 sha256 哈希、--require-hashes 与 THIRD_P
     ),
     "0.17.1",
   );
+});
+
+test("依赖新鲜度 CLI --strict 对缺文件/解析失败/空报告必须失败，且私有或未核实包零外发查询", async () => {
+  const script = path.join(ROOT, "agent-harness/check-dependency-freshness.mjs");
+  const temp = mkdtempSync(path.join(tmpdir(), "deepsonar-freshness-"));
+  try {
+    // 1. 缺文件：CLI --strict 必须退出非 0
+    const missingRun = spawnSync(process.execPath, [script, "--root", temp, "--pypi-only", "--strict"], { encoding: "utf8" });
+    assert.equal(missingRun.status, 1, `missing file must exit 1: ${missingRun.stderr}`);
+
+    // 2. 通配版本与空文件：CLI --strict 均必须退出非 0
+    const reqDir = path.join(temp, "deploy/opensandbox/mitmproxy");
+    mkdirSync(reqDir, { recursive: true });
+    writeFileSync(path.join(reqDir, "requirements-egress-extra.txt"), "# empty\n", "utf8");
+    const emptyRun = spawnSync(process.execPath, [script, "--root", temp, "--pypi-only", "--strict"], { encoding: "utf8" });
+    assert.equal(emptyRun.status, 1, `empty requirements must exit 1: ${emptyRun.stderr}`);
+
+    writeFileSync(
+      path.join(reqDir, "requirements-egress-extra.txt"),
+      `curl-cffi==0.17.* \\\n  --hash=sha256:${"a".repeat(64)}\n`,
+      "utf8",
+    );
+    const wildcardRun = spawnSync(process.execPath, [script, "--root", temp, "--pypi-only", "--strict"], { encoding: "utf8" });
+    assert.equal(wildcardRun.status, 1, `wildcard pin must exit 1: ${wildcardRun.stderr}`);
+
+    // 3. 合成工作区 + 私有包与未声明子目录：必须仅收敛 pnpm-workspace.yaml 且私有/未核实包零外发
+    writeFileSync(path.join(temp, "pnpm-workspace.yaml"), "packages:\n  - \"packages/*\"\n", "utf8");
+    writeFileSync(path.join(temp, ".npmrc"), "@corp-private:registry=https://npm.internal.invalid/\n", "utf8");
+    writeFileSync(
+      path.join(temp, "package.json"),
+      JSON.stringify({ name: "fixture-root", private: true, devDependencies: { "public-ok": "^1.2.3" } }),
+      "utf8",
+    );
+    mkdirSync(path.join(temp, "packages/app"), { recursive: true });
+    writeFileSync(
+      path.join(temp, "packages/app/package.json"),
+      JSON.stringify({
+        name: "@fixture/app",
+        dependencies: {
+          "@corp-private/secret-sdk": "1.0.0",
+          "@ghost/unlisted": "2.0.0",
+          "@fixture/internal": "workspace:*",
+        },
+      }),
+      "utf8",
+    );
+    // 未在 pnpm-workspace.yaml 声明的子目录不得被扫描，也不得发出请求
+    mkdirSync(path.join(temp, "unlisted-subdir"), { recursive: true });
+    writeFileSync(
+      path.join(temp, "unlisted-subdir/package.json"),
+      JSON.stringify({ name: "ignored", dependencies: { "@leak/never-query": "1.0.0" } }),
+      "utf8",
+    );
+    writeFileSync(
+      path.join(temp, "pnpm-lock.yaml"),
+      [
+        "lockfileVersion: '9.0'",
+        "importers:",
+        "  .:",
+        "    devDependencies:",
+        "      public-ok:",
+        "        specifier: ^1.2.3",
+        "        version: 1.2.3",
+        "  packages/app:",
+        "    dependencies:",
+        "      '@corp-private/secret-sdk':",
+        "        specifier: 1.0.0",
+        "        version: 1.0.0",
+        "packages:",
+        "  'public-ok@1.2.3':",
+        "    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==}",
+        "  '@corp-private/secret-sdk@1.0.0':",
+        "    resolution: {integrity: sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB==}",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const requestedUrls = [];
+    const mockFetch = async (url) => {
+      requestedUrls.push(String(url));
+      return { ok: true, status: 200, text: async () => JSON.stringify({ version: "1.2.3" }) };
+    };
+    const { report, exitCode } = await runFreshnessCheck({
+      rootDir: temp,
+      npmOnly: true,
+      strict: true,
+      fetchImpl: mockFetch,
+    });
+    assert.deepEqual(requestedUrls, ["https://registry.npmjs.org/public-ok/latest"]);
+    assert.equal(exitCode, 1, "strict mode must fail when unverified-source packages remain");
+    const byName = new Map(report.npm.map((r) => [r.package, r]));
+    assert.equal(byName.get("public-ok")?.status, "current");
+    assert.equal(byName.get("@corp-private/secret-sdk")?.status, "unverified-source");
+    assert.equal(byName.get("@corp-private/secret-sdk")?.skipReason, "non-public-registry");
+    assert.equal(byName.get("@ghost/unlisted")?.status, "unverified-source");
+    assert.equal(byName.get("@ghost/unlisted")?.skipReason, "missing-in-lockfile");
+    assert.equal(byName.has("@leak/never-query"), false);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
 });

@@ -5,15 +5,24 @@
  * - 离线导出函数由 `agent-harness/repo-policy-guards.test.mjs` 在 CI 静态守卫中执行：
  *   校验 `requirements-egress-extra.txt` 精确版本钉选、sha256 哈希完整、Dockerfile 开启
  *   `--require-hashes`，且与 `THIRD_PARTY_NOTICES.md` 第 1.3 节版本一致。
- * - 直接运行（`pnpm deps:check-freshness [--npm-only|--pypi-only] [--json] [--strict]`）时，
- *   实时查询 npm 与 PyPI 上游最新稳定版，避免新增或升级依赖时凭记忆手写过期版本。
+ * - 直接运行（`pnpm deps:check-freshness [--npm-only|--pypi-only] [--root <dir>] [--json] [--strict]`）时，
+ *   仅按 `pnpm-workspace.yaml` 与 `pnpm-lock.yaml` 收敛已证实来自公共 npm registry 的工作区依赖
+ *   以及 Egress Python 锁文件，跳过私有或来源未核实的包（零外部请求），避免凭记忆手写过期版本。
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+const { parse: parseYaml } = createRequire(new URL("../apps/scheduler/package.json", import.meta.url))("yaml");
+
 const SHA256_HASH_RE = /^--hash=sha256:[0-9a-f]{64}$/;
+/** 严格 PEP 440 精确版本（拒绝通配符 `*`、比较符与任意非版本字符）。 */
+const STRICT_PEP440_EXACT_RE =
+  /^(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?(?:\+[a-z0-9]+(?:\.[a-z0-9]+)*)?$/i;
 const PRERELEASE_RE = /(?:-(?:alpha|beta|rc|dev|pre|canary|next|nightly)\b|[0-9](?:a|b|rc)[0-9]+$)/i;
+const PUBLIC_NPM_REGISTRY_ORIGIN = "https://registry.npmjs.org";
+const NON_REGISTRY_SPEC_RE = /^(?:workspace:|link:|file:|portal:|patch:|git\+|github:|gitlab:|bitbucket:|https?:|npm:)/i;
 
 /** PEP 503 规范化 Python 包名。 */
 export function normalizePyPackageName(name) {
@@ -46,6 +55,11 @@ export function parseHashPinnedRequirements(content) {
       errors.push(`L${lineNo}: 依赖必须使用精确 == 版本钉选，实际为 "${spec}"`);
       return;
     }
+    const version = exactMatch[2];
+    if (!STRICT_PEP440_EXACT_RE.test(version)) {
+      errors.push(`L${lineNo} (${exactMatch[1]}): 版本号 "${version}" 非严格精确版本（禁止通配符或非 PEP 440 格式）`);
+      return;
+    }
     const hashes = [];
     for (const token of hashTokens) {
       if (SHA256_HASH_RE.test(token)) {
@@ -60,7 +74,7 @@ export function parseHashPinnedRequirements(content) {
     packages.push({
       name: exactMatch[1],
       normalizedName: normalizePyPackageName(exactMatch[1]),
-      version: exactMatch[2],
+      version,
       hashes,
       pinReason,
       lineNo,
@@ -204,22 +218,186 @@ export function classifyFreshness(declared, latest) {
   return "current";
 }
 
-function findWorkspacePackageJsons(rootDir, currentDir = rootDir, depth = 0, out = []) {
-  if (depth > 4) return out;
-  for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
-    if (entry.name === "node_modules" || entry.name === ".git" || entry.name === "dist") continue;
-    const full = path.join(currentDir, entry.name);
-    if (entry.isDirectory()) findWorkspacePackageJsons(rootDir, full, depth + 1, out);
-    else if (entry.name === "package.json") out.push(full);
+function normalizeRegistryOrigin(rawUrl) {
+  try {
+    return new URL(String(rawUrl ?? "").trim()).origin.toLowerCase();
+  } catch {
+    return "";
   }
-  return out;
 }
 
-async function fetchText(url, accept, timeoutMs = 15_000) {
+/** 解析根 `.npmrc` 的默认 registry 与 `@scope:registry` 映射。 */
+export function parseNpmrcRegistries(rootDir) {
+  const npmrcPath = path.join(rootDir, ".npmrc");
+  const result = { defaultRegistry: PUBLIC_NPM_REGISTRY_ORIGIN, scopedRegistries: new Map() };
+  if (!existsSync(npmrcPath)) return result;
+  for (const rawLine of readFileSync(npmrcPath, "utf8").replace(/\r\n/g, "\n").split("\n")) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith(";")) continue;
+    const eqIdx = line.indexOf("=");
+    if (eqIdx === -1) continue;
+    const key = line.slice(0, eqIdx).trim();
+    const value = line.slice(eqIdx + 1).trim();
+    if (key === "registry") {
+      result.defaultRegistry = normalizeRegistryOrigin(value);
+    } else if (/^@[^/:]+:registry$/i.test(key)) {
+      const scope = key.slice(0, key.indexOf(":")).toLowerCase();
+      result.scopedRegistries.set(scope, normalizeRegistryOrigin(value));
+    }
+  }
+  return result;
+}
+
+/** 仅依据 `pnpm-workspace.yaml` 声明收敛工作区目录（包含根 `.`），不递归扫描未声明目录。 */
+export function discoverDeclaredWorkspaceImporters(rootDir) {
+  const importers = ["."];
+  const wsPath = path.join(rootDir, "pnpm-workspace.yaml");
+  if (!existsSync(wsPath)) {
+    return { importers: [], error: "缺少 pnpm-workspace.yaml，无法收敛工作区成员" };
+  }
+  let doc;
+  try {
+    doc = parseYaml(readFileSync(wsPath, "utf8"));
+  } catch (err) {
+    return { importers: [], error: `pnpm-workspace.yaml 解析失败：${err instanceof Error ? err.message : String(err)}` };
+  }
+  const patterns = Array.isArray(doc?.packages) ? doc.packages : [];
+  if (patterns.length === 0) {
+    return { importers: [], error: "pnpm-workspace.yaml 未声明任何 packages 成员" };
+  }
+  const seen = new Set(importers);
+  for (const rawPattern of patterns) {
+    if (typeof rawPattern !== "string") continue;
+    const pattern = rawPattern.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    if (!pattern || pattern.startsWith("!")) continue;
+    if (pattern.endsWith("/*")) {
+      const baseRel = pattern.slice(0, -2);
+      const baseAbs = path.join(rootDir, baseRel);
+      if (!existsSync(baseAbs)) continue;
+      for (const entry of readdirSync(baseAbs, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const memberRel = path.posix.join(baseRel, entry.name);
+        if (existsSync(path.join(rootDir, memberRel, "package.json")) && !seen.has(memberRel)) {
+          seen.add(memberRel);
+          importers.push(memberRel);
+        }
+      }
+    } else if (existsSync(path.join(rootDir, pattern, "package.json")) && !seen.has(pattern)) {
+      seen.add(pattern);
+      importers.push(pattern);
+    }
+  }
+  return { importers: importers.sort(), error: null };
+}
+
+function isPublicNpmResolution(pkgName, resolvedVersion, lockPackages, npmrc) {
+  if (!resolvedVersion || NON_REGISTRY_SPEC_RE.test(resolvedVersion)) {
+    return { ok: false, reason: "non-registry-specifier" };
+  }
+  const scopeMatch = /^(@[^/]+)\//.exec(pkgName);
+  const configuredOrigin = scopeMatch && npmrc.scopedRegistries.has(scopeMatch[1].toLowerCase())
+    ? npmrc.scopedRegistries.get(scopeMatch[1].toLowerCase())
+    : npmrc.defaultRegistry;
+  if (configuredOrigin !== PUBLIC_NPM_REGISTRY_ORIGIN) {
+    return { ok: false, reason: "non-public-registry" };
+  }
+  const baseVersion = resolvedVersion.split("(")[0];
+  const lockEntry = lockPackages?.[`${pkgName}@${baseVersion}`];
+  const resolution = lockEntry?.resolution;
+  if (!resolution || typeof resolution !== "object") {
+    return { ok: false, reason: "missing-lock-package" };
+  }
+  if (resolution.type || resolution.directory || resolution.repo || resolution.commit) {
+    return { ok: false, reason: "non-registry-resolution" };
+  }
+  if (typeof resolution.tarball === "string") {
+    if (normalizeRegistryOrigin(resolution.tarball) !== PUBLIC_NPM_REGISTRY_ORIGIN) {
+      return { ok: false, reason: "non-public-tarball" };
+    }
+  }
+  if (typeof resolution.integrity !== "string" || !/^sha(?:512|384|256|1)-/.test(resolution.integrity)) {
+    return { ok: false, reason: "missing-lock-integrity" };
+  }
+  return { ok: true, reason: null };
+}
+
+/** 收集工作区声明依赖，按 `pnpm-lock.yaml` 与 `.npmrc` 区分公共 npm 与未验证/私有来源。 */
+export function collectDeclaredNpmPackages(rootDir) {
+  const errors = [];
+  const ws = discoverDeclaredWorkspaceImporters(rootDir);
+  if (ws.error) return { packages: [], errors: [ws.error] };
+
+  const lockPath = path.join(rootDir, "pnpm-lock.yaml");
+  if (!existsSync(lockPath)) {
+    return { packages: [], errors: ["缺少 pnpm-lock.yaml，无法核验依赖公共 registry 来源"] };
+  }
+  let lockDoc;
+  try {
+    lockDoc = parseYaml(readFileSync(lockPath, "utf8"));
+  } catch (err) {
+    return { packages: [], errors: [`pnpm-lock.yaml 解析失败：${err instanceof Error ? err.message : String(err)}`] };
+  }
+
+  const npmrc = parseNpmrcRegistries(rootDir);
+  const lockImporters = lockDoc?.importers ?? {};
+  const lockPackages = lockDoc?.packages ?? {};
+  const collected = new Map();
+
+  for (const importerKey of ws.importers) {
+    const manifestPath = path.join(rootDir, importerKey, "package.json");
+    if (!existsSync(manifestPath)) {
+      errors.push(`工作区成员缺少 package.json: ${importerKey}`);
+      continue;
+    }
+    let manifest;
+    try {
+      manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    } catch (err) {
+      errors.push(`解析 ${importerKey}/package.json 失败：${err instanceof Error ? err.message : String(err)}`);
+      continue;
+    }
+    const importerLock = lockImporters[importerKey] ?? {};
+    for (const section of ["dependencies", "devDependencies", "optionalDependencies"]) {
+      for (const [name, version] of Object.entries(manifest[section] ?? {})) {
+        if (typeof version !== "string" || version.startsWith("workspace:")) continue;
+        const lockEntry = importerLock?.[section]?.[name];
+        const resolvedVersion = typeof lockEntry === "string" ? lockEntry : lockEntry?.version;
+        const provenance = NON_REGISTRY_SPEC_RE.test(version)
+          ? { ok: false, reason: "non-registry-specifier" }
+          : !resolvedVersion
+            ? { ok: false, reason: "missing-in-lockfile" }
+            : isPublicNpmResolution(name, resolvedVersion, lockPackages, npmrc);
+
+        if (!collected.has(name)) {
+          collected.set(name, { name, declared: new Set(), publicVerified: true, skipReasons: new Set() });
+        }
+        const entry = collected.get(name);
+        entry.declared.add(version);
+        if (!provenance.ok) {
+          entry.publicVerified = false;
+          entry.skipReasons.add(provenance.reason);
+        }
+      }
+    }
+  }
+
+  const packages = [...collected.values()]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((entry) => ({
+      name: entry.name,
+      declaredList: [...entry.declared].sort(),
+      publicVerified: entry.publicVerified,
+      skipReason: entry.skipReasons.size > 0 ? [...entry.skipReasons].sort().join(",") : null,
+    }));
+
+  return { packages, errors };
+}
+
+async function fetchText(fetchImpl, url, accept, timeoutMs = 15_000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, {
+    const res = await fetchImpl(url, {
       signal: controller.signal,
       headers: { Accept: accept, "User-Agent": "deepsonar-deps-check/1" },
     });
@@ -230,13 +408,14 @@ async function fetchText(url, accept, timeoutMs = 15_000) {
   }
 }
 
-async function fetchJson(url, timeoutMs = 15_000) {
-  return JSON.parse(await fetchText(url, "application/json", timeoutMs));
+async function fetchJson(fetchImpl, url, timeoutMs = 15_000) {
+  return JSON.parse(await fetchText(fetchImpl, url, "application/json", timeoutMs));
 }
 
-async function fetchPyPiLatestStable(normalizedName) {
+async function fetchPyPiLatestStable(fetchImpl, normalizedName) {
   try {
     const xml = await fetchText(
+      fetchImpl,
       `https://pypi.org/rss/project/${encodeURIComponent(normalizedName)}/releases.xml`,
       "application/rss+xml, application/xml, text/xml",
       15_000,
@@ -246,7 +425,7 @@ async function fetchPyPiLatestStable(normalizedName) {
   } catch {
     // Fall back to full JSON metadata if RSS is unavailable.
   }
-  const data = await fetchJson(`https://pypi.org/pypi/${encodeURIComponent(normalizedName)}/json`, 25_000);
+  const data = await fetchJson(fetchImpl, `https://pypi.org/pypi/${encodeURIComponent(normalizedName)}/json`, 25_000);
   return data?.info?.version ?? "";
 }
 
@@ -264,23 +443,32 @@ async function runPool(items, concurrency, worker) {
   return results;
 }
 
-async function runCli(argv) {
-  const args = new Set(argv);
-  const asJson = args.has("--json");
-  const strict = args.has("--strict");
-  const npmOnly = args.has("--npm-only");
-  const pypiOnly = args.has("--pypi-only");
-  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-
-  const report = { checkedAt: new Date().toISOString(), pypi: [], npm: [] };
+/** 可注入 fetchImpl 与 rootDir 的核查核心函数，供 CLI 与离线合成单测复用。 */
+export async function runFreshnessCheck({
+  rootDir,
+  npmOnly = false,
+  pypiOnly = false,
+  strict = false,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  const resolvedRoot = rootDir
+    ? path.resolve(rootDir)
+    : path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const report = { checkedAt: new Date().toISOString(), errors: [], pypi: [], npm: [] };
 
   if (!npmOnly) {
-    const reqPath = path.join(rootDir, "deploy/opensandbox/mitmproxy/requirements-egress-extra.txt");
-    if (existsSync(reqPath)) {
+    const reqPath = path.join(resolvedRoot, "deploy/opensandbox/mitmproxy/requirements-egress-extra.txt");
+    if (!existsSync(reqPath)) {
+      report.errors.push(`缺少文件: ${path.relative(resolvedRoot, reqPath)}`);
+    } else {
       const parsed = parseHashPinnedRequirements(readFileSync(reqPath, "utf8"));
+      report.errors.push(...parsed.errors.map((e) => `requirements-egress-extra.txt: ${e}`));
+      if (parsed.packages.length === 0) {
+        report.errors.push("requirements-egress-extra.txt 未包含任何有效依赖条目");
+      }
       report.pypi = await runPool(parsed.packages, 6, async (pkg) => {
         try {
-          const latest = await fetchPyPiLatestStable(pkg.normalizedName);
+          const latest = await fetchPyPiLatestStable(fetchImpl, pkg.normalizedName);
           return {
             package: pkg.name,
             declared: pkg.version,
@@ -303,30 +491,32 @@ async function runCli(argv) {
   }
 
   if (!pypiOnly) {
-    const npmMap = new Map();
-    for (const file of findWorkspacePackageJsons(rootDir)) {
-      const manifest = JSON.parse(readFileSync(file, "utf8"));
-      for (const section of ["dependencies", "devDependencies", "optionalDependencies"]) {
-        for (const [name, version] of Object.entries(manifest[section] ?? {})) {
-          if (typeof version !== "string" || version.startsWith("workspace:")) continue;
-          if (!npmMap.has(name)) npmMap.set(name, new Set());
-          npmMap.get(name).add(version);
-        }
-      }
+    const npmCollected = collectDeclaredNpmPackages(resolvedRoot);
+    report.errors.push(...npmCollected.errors);
+    if (npmCollected.errors.length === 0 && npmCollected.packages.length === 0) {
+      report.errors.push("工作区未解析到任何外部 npm 依赖条目");
     }
-    const entries = [...npmMap.entries()].sort((a, b) => a[0].localeCompare(b[0]));
-    report.npm = await runPool(entries, 10, async ([name, versions]) => {
-      const declaredList = [...versions].sort();
+    report.npm = await runPool(npmCollected.packages, 10, async (pkg) => {
+      const declared = pkg.declaredList.join(", ");
+      if (!pkg.publicVerified) {
+        return {
+          package: pkg.name,
+          declared,
+          latest: null,
+          status: "unverified-source",
+          skipReason: pkg.skipReason,
+        };
+      }
       try {
-        const data = await fetchJson(`https://registry.npmjs.org/${encodeURIComponent(name)}/latest`);
+        const data = await fetchJson(fetchImpl, `https://registry.npmjs.org/${encodeURIComponent(pkg.name)}/latest`);
         const latest = data?.version ?? "";
-        const statuses = declaredList.map((v) => classifyFreshness(v, latest));
+        const statuses = pkg.declaredList.map((v) => classifyFreshness(v, latest));
         const status = statuses.find((s) => s !== "current") ?? "current";
-        return { package: name, declared: declaredList.join(", "), latest, status };
+        return { package: pkg.name, declared, latest, status };
       } catch (err) {
         return {
-          package: name,
-          declared: declaredList.join(", "),
+          package: pkg.name,
+          declared,
           latest: null,
           status: "fetch-error",
           error: err instanceof Error ? err.message : String(err),
@@ -335,26 +525,69 @@ async function runCli(argv) {
     });
   }
 
-  if (asJson) {
-    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-  } else {
-    for (const [label, rows] of [["PyPI (egress)", report.pypi], ["npm (workspace)", report.npm]]) {
-      if (rows.length === 0) continue;
-      const behind = rows.filter((r) => r.status !== "current");
-      console.log(`\n=== ${label}: ${rows.length} total, ${behind.length} non-current ===`);
-      for (const r of behind) {
-        const note = r.pinReason ? ` [pin-reason: ${r.pinReason}]` : "";
-        console.log(`  ${r.package.padEnd(36)} ${String(r.declared).padEnd(20)} -> ${String(r.latest ?? "ERR").padEnd(14)} (${r.status})${note}`);
-      }
+  const totalChecked = report.pypi.length + report.npm.length;
+  let exitCode = 0;
+  if (strict) {
+    const failing = [...report.pypi, ...report.npm].filter(
+      (r) =>
+        r.status === "fetch-error"
+        || r.status === "unknown"
+        || r.status === "unverified-source"
+        || (r.status.startsWith("behind-") && !r.pinReason),
+    );
+    if (report.errors.length > 0 || totalChecked === 0 || failing.length > 0) {
+      exitCode = 1;
     }
   }
 
-  if (strict) {
-    const failing = [...report.pypi, ...report.npm].filter(
-      (r) => r.status === "fetch-error" || (r.status.startsWith("behind-") && !r.pinReason),
-    );
-    if (failing.length > 0) process.exitCode = 1;
+  return { report, exitCode };
+}
+
+function parseCliArgs(argv) {
+  let rootDir = null;
+  let asJson = false;
+  let strict = false;
+  let npmOnly = false;
+  let pypiOnly = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--json") asJson = true;
+    else if (arg === "--strict") strict = true;
+    else if (arg === "--npm-only") npmOnly = true;
+    else if (arg === "--pypi-only") pypiOnly = true;
+    else if (arg === "--root" && argv[i + 1]) {
+      rootDir = argv[i + 1];
+      i += 1;
+    }
   }
+  return { rootDir, asJson, strict, npmOnly, pypiOnly };
+}
+
+async function runCli(argv) {
+  const opts = parseCliArgs(argv);
+  const { report, exitCode } = await runFreshnessCheck(opts);
+  if (opts.asJson) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  } else {
+    if (report.errors.length > 0) {
+      console.error("\n=== Errors ===");
+      for (const err of report.errors) console.error(`  - ${err}`);
+    }
+    for (const [label, rows] of [["PyPI (egress)", report.pypi], ["npm (workspace)", report.npm]]) {
+      if (rows.length === 0) continue;
+      const nonCurrent = rows.filter((r) => r.status !== "current");
+      console.log(`\n=== ${label}: ${rows.length} total, ${nonCurrent.length} non-current ===`);
+      for (const r of nonCurrent) {
+        const note = r.pinReason
+          ? ` [pin-reason: ${r.pinReason}]`
+          : r.skipReason
+            ? ` [skipped: ${r.skipReason}]`
+            : "";
+        console.log(`  ${r.package.padEnd(36)} ${String(r.declared).padEnd(20)} -> ${String(r.latest ?? "N/A").padEnd(14)} (${r.status})${note}`);
+      }
+    }
+  }
+  process.exitCode = exitCode;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
