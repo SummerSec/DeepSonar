@@ -433,6 +433,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
             const sourceBytes = await readNonSymlink(path.join(sourceDir, "opensandbox-config-source.toml"));
             const sourceText = sourceBytes.toString("utf8");
             if (sha(sourceBytes) !== origConfigMeta.source_config_sha256
+              || (request.expectedSourceOpensandboxConfigSha256 && request.expectedSourceOpensandboxConfigSha256 !== origConfigMeta.source_config_sha256)
               || parseOpenSandboxExecdImageFromToml(sourceText) !== origConfigMeta.previous_opensandbox_execd_image
               || parseOpenSandboxEgressImageFromToml(sourceText) !== origConfigMeta.previous_opensandbox_egress_image) {
               throw new Error("worker opensandbox config rollback backup integrity mismatch");
@@ -466,26 +467,34 @@ export async function remoteNodeAction(request, testDependencies = {}) {
             }
             baseSourceBytes = await readNonSymlink(configSourcePath);
             baseSourceSha = sha(baseSourceBytes);
-            if (baseSourceSha !== existingConfigMeta.source_config_sha256) {
+            const sourceText = baseSourceBytes.toString("utf8");
+            if (baseSourceSha !== existingConfigMeta.source_config_sha256
+              || parseOpenSandboxExecdImageFromToml(sourceText) !== existingConfigMeta.previous_opensandbox_execd_image
+              || parseOpenSandboxEgressImageFromToml(sourceText) !== existingConfigMeta.previous_opensandbox_egress_image) {
               throw new Error("worker opensandbox config backup integrity mismatch");
             }
             baseSourceExecdImage = existingConfigMeta.previous_opensandbox_execd_image;
             baseSourceEgressImage = existingConfigMeta.previous_opensandbox_egress_image;
           } else {
+            if (metadata) throw new Error("worker opensandbox config backup receipt missing after preparation");
             const actualSource = await resolveWorkerActualConfigSource();
-            if (request.expectedSourceOpensandboxExecdImage && actualSource.execdImage !== request.expectedSourceOpensandboxExecdImage) {
-              throw new Error("worker opensandbox actual execd digest disagrees with expected pre-upgrade source");
-            }
-            if (request.expectedSourceOpensandboxEgressImage && actualSource.egressImage !== request.expectedSourceOpensandboxEgressImage) {
-              throw new Error("worker opensandbox actual egress digest disagrees with expected pre-upgrade source");
-            }
-            if (request.expectedSourceOpensandboxConfigSha256 && actualSource.sha256 !== request.expectedSourceOpensandboxConfigSha256) {
-              throw new Error("worker opensandbox actual config bytes disagree with expected pre-upgrade source");
-            }
             baseSourceBytes = actualSource.bytes;
             baseSourceExecdImage = actualSource.execdImage;
             baseSourceEgressImage = actualSource.egressImage;
             baseSourceSha = actualSource.sha256;
+          }
+          // A failed cold pull leaves a receipt but no node.json. Always bind the
+          // source to the host's pre-fence snapshot, including same-generation retries.
+          if (request.expectedSourceOpensandboxExecdImage && baseSourceExecdImage !== request.expectedSourceOpensandboxExecdImage) {
+            throw new Error("worker opensandbox actual execd digest disagrees with expected pre-upgrade source");
+          }
+          if (request.expectedSourceOpensandboxEgressImage && baseSourceEgressImage !== request.expectedSourceOpensandboxEgressImage) {
+            throw new Error("worker opensandbox actual egress digest disagrees with expected pre-upgrade source");
+          }
+          if (request.expectedSourceOpensandboxConfigSha256 && baseSourceSha !== request.expectedSourceOpensandboxConfigSha256) {
+            throw new Error("worker opensandbox actual config bytes disagree with expected pre-upgrade source");
+          }
+          if (!existingConfigMeta) {
             workerConfigSourceBackup = {
               bytes: baseSourceBytes,
               meta: {
@@ -589,7 +598,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     }
     const requestHash = sha(JSON.stringify(evidence));
     if (metadata && metadata.request_hash !== requestHash) throw new Error("generation already bound to a different candidate");
-    if (node.kind === "worker") {
+    const ensureWorkerImages = async () => {
       for (const digestRef of [evidence.opensandbox_execd_image, evidence.opensandbox_egress_image].filter(Boolean)) {
         let cached = true;
         try { await run(["image", "inspect", digestRef]); } catch { cached = false; }
@@ -598,7 +607,11 @@ export async function remoteNodeAction(request, testDependencies = {}) {
           await run(["image", "inspect", digestRef]);
         }
       }
-    }
+    };
+    const restoringWorker = node.kind === "worker"
+      && Boolean(request.restoreOpensandboxBackupFromGeneration || request.restoreOpensandboxConfigFromGeneration);
+    // Verify rollback dependencies before touching the source volume.
+    if (restoringWorker) await ensureWorkerImages();
     await run([...compose, "stop", ...services]);
     if (node.kind === "worker" && request.opensandboxImage) {
       const backupMetaPath = path.join(directory, "opensandbox-backup.json");
@@ -705,6 +718,8 @@ export async function remoteNodeAction(request, testDependencies = {}) {
             if (typeof helperImage !== "string" || !helperImage) throw new Error("worker helper image unavailable");
             verifyWorkerArchive(helperImage, await readArchive(backupFilePath), existingBackup.backup_sha256);
           }
+        } else if (metadata) {
+          throw new Error("worker opensandbox backup receipt missing after preparation");
         } else if (beforeOpenSandbox && beforeOpenSandbox.Config?.Image && beforeOpenSandbox.Config.Image !== request.opensandboxImage) {
           if (osMounts.length === 1) {
             let captured;
@@ -759,6 +774,13 @@ export async function remoteNodeAction(request, testDependencies = {}) {
         }
       }
     }
+    // The maintenance host has already fenced this Worker. A cold pull can fail,
+    // so persist both rollback receipts before fetching either candidate (#1695).
+    if (workerConfigSourceBackup) {
+      await privateWrite(path.join(directory, "opensandbox-config-source.toml"), workerConfigSourceBackup.bytes);
+      await privateWrite(path.join(directory, "opensandbox-config-backup.json"), JSON.stringify(workerConfigSourceBackup.meta));
+    }
+    if (node.kind === "worker" && !restoringWorker) await ensureWorkerImages();
     // Compose performs interpolation even in JSON. Escape every dollar so credentials stay literal.
     for (const service of Object.values(overlay.services)) {
       if (service.environment) {
@@ -768,10 +790,6 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     if (node.kind === "worker") {
       await privateWrite(path.join(directory, "worker-register.mjs"), request.workerScript);
       await privateWrite(path.join(directory, "worker-register-contract.mjs"), request.workerContract);
-      if (workerConfigSourceBackup) {
-        await privateWrite(path.join(directory, "opensandbox-config-source.toml"), workerConfigSourceBackup.bytes);
-        await privateWrite(path.join(directory, "opensandbox-config-backup.json"), JSON.stringify(workerConfigSourceBackup.meta));
-      }
       if (rewrittenOpensandboxConfig !== null) {
         await privateWrite(path.join(directory, "opensandbox-config.toml"), rewrittenOpensandboxConfig);
       }

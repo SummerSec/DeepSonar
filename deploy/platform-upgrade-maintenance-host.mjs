@@ -696,6 +696,7 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
               opensandboxImagesByNode: saved.opensandbox?.workerSourceImages,
               opensandboxExecdImagesByNode: saved.opensandbox?.workerSourceExecdImages,
               opensandboxEgressImagesByNode: saved.opensandbox?.workerSourceEgressImages,
+              expectedSourceOpensandboxConfigSha256sByNode: saved.opensandbox?.workerSourceConfigSha256s,
               restoreOpensandboxBackupByNode: restoreBackupByNode,
               restoreOpensandboxConfigFromGeneration: hasWorkerConfig ? state.generation : undefined,
               saved: {...saved, runtime: saved.rollbackRuntime, candidateDatabase: saved.source.database, workerToken: saved.rollbackWorkerToken},

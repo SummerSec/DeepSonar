@@ -270,9 +270,7 @@ test('control digest references support bounded registry ports without relaxing 
   } finally { await f.cleanup(); }
 });
 
-test("#1695 isolated worker verifies and restores a real compressed SQLite backup above 1 MiB", async t => {
-  const source = "docker.io/opensandbox/server@sha256:" + "1".repeat(64);
-  const target = "docker.io/opensandbox/server@sha256:" + "2".repeat(64);
+async function sqliteWorkerVolume(t) {
   const volume = await mkdtemp(join(tmpdir(), "worker-sqlite-"));
   t.after(() => rm(volume, { recursive: true, force: true }));
   const db = join(volume, "opensandbox.db");
@@ -284,9 +282,8 @@ test("#1695 isolated worker verifies and restores a real compressed SQLite backu
     "db.close()",
   ].join("\n"), db]);
   const original = await readFile(db);
-  const f = await fixture("worker", {
-    withPreflight: true, initialOpenSandboxImage: source,
-    opensandboxMounts: [{ Type: "volume", Name: "isolated-data", Destination: "/var/lib/opensandbox" }],
+  return {
+    db, original,
     onBinaryRun(args, input) {
       if (args.includes("-czf")) return execFileSync("tar", ["-czf", "-", "-C", volume, "."], { maxBuffer: 4 * 1024 * 1024 });
       if (args.includes("-tzf")) return execFileSync("tar", ["-tzf", "-"], { input });
@@ -295,6 +292,17 @@ test("#1695 isolated worker verifies and restores a real compressed SQLite backu
         input, env: { ...process.env, OPENSANDBOX_RESTORE_DIR: volume },
       });
     },
+  };
+}
+
+test("#1695 isolated worker verifies and restores a real compressed SQLite backup above 1 MiB", async t => {
+  const source = "docker.io/opensandbox/server@sha256:" + "1".repeat(64);
+  const target = "docker.io/opensandbox/server@sha256:" + "2".repeat(64);
+  const { db, original, onBinaryRun } = await sqliteWorkerVolume(t);
+  const f = await fixture("worker", {
+    withPreflight: true, initialOpenSandboxImage: source,
+    opensandboxMounts: [{ Type: "volume", Name: "isolated-data", Destination: "/var/lib/opensandbox" }],
+    onBinaryRun,
   });
   t.after(f.cleanup);
   const prepare = () => f.runner.prepareWorker({ ...workerRequest, opensandboxImage: target });
@@ -852,7 +860,12 @@ test('worker inspectSource rejects unsupported custom execd or egress mirror bef
   } finally { await f.cleanup(); }
 });
 
-test('maintenanceHostAdapter binds remote worker rollback to node actual official execd and egress digests rather than old scheduler defaults, and blocks unsupported worker before stop', async t => {
+test('maintenanceHostAdapter binds remote worker rollback to node actual official execd and egress digests rather than old scheduler defaults, and blocks unsupported worker before stop', t => maintenanceWorkerRollback(t, "success"));
+for (const scenario of ["execd", "egress", "missing-config", "missing-volume", "changed-config", "retry", "retry-changed"]) {
+  test(`#1695 fenced Worker upgrade and rollback: ${scenario}`, t => maintenanceWorkerRollback(t, scenario));
+}
+
+async function maintenanceWorkerRollback(t, scenario) {
   const TARGET_OS = `docker.io/opensandbox/server@sha256:${"2".repeat(64)}`;
   const OLD_SCHED_EXECD = `docker.io/opensandbox/execd@sha256:${"6".repeat(64)}`;
   const TARGET_EXECD = `docker.io/opensandbox/execd@sha256:${"7".repeat(64)}`;
@@ -893,11 +906,17 @@ test('maintenanceHostAdapter binds remote worker rollback to node actual officia
   const nodesPath = join(directory, "nodes.json");
   await writeFile(nodesPath, JSON.stringify({ nodes: [workerNode] }));
 
-  const workerCached = new Set();
+  let failedPull = { execd: TARGET_EXECD, egress: TARGET_EGRESS, retry: TARGET_EGRESS, "retry-changed": TARGET_EGRESS }[scenario];
+  const missingReceipt = { "missing-config": "opensandbox-config-backup.json", "missing-volume": "opensandbox-backup.json" }[scenario];
+  const workerSourceOS = ["execd", "missing-volume", "retry", "retry-changed"].includes(scenario)
+    ? `docker.io/opensandbox/server@sha256:${"1".repeat(64)}` : TARGET_OS;
+  const volume = scenario === "success" ? null : await sqliteWorkerVolume(t);
+  const workerCached = new Set([WORKER_ACTUAL_EXECD, WORKER_ACTUAL_EGRESS]);
+  let restored = false;
   const workerCalls = [];
   let workerRows = [{
     Id: "2".repeat(64),
-    Config: { Labels: { "com.docker.compose.project": workerNode.project, "com.docker.compose.project.working_dir": workerDir, "com.docker.compose.service": "opensandbox" }, Env: [], Image: TARGET_OS },
+    Config: { Labels: { "com.docker.compose.project": workerNode.project, "com.docker.compose.project.working_dir": workerDir, "com.docker.compose.service": "opensandbox" }, Env: [], Image: workerSourceOS },
     State: { Running: true },
     Mounts: [{ Type: "volume", Name: "w_os_data", Destination: "/var/lib/opensandbox" }, { Type: "bind", Source: workerConfigPath, Destination: "/etc/opensandbox/config.toml", RW: false }],
   }];
@@ -913,7 +932,11 @@ test('maintenanceHostAdapter binds remote worker rollback to node actual officia
       run: async args => {
         workerCalls.push(args);
         if (args[0] === "image" && args[1] === "inspect") { if (!workerCached.has(args[2])) throw new Error("miss"); return ""; }
-        if (args[0] === "pull") { workerCached.add(args[1]); return ""; }
+        if (args[0] === "pull") {
+          if (args[1] === failedPull) throw new Error("remote target pull failed");
+          workerCached.add(args[1]);
+          return "";
+        }
         if (args[0] === "inspect") return JSON.stringify(workerRows);
         if (args[0] === "exec" && args.includes("/app/.venv/bin/python3")) {
           const m = workerRows.find(r => r.Config.Labels["com.docker.compose.service"] === "opensandbox")?.Mounts.find(x => x.Destination === "/etc/opensandbox/config.toml");
@@ -944,7 +967,12 @@ test('maintenanceHostAdapter binds remote worker rollback to node actual officia
         if (args.includes("config")) return "";
         throw new Error(`unexpected worker docker: ${args.join(" ")}`);
       },
-      runBinary: () => Buffer.from(""),
+      runBinary(args, input) {
+        assert.ok(volume);
+        const output = volume.onBinaryRun(args, input);
+        if (args.includes("--entrypoint=/app/.venv/bin/python3")) restored = true;
+        return output;
+      },
     });
   };
 
@@ -1064,16 +1092,73 @@ test('maintenanceHostAdapter binds remote worker rollback to node actual officia
   state.receipts.backup = await io.backup(state);
   await io.configurePreparing(state);
   state.receipts.configurePreparing = { configured: true };
-  await io.startPreparing(state);
-  state.receipts.startPreparing = { started: true };
-  const preparedWorkerConfig = await readFile(join(workerDir, ".upgrade", GEN, "opensandbox-config.toml"), "utf8");
-  assert.ok(preparedWorkerConfig.includes(TARGET_EXECD));
-  assert.ok(preparedWorkerConfig.includes(TARGET_EGRESS));
+  state.intent = "startPreparing";
+  const workerGeneration = join(workerDir, ".upgrade", GEN);
+  async function replaceBackup() {
+    // A locally consistent replacement still disagrees with the pre-fence host snapshot.
+    const changed = workerOrigConfig + "# changed after preparation\n";
+    const path = join(workerGeneration, "opensandbox-config-backup.json");
+    const meta = JSON.parse(await readFile(path, "utf8"));
+    await writeFile(join(workerGeneration, "opensandbox-config-source.toml"), changed);
+    await writeFile(path, JSON.stringify({ ...meta, source_config_sha256: createHash("sha256").update(changed).digest("hex") }));
+  }
+  if (failedPull) {
+    await assert.rejects(io.startPreparing(state), /remote target pull failed/);
+    assert.ok(workerCalls.some(args => args[0] === "pull" && args[1] === failedPull));
+    assert.equal(workerCalls.some(args => args.includes("up")), false);
+    assert.equal(workerRows.every(row => !row.State.Running), true);
+    assert.equal(claimsPaused, true);
+    assert.deepEqual(await readFile(volume.db), volume.original);
+    assert.deepEqual(await readFile(join(workerGeneration, "opensandbox-config-source.toml")), Buffer.from(workerOrigConfig));
+    const receipt = JSON.parse(await readFile(join(workerGeneration, "opensandbox-backup.json"), "utf8"));
+    assert.equal(receipt.kind, workerSourceOS === TARGET_OS ? "unchanged" : "backup");
+    await assert.rejects(stat(join(workerGeneration, "node.json")), { code: "ENOENT" });
+    if (scenario === "retry-changed") {
+      await replaceBackup();
+      failedPull = null;
+      const pulls = workerCalls.filter(args => args[0] === "pull").length;
+      await assert.rejects(io.startPreparing(state), /config bytes disagree with expected pre-upgrade source/);
+      assert.equal(workerCalls.filter(args => args[0] === "pull").length, pulls);
+      assert.equal(workerCalls.some(args => args.includes("up")), false);
+      assert.ok(workerRows.every(row => !row.State.Running));
+      assert.equal(claimsPaused, true);
+      assert.deepEqual(await readFile(volume.db), volume.original);
+      return;
+    }
+    if (scenario === "retry") failedPull = null;
+  }
+  if (!failedPull) {
+    await io.startPreparing(state);
+    state.receipts.startPreparing = { started: true };
+    state.intent = null;
+    const preparedWorkerConfig = await readFile(join(workerGeneration, "opensandbox-config.toml"), "utf8");
+    assert.ok(preparedWorkerConfig.includes(TARGET_EXECD));
+    assert.ok(preparedWorkerConfig.includes(TARGET_EGRESS));
+    if (scenario === "changed-config") await replaceBackup();
+    if (missingReceipt) {
+      await rm(join(workerGeneration, missingReceipt));
+      await assert.rejects(io.startPreparing(state), /backup receipt missing after preparation/);
+    }
+  }
 
   await io.rollbackPreparing(state);
   state.status = "rolled_back";
+  if (missingReceipt || scenario === "changed-config") {
+    const starts = workerCalls.filter(args => args.includes("up")).length;
+    await assert.rejects(io.resumeRollback(state), missingReceipt ? /backup receipt missing/ : /config rollback backup integrity mismatch/);
+    assert.equal(workerCalls.filter(args => args.includes("up")).length, starts);
+    assert.ok(workerRows.every(row => !row.State.Running));
+    assert.equal(claimsPaused, true);
+    return;
+  }
   const resumed = await io.resumeRollback(state);
   assert.equal(resumed.status, "rollback_resumed");
   const rolledBackWorkerConfig = await readFile(join(workerDir, ".upgrade", rollbackGeneration, "opensandbox-config.toml"));
   assert.deepEqual(rolledBackWorkerConfig, Buffer.from(workerOrigConfig, "utf8"));
-});
+  assert.equal(restored, workerSourceOS !== TARGET_OS);
+  assert.equal(claimsPaused, false);
+  assert.equal(claimsReason, null);
+  assert.equal(workerRows.every(row => row.State.Running), true);
+  assert.equal(workerRows.find(row => row.Config.Labels["com.docker.compose.service"] === "opensandbox").Config.Image, workerSourceOS);
+  if (volume) assert.deepEqual(await readFile(volume.db), volume.original);
+}
