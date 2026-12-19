@@ -334,6 +334,8 @@ test("#1181 executor preserves canonical PTY process failure but not semantic or
     assert.equal(reconstructAgentRunError(code, undefined, "structured_terminal").message, `agent 运行失败: ${code}`);
     const prefixed = `untrusted ${code}`;
     assert.equal(reconstructAgentRunError(prefixed, undefined, "process").message, `agent 运行失败: ${prefixed}`);
+    const suffixed = `${code}; pi_length_recovery={"length_count":1}`;
+    assert.equal(reconstructAgentRunError(suffixed, undefined, "process").message, `agent 运行失败: ${suffixed}`);
   }
 });
 
@@ -643,9 +645,19 @@ test("an accepted completion supersedes the Gateway's already-accepted refusal",
     "Gateway timeout: COMPLETION_ALREADY_ACCEPTED",
     "lease expired: COMPLETION_ALREADY_ACCEPTED",
     "COMPLETION_EFFECT_UNKNOWN: Completion already accepted; reconcile its receipt",
+    'Pi message ended: error: COMPLETION_ALREADY_ACCEPTED; pi_length_recovery={"length_count":1}',
   ]) {
     assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...refusal, error }, true), false, error);
   }
+  assert.equal(
+    acceptedCompletionSupersedesRunnerFailure({
+      ...refusal,
+      runnerErrorSource: "process",
+      error: 'agent CLI 退出码 1: Pi message ended: error: COMPLETION_ALREADY_ACCEPTED; pi_length_recovery={"length_count":1}',
+    }, true),
+    false,
+    "process path must keep rejecting trailing pi_length_recovery diagnostic text",
+  );
   assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...refusal,
     error: `Pi message ended: error: ${refusal.error}` }, true), true);
   const sdkRefusal = { ...refusal, error: "Pi message ended: error: COMPLETION_ALREADY_ACCEPTED" };
