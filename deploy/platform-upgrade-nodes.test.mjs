@@ -602,7 +602,7 @@ test("#1695 rollback resumes at B only after independently checking the restored
   const execd = "docker.io/opensandbox/execd@sha256:" + "3".repeat(64);
   const egress = "ghcr.io/summersec/deepsonar-egress@sha256:" + "4".repeat(64);
   const fixtures = {};
-  let failB = false;
+  let failB = false, lostResponse = true;
   for (const id of ["a", "b"]) {
     const f = fixtures[id] = await fixture("worker", {
       id, initialOpenSandboxImage: source, opensandboxConfigPath: "config.toml",
@@ -624,7 +624,15 @@ test("#1695 rollback resumes at B only after independently checking the restored
     transport: async ({ envelope }) => {
       if (failB && envelope.request.node.id === "b") throw new Error("B unreachable");
       const mod = await import(`data:text/javascript;base64,${Buffer.from(envelope.module).toString("base64")}`);
-      return mod.execute(envelope.request, fixtures[envelope.request.node.id]);
+      const f = fixtures[envelope.request.node.id];
+      return mod.execute(envelope.request, { ...f, run: async args => {
+        const output = await f.run(args);
+        if (lostResponse && f === fixtures.a && args.includes("up") && args.includes("--wait")) {
+          lostResponse = false;
+          throw new Error("timeout after recreation");
+        }
+        return output;
+      } });
     },
   });
   const sources = await nodes.inspectSources({ generation, opensandboxImage: target });
@@ -639,9 +647,28 @@ test("#1695 rollback resumes at B only after independently checking the restored
   await assert.rejects(nodes.prepare(attempt), /capture error/);
   const rollback = { ...attempt, generation: "22222222-2222-4222-8222-222222222222", opensandboxImage: source,
     target: { version: "0.5.6" }, restoreOpensandboxConfigFromGeneration: generation, restoreOpensandboxBackupFromGeneration: generation };
+  const a = fixtures.a, b = fixtures.b;
+  await assert.rejects(nodes.prepare(rollback), /timeout after recreation/);
+  const dir = join(a.directory, ".upgrade", rollback.generation);
+  await stat(join(dir, "node.json"));
+  await assert.rejects(stat(join(dir, "source-restored.json")), { code: "ENOENT" });
+  const os = a.rows().find(row => row.Config.Labels["com.docker.compose.service"] === "opensandbox");
+  const initialStarts = a.calls.filter(args => args.includes("up") || args.includes("stop")).length;
+  const osEnv = os.Config.Env;
+  os.Config.Env = [];
+  await assert.rejects(nodes.prepare(rollback), /rollback identity mismatch/);
+  os.Config.Env = osEnv;
+  os.Mounts[0].Name = "other-volume";
+  await assert.rejects(nodes.prepare(rollback), /rollback identity mismatch/);
+  os.Mounts[0].Name = "data-a";
+  os.State.Health = { Status: "starting" };
+  await assert.rejects(nodes.prepare(rollback), /restored worker instance unavailable/);
+  delete os.State.Health;
+  await assert.rejects(stat(join(dir, "source-restored.json")), { code: "ENOENT" });
   failB = true;
   await assert.rejects(nodes.prepare(rollback), /B unreachable/);
-  const a = fixtures.a, b = fixtures.b;
+  await stat(join(dir, "source-restored.json"));
+  assert.equal(a.calls.filter(args => args.includes("up") || args.includes("stop")).length, initialStarts);
   assert.ok(a.rows().every(row => row.State.Running));
   assert.ok(b.rows().every(row => !row.State.Running));
   const startCount = a.calls.filter(args => args.includes("up") || args.includes("stop")).length;

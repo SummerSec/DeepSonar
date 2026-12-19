@@ -312,11 +312,13 @@ export async function remoteNodeAction(request, testDependencies = {}) {
       try { await parent.sync(); } finally { await parent.close(); }
     } finally { await handle.close().catch(() => {}); await fs.unlink(temporary).catch(() => {}); }
   }
+  const restoreIntentPath = path.join(directory, "source-restore-intent.json");
   const completionPath = path.join(directory, "source-restored.json");
   let captureFailureRestore = null;
   const serviceIdentity = rows => services.map(service => {
     const row = rows.find(r => r.Config.Labels["com.docker.compose.service"] === service);
-    if (!row?.State?.Running || !row.State.StartedAt || !row.Id) throw new Error("restored worker instance unavailable");
+    if (!row?.State?.Running || (row.State.Health && row.State.Health.Status !== "healthy")
+      || !row.State.StartedAt || !row.Id) throw new Error("restored worker instance unavailable");
     return [row.Id, row.State.StartedAt];
   });
   const volumeBinding = rows => {
@@ -325,6 +327,8 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     if (mounts.length !== 1) throw new Error("restored worker volume unavailable");
     return sha(JSON.stringify([workerMountSpec(mounts[0], true), mounts[0].Source]));
   };
+  const recordRestored = (intent, instances) => privateWrite(completionPath,
+    JSON.stringify({ intent_sha256: sha(JSON.stringify(intent)), instances }));
   if (action === "prepare") {
     const { version } = request;
     if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error("invalid target release version");
@@ -549,24 +553,33 @@ export async function remoteNodeAction(request, testDependencies = {}) {
       }
     }
     if (request.restoreOpensandboxBackupFromGeneration && metadata) {
-      const completed = await readNonSymlink(completionPath, "utf8").then(JSON.parse).catch(error => {
+      const readRecord = file => readNonSymlink(file, "utf8").then(JSON.parse).catch(error => {
         if (error.code !== "ENOENT") throw error;
         return null;
       });
-      if (completed) {
-        // A previous source activation attempt can have prepared A before B failed.
-        // Never fence A again without checking that this is exactly that restoration.
-        if (completed.request_hash !== sha(JSON.stringify(evidence)) || completed.request_hash !== metadata.request_hash
-          || completed.from !== request.restoreOpensandboxBackupFromGeneration
-          || completed.from !== request.restoreOpensandboxConfigFromGeneration
-          || completed.source_identity !== request.sourceVolume?.identity
-          || completed.config_sha256 !== request.sourceVolume?.configSha256
-          || completed.config_sha256 !== evidence.opensandbox_config_sha256
-          || completed.volume !== volumeBinding(beforeRows)
-          || JSON.stringify(completed.instances) !== JSON.stringify(serviceIdentity(beforeRows))) {
+      const intent = await readRecord(restoreIntentPath);
+      const completed = await readRecord(completionPath);
+      if (completed || (intent && !stoppedSourceMatches())) {
+        // Compose may have replaced both services before --wait returned. Neither
+        // node.json nor the write-ahead record alone proves a successful restart.
+        if (!intent || intent.request_hash !== sha(JSON.stringify(evidence)) || intent.request_hash !== metadata.request_hash
+          || intent.from !== request.restoreOpensandboxBackupFromGeneration
+          || intent.from !== request.restoreOpensandboxConfigFromGeneration
+          || intent.source_identity !== request.sourceVolume?.identity
+          || intent.config_sha256 !== request.sourceVolume?.configSha256
+          || intent.config_sha256 !== evidence.opensandbox_config_sha256
+          || intent.volume !== volumeBinding(beforeRows)
+          || !beforeOpenSandbox?.Config?.Env?.includes(`DEEPSONAR_ROLLBACK_GENERATION=${generation}`)) {
           throw new Error("restored worker rollback identity mismatch");
         }
-        return verifyPrepared(beforeRows);
+        const instances = serviceIdentity(beforeRows);
+        if (completed && (completed.intent_sha256 !== sha(JSON.stringify(intent))
+          || JSON.stringify(completed.instances) !== JSON.stringify(instances))) {
+          throw new Error("restored worker instance changed");
+        }
+        const verified = await verifyPrepared(beforeRows);
+        if (!completed) await recordRestored(intent, instances);
+        return verified;
       }
     }
     const requestHash = sha(JSON.stringify(evidence));
@@ -628,6 +641,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
               || await exists("opensandbox-data.tar.gz") || volumeDigest() !== origMeta.volume_sha256) {
               throw new Error("worker capture failure does not prove unchanged stopped source");
             }
+            overlay.services.opensandbox.environment = { DEEPSONAR_ROLLBACK_GENERATION: generation };
             captureFailureRestore = { request_hash: requestHash, from: origMeta.generation,
               config_sha256: origMeta.source_config_sha256, source_identity: origMeta.source_identity,
               volume: volumeBinding(beforeRows) };
@@ -757,6 +771,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
         await privateWrite(path.join(directory, "opensandbox-config.toml"), rewrittenOpensandboxConfig);
       }
     }
+    if (captureFailureRestore) await privateWrite(restoreIntentPath, JSON.stringify(captureFailureRestore));
     await privateWrite(overlayPath, JSON.stringify(overlay));
     metadata = { ...evidence, request_hash: requestHash };
     await privateWrite(metadataPath, JSON.stringify(metadata));
@@ -773,7 +788,9 @@ export async function remoteNodeAction(request, testDependencies = {}) {
   const verified = await verifyPrepared(rows);
   if (captureFailureRestore) {
     if (volumeBinding(rows) !== captureFailureRestore.volume) throw new Error("restored worker volume changed");
-    await privateWrite(completionPath, JSON.stringify({ ...captureFailureRestore, instances: serviceIdentity(rows) }));
+    const server = rows.find(row => row.Config.Labels["com.docker.compose.service"] === "opensandbox");
+    if (!server?.Config?.Env?.includes(`DEEPSONAR_ROLLBACK_GENERATION=${generation}`)) throw new Error("rollback generation missing");
+    await recordRestored(captureFailureRestore, serviceIdentity(rows));
   }
   return verified;
 
