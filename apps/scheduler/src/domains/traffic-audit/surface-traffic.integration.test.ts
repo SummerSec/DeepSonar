@@ -1,0 +1,154 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test from "node:test";
+
+const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
+
+if (!testDatabaseUrl) {
+  test("#1698 surface-traffic & coverage project scope integration requires TEST_DATABASE_URL (skipped)", {
+    skip: "TEST_DATABASE_URL is not set",
+  }, () => {});
+} else {
+  test("#1698 GET /canvases/:id/surface-traffic 与 GET /canvases/:id/coverage 严格执行项目隔离、脱敏聚合与零覆盖回写", async () => {
+    const adminUrl = new URL(testDatabaseUrl);
+    adminUrl.pathname = "/postgres";
+    adminUrl.search = "";
+    const admin = (await import("postgres")).default(adminUrl.toString(), { max: 1 });
+    const databaseName = `deepsonar_surface_${process.pid}_${Date.now()}_${randomUUID().slice(0, 8)}`;
+    const targetUrl = new URL(testDatabaseUrl);
+    targetUrl.pathname = `/${databaseName}`;
+    targetUrl.search = "";
+    let databaseCreated = false;
+    let closeApp: (() => Promise<unknown>) | null = null;
+    let endSql: (() => Promise<unknown>) | null = null;
+
+    try {
+      await admin.unsafe(`CREATE DATABASE "${databaseName}"`);
+      databaseCreated = true;
+      process.env.DATABASE_URL = targetUrl.toString();
+      process.env.DEEPSONAR_AUTH_REQUIRED = "true";
+      process.env.DEEPSONAR_MASTER_KEY = "00".repeat(32);
+      process.env.AGENT_MODE = "fake";
+
+      const [fastifyMod, wsMod, dbMod, routesMod, authMod] = await Promise.all([
+        import("fastify"),
+        import("@fastify/websocket"),
+        import("../../db.js"),
+        import("../../routes.js"),
+        import("../../auth.js"),
+      ]);
+
+      const { default: Fastify } = fastifyMod;
+      const { default: websocket } = wsMod;
+      const { migrate, sql } = dbMod;
+      const { registerRoutes } = routesMod;
+      const { generateToken } = authMod;
+
+      endSql = () => sql.end({ timeout: 5 });
+      await migrate();
+
+      const app = Fastify({ logger: false });
+      await app.register(websocket);
+      registerRoutes(app);
+      await app.ready();
+      closeApp = () => app.close();
+
+      const projectA = randomUUID();
+      const projectB = randomUUID();
+      const canvasA = randomUUID();
+      const canvasB = randomUUID();
+      const jobA = randomUUID();
+      const jobB = randomUUID();
+      const attA = randomUUID();
+      const attB = randomUUID();
+
+      await sql`INSERT INTO projects (id, name) VALUES (${projectA}, 'Surface Project A'), (${projectB}, 'Surface Project B')`;
+      await sql`
+        INSERT INTO canvases (id, project_id, title, target_json) VALUES
+          (${canvasA}, ${projectA}, 'Canvas A', '{}'::jsonb),
+          (${canvasB}, ${projectB}, 'Canvas B', '{}'::jsonb)`;
+      await sql`
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json) VALUES
+          (${jobA}, ${projectA}, ${canvasA}, 'audit', 'running', '{}'::jsonb),
+          (${jobB}, ${projectB}, ${canvasB}, 'audit', 'running', '{}'::jsonb)`;
+      await sql`
+        INSERT INTO job_attempts (id, job_id, attempt_no, status, phase) VALUES
+          (${attA}, ${jobA}, 1, 'active', 'agent.ready'),
+          (${attB}, ${jobB}, 1, 'active', 'agent.ready')`;
+
+      // 插入含敏感 query/token 的 target 记录、非 target (llm) 记录及另一项目记录
+      await sql`
+        INSERT INTO traffic_evidence_records (
+          project_id, canvas_id, job_id, attempt_id, seq,
+          agent_instance_id, agent_role, attribution_confidence,
+          traffic_class, protocol, capture_status, method, scheme,
+          target_host, target_port, path_query, status_code, observed_at, expires_at
+        ) VALUES
+          (${projectA}, ${canvasA}, ${jobA}, ${attA}, 1, 'audit:1', 'audit', 'verified',
+           'target', 'https', 'complete', 'GET', 'https',
+           'api.a.local', 443, '/api/orders/12345?token=SUPER_SECRET_A', 200,
+           '2026-12-18T10:00:00Z'::timestamptz, '2027-01-01T00:00:00Z'::timestamptz),
+          (${projectA}, ${canvasA}, ${jobA}, ${attA}, 2, 'audit:1', 'audit', 'verified',
+           'target', 'https', 'complete', 'POST', 'https',
+           'api.a.local', 443, '/api/orders/67890?api_key=ANOTHER_SECRET', 403,
+           '2026-12-18T10:01:00Z'::timestamptz, '2027-01-01T00:00:00Z'::timestamptz),
+          (${projectA}, ${canvasA}, ${jobA}, ${attA}, 3, 'audit:1', 'audit', 'verified',
+           'llm', 'https', 'complete', 'POST', 'https',
+           'llm.internal', 443, '/v1/responses?secret=LLM_SECRET', 200,
+           '2026-12-18T10:02:00Z'::timestamptz, '2027-01-01T00:00:00Z'::timestamptz),
+          (${projectB}, ${canvasB}, ${jobB}, ${attB}, 1, 'audit:2', 'audit', 'verified',
+           'target', 'https', 'complete', 'GET', 'https',
+           'api.b.local', 443, '/api/project-b/secret', 200,
+           '2026-12-18T10:03:00Z'::timestamptz, '2027-01-01T00:00:00Z'::timestamptz)`;
+
+      const makeTok = async (scopes: string[], projectId: string | null) => {
+        const tok = generateToken();
+        await sql`
+          INSERT INTO api_tokens (name, token_prefix, token_hash, project_id, scopes)
+          VALUES ('surface-test', ${tok.prefix}, ${tok.hash}, ${projectId}, ${scopes})`;
+        return { authorization: `Bearer ${tok.plaintext}` };
+      };
+
+      const tokenAOnlyTasks = await makeTok(["tasks:read"], projectA);
+      const tokenBOnlyTasks = await makeTok(["tasks:read"], projectB);
+      const tokenAOnlyFindings = await makeTok(["findings:read"], projectA);
+
+      // 1. 仅具备 tasks:read 的项目 A 令牌可读取脱敏 surface-traffic，且仅含 target 记录，不泄露 query/secret 或项目 B
+      const resA = await app.inject({
+        method: "GET",
+        url: `/canvases/${canvasA}/surface-traffic`,
+        headers: tokenAOnlyTasks,
+      });
+      assert.equal(resA.statusCode, 200, resA.payload);
+      const bodyA = resA.json();
+      assert.equal(bodyA.readonly, true);
+      assert.equal(bodyA.source, "traffic_audit_target");
+      assert.equal(bodyA.total_paths, 1);
+      assert.equal(bodyA.total_observations, 2);
+      assert.equal(bodyA.items[0].host, "api.a.local");
+      assert.equal(bodyA.items[0].normalized_path, "/api/orders/{id}");
+      assert.deepEqual(bodyA.items[0].methods, ["GET", "POST"]);
+      assert.doesNotMatch(resA.payload, /SUPER_SECRET_A|ANOTHER_SECRET|LLM_SECRET|api\.b\.local/);
+
+      // 2. 零副作用：读取 surface-traffic 绝不向 canvas_coverage_items 写入任何行
+      const coverageCount = await sql`SELECT COUNT(*)::int AS cnt FROM canvas_coverage_items WHERE canvas_id = ${canvasA}`;
+      assert.equal(Number(coverageCount[0].cnt), 0);
+
+      // 3. 权限与跨项目隔离（surface-traffic & coverage 双向验证）
+      assert.equal((await app.inject({ method: "GET", url: `/canvases/${canvasA}/surface-traffic` })).statusCode, 401);
+      assert.equal((await app.inject({ method: "GET", url: `/canvases/${canvasA}/surface-traffic`, headers: tokenAOnlyFindings })).statusCode, 403);
+      assert.equal((await app.inject({ method: "GET", url: `/canvases/${canvasA}/surface-traffic`, headers: tokenBOnlyTasks })).statusCode, 403);
+      assert.equal((await app.inject({ method: "GET", url: `/canvases/${canvasA}/coverage`, headers: tokenBOnlyTasks })).statusCode, 403);
+      assert.equal((await app.inject({ method: "GET", url: `/canvases/${canvasA}/coverage`, headers: tokenAOnlyTasks })).statusCode, 200);
+
+      // 4. 非法 limit 参数被 400 拒绝
+      assert.equal((await app.inject({ method: "GET", url: `/canvases/${canvasA}/surface-traffic?limit=0`, headers: tokenAOnlyTasks })).statusCode, 400);
+      assert.equal((await app.inject({ method: "GET", url: `/canvases/${canvasA}/surface-traffic?limit=abc`, headers: tokenAOnlyTasks })).statusCode, 400);
+    } finally {
+      if (closeApp) await closeApp().catch(() => undefined);
+      if (endSql) await endSql().catch(() => undefined);
+      if (databaseCreated) await admin.unsafe(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`).catch(() => undefined);
+      await admin.end({ timeout: 5 });
+    }
+  });
+}

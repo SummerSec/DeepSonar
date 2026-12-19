@@ -7,4 +7,6 @@ export * from "./ingest-idempotency.js";
 export * from "./mappers.js";
 export * from "./scope-facets.js";
 export * from "./store.js";
+export * from "./surface-projection.js";
+export * from "./surface-traffic-store.js";
 export { registerTrafficAuditRoutes } from "./routes.js";
