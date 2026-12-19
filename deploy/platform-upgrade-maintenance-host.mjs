@@ -295,14 +295,14 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
         if (opensandboxPlan.blocking_errors.length) throw new Error(opensandboxPlan.blocking_errors[0].code);
         const registeredWorkerIds = await transport.scalar({image: image(state), ...prior, sql: "SELECT coalesce(json_agg(id ORDER BY id),'[]'::json) FROM worker_nodes WHERE kind='remote'"});
         let workerTargetImage, workerTargetExecdImage, workerTargetEgressImage;
-        let workerSourceImages, workerSourceExecdImages, workerSourceEgressImages, workerSourceConfigSha256s;
+        let workerSourceImages, workerSourceExecdImages, workerSourceEgressImages, workerSourceConfigSha256s, workerSourceVolumes;
         if (inventory.nodes.some(node => node.kind === 'worker')) {
           const targetPins = opensandboxPlan.targetImage && opensandboxPlan.targetExecdImage && opensandboxPlan.targetEgressImage
             ? {serverImage: opensandboxPlan.targetImage, execdImage: opensandboxPlan.targetExecdImage, egressImage: opensandboxPlan.targetEgressImage}
             : readTargetOpenSandboxPins({run, commandEnv, schedulerImage: image(state)});
           const sourcePins = readTargetOpenSandboxPins({run, commandEnv, schedulerImage: prior.values.DEEPSONAR_SCHEDULER_IMAGE});
           const preStopNodes = maintenanceNodes({inventory, registeredWorkerIds, transport: options.nodeTransport, sshOptions: options.sshOptions, run, commandEnv});
-          const nodeSources = await preStopNodes.inspectSources({generation: state.generation});
+          const nodeSources = await preStopNodes.inspectSources({generation: state.generation, opensandboxImage: targetPins.serverImage});
           workerTargetImage = targetPins.serverImage;
           workerTargetExecdImage = targetPins.execdImage;
           workerTargetEgressImage = targetPins.egressImage;
@@ -310,6 +310,7 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
           workerSourceExecdImages = {};
           workerSourceEgressImages = {};
           workerSourceConfigSha256s = {};
+          workerSourceVolumes = {};
           for (const node of inventory.nodes) {
             if (node.kind !== 'worker') continue;
             const actual = nodeSources[node.id];
@@ -320,6 +321,7 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
             workerSourceExecdImages[node.id] = actual.opensandbox_execd_image;
             workerSourceEgressImages[node.id] = actual.opensandbox_egress_image;
             workerSourceConfigSha256s[node.id] = actual.opensandbox_config_sha256;
+            if (actual.source_volume_identity) workerSourceVolumes[node.id] = actual.source_volume_identity;
           }
         }
         saved = {generation: state.generation, bindingHash: hash(JSON.stringify(state.binding)), source: prior, sourceClaims: await transport.scalar({image: image(state), ...prior, sql: claimsSql}),
@@ -330,7 +332,7 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
             sourceExecdImage: opensandboxPlan.sourceExecdImage, targetExecdImage: opensandboxPlan.targetExecdImage, execdChanged: opensandboxPlan.execdChanged,
             sourceEgressImage: opensandboxPlan.sourceEgressImage, targetEgressImage: opensandboxPlan.targetEgressImage, sourceConfigSha256: opensandboxPlan.sourceConfigSha256, egressChanged: opensandboxPlan.egressChanged,
             configChanged: opensandboxPlan.configChanged, changed: opensandboxPlan.changed, hasPreflight: opensandboxPlan.hasPreflight, storageMount: opensandboxPlan.storageMount, configMount: opensandboxPlan.configMount,
-            ...(workerTargetImage ? {workerTargetImage, workerTargetExecdImage, workerTargetEgressImage, workerSourceImages, workerSourceExecdImages, workerSourceEgressImages, workerSourceConfigSha256s} : {})},
+            ...(workerTargetImage ? {workerTargetImage, workerTargetExecdImage, workerTargetEgressImage, workerSourceImages, workerSourceExecdImages, workerSourceEgressImages, workerSourceConfigSha256s, workerSourceVolumes} : {})},
           registeredWorkerIds};
         await durablePrivateWrite(secretPath(state), JSON.stringify(saved));
       }
@@ -694,6 +696,7 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
               opensandboxImagesByNode: saved.opensandbox?.workerSourceImages,
               opensandboxExecdImagesByNode: saved.opensandbox?.workerSourceExecdImages,
               opensandboxEgressImagesByNode: saved.opensandbox?.workerSourceEgressImages,
+              expectedSourceOpensandboxConfigSha256sByNode: saved.opensandbox?.workerSourceConfigSha256s,
               restoreOpensandboxBackupByNode: restoreBackupByNode,
               restoreOpensandboxConfigFromGeneration: hasWorkerConfig ? state.generation : undefined,
               saved: {...saved, runtime: saved.rollbackRuntime, candidateDatabase: saved.source.database, workerToken: saved.rollbackWorkerToken},

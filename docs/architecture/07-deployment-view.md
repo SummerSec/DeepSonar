@@ -64,7 +64,13 @@ flowchart TB
 - **服务访问边界**：Web 仅通过 Scheduler 访问管理接口；Scheduler 连接 PostgreSQL、Silo 和网关代理；`image-admission` 作为独立 Worker 连接同一 PostgreSQL 写入镜像扫描与准入状态，Scheduler 不通过 HTTP 调用它。
 - **沙箱与网络边界**：OpenSandbox 由 `docker-compose.opensandbox.prod.yml` overlay 加入，其管理 API 和凭据由部署环境注入。沙箱 `gateway` / `restricted` 网络由 Scheduler 创建，不能把 Compose 业务网络误当成任务 egress 策略。
 
-远端 Worker 在停服后读取持久卷的压缩归档（#1695）。[受管节点执行器](../../deploy/platform-upgrade-nodes.mjs)对首次写入、同代复核和回滚均使用 64 MiB 上限，配置与回执维持 1 MiB。读取归档时拒绝跟随符号链接，核对常规文件、长度、原代次和 SHA-256，再检查目录项与分阶段恢复结果。校验失败保持停机。
+远端 Worker 停服后，先保存源配置、适用的持久卷备份及回执，再检查或拉取目标 `execd` 与 Egress。拉取失败后即使还没有 `node.json`，同代重试也须先核对维护主机停机前记录的源配置字节摘要和两个镜像引用。标准回滚先确认源依赖可用，再按停机前绑定的配置摘要和该节点卷回执恢复。已准备的代次若缺失必要回执，同代重试不得重新采集现场作为原始备份（#1695）。[受管节点执行器](../../deploy/platform-upgrade-nodes.mjs)对首次写入、同代复核和回滚均使用 64 MiB 上限，配置与回执维持 1 MiB。读取归档时拒绝跟随符号链接，核对常规文件、长度、原代次和 SHA-256，再检查目录项与分阶段恢复结果。校验失败保持停机。
+
+维护主机首次准备升级身份时，给远端 `inspect-source` 传入目标 Server 摘要。节点若需切换现有 Server 并备份持久卷，则在暂停领取前使用缓存的辅助镜像只读压缩一次并核验归档清单，禁用网络和镜像拉取。压缩包按标准输出单独计量，Docker 警告不占用归档额度，命令失败仍拒绝。压缩后超过 64 MiB 或检查失败时停止升级，保留运行中的服务。只读样本留在节点内存中，不返回维护主机，不写升级目录或备份回执。检查与停机之间卷仍可能变化，停机后的正式归档继续独立执行大小和完整性校验（#1695）。
+
+若预检后卷增长导致正式捕获超限，或首次捕获出现其他错误，只有停机前绑定的原容器 ID、启动时间、原镜像与挂载匹配且仍处于退出状态时，才记录 `capture_failed` 回执。回执绑定节点清单、代次、源配置及失败后以只读方式计算的卷内容摘要。只有确实观测到压缩输出超过上限才记为 `over_limit`，其余为 `capture_error`。失败回执不能授权同代启动目标。标准回滚须再次核验原实例、原配置和卷摘要，并排除目标启动元数据、覆盖配置及已写归档；核实后保留现有卷原样启动源服务。摘要不可读、回执不完整或证据冲突时继续停机。
+
+多节点回滚时，按失败回执恢复的节点在重建前持久化 `source-restore-intent.json`，在 OpenSandbox 容器写入回滚代次，完成容器检查后写入 `source-restored.json`。若重建后等待健康或写完成记录时中断，必须同时验证恢复意图、两个运行实例的代次与健康、卷挂载、配置和脚本后才能补记成功，仅有 `node.json` 不放行。重试时核对回滚代次、原代次、请求摘要、容器身份、启动时间和挂载，再复核运行中的服务、版本、登记令牌和只读配置。核实通过的节点不再停机重建，后续节点可以继续恢复。该记录不代替全局激活或恢复领取。
 
 远程执行使用 `docker-compose.worker.yml`：Worker Agent 注册、心跳并按控制面安排运行时；Scheduler 仍拥有 Job/Attempt、token、快照和 settlement。设备使用 `docker-compose.device-broker.yml` 的独立 rig，Broker 通过短期租约和 allowlist 访问设备，Compose 不给容器 USB passthrough 或 privileged 权限。
 
@@ -95,7 +101,7 @@ OpenHarmony Fuzz 的工具链与发布检查（核对 2026-11-01）见[发布契
 ## OpenSandbox 升级部署基线（IR-001 / IR-003）
 
 - **Server 1.3.1 端口冲突修复升级（#1645）与 1.3.0 基线（#1485）**：SDK、execd、定制 egress 基底与外置 Kubernetes Compose（`docker-compose.opensandbox.k8s.yml`）继续固定在 1.3.0，四处 Docker 默认 Server 引用升级为官方 1.3.1 不可变多架构摘要（含 Docker egress 宿主端口冲突重试）并记录 1.3.0 上一镜像引用（非带现有持久化 SQLite 数据的已验证回退路径；严禁将 1.3.0 直接读取 1.3.1 已迁移持久卷当作回退方案，生产或远程 Worker 采纳前须先用含既有状态的可丢弃副本验收升级与备份恢复）；三份部署配置继续显式保留 `execd_run_as_init = false`，入口、出站模式、健康探针、资源预检与权限不变。双架构端口冲突对照、CI 日志白名单分类输出和持久状态回退边界见 [1.3.1 升级验收](../OPENSANDBOX_1_2_UPGRADE.md#server-131-升级与-linux-宿主端口冲突验收1645) 与 [1.3.0 正式版验收](../OPENSANDBOX_1_2_UPGRADE.md#正式版-130-兼容性验收1485)。
-- **维护升级自动同步 OpenSandbox Server、`execd` 与 Egress**：[维护升级控制器](../../deploy/platform-upgrade-opensandbox.mjs) 在执行 `upgrade apply` / `upgrade auto` 时，从目标 `DEEPSONAR_SCHEDULER_IMAGE` 读取固定官方 `OPENSANDBOX_SERVER_IMAGE`、`OPENSANDBOX_EXECD_IMAGE` 与 `OPENSANDBOX_EGRESS_IMAGE` 摘要并同步本地 Docker Compose（`.env` 与挂载的 `config.toml`）及受管远程 Worker（镜像与只读 `opensandbox-config.toml` overlay）的 `opensandbox` 服务（不改 `deepsonar.registry/v2` 目录结构，跳过 `fake` 模式与 `OPEN_SANDBOX_KUBERNETES=1` 外置 K8s）；变更前先预拉对应摘要、在停服后核验无活动沙箱并按变更面停机打包校验 `/var/lib/opensandbox` 与备份 `config.toml`（仅 `execd` / Egress 变更时跳过 SQLite 打包），切换时执行 `opensandbox-resource-preflight`、`management-health.py` 与容器内实时 `/etc/opensandbox/config.toml` 校验，回滚时恢复已校验备份并将 `.env` 与 `config.toml` 写回原摘要。详见[维护升级自动同步边界](../OPENSANDBOX_1_2_UPGRADE.md#维护升级中的-opensandbox-server-自动同步与回滚)。
+- **维护升级自动同步 OpenSandbox Server、`execd` 与 Egress**：[维护升级控制器](../../deploy/platform-upgrade-opensandbox.mjs) 在执行 `upgrade apply` / `upgrade auto` 时，从目标 `DEEPSONAR_SCHEDULER_IMAGE` 读取固定官方 `OPENSANDBOX_SERVER_IMAGE`、`OPENSANDBOX_EXECD_IMAGE` 与 `OPENSANDBOX_EGRESS_IMAGE` 摘要并同步本地 Docker Compose（`.env` 与挂载的 `config.toml`）及受管远程 Worker（镜像与只读 `opensandbox-config.toml` overlay）的 `opensandbox` 服务（不改 `deepsonar.registry/v2` 目录结构，跳过 `fake` 模式与 `OPEN_SANDBOX_KUBERNETES=1` 外置 K8s）；维护主机在暂停领取前预拉本机对应摘要、在停服后核验无活动沙箱并按变更面停机打包校验 `/var/lib/opensandbox` 与备份 `config.toml`（仅 `execd` / Egress 变更时跳过 SQLite 打包），切换时执行 `opensandbox-resource-preflight`、`management-health.py` 与容器内实时 `/etc/opensandbox/config.toml` 校验，回滚时恢复已校验备份并将 `.env` 与 `config.toml` 写回原摘要。详见[维护升级自动同步边界](../OPENSANDBOX_1_2_UPGRADE.md#维护升级中的-opensandbox-server-自动同步与回滚)。
 - **版本与网络基线**：已安装 SDK 与 server/execd/egress 镜像索引由 [版本定义](../../packages/runtime-sandbox/src/opensandbox-version.ts) 成组锁定，与 [`package.json`](../../packages/runtime-sandbox/package.json)、[`pnpm-lock.yaml`](../../pnpm-lock.yaml)、Compose/配置和夹具同步升级。
 
   所有 Docker、Kubernetes 及外部集群 TOML 均保持直连，版本锁定升级不会自动开启 gateway；未来切换 gateway 须先做嵌套 `ingress.gateway`/`route` 预检与目标后端独立验证。
