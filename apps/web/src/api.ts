@@ -1,4 +1,8 @@
-import type { FindingInconclusiveBody, FindingVerificationControl } from "@deepsonar/shared-types";
+import {
+  assetFacets, type AssetClassification, type AssetClassificationChanges, type AssetClassificationDetail,
+  type AssetFacet, type AssetSelections, type FindingInconclusiveBody, type FindingVerificationControl,
+} from "@deepsonar/shared-types";
+import { AssetWriteError } from "./shared-asset-display";
 /** 调度器 API 类型与请求（vite proxy /api → :3100） */
 
 import type { PlatformClaimsStatus } from "./platform-claims";
@@ -229,6 +233,8 @@ export interface Project {
 }
 
 export interface SharedAsset {
+  version_origin: "human" | "agent" | "system";
+  classification: AssetClassification;
   id: string;
   scope_type: "platform" | "project" | "finding";
   project_id: string | null;
@@ -250,7 +256,10 @@ export interface SharedAsset {
   updated_at?: string;
 }
 
+export type SavedAsset = SharedAsset & { classification: AssetClassificationDetail };
+
 export interface SharedAssetPreview {
+  version_id: string;
   id: string;
   logical_key: string;
   version: number;
@@ -279,6 +288,24 @@ export class AssetReadError extends Error {
   }
 }
 
+// 原件校验失败不影响元数据可见性。只有明确失权或文件下架才清理旧结果。
+export class AssetUnavailableError extends AssetReadError {
+  constructor(message: string, readonly scope: "directory" | "file") { super(message); }
+}
+
+// 写入被拒不能单独证明读取资格消失。只采信明确的失权或文件下架结果。
+function checkAssetVisibility(operation: "read" | "write", status: number, code?: string | null) {
+  if (status === 401) throw new AssetUnavailableError("登录已失效，请重新登录。", "directory");
+  if (status === 403 && (operation === "read" || code === "ASSETS_READ_REQUIRED")) {
+    throw new AssetUnavailableError("当前账号无权查看此文件。", "directory");
+  }
+  if ((status === 404 || status === 410) && (operation === "read" || code === "asset_not_found")) {
+    throw new AssetUnavailableError("找不到对应的文件记录。", "file");
+  }
+  if (status === 409 && code === "asset_quarantined") throw new AssetUnavailableError("文件已隔离，暂时无法查看或下载。", "file");
+  if (status === 409 && code === "asset_archived") throw new AssetUnavailableError("文件已归档。可从原消息或报告的引用查看。", "file");
+}
+
 async function readReportPart(reportId: string, part: "citations" | "markdown", signal: AbortSignal) {
   const res = await fetch(`/api/reports/${encodeURIComponent(reportId)}/${part}`, { headers: authHeaders(), cache: "no-store", signal });
   if (res.ok) return res;
@@ -291,16 +318,12 @@ async function readReportPart(reportId: string, part: "citations" | "markdown", 
 async function readAsset(path: string, signal?: AbortSignal): Promise<Response> {
   const res = await fetch(`/api${path}`, { headers: authHeaders(), cache: "no-store", signal });
   if (res.ok) return res;
-  if (res.status === 401) throw new AssetReadError("登录已失效，请重新登录。");
-  if (res.status === 403) throw new AssetReadError("当前账号无权查看此文件。");
-  if (res.status === 404) throw new AssetReadError("找不到对应的文件记录。");
-  const body = await res.json().catch(() => null);
+  const body = [401, 403, 404, 410].includes(res.status) ? null : await res.json().catch(() => null);
+  checkAssetVisibility("read", res.status, body?.error);
   switch (body?.error) {
     case "asset_read_busy": throw new AssetReadError("文件读取繁忙，请稍后重试。", "retry");
     case "asset_version_conflict": throw new AssetReadError("文件已更新，请刷新目录后重新选择。", "refresh");
     case "asset_integrity_mismatch": throw new AssetReadError("内容校验不一致，已停止读取。请联系项目管理员。");
-    case "asset_quarantined": throw new AssetReadError("文件已隔离，暂时无法查看或下载。");
-    case "asset_archived": throw new AssetReadError("文件已归档。可从原消息或报告的引用查看。");
     default: throw new AssetReadError("暂时无法复查，请稍后重试。", "retry");
   }
 }
@@ -312,6 +335,16 @@ export function attachmentPath(owner: AttachmentOwner, versionId: string) {
   return "reportId" in owner
     ? `/reports/${encodeURIComponent(owner.reportId)}/citations/${version}`
     : `/canvases/${encodeURIComponent(owner.canvasId)}/messages/${encodeURIComponent(owner.messageId)}/attachments/${version}`;
+}
+
+export type SharedAssetFilter = Partial<AssetSelections> & { query?: string; unclassified?: AssetFacet; match?: "suggested" };
+type SharedAssetQuery = SharedAssetFilter & { limit?: number; offset?: number };
+export type AssetVersionGuard = Pick<SharedAsset, "id" | "version" | "metadata_etag">;
+
+export interface SharedAssetCorrection {
+  version_id: string;
+  expected_classification_revision: number;
+  classification_changes: AssetClassificationChanges;
 }
 
 export interface SharedAssetUpdateBody {
@@ -327,6 +360,7 @@ export interface SharedAssetDeleteResult {
   deleted: true;
   mode: "deleted" | "archived";
   id: string;
+  version_id: string;
   reason: string | null;
 }
 
@@ -337,7 +371,8 @@ export interface SharedAssetPolicy {
   updated_at?: string;
 }
 
-export interface SharedAssetPage { items: SharedAsset[]; limit: number; offset: number }
+export type SharedAssetCounts = Record<AssetFacet, Record<string, number>> & { exact: number; suggested: number; pending: number };
+export interface SharedAssetPage { items: SharedAsset[]; limit: number; offset: number; result_revision: string; counts: SharedAssetCounts }
 
 export interface CanvasNode {
   id: string;
@@ -2229,11 +2264,45 @@ async function getTaskReport(path: string): Promise<TaskReport> {
   return res.json() as Promise<TaskReport>;
 }
 
+async function readDirectory(path: string, signal?: AbortSignal) {
+  const res = await fetch(`/api${path}`, { headers: authHeaders(), cache: "no-store", signal });
+  if (res.status === 401 || res.status === 403) throw new AssetUnavailableError("当前账号无权查看这个文件目录。", "directory");
+  if (res.status === 404 || res.status === 410) throw new AssetUnavailableError("该文件目录已不可用。", "directory");
+  if (!res.ok) {
+    const temporary = res.status === 408 || res.status === 429 || res.status >= 500;
+    throw new AssetReadError(temporary ? "目录暂时无法加载。" : "无法读取当前目录，请检查筛选条件。", temporary ? "retry" : undefined);
+  }
+  const page = await res.json() as SharedAssetPage;
+  if (typeof page.result_revision !== "string" || !/^[0-9a-f]{64}$/.test(page.result_revision)) {
+    throw new AssetReadError("无法核对目录版本，请刷新页面。");
+  }
+  return page;
+}
+
+function directoryQuery(page: SharedAssetQuery) {
+  const params = new URLSearchParams();
+  for (const key of ["query", "unclassified", "match", "offset", "limit"] as const) {
+    if (page[key] != null && page[key] !== "") params.set(key, String(page[key]));
+  }
+  for (const key of assetFacets) for (const value of page[key] ?? []) params.append(key, value);
+  return params.size ? `?${params}` : "";
+}
+
+async function writeAsset<T = SavedAsset>(path: string, method: "POST" | "PATCH" | "DELETE", headers: Record<string, string>, body?: File | string) {
+  const res = await fetch(`/api${path}`, { method, headers: { ...authHeaders(), ...headers }, body });
+  if (!res.ok) {
+    const problem = await res.json().catch(() => null);
+    checkAssetVisibility("write", res.status, problem?.error);
+    throw new AssetWriteError(res.status, problem);
+  }
+  return res.json() as Promise<T>;
+}
+
 async function uploadSharedAsset(path: string, file: File, key: string, labels: Record<string, string> = {}): Promise<SharedAsset> {
   const headers: Record<string, string> = {
-    ...authHeaders(),
     "content-type": "application/octet-stream",
-    "x-asset-key": key,
+    "x-asset-key": encodeURIComponent(key),
+    "x-asset-key-encoding": "percent",
   };
   if (file.type) headers["x-asset-content-type"] = file.type;
   if (Object.keys(labels).length) {
@@ -2242,9 +2311,7 @@ async function uploadSharedAsset(path: string, file: File, key: string, labels: 
       (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
     );
   }
-  const res = await fetch(`/api${path}`, { method: "POST", headers, body: file });
-  if (!res.ok) throw new Error(await responseErrorDetail(res));
-  return res.json() as Promise<SharedAsset>;
+  return writeAsset(path, "POST", headers, file);
 }
 
 /**
@@ -2302,9 +2369,12 @@ export async function downloadAuthenticatedFile(path: string, fallbackFilename: 
   return saveFileResponse(res, fallbackFilename);
 }
 
-async function saveFileResponse(res: Response, fallbackFilename: string): Promise<void> {
+async function saveFileResponse(res: Response, fallbackFilename: string, signal?: AbortSignal): Promise<void> {
   const safeFallback = safeDownloadFilename(fallbackFilename, "download");
+  signal?.throwIfAborted();
   const blob = await res.blob();
+  // 响应头到达后可能失权。直到交给浏览器前，取消都必须生效。
+  signal?.throwIfAborted();
   const filename = parseContentDispositionFilename(res.headers.get("content-disposition") ?? "", safeFallback);
   const objectUrl = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
@@ -2754,7 +2824,7 @@ export const api = {
   },
   downloadAttachment: async (path: string, signal: AbortSignal) => {
     const res = await readAsset(`${path}/content`, signal);
-    return saveFileResponse(res, "attachment");
+    return saveFileResponse(res, "attachment", signal);
   },
   createCanvasMessage: async (canvasId: string, message: CreateCanvasHumanMessage) => {
     const created = await send<CanvasHumanMessageWire>("POST", `/canvases/${canvasId}/messages`, message);
@@ -2922,12 +2992,12 @@ export const api = {
     if (!response.ok) throw Object.assign(new Error("词法检索读取失败"), { status: response.status });
     return response.json() as Promise<FindingLexicalSearchResult>;
   },
-  projectSharedAssets: (projectId: string, page: { query?: string; limit?: number; offset?: number } = {}) =>
-    get<SharedAssetPage>(`/projects/${projectId}/shared-assets${qs({ query: page.query, limit: page.limit?.toString(), offset: page.offset?.toString() })}`),
-  findingSharedAssets: (findingId: string, page: { query?: string; limit?: number; offset?: number } = {}) =>
-    get<SharedAssetPage>(`/findings/${findingId}/shared-assets${qs({ query: page.query, limit: page.limit?.toString(), offset: page.offset?.toString() })}`),
-  platformSharedAssets: (page: { query?: string; limit?: number; offset?: number } = {}) =>
-    get<SharedAssetPage>(`/platform/shared-assets${qs({ query: page.query, limit: page.limit?.toString(), offset: page.offset?.toString() })}`),
+  projectSharedAssets: (projectId: string, page: SharedAssetQuery = {}, signal?: AbortSignal) =>
+    readDirectory(`/projects/${projectId}/shared-assets${directoryQuery(page)}`, signal),
+  findingSharedAssets: (findingId: string, page: SharedAssetQuery = {}, signal?: AbortSignal) =>
+    readDirectory(`/findings/${findingId}/shared-assets${directoryQuery(page)}`, signal),
+  platformSharedAssets: (page: SharedAssetQuery = {}, signal?: AbortSignal) =>
+    readDirectory(`/platform/shared-assets${directoryQuery(page)}`, signal),
   sharedAssetPolicy: (projectId: string) => get<SharedAssetPolicy>(`/projects/${projectId}/shared-assets/policy`),
   updateSharedAssetPolicy: (projectId: string, platform_enabled: boolean) =>
     send<SharedAssetPolicy>("PATCH", `/projects/${projectId}/shared-assets/policy`, { platform_enabled }),
@@ -2937,33 +3007,44 @@ export const api = {
     uploadSharedAsset(`/findings/${findingId}/shared-assets`, file, key, labels),
   uploadPlatformSharedAsset: (file: File, key: string, labels?: Record<string, string>) =>
     uploadSharedAsset("/platform/shared-assets", file, key, labels),
-  previewSharedAsset: async (asset: SharedAsset) => {
-    const res = await readAsset(`/shared-assets/${asset.id}/preview`);
+  sharedAssetDetails: async (id: string, signal?: AbortSignal) =>
+    (await readAsset(`/shared-assets/${id}`, signal)).json() as Promise<SavedAsset>,
+  previewSharedAsset: async (asset: SharedAsset, signal?: AbortSignal) => {
+    const res = await readAsset(`/shared-assets/${asset.id}/preview`, signal);
     const preview = await res.json() as SharedAssetPreview;
-    if (preview.version !== asset.version || preview.content_sha256 !== asset.content_sha256 ||
-        preview.metadata_etag !== asset.metadata_etag) {
+    if (preview.version_id !== asset.version_id || preview.version !== asset.version ||
+        preview.content_sha256 !== asset.content_sha256 || preview.metadata_etag !== asset.metadata_etag) {
       throw new AssetReadError("文件或说明已更新，请刷新目录后重新选择。", "refresh");
     }
     return preview;
   },
-  updateSharedAsset: (id: string, body: SharedAssetUpdateBody) => send<SharedAsset>("PATCH", `/shared-assets/${id}`, body),
-  deleteSharedAsset: async (id: string) => {
-    try {
-      return await send<SharedAssetDeleteResult>("DELETE", `/shared-assets/${id}`);
-    } catch (err) {
-      if (err instanceof ApiRequestError && err.serverMessage === "asset_quarantined") {
-        throw new AssetReadError("文件已隔离，无法删除。", "refresh");
-      }
-      throw err;
+  correctSharedAsset: (id: string, body: SharedAssetCorrection) =>
+    writeAsset(`/shared-assets/${id}/classification`, "PATCH", { "content-type": "application/json" }, JSON.stringify(body)),
+  updateSharedAsset: (id: string, body: SharedAssetUpdateBody) =>
+    writeAsset(`/shared-assets/${id}`, "PATCH", { "content-type": "application/json" }, JSON.stringify(body)),
+  uploadSharedAssetVersion: (asset: AssetVersionGuard, file: File) =>
+    writeAsset(`/shared-assets/${asset.id}/versions`, "POST", {
+      "content-type": "application/octet-stream",
+      "x-expected-version": String(asset.version),
+      "x-asset-content-type": file.type || "application/octet-stream",
+    }, file),
+  deleteSharedAsset: async ({ id, version_id }: Pick<SharedAsset, "id" | "version_id">) => {
+    const result = await writeAsset<SharedAssetDeleteResult>(`/shared-assets/${id}`, "DELETE", {
+      "x-expected-version-id": version_id,
+    });
+    if (result?.deleted !== true || result.id !== id || result.version_id !== version_id ||
+        (result.mode !== "deleted" && result.mode !== "archived")) {
+      throw new Error("无法确认这份文件的删除结果。");
     }
+    return result;
   },
   archiveSharedAsset: (id: string) => send<SharedAsset>("POST", `/shared-assets/${id}/archive`),
-  downloadSharedAsset: async (asset: SharedAsset) => {
-    const res = await readAsset(`/shared-assets/${asset.id}/content`);
+  downloadSharedAsset: async (asset: SharedAsset, signal: AbortSignal) => {
+    const res = await readAsset(`/shared-assets/${asset.id}/content`, signal);
     if (res.headers.get("x-shared-asset-version-id") !== asset.version_id) {
       throw new AssetReadError("文件已更新，请刷新目录后重新选择。", "refresh");
     }
-    await saveFileResponse(res, safeDownloadFilename(asset.logical_key.split("/").at(-1), "asset"));
+    await saveFileResponse(res, safeDownloadFilename(asset.logical_key.split("/").at(-1), "asset"), signal);
   },
   findingReports: (id: string) =>
     get<Pick<FindingReport, "id" | "version" | "status" | "summary_json" | "created_at" | "error">[]>(`/findings/${encodeURIComponent(id)}/reports`),

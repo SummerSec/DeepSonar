@@ -329,7 +329,7 @@ test("Finding detail keeps one candidate entry and its state across conditional 
   }
   const candidateRequests: Array<{ id: string; signal?: AbortSignal }> = [];
   api.finding = async id => detail(id);
-  api.findingSharedAssets = async () => ({ items: [], limit: 50, offset: 0 });
+  api.findingSharedAssets = async () => ({ items: [], result_revision: "a".repeat(64), limit: 50, offset: 0, counts: { exact: 0, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} } });
   api.setFindingDisposition = async id => detail(id).finding;
   api.findingCandidates = (id, _cursor, signal) => {
     candidateRequests.push({ id, signal });

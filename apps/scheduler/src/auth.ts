@@ -54,6 +54,7 @@ export interface Actor {
 declare module "fastify" {
   interface FastifyRequest {
     actor?: Actor;
+    authenticatedSessionId?: string;
   }
 }
 
@@ -238,9 +239,12 @@ const ROUTE_SCOPES: Record<string, string> = {
   "GET /platform/shared-assets": "assets:manage",
   "POST /platform/shared-assets": "assets:manage",
   "POST /shared-assets/:id/archive": "assets:write",
+  "GET /shared-assets/:id": "assets:read",
   "GET /shared-assets/:id/content": "assets:read",
   "GET /shared-assets/:id/preview": "assets:read",
   "PATCH /shared-assets/:id": "assets:write",
+  "PATCH /shared-assets/:id/classification": "assets:write",
+  "POST /shared-assets/:id/versions": "assets:write",
   "DELETE /shared-assets/:id": "assets:write",
   "GET /projects/:id/canvases/:canvasId/workspace-snapshots": "assets:read",
   "POST /projects/:id/canvases/:canvasId/workspace-snapshots": "assets:write",
@@ -456,6 +460,7 @@ export async function authHook(req: FastifyRequest, reply: FastifyReply): Promis
       }
       return denyAudited(401, "会话无效或已过期", "bad_session");
     }
+    req.authenticatedSessionId = sess.sessionId;
     actor = {
       type: "user",
       id: sess.user.id,

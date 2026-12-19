@@ -2,6 +2,20 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildOpenApiDocument } from "./openapi.js";
 
+test("平台文件设置的读写均返回数字修订并沿用各自权限", () => {
+  const paths = buildOpenApiDocument().paths as Record<string, Record<string, any>>;
+  const policy = paths["/projects/{id}/shared-assets/policy"];
+  for (const method of ["get", "patch"]) {
+    const op = policy[method];
+    const schema = op.responses["200"].content["application/json"].schema;
+    assert.deepEqual(schema.required, ["project_id", "platform_enabled", "revision"]);
+    assert.equal(schema.properties.platform_enabled.type, "boolean");
+    assert.equal(schema.properties.revision.type, "integer");
+    assert.equal(schema.properties.revision.minimum, 0);
+    assert.equal(op["x-deepsonar-scope"], method === "get" ? "assets:read" : "assets:write");
+  }
+});
+
 test("报告引用和迁移预览明确来源、原件范围及实际下载权限", () => {
   const paths = buildOpenApiDocument().paths as Record<string, Record<string, any>>;
   const json = (op: any) => op.responses["200"].content["application/json"].schema;

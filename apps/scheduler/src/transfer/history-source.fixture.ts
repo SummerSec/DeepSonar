@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import Fastify from "fastify";
@@ -23,6 +23,87 @@ try {
   await app.register((await import("@fastify/websocket")).default);
   registerRoutes(app);
   await app.ready();
+  if (process.env.HISTORY_RETURN_PACK) await checkReturnedHistory(process.env.HISTORY_RETURN_PACK);
+  else await exportHistory();
+} finally {
+  await Promise.all(files.map(removeFileSafe));
+  await app.close();
+  await sql.end({ timeout:5 });
+}
+
+// 来源实例保留原始版本记录，文件目录已清空。回传包只能以新项目导入。
+async function checkReturnedHistory(path: string) {
+  const key = generateToken();
+  await sql`INSERT INTO api_tokens(name,token_prefix,token_hash,scopes)
+    VALUES ('回传验收',${key.prefix},${key.hash},ARRAY['admin'])`;
+  const headers = { authorization: `Bearer ${key.plaintext}` };
+  const upload = await app.inject({ method: "POST", url: "/imports", payload: await readFile(path),
+    headers: { ...headers, "content-type": "application/x-deepsonarpack" } });
+  assert.equal(upload.statusCode, 201, upload.payload);
+  const resource = "/imports/" + upload.json().id;
+  const preview = await app.inject({ method: "POST", url: resource+"/preview", headers, payload: {} });
+  assert.equal(preview.statusCode, 200, preview.payload);
+  const applied = await app.inject({ method: "POST", url: resource+"/apply", headers, payload: { mode: "create_new" } });
+  assert.equal(applied.statusCode, 200, applied.payload);
+  const project = applied.json().project_id;
+  const [origin] = await sql`SELECT s.transfer_instance_id,a.project_id,v.id,v.content_sha256,c.effective_json
+    FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id
+    JOIN shared_asset_version_classifications c ON c.version_id=v.id CROSS JOIN global_settings s
+    WHERE a.logical_key='web.txt' AND v.version=1`;
+  assert.notEqual(project, origin.project_id);
+  assert.deepEqual(origin.effective_json.domains, ["mobile", "web"]);
+  const [canvas] = await sql`SELECT id FROM canvases WHERE project_id=${project}`;
+  const messages = `/canvases/${canvas.id}/messages`;
+  const result = await app.inject({ method: "GET", url: messages, headers });
+  const message = result.json().items.find((m: { body: string }) => m.body === "web.txt");
+  const [file] = message.attachments;
+  const include = process.env.HISTORY_EXPECT_ORIGINALS === "yes";
+  assert.equal(file.reference_only, !include);
+  assert.equal(file.source_instance_id, origin.transfer_instance_id);
+  assert.equal(file.source_project_id, origin.project_id);
+  assert.equal(file.source_version_id, origin.id);
+  assert.equal(file.content_sha256, origin.content_sha256);
+  assert.equal(file.version, 1);
+  assert.equal(file.bytes, Buffer.byteLength("页面说明"));
+  assert.equal(file.version_id === origin.id, !include);
+  assert.equal("classification" in file, false);
+  const response = await app.inject({ method: "GET", headers,
+    url: `${messages}/${message.id}/attachments/${file.version_id}/content` });
+  assert.equal(response.statusCode, include ? 200 : 404);
+  if (include) {
+    assert.equal(response.payload, "页面说明");
+    assert.equal(createHash("sha256").update(response.rawPayload).digest("hex"), origin.content_sha256);
+  }
+
+  // 已回传的两类报告和消息必须引用同一版。只带引用时，即使回到来源实例也不能绑定现存原件。
+  const reports = await sql`SELECT id,version,'task' AS kind FROM task_reports WHERE project_id=${project}
+    UNION ALL SELECT id,version,'finding' AS kind FROM finding_reports WHERE project_id=${project}`;
+  assert.deepEqual(reports.map(r => r.kind + r.version).sort(), ["finding2", "task1", "task2"]);
+  for (const report of reports) {
+    const url = `/reports/${report.id}/citations`;
+    const listed = await app.inject({ method: "GET", headers, url });
+    assert.equal(listed.statusCode, 200, listed.payload);
+    const citations = listed.json();
+    if (report.version === 1) {
+      assert.deepEqual(citations, { recorded: false, items: [] });
+      continue;
+    }
+    assert.equal(citations.recorded, true);
+    assert.equal(citations.items.length, 1);
+    const [citation] = citations.items;
+    for (const key of ["version_id", "source_instance_id", "source_project_id", "source_version_id",
+      "version", "content_sha256", "bytes", "reference_only"]) {
+      assert.equal(citation[key], file[key], report.kind + " " + key);
+    }
+    const original = await app.inject({ method: "GET", headers, url: `${url}/${citation.version_id}/content` });
+    assert.equal(original.statusCode, include ? 200 : 404);
+    if (include) assert.deepEqual(original.rawPayload, response.rawPayload);
+  }
+  const live = await sql`SELECT id FROM shared_assets WHERE project_id=${project} AND status='active'`;
+  assert.equal(live.length, 0);
+}
+
+async function exportHistory() {
   const project = randomUUID(), canvas = randomUUID(), job = randomUUID(), node = randomUUID();
   await sql`INSERT INTO projects(id,name) VALUES (${project},'来源项目')`;
   // 暂停测试画布的后续调度，让接收作业正常结算后可以导出历史记录。
@@ -57,8 +138,12 @@ try {
   for (const key of ["mobile.apk","desktop.exe","firmware.bin","source.zip"]) {
     await sample(key, Buffer.from([0,1,2,3,0xff]));
   }
+  await updateSharedAsset({ id: String(first.id), actor: "整理者", classification: {
+    version_id: String(first.version_id), expected_classification_revision: 1,
+    classification_changes: { domains: { add: ["web", "mobile"], remove: [] } },
+  } });
   await updateSharedAsset({ id: String(first.id), expectedVersion: 1, expectedMetadataEtag: String(first.metadata_etag),
-    actor: "上传者", content: "目录新版" });
+    actor: "上传者", content: "目录新版", summary: "仅供当前目录展示" });
   const finished = await sql.begin(tx => finalizeJob(tx as unknown as typeof sql, job, "succeeded", { summary: "资料接收完毕" }));
   assert.equal(finished, true);
   const finding = randomUUID();
@@ -122,10 +207,8 @@ try {
       await sql`UPDATE shared_assets SET status='quarantined' WHERE id=${first.id as string}`;
       assert.equal((await download()).statusCode,409);
       assert.equal((await app.inject({ method:"POST",url:url+"/preview",headers,payload })).statusCode,409);
+      // 结束拒绝下载的独立测试场景，后续在可读的来源项目核对回传包。
+      await sql`UPDATE shared_assets SET status='active' WHERE id=${first.id as string}`;
     }
   }
-} finally {
-  await Promise.all(files.map(removeFileSafe));
-  await app.close();
-  await sql.end({ timeout:5 });
 }
