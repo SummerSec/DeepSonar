@@ -43,7 +43,7 @@ if (!testDatabaseUrl) {
       const { default: Fastify } = fastifyMod;
       const { default: websocket } = wsMod;
       const { migrate, sql } = dbMod;
-      const { ingestEvent } = coreMod;
+      const { ensureCanvasForTask, ingestEvent } = coreMod;
       const { registerRoutes } = routesMod;
       const { generateToken } = authMod;
       const { ControlInputError } = controlInputMod;
@@ -60,7 +60,6 @@ if (!testDatabaseUrl) {
       const projectA = randomUUID();
       const projectB = randomUUID();
       const canvasOrigin = randomUUID();
-      const canvasCompose = randomUUID();
       const canvasOtherProj = randomUUID();
       const jobOrigin = randomUUID();
       const jobCompose = randomUUID();
@@ -180,21 +179,18 @@ if (!testDatabaseUrl) {
         WHERE canvas_id = ${canvasOrigin} AND from_node_id = ${sameCanvasComposite.node_id} AND edge_type = 'derived_from'`;
       assert.equal(sameCanvasEdges.length, 2);
 
-      // 3. compose 画布（冻结 src1, src2 种子）：先传跨项目 Finding 被拒（可修正 ControlInputError），修正后接受且跨画布不建伪边
-      await sql`
-        INSERT INTO canvases (id, project_id, title, target_json) VALUES (
-          ${canvasCompose}, ${projectA}, 'Compose Chain Canvas',
-          ${sql.json({
-            kind: "compose",
-            effective_finding_protocol: protocol,
-            compose: {
-              seeds: [
-                { id: String(src1.id), title: String(src1.title), location: "/api/debug/config", canvas_id: canvasOrigin },
-                { id: String(src2.id), title: String(src2.title), location: "/api/admin/export", canvas_id: canvasOrigin },
-              ],
-            },
-          })}
-        )`;
+      // 3. 通过真实 ensureCanvasForTask 创建 compose 画布并冻结 src1, src2 种子：
+      //    先传跨项目 Finding 被拒（可修正 ControlInputError），修正后接受且跨画布不建伪边
+      const canvasCompose = await ensureCanvasForTask({
+        projectId: projectA,
+        title: "Compose Chain Canvas",
+        allowComposeSeeds: true,
+        target: {
+          kind: "compose",
+          goal: "验证源发现 1 与源发现 2 的组合利用链路",
+          seed_finding_ids: [String(src1.id), String(src2.id)],
+        },
+      });
       await addJob(jobCompose, projectA, canvasCompose);
 
       // 拒绝跨项目引用（精确断言 invalid_finding_ref 且 path 指向 derived_from_finding_ids，而非被 summary 长度拦截）
