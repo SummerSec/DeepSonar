@@ -15,6 +15,7 @@
 4. **可信内核边界**：一切皆插件仅限业务能力与交付投影；沙箱、凭据、镜像准入（不可变 digest）、Job/Attempt、租约、预算、幂等、副作用结算与未知外部效果永远归可信内核。模型只通过短期 Job token 向 Control API 提案，失败不得回退第二通道。
 5. **可修正拒绝与未知效果**：Agent 可修正错误复用 `RepairFeedback` 同会话闭环，单次拒绝不得结束 Job 或转人工；测试须覆盖「拒绝 → 反馈 → 修正 → 接受或停止」，不只断言 4xx。`effect_pending`、`unknown` 与 `replay_policy=never` 严禁自动重放。
 6. **分层真相与隔离**：Artifact（内部真相）、Finding（对外投影）、Fact（独立证据）分层；Verify 不读 maker 文本自述；Research 不改 severity/verify 门；执行只认冻结 `agent_snapshot_json`，长期凭据不进快照、沙箱或 evidence。
+7. **[新功能默认开启](DESIGN.md#新功能默认开启)**。除非用户明确要求某项功能默认关闭，新增功能一律默认开启。设计、实现和评审都要验证未配置时可直接使用。例外须注明用户要求和适用范围。保留已有的显式关闭选择，遵守原有权限、操作授权和验收条件。
 
 ## 协作、Git 与合并边界
 
