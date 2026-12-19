@@ -2,9 +2,15 @@
  * DB-backed read-only Fact/Evidence trace for Finding confirm records (#577).
  * Pure diagnostics live in verify-evidence-chain.ts; this module loads scoped rows.
  */
+import type { ControlCheckDiagnosis } from "@deepsonar/shared-types";
 import { sql } from "./db.js";
 import { inspectFactRetainedEvidence } from "./fact-evidence-retained.js";
 import { criterionEvidenceBudget, type EvidenceReadBudget } from "./domains/plan-protocol/criterion-evidence.js";
+import {
+  diagnoseControlCheck,
+  inspectFactControlCheckRetainedEvidence,
+  verificationIdentityWithControlCheck,
+} from "./verify-control-check.js";
 import {
   EVIDENCE_RETENTION_LAYERS,
   evaluateDeclaredDigest,
@@ -72,22 +78,16 @@ function extractSubjectRevision(finding: Record<string, unknown>, rounds: readon
   return null;
 }
 
-function verificationIdentity(value: unknown): string {
-  const v = record(value);
-  return JSON.stringify({ finding_id: v.finding_id, evidence_kind: v.evidence_kind, outcome: v.outcome,
-    subject_revision: v.subject_revision, environment: v.environment ?? null, steps: v.steps ?? [],
-    expected: v.expected ?? null, actual: v.actual ?? null, artifact_refs: v.artifact_refs ?? [],
-    runtime_digest: v.runtime_digest ?? null, exit_code: v.exit_code ?? null,
-    limitations: v.limitations ?? [], attempted_refutation: v.attempted_refutation ?? [] });
-}
-
 export type FactEvidenceTraceResponse = ConfirmChainResolution & {
   gate_fingerprint: string | null;
   evidence_signature: string | null;
   content_integrity_digest: string | null;
   layers: typeof EVIDENCE_RETENTION_LAYERS;
   facts: Array<ConfirmChainResolution["facts"][number] & {
-    execution_assurance: "not_attested"; runtime_claim_structured: boolean; retained_bytes_verified: boolean;
+    execution_assurance: "not_attested";
+    runtime_claim_structured: boolean;
+    retained_bytes_verified: boolean;
+    control_check_diagnosis: ControlCheckDiagnosis;
   }>;
   replay: { kind: "evidence_integrity_check"; ok: boolean; steps: string[]; blockers: string[] };
 };
@@ -105,6 +105,7 @@ export async function loadFactEvidenceTrace(
   const findingId = String(finding.id ?? "");
   const projectId = String(finding.project_id ?? "");
   const canvasId = (finding.canvas_id as string | null | undefined) ?? null;
+  const originJobId = (finding.job_id as string | null | undefined) ?? null;
   const allFactIds = extractUsedFactIds(finding, verificationRounds);
   const usedFactIds = allFactIds.slice(0, 100);
   const invalidIds = usedFactIds.some(id => !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id));
@@ -165,21 +166,45 @@ export async function loadFactEvidenceTrace(
     ORDER BY n.id LIMIT 100`;
 
   const byteVerified = new Set<string>();
+  const controlCheckDiagnosisByFactId = new Map<string, ControlCheckDiagnosis>();
   const rows: Record<string, unknown>[] = [];
   for (const row of nodes) {
     const body = record(row.body_json);
     const verification = record(body.verification);
     const jobId = (row.job_id as string | null) ?? null;
-    const sourceValid = row.node_type === "fact" && verification.finding_id === findingId
+    const sourceValid = Boolean(
+      row.node_type === "fact" && verification.finding_id === findingId
       && jobId && row.attempt_id && row.attempt_id === row.latest_attempt_id
       && row.job_status === "succeeded" && row.attempt_status === "succeeded" && row.unsafe_effect === false
       && row.verification_status !== "rejected" && row.artifact_status === "submitted" && row.superseded_at === null
       && row.artifact_project_id === projectId && row.artifact_canvas_id === canvasId && row.artifact_job_id === jobId
-      && row.source_operation === "emit_fact" && verificationIdentity(verification) === verificationIdentity(record(row.source_payload).verification)
-      && verification.source_job_id === jobId && verification.source_role === row.job_type;
-    const retained = sourceValid ? await inspectFactRetainedEvidence(jobId, String(row.attempt_id), verification.artifact_refs, evidenceBudget)
+      && row.source_operation === "emit_fact"
+      && verificationIdentityWithControlCheck(verification) === verificationIdentityWithControlCheck(record(row.source_payload).verification)
+      && verification.source_job_id === jobId && verification.source_role === row.job_type,
+    );
+    const retained = sourceValid ? await inspectFactRetainedEvidence(jobId!, String(row.attempt_id), verification.artifact_refs, evidenceBudget)
       : { observed: {}, readable: false, reason: "fact_evidence_source_unavailable_or_changed" };
     if (retained.readable) byteVerified.add(String(row.id));
+    const hasControlCheck = verification.control_check !== undefined && verification.control_check !== null;
+    const controlRetained = hasControlCheck
+      ? sourceValid
+        ? await inspectFactControlCheckRetainedEvidence(jobId!, String(row.attempt_id), verification.control_check, retained, evidenceBudget)
+        : { observed: {}, readable: false, reason: "fact_evidence_source_unavailable_or_changed" }
+      : null;
+    controlCheckDiagnosisByFactId.set(
+      String(row.id),
+      diagnoseControlCheck({
+        factExists: true,
+        verification,
+        expectedSubjectRevision: subjectRevision,
+        jobId,
+        originJobId,
+        sourceValid,
+        sourceInvalidReason: sourceValid ? null : "fact_evidence_source_unavailable_or_changed",
+        primaryObservedDigests: retained.observed,
+        controlRetained,
+      }),
+    );
     rows.push({
       node_id: String(row.id),
       node_type: String(row.node_type),
@@ -277,9 +302,20 @@ export async function loadFactEvidenceTrace(
   const blockers = [...scanBlockers, ...blocking_errors.map((e) => `${e.error_code}:${e.fact_id}`)];
   return {
     ...resolution,
-    facts: resolution.facts.map(fact => ({ ...fact, runtime_claim_structured: fact.runtime_proof,
-      runtime_proof: false, execution_assurance: "not_attested" as const,
-      retained_bytes_verified: byteVerified.has(fact.ref_id) })),
+    facts: resolution.facts.map(fact => ({
+      ...fact,
+      runtime_claim_structured: fact.runtime_proof,
+      runtime_proof: false,
+      execution_assurance: "not_attested" as const,
+      retained_bytes_verified: byteVerified.has(fact.ref_id),
+      control_check_diagnosis: controlCheckDiagnosisByFactId.get(fact.ref_id) ?? diagnoseControlCheck({
+        factExists: false,
+        verification: null,
+        expectedSubjectRevision: subjectRevision,
+        sourceValid: false,
+        sourceInvalidReason: fact.error_message ?? fact.error_code ?? "fact_node_not_found",
+      }),
+    })),
     gate_fingerprint: gate ? gateFingerprint(gate) : null,
     evidence_signature: evidenceSignature,
     content_integrity_digest: storedIntegrity,

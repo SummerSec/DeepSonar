@@ -1207,6 +1207,8 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 ### IR-003 OpenSandbox 与 Worker Node
 
+受管远端 Worker 切换 OpenSandbox Server 且已有持久卷时，在暂停领取前只读试打包。试打包失败或压缩后超过 64 MiB 时拒绝继续。试打包不产生可用于回滚的备份，停机后仍须重新捕获并核验。若首次正式捕获失败，只有在原容器、卷、配置和未启动目标的证据齐全时，才允许不覆盖卷而恢复原服务（#1695）。
+
 - **规范要求**：Scheduler 必须通过受治理 OpenSandbox/Worker Node adapter 创建、监视、取消和清理 Sandbox；节点注册、heartbeat、endpoint、capacity 和 sandbox lease 必须写入 Worker registry，Scheduler 不得把 Worker 当作第二状态真相。
 - **决策来源**：执行资源可能远程、多副本或短暂不可用，控制面需要可替换 adapter 和持久节点目录。
 - **实现状态**：as-built；节点 catalog 在 Postgres，OpenSandbox key 仅驻留 Scheduler 内存并持久化 fingerprint。受管 Docker/Worker 新增相同 Engine 的 init 声明预检（#1002 P2-11）；普通依赖启动 fail closed，不改变注册/Job 控制边界，不认证外部节点逐容器限额。
@@ -1313,7 +1315,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 ### CON-003 单一 schema 基线
 
-受管远端 Worker 的 OpenSandbox 卷备份在首次捕获、同代复核和回滚时统一限制为压缩后 64 MiB，配置和回执仍限 1 MiB。归档无法核实则保持停机，不带着未确认的卷启动旧镜像（#1695）。详见[部署视图](07-deployment-view.md)。
+受管远端 Worker 的 OpenSandbox 卷备份在首次捕获、同代复核和回滚时统一限制为压缩后 64 MiB，配置和回执仍限 1 MiB。远端拉取目标 `execd` 或 Egress 前，先持久化原配置、适用的卷备份和回执。拉取失败后按绑定的原配置和卷恢复。已准备的代次缺失必要回执或校验失败时，保持停机，不从可能已切换的现场重建回执（#1695）。详见[部署视图](07-deployment-view.md)。
 
 - **规范要求**：`database/schema.sql` 必须是唯一 schema 基线且与 `SCHEMA_VERSION` 同步；改表必须修改基线、bump 版本并重建/验证，不得添加启动时增量 ALTER 链或按旧版本隐式迁移。
 - **决策来源**：稳定列、外键、唯一约束和权限骨架需要可审计的单一来源。

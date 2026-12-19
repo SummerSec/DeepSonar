@@ -10,6 +10,9 @@ import type { FactUsage } from "./fact-usage-model";
 import type { PlatformUpdateStatus } from "./platform-updates";
 import type {
   CanvasLifecycleRollup,
+  ControlCheckDiagnosis,
+  ControlCheckDiagnosisStatus,
+  ControlCheckErrorCode,
   CurrentAgentCli,
   EffectiveFindingProtocol,
   FindingProtocolConfig,
@@ -28,6 +31,7 @@ import { ApiRequestError, parseRetryAfterSec, type ApiErrorBody } from "./login-
 
 export type { ModuleSelectorKind, ParsedModuleSelector } from "@deepsonar/shared-types";
 export type { EffectiveFindingProtocol, FindingProtocolConfig } from "@deepsonar/shared-types";
+export type { ControlCheckDiagnosis, ControlCheckDiagnosisStatus, ControlCheckErrorCode };
 export type {
   TaskAction,
   TaskActionKind,
@@ -618,6 +622,7 @@ export interface FactDetail {
   fact: Omit<FactSummary, "finding" | "job"> & { body_json: Record<string, unknown> };
   finding: FactSummary["finding"];
   job: FactSummary["job"];
+  control_check_diagnosis?: ControlCheckDiagnosis | null;
   trace: { nodes: FactTraceNode[]; edges: FactTraceEdge[] };
 }
 
@@ -1219,10 +1224,43 @@ export interface DispositionHistoryEntry {
   evidence: DispositionEvidenceTarget[];
 }
 
+export interface FindingFactEvidenceTraceItem {
+  ref_id: string;
+  ref_kind: string;
+  exists: boolean;
+  source: {
+    job_id: string | null;
+    job_status: string | null;
+    role: string | null;
+  };
+  subject_revision: string | null;
+  readable: boolean;
+  error_code: string | null;
+  error_message: string | null;
+  execution_assurance: "not_attested";
+  runtime_claim_structured: boolean;
+  retained_bytes_verified: boolean;
+  control_check_diagnosis?: ControlCheckDiagnosis | null;
+}
+
+export interface FindingFactEvidenceTrace {
+  finding_id: string;
+  subject_revision: string | null;
+  used_fact_ids: string[];
+  facts: FindingFactEvidenceTraceItem[];
+  replay: {
+    kind: "evidence_integrity_check";
+    ok: boolean;
+    steps: string[];
+    blockers: string[];
+  };
+}
+
 export interface FindingDetail {
   verification_control: FindingVerificationControl | null;
   /** 仅在调用方具备 tasks:read 时返回；无权限整段省略 */
   disposition_history?: DispositionHistoryEntry[];
+  fact_evidence_trace?: FindingFactEvidenceTrace | null;
   finding: FindingSummary & {
     raw_json: Record<string, unknown>;
     source_job_type: string;
