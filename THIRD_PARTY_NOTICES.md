@@ -60,11 +60,10 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 
 | Python 包 | 上游仓库 | 钉选版本 | 用途 | 许可证 |
 | --- | --- | --- | --- | --- |
-| **curl-cffi** | https://github.com/lexiforest/curl_cffi | `0.7.4` | Egress 上游 TLS ClientHello 仿真请求 | `MIT` |
-| **cffi** | https://github.com/python-cffi/cffi | `1.17.1` | `curl-cffi` 的 C 外部函数接口 | `MIT` |
-| **pycparser** | https://github.com/eliben/pycparser | `2.22` | `cffi` 的 C 语法解析依赖 | `BSD-3-Clause` |
-| **certifi** | https://github.com/certifi/python-certifi | `2024.8.30` | CA 根证书包 | `MPL-2.0` |
-| **typing-extensions** | https://github.com/python/typing_extensions | `4.12.2` | Python 类型注解向后兼容支持 | `PSF-2.0` |
+| **curl-cffi** | https://github.com/lexiforest/curl_cffi | `0.17.1` | Egress 上游 TLS ClientHello 仿真请求 | `MIT` |
+| **cffi** | https://github.com/python-cffi/cffi | `2.1.1` | `curl-cffi` 的 C 外部函数接口 | `MIT` |
+| **pycparser** | https://github.com/eliben/pycparser | `3.12` | `cffi` 的 C 语法解析依赖 | `BSD-3-Clause` |
+| **certifi** | https://github.com/certifi/python-certifi | `2026.11.20` | CA 根证书包 | `MPL-2.0` |
 
 ---
 
