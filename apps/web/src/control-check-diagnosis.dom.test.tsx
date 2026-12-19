@@ -70,6 +70,7 @@ function makeDiagnosis(
       revision_matched: recorded ? true : null,
       distinct_from_primary: recorded ? true : null,
       observed_content_distinct_from_primary: recorded ? true : null,
+      observed_byte_coverage: recorded ? "all" : "none",
       claim_consistent: recorded ? true : null,
       observed_content_digests: {},
       reused_artifact_uris: [],
@@ -116,6 +117,7 @@ test("FindingControlCheckPanel 按确认依据 Fact 展示复用拦截与版本�
       revision_matched: false,
       distinct_from_primary: false,
       observed_content_distinct_from_primary: false,
+      observed_byte_coverage: "all",
       claim_consistent: false,
       observed_content_digests: {},
       reused_artifact_uris: ["jobs/job-1/attempts/att-1/primary.txt"],
@@ -185,14 +187,15 @@ test("FindingControlCheckPanel 按确认依据 Fact 展示复用拦截与版本�
   assert.equal(detail.finding.verify_status, "confirmed");
 });
 
-test("ControlCheckDiagnosisPanel 严格区分「声明相同但未实测」与「不同记录但实测相同」，UI 不误报复用同一记录", () => {
-  // 场景 A：两个独立合成记录仅声明摘要相同但未实测 → 不同记录 + 实测字节差异性未核验，无复用或内容相同告警
-  const declaredSameUnobserved = makeDiagnosis("insufficient_evidence", {
+test("ControlCheckDiagnosisPanel 严格区分「空主附件/部分实测」「声明相同但未实测」与「不同记录但实测相同」，UI 不误报不同记录或复用", () => {
+  // 场景 A：空主附件或仅核验部分附件（未覆盖全部）→ 引用记录独立性显示「未核验」，实测字节差异性显示「仅核验部分附件（未覆盖全部）」，绝不误报「不同可信记录」
+  const partialOrEmptyPrimary = makeDiagnosis("insufficient_evidence", {
     retained_integrity: {
       retained_bytes_verified: false,
       revision_matched: true,
-      distinct_from_primary: true,
+      distinct_from_primary: null,
       observed_content_distinct_from_primary: null,
+      observed_byte_coverage: "partial",
       claim_consistent: true,
       observed_content_digests: {},
       reused_artifact_uris: [],
@@ -200,20 +203,21 @@ test("ControlCheckDiagnosisPanel 严格区分「声明相同但未实测」与�
       error_codes: ["control_evidence_unreadable"],
       reasons: ["对照留存附件当前不可读或超出读取预算（evidence_unavailable）。"],
     },
-    summary: "对照引用记录独立且声明自洽，但主/对照两边实测字节差异未核验且缺少独立结论来源（not_attested），保持证据不足。",
+    summary: "主测试或对照缺少全部可定位留存附件，保持证据不足（not_attested）。",
   });
-  const htmlUnobserved = render(createElement(ControlCheckDiagnosisPanel, { diagnosis: declaredSameUnobserved }));
-  assert.match(htmlUnobserved, /引用记录独立性<\/dt><dd[^>]*>不同记录<\/dd>/);
-  assert.match(htmlUnobserved, /实测字节差异性<\/dt><dd[^>]*>未核验<\/dd>/);
-  assert.doesNotMatch(htmlUnobserved, /复用同一记录|复用主测试同一留存记录|实测内容相同/);
+  const htmlUnobserved = render(createElement(ControlCheckDiagnosisPanel, { diagnosis: partialOrEmptyPrimary }));
+  assert.match(htmlUnobserved, /引用记录独立性<\/dt><dd[^>]*>未核验<\/dd>/);
+  assert.match(htmlUnobserved, /实测字节差异性<\/dt><dd[^>]*>仅核验部分附件（未覆盖全部）<\/dd>/);
+  assert.doesNotMatch(htmlUnobserved, /不同可信记录|全部附件实测字节均不同|复用同一记录|复用主测试同一留存记录|实测内容相同/);
 
-  // 场景 B：两个独立合成记录不同 URI 但双方实测字节相同 → 不同记录 + 实测内容相同（不证明独立），绝不误报复用同一记录
+  // 场景 B：两边全部附件均有实测字节且不同记录但双方实测字节相同 → 不同可信记录 + 实测内容相同（不证明独立），绝不误报复用同一记录
   const observedSameDistinctUri = makeDiagnosis("insufficient_evidence", {
     retained_integrity: {
       retained_bytes_verified: true,
       revision_matched: true,
       distinct_from_primary: true,
       observed_content_distinct_from_primary: false,
+      observed_byte_coverage: "all",
       claim_consistent: true,
       observed_content_digests: { "jobs/job-1/attempts/att-1/control-copy.txt": "c".repeat(64) },
       reused_artifact_uris: [],
@@ -224,8 +228,14 @@ test("ControlCheckDiagnosisPanel 严格区分「声明相同但未实测」与�
     summary: "对照留存附件与主测试为不同记录，但两边宿主实测字节相同，内容相同不证明独立执行；当前保持证据不足（not_attested）。",
   });
   const htmlObservedSame = render(createElement(ControlCheckDiagnosisPanel, { diagnosis: observedSameDistinctUri }));
-  assert.match(htmlObservedSame, /引用记录独立性<\/dt><dd[^>]*>不同记录<\/dd>/);
+  assert.match(htmlObservedSame, /引用记录独立性<\/dt><dd[^>]*>不同可信记录<\/dd>/);
   assert.match(htmlObservedSame, /实测字节差异性<\/dt><dd[^>]*>实测内容相同（不证明独立）<\/dd>/);
   assert.match(htmlObservedSame, /不同记录但实测字节相同（不证明独立）/);
   assert.doesNotMatch(htmlObservedSame, /复用同一记录|复用主测试同一留存记录/);
+
+  // 场景 C：两边全部附件均有实测字节且不同 → 全部附件实测字节均不同
+  const allDistinct = makeDiagnosis("insufficient_evidence");
+  const htmlAllDistinct = render(createElement(ControlCheckDiagnosisPanel, { diagnosis: allDistinct }));
+  assert.match(htmlAllDistinct, /引用记录独立性<\/dt><dd[^>]*>不同可信记录<\/dd>/);
+  assert.match(htmlAllDistinct, /实测字节差异性<\/dt><dd[^>]*>全部附件实测字节均不同<\/dd>/);
 });

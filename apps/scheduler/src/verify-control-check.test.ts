@@ -233,6 +233,7 @@ test("正例 + 反例 5 共存断言：真实留存字节核验通过时 retaine
     assert.equal(diagnosis.retained_integrity.revision_matched, true);
     assert.equal(diagnosis.retained_integrity.distinct_from_primary, true);
     assert.equal(diagnosis.retained_integrity.observed_content_distinct_from_primary, true);
+    assert.equal(diagnosis.retained_integrity.observed_byte_coverage, "all");
     assert.equal(diagnosis.retained_integrity.claim_consistent, true);
     assert.deepEqual(diagnosis.retained_integrity.error_codes, []);
     // 关键边界：字节核验通过且退出码/摘要齐全，仍必须保持 execution_assurance=not_attested 且不升格独立结论
@@ -357,9 +358,9 @@ test("反例 1：主测试与对照复用同一留存附件（同 URI、前缀�
     assert.match(diag2.summary, /不同记录.*内容相同不证明独立执行/);
     assert.equal(diag2.execution_assurance, "not_attested");
 
-    // 1d. 独立合成记录：声明 SHA-256 相同但未实测（主测试或对照均无宿主实测字节）→
-    //     distinct_from_primary=true，observed_content_distinct_from_primary=null（未知/未核验），
-    //     绝不误报 control_artifact_reused_from_primary 或 control_artifact_content_identical，也不得声称「实测字节摘要完全一致」
+    // 1d. 独立合成记录：声明 SHA-256 相同但任一侧未实测 →
+    //     distinct_from_primary=null（缺可定位记录不得显示「不同记录」），observed_content_distinct_from_primary=null（未知），
+    //     observed_byte_coverage='partial'（仅测到子集），绝不误报复用或实测字节一致
     const diagDeclaredOnlyPrimaryMissing = diagnoseControlCheck({
       verification: sameShaVerification,
       expectedSubjectRevision: "app@rev-1",
@@ -369,8 +370,9 @@ test("反例 1：主测试与对照复用同一留存附件（同 URI、前缀�
       controlRetained: control2,
     });
     assert.equal(diagDeclaredOnlyPrimaryMissing.status, "insufficient_evidence");
-    assert.equal(diagDeclaredOnlyPrimaryMissing.retained_integrity.distinct_from_primary, true);
+    assert.equal(diagDeclaredOnlyPrimaryMissing.retained_integrity.distinct_from_primary, null);
     assert.equal(diagDeclaredOnlyPrimaryMissing.retained_integrity.observed_content_distinct_from_primary, null);
+    assert.equal(diagDeclaredOnlyPrimaryMissing.retained_integrity.observed_byte_coverage, "partial");
     assert.deepEqual(diagDeclaredOnlyPrimaryMissing.retained_integrity.reused_artifact_uris, []);
     assert.deepEqual(diagDeclaredOnlyPrimaryMissing.retained_integrity.identical_observed_sha256s, []);
     assert.ok(!diagDeclaredOnlyPrimaryMissing.retained_integrity.error_codes.includes("control_artifact_reused_from_primary"));
@@ -386,14 +388,70 @@ test("反例 1：主测试与对照复用同一留存附件（同 URI、前缀�
       controlRetained: { observed: {}, readable: false, reason: "evidence_unavailable" },
     });
     assert.equal(diagDeclaredOnlyControlMissing.status, "insufficient_evidence");
-    assert.equal(diagDeclaredOnlyControlMissing.retained_integrity.distinct_from_primary, true);
+    assert.equal(diagDeclaredOnlyControlMissing.retained_integrity.distinct_from_primary, null);
     assert.equal(diagDeclaredOnlyControlMissing.retained_integrity.observed_content_distinct_from_primary, null);
+    assert.equal(diagDeclaredOnlyControlMissing.retained_integrity.observed_byte_coverage, "partial");
     assert.deepEqual(diagDeclaredOnlyControlMissing.retained_integrity.reused_artifact_uris, []);
     assert.deepEqual(diagDeclaredOnlyControlMissing.retained_integrity.identical_observed_sha256s, []);
     assert.ok(diagDeclaredOnlyControlMissing.retained_integrity.error_codes.includes("control_evidence_unreadable"));
     assert.ok(!diagDeclaredOnlyControlMissing.retained_integrity.error_codes.includes("control_artifact_reused_from_primary"));
     assert.ok(!diagDeclaredOnlyControlMissing.retained_integrity.error_codes.includes("control_artifact_content_identical"));
     assert.doesNotMatch(diagDeclaredOnlyControlMissing.retained_integrity.reasons.join(" "), /实测字节摘要/);
+
+    // 1e. 主附件为空：空集合不是「不同记录」，distinct_from_primary 与 observed_content_distinct_from_primary 均为 null，coverage 为 partial
+    const diagEmptyPrimary = diagnoseControlCheck({
+      verification: {
+        ...sameShaVerification,
+        artifact_refs: [],
+      },
+      expectedSubjectRevision: "app@rev-1",
+      jobId: JOB_ID,
+      sourceValid: true,
+      primaryObservedDigests: {},
+      controlRetained: control2,
+    });
+    assert.equal(diagEmptyPrimary.status, "insufficient_evidence");
+    assert.equal(diagEmptyPrimary.retained_integrity.distinct_from_primary, null);
+    assert.equal(diagEmptyPrimary.retained_integrity.observed_content_distinct_from_primary, null);
+    assert.equal(diagEmptyPrimary.retained_integrity.observed_byte_coverage, "partial");
+    assert.deepEqual(diagEmptyPrimary.retained_integrity.error_codes, []);
+
+    // 1f. 仅已测子集（主测试声明 2 个附件但宿主仅实测到 1 个，且与对照不同）：区分已测子集与全部字节均有记录
+    const diagPartialSubset = diagnoseControlCheck({
+      verification: {
+        ...sameUriVerification,
+        artifact_refs: [
+          { uri: fsFixture.uri("primary.txt"), sha256: hash },
+          { uri: `jobs/${JOB_ID}/attempts/${ATTEMPT_ID}/primary-second-missing.txt`, sha256: sha256Hex("unobserved-second") },
+        ],
+        control_check: {
+          ...sameUriVerification.control_check,
+          artifact_refs: [{ uri: fsFixture.uri("control-copy.txt"), sha256: sha256Hex("distinct-control") }],
+        },
+      },
+      expectedSubjectRevision: "app@rev-1",
+      jobId: JOB_ID,
+      sourceValid: true,
+      primaryObservedDigests: primary2.observed,
+      controlRetained: { observed: { [fsFixture.uri("control-copy.txt")]: sha256Hex("distinct-control") }, readable: true, reason: null },
+    });
+    assert.equal(diagPartialSubset.status, "insufficient_evidence");
+    assert.equal(diagPartialSubset.retained_integrity.distinct_from_primary, null);
+    assert.equal(diagPartialSubset.retained_integrity.observed_content_distinct_from_primary, null);
+    assert.equal(diagPartialSubset.retained_integrity.observed_byte_coverage, "partial");
+
+    // 1g. 来源不可解析（sourceValid=false）：即使声明 URI 不同也不得返回 distinct_from_primary=true
+    const diagSourceInvalid = diagnoseControlCheck({
+      verification: sameShaVerification,
+      expectedSubjectRevision: "app@rev-1",
+      jobId: JOB_ID,
+      sourceValid: false,
+      primaryObservedDigests: primary2.observed,
+      controlRetained: control2,
+    });
+    assert.equal(diagSourceInvalid.retained_integrity.distinct_from_primary, null);
+    assert.equal(diagSourceInvalid.retained_integrity.observed_content_distinct_from_primary, null);
+    assert.equal(diagSourceInvalid.retained_integrity.observed_byte_coverage, "none");
   } finally {
     await fsFixture.cleanup();
   }

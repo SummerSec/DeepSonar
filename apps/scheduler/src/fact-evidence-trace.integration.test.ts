@@ -244,10 +244,10 @@ if (!databaseUrl) {
           const controlHash = createHash("sha256").update(controlBytes).digest("hex");
           const manifestFiles = [
             { path: primaryRel, name: "primary.txt", bytes: primaryBytes.length, sha256: primaryHash },
+            { path: controlRel, name: "control.txt", bytes: controlBytes.length, sha256: controlHash },
           ];
           if (!opts.omitControlBlob) {
             await writeFile(path.join(jobDir, controlRel), controlBytes);
-            manifestFiles.push({ path: controlRel, name: "control.txt", bytes: controlBytes.length, sha256: controlHash });
           }
 
           await writeFile(
@@ -338,9 +338,10 @@ if (!databaseUrl) {
 
         const declaredSameUnobserved = await buildControlFixture({ reusePrimaryContent: true, omitControlBlob: true });
         assert.equal(declaredSameUnobserved.trace.facts[0].control_check_diagnosis.status, "insufficient_evidence");
-        // 不同留存记录且仅声明摘要相同但未实测：distinct_from_primary=true，observed_content_distinct_from_primary=null（未知），不误报复用或内容相同
-        assert.equal(declaredSameUnobserved.trace.facts[0].control_check_diagnosis.retained_integrity.distinct_from_primary, true);
+        // 不同留存记录但对照 blob 不可读（仅声明摘要相同且未实测）：distinct_from_primary=null，observed_content_distinct_from_primary=null，coverage='partial'，不误报复用或内容相同
+        assert.equal(declaredSameUnobserved.trace.facts[0].control_check_diagnosis.retained_integrity.distinct_from_primary, null);
         assert.equal(declaredSameUnobserved.trace.facts[0].control_check_diagnosis.retained_integrity.observed_content_distinct_from_primary, null);
+        assert.equal(declaredSameUnobserved.trace.facts[0].control_check_diagnosis.retained_integrity.observed_byte_coverage, "partial");
         assert.deepEqual(declaredSameUnobserved.trace.facts[0].control_check_diagnosis.retained_integrity.reused_artifact_uris, []);
         assert.deepEqual(declaredSameUnobserved.trace.facts[0].control_check_diagnosis.retained_integrity.identical_observed_sha256s, []);
         assert.ok(declaredSameUnobserved.trace.facts[0].control_check_diagnosis.retained_integrity.error_codes.includes("control_evidence_unreadable"));

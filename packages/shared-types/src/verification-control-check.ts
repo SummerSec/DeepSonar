@@ -76,14 +76,19 @@ export interface ControlCheckMaterialClaim {
   claimed_outcome: VerificationControlCheckOutcome | null;
 }
 
+/** 宿主侧对主测试与对照声明附件的实测覆盖范围：all=两边全部声明附件均有实测字节，partial=仅测到子集，none=无实测字节。 */
+export type ControlCheckObservedByteCoverage = "all" | "partial" | "none";
+
 /** 维度 2：宿主侧留存附件完整性、修订匹配、引用记录独立性、实测字节差异性与声明自洽性核验。 */
 export interface ControlCheckRetainedIntegrity {
   retained_bytes_verified: boolean;
   revision_matched: boolean | null;
-  /** 可信留存引用 URI 是否指向与主测试不同的记录；仅同一记录为 false。 */
+  /** 仅当来源有效且主/对照两边全部声明附件均已可信定位且无重叠 URI 时为 true；发现同 URI 复用为 false；缺主附件、来源不可解析或仅部分定位为 null（未知）。 */
   distinct_from_primary: boolean | null;
-  /** 两边均有宿主实测字节时，实测字节摘要是否不同；不同记录但实测相同为 false，任一侧未实测为 null（未知）。 */
+  /** 仅当两边全部声明附件均有宿主实测字节且无摘要重叠时为 true；发现实测字节相同为 false；任一侧缺失或仅测到子集为 null（未知）。 */
   observed_content_distinct_from_primary: boolean | null;
+  /** 区分已测子集（partial）、全部字节均有记录（all）与未实测（none）。 */
+  observed_byte_coverage: ControlCheckObservedByteCoverage;
   claim_consistent: boolean | null;
   observed_content_digests: Record<string, string>;
   reused_artifact_uris: string[];

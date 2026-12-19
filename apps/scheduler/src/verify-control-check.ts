@@ -13,6 +13,7 @@ import {
   type ControlCheckDiagnosisStatus,
   type ControlCheckErrorCode,
   type ControlCheckMaterialClaim,
+  type ControlCheckObservedByteCoverage,
   type VerificationControlCheck as VerificationControlCheckType,
   type VerificationControlCheckOutcome,
 } from "@deepsonar/shared-types";
@@ -352,6 +353,7 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
         revision_matched: null,
         distinct_from_primary: null,
         observed_content_distinct_from_primary: null,
+        observed_byte_coverage: "none",
         claim_consistent: null,
         observed_content_digests: {},
         reused_artifact_uris: [],
@@ -381,6 +383,7 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
           revision_matched: null,
           distinct_from_primary: null,
           observed_content_distinct_from_primary: null,
+          observed_byte_coverage: "none",
           claim_consistent: null,
           observed_content_digests: {},
           reused_artifact_uris: [],
@@ -403,6 +406,7 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
         revision_matched: null,
         distinct_from_primary: null,
         observed_content_distinct_from_primary: null,
+        observed_byte_coverage: "none",
         claim_consistent: null,
         observed_content_digests: {},
         reused_artifact_uris: [],
@@ -428,6 +432,7 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
         revision_matched: null,
         distinct_from_primary: null,
         observed_content_distinct_from_primary: null,
+        observed_byte_coverage: "none",
         claim_consistent: false,
         observed_content_digests: {},
         reused_artifact_uris: [],
@@ -549,50 +554,88 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
     }
   }
 
-  // 4. 严格分离三件事：
-  //    (a) 可信留存引用是否指向同一记录（仅 URI 相同触发 control_artifact_reused_from_primary）；
-  //    (b) 两边宿主实测字节摘要是否相同（仅双方均有宿主实测摘要时比较；不同记录但实测相同触发 control_artifact_content_identical）；
-  //    (c) 任一侧无宿主实测字节时，实测字节差异性保持 null（未核验），绝不把「声明摘要」冒充「实测摘要」或误判复用。
+  // 4. 严格分离三件事，且绝不把空集合或仅测到子集当成「全部不同」：
+  //    (a) 可信留存引用是否指向同一记录（发现同 URI 即置 false 并报 control_artifact_reused_from_primary；
+  //        仅当来源有效且主/对照两边全部声明附件均已可信定位且无重叠时才置 true，缺主附件/来源失效/部分未定位一律保持 null）；
+  //    (b) 两边宿主实测字节摘要是否相同（发现实测摘要重叠即置 false，非同 URI 时报 control_artifact_content_identical；
+  //        仅当两边全部声明附件均有实测字节且无重叠时才置 true，否则保持 null）；
+  //    (c) observed_byte_coverage 明确区分 all（两边全部附件均有实测字节）/ partial（仅测到子集）/ none（无实测字节）。
   const primaryRefs = parseArtifactRefViews(verification.artifact_refs);
-  const primaryUris = new Set<string>();
+  const primaryDeclaredUris = new Set<string>();
   for (const ref of primaryRefs) {
     const normUri = normalizeControlArtifactUri(ref.uri, input.jobId);
-    if (normUri) primaryUris.add(normUri);
+    if (normUri) primaryDeclaredUris.add(normUri);
   }
+  const primaryObservedByNormUri = new Map<string, string>();
   const primaryObservedShas = new Set<string>();
-  if (input.primaryObservedDigests) {
+  if (effectiveSourceValid && input.primaryObservedDigests) {
     for (const [uri, digest] of Object.entries(input.primaryObservedDigests)) {
       const normUri = normalizeControlArtifactUri(uri, input.jobId);
-      if (normUri) primaryUris.add(normUri);
       const normSha = normalizeControlArtifactSha256(digest);
-      if (normSha) primaryObservedShas.add(normSha);
+      if (normUri) primaryDeclaredUris.add(normUri);
+      if (normUri && normSha) {
+        primaryObservedByNormUri.set(normUri, normSha);
+        primaryObservedShas.add(normSha);
+      }
     }
   }
+
+  const controlObservedByNormUri = new Map<string, string>();
+  const controlObservedShas = new Set<string>();
+  if (effectiveSourceValid) {
+    for (const ref of controlRefs) {
+      const observedSha = observedDigests[ref.uri] ?? null;
+      const normUri = normalizeControlArtifactUri(ref.uri, input.jobId);
+      if (normUri && observedSha) {
+        controlObservedByNormUri.set(normUri, observedSha);
+        controlObservedShas.add(observedSha);
+      }
+    }
+  }
+
+  const primaryAllLocated =
+    effectiveSourceValid &&
+    primaryRefs.length > 0 &&
+    primaryRefs.every((ref) => {
+      const normUri = normalizeControlArtifactUri(ref.uri, input.jobId);
+      return Boolean(normUri && primaryObservedByNormUri.has(normUri));
+    });
+  const controlAllLocated =
+    effectiveSourceValid &&
+    controlRefs.length > 0 &&
+    retainedBytesVerified &&
+    controlRefs.every((ref) => {
+      const normUri = normalizeControlArtifactUri(ref.uri, input.jobId);
+      return Boolean(normUri && controlObservedByNormUri.has(normUri));
+    });
+  const bothFullyObserved = primaryAllLocated && controlAllLocated;
+
+  const observedByteCoverage: ControlCheckObservedByteCoverage = bothFullyObserved
+    ? "all"
+    : primaryObservedByNormUri.size > 0 || controlObservedByNormUri.size > 0
+      ? "partial"
+      : "none";
 
   const reusedUris: string[] = [];
   let distinctFromPrimary: boolean | null = null;
   if (controlRefs.length > 0) {
     for (const ref of controlRefs) {
       const normUri = normalizeControlArtifactUri(ref.uri, input.jobId);
-      const isSameUri = Boolean(normUri && primaryUris.has(normUri));
+      const isSameUri = Boolean(normUri && primaryDeclaredUris.has(normUri));
       if (isSameUri && !reusedUris.includes(ref.uri)) {
         reusedUris.push(ref.uri);
       }
     }
-    distinctFromPrimary = reusedUris.length === 0;
     if (reusedUris.length > 0) {
+      distinctFromPrimary = false;
       pushError(
         "control_artifact_reused_from_primary",
         `主测试与对照检查指向同一留存记录 URI（${reusedUris.join("、")}），无法视为独立对照附件。`,
       );
-    }
-  }
-
-  const controlObservedShas = new Set<string>();
-  if (effectiveSourceValid) {
-    for (const ref of controlRefs) {
-      const observedSha = observedDigests[ref.uri] ?? null;
-      if (observedSha) controlObservedShas.add(observedSha);
+    } else if (bothFullyObserved) {
+      distinctFromPrimary = true;
+    } else {
+      distinctFromPrimary = null;
     }
   }
 
@@ -604,12 +647,18 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
         identicalObservedShas.push(sha);
       }
     }
-    observedContentDistinctFromPrimary = identicalObservedShas.length === 0;
-    if (identicalObservedShas.length > 0 && reusedUris.length === 0) {
-      pushError(
-        "control_artifact_content_identical",
-        `对照留存附件与主测试为不同记录，但两边宿主实测字节摘要相同（SHA-256：${identicalObservedShas.map((s) => `${s.slice(0, 16)}…`).join("、")}），内容相同不证明独立执行。`,
-      );
+    if (identicalObservedShas.length > 0) {
+      observedContentDistinctFromPrimary = false;
+      if (reusedUris.length === 0) {
+        pushError(
+          "control_artifact_content_identical",
+          `对照留存附件与主测试为不同记录，但两边宿主实测字节摘要相同（SHA-256：${identicalObservedShas.map((s) => `${s.slice(0, 16)}…`).join("、")}），内容相同不证明独立执行。`,
+        );
+      }
+    } else if (bothFullyObserved) {
+      observedContentDistinctFromPrimary = true;
+    } else {
+      observedContentDistinctFromPrimary = null;
     }
   }
 
@@ -633,13 +682,15 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
     retainedBytesVerified &&
     revisionMatched === true &&
     distinctFromPrimary === true &&
-    observedContentDistinctFromPrimary !== false;
+    observedContentDistinctFromPrimary === true;
 
   const status: ControlCheckDiagnosisStatus = "insufficient_evidence";
   let summary: string;
   if (!integrityReady) {
     if (reusedUris.length === 0 && observedContentDistinctFromPrimary === false) {
       summary = "对照留存附件与主测试为不同记录，但两边宿主实测字节相同，内容相同不证明独立执行；当前保持证据不足（not_attested）。";
+    } else if (effectiveSourceValid && retainedBytesVerified && revisionMatched === true && !bothFullyObserved) {
+      summary = "主测试或对照缺少全部可定位留存附件（未覆盖全部字节，无法核验引用记录独立性与全部实测字节差异），且无独立结论来源（not_attested），保持证据不足。";
     } else {
       summary = "对照检查未通过留存字节、目标修订或引用记录独立性核验，当前归为证据不足（未获独立执行结论与宿主认证 not_attested）。";
     }
@@ -647,8 +698,6 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
     summary = "对照留存字节与目标修订核验通过，但材料声明存在自相矛盾；且无独立结论来源，保持证据不足（not_attested）。";
   } else if (control.outcome === "inconclusive") {
     summary = "Agent 声明对照检查无定论（inconclusive），且无独立结论来源，保持证据不足（not_attested）。";
-  } else if (observedContentDistinctFromPrimary === null) {
-    summary = "对照引用记录独立且声明自洽，但主/对照两边实测字节差异未核验且缺少独立结论来源（not_attested），保持证据不足。";
   } else {
     summary = "留存字节、目标修订、引用独立性与声明自洽性检查已通过，但当前缺少独立结论来源（execution_assurance=not_attested），不将提交方自报 outcome 升格为独立对照结论，保持证据不足。";
   }
@@ -662,6 +711,7 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
       revision_matched: revisionMatched,
       distinct_from_primary: distinctFromPrimary,
       observed_content_distinct_from_primary: observedContentDistinctFromPrimary,
+      observed_byte_coverage: observedByteCoverage,
       claim_consistent: claimConsistent,
       observed_content_digests: observedDigests,
       reused_artifact_uris: reusedUris,
