@@ -485,6 +485,6 @@ transfer 域校验格式、hash、版本/计数、项目 scope、路径与 prove
 
 - **管理只读 API**：
   - `GET /canvases/{id}/coverage`（`tasks:read` 与同项目 `projectScopeAllows` 校验）按 `status` / `surface_kind` 与 `limit` / `offset` 分页读取 `canvas_coverage_items` 及全画布五态计数汇总（含 `summary`、`filtered_total` 与当前页 `items`）。
-  - `GET /canvases/{id}/surface-traffic`（`tasks:read` 与同项目校验，#1698）仅读取本画布同项目未软删除的 `traffic_class=target` 记录，在服务端剥离 query/fragment/userinfo/矩阵令牌并将数字/UUID/长十六进制/高熵令牌路径段归一化为 `{id}`，按 `(host, normalized_path)` 聚合观测次数、HTTP 方法、状态码分类与最近观测时间，绝不回写 `canvas_coverage_items` 或泄露原始 query/Header/Cookie/Token/正文。
+  - `GET /canvases/{id}/surface-traffic`（`tasks:read` 与同项目校验，#1698）仅读取本画布同项目未软删除的 `traffic_class=target` 记录，仅对命中本画布已确认公开覆盖模板（`canvas_coverage_items`）的观测按模板路径输出观测次数、HTTP 方法、状态码分类与最近观测时间（不回显请求段原文）；未命中已知公开模板的未知路径仅汇总为粗粒度 `unmatched_observations` / `unmatched_summary`，绝不展开为叶节点、筛选值或分组键，绝不回写 `canvas_coverage_items` 或泄露原始 query/Header/Cookie/Token/正文。
 - **Control API**：`list_coverage_frontier`（只读）与 `upsert_coverage_items`（事务内行锁迁移、跨画布 `evidence_fact_id` 校验并写 `coverage` 语义事件；均禁止携带 `canvas_id` / `project_id`，`verify`/`report` 系统角色不含写入权限）；`emit_fact` 支持可选严格字段 `preconditions`（身份、角色、环境、请求上下文、阻塞原因、未测维度），非法/空对象返回可修正 `RepairFeedback`，并在 Artifact 与图投影透传。
 - **Plan v2 与完成门**：`CompletionPolicy.convergence_mode` 支持 `reachability`（默认）与 `coverage`（随用户 CAS 锁定）；`coverage` 模式下未清零且预算未耗尽时，Hub `complete` 返回 `coverage_frontier_incomplete` 与固定结构五态汇总（不泄露自由文本，不绕过 `goal_review` 与 `Verify`）。暴露面树视图（前端「研究地图」页签内 `?map=surface`）严格保持只读分层，细粒度权限分裂（仅有 `tasks:read` 无 `findings:read`）时隐藏 Finding 节点与数量，遇撤权或 401/403 立即清空已加载数据并丢弃晚到响应。
