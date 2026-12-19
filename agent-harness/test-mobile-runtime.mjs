@@ -307,14 +307,14 @@ if (apkMissing.status !== 127) {
 
 const mobileRuntime = JSON.parse(readFileSync(join(root, "agent-harness/mobile-runtime.json"), "utf8"));
 const droidascPin = mobileRuntime.managed?.pip?.droidasc;
-if (droidascPin?.version !== "0.1.1.post1" || droidascPin?.license !== "Apache-2.0") {
-  throw new Error(`mobile-runtime.json must pin installable droidasc 0.1.1.post1 Apache-2.0, got ${JSON.stringify(droidascPin)}`);
+if (droidascPin?.version !== "0.1.2.post6" || droidascPin?.license !== "Apache-2.0") {
+  throw new Error(`mobile-runtime.json must pin installable droidasc 0.1.2.post6 Apache-2.0, got ${JSON.stringify(droidascPin)}`);
 }
 if (!Array.isArray(droidascPin.capabilities) || !droidascPin.capabilities.includes("apk-xref-search")) {
   throw new Error(`droidasc capabilities must include apk-xref-search: ${JSON.stringify(droidascPin.capabilities)}`);
 }
 const mobileDockerfile = readFileSync(join(root, "deploy/Dockerfile.agent-mobile"), "utf8");
-if (!mobileDockerfile.includes("ARG DROIDASC_VERSION=0.1.1.post1") || !mobileDockerfile.includes("droidasc==${DROIDASC_VERSION}")) {
+if (!mobileDockerfile.includes("ARG DROIDASC_VERSION=0.1.2.post6") || !mobileDockerfile.includes("droidasc==${DROIDASC_VERSION}")) {
   throw new Error("Dockerfile.agent-mobile must pin and install droidasc==${DROIDASC_VERSION}");
 }
 if (!mobileDockerfile.includes("/opt/deepsonar/bin/droidasc")) {
