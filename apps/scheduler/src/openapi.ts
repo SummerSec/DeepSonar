@@ -3501,6 +3501,24 @@ const OPS: Op[] = [
   },
   {
     method: "get",
+    path: "/canvases/{id}/surface-traffic",
+    summary: "暴露面树只读脱敏流量路径聚合（#1698）",
+    description:
+      "仅查询当前画布同项目下未软删除的 traffic_class=target 记录，只消费带显式公开依据的可信路由模板（普通 canvas_coverage_items 不充当公开模板来源；尚无此类来源时仅返回粗粒度合计 unmatched_observations / unmatched_summary 与空 items）；HTTP 方法仅返回固定标准枚举，其余一律合并为 OTHER；绝不回显原始请求段、未知方法、query、Header、Cookie、Token 或正文，绝不回写 canvas_coverage_items。",
+    scope: "tasks:read",
+    tags: ["TrafficAudit"],
+    query: {
+      limit: { type: "integer", minimum: 1, maximum: 1000, default: 500 },
+    },
+    responses: {
+      "200": { description: "脱敏归一化后的目标流量路径聚合列表（只读）" },
+      "400": { description: "画布 ID 或查询参数非法" },
+      "403": { description: "权限不足或跨项目访问被拒绝" },
+      "404": { description: "画布不存在" },
+    },
+  },
+  {
+    method: "get",
     path: "/canvases/{id}/traffic",
     summary: "任务视角网络流量证据",
     description: "汇总任务及其子 Job 的授权可见网络流量记录与采集会话状态，区分未观察到流量与未接入/不完整/失败；支持按 job_id/job_ids、attempt_id/attempt_ids 多选筛选、sort_dir=asc|desc 排序（默认 desc）与按 (observed_at, seq, id) 的稳定 keyset 游标分页（cursor / next_cursor），并返回级联范围分面与可读名称。",
