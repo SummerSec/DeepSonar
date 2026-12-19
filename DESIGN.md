@@ -98,13 +98,13 @@ Project 1 ── * finding dedupe clusters
 | 实体 | 当前语义 |
 | --- | --- |
 | `Project` | 资产范围、配置、凭据绑定与项目级权限边界。 |
-| `Canvas` | 一任务一画布；`kind=standard` 为普通任务，`kind=compose` 为带冻结 Finding 种子的组合任务。 |
+| `Canvas` | 一任务一画布；`kind=standard` 为普通任务，`kind=compose` 为带冻结 Finding 种子的组合任务（支持在任务发现与项目发现显式勾选 2–8 条发现按需预填串链组合表单，不自动执行且不阻断普通任务默认 `complete`，#1699）。 |
 | `Intent` | Hub 对下一步工作的提案：角色/能力、完整 prompt、引用节点、预算与可选运行时镜像。 |
 | `Job` | 一次受调度的沙箱执行（Hub、工作角色、Verify 或 Report）；状态由 Scheduler 判定。 |
 | `Attempt` | Job 的一次领取与执行尝试；持有快照身份、沙箱身份、取消标记与效果账本。 |
 | `Artifact` | 版本化内部写入真相，保存 kind、schema version、claims、evidence、relations 与 provenance。 |
 | `Fact` | 工作角色提交的结构化观察或验证证据；拥有独立的 `verification_status`。 |
-| `Finding` | Artifact 的可查询安全投影，保留 profile、category、severity、scoring、tags、`evidence_refs` 等领域字段。 |
+| `Finding` | Artifact 的可查询安全投影，保留 profile、category、severity、scoring、tags、`evidence_refs` 等领域字段；复合 Finding 可通过可选 `derived_from_finding_ids`（1–8 条同画布或当前 compose 冻结种子 UUID）在事务内写入 `artifact_relations('derived_from')` 与同画布 `canvas_edges('derived_from')`，绝不改写来源 Finding 状态，独立进入 Fact-first Verify（#1699）。 |
 | `Finding research` | 对 Finding 做语义去重、canonical anchor 与相对优先级；不改变技术验证与报告门禁。 |
 | `Report` | Task Report 与 Finding Report 均为冻结输入后的版本化 Projection；SARIF 仅作为人类交付导出投影。 |
 
