@@ -3,8 +3,20 @@ import { HUMAN_MESSAGE_ACTIVE_STATUSES, isPendingHumanIntervention } from "../hu
 
 export interface GroupChatMember {
   jobId: string;
+  parentJobId: string | null;
   nodeId: string | null;
+  /** 同一角色（Hub 或同类 Worker）按创建顺序的 1-based 序号。 */
+  sequence: number;
+  /** 所属轮次编号（与对应 Hub 的 sequence 一致）；未归属任何已加载 Hub 轮次时为 null。 */
+  roundNumber: number | null;
+  /** 所属轮次 Hub 的 jobId；未归属时为 null。 */
+  roundHubJobId: string | null;
+  /** 稳定的顺序提及标识：Hub 为 hub-1/hub-2，Worker 为 explore-1/audit-2。 */
   handle: string;
+  /** 不含序号的规范角色标识（如 hub / explore / audit）。 */
+  baseHandle: string;
+  /** 面向界面的统一展示名称：Hub 为 "Hub #1"，Worker 为 "@explore-1"。 */
+  label: string;
   displayName: string;
   role: string;
   jobType: string;
@@ -16,6 +28,32 @@ export interface GroupChatMember {
   model?: string | null;
   lastAction?: string | null;
   createdAt: string;
+}
+
+export interface GroupChatRound {
+  key: string;
+  roundNumber: number;
+  hub: GroupChatMember;
+  workers: GroupChatMember[];
+  members: GroupChatMember[];
+  active: boolean;
+  activeCount: number;
+  waitingHumanCount: number;
+  failedCount: number;
+  cancelledCount: number;
+  createdAt: string;
+}
+
+export interface GroupChatRoundPartition {
+  activeRounds: GroupChatRound[];
+  endedRounds: GroupChatRound[];
+  ungroupedActive: GroupChatMember[];
+  ungroupedEnded: GroupChatMember[];
+}
+
+export interface GroupChatRoundStatusSummary {
+  text: string;
+  tone: "running" | "warn" | "danger" | "success" | "neutral";
 }
 
 export type GroupChatMentionResolution = {
@@ -104,6 +142,14 @@ function sanitizeHandle(raw: string): string {
   return cleaned || "agent";
 }
 
+function compareJobsChronological(a: Pick<JobSummary, "created_at" | "id">, b: Pick<JobSummary, "created_at" | "id">): number {
+  return a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id);
+}
+
+function compareMembersChronological(a: Pick<GroupChatMember, "createdAt" | "jobId">, b: Pick<GroupChatMember, "createdAt" | "jobId">): number {
+  return a.createdAt.localeCompare(b.createdAt) || a.jobId.localeCompare(b.jobId);
+}
+
 function rankMember(job: JobSummary): number {
   const isHub = job.type === "hub_reason";
   const active = HUMAN_MESSAGE_ACTIVE_STATUSES.has(job.status);
@@ -114,7 +160,54 @@ function rankMember(job: JobSummary): number {
   return 4;
 }
 
-/** 构造任务群聊成员列表：Hub 置顶，其次待人工/运行中 Worker，最后已结束成员；同名角色自动消歧。 */
+function rankWorkerWithinRound(member: GroupChatMember): number {
+  if (member.waitingHuman) return 0;
+  if (member.active) return 1;
+  return 2;
+}
+
+function resolveMemberRoundHubId(
+  job: JobSummary,
+  jobById: ReadonlyMap<string, JobSummary>,
+  hubJobsChrono: readonly JobSummary[],
+): string | null {
+  if (job.type === "hub_reason") return job.id;
+  let current: JobSummary | undefined = job;
+  let missingParent = false;
+  const visited = new Set<string>([job.id]);
+  while (current?.parent_job_id) {
+    const parentId = current.parent_job_id;
+    if (visited.has(parentId)) {
+      missingParent = true;
+      break;
+    }
+    visited.add(parentId);
+    const parent = jobById.get(parentId);
+    if (!parent) {
+      missingParent = true;
+      break;
+    }
+    if (parent.type === "hub_reason") return parent.id;
+    current = parent;
+  }
+  if (missingParent || hubJobsChrono.length === 0) return null;
+  let matchedHubId: string | null = null;
+  for (const hub of hubJobsChrono) {
+    if (hub.created_at.localeCompare(job.created_at) <= 0) {
+      matchedHubId = hub.id;
+    } else {
+      break;
+    }
+  }
+  return matchedHubId;
+}
+
+/**
+ * 构造任务群聊成员列表：
+ * - 按创建顺序为 Hub（Hub #1/#2…）与各类 Agent（@explore-1/@audit-2…）分配稳定递增数字序号；
+ * - 经由 parent_job_id 链（无 parent_job_id 时回退至前置 Hub 时间窗）归属到对应轮次；
+ * - 返回列表保持 Hub 置顶、活跃优先、较新在前，供 @ 路由与默认目标选择复用。
+ */
 export function buildGroupChatMembers(
   jobs: readonly JobSummary[],
   nodes: readonly CanvasNode[],
@@ -127,34 +220,73 @@ export function buildGroupChatMembers(
     if (!prev || node.node_type === "job") nodeByJobId.set(node.job_id, node);
   }
 
+  const chronological = [...jobs].sort(compareJobsChronological);
+  const jobById = new Map<string, JobSummary>();
+  const hubJobsChrono: JobSummary[] = [];
+  for (const job of chronological) {
+    jobById.set(job.id, job);
+    if (job.type === "hub_reason") hubJobsChrono.push(job);
+  }
+
+  const sequenceByBase = new Map<string, number>();
+  const usedHandles = new Set<string>();
+  const identityByJobId = new Map<string, {
+    role: string;
+    baseHandle: string;
+    sequence: number;
+    handle: string;
+    label: string;
+  }>();
+  const hubRoundByJobId = new Map<string, number>();
+
+  for (const job of chronological) {
+    const isHub = job.type === "hub_reason";
+    const role = isHub ? "Hub" : (job.role_name?.trim() || job.type);
+    const baseHandle = isHub ? "hub" : sanitizeHandle(role);
+    const sequence = (sequenceByBase.get(baseHandle) ?? 0) + 1;
+    sequenceByBase.set(baseHandle, sequence);
+    let handle = `${baseHandle}-${sequence}`;
+    if (usedHandles.has(handle)) {
+      let suffix = 2;
+      while (usedHandles.has(`${handle}-${suffix}`)) suffix += 1;
+      handle = `${handle}-${suffix}`;
+    }
+    usedHandles.add(handle);
+    if (isHub) hubRoundByJobId.set(job.id, sequence);
+    identityByJobId.set(job.id, {
+      role,
+      baseHandle,
+      sequence,
+      handle,
+      label: isHub ? `Hub #${sequence}` : `@${handle}`,
+    });
+  }
+
   const ordered = [...jobs].sort((a, b) => {
     const rankDiff = rankMember(a) - rankMember(b);
     if (rankDiff !== 0) return rankDiff;
-    return b.created_at.localeCompare(a.created_at);
+    return b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id);
   });
 
-  const usedHandles = new Set<string>();
   return ordered.map((job) => {
     const isHub = job.type === "hub_reason";
     const node = nodeByJobId.get(job.id) ?? null;
-    const role = isHub ? "Hub" : (job.role_name?.trim() || job.type);
-    const baseHandle = isHub ? "hub" : sanitizeHandle(role);
-    let handle = baseHandle;
-    if (usedHandles.has(handle)) {
-      handle = `${baseHandle}-${job.id.slice(0, 4).toLowerCase()}`;
-      let suffix = 2;
-      while (usedHandles.has(handle)) {
-        handle = `${baseHandle}-${suffix++}`;
-      }
-    }
-    usedHandles.add(handle);
+    const identity = identityByJobId.get(job.id)!;
+    const roundHubJobId = resolveMemberRoundHubId(job, jobById, hubJobsChrono);
+    const roundNumber = roundHubJobId ? (hubRoundByJobId.get(roundHubJobId) ?? null) : null;
     const lastActionRaw = node?.body_json?.last_progress as { message?: string } | undefined;
     return {
       jobId: job.id,
+      parentJobId: job.parent_job_id ?? null,
       nodeId: node?.id ?? null,
-      handle,
-      displayName: node?.title?.trim() || role,
-      role,
+      sequence: identity.sequence,
+      roundNumber,
+      roundHubJobId,
+      handle: identity.handle,
+      baseHandle: identity.baseHandle,
+      label: identity.label,
+      displayName: node?.title?.trim() || identity.role,
+      role: identity.role,
       jobType: job.type,
       status: job.status,
       active: HUMAN_MESSAGE_ACTIVE_STATUSES.has(job.status),
@@ -168,12 +300,88 @@ export function buildGroupChatMembers(
   });
 }
 
+const FAILED_JOB_STATUSES = new Set(["failed", "timeout", "orphan"]);
+
+/** 将成员按 Hub 轮次聚合并切分为「活跃轮次」与「历史轮次」，长任务历史轮次默认可整轮折叠。 */
+export function buildGroupChatRounds(members: readonly GroupChatMember[]): GroupChatRoundPartition {
+  const hubs = members.filter((member) => member.isHub);
+  const hubIds = new Set(hubs.map((hub) => hub.jobId));
+  const workersByHubId = new Map<string, GroupChatMember[]>();
+  const ungrouped: GroupChatMember[] = [];
+
+  for (const member of members) {
+    if (member.isHub) continue;
+    if (member.roundHubJobId && hubIds.has(member.roundHubJobId)) {
+      const bucket = workersByHubId.get(member.roundHubJobId);
+      if (bucket) bucket.push(member);
+      else workersByHubId.set(member.roundHubJobId, [member]);
+    } else {
+      ungrouped.push(member);
+    }
+  }
+
+  const rounds: GroupChatRound[] = hubs.map((hub) => {
+    const workers = [...(workersByHubId.get(hub.jobId) ?? [])].sort(
+      (a, b) => rankWorkerWithinRound(a) - rankWorkerWithinRound(b) || compareMembersChronological(a, b),
+    );
+    const roundMembers = [hub, ...workers];
+    let activeCount = 0;
+    let waitingHumanCount = 0;
+    let failedCount = 0;
+    let cancelledCount = 0;
+    for (const member of roundMembers) {
+      if (member.active) activeCount += 1;
+      if (member.waitingHuman) waitingHumanCount += 1;
+      if (FAILED_JOB_STATUSES.has(member.status)) failedCount += 1;
+      if (member.status === "cancelled") cancelledCount += 1;
+    }
+    return {
+      key: `round:${hub.jobId}`,
+      roundNumber: hub.roundNumber ?? hub.sequence,
+      hub,
+      workers,
+      members: roundMembers,
+      active: activeCount > 0,
+      activeCount,
+      waitingHumanCount,
+      failedCount,
+      cancelledCount,
+      createdAt: hub.createdAt,
+    };
+  });
+
+  const activeRounds = rounds
+    .filter((round) => round.active)
+    .sort((a, b) => b.roundNumber - a.roundNumber);
+  const endedRounds = rounds
+    .filter((round) => !round.active)
+    .sort((a, b) => b.roundNumber - a.roundNumber);
+
+  const ungroupedActive = ungrouped
+    .filter((member) => member.active)
+    .sort((a, b) => rankWorkerWithinRound(a) - rankWorkerWithinRound(b) || compareMembersChronological(a, b));
+  const ungroupedEnded = ungrouped
+    .filter((member) => !member.active)
+    .sort(compareMembersChronological);
+
+  return { activeRounds, endedRounds, ungroupedActive, ungroupedEnded };
+}
+
+/** 生成轮次折叠行右侧的紧凑状态摘要。 */
+export function formatRoundStatusSummary(round: GroupChatRound): GroupChatRoundStatusSummary {
+  if (round.waitingHumanCount > 0) return { text: `${round.waitingHumanCount} 待人工`, tone: "warn" };
+  if (round.activeCount > 0) return { text: `${round.activeCount} 活跃`, tone: "running" };
+  if (round.failedCount > 0) return { text: `${round.failedCount} 异常`, tone: "danger" };
+  if (round.cancelledCount > 0) return { text: `${round.cancelledCount} 取消`, tone: "neutral" };
+  return { text: "已完成", tone: "success" };
+}
+
 /**
  * 解析群聊输入框的 `@目标` 路由规则：
  * - 不带 `@`：默认发给 Hub（Hub 处于 waiting_human 时自动走人工请求绑定；无活跃 Hub 时由后端自动唤醒）
- * - `@hub`：发给 Hub（waiting_human 时同样走请求绑定）
+ * - `@hub` / `@hub-<序号>`：发给 Hub（waiting_human 时同样走请求绑定）
  * - `@all` / `@everyone` / `@所有人`：显式拒绝，避免打断全部并行 Worker
- * - `@<活跃成员handle>`：定向注入该成员（waiting_human 走请求绑定）
+ * - `@<成员handle>`（如 `@explore-1`）或唯一活跃的 `@<角色>`（如 `@explore`）：定向注入该成员（waiting_human 走请求绑定）
  */
 export function parseGroupChatMention(
   rawText: string,
@@ -216,7 +424,36 @@ export function parseGroupChatMention(
       error: null,
     };
   }
-  const found = members.find((member) => member.handle.toLowerCase() === lower);
+  let found = members.find((member) => member.handle.toLowerCase() === lower);
+  if (!found) {
+    const roleMatches = members.filter((member) => !member.isHub && member.baseHandle.toLowerCase() === lower);
+    if (roleMatches.length > 0) {
+      const activeRoleMatches = roleMatches
+        .filter((member) => member.active)
+        .sort(compareMembersChronological);
+      if (activeRoleMatches.length === 1) {
+        found = activeRoleMatches[0];
+      } else if (activeRoleMatches.length > 1) {
+        return {
+          target: null,
+          member: null,
+          body: rest,
+          mentionToken,
+          error: `存在多个活跃 ${mentionToken} 成员，请指定 ${activeRoleMatches.map((m) => `@${m.handle}`).join("、")}。`,
+        };
+      } else if (roleMatches.length === 1) {
+        found = roleMatches[0];
+      } else {
+        return {
+          target: null,
+          member: roleMatches[0] ?? null,
+          body: rest,
+          mentionToken,
+          error: `${mentionToken} 相关成员均已结束，无法定向注入；请改为发给 Hub 或选择活跃成员。`,
+        };
+      }
+    }
+  }
   if (!found) {
     return {
       target: null,
@@ -317,7 +554,7 @@ export function describeHumanMessageTargetStage(input: {
   const paused = Boolean(input.canvasPaused || input.message.canvas_paused);
   const pausedSuffix = paused ? "（任务已暂停）" : "";
   const isHub = input.targetMember ? input.targetMember.isHub : input.message.target_kind === "hub";
-  const prefix = isHub ? "Hub" : (input.targetMember ? `@${input.targetMember.handle}` : "目标成员");
+  const prefix = input.targetMember ? input.targetMember.label : (isHub ? "Hub" : "目标成员");
   const status = input.targetMember?.status ?? "pending";
   if (status === "pending") {
     return paused
@@ -331,7 +568,7 @@ export function describeHumanMessageTargetStage(input: {
     return { label: `${prefix} 准备沙箱中${pausedSuffix}`, tone: "waiting", openLabel: isHub ? "查看 Hub 实时流" : "查看成员实时流", active: true };
   }
   if (status === "running") {
-    return { label: `${isHub ? "Hub 思考运行中" : `${prefix} 运行中`}${pausedSuffix}`, tone: "active", openLabel: isHub ? "查看 Hub 实时流" : "查看成员实时流", active: true };
+    return { label: `${isHub ? `${prefix} 思考运行中` : `${prefix} 运行中`}${pausedSuffix}`, tone: "active", openLabel: isHub ? "查看 Hub 实时流" : "查看成员实时流", active: true };
   }
   if (status === "waiting_human") {
     return { label: `${prefix} 等待人工回复${pausedSuffix}`, tone: "waiting", openLabel: isHub ? "查看 Hub 实时流" : "查看成员实时流", active: true };
@@ -360,8 +597,7 @@ export function buildGroupChatTimeline(input: {
   for (const m of input.members) memberByJobId.set(m.jobId, m);
   const labelForJob = (jobId: string | null | undefined, fallback?: string | null): string => {
     if (jobId && memberByJobId.has(jobId)) {
-      const m = memberByJobId.get(jobId)!;
-      return m.isHub ? "Hub" : `@${m.handle}`;
+      return memberByJobId.get(jobId)!.label;
     }
     return fallback?.trim() || "Agent";
   };
@@ -375,7 +611,7 @@ export function buildGroupChatTimeline(input: {
       id: `human:${msg.id}`,
       at: msg.planned_at,
       sender: "人工",
-      targetLabel: msg.target_kind === "hub" ? "Hub" : labelForJob(msg.target_job_id, "运行节点"),
+      targetLabel: targetMember ? targetMember.label : (msg.target_kind === "hub" ? "Hub" : labelForJob(msg.target_job_id, "运行节点")),
       targetJobId: msg.target_job_id ?? null,
       targetStage: describeHumanMessageTargetStage({
         message: msg,

@@ -1254,7 +1254,7 @@ export function TaskCanvasPage() {
           </div>
         )}
 
-        {tab === "chat" && (<div className={`${taskWorkbenchListPaneClass()} min-h-0 min-w-0 w-full overflow-hidden`}><TaskGroupChat canvasId={canvasId} projectId={projectId ?? null} jobs={jobs} nodes={nodes} findingIdByNodeId={findingIdByNodeId} executionPaused={executionPaused} onOpenJob={(id) => setQuery("job", id)} onOpenFinding={(id) => setQuery("finding", id)} onOpenFact={(id) => setFactQuery("fact", id)} onMessageCreated={(msg) => { refreshJobsRef.current(); flash(msg?.canvas_paused || executionPaused ? "消息已写入投递账本（当前任务处于暂停状态，实际投递以账本为准）" : "消息已写入投递账本"); }} /></div>)}
+        {tab === "chat" && (<div className={`${taskWorkbenchListPaneClass()} min-h-0 min-w-0 w-full overflow-hidden`}><TaskGroupChat canvasId={canvasId} projectId={projectId ?? null} jobs={jobs} nodes={nodes} findingIdByNodeId={findingIdByNodeId} executionPaused={executionPaused} hasMoreJobs={jobsHasMore} loadingMoreJobs={jobsPage.loading} loadMoreJobsError={jobsPageError} onLoadMoreJobs={() => void loadMoreJobs()} onOpenJob={(id) => setQuery("job", id)} onOpenFinding={(id) => setQuery("finding", id)} onOpenFact={(id) => setFactQuery("fact", id)} onMessageCreated={(msg) => { refreshJobsRef.current(); flash(msg?.canvas_paused || executionPaused ? "消息已写入投递账本（当前任务处于暂停状态，实际投递以账本为准）" : "消息已写入投递账本"); }} /></div>)}
         {tab === "report" && (
           <div className={`${taskWorkbenchListPaneClass()} min-h-0 overflow-hidden`}>
             <ReportPanel canvasId={canvasId} projectId={projectId} onOpenFinding={(findingId) => setQuery("finding", findingId)} />

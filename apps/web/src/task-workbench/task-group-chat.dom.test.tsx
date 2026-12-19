@@ -218,7 +218,7 @@ test("#1633 暂停时给已有活跃成员和 Hub 发消息分别报告事实口
   assert.match(textAfterHub, /消息已保存至 Hub（尚未注入，尚未获 Agent 确认）/);
   assert.match(textAfterHub, /当前任务处于暂停状态，目标当前无活跃运行，实际投递结果以队列与账本状态为准/);
   assert.doesNotMatch(textAfterHub, /恢复执行后将自动启动/);
-  assert.match(textAfterHub, /Hub 待调度（任务已暂停）/);
+  assert.match(textAfterHub, /Hub #2 待调度（任务已暂停）/);
   assert.equal(onMessageCreatedCount, 2);
 });
 
@@ -538,15 +538,15 @@ test("#1633 TaskCanvasPage 群聊发消息仅触发单次 jobs 刷新，且早�
     postSendJobs.resolve({ items: [awakenedHub, archivedHub], after: null, has_more: false, next_cursor: null });
     await Promise.resolve();
   });
-  assert.match(container.textContent ?? "", /Hub准备环境/);
-  assert.match(container.textContent ?? "", /Hub 准备沙箱中/);
+  assert.match(container.textContent ?? "", /Hub #2准备环境/);
+  assert.match(container.textContent ?? "", /Hub #2 准备沙箱中/);
 
   await act(async () => {
     slowPollJobs.resolve({ items: [archivedHub], after: null, has_more: false, next_cursor: null });
     await Promise.resolve();
   });
-  assert.match(container.textContent ?? "", /Hub准备环境/, "晚到的旧 jobs 轮询响应不得回退新唤醒 Hub 状态");
-  assert.match(container.textContent ?? "", /Hub 准备沙箱中/, "晚到的旧 jobs 轮询响应不得回退消息卡片上的新 Hub 阶段");
+  assert.match(container.textContent ?? "", /Hub #2准备环境/, "晚到的旧 jobs 轮询响应不得回退新唤醒 Hub 状态");
+  assert.match(container.textContent ?? "", /Hub #2 准备沙箱中/, "晚到的旧 jobs 轮询响应不得回退消息卡片上的新 Hub 阶段");
 });
 
 test("#1670 Hub 处于 waiting_human 时，群聊直接发送或点击 @回复此请求 必须携带权威 request_id 和 expected_revision", async (t) => {
@@ -1051,4 +1051,105 @@ test("#1670 首次读取 A 尚未返回时同 Job 切到 B 且 B 先返回，必
     body: "写给问题 A 的草稿",
     attachment_version_ids: ["ver-1"],
   });
+});
+
+test("群聊成员栏按轮次聚合 Hub 与派生 Agent，不活跃历史轮次默认折叠并按数字顺序区分成员", async (t) => {
+  const { container, root, TaskGroupChat } = await setupDom(t);
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+
+  const jobs: JobSummary[] = [
+    makeJob({ id: "hub-1", type: "hub_reason", role_name: "Hub", status: "succeeded", created_at: "2026-12-14T10:00:00.000Z" }),
+    makeJob({ id: "exp-1", parent_job_id: "hub-1", type: "explore", role_name: "Explore", status: "succeeded", created_at: "2026-12-14T10:01:00.000Z" }),
+    makeJob({ id: "hub-2", type: "hub_reason", role_name: "Hub", status: "succeeded", created_at: "2026-12-14T10:10:00.000Z" }),
+    makeJob({ id: "aud-1", parent_job_id: "hub-2", type: "audit", role_name: "Audit", status: "failed", created_at: "2026-12-14T10:11:00.000Z" }),
+    makeJob({ id: "hub-3", type: "hub_reason", role_name: "Hub", status: "succeeded", created_at: "2026-12-14T10:20:00.000Z" }),
+    makeJob({ id: "aud-2", parent_job_id: "hub-3", type: "audit", role_name: "Audit", status: "running", created_at: "2026-12-14T10:21:00.000Z" }),
+  ];
+
+  Object.assign(api, {
+    canvasMessages: async () => ({ items: [], limit: 200 }),
+    canvasBroadcasts: async () => ({ items: [], limit: 500 }),
+    jobStreamPage: async () => ({
+      items: [],
+      next_cursor: null,
+      has_more: false,
+      visibility: "available",
+      live: false,
+      unpersisted: false,
+      truncated: false,
+      gap: false,
+    }),
+  });
+
+  await act(async () => {
+    root.render(createElement(TaskGroupChat, {
+      canvasId: "canvas-rounds",
+      projectId: "proj-1",
+      jobs,
+      nodes: [makeNode({ id: "n-aud-2", job_id: "aud-2", status: "running" })],
+      onOpenJob: () => {},
+    }));
+  });
+
+  const rail = container.querySelector('aside[aria-label="群聊成员栏"]') as HTMLElement;
+  assert.ok(rail, "成员栏必须渲染");
+
+  // 活跃轮次（第 3 轮）默认展开，包含 Hub #3 与 @audit-2
+  assert.match(rail.textContent ?? "", /第 3 轮/);
+  assert.match(rail.textContent ?? "", /Hub #3/);
+  assert.match(rail.textContent ?? "", /@audit-2/);
+
+  // 历史轮次（第 1、2 轮）默认整体折叠：不直接暴露 Hub #1 / Hub #2 / @explore-1 / @audit-1
+  assert.match(rail.textContent ?? "", /历史轮次 \(2 轮 · 4 成员\)/);
+  assert.doesNotMatch(rail.textContent ?? "", /Hub #1|Hub #2|@explore-1|@audit-1/);
+
+  // 展开历史轮次后，每轮先以单行折叠态呈现（避免多轮一次倾泻全部成员）
+  const historyToggle = Array.from(rail.querySelectorAll("button")).find((btn) =>
+    btn.textContent?.includes("历史轮次 (2 轮 · 4 成员)"),
+  ) as HTMLButtonElement;
+  assert.ok(historyToggle);
+  assert.equal(historyToggle.getAttribute("aria-expanded"), "false");
+  await act(async () => { historyToggle.click(); });
+  assert.equal(historyToggle.getAttribute("aria-expanded"), "true");
+  assert.match(rail.textContent ?? "", /第 2 轮/);
+  assert.match(rail.textContent ?? "", /第 1 轮/);
+  assert.match(rail.textContent ?? "", /1 异常/);
+  assert.doesNotMatch(rail.textContent ?? "", /Hub #2|@audit-1|Hub #1|@explore-1/);
+
+  // 点击展开第 2 轮：Hub #2 与该轮的 @audit-1 一起展开，第 1 轮仍保持折叠
+  const round2Toggle = Array.from(rail.querySelectorAll("button")).find((btn) =>
+    btn.getAttribute("aria-label")?.startsWith("第 2 轮"),
+  ) as HTMLButtonElement;
+  assert.ok(round2Toggle);
+  await act(async () => { round2Toggle.click(); });
+  assert.equal(round2Toggle.getAttribute("aria-expanded"), "true");
+  assert.match(rail.textContent ?? "", /Hub #2/);
+  assert.match(rail.textContent ?? "", /@audit-1/);
+  assert.doesNotMatch(rail.textContent ?? "", /Hub #1|@explore-1/);
+
+  // 点击进入 Hub #2 单聊，顶栏展示 Hub #2 与 第 2 轮 标识
+  const hub2Btn = Array.from(rail.querySelectorAll("button")).find((btn) =>
+    btn.textContent?.includes("Hub #2"),
+  ) as HTMLButtonElement;
+  assert.ok(hub2Btn);
+  await act(async () => { hub2Btn.click(); });
+  const mainHeader = container.querySelector(".ds-chat-header") as HTMLElement;
+  assert.match(mainHeader.textContent ?? "", /Hub #2/);
+  assert.match(mainHeader.textContent ?? "", /第 2 轮/);
+
+  // 第 3 轮全部结束后，所有轮次都自动折叠到历史轮次，不再残留展开的不活跃 Hub
+  const allEndedJobs = jobs.map((job) => ({ ...job, status: job.id === "aud-1" ? "failed" : "succeeded" }));
+  await act(async () => {
+    root.render(createElement(TaskGroupChat, {
+      canvasId: "canvas-rounds-done",
+      projectId: "proj-1",
+      jobs: allEndedJobs,
+      nodes: [],
+      onOpenJob: () => {},
+    }));
+  });
+  const doneRail = container.querySelector('aside[aria-label="群聊成员栏"]') as HTMLElement;
+  assert.match(doneRail.textContent ?? "", /暂无活跃轮次/);
+  assert.match(doneRail.textContent ?? "", /历史轮次 \(3 轮 · 6 成员\)/);
+  assert.doesNotMatch(doneRail.textContent ?? "", /Hub #1|Hub #2|Hub #3/);
 });
