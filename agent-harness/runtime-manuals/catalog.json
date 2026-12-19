@@ -144,19 +144,23 @@
           "commands": [
             "curl"
           ],
-          "usage_scenario": "Fetch an explicitly permitted HTTP resource or probe a local service.",
-          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists.",
+          "usage_scenario": "Fetch an explicitly permitted HTTP/HTTPS resource or probe a local service. Permitted egress sandboxes enable Egress transparent TLS fingerprint impersonation (default chrome via curl_cffi; metadata deepsonar.tls_intercept=true) unless opted out by DEEPSONAR_TRAFFIC_AUDIT_TLS_IMPERSONATE=off or a metadata_only project audit policy (allow_tls_decryption=false). When transparent TLS impersonation is active, control per-request upstream TLS/HTTP2 fingerprints with internal headers X-DeepSonar-TLS-Impersonate (chrome, firefox, safari, safari_ios, edge, chrome_android, tor, exact versions such as chrome154/firefox160/safari270, or off), X-DeepSonar-TLS-JA3 (5-field TLS 1.2 JA3 string starting with 771), X-DeepSonar-TLS-Akamai (4-field '|'-separated HTTP/2 fingerprint), and X-DeepSonar-TLS-Extra-FP (JSON object of curl_cffi ExtraFpDict keys). All X-DeepSonar-TLS-* headers are stripped before reaching the target; malformed custom headers return HTTP 400 JSON repair feedback without contacting the target.",
+          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists. Prefer X-DeepSonar-TLS-* headers on curl/HTTP requests instead of bypassing the Egress proxy.",
           "prerequisites": [
             "Use a frozen job workspace.",
             "Check the command version before relying on output."
           ],
-          "minimal_invocation": "curl --fail --silent --show-error http://127.0.0.1:8080/health",
+          "minimal_invocation": "curl --fail --silent --show-error -H 'X-DeepSonar-TLS-Impersonate: firefox160' https://127.0.0.1:8443/health",
           "common_parameters": [
             "--fail",
             "--silent",
             "--show-error",
             "--location",
-            "--output"
+            "--output",
+            "-H 'X-DeepSonar-TLS-Impersonate: <profile|off>'",
+            "-H 'X-DeepSonar-TLS-JA3: 771,...'",
+            "-H 'X-DeepSonar-TLS-Akamai: ...|...|...|...'",
+            "-H 'X-DeepSonar-TLS-Extra-FP: {...}'"
           ],
           "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
           "failure_handling": {
@@ -2279,19 +2283,23 @@
           "commands": [
             "curl"
           ],
-          "usage_scenario": "Fetch an explicitly permitted HTTP resource or probe a local service.",
-          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists.",
+          "usage_scenario": "Fetch an explicitly permitted HTTP/HTTPS resource or probe a local service. Permitted egress sandboxes enable Egress transparent TLS fingerprint impersonation (default chrome via curl_cffi; metadata deepsonar.tls_intercept=true) unless opted out by DEEPSONAR_TRAFFIC_AUDIT_TLS_IMPERSONATE=off or a metadata_only project audit policy (allow_tls_decryption=false). When transparent TLS impersonation is active, control per-request upstream TLS/HTTP2 fingerprints with internal headers X-DeepSonar-TLS-Impersonate (chrome, firefox, safari, safari_ios, edge, chrome_android, tor, exact versions such as chrome154/firefox160/safari270, or off), X-DeepSonar-TLS-JA3 (5-field TLS 1.2 JA3 string starting with 771), X-DeepSonar-TLS-Akamai (4-field '|'-separated HTTP/2 fingerprint), and X-DeepSonar-TLS-Extra-FP (JSON object of curl_cffi ExtraFpDict keys). All X-DeepSonar-TLS-* headers are stripped before reaching the target; malformed custom headers return HTTP 400 JSON repair feedback without contacting the target.",
+          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists. Prefer X-DeepSonar-TLS-* headers on curl/HTTP requests instead of bypassing the Egress proxy.",
           "prerequisites": [
             "Use a frozen job workspace.",
             "Check the command version before relying on output."
           ],
-          "minimal_invocation": "curl --fail --silent --show-error http://127.0.0.1:8080/health",
+          "minimal_invocation": "curl --fail --silent --show-error -H 'X-DeepSonar-TLS-Impersonate: firefox160' https://127.0.0.1:8443/health",
           "common_parameters": [
             "--fail",
             "--silent",
             "--show-error",
             "--location",
-            "--output"
+            "--output",
+            "-H 'X-DeepSonar-TLS-Impersonate: <profile|off>'",
+            "-H 'X-DeepSonar-TLS-JA3: 771,...'",
+            "-H 'X-DeepSonar-TLS-Akamai: ...|...|...|...'",
+            "-H 'X-DeepSonar-TLS-Extra-FP: {...}'"
           ],
           "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
           "failure_handling": {
@@ -4462,17 +4470,21 @@
           "commands": [
             "curl"
           ],
-          "usage_scenario": "Fetch an explicitly permitted HTTP resource or probe a local service.",
-          "selection_basis": "Use only for permitted egress or local endpoints.",
+          "usage_scenario": "Fetch an explicitly permitted HTTP/HTTPS resource or probe a local service. Permitted egress sandboxes enable Egress browser TLS impersonation (default chrome via curl_cffi) by default; control per-request upstream TLS/HTTP2 fingerprints with internal headers X-DeepSonar-TLS-Impersonate (chrome, firefox, safari, safari_ios, edge, chrome_android, tor, exact versions such as chrome154/firefox160/safari270, or off), X-DeepSonar-TLS-JA3 (5-field TLS 1.2 JA3 string starting with 771), X-DeepSonar-TLS-Akamai (4-field '|'-separated HTTP/2 fingerprint), and X-DeepSonar-TLS-Extra-FP (JSON object of curl_cffi ExtraFpDict keys). All X-DeepSonar-TLS-* headers are stripped before reaching the target; malformed custom headers return HTTP 400 JSON repair feedback without contacting the target.",
+          "selection_basis": "Use only for permitted egress or local endpoints. Prefer X-DeepSonar-TLS-* headers on curl/HTTP requests instead of bypassing the Egress proxy.",
           "prerequisites": [
             "Read the frozen job image manifest and work under the job workspace."
           ],
-          "minimal_invocation": "curl --fail --silent --show-error http://127.0.0.1:8080/health",
+          "minimal_invocation": "curl --fail --silent --show-error -H 'X-DeepSonar-TLS-Impersonate: firefox160' https://127.0.0.1:8443/health",
           "common_parameters": [
             "--fail",
             "--silent",
             "--show-error",
-            "--output"
+            "--output",
+            "-H 'X-DeepSonar-TLS-Impersonate: <profile|off>'",
+            "-H 'X-DeepSonar-TLS-JA3: 771,...'",
+            "-H 'X-DeepSonar-TLS-Akamai: ...|...|...|...'",
+            "-H 'X-DeepSonar-TLS-Extra-FP: {...}'"
           ],
           "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
           "failure_handling": {
@@ -7616,19 +7628,23 @@
           "commands": [
             "curl"
           ],
-          "usage_scenario": "Fetch an explicitly permitted HTTP resource or probe a local service.",
-          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists.",
+          "usage_scenario": "Fetch an explicitly permitted HTTP/HTTPS resource or probe a local service. Permitted egress sandboxes enable Egress transparent TLS fingerprint impersonation (default chrome via curl_cffi; metadata deepsonar.tls_intercept=true) unless opted out by DEEPSONAR_TRAFFIC_AUDIT_TLS_IMPERSONATE=off or a metadata_only project audit policy (allow_tls_decryption=false). When transparent TLS impersonation is active, control per-request upstream TLS/HTTP2 fingerprints with internal headers X-DeepSonar-TLS-Impersonate (chrome, firefox, safari, safari_ios, edge, chrome_android, tor, exact versions such as chrome154/firefox160/safari270, or off), X-DeepSonar-TLS-JA3 (5-field TLS 1.2 JA3 string starting with 771), X-DeepSonar-TLS-Akamai (4-field '|'-separated HTTP/2 fingerprint), and X-DeepSonar-TLS-Extra-FP (JSON object of curl_cffi ExtraFpDict keys). All X-DeepSonar-TLS-* headers are stripped before reaching the target; malformed custom headers return HTTP 400 JSON repair feedback without contacting the target.",
+          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists. Prefer X-DeepSonar-TLS-* headers on curl/HTTP requests instead of bypassing the Egress proxy.",
           "prerequisites": [
             "Use a frozen job workspace.",
             "Check the command version before relying on output."
           ],
-          "minimal_invocation": "curl --fail --silent --show-error http://127.0.0.1:8080/health",
+          "minimal_invocation": "curl --fail --silent --show-error -H 'X-DeepSonar-TLS-Impersonate: firefox160' https://127.0.0.1:8443/health",
           "common_parameters": [
             "--fail",
             "--silent",
             "--show-error",
             "--location",
-            "--output"
+            "--output",
+            "-H 'X-DeepSonar-TLS-Impersonate: <profile|off>'",
+            "-H 'X-DeepSonar-TLS-JA3: 771,...'",
+            "-H 'X-DeepSonar-TLS-Akamai: ...|...|...|...'",
+            "-H 'X-DeepSonar-TLS-Extra-FP: {...}'"
           ],
           "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
           "failure_handling": {
@@ -9998,19 +10014,23 @@
           "commands": [
             "curl"
           ],
-          "usage_scenario": "Fetch an explicitly permitted HTTP resource or probe a local service.",
-          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists.",
+          "usage_scenario": "Fetch an explicitly permitted HTTP/HTTPS resource or probe a local service. Permitted egress sandboxes enable Egress transparent TLS fingerprint impersonation (default chrome via curl_cffi; metadata deepsonar.tls_intercept=true) unless opted out by DEEPSONAR_TRAFFIC_AUDIT_TLS_IMPERSONATE=off or a metadata_only project audit policy (allow_tls_decryption=false). When transparent TLS impersonation is active, control per-request upstream TLS/HTTP2 fingerprints with internal headers X-DeepSonar-TLS-Impersonate (chrome, firefox, safari, safari_ios, edge, chrome_android, tor, exact versions such as chrome154/firefox160/safari270, or off), X-DeepSonar-TLS-JA3 (5-field TLS 1.2 JA3 string starting with 771), X-DeepSonar-TLS-Akamai (4-field '|'-separated HTTP/2 fingerprint), and X-DeepSonar-TLS-Extra-FP (JSON object of curl_cffi ExtraFpDict keys). All X-DeepSonar-TLS-* headers are stripped before reaching the target; malformed custom headers return HTTP 400 JSON repair feedback without contacting the target.",
+          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists. Prefer X-DeepSonar-TLS-* headers on curl/HTTP requests instead of bypassing the Egress proxy.",
           "prerequisites": [
             "Use a frozen job workspace.",
             "Check the command version before relying on output."
           ],
-          "minimal_invocation": "curl --fail --silent --show-error http://127.0.0.1:8080/health",
+          "minimal_invocation": "curl --fail --silent --show-error -H 'X-DeepSonar-TLS-Impersonate: firefox160' https://127.0.0.1:8443/health",
           "common_parameters": [
             "--fail",
             "--silent",
             "--show-error",
             "--location",
-            "--output"
+            "--output",
+            "-H 'X-DeepSonar-TLS-Impersonate: <profile|off>'",
+            "-H 'X-DeepSonar-TLS-JA3: 771,...'",
+            "-H 'X-DeepSonar-TLS-Akamai: ...|...|...|...'",
+            "-H 'X-DeepSonar-TLS-Extra-FP: {...}'"
           ],
           "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
           "failure_handling": {
@@ -12388,19 +12408,23 @@
           "commands": [
             "curl"
           ],
-          "usage_scenario": "Fetch an explicitly permitted HTTP resource or probe a local service.",
-          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists.",
+          "usage_scenario": "Fetch an explicitly permitted HTTP/HTTPS resource or probe a local service. Permitted egress sandboxes enable Egress transparent TLS fingerprint impersonation (default chrome via curl_cffi; metadata deepsonar.tls_intercept=true) unless opted out by DEEPSONAR_TRAFFIC_AUDIT_TLS_IMPERSONATE=off or a metadata_only project audit policy (allow_tls_decryption=false). When transparent TLS impersonation is active, control per-request upstream TLS/HTTP2 fingerprints with internal headers X-DeepSonar-TLS-Impersonate (chrome, firefox, safari, safari_ios, edge, chrome_android, tor, exact versions such as chrome154/firefox160/safari270, or off), X-DeepSonar-TLS-JA3 (5-field TLS 1.2 JA3 string starting with 771), X-DeepSonar-TLS-Akamai (4-field '|'-separated HTTP/2 fingerprint), and X-DeepSonar-TLS-Extra-FP (JSON object of curl_cffi ExtraFpDict keys). All X-DeepSonar-TLS-* headers are stripped before reaching the target; malformed custom headers return HTTP 400 JSON repair feedback without contacting the target.",
+          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists. Prefer X-DeepSonar-TLS-* headers on curl/HTTP requests instead of bypassing the Egress proxy.",
           "prerequisites": [
             "Use a frozen job workspace.",
             "Check the command version before relying on output."
           ],
-          "minimal_invocation": "curl --fail --silent --show-error http://127.0.0.1:8080/health",
+          "minimal_invocation": "curl --fail --silent --show-error -H 'X-DeepSonar-TLS-Impersonate: firefox160' https://127.0.0.1:8443/health",
           "common_parameters": [
             "--fail",
             "--silent",
             "--show-error",
             "--location",
-            "--output"
+            "--output",
+            "-H 'X-DeepSonar-TLS-Impersonate: <profile|off>'",
+            "-H 'X-DeepSonar-TLS-JA3: 771,...'",
+            "-H 'X-DeepSonar-TLS-Akamai: ...|...|...|...'",
+            "-H 'X-DeepSonar-TLS-Extra-FP: {...}'"
           ],
           "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
           "failure_handling": {
@@ -15063,19 +15087,23 @@
           "commands": [
             "curl"
           ],
-          "usage_scenario": "Fetch an explicitly permitted HTTP resource or probe a local service.",
-          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists.",
+          "usage_scenario": "Fetch an explicitly permitted HTTP/HTTPS resource or probe a local service. Permitted egress sandboxes enable Egress transparent TLS fingerprint impersonation (default chrome via curl_cffi; metadata deepsonar.tls_intercept=true) unless opted out by DEEPSONAR_TRAFFIC_AUDIT_TLS_IMPERSONATE=off or a metadata_only project audit policy (allow_tls_decryption=false). When transparent TLS impersonation is active, control per-request upstream TLS/HTTP2 fingerprints with internal headers X-DeepSonar-TLS-Impersonate (chrome, firefox, safari, safari_ios, edge, chrome_android, tor, exact versions such as chrome154/firefox160/safari270, or off), X-DeepSonar-TLS-JA3 (5-field TLS 1.2 JA3 string starting with 771), X-DeepSonar-TLS-Akamai (4-field '|'-separated HTTP/2 fingerprint), and X-DeepSonar-TLS-Extra-FP (JSON object of curl_cffi ExtraFpDict keys). All X-DeepSonar-TLS-* headers are stripped before reaching the target; malformed custom headers return HTTP 400 JSON repair feedback without contacting the target.",
+          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists. Prefer X-DeepSonar-TLS-* headers on curl/HTTP requests instead of bypassing the Egress proxy.",
           "prerequisites": [
             "Use a frozen job workspace.",
             "Check the command version before relying on output."
           ],
-          "minimal_invocation": "curl --fail --silent --show-error http://127.0.0.1:8080/health",
+          "minimal_invocation": "curl --fail --silent --show-error -H 'X-DeepSonar-TLS-Impersonate: firefox160' https://127.0.0.1:8443/health",
           "common_parameters": [
             "--fail",
             "--silent",
             "--show-error",
             "--location",
-            "--output"
+            "--output",
+            "-H 'X-DeepSonar-TLS-Impersonate: <profile|off>'",
+            "-H 'X-DeepSonar-TLS-JA3: 771,...'",
+            "-H 'X-DeepSonar-TLS-Akamai: ...|...|...|...'",
+            "-H 'X-DeepSonar-TLS-Extra-FP: {...}'"
           ],
           "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
           "failure_handling": {
@@ -17816,19 +17844,23 @@
           "commands": [
             "curl"
           ],
-          "usage_scenario": "Fetch an explicitly permitted HTTP resource or probe a local service.",
-          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists.",
+          "usage_scenario": "Fetch an explicitly permitted HTTP/HTTPS resource or probe a local service. Permitted egress sandboxes enable Egress transparent TLS fingerprint impersonation (default chrome via curl_cffi; metadata deepsonar.tls_intercept=true) unless opted out by DEEPSONAR_TRAFFIC_AUDIT_TLS_IMPERSONATE=off or a metadata_only project audit policy (allow_tls_decryption=false). When transparent TLS impersonation is active, control per-request upstream TLS/HTTP2 fingerprints with internal headers X-DeepSonar-TLS-Impersonate (chrome, firefox, safari, safari_ios, edge, chrome_android, tor, exact versions such as chrome154/firefox160/safari270, or off), X-DeepSonar-TLS-JA3 (5-field TLS 1.2 JA3 string starting with 771), X-DeepSonar-TLS-Akamai (4-field '|'-separated HTTP/2 fingerprint), and X-DeepSonar-TLS-Extra-FP (JSON object of curl_cffi ExtraFpDict keys). All X-DeepSonar-TLS-* headers are stripped before reaching the target; malformed custom headers return HTTP 400 JSON repair feedback without contacting the target.",
+          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists. Prefer X-DeepSonar-TLS-* headers on curl/HTTP requests instead of bypassing the Egress proxy.",
           "prerequisites": [
             "Use a frozen job workspace.",
             "Check the command version before relying on output."
           ],
-          "minimal_invocation": "curl --fail --silent --show-error http://127.0.0.1:8080/health",
+          "minimal_invocation": "curl --fail --silent --show-error -H 'X-DeepSonar-TLS-Impersonate: firefox160' https://127.0.0.1:8443/health",
           "common_parameters": [
             "--fail",
             "--silent",
             "--show-error",
             "--location",
-            "--output"
+            "--output",
+            "-H 'X-DeepSonar-TLS-Impersonate: <profile|off>'",
+            "-H 'X-DeepSonar-TLS-JA3: 771,...'",
+            "-H 'X-DeepSonar-TLS-Akamai: ...|...|...|...'",
+            "-H 'X-DeepSonar-TLS-Extra-FP: {...}'"
           ],
           "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
           "failure_handling": {
@@ -20832,19 +20864,23 @@
           "commands": [
             "curl"
           ],
-          "usage_scenario": "Fetch an explicitly permitted HTTP resource or probe a local service.",
-          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists.",
+          "usage_scenario": "Fetch an explicitly permitted HTTP/HTTPS resource or probe a local service. Permitted egress sandboxes enable Egress transparent TLS fingerprint impersonation (default chrome via curl_cffi; metadata deepsonar.tls_intercept=true) unless opted out by DEEPSONAR_TRAFFIC_AUDIT_TLS_IMPERSONATE=off or a metadata_only project audit policy (allow_tls_decryption=false). When transparent TLS impersonation is active, control per-request upstream TLS/HTTP2 fingerprints with internal headers X-DeepSonar-TLS-Impersonate (chrome, firefox, safari, safari_ios, edge, chrome_android, tor, exact versions such as chrome154/firefox160/safari270, or off), X-DeepSonar-TLS-JA3 (5-field TLS 1.2 JA3 string starting with 771), X-DeepSonar-TLS-Akamai (4-field '|'-separated HTTP/2 fingerprint), and X-DeepSonar-TLS-Extra-FP (JSON object of curl_cffi ExtraFpDict keys). All X-DeepSonar-TLS-* headers are stripped before reaching the target; malformed custom headers return HTTP 400 JSON repair feedback without contacting the target.",
+          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists. Prefer X-DeepSonar-TLS-* headers on curl/HTTP requests instead of bypassing the Egress proxy.",
           "prerequisites": [
             "Use a frozen job workspace.",
             "Check the command version before relying on output."
           ],
-          "minimal_invocation": "curl --fail --silent --show-error http://127.0.0.1:8080/health",
+          "minimal_invocation": "curl --fail --silent --show-error -H 'X-DeepSonar-TLS-Impersonate: firefox160' https://127.0.0.1:8443/health",
           "common_parameters": [
             "--fail",
             "--silent",
             "--show-error",
             "--location",
-            "--output"
+            "--output",
+            "-H 'X-DeepSonar-TLS-Impersonate: <profile|off>'",
+            "-H 'X-DeepSonar-TLS-JA3: 771,...'",
+            "-H 'X-DeepSonar-TLS-Akamai: ...|...|...|...'",
+            "-H 'X-DeepSonar-TLS-Extra-FP: {...}'"
           ],
           "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
           "failure_handling": {
@@ -23830,19 +23866,23 @@
           "commands": [
             "curl"
           ],
-          "usage_scenario": "Fetch an explicitly permitted HTTP resource or probe a local service.",
-          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists.",
+          "usage_scenario": "Fetch an explicitly permitted HTTP/HTTPS resource or probe a local service. Permitted egress sandboxes enable Egress transparent TLS fingerprint impersonation (default chrome via curl_cffi; metadata deepsonar.tls_intercept=true) unless opted out by DEEPSONAR_TRAFFIC_AUDIT_TLS_IMPERSONATE=off or a metadata_only project audit policy (allow_tls_decryption=false). When transparent TLS impersonation is active, control per-request upstream TLS/HTTP2 fingerprints with internal headers X-DeepSonar-TLS-Impersonate (chrome, firefox, safari, safari_ios, edge, chrome_android, tor, exact versions such as chrome154/firefox160/safari270, or off), X-DeepSonar-TLS-JA3 (5-field TLS 1.2 JA3 string starting with 771), X-DeepSonar-TLS-Akamai (4-field '|'-separated HTTP/2 fingerprint), and X-DeepSonar-TLS-Extra-FP (JSON object of curl_cffi ExtraFpDict keys). All X-DeepSonar-TLS-* headers are stripped before reaching the target; malformed custom headers return HTTP 400 JSON repair feedback without contacting the target.",
+          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists. Prefer X-DeepSonar-TLS-* headers on curl/HTTP requests instead of bypassing the Egress proxy.",
           "prerequisites": [
             "Use a frozen job workspace.",
             "Check the command version before relying on output."
           ],
-          "minimal_invocation": "curl --fail --silent --show-error http://127.0.0.1:8080/health",
+          "minimal_invocation": "curl --fail --silent --show-error -H 'X-DeepSonar-TLS-Impersonate: firefox160' https://127.0.0.1:8443/health",
           "common_parameters": [
             "--fail",
             "--silent",
             "--show-error",
             "--location",
-            "--output"
+            "--output",
+            "-H 'X-DeepSonar-TLS-Impersonate: <profile|off>'",
+            "-H 'X-DeepSonar-TLS-JA3: 771,...'",
+            "-H 'X-DeepSonar-TLS-Akamai: ...|...|...|...'",
+            "-H 'X-DeepSonar-TLS-Extra-FP: {...}'"
           ],
           "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
           "failure_handling": {
@@ -27583,19 +27623,23 @@
           "commands": [
             "curl"
           ],
-          "usage_scenario": "Fetch an explicitly permitted HTTP resource or probe a local service.",
-          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists.",
+          "usage_scenario": "Fetch an explicitly permitted HTTP/HTTPS resource or probe a local service. Permitted egress sandboxes enable Egress transparent TLS fingerprint impersonation (default chrome via curl_cffi; metadata deepsonar.tls_intercept=true) unless opted out by DEEPSONAR_TRAFFIC_AUDIT_TLS_IMPERSONATE=off or a metadata_only project audit policy (allow_tls_decryption=false). When transparent TLS impersonation is active, control per-request upstream TLS/HTTP2 fingerprints with internal headers X-DeepSonar-TLS-Impersonate (chrome, firefox, safari, safari_ios, edge, chrome_android, tor, exact versions such as chrome154/firefox160/safari270, or off), X-DeepSonar-TLS-JA3 (5-field TLS 1.2 JA3 string starting with 771), X-DeepSonar-TLS-Akamai (4-field '|'-separated HTTP/2 fingerprint), and X-DeepSonar-TLS-Extra-FP (JSON object of curl_cffi ExtraFpDict keys). All X-DeepSonar-TLS-* headers are stripped before reaching the target; malformed custom headers return HTTP 400 JSON repair feedback without contacting the target.",
+          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists. Prefer X-DeepSonar-TLS-* headers on curl/HTTP requests instead of bypassing the Egress proxy.",
           "prerequisites": [
             "Use a frozen job workspace.",
             "Check the command version before relying on output."
           ],
-          "minimal_invocation": "curl --fail --silent --show-error http://127.0.0.1:8080/health",
+          "minimal_invocation": "curl --fail --silent --show-error -H 'X-DeepSonar-TLS-Impersonate: firefox160' https://127.0.0.1:8443/health",
           "common_parameters": [
             "--fail",
             "--silent",
             "--show-error",
             "--location",
-            "--output"
+            "--output",
+            "-H 'X-DeepSonar-TLS-Impersonate: <profile|off>'",
+            "-H 'X-DeepSonar-TLS-JA3: 771,...'",
+            "-H 'X-DeepSonar-TLS-Akamai: ...|...|...|...'",
+            "-H 'X-DeepSonar-TLS-Extra-FP: {...}'"
           ],
           "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
           "failure_handling": {

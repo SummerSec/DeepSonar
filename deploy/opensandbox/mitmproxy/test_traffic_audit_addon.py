@@ -2708,6 +2708,161 @@ class MemoryCapAndQueueBoundsTests(unittest.TestCase):
             self.assertEqual(rec["capture_status"], "capture_failed")
             self.assertEqual(rec["visibility_reason"], "bridge_claim_timeout")
 
+    def test_extended_tls_profiles_and_custom_ja3_akamai_extra_fp_with_repair_feedback_loop(self) -> None:
+        # 1. Extended browser families and exact curl_cffi 0.17.1 versions are accepted.
+        for prof in ("firefox", "firefox160", "chrome154", "safari270", "tor145", "edge101"):
+            req = SimpleNamespace(headers={"X-DeepSonar-TLS-Impersonate": prof})
+            self.assertEqual(_MOD.resolve_tls_impersonate_profile(req, "chrome"), prof)
+
+        # 2. Custom JA3 / Akamai / Extra-FP forwarding, session isolation, and header stripping.
+        created_sessions: list[dict[str, Any]] = []
+
+        class _CustomFpSession:
+            def __init__(self, **kwargs: Any) -> None:
+                self.kwargs = kwargs
+                self.closed = False
+                self.seen_headers: list[tuple[str, str]] = []
+                created_sessions.append({"kwargs": kwargs, "inst": self})
+
+            async def __aenter__(self) -> "_CustomFpSession":
+                return self
+
+            async def __aexit__(self, *_a: Any) -> None:
+                self.closed = True
+
+            async def request(self, **kwargs: Any) -> Any:
+                self.seen_headers = list(kwargs.get("headers") or [])
+                return SimpleNamespace(
+                    status_code=200,
+                    headers=[("content-type", "application/json")],
+                    content=b'{"ok":true}',
+                    primary_ip="127.0.0.1",
+                    local_ip="127.0.0.1",
+                )
+
+        def _mk_https_flow(headers: dict[str, str]) -> Any:
+            return SimpleNamespace(
+                request=SimpleNamespace(
+                    pretty_host="target.example.test",
+                    host="target.example.test",
+                    port=443,
+                    scheme="https",
+                    method="GET",
+                    path="/fp",
+                    pretty_url="https://target.example.test/fp",
+                    headers=dict(headers),
+                    raw_content=b"",
+                ),
+                response=None,
+                error=None,
+                server_conn=None,
+                metadata={},
+            )
+
+        def _resp_factory(status: int, content: bytes, headers: list[tuple[str, str]]) -> Any:
+            return SimpleNamespace(status_code=status, raw_content=content, headers=headers)
+
+        old_trans = os.environ.get("OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT")
+        old_out = os.environ.pop("DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR", None)
+        os.environ["OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT"] = "true"
+        try:
+            # 3. Transparent mode without traffic-audit capture enables TLS impersonation with ZERO disk writes.
+            addon = DeepSonarTrafficAuditAddon(
+                async_session_factory=_CustomFpSession,
+                response_factory=_resp_factory,
+                ingest_config_path=None,
+            )
+            try:
+                self.assertTrue(addon._impersonation_enabled)
+                self.assertFalse(addon._capture_enabled)
+
+                # Reject malformed JA3 -> returns HTTP 400 RepairFeedback JSON without calling upstream.
+                bad_ja3 = _mk_https_flow({
+                    "X-DeepSonar-TLS-JA3": "772,4865,0,29,0",
+                    "Accept": "application/json",
+                })
+                asyncio.run(addon.request(bad_ja3))
+                self.assertIsNotNone(bad_ja3.response)
+                self.assertEqual(bad_ja3.response.status_code, 400)
+                err_payload = json.loads(bad_ja3.response.raw_content.decode("utf-8"))
+                self.assertEqual(err_payload["error"]["code"], "INVALID_TLS_JA3")
+                self.assertEqual(len(created_sessions), 0)
+                self.assertNotIn("X-DeepSonar-TLS-JA3", bad_ja3.request.headers)
+
+                # Reject unsupported Extra-FP key & conflicting off + Akamai -> HTTP 400 RepairFeedback.
+                bad_extra = _mk_https_flow({"X-DeepSonar-TLS-Extra-FP": '{"unknown_knob": true}'})
+                asyncio.run(addon.request(bad_extra))
+                self.assertEqual(bad_extra.response.status_code, 400)
+                self.assertEqual(json.loads(bad_extra.response.raw_content)["error"]["code"], "INVALID_TLS_EXTRA_FP")
+
+                conflict = _mk_https_flow({
+                    "X-DeepSonar-TLS-Impersonate": "off",
+                    "X-DeepSonar-TLS-Akamai": "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p",
+                })
+                asyncio.run(addon.request(conflict))
+                self.assertEqual(conflict.response.status_code, 400)
+                self.assertEqual(json.loads(conflict.response.raw_content)["error"]["code"], "CONFLICTING_TLS_HEADERS")
+                self.assertEqual(len(created_sessions), 0)
+
+                # Corrected retry -> accepted, forwarded with ja3/akamai/extra_fp, headers stripped, ephemeral session closed.
+                valid_ja3 = "771,4865-4866-4867-49195,0-23-65281-10-11,29-23-24,0"
+                valid_akamai = "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p"
+                valid_extra = '{"tls_grease": true, "tls_permute_extensions": false}'
+                good_flow = _mk_https_flow({
+                    "X-DeepSonar-TLS-JA3": valid_ja3,
+                    "X-DeepSonar-TLS-Akamai": valid_akamai,
+                    "X-DeepSonar-TLS-Extra-FP": valid_extra,
+                    "Accept": "application/json",
+                })
+                asyncio.run(addon.request(good_flow))
+                self.assertIsNotNone(good_flow.response)
+                self.assertEqual(good_flow.response.status_code, 200)
+                self.assertEqual(len(created_sessions), 1)
+                sess_info = created_sessions[0]
+                self.assertEqual(sess_info["kwargs"], {
+                    "ja3": valid_ja3,
+                    "akamai": valid_akamai,
+                    "extra_fp": {"tls_grease": True, "tls_permute_extensions": False},
+                })
+                self.assertTrue(sess_info["inst"].closed, "custom fp session must not stay pooled")
+                self.assertEqual(addon._impersonate_sessions, {})
+                sent_header_names = {k.lower() for k, _ in sess_info["inst"].seen_headers}
+                self.assertTrue(sent_header_names.isdisjoint(_MOD._TLS_CONTROL_HEADERS))
+                # Zero files persisted when traffic-audit capture is disabled.
+                self.assertFalse(addon.manifest_path.exists())
+            finally:
+                addon.done()
+        finally:
+            if old_trans is None:
+                os.environ.pop("OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT", None)
+            else:
+                os.environ["OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT"] = old_trans
+            if old_out is not None:
+                os.environ["DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR"] = old_out
+
+    def test_metadata_only_capture_under_default_transparent_impersonation_never_archives_https_plaintext(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            addon = DeepSonarTrafficAuditAddon(output_dir=tmp, allow_tls_decryption=False)
+            try:
+                flow = _make_flow()
+                flow.request.scheme = "https"
+                flow.request.path = "/secret?token=super-sensitive"
+                flow.request.raw_content = b"secret-request-body"
+                flow.response.raw_content = b"secret-response-body"
+                rec = addon.record_http_flow(flow)
+                self.assertIsNotNone(rec)
+                self.assertEqual(rec["capture_status"], "plaintext_unavailable")
+                self.assertEqual(rec["visibility_reason"], "tls_decryption_disabled")
+                self.assertIsNone(rec["blob_sha256"])
+                self.assertEqual(rec["path_query"], "/")
+                self.assertEqual(list((Path(tmp) / "blobs").glob("*")), [])
+                manifest_text = (Path(tmp) / "records.ndjson").read_text(encoding="utf-8")
+                self.assertNotIn("super-sensitive", manifest_text)
+                self.assertNotIn("secret-request-body", manifest_text)
+                self.assertNotIn("secret-response-body", manifest_text)
+            finally:
+                addon.done()
+
 
 if __name__ == "__main__":
     unittest.main()
