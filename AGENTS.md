@@ -35,6 +35,7 @@
   - Web 界面、样式、动效或图标改动：先读 [界面设计规范](docs/UI_DESIGN_SPEC.md) 与 [kubai-icons](.agents/skills/kubai-icons/SKILL.md)，并在隔离环境实测空态、错误、取消/撤销、明暗模式、窄宽屏与开启 `prefers-reduced-motion` 后的真实动效降级（`apps/web/src/kubai-icons-policy.test.ts` 仅为文件级存在性提醒，不替代行为验收）。
 - **数据与清理边界**：改表修改唯一基线 `database/schema.sql` 并同步 `apps/scheduler/src/schema-version.ts`，以 `pnpm db:rebuild -- --plan` / `--apply` 验证；`events` 仅存语义事件，过程流进 evidence 冷存储。大特性收敛、重构与发版前跑 `pnpm audit:dead-code`；L3 产品边界未上线模块不得静默删除，须先列清单确认。
 - **OpenSandbox 成组同步升级（#1693）**：后续升级上游 OpenSandbox 版本时，必须按同一官方 BOM 同步升级 SDK、Docker/K8s Server、`execd` 与 `deploy/Dockerfile.opensandbox-egress` 的 `FROM` 基底并重构建 `deepsonar-egress`，不得再单升单个上游组件（仅改 `deepsonar-egress` 自研审计层且不改 `FROM` 基底不受限；门禁由 `packages/runtime-sandbox/src/opensandbox-version.ts` 与 `opensandbox-deploy.test.ts` 强制校验）。
+- **新增与升级依赖/镜像选型**：引入或升级任何第三方依赖库、工具二进制或容器镜像前，必须先实时核查上游最新稳定版本（可运行 `pnpm deps:check-freshness` 或查询官方 registry / Release）并按哈希或不可变 digest 锁定；不得凭记忆沿用旧版本，不得因锁文件覆盖降级基础镜像已预装的更新系统包；确因上游兼容约束锁死旧版本时，须在同位置写明原因与解除条件，并同步维护 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)（由 `agent-harness/repo-policy-guards.test.mjs` 静态守卫）。
 - **凭据与夹具安全**：严禁在代码、测试或文档中写死真实凭据、长期 Token、个人域名或中转地址；可运行 URL 夹具仅用 `127.0.0.1`、RFC1918 或 Docker 内部主机名。Windows 下避免 PowerShell 破坏 `node -e` 模板字符串。
 
 ## 验收边界（2026-10-31）
