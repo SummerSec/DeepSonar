@@ -27,6 +27,9 @@ import {
   aggregateSharedPlatformBlockers,
   evaluateTaskBaselineStatus,
   evaluateTaskDeliveryVerdict,
+  isFindingReportBoundToDelivery,
+  isTaskReportBoundToDelivery,
+  type AcceptedFindingBindingMeta,
   type CatalogAssetSnapshot,
   type PlatformStateSnapshot,
   type TaskBlockerInput,
@@ -589,4 +592,206 @@ test("#1689 Phase 2 共同平台阻塞归并：平台恢复后明确区分已恢
   assert.equal(groups[0].still_blocked_count, 1);
   assert.equal(groups[0].resumed_tasks[0].canvas_id, "c-resumed");
   assert.equal(groups[0].still_blocked_tasks[0].canvas_id, "c-still-blocked");
+});
+
+test("#1689 Review #5 报告契约指纹与 Finding 结果身份绑定：缺 digest/错格式/旧契约均不得绑定，正例绑定通过", () => {
+  const validSha = `sha256:${"a".repeat(64)}`;
+  const oldContractSha = `sha256:${"b".repeat(64)}`;
+  const malformedSha = "sha256:not-64-hex";
+
+  const boundFinding: AcceptedFindingBindingMeta = {
+    id: "finding-1",
+    fingerprint: "fp-finding-1",
+    created_at: "2026-12-19T10:00:00.000Z",
+    confirmed_at: "2026-12-19T10:05:00.000Z",
+    source_contract_sha256: validSha,
+    source_contract_invalid: false,
+    admission_contract_sha256: validSha,
+  };
+
+  // 1. Goal Review task_report positive & negative cases
+  assert.equal(
+    isTaskReportBoundToDelivery({
+      report: {
+        status: "succeeded",
+        created_at: "2026-12-19T10:10:00.000Z",
+        summary_json: {
+          asset_citations_recorded: true,
+          task_outcome: {
+            result_semantics: "task_outcome_review",
+            satisfied_criterion_count: 1,
+            task_contract_sha256: validSha,
+          },
+        },
+      },
+      contractSha256: validSha,
+      contractInvalid: false,
+      acceptanceBasis: "goal_review",
+      satisfiedCriteriaCount: 1,
+      latestReviewMs: Date.parse("2026-12-19T10:05:00.000Z"),
+      acceptedFindings: [],
+    }),
+    true,
+    "Goal Review 报告含精确契约摘要且晚于评审应绑定",
+  );
+
+  for (const [label, taskOutcome] of [
+    ["缺 task_contract_sha256", { result_semantics: "task_outcome_review", satisfied_criterion_count: 1 }],
+    ["格式错误 digest", { result_semantics: "task_outcome_review", satisfied_criterion_count: 1, task_contract_sha256: malformedSha }],
+    ["旧契约同版本报告", { result_semantics: "task_outcome_review", satisfied_criterion_count: 1, task_contract_sha256: oldContractSha }],
+  ] as const) {
+    assert.equal(
+      isTaskReportBoundToDelivery({
+        report: {
+          status: "succeeded",
+          created_at: "2026-12-19T10:10:00.000Z",
+          summary_json: { asset_citations_recorded: true, task_outcome: taskOutcome },
+        },
+        contractSha256: validSha,
+        contractInvalid: false,
+        acceptanceBasis: "goal_review",
+        satisfiedCriteriaCount: 1,
+        latestReviewMs: Date.parse("2026-12-19T10:05:00.000Z"),
+        acceptedFindings: [],
+      }),
+      false,
+      `Goal Review 报告（${label}）必须退回背景不得绑定`,
+    );
+  }
+
+  // 2. finding_verify task_report positive & negative cases
+  assert.equal(
+    isTaskReportBoundToDelivery({
+      report: {
+        status: "succeeded",
+        created_at: "2026-12-19T10:10:00.000Z",
+        summary_json: {
+          asset_citations_recorded: true,
+          confirmed_count: 1,
+          task_outcome: { task_contract_sha256: validSha },
+        },
+      },
+      contractSha256: validSha,
+      contractInvalid: false,
+      acceptanceBasis: "finding_verify",
+      satisfiedCriteriaCount: 0,
+      latestReviewMs: 0,
+      acceptedFindings: [boundFinding],
+    }),
+    true,
+    "finding_verify 任务报告含精确契约摘要与确认计数应绑定",
+  );
+
+  assert.equal(
+    isTaskReportBoundToDelivery({
+      report: {
+        status: "succeeded",
+        created_at: "2026-12-19T10:10:00.000Z",
+        summary_json: {
+          asset_citations_recorded: true,
+          confirmed_count: 1,
+        },
+      },
+      contractSha256: validSha,
+      contractInvalid: false,
+      acceptanceBasis: "finding_verify",
+      satisfiedCriteriaCount: 0,
+      latestReviewMs: 0,
+      acceptedFindings: [boundFinding],
+    }),
+    false,
+    "finding_verify 任务报告缺少 task_contract_sha256 必须退回背景",
+  );
+
+  // 3. finding_report positive & negative cases (must bind result identity + frozen contract digest)
+  assert.equal(
+    isFindingReportBoundToDelivery({
+      report: {
+        finding_id: "finding-1",
+        status: "succeeded",
+        created_at: "2026-12-19T10:10:00.000Z",
+        summary_json: {
+          asset_citations_recorded: true,
+          finding_id: "finding-1",
+          fingerprint: "fp-finding-1",
+          task_outcome: { task_contract_sha256: validSha },
+        },
+      },
+      contractSha256: validSha,
+      contractInvalid: false,
+      acceptanceBasis: "finding_verify",
+      acceptedFinding: boundFinding,
+    }),
+    true,
+    "finding_report 同时绑定 finding_id + fingerprint + 冻结契约摘要应通过",
+  );
+
+  for (const [label, summaryJson, findingOverride] of [
+    [
+      "finding_report 缺 digest",
+      { asset_citations_recorded: true, finding_id: "finding-1", fingerprint: "fp-finding-1" },
+      boundFinding,
+    ],
+    [
+      "finding_report 格式错误 digest",
+      { asset_citations_recorded: true, finding_id: "finding-1", fingerprint: "fp-finding-1", task_outcome: { task_contract_sha256: malformedSha } },
+      boundFinding,
+    ],
+    [
+      "finding_report 旧契约 digest",
+      { asset_citations_recorded: true, finding_id: "finding-1", fingerprint: "fp-finding-1", task_outcome: { task_contract_sha256: oldContractSha } },
+      boundFinding,
+    ],
+    [
+      "finding_report 缺或错 fingerprint 结果身份",
+      { asset_citations_recorded: true, finding_id: "finding-1", fingerprint: "fp-other", task_outcome: { task_contract_sha256: validSha } },
+      boundFinding,
+    ],
+    [
+      "已接受 Finding 来源作业冻结的是旧契约",
+      { asset_citations_recorded: true, finding_id: "finding-1", fingerprint: "fp-finding-1", task_outcome: { task_contract_sha256: validSha } },
+      { ...boundFinding, source_contract_sha256: oldContractSha },
+    ],
+    [
+      "已接受 Finding 来源作业缺少冻结契约",
+      { asset_citations_recorded: true, finding_id: "finding-1", fingerprint: "fp-finding-1", task_outcome: { task_contract_sha256: validSha } },
+      { ...boundFinding, source_contract_sha256: null },
+    ],
+  ] as const) {
+    assert.equal(
+      isFindingReportBoundToDelivery({
+        report: {
+          finding_id: "finding-1",
+          status: "succeeded",
+          created_at: "2026-12-19T10:10:00.000Z",
+          summary_json: summaryJson as Record<string, unknown>,
+        },
+        contractSha256: validSha,
+        contractInvalid: false,
+        acceptanceBasis: "finding_verify",
+        acceptedFinding: findingOverride,
+      }),
+      false,
+      `finding_report（${label}）必须退回背景不得计入本期达标`,
+    );
+  }
+
+  // 4. Invalid canvas contract always fails closed
+  assert.equal(
+    isTaskReportBoundToDelivery({
+      report: {
+        status: "succeeded",
+        created_at: "2026-12-19T10:10:00.000Z",
+        summary_json: { asset_citations_recorded: true, task_outcome: { task_contract_sha256: validSha } },
+      },
+      contractSha256: null,
+      contractInvalid: true,
+      acceptanceBasis: "none",
+      satisfiedCriteriaCount: 0,
+      latestReviewMs: 0,
+      acceptedFindings: [],
+    }),
+    false,
+    "画布契约无效时报告必须 fail closed",
+  );
 });

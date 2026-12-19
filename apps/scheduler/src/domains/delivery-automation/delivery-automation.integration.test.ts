@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { normalizeTaskContract, type DeliverySummaryResponse } from "@deepsonar/shared-types";
+import { taskContractDigest } from "../../task-outcome-snapshot.js";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
@@ -523,22 +524,26 @@ if (!testDatabaseUrl) {
         findingVerifyStatus?: "confirmed" | "needs_human";
         mountedVersion?: { versionId: string; sha256: string; mountPath: string };
         citedTaskReport?: { versionId: string; sha256: string; bytes: number; version: number; filename: string; summaryJson?: Record<string, unknown>; createdAt?: string };
-        citedFindingReport?: { versionId: string; sha256: string; bytes: number; version: number; filename: string };
+        citedFindingReport?: { versionId: string; sha256: string; bytes: number; version: number; filename: string; summaryJson?: Record<string, unknown>; createdAt?: string };
+        jobSnapshotContract?: Record<string, unknown> | null;
         jobStatus?: string;
       }) => {
         const cid = randomUUID();
         const jid = randomUUID();
         const contract = opts.delivery || opts.legacyBaseline
-          ? {
+          ? normalizeTaskContract({
               ...makeReadOnlyContract(opts.delivery),
               ...(opts.legacyBaseline ? { baseline: opts.legacyBaseline } : {}),
               ...(opts.emptyAcceptance ? { acceptance: [] } : {}),
-            }
+            })
           : null;
+        const contractDigest = contract ? taskContractDigest(contract) : null;
+        const frozenJobContract = opts.jobSnapshotContract !== undefined ? opts.jobSnapshotContract : contract;
+        const jobSnapshot = frozenJobContract ? { task_contract: frozenJobContract } : {};
         const target = contract ? { title: opts.title, task_contract: contract } : { title: opts.title };
         await sql`INSERT INTO canvases (id, project_id, title, target_json) VALUES (${cid}, ${opts.projectId}::uuid, ${opts.title}, ${sql.json(target as never)})`;
         await sql`INSERT INTO canvas_nodes (canvas_id, node_type, title, status, body_json) VALUES (${cid}, 'root', ${opts.title}, 'succeeded', '{}'::jsonb)`;
-        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json) VALUES (${jid}, ${opts.projectId}::uuid, ${cid}, 'hub_reason', ${opts.jobStatus ?? "succeeded"}, '{}'::jsonb)`;
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json) VALUES (${jid}, ${opts.projectId}::uuid, ${cid}, 'hub_reason', ${opts.jobStatus ?? "succeeded"}, ${sql.json(jobSnapshot as never)})`;
         if (opts.mountedVersion) {
           await sql`
             INSERT INTO job_shared_asset_versions (job_id, version_id, mount_path, content_sha256)
@@ -557,23 +562,27 @@ if (!testDatabaseUrl) {
             )`;
         }
         let findingId: string | null = null;
+        const findingFp = `fp-${cid}`;
         if (opts.findingVerifyStatus) {
           const [fRow] = await sql<{ id: string }[]>`
             INSERT INTO findings (project_id, job_id, fingerprint, title, severity, verify_status)
-            VALUES (${opts.projectId}::uuid, ${jid}::uuid, ${`fp-${cid}`}, ${`Secret Finding ${cid}`}, 'high', ${opts.findingVerifyStatus})
+            VALUES (${opts.projectId}::uuid, ${jid}::uuid, ${findingFp}, ${`Secret Finding ${cid}`}, 'high', ${opts.findingVerifyStatus})
             RETURNING id::text AS id`;
           findingId = fRow.id;
         }
         if (opts.citedTaskReport) {
           const reportId = randomUUID();
-          const summaryJson = opts.citedTaskReport.summaryJson ?? { asset_citations_recorded: true };
+          const summaryJson = opts.citedTaskReport.summaryJson ?? {
+            asset_citations_recorded: true,
+            ...(contractDigest ? { task_outcome: { task_contract_sha256: contractDigest } } : {}),
+          };
           await sql`
             INSERT INTO task_reports (id, canvas_id, project_id, version, status, input_uri, input_sha256, summary_json, created_at)
             VALUES (
               ${reportId}::uuid, ${cid}, ${opts.projectId}::uuid, 1, 'succeeded',
               ${`reports/${cid}/v1/input.json`}, ${"a".repeat(64)},
               ${sql.json(summaryJson as never)},
-              ${opts.citedTaskReport.createdAt ? new Date(opts.citedTaskReport.createdAt).toISOString() : new Date().toISOString()}::timestamptz
+              ${opts.citedTaskReport.createdAt ? sql`${new Date(opts.citedTaskReport.createdAt).toISOString()}::timestamptz` : sql`now() + interval '5 seconds'`}
             )`;
           await sql`
             INSERT INTO report_asset_citations (task_report_id, section, version_id, scope_type, version, filename, content_sha256, bytes, position)
@@ -585,12 +594,19 @@ if (!testDatabaseUrl) {
         }
         if (opts.citedFindingReport && findingId) {
           const frId = randomUUID();
+          const frSummaryJson = opts.citedFindingReport.summaryJson ?? {
+            asset_citations_recorded: true,
+            finding_id: findingId,
+            fingerprint: findingFp,
+            ...(contractDigest ? { task_outcome: { task_contract_sha256: contractDigest } } : {}),
+          };
           await sql`
-            INSERT INTO finding_reports (id, finding_id, canvas_id, project_id, version, status, input_uri, input_sha256, summary_json)
+            INSERT INTO finding_reports (id, finding_id, canvas_id, project_id, version, status, input_uri, input_sha256, summary_json, created_at)
             VALUES (
               ${frId}::uuid, ${findingId}::uuid, ${cid}, ${opts.projectId}::uuid, 1, 'succeeded',
               ${`finding-reports/${findingId}/v1/input.json`}, ${"b".repeat(64)},
-              ${sql.json({ asset_citations_recorded: true, finding_id: findingId } as never)}
+              ${sql.json(frSummaryJson as never)},
+              ${opts.citedFindingReport.createdAt ? sql`${new Date(opts.citedFindingReport.createdAt).toISOString()}::timestamptz` : sql`now() + interval '5 seconds'`}
             )`;
           await sql`
             INSERT INTO report_asset_citations (finding_report_id, section, version_id, scope_type, version, filename, content_sha256, bytes, position)
@@ -600,7 +616,7 @@ if (!testDatabaseUrl) {
               ${opts.citedFindingReport.sha256}, ${opts.citedFindingReport.bytes}, 0
             )`;
         }
-        return { cid, jid, findingId };
+        return { cid, jid, findingId, contractDigest };
       };
 
       const taskMatched = await createSyntheticTask({
@@ -673,6 +689,128 @@ if (!testDatabaseUrl) {
           createdAt: "2026-12-01T00:00:00Z",
         },
       });
+      // Review #5 negative case 1: finding_report omits task_contract_sha256 -> MUST stay unverified & NOT period_compliant!
+      const taskFindingReportMissingDigest = await createSyntheticTask({
+        projectId: projectA,
+        title: "A-Finding报告缺契约摘要",
+        delivery: { delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: assetAId, target_version: "v3", check_item_key: "item-r5-missing-digest" },
+        emptyAcceptance: true,
+        findingVerifyStatus: "confirmed",
+        citedFindingReport: {
+          versionId: String(verA3.id),
+          sha256: String(verA3.content_sha256),
+          bytes: Number(verA3.bytes),
+          version: 3,
+          filename: "spec.md",
+          summaryJson: { asset_citations_recorded: true, finding_id: "will-not-matter", task_outcome: {} },
+        },
+      });
+      // Review #5 negative case 2: finding_report carries wrong/old contract digest citing same v3 -> MUST stay unverified!
+      const oldContractSha = `sha256:${"e".repeat(64)}`;
+      const taskFindingReportWrongDigest = await createSyntheticTask({
+        projectId: projectA,
+        title: "A-Finding报告旧契约同版本v3",
+        delivery: { delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: assetAId, target_version: "v3", check_item_key: "item-r5-wrong-digest" },
+        emptyAcceptance: true,
+        findingVerifyStatus: "confirmed",
+        citedFindingReport: {
+          versionId: String(verA3.id),
+          sha256: String(verA3.content_sha256),
+          bytes: Number(verA3.bytes),
+          version: 3,
+          filename: "spec.md",
+          summaryJson: {
+            asset_citations_recorded: true,
+            task_outcome: { task_contract_sha256: oldContractSha },
+          },
+        },
+      });
+      // Ensure finding_id & fingerprint in taskFindingReportWrongDigest actually match the Finding so ONLY digest causes rejection!
+      await sql`
+        UPDATE finding_reports
+        SET summary_json = ${sql.json({
+          asset_citations_recorded: true,
+          finding_id: taskFindingReportWrongDigest.findingId,
+          fingerprint: `fp-${taskFindingReportWrongDigest.cid}`,
+          task_outcome: { task_contract_sha256: oldContractSha },
+        } as never)}
+        WHERE canvas_id = ${taskFindingReportWrongDigest.cid}`;
+      await sql`
+        UPDATE finding_reports
+        SET summary_json = ${sql.json({
+          asset_citations_recorded: true,
+          finding_id: taskFindingReportMissingDigest.findingId,
+          fingerprint: `fp-${taskFindingReportMissingDigest.cid}`,
+          task_outcome: {},
+        } as never)}
+        WHERE canvas_id = ${taskFindingReportMissingDigest.cid}`;
+      // Review #5 negative case 3: task_report with confirmed_count=1 & post-acceptance timestamp BUT missing digest -> MUST stay unverified!
+      const taskReportMissingDigest = await createSyntheticTask({
+        projectId: projectA,
+        title: "A-任务报告缺契约摘要",
+        delivery: { delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: assetAId, target_version: "v3", check_item_key: "item-r5-tr-missing-digest" },
+        emptyAcceptance: true,
+        findingVerifyStatus: "confirmed",
+        citedTaskReport: {
+          versionId: String(verA3.id),
+          sha256: String(verA3.content_sha256),
+          bytes: Number(verA3.bytes),
+          version: 3,
+          filename: "spec.md",
+          summaryJson: { asset_citations_recorded: true, confirmed_count: 1 },
+        },
+      });
+      // Review #5 negative case 4: task_report with malformed digest -> MUST stay unverified!
+      const taskReportMalformedDigest = await createSyntheticTask({
+        projectId: projectA,
+        title: "A-任务报告契约摘要格式错误",
+        delivery: { delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: assetAId, target_version: "v3", check_item_key: "item-r5-tr-malformed" },
+        emptyAcceptance: true,
+        findingVerifyStatus: "confirmed",
+        citedTaskReport: {
+          versionId: String(verA3.id),
+          sha256: String(verA3.content_sha256),
+          bytes: Number(verA3.bytes),
+          version: 3,
+          filename: "spec.md",
+          summaryJson: { asset_citations_recorded: true, confirmed_count: 1, task_outcome: { task_contract_sha256: "sha256:invalid" } },
+        },
+      });
+      // Review #5 negative case 5: confirmed Finding came from an OLD frozen contract on the Job -> finding_report MUST NOT bind!
+      const taskFindingOldJobContract = await createSyntheticTask({
+        projectId: projectA,
+        title: "A-Finding来源作业为旧契约",
+        delivery: { delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: assetAId, target_version: "v3", check_item_key: "item-r5-old-job-contract" },
+        emptyAcceptance: true,
+        findingVerifyStatus: "confirmed",
+        jobSnapshotContract: makeReadOnlyContract({ delivery_batch: "2026-W50", object_key: "release/spec.md", target_asset_id: assetAId, target_version: "v3", check_item_key: "item-old" }),
+        citedFindingReport: {
+          versionId: String(verA3.id),
+          sha256: String(verA3.content_sha256),
+          bytes: Number(verA3.bytes),
+          version: 3,
+          filename: "spec.md",
+        },
+      });
+      // Review #5 positive case: confirmed Finding + bound task_report carrying exact task_contract_sha256 & confirmed_count=1 -> matched & period_compliant!
+      const taskVerifiedTaskReportV3 = await createSyntheticTask({
+        projectId: projectA,
+        title: "A-任务报告契约指纹与引用v3均匹配",
+        delivery: { delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: assetAId, target_version: "v3", check_item_key: "item-r5-tr-positive" },
+        emptyAcceptance: true,
+        findingVerifyStatus: "confirmed",
+        citedTaskReport: {
+          versionId: String(verA3.id),
+          sha256: String(verA3.content_sha256),
+          bytes: Number(verA3.bytes),
+          version: 3,
+          filename: "spec.md",
+        },
+      });
+      await sql`
+        UPDATE task_reports
+        SET summary_json = summary_json || ${sql.json({ confirmed_count: 1 } as never)}
+        WHERE canvas_id = ${taskVerifiedTaskReportV3.cid}`;
       // Task with needs_human finding to verify tasks:read-only identity never learns about Finding status.
       const taskFindingNeedsHuman = await createSyntheticTask({
         projectId: projectA,
@@ -768,6 +906,33 @@ if (!testDatabaseUrl) {
       assert.equal(staleReportItem.context_asset_bindings.length, 1);
       assert.equal(staleReportItem.context_asset_bindings[0].source, "report_citation");
       assert.equal(staleReportItem.context_asset_bindings[0].version, 3);
+
+      // Review #5 negative assertions: missing digest, malformed digest, old contract digest, and old Finding job contract
+      // MUST all move citations to background context_asset_bindings and NEVER become matched/period_compliant!
+      for (const [label, cid] of [
+        ["finding_report 缺 digest", taskFindingReportMissingDigest.cid],
+        ["finding_report 旧契约同版本 v3", taskFindingReportWrongDigest.cid],
+        ["task_report 缺 digest", taskReportMissingDigest.cid],
+        ["task_report 错格式 digest", taskReportMalformedDigest.cid],
+        ["Finding 来源作业为旧契约", taskFindingOldJobContract.cid],
+      ] as const) {
+        const item = byCanvas.get(cid)!;
+        assert.equal(item.delivery_verdict, "accepted", `${label} 验收结论应保持 accepted`);
+        assert.equal(item.baseline_status, "unverified_missing_version", `${label} 必须保持 unverified_missing_version`);
+        assert.equal(item.period_compliant, false, `${label} 绝不能计入本期达标`);
+        assert.equal(item.actual_citation.citations.length, 0, `${label} 不得进入结果引用`);
+        assert.equal(item.context_asset_bindings.length, 1, `${label} 应降级进入背景挂载/未绑定列表`);
+        assert.equal(item.context_asset_bindings[0].source, "report_citation");
+        assert.equal(item.context_asset_bindings[0].version, 3);
+      }
+
+      // Review #5 positive assertion: bound task_report with exact contract digest + confirmed_count=1 yields matched & period_compliant!
+      const verifiedTrItem = byCanvas.get(taskVerifiedTaskReportV3.cid)!;
+      assert.equal(verifiedTrItem.delivery_verdict, "accepted");
+      assert.equal(verifiedTrItem.baseline_status, "matched", "任务报告含精确契约摘要与确认计数应匹配冻结基线");
+      assert.equal(verifiedTrItem.period_compliant, true);
+      assert.equal(verifiedTrItem.actual_citation.citations.length, 1);
+      assert.equal(verifiedTrItem.context_asset_bindings.length, 0);
 
       // Review #3 negative assertion: failed job's v3 mount MUST NOT make another accepted job period_compliant!
       const crossJobItem = byCanvas.get(taskFailedJobMountedAcceptedOther.cid)!;

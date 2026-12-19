@@ -96,8 +96,9 @@ function matchesExpectedAsset(expected: ExpectedBaselineInput, citation: Deliver
 
 /**
  * Evaluate material version compliance strictly against the task's frozen expected baseline.
- * Only verifiable citations (report_citation, job_shared_asset) participate in matching;
- * self-declared task.result baselines NEVER satisfy baseline_status='matched'.
+ * Only verifiable report_citation records explicitly bound to the task's frozen contract and delivery result
+ * participate in matching; workspace mounts, unbound/stale reports, and self-declared task.result baselines
+ * NEVER satisfy baseline_status='matched'.
  */
 export function evaluateTaskBaselineStatus(input: {
   expected: ExpectedBaselineInput;
@@ -169,7 +170,7 @@ export function evaluateTaskBaselineStatus(input: {
   // Self-declared task.result baseline, workspace job mounts, and unbound reports never substitute for result citations.
   if (sorted.length === 0) {
     const reason = input.hasContextAssetBindings
-      ? "任务作业挂载或未绑定本次验收的报告存在共享材料记录（仅作背景展示），但本次验收结果本身缺少明确绑定的固定版本引用，保持未核实。"
+      ? "任务作业挂载或未绑定本次验收的报告（含缺失、格式错误或契约摘要不匹配的报告）存在共享材料记录（仅作背景展示），但本次验收结果本身缺少明确绑定的固定版本引用，保持未核实。"
       : input.declaredBaseline
         ? `任务仅自述基线 ${input.declaredBaseline}，缺少明确绑定到本次结果的固定版本引用；自述版本不参与基线匹配，保持未核实。`
         : "历史结果未固定资产或版本引用，保持未核实（不改写历史报告或 Plan 状态）。";
@@ -844,4 +845,170 @@ export function aggregateSharedPlatformBlockers(
     if (a.still_blocked_count !== b.still_blocked_count) return b.still_blocked_count - a.still_blocked_count;
     return b.affected_total - a.affected_total;
   });
+}
+
+const TASK_CONTRACT_SHA256_RE = /^sha256:[a-f0-9]{64}$/;
+
+export function isValidTaskContractSha256(value: string | null | undefined): value is string {
+  return typeof value === "string" && TASK_CONTRACT_SHA256_RE.test(value);
+}
+
+export interface AcceptedFindingBindingMeta {
+  id: string;
+  fingerprint: string;
+  created_at: string;
+  confirmed_at: string | null;
+  source_contract_sha256: string | null;
+  source_contract_invalid: boolean;
+  admission_contract_sha256: string | null;
+}
+
+export interface TaskReportBindingInput {
+  report: {
+    status: string;
+    summary_json: Record<string, unknown>;
+    created_at: string;
+  };
+  contractSha256: string | null;
+  contractInvalid: boolean;
+  acceptanceBasis: VerdictEvaluationResult["acceptance_basis"];
+  satisfiedCriteriaCount: number;
+  latestReviewMs: number;
+  acceptedFindings: readonly AcceptedFindingBindingMeta[];
+}
+
+export interface FindingReportBindingInput {
+  report: {
+    finding_id: string;
+    status: string;
+    summary_json: Record<string, unknown>;
+    created_at: string;
+  };
+  contractSha256: string | null;
+  contractInvalid: boolean;
+  acceptanceBasis: VerdictEvaluationResult["acceptance_basis"];
+  acceptedFinding: AcceptedFindingBindingMeta | null;
+}
+
+function asPlainRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
+function asNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function matchesContractDigest(
+  expectedContractSha: string | null,
+  contractInvalid: boolean,
+  reportContractSha: string | null,
+): boolean {
+  if (contractInvalid) return false;
+  if (expectedContractSha !== null) {
+    return (
+      isValidTaskContractSha256(expectedContractSha)
+      && isValidTaskContractSha256(reportContractSha)
+      && reportContractSha === expectedContractSha
+    );
+  }
+  if (reportContractSha !== null && !isValidTaskContractSha256(reportContractSha)) {
+    return false;
+  }
+  return true;
+}
+
+function findingMatchesFrozenContract(
+  finding: AcceptedFindingBindingMeta,
+  expectedContractSha: string | null,
+  contractInvalid: boolean,
+): boolean {
+  if (contractInvalid || finding.source_contract_invalid) return false;
+  if (expectedContractSha !== null) {
+    if (!isValidTaskContractSha256(expectedContractSha)) return false;
+    if (!isValidTaskContractSha256(finding.source_contract_sha256)) return false;
+    if (finding.source_contract_sha256 !== expectedContractSha) return false;
+    if (finding.admission_contract_sha256 !== null && finding.admission_contract_sha256 !== expectedContractSha) {
+      return false;
+    }
+    return true;
+  }
+  if (finding.source_contract_sha256 !== null && !isValidTaskContractSha256(finding.source_contract_sha256)) {
+    return false;
+  }
+  if (finding.admission_contract_sha256 !== null && !isValidTaskContractSha256(finding.admission_contract_sha256)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Determine whether the latest task_report is cryptographically & structurally bound
+ * to the canvas's frozen task_contract and current delivery/acceptance result.
+ * Any missing, malformed, or mismatched contract digest fails closed (moves citations to background).
+ */
+export function isTaskReportBoundToDelivery(input: TaskReportBindingInput): boolean {
+  const { report, contractSha256, contractInvalid, acceptanceBasis, satisfiedCriteriaCount, latestReviewMs, acceptedFindings } = input;
+  if (report.status !== "succeeded") return false;
+  if (report.summary_json.asset_citations_recorded !== true) return false;
+
+  const reportOutcome = asPlainRecord(report.summary_json.task_outcome);
+  const reportContractSha = asNonEmptyString(reportOutcome.task_contract_sha256);
+  if (!matchesContractDigest(contractSha256, contractInvalid, reportContractSha)) return false;
+
+  const reportMs = Date.parse(report.created_at);
+  if (!Number.isFinite(reportMs)) return false;
+
+  if (acceptanceBasis === "goal_review") {
+    if (reportOutcome.result_semantics !== "task_outcome_review") return false;
+    if (Number(reportOutcome.satisfied_criterion_count ?? 0) < satisfiedCriteriaCount) return false;
+    if (latestReviewMs > 0 && reportMs < latestReviewMs) return false;
+    return true;
+  }
+
+  if (acceptanceBasis === "finding_verify") {
+    if (acceptedFindings.length === 0) return false;
+    if (!acceptedFindings.every((f) => findingMatchesFrozenContract(f, contractSha256, contractInvalid))) return false;
+    if (Number(report.summary_json.confirmed_count ?? 0) < acceptedFindings.length) return false;
+    const latestFindingMs = acceptedFindings.reduce((maxMs, f) => {
+      const ts = f.confirmed_at ?? f.created_at;
+      const ms = Date.parse(ts);
+      return Number.isFinite(ms) ? Math.max(maxMs, ms) : maxMs;
+    }, 0);
+    if (latestFindingMs > 0 && reportMs < latestFindingMs) return false;
+    return true;
+  }
+
+  // Non-accepted delivery (e.g., insufficient_evidence / not_satisfied):
+  // still requires succeeded + asset_citations_recorded=true + exact contract digest match above.
+  return true;
+}
+
+/**
+ * Determine whether a finding_report is strictly bound to an accepted Finding's
+ * result identity (finding_id + fingerprint) AND frozen task_contract digest.
+ * Any missing, malformed, or mismatched digest or identity fails closed (moves citations to background).
+ */
+export function isFindingReportBoundToDelivery(input: FindingReportBindingInput): boolean {
+  const { report, contractSha256, contractInvalid, acceptanceBasis, acceptedFinding } = input;
+  if (acceptanceBasis !== "finding_verify") return false;
+  if (!acceptedFinding || report.finding_id !== acceptedFinding.id) return false;
+  if (report.status !== "succeeded") return false;
+  if (report.summary_json.asset_citations_recorded !== true) return false;
+
+  if (asNonEmptyString(report.summary_json.finding_id) !== acceptedFinding.id) return false;
+  if (asNonEmptyString(report.summary_json.fingerprint) !== acceptedFinding.fingerprint) return false;
+
+  const reportMs = Date.parse(report.created_at);
+  if (!Number.isFinite(reportMs)) return false;
+  const findingAcceptanceMs = Date.parse(acceptedFinding.confirmed_at ?? acceptedFinding.created_at);
+  if (Number.isFinite(findingAcceptanceMs) && reportMs < findingAcceptanceMs) return false;
+
+  if (!findingMatchesFrozenContract(acceptedFinding, contractSha256, contractInvalid)) return false;
+
+  const reportOutcome = asPlainRecord(report.summary_json.task_outcome);
+  const reportContractSha = asNonEmptyString(reportOutcome.task_contract_sha256);
+  const requiredContractSha = contractSha256 ?? acceptedFinding.source_contract_sha256;
+  if (!matchesContractDigest(requiredContractSha, contractInvalid, reportContractSha)) return false;
+
+  return true;
 }

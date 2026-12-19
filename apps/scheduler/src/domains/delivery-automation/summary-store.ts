@@ -30,6 +30,9 @@ import {
   aggregateSharedPlatformBlockers,
   evaluateTaskBaselineStatus,
   evaluateTaskDeliveryVerdict,
+  isFindingReportBoundToDelivery,
+  isTaskReportBoundToDelivery,
+  type AcceptedFindingBindingMeta,
   type CatalogAssetSnapshot,
   type ExpectedBaselineInput,
   type PlatformStateSnapshot,
@@ -73,11 +76,13 @@ function extractExpectedBaseline(targetJson: unknown): {
   checkItemKey: string | null;
   expectedCriteriaIds: string[];
   contractSha256: string | null;
+  contractInvalid: boolean;
 } {
   const target = asObj(targetJson);
   const rawContract = target.task_contract;
   let expectedCriteriaIds: string[] = [];
   let contractSha256: string | null = null;
+  let contractInvalid = false;
   if (rawContract && typeof rawContract === "object" && !Array.isArray(rawContract)) {
     try {
       const normalized = normalizeTaskContract(rawContract);
@@ -86,6 +91,7 @@ function extractExpectedBaseline(targetJson: unknown): {
     } catch {
       expectedCriteriaIds = [];
       contractSha256 = null;
+      contractInvalid = true;
     }
     const c = rawContract as Record<string, unknown>;
     const delivery = asObj(c.delivery);
@@ -107,6 +113,7 @@ function extractExpectedBaseline(targetJson: unknown): {
         checkItemKey,
         expectedCriteriaIds,
         contractSha256,
+        contractInvalid,
       };
     }
     const legacyBaseline = asTrimmed(c.baseline);
@@ -123,6 +130,7 @@ function extractExpectedBaseline(targetJson: unknown): {
         checkItemKey,
         expectedCriteriaIds,
         contractSha256,
+        contractInvalid,
       };
     }
     return {
@@ -131,6 +139,7 @@ function extractExpectedBaseline(targetJson: unknown): {
       checkItemKey,
       expectedCriteriaIds,
       contractSha256,
+      contractInvalid,
     };
   }
   return {
@@ -139,7 +148,18 @@ function extractExpectedBaseline(targetJson: unknown): {
     checkItemKey: null,
     expectedCriteriaIds: [],
     contractSha256: null,
+    contractInvalid: rawContract !== undefined && rawContract !== null,
   };
+}
+
+function digestFrozenSourceContract(rawContract: unknown): { sha256: string | null; invalid: boolean } {
+  if (rawContract === undefined || rawContract === null) return { sha256: null, invalid: false };
+  if (typeof rawContract !== "object" || Array.isArray(rawContract)) return { sha256: null, invalid: true };
+  try {
+    return { sha256: taskContractDigest(normalizeTaskContract(rawContract)), invalid: false };
+  } catch {
+    return { sha256: null, invalid: true };
+  }
 }
 
 export async function readDeliverySummary(
@@ -236,7 +256,13 @@ export async function readDeliverySummary(
     finished_at: string | null;
     attempt_error_code: string | null;
   }>>();
-  const findingsByCanvas = new Map<string, Array<{ id: string; job_id: string; verify_status: string; severity: string; updated_at: string }>>();
+  interface FindingSummaryRow extends AcceptedFindingBindingMeta {
+    job_id: string;
+    verify_status: string;
+    severity: string;
+    updated_at: string;
+  }
+  const findingsByCanvas = new Map<string, FindingSummaryRow[]>();
   interface TaskReportMeta {
     id: string;
     status: string;
@@ -284,10 +310,33 @@ export async function readDeliverySummary(
         ORDER BY j.created_at ASC, j.id ASC`,
 
       perms.canReadFindings
-        ? db<{ id: string; job_id: string; canvas_id: string; verify_status: string; severity: string; updated_at: string | Date }[]>`
-            SELECT f.id::text AS id, f.job_id::text AS job_id, j.canvas_id, f.verify_status, f.severity, f.updated_at
+        ? db<{
+            id: string;
+            job_id: string;
+            canvas_id: string;
+            fingerprint: string;
+            verify_status: string;
+            severity: string;
+            created_at: string | Date;
+            updated_at: string | Date;
+            confirmed_at: string | Date | null;
+            source_task_contract: unknown;
+            admission_contract_sha256: string | null;
+          }[]>`
+            SELECT f.id::text AS id, f.job_id::text AS job_id, j.canvas_id,
+                   f.fingerprint, f.verify_status, f.severity, f.created_at, f.updated_at,
+                   vr.finished_at AS confirmed_at,
+                   j.agent_snapshot_json->'task_contract' AS source_task_contract,
+                   f.raw_json->'task_outcome_admission'->>'task_contract_sha256' AS admission_contract_sha256
             FROM findings f
             JOIN jobs j ON j.id = f.job_id
+            LEFT JOIN LATERAL (
+              SELECT finished_at
+              FROM finding_verification_rounds
+              WHERE finding_id = f.id AND final_outcome = 'confirmed'
+              ORDER BY attempt DESC
+              LIMIT 1
+            ) vr ON true
             WHERE j.canvas_id = ANY(${canvasIds}::text[])`
         : Promise.resolve([]),
 
@@ -428,12 +477,19 @@ export async function readDeliverySummary(
 
     for (const row of findingRows) {
       const list = findingsByCanvas.get(row.canvas_id) ?? [];
+      const sourceContract = digestFrozenSourceContract(row.source_task_contract);
       list.push({
         id: row.id,
         job_id: row.job_id,
+        fingerprint: row.fingerprint,
         verify_status: row.verify_status,
         severity: row.severity,
+        created_at: new Date(row.created_at).toISOString(),
         updated_at: new Date(row.updated_at).toISOString(),
+        confirmed_at: row.confirmed_at ? new Date(row.confirmed_at).toISOString() : null,
+        source_contract_sha256: sourceContract.sha256,
+        source_contract_invalid: sourceContract.invalid,
+        admission_contract_sha256: asTrimmed(row.admission_contract_sha256),
       });
       findingsByCanvas.set(row.canvas_id, list);
     }
@@ -547,7 +603,7 @@ export async function readDeliverySummary(
 
   for (const canvas of canvases) {
     const targetObj = asObj(canvas.target_json);
-    const { expected, deliveryBatch, checkItemKey, expectedCriteriaIds, contractSha256 } = extractExpectedBaseline(targetObj);
+    const { expected, deliveryBatch, checkItemKey, expectedCriteriaIds, contractSha256, contractInvalid } = extractExpectedBaseline(targetObj);
     if (deliveryBatch) batchesSet.add(deliveryBatch);
 
     const catalog = catalogByProjectId.get(canvas.project_id) ?? {
@@ -576,7 +632,12 @@ export async function readDeliverySummary(
         artifactId: r.artifactId,
         jobId: r.jobId,
         sourceJobIds: r.assignment?.forbidden_job_ids ?? [],
-        blockedReasons: r.blockedReasons,
+        blockedReasons: [
+          ...r.blockedReasons,
+          ...(contractInvalid || (contractSha256 && r.assignment?.request.task_contract_sha256 !== contractSha256)
+            ? ["goal_review_contract_mismatch"]
+            : []),
+        ],
         criteria: r.criteria,
       })),
       goalReviewBlockedReasons: goalReviewData.blockedReasons,
@@ -590,71 +651,55 @@ export async function readDeliverySummary(
       findingsReadable: perms.canReadFindings,
     });
 
-    // Strict citation attribution (#1689 Review #4):
+    // Strict citation attribution (#1689 Reviews #4–#5):
     // 1. ALL job_shared_asset_versions mounts (maker, reviewer, failed, running) are ALWAYS background context ONLY.
-    // 2. ONLY explicit report_asset_citations on a report explicitly bound to the current delivery/acceptance result
-    //    qualify for baseline_status matching; unbound/stale reports stay in background context_asset_bindings.
+    // 2. ONLY explicit report_asset_citations on a report cryptographically bound to the frozen task_contract digest
+    //    AND current acceptance/result identity qualify for baseline_status matching; missing/malformed/mismatched
+    //    digests or unbound reports always move to background context_asset_bindings.
     const resultCitations: DeliveryCitationEvidence[] = [];
     const contextAssetBindings: DeliveryCitationEvidence[] = [...(jobAssetBindingsByCanvas.get(canvas.id) ?? [])];
 
     const latestTaskReport = latestTaskReportByCanvas.get(canvas.id) ?? null;
     const canvasFindingReports = findingReportsByCanvas.get(canvas.id) ?? [];
-
-    const taskReportIsBound = (tr: TaskReportMeta): boolean => {
-      if (tr.status !== "succeeded") return false;
-      if (tr.summary_json.asset_citations_recorded !== true) return false;
-      const reportOutcome = asObj(tr.summary_json.task_outcome);
-      const reportContractSha = asTrimmed(reportOutcome.task_contract_sha256);
-      if (contractSha256 && reportContractSha && reportContractSha !== contractSha256) return false;
-
-      if (verdictEval.acceptance_basis === "goal_review") {
-        // Must explicitly reflect this goal_review outcome & contract digest, and be generated after the accepted reviews.
-        if (reportOutcome.result_semantics !== "task_outcome_review") return false;
-        if (contractSha256 && reportContractSha !== contractSha256) return false;
-        if (Number(reportOutcome.satisfied_criterion_count ?? 0) < verdictEval.satisfied_criteria_count) return false;
-        const reviewTimes = reviewCreatedAtByCanvas.get(canvas.id);
-        const latestReviewMs = verdictEval.accepted_review_artifact_ids.reduce((maxMs, aid) => {
-          const ts = reviewTimes?.get(aid);
-          const ms = ts ? Date.parse(ts) : Number.NaN;
-          return Number.isFinite(ms) ? Math.max(maxMs, ms) : maxMs;
-        }, 0);
-        if (latestReviewMs > 0 && Date.parse(tr.created_at) < latestReviewMs) return false;
-        return true;
+    const acceptedFindingById = new Map<string, FindingSummaryRow>();
+    for (const f of findings) {
+      if (verdictEval.accepted_finding_ids.includes(f.id)) {
+        acceptedFindingById.set(f.id, f);
       }
-
-      if (verdictEval.acceptance_basis === "finding_verify") {
-        const acceptedFindingSet = new Set(verdictEval.accepted_finding_ids);
-        const acceptedFindings = findings.filter((f) => acceptedFindingSet.has(f.id));
-        const latestFindingMs = acceptedFindings.reduce((maxMs, f) => {
-          const ms = Date.parse(f.updated_at);
-          return Number.isFinite(ms) ? Math.max(maxMs, ms) : maxMs;
-        }, 0);
-        if (Number(tr.summary_json.confirmed_count ?? 0) < acceptedFindings.length) return false;
-        if (latestFindingMs > 0 && Date.parse(tr.created_at) < latestFindingMs) return false;
-        return true;
-      }
-
-      // Non-accepted delivery (e.g., insufficient_evidence / not_satisfied): latest succeeded report with recorded citations.
-      return true;
-    };
+    }
+    const acceptedFindings = [...acceptedFindingById.values()];
+    const reviewTimes = reviewCreatedAtByCanvas.get(canvas.id);
+    const latestReviewMs = verdictEval.accepted_review_artifact_ids.reduce((maxMs, aid) => {
+      const ts = reviewTimes?.get(aid);
+      const ms = ts ? Date.parse(ts) : Number.NaN;
+      return Number.isFinite(ms) ? Math.max(maxMs, ms) : maxMs;
+    }, 0);
 
     if (latestTaskReport && latestTaskReport.citations.length > 0) {
-      if (taskReportIsBound(latestTaskReport)) {
+      if (isTaskReportBoundToDelivery({
+        report: latestTaskReport,
+        contractSha256,
+        contractInvalid,
+        acceptanceBasis: verdictEval.acceptance_basis,
+        satisfiedCriteriaCount: verdictEval.satisfied_criteria_count,
+        latestReviewMs,
+        acceptedFindings,
+      })) {
         resultCitations.push(...latestTaskReport.citations);
       } else {
         contextAssetBindings.push(...latestTaskReport.citations);
       }
     }
 
-    const acceptedFindingIdSet = new Set(verdictEval.accepted_finding_ids);
     for (const fr of canvasFindingReports) {
       if (fr.citations.length === 0) continue;
-      const boundToAcceptedFinding =
-        verdictEval.acceptance_basis === "finding_verify"
-        && fr.status === "succeeded"
-        && fr.summary_json.asset_citations_recorded === true
-        && acceptedFindingIdSet.has(fr.finding_id);
-      if (boundToAcceptedFinding) {
+      if (isFindingReportBoundToDelivery({
+        report: fr,
+        contractSha256,
+        contractInvalid,
+        acceptanceBasis: verdictEval.acceptance_basis,
+        acceptedFinding: acceptedFindingById.get(fr.finding_id) ?? null,
+      })) {
         resultCitations.push(...fr.citations);
       } else {
         contextAssetBindings.push(...fr.citations);
@@ -729,17 +774,17 @@ export async function readDeliverySummary(
     const [claimsControl, recentClaimsAudits, pausedWorkers] = await Promise.all([
       readPlatformClaimsControl(db),
       perms.canReadPlatformAdmin
-        ? db<{ action: string; created_at: string | Date }[]>`
-            SELECT action, created_at
+        ? db<{ action: string; at: string | Date }[]>`
+            SELECT action, at
             FROM audit_logs
             WHERE action IN ('platform.claims.paused', 'platform.claims.resumed')
-              AND created_at >= now() - interval '7 days'
-            ORDER BY created_at DESC
+              AND at >= now() - interval '7 days'
+            ORDER BY at DESC
             LIMIT 10`
         : Promise.resolve([]),
       perms.canReadPlatformAdmin
-        ? db<{ name: string }[]>`
-            SELECT name FROM worker_nodes WHERE dispatch_paused_at IS NOT NULL ORDER BY name ASC`
+        ? db<{ id: string }[]>`
+            SELECT id FROM worker_nodes WHERE dispatch_paused_at IS NOT NULL ORDER BY id ASC`
         : Promise.resolve([]),
     ]);
 
@@ -748,13 +793,13 @@ export async function readDeliverySummary(
     if (!claimsControl.paused && recentClaimsAudits.length > 0) {
       const latestResume = recentClaimsAudits.find((row) => row.action === "platform.claims.resumed");
       if (latestResume) {
-        const resumeMs = new Date(latestResume.created_at).getTime();
+        const resumeMs = new Date(latestResume.at).getTime();
         const priorPause = recentClaimsAudits.find(
-          (row) => row.action === "platform.claims.paused" && new Date(row.created_at).getTime() <= resumeMs,
+          (row) => row.action === "platform.claims.paused" && new Date(row.at).getTime() <= resumeMs,
         );
         if (priorPause) {
-          lastPauseWindowStart = new Date(priorPause.created_at).toISOString();
-          lastPauseWindowEnd = new Date(latestResume.created_at).toISOString();
+          lastPauseWindowStart = new Date(priorPause.at).toISOString();
+          lastPauseWindowEnd = new Date(latestResume.at).toISOString();
         }
       }
     }
@@ -771,7 +816,7 @@ export async function readDeliverySummary(
       lastPauseWindowStart,
       lastPauseWindowEnd,
       pausedWorkerCount: pausedWorkers.length,
-      pausedWorkerNames: pausedWorkers.map((w) => w.name),
+      pausedWorkerNames: pausedWorkers.map((w) => w.id),
       opensandboxHealthLevel: osHealth.level,
       opensandboxHealthError: osHealth.error,
       opensandboxCreateCircuitState: osCreateCircuit.state,
