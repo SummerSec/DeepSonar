@@ -281,6 +281,8 @@ export function mapOpenSandboxNetworkPolicy(
 
 export const OPENSANDBOX_TRAFFIC_AUDIT_META = "deepsonar.traffic_audit";
 export const OPENSANDBOX_TRAFFIC_DECRYPT_META = "deepsonar.traffic_decrypt";
+export const OPENSANDBOX_TLS_INTERCEPT_META = "deepsonar.tls_intercept";
+export const OPENSANDBOX_TLS_IMPERSONATE_META = "deepsonar.tls_impersonate";
 
 /**
  * OpenSandbox 1.3.0 validates metadata values with Kubernetes label-value syntax:
@@ -326,20 +328,30 @@ export function mapOpenSandboxTrafficAuditConfig(
   }
   const cfg = input.trafficAudit;
   const decrypt = Boolean(cfg?.enabled && cfg.allowTlsDecryption === true);
-  // Default-on Egress browser TLS fingerprint impersonation for all egress-permitted sandboxes
-  // unless explicitly opted out while traffic-audit decryption is also off.
-  // Never enables traffic-audit capture or plaintext archival without explicit project authorization.
-  const transparentForImpersonation = !isTlsImpersonationExplicitlyDisabled(input.env);
+  // Explicit project traffic-audit policy with allowTlsDecryption=false (metadata_only)
+  // forbids MITM TLS interception; never override it with transparent proxy impersonation.
+  const metadataOnlyNoIntercept = Boolean(cfg?.enabled && cfg.allowTlsDecryption !== true);
+  const impersonationRequested = !metadataOnlyNoIntercept && !isTlsImpersonationExplicitlyDisabled(input.env);
+  // Three independent boundaries are always surfaced explicitly via metadata:
+  // 1. deepsonar.tls_intercept: whether the Egress sidecar terminates/re-encrypts HTTPS in memory
+  // 2. deepsonar.traffic_audit: whether traffic capture/indexing is attached (requires project policy)
+  // 3. deepsonar.traffic_decrypt: whether decrypted HTTPS plaintext archival/retention is authorized
+  const transparentIntercept = decrypt || impersonationRequested;
   if (!cfg?.enabled) {
     return {
-      env: transparentForImpersonation ? { OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT: "true" } : {},
-      metadata: {},
+      env: transparentIntercept ? { OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT: "true" } : {},
+      metadata: {
+        [OPENSANDBOX_TLS_INTERCEPT_META]: transparentIntercept ? "true" : "false",
+        [OPENSANDBOX_TLS_IMPERSONATE_META]: impersonationRequested ? "enabled" : "disabled",
+      },
     };
   }
   const maxBytes = Math.max(1024, Math.floor(cfg.maxBytes));
   const metadata: Record<string, string> = {
     [OPENSANDBOX_TRAFFIC_AUDIT_META]: "enabled",
     [OPENSANDBOX_TRAFFIC_DECRYPT_META]: decrypt ? "true" : "false",
+    [OPENSANDBOX_TLS_INTERCEPT_META]: transparentIntercept ? "true" : "false",
+    [OPENSANDBOX_TLS_IMPERSONATE_META]: impersonationRequested ? "enabled" : "disabled",
   };
   const instanceLabel = cfg.agentInstanceId ? sanitizeOpenSandboxMetadataLabelValue(cfg.agentInstanceId) : undefined;
   const roleLabel = cfg.agentRole ? sanitizeOpenSandboxMetadataLabelValue(cfg.agentRole) : undefined;
@@ -356,7 +368,7 @@ export function mapOpenSandboxTrafficAuditConfig(
       ? { DEEPSONAR_TRAFFIC_AUDIT_PLATFORM_HOSTS: cfg.platformHosts.join(",") }
       : {}),
   };
-  if (decrypt || transparentForImpersonation) {
+  if (transparentIntercept) {
     env.OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT = "true";
   }
   // Only enable plaintext audit capture output when TLS decryption is explicitly authorized;
