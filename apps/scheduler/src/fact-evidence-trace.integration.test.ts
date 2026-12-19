@@ -395,9 +395,10 @@ if (!databaseUrl) {
             profile: "general",
           },
         } as never);
-        const [preFinding] = await sql`SELECT id, verify_status, raw_json FROM findings WHERE job_id=${preMakerJob}`;
-        assert.ok(preFinding);
-        assert.notEqual(preFinding.verify_status, "confirmed");
+        const [preFindingBeforeEmit] = await sql`SELECT id, verify_status, raw_json FROM findings WHERE job_id=${preMakerJob}`;
+        assert.ok(preFindingBeforeEmit);
+        assert.notEqual(preFindingBeforeEmit.verify_status, "confirmed");
+        const preFinding = preFindingBeforeEmit;
 
         const preJobDir = path.join(blobDir, "jobs", preTestJob);
         const prePrimaryRel = `attempts/${preTestAtt}/p.txt`;
@@ -459,6 +460,16 @@ if (!databaseUrl) {
           await sql`UPDATE job_attempts SET status='succeeded',phase='terminal' WHERE id=${aId}`;
         }
 
+        // 阶段 1（提交 Fact 后、任何 GET 之前）：attachVerificationEvidence 仅按既有规则冻结首次 subject_revision，
+        // Finding 必须保持未确认、未采纳该 Fact（无 used_fact_ids）。
+        const [preFindingAfterEmit] = await sql`SELECT verify_status, raw_json FROM findings WHERE id=${preFinding.id}`;
+        assert.equal(preFindingAfterEmit.verify_status, preFindingBeforeEmit.verify_status);
+        assert.notEqual(preFindingAfterEmit.verify_status, "confirmed");
+        const afterEmitVerState = (preFindingAfterEmit.raw_json as Record<string, unknown>)?.verification_state as Record<string, unknown> | undefined;
+        assert.equal(afterEmitVerState?.subject_revision, "synthetic-rev-1");
+        assert.equal(afterEmitVerState?.used_fact_ids, undefined);
+
+        // 阶段 2（首次 GET Fact 详情后）：返回留存诊断，且对 Finding 零写入。
         const preFactRes = await app.inject({
           method: "GET",
           url: `/canvases/${preCanvasId}/facts/${String(preArt.node_id)}`,
@@ -469,7 +480,11 @@ if (!databaseUrl) {
         assert.equal(preFactBody.control_check_diagnosis.status, "insufficient_evidence");
         assert.equal(preFactBody.control_check_diagnosis.retained_integrity.retained_bytes_verified, true);
         assert.equal(preFactBody.control_check_diagnosis.execution_assurance, "not_attested");
+        const [preFindingAfterFactGet] = await sql`SELECT verify_status, raw_json FROM findings WHERE id=${preFinding.id}`;
+        assert.equal(preFindingAfterFactGet.verify_status, preFindingAfterEmit.verify_status);
+        assert.deepEqual(preFindingAfterFactGet.raw_json, preFindingAfterEmit.raw_json);
 
+        // 阶段 3（第二次 GET Finding evidence-trace 后）：不把该 Fact 标成采纳，且对 Finding 零写入。
         const preTraceRes = await app.inject({
           method: "GET",
           url: `/findings/${String(preFinding.id)}/evidence-trace`,
@@ -480,9 +495,10 @@ if (!databaseUrl) {
         assert.deepEqual(preTrace.used_fact_ids, []);
         assert.deepEqual(preTrace.facts, []);
 
-        const [preFindingAfter] = await sql`SELECT verify_status, raw_json FROM findings WHERE id=${preFinding.id}`;
-        assert.equal(preFindingAfter.verify_status, preFinding.verify_status);
-        assert.deepEqual(preFindingAfter.raw_json, preFinding.raw_json);
+        const [preFindingAfterTraceGet] = await sql`SELECT verify_status, raw_json FROM findings WHERE id=${preFinding.id}`;
+        assert.equal(preFindingAfterTraceGet.verify_status, preFindingAfterEmit.verify_status);
+        assert.notEqual(preFindingAfterTraceGet.verify_status, "confirmed");
+        assert.deepEqual(preFindingAfterTraceGet.raw_json, preFindingAfterEmit.raw_json);
       });
     } finally {
       if (closeApp) await closeApp().catch(() => undefined);
