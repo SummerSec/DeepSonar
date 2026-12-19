@@ -6,6 +6,8 @@ const PROMPT_MAX_EVIDENCE_KEYS = 32;
 const PROMPT_MAX_KEY_CHARS = 64;
 const PROMPT_MAX_FAILED_GATES = 16;
 const PROMPT_MAX_TEXT_CHARS = 500;
+const PROMPT_MAX_CONTROL_STEPS = 8;
+const PROMPT_MAX_CONTROL_REFS = 8;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -116,10 +118,64 @@ export function projectVulnologyAuditForPrompt(raw: unknown): Record<string, unk
   };
 }
 
+/**
+ * 将单条 Fact 提交的 control_check 收缩为受限只读摘要。
+ * - 观察模式提示，绝不伪装成宿主执行认证（execution_assurance 恒为 not_attested）；
+ * - 绝不读取 proof_path（该字段属于 VulnProofClaim）。
+ */
+export function projectSubmittedControlCheckForPrompt(raw: unknown): Record<string, unknown> | undefined {
+  const rec = asRecord(raw);
+  if (!rec) return undefined;
+  const subjectRevision = boundedText(rec.subject_revision, 200);
+  const outcome =
+    rec.outcome === "supports" || rec.outcome === "refutes" || rec.outcome === "inconclusive"
+      ? rec.outcome
+      : null;
+  if (!subjectRevision && !outcome) return undefined;
+  const steps = Array.isArray(rec.steps)
+    ? rec.steps
+        .map((step) => boundedText(step, PROMPT_MAX_TEXT_CHARS))
+        .filter((step): step is string => step !== null)
+        .slice(0, PROMPT_MAX_CONTROL_STEPS)
+    : [];
+  const artifactRefs = Array.isArray(rec.artifact_refs)
+    ? rec.artifact_refs
+        .map((item) => {
+          const ref = asRecord(item);
+          if (!ref) return null;
+          const uri = boundedText(ref.uri, 300);
+          if (!uri) return null;
+          const rawSha = typeof ref.sha256 === "string" ? ref.sha256.trim().replace(/^sha256:/iu, "").toLowerCase() : "";
+          const sha256 = /^[0-9a-f]{64}$/u.test(rawSha) ? rawSha : null;
+          return sha256 ? { uri, sha256 } : { uri };
+        })
+        .filter((item): item is { uri: string; sha256?: string } => item !== null)
+        .slice(0, PROMPT_MAX_CONTROL_REFS)
+    : [];
+  return {
+    mode: "observation",
+    execution_assurance: "not_attested",
+    ...(subjectRevision ? { subject_revision: subjectRevision } : {}),
+    ...(outcome ? { outcome } : {}),
+    steps,
+    ...(boundedText(rec.expected, PROMPT_MAX_TEXT_CHARS) ? { expected: boundedText(rec.expected, PROMPT_MAX_TEXT_CHARS) } : {}),
+    ...(boundedText(rec.actual, PROMPT_MAX_TEXT_CHARS) ? { actual: boundedText(rec.actual, PROMPT_MAX_TEXT_CHARS) } : {}),
+    ...(typeof rec.exit_code === "number" && Number.isInteger(rec.exit_code) ? { exit_code: rec.exit_code } : {}),
+    ...(typeof rec.expected_exit_code === "number" && Number.isInteger(rec.expected_exit_code)
+      ? { expected_exit_code: rec.expected_exit_code }
+      : {}),
+    ...(boundedText(rec.runtime_digest, 128) ? { runtime_digest: boundedText(rec.runtime_digest, 128) } : {}),
+    artifact_ref_count: Array.isArray(rec.artifact_refs) ? rec.artifact_refs.length : 0,
+    artifact_refs: artifactRefs,
+    note: "观察模式可选对照声明（未获宿主执行认证，不阻断既有确认硬门）",
+  };
+}
+
 /** Bounded Fact-only model view; retain authoritative status and composed gate. */
 export function projectVerifyEvidenceForPrompt(evidence: EvidenceSnapshot): Record<string, unknown> {
   const slim = (row: Record<string, unknown>) => {
     const submittedVulnology = projectSubmittedVulnologyForPrompt(row.vulnology);
+    const submittedControlCheck = projectSubmittedControlCheckForPrompt(row.control_check);
     return {
       node_id: row.node_id,
       job_id: row.job_id,
@@ -140,6 +196,7 @@ export function projectVerifyEvidenceForPrompt(evidence: EvidenceSnapshot): Reco
       attempted_refutation: row.attempted_refutation,
       environment: row.environment,
       ...(submittedVulnology ? { vulnology: submittedVulnology } : {}),
+      ...(submittedControlCheck ? { control_check: submittedControlCheck } : {}),
     };
   };
   const auditProjection = projectVulnologyAuditForPrompt(evidence.vulnology);

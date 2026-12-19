@@ -1446,6 +1446,7 @@ const OPS: Op[] = [
           plan_criterion_source: { type: "object", nullable: true, additionalProperties: true, description: "当前 Artifact/Job/Attempt 与留存文件内容版本、eligible 和不可用原因；不包含文件原文。" },
           plan_bindings: { type: "object", additionalProperties: true, description: "最近 32 条操作员判据绑定审计及 truncated；完整决策留在 append-only audit_logs。" },
           goal_review_options: { type: "object", additionalProperties: true, description: "最多20条可显式关联的目标评审身份、判据、expected_review_sha256及阻塞原因；与证据来源共享8MiB预算。可选项不是操作员授权。" },
+          control_check_diagnosis: { type: "object", nullable: true, additionalProperties: true, description: "观察模式只读对照检查三维诊断（material_claim / retained_integrity / execution_assurance=not_attested）；普通观察 Fact 为 null，不阻断既有确认硬门。" },
           trace: {
             type: "object",
             additionalProperties: false,
@@ -2105,7 +2106,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/findings/{id}/evidence-trace",
     summary: "Finding Fact↔Evidence 只读溯源（确认依据可复查）",
-    description: "按 used_fact_ids 解析 canvas Fact 节点（非 artifact_evidence FK）；诊断缺失引用、错误类型、跨项目/画布、来源失败、修订不符；source_event 绑定真实当前成功 Attempt，精确 URI 以共享 8 MiB 预算重读保留字节，不以 manifest 摘要或后缀匹配冒充观测。facts.retained_bytes_verified 仅表示字节核验；runtime_claim_structured 表示 Agent 声明形状，execution_assurance 固定 not_attested，runtime_proof=false。replay.kind=evidence_integrity_check，不运行命令，也不改写 Verify、Plan 或提交资格。content_integrity_digest 为历史冻结摘要，与 Hub gate_fingerprint / evidence_signature 分离。不扩大 findings:read 权限。",
+    description: "按 used_fact_ids 解析 canvas Fact 节点（非 artifact_evidence FK）；诊断缺失引用、错误类型、跨项目/画布、来源失败、修订不符；source_event 绑定真实当前成功 Attempt，精确 URI 以共享 8 MiB 预算重读保留字节，不以 manifest 摘要或后缀匹配冒充观测。facts.retained_bytes_verified 仅表示字节核验；runtime_claim_structured 表示 Agent 声明形状，execution_assurance 固定 not_attested，runtime_proof=false；每条 Fact 附带观察模式只读 control_check_diagnosis（material_claim / retained_integrity / execution_assurance=not_attested，严格拦截主测试与对照复用同 URI 或同 SHA-256 附件，不阻断既有确认硬门）。replay.kind=evidence_integrity_check，不运行命令，也不改写 Verify、Plan 或提交资格。content_integrity_digest 为历史冻结摘要，与 Hub gate_fingerprint / evidence_signature 分离。不扩大 findings:read 权限。",
     scope: "findings:read",
     tags: ["Findings"],
   },

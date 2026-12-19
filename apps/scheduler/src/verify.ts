@@ -236,6 +236,7 @@ export function buildEvidenceSnapshot(
       attempted_refutation: verification.attempted_refutation ?? [],
       environment: verification.environment ?? null,
       ...(verification.vulnology !== undefined ? { vulnology: verification.vulnology } : {}),
+      ...(verification.control_check !== undefined ? { control_check: verification.control_check } : {}),
       observed_content_digests: verification.observed_content_digests ?? null,
       content_readable: verification.content_readable !== false,
       content_unreadable_reason: verification.content_unreadable_reason ?? null,

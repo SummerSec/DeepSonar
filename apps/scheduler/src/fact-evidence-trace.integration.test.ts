@@ -205,6 +205,135 @@ if (!databaseUrl) {
         assert.equal((await f.read(await tokenFor(other.projectId, ["findings:read"])) ).statusCode, 403);
         await unchanged(f);
       });
+      await t.test("control_check observation diagnosis covers positive, reused-artifact, wrong-revision, unrecorded and Fact detail endpoint", async () => {
+        // 1. 历史/省略 control_check 的 Fact 统一返回 unrecorded 且保持 execution_assurance=not_attested
+        const plain = await fixture();
+        const plainTrace = await plain.trace();
+        assert.equal(plainTrace.facts[0].control_check_diagnosis.status, "unrecorded");
+        assert.equal(plainTrace.facts[0].control_check_diagnosis.execution_assurance, "not_attested");
+        const plainFactRes = await app.inject({
+          method: "GET",
+          url: `/canvases/${plain.canvasId}/facts/${plain.factId}`,
+          headers: await tokenFor(plain.projectId, ["tasks:read"]),
+        });
+        assert.equal(plainFactRes.statusCode, 200, plainFactRes.payload);
+        assert.equal(plainFactRes.json().control_check_diagnosis.status, "unrecorded");
+        assert.equal(plainFactRes.json().control_check_diagnosis.execution_assurance, "not_attested");
+        await unchanged(plain);
+
+        // 2. 带独立对照留存附件的正例：retained_bytes_verified=true 与 execution_assurance=not_attested 共存，Fact 详情与 Finding trace 一致
+        const buildControlFixture = async (opts: {
+          reusePrimaryUri?: boolean;
+          reusePrimaryContent?: boolean;
+          controlRevision?: string;
+          controlOutcome?: "supports" | "refutes";
+          controlActual?: string;
+        }) => {
+          const base = await fixture();
+          await sql`UPDATE jobs SET status='running' WHERE id=${base.reviewer.jobId}`;
+          await sql`UPDATE job_attempts SET status='active',phase='agent.ready' WHERE id=${base.reviewer.attemptId}`;
+          const jobDir = path.join(blobDir, "jobs", base.reviewer.jobId);
+          const primaryRel = `attempts/${base.reviewer.attemptId}/primary.txt`;
+          const primaryBytes = Buffer.from("HTTP/1.1 200 OK\nsecret_leak=1\n");
+          const primaryHash = createHash("sha256").update(primaryBytes).digest("hex");
+          await writeFile(path.join(jobDir, primaryRel), primaryBytes);
+
+          const controlRel = `attempts/${base.reviewer.attemptId}/control.txt`;
+          const controlBytes = opts.reusePrimaryContent ? primaryBytes : Buffer.from("HTTP/1.1 403 Forbidden\ndenied\n");
+          const controlHash = createHash("sha256").update(controlBytes).digest("hex");
+          await writeFile(path.join(jobDir, controlRel), controlBytes);
+
+          await writeFile(
+            path.join(jobDir, "manifest.json"),
+            JSON.stringify({
+              v: 1,
+              job_id: base.reviewer.jobId,
+              finalized_at: new Date().toISOString(),
+              files: [
+                { path: primaryRel, name: "primary.txt", bytes: primaryBytes.length, sha256: primaryHash },
+                { path: controlRel, name: "control.txt", bytes: controlBytes.length, sha256: controlHash },
+              ],
+            }),
+          );
+          const primaryUri = `jobs/${base.reviewer.jobId}/${primaryRel}`;
+          const controlUri = opts.reusePrimaryUri ? primaryUri : `jobs/${base.reviewer.jobId}/${controlRel}`;
+          const evId = randomUUID();
+          await ingestEvent(base.reviewer.jobId, {
+            v: 1,
+            event_id: evId,
+            type: "fact",
+            payload: {
+              title: "Control check integration observation",
+              description: "Independent test with structured optional control_check observation.",
+              verification: {
+                finding_id: base.findingId,
+                evidence_kind: "test",
+                outcome: "supports",
+                subject_revision: "fixture-v1",
+                steps: ["send tenant-A token to tenant-B record"],
+                expected: "HTTP 403",
+                actual: "HTTP 200 leaked record",
+                exit_code: 0,
+                artifact_refs: [{ uri: primaryUri, sha256: primaryHash }],
+                control_check: {
+                  subject_revision: opts.controlRevision ?? "fixture-v1",
+                  outcome: opts.controlOutcome ?? "supports",
+                  steps: ["send tenant-A token to guarded control endpoint"],
+                  expected: "HTTP 403",
+                  actual: opts.controlActual ?? "HTTP 403 Forbidden",
+                  exit_code: 0,
+                  expected_exit_code: 0,
+                  artifact_refs: [{ uri: controlUri, sha256: opts.reusePrimaryUri ? primaryHash : controlHash }],
+                },
+              },
+            },
+          } as never);
+          const [art] = await sql`SELECT node_id FROM artifacts WHERE job_id=${base.reviewer.jobId} AND source_event_id=${evId}`;
+          assert.ok(art?.node_id);
+          const factNodeId = String(art.node_id);
+          await sql`UPDATE jobs SET status='succeeded' WHERE id=${base.reviewer.jobId}`;
+          await sql`UPDATE job_attempts SET status='succeeded',phase='terminal' WHERE id=${base.reviewer.attemptId}`;
+          await sql`UPDATE findings SET raw_json=jsonb_set(raw_json,'{verification_state,used_fact_ids}',${sql.json([factNodeId])}) WHERE id=${base.findingId}`;
+          const traceRes = await base.trace();
+          const factRes = await app.inject({
+            method: "GET",
+            url: `/canvases/${base.canvasId}/facts/${factNodeId}`,
+            headers: await tokenFor(base.projectId, ["tasks:read"]),
+          });
+          assert.equal(factRes.statusCode, 200, factRes.payload);
+          return { trace: traceRes, factDetail: factRes.json() };
+        };
+
+        const positive = await buildControlFixture({});
+        assert.equal(positive.trace.facts[0].retained_bytes_verified, true);
+        assert.equal(positive.trace.facts[0].execution_assurance, "not_attested");
+        assert.equal(positive.trace.facts[0].control_check_diagnosis.status, "control_supports");
+        assert.equal(positive.trace.facts[0].control_check_diagnosis.retained_integrity.retained_bytes_verified, true);
+        assert.equal(positive.trace.facts[0].control_check_diagnosis.execution_assurance, "not_attested");
+        assert.equal(positive.factDetail.control_check_diagnosis.status, "control_supports");
+        assert.equal(positive.factDetail.control_check_diagnosis.retained_integrity.retained_bytes_verified, true);
+
+        const reusedUri = await buildControlFixture({ reusePrimaryUri: true });
+        assert.equal(reusedUri.trace.facts[0].control_check_diagnosis.status, "insufficient_evidence");
+        assert.equal(reusedUri.trace.facts[0].control_check_diagnosis.retained_integrity.distinct_from_primary, false);
+        assert.ok(reusedUri.trace.facts[0].control_check_diagnosis.retained_integrity.error_codes.includes("control_artifact_reused_from_primary"));
+        assert.equal(reusedUri.factDetail.control_check_diagnosis.status, "insufficient_evidence");
+
+        const reusedBytes = await buildControlFixture({ reusePrimaryContent: true });
+        assert.equal(reusedBytes.trace.facts[0].control_check_diagnosis.status, "insufficient_evidence");
+        assert.equal(reusedBytes.trace.facts[0].control_check_diagnosis.retained_integrity.distinct_from_primary, false);
+        assert.ok(reusedBytes.trace.facts[0].control_check_diagnosis.retained_integrity.error_codes.includes("control_artifact_reused_from_primary"));
+
+        const wrongRev = await buildControlFixture({ controlRevision: "fixture-v2-stale" });
+        assert.equal(wrongRev.trace.facts[0].control_check_diagnosis.status, "insufficient_evidence");
+        assert.equal(wrongRev.trace.facts[0].control_check_diagnosis.retained_integrity.revision_matched, false);
+        assert.ok(wrongRev.trace.facts[0].control_check_diagnosis.retained_integrity.error_codes.includes("control_revision_mismatch"));
+
+        const contradicted = await buildControlFixture({ controlActual: "HTTP 200 OK leaked" });
+        assert.equal(contradicted.trace.facts[0].control_check_diagnosis.status, "insufficient_evidence");
+        assert.equal(contradicted.trace.facts[0].control_check_diagnosis.retained_integrity.claim_consistent, false);
+        assert.ok(contradicted.trace.facts[0].control_check_diagnosis.retained_integrity.error_codes.includes("control_claim_contradicted"));
+      });
     } finally {
       if (closeApp) await closeApp().catch(() => undefined);
       if (close) await close().catch(() => undefined);

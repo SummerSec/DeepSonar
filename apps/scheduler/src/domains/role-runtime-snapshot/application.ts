@@ -249,6 +249,7 @@ export function runtimeEvidencePolicy(roleName: string): string {
 - Only a Job bound to a supplied target Finding may submit emit_fact.verification, using that exact finding_id and subject_revision. Missing tools/devices/services use outcome=inconclusive; never fabricate runtime output.
 - Without a target Finding, submit an ordinary emit_fact with title and description recording observations, missing tools and limitations; omit verification and never invent a finding_id.
 - For review/test evidence, record attempted negative controls or refutations explicitly in attempted_refutation; limitations are not attempted refutations.
+- For test evidence (observation mode), you may optionally attach verification.control_check (subject_revision, steps, expected, actual, outcome, plus optional exit_code/expected_exit_code/runtime_digest/artifact_refs) using retained artifacts distinct from primary artifact_refs (never reuse the same URI or SHA-256). Omitting control_check does not block confirmation, and control_check is never host execution attestation.
 - Human authorization/credential blockers use request_human with reason and an explicit subject. Finding subjects require the supplied finding_id and subject_revision; otherwise use a platform_blocker subject.
 - needs_human is mark_job_done.verdict only for Verify, not emit_fact.verification.outcome. Ordinary workers finish with summary and no verdict.`;
 }
