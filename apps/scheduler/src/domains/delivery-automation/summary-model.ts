@@ -278,6 +278,8 @@ export interface GoalReviewSummaryInput {
   jobId: string;
   /** Host-verified maker & evidence job IDs frozen in TaskGoalReviewAssignment.forbidden_job_ids. */
   sourceJobIds?: readonly string[];
+  /** Finding explicitly reviewed by this frozen goal_review assignment (null for task.result reviews or when caller lacks findings:read). */
+  findingId?: string | null;
   blockedReasons: readonly string[];
   criteria: ReadonlyArray<{
     criterion_id: string;
@@ -484,13 +486,19 @@ export function evaluateTaskDeliveryVerdict(input: VerdictEvaluationInput): Verd
   if (validReviews.length > 0) {
     const missingExpected = input.expectedCriteriaIds.filter((cid) => !satisfiedCriteria.includes(cid));
     if (!hasReviewScanGap && insufficientCriteria.length === 0 && missingExpected.length === 0 && satisfiedCriteria.length > 0) {
+      const confirmedFindingIds = new Set(
+        visibleFindings.filter((f) => f.verify_status === "confirmed").map((f) => f.id),
+      );
+      const reviewAcceptedFindingIds = findingsReadable
+        ? [...new Set(validReviews.map((r) => r.findingId).filter((id): id is string => Boolean(id && confirmedFindingIds.has(id))))]
+        : [];
       return {
         delivery_verdict: "accepted",
         verdict_reason: `独立判据评审已通过全部 ${satisfiedCriteria.length} 项判据，且留存证据完整。`,
         verdict_sources: sources,
         needs_human_reason: null,
         acceptance_basis: "goal_review",
-        accepted_finding_ids: [],
+        accepted_finding_ids: reviewAcceptedFindingIds,
         satisfied_criteria_count: satisfiedCriteria.length,
         accepted_review_artifact_ids: validReviews.map((r) => r.artifactId),
       };
@@ -887,6 +895,7 @@ export interface FindingReportBindingInput {
   contractSha256: string | null;
   contractInvalid: boolean;
   acceptanceBasis: VerdictEvaluationResult["acceptance_basis"];
+  latestReviewMs?: number;
   acceptedFinding: AcceptedFindingBindingMeta | null;
 }
 
@@ -990,7 +999,7 @@ export function isTaskReportBoundToDelivery(input: TaskReportBindingInput): bool
  */
 export function isFindingReportBoundToDelivery(input: FindingReportBindingInput): boolean {
   const { report, contractSha256, contractInvalid, acceptanceBasis, acceptedFinding } = input;
-  if (acceptanceBasis !== "finding_verify") return false;
+  if (acceptanceBasis !== "finding_verify" && acceptanceBasis !== "goal_review") return false;
   if (!acceptedFinding || report.finding_id !== acceptedFinding.id) return false;
   if (report.status !== "succeeded") return false;
   if (report.summary_json.asset_citations_recorded !== true) return false;
@@ -1002,6 +1011,9 @@ export function isFindingReportBoundToDelivery(input: FindingReportBindingInput)
   if (!Number.isFinite(reportMs)) return false;
   const findingAcceptanceMs = Date.parse(acceptedFinding.confirmed_at ?? acceptedFinding.created_at);
   if (Number.isFinite(findingAcceptanceMs) && reportMs < findingAcceptanceMs) return false;
+  if (acceptanceBasis === "goal_review" && (input.latestReviewMs ?? 0) > 0 && reportMs < (input.latestReviewMs ?? 0)) {
+    return false;
+  }
 
   if (!findingMatchesFrozenContract(acceptedFinding, contractSha256, contractInvalid)) return false;
 

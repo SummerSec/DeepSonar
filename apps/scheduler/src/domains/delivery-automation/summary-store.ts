@@ -612,6 +612,11 @@ export async function readDeliverySummary(
     };
 
     const goalReviewData = await loadTaskGoalReviews(db, canvas.project_id, canvas.id);
+    // Finding-scoped goal reviews depend on findings:read; omit them when caller lacks findings:read so
+    // tasks:read-only identities never infer Finding existence or Finding review acceptance.
+    const visibleGoalReviews = perms.canReadFindings
+      ? goalReviewData.reviews
+      : goalReviewData.reviews.filter((r) => !r.assignment?.request.finding_id);
     const jobs = jobsByCanvas.get(canvas.id) ?? [];
     const findings = findingsByCanvas.get(canvas.id) ?? [];
     const taskResults = taskResultsByCanvas.get(canvas.id) ?? [];
@@ -628,10 +633,11 @@ export async function readDeliverySummary(
 
     const verdictEval = evaluateTaskDeliveryVerdict({
       expectedCriteriaIds,
-      goalReviews: goalReviewData.reviews.map((r) => ({
+      goalReviews: visibleGoalReviews.map((r) => ({
         artifactId: r.artifactId,
         jobId: r.jobId,
         sourceJobIds: r.assignment?.forbidden_job_ids ?? [],
+        findingId: perms.canReadFindings ? (r.assignment?.request.finding_id ?? null) : null,
         blockedReasons: [
           ...r.blockedReasons,
           ...(contractInvalid || (contractSha256 && r.assignment?.request.task_contract_sha256 !== contractSha256)
@@ -698,6 +704,7 @@ export async function readDeliverySummary(
         contractSha256,
         contractInvalid,
         acceptanceBasis: verdictEval.acceptance_basis,
+        latestReviewMs,
         acceptedFinding: acceptedFindingById.get(fr.finding_id) ?? null,
       })) {
         resultCitations.push(...fr.citations);

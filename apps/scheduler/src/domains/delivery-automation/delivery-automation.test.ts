@@ -776,7 +776,53 @@ test("#1689 Review #5 报告契约指纹与 Finding 结果身份绑定：缺 dig
     );
   }
 
-  // 4. Invalid canvas contract always fails closed
+  // 4. goal_review finding-bound finding_report requires report timestamp >= latestReviewMs
+  assert.equal(
+    isFindingReportBoundToDelivery({
+      report: {
+        finding_id: "finding-1",
+        status: "succeeded",
+        created_at: "2026-12-19T10:10:00.000Z",
+        summary_json: {
+          asset_citations_recorded: true,
+          finding_id: "finding-1",
+          fingerprint: "fp-finding-1",
+          task_outcome: { task_contract_sha256: validSha },
+        },
+      },
+      contractSha256: validSha,
+      contractInvalid: false,
+      acceptanceBasis: "goal_review",
+      latestReviewMs: Date.parse("2026-12-19T10:08:00.000Z"),
+      acceptedFinding: boundFinding,
+    }),
+    true,
+    "goal_review 显式验收该 Finding 且报告晚于评审并含精确契约摘要应绑定",
+  );
+  assert.equal(
+    isFindingReportBoundToDelivery({
+      report: {
+        finding_id: "finding-1",
+        status: "succeeded",
+        created_at: "2026-12-19T10:06:00.000Z",
+        summary_json: {
+          asset_citations_recorded: true,
+          finding_id: "finding-1",
+          fingerprint: "fp-finding-1",
+          task_outcome: { task_contract_sha256: validSha },
+        },
+      },
+      contractSha256: validSha,
+      contractInvalid: false,
+      acceptanceBasis: "goal_review",
+      latestReviewMs: Date.parse("2026-12-19T10:08:00.000Z"),
+      acceptedFinding: boundFinding,
+    }),
+    false,
+    "goal_review 之前的旧 finding_report 不得自动归属给本次评审",
+  );
+
+  // 5. Invalid canvas contract always fails closed
   assert.equal(
     isTaskReportBoundToDelivery({
       report: {
