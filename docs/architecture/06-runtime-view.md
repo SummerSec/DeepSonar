@@ -1,7 +1,7 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2026-12-18
+> 同步日期：2026-12-19
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -274,6 +274,10 @@ Pi RPC 的单次模型错误先等待同进程内部重试与 `agent_settled`，
 #### Pi 请求失败诊断与恢复分类（#1083）
 
 Pi 请求包装层保留有界、允许名单化的错误来源与阶段，区分 allowance、SDK 与内核 no-start 见证查询。错误类别不授予恢复权；已接受完成仍仅由私有宿主身份证明，取消、权限、预算、partial/unknown 或缺少见证均停止。SDK 内恢复沿用原 live owner、冻结预算与持久 `not_started` 见证，不得借恢复分类触发额外 CLI 进程重启；诊断不输出异常原文、URL、凭据或堆栈。详见[CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pi-请求失败诊断与分类1083)。
+
+#### Pi 流中断（#1684、#1686、#1695）
+
+[运行器](../../packages/runtime-sandbox/src/runtime-agent.ts)在主回复最终失败或自动摘要流损坏时关闭输入，保留已记录的工具结果。摘要失败主动请求停止进程，不等待原生下一轮。诊断不授予重试、继续执行或恢复会话的权限，宿主停止动作不证明上游执行、用量或清理结果。详见[适配器专题](../AGENT_CLI_RUNTIME_ADAPTERS.md)。
 
 #### Pi 预算与截断恢复（#958）
 

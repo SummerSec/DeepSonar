@@ -8,7 +8,7 @@ import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {
   OPENSANDBOX_ENV_KEY,
-  applyOpenSandboxEgressConfig,
+  applyOpenSandboxConfig,
   assertNoActiveOpenSandboxSandboxes,
   backupOpenSandboxConfig,
   backupOpenSandboxData,
@@ -16,6 +16,7 @@ import {
   inspectOpenSandboxContainer,
   opensandboxBackupFilename,
   parseOpenSandboxEgressImageFromToml,
+  parseOpenSandboxExecdImageFromToml,
   recreateStoppedOpenSandbox,
   restoreOpenSandboxConfig,
   restoreOpenSandboxData,
@@ -53,7 +54,7 @@ test('real Docker isolated non-empty SQLite volume: 1.3.0 -> backup -> 1.3.1 upg
   const opensandboxDir = join(directory, 'opensandbox');
   await mkdir(recovery, {recursive: true, mode: 0o700});
   await mkdir(opensandboxDir, {recursive: true, mode: 0o755});
-  for (const name of ['config.toml', 'management-health.py', 'resource-preflight.py', 'dockerenv']) {
+  for (const name of ['config.toml', 'management-health.py', 'resource-preflight.py', 'ipv6_support.py', 'dockerenv']) {
     await copyFile(resolve(DEPLOY_DIR, 'opensandbox', name), join(opensandboxDir, name));
   }
 
@@ -72,6 +73,8 @@ test('real Docker isolated non-empty SQLite volume: 1.3.0 -> backup -> 1.3.1 upg
     security_opt:
       - no-new-privileges:true
     entrypoint: ["/app/.venv/bin/python3", "/etc/opensandbox/resource-preflight.py"]
+    environment:
+      OPENSANDBOX_CHECK_IMAGE: \${OPENSANDBOX_SERVER_IMAGE}
     volumes:
       - ./opensandbox/resource-preflight.py:/etc/opensandbox/resource-preflight.py:ro
       - /var/run/docker.sock:/var/run/docker.sock:ro
@@ -80,6 +83,7 @@ test('real Docker isolated non-empty SQLite volume: 1.3.0 -> backup -> 1.3.1 upg
       opensandbox-resource-preflight:
         condition: service_completed_successfully
     image: \${OPENSANDBOX_SERVER_IMAGE}
+    entrypoint: ["/app/.venv/bin/python3", "-I", "/etc/opensandbox/ipv6_support.py"]
     restart: unless-stopped
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -90,6 +94,7 @@ test('real Docker isolated non-empty SQLite volume: 1.3.0 -> backup -> 1.3.1 upg
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./opensandbox/config.toml:/etc/opensandbox/config.toml:ro
+      - ./opensandbox/ipv6_support.py:/etc/opensandbox/ipv6_support.py:ro
       - ./opensandbox/management-health.py:/etc/opensandbox/management-health.py:ro
       - ./opensandbox/dockerenv:/.dockerenv:ro
       - opensandbox-data:/var/lib/opensandbox
@@ -136,9 +141,12 @@ volumes:
   const storageMount = validateOpenSandboxStorageMount(initialContainer.storageMounts[0]);
   const configMount = validateOpenSandboxConfigMount(initialContainer.configMounts[0]);
   const originalConfigBytes = await readFile(configMount.source);
-  const sourceEgressImage = parseOpenSandboxEgressImageFromToml(originalConfigBytes.toString('utf8'));
+  const originalConfigText = originalConfigBytes.toString('utf8');
+  const sourceExecdImage = parseOpenSandboxExecdImageFromToml(originalConfigText);
+  const targetExecdImage = `docker.io/opensandbox/execd@sha256:${'b'.repeat(64)}`;
+  const sourceEgressImage = parseOpenSandboxEgressImageFromToml(originalConfigText);
   const targetEgressImage = `ghcr.io/summersec/deepsonar-egress@sha256:${'a'.repeat(64)}`;
-  verifyOpenSandboxContainer({dc, run, expectedImage: SOURCE_1_3_0, expectedEgressImage: sourceEgressImage});
+  verifyOpenSandboxContainer({dc, run, expectedImage: SOURCE_1_3_0, expectedExecdImage: sourceExecdImage, expectedEgressImage: sourceEgressImage});
 
   // 2. Verify zero active sandboxes, stop 1.3.0, assert real upstream SQLite DB exists, seed sentinel row, and take quiesced backup.
   assert.deepEqual(assertNoActiveOpenSandboxSandboxes({dc, run}), {stopped: false, active: 0});
@@ -169,18 +177,26 @@ print(json.dumps({"tables": tables, "schema": schema_sql, "sha": sha}))
     run, commandEnv, schedulerImage: HELPER_TAR_IMAGE, recovery, generation, backup: backupReceipt,
   });
   const configBackupReceipt = await backupOpenSandboxConfig({
-    configMount, recovery, generation, expectedEgressImage: sourceEgressImage, durablePrivateWrite,
+    configMount, recovery, generation, expectedExecdImage: sourceExecdImage, expectedEgressImage: sourceEgressImage, durablePrivateWrite,
   });
   await verifyOpenSandboxConfigBackup({
-    recovery, generation, backup: configBackupReceipt, expectedEgressImage: sourceEgressImage,
+    recovery, generation, backup: configBackupReceipt, expectedExecdImage: sourceExecdImage, expectedEgressImage: sourceEgressImage,
   });
 
-  // 3. Upgrade the SAME non-empty SQLite volume from 1.3.0 -> 1.3.1 + egress config rewrite and confirm real readiness & live config verification.
+  // 3. Upgrade the SAME non-empty SQLite volume from 1.3.0 -> 1.3.1 + execd & egress config rewrite and confirm real readiness & live config verification.
   await writeEnv(target131);
-  await applyOpenSandboxEgressConfig({configMount, targetEgressImage});
-  await startAndVerifyOpenSandbox({dc, run, expectedImage: target131, expectedEgressImage: targetEgressImage, readyTimeoutMs: 120_000, pollIntervalMs: 1000});
-  verifyOpenSandboxContainer({dc, run, expectedImage: target131, expectedEgressImage: targetEgressImage});
+  await applyOpenSandboxConfig({configMount, targetExecdImage, targetEgressImage});
+  await startAndVerifyOpenSandbox({
+    dc, run, expectedImage: target131, expectedExecdImage: targetExecdImage, expectedEgressImage: targetEgressImage,
+    readyTimeoutMs: 120_000, pollIntervalMs: 1000,
+  });
+  verifyOpenSandboxContainer({dc, run, expectedImage: target131, expectedExecdImage: targetExecdImage, expectedEgressImage: targetEgressImage});
 
+  assert.deepEqual(await readFile(configMount.source),
+    Buffer.from(originalConfigBytes.toString('utf8')
+      .replace(sourceExecdImage, targetExecdImage)
+      .replace(sourceEgressImage, targetEgressImage)),
+    'startup and upgrade must only change the execd and Egress digests');
   // 4. Stop 1.3.1 and record migrated volume state (adding a 1.3.1-only marker write).
   stopOpenSandbox({dc, run});
   const after131Sha = inspectVolumeSql(storageMount, target131, `
@@ -237,12 +253,18 @@ print(hashlib.sha256(open("/opensandbox-data/opensandbox.db", "rb").read()).hexd
   await writeEnv(SOURCE_1_3_0);
   // Also mutate an unrelated setting before restore to verify byte-exact rollback restoration.
   await writeFile(configMount.source, `${await readFile(configMount.source, 'utf8')}\n# unrelated-preparing-edit\n`, 'utf8');
-  await restoreOpenSandboxConfig({configMount, recovery, generation, backup: configBackupReceipt, expectedEgressImage: sourceEgressImage});
+  await restoreOpenSandboxConfig({
+    configMount, recovery, generation, backup: configBackupReceipt, expectedExecdImage: sourceExecdImage, expectedEgressImage: sourceEgressImage,
+  });
   assert.deepEqual(await readFile(configMount.source), originalConfigBytes, 'rollback must restore original config.toml byte-for-byte');
   recreateStoppedOpenSandbox({dc, run, expectedImage: SOURCE_1_3_0, forceRecreate: true});
-  await startAndVerifyOpenSandbox({dc, run, expectedImage: SOURCE_1_3_0, expectedEgressImage: sourceEgressImage, readyTimeoutMs: 120_000, pollIntervalMs: 1000});
-  verifyOpenSandboxContainer({dc, run, expectedImage: SOURCE_1_3_0, expectedEgressImage: sourceEgressImage});
+  await startAndVerifyOpenSandbox({
+    dc, run, expectedImage: SOURCE_1_3_0, expectedExecdImage: sourceExecdImage, expectedEgressImage: sourceEgressImage,
+    readyTimeoutMs: 120_000, pollIntervalMs: 1000,
+  });
+  verifyOpenSandboxContainer({dc, run, expectedImage: SOURCE_1_3_0, expectedExecdImage: sourceExecdImage, expectedEgressImage: sourceEgressImage});
 
+  assert.deepEqual(await readFile(configMount.source), originalConfigBytes, 'rollback restart must preserve original bytes');
   stopOpenSandbox({dc, run});
   const afterRollback = JSON.parse(inspectVolumeSql(storageMount, SOURCE_1_3_0, `
 import json, os, sqlite3

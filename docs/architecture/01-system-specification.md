@@ -194,6 +194,8 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 ### FR-JOB-005 未知外部效果禁止重放
 
+#1695 收紧 #1686。Pi 自动摘要流损坏时，[运行器](../AGENT_CLI_RUNTIME_ADAPTERS.md)记录只读诊断并请求停止，不为等待后续回复保留可写会话。请求是否执行、用量和清理状态须分别核验。
+
 议题 #1143 首片补充 [PTY 宿主清理证据](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)。通用对账不以 Attempt 终态证明运行退出，新观察仅在精确 owner、先提交凭据撤销、受管销毁确认后结清原终态 marker。
 
 独立 unknown 继续闭锁，PTY 中断后的受治理自动恢复限于固定内部只读摘要；创建期冻结 Job 类型候选上限与独立有效 `never`，历史/导入/类型名称不授予续做权，已认证管理员可在新建显式离线候选 Job 时独立记录一次续做许可（仅冻结身份/版本匹配当前注册实现且支持持久会话捕获与恢复的 Pi；DSH、停用 CLI、缺失或不匹配拒绝），业务输入摘要仅排除创建期禁止传入的顶层 runtime_evidence、dispatched_prompt、runtime_activity，真实执行的诊断更新不能撤销合法许可，也不参与恢复授权；
@@ -246,6 +248,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：可重试的 provision、stream 传输中断或上下文超限在需要重新执行时，必须以有界策略将 Job 重新排队并创建新 Attempt；不得复用已结束的 Attempt 或把未知 Effect 当成安全重试。模型输出 `stopReason=length` 不等于传输中断：已绑定且仍活动的同 Session 可在原权限、完成门、deadline 和预算内有界修正，不重放原输入或未知工具效果。
 - **决策来源**：一次 Attempt 的资源和证据必须可独立结算，重试需要新的身份和审计链。
+- **Pi 回复断流（#1684、#1695）**：原生重试结束后仍有 SSE 解析错误时，宿主按失败收口，不追加新一轮指令，不以网关流诊断作为自动重放或继续调用工具的授权。
 - **实现状态**：as-built；Job/Attempt 重试分别计数，外部效果按 replay policy 判定。#958 的 Pi length 走同 Session 状态查询/必要 compact/短反馈，有界计数跨进程恢复不重置，压缩无进展或权限/生命周期停止保留具体原因；[专题](../PI_MODEL_BUDGET_RECOVERY.md)列出源码与回归。
 - **代码入口**：[Attempt application](../../apps/scheduler/src/domains/job-attempt/application.ts)、[Job control rerun](../../apps/scheduler/src/domains/job-control/rerun.ts)、[重试测试](../../apps/scheduler/src/dispatcher-provision-retry.test.ts)。
 - **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:job-lifecycle`、`pnpm ci:integration:recovery`。
@@ -944,6 +947,8 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 ### NFR-SEC-002 不可信目标与沙箱隔离
 
+#1691 Docker 纯 IPv4 适配须由运行容器内核证实不支持 IPv6，不能凭部署机、缺少路由或单项 sysctl 缺失放宽防护。默认拒绝、IPv4 和 inet 策略保持有效，详见[部署视图](07-deployment-view.md)。
+
 - **规范要求**：被审计代码、Prompt、Finding 内容、CLI 输出和模型输入必须按不可信数据处理；Sandbox 必须一次性隔离、按冻结网络策略运行，PoC/Verify 不得直接获得 Scheduler 数据库或长期凭据。
 - **决策来源**：Prompt injection、恶意 HTML/JS 和生成 PoC 都可能主动攻击执行环境。
 - **实现状态**：as-built；网络和 sandbox limits 在快照中校验，完整真实环境安全性仍需人工部署验收。
@@ -1304,6 +1309,8 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **验证证据**：`pnpm ci:unit:platform-upgrade-preflight`、`pnpm ci:unit:deploy-ps1`、`pnpm ci:test:transfer-schema`、`pnpm ci:unit:credential-compatibility`、`pnpm ci:unit:docs-freshness`；人工检查新代码没有兼容 shim。
 
 ### CON-003 单一 schema 基线
+
+受管远端 Worker 的 OpenSandbox 卷备份在首次捕获、同代复核和回滚时统一限制为压缩后 64 MiB，配置和回执仍限 1 MiB。归档无法核实则保持停机，不带着未确认的卷启动旧镜像（#1695）。详见[部署视图](07-deployment-view.md)。
 
 - **规范要求**：`database/schema.sql` 必须是唯一 schema 基线且与 `SCHEMA_VERSION` 同步；改表必须修改基线、bump 版本并重建/验证，不得添加启动时增量 ALTER 链或按旧版本隐式迁移。
 - **决策来源**：稳定列、外键、唯一约束和权限骨架需要可审计的单一来源。

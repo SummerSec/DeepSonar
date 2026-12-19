@@ -2,6 +2,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -65,6 +66,22 @@ class ResourcePreflightTests(unittest.TestCase):
                 with self.assertRaises(preflight.ResourcePreflightError):
                     preflight.read_engine_info()
                 factory.return_value.close.assert_called_once()
+
+    def test_override_requires_original_command_and_entrypoint(self):
+        image = "mirror.example/opensandbox/server@sha256:" + "a" * 64
+        with patch("docker.DockerClient") as factory, patch.object(preflight.shutil, "which", return_value="/app/.venv/bin/opensandbox-server"), \
+                patch.object(preflight, "read_engine_info", return_value=self.info()), \
+                patch.dict(os.environ, OPENSANDBOX_CHECK_IMAGE=image), contextlib.redirect_stdout(io.StringIO()):
+            client = factory.return_value
+            original = {"Entrypoint": ["opensandbox-server"], "Cmd": ["--config", "/etc/opensandbox/config.toml"]}
+            for change in ({}, {"Entrypoint": ["/custom-init"]}, {"Cmd": ["--other"]}, {"Cmd": None}):
+                client.images.get.return_value.attrs = {"Config": {**original, **change}}
+                self.assertEqual(preflight.main(), 1 if change else 0)
+                client.images.get.assert_called_with(image)
+            self.assertEqual(client.close.call_count, 4)
+            os.environ["OPENSANDBOX_CHECK_IMAGE"] = "example:latest"
+            self.assertEqual(preflight.main(), 1)
+            self.assertEqual(client.images.get.call_count, 4)
 
     def test_startup_exit_and_redaction(self):
         for response, code in ((self.info(), 0), (self.info(PidsLimit=False), 1), ([], 1)):

@@ -35,6 +35,7 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
     let queueBody: Record<string, unknown> | null = null;
     let calls = 0;
     let mode: "plain" | "text" | "gzip" | "truncate" | "sse_upstream_error" | "sse_truncated" | "sse_invalid_json" | "sse_complete" = "plain";
+    let streamTail = "";
     const upstream = http.createServer((req, res) => {
       req.resume();
       calls++;
@@ -49,7 +50,7 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
       }
       if (mode === "sse_truncated") {
         res.writeHead(200, { "content-type": "text/event-stream" });
-        res.end(`data: ${JSON.stringify({ type: "response.created", response: { id: "resp_1", note: marker } })}\n\n`);
+        res.end(`data: ${JSON.stringify({ type: "response.created", response: { id: "resp_1", note: marker } })}\n\n${streamTail}`);
         return;
       }
       if (mode === "sse_invalid_json") {
@@ -314,21 +315,28 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
           method: "POST",
           url: "/gateway/v1/responses",
           headers: { authorization: `Bearer ${plaintext}`, "content-type": "application/json" },
-          payload: { model: "main-model", stream: true, input: "fixture" },
+          payload: { model: "main-model", stream: true, max_output_tokens: 64, input: "fixture" },
         }),
       };
     };
 
     for (const [sseMode, expectedReason, expectedCategory, attemptError, expectedClientCategory] of [
+      ["sse_partial_frame", "truncated", "stream_truncated", "Auto-compaction failed: Summarization failed: Error reading response: malformed server-sent event JSON.", "compaction_failed"],
+      ["sse_empty_error", "upstream_error", "upstream_error", "Error reading response: malformed server-sent event JSON.", "malformed_sse_json"],
+      ["sse_partial_frame", "truncated", "stream_truncated", "Error reading response: malformed server-sent event JSON.", "malformed_sse_json"],
       ["sse_upstream_error", "upstream_error", "upstream_error", "Error reading response: malformed server-sent event JSON.", "malformed_sse_json"],
       ["sse_truncated", "truncated", "stream_truncated", "Error reading response: malformed server-sent event JSON.", "malformed_sse_json"],
       ["sse_invalid_json", "invalid_json", "malformed_json", "Pi context compaction failed: Error reading response: malformed server-sent event JSON.", "malformed_sse_json"],
     ] as const) {
-      mode = sseMode;
+      mode = sseMode === "sse_empty_error" || sseMode === "sse_partial_frame" ? "sse_truncated" : sseMode;
+      streamTail = sseMode === "sse_empty_error" ? "event: error\n\n" : sseMode === "sse_partial_frame" ? 'data: {"broken":' : "";
       const sseJob = await createJob();
-      const { res } = await sendResponsesSse(sseJob.id);
+      const token = await gateway.mintJobToken({ jobId: sseJob.id, projectId, credentialId, maxRequests: 10 });
+      const { res } = await sendResponsesSse(sseJob.id, token.plaintext);
+      streamTail = "";
       assert.equal(res.statusCode, 200);
-      assert.ok(res.body.endsWith("\n\n"), `${sseMode} 转发帧边界必须保持完整 SSE 帧分隔`);
+      if (sseMode === "sse_partial_frame") assert.ok(res.body.endsWith('data: {"broken":'));
+      else assert.ok(res.body.endsWith("\n\n"), `${sseMode} 转发帧边界必须保持完整 SSE 帧分隔`);
       await sql`UPDATE job_attempts SET status = 'failed', error = ${attemptError}, finished_at = now() WHERE id = ${sseJob.attemptId}`;
       await sql`UPDATE jobs SET status = 'failed', error = ${attemptError}, finished_at = now() WHERE id = ${sseJob.id}`;
       const jobDetail = await detailApp.inject({
@@ -436,6 +444,16 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
     assert.equal(mixedDiag.match_status, "unknown", "最后一次请求已完成且无未确认诊断时不得挪用前一次请求的失败原因");
     assert.equal(mixedDiag.gateway_reason, "unknown");
     assert.equal(mixedDiag.unmatched_reason, "no_matching_gateway_diagnostic");
+
+    // A later independent request does not settle the earlier interrupted stream.
+    const live = await createJob();
+    const liveToken = await gateway.mintJobToken({ jobId: live.id, projectId, credentialId, maxRequests: 10 });
+    mode = "sse_truncated";
+    await sendResponsesSse(live.id, liveToken.plaintext);
+    mode = "sse_complete";
+    await sendResponsesSse(live.id, liveToken.plaintext);
+    const ledger = await sql`SELECT settlement_status FROM job_usage_ledger WHERE job_id=${live.id} ORDER BY request_no`;
+    assert.deepEqual(ledger.map(row => row.settlement_status), ["not_reported", "settled"]);
 
     // 超过 20 条不相关审计下，目标唯一仍应准确 matched；同一目标存在冲突审计时必须判 unknown（ambiguous）。
     const crowdedJob = await createJob();

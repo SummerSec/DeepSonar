@@ -1326,7 +1326,6 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   const adapterState: AdapterRuntimeState = {
     sessionId: importedSession?.sessionId ?? spec.contextIdentity?.session_id,
     sessionFile: importedSessionFile ?? spec.contextIdentity?.session_file,
-    finalText: undefined as string | undefined,
     model: spec.dshProvider?.model ?? spec.model,
     modelProvider: spec.dshProvider?.provider,
     cwd: "/workspace",
@@ -1339,14 +1338,10 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     await exec.write(encoded);
   };
   const resetPiTurn = () => {
-    adapterState.piPendingMessageError = undefined;
-    adapterState.piMessageOutput = undefined;
-    adapterState.failed = false;
-    adapterState.errorDetail = undefined;
-    adapterState.runnerErrorSource = undefined;
-    adapterState.finalText = undefined;
-    adapterState.streamedText = undefined;
-    adapterState.streamedReasoning = undefined;
+    Object.assign(adapterState, {
+      piPendingMessageError: undefined, piMessageOutput: undefined, failed: false, errorDetail: undefined,
+      runnerErrorSource: undefined, finalText: undefined, streamedText: undefined, streamedReasoning: undefined,
+    });
   };
   let piDriver = spec.provider === "pi" ? new PiRpcDriver(exec, resetPiTurn,
     importedSession && importedSessionFile ? {sessionId:importedSession.sessionId,sessionFile:importedSessionFile} : undefined) : undefined;
@@ -1355,6 +1350,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     else await writeEncoded(adapter.encodeInput(content, adapterState));
   };
   const writeSteerMessage = async (content: string) => {
+    if (piDriver && messageIntakeClosed) throw new StdinClosedBeforeWriteError();
     if (piDriver) await piDriver.send(content);
     else await writeEncoded(adapter.encodeSteer ? adapter.encodeSteer(content, adapterState) : adapter.encodeInput(content, adapterState));
   };
@@ -1588,6 +1584,15 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
             if (piRecovery) adapterState.piLengthTruncated = piRecovery.truncated;
             const decodedEvents = recoveryAction && rawParsed.type === "response" && rawParsed.command === "compact"
               ? [] : applyRuntimeOutput(adapter, rawParsed, adapterState);
+            // A terminal broken stream cannot authorize another model or tool turn (#1695).
+            if (piDriver && decodedEvents.some(e => e.is_error === true && typeof e.result === "string" && /malformed server-sent event JSON/iu.test(e.result))) {
+              piRecoveryStopped = true;
+              closeMessageIntake();
+              const summary = rawParsed.type === "compaction_end";
+              if (summary) void exec.kill("terminal_result").catch(() => {});
+              spec.onEvent?.({ type: "runtime.diagnostic", code: summary ? "PI_AUTO_COMPACTION_STREAM_INTERRUPTED" : "PI_RESPONSE_STREAM_INTERRUPTED",
+                execution: "unknown", usage: "unknown", host_action: "stop" });
+            }
             await observeSessionIdentity({ sessionId: adapterState.sessionId, sessionFile: adapterState.sessionFile });
             bindObservedResumeIdentity();
             if (recoveryAction) {
@@ -1606,13 +1611,8 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
               }
               if (emptyStop && spec.completionGate?.() !== true) {
                 let thinkingOnlyGuardReason: string | undefined;
-                if (
-                  adapter.id === "pi"
-                  && emptyStop === "thinking_only"
-                  && !spec.readOnlyConversation
-                  && !adapterState.failed
-                  && !adapterState.piPendingMessageError
-                  && !piRecoveryStopped
+                if (adapter.id === "pi" && emptyStop === "thinking_only" && !spec.readOnlyConversation
+                  && !adapterState.failed && !adapterState.piPendingMessageError && !piRecoveryStopped
                   && piThinkingOnlyConsecutive < PI_THINKING_ONLY_MAX_RECOVERIES
                   && piThinkingOnlyRecoveriesTotal < PI_THINKING_ONLY_MAX_TOTAL_RECOVERIES
                 ) {

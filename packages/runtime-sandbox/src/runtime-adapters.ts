@@ -533,7 +533,8 @@ function decodePi(line: Record<string, unknown>, state: AdapterRuntimeState): Re
     return [{ ...event, ...(runnerErrorSource ? { runnerErrorSource } : {}) }];
   };
   if (type === "compaction_end" && line.aborted === true) return fail("Pi context compaction aborted", "process");
-  if (type === "compaction_end" && line.result === null && !state.piLengthTruncated) return fail("Pi context compaction failed");
+  if (type === "compaction_end" && line.result === null && !state.piLengthTruncated
+    && !(typeof line.errorMessage === "string" && /malformed server-sent event JSON/iu.test(line.errorMessage))) return fail("Pi context compaction failed");
   if (type === "compaction_end" && !line.result && typeof line.errorMessage === "string"
     && !isCorrectablePiCompactionError(line.errorMessage)) {
     return failRuntime(line.errorMessage, "Pi context compaction failed", "process");
