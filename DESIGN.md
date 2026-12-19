@@ -342,7 +342,7 @@ Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。�
 - **任务工作台八个固定一级视图**（选中 `tab` / `panel` 写入 URL，后台刷新不得强制切换）：
   1. **总览**：目标、当前阶段、活跃工作、人工介入、质量与下一步动作；
   2. **群聊**：参考协调者-成员模式，左侧成员栏按 Hub 决策轮次聚合每轮 Hub（`Hub #1`、`Hub #2`…）与该轮经 `parent_job_id` 派生的各 Worker 成员（`@explore-1`、`@audit-2`… 按创建顺序数字编号），进行中轮次默认展开、全部结束的历史轮次默认整轮折叠（点成员切换至 Pi 客户端风格单聊并内联发消息），右侧主时间线汇聚人工消息、跨 Agent 广播、人工求助与关键产出；默认发给 Hub（无活跃 Hub 时可选择新开干净 Hub 或续接指定历史 Hub，群聊默认新开、终态 Hub 单聊默认续接，Pi 优先受限原生续接、DSH/压缩/OM 如实降级摘录续接；普通消息保持 `canvas_busy` 与 `waiting_human` 门禁不变，用户显式勾选「授权并行增派给 Hub」即 `parallel_dispatch: true` 时可豁免 `canvas_busy` 立即并发增派新方向，仍遵守 `waiting_human` 与既有内核门禁，#1629），`@活跃成员` 定向注入，拒绝 `@all` 群发打断；
-  3. **研究地图**：Finding cluster、canonical anchor、priority 与语义关系；
+  3. **研究地图**：提供「执行图 / 暴露面树（Surface Tree）」二级模式切换（URL `?map=surface`，不新增一级页签，嵌入任务视图栏右侧且不挤占画布垂直高度）：执行图展示 Finding cluster、canonical anchor、priority 与语义关系；暴露面树（#1698）为纯只读路径前缀拓扑视图，严格分层展示 `canvas_coverage_items`（规划分母，五态保真且区分画布总数/筛选数/当前页数）与经 `GET /canvases/:id/surface-traffic` 聚合的 `traffic_class=target` 流量观测（仅消费具显式公开依据的模板，普通覆盖条目不充当公开模板来源，尚无此类来源时仅返回粗粒度合计与固定枚举 HTTP 方法，未知方法合并为 `OTHER`，绝不展开未确认路径段、不写入覆盖前沿、不计入覆盖分母、不透出原始 query/Header/Cookie/Token），并在仅具 `tasks:read` 无 `findings:read` 时隐藏 Finding 层且在撤权/403 时立即清空受限状态；
   4. **事实证据**：Fact、Artifact、验证状态、证据边与来源；
   5. **任务发现**：服务端筛选与游标分页（URL 持久化）、中文技术验证状态、disposition 与追踪入口（[#1199](docs/architecture/09-interface-specs.md#任务发现的状态显示与筛选1199)）；
   6. **任务运行**：Job、Attempt、Session、Pi 风格对话过程流（含流式工具输出与内联发消息）、广播与用量；
