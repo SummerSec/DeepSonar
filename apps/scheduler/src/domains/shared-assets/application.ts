@@ -317,7 +317,8 @@ export async function listSharedAssets(input: AssetListQuery & {
   };
   // 分项只保留其他维度的精确条件，避免已选领域把其余可选领域显示成零。
   const facetCounts = (key: AssetFacet) => sql`COALESCE((SELECT jsonb_object_agg(item,n) FROM (
-    SELECT item,count(*) AS n FROM scoped CROSS JOIN LATERAL jsonb_array_elements_text(${sql(key)}) AS part(item)
+    SELECT item,sum(file_count) AS n FROM grouped
+    CROSS JOIN LATERAL jsonb_array_elements_text(${sql(key)}) AS part(item)
     GROUP BY item
   ) AS parts),'{}'::jsonb)`;
   const unknown = input.unclassified
@@ -338,12 +339,17 @@ export async function listSharedAssets(input: AssetListQuery & {
       WHERE ${owner} AND a.status='active'
         AND (${pattern}::text IS NULL OR a.logical_key ILIKE ${pattern} OR a.labels_json::text ILIKE ${pattern})
         ${unknown}
+    ), grouped AS (
+      -- 总数与三个维度分别分组。每个维度的相同数组只展开一次，按文件数累加。
+      -- 未参与当前分组的列为 NULL，不会计入其他维度或总数。
+      SELECT bucket,pending,domains,kinds,platforms,count(*)::int AS file_count
+      FROM scoped GROUP BY GROUPING SETS ((bucket,pending),(domains),(kinds),(platforms))
     ), counts AS (
-      SELECT count(*) FILTER (WHERE bucket='exact')::int AS exact,
-        count(*) FILTER (WHERE bucket='suggested')::int AS suggested,
-        count(*) FILTER (WHERE pending)::int AS pending,
+      SELECT coalesce(sum(file_count) FILTER (WHERE bucket='exact'),0)::int AS exact,
+        coalesce(sum(file_count) FILTER (WHERE bucket='suggested'),0)::int AS suggested,
+        coalesce(sum(file_count) FILTER (WHERE pending),0)::int AS pending,
         ${facetCounts("domains")} AS domains, ${facetCounts("kinds")} AS kinds, ${facetCounts("platforms")} AS platforms
-      FROM scoped
+      FROM grouped
     ), ranked AS (
       SELECT id, version_id, created_at, row_number() OVER (ORDER BY created_at DESC,id DESC) AS ordinal
       FROM scoped WHERE bucket=${input.match ?? "exact"}

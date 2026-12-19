@@ -384,7 +384,8 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
   });
 
   await t.test("分项计数保留其他维度限制，同一文件跨领域不增加总数", async () => {
-    for (const [key, domain, platform] of [["甲", "mobile", "ios"], ["乙", "desktop", "macos"]]) {
+    // 甲丙的分类相同，三个文件的资料类型相同。筛选时按文件数计算每一项。
+    for (const [key, domain, platform] of [["甲", "mobile", "ios"], ["乙", "desktop", "macos"], ["丙", "mobile", "ios"]]) {
       const asset = await upload(`分项/${key}.txt`, "相同说明");
       const res = await app.inject({ method: "PATCH", url: `/shared-assets/${asset.id}/classification`, payload: {
         version_id: asset.version_id, expected_classification_revision: 1, classification_changes: {
@@ -398,10 +399,13 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     const read = async (query: string) => (await app.inject({ method: "GET", url: path + query })).json();
     const first = await read("&domains=web&domains=mobile");
     assert.equal(first.items.length, 1);
-    assert.deepEqual(first.counts, { exact: 2, suggested: 0, pending: 0, domains: { web: 2, mobile: 1, desktop: 1 },
-      kinds: { document: 2 }, platforms: { macos: 1, ios: 1 } });
+    assert.deepEqual(first.counts, { exact: 3, suggested: 0, pending: 0, domains: { web: 3, mobile: 2, desktop: 1 },
+      kinds: { document: 3 }, platforms: { macos: 1, ios: 2 } });
     assert.deepEqual((await read("&platforms=ios&domains=web")).counts, {
-      exact: 1, suggested: 0, pending: 0, domains: { mobile: 1, web: 1 }, kinds: { document: 1 }, platforms: { macos: 1, ios: 1 },
+      exact: 2, suggested: 0, pending: 0, domains: { mobile: 2, web: 2 }, kinds: { document: 2 }, platforms: { macos: 1, ios: 2 },
+    });
+    assert.deepEqual((await read("&unclassified=kinds")).counts, {
+      exact: 0, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {},
     });
   });
 
