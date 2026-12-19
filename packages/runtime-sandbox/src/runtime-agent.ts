@@ -1975,8 +1975,9 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   }
 
   if (piRecovery?.lengthCount) {
+    // 长度恢复诊断仅通过独立 runtime.diagnostic 事件落盘，不改写 runError，
+    // 避免污染完成拒绝码与 PTY 传输错误码的精确匹配（#1715）。
     recoveryEvent("PI_LENGTH_RECOVERY_FINAL");
-    if (runError) runError += `; pi_length_recovery=${JSON.stringify(piRecovery.diagnostic())}`;
   }
   return {
     text: redactRuntimeText(finalText, secretValues),
