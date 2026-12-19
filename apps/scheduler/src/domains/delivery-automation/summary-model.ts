@@ -108,6 +108,8 @@ export function evaluateTaskBaselineStatus(input: {
   assetsReadable?: boolean;
   /** Informational self-declared baseline from task.result proposal; NEVER used for matching. */
   declaredBaseline?: string | null;
+  /** True when other/failed jobs on the same canvas mounted assets (background only, not attributable to result). */
+  hasContextAssetBindings?: boolean;
 }): BaselineEvaluationResult {
   const assetsReadable = input.assetsReadable !== false;
   const sorted = assetsReadable ? sortCitations(input.citations) : [];
@@ -159,15 +161,17 @@ export function evaluateTaskBaselineStatus(input: {
     };
   }
 
-  // 2. No verifiable recorded citations at all -> unverified_missing_version.
-  // Self-declared task.result baseline never substitutes for verifiable actual citations.
+  // 2. No verifiable recorded citations attributable to the delivery result -> unverified_missing_version.
+  // Self-declared task.result baseline and non-attributable/failed job mounts never substitute for result citations.
   if (sorted.length === 0) {
-    const declaredNote = input.declaredBaseline
-      ? `任务仅自述基线 ${input.declaredBaseline}，缺少可核对的共享资产或报告固定版本引用；自述版本不参与基线匹配，保持未核实。`
-      : "历史结果未固定资产或版本引用，保持未核实（不改写历史报告或 Plan 状态）。";
+    const reason = input.hasContextAssetBindings
+      ? "任务其他运行曾挂载共享材料（仅作背景展示），但当前验收结果本身缺少可核对的固定版本引用，保持未核实。"
+      : input.declaredBaseline
+        ? `任务仅自述基线 ${input.declaredBaseline}，缺少可核对的共享资产或报告固定版本引用；自述版本不参与基线匹配，保持未核实。`
+        : "历史结果未固定资产或版本引用，保持未核实（不改写历史报告或 Plan 状态）。";
     return {
       baseline_status: "unverified_missing_version",
-      baseline_reason: declaredNote,
+      baseline_reason: reason,
       actual_citation: makeActual(null),
       catalog_latest,
     };
@@ -267,6 +271,8 @@ export function evaluateTaskBaselineStatus(input: {
 export interface GoalReviewSummaryInput {
   artifactId: string;
   jobId: string;
+  /** Host-verified maker & evidence job IDs frozen in TaskGoalReviewAssignment.forbidden_job_ids. */
+  sourceJobIds?: readonly string[];
   blockedReasons: readonly string[];
   criteria: ReadonlyArray<{
     criterion_id: string;
@@ -289,7 +295,7 @@ export interface VerdictEvaluationInput {
   goalReviews: readonly GoalReviewSummaryInput[];
   goalReviewBlockedReasons: readonly string[];
   taskResults: readonly TaskResultSummaryInput[];
-  findings: ReadonlyArray<{ id: string; verify_status: string; severity: string }>;
+  findings: ReadonlyArray<{ id: string; job_id?: string; verify_status: string; severity: string }>;
   jobs: ReadonlyArray<{ id: string; type: string; status: string; error: string | null }>;
   rootStatus: string | null;
   hubPaused: boolean;
@@ -304,6 +310,8 @@ export interface VerdictEvaluationResult {
   verdict_reason: string;
   verdict_sources: DeliverySummaryItem["verdict_sources"];
   needs_human_reason: string | null;
+  /** Succeeded job IDs directly attributable to the evaluated delivery result (never failed/running/unrelated jobs). */
+  attributable_job_ids: string[];
 }
 
 /**
@@ -368,6 +376,16 @@ export function evaluateTaskDeliveryVerdict(input: VerdictEvaluationInput): Verd
     }
   }
 
+  const succeededJobIds = new Set(
+    input.jobs.filter((j) => j.status === "succeeded").map((j) => j.id),
+  );
+  const succeededTaskResultJobIds = [...new Set(
+    input.taskResults.map((r) => r.jobId).filter((jid) => succeededJobIds.has(jid)),
+  )];
+  const defaultAttributableJobIds = succeededTaskResultJobIds.length > 0
+    ? succeededTaskResultJobIds
+    : [...succeededJobIds];
+
   if (contradictedCriteria.length > 0 || conflictedCriteria.length > 0) {
     const detail = conflictedCriteria.length > 0
       ? `独立复核存在正反冲突（${conflictedCriteria.join(", ")}）`
@@ -377,6 +395,7 @@ export function evaluateTaskDeliveryVerdict(input: VerdictEvaluationInput): Verd
       verdict_reason: `${detail}，交付判据不满足。`,
       verdict_sources: sources,
       needs_human_reason: null,
+      attributable_job_ids: defaultAttributableJobIds,
     };
   }
 
@@ -408,6 +427,7 @@ export function evaluateTaskDeliveryVerdict(input: VerdictEvaluationInput): Verd
       verdict_reason: summary,
       verdict_sources: sources,
       needs_human_reason: summary,
+      attributable_job_ids: defaultAttributableJobIds,
     };
   }
 
@@ -422,6 +442,7 @@ export function evaluateTaskDeliveryVerdict(input: VerdictEvaluationInput): Verd
       verdict_reason: `任务仍在执行中（${activeJob.type}: ${activeJob.status}），尚未收敛。`,
       verdict_sources: sources,
       needs_human_reason: null,
+      attributable_job_ids: defaultAttributableJobIds,
     };
   }
 
@@ -433,6 +454,7 @@ export function evaluateTaskDeliveryVerdict(input: VerdictEvaluationInput): Verd
       verdict_reason: `任务声明为 ${blockedResults.map((r) => r.kind).join("/")}，保留执行缺口且未满足交付判据。`,
       verdict_sources: sources,
       needs_human_reason: null,
+      attributable_job_ids: defaultAttributableJobIds,
     };
   }
 
@@ -445,12 +467,18 @@ export function evaluateTaskDeliveryVerdict(input: VerdictEvaluationInput): Verd
       verdict_reason: `运行异常终止（${failedJob.status}${failedJob.error ? `: ${failedJob.error.slice(0, 120)}` : ""}），未通过交付判据。`,
       verdict_sources: sources,
       needs_human_reason: null,
+      attributable_job_ids: defaultAttributableJobIds,
     };
   }
 
   // 5. Positive acceptance requires explicit independent acceptance with zero truncation/gaps.
   const hasReviewScanGap = input.goalReviewBlockedReasons.length > 0 || invalidReviews.length > 0;
   if (validReviews.length > 0) {
+    const goalReviewJobIds = [...new Set(
+      validReviews
+        .flatMap((r) => [r.jobId, ...(r.sourceJobIds ?? [])])
+        .filter((jid) => succeededJobIds.has(jid)),
+    )];
     const missingExpected = input.expectedCriteriaIds.filter((cid) => !satisfiedCriteria.includes(cid));
     if (!hasReviewScanGap && insufficientCriteria.length === 0 && missingExpected.length === 0 && satisfiedCriteria.length > 0) {
       return {
@@ -458,6 +486,7 @@ export function evaluateTaskDeliveryVerdict(input: VerdictEvaluationInput): Verd
         verdict_reason: `独立判据评审已通过全部 ${satisfiedCriteria.length} 项判据，且留存证据完整。`,
         verdict_sources: sources,
         needs_human_reason: null,
+        attributable_job_ids: goalReviewJobIds,
       };
     }
     const gaps: string[] = [];
@@ -469,6 +498,7 @@ export function evaluateTaskDeliveryVerdict(input: VerdictEvaluationInput): Verd
       verdict_reason: `独立评审尚未满足全部交付判据（${gaps.join("；")}）。`,
       verdict_sources: sources,
       needs_human_reason: null,
+      attributable_job_ids: goalReviewJobIds.length > 0 ? goalReviewJobIds : defaultAttributableJobIds,
     };
   }
 
@@ -487,11 +517,17 @@ export function evaluateTaskDeliveryVerdict(input: VerdictEvaluationInput): Verd
     for (const f of confirmedFindings.slice(0, 5)) {
       sources.push({ kind: "finding_verify", id: f.id, label: `独立 Verify 确认（${f.severity}）`, status: "confirmed" });
     }
+    const confirmedFindingJobIds = [...new Set(
+      confirmedFindings
+        .map((f) => f.job_id)
+        .filter((jid): jid is string => typeof jid === "string" && succeededJobIds.has(jid)),
+    )];
     return {
       delivery_verdict: "accepted",
       verdict_reason: `已有 ${confirmedFindings.length} 条 Finding 通过独立 Verify 确认且任务已收敛。`,
       verdict_sources: sources,
       needs_human_reason: null,
+      attributable_job_ids: confirmedFindingJobIds,
     };
   }
 
@@ -507,6 +543,7 @@ export function evaluateTaskDeliveryVerdict(input: VerdictEvaluationInput): Verd
     verdict_reason: reason,
     verdict_sources: sources,
     needs_human_reason: null,
+    attributable_job_ids: defaultAttributableJobIds,
   };
 }
 

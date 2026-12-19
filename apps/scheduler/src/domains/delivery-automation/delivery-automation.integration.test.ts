@@ -610,6 +610,28 @@ if (!testDatabaseUrl) {
         title: "A-含待人工Finding任务",
         findingVerifyStatus: "needs_human",
       });
+      // Review #3 negative case: same Canvas has Job 1 (failed) mounting v3 AND Job 2 (succeeded) producing
+      // the accepted confirmed Finding with ZERO asset citations -> MUST stay unverified & NOT period_compliant,
+      // while Job 1's v3 mount stays strictly in background context_asset_bindings!
+      const taskFailedJobMountedAcceptedOther = await (async () => {
+        const cid = randomUUID();
+        const failedJobId = randomUUID();
+        const acceptedJobId = randomUUID();
+        const target = {
+          title: "A-失败Job绑v3但验收Job无引用",
+          task_contract: {
+            ...makeReadOnlyContract({ delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: assetAId, target_version: "v3", check_item_key: "item-r3-neg" }),
+            acceptance: [],
+          },
+        };
+        await sql`INSERT INTO canvases (id, project_id, title, target_json) VALUES (${cid}, ${projectA}::uuid, ${target.title}, ${sql.json(target as never)})`;
+        await sql`INSERT INTO canvas_nodes (canvas_id, node_type, title, status, body_json) VALUES (${cid}, 'root', ${target.title}, 'succeeded', '{}'::jsonb)`;
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, error, agent_snapshot_json) VALUES (${failedJobId}, ${projectA}::uuid, ${cid}, 'audit', 'failed', 'job failed before delivery', '{}'::jsonb)`;
+        await sql`INSERT INTO job_shared_asset_versions (job_id, version_id, mount_path, content_sha256) VALUES (${failedJobId}::uuid, ${String(verA3.id)}::uuid, '/workspace/.deepsonar/shared/project/release/spec.md', ${String(verA3.content_sha256)})`;
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json) VALUES (${acceptedJobId}, ${projectA}::uuid, ${cid}, 'audit', 'succeeded', '{}'::jsonb)`;
+        await sql`INSERT INTO findings (project_id, job_id, fingerprint, title, severity, verify_status) VALUES (${projectA}::uuid, ${acceptedJobId}::uuid, ${`fp-${cid}`}, 'Confirmed Without Mount', 'high', 'confirmed')`;
+        return { cid, failedJobId, acceptedJobId };
+      })();
       const taskProjB = await createSyntheticTask({
         projectId: projectB,
         title: "B-专属任务",
@@ -658,6 +680,16 @@ if (!testDatabaseUrl) {
       assert.equal(verifiedV3Item.baseline_status, "matched", "真实固定版本引用 v3 应匹配冻结基线");
       assert.equal(verifiedV3Item.delivery_verdict, "accepted");
       assert.equal(verifiedV3Item.period_compliant, true);
+
+      // Review #3 negative assertion: failed job's v3 mount MUST NOT make another accepted job period_compliant!
+      const crossJobItem = byCanvas.get(taskFailedJobMountedAcceptedOther.cid)!;
+      assert.equal(crossJobItem.delivery_verdict, "accepted");
+      assert.equal(crossJobItem.baseline_status, "unverified_missing_version", "同画布失败 Job 绑定的 v3 不得归属给无引用的验收 Job");
+      assert.equal(crossJobItem.period_compliant, false, "非归属 Job 资产绑定绝不能合成「本期达标」");
+      assert.equal(crossJobItem.actual_citation.citations.length, 0);
+      assert.equal(crossJobItem.context_asset_bindings.length, 1);
+      assert.equal(crossJobItem.context_asset_bindings[0].version, 3);
+      assert.equal(crossJobItem.context_asset_bindings[0].job_id, taskFailedJobMountedAcceptedOther.failedJobId);
 
       assert.equal(byCanvas.get(taskFindingNeedsHuman.cid)!.delivery_verdict, "needs_human");
       assert.ok(byCanvas.has(taskProjB.cid), "全局身份应同时可见项目 A 与项目 B");

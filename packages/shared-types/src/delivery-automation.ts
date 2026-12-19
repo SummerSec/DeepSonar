@@ -222,6 +222,8 @@ export interface DeliverySummaryItem {
   };
   /** Self-declared baseline from task.result proposal; informational only and never used to satisfy baseline_status. */
   declared_baseline: string | null;
+  /** Asset bindings from failed/running/unrelated jobs on the same canvas; background context only, never used for matching. */
+  context_asset_bindings: DeliveryCitationEvidence[];
   actual_citation: {
     asset_id: string | null;
     logical_key: string | null;

@@ -469,6 +469,35 @@ test("#1689 Comment 2 合成验收：同批 v2 三项分别显示「已验收」
   assert.equal(withoutFindingsScope.needs_human_reason, null);
   assert.equal(withoutFindingsScope.verdict_sources.some((s) => s.kind === "finding_verify"), false);
   assert.match(withoutFindingsScope.verdict_reason, /findings:read/);
+
+  // Review #3 negative case: same canvas has a FAILED job mounting v3 and ANOTHER succeeded job producing accepted verdict
+  // with zero citations -> attributable_job_ids MUST ONLY contain the accepted result's succeeded job (never the failed job)!
+  const acceptedOnJob2 = evaluateTaskDeliveryVerdict({
+    expectedCriteriaIds: [],
+    goalReviews: [],
+    goalReviewBlockedReasons: [],
+    taskResults: [],
+    findings: [{ id: "f-accepted", job_id: "job-accepted-2", verify_status: "confirmed", severity: "high" }],
+    jobs: [
+      { id: "job-failed-1", type: "audit", status: "failed", error: "transient error" },
+      { id: "job-accepted-2", type: "audit", status: "succeeded", error: null },
+    ],
+    rootStatus: "succeeded",
+    hubPaused: false,
+    hubPausedReason: null,
+    planAttestationPending: false,
+  });
+  assert.equal(acceptedOnJob2.delivery_verdict, "accepted");
+  assert.deepEqual(acceptedOnJob2.attributable_job_ids, ["job-accepted-2"]);
+  const contextOnlyBaseline = evaluateTaskBaselineStatus({
+    expected: { declared: true, target_asset_id: null, object_key: "spec-A.md", target_version: "v3", source: "task_contract_delivery" },
+    citations: [],
+    catalogById: new Map(),
+    catalogByKey: new Map(),
+    hasContextAssetBindings: true,
+  });
+  assert.equal(contextOnlyBaseline.baseline_status, "unverified_missing_version");
+  assert.match(contextOnlyBaseline.baseline_reason, /其他运行曾挂载共享材料/);
 });
 
 test("#1689 Phase 2 共同平台阻塞归并：平台恢复后明确区分已恢复推进与仍受阻任务", () => {
