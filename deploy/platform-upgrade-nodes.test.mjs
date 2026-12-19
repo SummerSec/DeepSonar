@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createManagedNodeRunner, validateNodeInventory, NODE_ACTOR_BOOTSTRAP } from "./platform-upgrade-nodes.mjs";
+import { maintenanceNodes } from "./platform-upgrade-maintenance-nodes.mjs";
 import { maintenanceHostAdapter } from "./platform-upgrade-maintenance-host.mjs";
 import { EGRESS_CONFIG_CHECK_PY, OPENSANDBOX_ENV_KEY, parseOpenSandboxEgressImageFromToml } from "./platform-upgrade-opensandbox.mjs";
 import { PREFLIGHT_RESULT_SCHEMA } from "./platform-upgrade-preflight.mjs";
@@ -15,10 +16,10 @@ const generation = "12345678-1234-1234-1234-123456789abc";
 const digest = `sha256:${"a".repeat(64)}`;
 const token = "fixture-generation-token-not-production";
 const images = Object.fromEntries(["scheduler", "web", "image-admission"].map(key => [key, `ghcr.io/summersec/deepsonar-${key}@${digest}`]));
-async function fixture(kind = "worker", { withPreflight = false, initialOpenSandboxImage = null, opensandboxMounts = [], opensandboxConfigPath = null, onBinaryRun } = {}) {
+async function fixture(kind = "worker", { id = "fixture", withPreflight = false, initialOpenSandboxImage = null, opensandboxMounts = [], opensandboxConfigPath = null, onBinaryRun } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "managed-node-"));
   await writeFile(join(directory, "compose.yml"), "services: {}\n");
-  const node = { id: "fixture", kind, ssh_host: "fixture@managed.example", directory, project: `managed-fixture-${directory.split("/").at(-1).toLowerCase()}`, compose_files: ["compose.yml"] };
+  const node = { id, kind, ssh_host: "fixture@managed.example", directory, project: `managed-fixture-${directory.split("/").at(-1).toLowerCase()}`, compose_files: ["compose.yml"] };
   const services = kind === "worker" ? ["worker-agent", "opensandbox"] : ["scheduler", "web", "image-admission"];
   const calls = [];
   const binaryCalls = [];
@@ -101,7 +102,7 @@ async function fixture(kind = "worker", { withPreflight = false, initialOpenSand
         return { Id: String(i + 1).repeat(64), Config: {
           Labels: { "com.docker.compose.project": node.project, "com.docker.compose.project.working_dir": directory, "com.docker.compose.service": service },
           Env: Object.entries(entry.environment ?? {}).map(([key, value]) => `${key}=${value.replaceAll("$$", "$")}`), Image: entry.image ?? prev?.Config.Image,
-        }, State: { Running: true }, Mounts: service === "opensandbox" ? [...opensandboxMounts, ...overlayMounts] : overlayMounts };
+        }, State: { Running: true, StartedAt: "2026-12-19T02:00:00Z" }, Mounts: service === "opensandbox" ? [...opensandboxMounts, ...overlayMounts] : overlayMounts };
       });
       return "";
     }
@@ -124,7 +125,7 @@ async function fixture(kind = "worker", { withPreflight = false, initialOpenSand
     const module = await import(`data:text/javascript;base64,${Buffer.from(envelope.module).toString("base64")}`);
     return module.execute(envelope.request, { run, runBinary });
   } });
-  return { directory, node, inventory, runner, calls, binaryCalls, rows: () => rows, envelope: () => lastEnvelope,
+  return { directory, node, inventory, runner, run, runBinary, calls, binaryCalls, rows: () => rows, envelope: () => lastEnvelope,
     setLiveWorkerConfigText: value => { liveWorkerConfigText = value; },
     failUp: value => { failUp = value; }, cleanup: () => rm(directory, { recursive: true, force: true }) };
 }
@@ -593,6 +594,71 @@ test("#1695 transient capture error cannot be treated as oversize or authorize a
   await assert.rejects(restore(), /unchanged stopped source/);
   assert.equal(f.calls.some(args => args.includes("up")), false);
   assert.ok(f.rows().every(row => !row.State.Running));
+});
+
+test("#1695 rollback resumes at B only after independently checking the restored generation on A", async t => {
+  const source = "docker.io/opensandbox/server@sha256:" + "1".repeat(64);
+  const target = "docker.io/opensandbox/server@sha256:" + "2".repeat(64);
+  const execd = "docker.io/opensandbox/execd@sha256:" + "3".repeat(64);
+  const egress = "ghcr.io/summersec/deepsonar-egress@sha256:" + "4".repeat(64);
+  const fixtures = {};
+  let failB = false;
+  for (const id of ["a", "b"]) {
+    const f = fixtures[id] = await fixture("worker", {
+      id, initialOpenSandboxImage: source, opensandboxConfigPath: "config.toml",
+      opensandboxMounts: [{ Type: "volume", Name: "data-" + id, Destination: "/var/lib/opensandbox" }],
+      onBinaryRun(args) {
+        if (args.includes("--entrypoint=/bin/bash")) return Buffer.from("a".repeat(64) + "  -");
+        if (args.includes("-tzf")) return Buffer.from("./opensandbox.db\n");
+        if (!args.includes("--pull=never")) throw new Error("capture error");
+        return Buffer.from("sample");
+      },
+    });
+    t.after(f.cleanup);
+    f.rows()[0].State.StartedAt = "2026-12-19T01:00:00Z";
+    await writeFile(join(f.directory, "config.toml"), `[runtime]\nexecd_image = "${execd}"\n[egress]\nimage = "${egress}"\n`);
+  }
+  const nodes = maintenanceNodes({
+    inventory: { nodes: Object.values(fixtures).map(f => f.node) }, registeredWorkerIds: ["a", "b"],
+    run: () => Buffer.from(JSON.stringify({ script: "// script", contract: "// contract" })),
+    transport: async ({ envelope }) => {
+      if (failB && envelope.request.node.id === "b") throw new Error("B unreachable");
+      const mod = await import(`data:text/javascript;base64,${Buffer.from(envelope.module).toString("base64")}`);
+      return mod.execute(envelope.request, fixtures[envelope.request.node.id]);
+    },
+  });
+  const sources = await nodes.inspectSources({ generation, opensandboxImage: target });
+  const saved = { workerToken: token, opensandbox: {
+    workerSourceVolumes: { a: sources.a.source_volume_identity, b: sources.b.source_volume_identity },
+    workerSourceConfigSha256s: { a: sources.a.opensandbox_config_sha256, b: sources.b.opensandbox_config_sha256 },
+  } };
+  await nodes.fence(generation);
+  for (const f of Object.values(fixtures)) f.rows()[0].State.Status = "exited";
+  const attempt = { generation, target: { version: "0.5.7" }, saved, values: {}, opensandboxImage: target,
+    opensandboxExecdImage: execd, opensandboxEgressImage: egress };
+  await assert.rejects(nodes.prepare(attempt), /capture error/);
+  const rollback = { ...attempt, generation: "22222222-2222-4222-8222-222222222222", opensandboxImage: source,
+    target: { version: "0.5.6" }, restoreOpensandboxConfigFromGeneration: generation, restoreOpensandboxBackupFromGeneration: generation };
+  failB = true;
+  await assert.rejects(nodes.prepare(rollback), /B unreachable/);
+  const a = fixtures.a, b = fixtures.b;
+  assert.ok(a.rows().every(row => row.State.Running));
+  assert.ok(b.rows().every(row => !row.State.Running));
+  const startCount = a.calls.filter(args => args.includes("up") || args.includes("stop")).length;
+  failB = false;
+  const agent = a.rows().find(row => row.Config.Labels["com.docker.compose.service"] === "worker-agent");
+  const env = agent.Config.Env;
+  agent.Config.Env = env.filter(line => !line.startsWith("DEEPSONAR_DEPLOYMENT_GENERATION="));
+  await assert.rejects(nodes.prepare(rollback), /generation mismatch/);
+  agent.Config.Env = env;
+  const mount = a.rows().find(row => row.Config.Labels["com.docker.compose.service"] === "opensandbox").Mounts[0];
+  mount.Name = "unknown";
+  await assert.rejects(nodes.prepare(rollback), /rollback identity mismatch/);
+  mount.Name = "data-a";
+  assert.ok(b.rows().every(row => !row.State.Running));
+  await nodes.prepare(rollback);
+  assert.equal(a.calls.filter(args => args.includes("up") || args.includes("stop")).length, startCount);
+  assert.ok(b.rows().every(row => row.State.Running));
 });
 
 test('worker preparation syncs OpenSandbox execd and egress config via generation overlay, pre-pulls both digests, binds rollback to node actual pre-upgrade source (not old scheduler default), and rejects unsupported or drifted sources before stop', async () => {
