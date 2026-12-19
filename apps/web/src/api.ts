@@ -2978,7 +2978,11 @@ export const api = {
     }, file),
   deleteSharedAsset: async (id: string) => {
     try {
-      return await send<SharedAssetDeleteResult>("DELETE", `/shared-assets/${id}`);
+      const result = await send<SharedAssetDeleteResult>("DELETE", `/shared-assets/${id}`);
+      if (result?.deleted !== true || result.id !== id || (result.mode !== "deleted" && result.mode !== "archived")) {
+        throw new Error("无法确认这份文件的删除结果。");
+      }
+      return result;
     } catch (err) {
       if (err instanceof ApiRequestError) checkAssetVisibility("write", err.status, err.serverMessage);
       throw err;

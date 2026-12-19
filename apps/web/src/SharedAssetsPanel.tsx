@@ -393,7 +393,9 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
       if (!canUpdate()) return;
       setPendingDeleteId(null);
       if (err instanceof AssetUnavailableError) return refreshFile(err, asset.id);
-      setError("删除结果尚未确认，请刷新目录。");
+      setSelected(current => current?.asset.id === asset.id ? null : current);
+      setError("删除结果尚未确认。请核对当前目录，避免重复删除。");
+      refresh();
     } finally { setBusy(false); }
   }
 
@@ -504,7 +506,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
           setSelected({ asset: updated, editing: false });
           setReload({ assetId: updated.id });
         }}
-        onDeleted={(res) => deleted(selected.asset, res)} />}
+        onDelete={busy ? undefined : remove} />}
     </section>
   );
 }

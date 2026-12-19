@@ -341,7 +341,7 @@ for (const [method, status, error, allowed] of [
     t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
       if (init.method === method) {
         writes++;
-        return Response.json(status === 200 ? { mode: "archived" } : { error }, { status });
+        return Response.json(status === 200 ? { deleted: true, mode: "archived", id: file.id, reason: "referenced" } : { error }, { status });
       }
       if (path.endsWith("/content")) {
         const response = new Response(null, { headers: { "x-shared-asset-version-id": file.version_id } });
@@ -427,7 +427,7 @@ for (const [action, restored] of [["上传", false], ["列表删除", false], ["
       assert.match(document.body.textContent!, /新目录\.txt/);
       assert.ok(document.querySelector("input[type=file]"));
     }
-    await act(async () => write.resolve(Response.json(action === "上传" ? { ...file, logical_key: "新封面.txt" } : { mode: "deleted" })));
+    await act(async () => write.resolve(Response.json(action === "上传" ? { ...file, logical_key: "新封面.txt" } : { deleted: true, mode: "deleted", id: file.id, reason: null })));
     assert.doesNotMatch(document.body.textContent!, /新封面|展册|已删除|已上传/);
     if (restored) {
       const download = t.mock.method(window.HTMLAnchorElement.prototype, "click", () => {});
@@ -470,7 +470,7 @@ for (const scenario of ["移除", "归档", "隔离", "删除", "迟到的重名
       if (init.method === "DELETE") {
         gone = true;
         writes.push("删除");
-        return Response.json({ mode: "deleted" });
+        return Response.json({ deleted: true, mode: "deleted", id: "0", reason: null });
       }
       if (path.endsWith("/content")) {
         gone = true;
@@ -585,7 +585,8 @@ for (const scenario of ["取消", "删除首行", "归档末行", "删空", "主
     if (moved) search.focus();
     if (other) await inspect(1);
     const focused = document.activeElement;
-    await act(async () => pending.resolve(Response.json({ mode: archive ? "archived" : "deleted" })));
+    await act(async () => pending.resolve(Response.json({ deleted: true, mode: archive ? "archived" : "deleted",
+      id: String(target), reason: archive ? "referenced" : null })));
     assert.equal(reads, 2);
     assert.equal(!!row(target), false, "已移除的文件不应继续显示在列表中");
     assert.doesNotMatch(document.body.textContent!, /共 2 个文件/);
@@ -622,7 +623,7 @@ test("深页删除只复查当前范围，较早的翻页响应和临时错误�
   t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
     if (init.method === "DELETE") {
       writes++;
-      return Response.json({ mode: "deleted" });
+      return Response.json({ deleted: true, mode: "deleted", id: "100", reason: null });
     }
     const offset = Number(new URL(path, "http://127.0.0.1").searchParams.get("offset"));
     offsets.push(offset);
@@ -646,3 +647,37 @@ test("深页删除只复查当前范围，较早的翻页响应和临时错误�
   assert.match(document.body.textContent!, /第 101–250 个，共 399 个文件/);
   assert.equal(writes, 1);
 });
+
+for (const origin of ["列表", "详情"]) for (const outcome of ["断流", "对象不一致", "缺少确认", "处理方式未知"]) {
+  test(`${origin}删除回执${outcome}时不宣称成功，只重新核对目录一次`, async t => {
+    const { root } = await renderRoot(t);
+    const { AuthProvider } = await import("./auth.js");
+    const { SharedAssetsPanel } = await import("./SharedAssetsPanel.js");
+    t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
+    const file = { ...catalogFile(0), scope_type: "platform", project_id: null, finding_id: null };
+    let writes = 0, reads = 0;
+    t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+      if (init.method === "DELETE") {
+        writes++;
+        if (outcome === "断流") throw new TypeError("连接已中断");
+        return Response.json({ deleted: outcome === "缺少确认" ? undefined : true,
+          id: outcome === "对象不一致" ? "1" : "0", mode: outcome === "处理方式未知" ? "unknown" : "deleted", reason: null });
+      }
+      if (path.endsWith("/0")) return Response.json(file);
+      const items = ++reads > 1 && outcome === "断流" ? [] : [file];
+      return Response.json({ items, offset: 0, limit: 50, result_revision: (items.length ? "a" : "b").repeat(64),
+        counts: { exact: items.length, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} } });
+    });
+    await act(async () => root.render(createElement(AuthProvider, { children: createElement(SharedAssetsPanel, { projectId: null }) })));
+    if (origin === "详情") {
+      await act(async () => document.querySelector<HTMLButtonElement>('[data-asset-id="0"]')!.click());
+      await click("删除");
+    } else await click("删除 展册/0.txt");
+    await click("确认删除");
+    assert.equal(writes, 1);
+    assert.doesNotMatch(document.body.textContent!, /已删除|已移出目录|确认删除/);
+    assert.match(document.body.textContent!, /删除结果尚未确认/);
+    assert.equal(reads, 2);
+    assert.equal(document.querySelectorAll("[data-asset-row]").length, outcome === "断流" ? 0 : 1);
+  });
+}

@@ -1,7 +1,7 @@
 import { Check, DownloadSimple, FileArrowUp, PencilSimple, SpinnerGap, Trash, X } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { api, AssetReadError, AssetUnavailableError, type SavedAsset, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPreview } from "../api";
+import { api, AssetReadError, AssetUnavailableError, type SavedAsset, type SharedAsset, type SharedAssetPreview } from "../api";
 import { facetText, formatBytes, needsAssetReview, versionResult, writeFailure } from "../shared-asset-display";
 import { AssetClassificationView } from "./AssetClassificationView";
 import { usePendingClassification } from "../usePendingClassification";
@@ -24,7 +24,7 @@ export function SharedAssetDetailDrawer({
   onDownload,
   onRefresh,
   onUpdated,
-  onDeleted,
+  onDelete,
 }: {
   asset: SharedAsset;
   writable: boolean;
@@ -34,7 +34,7 @@ export function SharedAssetDetailDrawer({
   onDownload: (asset: SharedAsset) => Promise<void>;
   onRefresh: (unavailable?: AssetReadError) => void;
   onUpdated: (updated: SharedAsset) => void;
-  onDeleted: (result: SharedAssetDeleteResult) => void;
+  onDelete: ((asset: SharedAsset) => Promise<void>) | undefined;
 }) {
   const [details, setDetails] = useState<SavedAsset | null>(null);
   const [preview, setPreview] = useState<SharedAssetPreview | null>(null);
@@ -256,14 +256,10 @@ export function SharedAssetDetailDrawer({
   }
 
   async function handleDelete() {
-    if (saving) return;
+    if (saving || !onDelete) return;
     setSaving(true); setError("");
-    try { onDeleted(await api.deleteSharedAsset(asset.id)); }
-    catch (err) {
-      if (err instanceof AssetUnavailableError) return onRefresh(err);
-      setError("删除结果暂无确认，请刷新目录。");
-      setSaving(false);
-    }
+    try { await onDelete(asset); }
+    finally { setSaving(false); }
   }
 
   const bodyAction = wantBody ? (
@@ -364,7 +360,7 @@ export function SharedAssetDetailDrawer({
             <button type="button" disabled={!details || saving} aria-disabled={downloading} onClick={() => void download()} className="ds-chip-btn min-h-11">
               <DownloadSimple size={15} />{downloading ? "下载中…" : readError?.action === "retry" ? "重试下载" : "下载"}
             </button>
-            {writable && <button type="button" disabled={actionsDisabled} onClick={() => selectMode("delete")}
+            {writable && <button type="button" disabled={actionsDisabled || !onDelete} onClick={() => selectMode("delete")}
               className="ds-chip-btn ml-auto min-h-11 text-[var(--badge-failed)]">
               <Trash size={15} />删除
             </button>}
@@ -406,7 +402,7 @@ export function SharedAssetDetailDrawer({
                 文件会移出目录。有历史引用时转为归档，否则永久删除，无法撤销。
               </p>
               <div className="mt-3 flex items-center gap-2">
-                <button type="button" disabled={saving} onClick={() => void handleDelete()} className="ds-primary-btn min-h-11 bg-red-600 hover:bg-red-500">
+                <button type="button" disabled={saving || !onDelete} onClick={() => void handleDelete()} className="ds-primary-btn min-h-11 bg-red-600 hover:bg-red-500">
                   {saving ? <SpinnerGap size={14} className="animate-spin" /> : <Trash size={14} />}确认删除
                 </button>
                 <button type="button" disabled={saving} onClick={close} className="ds-chip-btn min-h-11">取消</button>
