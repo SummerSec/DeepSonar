@@ -302,7 +302,7 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
             : readTargetOpenSandboxPins({run, commandEnv, schedulerImage: image(state)});
           const sourcePins = readTargetOpenSandboxPins({run, commandEnv, schedulerImage: prior.values.DEEPSONAR_SCHEDULER_IMAGE});
           const preStopNodes = maintenanceNodes({inventory, registeredWorkerIds, transport: options.nodeTransport, sshOptions: options.sshOptions, run, commandEnv});
-          const nodeSources = await preStopNodes.inspectSources({generation: state.generation});
+          const nodeSources = await preStopNodes.inspectSources({generation: state.generation, opensandboxImage: targetPins.serverImage});
           workerTargetImage = targetPins.serverImage;
           workerTargetExecdImage = targetPins.execdImage;
           workerTargetEgressImage = targetPins.egressImage;

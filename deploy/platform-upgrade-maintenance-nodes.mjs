@@ -12,11 +12,16 @@ export function maintenanceNodes({inventory, registeredWorkerIds, transport, run
   return {
     bindingHash: runner.bindingHash,
     async fence(generation) {for (const node of runner.nodes) await runner.fence({id: node.id, generation});},
-    async inspectSources({generation}) {
+    async inspectSources({generation, opensandboxImage}) {
       const results = {};
       for (const node of runner.nodes) {
         if (node.kind === 'worker') {
-          results[node.id] = await runner.inspectSource({id: node.id, generation});
+          try {
+            results[node.id] = await runner.inspectSource({id: node.id, generation, opensandboxImage});
+          } catch (error) {
+            if (!opensandboxImage) throw error;
+            throw new Error(`Worker ${node.id} preflight failed before drain. Check SSH, source configuration, cached helper and the 64 MiB compressed backup limit.`);
+          }
         }
       }
       return results;

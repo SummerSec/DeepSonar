@@ -138,8 +138,50 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     if (info.size > 1024 * 1024) throw new Error("managed file exceeds 1 MiB");
     return fs.readFile(file, encoding);
   };
+  const beforeOpenSandbox = beforeRows.find(row => row.Config?.Labels?.["com.docker.compose.service"] === "opensandbox");
+  const osMounts = (beforeOpenSandbox?.Mounts ?? []).filter(mount => mount?.Destination === "/var/lib/opensandbox");
+  const declaresDataVolume = (existing.services.opensandbox?.volumes ?? []).some(v =>
+    typeof v === "string" ? v.includes(":/var/lib/opensandbox") : v?.target === "/var/lib/opensandbox");
+  const workerMountSpec = (mount, readonly) => {
+    if (mount.Type === "volume" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,255}$/.test(mount.Name ?? "")) {
+      return `type=volume,source=${mount.Name},target=/opensandbox-data${readonly ? ",readonly" : ""}`;
+    }
+    if (mount.Type === "bind" && typeof mount.Source === "string" && mount.Source && !/[,\r\n\0]/.test(mount.Source)) {
+      return `type=bind,source=${mount.Source},target=/opensandbox-data${readonly ? ",readonly" : ""}`;
+    }
+    throw new Error("worker opensandbox storage mount unsupported");
+  };
+  const verifyWorkerArchive = (helperImage, bytes, expectedSha, preflight = false) => {
+    if (!Buffer.isBuffer(bytes) || !bytes.length) throw new Error("worker opensandbox backup archive is empty");
+    if (bytes.length > archiveMaxBytes) throw new Error("worker opensandbox backup exceeds 64 MiB");
+    const digest = sha(bytes);
+    if (expectedSha !== undefined && digest !== expectedSha) throw new Error("worker opensandbox backup sha256 mismatch");
+    const listing = runBinary([
+      "run", "--rm", ...(preflight ? ["--pull=never"] : []), "-i", "--network=none", "--read-only", "--cap-drop=ALL",
+      "--security-opt=no-new-privileges", "--pids-limit=64", "--memory=256m",
+      "--entrypoint=tar", helperImage, "-tzf", "-",
+    ], bytes).toString();
+    const entries = listing.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    if (!entries.length || entries.some(entry => {
+      const normalized = entry.replaceAll("\\", "/");
+      return normalized.startsWith("/") || normalized.split("/").includes("..");
+    })) throw new Error("worker opensandbox backup archive contains unsafe entry");
+    return digest;
+  };
+  const helperImage = existing.services["worker-agent"]?.image;
+  const captureWorkerArchive = (preflight = false) => {
+    if (typeof helperImage !== "string" || !helperImage) throw new Error("worker helper image unavailable");
+    const raw = runBinary([
+      "run", "--rm", ...(preflight ? ["--pull=never"] : []), "--network=none", "--read-only", "--cap-drop=ALL",
+      "--security-opt=no-new-privileges", "--pids-limit=64", "--memory=256m",
+      "--mount", workerMountSpec(osMounts[0], true),
+      "--entrypoint=tar", helperImage, "-czf", "-", "-C", "/opensandbox-data", ".",
+    ]);
+    const bytes = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    const backupSha = verifyWorkerArchive(helperImage, bytes, undefined, preflight);
+    return { bytes, backupSha };
+  };
   const resolveWorkerActualConfigSource = async () => {
-    const beforeOpenSandbox = beforeRows.find(row => row.Config?.Labels?.["com.docker.compose.service"] === "opensandbox");
     let configSource = null;
     if (beforeOpenSandbox) {
       const configMounts = (beforeOpenSandbox.Mounts ?? []).filter(mount => mount?.Destination === "/etc/opensandbox/config.toml");
@@ -207,6 +249,14 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     const actual = await resolveWorkerActualConfigSource();
     if (actual.containerImage && !isOfficialOpenSandboxServerImage(actual.containerImage)) {
       throw new Error("worker opensandbox container image is unsupported");
+    }
+    if (request.opensandboxImage !== undefined) {
+      if (!isOfficialOpenSandboxServerImage(request.opensandboxImage)) throw new Error("invalid target Server image");
+      if (actual.containerImage && actual.containerImage !== request.opensandboxImage) {
+        // Discard the live sample. Only the stopped capture can become a rollback backup.
+        if (osMounts.length === 1) captureWorkerArchive(true);
+        else if (declaresDataVolume || osMounts.length) throw new Error("worker opensandbox durable storage mount unavailable");
+      }
     }
     return {
       node_id: node.id,
@@ -474,37 +524,6 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     }
     await run([...compose, "stop", ...services]);
     if (node.kind === "worker" && request.opensandboxImage) {
-      const beforeOpenSandbox = beforeRows.find(row => row.Config?.Labels?.["com.docker.compose.service"] === "opensandbox");
-      const osMounts = (beforeOpenSandbox?.Mounts ?? []).filter(mount => mount?.Destination === "/var/lib/opensandbox");
-      const declaresDataVolume = (existing.services.opensandbox?.volumes ?? []).some(v =>
-        typeof v === "string" ? v.includes(":/var/lib/opensandbox") : v?.target === "/var/lib/opensandbox");
-      const workerMountSpec = (mount, readonly) => {
-        if (mount.Type === "volume" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,255}$/.test(mount.Name ?? "")) {
-          return `type=volume,source=${mount.Name},target=/opensandbox-data${readonly ? ",readonly" : ""}`;
-        }
-        if (mount.Type === "bind" && typeof mount.Source === "string" && mount.Source && !/[,\r\n\0]/.test(mount.Source)) {
-          return `type=bind,source=${mount.Source},target=/opensandbox-data${readonly ? ",readonly" : ""}`;
-        }
-        throw new Error("worker opensandbox storage mount unsupported");
-      };
-      const verifyWorkerArchive = (helperImage, bytes, expectedSha) => {
-        if (!Buffer.isBuffer(bytes) || !bytes.length) throw new Error("worker opensandbox backup archive is empty");
-        if (bytes.length > archiveMaxBytes) throw new Error("worker opensandbox backup exceeds 64 MiB");
-        const digest = sha(bytes);
-        if (expectedSha !== undefined && digest !== expectedSha) throw new Error("worker opensandbox backup sha256 mismatch");
-        const listing = runBinary([
-          "run", "--rm", "-i", "--network=none", "--read-only", "--cap-drop=ALL",
-          "--security-opt=no-new-privileges", "--pids-limit=64", "--memory=256m",
-          "--entrypoint=tar", helperImage, "-tzf", "-",
-        ], bytes).toString();
-        const entries = listing.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-        if (!entries.length || entries.some(entry => {
-          const normalized = entry.replaceAll("\\", "/");
-          return normalized.startsWith("/") || normalized.split("/").includes("..");
-        })) throw new Error("worker opensandbox backup archive contains unsafe entry");
-        return digest;
-      };
-      const helperImage = existing.services["worker-agent"]?.image;
       const backupMetaPath = path.join(directory, "opensandbox-backup.json");
       const backupFilePath = path.join(directory, "opensandbox-data.tar.gz");
       if (request.restoreOpensandboxBackupFromGeneration) {
@@ -587,15 +606,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
           }
         } else if (beforeOpenSandbox && beforeOpenSandbox.Config?.Image && beforeOpenSandbox.Config.Image !== request.opensandboxImage) {
           if (osMounts.length === 1) {
-            if (typeof helperImage !== "string" || !helperImage) throw new Error("worker helper image unavailable");
-            const raw = runBinary([
-              "run", "--rm", "--network=none", "--read-only", "--cap-drop=ALL",
-              "--security-opt=no-new-privileges", "--pids-limit=64", "--memory=256m",
-              "--mount", workerMountSpec(osMounts[0], true),
-              "--entrypoint=tar", helperImage, "-czf", "-", "-C", "/opensandbox-data", ".",
-            ]);
-            const bytes = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
-            const backupSha = verifyWorkerArchive(helperImage, bytes);
+            const { bytes, backupSha } = captureWorkerArchive();
             await privateWrite(backupFilePath, bytes);
             await privateWrite(backupMetaPath, JSON.stringify({
               kind: "backup",

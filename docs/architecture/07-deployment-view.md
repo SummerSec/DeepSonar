@@ -66,6 +66,8 @@ flowchart TB
 
 远端 Worker 在停服后读取持久卷的压缩归档（#1695）。[受管节点执行器](../../deploy/platform-upgrade-nodes.mjs)对首次写入、同代复核和回滚均使用 64 MiB 上限，配置与回执维持 1 MiB。读取归档时拒绝跟随符号链接，核对常规文件、长度、原代次和 SHA-256，再检查目录项与分阶段恢复结果。校验失败保持停机。
 
+维护主机首次准备升级身份时，给远端 `inspect-source` 传入目标 Server 摘要。节点若需切换现有 Server 并备份持久卷，则在暂停领取前使用缓存的辅助镜像只读压缩一次并核验归档清单，禁用网络和镜像拉取。压缩后超过 64 MiB 或检查失败时停止升级，保留运行中的服务。只读样本留在节点内存中，不返回维护主机，不写升级目录或备份回执。检查与停机之间卷仍可能变化，停机后的正式归档继续独立执行大小和完整性校验（#1695）。
+
 远程执行使用 `docker-compose.worker.yml`：Worker Agent 注册、心跳并按控制面安排运行时；Scheduler 仍拥有 Job/Attempt、token、快照和 settlement。设备使用 `docker-compose.device-broker.yml` 的独立 rig，Broker 通过短期租约和 allowlist 访问设备，Compose 不给容器 USB passthrough 或 privileged 权限。
 
 ## 镜像准入和运行时路径

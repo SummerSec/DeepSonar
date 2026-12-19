@@ -474,6 +474,56 @@ test('worker rollback fails closed when switched worker is missing backup receip
   } finally { await f4.cleanup(); }
 });
 
+test("#1695 only a Server change samples the compressed volume before stopping the Worker", async t => {
+  const source = "docker.io/opensandbox/server@sha256:" + "1".repeat(64);
+  const target = "docker.io/opensandbox/server@sha256:" + "2".repeat(64);
+  const volume = await mkdtemp(join(tmpdir(), "worker-size-"));
+  t.after(() => rm(volume, { recursive: true, force: true }));
+  const db = join(volume, "opensandbox.db");
+  const writePayload = mib => execFileSync("python3", ["-c", [
+    "import sqlite3, sys",
+    "db = sqlite3.connect(sys.argv[1])",
+    "db.execute('CREATE TABLE IF NOT EXISTS fixture(payload BLOB)')",
+    "db.execute('DELETE FROM fixture')",
+    "db.execute('INSERT INTO fixture VALUES(randomblob(?))', (int(sys.argv[2])*1024*1024,))",
+    "db.commit()",
+    "db.close()",
+  ].join("\n"), db, String(mib)]);
+  const sizes = [];
+  const f = await fixture("worker", {
+    initialOpenSandboxImage: source, opensandboxConfigPath: "config.toml",
+    opensandboxMounts: [{ Type: "volume", Name: "isolated-data", Destination: "/var/lib/opensandbox" }],
+    onBinaryRun(args, input) {
+      assert.ok(args.includes("--pull=never") && args.includes("--network=none"));
+      if (args.includes("-tzf")) return execFileSync("tar", ["-tzf", "-"], { input });
+      assert.ok(args.includes("-czf") && args[args.indexOf("--mount") + 1].endsWith(",readonly"));
+      const bytes = execFileSync("tar", ["-czf", "-", "-C", volume, "."], { maxBuffer: 80 * 1024 * 1024 });
+      sizes.push(bytes.length);
+      return bytes;
+    },
+  });
+  t.after(f.cleanup);
+  await writeFile(join(f.directory, "config.toml"), [
+    "[runtime]", `execd_image = "docker.io/opensandbox/execd@sha256:${"3".repeat(64)}"`,
+    "[egress]", `image = "ghcr.io/summersec/deepsonar-egress@sha256:${"4".repeat(64)}"`,
+  ].join("\n"));
+  const inspect = opensandboxImage => f.runner.inspectSource({ id: "fixture", generation, opensandboxImage });
+  await inspect();
+  await inspect(source);
+  assert.equal(sizes.length, 0);
+  writePayload(63);
+  assert.equal((await inspect(target)).opensandbox_image, source);
+  writePayload(65);
+  const digest = () => createHash("sha256").update(readFileSync(db)).digest("hex");
+  const before = digest();
+  await assert.rejects(inspect(target), /exceeds 64 MiB/);
+  assert.ok(sizes.length === 2 && sizes[0] < 64 * 1024 * 1024 && sizes[1] > 64 * 1024 * 1024);
+  assert.equal(digest(), before);
+  assert.ok(f.rows().every(row => row.State.Running));
+  assert.equal(f.calls.some(args => args.includes("stop") || args.includes("up")), false);
+  await assert.rejects(stat(join(f.directory, ".upgrade")), { code: "ENOENT" });
+});
+
 test('worker preparation syncs OpenSandbox execd and egress config via generation overlay, pre-pulls both digests, binds rollback to node actual pre-upgrade source (not old scheduler default), and rejects unsupported or drifted sources before stop', async () => {
   const sourceOs = `docker.io/opensandbox/server@sha256:${"1".repeat(64)}`;
   const oldSchedulerDefaultExecd = `docker.io/opensandbox/execd@sha256:${"6".repeat(64)}`;
@@ -684,7 +734,13 @@ test('maintenanceHostAdapter binds remote worker rollback to node actual officia
     State: { Running: true },
     Mounts: [{ Type: "volume", Name: "w_os_data", Destination: "/var/lib/opensandbox" }, { Type: "bind", Source: workerConfigPath, Destination: "/etc/opensandbox/config.toml", RW: false }],
   }];
+  const inspectedTargets = [];
+  let preflightUnavailable = true;
   const nodeTransport = async ({ envelope }) => {
+    if (envelope.request.action === "inspect-source" && envelope.request.opensandboxImage) {
+      if (preflightUnavailable) throw new Error("read-only capture failed");
+      inspectedTargets.push(envelope.request.opensandboxImage);
+    }
     const mod = await import(`data:text/javascript;base64,${Buffer.from(envelope.module).toString("base64")}`);
     return mod.execute(envelope.request, {
       run: async args => {
@@ -823,7 +879,14 @@ test('maintenanceHostAdapter binds remote worker rollback to node actual officia
   const plan = await io.plan(target);
   assert.deepEqual(plan.blocking_errors, []);
   const state = { schema: "deepsonar.maintenance-upgrade/v1", generation: GEN, binding: { fixture: true }, target, plan, status: "preparing", intent: null, receipts: {} };
+  await assert.rejects(io.prepareIdentity(state), /preflight failed before drain/);
+  assert.equal(claimsPaused, false);
+  assert.ok(workerRows.every(row => row.State.Running));
+  assert.equal(workerCalls.some(args => args.includes("stop")), false);
+  await assert.rejects(stat(join(directory, ".upgrade", `identity-${GEN}.json`)), { code: "ENOENT" });
+  preflightUnavailable = false;
   await io.prepareIdentity(state);
+  assert.deepEqual(inspectedTargets, [TARGET_OS]);
   const saved = JSON.parse(await readFile(join(directory, ".upgrade", `identity-${GEN}.json`), "utf8"));
   rollbackRole = saved.rollbackRuntime.role;
   assert.equal(saved.opensandbox.workerSourceExecdImages["worker-1"], WORKER_ACTUAL_EXECD);
