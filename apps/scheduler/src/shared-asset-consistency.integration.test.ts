@@ -623,6 +623,68 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     assert.deepEqual(await readClassification(sql, version), ready);
   });
 
+  await t.test("第 9 版混合目录补算时名称和精确结果可查，缺件不阻塞后续建议", async t => {
+    const owner = randomUUID();
+    await sql`INSERT INTO projects (id, name) VALUES (${owner}, '展馆资料')`;
+    actor = { ...internal, projectId: owner };
+    t.after(() => { actor = internal; });
+    const add = async (key: string, value: string) => {
+      const file = await createSharedAsset({ scope: "project", projectId: owner, key, origin: "human",
+        actor: "验收", bytes: Buffer.from(value), contentType: "text/plain" });
+      const [blob] = await sql`SELECT blob_uri FROM shared_asset_blobs WHERE content_sha256=${String(file.content_sha256)}`;
+      return { version: String(file.version_id), uri: String(blob.blob_uri) };
+    };
+    // 最新文件先读。慢读之后先遇到缺件，再处理可读的说明和属性列表。
+    const prefs = await add("色板.plist", "<plist><dict><key>NSPrincipalClass</key><string>NSApplication</string></dict></plist>");
+    const guide = await add("展览指南.md", "# 展览导读\n\n按展厅顺序参观。");
+    const missing = await add("展览附录.md", "# 展览附录\n\n往期陈列。");
+    const slow = await add("展览前言.md", "# 展览前言\n\n策展说明。");
+    await saveClassification(sql, slow.version, { version_id: slow.version, expected_classification_revision: 1,
+      classification_changes: { kinds: { add: ["document"], remove: [] } } }, await readClassification(sql, slow.version));
+    const empty = { domains: [], kinds: [], platforms: [] };
+    await sql`UPDATE shared_asset_version_classifications SET rule_revision=9,
+      observations_json=${sql.json({ ...empty, format: "text", evidence: "unknown" })},
+      effective_json=${sql.json({ ...empty, suggestions: empty })} WHERE version_id=${prefs.version}`;
+    await sql`UPDATE shared_asset_version_classifications SET rule_revision=9
+      WHERE version_id IN ${sql([guide.version, missing.version, slow.version])}`;
+    const page = async (query: string) => {
+      const res = await app.inject({ method: "GET", url: `/projects/${owner}/shared-assets?${query}` });
+      assert.equal(res.statusCode, 200);
+      const { items, counts } = res.json();
+      return { ids: items.map((item: { version_id: string }) => item.version_id), pending: counts.pending };
+    };
+    const original = store.readStream.bind(store);
+    const reading = new EventEmitter();
+    const release = once(reading, "继续");
+    t.mock.method(store, "readStream", async function* (uri: string, signal: AbortSignal) {
+      if (uri === slow.uri) { reading.emit("慢读"); await release; }
+      yield* original(uri, signal);
+    });
+    const bytes = await store.get(missing.uri);
+    assert.ok(await store.delete(missing.uri));
+    const suggested = "kinds=document&match=suggested";
+    const name = "query=" + encodeURIComponent("展览");
+    try {
+      const started = once(reading, "慢读");
+      const work = backfillAssetClassifications(new AbortController().signal);
+      try {
+        assert.ok(await Promise.race([started, work.then(() => false)]), "应进入慢读");
+        assert.deepEqual(await page(name), { ids: [slow.version, missing.version, guide.version], pending: 3 });
+        assert.deepEqual(await page("kinds=document"), { ids: [slow.version], pending: 4 });
+        assert.deepEqual(await page(suggested), { ids: [], pending: 4 });
+      } finally {
+        reading.emit("继续");
+        assert.equal(await work, 1);
+      }
+      assert.deepEqual(await page(suggested), { ids: [guide.version], pending: 1 });
+      assert.deepEqual(await page("platforms=macos&match=suggested"), { ids: [prefs.version], pending: 1 });
+    } finally { await store.put(missing.uri, bytes); }
+    assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
+    assert.deepEqual(await page(suggested), { ids: [missing.version, guide.version], pending: 0 });
+    assert.deepEqual(await page("kinds=document"), { ids: [slow.version], pending: 0 });
+    assert.deepEqual(await page(name), { ids: [slow.version, missing.version, guide.version], pending: 0 });
+  });
+
   await t.test("旧规则补算改为依据不一致，保留跨领域更正、摘要与原件", async () => {
     const content = JSON.stringify({ name: "手册", display: "browser", start_url: "/home",
       openapi: "3.0.3", info: { title: "手册", version: "1" }, paths: {} });

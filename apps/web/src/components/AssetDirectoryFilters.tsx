@@ -60,7 +60,10 @@ export function AssetDirectoryFilters({ value, onChange, counts, result }: {
           <button type="button" className="ds-chip-btn min-h-11 tabular-nums" aria-pressed={!value.match}
             onClick={() => value.match && onChange({ ...value, match: undefined })}>精确匹配{counts && ` ${counts.exact}`}</button>
           <button type="button" className="ds-chip-btn min-h-11 tabular-nums" aria-pressed={value.match === "suggested"}
-            onClick={() => !value.match && onChange({ ...value, match: "suggested" })}>建议匹配{counts && ` ${counts.suggested}`}</button>
+            onClick={() => !value.match && onChange({ ...value, match: "suggested" })}>建议匹配{counts && (!counts.pending || counts.suggested > 0) && ` ${counts.suggested}`}</button>
+          {!!counts?.pending && <span role="status" className="self-center text-[13px] text-[var(--muted)]">
+            还有 {counts.pending} 个文件待识别，建议匹配可能更新。
+          </span>}
         </div>}
         {!expanded && applied.length > 0 && <small className="text-[var(--muted)]">{applied.join(" · ")}</small>}
       </div>

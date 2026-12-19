@@ -113,6 +113,44 @@ test("目录只在可见时检查待识别结果，更新后停止，保留所�
   assert.ok(document.activeElement === row);
 });
 
+test("分类尚未补齐时不把零条建议当成无匹配，部分恢复后继续提示并保留当前筛选", async t => {
+  const { root, dom, document, click, button } = await setup(t);
+  const clock = pendingClock(t, dom);
+  await clock.hide(false);
+  const file = asAsset(preview(1, [], 2));
+  file.classification.suggestions.platforms = ["macos"];
+  let remaining = 2;
+  t.mock.method(api, "findingSharedAssets", async (_: string, query: Parameters<typeof api.findingSharedAssets>[1] = {}) => {
+    const filtered = query.platforms?.includes("macos");
+    const suggested = filtered && remaining < 2 ? 1 : 0;
+    const items = !filtered ? [pendingFile(), { ...pendingFile(), id: "other", version_id: "other-version" }]
+      : query.match && suggested ? [file] : [];
+    return { items, offset: 0, limit: 50, result_revision: "a".repeat(64),
+      counts: { exact: filtered ? 0 : items.length, suggested, pending: remaining, domains: {}, kinds: {}, platforms: {} } };
+  });
+  await showCatalog(root);
+  await click("筛选");
+  await click("适用平台");
+  const option = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].find(el => el.textContent?.startsWith("macOS"));
+  assert.ok(option);
+  await act(async () => option.click());
+  await click("完成");
+  assert.ok(button("精确匹配 0") && button("建议匹配"));
+  assert.match(document.body.textContent!, /2 个文件待识别/);
+  await click("建议匹配");
+  assert.doesNotMatch(document.body.textContent!, /没有其他建议|没有符合条件|建议匹配 0/);
+  remaining = 1;
+  await clock.next();
+  assert.match(document.body.textContent!, /1 个文件待识别/);
+  assert.match(document.body.textContent!, /订单.txt/);
+  assert.equal(document.activeElement, button("建议匹配 1"));
+  remaining = 0;
+  await clock.next();
+  assert.doesNotMatch(document.body.textContent!, /待识别/);
+  assert.equal(button("建议匹配 1")?.getAttribute("aria-pressed"), "true");
+  assert.equal(clock.timers.size, 0);
+});
+
 test("后台补算迟迟未完成时停止自动读取，可手动刷新，撤权清空旧目录", async t => {
   const { root, dom, document, click } = await setup(t);
   const clock = pendingClock(t, dom);

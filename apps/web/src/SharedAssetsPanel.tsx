@@ -522,7 +522,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
         <AssetDirectoryFilters value={filter} onChange={setFilter} counts={counts} result={result} />
         {!retryAt && !errorAt && failure}
         {!loading && !loadError && !assets.length && <p className="py-6 text-center text-[13px] text-[var(--muted)]">
-          {pending && hasFacet && (filter.match || !counts?.suggested) ? "有文件待识别，建议匹配可能更新。"
+          {hasFacet && counts?.pending && (filter.match || !counts.suggested) ? "清空筛选后可按名称查找。"
             : filter.match ? "没有其他建议匹配。" : hasFacet && counts?.suggested ? `没有精确匹配，可查看 ${counts.suggested} 个建议匹配的文件。`
             : filtered ? "没有符合条件的文件，请调整或清空筛选。" : "暂时没有共享文件。"}
         </p>}
