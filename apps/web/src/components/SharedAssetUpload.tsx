@@ -1,35 +1,42 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { FileArrowUp } from "@phosphor-icons/react";
 import { api, AssetReadError, AssetUnavailableError, type AssetVersionGuard, type SavedAsset } from "../api";
 import { AssetWriteError, formatBytes, needsAssetReview, versionResult, writeFailure } from "../shared-asset-display";
 
-export function SharedAssetUpload({ projectId, busy, setBusy, onStart, onSaved, onReviewed }: {
+export function SharedAssetUpload({ ref, projectId, busy, setBusy, onStart, onSaved, onReviewed }: {
+  ref: Ref<(assetId: string) => void>;
   onStart: () => void; onReviewed: (unavailable?: AssetUnavailableError, assetId?: string) => void;
   projectId: string | null; busy: boolean; setBusy: (value: boolean) => void; onSaved: (message: string) => void;
 }) {
   const picker = useRef<HTMLInputElement>(null);
   const restoreFocus = useRef(false);
+  const conflictNote = useRef<HTMLSpanElement>(null);
+  const failure = useRef<HTMLDivElement>(null);
   const pathInput = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File | null>(null);
   const [key, setKey] = useState("");
   const [summary, setSummary] = useState("");
-  const [existing, setExisting] = useState<AssetVersionGuard>();
-  const [conflict, setConflict] = useState(false);
-  const [latest, setLatest] = useState<SavedAsset>();
-  const [error, setError] = useState("");
+  const [{ existing, conflict, latest, error }, setResult] = useState<{
+    existing?: AssetVersionGuard; conflict?: boolean; latest?: SavedAsset; error?: string;
+  }>({});
+  // 服务器返回重名响应时才知道目标标识。只记下这一笔请求期间退出目录的文件。
+  const removed = useRef<Set<string> | null>(null);
+  useImperativeHandle(ref, () => id => {
+    removed.current?.add(id);
+    setResult(result => result.existing?.id === id ? {} : result);
+  }, []);
 
   useLayoutEffect(() => {
-    if (restoreFocus.current && !busy && !file) {
-      restoreFocus.current = false;
-      if (document.activeElement === document.body) picker.current?.focus({ preventScroll: true });
-    }
-  }, [busy, file]);
+    if (!restoreFocus.current || busy) return;
+    restoreFocus.current = false;
+    if (document.activeElement !== document.body) return;
+    // 提交按钮在重名时消失。把焦点交给说明，连续回车不能直接提交新版本。
+    if (file) (conflictNote.current ?? failure.current)?.focus();
+    else picker.current?.focus({ preventScroll: true });
+  }, [busy, file, existing, error]);
 
   function resetTarget() {
-    setConflict(false);
-    setLatest(undefined);
-    setExisting(undefined);
-    setError("");
+    setResult({});
   }
 
   function choose(next: File | null) {
@@ -41,32 +48,42 @@ export function SharedAssetUpload({ projectId, busy, setBusy, onStart, onSaved, 
     resetTarget();
   }
 
-  async function review(target: AssetVersionGuard) {
+  function startRequest() {
+    const excluded = new Set<string>();
+    removed.current = excluded;
+    restoreFocus.current = true;
     setBusy(true);
+    return excluded;
+  }
+
+  async function review(target: AssetVersionGuard) {
+    const excluded = startRequest();
     try {
       const current = await api.sharedAssetDetails(target.id);
-      setExisting({ id: current.id, version: current.version, metadata_etag: current.metadata_etag });
-      setLatest(current);
+      if (excluded.has(target.id)) return;
+      const { id, version, metadata_etag } = current;
+      setResult({ existing: { id, version, metadata_etag }, latest: current });
       onReviewed();
-      setConflict(false);
-      setError("");
     } catch (err) {
       if (err instanceof AssetUnavailableError) {
         resetTarget();
         onReviewed(err, target.id);
-      } else setError(AssetReadError.from(err).message);
-    } finally { setBusy(false); }
+      } else if (!excluded.has(target.id)) {
+        setResult(result => ({ ...result, error: AssetReadError.from(err).message }));
+      }
+    } finally { removed.current = null; setBusy(false); }
   }
 
   async function submit(target?: AssetVersionGuard) {
     if (busy || !file || !key.trim()) return;
-    setBusy(true);
-    setError("");
+    const excluded = startRequest();
+    setResult(result => ({ ...result, error: undefined }));
     try {
       const labels = summary.trim() ? { summary: summary.trim() } : undefined;
       const saved = target ? await api.uploadSharedAssetVersion(target, file)
         : projectId ? await api.uploadProjectSharedAsset(projectId, file, key.trim(), labels)
           : await api.uploadPlatformSharedAsset(file, key.trim(), labels);
+      if (excluded.has(saved.id)) return;
       choose(null);
       onSaved(`${saved.logical_key} · ${target ? versionResult(target.version, saved.version) : "已上传"}`);
     } catch (err) {
@@ -74,15 +91,16 @@ export function SharedAssetUpload({ projectId, busy, setBusy, onStart, onSaved, 
         resetTarget();
         return onReviewed(err, target?.id);
       }
-      if (err instanceof AssetWriteError && err.existing) setExisting(err.existing);
-      else {
-        if (needsAssetReview(err)) {
-          if (target) { setLatest(undefined); setConflict(true); }
-          else onReviewed();
-        }
-        setError(writeFailure(err));
+      if (target && excluded.has(target.id)) return;
+      if (err instanceof AssetWriteError && err.existing) {
+        if (!excluded.has(err.existing.id)) setResult({ existing: err.existing });
+      } else if (needsAssetReview(err) && target) {
+        setResult({ existing: target, conflict: true, error: writeFailure(err) });
+      } else {
+        if (needsAssetReview(err)) onReviewed();
+        setResult(result => ({ ...result, error: writeFailure(err) }));
       }
-    } finally { setBusy(false); }
+    } finally { removed.current = null; setBusy(false); }
   }
 
   return <div className="min-w-0 space-y-3">
@@ -117,7 +135,7 @@ export function SharedAssetUpload({ projectId, busy, setBusy, onStart, onSaved, 
         </div>
       </div>
       {existing && <div className="flex flex-wrap items-center gap-2 text-[13px]">
-        <span role="status">同名文件已有第 {existing.version} 版。更新时保留原路径和原摘要。</span>
+        <span ref={conflictNote} role="status" tabIndex={-1}>同名文件已有第 {existing.version} 版。更新时保留原路径和原摘要。</span>
         {conflict ? <button type="button" disabled={busy} className="ds-chip-btn" onClick={() => void review(existing)}>
           {busy ? "读取中…" : "查看最新内容"}
         </button> : <button type="button" className="ds-primary-btn min-h-11" disabled={busy}
@@ -130,7 +148,7 @@ export function SharedAssetUpload({ projectId, busy, setBusy, onStart, onSaved, 
         <p>当前文件为 {latest.logical_key}，大小为 {formatBytes(latest.bytes)}。摘要为{latest.labels_json.summary || "空"}。</p>
         <p>当前为第 {latest.version} 版。请核对后提交，或在目录中打开文件查看正文。</p>
       </div>}
-      {error && <div role="alert" className="ds-inline-alert">{error}</div>}
+      {error && <div ref={failure} role="alert" tabIndex={-1} className="ds-inline-alert">{error}</div>}
     </>}
   </div>;
 }

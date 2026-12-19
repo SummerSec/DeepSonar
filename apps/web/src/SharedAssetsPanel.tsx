@@ -199,11 +199,17 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
 
   // 关闭抽屉不取消已发起的下载。离开目录、失权或文件下架时，由目录按范围中止。
   const downloads = useRef(new Map<AbortController, string>());
+  const forgetUploadTarget = useRef<((assetId: string) => void) | null>(null);
 
   function cancelDownloads(assetId?: string) {
     for (const [controller, id] of downloads.current) {
       if (assetId === undefined || assetId === id) controller.abort();
     }
+  }
+
+  function invalidateFile(assetId: string) {
+    cancelDownloads(assetId);
+    forgetUploadTarget.current?.(assetId);
   }
 
   useLayoutEffect(() => () => cancelDownloads(), []);
@@ -332,7 +338,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
     const active = document.activeElement;
     if (active) focusNext.current = { from: active };
     if (denied) revokeAccess();
-    else if (unavailable instanceof AssetUnavailableError) cancelDownloads(assetId);
+    else if (unavailable instanceof AssetUnavailableError && assetId) invalidateFile(assetId);
     clearDirectory(denied ? undefined : assetId);
     setRetryPage(null);
     if (denied) {
@@ -352,7 +358,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
   }
   function deleted(asset: SharedAsset, res: SharedAssetDeleteResult) {
     if (!canUpdate()) return;
-    cancelDownloads(asset.id);
+    invalidateFile(asset.id);
     setSelected(null);
     saved(res.mode === "archived" ? "已移出目录，原引用仍可复查。" : `已删除 ${asset.logical_key}。`);
   }
@@ -429,7 +435,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
         {policyError && <div role="alert" className="ds-inline-alert">
           暂时无法确认平台共享数据是否启用。<button type="button" className="ds-chip-btn" onClick={refresh}>重新加载</button>
         </div>}
-        {writable && access && <SharedAssetUpload projectId={projectId} busy={busy} setBusy={setBusy} onSaved={saved}
+        {writable && access && <SharedAssetUpload ref={forgetUploadTarget} projectId={projectId} busy={busy} setBusy={setBusy} onSaved={saved}
           onReviewed={refreshFile} onStart={() => { setNotice(null); setError(null); }} />}
         {error && <div role="alert" className="ds-inline-alert">{error}</div>}
         {notice && <div role="status" className="flex items-center justify-between gap-2 break-all text-[13px]">

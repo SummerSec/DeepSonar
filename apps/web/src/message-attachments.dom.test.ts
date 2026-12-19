@@ -441,3 +441,95 @@ for (const [action, restored] of [["上传", false], ["列表删除", false], ["
     assert.equal(writes.length, 1);
   });
 }
+
+for (const scenario of ["移除", "归档", "隔离", "删除", "迟到的重名响应", "迟到的版本核对", "迟到的换版回执", "同批重名和移除", "主动移焦", "无关文件移除"]) {
+  test(`同名上传遇到${scenario}，只取消失效目标并保留本地选择`, async t => {
+    const { root } = await renderRoot(t);
+    const { AuthProvider } = await import("./auth.js");
+    const { SharedAssetsPanel } = await import("./SharedAssetsPanel.js");
+    t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
+    const files = [0, 1].map(i => ({ ...catalogFile(i), logical_key: i ? "目录.txt" : "原画.txt",
+      scope_type: "platform", project_id: null, finding_id: null }));
+    const removed = scenario === "无关文件移除" ? 1 : 0;
+    const late = deferred<Response>();
+    const missing = deferred<Response>();
+    const together = scenario === "同批重名和移除";
+    const copy = new window.File(["本地绘图"], "原画.txt");
+    const writes: string[] = [];
+    const duplicate = () => Response.json({ error: "immutable_asset_key_exists", asset_id: "0",
+      current_version: 7, metadata_etag: "m" }, { status: 409 });
+    let gone = false;
+    t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+      if (init.method === "POST") {
+        writes.push(path.endsWith("/versions") ? "更新" : "创建");
+        assert.equal(init.body === copy, true);
+        if (path.endsWith("/versions")) return scenario === "迟到的换版回执" ? late.promise
+          : Response.json({ error: "asset_version_conflict" }, { status: 409 });
+        return together || scenario === "迟到的重名响应" || scenario === "主动移焦" ? late.promise : duplicate();
+      }
+      if (init.method === "DELETE") {
+        gone = true;
+        writes.push("删除");
+        return Response.json({ mode: "deleted" });
+      }
+      if (path.endsWith("/content")) {
+        gone = true;
+        if (together) return missing.promise;
+        if (scenario === "隔离" || scenario === "归档") {
+          return Response.json({ error: scenario === "隔离" ? "asset_quarantined" : "asset_archived" }, { status: 409 });
+        }
+        return new Response(null, { status: 404 });
+      }
+      if (path.endsWith("/0")) return late.promise;
+      const items = files.filter((_, i) => !gone || i !== removed);
+      return Response.json({ items, offset: 0, limit: 50, result_revision: (gone ? "b" : "a").repeat(64),
+        counts: { exact: items.length, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} } });
+    });
+    await act(async () => root.render(createElement(AuthProvider, { children: createElement(SharedAssetsPanel, { projectId: null }) })));
+    const picker = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const summary = () => document.querySelector<HTMLInputElement>('input[placeholder="简述用途或内容"]')!;
+    await act(async () => {
+      Object.defineProperty(picker, "files", { value: [copy] });
+      picker.dispatchEvent(new window.Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(summary(), "本地说明");
+      summary().dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    const send = [...document.querySelectorAll("button")].find(button => button.textContent === "上传")!;
+    await act(async () => { send.focus(); send.click(); });
+    if (scenario === "主动移焦") {
+      const search = document.querySelector<HTMLInputElement>(".asset-search input")!;
+      await act(async () => { search.focus(); late.resolve(duplicate()); });
+      assert.equal(document.activeElement === search, true);
+    }
+    if (!together && scenario !== "迟到的重名响应") {
+      assert.match(document.body.textContent!, /同名文件已有第 7 版/);
+      if (scenario !== "主动移焦") assert.equal(document.activeElement?.getAttribute("role"), "status");
+    }
+    const updating = scenario === "迟到的版本核对" || scenario === "迟到的换版回执";
+    if (updating) await click("作为新版本上传");
+    if (scenario === "迟到的版本核对") await click("查看最新内容");
+    if (scenario === "删除") {
+      await click("删除 原画.txt");
+      await click("确认删除");
+    } else await click("下载 " + files[removed].logical_key);
+    assert.ok(gone);
+    if (together) await act(async () => {
+      late.resolve(duplicate());
+      // 两份响应都在同一批更新提交之前处理完毕。
+      await new Promise<void>(resolve => setImmediate(resolve));
+      missing.resolve(new Response(null, { status: 404 }));
+    });
+    if (scenario.startsWith("迟到")) await act(async () => late.resolve(scenario === "迟到的重名响应" ? duplicate()
+      : Response.json({ ...files[0], version: 8, labels_json: { summary: "过期的说明" } })));
+    assert.equal(writes.join(), scenario === "删除" ? "创建,删除" : updating ? "创建,更新" : "创建");
+    assert.equal(summary().value, "本地说明");
+    assert.match(document.body.textContent!, /原画\.txt/);
+    assert.equal(document.querySelectorAll("[data-asset-row]").length, 1);
+    if (removed) return assert.match(document.body.textContent!, /同名文件已有第 7 版/);
+    assert.doesNotMatch(document.body.textContent!, /同名文件已有|过期的说明|已保存第 8 版|作为新版本上传|查看最新内容|改名另存/);
+    assert.equal(summary().disabled, false);
+    assert.ok([...document.querySelectorAll("button")].some(button => button.textContent === "上传" && !button.disabled));
+  });
+}
