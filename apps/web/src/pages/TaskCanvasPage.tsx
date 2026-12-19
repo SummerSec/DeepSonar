@@ -27,6 +27,7 @@ import {
 import { useAuth } from "../auth";
 import { canEditTaskIntent, taskIntentContentFromTarget, taskScopeEntriesFromTarget } from "../task-intent";
 import { CanvasView } from "../CanvasView";
+import { ResearchMapModeBar, SurfaceTreeView, readResearchMapMode, writeResearchMapMode, type ResearchMapMode } from "../canvas/SurfaceTreeView";
 import { appendUniqueRows, initializePageProgress, loadNextPageWithCursorRecovery, mergeRefreshedPage, type PageProgress } from "../canvas-page-sync";
 import { useConfirmDialog } from "../components/ConfirmDialog";
 import { composeRetryErrorMessage } from "../composeTaskModel";
@@ -148,6 +149,8 @@ export function TaskCanvasPage() {
   }
   const [searchParams, setSearchParams] = useSearchParams();
   const tab = readTaskWorkbenchView(searchParams);
+  const mapMode = readResearchMapMode(searchParams);
+  const setMapMode = (next: ResearchMapMode) => setSearchParams((p) => writeResearchMapMode(p, next));
   useEffect(() => {
     const normalized = normalizeLegacyTaskWorkbenchSearchParams(searchParams);
     if (normalized) setSearchParams(normalized, { replace: true });
@@ -1209,11 +1212,9 @@ export function TaskCanvasPage() {
         </>
       )}
     >
-        <div
-          className={taskWorkbenchCanvasLayerClass(tab === "canvas")}
-          aria-hidden={tab !== "canvas"}
-        >
-          <div className="h-full min-h-0 flex-1">
+        <div className={`${taskWorkbenchCanvasLayerClass(tab === "canvas")} flex flex-col`} aria-hidden={tab !== "canvas"}>
+          <ResearchMapModeBar mode={mapMode} onChange={setMapMode} />
+          <div className="relative h-full min-h-0 flex-1">
             <CanvasView
               canvasId={canvasId}
               active={tab === "canvas"}
@@ -1236,6 +1237,9 @@ export function TaskCanvasPage() {
                 messagesCollapsed: !interventionPrefs.messagesCollapsed,
               })}
             />
+            {tab === "canvas" && mapMode === "surface" && (
+              <div className="absolute inset-0 z-20"><SurfaceTreeView canvasId={canvasId} projectId={projectId} taskTitle={meta?.title} active onOpenFinding={(id) => setQuery("finding", id)} /></div>
+            )}
           </div>
         </div>
 
