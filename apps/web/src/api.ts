@@ -852,6 +852,8 @@ export interface JobSummary {
   id: string;
   project_id: string;
   canvas_id: string | null;
+  /** 派生来源父 Job ID（如 Hub 派发 Worker、Worker 派生 Verify）；顶层或旧数据为 null。 */
+  parent_job_id?: string | null;
   type: string;
   status: string;
   /** Scheduler authority for current waiting_human recovery and authorization. */
