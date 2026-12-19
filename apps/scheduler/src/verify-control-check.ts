@@ -545,7 +545,7 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
     }
   }
 
-  // 4. 严格拦截主测试与对照复用同一留存附件（同归一化 URI 或同归一化 SHA-256）
+  // 4. 区分「同 URI 复用同一记录」与「独立来源附件但字节内容相同」
   const primaryRefs = parseArtifactRefViews(verification.artifact_refs);
   const primaryUris = new Set<string>();
   const primaryShas = new Set<string>();
@@ -570,7 +570,8 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
   if (controlRefs.length > 0) {
     for (const ref of controlRefs) {
       const normUri = normalizeControlArtifactUri(ref.uri, input.jobId);
-      if (normUri && primaryUris.has(normUri) && !reusedUris.includes(ref.uri)) {
+      const isSameUri = Boolean(normUri && primaryUris.has(normUri));
+      if (isSameUri && !reusedUris.includes(ref.uri)) {
         reusedUris.push(ref.uri);
       }
       const declaredSha = normalizeControlArtifactSha256(ref.sha256);
@@ -582,15 +583,16 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
       }
     }
     distinctFromPrimary = reusedUris.length === 0 && reusedShas.length === 0;
-    if (!distinctFromPrimary) {
-      const detailParts: string[] = [];
-      if (reusedUris.length > 0) detailParts.push(`复用 URI：${reusedUris.join("、")}`);
-      if (reusedShas.length > 0) {
-        detailParts.push(`复用 SHA-256：${reusedShas.map((s) => `${s.slice(0, 16)}…`).join("、")}`);
-      }
+    if (reusedUris.length > 0) {
       pushError(
         "control_artifact_reused_from_primary",
-        `主测试与对照检查复用了同一留存附件（${detailParts.join("；")}），已拦截并归入证据不足。`,
+        `主测试与对照检查指向同一留存记录 URI（${reusedUris.join("、")}），无法视为独立对照附件。`,
+      );
+    } else if (reusedShas.length > 0) {
+      // 可信不同 URI 但留存字节摘要完全相同：如实记录「不同留存路径但字节完全一致」，绝不误称「复用同一记录」
+      pushError(
+        "control_artifact_reused_from_primary",
+        `对照留存附件与主测试路径不同，但实测字节摘要完全一致（SHA-256：${reusedShas.map((s) => `${s.slice(0, 16)}…`).join("、")}），未形成差异化字节证据，当前归入证据不足。`,
       );
     }
   }
@@ -609,32 +611,23 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
     }
   }
 
-  // 6. 独立结论收敛（观察模式，绝不凭退出码/摘要升格 execution_assurance）
+  // 6. 独立结论收敛（严格遵循 PR #1702 评审：无宿主/独立结论来源时，绝不把「字节完整 + 提交方自述」升格为 control_supports / control_refutes）
   const integrityReady =
     effectiveSourceValid &&
     retainedBytesVerified &&
     revisionMatched === true &&
     distinctFromPrimary === true;
 
-  let status: ControlCheckDiagnosisStatus;
+  const status: ControlCheckDiagnosisStatus = "insufficient_evidence";
   let summary: string;
   if (!integrityReady) {
-    status = "insufficient_evidence";
-    summary = "对照检查未通过留存字节、目标修订或主/对照附件独立性核验，当前归为证据不足（执行未经宿主认证 not_attested）。";
-  } else if (control.outcome === "refutes") {
-    status = "control_refutes";
-    summary = claimConsistent
-      ? "对照检查留存字节、目标修订与附件独立性核验通过，对照结论不支持漏洞成立（执行未经宿主认证 not_attested）。"
-      : "对照检查留存字节、目标修订与附件独立性核验通过，但对照结论（refutes）反驳主测试声明（执行未经宿主认证 not_attested）。";
-  } else if (control.outcome === "supports" && claimConsistent) {
-    status = "control_supports";
-    summary = "对照材料自洽且留存字节、目标修订与附件独立性已核验，但未获宿主执行认证（not_attested），不构成独立复现认证。";
+    summary = "对照检查未通过留存字节、目标修订或主/对照附件独立性核验，当前归为证据不足（未获独立执行结论与宿主认证 not_attested）。";
+  } else if (!claimConsistent) {
+    summary = "对照留存字节与目标修订核验通过，但材料声明存在自相矛盾；且无独立结论来源，保持证据不足（not_attested）。";
   } else if (control.outcome === "inconclusive") {
-    status = "insufficient_evidence";
-    summary = "Agent 声明对照检查无定论（inconclusive），当前归为证据不足（执行未经宿主认证 not_attested）。";
+    summary = "Agent 声明对照检查无定论（inconclusive），且无独立结论来源，保持证据不足（not_attested）。";
   } else {
-    status = "insufficient_evidence";
-    summary = "对照声明与实际结果存在自相矛盾，当前归为证据不足（执行未经宿主认证 not_attested）。";
+    summary = "留存字节、目标修订与声明自洽性检查已通过，但当前缺少独立结论来源（execution_assurance=not_attested），不将提交方自报 outcome 升格为独立对照结论，保持证据不足。";
   }
 
   return {

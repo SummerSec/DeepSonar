@@ -31,7 +31,7 @@ export const CONTROL_CHECK_ERROR_LABELS: Record<ControlCheckErrorCode, string> =
   control_evidence_unreadable: "对照留存附件不可读或超出预算",
   control_digest_mismatch: "对照留存附件摘要与实际字节不符",
   control_revision_mismatch: "对照声明修订版与冻结修订版不一致",
-  control_artifact_reused_from_primary: "主测试与对照复用同一留存附件（已拦截）",
+  control_artifact_reused_from_primary: "主/对照留存附件相同或缺乏字节差异",
   control_claim_contradicted: "对照声明与实际结果或主测试结论矛盾",
 };
 

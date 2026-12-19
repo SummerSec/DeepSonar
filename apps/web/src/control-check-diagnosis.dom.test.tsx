@@ -175,7 +175,7 @@ test("FindingControlCheckPanel 按确认依据 Fact 展示复用拦截与版本�
   assert.match(html, /2 条确认依据 Fact/);
   assert.match(html, /证据不足/);
   assert.match(html, /未记录对照/);
-  assert.match(html, /主测试与对照复用同一留存附件（已拦截）/);
+  assert.match(html, /主\/对照留存附件相同或缺乏字节差异/);
   assert.match(html, /对照声明修订版与冻结修订版不一致/);
   assert.match(html, /对照声明与实际结果或主测试结论矛盾/);
   assert.match(html, /存在复用（已拦截）/);

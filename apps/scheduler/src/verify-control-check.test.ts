@@ -25,10 +25,7 @@ import {
   normalizeControlArtifactUri,
   verificationIdentityWithControlCheck,
 } from "./verify-control-check.js";
-import {
-  projectSubmittedControlCheckForPrompt,
-  projectVerifyEvidenceForPrompt,
-} from "./verify-evidence-projection.js";
+import { projectVerifyEvidenceForPrompt } from "./verify-evidence-projection.js";
 import { buildEvidenceSnapshot } from "./verify.js";
 
 const FINDING_ID = "11111111-1111-4111-8111-111111111111";
@@ -227,7 +224,8 @@ test("正例 + 反例 5 共存断言：真实留存字节核验通过时 retaine
       controlRetained,
     });
     assert.equal(diagnosis.mode, "observation");
-    assert.equal(diagnosis.status, "control_supports");
+    // 严格遵守评审边界：没有独立结论来源时，即使字节核验通过且自述自洽，也不升格为 control_supports，保持 insufficient_evidence
+    assert.equal(diagnosis.status, "insufficient_evidence");
     assert.equal(diagnosis.material_claim.recorded, true);
     assert.equal(diagnosis.material_claim.claimed_outcome, "supports");
     assert.equal(diagnosis.material_claim.exit_code, 0);
@@ -236,9 +234,9 @@ test("正例 + 反例 5 共存断言：真实留存字节核验通过时 retaine
     assert.equal(diagnosis.retained_integrity.distinct_from_primary, true);
     assert.equal(diagnosis.retained_integrity.claim_consistent, true);
     assert.deepEqual(diagnosis.retained_integrity.error_codes, []);
-    // 关键边界：字节核验通过且退出码/摘要齐全，仍必须保持 execution_assurance=not_attested
+    // 关键边界：字节核验通过且退出码/摘要齐全，仍必须保持 execution_assurance=not_attested 且不升格独立结论
     assert.equal(diagnosis.execution_assurance, "not_attested");
-    assert.match(diagnosis.summary, /未获宿主执行认证/);
+    assert.match(diagnosis.summary, /缺少独立结论来源/);
 
     // 独立性边界：若 Fact 来源 Job 与 Finding originJobId 相同（Maker 自证），拒绝标记 control_supports
     const sameOriginDiagnosis = diagnoseControlCheck({
@@ -468,21 +466,21 @@ test("反例 3：声明与对照实际结果矛盾（退出码、HTTP 状态码�
   assert.equal(copiedPrimary.retained_integrity.claim_consistent, false);
   assert.equal(copiedPrimary.status, "insufficient_evidence");
 
-  // 3f. 主测试声称 supports，但对照检查声称 refutes（附件与版本均核验通过）→ control_refutes + 矛盾记录
+  // 3f. 主测试声称 supports，但对照检查声称 refutes → 仍保持 insufficient_evidence（绝不凭自述升格 control_refutes）并记录矛盾
   const refutesControl = run({ outcome: "refutes", actual: "对照组同样返回 200，原现象属环境基线行为" });
-  assert.equal(refutesControl.status, "control_refutes");
+  assert.equal(refutesControl.status, "insufficient_evidence");
   assert.equal(refutesControl.retained_integrity.claim_consistent, false);
   assert.ok(refutesControl.retained_integrity.error_codes.includes("control_claim_contradicted"));
   assert.equal(refutesControl.execution_assurance, "not_attested");
 
-  // 3g. 正常阳性对照（不同步骤，预期并实际返回 HTTP 200）不得误报矛盾
+  // 3g. 正常阳性对照（不同步骤，预期并实际返回 HTTP 200）声明自洽但无独立结论来源时仍保持 insufficient_evidence
   const validPositiveControl = run({
     steps: ["使用租户 B 本人令牌访问租户 B 订单"],
     expected: "本人访问应返回 HTTP 200",
     actual: "返回 HTTP 200",
   });
   assert.equal(validPositiveControl.retained_integrity.claim_consistent, true);
-  assert.equal(validPositiveControl.status, "control_supports");
+  assert.equal(validPositiveControl.status, "insufficient_evidence");
 });
 
 test("反例 4：历史记录与新省略记录无可靠旧契约版本证据统一标 unrecorded，仅可靠旧版本标 legacy_unrecorded，且历史 Fact 不改写", () => {
@@ -595,23 +593,12 @@ test("观察模式不阻断 evaluateConfirmGate，不读取 proof_path，且 Pro
   });
   assert.equal(confirm.ok, true, "观察模式下 control_check 不得阻断既有 evaluateConfirmGate 确认");
 
-  // Prompt 投影不读取 proof_path，且固定标注 observation + not_attested
+  // 纯人工只读边界：Verify Prompt 投影、角色策略与工具指南不把提交方 control_check 送入模型上下文，也不诱导新测试请求
   const projected = projectVerifyEvidenceForPrompt(snapshot);
   const testProjected = (projected.test as Array<Record<string, unknown>>)[0];
-  assert.ok(testProjected?.control_check);
-  const ctrlProj = testProjected.control_check as Record<string, unknown>;
-  assert.equal(ctrlProj.mode, "observation");
-  assert.equal(ctrlProj.execution_assurance, "not_attested");
-  assert.equal("proof_path" in ctrlProj, false);
-
-  const ignoredProofPath = projectSubmittedControlCheckForPrompt({
-    subject_revision: "app@rev-1",
-    outcome: "supports",
-    steps: ["s1"],
-    proof_path: "dynamic",
-  });
-  assert.ok(ignoredProofPath);
-  assert.equal("proof_path" in ignoredProofPath, false);
+  assert.ok(testProjected);
+  assert.equal("control_check" in testProjected, false);
+  assert.equal("proof_path" in testProjected, false);
 
   // verificationIdentityWithControlCheck 保持省略与历史兼容，并能发现 control_check 篡改
   const baseVer = { finding_id: FINDING_ID, evidence_kind: "test", outcome: "supports", subject_revision: "app@rev-1" };
@@ -630,8 +617,8 @@ test("观察模式不阻断 evaluateConfirmGate，不读取 proof_path，且 Pro
     }),
   );
 
-  // test 角色与 emit_fact 指南包含可选 control_check 提示，且不污染 verify 角色策略
-  assert.match(runtimeEvidencePolicy("test"), /control_check/);
+  // 首期纯人工只读：角色策略与工具指南不增加提交引导，不改变确认与执行链路
+  assert.doesNotMatch(runtimeEvidencePolicy("test"), /control_check/);
   assert.doesNotMatch(runtimeEvidencePolicy("verify"), /control_check/);
-  assert.match(platformToolGuide(["emit_fact"]), /control_check/);
+  assert.doesNotMatch(platformToolGuide(["emit_fact"]), /control_check/);
 });

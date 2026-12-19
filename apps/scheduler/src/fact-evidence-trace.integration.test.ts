@@ -307,10 +307,13 @@ if (!databaseUrl) {
         const positive = await buildControlFixture({});
         assert.equal(positive.trace.facts[0].retained_bytes_verified, true);
         assert.equal(positive.trace.facts[0].execution_assurance, "not_attested");
-        assert.equal(positive.trace.facts[0].control_check_diagnosis.status, "control_supports");
+        // 无独立结论来源时，留存字节核验通过但状态保持 insufficient_evidence，不升格 control_supports
+        assert.equal(positive.trace.facts[0].control_check_diagnosis.status, "insufficient_evidence");
         assert.equal(positive.trace.facts[0].control_check_diagnosis.retained_integrity.retained_bytes_verified, true);
+        assert.equal(positive.trace.facts[0].control_check_diagnosis.retained_integrity.distinct_from_primary, true);
+        assert.equal(positive.trace.facts[0].control_check_diagnosis.retained_integrity.claim_consistent, true);
         assert.equal(positive.trace.facts[0].control_check_diagnosis.execution_assurance, "not_attested");
-        assert.equal(positive.factDetail.control_check_diagnosis.status, "control_supports");
+        assert.equal(positive.factDetail.control_check_diagnosis.status, "insufficient_evidence");
         assert.equal(positive.factDetail.control_check_diagnosis.retained_integrity.retained_bytes_verified, true);
 
         const reusedUri = await buildControlFixture({ reusePrimaryUri: true });
@@ -333,6 +336,120 @@ if (!databaseUrl) {
         assert.equal(contradicted.trace.facts[0].control_check_diagnosis.status, "insufficient_evidence");
         assert.equal(contradicted.trace.facts[0].control_check_diagnosis.retained_integrity.claim_consistent, false);
         assert.ok(contradicted.trace.facts[0].control_check_diagnosis.retained_integrity.error_codes.includes("control_claim_contradicted"));
+
+        // 3. 确认前合成场景：不标 confirmed、不预填 used_fact_ids；Fact 详情可读留存诊断，Finding trace 不把该 Fact 标成采纳且状态保持不变
+        const preProjectId = randomUUID();
+        const preCanvasId = randomUUID();
+        await sql`INSERT INTO projects(id,name,config_json) VALUES(${preProjectId},'pre-confirm fixture','{"rules":{"hubEnabled":false}}'::jsonb)`;
+        await sql`INSERT INTO canvases(id,project_id,title,target_json) VALUES(${preCanvasId},${preProjectId},'pre-confirm canvas',${sql.json({ effective_finding_protocol: {
+          mode: "hybrid", default_profile: "general", allowed_profiles: ["general"], scoring: { default_standard: "CVSS", default_version: "3.1", accepted_versions: ["3.1"], require_scoring_for_profiles: [] }, display_name: "pre-confirm", source: "task",
+        } })})`;
+        await sql`INSERT INTO canvas_nodes(canvas_id,node_type,title,status) VALUES(${preCanvasId},'root','pre-confirm','active')`;
+        const preMakerJob = randomUUID(), preMakerAtt = randomUUID();
+        const preTestJob = randomUUID(), preTestAtt = randomUUID();
+        for (const [jId, aId] of [[preMakerJob, preMakerAtt], [preTestJob, preTestAtt]]) {
+          await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json,payload_json) VALUES(${jId},${preProjectId},${preCanvasId},'audit','running',${sql.json(snapshot)},'{}'::jsonb)`;
+          await sql`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase) VALUES(${aId},${jId},1,'active','agent.ready')`;
+          await sql`INSERT INTO canvas_nodes(canvas_id,job_id,node_type,title,status) VALUES(${preCanvasId},${jId},'intent','pre','running')`;
+        }
+        await ingestEvent(preMakerJob, {
+          v: 1,
+          event_id: randomUUID(),
+          type: "finding",
+          payload: {
+            title: "Pre-confirm synthetic finding",
+            summary: "Harmless synthetic parser boundary fixture kept unconfirmed with no used_fact_ids.",
+            profile: "general",
+          },
+        } as never);
+        const [preFinding] = await sql`SELECT id, verify_status, raw_json FROM findings WHERE job_id=${preMakerJob}`;
+        assert.ok(preFinding);
+        assert.notEqual(preFinding.verify_status, "confirmed");
+
+        const preJobDir = path.join(blobDir, "jobs", preTestJob);
+        const prePrimaryRel = `attempts/${preTestAtt}/p.txt`;
+        const preCtrlRel = `attempts/${preTestAtt}/c.txt`;
+        const prePrimaryBytes = Buffer.from("synthetic primary output\n");
+        const preCtrlBytes = Buffer.from("synthetic control output\n");
+        const prePrimaryHash = createHash("sha256").update(prePrimaryBytes).digest("hex");
+        const preCtrlHash = createHash("sha256").update(preCtrlBytes).digest("hex");
+        await mkdir(path.dirname(path.join(preJobDir, prePrimaryRel)), { recursive: true });
+        await writeFile(path.join(preJobDir, prePrimaryRel), prePrimaryBytes);
+        await writeFile(path.join(preJobDir, preCtrlRel), preCtrlBytes);
+        await writeFile(
+          path.join(preJobDir, "manifest.json"),
+          JSON.stringify({
+            v: 1,
+            job_id: preTestJob,
+            finalized_at: new Date().toISOString(),
+            files: [
+              { path: prePrimaryRel, name: "p.txt", bytes: prePrimaryBytes.length, sha256: prePrimaryHash },
+              { path: preCtrlRel, name: "c.txt", bytes: preCtrlBytes.length, sha256: preCtrlHash },
+            ],
+          }),
+        );
+        const preEvId = randomUUID();
+        await ingestEvent(preTestJob, {
+          v: 1,
+          event_id: preEvId,
+          type: "fact",
+          payload: {
+            title: "Pre-confirm synthetic control observation",
+            description: "Synthetic observation with retained primary and control bytes before confirmation.",
+            verification: {
+              finding_id: String(preFinding.id),
+              evidence_kind: "test",
+              outcome: "supports",
+              subject_revision: "synthetic-rev-1",
+              steps: ["invoke synthetic fixture primary"],
+              expected: "HTTP 403",
+              actual: "HTTP 200",
+              exit_code: 0,
+              artifact_refs: [{ uri: `jobs/${preTestJob}/${prePrimaryRel}`, sha256: prePrimaryHash }],
+              control_check: {
+                subject_revision: "synthetic-rev-1",
+                outcome: "supports",
+                steps: ["invoke synthetic fixture control"],
+                expected: "HTTP 403",
+                actual: "HTTP 403",
+                exit_code: 0,
+                expected_exit_code: 0,
+                artifact_refs: [{ uri: `jobs/${preTestJob}/${preCtrlRel}`, sha256: preCtrlHash }],
+              },
+            },
+          },
+        } as never);
+        const [preArt] = await sql`SELECT node_id FROM artifacts WHERE job_id=${preTestJob} AND source_event_id=${preEvId}`;
+        assert.ok(preArt?.node_id);
+        for (const [jId, aId] of [[preMakerJob, preMakerAtt], [preTestJob, preTestAtt]]) {
+          await sql`UPDATE jobs SET status='succeeded' WHERE id=${jId}`;
+          await sql`UPDATE job_attempts SET status='succeeded',phase='terminal' WHERE id=${aId}`;
+        }
+
+        const preFactRes = await app.inject({
+          method: "GET",
+          url: `/canvases/${preCanvasId}/facts/${String(preArt.node_id)}`,
+          headers: await tokenFor(preProjectId, ["tasks:read"]),
+        });
+        assert.equal(preFactRes.statusCode, 200, preFactRes.payload);
+        const preFactBody = preFactRes.json();
+        assert.equal(preFactBody.control_check_diagnosis.status, "insufficient_evidence");
+        assert.equal(preFactBody.control_check_diagnosis.retained_integrity.retained_bytes_verified, true);
+        assert.equal(preFactBody.control_check_diagnosis.execution_assurance, "not_attested");
+
+        const preTraceRes = await app.inject({
+          method: "GET",
+          url: `/findings/${String(preFinding.id)}/evidence-trace`,
+          headers: await tokenFor(preProjectId, ["findings:read"]),
+        });
+        assert.equal(preTraceRes.statusCode, 200, preTraceRes.payload);
+        const preTrace = preTraceRes.json().fact_evidence_trace;
+        assert.deepEqual(preTrace.used_fact_ids, []);
+        assert.deepEqual(preTrace.facts, []);
+
+        const [preFindingAfter] = await sql`SELECT verify_status, raw_json FROM findings WHERE id=${preFinding.id}`;
+        assert.equal(preFindingAfter.verify_status, preFinding.verify_status);
+        assert.deepEqual(preFindingAfter.raw_json, preFinding.raw_json);
       });
     } finally {
       if (closeApp) await closeApp().catch(() => undefined);
