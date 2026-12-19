@@ -810,8 +810,8 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：Web 必须提供 `overview`、`chat`、`canvas`、`facts`、`findings`、`jobs`、`traffic`、`report` 八个一级视图，当前视图由 URL `tab` 决定；后台刷新不得强制切换用户视图，缺省必须进入 `overview`。
 - **决策来源**：任务工作台需要稳定导航、可分享 URL、刷新后上下文一致，以及独立的多 Agent 群聊协作与流量审计入口。
-- **实现状态**：as-built；旧研究地图/运行别名只解析到 canonical key。`chat` 视图左侧列出 Hub 与成员状态（点成员切换至 Pi 客户端风格单聊并内联发消息），右侧主群聊汇聚人工消息、跨 Agent 广播、人工求助与关键产出；群聊输入默认发给 Hub（无活跃 Hub 时自动唤醒），`@活跃成员` 定向注入并拒绝 `@all` 全员打断群发。#1199 任务发现按整个任务范围服务端筛选后分页，筛选变化清除 URL 游标，迟到响应不能覆盖当前查询；中文状态字典与详情处置前置提示见[接口视图](09-interface-specs.md#任务发现的状态显示与筛选1199)，最终 SHA Actions 另验。
-- **代码入口**：[workbench tabs](../../apps/web/src/task-workbench/task-workbench-tabs.ts)、[workbench shell](../../apps/web/src/task-workbench/TaskWorkbenchShell.tsx)、[group chat](../../apps/web/src/task-workbench/TaskGroupChat.tsx)、[tab tests](../../apps/web/src/task-workbench/task-workbench-tabs.test.ts)、[group chat tests](../../apps/web/src/task-workbench/task-group-chat.test.ts)。
+- **实现状态**：as-built；旧研究地图/运行别名只解析到 canonical key。`chat` 视图左侧按 Hub 决策轮次聚合每轮 Hub 与派生 Worker（按创建顺序数字编号，进行中轮次默认展开、历史已结束轮次默认折叠，点成员切换至 Pi 客户端风格单聊并内联发消息），右侧主群聊汇聚人工消息、跨 Agent 广播、人工求助与关键产出；群聊输入默认发给 Hub（无活跃 Hub 时自动唤醒），`@活跃成员` 定向注入并拒绝 `@all` 全员打断群发。#1199 任务发现按整个任务范围服务端筛选后分页，筛选变化清除 URL 游标，迟到响应不能覆盖当前查询；中文状态字典与详情处置前置提示见[接口视图](09-interface-specs.md#任务发现的状态显示与筛选1199)，最终 SHA Actions 另验。
+- **代码入口**：[workbench tabs](../../apps/web/src/task-workbench/task-workbench-tabs.ts)、[workbench shell](../../apps/web/src/task-workbench/TaskWorkbenchShell.tsx)、[group chat](../../apps/web/src/task-workbench/TaskGroupChat.tsx)、[group chat rail](../../apps/web/src/task-workbench/TaskGroupChatRail.tsx)、[tab tests](../../apps/web/src/task-workbench/task-workbench-tabs.test.ts)、[group chat tests](../../apps/web/src/task-workbench/task-group-chat.test.ts)。
 - **验证证据**：`pnpm ci:unit:web-facts`；人工直接打开含 `tab`、筛选和选中对象的 URL 后刷新核对状态。
 
 ### FR-WEB-002 Canvas 只读投影与可见布局
