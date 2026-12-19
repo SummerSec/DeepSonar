@@ -307,15 +307,35 @@ function sanitizeOpenSandboxMetadataMap(entries: Record<string, string>): Record
   return result;
 }
 
-export function mapOpenSandboxTrafficAuditConfig(input: Pick<ProvisionInput, "jobId" | "attemptId" | "network" | "trafficAudit">): {
+const TLS_IMPERSONATE_DISABLE_VALUES = new Set(["off", "false", "0", "none"]);
+
+function isTlsImpersonationExplicitlyDisabled(env?: Record<string, string>): boolean {
+  const raw = env?.DEEPSONAR_TRAFFIC_AUDIT_TLS_IMPERSONATE;
+  if (typeof raw !== "string") return false;
+  return TLS_IMPERSONATE_DISABLE_VALUES.has(raw.trim().toLowerCase());
+}
+
+export function mapOpenSandboxTrafficAuditConfig(
+  input: Pick<ProvisionInput, "jobId" | "attemptId" | "network" | "trafficAudit" | "env">,
+): {
   env: Record<string, string>;
   metadata: Record<string, string>;
 } {
-  const cfg = input.trafficAudit;
-  if (!cfg?.enabled || input.network !== "egress") {
+  if (input.network !== "egress") {
     return { env: {}, metadata: {} };
   }
-  const decrypt = cfg.allowTlsDecryption === true;
+  const cfg = input.trafficAudit;
+  const decrypt = Boolean(cfg?.enabled && cfg.allowTlsDecryption === true);
+  // Default-on Egress browser TLS fingerprint impersonation for all egress-permitted sandboxes
+  // unless explicitly opted out while traffic-audit decryption is also off.
+  // Never enables traffic-audit capture or plaintext archival without explicit project authorization.
+  const transparentForImpersonation = !isTlsImpersonationExplicitlyDisabled(input.env);
+  if (!cfg?.enabled) {
+    return {
+      env: transparentForImpersonation ? { OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT: "true" } : {},
+      metadata: {},
+    };
+  }
   const maxBytes = Math.max(1024, Math.floor(cfg.maxBytes));
   const metadata: Record<string, string> = {
     [OPENSANDBOX_TRAFFIC_AUDIT_META]: "enabled",
@@ -336,10 +356,13 @@ export function mapOpenSandboxTrafficAuditConfig(input: Pick<ProvisionInput, "jo
       ? { DEEPSONAR_TRAFFIC_AUDIT_PLATFORM_HOSTS: cfg.platformHosts.join(",") }
       : {}),
   };
-  // Only enable transparent MITM decryption when explicitly authorized; never disable upstream TLS verification.
-  if (decrypt) {
+  if (decrypt || transparentForImpersonation) {
     env.OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT = "true";
-    // Addon is baked into the egress image system.py. OUT_DIR is the capture signal.
+  }
+  // Only enable plaintext audit capture output when TLS decryption is explicitly authorized;
+  // never disable upstream TLS verification.
+  if (decrypt) {
+    // Addon is baked into the egress image entrypoint. OUT_DIR is the capture signal.
     // Do not set OPENSANDBOX_EGRESS_MITMPROXY_SCRIPT: upstream split_egress_env rejects it.
     env.DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR = `/var/lib/opensandbox/traffic-audit/${input.attemptId}`;
   }

@@ -1410,7 +1410,28 @@ test("#1484 mapOpenSandboxCreateInput wires passive mitmproxy only when egress a
   assert.equal(restricted.env.OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE, undefined);
   assert.equal(restricted.networkPolicy.defaultAction, "deny");
 
-  // Registered scope without explicit TLS decryption does NOT enable mitmproxy decryption.
+  // Plain egress enables transparent mitmproxy by default for browser TLS fingerprint impersonation,
+  // without enabling traffic-audit capture or plaintext archival.
+  const defaultEgress = mapOpenSandboxCreateInput({
+    ...base,
+    network: "egress",
+  });
+  assert.equal(defaultEgress.env.OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT, "true");
+  assert.equal(defaultEgress.env.DEEPSONAR_TRAFFIC_AUDIT_ENABLED, undefined);
+  assert.equal(defaultEgress.env.DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR, undefined);
+  assert.equal(defaultEgress.metadata["deepsonar.traffic_audit"], undefined);
+  assert.equal(defaultEgress.metadata["deepsonar.traffic_decrypt"], undefined);
+
+  // Explicit opt-out of TLS impersonation without traffic-audit decryption disables transparent proxy.
+  const optedOutEgress = mapOpenSandboxCreateInput({
+    ...base,
+    network: "egress",
+    env: { DEEPSONAR_TRAFFIC_AUDIT_TLS_IMPERSONATE: "off" },
+  });
+  assert.equal(optedOutEgress.env.OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT, undefined);
+
+  // Registered scope without explicit TLS decryption keeps traffic_decrypt=false and no OUT_DIR,
+  // while default-on TLS impersonation stays enabled unless opted out.
   const scopeOnly = mapOpenSandboxCreateInput({
     ...base,
     network: "egress",
@@ -1418,7 +1439,8 @@ test("#1484 mapOpenSandboxCreateInput wires passive mitmproxy only when egress a
   });
   assert.equal(scopeOnly.metadata["deepsonar.traffic_audit"], "enabled");
   assert.equal(scopeOnly.metadata["deepsonar.traffic_decrypt"], "false");
-  assert.equal(scopeOnly.env.OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT, undefined);
+  assert.equal(scopeOnly.env.OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT, "true");
+  assert.equal(scopeOnly.env.DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR, undefined);
   assert.equal(scopeOnly.env.DEEPSONAR_TRAFFIC_AUDIT_AGENT_INSTANCE, "hub-1");
 
   // Explicit decryption authorization enables official transparent mitmproxy without disabling TLS verification.
