@@ -37,7 +37,8 @@ import {
   type GroupChatMember,
   type HubWakeSelectionMode,
 } from "./task-group-chat-model";
-import { memberStatusTone, TaskGroupChatRail } from "./TaskGroupChatRail";
+import { GroupDraftRecipientBanner, useGroupDraftRecipientGuard } from "./GroupDraftRecipientGuard";
+import { memberStatusTone, TaskGroupChatRail, useGroupChatRailFoldState } from "./TaskGroupChatRail";
 import { GroupDraftRequestBanner, GroupHubWakeModePicker, GroupTimelineCard, SelectedMemberChatPane, useGroupDraftRequestGuard } from "./TaskGroupChatViews";
 
 export { memberStatusTone };
@@ -119,13 +120,6 @@ export function TaskGroupChat({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [filter, setFilter] = useState<GroupChatFilter>("all");
   const [query, setQuery] = useState("");
-  const [foldState, setFoldState] = useState<{
-    canvasId: string;
-    showEndedRounds: boolean;
-    roundOpenOverrides: Record<string, boolean>;
-  }>({ canvasId, showEndedRounds: false, roundOpenOverrides: {} });
-  const showEndedRounds = foldState.canvasId === canvasId ? foldState.showEndedRounds : false;
-  const roundOpenOverrides = foldState.canvasId === canvasId ? foldState.roundOpenOverrides : {};
 
   // 群聊输入状态
   const [draft, setDraft] = useState("");
@@ -195,67 +189,11 @@ export function TaskGroupChat({
     [members, selectedChannel],
   );
 
-  const toggleShowEndedRounds = useCallback(() => {
-    setFoldState((prev) => {
-      const base = prev.canvasId === canvasId
-        ? prev
-        : { canvasId, showEndedRounds: false, roundOpenOverrides: {} };
-      return { ...base, showEndedRounds: !base.showEndedRounds };
-    });
-  }, [canvasId]);
-
-  const toggleRoundOpen = useCallback((roundKey: string, nextOpen: boolean) => {
-    setFoldState((prev) => {
-      const base = prev.canvasId === canvasId
-        ? prev
-        : { canvasId, showEndedRounds: false, roundOpenOverrides: {} };
-      return { ...base, roundOpenOverrides: { ...base.roundOpenOverrides, [roundKey]: nextOpen } };
-    });
-  }, [canvasId]);
-
+  const railFold = useGroupChatRailFoldState(canvasId, members, rounds);
   const revealMemberInRail = useCallback((jobId: string) => {
     setSelectedChannel(jobId);
-    const target = members.find((member) => member.jobId === jobId);
-    if (!target) return;
-    if (rounds.endedRounds.some((round) => round.members.some((member) => member.jobId === jobId))) {
-      setFoldState((prev) => {
-        const base = prev.canvasId === canvasId
-          ? prev
-          : { canvasId, showEndedRounds: false, roundOpenOverrides: {} };
-        return {
-          ...base,
-          showEndedRounds: true,
-          roundOpenOverrides: target.roundHubJobId
-            ? { ...base.roundOpenOverrides, [`round:${target.roundHubJobId}`]: true }
-            : base.roundOpenOverrides,
-        };
-      });
-      return;
-    }
-    if (rounds.ungroupedEnded.some((member) => member.jobId === jobId)) {
-      setFoldState((prev) => {
-        const base = prev.canvasId === canvasId
-          ? prev
-          : { canvasId, showEndedRounds: false, roundOpenOverrides: {} };
-        return {
-          ...base,
-          showEndedRounds: true,
-          roundOpenOverrides: { ...base.roundOpenOverrides, "ungrouped-ended": true },
-        };
-      });
-      return;
-    }
-    if (target.roundHubJobId) {
-      setFoldState((prev) => {
-        const base = prev.canvasId === canvasId
-          ? prev
-          : { canvasId, showEndedRounds: false, roundOpenOverrides: {} };
-        return base.roundOpenOverrides[`round:${target.roundHubJobId}`] === false
-          ? { ...base, roundOpenOverrides: { ...base.roundOpenOverrides, [`round:${target.roundHubJobId}`]: true } }
-          : base;
-      });
-    }
-  }, [canvasId, members, rounds.endedRounds, rounds.ungroupedEnded]);
+    railFold.revealMember(jobId);
+  }, [railFold]);
 
   const registerAwakenedHub = useCallback((msg: CanvasHumanMessage) => {
     if (msg.target_kind !== "hub" || !msg.target_job_id) return;
@@ -302,6 +240,8 @@ export function TaskGroupChat({
   }, [visibleTimeline.length, selectedChannel, follow]);
 
   const mention = useMemo(() => parseGroupChatMention(draft, members), [draft, members]);
+  const recipientGuardState = useGroupDraftRecipientGuard({ canvasId, mention, members });
+  const recipientGuard = recipientGuardState.guard;
   const waitingRequestJobId = mention.target?.kind === "waiting_request" ? mention.target.jobId : null;
   const requestGuard = useGroupDraftRequestGuard({
     canvasId,
@@ -322,7 +262,7 @@ export function TaskGroupChat({
   }, [offerParallelDispatch]);
 
   const resolvedTarget: CreateCanvasHumanMessage["target"] | null = useMemo(() => {
-    if (requestGuard.guard.blocked || mention.error || !mention.target) return null;
+    if (recipientGuard.blocked || requestGuard.guard.blocked || mention.error || !mention.target) return null;
     if (mention.target.kind === "hub") {
       return resolveHubMessageTarget({
         hasActiveHub,
@@ -333,29 +273,51 @@ export function TaskGroupChat({
     }
     if (mention.target.kind === "job") return { kind: "job", node_id: mention.target.node_id };
     return requestGuard.matchedRequestTarget;
-  }, [groupHubMode, hasActiveHub, mention.error, mention.target, offerParallelDispatch, parallelDispatch, requestGuard.guard.blocked, requestGuard.matchedRequestTarget, selectedResumeHub?.jobId]);
+  }, [groupHubMode, hasActiveHub, mention.error, mention.target, offerParallelDispatch, parallelDispatch, recipientGuard.blocked, requestGuard.guard.blocked, requestGuard.matchedRequestTarget, selectedResumeHub?.jobId]);
 
   const canSendGroup = Boolean(
-    projectId && resolvedTarget && !requestGuard.guard.blocked && mention.body.length >= 1 && mention.body.length <= HUMAN_MESSAGE_MAX_LENGTH && !busy,
+    projectId && resolvedTarget && !recipientGuard.blocked && !requestGuard.guard.blocked && mention.body.length >= 1 && mention.body.length <= HUMAN_MESSAGE_MAX_LENGTH && !busy,
   );
 
-  const insertMention = (handle: string) => {
+  const insertGenericHubMention = () => {
     setSelectedChannel("group");
-    setDraft((current) => {
-      const stripped = current.replace(/^@[^\s@]+\s*/u, "");
-      return `@${handle} ${stripped}`;
-    });
+    recipientGuardState.reset();
+    setDraft((current) => `@hub ${current.replace(/^@[^\s@]+\s*/u, "")}`);
     setFeedback(null);
     window.setTimeout(() => inputRef.current?.focus(), 0);
   };
 
+  const insertMentionForMember = (member: GroupChatMember) => {
+    setSelectedChannel("group");
+    recipientGuardState.lockMember(member);
+    setDraft((current) => `@${member.handle} ${current.replace(/^@[^\s@]+\s*/u, "")}`);
+    setFeedback(null);
+    window.setTimeout(() => inputRef.current?.focus(), 0);
+  };
+
+  const switchBackToOriginalRecipient = () => {
+    if (!recipientGuard.blocked || !recipientGuard.canSwitchBackToOriginal || !recipientGuard.originalMember) return;
+    const targetMember = recipientGuard.originalMember;
+    recipientGuardState.lockMember(targetMember);
+    setDraft((current) => `@${targetMember.handle} ${current.replace(/^@[^\s@]+\s*/u, "")}`);
+    setFeedback(null);
+  };
+
+  const confirmResolvedRecipient = () => {
+    if (!recipientGuard.blocked || !recipientGuard.canConfirmResolved || !recipientGuard.resolvedMember) return;
+    recipientGuardState.lockMember(recipientGuard.resolvedMember, mention.mentionToken ?? undefined);
+    setFeedback(null);
+  };
+
   const handleMentionJob = (jobId: string | null) => {
     const member = jobId ? members.find((m) => m.jobId === jobId) : null;
-    insertMention(member ? (member.isHub ? "hub" : member.handle) : "hub");
+    if (member && !member.isHub) insertMentionForMember(member);
+    else insertGenericHubMention();
   };
 
   const handoffEndedMemberToHub = (member: GroupChatMember) => {
     setSelectedChannel("group");
+    recipientGuardState.reset();
     setDraft(`@hub 请结合已结束成员 @${member.handle}（Job ${member.jobId.slice(0, 8)}）的产出与可用工作区快照，继续：`);
     setFeedback(null);
     window.setTimeout(() => inputRef.current?.focus(), 0);
@@ -368,7 +330,7 @@ export function TaskGroupChat({
   };
 
   const submitGroupMessage = async () => {
-    if (!canSendGroup || !projectId || !resolvedTarget || requestGuard.guard.blocked) return;
+    if (!canSendGroup || !projectId || !resolvedTarget || recipientGuard.blocked || requestGuard.guard.blocked) return;
     setBusy(true);
     setFeedback({ tone: "info", text: files.length ? `正在上传 0 / ${files.length} 个附件…` : "正在写入群聊消息账本…" });
     let messageId: string;
@@ -418,6 +380,7 @@ export function TaskGroupChat({
       registerAwakenedHub(normalized);
       setDraft("");
       setFiles([]);
+      recipientGuardState.reset();
       requestGuard.reset();
       setParallelDispatch(false);
       const targetJobHasActiveAttempt = Boolean(
@@ -467,17 +430,17 @@ export function TaskGroupChat({
           rounds={rounds}
           activeMemberCount={activeMemberCount}
           pendingInterventions={pendingInterventions}
-          showEndedRounds={showEndedRounds}
-          roundOpenOverrides={roundOpenOverrides}
+          showEndedRounds={railFold.showEndedRounds}
+          roundOpenOverrides={railFold.roundOpenOverrides}
           hasMoreJobs={hasMoreJobs}
           loadingMoreJobs={loadingMoreJobs}
           loadMoreJobsError={loadMoreJobsError}
           onLoadMoreJobs={onLoadMoreJobs}
           onToggleRailCollapsed={toggleRailCollapsed}
           onSelectChannel={setSelectedChannel}
-          onToggleShowEndedRounds={toggleShowEndedRounds}
-          onToggleRoundOpen={toggleRoundOpen}
-          onInsertMention={insertMention}
+          onToggleShowEndedRounds={railFold.toggleShowEndedRounds}
+          onToggleRoundOpen={railFold.toggleRoundOpen}
+          onMentionMember={insertMentionForMember}
         />
       )}
 
@@ -590,11 +553,11 @@ export function TaskGroupChat({
             <div className="ds-pi-composer" aria-label="群聊消息输入框">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="font-mono text-[10px] text-[var(--muted)]">快捷定向：</span>
-                <button type="button" onClick={() => insertMention("hub")} className="ds-chat-mention-chip">
+                <button type="button" onClick={insertGenericHubMention} className="ds-chat-mention-chip">
                   @hub
                 </button>
                 {activeWorkers.map((w) => (
-                  <button key={w.jobId} type="button" onClick={() => insertMention(w.handle)} className="ds-chat-mention-chip">
+                  <button key={w.jobId} type="button" onClick={() => insertMentionForMember(w)} className="ds-chat-mention-chip">
                     @{w.handle}
                   </button>
                 ))}
@@ -610,20 +573,29 @@ export function TaskGroupChat({
                 />
               )}
 
-              <GroupDraftRequestBanner
-                waitingRequestJobId={waitingRequestJobId}
-                boundStatus={requestGuard.bound.status}
-                boundError={requestGuard.bound.error}
-                boundReason={requestGuard.bound.request?.payload.reason}
-                hasBoundTarget={Boolean(requestGuard.bound.target)}
-                showRetry={feedback?.tone === "error"}
-                guard={requestGuard.guard}
-                canRepurposeOrdinary={Boolean(mention.target && !mention.error)}
+              <GroupDraftRecipientBanner
+                guard={recipientGuard}
                 busy={busy}
-                onRetry={requestGuard.bound.retry}
-                onConfirmChanged={requestGuard.confirmChanged}
-                onConfirmEnded={requestGuard.confirmEnded}
+                onSwitchBackToOriginal={switchBackToOriginalRecipient}
+                onConfirmResolved={confirmResolvedRecipient}
               />
+
+              {!recipientGuard.blocked && (
+                <GroupDraftRequestBanner
+                  waitingRequestJobId={waitingRequestJobId}
+                  boundStatus={requestGuard.bound.status}
+                  boundError={requestGuard.bound.error}
+                  boundReason={requestGuard.bound.request?.payload.reason}
+                  hasBoundTarget={Boolean(requestGuard.bound.target)}
+                  showRetry={feedback?.tone === "error"}
+                  guard={requestGuard.guard}
+                  canRepurposeOrdinary={Boolean(mention.target && !mention.error)}
+                  busy={busy}
+                  onRetry={requestGuard.bound.retry}
+                  onConfirmChanged={requestGuard.confirmChanged}
+                  onConfirmEnded={requestGuard.confirmEnded}
+                />
+              )}
 
               {files.length > 0 && (
                 <div className="ds-pi-composer-files">
@@ -733,7 +705,9 @@ export function TaskGroupChat({
 
               <div className="ds-pi-composer-meta">
                 <span>
-                  {mention.error
+                  {recipientGuard.blocked
+                    ? <span className="text-red-400">目标已换绑，已暂停发送（请先在上方确认接收者）</span>
+                    : mention.error
                     ? <span className="text-red-400">{mention.error}</span>
                     : mention.target?.kind === "hub"
                       ? `${

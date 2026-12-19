@@ -1,5 +1,6 @@
 import { CaretDown, CaretLeft } from "@phosphor-icons/react";
 import { AtSign, Bot, MessagesSquare, Users } from "kubai-icons-react";
+import { useCallback, useState } from "react";
 import {
   SemanticChip,
   SlidingTabPill,
@@ -23,6 +24,74 @@ export function memberStatusTone(status: string): SemanticTone {
   return "neutral";
 }
 
+/** 管理成员栏历史轮次与单轮折叠覆盖状态，切换任务时自动归零。 */
+export function useGroupChatRailFoldState(
+  canvasId: string,
+  members: readonly GroupChatMember[],
+  rounds: GroupChatRoundPartition,
+) {
+  const [foldState, setFoldState] = useState<{
+    canvasId: string;
+    showEndedRounds: boolean;
+    roundOpenOverrides: Record<string, boolean>;
+  }>({ canvasId, showEndedRounds: false, roundOpenOverrides: {} });
+
+  const showEndedRounds = foldState.canvasId === canvasId ? foldState.showEndedRounds : false;
+  const roundOpenOverrides = foldState.canvasId === canvasId ? foldState.roundOpenOverrides : {};
+
+  const toggleShowEndedRounds = useCallback(() => {
+    setFoldState((prev) => {
+      const base = prev.canvasId === canvasId
+        ? prev
+        : { canvasId, showEndedRounds: false, roundOpenOverrides: {} };
+      return { ...base, showEndedRounds: !base.showEndedRounds };
+    });
+  }, [canvasId]);
+
+  const toggleRoundOpen = useCallback((roundKey: string, nextOpen: boolean) => {
+    setFoldState((prev) => {
+      const base = prev.canvasId === canvasId
+        ? prev
+        : { canvasId, showEndedRounds: false, roundOpenOverrides: {} };
+      return { ...base, roundOpenOverrides: { ...base.roundOpenOverrides, [roundKey]: nextOpen } };
+    });
+  }, [canvasId]);
+
+  const revealMember = useCallback((jobId: string) => {
+    const target = members.find((member) => member.jobId === jobId);
+    if (!target) return;
+    const isEndedRound = rounds.endedRounds.some((round) => round.members.some((member) => member.jobId === jobId));
+    const isUngroupedEnded = rounds.ungroupedEnded.some((member) => member.jobId === jobId);
+    if (!isEndedRound && !isUngroupedEnded && !target.roundHubJobId) return;
+    setFoldState((prev) => {
+      const base = prev.canvasId === canvasId
+        ? prev
+        : { canvasId, showEndedRounds: false, roundOpenOverrides: {} };
+      if (isEndedRound) {
+        return {
+          ...base,
+          showEndedRounds: true,
+          roundOpenOverrides: target.roundHubJobId
+            ? { ...base.roundOpenOverrides, [`round:${target.roundHubJobId}`]: true }
+            : base.roundOpenOverrides,
+        };
+      }
+      if (isUngroupedEnded) {
+        return {
+          ...base,
+          showEndedRounds: true,
+          roundOpenOverrides: { ...base.roundOpenOverrides, "ungrouped-ended": true },
+        };
+      }
+      return base.roundOpenOverrides[`round:${target.roundHubJobId}`] === false
+        ? { ...base, roundOpenOverrides: { ...base.roundOpenOverrides, [`round:${target.roundHubJobId}`]: true } }
+        : base;
+    });
+  }, [canvasId, members, rounds.endedRounds, rounds.ungroupedEnded]);
+
+  return { showEndedRounds, roundOpenOverrides, toggleShowEndedRounds, toggleRoundOpen, revealMember };
+}
+
 export interface TaskGroupChatRailProps {
   railLayoutId: string;
   selectedChannel: "group" | string;
@@ -40,7 +109,7 @@ export interface TaskGroupChatRailProps {
   onSelectChannel: (channel: "group" | string) => void;
   onToggleShowEndedRounds: () => void;
   onToggleRoundOpen: (roundKey: string, nextOpen: boolean) => void;
-  onInsertMention: (handle: string) => void;
+  onMentionMember: (member: GroupChatMember) => void;
 }
 
 /**
@@ -65,7 +134,7 @@ export function TaskGroupChatRail({
   onSelectChannel,
   onToggleShowEndedRounds,
   onToggleRoundOpen,
-  onInsertMention,
+  onMentionMember,
 }: TaskGroupChatRailProps) {
   const { activeRounds, endedRounds, ungroupedActive, ungroupedEnded } = rounds;
   const endedMemberCount = endedRounds.reduce((sum, round) => sum + round.members.length, 0) + ungroupedEnded.length;
@@ -83,7 +152,6 @@ export function TaskGroupChatRail({
     const selected = selectedChannel === member.jobId;
     const dotColor = STATUS_COLOR[member.status] ?? "#71717a";
     const statusTone = memberStatusTone(member.status);
-    const mentionTarget = member.isHub ? "hub" : member.handle;
     return (
       <div
         key={member.jobId}
@@ -114,12 +182,12 @@ export function TaskGroupChatRail({
             </span>
           </span>
         </button>
-        {(member.active || member.isHub) && (
+        {member.active && (
           <button
             type="button"
-            title={`在群聊中 @${mentionTarget}`}
-            aria-label={`在群聊中 @${mentionTarget}`}
-            onClick={() => onInsertMention(mentionTarget)}
+            title={`在群聊中 @${member.handle}`}
+            aria-label={`在群聊中 @${member.handle}`}
+            onClick={() => onMentionMember(member)}
             className="ds-chat-member-at"
           >
             <AtSign size={12} trigger="none" />

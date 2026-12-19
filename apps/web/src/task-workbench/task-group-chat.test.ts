@@ -10,14 +10,17 @@ import {
   buildGroupChatRounds,
   buildGroupChatTimeline,
   canOfferParallelHubDispatch,
+  createGroupDraftRecipientLock,
   describeHubResumeHint,
   describeHumanMessageTargetStage,
+  evaluateGroupDraftRecipientGuard,
   evaluateGroupDraftRequestGuard,
   filterGroupChatTimeline,
   formatHubResumeFeedback,
   formatRoundStatusSummary,
   mergeOptimisticHubJobs,
   parseGroupChatMention,
+  reconcileGroupDraftRecipientLock,
   reconcileGroupDraftRequestLock,
   resolveHubMessageTarget,
   resolveNextChannelAfterHubSend,
@@ -187,7 +190,7 @@ test("parseGroupChatMention defaults to Hub, routes @active worker, binds waitin
   assert.match(unknownBlocked.error ?? "", /未找到成员/);
 });
 
-test("parseGroupChatMention routes default, @hub, and historical hub handles to waiting_request when Hub is waiting_human (#1670)", () => {
+test("parseGroupChatMention routes default, @hub, and current numbered hub to waiting_request, while rejecting historical @hub-N (#1670)", () => {
   const members = buildGroupChatMembers(
     [
       makeJob({ id: "hub-old", type: "hub_reason", status: "succeeded", created_at: "2026-12-16T10:00:00.000Z" }),
@@ -199,6 +202,9 @@ test("parseGroupChatMention routes default, @hub, and historical hub handles to 
     ],
   );
   const oldHub = members.find((m) => m.jobId === "hub-old")!;
+  const waitHub = members.find((m) => m.jobId === "hub-wait")!;
+  assert.equal(oldHub.handle, "hub-1");
+  assert.equal(waitHub.handle, "hub-2");
 
   const plain = parseGroupChatMention("已核对效果，可以继续结案", members);
   assert.deepEqual(plain.target, { kind: "waiting_request", jobId: "hub-wait" });
@@ -212,15 +218,83 @@ test("parseGroupChatMention routes default, @hub, and historical hub handles to 
   assert.equal(explicitHub.body, "暂不结清，保持阻塞");
   assert.equal(explicitHub.error, null);
 
+  const currentNumberedHub = parseGroupChatMention(`@${waitHub.handle} 明确回复第 2 轮`, members);
+  assert.deepEqual(currentNumberedHub.target, { kind: "waiting_request", jobId: "hub-wait" });
+  assert.equal(currentNumberedHub.member?.jobId, "hub-wait");
+  assert.equal(currentNumberedHub.error, null);
+
+  // 编号历史 Hub 不得静默回退到通用 Hub 或转交另一轮待回复请求
   const historicalHub = parseGroupChatMention(`@${oldHub.handle} 沿用新回复`, members);
-  assert.deepEqual(historicalHub.target, { kind: "waiting_request", jobId: "hub-wait" });
-  assert.equal(historicalHub.member?.jobId, "hub-wait");
-  assert.equal(historicalHub.body, "沿用新回复");
-  assert.equal(historicalHub.error, null);
+  assert.equal(historicalHub.target, null);
+  assert.equal(historicalHub.member?.jobId, "hub-old");
+  assert.match(historicalHub.error ?? "", /Hub #1（@hub-1）已结束，不会自动转交给通用 Hub 或其他轮次/);
+
+  // 即使没有活跃/等待中的 Hub，编号历史 @hub-1 同样不得静默唤醒通用 Hub
+  const onlyEndedHubMembers = buildGroupChatMembers(
+    [makeJob({ id: "hub-only-old", type: "hub_reason", status: "succeeded", created_at: "2026-12-16T10:00:00.000Z" })],
+    [],
+  );
+  const endedNumberedHub = parseGroupChatMention("@hub-1 补充方向", onlyEndedHubMembers);
+  assert.equal(endedNumberedHub.target, null);
+  assert.match(endedNumberedHub.error ?? "", /不会自动转交给通用 Hub 或其他轮次/);
 
   const activeWorker = parseGroupChatMention("@explore 继续查接口", members);
   assert.deepEqual(activeWorker.target, { kind: "job", node_id: "n-run", jobId: "w-run" });
   assert.equal(activeWorker.error, null);
+});
+
+test("GroupDraftRecipientLock blocks silent rebinding when pagination shifts numbered @ handles or introduces ambiguity", () => {
+  const jobA = makeJob({ id: "job-aaaa-1111", type: "audit", role_name: "audit", status: "running", created_at: "2026-12-16T10:10:00.000Z" });
+  const jobB = makeJob({ id: "job-bbbb-2222", type: "audit", role_name: "audit", status: "running", created_at: "2026-12-16T10:00:00.000Z" });
+  const nodes: CanvasNode[] = [
+    makeNode({ id: "node-a", node_type: "job", job_id: jobA.id, title: "审计 A" }),
+    makeNode({ id: "node-b", node_type: "job", job_id: jobB.id, title: "审计 B" }),
+  ];
+
+  // 第一页仅加载 A：A 展示为 @audit-1，锁定不可变 jobId = jobA.id
+  const page1Members = buildGroupChatMembers([jobA], nodes);
+  const memberAOnPage1 = page1Members[0]!;
+  assert.equal(memberAOnPage1.handle, "audit-1");
+  const lockA = createGroupDraftRecipientLock(memberAOnPage1);
+
+  // 翻旧页追加更早的活跃成员 B：B 变为 @audit-1，A 变为 @audit-2
+  const page2Members = buildGroupChatMembers([jobA, jobB], nodes);
+  const mentionAfterPage2 = parseGroupChatMention("@audit-1 仅发给合成成员 A", page2Members);
+  assert.equal(mentionAfterPage2.member?.jobId, jobB.id);
+
+  // 锁不得因成员重编号而静默改绑到 B
+  const keptLock = reconcileGroupDraftRecipientLock({ current: lockA, mention: mentionAfterPage2 });
+  assert.equal(keptLock?.jobId, jobA.id);
+
+  const guard = evaluateGroupDraftRecipientGuard({
+    lock: keptLock,
+    mention: mentionAfterPage2,
+    members: page2Members,
+  });
+  assert.equal(guard.blocked, true);
+  if (guard.blocked) {
+    assert.equal(guard.locked.jobId, jobA.id);
+    assert.equal(guard.originalMember?.jobId, jobA.id);
+    assert.equal(guard.originalMember?.handle, "audit-2");
+    assert.equal(guard.resolvedMember?.jobId, jobB.id);
+    assert.equal(guard.canSwitchBackToOriginal, true);
+    assert.equal(guard.canConfirmResolved, true);
+  }
+
+  // 简写 @audit 锁定 A 后出现第二个活跃 audit：必须阻断并允许一键切回 @audit-2
+  const bareLock = createGroupDraftRecipientLock(memberAOnPage1, "@audit");
+  const ambiguousMention = parseGroupChatMention("@audit 仅发给 A", page2Members);
+  const ambiguousGuard = evaluateGroupDraftRecipientGuard({
+    lock: reconcileGroupDraftRecipientLock({ current: bareLock, mention: ambiguousMention }),
+    mention: ambiguousMention,
+    members: page2Members,
+  });
+  assert.equal(ambiguousGuard.blocked, true);
+  if (ambiguousGuard.blocked) {
+    assert.equal(ambiguousGuard.canSwitchBackToOriginal, true);
+    assert.equal(ambiguousGuard.canConfirmResolved, false);
+    assert.equal(ambiguousGuard.originalMember?.handle, "audit-2");
+  }
 });
 
 test("buildGroupChatTimeline aggregates human messages, grouped broadcasts, interventions, and milestones in order", () => {

@@ -378,8 +378,8 @@ export function formatRoundStatusSummary(round: GroupChatRound): GroupChatRoundS
 
 /**
  * 解析群聊输入框的 `@目标` 路由规则：
- * - 不带 `@`：默认发给 Hub（Hub 处于 waiting_human 时自动走人工请求绑定；无活跃 Hub 时由后端自动唤醒）
- * - `@hub` / `@hub-<序号>`：发给 Hub（waiting_human 时同样走请求绑定）
+ * - 不带 `@` 或 `@hub`：默认发给通用 Hub（Hub 处于 waiting_human 时自动走人工请求绑定；无活跃 Hub 时由后端自动唤醒）
+ * - `@hub-<序号>`：严格指向该编号 Hub；仅在该 Hub 自身活跃或待人工回复时放行，历史已结束或非当前最新活跃 Hub 一律拒绝，绝不静默转交其他轮次
  * - `@all` / `@everyone` / `@所有人`：显式拒绝，避免打断全部并行 Worker
  * - `@<成员handle>`（如 `@explore-1`）或唯一活跃的 `@<角色>`（如 `@explore`）：定向注入该成员（waiting_human 走请求绑定）
  */
@@ -473,10 +473,27 @@ export function parseGroupChatMention(
     };
   }
   if (found.isHub) {
-    const waitingHub = latestHub?.waitingHuman ? latestHub : null;
+    if (!found.active) {
+      return {
+        target: null,
+        member: found,
+        body: rest,
+        mentionToken,
+        error: `${found.label}（@${found.handle}）已结束，不会自动转交给通用 Hub 或其他轮次；请改用 @hub，或在下方选择「续接旧 Hub」/进入 ${found.label} 单聊续接。`,
+      };
+    }
+    if (latestHub && latestHub.jobId !== found.jobId) {
+      return {
+        target: null,
+        member: found,
+        body: rest,
+        mentionToken,
+        error: `${found.label}（@${found.handle}）不是当前最新活跃 Hub，不会自动转交给其他轮次；请确认目标或改用 @hub。`,
+      };
+    }
     return {
-      target: waitingHub ? { kind: "waiting_request", jobId: waitingHub.jobId } : { kind: "hub" },
-      member: waitingHub ?? found,
+      target: { kind: "hub" },
+      member: found,
       body: rest,
       mentionToken,
       error: null,
@@ -867,5 +884,124 @@ export function evaluateGroupDraftRequestGuard(input: {
   ) {
     return { blocked: true, kind: "changed" };
   }
+  return { blocked: false, kind: "none" };
+}
+
+export interface GroupDraftRecipientLock {
+  /** 锁定时的规范提及前缀（小写，如 "@audit-1" / "@audit" / "@hub-2"） */
+  mentionToken: string;
+  /** 锁定时的不可变接收者 Job ID */
+  jobId: string;
+  /** 锁定时的画布运行节点 ID（若有） */
+  nodeId: string | null;
+  /** 锁定时的展示名称（如 "@audit-1" / "Hub #2"） */
+  label: string;
+}
+
+export type GroupDraftRecipientGuard =
+  | { blocked: false; kind: "none" }
+  | {
+      blocked: true;
+      kind: "rebound";
+      locked: GroupDraftRecipientLock;
+      originalMember: GroupChatMember | null;
+      resolvedMember: GroupChatMember | null;
+      canSwitchBackToOriginal: boolean;
+      canConfirmResolved: boolean;
+      reason: string;
+    };
+
+const NON_LOCKABLE_MENTION_TOKENS = new Set(["@hub", "@all", "@everyone", "@所有人"]);
+
+function isMemberDirectlySendable(member: GroupChatMember, members: readonly GroupChatMember[]): boolean {
+  if (!member.active) return false;
+  if (member.waitingHuman) return true;
+  if (member.isHub) {
+    const latestHub = members.find((item) => item.isHub) ?? null;
+    return !latestHub || latestHub.jobId === member.jobId;
+  }
+  return Boolean(member.nodeId);
+}
+
+/** 构造不可变成员草稿锁（数字编号仅作展示，真实目标绑定在不可变 jobId 上）。 */
+export function createGroupDraftRecipientLock(member: GroupChatMember, mentionToken?: string): GroupDraftRecipientLock {
+  return {
+    mentionToken: (mentionToken ?? `@${member.handle}`).toLowerCase(),
+    jobId: member.jobId,
+    nodeId: member.nodeId,
+    label: member.label,
+  };
+}
+
+/**
+ * 协调群聊草稿的不可变接收者身份锁：
+ * - 当草稿的 `@token` 未改变时，绝不因分页加载或成员重编号而把锁静默换绑为另一条 Job；
+ * - 当用户主动修改 `@token`、切换至通用 `@hub` 或删除 `@` 前缀时，才更新或释放锁。
+ */
+export function reconcileGroupDraftRecipientLock(input: {
+  current: GroupDraftRecipientLock | null;
+  mention: GroupChatMentionResolution;
+}): GroupDraftRecipientLock | null {
+  const { current, mention } = input;
+  const token = mention.mentionToken?.toLowerCase() ?? null;
+  if (!token || NON_LOCKABLE_MENTION_TOKENS.has(token)) return null;
+  if (current && current.mentionToken === token) return current;
+  if (mention.target && mention.member) {
+    return createGroupDraftRecipientLock(mention.member, token);
+  }
+  return null;
+}
+
+/**
+ * 校对群聊草稿锁定的不可变接收者身份与当前解析结果：
+ * - 分页追加更早轮次或成员刷新导致同编号 `@token` 改指另一条 Job 时，必须阻断发送并保留草稿与附件；
+ * - 简写 `@role` 在锁定后因新增同名活跃成员出现歧义时，同样阻断发送并给出切回原目标入口。
+ */
+export function evaluateGroupDraftRecipientGuard(input: {
+  lock: GroupDraftRecipientLock | null;
+  mention: GroupChatMentionResolution;
+  members: readonly GroupChatMember[];
+}): GroupDraftRecipientGuard {
+  const { lock, mention, members } = input;
+  const token = mention.mentionToken?.toLowerCase() ?? null;
+  if (!lock || !token || lock.mentionToken !== token) return { blocked: false, kind: "none" };
+  const resolved = mention.member;
+  if (mention.target && resolved?.jobId === lock.jobId) return { blocked: false, kind: "none" };
+
+  const originalMember = members.find((member) => member.jobId === lock.jobId) ?? null;
+  const canSwitchBackToOriginal = Boolean(originalMember && isMemberDirectlySendable(originalMember, members));
+  const canConfirmResolved = Boolean(mention.target && resolved && resolved.jobId !== lock.jobId);
+  const origShortId = lock.jobId.slice(0, 8);
+
+  if (resolved && resolved.jobId !== lock.jobId) {
+    const resolvedShortId = resolved.jobId.slice(0, 8);
+    const reason = canConfirmResolved
+      ? `成员列表刷新后，${mention.mentionToken} 已不再指向原目标 ${lock.label}（Job ${origShortId}），当前对应另一条运行 ${resolved.label}（Job ${resolvedShortId}），已暂停发送。草稿与附件已保留，请先确认目标后再手动发送。`
+      : `成员列表刷新后，${mention.mentionToken} 已不再指向原目标 ${lock.label}（Job ${origShortId}），当前对应不可接收消息的历史运行 ${resolved.label}（Job ${resolvedShortId}），已暂停发送。草稿与附件已保留，请先切回原目标或调整收件人。`;
+    return {
+      blocked: true,
+      kind: "rebound",
+      locked: lock,
+      originalMember,
+      resolvedMember: resolved,
+      canSwitchBackToOriginal,
+      canConfirmResolved,
+      reason,
+    };
+  }
+
+  if (!mention.target && !resolved && canSwitchBackToOriginal) {
+    return {
+      blocked: true,
+      kind: "rebound",
+      locked: lock,
+      originalMember,
+      resolvedMember: null,
+      canSwitchBackToOriginal: true,
+      canConfirmResolved: false,
+      reason: `成员列表刷新后，${mention.mentionToken} 出现同名歧义（原目标为 ${lock.label}，Job ${origShortId}），已暂停发送。草稿与附件已保留，请先切回原目标的编号句柄后再手动发送。`,
+    };
+  }
+
   return { blocked: false, kind: "none" };
 }
