@@ -57,6 +57,7 @@ export type ControlCheckErrorCode =
   | "control_digest_mismatch"
   | "control_revision_mismatch"
   | "control_artifact_reused_from_primary"
+  | "control_artifact_content_identical"
   | "control_claim_contradicted";
 
 /** 维度 1：Agent 提交的材料声明（不可信自述，仅作原样只读呈现）。 */
@@ -75,15 +76,18 @@ export interface ControlCheckMaterialClaim {
   claimed_outcome: VerificationControlCheckOutcome | null;
 }
 
-/** 维度 2：宿主侧留存附件完整性、修订匹配、主/对照独立性与声明自洽性核验。 */
+/** 维度 2：宿主侧留存附件完整性、修订匹配、引用记录独立性、实测字节差异性与声明自洽性核验。 */
 export interface ControlCheckRetainedIntegrity {
   retained_bytes_verified: boolean;
   revision_matched: boolean | null;
+  /** 可信留存引用 URI 是否指向与主测试不同的记录；仅同一记录为 false。 */
   distinct_from_primary: boolean | null;
+  /** 两边均有宿主实测字节时，实测字节摘要是否不同；不同记录但实测相同为 false，任一侧未实测为 null（未知）。 */
+  observed_content_distinct_from_primary: boolean | null;
   claim_consistent: boolean | null;
   observed_content_digests: Record<string, string>;
   reused_artifact_uris: string[];
-  reused_artifact_sha256s: string[];
+  identical_observed_sha256s: string[];
   error_codes: ControlCheckErrorCode[];
   reasons: string[];
 }

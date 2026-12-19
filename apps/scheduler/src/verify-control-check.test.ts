@@ -232,6 +232,7 @@ test("正例 + 反例 5 共存断言：真实留存字节核验通过时 retaine
     assert.equal(diagnosis.retained_integrity.retained_bytes_verified, true);
     assert.equal(diagnosis.retained_integrity.revision_matched, true);
     assert.equal(diagnosis.retained_integrity.distinct_from_primary, true);
+    assert.equal(diagnosis.retained_integrity.observed_content_distinct_from_primary, true);
     assert.equal(diagnosis.retained_integrity.claim_consistent, true);
     assert.deepEqual(diagnosis.retained_integrity.error_codes, []);
     // 关键边界：字节核验通过且退出码/摘要齐全，仍必须保持 execution_assurance=not_attested 且不升格独立结论
@@ -325,7 +326,8 @@ test("反例 1：主测试与对照复用同一留存附件（同 URI、前缀�
     assert.equal(diagPrefix.retained_integrity.distinct_from_primary, false);
     assert.ok(diagPrefix.retained_integrity.error_codes.includes("control_artifact_reused_from_primary"));
 
-    // 1c. 不同 URI 但同一归一化 SHA-256（大小写/前缀不同）
+    // 1c. 独立合成记录：不同 URI 但双方宿主实测字节相同 → distinct_from_primary=true（非同一记录），
+    //     observed_content_distinct_from_primary=false，仅返回 control_artifact_content_identical（不误报复用同一记录）
     const budget2 = criterionEvidenceBudget();
     const sameShaVerification = {
       ...sameUriVerification,
@@ -345,11 +347,53 @@ test("反例 1：主测试与对照复用同一留存附件（同 URI、前缀�
       controlRetained: control2,
     });
     assert.equal(diag2.retained_integrity.retained_bytes_verified, true);
-    assert.equal(diag2.retained_integrity.distinct_from_primary, false);
+    assert.equal(diag2.retained_integrity.distinct_from_primary, true);
+    assert.equal(diag2.retained_integrity.observed_content_distinct_from_primary, false);
     assert.equal(diag2.status, "insufficient_evidence");
-    assert.ok(diag2.retained_integrity.error_codes.includes("control_artifact_reused_from_primary"));
-    assert.deepEqual(diag2.retained_integrity.reused_artifact_sha256s, [hash]);
+    assert.deepEqual(diag2.retained_integrity.reused_artifact_uris, []);
+    assert.deepEqual(diag2.retained_integrity.identical_observed_sha256s, [hash]);
+    assert.ok(diag2.retained_integrity.error_codes.includes("control_artifact_content_identical"));
+    assert.ok(!diag2.retained_integrity.error_codes.includes("control_artifact_reused_from_primary"));
+    assert.match(diag2.summary, /不同记录.*内容相同不证明独立执行/);
     assert.equal(diag2.execution_assurance, "not_attested");
+
+    // 1d. 独立合成记录：声明 SHA-256 相同但未实测（主测试或对照均无宿主实测字节）→
+    //     distinct_from_primary=true，observed_content_distinct_from_primary=null（未知/未核验），
+    //     绝不误报 control_artifact_reused_from_primary 或 control_artifact_content_identical，也不得声称「实测字节摘要完全一致」
+    const diagDeclaredOnlyPrimaryMissing = diagnoseControlCheck({
+      verification: sameShaVerification,
+      expectedSubjectRevision: "app@rev-1",
+      jobId: JOB_ID,
+      sourceValid: true,
+      primaryObservedDigests: {},
+      controlRetained: control2,
+    });
+    assert.equal(diagDeclaredOnlyPrimaryMissing.status, "insufficient_evidence");
+    assert.equal(diagDeclaredOnlyPrimaryMissing.retained_integrity.distinct_from_primary, true);
+    assert.equal(diagDeclaredOnlyPrimaryMissing.retained_integrity.observed_content_distinct_from_primary, null);
+    assert.deepEqual(diagDeclaredOnlyPrimaryMissing.retained_integrity.reused_artifact_uris, []);
+    assert.deepEqual(diagDeclaredOnlyPrimaryMissing.retained_integrity.identical_observed_sha256s, []);
+    assert.ok(!diagDeclaredOnlyPrimaryMissing.retained_integrity.error_codes.includes("control_artifact_reused_from_primary"));
+    assert.ok(!diagDeclaredOnlyPrimaryMissing.retained_integrity.error_codes.includes("control_artifact_content_identical"));
+    assert.doesNotMatch(diagDeclaredOnlyPrimaryMissing.retained_integrity.reasons.join(" "), /实测字节摘要/);
+
+    const diagDeclaredOnlyControlMissing = diagnoseControlCheck({
+      verification: sameShaVerification,
+      expectedSubjectRevision: "app@rev-1",
+      jobId: JOB_ID,
+      sourceValid: true,
+      primaryObservedDigests: primary2.observed,
+      controlRetained: { observed: {}, readable: false, reason: "evidence_unavailable" },
+    });
+    assert.equal(diagDeclaredOnlyControlMissing.status, "insufficient_evidence");
+    assert.equal(diagDeclaredOnlyControlMissing.retained_integrity.distinct_from_primary, true);
+    assert.equal(diagDeclaredOnlyControlMissing.retained_integrity.observed_content_distinct_from_primary, null);
+    assert.deepEqual(diagDeclaredOnlyControlMissing.retained_integrity.reused_artifact_uris, []);
+    assert.deepEqual(diagDeclaredOnlyControlMissing.retained_integrity.identical_observed_sha256s, []);
+    assert.ok(diagDeclaredOnlyControlMissing.retained_integrity.error_codes.includes("control_evidence_unreadable"));
+    assert.ok(!diagDeclaredOnlyControlMissing.retained_integrity.error_codes.includes("control_artifact_reused_from_primary"));
+    assert.ok(!diagDeclaredOnlyControlMissing.retained_integrity.error_codes.includes("control_artifact_content_identical"));
+    assert.doesNotMatch(diagDeclaredOnlyControlMissing.retained_integrity.reasons.join(" "), /实测字节摘要/);
   } finally {
     await fsFixture.cleanup();
   }

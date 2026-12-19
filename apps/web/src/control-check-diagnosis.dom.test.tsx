@@ -69,10 +69,11 @@ function makeDiagnosis(
       retained_bytes_verified: status === "control_supports" || status === "control_refutes",
       revision_matched: recorded ? true : null,
       distinct_from_primary: recorded ? true : null,
+      observed_content_distinct_from_primary: recorded ? true : null,
       claim_consistent: recorded ? true : null,
       observed_content_digests: {},
       reused_artifact_uris: [],
-      reused_artifact_sha256s: [],
+      identical_observed_sha256s: [],
       error_codes: [],
       reasons: [],
     },
@@ -114,10 +115,11 @@ test("FindingControlCheckPanel 按确认依据 Fact 展示复用拦截与版本�
       retained_bytes_verified: true,
       revision_matched: false,
       distinct_from_primary: false,
+      observed_content_distinct_from_primary: false,
       claim_consistent: false,
       observed_content_digests: {},
       reused_artifact_uris: ["jobs/job-1/attempts/att-1/primary.txt"],
-      reused_artifact_sha256s: ["b".repeat(64)],
+      identical_observed_sha256s: ["b".repeat(64)],
       error_codes: [
         "control_artifact_reused_from_primary",
         "control_revision_mismatch",
@@ -175,10 +177,55 @@ test("FindingControlCheckPanel 按确认依据 Fact 展示复用拦截与版本�
   assert.match(html, /2 条确认依据 Fact/);
   assert.match(html, /证据不足/);
   assert.match(html, /未记录对照/);
-  assert.match(html, /主\/对照留存附件相同或缺乏字节差异/);
+  assert.match(html, /复用主测试同一留存记录/);
   assert.match(html, /对照声明修订版与冻结修订版不一致/);
   assert.match(html, /对照声明与实际结果或主测试结论矛盾/);
-  assert.match(html, /存在复用（已拦截）/);
+  assert.match(html, /复用同一记录（已拦截）/);
   assert.ok(html.includes(CONTROL_CHECK_EXECUTION_ASSURANCE_LABEL));
   assert.equal(detail.finding.verify_status, "confirmed");
+});
+
+test("ControlCheckDiagnosisPanel 严格区分「声明相同但未实测」与「不同记录但实测相同」，UI 不误报复用同一记录", () => {
+  // 场景 A：两个独立合成记录仅声明摘要相同但未实测 → 不同记录 + 实测字节差异性未核验，无复用或内容相同告警
+  const declaredSameUnobserved = makeDiagnosis("insufficient_evidence", {
+    retained_integrity: {
+      retained_bytes_verified: false,
+      revision_matched: true,
+      distinct_from_primary: true,
+      observed_content_distinct_from_primary: null,
+      claim_consistent: true,
+      observed_content_digests: {},
+      reused_artifact_uris: [],
+      identical_observed_sha256s: [],
+      error_codes: ["control_evidence_unreadable"],
+      reasons: ["对照留存附件当前不可读或超出读取预算（evidence_unavailable）。"],
+    },
+    summary: "对照引用记录独立且声明自洽，但主/对照两边实测字节差异未核验且缺少独立结论来源（not_attested），保持证据不足。",
+  });
+  const htmlUnobserved = render(createElement(ControlCheckDiagnosisPanel, { diagnosis: declaredSameUnobserved }));
+  assert.match(htmlUnobserved, /引用记录独立性<\/dt><dd[^>]*>不同记录<\/dd>/);
+  assert.match(htmlUnobserved, /实测字节差异性<\/dt><dd[^>]*>未核验<\/dd>/);
+  assert.doesNotMatch(htmlUnobserved, /复用同一记录|复用主测试同一留存记录|实测内容相同/);
+
+  // 场景 B：两个独立合成记录不同 URI 但双方实测字节相同 → 不同记录 + 实测内容相同（不证明独立），绝不误报复用同一记录
+  const observedSameDistinctUri = makeDiagnosis("insufficient_evidence", {
+    retained_integrity: {
+      retained_bytes_verified: true,
+      revision_matched: true,
+      distinct_from_primary: true,
+      observed_content_distinct_from_primary: false,
+      claim_consistent: true,
+      observed_content_digests: { "jobs/job-1/attempts/att-1/control-copy.txt": "c".repeat(64) },
+      reused_artifact_uris: [],
+      identical_observed_sha256s: ["c".repeat(64)],
+      error_codes: ["control_artifact_content_identical"],
+      reasons: ["对照留存附件与主测试为不同记录，但两边宿主实测字节摘要相同，内容相同不证明独立执行。"],
+    },
+    summary: "对照留存附件与主测试为不同记录，但两边宿主实测字节相同，内容相同不证明独立执行；当前保持证据不足（not_attested）。",
+  });
+  const htmlObservedSame = render(createElement(ControlCheckDiagnosisPanel, { diagnosis: observedSameDistinctUri }));
+  assert.match(htmlObservedSame, /引用记录独立性<\/dt><dd[^>]*>不同记录<\/dd>/);
+  assert.match(htmlObservedSame, /实测字节差异性<\/dt><dd[^>]*>实测内容相同（不证明独立）<\/dd>/);
+  assert.match(htmlObservedSame, /不同记录但实测字节相同（不证明独立）/);
+  assert.doesNotMatch(htmlObservedSame, /复用同一记录|复用主测试同一留存记录/);
 });

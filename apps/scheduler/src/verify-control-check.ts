@@ -351,10 +351,11 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
         retained_bytes_verified: false,
         revision_matched: null,
         distinct_from_primary: null,
+        observed_content_distinct_from_primary: null,
         claim_consistent: null,
         observed_content_digests: {},
         reused_artifact_uris: [],
-        reused_artifact_sha256s: [],
+        identical_observed_sha256s: [],
         error_codes: ["control_source_invalid"],
         reasons: [input.sourceInvalidReason ?? "Fact 节点不存在或无法解析，无法核验对照检查证据。"],
       },
@@ -379,10 +380,11 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
           retained_bytes_verified: false,
           revision_matched: null,
           distinct_from_primary: null,
+          observed_content_distinct_from_primary: null,
           claim_consistent: null,
           observed_content_digests: {},
           reused_artifact_uris: [],
-          reused_artifact_sha256s: [],
+          identical_observed_sha256s: [],
           error_codes: [],
           reasons: [`检测到旧契约版本标识（${legacyVersion}），该历史记录生成时尚无对照检查字段；历史 Fact 保持不改写。`],
         },
@@ -400,10 +402,11 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
         retained_bytes_verified: false,
         revision_matched: null,
         distinct_from_primary: null,
+        observed_content_distinct_from_primary: null,
         claim_consistent: null,
         observed_content_digests: {},
         reused_artifact_uris: [],
-        reused_artifact_sha256s: [],
+        identical_observed_sha256s: [],
         error_codes: [],
         reasons: ["该 Fact 未提交可选 control_check（无可靠旧契约版本证据时统一归为未记录对照）。"],
       },
@@ -424,10 +427,11 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
         retained_bytes_verified: false,
         revision_matched: null,
         distinct_from_primary: null,
+        observed_content_distinct_from_primary: null,
         claim_consistent: false,
         observed_content_digests: {},
         reused_artifact_uris: [],
-        reused_artifact_sha256s: [],
+        identical_observed_sha256s: [],
         error_codes: ["control_check_invalid"],
         reasons: ["已存储的 control_check 不符合严格契约，无法作为有效对照依据。"],
       },
@@ -545,27 +549,27 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
     }
   }
 
-  // 4. 区分「同 URI 复用同一记录」与「独立来源附件但字节内容相同」
+  // 4. 严格分离三件事：
+  //    (a) 可信留存引用是否指向同一记录（仅 URI 相同触发 control_artifact_reused_from_primary）；
+  //    (b) 两边宿主实测字节摘要是否相同（仅双方均有宿主实测摘要时比较；不同记录但实测相同触发 control_artifact_content_identical）；
+  //    (c) 任一侧无宿主实测字节时，实测字节差异性保持 null（未核验），绝不把「声明摘要」冒充「实测摘要」或误判复用。
   const primaryRefs = parseArtifactRefViews(verification.artifact_refs);
   const primaryUris = new Set<string>();
-  const primaryShas = new Set<string>();
   for (const ref of primaryRefs) {
     const normUri = normalizeControlArtifactUri(ref.uri, input.jobId);
     if (normUri) primaryUris.add(normUri);
-    const normSha = normalizeControlArtifactSha256(ref.sha256);
-    if (normSha) primaryShas.add(normSha);
   }
+  const primaryObservedShas = new Set<string>();
   if (input.primaryObservedDigests) {
     for (const [uri, digest] of Object.entries(input.primaryObservedDigests)) {
       const normUri = normalizeControlArtifactUri(uri, input.jobId);
       if (normUri) primaryUris.add(normUri);
       const normSha = normalizeControlArtifactSha256(digest);
-      if (normSha) primaryShas.add(normSha);
+      if (normSha) primaryObservedShas.add(normSha);
     }
   }
 
   const reusedUris: string[] = [];
-  const reusedShas: string[] = [];
   let distinctFromPrimary: boolean | null = null;
   if (controlRefs.length > 0) {
     for (const ref of controlRefs) {
@@ -574,25 +578,37 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
       if (isSameUri && !reusedUris.includes(ref.uri)) {
         reusedUris.push(ref.uri);
       }
-      const declaredSha = normalizeControlArtifactSha256(ref.sha256);
-      const observedSha = observedDigests[ref.uri] ?? null;
-      for (const sha of [declaredSha, observedSha]) {
-        if (sha && primaryShas.has(sha) && !reusedShas.includes(sha)) {
-          reusedShas.push(sha);
-        }
-      }
     }
-    distinctFromPrimary = reusedUris.length === 0 && reusedShas.length === 0;
+    distinctFromPrimary = reusedUris.length === 0;
     if (reusedUris.length > 0) {
       pushError(
         "control_artifact_reused_from_primary",
         `主测试与对照检查指向同一留存记录 URI（${reusedUris.join("、")}），无法视为独立对照附件。`,
       );
-    } else if (reusedShas.length > 0) {
-      // 可信不同 URI 但留存字节摘要完全相同：如实记录「不同留存路径但字节完全一致」，绝不误称「复用同一记录」
+    }
+  }
+
+  const controlObservedShas = new Set<string>();
+  if (effectiveSourceValid) {
+    for (const ref of controlRefs) {
+      const observedSha = observedDigests[ref.uri] ?? null;
+      if (observedSha) controlObservedShas.add(observedSha);
+    }
+  }
+
+  const identicalObservedShas: string[] = [];
+  let observedContentDistinctFromPrimary: boolean | null = null;
+  if (primaryObservedShas.size > 0 && controlObservedShas.size > 0) {
+    for (const sha of controlObservedShas) {
+      if (primaryObservedShas.has(sha) && !identicalObservedShas.includes(sha)) {
+        identicalObservedShas.push(sha);
+      }
+    }
+    observedContentDistinctFromPrimary = identicalObservedShas.length === 0;
+    if (identicalObservedShas.length > 0 && reusedUris.length === 0) {
       pushError(
-        "control_artifact_reused_from_primary",
-        `对照留存附件与主测试路径不同，但实测字节摘要完全一致（SHA-256：${reusedShas.map((s) => `${s.slice(0, 16)}…`).join("、")}），未形成差异化字节证据，当前归入证据不足。`,
+        "control_artifact_content_identical",
+        `对照留存附件与主测试为不同记录，但两边宿主实测字节摘要相同（SHA-256：${identicalObservedShas.map((s) => `${s.slice(0, 16)}…`).join("、")}），内容相同不证明独立执行。`,
       );
     }
   }
@@ -616,18 +632,25 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
     effectiveSourceValid &&
     retainedBytesVerified &&
     revisionMatched === true &&
-    distinctFromPrimary === true;
+    distinctFromPrimary === true &&
+    observedContentDistinctFromPrimary !== false;
 
   const status: ControlCheckDiagnosisStatus = "insufficient_evidence";
   let summary: string;
   if (!integrityReady) {
-    summary = "对照检查未通过留存字节、目标修订或主/对照附件独立性核验，当前归为证据不足（未获独立执行结论与宿主认证 not_attested）。";
+    if (reusedUris.length === 0 && observedContentDistinctFromPrimary === false) {
+      summary = "对照留存附件与主测试为不同记录，但两边宿主实测字节相同，内容相同不证明独立执行；当前保持证据不足（not_attested）。";
+    } else {
+      summary = "对照检查未通过留存字节、目标修订或引用记录独立性核验，当前归为证据不足（未获独立执行结论与宿主认证 not_attested）。";
+    }
   } else if (!claimConsistent) {
     summary = "对照留存字节与目标修订核验通过，但材料声明存在自相矛盾；且无独立结论来源，保持证据不足（not_attested）。";
   } else if (control.outcome === "inconclusive") {
     summary = "Agent 声明对照检查无定论（inconclusive），且无独立结论来源，保持证据不足（not_attested）。";
+  } else if (observedContentDistinctFromPrimary === null) {
+    summary = "对照引用记录独立且声明自洽，但主/对照两边实测字节差异未核验且缺少独立结论来源（not_attested），保持证据不足。";
   } else {
-    summary = "留存字节、目标修订与声明自洽性检查已通过，但当前缺少独立结论来源（execution_assurance=not_attested），不将提交方自报 outcome 升格为独立对照结论，保持证据不足。";
+    summary = "留存字节、目标修订、引用独立性与声明自洽性检查已通过，但当前缺少独立结论来源（execution_assurance=not_attested），不将提交方自报 outcome 升格为独立对照结论，保持证据不足。";
   }
 
   return {
@@ -638,10 +661,11 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
       retained_bytes_verified: retainedBytesVerified,
       revision_matched: revisionMatched,
       distinct_from_primary: distinctFromPrimary,
+      observed_content_distinct_from_primary: observedContentDistinctFromPrimary,
       claim_consistent: claimConsistent,
       observed_content_digests: observedDigests,
       reused_artifact_uris: reusedUris,
-      reused_artifact_sha256s: reusedShas,
+      identical_observed_sha256s: identicalObservedShas,
       error_codes: errorCodes,
       reasons,
     },

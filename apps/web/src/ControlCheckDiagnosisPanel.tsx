@@ -152,9 +152,18 @@ function ControlCheckThreeDimensionGrid({ diagnosis }: { diagnosis: ControlCheck
             negative={integrity.revision_matched === false}
           />
           <IntegrityRow
-            label="主/对照附件独立"
-            value={formatControlCheckCheckState(integrity.distinct_from_primary, "独立", "存在复用（已拦截）")}
+            label="引用记录独立性"
+            value={formatControlCheckCheckState(integrity.distinct_from_primary, "不同记录", "复用同一记录（已拦截）")}
             negative={integrity.distinct_from_primary === false}
+          />
+          <IntegrityRow
+            label="实测字节差异性"
+            value={formatControlCheckCheckState(
+              integrity.observed_content_distinct_from_primary,
+              "字节不同",
+              "实测内容相同（不证明独立）",
+            )}
+            negative={integrity.observed_content_distinct_from_primary === false}
           />
           <IntegrityRow
             label="声明自洽性"

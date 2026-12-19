@@ -225,6 +225,7 @@ if (!databaseUrl) {
         const buildControlFixture = async (opts: {
           reusePrimaryUri?: boolean;
           reusePrimaryContent?: boolean;
+          omitControlBlob?: boolean;
           controlRevision?: string;
           controlOutcome?: "supports" | "refutes";
           controlActual?: string;
@@ -241,7 +242,13 @@ if (!databaseUrl) {
           const controlRel = `attempts/${base.reviewer.attemptId}/control.txt`;
           const controlBytes = opts.reusePrimaryContent ? primaryBytes : Buffer.from("HTTP/1.1 403 Forbidden\ndenied\n");
           const controlHash = createHash("sha256").update(controlBytes).digest("hex");
-          await writeFile(path.join(jobDir, controlRel), controlBytes);
+          const manifestFiles = [
+            { path: primaryRel, name: "primary.txt", bytes: primaryBytes.length, sha256: primaryHash },
+          ];
+          if (!opts.omitControlBlob) {
+            await writeFile(path.join(jobDir, controlRel), controlBytes);
+            manifestFiles.push({ path: controlRel, name: "control.txt", bytes: controlBytes.length, sha256: controlHash });
+          }
 
           await writeFile(
             path.join(jobDir, "manifest.json"),
@@ -249,10 +256,7 @@ if (!databaseUrl) {
               v: 1,
               job_id: base.reviewer.jobId,
               finalized_at: new Date().toISOString(),
-              files: [
-                { path: primaryRel, name: "primary.txt", bytes: primaryBytes.length, sha256: primaryHash },
-                { path: controlRel, name: "control.txt", bytes: controlBytes.length, sha256: controlHash },
-              ],
+              files: manifestFiles,
             }),
           );
           const primaryUri = `jobs/${base.reviewer.jobId}/${primaryRel}`;
@@ -324,8 +328,24 @@ if (!databaseUrl) {
 
         const reusedBytes = await buildControlFixture({ reusePrimaryContent: true });
         assert.equal(reusedBytes.trace.facts[0].control_check_diagnosis.status, "insufficient_evidence");
-        assert.equal(reusedBytes.trace.facts[0].control_check_diagnosis.retained_integrity.distinct_from_primary, false);
-        assert.ok(reusedBytes.trace.facts[0].control_check_diagnosis.retained_integrity.error_codes.includes("control_artifact_reused_from_primary"));
+        // 不同留存记录但双方实测字节相同：distinct_from_primary=true（不误判复用同一记录），单独标 observed_content_distinct_from_primary=false + control_artifact_content_identical
+        assert.equal(reusedBytes.trace.facts[0].control_check_diagnosis.retained_integrity.distinct_from_primary, true);
+        assert.equal(reusedBytes.trace.facts[0].control_check_diagnosis.retained_integrity.observed_content_distinct_from_primary, false);
+        assert.deepEqual(reusedBytes.trace.facts[0].control_check_diagnosis.retained_integrity.reused_artifact_uris, []);
+        assert.equal(reusedBytes.trace.facts[0].control_check_diagnosis.retained_integrity.identical_observed_sha256s.length, 1);
+        assert.ok(reusedBytes.trace.facts[0].control_check_diagnosis.retained_integrity.error_codes.includes("control_artifact_content_identical"));
+        assert.ok(!reusedBytes.trace.facts[0].control_check_diagnosis.retained_integrity.error_codes.includes("control_artifact_reused_from_primary"));
+
+        const declaredSameUnobserved = await buildControlFixture({ reusePrimaryContent: true, omitControlBlob: true });
+        assert.equal(declaredSameUnobserved.trace.facts[0].control_check_diagnosis.status, "insufficient_evidence");
+        // 不同留存记录且仅声明摘要相同但未实测：distinct_from_primary=true，observed_content_distinct_from_primary=null（未知），不误报复用或内容相同
+        assert.equal(declaredSameUnobserved.trace.facts[0].control_check_diagnosis.retained_integrity.distinct_from_primary, true);
+        assert.equal(declaredSameUnobserved.trace.facts[0].control_check_diagnosis.retained_integrity.observed_content_distinct_from_primary, null);
+        assert.deepEqual(declaredSameUnobserved.trace.facts[0].control_check_diagnosis.retained_integrity.reused_artifact_uris, []);
+        assert.deepEqual(declaredSameUnobserved.trace.facts[0].control_check_diagnosis.retained_integrity.identical_observed_sha256s, []);
+        assert.ok(declaredSameUnobserved.trace.facts[0].control_check_diagnosis.retained_integrity.error_codes.includes("control_evidence_unreadable"));
+        assert.ok(!declaredSameUnobserved.trace.facts[0].control_check_diagnosis.retained_integrity.error_codes.includes("control_artifact_reused_from_primary"));
+        assert.ok(!declaredSameUnobserved.trace.facts[0].control_check_diagnosis.retained_integrity.error_codes.includes("control_artifact_content_identical"));
 
         const wrongRev = await buildControlFixture({ controlRevision: "fixture-v2-stale" });
         assert.equal(wrongRev.trace.facts[0].control_check_diagnosis.status, "insufficient_evidence");
