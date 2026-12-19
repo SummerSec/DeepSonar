@@ -1,11 +1,12 @@
 /**
  * 仓库静态策略守卫：把原本仅靠 AGENTS.md 文字提醒的机械约束变成 CI 硬门禁。
  *
- * 覆盖四类契约：
+ * 覆盖五类契约：
  *   1. database/ 仅允许 database/schema.sql 作为唯一 SQL 基线，且不得声明 Postgres ENUM；
  *   2. .github/workflows/*.yml 不得包含无 merge queue 的死 merge_group 触发器；
  *   3. deploy/Dockerfile* 与 deploy/docker-compose*.yml 不得引用可变 latest 镜像标签（Dockerfile 覆盖显式 `:latest`、缺省标签/摘要的隐式 latest 与 ARG/变量默认值；Compose 经现有 `yaml` 解析器仅校验 `services.<name>.image`，支持引号键、流式映射、折叠/块标量与 anchor merge，不误报环境变量或非镜像字段）；
- *   4. 仓库跟踪文件不得包含 *.poc.* 残留或 docs/ 下 .pptx/.pdf/.zip 大体积非代码二进制（含非 ASCII / 中文文件名）。
+ *   4. 仓库跟踪文件不得包含 *.poc.* 残留或 docs/ 下 .pptx/.pdf/.zip 大体积非代码二进制（含非 ASCII / 中文文件名）；
+ *   5. deploy/opensandbox/mitmproxy/requirements-egress-extra.txt 必须精确钉选并锁定 sha256，Dockerfile 强制 `--require-hashes`，且与 THIRD_PARTY_NOTICES.md 1.3 节保持版本一致。
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -15,6 +16,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import {
+  classifyFreshness,
+  parseHashPinnedRequirements,
+  parseLatestStableFromPyPiRss,
+  verifyRequirementsNoticesParity,
+} from "./check-dependency-freshness.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const { parse: parseYaml } = createRequire(new URL("../apps/scheduler/package.json", import.meta.url))("yaml");
@@ -440,4 +447,63 @@ test("仓库跟踪文件不得残留 *.poc.* 或 docs/ 下 .pptx/.pdf/.zip 二�
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
+});
+
+test("Egress Python 锁文件强制 sha256 哈希、--require-hashes 与 THIRD_PARTY_NOTICES 一致", () => {
+  const reqText = readFileSync(path.join(ROOT, "deploy/opensandbox/mitmproxy/requirements-egress-extra.txt"), "utf8");
+  const noticesText = readFileSync(path.join(ROOT, "THIRD_PARTY_NOTICES.md"), "utf8");
+  const dockerfileText = readFileSync(path.join(ROOT, "deploy/Dockerfile.opensandbox-egress"), "utf8");
+  assert.deepEqual(
+    verifyRequirementsNoticesParity(reqText, noticesText, dockerfileText),
+    [],
+    "requirements-egress-extra.txt、Dockerfile.opensandbox-egress 与 THIRD_PARTY_NOTICES.md 1.3 节必须一致",
+  );
+
+  // 负例：缺少哈希、非精确钉选、版本漂移与缺少 --require-hashes 必须被拦截
+  const validHash = "a".repeat(64);
+  const sampleDockerfile = "RUN pip3 install --require-hashes -r /tmp/requirements-egress-extra.txt\n";
+  const sampleNotices = [
+    "### 1.3 自定义 OpenSandbox Egress Python 依赖",
+    "| Python 包 | 上游仓库 | 钉选版本 | 用途 | 许可证 |",
+    "| --- | --- | --- | --- | --- |",
+    "| **curl-cffi** | https://example.invalid | `0.17.1` | test | `MIT` |",
+    "---",
+  ].join("\n");
+
+  const missingHash = verifyRequirementsNoticesParity("curl-cffi==0.17.1\n", sampleNotices, sampleDockerfile);
+  assert.ok(missingHash.some((m) => m.includes("缺少 --hash=sha256")), missingHash.join("\n"));
+
+  const rangePin = verifyRequirementsNoticesParity(`curl-cffi>=0.17.1 \\\n  --hash=sha256:${validHash}\n`, sampleNotices, sampleDockerfile);
+  assert.ok(rangePin.some((m) => m.includes("必须使用精确 == 版本钉选")), rangePin.join("\n"));
+
+  const drift = verifyRequirementsNoticesParity(`curl-cffi==0.7.4 \\\n  --hash=sha256:${validHash}\n`, sampleNotices, sampleDockerfile);
+  assert.ok(drift.some((m) => m.includes("版本漂移")), drift.join("\n"));
+
+  const noRequireHashes = verifyRequirementsNoticesParity(
+    `curl-cffi==0.17.1 \\\n  --hash=sha256:${validHash}\n`,
+    sampleNotices,
+    "RUN pip3 install -r /tmp/requirements-egress-extra.txt\n",
+  );
+  assert.ok(noRequireHashes.some((m) => m.includes("--require-hashes")), noRequireHashes.join("\n"));
+
+  // pin-reason 注释与版本新鲜度分类回归
+  const withReason = parseHashPinnedRequirements(
+    `# pin-reason: blocked by upstream ABI\ncurl-cffi==0.17.1 \\\n  --hash=sha256:${validHash}\n`,
+  );
+  assert.deepEqual(withReason.errors, []);
+  assert.equal(withReason.packages[0]?.pinReason, "blocked by upstream ABI");
+
+  assert.equal(classifyFreshness("0.17.1", "0.17.1"), "current");
+  assert.equal(classifyFreshness("^4.4.3", "4.6.7"), "behind-minor");
+  assert.equal(classifyFreshness("0.7.4", "0.17.1"), "behind-minor");
+  assert.equal(classifyFreshness("2024.8.30", "2026.11.20"), "behind-major");
+  assert.equal(classifyFreshness("3.12", "3.12"), "current");
+  assert.equal(classifyFreshness("24.22.3", "27.0.0-alpha.0"), "prerelease-upstream");
+  assert.equal(classifyFreshness("0.2.2-rc.1", "0.3.0"), "prerelease-pinned");
+  assert.equal(
+    parseLatestStableFromPyPiRss(
+      "<rss><channel><item><title>0.17.2b1</title></item><item><title>0.17.1</title></item></channel></rss>",
+    ),
+    "0.17.1",
+  );
 });
