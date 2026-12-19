@@ -17,6 +17,7 @@ export function TaskWorkbenchShell({
   onViewChange,
   header,
   belowHeader,
+  tabBarExtra,
   notices,
   overlays,
   children,
@@ -26,6 +27,7 @@ export function TaskWorkbenchShell({
   onViewChange: (view: TaskWorkbenchView) => void;
   header: ReactNode;
   belowHeader?: ReactNode;
+  tabBarExtra?: ReactNode;
   notices?: ReactNode;
   overlays?: ReactNode;
   children: ReactNode;
@@ -67,42 +69,45 @@ export function TaskWorkbenchShell({
     <div className="task-workbench flex h-full min-h-0 flex-col bg-[var(--bg)]">
       {header}
       {belowHeader}
-      <div className="relative mx-3 my-2 shrink-0">
-      <div
-        ref={listRef}
-        onScroll={syncEdges}
-        className="task-workbench-tabs flex gap-1 overflow-x-auto rounded-full bg-white/[.018] p-1 ring-1 ring-white/[.045] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-        data-glass="regular"
-        role="tablist"
-        aria-label="任务视图"
-      >
-        {tabs.map((tab) => {
-          const meta = TASK_WORKBENCH_VIEW_META[tab.key];
-          const selected = view === tab.key;
-          return (
-            <button
-              key={tab.key}
-              type="button"
-              role="tab"
-              aria-selected={selected}
-              title={meta.hint}
-              onClick={() => onViewChange(tab.key)}
-              className={`flex shrink-0 items-center gap-1.5 rounded-full px-3 py-2 text-[10px] transition-colors ${
-                selected ? "text-zinc-100" : "text-zinc-600 hover:bg-white/[.04] hover:text-zinc-300"
-              }`}
-            >
-              {selected && <motion.span layoutId="workbench-selection" aria-hidden="true" className="selection-bed" />}
-              <tab.icon size={19} trigger="auto" />
-              {tab.label ?? meta.label}
-              {(tab.countLabel ?? tab.count) !== undefined && (
-                <span className="font-mono text-[9px] text-zinc-600">{tab.countLabel ?? tab.count}</span>
-              )}
-            </button>
-          );
-        })}
-      </div>
-        {edges.left && <span aria-hidden="true" className="pointer-events-none absolute inset-y-1 left-1 w-6 rounded-l-full bg-gradient-to-r from-[var(--bg)] to-transparent" />}
-        {edges.right && <span aria-hidden="true" className="pointer-events-none absolute inset-y-1 right-1 w-6 rounded-r-full bg-gradient-to-l from-[var(--bg)] to-transparent" />}
+      <div className="mx-3 my-2 flex shrink-0 items-center gap-2">
+        <div className="relative min-w-0 flex-1">
+          <div
+            ref={listRef}
+            onScroll={syncEdges}
+            className="task-workbench-tabs flex gap-1 overflow-x-auto rounded-full bg-white/[.018] p-1 ring-1 ring-white/[.045] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            data-glass="regular"
+            role="tablist"
+            aria-label="任务视图"
+          >
+            {tabs.map((tab) => {
+              const meta = TASK_WORKBENCH_VIEW_META[tab.key];
+              const selected = view === tab.key;
+              return (
+                <button
+                  key={tab.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  title={meta.hint}
+                  onClick={() => onViewChange(tab.key)}
+                  className={`flex shrink-0 items-center gap-1.5 rounded-full px-3 py-2 text-[10px] transition-colors ${
+                    selected ? "text-zinc-100" : "text-zinc-600 hover:bg-white/[.04] hover:text-zinc-300"
+                  }`}
+                >
+                  {selected && <motion.span layoutId="workbench-selection" aria-hidden="true" className="selection-bed" />}
+                  <tab.icon size={19} trigger="auto" />
+                  {tab.label ?? meta.label}
+                  {(tab.countLabel ?? tab.count) !== undefined && (
+                    <span className="font-mono text-[9px] text-zinc-600">{tab.countLabel ?? tab.count}</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+          {edges.left && <span aria-hidden="true" className="pointer-events-none absolute inset-y-1 left-1 w-6 rounded-l-full bg-gradient-to-r from-[var(--bg)] to-transparent" />}
+          {edges.right && <span aria-hidden="true" className="pointer-events-none absolute inset-y-1 right-1 w-6 rounded-r-full bg-gradient-to-l from-[var(--bg)] to-transparent" />}
+        </div>
+        {tabBarExtra ? <div className="shrink-0">{tabBarExtra}</div> : null}
       </div>
       {notices}
       <div className="task-workbench-content theme-drawer relative mx-3 mb-3 flex min-h-0 flex-1 flex-col overflow-hidden rounded-[22px] ring-1 ring-[var(--line)]">

@@ -40,6 +40,10 @@ import {
   upsertProjectTrafficAuditPolicy,
   type TrafficQueryFilters,
 } from "./store.js";
+import {
+  SURFACE_TRAFFIC_MAX_LIMIT,
+  queryCanvasSurfaceTraffic,
+} from "./surface-traffic-store.js";
 
 type TrafficQueryParams = {
   project_id?: string | string[];
@@ -249,6 +253,29 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
       }
       throw error;
     }
+  });
+
+  app.get("/canvases/:id/surface-traffic", async (req, reply) => {
+    const { id: canvasId } = req.params as { id: string };
+    const q = (req.query ?? {}) as { limit?: string };
+    let limit: number | undefined;
+    if (q.limit !== undefined && q.limit !== "") {
+      if (!/^\d+$/.test(String(q.limit).trim())) {
+        return reply.code(400).send({ error: "invalid limit", error_code: "INVALID_QUERY" });
+      }
+      const parsed = Number(q.limit);
+      if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > SURFACE_TRAFFIC_MAX_LIMIT) {
+        return reply.code(400).send({ error: "limit out of range", error_code: "INVALID_QUERY" });
+      }
+      limit = parsed;
+    }
+    const [canvas] = await sql`SELECT id, project_id FROM canvases WHERE id = ${canvasId}`;
+    if (!canvas) return reply.code(404).send({ error: "canvas not found", error_code: "NOT_FOUND" });
+    const projectId = String(canvas.project_id);
+    if (!projectScopeAllows(req.actor?.projectId, projectId)) {
+      return reply.code(403).send({ error: "canvas project mismatch", error_code: PROJECT_MISMATCH });
+    }
+    return queryCanvasSurfaceTraffic(canvasId, projectId, { limit });
   });
 
   app.get("/canvases/:id/traffic", async (req, reply) => {

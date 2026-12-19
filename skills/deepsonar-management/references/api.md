@@ -536,6 +536,7 @@ AgentPack（`deepsonar.agentpack/v1`）是 Web 本地导入/安装格式；当�
 | --- | --- | --- | --- |
 | GET | /projects/:id/traffic-audit-policy | projects:read | 读取项目流量审计策略：启用开关、显式 TLS 解密授权（无策略行 fail-closed 默认关闭，开启后受 `allow_egress` 约束）、授权范围、保留天数与单次/项目存储上限 |
 | PATCH | /projects/:id/traffic-audit-policy | projects:write | 更新项目流量审计策略；仅登记范围不自动开启 TLS 解密，关闭审计时同步关闭解密，变更与 `audit_logs` 同事务提交 |
+| GET | /canvases/:id/surface-traffic | tasks:read | 暴露面树只读脱敏目标流量聚合（仅 `traffic_class=target` 与同项目范围，仅消费具显式公开依据的模板且无来源时只返回粗粒度合计与固定方法枚举 `OTHER`，绝不回写 `canvas_coverage_items`） |
 | GET | /canvases/:id/traffic | tasks:read | 任务视角流量证据：汇总本任务及其子 Job，支持 Burp 风格筛选与多位置搜索，返回 `facets` 分面 |
 | GET | /projects/:id/traffic | tasks:read | 项目视角流量证据：仅本项目任务，无权限时不返回列表、计数或详情 |
 | GET | /traffic-audit | tasks:read | 全局视角流量检索：跨项目聚合但不绕过项目权限，支持 `target_ips`、`egress_ips`、`target_hosts` 等多选筛选 |

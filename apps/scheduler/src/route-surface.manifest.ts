@@ -85,6 +85,7 @@ GET /canvases/:id/delta
 GET /canvases/:id/facts
 GET /canvases/:id/facts/:nodeId
 GET /canvases/:id/facts/summary
+GET /canvases/:id/surface-traffic
 GET /canvases/:id/traffic
 GET /canvases/:id/finding-research
 GET /canvases/:id/nodes/:nodeId
@@ -384,6 +385,7 @@ GET /canvases/{id}/delta
 GET /canvases/{id}/facts
 GET /canvases/{id}/facts/summary
 GET /canvases/{id}/facts/{nodeId}
+GET /canvases/{id}/surface-traffic
 GET /canvases/{id}/traffic
 GET /canvases/{id}/finding-research
 GET /canvases/{id}/messages

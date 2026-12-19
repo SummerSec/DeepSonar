@@ -5,6 +5,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { CoverageItemStatus, CoverageSurfaceKind } from "@deepsonar/shared-types";
 import { sql } from "../../db.js";
+import { PROJECT_MISMATCH, projectScopeAllows } from "../../project-scope.js";
 import { listCoverageFrontier } from "./store.js";
 
 const CoverageQuerySchema = z
@@ -26,9 +27,13 @@ export function registerCanvasCoverageRoutes(app: FastifyInstance): void {
         error_code: "INVALID_QUERY",
       });
     }
-    const [canvas] = await sql<Array<{ id: string }>>`SELECT id FROM canvases WHERE id = ${id}`;
+    const [canvas] = await sql<Array<{ id: string; project_id: string }>>`
+      SELECT id, project_id FROM canvases WHERE id = ${id}`;
     if (!canvas) {
       return reply.code(404).send({ error: "canvas not found", error_code: "CANVAS_NOT_FOUND" });
+    }
+    if (!projectScopeAllows(req.actor?.projectId, String(canvas.project_id))) {
+      return reply.code(403).send({ error: "canvas project mismatch", error_code: PROJECT_MISMATCH });
     }
     const result = await listCoverageFrontier(sql, {
       canvasId: id,

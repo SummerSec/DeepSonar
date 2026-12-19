@@ -489,8 +489,10 @@ transfer 域校验格式、hash、版本/计数、项目 scope、路径与 prove
 - **管理 API**（`/projects/:id/canvases/:canvasId/workspace-snapshots`、`/:snapshotId`、`/:snapshotId/archive`、`/:snapshotId/revoke`）：清单（支持 `kind`、`include_inactive` 并返回 `active_ref_count`/`total_ref_count`）、详情与归档下载共用 `authorizeCanvasWorkspaceSnapshotAccess`（强制 `project_id` + `canvas_id` 同源，`assets:read`/`assets:write` scope）；撤销立即阻止新冻结、provision 挂载与正文下载，响应如实标注 `existing_running_jobs_not_recalled=true`；归档在存在活跃 Job/Attempt 引用时返回 `409 workspace_snapshot_active_refs`。
 - **Control API**：`publish_workspace_snapshot` 支持 `source_baseline`、`build_and_index_cache`、`analysis_context` 三类提案（可选 `toolchain_digest`/`tool_version`），由宿主扫描并打包为确定性 `tar.gz`；命中路径穿越、`symlink`/`hardlink`、凭据文件/内嵌 token 或配额/版本数超限时返回脱敏可修正 `RepairFeedback`，零写入落盘。Hub Intent 通过 `workspace_snapshot_ids` / `workspace_snapshot_id`（及可选 `expected_workspace_snapshot_sha256`）显式冻结精确版本（同类最多 1 个，不自动选最新）；`review`/`verify` 禁止挂载 `analysis_context` 与 `agent` 产出的 `build_and_index_cache`。详见 [SHARED_ASSET_BLOB_STORE.md](../SHARED_ASSET_BLOB_STORE.md#canvas-级只读工作区快照1512)。
 
-### 覆盖前沿与带前提负向 Fact 接口（#1579）
+### 覆盖前沿与暴露面树只读接口（#1579 / #1698）
 
-- **管理只读 API**：`GET /canvases/{id}/coverage`（`tasks:read` 与项目范围校验）按 `status` / `surface_kind` 与 `limit` / `offset` 分页读取 `canvas_coverage_items` 及全画布五态计数汇总。
+- **管理只读 API**：
+  - `GET /canvases/{id}/coverage`（`tasks:read` 与同项目 `projectScopeAllows` 校验）按 `status` / `surface_kind` 与 `limit` / `offset` 分页读取 `canvas_coverage_items` 及全画布五态计数汇总（含 `summary`、`filtered_total` 与当前页 `items`）。
+  - `GET /canvases/{id}/surface-traffic`（`tasks:read` 与同项目校验，#1698）仅读取本画布同项目未软删除的 `traffic_class=target` 记录，仅消费具备显式公开依据的可信路由模板（普通 `canvas_coverage_items` 不赋予公开模板语义；缺少显式公开模板来源时仅返回粗粒度 `unmatched_observations` / `unmatched_summary` 合计）；HTTP 方法按固定标准枚举输出，未知方法一律合并为 `OTHER`；绝不展开未确认路径为叶节点、筛选值或分组键，绝不回写 `canvas_coverage_items` 或泄露原始 query/Header/Cookie/Token/正文。
 - **Control API**：`list_coverage_frontier`（只读）与 `upsert_coverage_items`（事务内行锁迁移、跨画布 `evidence_fact_id` 校验并写 `coverage` 语义事件；均禁止携带 `canvas_id` / `project_id`，`verify`/`report` 系统角色不含写入权限）；`emit_fact` 支持可选严格字段 `preconditions`（身份、角色、环境、请求上下文、阻塞原因、未测维度），非法/空对象返回可修正 `RepairFeedback`，并在 Artifact 与图投影透传。
-- **Plan v2 与完成门**：`CompletionPolicy.convergence_mode` 支持 `reachability`（默认）与 `coverage`（随用户 CAS 锁定）；`coverage` 模式下未清零且预算未耗尽时，Hub `complete` 返回 `coverage_frontier_incomplete` 与固定结构五态汇总（不泄露自由文本，不绕过 `goal_review` 与 `Verify`）。
+- **Plan v2 与完成门**：`CompletionPolicy.convergence_mode` 支持 `reachability`（默认）与 `coverage`（随用户 CAS 锁定）；`coverage` 模式下未清零且预算未耗尽时，Hub `complete` 返回 `coverage_frontier_incomplete` 与固定结构五态汇总（不泄露自由文本，不绕过 `goal_review` 与 `Verify`）。暴露面树视图（前端「研究地图」页签内 `?map=surface`）严格保持只读分层，细粒度权限分裂（仅有 `tasks:read` 无 `findings:read`）时隐藏 Finding 节点与数量，遇撤权或 401/403 立即清空已加载数据并丢弃晚到响应。

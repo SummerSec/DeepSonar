@@ -330,6 +330,7 @@ const ROUTE_SCOPES: Record<string, string> = {
   "GET /audit-logs": "admin",
   "GET /projects/:id/traffic-audit-policy": "projects:read",
   "PATCH /projects/:id/traffic-audit-policy": "projects:write",
+  "GET /canvases/:id/surface-traffic": "tasks:read",
   "GET /canvases/:id/traffic": "tasks:read",
   "GET /projects/:id/traffic": "tasks:read",
   "GET /traffic-audit": "tasks:read",
