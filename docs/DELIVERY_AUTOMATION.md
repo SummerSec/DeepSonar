@@ -33,8 +33,9 @@
   - 人工显式放行重跑（`POST /projects/:id/automation-rules/:ruleId/trigger`）递增 `manual_override_seq` 并保留历史回执不可变，支持 `client_override_key` 失联重放查回。
 - **循环阻断**：自动创建任务的画布记录因果链（`root_trigger_id`、`parent_receipt_id`、`trigger_depth`、`ancestor_rule_ids`）。`allow_automation_chain` 默认关闭；显式启用时强制校验无环、深度上限与因果链累计建单上限。
 
-## 4. 只读基线核对、正交判据与共同阻塞
+## 4. 只读基线核对、正交判据、按源鉴权与共同阻塞
 
-- **材料版本核对（`baseline_status`）**：对比任务冻结的 `expected_baseline` 与实际引用（`report_asset_citations`、`job_shared_asset_versions`、`task.result`），严格区分 `matched`（目录后续上传新版仍保持达标）、`version_mismatch`（同资产旧版缺口）、`object_mismatch`（跨资产同版本号不匹配）、`unverified_missing_version`（历史无版本或无资产身份）与 `unverified_missing_baseline`（未声明基线不代填目录最新版且不阻塞其余条目）。
+- **按数据来源原有权限前置核对**：`GET /projects/:id/delivery-summary` 与 `GET /delivery-summary` 在读取与聚合前分别校验 `projects:read`、`assets:read`、`findings:read` 及平台级权限（项目限定 token 不读取全局 `platform.claims` / `worker_nodes` / `audit_logs`），返回 `source_access` 标记。未获授权的来源跳过 SQL 读取，不得通过文件名、编号、计数、分组或验收理由间接暴露，并在基线/判据说明中明确提示缺少对应权限而非暗示数据不存在。
+- **材料版本核对（`baseline_status`）**：仅使用可核对的实际引用（`report_asset_citations`、`job_shared_asset_versions`）与任务冻结的 `expected_baseline` 对比；任务结果自述 `task.result.proposal.baseline` 仅作为独立展示字段 `declared_baseline`，绝不参与 `matched` 或 `period_compliant` 判定。严格区分 `matched`（目录后续上传新版仍保持达标）、`version_mismatch`（同资产旧版缺口）、`object_mismatch`（跨资产同版本号不匹配）、`unverified_missing_version`（无固定可核对版本引用、缺资产身份或缺少 `assets:read`）与 `unverified_missing_baseline`（未声明基线不代填目录最新版且不阻塞其余条目）。
 - **交付判据（`delivery_verdict`）**：与 `baseline_status` 严格正交，仅依据独立 `task.goal_evaluation`、Finding Verify、`task.result` 与人工等待状态分为 `accepted`、`insufficient_evidence`、`not_satisfied`、`needs_human`、`in_progress`；同版绝不自动计为已验收。
 - **共同平台阻塞归并**：聚合全局暂停领取、Worker 停派、OpenSandbox 探针/熔断、镜像未就绪与磁盘压力等平台阻塞，平台恢复后按任务最新运行状态分列「已恢复推进」与「仍受阻任务」。
