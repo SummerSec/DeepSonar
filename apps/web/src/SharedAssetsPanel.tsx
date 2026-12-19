@@ -53,6 +53,10 @@ function AssetRows({
       setDownloading(null);
     }
   }
+  function focusFile(button: HTMLButtonElement) {
+    button.closest("[data-asset-row]")?.querySelector<HTMLButtonElement>("[data-asset-id]")?.focus({ preventScroll: true });
+  }
+
   if (!assets.length) return null;
   return (
     <div className="divide-y divide-[var(--line)]">
@@ -150,10 +154,16 @@ function AssetRows({
                   确认删除「{asset.logical_key}」？有历史引用时转为归档，否则永久删除，无法撤销。
                 </span>
                 <div className="flex items-center gap-1.5">
-                  <button type="button" disabled={busy} onClick={() => onConfirmDelete(asset)} className="ds-primary-btn h-7 px-2.5 text-[11px] bg-red-600 hover:bg-red-500">
+                  <button type="button" disabled={busy} onClick={event => {
+                    focusFile(event.currentTarget);
+                    onConfirmDelete(asset);
+                  }} className="ds-primary-btn h-7 px-2.5 text-[11px] bg-red-600 hover:bg-red-500">
                     确认删除
                   </button>
-                  <button type="button" disabled={busy} onClick={onCancelDelete} className="ds-chip-btn h-7 px-2.5 text-[11px]">
+                  <button type="button" disabled={busy} onClick={event => {
+                    focusFile(event.currentTarget);
+                    onCancelDelete();
+                  }} className="ds-chip-btn h-7 px-2.5 text-[11px]">
                     取消
                   </button>
                 </div>
@@ -170,8 +180,9 @@ type DirectoryProps = { projectId: string | null; findingId?: string; writable: 
 
 function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
   const platform = projectId === null && !findingId;
-  const [directory, setDirectory] = useState<(AssetWindow & { rangeChanged: boolean }) | null>(null);
-  const { items: assets = [], counts = null, offset = 0 } = directory ?? {};
+  const [directory, setDirectory] = useState<(AssetWindow & { rangeChanged: boolean; awaitingCounts?: boolean }) | null>(null);
+  const { items: assets = [], offset = 0 } = directory ?? {};
+  const counts = directory?.awaitingCounts ? null : directory?.counts ?? null;
   const [policy, setPolicy] = useState<SharedAssetPolicy | null>(null);
   const [policyError, setPolicyError] = useState(false);
   const [filter, setFilter] = useState<SharedAssetFilter>({});
@@ -358,8 +369,20 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
   }
   function deleted(asset: SharedAsset, res: SharedAssetDeleteResult) {
     if (!canUpdate()) return;
+    // 删除已确认。即使随后刷新失败，也不能再展示旧行或用旧统计数描述剩下的文件。
+    request.current++;
     invalidateFile(asset.id);
-    setSelected(null);
+    const active = document.activeElement;
+    const row = active?.closest<HTMLElement>("[data-asset-row]");
+    if (active && row?.dataset.assetRow === asset.id && section.current?.contains(row)) {
+      const neighbor = row.nextElementSibling ?? row.previousElementSibling;
+      focusNext.current = { from: active, id: neighbor?.getAttribute("data-asset-row") ?? undefined };
+    }
+    setSelected(current => current?.asset.id === asset.id ? null : current);
+    setDirectory(current => current && { ...current, items: current.items.filter(item => item.id !== asset.id),
+      rangeChanged: false, awaitingCounts: true });
+    setRetryPage(null);
+    setLoading(true);
     saved(res.mode === "archived" ? "已移出目录，原引用仍可复查。" : `已删除 ${asset.logical_key}。`);
   }
   async function remove(asset: SharedAsset) {
@@ -389,7 +412,7 @@ function AssetDirectory({ projectId, findingId, writable }: DirectoryProps) {
       {retryAt ? <span className="shrink-0 leading-4" title={loadError.message}>
         <span className="block text-[var(--muted)]">已保存</span>刷新失败<span className="sr-only">，仍显示上次加载的结果。</span>
       </span>
-        : <span>{loadError.message}{counts && " 仍显示上次加载的结果。"}</span>}
+        : <span>{loadError.message}{(counts || assets.length > 0) && " 仍显示上次加载的结果。"}</span>}
       {loadError.action && <button type="button" className="ds-chip-btn shrink-0" onClick={event => {
         const row = event.currentTarget.closest("[data-asset-row]");
         (row?.querySelector<HTMLButtonElement>("[data-asset-id]") ?? section.current?.querySelector<HTMLInputElement>(".asset-search input"))?.focus({ preventScroll: true });

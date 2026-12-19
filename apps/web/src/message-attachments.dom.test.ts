@@ -533,3 +533,116 @@ for (const scenario of ["移除", "归档", "隔离", "删除", "迟到的重名
     assert.ok([...document.querySelectorAll("button")].some(button => button.textContent === "上传" && !button.disabled));
   });
 }
+
+for (const scenario of ["取消", "删除首行", "归档末行", "删空", "主动移焦", "刷新失败", "归档后刷新失败", "抽屉删除", "已打开其他文件"]) {
+  test(`目录确认删除时${scenario}，保留其他文件并只读复查`, async t => {
+    const { root } = await renderRoot(t);
+    const { AuthProvider } = await import("./auth.js");
+    const { SharedAssetsPanel } = await import("./SharedAssetsPanel.js");
+    t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
+    const files = (scenario === "删空" ? [0] : [0, 1]).map(i => ({ ...catalogFile(i),
+      scope_type: "platform", project_id: null, finding_id: null }));
+    const target = scenario === "归档末行" ? 1 : 0;
+    const archive = scenario.startsWith("归档");
+    const fail = scenario.endsWith("刷新失败");
+    const pending = deferred<Response>();
+    const writes: string[] = [];
+    let reads = 0;
+    t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+      if (init.method === "DELETE") {
+        writes.push(path);
+        return pending.promise;
+      }
+      const detail = files.find(file => path.endsWith("/" + file.id));
+      if (detail) return Response.json(detail);
+      reads++;
+      if (fail && reads === 2) return new Response(null, { status: 503 });
+      const items = reads === 1 ? files : files.filter((_, i) => i !== target);
+      return Response.json({ items, offset: 0, limit: 50, result_revision: (reads === 1 ? "a" : "b").repeat(64),
+        counts: { exact: items.length, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} } });
+    });
+    await act(async () => root.render(createElement(AuthProvider, { children: createElement(SharedAssetsPanel, { projectId: null }) })));
+    const row = (i: number) => document.querySelector<HTMLButtonElement>(`[data-asset-id="${i}"]`);
+    const search = document.querySelector<HTMLInputElement>(".asset-search input")!;
+    const inspect = async (i: number) => { await act(async () => { row(i)!.focus(); row(i)!.click(); }); };
+    const drawer = scenario === "抽屉删除";
+    if (drawer) await inspect(target);
+    await click(drawer ? "删除" : "删除 " + files[target].logical_key);
+    const cancel = scenario === "取消";
+    const action = [...document.querySelectorAll("button")].find(b => b.textContent === (cancel ? "取消" : "确认删除"))!;
+    await act(async () => { action.focus(); action.click(); });
+    if (cancel) {
+      assert.equal(writes.length, 0);
+      assert.equal(reads, 1);
+      assert.equal(document.activeElement === row(target), true);
+      return;
+    }
+    assert.equal(writes.length, 1);
+    assert.ok(writes[0].endsWith("/shared-assets/" + target));
+    assert.ok(row(target), "结果未确认前不得提前移除");
+    const moved = scenario === "主动移焦";
+    const other = scenario === "已打开其他文件";
+    if (moved) search.focus();
+    if (other) await inspect(1);
+    const focused = document.activeElement;
+    await act(async () => pending.resolve(Response.json({ mode: archive ? "archived" : "deleted" })));
+    assert.equal(reads, 2);
+    assert.equal(!!row(target), false, "已移除的文件不应继续显示在列表中");
+    assert.doesNotMatch(document.body.textContent!, /共 2 个文件/);
+    assert.match(document.body.textContent!, archive ? /原引用仍可复查/ : /已删除/);
+    if (other) assert.ok(document.querySelector('[role="dialog"]'));
+    const expected = other || moved ? focused : drawer || files.length === 1 ? search : row(1 - target);
+    assert.ok(expected && document.activeElement === expected, "焦点应留在当前文件、相邻文件名或搜索框");
+    if (fail) {
+      assert.ok(row(1));
+      await click("重试");
+      assert.equal(reads, 3);
+      assert.match(document.body.textContent!, /共 1 个文件/);
+    }
+    assert.equal(writes.length, 1);
+  });
+}
+
+test("深页删除只复查当前范围，较早的翻页响应和临时错误均不恢复已移除的文件", async t => {
+  const { root } = await renderRoot(t);
+  const { AuthProvider } = await import("./auth.js");
+  const { SharedAssetsPanel } = await import("./SharedAssetsPanel.js");
+  t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
+  const offsets: number[] = [];
+  const old = deferred<Response>();
+  let writes = 0;
+  function page(offset: number, count: number) {
+    const items = Array.from({ length: 50 }, (_, i) => {
+      const index = offset + i;
+      return { ...catalogFile(index + (count === 399 && index >= 100 ? 1 : 0)), scope_type: "platform", project_id: null, finding_id: null };
+    });
+    return Response.json({ items, offset, limit: 50, result_revision: (count === 400 ? "a" : "b").repeat(64),
+      counts: { exact: count, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} } });
+  }
+  t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+    if (init.method === "DELETE") {
+      writes++;
+      return Response.json({ mode: "deleted" });
+    }
+    const offset = Number(new URL(path, "http://127.0.0.1").searchParams.get("offset"));
+    offsets.push(offset);
+    if (offset === 250) return old.promise;
+    if (offsets.length === 8) return new Response(null, { status: 503 });
+    return page(offset, writes ? 399 : 400);
+  });
+  await act(async () => root.render(createElement(AuthProvider, { children: createElement(SharedAssetsPanel, { projectId: null }) })));
+  for (let i = 0; i < 5; i++) await click("加载更多");
+  assert.deepEqual(offsets, [0, 50, 100, 150, 200, 250]);
+  await click("删除 展册/100.txt");
+  await click("确认删除");
+  await act(async () => old.resolve(page(250, 400)));
+  const ids = () => [...document.querySelectorAll<HTMLElement>("[data-asset-row]")].map(el => Number(el.dataset.assetRow));
+  assert.deepEqual(ids(), Array.from({ length: 149 }, (_, i) => i + 101));
+  assert.doesNotMatch(document.body.textContent!, /共 400 个文件/);
+  assert.match(document.body.textContent!, /上次加载/);
+  await click("重试");
+  assert.deepEqual(offsets.slice(6), [100, 150, 100, 150, 200]);
+  assert.deepEqual(ids(), Array.from({ length: 150 }, (_, i) => i + 101));
+  assert.match(document.body.textContent!, /第 101–250 个，共 399 个文件/);
+  assert.equal(writes, 1);
+});
