@@ -11,6 +11,7 @@ import {
   Search,
   TriangleAlert,
 } from "kubai-icons-react";
+import { SearchableSelect } from "../SearchableSelect";
 import type {
   CanvasCoverageResponse,
   CanvasSurfaceTrafficResponse,
@@ -34,6 +35,11 @@ const SURFACE_KIND_OPTIONS: readonly CoverageSurfaceKind[] = [
   "asset",
   "other",
 ];
+
+const SURFACE_KIND_SELECT_OPTIONS = SURFACE_KIND_OPTIONS.map((kind) => ({
+  value: kind,
+  label: COVERAGE_SURFACE_KIND_LABELS[kind],
+}));
 
 export interface SurfaceTreeToolbarProps {
   coverageData: CanvasCoverageResponse | null;
@@ -205,19 +211,16 @@ export function SurfaceTreeToolbar({
           />
         </label>
 
-        <select
+        <SearchableSelect
           value={kindFilter}
-          onChange={(event) => onKindChange(event.target.value as CoverageSurfaceKind | "")}
-          aria-label="按暴露面分类筛选"
+          onChange={(next) => onKindChange(next as CoverageSurfaceKind | "")}
+          options={SURFACE_KIND_SELECT_OPTIONS}
+          placeholder="全部分类"
+          ariaLabel="按暴露面分类筛选"
+          searchable={false}
+          clearable
           className="st-select"
-        >
-          <option value="">全部分类</option>
-          {SURFACE_KIND_OPTIONS.map((kind) => (
-            <option key={kind} value={kind}>
-              {COVERAGE_SURFACE_KIND_LABELS[kind]}
-            </option>
-          ))}
-        </select>
+        />
 
         <label className="st-toggle-label">
           <input
