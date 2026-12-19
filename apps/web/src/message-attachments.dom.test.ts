@@ -534,7 +534,7 @@ for (const scenario of ["移除", "归档", "隔离", "删除", "迟到的重名
   });
 }
 
-for (const scenario of ["取消", "删除首行", "归档末行", "删空", "主动移焦", "刷新失败", "归档后刷新失败", "抽屉删除", "已打开其他文件"]) {
+for (const scenario of ["取消", "按 Esc 取消", "确认默认焦点", "删除首行", "归档末行", "删空", "主动移焦", "刷新失败", "归档后刷新失败", "抽屉删除", "已打开其他文件"]) {
   test(`目录确认删除时${scenario}，保留其他文件并只读复查`, async t => {
     const { root } = await renderRoot(t);
     const { AuthProvider } = await import("./auth.js");
@@ -568,12 +568,18 @@ for (const scenario of ["取消", "删除首行", "归档末行", "删空", "主
     const drawer = scenario === "抽屉删除";
     if (drawer) await inspect(target);
     await click(drawer ? "删除" : "删除 " + files[target].logical_key);
-    const cancel = scenario === "取消";
+    const cancel = scenario === "取消" || scenario === "按 Esc 取消" || scenario === "确认默认焦点";
     const action = [...document.querySelectorAll("button")].find(b => b.textContent === (cancel ? "取消" : "确认删除"))!;
-    await act(async () => { action.focus(); action.click(); });
+    if (scenario === "确认默认焦点") assert.equal(document.activeElement === action, true, "确认操作先聚焦取消");
+    await act(async () => {
+      action.focus();
+      if (scenario === "按 Esc 取消") action.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      else action.click();
+    });
     if (cancel) {
       assert.equal(writes.length, 0);
       assert.equal(reads, 1);
+      assert.doesNotMatch(document.body.textContent!, /确认删除/);
       assert.equal(document.activeElement === row(target), true);
       return;
     }

@@ -2,7 +2,7 @@ import { DownloadSimple, Eye, File, PencilSimple, Trash, X } from "@phosphor-ico
 import { assetFacets } from "@deepsonar/shared-types";
 import { AssetDirectoryFilters } from "./components/AssetDirectoryFilters";
 import { SharedAssetUpload } from "./components/SharedAssetUpload";
-import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
 import { api, AssetReadError, AssetUnavailableError, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPolicy, type SharedAssetFilter } from "./api";
 import { PAGE_SIZE, readAssetWindow, type AssetWindow, type PageAction } from "./shared-asset-directory";
 import { facetText, formatBytes } from "./shared-asset-display";
@@ -10,6 +10,36 @@ import { useAuth } from "./auth";
 import { SharedAssetDetailDrawer } from "./components/SharedAssetDetailDrawer";
 import { usePendingClassification } from "./usePendingClassification";
 import { canAccessAnyScope } from "./permissions";
+
+// 图标不依赖文件状态。切换一行时，其他行直接沿用已有图标。
+const rowIcons = {
+  file: <File size={16} className="shrink-0 text-[var(--muted)]" />,
+  preview: <Eye size={15} />,
+  edit: <PencilSimple size={15} />,
+  download: <DownloadSimple size={15} />,
+  remove: <Trash size={15} />,
+};
+
+const FileSummary = memo(function FileSummary({ asset }: { asset: SharedAsset }) {
+  const summary = asset.labels_json?.summary;
+  const c = asset.classification;
+  const confirmed = assetFacets.map(key => facetText(c[key], c[key].length > 2)).filter(Boolean);
+  const suggestions = assetFacets.map(key => facetText(c.suggestions[key], c.suggestions[key].length > 2)).filter(Boolean);
+  const status = c.pending ? "待识别" : !c.domains.length && !c.suggestions.domains.length ? "领域未确定" : "";
+  const labels = [...confirmed, ...(suggestions.length ? ["建议", ...suggestions] : []), status].filter(Boolean).join(" · ");
+  return <>
+    {summary && (
+      <p className="mt-1 truncate text-[12px] text-[var(--text-secondary,var(--muted))]" title={summary}>
+        {summary}
+      </p>
+    )}
+    {/* 补算完成时只换同一行的分类，避免把下方操作按钮推走。 */}
+    <div className="mt-1 flex min-w-0 items-center gap-3 text-[12px] text-[var(--muted)]">
+      <span className="shrink-0">{formatBytes(Number(asset.bytes))}</span>
+      <span className="truncate" title={labels}>{labels}</span>
+    </div>
+  </>;
+});
 
 function AssetRows({
   assets,
@@ -53,20 +83,15 @@ function AssetRows({
       setDownloading(null);
     }
   }
-  function focusFile(button: HTMLButtonElement) {
+  function focusFile(button: HTMLElement) {
     button.closest("[data-asset-row]")?.querySelector<HTMLButtonElement>("[data-asset-id]")?.focus({ preventScroll: true });
   }
 
+  const warning = useId();
   if (!assets.length) return null;
   return (
     <div className="divide-y divide-[var(--line)]">
       {assets.map((asset) => {
-        const summary = asset.labels_json?.summary;
-        const c = asset.classification;
-        const confirmed = assetFacets.map(key => facetText(c[key], c[key].length > 2)).filter(Boolean);
-        const suggestions = assetFacets.map(key => facetText(c.suggestions[key], c.suggestions[key].length > 2)).filter(Boolean);
-        const status = c.pending ? "待识别" : !c.domains.length && !c.suggestions.domains.length ? "领域未确定" : "";
-        const labels = [...confirmed, ...(suggestions.length ? ["建议", ...suggestions] : []), status].filter(Boolean).join(" · ");
         const confirming = pendingDeleteId === asset.id;
         return (
           <div key={asset.id} data-asset-row={asset.id} className="scroll-my-1 py-3 space-y-2">
@@ -78,66 +103,86 @@ function AssetRows({
                 className="min-w-0 text-left group"
               >
                 <div className="flex min-w-0 items-center gap-2">
-                  <File size={16} className="shrink-0 text-[var(--muted)]" />
-                  <span className="truncate font-mono text-[13px] text-[var(--text)] group-hover:underline" title={asset.logical_key}>
+                  {rowIcons.file}
+                  <span className={`${confirming ? "break-all" : "truncate"} font-mono text-[13px] text-[var(--text)] group-hover:underline`} title={asset.logical_key}>
                     {asset.logical_key}
                   </span>
                   <span className="ds-pill shrink-0 font-mono">v{asset.version}</span>
                 </div>
-                {summary && (
-                  <p className="mt-1 truncate text-[12px] text-[var(--text-secondary,var(--muted))]" title={summary}>
-                    {summary}
-                  </p>
-                )}
-                {/* 补算完成时只换同一行的分类，避免把下方操作按钮推走。 */}
-                <div className="mt-1 flex min-w-0 items-center gap-3 text-[12px] text-[var(--muted)]">
-                  <span className="shrink-0">{formatBytes(Number(asset.bytes))}</span>
-                  <span className="truncate" title={labels}>{labels}</span>
-                </div>
+                {confirming ? <div className="grid">
+                  <div className="invisible col-start-1 row-start-1 min-w-0"><FileSummary asset={asset} /></div>
+                  <span id={warning} className="col-start-1 row-start-1 mt-1 text-[12px] text-[var(--badge-failed)]">
+                    有引用则归档，否则永久删除，无法撤销
+                  </span>
+                </div> : <FileSummary asset={asset} />}
               </button>
               <div className="flex flex-wrap items-center gap-1">
                 {rowError?.id === asset.id && rowError.content}
-                <button
-                  type="button"
-                  title="预览正文"
-                  aria-label={`预览 ${asset.logical_key}`}
-                  onClick={() => onInspect(asset, true)}
-                  className="inline-grid min-h-11 min-w-11 place-items-center rounded-md p-2 text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
-                >
-                  <Eye size={15} />
-                </button>
-                {writable && onEdit && (
+                {confirming && onConfirmDelete && onCancelDelete ? (
+                  <div role="group" aria-label={`删除「${asset.logical_key}」`} aria-describedby={warning}
+                    className="flex items-center gap-1.5" onKeyDown={event => {
+                      if (busy || event.key !== "Escape") return;
+                      event.preventDefault();
+                      event.stopPropagation();
+                      focusFile(event.currentTarget);
+                      onCancelDelete();
+                    }}>
+                    <button type="button" disabled={busy} onClick={event => {
+                      focusFile(event.currentTarget);
+                      onConfirmDelete(asset);
+                    }} className="ds-primary-btn px-2.5 text-[12px] bg-red-600 hover:bg-red-500">
+                      确认删除
+                    </button>
+                    <button type="button" autoFocus disabled={busy} onClick={event => {
+                      focusFile(event.currentTarget);
+                      onCancelDelete();
+                    }} className="ds-chip-btn px-2.5 text-[12px]">
+                      取消
+                    </button>
+                  </div>
+                ) : <>
                   <button
                     type="button"
-                    title="编辑数据"
-                    aria-label={`编辑 ${asset.logical_key}`}
-                    onClick={() => onEdit(asset)}
+                    title="预览正文"
+                    aria-label={`预览 ${asset.logical_key}`}
+                    onClick={() => onInspect(asset, true)}
                     className="inline-grid min-h-11 min-w-11 place-items-center rounded-md p-2 text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
                   >
-                    <PencilSimple size={15} />
+                    {rowIcons.preview}
                   </button>
-                )}
-                <button
-                  type="button"
-                  aria-disabled={!!downloading}
-                  title="下载文件"
-                  aria-label={`下载 ${asset.logical_key}`}
-                  onClick={() => void download(asset)}
-                  className="inline-grid min-h-11 min-w-11 place-items-center rounded-md p-2 text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
-                >
-                  {downloading === asset.id ? <span role="status">下载中…</span> : <DownloadSimple size={15} />}
-                </button>
-                {writable && onRequestDelete && (
+                  {writable && onEdit && (
+                    <button
+                      type="button"
+                      title="编辑数据"
+                      aria-label={`编辑 ${asset.logical_key}`}
+                      onClick={() => onEdit(asset)}
+                      className="inline-grid min-h-11 min-w-11 place-items-center rounded-md p-2 text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+                    >
+                      {rowIcons.edit}
+                    </button>
+                  )}
                   <button
                     type="button"
-                    title="删除数据"
-                    aria-label={`删除 ${asset.logical_key}`}
-                    onClick={() => onRequestDelete(asset)}
-                    className="inline-grid min-h-11 min-w-11 place-items-center rounded-md p-2 text-[var(--muted)] hover:bg-red-400/10 hover:text-[var(--badge-failed)]"
+                    aria-disabled={!!downloading}
+                    title="下载文件"
+                    aria-label={`下载 ${asset.logical_key}`}
+                    onClick={() => void download(asset)}
+                    className="inline-grid min-h-11 min-w-11 place-items-center rounded-md p-2 text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
                   >
-                    <Trash size={15} />
+                    {downloading === asset.id ? <span role="status">下载中…</span> : rowIcons.download}
                   </button>
-                )}
+                  {writable && onRequestDelete && (
+                    <button
+                      type="button"
+                      title="删除数据"
+                      aria-label={`删除 ${asset.logical_key}`}
+                      onClick={() => onRequestDelete(asset)}
+                      className="inline-grid min-h-11 min-w-11 place-items-center rounded-md p-2 text-[var(--muted)] hover:bg-red-400/10 hover:text-[var(--badge-failed)]"
+                    >
+                      {rowIcons.remove}
+                    </button>
+                  )}
+                </>}
               </div>
             </div>
             {downloadError?.versionId === asset.version_id && (
@@ -146,27 +191,6 @@ function AssetRows({
                 {downloadError.error.action === "refresh" && (
                   <button type="button" className="ds-chip-btn" onClick={() => { setDownloadError(null); onRefresh(); }}>刷新目录</button>
                 )}
-              </div>
-            )}
-            {confirming && onConfirmDelete && onCancelDelete && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-400/30 bg-red-400/10 px-3 py-2 text-[12px]">
-                <span className="text-[var(--text)]">
-                  确认删除「{asset.logical_key}」？有历史引用时转为归档，否则永久删除，无法撤销。
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <button type="button" disabled={busy} onClick={event => {
-                    focusFile(event.currentTarget);
-                    onConfirmDelete(asset);
-                  }} className="ds-primary-btn h-7 px-2.5 text-[11px] bg-red-600 hover:bg-red-500">
-                    确认删除
-                  </button>
-                  <button type="button" disabled={busy} onClick={event => {
-                    focusFile(event.currentTarget);
-                    onCancelDelete();
-                  }} className="ds-chip-btn h-7 px-2.5 text-[11px]">
-                    取消
-                  </button>
-                </div>
               </div>
             )}
           </div>
