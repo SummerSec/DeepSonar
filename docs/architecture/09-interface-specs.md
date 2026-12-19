@@ -333,6 +333,7 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 ### 共享资产预览、编辑、删除与发现增强
 
 - **目录**。项目、平台和 Finding 的普通目录只列出 `active` 资产，支持按逻辑键和标签搜索，返回 `metadata_etag`。通用 `GET /shared-assets/:id/preview` 和 `/content` 只读活跃资产的当前版本，要求 `assets:read`。
+- `GET` 和 `PATCH /projects/:id/shared-assets/policy` 返回的 `revision` 均为整数。`platform_enabled` 只管理项目对平台共享文件的访问。未设置或明确关闭时，授权成员仍可直接使用本项目文件的分类建议、筛选、更正与换版，这些操作不改变平台文件设置。
 - **人用筛选（FR-ASSET-004）**。三个目录均接受 `domains`、`kinds`、`platforms` 重复枚举参数，以及指定单个维度的 `unclassified`。同维度取并集、不同维度和关键词取交集。未确定和同一维度具体值不能同时传。先按范围筛选，再分页。列表返回有效集合、`classification.suggestions` 和修订，当前详情另给依据和人工更正。历史预览没有这些字段。
 - **文件详情**。`GET /shared-assets/:id` 要求 `assets:read`，只查当前活跃版元数据和分类依据，返回由版号和规范化标签（含摘要）计算的 `metadata_etag`，不读取原件。分类修订和后台重算不改变该值。`origin` 是资产创建来源，`version_origin` 是当前版本来源。平台文件受原有项目策略限制。 `classification.observations` 含 `format`、`evidence` 和三个维度的数组。格式与依据使用[共享枚举](../../packages/shared-types/src/asset-classification.ts)。`yaml` 表示已解析的 YAML 清单，依据和建议另行判断。文本中的 `delimited_table`、`timestamped_log` 和 `html_page` 分别表示分隔表格、带时间的事件日志和完整网页。前两项只提供资料类型建议，不返回单元格或事件内容。`pending=true` 表示待补算。`observations` 仍可包含上次记录，`suggestions` 的各维度均为空。可按返回的 `revision` 更正。已判超限的文件为 `evidence=limit`，不会因超限本身反复补算。互斥结构同时成立时保留已知格式，`evidence=conflict`。依据不足用 `unknown`。两者都不新增建议，已有人工分类仍有效。
 - **匹配方式**。默认只查有效集合，集合为空即未确定。`match=suggested` 至少要选一个具体分类。在范围、关键词及未确定条件不变的前提下，每个已选维度可由有效值或建议满足，但剔除所有维度均精确命中的文件。

@@ -727,6 +727,40 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     }
   });
 
+  await t.test("项目未配置或已关闭平台文件时，上传后均可直接按分类建议查找", async t => {
+    const owner = randomUUID();
+    await sql`INSERT INTO projects (id, name) VALUES (${owner}, '默认分类')`;
+    actor = { ...internal, projectId: owner };
+    t.after(() => { actor = internal; });
+    const url = `/projects/${owner}/shared-assets`;
+    const policy = url + "/policy";
+    const initial = await app.inject({ method: "GET", url: policy });
+    assert.equal(initial.statusCode, 200);
+    assert.deepEqual(initial.json(), { project_id: owner, platform_enabled: false, revision: 0 });
+
+    const uploaded = await app.inject({ method: "POST", url,
+      headers: { "content-type": "application/octet-stream", "x-asset-key": "guide.md" },
+      payload: Buffer.from("# 展览指南\n\n参观说明") });
+    assert.equal(uploaded.statusCode, 201);
+    const find = async () => {
+      const reply = await app.inject({ method: "GET", url: url + "?kinds=document&match=suggested" });
+      assert.equal(reply.statusCode, 200);
+      assert.deepEqual(reply.json().items.map((item: { id: string }) => item.id), [uploaded.json().id]);
+    };
+    await find();
+    assert.deepEqual((await app.inject({ method: "GET", url: policy })).json(), initial.json());
+    for (const [revision, enabled] of [[1, false], [2, true], [3, false]] as const) {
+      const saved = await app.inject({ method: "PATCH", url: policy, payload: { platform_enabled: enabled } });
+      assert.equal(saved.statusCode, 200);
+      assert.equal(saved.json().platform_enabled, enabled);
+      assert.equal(saved.json().revision, revision);
+      await find();
+      const current = await app.inject({ method: "GET", url: policy });
+      assert.equal(current.statusCode, 200);
+      assert.deepEqual(current.json(), saved.json());
+    }
+  });
+
   await t.test("模拟资料更正前后按用户指定条件查找，建议与精确结果互斥，共用文件只返回原版本一次", async t => {
     t.after(() => { actor = internal; });
     const samples = (await classificationSamples()).filter((row) => row.split === "留出");
