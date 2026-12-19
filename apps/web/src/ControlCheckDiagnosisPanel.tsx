@@ -153,7 +153,15 @@ function ControlCheckThreeDimensionGrid({ diagnosis }: { diagnosis: ControlCheck
           />
           <IntegrityRow
             label="引用记录独立性"
-            value={formatControlCheckCheckState(integrity.distinct_from_primary, "不同可信记录", "复用同一记录（已拦截）", "未核验")}
+            value={
+              integrity.distinct_from_primary === true
+                ? "不同可信记录"
+                : integrity.distinct_from_primary === false
+                  ? "复用同一可信记录（已拦截）"
+                  : (integrity.duplicate_declared_uris?.length ?? 0) > 0
+                    ? "声明引用重复（记录关系未知）"
+                    : "未核验"
+            }
             negative={integrity.distinct_from_primary === false}
           />
           <IntegrityRow

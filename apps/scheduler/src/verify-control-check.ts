@@ -357,6 +357,7 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
         claim_consistent: null,
         observed_content_digests: {},
         reused_artifact_uris: [],
+        duplicate_declared_uris: [],
         identical_observed_sha256s: [],
         error_codes: ["control_source_invalid"],
         reasons: [input.sourceInvalidReason ?? "Fact 节点不存在或无法解析，无法核验对照检查证据。"],
@@ -387,6 +388,7 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
           claim_consistent: null,
           observed_content_digests: {},
           reused_artifact_uris: [],
+          duplicate_declared_uris: [],
           identical_observed_sha256s: [],
           error_codes: [],
           reasons: [`检测到旧契约版本标识（${legacyVersion}），该历史记录生成时尚无对照检查字段；历史 Fact 保持不改写。`],
@@ -410,6 +412,7 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
         claim_consistent: null,
         observed_content_digests: {},
         reused_artifact_uris: [],
+        duplicate_declared_uris: [],
         identical_observed_sha256s: [],
         error_codes: [],
         reasons: ["该 Fact 未提交可选 control_check（无可靠旧契约版本证据时统一归为未记录对照）。"],
@@ -436,6 +439,7 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
         claim_consistent: false,
         observed_content_digests: {},
         reused_artifact_uris: [],
+        duplicate_declared_uris: [],
         identical_observed_sha256s: [],
         error_codes: ["control_check_invalid"],
         reasons: ["已存储的 control_check 不符合严格契约，无法作为有效对照依据。"],
@@ -617,20 +621,34 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
       : "none";
 
   const reusedUris: string[] = [];
+  const duplicateDeclaredUris: string[] = [];
   let distinctFromPrimary: boolean | null = null;
   if (controlRefs.length > 0) {
     for (const ref of controlRefs) {
       const normUri = normalizeControlArtifactUri(ref.uri, input.jobId);
-      const isSameUri = Boolean(normUri && primaryDeclaredUris.has(normUri));
-      if (isSameUri && !reusedUris.includes(ref.uri)) {
-        reusedUris.push(ref.uri);
+      const isVerifiedSameRecord = Boolean(
+        effectiveSourceValid &&
+          normUri &&
+          primaryObservedByNormUri.has(normUri) &&
+          controlObservedByNormUri.has(normUri),
+      );
+      if (isVerifiedSameRecord) {
+        if (!reusedUris.includes(ref.uri)) reusedUris.push(ref.uri);
+      } else if (normUri && primaryDeclaredUris.has(normUri)) {
+        if (!duplicateDeclaredUris.includes(ref.uri)) duplicateDeclaredUris.push(ref.uri);
       }
     }
     if (reusedUris.length > 0) {
       distinctFromPrimary = false;
       pushError(
         "control_artifact_reused_from_primary",
-        `主测试与对照检查指向同一留存记录 URI（${reusedUris.join("、")}），无法视为独立对照附件。`,
+        `主测试与对照检查定位到同一可信留存记录 URI（${reusedUris.join("、")}），已证实复用同一记录。`,
+      );
+    } else if (duplicateDeclaredUris.length > 0) {
+      distinctFromPrimary = null;
+      pushError(
+        "control_declared_uri_duplicated",
+        `主测试与对照检查声明了相同引用 URI（${duplicateDeclaredUris.join("、")}），但来源未核验或留存记录未定位，仅记为声明引用重复，记录关系未知。`,
       );
     } else if (bothFullyObserved) {
       distinctFromPrimary = true;
@@ -687,7 +705,9 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
   const status: ControlCheckDiagnosisStatus = "insufficient_evidence";
   let summary: string;
   if (!integrityReady) {
-    if (reusedUris.length === 0 && observedContentDistinctFromPrimary === false) {
+    if (reusedUris.length === 0 && duplicateDeclaredUris.length > 0) {
+      summary = "主测试与对照声明了相同引用 URI，但来源未核验或留存记录未定位（声明引用重复、记录关系未知），且无独立结论来源（not_attested），保持证据不足。";
+    } else if (reusedUris.length === 0 && observedContentDistinctFromPrimary === false) {
       summary = "对照留存附件与主测试为不同记录，但两边宿主实测字节相同，内容相同不证明独立执行；当前保持证据不足（not_attested）。";
     } else if (effectiveSourceValid && retainedBytesVerified && revisionMatched === true && !bothFullyObserved) {
       summary = "主测试或对照缺少全部可定位留存附件（未覆盖全部字节，无法核验引用记录独立性与全部实测字节差异），且无独立结论来源（not_attested），保持证据不足。";
@@ -715,6 +735,7 @@ export function diagnoseControlCheck(input: DiagnoseControlCheckInput): ControlC
       claim_consistent: claimConsistent,
       observed_content_digests: observedDigests,
       reused_artifact_uris: reusedUris,
+      duplicate_declared_uris: duplicateDeclaredUris,
       identical_observed_sha256s: identicalObservedShas,
       error_codes: errorCodes,
       reasons,

@@ -74,6 +74,7 @@ function makeDiagnosis(
       claim_consistent: recorded ? true : null,
       observed_content_digests: {},
       reused_artifact_uris: [],
+      duplicate_declared_uris: [],
       identical_observed_sha256s: [],
       error_codes: [],
       reasons: [],
@@ -121,6 +122,7 @@ test("FindingControlCheckPanel 按确认依据 Fact 展示复用拦截与版本�
       claim_consistent: false,
       observed_content_digests: {},
       reused_artifact_uris: ["jobs/job-1/attempts/att-1/primary.txt"],
+      duplicate_declared_uris: [],
       identical_observed_sha256s: ["b".repeat(64)],
       error_codes: [
         "control_artifact_reused_from_primary",
@@ -179,10 +181,10 @@ test("FindingControlCheckPanel 按确认依据 Fact 展示复用拦截与版本�
   assert.match(html, /2 条确认依据 Fact/);
   assert.match(html, /证据不足/);
   assert.match(html, /未记录对照/);
-  assert.match(html, /复用主测试同一留存记录/);
+  assert.match(html, /复用主测试同一可信留存记录/);
   assert.match(html, /对照声明修订版与冻结修订版不一致/);
   assert.match(html, /对照声明与实际结果或主测试结论矛盾/);
-  assert.match(html, /复用同一记录（已拦截）/);
+  assert.match(html, /复用同一可信记录（已拦截）/);
   assert.ok(html.includes(CONTROL_CHECK_EXECUTION_ASSURANCE_LABEL));
   assert.equal(detail.finding.verify_status, "confirmed");
 });
@@ -199,6 +201,7 @@ test("ControlCheckDiagnosisPanel 严格区分「空主附件/部分实测」「�
       claim_consistent: true,
       observed_content_digests: {},
       reused_artifact_uris: [],
+      duplicate_declared_uris: [],
       identical_observed_sha256s: [],
       error_codes: ["control_evidence_unreadable"],
       reasons: ["对照留存附件当前不可读或超出读取预算（evidence_unavailable）。"],
@@ -221,6 +224,7 @@ test("ControlCheckDiagnosisPanel 严格区分「空主附件/部分实测」「�
       claim_consistent: true,
       observed_content_digests: { "jobs/job-1/attempts/att-1/control-copy.txt": "c".repeat(64) },
       reused_artifact_uris: [],
+      duplicate_declared_uris: [],
       identical_observed_sha256s: ["c".repeat(64)],
       error_codes: ["control_artifact_content_identical"],
       reasons: ["对照留存附件与主测试为不同记录，但两边宿主实测字节摘要相同，内容相同不证明独立执行。"],
@@ -238,4 +242,26 @@ test("ControlCheckDiagnosisPanel 严格区分「空主附件/部分实测」「�
   const htmlAllDistinct = render(createElement(ControlCheckDiagnosisPanel, { diagnosis: allDistinct }));
   assert.match(htmlAllDistinct, /引用记录独立性<\/dt><dd[^>]*>不同可信记录<\/dd>/);
   assert.match(htmlAllDistinct, /实测字节差异性<\/dt><dd[^>]*>全部附件实测字节均不同<\/dd>/);
+
+  // 场景 D：空留存或来源未核验且声明同一 URI → 仅显示「声明引用重复（记录关系未知）」，绝不误报「复用同一可信记录（已拦截）」
+  const duplicateDeclaredUnlocated = makeDiagnosis("insufficient_evidence", {
+    retained_integrity: {
+      retained_bytes_verified: false,
+      revision_matched: true,
+      distinct_from_primary: null,
+      observed_content_distinct_from_primary: null,
+      observed_byte_coverage: "none",
+      claim_consistent: true,
+      observed_content_digests: {},
+      reused_artifact_uris: [],
+      duplicate_declared_uris: ["jobs/job-1/attempts/att-1/phantom.txt"],
+      identical_observed_sha256s: [],
+      error_codes: ["control_evidence_unreadable", "control_declared_uri_duplicated"],
+      reasons: ["主测试与对照检查声明了相同引用 URI，但来源未核验或留存记录未定位，记录关系未知。"],
+    },
+  });
+  const htmlDupDeclared = render(createElement(ControlCheckDiagnosisPanel, { diagnosis: duplicateDeclaredUnlocated }));
+  assert.match(htmlDupDeclared, /引用记录独立性<\/dt><dd[^>]*>声明引用重复（记录关系未知）<\/dd>/);
+  assert.match(htmlDupDeclared, /声明引用重复（未定位可信记录）/);
+  assert.doesNotMatch(htmlDupDeclared, /复用同一可信记录（已拦截）|复用主测试同一可信留存记录/);
 });

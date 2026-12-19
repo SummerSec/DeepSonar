@@ -452,6 +452,47 @@ test("反例 1：主测试与对照复用同一留存附件（同 URI、前缀�
     assert.equal(diagSourceInvalid.retained_integrity.distinct_from_primary, null);
     assert.equal(diagSourceInvalid.retained_integrity.observed_content_distinct_from_primary, null);
     assert.equal(diagSourceInvalid.retained_integrity.observed_byte_coverage, "none");
+
+    // 1h. 反向误报防护：空留存（两边文件均不存在/未定位）但声明同一不存在 URI →
+    //     仅报 control_declared_uri_duplicated（声明引用重复），记录关系仍为 null（未知），绝不误报 control_artifact_reused_from_primary
+    const phantomUri = `jobs/${JOB_ID}/attempts/${ATTEMPT_ID}/nonexistent-phantom.txt`;
+    const diagPhantomSameUri = diagnoseControlCheck({
+      verification: {
+        ...sameUriVerification,
+        artifact_refs: [{ uri: phantomUri, sha256: hash }],
+        control_check: {
+          ...sameUriVerification.control_check,
+          artifact_refs: [{ uri: phantomUri, sha256: hash }],
+        },
+      },
+      expectedSubjectRevision: "app@rev-1",
+      jobId: JOB_ID,
+      sourceValid: true,
+      primaryObservedDigests: {},
+      controlRetained: { observed: {}, readable: false, reason: "evidence_unavailable" },
+    });
+    assert.equal(diagPhantomSameUri.status, "insufficient_evidence");
+    assert.equal(diagPhantomSameUri.retained_integrity.distinct_from_primary, null);
+    assert.deepEqual(diagPhantomSameUri.retained_integrity.reused_artifact_uris, []);
+    assert.deepEqual(diagPhantomSameUri.retained_integrity.duplicate_declared_uris, [phantomUri]);
+    assert.ok(diagPhantomSameUri.retained_integrity.error_codes.includes("control_declared_uri_duplicated"));
+    assert.ok(!diagPhantomSameUri.retained_integrity.error_codes.includes("control_artifact_reused_from_primary"));
+
+    // 1i. 反向误报防护：来源未核验（sourceValid=false）且声明同一 URI →
+    //     同样只记声明引用重复，记录关系保持 null，绝不误报已证实复用
+    const diagInvalidSourceSameUri = diagnoseControlCheck({
+      verification: sameUriVerification,
+      expectedSubjectRevision: "app@rev-1",
+      jobId: JOB_ID,
+      sourceValid: false,
+      primaryObservedDigests: primary1.observed,
+      controlRetained: control1,
+    });
+    assert.equal(diagInvalidSourceSameUri.retained_integrity.distinct_from_primary, null);
+    assert.deepEqual(diagInvalidSourceSameUri.retained_integrity.reused_artifact_uris, []);
+    assert.equal(diagInvalidSourceSameUri.retained_integrity.duplicate_declared_uris.length, 1);
+    assert.ok(diagInvalidSourceSameUri.retained_integrity.error_codes.includes("control_declared_uri_duplicated"));
+    assert.ok(!diagInvalidSourceSameUri.retained_integrity.error_codes.includes("control_artifact_reused_from_primary"));
   } finally {
     await fsFixture.cleanup();
   }

@@ -57,6 +57,7 @@ export type ControlCheckErrorCode =
   | "control_digest_mismatch"
   | "control_revision_mismatch"
   | "control_artifact_reused_from_primary"
+  | "control_declared_uri_duplicated"
   | "control_artifact_content_identical"
   | "control_claim_contradicted";
 
@@ -91,7 +92,10 @@ export interface ControlCheckRetainedIntegrity {
   observed_byte_coverage: ControlCheckObservedByteCoverage;
   claim_consistent: boolean | null;
   observed_content_digests: Record<string, string>;
+  /** 两边均已可信定位且指向同一留存记录的 URI。 */
   reused_artifact_uris: string[];
+  /** 仅声明 URI 重复、但来源未核验或留存记录未定位的 URI（记录关系保持未知）。 */
+  duplicate_declared_uris: string[];
   identical_observed_sha256s: string[];
   error_codes: ControlCheckErrorCode[];
   reasons: string[];
