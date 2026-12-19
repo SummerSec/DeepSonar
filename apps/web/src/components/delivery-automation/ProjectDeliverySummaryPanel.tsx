@@ -552,6 +552,16 @@ function DeliverySummaryRow({
               <span className="da-mono">{item.declared_baseline}</span>
             </div>
           )}
+          {item.context_asset_bindings && item.context_asset_bindings.length > 0 && (
+            <div>
+              <strong>其他运行挂载背景（不参与基线达标匹配）：</strong>
+              <span className="da-mono">
+                {item.context_asset_bindings
+                  .map((b) => `${b.logical_key ?? b.asset_id ?? "资产"} ${b.version_label ?? ""}`.trim())
+                  .join("、")}
+              </span>
+            </div>
+          )}
           <div>
             <strong>交付判据说明：</strong>
             <span>{item.verdict_reason}</span>
