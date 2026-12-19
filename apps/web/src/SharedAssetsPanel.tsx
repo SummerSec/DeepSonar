@@ -119,8 +119,9 @@ function AssetRows({
               <div className="flex flex-wrap items-center gap-1">
                 {rowError?.id === asset.id && rowError.content}
                 {confirming && onConfirmDelete && onCancelDelete ? (
+                  // 保留原来四个操作和三处间隔的宽度，原位再点一次落在“取消”。
                   <div role="group" aria-label={`删除「${asset.logical_key}」`} aria-describedby={warning}
-                    className="flex items-center gap-1.5" onKeyDown={event => {
+                    className="flex w-[11.75rem] max-w-full flex-wrap items-center justify-end gap-1.5" onKeyDown={event => {
                       if (busy || event.key !== "Escape") return;
                       event.preventDefault();
                       event.stopPropagation();
