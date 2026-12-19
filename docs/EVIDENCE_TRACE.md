@@ -43,12 +43,12 @@ Web 默认把 unverified 表达为已记录且未经人工确认，verifying 仅
 
 ## 对照检查观察模式（#1697）
 
-`VerificationEvidence` 可选携带 `control_check`（[verification-control-check.ts](../packages/shared-types/src/verification-control-check.ts)，严格 `.strict()`，不接受 `proof_path`；非法载荷返回字段级可修正 `RepairFeedback`，不结束 Job）。合法载荷随 Fact 原样存入不可变事件/画布节点与 Artifact 扩展（`verification.control_check`），并在 Verify Prompt 中只读投影且标明 `mode=observation` 与 `execution_assurance=not_attested`。
+`VerificationEvidence` 可选携带 `control_check`（[verification-control-check.ts](../packages/shared-types/src/verification-control-check.ts)，严格 `.strict()`，不接受 `proof_path`；非法载荷返回字段级可修正 `RepairFeedback`，不结束 Job）。首期保持纯人工只读诊断，不注入 Verify 模型上下文，也不修改角色提交引导或确认门禁行为。
 
 `GET /findings/:id/evidence-trace`（逐 Fact）、`GET /findings/:id` 与 `GET /canvases/:id/facts/:nodeId` 在共享 8 MiB 预算内计算只读三维诊断 `control_check_diagnosis`（[verify-control-check.ts](../apps/scheduler/src/verify-control-check.ts)）：
 
 1. **材料声明（`material_claim`）**：原样呈现 Agent 提交的 `subject_revision`、`steps`、`expected`、`actual`、`exit_code`、`expected_exit_code`、`artifact_refs`、`limitations` 与声称 `outcome`，不将其视为宿主实证。
-2. **留存附件完整性（`retained_integrity`）**：复用 `inspectFactRetainedEvidence` 在宿主侧重读真实留存字节与 manifest SHA-256；校验来源 Job/Attempt/Artifact 有效且与 Finding 原始产出 Job 独立；校验 `subject_revision` 与冻结修订版一致；按归一化 URI（消除 `jobs/<jobId>/` 前缀变体）与归一化 SHA-256 严格拦截主测试与对照复用同一附件；检测退出码、HTTP 状态码、否定预期与主/对照结论的声明矛盾。
-3. **独立结论与执行保证（`status` + `execution_assurance`）**：输出五态只读状态（`control_supports`、`control_refutes`、`insufficient_evidence`、`unrecorded`、`legacy_unrecorded`）。无可靠旧契约版本证据时一律标 `unrecorded`，不按时间或缺失字段猜测 `legacy_unrecorded`，绝不改写历史不可变 Fact。即使留存字节核验通过且声明自洽，`execution_assurance` 仍恒为 `not_attested`，不构成宿主执行认证，也不阻断既有 `evaluateConfirmGate`。
+2. **留存附件完整性（`retained_integrity`）**：复用 `inspectFactRetainedEvidence` 在宿主侧重读真实留存字节与 manifest SHA-256；校验来源 Job/Attempt/Artifact 有效且与 Finding 原始产出 Job 独立；校验 `subject_revision` 与冻结修订版一致；区分「同 URI 复用同一留存记录」与「不同路径但实测字节摘要一致（缺乏字节差异）」；检测退出码、HTTP 状态码、否定预期与主/对照结论的声明矛盾。
+3. **独立结论与执行保证（`status` + `execution_assurance`）**：无可靠旧契约版本证据时一律标 `unrecorded`，不按时间或缺失字段猜测 `legacy_unrecorded`，绝不改写历史不可变 Fact。在缺少独立宿主执行结论来源前，即使留存字节核验通过且声明自洽，诊断结论恒保持 `insufficient_evidence` 且 `execution_assurance` 恒为 `not_attested`，绝不将提交方自报 `outcome` 升格为独立对照结论，也不阻断既有 `evaluateConfirmGate`。
 
 本片在观察模式运行，真实模型假阳性下降率收益保持 `unknown`。

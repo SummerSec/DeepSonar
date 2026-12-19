@@ -234,7 +234,7 @@ Finding 记录保持不可变历史真相：重复仅体现在查询与计数口
 
 ### 证据追踪诊断修复
 
-`GET /findings/:id/evidence-trace` 与详情诊断逐 Fact 增加 `execution_assurance: not_attested`、`runtime_claim_structured`、`retained_bytes_verified`，且 `runtime_proof=false`、`replay.kind=evidence_integrity_check`（不执行命令），详见[证据追踪](../EVIDENCE_TRACE.md)。同时 `GET /findings/:id/evidence-trace`、`GET /findings/:id` 与 `GET /canvases/:id/facts/:nodeId` 返回观察模式只读三维诊断 `control_check_diagnosis`（拆分 `material_claim`、`retained_integrity` 与 `execution_assurance: "not_attested"`，严格拦截主测试与对照复用同 URI/同 SHA-256 附件、版本不符、非独立来源与声明矛盾，不阻断确认硬门，详见[对照检查观察模式](../EVIDENCE_TRACE.md#对照检查观察模式1697)）。`plan_gap` 的 `supplementation_execution` 只读提供单次补证状态、来源与独立 `source_sha256`，不改判据授权摘要或已见引用，Agent 报告的 blocker 类别不认证环境条件，见[Plan 执行投影](../PLAN_GAP_PROJECTION.md#一次补证的执行投影)。
+`GET /findings/:id/evidence-trace` 与详情诊断逐 Fact 增加 `execution_assurance: not_attested`、`runtime_claim_structured`、`retained_bytes_verified`，且 `runtime_proof=false`、`replay.kind=evidence_integrity_check`（不执行命令），详见[证据追踪](../EVIDENCE_TRACE.md)。同时 `GET /findings/:id/evidence-trace`、`GET /findings/:id` 与 `GET /canvases/:id/facts/:nodeId` 返回纯人工只读三维诊断 `control_check_diagnosis`（拆分 `material_claim`、`retained_integrity` 与 `execution_assurance: "not_attested"`；首期不进 Verify Prompt、不改角色引导与确认硬门，无独立结论来源时结论恒保持 `insufficient_evidence`，详见[对照检查观察模式](../EVIDENCE_TRACE.md#对照检查观察模式1697)）。`plan_gap` 的 `supplementation_execution` 只读提供单次补证状态、来源与独立 `source_sha256`，不改判据授权摘要或已见引用，Agent 报告的 blocker 类别不认证环境条件，见[Plan 执行投影](../PLAN_GAP_PROJECTION.md#一次补证的执行投影)。
 
 ### Finding 操作员见证身份与强关系接口（#819）
 
