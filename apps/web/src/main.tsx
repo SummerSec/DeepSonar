@@ -17,6 +17,7 @@ import "./forms-settings.css";
 import "./traffic-audit.css";
 import "./interactions.css";
 import "./ux-hierarchy.css";
+import "./components/delivery-automation/delivery-automation.css";
 
 applyEffect(readEffect());
 installTouchLight();
