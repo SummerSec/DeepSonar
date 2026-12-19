@@ -101,6 +101,7 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 | **tailwindcss** / **@tailwindcss/vite** | https://github.com/tailwindlabs/tailwindcss | `4.3.3` | 原子化样式系统与 Vite 集成插件 | `MIT` |
 | **motion** | https://github.com/motiondivision/motion | `15.0.2` | 界面状态过渡动效 | `MIT` |
 | **@phosphor-icons/react** | https://github.com/phosphor-icons/react | `2.1.10` | 界面矢量图标集 | `MIT` |
+| **kubai-icons-react** | https://www.npmjs.com/package/kubai-icons-react | `0.23.1` | 界面动效矢量图标集 | `MIT` |
 | **html-to-image** | https://github.com/bubkoo/html-to-image | `1.11.13` | Canvas / 视图导出为图片 | `MIT` |
 | **@fontsource-variable/noto-sans-sc** / **@fontsource/noto-sans-mono** | https://github.com/fontsource/font-files | `5.3.0` | 内置思源黑体与等宽字体资源 | `OFL-1.1` |
 

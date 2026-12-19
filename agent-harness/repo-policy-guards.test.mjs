@@ -539,6 +539,16 @@ test("依赖新鲜度 CLI --strict 对缺文件/解析失败/空报告必须失�
     writeFileSync(path.join(temp, "pnpm-workspace.yaml"), "packages:\n  - \"packages/*\"\n", "utf8");
     writeFileSync(path.join(temp, ".npmrc"), "@corp-private:registry=https://npm.internal.invalid/\n", "utf8");
     writeFileSync(
+      path.join(temp, "THIRD_PARTY_NOTICES.md"),
+      [
+        "## 二、核心应用直接依赖",
+        "| 包名 | 上游仓库 | 当前版本 | 用途 | 许可证 |",
+        "| --- | --- | --- | --- | --- |",
+        "| **public-ok** | https://github.com/example/public-ok | `1.2.3` | test | `MIT` |",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
       path.join(temp, "package.json"),
       JSON.stringify({ name: "fixture-root", private: true, devDependencies: { "public-ok": "^1.2.3" } }),
       "utf8",
@@ -550,6 +560,7 @@ test("依赖新鲜度 CLI --strict 对缺文件/解析失败/空报告必须失�
         name: "@fixture/app",
         dependencies: {
           "@corp-private/secret-sdk": "1.0.0",
+          "@private-on-npmjs/integrity-only": "1.0.0",
           "@ghost/unlisted": "2.0.0",
           "@fixture/internal": "workspace:*",
         },
@@ -578,11 +589,16 @@ test("依赖新鲜度 CLI --strict 对缺文件/解析失败/空报告必须失�
         "      '@corp-private/secret-sdk':",
         "        specifier: 1.0.0",
         "        version: 1.0.0",
+        "      '@private-on-npmjs/integrity-only':",
+        "        specifier: 1.0.0",
+        "        version: 1.0.0",
         "packages:",
         "  'public-ok@1.2.3':",
         "    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==}",
         "  '@corp-private/secret-sdk@1.0.0':",
         "    resolution: {integrity: sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB==}",
+        "  '@private-on-npmjs/integrity-only@1.0.0':",
+        "    resolution: {integrity: sha512-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC==}",
       ].join("\n"),
       "utf8",
     );
@@ -597,6 +613,7 @@ test("依赖新鲜度 CLI --strict 对缺文件/解析失败/空报告必须失�
       npmOnly: true,
       strict: true,
       fetchImpl: mockFetch,
+      env: {},
     });
     assert.deepEqual(requestedUrls, ["https://registry.npmjs.org/public-ok/latest"]);
     assert.equal(exitCode, 1, "strict mode must fail when unverified-source packages remain");
@@ -604,9 +621,27 @@ test("依赖新鲜度 CLI --strict 对缺文件/解析失败/空报告必须失�
     assert.equal(byName.get("public-ok")?.status, "current");
     assert.equal(byName.get("@corp-private/secret-sdk")?.status, "unverified-source");
     assert.equal(byName.get("@corp-private/secret-sdk")?.skipReason, "non-public-registry");
+    assert.equal(byName.get("@private-on-npmjs/integrity-only")?.status, "unverified-source");
+    assert.equal(byName.get("@private-on-npmjs/integrity-only")?.skipReason, "unverified-public-provenance");
     assert.equal(byName.get("@ghost/unlisted")?.status, "unverified-source");
     assert.equal(byName.get("@ghost/unlisted")?.skipReason, "missing-in-lockfile");
     assert.equal(byName.has("@leak/never-query"), false);
+
+    // 4. 环境变量 NPM_CONFIG_REGISTRY 覆盖为非公共 registry 时，即使已登记包也必须零外发
+    const envRequestedUrls = [];
+    const envCheck = await runFreshnessCheck({
+      rootDir: temp,
+      npmOnly: true,
+      strict: true,
+      fetchImpl: async (url) => {
+        envRequestedUrls.push(String(url));
+        return { ok: true, status: 200, text: async () => JSON.stringify({ version: "1.2.3" }) };
+      },
+      env: { NPM_CONFIG_REGISTRY: "https://mirror.internal.invalid/" },
+    });
+    assert.deepEqual(envRequestedUrls, []);
+    assert.equal(envCheck.exitCode, 1);
+    assert.equal(envCheck.report.npm.find((r) => r.package === "public-ok")?.skipReason, "non-public-registry");
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }

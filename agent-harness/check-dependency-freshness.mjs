@@ -226,23 +226,58 @@ function normalizeRegistryOrigin(rawUrl) {
   }
 }
 
-/** 解析根 `.npmrc` 的默认 registry 与 `@scope:registry` 映射。 */
-export function parseNpmrcRegistries(rootDir) {
+/** 提取 `THIRD_PARTY_NOTICES.md` 第二节声明的公开第三方 npm 包名集合（仅接受带公开 https 上游地址的行）。 */
+export function parseThirdPartyPublicNpmPackages(markdown) {
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  let inSection = false;
+  const names = new Set();
+  for (const line of lines) {
+    if (/^##\s+二、/.test(line)) {
+      inSection = true;
+      continue;
+    }
+    if (inSection && /^##\s+/.test(line)) break;
+    if (!inSection) continue;
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("|")) continue;
+    const cells = trimmed.split("|").map((c) => c.trim()).filter(Boolean);
+    if (cells.length < 2 || !/^https:\/\/\S+/i.test(cells[1])) continue;
+    for (const match of cells[0].matchAll(/\*\*([^*]+)\*\*/g)) {
+      const pkg = match[1].trim();
+      if (/^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/i.test(pkg)) names.add(pkg);
+    }
+  }
+  return names;
+}
+
+/** 解析根 `.npmrc` 与环境变量的默认 registry 及 `@scope:registry` 映射。 */
+export function parseNpmrcRegistries(rootDir, env = process.env) {
   const npmrcPath = path.join(rootDir, ".npmrc");
   const result = { defaultRegistry: PUBLIC_NPM_REGISTRY_ORIGIN, scopedRegistries: new Map() };
-  if (!existsSync(npmrcPath)) return result;
-  for (const rawLine of readFileSync(npmrcPath, "utf8").replace(/\r\n/g, "\n").split("\n")) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#") || line.startsWith(";")) continue;
-    const eqIdx = line.indexOf("=");
-    if (eqIdx === -1) continue;
-    const key = line.slice(0, eqIdx).trim();
-    const value = line.slice(eqIdx + 1).trim();
-    if (key === "registry") {
-      result.defaultRegistry = normalizeRegistryOrigin(value);
-    } else if (/^@[^/:]+:registry$/i.test(key)) {
-      const scope = key.slice(0, key.indexOf(":")).toLowerCase();
-      result.scopedRegistries.set(scope, normalizeRegistryOrigin(value));
+  if (existsSync(npmrcPath)) {
+    for (const rawLine of readFileSync(npmrcPath, "utf8").replace(/\r\n/g, "\n").split("\n")) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#") || line.startsWith(";")) continue;
+      const eqIdx = line.indexOf("=");
+      if (eqIdx === -1) continue;
+      const key = line.slice(0, eqIdx).trim();
+      const value = line.slice(eqIdx + 1).trim();
+      if (key === "registry") {
+        result.defaultRegistry = normalizeRegistryOrigin(value);
+      } else if (/^@[^/:]+:registry$/i.test(key)) {
+        const scope = key.slice(0, key.indexOf(":")).toLowerCase();
+        result.scopedRegistries.set(scope, normalizeRegistryOrigin(value));
+      }
+    }
+  }
+  for (const [rawKey, rawVal] of Object.entries(env ?? {})) {
+    if (typeof rawVal !== "string" || !rawVal.trim()) continue;
+    const lowerKey = rawKey.toLowerCase();
+    if (lowerKey === "npm_config_registry") {
+      result.defaultRegistry = normalizeRegistryOrigin(rawVal);
+    } else if (/^npm_config_@[^/:]+:registry$/i.test(lowerKey)) {
+      const scope = lowerKey.slice("npm_config_".length, lowerKey.lastIndexOf(":"));
+      result.scopedRegistries.set(scope, normalizeRegistryOrigin(rawVal));
     }
   }
   return result;
@@ -290,7 +325,7 @@ export function discoverDeclaredWorkspaceImporters(rootDir) {
   return { importers: importers.sort(), error: null };
 }
 
-function isPublicNpmResolution(pkgName, resolvedVersion, lockPackages, npmrc) {
+function isPublicNpmResolution(pkgName, resolvedVersion, lockPackages, npmrc, declaredPublicPackages) {
   if (!resolvedVersion || NON_REGISTRY_SPEC_RE.test(resolvedVersion)) {
     return { ok: false, reason: "non-registry-specifier" };
   }
@@ -310,19 +345,25 @@ function isPublicNpmResolution(pkgName, resolvedVersion, lockPackages, npmrc) {
   if (resolution.type || resolution.directory || resolution.repo || resolution.commit) {
     return { ok: false, reason: "non-registry-resolution" };
   }
+  if (typeof resolution.integrity !== "string" || !/^sha(?:512|384|256|1)-/.test(resolution.integrity)) {
+    return { ok: false, reason: "missing-lock-integrity" };
+  }
   if (typeof resolution.tarball === "string") {
     if (normalizeRegistryOrigin(resolution.tarball) !== PUBLIC_NPM_REGISTRY_ORIGIN) {
       return { ok: false, reason: "non-public-tarball" };
     }
+    return { ok: true, reason: null };
   }
-  if (typeof resolution.integrity !== "string" || !/^sha(?:512|384|256|1)-/.test(resolution.integrity)) {
-    return { ok: false, reason: "missing-lock-integrity" };
+  // 无显式公共 tarball URL 时，仅凭 integrity 不能证明包名可公开（可能是公共 registry 上的私有包
+  // 或用户/环境级 registry 覆盖）；必须由仓库 THIRD_PARTY_NOTICES.md 显式登记公开上游地址才允许外发查询。
+  if (declaredPublicPackages.has(pkgName)) {
+    return { ok: true, reason: null };
   }
-  return { ok: true, reason: null };
+  return { ok: false, reason: "unverified-public-provenance" };
 }
 
-/** 收集工作区声明依赖，按 `pnpm-lock.yaml` 与 `.npmrc` 区分公共 npm 与未验证/私有来源。 */
-export function collectDeclaredNpmPackages(rootDir) {
+/** 收集工作区声明依赖，按 `pnpm-lock.yaml`、`.npmrc`/环境变量与 `THIRD_PARTY_NOTICES.md` 区分公共 npm 与未验证/私有来源。 */
+export function collectDeclaredNpmPackages(rootDir, env = process.env) {
   const errors = [];
   const ws = discoverDeclaredWorkspaceImporters(rootDir);
   if (ws.error) return { packages: [], errors: [ws.error] };
@@ -338,7 +379,12 @@ export function collectDeclaredNpmPackages(rootDir) {
     return { packages: [], errors: [`pnpm-lock.yaml 解析失败：${err instanceof Error ? err.message : String(err)}`] };
   }
 
-  const npmrc = parseNpmrcRegistries(rootDir);
+  const noticesPath = path.join(rootDir, "THIRD_PARTY_NOTICES.md");
+  const declaredPublicPackages = existsSync(noticesPath)
+    ? parseThirdPartyPublicNpmPackages(readFileSync(noticesPath, "utf8"))
+    : new Set();
+
+  const npmrc = parseNpmrcRegistries(rootDir, env);
   const lockImporters = lockDoc?.importers ?? {};
   const lockPackages = lockDoc?.packages ?? {};
   const collected = new Map();
@@ -366,7 +412,7 @@ export function collectDeclaredNpmPackages(rootDir) {
           ? { ok: false, reason: "non-registry-specifier" }
           : !resolvedVersion
             ? { ok: false, reason: "missing-in-lockfile" }
-            : isPublicNpmResolution(name, resolvedVersion, lockPackages, npmrc);
+            : isPublicNpmResolution(name, resolvedVersion, lockPackages, npmrc, declaredPublicPackages);
 
         if (!collected.has(name)) {
           collected.set(name, { name, declared: new Set(), publicVerified: true, skipReasons: new Set() });
@@ -450,6 +496,7 @@ export async function runFreshnessCheck({
   pypiOnly = false,
   strict = false,
   fetchImpl = globalThis.fetch,
+  env = process.env,
 } = {}) {
   const resolvedRoot = rootDir
     ? path.resolve(rootDir)
@@ -491,7 +538,7 @@ export async function runFreshnessCheck({
   }
 
   if (!pypiOnly) {
-    const npmCollected = collectDeclaredNpmPackages(resolvedRoot);
+    const npmCollected = collectDeclaredNpmPackages(resolvedRoot, env);
     report.errors.push(...npmCollected.errors);
     if (npmCollected.errors.length === 0 && npmCollected.packages.length === 0) {
       report.errors.push("工作区未解析到任何外部 npm 依赖条目");
