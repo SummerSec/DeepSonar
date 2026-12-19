@@ -15,6 +15,11 @@ import { SCHEMA_VERSION } from "./schema-version.js";
 const baseUrl = process.env.TEST_DATABASE_URL?.trim();
 const LEGACY_SCHEMA_COMMIT = "c9052820879b";
 
+function restoreEnv(name: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
+
 async function createDatabase(admin: ReturnType<typeof postgres>) {
   const name = `deepsonar_asset_rebuild_${process.pid}_${Date.now()}_${randomUUID().slice(0, 8)}`;
   await admin.unsafe(`CREATE DATABASE "${name}"`);
@@ -38,6 +43,7 @@ if (!baseUrl) {
     const previousDatabaseUrl = process.env.DATABASE_URL;
     const previousBlobDir = process.env.BLOB_DIR;
     const previousBlobStore = process.env.BLOB_STORE;
+    let endSql: (() => Promise<unknown>) | undefined;
     const bytes = Buffer.from("openapi: 3.1.0\ninfo:\n  title: legacy\n");
     const sha = createHash("sha256").update(bytes).digest("hex");
     const blobUri = sharedAssetBlobUri(sha);
@@ -112,6 +118,7 @@ if (!baseUrl) {
       const [{ sql }, { backfillAssetClassifications }, { ASSET_RULE_REVISION }] = await Promise.all([
         import("./db.js"), import("./domains/shared-assets/classification-backfill.js"), import("./domains/shared-assets/recognition.js"),
       ]);
+      endSql = () => sql.end({ timeout: 5 });
       setSharedAssetBlobStoreForTests(new LocalBlobStore(blobDir));
       const [before] = await sql`SELECT COUNT(*)::int AS count FROM shared_asset_version_classifications`;
       assert.equal(Number(before?.count), 0);
@@ -121,12 +128,12 @@ if (!baseUrl) {
       assert.equal(Number(classification?.revision), 1);
       assert.deepEqual(classification?.effective_json.kinds, []);
       assert.deepEqual(classification?.effective_json.suggestions.kinds, ["api"]);
-      await sql.end({ timeout: 5 });
     } finally {
       setSharedAssetBlobStoreForTests(null);
-      process.env.DATABASE_URL = previousDatabaseUrl;
-      process.env.BLOB_DIR = previousBlobDir;
-      process.env.BLOB_STORE = previousBlobStore;
+      await endSql?.().catch(() => {});
+      restoreEnv("DATABASE_URL", previousDatabaseUrl);
+      restoreEnv("BLOB_DIR", previousBlobDir);
+      restoreEnv("BLOB_STORE", previousBlobStore);
       await db.end();
       await admin.unsafe(`DROP DATABASE IF EXISTS "${target.name}"`);
       await admin.end();
