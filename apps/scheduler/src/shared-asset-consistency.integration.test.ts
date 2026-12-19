@@ -260,27 +260,82 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     assert.equal(read.mock.callCount(), 0);
   });
 
-  await t.test("说明和分类更正也必须等候先到的撤权事务，拒绝后不泄露版本", async () => {
+  // 等到有另一个事务实际等候当前事务的锁，避免靠固定延时猜提交先后。
+  async function writerWaiting(tx: postgres.ISql) {
+    for (let n = 0; n < 100; n++) {
+      const [waiting] = await tx`SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+        AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`;
+      if (waiting) return true;
+      await delay(20);
+    }
+    return false;
+  }
+
+  await t.test("正文换版先持锁，已提交的旧删除确认不能删除新版，重新确认才可删除", async () => {
+    const asset = await upload("删除确认.txt", "原稿");
+    const id = String(asset.id), url = `/shared-assets/${id}`;
+    const remove = (version: string) => app.inject({ method: "DELETE", url, headers: { "x-expected-version-id": version } }).then(res => res);
+    let pending!: ReturnType<typeof remove>;
+    let blocked = false;
+    const updated = await updateSharedAsset({
+      id, actor: "编辑者", content: "第二稿", expectedVersion: 1, expectedMetadataEtag: String(asset.metadata_etag),
+      onBeforeCommit: async tx => {
+        pending = remove(String(asset.version_id));
+        blocked = await writerWaiting(tx);
+      },
+    });
+    const stale = await pending;
+    assert.ok(blocked);
+    assert.equal(stale.statusCode, 409, stale.payload);
+    assert.deepEqual(stale.json(), { error: "asset_version_conflict" });
+    assert.equal((await app.inject({ method: "GET", url: url + "/content" })).payload, "第二稿");
+    const audit = () => sql`SELECT before_json,after_json FROM audit_logs WHERE resource_id=${id} AND action='shared_asset.delete' AND result='ok'`;
+    assert.equal((await audit()).length, 0);
+    const receipt = await remove(String(updated.version_id));
+    assert.equal(receipt.statusCode, 200, receipt.payload);
+    assert.deepEqual(receipt.json(), { id, version_id: updated.version_id, deleted: true, mode: "deleted", reason: null });
+    const rows = await audit();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].before_json.version_id, updated.version_id);
+    assert.deepEqual(rows[0].after_json, receipt.json());
+    assert.equal((await app.inject({ method: "GET", url })).statusCode, 404);
+  });
+
+  await t.test("删除需要本文件的版本标识，单改说明和分类不使正文确认过期", async () => {
+    const asset = await upload("核对确认.txt", "确认原件");
+    const id = String(asset.id), url = `/shared-assets/${id}`;
+    const remove = (version?: string) => app.inject({ method: "DELETE", url,
+      headers: version ? { "x-expected-version-id": version } : {} });
+    for (const value of [undefined, "1"]) assert.equal((await remove(value)).statusCode, 400);
+    const foreign = await remove(String(row.version_id));
+    assert.equal(foreign.statusCode, 409);
+    assert.deepEqual(foreign.json(), { error: "asset_version_conflict" });
+    await updateSharedAsset({ id, expectedVersion: 1, expectedMetadataEtag: String(asset.metadata_etag), actor: "编辑者", summary: "补充说明" });
+    const edit = await app.inject({ method: "PATCH", url: url + "/classification", payload: {
+      version_id: asset.version_id, expected_classification_revision: 1, classification_changes: { kinds: { add: ["document"], remove: [] } },
+    } });
+    assert.equal(edit.statusCode, 200, edit.payload);
+    const result = await remove(String(asset.version_id));
+    assert.equal(result.statusCode, 200, result.payload);
+    assert.equal(result.json().version_id, asset.version_id);
+  });
+
+  await t.test("说明、分类更正和删除都必须等候先到的撤权事务，拒绝后不泄露版本", async () => {
     const asset = await upload("授权检查.txt", "说明原件", true);
     const root = `/shared-assets/${asset.id}`;
     const requests = [
-      { url: root, payload: { expected_version: 1, expected_metadata_etag: asset.metadata_etag, summary: "拟更改" } },
-      { url: root + "/classification", payload: { version_id: String(asset.version_id), expected_classification_revision: 1,
+      { method: "PATCH", url: root, payload: { expected_version: 1, expected_metadata_etag: asset.metadata_etag, summary: "拟更改" } },
+      { method: "PATCH", url: root + "/classification", payload: { version_id: String(asset.version_id), expected_classification_revision: 1,
         classification_changes: { domains: { add: ["web"], remove: [] } } } },
-    ];
+      { method: "DELETE", url: root, headers: { "x-expected-version-id": String(asset.version_id) } },
+    ] as const;
     for (const request of requests) {
       await sql`UPDATE shared_asset_project_policies SET platform_enabled=true WHERE project_id=${project}`;
       let blocked = false;
       const { pending } = await sql.begin(async tx => {
         await tx`UPDATE shared_asset_project_policies SET platform_enabled=false WHERE project_id=${project}`;
-        const pending = app.inject({ method: "PATCH", ...request }).then(resp => resp);
-        // 同一事务已锁住开关。等被测写入真正进入等待，避免靠固定延时猜提交先后。
-        for (let n = 0; n < 100; n++) {
-          const [waiting] = await tx`SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
-            AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`;
-          if (waiting) { blocked = true; break; }
-          await delay(20);
-        }
+        const pending = app.inject(request).then(resp => resp);
+        blocked = await writerWaiting(tx);
         return { pending };
       });
       const response = await pending;

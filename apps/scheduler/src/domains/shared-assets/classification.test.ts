@@ -297,6 +297,8 @@ test("三类目录声明相同的多值筛选，编辑请求明确区分文件�
       schema: { required: string[]; properties: { counts: { required: string[] } } };
     }> }> };
     post: { parameters: { name: string; required: boolean; in: string }[]; requestBody: { content: Record<string, unknown> } };
+    delete: { parameters: { name: string; required: boolean; in: string; schema: { format: string } }[];
+      responses: Record<string, { content: Record<string, { schema: { required: string[] } }> }> };
     patch: { requestBody: { content: Record<string, { schema: { required: string[] } }> } };
   }> };
   for (const path of ["/projects/{id}/shared-assets", "/findings/{id}/shared-assets", "/platform/shared-assets"]) {
@@ -322,6 +324,11 @@ test("三类目录声明相同的多值筛选，编辑请求明确区分文件�
   const correction = paths["/shared-assets/{id}/classification"].patch.requestBody.content;
   assert.deepEqual(correction["application/json"].schema.required,
     ["version_id", "expected_classification_revision", "classification_changes"]);
+  const remove = paths["/shared-assets/{id}"].delete;
+  const expected = remove.parameters.filter(p => p.in === "header" && p.required);
+  assert.deepEqual(expected.map(p => [p.name, p.schema.format]), [["X-Expected-Version-Id", "uuid"]]);
+  assert.deepEqual(remove.responses["200"].content["application/json"].schema.required, ["deleted", "mode", "id", "version_id", "reason"]);
+  assert.ok(remove.responses["409"]);
   const upload = paths["/shared-assets/{id}/versions"].post;
   assert.deepEqual(Object.keys(upload.requestBody.content), ["application/octet-stream"]);
   assert.deepEqual(upload.parameters.filter((p) => p.in === "header" && p.required).map((p) => p.name), ["X-Expected-Version"]);

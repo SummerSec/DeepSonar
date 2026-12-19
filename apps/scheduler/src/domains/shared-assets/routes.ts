@@ -461,6 +461,8 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
       const asset = await resolveAsset(req, id);
       if (!requireWriter(req, reply, asset.scope_type === "platform")) return;
       const deleted = await deleteSharedAsset(id, {
+        expectedVersionId: Id.parse(req.headers["x-expected-version-id"]),
+        checkAccess: (tx, scope, projectId) => lockAssetWriteAccess(tx, req, scope, projectId, false),
         onBeforeCommit: async (tx, { before, deleted: outcome }) => {
           await recordDurableAudit(req, {
             action: "shared_asset.delete",

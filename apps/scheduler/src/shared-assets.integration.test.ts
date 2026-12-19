@@ -544,7 +544,7 @@ if (!testDatabaseUrl) {
         payload: { expected_version: 1, expected_metadata_etag: afterFirstMeta.metadata_etag, content: "# 第二版正文\n", summary: "第二版摘要" },
       });
       assert.equal(contentPatch.statusCode, 200, contentPatch.payload);
-      const afterContentPatch = contentPatch.json() as { current_version: number; metadata_etag: string };
+      const afterContentPatch = contentPatch.json() as { current_version: number; version_id: string; metadata_etag: string };
       assert.equal(afterContentPatch.current_version, 2);
       assert.notEqual(afterContentPatch.metadata_etag, afterFirstMeta.metadata_etag);
       assert.equal((await sql`SELECT count(*)::int AS count FROM shared_asset_versions WHERE asset_id=${editable.id}`)[0].count, 2);
@@ -597,7 +597,7 @@ if (!testDatabaseUrl) {
         const failedDelete = await app.inject({
           method: "DELETE",
           url: `/shared-assets/${editable.id}`,
-          headers: { authorization: `Bearer ${token.plaintext}` },
+          headers: { authorization: `Bearer ${token.plaintext}`, "x-expected-version-id": afterContentPatch.version_id },
         });
         assert.equal(failedDelete.statusCode, 500, failedDelete.payload);
         assert.equal(failedDelete.json().error, "shared_asset_persistence_failed");
@@ -615,10 +615,11 @@ if (!testDatabaseUrl) {
       const cleanDelete = await app.inject({
         method: "DELETE",
         url: `/shared-assets/${editable.id}`,
-        headers: { authorization: `Bearer ${token.plaintext}` },
+        headers: { authorization: `Bearer ${token.plaintext}`, "x-expected-version-id": afterContentPatch.version_id },
       });
       assert.equal(cleanDelete.statusCode, 200, cleanDelete.payload);
       assert.equal(cleanDelete.json().mode, "deleted");
+      assert.equal(cleanDelete.json().version_id, afterContentPatch.version_id);
       assert.equal((await sql`SELECT count(*)::int AS count FROM shared_assets WHERE id=${editable.id}`)[0].count, 0);
       assert.equal((await sql`SELECT count(*)::int AS count FROM audit_logs WHERE resource_id=${editable.id} AND action='shared_asset.delete'`)[0].count, 1);
 

@@ -532,10 +532,20 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
   return result;
 }
 
+interface SharedAssetDeleteResult {
+  deleted: true;
+  mode: "deleted" | "archived";
+  id: string;
+  version_id: string;
+  reason: string | null;
+}
+
 export interface DeleteSharedAssetOptions {
+  expectedVersionId: string;
+  checkAccess?: UpdateSharedAssetInput["checkAccess"];
   onBeforeCommit?: (tx: typeof sql, outcome: {
-    before: { status: string; key: string; version: number };
-    deleted: { deleted: true; mode: "deleted" | "archived"; id: string; reason: string | null };
+    before: { status: string; key: string; version: number; version_id: string };
+    deleted: SharedAssetDeleteResult;
   }) => Promise<void>;
 }
 
@@ -543,10 +553,7 @@ export interface DeleteSharedAssetOptions {
  * 删除共享资产：未被历史 Job 或人工消息引用时物理删除主记录与版本行（CAS blob 交由 GC）；
  * 已有历史引用时转为归档，立即移出活跃列表、释放逻辑路径并保留审计追溯链。
  */
-export async function deleteSharedAsset(
-  id: string,
-  options?: DeleteSharedAssetOptions,
-): Promise<{ deleted: true; mode: "deleted" | "archived"; id: string; reason: string | null }> {
+export async function deleteSharedAsset(id: string, options: DeleteSharedAssetOptions): Promise<SharedAssetDeleteResult> {
   return sql.begin(async (tx) => {
     const [scopeRow] = await tx`SELECT scope_type, project_id, finding_id FROM shared_assets WHERE id=${id}`;
     if (!scopeRow) throw new Error("asset_not_found");
@@ -554,8 +561,14 @@ export async function deleteSharedAsset(
 
     const [existing] = await tx`SELECT id, status, logical_key, current_version FROM shared_assets WHERE id=${id} FOR UPDATE`;
     if (!existing) throw new Error("asset_not_found");
+    await options.checkAccess?.(tx, String(scopeRow.scope_type), scopeRow.project_id as string | null);
     if (existing.status === "quarantined") throw new Error("asset_quarantined");
+    // 等锁期间正文可能已换版。以锁定行指向的版本核对确认，归档和物理删除共用此判断。
+    const [version] = await tx`SELECT id FROM shared_asset_versions
+      WHERE asset_id=${id} AND version=${existing.current_version} AND id=${options.expectedVersionId}`;
+    if (!version) throw new Error("asset_version_conflict");
     const before = {
+      version_id: String(version.id),
       status: String(existing.status),
       key: String(existing.logical_key),
       version: Number(existing.current_version),
@@ -572,18 +585,14 @@ export async function deleteSharedAsset(
       LIMIT 1`;
     if (ref) {
       await tx`UPDATE shared_assets SET status='archived', archived_at=COALESCE(archived_at, now()) WHERE id=${id}`;
-      const outcome = {
-        deleted: true as const,
-        mode: "archived" as const,
-        id,
-        reason: "该数据已被历史任务、人工消息或报告引用，已移出活跃数据列表并保留历史追溯记录。",
-      };
-      if (options?.onBeforeCommit) await options.onBeforeCommit(tx as unknown as typeof sql, { before, deleted: outcome });
-      return outcome;
+    } else {
+      await tx`DELETE FROM shared_assets WHERE id=${id}`;
     }
-    await tx`DELETE FROM shared_assets WHERE id=${id}`;
-    const outcome = { deleted: true as const, mode: "deleted" as const, id, reason: null };
-    if (options?.onBeforeCommit) await options.onBeforeCommit(tx as unknown as typeof sql, { before, deleted: outcome });
+    const outcome: SharedAssetDeleteResult = {
+      deleted: true, mode: ref ? "archived" : "deleted", id, version_id: before.version_id,
+      reason: ref ? "该数据已被历史任务、人工消息或报告引用，已移出活跃数据列表并保留历史追溯记录。" : null,
+    };
+    await options.onBeforeCommit?.(tx as unknown as typeof sql, { before, deleted: outcome });
     return outcome;
   });
 }

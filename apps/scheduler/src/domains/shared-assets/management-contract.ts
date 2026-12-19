@@ -110,3 +110,14 @@ export const assetVersion = {
   headers: { "X-Expected-Version": versionFields.version, "X-Asset-Content-Type": fileType },
   responses: saved,
 };
+export const assetDelete = {
+  description: "只移除已确认版本仍为当前版的文件。正文换版返回 409 asset_version_conflict，须重新核对并确认。隔离文件不可删除。",
+  requiredHeaders: ["X-Expected-Version-Id"],
+  headers: { "X-Expected-Version-Id": versionFields.version_id },
+  responses: {
+    "200": { type: "object", required: ["deleted", "mode", "id", "version_id", "reason"], properties: {
+      deleted: { type: "boolean", enum: [true] }, mode: { type: "string", enum: ["deleted", "archived"] },
+      id: versionFields.version_id, version_id: versionFields.version_id, reason: { type: "string", nullable: true },
+    } },
+  },
+};
