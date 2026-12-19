@@ -950,7 +950,16 @@ test("建议未被自动选中，采纳、恢复和排除分别提交；文件�
   await click("更正分类");
   assert.equal(button("接口定义")?.getAttribute("aria-pressed"), "false");
   await click("采纳接口定义建议");
+  const suggestion = document.activeElement;
+  assert.equal(suggestion?.textContent, "建议 · 接口定义已选");
   assert.equal(button("接口定义")?.getAttribute("aria-pressed"), "true");
+  await click("资料类型恢复自动判断");
+  assert.equal(document.activeElement, button("接口定义")?.closest("fieldset"));
+  await click("排除接口定义建议");
+  assert.equal(document.activeElement, suggestion);
+  assert.equal(suggestion?.textContent, "建议 · 接口定义已排除");
+  await click("资料类型恢复自动判断");
+  await click("采纳接口定义建议");
   await click("保存分类");
   await click("更正分类"); await click("资料类型恢复自动判断"); await click("保存分类");
   await click("更正分类"); await click("排除接口定义建议"); await click("保存分类");

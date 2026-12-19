@@ -53,6 +53,11 @@ export function AssetClassificationView({ asset, writable, editing, busy, blocke
       return { ...old, [key]: next };
     });
   }
+  function chooseSuggestion(button: HTMLButtonElement, key: AssetFacet, value: string, accept: boolean) {
+    // 采纳和排除按钮会一起消失，焦点留在显示处理结果的同一条建议上。
+    button.parentElement?.focus({ preventScroll: true });
+    choose(key, value, accept);
+  }
   const validUndo = undo && undo.version === asset.version_id && undo.revision === detail.revision;
   function edit(active: boolean) { setPicks({}); onEdit(active); }
 
@@ -85,7 +90,7 @@ export function AssetClassificationView({ asset, writable, editing, busy, blocke
         const manual = detail.corrections[key];
         return <div key={key} className="grid min-w-0 gap-1 sm:grid-cols-[6rem_1fr] sm:gap-3">
           <span className="text-[var(--muted)]">{facetNames[key]}</span>
-          {editing ? <fieldset disabled={busy} aria-label={facetNames[key]} className="min-w-0">
+          {editing ? <fieldset tabIndex={-1} disabled={busy} aria-label={facetNames[key]} className="min-w-0">
             <div className="flex flex-wrap gap-1.5">
               {facetValues[key].map((value) => {
                 const active = selected.has(value);
@@ -97,21 +102,24 @@ export function AssetClassificationView({ asset, writable, editing, busy, blocke
               })}
             </div>
             <div className="mt-1 flex flex-wrap items-center gap-x-3 text-[12px] text-[var(--muted)]">
-              {auto.map((item) => <span key={item} className="flex flex-wrap items-center gap-2">
+              {auto.map((item) => <span key={item} tabIndex={-1} className="flex flex-wrap items-center gap-2">
                 <span>建议 · {assetCategoryNames[item]}</span>
                 {!selected.has(item) && !excluded.has(item) && <>
                   <button type="button" className="min-h-11 underline underline-offset-4"
-                    aria-label={`采纳${assetCategoryNames[item]}建议`} onClick={() => choose(key, item, true)}>采纳</button>
+                    aria-label={`采纳${assetCategoryNames[item]}建议`} onClick={(e) => chooseSuggestion(e.currentTarget, key, item, true)}>采纳</button>
                   <button type="button" className="min-h-11 underline underline-offset-4"
-                    aria-label={`排除${assetCategoryNames[item]}建议`} onClick={() => choose(key, item, false)}>排除</button>
+                    aria-label={`排除${assetCategoryNames[item]}建议`} onClick={(e) => chooseSuggestion(e.currentTarget, key, item, false)}>排除</button>
                 </>}
                 {excluded.has(item) && <span>已排除</span>}
                 {selected.has(item) && <span>已选</span>}
               </span>)}
               {(manual || Object.keys(picks[key] ?? {}).length > 0) && <button type="button" aria-label={`${facetNames[key]}恢复自动判断`}
-                className="min-h-11 underline underline-offset-4" onClick={() => setPicks((old) => ({
-                  ...old, [key]: Object.fromEntries([...(manual?.add ?? []), ...(manual?.remove ?? [])].map((v) => [v, "auto" as const])),
-                }))}>恢复自动判断</button>}
+                className="min-h-11 underline underline-offset-4" onClick={(event) => {
+                  if (!manual) event.currentTarget.closest("fieldset")?.focus({ preventScroll: true });
+                  setPicks((old) => ({
+                    ...old, [key]: Object.fromEntries([...(manual?.add ?? []), ...(manual?.remove ?? [])].map((v) => [v, "auto" as const])),
+                  }));
+                }}>恢复自动判断</button>}
             </div>
           </fieldset> : <span>
             {facetText(detail[key]) || (detail.pending ? "待识别" : "未确定")}
