@@ -9,6 +9,7 @@ export const EDGE_STYLE: Record<string, { dash: string; speed: string }> = {
   from: { dash: "5 4", speed: "3.2s" },
   to: { dash: "3 4", speed: "2.5s" },
   depends_on: { dash: "6 3 2 3", speed: "2.8s" },
+  derived_from: { dash: "4 3", speed: "2.6s" },
 };
 
 export type EdgeVisualFamily = "decision" | "execution" | "evidence";
@@ -33,7 +34,7 @@ export function edgeVisualFamily(
   targetNodeType?: string,
 ): EdgeVisualFamily {
   if (targetNodeType === "root") return "evidence";
-  if (edgeType === "reviewed_by" || edgeType === "tested_by") return "evidence";
+  if (edgeType === "reviewed_by" || edgeType === "tested_by" || edgeType === "derived_from") return "evidence";
   if (edgeType === "child" || edgeType === "from" || edgeType === "to") return "decision";
   return "execution";
 }
