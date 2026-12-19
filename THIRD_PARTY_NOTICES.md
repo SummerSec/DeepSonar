@@ -60,11 +60,10 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 
 | Python 包 | 上游仓库 | 钉选版本 | 用途 | 许可证 |
 | --- | --- | --- | --- | --- |
-| **curl-cffi** | https://github.com/lexiforest/curl_cffi | `0.7.4` | Egress 上游 TLS ClientHello 仿真请求 | `MIT` |
-| **cffi** | https://github.com/python-cffi/cffi | `1.17.1` | `curl-cffi` 的 C 外部函数接口 | `MIT` |
-| **pycparser** | https://github.com/eliben/pycparser | `2.22` | `cffi` 的 C 语法解析依赖 | `BSD-3-Clause` |
-| **certifi** | https://github.com/certifi/python-certifi | `2024.8.30` | CA 根证书包 | `MPL-2.0` |
-| **typing-extensions** | https://github.com/python/typing_extensions | `4.12.2` | Python 类型注解向后兼容支持 | `PSF-2.0` |
+| **curl-cffi** | https://github.com/lexiforest/curl_cffi | `0.17.1` | Egress 上游 TLS ClientHello 仿真请求 | `MIT` |
+| **cffi** | https://github.com/python-cffi/cffi | `2.1.1` | `curl-cffi` 的 C 外部函数接口 | `MIT` |
+| **pycparser** | https://github.com/eliben/pycparser | `3.12` | `cffi` 的 C 语法解析依赖 | `BSD-3-Clause` |
+| **certifi** | https://github.com/certifi/python-certifi | `2026.11.20` | CA 根证书包 | `MPL-2.0` |
 
 ---
 
@@ -102,6 +101,7 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 | **tailwindcss** / **@tailwindcss/vite** | https://github.com/tailwindlabs/tailwindcss | `4.3.3` | 原子化样式系统与 Vite 集成插件 | `MIT` |
 | **motion** | https://github.com/motiondivision/motion | `15.0.2` | 界面状态过渡动效 | `MIT` |
 | **@phosphor-icons/react** | https://github.com/phosphor-icons/react | `2.1.10` | 界面矢量图标集 | `MIT` |
+| **kubai-icons-react** | https://www.npmjs.com/package/kubai-icons-react | `0.23.1` | 界面动效矢量图标集 | `MIT` |
 | **html-to-image** | https://github.com/bubkoo/html-to-image | `1.11.13` | Canvas / 视图导出为图片 | `MIT` |
 | **@fontsource-variable/noto-sans-sc** / **@fontsource/noto-sans-mono** | https://github.com/fontsource/font-files | `5.3.0` | 内置思源黑体与等宽字体资源 | `OFL-1.1` |
 

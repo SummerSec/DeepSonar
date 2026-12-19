@@ -1,20 +1,28 @@
 /**
  * 仓库静态策略守卫：把原本仅靠 AGENTS.md 文字提醒的机械约束变成 CI 硬门禁。
  *
- * 覆盖四类契约：
+ * 覆盖五类契约：
  *   1. database/ 仅允许 database/schema.sql 作为唯一 SQL 基线，且不得声明 Postgres ENUM；
  *   2. .github/workflows/*.yml 不得包含无 merge queue 的死 merge_group 触发器；
  *   3. deploy/Dockerfile* 与 deploy/docker-compose*.yml 不得引用可变 latest 镜像标签（Dockerfile 覆盖显式 `:latest`、缺省标签/摘要的隐式 latest 与 ARG/变量默认值；Compose 经现有 `yaml` 解析器仅校验 `services.<name>.image`，支持引号键、流式映射、折叠/块标量与 anchor merge，不误报环境变量或非镜像字段）；
- *   4. 仓库跟踪文件不得包含 *.poc.* 残留或 docs/ 下 .pptx/.pdf/.zip 大体积非代码二进制（含非 ASCII / 中文文件名）。
+ *   4. 仓库跟踪文件不得包含 *.poc.* 残留或 docs/ 下 .pptx/.pdf/.zip 大体积非代码二进制（含非 ASCII / 中文文件名）；
+ *   5. deploy/opensandbox/mitmproxy/requirements-egress-extra.txt 必须精确钉选并锁定 sha256，Dockerfile 强制 `--require-hashes`，且与 THIRD_PARTY_NOTICES.md 1.3 节保持版本一致。
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import {
+  classifyFreshness,
+  parseHashPinnedRequirements,
+  parseLatestStableFromPyPiRss,
+  runFreshnessCheck,
+  verifyRequirementsNoticesParity,
+} from "./check-dependency-freshness.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const { parse: parseYaml } = createRequire(new URL("../apps/scheduler/package.json", import.meta.url))("yaml");
@@ -437,6 +445,223 @@ test("仓库跟踪文件不得残留 *.poc.* 或 docs/ 下 .pptx/.pdf/.zip 二�
     execFileSync("git", ["add", "docs/评审示例.pdf", "docs/说明.md"], { cwd: temp });
     const tempTracked = listTrackedPaths(temp);
     assert.deepEqual(findDisallowedTrackedAssets(tempTracked).docBinaries, ["docs/评审示例.pdf"]);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test("Egress Python 锁文件强制 sha256 哈希、--require-hashes 与 THIRD_PARTY_NOTICES 一致", () => {
+  const reqText = readFileSync(path.join(ROOT, "deploy/opensandbox/mitmproxy/requirements-egress-extra.txt"), "utf8");
+  const noticesText = readFileSync(path.join(ROOT, "THIRD_PARTY_NOTICES.md"), "utf8");
+  const dockerfileText = readFileSync(path.join(ROOT, "deploy/Dockerfile.opensandbox-egress"), "utf8");
+  assert.deepEqual(
+    verifyRequirementsNoticesParity(reqText, noticesText, dockerfileText),
+    [],
+    "requirements-egress-extra.txt、Dockerfile.opensandbox-egress 与 THIRD_PARTY_NOTICES.md 1.3 节必须一致",
+  );
+
+  // 负例：缺少哈希、非精确钉选、版本漂移与缺少 --require-hashes 必须被拦截
+  const validHash = "a".repeat(64);
+  const sampleDockerfile = "RUN pip3 install --require-hashes -r /tmp/requirements-egress-extra.txt\n";
+  const sampleNotices = [
+    "### 1.3 自定义 OpenSandbox Egress Python 依赖",
+    "| Python 包 | 上游仓库 | 钉选版本 | 用途 | 许可证 |",
+    "| --- | --- | --- | --- | --- |",
+    "| **curl-cffi** | https://example.invalid | `0.17.1` | test | `MIT` |",
+    "---",
+  ].join("\n");
+
+  const missingHash = verifyRequirementsNoticesParity("curl-cffi==0.17.1\n", sampleNotices, sampleDockerfile);
+  assert.ok(missingHash.some((m) => m.includes("缺少 --hash=sha256")), missingHash.join("\n"));
+
+  const rangePin = verifyRequirementsNoticesParity(`curl-cffi>=0.17.1 \\\n  --hash=sha256:${validHash}\n`, sampleNotices, sampleDockerfile);
+  assert.ok(rangePin.some((m) => m.includes("必须使用精确 == 版本钉选")), rangePin.join("\n"));
+
+  const wildcardPin = verifyRequirementsNoticesParity(`curl-cffi==0.17.* \\\n  --hash=sha256:${validHash}\n`, sampleNotices, sampleDockerfile);
+  assert.ok(wildcardPin.some((m) => m.includes("非严格精确版本")), wildcardPin.join("\n"));
+
+  const drift = verifyRequirementsNoticesParity(`curl-cffi==0.7.4 \\\n  --hash=sha256:${validHash}\n`, sampleNotices, sampleDockerfile);
+  assert.ok(drift.some((m) => m.includes("版本漂移")), drift.join("\n"));
+
+  const noRequireHashes = verifyRequirementsNoticesParity(
+    `curl-cffi==0.17.1 \\\n  --hash=sha256:${validHash}\n`,
+    sampleNotices,
+    "RUN pip3 install -r /tmp/requirements-egress-extra.txt\n",
+  );
+  assert.ok(noRequireHashes.some((m) => m.includes("--require-hashes")), noRequireHashes.join("\n"));
+
+  // pin-reason 注释与版本新鲜度分类回归
+  const withReason = parseHashPinnedRequirements(
+    `# pin-reason: blocked by upstream ABI\ncurl-cffi==0.17.1 \\\n  --hash=sha256:${validHash}\n`,
+  );
+  assert.deepEqual(withReason.errors, []);
+  assert.equal(withReason.packages[0]?.pinReason, "blocked by upstream ABI");
+
+  assert.equal(classifyFreshness("0.17.1", "0.17.1"), "current");
+  assert.equal(classifyFreshness("^4.4.3", "4.6.7"), "behind-minor");
+  assert.equal(classifyFreshness("0.7.4", "0.17.1"), "behind-minor");
+  assert.equal(classifyFreshness("2024.8.30", "2026.11.20"), "behind-major");
+  assert.equal(classifyFreshness("3.12", "3.12"), "current");
+  assert.equal(classifyFreshness("24.22.3", "27.0.0-alpha.0"), "prerelease-upstream");
+  assert.equal(classifyFreshness("0.2.2-rc.1", "0.3.0"), "prerelease-pinned");
+  assert.equal(
+    parseLatestStableFromPyPiRss(
+      "<rss><channel><item><title>0.17.2b1</title></item><item><title>0.17.1</title></item></channel></rss>",
+    ),
+    "0.17.1",
+  );
+});
+
+test("依赖新鲜度 CLI --strict 对缺文件/解析失败/空报告必须失败，且私有或未核实包零外发查询", async () => {
+  const script = path.join(ROOT, "agent-harness/check-dependency-freshness.mjs");
+  const temp = mkdtempSync(path.join(tmpdir(), "deepsonar-freshness-"));
+  try {
+    // 1. 缺文件：CLI --strict 必须退出非 0
+    const missingRun = spawnSync(process.execPath, [script, "--root", temp, "--pypi-only", "--strict"], { encoding: "utf8" });
+    assert.equal(missingRun.status, 1, `missing file must exit 1: ${missingRun.stderr}`);
+
+    // 2. 通配版本与空文件：CLI --strict 均必须退出非 0
+    const reqDir = path.join(temp, "deploy/opensandbox/mitmproxy");
+    mkdirSync(reqDir, { recursive: true });
+    writeFileSync(path.join(reqDir, "requirements-egress-extra.txt"), "# empty\n", "utf8");
+    const emptyRun = spawnSync(process.execPath, [script, "--root", temp, "--pypi-only", "--strict"], { encoding: "utf8" });
+    assert.equal(emptyRun.status, 1, `empty requirements must exit 1: ${emptyRun.stderr}`);
+
+    writeFileSync(
+      path.join(reqDir, "requirements-egress-extra.txt"),
+      `curl-cffi==0.17.* \\\n  --hash=sha256:${"a".repeat(64)}\n`,
+      "utf8",
+    );
+    const wildcardRun = spawnSync(process.execPath, [script, "--root", temp, "--pypi-only", "--strict"], { encoding: "utf8" });
+    assert.equal(wildcardRun.status, 1, `wildcard pin must exit 1: ${wildcardRun.stderr}`);
+
+    // 3. 合成工作区 + 私有包与未声明子目录：必须仅收敛 pnpm-workspace.yaml 且私有/未核实包零外发
+    writeFileSync(path.join(temp, "pnpm-workspace.yaml"), "packages:\n  - \"packages/*\"\n", "utf8");
+    writeFileSync(path.join(temp, ".npmrc"), "@corp-private:registry=https://npm.internal.invalid/\n", "utf8");
+    writeFileSync(
+      path.join(temp, "THIRD_PARTY_NOTICES.md"),
+      [
+        "## 二、核心应用直接依赖",
+        "| 包名 | 上游仓库 | 当前版本 | 用途 | 许可证 |",
+        "| --- | --- | --- | --- | --- |",
+        "| **public-ok** | https://github.com/example/public-ok | `1.2.3` | test | `MIT` |",
+        "| **public-mirrored** | https://github.com/example/public-mirrored | `1.0.0` | test | `MIT` |",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      path.join(temp, "package.json"),
+      JSON.stringify({
+        name: "fixture-root",
+        private: true,
+        devDependencies: { "public-ok": "^1.2.3", "public-mirrored": "1.0.0" },
+      }),
+      "utf8",
+    );
+    mkdirSync(path.join(temp, "packages/app"), { recursive: true });
+    writeFileSync(
+      path.join(temp, "packages/app/package.json"),
+      JSON.stringify({
+        name: "@fixture/app",
+        dependencies: {
+          "@corp-private/secret-sdk": "1.0.0",
+          "@private-on-npmjs/integrity-only": "1.0.0",
+          "@private-on-npmjs/tarball-only": "1.0.0",
+          "@ghost/unlisted": "2.0.0",
+          "@fixture/internal": "workspace:*",
+        },
+      }),
+      "utf8",
+    );
+    // 未在 pnpm-workspace.yaml 声明的子目录不得被扫描，也不得发出请求
+    mkdirSync(path.join(temp, "unlisted-subdir"), { recursive: true });
+    writeFileSync(
+      path.join(temp, "unlisted-subdir/package.json"),
+      JSON.stringify({ name: "ignored", dependencies: { "@leak/never-query": "1.0.0" } }),
+      "utf8",
+    );
+    writeFileSync(
+      path.join(temp, "pnpm-lock.yaml"),
+      [
+        "lockfileVersion: '9.0'",
+        "importers:",
+        "  .:",
+        "    devDependencies:",
+        "      public-ok:",
+        "        specifier: ^1.2.3",
+        "        version: 1.2.3",
+        "      public-mirrored:",
+        "        specifier: 1.0.0",
+        "        version: 1.0.0",
+        "  packages/app:",
+        "    dependencies:",
+        "      '@corp-private/secret-sdk':",
+        "        specifier: 1.0.0",
+        "        version: 1.0.0",
+        "      '@private-on-npmjs/integrity-only':",
+        "        specifier: 1.0.0",
+        "        version: 1.0.0",
+        "      '@private-on-npmjs/tarball-only':",
+        "        specifier: 1.0.0",
+        "        version: 1.0.0",
+        "packages:",
+        "  'public-ok@1.2.3':",
+        "    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==, tarball: https://registry.npmjs.org/public-ok/-/public-ok-1.2.3.tgz}",
+        "  'public-mirrored@1.0.0':",
+        "    resolution: {integrity: sha512-DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD==, tarball: https://mirror.internal.invalid/public-mirrored-1.0.0.tgz}",
+        "  '@corp-private/secret-sdk@1.0.0':",
+        "    resolution: {integrity: sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB==}",
+        "  '@private-on-npmjs/integrity-only@1.0.0':",
+        "    resolution: {integrity: sha512-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC==}",
+        "  '@private-on-npmjs/tarball-only@1.0.0':",
+        "    resolution: {integrity: sha512-EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE==, tarball: https://registry.npmjs.org/@private-on-npmjs/tarball-only/-/tarball-only-1.0.0.tgz}",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const requestedUrls = [];
+    const mockFetch = async (url) => {
+      requestedUrls.push(String(url));
+      return { ok: true, status: 200, text: async () => JSON.stringify({ version: "1.2.3" }) };
+    };
+    const { report, exitCode } = await runFreshnessCheck({
+      rootDir: temp,
+      npmOnly: true,
+      strict: true,
+      fetchImpl: mockFetch,
+      env: {},
+    });
+    assert.deepEqual(requestedUrls, ["https://registry.npmjs.org/public-ok/latest"]);
+    assert.equal(exitCode, 1, "strict mode must fail when unverified-source packages remain");
+    const byName = new Map(report.npm.map((r) => [r.package, r]));
+    assert.equal(byName.get("public-ok")?.status, "current");
+    assert.equal(byName.get("public-mirrored")?.status, "unverified-source");
+    assert.equal(byName.get("public-mirrored")?.skipReason, "non-public-tarball");
+    assert.equal(byName.get("@corp-private/secret-sdk")?.status, "unverified-source");
+    assert.equal(byName.get("@corp-private/secret-sdk")?.skipReason, "non-public-registry");
+    assert.equal(byName.get("@private-on-npmjs/integrity-only")?.status, "unverified-source");
+    assert.equal(byName.get("@private-on-npmjs/integrity-only")?.skipReason, "unverified-public-provenance");
+    assert.equal(byName.get("@private-on-npmjs/tarball-only")?.status, "unverified-source");
+    assert.equal(byName.get("@private-on-npmjs/tarball-only")?.skipReason, "unverified-public-provenance");
+    assert.equal(byName.get("@ghost/unlisted")?.status, "unverified-source");
+    assert.equal(byName.get("@ghost/unlisted")?.skipReason, "missing-in-lockfile");
+    assert.equal(byName.has("@leak/never-query"), false);
+
+    // 4. 环境变量 NPM_CONFIG_REGISTRY 覆盖为非公共 registry 时，即使已登记包也必须零外发
+    const envRequestedUrls = [];
+    const envCheck = await runFreshnessCheck({
+      rootDir: temp,
+      npmOnly: true,
+      strict: true,
+      fetchImpl: async (url) => {
+        envRequestedUrls.push(String(url));
+        return { ok: true, status: 200, text: async () => JSON.stringify({ version: "1.2.3" }) };
+      },
+      env: { NPM_CONFIG_REGISTRY: "https://mirror.internal.invalid/" },
+    });
+    assert.deepEqual(envRequestedUrls, []);
+    assert.equal(envCheck.exitCode, 1);
+    assert.equal(envCheck.report.npm.find((r) => r.package === "public-ok")?.skipReason, "non-public-registry");
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }

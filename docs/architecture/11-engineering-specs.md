@@ -102,6 +102,8 @@ Control API 的每个 operation 必须经过三层校验：
 
 APT 快照预检遇到连接或请求超时时，在[同一固定地址](../../agent-harness/base-apt-inputs.mjs)做有界重试。HTTP 拒绝或摘要不匹配时立即停止。APT 仍对实际下载的签名元数据做独立验证。
 
+新增或升级任何第三方依赖库、镜像内工具或容器镜像前，必须先实时查询上游最新稳定版本（本地可执行 `pnpm deps:check-freshness` 或直接查询官方 registry / Release），按精确版本与内容哈希或不可变 digest 锁定，不得凭记忆手写过期版本；补充传递依赖哈希时须对齐基础镜像既有版本，禁止静默降级基础镜像中预装的更新系统包（例如 `certifi` 根证书包）。若因上游兼容边界锁死旧版本，必须在同一锁文件或配置旁标注原因与解除条件，并同步更新 [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md)。
+
 ### 3.4 Pi 观测内存的条件准入（#815）
 
 当前根代码已实现 Pi 扩展注册、Job snapshot 冻结、镜像预装 stub、OM wrapper、Gateway workload、RPC 白名单和 session/archive 边界；新 Job 默认不启用，必须由 Hub 能力组合显式 opt-in。以下区分已接入实现、不变边界和仍未闭合的启用验收；任何尚未执行的真实 RPC、Docker 或模型证据都不能写成通过：
