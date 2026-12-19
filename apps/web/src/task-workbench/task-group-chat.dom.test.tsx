@@ -100,6 +100,7 @@ async function setupDom(context: TestContext) {
     Node: dom.window.Node,
     Event: dom.window.Event,
     localStorage: dom.window.localStorage,
+    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
     WebSocket: FakeWebSocket,
     ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
     IS_REACT_ACT_ENVIRONMENT: true,

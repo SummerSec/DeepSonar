@@ -43,7 +43,7 @@ function setup() {
   const globals = globalThis as unknown as Record<string, unknown>;
   const replacements: Record<string, unknown> = {
     window: dom.window, navigator: dom.window.navigator, document: dom.window.document, HTMLElement: dom.window.HTMLElement,
-    Element: dom.window.Element, Node: dom.window.Node, IS_REACT_ACT_ENVIRONMENT: true,
+    Element: dom.window.Element, Node: dom.window.Node, getComputedStyle: dom.window.getComputedStyle.bind(dom.window), IS_REACT_ACT_ENVIRONMENT: true,
   };
   const previous = new Map(Object.keys(replacements).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(replacements)) Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
