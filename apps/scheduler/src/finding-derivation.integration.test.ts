@@ -101,14 +101,14 @@ if (!testDatabaseUrl) {
       await addJob(jobOrigin, projectA, canvasOrigin);
       await addJob(jobOtherProj, projectB, canvasOtherProj);
 
-      // 1. 在源画布产出 2 条原始 Finding，以及在项目 B 产出 1 条跨项目 Finding
+      // 1. 在源画布产出 2 条原始 Finding，以及在项目 B 产出 1 条跨项目 Finding（summary 满足 >= 32 非空字符硬契约）
       await ingestEvent(jobOrigin, {
         v: 1,
         event_id: randomUUID(),
         type: "finding",
         payload: {
           title: "源发现 1：调试接口泄露签名盐值",
-          summary: "调试接口返回了未脱敏的内部签名盐值，可用于伪造令牌。",
+          summary: "调试接口在未鉴权状态下返回了未脱敏的内部签名盐值与配置参数，攻击者可直接利用该盐值离线伪造管理令牌。",
           severity: "medium",
           location: "/api/debug/config",
           profile: "general",
@@ -120,7 +120,7 @@ if (!testDatabaseUrl) {
         type: "finding",
         payload: {
           title: "源发现 2：管理端点仅校验本地签名",
-          summary: "管理端点未校验会话来源，只校验 HMAC 签名。",
+          summary: "管理导出端点未校验登录会话来源与租户上下文，仅校验基于共享盐值计算的本地 HMAC 签名即可放行。",
           severity: "low",
           location: "/api/admin/export",
           profile: "general",
@@ -132,7 +132,7 @@ if (!testDatabaseUrl) {
         type: "finding",
         payload: {
           title: "跨项目发现（严禁泄露）",
-          summary: "属于项目 B 的私有发现，不得被项目 A 引用。",
+          summary: "该条发现隶属于独立项目 B 的私有审计上下文，任何项目 A 的任务或复合发现都不得跨项目引用或读取它。",
           severity: "high",
           location: "/secret/b",
           profile: "general",
@@ -158,7 +158,7 @@ if (!testDatabaseUrl) {
         type: "finding",
         payload: {
           title: "同画布复合发现：伪造签名接管管理导出",
-          summary: "组合源发现 1 泄露盐值与源发现 2 的弱签名校验，直接导出管理员数据。",
+          summary: "组合源发现 1 泄露的内部签名盐值与源发现 2 的弱本地签名校验，攻击者可构造有效签名并直接导出管理员敏感数据。",
           severity: "high",
           location: "/api/admin/export",
           profile: "general",
@@ -197,7 +197,7 @@ if (!testDatabaseUrl) {
         )`;
       await addJob(jobCompose, projectA, canvasCompose);
 
-      // 拒绝跨项目引用
+      // 拒绝跨项目引用（精确断言 invalid_finding_ref 且 path 指向 derived_from_finding_ids，而非被 summary 长度拦截）
       await assert.rejects(
         () =>
           ingestEvent(jobCompose, {
@@ -206,13 +206,16 @@ if (!testDatabaseUrl) {
             type: "finding",
             payload: {
               title: "非法跨项目复合发现",
-              summary: "尝试引用项目 B 发现。",
+              summary: "该合成测试载荷故意尝试在项目 A 的 compose 任务中跨项目引用项目 B 的私有发现，以验证强制隔离拒绝。",
               location: "/api/admin/export",
               profile: "general",
               derived_from_finding_ids: [String(otherFinding.id)],
             },
           } as never),
-        (err: unknown) => err instanceof ControlInputError,
+        (err: unknown) =>
+          err instanceof ControlInputError
+          && err.code === "invalid_finding_ref"
+          && String(err.path ?? "").startsWith("derived_from_finding_ids"),
       );
 
       // 修正为冻结种子 src1 + src2 后接受
@@ -222,7 +225,7 @@ if (!testDatabaseUrl) {
         type: "finding",
         payload: {
           title: "Compose 复合发现：跨任务串链利用",
-          summary: "基于 compose 冻结种子 src1 与 src2 复现完整串链。",
+          summary: "基于 compose 任务冻结的种子源发现 src1 与 src2，完整复现泄露签名盐值与弱管理端点校验的跨任务串链利用。",
           severity: "critical",
           location: "/api/admin/export",
           profile: "general",
