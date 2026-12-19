@@ -7,6 +7,7 @@ import { persistPreparedJob } from "./job-creation.js";
 import { freezeJobRuntimeConfiguration } from "./job-runtime-freeze.js";
 import { freezeProjectKnowledgeCatalog } from "./domains/project-knowledge/catalog-snapshot.js";
 import { onKnowledgeJobTerminal } from "./domains/project-knowledge/recovery.js";
+import { emitProjectTaskStateEventInTx } from "./domains/delivery-automation/events.js";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import {
@@ -1493,11 +1494,33 @@ export async function finalizeJob(
       await reportConvergence.finalizeReportJob(tx, jobId, {
         summary: result?.summary ?? null, reportCitations: result?.reportCitations,
       });
+      if (job.canvas_id) {
+        const [canvasRow] = await tx`SELECT target_json FROM canvases WHERE id = ${String(job.canvas_id)}`;
+        await emitProjectTaskStateEventInTx(tx as unknown as typeof sql, {
+          projectId: String(job.project_id),
+          canvasId: String(job.canvas_id),
+          jobId,
+          eventType: "project_task.converged",
+          reason: "report_succeeded",
+          targetJson: canvasRow?.target_json,
+        });
+      }
     } else {
       await reportConvergence.finalizeReportJob(tx, jobId, {
         failed: true,
         error: result?.error ?? "report_failed",
       });
+      if (job.canvas_id) {
+        const [canvasRow] = await tx`SELECT target_json FROM canvases WHERE id = ${String(job.canvas_id)}`;
+        await emitProjectTaskStateEventInTx(tx as unknown as typeof sql, {
+          projectId: String(job.project_id),
+          canvasId: String(job.canvas_id),
+          jobId,
+          eventType: "project_task.blocked",
+          reason: result?.error ?? "report_failed",
+          targetJson: canvasRow?.target_json,
+        });
+      }
     }
     return true;
   }
@@ -1552,6 +1575,38 @@ export async function finalizeJob(
       sourceNodeIds: hubSourceNodeIds,
       trigger: hubTrigger,
     });
+    const canvasId = String(job.canvas_id);
+    const [canvasState] = await tx`
+      SELECT c.target_json,
+        (SELECT status FROM canvas_nodes WHERE canvas_id = c.id AND node_type = 'root' LIMIT 1) AS root_status,
+        (SELECT COUNT(*)::int FROM jobs WHERE canvas_id = c.id AND status IN ('pending','claimed','provisioning','running')) AS active_jobs
+      FROM canvases c WHERE c.id = ${canvasId}`;
+    const targetObj = (canvasState?.target_json ?? {}) as Record<string, unknown>;
+    const convergence = (targetObj.convergence ?? {}) as Record<string, unknown>;
+    if (canvasState?.root_status === "succeeded") {
+      await emitProjectTaskStateEventInTx(tx as unknown as typeof sql, {
+        projectId: String(job.project_id),
+        canvasId,
+        jobId,
+        eventType: "project_task.converged",
+        reason: "root_succeeded",
+        targetJson: targetObj,
+      });
+    } else if (
+      convergence.hub_paused === true
+      || (status === "failed" && Number(canvasState?.active_jobs ?? 0) === 0)
+    ) {
+      await emitProjectTaskStateEventInTx(tx as unknown as typeof sql, {
+        projectId: String(job.project_id),
+        canvasId,
+        jobId,
+        eventType: "project_task.blocked",
+        reason: typeof convergence.paused_reason === "string"
+          ? convergence.paused_reason
+          : (result?.error ?? status),
+        targetJson: targetObj,
+      });
+    }
   }
   return true;
 }
