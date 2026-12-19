@@ -592,6 +592,37 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     assert.deepEqual(await readClassification(sql, id), ready);
   });
 
+  await t.test("应用属性列表从旧规则补算时保留人工排除，换版后重新建议", async () => {
+    const owner = randomUUID();
+    await sql`INSERT INTO projects (id, name) VALUES (${owner}, '海报编辑')`;
+    const xml = "<plist><dict><key>NSPrincipalClass</key><string>NSApplication</string></dict></plist>";
+    const file = await createSharedAsset({ scope: "project", projectId: owner, key: "偏好.txt", origin: "human",
+      actor: "验收", bytes: Buffer.from(xml), contentType: "text/plain" });
+    const version = String(file.version_id);
+    const empty = { domains: [], kinds: [], platforms: [] };
+    await sql`UPDATE shared_asset_version_classifications SET rule_revision=9,
+      observations_json=${sql.json({ ...empty, format: "text", evidence: "unknown" })},
+      effective_json=${sql.json({ ...empty, suggestions: empty })} WHERE version_id=${version}`;
+    const pending = await readClassification(sql, version);
+    assert.ok(pending.pending);
+    const edited = await saveClassification(sql, version, {
+      version_id: version, expected_classification_revision: pending.revision,
+      classification_changes: { platforms: { add: [], remove: ["macos"] } },
+    }, pending);
+    assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
+    const ready = await readClassification(sql, version);
+    assert.equal(ready.pending, false);
+    assert.equal(ready.revision, edited.revision + 1);
+    assert.equal(ready.observations.evidence, "macos_app_plist");
+    assert.deepEqual(ready.corrections, edited.corrections);
+    assert.deepEqual(ready.suggestions, { domains: ["desktop"], kinds: ["config"], platforms: [] });
+    const content = Buffer.from(xml.replace("<dict>", "<dict><key>颜色</key><string>蓝</string>"));
+    const next = await updateSharedAsset({ id: String(file.id), expectedVersion: 1, actor: "验收", content });
+    assert.notEqual(next.version_id, version);
+    assert.deepEqual((await readClassification(sql, String(next.version_id))).suggestions.platforms, ["macos"]);
+    assert.deepEqual(await readClassification(sql, version), ready);
+  });
+
   await t.test("旧规则补算改为依据不一致，保留跨领域更正、摘要与原件", async () => {
     const content = JSON.stringify({ name: "手册", display: "browser", start_url: "/home",
       openapi: "3.0.3", info: { title: "手册", version: "1" }, paths: {} });
@@ -791,6 +822,8 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     await check("展览", "kinds=api");
     await check("展览", "kinds=api&match=suggested", "藏品接口");
     await check("步行", "platforms=ios&match=suggested", "步行版", "路线版");
+    await check("笔记", "domains=desktop&platforms=macos&kinds=config");
+    await check("笔记", "domains=desktop&platforms=macos&kinds=config&match=suggested", "笔记偏好");
     // 完整的页面可以建议源码，含函数示例的说明不可以。两者都还没有用户确认的类型。
     await check("展览", "kinds=source");
     await check("展览", "kinds=source&match=suggested", "展品页面");
@@ -814,6 +847,8 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     }
     await check("展览", "kinds=api&match=suggested");
     await check("展览", "domains=web&kinds=source", "展品页面");
+    await check("笔记", "domains=desktop&platforms=macos&kinds=config", "笔记偏好");
+    await check("笔记", "domains=desktop&platforms=macos&kinds=config&match=suggested");
     await check("展览", "kinds=dataset", "展签清单");
     await check("展览", "kinds=dataset&match=suggested");
     await check("花房", "kinds=dataset&domains=iot&domains=server", "采集记录");

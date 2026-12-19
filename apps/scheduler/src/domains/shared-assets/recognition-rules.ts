@@ -262,6 +262,63 @@ async function androidManifest(text: string) {
   }
 }
 
+// 仅读取完整 XML 属性列表中的直属声明。标准文档头只作字符串比对，不加载 DTD。
+async function applicationPlist(text: string): Promise<AssetObservations["evidence"]> {
+  const { SaxesParser } = await import("saxes");
+  const xml = new SaxesParser({ xmlns: true });
+  const values = new Set(["dict", "array", "string", "integer", "real", "date", "data", "true", "false"]);
+  const stack: { name: string; text: string; keys?: Set<string>; key?: string }[] = [];
+  let valid = true, hasDictionary = false, application = false, incompatible = false, macPlatform = false;
+  xml.on("xmldecl", ({ encoding }) => { valid &&= !encoding || /^utf-?8$/i.test(encoding); });
+  xml.on("doctype", header => {
+    valid &&= /^\s*plist\s+PUBLIC\s+"-\/\/Apple(?: Computer)?\/\/DTD PLIST 1\.0\/\/EN"\s+"http:\/\/www\.apple\.com\/DTDs\/PropertyList-1\.0\.dtd"\s*$/.test(header);
+  });
+  xml.on("opentag", ({ name, uri, attributes }) => {
+    const parent = stack.at(-1);
+    if (uri || Object.keys(attributes).some(key => parent !== undefined || key !== "version" || attributes[key].value !== "1.0")) valid = false;
+    if (!parent) valid &&= name === "plist";
+    else if (parent.name === "plist") {
+      valid &&= !hasDictionary && name === "dict";
+      hasDictionary = true;
+    } else if (parent.name === "dict" && parent.key === undefined) valid &&= name === "key";
+    else valid &&= (parent.name === "dict" || parent.name === "array") && values.has(name);
+    stack.push({ name, text: "", keys: name === "dict" ? new Set() : undefined });
+  });
+  const append = (part: string) => {
+    const item = stack.at(-1);
+    if (item) item.text += part;
+  };
+  xml.on("text", append);
+  xml.on("cdata", append);
+  xml.on("closetag", () => {
+    const item = stack.pop()!;
+    const parent = stack.at(-1);
+    if (item.key !== undefined || (["plist", "dict", "array", "true", "false"].includes(item.name) && item.text.trim())) valid = false;
+    // 根字典只接受直接配对的值。若声明支持的平台，数组里的每一项也必须一致。
+    if (stack.length === 3 && stack[1].key === "CFBundleSupportedPlatforms") {
+      macPlatform = item.name === "string" && item.text === "MacOSX";
+      incompatible ||= !macPlatform;
+    }
+    if (!parent?.keys) return;
+    if (item.name === "key") {
+      if (!item.text || parent.keys.has(item.text)) valid = false;
+      parent.keys.add(item.text);
+      parent.key = item.text;
+      return;
+    }
+    if (stack.length === 2) {
+      if (parent.key === "NSPrincipalClass") application = item.name === "string" && item.text === "NSApplication";
+      if (parent.key === "CFBundlePackageType") valid &&= item.name === "string" && item.text === "APPL";
+      if (parent.key === "LSRequiresIPhoneOS") incompatible ||= item.name !== "false";
+      if (parent.key === "CFBundleSupportedPlatforms") incompatible ||= item.name !== "array" || !macPlatform;
+    }
+    parent.key = undefined;
+  });
+  try { xml.write(text).close(); } catch { return "unknown"; }
+  if (!valid || !application) return "unknown";
+  return incompatible ? "conflict" : "macos_app_plist";
+}
+
 async function inspectContents(bytes: Buffer, maxTextBytes: number): Promise<AssetObservations> {
   if (bytes.length >= 4 && bytes.readUInt32LE(0) === 0x04034b50) return inspectArchive(bytes);
   if (bytes.subarray(0, 5).toString("latin1") === "%PDF-" && bytes.subarray(-1024).includes("%%EOF")) {
@@ -290,6 +347,12 @@ async function inspectContents(bytes: Buffer, maxTextBytes: number): Promise<Ass
   }
   if (/^(?:<\?xml[^>]*>\s*)?<manifest\s/.test(text) && await androidManifest(text)) {
     return { ...bare, evidence: "android_manifest", kinds: ["config"], platforms: ["android"], domains: ["mobile"] };
+  }
+  if (text.startsWith("<") && /<plist(?:\s|>)/.test(text)) {
+    const evidence = await applicationPlist(text);
+    return evidence === "macos_app_plist"
+      ? { ...bare, evidence, domains: ["desktop"], platforms: ["macos"], kinds: ["config"] }
+      : { ...bare, evidence };
   }
   if (/^#{1,3} +\S/m.test(text) && /\n[ \t\r]*\n\S/.test(text)) {
     return { ...bare, evidence: "markdown", kinds: ["document"] };

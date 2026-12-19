@@ -153,6 +153,40 @@ test("应用声明须绑定 XML 根和直属元素，残缺、重名、错层和
   ]) assert.equal((await textSample(input)).evidence, "unknown", input);
 });
 
+test("macOS 应用建议只取属性列表根字典的主类，不读取文件名或外部资源", async () => {
+  const main = "<key>NSPrincipalClass</key><string>NSApplication</string>";
+  const plist = (items: string) => '<plist version="1.0"><dict>' + items + "</dict></plist>";
+  const declaration = '<?xml version="1.0" encoding="UTF-8"?>\n' +
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n';
+  const other = "<key>语言</key><array><string>中文</string></array><key>显示</key><true/>";
+  const app = "<key>CFBundlePackageType</key><string>APPL</string>";
+  const selected = { domains: ["desktop"], kinds: ["config"], platforms: ["macos"] };
+  for (const sample of [
+    "<plist><dict>" + main + "</dict></plist>", declaration + plist(other + main + app),
+    plist(main + "<key>字体</key><dict><key>大小</key><integer>14</integer></dict>"),
+    plist(app + "<!-- 说明 -->" + main.replace("Application", "Applicati&#111;n")),
+    plist("<key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>" + main),
+  ]) {
+    const observed = await textSample(sample);
+    assert.deepEqual(observed, { ...selected, format: "text", evidence: "macos_app_plist" });
+    assert.deepEqual(effectiveSelection(observed, {}), { domains: [], kinds: [], platforms: [], suggestions: selected });
+  }
+  for (const sample of [
+    plist(main.replace("NSApplication", "UIApplication")), plist(main.replace("Class", "ClassName")),
+    plist("<key>示例</key><dict>" + main + "</dict>"), plist("<!-- " + main + " -->"),
+    plist(main + main), plist(main + app.replace("APPL", "FMWK")), plist(main + "<key>缺值</key>"),
+    plist(main + "<string>多余</string>"), plist(main + "<key>示例</key><dict><key>缺值</key></dict>"),
+    plist(main).replace("<dict>", '<dict xmlns="urn:sample">'), plist(main).replace("</dict>", ""),
+    plist(main).replace("</plist>", "<dict/></plist>"), plist(main) + "附录", "<sample>" + plist(main) + "</sample>",
+    "<!DOCTYPE plist>" + plist(main), declaration.replace("PropertyList-1.0.dtd", "other.dtd") + plist(main),
+    declaration.replace("UTF-8", "UTF-16") + plist(main), plist(main).replace("1.0", "2.0"),
+    "<!DOCTYPE plist [<!ENTITY title '便签'>]>" + plist(main),
+  ]) assert.equal((await textSample(sample)).evidence, "unknown", sample);
+  for (const hint of ["<key>LSRequiresIPhoneOS</key><true/>",
+    "<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>",
+  ]) assert.deepEqual(await textSample(plist(main + hint)), { ...unknownAsset(), format: "text", evidence: "conflict" });
+});
+
 test("JSON 重复字段保留格式并拒绝判断，不能按字段顺序或转义后拼写取舍", async () => {
   for (const doc of [
     '{"name":"引用","display":"standalone","start_url":"/a","start_url":"/b"}',
@@ -317,6 +351,7 @@ test("三类目录声明相同的多值筛选，编辑请求明确区分文件�
   const observed = detail.classification.properties.observations;
   assert.ok(observed.required.includes("evidence"));
   assert.deepEqual(observed.properties.evidence.enum, assetEvidenceCodes);
+  assert.ok(observed.properties.evidence.enum.includes("macos_app_plist"));
   assert.deepEqual(observed.properties.format.enum, assetFormats);
   const { content } = paths["/shared-assets/{id}"].patch.requestBody;
   assert.deepEqual(Object.keys(content), ["application/json"]);

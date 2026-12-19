@@ -19,6 +19,7 @@ const explanations: Record<Exclude<AssetObservations["evidence"], "expo_config" 
   ios_package: "目录包含 iOS 应用清单和同名程序。",
   android_package: "目录同时包含 Android 应用清单、程序和资源表。",
   android_manifest: "文件包含 Android 应用清单的命名空间和应用声明。",
+  macos_app_plist: "应用属性列表声明了 macOS 的应用主类 NSApplication。",
   tabular_data: "文件包含表格字段定义，各行数据与字段一一对应。",
   otlp_logs: "OpenTelemetry 日志按来源分组，每条记录都有时间、级别和正文。",
   delimited_table: "表格的列名不重复，各行列数相同，并含数值列。",

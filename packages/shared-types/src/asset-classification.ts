@@ -38,7 +38,7 @@ export type AssetCorrections = { [K in AssetFacet]?: NonNullable<AssetClassifica
 
 export const assetFormats = ["text", "json", "yaml", "pdf", "zip", "binary", "unknown"] as const;
 export const assetEvidenceCodes = [
-  "openapi", "web_manifest", "android_manifest", "desktop_entry", "thing_description", "cloud_template", "service",
+  "openapi", "web_manifest", "android_manifest", "macos_app_plist", "desktop_entry", "thing_description", "cloud_template", "service",
   "expo_config", "tauri_config", "tabular_data", "otlp_logs", "delimited_table", "timestamped_log", "html_page",
   "source", "markdown", "pdf", "android_package", "ios_package", "archive", "conflict", "limit", "unknown",
 ] as const;

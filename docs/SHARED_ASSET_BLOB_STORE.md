@@ -168,8 +168,11 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 | [网页解析](https://parse5.js.org/interfaces/parse5.ParserOptions.html)核实 HTML 文档声明、根元素、有内容的标题和正文，检查原文中的结束标签 | Web、源代码 | 解析器补出的正文和截断的标签不算依据，不执行页面脚本 |
 | [桌面入口](https://specifications.freedesktop.org/desktop-entry/latest/basic-format.html)主组完整声明应用类型、名称和启动项 | 桌面客户端、配置 | 不从其他动作段落借用字段，不执行启动项 |
 | Android 清单根元素声明对应命名空间，且仅有一个直属应用元素 | 移动端、Android、配置 | 只读完整 XML 结构。残缺、嵌套示例及外部声明不算依据 |
+| [Apple 应用属性列表](https://developer.apple.com/documentation/BundleResources/Information-Property-List/NSPrincipalClass)的[根字典](https://developer.apple.com/library/archive/documentation/CoreFoundation/Conceptual/CFPropertyLists/Articles/XMLTags.html)把 `NSPrincipalClass` 直接设为字符串 `NSApplication` | 桌面客户端、macOS、配置 | 若声明[包类型](https://developer.apple.com/documentation/bundleresources/information-property-list/cfbundlepackagetype)，必须为 `APPL`。嵌套示例、重复键、缺值和文件名均不构成依据 |
 
-表中的 Expo、Tauri、内联表格数据资源和 OpenTelemetry 日志要求完整的 JSON 文件。JSON 重复键即使转义后才相同，也按依据冲突处理。分隔表格、逐行日志、网页、桌面入口和 Android 清单分别按各自的格式检查。一个应用列出多个明确的目标，与同一文件同时符合多种互斥清单分开处理。固件仍需可信来源，不根据扩展名或设备名称猜测。
+表中的 Expo、Tauri、内联表格数据资源和 OpenTelemetry 日志要求完整的 JSON 文件。JSON 重复键即使转义后才相同，也按依据冲突处理。分隔表格、逐行日志、网页、桌面入口、Android 清单和 Apple 应用属性列表分别按各自的格式检查。一个应用列出多个明确的目标，与同一文件同时符合多种互斥清单分开处理。固件仍需可信来源，不根据扩展名或设备名称猜测。
+
+Apple 应用属性列表只检查完整的 UTF-8 XML。标准 Apple 文档类型声明只作文字核对，不加载 DTD 或外部资源。二进制属性列表不据此分类。主类符合条件但文件同时[要求 iPhone 环境](https://developer.apple.com/documentation/bundleresources/information-property-list/lsrequiresiphoneos)，或明示的平台列表未能确认只支持 macOS 时，显示“分类依据不一致”。不根据 `UIApplication` 猜测具体移动平台。
 
 **识别还没结束时**
 
