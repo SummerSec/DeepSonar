@@ -288,6 +288,10 @@ export function TaskGroupChat({
   };
 
   const insertMentionForMember = (member: GroupChatMember) => {
+    if (member.isHub && !member.waitingHuman) {
+      insertGenericHubMention();
+      return;
+    }
     setSelectedChannel("group");
     recipientGuardState.lockMember(member);
     setDraft((current) => `@${member.handle} ${current.replace(/^@[^\s@]+\s*/u, "")}`);

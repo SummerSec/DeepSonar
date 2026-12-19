@@ -378,10 +378,10 @@ export function formatRoundStatusSummary(round: GroupChatRound): GroupChatRoundS
 
 /**
  * 解析群聊输入框的 `@目标` 路由规则：
- * - 不带 `@` 或 `@hub`：默认发给通用 Hub（Hub 处于 waiting_human 时自动走人工请求绑定；无活跃 Hub 时由后端自动唤醒）
- * - `@hub-<序号>`：严格指向该编号 Hub；仅在该 Hub 自身活跃或待人工回复时放行，历史已结束或非当前最新活跃 Hub 一律拒绝，绝不静默转交其他轮次
+ * - 不带 `@` 或无编号 `@hub`：发给当前轮通用 Hub（Hub 处于 waiting_human 时自动走人工请求绑定；无活跃 Hub 时由后端自动唤醒）
+ * - `@hub-<序号>`：仅在该编号 Hub 自身处于 waiting_human（服务端强校验 request_id + expected_revision）时放行；历史已结束与非待人工活跃 Hub 一律拒绝，避免客户端列表未刷新或上传附件期间服务端换轮造成错投
  * - `@all` / `@everyone` / `@所有人`：显式拒绝，避免打断全部并行 Worker
- * - `@<成员handle>`（如 `@explore-1`）或唯一活跃的 `@<角色>`（如 `@explore`）：定向注入该成员（waiting_human 走请求绑定）
+ * - `@<成员handle>`（如 `@explore-1`）或唯一活跃的 `@<角色>`（如 `@explore`）：定向注入该成员（走 node_id 或 waiting_request 服务端强绑定）
  */
 export function parseGroupChatMention(
   rawText: string,
@@ -479,24 +479,15 @@ export function parseGroupChatMention(
         member: found,
         body: rest,
         mentionToken,
-        error: `${found.label}（@${found.handle}）已结束，不会自动转交给通用 Hub 或其他轮次；请改用 @hub，或在下方选择「续接旧 Hub」/进入 ${found.label} 单聊续接。`,
-      };
-    }
-    if (latestHub && latestHub.jobId !== found.jobId) {
-      return {
-        target: null,
-        member: found,
-        body: rest,
-        mentionToken,
-        error: `${found.label}（@${found.handle}）不是当前最新活跃 Hub，不会自动转交给其他轮次；请确认目标或改用 @hub。`,
+        error: `${found.label}（@${found.handle}）已结束，不会自动转交给通用 Hub 或其他轮次；请改用无编号 @hub，或在下方选择「续接旧 Hub」/进入 ${found.label} 单聊续接。`,
       };
     }
     return {
-      target: { kind: "hub" },
+      target: null,
       member: found,
       body: rest,
       mentionToken,
-      error: null,
+      error: `${found.label}（@${found.handle}）的编号仅用于展示，非待人工 Hub 通道按当前轮路由且不锁定单轮运行；请改用无编号 @hub 发给当前轮。`,
     };
   }
   if (!found.active) {
@@ -913,13 +904,10 @@ export type GroupDraftRecipientGuard =
 
 const NON_LOCKABLE_MENTION_TOKENS = new Set(["@hub", "@all", "@everyone", "@所有人"]);
 
-function isMemberDirectlySendable(member: GroupChatMember, members: readonly GroupChatMember[]): boolean {
+function isMemberDirectlySendable(member: GroupChatMember): boolean {
   if (!member.active) return false;
   if (member.waitingHuman) return true;
-  if (member.isHub) {
-    const latestHub = members.find((item) => item.isHub) ?? null;
-    return !latestHub || latestHub.jobId === member.jobId;
-  }
+  if (member.isHub) return false;
   return Boolean(member.nodeId);
 }
 
@@ -969,7 +957,7 @@ export function evaluateGroupDraftRecipientGuard(input: {
   if (mention.target && resolved?.jobId === lock.jobId) return { blocked: false, kind: "none" };
 
   const originalMember = members.find((member) => member.jobId === lock.jobId) ?? null;
-  const canSwitchBackToOriginal = Boolean(originalMember && isMemberDirectlySendable(originalMember, members));
+  const canSwitchBackToOriginal = Boolean(originalMember && isMemberDirectlySendable(originalMember));
   const canConfirmResolved = Boolean(mention.target && resolved && resolved.jobId !== lock.jobId);
   const origShortId = lock.jobId.slice(0, 8);
 

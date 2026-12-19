@@ -238,6 +238,23 @@ test("parseGroupChatMention routes default, @hub, and current numbered hub to wa
   assert.equal(endedNumberedHub.target, null);
   assert.match(endedNumberedHub.error ?? "", /不会自动转交给通用 Hub 或其他轮次/);
 
+  // 活跃但非待人工的编号 @hub-2 也必须拒绝（服务端通用 hub 通道不锁定单轮，须由用户明确选用无编号 @hub）
+  const runningHubMembers = buildGroupChatMembers(
+    [
+      makeJob({ id: "hub-r1", type: "hub_reason", status: "succeeded", created_at: "2026-12-16T10:00:00.000Z" }),
+      makeJob({ id: "hub-r2", type: "hub_reason", status: "running", created_at: "2026-12-16T10:10:00.000Z" }),
+    ],
+    [],
+  );
+  const numberedRunningHub = parseGroupChatMention("@hub-2 只发给第 2 轮", runningHubMembers);
+  assert.equal(numberedRunningHub.target, null);
+  assert.equal(numberedRunningHub.member?.jobId, "hub-r2");
+  assert.match(numberedRunningHub.error ?? "", /编号仅用于展示.*改用无编号 @hub/);
+
+  const unnumberedRunningHub = parseGroupChatMention("@hub 明确发给当前轮", runningHubMembers);
+  assert.deepEqual(unnumberedRunningHub.target, { kind: "hub" });
+  assert.equal(unnumberedRunningHub.error, null);
+
   const activeWorker = parseGroupChatMention("@explore 继续查接口", members);
   assert.deepEqual(activeWorker.target, { kind: "job", node_id: "n-run", jobId: "w-run" });
   assert.equal(activeWorker.error, null);

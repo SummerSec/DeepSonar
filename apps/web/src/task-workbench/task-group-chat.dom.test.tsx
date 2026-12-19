@@ -1287,10 +1287,15 @@ test("PR #1709 P1：编号历史 Hub（@hub-1）不得静默转交给另一轮�
     body_json: { reason: "请确认第 2 轮高危验证授权" },
   });
 
+  const uploadedFiles: string[] = [];
   const sentPayloads: Array<{ target: unknown; body: string }> = [];
   Object.assign(api, {
     canvasMessages: async () => ({ items: [], limit: 200 }),
     canvasBroadcasts: async () => ({ items: [], limit: 500 }),
+    uploadProjectSharedAsset: async (_projectId: string, file: File) => {
+      uploadedFiles.push(file.name);
+      return { version_id: `ver-${uploadedFiles.length}` };
+    },
     job: async () => ({
       job: { id: hub2Waiting.id, canvas_id: "canvas-p1-hub", status: "waiting_human" },
       human_request: { event_id: "req-round-2", current: true, payload: { reason: "请确认第 2 轮高危验证授权" } },
@@ -1320,15 +1325,114 @@ test("PR #1709 P1：编号历史 Hub（@hub-1）不得静默转交给另一轮�
   assert.ok(historyBtn);
   await act(async () => { historyBtn.click(); });
   assert.equal(container.querySelector('button[aria-label="在群聊中 @hub-1"]'), null, "已结束历史 Hub 不得展示 @ 快捷按钮");
-  assert.ok(container.querySelector('button[aria-label="在群聊中 @hub-2"]'), "活跃 Hub #2 应保留 @hub-2 快捷按钮");
+  assert.ok(container.querySelector('button[aria-label="在群聊中 @hub-2"]'), "待人工 Hub #2 应保留 @hub-2 快捷按钮");
 
-  // 在输入框明确写入编号历史 @hub-1：必须拒绝并保留草稿，绝不得转交第 2 轮等待中的 Hub #2
+  // 在输入框明确写入编号历史 @hub-1 并附加文件：必须拒绝并保留草稿与附件，在上传与写入前同时拦截按钮与键盘提交
   const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+  const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
   const sendBtn = Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent?.trim() === "发送") as HTMLButtonElement;
   await setTextareaValue(dom, textarea, "@hub-1 补一条第 1 轮说明");
+  await attachFiles(dom, fileInput, [new dom.window.File(["hist-note"], "hist-note.txt", { type: "text/plain" })]);
   assert.equal(sendBtn.disabled, true, "命中历史编号 @hub-1 时必须禁用发送");
   assert.match(container.textContent ?? "", /Hub #1（@hub-1）已结束，不会自动转交给通用 Hub 或其他轮次/);
-  await act(async () => { sendBtn.click(); });
-  assert.equal(sentPayloads.length, 0, "点击发送绝不得把历史 @hub-1 转交第 2 轮或通用 Hub");
+  await act(async () => {
+    textarea.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true }));
+    textarea.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true }));
+    sendBtn.click();
+  });
+  assert.equal(uploadedFiles.length, 0, "历史 @hub-1 被拒绝时不得上传附件");
+  assert.equal(sentPayloads.length, 0, "点击发送或键盘提交绝不得把历史 @hub-1 转交第 2 轮或通用 Hub");
   assert.equal(textarea.value, "@hub-1 补一条第 1 轮说明", "拒绝时必须保留用户草稿");
+  assert.match(container.textContent ?? "", /hist-note\.txt/, "拒绝时必须保留用户附件");
+});
+
+test("PR #1709 P1 续评：客户端列表未刷新而服务端已换轮时，活跃非待人工 @hub-2 必须在上传与写入前拦截，改用无编号 @hub 才可发往当前轮", async (t) => {
+  const { dom, container, root, TaskGroupChat } = await setupDom(t);
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+
+  // 客户端仍停留在第 2 轮快照（Hub #2 running），而服务端已切换至第 3 轮（hub-round-3）。
+  const hub1Ended = makeJob({ id: "hub-round-1", type: "hub_reason", role_name: "Hub", status: "succeeded", created_at: "2026-12-16T10:00:00.000Z" });
+  const hub2RunningStale = makeJob({ id: "hub-round-2", type: "hub_reason", role_name: "Hub", status: "running", created_at: "2026-12-16T10:10:00.000Z" });
+  const serverActiveHubId = "hub-round-3";
+
+  const uploadedFiles: string[] = [];
+  const writtenToServerHubs: Array<{ serverHubId: string; target: unknown; body: string }> = [];
+
+  Object.assign(api, {
+    canvasMessages: async () => ({ items: [], limit: 200 }),
+    canvasBroadcasts: async () => ({ items: [], limit: 500 }),
+    uploadProjectSharedAsset: async (_projectId: string, file: File) => {
+      uploadedFiles.push(file.name);
+      return { version_id: `ver-${uploadedFiles.length}` };
+    },
+    createCanvasMessage: async (_canvasId: string, body: { message_id: string; target: unknown; body: string }) => {
+      writtenToServerHubs.push({ serverHubId: serverActiveHubId, target: body.target, body: body.body });
+      return {
+        id: body.message_id,
+        canvas_id: "canvas-p1-server-rotate",
+        human_node_id: "hn-rotate",
+        target_kind: "hub" as const,
+        target_node_id: null,
+        target_job_id: serverActiveHubId,
+        body: body.body,
+        status: "planned" as const,
+        delivery_status: "planned" as const,
+        planned_at: "2026-12-16T10:20:00.000Z",
+        delivered_at: null,
+        acknowledged_at: null,
+        ack_summary: null,
+        error: null,
+        attachments: [],
+      };
+    },
+  });
+
+  await act(async () => {
+    root.render(createElement(TaskGroupChat, {
+      canvasId: "canvas-p1-server-rotate",
+      projectId: "proj-1",
+      jobs: [hub1Ended, hub2RunningStale],
+      nodes: [],
+      onOpenJob: () => {},
+    }));
+  });
+
+  const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+  const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+  const sendBtn = () => Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent?.trim() === "发送") as HTMLButtonElement;
+
+  // 点击成员栏运行中 Hub #2 的 @ 按钮应明确写入无编号 @hub，而不是伪装可锁定单轮的 @hub-2。
+  const activeHubMentionBtn = container.querySelector('button[aria-label="在群聊中 @hub"]') as HTMLButtonElement;
+  assert.ok(activeHubMentionBtn, "活跃非待人工 Hub 的 @ 入口应明确标注 @hub");
+  assert.equal(container.querySelector('button[aria-label="在群聊中 @hub-2"]'), null);
+  await act(async () => { activeHubMentionBtn.click(); });
+  assert.equal(textarea.value, "@hub ");
+
+  // 用户手动输入显式编号 @hub-2 并附带附件：即使客户端列表未变、服务端已换到 hub-round-3，也必须直接阻断。
+  await setTextareaValue(dom, textarea, "@hub-2 只允许第 2 轮执行的指令");
+  await attachFiles(dom, fileInput, [new dom.window.File(["r2-only"], "r2-only.txt", { type: "text/plain" })]);
+  assert.equal(sendBtn().disabled, true, "非待人工显式编号 @hub-2 必须禁用发送");
+  assert.match(container.textContent ?? "", /编号仅用于展示.*改用无编号 @hub/);
+
+  await act(async () => {
+    textarea.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true }));
+    textarea.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true }));
+    sendBtn().click();
+  });
+  assert.equal(uploadedFiles.length, 0, "显式编号 @hub-2 阻断时不得上传附件");
+  assert.equal(writtenToServerHubs.length, 0, "客户端列表未变而服务端已换轮时，绝不得把 @hub-2 写入新轮 hub-round-3");
+  assert.equal(textarea.value, "@hub-2 只允许第 2 轮执行的指令", "阻断时必须保留草稿正文");
+  assert.match(container.textContent ?? "", /r2-only\.txt/, "阻断时必须保留草稿附件");
+
+  // 仅当用户明确改为无编号 @hub 后才允许发送往当前轮。
+  await setTextareaValue(dom, textarea, "@hub 确认改发给当前活跃轮次");
+  assert.equal(sendBtn().disabled, false);
+  await act(async () => { sendBtn().click(); });
+  assert.deepEqual(uploadedFiles, ["r2-only.txt"]);
+  assert.equal(writtenToServerHubs.length, 1);
+  assert.deepEqual(writtenToServerHubs[0], {
+    serverHubId: serverActiveHubId,
+    target: { kind: "hub" },
+    body: "确认改发给当前活跃轮次",
+  });
 });

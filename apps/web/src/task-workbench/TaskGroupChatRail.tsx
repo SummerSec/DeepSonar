@@ -185,8 +185,8 @@ export function TaskGroupChatRail({
         {member.active && (
           <button
             type="button"
-            title={`在群聊中 @${member.handle}`}
-            aria-label={`在群聊中 @${member.handle}`}
+            title={member.isHub && !member.waitingHuman ? "在群聊中 @hub（发给当前活跃 Hub）" : `在群聊中 @${member.handle}`}
+            aria-label={member.isHub && !member.waitingHuman ? "在群聊中 @hub" : `在群聊中 @${member.handle}`}
             onClick={() => onMentionMember(member)}
             className="ds-chat-member-at"
           >
