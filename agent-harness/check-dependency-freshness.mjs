@@ -352,10 +352,10 @@ function isPublicNpmResolution(pkgName, resolvedVersion, lockPackages, npmrc, de
     if (normalizeRegistryOrigin(resolution.tarball) !== PUBLIC_NPM_REGISTRY_ORIGIN) {
       return { ok: false, reason: "non-public-tarball" };
     }
-    return { ok: true, reason: null };
   }
-  // 无显式公共 tarball URL 时，仅凭 integrity 不能证明包名可公开（可能是公共 registry 上的私有包
-  // 或用户/环境级 registry 覆盖）；必须由仓库 THIRD_PARTY_NOTICES.md 显式登记公开上游地址才允许外发查询。
+  // 即使 tarball 指向 registry.npmjs.org 或仅有 integrity，该主机仍承载私有包；
+  // tarball 主机只用于排除非公开来源，不作为放行凭据。
+  // 所有 npm 元数据外发必须命中经审查的 THIRD_PARTY_NOTICES.md 公开名单。
   if (declaredPublicPackages.has(pkgName)) {
     return { ok: true, reason: null };
   }

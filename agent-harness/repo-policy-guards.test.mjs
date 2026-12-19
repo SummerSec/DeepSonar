@@ -545,12 +545,17 @@ test("依赖新鲜度 CLI --strict 对缺文件/解析失败/空报告必须失�
         "| 包名 | 上游仓库 | 当前版本 | 用途 | 许可证 |",
         "| --- | --- | --- | --- | --- |",
         "| **public-ok** | https://github.com/example/public-ok | `1.2.3` | test | `MIT` |",
+        "| **public-mirrored** | https://github.com/example/public-mirrored | `1.0.0` | test | `MIT` |",
       ].join("\n"),
       "utf8",
     );
     writeFileSync(
       path.join(temp, "package.json"),
-      JSON.stringify({ name: "fixture-root", private: true, devDependencies: { "public-ok": "^1.2.3" } }),
+      JSON.stringify({
+        name: "fixture-root",
+        private: true,
+        devDependencies: { "public-ok": "^1.2.3", "public-mirrored": "1.0.0" },
+      }),
       "utf8",
     );
     mkdirSync(path.join(temp, "packages/app"), { recursive: true });
@@ -561,6 +566,7 @@ test("依赖新鲜度 CLI --strict 对缺文件/解析失败/空报告必须失�
         dependencies: {
           "@corp-private/secret-sdk": "1.0.0",
           "@private-on-npmjs/integrity-only": "1.0.0",
+          "@private-on-npmjs/tarball-only": "1.0.0",
           "@ghost/unlisted": "2.0.0",
           "@fixture/internal": "workspace:*",
         },
@@ -584,6 +590,9 @@ test("依赖新鲜度 CLI --strict 对缺文件/解析失败/空报告必须失�
         "      public-ok:",
         "        specifier: ^1.2.3",
         "        version: 1.2.3",
+        "      public-mirrored:",
+        "        specifier: 1.0.0",
+        "        version: 1.0.0",
         "  packages/app:",
         "    dependencies:",
         "      '@corp-private/secret-sdk':",
@@ -592,13 +601,20 @@ test("依赖新鲜度 CLI --strict 对缺文件/解析失败/空报告必须失�
         "      '@private-on-npmjs/integrity-only':",
         "        specifier: 1.0.0",
         "        version: 1.0.0",
+        "      '@private-on-npmjs/tarball-only':",
+        "        specifier: 1.0.0",
+        "        version: 1.0.0",
         "packages:",
         "  'public-ok@1.2.3':",
-        "    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==}",
+        "    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==, tarball: https://registry.npmjs.org/public-ok/-/public-ok-1.2.3.tgz}",
+        "  'public-mirrored@1.0.0':",
+        "    resolution: {integrity: sha512-DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD==, tarball: https://mirror.internal.invalid/public-mirrored-1.0.0.tgz}",
         "  '@corp-private/secret-sdk@1.0.0':",
         "    resolution: {integrity: sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB==}",
         "  '@private-on-npmjs/integrity-only@1.0.0':",
         "    resolution: {integrity: sha512-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC==}",
+        "  '@private-on-npmjs/tarball-only@1.0.0':",
+        "    resolution: {integrity: sha512-EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE==, tarball: https://registry.npmjs.org/@private-on-npmjs/tarball-only/-/tarball-only-1.0.0.tgz}",
       ].join("\n"),
       "utf8",
     );
@@ -619,10 +635,14 @@ test("依赖新鲜度 CLI --strict 对缺文件/解析失败/空报告必须失�
     assert.equal(exitCode, 1, "strict mode must fail when unverified-source packages remain");
     const byName = new Map(report.npm.map((r) => [r.package, r]));
     assert.equal(byName.get("public-ok")?.status, "current");
+    assert.equal(byName.get("public-mirrored")?.status, "unverified-source");
+    assert.equal(byName.get("public-mirrored")?.skipReason, "non-public-tarball");
     assert.equal(byName.get("@corp-private/secret-sdk")?.status, "unverified-source");
     assert.equal(byName.get("@corp-private/secret-sdk")?.skipReason, "non-public-registry");
     assert.equal(byName.get("@private-on-npmjs/integrity-only")?.status, "unverified-source");
     assert.equal(byName.get("@private-on-npmjs/integrity-only")?.skipReason, "unverified-public-provenance");
+    assert.equal(byName.get("@private-on-npmjs/tarball-only")?.status, "unverified-source");
+    assert.equal(byName.get("@private-on-npmjs/tarball-only")?.skipReason, "unverified-public-provenance");
     assert.equal(byName.get("@ghost/unlisted")?.status, "unverified-source");
     assert.equal(byName.get("@ghost/unlisted")?.skipReason, "missing-in-lockfile");
     assert.equal(byName.has("@leak/never-query"), false);
