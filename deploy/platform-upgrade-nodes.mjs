@@ -59,7 +59,12 @@ export async function remoteNodeAction(request, testDependencies = {}) {
   const archiveMaxBytes = 64 * 1024 * 1024;
   const archiveLimitError = () => Object.assign(new Error("worker opensandbox backup exceeds 64 MiB"), {code: "ARCHIVE_TOO_LARGE"});
   const runBinary = testDependencies.runBinary ?? ((args, input) => {
-    const result = spawnSync("docker", args, { input, timeout: 180_000, maxBuffer: archiveMaxBytes });
+    // spawnSync counts stderr against maxBuffer too. A Docker warning must
+    // not truncate a valid archive or hide the first byte over the limit.
+    const result = (testDependencies.spawnSync ?? spawnSync)("docker", args, {
+      input, timeout: 180_000, maxBuffer: archiveMaxBytes,
+      stdio: ["pipe", "pipe", args.includes("-czf") ? "ignore" : "pipe"],
+    });
     if (args.includes("-czf") && result.stdout?.length > archiveMaxBytes) throw archiveLimitError();
     if (result.error || result.status !== 0) throw new Error("managed node Docker operation failed; target remains fenced");
     return result.stdout;

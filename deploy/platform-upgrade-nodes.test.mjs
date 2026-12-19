@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, writeFile, rm, stat, symlink, truncate } from "node:fs/promises";
@@ -16,7 +16,7 @@ const generation = "12345678-1234-1234-1234-123456789abc";
 const digest = `sha256:${"a".repeat(64)}`;
 const token = "fixture-generation-token-not-production";
 const images = Object.fromEntries(["scheduler", "web", "image-admission"].map(key => [key, `ghcr.io/summersec/deepsonar-${key}@${digest}`]));
-async function fixture(kind = "worker", { id = "fixture", withPreflight = false, initialOpenSandboxImage = null, opensandboxMounts = [], opensandboxConfigPath = null, onBinaryRun } = {}) {
+async function fixture(kind = "worker", { id = "fixture", withPreflight = false, initialOpenSandboxImage = null, opensandboxMounts = [], opensandboxConfigPath = null, onBinaryRun, spawnDocker } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "managed-node-"));
   await writeFile(join(directory, "compose.yml"), "services: {}\n");
   const node = { id, kind, ssh_host: "fixture@managed.example", directory, project: `managed-fixture-${directory.split("/").at(-1).toLowerCase()}`, compose_files: ["compose.yml"] };
@@ -123,7 +123,7 @@ async function fixture(kind = "worker", { id = "fixture", withPreflight = false,
     assert.equal(createHash("sha256").update(envelope.module).digest("hex"), envelope.module_sha256);
     // Execute the actual transmitted module, with Docker replaced by an isolated fixture.
     const module = await import(`data:text/javascript;base64,${Buffer.from(envelope.module).toString("base64")}`);
-    return module.execute(envelope.request, { run, runBinary });
+    return module.execute(envelope.request, spawnDocker ? { run, spawnSync: spawnDocker } : { run, runBinary });
   } });
   return { directory, node, inventory, runner, run, runBinary, calls, binaryCalls, rows: () => rows, envelope: () => lastEnvelope,
     setLiveWorkerConfigText: value => { liveWorkerConfigText = value; },
@@ -494,18 +494,21 @@ test("#1695 only a Server change samples the compressed volume before stopping t
   const f = await fixture("worker", {
     initialOpenSandboxImage: source, opensandboxConfigPath: "config.toml",
     opensandboxMounts: [{ Type: "volume", Name: "isolated-data", Destination: "/var/lib/opensandbox" }],
-    onBinaryRun(args, input) {
+    spawnDocker(command, args, options) {
+      assert.equal(command, "docker");
       assert.ok(args.includes("--network=none"));
       if (f.rows()[0].State.Running) assert.ok(args.includes("--pull=never"));
       if (args.includes("--entrypoint=/bin/bash")) {
         assert.ok(args[args.indexOf("--mount") + 1].endsWith(",readonly"));
-        return execFileSync("bash", ["-o", "pipefail", "-c", args.at(-1).replace("/opensandbox-data", ".")], { cwd: volume });
+        return spawnSync("bash", ["-o", "pipefail", "-c", args.at(-1).replace("/opensandbox-data", ".")], { ...options, cwd: volume });
       }
-      if (args.includes("-tzf")) return execFileSync("tar", ["-tzf", "-"], { input });
+      if (args.includes("-tzf")) return spawnSync("tar", ["-tzf", "-"], options);
       assert.ok(args.includes("-czf") && args[args.indexOf("--mount") + 1].endsWith(",readonly"));
-      const bytes = execFileSync("tar", ["-czf", "-", "-C", volume, "."], { maxBuffer: 80 * 1024 * 1024 });
-      sizes.push(bytes.length);
-      return bytes;
+      // Exercise the actual process limit with Docker-like diagnostics.
+      const result = spawnSync("sh", ["-c", 'echo "Docker memory warning" >&2; exec tar -czf - -C "$1" .', "fixture", volume], options);
+      assert.equal(result.stderr, null);
+      sizes.push(result.stdout.length);
+      return result;
     },
   });
   t.after(f.cleanup);
