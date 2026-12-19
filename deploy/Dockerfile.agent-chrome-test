@@ -14,8 +14,8 @@ ARG CHROMIUM_COMMON_AMD64_URL=https://snapshot.debian.org/archive/debian-securit
 ARG CHROMIUM_COMMON_ARM64_URL=https://snapshot.debian.org/archive/debian-security/20260731T150449Z/pool/updates/main/c/chromium/chromium-common_151.0.7922.71-1~deb12u1_arm64.deb
 ARG CHROMIUM_COMMON_AMD64_SHA256=a99c21a89cac35e18997df511d4173cfb7bc57ea0312e88b0c3b99e564050938
 ARG CHROMIUM_COMMON_ARM64_SHA256=d26cdb3cc2ed1080a499603f5f0483ee9f377c9a753a8469dcf5be2004e74e8d
-ARG PLAYWRIGHT_CORE_VERSION=1.62.1
-ARG PLAYWRIGHT_CORE_INTEGRITY=sha512-wPYSwEBJY9GHraISXqyqtx0na0LpO3XEX7jNDhntbex7tzUS7kLnZsOlFruFJB4Hi/rhDMjXGqHewDZ68nYZVw==
+ARG PLAYWRIGHT_CORE_VERSION=1.66.1
+ARG PLAYWRIGHT_CORE_INTEGRITY=sha512-lP5efAl+gYWinAxY57w9Nmrx84KG5xTxwNkMp+wygEFVXHLLjSIoVqRqW0DgJlLcTdr4qOKjyiyMb3tLHxJBAg==
 
 USER root
 RUN set -eux; \
@@ -60,7 +60,7 @@ RUN set -eux; \
   rm -f /tmp/chrome-headless.sh /tmp/chrome-test-env.sh; \
   if ! getent group deepsonar >/dev/null; then groupadd --gid 1001 deepsonar; fi; \
   if ! id deepsonar >/dev/null 2>&1; then useradd --uid 1001 --gid deepsonar --create-home --shell /bin/bash deepsonar; fi; \
-  node -e 'const fs=require("node:fs"); const m={contract:"deepsonar.runtime.contract/v1",toolset:"chrome-test",imageKey:"deepsonar-chrome-test",project_opt_in:true,tools:["chromium@151.0.7922.71","chromium-common@151.0.7922.71","chromium-headless","remote-debugging-cdp","playwright-core@1.62.1","node","pi"],browser:{binary:"/usr/bin/chromium",protocol:"cdp",wrapper:"/opt/deepsonar/bin/chrome-headless.sh",requiredFlags:["--no-sandbox","--headless=new"]},entrypoints:{check:"/opt/deepsonar/bin/chrome-test-env.sh",launch:"/opt/deepsonar/bin/chrome-headless.sh",smoke:"/opt/deepsonar/chrome-test-smoke.mjs"}}; fs.writeFileSync("/opt/deepsonar/tool-manifest.json",JSON.stringify(m,null,2)+"\n")'; \
+  node -e 'const fs=require("node:fs"); const m={contract:"deepsonar.runtime.contract/v1",toolset:"chrome-test",imageKey:"deepsonar-chrome-test",project_opt_in:true,tools:["chromium@151.0.7922.71","chromium-common@151.0.7922.71","chromium-headless","remote-debugging-cdp","playwright-core@1.66.1","node","pi"],browser:{binary:"/usr/bin/chromium",protocol:"cdp",wrapper:"/opt/deepsonar/bin/chrome-headless.sh",requiredFlags:["--no-sandbox","--headless=new"]},entrypoints:{check:"/opt/deepsonar/bin/chrome-test-env.sh",launch:"/opt/deepsonar/bin/chrome-headless.sh",smoke:"/opt/deepsonar/chrome-test-smoke.mjs"}}; fs.writeFileSync("/opt/deepsonar/tool-manifest.json",JSON.stringify(m,null,2)+"\n")'; \
   chown -R deepsonar:deepsonar /opt/deepsonar /workspace
 
 COPY agent-harness/runtime-manuals /opt/deepsonar/runtime-manuals

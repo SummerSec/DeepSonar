@@ -13,7 +13,7 @@
     "git": { "version": "snapshot", "capabilities": ["source-control"] }
   },
   "npm": {
-    "playwright-core": { "version": "1.62.1", "integrity": "sha512-wPYSwEBJY9GHraISXqyqtx0na0LpO3XEX7jNDhntbex7tzUS7kLnZsOlFruFJB4Hi/rhDMjXGqHewDZ68nYZVw==", "capabilities": ["cdp-client"] }
+    "playwright-core": { "version": "1.66.1", "integrity": "sha512-lP5efAl+gYWinAxY57w9Nmrx84KG5xTxwNkMp+wygEFVXHLLjSIoVqRqW0DgJlLcTdr4qOKjyiyMb3tLHxJBAg==", "capabilities": ["cdp-client"] }
   },
   "toolsets": {
     "chrome-test": {
