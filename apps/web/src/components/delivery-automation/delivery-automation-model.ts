@@ -66,7 +66,6 @@ export const BATCH_MODE_LABELS: Record<DeliveryBatchMode, string> = {
 export const CITATION_SOURCE_LABELS: Record<string, string> = {
   report_citation: "定稿报告引用",
   job_shared_asset: "作业冻结挂载",
-  task_result_declaration: "任务结果声明",
 };
 
 export const BASELINE_FILTER_OPTIONS = [

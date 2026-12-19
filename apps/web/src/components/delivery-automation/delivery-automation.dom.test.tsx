@@ -48,10 +48,15 @@ async function setupDom() {
   return { dom, container, root, cleanup };
 }
 
-function makeSyntheticSummary(): DeliverySummaryResponse {
+function makeSyntheticSummary(overrides?: Partial<DeliverySummaryResponse>): DeliverySummaryResponse {
   return {
     generated_at: "2026-12-19T12:00:00.000Z",
     scope: { mode: "project", project_id: PROJECT_ID, delivery_batch: null },
+    source_access: {
+      assets_readable: true,
+      findings_readable: true,
+      platform_ops_readable: true,
+    },
     counts: {
       total_tasks: 5,
       period_compliant: 1,
@@ -114,6 +119,7 @@ function makeSyntheticSummary(): DeliverySummaryResponse {
         delivery_batch: "2026-W51",
         check_item_key: "sec-1",
         expected_baseline: { declared: true, target_asset_id: "a1", object_key: "spec-A.md", target_version: "v2", source: "task_contract_delivery" },
+        declared_baseline: null,
         actual_citation: { asset_id: "a1", logical_key: "spec-A.md", version: 2, version_label: "v2", source: "report_citation", source_id: "r1", citations: [] },
         catalog_latest: { asset_id: "a1", logical_key: "spec-A.md", current_version: 3, newer_than_expected: true },
         baseline_status: "matched",
@@ -137,6 +143,7 @@ function makeSyntheticSummary(): DeliverySummaryResponse {
         delivery_batch: "2026-W51",
         check_item_key: "sec-2",
         expected_baseline: { declared: true, target_asset_id: "a1", object_key: "spec-A.md", target_version: "v2", source: "task_contract_delivery" },
+        declared_baseline: "v2",
         actual_citation: { asset_id: "a1", logical_key: "spec-A.md", version: 2, version_label: "v2", source: "job_shared_asset", source_id: "r2", citations: [] },
         catalog_latest: { asset_id: "a1", logical_key: "spec-A.md", current_version: 3, newer_than_expected: true },
         baseline_status: "matched",
@@ -160,6 +167,7 @@ function makeSyntheticSummary(): DeliverySummaryResponse {
         delivery_batch: "2026-W51",
         check_item_key: "sec-3",
         expected_baseline: { declared: true, target_asset_id: "a1", object_key: "spec-A.md", target_version: "v2", source: "task_contract_delivery" },
+        declared_baseline: null,
         actual_citation: { asset_id: "a1", logical_key: "spec-A.md", version: 2, version_label: "v2", source: "report_citation", source_id: "r3", citations: [] },
         catalog_latest: { asset_id: "a1", logical_key: "spec-A.md", current_version: 3, newer_than_expected: true },
         baseline_status: "matched",
@@ -175,6 +183,7 @@ function makeSyntheticSummary(): DeliverySummaryResponse {
       },
     ],
     truncated: false,
+    ...overrides,
   };
 }
 
@@ -241,6 +250,58 @@ test("交付核对面板正交展示三类判据、目录新版提示、共同�
     });
     assert.match(container.textContent ?? "", /无权查看交付核对摘要/);
     assert.doesNotMatch(container.textContent ?? "", /v2 达标且独立验收通过/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await cleanup();
+  }
+});
+
+test("交付核对面板在缺少 assets:read / findings:read 时显式提示来源权限不足，不暗示记录不存在", async () => {
+  const { container, root, cleanup } = await setupDom();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify(
+        makeSyntheticSummary({
+          source_access: {
+            assets_readable: false,
+            findings_readable: false,
+            platform_ops_readable: false,
+          },
+          shared_blockers: [],
+          items: [
+            {
+              ...makeSyntheticSummary().items[1],
+              actual_citation: { asset_id: null, logical_key: null, version: null, version_label: null, source: null, source_id: null, citations: [] },
+              catalog_latest: { asset_id: null, logical_key: null, current_version: null, newer_than_expected: false },
+              baseline_status: "unverified_missing_version",
+              baseline_reason: "当前凭据缺少 assets:read 权限，未读取共享资产与版本引用，保持未核实（不表示引用或资产不存在）。",
+            },
+          ],
+        }),
+      ),
+      { status: 200 },
+    )) as typeof fetch;
+
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          MemoryRouter,
+          null,
+          createElement(ProjectDeliverySummaryPanel, { projectId: PROJECT_ID }),
+        ),
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const text = container.textContent ?? "";
+    assert.match(text, /当前凭据未覆盖以下来源权限/);
+    assert.match(text, /assets:read/);
+    assert.match(text, /findings:read/);
+    assert.match(text, /未获 assets:read 授权（未核对）/);
+    assert.match(text, /未获 assets:read 授权（未读取目录）/);
   } finally {
     globalThis.fetch = originalFetch;
     await cleanup();

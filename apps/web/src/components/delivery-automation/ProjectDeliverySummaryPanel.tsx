@@ -160,6 +160,15 @@ export function ProjectDeliverySummaryPanel({ projectId }: ProjectDeliverySummar
   }
 
   const counts = summary!.counts;
+  const sourceAccess = summary!.source_access ?? {
+    assets_readable: true,
+    findings_readable: true,
+    platform_ops_readable: true,
+  };
+  const missingScopeLabels: string[] = [];
+  if (!sourceAccess.assets_readable) missingScopeLabels.push("共享资产与版本引用（assets:read）");
+  if (!sourceAccess.findings_readable) missingScopeLabels.push("Finding 验证来源（findings:read）");
+  if (!sourceAccess.platform_ops_readable) missingScopeLabels.push("平台级共同阻塞状态（非项目限定凭据）");
   const mismatchTotal = counts.baseline_version_mismatch + counts.baseline_object_mismatch;
   const unverifiedTotal =
     counts.baseline_unverified_missing_version + counts.baseline_unverified_missing_baseline;
@@ -169,6 +178,14 @@ export function ProjectDeliverySummaryPanel({ projectId }: ProjectDeliverySummar
 
   return (
     <div className="da-stack">
+      {missingScopeLabels.length > 0 && (
+        <div className="da-alert-banner" role="status" aria-label="来源权限范围提示">
+          <span>
+            当前凭据未覆盖以下来源权限，已按源权限跳过读取且不视作数据不存在：{missingScopeLabels.join("、")}。
+          </span>
+        </div>
+      )}
+
       {error && summary && (
         <div className="da-alert-banner" role="alert">
           <span>刷新失败，已保留上一份有效核对结果：{error}</span>
@@ -410,6 +427,7 @@ export function ProjectDeliverySummaryPanel({ projectId }: ProjectDeliverySummar
               <DeliverySummaryRow
                 key={item.canvas_id}
                 item={item}
+                assetsReadable={sourceAccess.assets_readable}
                 expanded={expandedIds.has(item.canvas_id)}
                 onToggle={() => toggleExpand(item.canvas_id)}
               />
@@ -423,10 +441,12 @@ export function ProjectDeliverySummaryPanel({ projectId }: ProjectDeliverySummar
 
 function DeliverySummaryRow({
   item,
+  assetsReadable,
   expanded,
   onToggle,
 }: {
   item: DeliverySummaryItem;
+  assetsReadable: boolean;
   expanded: boolean;
   onToggle: () => void;
 }) {
@@ -440,19 +460,23 @@ function DeliverySummaryRow({
       ].filter(Boolean).join(" · ")
     : "未声明基线（不代填目录最新版）";
 
-  const actualLabel = item.actual_citation.version_label
-    ? [
-        item.actual_citation.logical_key ?? item.actual_citation.asset_id ?? "未绑定资产",
-        item.actual_citation.version_label,
-        item.actual_citation.source ? `（${CITATION_SOURCE_LABELS[item.actual_citation.source] ?? item.actual_citation.source}）` : "",
-      ].filter(Boolean).join(" ")
-    : "历史无固定版本引用";
+  const actualLabel = !assetsReadable
+    ? "未获 assets:read 授权（未核对）"
+    : item.actual_citation.version_label
+      ? [
+          item.actual_citation.logical_key ?? item.actual_citation.asset_id ?? "未绑定资产",
+          item.actual_citation.version_label,
+          item.actual_citation.source ? `（${CITATION_SOURCE_LABELS[item.actual_citation.source] ?? item.actual_citation.source}）` : "",
+        ].filter(Boolean).join(" ")
+      : "无固定可核对版本引用";
 
-  const catalogLabel = item.catalog_latest.current_version !== null
-    ? `${item.catalog_latest.logical_key ?? "资产"} 当前目录 v${item.catalog_latest.current_version}${
-        item.catalog_latest.newer_than_expected ? "（高于本期基线，不改写本期达标判定）" : ""
-      }`
-    : "无关联目录版本";
+  const catalogLabel = !assetsReadable
+    ? "未获 assets:read 授权（未读取目录）"
+    : item.catalog_latest.current_version !== null
+      ? `${item.catalog_latest.logical_key ?? "资产"} 当前目录 v${item.catalog_latest.current_version}${
+          item.catalog_latest.newer_than_expected ? "（高于本期基线，不改写本期达标判定）" : ""
+        }`
+      : "无关联目录版本";
 
   return (
     <article className="da-row" aria-label={`交付核对项：${item.title}`}>
@@ -522,6 +546,12 @@ function DeliverySummaryRow({
             <strong>材料核对说明：</strong>
             <span>{item.baseline_reason}</span>
           </div>
+          {item.declared_baseline && (
+            <div>
+              <strong>任务结果自述基线（仅作声明，不参与基线达标匹配）：</strong>
+              <span className="da-mono">{item.declared_baseline}</span>
+            </div>
+          )}
           <div>
             <strong>交付判据说明：</strong>
             <span>{item.verdict_reason}</span>
