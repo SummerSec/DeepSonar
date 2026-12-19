@@ -132,7 +132,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | PATCH | /shared-assets/:id | assets:read + assets:write | 编辑正文和说明，更新与审计原子提交。平台文件的各项更新另查管理员身份 |
 | PATCH | /shared-assets/:id/classification | assets:read + assets:write | 只更正当前版本分类 |
 | POST | /shared-assets/:id/versions | assets:read + assets:write | 上传新版本，保留当前路径和提交时的最新说明 |
-| DELETE | /shared-assets/:id | assets:write | 隔离时拒绝。无历史引用时删除元数据，有引用时归档。平台资产另需管理员权限 |
+| DELETE | /shared-assets/:id | assets:write | 必传 `X-Expected-Version-Id`（已确认的 `version_id`）。换版返回 `409 asset_version_conflict`，须重新核对并确认，禁止自动重发。隔离时拒绝。无历史引用时删除元数据，有引用时归档。平台资产另需管理员权限 |
 | POST | /shared-assets/:id/archive | assets:write | 保留原引用和版本，拒绝归档隔离资产。平台资产另需管理员权限 |
 
 人用目录中，`domains`、`kinds`、`platforms` 可重复传入[枚举值](../../../packages/shared-types/src/asset-classification.ts)。同一维度任一命中即可，不同维度和关键词同时约束结果。`unclassified` 取一个维度名，不能同时指定该维度值。列表返回有效分类、`classification.suggestions` 和修订，当前版详情另给判断依据和更正集合。默认精确匹配不计建议。指定具体分类后可传 `match=suggested`，只列需要建议才能命中的文件。仅有建议的维度仍属未确定。
