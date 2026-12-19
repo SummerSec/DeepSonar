@@ -18,8 +18,8 @@ let gccAvailable=false;
 try {execFileSync('gcc',['--version'],{stdio:'ignore'});gccAvailable=true;} catch {}
 const native={arch:'amd64',hostPlatform:'linux',hostArch:'x64',daemonOs:'linux',daemonArch:'x86_64',imageOs:'linux',imageArch:'amd64'};
 test('exact REA engine range rejects unsupported intervening majors and prereleases',()=>{
-  for (const version of ['22.19.0','22.20.0','24.11.0','24.19.0','26.0.0','27.0.0']) assert(supportedNodeVersion(version),version);
-  for (const version of ['22.18.9','23.1.0','24.10.9','25.0.0','21.99.0','26.0.0-rc.1','v24.19.0','24.11']) assert(!supportedNodeVersion(version),version);
+  for (const version of ['22.23.4','22.24.0','24.22.1','24.24.0','26.12.1','27.0.0']) assert(supportedNodeVersion(version),version);
+  for (const version of ['22.23.3','23.1.0','24.22.0','25.0.0','26.12.0','21.99.0','26.12.1-rc.1','v24.24.0','24.22']) assert(!supportedNodeVersion(version),version);
 });
 test('SRI hashes the actual downloaded bytes',()=>{
   const bytes=Buffer.from('public fixture tarball bytes');
@@ -43,10 +43,10 @@ test('native proof rejects QEMU-style host/daemon/image mismatches and unsupport
   assert.throws(()=>nativeArch('riscv64'),/unsupported/);
 });
 test('workflow evidence must carry upstream pinned Ghidra identity',()=>{
-  const profile={provider:{id:'ghidra',version:'12.1.4'}};
+  const profile={provider:{id:'ghidra',version:'12.2'}};
   assert.equal(ghidraProfile({analysis_profile:{provider:{id:'rea-workflow'},parameters:{upstream_analysis_profile:profile}}}),profile);
-  assert.throws(()=>ghidraProfile({analysis_profile:{provider:{id:'hopper',version:'12.1.4'}}}),/bind Ghidra/);
-  assert.throws(()=>ghidraProfile({analysis_profile:{provider:{id:'ghidra',version:'12.1.3'}}}),/version mismatch/);
+  assert.throws(()=>ghidraProfile({analysis_profile:{provider:{id:'hopper',version:'12.2'}}}),/bind Ghidra/);
+  assert.throws(()=>ghidraProfile({analysis_profile:{provider:{id:'ghidra',version:'12.1.4'}}}),/version mismatch/);
 });
 test('Linux proc parser reads current identity and does not label ordinary node as REA',{skip:linuxProc?false:'requires Linux procfs; pure ownership tests still run'},()=>{
   const own=processTable().find(row=>row.pid===process.pid);
@@ -144,16 +144,18 @@ test('public ELF and shared-library fixtures compile reproducibly with host gcc'
 test('isolated REA dependency closure locks exact root and every downloaded artifact',()=>{
   const pkg=JSON.parse(readFileSync(join(root,'agent-harness/rea-runtime/package.json'),'utf8'));
   const lock=JSON.parse(readFileSync(join(root,'agent-harness/rea-runtime/package-lock.json'),'utf8'));
-  assert.equal(pkg.dependencies['rea-agents'],'6.4.0');
-  assert.equal(lock.packages[''].dependencies['rea-agents'],'6.4.0');
-  assert.equal(lock.packages['node_modules/rea-agents'].version,'6.4.0');
-  assert.equal(lock.packages['node_modules/rea-agents'].integrity,'sha512-Vj1zWfSlna5bphGoaoI/TcVBuYvze9u+OyPC3Shz8YkBqaCTqB4COnnRoX7XDwMpwI24ZlFEel2yEj0k8LTWEQ==');
+  assert.equal(pkg.dependencies['rea-agents'],'7.2.0');
+  assert.equal(lock.packages[''].dependencies['rea-agents'],'7.2.0');
+  assert.equal(lock.packages['node_modules/rea-agents'].version,'7.2.0');
+  assert.equal(lock.packages['node_modules/rea-agents'].integrity,'sha512-cI5q3PhNHIhvpKtY3tqkIDcdfo79S2gcM3xtzzkkz1YYqEyfk7uvu20niLCqvMqyS4Eel03cEfxzg3xj8Ku4pg==');
   for (const [name,entry] of Object.entries(lock.packages).filter(([name])=>name)) {
     assert.match(entry.resolved,/^https:\/\/registry\.npmjs\.org\//,name);
     assert.match(entry.integrity,/^sha512-/,name);
-    assert(!entry.hasInstallScript,`${name} requires an install script incompatible with ignore-scripts`);
+    if (!entry.optional) {
+      assert(!entry.hasInstallScript,`${name} requires an install script incompatible with ignore-scripts`);
+    }
   }
-  assert(readFileSync(join(root,'deploy/Dockerfile.agent-reverse'),'utf8').includes('npm ci --omit=dev --ignore-scripts'));
+  assert(readFileSync(join(root,'deploy/Dockerfile.agent-reverse'),'utf8').includes('npm ci --omit=dev --omit=optional --ignore-scripts'));
 });
 
 test('process ownership never refreshes start identity or adopts descendants of reused PIDs',()=>{

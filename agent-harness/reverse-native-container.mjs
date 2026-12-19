@@ -25,17 +25,17 @@ try {
   await run('preflight','reverse-env.sh',['--check']);
   const doctor=JSON.parse((await run('doctor','rea',['doctor','--provider','ghidra','--json'])).output);
   assert.equal(doctor.healthy,true,'REA scoped Ghidra doctor must be healthy');
-  assert.equal(doctor.identity.cli_package_version,'6.4.0');
+  assert.equal(doctor.identity.cli_package_version,'7.2.0');
   const help=(await run('trace_help','rea',['trace-native-values','--help'])).output;
   for (const flag of ['--max-depth','--max-functions','--max-call-sites','--max-nodes','--max-edges']) assert(help.includes(flag));
-  report.toolchain={rea_agents:'6.4.0',ghidra:'12.1.4',node:process.versions.node,java_home:process.env.JAVA_HOME,ghidra_headless_maxmem:process.env.GHIDRA_HEADLESS_MAXMEM,manifest:JSON.parse(readFileSync('/opt/deepsonar/tool-manifest.json','utf8'))};
+  report.toolchain={rea_agents:'7.2.0',ghidra:'12.2',node:process.versions.node,java_home:process.env.JAVA_HOME,ghidra_headless_maxmem:process.env.GHIDRA_HEADLESS_MAXMEM,manifest:JSON.parse(readFileSync('/opt/deepsonar/tool-manifest.json','utf8'))};
   const os=arch==='amd64'?'linux_x86_64':'linux_arm_64';
   report.toolchain.native_decompiler=JSON.parse(readFileSync(`/opt/deepsonar/ghidra/Ghidra/Features/Decompiler/os/${os}/decompile.provenance.json`,'utf8'));
   report.checks.toolchain=true; save();
   // Validate against this exact installed REA version's actual public schemas.
   const pkg='/opt/deepsonar/rea/node_modules/rea-agents/dist';
   const {evidenceSchema}=await import(`${pkg}/domain/evidence.js`);
-  const {functionDossierSchema}=await import(`${pkg}/domain/hopperValues.js`);
+  const {functionDossierSchema}=await import(`${pkg}/domain/native/functionDossier.js`);
   const {nativeValueTraceSchema}=await import(`${pkg}/domain/native/nativeValueTrace.js`);
   const {analysisViewResultSchema}=await import(`${pkg}/domain/analysisView/analysisView.js`);
   const samples=JSON.parse(readFileSync('/inputs/samples.json','utf8'));

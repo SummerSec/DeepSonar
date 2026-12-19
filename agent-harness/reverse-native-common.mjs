@@ -47,7 +47,7 @@ export function ghidraProfile(evidence) {
   let profile = evidence.analysis_profile;
   while (profile?.provider?.id === 'rea-workflow') profile = profile.parameters?.upstream_analysis_profile;
   assert.equal(profile?.provider?.id, 'ghidra', 'deep evidence must bind Ghidra');
-  assert.equal(profile.provider.version, '12.1.4', 'Ghidra evidence version mismatch');
+  assert.equal(profile.provider.version, '12.2', 'Ghidra evidence version mismatch');
   return profile;
 }
 export function assertEvidence(evidence, { operation, sample, evidenceSchema }) {

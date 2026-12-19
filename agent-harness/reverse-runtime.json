@@ -9,9 +9,9 @@
   "toolset": "reverse",
   "downloads": {
     "jdk": {
-      "major": "21",
-      "version": "21 (Temurin full JDK)",
-      "image": "eclipse-temurin:21-jdk@sha256:3e3c176ffed168beb42c607be9bc1639b466cf00261a0fb04425562c9d0c5c2b",
+      "major": "25",
+      "version": "25.0.5.1+2 (Temurin full JDK)",
+      "image": "eclipse-temurin:25-jdk@sha256:a3004be8af9de358fb952d3535a3c3475d16d32430b9dff29f91a6fb8f9c8677",
       "license": "GPL-2.0-only WITH Classpath-exception-2.0",
       "capabilities": [
         "java-runtime",
@@ -20,18 +20,18 @@
       ]
     },
     "ghidra": {
-      "version": "12.1.4",
+      "version": "12.2",
       "license": "Apache-2.0",
       "capabilities": [
         "native-decompile",
         "native-disassemble",
         "native-xrefs"
       ],
-      "source": "official NSA Ghidra_12.1.4_build PUBLIC zip",
+      "source": "official NSA Ghidra_12.2_build PUBLIC zip",
       "assets": {
         "all": {
-          "url": "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.1.4_build/ghidra_12.1.4_PUBLIC_20260921.zip",
-          "sha256": "ddac49f903da9d5bac833e5cc79395098b9c33cfd3279be5f31bd00387d2d4db"
+          "url": "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip",
+          "sha256": "2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67"
         }
       }
     }
@@ -39,10 +39,11 @@
   "managed": {
     "npm": {
       "rea-agents": {
-        "version": "6.4.0",
-        "gitHead": "a56f7bb668ab23fec8d33f7af353ac7ed2fe1895",
-        "integrity": "sha512-Vj1zWfSlna5bphGoaoI/TcVBuYvze9u+OyPC3Shz8YkBqaCTqB4COnnRoX7XDwMpwI24ZlFEel2yEj0k8LTWEQ==",
-        "engines": "^22.19.0 || ^24.11.0 || >=26.0.0",
+        "version": "7.2.0",
+        "releaseTag": "rea-agents-7.2.0",
+        "releaseCommit": "b945c9c83362fc49e12082378d09f77b2a386544",
+        "integrity": "sha512-cI5q3PhNHIhvpKtY3tqkIDcdfo79S2gcM3xtzzkkz1YYqEyfk7uvu20niLCqvMqyS4Eel03cEfxzg3xj8Ku4pg==",
+        "engines": "^22.23.4 || ^24.22.1 || >=26.12.1",
         "license": "SEE LICENSE IN package",
         "capabilities": [
           "rea-cli",
@@ -55,21 +56,21 @@
       }
     },
     "node": {
-      "minimum": "22.19.0",
+      "minimum": "22.23.4",
       "inherited_from": "deepsonar-base",
       "verify_at_build": true,
-      "engines": "^22.19.0 || ^24.11.0 || >=26.0.0"
+      "engines": "^22.23.4 || ^24.22.1 || >=26.12.1"
     }
   },
   "skill": {
     "id": "deepsonar-rea-cli",
     "path": "skills/deepsonar-rea-cli/SKILL.md",
-    "content_hash": "sha256:8c104178b67bd2abb207e3b932e2d35309eb88920328e023ee9c1eba6c44c01a"
+    "content_hash": "sha256:cea5585a7f5b66743fb78325f36caa58725d0aa313b20b9059f10a0f9a70294f"
   },
   "toolsets": {
     "reverse": {
       "imageKey": "deepsonar-reverse",
-      "description": "Project-opt-in deep native binary analysis via pinned REA CLI + Ghidra 12.1.4 + full JDK 21. Not the global default; never added to deepsonar-mobile.",
+      "description": "Project-opt-in deep native binary analysis via pinned REA CLI + Ghidra 12.2 + full JDK 25. Not the global default; never added to deepsonar-mobile.",
       "capabilities": [
         "rea-cli",
         "ghidra-headless",
