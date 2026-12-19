@@ -3583,13 +3583,21 @@ CREATE INDEX project_automation_receipts_reused_idx
   ON project_automation_receipts (reused_receipt_id)
   WHERE reused_receipt_id IS NOT NULL;
 
--- 周期触发槽位并发/重启防重：跳过不占位，手动放行不冲突。
-CREATE UNIQUE INDEX project_automation_receipts_schedule_slot_uniq
+-- 周期触发槽位并发/重启防重：仅限制同槽位建单一次，重复评估可写入 deduplicated 回执，跳过不占位，手动放行不冲突。
+CREATE UNIQUE INDEX project_automation_receipts_schedule_slot_created_uniq
   ON project_automation_receipts (rule_id, schedule_slot)
   WHERE rule_id IS NOT NULL
     AND schedule_slot IS NOT NULL
     AND manual_override_seq = 0
-    AND outcome IN ('created', 'deduplicated', 'missed_slot');
+    AND outcome = 'created';
+
+-- 周期触发错过槽位幂等去重：避免重启补扫对同一过期槽位重复写入 missed_slot。
+CREATE UNIQUE INDEX project_automation_receipts_schedule_slot_missed_uniq
+  ON project_automation_receipts (rule_id, schedule_slot)
+  WHERE rule_id IS NOT NULL
+    AND schedule_slot IS NOT NULL
+    AND manual_override_seq = 0
+    AND outcome = 'missed_slot';
 
 -- 事件触发同对象同版本（按交付批次与核对项区分）仅建单一次：跳过记录不占用建单资格。
 CREATE UNIQUE INDEX project_automation_receipts_event_target_created_uniq
