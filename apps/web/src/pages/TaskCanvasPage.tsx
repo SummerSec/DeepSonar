@@ -39,7 +39,8 @@ import { VERIFICATION_META } from "../semantics";
 import { RunActions } from "../components/RunActions";
 import { CliBadge } from "../components/CliBadge";
 import { FilterBar } from "../components/FilterBar";
-import { TaskFindingMobileCards, TaskJobMobileCards } from "../task-workbench/TaskWorkbenchMobileCards";
+import { TaskJobMobileCards } from "../task-workbench/TaskWorkbenchMobileCards";
+import { TaskFindingsTab } from "../task-workbench/TaskFindingsTab";
 import { FACT_FILTER_KEYS, factPageFilterKey, readFactPageFilters, updateFactPageQuery, type FactFilterKey } from "../fact-page-state";
 import { HumanInterventionBanner } from "../HumanInterventionBanner";
 import { HumanFactCard } from "../HumanFactCard";
@@ -1302,101 +1303,26 @@ export function TaskCanvasPage() {
         )}
 
         {tab === "findings" && (
-          <div className={`${taskWorkbenchListPaneClass()} overflow-y-auto p-4 sm:p-6`}>
-            <FilterBar label="任务发现筛选" summary={!findingList.loading && !findingList.error && `当前页 ${visibleFindings.length} 条`}
-              onClear={profiles.length || severities.length || verifyStatuses.length ? () => clearFilters(["profile", "severity", "verify", "cursor"]) : undefined}>
-              <SearchableMultiSelect label="审计方向" value={profiles} onChange={(values) => setMultiQuery("profile", values)} placeholder="全部方向" options={profileOptions} />
-              <SearchableMultiSelect label="风险等级" value={severities} onChange={(values) => setMultiQuery("severity", values)} placeholder="全部等级" options={["critical", "high", "medium", "low", "info"].map((value) => ({ value, label: value }))} />
-              <SearchableMultiSelect label="验证状态" value={verifyStatuses} onChange={(values) => setMultiQuery("verify", values)} placeholder="全部验证状态" options={FINDING_VERIFY_OPTIONS} />
-            </FilterBar>
-            <p className="theme-muted mb-3 text-[12px]">筛选覆盖本任务的全部发现。</p>
-
-            {/* 待人工处理事实：hub 无法自动裁决的 fact，人工确认/排除后才会推进报告 */}
-            {humanFacts.length > 0 && (
-              <div className="mb-4">
-                <div className="mb-2 font-mono text-[9px] uppercase tracking-[0.16em] text-amber-300">
-                  待人工处理事实（{humanFacts.length}）
-                </div>
-                <div className="flex max-w-3xl flex-col gap-2">
-                  {humanFacts.map((n) => (
-                    <HumanFactCard
-                      key={n.id}
-                      canvasId={canvasId}
-                      node={n}
-                      onDone={flash}
-                    />
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {findingList.error ? (
-              <p role="alert" className="text-[13px] text-red-300">发现加载失败：{findingList.error}</p>
-            ) : findingList.loading ? (
-              <p role="status" className="text-[13px] text-zinc-500">正在加载发现…</p>
-            ) : visibleFindings.length === 0 ? (
-              <EmptyState title="当前筛选暂无发现" hint="可以清空筛选或返回第一页，查看本任务的其他发现。" />
-            ) : (
-              <>
-              <div className="hidden min-w-0 md:block"><DataTable>
-                <table className="w-full min-w-[780px] table-fixed">
-                  <thead>
-                    <tr>
-                      <th className={`${thCls} w-[136px] whitespace-nowrap`}>风险等级</th>
-                      <th className={thCls}>标题</th>
-                      <th className={`${thCls} w-[22%] whitespace-nowrap`}>位置</th>
-                      <th className={`${thCls} w-[104px] whitespace-nowrap`}>验证</th>
-                      <th className={`${thCls} w-[108px] whitespace-nowrap`}>时间</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {visibleFindings.map((f) => (
-                      <tr key={f.id} onClick={() => setQuery("finding", f.id)} className="cursor-pointer transition-colors hover:bg-ink-850/80">
-                        <td className={`${tdCls} align-top whitespace-nowrap`}><SeverityBadge severity={f.severity} /></td>
-                        <td className={`${tdCls} align-top min-w-0`}>
-                          <button type="button" title={f.title} className="block w-full text-left font-medium leading-snug text-zinc-100 hover:text-acc-400">
-                            <span className="line-clamp-2 break-words [overflow-wrap:anywhere]">{f.title}</span>
-                          </button>
-                          {f.summary && <div className="mt-1 line-clamp-2 break-words [overflow-wrap:anywhere] text-[12px] leading-5 text-zinc-500">{f.summary}</div>}
-                          <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[11px] text-zinc-500">
-                            <span className="max-w-full truncate text-zinc-400" title={f.profile}>{f.profile}</span>
-                            <span>
-                              {f.scoring_json?.base_score == null
-                                ? "未评分"
-                                : `${String(f.scoring_json.standard)} ${String(f.scoring_json.version)} · ${String(f.scoring_json.base_score)} · ${String(f.scoring_json.exploitability_label ?? "难度未知")}`}
-                            </span>
-                          </div>
-                        </td>
-                        <td className={`${tdCls} align-top truncate font-mono text-[12px] text-zinc-500`} title={f.location || undefined}>{f.location || "—"}</td>
-                        <td className={`${tdCls} align-top whitespace-nowrap`}>
-                          <StatusBadge status={f.verify_status} label={FINDING_VERIFY_LABELS[f.verify_status] ?? f.verify_status} live={false} />
-                        </td>
-                        <td className={`${tdCls} align-top whitespace-nowrap font-mono text-[12px] text-zinc-500`} title={formatTime(f.created_at)}>{relativeTime(f.created_at)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </DataTable></div>
-              <TaskFindingMobileCards findings={visibleFindings} onOpenFinding={(id) => setQuery("finding", id)} />
-              </>
-            )}
-            <nav aria-label="任务发现分页" className="mt-3 flex gap-2">
-              {searchParams.has("cursor") && (
-                <button type="button" disabled={findingList.loading}
-                  onClick={() => setSearchParams(updateFindingQuery(searchParams, "cursor", null))}
-                  className="rounded-full px-3 py-1.5 text-[12px] text-acc-300 disabled:opacity-50">
-                  返回第一页
-                </button>
-              )}
-              {findingList.nextCursor && (
-                <button type="button" disabled={findingList.loading}
-                  onClick={() => setSearchParams(updateFindingQuery(searchParams, "cursor", findingList.nextCursor))}
-                  className="rounded-full px-3 py-1.5 text-[12px] text-acc-300 disabled:opacity-50">
-                  下一页发现
-                </button>
-              )}
-            </nav>
-          </div>
+          <TaskFindingsTab
+            projectId={projectId}
+            canvasId={canvasId}
+            profiles={profiles}
+            severities={severities}
+            verifyStatuses={verifyStatuses}
+            profileOptions={profileOptions}
+            visibleFindings={visibleFindings}
+            humanFacts={humanFacts}
+            loading={findingList.loading}
+            error={findingList.error}
+            hasCursor={searchParams.has("cursor")}
+            nextCursor={findingList.nextCursor}
+            onSetMultiQuery={(key, values) => setMultiQuery(key, values)}
+            onClearFilters={() => clearFilters(["profile", "severity", "verify", "cursor"])}
+            onOpenFinding={(id) => setQuery("finding", id)}
+            onPageFirst={() => setSearchParams(updateFindingQuery(searchParams, "cursor", null))}
+            onPageNext={(cursor) => setSearchParams(updateFindingQuery(searchParams, "cursor", cursor))}
+            onFlash={flash}
+          />
         )}
 
         {tab === "jobs" && (

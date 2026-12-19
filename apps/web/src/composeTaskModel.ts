@@ -1,7 +1,9 @@
-import { api, type FindingSummary } from "./api";
+import { api, type AuthMe, type DerivedFromFindingSummary, type FindingSummary } from "./api";
 import { ApiRequestError, type TaskRetryFeedback } from "./login-error";
 
 export const MAX_COMPOSE_SEEDS = 8;
+export const MIN_COMPOSE_CHAIN_SEEDS = 2;
+export const MAX_COMPOSE_CHAIN_SEEDS = MAX_COMPOSE_SEEDS;
 export const COMPOSE_SEED_DISPOSITIONS = new Set(["open", "accepted", "human_reproducing", "confirmed_vuln"]);
 export const COMPOSE_SEED_VERIFY_OPTIONS = [
   { value: "pending", label: "待验证" },
@@ -54,6 +56,64 @@ export function parseComposeSeedQuery(value: string | null): string[] {
 export function composeSeedTaskUrl(projectId: string, ids: readonly string[]): string {
   const concreteIds = [...new Set(ids)].slice(0, MAX_COMPOSE_SEEDS);
   return `/projects/${projectId}/tasks?compose=${concreteIds.join(",")}`;
+}
+
+export function composeChainTaskUrl(projectId: string, ids: readonly string[]): string {
+  const concreteIds = [...new Set(ids)].slice(0, MAX_COMPOSE_CHAIN_SEEDS);
+  return `/projects/${projectId}/tasks?compose=${concreteIds.join(",")}&mode=chain`;
+}
+
+export function isComposeChainMode(value: string | null): boolean {
+  return value === "chain";
+}
+
+export function isComposeChainSelectionValid(count: number): boolean {
+  return count >= MIN_COMPOSE_CHAIN_SEEDS && count <= MAX_COMPOSE_CHAIN_SEEDS;
+}
+
+/**
+ * 显式串链组合入口权限判定：需同时具备 tasks:write 与 findings:read（或 admin / operator / 关闭鉴权）。
+ * 若为单项目 API Token，还必须匹配当前 projectId。
+ */
+export function canLaunchComposeChain(me: AuthMe | null, projectId?: string | null): boolean {
+  if (!me || !me.authenticated || !me.actor) return false;
+  if (!me.auth_required) return true;
+  if (me.actor.project_id && projectId && me.actor.project_id.toLowerCase() !== projectId.toLowerCase()) {
+    return false;
+  }
+  if (me.actor.role === "admin" || me.actor.role === "operator") return true;
+  const scopes = new Set(me.actor.scopes);
+  if (scopes.has("admin")) return true;
+  return scopes.has("tasks:write") && scopes.has("findings:read");
+}
+
+export function defaultComposeTaskTemplate(seedCount: number, chainMode: boolean): { title: string; content: string } {
+  if (seedCount <= 0) return { title: "", content: "" };
+  if (chainMode) {
+    return {
+      title: `串链组合分析（${seedCount} 条发现）`,
+      content: [
+        `请围绕已冻结的 ${seedCount} 条来源发现开展显式串链组合分析：`,
+        "1. 核对各来源发现的前置条件、上下文边界与可衔接原语，验证能否组合成完整利用链或更高影响面问题；",
+        "2. 仅当形成可独立复现或有明确组合依据的新复合问题时，作为独立 Finding 提交，并在 emit_finding 中填写 derived_from_finding_ids 关联来源发现；",
+        "3. 新复合 Finding 将独立进入 Fact-first 验证，严禁改写任何来源发现的严重度、验证状态或处置结论；若无法形成有效组合链，请如实记录边界与负向事实后正常收口。",
+      ].join("\n"),
+    };
+  }
+  return {
+    title: "围绕选中 Finding 继续深挖",
+    content: "围绕选中 Finding 做确认、补证或组合链分析。",
+  };
+}
+
+export function derivedFromFindingHref(
+  projectId: string,
+  item: Pick<DerivedFromFindingSummary, "id" | "canvas_id">,
+): string {
+  if (item.canvas_id) {
+    return `/projects/${projectId}/tasks/${item.canvas_id}?tab=findings&finding=${item.id}`;
+  }
+  return `/projects/${projectId}/findings?finding=${item.id}`;
 }
 
 export function composeRetryErrorMessage(error: unknown): string {

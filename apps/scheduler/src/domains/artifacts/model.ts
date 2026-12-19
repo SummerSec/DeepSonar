@@ -163,7 +163,11 @@ export function factProposalToArtifact(fact: {
   };
 }
 
-export function findingProposalToArtifact(finding: NormalizedFindingProposal, outcomeAdmission?: Record<string, unknown>): ArtifactWrite {
+export function findingProposalToArtifact(
+  finding: NormalizedFindingProposal,
+  outcomeAdmission?: Record<string, unknown>,
+  relations: ArtifactRelationInput[] = [],
+): ArtifactWrite {
   const profile = finding.profile;
   const evidenceRefs = finding.evidence_refs ?? [];
   return {
@@ -187,7 +191,7 @@ export function findingProposalToArtifact(finding: NormalizedFindingProposal, ou
       polarity: "unknown" as const,
       uri: ref,
     })),
-    relations: [],
+    relations,
     extensions: {
       ...(outcomeAdmission ? { task_outcome_admission: outcomeAdmission } : {}),
       [profile]: compact({
@@ -201,6 +205,7 @@ export function findingProposalToArtifact(finding: NormalizedFindingProposal, ou
         quantities: finding.quantities,
         impact: finding.impact,
         vulnology: finding.vulnology,
+        derived_from_finding_ids: finding.derived_from_finding_ids,
       }),
     },
     body: compact({

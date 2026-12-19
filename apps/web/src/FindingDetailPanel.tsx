@@ -23,6 +23,7 @@ import { SearchableSelect } from "./SearchableSelect";
 import { DISPOSITION_OPTIONS, SeverityBadge, StatusBadge, formatTime } from "./ui";
 import { FindingDispositionHistory } from "./FindingDispositionHistory";
 import { FindingVulnologyPanel } from "./FindingVulnologyPanel";
+import { DerivedFromFindingsSection } from "./components/DerivedFromFindingsSection";
 import { FindingControlCheckPanel } from "./ControlCheckDiagnosisPanel";
 import { FindingSharedAssets } from "./SharedAssetsPanel";
 import { useConfirmDialog } from "./components/ConfirmDialog";
@@ -484,6 +485,8 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                     <p className="mt-3 text-[12px] text-zinc-600">未评分。该 profile 不强制使用 CVSS。</p>
                   )}
                 </section>
+
+                <DerivedFromFindingsSection projectId={f.project_id} items={detail.derived_from_findings} />
 
                 {(detail.cluster_members?.length || detail.last_research_run) && (
                   <section className="theme-surface mt-4 rounded-xl px-4 py-4 ring-1" aria-label="语义去重与研究优先级">

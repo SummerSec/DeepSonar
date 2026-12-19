@@ -70,6 +70,7 @@ import {
   listHubProviderCatalog,
 } from "../project-agent-allowlist/index.js";
 import { normalizeFindingProposal } from "../../finding-protocol.js";
+import { resolveDerivedFromFindings, sameCanvasDerivedFromTargetNodeIds } from "../../finding-derivation.js";
 import {
   assertComposeFindingInScope,
   assertComposeScopedHubIntent,
@@ -1548,13 +1549,16 @@ export function createEventIngestionSideEffectApplication(
             : normalized.scoring.base_severity
           : (normalized.severity ?? null);
       const canvasId = (job.canvas_id as string | null) ?? null;
+      let composeSeedFindingIds: Set<string> | undefined;
       if (canvasId) {
         const [canvas] = await tx<{ target_json: unknown }[]>`
           SELECT target_json FROM canvases WHERE id = ${canvasId}`;
         const target = (canvas?.target_json ?? {}) as Record<string, unknown>;
         if (target.kind === "compose") {
           try {
-            assertComposeFindingInScope(normalized.location, frozenTaskSeeds(target));
+            const seeds = frozenTaskSeeds(target);
+            composeSeedFindingIds = new Set(seeds.map((seed) => seed.id.toLowerCase()));
+            assertComposeFindingInScope(normalized.location, seeds);
           } catch (error) {
             if (error instanceof TaskSeedInputError) {
               throw invalidControlPayload(error.message, "location");
@@ -1582,6 +1586,15 @@ export function createEventIngestionSideEffectApplication(
         return;
       }
 
+      const derivedFrom = normalized.derived_from_finding_ids
+        ? await resolveDerivedFromFindings(tx, {
+            projectId: job.project_id as string,
+            canvasId,
+            composeSeedFindingIds,
+            rawIds: normalized.derived_from_finding_ids,
+          })
+        : null;
+
       const artifact = await persistArtifact(tx, {
         projectId: job.project_id as string,
         canvasId,
@@ -1589,9 +1602,13 @@ export function createEventIngestionSideEffectApplication(
         sourceEventId: services.eventId ?? null,
         sourceOperation: "emit_finding",
         artifactKey: findingArtifactKey(jobId, fingerprint),
-        document: findingProposalToArtifact(normalized, outcomeAdmission),
+        document: findingProposalToArtifact(normalized, outcomeAdmission, derivedFrom?.artifactRelations ?? []),
       });
-      const { task_outcome_admission: _untrustedAdmission, ...sourceRaw } = normalized.raw ?? {};
+      const {
+        task_outcome_admission: _untrustedAdmission,
+        derived_from_finding_ids: _untrustedDerivedFrom,
+        ...sourceRaw
+      } = normalized.raw ?? {};
       const [finding] = await tx`
       INSERT INTO findings ${tx({
         project_id: job.project_id,
@@ -1612,6 +1629,7 @@ export function createEventIngestionSideEffectApplication(
           ...sourceRaw,
           ...(outcomeAdmission ? { task_outcome_admission: outcomeAdmission } : {}),
           ...(normalized.vulnology ? { vulnology: normalized.vulnology } : {}),
+          ...(derivedFrom && derivedFrom.ids.length > 0 ? { derived_from_finding_ids: derivedFrom.ids } : {}),
           impact: normalized.impact ?? null,
           ...(normalized.quantities && normalized.quantities.length > 0 ? { quantities: normalized.quantities } : {}),
         } as never,
@@ -1655,6 +1673,9 @@ export function createEventIngestionSideEffectApplication(
           to_node_id: node.id,
           edge_type: "produces",
         })}`;
+        for (const targetNodeId of sameCanvasDerivedFromTargetNodeIds(derivedFrom?.targets ?? [], String(jobNode.canvas_id))) {
+          await ports.insertEdgeIfAbsent(tx, String(jobNode.canvas_id), node.id as string, targetNodeId, "derived_from");
+        }
         await tx`UPDATE findings SET node_id = ${node.id} WHERE id = ${finding.id}`;
         await bindArtifactNode(tx, artifact.id, node.id as string);
       }

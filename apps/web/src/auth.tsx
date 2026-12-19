@@ -188,6 +188,10 @@ export function useAuth(): AuthContextValue {
   return ctx;
 }
 
+export function useOptionalAuth(): AuthContextValue | null {
+  return useContext(AuthCtx);
+}
+
 /** 需要登录时拦截；仅明确关闭鉴权或已登录则放行，status 失败不按开发模式放行 */
 export function RequireAuth({ children }: { children: ReactNode }) {
   const { loading, status, statusError, me, refresh } = useAuth();
