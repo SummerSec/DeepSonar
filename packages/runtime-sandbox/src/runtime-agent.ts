@@ -1974,11 +1974,8 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     await host.run(`rm -f -- ${cleanupPaths.map((p) => shellQuote(p)).join(" ")}`).catch(() => {});
   }
 
-  if (piRecovery?.lengthCount) {
-    // 长度恢复诊断仅通过独立 runtime.diagnostic 事件落盘，不改写 runError，
-    // 避免污染完成拒绝码与 PTY 传输错误码的精确匹配（#1715）。
-    recoveryEvent("PI_LENGTH_RECOVERY_FINAL");
-  }
+  // 诊断单独记录，保留完成拒绝码与 PTY 错误码的精确匹配（#1715）。
+  if (piRecovery?.lengthCount) recoveryEvent("PI_LENGTH_RECOVERY_FINAL");
   return {
     text: redactRuntimeText(finalText, secretValues),
     files,
