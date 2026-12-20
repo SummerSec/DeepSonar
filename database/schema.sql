@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 94);
+INSERT INTO schema_meta (id, version) VALUES ('global', 95);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -2058,7 +2058,7 @@ CREATE TABLE runtime_data_layers (
   name text NOT NULL,
   tool_name text NOT NULL,
   description text NOT NULL DEFAULT '',
-  enabled boolean NOT NULL DEFAULT false,
+  enabled boolean NOT NULL DEFAULT true,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
@@ -2433,8 +2433,8 @@ INSERT INTO runtime_images (image_key, name, description, publisher, source_url,
 ON CONFLICT (image_key) DO NOTHING;
 
 INSERT INTO runtime_data_layers (layer_key, name, tool_name, description, enabled) VALUES
-  ('trivy-db', 'Trivy Vulnerability Database', 'trivy', '受控更新的只读漏洞库；版本与扫描时间进入准入证据', false),
-  ('osv-db', 'OSV Offline Database', 'osv-scanner', '可选的离线 OSV 数据层；未审批版本不得挂载到运行时', false)
+  ('trivy-db', 'Trivy Vulnerability Database', 'trivy', '受控更新的只读漏洞库；版本与扫描时间进入准入证据', true),
+  ('osv-db', 'OSV Offline Database', 'osv-scanner', '离线 OSV 数据层；未审批版本不得挂载到运行时', true)
 ON CONFLICT (layer_key) DO NOTHING;
 
 INSERT INTO agent_roles (name, title, description, builtin, kind, ui_color) VALUES
@@ -3260,8 +3260,8 @@ CREATE INDEX project_knowledge_search_hits_item_idx ON project_knowledge_search_
 -- #1484：受管授权环境下的网络流量审计策略、采集会话与统一流量证据表。
 CREATE TABLE project_traffic_audit_policies (
   project_id uuid PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
-  enabled boolean NOT NULL DEFAULT false,
-  allow_tls_decryption boolean NOT NULL DEFAULT false,
+  enabled boolean NOT NULL DEFAULT true,
+  allow_tls_decryption boolean NOT NULL DEFAULT true,
   authorized_scope_json jsonb NOT NULL DEFAULT '{}',
   retention_days integer NOT NULL DEFAULT 30 CHECK (retention_days >= 1 AND retention_days <= 3650),
   max_bytes_per_attempt bigint NOT NULL DEFAULT 67108864 CHECK (max_bytes_per_attempt >= 1024 AND max_bytes_per_attempt <= 2147483648),

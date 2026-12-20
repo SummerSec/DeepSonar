@@ -22,7 +22,11 @@ test("schema baseline declares SCHEMA_VERSION and has no migration ledger", asyn
   );
   assert.ok(match, "schema.sql must declare schema_meta version");
   assert.equal(Number(match[1]), SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 94);
+  assert.equal(SCHEMA_VERSION, 95);
+  assert.match(body, /CREATE TABLE project_traffic_audit_policies[\s\S]*?enabled boolean NOT NULL DEFAULT true,\s*allow_tls_decryption boolean NOT NULL DEFAULT true,/);
+  assert.match(body, /CREATE TABLE runtime_data_layers[\s\S]*?enabled boolean NOT NULL DEFAULT true,/);
+  assert.match(body, /\('trivy-db',[\s\S]*?, true\)/);
+  assert.match(body, /\('osv-db',[\s\S]*?, true\)/);
   for (const definition of [
     "CREATE INDEX project_finding_candidate_sources_finding_idx ON project_finding_candidate_sources(project_id, finding_id)",
     "CREATE INDEX project_finding_candidate_edges_left_finding_idx ON project_finding_candidate_edges(project_id, left_id)",
