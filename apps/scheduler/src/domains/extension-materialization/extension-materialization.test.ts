@@ -28,7 +28,7 @@ test("registry validates seeded Pi extension component rows", () => {
   }
   const web = findMaterializationComponent("pi.extension.pi-web-access");
   assert.ok(web);
-  assert.equal(web.version, "0.29.0");
+  assert.equal(web.version, "0.49.0");
   assert.match(web.digest, /^sha512-/);
 });
 
@@ -72,7 +72,7 @@ test("admitMaterializationComponent freezes registered Pi extension and rejects 
   assert.equal(ok.ok, true);
   if (!ok.ok) throw new Error("expected ok");
   assert.equal(ok.frozen.component_id, "pi.extension.pi-web-access");
-  assert.equal(ok.frozen.version, "0.29.0");
+  assert.equal(ok.frozen.version, "0.49.0");
 
   const install = admitMaterializationComponent({
     componentId: "pi.extension.pi-web-access",

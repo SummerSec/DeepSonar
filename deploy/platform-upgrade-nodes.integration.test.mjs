@@ -6,7 +6,7 @@ import {mkdir, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
 import {createManagedNodeRunner} from './platform-upgrade-nodes.mjs';
-const IMAGE = 'node:22-bookworm-slim@sha256:f32b81066cde10a75dbac96646099533316d94bac4150c55da1636e1f0ffdc46';
+const IMAGE = 'node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e';
 const hash = value => createHash('sha256').update(value).digest('hex');
 const exec = (command, args) => execFileSync(command, args, {encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 180000});
 test('real loopback SSH stdin actor prepares, inspects and fences isolated worker and control Compose projects', {skip: process.env.DEEPSONAR_TEST_MANAGED_NODE_SSH !== '1' ? 'set DEEPSONAR_TEST_MANAGED_NODE_SSH=1 with sshd and cached pinned Node image' : false, timeout: 180000}, async () => {

@@ -9,10 +9,10 @@ description: 在 DeepSonar deepsonar-reverse 镜像内通过受治理 REA CLI（
 
 ## 钉死基线
 
-- `rea-agents@6.4.0`（gitHead `a56f7bb668ab23fec8d33f7af353ac7ed2fe1895`）
-- Ghidra `12.1.4`，`GHIDRA_INSTALL_DIR=/opt/deepsonar/ghidra`
-- 完整 64 位 JDK 21：`JAVA_HOME=/opt/deepsonar/jdks/21`
-- Node engines：`^22.19.0 || ^24.11.0 || >=26.0.0`（继承 `deepsonar-base`，构建期校验）
+- `rea-agents@7.2.0`（tag `rea-agents-7.2.0` / commit `b945c9c83362fc49e12082378d09f77b2a386544`）
+- Ghidra `12.2`，`GHIDRA_INSTALL_DIR=/opt/deepsonar/ghidra`
+- 完整 64 位 JDK 25：`JAVA_HOME=/opt/deepsonar/jdks/25`
+- Node engines：`^22.23.4 || ^24.22.1 || >=26.12.1`（继承 `deepsonar-base`，构建期校验）
 - `GHIDRA_HEADLESS_MAXMEM=1536m`；Job 建议至少 4096 MiB / 2 CPU / 600 s
 
 ## 发现与手册
@@ -99,7 +99,7 @@ archive = {
   'operation': 'function', 'sample_path': '/workspace/sample',
   'sample_sha256': hashlib.sha256((w / 'sample').read_bytes()).hexdigest(),
   'image_digest': m['runtime_image']['digest'],
-  'tool_versions': {'rea': '6.4.0', 'ghidra': '12.1.4', 'java': (java.stderr + java.stdout).splitlines()[0][:100]},
+  'tool_versions': {'rea': '7.2.0', 'ghidra': '12.2', 'java': (java.stderr + java.stdout).splitlines()[0][:100]},
   'argv': ['rea', 'function', '/workspace/sample', 'main', '--provider', 'ghidra', '--json'],
   'exit_code': code, 'stdout': stdout, 'stderr': stderr,
   'stdout_truncated': out_cut, 'stderr_truncated': err_cut, 'timed_out': code == 124, 'cancelled': False,

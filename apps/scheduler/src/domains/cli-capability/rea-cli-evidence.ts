@@ -11,7 +11,7 @@ import {
 
 export const REA_CLI_CAPABILITY_ID = "binary.rea.cli" as const;
 export const REA_TOOL = "rea" as const;
-export const REA_TOOL_VERSION = "6.4.0" as const;
+export const REA_TOOL_VERSION = "7.2.0" as const;
 
 export type ReaCliObservationInput = {
   job_id: string;

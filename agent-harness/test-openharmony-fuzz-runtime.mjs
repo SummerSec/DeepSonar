@@ -96,7 +96,7 @@ afl-fuzz -h > "$work/afl-version" 2>&1
 afl_help_status=$?
 set -e
 printf 'afl-fuzz help status=%s\n' "$afl_help_status"; cat "$work/afl-version"
-grep -Eq '4\.32c' "$work/afl-version"
+grep -Eq '5\.03c' "$work/afl-version"
 printf 'AFL LLVM instrumentation=%s\n' "$AFL_LLVM_INSTRUMENT"
 [[ "$AFL_LLVM_INSTRUMENT" == PCGUARD && "$AFL_UBSAN_VERBOSE" == 1 ]]
 helper=/opt/deepsonar/bin/openharmony-fuzz-build.sh

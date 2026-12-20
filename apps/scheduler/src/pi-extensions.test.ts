@@ -87,7 +87,7 @@ test("物化只生成注册路径 stub，禁网时跳过出网扩展", () => {
   assert.equal(allowed.paths.length, 1);
   assert.ok(allowed.paths[0]?.startsWith(PI_EXTENSION_SANDBOX_PREFIX));
   assert.equal(allowed.files[0]?.path, ".pi/agent/extensions/pi-web-access.ts");
-  assert.match(allowed.files[0]?.content ?? "", /export \{ default \} from "\/opt\/deepsonar\/pi-extensions\/node_modules\/pi-web-access\/index\.ts"/);
+  assert.match(allowed.files[0]?.content ?? "", /export \{ default \} from "\/opt\/deepsonar\/pi-extensions\/node_modules\/pi-web-access\/dist\/index\.js"/);
   assert.equal(allowed.skipped.length, 0);
   const denied = materializeFrozenPiExtensions(frozen, false);
   assert.deepEqual(denied.paths, []);

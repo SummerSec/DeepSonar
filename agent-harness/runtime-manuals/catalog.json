@@ -234,7 +234,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "1.6-2.1+deb12u2",
+          "version": "1.6-2.1+deb12u3",
           "version_source": "agent-harness/runtime-images.json#apt.jq",
           "commands": [
             "jq"
@@ -413,7 +413,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "22 (base image digest pinned)",
+          "version": "24.24.0 (base image digest pinned)",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "node"
@@ -457,7 +457,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "bundled with Node 22 base image",
+          "version": "bundled with Node 24 base image",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "npm"
@@ -501,7 +501,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "bundled with Node 22 base image",
+          "version": "bundled with Node 24 base image",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "npx"
@@ -2373,7 +2373,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "1.6-2.1+deb12u2",
+          "version": "1.6-2.1+deb12u3",
           "version_source": "agent-harness/runtime-images.json#apt.jq",
           "commands": [
             "jq"
@@ -2552,7 +2552,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "22 (base image digest pinned)",
+          "version": "24.24.0 (base image digest pinned)",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "node"
@@ -2596,7 +2596,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "bundled with Node 22 base image",
+          "version": "bundled with Node 24 base image",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "npm"
@@ -2640,7 +2640,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "bundled with Node 22 base image",
+          "version": "bundled with Node 24 base image",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "npx"
@@ -4352,7 +4352,7 @@
           "kind": "capability",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "0.29.0",
+          "version": "0.49.0",
           "version_source": "agent-harness/runtime-images.json#piExtensions.pi-web-access",
           "commands": [
             "pi"
@@ -5396,7 +5396,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "22.23.2",
+          "version": "24.24.0",
           "version_source": "agent-harness/kali-minimal-runtime.json#/downloads.node",
           "commands": [
             "node"
@@ -5438,7 +5438,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "22.23.2 bundled npm",
+          "version": "24.24.0 bundled npm",
           "version_source": "agent-harness/kali-minimal-runtime.json#/downloads.node",
           "commands": [
             "npm",
@@ -5526,7 +5526,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "0.2.1-rc.2",
+          "version": "0.2.2-rc.1",
           "version_source": "agent-harness/kali-minimal-runtime.json#/npm.@deepseek-ai/dsh",
           "commands": [
             "dsh"
@@ -5570,7 +5570,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "0.11.32",
+          "version": "0.14.0",
           "version_source": "agent-harness/kali-minimal-runtime.json#/downloads.uv",
           "commands": [
             "uv"
@@ -5832,7 +5832,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "8u492-b09",
+          "version": "8u514-b01",
           "version_source": "agent-harness/kali-minimal-runtime.json#/managed.jdk.versions[0]",
           "commands": [
             "java8",
@@ -5876,7 +5876,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "11.0.31+11",
+          "version": "11.0.33.1+1",
           "version_source": "agent-harness/kali-minimal-runtime.json#/managed.jdk.versions[1]",
           "commands": [
             "java11",
@@ -5920,7 +5920,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "17.0.19+10",
+          "version": "17.0.21.1+2",
           "version_source": "agent-harness/kali-minimal-runtime.json#/managed.jdk.versions[2]",
           "commands": [
             "java",
@@ -5969,7 +5969,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "3.9.16",
+          "version": "3.10.3",
           "version_source": "agent-harness/kali-minimal-runtime.json#/downloads.maven",
           "commands": [
             "mvn"
@@ -6014,7 +6014,7 @@
           "kind": "capability",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "0.29.0",
+          "version": "0.49.0",
           "version_source": "agent-harness/kali-minimal-runtime.json#/piExtensions.pi-web-access",
           "commands": [
             "pi"
@@ -7718,7 +7718,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "1.6-2.1+deb12u2",
+          "version": "1.6-2.1+deb12u3",
           "version_source": "agent-harness/runtime-images.json#apt.jq",
           "commands": [
             "jq"
@@ -7897,7 +7897,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "22 (base image digest pinned)",
+          "version": "24.24.0 (base image digest pinned)",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "node"
@@ -7941,7 +7941,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "bundled with Node 22 base image",
+          "version": "bundled with Node 24 base image",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "npm"
@@ -7985,7 +7985,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "bundled with Node 22 base image",
+          "version": "bundled with Node 24 base image",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "npx"
@@ -9671,7 +9671,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "1.62.1",
+          "version": "1.66.1",
           "version_source": "agent-harness/chrome-test-runtime.json#/npm.playwright-core",
           "commands": [
             "node"
@@ -9846,7 +9846,7 @@
           "kind": "capability",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "151.0.7922.71 / Playwright 1.62.1",
+          "version": "151.0.7922.71 / Playwright 1.66.1",
           "version_source": "deploy/Dockerfile.agent-chrome-test#inline manifest",
           "commands": [
             "chromium",
@@ -10104,7 +10104,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "1.6-2.1+deb12u2",
+          "version": "1.6-2.1+deb12u3",
           "version_source": "agent-harness/runtime-images.json#apt.jq",
           "commands": [
             "jq"
@@ -10283,7 +10283,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "22 (base image digest pinned)",
+          "version": "24.24.0 (base image digest pinned)",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "node"
@@ -10327,7 +10327,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "bundled with Node 22 base image",
+          "version": "bundled with Node 24 base image",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "npm"
@@ -10371,7 +10371,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "bundled with Node 22 base image",
+          "version": "bundled with Node 24 base image",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "npx"
@@ -12498,7 +12498,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "1.6-2.1+deb12u2",
+          "version": "1.6-2.1+deb12u3",
           "version_source": "agent-harness/runtime-images.json#apt.jq",
           "commands": [
             "jq"
@@ -12677,7 +12677,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "22 (base image digest pinned)",
+          "version": "24.24.0 (base image digest pinned)",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "node"
@@ -12721,7 +12721,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "bundled with Node 22 base image",
+          "version": "bundled with Node 24 base image",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "npm"
@@ -12765,7 +12765,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "bundled with Node 22 base image",
+          "version": "bundled with Node 24 base image",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "npx"
@@ -15177,7 +15177,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "1.6-2.1+deb12u2",
+          "version": "1.6-2.1+deb12u3",
           "version_source": "agent-harness/runtime-images.json#apt.jq",
           "commands": [
             "jq"
@@ -15356,7 +15356,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "22 (base image digest pinned)",
+          "version": "24.24.0 (base image digest pinned)",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "node"
@@ -15400,7 +15400,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "bundled with Node 22 base image",
+          "version": "bundled with Node 24 base image",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "npm"
@@ -15444,7 +15444,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "bundled with Node 22 base image",
+          "version": "bundled with Node 24 base image",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "npx"
@@ -17934,7 +17934,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "1.6-2.1+deb12u2",
+          "version": "1.6-2.1+deb12u3",
           "version_source": "agent-harness/runtime-images.json#apt.jq",
           "commands": [
             "jq"
@@ -18113,7 +18113,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "22 (base image digest pinned)",
+          "version": "24.24.0 (base image digest pinned)",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "node"
@@ -18157,7 +18157,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "bundled with Node 22 base image",
+          "version": "bundled with Node 24 base image",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "npm"
@@ -18201,7 +18201,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "bundled with Node 22 base image",
+          "version": "bundled with Node 24 base image",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "npx"
@@ -20954,7 +20954,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "1.6-2.1+deb12u2",
+          "version": "1.6-2.1+deb12u3",
           "version_source": "agent-harness/runtime-images.json#apt.jq",
           "commands": [
             "jq"
@@ -21133,7 +21133,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "22 (base image digest pinned)",
+          "version": "24.24.0 (base image digest pinned)",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "node"
@@ -21177,7 +21177,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "bundled with Node 22 base image",
+          "version": "bundled with Node 24 base image",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "npm"
@@ -21221,7 +21221,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "bundled with Node 22 base image",
+          "version": "bundled with Node 24 base image",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "npx"
@@ -23462,7 +23462,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "v4.32c",
+          "version": "v5.03c",
           "version_source": "deploy/Dockerfile.agent-openharmony-fuzz#AFL_COMMIT",
           "commands": [
             "afl-fuzz",
@@ -23502,7 +23502,7 @@
             "exit code",
             "input and output hashes"
           ],
-          "version_limits_side_effects_cleanup": "Apache-2.0 AFL++ v4.32c source commit c340a022e2546488c15f85593d0f37e30eeaab3a, tarball SHA-256 77d3dcc321ac4514cf5a9dccd0d070c4a3a417df1d353a01b89540c83090ff41. Built with clang-19/clang++-19 and llvm-config-19; AFL_CC/AFL_CXX and AFL_LLVM_INSTRUMENT=PCGUARD select the matching plugin. The image and build helper set AFL_UBSAN_VERBOSE=1 at compile time to retain detailed, non-recovering UBSan reports instead of trap-only signals; ASan+UBSan/default PIE/ASLR remain enabled. Bound execution and retain input/output hashes before cleaning owned temporary files.",
+          "version_limits_side_effects_cleanup": "Apache-2.0 AFL++ v5.03c source commit dbaf11913c1b2702dee5b4d3dcfffd52f1defe50, tarball SHA-256 d5f4f72c830526654bebbc637f6164a93c22d7309ce8ba73979abadc42ce5974. Built with clang-19/clang++-19 and llvm-config-19; AFL_CC/AFL_CXX and AFL_LLVM_INSTRUMENT=PCGUARD select the matching plugin. The image and build helper set AFL_UBSAN_VERBOSE=1 at compile time to retain detailed, non-recovering UBSan reports instead of trap-only signals; ASan+UBSan/default PIE/ASLR remain enabled. Bound execution and retain input/output hashes before cleaning owned temporary files.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         },
@@ -23604,7 +23604,7 @@
           "kind": "capability",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "Clang/compiler-rt 19.1.7; AFL++ v4.32c LLVM 19 PCGUARD",
+          "version": "Clang/compiler-rt 19.1.7; AFL++ v5.03c LLVM 19 PCGUARD",
           "version_source": "deploy/Dockerfile.agent-openharmony-fuzz#inline manifest",
           "commands": [
             "openharmony-fuzz-build.sh"
@@ -23956,7 +23956,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "1.6-2.1+deb12u2",
+          "version": "1.6-2.1+deb12u3",
           "version_source": "agent-harness/runtime-images.json#apt.jq",
           "commands": [
             "jq"
@@ -24135,7 +24135,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "22 (base image digest pinned)",
+          "version": "24.24.0 (base image digest pinned)",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "node"
@@ -24179,7 +24179,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "bundled with Node 22 base image",
+          "version": "bundled with Node 24 base image",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "npm"
@@ -24223,7 +24223,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "bundled with Node 22 base image",
+          "version": "bundled with Node 24 base image",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "npx"
@@ -25828,7 +25828,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "17.0.19+10",
+          "version": "17.0.21.1+2",
           "version_source": "agent-harness/mobile-runtime.json#/downloads.jdk",
           "commands": [
             "java",
@@ -25874,7 +25874,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "0.11.32",
+          "version": "0.14.0",
           "version_source": "agent-harness/mobile-runtime.json#/downloads.uv",
           "commands": [
             "uv"
@@ -25962,7 +25962,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "1.5.6",
+          "version": "1.5.7",
           "version_source": "agent-harness/mobile-runtime.json#/downloads.jadx",
           "commands": [
             "jadx"
@@ -26006,7 +26006,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "0.1.1",
+          "version": "0.1.2-post1",
           "version_source": "agent-harness/mobile-runtime.json#/downloads.rust-asc",
           "commands": [
             "rust-asc",
@@ -26040,7 +26040,7 @@
             "stdout/stderr and exit code",
             "output files and hashes"
           ],
-          "version_limits_side_effects_cleanup": "rust_ASC v0.1.1 source commit 236dd096669c99eb30f6e1af0b24e668eff55dd5, locked CLI-only build without MCP. Top-level --help uses the successful upstream no-argument help path; subcommand help preserves upstream status 1. No GUI/MCP. No independently verified speedup claim.",
+          "version_limits_side_effects_cleanup": "rust_ASC v0.1.2-post1 source commit 0daddfb832b24bd0e43e76a9365eab4673db0cec, locked CLI-only build without MCP. Top-level --help uses the successful upstream no-argument help path; subcommand help preserves upstream status 1. No GUI/MCP. No independently verified speedup claim.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Adapter unit mocks are not APK compatibility evidence. Run test-asc-apk.mjs on the final image for each architecture; QEMU runs are not native arm64 verification."
         },
@@ -26050,7 +26050,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "0.1.1.post1",
+          "version": "0.1.2.post6",
           "version_source": "agent-harness/mobile-runtime.json#/managed.pip.droidasc",
           "commands": [
             "droidasc-python"
@@ -26083,7 +26083,7 @@
             "exit code",
             "input and output hashes"
           ],
-          "version_limits_side_effects_cleanup": "Python Droid ASC 0.1.1.post1; CLI only, no --gui. Static results do not establish device or traffic behavior.",
+          "version_limits_side_effects_cleanup": "Python Droid ASC 0.1.2.post6; CLI only, no --gui. Static results do not establish device or traffic behavior.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         },
@@ -26315,7 +26315,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "platform-tools 36.0.0",
+          "version": "platform-tools 37.0.4",
           "version_source": "agent-harness/mobile-runtime.json#/downloads.platform-tools",
           "commands": [
             "adb"
@@ -26414,7 +26414,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "frida-tools 14.10.4; Frida runtime 17.17.0",
+          "version": "frida-tools 14.13.2; Frida runtime 17.32.1",
           "version_source": "agent-harness/mobile-runtime.json#/managed.pip.frida-tools + agent-harness/mobile-runtime.json#/managed.pip.frida",
           "commands": [
             "frida"
@@ -26465,7 +26465,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "14.10.4",
+          "version": "14.13.2",
           "version_source": "agent-harness/mobile-runtime.json#/managed.pip.frida-tools",
           "commands": [
             "frida"
@@ -26513,7 +26513,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "17.17.0",
+          "version": "17.32.1",
           "version_source": "agent-harness/mobile-runtime.json#/downloads.frida-server",
           "commands": [
             "/opt/deepsonar/frida-server/frida-server-android-arm",
@@ -26656,7 +26656,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "6.2.0",
+          "version": "6.2.6",
           "version_source": "agent-harness/mobile-runtime.json#/downloads.radare2",
           "commands": [
             "r2"
@@ -27412,7 +27412,7 @@
           "kind": "capability",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "radare2 6.2.0 / LIEF 1.0.0 / binutils",
+          "version": "radare2 6.2.6 / LIEF 1.0.0 / binutils",
           "version_source": "deploy/Dockerfile.agent-mobile#inline manifest",
           "commands": [
             "file",
@@ -27521,7 +27521,7 @@
         "inherited base tools",
         "REA CLI",
         "Ghidra headless",
-        "JDK 21"
+        "JDK 25"
       ],
       "entries": [
         {
@@ -27713,7 +27713,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "1.6-2.1+deb12u2",
+          "version": "1.6-2.1+deb12u3",
           "version_source": "agent-harness/runtime-images.json#apt.jq",
           "commands": [
             "jq"
@@ -27892,7 +27892,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "22 (base image digest pinned)",
+          "version": "24.24.0 (base image digest pinned)",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "node"
@@ -27936,7 +27936,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "bundled with Node 22 base image",
+          "version": "bundled with Node 24 base image",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "npm"
@@ -27980,7 +27980,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "bundled with Node 22 base image",
+          "version": "bundled with Node 24 base image",
           "version_source": "agent-harness/runtime-images.json#baseImage",
           "commands": [
             "npx"
@@ -29585,14 +29585,14 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "21 (Temurin full JDK)",
+          "version": "25.0.5.1+2 (Temurin full JDK)",
           "version_source": "agent-harness/reverse-runtime.json#/downloads.jdk",
           "commands": [
             "java",
             "javac",
             "jar"
           ],
-          "usage_scenario": "Run the full JDK 21 required by Ghidra 12.1.4 and REA native analysis.",
+          "usage_scenario": "Run the full JDK 25 required by Ghidra 12.2 and REA native analysis.",
           "selection_basis": "Use this image JDK only; do not substitute an unpinned host JRE.",
           "prerequisites": [
             "Read the frozen job image manifest and work under the job workspace."
@@ -29630,7 +29630,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "12.1.4",
+          "version": "12.2",
           "version_source": "agent-harness/reverse-runtime.json#/downloads.ghidra",
           "commands": [
             "analyzeHeadless",
@@ -29674,7 +29674,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "6.4.0",
+          "version": "7.2.0",
           "version_source": "agent-harness/reverse-runtime.json#/managed.npm.rea-agents",
           "commands": [
             "rea",
@@ -29711,8 +29711,8 @@
           "composition_flow": "file/hash sample -> rea analyze --provider ghidra --json -> rea function/decompile/xrefs as needed -> inspect-analysis-view on saved views -> Evidence/Fact via Control API",
           "evidence_retention": [
             "sample SHA-256",
-            "rea-agents 6.4.0",
-            "Ghidra 12.1.4",
+            "rea-agents 7.2.0",
+            "Ghidra 12.2",
             "image digest",
             "redacted argv",
             "stdout JSON",
@@ -29720,7 +29720,7 @@
             "exit code",
             "truncation flags"
           ],
-          "version_limits_side_effects_cleanup": "Pinned to rea-agents@6.4.0 / gitHead a56f7bb668ab23fec8d33f7af353ac7ed2fe1895. Snapshot files are exact-query caches, not persistent Ghidra databases. Keep workspace-local outputs; delete ephemeral provider temps after evidence retention.",
+          "version_limits_side_effects_cleanup": "Pinned to rea-agents@7.2.0 / tag rea-agents-7.2.0 commit b945c9c83362fc49e12082378d09f77b2a386544. Snapshot files are exact-query caches, not persistent Ghidra databases. Keep workspace-local outputs; delete ephemeral provider temps after evidence retention.",
           "verification_status": "source_reviewed_unexecuted",
           "verification_note": "PR2 amd64 scratch toolchain ran analyze/function/decompile/xrefs/trace/inspect-analysis-view; see agent-harness/reverse-amd64-measurements.json. arm64 and OCI digest still pending."
         },
@@ -29736,7 +29736,7 @@
             "reverse-env.sh",
             "/opt/deepsonar/bin/reverse-env.sh"
           ],
-          "usage_scenario": "Verify REA, Ghidra, JDK 21, and Node >= 22.19 before analysis.",
+          "usage_scenario": "Verify REA, Ghidra, JDK 25, and Node >= 22.23.4 before analysis.",
           "selection_basis": "Run --check after sandbox start or when doctor reports provider issues.",
           "prerequisites": [
             "Read the frozen job image manifest and work under the job workspace."
@@ -29772,7 +29772,7 @@
           "kind": "capability",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "rea-agents 6.4.0 / Ghidra 12.1.4 / JDK 21",
+          "version": "rea-agents 7.2.0 / Ghidra 12.2 / JDK 25",
           "version_source": "deploy/Dockerfile.agent-reverse#inline manifest",
           "commands": [
             "rea",

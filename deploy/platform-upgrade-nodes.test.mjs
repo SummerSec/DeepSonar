@@ -73,7 +73,7 @@ async function fixture(kind = "worker", { id = "fixture", withPreflight = false,
     if (args.includes("config") && args.includes("--format")) return JSON.stringify({ name: node.project,
       services: {
         ...Object.fromEntries(services.map(service => [service, {
-          ...(service === "worker-agent" ? { image: "node:22-bookworm-slim@sha256:f32b81066cde10a75dbac96646099533316d94bac4150c55da1636e1f0ffdc46" } : {}),
+          ...(service === "worker-agent" ? { image: "node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e" } : {}),
           ...(service === "opensandbox" && (opensandboxMounts.length || opensandboxConfigPath) ? {
             volumes: [
               ...(opensandboxMounts.length ? [{ type: "volume", target: "/var/lib/opensandbox" }] : []),
@@ -207,7 +207,7 @@ test("real Compose merge preserves the worker state volume and literal credentia
   const f = await fixture();
   try {
     await writeFile(join(f.directory, "compose.yml"), JSON.stringify({ services: {
-      "worker-agent": { image: "node:22-bookworm-slim@sha256:f32b81066cde10a75dbac96646099533316d94bac4150c55da1636e1f0ffdc46", command: ["node", "-e", "setInterval(()=>{},1000)"], environment: { DEEPSONAR_WORKER_NODE_ID: "fixture" }, volumes: [
+      "worker-agent": { image: "node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e", command: ["node", "-e", "setInterval(()=>{},1000)"], environment: { DEEPSONAR_WORKER_NODE_ID: "fixture" }, volumes: [
         { type: "volume", source: "worker-state", target: "/var/lib/deepsonar-worker" },
         { type: "bind", source: join(f.directory, "old-worker.mjs"), target: "/agent/worker-register.mjs", read_only: true },
       ] }, opensandbox: { image: "node:22" },
@@ -944,7 +944,7 @@ async function maintenanceWorkerRollback(t, scenario) {
         }
         if (args.includes("config") && args.includes("--format")) {
           return JSON.stringify({ name: workerNode.project, services: {
-            "worker-agent": { image: "node:22-bookworm-slim@sha256:f32b81066cde10a75dbac96646099533316d94bac4150c55da1636e1f0ffdc46", environment: { DEEPSONAR_WORKER_NODE_ID: "worker-1" } },
+            "worker-agent": { image: "node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e", environment: { DEEPSONAR_WORKER_NODE_ID: "worker-1" } },
             opensandbox: { image: TARGET_OS, volumes: [{ type: "volume", target: "/var/lib/opensandbox" }, { type: "bind", source: workerConfigPath, target: "/etc/opensandbox/config.toml", read_only: true }] },
           } });
         }
