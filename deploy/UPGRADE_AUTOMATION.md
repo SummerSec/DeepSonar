@@ -1,7 +1,7 @@
 # 自动升级签名准入（#740 P2）
 
 > 状态：正式 tag 签名发布接线；生产运行证据以对应 Release 附件为准
-> 同步日期：2026-10-22
+> 同步日期：2026-12-19
 
 平台签名验证入口为 [platform-upgrade-signature.mjs](platform-upgrade-signature.mjs) 的 `verifyPlatformSignatures({target, policy})`，也提供 `verifySignedPlatformTarget(target, policy)`。成功返回 `verified: true`、`targetSha256` 和逐服务证据；禁用、缺签名、工具/信任根不符或任何验签失败都抛固定错误，不返回“跳过即通过”。调用者仍须执行版本、schema、配置、维护窗口及排空策略；签名不授予升级权限。
 
@@ -11,7 +11,7 @@
 
 每份签名的 annotations 绑定 `deepsonar.version`、`deepsonar.commit`、`deepsonar.schema`、`deepsonar.service`、`deepsonar.repository` 和三张镜像及上述元数据的规范化 `deepsonar.target-sha256`。合法旧 digest 与伪造新补丁版本、错误 schema 或另一组镜像的混搭会被拒绝。
 
-验证使用固定 Cosign `v3.1.4`，精确要求 GitHub OIDC issuer `https://token.actions.githubusercontent.com`、仓库 `SummerSec/DeepSonar`、`release.yml@refs/tags/v<version>` 身份、对应 workflow ref 和 commit SHA。采用现代 Sigstore bundle：`verify-attestation --type https://sigstore.dev/cosign/sign/v1` 验证证书链、透明日志及签名后，程序再解析已验证 DSSE，核对 subject digest 与所有 annotations。不能只凭退出码或 `cosign verify` 的精简输出放行；后者转换会丢弃 annotations。本入口没有关闭透明日志、证书或声明检查的选项。
+验证使用固定 Cosign `v3.1.7`，精确要求 GitHub OIDC issuer `https://token.actions.githubusercontent.com`、仓库 `SummerSec/DeepSonar`、`release.yml@refs/tags/v<version>` 身份、对应 workflow ref 和 commit SHA。采用现代 Sigstore bundle：`verify-attestation --type https://sigstore.dev/cosign/sign/v1` 验证证书链、透明日志及签名后，程序再解析已验证 DSSE，核对 subject digest 与所有 annotations。不能只凭退出码或 `cosign verify` 的精简输出放行；后者转换会丢弃 annotations。本入口没有关闭透明日志、证书或声明检查的选项。
 
 `policy` 必须来自独立受管宿主配置，不能来自待升级 Release：`enabled: true`、`cosignPath`、`cosignSha256`、`trustedRootPath`、`trustedRootSha256` 均须明确设置。管理员应通过可信分发渠道预置 Sigstore trusted-root 文件并钉死其 SHA-256；本实现不从目标清单自动采信或更新信任根。程序核对工具与根文件内容后复制到私有临时目录再执行，避免校验后重开可变原路径。Windows 复用原生私有目录/DACL 文件后端；此处尚无 Windows 原生 cosign 实跑证据。
 
@@ -38,9 +38,9 @@ node agent-harness/platform-signature-release.mjs --execute --policy /private/si
 
 `deploy/platform-upgrade-signature.test.mjs` 覆盖禁用拒绝、精确身份参数、元数据/镜像混搭、损坏或空输出、工具/根 hash、发布权限检查和脱敏错误。使用假 CLI 的测试只验证调用边界，不证明 keyless 密码学链路。
 
-`deploy/platform-upgrade-signature.integration.test.mjs` 需要显式 `DEEPSONAR_TEST_COSIGN` 和 `DEEPSONAR_TEST_COSIGN_SHA256`。本次使用官方 [v3.1.4](https://github.com/sigstore/cosign/releases/tag/v3.1.4) Linux amd64 工具，SHA-256 `424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa` 与官方 checksums 一致。真实临时测试密钥签名/验签、错误公钥、内容篡改与签名篡改拒绝通过，临时密钥和 bundle 全部清理。只有这个隔离密钥测试省略透明日志，生产验证接口不提供该旁路。CI 可下载安装同一固定二进制并传入上述两变量；未提供时测试明确跳过。
+`deploy/platform-upgrade-signature.integration.test.mjs` 需要显式 `DEEPSONAR_TEST_COSIGN` 和 `DEEPSONAR_TEST_COSIGN_SHA256`。当前固定使用官方 [v3.1.7](https://github.com/sigstore/cosign/releases/tag/v3.1.7) Linux amd64 工具，SHA-256 `51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe` 与官方 checksums 一致。真实临时测试密钥签名/验签、错误公钥、内容篡改与签名篡改拒绝通过，临时密钥和 bundle 全部清理。只有这个隔离密钥测试省略透明日志，生产验证接口不提供该旁路。CI 可下载安装同一固定二进制并传入上述两变量；未提供时测试明确跳过。
 
-本次接线提交时尚未执行正式 tag 的生产签名正例；其后各版本真实 release.yml / Fulcio / Rekor 验收以该版本公开签名回执和 workflow 结果为准。其他 registry 通道签名、Windows 原生 cosign 及真实部署自动升级不在该证据范围。P2 不因隔离算法测试通过而成为已启用的无人值守生产能力。官方机制参考 [Sigstore 验签说明](https://docs.sigstore.dev/cosign/verifying/verify/) 与 [固定版本验证实现](https://github.com/sigstore/cosign/tree/v3.1.4/cmd/cosign/cli/verify)。
+本次接线提交时尚未执行正式 tag 的生产签名正例；其后各版本真实 release.yml / Fulcio / Rekor 验收以该版本公开签名回执和 workflow 结果为准。其他 registry 通道签名、Windows 原生 cosign 及真实部署自动升级不在该证据范围。P2 不因隔离算法测试通过而成为已启用的无人值守生产能力。官方机制参考 [Sigstore 验签说明](https://docs.sigstore.dev/cosign/verifying/verify/) 与 [固定版本验证实现](https://github.com/sigstore/cosign/tree/v3.1.7/cmd/cosign/cli/verify)。
 
 ## 自动补丁入口与维护窗口
 

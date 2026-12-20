@@ -72,7 +72,7 @@ services:
     networks: [deepsonar]
 
   silo:
-    image: ${SILO_IMAGE:-docker.io/pgsty/silo:RELEASE.2026-08-06T00-00-00Z}
+    image: ${SILO_IMAGE:-docker.io/pgsty/silo:RELEASE.2026-12-16T00-00-00Z}
     command: ["server", "/data", "--console-address", ":9001"]
     restart: unless-stopped
     environment:
@@ -93,7 +93,7 @@ services:
     networks: [deepsonar]
 
   silo-init:
-    image: ${SILO_IMAGE:-docker.io/pgsty/silo:RELEASE.2026-08-06T00-00-00Z}
+    image: ${SILO_IMAGE:-docker.io/pgsty/silo:RELEASE.2026-12-16T00-00-00Z}
     restart: "no"
     entrypoint: ["/bin/sh", "-c"]
     # Must be a one-element list so `sh -c` receives the whole script (string form gets word-split by Compose).

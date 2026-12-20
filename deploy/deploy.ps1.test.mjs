@@ -78,7 +78,7 @@ test("deploy.ps1 pull/up matches deploy.sh app-image and official-image semantic
   assert.match(text, /function Pull-OfficialSilo/);
   assert.match(text, /function Pull-SharedAssetsHelper/);
   assert.match(text, /falling back to busybox pin/);
-  assert.match(text, /pgsty\/silo:RELEASE\.2026-08-06T00-00-00Z/);
+  assert.match(text, /pgsty\/silo:RELEASE\.2026-12-16T00-00-00Z/);
   assert.match(text, /"-d", "--pull", "missing"/);
   assert.match(text, /"-d", "--build"/);
   assert.match(text, /Invoke-DockerComposeUpBounded/);

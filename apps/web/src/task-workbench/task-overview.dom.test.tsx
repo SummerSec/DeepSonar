@@ -201,6 +201,7 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
     Event: dom.window.Event,
     MouseEvent: dom.window.MouseEvent,
     localStorage: dom.window.localStorage,
+    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
     ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
     IS_REACT_ACT_ENVIRONMENT: true,
   };
