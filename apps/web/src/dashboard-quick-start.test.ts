@@ -107,15 +107,15 @@ test("empty project space creates a project without readiness or a task", async 
   assert.deepEqual(calls, ["project:空项目:边界"]);
 });
 
-test("#1609 new project traffic audit helper separates capture default-on from opt-in TLS decryption", () => {
-  assert.deepEqual(DEFAULT_NEW_PROJECT_TRAFFIC_AUDIT, { enabled: true, allowTlsDecryption: false });
+test("#1609 new project traffic audit helper defaults capture and TLS decryption on while clearing TLS when capture is disabled", () => {
+  assert.deepEqual(DEFAULT_NEW_PROJECT_TRAFFIC_AUDIT, { enabled: true, allowTlsDecryption: true });
   assert.deepEqual(
     buildNewProjectTrafficAuditPayload(DEFAULT_NEW_PROJECT_TRAFFIC_AUDIT),
-    { enabled: true, allow_tls_decryption: false },
+    { enabled: true, allow_tls_decryption: true },
   );
   assert.deepEqual(
-    buildNewProjectTrafficAuditPayload({ enabled: true, allowTlsDecryption: true }),
-    { enabled: true, allow_tls_decryption: true },
+    buildNewProjectTrafficAuditPayload({ enabled: true, allowTlsDecryption: false }),
+    { enabled: true, allow_tls_decryption: false },
   );
   assert.deepEqual(
     buildNewProjectTrafficAuditPayload({ enabled: false, allowTlsDecryption: true }),
@@ -535,7 +535,7 @@ test("#1567 项目创建入口透传显式流量审计授权，未勾选时不�
   const form = readFileSync(new URL("./components/NewProjectForm.tsx", import.meta.url), "utf8");
   const rail = readFileSync(new URL("./components/IntentLaunchRail.tsx", import.meta.url), "utf8");
   assert.match(form, /默认开启网络流量审计（创建前可取消）/);
-  assert.match(form, /同时授权 TLS 解密（可选，默认关闭）/);
+  assert.match(form, /默认开启 TLS 解密（创建前可取消）/);
   assert.match(rail, /默认开启网络流量审计（创建前可取消；仅在允许外部网络时生效）/);
-  assert.match(rail, /同时授权 TLS 解密（可选，默认关闭；未勾选时仅采集元信息与明文）/);
+  assert.match(rail, /默认开启 TLS 解密（创建前可取消；取消勾选时仅采集元信息与明文）/);
 });
