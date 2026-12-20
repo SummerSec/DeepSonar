@@ -311,8 +311,8 @@ other), and it must not require a real device. Path filters include the
 OpenHarmony Dockerfiles, scripts, vendored repo/hdc tools, Test manifest,
 manuals, fingerprint/cache inputs and the [Fuzz behavior probe](<../agent-harness/test-openharmony-fuzz-runtime.mjs>).
 
-Toolchain baseline checked 2026-11-01: [Fuzz Dockerfile](<../deploy/Dockerfile.agent-openharmony-fuzz>)
-pins matching Debian LLVM/compiler-rt 19 and builds checksum-pinned AFL++ 4.32c
+Toolchain baseline checked 2026-12-20: [Fuzz Dockerfile](<../deploy/Dockerfile.agent-openharmony-fuzz>)
+pins matching Debian LLVM/compiler-rt 19 and builds checksum-pinned AFL++ 5.03c
 against the same LLVM PCGUARD plugin. This retains default PIE/ASLR and
 ASan/UBSan/libFuzzer; replacing only the smoke flags or Clang alias would leave
 the actual AFL build path broken. The image and helper set `AFL_UBSAN_VERBOSE=1`
