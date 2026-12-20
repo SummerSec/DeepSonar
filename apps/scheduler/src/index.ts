@@ -41,6 +41,7 @@ import { normalizePendingVerificationRounds } from "./verify.js";
 import { ensureBootstrapAdmin } from "./users.js";
 import { refreshHostDiskPressure, startHostDiskMonitor } from "./host-disk.js";
 import { startRuntimeImageGc } from "./runtime-image-gc.js";
+import { startTrafficAuditRetentionCleanup } from "./domains/traffic-audit/retention-cleanup.js";
 import { seedLocalWorkerNode } from "./domains/worker-nodes/index.js";
 
 async function main() {
@@ -105,6 +106,7 @@ async function main() {
       });
       registerStop(startRuntimeImageRegistrySync());
       registerStop(startRuntimeImageGc());
+      registerStop(startTrafficAuditRetentionCleanup());
       registerStop(managesHostDockerRuntime() ? startHostDiskMonitor(() => {
         if (dispatcherRuntimeStatus().enabled) kickDispatcher();
       }) : () => {});

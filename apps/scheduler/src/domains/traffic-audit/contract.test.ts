@@ -54,6 +54,10 @@ import {
   freezeTrafficAuditPolicyForProject,
   type TrafficEvidenceSummary,
 } from "./store.js";
+import {
+  runTrafficAuditRetentionCleanupPass,
+  startTrafficAuditRetentionCleanup,
+} from "./retention-cleanup.js";
 
 test("capture attachment follows the attempt directory, not the record count", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "ds-traffic-attach-"));
@@ -310,16 +314,50 @@ test("#1546 Phase 2 ingest token lease enforces per-attempt binding, attach trac
   assert.equal(parsed.rawPayload?.kind, "dns");
 });
 
-test("#1567 missing project traffic audit policy stays fail-closed and explicit authorization still obeys allowEgress", async () => {
+test("#1567 missing project traffic audit policy defaults enabled+TLS, preserves explicit disables, and obeys allowEgress", async () => {
   const projectId = "11111111-1111-4111-8111-111111111111";
   const policy = defaultTrafficAuditPolicy(projectId);
-  assert.equal(policy.enabled, false);
-  assert.equal(policy.allow_tls_decryption, false);
+  assert.equal(policy.enabled, true);
+  assert.equal(policy.allow_tls_decryption, true);
 
   const emptyDb = (async () => []) as unknown as Parameters<typeof freezeTrafficAuditPolicyForProject>[2];
   const missingWithEgress = await freezeTrafficAuditPolicyForProject(projectId, true, emptyDb);
-  assert.equal(missingWithEgress.enabled, false);
-  assert.equal(missingWithEgress.allow_tls_decryption, false);
+  assert.equal(missingWithEgress.enabled, true);
+  assert.equal(missingWithEgress.allow_tls_decryption, true);
+
+  const missingWithoutEgress = await freezeTrafficAuditPolicyForProject(projectId, false, emptyDb);
+  assert.equal(missingWithoutEgress.enabled, false);
+  assert.equal(missingWithoutEgress.allow_tls_decryption, false);
+
+  const explicitlyDisabledDb = (async () => [{
+    project_id: projectId,
+    enabled: false,
+    allow_tls_decryption: false,
+    authorized_scope_json: {},
+    retention_days: DEFAULT_RETENTION_DAYS,
+    max_bytes_per_attempt: DEFAULT_MAX_BYTES_PER_ATTEMPT,
+    max_bytes_per_project: DEFAULT_MAX_BYTES_PER_PROJECT,
+    updated_by: "operator",
+    updated_at: "2026-12-13T00:00:00.000Z",
+  }]) as unknown as Parameters<typeof freezeTrafficAuditPolicyForProject>[2];
+  const disabledWithEgress = await freezeTrafficAuditPolicyForProject(projectId, true, explicitlyDisabledDb);
+  assert.equal(disabledWithEgress.enabled, false);
+  assert.equal(disabledWithEgress.allow_tls_decryption, false);
+
+  const metadataOnlyDb = (async () => [{
+    project_id: projectId,
+    enabled: true,
+    allow_tls_decryption: false,
+    authorized_scope_json: {},
+    retention_days: DEFAULT_RETENTION_DAYS,
+    max_bytes_per_attempt: DEFAULT_MAX_BYTES_PER_ATTEMPT,
+    max_bytes_per_project: DEFAULT_MAX_BYTES_PER_PROJECT,
+    updated_by: "operator",
+    updated_at: "2026-12-13T00:00:00.000Z",
+  }]) as unknown as Parameters<typeof freezeTrafficAuditPolicyForProject>[2];
+  const metadataOnlyWithEgress = await freezeTrafficAuditPolicyForProject(projectId, true, metadataOnlyDb);
+  assert.equal(metadataOnlyWithEgress.enabled, true);
+  assert.equal(metadataOnlyWithEgress.allow_tls_decryption, false);
 
   const authorizedDb = (async () => [{
     project_id: projectId,
@@ -1001,4 +1039,92 @@ test("ingestTrafficRecordIdempotent keeps zero-drop sessions active on target in
   assert.deepEqual(await runCase("interrupted", 1), { insertStatus: "active", isCaptureFailed: false, isTruncated: false });
   assert.deepEqual(await runCase("truncated", 2), { insertStatus: "incomplete", isCaptureFailed: false, isTruncated: true });
   assert.deepEqual(await runCase("capture_failed", 3), { insertStatus: "failed", isCaptureFailed: true, isTruncated: false });
+});
+
+test("runTrafficAuditRetentionCleanupPass drains multiple batches, honors maxBatches bound, and stops on cancellation", async () => {
+  const counts = [2, 2, 1];
+  const calls: Array<{ limit?: number; actorId?: string }> = [];
+  const drained = await runTrafficAuditRetentionCleanupPass({
+    limit: 2,
+    maxBatches: 10,
+    purge: async (args) => {
+      calls.push({ limit: args.limit, actorId: args.actorId });
+      const next = counts.shift() ?? 0;
+      return { expiredCount: next, blobsDeleted: next };
+    },
+  });
+  assert.deepEqual(drained, { batches: 3, expiredCount: 5, blobsDeleted: 5, hasMore: false });
+  assert.deepEqual(calls.map((c) => c.actorId), ["retention_sweeper", "retention_sweeper", "retention_sweeper"]);
+
+  const bounded = await runTrafficAuditRetentionCleanupPass({
+    limit: 2,
+    maxBatches: 2,
+    purge: async () => ({ expiredCount: 2, blobsDeleted: 1 }),
+  });
+  assert.deepEqual(bounded, { batches: 2, expiredCount: 4, blobsDeleted: 2, hasMore: true });
+
+  let stopFlag = false;
+  let stoppedBatches = 0;
+  const cancelled = await runTrafficAuditRetentionCleanupPass({
+    limit: 2,
+    maxBatches: 5,
+    stopped: () => stopFlag,
+    purge: async () => {
+      stoppedBatches += 1;
+      stopFlag = true;
+      return { expiredCount: 2, blobsDeleted: 2 };
+    },
+  });
+  assert.equal(stoppedBatches, 1);
+  assert.equal(cancelled.batches, 1);
+  assert.equal(cancelled.expiredCount, 2);
+});
+
+test("startTrafficAuditRetentionCleanup respects intervalSec=0, prevents overlap, logs non-empty runs, and catches errors", async () => {
+  let disabledCalled = 0;
+  const stopDisabled = startTrafficAuditRetentionCleanup({
+    intervalSec: 0,
+    runPass: async () => {
+      disabledCalled += 1;
+      return { batches: 1, expiredCount: 0, blobsDeleted: 0, hasMore: false };
+    },
+  });
+  stopDisabled();
+  assert.equal(disabledCalled, 0);
+
+  let runs = 0;
+  let active = 0;
+  let maxActive = 0;
+  const logs: string[] = [];
+  const errors: unknown[] = [];
+
+  const stop = startTrafficAuditRetentionCleanup({
+    intervalSec: 0.02,
+    runPass: async () => {
+      runs += 1;
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        if (runs === 2) throw new Error("transient_db_error");
+        return { batches: 1, expiredCount: runs === 1 ? 3 : 0, blobsDeleted: runs === 1 ? 2 : 0, hasMore: false };
+      } finally {
+        active -= 1;
+      }
+    },
+    log: (msg) => logs.push(msg),
+    onError: (err) => errors.push(err),
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 90));
+  stop();
+  const runsAfterStop = runs;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  assert.ok(runs >= 2, `expected at least 2 runs, got ${runs}`);
+  assert.equal(maxActive, 1, "cleanup runs must not overlap");
+  assert.equal(logs.length, 1, "only non-empty pass logs a summary");
+  assert.match(logs[0]!, /expired=3 blobs_deleted=2/);
+  assert.equal(errors.length, 1);
+  assert.equal(runs, runsAfterStop, "stop() must prevent subsequent ticks");
 });

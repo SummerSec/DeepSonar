@@ -1014,22 +1014,28 @@ export async function purgeExpiredTrafficEvidence(
   }
 
   const ids = expiredRows.map((row) => String(row.id));
-  await db.begin(async (txRaw) => {
+  const updatedCount = await db.begin(async (txRaw) => {
     const tx = txRaw as unknown as Db;
-    await tx`
+    const updated = await tx`
       UPDATE traffic_evidence_records
       SET capture_status = 'expired',
           visibility_reason = COALESCE(visibility_reason, 'retention_expired'),
           blob_key = NULL,
           blob_bytes = 0
-      WHERE id = ANY(${ids}::uuid[])`;
-    await recordDurableSystemAudit({
-      action: "traffic_audit.retention.purge",
-      actorId: options.actorId ?? "retention_sweeper",
-      resourceType: "traffic_evidence",
-      after: { expired_count: ids.length, blobs_deleted: blobsDeleted, cutoff: now.toISOString() },
-    }, tx);
+      WHERE id = ANY(${ids}::uuid[])
+        AND deleted_at IS NULL
+        AND (blob_key IS NOT NULL OR capture_status <> 'expired')
+      RETURNING id`;
+    if (updated.length > 0) {
+      await recordDurableSystemAudit({
+        action: "traffic_audit.retention.purge",
+        actorId: options.actorId ?? "retention_sweeper",
+        resourceType: "traffic_evidence",
+        after: { expired_count: updated.length, blobs_deleted: blobsDeleted, cutoff: now.toISOString() },
+      }, tx);
+    }
+    return updated.length;
   });
 
-  return { expiredCount: ids.length, blobsDeleted };
+  return { expiredCount: updatedCount, blobsDeleted };
 }
