@@ -22,7 +22,12 @@ async function publish(input: {
   // 官方发布可能在不同平台 tag 重复附带同一版本，版本身份不随平台 commit 改变。
   const hash = createHash("sha256").update(encodeSkillSourceManifest(manifest)).digest("hex");
   const contentHash = contentHashOf(modules);
-  if (Number(captured.official_catalog_version) <= catalog.version) {
+  const capturedVersion = Number(captured.official_catalog_version);
+  // 同版异内容冲突路径不提前写 CAS blob，避免留下与 live 目录无关的孤立 manifest。
+  const shouldPersistManifest =
+    capturedVersion < catalog.version
+    || (capturedVersion === catalog.version && captured.catalog_snapshot_hash === hash);
+  if (shouldPersistManifest) {
     assertSkillSourceSyncActive(signal);
     // SAFETY: 清单索引只使用数据库的标签查询接口。
     await persistSkillSourceManifest(db as never, manifest);
@@ -35,6 +40,7 @@ async function publish(input: {
     const liveVersion = Number(current.official_catalog_version);
     if (liveVersion === catalog.version && current.catalog_snapshot_hash !== hash) throw new OfficialCatalogError("official_version_conflict");
     const changed = catalog.version > liveVersion;
+    if (changed && !shouldPersistManifest) throw new SkillSourceCandidateError("SKILL_SOURCE_CANDIDATE_CONFLICT");
     const syncedAt = new Date().toISOString();
     if (changed) {
       await tx`UPDATE skill_sources SET official_catalog_version=${catalog.version}, catalog_json=${tx.json(modules)},

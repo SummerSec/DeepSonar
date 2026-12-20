@@ -1,7 +1,7 @@
 # DeepSonar Design
 
 > 状态：**当前主线 as-built 执行摘要与演进边界**。实现、工程验收与独立质量分开记录。
-> 同步日期：2026-12-19
+> 同步日期：2026-12-20
 > **事实入口**：本文为架构执行摘要；详细规格与专题按 [架构归属表](docs/architecture/README.md) 定位，专题状态见 [`docs/README.md`](docs/README.md)，长期 AI-native 演进方案见 [`docs/AI_NATIVE_TRUSTED_KERNEL.md`](docs/AI_NATIVE_TRUSTED_KERNEL.md)。实现事实以代码、[`database/schema.sql`](database/schema.sql)、OpenAPI 和测试为准；规范违约记录为缺陷，不改写规范迎合 bug。
 >
 > **质量验收与历史范围边界**：常规开发按 [`AGENTS.md#豁免范围`](AGENTS.md#豁免范围)不要求生产部署与真实模型试验，但非模型质量验收原则上不豁免。2026-11-01/02 的独立标注、留出集、后续质量门、Host 外部证据认证/当前证书、CAS 晋升和公开强关系暂缓决定仅限 **v0.6.3 / v0.6.4** 历史发布窗口，不作为后续 PR/发布的长期豁免。工程验收以最终 SHA 在 GitHub Actions 的全部适用检查实际全绿为准；质量效果如实保持 `unknown` / `not_evaluated`，强关系保持 `published=false`，**工程完成不等于质量通过**。
@@ -125,7 +125,7 @@ Project 1 ── * finding dedupe clusters
 ### 4.0 Skill 与模块源控制面（#603 / #691 / #953 / #954 / #960）
 
 - **平台控制面**：平台 `trusted + enabled` Skill 源默认进入项目 Job 快照可见集合；`project_skill_sources` 只保留显式停用这类收紧。CLI × Provider × 平台镜像 × Skill 从信任基线自由组合（已移除 `image_strategy` / `role_runtime_images`）。官方镜像平台默认可用（`deepsonar-base` 永不可停用）；第三方镜像经平台绑定 `visible_project_ids` 后项目可启用。
-- **官方发行目录（#1478）**：Scheduler 从随生产镜像交付的固定摘要目录引导空库。启动和周期检查可原子发布经验证的正式发行版本。停用、撤销、旧 Job 冻结版本和人工选择保持原样。见[发行目录](docs/architecture/07-deployment-view.md#官方-skill-发行目录1478)。
+- **官方发行目录（#1478）**：Scheduler 从随生产镜像交付的固定摘要目录引导空库。启动和周期检查可原子发布经验证的正式发行版本。内容更新须递增目录版本。两种自动检查在同一进程内共享上游限流等待时间。停用、撤销、旧 Job 冻结版本和人工选择保持原样。见[发行目录](docs/architecture/07-deployment-view.md#官方-skill-发行目录1478)。
 - **平台控制 Skill 隔离**：`deepsonar-control` 对真实 Job **强制注入**，不可被 RoleConfig 同名覆盖，不计入项目 Skill 白名单。
 - **运行时自主拉取与快照冻结**：业务 Skill 不因 RoleConfig 为空而默认注入；Agent 在 Job 内调用 `list_available_skills` / `search_skills` / `pull_skill` 按需拉取，受当前 Job token、预算、网络和审计边界约束。Job 创建时冻结 `module_selectors`、digest、模块内容 hash 与 missing；后续源同步不影响在途 Job。RoleConfig `modules_json` 为过渡态缺省建议，候选必须 ⊆ 项目白名单。
 - **源保鲜、候选审批与就地登记（#953 / #954 / #960）**：
