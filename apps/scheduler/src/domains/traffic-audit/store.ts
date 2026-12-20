@@ -993,49 +993,70 @@ export async function purgeExpiredTrafficEvidence(
   const now = options.now ?? new Date();
   const limit = Math.min(500, Math.max(1, options.limit ?? 200));
 
-  const expiredRows = await db`
-    SELECT id, project_id, blob_key
-    FROM traffic_evidence_records
-    WHERE expires_at <= ${now}
-      AND deleted_at IS NULL
-      AND (blob_key IS NOT NULL OR capture_status <> 'expired')
-    ORDER BY expires_at ASC
-    LIMIT ${limit}`;
+  // 先在事务内通过 FOR UPDATE SKIP LOCKED 锁定并原子标记到期行，仅在事务提交后再删除
+  // 已确认脱钩且不再被任何活跃记录引用的 Blob，避免并发写入/恢复窗口误删原文字节。
+  const claimed = await db.begin(async (txRaw) => {
+    const tx = txRaw as unknown as Db;
+    const rows = await tx<Array<{ id: string; blob_key: string | null }>>`
+      WITH candidates AS (
+        SELECT id, blob_key
+        FROM traffic_evidence_records
+        WHERE expires_at <= ${now}
+          AND deleted_at IS NULL
+          AND (blob_key IS NOT NULL OR capture_status <> 'expired')
+        ORDER BY expires_at ASC
+        LIMIT ${limit}
+        FOR UPDATE SKIP LOCKED
+      )
+      UPDATE traffic_evidence_records target
+      SET capture_status = 'expired',
+          visibility_reason = COALESCE(target.visibility_reason, 'retention_expired'),
+          blob_key = NULL,
+          blob_bytes = 0
+      FROM candidates
+      WHERE target.id = candidates.id
+      RETURNING target.id, candidates.blob_key`;
 
-  if (expiredRows.length === 0) return { expiredCount: 0, blobsDeleted: 0 };
+    if (rows.length === 0) {
+      return { expiredCount: 0, blobKeysToDelete: [] as string[] };
+    }
+
+    const uniqueKeys = [...new Set(rows.map((row) => row.blob_key).filter((key): key is string => Boolean(key)))];
+    let blobKeysToDelete = uniqueKeys;
+    if (uniqueKeys.length > 0) {
+      const stillReferenced = await tx<Array<{ blob_key: string }>>`
+        SELECT DISTINCT blob_key
+        FROM traffic_evidence_records
+        WHERE blob_key = ANY(${uniqueKeys}::text[])
+          AND deleted_at IS NULL`;
+      const referencedSet = new Set(stillReferenced.map((row) => String(row.blob_key)));
+      blobKeysToDelete = uniqueKeys.filter((key) => !referencedSet.has(key));
+    }
+
+    await recordDurableSystemAudit({
+      action: "traffic_audit.retention.purge",
+      actorId: options.actorId ?? "retention_sweeper",
+      resourceType: "traffic_evidence",
+      after: {
+        expired_count: rows.length,
+        blobs_claimed: blobKeysToDelete.length,
+        cutoff: now.toISOString(),
+      },
+    }, tx);
+
+    return { expiredCount: rows.length, blobKeysToDelete };
+  });
+
+  if (claimed.expiredCount === 0) return { expiredCount: 0, blobsDeleted: 0 };
 
   let blobsDeleted = 0;
-  for (const row of expiredRows) {
-    if (row.blob_key && store.delete) {
-      if (await store.delete(String(row.blob_key)).catch(() => false)) {
+  if (store.delete) {
+    for (const key of claimed.blobKeysToDelete) {
+      if (await store.delete(key).catch(() => false)) {
         blobsDeleted += 1;
       }
     }
   }
 
-  const ids = expiredRows.map((row) => String(row.id));
-  const updatedCount = await db.begin(async (txRaw) => {
-    const tx = txRaw as unknown as Db;
-    const updated = await tx`
-      UPDATE traffic_evidence_records
-      SET capture_status = 'expired',
-          visibility_reason = COALESCE(visibility_reason, 'retention_expired'),
-          blob_key = NULL,
-          blob_bytes = 0
-      WHERE id = ANY(${ids}::uuid[])
-        AND deleted_at IS NULL
-        AND (blob_key IS NOT NULL OR capture_status <> 'expired')
-      RETURNING id`;
-    if (updated.length > 0) {
-      await recordDurableSystemAudit({
-        action: "traffic_audit.retention.purge",
-        actorId: options.actorId ?? "retention_sweeper",
-        resourceType: "traffic_evidence",
-        after: { expired_count: updated.length, blobs_deleted: blobsDeleted, cutoff: now.toISOString() },
-      }, tx);
-    }
-    return updated.length;
-  });
-
-  return { expiredCount: updatedCount, blobsDeleted };
+  return { expiredCount: claimed.expiredCount, blobsDeleted };
 }

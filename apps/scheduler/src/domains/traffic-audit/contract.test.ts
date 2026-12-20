@@ -20,7 +20,7 @@ import {
   parseTrafficSortDir,
   resolveAttribution,
 } from "./contract.js";
-import { ingestTrafficRecordIdempotent, queryTrafficEvidence } from "./store.js";
+import { ingestTrafficRecordIdempotent, purgeExpiredTrafficEvidence, queryTrafficEvidence } from "./store.js";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
 import os from "node:os";
@@ -1127,4 +1127,110 @@ test("startTrafficAuditRetentionCleanup respects intervalSec=0, prevents overlap
   assert.match(logs[0]!, /expired=3 blobs_deleted=2/);
   assert.equal(errors.length, 1);
   assert.equal(runs, runsAfterStop, "stop() must prevent subsequent ticks");
+});
+
+test("purgeExpiredTrafficEvidence claims expired rows inside a transaction before deleting unreferenced blobs", async () => {
+  const events: string[] = [];
+  const deletedKeys: string[] = [];
+
+  const mockStore = {
+    kind: "fs" as const,
+    put: async () => {},
+    get: async () => Buffer.alloc(0),
+    exists: async () => false,
+    materializeLocal: async (key: string) => key,
+    delete: async (key: string) => {
+      events.push(`delete:${key}`);
+      deletedKeys.push(key);
+      return true;
+    },
+  };
+
+  // 1. Commits FOR UPDATE SKIP LOCKED update + audit first, skips blobs still referenced by active rows,
+  //    and deletes unreferenced blobs only after commit.
+  const makeDb = (opts: {
+    claimedRows: Array<{ id: string; blob_key: string | null }>;
+    stillReferenced?: string[];
+    failOnAudit?: boolean;
+  }) => {
+    const tx = Object.assign((strings: TemplateStringsArray | Record<string, unknown>) => {
+      if (!Array.isArray(strings)) return strings;
+      const q = strings.join("?");
+      if (q.includes("FOR UPDATE SKIP LOCKED") && q.includes("UPDATE traffic_evidence_records")) {
+        events.push("tx:claim_update");
+        return Promise.resolve(opts.claimedRows);
+      }
+      if (q.includes("SELECT DISTINCT blob_key")) {
+        events.push("tx:check_refs");
+        return Promise.resolve((opts.stillReferenced ?? []).map((blob_key) => ({ blob_key })));
+      }
+      if (q.includes("INSERT INTO audit_logs")) {
+        events.push("tx:audit");
+        if (opts.failOnAudit) return Promise.reject(new Error("audit_write_failed"));
+        return Promise.resolve([{ id: 1 }]);
+      }
+      return Promise.resolve([]);
+    }, { json: (v: unknown) => v });
+    return Object.assign(tx, {
+      begin: async <T>(fn: (txSql: typeof tx) => Promise<T>) => {
+        events.push("tx:begin");
+        try {
+          const result = await fn(tx);
+          events.push("tx:commit");
+          return result;
+        } catch (error) {
+          events.push("tx:rollback");
+          throw error;
+        }
+      },
+    }) as unknown as NonNullable<Parameters<typeof purgeExpiredTrafficEvidence>[0]>["db"];
+  };
+
+  const res = await purgeExpiredTrafficEvidence({
+    db: makeDb({
+      claimedRows: [
+        { id: "id-1", blob_key: "traffic-evidence/p/a/01/unreferenced" },
+        { id: "id-2", blob_key: "traffic-evidence/p/a/02/shared-live" },
+      ],
+      stillReferenced: ["traffic-evidence/p/a/02/shared-live"],
+    }),
+    blobStore: mockStore,
+  });
+  assert.deepEqual(res, { expiredCount: 2, blobsDeleted: 1 });
+  assert.deepEqual(deletedKeys, ["traffic-evidence/p/a/01/unreferenced"]);
+  assert.deepEqual(events, [
+    "tx:begin",
+    "tx:claim_update",
+    "tx:check_refs",
+    "tx:audit",
+    "tx:commit",
+    "delete:traffic-evidence/p/a/01/unreferenced",
+  ]);
+
+  // 2. Concurrent restore/write leaving 0 claimable rows must never touch BlobStore or write audit.
+  events.length = 0;
+  deletedKeys.length = 0;
+  const zeroRes = await purgeExpiredTrafficEvidence({
+    db: makeDb({ claimedRows: [] }),
+    blobStore: mockStore,
+  });
+  assert.deepEqual(zeroRes, { expiredCount: 0, blobsDeleted: 0 });
+  assert.deepEqual(deletedKeys, []);
+  assert.deepEqual(events, ["tx:begin", "tx:claim_update", "tx:commit"]);
+
+  // 3. Transaction rollback before commit must never delete any blob.
+  events.length = 0;
+  deletedKeys.length = 0;
+  await assert.rejects(
+    purgeExpiredTrafficEvidence({
+      db: makeDb({
+        claimedRows: [{ id: "id-3", blob_key: "traffic-evidence/p/a/03/must-survive" }],
+        failOnAudit: true,
+      }),
+      blobStore: mockStore,
+    }),
+    /audit_write_failed/,
+  );
+  assert.deepEqual(deletedKeys, []);
+  assert.deepEqual(events, ["tx:begin", "tx:claim_update", "tx:check_refs", "tx:audit", "tx:rollback"]);
 });

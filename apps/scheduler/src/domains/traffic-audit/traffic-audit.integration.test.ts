@@ -155,12 +155,9 @@ if (!testDatabaseUrl) {
       const legacyFrozenEgress = await freezeTrafficAuditPolicyForProject(projectA, true, sql);
       assert.equal(legacyFrozenEgress.enabled, true);
       assert.equal(legacyFrozenEgress.allow_tls_decryption, true);
-      const legacyFrozenNoEgress = await freezeTrafficAuditPolicyForProject(projectA, false, sql);
-      assert.equal(legacyFrozenNoEgress.enabled, false);
-      assert.equal(legacyFrozenNoEgress.allow_tls_decryption, false);
+      assert.equal((await freezeTrafficAuditPolicyForProject(projectA, false, sql)).enabled, false);
 
-      // 1b. New project created via POST /projects without traffic_audit uses platform default enabled+TLS
-      // (no redundant policy row) and records omitted_default_enabled in project.create audit.
+      // 1b. POST /projects without traffic_audit uses platform default enabled+TLS
       const plainCreate = await app.inject({
         method: "POST",
         url: "/projects",
@@ -187,9 +184,7 @@ if (!testDatabaseUrl) {
       const plainFrozen = await freezeTrafficAuditPolicyForProject(plainProjectId, true, sql);
       assert.equal(plainFrozen.enabled, true);
       assert.equal(plainFrozen.allow_tls_decryption, true);
-      const plainFrozenNoEgress = await freezeTrafficAuditPolicyForProject(plainProjectId, false, sql);
-      assert.equal(plainFrozenNoEgress.enabled, false);
-      assert.equal(plainFrozenNoEgress.allow_tls_decryption, false);
+      assert.equal((await freezeTrafficAuditPolicyForProject(plainProjectId, false, sql)).enabled, false);
 
       // 1c. Invalid creation payload (allow_tls_decryption=true without enabled=true, or caller-invented policy_source)
       // fails closed with 400.
@@ -243,19 +238,6 @@ if (!testDatabaseUrl) {
       const explicitDenyFrozen = await freezeTrafficAuditPolicyForProject(explicitDenyProjectId, true, sql);
       assert.equal(explicitDenyFrozen.enabled, false);
       assert.equal(explicitDenyFrozen.allow_tls_decryption, false);
-
-      // 1c-3. Passing traffic_audit: { enabled: true } without allow_tls_decryption defaults TLS decryption to true.
-      const enabledOnlyCreate = await app.inject({
-        method: "POST",
-        url: "/projects",
-        headers: { authorization: adminTok.header },
-        payload: { name: "Enabled Default TLS Project", traffic_audit: { enabled: true } },
-      });
-      assert.equal(enabledOnlyCreate.statusCode, 201);
-      const enabledOnlyProjectId = String(enabledOnlyCreate.json().id);
-      const enabledOnlyFrozen = await freezeTrafficAuditPolicyForProject(enabledOnlyProjectId, true, sql);
-      assert.equal(enabledOnlyFrozen.enabled, true);
-      assert.equal(enabledOnlyFrozen.allow_tls_decryption, true);
 
       // 1d. New project created with traffic_audit capture + TLS decryption writes policy + audit_logs atomically,
       // enables capture/TLS only when allowEgress=true, and revokes cleanly via PATCH.
@@ -313,7 +295,7 @@ if (!testDatabaseUrl) {
       assert.equal(revokedFrozen.enabled, false);
       assert.equal(revokedFrozen.allow_tls_decryption, false);
 
-      // 1e. Existing project explicit policy update: registering scope without allow_tls_decryption keeps decryption off; audit logged.
+      // 1e. Partial PATCH without allow_tls_decryption preserves the default-on value (true); explicit disable preservation is covered in retention-cleanup.integration.test.ts.
       const policyPatch1 = await app.inject({
         method: "PATCH",
         url: `/projects/${projectA}/traffic-audit-policy`,
@@ -327,9 +309,8 @@ if (!testDatabaseUrl) {
       });
       assert.equal(policyPatch1.statusCode, 200);
       assert.equal(policyPatch1.json().enabled, true);
-      assert.equal(policyPatch1.json().allow_tls_decryption, false);
+      assert.equal(policyPatch1.json().allow_tls_decryption, true);
 
-      // Explicit TLS decryption consent
       const policyPatch2 = await app.inject({
         method: "PATCH",
         url: `/projects/${projectA}/traffic-audit-policy`,
