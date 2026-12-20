@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-19
+> 同步日期：2026-12-20
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -1230,7 +1230,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 ### IR-007 Git Skill Source
 
 - **规范要求**：第三方 Skill source 同步必须由 Scheduler 受控浅克隆、扫描和缓存 `SKILL.md`/commands；新内容只能暂存候选，由全局管理主体精确确认候选 hash 与当前 epoch 后原子发布，不得在 trusted 源上因自动同步隐式发布。运行 Job 只能读取已冻结且 trusted+enabled 范围内的 selector/content hash，不得在任务执行时任意访问 Git 网络。
-- **官方发行目录（#1478）**：随包目录必须支持断开 GitHub 的空库首条 Job。自动更新限定官方发行渠道、固定目录版本及摘要和审核过的文档型 Skill。发布必须先验证运行时清单，再原子更新新 Job 的目录版本。失败保留上一个有效版本。平台和项目停用、撤销及已建 Job 冻结版本优先。
+- **官方发行目录（#1478）**：随包目录必须支持断开 GitHub 的空库首条 Job。自动更新限定官方发行渠道、固定目录版本及摘要和审核过的文档型 Skill。目录内容变化必须递增版本。发布必须先验证运行时清单，再原子更新新 Job 的目录版本。失败保留上一个有效版本。启动和周期自动检查须遵守同一来源的限流重置时间。平台和项目停用、撤销及已建 Job 冻结版本优先。
 - **决策来源**：Skill 源是外部供应链，运行期网络访问会破坏快照和审计。
 - **实现状态**：as-built；内容在 sync 时缓存，Job 内拉取不重新访问 Git。
 - **第三方保鲜与发布隔离（#954/#960）**：周期检查与 boot/manual 共用跨实例同源 session advisory lock，网络 clone 不持业务行锁；仅原完整 ref 的 SHA 匹配且 CAS 原字节/hash/source/commit/count/content 健康时可 skip。不同内容只保存候选，不能改 live/trust/enabled/epoch/RoleConfig。全局管理员显式提交候选 hash、expected epoch 与所见 source instance，短事务精确重验实例/repo/branch/epoch/CAS，原子发布、heal 和审计；已有 live 授权不自动迁移或重造历史审批，旧 Job 不改写。

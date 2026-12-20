@@ -108,6 +108,7 @@ jobs:
       # 每个新测试的入口必须在此显式列出，否则加了文件也不会被门禁执行。
       - name: perf(ci) contract regressions and hosted runner disk safety
         run: |
+          node agent-harness/generate-official-skill-catalog.mjs --check-releases
           node --test \
             .github/ci/prepare-hosted-runner-disk.test.mjs \
             apps/scheduler/src/integration-pool-teardown.test.mjs \

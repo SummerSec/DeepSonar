@@ -2,7 +2,7 @@
   "schema": "deepsonar.official-skill-catalog/1",
   "publisher": "DeepSonar-Skills",
   "channel": "release",
-  "version": 4,
+  "version": 5,
   "modules": [
     {
       "id": "skills/deepsonar-hub-orchestration",
@@ -29,5 +29,5 @@
       "sha256": "455b06bc177bcc93e402d4ff4f80916d96e66a3c2280b941b10292467dda9b87"
     }
   ],
-  "content_hash": "3d91258873582ed1983a2d749e9c8bdbf5aba1ffb1d1436677947f983a26e50f"
+  "content_hash": "df10f491184d0454eb9dd8e1a4db6119d1a45b43538475e798f8dea0f42273bd"
 }

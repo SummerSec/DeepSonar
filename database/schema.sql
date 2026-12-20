@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 95);
+INSERT INTO schema_meta (id, version) VALUES ('global', 96);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1545,7 +1545,7 @@ CREATE TABLE skill_sources (
   last_checked_at timestamptz,
   last_sync_error text CHECK (last_sync_error IN ('sync_failed', 'sync_cancelled', 'source_changed', 'source_disabled', 'manifest_invalid', 'lock_lost',
     'official_release_unverified', 'official_download_failed', 'official_digest_invalid', 'official_format_invalid',
-    'official_version_conflict', 'official_check_timeout')),
+    'official_version_conflict', 'official_check_timeout', 'official_rate_limited', 'official_response_too_large')),
   revocation_epoch bigint NOT NULL DEFAULT 0 CHECK (revocation_epoch >= 0),
   trust_status text NOT NULL DEFAULT 'quarantined',
   enabled boolean NOT NULL DEFAULT false,

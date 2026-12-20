@@ -563,9 +563,9 @@ WHERE jsonb_typeof(c.model_catalog_json) = 'array'
 }
 
 /**
- * Pre-v95 libraries had no write surface for `runtime_data_layers.enabled` and seeded
+ * Pre-v96 libraries had no write surface for `runtime_data_layers.enabled` and seeded
  * `trivy-db` / `osv-db` as `false`. Upgrade those legacy default-off seeds once when
- * rebuilding from schema < 95; subsequent rebuilds preserve any explicit operator change.
+ * rebuilding from schema < 96; subsequent rebuilds preserve any explicit operator change.
  */
 export function legacyRuntimeDataLayersBackfillSql(): string {
   return `UPDATE runtime_data_layers
@@ -777,7 +777,7 @@ export async function rebuildSchemaToLatest(
     await db.unsafe("SET session_replication_role = origin");
   }
 
-  if (plan.currentVersion !== null && plan.currentVersion < 95) {
+  if (plan.currentVersion !== null && plan.currentVersion < 96) {
     await db.unsafe(legacyRuntimeDataLayersBackfillSql());
   }
   await ensureOfficialSeeds(db, schemaSql);
