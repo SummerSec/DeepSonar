@@ -15,6 +15,7 @@ import { setSharedAssetBlobStoreForTests, type BlobStore } from "./blob-store/in
 import { createJobInTransaction } from "./core.js";
 import { refreshTrustedSkillSourcesOnce, type SkillSourceRateLimitWindow, type SkillSourceRefreshTarget } from "./skill-source-refresh.js";
 import { rebuildSchemaOnReservedSession } from "./schema-rebuild.js";
+import { SCHEMA_VERSION } from "./schema-version.js";
 import type { MigrationConnection } from "./migration-runner.js";
 import { startSkillSourceBootSync, syncSkillSource, syncTrustedSkillSourcesOnce } from "./skill-sources.js";
 
@@ -188,7 +189,7 @@ test("#1720/#1721 两种已发布版本 4 目录从 schema 93 重建后升级，
         () => f.db.reserve() as unknown as Promise<MigrationConnection & { release: () => void }>,
         { mode: "apply", dump: false, terminateScheduler: false });
       assert.equal(result.plan.currentVersion, 93);
-      assert.equal(result.plan.targetVersion, 95);
+      assert.equal(result.plan.targetVersion, SCHEMA_VERSION);
       assert.equal(result.applied, true);
       assert.equal((await f.source()).last_sync_error, "official_version_conflict");
       await bootstrapOfficialSkillCatalog(f.db);
@@ -224,7 +225,7 @@ test("#1721 主线 schema 94（#1689）重建至 schema 95 保留交付自动化
       () => f.db.reserve() as unknown as Promise<MigrationConnection & { release: () => void }>,
       { mode: "apply", dump: false, terminateScheduler: false });
     assert.equal(result.plan.currentVersion, 94);
-    assert.equal(result.plan.targetVersion, 95);
+    assert.equal(result.plan.targetVersion, SCHEMA_VERSION);
     assert.equal(result.applied, true);
 
     const rules = await f.db`SELECT name, trigger_kind, event_type FROM project_automation_rules WHERE project_id=${f.projectId}`;

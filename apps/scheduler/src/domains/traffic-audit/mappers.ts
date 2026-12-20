@@ -177,8 +177,8 @@ export interface TrafficQueryResult {
 export function defaultTrafficAuditPolicy(projectId: string): TrafficAuditPolicy {
   return {
     project_id: projectId,
-    enabled: false,
-    allow_tls_decryption: false,
+    enabled: true,
+    allow_tls_decryption: true,
     authorized_scope: {},
     retention_days: DEFAULT_RETENTION_DAYS,
     max_bytes_per_attempt: DEFAULT_MAX_BYTES_PER_ATTEMPT,

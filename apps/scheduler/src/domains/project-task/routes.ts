@@ -330,7 +330,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
     const body = CreateProjectBody.parse(req.body);
     if (body.traffic_audit) {
       const enabled = body.traffic_audit.enabled;
-      const allowTlsDecryption = enabled ? (body.traffic_audit.allow_tls_decryption ?? false) : false;
+      const allowTlsDecryption = enabled ? (body.traffic_audit.allow_tls_decryption ?? true) : false;
       const project = await sql.begin(async (txRaw) => {
         const tx = txRaw as unknown as typeof sql;
         const [created] = await tx`
@@ -379,8 +379,8 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       after: {
         name: project.name,
         traffic_audit_policy_provided: false,
-        traffic_audit_basis: "omitted_fail_closed",
-        traffic_audit: { enabled: false, allow_tls_decryption: false },
+        traffic_audit_basis: "omitted_default_enabled",
+        traffic_audit: { enabled: true, allow_tls_decryption: true },
       },
     });
     return reply.code(201).send(project);

@@ -697,6 +697,15 @@ export const config = {
     timeoutMs: boundedInt("DEEPSONAR_VULNOLOGY_TIMEOUT_MS", 5000, 60_000),
   },
 
+  /** 网络流量审计过期证据后台自动清理配置；默认每小时执行一次，0 关闭。 */
+  trafficAudit: {
+    cleanupIntervalSec: boundedNonNegativeInt(
+      "DEEPSONAR_TRAFFIC_AUDIT_CLEANUP_INTERVAL_SEC",
+      3600,
+      7 * 24 * 3600,
+    ),
+  },
+
   /** 可信运行镜像目录由数据库管理；环境变量只负责引导官方 digest 与 registry 边界。 */
   images: {
     officialBaseRef: str("DEEPSONAR_OFFICIAL_BASE_IMAGE"),
