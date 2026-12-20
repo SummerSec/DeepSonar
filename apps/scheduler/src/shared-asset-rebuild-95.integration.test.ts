@@ -95,7 +95,7 @@ if (!baseUrl) {
         { mode: "apply", force: true, dump: false, keepStaging: true, terminateScheduler: false },
       );
       assert.equal(result.applied, true);
-      assert.equal(result.plan.currentVersion, 93);
+      assert.equal(result.plan.currentVersion, 94);
       assert.equal(result.plan.targetVersion, SCHEMA_VERSION);
       assert.ok(result.copiedTables.includes("shared_assets"));
       assert.ok(result.copiedTables.includes("human_message_attachments"));
