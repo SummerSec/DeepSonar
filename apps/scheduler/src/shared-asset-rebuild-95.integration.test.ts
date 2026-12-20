@@ -7,7 +7,6 @@ import { join } from "node:path";
 import test from "node:test";
 import postgres from "postgres";
 import { sharedAssetBlobUri } from "./blob-store/keys.js";
-import { LocalBlobStore, setSharedAssetBlobStoreForTests } from "./blob-store/index.js";
 import type { MigrationConnection } from "./migration-runner.js";
 import { rebuildSchemaOnReservedSession } from "./schema-rebuild.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
@@ -44,6 +43,7 @@ if (!baseUrl) {
     const previousBlobDir = process.env.BLOB_DIR;
     const previousBlobStore = process.env.BLOB_STORE;
     let endSql: (() => Promise<unknown>) | undefined;
+    let blobStoreModule: typeof import("./blob-store/index.js") | undefined;
     const bytes = Buffer.from("openapi: 3.1.0\ninfo:\n  title: legacy\n");
     const sha = createHash("sha256").update(bytes).digest("hex");
     const blobUri = sharedAssetBlobUri(sha);
@@ -111,15 +111,17 @@ if (!baseUrl) {
       const [frozen] = await db`SELECT version_id,content_sha256 FROM job_shared_asset_versions WHERE job_id=${jobId}`;
       assert.deepEqual({ ...frozen }, { version_id: versionId, content_sha256: sha });
 
-      await new LocalBlobStore(blobDir).put(blobUri, bytes);
       process.env.DATABASE_URL = target.url.toString();
       process.env.BLOB_DIR = blobDir;
       process.env.BLOB_STORE = "fs";
+      blobStoreModule = await import("./blob-store/index.js");
+      const { LocalBlobStore } = blobStoreModule;
+      await new LocalBlobStore(blobDir).put(blobUri, bytes);
       const [{ sql }, { backfillAssetClassifications }, { ASSET_RULE_REVISION }] = await Promise.all([
         import("./db.js"), import("./domains/shared-assets/classification-backfill.js"), import("./domains/shared-assets/recognition.js"),
       ]);
       endSql = () => sql.end({ timeout: 5 });
-      setSharedAssetBlobStoreForTests(new LocalBlobStore(blobDir));
+      blobStoreModule.setSharedAssetBlobStoreForTests(new LocalBlobStore(blobDir));
       const [before] = await sql`SELECT COUNT(*)::int AS count FROM shared_asset_version_classifications`;
       assert.equal(Number(before?.count), 0);
       assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
@@ -129,7 +131,7 @@ if (!baseUrl) {
       assert.deepEqual(classification?.effective_json.kinds, []);
       assert.deepEqual(classification?.effective_json.suggestions.kinds, ["api"]);
     } finally {
-      setSharedAssetBlobStoreForTests(null);
+      blobStoreModule?.setSharedAssetBlobStoreForTests(null);
       await endSql?.().catch(() => {});
       restoreEnv("DATABASE_URL", previousDatabaseUrl);
       restoreEnv("BLOB_DIR", previousBlobDir);
