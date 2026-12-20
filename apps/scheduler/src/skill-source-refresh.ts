@@ -17,11 +17,9 @@ import { inc } from "./metrics.js";
 import { skillSourceAgeSeconds } from "./skill-freshness.js";
 import { probeSkillSourceRemoteHead } from "./skill-source-drift.js";
 import { runWithTimeout, syncSkillSource } from "./skill-sources.js";
-import {
-  OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS,
-  OFFICIAL_RATE_LIMIT_MAX_SAFE_EPOCH_MS,
-  OfficialCatalogError,
-} from "./domains/skill-source/official-catalog-release.js";
+import { OfficialCatalogError } from "./domains/skill-source/official-catalog-release.js";
+import { computeRateLimitWindow, defaultRateLimitWindows, type SkillSourceRateLimitWindow } from "./domains/skill-source/official-rate-limit.js";
+export type { SkillSourceRateLimitWindow } from "./domains/skill-source/official-rate-limit.js";
 
 export interface SkillSourceRefreshTarget {
   id: string;
@@ -57,13 +55,6 @@ export interface SkillSourceRefreshOutcome {
   auto_check_paused?: boolean;
 }
 
-export interface SkillSourceRateLimitWindow {
-  untilMs: number;
-  warnedWindowUntilMs: number | null;
-  sourceName?: string;
-  pausedAutoCheck?: boolean;
-}
-
 export interface SkillSourceRefreshDeps {
   listSources?: () => Promise<SkillSourceRefreshTarget[]>;
   sync?: (
@@ -87,7 +78,6 @@ export interface SkillSourceRefreshDeps {
 }
 
 const DEFAULT_RETRY_DELAYS_MS = [5_000, 15_000] as const;
-const defaultRateLimitWindows = new Map<string, SkillSourceRateLimitWindow>();
 /** 连续失败到该次数即视为需要人工介入的告警条件。 */
 export const SKILL_SOURCE_FAILURE_ALERT_THRESHOLD = 3;
 
@@ -130,27 +120,6 @@ interface RefreshContext {
   now: () => number;
   rateLimitWindows: Map<string, SkillSourceRateLimitWindow>;
   signal?: AbortSignal;
-}
-
-function computeRateLimitWindow(error: OfficialCatalogError, nowMs: number): { untilMs: number; pausedAutoCheck: boolean } {
-  if (error.pauseAutoCheck === true) {
-    return { untilMs: Number.POSITIVE_INFINITY, pausedAutoCheck: true };
-  }
-  const parsedNext = error.nextCheckAt ? Date.parse(error.nextCheckAt) : NaN;
-  if (Number.isFinite(parsedNext) && parsedNext > nowMs) {
-    if (parsedNext <= OFFICIAL_RATE_LIMIT_MAX_SAFE_EPOCH_MS) {
-      return { untilMs: Math.max(nowMs + 1_000, Math.ceil(parsedNext)), pausedAutoCheck: false };
-    }
-    return { untilMs: Number.POSITIVE_INFINITY, pausedAutoCheck: true };
-  }
-  if (typeof error.retryAfterMs === "number" && error.retryAfterMs > 0) {
-    const targetMs = nowMs + error.retryAfterMs;
-    if (Number.isFinite(targetMs) && targetMs <= OFFICIAL_RATE_LIMIT_MAX_SAFE_EPOCH_MS) {
-      return { untilMs: Math.max(nowMs + 1_000, Math.ceil(targetMs)), pausedAutoCheck: false };
-    }
-    return { untilMs: Number.POSITIVE_INFINITY, pausedAutoCheck: true };
-  }
-  return { untilMs: nowMs + OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS, pausedAutoCheck: false };
 }
 
 /** 单源刷新：有界重试后落成三态（unchanged / updated / failed）。 */

@@ -8,6 +8,8 @@
  * 不随目录分发，要分发得单独审核后走发行产物。
  * 校验逻辑在 apps/scheduler/src/domains/skill-source/official-catalog.ts，两边必须一致。
  */
+import { execFileSync } from "node:child_process";
+import { listStableReleaseTags } from "./schema-version-guard.mjs";
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -23,7 +25,7 @@ const MODULES = [
   "skills/deepsonar-report-summary",
 ];
 // 内容更新必须递增版本。已交付版本的目录不得重新编号或复用版本号。
-const VERSION = 4;
+const VERSION = 5;
 /** 每个模块只收这些文件：Markdown 文档，不含脚本。 */
 const BUNDLED = /^(?:SKILL\.md|references\/[A-Za-z0-9._-]+\.md)$/u;
 
@@ -102,12 +104,37 @@ export function buildCatalog(repo = REPO) {
   return { ...catalog, content_hash: catalogDigest(catalog) };
 }
 
+export function assertCatalogVersion(current, previous, tag) {
+  if (!Number.isSafeInteger(current.version) || !Number.isSafeInteger(previous.version)
+      || previous.version < 1 || current.version < previous.version) {
+    throw new Error(`官方目录版本低于 ${tag} 或历史版本无效`);
+  }
+  if (current.version === previous.version && current.content_hash !== previous.content_hash) {
+    throw new Error(`官方目录与 ${tag} 同版不同内容，请递增 VERSION 并更新随包摘要`);
+  }
+}
+
+function checkReleaseHistory(current) {
+  // 从首个带官方目录的正式版起逐一校验，避免只与最近一个同版快照比较（#1720）。
+  const tags = listStableReleaseTags(REPO);
+  const first = tags.indexOf("v0.7.5");
+  if (first < 0 || !tags.includes("v0.8.9") || !tags.includes("v0.8.11")) {
+    throw new Error("缺少官方目录历史版本，请完整检出正式版标签");
+  }
+  for (const tag of tags.slice(0, first + 1)) {
+    const bytes = execFileSync("git", ["show", `refs/tags/${tag}:agent-harness/official-skill-catalog.json`],
+      { cwd: REPO, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+    assertCatalogVersion(current, JSON.parse(bytes), tag);
+  }
+}
+
 const invokedDirectly = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 if (invokedDirectly) {
   const catalog = buildCatalog();
   const path = join(REPO, "agent-harness/official-skill-catalog.json");
   const bytes = `${JSON.stringify(catalog, null, 2)}\n`;
-  if (process.argv.includes("--check")) {
+  if (process.argv.includes("--check-releases")) checkReleaseHistory(catalog);
+  if (process.argv.includes("--check") || process.argv.includes("--check-releases")) {
     if (!catalog.modules.length || readFileSync(path, "utf8") !== bytes) throw new Error("官方目录与登记的源文件不一致");
   } else {
     writeFileSync(path, bytes, "utf8");

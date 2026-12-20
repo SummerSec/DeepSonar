@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
 export type TestSql = ReturnType<typeof postgres>;
-export async function withKnowledgeDatabase(run: (db: TestSql) => Promise<void>): Promise<void> {
+export async function withKnowledgeDatabase(run: (db: TestSql) => Promise<void>, baseline?: string): Promise<void> {
   const value = process.env.TEST_DATABASE_URL?.trim();
   if (!value) throw new Error("TEST_DATABASE_URL is required; refusing to use a business database");
   const url = new URL(value);
@@ -15,7 +15,7 @@ export async function withKnowledgeDatabase(run: (db: TestSql) => Promise<void>)
   const db = postgres(url.toString(), { max: 8, onnotice: () => {} });
   try {
     const connection = await db.reserve();
-    try { await connection.unsafe(await readFile(new URL("../../../../../database/schema.sql", import.meta.url), "utf8")); }
+    try { await connection.unsafe(baseline ?? await readFile(new URL("../../../../../database/schema.sql", import.meta.url), "utf8")); }
     finally { connection.release(); }
     await run(db);
   } finally {

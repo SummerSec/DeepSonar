@@ -116,6 +116,7 @@ jobs:
             --tag "$release_tag" \
             --output release-notes.md
           node agent-harness/schema-version-guard.mjs --root .
+          node agent-harness/generate-official-skill-catalog.mjs --check-releases
           printf 'previous_version=%s\n' "$previous_version" >> "$GITHUB_OUTPUT"
           echo "CHANGELOG validated for ${release_tag} against ${previous_tag}" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { buildCatalog } from "./generate-official-skill-catalog.mjs";
+import { assertCatalogVersion, buildCatalog } from "./generate-official-skill-catalog.mjs";
 
 test("只打包显式登记的模块与 Markdown 文档", () => {
   const repo = mkdtempSync(join(tmpdir(), "official-catalog-"));
@@ -44,4 +44,12 @@ test("拒绝符号链接", () => {
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }
+});
+
+test("#1720 发布间拒绝目录倒退与同版异内容，允许同版复用和升版修复", () => {
+  const previous = { version: 4, content_hash: "a" };
+  assert.throws(() => assertCatalogVersion({ ...previous, version: 3 }, previous, "older"), /低于/u);
+  assert.throws(() => assertCatalogVersion({ ...previous, content_hash: "b" }, previous, "older"), /同版不同内容/u);
+  assertCatalogVersion(previous, previous, "older");
+  assertCatalogVersion({ version: 5, content_hash: "b" }, previous, "older");
 });
