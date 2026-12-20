@@ -5,8 +5,8 @@ import { randomUUID } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
-import { agentControlSkills, readFrozenResource, call, completionReady, completionDiagnosticEvidence, frozenRuntimeBudget, piRecoveryAllowed, jobId, attemptId, rootId, runExecutor, setPreflight, terminalBundleCalls, terminalEvents, setSharedAssetPublication, sharedAssetPublicationState, sharedAssetControlApp } from "./executor-real-terminal-race.fixture.js";
-import { formatDshTurnError, getAgentCliRuntimeAdapter, resolveTerminalProcessOutcome, type RealAgentResult } from "@deepsonar/runtime-sandbox";
+import { agentControlSkills, readFrozenResource, call, completionReady, completionDiagnosticEvidence, runtimeDiagnosticEvidence, runProductionRealAgent, frozenRuntimeBudget, piRecoveryAllowed, jobId, attemptId, rootId, runExecutor, setPreflight, terminalBundleCalls, terminalEvents, setSharedAssetPublication, sharedAssetPublicationState, sharedAssetControlApp } from "./executor-real-terminal-race.fixture.js";
+import { formatDshTurnError, getAgentCliRuntimeAdapter, resolveTerminalProcessOutcome, type RealAgentResult, type RuntimeHost, type RuntimeProcess, type RuntimeProcessChunk } from "@deepsonar/runtime-sandbox";
 import { PlatformRuntimeHandlerError } from "./domains/platform-api/registry.js";
 
 const privateAuth = privateJobFixture();
@@ -606,6 +606,9 @@ const rejectedResults: Array<[string, RealAgentResult]> = [
   ["refusal text with trailing diagnostic", { text: "", files: {}, errorKind: "runner",
     error: "agent CLI 退出码 1: Pi message ended: error: COMPLETION_ALREADY_ACCEPTED (retry suppressed)",
     runnerErrorSource: "process", terminalOutcome: "failure" }],
+  ["Pi refusal with trailing pi_length_recovery diagnostic", { text: "", files: {}, errorKind: "runner",
+    error: 'Pi message ended: error: COMPLETION_ALREADY_ACCEPTED; pi_length_recovery={"length_count":1}',
+    runnerErrorSource: "structured_terminal", terminalOutcome: "failure" }],
   ["Pi colon refusal after exit 137", { ...piRefusal,
     ...resolveTerminalProcessOutcome({ exitCode: 137, closeReason: "terminal_result",
       terminalResult: { isError: true, errorDetail: piRefusal.error } }) }],
@@ -624,6 +627,158 @@ for (const [name, result] of rejectedResults) {
     assert.deepEqual(terminalEvents(), []);
   });
 }
+
+// #1715：把生产 runRealAgent（真实 Pi 长度恢复观测）与 executeReal 结算门焊死在一条合成夹具链路中。
+function createSyntheticPiLengthHost(options: {
+  exitCode?: number;
+  finalErrorMessage: string;
+  beforeTerminalError?: () => Promise<void>;
+}): RuntimeHost {
+  const sessionFile = "/workspace/.deepsonar-home/.pi/agent/session.jsonl";
+  return {
+    run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    runAsync: async () => {
+      const queue: RuntimeProcessChunk[] = [];
+      let wake: (() => void) | undefined;
+      let ended = false;
+      let stdinClosed = false;
+      const emit = (record: Record<string, unknown>) => {
+        queue.push({ type: "stdout", chunk: `${JSON.stringify(record)}\n` });
+        wake?.();
+      };
+      const proc: RuntimeProcess = {
+        get stdinClosed() { return stdinClosed; },
+        async write(data: string) {
+          const command = JSON.parse(data) as Record<string, unknown>;
+          if (command.type === "get_state") {
+            emit({ type: "response", id: command.id, command: "get_state", success: true, data: {
+              sessionId: "session-1715", sessionFile, isStreaming: false, isCompacting: false,
+              pendingMessageCount: 0, messageCount: 4, autoCompactionEnabled: true,
+              model: { contextWindow: 128_000, maxTokens: 16_384 },
+            } });
+          } else if (command.type === "prompt") {
+            emit({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } });
+            emit({ type: "agent_start" });
+            emit({ type: "message_end", message: { role: "assistant", stopReason: "length",
+              content: [{ type: "text", text: "truncated draft" }], usage: { input: 200, output: 80 } } });
+            emit({ type: "message_end", message: { role: "assistant", stopReason: "stop",
+              content: [{ type: "text", text: "recovered output" }], usage: { input: 240, output: 16 } } });
+            await options.beforeTerminalError?.();
+            emit({ type: "message_end", message: { role: "assistant", stopReason: "error",
+              errorMessage: options.finalErrorMessage } });
+            emit({ type: "agent_end" });
+            emit({ type: "agent_settled", aborted: false });
+          }
+        },
+        async closeStdin() { stdinClosed = true; ended = true; wake?.(); },
+        async kill() { ended = true; wake?.(); },
+        async *[Symbol.asyncIterator]() {
+          while (!ended || queue.length) {
+            const chunk = queue.shift();
+            if (chunk) yield chunk;
+            else await new Promise<void>(resolve => { wake = resolve; });
+          }
+          yield { type: "exit" as const, exitCode: options.exitCode ?? 0 };
+        },
+      };
+      return proc;
+    },
+    uploadFile: async () => {},
+    readWorkspaceFile: async () => Buffer.from(""),
+    writeHumanInboxFile: async () => {},
+  };
+}
+
+for (const exitCode of [0, 1] as const) {
+  test(`#1715 executeReal + runRealAgent: length diagnostic stays independent so COMPLETION_ALREADY_ACCEPTED settles once (exit=${exitCode})`, async () => {
+    let ids: string[] = [];
+    const terminals = await runExecutor(async (runnerOptions) => {
+      const piHost = createSyntheticPiLengthHost({
+        exitCode,
+        finalErrorMessage: "COMPLETION_ALREADY_ACCEPTED",
+        beforeTerminalError: async () => { ids = await acceptHubAndDone(); },
+      });
+      return runProductionRealAgent(piHost, {
+        provider: "pi",
+        env: {},
+        input: "synthetic-1715",
+        completionGate: runnerOptions.completionGate,
+        recoveryGuard: runnerOptions.recoveryGuard,
+        onEvent: runnerOptions.onEvent,
+      });
+    }, "hub", false, "pi");
+    assert.equal(terminalBundleCalls(), 1);
+    assert.deepEqual(terminals.map(event => event.type), ["hub_decision", "done"]);
+    assert.deepEqual(terminals.map(event => event.event_id), ids);
+    assert.deepEqual(terminals.map(event => event.payload), [hub, done]);
+    const finalDiagnostic = runtimeDiagnosticEvidence().find(row => row.code === "PI_LENGTH_RECOVERY_FINAL");
+    assert.ok(finalDiagnostic, "长度恢复诊断必须仍保留在独立 runtime.diagnostic 事件中");
+    assert.equal(finalDiagnostic.length_count, 1);
+    assert.equal(finalDiagnostic.valid_responses, 1);
+    assert.equal(finalDiagnostic.recovery_attempts, 0);
+  });
+}
+
+test("#1715 executeReal + runRealAgent: without an accepted receipt, length + COMPLETION_ALREADY_ACCEPTED still fails closed", async () => {
+  await assert.rejects(runExecutor(async (runnerOptions) => {
+    const piHost = createSyntheticPiLengthHost({ finalErrorMessage: "COMPLETION_ALREADY_ACCEPTED" });
+    return runProductionRealAgent(piHost, {
+      provider: "pi",
+      env: {},
+      input: "synthetic-1715-no-receipt",
+      completionGate: runnerOptions.completionGate,
+      recoveryGuard: runnerOptions.recoveryGuard,
+      onEvent: runnerOptions.onEvent,
+    });
+  }, "hub", false, "pi"), { message: "agent 运行失败: Pi message ended: error: COMPLETION_ALREADY_ACCEPTED" });
+  assert.equal(terminalBundleCalls(), 0);
+  assert.deepEqual(terminalEvents(), []);
+  assert.ok(runtimeDiagnosticEvidence().some(row => row.code === "PI_LENGTH_RECOVERY_FINAL" && row.length_count === 1));
+});
+
+for (const embeddedError of [
+  "Provider policy error: COMPLETION_ALREADY_ACCEPTED",
+  "COMPLETION_ALREADY_ACCEPTED (extra detail)",
+] as const) {
+  test(`#1715 executeReal + runRealAgent: ordinary error (${embeddedError}) after length still fails closed`, async () => {
+    await assert.rejects(runExecutor(async (runnerOptions) => {
+      const piHost = createSyntheticPiLengthHost({
+        finalErrorMessage: embeddedError,
+        beforeTerminalError: async () => { await acceptHubAndDone(); },
+      });
+      return runProductionRealAgent(piHost, {
+        provider: "pi",
+        env: {},
+        input: "synthetic-1715-embedded",
+        completionGate: runnerOptions.completionGate,
+        recoveryGuard: runnerOptions.recoveryGuard,
+        onEvent: runnerOptions.onEvent,
+      });
+    }, "hub", false, "pi"), { message: `agent 运行失败: Pi message ended: error: ${embeddedError}` });
+    assert.equal(terminalBundleCalls(), 0);
+    assert.deepEqual(terminalEvents(), []);
+  });
+}
+
+test("#1715 executeReal + runRealAgent: semantic error after length and accepted completion still fails closed", async () => {
+  await assert.rejects(runExecutor(async (runnerOptions) => {
+    const piHost = createSyntheticPiLengthHost({
+      finalErrorMessage: "COMPLETION_ALREADY_ACCEPTED",
+      beforeTerminalError: async () => { await acceptHubAndDone(); },
+    });
+    const result = await runProductionRealAgent(piHost, {
+      provider: "pi",
+      env: {},
+      input: "synthetic-1715-semantic",
+      completionGate: runnerOptions.completionGate,
+      recoveryGuard: runnerOptions.recoveryGuard,
+      onEvent: runnerOptions.onEvent,
+    });
+    return { ...result, errorKind: "semantic" as const };
+  }, "hub", false, "pi"), { message: "agent 运行失败: Pi message ended: error: COMPLETION_ALREADY_ACCEPTED" });
+  assert.equal(terminalBundleCalls(), 0);
+  assert.deepEqual(terminalEvents(), []);
+});
 
 // #1393 收尾：把「DSH 解码 → 归类 → 结算」的接缝焊住——任何一环被改动，这条测试都会红。
 test("executeReal: DSH turn/end refusal decodes, classifies structured_terminal and settles the accepted Hub/done once", async () => {
