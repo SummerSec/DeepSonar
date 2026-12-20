@@ -83,7 +83,9 @@ test("project delivery desk merges risk and reports and stays distinct from cros
 test("delivery panel query helpers keep risk default and reports bookmarkable", () => {
   assert.equal(readProjectDeliveryPanel(new URLSearchParams()), "risk");
   assert.equal(readProjectDeliveryPanel(new URLSearchParams("panel=reports")), "reports");
+  assert.equal(readProjectDeliveryPanel(new URLSearchParams("panel=summary")), "summary");
   assert.equal(writeProjectDeliveryPanel(new URLSearchParams("finding=f1"), "reports").get("panel"), "reports");
+  assert.equal(writeProjectDeliveryPanel(new URLSearchParams("finding=f1"), "summary").get("panel"), "summary");
   assert.equal(writeProjectDeliveryPanel(new URLSearchParams("panel=reports&finding=f1"), "risk").get("panel"), null);
   assert.equal(projectReportsRedirectPath("proj-1"), "/projects/proj-1/findings?panel=reports");
 });

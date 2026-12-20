@@ -354,6 +354,8 @@ jobs:
         run: pnpm ci:unit:project-knowledge
       - name: Network traffic audit contracts, isolated protocol observer, and mitmproxy addon unit
         run: pnpm ci:unit:traffic-audit
+      - name: Project delivery automation contracts, cron, baseline and blocker unit
+        run: pnpm ci:unit:delivery-automation
       - name: Scheduler public Job role enablement gate
         run: pnpm --filter @deepsonar/scheduler exec tsx --test src/domains/job-control/routes.test.ts
       - name: Scheduler Job lifecycle characterization
@@ -808,6 +810,10 @@ jobs:
         env:
           TEST_DATABASE_URL: ${{ env.DATABASE_URL }}
         run: pnpm ci:integration:traffic-audit
+      - name: Project delivery automation end-to-end Postgres integration
+        env:
+          TEST_DATABASE_URL: ${{ env.DATABASE_URL }}
+        run: pnpm ci:integration:delivery-automation
       - name: Default human admin and account integration
         env:
           TEST_DATABASE_URL: ${{ env.DATABASE_URL }}

@@ -1,7 +1,7 @@
 # DeepSonar 系统架构设计
 
 > 状态：**as-built 与规范索引**。实现、规范和验证证据分别记录。
-> 同步日期：2026-12-15
+> 同步日期：2026-12-19
 
 先读 [DESIGN 摘要](../../DESIGN.md)了解系统如何执行任务。要定位具体规则，按下表选择视图；要判断由谁维护，查[权威归属与迁移表](#2-权威归属与迁移表)。
 
@@ -64,6 +64,7 @@
 | Finding 去重与强关系 | FR-RSCH-001 / FR-FIND-007 / FR-FIND-009；[研究](../PROJECT_FINDING_RESEARCH.md)、[去重策略](../../apps/scheduler/src/domains/finding-research/policy.ts)、[ADR 0014](adr/0014-operator-finding-identity.md) | 去重按项目，画布只返回本画布成员使用的组；CJK 文本零交集不合并。技术验证、处置及公开强关系质量独立。 |
 | 技术验证、形式化门禁与人工处置 | FR-VERIFY-005 / FR-VERIFY-007 / FR-WEB-003 / FR-FACT-003；[人工确认漏洞](09-interface-specs.md#人工确认漏洞存在1264)、[Vulnology 运行基线](07-deployment-view.md#scheduler-内置-vulnology-运行基线1581)、[证据追踪](../EVIDENCE_TRACE.md) | 人工 `confirmed_vuln` 不改 Verify；Vulnology 默认观察模式且不阻塞主执行；按权限读取逐次处置和对应证据。 |
 | 任务报告 | FR-RPT-001；08 / 09；[报告读者口径](09-interface-specs.md#任务总报告的读者口径125012512026-11-24) | 报告基于冻结输入；可信结果与审计投影全部在不可信正文之前。 |
+| 交付自动化与基线摘要 | FR-TASK-009；08 / 09；[交付自动化专题](../DELIVERY_AUTOMATION.md) | 服务端周期/事件确定性规则、事务外探测与实时重验、单事务建单防重、只读基线核对与正交判据、共同阻塞归并；不引入 Project Hub 或独立 RBAC。 |
 | 工程验收、风险与发布 | 11 / 12；[仓库规则](../../AGENTS.md)、[发布证据](../RELEASE_RUNTIME_IMAGES.md)、[CI 成本](../CI_COST_ACCEPTANCE_992.md) | 最终 SHA 的工程检查、独立质量、实机和发行分别留证。 |
 
 ## 3. 状态与编号

@@ -6,6 +6,76 @@ export const TASK_CONTRACT_TEMPLATE_IDS = ["engineering", "whitebox", "blackbox"
 const text = z.string().trim().min(1).max(2_000);
 const texts = z.array(text).max(100).default([]);
 const actions = z.array(z.enum(TASK_CONTRACT_ACTIONS)).max(4).default([]);
+const controlChars = /[\u0000-\u001F\u007F]/;
+const deliveryToken = (max: number) => z.string().trim().min(1).max(max).refine(
+  (value) => !controlChars.test(value),
+  { message: "Delivery contract field must not contain control characters" },
+);
+
+/**
+ * Structured delivery baseline identity frozen inside TaskContract (#1689).
+ * Pure scheduling metadata (rule_id, schedule_slot, trigger_source) does NOT belong here;
+ * only target/baseline fields that affect delivery scope or authorization binding are included.
+ */
+export const TaskDeliverySpec = z.object({
+  delivery_batch: deliveryToken(120).optional(),
+  object_key: deliveryToken(240).optional(),
+  target_asset_id: z.string().uuid().optional(),
+  target_version: deliveryToken(80).optional(),
+  check_item_key: deliveryToken(120).optional(),
+}).strict().superRefine((value, ctx) => {
+  if (
+    value.delivery_batch === undefined
+    && value.object_key === undefined
+    && value.target_asset_id === undefined
+    && value.target_version === undefined
+    && value.check_item_key === undefined
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      message: "delivery specification requires at least one baseline field",
+    });
+  }
+});
+export type TaskDeliverySpec = z.infer<typeof TaskDeliverySpec>;
+
+/** Normalize delivery target/baseline fields deterministically for contract digests and dedup. */
+export function normalizeTaskDeliverySpec(input: TaskDeliverySpec): TaskDeliverySpec {
+  const parsed = TaskDeliverySpec.parse(input);
+  return {
+    ...(parsed.delivery_batch !== undefined ? { delivery_batch: parsed.delivery_batch } : {}),
+    ...(parsed.object_key !== undefined ? { object_key: parsed.object_key } : {}),
+    ...(parsed.target_asset_id !== undefined ? { target_asset_id: parsed.target_asset_id.toLowerCase() } : {}),
+    ...(parsed.target_version !== undefined ? { target_version: parsed.target_version } : {}),
+    ...(parsed.check_item_key !== undefined ? { check_item_key: parsed.check_item_key } : {}),
+  };
+}
+
+/**
+ * Parse a shared-asset numeric version token ("2", "v2", "V2") to a positive integer.
+ * Returns null for non-integer version strings (e.g. git SHAs or semver tags).
+ */
+export function parseNumericVersionToken(raw: string | number | null | undefined): number | null {
+  if (typeof raw === "number") {
+    return Number.isInteger(raw) && raw >= 1 ? raw : null;
+  }
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  const match = /^[vV]?([1-9][0-9]{0,8})$/.exec(trimmed);
+  if (!match) return null;
+  const parsed = Number(match[1]);
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null;
+}
+
+/** Canonical comparison token for matching a declared target_version against a cited version. */
+export function canonicalDeliveryVersionKey(raw: string | number | null | undefined): string | null {
+  if (raw === null || raw === undefined) return null;
+  const numeric = parseNumericVersionToken(raw);
+  if (numeric !== null) return `v${numeric}`;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
 
 /** Client statements are never verification or an independent authorization source. */
 export const TaskContract = z.object({
@@ -16,6 +86,7 @@ export const TaskContract = z.object({
   outcome: TaskOutcomeSpec.optional(),
   targets: texts,
   baseline: text.optional(),
+  delivery: TaskDeliverySpec.optional(),
   scope: texts,
   exclusions: texts,
   acceptance: texts,
@@ -94,6 +165,7 @@ export function normalizeTaskContract(input: unknown): TaskContract {
   return {
     ...value,
     ...(value.outcome ? { outcome: normalizeTaskOutcomeSpec(value.outcome) } : {}),
+    ...(value.delivery ? { delivery: normalizeTaskDeliverySpec(value.delivery) } : {}),
     targets: uniqueSorted(value.targets),
     scope: uniqueSorted(value.scope),
     exclusions: uniqueSorted(value.exclusions),

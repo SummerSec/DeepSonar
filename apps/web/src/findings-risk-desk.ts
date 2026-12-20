@@ -6,10 +6,13 @@ export const PROJECT_DELIVERY_EYEBROW = "PROJECT DELIVERY";
 export const PROJECT_DELIVERY_SUBTITLE =
   "本项目风险发现与报告交付闭环。跨项目检索请用「跨项目发现」。";
 
-export type ProjectDeliveryPanel = "risk" | "reports";
+export type ProjectDeliveryPanel = "risk" | "reports" | "summary";
 
 export function readProjectDeliveryPanel(searchParams: URLSearchParams): ProjectDeliveryPanel {
-  return searchParams.get("panel") === "reports" ? "reports" : "risk";
+  const value = searchParams.get("panel");
+  if (value === "reports") return "reports";
+  if (value === "summary") return "summary";
+  return "risk";
 }
 
 export function writeProjectDeliveryPanel(
@@ -17,7 +20,7 @@ export function writeProjectDeliveryPanel(
   panel: ProjectDeliveryPanel,
 ): URLSearchParams {
   const next = new URLSearchParams(searchParams);
-  if (panel === "reports") next.set("panel", "reports");
+  if (panel === "reports" || panel === "summary") next.set("panel", panel);
   else next.delete("panel");
   return next;
 }
