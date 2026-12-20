@@ -29,9 +29,9 @@ async function createDatabase(admin: ReturnType<typeof postgres>) {
 }
 
 if (!baseUrl) {
-  test("schema 93 → 95 shared asset rebuild requires TEST_DATABASE_URL", { skip: "TEST_DATABASE_URL 未设置" }, () => {});
+  test("schema 94 → 95 shared asset rebuild requires TEST_DATABASE_URL", { skip: "TEST_DATABASE_URL 未设置" }, () => {});
 } else {
-  test("schema 93 → 95 保留共享资产历史并在当前库完成分类补算", async () => {
+  test("schema 94 → 95 保留共享资产历史并在当前库完成分类补算", async () => {
     const adminUrl = new URL(baseUrl);
     adminUrl.pathname = "/postgres";
     adminUrl.search = "";
@@ -62,7 +62,7 @@ if (!baseUrl) {
       });
       await db.unsafe(legacySchema);
       const [legacyVersion] = await db`SELECT version FROM schema_meta WHERE id = 'global'`;
-      assert.equal(Number(legacyVersion?.version), 93);
+      assert.equal(Number(legacyVersion?.version), 94);
 
       await db`INSERT INTO projects(id,name) VALUES(${projectId}, '旧版共享资产升级')`;
       await db`INSERT INTO canvases(id,project_id,title) VALUES(${canvasId},${projectId},'历史复查')`;
