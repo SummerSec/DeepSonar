@@ -44,7 +44,7 @@ if (!baseUrl) {
     const previousBlobStore = process.env.BLOB_STORE;
     let endSql: (() => Promise<unknown>) | undefined;
     let blobStoreModule: typeof import("./blob-store/index.js") | undefined;
-    const bytes = Buffer.from("openapi: 3.1.0\ninfo:\n  title: legacy\n  version: 1.0.0\npaths: {}\n");
+    const bytes = Buffer.from(JSON.stringify({ openapi: "3.1.0", info: { title: "legacy", version: "1.0.0" }, paths: {} }));
     const sha = createHash("sha256").update(bytes).digest("hex");
     const blobUri = sharedAssetBlobUri(sha);
     const projectId = randomUUID();
@@ -55,7 +55,7 @@ if (!baseUrl) {
     const reportId = randomUUID();
     const messageId = randomUUID();
     const nodeId = randomUUID();
-    const workspacePath = `/workspace/.deepsonar/inbox/${messageId}/openapi.yaml`;
+    const workspacePath = `/workspace/.deepsonar/inbox/${messageId}/openapi.json`;
     try {
       const legacySchema = execFileSync("git", ["show", `${LEGACY_SCHEMA_COMMIT}:database/schema.sql`], {
         cwd: process.cwd(), encoding: "utf8", maxBuffer: 32 * 1024 * 1024,
@@ -71,11 +71,11 @@ if (!baseUrl) {
           shared_assets: [{ version_id: versionId, content_sha256: sha, mount_path: "/workspace/.deepsonar/shared/legacy.yaml" }],
         })})`;
       await db`INSERT INTO shared_asset_blobs(content_sha256,bytes,content_type,blob_uri)
-        VALUES(${sha},${bytes.byteLength},'text/yaml',${blobUri})`;
+        VALUES(${sha},${bytes.byteLength},'application/json',${blobUri})`;
       await db`INSERT INTO shared_assets(id,scope_type,project_id,logical_key,origin,status,current_version)
-        VALUES(${assetId},'project',${projectId},'legacy/openapi.yaml','human','active',1)`;
+        VALUES(${assetId},'project',${projectId},'legacy/openapi.json','human','active',1)`;
       await db`INSERT INTO shared_asset_versions(id,asset_id,version,content_sha256,bytes,content_type,origin)
-        VALUES(${versionId},${assetId},1,${sha},${bytes.byteLength},'text/yaml','human')`;
+        VALUES(${versionId},${assetId},1,${sha},${bytes.byteLength},'application/json','human')`;
       await db`INSERT INTO shared_asset_project_policies(project_id,platform_enabled,revision)
         VALUES(${projectId},true,4)`;
       await db`INSERT INTO job_shared_asset_versions(job_id,version_id,mount_path,content_sha256)
@@ -83,12 +83,12 @@ if (!baseUrl) {
       await db`INSERT INTO task_reports(id,canvas_id,project_id,version,status,input_uri,input_sha256)
         VALUES(${reportId},${canvasId},${projectId},1,'succeeded','test://legacy-report',${sha})`;
       await db`INSERT INTO report_asset_citations(task_report_id,section,version_id,scope_type,version,filename,content_sha256,bytes,position)
-        VALUES(${reportId},'technical_context',${versionId},'project',1,'legacy/openapi.yaml',${sha},${bytes.byteLength},0)`;
+        VALUES(${reportId},'technical_context',${versionId},'project',1,'legacy/openapi.json',${sha},${bytes.byteLength},0)`;
       await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title) VALUES(${nodeId},${canvasId},'human','历史消息')`;
       await db`INSERT INTO human_messages(id,canvas_id,human_node_id,target_kind,target_job_id,body,delivery_status)
         VALUES(${messageId},${canvasId},${nodeId},'job',${jobId},'复查旧版原件','planned')`;
       await db`INSERT INTO human_message_attachments(message_id,version_id,filename,workspace_path,content_sha256,bytes)
-        VALUES(${messageId},${versionId},'openapi.yaml',${workspacePath},${sha},${bytes.byteLength})`;
+        VALUES(${messageId},${versionId},'openapi.json',${workspacePath},${sha},${bytes.byteLength})`;
 
       const result = await rebuildSchemaOnReservedSession(
         () => db.reserve() as unknown as Promise<MigrationConnection & { release: () => void }>,
@@ -103,11 +103,11 @@ if (!baseUrl) {
       const [meta] = await db`SELECT version FROM schema_meta WHERE id = 'global'`;
       assert.equal(Number(meta?.version), SCHEMA_VERSION);
       const [asset] = await db`SELECT logical_key,status,current_version FROM shared_assets WHERE id=${assetId}`;
-      assert.deepEqual({ ...asset }, { logical_key: "legacy/openapi.yaml", status: "active", current_version: 1 });
+      assert.deepEqual({ ...asset }, { logical_key: "legacy/openapi.json", status: "active", current_version: 1 });
       const [attachment] = await db`SELECT version_id,filename,content_sha256 FROM human_message_attachments WHERE message_id=${messageId}`;
-      assert.deepEqual({ ...attachment }, { version_id: versionId, filename: "openapi.yaml", content_sha256: sha });
+      assert.deepEqual({ ...attachment }, { version_id: versionId, filename: "openapi.json", content_sha256: sha });
       const [citation] = await db`SELECT version_id,filename,content_sha256 FROM report_asset_citations WHERE task_report_id=${reportId}`;
-      assert.deepEqual({ ...citation }, { version_id: versionId, filename: "legacy/openapi.yaml", content_sha256: sha });
+      assert.deepEqual({ ...citation }, { version_id: versionId, filename: "legacy/openapi.json", content_sha256: sha });
       const [frozen] = await db`SELECT version_id,content_sha256 FROM job_shared_asset_versions WHERE job_id=${jobId}`;
       assert.deepEqual({ ...frozen }, { version_id: versionId, content_sha256: sha });
 
