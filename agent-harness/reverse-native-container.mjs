@@ -61,9 +61,16 @@ try {
   const snapshot=join(directory,'elf-snapshot.json');
   const cold=await execute('cold_analyze',elf,'analyze',null,'binary_overview',['--snapshot',snapshot]);
   overview(cold.result);
+  assert(!cold.value.limitations?.some(line=>/Loaded from a local REA analysis snapshot;/.test(line)),'cold analyze unexpectedly replayed snapshot');
   const repeat=await execute('repeat_analyze_with_snapshot',elf,'analyze',null,'binary_overview',['--snapshot',snapshot]);
   overview(repeat.result);
-  assert.equal(repeat.value.evidence_id,cold.value.evidence_id,'exact repeated query snapshot evidence differs');
+  assert.deepEqual(repeat.result,cold.result,'exact repeated query snapshot result differs');
+  assert.equal(repeat.value.analysis_profile.digest,cold.value.analysis_profile.digest,'exact repeated query snapshot profile differs');
+  assert(
+    Array.isArray(repeat.value.limitations) &&
+      repeat.value.limitations.some(line=>/Loaded from a local REA analysis snapshot; this call did not re-run the provider\./.test(line)),
+    'exact repeated query did not replay from local snapshot',
+  );
   const fn=await execute('different_query_function',elf,'function','vulnerable_copy','analyze_function',['--snapshot',snapshot]);
   dossier(fn.result);
   const found=(await execute('search_procedure',elf,'search','vulnerable_copy','search_procedures',['--kind','procedures'])).result;
