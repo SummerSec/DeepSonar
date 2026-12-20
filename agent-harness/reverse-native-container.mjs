@@ -37,7 +37,7 @@ try {
   const {evidenceSchema}=await import(`${pkg}/domain/evidence.js`);
   const {functionDossierSchema}=await import(`${pkg}/domain/native/functionDossier.js`);
   const {nativeValueTraceSchema}=await import(`${pkg}/domain/native/nativeValueTrace.js`);
-  const {analysisViewResultSchema}=await import(`${pkg}/domain/analysisView/analysisView.js`);
+  const {analysisViewResultSchema}=await import(`${pkg}/domain/analysisView/analysisViewResult.js`);
   const samples=JSON.parse(readFileSync('/inputs/samples.json','utf8'));
   report.samples=samples;
   const execute=async (name,sample,command,selector,operation,extra=[])=>{
@@ -82,7 +82,7 @@ try {
   writeFileSync(viewPath,JSON.stringify({source:{kind:'inline',evidence:fn.value},view:{kind:'native',facet:'value_flow_summary',offset:0,limit:32}})+'\n');
   const view=JSON.parse((await run('inspect_analysis_view','rea',['inspect-analysis-view',viewPath,'--json'])).output);
   assert(evidenceSchema.safeParse(view).success); assert.equal(view.operation,'inspect_analysis_view');
-  assert.equal(view.subject.digest.sha256,elf.sha256);
+  assert.equal(view.subject?.identity?.sha256, elf.sha256);
   assert.equal(view.provider.id,'rea-analysis-view');
   assert(analysisViewResultSchema.safeParse(view.normalized_result).success,'invalid selected native view');
   assert.equal(view.normalized_result.parent_evidence_id,fn.value.evidence_id);

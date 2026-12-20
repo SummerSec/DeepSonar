@@ -54,8 +54,8 @@ export function assertEvidence(evidence, { operation, sample, evidenceSchema }) 
   const result = evidenceSchema.safeParse(evidence);
   assert(result.success, `invalid REA Evidence: ${result.error?.message}`);
   assert.equal(evidence.operation, operation);
-  assert.equal(evidence.subject?.digest?.sha256, sample.sha256, 'Evidence artifact hash mismatch');
-  assert.equal(evidence.subject?.format, sample.format);
+  assert.equal(evidence.subject?.identity?.sha256, sample.sha256, 'Evidence artifact hash mismatch');
+  assert.equal(evidence.subject?.identity?.format, sample.format);
   ghidraProfile(evidence);
   return evidence.normalized_result;
 }
