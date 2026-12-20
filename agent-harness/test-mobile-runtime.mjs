@@ -357,8 +357,8 @@ if (brokenResult.status !== 2 || !brokenResult.stderr.includes("corrupt APK")) t
 const fail = callAsc(["fail", "--help"]);
 if (fail.status !== 23 || !fail.stderr.includes("backend failure")) throw new Error("ASC hid backend failure");
 if (callAsc(["--help"], join(tmpdir(), "absent-rust-asc")).status !== 127) throw new Error("ASC hid missing binary");
-if (!callAsc(["--version"]).stdout.includes("rust_ASC v0.1.1")) throw new Error("ASC version identity missing");
+if (!callAsc(["--version"]).stdout.includes("rust_ASC v0.1.2-post1")) throw new Error("ASC version identity missing");
 const rustPin = mobileRuntime.downloads["rust-asc"];
-if (rustPin.commit !== "236dd096669c99eb30f6e1af0b24e668eff55dd5" || !rustPin.build_flags.includes("--no-default-features")) throw new Error("Rust source/CLI-only pin missing");
+if (rustPin.commit !== "0daddfb832b24bd0e43e76a9365eab4673db0cec" || !rustPin.build_flags.includes("--no-default-features")) throw new Error("Rust source/CLI-only pin missing");
 
 console.log("mobile runtime helper smoke ok");

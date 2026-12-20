@@ -667,7 +667,7 @@ expect(mobileConfig.platforms?.join(",") === "linux/amd64,linux/arm64", "Mobile 
 expect(mobileConfig.downloads?.jadx?.version === "1.5.7", "Mobile must pin JADX 1.5.7");
 expect(mobileConfig.downloads?.apktool?.version === "3.0.3", "Mobile must pin apktool 3.0.3");
 expect(mobileConfig.downloads?.bundletool?.version === "1.18.3", "Mobile must pin bundletool 1.18.3");
-expect(mobileConfig.downloads?.apkeep?.version === "1.1.0", "Mobile must pin apkeep 1.1.0");
+expect(mobileConfig.downloads?.apkeep?.version === "1.0.0", "Mobile must pin apkeep 1.0.0");
 expect(mobileConfig.managed?.pip?.androguard?.version === "4.1.4", "Mobile must pin androguard 4.1.4");
 const ascSource = mobileConfig.downloads?.["rust-asc"];
 expect(ascSource?.version === "0.1.2-post1" && ascSource?.license === "Apache-2.0", "Mobile Rust ASC source/version/license required");
@@ -691,8 +691,8 @@ expect(mobileConfig.downloads?.hdc?.version === "3.2.0b", "Mobile must pin offic
 expect(mobileConfig.downloads?.jadx?.assets?.all?.sha256 === "1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3", "Mobile JADX SHA256 drift");
 expect(mobileConfig.downloads?.apktool?.assets?.all?.sha256 === "dbf930b076c6b9be08d57c449cacefc3bdd6b71ebd59b3066fc0e1f5b14f9423", "Mobile apktool SHA256 drift");
 expect(mobileConfig.downloads?.bundletool?.assets?.all?.sha256 === "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29", "Mobile bundletool SHA256 drift");
-expect(mobileConfig.downloads?.apkeep?.assets?.amd64?.sha256 === "badd7ad9fa7d2f32abe01eaf33b7ff086361a95bbc000a33bf44b630d4bf2140", "Mobile apkeep amd64 SHA256 drift");
-expect(mobileConfig.downloads?.apkeep?.assets?.arm64?.sha256 === "1a2e959842bbca4bc8db455b8132cc6f37534d70f2384409096268d8fc442ae8", "Mobile apkeep arm64 SHA256 drift");
+expect(mobileConfig.downloads?.apkeep?.assets?.amd64?.sha256 === "a23579a3ba366d25a6d69848189b983d65662f4ecf4b9e11e16510811659de4e", "Mobile apkeep amd64 SHA256 drift");
+expect(mobileConfig.downloads?.apkeep?.assets?.arm64?.sha256 === "5410acebd1b69427adcf98ccfdda6fa4dd3201e0540e5e2c01037b68e0a84049", "Mobile apkeep arm64 SHA256 drift");
 expect(mobileConfig.downloads?.radare2?.assets?.amd64?.sha256 === "0dddf90e217e38a6a658881b9ec7e217198487c75b7f82a332b3cbd30834636f", "Mobile radare2 amd64 SHA256 drift");
 expect(mobileConfig.downloads?.radare2?.assets?.arm64?.sha256 === "527a8c8a970d5d5013d46ba20d50ef884e33650285c9b3ced64f225b87b7573d", "Mobile radare2 arm64 SHA256 drift");
 expect(mobileConfig.downloads?.["platform-tools"]?.assets?.all?.sha256 === "dc3b78d8707b2163a510bc6a4715315e7735df71282d5112544fceeb96ad9ec8", "Mobile platform-tools SHA256 drift");
@@ -706,8 +706,8 @@ expect(mobileDockerfile.includes("io.deepsonar.contract") && mobileDockerfile.in
 expect(mobileDockerfile.includes("ARG JADX_SHA256=1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3"), "Mobile Dockerfile JADX checksum drift");
 expect(mobileDockerfile.includes("ARG APKTOOL_SHA256=dbf930b076c6b9be08d57c449cacefc3bdd6b71ebd59b3066fc0e1f5b14f9423"), "Mobile Dockerfile apktool checksum drift");
 expect(mobileDockerfile.includes("ARG BUNDLETOOL_SHA256=a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29"), "Mobile Dockerfile bundletool checksum drift");
-expect(mobileDockerfile.includes("ARG APKEEP_AMD64_SHA256=badd7ad9fa7d2f32abe01eaf33b7ff086361a95bbc000a33bf44b630d4bf2140"), "Mobile Dockerfile apkeep amd64 checksum drift");
-expect(mobileDockerfile.includes("ARG APKEEP_ARM64_SHA256=1a2e959842bbca4bc8db455b8132cc6f37534d70f2384409096268d8fc442ae8"), "Mobile Dockerfile apkeep arm64 checksum drift");
+expect(mobileDockerfile.includes("ARG APKEEP_AMD64_SHA256=a23579a3ba366d25a6d69848189b983d65662f4ecf4b9e11e16510811659de4e"), "Mobile Dockerfile apkeep amd64 checksum drift");
+expect(mobileDockerfile.includes("ARG APKEEP_ARM64_SHA256=5410acebd1b69427adcf98ccfdda6fa4dd3201e0540e5e2c01037b68e0a84049"), "Mobile Dockerfile apkeep arm64 checksum drift");
 expect(mobileDockerfile.includes("frida==${FRIDA_SERVER_VERSION}"), "Mobile must pin frida Python binding to the same version as frida-server");
 expect(mobileConfig.managed?.pip?.frida?.version === "17.32.1", "Mobile manifest must pin frida 17.32.1");
 expect(mobileConfig.toolsets?.mobile?.maxSizeMiB === 2400, "Mobile size budget must leave margin for JDK/venv/frida-server");

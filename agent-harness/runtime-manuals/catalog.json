@@ -26184,7 +26184,7 @@
           "kind": "tool",
           "agent_visible": true,
           "implementation_only": false,
-          "version": "1.1.0",
+          "version": "1.0.0",
           "version_source": "agent-harness/mobile-runtime.json#/downloads.apkeep",
           "commands": [
             "apkeep"

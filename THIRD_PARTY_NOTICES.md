@@ -171,7 +171,7 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 | **JADX** | https://github.com/skylot/jadx | `1.5.7` | APK / DEX 反编译 CLI | `Apache-2.0` |
 | **Apktool** | https://github.com/iBotPeaches/Apktool | `3.0.3` | APK 资源解码与反汇编 | `Apache-2.0` |
 | **bundletool** | https://github.com/google/bundletool | `1.18.3` | Android App Bundle（AAB）解析工具 | `Apache-2.0` |
-| **apkeep** | https://github.com/EFForg/apkeep | `1.1.0` | APK 样本获取工具 | `MIT` |
+| **apkeep** | https://github.com/EFForg/apkeep | `1.0.0` | APK 样本获取工具 | `MIT` |
 | **radare2** | https://github.com/radareorg/radare2 | `6.2.6` | 轻量级 ELF / `.so` 反汇编分析 | `LGPL-3.0-only` |
 | **rust_ASC** | https://github.com/MG1937/rust_ASC | `v0.1.2-post1`（commit `0daddfb832b2`） | APK 类、Manifest 与交叉引用快速查询 CLI | `Apache-2.0`（注：内含 `MG1937/radguard` 子模块无独立许可证声明，覆盖范围未确认） |
 | **droidasc（ASC）** | https://github.com/MG1937/ASC | `0.1.2.post6` | APK 静态查询 Python 回退 CLI | `Apache-2.0` |

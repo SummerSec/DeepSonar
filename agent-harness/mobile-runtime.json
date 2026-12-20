@@ -62,18 +62,18 @@
       }
     },
     "apkeep": {
-      "version": "1.1.0",
+      "version": "1.0.0",
       "license": "MIT",
       "capabilities": ["apk-fetch"],
-      "source": "official EFForg apkeep GitHub release linux gnu binaries",
+      "source": "official EFForg apkeep GitHub release linux gnu binaries (1.1.0 requires GLIBC_2.38 > Debian 12 GLIBC_2.36 and publishes no musl binary)",
       "assets": {
         "amd64": {
-          "url": "https://github.com/EFForg/apkeep/releases/download/1.1.0/apkeep-x86_64-unknown-linux-gnu",
-          "sha256": "badd7ad9fa7d2f32abe01eaf33b7ff086361a95bbc000a33bf44b630d4bf2140"
+          "url": "https://github.com/EFForg/apkeep/releases/download/1.0.0/apkeep-x86_64-unknown-linux-gnu",
+          "sha256": "a23579a3ba366d25a6d69848189b983d65662f4ecf4b9e11e16510811659de4e"
         },
         "arm64": {
-          "url": "https://github.com/EFForg/apkeep/releases/download/1.1.0/apkeep-aarch64-unknown-linux-gnu",
-          "sha256": "1a2e959842bbca4bc8db455b8132cc6f37534d70f2384409096268d8fc442ae8"
+          "url": "https://github.com/EFForg/apkeep/releases/download/1.0.0/apkeep-aarch64-unknown-linux-gnu",
+          "sha256": "5410acebd1b69427adcf98ccfdda6fa4dd3201e0540e5e2c01037b68e0a84049"
         }
       }
     },
