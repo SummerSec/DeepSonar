@@ -1,10 +1,21 @@
 // #1478：官方目录生成器的打包范围与符号链接拒绝。
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { assertCatalogVersion, buildCatalog } from "./generate-official-skill-catalog.mjs";
+import { fileURLToPath } from "node:url";
+import {
+  assertCatalogVersion,
+  assertReleaseHistory,
+  buildCatalog,
+  checkReleaseHistory,
+  readReleaseCatalogHistory,
+} from "./generate-official-skill-catalog.mjs";
+
+const REPO = fileURLToPath(new URL("..", import.meta.url));
+const GENERATOR = fileURLToPath(new URL("./generate-official-skill-catalog.mjs", import.meta.url));
 
 test("只打包显式登记的模块与 Markdown 文档", () => {
   const repo = mkdtempSync(join(tmpdir(), "official-catalog-"));
@@ -52,4 +63,105 @@ test("#1720 发布间拒绝目录倒退与同版异内容，允许同版复用�
   assert.throws(() => assertCatalogVersion({ ...previous, content_hash: "b" }, previous, "older"), /同版不同内容/u);
   assertCatalogVersion(previous, previous, "older");
   assertCatalogVersion({ version: 5, content_hash: "b" }, previous, "older");
+});
+
+test("#1720 真实历史标签链按升序覆盖 v0.7.5 至 v0.8.11 并捕获 v0.8.9→v0.8.10/v0.8.11 同版异内容", () => {
+  const history = readReleaseCatalogHistory(REPO);
+  const tags = history.map((entry) => entry.tag);
+  assert.equal(tags[0], "v0.7.5", "必须从首个带官方目录的稳定标签 v0.7.5 开始升序遍历");
+  assert.ok(tags.indexOf("v0.8.9") > 0);
+  assert.ok(tags.indexOf("v0.8.10") > tags.indexOf("v0.8.9"));
+  assert.ok(tags.indexOf("v0.8.11") > tags.indexOf("v0.8.10"));
+
+  const v089 = history.find((entry) => entry.tag === "v0.8.9").catalog;
+  const v0810 = history.find((entry) => entry.tag === "v0.8.10").catalog;
+  const v0811 = history.find((entry) => entry.tag === "v0.8.11").catalog;
+  assert.equal(v089.version, 4);
+  assert.equal(v0810.version, 4);
+  assert.equal(v0811.version, 4);
+  assert.notEqual(v089.content_hash, v0811.content_hash);
+
+  // 严格两两链路校验必须直接拦截真实历史标签 v0.8.9 → v0.8.10 的同版异内容。
+  assert.throws(
+    () => assertReleaseHistory(history, buildCatalog(REPO), { allowLegacyVersion4Transition: false }),
+    /v0\.8\.10 vs v0\.8\.9.*v4/u,
+  );
+  // 若当前目录停留在任一历史 v4 快照，真实仓库检查必须拦截。
+  assert.throws(() => checkReleaseHistory(v0811, REPO), /同版不同内容/u);
+  assert.throws(() => checkReleaseHistory(v089, REPO), /同版不同内容/u);
+  // 任何后续新标签再发生同版异内容（哪怕当前目录升到更高版本）都必须拦截。
+  assert.throws(
+    () => assertReleaseHistory(
+      [
+        ...history,
+        { tag: "v0.8.12", catalog: { version: 5, content_hash: "hash-a" } },
+        { tag: "v0.8.13", catalog: { version: 5, content_hash: "hash-b" } },
+      ],
+      { version: 6, content_hash: "hash-c" },
+      { allowLegacyVersion4Transition: true },
+    ),
+    /v0\.8\.13 vs v0\.8\.12.*v5/u,
+  );
+  // 当前 v5 目录对完整历史标签链通过校验。
+  const cli = spawnSync(process.execPath, [GENERATOR, "--check-releases"], { cwd: REPO, encoding: "utf8" });
+  assert.equal(cli.status, 0, cli.stderr || cli.stdout);
+});
+
+test("#1720 --check-releases 命令级回归：临时仓库中拦截相邻标签同版异内容与版本回退", () => {
+  const repo = mkdtempSync(join(tmpdir(), "official-catalog-releases-"));
+  const git = (args) => execFileSync("git", args, {
+    cwd: repo,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    },
+  });
+  const write = (rel, body) => {
+    const full = join(repo, rel);
+    mkdirSync(join(full, ".."), { recursive: true });
+    writeFileSync(full, body);
+  };
+  const commitTag = (tag, catalogJson) => {
+    write("agent-harness/official-skill-catalog.json", `${JSON.stringify(catalogJson, null, 2)}\n`);
+    git(["add", "agent-harness/official-skill-catalog.json"]);
+    git(["commit", "--allow-empty", "-m", `release ${tag}`]);
+    git(["tag", tag]);
+  };
+  try {
+    git(["init"]);
+    write("skills/deepsonar-hub-orchestration/SKILL.md", "---\nname: deepsonar-hub-orchestration\n---\nbody\n");
+    write("skills/deepsonar-report-summary/SKILL.md", "---\nname: deepsonar-report-summary\n---\nbody\n");
+    const current = buildCatalog(repo);
+    assert.equal(current.version, 5);
+
+    const history = readReleaseCatalogHistory(REPO);
+    for (const tag of ["v0.7.5", "v0.8.9", "v0.8.10", "v0.8.11"]) {
+      commitTag(tag, history.find((entry) => entry.tag === tag).catalog);
+    }
+    write("agent-harness/official-skill-catalog.json", `${JSON.stringify(current, null, 2)}\n`);
+    const ok = spawnSync(process.execPath, [GENERATOR, "--check-releases", "--root", repo], { encoding: "utf8" });
+    assert.equal(ok.status, 0, ok.stderr || ok.stdout);
+
+    // 新增带旧内容的 v5 标签 v0.8.12：当前目录仍是 v5 但内容不同，CLI 必须拒绝。
+    commitTag("v0.8.12", { ...current, content_hash: "0".repeat(64) });
+    write("agent-harness/official-skill-catalog.json", `${JSON.stringify(current, null, 2)}\n`);
+    const conflict = spawnSync(process.execPath, [GENERATOR, "--check-releases", "--root", repo], { encoding: "utf8" });
+    assert.notEqual(conflict.status, 0);
+    assert.match(conflict.stderr, /v0\.8\.12.*同版不同内容|同版不同内容.*v0\.8\.12/u);
+
+    // 修正 v0.8.12 为当前 v5 后，再追加回退到 v4 的 v0.8.13：CLI 必须拦截相邻标签版本回退。
+    git(["tag", "-d", "v0.8.12"]);
+    commitTag("v0.8.12", current);
+    commitTag("v0.8.13", { ...current, version: 4 });
+    write("agent-harness/official-skill-catalog.json", `${JSON.stringify(current, null, 2)}\n`);
+    const regression = spawnSync(process.execPath, [GENERATOR, "--check-releases", "--root", repo], { encoding: "utf8" });
+    assert.notEqual(regression.status, 0);
+    assert.match(regression.stderr, /低于 v0\.8\.12/u);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
 });
