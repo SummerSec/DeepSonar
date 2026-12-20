@@ -204,10 +204,10 @@ pwsh -NoProfile -File .\deploy\deploy.ps1
 real 模式使用 `DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE` 写入共享资产只读卷。`up`/`pull`
 优先拉取 `$IMAGE_REGISTRY/deepsonar-assets-helper:$DEEPSONAR_VERSION` 并导出 RepoDigest；
 该官方标签在下一正式 Release 才存在，当前版本回退
-`docker.io/library/busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23`。
+`docker.io/library/busybox@sha256:d08c8fa1bd2ff48a2e28bab531d5076edf66eed42730a526557206210ebe529c`。
 覆盖值必须仍是 immutable digest；失败即停止部署。fake 模式不使用 helper。
 
-`SILO_IMAGE` 默认是 `docker.io/pgsty/silo:RELEASE.2026-08-06T00-00-00Z`。`up`/`pull` 优先拉取
+`SILO_IMAGE` 默认是 `docker.io/pgsty/silo:RELEASE.2026-12-16T00-00-00Z`。`up`/`pull` 优先拉取
 `$IMAGE_REGISTRY/deepsonar-silo:$DEEPSONAR_VERSION` 并尽量写入 RepoDigest；该官方标签在下一正式
 Release 才存在。已覆盖为其它镜像时不改写。Silo 的 command / healthcheck / `mcli` 契约不变。
 

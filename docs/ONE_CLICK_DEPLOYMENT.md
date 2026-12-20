@@ -71,7 +71,7 @@ pwsh -NoProfile -File .\deploy\deploy.ps1                  # 等价于 up real p
 
 1. **初始化配置与密钥**：仅当 `deploy/.env` 尚不存在时，脚本执行首次初始化——生成 `deploy/bootstrap-admin/password`、复制 `deploy/.env.example` 为 `deploy/.env` 并自动替换其中的 `change-me-postgres-password` 与 `change-me-bootstrap-admin-token`，随后补齐 Silo / Worker 密钥并生成 `deploy/master.key`（凭据加密主密钥，勿提交 Git）。若 `deploy/.env` 已存在，脚本会跳过首次管理员密码文件生成与数据库口令/引导 Token 替换，仅补齐缺失的 Silo / Worker 密钥；文件若仍残留任何 `change-me-*` 占位符，`deploy.sh` 与 `deploy.ps1` 均直接拒绝继续。
 2. **校验平台镜像契约（#740）**：检查 `DEEPSONAR_SCHEDULER_IMAGE`、`DEEPSONAR_WEB_IMAGE`、`DEEPSONAR_IMAGE_ADMISSION_IMAGE` 均为对应仓库的不可变引用 `<registry>/<name>@sha256:<64 位小写 hex>`，且显式声明无 `v` 前缀的 `DEEPSONAR_VERSION`。若 `deploy/.env` 或进程环境残留已删除的 `DEEPSONAR_IMAGE_TAG`、可变 tag、仓库名不符或缺版本，脚本会拒绝继续（fail closed）；但该校验不核对目标 Release 版本一致性，报错时打印的参考四行也可能来自滞后的本地 `.env.example`，不可直接采用其中的旧值，须以目标版本官方 GitHub Release 附件 `runtime-image-registry.json`（`platform` 段）为准。通过后按 digest 从选定通道（默认阿里云 ACR）拉取。
-3. **拉取 Silo 镜像**：优先拉取同 registry、带 `DEEPSONAR_VERSION` 标签的 `deepsonar-silo`，将 RepoDigest（或 tag）写入 `SILO_IMAGE`；标签不存在时回退 `docker.io/pgsty/silo:RELEASE.2026-08-06T00-00-00Z`。若用户已覆盖为其它镜像，脚本不改写。
+3. **拉取 Silo 镜像**：优先拉取同 registry、带 `DEEPSONAR_VERSION` 标签的 `deepsonar-silo`，将 RepoDigest（或 tag）写入 `SILO_IMAGE`；标签不存在时回退 `docker.io/pgsty/silo:RELEASE.2026-12-16T00-00-00Z`。若用户已覆盖为其它镜像，脚本不改写。
 4. **拉取共享资产 helper（仅 real）**：优先拉取同 registry、`DEEPSONAR_VERSION` 标签的 `deepsonar-assets-helper`，将 RepoDigest 写入 `DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE`；标签不存在时回退 busybox pin。用户覆盖值必须是不可变 `sha256` digest，拉取失败即停止部署。
 5. **启动 Compose 服务**：启动控制面栈，`real` 模式自动叠加 `docker-compose.real.yml`。
 6. **就绪与后台预热**：Scheduler 先监听 `/health`（liveness，含 `runtime_images` 与 `dispatcher.enabled`），再后台准备当前通道的官方默认 digest（Base / Audit / Kali）；`project_opt_in` 专项镜像不阻塞 Dispatcher。`ready=false` 时不启用 Dispatcher，失败时保持服务存活并退避重试；`real` 模式在启用 Dispatcher 前预热受管网关（managed gateway）。
@@ -206,7 +206,7 @@ CLI、模型与长期密钥**不在**部署环境变量中选择，而是由 Cre
 **共享资产 helper 镜像解析**：
 
 - `real` 模式写入共享资产只读卷时，`deploy.sh` / `deploy.ps1` 的 `up` / `pull` 优先拉取 `$IMAGE_REGISTRY/deepsonar-assets-helper:$DEEPSONAR_VERSION`（与 `scheduler` / `web` 同通道），通过 `docker image inspect` 提取 RepoDigest 并导出为 `DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE`。
-- v0.1.40 及更旧版本（官方标签尚未发布时）回退 `docker.io/library/busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23`；运行时在官方 digest 存在前沿用该 busybox pin，仓库内不硬编码未发布 digest。
+- v0.1.40 及更旧版本（官方标签尚未发布时）回退 `docker.io/library/busybox@sha256:d08c8fa1bd2ff48a2e28bab531d5076edf66eed42730a526557206210ebe529c`；运行时在官方 digest 存在前沿用该 busybox pin，仓库内不硬编码未发布 digest。
 - 任何覆盖值均须为带 64 位小写 `sha256` digest 的 OCI 引用，否则 fail closed。
 - Job 运行时仅以 `--pull=never` 创建 helper，禁止单次 Job 触发隐式 registry 拉取；`fake` 模式不预拉也不使用 helper。
 
@@ -289,7 +289,7 @@ curl -fsSL -o /tmp/runtime-image-registry.json \
 
 ## 6. 对象存储
 
-生产 Compose 默认 `BLOB_STORE=s3`，指向内部 Silo（`http://silo:9000`）。`SILO_IMAGE` 优先采用官方 `deepsonar-silo`，在对应 Release 标签发布前回退 `docker.io/pgsty/silo:RELEASE.2026-08-06T00-00-00Z`。证据与报告仍写入本地 `BLOB_DIR` volume。切换外部 S3 见 [`SHARED_ASSET_BLOB_STORE.md`](./SHARED_ASSET_BLOB_STORE.md)，切换前须先迁移并校验对象完整性。
+生产 Compose 默认 `BLOB_STORE=s3`，指向内部 Silo（`http://silo:9000`）。`SILO_IMAGE` 优先采用官方 `deepsonar-silo`，在对应 Release 标签发布前回退 `docker.io/pgsty/silo:RELEASE.2026-12-16T00-00-00Z`。证据与报告仍写入本地 `BLOB_DIR` volume。切换外部 S3 见 [`SHARED_ASSET_BLOB_STORE.md`](./SHARED_ASSET_BLOB_STORE.md)，切换前须先迁移并校验对象完整性。
 
 ## 7. 运维命令
 
@@ -368,7 +368,7 @@ docker compose -p deepsonar --env-file deploy/.env \
 | `real` 模式无 Docker 环境 | 核对 `docker-compose.real.yml` 覆盖层与 `docker.sock` 挂载 |
 | 部署报 `DEEPSONAR_IMAGE_TAG` 或非 digest 平台镜像引用 | #740 已移除 tag 部署：删除 `DEEPSONAR_IMAGE_TAG`，从目标版本官方 GitHub Release 附件 `runtime-image-registry.json`（`platform` 段）或已合入该版 `release-writeback` 的默认分支 `deploy/.env.example` 填入 `DEEPSONAR_VERSION` 与三条 `DEEPSONAR_*_IMAGE` digest 引用（勿从滞后的 `vX.Y.Z` tag 快照 `.env.example` 或脚本报错提示打印的旧值复制）；保留原 `deploy/.env` 其余内容 |
 | `real` 模式 helper 拉取失败 | 官方 `deepsonar-assets-helper:$DEEPSONAR_VERSION` 不存在时自动回退 busybox pin；自定义覆盖值必须是可达的不可变 digest，否则脚本 fail closed |
-| Silo 拉取失败 | 官方 `deepsonar-silo:$DEEPSONAR_VERSION` 不存在时自动回退 `docker.io/pgsty/silo:RELEASE.2026-08-06T00-00-00Z`；自定义 `SILO_IMAGE` 覆盖仍有效 |
+| Silo 拉取失败 | 官方 `deepsonar-silo:$DEEPSONAR_VERSION` 不存在时自动回退 `docker.io/pgsty/silo:RELEASE.2026-12-16T00-00-00Z`；自定义 `SILO_IMAGE` 覆盖仍有效 |
 | `image-admission` 持续 `Restarting (1)` / 缺 scanner digest | 四个 `DEEPSONAR_{COSIGN,SYFT,TRIVY,CLAMAV}_IMAGE` 必须为 `@sha256:` digest；未设或留空使用官方默认 pin，填 tag 或非法值将拒绝启动 |
 | `real` 模式无法新建 Job | 官方 digest 尚未准入或未拉取；前往镜像市场核对通道与版本状态 |
 | 彻底清空所有数据 | 备份后手工执行 `docker compose … down --volumes`（操作不可恢复） |

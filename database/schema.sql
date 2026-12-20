@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 94);
+INSERT INTO schema_meta (id, version) VALUES ('global', 95);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -3408,5 +3408,231 @@ CREATE INDEX canvas_coverage_items_source_job_idx
   ON canvas_coverage_items (source_job_id);
 CREATE INDEX canvas_coverage_items_last_job_idx
   ON canvas_coverage_items (last_job_id);
+
+-- #1689：项目交付自动化（服务端周期/事件触发规则、持久事件盒、不可变回执与双维度防重）。
+CREATE TABLE project_automation_rules (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  description text NOT NULL DEFAULT '',
+  enabled boolean NOT NULL DEFAULT true,
+  trigger_kind text NOT NULL,
+  cron_expr text,
+  timezone text,
+  misfire_grace_seconds integer NOT NULL DEFAULT 300,
+  next_fire_at timestamptz,
+  last_evaluated_slot_at timestamptz,
+  event_type text,
+  event_filter_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+  work_dedupe_mode text NOT NULL DEFAULT 'per_rule',
+  allow_automation_chain boolean NOT NULL DEFAULT false,
+  max_chain_depth integer NOT NULL DEFAULT 3,
+  max_dispatches_per_window integer NOT NULL DEFAULT 20,
+  dispatch_window_seconds integer NOT NULL DEFAULT 86400,
+  precondition_json jsonb,
+  template_json jsonb NOT NULL,
+  created_by text,
+  updated_by text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT project_automation_rules_name_check CHECK (
+    char_length(btrim(name)) BETWEEN 1 AND 120 AND name !~ '[[:cntrl:]]'
+  ),
+  CONSTRAINT project_automation_rules_desc_check CHECK (
+    char_length(description) <= 2000
+  ),
+  CONSTRAINT project_automation_rules_trigger_kind_check CHECK (
+    trigger_kind IN ('schedule', 'event')
+  ),
+  CONSTRAINT project_automation_rules_schedule_fields_check CHECK (
+    (trigger_kind = 'schedule' AND cron_expr IS NOT NULL AND timezone IS NOT NULL AND event_type IS NULL)
+    OR (trigger_kind = 'event' AND event_type IS NOT NULL AND cron_expr IS NULL)
+  ),
+  CONSTRAINT project_automation_rules_misfire_check CHECK (
+    misfire_grace_seconds BETWEEN 0 AND 86400
+  ),
+  CONSTRAINT project_automation_rules_event_type_check CHECK (
+    event_type IS NULL OR event_type IN ('shared_asset.version_published', 'project_task.converged', 'project_task.blocked')
+  ),
+  CONSTRAINT project_automation_rules_dedupe_mode_check CHECK (
+    work_dedupe_mode IN ('per_rule', 'shared_delivery_unit')
+  ),
+  CONSTRAINT project_automation_rules_chain_depth_check CHECK (
+    max_chain_depth BETWEEN 1 AND 10
+  ),
+  CONSTRAINT project_automation_rules_window_budget_check CHECK (
+    max_dispatches_per_window BETWEEN 1 AND 500
+    AND dispatch_window_seconds BETWEEN 60 AND 2592000
+  )
+);
+CREATE INDEX project_automation_rules_project_idx
+  ON project_automation_rules (project_id, created_at DESC, id DESC);
+CREATE INDEX project_automation_rules_due_schedule_idx
+  ON project_automation_rules (next_fire_at ASC)
+  WHERE enabled = true AND trigger_kind = 'schedule' AND next_fire_at IS NOT NULL;
+CREATE INDEX project_automation_rules_event_idx
+  ON project_automation_rules (project_id, event_type)
+  WHERE enabled = true AND trigger_kind = 'event';
+
+-- #1689：服务端领域事件持久盒，配合 pg_notify('deepsonar_automation') 唤醒与低频补扫兜底。
+CREATE TABLE project_automation_events (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  event_type text NOT NULL,
+  event_key text NOT NULL,
+  object_key text,
+  target_asset_id uuid,
+  target_version text,
+  source_canvas_id text REFERENCES canvases(id) ON DELETE SET NULL,
+  source_job_id uuid REFERENCES jobs(id) ON DELETE SET NULL,
+  payload_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+  processed_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT project_automation_events_type_check CHECK (
+    event_type IN ('shared_asset.version_published', 'project_task.converged', 'project_task.blocked')
+  ),
+  CONSTRAINT project_automation_events_key_check CHECK (
+    char_length(btrim(event_key)) BETWEEN 1 AND 256 AND event_key !~ '[[:cntrl:]]'
+  ),
+  UNIQUE (project_id, event_key)
+);
+CREATE INDEX project_automation_events_unprocessed_idx
+  ON project_automation_events (created_at ASC, id ASC)
+  WHERE processed_at IS NULL;
+CREATE INDEX project_automation_events_project_idx
+  ON project_automation_events (project_id, created_at DESC);
+CREATE INDEX project_automation_events_source_canvas_idx
+  ON project_automation_events (source_canvas_id)
+  WHERE source_canvas_id IS NOT NULL;
+CREATE INDEX project_automation_events_source_job_idx
+  ON project_automation_events (source_job_id)
+  WHERE source_job_id IS NOT NULL;
+
+CREATE OR REPLACE FUNCTION notify_project_automation_event() RETURNS trigger AS $$
+BEGIN
+  PERFORM pg_notify('deepsonar_automation', NEW.id::text);
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER project_automation_events_notify
+  AFTER INSERT ON project_automation_events
+  FOR EACH ROW
+  EXECUTE FUNCTION notify_project_automation_event();
+
+-- #1689：不可变触发回执表，承载双维度防重、跨规则共享交付单元去重、循环因果链与手动放行序号。
+CREATE TABLE project_automation_receipts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  rule_id uuid REFERENCES project_automation_rules(id) ON DELETE SET NULL,
+  rule_name_snapshot text NOT NULL,
+  trigger_kind text NOT NULL,
+  outcome text NOT NULL,
+  reason_code text,
+  reason_detail text,
+  schedule_slot timestamptz,
+  source_event_key text,
+  delivery_batch text,
+  object_key text,
+  target_asset_id uuid,
+  target_version text,
+  check_item_key text,
+  work_dedupe_key text,
+  manual_override_seq integer NOT NULL DEFAULT 0,
+  manual_override_reason text,
+  triggered_by text NOT NULL DEFAULT 'scheduler',
+  root_trigger_id uuid NOT NULL,
+  parent_receipt_id uuid REFERENCES project_automation_receipts(id) ON DELETE SET NULL,
+  trigger_depth integer NOT NULL DEFAULT 0,
+  ancestor_rule_ids jsonb NOT NULL DEFAULT '[]'::jsonb,
+  canvas_id text REFERENCES canvases(id) ON DELETE SET NULL,
+  job_id uuid REFERENCES jobs(id) ON DELETE SET NULL,
+  reused_receipt_id uuid REFERENCES project_automation_receipts(id) ON DELETE SET NULL,
+  source_payload_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT project_automation_receipts_trigger_kind_check CHECK (
+    trigger_kind IN ('schedule', 'event', 'manual_override')
+  ),
+  CONSTRAINT project_automation_receipts_outcome_check CHECK (
+    outcome IN ('created', 'deduplicated', 'skipped', 'blocked', 'missed_slot', 'failed')
+  ),
+  CONSTRAINT project_automation_receipts_override_seq_check CHECK (
+    manual_override_seq >= 0
+  ),
+  CONSTRAINT project_automation_receipts_depth_check CHECK (
+    trigger_depth >= 0
+  )
+);
+CREATE INDEX project_automation_receipts_project_time_idx
+  ON project_automation_receipts (project_id, created_at DESC, id DESC);
+CREATE INDEX project_automation_receipts_rule_time_idx
+  ON project_automation_receipts (rule_id, created_at DESC, id DESC)
+  WHERE rule_id IS NOT NULL;
+CREATE INDEX project_automation_receipts_canvas_idx
+  ON project_automation_receipts (canvas_id)
+  WHERE canvas_id IS NOT NULL;
+CREATE INDEX project_automation_receipts_job_idx
+  ON project_automation_receipts (job_id)
+  WHERE job_id IS NOT NULL;
+CREATE INDEX project_automation_receipts_root_chain_idx
+  ON project_automation_receipts (root_trigger_id, created_at ASC);
+CREATE INDEX project_automation_receipts_parent_idx
+  ON project_automation_receipts (parent_receipt_id)
+  WHERE parent_receipt_id IS NOT NULL;
+CREATE INDEX project_automation_receipts_reused_idx
+  ON project_automation_receipts (reused_receipt_id)
+  WHERE reused_receipt_id IS NOT NULL;
+
+-- 周期触发槽位并发/重启防重：仅限制同槽位建单一次，重复评估可写入 deduplicated 回执，跳过不占位，手动放行不冲突。
+CREATE UNIQUE INDEX project_automation_receipts_schedule_slot_created_uniq
+  ON project_automation_receipts (rule_id, schedule_slot)
+  WHERE rule_id IS NOT NULL
+    AND schedule_slot IS NOT NULL
+    AND manual_override_seq = 0
+    AND outcome = 'created';
+
+-- 周期触发错过槽位幂等去重：避免重启补扫对同一过期槽位重复写入 missed_slot。
+CREATE UNIQUE INDEX project_automation_receipts_schedule_slot_missed_uniq
+  ON project_automation_receipts (rule_id, schedule_slot)
+  WHERE rule_id IS NOT NULL
+    AND schedule_slot IS NOT NULL
+    AND manual_override_seq = 0
+    AND outcome = 'missed_slot';
+
+-- 事件触发同对象同版本（按交付批次与核对项区分）仅建单一次：跳过记录不占用建单资格。
+CREATE UNIQUE INDEX project_automation_receipts_event_target_created_uniq
+  ON project_automation_receipts (
+    rule_id,
+    project_id,
+    COALESCE(delivery_batch, ''),
+    object_key,
+    target_version,
+    COALESCE(check_item_key, '')
+  )
+  WHERE rule_id IS NOT NULL
+    AND trigger_kind = 'event'
+    AND object_key IS NOT NULL
+    AND target_version IS NOT NULL
+    AND manual_override_seq = 0
+    AND outcome = 'created';
+
+-- 通用来源事件键建单防重（含客户端手动放行幂等键查回）。
+CREATE UNIQUE INDEX project_automation_receipts_source_event_created_uniq
+  ON project_automation_receipts (rule_id, source_event_key)
+  WHERE rule_id IS NOT NULL
+    AND source_event_key IS NOT NULL
+    AND outcome = 'created';
+
+-- 跨规则共享交付单元建单防重：仅显式声明 shared_delivery_unit 的规则填充 work_dedupe_key。
+CREATE UNIQUE INDEX project_automation_receipts_shared_work_created_uniq
+  ON project_automation_receipts (project_id, work_dedupe_key)
+  WHERE work_dedupe_key IS NOT NULL
+    AND manual_override_seq = 0
+    AND outcome = 'created';
+
+-- 手动放行重跑序号单调唯一（保留历史回执不可变）。
+CREATE UNIQUE INDEX project_automation_receipts_manual_override_uniq
+  ON project_automation_receipts (rule_id, manual_override_seq)
+  WHERE rule_id IS NOT NULL AND manual_override_seq > 0;
 
 COMMIT;

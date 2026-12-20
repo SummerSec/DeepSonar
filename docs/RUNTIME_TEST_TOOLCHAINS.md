@@ -9,7 +9,7 @@ DeepSonar 把“读代码找问题”和“启动目标、发送请求、观察�
 | 场景 | Java | Python | Go | Rust |
 | --- | --- | --- | --- | --- |
 | 只读代码、读构建产物、Agent 自选启发式 | `deepsonar-audit`（git / ripgrep / binutils 等基础工具；不预装 SAST/密钥扫描器） | 同左 | 同左 | 同左 |
-| `test` 动态 PoC / 小服务 | Kali Test：Temurin JDK 8/11/17 + Maven 3.9.16 | Kali Test：Python 3.10–3.14 + `uv` | Kali Test：Go 编译器与运行时 | Kali Test：`rustc` + `cargo` |
+| `test` 动态 PoC / 小服务 | Kali Test：Temurin JDK 8/11/17 + Maven 3.10.3 | Kali Test：Python 3.10–3.14 + `uv` | Kali Test：Go 编译器与运行时 | Kali Test：`rustc` + `cargo` |
 | `verify` 动态复现 | 默认 Base；项目显式覆盖为可信动态镜像 | 同左 | 同左 | 同左 |
 | 多服务、数据库、Compose 全家桶 | 默认镜像均不保证；另行设计专项环境 | 同左 | 同左 | 同左 |
 
@@ -22,10 +22,10 @@ Base 刻意不包含 JDK、Maven、Go、Rust 和完整多版本 Python。Kali Te
 - 不在 Job 内用 `apt-get`、JDK/Maven 压缩包、SDKMAN、`./mvnw` 或其它 bootstrap fallback 安装或下载工具链。项目依赖是否可下载仍由冻结的 `DEEPSONAR_ALLOW_EGRESS` 决定。
 - 工具缺失时停止动态尝试；绑定目标 Finding 的普通补证 Worker 提交 `emit_fact.verification.outcome=inconclusive`，没有目标 Finding 的普通 Test 提交普通 Fact（title/description），不传 verification、不编造 finding_id。Verify 只消费证据，缺口通过 `mark_job_done(verdict=rework, missing_evidence=[...])` 提案，人工授权/凭据/业务判断阻塞通过 `mark_job_done(verdict=needs_human)`；Verify 不调用 `emit_fact` 或 `request_human`。普通 Worker 的人工阻塞才用带 reason 与显式 subject 的 `request_human`。不得用静态叙述冒充运行时结果。
 - OpenHarmony Test 的设备协议是官方 `hdc`（`list targets` / `shell` / `file send|recv` / `install` / `hilog` / `fport` / `tconn`）。无 target 时必须按上述角色边界报告缺口，禁止把主机构建日志或源码叙述写成设备结果。audit/fuzz 仍可使用主机 Clang/ASan/libFuzzer；不要把 gdb/strace 或 Kali 进程工具当成 OH 的设备协议。
-- OpenHarmony Fuzz 工具链核对基线（2026-11-01）：[镜像源码](<../deploy/Dockerfile.agent-openharmony-fuzz>)固定 Debian LLVM/compiler-rt `19.1.7`，AFL++ `4.32c` 从固定源码与 SHA-256 构建并使用同版 LLVM PCGUARD 插件；不能把 Debian 旧 AFL 的 LLVM 14 插件交给新版 Clang。默认 `clang`、`clang++`、`llvm-symbolizer` 和两个 [harness engine](<../deploy/openharmony-fuzz-build.sh>)使用匹配工具链，保留 PIE/ASLR 与 ASan/UBSan；镜像和 helper 在 AFL 编译期设置 `AFL_UBSAN_VERBOSE=1`，输出具体 UBSan 报告并终止，不以仅有 trap 信号代替诊断。不以关闭 sanitizer 或改为 non-PIE 规避启动故障。确切包版本、来源和编译器路径以镜像源码及 Actions 输出为准。
+- OpenHarmony Fuzz 工具链核对基线（2026-12-20）：[镜像源码](<../deploy/Dockerfile.agent-openharmony-fuzz>)固定 Debian LLVM/compiler-rt `19.1.7`，AFL++ `5.03c` 从固定源码与 SHA-256 构建并使用同版 LLVM PCGUARD 插件；不能把 Debian 旧 AFL 的 LLVM 14 插件交给新版 Clang。默认 `clang`、`clang++`、`llvm-symbolizer` 和两个 [harness engine](<../deploy/openharmony-fuzz-build.sh>)使用匹配工具链，保留 PIE/ASLR 与 ASan/UBSan；镜像和 helper 在 AFL 编译期设置 `AFL_UBSAN_VERBOSE=1`，输出具体 UBSan 报告并终止，不以仅有 trap 信号代替诊断。不以关闭 sanitizer 或改为 non-PIE 规避启动故障。确切包版本、来源和编译器路径以镜像源码及 Actions 输出为准。
 - 移动端专项镜像 `deepsonar-mobile`：Android 设备协议是官方 `adb`；iOS Linux 宿主是 `idevice_id` / `ideviceinstaller` / `iproxy`（无 Xcode/Simulator）；OpenHarmony 设备协议是官方 `hdc`（与 OH Test 同一 vendor 二进制），HAP 静态检查用 unzip + `pack.info` / `module.json`。
 
-  Android 静态检查：Java/Kotlin 用 JADX CLI、apktool、bundletool、apkeep、androguard、钉死的 `rust-asc`（rust_ASC v0.1.1：默认按需 `getclass`/`getmanifest`/`findrefs`，`droidasc` 为薄兼容入口，`droidasc-python` 显式选择 Python 回退；与 JADX 互补；禁止 `--gui` 和 MCP），以及 Agent 可调用的钉死 `apkcheckpack`（加固/SDK 指纹，不是平台扫描入口）；
+  Android 静态检查：Java/Kotlin 用 JADX CLI、apktool、bundletool、apkeep、androguard、钉死的 `rust-asc`（rust_ASC v0.1.2-post1：默认按需 `getclass`/`getmanifest`/`findrefs`，`droidasc` 为薄兼容入口，`droidasc-python` 显式选择 Python 回退；与 JADX 互补；禁止 `--gui` 和 MCP），以及 Agent 可调用的钉死 `apkcheckpack`（加固/SDK 指纹，不是平台扫描入口）；
 
   `.so` 用 `readelf`/`objdump`/`nm`、radare2 与 LIEF（`mobile-so.sh inspect`）。运行时插桩用 Frida/Objection 与 `/opt/deepsonar/frida-server`。
 
@@ -51,9 +51,9 @@ Base 刻意不包含 JDK、Maven、Go、Rust 和完整多版本 Python。Kali Te
 
 ## ASC 默认实现与验证边界（#754）
 
-`rust-asc` 默认使用 [rust_ASC v0.1.1](https://github.com/MG1937/rust_ASC/tree/236dd096669c99eb30f6e1af0b24e668eff55dd5)，源码固定为 `236dd096669c99eb30f6e1af0b24e668eff55dd5`；构建固定 submodule 与 Cargo.lock，并使用 `--no-default-features` 禁用上游默认 MCP。`droidasc` 提供 CLI 兼容入口，将 `--threads` 映射到 Rust 的 `--thread`，并将顶层 `--help` 转为上游成功的无参数帮助（子命令帮助仍保留上游退出码 1）；分析命令的真实失败不得被忽略。
+`rust-asc` 默认使用 [rust_ASC v0.1.2-post1](https://github.com/MG1937/rust_ASC/tree/0daddfb832b24bd0e43e76a9365eab4673db0cec)，源码固定为 `0daddfb832b24bd0e43e76a9365eab4673db0cec`；构建固定 submodule 与 Cargo.lock，并使用 `--no-default-features` 禁用上游默认 MCP。`droidasc` 提供 CLI 兼容入口，将 `--threads` 映射到 Rust 的 `--thread`，并将顶层 `--help` 转为上游成功的无参数帮助（子命令帮助仍保留上游退出码 1）；分析命令的真实失败不得被忽略。
 
-`droidasc-python` 显式调用保留的 Python Droid ASC `0.1.1.post1`。Rust 失败后不自动重跑 Python；Agent 若需要回退，应明确记录所选实现、版本、APK 哈希、参数、stdout/stderr、退出码与输出文件。JADX、apktool 继续承担完整反编译及资源/smali 工作。Python 仍供 Frida、Objection、androguard、LIEF 等工具使用，本次迁移不意味着可移除全部 Python。
+`droidasc-python` 显式调用保留的 Python Droid ASC `0.1.2.post6`。Rust 失败后不自动重跑 Python；Agent 若需要回退，应明确记录所选实现、版本、APK 哈希、参数、stdout/stderr、退出码与输出文件。JADX、apktool 继续承担完整反编译及资源/smali 工作。Python 仍供 Frida、Objection、androguard、LIEF 等工具使用，本次迁移不意味着可移除全部 Python。
 
 实现契约与验收证据分开：`--help` 或 mock 通过不证明 APK 兼容。需用已获许可的 fixture 验证 Manifest、类查询、引用搜索、模糊匹配、文件输出、多 DEX、无结果、非法类名和损坏文件，并逐项保留输出和退出码。amd64/arm64 的构建与实际运行应分别报告，QEMU 运行不能标为原生运行；[已记录的验收证据](../agent-harness/fixtures/asc/validation.md)覆盖最终 amd64 和 arm64（QEMU）镜像，各通过 59 次真实命令检查；不代表原生 arm64、复杂 APK 的普遍兼容或性能提升已验证。
 

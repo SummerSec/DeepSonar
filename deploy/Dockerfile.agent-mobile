@@ -5,13 +5,13 @@
 # OpenHarmony：HAP 静态检查 + 官方 hdc（不烘焙完整 SDK / DevEco）
 # 不预装 jadx-gui、MobSF、Burp、mitmproxy、IDA、Ghidra、决策扫描器或第三方 MCP/GUI。
 ARG BASE_IMAGE=deepsonar-base:local
-ARG JDK17_IMAGE=eclipse-temurin:17-jdk@sha256:068a8f9ae4b74d9a20de3ecca771ba1a6437f1d7a8a8ad6deaf9dbdd2274397a
+ARG JDK17_IMAGE=eclipse-temurin:17-jdk@sha256:1d0ac6d98a063ae0e3971141faa815077dbf7a76aff7759fd1123d7256307ca9
 
 # Target-platform build; no MCP dependencies or Rust toolchain in runtime.
-FROM rust:1.94.0-bookworm@sha256:365468470075493dc4583f47387001854321c5a8583ea9604b297e67f01c5a4f AS asc-builder
-ARG RUST_ASC_COMMIT=236dd096669c99eb30f6e1af0b24e668eff55dd5
-ARG RADGUARD_COMMIT=290de20c925c4a2c7642b1a63c9997185a06e130
-ARG RUST_ASC_LOCK_SHA256=06052ead70d1b755306a048fcbfa664cd0da789d6edb5f982f4a013cb3ca0293
+FROM rust:1.100.1-bookworm@sha256:06c6f058ead65e977c85a8efe6896e543d0785db44c185831733b58ec74084cd AS asc-builder
+ARG RUST_ASC_COMMIT=0daddfb832b24bd0e43e76a9365eab4673db0cec
+ARG RADGUARD_COMMIT=752dfd1106715db6df5f2746dcfea9b47bbb899e
+ARG RUST_ASC_LOCK_SHA256=e54cc2453384624f2d646fa4c104dc0c86e34dddee8918aa0b61d17f2b9f1a32
 RUN git clone https://github.com/MG1937/rust_ASC.git /src/rust_ASC && \
     cd /src/rust_ASC && git checkout "$RUST_ASC_COMMIT" && \
     test "$(git rev-parse HEAD)" = "$RUST_ASC_COMMIT" && \
@@ -25,44 +25,45 @@ FROM ${BASE_IMAGE} AS runtime-rootfs
 
 USER root
 ARG TARGETARCH
-ARG JADX_VERSION=1.5.6
-ARG JADX_URL=https://github.com/skylot/jadx/releases/download/v1.5.6/jadx-1.5.6.zip
-ARG JADX_SHA256=545ea2be9c242511bc145755cf4bda2485ade42966e096f8b4d3da2a230e8974
+ARG JADX_VERSION=1.5.7
+ARG JADX_URL=https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip
+ARG JADX_SHA256=1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3
 ARG APKTOOL_VERSION=3.0.3
 ARG APKTOOL_URL=https://github.com/iBotPeaches/Apktool/releases/download/v3.0.3/apktool_3.0.3.jar
 ARG APKTOOL_SHA256=dbf930b076c6b9be08d57c449cacefc3bdd6b71ebd59b3066fc0e1f5b14f9423
 ARG BUNDLETOOL_VERSION=1.18.3
 ARG BUNDLETOOL_URL=https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar
 ARG BUNDLETOOL_SHA256=a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29
+# apkeep 1.1.0 official linux-gnu binaries require GLIBC_2.38 (> Debian 12 GLIBC_2.36) and ship no musl asset; stay on 1.0.0.
 ARG APKEEP_VERSION=1.0.0
 ARG APKEEP_AMD64_SHA256=a23579a3ba366d25a6d69848189b983d65662f4ecf4b9e11e16510811659de4e
 ARG APKEEP_ARM64_SHA256=5410acebd1b69427adcf98ccfdda6fa4dd3201e0540e5e2c01037b68e0a84049
-ARG PLATFORM_TOOLS_VERSION=36.0.0
-ARG PLATFORM_TOOLS_URL=https://dl.google.com/android/repository/platform-tools_r36.0.0-linux.zip
-ARG PLATFORM_TOOLS_SHA256=0ead642c943ffe79701fccca8f5f1c69c4ce4f43df2eefee553f6ccb27cbfbe8
+ARG PLATFORM_TOOLS_VERSION=37.0.4
+ARG PLATFORM_TOOLS_URL=https://dl.google.com/android/repository/platform-tools_r37.0.4-linux.zip
+ARG PLATFORM_TOOLS_SHA256=dc3b78d8707b2163a510bc6a4715315e7735df71282d5112544fceeb96ad9ec8
 ARG HDC_VERSION=3.2.0b
 ARG HDC_SHA256=a72d26110eb6af8391c74325183b419c28355027ce9d68fcc528437fdf21eb6e
 ARG HDC_LIBUSB_SHARED_SHA256=431e69ebe2f87ac693c3dae032ec82baa3196b9d403139ae9775ccbaf9227887
-ARG UV_VERSION=0.11.32
-ARG UV_AMD64_SHA256=aab924fd522efd06f1c5f3b93a243864fc453132c94b2dc49f1371b528a4b967
-ARG UV_ARM64_SHA256=4d4fa08d95b06642e5800df6a22bd71455f23f988269e18da2847971d8c0bf31
+ARG UV_VERSION=0.14.0
+ARG UV_AMD64_SHA256=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
+ARG UV_ARM64_SHA256=8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef
 ARG PYTHON_VERSION=3.12.13
-ARG FRIDA_TOOLS_VERSION=14.10.4
+ARG FRIDA_TOOLS_VERSION=14.13.2
 ARG OBJECTION_VERSION=1.12.5
 ARG ANDROGUARD_VERSION=4.1.4
-ARG DROIDASC_VERSION=0.1.1.post1
+ARG DROIDASC_VERSION=0.1.2.post6
 ARG LIEF_VERSION=1.0.0
 ARG BINUTILS_VERSION=2.40-2
-ARG RADARE2_VERSION=6.2.0
-ARG RADARE2_AMD64_SHA256=eb82324e83315887fbee6f5d8632c982c593e056a87180f1bec5ccb06c463aeb
-ARG RADARE2_ARM64_SHA256=e866525e9874588d478d536cca38cf9a7562896725efb4119b886101fd93f1ec
+ARG RADARE2_VERSION=6.2.6
+ARG RADARE2_AMD64_SHA256=0dddf90e217e38a6a658881b9ec7e217198487c75b7f82a332b3cbd30834636f
+ARG RADARE2_ARM64_SHA256=527a8c8a970d5d5013d46ba20d50ef884e33650285c9b3ced64f225b87b7573d
 ARG APKCHECKPACK_VERSION=20260618
 ARG APKCHECKPACK_URL=https://github.com/moyuwa/ApkCheckPack/releases/download/20260618/ApkCheckPack_linux_amd64
 ARG APKCHECKPACK_SHA256=c045efb53ca016c047e0efd0dffbdaa56508585a9aaaedfd9abe4336a12c697b
-ARG FRIDA_SERVER_VERSION=17.17.0
-ARG FRIDA_SERVER_ARM_SHA256=a102c7f83fce8089394c3cc9a05812c841e8f254a80bcf7162280d7c1cbea208
-ARG FRIDA_SERVER_ARM64_SHA256=09d1fad867b27d69562a79289f4c412e85867f5d38ab72877036ed35e4223021
-ARG FRIDA_SERVER_X64_SHA256=5f0671fbeaee0b1ee66b1536c3eae966d58765b7e3954ea49932e5931e43bd6c
+ARG FRIDA_SERVER_VERSION=17.32.1
+ARG FRIDA_SERVER_ARM_SHA256=76694e10a8b5213e0241fcaa0f196dccbb0b519b367bab60b3d17fae99b5f596
+ARG FRIDA_SERVER_ARM64_SHA256=c417116ac5903bc8c0e5941abe43d5d88bf86f61837ee3c8c78b1c743c54c276
+ARG FRIDA_SERVER_X64_SHA256=8f3ae0a4218fb02122ff5a193597d65c301538010ecceaa30b6e2a342c6dd2bb
 
 COPY --from=jdk17 /opt/java/openjdk /opt/deepsonar/jdks/17
 COPY --from=asc-builder /src/rust_ASC/target/release/rust_ASC /opt/deepsonar/rust-asc/rust_ASC
@@ -224,7 +225,7 @@ RUN set -eux; \
   done; \
   if ! getent group deepsonar >/dev/null; then groupadd --gid 1001 deepsonar; fi; \
   if ! id deepsonar >/dev/null 2>&1; then useradd --uid 1001 --gid deepsonar --create-home --shell /bin/bash deepsonar; fi; \
-  node -e 'const fs=require("node:fs"); const m={contract:"deepsonar.runtime.contract/v1",toolset:"mobile",imageKey:"deepsonar-mobile",project_opt_in:true,asc:{implementation:"rust_ASC",version:"0.1.1",commit:"236dd096669c99eb30f6e1af0b24e668eff55dd5",radguard_commit:"290de20c925c4a2c7642b1a63c9997185a06e130",cargo_lock_sha256:"06052ead70d1b755306a048fcbfa664cd0da789d6edb5f982f4a013cb3ca0293",cli_only:true,default:"rust-asc",compatibility:"droidasc",python_fallback:"droidasc-python",python_version:"0.1.1.post1"},tools:["java","jadx","apktool","bundletool","apkeep","androguard","rust-asc","droidasc","droidasc-python","apkcheckpack","readelf","objdump","r2","adb","hdc","idevice_id","ideviceinstaller","plistutil","iproxy","frida","objection","jq","unzip","node","pi"],device:{android:{protocol:"adb",binary:"/opt/deepsonar/platform-tools/adb",wrapper:"/opt/deepsonar/bin/adb",companion:["frida-server-android-arm","frida-server-android-arm64","frida-server-android-x86_64"],commands:["devices","shell","push","pull","install","forward","reverse"]},ios:{protocol:"usbmuxd",commands:["idevice_id","ideviceinstaller","plistutil","iproxy"]},openharmony:{protocol:"hdc",binary:"/opt/deepsonar/hdc/hdc",wrapper:"/opt/deepsonar/bin/hdc",companion:["libusb_shared.so"],commands:["list targets","shell","file send","file recv","install","hilog","fport","tconn"]}},entrypoints:{check:"/opt/deepsonar/bin/mobile-env.sh",adb:"/opt/deepsonar/bin/mobile-adb.sh",hdc:"/opt/deepsonar/bin/mobile-hdc.sh",ios:"/opt/deepsonar/bin/mobile-ios.sh",hap:"/opt/deepsonar/bin/mobile-hap.sh",so:"/opt/deepsonar/bin/mobile-so.sh"}}; fs.writeFileSync("/opt/deepsonar/tool-manifest.json",JSON.stringify(m,null,2)+"\n")'; \
+  node -e 'const fs=require("node:fs"); const m={contract:"deepsonar.runtime.contract/v1",toolset:"mobile",imageKey:"deepsonar-mobile",project_opt_in:true,asc:{implementation:"rust_ASC",version:"0.1.2-post1",commit:"0daddfb832b24bd0e43e76a9365eab4673db0cec",radguard_commit:"752dfd1106715db6df5f2746dcfea9b47bbb899e",cargo_lock_sha256:"e54cc2453384624f2d646fa4c104dc0c86e34dddee8918aa0b61d17f2b9f1a32",cli_only:true,default:"rust-asc",compatibility:"droidasc",python_fallback:"droidasc-python",python_version:"0.1.2.post6"},tools:["java","jadx","apktool","bundletool","apkeep","androguard","rust-asc","droidasc","droidasc-python","apkcheckpack","readelf","objdump","r2","adb","hdc","idevice_id","ideviceinstaller","plistutil","iproxy","frida","objection","jq","unzip","node","pi"],device:{android:{protocol:"adb",binary:"/opt/deepsonar/platform-tools/adb",wrapper:"/opt/deepsonar/bin/adb",companion:["frida-server-android-arm","frida-server-android-arm64","frida-server-android-x86_64"],commands:["devices","shell","push","pull","install","forward","reverse"]},ios:{protocol:"usbmuxd",commands:["idevice_id","ideviceinstaller","plistutil","iproxy"]},openharmony:{protocol:"hdc",binary:"/opt/deepsonar/hdc/hdc",wrapper:"/opt/deepsonar/bin/hdc",companion:["libusb_shared.so"],commands:["list targets","shell","file send","file recv","install","hilog","fport","tconn"]}},entrypoints:{check:"/opt/deepsonar/bin/mobile-env.sh",adb:"/opt/deepsonar/bin/mobile-adb.sh",hdc:"/opt/deepsonar/bin/mobile-hdc.sh",ios:"/opt/deepsonar/bin/mobile-ios.sh",hap:"/opt/deepsonar/bin/mobile-hap.sh",so:"/opt/deepsonar/bin/mobile-so.sh"}}; fs.writeFileSync("/opt/deepsonar/tool-manifest.json",JSON.stringify(m,null,2)+"\n")'; \
   chown -R deepsonar:deepsonar /opt/deepsonar /workspace; \
   PATH="/opt/deepsonar/bin:/opt/deepsonar/jdks/17/bin:$PATH" /opt/deepsonar/bin/mobile-env.sh --check
 

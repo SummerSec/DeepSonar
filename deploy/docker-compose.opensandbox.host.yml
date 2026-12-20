@@ -31,7 +31,7 @@ services:
       retries: 20
 
   silo:
-    image: ${SILO_IMAGE:-docker.io/pgsty/silo:RELEASE.2026-08-06T00-00-00Z}
+    image: ${SILO_IMAGE:-docker.io/pgsty/silo:RELEASE.2026-12-16T00-00-00Z}
     command:
       - server
       - /data
@@ -53,7 +53,7 @@ services:
       retries: 20
 
   silo-init:
-    image: ${SILO_IMAGE:-docker.io/pgsty/silo:RELEASE.2026-08-06T00-00-00Z}
+    image: ${SILO_IMAGE:-docker.io/pgsty/silo:RELEASE.2026-12-16T00-00-00Z}
     restart: "no"
     network_mode: host
     entrypoint: ["/bin/sh", "-c"]

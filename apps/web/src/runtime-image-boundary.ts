@@ -39,7 +39,7 @@ const OFFICIAL_RUNTIME_IMAGE_BOUNDARIES: Readonly<Record<string, RuntimeImageBou
     not_included: "MobSF/GUI/Ghidra/IDA/DevEco/MCP；禁止 droidasc --gui",
   },
   "deepsonar-reverse": {
-    toolset: "REA CLI 6.4.0 + Ghidra 12.1.4 + JDK 21",
+    toolset: "REA CLI 7.2.0 + Ghidra 12.2 + JDK 25",
     not_included: "MCP、常驻 REA、Hopper/IDA、动态调试；非全局默认",
   },
   "deepsonar-kali-minimal": {

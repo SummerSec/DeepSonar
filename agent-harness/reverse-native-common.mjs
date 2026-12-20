@@ -47,15 +47,15 @@ export function ghidraProfile(evidence) {
   let profile = evidence.analysis_profile;
   while (profile?.provider?.id === 'rea-workflow') profile = profile.parameters?.upstream_analysis_profile;
   assert.equal(profile?.provider?.id, 'ghidra', 'deep evidence must bind Ghidra');
-  assert.equal(profile.provider.version, '12.1.4', 'Ghidra evidence version mismatch');
+  assert.equal(profile.provider.version, '12.2', 'Ghidra evidence version mismatch');
   return profile;
 }
 export function assertEvidence(evidence, { operation, sample, evidenceSchema }) {
   const result = evidenceSchema.safeParse(evidence);
   assert(result.success, `invalid REA Evidence: ${result.error?.message}`);
   assert.equal(evidence.operation, operation);
-  assert.equal(evidence.subject?.digest?.sha256, sample.sha256, 'Evidence artifact hash mismatch');
-  assert.equal(evidence.subject?.format, sample.format);
+  assert.equal(evidence.subject?.identity?.sha256, sample.sha256, 'Evidence artifact hash mismatch');
+  assert.equal(evidence.subject?.identity?.format, sample.format);
   ghidraProfile(evidence);
   return evidence.normalized_result;
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# rust_ASC v0.1.1 CLI adapter. Never fall back after a Rust failure.
+# rust_ASC v0.1.2-post1 CLI adapter. Never fall back after a Rust failure.
 set -euo pipefail
 binary="${RUST_ASC_BIN:-/opt/deepsonar/rust-asc/rust_ASC}"
 if [[ ! -x "$binary" ]]; then
@@ -13,7 +13,7 @@ if [[ $# == 0 || ( $# == 1 && ( "$1" == --help || "$1" == -h ) ) ]]; then
 fi
 if [[ $# == 1 && "$1" == --version ]]; then
   "$binary" >/dev/null
-  echo 'rust_ASC v0.1.1 (236dd096669c99eb30f6e1af0b24e668eff55dd5; CLI-only; DeepSonar adapter)'
+  echo 'rust_ASC v0.1.2-post1 (0daddfb832b24bd0e43e76a9365eab4673db0cec; CLI-only; DeepSonar adapter)'
   exit 0
 fi
 # Translate the documented Python spelling, preserving argument boundaries,

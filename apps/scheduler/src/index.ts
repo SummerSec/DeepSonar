@@ -5,9 +5,10 @@ import { createPlatformMaintenanceGate, registerPlatformMaintenanceGuard, type P
 import Fastify from "fastify";
 import websocket from "@fastify/websocket";
 import { getSharedAssetBlobStore } from "./blob-store/index.js";
-import { config, managesHostDockerRuntime } from "./config.js";
+import { buildTrustProxyOption, config, managesHostDockerRuntime } from "./config.js";
 import { migrate, sql, SCHEMA_VERSION } from "./db.js";
 import { drainInFlight, kickDispatcher, startDispatcher } from "./dispatcher.js";
+import { startDeliveryAutomationWorker } from "./domains/delivery-automation/worker.js";
 import { startReaper } from "./reaper.js";
 import { reconcileOnBoot } from "./reconcile.js";
 import { DEFAULT_EFFECT_RECONCILE_LIMIT, startEffectReconcileLoop } from "./effect-reconcile-loop.js";
@@ -108,6 +109,7 @@ async function main() {
         if (dispatcherRuntimeStatus().enabled) kickDispatcher();
       }) : () => {});
       registerStop(startDispatcher());
+      registerStop(startDeliveryAutomationWorker());
       markDispatcherEnabled(true);
     },
   });
@@ -145,7 +147,7 @@ async function main() {
 
   const app = Fastify({
     logger: { level: "info" },
-    trustProxy: config.http.trustProxyHops > 0 ? config.http.trustProxyHops : false,
+    trustProxy: buildTrustProxyOption(config.http.trustProxyHops),
   });
   registerPlatformMaintenanceGuard(app, maintenance, identity.version);
   await app.register(websocket);

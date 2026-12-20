@@ -40,13 +40,13 @@ if (config.contract !== "deepsonar.runtime.contract/v1") fail("contract drift");
 if (config.project_opt_in !== true) fail("must remain project_opt_in");
 if (config.platforms?.join(",") !== "linux/amd64,linux/arm64") fail("must declare amd64+arm64");
 if (config.toolsets?.reverse?.imageKey !== "deepsonar-reverse") fail("imageKey drift");
-if (config.downloads?.ghidra?.version !== "12.1.4") fail("Ghidra pin drift");
-if (config.downloads?.ghidra?.assets?.all?.sha256 !== "ddac49f903da9d5bac833e5cc79395098b9c33cfd3279be5f31bd00387d2d4db") {
+if (config.downloads?.ghidra?.version !== "12.2") fail("Ghidra pin drift");
+if (config.downloads?.ghidra?.assets?.all?.sha256 !== "2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67") {
   fail("Ghidra sha256 drift");
 }
-if (config.managed?.npm?.["rea-agents"]?.version !== "6.4.0") fail("rea-agents version drift");
-if (config.managed?.npm?.["rea-agents"]?.gitHead !== "a56f7bb668ab23fec8d33f7af353ac7ed2fe1895") fail("rea-agents gitHead drift");
-if (config.managed?.npm?.["rea-agents"]?.integrity !== "sha512-Vj1zWfSlna5bphGoaoI/TcVBuYvze9u+OyPC3Shz8YkBqaCTqB4COnnRoX7XDwMpwI24ZlFEel2yEj0k8LTWEQ==") {
+if (config.managed?.npm?.["rea-agents"]?.version !== "7.2.0") fail("rea-agents version drift");
+if (config.managed?.npm?.["rea-agents"]?.releaseCommit !== "b945c9c83362fc49e12082378d09f77b2a386544") fail("rea-agents releaseCommit drift");
+if (config.managed?.npm?.["rea-agents"]?.integrity !== "sha512-cI5q3PhNHIhvpKtY3tqkIDcdfo79S2gcM3xtzzkkz1YYqEyfk7uvu20niLCqvMqyS4Eel03cEfxzg3xj8Ku4pg==") {
   fail("rea-agents integrity drift");
 }
 if (config.skill?.content_hash !== skillHash) {
@@ -62,12 +62,12 @@ if (!skillBody.includes("binary.rea.cli")) fail("skill must reference binary.rea
 for (const required of [
   "ARG BASE_IMAGE=deepsonar-base:local",
   "FROM ${BASE_IMAGE}",
-  "REA_AGENTS_VERSION=6.4.0",
-  "REA_AGENTS_GIT_HEAD=a56f7bb668ab23fec8d33f7af353ac7ed2fe1895",
-  "GHIDRA_VERSION=12.1.4",
-  "ddac49f903da9d5bac833e5cc79395098b9c33cfd3279be5f31bd00387d2d4db",
-  "eclipse-temurin:21-jdk@sha256:3e3c176ffed168beb42c607be9bc1639b466cf00261a0fb04425562c9d0c5c2b",
-  "NODE_MIN_VERSION=22.19.0",
+  "REA_AGENTS_VERSION=7.2.0",
+  "REA_AGENTS_RELEASE_COMMIT=b945c9c83362fc49e12082378d09f77b2a386544",
+  "GHIDRA_VERSION=12.2",
+  "2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67",
+  "eclipse-temurin:25-jdk@sha256:a3004be8af9de358fb952d3535a3c3475d16d32430b9dff29f91a6fb8f9c8677",
+  "NODE_MIN_VERSION=22.23.4",
   "GHIDRA_INSTALL_DIR",
   "USER deepsonar",
   'io.deepsonar.image-key="deepsonar-reverse"',
@@ -81,8 +81,8 @@ for (const required of [
 if (!dockerfile.includes("npm view rea-agents@${REA_AGENTS_VERSION} dist.integrity")) {
   fail("Dockerfile must verify npm integrity");
 }
-if (!dockerfile.includes("npm view rea-agents@${REA_AGENTS_VERSION} gitHead")) {
-  fail("Dockerfile must verify gitHead");
+if (!dockerfile.includes('--integrity "$rea_tarball" "$REA_AGENTS_INTEGRITY"')) {
+  fail("Dockerfile must verify downloaded tarball integrity");
 }
 if (dockerfile.includes("MCP") && dockerfile.toLowerCase().includes("install mcp")) {
   fail("Dockerfile must not install MCP");
@@ -107,7 +107,7 @@ for (const path of [config.validation?.workflow, config.validation?.image_smoke,
   "agent-harness/rea-runtime/package.json", "agent-harness/rea-runtime/package-lock.json"]) {
   if (!path || !existsSync(resolve(root, path))) fail(`missing native validation input: ${path}`);
 }
-if (config.managed.node.engines !== "^22.19.0 || ^24.11.0 || >=26.0.0") fail("Node engines drift");
+if (config.managed.node.engines !== "^22.23.4 || ^24.22.1 || >=26.12.1") fail("Node engines drift");
 if (config.toolsets.reverse.job_resource_recommendation.ghidra_headless_maxmem !== "1536m") fail("production heap limit drift");
 const workflow = readFileSync(resolve(root, config.validation.workflow), "utf8");
 for (const required of ["ubuntu-24.04-arm", "reverse-native-smoke.mjs", "pnpm ci:integration:rea-job", "if: ${{ always() }}"]) {

@@ -33,7 +33,7 @@ const IMMUTABLE_OCI_REF_RE = new RegExp(
 );
 
 export const DEFAULT_SHARED_ASSETS_HELPER_IMAGE =
-  "docker.io/library/busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23";
+  "docker.io/library/busybox@sha256:d08c8fa1bd2ff48a2e28bab531d5076edf66eed42730a526557206210ebe529c";
 
 /** Docker CLI 超时与普通命令失败使用稳定、可观测的错误类别区分。 */
 export class DockerCommandTimeoutError extends Error {

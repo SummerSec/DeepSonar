@@ -80,6 +80,14 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 非 Finding 交付与执行观察的实现边界见[任务执行结果评审](../TASK_RESULT_REVIEW.md)：通过既有 Fact Artifact 表达 delivery/negative_result/blocked/not_executed，声明种类与判据满足分离；工程任务不得被迫生成漏洞 Finding，阻塞和未执行不计成果。该扩展已接严格声明、恰好一个 Finding/Fact subject 的评审请求、宿主来源绑定和报告投影；失败 Job 的声明仍可显示缺口，不贡献正向成果。来源/评审/报告共享[证据预算](../../apps/scheduler/src/domains/plan-protocol/criterion-evidence.ts)，超限 fail closed；实际验收见 PR，不自动改变 #775 的完成 authority。
 
+### FR-TASK-009 服务端交付自动化触发规则与只读基线交付摘要
+
+- **规范要求**：系统必须在服务端支持周期（Cron + IANA 时区 + misfire 宽限窗口不补发历史槽位）与事件（共享资产版本发布、任务收敛/阻塞）两类确定性触发规则，经 PostgreSQL 持久事件盒、`pg_notify('deepsonar_automation')` 与低频补扫驱动。外部前置探测与模板实时重验（目标授权、角色快照、已准入镜像摘要、项目配额）必须在数据库事务外完成；触发回执、去重占位、画布与入口 `hub_reason` Job 必须在同一 PostgreSQL 事务内原子提交，任一失败全事务回滚且不留孤立画布。规则必须默认阻止自动任务级联触发并阻断循环与预算超限；缺材料跳过不得占用后续就绪建单资格；人工显式放行重跑必须保留历史回执不可变。只读交付摘要必须将材料版本核对（区分符合基线、版本不符、对象不符、历史无版本未核实与基线未声明未核实，不以目录最新版代填）与独立交付判据（区分已验收、证据不足、不满足、待人工决定、进行中）正交分离，聚合共同平台阻塞并在平台恢复后区分已恢复推进与仍受阻任务，严格遵守 `project-scope.ts` 权限隔离且零写操作。
+- **决策来源**：#1689 事件与周期驱动的项目交付自动化（Phase 1 与 Phase 2 收敛共识）；不新增大模型管家、跨项目调度器、Project Hub 或独立 RBAC。
+- **实现状态**：as-built（Phase 1 与 Phase 2 已接线）；Phase 3 跨任务语义对照实验与 Phase 4 独立 RBAC 跨项目撤权留作后续。
+- **代码入口**：[交付契约](../../packages/shared-types/src/task-contract.ts)、[自动化契约](../../packages/shared-types/src/delivery-automation.ts)、[交付自动化域](../../apps/scheduler/src/domains/delivery-automation/)、[专题文档](../DELIVERY_AUTOMATION.md)、[前端核对与规则面板](../../apps/web/src/components/delivery-automation/)。
+- **验证证据**：`pnpm ci:unit:delivery-automation`、`pnpm ci:integration:delivery-automation`、`pnpm ci:unit:web-facts`、`pnpm ci:unit:scheduler-characterization`、`pnpm ci:unit:docs-freshness`。
+
 ### FR-HUB-001 Scheduler 派生 Hub Job
 
 - **规范要求**：系统必须由 Scheduler 在 Canvas 锁边界内派生 `hub_reason` Job；同一 Canvas 同时最多一个活跃 Hub。`verify_finding` 与 `report` 必须由 Scheduler 从 `finalizeJob`/画布状态派生，不得由 Hub Intent 直接扮演或改变收敛状态。

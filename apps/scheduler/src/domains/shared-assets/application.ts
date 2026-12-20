@@ -6,6 +6,7 @@ import {
 } from "../../blob-store/index.js";
 import { config } from "../../config.js";
 import { sql } from "../../db.js";
+import { emitSharedAssetVersionPublishedInTx } from "../delivery-automation/events.js";
 import { SHARED_ASSETS_READONLY_ROOT } from "./catalog.js";
 
 export type SharedAssetScope = "platform" | "project" | "finding";
@@ -239,6 +240,15 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
       })} RETURNING *`;
       const finalLabels = existing ? (input.labels ?? existing.labels_json ?? {}) : (input.labels ?? {});
       if (existing) await tx`UPDATE shared_assets SET current_version=${version}, labels_json=${tx.json(finalLabels)} WHERE id=${asset.id}`;
+      await emitSharedAssetVersionPublishedInTx(tx as unknown as typeof sql, {
+        projectId: (asset.project_id as string | null) ?? input.projectId ?? null,
+        assetId: String(asset.id),
+        logicalKey: key,
+        version,
+        origin: input.origin,
+        actor: input.actor,
+        jobId: input.jobId ?? null,
+      });
       return {
         ...asset,
         labels_json: finalLabels,
@@ -428,6 +438,15 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
       UPDATE shared_assets SET current_version=${nextVersion}, labels_json=${tx.json(nextLabels)}
       WHERE id=${existing.id}
       RETURNING *`;
+    await emitSharedAssetVersionPublishedInTx(tx as unknown as typeof sql, {
+      projectId: (existing.project_id as string | null) ?? null,
+      assetId: String(existing.id),
+      logicalKey: String(existing.logical_key),
+      version: nextVersion,
+      origin: "human",
+      actor: input.actor,
+      jobId: null,
+    });
     const payload: Record<string, unknown> = {
       ...updated,
       current_version: nextVersion,

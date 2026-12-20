@@ -8,6 +8,7 @@ import type { RealAgentResult } from "@deepsonar/runtime-sandbox";
 // Only transport/storage boundaries are replaced. executeReal and the registry
 // retain their production semantic state, validation and terminal selection.
 const runtime = await import("@deepsonar/runtime-sandbox");
+const productionRunRealAgent = runtime.runRealAgent;
 const database = await import("./db.js");
 const { DEFAULT_FINDING_PROTOCOL } = await import("./finding-protocol.js");
 const { config } = await import("./config.js");
@@ -29,7 +30,7 @@ const snapshot = {
 };
 const job = { id: jobId, project_id: projectId, canvas_id: canvasId, sandbox_id: "offline-sandbox",
   payload_json: {}, agent_snapshot_json: snapshot };
-let scenario: () => Promise<void | RealAgentResult>;
+let scenario: (runnerOptions: Parameters<typeof runtime.runRealAgent>[1]) => Promise<void | RealAgentResult>;
 let preflight: (type: string) => Promise<void> = async () => {};
 let events: EventEnvelopeInput[] = [];
 let runnerCalls = 0;
@@ -150,6 +151,7 @@ mock.module(new URL("./evidence.js", import.meta.url), { namedExports: { ...evid
     attemptId = attemptId;
     setSession() {}
     async appendNormalized(event: Record<string, unknown>) { diagnosticRows.push(event); return diagnosticRows.length; }
+    async appendNormalizedPersisted(event: Record<string, unknown>) { diagnosticRows.push(event); return { seq: diagnosticRows.length, event }; }
     async finalize() { return { uri: "offline:transcript" }; }
   },
 } });
@@ -171,7 +173,7 @@ mock.module("@deepsonar/runtime-sandbox", { namedExports: { ...runtime,
         return bytes;
       },
     } as Parameters<NonNullable<typeof options.onRunReady>>[0]);
-    try { return await scenario() ?? { text: "", files: {} }; } finally {
+    try { return await scenario(options) ?? { text: "", files: {} }; } finally {
       if (omitRunnerDispose) assert.ok(listRuntimeHandlers(jobId).length > 0, "handler remains live before executor fallback cleanup");
       else if (typeof dispose === "function") await dispose();
       else await dispose?.dispose();
@@ -193,6 +195,8 @@ export function call(operationId: string, input: unknown, options: Partial<Platf
 export function terminalEvents() { return events.filter(event => ["human", "done", "hub_decision"].includes(event.type)); }
 export function terminalBundleCalls() { return bundleCalls; }
 export function completionDiagnosticEvidence() { return diagnosticRows.filter(row => row.type === "run.completion_diagnostic"); }
+export function runtimeDiagnosticEvidence() { return diagnosticRows.filter(row => row.type === "runtime.diagnostic"); }
+export const runProductionRealAgent = productionRunRealAgent;
 export function setSharedAssetPublication(options: { source?: string; error?: Error; readError?: Error;
   result?: Record<string, unknown>; current?: boolean; attemptCurrent?: boolean;
   beforePublish?: () => Promise<void>; afterRead?: () => Promise<void> }) {
@@ -208,7 +212,7 @@ export async function sharedAssetControlApp() {
   const app = Fastify(); registerPlatformControlRoutes(app);
   return { app, clearCache: clearPlatformApiIdempotencyCache };
 }
-export async function runExecutor(act: () => Promise<void | RealAgentResult>, roleKind = "role", skipRunnerDispose = false,
+export async function runExecutor(act: (runnerOptions: Parameters<typeof runtime.runRealAgent>[1]) => Promise<void | RealAgentResult>, roleKind = "role", skipRunnerDispose = false,
   agentCli: "pi" | "dsh" = "pi", modelBudget?: import("@deepsonar/shared-types").ModelTokenBudget,
   resources: { assets: Array<Record<string, unknown>>; files: Record<string, Buffer> } = { assets: [], files: {} }) {
   omitRunnerDispose = skipRunnerDispose;

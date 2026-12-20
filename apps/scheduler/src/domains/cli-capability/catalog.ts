@@ -277,7 +277,7 @@ export const CLI_CAPABILITY_MANIFESTS: readonly CliManifest[] = [
     id: "binary.rea.cli",
     version: "1.0.0",
     tool: "rea",
-    tool_version: "6.4.0",
+    tool_version: "7.2.0",
     binaries: ["rea", "rea-agents"],
     compatible_images: ["deepsonar-reverse"],
     default_available: true,

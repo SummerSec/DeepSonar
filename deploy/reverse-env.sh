@@ -5,7 +5,7 @@ usage() {
   cat <<'USAGE'
 用法：reverse-env.sh --check
 
-deepsonar-reverse 提供钉死的 REA CLI + Ghidra 12.1.4 + 完整 JDK 21，用于 ELF/.so/PE 深度静态分析。
+deepsonar-reverse 提供钉死的 REA CLI + Ghidra 12.2 + 完整 JDK 25，用于 ELF/.so/PE 深度静态分析。
 CLI-only：不注册 MCP、不安装 Hopper/IDA、不启动常驻 REA 服务。不改变全局默认镜像。
 USAGE
 }
@@ -21,8 +21,8 @@ check_manifest() {
     (.tools | index("analyzeHeadless")) and
     (.tools | index("java")) and
     .ghidra.install_dir == "/opt/deepsonar/ghidra" and
-    .ghidra.version == "12.1.4" and
-    .rea.version == "6.4.0"
+    .ghidra.version == "12.2" and
+    .rea.version == "7.2.0"
   ' /opt/deepsonar/tool-manifest.json >/dev/null
 }
 
@@ -46,19 +46,19 @@ check_tools() {
 
   local java_ver node_ver rea_ver
   java_ver="$(java -version 2>&1 | head -n1 || true)"
-  [[ "$java_ver" == *'"21.'* || "$java_ver" == *' version "21'* ]] || {
-    printf 'reverse 环境检查失败：需要完整 JDK 21，实际：%s\n' "$java_ver" >&2
+  [[ "$java_ver" == *'"25.'* || "$java_ver" == *' version "25'* ]] || {
+    printf 'reverse 环境检查失败：需要完整 JDK 25，实际：%s\n' "$java_ver" >&2
     return 1
   }
 
   node_ver="$(node -p "process.versions.node")"
   node /opt/deepsonar/bin/reverse-toolchain-check.mjs --node-version "$node_ver" || {
-    printf 'reverse 环境检查失败：Node 不满足 ^22.19.0 || ^24.11.0 || >=26.0.0，实际：%s\n' "$node_ver" >&2
+    printf 'reverse 环境检查失败：Node 不满足 ^22.23.4 || ^24.22.1 || >=26.12.1，实际：%s\n' "$node_ver" >&2
     return 1
   }
 
-  node -e 'const p=require("/opt/deepsonar/rea/node_modules/rea-agents/package.json"); if (p.version !== "6.4.0") { console.error(p.version); process.exit(1); }' || {
-    printf 'reverse 环境检查失败：rea-agents 版本不是 6.4.0\n' >&2
+  node -e 'const p=require("/opt/deepsonar/rea/node_modules/rea-agents/package.json"); if (p.version !== "7.2.0") { console.error(p.version); process.exit(1); }' || {
+    printf 'reverse 环境检查失败：rea-agents 版本不是 7.2.0\n' >&2
     return 1
   }
 
@@ -69,9 +69,9 @@ check_tools() {
     return 1
   }
 
-  javac -version 2>&1 | grep -E '^javac 21([.]|$)' >/dev/null
+  javac -version 2>&1 | grep -E '^javac 25([.]|$)' >/dev/null
   java -XshowSettings:properties -version 2>&1 | grep -E 'sun.arch.data.model = 64' >/dev/null
-  grep -qx 'application.version=12.1.4' "$GHIDRA_INSTALL_DIR/Ghidra/application.properties"
+  grep -qx 'application.version=12.2' "$GHIDRA_INSTALL_DIR/Ghidra/application.properties"
   local arch platform decomp_bin
   case "$(node -p 'process.arch'):$(uname -m)" in
     x64:x86_64) arch=amd64; platform=linux_x86_64 ;;
@@ -88,14 +88,14 @@ const assert = require('node:assert/strict');
 const [binary, arch] = process.argv.slice(2);
 const provenance = JSON.parse(fs.readFileSync(`${binary}.provenance.json`));
 assert.equal(provenance.architecture, arch);
-assert.equal(provenance.ghidra_version, '12.1.4');
-assert.equal(provenance.public_zip_sha256, 'ddac49f903da9d5bac833e5cc79395098b9c33cfd3279be5f31bd00387d2d4db');
+assert.equal(provenance.ghidra_version, '12.2');
+assert.equal(provenance.public_zip_sha256, '2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67');
 assert.equal(provenance.sha256, crypto.createHash('sha256').update(fs.readFileSync(binary)).digest('hex'));
 const p = require('/opt/deepsonar/rea/node_modules/rea-agents/package.json');
 const downloaded = require('/opt/deepsonar/rea/download-integrity.json');
 const lock = require('/opt/deepsonar/rea/package-lock.json');
 const manifest = require('/opt/deepsonar/tool-manifest.json');
-assert.equal(p.engines.node, '^22.19.0 || ^24.11.0 || >=26.0.0');
+assert.equal(p.engines.node, '^22.23.4 || ^24.22.1 || >=26.12.1');
 assert.equal(downloaded.artifact_verified, true);
 assert.equal(downloaded.integrity, manifest.rea.integrity);
 assert.equal(lock.packages['node_modules/rea-agents'].integrity, manifest.rea.integrity);

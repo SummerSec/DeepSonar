@@ -6,7 +6,7 @@ ARCHITECTURE §8：harness 已收缩为「镜像定义 + Job-scoped HTTP API 控
 
 - `deepsonar-base`：固定 digest 的 Node 22 Debian slim + 最小通用 CLI。
 - `deepsonar-audit`：在 base 清单上增加 binutils 等基础观察工具，默认供 Audit 使用；不预装 Semgrep、Gitleaks、ShellCheck 等决策扫描器。
-- `deepsonar-kali-minimal`（市场名 Kali Test）：仅 Test 的默认环境。固定官方 Kali last-release digest，预装 Python 3.10–3.14、Temurin JDK 8/11/17（默认 17，不含 21）、固定 Apache Maven 3.9.16、Go、Rust 与原有审计 CLI；Maven 安装到 `/opt/deepsonar/maven`，镜像不预置 `.m2` 缓存。不安装 `kali-linux-*`、`kali-tools-*`、GUI 或桌面。Verify 默认使用最小的 `deepsonar-base`，需要专项工具时再由 RoleConfig 覆盖。
+- `deepsonar-kali-minimal`（市场名 Kali Test）：仅 Test 的默认环境。固定官方 Kali last-release digest，预装 Python 3.10–3.14、Temurin JDK 8/11/17（默认 17，不含 21）、固定 Apache Maven 3.10.3、Go、Rust 与原有审计 CLI；Maven 安装到 `/opt/deepsonar/maven`，镜像不预置 `.m2` 缓存。不安装 `kali-linux-*`、`kali-tools-*`、GUI 或桌面。Verify 默认使用最小的 `deepsonar-base`，需要专项工具时再由 RoleConfig 覆盖。
 - `deepsonar-openharmony-test` / `deepsonar-openharmony-audit` / `deepsonar-openharmony-fuzz`：OpenHarmony 专项（`project_opt_in`）。Test 负责源码同步、构建，并钉死官方 SDK `toolchains/hdc` 设备协议（冒烟 `hdc version` / `hdc -v`，不要求真机）；Audit 面向高危主机静态分析（Clang/clang-tidy/cppcheck/sparse + ASan/UBSan）；Fuzz 面向主机动态验证（libFuzzer/AFL++）。均基于 `deepsonar-base`，Dockerfile 见 `deploy/Dockerfile.agent-openharmony*`。
 - `deepsonar-chrome-audit` / `deepsonar-chrome-test` / `deepsonar-chrome-fuzz`：Chrome 专项（`project_opt_in`）。Audit 提供 C++ 静态分析；Test 提供固定 Chromium/CDP；Fuzz 提供固定 V8 `d8` 与 libFuzzer。均基于 `deepsonar-base`，Dockerfile 见 `deploy/Dockerfile.agent-chrome*`。
 
@@ -24,7 +24,7 @@ ARCHITECTURE §8：harness 已收缩为「镜像定义 + Job-scoped HTTP API 控
 
 核心门禁与 base/audit/Kali 镜像入口是 `.github/workflows/ci.yml`。Chrome amd64 合同冒烟与缓存复用入口是 `.github/workflows/chrome-runtime.yml`；OpenHarmony test/audit/fuzz 保持 amd64/arm64 矩阵、QEMU 与离线环境冒烟（Test 含 hdc version，不要求真机），入口是 `.github/workflows/openharmony-runtime.yml`。两个专项 workflow 都支持 PR/main 路径过滤与 `workflow_dispatch`，仅在自身输入、`.dockerignore`、共享 fingerprint/cache 机制或 workflow 改动时触发。
 
-构建 base/audit：`DEEPSONAR_IMAGE_TOOLSET=base|audit npx agentbox image build --provider local-docker --file agent-harness/image.mjs`。Kali Test 使用 `deploy/Dockerfile.agent-kali-minimal`；Python 版本化命令为 `python3.10`…`python3.14`，Java 可用 `java8`/`javac8`、`java11`/`javac11` 与默认的 `java17`/`javac17`，Maven 可用 `mvn`（3.9.16）。断网硬化冒烟执行 `mvn -v`；联网最小 POM 构建可运行 `node agent-harness/test-maven-package.mjs deepsonar-kali-minimal:local`。
+构建 base/audit：`DEEPSONAR_IMAGE_TOOLSET=base|audit npx agentbox image build --provider local-docker --file agent-harness/image.mjs`。Kali Test 使用 `deploy/Dockerfile.agent-kali-minimal`；Python 版本化命令为 `python3.10`…`python3.14`，Java 可用 `java8`/`javac8`、`java11`/`javac11` 与默认的 `java17`/`javac17`，Maven 可用 `mvn`（3.10.3）。断网硬化冒烟执行 `mvn -v`；联网最小 POM 构建可运行 `node agent-harness/test-maven-package.mjs deepsonar-kali-minimal:local`。
 
 动态测试的 RoleConfig/证据纪律、Java/Python/Go/Rust 静态—动态矩阵见 [`docs/RUNTIME_TEST_TOOLCHAINS.md`](../docs/RUNTIME_TEST_TOOLCHAINS.md)；角色×官方镜像默认与能力边界见 [`docs/RUNTIME_ROLE_IMAGE_MATRIX.md`](../docs/RUNTIME_ROLE_IMAGE_MATRIX.md)。系统 Verify 仍默认使用 Base；只在项目级 RoleConfig 中显式选择已准入的动态镜像，不把 Kali 全局化。
 
@@ -41,7 +41,7 @@ ARCHITECTURE §8：harness 已收缩为「镜像定义 + Job-scoped HTTP API 控
 | Python | 系统 python3 单版本 | 3.10–3.14 + `uv` |
 | Go | 无 | `golang-go` |
 | Rust | 无 | `rustc` + `cargo` |
-| Java | 无 | JDK 8/11/17 + Maven 3.9.16（`/opt/deepsonar/maven`，无预置 `.m2`）；无 Gradle |
+| Java | 无 | JDK 8/11/17 + Maven 3.10.3（`/opt/deepsonar/maven`，无预置 `.m2`）；无 Gradle |
 | Docker-in-Docker | 无 | 无 |
 
 - test 误绑 base 时：Go/Rust/Java/Maven 会 `command not found`，Python 仅有弱单版本；Agent 常在 Job 内下载工具链，不可复现且易 rework 空转。

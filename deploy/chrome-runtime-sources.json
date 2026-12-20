@@ -28,8 +28,8 @@
   },
   "playwright": {
     "package": "playwright-core",
-    "version": "1.62.1",
-    "integrity": "sha512-wPYSwEBJY9GHraISXqyqtx0na0LpO3XEX7jNDhntbex7tzUS7kLnZsOlFruFJB4Hi/rhDMjXGqHewDZ68nYZVw==",
+    "version": "1.66.1",
+    "integrity": "sha512-lP5efAl+gYWinAxY57w9Nmrx84KG5xTxwNkMp+wygEFVXHLLjSIoVqRqW0DgJlLcTdr4qOKjyiyMb3tLHxJBAg==",
     "protocol": "cdp"
   },
   "v8": {
