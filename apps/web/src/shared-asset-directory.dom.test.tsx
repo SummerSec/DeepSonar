@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { JSDOM } from "jsdom";
 import { act, useState } from "react";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { api, AssetReadError, type SavedAsset, type SharedAsset, type SharedAssetCorrection, type SharedAssetPreview } from "./api";
 import { AssetWriteError } from "./shared-asset-display";
 
@@ -481,7 +482,7 @@ test("同名文件核对时失权，清除旧版号和上传入口，不重发�
       current_version: 7, metadata_etag: "etag" }, { status: 409 });
     return new Response(null, { status: 403 });
   });
-  await act(async () => root.render(<AuthProvider><SharedAssetsPanel projectId={null} /></AuthProvider>));
+  await act(async () => root.render(<MemoryRouter><AuthProvider><SharedAssetsPanel projectId={null} /></AuthProvider></MemoryRouter>));
   const picker = document.querySelector<HTMLInputElement>("input[type=file]")!;
   await act(async () => {
     Object.defineProperty(picker, "files", { value: [new dom.window.File(["说明"], "插画.txt")] });
@@ -506,7 +507,7 @@ test("只拒绝写入时仍保留摘要草稿和可读目录", async t => {
   t.mock.method(api, "platformSharedAssets", async () => page);
   t.mock.method(api, "sharedAssetDetails", async () => page.items[0]);
   const write = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 403 }));
-  await act(async () => root.render(<AuthProvider><SharedAssetsPanel projectId={null} /></AuthProvider>));
+  await act(async () => root.render(<MemoryRouter><AuthProvider><SharedAssetsPanel projectId={null} /></AuthProvider></MemoryRouter>));
   await click("编辑 展册/封面.txt");
   const field = document.querySelector<HTMLInputElement>('input[placeholder^="简述文件"]')!;
   await act(async () => {
@@ -779,7 +780,7 @@ async function writableDirectory(t: TestContext, total: number, beforePage: (off
   });
   t.mock.method(api, "sharedAssetDetails", async () => file(total - 1));
   const save = t.mock.method(api, "correctSharedAsset", async () => file(total - 1, 2));
-  await act(async () => ui.root.render(<AuthProvider><SharedAssetsPanel projectId={null} /></AuthProvider>));
+  await act(async () => ui.root.render(<MemoryRouter><AuthProvider><SharedAssetsPanel projectId={null} /></AuthProvider></MemoryRouter>));
   for (let offset = 50; offset < total; offset += 50) await ui.click("加载更多");
   await ui.click(`编辑 文件${total - 1}.txt`);
   await ui.click("取消操作");
@@ -1309,7 +1310,7 @@ test("稳定翻页复用保留行后，从旧行打开详情以最新读取的�
     id: asset.id, version_id: asset.version_id, metadata_etag: asset.metadata_etag, logical_key: asset.logical_key,
     content_sha256: asset.content_sha256,
   }));
-  await act(async () => root.render(<AuthProvider><SharedAssetsPanel projectId="project" /></AuthProvider>));
+  await act(async () => root.render(<MemoryRouter><AuthProvider><SharedAssetsPanel projectId="project" /></AuthProvider></MemoryRouter>));
   await click("加载更多");
   assert.equal(document.body.textContent!.includes("项-50.txt"), true);
   // 翻页后保留行 id-0 仍来自 page0；点击打开详情必须重读最新元数据与分类修订。
@@ -1337,4 +1338,85 @@ test("稳定翻页复用保留行后，从旧行打开详情以最新读取的�
   assert.equal(savedSummaryEdit.expected_version, 1);
   assert.equal(savedSummaryEdit.expected_metadata_etag, "fresh-etag-from-other-session");
   assert.equal(savedSummaryEdit.summary, "基于最新摘要继续补充");
+});
+
+test("项目共享文件列表行与详情抽屉均保留「用于任务」入口，抽屉入口使用服务端最新详情版本跳转", async t => {
+  const { root, document, click } = await setup(t);
+  const { AuthProvider } = await import("./auth");
+  const { SharedAssetsPanel } = await import("./SharedAssetsPanel");
+  const staleRow: SavedAsset = {
+    ...asAsset(preview(1)),
+    id: "asset-b",
+    version_id: "ver-1",
+    version: 1,
+    current_version: 1,
+    logical_key: "app/payment.apk",
+    content_sha256: "1".repeat(64),
+  };
+  const freshDetail: SavedAsset = {
+    ...staleRow,
+    version_id: "ver-2",
+    version: 2,
+    current_version: 2,
+    content_sha256: "2".repeat(64),
+  };
+  t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
+  t.mock.method(api, "sharedAssetPolicy", async () => ({ platform_enabled: false, revision: 1 }));
+  t.mock.method(api, "projectSharedAssets", async () => ({
+    items: [staleRow],
+    offset: 0,
+    limit: 50,
+    counts: { exact: 1, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
+    result_revision: "c".repeat(64),
+  }));
+  t.mock.method(api, "sharedAssetDetails", async () => freshDetail);
+
+  const navigated: Array<{ pathname: string; search: string; state: unknown }> = [];
+  function CaptureTasksRoute() {
+    const loc = useLocation();
+    navigated.push({ pathname: loc.pathname, search: loc.search, state: loc.state });
+    return <div data-tasks-route="1">tasks</div>;
+  }
+
+  // 1. 列表行「用于任务」直接跳转到项目任务页并附带该行版本引用
+  await act(async () => root.render(
+    <MemoryRouter key="row" initialEntries={["/projects/proj-b/assets"]}>
+      <AuthProvider>
+        <Routes>
+          <Route path="/projects/proj-b/assets" element={<SharedAssetsPanel projectId="proj-b" />} />
+          <Route path="/projects/proj-b/tasks" element={<CaptureTasksRoute />} />
+        </Routes>
+      </AuthProvider>
+    </MemoryRouter>,
+  ));
+  await click("用于任务");
+  const fromRow = navigated.at(-1);
+  assert.ok(fromRow);
+  assert.equal(fromRow.pathname, "/projects/proj-b/tasks");
+  assert.match(fromRow.search, /asset_version=ver-1/);
+  assert.equal((fromRow.state as { sharedAssetInputs: Array<{ version_id: string }> }).sharedAssetInputs[0]?.version_id, "ver-1");
+
+  // 2. 从旧行打开详情抽屉后，抽屉内「用于任务」使用服务端最新详情 v2 版本跳转
+  await act(async () => root.render(
+    <MemoryRouter key="drawer" initialEntries={["/projects/proj-b/assets"]}>
+      <AuthProvider>
+        <Routes>
+          <Route path="/projects/proj-b/assets" element={<SharedAssetsPanel projectId="proj-b" />} />
+          <Route path="/projects/proj-b/tasks" element={<CaptureTasksRoute />} />
+        </Routes>
+      </AuthProvider>
+    </MemoryRouter>,
+  ));
+  const rowBtn = [...document.querySelectorAll("button")].find((b) => b.textContent?.includes("app/payment.apk"));
+  assert.ok(rowBtn);
+  await act(async () => { rowBtn.click(); });
+  const drawerUseBtn = [...document.querySelectorAll("[role=dialog] button")].find((b) => b.textContent?.includes("用于任务")) as HTMLButtonElement | undefined;
+  assert.ok(drawerUseBtn && !drawerUseBtn.disabled, "详情抽屉应展示可用的「用于任务」按钮");
+  await act(async () => { drawerUseBtn.click(); });
+  const fromDrawer = navigated.at(-1);
+  assert.ok(fromDrawer && fromDrawer !== fromRow);
+  assert.equal(fromDrawer.pathname, "/projects/proj-b/tasks");
+  assert.match(fromDrawer.search, /asset_version=ver-2/);
+  assert.match(fromDrawer.search, new RegExp(`asset_sha256=${"2".repeat(64)}`));
+  assert.equal((fromDrawer.state as { sharedAssetInputs: Array<{ version_id: string }> }).sharedAssetInputs[0]?.version_id, "ver-2");
 });
