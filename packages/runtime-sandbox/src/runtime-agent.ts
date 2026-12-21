@@ -39,6 +39,40 @@ import { PI_MAIN_REQUEST_BUDGET_PATH, PI_MAIN_REQUEST_BUDGET_SOURCE } from "./pi
 import { DEFAULT_SHELL_COMMAND_TIMEOUT_SEC, PI_SHELL_COMMAND_TIMEOUT_ENV, PI_SHELL_COMMAND_TIMEOUT_PATH, PI_SHELL_COMMAND_TIMEOUT_SOURCE } from "./pi-shell-timeout.js";
 import { createRuntimeWarningReporter, type RuntimeWarning } from "./runtime-warnings.js";
 import { classifyCliSessionResumeError, runtimeErrorText } from "./runtime-error-classification.js";
+import {
+  COMPLETION_ALREADY_ACCEPTED_CODE,
+  type StructuredRunnerErrorCode,
+} from "./completion-refusal.js";
+import {
+  CLI_SESSION_RESUME_BASE_DELAY_MS,
+  CLI_SESSION_RESUME_MAX_ATTEMPTS,
+  CLI_SESSION_RESUME_MAX_DELAY_MS,
+  PLAIN_FINAL_MAX_BYTES,
+  cliSessionResumeDelayMs,
+  normalizePlainFinalOutput,
+  resolveTerminalProcessOutcome,
+  resolveTerminalRunError,
+  waitForCliSessionResume,
+  type PlainFinalOutputOptions,
+  type PlainFinalOutputResult,
+  type TerminalAttemptCloseReason,
+  type TerminalProcessAttempt,
+  type TerminalProcessOutcome,
+} from "./runtime-terminal-outcome.js";
+export {
+  CLI_SESSION_RESUME_BASE_DELAY_MS,
+  CLI_SESSION_RESUME_MAX_ATTEMPTS,
+  CLI_SESSION_RESUME_MAX_DELAY_MS,
+  cliSessionResumeDelayMs,
+  normalizePlainFinalOutput,
+  resolveTerminalProcessOutcome,
+  resolveTerminalRunError,
+  type PlainFinalOutputOptions,
+  type PlainFinalOutputResult,
+  type TerminalAttemptCloseReason,
+  type TerminalProcessAttempt,
+  type TerminalProcessOutcome,
+};
 import { materializePrivateJobFiles, privateCredentialEnvironment } from "./private-job-files.js";
 import { nativeHumanSessionPath, projectNativeHumanSession, type NativeHumanSession } from "./human-session-import.js";
 export { classifyCliSessionResumeError, type CliSessionResumeReason } from "./runtime-error-classification.js";
@@ -163,6 +197,8 @@ export interface RealAgentResult {
   errorKind?: "semantic" | "runner";
   /** 当前 runner 失败的来源；宿主退出/传输/捕获错误不能作为结构化完成拒绝。 */
   runnerErrorSource?: AdapterRuntimeState["runnerErrorSource"];
+  /** 运行时适配层产出的结构化稳定错误码（仅限可信结构化终态或其安全普通退出传递）。 */
+  runnerErrorCode?: StructuredRunnerErrorCode;
   /** 最后一次 CLI 终态尝试；旧 runner 错误跨重试残留时仍以此为准。 */
   terminalOutcome?: "success" | "failure";
   /** Scheduler 管理的语义失败详情；不携带任意 Error 字段。 */
@@ -230,149 +266,6 @@ export function normalizeRuntimeErrorDetails(error: unknown): RuntimeErrorDetail
   return Object.keys(normalized).length > 0
     ? { code: "event_rate_limited", metadata: normalized }
     : { code: "event_rate_limited" };
-}
-
-/**
- * Resolve the error represented by one terminal CLI result. Completion-gate
- * retries replace this value, so a later successful result clears an earlier
- * transient Provider error and a final failed result remains authoritative.
- */
-export function resolveTerminalRunError(
-  outcome: { isError?: boolean; errorDetail?: string },
-): string | undefined {
-  return outcome.isError ? outcome.errorDetail ?? "agent 执行失败" : undefined;
-}
-
-/** CLI 同会话恢复只允许有限、明确的上游瞬态错误。 */
-export const CLI_SESSION_RESUME_MAX_ATTEMPTS = 3;
-export const CLI_SESSION_RESUME_BASE_DELAY_MS = 1_000;
-export const CLI_SESSION_RESUME_MAX_DELAY_MS = 4_000;
-
-/** 计算第 N 次同会话恢复前的固定指数退避（1s、2s、4s）。 */
-export function cliSessionResumeDelayMs(attempt: number): number {
-  const normalizedAttempt = Number.isFinite(attempt) ? Math.floor(attempt) : 1;
-  const exponent = Math.max(0, Math.min(2, normalizedAttempt - 1));
-  return Math.min(CLI_SESSION_RESUME_MAX_DELAY_MS, CLI_SESSION_RESUME_BASE_DELAY_MS * 2 ** exponent);
-}
-
-async function waitForCliSessionResume(attempt: number): Promise<void> {
-  await new Promise<void>((resolve) => setTimeout(resolve, cliSessionResumeDelayMs(attempt)));
-}
-
-export type TerminalAttemptCloseReason = "initial_input" | "terminal_result";
-
-export interface TerminalProcessAttempt {
-  /** Diagnostic text from this process; never used to infer success. */
-  finalText?: string;
-  exitCode?: number;
-  terminalResult?: { isError?: boolean; errorDetail?: string; runnerErrorSource?: RealAgentResult["runnerErrorSource"] };
-  closeReason?: TerminalAttemptCloseReason;
-  stderrTail?: string;
-}
-
-export interface TerminalProcessOutcome {
-  /** Whether this attempt produced an authoritative terminal observation. */
-  observed: boolean;
-  error?: string;
-  terminalOutcome?: "success" | "failure";
-  runnerErrorSource?: RealAgentResult["runnerErrorSource"];
-}
-
-/**
- * Resolve one CLI process attempt without consulting text from an earlier
- * attempt.  A terminal success followed by the intentional stdin close is a
- * valid completion even if the SDK reports a non-zero close code; a later
- * process exit without a terminal result is always a runner failure.
- */
-export function resolveTerminalProcessOutcome(
-  input: TerminalProcessAttempt,
-): TerminalProcessOutcome {
-  const exitCode = input.exitCode ?? 0;
-  const terminalResult = input.terminalResult;
-  const stderr = input.stderrTail?.trim();
-  const exitError = `agent CLI 退出码 ${exitCode}${stderr ? `: ${stderr.slice(-300)}` : ""}`;
-  if (terminalResult) {
-    if (exitCode !== 0 && (terminalResult.isError || input.closeReason !== "terminal_result")) {
-      let error = exitError;
-      // Retain the structured rejection for bounded session recovery, without turning
-      // the non-zero process exit into a structured-terminal success/override source.
-      if (terminalResult.isError) {
-        const detail = resolveTerminalRunError(terminalResult);
-        if (detail) error += `: ${detail}`;
-      }
-      return { observed: true, error, terminalOutcome: "failure", runnerErrorSource: "process" };
-    }
-    if (terminalResult.isError) {
-      return {
-        observed: true,
-        error: resolveTerminalRunError(terminalResult),
-        terminalOutcome: "failure",
-        runnerErrorSource: terminalResult.runnerErrorSource ?? "structured_terminal",
-      };
-    }
-    return { observed: true, terminalOutcome: "success" };
-  }
-  if (exitCode !== 0) {
-    return { observed: true, error: exitError, terminalOutcome: "failure", runnerErrorSource: "process" };
-  }
-  return {
-    observed: true,
-    error: `agent CLI exited without a structured terminal result${stderr ? `: ${stderr.slice(-300)}` : ""}`,
-    terminalOutcome: "failure",
-    runnerErrorSource: "process",
-  };
-}
-
-const PLAIN_FINAL_MAX_BYTES = 1024 * 1024;
-
-export interface PlainFinalOutputResult {
-  text: string;
-  stderr: string;
-  events: Array<Record<string, unknown>>;
-  error?: string;
-  terminalOutcome?: "success" | "failure";
-}
-
-export interface PlainFinalOutputOptions {
-  adapterId?: string;
-  completionGate?: boolean;
-}
-
-/** Normalize a one-shot CLI's plain stdout without interpreting prose as control events. */
-export function normalizePlainFinalOutput(
-  stdout: string,
-  stderr: string,
-  exitCode: number,
-  options: PlainFinalOutputOptions = {},
-): PlainFinalOutputResult {
-  if (Buffer.byteLength(stdout, "utf8") > PLAIN_FINAL_MAX_BYTES) {
-    throw new Error("AGENT_CLI_PLAIN_OUTPUT_TOO_LARGE");
-  }
-  const text = stdout.trim();
-  const adapterId = options.adapterId ?? "dsh";
-  const error = exitCode !== 0
-    ? (stderr.trim() || `agent CLI exited with code ${exitCode}`)
-    : !text
-      ? `AGENT_CLI_PLAIN_OUTPUT_EMPTY: ${adapterId}`
-      : options.completionGate === false
-        ? `AGENT_CLI_COMPLETION_GATE_UNSATISFIED: ${adapterId}`
-        : undefined;
-  const events = !error
-    ? [
-        { type: "run.started" },
-        { type: "run.completed", text },
-        { type: "run.settled" },
-      ]
-    : [
-        { type: "run.started" },
-        { type: "run.failed", error },
-      ];
-  return {
-    text,
-    stderr,
-    events,
-    ...(error ? { error, terminalOutcome: "failure" as const } : { terminalOutcome: "success" as const }),
-  };
 }
 
 /**
@@ -964,6 +857,7 @@ export function mapCliEvent(
   isError?: boolean;
   errorDetail?: string;
   runnerErrorSource?: RealAgentResult["runnerErrorSource"];
+  runnerErrorCode?: StructuredRunnerErrorCode;
   sessionId?: string;
   sessionFile?: string;
   settled?: boolean;
@@ -1102,9 +996,20 @@ export function mapCliEvent(
     const text = typeof line.result === "string" ? line.result : "";
     const safeText = redactSecretValues(text, secretValues);
     const isError = line.is_error === true || (line.subtype as string) !== "success";
+    const runnerErrorSource = line.runnerErrorSource === "process" ? "process" as const : undefined;
+    const runnerErrorCode = isError && !runnerErrorSource && line.runnerErrorCode === COMPLETION_ALREADY_ACCEPTED_CODE
+      ? COMPLETION_ALREADY_ACCEPTED_CODE
+      : undefined;
     emit({ type: "run.completed", text: safeText || (line.subtype as string) });
-    return { finalText: safeText, isError, errorDetail: isError ? safeText || `agent result: ${String(line.subtype)}` : undefined,
-      ...(line.runnerErrorSource === "process" ? { runnerErrorSource: "process" as const } : {}), semanticEvents, warnings };
+    return {
+      finalText: safeText,
+      isError,
+      errorDetail: isError ? safeText || `agent result: ${String(line.subtype)}` : undefined,
+      ...(runnerErrorSource ? { runnerErrorSource } : {}),
+      ...(runnerErrorCode ? { runnerErrorCode } : {}),
+      semanticEvents,
+      warnings,
+    };
   }
   if (type === "agent_settled") {
     const text = typeof line.result === "string" ? redactSecretValues(line.result, secretValues) : "";
@@ -1401,6 +1306,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   let runError: string | undefined;
   let terminalOutcome: RealAgentResult["terminalOutcome"];
   let runnerErrorSource: RealAgentResult["runnerErrorSource"];
+  let runnerErrorCode: RealAgentResult["runnerErrorCode"];
   let semanticErrorDetails: RuntimeErrorDetails | undefined;
   const maxCompletionNudges = 3;
   let nudgesLeft = maxCompletionNudges;
@@ -1487,6 +1393,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
       ...(outcome.error ? { errorDetail: outcome.error, runnerErrorSource: "process" as const } : {}) };
     terminalOutcome = outcome.isError === undefined ? undefined : outcome.isError ? "failure" : "success";
     runnerErrorSource = outcome.isError ? "process" : undefined;
+    runnerErrorCode = undefined;
     runError = outcome.error;
     if (outcome.isError !== undefined) { piRecoveryStopped = true; closeStdin("terminal_result"); }
   };
@@ -1627,6 +1534,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
                     attemptTerminalResult = undefined;
                     terminalOutcome = undefined;
                     runnerErrorSource = undefined;
+                    runnerErrorCode = undefined;
                     runError = undefined;
                     recoveryEvent("PI_THINKING_ONLY_RECOVERY_SENT", {
                       stop_reason: "stop",
@@ -1716,9 +1624,11 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
                   isError: outcome.isError,
                   ...(outcome.errorDetail !== undefined ? { errorDetail: outcome.errorDetail } : {}),
                   ...(outcome.runnerErrorSource ? { runnerErrorSource: outcome.runnerErrorSource } : {}),
+                  ...(outcome.runnerErrorCode ? { runnerErrorCode: outcome.runnerErrorCode } : {}),
                 };
                 terminalOutcome = outcome.isError ? "failure" : "success";
                 runnerErrorSource = outcome.isError ? outcome.runnerErrorSource ?? "structured_terminal" : undefined;
+                runnerErrorCode = outcome.isError && runnerErrorSource === "structured_terminal" ? outcome.runnerErrorCode : undefined;
                 // 即使 Provider 省略最终文本，只要发出终态成功/失败，也覆盖上一轮结果。
                 runError = resolveTerminalRunError(outcome);
               }
@@ -1740,6 +1650,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
                     attemptTerminalResult = undefined;
                     terminalOutcome = undefined;
                     runnerErrorSource = undefined;
+                    runnerErrorCode = undefined;
                     await writeFollowUpMessage(nudge);
                   } else {
                     if (!sessionId) throw new Error(`AGENT_CLI_COMPLETION_GATE_SESSION_MISSING: ${adapter.id}`);
@@ -1828,6 +1739,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
         runnerErrorSource = adapter.outputMode === "plain-final" && attemptOutcome.error
           ? "process"
           : attemptOutcome.runnerErrorSource;
+        runnerErrorCode = adapter.outputMode === "plain-final" ? undefined : attemptOutcome.runnerErrorCode;
       }
       if (!spec.readOnlyConversation && !resumedExec && !semanticError && !piRecoveryStopped && attemptOutcome.error) {
         const reason = classifyCliSessionResumeError(attemptOutcome.error);
@@ -1843,6 +1755,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
             runError = `CONTEXT_RESUME_UNSUPPORTED: ${adapter.id} SDK cannot reopen a persisted session after process exit; start a new Job explicitly.`;
             terminalOutcome = "failure";
             runnerErrorSource = "process";
+            runnerErrorCode = undefined;
             break;
           }
           const canResume = Boolean(sessionId && sessionResumeAttempts < CLI_SESSION_RESUME_MAX_ATTEMPTS);
@@ -1864,6 +1777,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
               runError = `AGENT_CLI_RESUME_FAILED: ${adapter.id}`;
               terminalOutcome = "failure";
               runnerErrorSource = "process";
+              runnerErrorCode = undefined;
             }
           } else {
             const cause = !sessionId
@@ -1909,6 +1823,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
       runError = e instanceof Error ? e.message : String(e);
       terminalOutcome = "failure";
       runnerErrorSource = "process";
+      runnerErrorCode = undefined;
     }
   } finally {
     piDriver?.dispose();
@@ -1922,6 +1837,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     runError = fatalOutputError;
     terminalOutcome = "failure";
     runnerErrorSource = "process";
+    runnerErrorCode = undefined;
     spec.onEvent?.({ type: "runtime.diagnostic", code: fatalOutputError.split(":")[0], capture_complete: false });
   }
 
@@ -1992,6 +1908,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
         : {}),
     ...(semanticErrorDetails ? { errorDetails: redactRuntimeSecrets(semanticErrorDetails, secretValues) as RuntimeErrorDetails } : {}),
     ...(runError && !semanticError && runnerErrorSource ? { runnerErrorSource } : {}),
+    ...(runError && !semanticError && runnerErrorCode ? { runnerErrorCode } : {}),
     ...(terminalOutcome ? { terminalOutcome } : {}),
     ...(sessionFile ? { sessionFile } : {}),
   };

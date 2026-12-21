@@ -2,7 +2,7 @@
 
 > **实现状态：已落地（Issue #100、Pi #140、DSH 0.2.1-rc.2 迁移）。**
 > CLI 版本固定在 `agent-harness/runtime-images.json` 和 `packages/runtime-sandbox/src/runtime-adapters.ts`。接入新 CLI 时，还必须实现 Session 归档和 Web 会话查看器（见下文）。索引：[`README.md`](README.md)。
-> 同步日期：2026-12-19；#1695 收紧 Pi 主回复和自动压缩断流处理。2026-12-14 停用 `claude-code` 运行时，默认 CLI 收敛为 `pi`（仅保留 `pi` / `dsh`），新增跨 CLI 平台统一单条 Shell 命令超时契约（`shellCommandTimeoutSec`）。
+> 同步日期：2026-12-21；#1740 将完成拒绝码收敛到 `packages/runtime-sandbox/src/completion-refusal.ts` 单一真相源，并为 `RealAgentResult` 增加结构化 `runnerErrorCode` 覆盖 Pi 自动压缩包装。2026-12-19 #1695 收紧 Pi 主回复和自动压缩断流处理。2026-12-14 停用 `claude-code` 运行时，默认 CLI 收敛为 `pi`（仅保留 `pi` / `dsh`），新增跨 CLI 平台统一单条 Shell 命令超时契约（`shellCommandTimeoutSec`）。
 
 Issue #100 划分了 Scheduler 执行策略与各 Provider 的 CLI 协议之间的职责。
 
@@ -188,6 +188,8 @@ Pi SDK 的完整 assistant error update 先等待后续 `message_end`；#1072 �
 完成未获接受、仅 prepare、进程失败或非零退出、来源缺失和语义失败仍判失败。`Repair usage is not settled` 和其他 409 仍遭拒绝。必须单独对账原请求和效果回执，不得再次调用模型或将用量清零。断言已接入 `ci:unit:executor-real`。生产发生频率指标未验证。该格式修正不包含 #947 剩余的用量对账工作。
 
 #1015 / #1016 的共享 DSH allowance reader 沿用相同精确拒绝；既有 SDK yielded event 转发仍有其独立信任边界，私有身份只隔离 SDK 抛出的 Error。生成扩展→HTTP allowance 替身→SDK error update→message_end（同一 decoder state）→原接受完成唯一结算已接 executor-real，真实 runner 的 update/end 回放接 runtime-sandbox。错误状态/类型、未接受和 prepare-only、未知用量、SDK 同名异常、后续请求隔离和真实进程失败继续拒绝。以上为离线工程回归。
+
+#1740：完成拒绝码与各运行时精确外壳收敛至单一真相源 [`packages/runtime-sandbox/src/completion-refusal.ts`](../packages/runtime-sandbox/src/completion-refusal.ts)，并在 `RealAgentResult.runnerErrorCode` 上透传稳定错误码 `COMPLETION_ALREADY_ACCEPTED`（仅限可信结构化终态，以及 Pi 结构化拒绝后无 stderr 污染的普通非零退出 `1..127`；DSH 退出、信号退出 `>= 128`、传输/捕获失败、`message_update` 单独到达或任何 `process` 错误均不附带）。Pi `compaction_end` 在 `aborted !== true` 且 `!result`（含 `result: null` 与 `result: undefined`）时，仅当原始 `errorMessage`（拆 JSON 前，ASCII `/i` 无 Unicode 折叠）精确匹配 Pi 压缩/摘要外壳包装的完成拒绝，才延至 `agent_settled` 保留结构化完成拒绝来源，且不覆盖更早出现的真实失败、消息拒绝或 `process` 错误；后续若出现真实失败或 `aborted` 仍按失败覆盖。`executeReal` 对压缩包装的完成拒绝必须同时校验 `runnerErrorCode === "COMPLETION_ALREADY_ACCEPTED"`、合法来源与精确外壳，无持久完成回执、缺少结构化错误码、非压缩外壳或普通错误夹带同串均保持 fail closed。回归已接入 `ci:unit:runtime-sandbox` 与 `ci:unit:executor-real`（离线工程回归，未执行生产部署或历史 Job 重跑）。
 
 ## PTY 清理事实与精确对账（#1143）
 

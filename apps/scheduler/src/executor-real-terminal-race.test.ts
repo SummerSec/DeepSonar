@@ -457,7 +457,13 @@ function piMessageFailure(errorMessage: string, state = {}): RealAgentResult {
   // Mirror runtime-agent's structured-result normalization, without inventing the error string.
   return { text: "", files: {}, errorKind: "runner",
     ...resolveTerminalProcessOutcome({ exitCode: 0,
-      terminalResult: { isError: true, errorDetail: terminal.result } }) };
+      terminalResult: {
+        isError: true,
+        errorDetail: terminal.result,
+        ...(terminal.runnerErrorCode === "COMPLETION_ALREADY_ACCEPTED"
+          ? { runnerErrorCode: "COMPLETION_ALREADY_ACCEPTED" as const }
+          : {}),
+      } }) };
 }
 const piRefusal = piMessageFailure("409: Completion already accepted; reconcile its receipt");
 /** #1393：DSH turn 失败的文本由真实生产函数产出，不在测试里手抄一份。 */
@@ -609,6 +615,19 @@ const rejectedResults: Array<[string, RealAgentResult]> = [
   ["Pi refusal with trailing pi_length_recovery diagnostic", { text: "", files: {}, errorKind: "runner",
     error: 'Pi message ended: error: COMPLETION_ALREADY_ACCEPTED; pi_length_recovery={"length_count":1}',
     runnerErrorSource: "structured_terminal", terminalOutcome: "failure" }],
+  ["Pi compaction refusal without adapter runnerErrorCode", { text: "", files: {}, errorKind: "runner",
+    error: "Auto-compaction failed: Turn prefix summarization failed: COMPLETION_ALREADY_ACCEPTED",
+    runnerErrorSource: "structured_terminal", terminalOutcome: "failure" }],
+  ["Pi compaction refusal with bare process provenance", { text: "", files: {}, errorKind: "runner",
+    error: "Auto-compaction failed: Turn prefix summarization failed: COMPLETION_ALREADY_ACCEPTED",
+    runnerErrorSource: "process", runnerErrorCode: "COMPLETION_ALREADY_ACCEPTED", terminalOutcome: "failure" }],
+  ["Pi compaction refusal after exit 137", { text: "", files: {}, errorKind: "runner",
+    ...resolveTerminalProcessOutcome({ exitCode: 137, closeReason: "terminal_result",
+      terminalResult: {
+        isError: true,
+        errorDetail: "Auto-compaction failed: Summarization failed: COMPLETION_ALREADY_ACCEPTED",
+        runnerErrorCode: "COMPLETION_ALREADY_ACCEPTED",
+      } }) }],
   ["Pi colon refusal after exit 137", { ...piRefusal,
     ...resolveTerminalProcessOutcome({ exitCode: 137, closeReason: "terminal_result",
       terminalResult: { isError: true, errorDetail: piRefusal.error } }) }],
@@ -760,6 +779,204 @@ for (const embeddedError of [
   });
 }
 
+// #1740：把生产 runRealAgent（真实 Pi 自动压缩包装 COMPLETION_ALREADY_ACCEPTED）与 executeReal 结算门贯通测试。
+function createSyntheticPiCompactionHost(options: {
+  exitCode?: number;
+  precedingMessageError?: string;
+  compactionErrorMessage: string;
+  compactionResultNull?: boolean;
+  compactionAborted?: boolean;
+  stderrTail?: string;
+  beforeTerminalError?: () => Promise<void>;
+}): RuntimeHost {
+  const sessionFile = "/workspace/.deepsonar-home/.pi/agent/session.jsonl";
+  return {
+    run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    runAsync: async () => {
+      const queue: RuntimeProcessChunk[] = [];
+      let wake: (() => void) | undefined;
+      let ended = false;
+      let stdinClosed = false;
+      const emit = (record: Record<string, unknown>) => {
+        queue.push({ type: "stdout", chunk: `${JSON.stringify(record)}\n` });
+        wake?.();
+      };
+      const proc: RuntimeProcess = {
+        get stdinClosed() { return stdinClosed; },
+        async write(data: string) {
+          const command = JSON.parse(data) as Record<string, unknown>;
+          if (command.type === "get_state") {
+            emit({ type: "response", id: command.id, command: "get_state", success: true, data: {
+              sessionId: "session-1740", sessionFile, isStreaming: false, isCompacting: false,
+              pendingMessageCount: 0, messageCount: 6, autoCompactionEnabled: true,
+              model: { contextWindow: 128_000, maxTokens: 16_384 },
+            } });
+          } else if (command.type === "prompt") {
+            emit({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } });
+            emit({ type: "agent_start" });
+            await options.beforeTerminalError?.();
+            if (options.precedingMessageError !== undefined) {
+              emit({ type: "message_end", message: { role: "assistant", stopReason: "error",
+                errorMessage: options.precedingMessageError } });
+            }
+            emit({ type: "compaction_start", reason: "threshold" });
+            emit({ type: "summarization_retry_scheduled", attempt: 1, delayMs: 1000 });
+            emit({ type: "summarization_retry_attempt_start", attempt: 1 });
+            emit({ type: "summarization_retry_finished", attempt: 1, success: false });
+            const compactionEnd: Record<string, unknown> = {
+              type: "compaction_end",
+              reason: "threshold",
+              aborted: options.compactionAborted === true,
+              errorMessage: options.compactionErrorMessage,
+            };
+            if (options.compactionResultNull) compactionEnd.result = null;
+            emit(compactionEnd);
+            emit({ type: "agent_end" });
+            emit({ type: "agent_settled", aborted: false });
+            if (options.stderrTail) {
+              queue.push({ type: "stderr", chunk: options.stderrTail });
+              wake?.();
+            }
+          }
+        },
+        async closeStdin() { stdinClosed = true; ended = true; wake?.(); },
+        async kill() { ended = true; wake?.(); },
+        async *[Symbol.asyncIterator]() {
+          while (!ended || queue.length) {
+            const chunk = queue.shift();
+            if (chunk) yield chunk;
+            else await new Promise<void>(resolve => { wake = resolve; });
+          }
+          yield { type: "exit" as const, exitCode: options.exitCode ?? 0 };
+        },
+      };
+      return proc;
+    },
+    uploadFile: async () => {},
+    readWorkspaceFile: async () => Buffer.from(""),
+    writeHumanInboxFile: async () => {},
+  };
+}
+
+for (const [label, opts] of [
+  ["message_end + turn prefix summarization (exit=0)", {
+    precedingMessageError: "COMPLETION_ALREADY_ACCEPTED",
+    compactionErrorMessage: "Auto-compaction failed: Turn prefix summarization failed: COMPLETION_ALREADY_ACCEPTED",
+    exitCode: 0,
+  }],
+  ["message_end + summarization (exit=1)", {
+    precedingMessageError: "COMPLETION_ALREADY_ACCEPTED",
+    compactionErrorMessage: "Auto-compaction failed: Summarization failed: COMPLETION_ALREADY_ACCEPTED",
+    exitCode: 1,
+  }],
+  ["direct turn prefix summarization (result=undefined, exit=0)", {
+    compactionErrorMessage: "Auto-compaction failed: Turn prefix summarization failed: COMPLETION_ALREADY_ACCEPTED",
+    exitCode: 0,
+  }],
+  ["direct summarization (result=null, exit=1)", {
+    compactionErrorMessage: "Auto-compaction failed: Summarization failed: COMPLETION_ALREADY_ACCEPTED",
+    compactionResultNull: true,
+    exitCode: 1,
+  }],
+] as const) {
+  test(`#1740 executeReal + runRealAgent: ${label} settles accepted completion exactly once`, async () => {
+    let ids: string[] = [];
+    const terminals = await runExecutor(async (runnerOptions) => {
+      const piHost = createSyntheticPiCompactionHost({
+        ...opts,
+        beforeTerminalError: async () => { ids = await acceptHubAndDone(); },
+      });
+      return runProductionRealAgent(piHost, {
+        provider: "pi",
+        env: {},
+        input: "synthetic-1740",
+        completionGate: runnerOptions.completionGate,
+        recoveryGuard: runnerOptions.recoveryGuard,
+        onEvent: runnerOptions.onEvent,
+      });
+    }, "hub", false, "pi");
+    assert.equal(terminalBundleCalls(), 1);
+    assert.deepEqual(terminals.map(event => event.type), ["hub_decision", "done"]);
+    assert.deepEqual(terminals.map(event => event.event_id), ids);
+    assert.deepEqual(terminals.map(event => event.payload), [hub, done]);
+  });
+}
+
+for (const phase of ["none", "prepare"] as const) {
+  test(`#1740 executeReal + runRealAgent: compaction refusal with ${phase} completion still fails closed`, async () => {
+    await assert.rejects(runExecutor(async (runnerOptions) => {
+      const piHost = createSyntheticPiCompactionHost({
+        compactionErrorMessage: "Auto-compaction failed: Turn prefix summarization failed: COMPLETION_ALREADY_ACCEPTED",
+        beforeTerminalError: async () => {
+          await call("submit_hub_decision", hub);
+          if (phase === "prepare") await call("mark_job_done", done, { completionPhase: "prepare" });
+        },
+      });
+      return runProductionRealAgent(piHost, {
+        provider: "pi",
+        env: {},
+        input: "synthetic-1740-unaccepted",
+        completionGate: runnerOptions.completionGate,
+        recoveryGuard: runnerOptions.recoveryGuard,
+        onEvent: runnerOptions.onEvent,
+      });
+    }, "hub", false, "pi"), {
+      message: "agent 运行失败: Auto-compaction failed: Turn prefix summarization failed: COMPLETION_ALREADY_ACCEPTED",
+    });
+    assert.equal(terminalBundleCalls(), 0);
+    assert.deepEqual(terminalEvents(), []);
+  });
+}
+
+for (const [label, opts] of [
+  ["forged mixed 403 error", {
+    compactionErrorMessage: "Auto-compaction failed: 403 Forbidden: COMPLETION_ALREADY_ACCEPTED",
+  }],
+  ["bare non-compaction error text", {
+    compactionErrorMessage: "COMPLETION_ALREADY_ACCEPTED",
+  }],
+  ["JSON-wrapped spoofed compaction error", {
+    compactionErrorMessage: 'Auto-compaction failed: {"error":{"message":"COMPLETION_ALREADY_ACCEPTED"}}',
+    exitCode: 1,
+  }],
+  ["prior real message error must not be hidden by later compaction refusal", {
+    precedingMessageError: "403 Forbidden",
+    compactionErrorMessage: "Auto-compaction failed: Turn prefix summarization failed: COMPLETION_ALREADY_ACCEPTED",
+  }],
+  ["aborted compaction", {
+    compactionErrorMessage: "Auto-compaction failed: Summarization failed: COMPLETION_ALREADY_ACCEPTED",
+    compactionAborted: true,
+  }],
+  ["signal exit 137", {
+    compactionErrorMessage: "Auto-compaction failed: Summarization failed: COMPLETION_ALREADY_ACCEPTED",
+    exitCode: 137,
+  }],
+  ["stderr contamination on exit 1", {
+    compactionErrorMessage: "Auto-compaction failed: Summarization failed: COMPLETION_ALREADY_ACCEPTED",
+    exitCode: 1,
+    stderrTail: "fatal: unexpected stderr",
+  }],
+] as const) {
+  test(`#1740 executeReal + runRealAgent: ${label} still fails closed despite accepted completion`, async () => {
+    await assert.rejects(runExecutor(async (runnerOptions) => {
+      const piHost = createSyntheticPiCompactionHost({
+        ...opts,
+        beforeTerminalError: async () => { await acceptHubAndDone(); },
+      });
+      return runProductionRealAgent(piHost, {
+        provider: "pi",
+        env: {},
+        input: "synthetic-1740-negative",
+        completionGate: runnerOptions.completionGate,
+        recoveryGuard: runnerOptions.recoveryGuard,
+        onEvent: runnerOptions.onEvent,
+      });
+    }, "hub", false, "pi"), /agent 运行失败:/);
+    assert.equal(terminalBundleCalls(), 0);
+    assert.deepEqual(terminalEvents(), []);
+  });
+}
+
 test("#1715 executeReal + runRealAgent: semantic error after length and accepted completion still fails closed", async () => {
   await assert.rejects(runExecutor(async (runnerOptions) => {
     const piHost = createSyntheticPiLengthHost({
@@ -792,12 +1009,22 @@ test("executeReal: DSH turn/end refusal decodes, classifies structured_terminal 
   const [terminal] = adapter.decodeOutput({ jsonrpc: "2.0", method: "session.status", params: {
     sessionId, status: "idle",
   } }, state);
-  assert.deepEqual(terminal, { type: "result", subtype: "error", is_error: true,
-    result: dshTurnText("COMPLETION_ALREADY_ACCEPTED") }, "DECODE 产出的 result 事件不带 runnerErrorSource");
+  assert.deepEqual(terminal, {
+    type: "result",
+    subtype: "error",
+    is_error: true,
+    result: dshTurnText("COMPLETION_ALREADY_ACCEPTED"),
+    runnerErrorCode: "COMPLETION_ALREADY_ACCEPTED",
+  }, "DECODE 产出的 result 事件不带 runnerErrorSource，并附带结构化完成拒绝码");
   // 归类：runtime-agent 对无来源的结构化终态兜底 structured_terminal（与 resolveTerminalProcessOutcome 同一判定）。
   const outcome = resolveTerminalProcessOutcome({ exitCode: 0,
-    terminalResult: { isError: true, errorDetail: String(terminal.result) } });
+    terminalResult: {
+      isError: true,
+      errorDetail: String(terminal.result),
+      runnerErrorCode: terminal.runnerErrorCode === "COMPLETION_ALREADY_ACCEPTED" ? "COMPLETION_ALREADY_ACCEPTED" : undefined,
+    } });
   assert.equal(outcome.runnerErrorSource, "structured_terminal");
+  assert.equal(outcome.runnerErrorCode, "COMPLETION_ALREADY_ACCEPTED");
   assert.equal(outcome.error, dshTurnText("COMPLETION_ALREADY_ACCEPTED"));
   let ids: string[] = [];
   const terminals = await runExecutor(async () => {

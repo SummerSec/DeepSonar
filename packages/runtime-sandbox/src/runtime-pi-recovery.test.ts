@@ -948,6 +948,115 @@ for (const [code, termination] of [
   });
 }
 
+for (const exitCode of [0, 1] as const) {
+  test(`#1740 Pi auto-compaction wrapping COMPLETION_ALREADY_ACCEPTED after message_end keeps structured completion refusal (exit=${exitCode})`, async () => {
+    const fake = host(() => {
+      const proc = new PiProcess((command, process) => {
+        if (command.type === "get_state") state(process, command);
+        else if (command.type === "prompt") {
+          process.emit({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } });
+          process.emit({ type: "agent_start" });
+          process.emit({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "COMPLETION_ALREADY_ACCEPTED" } });
+          process.emit({ type: "compaction_start", reason: "threshold" });
+          process.emit({ type: "summarization_retry_scheduled", attempt: 1, delayMs: 1000 });
+          process.emit({ type: "summarization_retry_attempt_start", attempt: 1 });
+          process.emit({ type: "summarization_retry_finished", attempt: 1, success: false });
+          process.emit({ type: "compaction_end", reason: "threshold", aborted: false,
+            errorMessage: "Auto-compaction failed: Turn prefix summarization failed: COMPLETION_ALREADY_ACCEPTED" });
+          process.emit({ type: "agent_end" });
+          process.emit({ type: "agent_settled", aborted: false });
+        }
+      });
+      proc.exitCode = exitCode;
+      return proc;
+    });
+    const result = await runRealAgent(fake.runtime, { provider: "pi", env: {}, input: "bootstrap", completionGate: () => true });
+    assert.equal(result.error, exitCode === 0
+      ? "Pi message ended: error: COMPLETION_ALREADY_ACCEPTED"
+      : "agent CLI 退出码 1: Pi message ended: error: COMPLETION_ALREADY_ACCEPTED");
+    assert.equal(result.errorKind, "runner");
+    assert.equal(result.runnerErrorSource, exitCode === 0 ? "structured_terminal" : "process");
+    assert.equal(result.runnerErrorCode, "COMPLETION_ALREADY_ACCEPTED");
+    assert.equal(result.terminalOutcome, "failure");
+  });
+}
+
+for (const [exitCode, resultField, stderrTail, expectCode] of [
+  [0, undefined, "", "COMPLETION_ALREADY_ACCEPTED"],
+  [0, null, "", "COMPLETION_ALREADY_ACCEPTED"],
+  [1, undefined, "", "COMPLETION_ALREADY_ACCEPTED"],
+  [137, undefined, "", undefined],
+  [1, undefined, "fatal stderr contamination", undefined],
+] as const) {
+  test(`#1740 direct Pi compaction COMPLETION_ALREADY_ACCEPTED without prior message_end (exit=${exitCode}, result=${String(resultField)}, stderr=${Boolean(stderrTail)})`, async () => {
+    const compactionError = "Auto-compaction failed: Summarization failed: COMPLETION_ALREADY_ACCEPTED";
+    const fake = host(() => {
+      const proc = new PiProcess((command, process) => {
+        if (command.type === "get_state") state(process, command);
+        else if (command.type === "prompt") {
+          process.emit({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } });
+          process.emit({ type: "agent_start" });
+          process.emit({ type: "compaction_start", reason: "threshold" });
+          const frame: Record<string, unknown> = {
+            type: "compaction_end", reason: "threshold", aborted: false, errorMessage: compactionError,
+          };
+          if (resultField === null) frame.result = null;
+          process.emit(frame);
+          process.emit({ type: "agent_end" });
+          process.emit({ type: "agent_settled", aborted: false });
+          if (stderrTail) process.queue.push({ type: "stderr", chunk: stderrTail });
+        }
+      });
+      proc.exitCode = exitCode;
+      return proc;
+    });
+    const result = await runRealAgent(fake.runtime, { provider: "pi", env: {}, input: "bootstrap", completionGate: () => true });
+    assert.equal(result.errorKind, "runner");
+    assert.equal(result.runnerErrorSource, exitCode === 0 ? "structured_terminal" : "process");
+    assert.equal(result.runnerErrorCode, expectCode);
+    assert.equal(result.terminalOutcome, "failure");
+    assert.ok(result.error?.includes(compactionError));
+  });
+}
+
+test("#1740 Pi compaction COMPLETION_ALREADY_ACCEPTED without agent_settled stays process failure without structured code", async () => {
+  const fake = host(() => new PiProcess((command, process) => {
+    if (command.type === "get_state") state(process, command);
+    else if (command.type === "prompt") {
+      process.emit({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } });
+      process.emit({ type: "agent_start" });
+      process.emit({ type: "compaction_end", reason: "threshold", aborted: false,
+        errorMessage: "Auto-compaction failed: Summarization failed: COMPLETION_ALREADY_ACCEPTED" });
+      process.ended = true;
+    }
+  }));
+  const result = await runRealAgent(fake.runtime, { provider: "pi", env: {}, input: "bootstrap", completionGate: () => true });
+  assert.equal(result.runnerErrorSource, "process");
+  assert.equal(result.runnerErrorCode, undefined);
+  assert.equal(result.terminalOutcome, "failure");
+  assert.match(result.error ?? "", /without a structured terminal result/u);
+});
+
+test("#1740 late compaction COMPLETION_ALREADY_ACCEPTED after agent_settled does not overwrite settled refusal", async () => {
+  const fake = host(() => new PiProcess((command, process) => {
+    if (command.type === "get_state") state(process, command);
+    else if (command.type === "prompt") {
+      process.emit({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } });
+      process.emit({ type: "agent_start" });
+      process.emit({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "COMPLETION_ALREADY_ACCEPTED" } });
+      process.emit({ type: "agent_end" });
+      process.emit({ type: "agent_settled", aborted: false });
+      process.emit({ type: "compaction_end", reason: "threshold", aborted: false,
+        errorMessage: "Auto-compaction failed: Turn prefix summarization failed: COMPLETION_ALREADY_ACCEPTED" });
+    }
+  }));
+  const result = await runRealAgent(fake.runtime, { provider: "pi", env: {}, input: "bootstrap", completionGate: () => true });
+  assert.equal(result.error, "Pi message ended: error: COMPLETION_ALREADY_ACCEPTED");
+  assert.equal(result.runnerErrorSource, "structured_terminal");
+  assert.equal(result.runnerErrorCode, "COMPLETION_ALREADY_ACCEPTED");
+  assert.equal(result.terminalOutcome, "failure");
+});
+
 for (const stopReason of ["waiting_human", "guard_missing"]) {
   test(`#958 successful response does not nudge ${stopReason} after length repair`, async () => {
     let prompts = 0;

@@ -524,6 +524,12 @@ export type {
   ContextTransformStage,
 } from "./context-contract.js";
 
+export {
+  COMPLETION_ALREADY_ACCEPTED_CODE,
+  matchesProcessInnerCompletionRefusal,
+  matchesStructuredCompletionRefusal,
+  type StructuredRunnerErrorCode,
+} from "./completion-refusal.js";
 export { hasInvalidProviderHeaders, sanitizeProviderCustomHeaders, isForbiddenProviderHeader,
   PROVIDER_CUSTOM_HEADER_LIMITS, type ProviderCustomHeaderResolution, type ProviderCustomHeaders } from "./provider-header-policy.js";
 export {
