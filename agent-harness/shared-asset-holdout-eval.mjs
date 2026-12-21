@@ -12,6 +12,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { assetDomains, assetKinds, assetPlatforms } from "../packages/shared-types/dist/asset-classification.js";
 
 export const SYNTHETIC_DISCLAIMER =
   "仅合成夹具，非独立人工标注；无独立人工标注前，所有自动分类规则必须保持「建议（suggestion）」层，严禁启用确定分类层或宣称通过阶段 D 质量门。";
@@ -25,10 +26,11 @@ export const PROPOSAL_QUALITY_THRESHOLDS = Object.freeze({
   maxRequiredMissingOrMisrouted: 0,
 });
 
+// 统一复用 @deepsonar/shared-types 导出的受控词表，绝不硬编码旧平台列表（含后续新增如 harmony）
 const EVAL_FACET_VALUES = Object.freeze({
-  domains: ["web", "mobile", "desktop", "iot", "server", "cloud"],
-  kinds: ["source", "api", "document", "package", "firmware", "config", "dataset", "log"],
-  platforms: ["android", "ios", "windows", "macos", "linux"],
+  domains: assetDomains,
+  kinds: assetKinds,
+  platforms: assetPlatforms,
 });
 
 function sha256Hex(input) {
