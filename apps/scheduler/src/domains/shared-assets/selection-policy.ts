@@ -1,0 +1,1303 @@
+/**
+ * 共享资产分类与按需获取提案（#1668）阶段 B 纯离线选择、筛选、排序与隔离判定模块。
+ *
+ * 设计边界：
+ * - 自包含最小类型定义，不依赖 schema v97 新表或阶段 A 未合并契约；受控词表与 #1723 保持一致。
+ * - 纯确定性逻辑，零数据库 / 文件系统 / 网络副作用，不改变当前生产或线上运行路径。
+ * - 权限与隔离决定可见上限，分类与偏好只影响查找和排序，不扩权、不编造置信分。
+ */
+
+import { createHash } from "node:crypto";
+
+export const SELECTION_POLICY_VERSION = "phase-b.selection-policy/v1" as const;
+export const ASSET_DOMAINS = ["web", "mobile", "desktop", "iot", "server", "cloud"] as const;
+export const ASSET_KINDS = ["source", "api", "document", "package", "firmware", "config", "dataset", "log"] as const;
+export const ASSET_PLATFORMS = ["android", "ios", "windows", "macos", "linux"] as const;
+export const ASSET_FACETS = ["domains", "kinds", "platforms"] as const;
+
+export type AssetDomain = (typeof ASSET_DOMAINS)[number];
+export type AssetKind = (typeof ASSET_KINDS)[number];
+export type AssetPlatform = (typeof ASSET_PLATFORMS)[number];
+export type AssetFacet = (typeof ASSET_FACETS)[number];
+export type SharedAssetScope = "platform" | "project" | "finding";
+export type SharedAssetStatus = "active" | "archived" | "quarantined";
+
+export const MAX_PREFER_KEYWORDS = 16;
+export const MAX_PREFER_KEYWORD_LENGTH = 64;
+
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/u;
+
+export interface AssetSelections {
+  readonly domains: readonly AssetDomain[];
+  readonly kinds: readonly AssetKind[];
+  readonly platforms: readonly AssetPlatform[];
+}
+
+export interface FrozenAssetClassification {
+  readonly domains?: readonly AssetDomain[];
+  readonly kinds?: readonly AssetKind[];
+  readonly platforms?: readonly AssetPlatform[];
+  /** 未经独立质量验收的低可靠自动建议；不得进入精确筛选，仅在排序第 ④ 级作弱信号。 */
+  readonly suggestions?: Partial<AssetSelections>;
+  readonly revision?: number;
+}
+
+export interface AuthorizedAssetScope {
+  readonly project_id: string;
+  readonly platform_enabled: boolean;
+  readonly allowed_finding_ids?: readonly string[];
+  /** 独立复核场景下明确通过独立性校验的版本白名单（与 candidate.independence_verified 互为可信依据）。 */
+  readonly independent_allowed_version_ids?: readonly string[];
+  /** 独立复核场景下必须被隔离的来源版本集合（无论其它字段如何，一律遮蔽）。 */
+  readonly isolated_source_version_ids?: readonly string[];
+}
+
+export interface FrozenCandidateAsset {
+  readonly asset_id: string;
+  readonly version_id: string;
+  readonly version: number;
+  readonly scope: SharedAssetScope;
+  readonly project_id: string | null;
+  readonly finding_id: string | null;
+  readonly key: string;
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly content_type?: string;
+  readonly origin?: string;
+  readonly status?: SharedAssetStatus;
+  /** 可选：仅用于检测提交前升版冲突，不用于静默切换版本。 */
+  readonly current_version?: number;
+  readonly current_version_id?: string;
+  readonly summary?: string | null;
+  readonly labels?: Readonly<Record<string, string>>;
+  /** 冻结版本创建时间（ISO-8601），仅在显式要求最新排序时参与第 ⑤ 级破平前序，绝不调换已选版本。 */
+  readonly version_created_at?: string | null;
+  readonly classification?: FrozenAssetClassification;
+  /** 仅服务端保存的目标挂载路径；未确认交付前严禁作为 read_path 返回给来宾。 */
+  readonly mount_path?: string;
+  /** 标记该候选版本是否已获独立性规则放行（用于独立复核隔离）。 */
+  readonly independence_verified?: boolean;
+}
+
+export interface SupersededAssetVersion {
+  readonly asset_id: string;
+  readonly key: string;
+  readonly scope: SharedAssetScope;
+  readonly project_id: string | null;
+  readonly finding_id: string | null;
+  readonly status?: SharedAssetStatus;
+  readonly selected_version_id: string;
+  readonly selected_version: number;
+  readonly selected_sha256: string;
+  readonly current_version_id: string;
+  readonly current_version: number;
+  readonly current_sha256: string;
+  readonly independence_verified?: boolean;
+}
+
+export interface SharedAssetInputRef {
+  readonly version_id: string;
+  readonly content_sha256: string;
+  readonly source?: "explicit_user_input" | "contract_required";
+}
+
+export type SharedAssetInputErrorCode =
+  | "invalid_shared_asset_input"
+  | "conflicting_shared_asset_input"
+  | "version_not_in_authorized_scope"
+  | "content_sha256_mismatch"
+  | "version_superseded_requires_confirmation";
+
+export interface SharedAssetSupersededDetail {
+  readonly asset_id: string;
+  readonly key: string;
+  readonly selected_version_id: string;
+  readonly selected_version: number;
+  readonly current_version_id: string;
+  readonly current_version: number;
+  readonly current_sha256: string;
+}
+
+export interface SharedAssetInputError {
+  readonly index: number;
+  readonly field: string;
+  readonly code: SharedAssetInputErrorCode;
+  readonly message: string;
+  readonly guidance: string;
+  readonly repairable: boolean;
+  readonly requires_user_confirmation: boolean;
+  readonly preserve_draft: boolean;
+  /** 仅在调用方具备原件授权且发生提交前升版冲突时提供最新可见版本信息，无权时严禁泄露。 */
+  readonly superseded_detail?: SharedAssetSupersededDetail;
+}
+
+export interface ValidatedSharedAssetInput {
+  readonly version_id: string;
+  readonly content_sha256: string;
+  readonly asset_id: string;
+  readonly version: number;
+  readonly key: string;
+  readonly bytes: number;
+  readonly source: "explicit_user_input" | "contract_required";
+}
+
+export interface SharedAssetInputsValidationResult {
+  readonly ok: boolean;
+  readonly accepted: readonly ValidatedSharedAssetInput[];
+  readonly deduplicated_count: number;
+  readonly errors: readonly SharedAssetInputError[];
+  readonly requires_user_confirmation: boolean;
+  readonly preserve_draft: boolean;
+}
+
+export type QueryValidationErrorCode =
+  | "invalid_filter_value"
+  | "unclassified_facet_conflict"
+  | "suggested_match_requires_facet_value"
+  | "invalid_preference_value"
+  | "invalid_preference_keyword";
+
+export interface RepairableValidationError {
+  readonly field: string;
+  readonly code: QueryValidationErrorCode;
+  readonly message: string;
+  readonly guidance: string;
+  readonly allowed_values?: readonly string[];
+}
+
+export interface SharedAssetQueryFilter {
+  readonly scope?: SharedAssetScope;
+  readonly prefix?: string;
+  readonly domains?: readonly string[];
+  readonly kinds?: readonly string[];
+  readonly platforms?: readonly string[];
+  readonly unclassified?: readonly string[];
+  readonly query?: string;
+  readonly labels?: Readonly<Record<string, string>>;
+  readonly match?: "exact" | "suggested";
+}
+
+export interface NormalizedSharedAssetQueryFilter {
+  readonly scope?: SharedAssetScope;
+  readonly prefix?: string;
+  readonly domains: readonly AssetDomain[];
+  readonly kinds: readonly AssetKind[];
+  readonly platforms: readonly AssetPlatform[];
+  readonly unclassified: readonly AssetFacet[];
+  readonly query?: string;
+  readonly labels: Readonly<Record<string, string>>;
+  readonly match: "exact" | "suggested";
+}
+
+export interface SharedAssetPreferenceInput {
+  readonly domains?: readonly string[];
+  readonly kinds?: readonly string[];
+  readonly platforms?: readonly string[];
+  readonly keywords?: readonly string[];
+  /** 仅在任务显式要求“最新”时设为 true；仅影响第 ⑤ 级破平前序，绝不调换已选版本。 */
+  readonly prefer_newest?: boolean;
+}
+
+export interface NormalizedKeywordTerm {
+  readonly raw: string;
+  /** 同一概念的原始词与规范别名词合并为一个词项，防止中英别名重复加分。 */
+  readonly tokens: readonly string[];
+}
+
+export interface NormalizedPreferences {
+  readonly domains: readonly AssetDomain[];
+  readonly kinds: readonly AssetKind[];
+  readonly platforms: readonly AssetPlatform[];
+  readonly keywords: readonly NormalizedKeywordTerm[];
+  readonly prefer_newest: boolean;
+  readonly has_preferences: boolean;
+}
+
+export type JobIsolationMode =
+  | "standard"
+  | "catalog_readonly"
+  | "independent_review"
+  | "report"
+  | "knowledge_isolated"
+  | "trial_arm_asset_free"
+  | "system_asset_free";
+
+export interface JobIsolationPolicyDecision {
+  readonly mode: JobIsolationMode;
+  readonly clear_candidates: boolean;
+  readonly can_list_catalog: boolean;
+  readonly can_request_assets: boolean;
+  readonly allow_initial_delivery: boolean;
+  readonly expose_prompt_hint: boolean;
+  readonly require_independence_proof: boolean;
+  readonly restrict_candidates_to_explicit_sources: boolean;
+}
+
+export type RankingReasonCode =
+  | "required_input"
+  | "explicit_association"
+  | "kind_matched"
+  | "platform_matched"
+  | "domain_matched"
+  | "path_keyword_matched"
+  | "summary_keyword_matched"
+  | "label_keyword_matched"
+  | "suggestion_kind_matched"
+  | "suggestion_platform_matched"
+  | "suggestion_domain_matched"
+  | "newest_frozen_version";
+
+export interface RankedCandidateResult {
+  readonly candidate: FrozenCandidateAsset;
+  readonly reasons: readonly RankingReasonCode[];
+  readonly is_required_input: boolean;
+  readonly is_explicit_association: boolean;
+}
+
+export interface ProjectedCatalogListItem {
+  readonly asset_id: string;
+  readonly version_id: string;
+  readonly version: number;
+  readonly scope: SharedAssetScope;
+  readonly key: string;
+  readonly content_sha256: string;
+  readonly bytes: number;
+  readonly summary?: string;
+  readonly classification: AssetSelections & {
+    readonly suggestions: AssetSelections;
+    readonly revision: number;
+  };
+  readonly reasons: readonly RankingReasonCode[];
+  readonly availability: "delivered" | "requestable" | "catalog_only";
+  /** 仅已确认交付且非只读目录作业的条目携带 read_path；未交付候选严禁包含此字段。 */
+  readonly read_path?: string;
+}
+
+export interface FacetCounts {
+  readonly domains: Readonly<Record<AssetDomain, number>>;
+  readonly kinds: Readonly<Record<AssetKind, number>>;
+  readonly platforms: Readonly<Record<AssetPlatform, number>>;
+}
+
+export interface FrozenJobSelection {
+  readonly policy_version: typeof SELECTION_POLICY_VERSION;
+  readonly selection_revision: string;
+  readonly isolation: JobIsolationPolicyDecision;
+  readonly candidates: readonly FrozenCandidateAsset[];
+  readonly initial_delivery_version_ids: readonly string[];
+  readonly explicitly_associated_version_ids: readonly string[];
+  /** 仅服务端离线核验记录：被隔离或越权排除的数量，严禁展示给来宾或写入提示词。 */
+  readonly suppressed_count: number;
+  readonly input_validation: SharedAssetInputsValidationResult;
+}
+
+export interface FrozenSelectionQueryResult {
+  readonly ok: boolean;
+  readonly errors: readonly RepairableValidationError[];
+  readonly selection_revision: string;
+  readonly can_list_catalog: boolean;
+  readonly can_request_assets: boolean;
+  readonly items: readonly ProjectedCatalogListItem[];
+  readonly ranked: readonly RankedCandidateResult[];
+  readonly counts: {
+    readonly total: number;
+    readonly exact: number;
+    readonly suggested: number;
+    readonly facets: FacetCounts;
+  };
+}
+
+// ---------- 受控词表与中文别名（仅服务检索排序，不扩权、不编造置信分） ----------
+
+const DOMAIN_SET = new Set<string>(ASSET_DOMAINS);
+const KIND_SET = new Set<string>(ASSET_KINDS);
+const PLATFORM_SET = new Set<string>(ASSET_PLATFORMS);
+const FACET_SET = new Set<string>(ASSET_FACETS);
+const SCOPE_SET = new Set<string>(["platform", "project", "finding"]);
+
+const DOMAIN_ALIASES: Readonly<Record<string, AssetDomain>> = {
+  web: "web", "网页": "web", "网页端": "web", "前端": "web", "网站": "web", h5: "web",
+  mobile: "mobile", "移动": "mobile", "移动端": "mobile", "手机": "mobile", "手机端": "mobile", "手机应用": "mobile", app: "mobile",
+  desktop: "desktop", "桌面": "desktop", "桌面端": "desktop", "桌面客户端": "desktop", pc: "desktop",
+  iot: "iot", "物联网": "iot", "嵌入式": "iot", "设备": "iot",
+  server: "server", "服务端": "server", "后端": "server", "服务器": "server",
+  cloud: "cloud", "云": "cloud", "云端": "cloud", "云平台": "cloud", "云原生": "cloud",
+};
+
+const KIND_ALIASES: Readonly<Record<string, AssetKind>> = {
+  source: "source", "源码": "source", "源代码": "source", "代码": "source",
+  api: "api", "接口": "api", "接口定义": "api", "接口文档": "api", openapi: "api", swagger: "api",
+  document: "document", "文档": "document", "说明": "document", "说明文档": "document", "手册": "document", "说明书": "document",
+  package: "package", "安装包": "package", "应用包": "package", "发行包": "package", apk: "package", ipa: "package",
+  firmware: "firmware", "固件": "firmware",
+  config: "config", "配置": "config", "配置文件": "config", "部署清单": "config",
+  dataset: "dataset", "数据集": "dataset",
+  log: "log", "日志": "log",
+};
+
+const PLATFORM_ALIASES: Readonly<Record<string, AssetPlatform>> = {
+  android: "android", "安卓": "android",
+  ios: "ios", "苹果": "ios", iphone: "ios", ipad: "ios",
+  windows: "windows", win: "windows",
+  macos: "macos", mac: "macos", osx: "macos", "os x": "macos",
+  linux: "linux",
+};
+
+// ---------- 基础规范化工具 ----------
+
+function compareCodePoint(a: string, b: string): number {
+  return a === b ? 0 : a < b ? -1 : 1;
+}
+
+export function normalizeLogicalPath(key: string): string {
+  return key.trim().replaceAll("\\", "/").replace(/^\/+/u, "").replace(/\/+/gu, "/");
+}
+
+function normalizeFacetArray<T extends string>(values: readonly T[] | undefined, allowed: ReadonlySet<string>): T[] {
+  if (!values?.length) return [];
+  const seen = new Set<T>();
+  for (const item of values) if (allowed.has(item)) seen.add(item);
+  return [...seen].sort(compareCodePoint);
+}
+
+function normalizeClassification(raw: FrozenAssetClassification | undefined) {
+  const domains = normalizeFacetArray(raw?.domains, DOMAIN_SET);
+  const kinds = normalizeFacetArray(raw?.kinds, KIND_SET);
+  const platforms = normalizeFacetArray(raw?.platforms, PLATFORM_SET);
+  const dSet = new Set<string>(domains), kSet = new Set<string>(kinds), pSet = new Set<string>(platforms);
+  return {
+    domains,
+    kinds,
+    platforms,
+    suggestions: {
+      domains: normalizeFacetArray(raw?.suggestions?.domains, DOMAIN_SET).filter((v) => !dSet.has(v)),
+      kinds: normalizeFacetArray(raw?.suggestions?.kinds, KIND_SET).filter((v) => !kSet.has(v)),
+      platforms: normalizeFacetArray(raw?.suggestions?.platforms, PLATFORM_SET).filter((v) => !pSet.has(v)),
+    },
+    revision: typeof raw?.revision === "number" && Number.isSafeInteger(raw.revision) && raw.revision >= 0 ? raw.revision : 0,
+  };
+}
+
+function cloneFrozenCandidate(asset: FrozenCandidateAsset): FrozenCandidateAsset {
+  const cls = normalizeClassification(asset.classification);
+  const labels = asset.labels ? Object.freeze({ ...asset.labels }) : undefined;
+  return Object.freeze({
+    ...asset,
+    key: normalizeLogicalPath(asset.key),
+    ...(labels ? { labels } : {}),
+    classification: Object.freeze({
+      domains: Object.freeze(cls.domains),
+      kinds: Object.freeze(cls.kinds),
+      platforms: Object.freeze(cls.platforms),
+      suggestions: Object.freeze({
+        domains: Object.freeze(cls.suggestions.domains),
+        kinds: Object.freeze(cls.suggestions.kinds),
+        platforms: Object.freeze(cls.suggestions.platforms),
+      }),
+      revision: cls.revision,
+    }),
+  });
+}
+
+function parseTimestampMs(iso: string | null | undefined): number {
+  if (typeof iso !== "string" || !iso.trim()) return Number.NEGATIVE_INFINITY;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+}
+
+function emptyFacetCounts(): FacetCounts {
+  return {
+    domains: Object.fromEntries(ASSET_DOMAINS.map((d) => [d, 0])) as Record<AssetDomain, number>,
+    kinds: Object.fromEntries(ASSET_KINDS.map((k) => [k, 0])) as Record<AssetKind, number>,
+    platforms: Object.fromEntries(ASSET_PLATFORMS.map((p) => [p, 0])) as Record<AssetPlatform, number>,
+  };
+}
+
+// ---------- 1. 权限上限与作业类型默认隔离策略判定 ----------
+
+/**
+ * 判定单个候选资产是否处于本次作业授权上限且处于活跃状态。
+ * 先检查归属权限，再检查活跃状态；权限不符时直接拒绝，不返回存在性细节。
+ */
+export function isAssetInAuthorizedScope(
+  asset: Pick<FrozenCandidateAsset, "scope" | "project_id" | "finding_id" | "status">,
+  scope: AuthorizedAssetScope,
+): boolean {
+  const scopeAuthorized = asset.scope === "platform"
+    ? scope.platform_enabled === true
+    : asset.scope === "project"
+      ? asset.project_id === scope.project_id
+      : asset.scope === "finding"
+        ? asset.project_id === scope.project_id
+          && typeof asset.finding_id === "string"
+          && (scope.allowed_finding_ids ?? []).includes(asset.finding_id)
+        : false;
+  return scopeAuthorized && (asset.status ?? "active") === "active";
+}
+
+/** 独立复核隔离规则：无法证明独立的候选一律遮蔽，被隔离来源严禁放行。 */
+export function isAssetAllowedByIndependence(
+  asset: Pick<FrozenCandidateAsset, "version_id" | "independence_verified">,
+  scope: AuthorizedAssetScope,
+): boolean {
+  if (scope.isolated_source_version_ids?.includes(asset.version_id)) return false;
+  return asset.independence_verified === true || (scope.independent_allowed_version_ids?.includes(asset.version_id) ?? false);
+}
+
+/**
+ * 作业类型默认隔离策略判定（提案第 5.5 节与工程反例 16）。
+ */
+export function resolveJobIsolationPolicy(
+  mode: JobIsolationMode,
+  allowedTools: readonly string[] = ["list_shared_assets", "request_shared_asset"],
+): JobIsolationPolicyDecision {
+  const toolSet = new Set(allowedTools);
+  const hasListTool = toolSet.has("list_shared_assets");
+  const hasRequestTool = toolSet.has("request_shared_asset");
+  const isAssetFree = mode === "knowledge_isolated" || mode === "trial_arm_asset_free" || mode === "system_asset_free";
+
+  return Object.freeze({
+    mode,
+    clear_candidates: isAssetFree,
+    can_list_catalog: !isAssetFree && hasListTool,
+    can_request_assets: !isAssetFree && mode !== "catalog_readonly" && mode !== "report" && hasRequestTool,
+    allow_initial_delivery: !isAssetFree && mode !== "catalog_readonly",
+    expose_prompt_hint: !isAssetFree && hasListTool,
+    require_independence_proof: mode === "independent_review",
+    restrict_candidates_to_explicit_sources: mode === "report",
+  });
+}
+
+// ---------- 2. shared_asset_inputs[] 校验与去重 ----------
+
+function makeInputError(
+  index: number,
+  field: string,
+  code: SharedAssetInputErrorCode,
+  message: string,
+  guidance: string,
+  extra: { requires_user_confirmation?: boolean; superseded_detail?: SharedAssetSupersededDetail } = {},
+): SharedAssetInputError {
+  return {
+    index,
+    field,
+    code,
+    message,
+    guidance,
+    repairable: true,
+    requires_user_confirmation: extra.requires_user_confirmation ?? false,
+    preserve_draft: true,
+    ...(extra.superseded_detail ? { superseded_detail: extra.superseded_detail } : {}),
+  };
+}
+
+/**
+ * 校验并去重创建任务时提交的 `shared_asset_inputs[]`（提案第 5.2、6.3 节）：
+ * - 同版本（version_id + content_sha256 一致）去重合并；同 version_id 不同摘要拒绝。
+ * - 不在当前授权或独立性上限内的版本一律拒绝，不猜同名、同摘要或最新版，不披露存在性。
+ * - 提交前发生升版时返回需用户确认的结构化错误并保留草稿，绝不静默替换。
+ */
+export function validateSharedAssetInputs(input: {
+  readonly inputs: readonly SharedAssetInputRef[];
+  readonly scope: AuthorizedAssetScope;
+  readonly catalog_assets: readonly FrozenCandidateAsset[];
+  readonly authorized_superseded_versions?: readonly SupersededAssetVersion[];
+  readonly isolation_mode?: JobIsolationMode;
+}): SharedAssetInputsValidationResult {
+  const isolation = resolveJobIsolationPolicy(input.isolation_mode ?? "standard");
+  const authorizedByVersion = new Map<string, FrozenCandidateAsset>();
+  const supersededByVersion = new Map<string, SupersededAssetVersion>();
+
+  if (!isolation.clear_candidates) {
+    for (const asset of input.catalog_assets) {
+      if (!isAssetInAuthorizedScope(asset, input.scope)) continue;
+      if (isolation.require_independence_proof && !isAssetAllowedByIndependence(asset, input.scope)) continue;
+      if (!authorizedByVersion.has(asset.version_id)) authorizedByVersion.set(asset.version_id, asset);
+    }
+    for (const superseded of input.authorized_superseded_versions ?? []) {
+      if (!isAssetInAuthorizedScope(superseded, input.scope)) continue;
+      if (
+        isolation.require_independence_proof
+        && !isAssetAllowedByIndependence(
+          { version_id: superseded.selected_version_id, independence_verified: superseded.independence_verified },
+          input.scope,
+        )
+      ) continue;
+      if (!supersededByVersion.has(superseded.selected_version_id)) {
+        supersededByVersion.set(superseded.selected_version_id, superseded);
+      }
+    }
+  }
+
+  const errors: SharedAssetInputError[] = [];
+  const accepted: ValidatedSharedAssetInput[] = [];
+  const seenDigestByVersion = new Map<string, string>();
+  let deduplicatedCount = 0;
+
+  for (let index = 0; index < input.inputs.length; index++) {
+    const raw = input.inputs[index];
+    const versionId = typeof raw?.version_id === "string" ? raw.version_id.trim() : "";
+    const digest = typeof raw?.content_sha256 === "string" ? raw.content_sha256.trim().toLowerCase() : "";
+
+    if (!versionId || CONTROL_CHAR_RE.test(versionId)) {
+      errors.push(makeInputError(
+        index, `shared_asset_inputs[${index}].version_id`, "invalid_shared_asset_input",
+        "shared_asset_inputs 项缺少有效的 version_id。",
+        "请从当前授权目录复制精确的 version_id 后重新提交。",
+      ));
+      continue;
+    }
+
+    if (!SHA256_RE.test(digest)) {
+      errors.push(makeInputError(
+        index, `shared_asset_inputs[${index}].content_sha256`, "invalid_shared_asset_input",
+        "shared_asset_inputs 项的 content_sha256 必须为 64 位小写十六进制摘要。",
+        "请从同一条目录记录成对复制 version_id 与 content_sha256 后重新提交。",
+      ));
+      continue;
+    }
+
+    const priorDigest = seenDigestByVersion.get(versionId);
+    if (priorDigest !== undefined) {
+      if (priorDigest === digest) deduplicatedCount++;
+      else errors.push(makeInputError(
+        index, `shared_asset_inputs[${index}].content_sha256`, "conflicting_shared_asset_input",
+        "同一 version_id 携带了相互矛盾的 content_sha256。",
+        "请删除冲突条目，只保留目录中与该 version_id 匹配的唯一校验值。",
+      ));
+      continue;
+    }
+
+    const superseded = supersededByVersion.get(versionId);
+    if (superseded) {
+      if (superseded.selected_sha256.toLowerCase() !== digest) {
+        errors.push(makeInputError(
+          index, `shared_asset_inputs[${index}].content_sha256`, "content_sha256_mismatch",
+          "提交的 content_sha256 与所选共享资产版本不一致。",
+          "请重新读取当前授权目录，使用同一条记录里的 version_id 与 content_sha256。",
+        ));
+      } else {
+        const key = normalizeLogicalPath(superseded.key);
+        errors.push(makeInputError(
+          index, `shared_asset_inputs[${index}]`, "version_superseded_requires_confirmation",
+          `所选文件 ${key} 在提交前已从第 ${superseded.selected_version} 版更新为第 ${superseded.current_version} 版，未静默替换。`,
+          "已保留当前草稿；请确认采用最新版本的 version_id 与 content_sha256，或移除该文件后再提交。",
+          {
+            requires_user_confirmation: true,
+            superseded_detail: {
+              asset_id: superseded.asset_id,
+              key,
+              selected_version_id: superseded.selected_version_id,
+              selected_version: superseded.selected_version,
+              current_version_id: superseded.current_version_id,
+              current_version: superseded.current_version,
+              current_sha256: superseded.current_sha256.toLowerCase(),
+            },
+          },
+        ));
+      }
+      continue;
+    }
+
+    const matched = authorizedByVersion.get(versionId);
+    if (!matched) {
+      // 不按同名、同摘要或最新版猜测，也不披露越权资产是否存在或已隔离。
+      errors.push(makeInputError(
+        index, `shared_asset_inputs[${index}].version_id`, "version_not_in_authorized_scope",
+        "指定的共享资产版本不在本次授权范围内或不可用，未尝试匹配同名或最新版本。",
+        "请重新查询当前授权目录，仅提交授权范围内活跃版本的 version_id 与 content_sha256。",
+      ));
+      continue;
+    }
+
+    if (matched.sha256.toLowerCase() !== digest) {
+      errors.push(makeInputError(
+        index, `shared_asset_inputs[${index}].content_sha256`, "content_sha256_mismatch",
+        "提交的版本校验值与本次授权目录不一致。",
+        "请重新查看本次资料目录，使用同一条记录里的 version_id 与 content_sha256 再次提交。",
+      ));
+      continue;
+    }
+
+    if (
+      (typeof matched.current_version === "number" && matched.current_version > matched.version)
+      || (typeof matched.current_version_id === "string" && matched.current_version_id !== matched.version_id)
+    ) {
+      const currentVersionId = matched.current_version_id ?? matched.version_id;
+      const latestInCatalog = authorizedByVersion.get(currentVersionId);
+      const key = normalizeLogicalPath(matched.key);
+      errors.push(makeInputError(
+        index, `shared_asset_inputs[${index}]`, "version_superseded_requires_confirmation",
+        `所选文件 ${key} 在提交前已更新为新版本，未静默替换。`,
+        "已保留当前草稿；请核对最新版本变化后手动确认新版本，或取消引用后再提交。",
+        {
+          requires_user_confirmation: true,
+          superseded_detail: {
+            asset_id: matched.asset_id,
+            key,
+            selected_version_id: matched.version_id,
+            selected_version: matched.version,
+            current_version_id: currentVersionId,
+            current_version: matched.current_version ?? matched.version,
+            current_sha256: (latestInCatalog?.sha256 ?? matched.sha256).toLowerCase(),
+          },
+        },
+      ));
+      continue;
+    }
+
+    seenDigestByVersion.set(versionId, digest);
+    accepted.push({
+      version_id: matched.version_id,
+      content_sha256: matched.sha256.toLowerCase(),
+      asset_id: matched.asset_id,
+      version: matched.version,
+      key: normalizeLogicalPath(matched.key),
+      bytes: matched.bytes,
+      source: raw.source ?? "explicit_user_input",
+    });
+  }
+
+  return {
+    ok: errors.length === 0,
+    accepted: errors.length === 0 ? accepted : [],
+    deduplicated_count: deduplicatedCount,
+    errors,
+    requires_user_confirmation: errors.some((e) => e.requires_user_confirmation),
+    preserve_draft: errors.length > 0,
+  };
+}
+
+// ---------- 3. 查询筛选与 unclassified 互斥校验 ----------
+
+export function validateAndNormalizeQueryFilter(
+  raw: SharedAssetQueryFilter = {},
+): { ok: true; filter: NormalizedSharedAssetQueryFilter } | { ok: false; errors: readonly RepairableValidationError[] } {
+  const errors: RepairableValidationError[] = [];
+
+  let scope: SharedAssetScope | undefined;
+  if (raw.scope !== undefined) {
+    if (typeof raw.scope === "string" && SCOPE_SET.has(raw.scope)) scope = raw.scope;
+    else errors.push({
+      field: "scope", code: "invalid_filter_value",
+      message: `筛选范围 scope 取值无效：${String(raw.scope)}。`,
+      guidance: "请将 scope 修改为 platform、project 或 finding。",
+      allowed_values: ["platform", "project", "finding"],
+    });
+  }
+
+  const parseEnumList = <T extends string>(
+    field: string,
+    values: readonly string[] | undefined,
+    allowedSet: ReadonlySet<string>,
+    allowedList: readonly T[],
+  ): T[] => {
+    const valid = new Set<T>();
+    for (const item of values ?? []) {
+      const token = typeof item === "string" ? item.trim().toLowerCase() : "";
+      if (!allowedSet.has(token)) {
+        errors.push({
+          field, code: "invalid_filter_value",
+          message: `筛选字段 ${field} 包含未受控取值：${String(item)}。`,
+          guidance: `请仅使用受控词表值：${allowedList.join(", ")}。`,
+          allowed_values: allowedList,
+        });
+      } else {
+        valid.add(token as T);
+      }
+    }
+    return [...valid].sort(compareCodePoint);
+  };
+
+  const domains = parseEnumList("domains", raw.domains, DOMAIN_SET, ASSET_DOMAINS);
+  const kinds = parseEnumList("kinds", raw.kinds, KIND_SET, ASSET_KINDS);
+  const platforms = parseEnumList("platforms", raw.platforms, PLATFORM_SET, ASSET_PLATFORMS);
+  const unclassified = parseEnumList("unclassified", raw.unclassified, FACET_SET, ASSET_FACETS);
+
+  // 同维度指定值与 unclassified 同传时拒绝并给出可修正错误
+  const facetValues: Record<AssetFacet, readonly string[]> = { domains, kinds, platforms };
+  for (const facet of unclassified) {
+    if (facetValues[facet].length > 0) {
+      errors.push({
+        field: facet, code: "unclassified_facet_conflict",
+        message: `筛选条件冲突：维度 ${facet} 不能同时指定具体值与 unclassified=${facet}。`,
+        guidance: `请二选一：要么移除 ${facet} 的具体值以筛选“未确定”，要么从 unclassified 中移除 ${facet}。`,
+      });
+    }
+  }
+
+  const match = raw.match ?? "exact";
+  if (match !== "exact" && match !== "suggested") {
+    errors.push({
+      field: "match", code: "invalid_filter_value",
+      message: `match 取值无效：${String(raw.match)}。`,
+      guidance: "请将 match 设为 exact 或 suggested。",
+      allowed_values: ["exact", "suggested"],
+    });
+  } else if (match === "suggested" && domains.length === 0 && kinds.length === 0 && platforms.length === 0) {
+    errors.push({
+      field: "match", code: "suggested_match_requires_facet_value",
+      message: "使用 match=suggested 时必须至少指定一个具体的 domains、kinds 或 platforms 取值。",
+      guidance: "请补充至少一个具体分类值，或将 match 改为 exact（默认）。",
+    });
+  }
+
+  if (errors.length > 0) return { ok: false, errors };
+
+  const prefix = typeof raw.prefix === "string" && raw.prefix.trim() ? normalizeLogicalPath(raw.prefix) : undefined;
+  const query = typeof raw.query === "string" && raw.query.trim() ? raw.query.trim().toLowerCase() : undefined;
+  const labels: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw.labels ?? {})) if (typeof v === "string") labels[k] = v;
+
+  return {
+    ok: true,
+    filter: { ...(scope ? { scope } : {}), ...(prefix ? { prefix } : {}), domains, kinds, platforms, unclassified, ...(query ? { query } : {}), labels, match },
+  };
+}
+
+// ---------- 4. prefer 偏好归一化（含中文别名映射） ----------
+
+function parsePreferenceFacet<T extends string>(
+  field: string,
+  values: readonly string[] | undefined,
+  aliases: Readonly<Record<string, T>>,
+  allowed: readonly T[],
+  target: Set<T>,
+  errors: RepairableValidationError[],
+): void {
+  for (const item of values ?? []) {
+    const mapped = aliases[typeof item === "string" ? item.trim().toLowerCase() : ""];
+    if (mapped) target.add(mapped);
+    else errors.push({
+      field, code: "invalid_preference_value",
+      message: `${field} 包含未受控取值：${String(item)}。`,
+      guidance: `请仅使用受控词表值（或已支持中文别名）：${allowed.join(", ")}。`,
+      allowed_values: allowed,
+    });
+  }
+}
+
+/**
+ * 归一化排序偏好 `prefer`（提案第 5.3、6.3 节）：
+ * - 仅接受受控词表值（含中文别名）与长度受限关键词；中文别名仅服务检索排序，不扩权、不编造置信分。
+ */
+export function normalizePreferences(
+  raw: SharedAssetPreferenceInput = {},
+): { ok: true; preferences: NormalizedPreferences } | { ok: false; errors: readonly RepairableValidationError[] } {
+  const errors: RepairableValidationError[] = [];
+  const domains = new Set<AssetDomain>();
+  const kinds = new Set<AssetKind>();
+  const platforms = new Set<AssetPlatform>();
+  const keywordTermsByKey = new Map<string, { raw: string; tokens: Set<string> }>();
+
+  parsePreferenceFacet("prefer.domains", raw.domains, DOMAIN_ALIASES, ASSET_DOMAINS, domains, errors);
+  parsePreferenceFacet("prefer.kinds", raw.kinds, KIND_ALIASES, ASSET_KINDS, kinds, errors);
+  parsePreferenceFacet("prefer.platforms", raw.platforms, PLATFORM_ALIASES, ASSET_PLATFORMS, platforms, errors);
+
+  const rawKeywords = raw.keywords ?? [];
+  if (rawKeywords.length > MAX_PREFER_KEYWORDS) {
+    errors.push({
+      field: "prefer.keywords", code: "invalid_preference_keyword",
+      message: `prefer.keywords 数量超过上限（最多 ${MAX_PREFER_KEYWORDS} 个，当前 ${rawKeywords.length} 个）。`,
+      guidance: `请精简关键词数量至 ${MAX_PREFER_KEYWORDS} 个以内后重新提交。`,
+    });
+  } else {
+    for (let i = 0; i < rawKeywords.length; i++) {
+      const value = typeof rawKeywords[i] === "string" ? rawKeywords[i].trim() : "";
+      if (!value) continue;
+      if (CONTROL_CHAR_RE.test(value)) {
+        errors.push({
+          field: `prefer.keywords[${i}]`, code: "invalid_preference_keyword",
+          message: "prefer.keywords 不得包含控制字符。",
+          guidance: "请移除控制字符后重新提交。",
+        });
+        continue;
+      }
+      if (value.length > MAX_PREFER_KEYWORD_LENGTH) {
+        errors.push({
+          field: `prefer.keywords[${i}]`, code: "invalid_preference_keyword",
+          message: `prefer.keywords[${i}] 长度超过上限（最多 ${MAX_PREFER_KEYWORD_LENGTH} 字符，当前 ${value.length} 字符）。`,
+          guidance: `请缩短为不超过 ${MAX_PREFER_KEYWORD_LENGTH} 个字符的检索关键词后重新提交。`,
+        });
+        continue;
+      }
+
+      const lower = value.toLowerCase();
+      const tokens = new Set<string>([lower]);
+      let canonicalKey = `kw:${lower}`;
+
+      const domainAlias = DOMAIN_ALIASES[lower];
+      if (domainAlias) { domains.add(domainAlias); tokens.add(domainAlias); canonicalKey = `domain:${domainAlias}`; }
+      const kindAlias = KIND_ALIASES[lower];
+      if (kindAlias) { kinds.add(kindAlias); tokens.add(kindAlias); canonicalKey = `kind:${kindAlias}`; }
+      const platformAlias = PLATFORM_ALIASES[lower];
+      if (platformAlias) { platforms.add(platformAlias); tokens.add(platformAlias); canonicalKey = `platform:${platformAlias}`; }
+
+      const existing = keywordTermsByKey.get(canonicalKey);
+      if (existing) for (const tok of tokens) existing.tokens.add(tok);
+      else keywordTermsByKey.set(canonicalKey, { raw: value, tokens });
+    }
+  }
+
+  if (errors.length > 0) return { ok: false, errors };
+
+  const normalizedDomains = [...domains].sort(compareCodePoint);
+  const normalizedKinds = [...kinds].sort(compareCodePoint);
+  const normalizedPlatforms = [...platforms].sort(compareCodePoint);
+  const keywords: NormalizedKeywordTerm[] = [...keywordTermsByKey.values()].map((entry) => ({
+    raw: entry.raw,
+    tokens: [...entry.tokens].sort(compareCodePoint),
+  }));
+  const preferNewest = raw.prefer_newest === true;
+
+  return {
+    ok: true,
+    preferences: {
+      domains: normalizedDomains,
+      kinds: normalizedKinds,
+      platforms: normalizedPlatforms,
+      keywords,
+      prefer_newest: preferNewest,
+      has_preferences:
+        normalizedDomains.length > 0 || normalizedKinds.length > 0 || normalizedPlatforms.length > 0
+        || keywords.length > 0 || preferNewest,
+    },
+  };
+}
+
+// ---------- 5. 筛选与分项计数（维度内并集、跨维度交集、多领域不重复计数） ----------
+
+function hasIntersection(values: readonly string[], targets: readonly string[]): boolean {
+  if (targets.length === 0) return true;
+  const set = new Set(values);
+  return targets.some((t) => set.has(t));
+}
+
+function matchesBaseConditions(candidate: FrozenCandidateAsset, filter: NormalizedSharedAssetQueryFilter): boolean {
+  if (filter.scope && candidate.scope !== filter.scope) return false;
+  const normKey = normalizeLogicalPath(candidate.key);
+  if (filter.prefix && !normKey.startsWith(filter.prefix)) return false;
+
+  const labelEntries = Object.entries(filter.labels);
+  if (labelEntries.length > 0 && (!candidate.labels || labelEntries.some(([k, v]) => candidate.labels![k] !== v))) {
+    return false;
+  }
+
+  if (filter.query) {
+    const parts: string[] = [normKey, ...(candidate.summary ? [candidate.summary] : [])];
+    for (const [k, v] of Object.entries(candidate.labels ?? {})) parts.push(k, v);
+    if (!parts.join(" ").toLowerCase().includes(filter.query)) return false;
+  }
+
+  const cls = normalizeClassification(candidate.classification);
+  // 有效集合为空即视为“未确定”，即使存在低可靠建议也不改变未确定状态。
+  return filter.unclassified.every((facet) => cls[facet].length === 0);
+}
+
+function matchesExactFacets(
+  candidate: FrozenCandidateAsset,
+  filter: NormalizedSharedAssetQueryFilter,
+  ignoreFacet?: AssetFacet,
+): boolean {
+  const cls = normalizeClassification(candidate.classification);
+  return (ignoreFacet === "domains" || filter.domains.length === 0 || hasIntersection(cls.domains, filter.domains))
+    && (ignoreFacet === "kinds" || filter.kinds.length === 0 || hasIntersection(cls.kinds, filter.kinds))
+    && (ignoreFacet === "platforms" || filter.platforms.length === 0 || hasIntersection(cls.platforms, filter.platforms));
+}
+
+function matchesSuggestedOnly(candidate: FrozenCandidateAsset, filter: NormalizedSharedAssetQueryFilter): boolean {
+  if (filter.domains.length === 0 && filter.kinds.length === 0 && filter.platforms.length === 0) return false;
+  if (matchesExactFacets(candidate, filter)) return false;
+  const cls = normalizeClassification(candidate.classification);
+  let usedSuggestion = false;
+  for (const facet of ASSET_FACETS) {
+    const targets = filter[facet];
+    if (targets.length === 0 || hasIntersection(cls[facet], targets)) continue;
+    if (!hasIntersection(cls.suggestions[facet], targets)) return false;
+    usedSuggestion = true;
+  }
+  return usedSuggestion;
+}
+
+function deduplicateByVersionId(candidates: readonly FrozenCandidateAsset[]): FrozenCandidateAsset[] {
+  const seen = new Set<string>();
+  const unique: FrozenCandidateAsset[] = [];
+  for (const candidate of candidates) {
+    if (seen.has(candidate.version_id)) continue;
+    seen.add(candidate.version_id);
+    unique.push(candidate);
+  }
+  return unique;
+}
+
+function computeFacetCounts(
+  baseMatched: readonly FrozenCandidateAsset[],
+  filter: NormalizedSharedAssetQueryFilter,
+): FacetCounts {
+  const counts = emptyFacetCounts();
+  const domains = counts.domains as Record<AssetDomain, number>;
+  const kinds = counts.kinds as Record<AssetKind, number>;
+  const platforms = counts.platforms as Record<AssetPlatform, number>;
+
+  for (const candidate of baseMatched) {
+    const cls = normalizeClassification(candidate.classification);
+    if (matchesExactFacets(candidate, filter, "domains")) for (const d of cls.domains) domains[d]++;
+    if (matchesExactFacets(candidate, filter, "kinds")) for (const k of cls.kinds) kinds[k]++;
+    if (matchesExactFacets(candidate, filter, "platforms")) for (const p of cls.platforms) platforms[p]++;
+  }
+  return counts;
+}
+
+// ---------- 6. 第 5.4 节 5 级确定性相关性排序（无编造置信分） ----------
+
+/** 0 = 精确命中，1 = 维度未确定，2 = 明确不匹配。空条件固定返回 0（不计匹配）。 */
+function triStateFacetRank(effectiveValues: readonly string[], preferredValues: readonly string[]): 0 | 1 | 2 {
+  if (preferredValues.length === 0) return 0;
+  if (effectiveValues.length === 0) return 1;
+  return hasIntersection(effectiveValues, preferredValues) ? 0 : 2;
+}
+
+function evaluateCandidateForRanking(
+  candidate: FrozenCandidateAsset,
+  preferences: NormalizedPreferences,
+  requiredVersionIds: ReadonlySet<string>,
+  explicitlyAssociatedVersionIds: ReadonlySet<string>,
+) {
+  const cls = normalizeClassification(candidate.classification);
+  const reasons: RankingReasonCode[] = [];
+
+  // ① 明确关联 / 必需输入置顶
+  const isRequired = requiredVersionIds.has(candidate.version_id);
+  const isExplicit = !isRequired && explicitlyAssociatedVersionIds.has(candidate.version_id);
+  const tier1Binding: 0 | 1 | 2 = isRequired ? 0 : isExplicit ? 1 : 2;
+  if (isRequired) reasons.push("required_input");
+  else if (isExplicit) reasons.push("explicit_association");
+
+  // ② 资料类型相符
+  const tier2Kind = triStateFacetRank(cls.kinds, preferences.kinds);
+  if (preferences.kinds.length > 0 && tier2Kind === 0) reasons.push("kind_matched");
+
+  // ③ 平台匹配优先于领域交集；未确定排在明确不匹配之前；多领域命中不重复加分（均为布尔 0/1/2）
+  const tier3Platform = triStateFacetRank(cls.platforms, preferences.platforms);
+  if (preferences.platforms.length > 0 && tier3Platform === 0) reasons.push("platform_matched");
+  const tier3Domain = triStateFacetRank(cls.domains, preferences.domains);
+  if (preferences.domains.length > 0 && tier3Domain === 0) reasons.push("domain_matched");
+
+  // ④ 路径 / 摘要 / 普通标签命中 + 低可靠建议（绝不挤掉 ①–③ 级）
+  const normalizedPath = normalizeLogicalPath(candidate.key);
+  const normalizedPathLower = normalizedPath.toLowerCase();
+  const summaryLower = (candidate.summary ?? "").toLowerCase();
+  const labelsLower = candidate.labels
+    ? Object.entries(candidate.labels).map(([k, v]) => `${k} ${v}`).join(" ").toLowerCase()
+    : "";
+
+  let keywordTermHits = 0;
+  let pathHit = false, summaryHit = false, labelHit = false;
+  for (const term of preferences.keywords) {
+    const hitPath = term.tokens.some((tok) => normalizedPathLower.includes(tok));
+    const hitSummary = summaryLower.length > 0 && term.tokens.some((tok) => summaryLower.includes(tok));
+    const hitLabels = labelsLower.length > 0 && term.tokens.some((tok) => labelsLower.includes(tok));
+    if (hitPath || hitSummary || hitLabels) {
+      keywordTermHits++;
+      if (hitPath) pathHit = true;
+      if (hitSummary) summaryHit = true;
+      if (hitLabels) labelHit = true;
+    }
+  }
+  if (pathHit) reasons.push("path_keyword_matched");
+  if (summaryHit) reasons.push("summary_keyword_matched");
+  if (labelHit) reasons.push("label_keyword_matched");
+
+  const sugKind = preferences.kinds.length > 0 && tier2Kind !== 0 && hasIntersection(cls.suggestions.kinds, preferences.kinds);
+  const sugPlatform = preferences.platforms.length > 0 && tier3Platform !== 0 && hasIntersection(cls.suggestions.platforms, preferences.platforms);
+  const sugDomain = preferences.domains.length > 0 && tier3Domain !== 0 && hasIntersection(cls.suggestions.domains, preferences.domains);
+  if (sugKind) reasons.push("suggestion_kind_matched");
+  if (sugPlatform) reasons.push("suggestion_platform_matched");
+  if (sugDomain) reasons.push("suggestion_domain_matched");
+
+  const versionCreatedMs = parseTimestampMs(candidate.version_created_at);
+  if (preferences.prefer_newest && Number.isFinite(versionCreatedMs)) reasons.push("newest_frozen_version");
+
+  return {
+    candidate, normalizedPath, normalizedPathLower, versionCreatedMs, reasons,
+    tier1Binding, tier2Kind, tier3Platform, tier3Domain,
+    tier4KeywordTermHits: keywordTermHits,
+    tier4Flags: [
+      pathHit ? 0 : 1,
+      summaryHit ? 0 : 1,
+      labelHit ? 0 : 1,
+      sugKind ? 0 : 1,
+      sugPlatform ? 0 : 1,
+      sugDomain ? 0 : 1,
+    ] as const,
+  };
+}
+
+/**
+ * 第 5.4 节 5 级确定性排序：
+ * ① 必需输入 > 明确业务关联 > 普通候选
+ * ② 资料类型相符 > 类型未确定 > 类型不匹配
+ * ③ 平台匹配 > 平台未确定 > 平台不匹配，其次领域交集 > 领域未确定 > 领域不匹配（多领域不重复加分）
+ * ④ 路径 / 摘要 / 普通标签关键词命中，其次低可靠建议命中
+ * ⑤ 显式要求最新时按冻结版本创建时间降序（绝不换版），最终用规范化逻辑路径与 version_id 稳定破平
+ */
+export function rankFrozenCandidates(input: {
+  readonly candidates: readonly FrozenCandidateAsset[];
+  readonly preferences: NormalizedPreferences;
+  readonly required_version_ids?: readonly string[];
+  readonly explicitly_associated_version_ids?: readonly string[];
+}): readonly RankedCandidateResult[] {
+  const requiredSet = new Set(input.required_version_ids ?? []);
+  const explicitSet = new Set(input.explicitly_associated_version_ids ?? []);
+  const evaluated = deduplicateByVersionId(input.candidates).map((candidate) =>
+    evaluateCandidateForRanking(candidate, input.preferences, requiredSet, explicitSet),
+  );
+
+  evaluated.sort((a, b) => {
+    if (a.tier1Binding !== b.tier1Binding) return a.tier1Binding - b.tier1Binding;
+    if (a.tier2Kind !== b.tier2Kind) return a.tier2Kind - b.tier2Kind;
+    if (a.tier3Platform !== b.tier3Platform) return a.tier3Platform - b.tier3Platform;
+    if (a.tier3Domain !== b.tier3Domain) return a.tier3Domain - b.tier3Domain;
+    if (a.tier4KeywordTermHits !== b.tier4KeywordTermHits) return b.tier4KeywordTermHits - a.tier4KeywordTermHits;
+    for (let i = 0; i < a.tier4Flags.length; i++) {
+      if (a.tier4Flags[i] !== b.tier4Flags[i]) return a.tier4Flags[i] - b.tier4Flags[i];
+    }
+    if (input.preferences.prefer_newest && a.versionCreatedMs !== b.versionCreatedMs) {
+      return b.versionCreatedMs - a.versionCreatedMs;
+    }
+    return compareCodePoint(a.normalizedPathLower, b.normalizedPathLower)
+      || compareCodePoint(a.normalizedPath, b.normalizedPath)
+      || compareCodePoint(a.candidate.version_id, b.candidate.version_id);
+  });
+
+  return evaluated.map((entry) => ({
+    candidate: entry.candidate,
+    reasons: entry.reasons,
+    is_required_input: entry.tier1Binding === 0,
+    is_explicit_association: entry.tier1Binding === 1,
+  }));
+}
+
+// ---------- 7. 冻结作业选择清单与只读列表投影 ----------
+
+export function computeFrozenSelectionRevision(input: {
+  readonly isolation: JobIsolationPolicyDecision;
+  readonly candidates: readonly FrozenCandidateAsset[];
+  readonly initial_delivery_version_ids: readonly string[];
+}): string {
+  const initialSet = new Set(input.initial_delivery_version_ids);
+  const entries = [...input.candidates]
+    .sort((a, b) =>
+      compareCodePoint(normalizeLogicalPath(a.key), normalizeLogicalPath(b.key))
+      || compareCodePoint(a.version_id, b.version_id),
+    )
+    .map((asset) => ({
+      version_id: asset.version_id,
+      sha256: asset.sha256.toLowerCase(),
+      key: normalizeLogicalPath(asset.key),
+      bytes: asset.bytes,
+      summary: asset.summary ?? null,
+      labels: asset.labels ? Object.entries(asset.labels).sort(([a], [b]) => compareCodePoint(a, b)) : [],
+      version_created_at: asset.version_created_at ?? null,
+      classification: normalizeClassification(asset.classification),
+      initial_delivery: initialSet.has(asset.version_id),
+    }));
+
+  return createHash("sha256")
+    .update(JSON.stringify({
+      policy_version: SELECTION_POLICY_VERSION,
+      isolation_mode: input.isolation.mode,
+      can_list_catalog: input.isolation.can_list_catalog,
+      can_request_assets: input.isolation.can_request_assets,
+      entries,
+    }))
+    .digest("hex");
+}
+
+/**
+ * 冻结单次作业的共享资产候选上限、初始最小交付集合与隔离策略（提案第 5.2、5.5、6.2 节）。
+ * 返回的快照深拷贝冻结；后续目录升版或改分类不会影响旧快照，仅按当前配置重跑才重新调用本函数。
+ */
+export function freezeJobSelection(input: {
+  readonly scope: AuthorizedAssetScope;
+  readonly catalog_assets: readonly FrozenCandidateAsset[];
+  readonly authorized_superseded_versions?: readonly SupersededAssetVersion[];
+  readonly shared_asset_inputs?: readonly SharedAssetInputRef[];
+  readonly explicitly_associated_version_ids?: readonly string[];
+  readonly isolation_mode?: JobIsolationMode;
+  readonly allowed_tools?: readonly string[];
+}): FrozenJobSelection {
+  const isolation = resolveJobIsolationPolicy(input.isolation_mode ?? "standard", input.allowed_tools);
+  const uniqueInputCatalog = deduplicateByVersionId(input.catalog_assets);
+  const inputValidation = validateSharedAssetInputs({
+    inputs: input.shared_asset_inputs ?? [],
+    scope: input.scope,
+    catalog_assets: uniqueInputCatalog,
+    authorized_superseded_versions: input.authorized_superseded_versions,
+    isolation_mode: isolation.mode,
+  });
+
+  if (isolation.clear_candidates) {
+    return Object.freeze({
+      policy_version: SELECTION_POLICY_VERSION,
+      selection_revision: computeFrozenSelectionRevision({ isolation, candidates: [], initial_delivery_version_ids: [] }),
+      isolation,
+      candidates: Object.freeze([]),
+      initial_delivery_version_ids: Object.freeze([]),
+      explicitly_associated_version_ids: Object.freeze([]),
+      suppressed_count: uniqueInputCatalog.length,
+      input_validation: inputValidation,
+    });
+  }
+
+  const eligible: FrozenCandidateAsset[] = [];
+  let suppressedCount = 0;
+  for (const asset of uniqueInputCatalog) {
+    if (!isAssetInAuthorizedScope(asset, input.scope)
+      || (isolation.require_independence_proof && !isAssetAllowedByIndependence(asset, input.scope))) {
+      suppressedCount++;
+      continue;
+    }
+    eligible.push(cloneFrozenCandidate(asset));
+  }
+
+  const eligibleIdSet = new Set(eligible.map((a) => a.version_id));
+  const acceptedRequiredIds = inputValidation.ok
+    ? inputValidation.accepted.map((a) => a.version_id).filter((id) => eligibleIdSet.has(id))
+    : [];
+
+  const explicitAssociatedSet = new Set<string>();
+  for (const id of input.explicitly_associated_version_ids ?? []) if (eligibleIdSet.has(id)) explicitAssociatedSet.add(id);
+  for (const asset of eligible) {
+    if (asset.scope === "finding" && asset.finding_id && (input.scope.allowed_finding_ids ?? []).includes(asset.finding_id)) {
+      explicitAssociatedSet.add(asset.version_id);
+    }
+  }
+
+  const initialDeliveryIds = isolation.allow_initial_delivery
+    ? isolation.restrict_candidates_to_explicit_sources
+      ? [...new Set([...acceptedRequiredIds, ...explicitAssociatedSet])]
+      : [...new Set(acceptedRequiredIds)]
+    : [];
+
+  const finalCandidates = isolation.restrict_candidates_to_explicit_sources
+    ? eligible.filter((asset) => initialDeliveryIds.includes(asset.version_id))
+    : eligible;
+  if (isolation.restrict_candidates_to_explicit_sources) suppressedCount += eligible.length - finalCandidates.length;
+
+  finalCandidates.sort((a, b) =>
+    compareCodePoint(normalizeLogicalPath(a.key).toLowerCase(), normalizeLogicalPath(b.key).toLowerCase())
+    || compareCodePoint(normalizeLogicalPath(a.key), normalizeLogicalPath(b.key))
+    || compareCodePoint(a.version_id, b.version_id),
+  );
+
+  return Object.freeze({
+    policy_version: SELECTION_POLICY_VERSION,
+    selection_revision: computeFrozenSelectionRevision({ isolation, candidates: finalCandidates, initial_delivery_version_ids: initialDeliveryIds }),
+    isolation,
+    candidates: Object.freeze(finalCandidates),
+    initial_delivery_version_ids: Object.freeze(initialDeliveryIds),
+    explicitly_associated_version_ids: Object.freeze([...explicitAssociatedSet].sort(compareCodePoint)),
+    suppressed_count: suppressedCount,
+    input_validation: inputValidation,
+  });
+}
+
+/** 投影作业可见的目录条目：未确认交付的候选绝不包含 read_path；只读目录作业永不暴露 read_path。 */
+export function projectCatalogListItem(input: {
+  readonly entry: RankedCandidateResult;
+  readonly isolation: JobIsolationPolicyDecision;
+  readonly delivered_version_ids: ReadonlySet<string>;
+}): ProjectedCatalogListItem {
+  const { candidate, reasons } = input.entry;
+  const isDelivered =
+    input.isolation.allow_initial_delivery
+    && !input.isolation.clear_candidates
+    && input.delivered_version_ids.has(candidate.version_id);
+
+  const availability: ProjectedCatalogListItem["availability"] = isDelivered
+    ? "delivered"
+    : input.isolation.can_request_assets
+      ? "requestable"
+      : "catalog_only";
+
+  const base: ProjectedCatalogListItem = {
+    asset_id: candidate.asset_id,
+    version_id: candidate.version_id,
+    version: candidate.version,
+    scope: candidate.scope,
+    key: normalizeLogicalPath(candidate.key),
+    content_sha256: candidate.sha256.toLowerCase(),
+    bytes: candidate.bytes,
+    ...(candidate.summary ? { summary: candidate.summary } : {}),
+    classification: normalizeClassification(candidate.classification),
+    reasons,
+    availability,
+  };
+  return isDelivered && candidate.mount_path ? { ...base, read_path: candidate.mount_path } : base;
+}
+
+/** 在已冻结作业选择清单内执行筛选、排序、计数与目录条目投影。 */
+export function queryFrozenSelection(
+  frozen: FrozenJobSelection,
+  input: {
+    readonly filter?: SharedAssetQueryFilter;
+    readonly prefer?: SharedAssetPreferenceInput;
+    /** 当前 Attempt 已确认交付的 version_id（默认等于初始交付集合） */
+    readonly delivered_version_ids?: readonly string[];
+  } = {},
+): FrozenSelectionQueryResult {
+  const emptyCounts = { total: 0, exact: 0, suggested: 0, facets: emptyFacetCounts() };
+  const filterValidation = validateAndNormalizeQueryFilter(input.filter);
+  const prefValidation = normalizePreferences(input.prefer);
+  const errors: RepairableValidationError[] = [
+    ...(filterValidation.ok ? [] : filterValidation.errors),
+    ...(prefValidation.ok ? [] : prefValidation.errors),
+  ];
+
+  if (errors.length > 0 || !filterValidation.ok || !prefValidation.ok) {
+    return {
+      ok: false, errors,
+      selection_revision: frozen.selection_revision,
+      can_list_catalog: frozen.isolation.can_list_catalog,
+      can_request_assets: frozen.isolation.can_request_assets,
+      items: [], ranked: [], counts: emptyCounts,
+    };
+  }
+
+  if (frozen.isolation.clear_candidates || !frozen.isolation.can_list_catalog) {
+    return {
+      ok: true, errors: [],
+      selection_revision: frozen.selection_revision,
+      can_list_catalog: frozen.isolation.can_list_catalog,
+      can_request_assets: frozen.isolation.can_request_assets,
+      items: [], ranked: [], counts: emptyCounts,
+    };
+  }
+
+  const filter = filterValidation.filter;
+  const baseMatched = deduplicateByVersionId(frozen.candidates).filter((c) => matchesBaseConditions(c, filter));
+  const exactMatched = baseMatched.filter((c) => matchesExactFacets(c, filter));
+  const suggestedMatched = baseMatched.filter((c) => matchesSuggestedOnly(c, filter));
+  const selected = filter.match === "suggested" ? suggestedMatched : exactMatched;
+
+  const ranked = rankFrozenCandidates({
+    candidates: selected,
+    preferences: prefValidation.preferences,
+    required_version_ids: frozen.initial_delivery_version_ids,
+    explicitly_associated_version_ids: frozen.explicitly_associated_version_ids,
+  });
+
+  const deliveredSet = new Set(input.delivered_version_ids ?? frozen.initial_delivery_version_ids);
+  const items = ranked.map((entry) => projectCatalogListItem({ entry, isolation: frozen.isolation, delivered_version_ids: deliveredSet }));
+
+  return {
+    ok: true, errors: [],
+    selection_revision: frozen.selection_revision,
+    can_list_catalog: frozen.isolation.can_list_catalog,
+    can_request_assets: frozen.isolation.can_request_assets,
+    items, ranked,
+    counts: { total: selected.length, exact: exactMatched.length, suggested: suggestedMatched.length, facets: computeFacetCounts(baseMatched, filter) },
+  };
+}
