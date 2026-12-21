@@ -50,6 +50,9 @@ POST /projects/:id/knowledge
 POST /projects/:id/knowledge/:itemId/versions
 POST /projects/:id/knowledge/:itemId/archive
 POST /projects/:id/knowledge/:itemId/restore
+GET /projects/:id/knowledge/:itemId/human-reviews
+PUT /projects/:id/knowledge/:itemId/human-review
+DELETE /projects/:id/knowledge/:itemId/human-review
 POST /projects/:id/knowledge/grants/:grantId/revoke
 POST /projects/:id/knowledge/:itemId/versions/:versionId/revoke
 GET /projects/:id/automation-rules
@@ -363,6 +366,9 @@ POST /projects/{id}/knowledge
 POST /projects/{id}/knowledge/{itemId}/versions
 POST /projects/{id}/knowledge/{itemId}/archive
 POST /projects/{id}/knowledge/{itemId}/restore
+GET /projects/{id}/knowledge/{itemId}/human-reviews
+PUT /projects/{id}/knowledge/{itemId}/human-review
+DELETE /projects/{id}/knowledge/{itemId}/human-review
 POST /projects/{id}/knowledge/grants/{grantId}/revoke
 POST /projects/{id}/knowledge/{itemId}/versions/{versionId}/revoke
 GET /projects/{id}/automation-rules
