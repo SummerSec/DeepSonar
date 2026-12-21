@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { assetPlatforms } from "@deepsonar/shared-types";
 import {
+  ASSET_PLATFORMS,
   MAX_PREFER_KEYWORDS,
   MAX_PREFER_KEYWORD_LENGTH,
   freezeJobSelection,
@@ -736,4 +738,48 @@ test("工程反例 16: 独立复核、知识隔离、无文件试验分支与只
   const reportQuery = queryFrozenSelection(reportFrozen);
   assert.equal(reportQuery.items[0]?.availability, "delivered");
   assert.equal(reportQuery.items[0]?.read_path, independentAsset.mount_path);
+});
+
+test("harmony（HarmonyOS）动态词表筛选与别名排序: 与共享词表一致且不扩权", () => {
+  assert.deepEqual([...ASSET_PLATFORMS], [...assetPlatforms]);
+  assert.ok(ASSET_PLATFORMS.includes("harmony"));
+
+  const frozen = freezeJobSelection({
+    scope: { project_id: "proj-1", platform_enabled: false },
+    catalog_assets: [
+      makeAsset({
+        version_id: "ver-android",
+        key: "a-android-client.md",
+        classification: { domains: ["mobile"], kinds: ["document"], platforms: ["android"] },
+      }),
+      makeAsset({
+        version_id: "ver-harmony",
+        key: "z-harmony-app.hap",
+        classification: { domains: ["mobile"], kinds: ["package"], platforms: ["harmony"] },
+      }),
+      makeAsset({
+        version_id: "ver-blocked-harmony",
+        scope: "platform",
+        project_id: null,
+        key: "platform-harmony-secret.hap",
+        classification: { domains: ["mobile"], kinds: ["package"], platforms: ["harmony"] },
+      }),
+    ],
+  });
+
+  const filtered = queryFrozenSelection(frozen, { filter: { platforms: ["harmony"] } });
+  assert.equal(filtered.ok, true);
+  assert.deepEqual(filtered.items.map((item) => item.version_id), ["ver-harmony"]);
+  assert.equal(filtered.counts.total, 1);
+
+  for (const prefer of [
+    { platforms: ["鸿蒙"] },
+    { platforms: ["HarmonyOS"] },
+    { keywords: ["开源鸿蒙"] },
+  ]) {
+    const ranked = queryFrozenSelection(frozen, { prefer });
+    assert.equal(ranked.ok, true);
+    assert.equal(ranked.items[0]?.version_id, "ver-harmony");
+    assert.equal(ranked.items.some((item) => item.version_id === "ver-blocked-harmony"), false);
+  }
 });

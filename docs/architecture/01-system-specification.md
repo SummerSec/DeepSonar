@@ -909,9 +909,9 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - 分类仅供查找。每版分别保存基于内容结构的建议和人工更正。精确结果只计入已确定值，有建议且无确定值的维度仍属未确定。建议结果单独查询，排除精确命中，标明判断依据。更正、撤销和恢复自动判断只核对资产、版本标识和分类修订。摘要变化不阻止分类更正或单独上传新版。拒绝过期修改并保留用户输入。
 - 文件详情不读取原件。预览失败不妨碍查阅元数据或上传新版。修改已有文件要求同时具备读写权限。无读取资格时在比较内容前统一拒绝，不提示版号。上传新版本保留归属与路径。与当前内容相同不升版，与历史版本相同不自动恢复。正文变化时独立识别，只改说明或分类不升版。当前标签、分类、补算结果不能改写冻结清单或历史引用。
 - **决策来源**。同一文件可以服务多个产品。减少重复上传、重命名和固定分类的人工操作，复用现有读写权限和版本身份。参见[分类提案第 9 节 A](https://github.com/SummerSec/DeepSonar/pull/1668)。
-- **实现状态**。本分支提供人用目录后端、创建任务可选 `shared_asset_inputs[]` 及 Web「用于任务」入口、全部作业创建与 `rerun.ts` 路径的阶段 B 选择排序与隔离接线，以及扩展后的 `list_shared_assets`（结构化筛选、`prefer` 五级排序、游标绑定、实时重验与仅已交付含 `read_path`）。自动识别在无独立人工标注前仍保持建议层，不作为确定值排除必需输入；人用目录多维筛选网页交互与运行中 `request_shared_asset` 按需交付分别按对应阶段交付。
-- **代码入口**。[分类契约](../../packages/shared-types/src/asset-classification.ts)、[共享资产域](../../apps/scheduler/src/domains/shared-assets)、[阶段 B 作业选择接线](../../apps/scheduler/src/domains/shared-assets/job-selection.ts)、[任务表单资产入口](../../apps/web/src/components/TaskSharedAssetInputsEditor.tsx)、[管理路由](../../apps/scheduler/src/domains/shared-assets/routes.ts)。
-- **验证证据**。`pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets`、`pnpm ci:unit:migrations`。网页接入后，另验收窄屏、只读用户、中文输入法、快速切换和失败恢复。
+- **实现状态**。项目「共享文件」、平台共享数据与 Finding 只读工作包已接入默认开启的结构化筛选、精确/建议切换、详情依据查看、分类更正/撤销/恢复、原资产上传新版本、待识别轮询、三页有界深页翻页窗口及项目文件「用于任务」跳转入口；同步包含创建任务可选 `shared_asset_inputs[]`、全部作业创建与 `rerun.ts` 路径的阶段 B 选择排序与隔离接线，以及扩展后的 `list_shared_assets`（结构化筛选、`prefer` 五级排序、游标绑定、实时重验与仅已交付含 `read_path`）。自动识别在无独立人工标注前仍保持建议层，不作为确定值排除必需输入；运行中 `request_shared_asset` 按需交付由阶段 C 交付。
+- **代码入口**。[分类契约](../../packages/shared-types/src/asset-classification.ts)、[共享资产域](../../apps/scheduler/src/domains/shared-assets)、[阶段 B 作业选择接线](../../apps/scheduler/src/domains/shared-assets/job-selection.ts)、[管理路由](../../apps/scheduler/src/domains/shared-assets/routes.ts)、[共享文件面板](../../apps/web/src/SharedAssetsPanel.tsx)、[分页窗口](../../apps/web/src/shared-asset-directory.ts)、[任务表单资产入口](../../apps/web/src/components/TaskSharedAssetInputsEditor.tsx)。
+- **验证证据**。`pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets`、`pnpm ci:unit:migrations`、`pnpm ci:unit:web-facts`。真实浏览器直连数据库与窄屏/明暗/减少动态视觉验收另行记录。
 
 ### FR-XFER-001 `.deepsonarpack` 导出格式和校验
 
