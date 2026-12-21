@@ -1,7 +1,7 @@
 # 项目 Memory 与 Skill
 
 > 状态：#752 生命周期与 #1321 按版本评价及自动下架已落地当前代码；项目采集/自动来源登记已于 #1219 第四阶段第 3 步退役。代码、[schema 基线](../database/schema.sql)、OpenAPI 与隔离测试是事实入口；模型效果不能由状态机夹具推定。
-> 同步日期：2026-12-14
+> 同步日期：2026-12-21
 
 项目知识分为 Memory（有来源的简短事实）和 Skill（触发条件、步骤、输入输出、不适用边界）。两者有稳定身份、不可变版本和 active 指针。草稿、候选和评测资料不进入普通 Job 目录。
 
@@ -113,7 +113,11 @@ Agent 实际使用 Memory 或 Skill 后必须评价所用版本。即使已修�
 
 任务报告只写**不识别条目**的读取摘要（读取不等于采用）：报告正文里给出读过多少个知识版本、累计读取次数、其中有显式反馈的版本数，其余记为未评价（效果未知）。条目标题、条目/版本 id 与内容哈希**既不写入通用报告正文，也不写入报告 Job 的 `report_input_json`**（该输入会被原样并入通用 `report.json` 产物）——报告只要有 `tasks:read` 就能下载，而知识目录要求 `projects:read`；精确版本引用保存在报告的冻结输入里，由具备项目知识权限的成员在项目知识页按版本核对。受限、已撤权或来源权限无法核实的条目连摘要也不计入。历史报告字节不变。
 
-反馈明细（`GET /projects/:id/knowledge/:itemId/versions/:versionId/feedback`）同样绑定版本 id：读者的 `job_id` 与自由文本 `reason` 只在具备 `tasks:read` 时返回，否则两者都为 `null`。投影只读：不写 usage、不改评价、不影响排序与权重；人的页面浏览不写入 `project_knowledge_usages`，不增加采纳票或延长闲置期。
+反馈明细（`GET /projects/:id/knowledge/:itemId/versions/:versionId/feedback`）同样绑定版本 id：读者的 `job_id` 与自由文本 `reason` 只在具备 `tasks:read` 时返回，否则两者都为 `null`。投影只读：不写 usage、不改评价、不影响 Agent 侧检索权重；人的页面浏览不写入 `project_knowledge_usages`，不增加采纳票或延长闲置期。
+
+项目目录（`GET /projects/:id/knowledge`）与跨项目目录（`GET /knowledge`）支持在权限过滤之后、分页（`LIMIT / OFFSET`）之前按 `sort` 与 `order` 参数升降序排列：`sort` 默认 `updated`（更新时间），可选 `human_up`（人工点赞数）、`human_down`（人工点踩数）、`adoptions`（确认采纳数）、`hits`（当前可见生效版本搜索命中数）、`reads`（Agent 读取次数）、`helpful`（Agent「有用」评价数）、`inapplicable`（Agent「不适用」评价数）、`failure`（Agent「无用」评价数）与 `unrated`（Agent「未评价」次数）；`order` 默认 `desc`，可选 `asc`，同分按 `updated_at DESC, id DESC` 稳定兜底；`query` 同时检索标题、逻辑键与 `keywords_json` 标签（跨项目目录另含项目名）。该排序仅作用于管理只读列表，不改写评价或 Agent 冻结目录。
+
+人工点赞、踩与评语通过独立表 `project_knowledge_human_reviews`（schema v97）及 `/projects/:id/knowledge/:itemId/human-reviews`、`PUT/DELETE /projects/:id/knowledge/:itemId/human-review` 提供：每条目每操作者一票（可切换、补充或清空评语、撤回），读取要求 `projects:read`，写入要求 `projects:write` 且非 `viewer` 并写入 `audit_logs`。人工评价仅用于团队协作与目录排序，绝不计入 `project_knowledge_usages`、不延长闲置期，也不触发或阻断自动下架。
 
 ## 工作与结算
 
@@ -147,7 +151,7 @@ reviewer 与 maker/evaluator 必须不同 Job，绑定 proposal revision、输�
 
 ## 管理与存储
 
-项目“知识”页只显示知识目录、版本正文、来源引用、按版本评价和维护操作。它不再显示已退役的来源积累、整理进度、反馈覆盖率或历史沉淀预览，也不再提供手动粘贴 Job UUID 的回执查询。活动与历史查询接口仍按项目权限保留，但不进入此页。组件见 [ProjectKnowledgePage.tsx](../apps/web/src/pages/ProjectKnowledgePage.tsx)。
+项目“知识”页与跨项目知识页共用 [KnowledgeWorkbench.tsx](../apps/web/src/components/knowledge/KnowledgeWorkbench.tsx)（入口见 [ProjectKnowledgePage.tsx](../apps/web/src/pages/ProjectKnowledgePage.tsx) 与 [GlobalKnowledgePage.tsx](../apps/web/src/pages/GlobalKnowledgePage.tsx)），只显示知识目录（含标签、人工点赞、Agent 有用/确认采纳/读取/负评计数与淘汰提醒）、全条件升降序切换、人工点赞/踩/评语区、版本正文、来源引用、人工与 Agent 评价明细及维护操作。它不再显示已退役的来源积累、整理进度、反馈覆盖率或历史沉淀预览，也不再提供手动粘贴 Job UUID 的回执查询。活动与历史查询接口仍按项目权限保留，但不进入此页。
 
 活动页**不再返回** `collection` 字段（自动批量整理已下线），只显示静态说明：来源整理改为任务内显式 `request_project_knowledge`，历史采集审计仍可查。下面关于 `collection` 的小节是历史契约，保留作对照，不再生效。
 
