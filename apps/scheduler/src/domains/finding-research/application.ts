@@ -56,6 +56,7 @@ export interface FindingResearchRunResult {
 
 interface FindingRow {
   id: string;
+  finding_canvas_id: string | null;
   title: string;
   location: string | null;
   summary: string | null;
@@ -94,9 +95,10 @@ function asCandidate(row: FindingRow): ResearchCandidate {
 // 只在单画布内比较会让每份记录都成为独立 canonical（#1294）。
 async function loadProjectFindings(tx: FindingResearchTransaction, projectId: string): Promise<FindingRow[]> {
   return tx`
-    SELECT f.id, f.title, f.location, f.summary, f.category, f.profile, f.severity,
+    SELECT f.id, j.canvas_id AS finding_canvas_id, f.title, f.location, f.summary, f.category, f.profile, f.severity,
            f.evidence_refs_json, f.created_at
     FROM findings f
+    LEFT JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
     WHERE f.project_id = ${projectId}
     ORDER BY f.created_at ASC, f.id ASC`;
 }
@@ -135,6 +137,7 @@ async function persistAssignments(
   runId: string,
   assignments: ReturnType<typeof runResearchPipeline>["assignments"],
   clusterIds: Map<string, string>,
+  canvasByFindingId: ReadonlyMap<string, string>,
 ): Promise<void> {
   for (const assignment of assignments) {
     let clusterId = clusterIds.get(assignment.canonicalFindingId);
@@ -146,21 +149,23 @@ async function persistAssignments(
         LIMIT 1`;
       clusterId = existing?.id ?? randomUUID();
       if (!existing) {
+        const canonicalCanvasId = canvasByFindingId.get(assignment.canonicalFindingId) ?? input.canvasId;
         await tx`
           INSERT INTO finding_dedupe_clusters ${tx({
             id: clusterId,
-            canvas_id: input.canvasId,
+            canvas_id: canonicalCanvasId,
             project_id: input.projectId,
             canonical_finding_id: assignment.canonicalFindingId,
           })}`;
       }
       clusterIds.set(assignment.canonicalFindingId, clusterId);
     }
+    const memberCanvasId = canvasByFindingId.get(assignment.findingId) ?? input.canvasId;
     await tx`
       INSERT INTO finding_research ${tx({
         finding_id: assignment.findingId,
         project_id: input.projectId,
-        canvas_id: input.canvasId,
+        canvas_id: memberCanvasId,
         dedupe_cluster_id: clusterId,
         canonical_finding_id: assignment.canonicalFindingId,
         is_canonical: assignment.isCanonical,
@@ -168,6 +173,7 @@ async function persistAssignments(
         last_run_id: runId,
       })}
       ON CONFLICT (finding_id) DO UPDATE SET
+        canvas_id = EXCLUDED.canvas_id,
         dedupe_cluster_id = EXCLUDED.dedupe_cluster_id,
         canonical_finding_id = EXCLUDED.canonical_finding_id,
         is_canonical = EXCLUDED.is_canonical,
@@ -213,6 +219,10 @@ export async function runFindingResearch(
     FROM finding_research
     WHERE project_id = ${input.projectId}`;
   const clusteredIds = new Set(membership.map((row) => String(row.finding_id)));
+  const canvasByFindingId = new Map<string, string>();
+  for (const row of findings) {
+    if (row.finding_canvas_id) canvasByFindingId.set(String(row.id), String(row.finding_canvas_id));
+  }
   const candidates = findings.map(asCandidate);
   const anchors = candidates.filter((item) =>
     membership.some((row) => row.finding_id === item.id && row.is_canonical),
@@ -261,7 +271,7 @@ export async function runFindingResearch(
           model,
           promptRevision,
         });
-        await persistAssignments(tx, input, runId, result.assignments, clusterIds);
+        await persistAssignments(tx, input, runId, result.assignments, clusterIds, canvasByFindingId);
         liveAnchors = [
           ...liveAnchors,
           ...candidates.filter((item) =>

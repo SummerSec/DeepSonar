@@ -1,12 +1,26 @@
 export {
+  extractUpstreamAnchors,
+  hasConflictingUpstreamAnchors,
+  matchUpstreamAnchors,
+  stripLocationDecorations,
+  type UpstreamAnchor,
+  type UpstreamAnchorKind,
+} from "./anchors.js";
+export {
+  FINDING_RESEARCH_ANCHOR_MATCH_SCORE,
   FINDING_RESEARCH_BATCH_LIMIT,
   FINDING_RESEARCH_MODEL,
   FINDING_RESEARCH_PROMPT_REVISION,
+  FINDING_RESEARCH_SUMMARY_LEAD_CHARS,
   FindingResearchJudgeError,
   clusterCandidates,
   heuristicCompare,
+  locationParts,
   rankCanonicalSet,
+  reclusterAllCandidates,
   runResearchPipeline,
+  semanticSimilarity,
+  type ReclusterAllResult,
   type ResearchCandidate,
   type SemanticJudge,
 } from "./policy.js";
@@ -16,6 +30,30 @@ export {
   runFindingResearchBestEffort,
   type FindingResearchRunResult,
 } from "./application.js";
+export {
+  buildReclusterPlan,
+  reclusterProjectFindings,
+  type ExistingResearchRow,
+  type ReclusterChangeView,
+  type ReclusterClusterMemberView,
+  type ReclusterClusterView,
+  type ReclusterConflictDimension,
+  type ReclusterConflictView,
+  type ReclusterFindingRecord,
+  type ReclusterProjectOptions,
+  type ReclusterReport,
+} from "./recluster.js";
+export {
+  EMIT_FINDING_DUPLICATE_CANDIDATES_LIMIT,
+  PROJECT_FINDING_LOOKUP_SCAN_LIMIT,
+  filterAndRankProjectFindings,
+  queryProjectFindingsForAgent,
+  readEmitFindingDuplicateReceipt,
+  selectDuplicateCandidatesForFinding,
+  type EmitFindingDuplicateReceipt,
+  type ProjectFindingLookupRecord,
+  type ProjectFindingSummaryItem,
+} from "./lookup.js";
 export { registerFindingResearchRoutes } from "./routes.js";
 
 

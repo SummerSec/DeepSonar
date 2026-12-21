@@ -1,4 +1,4 @@
-import { registerRuntimeTerminalState } from "./domains/platform-api/registry.js";
+import { readEmitFindingDuplicateReceipt } from "./domains/finding-research/index.js";
 import { recordRuntimeProcessEvidence } from "./runtime-process-evidence.js";
 import { sealPtyCheckpoint } from "./domains/job-lifecycle/pty-checkpoint.js";
 import { checkpointManagedSecrets, prepareHumanCheckpointContext, persistHumanWaitCheckpoint } from "./domains/job-control/human-checkpoint.js";
@@ -13,10 +13,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { MODEL_REQUEST_POLICY_BASE_URL, contextIdentity, normalizeRuntimeErrorDetails, requireAgentCliRuntimeAdapter, runRealAgent, type ContextState, type RealAgentResult } from "@deepsonar/runtime-sandbox";
 import { ControlEventEnvelope, EmitFactDirectPayload, EventEnvelope, type EventEnvelopeInput, FindingPayload, HumanPayload, ProgressPayload, AckHumanMessagePayload, allowedPlatformTools, CAPABILITY_DISCOVERY_TOOLS_LIST, type PlatformToolName, type VerifyVerdict, type ReportCitations, isSafeWorkspacePayloadFile, WORKSPACE_PAYLOAD_FILE_MAX_BYTES, TASK_KNOWLEDGE_SUGGESTION_OPERATION, rejectNonCurrentAgentCli } from "@deepsonar/shared-types";
 import { config } from "./config.js";
-import {
-  compactPromptForContextWindowRetry,
-  readContextWindowCompactRetryMarker,
-} from "./context-window-exceeded.js";
+import { compactPromptForContextWindowRetry, readContextWindowCompactRetryMarker } from "./context-window-exceeded.js";
 import { runner } from "./runtime.js";
 import {
   assertJobCanPublishSharedAsset,
@@ -77,6 +74,7 @@ import {
 import {
   PlatformRuntimeHandlerError,
   registerRuntimeHandler,
+  registerRuntimeTerminalState,
   unregisterRuntimeHandler,
   type PlatformRuntimeHandlerContext,
 } from "./domains/platform-api/registry.js";
@@ -534,7 +532,7 @@ export function resultContract(
   }
   if (isAudit) {
     return enabled.has("emit_finding")
-      ? `每确认一个有证据的安全问题就调用 emit_finding，可调用多次；直接提交时 title≥8、summary≥32，长内容先 Write 完整 JSON 到 /workspace，再只传 payload_file；收到明确的大小/截断拒绝时按 repair 修正，结果未知按 operation 契约查询回执或状态，禁止用故意缩短的 Finding 重试。执行结束后调用 mark_job_done。不要等到最后才批量上报 Finding；只在文本里列出 Finding 或摘要不等于提交，平台只认 Job-scoped HTTP Control API 接纳的 operation。`
+      ? `每确认一个有证据的安全问题先用 graph_query(kind=findings, scope=project) 查重（同上游 Bug/同位置且含已 refuted/rejected_fp 记录），确认非重复再调用 emit_finding，可调用多次；直接提交时 title≥8、summary≥32，长内容先 Write 完整 JSON 到 /workspace，再只传 payload_file；收到明确的大小/截断拒绝时按 repair 修正，结果未知按 operation 契约查询回执或状态，禁止用故意缩短的 Finding 重试。执行结束后调用 mark_job_done。不要等到最后才批量上报 Finding；只在文本里列出 Finding 或摘要不等于提交，平台只认 Job-scoped HTTP Control API 接纳的 operation。`
       : `本 Job 已关闭 emit_finding；不要尝试提交 Finding。执行结束后调用 mark_job_done，在 summary 中概括完成范围与限制。只在文本里写摘要不等于提交，平台只认 Job-scoped HTTP Control API 接纳的 operation。`;
   }
   return `执行结束后调用 mark_job_done 提交最终摘要。只在文本里写摘要不等于提交，平台只认 Job-scoped HTTP Control API 接纳的 operation。`;
@@ -1457,7 +1455,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       if (findingCount >= 20) throw toolBoundaryError("toolLimit", "单 Job Finding 超过 20 条上限");
       await ingestSemanticEventObserved(jobId, { ...event, payload: FindingPayload.parse(event.payload) });
       findingCount++;
-      return;
+      return readEmitFindingDuplicateReceipt(sql, { jobId, projectId: job.project_id as string, canvasId, eventId });
     }
     if (event.type === "plan" || event.type === "plan_result") {
       await ingestSemanticEventObserved(jobId, { ...event, payload: event.payload });

@@ -1162,3 +1162,137 @@ test("#1580 P1-3 delta skips full loadCanvas and binds hub_decision_revision to 
     "delta must return the HREV captured in the same snapshot rather than a later concurrent HREV",
   );
 });
+
+test("#1725 GraphQueryPayload 严格校验 findings 的 scope/query/location 并继续拒绝 canvas_id/project_id", () => {
+  assert.equal(
+    GraphQueryPayload.safeParse({
+      kind: "findings",
+      scope: "project",
+      query: "crbug 40068234",
+      location: "third_party/blink/node.cc:120",
+      limit: 10,
+    }).success,
+    true,
+  );
+  assert.equal(GraphQueryPayload.safeParse({ kind: "findings", scope: "canvas" }).success, true);
+  assert.equal(GraphQueryPayload.safeParse({ kind: "findings", scope: "global" }).success, false);
+  assert.equal(GraphQueryPayload.safeParse({ kind: "findings", scope: "project", project_id: CANVAS }).success, false);
+  assert.equal(GraphQueryPayload.safeParse({ kind: "findings", scope: "project", canvas_id: CANVAS }).success, false);
+  assert.equal(GraphQueryPayload.safeParse({ kind: "overview", scope: "project" }).success, false);
+  assert.equal(GraphQueryPayload.safeParse({ kind: "index", query: "crbug" }).success, false);
+  assert.equal(GraphQueryPayload.safeParse({ kind: "node", ids: [FACT], location: "a.cc" }).success, false);
+});
+
+test("#1725 graph_query(kind=findings, scope=project) 跳过全图加载、拒绝 verify 盲审且跨画布条目不入 referable_ids", async () => {
+  const store = memoryStore(fixtureGraph());
+  store.loadCanvas = async () => {
+    throw new Error("scope=project findings lookup must not load the whole Canvas");
+  };
+  const crossFindingId = id(901);
+  store.loadProjectFindings = async (jobId, canvasId, input) => {
+    assert.equal(jobId, JOB);
+    assert.equal(canvasId, CANVAS);
+    assert.equal(input.scope, "project");
+    assert.equal(input.query, "crbug 40068234");
+    return {
+      items: [
+        {
+          finding_id: crossFindingId,
+          canvas_id: id(902),
+          same_canvas: false,
+          title: "往轮已排除的同源缺陷（crbug 40068234）",
+          location: "third_party/blink/node.cc:120",
+          severity: "high",
+          verify_status: "refuted",
+          disposition: "rejected_fp",
+          duplicate_of: null,
+          canonical_finding_id: crossFindingId,
+          is_canonical: true,
+          created_at: "2026-12-01T00:00:00.000Z",
+          matched_anchors: ["bug:40068234"],
+          match_reasons: ["upstream_anchor"],
+        },
+        {
+          finding_id: FINDING_ID,
+          node_id: FINDING_NODE,
+          canvas_id: CANVAS,
+          same_canvas: true,
+          title: "sample finding",
+          location: "Foo.java:12",
+          severity: "high",
+          verify_status: "pending",
+          disposition: "open",
+          duplicate_of: null,
+          canonical_finding_id: FINDING_ID,
+          is_canonical: true,
+          created_at: "2026-12-02T00:00:00.000Z",
+        },
+      ],
+      truncated: false,
+      omitted: {},
+      referable_ids: [FINDING_NODE],
+    };
+  };
+
+  const live = new Set<string>();
+  const result = await executeGraphQuery({
+    jobId: JOB,
+    canvasId: CANVAS,
+    payload: { kind: "findings", scope: "project", query: "crbug 40068234", limit: 10 },
+    scope: "agent",
+    store,
+    liveProjectedIds: live,
+  });
+  assert.equal(result.accepted, true);
+  assert.equal(result.kind, "findings");
+  assert.equal(result.items.length, 2);
+  assert.deepEqual(result.referable_ids, [FINDING_NODE], "只有本画布节点可进入 referable_ids");
+  assert.equal(live.has(crossFindingId), false, "跨画布 finding id 不得进入可引用集合");
+
+  // verify 盲审 scope 严禁跨画布查重
+  await assert.rejects(
+    () =>
+      executeGraphQuery({
+        jobId: JOB,
+        canvasId: CANVAS,
+        payload: { kind: "findings", scope: "project", query: "crbug 40068234" },
+        scope: "verify",
+        store,
+      }),
+    (error: unknown) =>
+      error instanceof PlatformRuntimeHandlerError && error.rejection?.errorCode === "invalid_payload",
+  );
+});
+
+test("#1725 graph_query(kind=findings, scope=canvas) 支持按 query 与归一化 location 过滤", async () => {
+  const graph = fixtureGraph();
+  graph.findings.push({
+    id: id(910),
+    node_id: id(911),
+    title: "Blink UAF in node teardown (crbug.com/40068234)",
+    severity: "high",
+    location: "chromium/src@9f8e7d6c5b4a:third_party/blink/node.cc:120",
+    summary: "upstream bug 40068234",
+    verify_status: "pending",
+    imported: false,
+  });
+  graph.nodes.push(node({ id: id(911), type: "finding", title: "Blink UAF in node teardown (crbug.com/40068234)" }));
+  const store = memoryStore(graph);
+  const byAnchor = await executeGraphQuery({
+    jobId: JOB,
+    canvasId: CANVAS,
+    payload: { kind: "findings", query: "上游 Bug #40068234" },
+    store,
+  });
+  assert.equal(byAnchor.items.length, 1);
+  assert.equal((byAnchor.items[0] as { finding_id: string }).finding_id, id(910));
+
+  const byLocation = await executeGraphQuery({
+    jobId: JOB,
+    canvasId: CANVAS,
+    payload: { kind: "findings", location: "third_party/blink/node.cc:120 (M159 9f8e7d6c5b4a)" },
+    store,
+  });
+  assert.equal(byLocation.items.length, 1);
+  assert.equal((byLocation.items[0] as { finding_id: string }).finding_id, id(910));
+});

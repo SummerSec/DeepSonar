@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-20
+> 同步日期：2026-12-21
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -465,8 +465,8 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：Canvas 查询必须按 Job scope、脱敏规则、单次查询硬上限及显式配置的累计调用/字节额度返回有界结果；每次结果必须标记截断/省略和 `referable_ids`，不得提供任意 `canvas_id`/`project_id` 越权查询。
 - **决策来源**：上下文按需读取降低泄露和上下文失控风险，引用集是提交决策的可验证边界。
-- **实现状态**：as-built；累计额度及无限语义见[用量限制](../USAGE_LIMITS.md)，计数和审计仍保留。完整响应另有源码硬上限（含引用及元数据），超限返回 `graph_query_response_too_large`，不写入计数、已见引用或 Plan 读取证明。证据仅返回预览时，不授权被截断的 Fact 引用。#1580 已支持 `kind="delta"` + `since_revision` 增量新息查询（复用持久 `canvas_changes` 水位，沿用 `GraphScope` 盲审与敏感键过滤，越界返回可修正 `graph_query_cursor_gap`），并在 `overview` 暴露 `canvas_revision`。
-- **代码入口**：[Graph Query](../../apps/scheduler/src/graph-query.ts)、[Graph Query Delta](../../apps/scheduler/src/graph-query-delta.ts)、[shared graph schemas](../../packages/shared-types/src/index.ts)、[Graph budget tests](../../apps/scheduler/src/graph-budget.test.ts)。
+- **实现状态**：as-built；累计额度及无限语义见[用量限制](../USAGE_LIMITS.md)，计数和审计仍保留。完整响应另有源码硬上限（含引用及元数据），超限返回 `graph_query_response_too_large`，不写入计数、已见引用或 Plan 读取证明。证据仅返回预览时，不授权被截断的 Fact 引用。#1580 已支持 `kind="delta"` + `since_revision` 增量新息查询（复用持久 `canvas_changes` 水位，沿用 `GraphScope` 盲审与敏感键过滤，越界返回可修正 `graph_query_cursor_gap`），并在 `overview` 暴露 `canvas_revision`。#1725 已支持 `kind="findings"` 的可选 `scope="project"` 与 `query`/`location` 项目内有界只读查重摘要（由当前 Job 绑定 `project_id`，仍禁止传 `canvas_id`/`project_id`，不含全文 `summary`，跨画布记录不进 `referable_ids`，`verify` 盲审拒绝）。
+- **代码入口**：[Graph Query](../../apps/scheduler/src/graph-query.ts)、[Graph Query Delta](../../apps/scheduler/src/graph-query-delta.ts)、[Project Finding Lookup](../../apps/scheduler/src/domains/finding-research/lookup.ts)、[shared graph schemas](../../packages/shared-types/src/index.ts)、[Graph budget tests](../../apps/scheduler/src/graph-budget.test.ts)。
 - **验证证据**：`pnpm ci:unit:graph-references`、`pnpm ci:integration:graph-references`。
 
 ### FR-CANVAS-003 durable 变更与广播账本
@@ -651,8 +651,8 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：Research 必须以有界批次产生 canonical anchor、dedupe cluster、重复理由和保留全部来源 Finding 的映射；不得删除候选或修改 Finding 的 verify_status、severity、disposition。
 - **决策来源**：研究排序辅助注意力，不能成为技术验证或人工处置的隐式写入者。
-- **实现状态**：as-built；批次与累计上限见[研究策略](../../apps/scheduler/src/domains/finding-research/policy.ts)，研究失败只记录 run。
-- **代码入口**：[Research policy](../../apps/scheduler/src/domains/finding-research/policy.ts)、[Research application](../../apps/scheduler/src/domains/finding-research/application.ts)、[schema](../../database/schema.sql)。
+- **实现状态**：as-built；批次与累计上限见[研究策略](../../apps/scheduler/src/domains/finding-research/policy.ts)，研究失败只记录 run。#1725 升级为 `finding-research-v2`（上游 Bug/CVE/GHSA/OSS-Fuzz/修复 commit 启发式锚点、location 装饰前后缀规范化、有界前段摘要防稀释，并排除受检基线提交与否定/参考语境），新增显式幂等项目级重聚类 `POST /projects/:id/finding-research/recluster` 与 `pnpm finding-research:recluster`（默认 `dry_run` 只读预览并独立报告簇内 `verify_status`/`disposition`/`severity` 冲突，`apply` 跳过含相反结论 `has_opposing_verdict` 冲突簇的归属改写以保持独立可见性，不改写 `findings`），以及 `emit_finding` 非阻断 `duplicate_candidates` 回执提示。
+- **代码入口**：[Research anchors](../../apps/scheduler/src/domains/finding-research/anchors.ts)、[Research policy](../../apps/scheduler/src/domains/finding-research/policy.ts)、[Research application](../../apps/scheduler/src/domains/finding-research/application.ts)、[Research recluster](../../apps/scheduler/src/domains/finding-research/recluster.ts)、[Research lookup](../../apps/scheduler/src/domains/finding-research/lookup.ts)、[schema](../../database/schema.sql)。
 - **验证证据**：`pnpm ci:unit:finding-research`、`pnpm ci:integration:finding-research`。
 
 ### FR-RSCH-002 相对优先级而非严重度

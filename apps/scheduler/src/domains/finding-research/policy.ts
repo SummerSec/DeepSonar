@@ -5,11 +5,21 @@
  * severity mutations, or report convergence blockers.
  */
 
-export const FINDING_RESEARCH_PROMPT_REVISION = "finding-research-v1";
+import {
+  extractUpstreamAnchors,
+  hasConflictingUpstreamAnchors,
+  matchUpstreamAnchors,
+  stripLocationDecorations,
+} from "./anchors.js";
+
+export const FINDING_RESEARCH_PROMPT_REVISION = "finding-research-v2";
 export const FINDING_RESEARCH_MODEL = "heuristic";
 export const FINDING_RESEARCH_BATCH_LIMIT = 8;
 export const FINDING_RESEARCH_MAX_BATCHES = 8;
 export const FINDING_RESEARCH_MERGE_THRESHOLD = 0.42;
+/** 仅取前段核心摘要参与文本相似度，防止千字细节/日志稀释 Jaccard（#1725）。 */
+export const FINDING_RESEARCH_SUMMARY_LEAD_CHARS = 300;
+export const FINDING_RESEARCH_ANCHOR_MATCH_SCORE = 0.95;
 
 export class FindingResearchJudgeError extends Error {
   readonly code = "finding_research_failed";
@@ -118,20 +128,42 @@ function jaccard(left: Set<string>, right: Set<string>): number {
   return inter / (left.size + right.size - inter);
 }
 
-function locationParts(location: string | null | undefined): { exact: string; file: string } {
-  // 行号必须在归一化之前剥掉：归一化会删除冒号，之后再想去掉 `:行号` 永远匹配不到。
-  const raw = String(location ?? "").trim();
+export function locationParts(location: string | null | undefined): { exact: string; file: string } {
+  // 先剥离仓库@提交前缀、尾部版本括号（如 `(M159 <commit>)`）与行号，再归一化，
+  // 防止两轮写法差异把同位置打成 0 分（#1725）。
+  const { exactRaw, fileRaw } = stripLocationDecorations(location);
   return {
-    exact: normalizeResearchText(raw),
-    file: normalizeResearchText(raw.replace(/:\d+(?::\d+)?$/u, "")),
+    exact: normalizeResearchText(exactRaw),
+    file: normalizeResearchText(fileRaw),
   };
 }
 
-export function semanticSimilarity(left: ResearchCandidate, right: ResearchCandidate): number {
-  const titleScore = jaccard(
-    researchTokens(left.title, left.summary),
-    researchTokens(right.title, right.summary),
+function truncateSummaryLead(summary: string | null | undefined): string {
+  const raw = String(summary ?? "").trim();
+  if (!raw) return "";
+  return raw.length <= FINDING_RESEARCH_SUMMARY_LEAD_CHARS
+    ? raw
+    : raw.slice(0, FINDING_RESEARCH_SUMMARY_LEAD_CHARS);
+}
+
+function baseHeuristicSimilarity(left: ResearchCandidate, right: ResearchCandidate): number {
+  const leadLeft = truncateSummaryLead(left.summary);
+  const leadRight = truncateSummaryLead(right.summary);
+  const combinedScore = jaccard(
+    researchTokens(left.title, leadLeft),
+    researchTokens(right.title, leadRight),
   );
+  const titleOnlyScore = jaccard(researchTokens(left.title), researchTokens(right.title));
+  const leadSummaryScore = jaccard(researchTokens(leadLeft), researchTokens(leadRight));
+  // #1318：位置与分类只能加强文本证据，不能单独成立。
+  // 文本零交集时直接判不相关：只填到同一文件、标题又读不出共同 token 的记录不应合并。
+  if (combinedScore === 0 && titleOnlyScore === 0 && leadSummaryScore === 0) return 0;
+  // 拆分标题与有界前段摘要，避免长摘要稀释标题高重合，同时防止无标题重叠时靠短句误合并（#1725）。
+  const splitScore = titleOnlyScore > 0
+    ? 0.75 * titleOnlyScore + 0.25 * leadSummaryScore
+    : 0.6 * leadSummaryScore;
+  const textScore = Math.max(combinedScore, splitScore);
+
   const leftLoc = locationParts(left.location);
   const rightLoc = locationParts(right.location);
   const locationScore = leftLoc.exact && leftLoc.exact === rightLoc.exact
@@ -142,31 +174,65 @@ export function semanticSimilarity(left: ResearchCandidate, right: ResearchCandi
   const categoryScore = left.category && right.category
     ? left.category === right.category ? 1 : 0
     : 0.5;
-  // #1318：位置与分类只能加强文本证据，不能单独成立。
-  // 文本零交集时直接判不相关：只填到同一文件、标题又读不出共同 token 的记录不应合并
-  // （现场 0.30+0.15=0.45 越过 0.42 的误合并）。权重保持原值，避免改动无关的跨文件判定。
-  if (titleScore === 0) return 0;
-  return 0.55 * titleScore + 0.3 * locationScore + 0.15 * categoryScore;
+  return 0.55 * textScore + 0.3 * locationScore + 0.15 * categoryScore;
+}
+
+export function semanticSimilarity(left: ResearchCandidate, right: ResearchCandidate): number {
+  const leftAnchors = extractUpstreamAnchors(left.title, left.summary);
+  const rightAnchors = extractUpstreamAnchors(right.title, right.summary);
+  const sharedAnchors = matchUpstreamAnchors(leftAnchors, rightAnchors);
+  const baseScore = baseHeuristicSimilarity(left, right);
+  if (sharedAnchors.length > 0) {
+    return Math.max(baseScore, FINDING_RESEARCH_ANCHOR_MATCH_SCORE);
+  }
+  if (hasConflictingUpstreamAnchors(leftAnchors, rightAnchors)) {
+    return 0;
+  }
+  return baseScore;
 }
 
 export function heuristicCompare(
   candidate: ResearchCandidate,
   anchors: readonly ResearchCandidate[],
 ): { matchAnchorId: string | null; reason: string } {
-  let best: { id: string; score: number } | null = null;
+  const candidateAnchors = extractUpstreamAnchors(candidate.title, candidate.summary);
+  let bestAnchorHit: { id: string; score: number; matched: string[] } | null = null;
+  let bestSemantic: { id: string; score: number } | null = null;
+
   for (const anchor of anchors) {
-    const score = semanticSimilarity(candidate, anchor);
-    if (!best || score > best.score) best = { id: anchor.id, score };
+    const anchorRefs = extractUpstreamAnchors(anchor.title, anchor.summary);
+    const shared = matchUpstreamAnchors(candidateAnchors, anchorRefs);
+    if (shared.length > 0) {
+      const score = Math.max(baseHeuristicSimilarity(candidate, anchor), FINDING_RESEARCH_ANCHOR_MATCH_SCORE);
+      if (!bestAnchorHit || shared.length > bestAnchorHit.matched.length || (shared.length === bestAnchorHit.matched.length && score > bestAnchorHit.score)) {
+        bestAnchorHit = { id: anchor.id, score, matched: shared };
+      }
+      continue;
+    }
+    if (hasConflictingUpstreamAnchors(candidateAnchors, anchorRefs)) {
+      continue;
+    }
+    const score = baseHeuristicSimilarity(candidate, anchor);
+    if (!bestSemantic || score > bestSemantic.score) {
+      bestSemantic = { id: anchor.id, score };
+    }
   }
-  if (!best || best.score < FINDING_RESEARCH_MERGE_THRESHOLD) {
+
+  if (bestAnchorHit) {
+    return {
+      matchAnchorId: bestAnchorHit.id,
+      reason: `shared upstream anchor ${bestAnchorHit.matched.join(", ")} with ${bestAnchorHit.id} (score ${bestAnchorHit.score.toFixed(2)}); keep source finding`,
+    };
+  }
+  if (!bestSemantic || bestSemantic.score < FINDING_RESEARCH_MERGE_THRESHOLD) {
     return {
       matchAnchorId: null,
       reason: `no semantic anchor above ${FINDING_RESEARCH_MERGE_THRESHOLD}; grow canonical set`,
     };
   }
   return {
-    matchAnchorId: best.id,
-    reason: `same root cause as ${best.id} (score ${best.score.toFixed(2)}); keep source finding`,
+    matchAnchorId: bestSemantic.id,
+    reason: `same root cause as ${bestSemantic.id} (score ${bestSemantic.score.toFixed(2)}); keep source finding`,
   };
 }
 
@@ -256,6 +322,47 @@ export function runResearchPipeline(
     assignments: clustered.assignments,
     priorities: rankCanonicalSet(nextAnchors),
     remainingIds: clustered.remainingIds,
+    model: options?.model ?? FINDING_RESEARCH_MODEL,
+    promptRevision: options?.promptRevision ?? FINDING_RESEARCH_PROMPT_REVISION,
+  };
+}
+
+export interface ReclusterAllResult {
+  assignments: ResearchMembership[];
+  anchors: ResearchCandidate[];
+  priorities: PriorityAssignment[];
+  model: string;
+  promptRevision: string;
+}
+
+/**
+ * 显式全项目重聚类纯函数（#1725）：按 createdAt ASC, id ASC 确定性从空 anchor 集合重新聚类全部记录，
+ * 天然幂等；只产出研究归组与相对优先级，绝不修改原始 Finding。
+ */
+export function reclusterAllCandidates(
+  allCandidates: readonly ResearchCandidate[],
+  options?: { judge?: SemanticJudge; model?: string; promptRevision?: string },
+): ReclusterAllResult {
+  const sorted = [...allCandidates].sort(
+    (left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id),
+  );
+  if (sorted.length === 0) {
+    return {
+      assignments: [],
+      anchors: [],
+      priorities: [],
+      model: options?.model ?? FINDING_RESEARCH_MODEL,
+      promptRevision: options?.promptRevision ?? FINDING_RESEARCH_PROMPT_REVISION,
+    };
+  }
+  const clustered = clusterCandidates(sorted, [], {
+    batchLimit: sorted.length,
+    judge: options?.judge,
+  });
+  return {
+    assignments: clustered.assignments,
+    anchors: clustered.newAnchors,
+    priorities: rankCanonicalSet(clustered.newAnchors),
     model: options?.model ?? FINDING_RESEARCH_MODEL,
     promptRevision: options?.promptRevision ?? FINDING_RESEARCH_PROMPT_REVISION,
   };
