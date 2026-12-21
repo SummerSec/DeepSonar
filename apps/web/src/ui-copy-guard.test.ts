@@ -101,4 +101,16 @@ test("下发任务与配置中心可见文案不含冗长宣导、Issue 号和�
 
   const loginText = renderedCopy(read("pages/LoginPage.tsx"));
   assert.doesNotMatch(loginText, /CREATE FIRST ADMIN|SIGN IN/u);
+
+  const knowledgeSource = read("components/knowledge/KnowledgeWorkbench.tsx");
+  const knowledgeText = renderedCopy(knowledgeSource);
+  assert.doesNotMatch(knowledgeSource, /kb-header-subtitle/u, "知识页标题下方不得渲染说明性副标题");
+  assert.doesNotMatch(
+    knowledgeText,
+    /检索项目记忆与 Skill|在已授权项目范围内检索|按人工点赞与多维指标|按有用点赞排序/u,
+    "知识页不得出现复述控件功能的整句说明文案",
+  );
+  for (const rule of BANNED) {
+    assert.doesNotMatch(knowledgeText, rule.pattern, `知识工作台可见文案含${rule.label}`);
+  }
 });

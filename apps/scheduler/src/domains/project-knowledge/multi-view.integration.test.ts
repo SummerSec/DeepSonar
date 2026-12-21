@@ -124,6 +124,229 @@ test("#1609 P2-8 global GET /knowledge enforces project scope, archived exclusio
   });
 });
 
+test("knowledge list sort (human_up/helpful/adoptions/reads/failure/updated + asc/desc) and human reviews stay isolated from Agent usages", async () => {
+  await withKnowledgeDatabase(async (db) => {
+    const projectA = await seedKnowledgeJob(db);
+    const projectB = await seedKnowledgeJob(db);
+    const jobA2 = await seedKnowledgeJob(db, projectA.projectId);
+    const jobA3 = await seedKnowledgeJob(db, projectA.projectId);
+    await db`UPDATE projects SET name='排序测试项目A' WHERE id=${projectA.projectId}`;
+    await db`UPDATE projects SET name='排序测试项目B' WHERE id=${projectB.projectId}`;
+
+    const { store, putCandidate } = makeBlobStore();
+    setSharedAssetBlobStoreForTests(store);
+
+    const seedItem = async (
+      owner: { projectId: string; jobId: string; attemptId: string },
+      logicalKey: string,
+      title: string,
+      keywords: string[],
+      updatedOffsetSec: number,
+    ) => {
+      const itemId = randomUUID();
+      const versionId = randomUUID();
+      const hash = await putCandidate(db, { kind: "memory", logical_key: logicalKey, title, keywords, content: `${title} 正文` });
+      await db`INSERT INTO project_knowledge_items(id,project_id,kind,logical_key,title,keywords_json,updated_at)
+        VALUES(${itemId},${owner.projectId},'memory',${logicalKey},${title},${db.json(keywords)},now() + (${updatedOffsetSec} * interval '1 second'))`;
+      await db`INSERT INTO project_knowledge_versions(id,project_id,item_id,version,content_sha256,
+        creator_job_id,creator_attempt_id,sources_json,governance_hash)
+        VALUES(${versionId},${owner.projectId},${itemId},1,${hash},${owner.jobId},${owner.attemptId},'[]',${hash})`;
+      await db`UPDATE project_knowledge_items SET active_version_id=${versionId},status='active' WHERE id=${itemId}`;
+      return { itemId, versionId, hash };
+    };
+
+    // itemNewest 更新最晚但 0 点赞；itemHelpful 更新最早但有 2 个有用与 1 次采纳；itemFailure 更新居中且有 2 个无用（含 2 次采纳）。
+    const itemHelpful = await seedItem(projectA, "sort-helpful", "高赞经验", ["sw:nginx:1.25", "auth-tag"], 10);
+    const itemFailure = await seedItem(projectA, "sort-failure", "待清理负评经验", ["legacy-tag"], 20);
+    const itemNewest = await seedItem(projectB, "sort-newest", "最新条目", ["fresh-tag"], 30);
+
+    await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,owner_project_id,version_id,feedback_json)
+      VALUES
+        (${projectA.projectId},${projectA.jobId},${projectA.attemptId},'sel-h1',${itemHelpful.hash},${projectA.projectId},${itemHelpful.versionId},
+          '{"outcome":"success","adopted":true,"evidence_refs":["fact-1"]}'::jsonb),
+        (${projectA.projectId},${jobA2.jobId},${jobA2.attemptId},'sel-h2',${itemHelpful.hash},${projectA.projectId},${itemHelpful.versionId},
+          '{"outcome":"success","adopted":false,"evidence_refs":[]}'::jsonb),
+        (${projectA.projectId},${jobA3.jobId},${jobA3.attemptId},'sel-h3',${itemHelpful.hash},${projectA.projectId},${itemHelpful.versionId},
+          '{"outcome":"inapplicable","adopted":false,"evidence_refs":[]}'::jsonb),
+        (${projectA.projectId},${projectA.jobId},${projectA.attemptId},'sel-f1',${itemFailure.hash},${projectA.projectId},${itemFailure.versionId},
+          '{"outcome":"failure","adopted":true,"evidence_refs":["fact-2"]}'::jsonb),
+        (${projectA.projectId},${jobA2.jobId},${jobA2.attemptId},'sel-f2',${itemFailure.hash},${projectA.projectId},${itemFailure.versionId},
+          '{"outcome":"failure","adopted":true,"evidence_refs":["fact-3"]}'::jsonb),
+        (${projectA.projectId},${jobA3.jobId},${jobA3.attemptId},'sel-u3',${itemFailure.hash},${projectA.projectId},${itemFailure.versionId},
+          NULL)`;
+    await db`INSERT INTO project_knowledge_search_hits(project_id,owner_project_id,job_id,attempt_id,item_id,version_id,version,kind,page_offset,ordinal,query_sha256)
+      VALUES
+        (${projectA.projectId},${projectA.projectId},${projectA.jobId},${projectA.attemptId},${itemHelpful.itemId},${itemHelpful.versionId},1,'memory',0,0,${"1".repeat(64)}),
+        (${projectA.projectId},${projectA.projectId},${jobA2.jobId},${jobA2.attemptId},${itemHelpful.itemId},${itemHelpful.versionId},1,'memory',0,0,${"2".repeat(64)}),
+        (${projectA.projectId},${projectA.projectId},${projectA.jobId},${projectA.attemptId},${itemFailure.itemId},${itemFailure.versionId},1,'memory',0,1,${"1".repeat(64)})`;
+
+    const app = Fastify();
+    let actor: Actor = { type: "user", id: "reviewer-1", name: "Alice", role: "operator", projectId: null, scopes: ["projects:read", "projects:write"] };
+    app.addHook("onRequest", async (request) => { request.actor = actor; });
+    registerProjectKnowledgeRoutes(app, { db: db as never, recordAudit: (async () => {}) as never });
+
+    try {
+      // 人工点赞与评语：Alice 与 Bob 给 itemFailure 点赞（共 2 赞），Alice 给 itemHelpful 点踩并附评语。
+      let res = await app.inject({
+        method: "PUT",
+        url: `/projects/${projectA.projectId}/knowledge/${itemFailure.itemId}/human-review`,
+        payload: { vote: "up", comment: "排查前置条件非常清晰" },
+      });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.equal(res.json().summary.up, 1);
+      assert.equal(res.json().summary.my_vote, "up");
+      assert.equal(res.json().summary.my_comment, "排查前置条件非常清晰");
+
+      res = await app.inject({
+        method: "PUT",
+        url: `/projects/${projectA.projectId}/knowledge/${itemHelpful.itemId}/human-review`,
+        payload: { vote: "down", comment: "建议补充回滚路径" },
+      });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.equal(res.json().summary.down, 1);
+
+      actor = { type: "user", id: "reviewer-2", name: "Bob", role: "operator", projectId: projectA.projectId, scopes: ["projects:read", "projects:write"] };
+      res = await app.inject({
+        method: "PUT",
+        url: `/projects/${projectA.projectId}/knowledge/${itemFailure.itemId}/human-review`,
+        payload: { vote: "up" },
+      });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.equal(res.json().summary.up, 2);
+
+      // viewer 角色只读，不能提交或撤回人工评价，但可以查看人工评价列表。
+      actor = { type: "user", id: "viewer-1", name: "Viewer", role: "viewer", projectId: projectA.projectId, scopes: ["projects:read", "projects:write"] };
+      res = await app.inject({
+        method: "PUT",
+        url: `/projects/${projectA.projectId}/knowledge/${itemFailure.itemId}/human-review`,
+        payload: { vote: "up" },
+      });
+      assert.equal(res.statusCode, 403);
+      res = await app.inject({
+        method: "DELETE",
+        url: `/projects/${projectA.projectId}/knowledge/${itemFailure.itemId}/human-review`,
+      });
+      assert.equal(res.statusCode, 403);
+      res = await app.inject({
+        method: "GET",
+        url: `/projects/${projectA.projectId}/knowledge/${itemFailure.itemId}/human-reviews`,
+      });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.equal(res.json().summary.up, 2);
+      assert.equal(res.json().items.length, 2);
+
+      // 切回 Alice：验证人工点赞/点踩排序（desc / asc）与 Agent 使用统计完全隔离。
+      actor = { type: "user", id: "reviewer-1", name: "Alice", role: "operator", projectId: null, scopes: ["projects:read", "projects:write"] };
+      res = await app.inject({ method: "GET", url: `/projects/${projectA.projectId}/knowledge?sort=human_down&order=desc` });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemHelpful.itemId, itemFailure.itemId]);
+
+      res = await app.inject({ method: "GET", url: `/projects/${projectA.projectId}/knowledge?sort=human_up&order=desc&limit=1` });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemFailure.itemId]);
+      assert.equal(res.json().items[0].human_reviews.up, 2);
+      assert.equal(res.json().items[0].human_reviews.my_vote, "up");
+      assert.equal(res.json().items[0].usage.reads, 3, "人工评价不得改写 Agent usage 计数");
+
+      res = await app.inject({ method: "GET", url: `/projects/${projectA.projectId}/knowledge?sort=human_up&order=asc` });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemHelpful.itemId, itemFailure.itemId]);
+
+      res = await app.inject({ method: "GET", url: "/knowledge?sort=human_up&order=desc&limit=1" });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemFailure.itemId]);
+
+      // 详情包含人工点赞摘要；撤回后计数归零且不删他人评价。
+      res = await app.inject({ method: "GET", url: `/projects/${projectA.projectId}/knowledge/${itemFailure.itemId}` });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.equal(res.json().human_reviews.up, 2);
+      assert.equal(res.json().human_reviews.my_comment, "排查前置条件非常清晰");
+
+      res = await app.inject({
+        method: "DELETE",
+        url: `/projects/${projectA.projectId}/knowledge/${itemHelpful.itemId}/human-review`,
+      });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.equal(res.json().removed, true);
+      assert.equal(res.json().summary.down, 0);
+      assert.equal(res.json().summary.my_vote, null);
+
+      // 项目级：按点赞降序在分页前排序，limit=1 先拿到高赞条目；升序则先拿到低赞条目。
+      res = await app.inject({ method: "GET", url: `/projects/${projectA.projectId}/knowledge?sort=helpful&order=desc&limit=1` });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemHelpful.itemId]);
+      assert.equal(res.json().next_offset, 1);
+
+      res = await app.inject({ method: "GET", url: `/projects/${projectA.projectId}/knowledge?sort=helpful&order=asc` });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemFailure.itemId, itemHelpful.itemId]);
+
+      // 项目级：按确认采纳降序与升序排列。
+      res = await app.inject({ method: "GET", url: `/projects/${projectA.projectId}/knowledge?sort=adoptions&order=desc` });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemFailure.itemId, itemHelpful.itemId]);
+
+      res = await app.inject({ method: "GET", url: `/projects/${projectA.projectId}/knowledge?sort=adoptions&order=asc` });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemHelpful.itemId, itemFailure.itemId]);
+
+      // 项目级：按搜索命中（itemHelpful 2 > itemFailure 1）、不适用（itemHelpful 1 > 0）、未评价（itemFailure 1 > 0）与人工点踩排序。
+      res = await app.inject({ method: "GET", url: `/projects/${projectA.projectId}/knowledge?sort=hits&order=desc` });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemHelpful.itemId, itemFailure.itemId]);
+
+      res = await app.inject({ method: "GET", url: `/projects/${projectA.projectId}/knowledge?sort=hits&order=asc` });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemFailure.itemId, itemHelpful.itemId]);
+
+      res = await app.inject({ method: "GET", url: `/projects/${projectA.projectId}/knowledge?sort=inapplicable&order=desc` });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemHelpful.itemId, itemFailure.itemId]);
+
+      res = await app.inject({ method: "GET", url: `/projects/${projectA.projectId}/knowledge?sort=unrated&order=desc` });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemFailure.itemId, itemHelpful.itemId]);
+
+      // 项目级：按负评升序/降序排列。
+      res = await app.inject({ method: "GET", url: `/projects/${projectA.projectId}/knowledge?sort=failure&order=desc` });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemFailure.itemId, itemHelpful.itemId]);
+
+      res = await app.inject({ method: "GET", url: `/projects/${projectA.projectId}/knowledge?sort=failure&order=asc` });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemHelpful.itemId, itemFailure.itemId]);
+
+      // 项目级：按关键词标签检索。
+      res = await app.inject({ method: "GET", url: `/projects/${projectA.projectId}/knowledge?query=${encodeURIComponent("sw:nginx:1.25")}` });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemHelpful.itemId]);
+
+      // 全局跨项目：按点赞降序与更新时间升序在分页前生效。
+      res = await app.inject({ method: "GET", url: "/knowledge?sort=helpful&order=desc&limit=1" });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemHelpful.itemId]);
+      assert.equal(res.json().next_offset, 1);
+
+      res = await app.inject({ method: "GET", url: "/knowledge?sort=updated&order=asc" });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemHelpful.itemId, itemFailure.itemId, itemNewest.itemId]);
+
+      // 全局跨项目：默认 updated desc 按更新时间倒序。
+      res = await app.inject({ method: "GET", url: "/knowledge" });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemNewest.itemId, itemFailure.itemId, itemHelpful.itemId]);
+
+      // 非法 sort / order 值 fail closed 返回 400。
+      res = await app.inject({ method: "GET", url: `/projects/${projectA.projectId}/knowledge?sort=invalid_sort` });
+      assert.equal(res.statusCode, 400);
+      res = await app.inject({ method: "GET", url: "/knowledge?sort=helpful&order=sideways" });
+      assert.equal(res.statusCode, 400);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 test("#1609 P2-8 task GET /canvases/:id/knowledge keeps pinned historical version immutable across current-version edits", async () => {
   await withKnowledgeDatabase(async (db) => {
     const owner = await seedKnowledgeJob(db);

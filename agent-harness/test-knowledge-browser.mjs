@@ -35,14 +35,14 @@ const MIME = {
   ".json": "application/json",
 };
 
-function makeItem(projectId, id, index, title) {
+function makeItem(projectId, id, index, title, extra = {}) {
   return {
     id,
     project_id: projectId,
     kind: "memory",
     logical_key: `key-${id}`,
     title: title ?? `条目 ${index}`,
-    keywords_json: [],
+    keywords_json: index === 5 ? ["auth", "sw:nginx:1.25"] : [],
     status: "active",
     active_version_id: `version-${id}-1`,
     version: 1,
@@ -50,7 +50,38 @@ function makeItem(projectId, id, index, title) {
     generation: 1,
     updated_at: NOW,
     summary: `${title ?? `条目 ${index}`} 的正文`,
+    feedback: { total: index === 5 ? 6 : 0, success: index === 5 ? 5 : 0, failure: 0, inapplicable: 0, unrated: index === 5 ? 1 : 0 },
+    usage: { available: true, reads: index === 5 ? 8 : 1, adoptions: index === 5 ? 4 : 0, hits: 3 },
+    human_reviews: { up: index === 5 ? 3 : 0, down: 0, comment_count: 0, my_vote: null, my_comment: null },
+    ...extra,
   };
+}
+
+function sortKnowledgeList(rows, sort, order = "desc") {
+  const copy = [...rows];
+  const dir = order === "asc" ? 1 : -1;
+  if (sort === "human_up") {
+    copy.sort((a, b) => dir * ((a.human_reviews?.up ?? 0) - (b.human_reviews?.up ?? 0)));
+  } else if (sort === "human_down") {
+    copy.sort((a, b) => dir * ((a.human_reviews?.down ?? 0) - (b.human_reviews?.down ?? 0)));
+  } else if (sort === "helpful") {
+    copy.sort((a, b) => dir * ((a.feedback?.success ?? 0) - (b.feedback?.success ?? 0)));
+  } else if (sort === "inapplicable") {
+    copy.sort((a, b) => dir * ((a.feedback?.inapplicable ?? 0) - (b.feedback?.inapplicable ?? 0)));
+  } else if (sort === "unrated") {
+    copy.sort((a, b) => dir * ((a.feedback?.unrated ?? 0) - (b.feedback?.unrated ?? 0)));
+  } else if (sort === "adoptions") {
+    copy.sort((a, b) => dir * ((a.usage?.adoptions ?? 0) - (b.usage?.adoptions ?? 0)));
+  } else if (sort === "hits") {
+    copy.sort((a, b) => dir * ((a.usage?.hits ?? 0) - (b.usage?.hits ?? 0)));
+  } else if (sort === "reads") {
+    copy.sort((a, b) => dir * ((a.usage?.reads ?? 0) - (b.usage?.reads ?? 0)));
+  } else if (sort === "failure") {
+    copy.sort((a, b) => dir * ((a.feedback?.failure ?? 0) - (b.feedback?.failure ?? 0)));
+  } else if (order === "asc") {
+    copy.reverse();
+  }
+  return copy;
 }
 
 function makeVersion(id, title, content) {
@@ -100,6 +131,15 @@ function startServer() {
     },
   ];
   const state = { failNextRestore: false, restoreDelayMs: 0 };
+  const humanReviewsByItem = new Map();
+  const summarizeHumanReviews = (item) => {
+    const mine = humanReviewsByItem.get(item.id) ?? null;
+    const baseUp = item.id === "item-5" ? 3 : 0;
+    const up = baseUp + (mine?.vote === "up" ? 1 : 0);
+    const down = mine?.vote === "down" ? 1 : 0;
+    const comment_count = mine?.comment ? 1 : 0;
+    return { up, down, comment_count, my_vote: mine?.vote ?? null, my_comment: mine?.comment ?? null };
+  };
 
   const readJsonBody = (req) => new Promise((resolve) => {
     const chunks = [];
@@ -234,16 +274,19 @@ function startServer() {
         const kind = (url.searchParams.get("kind") ?? "").trim();
         const status = (url.searchParams.get("status") ?? "").trim();
         const query = (url.searchParams.get("query") ?? "").trim();
+        const sort = (url.searchParams.get("sort") ?? "updated").trim();
+        const order = (url.searchParams.get("order") ?? "desc").trim();
         const offset = Number(url.searchParams.get("offset") ?? 0);
         const limit = Number(url.searchParams.get("limit") ?? 20);
-        const filtered = items.filter((entry) => {
+        const filtered = sortKnowledgeList(items.filter((entry) => {
           if (projectFilter && entry.project_id !== projectFilter) return false;
           if (kind && entry.kind !== kind) return false;
           if (status && entry.status !== status) return false;
           const pName = PROJECT_NAMES.get(entry.project_id) ?? entry.project_id;
-          if (query && !entry.title.includes(query) && !entry.logical_key.includes(query) && !pName.includes(query)) return false;
+          const tags = Array.isArray(entry.keywords_json) ? entry.keywords_json : [];
+          if (query && !entry.title.includes(query) && !entry.logical_key.includes(query) && !pName.includes(query) && !tags.some((t) => t.includes(query))) return false;
           return true;
-        }).map((entry) => ({ ...entry, project_name: PROJECT_NAMES.get(entry.project_id) ?? entry.project_id }));
+        }).map((entry) => ({ ...entry, human_reviews: summarizeHumanReviews(entry), project_name: PROJECT_NAMES.get(entry.project_id) ?? entry.project_id })), sort, order);
         return sendJson(res, 200, {
           items: filtered.slice(offset, offset + limit),
           next_offset: offset + limit < filtered.length ? offset + limit : null,
@@ -364,6 +407,48 @@ function startServer() {
         target.status = "active";
         return sendJson(res, 200, { item_ref: target.id, status: "active" });
       }
+      const humanReviewsListMatch = req.method === "GET" ? /^\/projects\/([^/]+)\/knowledge\/([^/]+)\/human-reviews$/u.exec(api) : null;
+      if (humanReviewsListMatch) {
+        const projectId = decodeURIComponent(humanReviewsListMatch[1]);
+        const itemId = decodeURIComponent(humanReviewsListMatch[2]);
+        const target = items.find((entry) => entry.id === itemId && entry.project_id === projectId);
+        if (!target) return sendJson(res, 404, { error_code: "KNOWLEDGE_ITEM_NOT_FOUND" });
+        const mine = humanReviewsByItem.get(itemId);
+        const list = mine ? [mine] : [];
+        return sendJson(res, 200, { summary: summarizeHumanReviews(target), items: list, next_offset: null });
+      }
+      const humanReviewPutMatch = req.method === "PUT" ? /^\/projects\/([^/]+)\/knowledge\/([^/]+)\/human-review$/u.exec(api) : null;
+      if (humanReviewPutMatch) {
+        const projectId = decodeURIComponent(humanReviewPutMatch[1]);
+        const itemId = decodeURIComponent(humanReviewPutMatch[2]);
+        const target = items.find((entry) => entry.id === itemId && entry.project_id === projectId);
+        if (!target) return sendJson(res, 404, { error_code: "KNOWLEDGE_ITEM_NOT_FOUND" });
+        const body = await readJsonBody(req);
+        const prev = humanReviewsByItem.get(itemId);
+        const comment = body.comment === undefined ? (prev?.comment ?? null) : (typeof body.comment === "string" && body.comment.trim() ? body.comment.trim() : null);
+        const saved = {
+          id: `hr-${itemId}`,
+          actor_name: "browser-tester",
+          vote: body.vote === "down" ? "down" : "up",
+          comment,
+          is_mine: true,
+          created_at: prev?.created_at ?? NOW,
+          updated_at: NOW,
+        };
+        humanReviewsByItem.set(itemId, saved);
+        target.human_reviews = summarizeHumanReviews(target);
+        return sendJson(res, 200, { summary: target.human_reviews, review: saved });
+      }
+      const humanReviewDelMatch = req.method === "DELETE" ? /^\/projects\/([^/]+)\/knowledge\/([^/]+)\/human-review$/u.exec(api) : null;
+      if (humanReviewDelMatch) {
+        const projectId = decodeURIComponent(humanReviewDelMatch[1]);
+        const itemId = decodeURIComponent(humanReviewDelMatch[2]);
+        const target = items.find((entry) => entry.id === itemId && entry.project_id === projectId);
+        if (!target) return sendJson(res, 404, { error_code: "KNOWLEDGE_ITEM_NOT_FOUND" });
+        const removed = humanReviewsByItem.delete(itemId);
+        target.human_reviews = summarizeHumanReviews(target);
+        return sendJson(res, 200, { summary: target.human_reviews, removed });
+      }
 
       const knowledge = /^\/projects\/([^/]+)\/knowledge(?:\/([^/]+))?(?:\/versions(?:\/([^/]+))?(?:\/(feedback|grants))?)?$/u.exec(api);
       if (knowledge) {
@@ -374,12 +459,15 @@ function startServer() {
           const query = (url.searchParams.get("query") ?? "").trim();
           const kind = (url.searchParams.get("kind") ?? "").trim();
           const status = (url.searchParams.get("status") ?? "").trim();
-          const filtered = projectItems.filter((entry) => {
+          const sort = (url.searchParams.get("sort") ?? "updated").trim();
+          const order = (url.searchParams.get("order") ?? "desc").trim();
+          const filtered = sortKnowledgeList(projectItems.filter((entry) => {
             if (kind && entry.kind !== kind) return false;
             if (status && entry.status !== status) return false;
-            if (query && !entry.title.includes(query)) return false;
+            const tags = Array.isArray(entry.keywords_json) ? entry.keywords_json : [];
+            if (query && !entry.title.includes(query) && !entry.logical_key.includes(query) && !tags.some((t) => t.includes(query))) return false;
             return true;
-          });
+          }).map((entry) => ({ ...entry, human_reviews: summarizeHumanReviews(entry) })), sort, order);
           const offset = Number(url.searchParams.get("offset") ?? 0);
           const limit = Number(url.searchParams.get("limit") ?? 20);
           return sendJson(res, 200, { items: filtered.slice(offset, offset + limit), next_offset: offset + limit < filtered.length ? offset + limit : null });
@@ -402,6 +490,7 @@ function startServer() {
         }
         return sendJson(res, 200, {
           ...found,
+          human_reviews: summarizeHumanReviews(found),
           retired_reason: found.status === "retired" ? "archived_by_user" : null,
           retirement: found.status === "retired"
             ? { status: "retired", retired_reason: "archived_by_user", grace: null, restorable: true, restore_block_reason: null }
@@ -786,6 +875,50 @@ async function run() {
     await sleep(500);
     assert.ok(items.some((entry) => entry.project_id === PROJECT_B_ID && entry.title === "全局视角新建项目B知识"), "全局视角新建必须按所选归属项目写入项目 B");
     console.log("[knowledge-browser] 场景 7 通过：全局视角跨项目检索、滚动焦点恢复、就地新建/修订/撤销全部通过");
+
+    // 场景 8：项目视角切换「排序方式」为「人工点赞」→ 降序置顶条目 5，切换升序后低赞条目排前，并在详情页完成人工点赞、写评语与撤回。
+    await openUrl(cdp, projectUrl, 1280, "[aria-label='知识目录'] button", "项目知识排序与人工点赞视图");
+    await cdp.evaluate(`(() => { document.querySelector("[aria-label='排序方式']")?.click(); })()`);
+    await sleep(250);
+    await cdp.evaluate(`(() => {
+      [...document.querySelectorAll("[role='listbox'] [role='option']")].find((el) => (el.textContent || "").includes("人工点赞"))?.click();
+    })()`);
+    await sleep(400);
+    const sortDescSnap = await cdp.evaluate(`(() => ({
+      firstTitle: document.querySelector("[aria-label='知识目录'] button strong")?.textContent ?? "",
+      search: window.location.search,
+    }))()`);
+    assert.equal(sortDescSnap.firstTitle, "条目 5", "按人工点赞降序后高赞条目必须排在目录首位");
+    assert.match(String(sortDescSnap.search), /sort=human_up/u, "排序方式必须持久化到 URL 查询参数");
+
+    await cdp.evaluate(`(() => { document.querySelector("[aria-label='切换排序方向']")?.click(); })()`);
+    await sleep(400);
+    const sortAscSnap = await cdp.evaluate(`(() => ({
+      firstTitle: document.querySelector("[aria-label='知识目录'] button strong")?.textContent ?? "",
+      search: window.location.search,
+    }))()`);
+    assert.notEqual(sortAscSnap.firstTitle, "条目 5", "切换升序后低赞条目必须排到首位");
+    assert.match(String(sortAscSnap.search), /order=asc/u, "升序方向必须持久化到 URL 查询参数");
+
+    // 切回降序并打开条目 5，提交人工点赞 + 评语，再撤回。
+    await cdp.evaluate(`(() => { document.querySelector("[aria-label='切换排序方向']")?.click(); })()`);
+    await sleep(400);
+    await cdp.evaluate(`(() => {
+      [...document.querySelectorAll("[aria-label='知识目录'] button")].find((b) => (b.textContent || "").includes("条目 5"))?.click();
+    })()`);
+    await sleep(450);
+    await cdp.evaluate(`(() => { document.querySelector("button[aria-label^='人工点赞']")?.click(); })()`);
+    await sleep(350);
+    assert.equal(items.find((entry) => entry.id === "item-5")?.human_reviews?.up, 4, "点击人工点赞后服务端赞数必须 +1");
+    await clickText(cdp, "写评语");
+    await setInputValue(cdp, "[aria-label='人工评语']", "浏览器回归验证的人工评语");
+    await clickText(cdp, "保存评价");
+    await sleep(350);
+    assert.equal(items.find((entry) => entry.id === "item-5")?.human_reviews?.my_comment, "浏览器回归验证的人工评语");
+    await clickText(cdp, "撤回评价");
+    await sleep(350);
+    assert.equal(items.find((entry) => entry.id === "item-5")?.human_reviews?.up, 3, "撤回评价后服务端赞数必须恢复");
+    console.log("[knowledge-browser] 场景 8 通过：多条件升降序切换、人工点赞/评语/撤回与 URL 持久化均通过");
 
     console.log("[knowledge-browser] 全部三视角场景通过");
   } finally {

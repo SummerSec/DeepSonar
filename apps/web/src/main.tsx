@@ -15,6 +15,7 @@ import "./filter-bar.css";
 import "./provider-settings.css";
 import "./forms-settings.css";
 import "./traffic-audit.css";
+import "./knowledge-workspace.css";
 import "./interactions.css";
 import "./ux-hierarchy.css";
 import "./components/delivery-automation/delivery-automation.css";
