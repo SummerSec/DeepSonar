@@ -5,6 +5,8 @@
  * - 本模块【仅用于阶段 B 离线验证】，严禁作为生产双轨运行逻辑接入线上调度或执行路径。
  * - 所有统计均为基于冻结候选全集与阶段 B 纯策略计算的「预计初始交付字节」离线对照，
  *   不替代真实运行时传输测量，也不替代独立人工标注的留出集质量评测。
+ * - 严格区分三态：缺标注（not_evaluated）、明确空集合（[]，期望零初始交付）与非空集合；
+ *   空批次或零有效分母时返回 null / not_evaluated，严禁输出 100% 或 true 伪通过。
  */
 
 import {
@@ -28,11 +30,17 @@ import {
 export const OFFLINE_REPLAY_MODE = "phase_b_offline_replay_only" as const;
 
 export type ReplayCohort = "standard" | "cross_domain" | "unclassified";
+export type EvaluationStatus = "passed" | "failed" | "not_evaluated";
 
 export interface OfflineReplayGroundTruth {
-  /** 预期必须完整交付的精确版本（version_id + content_sha256）。 */
+  /**
+   * 预期必须完整交付的精确版本（version_id + content_sha256）：
+   * - `undefined`（且未设置 `expect_input_blocked: true`）：缺标注，标记为 `not_evaluated`，不计入分母。
+   * - `[]`：明确期望零初始交付，计入分母；若实际交付任何文件即判失败。
+   * - 非空数组：按精确 `version_id` + `content_sha256` 校验，漏报、错版或额外交付均判失败。
+   */
   readonly expected_required_versions?: readonly SharedAssetInputRef[];
-  /** 预期本次输入必须被准确拦截（如越权/错版/升版冲突）；若放行则记为误放行。 */
+  /** 预期本次输入必须被准确拦截（如越权/错版/升版冲突）；若放行或仍有交付则判失败。 */
   readonly expect_input_blocked?: boolean;
   /** 独立标注的相关候选 version_id（仅用于离线计算 Top-5 命中位置，绝不输入排序器）。 */
   readonly relevant_version_ids?: readonly string[];
@@ -58,13 +66,19 @@ export interface OfflineReplaySample {
 }
 
 export interface RequiredDeliveryAudit {
+  readonly status: EvaluationStatus;
+  readonly evaluated: boolean;
+  readonly expectation_mode: "not_evaluated" | "expect_empty" | "expect_versions" | "expect_blocked";
   readonly expected_count: number;
   readonly exact_delivered_count: number;
   readonly missing_version_ids: readonly string[];
   readonly wrong_version_ids: readonly string[];
+  /** 预期零交付、预期拦截或给定非空预期集合之外出现的额外/意外交付版本。 */
+  readonly unexpected_delivered_version_ids: readonly string[];
   readonly false_pass_detected: boolean;
   readonly blocked_accurately: boolean;
-  readonly ok: boolean;
+  /** 缺标注时为 null，绝不返回 true 伪通过。 */
+  readonly ok: boolean | null;
 }
 
 export interface IsolationLeakAudit {
@@ -108,7 +122,8 @@ export interface OfflineReplaySampleResult {
   };
   readonly byte_delta: {
     readonly saved_initial_bytes: number;
-    readonly reduction_ratio: number;
+    /** 基线预计字节为 0（无有效分母）时返回 null。 */
+    readonly reduction_ratio: number | null;
   };
   readonly required_audit: RequiredDeliveryAudit;
   readonly ranking_audit: {
@@ -132,32 +147,49 @@ export interface OfflineReplayReport {
   readonly mode: typeof OFFLINE_REPLAY_MODE;
   readonly sample_count: number;
   readonly required_inputs: {
+    readonly status: EvaluationStatus;
+    readonly evaluated_samples: number;
+    readonly not_evaluated_samples: number;
+    readonly passed_samples: number;
+    readonly failed_samples: number;
     readonly expected_total: number;
     readonly exact_delivered_total: number;
-    readonly completeness_rate: number;
+    /** 仅在 expected_total > 0 时计算；分母为 0 时返回 null，绝不返回 1 伪通过。 */
+    readonly completeness_rate: number | null;
+    /** 仅在 evaluated_samples > 0 时计算（涵盖明确空集合与拦截样本）；分母为 0 时返回 null。 */
+    readonly sample_pass_rate: number | null;
     readonly missing_count: number;
     readonly wrong_version_count: number;
+    readonly unexpected_delivered_count: number;
     readonly false_pass_count: number;
     readonly blocked_accurately_count: number;
-    readonly zero_defect_passed: boolean;
+    /** 无有效评估样本时为 null，绝不返回 true 伪通过。 */
+    readonly zero_defect_passed: boolean | null;
   };
   readonly estimated_initial_delivery_bytes: {
     readonly baseline_total_bytes: number;
     readonly phase_b_total_bytes: number;
     readonly saved_bytes: number;
-    readonly reduction_ratio: number;
+    /** 基线总字节为 0（空批次或全零基线）时返回 null。 */
+    readonly reduction_ratio: number | null;
   };
   readonly ranking_quality: {
+    readonly status: "evaluated" | "not_evaluated";
     readonly evaluated_samples: number;
+    readonly not_evaluated_samples: number;
     readonly top5_hit_count: number;
     readonly top5_hit_rate: number | null;
     readonly by_cohort: Readonly<Record<ReplayCohort, CohortRankingSummary>>;
   };
   readonly invariants: {
-    readonly required_zero_defect_passed: boolean;
-    readonly isolation_zero_leak_all_passed: boolean;
+    readonly overall_status: EvaluationStatus;
+    readonly required_zero_defect_status: EvaluationStatus;
+    readonly required_zero_defect_passed: boolean | null;
+    readonly isolation_zero_leak_status: EvaluationStatus;
+    readonly isolation_zero_leak_all_passed: boolean | null;
     readonly isolation_leak_sample_ids: readonly string[];
-    readonly undelivered_no_read_path_all_passed: boolean;
+    readonly undelivered_no_read_path_status: EvaluationStatus;
+    readonly undelivered_no_read_path_all_passed: boolean | null;
     readonly undelivered_read_path_violation_sample_ids: readonly string[];
   };
   readonly samples: readonly OfflineReplaySampleResult[];
@@ -299,59 +331,121 @@ export function auditIsolationLeakage(input: {
   };
 }
 
-/** 校验必需输入完整率：检测错版、漏报与误放行。 */
+/**
+ * 校验必需输入完整率（严格三态 + 预期拦截）：
+ * 1. 缺标注（expected_required_versions === undefined 且未设 expect_input_blocked: true）→ not_evaluated（ok: null）。
+ * 2. 明确空集合（expected_required_versions: []）→ 计入评估分母；只要实际交付任何文件即判失败。
+ * 3. 非空集合 → 按精确 version_id + content_sha256 校验，漏报、错版或额外交付均判失败。
+ * 4. 预期拦截（expect_input_blocked: true）→ 未拦截或仍有任何交付均判失败。
+ */
 export function auditRequiredDelivery(input: {
-  readonly expected_required_versions: readonly SharedAssetInputRef[];
-  readonly expect_input_blocked: boolean;
+  readonly expected_required_versions?: readonly SharedAssetInputRef[];
+  readonly expect_input_blocked?: boolean;
   readonly input_blocked: boolean;
   readonly delivered_assets: readonly FrozenCandidateAsset[];
 }): RequiredDeliveryAudit {
+  const uniqueDelivered = uniqueByVersionId(input.delivered_assets);
+  const expectBlocked = input.expect_input_blocked === true;
+
+  // 态 1：缺标注 → not_evaluated，绝不计入分母或伪造通过。
+  if (!expectBlocked && input.expected_required_versions === undefined) {
+    return {
+      status: "not_evaluated",
+      evaluated: false,
+      expectation_mode: "not_evaluated",
+      expected_count: 0,
+      exact_delivered_count: 0,
+      missing_version_ids: [],
+      wrong_version_ids: [],
+      unexpected_delivered_version_ids: [],
+      false_pass_detected: false,
+      blocked_accurately: false,
+      ok: null,
+    };
+  }
+
+  // 态 4：预期拦截
+  if (expectBlocked) {
+    const falsePassDetected = !input.input_blocked;
+    const unexpectedDelivered = uniqueDelivered.map((asset) => asset.version_id);
+    const ok = !falsePassDetected && unexpectedDelivered.length === 0;
+    return {
+      status: ok ? "passed" : "failed",
+      evaluated: true,
+      expectation_mode: "expect_blocked",
+      expected_count: 0,
+      exact_delivered_count: 0,
+      missing_version_ids: [],
+      wrong_version_ids: [],
+      unexpected_delivered_version_ids: unexpectedDelivered,
+      false_pass_detected: falsePassDetected,
+      blocked_accurately: ok,
+      ok,
+    };
+  }
+
+  const expectedList = input.expected_required_versions!;
+
+  // 态 2：明确空集合（[]，期望零初始交付）→ 只要交付了任何文件即判意外放行/额外交付失败。
+  if (expectedList.length === 0) {
+    const unexpectedDelivered = uniqueDelivered.map((asset) => asset.version_id);
+    const ok = unexpectedDelivered.length === 0;
+    return {
+      status: ok ? "passed" : "failed",
+      evaluated: true,
+      expectation_mode: "expect_empty",
+      expected_count: 0,
+      exact_delivered_count: 0,
+      missing_version_ids: [],
+      wrong_version_ids: [],
+      unexpected_delivered_version_ids: unexpectedDelivered,
+      false_pass_detected: false,
+      blocked_accurately: false,
+      ok,
+    };
+  }
+
+  // 态 3：给定非空期望集合 → 精确匹配 version_id + content_sha256，且禁止任何预期之外的额外交付。
   const deliveredByVersion = new Map<string, FrozenCandidateAsset>(
-    input.delivered_assets.map((asset) => [asset.version_id, asset]),
+    uniqueDelivered.map((asset) => [asset.version_id, asset]),
   );
-
-  const falsePassDetected = input.expect_input_blocked && !input.input_blocked;
-  const blockedAccurately = input.expect_input_blocked && input.input_blocked;
-
+  const expectedVersionSet = new Set(expectedList.map((v) => v.version_id));
   const missing: string[] = [];
   const wrong: string[] = [];
+  const unexpectedDelivered: string[] = [];
   let exactDelivered = 0;
 
-  if (input.expect_input_blocked) {
-    for (const delivered of input.delivered_assets) {
-      wrong.push(delivered.version_id);
+  for (const expected of expectedList) {
+    const exactCandidate = deliveredByVersion.get(expected.version_id);
+    if (!exactCandidate) {
+      missing.push(expected.version_id);
+      continue;
     }
-  } else {
-    for (const expected of input.expected_required_versions) {
-      const exactCandidate = deliveredByVersion.get(expected.version_id);
-      if (!exactCandidate) {
-        missing.push(expected.version_id);
-        continue;
-      }
-      if (exactCandidate.sha256.toLowerCase() !== expected.content_sha256.trim().toLowerCase()) {
-        wrong.push(expected.version_id);
-        continue;
-      }
-      exactDelivered++;
+    if (exactCandidate.sha256.toLowerCase() !== expected.content_sha256.trim().toLowerCase()) {
+      wrong.push(expected.version_id);
+      continue;
     }
+    exactDelivered++;
+  }
 
-    // 若预期必需清单非空且实际交付了预期之外的版本，标记为静默错版/误交付。
-    const expectedVersionSet = new Set(input.expected_required_versions.map((v) => v.version_id));
-    for (const delivered of input.delivered_assets) {
-      if (input.expected_required_versions.length > 0 && !expectedVersionSet.has(delivered.version_id)) {
-        wrong.push(delivered.version_id);
-      }
+  for (const delivered of uniqueDelivered) {
+    if (!expectedVersionSet.has(delivered.version_id)) {
+      unexpectedDelivered.push(delivered.version_id);
     }
   }
 
-  const ok = !falsePassDetected && missing.length === 0 && wrong.length === 0;
+  const ok = missing.length === 0 && wrong.length === 0 && unexpectedDelivered.length === 0;
   return {
-    expected_count: input.expect_input_blocked ? 0 : input.expected_required_versions.length,
+    status: ok ? "passed" : "failed",
+    evaluated: true,
+    expectation_mode: "expect_versions",
+    expected_count: expectedList.length,
     exact_delivered_count: exactDelivered,
     missing_version_ids: [...new Set(missing)],
     wrong_version_ids: [...new Set(wrong)],
-    false_pass_detected: falsePassDetected,
-    blocked_accurately: blockedAccurately,
+    unexpected_delivered_version_ids: [...new Set(unexpectedDelivered)],
+    false_pass_detected: false,
+    blocked_accurately: false,
     ok,
   };
 }
@@ -378,15 +472,12 @@ export function replaySingleSample(sample: OfflineReplaySample): OfflineReplaySa
   const initialDeliveredAssets = frozen.candidates.filter((c) => initialIdSet.has(c.version_id));
   const phaseBInitialBytes = sumUniqueBytes(initialDeliveredAssets);
   const savedBytes = baseline.estimated_bytes - phaseBInitialBytes;
-  const reductionRatio = baseline.estimated_bytes > 0 ? savedBytes / baseline.estimated_bytes : 0;
+  const reductionRatio = baseline.estimated_bytes > 0 ? savedBytes / baseline.estimated_bytes : null;
 
-  const expectedRequired = sample.ground_truth?.expected_required_versions ?? [];
-  const expectInputBlocked = sample.ground_truth?.expect_input_blocked === true;
   const inputBlocked = !frozen.input_validation.ok;
-
   const requiredAudit = auditRequiredDelivery({
-    expected_required_versions: expectedRequired,
-    expect_input_blocked: expectInputBlocked,
+    expected_required_versions: sample.ground_truth?.expected_required_versions,
+    expect_input_blocked: sample.ground_truth?.expect_input_blocked,
     input_blocked: inputBlocked,
     delivered_assets: initialDeliveredAssets,
   });
@@ -460,17 +551,22 @@ export function replaySingleSample(sample: OfflineReplaySample): OfflineReplaySa
 export function runOfflineReplayComparison(samples: readonly OfflineReplaySample[]): OfflineReplayReport {
   const results = samples.map(replaySingleSample);
 
+  let requiredEvaluatedSamples = 0;
+  let requiredNotEvaluatedSamples = 0;
+  let requiredPassedSamples = 0;
+  let requiredFailedSamples = 0;
   let expectedTotal = 0;
   let exactDeliveredTotal = 0;
   let missingCount = 0;
   let wrongVersionCount = 0;
+  let unexpectedDeliveredCount = 0;
   let falsePassCount = 0;
   let blockedAccuratelyCount = 0;
 
   let baselineTotalBytes = 0;
   let phaseBTotalBytes = 0;
 
-  let evaluatedSamples = 0;
+  let rankingEvaluatedSamples = 0;
   let top5HitCount = 0;
   const cohortAccumulator: Record<ReplayCohort, { evaluated: number; hits: number }> = {
     standard: { evaluated: 0, hits: 0 },
@@ -482,18 +578,26 @@ export function runOfflineReplayComparison(samples: readonly OfflineReplaySample
   const undeliveredReadPathViolationSampleIds: string[] = [];
 
   for (const res of results) {
-    expectedTotal += res.required_audit.expected_count;
-    exactDeliveredTotal += res.required_audit.exact_delivered_count;
-    missingCount += res.required_audit.missing_version_ids.length;
-    wrongVersionCount += res.required_audit.wrong_version_ids.length;
-    if (res.required_audit.false_pass_detected) falsePassCount++;
-    if (res.required_audit.blocked_accurately) blockedAccuratelyCount++;
+    if (res.required_audit.evaluated) {
+      requiredEvaluatedSamples++;
+      if (res.required_audit.status === "passed") requiredPassedSamples++;
+      else requiredFailedSamples++;
+      expectedTotal += res.required_audit.expected_count;
+      exactDeliveredTotal += res.required_audit.exact_delivered_count;
+      missingCount += res.required_audit.missing_version_ids.length;
+      wrongVersionCount += res.required_audit.wrong_version_ids.length;
+      unexpectedDeliveredCount += res.required_audit.unexpected_delivered_version_ids.length;
+      if (res.required_audit.false_pass_detected) falsePassCount++;
+      if (res.required_audit.blocked_accurately) blockedAccuratelyCount++;
+    } else {
+      requiredNotEvaluatedSamples++;
+    }
 
     baselineTotalBytes += res.baseline_premount.estimated_bytes;
     phaseBTotalBytes += res.phase_b.estimated_initial_bytes;
 
     if (res.ranking_audit.evaluated) {
-      evaluatedSamples++;
+      rankingEvaluatedSamples++;
       cohortAccumulator[res.cohort].evaluated++;
       if (res.ranking_audit.top5_hit) {
         top5HitCount++;
@@ -506,9 +610,35 @@ export function runOfflineReplayComparison(samples: readonly OfflineReplaySample
   }
 
   const savedBytes = baselineTotalBytes - phaseBTotalBytes;
-  const reductionRatio = baselineTotalBytes > 0 ? savedBytes / baselineTotalBytes : 0;
-  const completenessRate = expectedTotal > 0 ? exactDeliveredTotal / expectedTotal : 1;
-  const requiredZeroDefectPassed = missingCount === 0 && wrongVersionCount === 0 && falsePassCount === 0;
+  const reductionRatio = baselineTotalBytes > 0 ? savedBytes / baselineTotalBytes : null;
+  const completenessRate = expectedTotal > 0 ? exactDeliveredTotal / expectedTotal : null;
+  const samplePassRate = requiredEvaluatedSamples > 0 ? requiredPassedSamples / requiredEvaluatedSamples : null;
+
+  const requiredStatus: EvaluationStatus =
+    requiredEvaluatedSamples === 0
+      ? "not_evaluated"
+      : missingCount === 0 && wrongVersionCount === 0 && unexpectedDeliveredCount === 0 && falsePassCount === 0
+        ? "passed"
+        : "failed";
+  const requiredZeroDefectPassed: boolean | null =
+    requiredStatus === "not_evaluated" ? null : requiredStatus === "passed";
+
+  const isolationStatus: EvaluationStatus =
+    results.length === 0 ? "not_evaluated" : isolationLeakSampleIds.length === 0 ? "passed" : "failed";
+  const isolationAllPassed: boolean | null =
+    isolationStatus === "not_evaluated" ? null : isolationStatus === "passed";
+
+  const undeliveredStatus: EvaluationStatus =
+    results.length === 0 ? "not_evaluated" : undeliveredReadPathViolationSampleIds.length === 0 ? "passed" : "failed";
+  const undeliveredAllPassed: boolean | null =
+    undeliveredStatus === "not_evaluated" ? null : undeliveredStatus === "passed";
+
+  const overallStatus: EvaluationStatus =
+    isolationStatus === "failed" || undeliveredStatus === "failed" || requiredStatus === "failed"
+      ? "failed"
+      : results.length === 0 || requiredStatus === "not_evaluated"
+        ? "not_evaluated"
+        : "passed";
 
   const buildCohort = (cohort: ReplayCohort): CohortRankingSummary => ({
     evaluated_samples: cohortAccumulator[cohort].evaluated,
@@ -523,11 +653,18 @@ export function runOfflineReplayComparison(samples: readonly OfflineReplaySample
     mode: OFFLINE_REPLAY_MODE,
     sample_count: results.length,
     required_inputs: {
+      status: requiredStatus,
+      evaluated_samples: requiredEvaluatedSamples,
+      not_evaluated_samples: requiredNotEvaluatedSamples,
+      passed_samples: requiredPassedSamples,
+      failed_samples: requiredFailedSamples,
       expected_total: expectedTotal,
       exact_delivered_total: exactDeliveredTotal,
       completeness_rate: completenessRate,
+      sample_pass_rate: samplePassRate,
       missing_count: missingCount,
       wrong_version_count: wrongVersionCount,
+      unexpected_delivered_count: unexpectedDeliveredCount,
       false_pass_count: falsePassCount,
       blocked_accurately_count: blockedAccuratelyCount,
       zero_defect_passed: requiredZeroDefectPassed,
@@ -539,9 +676,11 @@ export function runOfflineReplayComparison(samples: readonly OfflineReplaySample
       reduction_ratio: reductionRatio,
     },
     ranking_quality: {
-      evaluated_samples: evaluatedSamples,
+      status: rankingEvaluatedSamples > 0 ? "evaluated" : "not_evaluated",
+      evaluated_samples: rankingEvaluatedSamples,
+      not_evaluated_samples: results.length - rankingEvaluatedSamples,
       top5_hit_count: top5HitCount,
-      top5_hit_rate: evaluatedSamples > 0 ? top5HitCount / evaluatedSamples : null,
+      top5_hit_rate: rankingEvaluatedSamples > 0 ? top5HitCount / rankingEvaluatedSamples : null,
       by_cohort: {
         standard: buildCohort("standard"),
         cross_domain: buildCohort("cross_domain"),
@@ -549,10 +688,14 @@ export function runOfflineReplayComparison(samples: readonly OfflineReplaySample
       },
     },
     invariants: {
+      overall_status: overallStatus,
+      required_zero_defect_status: requiredStatus,
       required_zero_defect_passed: requiredZeroDefectPassed,
-      isolation_zero_leak_all_passed: isolationLeakSampleIds.length === 0,
+      isolation_zero_leak_status: isolationStatus,
+      isolation_zero_leak_all_passed: isolationAllPassed,
       isolation_leak_sample_ids: isolationLeakSampleIds,
-      undelivered_no_read_path_all_passed: undeliveredReadPathViolationSampleIds.length === 0,
+      undelivered_no_read_path_status: undeliveredStatus,
+      undelivered_no_read_path_all_passed: undeliveredAllPassed,
       undelivered_read_path_violation_sample_ids: undeliveredReadPathViolationSampleIds,
     },
     samples: results,
