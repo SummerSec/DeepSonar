@@ -190,29 +190,55 @@ export class KubernetesSharedAssetsVolumeManager implements SharedAssetsVolumeMa
       await writeFile(path.join(layout.publishedDir, "catalog.json"), `${JSON.stringify(input.catalog, null, 2)}\n`, { flag: "wx" });
       const pvcPath = path.join(os.tmpdir(), `${claimName}-pvc.yaml`);
       const seederPath = path.join(os.tmpdir(), `${seed}-pod.yaml`);
+      let pvcApplied = false;
+      let seederApplied = false;
       try {
-        await writeFile(pvcPath, this.pvcManifest(claimName, canonicalJobId, generation, storageClass, receipt));
-        await writeFile(seederPath, this.seederManifest(claimName, canonicalJobId, generation, seed, receipt));
-        await input.assertCurrent?.();
-        await this.kubectl(["apply", "-f", pvcPath, "-o", "json"]);
-        await this.kubectl(["apply", "-f", seederPath, "-o", "json"]);
-        await this.waitPhase(["pod", seed], "Running");
-        await input.assertCurrent?.();
-        input.onProgress?.("copy_started");
-        await this.kubectl(["cp", `${staging}/.`, `${this.namespace}/${seed}:/assets`]);
-        input.onProgress?.("copy_completed");
-        await this.deleteNamed(["pod", seed]);
-        await this.requireOwnedPvc(claimName, canonicalJobId, generation, receipt);
-        await input.assertCurrent?.();
-        return claimName;
+        try {
+          await writeFile(pvcPath, this.pvcManifest(claimName, canonicalJobId, generation, storageClass, receipt));
+          await writeFile(seederPath, this.seederManifest(claimName, canonicalJobId, generation, seed, receipt));
+          await input.assertCurrent?.();
+          pvcApplied = true;
+          await this.kubectl(["apply", "-f", pvcPath, "-o", "json"]);
+          seederApplied = true;
+          await this.kubectl(["apply", "-f", seederPath, "-o", "json"]);
+          await this.waitPhase(["pod", seed], "Running");
+          await input.assertCurrent?.();
+          input.onProgress?.("copy_started");
+          await this.kubectl(["cp", `${staging}/.`, `${this.namespace}/${seed}:/assets`]);
+          input.onProgress?.("copy_completed");
+          await this.deleteNamed(["pod", seed]);
+          await this.requireOwnedPvc(claimName, canonicalJobId, generation, receipt);
+          await input.assertCurrent?.();
+          return claimName;
+        } catch (primaryError) {
+          const cleanupErrors: unknown[] = [];
+          if (seederApplied) {
+            try {
+              await this.deleteNamed(["pod", seed]);
+            } catch (cleanupError) {
+              cleanupErrors.push(cleanupError);
+            }
+          }
+          if (pvcApplied) {
+            try {
+              await this.deleteNamed(["pvc", claimName]);
+            } catch (cleanupError) {
+              cleanupErrors.push(cleanupError);
+            }
+          }
+          if (cleanupErrors.length > 0) {
+            throw new AggregateError(
+              [primaryError, ...cleanupErrors],
+              "shared assets Kubernetes preparation and cleanup failed",
+              { cause: primaryError },
+            );
+          }
+          throw primaryError;
+        }
       } finally {
         await rm(pvcPath, { force: true }).catch(() => {});
         await rm(seederPath, { force: true }).catch(() => {});
       }
-    } catch (error) {
-      await this.deleteNamed(["pod", seed]).catch(() => {});
-      await this.deleteNamed(["pvc", claimName]).catch(() => {});
-      throw error;
     } finally {
       await rm(staging, { recursive: true, force: true }).catch(() => {});
     }
@@ -518,6 +544,11 @@ spec:
       if (isMissing(error)) return;
       throw error;
     }
-    await this.kubectl(["delete", ...resource, "-n", this.namespace, "-o", "name"]);
+    try {
+      await this.kubectl(["delete", ...resource, "-n", this.namespace, "-o", "name"]);
+    } catch (error) {
+      if (isMissing(error)) return;
+      throw error;
+    }
   }
 }

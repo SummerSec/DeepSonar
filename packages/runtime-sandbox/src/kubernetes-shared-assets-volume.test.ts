@@ -257,3 +257,107 @@ test("Kubernetes shared-assets manager refuses a PVC it does not own", async () 
   });
   await assert.rejects(() => manager.removeForJob(jobId, generation), /调度器管理卷/);
 });
+
+test("Kubernetes prepare 拷贝失败且回滚删除 PVC 也失败时抛出 AggregateError（禁止静默吞掉清理失败）", async () => {
+  const copyError = new Error("kubectl cp interrupted");
+  const pvcDeleteError = new Error("apiserver refused pvc delete");
+  const { directory, sourcePath, sha256, byteLength } = await sourceFile("k8s-fail-bytes\n");
+  try {
+    let pvcDeleted = false;
+    const manager = new KubernetesSharedAssetsVolumeManager({
+      helperImage,
+      kubectl: async (args) => {
+        if (args[0] === "get" && args[1] === "storageclass") {
+          return JSON.stringify({ items: [{ metadata: { name: "local-path" } }] });
+        }
+        if (args[0] === "get" && args[1] === "pod") {
+          return JSON.stringify({ status: { phase: "Running" } });
+        }
+        if (args[0] === "cp") {
+          throw copyError;
+        }
+        if (args[0] === "delete" && args[1] === "pvc" && args[2] === claim) {
+          throw pvcDeleteError;
+        }
+        if (args[0] === "get" && args[1] === "pvc" && args[2] === claim) {
+          if (pvcDeleted) throw new Error("Error from server (NotFound): persistentvolumeclaims not found");
+          return ownedPvc({ receipt: "91" });
+        }
+        return "{}";
+      },
+    });
+    const phases: string[] = [];
+    await assert.rejects(
+      manager.prepare({
+        jobId,
+        attemptId,
+        generation,
+        allocationReceipt: "91",
+        candidateCount: 1,
+        onDemandEnabled: true,
+        files: [{ sourcePath, relativePath: "project/fixture.txt", versionId, sha256, byteLength }],
+        catalog: { version: 2, candidate_count: 1, initial_delivered_count: 1 },
+        onProgress: (phase) => { phases.push(phase); },
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof AggregateError, "PVC 清理失败必须以 AggregateError 向上暴露");
+        assert.equal(error.cause, copyError);
+        assert.deepEqual(error.errors, [copyError, pvcDeleteError]);
+        return true;
+      },
+    );
+    assert.deepEqual(phases, ["copy_started"]);
+
+    // 对照：若回滚删除 PVC 真正成功，prepare 抛出原始 copyError，且只读对账可权威证实 volume_absent。
+    const cleanManager = new KubernetesSharedAssetsVolumeManager({
+      helperImage,
+      kubectl: async (args) => {
+        if (args[0] === "get" && args[1] === "storageclass") {
+          return JSON.stringify({ items: [{ metadata: { name: "local-path" } }] });
+        }
+        if (args[0] === "get" && args[1] === "pod") {
+          return JSON.stringify({ status: { phase: "Running" } });
+        }
+        if (args[0] === "cp") {
+          throw copyError;
+        }
+        if (args[0] === "delete" && args[1] === "pvc" && args[2] === claim) {
+          pvcDeleted = true;
+          return `persistentvolumeclaim/${claim} deleted`;
+        }
+        if (args[0] === "get" && args[1] === "pvc" && args[2] === claim) {
+          if (pvcDeleted) throw new Error("Error from server (NotFound): persistentvolumeclaims not found");
+          return ownedPvc({ receipt: "91" });
+        }
+        return "{}";
+      },
+    });
+    await assert.rejects(
+      cleanManager.prepare({
+        jobId,
+        attemptId,
+        generation,
+        allocationReceipt: "91",
+        candidateCount: 1,
+        onDemandEnabled: true,
+        files: [{ sourcePath, relativePath: "project/fixture.txt", versionId, sha256, byteLength }],
+        catalog: { version: 2, candidate_count: 1, initial_delivered_count: 1 },
+      }),
+      (error: unknown) => error === copyError,
+    );
+    const reconciled = await cleanManager.reconcileOnDemand({
+      jobId,
+      attemptId,
+      generation,
+      allocationReceipt: "91",
+      versionId,
+      relativePath: "project/fixture.txt",
+      expectedSha256: sha256,
+      expectedByteLength: byteLength,
+    });
+    assert.equal(reconciled.status, "not_visible");
+    if (reconciled.status === "not_visible") assert.equal(reconciled.reason, "volume_absent");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
