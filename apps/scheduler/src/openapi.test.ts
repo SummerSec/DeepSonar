@@ -298,3 +298,19 @@ test("#1219 create task OpenAPI declares the optional environment object", () =>
   }
   assert.equal((schema.required ?? []).includes("environment"), false, "environment 必须可选");
 });
+
+test("#1725 finding-research recluster OpenAPI defaults to dry_run and requires findings:write", () => {
+  const document = buildOpenApiDocument();
+  const paths = document.paths as Record<string, Record<string, any>>;
+  const op = paths["/projects/{id}/finding-research/recluster"]?.post;
+  assert.ok(op, "POST /projects/{id}/finding-research/recluster 必须在 OpenAPI 中登记");
+  assert.equal(op["x-deepsonar-scope"], "findings:write");
+  const reqSchema = op.requestBody?.content?.["application/json"]?.schema;
+  assert.equal(reqSchema?.additionalProperties, false);
+  assert.equal(reqSchema?.properties?.dry_run?.default, true);
+  assert.equal(reqSchema?.properties?.include_singletons?.default, false);
+  const resSchema = op.responses?.["200"]?.content?.["application/json"]?.schema;
+  assert.equal(resSchema?.additionalProperties, false);
+  assert.ok(resSchema?.required?.includes("duplicate_clusters"));
+  assert.ok(resSchema?.required?.includes("conflicts"));
+});

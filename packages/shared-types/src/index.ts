@@ -937,6 +937,9 @@ export type GraphQueryKind = z.infer<typeof GraphQueryKind>;
 export const GraphQueryEdgeDirection = z.enum(["out", "in", "both"]);
 export type GraphQueryEdgeDirection = z.infer<typeof GraphQueryEdgeDirection>;
 
+export const GraphQueryFindingsScope = z.enum(["canvas", "project"]);
+export type GraphQueryFindingsScope = z.infer<typeof GraphQueryFindingsScope>;
+
 /**
  * Single-object + kind discriminant. Top-level anyOf/oneOf is rejected by
  * Anthropic MCP tools/list; unused kind fields stay optional and are gated
@@ -957,6 +960,9 @@ export const GraphQueryPayload = z
     edge_type: z.string().trim().min(1).max(40).optional(),
     verify_status: z.string().trim().min(1).max(40).optional(),
     unconverged_only: z.boolean().optional(),
+    scope: GraphQueryFindingsScope.optional(),
+    query: z.string().trim().min(1).max(200).optional(),
+    location: z.string().trim().min(1).max(240).optional(),
     finding_id: z.string().uuid().optional(),
   })
   .strict()
@@ -966,6 +972,11 @@ export const GraphQueryPayload = z
     };
     if (value.kind !== "delta" && value.since_revision !== undefined) {
       add(["since_revision"], `${value.kind} does not accept since_revision`);
+    }
+    if (value.kind !== "findings") {
+      for (const key of ["scope", "query", "location"] as const) {
+        if (value[key] !== undefined) add([key], `${value.kind} does not accept ${key}`);
+      }
     }
     if (value.kind === "delta") {
       if (value.since_revision === undefined) add(["since_revision"], "delta requires since_revision");

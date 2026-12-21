@@ -38,6 +38,12 @@ import {
   projectScopedGraphDelta,
   type ScopedGraphDeltaProjection,
 } from "./graph-query-delta.js";
+import {
+  extractUpstreamAnchors,
+  locationParts,
+  matchUpstreamAnchors,
+  queryProjectFindingsForAgent,
+} from "./domains/finding-research/index.js";
 
 /** Immutable transport/projection boundary, independent of opt-in cumulative quotas. */
 export const GRAPH_QUERY_MAX_RESPONSE_BYTES = 512_000;
@@ -149,6 +155,13 @@ export interface GraphQueryStore {
   }>;
   loadPlanGap?(jobId:string,canvasId:string,input:GraphQueryInput):Promise<ReturnType<typeof projectKind> & {plan_read:PlanReadProof}>;
   loadCanvasDelta?(canvasId: string, sinceRevision: string, scope: GraphScope, limit: number, excludeJobId?: string | null): Promise<ScopedGraphDeltaProjection>;
+  loadProjectFindings?(jobId: string, canvasId: string, input: GraphQueryInput): Promise<{
+    items: Record<string, unknown>[];
+    truncated: boolean;
+    omitted: Record<string, number>;
+    referable_ids: string[];
+    next_cursor?: string;
+  }>;
   loadHubDecisionRevision?(canvasId: string, excludeJobId?: string | null): Promise<string>;
   loadCanvas(canvasId: string, excludeJobId?: string | null): Promise<CanvasGraph>;
   loadState(jobId: string): Promise<GraphQueryState>;
@@ -382,6 +395,16 @@ export const sqlGraphQueryStore: GraphQueryStore = {
     const source = await loadCanvasDeltaForGraphQuery(sql, canvasId, sinceRevision, excludeJobId);
     return projectScopedGraphDelta({ source, sinceRevision, scope, limit });
   },
+  loadProjectFindings: (jobId, canvasId, input) =>
+    queryProjectFindingsForAgent(sql, {
+      jobId,
+      canvasId,
+      query: input.query,
+      location: input.location,
+      verifyStatus: input.verify_status,
+      unconvergedOnly: input.unconverged_only,
+      limit: input.limit ?? GRAPH_QUERY_LIMITS.findings,
+    }),
   loadHubDecisionRevision: (canvasId, excludeJobId) => computeHubDecisionRevision(sql, canvasId, excludeJobId),
   async loadCanvas(canvasId, excludeJobId) {
     return loadCanvasGraph(canvasId, excludeJobId);
@@ -528,12 +551,39 @@ export function projectEdges(
 export function projectFindingsIndex(
   findings: readonly VisibleFinding[],
   summaries: Map<string, Record<string, unknown>>,
-  options: { verify_status?: string; unconverged_only?: boolean; limit: number; minVerifySeverity?: string },
+  options: { verify_status?: string; unconverged_only?: boolean; query?: string; location?: string; limit: number; minVerifySeverity?: string },
 ): { items: Record<string, unknown>[]; truncated: boolean; omitted: Record<string, number>; referable_ids: string[] } {
   const unconverged = new Set(["pending", "verifying"]);
+  const queryText = options.query?.trim() ?? "";
+  const queryLower = queryText.toLowerCase();
+  const queryAnchors = queryText ? extractUpstreamAnchors(queryText) : [];
+  const queryLoc = options.location?.trim() ? locationParts(options.location) : null;
   const filtered = findings.filter((finding) => {
     if (options.verify_status && String(finding.verify_status ?? "") !== options.verify_status) return false;
     if (options.unconverged_only && !unconverged.has(String(finding.verify_status ?? "pending"))) return false;
+    if (queryText || queryLoc) {
+      let matched = false;
+      if (queryText) {
+        const hay = `${String(finding.title ?? "")}\n${String(finding.location ?? "")}\n${String(finding.summary ?? "")}`.toLowerCase();
+        if (hay.includes(queryLower)) matched = true;
+        if (!matched && queryAnchors.length > 0) {
+          const findingAnchors = extractUpstreamAnchors(String(finding.title ?? ""), String(finding.summary ?? ""));
+          if (matchUpstreamAnchors(queryAnchors, findingAnchors).length > 0) matched = true;
+        }
+      }
+      if (!matched && queryLoc && (queryLoc.exact || queryLoc.file)) {
+        const fLoc = locationParts(finding.location == null ? null : String(finding.location));
+        if (
+          (queryLoc.exact && fLoc.exact === queryLoc.exact)
+          || (queryLoc.file && fLoc.file === queryLoc.file)
+          || (queryLoc.file && fLoc.file && Math.min(queryLoc.file.length, fLoc.file.length) >= 4
+            && (fLoc.file.includes(queryLoc.file) || queryLoc.file.includes(fLoc.file)))
+        ) {
+          matched = true;
+        }
+      }
+      if (!matched) return false;
+    }
     return true;
   });
   const cap = Math.min(options.limit, GRAPH_QUERY_LIMITS.findings);
@@ -769,6 +819,8 @@ function projectKind(graph: CanvasGraph, input: GraphQueryInput): {
     return projectFindingsIndex(graph.findings, graph.verificationSummaries, {
       verify_status: input.verify_status,
       unconverged_only: input.unconverged_only,
+      query: input.query,
+      location: input.location,
       limit: input.limit ?? GRAPH_QUERY_LIMITS.findings,
     });
   }
@@ -824,12 +876,24 @@ export async function executeGraphQuery(input: {
 
   const planObjective = parsed.data.kind === "plan_objective";
   const isDelta = parsed.data.kind === "delta";
+  const isProjectFindings = parsed.data.kind === "findings" && parsed.data.scope === "project";
+  const scope: GraphScope = input.scope ?? "agent";
+  if (isProjectFindings && scope === "verify") {
+    throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "verify blind scope does not permit project findings lookup", {
+      statusCode: 422, errorCode: "invalid_payload", retryable: false, path: "scope",
+    });
+  }
   if (planObjective && !store.loadPlanObjective) {
     throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "Plan objective reader is unavailable", {
       statusCode: 422, errorCode: "invalid_payload", retryable: false,
     });
   }
-  const graph = planObjective || isDelta ? null : await store.loadCanvas(input.canvasId, input.jobId);
+  if (isProjectFindings && !store.loadProjectFindings) {
+    throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "Project findings reader is unavailable", {
+      statusCode: 422, errorCode: "invalid_payload", retryable: false,
+    });
+  }
+  const graph = planObjective || isDelta || isProjectFindings ? null : await store.loadCanvas(input.canvasId, input.jobId);
   if (parsed.data.kind === "plan_gap" && !store.loadPlanGap) {
     throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "Plan gap reader is unavailable", {
       statusCode: 422, errorCode: "invalid_payload", retryable: false,
@@ -852,7 +916,6 @@ export async function executeGraphQuery(input: {
     }
     throw error;
   };
-  const scope: GraphScope = input.scope ?? "agent";
   const projection = planObjective
     ? await store.loadPlanObjective!(input.jobId, input.canvasId).catch(mapReaderError)
     : parsed.data.kind === "plan_gap"
@@ -865,13 +928,15 @@ export async function executeGraphQuery(input: {
             parsed.data.limit ?? GRAPH_QUERY_LIMITS.delta,
             input.jobId,
           ).catch(mapReaderError)
-        : projectKind(graph!, parsed.data);
+        : isProjectFindings
+          ? await store.loadProjectFindings!(input.jobId, input.canvasId, parsed.data).catch(mapReaderError)
+          : projectKind(graph!, parsed.data);
   const membership = new Set(
     (graph?.nodes ?? [])
       .filter((node) => node.node_type === "root" || node.node_type === "fact" || node.node_type === "finding")
       .map((node) => node.id),
   );
-  const referable = isDelta
+  const referable = isDelta || isProjectFindings
     ? unique(projection.referable_ids.filter((id) => UUID_RE.test(id)))
     : unique(projection.referable_ids.filter((id) => UUID_RE.test(id) && membership.has(id)));
   const deltaEnvelope =

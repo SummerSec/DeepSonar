@@ -514,6 +514,292 @@ if (!testDatabaseUrl) {
         assert.equal(afterSecondMap[fid]?.canonical_finding_id, p29Map[fid]?.canonical_finding_id);
         assert.equal(afterSecondMap[fid]?.is_canonical, p29Map[fid]?.is_canonical);
       }
+
+      // #1725：项目级显式重聚类（dry-run / apply / 幂等 / 冲突保留原始结论）+ 跨画布查重 + 跨项目隔离 + emit_finding 重复候选回执
+      const [lookupModule, graphQueryModule, reclusterModule] = await Promise.all([
+        import("./lookup.js"),
+        import("../../graph-query.js"),
+        import("./recluster.js"),
+      ]);
+      const p1725 = randomUUID();
+      const pOther = randomUUID();
+      const cRound1 = randomUUID();
+      const cRound2 = randomUUID();
+      const cOther = randomUUID();
+      const jRound1 = randomUUID();
+      const jRound2 = randomUUID();
+      const jOther = randomUUID();
+      const nRound1 = randomUUID();
+      const nRound2 = randomUUID();
+      const nOther = randomUUID();
+      const fRound1 = randomUUID();
+      const fRound2 = randomUUID();
+      const fClean1 = randomUUID();
+      const fClean2 = randomUUID();
+      const fDistinct = randomUUID();
+      const fOtherProj = randomUUID();
+      const artRound2 = randomUUID();
+      const emitEventRound2 = randomUUID();
+      const clOld1 = randomUUID();
+      const clOld2 = randomUUID();
+      const clOldClean1 = randomUUID();
+      const clOldClean2 = randomUUID();
+      const clOld3 = randomUUID();
+
+      await sql`INSERT INTO projects (id, name) VALUES (${p1725}, 'chromium-1725'), (${pOther}, 'other-project-1725')`;
+      await sql`
+        INSERT INTO canvases (id, project_id, title, target_json) VALUES
+          (${cRound1}, ${p1725}, 'round 1', ${sql.json({})}),
+          (${cRound2}, ${p1725}, 'round 2', ${sql.json({})}),
+          (${cOther}, ${pOther}, 'other proj canvas', ${sql.json({})})`;
+      await sql`
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json) VALUES
+          (${jRound1}, ${p1725}, ${cRound1}, 'audit', 'succeeded', ${sql.json({})}, ${sql.json({})}),
+          (${jRound2}, ${p1725}, ${cRound2}, 'audit', 'running', ${sql.json({})}, ${sql.json({})}),
+          (${jOther}, ${pOther}, ${cOther}, 'audit', 'succeeded', ${sql.json({})}, ${sql.json({})})`;
+      await sql`
+        INSERT INTO canvas_nodes (id, canvas_id, job_id, node_type, title, body_json, status) VALUES
+          (${nRound1}, ${cRound1}, ${jRound1}, 'finding', 'Round1 UAF', ${sql.json({})}, 'open'),
+          (${nRound2}, ${cRound2}, ${jRound2}, 'finding', 'Round2 UAF', ${sql.json({})}, 'open'),
+          (${nOther}, ${cOther}, ${jOther}, 'finding', 'Other Project UAF', ${sql.json({})}, 'open')`;
+      await sql`
+        INSERT INTO artifacts (id, project_id, canvas_id, job_id, node_id, artifact_key, kind, source_event_id, source_operation) VALUES
+          (${artRound2}, ${p1725}, ${cRound2}, ${jRound2}, ${nRound2}, 'finding:1725-round2-uaf', 'security.vulnerability', ${emitEventRound2}, 'emit_finding')`;
+      const longNoiseA = "第一轮调用栈跟踪与分析上下文记录：".repeat(70);
+      const longNoiseB = "第二轮从不同入口复核并整理的细节描述：".repeat(70);
+      await sql`
+        INSERT INTO findings (id, project_id, job_id, artifact_id, node_id, fingerprint, title, severity, location, summary, category, verify_status, disposition, created_at) VALUES
+          (${fRound1}, ${p1725}, ${jRound1}, NULL, ${nRound1}, 'fp-1725-1',
+            'Blink DOM 节点销毁期间触发释放后使用（crbug.com/40068234）', 'medium',
+            'chromium/src@9f8e7d6c5b4a:third_party/blink/renderer/core/dom/node.cc:120',
+            ${`上游修复提交 fixed in commit a1b2c3d4e5f67890。${longNoiseA}`},
+            NULL, 'confirmed', 'accepted', ${"2026-12-01T00:00:00.000Z"}),
+          (${fRound2}, ${p1725}, ${jRound2}, ${artRound2}, ${nRound2}, 'fp-1725-2',
+            '渲染进程元素生命周期异常导致悬空指针访问', 'high',
+            'third_party/blink/renderer/core/dom/node.cc:120 (M159 9f8e7d6c5b4a)',
+            ${`确认对应上游 Bug #40068234（修复提交 a1b2c3d4e5f6）。${longNoiseB}`},
+            NULL, 'refuted', 'rejected_fp', ${"2026-12-02T00:00:00.000Z"}),
+          (${fClean1}, ${p1725}, ${jRound1}, NULL, NULL, 'fp-1725-clean-1',
+            'WebGPU 命令编码器并发释放越界（crbug.com/40077777）', 'medium',
+            'chromium/src@9f8e7d6c5b4a:third_party/dawn/src/dawn/native/CommandEncoder.cpp:240',
+            ${`第一轮确认上游 Bug 40077777。${longNoiseA}`},
+            NULL, 'pending', 'open', ${"2026-12-02T12:00:00.000Z"}),
+          (${fClean2}, ${p1725}, ${jRound2}, NULL, NULL, 'fp-1725-clean-2',
+            'Dawn 命令缓冲区悬空指针解引用', 'medium',
+            'third_party/dawn/src/dawn/native/CommandEncoder.cpp:240 (M159 9f8e7d6c5b4a)',
+            ${`第二轮复核同源缺陷 crbug 40077777。${longNoiseB}`},
+            NULL, 'pending', 'open', ${"2026-12-02T13:00:00.000Z"}),
+          (${fDistinct}, ${p1725}, ${jRound1}, NULL, NULL, 'fp-1725-3',
+            '同文件但不同上游 Bug 缺陷（crbug 40099999）', 'low',
+            'third_party/blink/renderer/core/dom/node.cc:120',
+            '不同于 crbug 40068234，本记录对应上游 Bug 40099999。',
+            NULL, 'pending', 'open', ${"2026-12-03T00:00:00.000Z"}),
+          (${fOtherProj}, ${pOther}, ${jOther}, NULL, ${nOther}, 'fp-1725-other',
+            '其他项目的同上游 Bug 40068234 记录', 'critical',
+            'third_party/blink/renderer/core/dom/node.cc:120',
+            '跨项目隔离测试记录，对应 crbug 40068234，绝不得泄漏到项目 A。',
+            NULL, 'confirmed', 'accepted', ${"2026-12-01T00:00:00.000Z"})`;
+      // 模拟旧 v1 规则下全部各自 canonical，并预置非空 priority_score 以验证冲突保护不清空原优先级
+      await sql`
+        INSERT INTO finding_dedupe_clusters (id, project_id, canvas_id, canonical_finding_id) VALUES
+          (${clOld1}, ${p1725}, ${cRound1}, ${fRound1}),
+          (${clOld2}, ${p1725}, ${cRound2}, ${fRound2}),
+          (${clOldClean1}, ${p1725}, ${cRound1}, ${fClean1}),
+          (${clOldClean2}, ${p1725}, ${cRound2}, ${fClean2}),
+          (${clOld3}, ${p1725}, ${cRound1}, ${fDistinct})`;
+      await sql`
+        INSERT INTO finding_research (finding_id, project_id, canvas_id, dedupe_cluster_id, canonical_finding_id, is_canonical, dedupe_reason, priority_score) VALUES
+          (${fRound1}, ${p1725}, ${cRound1}, ${clOld1}, ${fRound1}, true, 'legacy v1 singleton', 80),
+          (${fRound2}, ${p1725}, ${cRound2}, ${clOld2}, ${fRound2}, true, 'legacy v1 singleton', 77),
+          (${fClean1}, ${p1725}, ${cRound1}, ${clOldClean1}, ${fClean1}, true, 'legacy v1 singleton', 60),
+          (${fClean2}, ${p1725}, ${cRound2}, ${clOldClean2}, ${fClean2}, true, 'legacy v1 singleton', 55),
+          (${fDistinct}, ${p1725}, ${cRound1}, ${clOld3}, ${fDistinct}, true, 'legacy v1 singleton', 30)`;
+
+      // 1) HTTP dry-run 重聚类：检出全部 2 组重复，标出冲突簇 apply_blocked，且绝不落库修改 finding_research 或 findings
+      const dryRes = await app.inject({
+        method: "POST",
+        url: `/projects/${p1725}/finding-research/recluster`,
+        payload: { dry_run: true },
+      });
+      assert.equal(dryRes.statusCode, 200, dryRes.payload);
+      const dryBody = dryRes.json() as {
+        dry_run: boolean;
+        run_id: string | null;
+        prompt_revision: string;
+        summary: {
+          total_findings: number;
+          canonical_count: number;
+          duplicate_count: number;
+          cluster_count: number;
+          duplicate_cluster_count: number;
+          changed_count: number;
+          conflict_cluster_count: number;
+          opposing_verdict_cluster_count: number;
+          skipped_opposing_verdict_cluster_count: number;
+          skipped_opposing_verdict_finding_count: number;
+        };
+        conflicts: Array<{ conflict_dimensions: string[]; has_opposing_verdict: boolean; apply_blocked: boolean }>;
+        skipped_finding_ids: string[];
+      };
+      assert.equal(dryBody.dry_run, true);
+      assert.equal(dryBody.run_id, null);
+      assert.equal(dryBody.prompt_revision, "finding-research-v2");
+      assert.equal(dryBody.summary.total_findings, 5);
+      assert.equal(dryBody.summary.canonical_count, 4);
+      assert.equal(dryBody.summary.duplicate_count, 1);
+      assert.equal(dryBody.summary.cluster_count, 4);
+      assert.equal(dryBody.summary.duplicate_cluster_count, 2);
+      assert.equal(dryBody.summary.changed_count, 1);
+      assert.equal(dryBody.summary.conflict_cluster_count, 1);
+      assert.equal(dryBody.summary.opposing_verdict_cluster_count, 1);
+      assert.equal(dryBody.summary.skipped_opposing_verdict_cluster_count, 1);
+      assert.equal(dryBody.summary.skipped_opposing_verdict_finding_count, 2);
+      assert.equal(dryBody.conflicts[0]?.has_opposing_verdict, true);
+      assert.equal(dryBody.conflicts[0]?.apply_blocked, true);
+      assert.deepEqual(dryBody.skipped_finding_ids, [fRound1, fRound2].sort());
+      const [stillOldCleanAfterDry] = await sql`SELECT is_canonical, canonical_finding_id FROM finding_research WHERE finding_id = ${fClean2}`;
+      assert.equal(stillOldCleanAfterDry?.is_canonical, true, "dry-run 绝不得改写数据库");
+
+      // 2) HTTP apply 重聚类：无相反结论簇正常落库合并；confirmed / rejected_fp 冲突对保持原归属与独立可见性
+      const applyRes = await app.inject({
+        method: "POST",
+        url: `/projects/${p1725}/finding-research/recluster`,
+        payload: { dry_run: false },
+      });
+      assert.equal(applyRes.statusCode, 200, applyRes.payload);
+      const applyBody = applyRes.json() as {
+        dry_run: boolean;
+        run_id: string | null;
+        summary: {
+          changed_count: number;
+          skipped_opposing_verdict_cluster_count: number;
+          skipped_opposing_verdict_finding_count: number;
+        };
+        skipped_finding_ids: string[];
+      };
+      assert.equal(applyBody.dry_run, false);
+      assert.ok(applyBody.run_id);
+      assert.equal(applyBody.summary.changed_count, 1);
+      assert.equal(applyBody.summary.skipped_opposing_verdict_cluster_count, 1);
+      assert.equal(applyBody.summary.skipped_opposing_verdict_finding_count, 2);
+      assert.deepEqual(applyBody.skipped_finding_ids, [fRound1, fRound2].sort());
+
+      // 2a) 冲突对（confirmed vs rejected_fp）：两条记录保持各自原归属、原 cluster 与原 priority_score，保留独立可见性
+      const conflictRowsAfterApply = await sql`
+        SELECT r.finding_id, r.is_canonical, r.canonical_finding_id, r.dedupe_cluster_id,
+               r.canvas_id, r.priority_score, r.dedupe_reason,
+               f.verify_status, f.disposition, f.severity
+        FROM finding_research r
+        JOIN findings f ON f.id = r.finding_id
+        WHERE r.finding_id IN (${fRound1}, ${fRound2})`;
+      const conflictById = Object.fromEntries(conflictRowsAfterApply.map((row) => [String(row.finding_id), row]));
+      assert.equal(conflictById[fRound1]?.is_canonical, true, "冲突对 confirmed 记录必须保持独立 canonical");
+      assert.equal(conflictById[fRound1]?.canonical_finding_id, fRound1);
+      assert.equal(conflictById[fRound1]?.dedupe_cluster_id, clOld1);
+      assert.equal(Number(conflictById[fRound1]?.priority_score), 80);
+      assert.equal(conflictById[fRound1]?.dedupe_reason, "legacy v1 singleton");
+      assert.equal(conflictById[fRound1]?.verify_status, "confirmed");
+      assert.equal(conflictById[fRound1]?.disposition, "accepted");
+
+      assert.equal(conflictById[fRound2]?.is_canonical, true, "冲突对 rejected_fp 记录必须保持独立 canonical，不得折叠");
+      assert.equal(conflictById[fRound2]?.canonical_finding_id, fRound2);
+      assert.equal(conflictById[fRound2]?.dedupe_cluster_id, clOld2);
+      assert.equal(conflictById[fRound2]?.canvas_id, cRound2);
+      assert.equal(Number(conflictById[fRound2]?.priority_score), 77, "跳过的冲突成员不得清空原 priority_score");
+      assert.equal(conflictById[fRound2]?.dedupe_reason, "legacy v1 singleton");
+      assert.equal(conflictById[fRound2]?.verify_status, "refuted", "重聚类绝不得改写原始 verify_status");
+      assert.equal(conflictById[fRound2]?.disposition, "rejected_fp", "重聚类绝不得改写原始 disposition");
+      assert.equal(conflictById[fRound2]?.severity, "high", "重聚类绝不得改写原始 severity");
+
+      const [fRound1Detail, fRound2Detail] = await Promise.all([
+        app.inject({ method: "GET", url: `/findings/${fRound1}` }),
+        app.inject({ method: "GET", url: `/findings/${fRound2}` }),
+      ]);
+      assert.equal(fRound1Detail.statusCode, 200);
+      assert.equal(fRound2Detail.statusCode, 200);
+      assert.deepEqual(
+        (fRound1Detail.json() as { cluster_members: Array<{ finding_id: string }> }).cluster_members.map((m) => m.finding_id),
+        [fRound1],
+        "冲突对 confirmed 记录详情视图保持独立单成员",
+      );
+      assert.deepEqual(
+        (fRound2Detail.json() as { cluster_members: Array<{ finding_id: string }> }).cluster_members.map((m) => m.finding_id),
+        [fRound2],
+        "冲突对 rejected_fp 记录详情视图保持独立单成员",
+      );
+
+      // 2b) 无相反结论重复对：正常合并，保留成员自身 canvas_id、清空旧 priority_score、清理孤立旧 cluster
+      const [clean2AfterApply] = await sql`
+        SELECT r.is_canonical, r.canonical_finding_id, r.canvas_id, r.priority_score
+        FROM finding_research r
+        WHERE r.finding_id = ${fClean2}`;
+      assert.equal(clean2AfterApply?.is_canonical, false);
+      assert.equal(clean2AfterApply?.canonical_finding_id, fClean1);
+      assert.equal(clean2AfterApply?.canvas_id, cRound2, "重聚类必须保留成员自身所属 canvas_id");
+      assert.equal(clean2AfterApply?.priority_score, null, "转为非 canonical 后必须清空旧 priority_score");
+
+      const remainingClusters = await sql`
+        SELECT id FROM finding_dedupe_clusters WHERE project_id = ${p1725}`;
+      assert.equal(remainingClusters.length, 4, "无冲突合并后孤立旧 cluster 必须清理干净，且冲突对原 cluster 必须保留");
+      const summaryAfterRecluster = await app.inject({
+        method: "GET",
+        url: `/projects/${p1725}/findings/summary`,
+      });
+      assert.equal(summaryAfterRecluster.statusCode, 200);
+      assert.equal((summaryAfterRecluster.json() as { distinct_by_cluster: number }).distinct_by_cluster, 4);
+
+      // 3) 幂等性验证：连续第二次执行重聚类 changed_count 必须为 0
+      const secondApply = await reclusterModule.reclusterProjectFindings(sql, { projectId: p1725, dryRun: false });
+      assert.equal(secondApply.summary.changed_count, 0, "连续执行重聚类必须幂等");
+      assert.equal(secondApply.summary.canonical_count, 4);
+      assert.equal(secondApply.summary.skipped_opposing_verdict_finding_count, 2);
+
+      // 4) 跨画布查重与跨项目隔离：画布 2 的 Job 通过 graph_query(kind=findings, scope=project) 可看到画布 1 的同源记录，绝不看到其他项目
+      const crossLookup = await graphQueryModule.executeGraphQuery({
+        jobId: jRound2,
+        canvasId: cRound2,
+        payload: {
+          kind: "findings",
+          scope: "project",
+          query: "crbug 40068234",
+          location: "third_party/blink/renderer/core/dom/node.cc:120 (M159 9f8e7d6c5b4a)",
+          limit: 10,
+        },
+        scope: "agent",
+      });
+      assert.equal(crossLookup.accepted, true);
+      const lookupItems = crossLookup.items as Array<Record<string, unknown>>;
+      assert.ok(lookupItems.some((item) => item.finding_id === fRound1 && item.same_canvas === false), "画布 2 Job 必须看到画布 1 同源记录");
+      assert.ok(!lookupItems.some((item) => item.finding_id === fOtherProj), "跨项目隔离：项目 A 查重绝不得返回项目 B 的同 Bug 记录");
+      assert.ok(!lookupItems.some((item) => item.finding_id === fDistinct), "明确不同上游 Bug 的记录不得命中查重");
+      assert.ok(lookupItems.every((item) => !("summary" in item)), "查重只读摘要不得泄出全文 summary");
+      assert.ok(!crossLookup.referable_ids.includes(nRound1), "跨画布节点不得进入 referable_ids");
+      assert.ok(crossLookup.referable_ids.includes(nRound2), "当前画布命中节点保留在 referable_ids");
+
+      // 5) emit_finding 重复候选非阻断回执：按 source_event_id 精确定位 fRound2（即使同 Job 有更新记录），并验证兜底回落至最新 fClean2
+      const receipt = await lookupModule.readEmitFindingDuplicateReceipt(sql, {
+        jobId: jRound2,
+        projectId: p1725,
+        canvasId: cRound2,
+        eventId: emitEventRound2,
+      });
+      assert.equal(receipt.finding_id, fRound2);
+      assert.equal(receipt.canonical_finding_id, fRound2);
+      assert.equal(receipt.is_canonical, true);
+      assert.ok((receipt.duplicate_candidates ?? []).some((item) => item.finding_id === fRound1 && item.same_canvas === false));
+      assert.ok(!(receipt.duplicate_candidates ?? []).some((item) => item.finding_id === fOtherProj), "emit_finding 重复提示必须严格项目隔离");
+      assert.match(receipt.duplicate_warning ?? "", /疑似重复 Finding/);
+
+      const fallbackReceipt = await lookupModule.readEmitFindingDuplicateReceipt(sql, {
+        jobId: jRound2,
+        projectId: p1725,
+        canvasId: cRound2,
+        eventId: randomUUID(),
+      });
+      assert.equal(fallbackReceipt.finding_id, fClean2);
+      assert.equal(fallbackReceipt.canonical_finding_id, fClean1);
+      assert.equal(fallbackReceipt.is_canonical, false);
+      assert.ok((fallbackReceipt.duplicate_candidates ?? []).some((item) => item.finding_id === fClean1 && item.same_canvas === false));
     } finally {
       if (closeApp) await closeApp().catch(() => {});
       if (endSql) await endSql().catch(() => {});
