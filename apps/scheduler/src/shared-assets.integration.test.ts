@@ -273,10 +273,14 @@ if (!testDatabaseUrl) {
           const [row] = await sql`SELECT agent_snapshot_json->'shared_assets' AS files,
             agent_snapshot_json->>'shared_assets_revision' AS revision FROM jobs WHERE id=${result.job.id as string}`;
           assert.ok(row.revision && row.files.some((r: { version_id: string }) => r.version_id === file.version_id));
-          assert.ok(row.files.every((r: object) => !("classification" in r)));
-          return { files: row.files, revision: row.revision };
+          assert.ok(row.files.every((r: object) => !("blob_uri" in r) && "classification" in r && "initial_delivery" in r));
+          return { jobId: result.job.id as string, files: row.files, revision: row.revision };
         };
         const beforeChanges = await snapshot();
+        const beforeFileEntry = beforeChanges.files.find((r: { version_id: string }) => r.version_id === file.version_id);
+        assert.deepEqual(beforeFileEntry.classification.domains, []);
+        assert.deepEqual(beforeFileEntry.classification.suggestions.kinds, ["api"]);
+        assert.equal(beforeFileEntry.initial_delivery, false);
         // 跨领域精确查询用两个明确添加的领域。文件自身只有资料类型建议。
         const dual = { domains: { add: ["mobile", "web"], remove: [] }, platforms: { add: ["ios"], remove: [] } };
         assert.equal((await patch({ version_id: file.version_id, expected_classification_revision: 1,
@@ -298,7 +302,16 @@ if (!testDatabaseUrl) {
         assert.equal((await filter("domains=web&match=suggested")).json().items.length, 0);
         await sql`UPDATE shared_asset_version_classifications SET rule_revision=0 WHERE version_id=${sample.version_id}`;
         await backfill();
-        assert.deepEqual(await snapshot(), beforeChanges);
+        // 阶段 B：历史已创建作业的冻结快照与修订保持不可变；新建作业冻结最新有效分类与新修订。
+        const [reReadOld] = await sql`SELECT agent_snapshot_json->'shared_assets' AS files,
+          agent_snapshot_json->>'shared_assets_revision' AS revision FROM jobs WHERE id=${beforeChanges.jobId}`;
+        assert.deepEqual({ files: reReadOld.files, revision: reReadOld.revision },
+          { files: beforeChanges.files, revision: beforeChanges.revision });
+        const afterChanges = await snapshot();
+        assert.notEqual(afterChanges.revision, beforeChanges.revision);
+        const afterFileEntry = afterChanges.files.find((r: { version_id: string }) => r.version_id === file.version_id);
+        assert.deepEqual(afterFileEntry.classification.domains, ["mobile", "web"]);
+        assert.deepEqual(afterFileEntry.classification.platforms, ["ios"]);
         assert.equal((await filter("domains=web&kinds=document")).json().items.length, 0);
         assert.equal((await filter("domains=mobile&query=100%25")).json().items.length, 1);
 

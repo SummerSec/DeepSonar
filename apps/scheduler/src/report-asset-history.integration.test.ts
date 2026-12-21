@@ -67,7 +67,18 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
     id: file.id, actor: "更正者", classification: { version_id: file.ref.version_id,
       expected_classification_revision: 1, classification_changes: { domains: { add: ["mobile", "web"], remove: [] } } },
   });
-  const a = await put("甲.txt"), b = await put("乙.txt"), c = await put("丙.txt"), foreign = await put("甲.txt", other);
+  const a = await put("甲.txt"), b = await put("乙.txt"), c = await put("丙.txt"),
+    unrelated = await put("无关项目文件.txt"), foreign = await put("甲.txt", other);
+  const boundInputs: Array<{ version_id: string; content_sha256: string }> = [
+    { version_id: a.ref.version_id, content_sha256: a.ref.content_sha256 },
+    { version_id: b.ref.version_id, content_sha256: b.ref.content_sha256 },
+    { version_id: c.ref.version_id, content_sha256: c.ref.content_sha256 },
+  ];
+  const syncCanvasInputs = () => sql`
+    UPDATE canvases
+    SET target_json = ${sql.json({ network_policy: { allow_egress: false }, shared_asset_inputs: boundInputs })}
+    WHERE id = ${canvas}`;
+  await syncCanvasInputs();
   const task = async () => {
     const result = await sql.begin(tx => maybeDispatchReport(tx as unknown as typeof sql, canvas));
     assert.equal(result.dispatched, true, JSON.stringify(result));
@@ -100,6 +111,11 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
   const endpoint = `/reports/${first.id}/citations`;
   const one = await prepare(String(first.report_job_id));
   assert.equal(one.input.shared_asset_sources.length, 3);
+  assert.equal(
+    one.input.shared_asset_sources.some((s: { version_id: string }) => s.version_id === unrelated.ref.version_id),
+    false,
+    "阶段 B 报告模式严禁带入未明确关联的项目文件",
+  );
   await t.test("受控提案拒绝错版、同摘要跨项目、摘要不符和重复引用，修正前不接纳", async () => {
     for (const [i, refs] of [[a.ref], [foreign.ref], [{ ...a.ref, content_sha256: b.ref.content_sha256 }], [a.ref, a.ref]].entries()) {
       const res = await one.post(i, refs, i === 0 ? 2 : 1);
@@ -133,7 +149,7 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
     const cited = (await get(endpoint)).json();
     const markdown = (await get(`/reports/${first.id}/markdown`)).rawPayload;
     await classify(a);
-    await updateSharedAsset({ id: a.id, expectedVersion: 1, expectedMetadataEtag: a.etag,
+    const aV2 = await updateSharedAsset({ id: a.id, expectedVersion: 1, expectedMetadataEtag: a.etag,
       actor: "编辑者", content: "新版", summary: "当前目录的新说明" });
     assert.deepEqual((await get(endpoint)).json(), cited);
     assert.deepEqual((await get(`/reports/${first.id}/markdown`)).rawPayload, markdown);
@@ -151,6 +167,9 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
     await sql`UPDATE shared_assets SET status='quarantined' WHERE id=${b.id}`;
     assert.equal((await get(`${endpoint}/${b.ref.version_id}/preview`)).statusCode, 409);
     assert.equal((await get(file+"/content")).payload, "甲.txt");
+    // 为后续单项报告显式关联甲.txt v2，验证同一资产关联新版本时升级至最高显式版本且不与旧版碰撞。
+    boundInputs.push({ version_id: String(aV2.version_id), content_sha256: String(aV2.content_sha256) });
+    await syncCanvasInputs();
   });
   await t.test("任务报告第二版替换不完整正文时丢弃草稿引用，第一版引用不变", async () => {
     const second = await task();
@@ -200,6 +219,8 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
     const ref = { version_id: String(row.version_id), content_sha256: String(row.content_sha256), section: "technical_context" };
     await sql`INSERT INTO shared_asset_project_policies(project_id,platform_enabled) VALUES (${project},true)
       ON CONFLICT (project_id) DO UPDATE SET platform_enabled=true`;
+    boundInputs.push({ version_id: String(row.version_id), content_sha256: String(row.content_sha256) });
+    await syncCanvasInputs();
     const report = await task();
     const runner = await prepare(String(report.report_job_id));
     const done = await runner.post(0, [ref, { ...c.ref, section: "summary" }], report.version);
