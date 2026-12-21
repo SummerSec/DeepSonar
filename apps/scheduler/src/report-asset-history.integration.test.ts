@@ -146,7 +146,7 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
     assert.equal((await get(file+"/preview", outsider)).statusCode, 403);
     assert.equal((await get(file+"/preview")).json().content, "甲.txt");
     await sql`DELETE FROM job_shared_asset_versions WHERE job_id=${first.report_job_id}`;
-    assert.equal((await deleteSharedAsset(b.id)).mode, "archived");
+    assert.equal((await deleteSharedAsset(b.id, { expectedVersionId: b.ref.version_id })).mode, "archived");
     assert.equal((await get(`${endpoint}/${b.ref.version_id}/content`)).payload, "乙.txt");
     await sql`UPDATE shared_assets SET status='quarantined' WHERE id=${b.id}`;
     assert.equal((await get(`${endpoint}/${b.ref.version_id}/preview`)).statusCode, 409);
