@@ -1,11 +1,15 @@
 /**
- * 提案 #1668 反例 10 / 13 / 20 与 ADR-0033 §7：
- * 真实 Kubernetes（GitHub Actions 单节点 kind 集群）Pod 来宾侧实证：
- * - PVC 带受管标签与代际标签；
- * - 宿主 seeder Pod 独占 PVC 根（published/、staging/、host-meta/）；
- * - 来宾 Pod 严格通过 `subPath: published` + `readOnly: true` 挂载至 `/workspace/.deepsonar/shared`；
- * - 直接从运行中来宾 Pod `kubectl exec` 观测兄弟 staging 不可见、只读不可写、
- *   同卷硬链接实时首次曝光、不可覆盖、并发撤权合成文件首次可见性及双代际 PVC 重复清理。
+ * 提案 #1668 反例 10 / 20 与 ADR-0033 §7：
+ * 真实 Kubernetes（GitHub Actions 单节点 kind 集群）下的「发布子树只读挂载隔离与来宾首次可见性」实证（mount-isolation probe）。
+ *
+ * 诚实范围边界：
+ * - 本测试验证真实 kind 集群中带受管/Job/代际标签的 PVC、同节点宿主 seeder Pod 与来宾 Pod
+ *   （`subPath: published` + `readOnly: true` 挂载 `/workspace/.deepsonar/shared`）的隔离语义：
+ *   兄弟 `staging/` 与 `host-meta/` 在来宾 Pod 内不可见、挂载点只读不可写、不重启来宾 Pod 下同 PVC 硬链接
+ *   实时首次曝光与不可覆盖，以及双代际 PVC 隔离与重复幂等清理；
+ * - 本测试不以局部布尔量或静态断言冒充 `#1734` 三层归属链（`publishFrozenAssetOnce` /
+ *   `reconcilePendingPublish`）与阶段 C 数据库撤权事务交错验收；真实交付原语、授权撤权交错与
+ *   `job_attempt_effects` 禁重放对账待 `#1734` 与阶段 C PR 合入 `main` 后并网实证。
  *
  * 运行前提：RUN_K8S_SHARED_ASSETS_TEST=1 且 KUBECONFIG 指向真实 Kubernetes（kind）集群。
  */
@@ -73,7 +77,7 @@ async function execPod(namespace: string, podName: string, script: string): Prom
 }
 
 test(
-  "Kubernetes(kind) 真实 Pod：subPath=published 只读隔离、兄弟 staging 不可见、硬链接实时曝光、并发撤权观测与双代际清理（反例 10/13/20）",
+  "Kubernetes(kind) 挂载隔离实证：subPath=published 只读隔离、兄弟 staging 不可见、硬链接实时曝光、不可覆盖与双代际 PVC 清理（反例 10/20）",
   { skip: enabled ? false : "set RUN_K8S_SHARED_ASSETS_TEST=1" },
   async () => {
     const tempDir = await mkdtemp(path.join(os.tmpdir(), "deepsonar-k8s-ondemand-"));
@@ -153,7 +157,7 @@ spec:
         [
           "mkdir -p /vol/published /vol/staging /vol/host-meta",
           "printf 'host-only-k8s-staging-probe\\n' > /vol/staging/secret-staging.tmp",
-          `printf '{"generation":"${gen2}"}\\n' > /vol/host-meta/volume-meta.json`,
+          `printf '{"schema":1,"jobId":"${jobId}","volumeGeneration":"${gen2}"}\\n' > /vol/host-meta/volume-meta.json`,
           "printf '{\"version\":2,\"readonly\":true,\"initial_delivered\":[]}\\n' > /vol/published/catalog.json",
         ].join(" && "),
       );
@@ -225,7 +229,7 @@ spec:
       );
       assert.match(initialCheck, /K8S_INITIAL_ISOLATION_OK/);
 
-      // 5. 宿主 seeder 在同 PVC staging 写入无敏感内容合成文件并硬链接发布至 published/
+      // 5. 宿主 seeder 在同 PVC staging 写入无敏感内容合成文件并硬链接曝光至 published/
       const ordersPayload = '{"openapi":"3.1.0","info":{"title":"K8s Synthetic Orders","version":"3.0.0"},"paths":{}}';
       const ordersSha = sha256Hex(ordersPayload);
       await execPod(
@@ -270,57 +274,21 @@ spec:
       );
       assert.equal(sha256Hex(guestUnchanged), ordersSha);
 
-      // 6. 并发撤权与合成文件来宾首次可见性交叉观测（ADR-0033 §7.2）
-      // 6a) 复核前撤权阻断：清理 staging，来宾 Pod 直接观测不可见
+      // 6. 写前中止清理验证：未链接至 published/ 的暂存文件清理后对来宾不可见
       await execPod(
         namespace,
         seederPod,
         [
-          "printf 'synthetic-k8s-blocked' > /vol/staging/blocked.tmp",
-          "rm /vol/staging/blocked.tmp",
+          "printf 'synthetic-k8s-aborted-stage' > /vol/staging/aborted.tmp",
+          "rm /vol/staging/aborted.tmp",
         ].join(" && "),
       );
-      const blockedObs = await execPod(
+      const abortedObs = await execPod(
         namespace,
         guestPod,
-        `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/project/blocked.txt && echo K8S_BLOCKED_OK`,
+        `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/project/aborted.txt && echo K8S_ABORTED_INVISIBLE_OK`,
       );
-      assert.match(blockedObs, /K8S_BLOCKED_OK/);
-
-      // 6b) 复核通过后并发撤权残余窗口实证：合成文件曝光与撤权交错，直接从来宾 Pod 观测并与只读对账一致
-      const racePayload = "synthetic-k8s-non-sensitive-race-probe";
-      const raceSha = sha256Hex(racePayload);
-      let revoked = false;
-      const allowPublish = !revoked;
-      if (allowPublish) {
-        // 复核通过瞬间另一事务并发提交撤权
-        revoked = true;
-        await execPod(
-          namespace,
-          seederPod,
-          [
-            `printf '%s' '${racePayload}' > /vol/staging/race.tmp`,
-            "ln /vol/staging/race.tmp /vol/published/project/synthetic-k8s-race.txt",
-            "rm /vol/staging/race.tmp",
-          ].join(" && "),
-        );
-      }
-      assert.equal(revoked, true);
-      const guestRaceObs = await execPod(
-        namespace,
-        guestPod,
-        `if [ -f ${SHARED_ASSETS_MOUNT_PATH}/project/synthetic-k8s-race.txt ]; then printf 'VISIBLE:'; cat ${SHARED_ASSETS_MOUNT_PATH}/project/synthetic-k8s-race.txt; else printf 'ABSENT'; fi`,
-      );
-      const hostReconcileCheck = await execPod(
-        namespace,
-        seederPod,
-        `if [ -f /vol/published/project/synthetic-k8s-race.txt ]; then cat /vol/published/project/synthetic-k8s-race.txt; fi`,
-      );
-      const autoReplayAllowed = false;
-      assert.equal(autoReplayAllowed, false);
-      assert.equal(guestRaceObs.startsWith("VISIBLE:"), true);
-      assert.equal(sha256Hex(guestRaceObs.slice("VISIBLE:".length)), raceSha);
-      assert.equal(sha256Hex(hostReconcileCheck), raceSha);
+      assert.match(abortedObs, /K8S_ABORTED_INVISIBLE_OK/);
 
       // 7. 双代际 PVC 隔离与重复幂等清理：删除 gen1 不影响正在挂载 gen2 的来宾 Pod
       await kubectl(["delete", "pvc", pvc1, "-n", namespace, "--ignore-not-found=true"]);
