@@ -1,4 +1,5 @@
 import { Check, DownloadSimple, PencilSimple, SpinnerGap, Trash, X } from "@phosphor-icons/react";
+import { Target } from "kubai-icons-react";
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, AssetReadError, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPreview } from "../api";
@@ -21,6 +22,7 @@ export function SharedAssetDetailDrawer({
   onRefresh,
   onUpdated,
   onDeleted,
+  onUseInTask,
 }: {
   asset: SharedAsset;
   writable: boolean;
@@ -29,6 +31,7 @@ export function SharedAssetDetailDrawer({
   onRefresh: () => void;
   onUpdated: (updated: SharedAsset) => void;
   onDeleted: (result: SharedAssetDeleteResult) => void;
+  onUseInTask?: (asset: SharedAsset) => void;
 }) {
   const [preview, setPreview] = useState<SharedAssetPreview | null>(null);
   const [loading, setLoading] = useState(true);
@@ -156,6 +159,11 @@ export function SharedAssetDetailDrawer({
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
+            {onUseInTask && !editing && (
+              <button type="button" onClick={() => onUseInTask(asset)} className="ds-chip-btn">
+                <Target size={14} trigger="auto" />用于任务
+              </button>
+            )}
             {writable && preview && !editing && (
               <button type="button" onClick={() => setEditing(true)} className="ds-chip-btn">
                 <PencilSimple size={14} />编辑

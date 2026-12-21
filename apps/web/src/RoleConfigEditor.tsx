@@ -60,7 +60,7 @@ const PLATFORM_TOOL_META: Record<PlatformToolName, { title: string; description:
   describe_capability: { title: "描述能力包", description: "按 id/version/digest 读取 Capability Pack 机器契约。" },
   validate_composition: { title: "校验能力组合", description: "校验 Pack 草案与 selector，拒绝扩大冻结权限，失败返回 RepairFeedback。" },
   preview_materialization: { title: "预览能力物化", description: "dry-run 解析 selector 并冻结 digest，不改 RoleConfig。" },
-  list_shared_assets: { title: "查询共享资产", description: "列出本 Job 冻结的只读资产目录；用 mount_path 直接读取，无单独下载工具（Scheduler 预挂载，含 S3）。" },
+  list_shared_assets: { title: "查询共享资产", description: "按分类、标签与偏好分页查询本 Job 冻结的授权候选目录；仅对本次已确认交付的条目返回 read_path，未交付候选不含可读路径。" },
   request_project_knowledge: { title: "请求沉淀项目知识", description: "用已验证的来源引用请求受治理的知识工作流，不直接创建或激活版本。" },
   search_project_knowledge: { title: "搜索项目知识", description: "只搜索本 Job 冻结且当前未撤销的项目知识目录。" },
   read_project_knowledge: { title: "读取项目知识", description: "按冻结的版本和内容哈希读取本项目知识条目的指定版本。" },
