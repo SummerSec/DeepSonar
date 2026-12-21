@@ -21,7 +21,7 @@ import {
   patchCanvasConvergence,
   resolveAgentSnapshotForJob,
 } from "./core.js";
-import { recordJobSharedAssets } from "./domains/shared-assets/index.js";
+import { recordJobSharedAssets, resolveExplicitReportSourceContext } from "./domains/shared-assets/index.js";
 import { freezeAgentSnapshotNetworkPolicy } from "./domains/role-runtime-snapshot/index.js";
 import { runFindingResearchBestEffort } from "./domains/finding-research/index.js";
 import { careSeverityMeta, evaluateAnalysisCompleteGate, type FindingStatusProblem } from "./verify.js";
@@ -1069,10 +1069,11 @@ export async function maybeDispatchFindingReport(
   const projectId = String(finding.project_id);
   const canvasId = String(finding.canvas_id);
   const version = Number(latest?.version ?? 0) + 1;
+  const reportSources = await resolveExplicitReportSourceContext(tx as unknown as typeof sql, { projectId, canvasId, findingId });
   const snapshot = await freezeAgentSnapshotNetworkPolicy(
     tx as unknown as typeof sql,
     canvasId,
-    await resolveAgentSnapshotForJob(tx as unknown as typeof sql, projectId, "report", [findingId]),
+    await resolveAgentSnapshotForJob(tx as unknown as typeof sql, projectId, "report", [findingId], { sharedAssetIsolationMode: "report", explicitlyAssociatedVersionIds: reportSources.explicitlyAssociatedVersionIds }),
   );
   const { snapshotWithKnobs: runtimeSnapshot, knobs } = await freezeJobRuntimeConfiguration(
     // SAFETY: postgres.js transaction handles have the same tagged-template interface.
@@ -1298,7 +1299,8 @@ export async function maybeDispatchReport(
   // Finding、验证结论或范围变化后追加新版本，绝不覆盖历史产物。
   let resolvedSnapshot: Awaited<ReturnType<typeof resolveAgentSnapshotForJob>>;
   try {
-    resolvedSnapshot = await resolveAgentSnapshotForJob(tx as unknown as typeof sql, projectId, "report");
+    const reportSources = await resolveExplicitReportSourceContext(tx as unknown as typeof sql, { projectId, canvasId });
+    resolvedSnapshot = await resolveAgentSnapshotForJob(tx as unknown as typeof sql, projectId, "report", reportSources.findingIds, { sharedAssetIsolationMode: "report", explicitlyAssociatedVersionIds: reportSources.explicitlyAssociatedVersionIds });
   } catch (e) {
     if (isRetryableDatabaseConflict(e)) throw e;
     console.warn(`[report] resolve snapshot failed:`, e);

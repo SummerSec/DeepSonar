@@ -70,7 +70,6 @@ import { subscribeCanvasUpdates } from "./canvas-updates.js";
 import { persistJobToolProgress } from "./domains/canvas/job-tool-progress.js";
 import { platformControlNudge, platformControlPrompt, platformToolGuide, roleInstructionHeading, PLATFORM_CONTROL_CALLING_RULES } from "./platform-tools.js";
 import {
-  filterFrozenSharedAssets,
   frozenPlatformOperations,
   injectPlatformControlSkill,
   platformApiBaseUrl,
@@ -101,7 +100,11 @@ import {
   routeMaterializedProviderFilesThroughGateway,
 } from "./provider-settings.js";
 import { snapshotUpstreamModel } from "./provider-effective-model.js";
-import { buildJobSharedAssetCatalog, SHARED_ASSETS_READONLY_ROOT, SHARED_ASSETS_WORKSPACE_CATALOG } from "./domains/shared-assets/index.js";
+import {
+  buildSharedAssetsRuntimeArtifacts,
+  executeListSharedAssetsForJob,
+  SHARED_ASSETS_WORKSPACE_CATALOG,
+} from "./domains/shared-assets/index.js";
 import { buildWorkspaceSnapshotSandboxExtras, executeAgentPublishWorkspaceSnapshot } from "./domains/workspace-snapshots/index.js";
 import { assertChromeRuntimeEgressAllowed, requireFrozenSnapshotAllowEgress } from "./domains/role-runtime-snapshot/index.js";
 import { createToolCallActivityRecorder } from "./domains/job-lifecycle/tool-call-activity.js";
@@ -1119,8 +1122,9 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
   }
   const workspaceSnapshotExtras = buildWorkspaceSnapshotSandboxExtras(snapshot);
   if (workspaceSnapshotExtras.promptSuffix) initialInput += workspaceSnapshotExtras.promptSuffix;
-  if ((snapshot.shared_assets?.length ?? 0) > 0) {
-    initialInput += `\n\n本 Job 已冻结 ${snapshot.shared_assets!.length} 个只读共享资产，预挂载到 ${SHARED_ASSETS_READONLY_ROOT}（Scheduler 从本地或 S3 兼容 BlobStore 注入，Agent 无下载工具/无对象存储凭据）。先 list_shared_assets，再按返回的 mount_path/read_path 用普通文件工具读取；可 cp 到 /workspace 普通目录使用，禁止修改共享目录，禁止从共享目录 publish。`;
+  const sharedAssetsRuntime = buildSharedAssetsRuntimeArtifacts(snapshot, controlToolNames);
+  if (sharedAssetsRuntime.promptSuffix) {
+    initialInput += `\n\n${sharedAssetsRuntime.promptSuffix}`;
   }
   const compactRetry = readContextWindowCompactRetryMarker(payload);
   let contextWindowCompactMeta: ReturnType<typeof compactPromptForContextWindowRetry> | null = null;
@@ -1209,14 +1213,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       digest: snapshot.runtime_image.image_digest,
       registry_channel: snapshot.runtime_image.registry_channel ?? null,
     },
-    shared_assets: {
-      revision: snapshot.shared_assets_revision ?? null,
-      count: snapshot.shared_assets?.length ?? 0,
-      readonly_mount: SHARED_ASSETS_READONLY_ROOT,
-      access: "read_mount_path",
-      workspace_catalog: SHARED_ASSETS_WORKSPACE_CATALOG,
-      note: "No download tool; open mount_path. Bytes materialised by Scheduler BlobStore (fs|s3).",
-    },
+    shared_assets: sharedAssetsRuntime.componentManifestSharedAssets,
     semantic_event_transport: controlTransport,
     canvas_update_delivery: "agent_attach_sendMessage",
     interfaces: {
@@ -1231,21 +1228,13 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       container_engine: false,
     },
   };
-  const sharedAssetCatalog = buildJobSharedAssetCatalog({
-    revision: snapshot.shared_assets_revision,
-    // SAFETY: snapshot.shared_assets 是 JSONB 原样落库的未知形状；callee 对每个元素重新派生
-    // key/mount_path 并剥掉 host-only blob_uri，这里只放宽元素类型，不绕过校验。
-    assets: (snapshot.shared_assets ?? []) as unknown as Array<Record<string, unknown>>,
-  });
   const workspaceFiles: Record<string, string> = {
     ...buildInstructionWorkspaceFiles(instructions),
     "/workspace/.deepsonar/runtime-manifest.json": JSON.stringify(componentManifest, null, 2),
     ...workspaceSnapshotExtras.files,
   };
-  if ((snapshot.shared_assets?.length ?? 0) > 0) {
-    // Catalog metadata always available even if the named volume is empty in fake mode;
-    // real mode also mounts bytes under the read-only shared-assets root.
-    workspaceFiles[SHARED_ASSETS_WORKSPACE_CATALOG] = `${JSON.stringify(sharedAssetCatalog, null, 2)}\n`;
+  if (sharedAssetsRuntime.workspaceCatalog) {
+    workspaceFiles[SHARED_ASSETS_WORKSPACE_CATALOG] = `${JSON.stringify(sharedAssetsRuntime.workspaceCatalog, null, 2)}\n`;
   }
   for (const file of runtimeConfigFiles) {
     if (file.path.startsWith(".pi/agent/extensions/")) continue;
@@ -1354,8 +1343,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
     capability_pack_id: snapshot.capability_pack?.id ?? null,
     capability_pack_digest: snapshot.capability_pack?.digest ?? null,
     skill_revisions: moduleEvidence.skill_revisions,
-    shared_assets_revision: snapshot.shared_assets_revision ?? null,
-    shared_asset_count: snapshot.shared_assets?.length ?? 0,
+    ...sharedAssetsRuntime.runtimeEvidenceFields,
     context: runtimeContext,
     ...(contextWindowCompactMeta
       ? {
@@ -1644,9 +1632,17 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       const input = context.input && typeof context.input === "object" && !Array.isArray(context.input)
         ? context.input as Record<string, unknown>
         : {};
-      // SAFETY: sharedAssetCatalog 是 buildJobSharedAssetCatalog 产出的普通 JSON 对象；
-      // filterFrozenSharedAssets 逐字段做 typeof/Array.isArray 守卫，这里只放宽形状。
-      return { accepted: true, operation, ...filterFrozenSharedAssets(sharedAssetCatalog as unknown as Record<string, unknown>, input) };
+      const findingIds = [
+        ...(job.finding_id ? [String(job.finding_id)] : []),
+        ...(Array.isArray(payload.related_finding_ids) ? payload.related_finding_ids.map(String) : []),
+      ];
+      return {
+        accepted: true,
+        operation,
+        ...(await executeListSharedAssetsForJob(sql, {
+          jobId, attemptId, projectId: String(job.project_id), findingIds, snapshot, rawInput: input,
+        })),
+      };
     }
     if ((CAPABILITY_DISCOVERY_TOOLS_LIST as readonly string[]).includes(operation)) {
       return withSkillCatalogFailure(() => handleCapabilityDiscovery({

@@ -51,10 +51,17 @@ export function sanitizeAgentSnapshot(snap: unknown): Record<string, unknown> {
     s.modules = validateModuleSelectors(s.modules, "Job.modules");
   }
   delete s.sandbox_id;
-  // 历史作业的清单只证明提供过这些文件。源实例存储路径不能用于目标实例读取。
+  // 历史作业的清单只证明冻结/提供范围。源实例存储路径与分类不作为目标实例可执行输入。
   if (Array.isArray(s.shared_assets)) {
-    s.shared_assets = s.shared_assets.map(({ version_id, sha256, mount_path, version, bytes }) =>
-      ({ version_id, sha256, mount_path, version, bytes }));
+    s.shared_assets = s.shared_assets.map(({ version_id, sha256, mount_path, version, bytes, initial_delivery, delivery_mode }) => ({
+      version_id,
+      sha256,
+      mount_path,
+      version,
+      bytes,
+      ...(typeof initial_delivery === "boolean" ? { initial_delivery } : {}),
+      ...(delivery_mode === "delivered" || delivery_mode === "candidate" ? { delivery_mode } : {}),
+    }));
   }
   if (s.credential_provider !== undefined && s.credential_provider !== null && s.credential_provider !== "") {
     const projection = projectCredentialProvider("llm_provider", s.credential_provider);

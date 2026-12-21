@@ -628,7 +628,10 @@ export async function createVerifyRound(
   const snapshot = await freezeAgentSnapshotNetworkPolicy(
     tx as unknown as typeof sql,
     opts.canvasId,
-    await resolveAgentSnapshotForJob(tx as unknown as typeof sql, opts.projectId, "verify_finding", [findingId]),
+    await resolveAgentSnapshotForJob(tx as unknown as typeof sql, opts.projectId, "verify_finding", [findingId], {
+      sharedAssetIsolationMode: "independent_review",
+      isolatedMakerJobIds: opts.finding.job_id ? [String(opts.finding.job_id)] : undefined,
+    }),
   );
   const { snapshotWithKnobs: runtimeSnapshot, knobs } = await freezeJobRuntimeConfiguration(
     // SAFETY: postgres.js transaction handles have the same tagged-template interface.

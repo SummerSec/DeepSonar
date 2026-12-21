@@ -27,7 +27,7 @@ import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index
 import { accumulateDispatchCounts, dispatchSkipReason, type DispatchCandidate, type ActiveDispatchRow } from "./dispatch-active-concurrency.js";
 import { assertPiSnapshotLaunchSelection } from "./provider-settings.js";
 import { sql } from "./db.js";
-import { buildJobSharedAssetCatalog, materializeSharedAssetBlob, SHARED_ASSETS_READONLY_ROOT } from "./domains/shared-assets/index.js";
+import { materializeSharedAssetBlob, resolveInitialMaterializationFiles, SHARED_ASSETS_READONLY_ROOT } from "./domains/shared-assets/index.js";
 import { prepareWorkspaceSnapshotMountsForJob } from "./domains/workspace-snapshots/index.js";
 import { executeReal, preparePlatformCapability, type PreparedPlatformCapability } from "./executor-real.js";
 import { inc } from "./metrics.js";
@@ -1066,8 +1066,8 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       return createSqlJobLifecycleApplication(tx).transitionJob(jobId, "provisioning");
     });
     if (!provisioning) return;
-    const frozenAssets = snapshot.shared_assets ?? [];
-    if (useReal && frozenAssets.length > 0) {
+    const initialMaterialization = useReal ? await resolveInitialMaterializationFiles(sql, snapshot) : null;
+    if (useReal && initialMaterialization && initialMaterialization.deliveredAssets.length > 0) {
       // 拷贝可能远超 provision 预算：只认专用进度标记（普通心跳不得重起预算，#1315）。
       // 复制标记绑定本次 Attempt：finished 只清自己的标记，迟到回调不会抹掉新执行的标记（#1315 r15）。
       const noteCopyMarker = async (phase: 'started' | 'finished' | 'failed'): Promise<void> => {
@@ -1076,10 +1076,14 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       // 评审：等待（拿锁）与失败都不能被记成「拷贝有进展」。进度只由 prepare 的
       // onProgress 在真正执行 docker cp 前后各报一次，没有计时器续期。
       const files: Array<{ sourcePath: string; relativePath: string }> = [];
-      for (const asset of frozenAssets) {
+      for (const asset of initialMaterialization.deliveredAssets) {
+        const sha = typeof asset.sha256 === "string" ? asset.sha256.toLowerCase() : "";
+        const blobUri = initialMaterialization.blobUrisBySha256.get(sha)
+          ?? (typeof asset.blob_uri === "string" ? asset.blob_uri : undefined);
+        if (!blobUri) throw new Error(`shared_asset_blob_missing:${sha || String(asset.version_id ?? "unknown")}`);
         files.push({
-          sourcePath: await materializeSharedAssetBlob(asset.blob_uri),
-          relativePath: asset.mount_path.replace(`${SHARED_ASSETS_READONLY_ROOT}/`, ""),
+          sourcePath: await materializeSharedAssetBlob(blobUri),
+          relativePath: String(asset.mount_path).replace(`${SHARED_ASSETS_READONLY_ROOT}/`, ""),
         });
       }
       // Blob IO above holds no SQL transaction/asset lock; the private session
@@ -1098,11 +1102,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
           allocationReceipt,
           assertCurrent: sharedAssetsPreparation!.assertCurrent,
           files,
-          catalog: buildJobSharedAssetCatalog({
-            revision: snapshot.shared_assets_revision,
-            // SAFETY: shared_assets 的公开形状就是记录数组（快照由共享资产投影写入）。
-            assets: frozenAssets as unknown as Array<Record<string, unknown>>,
-          }),
+          catalog: initialMaterialization.catalog,
           onProgress,
         }),
       });

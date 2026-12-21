@@ -227,7 +227,22 @@ export interface EventIngestionSideEffectPorts {
     projectId: string,
     jobType: string,
     findingIds?: string[],
-    options?: { runtimeImageKey?: string | null; agentCli?: string | null; provider?: string | null; modelRef?: string | null; modelRequirements?: Record<string, unknown> | null; taskPromptOverride?: string | null; roleDefinition?: HubRoleDefinitionPayload | null; baseRoleName?: string | null; languageServerCapabilityId?: string | null; cliCapabilityIds?: readonly string[] | null; piExtensionIds?: readonly string[] | null },
+    options?: {
+      runtimeImageKey?: string | null;
+      agentCli?: string | null;
+      provider?: string | null;
+      modelRef?: string | null;
+      modelRequirements?: Record<string, unknown> | null;
+      taskPromptOverride?: string | null;
+      roleDefinition?: HubRoleDefinitionPayload | null;
+      baseRoleName?: string | null;
+      languageServerCapabilityId?: string | null;
+      cliCapabilityIds?: readonly string[] | null;
+      piExtensionIds?: readonly string[] | null;
+      isVerificationReview?: boolean;
+      isGoalReview?: boolean;
+      isolatedMakerJobIds?: readonly string[];
+    },
   ) => Promise<AgentRuntimeSnapshot>;
   recordJobSharedAssets: (
     tx: EventIngestionTransaction,
@@ -774,6 +789,7 @@ export function createEventIngestionSideEffectApplication(
               languageServerCapabilityId: intentLs || null,
               cliCapabilityIds: intentCliCaps.length > 0 ? intentCliCaps : null,
               piExtensionIds: intentPiExt.length > 0 ? intentPiExt : null,
+              isGoalReview: Boolean(intent.goal_review),
             },
           );
         } catch (error) {
@@ -993,6 +1009,12 @@ export function createEventIngestionSideEffectApplication(
       throw invalidControlPayload("评审候选不能扩大既有 Finding 关联数量上限。", "intents.goal_review");
     }
 
+    const intentGoalReviewMakerIds: string[] = [];
+    if (intent.goal_review) {
+      const [artifactRow] = await tx`SELECT job_id::text AS job_id FROM artifacts
+        WHERE id = ${intent.goal_review.candidate_artifact_id} AND project_id = ${job.project_id as string}`;
+      if (artifactRow?.job_id) intentGoalReviewMakerIds.push(String(artifactRow.job_id));
+    }
     let snapshot: AgentRuntimeSnapshot;
     try {
       snapshot = await freezeAgentSnapshotNetworkPolicy(
@@ -1015,6 +1037,9 @@ export function createEventIngestionSideEffectApplication(
             languageServerCapabilityId: intent.language_server_capability_id ?? null,
             cliCapabilityIds: Array.isArray(intent.cli_capability_ids) ? intent.cli_capability_ids : null,
             piExtensionIds: Array.isArray(intent.pi_extension_ids) ? intent.pi_extension_ids : null,
+            isVerificationReview: baseRole === "review" && Boolean(verificationFollowup || followupFindingId),
+            isGoalReview: Boolean(intent.goal_review),
+            ...(intentGoalReviewMakerIds.length > 0 ? { isolatedMakerJobIds: intentGoalReviewMakerIds } : {}),
           },
         ),
       );
