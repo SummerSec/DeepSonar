@@ -1,5 +1,5 @@
 import { ChevronRight, Pencil, RotateCcw, ThumbsDown, ThumbsUp } from "kubai-icons-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { KnowledgeHumanVote } from "../../ProjectKnowledgeApi";
 import type { HumanReviewsState } from "./useKnowledgeHumanReviews";
 
@@ -25,6 +25,8 @@ export function KnowledgeHumanReviewBar({
   onRetractReview,
 }: KnowledgeHumanReviewBarProps) {
   const { summary, saving, error, notice } = state;
+  const activeItemIdRef = useRef(itemId);
+  activeItemIdRef.current = itemId;
   const [editorOpen, setEditorOpen] = useState(false);
   const [draftVote, setDraftVote] = useState<KnowledgeHumanVote>(summary.my_vote ?? "up");
   const [draftComment, setDraftComment] = useState(summary.my_comment ?? "");
@@ -49,9 +51,10 @@ export function KnowledgeHumanReviewBar({
   };
 
   const handleSave = async () => {
+    const submittedItemId = itemId;
     const trimmed = draftComment.trim();
     const ok = await onSaveReview(draftVote, trimmed.length > 0 ? trimmed : null);
-    if (ok) setEditorOpen(false);
+    if (ok && activeItemIdRef.current === submittedItemId) setEditorOpen(false);
   };
 
   return (

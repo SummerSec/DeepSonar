@@ -109,6 +109,7 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
+  const [listRefresh, setListRefresh] = useState(0);
 
   const [seenKey, setSeenKey] = useState<string | null>(null);
   const seenRowRef = useRef<HTMLButtonElement | null>(null);
@@ -181,7 +182,7 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
         setListLoading(false);
       });
     return () => { active = false; };
-  }, [scope, projectId, canRead, projectFilter, kind, status, query, sort, order, offset, pageSize, refresh]);
+  }, [scope, projectId, canRead, projectFilter, kind, status, query, sort, order, offset, pageSize, refresh, listRefresh]);
 
   useEffect(() => {
     if (!canRead || !selectedProjectId || !selectedItemId) {
@@ -312,13 +313,22 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
     setDetail((current) => (
       current && current.project_id === pid && current.id === iid ? { ...current, human_reviews: summary } : current
     ));
-    if (sort === "human_up" || sort === "human_down") setRefresh((value) => value + 1);
+    if (sort === "human_up" || sort === "human_down") setListRefresh((value) => value + 1);
   }, [sort]);
+
+  const selectedInitialHumanSummary = useMemo(() => {
+    if (!selectedProjectId || !selectedItemId) return null;
+    if (detail && detail.project_id === selectedProjectId && detail.id === selectedItemId) {
+      return detail.human_reviews ?? null;
+    }
+    const listed = items.find((row) => row.project_id === selectedProjectId && row.id === selectedItemId);
+    return listed?.human_reviews ?? null;
+  }, [selectedProjectId, selectedItemId, detail, items]);
 
   const humanReviews = useKnowledgeHumanReviews({
     projectId: selectedProjectId,
     itemId: selectedItemId,
-    initialSummary: detail?.human_reviews ?? null,
+    initialSummary: selectedInitialHumanSummary,
     canRead,
     refreshKey: refresh,
     onSummarySynced: syncHumanReviewSummary,
