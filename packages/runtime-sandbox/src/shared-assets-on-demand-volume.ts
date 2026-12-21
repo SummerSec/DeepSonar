@@ -41,10 +41,7 @@ export const SHARED_ASSETS_HOST_META_SUBDIR = "host-meta";
 /** 宿主私有卷归属与代际标记文件名（位于卷根下，来宾挂载 `published/` 不可见）。 */
 export const SHARED_ASSETS_VOLUME_META_FILE = "volume-meta.json";
 const SHARED_ASSETS_CLAIMS_SUBDIR = "claims";
-const SHARED_ASSETS_LOCKS_SUBDIR = "locks";
-const TARGET_LOCK_DEFAULT_TIMEOUT_MS = 10_000;
-const TARGET_LOCK_INITIAL_RETRY_MS = 5;
-const TARGET_LOCK_MAX_RETRY_MS = 50;
+const SHARED_ASSETS_DELIVERED_SUBDIR = "delivered";
 const RESERVED_CATALOG_FILE = "catalog.json";
 const FORBIDDEN_HIDDEN_STAGING_DIR = ".staging";
 const VOLUME_META_SCHEMA = 1;
@@ -95,7 +92,6 @@ export type OnDemandPublishErrorCode =
   | "TARGET_CONTENT_CONFLICT"
   | "TARGET_VERSION_CONFLICT"
   | "TARGET_ATTEMPT_CONFLICT"
-  | "TARGET_LOCK_TIMEOUT"
   | "SOURCE_INVALID";
 
 export type PrePublishDenialReason =
@@ -130,7 +126,7 @@ export interface OnDemandVolumeLayout {
   stagingDir: string;
   hostMetaDir: string;
   claimsDir: string;
-  locksDir: string;
+  deliveredDir: string;
   volumeMetaPath: string;
 }
 
@@ -378,15 +374,20 @@ export type ReconcilePendingPublishResult =
       observedVolumeGeneration?: string;
     };
 
+/** 卷代际内路径版本归属记录（写于 `link()` 前，原子创建且永不删除）。 */
 interface PublishedClaimRecord {
   schema: number;
   jobId: string;
-  attemptId: string;
   volumeGeneration: string;
   versionId: string;
   relativePath: string;
   sha256: string;
   byteLength: number;
+}
+
+/** 首次硬链接曝光后的 Attempt 级交付归属记录（仅在 `link()` 确认生效后原子创建且永不删除）。 */
+interface DeliveredAttemptRecord extends PublishedClaimRecord {
+  attemptId: string;
 }
 
 function errnoCode(error: unknown): string | undefined {
@@ -541,7 +542,7 @@ export function resolveOnDemandVolumeLayout(volumeRoot: string): OnDemandVolumeL
     stagingDir: path.join(normalizedRoot, SHARED_ASSETS_STAGING_SUBDIR),
     hostMetaDir,
     claimsDir: path.join(hostMetaDir, SHARED_ASSETS_CLAIMS_SUBDIR),
-    locksDir: path.join(hostMetaDir, SHARED_ASSETS_LOCKS_SUBDIR),
+    deliveredDir: path.join(hostMetaDir, SHARED_ASSETS_DELIVERED_SUBDIR),
     volumeMetaPath: path.join(normalizedRoot, SHARED_ASSETS_VOLUME_META_FILE),
   };
 }
@@ -1112,7 +1113,7 @@ export async function initializeOnDemandVolumeLayout(input: {
   const stagingStats = await ensureRealDirectory(layout.stagingDir, 0o700, SHARED_ASSETS_STAGING_SUBDIR);
   await ensureRealDirectory(layout.hostMetaDir, 0o700, SHARED_ASSETS_HOST_META_SUBDIR);
   await ensureRealDirectory(layout.claimsDir, 0o700, SHARED_ASSETS_CLAIMS_SUBDIR);
-  await ensureRealDirectory(layout.locksDir, 0o700, SHARED_ASSETS_LOCKS_SUBDIR);
+  await ensureRealDirectory(layout.deliveredDir, 0o700, SHARED_ASSETS_DELIVERED_SUBDIR);
 
   if (publishedStats.dev !== stagingStats.dev) {
     throw new OnDemandPublishError(
@@ -1415,103 +1416,45 @@ function claimPathFor(layout: OnDemandVolumeLayout, relativePath: string): strin
   return path.join(layout.claimsDir, `${targetKeyHash(relativePath)}.json`);
 }
 
-function lockPathFor(layout: OnDemandVolumeLayout, relativePath: string): string {
-  return path.join(layout.locksDir, `${targetKeyHash(relativePath)}.lock`);
+function deliveredPathFor(layout: OnDemandVolumeLayout, relativePath: string): string {
+  return path.join(layout.deliveredDir, `${targetKeyHash(relativePath)}.json`);
 }
 
-const inProcessTargetLocks = new Map<string, Promise<void>>();
-
-async function delayMs(ms: number): Promise<void> {
-  await new Promise<void>((resolve) => setTimeout(resolve, ms));
-}
-
-async function isLockFileOwnedByToken(lockPath: string, token: string): Promise<boolean> {
-  try {
-    const raw = await readJsonWithoutSymlink<unknown>(lockPath);
-    return Boolean(raw) && typeof raw === "object" && (raw as { token?: unknown }).token === token;
-  } catch {
-    return false;
-  }
-}
+const inProcessTargetQueues = new Map<string, Promise<void>>();
 
 /**
- * 按 `(volumeRoot, relativePath)` 细粒度串行化发布临界区：
- * 1. 进程内 FIFO 队列避免同进程并发自旋；
- * 2. 跨进程采用 `host-meta/locks/<hash>.lock` 原子独占锁文件（`O_CREAT | O_EXCL`）+ 有界退避重试；
- * 3. 超时一律 fail closed 抛出 `TARGET_LOCK_TIMEOUT`，绝不抢删他人持有的锁；释放前校验本方 token。
+ * 仅用于同进程内按 `(volumeRoot, relativePath)` 串行化目录与硬链接操作，避免同进程 `rmdir` 与 `link` 交错。
+ * 绝不落盘持久锁文件（进程 `SIGKILL` 或断电后天然无残留锁，不存在永久锁死风险）；
+ * 跨进程一致性完全由原子 `link()`、`claims/` 与 `delivered/` 不可变归属记录保障。
  */
-async function withTargetPublishLock<T>(
+async function withInProcessTargetQueue<T>(
   layout: OnDemandVolumeLayout,
   relativePath: string,
-  timeoutMs: number,
-  run: (ctx: { lockPath: string; isLockOwned: () => Promise<boolean> }) => Promise<T>,
+  run: () => Promise<T>,
 ): Promise<T> {
   const memKey = `${layout.volumeRoot}\0${relativePath}`;
-  const previous = inProcessTargetLocks.get(memKey) ?? Promise.resolve();
-  let releaseInProcess!: () => void;
-  const current = new Promise<void>((resolve) => { releaseInProcess = resolve; });
+  const previous = inProcessTargetQueues.get(memKey) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => { release = resolve; });
   const tail = previous.catch(() => {}).then(() => current);
-  inProcessTargetLocks.set(memKey, tail);
+  inProcessTargetQueues.set(memKey, tail);
   await previous.catch(() => {});
-
   try {
-    await ensureRealDirectory(layout.hostMetaDir, 0o700, SHARED_ASSETS_HOST_META_SUBDIR);
-    await ensureRealDirectory(layout.locksDir, 0o700, SHARED_ASSETS_LOCKS_SUBDIR);
-    const lockPath = lockPathFor(layout, relativePath);
-    const token = randomUUID();
-    const lockPayload = Buffer.from(`${JSON.stringify({ token, pid: process.pid, createdAtMs: Date.now() })}\n`, "utf8");
-    const deadline = Date.now() + timeoutMs;
-    let backoffMs = TARGET_LOCK_INITIAL_RETRY_MS;
-    let acquired = false;
-
-    while (!acquired) {
-      let handle: FileHandle | undefined;
-      try {
-        handle = await open(
-          lockPath,
-          fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | O_NOFOLLOW,
-          0o600,
-        );
-        await writeAll(handle, lockPayload);
-        await handle.sync();
-        await handle.close();
-        handle = undefined;
-        acquired = true;
-      } catch (error) {
-        if (handle) await handle.close().catch(() => {});
-        if (errnoCode(error) !== "EEXIST") throw error;
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-          failPublish("TARGET_LOCK_TIMEOUT", `等待目标路径 ${relativePath} 独占发布锁超时，已中止本次发布`);
-        }
-        await delayMs(Math.min(backoffMs, remaining));
-        backoffMs = Math.min(backoffMs * 2, TARGET_LOCK_MAX_RETRY_MS);
-      }
-    }
-
-    try {
-      return await run({ lockPath, isLockOwned: () => isLockFileOwnedByToken(lockPath, token) });
-    } finally {
-      if (await isLockFileOwnedByToken(lockPath, token)) {
-        await unlink(lockPath).catch(() => {});
-      }
-    }
+    return await run();
   } finally {
-    releaseInProcess();
-    if (inProcessTargetLocks.get(memKey) === tail) {
-      inProcessTargetLocks.delete(memKey);
+    release();
+    if (inProcessTargetQueues.get(memKey) === tail) {
+      inProcessTargetQueues.delete(memKey);
     }
   }
 }
 
 /** 仅限本包单元测试使用的故障注入钩子；不从包顶层 `index.ts` 导出。 */
 export interface PublishFrozenAssetTestHooks {
-  /** 替换底层硬链接调用以确定性复现 `link` 前/中/后故障。 */
+  /** 替换底层硬链接调用以确定性复现 `link` 前/中/后故障或子进程 `SIGKILL`。 */
   linkFile?: (stagingPath: string, targetPath: string) => Promise<void>;
-  /** 锁等待超时上限（毫秒），用于测试跨进程锁争用超时。 */
-  lockTimeoutMs?: number;
-  /** 仅用于验证 defense-in-depth：跳过目标路径锁直接模拟无锁或锁失守并发路径。 */
-  bypassTargetLockForTest?: boolean;
+  /** 仅用于模拟跨进程无共享内存队列的交错并发场景。 */
+  bypassInProcessQueueForTest?: boolean;
 }
 
 function parseClaimRecord(raw: unknown): PublishedClaimRecord | null {
@@ -1520,7 +1463,6 @@ function parseClaimRecord(raw: unknown): PublishedClaimRecord | null {
   if (
     obj.schema !== VOLUME_META_SCHEMA
     || typeof obj.jobId !== "string"
-    || typeof obj.attemptId !== "string"
     || typeof obj.volumeGeneration !== "string"
     || typeof obj.versionId !== "string"
     || typeof obj.relativePath !== "string"
@@ -1532,7 +1474,6 @@ function parseClaimRecord(raw: unknown): PublishedClaimRecord | null {
   return {
     schema: VOLUME_META_SCHEMA,
     jobId: obj.jobId,
-    attemptId: obj.attemptId,
     volumeGeneration: obj.volumeGeneration,
     versionId: obj.versionId,
     relativePath: obj.relativePath,
@@ -1541,33 +1482,48 @@ function parseClaimRecord(raw: unknown): PublishedClaimRecord | null {
   };
 }
 
+function parseDeliveredRecord(raw: unknown): DeliveredAttemptRecord | null {
+  const base = parseClaimRecord(raw);
+  if (!base) return null;
+  const attemptId = (raw as Record<string, unknown>).attemptId;
+  if (typeof attemptId !== "string" || attemptId.length === 0) return null;
+  return { ...base, attemptId };
+}
+
 function assertClaimMatchesOrThrow(existing: PublishedClaimRecord, expected: PublishedClaimRecord): void {
   if (existing.volumeGeneration !== expected.volumeGeneration) {
-    throw new OnDemandPublishError("VOLUME_GENERATION_MISMATCH", "目标路径已绑定其他卷代际，拒绝覆盖");
+    failPublish("VOLUME_GENERATION_MISMATCH", "目标路径已绑定其他卷代际，拒绝覆盖");
   }
-  if (existing.attemptId !== expected.attemptId) {
-    throw new OnDemandPublishError("TARGET_ATTEMPT_CONFLICT", "目标路径已由其他 Attempt 占用，禁止跨 Attempt 复用路径");
+  if (existing.jobId !== expected.jobId) {
+    failPublish("VOLUME_OWNERSHIP_MISMATCH", "目标路径已绑定其他 Job，拒绝复用");
   }
   if (existing.versionId !== expected.versionId) {
-    throw new OnDemandPublishError("TARGET_VERSION_CONFLICT", "目标路径已存在不同版本资产，禁止覆盖");
+    failPublish("TARGET_VERSION_CONFLICT", "目标路径已存在不同版本资产，禁止覆盖");
   }
   if (existing.byteLength !== expected.byteLength || existing.sha256 !== expected.sha256) {
-    throw new OnDemandPublishError("TARGET_CONTENT_CONFLICT", "目标路径已存在不同内容摘要的资产，禁止覆盖");
+    failPublish("TARGET_CONTENT_CONFLICT", "目标路径已存在不同内容摘要的资产，禁止覆盖");
+  }
+}
+
+function assertDeliveredMatchesOrThrow(existing: DeliveredAttemptRecord, expected: DeliveredAttemptRecord): void {
+  assertClaimMatchesOrThrow(existing, expected);
+  if (existing.attemptId !== expected.attemptId) {
+    failPublish("TARGET_ATTEMPT_CONFLICT", "目标路径已由其他 Attempt 发布并占用，禁止跨 Attempt 复用路径");
   }
 }
 
 /**
- * 单文件首次原子不可覆盖发布原语：
+ * 单文件首次原子不可覆盖发布原语（无持久锁文件）：
  * 1. 严格校验路径合法性、布局隔离、卷代际与既有前缀/符号链接冲突；
  * 2. 在宿主私有 `staging/` 写入临时文件并核验全量长度与 SHA-256；
  * 3. 调用发布前复核钩子；复核失败立即中止并清理暂存文件，保证 `published/` 零残留；
- * 4. 在按 `(volumeRoot, relativePath)` 细粒度的进程内 + 跨进程独占锁内，先校验目标现状与宿主归属记录，
- *    再仅通过同文件系统 `link()` + `unlink()` 原子发布（绝不使用 `rename()`）：
+ * 4. 仅依赖原子不可变 `claims/`（代际内路径版本绑定）、内核原子不可覆盖 `link()` 与
+ *    `delivered/`（首次曝光后的 Attempt 归属记录）完成发布，不落盘任何持久锁文件：
  *    - 首次成功返回 `status: "published"` 与真实计费字节数；
  *    - 同 Attempt 同版本同摘要重复交付幂等返回 `status: "already_published"` 且 `countedBytes: 0`；
- *    - 异内容或异版本冲突 fail closed 拒绝且不改写既有文件；
- *    - 失败清理仅在仍独占持有目标路径锁且确认目标不存在（或确认为异内容冲突）时删除本次新建归属记录，
- *      严禁误删并发成功方所需的归属记录。
+ *    - 异内容、异版本或跨 Attempt 复用已发布路径均 fail closed 拒绝且不改写既有文件；
+ *    - `claims/` 与 `delivered/` 一经原子创建永不在 `catch` 中删除，彻底消除并发失败误删归属记录
+ *      及进程 `SIGKILL` 遗留锁永久阻塞同路径两类故障。
  */
 export async function publishFrozenAssetOnce(
   input: PublishFrozenAssetOnceInput,
@@ -1575,7 +1531,7 @@ export async function publishFrozenAssetOnce(
   return publishFrozenAssetOnceWithHooksForTests(input);
 }
 
-/** 仅供单测注入 `link` 故障与锁超时参数的内部入口；生产调用方必须使用 `publishFrozenAssetOnce`。 */
+/** 仅供单测注入 `link` 故障与跨进程交错场景的内部入口；生产调用方必须使用 `publishFrozenAssetOnce`。 */
 export async function publishFrozenAssetOnceWithHooksForTests(
   input: PublishFrozenAssetOnceInput,
   hooks?: PublishFrozenAssetTestHooks,
@@ -1614,7 +1570,7 @@ export async function publishFrozenAssetOnceWithHooksForTests(
   try {
     // 残余竞态边界（对齐 #1729 / ADR-0033 §7.2）：
     // `verifyBeforePublish` 仅保证在写入/硬链接发布前完成最后一次租约、代际与权限复核；
-    // 回调返回到后续本地加锁及 `link()` 曝光之间仍存在异步操作，不单独构成撤权提交与来宾侧首次可见之间的
+    // 回调返回到后续 `link()` 曝光之间仍存在异步操作，不单独构成撤权提交与来宾侧首次可见之间的
     // 共同顺序保证（仍存在残余窗口）。撤权并发后的外部可见性由审计与 `reconcilePendingPublish` 只读对账收敛；
     // 真实 Docker / Kubernetes 首次可见性实证留待阶段 D 在 CI 集群执行。
     const checkResult = await input.verifyBeforePublish({
@@ -1643,41 +1599,63 @@ export async function publishFrozenAssetOnceWithHooksForTests(
     }
 
     const linkFn = hooks?.linkFile ?? link;
-    const lockTimeoutMs = hooks?.lockTimeoutMs ?? TARGET_LOCK_DEFAULT_TIMEOUT_MS;
     const expectedClaim: PublishedClaimRecord = {
       schema: VOLUME_META_SCHEMA,
       jobId: canonicalJobId,
-      attemptId,
       volumeGeneration: canonicalGeneration,
       versionId,
       relativePath,
       sha256: expectedSha256,
       byteLength: expectedByteLength,
     };
+    const expectedDelivered: DeliveredAttemptRecord = { ...expectedClaim, attemptId };
 
-    const runLockedSection = async (isLockOwned: () => Promise<boolean>): Promise<PublishFrozenAssetOnceResult> => {
+    const recordOrVerifyDelivered = async (deliveredPath: string): Promise<void> => {
+      const writeStatus = await writeExclusiveJsonViaHardLink(layout.stagingDir, deliveredPath, expectedDelivered);
+      if (writeStatus === "exists") {
+        const existingDelivered = parseDeliveredRecord(await readJsonWithoutSymlink<unknown>(deliveredPath));
+        if (!existingDelivered) failPublish("VOLUME_LAYOUT_INVALID", "宿主私有交付归属记录损坏，拒绝覆盖");
+        assertDeliveredMatchesOrThrow(existingDelivered, expectedDelivered);
+      }
+    };
+
+    const runPublishSection = async (): Promise<PublishFrozenAssetOnceResult> => {
       await ensureRealDirectory(layout.hostMetaDir, 0o700, SHARED_ASSETS_HOST_META_SUBDIR);
       await ensureRealDirectory(layout.claimsDir, 0o700, SHARED_ASSETS_CLAIMS_SUBDIR);
+      await ensureRealDirectory(layout.deliveredDir, 0o700, SHARED_ASSETS_DELIVERED_SUBDIR);
       const claimPath = claimPathFor(layout, relativePath);
+      const deliveredPath = deliveredPathFor(layout, relativePath);
       const targetPath = path.join(layout.publishedDir, ...relativePath.split("/"));
 
-      // 在创建新 claim 前，先持锁核查目标是否已存在，避免为既有异内容冲突路径写出脏 claim。
+      // 写入新 claim 前先核查目标是否已存在，避免为既有异内容冲突路径写出脏 claim。
       await precheckExistingPublishedPath(layout.publishedDir, relativePath);
       const preExistingTarget = await lstatOrNull(targetPath);
       if (preExistingTarget) {
         const rawExistingClaim = await readJsonWithoutSymlink<unknown>(claimPath);
         if (rawExistingClaim !== null) {
           const existingClaim = parseClaimRecord(rawExistingClaim);
-          if (!existingClaim) failPublish("VOLUME_LAYOUT_INVALID", "宿主私有发布记录损坏，拒绝覆盖");
+          if (!existingClaim) failPublish("VOLUME_LAYOUT_INVALID", "宿主私有版本归属记录损坏，拒绝覆盖");
           assertClaimMatchesOrThrow(existingClaim, expectedClaim);
+        }
+        const rawExistingDelivered = await readJsonWithoutSymlink<unknown>(deliveredPath);
+        if (rawExistingDelivered !== null) {
+          const existingDelivered = parseDeliveredRecord(rawExistingDelivered);
+          if (!existingDelivered) failPublish("VOLUME_LAYOUT_INVALID", "宿主私有交付归属记录损坏，拒绝覆盖");
+          assertDeliveredMatchesOrThrow(existingDelivered, expectedDelivered);
         }
         const observed = await hashRegularFileNoFollow(targetPath);
         if (observed.byteLength !== expectedByteLength || observed.sha256 !== expectedSha256) {
           failPublish("TARGET_CONTENT_CONFLICT", `目标路径 ${relativePath} 已存在不同内容，不可覆盖发布已拒绝`);
         }
         if (rawExistingClaim === null) {
-          await writeExclusiveJsonViaHardLink(layout.stagingDir, claimPath, expectedClaim);
+          const claimStatus = await writeExclusiveJsonViaHardLink(layout.stagingDir, claimPath, expectedClaim);
+          if (claimStatus === "exists") {
+            const racedClaim = parseClaimRecord(await readJsonWithoutSymlink<unknown>(claimPath));
+            if (!racedClaim) failPublish("VOLUME_LAYOUT_INVALID", "宿主私有版本归属记录损坏，拒绝覆盖");
+            assertClaimMatchesOrThrow(racedClaim, expectedClaim);
+          }
         }
+        await recordOrVerifyDelivered(deliveredPath);
         return {
           status: "already_published",
           newlyPublished: false,
@@ -1694,28 +1672,34 @@ export async function publishFrozenAssetOnceWithHooksForTests(
       }
 
       let createdDirs: string[] = [];
-      let claimCreatedByUs = false;
       let targetConfirmedMatching = false;
-      let targetConfirmedConflicting = false;
 
       try {
+        // 原子写入或核对不可变代际内版本归属记录；一经落盘永不在 catch 中删除，防止并发失败误删。
         const claimWrite = await writeExclusiveJsonViaHardLink(layout.stagingDir, claimPath, expectedClaim);
-        if (claimWrite === "created") {
-          claimCreatedByUs = true;
-        } else {
+        if (claimWrite === "exists") {
           const existingClaim = parseClaimRecord(await readJsonWithoutSymlink<unknown>(claimPath));
-          if (!existingClaim) failPublish("VOLUME_LAYOUT_INVALID", "宿主私有发布记录损坏，拒绝覆盖");
+          if (!existingClaim) failPublish("VOLUME_LAYOUT_INVALID", "宿主私有版本归属记录损坏，拒绝覆盖");
           assertClaimMatchesOrThrow(existingClaim, expectedClaim);
         }
 
-        const ensured = await ensurePublishedParentDirectories(layout.publishedDir, relativePath);
+        let ensured = await ensurePublishedParentDirectories(layout.publishedDir, relativePath);
         createdDirs = ensured.createdDirs;
 
         try {
           // 仅用同文件系统硬链接实现不可覆盖首次发布，绝不使用 rename()。
-          await linkFn(stagingPath, targetPath);
+          try {
+            await linkFn(stagingPath, targetPath);
+          } catch (firstLinkError) {
+            if (errnoCode(firstLinkError) !== "ENOENT") throw firstLinkError;
+            // 若跨进程并发失败方刚回滚了空父目录，重建父目录并重试硬链接一次。
+            ensured = await ensurePublishedParentDirectories(layout.publishedDir, relativePath);
+            createdDirs = ensured.createdDirs;
+            await linkFn(stagingPath, targetPath);
+          }
           targetConfirmedMatching = true;
           await syncDirectoryBestEffort(ensured.parentDir);
+          await recordOrVerifyDelivered(deliveredPath);
           return {
             status: "published",
             newlyPublished: true,
@@ -1743,9 +1727,15 @@ export async function publishFrozenAssetOnceWithHooksForTests(
             failPublish("TARGET_CONTENT_CONFLICT", `目标发布路径 ${relativePath} 不是普通文件`);
           }
 
+          const rawExistingDelivered = await readJsonWithoutSymlink<unknown>(deliveredPath);
+          if (rawExistingDelivered !== null) {
+            const existingDelivered = parseDeliveredRecord(rawExistingDelivered);
+            if (!existingDelivered) failPublish("VOLUME_LAYOUT_INVALID", "宿主私有交付归属记录损坏，拒绝覆盖");
+            assertDeliveredMatchesOrThrow(existingDelivered, expectedDelivered);
+          }
+
           const observed = await hashRegularFileNoFollow(targetPath);
           if (observed.byteLength !== expectedByteLength || observed.sha256 !== expectedSha256) {
-            targetConfirmedConflicting = true;
             failPublish("TARGET_CONTENT_CONFLICT", `目标路径 ${relativePath} 已存在不同内容，不可覆盖发布已拒绝`);
           }
 
@@ -1765,33 +1755,19 @@ export async function publishFrozenAssetOnceWithHooksForTests(
           };
         }
       } catch (error) {
-        let targetAbsentConfirmed = false;
-        try {
-          targetAbsentConfirmed = (await lstatOrNull(targetPath)) === null;
-        } catch {
-          // 无法确认目标是否已存在时必须保守保留 claim，交给只读对账判断，严禁误删。
-          targetAbsentConfirmed = false;
-        }
-        const stillOwnsLock = await isLockOwned();
-        if (
-          claimCreatedByUs
-          && !targetConfirmedMatching
-          && stillOwnsLock
-          && (targetAbsentConfirmed || targetConfirmedConflicting)
-        ) {
-          await unlink(claimPath).catch(() => {});
-        }
-        if (!targetConfirmedMatching && targetAbsentConfirmed && createdDirs.length > 0) {
+        // 永不删除已原子创建的 claims/ 与 delivered/ 归属记录；仅尝试回滚自身新建的空父目录
+        //（rmdir 仅在目录严格为空时生效，对并发成功方已链接的文件天然安全）。
+        if (!targetConfirmedMatching && createdDirs.length > 0) {
           await rollbackEmptyDirectories(createdDirs);
         }
         throw error;
       }
     };
 
-    if (hooks?.bypassTargetLockForTest) {
-      return await runLockedSection(async () => true);
+    if (hooks?.bypassInProcessQueueForTest) {
+      return await runPublishSection();
     }
-    return await withTargetPublishLock(layout, relativePath, lockTimeoutMs, ({ isLockOwned }) => runLockedSection(isLockOwned));
+    return await withInProcessTargetQueue(layout, relativePath, runPublishSection);
   } finally {
     // 无论成功、幂等命中或失败，本次独占暂存文件必须清理完毕。
     await unlink(stagingPath).catch(() => {});
@@ -1902,14 +1878,30 @@ export async function reconcilePendingPublish(
       const claim = parseClaimRecord(rawClaim);
       if (!claim) return unknown("volume_layout_invalid");
       if (claim.volumeGeneration !== canonicalGeneration) return unknown("volume_generation_mismatch", claim.volumeGeneration);
-      if (claim.attemptId !== attemptId) {
-        return mismatch("attempt_mismatch", {
-          observedByteLength: observed.byteLength, observedSha256: observed.sha256, observedVersionId: claim.versionId,
-        });
-      }
+      if (claim.jobId !== canonicalJobId) return unknown("volume_ownership_mismatch");
       if (claim.versionId !== versionId) {
         return mismatch("version_mismatch", {
           observedByteLength: observed.byteLength, observedSha256: observed.sha256, observedVersionId: claim.versionId,
+        });
+      }
+    }
+
+    const rawDelivered = await readJsonWithoutSymlink<unknown>(deliveredPathFor(layout, relativePath));
+    if (rawDelivered !== null) {
+      const delivered = parseDeliveredRecord(rawDelivered);
+      if (!delivered) return unknown("volume_layout_invalid");
+      if (delivered.volumeGeneration !== canonicalGeneration) {
+        return unknown("volume_generation_mismatch", delivered.volumeGeneration);
+      }
+      if (delivered.jobId !== canonicalJobId) return unknown("volume_ownership_mismatch");
+      if (delivered.attemptId !== attemptId) {
+        return mismatch("attempt_mismatch", {
+          observedByteLength: observed.byteLength, observedSha256: observed.sha256, observedVersionId: delivered.versionId,
+        });
+      }
+      if (delivered.versionId !== versionId) {
+        return mismatch("version_mismatch", {
+          observedByteLength: observed.byteLength, observedSha256: observed.sha256, observedVersionId: delivered.versionId,
         });
       }
     }
