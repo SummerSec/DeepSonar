@@ -365,7 +365,8 @@ export async function listSharedAssets(input: AssetListQuery & {
   };
   // 分项只保留其他维度的精确条件，避免已选领域把其余可选领域显示成零。
   const facetCounts = (key: AssetFacet) => sql`COALESCE((SELECT jsonb_object_agg(item,n) FROM (
-    SELECT item,count(*) AS n FROM scoped CROSS JOIN LATERAL jsonb_array_elements_text(${sql(key)}) AS part(item)
+    SELECT item,sum(file_count) AS n FROM grouped
+    CROSS JOIN LATERAL jsonb_array_elements_text(${sql(key)}) AS part(item)
     GROUP BY item
   ) AS parts),'{}'::jsonb)`;
   const unknown = input.unclassified
@@ -386,26 +387,44 @@ export async function listSharedAssets(input: AssetListQuery & {
       WHERE ${owner} AND a.status='active'
         AND (${pattern}::text IS NULL OR a.logical_key ILIKE ${pattern} OR a.labels_json::text ILIKE ${pattern})
         ${unknown}
+    ), grouped AS (
+      -- 总数与三个维度分别分组。每个维度的相同数组只展开一次，按文件数累加。
+      -- 未参与当前分组的列为 NULL，不会计入其他维度或总数。
+      SELECT bucket,domains,kinds,platforms,count(*)::int AS file_count
+      FROM scoped GROUP BY GROUPING SETS ((bucket),(domains),(kinds),(platforms))
     ), counts AS (
-      SELECT count(*) FILTER (WHERE bucket='exact')::int AS exact,
-        count(*) FILTER (WHERE bucket='suggested')::int AS suggested,
+      SELECT coalesce(sum(file_count) FILTER (WHERE bucket='exact'),0)::int AS exact,
+        coalesce(sum(file_count) FILTER (WHERE bucket='suggested'),0)::int AS suggested,
         ${facetCounts("domains")} AS domains, ${facetCounts("kinds")} AS kinds, ${facetCounts("platforms")} AS platforms
-      FROM scoped
+      FROM grouped
+    ), ranked AS (
+      SELECT id, version_id, created_at, row_number() OVER (ORDER BY created_at DESC,id DESC) AS ordinal
+      FROM scoped WHERE bucket=${input.match ?? "exact"}
     ), page AS (
-      SELECT id, version_id FROM scoped WHERE bucket=${input.match ?? "exact"}
-      ORDER BY created_at DESC,id DESC LIMIT ${limit} OFFSET ${offset}
+      -- 修订覆盖整组有序版本。用同一顺序选出本页，避免深页再排序一次。
+      SELECT encode(sha256(coalesce(string_agg(uuid_send(version_id), ''::bytea ORDER BY created_at DESC,id DESC),
+          ''::bytea)), 'hex') AS result_revision,
+        array_agg(version_id) FILTER (WHERE ordinal BETWEEN ${offset + 1} AND ${offset + limit}) AS ids
+      FROM ranked
     )
-    SELECT to_jsonb(counts) AS counts, a.*, v.id AS version_id, v.version, v.content_sha256, v.bytes, v.content_type,
+    -- 计数与修订只在首行返回。空页由左连接保留这一行。
+    SELECT CASE WHEN row_number() OVER (ORDER BY v.created_at DESC,a.id DESC)=1
+      THEN to_jsonb(counts) || jsonb_build_object('result_revision',page.result_revision) END AS counts,
+      a.*, v.id AS version_id, v.version, v.content_sha256, v.bytes, v.content_type,
       v.created_by_job_id, v.origin AS version_origin, v.created_at AS updated_at, c.revision AS classification_revision,
       c.effective_json, coalesce(c.rule_revision,0)<${ASSET_RULE_REVISION} AS pending,
       coalesce(c.corrections_json <> '{}'::jsonb,false) AS corrected
-    FROM counts LEFT JOIN page ON true
-    LEFT JOIN shared_assets a ON a.id=page.id
-    LEFT JOIN shared_asset_versions v ON v.id=page.version_id
+    FROM counts CROSS JOIN page
+    LEFT JOIN LATERAL unnest(page.ids) AS entry(version_id) ON true
+    LEFT JOIN shared_asset_versions v ON v.id=entry.version_id
+    LEFT JOIN shared_assets a ON a.id=v.asset_id
     LEFT JOIN shared_asset_version_classifications c ON c.version_id=v.id
     ORDER BY v.created_at DESC,a.id DESC`;
+  // 修订只标识当前结果组内的有序版本，不含其他筛选的文件，也不参与写入校验。
+  const { result_revision, ...counts } = rows[0]!.counts;
   return {
-    counts: rows[0]!.counts,
+    result_revision,
+    counts,
     items: rows.filter(row => row.id).map(({ counts, classification_revision, effective_json, pending, corrected, ...row }) => ({
       ...row,
       classification: { ...(effective_json ?? effectiveSelection(unknownAsset(), {})),
