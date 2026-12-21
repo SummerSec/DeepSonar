@@ -389,55 +389,58 @@ function errnoCode(error: unknown): string | undefined {
     : undefined;
 }
 
+function failAdmission(code: OnDemandVolumeAdmissionErrorCode, message: string): never {
+  throw new OnDemandVolumeAdmissionError(code, message);
+}
+
+function failPublish(
+  code: OnDemandPublishErrorCode,
+  message: string,
+  options?: { reason?: PrePublishDenialReason; cause?: unknown },
+): never {
+  throw new OnDemandPublishError(code, message, options);
+}
+
 function assertUuid(value: string, label: string, forAdmission = false): string {
   if (typeof value !== "string" || !UUID_RE.test(value)) {
-    if (forAdmission) {
-      throw new OnDemandVolumeAdmissionError("INVALID_ADMISSION_INPUT", `非法的 ${label}：必须为 UUID`);
-    }
-    throw new OnDemandPublishError("INVALID_INPUT", `非法的 ${label}：必须为 UUID`);
+    const message = `非法的 ${label}：必须为 UUID`;
+    if (forAdmission) failAdmission("INVALID_ADMISSION_INPUT", message);
+    failPublish("INVALID_INPUT", message);
   }
   return value.toLowerCase();
 }
 
 function assertSafeIdentifier(value: string, label: string, forAdmission = false): string {
   if (
-    typeof value !== "string"
-    || value.length === 0
-    || value.length > MAX_IDENTIFIER_LENGTH
-    || value.trim() !== value
-    || CONTROL_CHAR_RE.test(value)
-    || value.includes("/")
-    || value.includes("\\")
-    || value.includes("..")
+    typeof value !== "string" || value.length === 0 || value.length > MAX_IDENTIFIER_LENGTH
+    || value.trim() !== value || CONTROL_CHAR_RE.test(value)
+    || value.includes("/") || value.includes("\\") || value.includes("..")
   ) {
-    if (forAdmission) {
-      throw new OnDemandVolumeAdmissionError("INVALID_ADMISSION_INPUT", `非法的 ${label}`);
-    }
-    throw new OnDemandPublishError("INVALID_INPUT", `非法的 ${label}`);
+    if (forAdmission) failAdmission("INVALID_ADMISSION_INPUT", `非法的 ${label}`);
+    failPublish("INVALID_INPUT", `非法的 ${label}`);
   }
   return value;
 }
 
 function assertSha256(value: string): string {
   if (typeof value !== "string" || !LOWER_SHA256_RE.test(value)) {
-    throw new OnDemandPublishError("INVALID_INPUT", "expectedSha256 必须是 64 位小写十六进制 SHA-256 摘要");
+    failPublish("INVALID_INPUT", "expectedSha256 必须是 64 位小写十六进制 SHA-256 摘要");
   }
   return value;
 }
 
 function assertByteLength(value: number): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-    throw new OnDemandPublishError("INVALID_INPUT", "expectedByteLength 必须是非负安全整数");
+    failPublish("INVALID_INPUT", "expectedByteLength 必须是非负安全整数");
   }
   return value;
 }
 
 function assertAbsoluteHostPath(value: string, label: string, forAdmission = true): string {
   if (typeof value !== "string" || value.length === 0 || CONTROL_CHAR_RE.test(value) || !path.isAbsolute(value)) {
-    if (forAdmission) {
-      throw new OnDemandVolumeAdmissionError("VOLUME_LAYOUT_INVALID", `${label} 必须是无控制字符的绝对路径`);
-    }
-    throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", `${label} 必须是无控制字符的绝对路径`);
+    const message = `${label} 必须是无控制字符的绝对路径`;
+    if (forAdmission) failAdmission("VOLUME_LAYOUT_INVALID", message);
+    failPublish("VOLUME_LAYOUT_INVALID", message);
   }
   return path.resolve(value);
 }
@@ -450,16 +453,9 @@ function isPathEqualOrInside(candidate: string, base: string): boolean {
 function normalizeMountPath(mountPath: string | undefined, forAdmission: boolean): string {
   const resolved = mountPath ?? SHARED_ASSETS_MOUNT_PATH;
   if (resolved !== SHARED_ASSETS_MOUNT_PATH) {
-    if (forAdmission) {
-      throw new OnDemandVolumeAdmissionError(
-        "INVALID_ADMISSION_INPUT",
-        `共享资产来宾挂载路径必须固定为 ${SHARED_ASSETS_MOUNT_PATH}`,
-      );
-    }
-    throw new OnDemandPublishError(
-      "INVALID_INPUT",
-      `共享资产来宾挂载路径必须固定为 ${SHARED_ASSETS_MOUNT_PATH}`,
-    );
+    const message = `共享资产来宾挂载路径必须固定为 ${SHARED_ASSETS_MOUNT_PATH}`;
+    if (forAdmission) failAdmission("INVALID_ADMISSION_INPUT", message);
+    failPublish("INVALID_INPUT", message);
   }
   return resolved;
 }
@@ -1647,61 +1643,37 @@ export async function reconcilePendingPublish(
   const expectedByteLength = assertByteLength(input.expectedByteLength);
   const mountPath = normalizeMountPath(input.mountPath, false);
 
-  if (input.volumeConfirmedAbsent === true) {
-    return {
-      status: "not_visible",
-      canSettleDelivered: false,
-      autoReplayAllowed: false,
-      reason: "volume_absent",
-      volumeGeneration: canonicalGeneration,
-      relativePath,
-    };
-  }
+  const notVisible = (reason: "target_absent" | "volume_absent"): ReconcilePendingPublishResult => ({
+    status: "not_visible", canSettleDelivered: false, autoReplayAllowed: false,
+    reason, volumeGeneration: canonicalGeneration, relativePath,
+  });
+  const unknown = (
+    reason: Extract<ReconcilePendingPublishResult, { status: "unknown" }>["reason"],
+    observedVolumeGeneration?: string,
+  ): ReconcilePendingPublishResult => ({
+    status: "unknown", canSettleDelivered: false, autoReplayAllowed: false,
+    reason, volumeGeneration: canonicalGeneration, relativePath,
+    ...(observedVolumeGeneration !== undefined ? { observedVolumeGeneration } : {}),
+  });
+  const mismatch = (
+    reason: Extract<ReconcilePendingPublishResult, { status: "mismatch" }>["reason"],
+    details?: { observedByteLength?: number; observedSha256?: string; observedVersionId?: string },
+  ): ReconcilePendingPublishResult => ({
+    status: "mismatch", canSettleDelivered: false, autoReplayAllowed: false,
+    reason, volumeGeneration: canonicalGeneration, relativePath, ...details,
+  });
 
+  if (input.volumeConfirmedAbsent === true) return notVisible("volume_absent");
   if (!input.volumeRoot || CONTROL_CHAR_RE.test(input.volumeRoot) || !path.isAbsolute(input.volumeRoot)) {
-    return {
-      status: "unknown",
-      canSettleDelivered: false,
-      autoReplayAllowed: false,
-      reason: "volume_unaccessible",
-      volumeGeneration: canonicalGeneration,
-      relativePath,
-    };
+    return unknown("volume_unaccessible");
   }
 
   let verifiedLayout: VerifiedOnDemandVolumeLayout;
   try {
-    const rootStats = await lstatOrNull(path.resolve(input.volumeRoot));
-    if (!rootStats) {
-      return {
-        status: "unknown",
-        canSettleDelivered: false,
-        autoReplayAllowed: false,
-        reason: "volume_unaccessible",
-        volumeGeneration: canonicalGeneration,
-        relativePath,
-      };
-    }
+    if (!(await lstatOrNull(path.resolve(input.volumeRoot)))) return unknown("volume_unaccessible");
     verifiedLayout = await verifyOnDemandVolumeLayoutOnDisk(input.volumeRoot);
   } catch (error) {
-    if (error instanceof OnDemandPublishError) {
-      return {
-        status: "unknown",
-        canSettleDelivered: false,
-        autoReplayAllowed: false,
-        reason: "volume_layout_invalid",
-        volumeGeneration: canonicalGeneration,
-        relativePath,
-      };
-    }
-    return {
-      status: "unknown",
-      canSettleDelivered: false,
-      autoReplayAllowed: false,
-      reason: "io_error",
-      volumeGeneration: canonicalGeneration,
-      relativePath,
-    };
+    return unknown(error instanceof OnDemandPublishError ? "volume_layout_invalid" : "io_error");
   }
 
   const { layout, metadata } = verifiedLayout;
@@ -1711,57 +1683,16 @@ export async function reconcilePendingPublish(
     : null;
 
   if (input.observedVolumeGeneration !== undefined && input.observedVolumeGeneration !== null && !observedExternalGeneration) {
-    return {
-      status: "unknown",
-      canSettleDelivered: false,
-      autoReplayAllowed: false,
-      reason: "volume_generation_unverified",
-      volumeGeneration: canonicalGeneration,
-      relativePath,
-    };
+    return unknown("volume_generation_unverified");
   }
   if (metadata && observedExternalGeneration && metadata.volumeGeneration !== observedExternalGeneration) {
-    return {
-      status: "unknown",
-      canSettleDelivered: false,
-      autoReplayAllowed: false,
-      reason: "volume_generation_mismatch",
-      volumeGeneration: canonicalGeneration,
-      relativePath,
-      observedVolumeGeneration: metadata.volumeGeneration,
-    };
+    return unknown("volume_generation_mismatch", metadata.volumeGeneration);
   }
   const authoritativeGeneration = metadata?.volumeGeneration ?? observedExternalGeneration;
-  if (!authoritativeGeneration) {
-    return {
-      status: "unknown",
-      canSettleDelivered: false,
-      autoReplayAllowed: false,
-      reason: "volume_generation_unverified",
-      volumeGeneration: canonicalGeneration,
-      relativePath,
-    };
-  }
-  if (authoritativeGeneration !== canonicalGeneration) {
-    return {
-      status: "unknown",
-      canSettleDelivered: false,
-      autoReplayAllowed: false,
-      reason: "volume_generation_mismatch",
-      volumeGeneration: canonicalGeneration,
-      relativePath,
-      observedVolumeGeneration: authoritativeGeneration,
-    };
-  }
+  if (!authoritativeGeneration) return unknown("volume_generation_unverified");
+  if (authoritativeGeneration !== canonicalGeneration) return unknown("volume_generation_mismatch", authoritativeGeneration);
   if (metadata && (metadata.jobId !== canonicalJobId || metadata.attemptId !== attemptId)) {
-    return {
-      status: "unknown",
-      canSettleDelivered: false,
-      autoReplayAllowed: false,
-      reason: "volume_ownership_mismatch",
-      volumeGeneration: canonicalGeneration,
-      relativePath,
-    };
+    return unknown("volume_ownership_mismatch");
   }
 
   try {
@@ -1770,158 +1701,43 @@ export async function reconcilePendingPublish(
     for (let index = 0; index < segments.length - 1; index += 1) {
       current = path.join(current, segments[index]!);
       const stats = await lstatOrNull(current);
-      if (!stats) {
-        return {
-          status: "not_visible",
-          canSettleDelivered: false,
-          autoReplayAllowed: false,
-          reason: "target_absent",
-          volumeGeneration: canonicalGeneration,
-          relativePath,
-        };
-      }
-      if (stats.isSymbolicLink()) {
-        return {
-          status: "unknown",
-          canSettleDelivered: false,
-          autoReplayAllowed: false,
-          reason: "volume_layout_invalid",
-          volumeGeneration: canonicalGeneration,
-          relativePath,
-        };
-      }
-      if (!stats.isDirectory()) {
-        return {
-          status: "mismatch",
-          canSettleDelivered: false,
-          autoReplayAllowed: false,
-          reason: "path_type_mismatch",
-          volumeGeneration: canonicalGeneration,
-          relativePath,
-        };
-      }
+      if (!stats) return notVisible("target_absent");
+      if (stats.isSymbolicLink()) return unknown("volume_layout_invalid");
+      if (!stats.isDirectory()) return mismatch("path_type_mismatch");
     }
 
-    const realParent = await realpath(current);
-    if (!isPathEqualOrInside(realParent, layout.publishedDir)) {
-      return {
-        status: "unknown",
-        canSettleDelivered: false,
-        autoReplayAllowed: false,
-        reason: "volume_layout_invalid",
-        volumeGeneration: canonicalGeneration,
-        relativePath,
-      };
+    if (!isPathEqualOrInside(await realpath(current), layout.publishedDir)) {
+      return unknown("volume_layout_invalid");
     }
 
     const targetPath = path.join(current, segments.at(-1)!);
     const targetStats = await lstatOrNull(targetPath);
-    if (!targetStats) {
-      return {
-        status: "not_visible",
-        canSettleDelivered: false,
-        autoReplayAllowed: false,
-        reason: "target_absent",
-        volumeGeneration: canonicalGeneration,
-        relativePath,
-      };
-    }
-    if (targetStats.isSymbolicLink()) {
-      return {
-        status: "unknown",
-        canSettleDelivered: false,
-        autoReplayAllowed: false,
-        reason: "volume_layout_invalid",
-        volumeGeneration: canonicalGeneration,
-        relativePath,
-      };
-    }
-    if (!targetStats.isFile()) {
-      return {
-        status: "mismatch",
-        canSettleDelivered: false,
-        autoReplayAllowed: false,
-        reason: "path_type_mismatch",
-        volumeGeneration: canonicalGeneration,
-        relativePath,
-      };
-    }
+    if (!targetStats) return notVisible("target_absent");
+    if (targetStats.isSymbolicLink()) return unknown("volume_layout_invalid");
+    if (!targetStats.isFile()) return mismatch("path_type_mismatch");
 
     const observed = await hashRegularFileNoFollow(targetPath);
     if (observed.byteLength !== expectedByteLength) {
-      return {
-        status: "mismatch",
-        canSettleDelivered: false,
-        autoReplayAllowed: false,
-        reason: "byte_length_mismatch",
-        volumeGeneration: canonicalGeneration,
-        relativePath,
-        observedByteLength: observed.byteLength,
-        observedSha256: observed.sha256,
-      };
+      return mismatch("byte_length_mismatch", { observedByteLength: observed.byteLength, observedSha256: observed.sha256 });
     }
     if (observed.sha256 !== expectedSha256) {
-      return {
-        status: "mismatch",
-        canSettleDelivered: false,
-        autoReplayAllowed: false,
-        reason: "sha256_mismatch",
-        volumeGeneration: canonicalGeneration,
-        relativePath,
-        observedByteLength: observed.byteLength,
-        observedSha256: observed.sha256,
-      };
+      return mismatch("sha256_mismatch", { observedByteLength: observed.byteLength, observedSha256: observed.sha256 });
     }
 
     const rawClaim = await readJsonWithoutSymlink<unknown>(claimPathFor(layout, relativePath));
     if (rawClaim !== null) {
       const claim = parseClaimRecord(rawClaim);
-      if (!claim) {
-        return {
-          status: "unknown",
-          canSettleDelivered: false,
-          autoReplayAllowed: false,
-          reason: "volume_layout_invalid",
-          volumeGeneration: canonicalGeneration,
-          relativePath,
-        };
-      }
-      if (claim.volumeGeneration !== canonicalGeneration) {
-        return {
-          status: "unknown",
-          canSettleDelivered: false,
-          autoReplayAllowed: false,
-          reason: "volume_generation_mismatch",
-          volumeGeneration: canonicalGeneration,
-          relativePath,
-          observedVolumeGeneration: claim.volumeGeneration,
-        };
-      }
+      if (!claim) return unknown("volume_layout_invalid");
+      if (claim.volumeGeneration !== canonicalGeneration) return unknown("volume_generation_mismatch", claim.volumeGeneration);
       if (claim.attemptId !== attemptId) {
-        return {
-          status: "mismatch",
-          canSettleDelivered: false,
-          autoReplayAllowed: false,
-          reason: "attempt_mismatch",
-          volumeGeneration: canonicalGeneration,
-          relativePath,
-          observedByteLength: observed.byteLength,
-          observedSha256: observed.sha256,
-          observedVersionId: claim.versionId,
-        };
+        return mismatch("attempt_mismatch", {
+          observedByteLength: observed.byteLength, observedSha256: observed.sha256, observedVersionId: claim.versionId,
+        });
       }
       if (claim.versionId !== versionId) {
-        return {
-          status: "mismatch",
-          canSettleDelivered: false,
-          autoReplayAllowed: false,
-          reason: "version_mismatch",
-          volumeGeneration: canonicalGeneration,
-          relativePath,
-          observedByteLength: observed.byteLength,
-          observedSha256: observed.sha256,
-          observedVersionId: claim.versionId,
-        };
+        return mismatch("version_mismatch", {
+          observedByteLength: observed.byteLength, observedSha256: observed.sha256, observedVersionId: claim.versionId,
+        });
       }
     }
 
@@ -1939,22 +1755,8 @@ export async function reconcilePendingPublish(
     };
   } catch (error) {
     if (error instanceof OnDemandPublishError && error.code === "SYMLINK_TRAVERSAL_REJECTED") {
-      return {
-        status: "unknown",
-        canSettleDelivered: false,
-        autoReplayAllowed: false,
-        reason: "volume_layout_invalid",
-        volumeGeneration: canonicalGeneration,
-        relativePath,
-      };
+      return unknown("volume_layout_invalid");
     }
-    return {
-      status: "unknown",
-      canSettleDelivered: false,
-      autoReplayAllowed: false,
-      reason: "io_error",
-      volumeGeneration: canonicalGeneration,
-      relativePath,
-    };
+    return unknown("io_error");
   }
 }
