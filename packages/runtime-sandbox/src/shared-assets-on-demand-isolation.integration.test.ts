@@ -1,34 +1,45 @@
 /**
- * 提案 #1668 反例 10 / 14 / 20 与 ADR-0033 §7：
- * 真实 Docker 守护进程下的「发布子树只读挂载隔离与来宾首次可见性」实证（mount-isolation probe）。
+ * 提案 #1668 反例 10 / 11 / 13 / 14 / 20 与 ADR-0033 §7：
+ * 真实 Docker 守护进程下的「发布子树只读挂载隔离、#1734 三层归属链发布与只读对账」实证。
  *
  * 诚实范围边界：
- * - 本测试验证真实 Docker daemon 下 bind `published/` 与原生命名卷 `volume-subpath=published` 的
- *   只读挂载隔离、兄弟 `staging/` 与 `host-meta/` 对来宾不可见、不重启来宾容器下的同文件系统硬链接
- *   首次曝光与 `EEXIST` 不可覆盖、摘要不符写前拒绝零残留，以及双代际卷隔离与重复清理；
- * - 本测试不以无归属字节比对或局部布尔量冒充 `#1734` 三层归属链（`publishFrozenAssetOnce` /
- *   `reconcilePendingPublish`）与阶段 C 数据库撤权事务交错验收；控制面撤权与 `job_attempt_effects`
- *   禁重放对账待 `#1734` 与阶段 C PR 合入 `main` 后接入真实原语端到端实证。
+ * - 本测试直接调用已合入 main 的 `#1734` 生产原语（`initializeOnDemandVolumeLayout`、
+ *   `buildDockerOnDemandMountSpec`、`assertDockerOnDemandVolumeOwnership`、
+ *   `assertDockerOnDemandContainerMount`、`publishFrozenAssetOnce`、`reconcilePendingPublish`），
+ *   在真实 Docker daemon 的 bind `published/` 与原生命名卷 `volume-subpath=published` 两种模式下，
+ *   验证发布子树只读隔离、兄弟 `staging/` 与 `host-meta/` 对来宾不可见、不重启容器下的同文件系统硬链接
+ *   首次曝光、同 Attempt 幂等零重复计费、异版本/异 Attempt 不可覆盖、短临界区拒绝零残留、
+ *   摘要不符写前拒绝零残留、无归属文件对账返回 `unknown(provenance_missing)` 且 `autoReplayAllowed=false`，
+ *   以及双代际卷隔离与清理；
+ * - Scheduler 控制面 `request_shared_asset` 与 PostgreSQL 撤权/租约/取消事务及 `job_attempt_effects`
+ *   的并发交错端到端联调待阶段 C 控制面 PR（#1739）合入 `main` 后补跑总回归。
  *
  * 运行前提：RUN_DOCKER_SHARED_ASSETS_TEST=1 且宿主机具备可用 Docker daemon。
  */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { link, mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
+import { DEFAULT_SHARED_ASSETS_HELPER_IMAGE } from "./shared-assets-volume.js";
+import { SHARED_ASSETS_MOUNT_PATH } from "./runtime-shared.js";
 import {
-  DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
-  SHARED_ASSETS_GENERATION_LABEL,
-} from "./shared-assets-volume.js";
-import {
-  SHARED_ASSETS_JOB_LABEL,
-  SHARED_ASSETS_MOUNT_PATH,
-  SHARED_ASSETS_VOLUME_LABEL,
-} from "./runtime-shared.js";
+  OnDemandPublishError,
+  OnDemandVolumeAdmissionError,
+  SHARED_ASSETS_HOST_META_SUBDIR,
+  SHARED_ASSETS_PUBLISHED_SUBDIR,
+  SHARED_ASSETS_STAGING_SUBDIR,
+  assertDockerOnDemandContainerMount,
+  assertDockerOnDemandVolumeOwnership,
+  buildDockerOnDemandMountSpec,
+  initializeOnDemandVolumeLayout,
+  onDemandSharedAssetsVolumeName,
+  publishFrozenAssetOnce,
+  reconcilePendingPublish,
+} from "./shared-assets-on-demand-volume.js";
 
 const execFileP = promisify(execFile);
 const enabled = process.env.RUN_DOCKER_SHARED_ASSETS_TEST === "1";
@@ -37,106 +48,113 @@ function sha256Hex(content: Buffer | string): string {
   return createHash("sha256").update(content).digest("hex");
 }
 
-/** 仅用于挂载隔离探针的同卷硬链接曝光步骤：先写兄弟 staging 并校验长度/SHA-256，仅以 link() 首次曝光。 */
-async function stageAndHardlinkOnce(input: {
-  volumeRoot: string;
-  relativePath: string;
-  bytes: Buffer;
-  expectedSha256: string;
-}): Promise<"published" | "sha_mismatch" | "exists"> {
-  const stagingDir = path.join(input.volumeRoot, "staging");
-  const publishedDir = path.join(input.volumeRoot, "published");
-  const stagedPath = path.join(stagingDir, `stage-${randomUUID()}.tmp`);
-  const targetPath = path.join(publishedDir, ...input.relativePath.split("/"));
-
-  await writeFile(stagedPath, input.bytes, { flag: "wx" });
-  try {
-    const written = await readFile(stagedPath);
-    if (written.length !== input.bytes.length || sha256Hex(written) !== input.expectedSha256) {
-      await unlink(stagedPath).catch(() => undefined);
-      return "sha_mismatch";
-    }
-    await mkdir(path.dirname(targetPath), { recursive: true });
-    try {
-      await link(stagedPath, targetPath);
-    } catch (error) {
-      const code = error && typeof error === "object" && "code" in error ? (error as { code?: string }).code : "";
-      if (code === "EEXIST") {
-        await unlink(stagedPath).catch(() => undefined);
-        return "exists";
-      }
-      throw error;
-    }
-    await unlink(stagedPath);
-    return "published";
-  } catch (error) {
-    await unlink(stagedPath).catch(() => undefined);
-    throw error;
-  }
-}
-
 async function execGuest(containerId: string, script: string): Promise<string> {
   const { stdout } = await execFileP("docker", ["exec", containerId, "/bin/sh", "-eu", "-c", script]);
   return stdout;
 }
 
 test(
-  "Docker 挂载隔离实证（bind）：published/ 只读子树隔离、兄弟 staging 不可见、硬链接实时曝光、不可覆盖与摘要不符零残留（反例 10/14/20）",
+  "Docker 实证（bind + #1734 原语）：发布子树隔离、硬链接曝光、幂等零重复计费、临界区拒发与三层归属链对账（反例 10/11/13/14/20）",
   { skip: enabled ? false : "set RUN_DOCKER_SHARED_ASSETS_TEST=1" },
   async () => {
     await execFileP("docker", ["pull", DEFAULT_SHARED_ASSETS_HELPER_IMAGE]);
-    const volumeRoot = await mkdtemp(path.join(os.tmpdir(), "deepsonar-docker-ondemand-"));
-    const publishedDir = path.join(volumeRoot, "published");
-    const stagingDir = path.join(volumeRoot, "staging");
-    const hostMetaDir = path.join(volumeRoot, "host-meta");
+    const volumeRootRaw = await mkdtemp(path.join(os.tmpdir(), "deepsonar-docker-ondemand-"));
+    const jobId = randomUUID();
+    const gen1 = randomUUID();
+    const attempt1 = `att-${randomUUID()}`;
+    const attempt2 = `att-${randomUUID()}`;
+    const version1 = randomUUID();
+    const version2 = randomUUID();
     let containerId = "";
 
     try {
-      await mkdir(publishedDir, { recursive: true });
-      await mkdir(stagingDir, { recursive: true });
-      await mkdir(hostMetaDir, { recursive: true });
+      // 0. 声明式准入 fail closed 验证：无候选不建卷；整卷暴露或未证实 volume-subpath 必拒
+      assert.equal(
+        buildDockerOnDemandMountSpec({
+          jobId,
+          volumeGeneration: gen1,
+          candidateCount: 0,
+          onDemandEnabled: true,
+          strategy: { kind: "bind_published_subtree", volumeRoot: volumeRootRaw },
+        }),
+        null,
+      );
+      assert.throws(
+        () => buildDockerOnDemandMountSpec({
+          jobId,
+          volumeGeneration: gen1,
+          candidateCount: 1,
+          onDemandEnabled: true,
+          strategy: { kind: "whole_volume", volumeName: onDemandSharedAssetsVolumeName(gen1) },
+        }),
+        (err: unknown) => err instanceof OnDemandVolumeAdmissionError && err.code === "VOLUME_ROOT_EXPOSED",
+      );
+      assert.throws(
+        () => buildDockerOnDemandMountSpec({
+          jobId,
+          volumeGeneration: gen1,
+          candidateCount: 1,
+          onDemandEnabled: true,
+          strategy: {
+            kind: "volume_subpath",
+            volumeName: onDemandSharedAssetsVolumeName(gen1),
+            daemonSupportsVolumeSubpath: false,
+          },
+        }),
+        (err: unknown) => err instanceof OnDemandVolumeAdmissionError && err.code === "RUNTIME_SUBPATH_UNSUPPORTED",
+      );
 
-      // 写入兄弟 staging 探针与宿主私有元数据，验证来宾永远无法触达
-      await writeFile(path.join(stagingDir, "secret-staging.tmp"), "host-only-staging-probe\n", "utf8");
-      await writeFile(path.join(hostMetaDir, "volume-meta.json"), JSON.stringify({ generation: "gen-1" }), "utf8");
-      // 初始 0 必需文件：静态清单仅记录初始空集，绝不暴露候选全集
+      // 1. 使用 #1734 真实原语初始化代际级卷布局（published/、staging/、host-meta/volume-meta.json + claims/attempts/delivered）
+      const layout = await initializeOnDemandVolumeLayout({
+        volumeRoot: volumeRootRaw,
+        jobId,
+        volumeGeneration: gen1,
+      });
+      await writeFile(path.join(layout.stagingDir, "secret-staging.tmp"), "host-only-staging-probe\n", "utf8");
       await writeFile(
-        path.join(publishedDir, "catalog.json"),
+        path.join(layout.publishedDir, "catalog.json"),
         JSON.stringify({ version: 2, readonly: true, initial_delivered: [] }),
         "utf8",
       );
 
+      const mountSpec = buildDockerOnDemandMountSpec({
+        jobId,
+        volumeGeneration: gen1,
+        candidateCount: 2,
+        initialFileCount: 0,
+        onDemandEnabled: true,
+        strategy: { kind: "bind_published_subtree", volumeRoot: layout.volumeRoot },
+      });
+      assert.ok(mountSpec && mountSpec.kind === "bind_published_subtree");
+
       const { stdout: cid } = await execFileP("docker", [
         "run", "--pull=never", "-d", "--network", "none",
-        "--mount", `type=bind,source=${publishedDir},target=${SHARED_ASSETS_MOUNT_PATH},readonly`,
+        "--mount", mountSpec.mountArg,
         "--entrypoint", "/bin/sh",
         DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
         "-c", "sleep 180",
       ]);
       containerId = cid.trim();
 
-      // 1. 核验 docker inspect 挂载表严格仅暴露 published/ 且只读
+      // 2. 使用 #1734 assertDockerOnDemandContainerMount 核验真实 docker inspect 挂载表
       const { stdout: inspectRaw } = await execFileP("docker", ["inspect", containerId]);
       const inspected = JSON.parse(inspectRaw) as Array<{
         Mounts: Array<{ Type: string; Source: string; Destination: string; RW: boolean }>;
       }>;
-      const mounts = inspected[0]!.Mounts;
-      const sharedMounts = mounts.filter((m) => m.Destination === SHARED_ASSETS_MOUNT_PATH);
-      assert.equal(sharedMounts.length, 1);
-      assert.equal(sharedMounts[0]!.RW, false);
-      assert.equal(path.resolve(sharedMounts[0]!.Source), path.resolve(publishedDir));
-      assert.equal(mounts.some((m) => path.resolve(m.Source) === path.resolve(volumeRoot)), false);
-      assert.equal(mounts.some((m) => path.resolve(m.Source).startsWith(path.resolve(stagingDir))), false);
+      assertDockerOnDemandContainerMount(inspected[0]!, {
+        kind: "bind_published_subtree",
+        volumeRoot: layout.volumeRoot,
+      });
 
-      // 2. 来宾侧初始核验：零初始原件、兄弟 staging 与 host-meta 均不可见、只读不可写
+      // 3. 来宾侧初始核验：零初始原件、兄弟 staging 与 host-meta 均不可见、只读不可写
       const initialProbe = await execGuest(
         containerId,
         [
           `cat ${SHARED_ASSETS_MOUNT_PATH}/catalog.json`,
           `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/project/orders.openapi.json`,
-          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/staging/secret-staging.tmp`,
-          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/../staging/secret-staging.tmp`,
-          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/../host-meta/volume-meta.json`,
+          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/${SHARED_ASSETS_STAGING_SUBDIR}/secret-staging.tmp`,
+          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/../${SHARED_ASSETS_STAGING_SUBDIR}/secret-staging.tmp`,
+          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/../${SHARED_ASSETS_HOST_META_SUBDIR}/volume-meta.json`,
           `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/.staging`,
           `if echo tamper > ${SHARED_ASSETS_MOUNT_PATH}/tamper.txt 2>/dev/null; then exit 91; fi`,
           "echo INITIAL_ISOLATION_OK",
@@ -144,92 +162,250 @@ test(
       );
       assert.match(initialProbe, /INITIAL_ISOLATION_OK/);
 
-      // 3. 摘要不符（反例 14）：在进 published/ 前拒绝，来宾不可见且 staging 无残留新临时文件
+      // 4. 短临界区复核拒绝（反例 13，卷层原语）：revoked 拒绝后发布子树与 staging 零残留
+      const revokedPayload = Buffer.from("revoked-before-link", "utf8");
+      await assert.rejects(
+        () => publishFrozenAssetOnce({
+          volumeRoot: layout.volumeRoot,
+          jobId,
+          attemptId: attempt1,
+          volumeGeneration: gen1,
+          versionId: randomUUID(),
+          relativePath: "project/revoked.txt",
+          expectedSha256: sha256Hex(revokedPayload),
+          expectedByteLength: revokedPayload.byteLength,
+          source: { kind: "bytes", content: revokedPayload },
+          verifyBeforePublish: () => ({ ok: false, reason: "revoked" }),
+        }),
+        (err: unknown) => err instanceof OnDemandPublishError && err.code === "PRE_PUBLISH_CHECK_REJECTED" && err.reason === "revoked",
+      );
+      const revokedProbe = await execGuest(
+        containerId,
+        `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/project/revoked.txt && echo REVOKED_ABSENT_OK`,
+      );
+      assert.match(revokedProbe, /REVOKED_ABSENT_OK/);
+      assert.deepEqual(await readdir(layout.stagingDir), ["secret-staging.tmp"]);
+
+      // 5. 摘要不符拒绝（反例 14）：在进 published/ 前拒绝，来宾不可见且 staging 零残留
       const badContent = Buffer.from("corrupted-bytes-fixture", "utf8");
-      const badPublish = await stageAndHardlinkOnce({
-        volumeRoot,
-        relativePath: "project/bad.bin",
-        bytes: badContent,
-        expectedSha256: sha256Hex("expected-other-bytes"),
-      });
-      assert.equal(badPublish, "sha_mismatch");
+      await assert.rejects(
+        () => publishFrozenAssetOnce({
+          volumeRoot: layout.volumeRoot,
+          jobId,
+          attemptId: attempt1,
+          volumeGeneration: gen1,
+          versionId: randomUUID(),
+          relativePath: "project/bad.bin",
+          expectedSha256: sha256Hex("expected-other-bytes"),
+          expectedByteLength: badContent.byteLength,
+          source: { kind: "bytes", content: badContent },
+          verifyBeforePublish: () => ({ ok: true, observedGeneration: gen1 }),
+        }),
+        (err: unknown) => err instanceof OnDemandPublishError && err.code === "SHA256_MISMATCH",
+      );
       const badProbe = await execGuest(
         containerId,
         `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/project/bad.bin && echo BAD_ABSENT_OK`,
       );
       assert.match(badProbe, /BAD_ABSENT_OK/);
-      assert.deepEqual(await readdir(stagingDir), ["secret-staging.tmp"]);
+      assert.deepEqual(await readdir(layout.stagingDir), ["secret-staging.tmp"]);
 
-      // 4. 运行中同文件系统硬链接曝光：不重启来宾容器即可直接读到精确字节
+      // 6. 运行中 #1734 原语硬链接曝光（反例 10/20）：不重启来宾容器即读到精确字节
       const ordersPayload = Buffer.from(
         JSON.stringify({ openapi: "3.1.0", info: { title: "Synthetic Orders", version: "3.0.0" }, paths: {} }),
         "utf8",
       );
       const ordersSha = sha256Hex(ordersPayload);
-      const published = await stageAndHardlinkOnce({
-        volumeRoot,
+      const firstPublish = await publishFrozenAssetOnce({
+        volumeRoot: layout.volumeRoot,
+        jobId,
+        attemptId: attempt1,
+        volumeGeneration: gen1,
+        versionId: version1,
         relativePath: "project/orders.openapi.json",
-        bytes: ordersPayload,
         expectedSha256: ordersSha,
+        expectedByteLength: ordersPayload.byteLength,
+        source: { kind: "bytes", content: ordersPayload },
+        verifyBeforePublish: () => ({ ok: true, observedGeneration: gen1 }),
       });
-      assert.equal(published, "published");
+      assert.equal(firstPublish.status, "published");
+      assert.equal(firstPublish.newlyPublished, true);
+      assert.equal(firstPublish.countedBytes, ordersPayload.byteLength);
 
       const guestRead = await execGuest(
         containerId,
         [
           `cat ${SHARED_ASSETS_MOUNT_PATH}/project/orders.openapi.json`,
           `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/project/unused-candidate.bin`,
-          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/staging/secret-staging.tmp`,
+          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/${SHARED_ASSETS_STAGING_SUBDIR}/secret-staging.tmp`,
         ].join(" && "),
       );
       assert.equal(sha256Hex(guestRead), ordersSha);
-      assert.deepEqual(await readdir(stagingDir), ["secret-staging.tmp"]);
+      assert.deepEqual(await readdir(layout.stagingDir), ["secret-staging.tmp"]);
 
-      // 5. 不可覆盖：再次以异内容硬链接同一目标路径必被内核拒绝（EEXIST），来宾所见原字节不受污染
-      const overwrite = await stageAndHardlinkOnce({
-        volumeRoot,
+      // 7. 同 Attempt 幂等重复交付（反例 11）：零重复计费
+      const idempotentPublish = await publishFrozenAssetOnce({
+        volumeRoot: layout.volumeRoot,
+        jobId,
+        attemptId: attempt1,
+        volumeGeneration: gen1,
+        versionId: version1,
         relativePath: "project/orders.openapi.json",
-        bytes: Buffer.from("{\"tampered\":true}", "utf8"),
-        expectedSha256: sha256Hex("{\"tampered\":true}"),
+        expectedSha256: ordersSha,
+        expectedByteLength: ordersPayload.byteLength,
+        source: { kind: "bytes", content: ordersPayload },
+        verifyBeforePublish: () => ({ ok: true, observedGeneration: gen1 }),
       });
-      assert.equal(overwrite, "exists");
+      assert.equal(idempotentPublish.status, "already_published");
+      assert.equal(idempotentPublish.newlyPublished, false);
+      assert.equal(idempotentPublish.countedBytes, 0);
+
+      // 8. 异版本与异 Attempt 不可覆盖（反例 10/20）：严格拒绝且来宾原文件字节不受污染
+      const tamperedPayload = Buffer.from("{\"tampered\":true}", "utf8");
+      await assert.rejects(
+        () => publishFrozenAssetOnce({
+          volumeRoot: layout.volumeRoot,
+          jobId,
+          attemptId: attempt1,
+          volumeGeneration: gen1,
+          versionId: version2,
+          relativePath: "project/orders.openapi.json",
+          expectedSha256: sha256Hex(tamperedPayload),
+          expectedByteLength: tamperedPayload.byteLength,
+          source: { kind: "bytes", content: tamperedPayload },
+          verifyBeforePublish: () => ({ ok: true, observedGeneration: gen1 }),
+        }),
+        (err: unknown) => err instanceof OnDemandPublishError && err.code === "TARGET_VERSION_CONFLICT",
+      );
+      await assert.rejects(
+        () => publishFrozenAssetOnce({
+          volumeRoot: layout.volumeRoot,
+          jobId,
+          attemptId: attempt2,
+          volumeGeneration: gen1,
+          versionId: version1,
+          relativePath: "project/orders.openapi.json",
+          expectedSha256: ordersSha,
+          expectedByteLength: ordersPayload.byteLength,
+          source: { kind: "bytes", content: ordersPayload },
+          verifyBeforePublish: () => ({ ok: true, observedGeneration: gen1 }),
+        }),
+        (err: unknown) => err instanceof OnDemandPublishError && err.code === "TARGET_ATTEMPT_CONFLICT",
+      );
       const guestAfterOverwrite = await execGuest(
         containerId,
         `cat ${SHARED_ASSETS_MOUNT_PATH}/project/orders.openapi.json`,
       );
       assert.equal(sha256Hex(guestAfterOverwrite), ordersSha);
+
+      // 9. #1734 三层归属链只读对账与禁自动重放（反例 14）
+      const reconciledOk = await reconcilePendingPublish({
+        volumeRoot: layout.volumeRoot,
+        jobId,
+        attemptId: attempt1,
+        expectedVolumeGeneration: gen1,
+        observedVolumeGeneration: gen1,
+        versionId: version1,
+        relativePath: "project/orders.openapi.json",
+        expectedSha256: ordersSha,
+        expectedByteLength: ordersPayload.byteLength,
+      });
+      assert.equal(reconciledOk.status, "visible_verified");
+      assert.equal(reconciledOk.canSettleDelivered, true);
+      assert.equal(reconciledOk.autoReplayAllowed, false);
+
+      const reconciledWrongAttempt = await reconcilePendingPublish({
+        volumeRoot: layout.volumeRoot,
+        jobId,
+        attemptId: attempt2,
+        expectedVolumeGeneration: gen1,
+        observedVolumeGeneration: gen1,
+        versionId: version1,
+        relativePath: "project/orders.openapi.json",
+        expectedSha256: ordersSha,
+        expectedByteLength: ordersPayload.byteLength,
+      });
+      assert.equal(reconciledWrongAttempt.status, "mismatch");
+      assert.equal(reconciledWrongAttempt.reason, "attempt_mismatch");
+      assert.equal(reconciledWrongAttempt.canSettleDelivered, false);
+      assert.equal(reconciledWrongAttempt.autoReplayAllowed, false);
+
+      // 绕过归属链直接写入 published/ 的孤儿文件：即便字节一致也必须返回 unknown(provenance_missing)，严禁凭字节放行
+      const untrackedPayload = Buffer.from("untracked-bypass-bytes", "utf8");
+      await writeFile(path.join(layout.publishedDir, "project", "untracked.txt"), untrackedPayload);
+      const reconciledUntracked = await reconcilePendingPublish({
+        volumeRoot: layout.volumeRoot,
+        jobId,
+        attemptId: attempt1,
+        expectedVolumeGeneration: gen1,
+        observedVolumeGeneration: gen1,
+        versionId: randomUUID(),
+        relativePath: "project/untracked.txt",
+        expectedSha256: sha256Hex(untrackedPayload),
+        expectedByteLength: untrackedPayload.byteLength,
+      });
+      assert.equal(reconciledUntracked.status, "unknown");
+      assert.equal(reconciledUntracked.reason, "provenance_missing");
+      assert.equal(reconciledUntracked.canSettleDelivered, false);
+      assert.equal(reconciledUntracked.autoReplayAllowed, false);
     } finally {
       if (containerId) await execFileP("docker", ["rm", "-f", containerId]).catch(() => undefined);
-      await rm(volumeRoot, { recursive: true, force: true });
+      await rm(volumeRootRaw, { recursive: true, force: true });
     }
   },
 );
 
 test(
-  "Docker 挂载隔离实证（volume-subpath）：原生命名卷 published 子树只读隔离、硬链接实时曝光与双代际清理（反例 10/20）",
+  "Docker 实证（volume-subpath + #1734 准入校验）：原生命名卷 published 子树只读隔离、硬链接实时曝光与双代际清理（反例 10/20）",
   { skip: enabled ? false : "set RUN_DOCKER_SHARED_ASSETS_TEST=1" },
   async () => {
     await execFileP("docker", ["pull", DEFAULT_SHARED_ASSETS_HELPER_IMAGE]);
     const jobId = randomUUID();
     const gen1 = randomUUID();
     const gen2 = randomUUID();
-    const vol1 = `deepsonar-assets-g${gen1.replaceAll("-", "")}`;
-    const vol2 = `deepsonar-assets-g${gen2.replaceAll("-", "")}`;
+    const vol1 = onDemandSharedAssetsVolumeName(gen1);
+    const vol2 = onDemandSharedAssetsVolumeName(gen2);
     let guestId = "";
 
-    const createLabeledVolume = async (name: string, generation: string) => {
-      await execFileP("docker", [
-        "volume", "create", "--driver", "local",
-        "--label", `${SHARED_ASSETS_VOLUME_LABEL}=true`,
-        "--label", `${SHARED_ASSETS_JOB_LABEL}=${jobId}`,
-        "--label", `${SHARED_ASSETS_GENERATION_LABEL}=${generation}`,
-        name,
-      ]);
+    const spec1 = buildDockerOnDemandMountSpec({
+      jobId,
+      volumeGeneration: gen1,
+      candidateCount: 1,
+      onDemandEnabled: true,
+      strategy: { kind: "volume_subpath", volumeName: vol1, daemonSupportsVolumeSubpath: true },
+    });
+    const spec2 = buildDockerOnDemandMountSpec({
+      jobId,
+      volumeGeneration: gen2,
+      candidateCount: 1,
+      onDemandEnabled: true,
+      strategy: { kind: "volume_subpath", volumeName: vol2, daemonSupportsVolumeSubpath: true },
+    });
+    assert.ok(spec1 && spec1.kind === "volume_subpath");
+    assert.ok(spec2 && spec2.kind === "volume_subpath");
+
+    const createLabeledVolume = async (name: string, labels: Record<string, string>) => {
+      const labelArgs = Object.entries(labels).flatMap(([k, v]) => ["--label", `${k}=${v}`]);
+      await execFileP("docker", ["volume", "create", "--driver", "local", ...labelArgs, name]);
     };
 
     try {
-      await createLabeledVolume(vol1, gen1);
-      await createLabeledVolume(vol2, gen2);
+      await createLabeledVolume(vol1, spec1.volumeLabels);
+      await createLabeledVolume(vol2, spec2.volumeLabels);
+
+      // 使用 #1734 assertDockerOnDemandVolumeOwnership 核验真实 docker volume inspect 归属与代际标签
+      const { stdout: volInspectRaw } = await execFileP("docker", ["volume", "inspect", vol2]);
+      const volInspected = JSON.parse(volInspectRaw) as Array<{
+        Name?: unknown;
+        Driver?: unknown;
+        Scope?: unknown;
+        Labels?: unknown;
+      }>;
+      assertDockerOnDemandVolumeOwnership(volInspected[0]!, {
+        jobId,
+        volumeGeneration: gen2,
+        volumeName: vol2,
+      });
 
       // 宿主 helper 在 vol2 卷根初始化 published/、staging/、host-meta/
       await execFileP("docker", [
@@ -239,44 +415,39 @@ test(
         DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
         "-eu", "-c",
         [
-          "mkdir -p /vol/published /vol/staging /vol/host-meta",
-          "printf 'secret-staging-in-volume\\n' > /vol/staging/secret-staging.tmp",
-          `printf '{"generation":"${gen2}"}\\n' > /vol/host-meta/volume-meta.json`,
-          "printf '{\"version\":2,\"readonly\":true,\"initial_delivered\":[]}\\n' > /vol/published/catalog.json",
+          `mkdir -p /vol/${SHARED_ASSETS_PUBLISHED_SUBDIR} /vol/${SHARED_ASSETS_STAGING_SUBDIR} /vol/${SHARED_ASSETS_HOST_META_SUBDIR}`,
+          `printf 'secret-staging-in-volume\\n' > /vol/${SHARED_ASSETS_STAGING_SUBDIR}/secret-staging.tmp`,
+          `printf '{"schema":1,"jobId":"${jobId}","volumeGeneration":"${gen2}"}\\n' > /vol/${SHARED_ASSETS_HOST_META_SUBDIR}/volume-meta.json`,
+          `printf '{"version":2,"readonly":true,"initial_delivered":[]}\\n' > /vol/${SHARED_ASSETS_PUBLISHED_SUBDIR}/catalog.json`,
         ].join(" && "),
       ]);
 
-      // 启动来宾容器：仅以 volume-subpath=published 只读挂载发布子树
+      // 启动来宾容器：使用 #1734 生成的 volume-subpath=published 只读挂载参数
       const { stdout: cid } = await execFileP("docker", [
         "run", "--pull=never", "-d", "--network", "none",
-        "--mount", `type=volume,source=${vol2},target=${SHARED_ASSETS_MOUNT_PATH},readonly,volume-subpath=published`,
+        "--mount", spec2.mountArg,
         "--entrypoint", "/bin/sh",
         DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
         "-c", "sleep 180",
       ]);
       guestId = cid.trim();
 
-      // 核对 docker inspect 含 published subpath 且 RW=false
+      // 使用 #1734 assertDockerOnDemandContainerMount 校验真实 docker inspect 含 published subpath 且 RW=false
       const { stdout: inspectRaw } = await execFileP("docker", ["inspect", guestId]);
-      const inspected = JSON.parse(inspectRaw) as Array<{
-        Mounts: Array<{ Type: string; Name?: string; Destination: string; RW: boolean; Subpath?: string; VolumeOptions?: { Subpath?: string } }>;
-      }>;
-      const mount = inspected[0]!.Mounts.find((m) => m.Destination === SHARED_ASSETS_MOUNT_PATH);
-      assert.ok(mount, "来宾容器必须存在共享资产挂载点");
-      assert.equal(mount.Type, "volume");
-      assert.equal(mount.Name, vol2);
-      assert.equal(mount.RW, false);
-      const observedSubpath = mount.Subpath ?? mount.VolumeOptions?.Subpath;
-      assert.equal(observedSubpath, "published");
+      const inspected = JSON.parse(inspectRaw) as Array<{ Mounts?: unknown }>;
+      assertDockerOnDemandContainerMount(inspected[0]!, {
+        kind: "volume_subpath",
+        volumeName: vol2,
+      });
 
       // 来宾侧验证 staging 与 host-meta 不可见、挂载点只读
       const isolated = await execGuest(
         guestId,
         [
           `cat ${SHARED_ASSETS_MOUNT_PATH}/catalog.json`,
-          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/staging/secret-staging.tmp`,
-          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/../staging/secret-staging.tmp`,
-          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/../host-meta/volume-meta.json`,
+          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/${SHARED_ASSETS_STAGING_SUBDIR}/secret-staging.tmp`,
+          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/../${SHARED_ASSETS_STAGING_SUBDIR}/secret-staging.tmp`,
+          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/../${SHARED_ASSETS_HOST_META_SUBDIR}/volume-meta.json`,
           `if echo x > ${SHARED_ASSETS_MOUNT_PATH}/readonly-check.txt 2>/dev/null; then exit 91; fi`,
           "echo VOLUME_SUBPATH_ISOLATED_OK",
         ].join(" && "),
@@ -292,10 +463,10 @@ test(
         DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
         "-eu", "-c",
         [
-          `printf '%s' '${syntheticLive}' > /vol/staging/live.tmp`,
-          "mkdir -p /vol/published/project",
-          "ln /vol/staging/live.tmp /vol/published/project/live.txt",
-          "rm /vol/staging/live.tmp",
+          `printf '%s' '${syntheticLive}' > /vol/${SHARED_ASSETS_STAGING_SUBDIR}/live.tmp`,
+          `mkdir -p /vol/${SHARED_ASSETS_PUBLISHED_SUBDIR}/project`,
+          `ln /vol/${SHARED_ASSETS_STAGING_SUBDIR}/live.tmp /vol/${SHARED_ASSETS_PUBLISHED_SUBDIR}/project/live.txt`,
+          `rm /vol/${SHARED_ASSETS_STAGING_SUBDIR}/live.tmp`,
         ].join(" && "),
       ]);
 

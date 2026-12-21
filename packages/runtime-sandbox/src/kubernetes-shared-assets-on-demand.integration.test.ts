@@ -1,15 +1,17 @@
 /**
  * 提案 #1668 反例 10 / 20 与 ADR-0033 §7：
- * 真实 Kubernetes（GitHub Actions 单节点 kind 集群）下的「发布子树只读挂载隔离与来宾首次可见性」实证（mount-isolation probe）。
+ * 真实 Kubernetes（GitHub Actions 单节点 kind 集群）下的「发布子树只读挂载隔离与来宾首次可见性」实证。
  *
  * 诚实范围边界：
- * - 本测试验证真实 kind 集群中带受管/Job/代际标签的 PVC、同节点宿主 seeder Pod 与来宾 Pod
- *   （`subPath: published` + `readOnly: true` 挂载 `/workspace/.deepsonar/shared`）的隔离语义：
- *   兄弟 `staging/` 与 `host-meta/` 在来宾 Pod 内不可见、挂载点只读不可写、不重启来宾 Pod 下同 PVC 硬链接
- *   实时首次曝光与不可覆盖，以及双代际 PVC 隔离与重复幂等清理；
- * - 本测试不以局部布尔量或静态断言冒充 `#1734` 三层归属链（`publishFrozenAssetOnce` /
- *   `reconcilePendingPublish`）与阶段 C 数据库撤权事务交错验收；真实交付原语、授权撤权交错与
- *   `job_attempt_effects` 禁重放对账待 `#1734` 与阶段 C PR 合入 `main` 后并网实证。
+ * - 本测试直接调用已合入 main 的 `#1734` Kubernetes 准入原语（`onDemandSharedAssetsVolumeName`、
+ *   `buildKubernetesOnDemandMountSpec`、`assertKubernetesOnDemandPodMount`），验证真实 kind 集群中
+ *   带受管/Job/代际标签的 PVC、同节点宿主 seeder Pod 与来宾 Pod（`subPath: published` + `readOnly: true`
+ *   挂载 `/workspace/.deepsonar/shared`）的隔离语义：未证实 `subPath` 能力时 fail closed 拒绝、真实集群
+ *   Pod/PVC JSON 通过 `assertKubernetesOnDemandPodMount` 校验、兄弟 `staging/` 与 `host-meta/` 在来宾 Pod
+ *   内不可见、挂载点只读不可写、不重启来宾 Pod 下同 PVC 硬链接实时首次曝光与不可覆盖，以及双代际 PVC 隔离与
+ *   重复幂等清理；
+ * - Scheduler 控制面 `request_shared_asset` 授权撤权交错与 `job_attempt_effects` 禁重放对账待阶段 C
+ *   控制面 PR（#1739）合入 `main` 后并网实证；生产多节点存储类与 S3 慢存储另须独立生产前环境取得证据。
  *
  * 运行前提：RUN_K8S_SHARED_ASSETS_TEST=1 且 KUBECONFIG 指向真实 Kubernetes（kind）集群。
  */
@@ -22,15 +24,17 @@ import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { readDefaultStorageClass } from "./kubernetes-shared-assets-volume.js";
+import { DEFAULT_SHARED_ASSETS_HELPER_IMAGE } from "./shared-assets-volume.js";
+import { SHARED_ASSETS_JOB_LABEL, SHARED_ASSETS_MOUNT_PATH } from "./runtime-shared.js";
 import {
-  DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
-  SHARED_ASSETS_GENERATION_LABEL,
-} from "./shared-assets-volume.js";
-import {
-  SHARED_ASSETS_JOB_LABEL,
-  SHARED_ASSETS_MOUNT_PATH,
-  SHARED_ASSETS_VOLUME_LABEL,
-} from "./runtime-shared.js";
+  OnDemandVolumeAdmissionError,
+  SHARED_ASSETS_HOST_META_SUBDIR,
+  SHARED_ASSETS_PUBLISHED_SUBDIR,
+  SHARED_ASSETS_STAGING_SUBDIR,
+  assertKubernetesOnDemandPodMount,
+  buildKubernetesOnDemandMountSpec,
+  onDemandSharedAssetsVolumeName,
+} from "./shared-assets-on-demand-volume.js";
 
 const execFileP = promisify(execFile);
 const enabled = process.env.RUN_K8S_SHARED_ASSETS_TEST === "1";
@@ -77,7 +81,7 @@ async function execPod(namespace: string, podName: string, script: string): Prom
 }
 
 test(
-  "Kubernetes(kind) 挂载隔离实证：subPath=published 只读隔离、兄弟 staging 不可见、硬链接实时曝光、不可覆盖与双代际 PVC 清理（反例 10/20）",
+  "Kubernetes(kind) 实证（#1734 准入原语）：subPath=published 只读隔离、兄弟 staging 不可见、硬链接曝光与双代际 PVC 清理（反例 10/20）",
   { skip: enabled ? false : "set RUN_K8S_SHARED_ASSETS_TEST=1" },
   async () => {
     const tempDir = await mkdtemp(path.join(os.tmpdir(), "deepsonar-k8s-ondemand-"));
@@ -86,10 +90,49 @@ test(
     const jobId = randomUUID();
     const gen1 = randomUUID();
     const gen2 = randomUUID();
-    const pvc1 = `deepsonar-assets-g${gen1.replaceAll("-", "")}`;
-    const pvc2 = `deepsonar-assets-g${gen2.replaceAll("-", "")}`;
+    const pvc1 = onDemandSharedAssetsVolumeName(gen1);
+    const pvc2 = onDemandSharedAssetsVolumeName(gen2);
     const seederPod = `seeder-${shortId}`;
     const guestPod = `guest-${shortId}`;
+
+    // 0. 声明式准入 fail closed 校验：无候选不建 PVC；未证实 subPath 支持必拒
+    assert.equal(
+      buildKubernetesOnDemandMountSpec({
+        jobId,
+        volumeGeneration: gen2,
+        candidateCount: 0,
+        onDemandEnabled: true,
+        runtimeSupportsSubPath: true,
+      }),
+      null,
+    );
+    assert.throws(
+      () => buildKubernetesOnDemandMountSpec({
+        jobId,
+        volumeGeneration: gen2,
+        candidateCount: 1,
+        onDemandEnabled: true,
+        runtimeSupportsSubPath: false,
+      }),
+      (err: unknown) => err instanceof OnDemandVolumeAdmissionError && err.code === "RUNTIME_SUBPATH_UNSUPPORTED",
+    );
+
+    const mountSpec1 = buildKubernetesOnDemandMountSpec({
+      jobId,
+      volumeGeneration: gen1,
+      candidateCount: 1,
+      onDemandEnabled: true,
+      runtimeSupportsSubPath: true,
+    });
+    const mountSpec2 = buildKubernetesOnDemandMountSpec({
+      jobId,
+      volumeGeneration: gen2,
+      candidateCount: 2,
+      initialFileCount: 0,
+      onDemandEnabled: true,
+      runtimeSupportsSubPath: true,
+    });
+    assert.ok(mountSpec1 && mountSpec2);
 
     try {
       const storageClasses = JSON.parse(await kubectl(["get", "storageclass", "-o", "json"])) as unknown;
@@ -97,11 +140,14 @@ test(
 
       await kubectl(["create", "namespace", namespace]);
 
-      // 1. 创建两代受管 PVC（带完整受管/Job/代际标签）
-      for (const [pvcName, generation] of [
-        [pvc1, gen1],
-        [pvc2, gen2],
+      // 1. 创建两代受管 PVC（直接使用 #1734 生成的受管/Job/代际标签）
+      for (const [pvcName, labels] of [
+        [pvc1, mountSpec1.pvcLabels],
+        [pvc2, mountSpec2.pvcLabels],
       ] as const) {
+        const labelYaml = Object.entries(labels)
+          .map(([key, value]) => `    ${key}: "${value}"`)
+          .join("\n");
         await applyYaml(
           tempDir,
           `${pvcName}.yaml`,
@@ -111,9 +157,7 @@ metadata:
   name: ${pvcName}
   namespace: ${namespace}
   labels:
-    ${SHARED_ASSETS_VOLUME_LABEL}: "true"
-    ${SHARED_ASSETS_JOB_LABEL}: "${jobId}"
-    ${SHARED_ASSETS_GENERATION_LABEL}: "${generation}"
+${labelYaml}
 spec:
   accessModes: [ReadWriteOnce]
   storageClassName: ${storageClassName}
@@ -155,14 +199,14 @@ spec:
         namespace,
         seederPod,
         [
-          "mkdir -p /vol/published /vol/staging /vol/host-meta",
-          "printf 'host-only-k8s-staging-probe\\n' > /vol/staging/secret-staging.tmp",
-          `printf '{"schema":1,"jobId":"${jobId}","volumeGeneration":"${gen2}"}\\n' > /vol/host-meta/volume-meta.json`,
-          "printf '{\"version\":2,\"readonly\":true,\"initial_delivered\":[]}\\n' > /vol/published/catalog.json",
+          `mkdir -p /vol/${SHARED_ASSETS_PUBLISHED_SUBDIR} /vol/${SHARED_ASSETS_STAGING_SUBDIR} /vol/${SHARED_ASSETS_HOST_META_SUBDIR}`,
+          `printf 'host-only-k8s-staging-probe\\n' > /vol/${SHARED_ASSETS_STAGING_SUBDIR}/secret-staging.tmp`,
+          `printf '{"schema":1,"jobId":"${jobId}","volumeGeneration":"${gen2}"}\\n' > /vol/${SHARED_ASSETS_HOST_META_SUBDIR}/volume-meta.json`,
+          `printf '{"version":2,"readonly":true,"initial_delivered":[]}\\n' > /vol/${SHARED_ASSETS_PUBLISHED_SUBDIR}/catalog.json`,
         ].join(" && "),
       );
 
-      // 3. 在同一节点启动来宾 Pod：严格通过 subPath=published + readOnly=true 挂载至 /workspace/.deepsonar/shared
+      // 3. 在同一节点启动来宾 Pod：直接使用 #1734 生成的 volume 与 volumeMount（subPath=published + readOnly=true）
       await applyYaml(
         tempDir,
         `${guestPod}.yaml`,
@@ -180,37 +224,58 @@ spec:
       imagePullPolicy: IfNotPresent
       command: ["/bin/sh", "-c", "sleep 300"]
       volumeMounts:
-        - name: shared-assets
-          mountPath: ${SHARED_ASSETS_MOUNT_PATH}
-          subPath: published
-          readOnly: true
+        - name: ${mountSpec2.volumeMount.name}
+          mountPath: ${mountSpec2.volumeMount.mountPath}
+          subPath: ${mountSpec2.volumeMount.subPath}
+          readOnly: ${mountSpec2.volumeMount.readOnly}
   volumes:
-    - name: shared-assets
+    - name: ${mountSpec2.volume.name}
       persistentVolumeClaim:
-        claimName: ${pvc2}
-        readOnly: true
+        claimName: ${mountSpec2.volume.persistentVolumeClaim.claimName}
+        readOnly: ${mountSpec2.volume.persistentVolumeClaim.readOnly}
 `,
       );
       await waitPodRunning(namespace, guestPod);
 
-      // 核对集群实际 Pod 挂载规范满足 ADR-0033 §7.1
-      const guestSpec = JSON.parse(await kubectl(["get", "pod", guestPod, "-n", namespace, "-o", "json"])) as {
-        spec: {
-          containers: Array<{
-            volumeMounts: Array<{ name: string; mountPath: string; subPath?: string; readOnly?: boolean }>;
-          }>;
-          volumes: Array<{ name: string; persistentVolumeClaim?: { claimName: string; readOnly?: boolean } }>;
-        };
-      };
-      const sharedMounts = guestSpec.spec.containers[0]!.volumeMounts.filter(
-        (m) => m.mountPath === SHARED_ASSETS_MOUNT_PATH,
+      // 使用 #1734 assertKubernetesOnDemandPodMount 校验真实集群 Pod spec 与 PVC metadata
+      const [guestSpec, pvc2Obj] = await Promise.all([
+        kubectl(["get", "pod", guestPod, "-n", namespace, "-o", "json"]).then(
+          (raw) => JSON.parse(raw) as {
+            spec: {
+              containers: Array<{ volumeMounts: Array<Record<string, unknown>> }>;
+              volumes: Array<Record<string, unknown>>;
+            };
+          },
+        ),
+        kubectl(["get", "pvc", pvc2, "-n", namespace, "-o", "json"]).then(
+          (raw) => JSON.parse(raw) as { metadata?: { name?: unknown; labels?: unknown } },
+        ),
+      ]);
+      assertKubernetesOnDemandPodMount(
+        {
+          volumes: guestSpec.spec.volumes,
+          volumeMounts: guestSpec.spec.containers[0]!.volumeMounts,
+          pvc: pvc2Obj,
+        },
+        { jobId, volumeGeneration: gen2, claimName: pvc2 },
       );
-      assert.equal(sharedMounts.length, 1);
-      assert.equal(sharedMounts[0]!.subPath, "published");
-      assert.equal(sharedMounts[0]!.readOnly, true);
-      const sharedVol = guestSpec.spec.volumes.find((v) => v.name === sharedMounts[0]!.name);
-      assert.equal(sharedVol?.persistentVolumeClaim?.claimName, pvc2);
-      assert.equal(sharedVol?.persistentVolumeClaim?.readOnly, true);
+
+      // 否定对照：剥离真实 Pod volumeMount 的 subPath 时，准入校验必须抛出 VOLUME_ROOT_EXPOSED
+      assert.throws(
+        () => assertKubernetesOnDemandPodMount(
+          {
+            volumes: guestSpec.spec.volumes,
+            volumeMounts: guestSpec.spec.containers[0]!.volumeMounts.map((item) => {
+              const copy = { ...item };
+              delete copy.subPath;
+              return copy;
+            }),
+            pvc: pvc2Obj,
+          },
+          { jobId, volumeGeneration: gen2, claimName: pvc2 },
+        ),
+        (err: unknown) => err instanceof OnDemandVolumeAdmissionError && err.code === "VOLUME_ROOT_EXPOSED",
+      );
 
       // 4. 来宾 Pod 初始观测：兄弟 staging 与 host-meta 完全不可见、挂载点只读不可写
       const initialCheck = await execPod(
@@ -219,9 +284,9 @@ spec:
         [
           `cat ${SHARED_ASSETS_MOUNT_PATH}/catalog.json`,
           `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/project/orders.openapi.json`,
-          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/staging/secret-staging.tmp`,
-          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/../staging/secret-staging.tmp`,
-          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/../host-meta/volume-meta.json`,
+          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/${SHARED_ASSETS_STAGING_SUBDIR}/secret-staging.tmp`,
+          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/../${SHARED_ASSETS_STAGING_SUBDIR}/secret-staging.tmp`,
+          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/../${SHARED_ASSETS_HOST_META_SUBDIR}/volume-meta.json`,
           `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/.staging`,
           `if echo tamper > ${SHARED_ASSETS_MOUNT_PATH}/tamper.txt 2>/dev/null; then exit 91; fi`,
           "echo K8S_INITIAL_ISOLATION_OK",
@@ -236,10 +301,10 @@ spec:
         namespace,
         seederPod,
         [
-          `printf '%s' '${ordersPayload}' > /vol/staging/orders.tmp`,
-          "mkdir -p /vol/published/project",
-          "ln /vol/staging/orders.tmp /vol/published/project/orders.openapi.json",
-          "rm /vol/staging/orders.tmp",
+          `printf '%s' '${ordersPayload}' > /vol/${SHARED_ASSETS_STAGING_SUBDIR}/orders.tmp`,
+          `mkdir -p /vol/${SHARED_ASSETS_PUBLISHED_SUBDIR}/project`,
+          `ln /vol/${SHARED_ASSETS_STAGING_SUBDIR}/orders.tmp /vol/${SHARED_ASSETS_PUBLISHED_SUBDIR}/project/orders.openapi.json`,
+          `rm /vol/${SHARED_ASSETS_STAGING_SUBDIR}/orders.tmp`,
         ].join(" && "),
       );
 
@@ -250,7 +315,7 @@ spec:
         [
           `cat ${SHARED_ASSETS_MOUNT_PATH}/project/orders.openapi.json`,
           `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/project/unused-candidate.bin`,
-          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/staging/secret-staging.tmp`,
+          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/${SHARED_ASSETS_STAGING_SUBDIR}/secret-staging.tmp`,
         ].join(" && "),
       );
       assert.equal(sha256Hex(guestObserved), ordersSha);
@@ -260,9 +325,9 @@ spec:
         namespace,
         seederPod,
         [
-          "printf 'tampered-v2' > /vol/staging/overwrite.tmp",
-          "if ln /vol/staging/overwrite.tmp /vol/published/project/orders.openapi.json 2>/dev/null; then echo OVERWRITE_SHOULD_FAIL; exit 92; fi",
-          "rm /vol/staging/overwrite.tmp",
+          `printf 'tampered-v2' > /vol/${SHARED_ASSETS_STAGING_SUBDIR}/overwrite.tmp`,
+          `if ln /vol/${SHARED_ASSETS_STAGING_SUBDIR}/overwrite.tmp /vol/${SHARED_ASSETS_PUBLISHED_SUBDIR}/project/orders.openapi.json 2>/dev/null; then echo OVERWRITE_SHOULD_FAIL; exit 92; fi`,
+          `rm /vol/${SHARED_ASSETS_STAGING_SUBDIR}/overwrite.tmp`,
           "echo NO_OVERWRITE_OK",
         ].join(" && "),
       );
@@ -279,8 +344,8 @@ spec:
         namespace,
         seederPod,
         [
-          "printf 'synthetic-k8s-aborted-stage' > /vol/staging/aborted.tmp",
-          "rm /vol/staging/aborted.tmp",
+          `printf 'synthetic-k8s-aborted-stage' > /vol/${SHARED_ASSETS_STAGING_SUBDIR}/aborted.tmp`,
+          `rm /vol/${SHARED_ASSETS_STAGING_SUBDIR}/aborted.tmp`,
         ].join(" && "),
       );
       const abortedObs = await execPod(
