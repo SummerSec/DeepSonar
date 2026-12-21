@@ -1,6 +1,16 @@
 import type { FastifyInstance } from "fastify";
+import { z } from "zod";
+import { audit } from "../../audit.js";
 import { sql } from "../../db.js";
 import { isUuid } from "../../project-scope.js";
+import { reclusterProjectFindings } from "./recluster.js";
+
+const ReclusterBody = z
+  .object({
+    dry_run: z.boolean().default(true),
+    include_singletons: z.boolean().default(false),
+  })
+  .strict();
 
 export function registerFindingResearchRoutes(app: FastifyInstance): void {
   app.get("/canvases/:id/finding-research", async (req, reply) => {
@@ -50,5 +60,42 @@ export function registerFindingResearchRoutes(app: FastifyInstance): void {
       clusters,
       members,
     };
+  });
+
+  app.post("/projects/:id/finding-research/recluster", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!isUuid(id)) {
+      return reply.code(400).send({ error: "invalid project id", error_code: "INVALID_ID" });
+    }
+    const parsed = ReclusterBody.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: "invalid recluster request body",
+        error_code: "INVALID_RECLUSTER_BODY",
+      });
+    }
+    const [project] = await sql`SELECT id FROM projects WHERE id = ${id}`;
+    if (!project) {
+      return reply.code(404).send({ error: "project not found", error_code: "NOT_FOUND" });
+    }
+    const report = await reclusterProjectFindings(sql, {
+      projectId: id,
+      dryRun: parsed.data.dry_run,
+      includeSingletons: parsed.data.include_singletons,
+    });
+    if (!parsed.data.dry_run && report.status === "succeeded") {
+      await audit(req, {
+        action: "finding_research.recluster",
+        projectId: id,
+        resourceType: "project",
+        resourceId: id,
+        after: {
+          run_id: report.run_id,
+          prompt_revision: report.prompt_revision,
+          summary: report.summary,
+        },
+      });
+    }
+    return report;
   });
 }

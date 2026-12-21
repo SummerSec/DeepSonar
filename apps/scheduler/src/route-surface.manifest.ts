@@ -279,6 +279,7 @@ POST /projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId/revoke
 POST /projects/:id/events
 POST /projects/:id/exports
 POST /projects/:id/exports/preview
+POST /projects/:id/finding-research/recluster
 POST /projects/:id/shared-assets
 POST /projects/:id/tasks
 POST /runtime-images/:id([0-9a-fA-F-]{36})/adopt-local
@@ -577,6 +578,7 @@ POST /projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}/revoke
 POST /projects/{id}/events
 POST /projects/{id}/exports
 POST /projects/{id}/exports/preview
+POST /projects/{id}/finding-research/recluster
 POST /projects/{id}/shared-assets
 POST /projects/{id}/tasks
 POST /runtime-image-versions/{id}/rescan
