@@ -1,7 +1,7 @@
 /**
- * Job-facing shared-asset catalog (mounted + workspace fallback copy).
- * Bytes are never embedded: Agent reads mount_path with normal file tools.
- * Scheduler materializes CAS blobs (local BlobStore or S3-compatible) before mount.
+ * Job-facing shared-asset catalog (initial delivered snapshot only).
+ * Static catalog files NEVER include undelivered candidates or fabricated read paths;
+ * live candidate discovery and on-demand delivery go through governed Control APIs.
  */
 
 export const SHARED_ASSETS_READONLY_ROOT = "/workspace/.deepsonar/shared";
@@ -9,15 +9,15 @@ export const SHARED_ASSETS_WORKSPACE_CATALOG = "/workspace/.deepsonar/shared-ass
 export const SHARED_ASSETS_MOUNT_CATALOG = `${SHARED_ASSETS_READONLY_ROOT}/catalog.json`;
 
 export const SHARED_ASSET_ACCESS_GUIDE = {
-  mode: "readonly_mount" as const,
-  how: "read_mount_path",
+  mode: "on_demand_readonly" as const,
+  how: "list_then_request_or_read_delivered",
   note:
-    "There is no separate download tool. Each asset is pre-materialized by the Scheduler into the read-only mount (from local disk or any S3-compatible BlobStore). Open mount_path / read_path with normal Read/cat tools, or copy into /workspace for edits.",
-  copy_hint: "cp <mount_path> /workspace/<name>",
+    "Static catalog.json lists ONLY initial delivered files at generated_at. Call list_shared_assets for the full authorized candidate list and live delivery status. When authorized, call request_shared_asset with exact (version_id, content_sha256) to deliver a candidate into the read-only mount; open read_path only for confirmed delivered entries, or copy into /workspace for edits.",
+  copy_hint: "cp <read_path> /workspace/<name>",
   forbid: [
     `Do not modify files under ${SHARED_ASSETS_READONLY_ROOT}`,
     "Do not publish_shared_asset from paths under .deepsonar/shared",
-    "Do not call HTTP/S3/curl to fetch assets — Agent has no blob credentials",
+    "Do not guess paths for undelivered candidates or call HTTP/S3/curl to fetch assets — Agent has no blob credentials",
   ],
 };
 
@@ -30,33 +30,45 @@ export interface JobSharedAssetCatalogEntry {
   finding_id?: string | null;
   key: string;
   sha256?: string;
+  content_sha256?: string;
   bytes?: number;
   content_type?: string;
   origin?: string;
   summary?: string | null;
   labels?: Record<string, string>;
   updated_at?: string | null;
+  delivered: true;
   mount_path: string;
-  /** Alias of mount_path for agents that look for a "read" path. */
+  /** Alias of mount_path for confirmed delivered entries only. */
   read_path: string;
   [key: string]: unknown;
 }
 
 export interface JobSharedAssetCatalog {
   version: 1;
+  delivery_mode: "on_demand_readonly";
+  generated_at: string;
   revision: string | null;
   readonly: true;
   readonly_root: string;
+  candidate_count: number;
+  initial_delivered_count: number;
+  on_demand_enabled: boolean;
   access: typeof SHARED_ASSET_ACCESS_GUIDE;
   assets: JobSharedAssetCatalogEntry[];
 }
 
-/** Strip host-only fields (blob_uri) and attach agent-facing read paths. */
+/** Strip host-only fields (blob_uri) and emit ONLY initial delivered entries with explicit generated_at. */
 export function buildJobSharedAssetCatalog(input: {
   revision?: string | null;
+  /** Initial delivered files ONLY — never pass undelivered candidates. */
   assets: Array<Record<string, unknown>>;
+  candidateCount?: number;
+  generatedAt?: string;
+  onDemandEnabled?: boolean;
 }): JobSharedAssetCatalog {
-  const assets: JobSharedAssetCatalogEntry[] = input.assets.map((raw) => {
+  const deliveredAssets = input.assets.filter((raw) => raw.delivered !== false);
+  const assets: JobSharedAssetCatalogEntry[] = deliveredAssets.map((raw) => {
     const { blob_uri: _blobUri, ...rest } = raw;
     const mountPath = typeof rest.mount_path === "string" && rest.mount_path
       ? rest.mount_path
@@ -74,20 +86,35 @@ export function buildJobSharedAssetCatalog(input: {
       : typeof rest.updated_at === "string" && rest.updated_at.trim()
         ? rest.updated_at
         : undefined;
+    const contentSha256 = typeof rest.content_sha256 === "string"
+      ? rest.content_sha256
+      : typeof rest.sha256 === "string"
+        ? rest.sha256
+        : undefined;
     return {
       ...rest,
       key: typeof rest.key === "string" ? rest.key : "unknown",
+      ...(contentSha256 ? { content_sha256: contentSha256 } : {}),
       ...(summary ? { summary } : {}),
       ...(updatedAt ? { updated_at: updatedAt } : {}),
+      delivered: true as const,
       mount_path: mountPath,
       read_path: mountPath,
     } as JobSharedAssetCatalogEntry;
   });
+  const candidateCount = typeof input.candidateCount === "number" && Number.isSafeInteger(input.candidateCount) && input.candidateCount >= assets.length
+    ? input.candidateCount
+    : assets.length;
   return {
     version: 1,
+    delivery_mode: "on_demand_readonly",
+    generated_at: input.generatedAt ?? new Date().toISOString(),
     revision: input.revision ?? null,
     readonly: true,
     readonly_root: SHARED_ASSETS_READONLY_ROOT,
+    candidate_count: candidateCount,
+    initial_delivered_count: assets.length,
+    on_demand_enabled: input.onDemandEnabled === true,
     access: SHARED_ASSET_ACCESS_GUIDE,
     assets,
   };

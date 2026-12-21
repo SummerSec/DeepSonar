@@ -88,6 +88,10 @@ export function classifyEffect(effect: EffectEvidence): EffectClassification {
       return effect.canvasDeliveryDelivered === true
         ? { decision: "auto", rule: "canvas_delivery_delivered", settlement: { outcome: "delivered", canvas_node_id: effect.canvasNodeId as string } }
         : { decision: "undecided", rule: "canvas_delivery_undelivered", missing: ["canvas_delivery_delivered_at"] };
+    case "shared_asset_deliver":
+      // 共享资产按需交付必须凭运行时发布子树只读对账（reconcilePendingPublish）核实，
+      // 仅凭数据库状态不得猜测交付成功或未发生，亦严禁自动重放。
+      return { decision: "undecided", rule: "shared_asset_deliver_unverified", missing: ["runtime_published_subtree_verification"] };
     default:
       return { decision: "undecided", rule: "unclassified_effect_kind", missing: [`evidence_rule_for:${effect.effectKind}`] };
   }

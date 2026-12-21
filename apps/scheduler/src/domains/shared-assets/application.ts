@@ -27,6 +27,45 @@ export class SharedAssetScopeError extends Error {
 
 export type SharedAssetOrigin = "human" | "agent" | "system";
 
+export type SharedAssetIsolationMode =
+  | "standard"
+  | "catalog_readonly"
+  | "independent_review"
+  | "report"
+  | "knowledge_isolated"
+  | "trial_arm_asset_free"
+  | "system_asset_free";
+
+export type SharedAssetSelectionReason =
+  | "explicit_user_input"
+  | "contract_required"
+  | "finding_association"
+  | "report_bound_source"
+  | "scope_candidate";
+
+export interface FrozenSharedAssetClassification {
+  domains?: readonly string[];
+  kinds?: readonly string[];
+  platforms?: readonly string[];
+  suggestions?: {
+    domains?: readonly string[];
+    kinds?: readonly string[];
+    platforms?: readonly string[];
+  };
+  revision?: number;
+}
+
+export interface FrozenSharedAssetsPolicy {
+  policy_version?: string;
+  isolation_mode: SharedAssetIsolationMode;
+  can_list_catalog: boolean;
+  can_request_assets: boolean;
+  allow_initial_delivery: boolean;
+  expose_prompt_hint: boolean;
+  initial_delivery_version_ids?: readonly string[];
+  explicitly_associated_version_ids?: readonly string[];
+}
+
 export interface SharedAssetSelection {
   asset_id: string;
   version_id: string;
@@ -42,7 +81,15 @@ export interface SharedAssetSelection {
   labels: Record<string, string>;
   summary?: string | null;
   updated_at?: string;
-  blob_uri: string;
+  version_created_at?: string;
+  classification?: FrozenSharedAssetClassification;
+  classification_revision?: number;
+  initial_delivery?: boolean;
+  delivery_mode?: "delivered" | "candidate";
+  selection_reason?: SharedAssetSelectionReason;
+  selection_basis?: readonly unknown[];
+  /** 仅历史或过渡快照可能残留；阶段 C 从 shared_asset_blobs 实时解析，不依赖且不向来宾暴露。 */
+  blob_uri?: string;
   mount_path: string;
 }
 

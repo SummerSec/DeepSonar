@@ -18,8 +18,21 @@ export async function persistPreparedJob(
   const snapshotWithKnobs = {
     ...runtimeSnapshot,
     ...(assignment ? { knowledge_assignment: assignment } : {}),
-    // Trial arms receive their exact versions only through their assignment.
-    ...(assignment?.stage === "trial" ? { project_knowledge_catalog: { entries: [], hash: sha256("[]") }, shared_assets: [] } : {}),
+    // Trial arms receive their exact versions only through their assignment; strip shared-asset catalog & request privileges too.
+    ...(assignment?.stage === "trial" ? {
+      project_knowledge_catalog: { entries: [], hash: sha256("[]") },
+      platform_tools: runtimeSnapshot.platform_tools.filter((tool) => tool !== "list_shared_assets" && tool !== "request_shared_asset"),
+      shared_assets: [],
+      shared_assets_revision: undefined,
+      shared_assets_isolation_mode: "trial_arm_asset_free" as const,
+      shared_assets_policy: {
+        isolation_mode: "trial_arm_asset_free" as const,
+        can_list_catalog: false,
+        can_request_assets: false,
+        allow_initial_delivery: false,
+        expose_prompt_hint: false,
+      },
+    } : {}),
   };
   const [created] = await tx`INSERT INTO jobs ${tx({
     project_id: input.projectId, canvas_id: input.canvasId ?? null, agent_snapshot_json: snapshotWithKnobs as never,

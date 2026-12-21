@@ -190,7 +190,7 @@ export async function recordCompletionProposal(input: {
       const proposal = DonePayload.safeParse(input.rawInput);
       if (proposal.success && proposal.data.report_citations) {
         try {
-          await resolveReportCitations(tx, input.jobId, proposal.data.report_citations);
+          await resolveReportCitations(tx, input.jobId, proposal.data.report_citations, String(attempt.id));
         } catch (error) {
           if (!(error instanceof ControlInputError)) throw error;
           citationFailure = { statusCode: 409, body: { ...controlRuntimeRejection({

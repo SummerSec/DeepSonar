@@ -78,7 +78,7 @@ async function freezeSnapshot(tx: typeof sql, projectId: string): Promise<AgentR
     platform_tools: [], context_window_tokens: null, settings_config_json: {}, config_files: [], pi_extensions: [],
     role_config_id: null, role_config_version: null, runtime_image_key: image.image_key, runtime_image: image,
     sandbox_limits: resolveEffectiveSandboxLimits(undefined, config.runtime.sandboxLimits),
-    network_policy: { allow_egress: false }, shared_assets: [],
+    network_policy: { allow_egress: false }, shared_assets: [], shared_assets_isolation_mode: "system_asset_free",
   };
 }
 

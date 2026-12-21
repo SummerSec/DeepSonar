@@ -1894,7 +1894,7 @@ export function createEventIngestionSideEffectApplication(
 
     if (type === "done") {
       const { report_citations, ...done } = validatedPayload as DonePayload;
-      const reportCitations = report_citations ? await resolveReportCitations(tx, jobId, report_citations) : undefined;
+      const reportCitations = report_citations ? await resolveReportCitations(tx, jobId, report_citations, services.attemptId ?? undefined) : undefined;
       await ports.finalizeJob(tx, jobId, "succeeded", { ...done, ...(reportCitations ? { reportCitations } : {}) });
       return;
     }

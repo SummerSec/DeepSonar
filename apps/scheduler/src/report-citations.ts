@@ -2,6 +2,7 @@ import type { ReportCitations } from "@deepsonar/shared-types";
 import { ControlInputError } from "./control-input.js";
 import type { sql } from "./db.js";
 import type { SharedAssetSelection } from "./domains/shared-assets/index.js";
+import { SHARED_ASSET_DELIVER_EFFECT_KIND } from "./domains/shared-assets/on-demand-delivery.js";
 import { readFrozenReportInput } from "./report-input.js";
 
 type Row = Record<string, unknown>;
@@ -35,9 +36,9 @@ function invalid(message: string): never {
   throw new ControlInputError("invalid_done", message, "report_citations");
 }
 
-/** 接纳回执前和结算事务中都校验。授权来源只取本次作业与本版报告的交集。 */
+/** 接纳回执前和结算事务中都校验。授权来源只取本次作业、本版报告与本 Attempt 已确认交付的交集。 */
 export async function resolveReportCitations(
-  db: typeof sql, jobId: string, proposal: ReportCitations,
+  db: typeof sql, jobId: string, proposal: ReportCitations, attemptId?: string | null,
 ): Promise<ReportAssetCitation[]> {
   const [job] = await db`SELECT id, type, canvas_id, project_id, finding_id, payload_json, agent_snapshot_json
     FROM jobs WHERE id=${jobId}`;
@@ -65,6 +66,35 @@ export async function resolveReportCitations(
     }
   }
   const selected = (job.agent_snapshot_json as { shared_assets?: SharedAssetSelection[] }).shared_assets ?? [];
+  const resolvedAttemptId = attemptId
+    ?? (await db`SELECT id FROM job_attempts WHERE job_id=${jobId} ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, attempt_no DESC LIMIT 1`)[0]?.id as string | undefined;
+  if (!resolvedAttemptId) invalid("当前报告作业缺少活动或历史 Attempt 交付证据，禁止提交 report_citations。");
+  const deliveredRows = ids.length
+    ? await db`
+        SELECT resource_identity_json->>'version_id' AS version_id,
+               resource_identity_json->>'content_sha256' AS content_sha256,
+               COALESCE(settlement_json->>'read_path', resource_identity_json->>'mount_path') AS read_path
+          FROM job_attempt_effects
+         WHERE job_id = ${jobId}
+           AND attempt_id = ${resolvedAttemptId}
+           AND effect_kind = ${SHARED_ASSET_DELIVER_EFFECT_KIND}
+           AND status = 'settled'
+           AND settlement_json->>'outcome' = 'delivered'
+           AND settlement_json->'external_effect' IS DISTINCT FROM 'false'::jsonb
+           AND resource_identity_json->>'version_id' = ANY(${ids}::text[])`
+    : [];
+  const deliveredByVersion = new Map(
+    deliveredRows.map((row) => [
+      String(row.version_id),
+      { content_sha256: String(row.content_sha256 ?? ""), read_path: String(row.read_path ?? "") },
+    ]),
+  );
+  for (const [i, item] of proposal.assets.entries()) {
+    const delivered = deliveredByVersion.get(item.version_id);
+    if (!delivered || delivered.content_sha256 !== item.content_sha256) {
+      invalid(`assets[${i}] 尚未在本次执行尝试中确认交付，仅允许引用已确认交付的共享资产来源。请移除未交付候选后重试。`);
+    }
+  }
   const rows = await db`SELECT v.id, v.asset_id, v.version, v.content_sha256, v.bytes, j.mount_path, a.scope_type
     FROM job_shared_asset_versions j JOIN shared_asset_versions v ON v.id=j.version_id AND v.content_sha256=j.content_sha256
     JOIN shared_assets a ON a.id=v.asset_id WHERE j.job_id=${jobId} AND j.version_id=ANY(${ids}::uuid[])
@@ -73,8 +103,10 @@ export async function resolveReportCitations(
   return proposal.assets.map(item => {
     const row = rows.find(v => v.id === item.version_id);
     const snapshot = selected.find(v => v.version_id === item.version_id);
-    if (!row || !snapshot || snapshot.asset_id !== row.asset_id || snapshot.sha256 !== item.content_sha256
+    const delivered = deliveredByVersion.get(item.version_id);
+    if (!row || !snapshot || !delivered || snapshot.asset_id !== row.asset_id || snapshot.sha256 !== item.content_sha256
       || snapshot.mount_path !== row.mount_path || row.mount_path !== sources.get(item.version_id)?.mount_path
+      || delivered.read_path !== row.mount_path
       || row.content_sha256 !== item.content_sha256 || row.version !== snapshot.version || Number(row.bytes) !== snapshot.bytes) {
       throw new Error("报告冻结来源与作业清单不一致，禁止替换为其他版本。");
     }

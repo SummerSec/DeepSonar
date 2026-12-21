@@ -27,7 +27,9 @@ import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index
 import { accumulateDispatchCounts, dispatchSkipReason, type DispatchCandidate, type ActiveDispatchRow } from "./dispatch-active-concurrency.js";
 import { assertPiSnapshotLaunchSelection } from "./provider-settings.js";
 import { sql } from "./db.js";
-import { buildJobSharedAssetCatalog, materializeSharedAssetBlob, SHARED_ASSETS_READONLY_ROOT } from "./domains/shared-assets/index.js";
+import { SHARED_ASSETS_PUBLISHED_SUBDIR } from "@deepsonar/runtime-sandbox";
+import { reserveInitialSharedAssetDeliveries, settleInitialSharedAssetDeliveries } from "./domains/shared-assets/index.js";
+import { materializeReservedInitialAssets, planAttemptSharedAssetsPreparation } from "./shared-asset-request-control.js";
 import { prepareWorkspaceSnapshotMountsForJob } from "./domains/workspace-snapshots/index.js";
 import { executeReal, preparePlatformCapability, type PreparedPlatformCapability } from "./executor-real.js";
 import { inc } from "./metrics.js";
@@ -1066,46 +1068,40 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       return createSqlJobLifecycleApplication(tx).transitionJob(jobId, "provisioning");
     });
     if (!provisioning) return;
-    const frozenAssets = snapshot.shared_assets ?? [];
-    if (useReal && frozenAssets.length > 0) {
-      // 拷贝可能远超 provision 预算：只认专用进度标记（普通心跳不得重起预算，#1315）。
-      // 复制标记绑定本次 Attempt：finished 只清自己的标记，迟到回调不会抹掉新执行的标记（#1315 r15）。
-      const noteCopyMarker = async (phase: 'started' | 'finished' | 'failed'): Promise<void> => {
+    const assetPlan = useReal ? planAttemptSharedAssetsPreparation(snapshot, { type: job.type as string, payload_json: job.payload_json }) : null;
+    if (assetPlan?.createVolume) {
+      // 拷贝可能远超 provision 预算：只认专用进度标记（#1315）；仅物化初始必需交付项，已删除旧全量预挂载。
+      const noteCopyMarker = async (phase: "started" | "finished" | "failed"): Promise<void> => {
         await noteCopyMarkerForJob(sql, { jobId, attemptId: attemptId ?? null, phase });
       };
-      // 评审：等待（拿锁）与失败都不能被记成「拷贝有进展」。进度只由 prepare 的
-      // onProgress 在真正执行 docker cp 前后各报一次，没有计时器续期。
-      const files: Array<{ sourcePath: string; relativePath: string }> = [];
-      for (const asset of frozenAssets) {
-        files.push({
-          sourcePath: await materializeSharedAssetBlob(asset.blob_uri),
-          relativePath: asset.mount_path.replace(`${SHARED_ASSETS_READONLY_ROOT}/`, ""),
-        });
-      }
-      // Blob IO above holds no SQL transaction/asset lock; the private session
-      // below stays reserved through helper prepare, runner mount and binding.
       sharedAssetsGeneration = randomUUID();
-      sharedAssetsPreparation = await acquireSharedAssetPreparation({ jobId, attemptId: attemptId!, canvasId: job.canvas_id as string | null });
-      allocationReceipt = config.runtime.openSandbox.kubernetes ? undefined
-        : await recordDockerVolumeAllocation(jobId, attemptId!, sharedAssetsGeneration);
-      // 标记编排交给 runWithCopyMarkers：started 仍由真实 copy_started 回调触发，
-      // 返回/抛错前把已排队写入等齐；失败只清理不写进度（#1315 r17）。
-      sharedAssetsVolumeName = await runWithCopyMarkers({
-        note: (phase) => noteCopyMarker(phase),
-        run: (onProgress) => sharedAssetsVolumeManager.prepare({
-          jobId,
-          generation: sharedAssetsGeneration,
-          allocationReceipt,
-          assertCurrent: sharedAssetsPreparation!.assertCurrent,
-          files,
-          catalog: buildJobSharedAssetCatalog({
-            revision: snapshot.shared_assets_revision,
-            // SAFETY: shared_assets 的公开形状就是记录数组（快照由共享资产投影写入）。
-            assets: frozenAssets as unknown as Array<Record<string, unknown>>,
-          }),
-          onProgress,
-        }),
+      const reservedInitial = await reserveInitialSharedAssetDeliveries({
+        db: sql, jobId, attemptId: attemptId!, projectId: job.project_id as string,
+        volumeGeneration: sharedAssetsGeneration, assets: assetPlan.initialAssets,
       });
+      const files = await materializeReservedInitialAssets(reservedInitial);
+      sharedAssetsPreparation = await acquireSharedAssetPreparation({ jobId, attemptId: attemptId!, canvasId: job.canvas_id as string | null });
+      allocationReceipt = await recordDockerVolumeAllocation(jobId, attemptId!, sharedAssetsGeneration);
+      let copyStarted = false;
+      try {
+        sharedAssetsVolumeName = await runWithCopyMarkers({
+          note: (phase) => noteCopyMarker(phase),
+          run: (onProgress) => sharedAssetsVolumeManager.prepare({
+            jobId, attemptId: attemptId!, generation: sharedAssetsGeneration, allocationReceipt,
+            candidateCount: assetPlan.candidateCount, onDemandEnabled: assetPlan.onDemandEnabled,
+            assertCurrent: sharedAssetsPreparation!.assertCurrent, files, catalog: assetPlan.catalog,
+            onProgress: (phase) => { if (phase === "copy_started") copyStarted = true; onProgress(phase); },
+          }),
+        });
+        await settleInitialSharedAssetDeliveries({ db: sql, jobId, attemptId: attemptId!, volumeGeneration: sharedAssetsGeneration, items: reservedInitial, outcome: "delivered" });
+      } catch (prepareError) {
+        const outcome = !copyStarted || !(prepareError instanceof AggregateError) ? "not_delivered" : "unknown";
+        await settleInitialSharedAssetDeliveries({
+          db: sql, jobId, attemptId: attemptId!, volumeGeneration: sharedAssetsGeneration, items: reservedInitial,
+          outcome, reason: prepareError instanceof Error ? prepareError.message.slice(0, 200) : "prepare_failed",
+        }).catch(() => {});
+        throw prepareError;
+      }
     }
     await sharedAssetsPreparation?.assertCurrent();
     const workspaceSnapshotMounts = useReal
@@ -1132,7 +1128,13 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
             ? (attempt.snapshot_identity_json as Record<string, unknown>).snapshot_sha256 ?? ""
             : "",
         ).replace(/^sha256:/, "") || null,
-        resourceIdentity: { job_id: jobId, attempt_id: attemptId, shared_assets_generation: sharedAssetsGeneration ?? null },
+        resourceIdentity: {
+          job_id: jobId,
+          attempt_id: attemptId,
+          shared_assets_generation: sharedAssetsGeneration ?? null,
+          shared_assets_volume_name: sharedAssetsVolumeName ?? null,
+          shared_assets_allocation_receipt: allocationReceipt ?? null,
+        },
         intent: { image_ref: runtimeImage, network: useReal ? (allowEgress ? "egress" : "restricted") : "none" },
       });
       if (!admitted) throw new SharedAssetLifecycleConflictError("stale_attempt");
@@ -1171,7 +1173,9 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         requireRuntimeManual: isOfficialRuntimeImageKey(snapshot.runtime_image.image_key),
         expectedRuntimeManual: snapshot.runtime_image.manual ?? undefined,
         expectedRuntimeImageKey: snapshot.runtime_image.image_key,
-        sharedAssetsMount: sharedAssetsVolumeName ? { volumeName: sharedAssetsVolumeName } : undefined,
+        sharedAssetsMount: sharedAssetsVolumeName
+          ? { volumeName: sharedAssetsVolumeName, subPath: SHARED_ASSETS_PUBLISHED_SUBDIR, generation: sharedAssetsGeneration }
+          : undefined,
         workspaceSnapshotMounts: workspaceSnapshotMounts.length > 0 ? workspaceSnapshotMounts : undefined,
         // Job 快照是运行时资源的唯一权威；这里不读取可变服务配置，保证
         // pending/running Job 的执行仍可复现。

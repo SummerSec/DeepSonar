@@ -19,11 +19,20 @@ export function isolateKnowledgeJob<T extends AgentRuntimeSnapshot>(snapshot: T,
   }
   const tools = new Set([...baseTools, ...stageTools[assignment.stage]]);
   const emptyCatalog = { entries: [], hash: sha256("[]") };
+  const isolationMode = assignment.stage === "trial" ? "trial_arm_asset_free" as const : "knowledge_isolated" as const;
   return {
     ...snapshot,
     // This is an intersection with admission, never a grant of missing role capabilities.
     platform_tools: snapshot.platform_tools.filter(tool => tools.has(tool)) as PlatformToolName[],
-    network_policy: { allow_egress: false }, shared_assets: [],
+    network_policy: { allow_egress: false }, shared_assets: [], shared_assets_revision: undefined,
+    shared_assets_isolation_mode: isolationMode,
+    shared_assets_policy: {
+      isolation_mode: isolationMode,
+      can_list_catalog: false,
+      can_request_assets: false,
+      allow_initial_delivery: false,
+      expose_prompt_hint: false,
+    },
     modules: [], module_selectors: [], expanded_modules: [], missing_modules: [],
     skills: [], commands: [], mcps: [], subagents: [], instructions_markdown: null,
     env_vars: {}, env_keys: [],
