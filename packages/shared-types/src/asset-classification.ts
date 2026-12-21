@@ -3,7 +3,7 @@ import { z } from "zod";
 // 仅用于人用目录的查找与说明。空集合表示没有依据，不能由标签推断权限。
 export const assetDomains = ["web", "mobile", "desktop", "iot", "server", "cloud"] as const;
 export const assetKinds = ["source", "api", "document", "package", "firmware", "config", "dataset", "log"] as const;
-export const assetPlatforms = ["android", "ios", "windows", "macos", "linux"] as const;
+export const assetPlatforms = ["android", "ios", "harmony", "windows", "macos", "linux"] as const;
 export const assetFacets = ["domains", "kinds", "platforms"] as const;
 export type AssetDomain = typeof assetDomains[number];
 export type AssetKind = typeof assetKinds[number];
@@ -19,7 +19,7 @@ export const assetCategoryNames = {
   web: "Web", mobile: "移动端", desktop: "桌面客户端", iot: "IoT", server: "服务端", cloud: "云平台",
   source: "源代码", api: "接口定义", document: "说明文档", package: "安装包", firmware: "固件",
   config: "配置", dataset: "数据集", log: "日志",
-  android: "Android", ios: "iOS", windows: "Windows", macos: "macOS", linux: "Linux",
+  android: "Android", ios: "iOS", harmony: "HarmonyOS", windows: "Windows", macos: "macOS", linux: "Linux",
 } satisfies Record<AssetSelections[AssetFacet][number], string>;
 
 function changes<T extends string>(values: readonly T[]) {
