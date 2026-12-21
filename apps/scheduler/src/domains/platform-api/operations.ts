@@ -107,8 +107,14 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
   },
   list_shared_assets: {
     summary: "List shared assets available to the current Job",
-    description: "Return the frozen read-only shared asset catalog for this Job with optional scope, prefix, keyword query, exact labels filter, sort (key/newest), and pagination. Entries include summary, labels, updated_at, and mount_path.",
+    description: "Return the frozen shared asset candidate catalog for this Job with optional scope, prefix, keyword query, exact labels filter, sort (key/newest), and pagination. Only entries confirmed delivered in the current Attempt include read_path/mount_path; undelivered candidates omit read_path and require request_shared_asset when authorized.",
     readOnly: true,
+    eventType: null,
+  },
+  request_shared_asset: {
+    summary: "Request on-demand read-only delivery of one frozen shared asset version",
+    description: "Propose an exact (version_id, content_sha256) pair from this Job's frozen candidate list for host-verified atomic delivery into the read-only published subtree. Re-validates live scope, platform policy, active status, Attempt lease, and per-Attempt file/byte/concurrency quotas. Duplicate or concurrent requests for the same version in the same Attempt deduplicate on a single job_attempt_effects row (replay_policy=never). Use GET ?receipt_key=<uuid> for read-only status/reconciliation lookup; never auto-replay unknown or effect_pending deliveries.",
+    readOnly: false,
     eventType: null,
   },
   graph_query: {
@@ -480,13 +486,14 @@ export function buildPlatformOpenApiDocument(input: {
         parameters: [
           { name: "jobId", in: "path", required: true, schema: { type: "string", format: "uuid" } },
           ...(["mark_job_done", "submit_hub_decision", "request_human"].includes(definition.operationId) ? [{ name: "receipt_key", in: "query", required: false, schema: { type: "string", format: "uuid" }, description: "Read the original durable result only; this does not restore live state. A 404 receipt lookup does not prove no side effects occurred and never authorizes replaying with a new Idempotency-Key. After response loss and persisted_deferred lookup, POST the unchanged original key/payload (and completion revision when applicable) to restore only the original active Attempt handler. Plan receipts require plan_basis on the accepted proposal. Requires the active Job capability." }] : []),
+          ...(definition.operationId === "request_shared_asset" ? [{ name: "receipt_key", in: "query", required: false, schema: { type: "string", format: "uuid" }, description: "Read-only lookup and reconciliation status for a prior request_shared_asset Idempotency-Key in this Job/Attempt. Returns read_path only when delivery is settled as delivered; effect_pending/unknown entries never auto-replay." }] : []),
         ],
         responses: {
           "200": {
-            description: ["mark_job_done", "submit_hub_decision", "request_human"].includes(definition.operationId) ? "Operation contract without receipt_key; original accepted/rejected result with receipt_key" : "Operation contract",
+            description: ["mark_job_done", "submit_hub_decision", "request_human", "request_shared_asset"].includes(definition.operationId) ? "Operation contract without receipt_key; original durable result or reconciliation status with receipt_key" : "Operation contract",
             content: {
               "application/json": {
-                schema: ["mark_job_done", "submit_hub_decision", "request_human"].includes(definition.operationId) ? { type: "object", additionalProperties: true } : {
+                schema: ["mark_job_done", "submit_hub_decision", "request_human", "request_shared_asset"].includes(definition.operationId) ? { type: "object", additionalProperties: true } : {
                   type: "object",
                   required: ["operation_id", "summary", "description", "input_schema", "read_only"],
                   properties: {

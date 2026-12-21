@@ -895,6 +895,15 @@ export {
   type CapabilityDiscoveryToolName,
 } from "./capability-pack.js";
 
+export const REQUEST_SHARED_ASSET_OPERATION = "request_shared_asset" as const;
+
+export const RequestSharedAssetPayload = z.object({
+  version_id: z.string().uuid(),
+  content_sha256: z.string().regex(/^[0-9a-f]{64}$/u, "content_sha256 must be a 64-char lowercase hex SHA-256"),
+  reason: z.string().trim().min(1).max(200).optional(),
+}).strict();
+export type RequestSharedAssetPayload = z.infer<typeof RequestSharedAssetPayload>;
+
 export const ListSharedAssetsPayload = z.object({
   scope: z.enum(["platform", "project", "finding"]).optional(),
   prefix: z.string().trim().min(1).max(120).optional(),
@@ -1533,6 +1542,7 @@ export const ControlToolPayloadSchemas = {
   validate_composition: ValidateCompositionPayload,
   preview_materialization: PreviewMaterializationPayload,
   list_shared_assets: ListSharedAssetsPayload,
+  request_shared_asset: RequestSharedAssetPayload,
   graph_query: GraphQueryPayload,
   list_coverage_frontier: ListCoverageFrontierPayload,
   upsert_coverage_items: UpsertCoverageItemsPayload,
@@ -1661,6 +1671,7 @@ export const PlatformToolName = z.enum([
   "mark_job_done",
   "request_human",
   "list_shared_assets",
+  "request_shared_asset",
   "graph_query",
   "list_coverage_frontier",
   "upsert_coverage_items",
@@ -1800,6 +1811,7 @@ export const ALL_PLATFORM_TOOLS: PlatformToolName[] = [
   "validate_composition",
   "preview_materialization",
   "list_shared_assets",
+  "request_shared_asset",
   "graph_query",
   "list_coverage_frontier",
   "upsert_coverage_items",
@@ -1841,7 +1853,10 @@ export function allowedPlatformTools(
   if (roleName === "verify" || roleName === "report") {
     return VERIFY_REPORT_PLATFORM_TOOLS.slice();
   }
-  return ALL_PLATFORM_TOOLS.filter((name) => name !== TASK_KNOWLEDGE_SUGGESTION_OPERATION || roleKind === "role");
+  return ALL_PLATFORM_TOOLS.filter((name) =>
+    (name !== TASK_KNOWLEDGE_SUGGESTION_OPERATION || roleKind === "role")
+    && (name !== REQUEST_SHARED_ASSET_OPERATION || roleKind === "role"),
+  );
 }
 
 /** These Job-wide control capabilities cannot be disabled by RoleConfig. */

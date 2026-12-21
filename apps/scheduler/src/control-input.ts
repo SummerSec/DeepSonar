@@ -36,6 +36,14 @@ export const CONTROL_INPUT_ERROR_CODES = {
   jobNotRunning: "job_not_running",
   forbiddenControlFile: "forbidden_control_file",
   invalidReferenceBudget: "invalid_reference_budget",
+  invalidSharedAssetRef: "invalid_shared_asset_ref",
+  sharedAssetSha256Mismatch: "shared_asset_sha256_mismatch",
+  sharedAssetDeliveryQuotaExceeded: "shared_asset_delivery_quota_exceeded",
+  sharedAssetUnavailable: "shared_asset_unavailable",
+  sharedAssetRequestForbidden: "shared_asset_request_forbidden",
+  sharedAssetOnDemandUnsupported: "shared_asset_on_demand_unsupported",
+  sharedAssetDeliveryUnknown: "shared_asset_delivery_unknown",
+  sharedAssetStorageUnavailable: "shared_asset_storage_unavailable",
   // 宿主冻结的前置条件缺失，不是 Agent 能通过改写 payload 补齐的输入错误。
   taskResultContractMissing: "task_result_contract_missing",
   taskResultContractInvalid: "task_result_contract_invalid",
@@ -105,6 +113,9 @@ const AGENT_CORRECTABLE_CONTROL_CODES: ReadonlySet<ControlInputErrorCode> = new 
   CONTROL_INPUT_ERROR_CODES.invalidDone,
   CONTROL_INPUT_ERROR_CODES.invalidHuman,
   CONTROL_INPUT_ERROR_CODES.invalidReferenceBudget,
+  CONTROL_INPUT_ERROR_CODES.invalidSharedAssetRef,
+  CONTROL_INPUT_ERROR_CODES.sharedAssetSha256Mismatch,
+  CONTROL_INPUT_ERROR_CODES.sharedAssetDeliveryQuotaExceeded,
 ]);
 
 export class ControlInputError extends Error {

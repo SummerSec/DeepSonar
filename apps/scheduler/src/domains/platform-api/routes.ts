@@ -8,7 +8,8 @@ import { readCompletionExecutionState } from "./completion-state.js";
 import { readCompletionReceipt } from "../event-ingestion/completion-receipt.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { ControlToolPayloadSchemas, KNOWLEDGE_OPERATION_IDS, TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "@deepsonar/shared-types";
+import { ControlToolPayloadSchemas, KNOWLEDGE_OPERATION_IDS, REQUEST_SHARED_ASSET_OPERATION, TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "@deepsonar/shared-types";
+import { readSharedAssetDeliveryReceipt, type SharedAssetDeliveryRuntime } from "../shared-assets/on-demand-delivery.js";
 import {
   authenticateJobCapabilityToken,
   CapabilityTokenError,
@@ -21,6 +22,7 @@ import {
   type PlatformOperationDefinition,
 } from "./operations.js";
 import {
+  getSharedAssetDeliveryRuntime,
   invokeRuntimeHandler,
   PlatformRuntimeHandlerError,
   type PlatformRuntimeHandlerContext,
@@ -295,9 +297,9 @@ async function executeInvocation(
         return {
           statusCode: error.rejection.statusCode,
           body,
-          // Rate-limit rejection happens before the durable event write and
-          // may be retried later with the same Job-scoped idempotency key.
-          cacheable: error.rejection.statusCode !== 429,
+          // Rate-limit or transient storage rejection happens before durable delivery and
+          // must not be permanently pinned in process-local cache.
+          cacheable: error.rejection.statusCode !== 429 && error.rejection.statusCode !== 503,
         };
       }
     }
@@ -408,8 +410,12 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
   }
 
   // Read authorization can shrink after a successful request. Knowledge mutations
-  // use durable receipts inside the event transaction, including after restart.
-  if (definition.readOnly || (KNOWLEDGE_OPERATION_IDS as readonly string[]).includes(definition.operationId)) {
+  // and request_shared_asset use durable PostgreSQL receipts/effects (surviving restarts).
+  if (
+    definition.readOnly
+    || (KNOWLEDGE_OPERATION_IDS as readonly string[]).includes(definition.operationId)
+    || definition.operationId === REQUEST_SHARED_ASSET_OPERATION
+  ) {
     const result = await executeInvocation(principal, jobId, definition.operationId, parsed.input, parsed.eventId, key);
     return reply.code(result.statusCode).send(result.body);
   }
@@ -434,7 +440,10 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
   return reply.code(result.statusCode).send(result.body);
 }
 
-export function registerPlatformControlRoutes(app: FastifyInstance): void {
+export function registerPlatformControlRoutes(
+  app: FastifyInstance,
+  options?: { sharedAssetDeliveryRuntime?: SharedAssetDeliveryRuntime | null },
+): void {
   const sendCapabilities = async (req: FastifyRequest, reply: FastifyReply) => {
     const principal = await authenticateRequest(req as CapabilityRequest, reply);
     if (!principal) return;
@@ -495,7 +504,33 @@ export function registerPlatformControlRoutes(app: FastifyInstance): void {
         if(receipt.snapshot_digest!==principal.snapshotSha256) return sendError(reply,409,"PLAN_RECEIPT_SCOPE_INVALID","Plan snapshot changed");
         return reply.header("cache-control","no-store").send(receipt.result.body);
       }
-      if (definition.operationId !== "mark_job_done" || !isUuid(receiptKey)) return sendError(reply, 400, "INVALID_RECEIPT_KEY", "Receipt lookup requires mark_job_done and a UUID receipt_key");
+      if (definition.operationId === REQUEST_SHARED_ASSET_OPERATION && isUuid(receiptKey)) {
+        const deliveryRuntime = options?.sharedAssetDeliveryRuntime !== undefined
+          ? options.sharedAssetDeliveryRuntime
+          : getSharedAssetDeliveryRuntime();
+        const lookup = await readSharedAssetDeliveryReceipt({
+          db: sql,
+          jobId: principal.jobId,
+          receiptKey,
+          runtime: deliveryRuntime,
+        });
+        if (!lookup.found) {
+          const body = controlRuntimeRejection({
+            operation: definition.operationId,
+            code: lookup.errorCode,
+            message: lookup.message,
+            statusCode: 404,
+            retryable: false,
+            category: "unknown_external_effect",
+            idempotencyKey: receiptKey,
+            next_action: "未查到该 receipt_key 的共享资产交付回执不代表未产生外部效果，严禁因 404 换新 Idempotency-Key 自动重放；请核对当前目录状态或等待宿主对账。",
+          });
+          body.repair.remaining_budget = {};
+          return reply.header("cache-control", "no-store").code(404).send(body);
+        }
+        return reply.header("cache-control", "no-store").code(200).send(lookup.body);
+      }
+      if (definition.operationId !== "mark_job_done" || !isUuid(receiptKey)) return sendError(reply, 400, "INVALID_RECEIPT_KEY", "Receipt lookup requires mark_job_done, request_shared_asset, or a Plan operation with a UUID receipt_key");
       const receipt = await readCompletionReceipt(sql, principal.jobId, receiptKey);
       if (!receipt) return sendError(reply, 404, "COMPLETION_RECEIPT_NOT_FOUND", "Completion receipt not found");
       const recoveryCurrent = await readCompletionRecoveryProjection(sql, principal.jobId, receipt.attempt_id);

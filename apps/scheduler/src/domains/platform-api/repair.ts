@@ -38,6 +38,10 @@ const REJECTION_DETAIL_ALLOWLIST = [
   "task_result",
   "expected_revision",
   "current_revision",
+  "effect_id",
+  "auto_replay_allowed",
+  "delivery_status",
+  "files_left",
 ] as const;
 
 const DETAIL_STRING_MAX = 240;
@@ -168,6 +172,30 @@ export function withScopedReferenceRefresh(
   body: ControlOperationRejectionBody,
   principal: Pick<CapabilityPrincipal, "jobId" | "canvasId" | "operationIds">,
 ): ControlOperationRejectionBody {
+  if (
+    body.repair.operation === "request_shared_asset"
+    && (body.repair.code === "invalid_shared_asset_ref" || body.repair.code === "shared_asset_sha256_mismatch")
+    && body.repair.category === "model_correctable"
+  ) {
+    if (!principal.operationIds.includes("list_shared_assets")) {
+      return {
+        ...body,
+        repair: {
+          ...body.repair,
+          next_action: "当前 Job 没有可用的共享资产目录查询权限；停止猜测 version_id 或 content_sha256，不得越权重试。",
+        },
+      };
+    }
+    const ref = `/control/v1/jobs/${principal.jobId}/operations/list_shared_assets`;
+    return {
+      ...body,
+      repair: {
+        ...body.repair,
+        current_state_ref: ref,
+        next_action: "先向 current_state_ref POST 查询本作业冻结清单，成对复制同一条记录的 version_id 与 content_sha256，修正后使用新的 Idempotency-Key 重新提交 request_shared_asset。",
+      },
+    };
+  }
   const isNodeRef = body.repair.code === "invalid_node_ref";
   const isRevisionConflict = body.repair.code === "hub_decision_revision_conflict";
   if (body.repair.operation !== "submit_hub_decision" || (!isNodeRef && !isRevisionConflict)
