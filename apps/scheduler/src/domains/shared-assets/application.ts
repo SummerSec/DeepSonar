@@ -493,6 +493,14 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
         UPDATE shared_assets SET current_version=${nextVersion}, labels_json=${tx.json(nextLabels)}
         WHERE id=${existing.id}
         RETURNING *`;
+      await emitSharedAssetVersionPublishedInTx(tx as unknown as typeof sql, {
+        projectId: (existing.project_id as string | null) ?? null,
+        assetId: String(existing.id),
+        logicalKey: String(existing.logical_key),
+        version: nextVersion,
+        origin: "human",
+        actor: input.actor,
+      });
       const payload: Record<string, unknown> = {
         ...updated,
         version_origin: "human",
