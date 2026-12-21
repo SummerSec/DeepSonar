@@ -24,7 +24,7 @@ export async function persistPreparedJob(
       ? {
           project_knowledge_catalog: { entries: [], hash: sha256("[]") },
           platform_tools: runtimeSnapshot.platform_tools.filter(
-            (tool) => tool !== "list_shared_assets" && (tool as string) !== "request_shared_asset",
+            (tool) => tool !== "list_shared_assets" && tool !== "request_shared_asset",
           ),
           ...emptyIsolatedSharedAssetsSnapshot("trial_arm_asset_free"),
         }

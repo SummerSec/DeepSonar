@@ -2500,7 +2500,7 @@ JOIN (VALUES
 
 ### 执行步骤
 
-1. 先检查 `/workspace`、已挂载只读工作区快照清单（`/workspace/.deepsonar/workspace-snapshots-catalog.json` 与 `/workspace/.deepsonar/snapshots/`，含 `source_baseline`、`build_and_index_cache`、`analysis_context`）、冻结共享资产（`list_shared_assets`）与项目知识（`search_project_knowledge` / `read_project_knowledge`），优先复用已有基线，不得因习惯默认重新下载代码；确需拉取大仓库且已授权 `publish_workspace_snapshot` 时，可发布只读 `source_baseline` 供同画布后续 Job 复用。
+1. 先检查 `/workspace`、已挂载只读工作区快照清单（`/workspace/.deepsonar/workspace-snapshots-catalog.json` 与 `/workspace/.deepsonar/snapshots/`，含 `source_baseline`、`build_and_index_cache`、`analysis_context`）、冻结共享资产（先 `list_shared_assets` 浏览候选元数据，确需原件再用 `request_shared_asset` 按需只读交付）与项目知识（`search_project_knowledge` / `read_project_knowledge`），优先复用已有基线，不得因习惯默认重新下载代码；确需拉取大仓库且已授权 `publish_workspace_snapshot` 时，可发布只读 `source_baseline` 供同画布后续 Job 复用。
 2. 核对本轮 prompt 目标、边界与已有画布事实，避免重复收集既有结论。
 3. 优先采集可复查的一手证据：文件路径与行号、URL、版本、提交号、配置键、制品摘要、命令及关键输出；能力不存在时如实说明限制，不得臆造调用结果。
 4. 每得到一个新增原子事实立即提交 `emit_fact`，`description` 必须写明证据、来源与仍未知项，不得只写「已检查」或泛泛建议。
@@ -2523,7 +2523,7 @@ $instructions$),
 ### 执行步骤
 
 1. 先区分画布中的已证实事实、未验证假设与证据缺口；不得将上游 `Finding` 标题或其他 Agent 的叙述直接当作真相。
-2. 优先读取 `/workspace`、已挂载只读工作区快照（`/workspace/.deepsonar/workspace-snapshots-catalog.json`，含 `source_baseline`、`build_and_index_cache`、`analysis_context`）、冻结共享资产（`list_shared_assets`）与项目知识（`search_project_knowledge` / `read_project_knowledge`）；仅在关键信息缺失且冻结网络边界允许时补充获取最小材料。
+2. 优先读取 `/workspace`、已挂载只读工作区快照（`/workspace/.deepsonar/workspace-snapshots-catalog.json`，含 `source_baseline`、`build_and_index_cache`、`analysis_context`）、冻结共享资产（先 `list_shared_assets` 浏览候选，按需用 `request_shared_asset` 交付只读原件）与项目知识（`search_project_knowledge` / `read_project_knowledge`）；仅在关键信息缺失且冻结网络边界允许时补充获取最小材料。
 3. 逐段追踪输入入口、信任边界、数据流、控制流、前置条件、影响链与反例；每条推论必须回指具体文件行、接口、配置键或命令输出。
 4. 明确列出不确定项与下一步最小复核/测试目标，使后续 `review`、`test` 或 `audit` 可以独立复核；不得自行派生 Job 或修改画布状态。
 
@@ -2573,7 +2573,7 @@ $instructions$),
 
 ### 执行步骤
 
-1. 先写清待测假设、成功判据、阴性对照与安全边界，优先复用 `/workspace`、已挂载只读工作区快照（`/workspace/.deepsonar/workspace-snapshots-catalog.json`）、冻结共享资产（`list_shared_assets`）与项目知识（`search_project_knowledge` / `read_project_knowledge`）搭建隔离环境。
+1. 先写清待测假设、成功判据、阴性对照与安全边界，优先复用 `/workspace`、已挂载只读工作区快照（`/workspace/.deepsonar/workspace-snapshots-catalog.json`）、冻结共享资产（先 `list_shared_assets` 浏览候选，按需用 `request_shared_asset` 交付只读原件）与项目知识（`search_project_knowledge` / `read_project_knowledge`）搭建隔离环境。
 2. 执行最小复现并同步执行阴性对照或反证尝试，准确记录目标版本（`subject_revision`）、环境、步骤、预期、实际输出及产物引用；不得伪造结果。若本轮需配合形式化验证，可在 `emit_fact.verification.vulnology` 中仅填写已核实的 `rule`/`cwe` 与 `evidence`，严禁伪造布尔前提。可复用的 PoC、脚本或工件可经 `publish_shared_asset` 发布。
 3. 补证轮次必须绑定 `finding_id`，并与 `review` Job 分离，禁止同一 Job 自证；没有目标 Finding 时只提交普通 Fact，不传 verification、不编造 finding_id。
 
@@ -2602,7 +2602,7 @@ $instructions$),
 
 ### 执行步骤
 
-1. 先核对 `/workspace`、已挂载只读工作区快照、共享资产（`list_shared_assets`）与项目知识（`search_project_knowledge` / `read_project_knowledge`），确认仓库路径、分支、构建与测试命令；保留已有修改，不做无关重构，不引入非必需依赖，未经本轮 prompt 明确授权不得提交、推送或部署。
+1. 先核对 `/workspace`、已挂载只读工作区快照、共享资产（先 `list_shared_assets` 浏览候选，按需用 `request_shared_asset` 交付只读原件）与项目知识（`search_project_knowledge` / `read_project_knowledge`），确认仓库路径、分支、构建与测试命令；保留已有修改，不做无关重构，不引入非必需依赖，未经本轮 prompt 明确授权不得提交、推送或部署。
 2. 修改前记录目标缺陷基线或最小复现；修改后运行直接相关的类型检查、单元测试或构建验证，如实区分通过、失败与未验证项。
 3. Worker 工作区在结果回传后销毁；必须通过 `emit_fact` 与 `mark_job_done` 交付变更文件清单、关键 diff、验证命令及结果、以及工作区销毁后的复现步骤；需留存补丁工件时可经 `publish_shared_asset` 发布。
 
@@ -2623,7 +2623,7 @@ $instructions$),
 
 ### 执行步骤
 
-1. 先检查 `/workspace`、已挂载只读工作区快照（`/workspace/.deepsonar/snapshots/source_baseline`）、冻结共享资产（`list_shared_assets`）与项目知识（`search_project_knowledge` / `read_project_knowledge`），优先复用已有材料；确需克隆仓库时默认浅克隆（`git clone --depth 1`），仅确需提交历史时全量克隆；大仓库先克隆再列清单，获准 `publish_workspace_snapshot` 时可发布 `source_baseline` 供同画布后续 Job 复用。
+1. 先检查 `/workspace`、已挂载只读工作区快照（`/workspace/.deepsonar/snapshots/source_baseline`）、冻结共享资产（先 `list_shared_assets` 浏览候选元数据，确需原件再用 `request_shared_asset` 按需只读交付）与项目知识（`search_project_knowledge` / `read_project_knowledge`），优先复用已有材料；确需克隆仓库时默认浅克隆（`git clone --depth 1`），仅确需提交历史时全量克隆；大仓库先克隆再列清单，获准 `publish_workspace_snapshot` 时可发布 `source_baseline` 供同画布后续 Job 复用。
 2. 先建立攻击面、信任边界、外部输入入口与敏感操作清单，再按暴露面与潜在影响排序检查。
 3. 每条安全 `Finding` 必须包含可定位坐标（文件行、URL/API 路径、配置键、日志坐标或制品版本）、根因、触发路径、可复核证据以及结构化 `impact`（`attacker_entry`、`victim_resource`、`impact_flow` 或有依据的 `impact_waiver`），不得只在 `summary` 中叙述影响。
 4. `severity` 仅依据真实影响与利用前提评定；是否派生 `verify` 由 Scheduler 按冻结规则决定，不得建议或覆盖。若需提交显式 `vulnology` 结构化请求，必须仅填写已核实证据，不得伪造布尔前提。

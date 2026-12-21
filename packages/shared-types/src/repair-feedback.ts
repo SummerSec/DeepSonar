@@ -23,6 +23,12 @@ const PERMANENT_CONTROL_CODES = new Set([
   "job_not_running",
   "forbidden_control_file",
   "pi_om_configuration_invalid",
+  "shared_asset_unavailable",
+  "shared_asset_request_forbidden",
+  "shared_asset_on_demand_unsupported",
+  "SHARED_ASSET_UNAVAILABLE",
+  "SHARED_ASSET_REQUEST_FORBIDDEN",
+  "SHARED_ASSET_ON_DEMAND_UNSUPPORTED",
 ]);
 
 export const RepairFeedbackRemainingBudget = z
@@ -108,6 +114,8 @@ const TRANSIENT_CONTROL_CODES = new Set([
   "event_rate_limited",
   "HANDLER_UNAVAILABLE",
   "COMPLETION_GATEWAY_REQUEST_INFLIGHT",
+  "shared_asset_storage_unavailable",
+  "SHARED_ASSET_STORAGE_UNAVAILABLE",
 ]);
 
 export function repairCategoryForControlFailure(input: {
@@ -117,7 +125,11 @@ export function repairCategoryForControlFailure(input: {
 }): RepairFeedbackCategory {
   if (input.code === "HANDLER_FAILED" || (input.statusCode === 500 || input.statusCode === 503)
     && !TRANSIENT_CONTROL_CODES.has(input.code)) return "unknown_external_effect";
-  if (input.code === "plan_unknown_effect") return "unknown_external_effect";
+  if (
+    input.code === "plan_unknown_effect"
+    || input.code === "shared_asset_delivery_unknown"
+    || input.code === "SHARED_ASSET_DELIVERY_UNKNOWN"
+  ) return "unknown_external_effect";
   if (
     TRANSIENT_CONTROL_CODES.has(input.code)
     || input.statusCode === 429
@@ -273,6 +285,18 @@ function nextActionFor(input: {
   }
   if (input.category === "permanent_failure") {
     return "不要重试此提案；先修复 Job 权限、状态或平台配置。";
+  }
+  if (input.code === "invalid_shared_asset_ref" || input.code === "shared_asset_sha256_mismatch") {
+    return "请重新调用 list_shared_assets 查看本次冻结清单，成对复制同一条记录中的 version_id 和 content_sha256，修正后使用新的 Idempotency-Key 重新提交。";
+  }
+  if (input.code === "shared_asset_delivery_quota_exceeded") {
+    return "本 Attempt 共享资产按需交付额度不足；只补取确需且在剩余额度内的候选文件，或利用已交付文件继续执行，本次拒绝不终止 Job。";
+  }
+  if (input.code === "shared_asset_storage_unavailable" || input.code === "SHARED_ASSET_STORAGE_UNAVAILABLE") {
+    return "共享资产存储暂不可用且本次未产生外部交付；可稍后使用同一或新的 Idempotency-Key 重试，可选文件不可用时不阻塞其余工作。";
+  }
+  if (input.code === "shared_asset_delivery_unknown" || input.code === "SHARED_ASSET_DELIVERY_UNKNOWN") {
+    return "该共享资产版本的交付结果尚未确认，严禁换新 Idempotency-Key 自动重放；请用原 receipt_key 查询只读对账结果或等待宿主对账。";
   }
   if (input.code === "graph_query_budget_exceeded") {
     return "收窄查询或改用 overview；不要试图一次拉全图。预算耗尽后停止 graph_query。";

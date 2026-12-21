@@ -307,8 +307,9 @@ if (!testDatabaseUrl) {
         const beforeFileEntry = beforeChanges.files.find((r: { version_id: string }) => r.version_id === file.version_id);
         assert.deepEqual(beforeFileEntry.classification.domains, []);
         assert.deepEqual(beforeFileEntry.classification.suggestions.kinds, ["api"]);
-        // 阶段 B 独立合入过渡期（阶段 C request_shared_asset 上线前）：默认无显式输入的普通作业保持既有已授权文件初始可读交付。
-        assert.equal(beforeFileEntry.initial_delivery, true);
+        // 阶段 C 正式语义：默认未传 shared_asset_inputs 的普通作业采用零初始挂载 + 按需 request_shared_asset 补取。
+        assert.equal(beforeFileEntry.initial_delivery, false);
+        assert.equal(beforeFileEntry.delivery_mode, "candidate");
         assert.equal(beforeFileEntry.selection_reason, "scope_candidate");
         // 跨领域精确查询用两个明确添加的领域。文件自身只有资料类型建议。
         const dual = { domains: { add: ["mobile", "web"], remove: [] }, platforms: { add: ["ios"], remove: [] } };

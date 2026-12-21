@@ -17,6 +17,7 @@
 | LSP / CLI 能力调用 | 缺失或 0 不限，正数上限 10000；内置目录不再默认有限；LSP adapter 执行显式调用上限，CLI 字段目前为声明，不冒充已执行计数 | `language-server-adapter.mjs`、能力目录与共享 schema |
 | 内置 Capability Pack token | 不填 `max_tokens`，保留显式声明能力；不是新增的消费计量器 | `domains/capability-pack/catalog.ts` |
 | Plan 用量预算 | 可选字段，无默认额度；本次不宣称未接线字段已实现消费熔断 | `packages/shared-types/src/plan.ts` |
+| 共享资产按需交付额度 | 按 Attempt 强制单作业交付文件数、累计交付字节数与并发交付上限，默认值与上下界以 [`config.ts`](../apps/scheduler/src/config.ts) 常量为准（`DEEPSONAR_SHARED_ASSET_MAX_JOB_FILES`、`DEEPSONAR_SHARED_ASSET_MAX_JOB_BYTES`、`DEEPSONAR_SHARED_ASSET_MAX_CONCURRENT_DELIVERIES`）；重复交付同 `version_id` 幂等不重复计账，超限返回可修正 `RepairFeedback` | `apps/scheduler/src/config.ts`、`apps/scheduler/src/domains/shared-assets/on-demand-delivery.ts` |
 
 无限不是未知：修正 `limit_tokens=0` 且 `remaining_tokens=null` 表示无限，`usage_status` 继续区分 known/pending/unknown；pending 或未知外部效果仍须停止并对账。有限 token 上限是结算后的累计熔断，单次输入/缓存成本可能超额；保留实际账本，不承诺精确的调用前费用上界。
 

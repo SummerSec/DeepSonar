@@ -12,7 +12,9 @@ import type {
   AssetFacet,
   AssetSelections,
   FrozenSharedAssetClassification,
+  FrozenSharedAssetsPolicy,
   SharedAssetDeliveryState,
+  SharedAssetIsolationMode,
   SharedAssetSelectionBasis,
 } from "@deepsonar/shared-types";
 import { AssetConflict, classificationDetail, effectiveSelection, readClassification, saveClassification, type ClassificationUpdate } from "./classification.js";
@@ -39,6 +41,14 @@ export class SharedAssetScopeError extends Error {
 
 export type SharedAssetOrigin = "human" | "agent" | "system";
 
+export type {
+  FrozenSharedAssetClassification,
+  FrozenSharedAssetsPolicy,
+  SharedAssetIsolationMode,
+  SharedAssetSelectionBasis,
+};
+export type SharedAssetSelectionReason = SharedAssetSelectionBasis;
+
 export interface SharedAssetSelection {
   asset_id: string;
   version_id: string;
@@ -55,6 +65,8 @@ export interface SharedAssetSelection {
   summary?: string | null;
   updated_at?: string;
   version_created_at?: string;
+  /** 仅历史或过渡快照可能残留；阶段 C 从 shared_asset_blobs 实时解析，不依赖且不向来宾暴露。 */
+  blob_uri?: string;
   /** 仅服务端冻结目标只读挂载路径；未确认交付前严禁作为 read_path 返回给来宾。 */
   mount_path: string;
   /** 冻结有效分类与低可靠建议（创建期单事务快照；严禁写入宿主 blob_uri）。 */

@@ -1794,6 +1794,7 @@ export async function resolveAgentSnapshotForJob(
     cliCapabilityIds?: readonly string[] | null;
     piExtensionIds?: readonly string[] | null;
     sharedAssetInputs?: ReadonlyArray<{ version_id: string; content_sha256: string; source?: "explicit_user_input" | "contract_required" }>;
+    preserveFrozenInputs?: boolean;
     sharedAssetIsolationMode?: import("@deepsonar/shared-types").SharedAssetIsolationMode;
     explicitlyAssociatedVersionIds?: readonly string[];
     isolatedMakerJobIds?: readonly string[];
@@ -1821,6 +1822,7 @@ export async function resolveAgentSnapshotForJob(
     allowedTools: snapshot.platform_tools,
     forbidRequestAssets: jobType === "hub_reason" || snapshot.role_kind === "hub",
     sharedAssetInputs: options?.sharedAssetInputs,
+    preserveFrozenInputs: options?.preserveFrozenInputs,
     explicitlyAssociatedVersionIds: options?.explicitlyAssociatedVersionIds,
     isolatedMakerJobIds: options?.isolatedMakerJobIds,
   });

@@ -23,7 +23,6 @@ export const DEEPSONAR_GATEWAY_PROXY_HOST = "deepsonar-gateway-proxy";
 export const SHARED_ASSETS_MOUNT_PATH = "/workspace/.deepsonar/shared";
 export const SHARED_ASSETS_VOLUME_LABEL = "deepsonar.shared_assets.managed";
 export const SHARED_ASSETS_JOB_LABEL = "deepsonar.shared_assets.job";
-const SHARED_ASSETS_VOLUME_RE = /^deepsonar-assets-[a-z0-9][a-z0-9_.-]{0,62}$/;
 export const WORKSPACE_RESERVED_ROOTS = [
   "/workspace/.deepsonar",
   "/workspace/.deepsonar-home",
@@ -245,14 +244,6 @@ export async function writeTerminalInput(
   await process.write(data);
 }
 
-export function sharedAssetsVolumeBinds(mount?: { volumeName: string }): string[] {
-  if (!mount) return [];
-  if (!SHARED_ASSETS_VOLUME_RE.test(mount.volumeName)) {
-    throw new Error("shared assets volume must be a Scheduler-owned deepsonar-assets-* named volume");
-  }
-  return [`${mount.volumeName}:${SHARED_ASSETS_MOUNT_PATH}:ro`];
-}
-
 /** Verify the guest's unique read-only mount; this does not authenticate its backing source. */
 export function assertSharedAssetsGuestMount(procMounts: string, mountPath = SHARED_ASSETS_MOUNT_PATH): void {
   const mounts = procMounts.split("\n").map((line) => line.trim().split(/\s+/))
@@ -261,26 +252,6 @@ export function assertSharedAssetsGuestMount(procMounts: string, mountPath = SHA
   const options = mounts[0]![3]?.split(",") ?? [];
   if (mounts.length !== 1 || !options.includes("ro") || options.includes("rw")) {
     throw new RuntimeImageContractError("shared assets volume must have one read-only guest mount");
-  }
-}
-
-export function assertSharedAssetsContainerMount(
-  inspected: { Mounts?: unknown },
-  volumeName: string,
-): void {
-  const mounts = Array.isArray(inspected.Mounts) ? inspected.Mounts : [];
-  const targetMounts = mounts.filter((entry) => (
-    entry && typeof entry === "object"
-    && (entry as Record<string, unknown>).Destination === SHARED_ASSETS_MOUNT_PATH
-  ));
-  const mount = targetMounts[0] as Record<string, unknown> | undefined;
-  if (
-    targetMounts.length !== 1
-    || mount?.Type !== "volume"
-    || mount?.Name !== volumeName
-    || mount?.RW !== false
-  ) {
-    throw new Error("sandbox shared assets mount does not match the frozen read-only volume");
   }
 }
 

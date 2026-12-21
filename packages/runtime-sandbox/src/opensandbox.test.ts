@@ -24,6 +24,7 @@ import {
   sharedAssetsParentDockerExecArgs,
   sharedAssetsParentRepairCommand,
   sharedAssetsParentWritableProbeCommand,
+  sharedAssetsPublishedSubtreeProbeCommand,
   type GatewayHostsInjectResult,
   type OpenSandboxClient,
   type OpenSandboxCreateInput,
@@ -31,6 +32,7 @@ import {
   type OpenSandboxSession,
 } from "./opensandbox.js";
 import { RUNTIME_MANUAL_CONTRACT, RUNTIME_MANUAL_INDEX_PATH, RuntimeImageContractError } from "./runtime-shared.js";
+import { OnDemandVolumeAdmissionError, SHARED_ASSETS_PUBLISHED_SUBDIR } from "./shared-assets-on-demand-volume.js";
 import { isManagedRuntimeResource } from "./opensandbox-version.js";
 
 function fakeSession(id = "sbx-1"): OpenSandboxSession & {
@@ -132,7 +134,7 @@ test("OpenSandbox create input freezes job/attempt identity and Scheduler TTL", 
     image: "deepsonar-base@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     network: "none",
     limits,
-    sharedAssetsMount: { volumeName: "deepsonar-assets-11111111-1111-4111-8111-111111111111" },
+    sharedAssetsMount: { volumeName: "deepsonar-assets-11111111-1111-4111-8111-111111111111", subPath: SHARED_ASSETS_PUBLISHED_SUBDIR },
   });
   assert.equal(input.timeoutSeconds, null);
   assert.equal(input.metadata["deepsonar.job"], "11111111-1111-4111-8111-111111111111");
@@ -158,8 +160,20 @@ test("OpenSandbox create input freezes job/attempt identity and Scheduler TTL", 
   assert.deepEqual(k8sFractional.resource, { cpu: "400m", memory: "2048Mi" });
   assert.equal(requireOpenSandboxLimits(limits).pidsLimit, 512);
   assert.equal(input.volumes[0]?.readOnly, true);
+  assert.equal(input.volumes[0]?.subPath, SHARED_ASSETS_PUBLISHED_SUBDIR);
   assert.equal(input.volumes[0]?.pvc.claimName, "deepsonar-assets-11111111-1111-4111-8111-111111111111");
   assert.equal(input.volumes[0]?.pvc.createIfNotExists, false);
+  assert.throws(
+    () => mapOpenSandboxCreateInput({
+      jobId: "11111111-1111-4111-8111-111111111111",
+      attemptId: "22222222-2222-4222-8222-222222222222",
+      image: "deepsonar-base@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      network: "none",
+      limits,
+      sharedAssetsMount: { volumeName: "deepsonar-assets-11111111-1111-4111-8111-111111111111", subPath: "" as "published" },
+    }),
+    (error: unknown) => error instanceof OnDemandVolumeAdmissionError && error.code === "VOLUME_ROOT_EXPOSED",
+  );
   assert.ok(!Object.values(input.env).some((value) => /api[_-]?key/i.test(value)));
   assert.equal(input.platform, undefined);
   assert.equal(input.extensions, undefined);
@@ -751,7 +765,7 @@ test("OpenSandbox provision fail-closes when the shared assets volume is not Sch
     image: "img@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     network: "none",
     limits,
-    sharedAssetsMount: { volumeName: "deepsonar-assets-11111111-1111-4111-8111-111111111111" },
+    sharedAssetsMount: { volumeName: "deepsonar-assets-11111111-1111-4111-8111-111111111111", subPath: SHARED_ASSETS_PUBLISHED_SUBDIR },
   }), /Scheduler-managed volume/);
   assert.equal(client.created.length, 0);
 });
@@ -782,7 +796,7 @@ test("OpenSandbox Kubernetes provision skips Docker volume inspect", async () =>
     image: "img@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     network: "none",
     limits,
-    sharedAssetsMount: { volumeName: "deepsonar-assets-11111111-1111-4111-8111-111111111111" },
+    sharedAssetsMount: { volumeName: "deepsonar-assets-11111111-1111-4111-8111-111111111111", subPath: SHARED_ASSETS_PUBLISHED_SUBDIR },
   });
   assert.equal(inspected, 0);
   assert.equal(client.created.length, 1);
@@ -806,7 +820,7 @@ test("OpenSandbox provision fail-closes when the shared assets volume is not mou
     image: "img@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     network: "none",
     limits,
-    sharedAssetsMount: { volumeName: "deepsonar-assets-11111111-1111-4111-8111-111111111111" },
+    sharedAssetsMount: { volumeName: "deepsonar-assets-11111111-1111-4111-8111-111111111111", subPath: SHARED_ASSETS_PUBLISHED_SUBDIR },
   }), /shared assets volume was not mounted/);
 });
 
@@ -833,7 +847,7 @@ for (const mounts of [
       attemptId: "22222222-2222-4222-8222-222222222222",
       image: "img@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       network: "none", limits,
-      sharedAssetsMount: { volumeName: "deepsonar-assets-11111111-1111-4111-8111-111111111111" },
+      sharedAssetsMount: { volumeName: "deepsonar-assets-11111111-1111-4111-8111-111111111111", subPath: SHARED_ASSETS_PUBLISHED_SUBDIR },
     }), RuntimeImageContractError);
     assert.equal(client.created.length, 1);
     assert.equal(killed, 1);
@@ -878,8 +892,40 @@ const sharedProvisionInput = {
   image: "img@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   network: "none" as const,
   limits,
-  sharedAssetsMount: { volumeName: "deepsonar-assets-11111111-1111-4111-8111-111111111111" },
+  sharedAssetsMount: {
+    volumeName: "deepsonar-assets-11111111-1111-4111-8111-111111111111",
+    subPath: SHARED_ASSETS_PUBLISHED_SUBDIR as "published",
+  },
 };
+
+test("OpenSandbox provision rejects guest mounts that expose staging or host-meta", async () => {
+  const session = fakeSession();
+  const base = session.run.bind(session);
+  let killed = 0;
+  let closed = 0;
+  session.kill = async () => { killed += 1; };
+  session.close = async () => { closed += 1; };
+  session.run = async (command, runOptions) => {
+    if (command === "cat /proc/mounts") {
+      return { exitCode: 0, stdout: "/dev/sda /workspace/.deepsonar/shared ext4 ro 0 0\n", stderr: "" };
+    }
+    if (command === sharedAssetsPublishedSubtreeProbeCommand()) {
+      return { exitCode: 1, stdout: "", stderr: "" };
+    }
+    return base(command, runOptions);
+  };
+  const client = fakeClient(session);
+  client.list = async () => [];
+  const runner = new OpenSandboxRunner(client, undefined, {
+    kubernetesResources: true,
+  });
+  await assert.rejects(
+    runner.provision(sharedProvisionInput),
+    (error: unknown) => error instanceof OnDemandVolumeAdmissionError && error.code === "VOLUME_ROOT_EXPOSED",
+  );
+  assert.equal(killed, 1);
+  assert.equal(closed, 1);
+});
 
 test("shared assets parent repair targets only the mount parent and tolerates dropped CAP_CHOWN", () => {
   assert.equal(SHARED_ASSETS_PARENT_PATH, "/workspace/.deepsonar");

@@ -204,7 +204,13 @@ try {
       runtime_image_id: null, runtime_image_version_id: null, admission_scan_id: null, tools_manifest_sha256: toolManifestSha, manual: toolManifest.manual,
       contract_version: "deepsonar.runtime.contract/v1" },
   });
-  const newJob = async (mode: string, extra: Record<string, unknown> = {}, finding?: any, shared?: any) => {
+  const newJob = async (
+    mode: string,
+    extra: Record<string, unknown> = {},
+    finding?: any,
+    shared?: any,
+    approvedVerifyVersionIds?: string[],
+  ) => {
     const id = randomUUID(); const canvasId = finding?.canvas_id || randomUUID();
     if (!finding) {
       await sql`INSERT INTO canvases (id,project_id,title,target_json) VALUES (${canvasId},${projectId},${`REA ${mode}`},
@@ -221,11 +227,24 @@ try {
       job_skill_catalog: await freezeJobSkillCatalog(sql, projectId),
       project_knowledge_catalog: await freezeProjectKnowledgeCatalog(sql, projectId),
     };
-    if (shared) Object.assign(snapshot, { shared_assets: shared.assets, shared_assets_revision: shared.revision });
+    if (shared) {
+      Object.assign(snapshot, { shared_assets: shared.assets, shared_assets_revision: shared.revision });
+      if (mode === "verify") {
+        // 复用生产独立复核策略：仅对经独立性核准的客观 REA 归档显式标 initial_delivery=true 经 published/ 只读挂载，
+        // 保持 can_request_assets=false 且不暴露未经核准的项目目录文件。
+        Object.assign(
+          snapshot,
+          assets.applyIndependentVerifySharedAssetPolicy(snapshot, {
+            findingId: finding?.id ?? null,
+            approvedVersionIds: approvedVerifyVersionIds ?? [],
+          }),
+        );
+      }
+    }
     await sql`INSERT INTO jobs (id,project_id,canvas_id,finding_id,type,status,agent_snapshot_json,payload_json,timeout_sec)
       VALUES (${id},${projectId},${canvasId},${finding?.id ?? null},${mode === "verify" ? "verify_finding" : "audit"},'pending',
         ${sql.json(snapshot)},${sql.json(finding ? { finding, verification_attempt: 1 } : { intent: { prompt: "Run the deterministic REA acceptance actor; all observations must use Job Control API." } })},600)`;
-    if (shared) await assets.recordJobSharedAssets(sql, id, shared.assets);
+    if (shared) await assets.recordJobSharedAssets(sql, id, snapshot.shared_assets ?? []);
     jobIds.push(id);
     return { id, canvasId };
   };
@@ -332,7 +351,13 @@ try {
   const frozen = await assets.resolveSharedAssetSelection(sql, projectId, []);
   const archived = frozen.assets.find((asset) => asset.version_id === observed.asset.id);
   assert.ok(archived);
-  const verifier = await newJob("verify", { archive_read_path: archived.mount_path, archive_sha256: archived.sha256 }, finding, frozen);
+  const verifier = await newJob(
+    "verify",
+    { archive_read_path: archived.mount_path, archive_sha256: archived.sha256 },
+    finding,
+    frozen,
+    [archived.version_id],
+  );
   assert.notEqual(verifier.id, maker.id);
   await run(verifier.id, "verify");
   const [round] = await sql`SELECT proposed_verdict,final_outcome,status,evidence_snapshot_json FROM finding_verification_rounds WHERE verify_job_id=${verifier.id}`;

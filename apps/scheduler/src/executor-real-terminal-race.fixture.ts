@@ -69,6 +69,22 @@ const fakeSql = Object.assign(async (strings: TemplateStringsArray, ...values: u
     return publication.attemptCurrent === false ? [] : [{ id: attemptId }];
   }
   if (query.includes("FROM human_requests")) return []; // This fixture has no durable continuation checkpoint.
+  if (query.includes("FROM shared_asset_project_policies")) {
+    return [{ platform_enabled: true }];
+  }
+  if (query.includes("FROM shared_asset_versions v")) {
+    return snapshot.shared_assets.map((item) => ({ version_id: item.version_id }));
+  }
+  if (query.includes("FROM job_attempt_effects") && query.includes("shared_asset_deliver")) {
+    return snapshot.shared_assets
+      .filter((item) => typeof item.mount_path === "string" && Boolean(frozenResourceFiles[item.mount_path]))
+      .map((item) => ({
+        version_id: item.version_id,
+        status: "settled",
+        outcome: "delivered",
+        read_path: item.mount_path,
+      }));
+  }
   throw new Error(`Unexpected executor database access: ${query}`);
 }, { json: (value: unknown) => value });
 mock.module(new URL("./db.js", import.meta.url), { namedExports: { ...database, sql: fakeSql } });

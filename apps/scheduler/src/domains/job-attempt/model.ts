@@ -50,6 +50,7 @@ export const EFFECT_KINDS = [
   "sandbox_destroy",
   "canvas_delivery",
   "gateway_model_request",
+  "shared_asset_deliver",
 ] as const;
 
 export type EffectKind = (typeof EFFECT_KINDS)[number];

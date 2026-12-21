@@ -20,6 +20,14 @@ import {
 } from "./runtime-shared.js";
 import { docker } from "./runtime-docker.js";
 import {
+  OnDemandVolumeAdmissionError,
+  SHARED_ASSETS_HOST_META_SUBDIR,
+  SHARED_ASSETS_PUBLISHED_SUBDIR,
+  SHARED_ASSETS_STAGING_SUBDIR,
+  SHARED_ASSETS_VOLUME_META_FILE,
+  assertDockerOnDemandVolumeOwnership,
+} from "./shared-assets-on-demand-volume.js";
+import {
   TRAFFIC_AUDIT_SIDECAR_DELIVERY_ERROR_CODE,
   buildSidecarTrafficAuditConfigPayload,
   injectTrafficAuditConfigToDockerSidecar,
@@ -93,6 +101,7 @@ export interface OpenSandboxCreateInput {
     name: string;
     mountPath: string;
     readOnly: true;
+    subPath?: string;
     pvc: { claimName: string; createIfNotExists: false };
   }>;
   /** Scheduler/PoC only. Agent and Hub cannot choose the sandbox architecture. */
@@ -424,12 +433,21 @@ export function mapOpenSandboxCreateInput(input: ProvisionInput): OpenSandboxCre
     ...(extensions ? { extensions } : {}),
     volumes: [
       ...(input.sharedAssetsMount
-        ? [{
-            name: input.sharedAssetsMount.volumeName,
-            mountPath: SHARED_ASSETS_MOUNT_PATH,
-            readOnly: true as const,
-            pvc: { claimName: input.sharedAssetsMount.volumeName, createIfNotExists: false as const },
-          }]
+        ? (() => {
+            if (input.sharedAssetsMount.subPath !== SHARED_ASSETS_PUBLISHED_SUBDIR) {
+              throw new OnDemandVolumeAdmissionError(
+                "VOLUME_ROOT_EXPOSED",
+                `共享资产卷只允许挂载 ${SHARED_ASSETS_PUBLISHED_SUBDIR} 发布子树，禁止挂载卷根或暴露暂存目录`,
+              );
+            }
+            return [{
+              name: input.sharedAssetsMount.volumeName,
+              mountPath: SHARED_ASSETS_MOUNT_PATH,
+              readOnly: true as const,
+              subPath: SHARED_ASSETS_PUBLISHED_SUBDIR,
+              pvc: { claimName: input.sharedAssetsMount.volumeName, createIfNotExists: false as const },
+            }];
+          })()
         : []),
       ...(input.workspaceSnapshotMounts ?? []).map((mount) => ({
         name: mount.volumeName,
@@ -555,6 +573,15 @@ export const SHARED_ASSETS_PARENT_PATH = path.posix.dirname(SHARED_ASSETS_MOUNT_
 export function sharedAssetsParentWritableProbeCommand(): string {
   const dir = shellQuote(SHARED_ASSETS_PARENT_PATH);
   return `test -d ${dir} && test ! -L ${dir} && test -w ${dir} && test -x ${dir}`;
+}
+
+export function sharedAssetsPublishedSubtreeProbeCommand(): string {
+  const mount = shellQuote(SHARED_ASSETS_MOUNT_PATH);
+  const staging = shellQuote(`${SHARED_ASSETS_MOUNT_PATH}/${SHARED_ASSETS_STAGING_SUBDIR}`);
+  const hostMeta = shellQuote(`${SHARED_ASSETS_MOUNT_PATH}/${SHARED_ASSETS_HOST_META_SUBDIR}`);
+  const metaFile = shellQuote(`${SHARED_ASSETS_MOUNT_PATH}/${SHARED_ASSETS_VOLUME_META_FILE}`);
+  const dotStaging = shellQuote(`${SHARED_ASSETS_MOUNT_PATH}/.staging`);
+  return `test -d ${mount} && ! test -e ${staging} && ! test -e ${hostMeta} && ! test -e ${metaFile} && ! test -e ${dotStaging}`;
 }
 
 /**
@@ -773,7 +800,7 @@ export interface OpenSandboxRunnerOptions {
    */
   kubernetesResources?: boolean;
   /** Docker 路径：create 前校验 Scheduler 已准备的 labeled volume，避免引擎自动建空卷。 */
-  inspectSharedAssetsVolume?: (volumeName: string, jobId: string) => Promise<void>;
+  inspectSharedAssetsVolume?: (volumeName: string, jobId: string, generation?: string) => Promise<void>;
   /**
    * Docker 路径默认走 Engine `docker exec -u 0` 修复 shared-assets 挂载父目录
    * （/workspace/.deepsonar）对 guest 的写权限；单测可替换。Kubernetes 用 execd uid=0。
@@ -799,7 +826,11 @@ export interface OpenSandboxRunnerOptions {
   }) => Promise<SidecarTrafficAuditInjectResult>;
 }
 
-export async function inspectPreparedSharedAssetsVolume(volumeName: string, jobId: string): Promise<void> {
+export async function inspectPreparedSharedAssetsVolume(
+  volumeName: string,
+  jobId: string,
+  generation?: string,
+): Promise<void> {
   const raw = await docker("volume", "inspect", volumeName, "--format", "{{json .}}");
   let inspected: unknown;
   try {
@@ -809,6 +840,14 @@ export async function inspectPreparedSharedAssetsVolume(volumeName: string, jobI
   }
   if (!inspected || typeof inspected !== "object") {
     throw new Error("shared assets volume inspect is not JSON");
+  }
+  if (generation) {
+    assertDockerOnDemandVolumeOwnership(inspected, {
+      jobId,
+      volumeGeneration: generation,
+      volumeName,
+    });
+    return;
   }
   assertSharedAssetsVolumeOwnership(inspected, volumeName, jobId);
 }
@@ -849,7 +888,7 @@ export class OpenSandboxRunner implements SandboxRunner {
     }
     if (input.sharedAssetsMount && !kubernetes) {
       const inspect = this.options.inspectSharedAssetsVolume ?? inspectPreparedSharedAssetsVolume;
-      await inspect(input.sharedAssetsMount.volumeName, input.jobId);
+      await inspect(input.sharedAssetsMount.volumeName, input.jobId, input.sharedAssetsMount.generation);
     }
     const key = `${input.jobId}:${input.attemptId}`;
     const created = this.client.create(mapOpenSandboxCreateInput({
@@ -868,7 +907,7 @@ export class OpenSandboxRunner implements SandboxRunner {
       stage = "runtime_contract";
       const snapshotMountChecks = snapshotMounts.map((mount) => ` && test -d ${mount.mountPath}`).join("");
       const contractResult = await host.run(
-        `test -d /workspace && test -x /bin/sh${input.sharedAssetsMount ? ` && test -d ${SHARED_ASSETS_MOUNT_PATH}` : ""}${snapshotMountChecks} && cat /opt/deepsonar/tool-manifest.json`,
+        `test -d /workspace && test -x /bin/sh${snapshotMountChecks} && cat /opt/deepsonar/tool-manifest.json`,
         { timeoutMs: 15_000 },
       );
       if (contractResult.exitCode !== 0) {
@@ -878,7 +917,16 @@ export class OpenSandboxRunner implements SandboxRunner {
         stage = "shared_assets";
         const mounts = await host.run("cat /proc/mounts", { timeoutMs: 5_000 });
         if (mounts.exitCode !== 0) throw new RuntimeImageContractError("shared assets mount probe failed");
-        if (input.sharedAssetsMount) assertSharedAssetsGuestMount(mounts.stdout);
+        if (input.sharedAssetsMount) {
+          assertSharedAssetsGuestMount(mounts.stdout);
+          const subtreeProbe = await host.run(sharedAssetsPublishedSubtreeProbeCommand(), { timeoutMs: 5_000 });
+          if (subtreeProbe.exitCode !== 0) {
+            throw new OnDemandVolumeAdmissionError(
+              "VOLUME_ROOT_EXPOSED",
+              "来宾共享资产挂载点暴露了卷根、staging 或 host-meta 私有目录",
+            );
+          }
+        }
         for (const mount of snapshotMounts) {
           assertSharedAssetsGuestMount(mounts.stdout, mount.mountPath);
         }

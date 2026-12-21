@@ -97,16 +97,20 @@ import {
   writeDockerHumanInboxFile,
 } from "./runtime-docker.js";
 import {
-  assertSharedAssetsContainerMount,
   assertSharedAssetsGuestMount,
   assertSharedAssetsVolumeOwnership,
   RuntimeImageContractError,
   bindProvisionAbortSignal,
   buildTerminalShellCommand,
-  sharedAssetsVolumeBinds,
   terminalShellCommand,
   writeTerminalInput,
 } from "./runtime-shared.js";
+import {
+  OnDemandVolumeAdmissionError,
+  SHARED_ASSETS_PUBLISHED_SUBDIR,
+  assertDockerOnDemandContainerMount,
+  buildDockerOnDemandMountSpec,
+} from "./shared-assets-on-demand-volume.js";
 import {
   GATEWAY_PROXY_REVISION,
   GATEWAY_PROXY_SCRIPT,
@@ -840,17 +844,43 @@ test("docker socket path prefers DOCKER_HOST unix:// sockets", () => {
   );
 });
 
-test("shared assets accept only Scheduler-owned named volumes and always mount read-only", () => {
-  assert.deepEqual(sharedAssetsVolumeBinds(undefined), []);
-  assert.deepEqual(sharedAssetsVolumeBinds({ volumeName: "deepsonar-assets-123e4567-e89b-12d3-a456-426614174000" }), [
-    "deepsonar-assets-123e4567-e89b-12d3-a456-426614174000:/workspace/.deepsonar/shared:ro",
-  ]);
-  for (const volumeName of ["/host/assets", "C:\\assets", "other-volume", "deepsonar-assets-../secret", "deepsonar-assets-name:rw"]) {
-    assert.throws(
-      () => sharedAssetsVolumeBinds({ volumeName }),
-      /Scheduler-owned deepsonar-assets/,
-    );
-  }
+test("shared assets Docker mounts require published subpath and reject whole-volume mounts", () => {
+  const jobId = "123e4567-e89b-12d3-a456-426614174000";
+  const volumeGeneration = "123e4567-e89b-12d3-a456-426614174001";
+  const volumeName = `deepsonar-assets-g${volumeGeneration.replaceAll("-", "")}`;
+  assert.equal(
+    buildDockerOnDemandMountSpec({
+      jobId,
+      volumeGeneration,
+      candidateCount: 0,
+      initialFileCount: 0,
+      onDemandEnabled: true,
+      strategy: { kind: "volume_subpath", volumeName, daemonSupportsVolumeSubpath: true },
+    }),
+    null,
+  );
+  const spec = buildDockerOnDemandMountSpec({
+    jobId,
+    volumeGeneration,
+    candidateCount: 1,
+    initialFileCount: 0,
+    onDemandEnabled: true,
+    strategy: { kind: "volume_subpath", volumeName, daemonSupportsVolumeSubpath: true },
+  });
+  assert.ok(spec && spec.kind === "volume_subpath");
+  assert.equal(spec.subpath, SHARED_ASSETS_PUBLISHED_SUBDIR);
+  assert.equal(spec.readOnly, true);
+  assert.throws(
+    () => buildDockerOnDemandMountSpec({
+      jobId,
+      volumeGeneration,
+      candidateCount: 1,
+      initialFileCount: 0,
+      onDemandEnabled: true,
+      strategy: { kind: "whole_volume", volumeName },
+    }),
+    (error: unknown) => error instanceof OnDemandVolumeAdmissionError && error.code === "VOLUME_ROOT_EXPOSED",
+  );
 });
 
 test("shared assets volume ownership is bound to the exact Job", () => {
@@ -874,25 +904,29 @@ test("shared assets volume ownership is bound to the exact Job", () => {
   );
 });
 
-test("warm attach accepts only the exact read-only shared assets mount", () => {
+test("Docker on-demand container mount requires read-only published subpath and rejects volume-root mounts", () => {
+  const volumeName = "deepsonar-assets-g123e4567e89b12d3a456426614174001";
   const expected = {
     Mounts: [{
       Type: "volume",
-      Name: "deepsonar-assets-job-1",
+      Name: volumeName,
       Destination: "/workspace/.deepsonar/shared",
       RW: false,
+      VolumeOptions: { Subpath: SHARED_ASSETS_PUBLISHED_SUBDIR },
     }],
   };
-  assert.doesNotThrow(() => assertSharedAssetsContainerMount(expected, "deepsonar-assets-job-1"));
+  assert.doesNotThrow(() => assertDockerOnDemandContainerMount(expected, { kind: "volume_subpath", volumeName }));
   for (const invalid of [
-    { ...expected, Mounts: [{ ...expected.Mounts[0], RW: true }] },
-    { ...expected, Mounts: [{ ...expected.Mounts[0], Name: "deepsonar-assets-foreign" }] },
-    { ...expected, Mounts: [{ ...expected.Mounts[0], Type: "bind" }] },
+    { Mounts: [{ ...expected.Mounts[0], RW: true }] },
+    { Mounts: [{ ...expected.Mounts[0], Name: "deepsonar-assets-gffffffffffffffffffffffffffffffff" }] },
+    { Mounts: [{ ...expected.Mounts[0], VolumeOptions: {} }] },
+    { Mounts: [{ ...expected.Mounts[0], VolumeOptions: { Subpath: "staging" } }] },
+    { Mounts: [{ ...expected.Mounts[0], Type: "bind" }] },
     { Mounts: [] },
   ]) {
     assert.throws(
-      () => assertSharedAssetsContainerMount(invalid, "deepsonar-assets-job-1"),
-      /frozen read-only volume/,
+      () => assertDockerOnDemandContainerMount(invalid, { kind: "volume_subpath", volumeName }),
+      OnDemandVolumeAdmissionError,
     );
   }
 });

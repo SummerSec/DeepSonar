@@ -68,17 +68,53 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
       expected_classification_revision: 1, classification_changes: { domains: { add: ["mobile", "web"], remove: [] } } },
   });
   const a = await put("甲.txt"), b = await put("乙.txt"), c = await put("丙.txt"), foreign = await put("甲.txt", other);
+  // 阶段 C 报告仅纳入本画布显式关联来源：模拟审计作业在本画布已确认交付 a/b/c，且审计 Attempt 已正常收口避免阻塞 maybeDispatchReport(active_attempt)。
+  const auditAttempt = await sql.begin(tx => createAttempt(tx as unknown as typeof sql, job));
+  await sql`UPDATE job_attempts SET status = 'succeeded', phase = 'terminal', finished_at = now() WHERE id = ${String(auditAttempt.id)}`;
+  const recordCanvasDelivered = async (versionId: string, contentSha256: string) => {
+    await sql`
+      INSERT INTO job_attempt_effects (
+        attempt_id, job_id, effect_id, effect_kind, replay_policy, status,
+        resource_identity_json, intent_json, settlement_json, settled_at
+      ) VALUES (
+        ${String(auditAttempt.id)}, ${job}, ${`shared_asset_deliver:${versionId}`},
+        'shared_asset_deliver', 'never', 'settled',
+        ${sql.json({ version_id: versionId, content_sha256: contentSha256 })},
+        ${sql.json({ mode: "on_demand" })},
+        ${sql.json({ outcome: "delivered", external_effect: true })},
+        now()
+      ) ON CONFLICT DO NOTHING`;
+  };
+  await recordCanvasDelivered(a.ref.version_id, a.ref.content_sha256);
+  await recordCanvasDelivered(b.ref.version_id, b.ref.content_sha256);
+  await recordCanvasDelivered(c.ref.version_id, c.ref.content_sha256);
   const task = async () => {
     const result = await sql.begin(tx => maybeDispatchReport(tx as unknown as typeof sql, canvas));
     assert.equal(result.dispatched, true, JSON.stringify(result));
     const [row] = await sql`SELECT * FROM task_reports WHERE canvas_id=${canvas} ORDER BY version DESC LIMIT 1`;
     return row;
   };
-  const prepare = async (jobId: string) => {
+  const prepare = async (jobId: string, deliveredVersionIds?: ReadonlySet<string>) => {
     const [row] = await sql`UPDATE jobs SET status='running',started_at=now(),lease_expires_at=now()+interval '1 hour'
       WHERE id=${jobId} RETURNING payload_json`;
     const input = JSON.parse(row.payload_json.report_input_json);
     const attempt = await sql.begin(tx => createAttempt(tx as unknown as typeof sql, jobId));
+    for (const source of (input.shared_asset_sources ?? []) as Array<{ version_id: string; content_sha256: string; mount_path: string }>) {
+      if (deliveredVersionIds && !deliveredVersionIds.has(source.version_id)) continue;
+      const readPath = source.mount_path;
+      await sql`
+        INSERT INTO job_attempt_effects (
+          attempt_id, job_id, effect_id, effect_kind, replay_policy, status,
+          resource_identity_json, intent_json, settlement_json, settled_at
+        ) VALUES (
+          ${String(attempt.id)}, ${jobId}, ${`shared_asset_deliver:${source.version_id}`},
+          'shared_asset_deliver', 'never', 'settled',
+          ${sql.json({ version_id: source.version_id, content_sha256: source.content_sha256, mount_path: readPath, bytes: 0 })},
+          ${sql.json({ mode: "initial", reserved_bytes: 0 })},
+          ${sql.json({ outcome: "delivered", external_effect: true, read_path: readPath, delivered_bytes: 0, counted_bytes: 0 })},
+          now()
+        )`;
+    }
     const grant = await api.mintJobCapabilityToken(jobId);
     let count = 0;
     api.registerRuntimeHandler(jobId, async context => {
@@ -129,12 +165,16 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
     assert.ok(!body.includes(c.ref.content_sha256));
     assert.equal((await get(`${endpoint}/${c.ref.version_id}/preview`)).statusCode, 404);
   });
+  let aV2VersionId = "";
+  let aV2Sha = "";
   await t.test("更新后旧报告仍读原文件，报告与原件权限分开，作业清单变化不重绑", async () => {
     const cited = (await get(endpoint)).json();
     const markdown = (await get(`/reports/${first.id}/markdown`)).rawPayload;
     await classify(a);
-    await updateSharedAsset({ id: a.id, expectedVersion: 1, expectedMetadataEtag: a.etag,
+    const updatedA = await updateSharedAsset({ id: a.id, expectedVersion: 1, expectedMetadataEtag: a.etag,
       actor: "编辑者", content: "新版", summary: "当前目录的新说明" });
+    aV2VersionId = String(updatedA.version_id);
+    aV2Sha = String(updatedA.content_sha256);
     assert.deepEqual((await get(endpoint)).json(), cited);
     assert.deepEqual((await get(`/reports/${first.id}/markdown`)).rawPayload, markdown);
     assert.equal("classification" in cited.items[0], false);
@@ -167,6 +207,7 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
       VALUES (${finding},${project},${job},'sample','单项记录','low','confirmed')`;
     await sql`INSERT INTO finding_verification_rounds(finding_id,attempt,status,proposed_verdict,final_outcome,finished_at)
       VALUES (${finding},1,'confirmed','confirmed','confirmed',now())`;
+    await recordCanvasDelivered(aV2VersionId, aV2Sha);
     const result = await sql.begin(tx => maybeDispatchFindingReport(tx as unknown as typeof sql, finding));
     assert.ok(result.dispatched, JSON.stringify(result));
     const runner = await prepare(String(result.job_id));
@@ -200,6 +241,7 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
     const ref = { version_id: String(row.version_id), content_sha256: String(row.content_sha256), section: "technical_context" };
     await sql`INSERT INTO shared_asset_project_policies(project_id,platform_enabled) VALUES (${project},true)
       ON CONFLICT (project_id) DO UPDATE SET platform_enabled=true`;
+    await recordCanvasDelivered(ref.version_id, ref.content_sha256);
     const report = await task();
     const runner = await prepare(String(report.report_job_id));
     const done = await runner.post(0, [ref, { ...c.ref, section: "summary" }], report.version);
@@ -216,5 +258,23 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
     assert.equal((await get(file)).statusCode, 403);
     await sql`UPDATE shared_asset_project_policies SET platform_enabled=true WHERE project_id=${project}`;
     assert.equal((await get(file)).statusCode, 409);
+  });
+  await t.test("ADR-0033 未在本 Attempt 确认交付的候选不得进入 report_citations", async () => {
+    const report = await task();
+    // 此时 a 已升版至 v2，仅交付 c.ref；验证未交付的本版冻结候选 latestA 被拒绝，已确认交付的 c.ref 被接纳。
+    const runner = await prepare(String(report.report_job_id), new Set([c.ref.version_id]));
+    const latestA = (runner.input.shared_asset_sources as Array<{ version_id: string; content_sha256: string }>)
+      .find((source) => source.version_id !== c.ref.version_id);
+    assert.ok(latestA, "本版报告冻结来源应包含除 c 外的另一条活跃候选");
+    const rejected = await runner.post(
+      0,
+      [{ section: "technical_context", version_id: latestA.version_id, content_sha256: latestA.content_sha256 }],
+      report.version,
+    );
+    assert.equal(rejected.statusCode, 409, rejected.payload);
+    assert.equal(rejected.json().repair.category, "model_correctable");
+    assert.match(rejected.json().repair.message, /确认交付/);
+    const accepted = await runner.post(1, [c.ref], report.version);
+    assert.equal(accepted.statusCode, 200, accepted.payload);
   });
 });

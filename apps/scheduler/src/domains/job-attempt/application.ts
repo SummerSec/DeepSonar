@@ -165,7 +165,11 @@ export async function beginEffect(db: AttemptDatabase, attemptId: string, descri
   }
   // 投递和模型请求可以在 Agent 主执行期间并发发生，只记录各自效果，
   // 不覆盖 Attempt 主程序计数器和 current_effect_id。
-  if (normalized.kind === "canvas_delivery" || normalized.kind === "gateway_model_request") {
+  if (
+    normalized.kind === "canvas_delivery"
+    || normalized.kind === "gateway_model_request"
+    || normalized.kind === "shared_asset_deliver"
+  ) {
     return attempt as AttemptRow;
   }
   const nextPhase: AttemptPhase = normalized.kind === "provision" ? "provision.effect_pending" : "agent.effect_pending";
@@ -196,7 +200,11 @@ export async function settleEffect(
       AND status = 'effect_pending'
     RETURNING effect_kind`;
   if (!effect) return getActiveAttempt(db, String((await db`SELECT job_id FROM job_attempts WHERE id = ${attemptId}`)[0]?.job_id ?? ""));
-  if (effect.effect_kind === "canvas_delivery" || effect.effect_kind === "gateway_model_request") {
+  if (
+    effect.effect_kind === "canvas_delivery"
+    || effect.effect_kind === "gateway_model_request"
+    || effect.effect_kind === "shared_asset_deliver"
+  ) {
     return getActiveAttempt(db, String((await db`SELECT job_id FROM job_attempts WHERE id = ${attemptId}`)[0]?.job_id ?? ""));
   }
   const noExternalProvision = settlement.status === "settled"

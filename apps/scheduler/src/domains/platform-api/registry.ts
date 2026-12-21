@@ -36,7 +36,7 @@ export interface PlatformRuntimeHandlerRegistration {
 }
 
 export interface PlatformOperationRejection {
-  statusCode: 409 | 422 | 429;
+  statusCode: 403 | 409 | 422 | 429 | 503;
   errorCode: string;
   retryable: boolean;
   /** Trusted domain feedback; never populated from Agent input or rejection details. */
@@ -256,3 +256,19 @@ export const registerPlatformRuntimeHandler = registerRuntimeHandler;
 export const unregisterPlatformRuntimeHandler = unregisterRuntimeHandler;
 export const invokePlatformRuntimeHandler = invokeRuntimeHandler;
 export const listPlatformRuntimeHandlers = listRuntimeHandlers;
+
+/**
+ * 进程级共享资产按需只读对账运行时槽位（由 `runtime.ts` 在 real 模式下注册，
+ * 供 `GET /operations/request_shared_asset?receipt_key=` 在不引入 `runtime.ts` 循环依赖的前提下只读对账）。
+ */
+let sharedAssetDeliveryRuntimeSlot: import("../shared-assets/on-demand-delivery.js").SharedAssetDeliveryRuntime | null = null;
+
+export function registerSharedAssetDeliveryRuntime(
+  runtime: import("../shared-assets/on-demand-delivery.js").SharedAssetDeliveryRuntime | null,
+): void {
+  sharedAssetDeliveryRuntimeSlot = runtime;
+}
+
+export function getSharedAssetDeliveryRuntime(): import("../shared-assets/on-demand-delivery.js").SharedAssetDeliveryRuntime | null {
+  return sharedAssetDeliveryRuntimeSlot;
+}

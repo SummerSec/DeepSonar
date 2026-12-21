@@ -27,7 +27,7 @@ export function isolateKnowledgeJob<T extends AgentRuntimeSnapshot>(snapshot: T,
     ...snapshot,
     // This is an intersection with admission, never a grant of missing role capabilities.
     platform_tools: snapshot.platform_tools.filter(
-      tool => tools.has(tool) && tool !== "list_shared_assets" && (tool as string) !== "request_shared_asset",
+      tool => tools.has(tool) && tool !== "list_shared_assets" && tool !== "request_shared_asset",
     ) as PlatformToolName[],
     network_policy: { allow_egress: false },
     ...isolatedSharedAssets,

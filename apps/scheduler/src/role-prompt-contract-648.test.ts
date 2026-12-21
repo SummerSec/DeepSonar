@@ -365,12 +365,16 @@ test("builtin role prompts stay aligned with current platform capabilities and d
     assert.ok(verify.includes(token), `verify prompt missing ${token}`);
   }
 
-  // Explore & Audit prefer mounted read-only workspace snapshots and shared assets before re-cloning.
+  // Explore & Audit prefer mounted read-only workspace snapshots and on-demand shared assets before re-cloning.
   for (const name of ["explore", "audit"] as const) {
     const prompt = seededRole(name);
     assert.ok(prompt.includes("source_baseline"), `${name} prompt missing source_baseline`);
     assert.ok(prompt.includes("list_shared_assets"), `${name} prompt missing list_shared_assets`);
+    assert.ok(prompt.includes("request_shared_asset"), `${name} prompt missing request_shared_asset`);
     assert.ok(prompt.includes("publish_workspace_snapshot"), `${name} prompt missing publish_workspace_snapshot`);
+  }
+  for (const name of ["verify", "report", "hub_reason"] as const) {
+    assert.equal(seededRole(name).includes("request_shared_asset"), false, `${name} must not instruct request_shared_asset`);
   }
 
   // All 6 built-in working roles include concise project knowledge query, feedback, and closeout distillation guidance.

@@ -69,6 +69,37 @@ export interface ResolveSharedAssetSelectionOptions {
   /** 独立复核场景下需要严格隔离的 maker Job ID 集合（如 finding.job_id / goal_review candidate job_id）。 */
   readonly isolatedMakerJobIds?: readonly string[];
   readonly independentAllowedVersionIds?: readonly string[];
+  /**
+   * 仅用于画布已冻结任务由 Hub 派发执行 worker（role_kind === "role"）时透传 `canvases.target_json.shared_asset_inputs`：
+   * 允许读取任务创建时已核准的精确历史版本（仅限资产仍 active 且在授权范围内），避免中途上传新版时静默升版或阻断派发；
+   * 资产归档、隔离或越权仍 fail closed。
+   */
+  readonly preserveFrozenInputs?: boolean;
+}
+
+const CANVAS_INPUT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CANVAS_INPUT_SHA256_RE = /^[0-9a-f]{64}$/i;
+
+/** 从画布 `target_json.shared_asset_inputs` 提取已冻结的用户手选输入，供执行 worker（role_kind === "role"）透传使用。 */
+export function extractCanvasExplicitSharedAssetInputs(
+  targetJson: unknown,
+): PolicySharedAssetInputRef[] {
+  if (!targetJson || typeof targetJson !== "object" || Array.isArray(targetJson)) return [];
+  const raw = (targetJson as Record<string, unknown>).shared_asset_inputs;
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: PolicySharedAssetInputRef[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const versionId = typeof (item as { version_id?: unknown }).version_id === "string"
+      ? (item as { version_id: string }).version_id.trim()
+      : "";
+    const contentSha = typeof (item as { content_sha256?: unknown }).content_sha256 === "string"
+      ? (item as { content_sha256: string }).content_sha256.trim().toLowerCase()
+      : "";
+    if (!CANVAS_INPUT_UUID_RE.test(versionId) || !CANVAS_INPUT_SHA256_RE.test(contentSha)) continue;
+    out.push({ version_id: versionId, content_sha256: contentSha, source: "explicit_user_input" });
+  }
+  return out;
 }
 
 export interface ResolvedSharedAssetSelection {
@@ -136,17 +167,7 @@ const SYSTEM_ASSET_FREE_JOB_TYPES = new Set([
   "platform_status_summary",
 ]);
 
-/**
- * 阶段 B 独立合入过渡边界（恒为 false，不暴露运行时配置）：
- * 在阶段 C 同 PR 接入 `request_shared_asset` 与按需只读卷之前，未传 `shared_asset_inputs` 的
- * 非隔离作业（`hub_reason` 与 `standard`）及无显式关联记录的报告作业保持既有已授权文件的初始可读交付，
- * 避免主线出现无补取通道的读取空窗；`knowledge_isolated`、`trial_arm_asset_free`、`system_asset_free`
- * 与 `independent_review` 始终严格保持零挂载隔离。
- * 阶段 C 上线 `request_shared_asset` 与按需只读卷时同 PR 切换为 true 并移除此过渡分支。
- */
-export const PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE = false;
-
-/** 按作业角色、隔离标记与显式输入推导唯一共享资产隔离策略（提案 §5.5 与 ADR-0033 §5.2）。 */
+/** 按作业角色、隔离标记与显式输入推导唯一共享资产隔离策略（提案 §5.5 与 ADR-0033 §5.2，阶段 C 正式语义）。 */
 export function defaultSharedAssetIsolationModeForJob(input: {
   readonly jobType: string;
   readonly roleKind?: string | null;
@@ -154,8 +175,6 @@ export function defaultSharedAssetIsolationModeForJob(input: {
   readonly isVerificationReview?: boolean;
   readonly isGoalReview?: boolean;
   readonly knowledgeAssignment?: KnowledgeJobAssignment | null;
-  /** 仅用于单测校验阶段 C 目标切换口径；生产默认读取 PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE。 */
-  readonly onDemandDeliveryAvailable?: boolean;
 }): JobIsolationMode {
   if (input.knowledgeAssignment?.stage === "trial") return "trial_arm_asset_free";
   if (input.knowledgeAssignment?.source_mode === "project_collection") return "knowledge_isolated";
@@ -171,11 +190,9 @@ export function defaultSharedAssetIsolationModeForJob(input: {
     return "independent_review";
   }
   if (normalizedType === "hub_reason" || input.roleKind === "hub") {
-    // 阶段 B 独立合入过渡期（PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE = false）保持方案 1；
-    // 阶段 C 上线后，role_kind === "hub" 统一收口为严格 catalog_readonly（仅读目录，
-    // 显式 shared_asset_inputs 透传交付给实际执行 worker，不往 hub 沙箱挂载原件）。
-    const onDemandAvailable = input.onDemandDeliveryAvailable ?? PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE;
-    return !onDemandAvailable ? "standard" : "catalog_readonly";
+    // 阶段 C 正式收口：role_kind === "hub" 严格保持 catalog_readonly（仅查目录元数据，
+    // 显式 shared_asset_inputs 透传交付给实际执行 worker，不往 hub 沙箱挂载或补取原件）。
+    return "catalog_readonly";
   }
   return "standard";
 }
@@ -280,7 +297,7 @@ export async function resolvePhaseBSharedAssetSelection(
     ? options.forbidRequestAssets
       ? options.allowedTools.filter((tool) => tool !== "request_shared_asset")
       : [...options.allowedTools]
-    : options.forbidRequestAssets || !PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE
+    : options.forbidRequestAssets
       ? ["list_shared_assets"]
       : ["list_shared_assets", "request_shared_asset"];
 
@@ -316,6 +333,10 @@ export async function resolvePhaseBSharedAssetSelection(
   const explicitAssocUuids = isolation.restrict_candidates_to_explicit_sources
     ? [...new Set((options.explicitlyAssociatedVersionIds ?? []).filter((id) => uuidRe.test(id)))]
     : [];
+  const frozenInputUuids = options.preserveFrozenInputs
+    ? [...new Set((options.sharedAssetInputs ?? []).map((item) => item.version_id.trim()).filter((id) => uuidRe.test(id)))]
+    : [];
+  const extraExactVersionUuids = [...new Set([...explicitAssocUuids, ...frozenInputUuids])];
 
   const rawRows = await db<Array<Record<string, unknown>>>`
     SELECT a.id::text AS asset_id,
@@ -342,7 +363,7 @@ export async function resolvePhaseBSharedAssetSelection(
       ON v.asset_id = a.id
      AND (
        v.version = a.current_version
-       OR (${isolation.restrict_candidates_to_explicit_sources} AND v.id = ANY(${explicitAssocUuids.length ? explicitAssocUuids : ["00000000-0000-0000-0000-000000000000"]}::uuid[]))
+       OR (${extraExactVersionUuids.length > 0} AND v.id = ANY(${extraExactVersionUuids.length ? extraExactVersionUuids : ["00000000-0000-0000-0000-000000000000"]}::uuid[]))
      )
     LEFT JOIN shared_asset_version_classifications c ON c.version_id = v.id
     WHERE a.status = 'active' AND (
@@ -353,7 +374,7 @@ export async function resolvePhaseBSharedAssetSelection(
     )
     ORDER BY a.scope_type, a.finding_id NULLS FIRST, a.logical_key, v.version`;
 
-  // 报告模式同一资产若同时关联多个版本（例如任务创建绑定 v1、后续附件引用 v2），仅保留最高关联版本避免同路径碰撞。
+  // 报告模式严格限定为显式关联来源；同一资产若同时关联多个版本（例如任务创建绑定 v1、后续附件引用 v2），仅保留最高关联版本避免同路径碰撞。
   let rows: Array<Record<string, unknown>> = rawRows;
   let effectiveExplicitAssocIds = options.explicitlyAssociatedVersionIds;
   if (isolation.restrict_candidates_to_explicit_sources && rawRows.length > 0) {
@@ -370,15 +391,21 @@ export async function resolvePhaseBSharedAssetSelection(
         bestByAsset.set(assetId, row);
       }
     }
-    if (bestByAsset.size === 0 && explicitAssocUuids.length === 0 && !PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE) {
-      // 阶段 C 上线按需交付与全量显式来源前，无显式关联记录的画布/历史报告保持既有已授权活跃范围；
-      // 待阶段 C 同 PR 切换 PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE = true 时一次性切换为严格显式来源。
-      rows = rawRows.filter((row) => Number(row.version) === Number(row.current_version));
-      effectiveExplicitAssocIds = rows.map((row) => String(row.version_id));
-    } else {
-      rows = [...bestByAsset.values()];
-      effectiveExplicitAssocIds = rows.map((row) => String(row.version_id));
+    rows = [...bestByAsset.values()];
+    effectiveExplicitAssocIds = rows.map((row) => String(row.version_id));
+  } else if (frozenInputUuids.length > 0 && rawRows.length > 0) {
+    // 任务冻结手选输入透传给执行 worker 时，若同一资产后续已升版，优先保留画布冻结的精确版本避免同路径碰撞或静默升版。
+    const frozenSet = new Set(frozenInputUuids.map((id) => id.toLowerCase()));
+    const bestByAsset = new Map<string, Record<string, unknown>>();
+    for (const row of rawRows) {
+      const assetId = String(row.asset_id);
+      const isFrozen = frozenSet.has(String(row.version_id).toLowerCase());
+      const prev = bestByAsset.get(assetId);
+      if (!prev || isFrozen) {
+        bestByAsset.set(assetId, row);
+      }
     }
+    rows = [...bestByAsset.values()];
   }
 
   const isolatedVersionIds: string[] = [];
@@ -565,27 +592,8 @@ export async function resolvePhaseBSharedAssetSelection(
     throw new SharedAssetInputValidationError(frozen.input_validation);
   }
 
-  // 阶段 B 独立合入过渡规则（#33 方案 1）：
-  // 当阶段 C 的 request_shared_asset 尚未启用（can_request_assets === false）且非隔离 standard 作业
-  // 未传 shared_asset_inputs 时，保持既有已授权共享文件的初始可读交付与 read_path 暴露；
-  // 隔离作业（knowledge_isolated/trial_arm_asset_free/system_asset_free/independent_review）与显式
-  // catalog_readonly 绝不命中此分支。阶段 C 同 PR 接入 request_shared_asset 与按需卷时一次性切为零初始交付。
-  const preserveAuthorizedInitialDelivery =
-    !PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE
-    && isolationMode === "standard"
-    && requestedInputs.length === 0
-    && !frozen.isolation.can_request_assets
-    && frozen.isolation.allow_initial_delivery;
-  const effectiveInitialDeliveryIds = preserveAuthorizedInitialDelivery
-    ? frozen.candidates.map((candidate) => candidate.version_id)
-    : [...frozen.initial_delivery_version_ids];
-  const effectiveRevision = preserveAuthorizedInitialDelivery
-    ? computeFrozenSelectionRevision({
-        isolation: frozen.isolation,
-        candidates: frozen.candidates,
-        initial_delivery_version_ids: effectiveInitialDeliveryIds,
-      })
-    : frozen.selection_revision;
+  const effectiveInitialDeliveryIds = [...frozen.initial_delivery_version_ids];
+  const effectiveRevision = frozen.selection_revision;
 
   const initialSet = new Set(effectiveInitialDeliveryIds);
   const explicitAssociatedSet = new Set(frozen.explicitly_associated_version_ids);
@@ -832,12 +840,16 @@ export async function resolveInitialMaterializationFiles(
 /** 为 Executor 构造提示词片段、工作区静态目录（仅含初始交付）与运行时证据字段。 */
 export function buildSharedAssetsRuntimeArtifacts(
   snapshot: {
+    readonly role_kind?: string | null;
+    readonly name?: string | null;
+    readonly knowledge_assignment?: KnowledgeJobAssignment | null;
     readonly shared_assets?: readonly SharedAssetSelection[] | readonly Record<string, unknown>[];
     readonly shared_assets_revision?: string | null;
     readonly shared_assets_policy?: FrozenSharedAssetsPolicy | null;
     readonly shared_assets_isolation_mode?: SharedAssetIsolationMode | null;
   },
   controlToolNames: readonly string[],
+  job?: { readonly type?: string | null; readonly payload_json?: unknown },
 ): {
   candidateCount: number;
   initialDeliveredCount: number;
@@ -847,40 +859,73 @@ export function buildSharedAssetsRuntimeArtifacts(
   promptSuffix: string | null;
   workspaceCatalog: JobSharedAssetCatalog | null;
   componentManifestSharedAssets: Record<string, unknown>;
-  runtimeEvidenceFields: Record<string, unknown>;
+  runtimeEvidenceFields: {
+    shared_assets_revision: string | null;
+    shared_assets_isolation_mode: SharedAssetIsolationMode;
+    shared_asset_candidate_count: number;
+    shared_asset_initial_delivered_count: number;
+    shared_asset_count: number;
+  };
 } {
   const allCandidates = Array.isArray(snapshot.shared_assets)
     ? snapshot.shared_assets.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)))
     : [];
-  const deliveredAssets = selectInitialDeliveredAssets(snapshot);
   const hasListTool = controlToolNames.includes("list_shared_assets");
   const hasRequestTool = controlToolNames.includes("request_shared_asset");
   const policy = snapshot.shared_assets_policy;
-  const isolationMode: SharedAssetIsolationMode =
+  let isolationMode: SharedAssetIsolationMode =
     policy?.isolation_mode ?? snapshot.shared_assets_isolation_mode ?? "standard";
+  if (snapshot.knowledge_assignment?.stage === "trial") isolationMode = "trial_arm_asset_free";
+  else if (snapshot.knowledge_assignment?.source_mode === "project_collection") isolationMode = "knowledge_isolated";
+  else if (job?.type === "report" || snapshot.name === "report") isolationMode = "report";
+  else if (job?.type === "verify_finding" || job?.type === "verify" || snapshot.name === "verify") isolationMode = "independent_review";
+  else if (snapshot.role_kind === "hub") isolationMode = "catalog_readonly";
+  else if (snapshot.role_kind === "system") isolationMode = "system_asset_free";
+
   const isAssetFree =
     isolationMode === "knowledge_isolated"
     || isolationMode === "trial_arm_asset_free"
     || isolationMode === "system_asset_free";
-  const canListCatalog = policy ? (policy.can_list_catalog && hasListTool) : (!isAssetFree && hasListTool);
-  const canRequestAssets = policy ? (policy.can_request_assets && hasRequestTool) : (!isAssetFree && isolationMode !== "catalog_readonly" && isolationMode !== "report" && hasRequestTool);
-  const exposePromptHint = policy ? (policy.expose_prompt_hint && hasListTool) : (!isAssetFree && hasListTool);
+  const canListCatalog = !isAssetFree && (policy ? (policy.can_list_catalog && hasListTool) : hasListTool);
+  const canRequestAssets =
+    isolationMode === "standard"
+    && (policy ? (policy.can_request_assets && hasRequestTool) : hasRequestTool);
+  const exposePromptHint = !isAssetFree && (policy ? (policy.expose_prompt_hint && hasListTool) : hasListTool);
+  const deliveredAssets = isAssetFree || isolationMode === "catalog_readonly"
+    ? []
+    : selectInitialDeliveredAssets({
+        ...snapshot,
+        shared_assets_isolation_mode: isolationMode,
+      });
 
-  const candidateCount = allCandidates.length;
-  const initialDeliveredCount = deliveredAssets.length;
+  const candidateCount = isAssetFree ? 0 : allCandidates.length;
+  const initialDeliveredCount = isAssetFree ? 0 : deliveredAssets.length;
 
   // 严禁将候选全集灌入初始提示词；隔离/零候选作业不注入任何共享资产提示。
   let promptSuffix: string | null = null;
   if (exposePromptHint && candidateCount > 0) {
-    if (initialDeliveredCount > 0) {
+    if (canRequestAssets && initialDeliveredCount > 0) {
       promptSuffix =
         `本 Job 初始已交付 ${initialDeliveredCount} 个只读共享资产到 ${SHARED_ASSETS_READONLY_ROOT}`
-        + `（授权候选目录共 ${candidateCount} 个；未交付候选不含 read_path）。`
+        + `（授权候选目录共 ${candidateCount} 个共享资产候选；未交付候选不含 read_path）。`
         + `先调用 list_shared_assets 按领域/类型/平台或偏好查询；仅对已交付项返回 read_path，可用普通文件工具读取或 cp 到 /workspace；`
+        + `确需未交付候选原件时，成对使用 list_shared_assets 返回的 (version_id, content_sha256) 调用 request_shared_asset 按需交付。`
+        + `禁止修改共享目录，禁止从共享目录 publish，禁止用 HTTP/S3/curl 拉取。`;
+    } else if (canRequestAssets) {
+      promptSuffix =
+        `本 Job 初始已交付 0 个共享资产（授权候选目录共 ${candidateCount} 个共享资产候选，未预挂载候选原件）。`
+        + `先调用 list_shared_assets 按领域/类型/平台或偏好筛选元数据（未交付候选不含 read_path），`
+        + `确需原件时成对使用返回的 (version_id, content_sha256) 调用 request_shared_asset 按需交付到 ${SHARED_ASSETS_READONLY_ROOT} 后再读取；`
+        + `禁止修改共享目录，禁止从共享目录 publish，禁止用 HTTP/S3/curl 拉取。`;
+    } else if (initialDeliveredCount > 0) {
+      promptSuffix =
+        `本 Job 初始已交付 ${initialDeliveredCount} 个只读共享资产到 ${SHARED_ASSETS_READONLY_ROOT}`
+        + `（授权候选目录共 ${candidateCount} 个；只读模式，不可调用 request_shared_asset）。`
+        + `先调用 list_shared_assets 按领域/类型/平台或偏好核对已交付项的 read_path 再读取或 cp 到 /workspace；`
         + `禁止修改共享目录，禁止从共享目录 publish，禁止用 HTTP/S3/curl 拉取。`;
     } else {
       promptSuffix =
-        `本 Job 初始已交付 0 个共享资产（授权候选目录共 ${candidateCount} 个，未预挂载候选原件）。`
+        `本 Job 初始已交付 0 个共享资产（授权候选目录共 ${candidateCount} 个，仅目录元数据只读可见，未挂载候选原件，不可调用 request_shared_asset）。`
         + `需要查阅授权资料元信息时调用 list_shared_assets 按领域/类型/平台或偏好筛选；`
         + `未交付候选不含 read_path，禁止用 HTTP/S3/curl 拉取。`;
     }
@@ -891,6 +936,8 @@ export function buildSharedAssetsRuntimeArtifacts(
     ? buildJobSharedAssetCatalog({
         revision: snapshot.shared_assets_revision ?? null,
         assets: deliveredAssets,
+        candidateCount,
+        onDemandEnabled: canRequestAssets,
         initialDeliveryOnly: true,
       })
     : null;
@@ -901,15 +948,21 @@ export function buildSharedAssetsRuntimeArtifacts(
     isolation_mode: isolationMode,
     candidate_count: candidateCount,
     initial_delivered_count: initialDeliveredCount,
+    count: initialDeliveredCount,
     can_list_catalog: canListCatalog,
     can_request_assets: canRequestAssets,
+    on_demand_request_enabled: canRequestAssets,
     readonly_mount: SHARED_ASSETS_READONLY_ROOT,
-    access: initialDeliveredCount > 0 ? "read_mount_path" : "catalog_discovery_only",
+    access: initialDeliveredCount > 0
+      ? "read_mount_path"
+      : canRequestAssets
+        ? "on_demand_readonly"
+        : "catalog_discovery_only",
     workspace_catalog: workspaceCatalog ? SHARED_ASSETS_WORKSPACE_CATALOG : null,
-    note: "Static catalog lists initial delivered files only; query list_shared_assets for authorized candidates. Only confirmed delivered items expose read_path.",
+    note: "Static catalog lists initial delivered files only; query list_shared_assets for authorized candidates and call request_shared_asset (when authorized) for on-demand read-only delivery. Only confirmed delivered items expose read_path.",
   };
 
-  const runtimeEvidenceFields: Record<string, unknown> = {
+  const runtimeEvidenceFields = {
     shared_assets_revision: snapshot.shared_assets_revision ?? null,
     shared_assets_isolation_mode: isolationMode,
     shared_asset_candidate_count: candidateCount,
@@ -1009,6 +1062,8 @@ export function decodeSharedAssetsCursor(
 export interface LiveSharedAssetAuthorizationState {
   readonly authorizedVersionIds: ReadonlySet<string>;
   readonly settledDeliveredVersionIds: ReadonlySet<string>;
+  readonly nonDeliveredEffectVersionIds: ReadonlySet<string>;
+  readonly deliveredReadPaths: ReadonlyMap<string, string>;
 }
 
 /**
@@ -1053,21 +1108,45 @@ export async function resolveLiveSharedAssetAuthorization(
   }
 
   const settledDeliveredVersionIds = new Set<string>();
+  const nonDeliveredEffectVersionIds = new Set<string>();
+  const deliveredReadPaths = new Map<string, string>();
   if (input.attemptId && uuidRe.test(input.attemptId) && uuidRe.test(input.jobId)) {
-    const deliveredRows = await db<Array<{ version_id: string | null }>>`
-      SELECT DISTINCT resource_identity_json->>'version_id' AS version_id
+    const effectRows = await db<Array<{
+      version_id: string | null;
+      status: string;
+      outcome: string | null;
+      read_path: string | null;
+    }>>`
+      SELECT resource_identity_json->>'version_id' AS version_id,
+             status,
+             settlement_json->>'outcome' AS outcome,
+             settlement_json->>'read_path' AS read_path
       FROM job_attempt_effects
       WHERE job_id = ${input.jobId}
         AND attempt_id = ${input.attemptId}
-        AND effect_kind = 'shared_asset_deliver'
-        AND status = 'settled'
-        AND settlement_json->>'outcome' = 'delivered'`;
-    for (const row of deliveredRows) {
-      if (row.version_id) settledDeliveredVersionIds.add(String(row.version_id));
+        AND effect_kind = 'shared_asset_deliver'`;
+    for (const row of effectRows) {
+      if (!row.version_id) continue;
+      if (row.status === "settled" && row.outcome === "delivered") {
+        settledDeliveredVersionIds.add(String(row.version_id));
+        if (typeof row.read_path === "string" && row.read_path.trim()) {
+          deliveredReadPaths.set(String(row.version_id), row.read_path.trim());
+        }
+      } else {
+        nonDeliveredEffectVersionIds.add(String(row.version_id));
+      }
+    }
+    for (const deliveredId of settledDeliveredVersionIds) {
+      nonDeliveredEffectVersionIds.delete(deliveredId);
     }
   }
 
-  return { authorizedVersionIds, settledDeliveredVersionIds };
+  return {
+    authorizedVersionIds,
+    settledDeliveredVersionIds,
+    nonDeliveredEffectVersionIds,
+    deliveredReadPaths,
+  };
 }
 
 export interface ListSharedAssetsResultItem extends Omit<ProjectedCatalogListItem, "read_path"> {
@@ -1088,6 +1167,8 @@ export interface ListSharedAssetsOperationResult {
   readonly isolation_mode: SharedAssetIsolationMode;
   readonly can_list_catalog: boolean;
   readonly can_request_assets: boolean;
+  readonly candidate_count: number;
+  readonly delivered_count: number;
   readonly assets: readonly ListSharedAssetsResultItem[];
   readonly total: number;
   readonly counts: {
@@ -1188,6 +1269,12 @@ export function queryJobSharedAssetsCatalog(input: {
   readonly liveAuthorizedVersionIds?: ReadonlySet<string>;
   /** 当前 Attempt 运行中已确认交付的 version_id（`job_attempt_effects` settled+delivered）。 */
   readonly runtimeDeliveredVersionIds?: ReadonlySet<string>;
+  /** 若提供，覆盖默认初始交付推导，仅以该集合作为本 Attempt 权威已交付集（供离线/控制面精确投影）。 */
+  readonly authoritativeDeliveredVersionIds?: ReadonlySet<string>;
+  /** 本 Attempt 在 `job_attempt_effects` 中明确非 delivered（effect_pending/unknown/not_delivered）的版本，绝不暴露 read_path。 */
+  readonly nonDeliveredEffectVersionIds?: ReadonlySet<string>;
+  /** 可选已确认交付条目的权威 read_path 映射。 */
+  readonly deliveredReadPaths?: ReadonlyMap<string, string>;
 }): ListSharedAssetsOperationResult {
   const { snapshot, rawInput } = input;
   const rawFilter: SharedAssetQueryFilter = {
@@ -1282,12 +1369,24 @@ export function queryJobSharedAssetsCatalog(input: {
   const initialDelivered = selectInitialDeliveredAssets(snapshot);
   const initialDeliveredVersionIds = initialDelivered
     .map((entry, idx) => (typeof entry.version_id === "string" && entry.version_id.trim() ? entry.version_id.trim() : `legacy-${idx}`))
-    .filter((id) => !input.liveAuthorizedVersionIds || input.liveAuthorizedVersionIds.has(id));
+    .filter((id) =>
+      (!input.liveAuthorizedVersionIds || input.liveAuthorizedVersionIds.has(id))
+      && !input.nonDeliveredEffectVersionIds?.has(id),
+    );
   const initialSet = new Set(initialDeliveredVersionIds);
-  const deliveredSet = new Set<string>(initialDeliveredVersionIds);
-  for (const id of input.runtimeDeliveredVersionIds ?? []) {
-    if (!input.liveAuthorizedVersionIds || input.liveAuthorizedVersionIds.has(id)) {
-      deliveredSet.add(id);
+  const deliveredSet = new Set<string>(
+    input.authoritativeDeliveredVersionIds
+      ? [...input.authoritativeDeliveredVersionIds].filter((id) =>
+          (!input.liveAuthorizedVersionIds || input.liveAuthorizedVersionIds.has(id))
+          && !input.nonDeliveredEffectVersionIds?.has(id),
+        )
+      : initialDeliveredVersionIds,
+  );
+  if (!input.authoritativeDeliveredVersionIds) {
+    for (const id of input.runtimeDeliveredVersionIds ?? []) {
+      if (!input.liveAuthorizedVersionIds || input.liveAuthorizedVersionIds.has(id)) {
+        deliveredSet.add(id);
+      }
     }
   }
 
@@ -1367,8 +1466,11 @@ export function queryJobSharedAssetsCatalog(input: {
       initial_delivery: initialSet.has(item.version_id),
     };
     // 严格门禁：仅对本 Attempt 已确认交付的条目返回 read_path（及 mount_path），未交付候选严禁返回。
-    return isDelivered && item.read_path
-      ? { ...base, read_path: item.read_path, mount_path: item.read_path }
+    const resolvedReadPath = isDelivered
+      ? (input.deliveredReadPaths?.get(item.version_id) ?? item.read_path)
+      : undefined;
+    return isDelivered && resolvedReadPath
+      ? { ...base, read_path: resolvedReadPath, mount_path: resolvedReadPath }
       : base;
   });
 
@@ -1384,6 +1486,8 @@ export function queryJobSharedAssetsCatalog(input: {
     isolation_mode: isolation.mode,
     can_list_catalog: queried.can_list_catalog,
     can_request_assets: queried.can_request_assets,
+    candidate_count: liveCandidates.length,
+    delivered_count: deliveredCount,
     assets: pageItems,
     total: orderedItems.length,
     counts: {
@@ -1400,15 +1504,19 @@ export function queryJobSharedAssetsCatalog(input: {
   };
 }
 
-/** 生产路径执行 `list_shared_assets`：先实时重验数据库权限与已确认交付记录，再筛选排序分页。 */
+/** 生产路径执行 `list_shared_assets`：先校验隔离边界并实时重验数据库权限与已确认交付记录，再筛选排序分页。 */
 export async function executeListSharedAssetsForJob(
   db: typeof sql,
   input: {
     readonly jobId: string;
+    readonly jobType?: string | null;
     readonly attemptId: string | null;
     readonly projectId: string;
     readonly findingIds: readonly string[];
     readonly snapshot: {
+      readonly role_kind?: string | null;
+      readonly name?: string | null;
+      readonly knowledge_assignment?: KnowledgeJobAssignment | null;
       readonly shared_assets?: readonly SharedAssetSelection[] | readonly Record<string, unknown>[];
       readonly shared_assets_revision?: string | null;
       readonly shared_assets_policy?: FrozenSharedAssetsPolicy | null;
@@ -1418,6 +1526,21 @@ export async function executeListSharedAssetsForJob(
     readonly rawInput: Record<string, unknown>;
   },
 ): Promise<ListSharedAssetsOperationResult> {
+  const isoMode = input.snapshot.knowledge_assignment?.stage === "trial"
+    ? "trial_arm_asset_free"
+    : input.snapshot.knowledge_assignment?.source_mode === "project_collection"
+      ? "knowledge_isolated"
+      : input.snapshot.shared_assets_policy?.isolation_mode
+        ?? input.snapshot.shared_assets_isolation_mode
+        ?? (input.snapshot.role_kind === "system" && input.jobType !== "report" && input.jobType !== "verify_finding" && input.jobType !== "verify" ? "system_asset_free" : "standard");
+  if (isoMode === "knowledge_isolated" || isoMode === "trial_arm_asset_free" || isoMode === "system_asset_free") {
+    throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "当前作业处于隔离模式，不允许浏览共享资产目录。", {
+      statusCode: 403,
+      errorCode: "shared_asset_request_forbidden",
+      retryable: false,
+      category: "permanent_failure",
+    });
+  }
   const rawEntries = Array.isArray(input.snapshot.shared_assets)
     ? input.snapshot.shared_assets.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)))
     : [];
@@ -1444,6 +1567,8 @@ export async function executeListSharedAssetsForJob(
     rawInput: input.rawInput,
     liveAuthorizedVersionIds: live?.authorizedVersionIds,
     runtimeDeliveredVersionIds: live?.settledDeliveredVersionIds,
+    nonDeliveredEffectVersionIds: live?.nonDeliveredEffectVersionIds,
+    deliveredReadPaths: live?.deliveredReadPaths,
   });
 }
 

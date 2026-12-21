@@ -232,6 +232,7 @@ const CAPABILITY_TOKEN_LIST = [
   "validate_composition",
   "preview_materialization",
   "list_shared_assets",
+  "request_shared_asset",
   "list_coverage_frontier",
   "upsert_coverage_items",
   "publish_shared_asset",

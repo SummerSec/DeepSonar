@@ -84,9 +84,12 @@ test("平台 Skill 记录 Job 级 API 的发现和调用路径", () => {
   assert.match(content, /credential_in_business_data/);
   assert.match(content, /只有 Pi 运行时已登记的主请求 \/ OM SDK context 字符串值/);
   assert.match(content, /其它 CLI 与出口不得假定自动脱敏/);  // Reviewed static Skill now includes the env-dump guard (#1032 P2-5).
+  assert.match(content, /list_shared_assets/);
+  assert.match(content, /request_shared_asset/);
+  assert.match(content, /GET \$DEEPSONAR_API_BASE_URL\/operations\/request_shared_asset\?receipt_key=/);
   assert.equal(
     DEEPSONAR_CONTROL_SKILL_SHA256,
-    "f1a4ac3bfed75d0d47660afcf69da3fbd4d3430b4aa67800bc42afd49c7fdaa3",
+    "80afd0dd6ad2535d685f161671ed166f062a5d72cdbc0a1c1e075a9bbf29256a",
   );
 });
 

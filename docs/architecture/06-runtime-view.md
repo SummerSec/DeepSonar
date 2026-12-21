@@ -414,7 +414,7 @@ Gateway `503` 仅在内核明确证明请求尚未启动时可降级；`unknown`
   - 缺少本库回执的历史存量卷（如 #1489 既有旧卷）在 Job 不存在时永久保留、绝不自动删除（需人工核对后手动清理），独立计入 `deepsonar_cleanup_untracked_volumes` 而不刷冲突告警；Job 仍在库中的无回执卷按本库 Job 生命周期核验；
   - 前提为单个 Docker daemon 由单一数据库谱系独占管理；与原库共享 daemon 的克隆/恢复库未额外绑定安装/宿主作用域前，禁止共享 daemon 自动回收。
 - **启动/周期扫描与精确清理隔离**：启动指标与周期扫描复用同一[历史 Docker 卷只读归属核对](../SHARED_ASSET_BLOB_STORE.md#历史-docker-卷只读归属核对1489)清单逻辑（`untracked` 不增加 `unknown_owner`），本库已知终态资源按原生命周期锁与重核规则回收，不以「当前库不存在」为删除授权。管理或执行生命周期确认的精确共享资产清理保留原语义，扫描路径不得借用该入口追认未知归属。
-- **共享资产只读 guest 探针**：要求冻结挂载路径唯一、挂载选项明确包含 `ro` 且不含 `rw`，失败进入既有 provision 清理。探针仅证明 guest 观察到的只读状态，不认证远端挂载来源，也不以 Scheduler 本地 inspect 替代执行端证明。Kubernetes 逐容器资源强制证明仍记于 [D-10](12-risks-and-tech-debt.md#2-当前实现债务)。行为回归沿用 `runtime-cleanup`、`job-lifecycle`、`dispatch-limits` 与 `runtime-sandbox` 现有 Actions 入口（未执行生产清理或真实模型任务）。
+- **共享资产只读发布子树与 guest 探针（#307 / ADR-0033 阶段 C）**：要求冻结挂载路径唯一、挂载选项明确包含 `ro` 且不含 `rw`，同时在双运行时强制施加 `subPath = published` 并探针验证来宾 `/workspace/.deepsonar/shared` 内不存在 `staging`、`host-meta`、`volume-meta.json` 或 `.staging`，任一不满足立即 fail closed 进入既有 provision 清理。探针仅证明 guest 观察到的只读与发布子树边界，不认证远端挂载来源，也不以 Scheduler 本地 inspect 替代执行端证明。运行中按需交付统一写入 `job_attempt_effects`（`effect_kind = 'shared_asset_deliver'`，`replay_policy = 'never'`），中断后的 `effect_pending` / `unknown` 仅允许只读对账，严禁自动重放。Kubernetes 逐容器资源强制证明仍记于 [D-10](12-risks-and-tech-debt.md#2-当前实现债务)。行为回归沿用 `runtime-cleanup`、`job-lifecycle`、`dispatch-limits` 与 `runtime-sandbox` 现有 Actions 入口（未执行生产清理或真实模型任务）。
 
 ### 操作员效果结清（#899 / #1002 P1-9）
 

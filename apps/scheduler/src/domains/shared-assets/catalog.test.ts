@@ -24,7 +24,7 @@ test("buildJobSharedAssetCatalog strips blob_uri and adds read_path + summary + 
   assert.equal(catalog.revision, "abc");
   assert.equal(catalog.readonly, true);
   assert.equal(catalog.readonly_root, SHARED_ASSETS_READONLY_ROOT);
-  assert.equal(catalog.access.how, "read_mount_path");
+  assert.equal(catalog.access.how, "list_then_request_or_read_delivered");
   assert.equal(catalog.assets.length, 1);
   assert.equal(catalog.assets[0]?.key, "scripts/repro.sh");
   assert.equal(catalog.assets[0]?.read_path, catalog.assets[0]?.mount_path);
@@ -32,6 +32,49 @@ test("buildJobSharedAssetCatalog strips blob_uri and adds read_path + summary + 
   assert.equal(catalog.assets[0]?.updated_at, "2026-12-14T10:00:00.000Z");
   assert.equal("blob_uri" in (catalog.assets[0] as object), false);
   assert.match(SHARED_ASSETS_WORKSPACE_CATALOG, /\.deepsonar\/shared-assets-catalog\.json$/);
+});
+
+test("filterFrozenSharedAssets omits read_path and mount_path for undelivered candidates and reports counts", () => {
+  const deliveredVersion = "11111111-1111-4111-8111-111111111111";
+  const pendingVersion = "22222222-2222-4222-8222-222222222222";
+  const catalog = buildJobSharedAssetCatalog({
+    revision: "rev-2",
+    candidateCount: 2,
+    onDemandEnabled: true,
+    assets: [
+      {
+        version_id: deliveredVersion,
+        key: "scripts/delivered.sh",
+        mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/scripts/delivered.sh`,
+        sha256: "a".repeat(64),
+        scope: "project",
+      },
+      {
+        version_id: pendingVersion,
+        key: "scripts/pending.sh",
+        mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/scripts/pending.sh`,
+        sha256: "b".repeat(64),
+        scope: "project",
+      },
+    ],
+  });
+  const result = filterFrozenSharedAssets(catalog as unknown as Record<string, unknown>, {}, {
+    deliveredVersionIds: new Set([deliveredVersion]),
+    deliveredReadPaths: new Map([[deliveredVersion, `${SHARED_ASSETS_READONLY_ROOT}/project/scripts/delivered.sh`]]),
+    canRequestAssets: true,
+  });
+  assert.equal(result.candidate_count, 2);
+  assert.equal(result.delivered_count, 1);
+  assert.equal(result.can_request_assets, true);
+  const assets = result.assets as Array<Record<string, unknown>>;
+  const delivered = assets.find((item) => item.version_id === deliveredVersion)!;
+  const pending = assets.find((item) => item.version_id === pendingVersion)!;
+  assert.equal(delivered.delivered, true);
+  assert.equal(delivered.read_path, `${SHARED_ASSETS_READONLY_ROOT}/project/scripts/delivered.sh`);
+  assert.equal(delivered.mount_path, `${SHARED_ASSETS_READONLY_ROOT}/project/scripts/delivered.sh`);
+  assert.equal(pending.delivered, false);
+  assert.equal("read_path" in pending, false);
+  assert.equal("mount_path" in pending, false);
 });
 
 test("buildJobSharedAssetCatalog initialDeliveryOnly excludes undelivered candidates from static catalog", () => {

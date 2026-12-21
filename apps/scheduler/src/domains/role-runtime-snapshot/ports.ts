@@ -119,7 +119,7 @@ export interface RoleRuntimeSnapshotResult {
   job_replay_policy?: import("../job-lifecycle/replay-licence.js").FrozenJobReplayPolicy;
   /** Added by the Job creation boundary from the canvas target. */
   network_policy?: FrozenNetworkPolicy;
-  /** Exact immutable shared-asset versions selected when this Job is created. */
+  /** Exact immutable shared-asset candidate versions frozen when this Job is created. */
   shared_assets?: SharedAssetSelection[];
   shared_assets_revision?: string;
   shared_assets_isolation_mode?: import("@deepsonar/shared-types").SharedAssetIsolationMode;

@@ -124,6 +124,15 @@ Job 终态后 Control token 不再可用，由管理面按项目权限查看既�
 
 \`reconcile_effects\` 只请求 Scheduler 按逐 effect 的宿主证据安全对账；\`stop\` 请求既有生命周期停止。\`interrupted\`、sandbox_id 缺失和 unknown 数量为零都不是完成证明。HTTP 200 仍只表示 \`persisted_deferred\`，不等于已对账、已停止或 Job 成功。旧回执不改写；只有原活动 Attempt 收到允许修正的反馈，才可用新 key/下一 revision 重提完成，并重新经过原来的 Completion、Verify、Plan 与预算门。
 
+## 共享资产按需只读交付
+
+共享资产采用「按 Job 冻结候选上限、按 Attempt 按需只读交付」：
+- 静态 \`catalog.json\` 只列出启动时已初始交付的原件，并带 \`generated_at\`；候选全集不会自动预挂载。
+- 调用 \`list_shared_assets\` 查看本 Job 冻结候选与当前 Attempt 交付状态；**仅 \`delivered=true\` 的条目返回 \`read_path\` / \`mount_path\`**，未交付候选不含可读路径。
+- 获准 \`request_shared_asset\` 时，从 \`list_shared_assets\` 成对复制同一条记录的 \`version_id\` 与 \`content_sha256\`，携带新的 UUID \`Idempotency-Key\` 提交；宿主重验当前权限、完整性、租约与额度后原子发布到 \`/workspace/.deepsonar/shared\` 只读发布子树并返回 \`read_path\`。
+- 若请求参数错误或版本/摘要不符，按 \`RepairFeedback\`（\`model_correctable\`）重查 \`list_shared_assets\` 并修正后换新 \`Idempotency-Key\` 重提，单次拒绝不终止主任务。
+- 若响应丢失或返回 \`effect_pending\` / \`unknown\`，调用 \`GET $DEEPSONAR_API_BASE_URL/operations/request_shared_asset?receipt_key=<原UUID>\` 做只读回执/对账查询；**严禁对未确认或未知效果换新 key 自动重放**。
+
 ## 操作与完成
 
 只能调用能力发现和本 Job 冻结的 \`platform_tools\` 操作，遵守返回的参数 Schema、相对
@@ -189,6 +198,11 @@ export interface FrozenSharedAsset {
 export function filterFrozenSharedAssets(
   catalog: Record<string, unknown>,
   input: Record<string, unknown> = {},
+  deliveryContext?: {
+    deliveredVersionIds?: ReadonlySet<string>;
+    deliveredReadPaths?: ReadonlyMap<string, string>;
+    canRequestAssets?: boolean;
+  },
 ): Record<string, unknown> {
   const all = Array.isArray(catalog.assets) ? catalog.assets as Array<Record<string, unknown>> : [];
   const policy = catalog.shared_assets_policy && typeof catalog.shared_assets_policy === "object"
@@ -197,14 +211,26 @@ export function filterFrozenSharedAssets(
   const isolationMode = typeof catalog.shared_assets_isolation_mode === "string"
     ? catalog.shared_assets_isolation_mode as SharedAssetIsolationMode
     : undefined;
+  const platformTools = deliveryContext?.canRequestAssets === true
+    ? ["list_shared_assets", "request_shared_asset"]
+    : deliveryContext?.canRequestAssets === false
+      ? ["list_shared_assets"]
+      : undefined;
   const result = queryJobSharedAssetsCatalog({
     snapshot: {
       shared_assets: all,
       shared_assets_revision: typeof catalog.revision === "string" ? catalog.revision : null,
       shared_assets_policy: policy,
       shared_assets_isolation_mode: isolationMode,
+      ...(platformTools ? { platform_tools: platformTools } : {}),
     },
     rawInput: input,
+    ...(deliveryContext?.deliveredVersionIds
+      ? { authoritativeDeliveredVersionIds: deliveryContext.deliveredVersionIds }
+      : {}),
+    ...(deliveryContext?.deliveredReadPaths
+      ? { deliveredReadPaths: deliveryContext.deliveredReadPaths }
+      : {}),
   });
   return { ...catalog, ...result };
 }

@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { SHARED_ASSETS_JOB_LABEL, SHARED_ASSETS_VOLUME_LABEL } from "./runtime-shared.js";
+import {
+  OnDemandPublishError,
+  initializeOnDemandVolumeLayout,
+} from "./shared-assets-on-demand-volume.js";
 import {
   isMissingResourceError,
   DockerCommandOutputLimitError,
@@ -291,8 +296,14 @@ test("先 stage 全部字节，再创建带 generation 卷；helper 前后重新
       }
       if (args[0] === "cp") {
         const staged = args[1]!.slice(0, -2);
-        assert.equal(await readFile(path.join(staged, "fixture.txt"), "utf8"), "fixture\n");
-        assert.deepEqual(JSON.parse(await readFile(path.join(staged, "catalog.json"), "utf8")), { version: 1 });
+        assert.equal(await readFile(path.join(staged, "published", "fixture.txt"), "utf8"), "fixture\n");
+        assert.deepEqual(JSON.parse(await readFile(path.join(staged, "published", "catalog.json"), "utf8")), { version: 1 });
+        const meta = JSON.parse(await readFile(path.join(staged, "host-meta", "volume-meta.json"), "utf8")) as {
+          jobId: string;
+          volumeGeneration: string;
+        };
+        assert.equal(meta.jobId, jobId);
+        assert.equal(meta.volumeGeneration, generation);
       }
     };
     assert.equal(await manager(state).prepare(prepareInput(sourcePath)), volumeName);
@@ -980,4 +991,140 @@ test("#1333 onProgress 只报真实复制：成功两次、拷贝失败不报完
     assert.deepEqual(phases, ["copy_started"], "拷贝失败不得报 copy_completed");
     // 语义补充（#1333 r12）：进度只认 copy_completed，失败时调度侧不写库。
   });
+});
+
+test("ADR-0033 无候选作业不建空卷；有候选零初始文件时建立 published/ 隔离卷并支持按需发布与只读对账", async () => {
+  const attemptId = "123e4567-e89b-12d3-a456-426614174099";
+  const versionId = "123e4567-e89b-12d3-a456-426614174088";
+
+  // 1. 无候选且无初始文件时严禁建卷（零 docker 调用）。
+  const idleState = daemon();
+  const idleVolume = await manager(idleState).prepare({
+    jobId,
+    attemptId,
+    generation,
+    candidateCount: 0,
+    onDemandEnabled: true,
+    files: [],
+    catalog: { version: 2, assets: [] },
+  });
+  assert.equal(idleVolume, null);
+  assert.deepEqual(idleState.calls, []);
+
+  // 2. 有候选且开启按需交付、初始 0 文件时仍创建代际卷，供运行期按需原子发布。
+  const onDemandState = daemon();
+  const prepared = await manager(onDemandState).prepare({
+    jobId,
+    attemptId,
+    generation,
+    allocationReceipt: "55",
+    candidateCount: 3,
+    onDemandEnabled: true,
+    files: [],
+    catalog: { version: 2, candidate_count: 3, initial_delivered_count: 0, assets: [] },
+  });
+  assert.equal(prepared, volumeName);
+
+  // 3. 绑定宿主机卷根后执行单文件按需发布、重复幂等交付与只读对账（绝不自动重放）。
+  const volumeRoot = await mkdtemp(path.join(os.tmpdir(), "deepsonar-docker-ondemand-root-"));
+  const sourceDir = await mkdtemp(path.join(os.tmpdir(), "deepsonar-docker-ondemand-src-"));
+  try {
+    await initializeOnDemandVolumeLayout({ volumeRoot, jobId, attemptId, volumeGeneration: generation });
+    const payload = Buffer.from("docker-on-demand-content\n", "utf8");
+    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const sourcePath = path.join(sourceDir, "spec.md");
+    await writeFile(sourcePath, payload);
+
+    const onDemandManager = new DockerSharedAssetsVolumeManager(
+      helperImage,
+      onDemandState.execute,
+      async () => {},
+      onDemandState.execute,
+      () => volumeRoot,
+    );
+
+    const first = await onDemandManager.publishOnDemand({
+      jobId,
+      attemptId,
+      generation,
+      allocationReceipt: "55",
+      versionId,
+      relativePath: "project/spec.md",
+      expectedSha256: sha256,
+      expectedByteLength: payload.byteLength,
+      sourcePath,
+      verifyBeforePublish: () => ({ ok: true }),
+    });
+    assert.equal(first.status, "published");
+    assert.equal(first.newlyPublished, true);
+    assert.equal(first.countedBytes, payload.byteLength);
+    assert.equal(await readFile(path.join(volumeRoot, "published", "project", "spec.md"), "utf8"), "docker-on-demand-content\n");
+
+    const second = await onDemandManager.publishOnDemand({
+      jobId,
+      attemptId,
+      generation,
+      allocationReceipt: "55",
+      versionId,
+      relativePath: "project/spec.md",
+      expectedSha256: sha256,
+      expectedByteLength: payload.byteLength,
+      sourcePath,
+      verifyBeforePublish: () => ({ ok: true }),
+    });
+    assert.equal(second.status, "already_published");
+    assert.equal(second.newlyPublished, false);
+    assert.equal(second.countedBytes, 0);
+
+    const verified = await onDemandManager.reconcileOnDemand({
+      jobId,
+      attemptId,
+      generation,
+      allocationReceipt: "55",
+      versionId,
+      relativePath: "project/spec.md",
+      expectedSha256: sha256,
+      expectedByteLength: payload.byteLength,
+    });
+    assert.equal(verified.status, "visible_verified");
+    assert.equal(verified.canSettleDelivered, true);
+    assert.equal(verified.autoReplayAllowed, false);
+
+    // 4. 卷已被不同回执替换时拒绝发布且对账返回 unknown。
+    onDemandState.volume = volumeInspection({
+      ...ownedLabels(),
+      "deepsonar.shared_assets.allocation_receipt": "99",
+    });
+    await assert.rejects(
+      onDemandManager.publishOnDemand({
+        jobId,
+        attemptId,
+        generation,
+        allocationReceipt: "55",
+        versionId,
+        relativePath: "project/spec.md",
+        expectedSha256: sha256,
+        expectedByteLength: payload.byteLength,
+        sourcePath,
+        verifyBeforePublish: () => ({ ok: true }),
+      }),
+      (error: unknown) => error instanceof OnDemandPublishError && error.code === "VOLUME_OWNERSHIP_MISMATCH",
+    );
+    const mismatch = await onDemandManager.reconcileOnDemand({
+      jobId,
+      attemptId,
+      generation,
+      allocationReceipt: "55",
+      versionId,
+      relativePath: "project/spec.md",
+      expectedSha256: sha256,
+      expectedByteLength: payload.byteLength,
+    });
+    assert.equal(mismatch.status, "unknown");
+    assert.equal(mismatch.canSettleDelivered, false);
+    assert.equal(mismatch.autoReplayAllowed, false);
+  } finally {
+    await rm(volumeRoot, { recursive: true, force: true });
+    await rm(sourceDir, { recursive: true, force: true });
+  }
 });

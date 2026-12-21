@@ -14,7 +14,7 @@ import {
   defaultSharedAssetIsolationModeForJob,
   emptyIsolatedSharedAssetsSnapshot,
   encodeSharedAssetsCursor,
-  PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE,
+  extractCanvasExplicitSharedAssetInputs,
   queryJobSharedAssetsCatalog,
   selectInitialDeliveredAssets,
   SharedAssetInputValidationError,
@@ -162,27 +162,24 @@ function makePhaseBSnapshot(overrides: Record<string, unknown> = {}) {
 }
 
 test("defaultSharedAssetIsolationModeForJob maps all job types and isolation overrides accurately", () => {
-  assert.equal(PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE, false);
   assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "audit" }), "standard");
   assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "test" }), "standard");
-  // 阶段 B 独立合入过渡期：阶段 C 未上线前无显式输入的 Hub 作业保持 standard（保留既有已授权可读交付）。
-  assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "hub_reason", hasExplicitInputs: false }), "standard");
-  assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "hub_reason", hasExplicitInputs: true }), "standard");
-  assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "custom", roleKind: "hub", hasExplicitInputs: false }), "standard");
-  // 阶段 C 上线按需交付后，role_kind === "hub" 无论有无显式输入均统一收口为严格 catalog_readonly（显式输入透传给执行 worker）。
-  assert.equal(
-    defaultSharedAssetIsolationModeForJob({ jobType: "hub_reason", hasExplicitInputs: false, onDemandDeliveryAvailable: true }),
-    "catalog_readonly",
+  // 阶段 C 正式收口：role_kind === "hub" 无论有无显式输入均严格保持 catalog_readonly（显式输入透传给执行 worker，不往 hub 沙箱挂载原件）。
+  assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "hub_reason", hasExplicitInputs: false }), "catalog_readonly");
+  assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "hub_reason", hasExplicitInputs: true }), "catalog_readonly");
+  assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "custom", roleKind: "hub", hasExplicitInputs: false }), "catalog_readonly");
+  assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "custom", roleKind: "hub", hasExplicitInputs: true }), "catalog_readonly");
+  // 画布透传解析：仅提取合法 UUID + 64 位小写 hex 摘要，过滤畸形条目。
+  assert.deepEqual(
+    extractCanvasExplicitSharedAssetInputs({
+      shared_asset_inputs: [
+        { version_id: V1, content_sha256: "A".repeat(64) },
+        { version_id: "not-a-uuid", content_sha256: "b".repeat(64) },
+      ],
+    }),
+    [{ version_id: V1, content_sha256: "a".repeat(64), source: "explicit_user_input" }],
   );
-  assert.equal(
-    defaultSharedAssetIsolationModeForJob({ jobType: "hub_reason", hasExplicitInputs: true, onDemandDeliveryAvailable: true }),
-    "catalog_readonly",
-  );
-  assert.equal(
-    defaultSharedAssetIsolationModeForJob({ jobType: "custom", roleKind: "hub", hasExplicitInputs: false, onDemandDeliveryAvailable: true }),
-    "catalog_readonly",
-  );
-  // 隔离类作业在阶段 B 与阶段 C 均严格维持对应隔离模式，绝不回退。
+  // 隔离类作业严格维持对应隔离模式，绝不回退。
   assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "verify_finding" }), "independent_review");
   assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "verify" }), "independent_review");
   assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "review", isVerificationReview: true }), "independent_review");
@@ -555,7 +552,9 @@ test("Phase B static wiring audit: all 20 job creation/rewrite paths route throu
   assert.match(read("domains/job-control/routes.ts"), /shared_asset_inputs/);
   assert.match(read("domains/delivery-automation/dispatch.ts"), /contract_required/);
   assert.match(read("domains/event-ingestion/side-effects.ts"), /isVerificationReview/);
+  assert.match(read("domains/event-ingestion/side-effects.ts"), /extractCanvasExplicitSharedAssetInputs/);
   assert.match(read("verify.ts"), /sharedAssetIsolationMode:\s*"independent_review"/);
+  assert.match(read("verify.ts"), /freezeVerifySharedAssetSnapshot/);
   assert.match(read("domains/finding-verification/routes.ts"), /sharedAssetIsolationMode:\s*"independent_review"/);
   assert.match(read("report.ts"), /resolveExplicitReportSourceContext/);
   assert.match(read("domains/job-control/create-native-status-summary.ts"), /emptyIsolatedSharedAssetsSnapshot\("system_asset_free"\)/);
@@ -564,5 +563,8 @@ test("Phase B static wiring audit: all 20 job creation/rewrite paths route throu
   assert.match(read("job-creation.ts"), /emptyIsolatedSharedAssetsSnapshot/);
   assert.match(read("executor-real.ts"), /buildSharedAssetsRuntimeArtifacts/);
   assert.match(read("executor-real.ts"), /executeListSharedAssetsForJob/);
-  assert.match(read("dispatcher.ts"), /resolveInitialMaterializationFiles/);
+  assert.match(read("executor-real.ts"), /request_shared_asset/);
+  assert.match(read("dispatcher.ts"), /planAttemptSharedAssetsPreparation/);
+  assert.match(read("dispatcher.ts"), /reserveInitialSharedAssetDeliveries/);
+  assert.match(read("dispatcher.ts"), /materializeReservedInitialAssets/);
 });

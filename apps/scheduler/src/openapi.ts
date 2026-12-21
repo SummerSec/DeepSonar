@@ -1143,7 +1143,7 @@ const OPS: Op[] = [
         },
         shared_asset_inputs: {
           ...z.toJSONSchema(SharedAssetInputsList, { target: "openapi-3.0", io: "input" }),
-          description: "可选精确共享资产版本引用数组（最多 50 项，每项为 version_id + 64 位小写 content_sha256）；提供时仅初始交付指定版本，省略时按授权范围自动冻结（阶段 C 按需交付上线前非隔离任务保留已授权文件初始可读交付，上线后切为零初始交付）。提交前若所选文件已升版，返回 409 shared_asset_input_superseded 且不静默替换。",
+          description: "可选精确共享资产版本引用数组（上限见 MAX_SHARED_ASSET_INPUTS，每项为 version_id + 64 位小写 content_sha256）；Hub 保持 catalog_readonly 零挂载，提供时冻结到画布并透传给实际执行 Worker 作为初始交付，省略时执行 Worker 默认零初始挂载并按需调用 request_shared_asset 补取。提交前若所选文件已升版，返回 409 shared_asset_input_superseded 且不静默替换。",
         },
         schedule_beijing_8am: {
           type: "boolean",
@@ -1741,7 +1741,7 @@ const OPS: Op[] = [
         pty_continuation: { type: "string", enum: ["checkpoint_once"], description: "真实管理员用户在创建期显式授权一次 PTY 续做。固定只读摘要必须提供该字段。冻结快照须使用当前注册的 Pi 或 Claude Code 持久会话适配器，且共享资产数组为空。其他离线候选仅记录许可。旧效果保持禁止重放。" },
         shared_asset_inputs: {
           ...z.toJSONSchema(SharedAssetInputsList, { target: "openapi-3.0", io: "input" }),
-          description: "可选精确共享资产版本引用数组（最多 50 项，version_id + content_sha256）；服务端按当前授权活跃范围核验去重并标记为初始交付，越权不披露存在性，升版冲突返回 409 shared_asset_input_superseded。",
+          description: "可选精确共享资产版本引用数组（上限见 MAX_SHARED_ASSET_INPUTS，version_id + content_sha256）；服务端按当前授权活跃范围核验去重并标记为初始交付，越权不披露存在性，升版冲突返回 409 shared_asset_input_superseded。",
         },
       },
     },

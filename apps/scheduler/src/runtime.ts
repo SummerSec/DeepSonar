@@ -17,6 +17,8 @@ import {
 } from "@deepsonar/runtime-sandbox";
 import { config } from "./config.js";
 import { createWorkerPlaneOpenSandboxClient } from "./domains/worker-nodes/index.js";
+import { registerSharedAssetDeliveryRuntime } from "./domains/platform-api/registry.js";
+import { createVolumeManagerDeliveryRuntime } from "./shared-asset-request-control.js";
 
 function kubernetesSharedAssetsManager(): SharedAssetsVolumeManager {
   const kubeconfig = process.env.OPEN_SANDBOX_KUBECONFIG?.trim() || process.env.KUBECONFIG?.trim();
@@ -77,6 +79,10 @@ export const sharedAssetsVolumeManager: SharedAssetsVolumeManager =
     : config.runtime.openSandbox.kubernetes
       ? kubernetesSharedAssetsManager()
       : new DockerSharedAssetsVolumeManager(config.sharedAssets.helperImage);
+
+registerSharedAssetDeliveryRuntime(
+  config.runtime.agentMode === "real" ? createVolumeManagerDeliveryRuntime(sharedAssetsVolumeManager) : null,
+);
 
 export const workspaceSnapshotVolumeManager: WorkspaceSnapshotVolumeManager =
   config.runtime.agentMode === "real" && !config.runtime.openSandbox.kubernetes

@@ -7,6 +7,7 @@ import { prepareCompletionPayload } from "./completion-payload.js";
 import { createCompletionFailureDiagnostics } from "./completion-failure-diagnostic.js";
 import { createPiRuntimeRecoveryGuard } from "./pi-runtime-recovery-guard.js";
 import { createSharedAssetPublisher } from "./shared-asset-publish-control.js";
+import { createSharedAssetRequester, createVolumeManagerDeliveryRuntime } from "./shared-asset-request-control.js";
 import { normalizeArchivedReaFact } from "./domains/cli-capability/rea-cli-fact.js";
 import { assertFrozenCliCapabilities } from "./domains/cli-capability/frozen.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -14,7 +15,7 @@ import { MODEL_REQUEST_POLICY_BASE_URL, contextIdentity, matchesProcessInnerComp
 import { ControlEventEnvelope, EmitFactDirectPayload, EventEnvelope, type EventEnvelopeInput, FindingPayload, HumanPayload, ProgressPayload, AckHumanMessagePayload, allowedPlatformTools, CAPABILITY_DISCOVERY_TOOLS_LIST, type PlatformToolName, type VerifyVerdict, type ReportCitations, isSafeWorkspacePayloadFile, WORKSPACE_PAYLOAD_FILE_MAX_BYTES, TASK_KNOWLEDGE_SUGGESTION_OPERATION, rejectNonCurrentAgentCli } from "@deepsonar/shared-types";
 import { config } from "./config.js";
 import { compactPromptForContextWindowRetry, readContextWindowCompactRetryMarker } from "./context-window-exceeded.js";
-import { runner } from "./runtime.js";
+import { runner, sharedAssetsVolumeManager } from "./runtime.js";
 import {
   assertJobCanPublishSharedAsset,
   ingestEvent,
@@ -98,11 +99,7 @@ import {
   routeMaterializedProviderFilesThroughGateway,
 } from "./provider-settings.js";
 import { snapshotUpstreamModel } from "./provider-effective-model.js";
-import {
-  buildSharedAssetsRuntimeArtifacts,
-  executeListSharedAssetsForJob,
-  SHARED_ASSETS_WORKSPACE_CATALOG,
-} from "./domains/shared-assets/index.js";
+import { buildSharedAssetsRuntimeArtifacts, executeListSharedAssetsForJob, SHARED_ASSETS_WORKSPACE_CATALOG } from "./domains/shared-assets/index.js";
 import { buildWorkspaceSnapshotSandboxExtras, executeAgentPublishWorkspaceSnapshot } from "./domains/workspace-snapshots/index.js";
 import { assertChromeRuntimeEgressAllowed, requireFrozenSnapshotAllowEgress } from "./domains/role-runtime-snapshot/index.js";
 import { createToolCallActivityRecorder } from "./domains/job-lifecycle/tool-call-activity.js";
@@ -1117,10 +1114,8 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
   }
   const workspaceSnapshotExtras = buildWorkspaceSnapshotSandboxExtras(snapshot);
   if (workspaceSnapshotExtras.promptSuffix) initialInput += workspaceSnapshotExtras.promptSuffix;
-  const sharedAssetsRuntime = buildSharedAssetsRuntimeArtifacts(snapshot, controlToolNames);
-  if (sharedAssetsRuntime.promptSuffix) {
-    initialInput += `\n\n${sharedAssetsRuntime.promptSuffix}`;
-  }
+  const sharedAssetsRuntime = buildSharedAssetsRuntimeArtifacts(snapshot, controlToolNames, { type, payload_json: payload });
+  if (sharedAssetsRuntime.promptSuffix) initialInput += `\n\n${sharedAssetsRuntime.promptSuffix}`;
   const compactRetry = readContextWindowCompactRetryMarker(payload);
   let contextWindowCompactMeta: ReturnType<typeof compactPromptForContextWindowRetry> | null = null;
   if (compactRetry) {
@@ -1568,6 +1563,15 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       secrets: checkpointManagedSecrets(env, workspaceFiles, [platformToken, gatewayToken, observationalMemoryGatewayToken]),
     }),
   });
+  const requestSharedAsset = createSharedAssetRequester({
+    db: sql,
+    jobId,
+    jobType: type,
+    attemptId: attemptId ?? "",
+    projectId: job.project_id as string,
+    snapshot,
+    runtime: config.runtime.agentMode === "real" ? createVolumeManagerDeliveryRuntime(sharedAssetsVolumeManager) : null,
+  });
   const runtimePlatformHandler = completionDiagnostics.wrapControlHandler(async (context: PlatformRuntimeHandlerContext): Promise<Record<string, unknown>> => {
     const operation = context.operationId;
     if (!platformOperations.includes(operation)) throw new Error("operation is not enabled for this Job");
@@ -1624,20 +1628,12 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       });
     }
     if (operation === "list_shared_assets") {
-      const input = context.input && typeof context.input === "object" && !Array.isArray(context.input)
-        ? context.input as Record<string, unknown>
-        : {};
-      const findingIds = [
-        ...(job.finding_id ? [String(job.finding_id)] : []),
-        ...(Array.isArray(payload.related_finding_ids) ? payload.related_finding_ids.map(String) : []),
-      ];
-      return {
-        accepted: true,
-        operation,
-        ...(await executeListSharedAssetsForJob(sql, {
-          jobId, attemptId, projectId: String(job.project_id), findingIds, snapshot, rawInput: input,
-        })),
-      };
+      const input = context.input && typeof context.input === "object" && !Array.isArray(context.input) ? context.input as Record<string, unknown> : {};
+      const findingIds = [...(job.finding_id ? [String(job.finding_id)] : []), ...(Array.isArray(payload.related_finding_ids) ? payload.related_finding_ids.map(String) : [])];
+      return { accepted: true, operation, ...(await executeListSharedAssetsForJob(sql, { jobId, jobType: type, attemptId, projectId: String(job.project_id), findingIds, snapshot, rawInput: input })) };
+    }
+    if (operation === "request_shared_asset") {
+      return { ...await requestSharedAsset(context.input, context.idempotencyKey) };
     }
     if ((CAPABILITY_DISCOVERY_TOOLS_LIST as readonly string[]).includes(operation)) {
       return withSkillCatalogFailure(() => handleCapabilityDiscovery({

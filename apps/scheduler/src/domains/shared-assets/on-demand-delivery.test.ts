@@ -1,0 +1,1032 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { OnDemandPublishError, type OnDemandPublishErrorCode } from "@deepsonar/runtime-sandbox";
+import {
+  REQUEST_SHARED_ASSET_OPERATION,
+  RequestSharedAssetPayload,
+  allowedPlatformTools,
+  resolvePlatformTools,
+} from "@deepsonar/shared-types";
+import { EFFECT_KINDS, SAFE_REPLAY_EFFECT_KINDS } from "../job-attempt/model.js";
+import { classifyEffect } from "../job-attempt/reconcile-effects.js";
+import { buildPlatformOpenApiDocument } from "../platform-api/operations.js";
+import { PlatformRuntimeHandlerError } from "../platform-api/registry.js";
+import { controlRuntimeRejection, withScopedReferenceRefresh } from "../platform-api/repair.js";
+import type { AgentRuntimeSnapshot } from "../role-runtime-snapshot/index.js";
+import { buildSharedAssetExecutorProjection } from "../../shared-asset-executor-projection.js";
+import {
+  createSharedAssetRequester,
+  planAttemptSharedAssetsPreparation,
+  resolveInitialPrepareFailureOutcome,
+  settleFailedInitialSharedAssetsPreparation,
+} from "../../shared-asset-request-control.js";
+import {
+  PROVEN_PRE_PUBLISH_ERROR_CODES,
+  SHARED_ASSET_DELIVER_EFFECT_KIND,
+  SharedAssetDeliveryRejectionError,
+  applyIndependentVerifySharedAssetPolicy,
+  canSnapshotListSharedAssets,
+  canSnapshotRequestSharedAssets,
+  executeRequestSharedAsset,
+  extractVerifyEvidenceAssetApprovals,
+  freezeVerifySharedAssetSnapshot,
+  resolveSnapshotSharedAssetIsolationMode,
+  selectInitialDeliveredSharedAssets,
+  verifyLiveSharedAssetDeliveryAccess,
+  type SharedAssetDeliveryRuntime,
+} from "./on-demand-delivery.js";
+import type { SharedAssetSelection } from "./application.js";
+import { SHARED_ASSETS_READONLY_ROOT } from "./catalog.js";
+
+function sampleCandidate(overrides: Partial<SharedAssetSelection> = {}): SharedAssetSelection {
+  return {
+    asset_id: "11111111-1111-4111-8111-111111111111",
+    version_id: "22222222-2222-4222-8222-222222222222",
+    scope: "project",
+    project_id: "00000000-0000-4000-8000-000000000001",
+    key: "specs/auth.md",
+    version: 1,
+    sha256: "a".repeat(64),
+    bytes: 4096,
+    content_type: "text/markdown",
+    labels: { summary: "认证规格" },
+    mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/specs/auth.md`,
+    finding_id: null,
+    origin: "human",
+    classification: {
+      domains: [],
+      kinds: [],
+      platforms: [],
+      suggestions: { domains: [], kinds: [], platforms: [] },
+      revision: 0,
+    },
+    classification_revision: 0,
+    initial_delivery: false,
+    delivery_mode: "candidate",
+    selection_reason: "scope_candidate",
+    selection_basis: ["scope_candidate"],
+    ...overrides,
+  };
+}
+
+function baseSnapshot(overrides: Partial<AgentRuntimeSnapshot> = {}): AgentRuntimeSnapshot {
+  return {
+    name: "audit",
+    role_kind: "role",
+    platform_tools: ["list_shared_assets", "request_shared_asset", "emit_fact", "mark_job_done"],
+    shared_assets_revision: "rev-001",
+    shared_assets: [
+      sampleCandidate(),
+      sampleCandidate({
+        asset_id: "11111111-1111-4111-8111-111111111112",
+        version_id: "22222222-2222-4222-8222-222222222223",
+        key: "scripts/repro.sh",
+        sha256: "b".repeat(64),
+        bytes: 8192,
+        mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/scripts/repro.sh`,
+      }),
+    ],
+    ...overrides,
+  } as AgentRuntimeSnapshot;
+}
+
+test("RequestSharedAssetPayload schema is strict on version_id, lowercase sha256, reason, and unknown fields", () => {
+  const valid = RequestSharedAssetPayload.safeParse({
+    version_id: "22222222-2222-4222-8222-222222222222",
+    content_sha256: "a".repeat(64),
+    reason: "核对认证规则",
+  });
+  assert.equal(valid.success, true);
+
+  for (const invalid of [
+    { version_id: "not-a-uuid", content_sha256: "a".repeat(64) },
+    { version_id: "22222222-2222-4222-8222-222222222222", content_sha256: "A".repeat(64) },
+    { version_id: "22222222-2222-4222-8222-222222222222", content_sha256: "a".repeat(63) },
+    { version_id: "22222222-2222-4222-8222-222222222222", content_sha256: "a".repeat(64), extra: 1 },
+    { version_id: "22222222-2222-4222-8222-222222222222", content_sha256: "a".repeat(64), reason: "x".repeat(201) },
+  ]) {
+    assert.equal(RequestSharedAssetPayload.safeParse(invalid).success, false, JSON.stringify(invalid));
+  }
+});
+
+test("minimum-privilege allowlist grants request_shared_asset ONLY to worker roleKind=role", () => {
+  assert.equal(allowedPlatformTools("audit", "role").includes(REQUEST_SHARED_ASSET_OPERATION), true);
+  assert.equal(resolvePlatformTools("audit", "role", {}).includes(REQUEST_SHARED_ASSET_OPERATION), true);
+  assert.equal(resolvePlatformTools("audit", "role", { request_shared_asset: false }).includes(REQUEST_SHARED_ASSET_OPERATION), false);
+
+  for (const [role, kind] of [
+    ["hub_reason", "hub"],
+    ["verify", "system"],
+    ["report", "system"],
+    ["custom_sys", "system"],
+  ] as const) {
+    assert.equal(
+      allowedPlatformTools(role, kind).includes(REQUEST_SHARED_ASSET_OPERATION),
+      false,
+      `${role}/${kind} must never allow request_shared_asset`,
+    );
+    assert.equal(
+      resolvePlatformTools(role, kind, { request_shared_asset: true }).includes(REQUEST_SHARED_ASSET_OPERATION),
+      false,
+      `${role}/${kind} must ignore explicit request_shared_asset:true`,
+    );
+  }
+});
+
+test("isolation modes and initial delivery selection enforce zero initial bytes for ordinary candidates and block isolated jobs", () => {
+  // 1. 普通 Worker：2 个候选默认 0 初始交付，但建按需卷供运行中补取。
+  const worker = baseSnapshot();
+  assert.equal(resolveSnapshotSharedAssetIsolationMode(worker, "audit"), "standard");
+  assert.equal(canSnapshotListSharedAssets(worker, "audit"), true);
+  assert.equal(canSnapshotRequestSharedAssets(worker, "audit"), true);
+  assert.deepEqual(selectInitialDeliveredSharedAssets(worker, { type: "audit" }), []);
+  const workerPlan = planAttemptSharedAssetsPreparation(worker, { type: "audit" });
+  assert.equal(workerPlan.createVolume, true);
+  assert.equal(workerPlan.candidateCount, 2);
+  assert.equal(workerPlan.initialAssets.length, 0);
+  assert.equal(workerPlan.onDemandEnabled, true);
+
+  // 2. 无候选 Worker：不建空卷。
+  const emptyWorker = baseSnapshot({ shared_assets: [] });
+  assert.equal(planAttemptSharedAssetsPreparation(emptyWorker, { type: "audit" }).createVolume, false);
+
+  // 3. 显式 initial_delivery=true 的候选会进入初始必需交付。
+  const requiredAsset = sampleCandidate({ initial_delivery: true });
+  const withRequired = baseSnapshot({ shared_assets: [requiredAsset, sampleCandidate({ version_id: "33333333-3333-4333-8333-333333333333" })] });
+  assert.deepEqual(
+    selectInitialDeliveredSharedAssets(withRequired, { type: "audit" }).map((item) => item.version_id),
+    [requiredAsset.version_id],
+  );
+
+  // 4. Hub：阶段 C 最终口径严格 catalog_readonly（仅查目录元数据、禁止 request_shared_asset、零卷；
+  // 即使快照携带显式 initial_delivery / initial_delivery_version_ids 亦不向 hub 沙箱挂载原件）。
+  const hubRequired = sampleCandidate({ initial_delivery: true });
+  const hub = baseSnapshot({
+    name: "hub_reason",
+    role_kind: "hub",
+    platform_tools: ["list_shared_assets", "request_shared_asset"],
+    shared_assets: [hubRequired],
+    shared_assets_policy: {
+      policy_version: "phase-b.selection-policy/v1",
+      isolation_mode: "standard",
+      can_list_catalog: true,
+      can_request_assets: true,
+      allow_initial_delivery: true,
+      expose_prompt_hint: true,
+      initial_delivery_version_ids: [hubRequired.version_id],
+      explicitly_associated_version_ids: [],
+    },
+  });
+  assert.equal(resolveSnapshotSharedAssetIsolationMode(hub, "hub_reason"), "catalog_readonly");
+  assert.equal(canSnapshotListSharedAssets(hub, "hub_reason"), true);
+  assert.equal(canSnapshotRequestSharedAssets(hub, "hub_reason"), false);
+  assert.deepEqual(selectInitialDeliveredSharedAssets(hub, { type: "hub_reason" }), []);
+  const hubPlan = planAttemptSharedAssetsPreparation(hub, { type: "hub_reason" });
+  assert.equal(hubPlan.createVolume, false);
+  assert.equal(hubPlan.onDemandEnabled, false);
+  assert.deepEqual(hubPlan.initialAssets, []);
+
+  // 5. knowledge_isolated 与 trial_arm_asset_free：目录与按需请求全部禁用，且不暴露提示词与目录。
+  for (const isolated of [
+    baseSnapshot({ knowledge_assignment: { source_mode: "project_collection" } as never }),
+    baseSnapshot({ knowledge_assignment: { stage: "trial" } as never }),
+  ]) {
+    assert.equal(canSnapshotListSharedAssets(isolated, "audit"), false);
+    assert.equal(canSnapshotRequestSharedAssets(isolated, "audit"), false);
+    const projection = buildSharedAssetExecutorProjection(isolated, { type: "audit" });
+    assert.equal(projection.promptHint, null);
+    assert.equal(projection.workspaceCatalog, null);
+    assert.equal(projection.candidateCount, 0);
+    assert.equal(projection.initialDeliveredCount, 0);
+  }
+
+  // 6. Report 作业只初始交付显式绑定的 shared_asset_sources，且禁止 request_shared_asset。
+  const reportAsset = sampleCandidate();
+  const reportSnapshot = baseSnapshot({
+    name: "report",
+    role_kind: "system",
+    platform_tools: ["list_shared_assets", "mark_job_done"],
+    shared_assets: [
+      reportAsset,
+      sampleCandidate({ version_id: "44444444-4444-4444-8444-444444444444", key: "unbound.txt" }),
+    ],
+  });
+  const reportJob = {
+    type: "report",
+    payload_json: {
+      report_input_json: JSON.stringify({
+        shared_asset_sources: [{ version_id: reportAsset.version_id, content_sha256: reportAsset.sha256 }],
+      }),
+    },
+  };
+  assert.equal(canSnapshotRequestSharedAssets(reportSnapshot, "report"), false);
+  assert.deepEqual(
+    selectInitialDeliveredSharedAssets(reportSnapshot, reportJob).map((item) => item.version_id),
+    [reportAsset.version_id],
+  );
+});
+
+test("executor projection distinguishes candidate_count from initial_delivered_count honestly", () => {
+  const worker = baseSnapshot();
+  const projection = buildSharedAssetExecutorProjection(worker, { type: "audit" });
+  assert.equal(projection.candidateCount, 2);
+  assert.equal(projection.initialDeliveredCount, 0);
+  assert.equal(projection.manifestSection.candidate_count, 2);
+  assert.equal(projection.manifestSection.initial_delivered_count, 0);
+  assert.equal(projection.manifestSection.count, 0);
+  assert.equal(projection.manifestSection.access, "on_demand_readonly");
+  assert.equal(projection.runtimeEvidenceFields.shared_asset_candidate_count, 2);
+  assert.equal(projection.runtimeEvidenceFields.shared_asset_initial_delivered_count, 0);
+  assert.equal(projection.runtimeEvidenceFields.shared_asset_count, 0);
+  assert.ok(projection.promptHint);
+  assert.match(projection.promptHint, /2 个共享资产候选/);
+  assert.match(projection.promptHint, /初始已交付 0 个/);
+  assert.match(projection.promptHint, /request_shared_asset/);
+  assert.doesNotMatch(projection.promptHint, /预挂载到/);
+});
+
+test("shared_asset_deliver effect is strictly replay_policy=never and undecided on DB-only reconcile", () => {
+  assert.equal(EFFECT_KINDS.includes(SHARED_ASSET_DELIVER_EFFECT_KIND), true);
+  assert.equal(SAFE_REPLAY_EFFECT_KINDS.has(SHARED_ASSET_DELIVER_EFFECT_KIND), false);
+  const classification = classifyEffect({
+    id: "eff-1",
+    effectKind: SHARED_ASSET_DELIVER_EFFECT_KIND,
+    attemptStatus: "failed",
+    sandboxId: "sbx-1",
+    usageRows: 0,
+    canvasNodeId: null,
+    canvasReceiptPresent: false,
+    canvasDeliveryDelivered: null,
+  });
+  assert.equal(classification.decision, "undecided");
+  if (classification.decision === "undecided") {
+    assert.equal(classification.rule, "shared_asset_deliver_unverified");
+    assert.ok(classification.missing.includes("runtime_published_subtree_verification"));
+  }
+});
+
+test("RepairFeedback classification and Control OpenAPI document cover request_shared_asset", () => {
+  const refErr = controlRuntimeRejection({
+    operation: REQUEST_SHARED_ASSET_OPERATION,
+    code: "invalid_shared_asset_ref",
+    message: "version_id 不在候选集",
+    statusCode: 422,
+    retryable: true,
+  });
+  assert.equal(refErr.repair.category, "model_correctable");
+  assert.match(refErr.repair.next_action ?? "", /list_shared_assets/);
+
+  const unknownErr = controlRuntimeRejection({
+    operation: REQUEST_SHARED_ASSET_OPERATION,
+    code: "shared_asset_delivery_unknown",
+    message: "交付状态未证实",
+    statusCode: 409,
+    retryable: false,
+  });
+  assert.equal(unknownErr.repair.category, "unknown_external_effect");
+  assert.match(unknownErr.repair.next_action ?? "", /严禁.*自动重放|不得.*自动重放|不要.*重放|对账/);
+
+  const storageErr = controlRuntimeRejection({
+    operation: REQUEST_SHARED_ASSET_OPERATION,
+    code: "shared_asset_storage_unavailable",
+    message: "对象存储暂时不可用",
+    statusCode: 503,
+    retryable: true,
+  });
+  assert.equal(storageErr.repair.category, "transient_retryable");
+
+  const doc = buildPlatformOpenApiDocument({
+    jobId: "11111111-1111-4111-8111-111111111111",
+    jobType: "audit",
+    operationIds: ["list_shared_assets", "request_shared_asset", "mark_job_done"],
+  });
+  const paths = doc.paths as Record<string, Record<string, Record<string, unknown>>>;
+  const opPath = paths["/control/v1/jobs/{jobId}/operations/request_shared_asset"];
+  assert.ok(opPath?.post, "OpenAPI must expose POST request_shared_asset");
+  assert.ok(opPath?.get, "OpenAPI must expose GET request_shared_asset");
+  const getParams = opPath.get.parameters as Array<{ name: string }> | undefined;
+  assert.ok(getParams?.some((param) => param.name === "receipt_key"), "GET request_shared_asset must document receipt_key");
+});
+
+/** 轻量级 postgres.Sql 夹具：记录 SQL 语句并按模式分发结果，供无数据库环境测试控制面核心状态转移。 */
+function createMockSql(handler: (query: string, params: unknown[]) => unknown[]) {
+  const updates: Array<{ query: string; params: unknown[] }> = [];
+  const fn = ((strings: TemplateStringsArray | Record<string, unknown>, ...values: unknown[]) => {
+    // 兼容 tx({ ... }) 标识符对象助手
+    if (!Array.isArray(strings)) {
+      return { __valuesObject: strings };
+    }
+    const query = strings.join("?").replace(/\s+/gu, " ").trim();
+    if (/^UPDATE\s+job_attempt_effects/iu.test(query)) {
+      updates.push({ query, params: values });
+    }
+    return Promise.resolve(handler(query, values));
+  }) as unknown as {
+    (strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown[]>;
+    json: (value: unknown) => unknown;
+    begin: <T>(cb: (tx: unknown) => Promise<T>) => Promise<T>;
+  };
+  fn.json = (value: unknown) => value;
+  fn.begin = async <T>(cb: (tx: unknown) => Promise<T>): Promise<T> => cb(fn);
+  return { db: fn as unknown as typeof import("../../db.js").sql, updates };
+}
+
+test("#34 P1-1：PROVEN_PRE_PUBLISH_ERROR_CODES 严禁包含任何 link() 后可能抛出的错误码，发布后失败必须落 unknown", async () => {
+  const mustStayUnknown: OnDemandPublishErrorCode[] = [
+    "VOLUME_LAYOUT_INVALID",
+    "SYMLINK_TRAVERSAL_REJECTED",
+    "PATH_PREFIX_CONFLICT",
+    "VOLUME_GENERATION_MISMATCH",
+    "VOLUME_OWNERSHIP_MISMATCH",
+    "TARGET_CONTENT_CONFLICT",
+    "TARGET_VERSION_CONFLICT",
+    "TARGET_ATTEMPT_CONFLICT",
+    "TARGET_PROVENANCE_UNVERIFIED",
+  ];
+  for (const code of mustStayUnknown) {
+    assert.equal(
+      PROVEN_PRE_PUBLISH_ERROR_CODES.has(code),
+      false,
+      `${code} 可能在 link() 后抛出，绝不可归入 PROVEN_PRE_PUBLISH_ERROR_CODES`,
+    );
+  }
+  assert.deepEqual(
+    [...PROVEN_PRE_PUBLISH_ERROR_CODES].sort(),
+    [
+      "BYTE_LENGTH_MISMATCH",
+      "INVALID_INPUT",
+      "INVALID_RELATIVE_PATH",
+      "PRE_PUBLISH_CHECK_REJECTED",
+      "SHA256_MISMATCH",
+      "SOURCE_INVALID",
+      "STAGING_INSIDE_GUEST_MOUNT",
+      "VOLUME_METADATA_MISSING",
+    ],
+  );
+
+  const jobId = "10000000-0000-4000-8000-000000000001";
+  const attemptId = "10000000-0000-4000-8000-000000000002";
+  const projectId = "00000000-0000-4000-8000-000000000001";
+  const generation = "10000000-0000-4000-8000-000000000003";
+  const candidate = sampleCandidate();
+
+  const buildMockDb = () => createMockSql((query) => {
+    if (query.includes("FROM jobs j JOIN job_attempts a")) {
+      return [{
+        job_status: "running",
+        leased: true,
+        attempt_status: "active",
+        cancel_requested: false,
+        recorded_generation: generation,
+      }];
+    }
+    if (query.includes("FROM shared_asset_versions v")) {
+      return [{
+        asset_id: candidate.asset_id,
+        scope_type: "project",
+        project_id: projectId,
+        finding_id: null,
+        asset_status: "active",
+        version_id: candidate.version_id,
+        content_sha256: candidate.sha256,
+        bytes: candidate.bytes,
+        blob_uri: "fs://blob-1",
+        platform_enabled: true,
+        finding_valid: true,
+      }];
+    }
+    if (query.includes("FOR NO KEY UPDATE OF a")) {
+      return [{
+        id: attemptId,
+        status: "active",
+        cancel_requested: false,
+        job_status: "running",
+        leased: true,
+      }];
+    }
+    if (query.includes("FROM job_attempt_effects WHERE attempt_id")) {
+      return [];
+    }
+    if (query.includes("INSERT INTO job_attempt_effects")) {
+      return [{
+        id: "eff-row-1",
+        attempt_id: attemptId,
+        job_id: jobId,
+        effect_id: `shared_asset_deliver:${candidate.version_id}`,
+        status: "effect_pending",
+        resource_identity_json: {
+          version_id: candidate.version_id,
+          content_sha256: candidate.sha256,
+          bytes: candidate.bytes,
+          relative_path: "project/specs/auth.md",
+          mount_path: candidate.mount_path,
+          volume_generation: generation,
+        },
+        intent_json: { reserved_bytes: candidate.bytes },
+        settlement_json: {},
+      }];
+    }
+    return [];
+  });
+
+  // 1) 模拟 link() 后 recordOrVerifyDelivered 抛出 VOLUME_LAYOUT_INVALID -> 必须落 status='unknown' 且禁自动重放。
+  const postLinkDb = buildMockDb();
+  const postLinkRuntime: SharedAssetDeliveryRuntime = {
+    publish: async () => {
+      throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "宿主私有交付归属记录损坏，拒绝覆盖");
+    },
+    reconcile: async () => {
+      throw new Error("reconcile should not be called on initial publish error");
+    },
+  };
+  await assert.rejects(
+    executeRequestSharedAsset(
+      {
+        db: postLinkDb.db,
+        jobId,
+        jobType: "audit",
+        attemptId,
+        projectId,
+        snapshot: baseSnapshot(),
+        volumeGeneration: generation,
+        runtime: postLinkRuntime,
+        materializeBlob: async () => "/tmp/source.bin",
+      },
+      {
+        rawPayload: { version_id: candidate.version_id, content_sha256: candidate.sha256 },
+        idempotencyKey: "55555555-5555-4555-8555-555555555551",
+      },
+    ),
+    (err: unknown) => {
+      assert.ok(err instanceof SharedAssetDeliveryRejectionError);
+      assert.equal(err.rejection.statusCode, 409);
+      assert.equal(err.rejection.errorCode, "shared_asset_delivery_unknown");
+      assert.equal(err.rejection.category, "unknown_external_effect");
+      assert.equal(err.rejection.details?.auto_replay_allowed, false);
+      return true;
+    },
+  );
+  assert.equal(postLinkDb.updates.length, 1);
+  assert.match(postLinkDb.updates[0]!.query, /SET status = 'unknown'/u);
+  assert.equal((postLinkDb.updates[0]!.params[0] as Record<string, unknown>).outcome, "unknown");
+  assert.equal((postLinkDb.updates[0]!.params[0] as Record<string, unknown>).auto_replay_allowed, false);
+
+  // 2) 对照：发布前临界区复核拒绝（PRE_PUBLISH_CHECK_REJECTED）可安全结算 not_delivered 并释放额度。
+  const preLinkDb = buildMockDb();
+  const preLinkRuntime: SharedAssetDeliveryRuntime = {
+    publish: async () => {
+      throw new OnDemandPublishError("PRE_PUBLISH_CHECK_REJECTED", "代际不匹配", { reason: "generation_mismatch" });
+    },
+    reconcile: async () => {
+      throw new Error("not expected");
+    },
+  };
+  await assert.rejects(
+    executeRequestSharedAsset(
+      {
+        db: preLinkDb.db,
+        jobId,
+        jobType: "audit",
+        attemptId,
+        projectId,
+        snapshot: baseSnapshot(),
+        volumeGeneration: generation,
+        runtime: preLinkRuntime,
+        materializeBlob: async () => "/tmp/source.bin",
+      },
+      {
+        rawPayload: { version_id: candidate.version_id, content_sha256: candidate.sha256 },
+        idempotencyKey: "55555555-5555-4555-8555-555555555552",
+      },
+    ),
+    (err: unknown) => err instanceof SharedAssetDeliveryRejectionError && err.rejection.errorCode === "job_not_running",
+  );
+  assert.equal(preLinkDb.updates.length, 1);
+  assert.match(preLinkDb.updates[0]!.query, /SET status = 'settled'/u);
+  assert.equal((preLinkDb.updates[0]!.params[0] as Record<string, unknown>).outcome, "not_delivered");
+});
+
+test("#34 P1-2：running 阶段 provision 缺少 shared_assets_generation 时必须 fail closed 为 generation_mismatch", async () => {
+  const jobId = "10000000-0000-4000-8000-000000000011";
+  const attemptId = "10000000-0000-4000-8000-000000000012";
+  const projectId = "00000000-0000-4000-8000-000000000001";
+  const expectedGen = "10000000-0000-4000-8000-000000000013";
+  const candidate = sampleCandidate();
+
+  let assetQueries = 0;
+  const makeDb = (jobStatus: "running" | "provisioning", recordedGeneration: string | null) => createMockSql((query) => {
+    if (query.includes("FROM jobs j JOIN job_attempts a")) {
+      return [{
+        job_status: jobStatus,
+        leased: true,
+        attempt_status: "active",
+        cancel_requested: false,
+        recorded_generation: recordedGeneration,
+      }];
+    }
+    if (query.includes("FROM shared_asset_versions v")) {
+      assetQueries += 1;
+      return [{
+        asset_id: candidate.asset_id,
+        scope_type: "project",
+        project_id: projectId,
+        finding_id: null,
+        asset_status: "active",
+        version_id: candidate.version_id,
+        content_sha256: candidate.sha256,
+        bytes: candidate.bytes,
+        blob_uri: "fs://blob-1",
+        platform_enabled: true,
+        finding_valid: true,
+      }];
+    }
+    return [];
+  });
+
+  // running 阶段 recorded_generation 为 null -> fail closed，禁止穿透到资产查询。
+  const deniedMissing = await verifyLiveSharedAssetDeliveryAccess(makeDb("running", null).db, {
+    jobId,
+    attemptId,
+    projectId,
+    expectedJobStatus: "running",
+    expectedVolumeGeneration: expectedGen,
+    candidate,
+  });
+  assert.deepEqual(deniedMissing, { ok: false, reason: "generation_mismatch" });
+  assert.equal(assetQueries, 0);
+
+  // running 阶段 recorded_generation 为旧代际 -> 同样 fail closed。
+  const deniedStale = await verifyLiveSharedAssetDeliveryAccess(
+    makeDb("running", "10000000-0000-4000-8000-000000000099").db,
+    {
+      jobId,
+      attemptId,
+      projectId,
+      expectedJobStatus: "running",
+      expectedVolumeGeneration: expectedGen,
+      candidate,
+    },
+  );
+  assert.deepEqual(deniedStale, { ok: false, reason: "generation_mismatch" });
+  assert.equal(assetQueries, 0);
+
+  // provisioning 阶段尚未写 provision effect（recorded_generation 为 null）仍可合法通过前置核验。
+  const allowedProvisioning = await verifyLiveSharedAssetDeliveryAccess(makeDb("provisioning", null).db, {
+    jobId,
+    attemptId,
+    projectId,
+    expectedJobStatus: "provisioning",
+    expectedVolumeGeneration: expectedGen,
+    candidate,
+  });
+  assert.equal(allowedProvisioning.ok, true);
+  assert.equal(assetQueries, 1);
+});
+
+test("#34 P1-3：初始卷 prepare 失败在拷贝启动后必须经权威 volume_absent 核验才允许结算 not_delivered，其余一律 unknown", async () => {
+  const jobId = "10000000-0000-4000-8000-000000000021";
+  const attemptId = "10000000-0000-4000-8000-000000000022";
+  const generation = "10000000-0000-4000-8000-000000000023";
+  const item = {
+    asset: sampleCandidate(),
+    relativePath: "project/specs/auth.md",
+    effectId: `shared_asset_deliver:${sampleCandidate().version_id}`,
+  };
+
+  // 1) 未开始拷贝：直接安全结算 not_delivered。
+  assert.equal(
+    await resolveInitialPrepareFailureOutcome({
+      copyStarted: false,
+      prepareError: new Error("stage failed before copy"),
+    }),
+    "not_delivered",
+  );
+
+  // 2) Docker 拷贝后 helper/staging 清理抛普通 Error（非 AggregateError）且卷仍存在 -> 必须结算 unknown。
+  const dockerBusyDb = createMockSql(() => []);
+  const dockerBusyOutcome = await settleFailedInitialSharedAssetsPreparation({
+    db: dockerBusyDb.db,
+    jobId,
+    attemptId,
+    volumeGeneration: generation,
+    items: [item],
+    copyStarted: true,
+    prepareError: new Error("helper cleanup failed while volume stays busy"),
+    volumeManager: {
+      reconcileOnDemand: async () => ({
+        status: "unknown",
+        canSettleDelivered: false,
+        autoReplayAllowed: false,
+        reason: "volume_unaccessible",
+        volumeGeneration: generation,
+        relativePath: item.relativePath,
+      }),
+    },
+  });
+  assert.equal(dockerBusyOutcome, "unknown");
+  assert.match(dockerBusyDb.updates[0]!.query, /SET status = 'unknown'/u);
+
+  // 3) Kubernetes PVC 删除失败抛 AggregateError -> 直接结算 unknown，不信任任何缺失断言。
+  let reconcileCalledOnAggregate = false;
+  const k8sFailOutcome = await resolveInitialPrepareFailureOutcome({
+    copyStarted: true,
+    prepareError: new AggregateError([new Error("cp failed"), new Error("delete pvc failed")], "k8s cleanup failed"),
+    confirmVolumeAbsent: async () => {
+      reconcileCalledOnAggregate = true;
+      return true;
+    },
+  });
+  assert.equal(k8sFailOutcome, "unknown");
+  assert.equal(reconcileCalledOnAggregate, false);
+
+  // 4) 核验器抛异常或未提供卷管理器 -> fail closed 为 unknown。
+  assert.equal(
+    await resolveInitialPrepareFailureOutcome({
+      copyStarted: true,
+      prepareError: new Error("cp failed"),
+      confirmVolumeAbsent: async () => { throw new Error("daemon unreachable"); },
+    }),
+    "unknown",
+  );
+  assert.equal(
+    await resolveInitialPrepareFailureOutcome({
+      copyStarted: true,
+      prepareError: new Error("cp failed"),
+    }),
+    "unknown",
+  );
+
+  // 5) 拷贝启动后抛非 AggregateError，且运行时只读对账权威证实 volume_absent -> 允许结算 not_delivered。
+  const absentDb = createMockSql(() => []);
+  const absentOutcome = await settleFailedInitialSharedAssetsPreparation({
+    db: absentDb.db,
+    jobId,
+    attemptId,
+    volumeGeneration: generation,
+    items: [item],
+    copyStarted: true,
+    prepareError: new Error("cp failed and volume deleted cleanly"),
+    volumeManager: {
+      reconcileOnDemand: async () => ({
+        status: "not_visible",
+        canSettleDelivered: false,
+        autoReplayAllowed: false,
+        reason: "volume_absent",
+        volumeGeneration: generation,
+        relativePath: item.relativePath,
+      }),
+    },
+  });
+  assert.equal(absentOutcome, "not_delivered");
+  assert.match(absentDb.updates[0]!.query, /SET status = 'settled'/u);
+  assert.equal((absentDb.updates[0]!.params[0] as Record<string, unknown>).outcome, "not_delivered");
+});
+
+test("#34 P2：Attempt 行锁必须使用 FOR NO KEY UPDATE OF a，避免无谓阻塞并发外键写路径", async () => {
+  const sourcePath = path.join(path.dirname(fileURLToPath(import.meta.url)), "on-demand-delivery.ts");
+  const source = await readFile(sourcePath, "utf8");
+  const noKeyLocks = source.match(/FOR\s+NO\s+KEY\s+UPDATE\s+OF\s+a\b/gu) ?? [];
+  assert.equal(noKeyLocks.length, 2, "reserveInitialSharedAssetDeliveries 与 executeRequestSharedAsset 均须使用 FOR NO KEY UPDATE OF a");
+  assert.equal(/\bFOR\s+UPDATE\b/u.test(source), false, "不得在 on-demand-delivery.ts 中使用过重的裸 FOR UPDATE");
+});
+
+test("#74：verify_finding 仅对经独立性核准的客观归档初始只读挂载，未核准候选与 request_shared_asset 严格拒绝", async () => {
+  const findingId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const otherFindingId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const reaArchive = sampleCandidate({
+    asset_id: "11111111-1111-4111-8111-111111111121",
+    version_id: "22222222-2222-4222-8222-222222222121",
+    key: "rea-e2e/maker-job/observation.json",
+    sha256: "1".repeat(64),
+    mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/rea-e2e/maker-job/observation.json`,
+  });
+  const findingArchive = sampleCandidate({
+    asset_id: "11111111-1111-4111-8111-111111111122",
+    version_id: "22222222-2222-4222-8222-222222222122",
+    scope: "finding",
+    finding_id: findingId,
+    key: "poc/crash.bin",
+    sha256: "2".repeat(64),
+    mount_path: `${SHARED_ASSETS_READONLY_ROOT}/finding/${findingId}/poc/crash.bin`,
+  });
+  const unapprovedProject = sampleCandidate({
+    asset_id: "11111111-1111-4111-8111-111111111123",
+    version_id: "22222222-2222-4222-8222-222222222123",
+    key: "internal/unapproved-notes.md",
+    sha256: "3".repeat(64),
+    mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/internal/unapproved-notes.md`,
+  });
+  const unapprovedOtherFinding = sampleCandidate({
+    asset_id: "11111111-1111-4111-8111-111111111124",
+    version_id: "22222222-2222-4222-8222-222222222124",
+    scope: "finding",
+    finding_id: otherFindingId,
+    key: "poc/other.bin",
+    sha256: "4".repeat(64),
+    mount_path: `${SHARED_ASSETS_READONLY_ROOT}/finding/${otherFindingId}/poc/other.bin`,
+  });
+
+  const rawVerifySnapshot = baseSnapshot({
+    name: "verify",
+    role_kind: "system",
+    platform_tools: ["emit_progress", "mark_job_done", "request_shared_asset"],
+    shared_assets: [reaArchive, findingArchive, unapprovedProject, unapprovedOtherFinding],
+  });
+
+  // 1) 未经核准原始 verify 快照：禁止全量预挂载且禁止按需补取。
+  assert.deepEqual(selectInitialDeliveredSharedAssets(rawVerifySnapshot, { type: "verify_finding" }), []);
+  assert.equal(canSnapshotRequestSharedAssets(rawVerifySnapshot, "verify_finding"), false);
+  assert.equal(planAttemptSharedAssetsPreparation(rawVerifySnapshot, { type: "verify_finding" }).createVolume, false);
+
+  // 2) 经 applyIndependentVerifySharedAssetPolicy 冻结后：仅核准的客观归档进入初始只读挂载，未核准候选全部剥离。
+  const approvals = extractVerifyEvidenceAssetApprovals(
+    [{ uri: "shared://poc/unused-missing.bin" }],
+    {
+      review: [{ node_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", artifact_refs: [{ uri: reaArchive.mount_path, sha256: reaArchive.sha256 }] }],
+      test: [],
+    },
+  );
+  const frozenVerify = applyIndependentVerifySharedAssetPolicy(rawVerifySnapshot, {
+    findingId,
+    artifactRefs: approvals.artifactRefs,
+    observedDigests: approvals.observedDigests,
+  });
+
+  assert.equal(frozenVerify.shared_assets_isolation_mode, "independent_review");
+  assert.equal(frozenVerify.shared_assets_policy?.can_request_assets, false);
+  assert.equal(frozenVerify.shared_assets_policy?.can_list_catalog, false);
+  assert.equal(frozenVerify.shared_assets_policy?.allow_initial_delivery, true);
+  assert.deepEqual(
+    (frozenVerify.shared_assets ?? []).map((item) => item.version_id),
+    [reaArchive.version_id, findingArchive.version_id],
+  );
+  assert.deepEqual(
+    frozenVerify.shared_assets_policy?.initial_delivery_version_ids,
+    [reaArchive.version_id, findingArchive.version_id],
+  );
+  assert.equal((frozenVerify.shared_assets ?? []).every((item) => item.initial_delivery === true), true);
+
+  const initial = selectInitialDeliveredSharedAssets(frozenVerify, { type: "verify_finding" });
+  assert.deepEqual(initial.map((item) => item.version_id), [reaArchive.version_id, findingArchive.version_id]);
+
+  const plan = planAttemptSharedAssetsPreparation(frozenVerify, { type: "verify_finding" });
+  assert.equal(plan.createVolume, true);
+  assert.equal(plan.onDemandEnabled, false);
+  assert.equal(plan.candidateCount, 2);
+  assert.deepEqual(plan.initialAssets.map((item) => item.version_id), [reaArchive.version_id, findingArchive.version_id]);
+
+  // 3) 即使已核准部分初始只读归档，verify_finding 仍严禁调用 request_shared_asset。
+  assert.equal(canSnapshotRequestSharedAssets(frozenVerify, "verify_finding"), false);
+  await assert.rejects(
+    executeRequestSharedAsset(
+      {
+        db: createMockSql(() => []).db,
+        jobId: "10000000-0000-4000-8000-000000000091",
+        jobType: "verify_finding",
+        attemptId: "10000000-0000-4000-8000-000000000092",
+        projectId: "00000000-0000-4000-8000-000000000001",
+        snapshot: frozenVerify,
+        volumeGeneration: "10000000-0000-4000-8000-000000000093",
+        runtime: null,
+        materializeBlob: async () => "/tmp/unused",
+      },
+      {
+        rawPayload: { version_id: reaArchive.version_id, content_sha256: reaArchive.sha256 },
+        idempotencyKey: "55555555-5555-4555-8555-555555555599",
+      },
+    ),
+    (err: unknown) => err instanceof SharedAssetDeliveryRejectionError
+      && err.rejection.errorCode === "shared_asset_request_forbidden",
+  );
+
+  // 4) 无任何核准归档时不建空卷；若叠加 knowledge_isolated / trial 则强制零资产。
+  const noApproved = applyIndependentVerifySharedAssetPolicy(
+    baseSnapshot({ name: "verify", role_kind: "system", shared_assets: [unapprovedProject] }),
+    { findingId },
+  );
+  assert.deepEqual(noApproved.shared_assets, []);
+  assert.equal(noApproved.shared_assets_policy?.allow_initial_delivery, false);
+  assert.equal(planAttemptSharedAssetsPreparation(noApproved, { type: "verify_finding" }).createVolume, false);
+
+  const trialVerify = applyIndependentVerifySharedAssetPolicy(
+    baseSnapshot({
+      name: "verify",
+      role_kind: "system",
+      knowledge_assignment: { stage: "trial" } as never,
+      shared_assets: [reaArchive, findingArchive],
+    }),
+    { findingId, approvedVersionIds: [reaArchive.version_id] },
+  );
+  assert.deepEqual(trialVerify.shared_assets, []);
+  assert.equal(planAttemptSharedAssetsPreparation(trialVerify, { type: "verify_finding" }).createVolume, false);
+
+  // 5) 已由阶段 B independent_review 预过滤（去除 maker 产物、保留人工来源候选）的快照：
+  // 保留人工来源候选为 initial_delivery=false（零挂载），同时仅将经客观证据核准的归档升级为 initial_delivery=true。
+  const preFilteredVerify = applyIndependentVerifySharedAssetPolicy(
+    baseSnapshot({
+      name: "verify",
+      role_kind: "system",
+      platform_tools: ["emit_progress", "mark_job_done"],
+      shared_assets: [reaArchive, unapprovedProject],
+      shared_assets_isolation_mode: "independent_review",
+      shared_assets_policy: {
+        policy_version: "phase-b.selection-policy/v1",
+        isolation_mode: "independent_review",
+        can_list_catalog: false,
+        can_request_assets: false,
+        allow_initial_delivery: true,
+        expose_prompt_hint: false,
+        initial_delivery_version_ids: [],
+        explicitly_associated_version_ids: [],
+      },
+    }),
+    { findingId, approvedVersionIds: [reaArchive.version_id] },
+  );
+  assert.equal(preFilteredVerify.shared_assets?.length, 2);
+  assert.deepEqual(preFilteredVerify.shared_assets_policy?.initial_delivery_version_ids, [reaArchive.version_id]);
+  assert.equal(
+    preFilteredVerify.shared_assets?.find((a) => a.version_id === reaArchive.version_id)?.initial_delivery,
+    true,
+  );
+  assert.equal(
+    preFilteredVerify.shared_assets?.find((a) => a.version_id === unapprovedProject.version_id)?.initial_delivery,
+    false,
+  );
+});
+
+test("#86：createSharedAssetRequester 必须将 ControlInputError 映射为 422 model_correctable（绝不漏出 500 HANDLER_FAILED）", async () => {
+  const jobId = "10000000-0000-4000-8000-000000000101";
+  const attemptId = "10000000-0000-4000-8000-000000000102";
+  const projectId = "00000000-0000-4000-8000-000000000001";
+  const generation = "10000000-0000-4000-8000-000000000103";
+  const candidate = sampleCandidate();
+
+  const mock = createMockSql((query) => {
+    if (query.includes("FROM jobs j JOIN job_attempts a")) {
+      return [{
+        job_status: "running",
+        leased: true,
+        attempt_status: "active",
+        cancel_requested: false,
+        recorded_generation: generation,
+      }];
+    }
+    if (query.includes("effect_kind = 'provision'")) {
+      return [{ generation, allocation_receipt: "11" }];
+    }
+    if (query.includes("FROM shared_asset_versions v")) {
+      return [{
+        asset_id: candidate.asset_id,
+        scope_type: "project",
+        project_id: projectId,
+        finding_id: null,
+        asset_status: "active",
+        version_id: candidate.version_id,
+        content_sha256: candidate.sha256,
+        bytes: candidate.bytes,
+        blob_uri: "fs://blob-1",
+        platform_enabled: true,
+        finding_valid: true,
+      }];
+    }
+    return [];
+  });
+
+  const requester = createSharedAssetRequester({
+    db: mock.db,
+    jobId,
+    jobType: "audit",
+    attemptId,
+    projectId,
+    snapshot: baseSnapshot(),
+    runtime: null,
+    materializeBlob: async () => "/tmp/unused",
+  });
+
+  // 1) 非候选/跨项目 version_id -> PlatformRuntimeHandlerError(OPERATION_REJECTED, 422, model_correctable) + list_shared_assets 刷新指引。
+  let nonCandidateErr: unknown;
+  try {
+    await requester(
+      { version_id: "99999999-9999-4999-8999-999999999999", content_sha256: "e".repeat(64) },
+      "55555555-5555-4555-8555-555555555601",
+    );
+  } catch (err) {
+    nonCandidateErr = err;
+  }
+  assert.ok(nonCandidateErr instanceof PlatformRuntimeHandlerError);
+  assert.equal(nonCandidateErr.code, "OPERATION_REJECTED");
+  assert.equal(nonCandidateErr.rejection?.statusCode, 422);
+  assert.equal(nonCandidateErr.rejection?.errorCode, "invalid_shared_asset_ref");
+  assert.equal(nonCandidateErr.rejection?.category, "model_correctable");
+  assert.equal(nonCandidateErr.rejection?.retryable, true);
+  const refreshedBody = withScopedReferenceRefresh(
+    controlRuntimeRejection({
+      operation: REQUEST_SHARED_ASSET_OPERATION,
+      code: nonCandidateErr.rejection!.errorCode,
+      message: nonCandidateErr.message,
+      retryable: nonCandidateErr.rejection!.retryable,
+      category: nonCandidateErr.rejection!.category,
+      statusCode: nonCandidateErr.rejection!.statusCode,
+      path: nonCandidateErr.rejection!.path,
+      details: nonCandidateErr.rejection!.details,
+    }),
+    { jobId, canvasId: null, operationIds: ["list_shared_assets", "request_shared_asset"] },
+  );
+  assert.equal(refreshedBody.repair.category, "model_correctable");
+  assert.equal(refreshedBody.repair.current_state_ref, `/control/v1/jobs/${jobId}/operations/list_shared_assets`);
+  assert.match(refreshedBody.repair.next_action ?? "", /list_shared_assets/);
+
+  // 2) content_sha256 不匹配 -> 同样映射为 422 model_correctable（shared_asset_sha256_mismatch）。
+  await assert.rejects(
+    requester(
+      { version_id: candidate.version_id, content_sha256: "f".repeat(64) },
+      "55555555-5555-4555-8555-555555555602",
+    ),
+    (err: unknown) => err instanceof PlatformRuntimeHandlerError
+      && err.code === "OPERATION_REJECTED"
+      && err.rejection?.statusCode === 422
+      && err.rejection?.errorCode === "shared_asset_sha256_mismatch"
+      && err.rejection?.category === "model_correctable",
+  );
+});
+
+test("#101：freezeVerifySharedAssetSnapshot 仅查 artifacts.extensions_json 与 artifact_evidence.uri/sha256，不查不存在列", async () => {
+  const findingId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa01";
+  const nodeId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01";
+  const reaAsset = sampleCandidate({
+    asset_id: "11111111-1111-4111-8111-111111111201",
+    version_id: "22222222-2222-4222-8222-222222222201",
+    key: "rea-e2e/tool-out.json",
+    sha256: "1".repeat(64),
+    mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/rea-e2e/tool-out.json`,
+  });
+  const uriAsset = sampleCandidate({
+    asset_id: "11111111-1111-4111-8111-111111111202",
+    version_id: "22222222-2222-4222-8222-222222222202",
+    key: "traces/crash.log",
+    sha256: "2".repeat(64),
+    mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/traces/crash.log`,
+  });
+  const shaAsset = sampleCandidate({
+    asset_id: "11111111-1111-4111-8111-111111111203",
+    version_id: "22222222-2222-4222-8222-222222222203",
+    key: "captures/dump.bin",
+    sha256: "3".repeat(64),
+    mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/captures/dump.bin`,
+  });
+  const unapproved = sampleCandidate({
+    asset_id: "11111111-1111-4111-8111-111111111204",
+    version_id: "22222222-2222-4222-8222-222222222204",
+    key: "internal/unapproved.txt",
+    sha256: "4".repeat(64),
+    mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/internal/unapproved.txt`,
+  });
+
+  const seenQueries: string[] = [];
+  const mock = createMockSql((query) => {
+    seenQueries.push(query);
+    assert.equal(query.includes("evidence_json"), false, "artifacts 表不存在 evidence_json 列");
+    if (query.includes("FROM artifacts a LEFT JOIN artifact_evidence ae ON ae.artifact_id = a.id")) {
+      return [
+        {
+          extensions_json: { "binary.rea-cli": { evidence_version_id: reaAsset.version_id } },
+          evidence_uri: `shared-asset-version:${uriAsset.version_id}`,
+          evidence_sha256: null,
+        },
+        {
+          extensions_json: {},
+          evidence_uri: "file:///tmp/other.bin",
+          evidence_sha256: shaAsset.sha256,
+        },
+      ];
+    }
+    return [];
+  });
+
+  const frozen = await freezeVerifySharedAssetSnapshot(
+    mock.db,
+    baseSnapshot({
+      name: "verify",
+      role_kind: "system",
+      platform_tools: ["emit_progress", "mark_job_done"],
+      shared_assets: [reaAsset, uriAsset, shaAsset, unapproved],
+    }),
+    {
+      findingId,
+      subjectArtifactRefs: [],
+      evidence: { review: [{ node_id: nodeId }], test: [] },
+    },
+  );
+
+  assert.equal(seenQueries.length, 1);
+  assert.match(seenQueries[0]!, /LEFT JOIN artifact_evidence ae ON ae\.artifact_id = a\.id/u);
+  assert.deepEqual(
+    (frozen.shared_assets ?? []).map((item) => item.version_id),
+    [reaAsset.version_id, uriAsset.version_id, shaAsset.version_id],
+  );
+  assert.equal((frozen.shared_assets ?? []).every((item) => item.initial_delivery === true), true);
+  assert.equal(frozen.shared_assets_policy?.can_request_assets, false);
+});

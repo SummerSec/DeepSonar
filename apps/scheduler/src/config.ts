@@ -576,6 +576,24 @@ export const config = {
       500,
       5000,
     ),
+    /** 单 Attempt 按需交付（含初始必需原件）文件数量上限（平台内核执行，不向项目暴露配置）。 */
+    maxJobDeliveredFiles: boundedInt(
+      "DEEPSONAR_SHARED_ASSET_MAX_JOB_FILES",
+      64,
+      500,
+    ),
+    /** 单 Attempt 按需交付（含初始必需原件）总字节上限（平台内核执行，不向项目暴露配置）。 */
+    maxJobDeliveredBytes: boundedInt(
+      "DEEPSONAR_SHARED_ASSET_MAX_JOB_BYTES",
+      256 * 1024 * 1024,
+      4 * 1024 * 1024 * 1024,
+    ),
+    /** 单 Attempt 并发按需交付请求上限。 */
+    maxConcurrentDeliveriesPerJob: boundedInt(
+      "DEEPSONAR_SHARED_ASSET_MAX_CONCURRENT_DELIVERIES",
+      2,
+      16,
+    ),
   },
 
   workspaceSnapshots: {
