@@ -1,7 +1,7 @@
 # 08 数据架构与真相流
 
 > 状态：**as-built**（#741）。说明 schema 基线、核心实体、三类真相流和状态机；列定义以 `database/schema.sql` 与代码为准。
-> 同步日期：2026-12-21
+> 同步日期：2026-12-22
 
 先查数据库基线和实体关系，再按状态机定位写入方。运行过程、审计记录和原始证据的用途见[三类真相流](#三类真相流)。
 
@@ -77,7 +77,7 @@
 
 新 Task/Finding Report 的 `jobs.payload_json.report_input_json` 保存精确 UTF-8 JSON 字符串，不对 JSONB 对象重新编码；`report_input_sha256` 校验该字符串的完整字节。既有 Report 行继续保存 scope/version/Job 外键、`input_uri`、`input_sha256`，与 Job payload 在同一事务提交，状态和版本规则不变；开放冻结正文留在既有 JSONB，不新增 DDL 或 schema 版本。Report 输入的管理真相是该 SQL 冻结字节，文件只是领取后的可恢复投影，未提交事务不能留下新输入文件。
 
-报告输入中的 `shared_asset_sources` 固定候选版本、摘要和挂载路径，并参与输入哈希。单项报告以原有输入预算为限。可申报清单不代表文件已被采用。跨实例只归档成功报告文件和引用，保留输入摘要，不恢复源实例的执行输入。
+报告输入中的 `shared_asset_sources` 固定冻结候选版本、摘要和挂载路径，并参与输入哈希（无明示关联时可为空）。单项报告以原有输入预算为限。可申报清单不代表文件已被采用；按 [ADR 0033](adr/0033-shared-asset-on-demand-delivery.md)，`mark_job_done.report_citations` 写入 `report_asset_citations` 时须另核对本 Attempt 在 `job_attempt_effects`（`effect_kind = 'shared_asset_deliver'`、`status = 'settled'`）中存在已确认交付记录，未交付候选或未知效果不得入引用。跨实例只归档成功报告文件和引用，保留输入摘要，不恢复源实例的执行输入。
 
 [Report input reader/materializer](../../apps/scheduler/src/report-input.ts)核对 Job 类型、项目/Canvas、Finding、版本、URI 以及可用的 Report 行摘要/身份；文件冲突保留旧字节并拒绝，缺少冻结正文的历史 Job 不从文件或当前事实补读/重建，要求显式创建新报告。历史输出与 Evidence 不迁移，输入文件发布不意味着模型已开始或报告已成功。最终输出仍按原有文件/hash 契约保存，不能把输入分离当作输出和 SQL 的跨存储原子性证明。沿用 [ADR 0004](adr/0004-fact-and-finding-verification.md) 的投影边界，工程证据以最终 Actions 为准。
 

@@ -1,5 +1,40 @@
 ## [Unreleased]
 
+## [0.8.12] - 2026-12-22
+
+### 新增
+
+- **共享资产按版本分类、独立解析线程与受控按需只读交付全栈落地（#1668、#1723、#1727–#1734、#1736–#1739，Schema v97）**。
+  - **目录分类与删除版本锁**：新增 `shared_asset_uploads` 上传预留表与 `shared_asset_version_classifications` 按版本分类表；通过独立 `worker_threads` 线程隔离执行第 10 版受控识别规则（含冷启动就绪握手与有界解析超限保护），严格区分结构建议（`suggestions`）与人工更正（`domains` / `kinds` / `platforms`），新增适用平台 `harmony`（显示名 `HarmonyOS`，仅支持人工标签，不虚构自动识别结果）；目录接口支持多维筛选、有序分页修订 `result_revision`、待补算计数 `counts.pending`、策略整数修订号及 `DELETE /shared-assets/:id` 必填头 `X-Expected-Version-Id`（缺头返回 `400`、并发换版返回 `409 asset_version_conflict`，严禁服务端代取最新版删除）。
+  - **阶段 B 冻结候选选择与 `list_shared_assets` 升级**：采纳 [ADR 0033](docs/architecture/adr/0033-shared-asset-on-demand-delivery.md)；创建任务接口新增可选精确版本引用数组 `shared_asset_inputs[]`（成对校验 `version_id` 与 `content_sha256`，禁止静默升版，条目数上限见代码常量 `MAX_SHARED_ASSET_INPUTS`）；统一全路径作业创建、派生、报告、独立复核、知识隔离与 `rerun.ts` 按当前配置重跑的候选上限冻结逻辑；升级 `list_shared_assets` 支持结构化过滤、非必填 `prefer` 确定性五级排序（含中文别名）、绑定 `shared_assets_revision` 的分页游标与每页实时判权，仅对本 Attempt 已确认交付条目返回 `read_path` / `mount_path`。
+  - **阶段 C 按需只读交付与双运行时隔离**：新增受治理 Control API 操作 `request_shared_asset`（三层严格校验与可修正 `RepairFeedback`），将未传 `shared_asset_inputs` 的普通 Worker 切换为零初始挂载 + 运行中按需补取，Hub 严格保持 `catalog_readonly`，隔离知识作业与 `trial` 分支彻底清空候选与工具权限；复用 `job_attempt_effects`（`effect_kind = 'shared_asset_deliver'`）完成 Attempt 级去重、原子额度预留与未知效果禁重放对账，`resolveReportCitations` 新增已确认交付（`status = 'settled'`）硬约束；Docker 与 Kubernetes 均落地「宿主私有暂存区 + 来宾唯一只读 `published/` 发布子树」隔离挂载与同卷原子不可覆盖发布，并接入阶段 D 反例验收矩阵与传输基准测试。
+- **项目交付自动化触发规则与只读基线交付摘要（#1713，#1689，Schema v94）**。新增 `project_automation_rules`、`project_automation_events` 与 `project_automation_receipts` 三表及 `pg_notify('deepsonar_automation')` 唤醒；支持周期（Cron + IANA 时区 + `misfire_grace_seconds`）与事件（共享资产发布/任务收敛/阻塞）两类服务端确定性触发，在事务外执行前置探测与实时重验、同事务原子建单并通过部分唯一索引实施双维度/跨规则防重与循环阻断；新增只读交付基线核对摘要（材料版本与交付判据正交分离、强制核验报告冻结契约指纹与 Finding 结果身份，并归并共同平台阻塞），不引入 Project Hub 或独立 RBAC。
+- **项目知识工作台十维升降序排序与团队人工点赞评语（#1735，Schema v98）**。新增 `project_knowledge_human_reviews` 表（按 `(project_id, item_id, actor_key)` 唯一约束），提供面向团队协作的人工点赞/踩与评语能力，严格与 Agent 用后反馈表 `project_knowledge_usages` 及自动淘汰阈值隔离；知识目录接口支持十维升降序排序。
+- **允许出网沙箱默认开启透明 TLS 指纹伪装与 `curl_cffi` 控制头（#1712、#1716）**。升级 `deepsonar-egress` 至 `curl_cffi 0.17.1` 并回写双架构不可变摘要，对允许出网沙箱默认开启透明 TLS 指纹转发与控制头，继续尊重 `metadata_only` 解密禁止边界并如实披露 TLS 截获元数据。
+
+### 变更
+
+- **确立「新功能默认开启」原则，默认开启流量审计、TLS 解密与离线漏洞库数据层并接入过期自动清理（#1711、#1724，Schema v96）**。将 `project_traffic_audit_policies`、`runtime_data_layers` 默认值及内置 `trivy-db` / `osv-db` 种子切换为默认开启（历史显式关闭记录保持关闭，受控重建仅对 schema < 96 旧库回填一次默认数据层种子）；接入后台定时与手动流量证据过期清理（事务内锁定标记到期记录后再删除 Blob）。
+- **升级基础服务、扫描器与全部 Agent 运行时镜像及工作区同主版本依赖（#1712、#1714、#1717、#1719）**。同步 `v0.8.11` 随附运行镜像清单；升级基础服务与扫描器镜像、控制面工具、全部 Agent 运行时镜像（含 `rea-agents 7.2.0` 证据主体适配）及工作区同主版本 npm 依赖（适配 Fastify 5.12 多跳内网代理与公网中间跳 `trustProxy` 校验），并新增依赖新鲜度核查与公网来源静态守卫。
+
+### 修复
+
+- **统一完成拒绝码单一真相源与 Pi 长度恢复/自动压缩保护（#1718、#1741，#1715、#1740）**。停止向 `runError` 追加 `pi_length_recovery` 诊断后缀以保留完成拒绝码精确匹配；收敛完成拒绝码单一真相源并支持 Pi 自动压缩期间的结构化拒绝结算与防伪边界。
+- **强化 Finding 去重锚点归一化、项目级重聚类与跨画布查重（#1726，#1725）**。加固去重锚点与位置归一化，新增项目级重聚类与提交前跨画布查重；重聚类 `apply` 阶段跳过相反结论冲突簇以保留独立可见性。
+- **修复官方技能目录历史标签校验与限流后同版冲突（#1722，#1720、#1721，Schema v95）**。按升序两两校验历史官方目录标签，避免同版冲突预写孤立清单并补齐官方目录限流与响应超限错误码。
+
+### 界面
+
+- **共享文件多维筛选、详情分类更正、原地换版、三页深页窗口与「用于任务」入口（#1733、#1738）**。项目「共享文件」、平台共享数据与 Finding 只读工作包默认上线多维结构化筛选、精确/建议切换、详情依据查看与人工更正/撤销/恢复、原资产原地上传新版本、待识别轮询及三页有界深页翻页窗口；项目共享文件列表行与详情抽屉新增「用于任务」跳转入口（抽屉入口始终传递服务端最新详情版本），任务创建表单新增默认折叠的「用于任务 · 指定资料（非必填）」选择器与 409 升版冲突就地恢复卡片。
+- **重构项目知识工作台 UI 与创建项目默认开启 TLS 解密选项（#1724、#1735）**。重构项目知识工作台支持十维排序、人工点赞/踩评语及跨条目请求竞态隔离；创建项目与快捷启动表单默认开启 TLS 解密（支持显式关闭）。
+
+### 升级注意事项
+
+- **数据库基线由 `v0.8.11` 的 `93` 推进至 `98`**（依次纳入 v94 交付自动化三表、v95 官方目录错误码、v96 流量审计与离线漏洞库默认开启、v97 共享资产上传预留与按版本分类表、v98 知识人工评价表）。非空数据库无增量自动迁移，升级前**必须先备份并验证可恢复**，再以 `pnpm db:rebuild -- --plan` 核对重建计划并按受控维护升级路径重建数据库。
+- **不向后兼容契约变更（#1730、#1739）**：`DELETE /shared-assets/:id` 现强制要求 `X-Expected-Version-Id`（UUID），旧页面、独立客户端或滚动更新期间缺头请求返回 `400`、换版后旧确认返回 `409 asset_version_conflict`，调用方须刷新后带确认版本重新提交；共享资产作业供给已切换至 [ADR 0033](docs/architecture/adr/0033-shared-asset-on-demand-delivery.md) 单一按需契约（不保留旧全量预挂载双轨开关），升级前须排空或显式停止旧契约在途作业，历史冻结快照与消息/报告引用保持可读不改写。
+- **工程实证与未实测边界（诚实声明）**：本版共享资产全栈仅通过 GitHub Actions 隔离 Linux 环境工程实证（PostgreSQL 16、Docker 26+、单节点 kind Kubernetes 与双架构 OpenSandbox REA）。**独立人工标注留出集未交付**，自动识别结果保持「建议」层（分类质量门与真实传输字节节省比例保持 `unknown`）；**生产级 `BLOB_STORE=s3` 对象存储、多节点生产 Kubernetes 集群、真实远程 Worker 宿主机与真实模型质量收益均未实测**。
+- 平台镜像摘要与运行时镜像清单以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，请勿以默认分支中的旧版随附清单代替。
+
 ## [0.8.11] - 2026-12-19
 
 ### 新增
@@ -2372,3 +2407,4 @@
 [0.8.10]: https://github.com/SummerSec/DeepSonar/compare/v0.8.9...v0.8.10
 [0.8.9]: https://github.com/SummerSec/DeepSonar/compare/v0.8.8...v0.8.9
 [0.8.11]: https://github.com/SummerSec/DeepSonar/compare/v0.8.10...v0.8.11
+[0.8.12]: https://github.com/SummerSec/DeepSonar/compare/v0.8.11...v0.8.12
