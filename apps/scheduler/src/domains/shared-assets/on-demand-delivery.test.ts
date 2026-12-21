@@ -32,6 +32,7 @@ import {
   canSnapshotRequestSharedAssets,
   executeRequestSharedAsset,
   extractVerifyEvidenceAssetApprovals,
+  freezeVerifySharedAssetSnapshot,
   resolveSnapshotSharedAssetIsolationMode,
   selectInitialDeliveredSharedAssets,
   verifyLiveSharedAssetDeliveryAccess,
@@ -903,4 +904,82 @@ test("#86：createSharedAssetRequester 必须将 ControlInputError 映射为 422
       && err.rejection?.errorCode === "shared_asset_sha256_mismatch"
       && err.rejection?.category === "model_correctable",
   );
+});
+
+test("#101：freezeVerifySharedAssetSnapshot 仅查 artifacts.extensions_json 与 artifact_evidence.uri/sha256，不查不存在列", async () => {
+  const findingId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa01";
+  const nodeId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01";
+  const reaAsset = sampleCandidate({
+    asset_id: "11111111-1111-4111-8111-111111111201",
+    version_id: "22222222-2222-4222-8222-222222222201",
+    key: "rea-e2e/tool-out.json",
+    sha256: "1".repeat(64),
+    mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/rea-e2e/tool-out.json`,
+  });
+  const uriAsset = sampleCandidate({
+    asset_id: "11111111-1111-4111-8111-111111111202",
+    version_id: "22222222-2222-4222-8222-222222222202",
+    key: "traces/crash.log",
+    sha256: "2".repeat(64),
+    mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/traces/crash.log`,
+  });
+  const shaAsset = sampleCandidate({
+    asset_id: "11111111-1111-4111-8111-111111111203",
+    version_id: "22222222-2222-4222-8222-222222222203",
+    key: "captures/dump.bin",
+    sha256: "3".repeat(64),
+    mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/captures/dump.bin`,
+  });
+  const unapproved = sampleCandidate({
+    asset_id: "11111111-1111-4111-8111-111111111204",
+    version_id: "22222222-2222-4222-8222-222222222204",
+    key: "internal/unapproved.txt",
+    sha256: "4".repeat(64),
+    mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/internal/unapproved.txt`,
+  });
+
+  const seenQueries: string[] = [];
+  const mock = createMockSql((query) => {
+    seenQueries.push(query);
+    assert.equal(query.includes("evidence_json"), false, "artifacts 表不存在 evidence_json 列");
+    if (query.includes("FROM artifacts a LEFT JOIN artifact_evidence ae ON ae.artifact_id = a.id")) {
+      return [
+        {
+          extensions_json: { "binary.rea-cli": { evidence_version_id: reaAsset.version_id } },
+          evidence_uri: `shared-asset-version:${uriAsset.version_id}`,
+          evidence_sha256: null,
+        },
+        {
+          extensions_json: {},
+          evidence_uri: "file:///tmp/other.bin",
+          evidence_sha256: shaAsset.sha256,
+        },
+      ];
+    }
+    return [];
+  });
+
+  const frozen = await freezeVerifySharedAssetSnapshot(
+    mock.db,
+    baseSnapshot({
+      name: "verify",
+      role_kind: "system",
+      platform_tools: ["emit_progress", "mark_job_done"],
+      shared_assets: [reaAsset, uriAsset, shaAsset, unapproved],
+    }),
+    {
+      findingId,
+      subjectArtifactRefs: [],
+      evidence: { review: [{ node_id: nodeId }], test: [] },
+    },
+  );
+
+  assert.equal(seenQueries.length, 1);
+  assert.match(seenQueries[0]!, /LEFT JOIN artifact_evidence ae ON ae\.artifact_id = a\.id/u);
+  assert.deepEqual(
+    (frozen.shared_assets ?? []).map((item) => item.version_id),
+    [reaAsset.version_id, uriAsset.version_id, shaAsset.version_id],
+  );
+  assert.equal((frozen.shared_assets ?? []).every((item) => item.initial_delivery === true), true);
+  assert.equal(frozen.shared_assets_policy?.can_request_assets, false);
 });

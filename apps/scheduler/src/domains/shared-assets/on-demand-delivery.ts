@@ -508,25 +508,27 @@ export async function freezeVerifySharedAssetSnapshot(
   },
 ): Promise<AgentRuntimeSnapshot> {
   const approvals = extractVerifyEvidenceAssetApprovals(input.subjectArtifactRefs, input.evidence);
+  const artifactRefs = [...approvals.artifactRefs];
   const approvedVersionIds: string[] = [];
   if (approvals.evidenceNodeIds.length > 0) {
     const artifactRows = await db`
-      SELECT extensions_json, evidence_json
-        FROM artifacts
-       WHERE node_id = ANY(${approvals.evidenceNodeIds}::uuid[])`;
+      SELECT a.extensions_json, ae.uri AS evidence_uri, ae.sha256 AS evidence_sha256
+        FROM artifacts a
+        LEFT JOIN artifact_evidence ae ON ae.artifact_id = a.id
+       WHERE a.node_id = ANY(${approvals.evidenceNodeIds}::uuid[])`;
     for (const row of artifactRows) {
       const reaExt = (row.extensions_json as Record<string, unknown> | null)?.["binary.rea-cli"] as Record<string, unknown> | undefined;
       if (typeof reaExt?.evidence_version_id === "string") approvedVersionIds.push(reaExt.evidence_version_id);
-      const evList = Array.isArray(row.evidence_json) ? row.evidence_json : [];
-      for (const ev of evList) {
-        const ref = typeof (ev as { ref?: unknown })?.ref === "string" ? String((ev as { ref: string }).ref) : "";
-        if (ref.startsWith("shared-asset-version:")) approvedVersionIds.push(ref.slice("shared-asset-version:".length));
+      const uri = typeof row.evidence_uri === "string" ? row.evidence_uri.trim() : "";
+      const sha256 = typeof row.evidence_sha256 === "string" ? row.evidence_sha256.trim() : "";
+      if (uri || sha256) {
+        artifactRefs.push({ ...(uri ? { uri } : {}), ...(sha256 ? { sha256 } : {}) });
       }
     }
   }
   return applyIndependentVerifySharedAssetPolicy(snapshot, {
     findingId: input.findingId,
-    artifactRefs: approvals.artifactRefs,
+    artifactRefs,
     observedDigests: approvals.observedDigests,
     approvedVersionIds,
   });
