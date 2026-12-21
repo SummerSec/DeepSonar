@@ -129,11 +129,69 @@ test("#1609 P2-8 全局与任务视角知识 API 保持查询参数与路径编�
   try {
     await projectKnowledgeApi.listGlobal({ project_id: "proj-1", kind: "memory", status: "active", query: "鉴权", offset: 10, limit: 15 });
     await projectKnowledgeApi.listCanvas("canvas/a", { kind: "memory", query: "固定", offset: 0, limit: 20 });
+    await projectKnowledgeApi.list("proj-1", { sort: "human_up", order: "desc", offset: 0, limit: 20 });
+    await projectKnowledgeApi.list("proj-1", { sort: "helpful", order: "asc", offset: 0, limit: 20 });
+    await projectKnowledgeApi.listGlobal({ sort: "adoptions", order: "asc", offset: 0, limit: 20 });
+    await projectKnowledgeApi.list("proj-1", { sort: "updated", order: "asc", offset: 0, limit: 20 });
+    await projectKnowledgeApi.list("proj-1", { sort: "updated", order: "desc", offset: 0, limit: 20 });
     assert.deepEqual(paths, [
       "/api/knowledge?project_id=proj-1&kind=memory&status=active&query=%E9%89%B4%E6%9D%83&offset=10&limit=15",
       "/api/canvases/canvas%2Fa/knowledge?kind=memory&query=%E5%9B%BA%E5%AE%9A&offset=0&limit=20",
+      "/api/projects/proj-1/knowledge?sort=human_up&offset=0&limit=20",
+      "/api/projects/proj-1/knowledge?sort=helpful&order=asc&offset=0&limit=20",
+      "/api/knowledge?sort=adoptions&order=asc&offset=0&limit=20",
+      "/api/projects/proj-1/knowledge?order=asc&offset=0&limit=20",
+      "/api/projects/proj-1/knowledge?offset=0&limit=20",
     ]);
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("人工点赞评价 API 路径、方法与请求体契约", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: Array<{ path: string; method: string; body?: string }> = [];
+  globalThis.fetch = (async (input, init) => {
+    calls.push({ path: String(input), method: init?.method ?? "GET", body: init?.body as string | undefined });
+    return new Response(JSON.stringify({
+      summary: { up: 1, down: 0, comment_count: 1, my_vote: "up", my_comment: "实用" },
+      items: [],
+      next_offset: null,
+      removed: true,
+    }), { status: 200 });
+  }) as typeof fetch;
+  try {
+    await projectKnowledgeApi.humanReviews("proj-1", "item/1", { limit: 10, offset: 5 });
+    await projectKnowledgeApi.upsertHumanReview("proj-1", "item/1", { vote: "up", comment: "实用" });
+    await projectKnowledgeApi.deleteHumanReview("proj-1", "item/1");
+    assert.deepEqual(calls, [
+      { path: "/api/projects/proj-1/knowledge/item%2F1/human-reviews?limit=10&offset=5", method: "GET", body: undefined },
+      { path: "/api/projects/proj-1/knowledge/item%2F1/human-review", method: "PUT", body: '{"vote":"up","comment":"实用"}' },
+      { path: "/api/projects/proj-1/knowledge/item%2F1/human-review", method: "DELETE", body: undefined },
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("知识排序选项、升降序校验与标签解析遵循后端边界", async () => {
+  const { KNOWLEDGE_SORT_OPTIONS, isKnowledgeListOrder, isKnowledgeListSort, parseKnowledgeKeywords } = await import("./project-knowledge-card.js");
+  assert.deepEqual(
+    KNOWLEDGE_SORT_OPTIONS.map((item) => item.value),
+    ["updated", "human_up", "human_down", "adoptions", "hits", "reads", "helpful", "inapplicable", "failure", "unrated"],
+  );
+  assert.equal(isKnowledgeListSort("human_up"), true);
+  assert.equal(isKnowledgeListSort("human_down"), true);
+  assert.equal(isKnowledgeListSort("hits"), true);
+  assert.equal(isKnowledgeListSort("inapplicable"), true);
+  assert.equal(isKnowledgeListSort("unrated"), true);
+  assert.equal(isKnowledgeListSort("reads"), true);
+  assert.equal(isKnowledgeListSort("helpful_desc"), false);
+  assert.equal(isKnowledgeListOrder("asc"), true);
+  assert.equal(isKnowledgeListOrder("desc"), true);
+  assert.equal(isKnowledgeListOrder("sideways"), false);
+  assert.deepEqual(
+    parseKnowledgeKeywords(" auth, sw:nginx:1.25，auth  proxy；\n  "),
+    ["auth", "sw:nginx:1.25", "proxy"],
+  );
 });
