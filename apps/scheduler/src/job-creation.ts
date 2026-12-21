@@ -3,7 +3,7 @@ import type { sql } from "./db.js";
 import type { CreateJobInput } from "./core.js";
 import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index.js";
 import { freezeJobRuntimeConfiguration } from "./job-runtime-freeze.js";
-import { recordJobSharedAssets } from "./domains/shared-assets/index.js";
+import { emptyIsolatedSharedAssetsSnapshot, recordJobSharedAssets } from "./domains/shared-assets/index.js";
 import { sha256 } from "./domains/project-knowledge/types.js";
 import { isolateKnowledgeJob } from "./domains/project-knowledge/job-isolation.js";
 import { recordPtyContinuationConsent } from "./domains/job-lifecycle/pty-continuation-consent.js";
@@ -18,8 +18,17 @@ export async function persistPreparedJob(
   const snapshotWithKnobs = {
     ...runtimeSnapshot,
     ...(assignment ? { knowledge_assignment: assignment } : {}),
-    // Trial arms receive their exact versions only through their assignment.
-    ...(assignment?.stage === "trial" ? { project_knowledge_catalog: { entries: [], hash: sha256("[]") }, shared_assets: [] } : {}),
+    // Trial arms receive their exact versions only through their assignment:
+    // clear candidate list, prompt hint, revision, and shared-asset tools together.
+    ...(assignment?.stage === "trial"
+      ? {
+          project_knowledge_catalog: { entries: [], hash: sha256("[]") },
+          platform_tools: runtimeSnapshot.platform_tools.filter(
+            (tool) => tool !== "list_shared_assets" && (tool as string) !== "request_shared_asset",
+          ),
+          ...emptyIsolatedSharedAssetsSnapshot("trial_arm_asset_free"),
+        }
+      : {}),
   };
   const [created] = await tx`INSERT INTO jobs ${tx({
     project_id: input.projectId, canvas_id: input.canvasId ?? null, agent_snapshot_json: snapshotWithKnobs as never,

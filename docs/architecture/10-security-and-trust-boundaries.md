@@ -63,6 +63,7 @@ accepted human/完成与人工等待不替换，Agent 的 platform_blocker/busin
 
 1. 管理 API 先验项目归属与当前权限。原消息同时要求 `tasks:read` 和 `assets:read`，只认同项目、同画布下已登记的消息附件。通用入口对项目限定主体读取平台文件重查 `platform_enabled`。授权不足不披露隔离状态。
    - 人用分类（FR-ASSET-004）只在原作用域内筛选。不依赖分类、文件后缀或标签授权。编辑、分类更正和上传新版均要求 `assets:read` 和 `assets:write`，平台资料另查管理员。无读取权限时，在内容比较前对当前、历史和全新内容统一返回 `403 ASSETS_READ_REQUIRED`，不返回版号、摘要或链接。冲突提示中的现行版本、旧版编号、分类修订或元数据校验值要求 `assets:read`。自动识别只在本地检查有界结构，不执行文件、解包条目或发送到模型。见[目录边界](../SHARED_ASSET_BLOB_STORE.md#目录分类和更新)。
+   - **作业冻结与按需发现边界（阶段 B）**：`agent_snapshot_json.shared_assets` 严格剥离宿主私有 `blob_uri`，只记录冻结元信息、有效分类（自动未验收规则保持 `suggestions` 层）与 `initial_delivery` / `delivery_mode` 标记；候选全集不写入沙箱静态目录副本或初始提示词。在阶段 C `request_shared_asset` 上线前，未传 `shared_asset_inputs` 的非隔离作业（`hub_reason` / `standard`）及无显式关联记录的报告保留既有已授权文件初始可读交付，传入 `shared_asset_inputs` 时仅初始交付指定版本；独立复核（`verify_finding`、`review` 与 `goal_review`）按 `independent_review` 策略隔离 maker 创建及无法证明独立性的 Agent 来源并严格零初始挂载；知识隔离、`trial` 与系统零资产作业同步清空候选清单、提示词与共享资产工具权限；存在显式关联来源的报告作业仅保留已关联且获准来源且无运行中补取权；`list_shared_assets` 每页实时重验当前权限与项目平台开关，未交付候选严禁返回 `read_path` / `mount_path`。
 2. 目录、通用预览与下载只接受活跃资产。原消息和定稿报告可查对应归档版。隔离时拒绝所有版本的用户查阅，归档和删除须在事务行锁内检查隔离状态。无引用也不能删除隔离资产。
 3. 核对记录后，先校验完整字节的长度和 SHA-256，再截取预览或返回同一份字节。存储错误或不一致不返回正文，不在审计中复制文件内容。预览仅保留受限前缀，下载从本次校验的私有暂存句柄发送。以响应发出前最后一次查询可见的状态为准，已提交的隔离阻止此次交付。已经开始发送的内容不承诺收回。参见[专题](../SHARED_ASSET_BLOB_STORE.md#按原消息查阅附件1649)。
 4. 报告清单要求任务或单项报告读取权限。打开原件另查 `assets:read`。平台来源必须通过报告所属项目的 `platform_enabled`，导入后仍按该来源判断。仅保留引用时不得借其他版本补齐。

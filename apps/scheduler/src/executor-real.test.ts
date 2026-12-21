@@ -372,7 +372,7 @@ test("real executor passes the reserved Skill to the sandbox without putting the
   assert.match(source, /Job-scoped control API 仍可按 deepsonar-control Skill 通过 HTTP 工具调用/);
   assert.match(source, /verify_required=false.*不得为它派 review\/test 或 request_human/);
   const manifestStart = source.indexOf("const componentManifest = {");
-  const manifestEnd = source.indexOf("const sharedAssetCatalog", manifestStart);
+  const manifestEnd = source.indexOf("const workspaceFiles", manifestStart);
   assert.ok(manifestStart >= 0 && manifestEnd > manifestStart);
   const manifestSource = source.slice(manifestStart, manifestEnd);
   assert.match(manifestSource, /env_names:/);

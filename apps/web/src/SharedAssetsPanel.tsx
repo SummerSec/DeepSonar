@@ -1,10 +1,13 @@
 import { DownloadSimple, Eye, FileArrowUp, LockSimple, MagnifyingGlass, PencilSimple, SpinnerGap, Trash, X } from "@phosphor-icons/react";
+import { Target } from "kubai-icons-react";
 import { useCallback, useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { api, AssetReadError, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPolicy } from "./api";
 import { formatBytes } from "./shared-asset-display";
 import { useAuth } from "./auth";
 import { SharedAssetDetailDrawer } from "./components/SharedAssetDetailDrawer";
 import { canAccessAnyScope } from "./permissions";
+import { buildUseAssetInTaskUrl, draftFromSharedAsset } from "./task-shared-asset-inputs";
 
 const PAGE_SIZE = 50;
 
@@ -19,6 +22,7 @@ function AssetRows({
   onRequestDelete,
   onConfirmDelete,
   onCancelDelete,
+  onUseInTask,
 }: {
   assets: SharedAsset[];
   writable: boolean;
@@ -30,6 +34,7 @@ function AssetRows({
   onRequestDelete?: (asset: SharedAsset) => void;
   onConfirmDelete?: (asset: SharedAsset) => void;
   onCancelDelete?: () => void;
+  onUseInTask?: (asset: SharedAsset) => void;
 }) {
   const [downloading, setDownloading] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<{ versionId: string; error: AssetReadError } | null>(null);
@@ -78,6 +83,15 @@ function AssetRows({
                 </div>
               </button>
               <div className="flex items-center gap-1">
+                {onUseInTask && (
+                  <button
+                    type="button"
+                    onClick={() => onUseInTask(asset)}
+                    className="ds-chip-btn h-8 px-2.5 text-[11px]"
+                  >
+                    <Target size={13} trigger="auto" />用于任务
+                  </button>
+                )}
                 <button
                   type="button"
                   title="预览与查看"
@@ -153,7 +167,13 @@ function AssetRows({
 
 export function SharedAssetsPanel({ projectId }: { projectId: string | null }) {
   const { me } = useAuth();
+  const navigate = useNavigate();
   const platform = projectId === null;
+  const handleUseInTask = projectId
+    ? (asset: SharedAsset) => navigate(buildUseAssetInTaskUrl(projectId, asset), {
+        state: { sharedAssetInputs: [draftFromSharedAsset(asset)] },
+      })
+    : undefined;
   const writable = canAccessAnyScope(me, [platform ? "assets:manage" : "assets:write"]);
   const [assets, setAssets] = useState<SharedAsset[]>([]);
   const [policy, setPolicy] = useState<SharedAssetPolicy | null>(null);
@@ -322,6 +342,7 @@ export function SharedAssetsPanel({ projectId }: { projectId: string | null }) {
             onRequestDelete={(asset) => setPendingDeleteId((cur) => cur === asset.id ? null : asset.id)}
             onConfirmDelete={(asset) => void handleDeleteAsset(asset)}
             onCancelDelete={() => setPendingDeleteId(null)}
+            onUseInTask={handleUseInTask}
           />
 
           {hasMore && (
@@ -346,6 +367,7 @@ export function SharedAssetsPanel({ projectId }: { projectId: string | null }) {
           initialEditing={selected.editing}
           onRefresh={refresh}
           onClose={() => setSelected(null)}
+          onUseInTask={handleUseInTask}
           onUpdated={(updated) => {
             setSelected({ asset: updated, editing: false });
             setNotice(`已保存 ${updated.logical_key}（v${updated.version}）。`);

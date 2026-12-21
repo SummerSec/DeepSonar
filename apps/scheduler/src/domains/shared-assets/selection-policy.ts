@@ -8,17 +8,24 @@
  */
 
 import { createHash } from "node:crypto";
+import {
+  assetDomains,
+  assetFacets,
+  assetKinds,
+  assetPlatforms,
+  type AssetDomain,
+  type AssetFacet,
+  type AssetKind,
+  type AssetPlatform,
+} from "@deepsonar/shared-types";
 
 export const SELECTION_POLICY_VERSION = "phase-b.selection-policy/v1" as const;
-export const ASSET_DOMAINS = ["web", "mobile", "desktop", "iot", "server", "cloud"] as const;
-export const ASSET_KINDS = ["source", "api", "document", "package", "firmware", "config", "dataset", "log"] as const;
-export const ASSET_PLATFORMS = ["android", "ios", "windows", "macos", "linux"] as const;
-export const ASSET_FACETS = ["domains", "kinds", "platforms"] as const;
+export const ASSET_DOMAINS = assetDomains;
+export const ASSET_KINDS = assetKinds;
+export const ASSET_PLATFORMS = assetPlatforms;
+export const ASSET_FACETS = assetFacets;
 
-export type AssetDomain = (typeof ASSET_DOMAINS)[number];
-export type AssetKind = (typeof ASSET_KINDS)[number];
-export type AssetPlatform = (typeof ASSET_PLATFORMS)[number];
-export type AssetFacet = (typeof ASSET_FACETS)[number];
+export type { AssetDomain, AssetFacet, AssetKind, AssetPlatform };
 export type SharedAssetScope = "platform" | "project" | "finding";
 export type SharedAssetStatus = "active" | "archived" | "quarantined";
 
@@ -336,13 +343,18 @@ const KIND_ALIASES: Readonly<Record<string, AssetKind>> = {
   log: "log", "日志": "log",
 };
 
-const PLATFORM_ALIASES: Readonly<Record<string, AssetPlatform>> = {
+const RAW_PLATFORM_ALIASES: Readonly<Record<string, string>> = {
   android: "android", "安卓": "android",
   ios: "ios", "苹果": "ios", iphone: "ios", ipad: "ios",
+  harmony: "harmony", harmonyos: "harmony", openharmony: "harmony", "鸿蒙": "harmony", "开源鸿蒙": "harmony",
   windows: "windows", win: "windows",
   macos: "macos", mac: "macos", osx: "macos", "os x": "macos",
   linux: "linux",
 };
+const PLATFORM_ALIASES: Readonly<Record<string, AssetPlatform>> = Object.fromEntries([
+  ...ASSET_PLATFORMS.map((p) => [p, p] as const),
+  ...Object.entries(RAW_PLATFORM_ALIASES).filter(([, target]) => PLATFORM_SET.has(target)),
+]) as Record<string, AssetPlatform>;
 
 // ---------- 基础规范化工具 ----------
 
@@ -1096,6 +1108,7 @@ export function computeFrozenSelectionRevision(input: {
       version_id: asset.version_id,
       sha256: asset.sha256.toLowerCase(),
       key: normalizeLogicalPath(asset.key),
+      mount_path: asset.mount_path ?? null,
       bytes: asset.bytes,
       summary: asset.summary ?? null,
       labels: asset.labels ? Object.entries(asset.labels).sort(([a], [b]) => compareCodePoint(a, b)) : [],

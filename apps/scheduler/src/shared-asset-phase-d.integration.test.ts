@@ -140,6 +140,13 @@ if (!testDatabaseUrl) {
     assert.equal(ordersAsset.content_sha256, openApiV1Sha);
 
     const beforeSelection = await sharedModule.resolveSharedAssetSelection(sql, projectA, []);
+    const jobBeforeCls = await coreModule.createJob({ projectId: projectA, canvasId: canvasA, type: "audit", payload: { task_tag: "before-cls" } });
+    assert.ok(jobBeforeCls.job);
+    const [beforeJobSnap] = await sql`
+      SELECT agent_snapshot_json->'shared_assets' AS files,
+             agent_snapshot_json->>'shared_assets_revision' AS revision
+      FROM jobs
+      WHERE id = ${String(jobBeforeCls.job.id)}`;
 
     await t.test("反例 01 & 02 & 04a：无前缀上传可按名称检索，双领域更正去重，双任务共享同一 version_id", async () => {
       const searchByName = await app.inject({
@@ -182,10 +189,29 @@ if (!testDatabaseUrl) {
       assert.equal(unionBody.counts.exact, 1);
       assert.equal(unionBody.items[0]!.version_id, ordersAsset.version_id);
 
-      // 阶段 A 约束（反例 04a）：分类更正不改变作业选择修订与版本清单
+      // 阶段 B 冻结边界：更正前已创建的作业冻结快照与修订保持不可变；新建选择保留完全相同的版本身份，同时冻结更新后的有效分类与新修订。
+      const [reReadBeforeJobSnap] = await sql`
+        SELECT agent_snapshot_json->'shared_assets' AS files,
+               agent_snapshot_json->>'shared_assets_revision' AS revision
+        FROM jobs
+        WHERE id = ${String(jobBeforeCls.job!.id)}`;
+      assert.deepEqual(reReadBeforeJobSnap, beforeJobSnap);
+
       const afterSelection = await sharedModule.resolveSharedAssetSelection(sql, projectA, []);
-      assert.equal(afterSelection.revision, beforeSelection.revision);
-      assert.deepEqual(afterSelection.assets, beforeSelection.assets);
+      assert.notEqual(afterSelection.revision, beforeSelection.revision);
+      const identityOf = (items: typeof beforeSelection.assets) =>
+        items.map((item) => ({
+          asset_id: item.asset_id,
+          version_id: item.version_id,
+          version: item.version,
+          sha256: item.sha256,
+          key: item.key,
+          mount_path: item.mount_path,
+        }));
+      assert.deepEqual(identityOf(afterSelection.assets), identityOf(beforeSelection.assets));
+      const updatedOrders = afterSelection.assets.find((item) => item.version_id === ordersAsset.version_id);
+      assert.deepEqual(updatedOrders?.classification?.domains, ["mobile", "web"]);
+      assert.deepEqual(updatedOrders?.classification?.kinds, ["api"]);
 
       // 两项独立任务共用同一 version_id，各自保留冻结记录
       const jobWeb = await coreModule.createJob({ projectId: projectA, canvasId: canvasA, type: "audit", payload: { task_tag: "web-docs" } });

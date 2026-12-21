@@ -6,7 +6,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
 import { assetCorrection, assetDelete, assetDetails, assetDirectory, assetPolicyResponses, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
-import { HumanRequestGuidance, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody } from "@deepsonar/shared-types";
+import { HumanRequestGuidance, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody } from "@deepsonar/shared-types";
 import { PlanGoalReviewBinding } from "./domains/plan-protocol/criterion-model.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1086,10 +1086,13 @@ const OPS: Op[] = [
         } } },
       },
       "409": {
-        description: "必要契约条件阻塞或既有任务/配置冲突；task_contract_blocked 时未创建任务",
+        description: "必要契约条件阻塞、shared_asset_inputs 提交前升版冲突（shared_asset_input_superseded，需用户确认且保留草稿）或既有任务/配置冲突；未创建任务",
         content: { "application/json": { schema: {
           type: "object", properties: {
             error: { type: "string" }, error_code: { type: "string" },
+            requires_user_confirmation: { type: "boolean" },
+            preserve_draft: { type: "boolean" },
+            shared_asset_input_errors: { type: "array", items: { type: "object" } },
             task_contract_warnings: TaskContractFeedbackListSchema,
             task_contract_blockers: TaskContractFeedbackListSchema,
           },
@@ -1137,6 +1140,10 @@ const OPS: Op[] = [
           type: "string",
           format: "date-time",
           description: "定时开始（ISO-8601）；到点前 Job 保持 pending。与 schedule_beijing_8am 同时给出时以本字段为准",
+        },
+        shared_asset_inputs: {
+          ...z.toJSONSchema(SharedAssetInputsList, { target: "openapi-3.0", io: "input" }),
+          description: "可选精确共享资产版本引用数组（最多 50 项，每项为 version_id + 64 位小写 content_sha256）；提供时仅初始交付指定版本，省略时按授权范围自动冻结（阶段 C 按需交付上线前非隔离任务保留已授权文件初始可读交付，上线后切为零初始交付）。提交前若所选文件已升版，返回 409 shared_asset_input_superseded 且不静默替换。",
         },
         schedule_beijing_8am: {
           type: "boolean",
@@ -1732,6 +1739,10 @@ const OPS: Op[] = [
         shell_command_timeout_sec: { type: "integer", minimum: 10, maximum: 10800, description: "本 Job 单条 Shell 命令超时（秒，10–10800）；仅作用于受治理 CLI 的 bash/shell 命令，不覆盖文件读写、MCP 或子代理调用。" },
         max_requests: { type: "integer", minimum: 0, description: "本 Job Token 请求上限；0 不限制。" },
         pty_continuation: { type: "string", enum: ["checkpoint_once"], description: "真实管理员用户在创建期显式授权一次 PTY 续做。固定只读摘要必须提供该字段。冻结快照须使用当前注册的 Pi 或 Claude Code 持久会话适配器，且共享资产数组为空。其他离线候选仅记录许可。旧效果保持禁止重放。" },
+        shared_asset_inputs: {
+          ...z.toJSONSchema(SharedAssetInputsList, { target: "openapi-3.0", io: "input" }),
+          description: "可选精确共享资产版本引用数组（最多 50 项，version_id + content_sha256）；服务端按当前授权活跃范围核验去重并标记为初始交付，越权不披露存在性，升版冲突返回 409 shared_asset_input_superseded。",
+        },
       },
     },
     responses: {

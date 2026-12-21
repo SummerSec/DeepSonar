@@ -1,3 +1,4 @@
+import type { SharedAssetInputErrorDetail } from "@deepsonar/shared-types";
 import type { TaskContractFeedback } from "./task-contract-editor";
 
 /**
@@ -13,7 +14,13 @@ export type TaskRetryFeedback = {
   next_action?: string;
 };
 
-export type ApiErrorBody = TaskContractFeedback & TaskRetryFeedback & {
+export type SharedAssetInputFeedback = {
+  requires_user_confirmation?: boolean;
+  preserve_draft?: boolean;
+  shared_asset_input_errors?: SharedAssetInputErrorDetail[];
+};
+
+export type ApiErrorBody = TaskContractFeedback & TaskRetryFeedback & SharedAssetInputFeedback & {
   error?: string;
   message?: string;
   error_code?: string;
@@ -31,10 +38,12 @@ export class ApiRequestError extends Error {
   readonly serverMessage: string | null;
   readonly jobStatus: string | null;
   readonly retryFeedback: TaskRetryFeedback;
+  readonly sharedAssetInputFeedback: SharedAssetInputFeedback;
 
   constructor(input: {
     taskContractFeedback?: TaskContractFeedback;
     retryFeedback?: TaskRetryFeedback;
+    sharedAssetInputFeedback?: SharedAssetInputFeedback;
     method: string;
     path: string;
     status: number;
@@ -67,6 +76,7 @@ export class ApiRequestError extends Error {
     this.serverMessage = serverMessage;
     this.jobStatus = input.jobStatus ?? null;
     this.retryFeedback = input.retryFeedback ?? {};
+    this.sharedAssetInputFeedback = input.sharedAssetInputFeedback ?? {};
   }
 }
 

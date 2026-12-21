@@ -8,9 +8,20 @@ import { config } from "../../config.js";
 import { sql } from "../../db.js";
 import { emitSharedAssetVersionPublishedInTx } from "../delivery-automation/events.js";
 import { SHARED_ASSETS_READONLY_ROOT } from "./catalog.js";
-import type { AssetFacet, AssetSelections } from "@deepsonar/shared-types";
+import type {
+  AssetFacet,
+  AssetSelections,
+  FrozenSharedAssetClassification,
+  SharedAssetDeliveryState,
+  SharedAssetSelectionBasis,
+} from "@deepsonar/shared-types";
 import { AssetConflict, classificationDetail, effectiveSelection, readClassification, saveClassification, type ClassificationUpdate } from "./classification.js";
 import { ASSET_RULE_REVISION, inspectAsset, unknownAsset } from "./recognition.js";
+import {
+  resolvePhaseBSharedAssetSelection,
+  type ResolveSharedAssetSelectionOptions,
+  type ResolvedSharedAssetSelection,
+} from "./job-selection.js";
 import { requestAssetClassificationBackfill } from "./classification-backfill.js";
 
 export type SharedAssetScope = "platform" | "project" | "finding";
@@ -43,8 +54,16 @@ export interface SharedAssetSelection {
   labels: Record<string, string>;
   summary?: string | null;
   updated_at?: string;
-  blob_uri: string;
+  version_created_at?: string;
+  /** 仅服务端冻结目标只读挂载路径；未确认交付前严禁作为 read_path 返回给来宾。 */
   mount_path: string;
+  /** 冻结有效分类与低可靠建议（创建期单事务快照；严禁写入宿主 blob_uri）。 */
+  classification: FrozenSharedAssetClassification;
+  classification_revision: number;
+  initial_delivery: boolean;
+  delivery_mode: SharedAssetDeliveryState;
+  selection_reason: SharedAssetSelectionBasis;
+  selection_basis: SharedAssetSelectionBasis[];
 }
 
 /** Shared assets accept any file type/format. Only normalize the MIME token. */
@@ -617,44 +636,13 @@ export async function deleteSharedAsset(id: string, options: DeleteSharedAssetOp
   });
 }
 
-export async function resolveSharedAssetSelection(db: typeof sql, projectId: string, findingIds: string[] = []): Promise<{ revision: string; assets: SharedAssetSelection[] }> {
-  const ids = [...new Set(findingIds)].sort();
-  if (ids.length) {
-    const valid = await db`SELECT id FROM findings WHERE project_id=${projectId} AND id=ANY(${ids}::uuid[])`;
-    if (valid.length !== ids.length) throw new SharedAssetScopeError("asset_finding_not_in_project");
-  }
-  const rows = await db`
-    SELECT a.id AS asset_id,v.id AS version_id,v.version,a.scope_type AS scope,a.project_id,a.finding_id,
-           a.logical_key AS key,v.content_sha256 AS sha256,v.bytes,v.content_type,v.origin,a.labels_json AS labels,
-           v.created_at AS updated_at,b.blob_uri
-    FROM shared_assets a
-    JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version
-    JOIN shared_asset_blobs b ON b.content_sha256=v.content_sha256
-    LEFT JOIN shared_asset_project_policies p ON p.project_id=${projectId}
-    WHERE a.status='active' AND (
-      (a.scope_type='project' AND a.project_id=${projectId})
-      OR (a.scope_type='platform' AND COALESCE(p.platform_enabled,false))
-      OR (a.scope_type='finding' AND a.project_id=${projectId} AND a.finding_id=ANY(${ids.length ? ids : ["00000000-0000-0000-0000-000000000000"]}::uuid[]))
-    ) ORDER BY a.scope_type,a.finding_id NULLS FIRST,a.logical_key,v.version`;
-  const assets = rows.map((row) => {
-    const labels = (row.labels && typeof row.labels === "object" && !Array.isArray(row.labels))
-      ? row.labels as Record<string, string>
-      : {};
-    const summary = typeof labels.summary === "string" && labels.summary.trim() ? labels.summary.trim() : null;
-    const updatedAt = row.updated_at instanceof Date
-      ? row.updated_at.toISOString()
-      : typeof row.updated_at === "string" ? row.updated_at : undefined;
-    return {
-      ...row,
-      version: Number(row.version), bytes: Number(row.bytes),
-      labels,
-      ...(summary ? { summary } : {}),
-      ...(updatedAt ? { updated_at: updatedAt } : {}),
-      mount_path: mountPathFor(row.scope as SharedAssetScope, row.finding_id as string | null, row.key as string),
-    };
-  }) as unknown as SharedAssetSelection[];
-  const revision = createHash("sha256").update(JSON.stringify(assets.map(({ version_id, sha256, mount_path }) => ({ version_id, sha256, mount_path })))).digest("hex");
-  return { revision, assets };
+export async function resolveSharedAssetSelection(
+  db: typeof sql,
+  projectId: string,
+  findingIds: string[] = [],
+  options?: ResolveSharedAssetSelectionOptions,
+): Promise<ResolvedSharedAssetSelection> {
+  return resolvePhaseBSharedAssetSelection(db, projectId, findingIds, options);
 }
 
 export async function recordJobSharedAssets(db: typeof sql, jobId: string, assets: SharedAssetSelection[]): Promise<void> {

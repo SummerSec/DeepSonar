@@ -1,5 +1,6 @@
 import { TASK_KNOWLEDGE_SUGGESTION_OPERATION, type KnowledgeJobAssignment, type PlatformToolName } from "@deepsonar/shared-types";
 import type { AgentRuntimeSnapshot } from "../role-runtime-snapshot/index.js";
+import { emptyIsolatedSharedAssetsSnapshot } from "../shared-assets/job-selection.js";
 import { canonical, sha256 } from "./types.js";
 import { isolateKnowledgeConfiguration } from "./job-isolation-config.js";
 
@@ -19,11 +20,17 @@ export function isolateKnowledgeJob<T extends AgentRuntimeSnapshot>(snapshot: T,
   }
   const tools = new Set([...baseTools, ...stageTools[assignment.stage]]);
   const emptyCatalog = { entries: [], hash: sha256("[]") };
+  const isolatedSharedAssets = emptyIsolatedSharedAssetsSnapshot(
+    assignment.stage === "trial" ? "trial_arm_asset_free" : "knowledge_isolated",
+  );
   return {
     ...snapshot,
     // This is an intersection with admission, never a grant of missing role capabilities.
-    platform_tools: snapshot.platform_tools.filter(tool => tools.has(tool)) as PlatformToolName[],
-    network_policy: { allow_egress: false }, shared_assets: [],
+    platform_tools: snapshot.platform_tools.filter(
+      tool => tools.has(tool) && tool !== "list_shared_assets" && (tool as string) !== "request_shared_asset",
+    ) as PlatformToolName[],
+    network_policy: { allow_egress: false },
+    ...isolatedSharedAssets,
     modules: [], module_selectors: [], expanded_modules: [], missing_modules: [],
     skills: [], commands: [], mcps: [], subagents: [], instructions_markdown: null,
     env_vars: {}, env_keys: [],

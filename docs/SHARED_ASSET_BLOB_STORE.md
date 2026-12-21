@@ -1,7 +1,7 @@
 # Shared Asset BlobStore
 
 > 状态：**as-built（#41/#158/#871/#1039/#1144/#1489/#1512/#1649）**；索引见 [`README.md`](README.md)。
-> 同步日期 2026-12-21。FR-ASSET-004 仅记录本分支的后端能力。
+> 同步日期 2026-12-21。FR-ASSET-004 覆盖目录后端与阶段 B 作业选择接线；运行中 `request_shared_asset` 与双运行时按需子树卷交付另由阶段 C 交付。
 
 共享资产采用**元数据存 PostgreSQL、字节存可插拔 BlobStore** 的分层存储方案：
 
@@ -226,11 +226,11 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 | 工具 | Agent 视角 | 存储后端（fs / S3） |
 | --- | --- | --- |
-| `list_shared_assets` | 查看冻结目录清单及 `mount_path` / `read_path` / `summary` / `updated_at`；支持按 `scope`、`prefix`、`query`、`labels` 筛选与 `sort`（`key` / `newest`）排序 | 透明：清单来自挂载卷或工作区副本 |
-| *（无下载工具）* | 用常规 `Read` / `cat` 读取 `mount_path` 下的文件 | Scheduler 已预先将字节物化进只读卷 |
+| `list_shared_assets` | 按 `scope`、`prefix`、`query`、`labels`、`domains`、`kinds`、`platforms`、`unclassified`、`match`、`prefer`（含中文别名）、`sort`（`relevance` / `key` / `newest`）与绑定修订的 `cursor` 分页查询冻结候选目录；每页实时重验权限与平台开关，**仅已确认交付条目返回 `read_path` / `mount_path`** | 透明：静态副本仅记录初始交付文件，快照剥离 `blob_uri` |
+| *（无下载工具）* | 用常规 `Read` / `cat` 读取已交付条目的 `read_path` | Scheduler 在准备阶段仅物化 `initial_delivery=true` 文件并通过 `shared_asset_blobs` 查 `blob_uri` |
 | `publish_shared_asset` | 提案工作区文件路径与可选 `summary` / `labels` | Scheduler `createSharedAsset` → BlobStore `put` |
 
-Agent 不会获得任何 S3 凭据，也不得直接访问对象存储。平台有意**不提供** `download_shared_asset` 控制工具：预挂载保持「Agent 只提案、Scheduler 拥有字节与外部访问」的安全边界。
+Agent 不会获得任何 S3 凭据，也不得直接访问对象存储。平台有意**不提供**直连对象存储的 `download_shared_asset` 控制工具：由 Scheduler 统一拥有字节、权限校验与受控物化（阶段 B 仅在准备期物化 `initial_delivery=true` 初始交付文件，其余候选待阶段 C 受控按需交付），保持「Agent 只提案、Scheduler 拥有字节与外部访问」的安全边界。
 
 ### Real 沙箱 helper
 

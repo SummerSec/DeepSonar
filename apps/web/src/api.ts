@@ -2472,6 +2472,7 @@ async function send<T>(method: string, path: string, body?: unknown, signal?: Ab
       retryAfterSec: parseRetryAfterSec(errorBody, res.headers.get("retry-after")),
       taskContractFeedback: errorBody ?? undefined,
       retryFeedback: errorBody ?? undefined,
+      sharedAssetInputFeedback: errorBody ?? undefined,
     });
   }
   return res.json() as Promise<T>;
@@ -2666,6 +2667,8 @@ export const api = {
         reasoning_effort?: string | null;
         context_window_tokens?: number | null;
       };
+      /** 可选精确共享资产版本引用（用户从「用于任务」指定，不增加默认必填项）。 */
+      shared_asset_inputs?: Array<{ version_id: string; content_sha256: string }>;
     },
   ) =>
     send<{ canvas_id: string; job: { id: string; status: string }; scheduled_start_at?: string | null } & import("./task-contract-editor").TaskContractFeedback>(

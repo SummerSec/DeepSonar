@@ -6,7 +6,8 @@ import { readCompletionExecutionState } from "../platform-api/completion-state.j
 import { withWaitingExecutionStates } from "./list-execution-state.js";
 import { readHumanContinuation } from "./human-continuation-store.js";
 import { readJobHumanRequest, redactJobHumanRequestText } from "./job-human-request.js";
-import { TaskGoalReviewRequest, normalizeTaskContract } from "@deepsonar/shared-types";
+import { SharedAssetInputsList, TaskGoalReviewRequest, normalizeTaskContract } from "@deepsonar/shared-types";
+import { SharedAssetInputValidationError } from "../shared-assets/index.js";
 import { ControlInputError } from "../../control-input.js";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { registerRuntimeEvidenceRoutes } from "./runtime-evidence-routes.js";
@@ -73,6 +74,7 @@ const CreateJobBody = z.object({
   shell_command_timeout_sec: z.number().int().min(10).max(10_800).optional(),
   max_requests: z.number().int().min(0).max(1_000_000).optional(),
   pty_continuation: z.literal(PTY_CONSENT_MODE).optional(),
+  shared_asset_inputs: SharedAssetInputsList.optional(),
 });
 const PriorityBody = z.object({ priority: z.number().int() });
 const STREAMABLE_JOB_STATUSES = new Set(["running", "waiting_human"]);
@@ -274,11 +276,23 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
         shellCommandTimeoutSec: body.shell_command_timeout_sec,
         maxRequests: body.max_requests,
         targetAuthorization,
+        ...(body.shared_asset_inputs?.length
+          ? {
+              sharedAssetInputs: body.shared_asset_inputs.map((item) => ({
+                version_id: item.version_id,
+                content_sha256: item.content_sha256.toLowerCase(),
+                source: "explicit_user_input" as const,
+              })),
+            }
+          : {}),
         ...(consentActorId ? { ptyContinuationConsentActorId: consentActorId } : {}),
       }, consentActorId ? { projectId, title: body.title ?? `${body.type} 任务`, target: { type: body.type, ...payload } } : undefined);
       if (duplicated) return reply.code(409).send({ error: "冲突的活动 Job 已存在" });
       return reply.code(201).send(job);
     } catch (error) {
+      if (error instanceof SharedAssetInputValidationError) {
+        return reply.code(error.httpStatus).send(error.toResponseBody());
+      }
       if (error instanceof PtyContinuationConsentError) return reply.code(409).send({ error: "创建期续做许可无法确认；任务未创建", error_code: error.message });
       if (consentActorId && error instanceof TaskSeedInputError) return reply.code(400).send({ error: error.message, error_code: "TASK_SEEDS_NOT_ALLOWED" });
       if (reviewRequest && error instanceof ControlInputError) return reply.code(409).send({

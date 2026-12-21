@@ -34,6 +34,36 @@ test("buildJobSharedAssetCatalog strips blob_uri and adds read_path + summary + 
   assert.match(SHARED_ASSETS_WORKSPACE_CATALOG, /\.deepsonar\/shared-assets-catalog\.json$/);
 });
 
+test("buildJobSharedAssetCatalog initialDeliveryOnly excludes undelivered candidates from static catalog", () => {
+  const catalog = buildJobSharedAssetCatalog({
+    revision: "rev-b",
+    initialDeliveryOnly: true,
+    assets: [
+      {
+        version_id: "11111111-1111-4111-8111-111111111111",
+        key: "delivered/input.apk",
+        mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/delivered/input.apk`,
+        sha256: "a".repeat(64),
+        scope: "project",
+        initial_delivery: true,
+        delivery_mode: "delivered",
+      },
+      {
+        version_id: "22222222-2222-4222-8222-222222222222",
+        key: "candidate/other.apk",
+        mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/candidate/other.apk`,
+        sha256: "b".repeat(64),
+        scope: "project",
+        initial_delivery: false,
+        delivery_mode: "candidate",
+      },
+    ],
+  });
+  assert.equal(catalog.scope, "initial_delivery_only");
+  assert.deepEqual(catalog.assets.map((item) => item.key), ["delivered/input.apk"]);
+  assert.equal(catalog.assets[0]?.read_path, `${SHARED_ASSETS_READONLY_ROOT}/project/delivered/input.apk`);
+});
+
 test("filterFrozenSharedAssets filters by query and labels and supports newest sorting", () => {
   const catalog: Record<string, unknown> = {
     version: 1,

@@ -898,8 +898,8 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：Job 必须按 project/Finding scope 解析当前 asset versions，计算 selection revision，记录 `job_shared_asset_versions` 并以只读路径挂载；进行中 Job 不得因后续资产版本变化而漂移。挂载只证明提供了文件。作业清单随后变化不得改写消息或报告已固定的引用。
 - **决策来源**：执行需要稳定材料，资产更新应影响下一次 Job 而不是当前快照。
-- **实现状态**：mount path 固定在 `/workspace/.deepsonar/shared/` 下；#871 修复分支用独立 PG session 持有同 Job 的准备/清理锁直至只读 mount 与绑定提交，删除时重验最新 Attempt 与 Docker generation。main 616d7a36 工程验收见[发布基线](../RELEASE_RUNTIME_IMAGES.md#v0615-集成证据与升级边界)；后续 SHA 另验。
-- **代码入口**：[Asset selection](../../apps/scheduler/src/domains/shared-assets/application.ts)、[runtime sandbox volume](../../packages/runtime-sandbox/src/shared-assets-volume.ts)、[生命周期锁](../../apps/scheduler/src/shared-asset-lifecycle.ts)、[资产专题](../SHARED_ASSET_BLOB_STORE.md#跨-attempt-共享卷生命周期871)。
+- **实现状态**：mount path 固定在 `/workspace/.deepsonar/shared/` 下；阶段 B（#1668）已将全部作业创建与重跑路径接入统一选择与隔离核心（[job-selection.ts](../../apps/scheduler/src/domains/shared-assets/job-selection.ts)），冻结 `classification`、`classification_revision`、`initial_delivery`、`delivery_mode`、`shared_assets_isolation_mode`、`shared_assets_policy` 与升级后的 `shared_assets_revision` 并严格剥离 `blob_uri`；仅 `initial_delivery=true` 条目进入只读卷与工作区静态目录副本，候选全集不灌入提示词；在阶段 C `request_shared_asset` 与按需只读卷上线前，未传 `shared_asset_inputs` 的非隔离作业（`hub_reason` / `standard`）及无显式关联记录的报告保持既有已授权文件初始可读交付，显式传入 `shared_asset_inputs` 时仅初始交付指定版本，`knowledge_isolated` / `trial_arm_asset_free` / `system_asset_free` / `independent_review` 严格保持零挂载隔离；历史旧快照保持不可变只读事实；#871 生命周期锁继续保护 prepare/cleanup 交接。运行中 `request_shared_asset`、双运行时发布子树按需交付与默认零初始交付切换留待阶段 C 同 PR 落地。
+- **代码入口**：[Asset selection](../../apps/scheduler/src/domains/shared-assets/application.ts)、[Job selection & isolation](../../apps/scheduler/src/domains/shared-assets/job-selection.ts)、[Selection policy](../../apps/scheduler/src/domains/shared-assets/selection-policy.ts)、[runtime sandbox volume](../../packages/runtime-sandbox/src/shared-assets-volume.ts)、[生命周期锁](../../apps/scheduler/src/shared-asset-lifecycle.ts)、[资产专题](../SHARED_ASSET_BLOB_STORE.md#跨-attempt-共享卷生命周期871)。
 - **验证证据**：`pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets-volume`、`pnpm ci:unit:runtime-sandbox`、`pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:dispatch-limits`；覆盖严格 ownership/generation、non-force、两种 old-finally/new-prepare 交错及 stale owner 拒绝。
 
 ### FR-ASSET-004 共享文件按版本分类和更新
@@ -909,8 +909,8 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - 分类仅供查找。每版分别保存基于内容结构的建议和人工更正。精确结果只计入已确定值，有建议且无确定值的维度仍属未确定。建议结果单独查询，排除精确命中，标明判断依据。更正、撤销和恢复自动判断只核对资产、版本标识和分类修订。摘要变化不阻止分类更正或单独上传新版。拒绝过期修改并保留用户输入。
 - 文件详情不读取原件。预览失败不妨碍查阅元数据或上传新版。修改已有文件要求同时具备读写权限。无读取资格时在比较内容前统一拒绝，不提示版号。上传新版本保留归属与路径。与当前内容相同不升版，与历史版本相同不自动恢复。正文变化时独立识别，只改说明或分类不升版。当前标签、分类、补算结果不能改写冻结清单或历史引用。
 - **决策来源**。同一文件可以服务多个产品。减少重复上传、重命名和固定分类的人工操作，复用现有读写权限和版本身份。参见[分类提案第 9 节 A](https://github.com/SummerSec/DeepSonar/pull/1668)。
-- **实现状态**。本分支提供人用目录的后端接口。自动识别只给建议，独立标注质量未验收。网页筛选、更正、撤销和冲突时保留输入另行交付。作业获取方式沿用 FR-ASSET-003。
-- **代码入口**。[分类契约](../../packages/shared-types/src/asset-classification.ts)、[共享资产域](../../apps/scheduler/src/domains/shared-assets)、[管理路由](../../apps/scheduler/src/domains/shared-assets/routes.ts)。
+- **实现状态**。本分支提供人用目录后端、创建任务可选 `shared_asset_inputs[]` 及 Web「用于任务」入口、全部作业创建与 `rerun.ts` 路径的阶段 B 选择排序与隔离接线，以及扩展后的 `list_shared_assets`（结构化筛选、`prefer` 五级排序、游标绑定、实时重验与仅已交付含 `read_path`）。自动识别在无独立人工标注前仍保持建议层，不作为确定值排除必需输入；人用目录多维筛选网页交互与运行中 `request_shared_asset` 按需交付分别按对应阶段交付。
+- **代码入口**。[分类契约](../../packages/shared-types/src/asset-classification.ts)、[共享资产域](../../apps/scheduler/src/domains/shared-assets)、[阶段 B 作业选择接线](../../apps/scheduler/src/domains/shared-assets/job-selection.ts)、[任务表单资产入口](../../apps/web/src/components/TaskSharedAssetInputsEditor.tsx)、[管理路由](../../apps/scheduler/src/domains/shared-assets/routes.ts)。
 - **验证证据**。`pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets`、`pnpm ci:unit:migrations`。网页接入后，另验收窄屏、只读用户、中文输入法、快速切换和失败恢复。
 
 ### FR-XFER-001 `.deepsonarpack` 导出格式和校验

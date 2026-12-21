@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ListSharedAssetsPayload, PublishSharedAssetPayload } from "@deepsonar/shared-types";
+import {
+  ListSharedAssetsPayload,
+  PublishSharedAssetPayload,
+  SharedAssetInputRef,
+  SharedAssetInputsList,
+} from "@deepsonar/shared-types";
 import {
   SHARED_ASSET_PREVIEW_MAX_BYTES,
   buildSharedAssetPreview,
@@ -105,11 +110,71 @@ test("shared asset catalog queries are explicitly paginated and accept bounded f
       offset: 0,
     },
   );
+  assert.deepEqual(
+    ListSharedAssetsPayload.parse({
+      scope: "project",
+      domains: ["mobile", "web"],
+      kinds: ["package", "api"],
+      platforms: ["android", "ios"],
+      unclassified: ["platforms"],
+      match: "suggested",
+      prefer: {
+        domains: ["移动端"],
+        kinds: ["安装包"],
+        platforms: ["安卓"],
+        keywords: ["支付", "apk"],
+        prefer_newest: true,
+      },
+      sort: "relevance",
+      cursor: "eyJ2IjoxfQ",
+      limit: 20,
+      offset: 0,
+    }),
+    {
+      scope: "project",
+      domains: ["mobile", "web"],
+      kinds: ["package", "api"],
+      platforms: ["android", "ios"],
+      unclassified: ["platforms"],
+      match: "suggested",
+      prefer: {
+        domains: ["移动端"],
+        kinds: ["安装包"],
+        platforms: ["安卓"],
+        keywords: ["支付", "apk"],
+        prefer_newest: true,
+      },
+      sort: "relevance",
+      cursor: "eyJ2IjoxfQ",
+      limit: 20,
+      offset: 0,
+    },
+  );
+  assert.throws(() => ListSharedAssetsPayload.parse({ domains: ["unknown_domain"] }));
+  assert.throws(() => ListSharedAssetsPayload.parse({ match: "fuzzy" }));
+  assert.throws(() => ListSharedAssetsPayload.parse({ prefer: { extra: true } }));
+  assert.throws(() => ListSharedAssetsPayload.parse({ project_id: "123e4567-e89b-12d3-a456-426614174000" }));
   assert.throws(() => ListSharedAssetsPayload.parse({ limit: 101 }));
   assert.throws(() => ListSharedAssetsPayload.parse({ offset: -1 }));
   assert.throws(() => ListSharedAssetsPayload.parse({ sort: "size" }));
   assert.throws(() => ListSharedAssetsPayload.parse({ query: "x".repeat(201) }));
   assert.throws(() => ListSharedAssetsPayload.parse({ unexpected: true }));
+});
+
+test("shared_asset_inputs schema requires version_id + 64-hex sha256 and enforces upper bound of 50", () => {
+  const validItem = {
+    version_id: "123e4567-e89b-12d3-a456-426614174000",
+    content_sha256: "A".repeat(64),
+  };
+  assert.deepEqual(SharedAssetInputRef.parse(validItem), {
+    version_id: "123e4567-e89b-12d3-a456-426614174000",
+    content_sha256: "a".repeat(64),
+  });
+  assert.equal(SharedAssetInputsList.parse([validItem]).length, 1);
+  assert.throws(() => SharedAssetInputRef.parse({ version_id: "not-a-uuid", content_sha256: "a".repeat(64) }));
+  assert.throws(() => SharedAssetInputRef.parse({ version_id: validItem.version_id, content_sha256: "short" }));
+  assert.throws(() => SharedAssetInputRef.parse({ ...validItem, extra: 1 }));
+  assert.throws(() => SharedAssetInputsList.parse(Array.from({ length: 51 }, () => validItem)));
 });
 
 test("buildSharedAssetPreview classifies text/markdown/json, truncates on UTF-8 boundary, and rejects binaries", () => {
