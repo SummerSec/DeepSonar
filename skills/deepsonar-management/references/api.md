@@ -1,7 +1,7 @@
 # DeepSonar Management API 契约
 
 > 状态：当前集成分支 API 参考；字段与授权以运行时 schema 和宿主实现为准，未验收范围明确保留。
-> 同步日期：2026-12-15
+> 同步日期：2026-12-16
 
 > **权威机器可读 schema（运行时）**：调度器提供以下豁免鉴权端点，优先以此为准。
 > - `GET /openapi.json` — OpenAPI 3.0.3 完整 JSON
@@ -143,9 +143,18 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | GET / POST | /platform/shared-assets | assets:manage + admin actor | 平台管理员目录与上传；GET 支持 `query/limit/offset` |
 | GET | /shared-assets/:id/content | assets:read | 只下载活跃资产当前版，先核对长度与 SHA-256。项目限定主体读取平台资产需要启用平台策略。响应头 `X-Shared-Asset-Version-Id` 标明版本 |
 | GET | /shared-assets/:id/preview | assets:read | 同下载资格与完整性校验。按 UTF-8 字符边界截断，二进制或非法文本不作文本预览 |
-| PATCH | /shared-assets/:id | assets:write | 更新元数据/摘要或文本内容（要求 `expected_version` 与 `expected_metadata_etag` 并发条件更新；改内容追加不可变新版本；变更与审计同事务提交；platform 资产另须 `assets:manage` + admin） |
+| GET | /shared-assets/:id | assets:read | 读取当前版文件信息和分类依据，不加载正文 |
+| PATCH | /shared-assets/:id | assets:read + assets:write | 编辑正文和说明，更新与审计原子提交。平台文件的各项更新另查管理员身份 |
+| PATCH | /shared-assets/:id/classification | assets:read + assets:write | 只更正当前版本分类 |
+| POST | /shared-assets/:id/versions | assets:read + assets:write | 上传新版本，保留当前路径和提交时的最新说明 |
 | DELETE | /shared-assets/:id | assets:write | 隔离时拒绝。无历史引用时删除元数据，有引用时归档。平台资产另需管理员权限 |
 | POST | /shared-assets/:id/archive | assets:write | 保留原引用和版本，拒绝归档隔离资产。平台资产另需管理员权限 |
+
+人用目录中，`domains`、`kinds`、`platforms` 可重复传入[枚举值](../../../packages/shared-types/src/asset-classification.ts)。同一维度任一命中即可，不同维度和关键词同时约束结果。`unclassified` 取一个维度名，不能同时指定该维度值。列表返回有效分类、`classification.suggestions` 和修订，当前版详情另给判断依据和更正集合。默认精确匹配不计建议。指定具体分类后可传 `match=suggested`，只列需要建议才能命中的文件。仅有建议的维度仍属未确定。
+
+- 新建时用 `x-asset-key` 提交相对路径，用正斜杠分隔目录，正文为原始字节。含中文时将路径做 UTF-8 百分号编码并携带 `X-Asset-Key-Encoding: percent`。同名不覆盖。
+- JSON 编辑须带 `expected_version` 与 `expected_metadata_etag`。分类更正仅带 `version_id`、`expected_classification_revision`、`classification_changes`，不得混写正文和说明。每个维度提交完整的 `add` 和 `remove` 数组，传 `null` 恢复自动判断。
+- 同一文件上传新版本用 `application/octet-stream`，必传 `X-Expected-Version`，可传 `X-Asset-Content-Type`。不传路径或归属。遇到 `409` 先核对当前版本和修订，禁止自动覆盖。
 
 Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻结的 `list_shared_assets` / `publish_shared_asset`。前者支持 `scope/prefix/query/labels/sort/limit/offset` 并投影 `summary/updated_at`，后者支持可选 `summary` 且只能发布普通 `/workspace` 正则文件到 project 或当前绑定 Finding，不能写 platform。
 

@@ -37,6 +37,8 @@ const DERIVED_TABLES = [
   "job_workspace_snapshots",
   "canvas_coverage_items",
   "report_asset_citations",
+  "shared_asset_uploads",
+  "shared_asset_version_classifications",
   "project_automation_rules",
   "project_automation_events",
   "project_automation_receipts",

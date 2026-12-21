@@ -90,6 +90,14 @@ test("共享资产按消息固定版本只读查阅", { skip: !base && "需要 T
   const original = Buffer.from("原件第一版");
   const file = await putFile("notes/review.txt", original);
   const ref = await attach(file.version);
+  const secondCanvas = randomUUID(), secondNode = randomUUID(), secondJob = randomUUID(), secondMessage = randomUUID();
+  await sql`INSERT INTO canvases(id,project_id,title) VALUES (${secondCanvas},${project},'第二份归档')`;
+  await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json)
+    VALUES (${secondJob},${project},${secondCanvas},'report','running','{}')`;
+  await sql`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,job_id)
+    VALUES (${secondNode},${secondCanvas},'job','文档接收',${secondJob})`;
+  await createHumanMessage({ id: secondMessage, canvasId: secondCanvas, target: { kind: "job", node_id: secondNode },
+    body: "检查同版原件", attachmentVersionIds: [file.version] });
 
   await t.test("消息列表、发送和附件统一沿用管理端点的画布 UUID 校验", async () => {
     const textId = "history-" + canvas;
@@ -106,6 +114,24 @@ test("共享资产按消息固定版本只读查阅", { skip: !base && "需要 T
     assert.equal(send.statusCode, 400);
     assert.equal(send.json().error_code, "INVALID_ID");
     for (const id of [ref.id, file.version]) await checkDenied(ref.path.replace(id, "bad-id"), 400);
+  });
+
+  await t.test("目录更正不更换原消息的附件，也不改投递、确认或历史说明", async () => {
+    const snapshot = async () => {
+      const [stored] = await sql`SELECT delivery_status,delivered_at,acknowledged_at,ack_summary
+        FROM human_messages WHERE id=${ref.id}`;
+      const message = (await get(messages)).json().items.find((item: { id: string }) => item.id === ref.id);
+      return { stored, attachments: message.attachments, preview: (await get(ref.path+"/preview")).json() };
+    };
+    const before = await snapshot();
+    const result = await app.inject({ method: "PATCH", url: file.current+"/classification", headers: owner,
+      payload: { version_id: file.version, expected_classification_revision: 1,
+        classification_changes: { domains: { add: ["mobile", "web"], remove: [] } } } });
+    assert.equal(result.statusCode, 200, result.payload);
+    assert.equal(result.json().classification.revision, 2);
+    assert.deepEqual(await snapshot(), before);
+    assert.equal("classification" in before.attachments[0], false);
+    assert.equal("labels_json" in before.attachments[0], false);
   });
 
   await t.test("01–02 原消息保留第一版，目录只读当前版，不能拼接未引用的版本", async () => {
@@ -136,6 +162,22 @@ test("共享资产按消息固定版本只读查阅", { skip: !base && "需要 T
     }
     const [message] = await sql`SELECT delivery_status FROM human_messages WHERE id=${ref.id}`;
     assert.equal(message.delivery_status, "planned");
+  });
+
+  await t.test("同项目两条任务消息复用一版，更正和升版后仍分别核对原引用", async () => {
+    const second = `/canvases/${secondCanvas}/messages/${secondMessage}/attachments/${file.version}`;
+    for (const path of [ref.path, second]) {
+      const res = await get(path + "/content");
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.headers["x-shared-asset-version-id"], file.version);
+      assert.deepEqual(res.rawPayload, original);
+    }
+    await checkDenied(second.replace(secondMessage, ref.id), 404);
+    await checkDenied(second.replace(secondCanvas, canvas), 404);
+    const [bindings] = await sql`SELECT count(*)::int AS refs,count(DISTINCT version_id)::int AS versions
+      FROM human_message_attachments WHERE message_id IN (${ref.id},${secondMessage})`;
+    assert.equal(bindings.refs, 2);
+    assert.equal(bindings.versions, 1);
   });
 
   await t.test("03–04 读取同时要求两项权限，同内容跨项目也不授权", async () => {
@@ -174,6 +216,7 @@ test("共享资产按消息固定版本只读查阅", { skip: !base && "需要 T
     await checkDenied(file.current, 403, "asset_scope_forbidden", outsider);
     for (const asset of [file, unused]) {
       await checkDenied(asset.current, 409, "asset_quarantined");
+      assert.equal((await get(asset.current)).statusCode, 409);
       for (const method of ["POST", "DELETE"] as const) {
         const result = await app.inject({ method, url: asset.current + (method === "POST" ? "/archive" : ""), headers: owner });
         assert.equal(result.statusCode, 409, result.payload);
@@ -194,6 +237,7 @@ test("共享资产按消息固定版本只读查阅", { skip: !base && "需要 T
       assert.equal(result.statusCode, 200, result.payload);
       if (method === "DELETE") assert.equal(result.json().mode, "archived");
       await checkDenied(archived.current, 409, "asset_archived");
+      assert.equal((await get(archived.current)).statusCode, 409);
       assert.equal((await get(`${pinned.path}/preview`)).json().version_id, archived.version);
       assert.deepEqual((await get(`${pinned.path}/content`)).rawPayload, original);
       await assert.rejects(attach(archived.version), /active project/);
@@ -295,6 +339,10 @@ test("共享资产按消息固定版本只读查阅", { skip: !base && "需要 T
       assert.equal(busy.statusCode, 503);
       assert.equal(busy.json().error, "asset_read_busy");
       assert.equal(busy.headers["retry-after"], "1");
+      const details = await get(sample.current);
+      assert.equal(details.statusCode, 200, details.payload);
+      assert.equal(details.json().version_id, sample.version);
+      assert.equal("content" in details.json() || "blob_uri" in details.json(), false);
       assert.equal(read.mock.callCount(), slots);
     } finally {
       release.resolve();

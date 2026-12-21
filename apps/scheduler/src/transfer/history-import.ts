@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, open } from "node:fs/promises";
 import path from "node:path";
 import { config } from "../config.js";
-import { getSharedAssetBlobStore, sharedAssetBlobUri } from "../blob-store/index.js";
+import { assertSharedAssetBlobUri, getSharedAssetBlobStore, sharedAssetBlobUri } from "../blob-store/index.js";
 import type { sql } from "../db.js";
 import { validateAssetContentType } from "../domains/shared-assets/index.js";
 import { checkedOriginal, historyError, referenceKey, type AssetHistory, type HistoricalReference } from "./history.js";
@@ -20,14 +20,16 @@ async function importOriginals(tx: typeof sql, project: string, files: Map<strin
   for (const ref of data.originals) {
     const key = referenceKey(ref);
     const content = files.get(`originals/${key}`)!;
-    const uri = sharedAssetBlobUri(ref.content_sha256);
+    const [registered] = await tx`SELECT blob_uri FROM shared_asset_blobs WHERE content_sha256=${ref.content_sha256}`;
+    const uri = registered ? assertSharedAssetBlobUri(registered.blob_uri, ref.content_sha256) : sharedAssetBlobUri(ref.content_sha256);
     const mime = validateAssetContentType(ref.content_type, ref.source_version_id);
     if (!await store.exists(uri)) await store.put(uri, content, { contentType: mime });
     await checkedOriginal(ref, uri, "verify");
     await tx`INSERT INTO shared_asset_blobs(content_sha256,bytes,content_type,blob_uri)
       VALUES (${ref.content_sha256},${ref.bytes},${mime},${uri}) ON CONFLICT (content_sha256) DO NOTHING`;
     const [blob] = await tx`SELECT bytes,blob_uri FROM shared_asset_blobs WHERE content_sha256=${ref.content_sha256}`;
-    if (Number(blob.bytes) !== ref.bytes || blob.blob_uri !== uri) historyError("目标存储元数据与原件不一致。");
+    if (Number(blob.bytes) !== ref.bytes) historyError("目标存储元数据与原件不一致。");
+    if (blob.blob_uri !== uri) await checkedOriginal(ref, assertSharedAssetBlobUri(blob.blob_uri, ref.content_sha256), "verify");
     const group = `${ref.source_instance_id}/${ref.source_project_id}/${ref.asset_id}`;
     let asset = groups.get(group);
     if (!asset) {
