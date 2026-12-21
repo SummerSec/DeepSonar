@@ -28,6 +28,7 @@ import {
   initializeOnDemandVolumeLayout,
   onDemandSharedAssetsVolumeName,
   publishFrozenAssetOnce,
+  publishFrozenAssetOnceWithHooksForTests,
   reconcilePendingPublish,
   resolveOnDemandVolumeLayout,
   verifyOnDemandVolumeLayoutOnDisk,
@@ -1319,5 +1320,303 @@ test("effect_pending 崩溃后对账：已可见 vs 未可见 vs 摘要/长度/�
       }),
       (error: unknown) => error instanceof OnDemandPublishError && error.code === "TARGET_ATTEMPT_CONFLICT",
     );
+  });
+});
+
+test("[P1 回归] 同版本双并发发布时，创建 claim 一方在 link 失败不得误删成功方归属记录", async () => {
+  const relativePath = "project/concurrent/report.json";
+  const claimFileName = `${sha256Hex(relativePath)}.json`;
+  const payload = Buffer.from("{\"ok\":true,\"version\":7}\n", "utf8");
+  const digest = sha256Hex(payload);
+
+  // 场景 A：正常持目标路径互斥锁并发，Call A 先获锁创建 claim 后在 link 失败，Call B 随后成功发布。
+  await withInitializedVolume(async ({ root, stagingDir }) => {
+    const layout = resolveOnDemandVolumeLayout(root);
+    let callAEnteredLink!: () => void;
+    const callAAtLink = new Promise<void>((resolve) => { callAEnteredLink = resolve; });
+
+    const callA = publishFrozenAssetOnceWithHooksForTests(
+      {
+        volumeRoot: root,
+        jobId: JOB_ID,
+        attemptId: ATTEMPT_ID,
+        volumeGeneration: GEN_1,
+        versionId: "ver-7",
+        relativePath,
+        expectedSha256: digest,
+        expectedByteLength: payload.byteLength,
+        source: { kind: "bytes", content: payload },
+        verifyBeforePublish: () => ({ ok: true }),
+      },
+      {
+        linkFile: async () => {
+          callAEnteredLink();
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          throw Object.assign(new Error("injected link failure"), { code: "EIO" });
+        },
+      },
+    );
+
+    await callAAtLink;
+    const callB = publishFrozenAssetOnce({
+      volumeRoot: root,
+      jobId: JOB_ID,
+      attemptId: ATTEMPT_ID,
+      volumeGeneration: GEN_1,
+      versionId: "ver-7",
+      relativePath,
+      expectedSha256: digest,
+      expectedByteLength: payload.byteLength,
+      source: { kind: "bytes", content: payload },
+      verifyBeforePublish: () => ({ ok: true }),
+    });
+
+    const [resultA, resultB] = await Promise.allSettled([callA, callB]);
+    assert.equal(resultA.status, "rejected");
+    assert.equal(resultB.status, "fulfilled");
+    if (resultB.status === "fulfilled") {
+      assert.equal(resultB.value.status, "published");
+      assert.deepEqual(await readFile(resultB.value.publishedPath), payload);
+    }
+
+    // 归属 claim 记录必须存在且完整，reconcilePendingPublish 正确识别同版本与异版本。
+    const claimRaw = JSON.parse(await readFile(path.join(layout.claimsDir, claimFileName), "utf8")) as Record<string, unknown>;
+    assert.equal(claimRaw.versionId, "ver-7");
+    assert.equal(claimRaw.attemptId, ATTEMPT_ID);
+    assert.equal(claimRaw.volumeGeneration, GEN_1);
+    assert.equal(claimRaw.sha256, digest);
+
+    const reconciled = await reconcilePendingPublish({
+      volumeRoot: root,
+      jobId: JOB_ID,
+      attemptId: ATTEMPT_ID,
+      expectedVolumeGeneration: GEN_1,
+      versionId: "ver-7",
+      relativePath,
+      expectedSha256: digest,
+      expectedByteLength: payload.byteLength,
+    });
+    assert.equal(reconciled.status, "visible_verified");
+    assert.equal(reconciled.canSettleDelivered, true);
+
+    const wrongVersion = await reconcilePendingPublish({
+      volumeRoot: root,
+      jobId: JOB_ID,
+      attemptId: ATTEMPT_ID,
+      expectedVolumeGeneration: GEN_1,
+      versionId: "ver-other",
+      relativePath,
+      expectedSha256: digest,
+      expectedByteLength: payload.byteLength,
+    });
+    assert.equal(wrongVersion.status, "mismatch");
+    assert.equal(wrongVersion.reason, "version_mismatch");
+    assert.equal(wrongVersion.observedVersionId, "ver-7");
+    assert.deepEqual(await readdir(stagingDir), []);
+    assert.deepEqual(await readdir(layout.locksDir), []);
+  });
+
+  // 场景 B（纵深防御）：即使模拟无锁交错——Call A 创建 claim 后在 link 前暂停，Call B 并发完成发布，
+  // Call A 恢复并在 link 中抛错进入 catch 时，因目标已存在绝不得删除 claim 归属记录。
+  await withInitializedVolume(async ({ root, stagingDir }) => {
+    const layout = resolveOnDemandVolumeLayout(root);
+    let callACreatedClaim!: () => void;
+    let releaseCallA!: () => void;
+    const waitCallAClaim = new Promise<void>((resolve) => { callACreatedClaim = resolve; });
+    const waitCallBFinish = new Promise<void>((resolve) => { releaseCallA = resolve; });
+
+    const callA = publishFrozenAssetOnceWithHooksForTests(
+      {
+        volumeRoot: root,
+        jobId: JOB_ID,
+        attemptId: ATTEMPT_ID,
+        volumeGeneration: GEN_1,
+        versionId: "ver-7",
+        relativePath,
+        expectedSha256: digest,
+        expectedByteLength: payload.byteLength,
+        source: { kind: "bytes", content: payload },
+        verifyBeforePublish: () => ({ ok: true }),
+      },
+      {
+        bypassTargetLockForTest: true,
+        linkFile: async () => {
+          callACreatedClaim();
+          await waitCallBFinish;
+          throw Object.assign(new Error("late link I/O error"), { code: "EIO" });
+        },
+      },
+    );
+
+    await waitCallAClaim;
+    // 此时 Call A 已落盘 claim，Call B 并发复用同 claim 完成硬链接发布。
+    const resultB = await publishFrozenAssetOnceWithHooksForTests(
+      {
+        volumeRoot: root,
+        jobId: JOB_ID,
+        attemptId: ATTEMPT_ID,
+        volumeGeneration: GEN_1,
+        versionId: "ver-7",
+        relativePath,
+        expectedSha256: digest,
+        expectedByteLength: payload.byteLength,
+        source: { kind: "bytes", content: payload },
+        verifyBeforePublish: () => ({ ok: true }),
+      },
+      { bypassTargetLockForTest: true },
+    );
+    assert.equal(resultB.status, "published");
+    releaseCallA();
+    await assert.rejects(callA, /late link I\/O error/);
+
+    // 1. 成功方发布的文件真实可见且内容完整
+    assert.deepEqual(await readFile(resultB.publishedPath), payload);
+    // 2. 失败方清理后，claim 归属记录依然存在且完整（未被误删）
+    const survivingClaim = JSON.parse(await readFile(path.join(layout.claimsDir, claimFileName), "utf8")) as Record<string, unknown>;
+    assert.equal(survivingClaim.versionId, "ver-7");
+    assert.equal(survivingClaim.sha256, digest);
+    // 3. reconcilePendingPublish 核实成功且能凭保留的 claim 拦住异版本冒认
+    const verified = await reconcilePendingPublish({
+      volumeRoot: root,
+      jobId: JOB_ID,
+      attemptId: ATTEMPT_ID,
+      expectedVolumeGeneration: GEN_1,
+      versionId: "ver-7",
+      relativePath,
+      expectedSha256: digest,
+      expectedByteLength: payload.byteLength,
+    });
+    assert.equal(verified.status, "visible_verified");
+    assert.equal(verified.canSettleDelivered, true);
+
+    const mismatchByClaim = await reconcilePendingPublish({
+      volumeRoot: root,
+      jobId: JOB_ID,
+      attemptId: ATTEMPT_ID,
+      expectedVolumeGeneration: GEN_1,
+      versionId: "ver-impostor",
+      relativePath,
+      expectedSha256: digest,
+      expectedByteLength: payload.byteLength,
+    });
+    assert.equal(mismatchByClaim.status, "mismatch");
+    assert.equal(mismatchByClaim.reason, "version_mismatch");
+    assert.deepEqual(await readdir(stagingDir), []);
+  });
+});
+
+test("[P1 回归] 单次失败且目标不存在时正确回滚空目录/暂存与未生效 claim，且后续合法重试不受影响", async () => {
+  await withInitializedVolume(async ({ root, publishedDir, stagingDir }) => {
+    const layout = resolveOnDemandVolumeLayout(root);
+    const relativePath = "project/deep/nested/retryable.json";
+    const payloadV1 = Buffer.from("attempt-v1", "utf8");
+    const payloadV2 = Buffer.from("attempt-v2-after-cleanup", "utf8");
+
+    await assert.rejects(
+      publishFrozenAssetOnceWithHooksForTests(
+        {
+          volumeRoot: root,
+          jobId: JOB_ID,
+          attemptId: ATTEMPT_ID,
+          volumeGeneration: GEN_1,
+          versionId: "ver-failed-1",
+          relativePath,
+          expectedSha256: sha256Hex(payloadV1),
+          expectedByteLength: payloadV1.byteLength,
+          source: { kind: "bytes", content: payloadV1 },
+          verifyBeforePublish: () => ({ ok: true }),
+        },
+        {
+          linkFile: async () => {
+            throw Object.assign(new Error("transient ENOSPC"), { code: "ENOSPC" });
+          },
+        },
+      ),
+      /transient ENOSPC/,
+    );
+
+    assert.deepEqual(await readdir(publishedDir), [], "失败且目标不存在时不得遗留空父目录");
+    assert.deepEqual(await readdir(stagingDir), [], "失败时必须清理独占暂存文件");
+    assert.deepEqual(await readdir(layout.claimsDir), [], "无并发成功者且目标不存在时应清理未生效 claim");
+    assert.deepEqual(await readdir(layout.locksDir), [], "失败后必须释放目标路径锁文件");
+
+    // 后续合法重试（甚至换用新版本）均可正常发布成功
+    const retried = await publishFrozenAssetOnce({
+      volumeRoot: root,
+      jobId: JOB_ID,
+      attemptId: ATTEMPT_ID,
+      volumeGeneration: GEN_1,
+      versionId: "ver-retry-2",
+      relativePath,
+      expectedSha256: sha256Hex(payloadV2),
+      expectedByteLength: payloadV2.byteLength,
+      source: { kind: "bytes", content: payloadV2 },
+      verifyBeforePublish: () => ({ ok: true }),
+    });
+    assert.equal(retried.status, "published");
+    assert.deepEqual(await readFile(retried.publishedPath), payloadV2);
+    assert.deepEqual(await readdir(layout.locksDir), []);
+  });
+});
+
+test("[P1 回归] 跨进程目标锁文件争用可等待接续，超时 fail-closed 且不抢删他人锁", async () => {
+  await withInitializedVolume(async ({ root, publishedDir, stagingDir }) => {
+    const layout = resolveOnDemandVolumeLayout(root);
+    const relativePath = "project/locked/item.txt";
+    const lockFilePath = path.join(layout.locksDir, `${sha256Hex(relativePath)}.lock`);
+    const payload = Buffer.from("after-cross-process-lock", "utf8");
+    const digest = sha256Hex(payload);
+
+    // 1. 模拟另一进程短暂持锁 40ms 后释放，本方等待退避后成功发布
+    const externalToken = "external-holder-token-1";
+    await writeFile(lockFilePath, JSON.stringify({ token: externalToken, pid: 999999, createdAtMs: Date.now() }));
+    setTimeout(() => { void rm(lockFilePath, { force: true }); }, 40);
+
+    const published = await publishFrozenAssetOnceWithHooksForTests(
+      {
+        volumeRoot: root,
+        jobId: JOB_ID,
+        attemptId: ATTEMPT_ID,
+        volumeGeneration: GEN_1,
+        versionId: "ver-lock-1",
+        relativePath,
+        expectedSha256: digest,
+        expectedByteLength: payload.byteLength,
+        source: { kind: "bytes", content: payload },
+        verifyBeforePublish: () => ({ ok: true }),
+      },
+      { lockTimeoutMs: 2_000 },
+    );
+    assert.equal(published.status, "published");
+    assert.deepEqual(await readFile(published.publishedPath), payload);
+    assert.deepEqual(await readdir(layout.locksDir), []);
+
+    // 2. 外部锁持续占用超过超时阈值时 fail-closed，且绝不抢删外部锁文件
+    const blockedPath = "project/locked/timeout.txt";
+    const blockedLockPath = path.join(layout.locksDir, `${sha256Hex(blockedPath)}.lock`);
+    const stuckContent = JSON.stringify({ token: "stuck-holder", pid: 999998, createdAtMs: Date.now() });
+    await writeFile(blockedLockPath, stuckContent);
+
+    await assert.rejects(
+      publishFrozenAssetOnceWithHooksForTests(
+        {
+          volumeRoot: root,
+          jobId: JOB_ID,
+          attemptId: ATTEMPT_ID,
+          volumeGeneration: GEN_1,
+          versionId: "ver-lock-2",
+          relativePath: blockedPath,
+          expectedSha256: digest,
+          expectedByteLength: payload.byteLength,
+          source: { kind: "bytes", content: payload },
+          verifyBeforePublish: () => ({ ok: true }),
+        },
+        { lockTimeoutMs: 60 },
+      ),
+      (error: unknown) => error instanceof OnDemandPublishError && error.code === "TARGET_LOCK_TIMEOUT",
+    );
+    assert.equal(await readFile(blockedLockPath, "utf8"), stuckContent, "超时不得抢删他人持有的锁文件");
+    assert.deepEqual(await readdir(stagingDir), []);
+    assert.equal(await readdir(path.join(publishedDir, "project", "locked")).then((items) => items.includes("timeout.txt")), false);
   });
 });
