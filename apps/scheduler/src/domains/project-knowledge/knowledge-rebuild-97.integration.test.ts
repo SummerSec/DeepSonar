@@ -101,14 +101,20 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
 
   try {
     // 1. 固定本 PR 合入前的主线基线 23c2d475（schema v97）建库。
-    await db.unsafe(loadPinnedV97SchemaSql());
+    // database/schema.sql 含显式 BEGIN/COMMIT，连接池 max > 1 时必须通过保留单连接执行。
+    const bootstrap = await db.reserve();
+    try {
+      await bootstrap.unsafe(loadPinnedV97SchemaSql());
+    } finally {
+      bootstrap.release();
+    }
     const [v97Meta] = await db`SELECT version FROM schema_meta WHERE id = 'global'`;
     assert.equal(Number(v97Meta?.version), 97, "起点基线必须为 schema 97");
     const [v97Check] = await db`
       SELECT
-        to_regclass('public.shared_asset_version_classifications') AS classifications,
-        to_regclass('public.shared_asset_uploads') AS uploads,
-        to_regclass('public.project_knowledge_human_reviews') AS human_reviews`;
+        to_regclass('public.shared_asset_version_classifications')::text AS classifications,
+        to_regclass('public.shared_asset_uploads')::text AS uploads,
+        to_regclass('public.project_knowledge_human_reviews')::text AS human_reviews`;
     assert.equal(v97Check?.classifications, "shared_asset_version_classifications");
     assert.equal(v97Check?.uploads, "shared_asset_uploads");
     assert.equal(v97Check?.human_reviews, null, "v97 基线不得预先存在 project_knowledge_human_reviews");
@@ -269,7 +275,7 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
     assert.deepEqual(preview.plan.droppedTables, []);
     assert.deepEqual(preview.plan.newTables, ["project_knowledge_human_reviews"]);
     assert.deepEqual(await captureHistory(db), history, "plan 预览不得改写 v97 历史记录");
-    const [afterPlan] = await db`SELECT to_regclass('public.project_knowledge_human_reviews') AS human_reviews`;
+    const [afterPlan] = await db`SELECT to_regclass('public.project_knowledge_human_reviews')::text AS human_reviews`;
     assert.equal(afterPlan?.human_reviews, null);
 
     // 4. 执行受控重建 apply 并生成真实 PGDMP 备份。
@@ -296,7 +302,7 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
     }
     const [v98Meta] = await db`SELECT version FROM schema_meta WHERE id = 'global'`;
     assert.equal(Number(v98Meta?.version), SCHEMA_VERSION);
-    const [afterApply] = await db`SELECT to_regclass('public.project_knowledge_human_reviews') AS human_reviews`;
+    const [afterApply] = await db`SELECT to_regclass('public.project_knowledge_human_reviews')::text AS human_reviews`;
     assert.equal(afterApply?.human_reviews, "project_knowledge_human_reviews");
     assert.deepEqual(await captureHistory(db), history, "v97→v98 重建必须逐行保留共享资产分类、原件引用与知识记录");
     assert.deepEqual(await store.get(assetBlobUri), assetBytes);
@@ -318,7 +324,7 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
     try {
       const [restoredMeta] = await restored`SELECT version FROM schema_meta WHERE id = 'global'`;
       assert.equal(Number(restoredMeta?.version), 97, "独立恢复备份必须还原到 schema 97");
-      const [restoredTable] = await restored`SELECT to_regclass('public.project_knowledge_human_reviews') AS human_reviews`;
+      const [restoredTable] = await restored`SELECT to_regclass('public.project_knowledge_human_reviews')::text AS human_reviews`;
       assert.equal(restoredTable?.human_reviews, null, "v97 备份不得包含 v98 新表");
       assert.deepEqual(await captureHistory(restored), history, "独立备份恢复必须完整还原 v97 历史记录");
     } finally {
