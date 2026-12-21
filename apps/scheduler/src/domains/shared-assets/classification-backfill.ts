@@ -56,21 +56,49 @@ export async function backfillAssetClassifications(signal: AbortSignal) {
   return skipped;
 }
 
-// 维护门打开时执行一次。临时失败只重试未完成的条目，不阻塞服务启动或用户上传。
+let wake: (() => void) | undefined;
+
+// 只在新版本提交后唤醒。待补算状态来自数据库，维护暂停或进程重启不会丢失。
+export function requestAssetClassificationBackfill() {
+  wake?.();
+}
+
 export function startAssetClassificationBackfill() {
   const controller = new AbortController();
-  let retry: ReturnType<typeof setTimeout> | undefined;
-  async function run(last: boolean) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let running = false;
+  let requested = false;
+  function schedule(retry: boolean) {
+    clearTimeout(timer);
+    timer = setTimeout(() => void run(retry), retry ? 30_000 : 500).unref();
+  }
+  function request() {
+    if (requested) return;
+    requested = true;
+    if (!running) schedule(false);
+  }
+  async function run(retry: boolean) {
+    running = true;
+    requested = false;
+    let incomplete = true;
     try {
       const skipped = await backfillAssetClassifications(controller.signal);
-      if (!skipped || controller.signal.aborted) return;
-      console.warn("[共享资产] 本轮有 %d 个版本尚不能完成分类", skipped);
+      incomplete = skipped > 0;
+      if (skipped && !controller.signal.aborted) console.warn("[共享资产] 本轮有 %d 个版本尚不能完成分类", skipped);
     } catch {
-      if (controller.signal.aborted) return;
-      console.warn("[共享资产] 存量分类暂不可用，现有文件仍可按名称查找");
+      if (!controller.signal.aborted) console.warn("[共享资产] 存量分类暂不可用，现有文件仍可按名称查找");
     }
-    if (!last) retry = setTimeout(() => void run(true), 30_000);
+    running = false;
+    if (controller.signal.aborted) return;
+    // 合并同一批上传的请求。扫描中又有新版本时重查，单轮故障只重试一次。
+    if (requested) schedule(false);
+    else if (incomplete && !retry) schedule(true);
   }
+  wake = request;
   void run(false);
-  return () => { controller.abort(); clearTimeout(retry); };
+  return () => {
+    if (wake === request) wake = undefined;
+    controller.abort();
+    clearTimeout(timer);
+  };
 }

@@ -267,7 +267,7 @@ if (!testDatabaseUrl) {
         assert.deepEqual(sample.classification.domains, []);
         const exactMobile = (await filter("domains=mobile")).json();
         assert.equal(exactMobile.items.length, 0);
-        assert.deepEqual(exactMobile.counts, { exact: 0, suggested: 1, domains: {}, kinds: {}, platforms: {} });
+        assert.deepEqual(exactMobile.counts, { exact: 0, suggested: 1, pending: 0, domains: {}, kinds: {}, platforms: {} });
         assert.equal((await filter("query=mobile.xml&unclassified=domains")).json().items[0].id, sample.id);
         assert.equal((await filter("domains=mobile&match=suggested")).json().items[0].id, sample.id);
         const decision = (revision: number, add: string[], remove: string[]) => app.inject({
@@ -279,7 +279,7 @@ if (!testDatabaseUrl) {
         assert.equal((await decision(1, ["mobile"], [])).statusCode, 200);
         const acceptedMobile = (await filter("domains=mobile")).json();
         assert.equal(acceptedMobile.items[0].id, sample.id);
-        assert.deepEqual(acceptedMobile.counts, { exact: 1, suggested: 0, domains: { mobile: 1 }, kinds: {}, platforms: {} });
+        assert.deepEqual(acceptedMobile.counts, { exact: 1, suggested: 0, pending: 0, domains: { mobile: 1 }, kinds: {}, platforms: {} });
         assert.equal((await filter("domains=mobile&match=suggested")).json().items.length, 0);
         assert.equal((await filter("query=mobile.xml&unclassified=domains")).json().items.length, 0);
         assert.equal((await decision(2, [], ["mobile"])).statusCode, 200);
@@ -318,10 +318,10 @@ if (!testDatabaseUrl) {
         }
         const emptyPage = (await filter("domains=web&domains=mobile&offset=1")).json();
         assert.deepEqual(emptyPage.items, []);
-        assert.deepEqual(emptyPage.counts, { exact: 1, suggested: 0, domains: { web: 1, mobile: 1 }, kinds: {}, platforms: { ios: 1 } });
+        assert.deepEqual(emptyPage.counts, { exact: 1, suggested: 0, pending: 0, domains: { web: 1, mobile: 1 }, kinds: {}, platforms: { ios: 1 } });
         const mixed = (await filter("domains=web&kinds=api")).json();
         assert.equal(mixed.items.length, 0);
-        assert.deepEqual(mixed.counts, { exact: 0, suggested: 1, domains: {}, kinds: {}, platforms: {} });
+        assert.deepEqual(mixed.counts, { exact: 0, suggested: 1, pending: 0, domains: {}, kinds: {}, platforms: {} });
         assert.equal((await filter("domains=web&match=suggested")).json().items.length, 0);
         await sql`UPDATE shared_asset_version_classifications SET rule_revision=0 WHERE version_id=${sample.version_id}`;
         await backfill();
@@ -345,8 +345,8 @@ if (!testDatabaseUrl) {
           headers: uploadHeaders, payload: apiDoc });
         assert.equal(findingCopy.statusCode, 201);
         const findingDirectory = await app.inject({ method: "GET", url: `/findings/${findingId}/shared-assets?kinds=api&match=suggested`, headers: auth });
-        assert.deepEqual(findingDirectory.json().counts, { exact: 0, suggested: 1, domains: {}, kinds: {}, platforms: {} });
-        assert.deepEqual((await filter("kinds=api")).json().counts, { exact: 0, suggested: 1, domains: {}, kinds: {}, platforms: {} });
+        assert.deepEqual(findingDirectory.json().counts, { exact: 0, suggested: 1, pending: 0, domains: {}, kinds: {}, platforms: {} });
+        assert.deepEqual((await filter("kinds=api")).json().counts, { exact: 0, suggested: 1, pending: 0, domains: {}, kinds: {}, platforms: {} });
         assert.deepEqual(findingDirectory.json().items.map((a: { id: string }) => a.id), [findingCopy.json().id]);
         const platform = platformUpload.json();
         const platformEdit = { method: "PATCH" as const, url: `/shared-assets/${platform.id}/classification`, payload: {
@@ -571,7 +571,7 @@ if (!testDatabaseUrl) {
         payload: { expected_version: 1, expected_metadata_etag: afterFirstMeta.metadata_etag, content: "# 第二版正文\n", summary: "第二版摘要" },
       });
       assert.equal(contentPatch.statusCode, 200, contentPatch.payload);
-      const afterContentPatch = contentPatch.json() as { current_version: number; metadata_etag: string };
+      const afterContentPatch = contentPatch.json() as { current_version: number; version_id: string; metadata_etag: string };
       assert.equal(afterContentPatch.current_version, 2);
       assert.notEqual(afterContentPatch.metadata_etag, afterFirstMeta.metadata_etag);
       assert.equal((await sql`SELECT count(*)::int AS count FROM shared_asset_versions WHERE asset_id=${editable.id}`)[0].count, 2);
@@ -624,7 +624,7 @@ if (!testDatabaseUrl) {
         const failedDelete = await app.inject({
           method: "DELETE",
           url: `/shared-assets/${editable.id}`,
-          headers: { authorization: `Bearer ${token.plaintext}` },
+          headers: { authorization: `Bearer ${token.plaintext}`, "x-expected-version-id": afterContentPatch.version_id },
         });
         assert.equal(failedDelete.statusCode, 500, failedDelete.payload);
         assert.equal(failedDelete.json().error, "shared_asset_persistence_failed");
@@ -642,10 +642,11 @@ if (!testDatabaseUrl) {
       const cleanDelete = await app.inject({
         method: "DELETE",
         url: `/shared-assets/${editable.id}`,
-        headers: { authorization: `Bearer ${token.plaintext}` },
+        headers: { authorization: `Bearer ${token.plaintext}`, "x-expected-version-id": afterContentPatch.version_id },
       });
       assert.equal(cleanDelete.statusCode, 200, cleanDelete.payload);
       assert.equal(cleanDelete.json().mode, "deleted");
+      assert.equal(cleanDelete.json().version_id, afterContentPatch.version_id);
       assert.equal((await sql`SELECT count(*)::int AS count FROM shared_assets WHERE id=${editable.id}`)[0].count, 0);
       assert.equal((await sql`SELECT count(*)::int AS count FROM audit_logs WHERE resource_id=${editable.id} AND action='shared_asset.delete'`)[0].count, 1);
 

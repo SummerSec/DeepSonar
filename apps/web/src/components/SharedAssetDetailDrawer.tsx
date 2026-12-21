@@ -112,7 +112,7 @@ export function SharedAssetDetailDrawer({
     setDeleting(true);
     setError(null);
     try {
-      const result = await api.deleteSharedAsset(asset.id);
+      const result = await api.deleteSharedAsset(asset);
       onDeleted(result);
     } catch (err) {
       if (err instanceof AssetReadError) {

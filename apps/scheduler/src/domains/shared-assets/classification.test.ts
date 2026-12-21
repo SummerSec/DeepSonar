@@ -61,6 +61,9 @@ test("逐维度更正保留自动依据，删除排除值后使用当前自动�
   });
   assert.deepEqual(effectiveSelection(observed, {}).domains, []);
   assert.deepEqual(effectiveSelection(observed, {}).suggestions.domains, ["web"]);
+  assert.deepEqual(effectiveSelection(observed, change, 0), {
+    domains: ["iot"], kinds: [], platforms: [], suggestions: { domains: [], kinds: [], platforms: [] },
+  });
   assert.deepEqual(classificationDetail(undefined).revision, 0);
   for (const invalid of [{}, { domains: { add: ["web", "web"], remove: [] } },
     { domains: { add: ["web"], remove: ["web"] } }, { format: null }, { kinds: { add: ["web"], remove: [] } }]) {
@@ -76,6 +79,9 @@ test("三类目录声明相同的多值筛选，编辑请求明确区分文件�
     }> }> };
     post: { parameters: { name: string; required: boolean; in: string }[]; requestBody: { content: Record<string, unknown> } };
     patch: { requestBody: { content: Record<string, { schema: { required: string[] } }> } };
+    delete?: { parameters: { name: string; required: boolean; in: string }[]; responses: Record<string, { content: Record<string, {
+      schema: { required: string[] };
+    }> }> };
   }> };
   for (const path of ["/projects/{id}/shared-assets", "/findings/{id}/shared-assets", "/platform/shared-assets"]) {
     const names = paths[path].get.parameters.map((p) => p.name);
@@ -85,7 +91,7 @@ test("三类目录声明相同的多值筛选，编辑请求明确区分文件�
     assert.ok(listing.required.includes("result_revision"));
     assert.equal(listing.properties.result_revision.type, "string");
     assert.equal(listing.properties.result_revision.pattern, "^[0-9a-f]{64}$");
-    assert.deepEqual(listing.properties.counts.required, ["exact", "suggested", "domains", "kinds", "platforms"]);
+    assert.deepEqual(listing.properties.counts.required, ["exact", "suggested", "pending", "domains", "kinds", "platforms"]);
     const required = paths[path].post.parameters.filter((p) => p.in === "header" && p.required);
     assert.deepEqual(required.map((p) => p.name), ["X-Asset-Key"]);
   }
@@ -99,4 +105,8 @@ test("三类目录声明相同的多值筛选，编辑请求明确区分文件�
   const upload = paths["/shared-assets/{id}/versions"].post;
   assert.deepEqual(Object.keys(upload.requestBody.content), ["application/octet-stream"]);
   assert.deepEqual(upload.parameters.filter((p) => p.in === "header" && p.required).map((p) => p.name), ["X-Expected-Version"]);
+  const remove = paths["/shared-assets/{id}"].delete;
+  assert.ok(remove);
+  assert.deepEqual(remove.parameters.filter((p) => p.in === "header" && p.required).map((p) => p.name), ["X-Expected-Version-Id"]);
+  assert.ok(remove.responses["200"].content["application/json"].schema.required.includes("version_id"));
 });

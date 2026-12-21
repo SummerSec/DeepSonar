@@ -327,6 +327,7 @@ export interface SharedAssetDeleteResult {
   deleted: true;
   mode: "deleted" | "archived";
   id: string;
+  version_id: string;
   reason: string | null;
 }
 
@@ -2947,15 +2948,38 @@ export const api = {
     return preview;
   },
   updateSharedAsset: (id: string, body: SharedAssetUpdateBody) => send<SharedAsset>("PATCH", `/shared-assets/${id}`, body),
-  deleteSharedAsset: async (id: string) => {
-    try {
-      return await send<SharedAssetDeleteResult>("DELETE", `/shared-assets/${id}`);
-    } catch (err) {
-      if (err instanceof ApiRequestError && err.serverMessage === "asset_quarantined") {
+  deleteSharedAsset: async ({ id, version_id }: Pick<SharedAsset, "id" | "version_id">) => {
+    const res = await fetch(`/api/shared-assets/${id}`, {
+      method: "DELETE",
+      headers: { ...authHeaders(), "x-expected-version-id": version_id },
+    });
+    if (!res.ok) {
+      let errorBody: ApiErrorBody | null = null;
+      try {
+        errorBody = (await res.json()) as ApiErrorBody;
+      } catch {
+        /* ignore non-JSON error body */
+      }
+      const serverMessage = errorBody?.error;
+      if (serverMessage === "asset_quarantined") {
         throw new AssetReadError("文件已隔离，无法删除。", "refresh");
       }
-      throw err;
+      if (serverMessage === "asset_version_conflict") {
+        throw new AssetReadError("文件已更新，请刷新目录后重新确认删除。", "refresh");
+      }
+      throw new ApiRequestError({
+        method: "DELETE",
+        path: `/shared-assets/${id}`,
+        status: res.status,
+        serverMessage: serverMessage ?? `HTTP ${res.status}`,
+      });
     }
+    const result = (await res.json()) as SharedAssetDeleteResult;
+    if (result?.deleted !== true || result.id !== id || result.version_id !== version_id ||
+        (result.mode !== "deleted" && result.mode !== "archived")) {
+      throw new Error("无法确认这份文件的删除结果。");
+    }
+    return result;
   },
   archiveSharedAsset: (id: string) => send<SharedAsset>("POST", `/shared-assets/${id}/archive`),
   downloadSharedAsset: async (asset: SharedAsset) => {

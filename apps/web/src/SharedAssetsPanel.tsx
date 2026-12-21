@@ -200,7 +200,7 @@ export function SharedAssetsPanel({ projectId }: { projectId: string | null }) {
   const handleDeleteAsset = async (asset: SharedAsset) => {
     setBusy(true); setError(null); setNotice(null);
     try {
-      const res: SharedAssetDeleteResult = await api.deleteSharedAsset(asset.id);
+      const res: SharedAssetDeleteResult = await api.deleteSharedAsset(asset);
       setPendingDeleteId(null);
       if (selected?.asset.id === asset.id) setSelected(null);
       setNotice(res.mode === "archived" ? (res.reason ?? "已转为归档并移出活跃列表。") : `已删除 ${asset.logical_key}。`);
