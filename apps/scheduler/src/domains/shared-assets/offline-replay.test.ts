@@ -525,3 +525,40 @@ test("缺陷检测验证: 漏报必需输入、静默错版、误放行、隔离
   assert.ok(leakAudit.leaked_version_ids.includes("ver-maker-claim-1"));
   assert.ok(leakAudit.violations.includes("asset_free_mode_granted_request_assets"));
 });
+
+test("离线重放支持 harmony 平台筛选与 HarmonyOS 偏好命中 Top-5", () => {
+  const harmonyAsset = asset({
+    version_id: "ver-harmony-hap-1",
+    key: "builds/shop-harmony.hap",
+    sha256: sha("9"),
+    bytes: 12_000_000,
+    classification: { domains: ["mobile"], kinds: ["package"], platforms: ["harmony"] },
+  });
+  const androidAsset = asset({
+    version_id: "ver-android-apk-2",
+    key: "builds/shop-android.apk",
+    sha256: sha("c"),
+    bytes: 15_000_000,
+    classification: { domains: ["mobile"], kinds: ["package"], platforms: ["android"] },
+  });
+
+  const report = runOfflineReplayComparison([
+    {
+      sample_id: "harmony-platform-ranking",
+      scope: PROJECT_SCOPE,
+      catalog_assets: [androidAsset, harmonyAsset],
+      isolation_mode: "standard",
+      filter: { platforms: ["harmony"] },
+      prefer: { platforms: ["HarmonyOS"] },
+      ground_truth: {
+        expected_required_versions: [],
+        relevant_version_ids: ["ver-harmony-hap-1"],
+      },
+    },
+  ]);
+
+  assert.equal(report.ranking_quality.status, "evaluated");
+  assert.equal(report.ranking_quality.top5_hit_count, 1);
+  assert.equal(report.ranking_quality.top5_hit_rate, 1);
+  assert.equal(report.invariants.overall_status, "passed");
+});

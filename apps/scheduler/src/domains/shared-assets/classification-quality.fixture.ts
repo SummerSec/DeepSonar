@@ -77,6 +77,8 @@ export async function classificationSamples() {
   map("归档说明", "边界", await directory("docs/AndroidManifest.xml", "docs/readme.md"), [], [], []);
   map("轨迹共用函数", "归属", "export function label(n) { return '第' + n + '站' }",
     ["web", "mobile", "desktop"], ["source"], ["android", "ios"]);
+  map("鸿蒙定位说明", "归属", "# 鸿蒙步行导航\n\n使用城市地图服务接口。", ["mobile"], ["document"], ["harmony"]);
+  map("鸿蒙术语对照", "边界", "HarmonyOS 与 OpenHarmony 界面文案对照表。", [], ["document"], []);
 
   const note = collection("留出", "笔记", "手帐");
   note("便签入口", "结构", "[Desktop Entry]\nType=Application\nName=便签\nExec=memo", ["desktop"], ["config"], null);
