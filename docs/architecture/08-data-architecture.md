@@ -1,7 +1,7 @@
 # 08 数据架构与真相流
 
 > 状态：**as-built**（#741）。说明 schema 基线、核心实体、三类真相流和状态机；列定义以 `database/schema.sql` 与代码为准。
-> 同步日期：2026-12-20
+> 同步日期：2026-12-21
 
 先查数据库基线和实体关系，再按状态机定位写入方。运行过程、审计记录和原始证据的用途见[三类真相流](#三类真相流)。
 
@@ -36,7 +36,7 @@
 | `events`、`event_dedup`、`job_event_rate_limits` | 语义事件、Job 序列和 durable 限流 | event id、Job sequence 和事件 dedup 约束重复；原始运行流不进入 events |
 | `artifacts`、`artifact_claims`、`artifact_evidence`、`artifact_relations` | 版本化内部写入真相 | claim/evidence polarity 和 relation 类型结构化保存，旧版本可追溯 |
 | `findings`、`finding_verification_rounds` | Finding 处置和 Verify 门 | `verify_status` 与人的 `disposition` 分离；`disposition=duplicate` 时 `duplicate_of` 必填并由复合外键约束同 project（#1206）；round 保存 eligibility/evidence/rework 状态 |
-| `finding_research_runs` 及 cluster/anchor/priority 表 | Research 语义结果与运行审计 | batch 有界、输入幂等；失败不回滚主 Finding/Report |
+| `finding_research_runs` 及 cluster/anchor/priority 表 | Research 语义结果与运行审计 | batch 有界、输入幂等；失败不回滚主 Finding/Report；显式项目级重聚类（#1725）在项目 advisory lock 内仅更新研究表、保留每条成员真实 `canvas_id` 并清理孤立 cluster，绝不修改 `findings` |
 | `project_finding_identity_sources`、`project_finding_identity_source_revisions` | 每个 Finding 的操作员见证身份来源及不可变 revision | 只接受已知身份字段的 SHA-256 digest；revision 只追加，source 当前指针可撤销 |
 | `project_finding_identity_mappings` | Finding 字段到已登记身份来源的显式绑定 | source revision、mapping version、项目/Finding 外键及 CAS；撤销和来源变化在当前读时失效 |
 | `project_finding_relation_*` | Scheduler 所有、可重建的跨 Finding 强关系计算与来源检查点 | generation、source/identity fingerprint、rule version、read 状态和质量门；`published` 物理保持关闭 |
