@@ -85,7 +85,34 @@ if (!testDatabaseUrl) {
 
       const platformUpload = await app.inject({ method: "POST", url: "/platform/shared-assets", headers: { authorization: "Bearer issue41-admin", "content-type": "application/octet-stream", "x-asset-key": "docs/baseline.md", "x-asset-content-type": "text/markdown" }, payload: Buffer.from("baseline") });
       assert.equal(platformUpload.statusCode, 201, platformUpload.payload);
-      await app.inject({ method: "PATCH", url: `/projects/${projectId}/shared-assets/policy`, headers: { authorization: `Bearer ${token.plaintext}`, "content-type": "application/json" }, payload: { platform_enabled: true } });
+      await t.test("平台文件策略未设置及多次保存后，读写均返回整数修订号", async () => {
+        const url = `/projects/${projectId}/shared-assets/policy`;
+        const auth = { authorization: headers.authorization };
+        const read = async () => {
+          const response = await app.inject({ method: "GET", url, headers: auth });
+          assert.equal(response.statusCode, 200, response.payload);
+          return response.json();
+        };
+        const projectFile = async () => {
+          const page = await app.inject({ method: "GET", url: `/projects/${projectId}/shared-assets?query=tree%2Fleaf.md`, headers: auth });
+          assert.equal(page.statusCode, 200, page.payload);
+          assert.equal(page.json().items[0].version_id, parentTarget.json().version_id);
+          return page.json().items[0].classification;
+        };
+        assert.deepEqual(await read(), { project_id: projectId, platform_enabled: false, revision: 0 });
+        const original = await projectFile();
+        assert.equal(original.pending, false);
+        for (const [index, enabled] of [true, false, true].entries()) {
+          const response = await app.inject({ method: "PATCH", url, headers: auth, payload: { platform_enabled: enabled } });
+          assert.equal(response.statusCode, 200, response.payload);
+          const saved = response.json();
+          assert.equal(saved.revision, index + 1);
+          assert.equal(saved.platform_enabled, enabled);
+          assert.equal(saved.project_id, projectId);
+          assert.deepEqual(await read(), saved);
+          assert.deepEqual(await projectFile(), original, "平台文件设置不得影响项目文件分类");
+        }
+      });
       await coreModule.assertJobCanPublishSharedAsset(agentJobId, "issue41-agent-sandbox");
 
       const relatedJob = await coreModule.createJob({
