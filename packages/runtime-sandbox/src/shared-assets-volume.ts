@@ -4,6 +4,19 @@ import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { SHARED_ASSETS_JOB_LABEL, SHARED_ASSETS_VOLUME_LABEL, assertSharedAssetsVolumeOwnership } from "./runtime-shared.js";
+import {
+  OnDemandPublishError,
+  SHARED_ASSETS_PUBLISHED_SUBDIR,
+  evaluateOnDemandVolumeNeed,
+  initializeOnDemandVolumeLayout,
+  onDemandSharedAssetsVolumeName,
+  publishFrozenAssetOnce,
+  reconcilePendingPublish,
+  type PrePublishCheckResult,
+  type PublishCriticalSectionContext,
+  type PublishFrozenAssetOnceResult,
+  type ReconcilePendingPublishResult,
+} from "./shared-assets-on-demand-volume.js";
 
 const JOB_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MANAGED_VOLUME_NAME_RE = /^deepsonar-assets-g([0-9a-f]{32})$/;
@@ -223,11 +236,51 @@ async function sleep(delayMs: number): Promise<void> {
 export interface SharedAssetVolumeFile {
   sourcePath: string;
   relativePath: string;
+  /** 可选：提供版本与摘要时经 publishFrozenAssetOnce 落盘并写入宿主归属链，保证与运行期对账语义统一。 */
+  versionId?: string;
+  sha256?: string;
+  byteLength?: number;
 }
 
-type AssertCurrent = () => Promise<void>;
-interface PreparationInput {
+export interface SharedAssetOnDemandPublishInput {
   jobId: string;
+  attemptId: string;
+  generation: string;
+  allocationReceipt?: string;
+  versionId: string;
+  relativePath: string;
+  expectedSha256: string;
+  expectedByteLength: number;
+  sourcePath: string;
+  verifyBeforePublish: (context: PublishCriticalSectionContext) => Promise<PrePublishCheckResult> | PrePublishCheckResult;
+}
+
+export interface SharedAssetOnDemandReconcileInput {
+  jobId: string;
+  attemptId: string;
+  generation: string;
+  allocationReceipt?: string;
+  versionId: string;
+  relativePath: string;
+  expectedSha256: string;
+  expectedByteLength: number;
+}
+
+export type SharedAssetVolumeRootResolver = (input: {
+  volumeName: string;
+  jobId: string;
+  generation: string;
+}) => Promise<string | null> | string | null;
+
+type AssertCurrent = () => Promise<void>;
+export interface PreparationInput {
+  jobId: string;
+  attemptId?: string;
+  /** 冻结候选总数（含未初始交付项）；无候选且无初始文件时严禁建空卷。 */
+  candidateCount?: number;
+  /** 是否允许运行中按需补取；为 true 且 candidateCount > 0 时，即使 files 为空也须建立发布子树卷。 */
+  onDemandEnabled?: boolean;
+  /** 仅包含初始必需交付文件（已删除旧全量预挂载）。 */
   files: SharedAssetVolumeFile[];
   catalog: unknown;
   generation?: string;
@@ -250,6 +303,8 @@ export interface ManagedSharedAssetVolume {
 
 export interface SharedAssetsVolumeManager {
   prepare(input: PreparationInput): Promise<string | null>;
+  publishOnDemand(input: SharedAssetOnDemandPublishInput): Promise<PublishFrozenAssetOnceResult>;
+  reconcileOnDemand(input: SharedAssetOnDemandReconcileInput): Promise<ReconcilePendingPublishResult>;
   removeForJob(jobId: string, expectedGeneration?: string, assertCurrent?: AssertCurrent, allocationReceipt?: string): Promise<void>;
   listManaged(): Promise<ManagedSharedAssetVolume[]>;
 }
@@ -346,6 +401,21 @@ export function assertSharedAssetManifestPaths(relativePaths: readonly string[])
 
 export class NoopSharedAssetsVolumeManager implements SharedAssetsVolumeManager {
   async prepare(): Promise<null> { return null; }
+  async publishOnDemand(): Promise<PublishFrozenAssetOnceResult> {
+    throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "noop shared assets volume manager does not support on-demand publishing");
+  }
+  async reconcileOnDemand(input: SharedAssetOnDemandReconcileInput): Promise<ReconcilePendingPublishResult> {
+    return reconcilePendingPublish({
+      volumeRoot: undefined,
+      jobId: input.jobId,
+      attemptId: input.attemptId,
+      expectedVolumeGeneration: input.generation,
+      versionId: input.versionId,
+      relativePath: input.relativePath,
+      expectedSha256: input.expectedSha256,
+      expectedByteLength: input.expectedByteLength,
+    });
+  }
   async removeForJob(): Promise<void> {}
   async listManaged(): Promise<Array<{ volumeName: string; jobId: string; createdAt?: string }>> { return []; }
 }
@@ -357,6 +427,7 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
     private readonly wait: Sleep = sleep,
     // 批量拷贝单独超时：沿用控制类的 60 秒窗口会把大资产拷成一次 SIGTERM，错误只剩退出码 143。
     private readonly executeCopy: DockerCommand = dockerCopy,
+    private readonly volumeRootResolver?: SharedAssetVolumeRootResolver,
   ) {
     if (!IMMUTABLE_OCI_REF_RE.test(helperImage)) {
       throw new Error("共享资产 helper 镜像必须是带小写 sha256 digest 的不可变 OCI 引用");
@@ -364,11 +435,17 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
   }
 
   async prepare(input: PreparationInput): Promise<string | null> {
-    if (input.files.length === 0) return null;
+    const decision = evaluateOnDemandVolumeNeed({
+      candidateCount: input.candidateCount ?? input.files.length,
+      initialFileCount: input.files.length,
+      onDemandEnabled: input.onDemandEnabled ?? false,
+    });
+    if (!decision.createVolume) return null;
     const generation = (input.generation ?? randomUUID()).toLowerCase();
-    const name = volumeName(generation);
+    const name = onDemandSharedAssetsVolumeName(generation);
     managedSharedAssetsVolumeName(input.jobId); // Validate Job identity without using it as a Docker resource name.
     const canonicalJobId = input.jobId.toLowerCase();
+    const attemptId = input.attemptId?.trim() || undefined;
     const receipt = input.allocationReceipt;
     if (receipt !== undefined) assertValidAllocationReceipt(receipt);
     const helper = helperName(generation);
@@ -381,7 +458,7 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
       "--label", `${SHARED_ASSETS_GENERATION_LABEL}=${generation}`,
     ];
     if (receipt !== undefined) labels.push("--label", `${ALLOCATION_RECEIPT_LABEL}=${receipt}`);
-    // Stage bytes before creating a volume that a helper could implicitly recreate.
+    // Stage bytes in isolated published/ + staging/ + host-meta/ layout before creating the volume.
     const staging = await mkdtemp(path.join(os.tmpdir(), "deepsonar-assets-"));
     let helperCleanupRequired = false;
     let volumeCleanupRequired = false;
@@ -390,13 +467,34 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
     let cleanupFailed = false;
     let cleanupError: unknown;
     try {
+      const layout = await initializeOnDemandVolumeLayout({
+        volumeRoot: staging,
+        jobId: canonicalJobId,
+        ...(attemptId ? { attemptId } : {}),
+        volumeGeneration: generation,
+      });
       for (const file of input.files) {
         const relative = safeRelativePath(file.relativePath);
-        const target = path.join(staging, ...relative.split("/"));
+        if (file.versionId && file.sha256 && typeof file.byteLength === "number" && attemptId) {
+          await publishFrozenAssetOnce({
+            volumeRoot: staging,
+            jobId: canonicalJobId,
+            attemptId,
+            volumeGeneration: generation,
+            versionId: file.versionId,
+            relativePath: relative,
+            expectedSha256: file.sha256,
+            expectedByteLength: file.byteLength,
+            source: { kind: "file", sourcePath: file.sourcePath },
+            verifyBeforePublish: () => ({ ok: true }),
+          });
+          continue;
+        }
+        const target = path.join(layout.publishedDir, ...relative.split("/"));
         await mkdir(path.dirname(target), { recursive: true });
         await cp(file.sourcePath, target, { force: false, errorOnExist: true });
       }
-      await writeFile(path.join(staging, "catalog.json"), `${JSON.stringify(input.catalog, null, 2)}\n`, { flag: "wx" });
+      await writeFile(path.join(layout.publishedDir, "catalog.json"), `${JSON.stringify(input.catalog, null, 2)}\n`, { flag: "wx" });
       await permit?.();
       volumeCleanupRequired = true; // A timed-out create can still have created our labeled volume.
       await this.executeDocker("volume", "create", "--driver", "local", ...labels, name);
@@ -465,6 +563,109 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
     if (primaryFailed) throw primaryError;
     if (cleanupFailed) throw cleanupError;
     return name;
+  }
+
+  /**
+   * 按需单文件首次原子发布到已存在的受管卷 `published/` 子树：
+   * 先验 Docker daemon 卷归属与代际，再通过宿主机卷根委托 `publishFrozenAssetOnce` 执行
+   * `staging/` 校验 + 短临界区复核 + 硬链接不可覆盖发布；无法证实宿主机卷根时 fail closed。
+   */
+  async publishOnDemand(input: SharedAssetOnDemandPublishInput): Promise<PublishFrozenAssetOnceResult> {
+    const canonicalJobId = input.jobId.toLowerCase();
+    const canonicalGeneration = input.generation.toLowerCase();
+    const name = onDemandSharedAssetsVolumeName(canonicalGeneration);
+    if (input.allocationReceipt !== undefined) assertValidAllocationReceipt(input.allocationReceipt);
+    let inspected: Record<string, unknown> | null;
+    try {
+      inspected = await this.inspectOwnedVolume(name, canonicalJobId, canonicalGeneration, input.allocationReceipt);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const code = msg.includes("generation") ? "VOLUME_GENERATION_MISMATCH" : "VOLUME_OWNERSHIP_MISMATCH";
+      throw new OnDemandPublishError(code, msg, { cause: error });
+    }
+    if (!inspected) {
+      throw new OnDemandPublishError("VOLUME_OWNERSHIP_MISMATCH", `共享资产卷 ${name} 不存在，拒绝按需发布`);
+    }
+    const resolvedRoot = await this.resolveHostVolumeRoot(name, canonicalJobId, canonicalGeneration, inspected);
+    if (!resolvedRoot) {
+      throw new OnDemandPublishError(
+        "VOLUME_LAYOUT_INVALID",
+        `Docker 共享资产卷 ${name} 缺少宿主机可访问卷根，无法证明同文件系统 ${SHARED_ASSETS_PUBLISHED_SUBDIR}/ 原子发布边界（拒绝回退全量预挂载或可写工作区）`,
+      );
+    }
+    return publishFrozenAssetOnce({
+      volumeRoot: resolvedRoot,
+      jobId: canonicalJobId,
+      attemptId: input.attemptId,
+      volumeGeneration: canonicalGeneration,
+      versionId: input.versionId,
+      relativePath: input.relativePath,
+      expectedSha256: input.expectedSha256,
+      expectedByteLength: input.expectedByteLength,
+      source: { kind: "file", sourcePath: input.sourcePath },
+      verifyBeforePublish: input.verifyBeforePublish,
+    });
+  }
+
+  /** 对未确认的 `effect_pending` / `unknown` 交付执行只读对账（绝不自动重放）。 */
+  async reconcileOnDemand(input: SharedAssetOnDemandReconcileInput): Promise<ReconcilePendingPublishResult> {
+    const canonicalJobId = input.jobId.toLowerCase();
+    const canonicalGeneration = input.generation.toLowerCase();
+    const name = onDemandSharedAssetsVolumeName(canonicalGeneration);
+    let inspected: Record<string, unknown> | null;
+    try {
+      inspected = await this.inspectOwnedVolume(name, canonicalJobId, canonicalGeneration, input.allocationReceipt);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return {
+        status: "unknown",
+        canSettleDelivered: false,
+        autoReplayAllowed: false,
+        reason: msg.includes("generation") ? "volume_generation_mismatch" : "volume_ownership_mismatch",
+        volumeGeneration: canonicalGeneration,
+        relativePath: input.relativePath,
+      };
+    }
+    if (!inspected) {
+      return reconcilePendingPublish({
+        jobId: canonicalJobId,
+        attemptId: input.attemptId,
+        expectedVolumeGeneration: canonicalGeneration,
+        volumeConfirmedAbsent: true,
+        versionId: input.versionId,
+        relativePath: input.relativePath,
+        expectedSha256: input.expectedSha256,
+        expectedByteLength: input.expectedByteLength,
+      });
+    }
+    const observedGeneration = generationOf(inspected.Labels);
+    const resolvedRoot = await this.resolveHostVolumeRoot(name, canonicalJobId, canonicalGeneration, inspected);
+    return reconcilePendingPublish({
+      volumeRoot: resolvedRoot ?? undefined,
+      jobId: canonicalJobId,
+      attemptId: input.attemptId,
+      expectedVolumeGeneration: canonicalGeneration,
+      observedVolumeGeneration: observedGeneration,
+      versionId: input.versionId,
+      relativePath: input.relativePath,
+      expectedSha256: input.expectedSha256,
+      expectedByteLength: input.expectedByteLength,
+    });
+  }
+
+  private async resolveHostVolumeRoot(
+    name: string,
+    jobId: string,
+    generation: string,
+    inspected: Record<string, unknown>,
+  ): Promise<string | null> {
+    if (this.volumeRootResolver) {
+      const resolved = await this.volumeRootResolver({ volumeName: name, jobId, generation });
+      if (typeof resolved === "string" && path.isAbsolute(resolved)) return resolved;
+      return null;
+    }
+    const mountpoint = inspected.Mountpoint;
+    return typeof mountpoint === "string" && path.isAbsolute(mountpoint) ? mountpoint : null;
   }
 
   /** Scheduler callers must hold the Job lifecycle lock and re-check the Attempt first. */

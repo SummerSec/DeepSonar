@@ -34,7 +34,14 @@ test("Docker shared-assets volume is labeled, mounted read-only, and removed", {
       catalog: { version: 1, readonly: true, assets: [{ key: "fixture.txt" }] },
     });
     assert.equal(volume, expectedName);
-    const { stdout } = await execFileP("docker", ["run", "--pull=never", "--rm", "-v", `${volume}:/workspace/.deepsonar/shared:ro`, "--entrypoint", "/bin/sh", DEFAULT_SHARED_ASSETS_HELPER_IMAGE, "-c", "cat /workspace/.deepsonar/shared/project/fixture.txt; cat /workspace/.deepsonar/shared/catalog.json; if echo changed > /workspace/.deepsonar/shared/project/fixture.txt 2>/dev/null; then exit 91; fi"]);
+    const { stdout } = await execFileP("docker", [
+      "run", "--pull=never", "--rm",
+      "--mount", `type=volume,source=${volume},target=/workspace/.deepsonar/shared,readonly,volume-subpath=published`,
+      "--entrypoint", "/bin/sh",
+      DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
+      "-c",
+      "cat /workspace/.deepsonar/shared/project/fixture.txt; cat /workspace/.deepsonar/shared/catalog.json; if test -e /workspace/.deepsonar/shared/staging || test -e /workspace/.deepsonar/shared/host-meta; then exit 92; fi; if echo changed > /workspace/.deepsonar/shared/project/fixture.txt 2>/dev/null; then exit 91; fi",
+    ]);
     assert.match(stdout, /immutable fixture/);
     assert.match(stdout, /\"readonly\": true/);
     assert.equal((await manager.listManaged()).some((item) => item.jobId === jobId), true);

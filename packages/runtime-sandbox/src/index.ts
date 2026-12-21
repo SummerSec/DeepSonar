@@ -97,8 +97,12 @@ export interface ProvisionFailureDiagnostic {
 }
 
 export interface SharedAssetsMount {
-  /** Must be an opaque Docker named volume created by the trusted host. */
+  /** Must be a Scheduler-owned deepsonar-assets-g* volume/PVC created by the trusted host. */
   volumeName: string;
+  /** Mandatory published subtree mounted read-only; volume root mounting is forbidden. */
+  subPath: "published";
+  /** Volume generation UUID bound to the owning Attempt. */
+  generation?: string;
 }
 
 export interface WorkspaceSnapshotMount {
@@ -229,6 +233,7 @@ export {
   openSandboxDockerContainerName,
   requireOpenSandboxLimits,
   resolveOpenSandboxReadyTimeoutSeconds,
+  sharedAssetsPublishedSubtreeProbeCommand,
 } from "./opensandbox.js";
 export {
   TRANSIENT_UPLOAD_RE,
@@ -307,7 +312,6 @@ export {
   SHARED_ASSETS_VOLUME_LABEL,
   WORKSPACE_RESERVED_ROOTS,
   assertReadableWorkspacePath,
-  assertSharedAssetsContainerMount,
   assertSharedAssetsGuestMount,
   assertSharedAssetsVolumeOwnership,
   bindProvisionAbortSignal,
@@ -322,7 +326,6 @@ export {
   RUNTIME_MANUAL_LABEL,
   RUNTIME_MANUAL_ROOT_PATH,
   validateRuntimeManualPair,
-  sharedAssetsVolumeBinds,
   terminalShellCommand,
   writeTerminalInput,
 } from "./runtime-shared.js";
@@ -342,8 +345,63 @@ export {
 export type { DeepSonarContainer } from "./runtime-docker.js";
 export type { RealAgentResult, RealAgentSpec, ReasoningEffort, RuntimeErrorDetails, SemanticToolState } from "./runtime-agent.js";
 export { DEFAULT_SHARED_ASSETS_HELPER_IMAGE, DockerSharedAssetsVolumeManager, NoopSharedAssetsVolumeManager, managedSharedAssetsVolumeName } from "./shared-assets-volume.js";
-export type { ManagedSharedAssetVolume, SharedAssetsVolumeManager, SharedAssetVolumeFile } from "./shared-assets-volume.js";
+export type {
+  ManagedSharedAssetVolume,
+  PreparationInput,
+  SharedAssetOnDemandPublishInput,
+  SharedAssetOnDemandReconcileInput,
+  SharedAssetVolumeFile,
+  SharedAssetVolumeRootResolver,
+  SharedAssetsVolumeManager,
+} from "./shared-assets-volume.js";
 export { KubernetesSharedAssetsVolumeManager, readDefaultStorageClass } from "./kubernetes-shared-assets-volume.js";
+export {
+  OnDemandPublishError,
+  OnDemandVolumeAdmissionError,
+  SHARED_ASSETS_HOST_META_SUBDIR,
+  SHARED_ASSETS_PUBLISHED_SUBDIR,
+  SHARED_ASSETS_STAGING_SUBDIR,
+  SHARED_ASSETS_VOLUME_META_FILE,
+  assertDockerOnDemandContainerMount,
+  assertDockerOnDemandVolumeOwnership,
+  assertIsolatedOnDemandVolumeLayout,
+  assertKubernetesOnDemandPodMount,
+  assertNoOnDemandPathPrefixConflict,
+  assertSafeOnDemandAssetRelativePath,
+  buildDockerOnDemandMountSpec,
+  buildKubernetesOnDemandMountSpec,
+  evaluateOnDemandVolumeNeed,
+  initializeOnDemandVolumeLayout,
+  onDemandSharedAssetsVolumeName,
+  publishFrozenAssetOnce,
+  reconcilePendingPublish,
+  resolveOnDemandVolumeLayout,
+  verifyOnDemandVolumeLayoutOnDisk,
+} from "./shared-assets-on-demand-volume.js";
+export type {
+  BuildDockerOnDemandMountInput,
+  BuildKubernetesOnDemandMountInput,
+  DockerOnDemandMountSpec,
+  DockerOnDemandMountStrategy,
+  ExpectedDockerOnDemandMount,
+  ExpectedKubernetesOnDemandMount,
+  KubernetesOnDemandMountSpec,
+  OnDemandAssetSource,
+  OnDemandPublishErrorCode,
+  OnDemandVolumeAdmissionErrorCode,
+  OnDemandVolumeLayout,
+  OnDemandVolumeMetadata,
+  OnDemandVolumeNeedDecision,
+  OnDemandVolumeNeedInput,
+  PrePublishCheckResult,
+  PrePublishDenialReason,
+  PublishCriticalSectionContext,
+  PublishFrozenAssetOnceInput,
+  PublishFrozenAssetOnceResult,
+  ReconcilePendingPublishInput,
+  ReconcilePendingPublishResult,
+  VerifiedOnDemandVolumeLayout,
+} from "./shared-assets-on-demand-volume.js";
 export { CLI_SESSION_ADAPTERS } from "./cli-session-adapters.js";
 export { projectNativeHumanSession, nativeHumanSessionCapability, nativeHumanSessionPath } from "./human-session-import.js";
 export type { NativeHumanSession } from "./human-session-import.js";
