@@ -90,17 +90,19 @@ test("#1720 真实历史标签链按升序覆盖 v0.7.5 至 v0.8.11 并捕获 v0
   assert.throws(() => checkReleaseHistory(v0811, REPO), /同版不同内容/u);
   assert.throws(() => checkReleaseHistory(v089, REPO), /同版不同内容/u);
   // 任何后续新标签再发生同版异内容（哪怕当前目录升到更高版本）都必须拦截。
+  // 使用高于全部真实历史目录版本的合成未来标签，避免随正式发版（如 v0.8.12）撞名。
+  const nextVersion = Math.max(...history.map((entry) => entry.catalog.version)) + 1;
   assert.throws(
     () => assertReleaseHistory(
       [
         ...history,
-        { tag: "v0.8.12", catalog: { version: 5, content_hash: "hash-a" } },
-        { tag: "v0.8.13", catalog: { version: 5, content_hash: "hash-b" } },
+        { tag: "v999.0.1", catalog: { version: nextVersion, content_hash: "hash-a" } },
+        { tag: "v999.0.2", catalog: { version: nextVersion, content_hash: "hash-b" } },
       ],
-      { version: 6, content_hash: "hash-c" },
+      { version: nextVersion + 1, content_hash: "hash-c" },
       { allowLegacyVersion4Transition: true },
     ),
-    /v0\.8\.13 vs v0\.8\.12.*v5/u,
+    new RegExp(`v999\\.0\\.2 vs v999\\.0\\.1.*v${nextVersion}`, "u"),
   );
   // 当前 v5 目录对完整历史标签链通过校验。
   const cli = spawnSync(process.execPath, [GENERATOR, "--check-releases"], { cwd: REPO, encoding: "utf8" });
