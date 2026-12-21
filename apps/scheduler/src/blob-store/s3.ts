@@ -96,11 +96,9 @@ export class S3BlobStore implements BlobStore {
 
   async put(key: string, bytes: Buffer, options?: BlobPutOptions): Promise<void> {
     const objectKey = this.objectKey(key);
-    if (await this.exists(key)) {
-      // Cheap existence check only; CAS identity is enforced by key = sha256 path.
-      return;
-    }
+    if (!options?.unpublished && await this.exists(key)) return;
     await this.client.send(new PutObjectCommand({
+      ...(options?.unpublished ? { IfNoneMatch: "*" } : {}),
       Bucket: this.bucket,
       Key: objectKey,
       Body: bytes,

@@ -9,6 +9,8 @@
 
 export interface BlobPutOptions {
   contentType?: string;
+  /** 未发布的预留对象本身就是暂存文件，只有本次请求可以写。 */
+  unpublished?: boolean;
 }
 
 export interface BlobStore {

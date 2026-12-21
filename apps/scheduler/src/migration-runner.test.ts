@@ -22,7 +22,7 @@ test("schema baseline declares SCHEMA_VERSION and has no migration ledger", asyn
   );
   assert.ok(match, "schema.sql must declare schema_meta version");
   assert.equal(Number(match[1]), SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 96);
+  assert.equal(SCHEMA_VERSION, 97);
   assert.match(body, /CREATE TABLE project_traffic_audit_policies[\s\S]*?enabled boolean NOT NULL DEFAULT true,\s*allow_tls_decryption boolean NOT NULL DEFAULT true,/);
   assert.match(body, /CREATE TABLE runtime_data_layers[\s\S]*?enabled boolean NOT NULL DEFAULT true,/);
   assert.match(body, /\('trivy-db',[\s\S]*?, true\)/);

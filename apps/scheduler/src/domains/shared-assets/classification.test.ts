@@ -1,0 +1,99 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import JSZip from "jszip";
+import { AssetClassificationChanges } from "@deepsonar/shared-types";
+import { classificationDetail, effectiveSelection } from "./classification.js";
+import { ASSET_INSPECTION_MAX_BYTES, inspectAsset, unknownAsset } from "./recognition.js";
+import { buildOpenApiDocument } from "../../openapi.js";
+
+const json = (value: object) => inspectAsset(Buffer.from(JSON.stringify(value)));
+const web = { name: "订单", start_url: "/orders", display: "browser" };
+const api = { openapi: "3.1.0", info: { title: "订单", version: "1" }, paths: {} };
+
+test("只根据文件结构建议分类，接口不推断产品领域，矛盾或残缺的清单不猜测", async () => {
+  assert.deepEqual(await json(api), { ...unknownAsset(), format: "json", evidence: "openapi", kinds: ["api"] });
+  assert.equal((await json({ ...api, ...web })).evidence, "unknown");
+  assert.equal((await json({ openapi: "3.0.0", paths: {} })).evidence, "unknown");
+  assert.deepEqual((await json(web)).domains, ["web"]);
+  assert.deepEqual((await json({ "@context": "https://www.w3.org/2019/wot/td/v1", title: "灯", properties: {} })).domains, ["iot"]);
+  assert.deepEqual((await json({ AWSTemplateFormatVersion: "2010-09-09", Resources: { A: { Type: "AWS::S3::Bucket" } } })).domains, ["cloud"]);
+  assert.deepEqual((await json({ apiVersion: "v1", kind: "Service", metadata: { name: "orders" }, spec: { ports: [{ port: 80 }] } })).domains, ["server"]);
+  const desktop = await inspectAsset(Buffer.from("[Desktop Entry]\nName=订单\nType=Application\nExec=orders\n"));
+  assert.deepEqual(desktop.domains, ["desktop"]);
+  assert.deepEqual(desktop.platforms, []);
+  const manifest = await inspectAsset(Buffer.from('<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application/></manifest>'));
+  assert.deepEqual(manifest.platforms, ["android"]);
+  const source = await inspectAsset(Buffer.from("export function sum(a, b) { return a+b; }"));
+  assert.deepEqual(source.kinds, ["source"]);
+  assert.deepEqual(source.domains, []);
+  assert.equal((await inspectAsset(Buffer.from("# 说明\n\n正文"))).evidence, "markdown");
+  assert.equal((await inspectAsset(Buffer.from("%PDF-1.7\n%%EOF"))).format, "pdf");
+  assert.equal((await inspectAsset(Buffer.from([0xff, 0, 14]))).format, "binary");
+  assert.equal((await inspectAsset(Buffer.alloc(ASSET_INSPECTION_MAX_BYTES + 1))).evidence, "limit");
+  assert.equal((await inspectAsset(Buffer.from("AndroidManifest.xml\napplication/json"))).evidence, "unknown");
+});
+
+test("仅检查有界目录，混合包、加密、损坏、超限或单个条目均不能决定安装平台", async () => {
+  async function archive(names: string[]) {
+    const zip = new JSZip();
+    for (const name of names) zip.file(name, "样例");
+    return zip.generateAsync({ type: "nodebuffer" });
+  }
+  const android = ["AndroidManifest.xml", "classes.dex", "resources.arsc"];
+  const ios = ["Payload/Orders.app/Info.plist", "Payload/Orders.app/Orders"];
+  const bytes = await archive(android);
+  assert.deepEqual((await inspectAsset(bytes)).platforms, ["android"]);
+  assert.deepEqual((await inspectAsset(await archive(ios))).platforms, ["ios"]);
+  const encrypted = Buffer.from(bytes);
+  encrypted[encrypted.indexOf("PK\x01\x02") + 8] |= 1;
+  for (const sample of [encrypted, bytes.subarray(0, -1), await archive(["classes.dex"]),
+    await archive([...android, ...ios]), await archive([...android, ...Array.from({ length: 260 }, (_, i) => String(i))])]) {
+    const result = await inspectAsset(sample);
+    assert.deepEqual([result.domains, result.platforms, result.kinds], [[], [], []]);
+  }
+});
+
+test("逐维度更正保留自动依据，删除排除值后使用当前自动结果", () => {
+  const observed = { ...unknownAsset(), domains: ["web" as const], kinds: ["config" as const] };
+  const change = { domains: { add: ["iot" as const], remove: ["web" as const] } };
+  assert.deepEqual(effectiveSelection(observed, change), {
+    domains: ["iot"], kinds: [], platforms: [], suggestions: { domains: [], kinds: ["config"], platforms: [] },
+  });
+  assert.deepEqual(effectiveSelection(observed, {}).domains, []);
+  assert.deepEqual(effectiveSelection(observed, {}).suggestions.domains, ["web"]);
+  assert.deepEqual(classificationDetail(undefined).revision, 0);
+  for (const invalid of [{}, { domains: { add: ["web", "web"], remove: [] } },
+    { domains: { add: ["web"], remove: ["web"] } }, { format: null }, { kinds: { add: ["web"], remove: [] } }]) {
+    assert.equal(AssetClassificationChanges.safeParse(invalid).success, false);
+  }
+  assert.equal(AssetClassificationChanges.safeParse({ ...change, platforms: null }).success, true);
+});
+
+test("三类目录声明相同的多值筛选，编辑请求明确区分文件和两类 JSON", () => {
+  const { paths } = buildOpenApiDocument() as { paths: Record<string, {
+    get: { parameters: { name: string }[]; responses: Record<string, { content: Record<string, {
+      schema: { required: string[]; properties: { counts: { required: string[] } } };
+    }> }> };
+    post: { parameters: { name: string; required: boolean; in: string }[]; requestBody: { content: Record<string, unknown> } };
+    patch: { requestBody: { content: Record<string, { schema: { required: string[] } }> } };
+  }> };
+  for (const path of ["/projects/{id}/shared-assets", "/findings/{id}/shared-assets", "/platform/shared-assets"]) {
+    const names = paths[path].get.parameters.map((p) => p.name);
+    for (const key of ["domains", "kinds", "platforms", "unclassified", "match"]) assert.ok(names.includes(key));
+    const listing = paths[path].get.responses["200"].content["application/json"].schema;
+    assert.ok(listing.required.includes("counts"));
+    assert.deepEqual(listing.properties.counts.required, ["exact", "suggested", "domains", "kinds", "platforms"]);
+    const required = paths[path].post.parameters.filter((p) => p.in === "header" && p.required);
+    assert.deepEqual(required.map((p) => p.name), ["X-Asset-Key"]);
+  }
+  assert.ok(paths["/shared-assets/{id}"].get);
+  const { content } = paths["/shared-assets/{id}"].patch.requestBody;
+  assert.deepEqual(Object.keys(content), ["application/json"]);
+  assert.deepEqual(content["application/json"].schema.required, ["expected_version", "expected_metadata_etag"]);
+  const correction = paths["/shared-assets/{id}/classification"].patch.requestBody.content;
+  assert.deepEqual(correction["application/json"].schema.required,
+    ["version_id", "expected_classification_revision", "classification_changes"]);
+  const upload = paths["/shared-assets/{id}/versions"].post;
+  assert.deepEqual(Object.keys(upload.requestBody.content), ["application/octet-stream"]);
+  assert.deepEqual(upload.parameters.filter((p) => p.in === "header" && p.required).map((p) => p.name), ["X-Expected-Version"]);
+});

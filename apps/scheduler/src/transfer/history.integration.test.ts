@@ -37,8 +37,13 @@ test("项目包在两套数据库和独立文件目录之间复查原件", { ski
   url.pathname = "/"+source;
   url.search = "";
   const sourceDir = join(dir,"source");
-  await promisify(execFile)(process.execPath, ["--import","tsx",fileURLToPath(new URL("./history-source.fixture.ts",import.meta.url))],
-    { env: { ...process.env, DATABASE_URL:url.href, HISTORY_SOURCE_DATABASE:source, BLOB_DIR:sourceDir } });
+  const sourceUrl = url.href;
+  const runSource = (pack?: string, originals = false) => promisify(execFile)(process.execPath,
+    ["--import","tsx",fileURLToPath(new URL("./history-source.fixture.ts",import.meta.url))], {
+      env: { ...process.env, DATABASE_URL: sourceUrl, HISTORY_SOURCE_DATABASE: source, BLOB_DIR: sourceDir,
+        HISTORY_RETURN_PACK: pack, HISTORY_EXPECT_ORIGINALS: originals ? "yes" : "no" },
+    });
+  await runSource();
   const bytes = await readFile(join(sourceDir,"originals.pack")), refs = await readFile(join(sourceDir,"references.pack"));
   await rm(sourceDir, {recursive:true,force:true});
   url.pathname = "/"+target;
@@ -48,7 +53,7 @@ test("项目包在两套数据库和独立文件目录之间复查原件", { ski
   const { authHook, generateToken } = await import("../auth.js");
   const { registerRoutes } = await import("../routes.js");
   const { openDeepsonarPack, writeDeepsonarPack, removeFileSafe, transferRoot } = await import("./pack.js");
-  const { createSharedAsset } = await import("../domains/shared-assets/index.js");
+  const { createSharedAsset, updateSharedAsset } = await import("../domains/shared-assets/index.js");
   const app = Fastify();
   closeTarget = async () => {
     const imports = await sql`SELECT source_artifact_uri FROM data_imports`;
@@ -87,8 +92,16 @@ test("项目包在两套数据库和独立文件目录之间复查原件", { ski
   const [local] = await sql`INSERT INTO projects(name) VALUES ('同名项目') RETURNING id`;
   const collision = await createSharedAsset({scope:"project",projectId:local.id,key:"web.txt",bytes:Buffer.from("页面说明"),
     contentType:"text/plain",origin:"human",actor:"本地用户"});
+  await updateSharedAsset({ id: String(collision.id), actor: "本地用户", classification: {
+    version_id: String(collision.version_id), expected_classification_revision: 1,
+    classification_changes: { domains: { add: ["desktop"], remove: [] } },
+  } });
+  for (const exported of [pack,packRefs]) {
+    assert.doesNotMatch(exported.files.get("data/asset-history.json")!.toString(),
+      /"classification"|"effective_json"|"corrections_json"|仅供当前目录展示/);
+  }
   for (const [label,content,include] of [["只带引用",refs,false],["携带原件",bytes,true]] as const) {
-    await t.test(label+"保留来源，跨项目同名同摘要不关联，重复应用不增加记录",async () => {
+    await t.test(label+"保留来源，跨项目同名同摘要不关联，重复应用不增加记录",async t => {
       const path = await upload(content);
       const preview = await post(path+"/preview",{});
       assert.equal(preview.statusCode,200,preview.payload);
@@ -161,6 +174,12 @@ test("项目包在两套数据库和独立文件目录之间复查原件", { ski
       assert.equal(n,include ? 8 : 0);
       const [{active}] = await sql`SELECT count(*)::int active FROM shared_assets WHERE project_id=${project} AND status='active'`;
       assert.equal(active,0);
+      const classifications = await sql`SELECT c.version_id FROM shared_asset_version_classifications c
+        JOIN shared_asset_versions v ON v.id=c.version_id JOIN shared_assets a ON a.id=v.asset_id WHERE a.project_id=${project}`;
+      assert.equal(classifications.length, 0);
+      const [kept] = await sql`SELECT effective_json FROM shared_asset_version_classifications
+        WHERE version_id=${String(collision.version_id)}`;
+      assert.deepEqual(kept.effective_json.domains, ["desktop"]);
 
       // 接收方再次导出，包头记录本实例，引用始终使用最初的来源三元组。
       const { runExport } = await import("./export.js");
@@ -174,12 +193,16 @@ test("项目包在两套数据库和独立文件目录之间复查原件", { ski
       const [row] = await sql`SELECT status,artifact_uri,error FROM data_exports WHERE id=${next}`;
       assert.equal(row.status,"succeeded",String(row.error));
       const reexport = await openDeepsonarPack(await readFile(row.artifact_uri));
+      await t.test("回传原实例创建新项目，沿用最初的引用且不改变来源分类", async () => {
+        await runSource(row.artifact_uri, include);
+      });
       await removeFileSafe(row.artifact_uri);
       assert.equal(reexport.manifest.source.instance_id,settings.transfer_instance_id);
       assert.equal(reexport.manifest.source.project_id,project);
       const data = JSON.parse(reexport.files.get("data/asset-history.json")!.toString());
       const [file] = data.messages.find((m:{body:string}) => m.body==="web.txt").attachments;
       assert.deepEqual(file,first);
+      assert.equal("classification" in file, false);
       if (!include) {
         const blocked = await post(`/projects/${project}/exports/preview`,
           {preset:"custom",modules:["findings"],include_blobs:true});

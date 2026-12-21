@@ -11,6 +11,7 @@ export {
   assertWorkspaceSnapshotBlobUri,
   objectKeyFor,
   sharedAssetBlobUri,
+  sharedAssetUploadUri,
   trafficEvidenceBlobUri,
   workspaceSnapshotBlobUri,
 } from "./keys.js";

@@ -8,12 +8,13 @@ import { SHARED_ASSET_PREVIEW_MAX_BYTES } from "./preview.js";
 // 每个调度进程共享上限，包含慢客户端下载期间。满载时不排队。
 export const MAX_CONCURRENT_ASSET_READS = 4;
 let activeReads = 0;
+let backfillActive = false;
 
 type ReadInput = {
   uri: string;
   size: number;
   sha256: string;
-  operation: "preview" | "download" | "pack" | "verify";
+  operation: "preview" | "download" | "pack" | "verify" | "backfill";
   signal: AbortSignal;
 };
 
@@ -27,7 +28,7 @@ async function verify(input: ReadInput, file: FileHandle | undefined): Promise<R
   if (!store.readStream) return { error: "asset_unavailable" };
   // 多保留一个字节用于判断截断处的 UTF-8 字符边界，复制后不持有来源分块。
   const keep = input.operation === "preview" ? Math.min(input.size, SHARED_ASSET_PREVIEW_MAX_BYTES + 1)
-    : input.operation === "pack" ? input.size : 0;
+    : input.operation === "pack" || input.operation === "backfill" ? input.size : 0;
   const prefix = Buffer.alloc(keep);
   const hash = createHash("sha256");
   let offset = 0;
@@ -44,8 +45,13 @@ async function verify(input: ReadInput, file: FileHandle | undefined): Promise<R
 }
 
 export async function withVerifiedAssetRead(input: ReadInput, respond: (result: ReadResult) => Promise<void>) {
-  if (activeReads >= MAX_CONCURRENT_ASSET_READS) return respond({ error: "asset_read_busy" });
-  activeReads++;
+  // 后台一次最多读一份小文件，繁忙时让行，绝不占用交互名额。
+  const background = input.operation === "backfill";
+  if (activeReads >= MAX_CONCURRENT_ASSET_READS || (background && backfillActive)) {
+    return respond({ error: "asset_read_busy" });
+  }
+  if (background) backfillActive = true;
+  else activeReads++;
   let file: FileHandle | undefined;
   try {
     let result: ReadResult;
@@ -62,6 +68,9 @@ export async function withVerifiedAssetRead(input: ReadInput, respond: (result: 
     }
     if (!input.signal.aborted) await respond(result);
   } finally {
-    try { await file?.close(); } finally { activeReads--; }
+    try { await file?.close(); } finally {
+      if (background) backfillActive = false;
+      else activeReads--;
+    }
   }
 }
