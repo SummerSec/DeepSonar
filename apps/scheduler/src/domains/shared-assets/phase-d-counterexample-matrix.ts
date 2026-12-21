@@ -3,7 +3,7 @@
  *
  * 诚实口径：
  * - 每条 `evidenceFiles` 仅登记实际断言了该反例核心行为的测试文件，绝不挂靠无关文件；
- * - 严格区分「当前分支已完整覆盖」「位于并行阶段 A/B/C PR」「仅完成双运行时挂载隔离夹具，待 #1734 三层归属链与阶段 C 控制面合流验收」
+ * - 严格区分「当前分支已完整覆盖」「位于并行阶段 A/B/C PR」「已完成双运行时挂载隔离与 #1734 卷层原语实证，待阶段 C 控制面（#1739）合流验收」
  *   以及「需独立人工留出集 / 生产级 S3 与多节点集群实测」的上线硬门；
  * - 禁止以局部布尔量、无归属字节比对或合成夹具冒充控制面撤权、对账禁重放或人工留出集通过。
  */
@@ -157,9 +157,9 @@ export const PHASE_D_COUNTEREXAMPLE_MATRIX: readonly CounterexampleAuditEntry[] 
     layers: ["unit", "pg_integration"],
     evidenceFiles: [
       "apps/scheduler/src/shared-asset-phase-d.integration.test.ts",
-      "PR #1732: apps/scheduler/src/domains/shared-assets/selection-policy.test.ts",
+      "apps/scheduler/src/domains/shared-assets/selection-policy.test.ts",
     ],
-    honestGap: "目录层双领域联合筛选去重已在本分支 PG 验证；作业侧 list_shared_assets 排序接线随阶段 B PR 合流后补跑端到端回归。",
+    honestGap: "目录层双领域联合筛选去重已在本分支 PG 验证，#1732 选择器纯函数单测已合入 main；作业侧 list_shared_assets 控制面接线随阶段 B PR（#1738）合流后补跑端到端回归。",
   },
   {
     id: "07",
@@ -195,9 +195,9 @@ export const PHASE_D_COUNTEREXAMPLE_MATRIX: readonly CounterexampleAuditEntry[] 
     layers: ["unit", "pg_integration"],
     evidenceFiles: [
       "apps/scheduler/src/shared-asset-phase-d.integration.test.ts",
-      "PR #1732: apps/scheduler/src/domains/shared-assets/selection-policy.test.ts",
+      "apps/scheduler/src/domains/shared-assets/selection-policy.test.ts",
     ],
-    honestGap: "版本冻结与 resume-frozen / rerun-current 切换已在本分支 PG 覆盖；含冻结分类修订的 rerun.ts 端到端链路随阶段 B 接线 PR 合流验收。",
+    honestGap: "版本冻结与 resume-frozen / rerun-current 切换已在本分支 PG 覆盖，#1732 选择器纯函数已合入 main；含冻结分类修订的 rerun.ts 端到端链路随阶段 B PR（#1738）合流验收。",
   },
   {
     id: "10",
@@ -208,10 +208,11 @@ export const PHASE_D_COUNTEREXAMPLE_MATRIX: readonly CounterexampleAuditEntry[] 
     evidenceFiles: [
       "agent-harness/shared-asset-delivery-benchmark.mjs",
       "agent-harness/shared-asset-phase-d.test.ts",
+      "packages/runtime-sandbox/src/shared-assets-on-demand-volume.test.ts",
       "packages/runtime-sandbox/src/shared-assets-on-demand-isolation.integration.test.ts",
       "packages/runtime-sandbox/src/kubernetes-shared-assets-on-demand.integration.test.ts",
     ],
-    honestGap: "当前已覆盖本地磁盘真实字节基准及 Docker/kind 发布子树只读挂载与硬链接来宾可见性夹具；接入 #1734 三层归属链原语与 Scheduler request_shared_asset 控制面端到端联调待阶段 C 合流后实证。",
+    honestGap: "已覆盖本地磁盘真实字节基准、#1734 卷层原语与 Docker/kind 真实发布子树只读挂载及硬链接曝光；Scheduler request_shared_asset 控制面端到端联调待阶段 C PR（#1739）合流后实证。",
   },
   {
     id: "11",
@@ -222,9 +223,10 @@ export const PHASE_D_COUNTEREXAMPLE_MATRIX: readonly CounterexampleAuditEntry[] 
     evidenceFiles: [
       "agent-harness/shared-asset-delivery-benchmark.mjs",
       "agent-harness/shared-asset-phase-d.test.ts",
-      "PR #1734: packages/runtime-sandbox/src/shared-assets-on-demand-volume.test.ts",
+      "packages/runtime-sandbox/src/shared-assets-on-demand-volume.test.ts",
+      "packages/runtime-sandbox/src/shared-assets-on-demand-isolation.integration.test.ts",
     ],
-    honestGap: "磁盘基准去重与 #1734 卷层无锁归属链幂等已覆盖；job_attempt_effects 并发事务预留与幂等结算待阶段 C 控制面 PR 合流验收。",
+    honestGap: "磁盘基准去重、#1734 卷层无锁归属链幂等与真实 Docker 同 Attempt 零重复计费已覆盖；job_attempt_effects 并发事务预留与幂等结算待阶段 C 控制面 PR（#1739）合流验收。",
   },
   {
     id: "12",
@@ -233,9 +235,9 @@ export const PHASE_D_COUNTEREXAMPLE_MATRIX: readonly CounterexampleAuditEntry[] 
     status: "partial_pending_phase_bc_merge",
     layers: ["unit"],
     evidenceFiles: [
-      "PR #1732: apps/scheduler/src/domains/shared-assets/selection-policy.test.ts",
+      "apps/scheduler/src/domains/shared-assets/selection-policy.test.ts",
     ],
-    honestGap: "request_shared_asset 的 RepairFeedback（拒绝→反馈→修正→接受）PG 集成链路归阶段 C 控制面 PR 落地后接入阶段 D 总回归。",
+    honestGap: "request_shared_asset 的 RepairFeedback（拒绝→反馈→修正→接受）PG 集成链路归阶段 C 控制面 PR（#1739）落地后接入阶段 D 总回归。",
   },
   {
     id: "13",
@@ -245,11 +247,11 @@ export const PHASE_D_COUNTEREXAMPLE_MATRIX: readonly CounterexampleAuditEntry[] 
     layers: ["pg_integration", "docker_mount_probe", "kind_k8s_mount_probe"],
     evidenceFiles: [
       "apps/scheduler/src/shared-asset-history.integration.test.ts",
+      "packages/runtime-sandbox/src/shared-assets-on-demand-volume.test.ts",
       "packages/runtime-sandbox/src/shared-assets-on-demand-isolation.integration.test.ts",
       "packages/runtime-sandbox/src/kubernetes-shared-assets-on-demand.integration.test.ts",
-      "PR #1734: packages/runtime-sandbox/src/shared-assets-on-demand-volume.test.ts",
     ],
-    honestGap: "本分支已验证读取中途隔离停止及 Docker/kind 双代际卷隔离清理夹具；真实 #1734 三层归属链与数据库撤权/租约/取消事务交错及并发撤权来宾侧首次可见性观测待 #1734 与阶段 C 控制面合流后端到端实证。",
+    honestGap: "已验证读取中途隔离停止、#1734 短临界区 revoked 零残留与 Docker/kind 双代际卷隔离清理；数据库撤权/租约/取消事务与 request_shared_asset 并发交错来宾首次可见性观测待阶段 C 控制面 PR（#1739）合流后端到端实证。",
   },
   {
     id: "14",
@@ -259,10 +261,10 @@ export const PHASE_D_COUNTEREXAMPLE_MATRIX: readonly CounterexampleAuditEntry[] 
     layers: ["pg_integration", "docker_mount_probe"],
     evidenceFiles: [
       "apps/scheduler/src/shared-asset-history.integration.test.ts",
+      "packages/runtime-sandbox/src/shared-assets-on-demand-volume.test.ts",
       "packages/runtime-sandbox/src/shared-assets-on-demand-isolation.integration.test.ts",
-      "PR #1734: packages/runtime-sandbox/src/shared-assets-on-demand-volume.test.ts",
     ],
-    honestGap: "本分支已验证存储全量校验与 Docker 摘要不符零残留；#1734 三层归属链崩溃只读对账、job_attempt_effects 禁自动重放与独立 S3（BLOB_STORE=s3）空间不足实测待阶段 C 合流及生产前环境实证。",
+    honestGap: "已验证存储全量校验、Docker 真实卷层摘要不符零残留与 #1734 三层归属链只读对账（含无归属 provenance_missing 与禁自动重放）；job_attempt_effects 崩溃收敛与独立 S3（BLOB_STORE=s3）空间不足实测待阶段 C（#1739）合流及生产前环境实证。",
   },
   {
     id: "15",
@@ -272,10 +274,10 @@ export const PHASE_D_COUNTEREXAMPLE_MATRIX: readonly CounterexampleAuditEntry[] 
     layers: ["pg_integration", "browser_real"],
     evidenceFiles: [
       "apps/scheduler/src/shared-asset-consistency.integration.test.ts",
-      "PR #1728 / #1730: apps/scheduler/src/shared-asset-consistency.integration.test.ts",
+      "PR #1730: apps/scheduler/src/shared-asset-consistency.integration.test.ts",
       "PR #1733: apps/web/src/shared-asset-directory.dom.test.tsx",
     ],
-    honestGap: "人用目录撤权阻断、分页 result_revision 与三页深页窗口归阶段 A（#1728/#1730/#1733）及阶段 D 浏览器实测；作业侧 list_shared_assets 冻结游标与分页间撤权归阶段 B 接线 PR。",
+    honestGap: "人用目录撤权阻断与分页 result_revision（#1728）已合入 main，三页深页窗口归阶段 A（#1730/#1733）及阶段 D 浏览器实测；作业侧 list_shared_assets 冻结游标与分页间撤权归阶段 B PR（#1738）。",
   },
   {
     id: "16",
@@ -285,9 +287,9 @@ export const PHASE_D_COUNTEREXAMPLE_MATRIX: readonly CounterexampleAuditEntry[] 
     layers: ["unit", "pg_integration"],
     evidenceFiles: [
       "apps/scheduler/src/shared-asset-phase-d.integration.test.ts",
-      "PR #1732: apps/scheduler/src/domains/shared-assets/selection-policy.test.ts",
+      "apps/scheduler/src/domains/shared-assets/selection-policy.test.ts",
     ],
-    honestGap: "知识隔离 trial 分支零冻结行已在本分支 PG 验证；只读目录作业禁 request_shared_asset 与 verify 独立性白名单随阶段 B/C PR 接线。",
+    honestGap: "知识隔离 trial 分支零冻结行已在本分支 PG 验证，#1732 策略单测已合入 main；只读目录作业禁 request_shared_asset 与 verify 独立性白名单随阶段 B/C PR（#1738/#1739）接线。",
   },
   {
     id: "17",
@@ -331,11 +333,12 @@ export const PHASE_D_COUNTEREXAMPLE_MATRIX: readonly CounterexampleAuditEntry[] 
     layers: ["docker_mount_probe", "kind_k8s_mount_probe"],
     evidenceFiles: [
       "packages/runtime-sandbox/src/shared-assets-volume.integration.test.ts",
+      "packages/runtime-sandbox/src/shared-assets-on-demand-volume.test.ts",
       "packages/runtime-sandbox/src/shared-assets-on-demand-isolation.integration.test.ts",
       "packages/runtime-sandbox/src/kubernetes-shared-assets-on-demand.integration.test.ts",
       ".github/workflows/ci.yml",
     ],
-    honestGap: "当前 CI 实证仅为 Docker（bind / volume-subpath）与单节点 kind（PVC subPath=published）发布子树只读挂载隔离与来宾可见性夹具；接入 #1734 真实三层归属链交付原语与阶段 C 授权撤权控制面待合流后实证，生产多节点存储类与 S3 慢存储另须独立生产前环境取得证据。",
+    honestGap: "已接入 #1734 真实卷层发布/对账/挂载准入原语并在 CI 覆盖 Docker（bind / volume-subpath）与单节点 kind（PVC subPath=published）；阶段 C 授权撤权控制面（#1739）端到端联调待合流后实证，生产多节点存储类与 S3 慢存储另须独立生产前环境取得证据。",
   },
   {
     id: "21",

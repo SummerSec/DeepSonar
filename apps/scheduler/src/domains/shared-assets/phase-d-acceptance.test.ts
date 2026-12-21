@@ -33,7 +33,7 @@ test("提案 #1668 §10.1 全部 24 组反例逐条登记完整、证据路径�
   assert.ok(PROPOSAL_COUNTEREXAMPLE_IDS.includes("03a"));
   assert.ok(PROPOSAL_COUNTEREXAMPLE_IDS.includes("04a"));
 
-  // 反例 13 / 20 在 #1734 与阶段 C 控制面尚未合入主线前，必须保持待合流状态而非宣称完整控制面实证
+  // 反例 13 / 20 在阶段 C 控制面（#1739）尚未合入主线前，必须保持待合流状态而非宣称完整控制面实证
   const entry13 = PHASE_D_COUNTEREXAMPLE_MATRIX.find((item) => item.id === "13");
   const entry20 = PHASE_D_COUNTEREXAMPLE_MATRIX.find((item) => item.id === "20");
   assert.ok(entry13 && entry20);
