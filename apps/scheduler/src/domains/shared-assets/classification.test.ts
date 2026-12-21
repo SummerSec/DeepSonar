@@ -225,6 +225,24 @@ test("解析线程收到文件后直接退出时保留待补算，后续文件�
   assert.deepEqual((await json(web)).domains, ["web"]);
 });
 
+test("解析线程冷启动超时归为平台暂不可用并保留待补算，不误记为原件永久超限", async t => {
+  const kill = t.mock.method(Worker.prototype, "postMessage", function (this: Worker) {
+    void this.terminate();
+  }, { times: 1 });
+  assert.equal(await inspect(Buffer.from(JSON.stringify(web))), undefined);
+  kill.mock.restore();
+
+  const bootTimer = new AbortController();
+  const realTimeout = AbortSignal.timeout;
+  const clock = t.mock.method(AbortSignal, "timeout", (ms: number) => (ms === 5000 ? bootTimer.signal : realTimeout(ms)));
+  const cold = inspect(Buffer.from(JSON.stringify(api)));
+  await Promise.resolve();
+  bootTimer.abort();
+  clock.mock.restore();
+  assert.equal(await cold, undefined, "线程未就绪前超时不得返回 limit");
+  assert.deepEqual((await json(api)).kinds, ["api"], "恢复后正常小文件应可重新识别");
+});
+
 test("并发识别不无限缓存文件，繁忙时返回待补算，空闲后按原内容识别", async () => {
   const batch = Array.from({ length: 16 }, (_, i) => inspect(Buffer.from(JSON.stringify(i % 2 ? api : web))));
   const results = await Promise.all(batch);

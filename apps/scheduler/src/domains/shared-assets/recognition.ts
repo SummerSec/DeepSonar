@@ -8,47 +8,105 @@ export { unknownAsset };
 export const ASSET_RULE_REVISION = 10;
 export const ASSET_INSPECTION_MAX_BYTES = 256 * 1024;
 const MAX_PENDING = 8;
+const BOOT_DEADLINE_MS = 5000;
 const DEADLINE_MS = 3000;
 const limited = (): AssetObservations => ({ ...unknownAsset(), evidence: "limit" });
 
 // 一个进程只用一个解析线程。逐份处理，超时销毁当前线程，迟到的结果不能交给下一份文件。
-let worker: Worker | undefined;
+type WorkerHandle = { thread: Worker; isReady: boolean; ready: Promise<void> };
+let worker: WorkerHandle | undefined;
 let idle = Promise.resolve();
 let pending = 0;
 
-function startWorker() {
-  const started = new Worker(ruleModule, {
+function isReadySignal(value: unknown): value is { type: "ready" } {
+  return typeof value === "object" && value !== null && (value as { type?: unknown }).type === "ready";
+}
+
+function startWorker(): WorkerHandle {
+  const thread = new Worker(ruleModule, {
     execArgv: [], env: {}, resourceLimits: { maxOldGenerationSizeMb: 48, maxYoungGenerationSizeMb: 8 },
     workerData: { role: "shared-file-classification", maxTextBytes: SHARED_ASSET_PREVIEW_MAX_BYTES },
   });
-  const clear = () => { if (worker === started) worker = undefined; };
-  started.once("exit", clear);
-  started.once("error", clear);
-  return started;
+  let resolveReady!: () => void;
+  let rejectReady!: (err: Error) => void;
+  const ready = new Promise<void>((resolve, reject) => {
+    resolveReady = resolve;
+    rejectReady = reject;
+  });
+  ready.catch(() => undefined);
+  const handle: WorkerHandle = { thread, isReady: false, ready };
+  const onReady = (msg: unknown) => {
+    if (!isReadySignal(msg)) return;
+    handle.isReady = true;
+    thread.off("message", onReady);
+    resolveReady();
+  };
+  thread.on("message", onReady);
+  const clear = (err?: unknown) => {
+    if (worker === handle) worker = undefined;
+    if (!handle.isReady) {
+      thread.off("message", onReady);
+      rejectReady(err instanceof Error ? err : new Error("worker_exited_before_ready"));
+    }
+  };
+  thread.once("exit", () => clear());
+  thread.once("error", (err) => clear(err));
+  return handle;
+}
+
+async function waitForReady(handle: WorkerHandle, signal: AbortSignal): Promise<void> {
+  if (handle.isReady) return;
+  if (signal.aborted) throw signal.reason ?? new Error("aborted");
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error("aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    handle.ready.then(
+      () => { signal.removeEventListener("abort", onAbort); resolve(); },
+      (err) => { signal.removeEventListener("abort", onAbort); reject(err); },
+    );
+  });
+}
+
+async function waitForResult(thread: Worker, signal: AbortSignal): Promise<AssetObservations> {
+  for (;;) {
+    const [message] = await once(thread, "message", { signal });
+    if (!isReadySignal(message)) return message as AssetObservations;
+  }
 }
 
 async function parse(
   input: Uint8Array<ArrayBuffer>, queueDeadline?: AbortSignal, signal?: AbortSignal,
 ): Promise<AssetObservations | undefined> {
-  // 排队的文件沿用入队时限，不额外等待。只有未排队、独占完整时限时才能判定解析超时。
-  const timeout = queueDeadline ?? AbortSignal.timeout(DEADLINE_MS);
-  if (timeout.aborted || signal?.aborted) return;
   // 线程可以不发 error 就退出。此时立即结束本次等待，不能把平台中断记成文件超限。
   const exited = new AbortController();
   const onExit = () => exited.abort();
+  let handle: WorkerHandle | undefined;
   let parser: Worker | undefined;
+  let parsingStarted = false;
+  let parseTimeout: AbortSignal | undefined;
   try {
-    parser = worker ??= startWorker();
+    handle = worker ??= startWorker();
+    parser = handle.thread;
     parser.ref();
     parser.once("exit", onExit);
-    const stop = AbortSignal.any(signal ? [timeout, signal, exited.signal] : [timeout, exited.signal]);
+    // 冷启动等待线程加载规则模块：此阶段超时归为平台暂不可用（返回 undefined 留待补算），不得误记原件永久 limit。
+    if (!handle.isReady) {
+      const bootTimeout = queueDeadline ?? AbortSignal.timeout(BOOT_DEADLINE_MS);
+      if (bootTimeout.aborted || signal?.aborted) return;
+      const bootStop = AbortSignal.any(signal ? [bootTimeout, signal, exited.signal] : [bootTimeout, exited.signal]);
+      await waitForReady(handle, bootStop);
+    }
+    // 排队的文件沿用入队时限，不额外等待。只有未排队、线程已就绪且独占完整时限时才能判定解析超时。
+    parseTimeout = queueDeadline ?? AbortSignal.timeout(DEADLINE_MS);
+    if (parseTimeout.aborted || signal?.aborted) return;
+    const stop = AbortSignal.any(signal ? [parseTimeout, signal, exited.signal] : [parseTimeout, exited.signal]);
+    parsingStarted = true;
     parser.postMessage(input, [input.buffer]);
-    const [result] = await once(parser, "message", { signal: stop });
-    return result;
+    return await waitForResult(parser, stop);
   } catch (error) {
-    const timedOut = !queueDeadline && timeout.aborted && !exited.signal.aborted;
+    const timedOut = parsingStarted && !queueDeadline && Boolean(parseTimeout?.aborted) && !exited.signal.aborted;
     // 错误事件可能已经清除了全局引用，仍要结束本次解析持有的线程。
-    if (worker === parser) worker = undefined;
+    if (worker === handle) worker = undefined;
     await parser?.terminate();
     if (signal?.aborted) return;
     const outOfMemory = error instanceof Error && "code" in error && error.code === "ERR_WORKER_OUT_OF_MEMORY";

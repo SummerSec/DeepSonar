@@ -373,4 +373,5 @@ if (parentPort && workerData?.role === "shared-file-classification") {
     const result = await inspectContents(Buffer.from(input.buffer, input.byteOffset, input.byteLength), workerData.maxTextBytes);
     port.postMessage(result);
   });
+  port.postMessage({ type: "ready" });
 }
