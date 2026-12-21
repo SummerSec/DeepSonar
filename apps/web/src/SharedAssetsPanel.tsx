@@ -591,18 +591,22 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
   );
 }
 
+function ProjectAssetDirectory({ projectId, writable }: { projectId: string; writable: boolean }) {
+  const navigate = useNavigate();
+  const handleUseInTask = (asset: SharedAsset) => navigate(buildUseAssetInTaskUrl(projectId, asset), {
+    state: { sharedAssetInputs: [draftFromSharedAsset(asset)] },
+  });
+  return <AssetDirectory projectId={projectId} writable={writable} onUseInTask={handleUseInTask} />;
+}
+
 export function SharedAssetsPanel({ projectId }: { projectId: string | null }) {
   const { me } = useAuth();
-  const navigate = useNavigate();
-  const handleUseInTask = projectId
-    ? (asset: SharedAsset) => navigate(buildUseAssetInTaskUrl(projectId, asset), {
-        state: { sharedAssetInputs: [draftFromSharedAsset(asset)] },
-      })
-    : undefined;
   const writable = canAccessAnyScope(me, ["assets:read"]) && canAccessAnyScope(me, [projectId ? "assets:write" : "assets:manage"]) &&
     (!!projectId || !me?.auth_required || me.actor?.role === "admin" || me.actor?.scopes.includes("admin") === true);
   return <div className="ds-settings-column">
-    <AssetDirectory key={projectId ?? "platform"} projectId={projectId} writable={writable} onUseInTask={handleUseInTask} />
+    {projectId
+      ? <ProjectAssetDirectory key={projectId} projectId={projectId} writable={writable} />
+      : <AssetDirectory key="platform" projectId={null} writable={writable} />}
   </div>;
 }
 
