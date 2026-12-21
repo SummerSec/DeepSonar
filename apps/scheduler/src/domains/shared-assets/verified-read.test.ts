@@ -15,7 +15,7 @@ test("后台补算独占一个读取名额，可取消且不占用交互读取�
   const bytes = Buffer.from("后台复查");
   const sha256 = createHash("sha256").update(bytes).digest("hex");
   const uri = `shared-assets/sha256/${sha256.slice(0, 2)}/${sha256}`;
-  const entered = barrier<number>();
+  const full = barrier<number>();
   const release = barrier();
   let reads = 0;
   const store: BlobStore = {
@@ -26,7 +26,7 @@ test("后台补算独占一个读取名额，可取消且不占用交互读取�
     async materializeLocal() { return "/tmp/unused"; },
     async *readStream(_key, signal) {
       reads++;
-      entered.resolve(reads);
+      if (reads === MAX_CONCURRENT_ASSET_READS + 1) full.resolve(reads);
       await release.promise;
       signal.throwIfAborted();
       yield bytes;
@@ -35,32 +35,25 @@ test("后台补算独占一个读取名额，可取消且不占用交互读取�
   setSharedAssetBlobStoreForTests(store);
   try {
     const backfillController = new AbortController();
-    const backfill = withVerifiedAssetRead({
-      uri, size: bytes.byteLength, sha256, operation: "backfill", signal: backfillController.signal,
-    }, async () => {});
-    await entered.promise;
-
-    let secondRead = false;
-    const interactive = withVerifiedAssetRead({
-      uri, size: bytes.byteLength, sha256, operation: "preview", signal: new AbortController().signal,
-    }, async result => {
-      secondRead = "prefix" in result;
-    });
-    while (reads < 2) await new Promise(resolve => setImmediate(resolve));
-
-    let busy: unknown;
-    await withVerifiedAssetRead({
-      uri, size: bytes.byteLength, sha256, operation: "backfill", signal: new AbortController().signal,
-    }, async result => { busy = result; });
-    assert.deepEqual(busy, { error: "asset_read_busy" });
-    assert.equal(reads, 2);
-    assert.equal(MAX_CONCURRENT_ASSET_READS, 4);
-
+    const read = async (operation: "backfill" | "preview", signal = new AbortController().signal) => {
+      let response: unknown;
+      await withVerifiedAssetRead({ uri, size: bytes.byteLength, sha256, operation, signal },
+        async result => { response = result; });
+      return response;
+    };
+    const backfill = read("backfill", backfillController.signal);
+    assert.deepEqual(await read("backfill"), { error: "asset_read_busy" });
+    const interactive = Array.from({ length: MAX_CONCURRENT_ASSET_READS }, () => read("preview"));
+    // 有任一预览被提前拒绝时直接失败，避免一直等待读取名额。
+    assert.equal(await Promise.race([full.promise, ...interactive]), MAX_CONCURRENT_ASSET_READS + 1);
+    assert.deepEqual(await read("preview"), { error: "asset_read_busy" });
     backfillController.abort();
     release.resolve();
-    await Promise.all([backfill, interactive]);
-    assert.equal(secondRead, true);
+    assert.equal(await backfill, undefined);
+    for (const result of await Promise.all(interactive)) assert.deepEqual(result, { prefix: bytes });
+    assert.deepEqual(await read("backfill"), { prefix: bytes });
   } finally {
+    release.resolve();
     setSharedAssetBlobStoreForTests(null);
   }
 });

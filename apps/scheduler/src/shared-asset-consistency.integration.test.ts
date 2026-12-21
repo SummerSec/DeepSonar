@@ -358,6 +358,23 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
       error.details.classification_revision === latest.revision);
   });
 
+  await t.test("补算读取期间文件被隔离，迟到的结果不能写回", async t => {
+    const file = await upload("待复核.md", "# 复核\n\n处理中");
+    const id = String(file.version_id);
+    await sql`DELETE FROM shared_asset_version_classifications WHERE version_id=${id}`;
+    const read = store.readStream.bind(store);
+    t.mock.method(store, "readStream", async function* (key: string, signal: AbortSignal) {
+      yield* read(key, signal);
+      if (key.includes(String(file.content_sha256))) {
+        await sql`UPDATE shared_assets SET status='quarantined' WHERE id=${String(file.id)}`;
+      }
+    });
+    assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
+    const [current] = await sql`SELECT status FROM shared_assets WHERE id=${String(file.id)}`;
+    assert.equal(current.status, "quarantined");
+    assert.equal((await readClassification(sql, id)).revision, 0);
+  });
+
   await t.test("一条写入出错不阻断同批其余文件，下一轮只补缺项", async () => {
     const next = await upload("可完成.txt", "# 说明");
     const first = await upload("暂时不可用.txt", "# 后续补算");
