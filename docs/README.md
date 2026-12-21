@@ -82,7 +82,7 @@
 
 | 文档 | 已有能力和缺口 |
 | --- | --- |
-| [共享资产分类与按需获取提案](SHARED_ASSET_CLASSIFICATION_PROPOSAL.md) | **工程主路径已拆段落地，独立质量与生产边界未实测**。阶段 A–D 工程实现与隔离 CI 实证已随 `#1723` / `#1727`–`#1739` 落地（原总稿 `#1675` 已关闭），现行行为见[共享资产专题](SHARED_ASSET_BLOB_STORE.md)与 [ADR 0033](architecture/adr/0033-shared-asset-on-demand-delivery.md)；独立人工标注留出集、生产 `BLOB_STORE=s3`、多节点生产 Kubernetes 与真实模型收益仍未实测。 |
+| [共享资产分类与按需获取提案](SHARED_ASSET_CLASSIFICATION_PROPOSAL.md) | **工程主路径已拆段落地，独立质量与生产边界未实测**。阶段 A–D 工程实现与隔离 CI 实证已随 `#1723` / `#1727–#1734` / `#1736–#1739` 落地（原总稿 `#1675` 已关闭），现行行为见[共享资产专题](SHARED_ASSET_BLOB_STORE.md)与 [ADR 0033](architecture/adr/0033-shared-asset-on-demand-delivery.md)；独立人工标注留出集、生产 `BLOB_STORE=s3`、多节点生产 Kubernetes 与真实模型收益仍未实测。 |
 | [Canvas 过程真相](TODO_CANVAS_PROCESS_TRUTH.md) | 广播与可见投影已落地；全图服务端权威布局（#148）暂缓。 |
 | [设备接入](DEVICE_ACCESS.md) | Broker 租约、多 rig 与任务级冻结已落地；真机及 Phase 2 设备范围按专题分别验收。 |
 | [模型知识收益评测协议](../agent-harness/knowledge-live/STUDY.md) | 离线协议已提供；真实模型的对照试验未独立验收。 |

@@ -1,6 +1,6 @@
 # 0033. 共享资产按 Job 冻结候选上限与按 Attempt 受控按需只读交付
 
-> 状态：**已采纳**（阶段 A–D 工程实现与隔离 CI 实证已随 #1723/#1727–#1739 落地；独立人工标注留出集未交付，自动识别保持「建议」层，生产 `BLOB_STORE=s3`、多节点生产 Kubernetes 集群与真实模型质量/传输收益保持 `unknown` / 未实测）
+> 状态：**已采纳**（阶段 A–D 工程实现与隔离 CI 实证已随 #1723 / #1727–#1734 / #1736–#1739 落地；独立人工标注留出集未交付，自动识别保持「建议」层，生产 `BLOB_STORE=s3`、多节点生产 Kubernetes 集群与真实模型质量/传输收益保持 `unknown` / 未实测）
 > 决策日期：2026-12-22（2026-12-21 起草提议，随阶段 B–C 实施与隔离 CI 实证采纳）
 > 同步日期：2026-12-22
 > 来源：[#1668](https://github.com/SummerSec/DeepSonar/pull/1668) / [ADR 0032](0032-shared-asset-version-references.md) / [`application.ts`](../../../apps/scheduler/src/domains/shared-assets/application.ts) / [`catalog.ts`](../../../apps/scheduler/src/domains/shared-assets/catalog.ts) / [`shared-assets-volume.ts`](../../../packages/runtime-sandbox/src/shared-assets-volume.ts) / [`kubernetes-shared-assets-volume.ts`](../../../packages/runtime-sandbox/src/kubernetes-shared-assets-volume.ts)
@@ -159,7 +159,7 @@
 1. **按需建卷与无候选不建空卷**：对有冻结候选且获准按需补取（或含初始交付）的作业，即使初始交付为 0 份，准备阶段也须建立本 Attempt 的只读发布卷并执行归属与只读核验；**无冻结候选的作业（含隔离知识作业、`trial` 分支与不带文件的系统作业）严禁为此创建空卷**。
 2. **卷代际归属全覆盖**：延续并扩展 [`shared-asset-lifecycle.ts`](../../../apps/scheduler/src/shared-asset-lifecycle.ts) 的独立 PostgreSQL 生命周期锁、分配回执与代际隔离语义；Docker（[`shared-assets-volume.ts`](../../../packages/runtime-sandbox/src/shared-assets-volume.ts)）与 Kubernetes（[`kubernetes-shared-assets-volume.ts`](../../../packages/runtime-sandbox/src/kubernetes-shared-assets-volume.ts)）**均必须**具备受管卷代际与归属证明（Kubernetes 侧须补齐 PVC/子路径挂载与代际防旧写语义，消除当前仅靠 Job 记录清理的代际缺口）。
 3. **双运行时 fail-closed 准入与当前实证边界**：
-   - 核对 `2026-12-22` 现状：GitHub Actions 隔离 Linux 环境已完成 Docker 26+ 与单节点 kind Kubernetes 的「宿主私有暂存不可见、来宾仅挂载只读 `published/` 发布子树、同卷原子不可覆盖发布、卷代际归属、重复清理与复核后并发撤权来宾可见性」独立回归（#1734 / #1736 / #1739）；生产多节点 Kubernetes 集群、远程 Worker 宿主机与生产 `BLOB_STORE=s3` 对象存储仍未实测；
+   - 核对 `2026-12-22` 现状：GitHub Actions 隔离 Linux 环境已完成 Docker 26+ 与单节点 kind Kubernetes 的「宿主私有暂存不可见、来宾仅挂载只读 `published/` 发布子树、同卷原子不可覆盖发布、卷代际归属、重复清理与撤权阻断新发现与新补取（不替代已曝光原件的运行中强制回收）」独立回归（#1734 / #1736 / #1739）；生产多节点 Kubernetes 集群、远程 Worker 宿主机与生产 `BLOB_STORE=s3` 对象存储仍未实测；
    - 任一宿主或存储后端无法证明上述四项前置条件时，该运行时必须 **fail closed 拒绝开启动态补取**；若必需文件无法保证交付则在准备阶段明确停止；
    - 两种运行时须分别在真实环境中取得独立证据，**严禁**用 Docker 结果推断 Kubernetes，**严禁**用本机模拟替代远端执行证明，**严禁**以全量预挂载、复制到可写 `/workspace`、向来宾暴露对象存储地址/凭据或增设第二控制通道来掩盖运行时能力不足。
 
