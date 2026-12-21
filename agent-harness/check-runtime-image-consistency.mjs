@@ -860,17 +860,40 @@ expect(prepareScript.includes("deepsonar-chrome-audit") && prepareScript.include
 expect(prepareScript.includes("deepsonar-mobile") && prepareScript.includes("Dockerfile.agent-mobile"), "prepare 脚本必须接入 Mobile 镜像");
 expect(chromeWorkflow.includes("chrome-runtime-images") && chromeWorkflow.includes("test-chrome-runtime.mjs"), "Chrome CI must build and smoke Chrome runtime images");
 expect(chromeRuntimeSmoke.includes('const targetPlatform = process.argv[5] ?? "linux/amd64"') && chromeRuntimeSmoke.includes('"--platform", targetPlatform') && chromeRuntimeSmoke.includes("linux/amd64") && chromeRuntimeSmoke.includes("linux/arm64"), "Chrome runtime smoke must validate a target platform and pass it to every Docker run");
-// 随之被跳过）：base 镜像的 python3.11 家族跟随 Debian 安全更新前移，而这两个镜像把 APT 源钉在
-// 快照上；afl++ 依赖 libpython3.11，快照中的它严格要求同点版本的 libpython3.11-stdlib，而 base
-// 已装的是更新的点版本 → apt 无法同时满足（No downgrade）→ 构建失败。故 python 家族必须显式
-// 钉到快照点版本并允许降级，保证镜像内部自洽。
-for (const [label, fuzzDockerfile] of [["Chrome Fuzz", chromeFuzzDockerfile]]) {
-  expect(fuzzDockerfile.includes("ARG PYTHON_SNAPSHOT_VERSION="), `${label} must pin the snapshot python point release`);
-  expect(fuzzDockerfile.includes("--allow-downgrades"), `${label} must allow downgrading the python family to the pinned snapshot version`);
-  for (const pythonPackage of ["python3.11", "python3.11-minimal", "libpython3.11", "libpython3.11-stdlib", "libpython3.11-minimal"]) {
-    expect(fuzzDockerfile.includes(`${pythonPackage}=\${PYTHON_SNAPSHOT_VERSION}`), `${label} must pin ${pythonPackage} to the snapshot point release`);
-  }
+// Chrome 派生镜像的 runtime-rootfs 必须复用 base 镜像冻结的 Debian Bookworm APT 快照
+// （agent-harness/base-apt-runtime.json + base-apt-inputs.mjs verify-lists），严禁在
+// runtime-rootfs 覆写独立旧快照（否则 base 升级 libc6 / python3.11 后必然触发 apt exit 100）。
+// Chrome Fuzz 的 v8-build-rootfs 仍保持与 V8_BUILDER_IMAGE 对齐的固定快照以保 V8 编译缓存。
+const extractStage = (dockerfileText, stageHeader) => {
+  const start = dockerfileText.indexOf(stageHeader);
+  if (start < 0) return "";
+  const rest = dockerfileText.slice(start + stageHeader.length);
+  const nextFrom = rest.search(/\r?\nFROM /);
+  return nextFrom >= 0 ? rest.slice(0, nextFrom) : rest;
+};
+for (const [label, chromeDf, chromeCfg] of [
+  ["Chrome Audit", chromeAuditDockerfile, chromeAuditConfig],
+  ["Chrome Test", chromeTestDockerfile, chromeTestConfig],
+  ["Chrome Fuzz", chromeFuzzDockerfile, chromeFuzzConfig],
+]) {
+  const runtimeStage = extractStage(chromeDf, "FROM ${BASE_IMAGE} AS runtime-rootfs");
+  expect(runtimeStage.length > 0, `${label} must define FROM \${BASE_IMAGE} AS runtime-rootfs`);
+  expect(chromeCfg.aptSource === "inherited-base-apt-snapshot", `${label} config aptSource must declare inherited-base-apt-snapshot`);
+  expect(runtimeStage.includes("test -s /etc/apt/sources.list.d/debian.sources"), `${label} runtime-rootfs must verify inherited base debian.sources`);
+  expect(runtimeStage.includes("test ! -e /etc/apt/sources.list"), `${label} runtime-rootfs must forbid stray /etc/apt/sources.list`);
+  expect(runtimeStage.includes("node /opt/deepsonar/base-apt-inputs.mjs /opt/deepsonar/base-apt-runtime.json verify-lists"), `${label} runtime-rootfs must verify base APT InRelease hashes before install`);
+  expect(!runtimeStage.includes("rm -f /etc/apt/sources.list") && !runtimeStage.includes(">/etc/apt/sources.list"), `${label} runtime-rootfs must not overwrite base APT snapshot sources`);
 }
+const chromeFuzzV8Stage = extractStage(chromeFuzzDockerfile, "FROM --platform=$BUILDPLATFORM ${V8_BUILDER_IMAGE} AS v8-build-rootfs");
+expect(
+  chromeFuzzV8Stage.includes("ARG DEBIAN_SNAPSHOT") &&
+    chromeFuzzV8Stage.includes("ARG DEBIAN_SECURITY_SNAPSHOT") &&
+    chromeFuzzDockerfile.includes("ARG DEBIAN_SNAPSHOT=20260731T162426Z") &&
+    chromeFuzzDockerfile.includes("ARG DEBIAN_SECURITY_SNAPSHOT=20260731T162426Z") &&
+    !chromeFuzzDockerfile.includes("PYTHON_SNAPSHOT_VERSION") &&
+    !chromeFuzzDockerfile.includes("--allow-downgrades"),
+  "Chrome Fuzz must keep v8-build-rootfs pinned to the V8 builder snapshot and remove the obsolete runtime-rootfs python downgrade workaround",
+);
 for (const [file, content] of [
 ]) {
   const mode = statSync(new URL(`../deploy/${file}`, import.meta.url)).mode;

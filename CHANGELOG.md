@@ -22,6 +22,7 @@
 - **统一完成拒绝码单一真相源与 Pi 长度恢复/自动压缩保护（#1718、#1741，#1715、#1740）**。停止向 `runError` 追加 `pi_length_recovery` 诊断后缀以保留完成拒绝码精确匹配；收敛完成拒绝码单一真相源并支持 Pi 自动压缩期间的结构化拒绝结算与防伪边界。
 - **强化 Finding 去重锚点归一化、项目级重聚类与跨画布查重（#1726，#1725）**。加固去重锚点与位置归一化，新增项目级重聚类与提交前跨画布查重；重聚类 `apply` 阶段跳过相反结论冲突簇以保留独立可见性。
 - **修复官方技能目录历史标签校验与限流后同版冲突（#1722，#1720、#1721，Schema v95）**。按升序两两校验历史官方目录标签，避免同版冲突预写孤立清单并补齐官方目录限流与响应超限错误码。
+- **修复 Chrome 专项运行时镜像 `runtime-rootfs` 覆写旧 Debian APT 快照导致的 `libc6-dev` 依赖冲突**。`deepsonar-chrome-audit`、`deepsonar-chrome-test` 与 `deepsonar-chrome-fuzz` 的 `runtime-rootfs` 阶段改为继承 `deepsonar-base` 冻结的 Debian Bookworm APT 快照并在安装前执行 `base-apt-inputs.mjs verify-lists` 摘要校验，移除过时的 `PYTHON_SNAPSHOT_VERSION` 降级变通，同时保留 `chrome-fuzz` `v8-build-rootfs` 与 `V8_BUILDER_IMAGE` 对齐的独立快照以维持 V8 编译缓存。
 
 ### 界面
 

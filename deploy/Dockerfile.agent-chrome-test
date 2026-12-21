@@ -2,8 +2,6 @@
 ARG BASE_IMAGE=deepsonar-base:local
 FROM ${BASE_IMAGE} AS runtime-rootfs
 
-ARG DEBIAN_SNAPSHOT=20260731T162426Z
-ARG DEBIAN_SECURITY_SNAPSHOT=20260731T162426Z
 ARG TARGETARCH
 ARG CHROMIUM_VERSION=151.0.7922.71-1~deb12u1
 ARG CHROMIUM_AMD64_URL=https://snapshot.debian.org/archive/debian-security/20260731T162426Z/pool/updates/main/c/chromium/chromium_151.0.7922.71-1~deb12u1_amd64.deb
@@ -19,12 +17,17 @@ ARG PLAYWRIGHT_CORE_INTEGRITY=sha512-lP5efAl+gYWinAxY57w9Nmrx84KG5xTxwNkMp+wygEF
 
 USER root
 RUN set -eux; \
-  rm -f /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; \
-  printf 'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/%s bookworm main\n' "$DEBIAN_SNAPSHOT" >/etc/apt/sources.list; \
-  printf 'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' "$DEBIAN_SECURITY_SNAPSHOT" >>/etc/apt/sources.list; \
+  test -s /etc/apt/sources.list.d/debian.sources; \
+  test ! -e /etc/apt/sources.list; \
   printf 'Acquire::Retries "8";\n' > /etc/apt/apt.conf.d/80-retries; \
-  apt-get update; \
-  apt-get install -y --no-install-recommends ca-certificates curl file jq; \
+  for attempt in 1 2 3; do \
+    if apt-get update; then \
+      node /opt/deepsonar/base-apt-inputs.mjs /opt/deepsonar/base-apt-runtime.json verify-lists; \
+      if apt-get install -y --no-install-recommends ca-certificates curl file jq; then break; fi; \
+    fi; \
+    if [ "$attempt" = 3 ]; then exit 1; fi; \
+    rm -rf /var/lib/apt/lists/*; sleep 2; \
+  done; \
   case "$TARGETARCH" in \
     amd64) chromium_url="$CHROMIUM_AMD64_URL"; chromium_sha256="$CHROMIUM_AMD64_SHA256"; common_url="$CHROMIUM_COMMON_AMD64_URL"; common_sha256="$CHROMIUM_COMMON_AMD64_SHA256" ;; \
     arm64) chromium_url="$CHROMIUM_ARM64_URL"; chromium_sha256="$CHROMIUM_ARM64_SHA256"; common_url="$CHROMIUM_COMMON_ARM64_URL"; common_sha256="$CHROMIUM_COMMON_ARM64_SHA256" ;; \

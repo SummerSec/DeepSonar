@@ -4,7 +4,7 @@
   "platforms": ["linux/amd64", "linux/arm64"],
   "project_opt_in": true,
   "toolset": "chrome-audit",
-  "aptSource": "snapshot.debian.org/archive/debian/20260731T162426Z",
+  "aptSource": "inherited-base-apt-snapshot",
   "apt": {
     "git": { "version": "snapshot", "capabilities": ["source-control", "partial-clone"] },
     "clang": { "version": "snapshot", "capabilities": ["cpp-compiler"] },

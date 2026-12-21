@@ -4,16 +4,20 @@
 ARG BASE_IMAGE=deepsonar-base:local
 FROM ${BASE_IMAGE} AS runtime-rootfs
 
-ARG DEBIAN_SNAPSHOT=20260731T162426Z
-
 USER root
 RUN set -eux; \
-  rm -f /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; \
-  printf 'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/%s bookworm main\n' "$DEBIAN_SNAPSHOT" >/etc/apt/sources.list; \
+  test -s /etc/apt/sources.list.d/debian.sources; \
+  test ! -e /etc/apt/sources.list; \
   printf 'Acquire::Retries "8";\n' > /etc/apt/apt.conf.d/80-retries; \
-  apt-get update; \
-  apt-get install -y --no-install-recommends \
-    ca-certificates curl git clang clang-tools clang-tidy clangd llvm binutils; \
+  for attempt in 1 2 3; do \
+    if apt-get update; then \
+      node /opt/deepsonar/base-apt-inputs.mjs /opt/deepsonar/base-apt-runtime.json verify-lists; \
+      if apt-get install -y --no-install-recommends \
+        ca-certificates curl git clang clang-tools clang-tidy clangd llvm binutils; then break; fi; \
+    fi; \
+    if [ "$attempt" = 3 ]; then exit 1; fi; \
+    rm -rf /var/lib/apt/lists/*; sleep 2; \
+  done; \
   tidy_bin="$(find /usr/lib -path '*/llvm-*/bin/clang-tidy' -type f -print -quit)"; \
   clangd_bin="$(find /usr/lib -path '*/llvm-*/bin/clangd' -type f -print -quit)"; \
   test -n "$tidy_bin" -a -x "$tidy_bin"; \
