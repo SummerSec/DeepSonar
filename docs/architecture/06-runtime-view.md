@@ -362,6 +362,13 @@ PostgreSQL 生命周期夹具通过真实 `closeVerifyRound` 事务覆盖 0 下�
 
 详细边界与注意力评审见[Kernel 平台门禁出口](../AGENT_REPAIR_LIFECYCLE.md#kernel-平台门禁出口1002-p0-3)。真实 Reaper/SQL/Control 拒绝与隔离历史回归接入 `ci:integration:completion-recovery`（工程验收以最终 SHA 的 GitHub Actions 为准，不代表原 P0-3 全部交付）。
 
+### 共享文件的维护与中断恢复（FR-ASSET-004）
+
+[平台维护门](../../apps/scheduler/src/index.ts)开启时启动[预留回收](../../apps/scheduler/src/domains/shared-assets/upload-storage.ts)和[分类补算](../../apps/scheduler/src/domains/shared-assets/classification-backfill.ts)。停止时取消后续轮次，已开始的事务仍按其提交结果对账。
+
+- 预留事务在配额锁内复核授权，再比较历史、核算字节。提交事务重新复核授权。两次检查之间不持有授权锁。原件在上传预留的行锁下写入。进程中断或提交结果未知时，先查预留和原件索引，再决定能否删除本次独占副本。回收跳过正在使用的预留，单个后端错误不阻断其他文件。未确认删除的副本继续计入配额。
+- 分类补算在事务外读取原件，逐版提交；新版本提交后若处于待补算状态，通知已开启的维护服务合并唤醒，扫描期间再次收到请求则在本轮结束后重查。升级规则后同步更新判断依据和列表所用的分类，按当前人工更正重新计算，保留版本标识和说明校验值。单个版本读取失败或事务冲突只计入跳过数，继续处理同批文件。只对未完成项作有限重试，用户可以照常按文件名查找。
+
 ## 非正常路径
 
 | 触发 | Scheduler 响应 | 结果和后续 |
