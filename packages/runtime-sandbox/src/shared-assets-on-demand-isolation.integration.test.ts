@@ -432,13 +432,33 @@ test(
       ]);
       guestId = cid.trim();
 
-      // 使用 #1734 assertDockerOnDemandContainerMount 校验真实 docker inspect 含 published subpath 且 RW=false
+      // 使用 #1734 assertDockerOnDemandContainerMount 校验真实 docker inspect（含 HostConfig.Mounts）
       const { stdout: inspectRaw } = await execFileP("docker", ["inspect", guestId]);
-      const inspected = JSON.parse(inspectRaw) as Array<{ Mounts?: unknown }>;
+      const inspected = JSON.parse(inspectRaw) as Array<{
+        Mounts?: unknown;
+        HostConfig?: { Mounts?: unknown } | null;
+      }>;
       assertDockerOnDemandContainerMount(inspected[0]!, {
         kind: "volume_subpath",
         volumeName: vol2,
       });
+      // 否定对照：剥离 HostConfig 与 Subpath 字段后仅保留真实 Source 路径，绝不凭路径后缀猜测放行
+      const mountsWithoutSubpath = Array.isArray(inspected[0]!.Mounts)
+        ? inspected[0]!.Mounts.map((entry) => {
+          if (!entry || typeof entry !== "object") return entry;
+          const copy = { ...(entry as Record<string, unknown>) };
+          delete copy.Subpath;
+          delete copy.VolumeOptions;
+          return copy;
+        })
+        : [];
+      assert.throws(
+        () => assertDockerOnDemandContainerMount(
+          { Mounts: mountsWithoutSubpath },
+          { kind: "volume_subpath", volumeName: vol2 },
+        ),
+        (err: unknown) => err instanceof OnDemandVolumeAdmissionError && err.code === "VOLUME_ROOT_EXPOSED",
+      );
 
       // 来宾侧验证 staging 与 host-meta 不可见、挂载点只读
       const isolated = await execGuest(
