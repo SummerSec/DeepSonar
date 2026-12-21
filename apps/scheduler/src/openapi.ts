@@ -1143,7 +1143,7 @@ const OPS: Op[] = [
         },
         shared_asset_inputs: {
           ...z.toJSONSchema(SharedAssetInputsList, { target: "openapi-3.0", io: "input" }),
-          description: "可选精确共享资产版本引用数组（最多 50 项，每项为 version_id + 64 位小写 content_sha256）；省略时按授权范围自动冻结候选且初始交付为 0 份。提交前若所选文件已升版，返回 409 shared_asset_input_superseded 且不静默替换。",
+          description: "可选精确共享资产版本引用数组（最多 50 项，每项为 version_id + 64 位小写 content_sha256）；提供时仅初始交付指定版本，省略时按授权范围自动冻结（阶段 C 按需交付上线前非隔离任务保留已授权文件初始可读交付，上线后切为零初始交付）。提交前若所选文件已升版，返回 409 shared_asset_input_superseded 且不静默替换。",
         },
         schedule_beijing_8am: {
           type: "boolean",
