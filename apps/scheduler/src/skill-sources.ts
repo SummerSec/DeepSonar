@@ -16,6 +16,8 @@ import {
   validateModuleSelectors,
 } from "@deepsonar/shared-types";
 import { config } from "./config.js";
+import { OfficialCatalogError } from "./domains/skill-source/official-catalog-release.js";
+import { computeRateLimitWindow, defaultRateLimitWindows, type SkillSourceRateLimitWindow } from "./domains/skill-source/official-rate-limit.js";
 import { isOfficialSkillSource } from "./domains/skill-source/official-catalog.js";
 import { sql } from "./db.js";
 import { persistSkillSourceManifest } from "./job-skill-catalog.js";
@@ -1050,21 +1052,36 @@ export async function runWithTimeout<T>(
   }
 }
 
-export async function syncTrustedSkillSourcesOnce(deps: {
+interface BootRateLimitOptions {
+  now?: () => number;
+  rateLimitWindows?: Map<string, SkillSourceRateLimitWindow>;
+}
+
+/** 返回本轮最早可重试时刻。无法表示的上游窗口只暂停该来源。 */
+export async function syncTrustedSkillSourcesOnce(deps: BootRateLimitOptions & {
   listSources: () => Promise<Array<{ id: string; name: string }>>;
   sync: (id: string, signal: AbortSignal) => Promise<{ modules: number }>;
   timeoutMs: number;
   signal?: AbortSignal;
-}): Promise<void> {
+}): Promise<number | null> {
+  const now = deps.now ?? Date.now;
+  const windows = deps.rateLimitWindows ?? defaultRateLimitWindows;
+  let retryAt = Infinity;
   const sources = await deps.listSources();
   if (deps.signal?.aborted) throw abortReason(deps.signal, "skill-source boot sync");
   if (sources.length === 0) {
     console.log("[boot] 无已信任模块源，跳过启动同步");
-    return;
+    return null;
   }
   const failures: Array<{ source: string; error: unknown }> = [];
   for (const src of sources) {
     if (deps.signal?.aborted) throw abortReason(deps.signal, "skill-source boot sync");
+    const window = windows.get(src.id);
+    if (window && window.untilMs > now()) {
+      retryAt = Math.min(retryAt, window.untilMs);
+      continue;
+    }
+    windows.delete(src.id);
     try {
       const result = await runWithTimeout(
         (signal) => deps.sync(src.id, signal),
@@ -1075,6 +1092,14 @@ export async function syncTrustedSkillSourcesOnce(deps: {
       console.log(`[boot] 模块源 ${src.name} 同步完成：${result.modules} 个模块`);
     } catch (error) {
       if (deps.signal?.aborted) throw error;
+      if (error instanceof OfficialCatalogError && error.code === "official_rate_limited") {
+        const window = computeRateLimitWindow(error, now());
+        windows.set(src.id, { ...window, sourceName: src.name, warnedWindowUntilMs: window.untilMs });
+        retryAt = Math.min(retryAt, window.untilMs);
+        const resume = window.pausedAutoCheck ? "暂停自动检查" : new Date(window.untilMs).toISOString() + " 后重试";
+        console.warn(`[boot] 模块源 ${src.name} 触发上游限流（official_rate_limited），${resume}`);
+        continue;
+      }
       console.warn(
         `[boot] 模块源 ${src.name} 同步失败（不阻塞启动）:`,
         error instanceof Error ? error.message : error,
@@ -1088,12 +1113,13 @@ export async function syncTrustedSkillSourcesOnce(deps: {
       .join("; ");
     throw new AggregateError(failures.map(({ error }) => error), `模块源启动同步失败: ${detail}`);
   }
+  return Number.isFinite(retryAt) ? retryAt : null;
 }
 
 /**
  * 启动同步不阻塞 listen。GitHub 不可达时有界超时并后台重试。
  */
-export function startSkillSourceBootSync(deps: {
+export function startSkillSourceBootSync(deps: BootRateLimitOptions & {
   enabled?: boolean;
   listSources?: () => Promise<Array<{ id: string; name: string }>>;
   sync?: (id: string, signal: AbortSignal) => Promise<{ modules: number }>;
@@ -1129,8 +1155,11 @@ export function startSkillSourceBootSync(deps: {
       const controller = new AbortController();
       currentController = controller;
       try {
-        await syncTrustedSkillSourcesOnce({ listSources, sync, timeoutMs, signal: controller.signal });
-        return;
+        const retryAt = await syncTrustedSkillSourcesOnce({ listSources, sync, timeoutMs, signal: controller.signal,
+          now: deps.now, rateLimitWindows: deps.rateLimitWindows });
+        if (retryAt === null || stopped) return;
+        // Node 定时器超过有符号 32 位上限会立即触发。分段等待，醒来仍按绝对时间核对。
+        await sleep(Math.min(2_147_483_647, Math.max(1, retryAt - (deps.now ?? Date.now)())));
       } catch (error) {
         if (stopped || controller.signal.aborted) return;
         const delay = delays[Math.min(attempt - 1, delays.length - 1)] ?? 30_000;

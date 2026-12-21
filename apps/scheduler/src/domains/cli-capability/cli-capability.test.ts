@@ -52,7 +52,7 @@ test("catalog registers phase-1 CLI capability ids plus binary.rea.cli (offline)
   assert.equal(findCliCapability("yaml.query.yq")?.default_available, false);
   assert.equal(findCliCapability("patch.diff")?.default_available, false);
   assert.equal(findCliCapability("binary.rea.cli")?.tool, "rea");
-  assert.equal(findCliCapability("binary.rea.cli")?.tool_version, "6.4.0");
+  assert.equal(findCliCapability("binary.rea.cli")?.tool_version, "7.2.0");
   assert.deepEqual(findCliCapability("binary.rea.cli")?.compatible_images, ["deepsonar-reverse"]);
   assert.equal(findCliCapability("binary.rea.cli")?.default_available, true);
 });

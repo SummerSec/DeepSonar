@@ -39,7 +39,7 @@ try {
   const manifestSha = createHash("sha256").update(manifestBytes).digest("hex");
   report.image = { id: image.Id, architecture: image.Architecture, tool_manifest_sha256: manifestSha };
   const helperImage = process.env.DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE?.trim()
-    || "docker.io/library/busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23";
+    || "docker.io/library/busybox@sha256:d08c8fa1bd2ff48a2e28bab531d5076edf66eed42730a526557206210ebe529c";
   try { execFileSync("docker", ["image", "inspect", helperImage], { stdio: ["ignore", "pipe", "pipe"] }); }
   catch { execFileSync("docker", ["pull", helperImage], { stdio: "inherit" }); }
   process.env.DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE = helperImage;

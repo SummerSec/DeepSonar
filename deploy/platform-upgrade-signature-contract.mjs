@@ -1,6 +1,6 @@
 import {createHash} from 'node:crypto';
 export const COSIGN_SIGN_PREDICATE = 'https://sigstore.dev/cosign/sign/v1';
-export const COSIGN_VERSION = 'v3.1.4';
+export const COSIGN_VERSION = 'v3.1.7';
 export const PLATFORM_SIGNER_REPOSITORY = 'SummerSec/DeepSonar';
 export const PLATFORM_SIGNER_ISSUER = 'https://token.actions.githubusercontent.com';
 export const PLATFORM_SERVICES = ['scheduler', 'web', 'image-admission'];

@@ -12,7 +12,7 @@ ARG V8_BUILDER_IMAGE=node:22-bookworm-slim@sha256:f32b81066cde10a75dbac966460995
 # original builder inherited one from deepsonar-base. Bootstrap the bundle from
 # Debian's default (http) archive, same idiom as Dockerfile.agent-kali-minimal,
 # so the snapshot sources below can stay https.
-ARG CA_IMAGE=debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818
+ARG CA_IMAGE=debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 ARG DEBIAN_SNAPSHOT=20260731T162426Z
 ARG DEBIAN_SECURITY_SNAPSHOT=20260731T162426Z
 # base 镜像的 python3.11 家族跟随 Debian 安全更新前移（libpython3.11-stdlib 的点版本会变），

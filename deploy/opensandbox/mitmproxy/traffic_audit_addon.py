@@ -169,16 +169,116 @@ _TLS_TIMEOUT_LIBCURL_ERROR_CODES = frozenset({28})
 _TLS_LIBCURL_ERROR_CODES = _TLS_CERT_VERIFY_LIBCURL_ERROR_CODES | _TLS_HANDSHAKE_LIBCURL_ERROR_CODES
 _LIBCURL_CODE_RE = re.compile(r"\bcurl:\s*\((\d+)\)", re.IGNORECASE)
 _TLS_IMPERSONATE_HEADER = "x-deepsonar-tls-impersonate"
+_TLS_JA3_HEADER = "x-deepsonar-tls-ja3"
+_TLS_AKAMAI_HEADER = "x-deepsonar-tls-akamai"
+_TLS_EXTRA_FP_HEADER = "x-deepsonar-tls-extra-fp"
+_TLS_CONTROL_HEADERS = frozenset({
+    _TLS_IMPERSONATE_HEADER,
+    _TLS_JA3_HEADER,
+    _TLS_AKAMAI_HEADER,
+    _TLS_EXTRA_FP_HEADER,
+})
+_TLS_IMPERSONATE_DISABLE_TOKENS = frozenset({"off", "false", "0", "none"})
 _TLS_IMPERSONATE_PROFILES = frozenset({
+    # Rolling aliases
     "chrome",
+    "firefox",
     "edge",
     "safari",
     "safari_ios",
+    "safari_beta",
+    "safari_ios_beta",
     "chrome_android",
+    "tor",
+    # Chrome pinned versions (curl_cffi 0.17.1)
+    "chrome99",
+    "chrome100",
+    "chrome101",
+    "chrome104",
+    "chrome107",
+    "chrome110",
+    "chrome116",
+    "chrome119",
+    "chrome120",
+    "chrome123",
+    "chrome124",
+    "chrome131",
+    "chrome133a",
+    "chrome136",
+    "chrome142",
+    "chrome145",
+    "chrome146",
+    "chrome150",
+    "chrome151",
+    "chrome151_macos",
+    "chrome152",
+    "chrome152_macos",
+    "chrome154",
+    "chrome99_android",
+    "chrome131_android",
+    # Firefox pinned versions
+    "firefox133",
+    "firefox135",
+    "firefox144",
+    "firefox147",
+    "firefox153",
+    "firefox154",
+    "firefox155",
+    "firefox160",
+    # Safari pinned versions & legacy aliases
+    "safari153",
+    "safari155",
+    "safari170",
+    "safari172_ios",
+    "safari180",
+    "safari180_ios",
+    "safari184",
+    "safari184_ios",
+    "safari260",
+    "safari2601",
+    "safari260_ios",
+    "safari270",
+    "safari270_ios",
+    "safari15_3",
+    "safari15_5",
+    "safari17_0",
+    "safari17_2_ios",
+    "safari18_0",
+    "safari18_0_ios",
+    "safari18_4",
+    "safari18_4_ios",
+    # Edge & Tor pinned versions
+    "edge99",
+    "edge101",
+    "tor145",
+    # Explicit disable tokens
     "off",
     "false",
     "0",
     "none",
+})
+_TLS_JA3_MAX_LEN = 2048
+_TLS_AKAMAI_MAX_LEN = 1024
+_TLS_EXTRA_FP_MAX_LEN = 4096
+_TLS_JA3_FIELD_RE = re.compile(r"^(?:\d+(?:-\d+)*)?$")
+_TLS_ALLOWED_EXTRA_FP_KEYS = frozenset({
+    "tls_min_version",
+    "tls_grease",
+    "tls_grease_sigalgs",
+    "tls_permute_extensions",
+    "tls_cert_compression",
+    "tls_signature_algorithms",
+    "tls_delegated_credential",
+    "tls_record_size_limit",
+    "http2_stream_weight",
+    "http2_stream_exclusive",
+    "http2_no_priority",
+    "header_order",
+    "split_cookies",
+    "form_boundary",
+    "http3_sig_hash_algs",
+    "http3_tls_extension_order",
+    "quic_initial_packet_number",
 })
 _STREAM_BODY_TIMEOUT_S = 30
 _IMPERSONATE_CONNECT_TIMEOUT_S = 30
@@ -652,28 +752,219 @@ def _is_retryable_tls_handshake_error(exc: BaseException) -> bool:
     )
 
 
+def _is_supported_tls_profile(candidate: str) -> bool:
+    if not candidate:
+        return False
+    if candidate in _TLS_IMPERSONATE_PROFILES:
+        return True
+    try:
+        imp_mod = __import__("curl_cffi.requests.impersonate", fromlist=["BrowserType", "REAL_TARGET_MAP"])
+        real_map = getattr(imp_mod, "REAL_TARGET_MAP", None)
+        if isinstance(real_map, dict) and candidate in real_map:
+            return True
+        browser_type = getattr(imp_mod, "BrowserType", None)
+        if browser_type is not None and any(getattr(m, "value", None) == candidate for m in browser_type):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def resolve_tls_impersonate_profile(req: Any, default_profile: str | None) -> str:
     """Allow one internal per-request profile override. Unknown values fall back to the default."""
     override = _header_get(getattr(req, "headers", None), _TLS_IMPERSONATE_HEADER).strip().lower()
-    if override in _TLS_IMPERSONATE_PROFILES:
+    if _is_supported_tls_profile(override):
         return override
     return (default_profile or "chrome").strip().lower()
 
 
+def _is_printable_ascii(text: str) -> bool:
+    return all(0x20 <= ord(ch) <= 0x7E for ch in text)
+
+
+def resolve_tls_fingerprint_controls(
+    req: Any,
+    default_profile: str | None,
+) -> dict[str, Any]:
+    """Parse per-request browser impersonation and optional custom JA3/Akamai/Extra-FP overrides."""
+    headers = getattr(req, "headers", None)
+    raw_impersonate = _header_get(headers, _TLS_IMPERSONATE_HEADER).strip().lower()
+    raw_ja3 = _header_get(headers, _TLS_JA3_HEADER).strip()
+    raw_akamai = _header_get(headers, _TLS_AKAMAI_HEADER).strip()
+    raw_extra_fp = _header_get(headers, _TLS_EXTRA_FP_HEADER).strip()
+
+    explicit_profile = raw_impersonate if _is_supported_tls_profile(raw_impersonate) else None
+    has_custom_fp = bool(raw_ja3 or raw_akamai or raw_extra_fp)
+
+    if explicit_profile in _TLS_IMPERSONATE_DISABLE_TOKENS and has_custom_fp:
+        return {
+            "profile": explicit_profile,
+            "ja3": None,
+            "akamai": None,
+            "extra_fp": None,
+            "error": {
+                "code": "CONFLICTING_TLS_HEADERS",
+                "header": _TLS_IMPERSONATE_HEADER,
+                "reason": "cannot disable TLS impersonation while supplying custom JA3/Akamai/Extra-FP headers",
+                "expected_format": "omit X-DeepSonar-TLS-Impersonate or set a browser profile when using custom TLS headers",
+                "next_step": "remove X-DeepSonar-TLS-Impersonate: off or remove custom TLS fingerprint headers and retry",
+            },
+        }
+
+    ja3: str | None = None
+    if raw_ja3:
+        if len(raw_ja3) > _TLS_JA3_MAX_LEN or not _is_printable_ascii(raw_ja3):
+            return {
+                "profile": None,
+                "ja3": None,
+                "akamai": None,
+                "extra_fp": None,
+                "error": {
+                    "code": "INVALID_TLS_JA3",
+                    "header": _TLS_JA3_HEADER,
+                    "reason": f"JA3 string must be printable ASCII up to {_TLS_JA3_MAX_LEN} bytes",
+                    "expected_format": "771,<ciphers>,<extensions>,<curves>,<ec_point_formats>",
+                    "next_step": "pass a valid 5-field numeric JA3 string starting with 771 and retry",
+                },
+            }
+        parts = raw_ja3.split(",")
+        if (
+            len(parts) != 5
+            or parts[0] != "771"
+            or not parts[1]
+            or not all(_TLS_JA3_FIELD_RE.match(p) for p in parts[1:])
+        ):
+            return {
+                "profile": None,
+                "ja3": None,
+                "akamai": None,
+                "extra_fp": None,
+                "error": {
+                    "code": "INVALID_TLS_JA3",
+                    "header": _TLS_JA3_HEADER,
+                    "reason": "JA3 must have 5 comma-separated numeric/dash fields starting with TLS 1.2 (771) and non-empty ciphers",
+                    "expected_format": "771,<ciphers>,<extensions>,<curves>,<ec_point_formats>",
+                    "next_step": "fix the 5 JA3 fields (e.g. 771,4865-4866-4867-49195-49199,0-23-65281-10-11-35-16-5-13-18-51-45-43-27-21,29-23-24,0) and retry",
+                },
+            }
+        ja3 = raw_ja3
+
+    akamai: str | None = None
+    if raw_akamai:
+        parts = raw_akamai.split("|")
+        if (
+            len(raw_akamai) > _TLS_AKAMAI_MAX_LEN
+            or not _is_printable_ascii(raw_akamai)
+            or len(parts) != 4
+            or not all(p.strip() for p in parts)
+        ):
+            return {
+                "profile": None,
+                "ja3": None,
+                "akamai": None,
+                "extra_fp": None,
+                "error": {
+                    "code": "INVALID_TLS_AKAMAI",
+                    "header": _TLS_AKAMAI_HEADER,
+                    "reason": f"Akamai HTTP/2 fingerprint must be printable ASCII (<= {_TLS_AKAMAI_MAX_LEN} bytes) with 4 non-empty '|'-separated fields",
+                    "expected_format": "<settings>|<window_update>|<priorities>|<pseudo_header_order>",
+                    "next_step": "fix the 4 '|'-separated Akamai fields (e.g. 1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p) and retry",
+                },
+            }
+        akamai = raw_akamai
+
+    extra_fp: dict[str, Any] | None = None
+    if raw_extra_fp:
+        if len(raw_extra_fp) > _TLS_EXTRA_FP_MAX_LEN:
+            return {
+                "profile": None,
+                "ja3": None,
+                "akamai": None,
+                "extra_fp": None,
+                "error": {
+                    "code": "INVALID_TLS_EXTRA_FP",
+                    "header": _TLS_EXTRA_FP_HEADER,
+                    "reason": f"Extra-FP JSON exceeds {_TLS_EXTRA_FP_MAX_LEN} bytes",
+                    "expected_format": "JSON object with allowlisted curl_cffi ExtraFpDict keys",
+                    "next_step": "shrink X-DeepSonar-TLS-Extra-FP JSON and retry",
+                },
+            }
+        try:
+            parsed_extra = json.loads(raw_extra_fp)
+        except Exception as exc:
+            return {
+                "profile": None,
+                "ja3": None,
+                "akamai": None,
+                "extra_fp": None,
+                "error": {
+                    "code": "INVALID_TLS_EXTRA_FP",
+                    "header": _TLS_EXTRA_FP_HEADER,
+                    "reason": f"invalid JSON in {_TLS_EXTRA_FP_HEADER}: {exc}",
+                    "expected_format": "JSON object with allowlisted curl_cffi ExtraFpDict keys",
+                    "next_step": "provide valid JSON in X-DeepSonar-TLS-Extra-FP and retry",
+                },
+            }
+        if not isinstance(parsed_extra, dict) or not parsed_extra:
+            return {
+                "profile": None,
+                "ja3": None,
+                "akamai": None,
+                "extra_fp": None,
+                "error": {
+                    "code": "INVALID_TLS_EXTRA_FP",
+                    "header": _TLS_EXTRA_FP_HEADER,
+                    "reason": "X-DeepSonar-TLS-Extra-FP must be a non-empty JSON object",
+                    "expected_format": "JSON object with allowlisted curl_cffi ExtraFpDict keys",
+                    "next_step": "provide a JSON object (e.g. {\"tls_grease\": true}) and retry",
+                },
+            }
+        disallowed = sorted(str(k) for k in parsed_extra if k not in _TLS_ALLOWED_EXTRA_FP_KEYS)
+        if disallowed:
+            return {
+                "profile": None,
+                "ja3": None,
+                "akamai": None,
+                "extra_fp": None,
+                "error": {
+                    "code": "INVALID_TLS_EXTRA_FP",
+                    "header": _TLS_EXTRA_FP_HEADER,
+                    "reason": f"unsupported Extra-FP keys: {', '.join(disallowed)}",
+                    "expected_format": f"allowlisted keys: {', '.join(sorted(_TLS_ALLOWED_EXTRA_FP_KEYS))}",
+                    "next_step": "remove unsupported keys from X-DeepSonar-TLS-Extra-FP and retry",
+                },
+            }
+        extra_fp = parsed_extra
+
+    if has_custom_fp and explicit_profile is None:
+        # Pure custom JA3/Akamai/Extra-FP without an explicit browser profile: avoid default chrome conflict.
+        profile: str | None = None
+    else:
+        profile = resolve_tls_impersonate_profile(req, default_profile)
+
+    return {
+        "profile": profile,
+        "ja3": ja3,
+        "akamai": akamai,
+        "extra_fp": extra_fp,
+        "error": None,
+    }
+
+
 def strip_tls_impersonate_header(headers: Any) -> None:
-    """Drop the internal override before the request is forwarded upstream."""
+    """Drop all internal TLS fingerprint control headers before forwarding upstream."""
     if headers is None:
         return
     if hasattr(headers, "fields"):
         headers.fields = tuple(
             (k, v)
             for k, v in headers.fields
-            if (k.decode("latin1") if isinstance(k, (bytes, bytearray)) else str(k)).lower() != _TLS_IMPERSONATE_HEADER
+            if (k.decode("latin1") if isinstance(k, (bytes, bytearray)) else str(k)).lower() not in _TLS_CONTROL_HEADERS
         )
         return
     if isinstance(headers, dict):
         for key in list(headers):
-            if str(key).lower() == _TLS_IMPERSONATE_HEADER:
+            if str(key).lower() in _TLS_CONTROL_HEADERS:
                 del headers[key]
 
 
@@ -681,9 +972,13 @@ def should_impersonate_request(
     req: Any,
     traffic_class: str,
     profile: str | None,
+    *,
+    has_custom_fp: bool = False,
 ) -> bool:
     """Use curl_cffi browser TLS only for target HTTPS; keep plain HTTP, upgrades, and SSE on native mitmproxy."""
-    if not profile or profile.lower() in ("off", "false", "0", "none"):
+    if profile and profile.lower() in _TLS_IMPERSONATE_DISABLE_TOKENS:
+        return False
+    if not profile and not has_custom_fp:
         return False
     if traffic_class != "target":
         return False
@@ -789,20 +1084,24 @@ def _checkin_pooled_session(
 
 async def forward_with_tls_impersonation(
     req: Any,
-    profile: str,
+    profile: str | None,
     async_session_factory: Any = None,
     upstream_proxy: str | None = None,
     *,
     session_pool: dict[tuple[int, str, str | None], Any] | None = None,
     handshake_retry_delays_s: tuple[float, ...] = _IMPERSONATE_HANDSHAKE_RETRY_DELAYS_S,
     stream_large_body_bytes: int | None = None,
+    ja3: str | None = None,
+    akamai: str | None = None,
+    extra_fp: dict[str, Any] | None = None,
 ) -> ImpersonatedResponse | ImpersonatedStreamHandle | None:
     """Send one HTTP/HTTPS request asynchronously via curl_cffi with browser ClientHello and strict TLS verification.
 
     Non-streaming responses check out an exclusive AsyncSession from session_pool (for keep-alive /
     HTTP/2 / TLS resumption) and clear its cookie jar before returning it so concurrent requests never
-    close each other's session or bleed cookies. Streaming and oversized chunked responses detach
-    session ownership into ImpersonatedStreamHandle.
+    close each other's session or bleed cookies. Custom JA3/Akamai/Extra-FP requests use a dedicated
+    ephemeral AsyncSession (never pooled) to avoid fingerprint bleed and unbounded pool growth.
+    Streaming and oversized chunked responses detach session ownership into ImpersonatedStreamHandle.
     """
     if async_session_factory is None:
         try:
@@ -826,8 +1125,11 @@ async def forward_with_tls_impersonation(
     ) or None
     body = getattr(req, "raw_content", None) or None
 
+    has_custom_fp = bool(ja3 or akamai or extra_fp)
+    effective_pool = None if has_custom_fp else session_pool
+    effective_profile_label = profile or ("custom" if has_custom_fp else "chrome")
     loop_key = id(asyncio.get_running_loop())
-    pool_key = (loop_key, profile, proxy)
+    pool_key = (loop_key, effective_profile_label, proxy)
     max_attempts = len(handshake_retry_delays_s) + 1
     stream_threshold = (
         min(max(1024, int(stream_large_body_bytes)), _MAX_IMPERSONATED_BODY_BYTES)
@@ -836,11 +1138,20 @@ async def forward_with_tls_impersonation(
     )
 
     for attempt in range(max_attempts):
-        checked_out = _checkout_pooled_session(session_pool, pool_key)
+        checked_out = _checkout_pooled_session(effective_pool, pool_key)
         if checked_out is not None:
             raw_sess, entered_sess = checked_out
         else:
-            raw_sess = async_session_factory(impersonate=profile)
+            sess_kwargs: dict[str, Any] = {}
+            if profile:
+                sess_kwargs["impersonate"] = profile
+            if ja3:
+                sess_kwargs["ja3"] = ja3
+            if akamai:
+                sess_kwargs["akamai"] = akamai
+            if extra_fp:
+                sess_kwargs["extra_fp"] = extra_fp
+            raw_sess = async_session_factory(**sess_kwargs)
             entered_sess = await raw_sess.__aenter__() if hasattr(raw_sess, "__aenter__") else raw_sess
 
         resp: Any = None
@@ -876,7 +1187,7 @@ async def forward_with_tls_impersonation(
                     response=resp,
                     primary_ip=primary_ip,
                     local_ip=local_ip,
-                    tls_profile=profile,
+                    tls_profile=effective_profile_label,
                 )
 
             if hasattr(resp, "aiter_content"):
@@ -907,7 +1218,7 @@ async def forward_with_tls_impersonation(
                             response=resp,
                             primary_ip=primary_ip,
                             local_ip=local_ip,
-                            tls_profile=profile,
+                            tls_profile=effective_profile_label,
                             prefix_chunks=chunks,
                             chunk_iter=chunk_iter,
                         )
@@ -943,7 +1254,7 @@ async def forward_with_tls_impersonation(
             if hasattr(resp, "aclose"):
                 await resp.aclose()
         finally:
-            if not _checkin_pooled_session(session_pool, pool_key, raw_sess, entered_sess):
+            if not _checkin_pooled_session(effective_pool, pool_key, raw_sess, entered_sess):
                 await _close_async_session(raw_sess)
 
         return ImpersonatedResponse(
@@ -952,7 +1263,7 @@ async def forward_with_tls_impersonation(
             content=content,
             primary_ip=primary_ip,
             local_ip=local_ip,
-            tls_profile=profile,
+            tls_profile=effective_profile_label,
             streaming=False,
         )
     return None
@@ -1546,18 +1857,21 @@ class DeepSonarTrafficAuditAddon:
 
         resolved_ingest_url = ingest_url or env_ingest_url
         resolved_ingest_token = ingest_token or env_ingest_token
+        explicit_cfg_path = ingest_config_path or env_cfg_path
         resolved_cfg_path = (
-            ingest_config_path
-            or env_cfg_path
+            explicit_cfg_path
             or (_DEFAULT_SIDECAR_CONFIG_PATH if transparent_enabled else None)
         )
+        # Decouple default-on Egress TLS fingerprint impersonation from traffic-audit capture:
+        # transparent mode enables TLS impersonation immediately, while capture stays off until
+        # explicit capture output/ingest or a valid per-Attempt sidecar ingest.json is delivered.
         self._capture_enabled = (
             output_dir is not None
             or bool(env_out_dir)
             or bool(resolved_ingest_url)
-            or bool(resolved_cfg_path)
-            or transparent_enabled
+            or bool(explicit_cfg_path)
         )
+        self._impersonation_enabled = transparent_enabled or self._capture_enabled
         # Fail closed: OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT only indicates the proxy is running.
         # TLS-failure decrypted request payload archival requires explicit per-Attempt authorization
         # via allow_tls_decryption=True or a valid sidecar ingest.json with boolean allow_tls_decryption=true.
@@ -1565,6 +1879,7 @@ class DeepSonarTrafficAuditAddon:
         self._tls_decryption_authorized = (
             bool(allow_tls_decryption) if allow_tls_decryption is not None else False
         )
+        self._tls_decryption_explicitly_denied = allow_tls_decryption is False
         initial_secrets = {
             s.strip()
             for s in (
@@ -1631,7 +1946,7 @@ class DeepSonarTrafficAuditAddon:
             )
         )
         self._shipper: _SchedulerIngestShipper | None = None
-        if self._capture_enabled and (resolved_ingest_url or resolved_cfg_path):
+        if (self._capture_enabled or self._impersonation_enabled) and (resolved_ingest_url or resolved_cfg_path):
             self._shipper = _SchedulerIngestShipper(
                 ingest_url=resolved_ingest_url,
                 ingest_token=resolved_ingest_token,
@@ -1665,6 +1980,13 @@ class DeepSonarTrafficAuditAddon:
         self._apply_sidecar_config(data)
 
     def _apply_sidecar_config(self, cfg: dict[str, Any]) -> None:
+        if not self._capture_enabled:
+            self._capture_enabled = True
+            try:
+                self.output_dir.mkdir(parents=True, exist_ok=True)
+                self.blobs_dir.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
         if cfg.get("job_id"):
             self.job_id = str(cfg["job_id"])
         if cfg.get("attempt_id"):
@@ -1675,8 +1997,10 @@ class DeepSonarTrafficAuditAddon:
             self.agent_role = str(cfg["agent_role"])
         if self._explicit_tls_decryption_arg is None:
             self._tls_decryption_authorized = cfg.get("allow_tls_decryption") is True
+            self._tls_decryption_explicitly_denied = cfg.get("allow_tls_decryption") is False
         elif isinstance(cfg.get("allow_tls_decryption"), bool):
             self._tls_decryption_authorized = bool(cfg["allow_tls_decryption"])
+            self._tls_decryption_explicitly_denied = not bool(cfg["allow_tls_decryption"])
         token = cfg.get("ingest_token")
         if isinstance(token, str) and token.strip():
             self._known_platform_secrets = self._known_platform_secrets | {token.strip()}
@@ -2041,39 +2365,54 @@ class DeepSonarTrafficAuditAddon:
                     self._known_platform_secrets,
                 )
 
-        payload = {
-            "kind": "dns" if is_doh else protocol,
-            "request": {
-                "method": req_method,
-                "url": req_url,
-                "headers": sanitize_headers(req_headers, traffic_class),
-                "body_base64": base64.b64encode(req_raw).decode("ascii"),
-            },
-            "response": None
-            if resp is None
-            else {
-                "status_code": getattr(resp, "status_code", None),
-                "headers": sanitize_headers(resp_headers, traffic_class),
-                "body_base64": base64.b64encode(resp_raw).decode("ascii"),
-            },
-        }
-        dns_evidence: dict[str, Any] | None = None
-        if is_doh:
-            dns_evidence = {
-                "query_name": host or "unknown",
-                "query_type": "DOH",
-                "resolver": f"{host}:{port}" if host and port else (host or None),
-                "transport": "doh",
-                "rcode": str(getattr(resp, "status_code", "UNKNOWN")) if resp is not None else "ERROR",
-                "answers": [],
-                "encrypted": True,
-                "error": visibility_reason,
+        metadata_only_tls = (
+            scheme == "https"
+            and self._tls_decryption_explicitly_denied
+            and not self._tls_decryption_authorized
+        )
+        if metadata_only_tls:
+            if error_override is None:
+                capture_status = "plaintext_unavailable"
+                visibility_reason = visibility_reason or "tls_decryption_disabled"
+            sha256, blob_bytes, blob_path, truncated = None, 0, None, False
+            payload = None
+            dns_evidence = None
+            recorded_path = "/"
+        else:
+            payload = {
+                "kind": "dns" if is_doh else protocol,
+                "request": {
+                    "method": req_method,
+                    "url": req_url,
+                    "headers": sanitize_headers(req_headers, traffic_class),
+                    "body_base64": base64.b64encode(req_raw).decode("ascii"),
+                },
+                "response": None
+                if resp is None
+                else {
+                    "status_code": getattr(resp, "status_code", None),
+                    "headers": sanitize_headers(resp_headers, traffic_class),
+                    "body_base64": base64.b64encode(resp_raw).decode("ascii"),
+                },
             }
-            payload["dns"] = dns_evidence
-        sha256, blob_bytes, blob_path, truncated = self._persist_blob(payload)
-        if truncated:
-            capture_status = "truncated"
-            visibility_reason = "storage_quota_exceeded"
+            dns_evidence = None
+            if is_doh:
+                dns_evidence = {
+                    "query_name": host or "unknown",
+                    "query_type": "DOH",
+                    "resolver": f"{host}:{port}" if host and port else (host or None),
+                    "transport": "doh",
+                    "rcode": str(getattr(resp, "status_code", "UNKNOWN")) if resp is not None else "ERROR",
+                    "answers": [],
+                    "encrypted": True,
+                    "error": visibility_reason,
+                }
+                payload["dns"] = dns_evidence
+            sha256, blob_bytes, blob_path, truncated = self._persist_blob(payload)
+            if truncated:
+                capture_status = "truncated"
+                visibility_reason = "storage_quota_exceeded"
+            recorded_path = req_path
 
         rec = self._base_record(
             traffic_class=traffic_class,
@@ -2104,7 +2443,7 @@ class DeepSonarTrafficAuditAddon:
         rec.update({
             "method": req_method,
             "scheme": scheme,
-            "path_query": req_path,
+            "path_query": recorded_path,
             "status_code": getattr(resp, "status_code", None) if resp is not None else None,
             "blob_sha256": sha256,
             "blob_bytes": blob_bytes,
@@ -2112,19 +2451,20 @@ class DeepSonarTrafficAuditAddon:
             "tls_profile": meta.get("deepsonar_tls_profile"),
             **({"dns_evidence": dns_evidence} if dns_evidence is not None else {}),
             "summary": {
-                "request_bytes": len(req_raw),
-                "response_bytes": len(resp_raw),
+                "request_bytes": 0 if metadata_only_tls else len(req_raw),
+                "response_bytes": 0 if metadata_only_tls else len(resp_raw),
                 "platform_credentials_scrubbed": bool(scrub_platform_credentials),
                 "tls_profile": meta.get("deepsonar_tls_profile"),
+                **({"tls_custom_fp": True} if meta.get("deepsonar_tls_custom_fp") else {}),
                 "streaming": bool(meta.get("deepsonar_streaming")),
                 **({"truncated": True} if meta.get("deepsonar_stream_truncated") or truncated else {}),
                 **segment_summary,
             },
         })
-        return self._append_record(rec, raw_payload=None if truncated else payload)
+        return self._append_record(rec, raw_payload=None if (truncated or payload is None) else payload)
 
     def running(self) -> None:
-        if not self._capture_enabled:
+        if not (self._capture_enabled or self._impersonation_enabled):
             return
         try:
             options = getattr(__import__("mitmproxy"), "ctx").options
@@ -2137,6 +2477,18 @@ class DeepSonarTrafficAuditAddon:
             os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_SERVER_MIN"),
             os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_SERVER_MAX"),
         )
+
+    def _set_flow_response(self, flow: Any, status_code: int, body: bytes, headers: list[tuple[str, str]]) -> None:
+        raw_headers = [
+            (k.encode("latin1", "replace"), v.encode("latin1", "replace"))
+            for k, v in headers
+        ]
+        try:
+            http_mod = __import__("mitmproxy.http", fromlist=["Response"])
+            flow.response = http_mod.Response.make(status_code, body, raw_headers)
+        except Exception:
+            if self._response_factory is not None:
+                flow.response = self._response_factory(status_code, body, headers)
 
     def _record_impersonation_failure(
         self,
@@ -2151,6 +2503,15 @@ class DeepSonarTrafficAuditAddon:
         reason_prefix, capture_status = classify_tls_failure(exc)
         raw_reason = f"{reason_prefix}:{exc}"
         reason, _ = scrub_platform_credentials_text(raw_reason, self._known_platform_secrets)
+        if not self._capture_enabled:
+            try:
+                flow_mod = __import__("mitmproxy.flow", fromlist=["Error"])
+                flow.error = flow_mod.Error(reason)
+            except Exception:
+                pass
+            if hasattr(flow, "kill"):
+                flow.kill()
+            return
         if reason_prefix in ("tls_verify_failed", "tls_handshake_failed", "tls_handshake_timeout"):
             if self._can_retain_tls_failure_request_payload(traffic_class):
                 # Persist the already-decrypted target request (response=None) only when capture and
@@ -2200,29 +2561,59 @@ class DeepSonarTrafficAuditAddon:
 
     async def request(self, flow: Any) -> None:
         req = getattr(flow, "request", None)
-        if req is None or getattr(flow, "response", None) is not None or not self._capture_enabled:
+        if req is None or getattr(flow, "response", None) is not None or not (self._capture_enabled or self._impersonation_enabled):
             return
         if self._is_internal_ingest_request(req):
             return
         host = getattr(req, "pretty_host", None) or getattr(req, "host", "")
         traffic_class = classify_traffic(host, self.control_hosts, self.gateway_hosts)
-        profile = resolve_tls_impersonate_profile(
+        controls = resolve_tls_fingerprint_controls(
             req,
             os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_IMPERSONATE"),
         )
         strip_tls_impersonate_header(getattr(req, "headers", None))
+        profile = controls["profile"]
+        ja3 = controls["ja3"]
+        akamai = controls["akamai"]
+        extra_fp = controls["extra_fp"]
+        has_custom_fp = bool(ja3 or akamai or extra_fp)
         meta = _flow_meta(flow)
-        meta["deepsonar_tls_profile"] = profile
-        if not should_impersonate_request(req, traffic_class, profile):
+        meta["deepsonar_tls_profile"] = profile or ("custom" if has_custom_fp else None)
+        if has_custom_fp:
+            meta["deepsonar_tls_custom_fp"] = True
+        if controls["error"] is not None:
+            if traffic_class == "target" and str(getattr(req, "scheme", "") or "").lower() == "https":
+                err_body = json.dumps(
+                    {"error": controls["error"]},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                self._set_flow_response(
+                    flow,
+                    400,
+                    err_body,
+                    [("content-type", "application/json; charset=utf-8"), ("x-deepsonar-repair-feedback", "1")],
+                )
+            return
+        if not should_impersonate_request(req, traffic_class, profile, has_custom_fp=has_custom_fp):
             return
         try:
+            fwd_kwargs: dict[str, Any] = {
+                "async_session_factory": self._async_session_factory,
+                "session_pool": self._impersonate_sessions,
+                "handshake_retry_delays_s": self._handshake_retry_delays_s,
+                "stream_large_body_bytes": self._stream_large_body_bytes,
+            }
+            if ja3 is not None:
+                fwd_kwargs["ja3"] = ja3
+            if akamai is not None:
+                fwd_kwargs["akamai"] = akamai
+            if extra_fp is not None:
+                fwd_kwargs["extra_fp"] = extra_fp
             result = await forward_with_tls_impersonation(
                 req,
                 profile,
-                async_session_factory=self._async_session_factory,
-                session_pool=self._impersonate_sessions,
-                handshake_retry_delays_s=self._handshake_retry_delays_s,
-                stream_large_body_bytes=self._stream_large_body_bytes,
+                **fwd_kwargs,
             )
         except Exception as exc:
             self._record_impersonation_failure(flow, req, host, traffic_class, exc)
@@ -2248,16 +2639,7 @@ class DeepSonarTrafficAuditAddon:
             return
         if result.streaming:
             meta["deepsonar_streaming"] = True
-        raw_headers = [
-            (k.encode("latin1", "replace"), v.encode("latin1", "replace"))
-            for k, v in result.headers
-        ]
-        try:
-            http_mod = __import__("mitmproxy.http", fromlist=["Response"])
-            flow.response = http_mod.Response.make(result.status_code, result.content, raw_headers)
-        except Exception:
-            if self._response_factory is not None:
-                flow.response = self._response_factory(result.status_code, result.content, result.headers)
+        self._set_flow_response(flow, result.status_code, result.content, result.headers)
 
     def response(self, flow: Any) -> None:
         if not _flow_meta(flow).get("deepsonar_recorded"):

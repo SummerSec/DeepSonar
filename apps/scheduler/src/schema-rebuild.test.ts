@@ -14,6 +14,7 @@ import {
   CATALOG_TABLES,
   intersectColumns,
   legacyCredentialModelCatalogBackfillSql,
+  legacyRuntimeDataLayersBackfillSql,
   OFFICIAL_SKILLS_CANONICAL_URL_PATTERN,
   officialCatalogBackfillSql,
   officialSkillSourceIdentityBackfillSql,
@@ -96,7 +97,12 @@ test("rebuild plan treats catalog tables as baseline-owned when source is empty"
      CREATE TABLE role_configs (id uuid);`,
   );
   assert.equal(manifest.has("schema_meta"), true);
-  assert.equal(SCHEMA_VERSION, 93);
+  assert.equal(SCHEMA_VERSION, 96);
+  const dataLayerBackfill = legacyRuntimeDataLayersBackfillSql();
+  assert.match(dataLayerBackfill, /UPDATE runtime_data_layers/);
+  assert.match(dataLayerBackfill, /SET enabled = true/);
+  assert.match(dataLayerBackfill, /'trivy-db', 'osv-db'/);
+  assert.match(dataLayerBackfill, /AND enabled = false/);
 });
 
 test("role prompt backfill accepts LF and Windows CRLF baselines", async () => {

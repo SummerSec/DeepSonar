@@ -75,7 +75,7 @@ const OFFICIAL_HUB_IMAGE_CAPABILITIES: Readonly<Record<string, HubRuntimeImageCa
   },
   "deepsonar-kali-minimal": {
     purpose: "动态测试 / PoC：多语言编译运行时与协议/进程/本地库调试工具（Test 默认）",
-    tool_summary: "Temurin JDK 8/11/17 + Maven 3.9.16、Python 3.10–3.14+uv、Go、Rust，以及 netcat(nc)/socat/openssl/dig/ip/ss/ps/sqlite3",
+    tool_summary: "Temurin JDK 8/11/17 + Maven 3.10.3、Python 3.10–3.14+uv、Go、Rust，以及 netcat(nc)/socat/openssl/dig/ip/ss/ps/sqlite3",
     not_included: "Kali metapackage/GUI、Docker-in-Docker、完整 DB/Compose 全家桶",
     suited_roles: ["test", "verify"],
     suited_evidence: ["runtime_test", "PoC", "多语言动态复现"],
@@ -152,7 +152,7 @@ const OFFICIAL_HUB_IMAGE_CAPABILITIES: Readonly<Record<string, HubRuntimeImageCa
   },
   "deepsonar-reverse": {
     purpose: "深度原生二进制解析：REA CLI + Ghidra（project opt-in）",
-    tool_summary: "钉死 rea-agents@6.4.0 CLI、Ghidra 12.1.4 headless、完整 JDK 21；能力 id binary.rea.cli",
+    tool_summary: "钉死 rea-agents@7.2.0 CLI、Ghidra 12.2 headless、完整 JDK 25；能力 id binary.rea.cli",
     not_included: "MCP、常驻 REA 服务、Hopper/IDA、动态调试、设备执行；不改变全局默认镜像；不进入 mobile",
     suited_roles: ["audit", "analyze", "explore", "verify"],
     suited_evidence: ["函数伪代码", "汇编/指令", "交叉引用", "有界静态值流", "分析视图"],

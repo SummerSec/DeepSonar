@@ -263,7 +263,7 @@ test("OpenSandbox Kubernetes overlay pins Kata BatchSandbox and official schema"
   assert.doesNotMatch(gatewayService, /selector:/);
   assert.doesNotMatch(gatewayService, /port: 80/);
   const schedulerDockerfile = readFileSync(join(root, "deploy/Dockerfile.scheduler"), "utf8");
-  assert.match(schedulerDockerfile, /KUBECTL_VERSION=v1\.36\.4/);
+  assert.match(schedulerDockerfile, /KUBECTL_VERSION=v1\.38\.0/);
   assert.match(schedulerDockerfile, /\/usr\/local\/bin\/kubectl/);
   assert.match(schedulerDockerfile, /sha256sum -c/);
   const external = readFileSync(join(root, "deploy/opensandbox/config.k8s.external.toml"), "utf8");

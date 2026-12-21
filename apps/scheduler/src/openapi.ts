@@ -17,6 +17,7 @@ import { KNOWLEDGE_MANAGEMENT_OPERATIONS } from "./domains/project-knowledge/ope
 import { PROGRAM_ELIGIBILITY_OPERATIONS, PROGRAM_ELIGIBILITY_OPENAPI_SCHEMAS } from "./domains/program-eligibility/openapi.js";
 import { FINDING_RELATION_OPERATIONS, FINDING_RELATION_SCHEMAS } from "./domains/project-finding-research/relation-openapi.js";
 import { FINDING_QUALITY_OPERATIONS, FINDING_QUALITY_SCHEMAS } from "./domains/project-finding-research/quality-openapi.js";
+import { DELIVERY_AUTOMATION_OPERATIONS } from "./domains/delivery-automation/openapi.js";
 
 const TaskContractFeedbackSchema = {
   type: "object",
@@ -427,6 +428,7 @@ const OPS: Op[] = [
   ...FINDING_RELATION_OPERATIONS,
   ...FINDING_QUALITY_OPERATIONS,
   ...KNOWLEDGE_MANAGEMENT_OPERATIONS,
+  ...DELIVERY_AUTOMATION_OPERATIONS,
   // 设备准入与管理面（#505 阶段 1）：平台是权威，写操作后把期望集合整集推给 rig broker。
   { method: "get", path: "/devices", summary: "设备登记列表（含在途租约与 rig 准入状态；不返回租约 token）", scope: "tasks:read", tags: ["Devices"] },
   { method: "post", path: "/devices", summary: "登记/更新一台真实设备（key = broker 侧设备句柄；登记后下发给 rig）", scope: "admin", tags: ["Devices"] },
@@ -971,7 +973,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/projects",
     summary: "创建项目",
-    description: "创建项目空间；未传 traffic_audit 时不创建流量审计策略行（fail-closed 默认关闭，审计记录 traffic_audit_policy_provided=false / omitted_fail_closed）；传入 traffic_audit 时按调用方提交值与 audit_logs 同事务落库（仅记录服务端观察到的调用方提交策略，不替代 UI 交互证明）。",
+    description: "创建项目空间；未传 traffic_audit 时不创建流量审计策略行，沿用平台默认开启策略（enabled=true、allow_tls_decryption=true，审计记录 traffic_audit_policy_provided=false / omitted_default_enabled）；传入 traffic_audit 时按调用方提交值与 audit_logs 同事务落库（仅记录服务端观察到的调用方提交策略，不替代 UI 交互证明）。",
     scope: "projects:write",
     tags: ["Projects"],
     body: {
@@ -3487,7 +3489,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/projects/{id}/traffic-audit-policy",
     summary: "读取项目网络流量审计策略",
-    description: "返回项目级受管流量审计开关、显式 TLS 解密授权（无策略行时 fail-closed 默认关闭；开启后仍受 allow_egress 约束）、保留期和单次/项目存储上限。",
+    description: "返回项目级受管流量审计开关、TLS 解密开关（无策略行时默认两项均为开启，仍受 allow_egress 约束；显式关闭记录保持关闭）、保留期和单次/项目存储上限。",
     scope: "projects:read",
     tags: ["TrafficAudit"],
   },
@@ -3495,7 +3497,7 @@ const OPS: Op[] = [
     method: "patch",
     path: "/projects/{id}/traffic-audit-policy",
     summary: "更新项目网络流量审计策略",
-    description: "更新项目级流量审计策略；无策略行默认关闭，仅在显式授权后开启采集与 TLS 解密（仍受 allow_egress=true 约束）；关闭审计时同步关闭解密。变更与 audit_logs 同事务落库。",
+    description: "更新项目级流量审计策略；无策略行默认开启采集与 TLS 解密（仍受 allow_egress=true 约束），可按项目单独关闭 TLS 解密或关闭采集（关闭审计时同步关闭解密）。变更与 audit_logs 同事务落库。",
     scope: "projects:write",
     tags: ["TrafficAudit"],
   },
@@ -3602,7 +3604,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/traffic-audit/cleanup",
     summary: "清理到期网络流量证据",
-    description: "按策略保留期清理到期原文字节，标记记录为 expired 并写入系统审计日志。",
+    description: "按策略保留期手动触发清理到期原文字节，标记记录为 expired 并写入系统审计日志；Scheduler 后台默认也会周期性自动执行同一清理流程。",
     scope: "admin",
     tags: ["TrafficAudit"],
   },

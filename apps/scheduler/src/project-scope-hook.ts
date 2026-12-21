@@ -45,6 +45,9 @@ export async function projectScopeHook(req: FastifyRequest, reply: FastifyReply)
   if (routeUrl.startsWith("/projects/:id/runtime-images/:imageId") && !isUuid(params.imageId)) {
     return reply.code(400).send({ error: "invalid runtime image id", error_code: "INVALID_ID" });
   }
+  if (routeUrl.startsWith("/projects/:id/automation-rules/:ruleId") && !isUuid(params.ruleId)) {
+    return reply.code(400).send({ error: "invalid automation rule id", error_code: "INVALID_ID" });
+  }
   if (routeUrl.startsWith("/projects/:id") && !isUuid(params.id)) {
     return reply.code(400).send({ error: "invalid project id", error_code: "INVALID_ID" });
   }
@@ -93,7 +96,7 @@ export async function projectScopeHook(req: FastifyRequest, reply: FastifyReply)
     return;
   }
 
-  if ((routeUrl === "/jobs" || routeUrl === "/dashboard/usage" || routeUrl === "/dashboard/quality" || routeUrl === "/dashboard/quality/replay" || routeUrl === "/dashboard/overview" || routeUrl === "/dashboard/ops" || routeUrl === "/runtime-images") && query.project_id && !isUuid(query.project_id)) {
+  if ((routeUrl === "/jobs" || routeUrl === "/delivery-summary" || routeUrl === "/dashboard/usage" || routeUrl === "/dashboard/quality" || routeUrl === "/dashboard/quality/replay" || routeUrl === "/dashboard/overview" || routeUrl === "/dashboard/ops" || routeUrl === "/runtime-images") && query.project_id && !isUuid(query.project_id)) {
     return reply.code(400).send({ error: "invalid project id", error_code: "INVALID_ID" });
   }
   if ((routeUrl === "/jobs" || routeUrl === "/dashboard/usage" || routeUrl === "/dashboard/quality" || routeUrl === "/dashboard/quality/replay" || routeUrl === "/dashboard/overview" || routeUrl === "/dashboard/ops" || routeUrl === "/runtime-images" || routeUrl === "/projects/:id/quality" || routeUrl === "/projects/:id/quality/replay") && query.canvas_id && !isUuid(query.canvas_id)) {
@@ -215,7 +218,7 @@ export async function projectScopeHook(req: FastifyRequest, reply: FastifyReply)
     }
     return;
   }
-  if ((routeUrl === "/jobs") && query.project_id && query.project_id !== actorProjectId) {
+  if ((routeUrl === "/jobs" || routeUrl === "/delivery-summary") && query.project_id && query.project_id !== actorProjectId) {
     return reply.code(403).send({ error: "token 仅限项目 " + actorProjectId, error_code: "PROJECT_MISMATCH" });
   }
 }

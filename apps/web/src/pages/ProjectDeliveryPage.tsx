@@ -8,10 +8,12 @@ import {
 import { PageHeader } from "../ui";
 import { FindingsPage } from "./FindingsPage";
 import { ProjectReportsPage } from "./ProjectReportsPage";
+import { ProjectDeliverySummaryPanel } from "../components/delivery-automation/ProjectDeliverySummaryPanel";
 
 const PANELS: { id: ProjectDeliveryPanel; label: string; caption: string }[] = [
   { id: "risk", label: "风险", caption: "发现列表与汇总" },
   { id: "reports", label: "报告", caption: "交付物与生成状态" },
+  { id: "summary", label: "交付核对", caption: "基线版本核对、独立判据与共同阻塞" },
 ];
 
 /** 项目级风险发现 + 报告聚合的统一交付台（#561）。 */
@@ -53,6 +55,8 @@ export function ProjectDeliveryPage() {
       </nav>
       {panel === "reports" ? (
         <ProjectReportsPage embedded />
+      ) : panel === "summary" ? (
+        <ProjectDeliverySummaryPanel projectId={projectId} />
       ) : (
         <FindingsPage scope="project" hidePageChrome />
       )}

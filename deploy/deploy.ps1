@@ -86,8 +86,8 @@ $PodmanCompatFile = Join-Path $DeployDir "docker-compose.podman-compat.yml"
 $PodmanCompatOpenSandboxFile = Join-Path $DeployDir "docker-compose.podman-compat.opensandbox.yml"
 $DefaultImageRegistry = "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec"
 $AcrHost = "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com"
-$DefaultSharedAssetsHelperImage = "docker.io/library/busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23"
-$DefaultSiloImage = "docker.io/pgsty/silo:RELEASE.2026-08-06T00-00-00Z"
+$DefaultSharedAssetsHelperImage = "docker.io/library/busybox@sha256:d08c8fa1bd2ff48a2e28bab531d5076edf66eed42730a526557206210ebe529c"
+$DefaultSiloImage = "docker.io/pgsty/silo:RELEASE.2026-12-16T00-00-00Z"
 $Utf8NoBom = [Text.UTF8Encoding]::new($false)
 $ImmutableDigestRe = "^[^@\s]+@sha256:[0-9a-f]{64}$"
 # Platform images (#740): one full immutable digest ref per image, plus an explicit

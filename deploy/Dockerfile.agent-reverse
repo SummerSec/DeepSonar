@@ -1,19 +1,19 @@
 # DeepSonar 官方深度二进制解析运行时。project opt-in。
-# 从 deepsonar-base 派生：钉死 rea-agents@6.4.0 + Ghidra 12.1.4 + 完整 64 位 JDK 21。
+# 从 deepsonar-base 派生：钉死 rea-agents@7.2.0 + Ghidra 12.2 + 完整 64 位 JDK 25。
 # CLI-only：复用 Agent Shell / Job / Evidence；不注册 MCP、不安装 Hopper/IDA、不启常驻 REA 服务。
 # 不改变全局默认镜像；不把 Ghidra 塞进 deepsonar-mobile。
 ARG BASE_IMAGE=deepsonar-base:local
-ARG JDK21_IMAGE=eclipse-temurin:21-jdk@sha256:3e3c176ffed168beb42c607be9bc1639b466cf00261a0fb04425562c9d0c5c2b
+ARG JDK25_IMAGE=eclipse-temurin:25-jdk@sha256:a3004be8af9de358fb952d3535a3c3475d16d32430b9dff29f91a6fb8f9c8677
 
-FROM ${JDK21_IMAGE} AS jdk21
+FROM ${JDK25_IMAGE} AS jdk25
 # Native decompiler is built only on its matching runner, from checksum-pinned bundled source.
 # Build tools and objects stay in this stage; no Gradle/network source fallback.
 FROM ${BASE_IMAGE} AS ghidra-native
 USER root
 ARG TARGETARCH
-ARG GHIDRA_VERSION=12.1.4
-ARG GHIDRA_URL=https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.1.4_build/ghidra_12.1.4_PUBLIC_20260921.zip
-ARG GHIDRA_SHA256=ddac49f903da9d5bac833e5cc79395098b9c33cfd3279be5f31bd00387d2d4db
+ARG GHIDRA_VERSION=12.2
+ARG GHIDRA_URL=https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip
+ARG GHIDRA_SHA256=2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67
 COPY agent-harness/reverse-ghidra-native.sh agent-harness/reverse-toolchain-check.mjs /tmp/reverse-build/
 RUN set -eux; \
   apt-get -o Acquire::Retries=3 update; \
@@ -30,16 +30,16 @@ FROM ${BASE_IMAGE} AS runtime-rootfs
 
 USER root
 ARG TARGETARCH
-ARG REA_AGENTS_VERSION=6.4.0
-ARG REA_AGENTS_INTEGRITY=sha512-Vj1zWfSlna5bphGoaoI/TcVBuYvze9u+OyPC3Shz8YkBqaCTqB4COnnRoX7XDwMpwI24ZlFEel2yEj0k8LTWEQ==
-ARG REA_AGENTS_GIT_HEAD=a56f7bb668ab23fec8d33f7af353ac7ed2fe1895
-ARG GHIDRA_VERSION=12.1.4
-ARG GHIDRA_URL=https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.1.4_build/ghidra_12.1.4_PUBLIC_20260921.zip
-ARG GHIDRA_SHA256=ddac49f903da9d5bac833e5cc79395098b9c33cfd3279be5f31bd00387d2d4db
-ARG NODE_MIN_VERSION=22.19.0
-ARG REA_NODE_ENGINES="^22.19.0 || ^24.11.0 || >=26.0.0"
+ARG REA_AGENTS_VERSION=7.2.0
+ARG REA_AGENTS_INTEGRITY=sha512-cI5q3PhNHIhvpKtY3tqkIDcdfo79S2gcM3xtzzkkz1YYqEyfk7uvu20niLCqvMqyS4Eel03cEfxzg3xj8Ku4pg==
+ARG REA_AGENTS_RELEASE_COMMIT=b945c9c83362fc49e12082378d09f77b2a386544
+ARG GHIDRA_VERSION=12.2
+ARG GHIDRA_URL=https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip
+ARG GHIDRA_SHA256=2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67
+ARG NODE_MIN_VERSION=22.23.4
+ARG REA_NODE_ENGINES="^22.23.4 || ^24.22.1 || >=26.12.1"
 
-COPY --from=jdk21 /opt/java/openjdk /opt/deepsonar/jdks/21
+COPY --from=jdk25 /opt/java/openjdk /opt/deepsonar/jdks/25
 COPY deploy/reverse-env.sh /tmp/reverse-env.sh
 COPY agent-harness/reverse-toolchain-check.mjs /opt/deepsonar/bin/reverse-toolchain-check.mjs
 COPY --from=ghidra-native /opt/deepsonar/ghidra /opt/deepsonar/ghidra
@@ -55,10 +55,10 @@ RUN set -eux; \
     /opt/deepsonar/bin \
     /opt/deepsonar/ghidra \
     /opt/deepsonar/rea \
-    /opt/deepsonar/jdks/21; \
+    /opt/deepsonar/jdks/25; \
   node /opt/deepsonar/bin/reverse-toolchain-check.mjs --node-version "$(node -p 'process.versions.node')"; \
-  test -x /opt/deepsonar/jdks/21/bin/java; \
-  /opt/deepsonar/jdks/21/bin/java -version 2>&1 | head -n1 | grep -E 'version "21[\."]' >/dev/null; \
+  test -x /opt/deepsonar/jdks/25/bin/java; \
+  /opt/deepsonar/jdks/25/bin/java -version 2>&1 | head -n1 | grep -E 'version "25[\."]' >/dev/null; \
   case "$TARGETARCH" in \
     amd64) decomp_os=linux_x86_64 ;; \
     arm64) decomp_os=linux_arm_64 ;; \
@@ -69,13 +69,13 @@ RUN set -eux; \
   node /opt/deepsonar/bin/reverse-toolchain-check.mjs --elf "$decomp_bin" "$TARGETARCH"; \
   ln -sf /opt/deepsonar/ghidra/support/analyzeHeadless /opt/deepsonar/bin/analyzeHeadless; \
   test "$(npm view rea-agents@${REA_AGENTS_VERSION} dist.integrity)" = "$REA_AGENTS_INTEGRITY"; \
-  test "$(npm view rea-agents@${REA_AGENTS_VERSION} gitHead)" = "$REA_AGENTS_GIT_HEAD"; \
   install -d /tmp/rea-download; \
   npm pack "rea-agents@${REA_AGENTS_VERSION}" --ignore-scripts --pack-destination /tmp/rea-download --json > /tmp/rea-pack.json; \
   rea_tarball="/tmp/rea-download/rea-agents-${REA_AGENTS_VERSION}.tgz"; \
   node /opt/deepsonar/bin/reverse-toolchain-check.mjs --integrity "$rea_tarball" "$REA_AGENTS_INTEGRITY"; \
   npm cache add "$rea_tarball"; \
-  npm ci --omit=dev --ignore-scripts --no-audit --no-fund --prefix /opt/deepsonar/rea; \
+  npm ci --omit=dev --omit=optional --ignore-scripts --no-audit --no-fund --prefix /opt/deepsonar/rea; \
+  test ! -e /opt/deepsonar/rea/node_modules/rea-agents/node_modules/frida; \
   node -e 'const fs=require("node:fs"); const p=require("/opt/deepsonar/rea/node_modules/rea-agents/package.json"); if(p.engines.node!==process.argv[1])throw Error("REA engine pin drift"); const lock=require("/opt/deepsonar/rea/package-lock.json"); if(lock.packages["node_modules/rea-agents"].integrity!==process.argv[2])throw Error("installed tarball integrity drift"); fs.writeFileSync("/opt/deepsonar/rea/download-integrity.json",JSON.stringify({version:p.version,integrity:process.argv[2],artifact_verified:true})+"\n")' "$REA_NODE_ENGINES" "$REA_AGENTS_INTEGRITY"; \
   rm -rf /tmp/rea-download /tmp/rea-pack.json; \
   test "$(node -e 'process.stdout.write(require("/opt/deepsonar/rea/node_modules/rea-agents/package.json").version)')" = "$REA_AGENTS_VERSION"; \
@@ -87,11 +87,11 @@ RUN set -eux; \
   npm cache clean --force; \
   if ! getent group deepsonar >/dev/null; then groupadd --gid 1001 deepsonar; fi; \
   if ! id deepsonar >/dev/null 2>&1; then useradd --uid 1001 --gid deepsonar --create-home --shell /bin/bash deepsonar; fi; \
-  node -e 'const fs=require("node:fs"); const m={contract:"deepsonar.runtime.contract/v1",toolset:"reverse",imageKey:"deepsonar-reverse",project_opt_in:true,tools:["java","javac","rea","rea-agents","analyzeHeadless","jq","node","pi"],ghidra:{version:"12.1.4",native_decompiler_arch:process.argv[1],install_dir:"/opt/deepsonar/ghidra",analyze_headless:"/opt/deepsonar/ghidra/support/analyzeHeadless"},rea:{version:"6.4.0",gitHead:"a56f7bb668ab23fec8d33f7af353ac7ed2fe1895",integrity:"sha512-Vj1zWfSlna5bphGoaoI/TcVBuYvze9u+OyPC3Shz8YkBqaCTqB4COnnRoX7XDwMpwI24ZlFEel2yEj0k8LTWEQ==",cli_only:true,mcp:false},jdk:{major:"21",home:"/opt/deepsonar/jdks/21"},entrypoints:{check:"/opt/deepsonar/bin/reverse-env.sh"},not_included:["mcp","hopper","ida","resident-rea-service"]}; fs.writeFileSync("/opt/deepsonar/tool-manifest.json",JSON.stringify(m,null,2)+"\n")' "$TARGETARCH"; \
+  node -e 'const fs=require("node:fs"); const m={contract:"deepsonar.runtime.contract/v1",toolset:"reverse",imageKey:"deepsonar-reverse",project_opt_in:true,tools:["java","javac","rea","rea-agents","analyzeHeadless","jq","node","pi"],ghidra:{version:"12.2",native_decompiler_arch:process.argv[1],install_dir:"/opt/deepsonar/ghidra",analyze_headless:"/opt/deepsonar/ghidra/support/analyzeHeadless"},rea:{version:"7.2.0",releaseCommit:"b945c9c83362fc49e12082378d09f77b2a386544",integrity:"sha512-cI5q3PhNHIhvpKtY3tqkIDcdfo79S2gcM3xtzzkkz1YYqEyfk7uvu20niLCqvMqyS4Eel03cEfxzg3xj8Ku4pg==",cli_only:true,mcp:false},jdk:{major:"25",home:"/opt/deepsonar/jdks/25"},entrypoints:{check:"/opt/deepsonar/bin/reverse-env.sh"},not_included:["mcp","hopper","ida","resident-rea-service"]}; fs.writeFileSync("/opt/deepsonar/tool-manifest.json",JSON.stringify(m,null,2)+"\n")' "$TARGETARCH"; \
   chown -R deepsonar:deepsonar /opt/deepsonar /workspace; \
-  JAVA_HOME=/opt/deepsonar/jdks/21 \
+  JAVA_HOME=/opt/deepsonar/jdks/25 \
   GHIDRA_INSTALL_DIR=/opt/deepsonar/ghidra \
-  PATH="/opt/deepsonar/bin:/opt/deepsonar/jdks/21/bin:$PATH" \
+  PATH="/opt/deepsonar/bin:/opt/deepsonar/jdks/25/bin:$PATH" \
     /opt/deepsonar/bin/reverse-env.sh --check
 
 COPY agent-harness/runtime-manuals /opt/deepsonar/runtime-manuals
@@ -106,14 +106,14 @@ RUN node /opt/deepsonar/materialize-runtime-manuals.mjs \
 
 ENV IS_SANDBOX=1 \
     GHIDRA_HEADLESS_MAXMEM=1536m \
-    JAVA_HOME=/opt/deepsonar/jdks/21 \
+    JAVA_HOME=/opt/deepsonar/jdks/25 \
     GHIDRA_INSTALL_DIR=/opt/deepsonar/ghidra \
-    PATH=/opt/deepsonar/bin:/opt/deepsonar/jdks/21/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    PATH=/opt/deepsonar/bin:/opt/deepsonar/jdks/25/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 WORKDIR /workspace
 
 FROM scratch
 ARG OCI_TITLE="DeepSonar Reverse"
-ARG OCI_DESCRIPTION="Project-opt-in deep native binary analysis runtime: pinned REA CLI 6.4.0 + Ghidra 12.1.4 + full JDK 21. CLI-only; no MCP, Hopper, IDA, or resident REA service. Not the global default."
+ARG OCI_DESCRIPTION="Project-opt-in deep native binary analysis runtime: pinned REA CLI 7.2.0 + Ghidra 12.2 + full JDK 25. CLI-only; no MCP, Hopper, IDA, or resident REA service. Not the global default."
 LABEL io.deepsonar.contract="deepsonar.runtime.contract/v1" \
       io.deepsonar.toolset="reverse" \
       io.deepsonar.image-key="deepsonar-reverse" \
@@ -126,9 +126,9 @@ LABEL io.deepsonar.contract="deepsonar.runtime.contract/v1" \
       org.opencontainers.image.licenses="LicenseRef-DeepSonar-Proprietary"
 ENV IS_SANDBOX=1 \
     GHIDRA_HEADLESS_MAXMEM=1536m \
-    JAVA_HOME=/opt/deepsonar/jdks/21 \
+    JAVA_HOME=/opt/deepsonar/jdks/25 \
     GHIDRA_INSTALL_DIR=/opt/deepsonar/ghidra \
-    PATH=/opt/deepsonar/bin:/opt/deepsonar/jdks/21/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    PATH=/opt/deepsonar/bin:/opt/deepsonar/jdks/25/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 COPY --from=runtime-rootfs / /
 WORKDIR /workspace
 USER deepsonar

@@ -15,6 +15,7 @@
 4. **可信内核边界**：一切皆插件仅限业务能力与交付投影；沙箱、凭据、镜像准入（不可变 digest）、Job/Attempt、租约、预算、幂等、副作用结算与未知外部效果永远归可信内核。模型只通过短期 Job token 向 Control API 提案，失败不得回退第二通道。
 5. **可修正拒绝与未知效果**：Agent 可修正错误复用 `RepairFeedback` 同会话闭环，单次拒绝不得结束 Job 或转人工；测试须覆盖「拒绝 → 反馈 → 修正 → 接受或停止」，不只断言 4xx。`effect_pending`、`unknown` 与 `replay_policy=never` 严禁自动重放。
 6. **分层真相与隔离**：Artifact（内部真相）、Finding（对外投影）、Fact（独立证据）分层；Verify 不读 maker 文本自述；Research 不改 severity/verify 门；执行只认冻结 `agent_snapshot_json`，长期凭据不进快照、沙箱或 evidence。
+7. **[新功能默认开启](DESIGN.md#新功能默认开启)**。新功能在已有授权范围内默认可用。仅当用户明确指定某项默认关闭时例外，注明依据和范围，保留已作出的关闭选择。分别验证未配置时可直接使用，以及缺少对应授权或授权撤回时不启动敏感采集、解密、外部写入或自动执行。入口可见、角色有权限或旧项目没有设置均不构成操作授权。
 
 ## 协作、Git 与合并边界
 
@@ -34,6 +35,7 @@
   - Web 界面、样式、动效或图标改动：先读 [界面设计规范](docs/UI_DESIGN_SPEC.md) 与 [kubai-icons](.agents/skills/kubai-icons/SKILL.md)，并在隔离环境实测空态、错误、取消/撤销、明暗模式、窄宽屏与开启 `prefers-reduced-motion` 后的真实动效降级（`apps/web/src/kubai-icons-policy.test.ts` 仅为文件级存在性提醒，不替代行为验收）。
 - **数据与清理边界**：改表修改唯一基线 `database/schema.sql` 并同步 `apps/scheduler/src/schema-version.ts`，以 `pnpm db:rebuild -- --plan` / `--apply` 验证；`events` 仅存语义事件，过程流进 evidence 冷存储。大特性收敛、重构与发版前跑 `pnpm audit:dead-code`；L3 产品边界未上线模块不得静默删除，须先列清单确认。
 - **OpenSandbox 成组同步升级（#1693）**：后续升级上游 OpenSandbox 版本时，必须按同一官方 BOM 同步升级 SDK、Docker/K8s Server、`execd` 与 `deploy/Dockerfile.opensandbox-egress` 的 `FROM` 基底并重构建 `deepsonar-egress`，不得再单升单个上游组件（仅改 `deepsonar-egress` 自研审计层且不改 `FROM` 基底不受限；门禁由 `packages/runtime-sandbox/src/opensandbox-version.ts` 与 `opensandbox-deploy.test.ts` 强制校验）。
+- **新增与升级依赖/镜像选型**：引入或升级任何第三方依赖库、工具二进制或容器镜像前，必须先实时核查上游最新稳定版本（可运行 `pnpm deps:check-freshness` 或查询官方 registry / Release）并按哈希或不可变 digest 锁定；不得凭记忆沿用旧版本，不得因锁文件覆盖降级基础镜像已预装的更新系统包；确因上游兼容约束锁死旧版本时，须在同位置写明原因与解除条件，并同步维护 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)（由 `agent-harness/repo-policy-guards.test.mjs` 静态守卫）。
 - **凭据与夹具安全**：严禁在代码、测试或文档中写死真实凭据、长期 Token、个人域名或中转地址；可运行 URL 夹具仅用 `127.0.0.1`、RFC1918 或 Docker 内部主机名。Windows 下避免 PowerShell 破坏 `node -e` 模板字符串。
 
 ## 验收边界（2026-10-31）

@@ -1,4 +1,4 @@
-FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
 
 # Device broker 只跑在 device rig 主机上（与调度主机、沙箱宿主隔离）。
 # adb 只用于枚举/转发 rig 上已插好的设备；broker 不持模型或 Provider 凭据。

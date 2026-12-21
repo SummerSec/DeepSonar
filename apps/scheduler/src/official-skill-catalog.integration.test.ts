@@ -1,19 +1,23 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { bootstrapOfficialSkillCatalog } from "./domains/skill-source/official-catalog-publication.js";
-import { readBundledOfficialCatalog } from "./domains/skill-source/official-catalog-release.js";
+import { OfficialCatalogError, readBundledOfficialCatalog } from "./domains/skill-source/official-catalog-release.js";
 import { DEEPSONAR_SKILLS_SOURCE_ID, moduleDigest, OFFICIAL_SKILL_SOURCE_ID as sourceId } from "./domains/skill-source/official-catalog.js";
 import { createKnowledgeRuntime } from "./domains/project-knowledge/runtime.js";
 import { withKnowledgeDatabase } from "./domains/project-knowledge/test-support.js";
 import { freezeJobSkillCatalog, loadJobSkillCatalog } from "./job-skill-catalog.js";
 import { setSharedAssetBlobStoreForTests, type BlobStore } from "./blob-store/index.js";
 import { createJobInTransaction } from "./core.js";
-import { refreshTrustedSkillSourcesOnce } from "./skill-source-refresh.js";
-import { syncSkillSource, syncTrustedSkillSourcesOnce } from "./skill-sources.js";
+import { refreshTrustedSkillSourcesOnce, type SkillSourceRateLimitWindow, type SkillSourceRefreshTarget } from "./skill-source-refresh.js";
+import { rebuildSchemaOnReservedSession } from "./schema-rebuild.js";
+import { SCHEMA_VERSION } from "./schema-version.js";
+import type { MigrationConnection } from "./migration-runner.js";
+import { startSkillSourceBootSync, syncSkillSource, syncTrustedSkillSourcesOnce } from "./skill-sources.js";
 
 const options = { skip: !process.env.TEST_DATABASE_URL, timeout: 30_000 };
 const commit = "a".repeat(40);
@@ -67,18 +71,18 @@ function releaseFetch(bytes: string, error?: "digest" | "publisher" | "workflow"
   };
 }
 
-async function isolated(run: (f: Awaited<ReturnType<typeof setup>>) => Promise<void>) {
+async function isolated(run: (f: Awaited<ReturnType<typeof setup>>) => Promise<void>, baseline?: string) {
   const dir = await mkdtemp(join(tmpdir(), "official-skill-"));
   const bytes = new Map<string, Buffer>();
   const store: BlobStore = { kind: "fs", put: async (key, value) => { bytes.set(key, Buffer.from(value)); },
     get: async key => { const value = bytes.get(key); assert.ok(value); return Buffer.from(value); },
     exists: async key => bytes.has(key), materializeLocal: async () => { throw new Error("意外调用"); } };
   setSharedAssetBlobStoreForTests(store);
-  try { await withKnowledgeDatabase(async db => run(await setup(db, dir))); }
+  try { await withKnowledgeDatabase(async db => run(await setup(db, dir, () => [...bytes.keys()].sort())), baseline); }
   finally { setSharedAssetBlobStoreForTests(null); await rm(dir, { recursive: true, force: true }); }
 }
 
-async function setup(db: Parameters<Parameters<typeof withKnowledgeDatabase>[0]>[0], dir: string) {
+async function setup(db: Parameters<Parameters<typeof withKnowledgeDatabase>[0]>[0], dir: string, blobKeys: () => string[]) {
   const projectId = randomUUID(), canvasId = randomUUID();
   const [{ name }] = await db`SELECT current_database() AS name`;
   const url = new URL(process.env.TEST_DATABASE_URL!);
@@ -90,7 +94,7 @@ async function setup(db: Parameters<Parameters<typeof withKnowledgeDatabase>[0]>
     syncSkillSource(sourceId, actor, signal, { db, databaseUrl: url.toString(), fetchOfficial: get });
   const freeze = () => freezeJobSkillCatalog(db as never, projectId);
   const audits = () => db`SELECT after_json FROM audit_logs WHERE action='skill_source.official_published' AND resource_id=${sourceId} ORDER BY id`;
-  return { db, dir, projectId, canvasId, url, source, sync, freeze, audits };
+  return { db, dir, projectId, canvasId, url, source, sync, freeze, audits, blobKeys };
 }
 
 test("断网空库首条普通 Job 从随包清单发现并读取 Skill", options, async () => {
@@ -147,6 +151,133 @@ test("启动与周期入口自动发布，旧 Job 与角色选择保持原样", 
     assert.equal(Number((await f.source()).official_catalog_version), baseVersion + 2);
     assert.deepEqual((await f.audits()).map(r => r.after_json.version), [baseVersion, baseVersion + 1, baseVersion + 2]);
     assert.equal((await f.source()).candidate_hash, null);
+  });
+});
+
+test("#1720/#1721 两种已发布版本 4 目录从 schema 93 重建后升级，历史快照保持可读", { ...options, timeout: 90_000 }, async () => {
+  const fromTag = (tag: string, path: string) => execFileSync("git", ["show", `refs/tags/${tag}:${path}`],
+    { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+  const baseline = fromTag("v0.8.11", "database/schema.sql");
+  const bundled = await readBundledOfficialCatalog();
+  assert.ok(bundled.version > 4);
+  const versions = ["v0.8.9", "v0.8.11"].map(tag => fromTag(tag, "agent-harness/official-skill-catalog.json"));
+  const upgraded = new Set<string>();
+  for (const [i, bytes] of versions.entries()) {
+    await isolated(async f => {
+      await f.sync(releaseFetch(bytes));
+      const before = await f.source();
+      assert.equal(Number(before.official_catalog_version), 4);
+      const frozen = await f.freeze();
+      const history = await loadJobSkillCatalog(f.db as never, f.projectId, frozen);
+      assert.ok(history.find(source => source.id === sourceId)?.catalog.length);
+      const blobsBefore = f.blobKeys();
+      const blobRowsBefore = (await f.db`SELECT content_sha256 FROM shared_asset_blobs ORDER BY content_sha256`).map(r => String(r.content_sha256));
+      const auditsBefore = (await f.audits()).length;
+      await assert.rejects(f.sync(releaseFetch(versions[1 - i]!)), /official_version_conflict/);
+      assert.equal((await f.source()).catalog_snapshot_hash, before.catalog_snapshot_hash);
+      assert.equal((await f.source()).last_sync_error, "official_version_conflict");
+      assert.equal((await f.source()).candidate_hash, null);
+      assert.equal((await f.audits()).length, auditsBefore);
+      assert.deepEqual(f.blobKeys(), blobsBefore, "同版冲突不得写入孤立 CAS blob");
+      assert.deepEqual(
+        (await f.db`SELECT content_sha256 FROM shared_asset_blobs ORDER BY content_sha256`).map(r => String(r.content_sha256)),
+        blobRowsBefore,
+        "同版冲突不得写入孤立 shared_asset_blobs 索引行",
+      );
+      const result = await rebuildSchemaOnReservedSession(
+        // SAFETY: 隔离数据库的专用连接实现重建所需的查询和 release。
+        () => f.db.reserve() as unknown as Promise<MigrationConnection & { release: () => void }>,
+        { mode: "apply", dump: false, terminateScheduler: false });
+      assert.equal(result.plan.currentVersion, 93);
+      assert.equal(result.plan.targetVersion, SCHEMA_VERSION);
+      assert.equal(result.applied, true);
+      assert.equal((await f.source()).last_sync_error, "official_version_conflict");
+      await bootstrapOfficialSkillCatalog(f.db);
+      const live = await f.source();
+      assert.equal(Number(live.official_catalog_version), bundled.version);
+      assert.equal(live.last_sync_error, null);
+      assert.ok(live.catalog_snapshot_hash);
+      upgraded.add(live.catalog_snapshot_hash);
+      assert.deepEqual(await loadJobSkillCatalog(f.db as never, f.projectId, frozen), history);
+      await assert.rejects(f.sync(async () => new Response(null, { status: 429 })), /official_rate_limited/);
+      assert.equal((await f.source()).last_sync_error, "official_rate_limited");
+      assert.equal((await f.source()).catalog_snapshot_hash, live.catalog_snapshot_hash);
+    }, baseline);
+  }
+  assert.equal(upgraded.size, 1);
+});
+
+test("#1721 主线 schema 94（#1689）重建至 schema 95 保留交付自动化规则并允许记录限流与超限错误码", { ...options, timeout: 90_000 }, async () => {
+  const baselineV94 = execFileSync("git", ["show", "0c78cafcd:database/schema.sql"],
+    { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+  await isolated(async f => {
+    await bootstrapOfficialSkillCatalog(f.db);
+    const liveBefore = await f.source();
+    await f.db`
+      INSERT INTO project_automation_rules (project_id, name, trigger_kind, event_type, template_json)
+      VALUES (${f.projectId}, 'v94-交付自动化保留规则', 'event', 'project_task.converged', '{}'::jsonb)
+    `;
+    // 旧主线 v94 约束尚未包含 official_rate_limited，落库会被 CHECK 拒绝。
+    await assert.rejects(f.sync(async () => new Response(null, { status: 429 })), /skill_sources_last_sync_error_check/);
+
+    const result = await rebuildSchemaOnReservedSession(
+      // SAFETY: 隔离数据库的专用连接实现重建所需的查询和 release。
+      () => f.db.reserve() as unknown as Promise<MigrationConnection & { release: () => void }>,
+      { mode: "apply", dump: false, terminateScheduler: false });
+    assert.equal(result.plan.currentVersion, 94);
+    assert.equal(result.plan.targetVersion, SCHEMA_VERSION);
+    assert.equal(result.applied, true);
+
+    const rules = await f.db`SELECT name, trigger_kind, event_type FROM project_automation_rules WHERE project_id=${f.projectId}`;
+    assert.equal(rules.length, 1);
+    assert.equal(rules[0]?.name, "v94-交付自动化保留规则");
+
+    await assert.rejects(f.sync(async () => new Response(null, { status: 429 })),
+      error => error instanceof OfficialCatalogError && error.code === "official_rate_limited");
+    assert.equal((await f.source()).last_sync_error, "official_rate_limited");
+    assert.equal((await f.source()).catalog_snapshot_hash, liveBefore.catalog_snapshot_hash);
+
+    await assert.rejects(f.sync(async () => new Response(new Uint8Array(2 * 1024 * 1024 + 1))),
+      error => error instanceof OfficialCatalogError && error.code === "official_response_too_large");
+    assert.equal((await f.source()).last_sync_error, "official_response_too_large");
+    assert.equal((await f.source()).catalog_snapshot_hash, liveBefore.catalog_snapshot_hash);
+  }, baselineV94);
+});
+
+test("#1721 限流写库后保留异常和重置时间，启动和周期检查共享等待窗口，超大响应保留目录", options, async () => {
+  await isolated(async f => {
+    await bootstrapOfficialSkillCatalog(f.db);
+    const initial = await f.source();
+    const listSources = async () => [initial as SkillSourceRefreshTarget];
+    for (const status of [403, 429]) {
+      let calls = 0;
+      const reset = Math.ceil(Date.now() / 1000) + 3600;
+      const next = new Date(reset * 1000).toISOString();
+      const windows = new Map<string, SkillSourceRateLimitWindow>();
+      const sync = async (_id: string, signal: AbortSignal) => f.sync(async () => {
+        calls++;
+        return new Response(null, { status, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) } });
+      }, signal);
+      let slept!: (ms: number) => void;
+      const delay = new Promise<number>(resolve => { slept = resolve; });
+      const stop = startSkillSourceBootSync({ enabled: true, listSources, rateLimitWindows: windows, sync,
+        sleep: async ms => { slept(ms); stop(); } });
+      try {
+        assert.ok((await delay) > 3_500_000);
+        assert.equal((await f.source()).last_sync_error, "official_rate_limited");
+        const [skipped] = await refreshTrustedSkillSourcesOnce({ listSources, rateLimitWindows: windows,
+          sync: (id, _actor, signal) => sync(id, signal) });
+        assert.equal(skipped?.skipped_rate_limit, true);
+        assert.equal(skipped?.next_check_at, next);
+        assert.equal(calls, 1);
+      } finally { stop(); }
+    }
+    await assert.rejects(f.sync(async () => new Response(new Uint8Array(2 * 1024 * 1024 + 1))),
+      error => error instanceof OfficialCatalogError && error.code === "official_response_too_large");
+    const live = await f.source();
+    assert.equal(live.last_sync_error, "official_response_too_large");
+    assert.equal(live.catalog_snapshot_hash, initial.catalog_snapshot_hash);
+    assert.equal((await f.audits()).length, 1);
   });
 });
 

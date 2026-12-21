@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { OfficialCatalogError } from "./domains/skill-source/official-catalog-release.js";
+import type { SkillSourceRateLimitWindow } from "./domains/skill-source/official-rate-limit.js";
 import {
   cloneSkillSource,
   runWithTimeout,
@@ -138,4 +140,47 @@ test("stop 会中止当前模块源同步", async () => {
   }
   assert.equal(aborted, true);
   assert.equal(settled, true);
+});
+
+test("#1721 其他源失败触发启动重试时仍遵守限流窗口，过期后可继续", async () => {
+  let clock = 0;
+  let builtin = 0, other = 0;
+  const windows = new Map<string, SkillSourceRateLimitWindow>();
+  const pass = () => syncTrustedSkillSourcesOnce({
+    timeoutMs: 1000, now: () => clock, rateLimitWindows: windows,
+    listSources: async () => [{ id: "builtin", name: "A" }, { id: "other", name: "B" }],
+    sync: async id => {
+      if (id === "builtin" && ++builtin === 1) {
+        throw new OfficialCatalogError("official_rate_limited", { retry_after_ms: 90_000 });
+      }
+      if (id === "other" && ++other === 1) throw new Error("B failed");
+      return { modules: 1 };
+    },
+  });
+  await assert.rejects(pass(), /B failed/);
+  clock = 30_000;
+  assert.equal(await pass(), 90_000);
+  assert.equal(builtin, 1);
+  assert.equal(other, 2);
+  clock = 90_000;
+  assert.equal(await pass(), null);
+  assert.equal(builtin, 2);
+  assert.equal(windows.size, 0);
+});
+
+test("#1721 无法表示的限流时间暂停该源，避免溢出为立即重试", async () => {
+  let calls = 0;
+  const windows = new Map<string, SkillSourceRateLimitWindow>();
+  const pass = () => syncTrustedSkillSourcesOnce({
+    timeoutMs: 1000, rateLimitWindows: windows,
+    listSources: async () => [{ id: "builtin", name: "A" }],
+    sync: async () => {
+      calls++;
+      throw new OfficialCatalogError("official_rate_limited", { pause_auto_check: true });
+    },
+  });
+  assert.equal(await pass(), null);
+  assert.equal(await pass(), null);
+  assert.equal(calls, 1);
+  assert.equal(windows.get("builtin")?.pausedAutoCheck, true);
 });

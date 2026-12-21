@@ -118,6 +118,21 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | POST | /canvases/:id/convergence/run-hub-now | jobs:control | 立即唤醒一轮 Hub，无 body；已有活动 Hub 时不重复入队 |
 | POST | /canvases/:id/jobs/cancel-active | jobs:control | 取消画布上全部活动 Job `{reason?}`；逐 Job 回收沙箱、吊销 Job Token 并把节点标记为 cancelled |
 
+### 项目交付自动化与只读基线摘要（#1689）
+
+服务端确定性周期/事件触发规则与严格只读交付摘要（Phase 1 & Phase 2）。触发前在 PG 事务外完成外部前置探测与实时授权/镜像/配额重验，建单与不可变回执在单一 PG 事务内原子提交；摘要接口仅执行只读 `SELECT`，绝不改写历史报告、Artifact、Finding 或 Plan v2 状态，严格复用 `project-scope.ts` 权限隔离。完整边界见 [交付自动化专题](../../../docs/DELIVERY_AUTOMATION.md)。
+
+| 方法 | 路径 | Scope | 说明 |
+| --- | --- | --- | --- |
+| GET | /projects/:id/automation-rules | tasks:read | 查询项目服务端触发规则及不可变回执聚合计数（created/deduplicated/skipped/blocked） |
+| POST | /projects/:id/automation-rules | tasks:write | 创建周期（标准 5 段 Cron + IANA 时区 + `misfire_grace_seconds`，绝不补发历史槽位）或事件（`shared_asset.version_published` / `project_task.converged` / `project_task.blocked`）触发规则；`allow_automation_chain` 默认关闭 |
+| PATCH | /projects/:id/automation-rules/:ruleId | tasks:write | 更新触发规则配置或启停状态；调度规则变更自动重算 `next_fire_at` 并唤醒调度器 |
+| DELETE | /projects/:id/automation-rules/:ruleId | tasks:write | 删除触发规则；关联的历史不可变回执完整保留（`rule_id` 置空并保留 `rule_name_snapshot`） |
+| POST | /projects/:id/automation-rules/:ruleId/trigger | tasks:write | 人工显式放行重跑 `{reason, client_override_key?, delivery_batch?, object_key?, target_asset_id?, target_version?, check_item_key?}`；生成递增 `manual_override_seq` 独立回执，保留历史回执不可变，支持 `client_override_key` 失联重放查回 |
+| GET | /projects/:id/automation-receipts | tasks:read | 查询项目不可变触发回执流水；支持 `rule_id`/`outcome`/`trigger_kind`/`delivery_batch`/`limit` |
+| GET | /projects/:id/delivery-summary | tasks:read | 项目级严格只读交付基线核对摘要；按源前置校验 `projects:read`/`assets:read`/`findings:read`/平台运维权限并回传 `source_access`（缺权限跳过读取且不暗示不存在），仅凭同时绑定冻结契约摘要（`task_contract_sha256`）与本次交付/验收结果身份（含 `finding_id`/`fingerprint` 与来源作业冻结契约）的成功报告引用（`report_asset_citations` 且 `asset_citations_recorded=true`）判定基线；缺/错契约摘要报告、全部 `job_shared_asset_versions` 挂载与任务自述均隔离在 `context_asset_bindings`/`declared_baseline` 仅作背景展示；支持 `delivery_batch`/`baseline_status`/`delivery_verdict`/`search`/`limit` |
+| GET | /delivery-summary | tasks:read | 全局/当前授权范围只读交付摘要；沿用按源权限核对与 `project-scope.ts` 隔离，项目级 token 自动收窄到所属项目且不读取平台运维来源，传跨项目 `project_id` 返回 `403 PROJECT_MISMATCH` |
+
 ### 共享资产
 
 | 方法 | 路径 | Scope | 说明 |

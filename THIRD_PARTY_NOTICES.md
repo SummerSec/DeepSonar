@@ -1,6 +1,6 @@
 # 第三方开源产品、仓库引用与许可证声明（Third-Party Notices）
 
-> 核对基准日期：2026-12-13
+> 核对基准日期：2026-12-19
 
 DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库的原创源码。DeepSonar 依赖、打包、内嵌（vendored）或调用的所有第三方开源项目、命令行工具、基础容器镜像与其他外部组件，均继续适用各自上游的许可证与版权条款。DeepSonar 的书面授权不授予任何第三方组件的额外权利；分发者与运维方须自行遵守所有适用第三方许可证义务。
 
@@ -35,11 +35,12 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 | --- | --- | --- | --- | --- |
 | **OpenSandbox**（Server / Egress / SDK） | https://github.com/opensandbox-group/OpenSandbox | SDK `1.3.0`；Server / Egress 镜像按 digest 钉选（[`deploy/docker-compose.opensandbox.yml`](deploy/docker-compose.opensandbox.yml)、[`deploy/Dockerfile.opensandbox-egress`](deploy/Dockerfile.opensandbox-egress)） | Agent 一次性隔离沙箱调度、容器生命周期管理与 Egress 流量管控 | `Apache-2.0` |
 | **PostgreSQL** | https://github.com/postgres/postgres | `postgres:16-alpine`（[`deploy/docker-compose.prod.yml`](deploy/docker-compose.prod.yml)） | 平台关系型数据库，承载项目、任务、状态与 append-only 审计账本 | `PostgreSQL` |
-| **PGSTY Silo** | https://github.com/pgsty/silo | `RELEASE.2026-08-06T00-00-00Z`（[`deploy/Dockerfile.silo`](deploy/Dockerfile.silo)） | 共享资产与证据的 S3 兼容对象存储服务（独立容器运行） | `AGPL-3.0-or-later` |
-| **Node.js** | https://github.com/nodejs/node | `>=24`；镜像基础 `node:24-alpine`、`node:24-bookworm-slim`、`24.22.3` | 平台服务（Scheduler / Web / Image Admission / Device Broker）及 Agent 运行时宿主 | `MIT` |
+| **PGSTY Silo** | https://github.com/pgsty/silo | `RELEASE.2026-12-16T00-00-00Z`（[`deploy/Dockerfile.silo`](deploy/Dockerfile.silo)） | 共享资产与证据的 S3 兼容对象存储服务（独立容器运行） | `AGPL-3.0-or-later` |
+| **Node.js** | https://github.com/nodejs/node | `>=24`；镜像基础 `node:24-alpine`（`24.24.0`）、`node:24-bookworm-slim`（`24.24.0`）、`24.22.3` | 平台服务（Scheduler / Web / Image Admission / Device Broker）及 Agent 运行时宿主 | `MIT` |
 | **pnpm** | https://github.com/pnpm/pnpm | `9.15.9`（[`package.json`](package.json)） | Monorepo 依赖管理与工作区构建 | `MIT` |
-| **BusyBox** | https://git.busybox.net/busybox | `docker.io/library/busybox`（按 digest 钉选，[`deploy/Dockerfile.assets-helper`](deploy/Dockerfile.assets-helper)） | 共享资产卷写入辅助容器 | `GPL-2.0-only` |
-| **Kubernetes `kubectl`** | https://github.com/kubernetes/kubernetes | `v1.36.4`（[`deploy/Dockerfile.scheduler`](deploy/Dockerfile.scheduler)） | OpenSandbox Kubernetes 模式下 Gateway 与 PVC 共享资产初始化 | `Apache-2.0` |
+| **BusyBox** | https://git.busybox.net/busybox | `docker.io/library/busybox:1.38.0-musl`（按 digest 钉选，[`deploy/Dockerfile.assets-helper`](deploy/Dockerfile.assets-helper)） | 共享资产卷写入辅助容器 | `GPL-2.0-only` |
+| **Kubernetes `kubectl`** | https://github.com/kubernetes/kubernetes | `v1.38.0`（[`deploy/Dockerfile.scheduler`](deploy/Dockerfile.scheduler)） | OpenSandbox Kubernetes 模式下 Gateway 与 PVC 共享资产初始化 | `Apache-2.0` |
+| **Docker Static CLI** | https://github.com/docker/cli | `29.10.2`（[`deploy/Dockerfile.scheduler`](deploy/Dockerfile.scheduler)） | OpenSandbox 受管 Docker 清理与共享资产卷生命周期控制 | `Apache-2.0` |
 | **mitmproxy** | https://github.com/mitmproxy/mitmproxy | 随 `opensandbox/egress` 基础镜像内置（[`deploy/Dockerfile.opensandbox-egress`](deploy/Dockerfile.opensandbox-egress)） | 沙箱出口流量审计与透明代理扩展宿主 | `MIT` |
 | **Alpine Linux / Debian / Kali Linux** | https://alpinelinux.org · https://www.debian.org · https://www.kali.org | `alpine`、`bookworm-slim`、`kalilinux/kali-last-release`（按 digest 钉选） | 服务镜像与 Agent 沙箱基础操作系统层 | 多许可证集合（以镜像内包元数据为准） |
 
@@ -49,10 +50,10 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 
 | 组件 / 产品 | 上游仓库 | 默认钉选版本 | 在 DeepSonar 中的用途 | 许可证 |
 | --- | --- | --- | --- | --- |
-| **Sigstore Cosign** | https://github.com/sigstore/cosign | `v3.1.3` | 第三方与发布 OCI 镜像签名校验 | `Apache-2.0` |
-| **Anchore Syft** | https://github.com/anchore/syft | `v1.51.0` | 为准入 OCI 镜像生成 CycloneDX SBOM | `Apache-2.0` |
-| **Aqua Security Trivy** | https://github.com/aquasecurity/trivy | `0.74.0` | OCI 镜像漏洞与配置扫描 | `Apache-2.0` |
-| **ClamAV** | https://github.com/Cisco-Talos/clamav | `1.5.4` | OCI 镜像恶意文件扫描 | `GPL-2.0-only` |
+| **Sigstore Cosign** | https://github.com/sigstore/cosign | `v3.1.7` | 第三方与发布 OCI 镜像签名校验 | `Apache-2.0` |
+| **Anchore Syft** | https://github.com/anchore/syft | `v1.58.0` | 为准入 OCI 镜像生成 CycloneDX SBOM | `Apache-2.0` |
+| **Aqua Security Trivy** | https://github.com/aquasecurity/trivy | `0.77.0` | OCI 镜像漏洞与配置扫描 | `Apache-2.0` |
+| **ClamAV** | https://github.com/Cisco-Talos/clamav | `1.5.5` | OCI 镜像恶意文件扫描 | `GPL-2.0-only` |
 
 ### 1.3 自定义 OpenSandbox Egress Python 依赖
 
@@ -60,11 +61,10 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 
 | Python 包 | 上游仓库 | 钉选版本 | 用途 | 许可证 |
 | --- | --- | --- | --- | --- |
-| **curl-cffi** | https://github.com/lexiforest/curl_cffi | `0.7.4` | Egress 上游 TLS ClientHello 仿真请求 | `MIT` |
-| **cffi** | https://github.com/python-cffi/cffi | `1.17.1` | `curl-cffi` 的 C 外部函数接口 | `MIT` |
-| **pycparser** | https://github.com/eliben/pycparser | `2.22` | `cffi` 的 C 语法解析依赖 | `BSD-3-Clause` |
-| **certifi** | https://github.com/certifi/python-certifi | `2024.8.30` | CA 根证书包 | `MPL-2.0` |
-| **typing-extensions** | https://github.com/python/typing_extensions | `4.12.2` | Python 类型注解向后兼容支持 | `PSF-2.0` |
+| **curl-cffi** | https://github.com/lexiforest/curl_cffi | `0.17.1` | Egress 上游 TLS ClientHello 仿真请求 | `MIT` |
+| **cffi** | https://github.com/python-cffi/cffi | `2.1.1` | `curl-cffi` 的 C 外部函数接口 | `MIT` |
+| **pycparser** | https://github.com/eliben/pycparser | `3.12` | `cffi` 的 C 语法解析依赖 | `BSD-3-Clause` |
+| **certifi** | https://github.com/certifi/python-certifi | `2026.11.20` | CA 根证书包 | `MPL-2.0` |
 
 ---
 
@@ -79,31 +79,32 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 | 包名 | 上游仓库 | 当前版本 | 使用位置与用途 | 许可证 |
 | --- | --- | --- | --- | --- |
 | **@alibaba-group/opensandbox** | https://github.com/opensandbox-group/OpenSandbox | `1.3.0` | `runtime-sandbox`：OpenSandbox 客户端 SDK | `Apache-2.0` |
-| **@aws-sdk/client-s3** | https://github.com/aws/aws-sdk-js-v3 | `3.1104.0` | `scheduler`：S3 兼容对象存储（Silo）读写客户端 | `Apache-2.0` |
-| **fastify** | https://github.com/fastify/fastify | `5.11.0` | `scheduler`、`device-broker`：HTTP API 服务框架 | `MIT` |
-| **@fastify/websocket** | https://github.com/fastify/fastify-websocket | `11.3.0` | `scheduler`：实时事件流与终端 WebSocket 支持 | `MIT` |
+| **@aws-sdk/client-s3** | https://github.com/aws/aws-sdk-js-v3 | `3.1194.0` | `scheduler`：S3 兼容对象存储（Silo）读写客户端 | `Apache-2.0` |
+| **fastify** | https://github.com/fastify/fastify | `5.12.10` | `scheduler`、`device-broker`：HTTP API 服务框架 | `MIT` |
+| **@fastify/websocket** | https://github.com/fastify/fastify-websocket | `11.3.8` | `scheduler`：实时事件流与终端 WebSocket 支持 | `MIT` |
 | **postgres** | https://github.com/porsager/postgres | `3.4.9` | `scheduler`、`image-admission`：PostgreSQL 驱动 | `Unlicense` |
 | **undici** | https://github.com/nodejs/undici | `7.30.2` | `runtime-sandbox`：HTTP/1.1 与连接池传输客户端 | `MIT` |
-| **zod** | https://github.com/colinhacks/zod | `4.4.3` | `shared-types`、`scheduler`、`device-broker`：运行时数据与契约校验 | `MIT` |
+| **zod** | https://github.com/colinhacks/zod | `4.6.7` | `shared-types`、`scheduler`、`device-broker`：运行时数据与契约校验 | `MIT` |
 | **ae-cvss-calculator** | https://github.com/org-metaeffekt/metaeffekt-universal-cvss-calculator | `1.0.13` | `scheduler`：CVSS 向量解析与漏洞评分计算 | `Apache-2.0` |
-| **jszip** | https://github.com/Stuk/jszip | `3.10.1` | `scheduler`：报告与产物归档 ZIP 打包/解包 | `MIT OR GPL-3.0-or-later` |
-| **smol-toml** | https://github.com/squirrelchat/smol-toml | `1.7.1` | `scheduler`、`web`：TOML 配置解析与序列化 | `BSD-3-Clause` |
-| **yaml** | https://github.com/eemeli/yaml | `2.9.0` | `scheduler`、`web`、`runtime-sandbox`：YAML 契约与清单解析 | `ISC` |
+| **jszip** | https://github.com/Stuk/jszip | `3.10.2` | `scheduler`：报告与产物归档 ZIP 打包/解包 | `MIT OR GPL-3.0-or-later` |
+| **smol-toml** | https://github.com/squirrelchat/smol-toml | `1.9.1` | `scheduler`、`web`：TOML 配置解析与序列化 | `BSD-3-Clause` |
+| **yaml** | https://github.com/eemeli/yaml | `2.9.1` | `scheduler`、`web`、`runtime-sandbox`：YAML 契约与清单解析 | `ISC` |
 
 ### 2.2 Web 前端运行时依赖（`apps/web`）
 
 | 包名 | 上游仓库 | 当前版本 | 用途 | 许可证 |
 | --- | --- | --- | --- | --- |
-| **react** / **react-dom** | https://github.com/facebook/react | `19.2.8` | 前端 UI 组件与渲染引擎 | `MIT` |
-| **react-router-dom** | https://github.com/remix-run/react-router | `7.18.2` | 客户端路由管理 | `MIT` |
+| **react** / **react-dom** | https://github.com/facebook/react | `19.3.1` | 前端 UI 组件与渲染引擎 | `MIT` |
+| **react-router-dom** | https://github.com/remix-run/react-router | `7.18.8` | 客户端路由管理 | `MIT` |
 | **@xyflow/react** | https://github.com/xyflow/xyflow | `12.11.2` | 任务研究地图（Canvas）节点与边可视化画布 | `MIT` |
-| **elkjs** | https://github.com/kieler/elkjs | `0.12.0` | Canvas 流程图自动布局引擎 | `EPL-2.0 OR GPL-3.0-or-later` |
+| **elkjs** | https://github.com/kieler/elkjs | `0.12.2` | Canvas 流程图自动布局引擎 | `EPL-2.0 OR GPL-3.0-or-later` |
 | **@xterm/xterm** / **@xterm/addon-fit** | https://github.com/xtermjs/xterm.js | `6.0.0` / `0.11.0` | Web 端沙箱 PTY 交互终端与尺寸自适应 | `MIT` |
-| **tailwindcss** / **@tailwindcss/vite** | https://github.com/tailwindlabs/tailwindcss | `4.3.3` | 原子化样式系统与 Vite 集成插件 | `MIT` |
-| **motion** | https://github.com/motiondivision/motion | `15.0.2` | 界面状态过渡动效 | `MIT` |
+| **tailwindcss** / **@tailwindcss/vite** | https://github.com/tailwindlabs/tailwindcss | `4.3.5` | 原子化样式系统与 Vite 集成插件 | `MIT` |
+| **motion** | https://github.com/motiondivision/motion | `15.0.3` | 界面状态过渡动效 | `MIT` |
 | **@phosphor-icons/react** | https://github.com/phosphor-icons/react | `2.1.10` | 界面矢量图标集 | `MIT` |
+| **kubai-icons-react** | https://www.npmjs.com/package/kubai-icons-react | `0.28.2` | 界面动效矢量图标集 | `MIT` |
 | **html-to-image** | https://github.com/bubkoo/html-to-image | `1.11.13` | Canvas / 视图导出为图片 | `MIT` |
-| **@fontsource-variable/noto-sans-sc** / **@fontsource/noto-sans-mono** | https://github.com/fontsource/font-files | `5.3.0` | 内置思源黑体与等宽字体资源 | `OFL-1.1` |
+| **@fontsource-variable/noto-sans-sc** / **@fontsource/noto-sans-mono** | https://github.com/fontsource/font-files | `5.3.2` / `5.3.1` | 内置思源黑体与等宽字体资源 | `OFL-1.1` |
 
 ### 2.3 构建、类型与测试开发依赖（`devDependencies`）
 
@@ -113,7 +114,7 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 | **vite** | https://github.com/vitejs/vite | `6.4.3` | `web` 开发服务器与生产构建打包 | `MIT` |
 | **@vitejs/plugin-react** | https://github.com/vitejs/vite-plugin-react | `4.7.0` | Vite React 构建集成 | `MIT` |
 | **@rollup/wasm-node** | https://github.com/rollup/rollup | `4.62.4` | Rollup WASM 回退支持 | `MIT` |
-| **tsx** | https://github.com/privatenumber/tsx | `4.23.1` | TypeScript 直接运行与测试执行器 | `MIT` |
+| **tsx** | https://github.com/privatenumber/tsx | `4.23.16` | TypeScript 直接运行与测试执行器 | `MIT` |
 | **jsdom** | https://github.com/jsdom/jsdom | `26.1.0` | 前端 DOM 单元测试环境 | `MIT` |
 | **@types/node** / **@types/react** / **@types/react-dom** / **@types/react-router-dom** / **@types/jsdom** | https://github.com/DefinitelyTyped/DefinitelyTyped | 见各 `package.json` | TypeScript 类型定义文件 | `MIT` |
 
@@ -127,7 +128,7 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 | --- | --- | --- | --- | --- |
 | **Pi Coding Agent**（`@earendil-works/pi-coding-agent` 及 `@earendil-works/pi-*`） | https://github.com/earendil-works/pi | `1.10.0` | 受治理 Agent CLI 执行器（支持 RPC、Control API 与扩展） | `MIT` |
 | **DeepSeek Harness (DSH)**（`@deepseek-ai/dsh` 及系列子包） | https://github.com/deepseek-ai/deepseek-harness | `0.2.2-rc.1` | 受治理 Agent CLI 执行器（JSON-RPC、Skill、PTC 与子代理运行时） | `MIT` |
-| **pi-web-access** | https://github.com/nicobailon/pi-web-access | `0.29.0` | Pi 审计/Kali 运行时扩展（网页检索与内容抓取，需显式开启 egress） | `MIT` |
+| **pi-web-access** | https://github.com/nicobailon/pi-web-access | `0.49.0` | Pi 审计/Kali 运行时扩展（网页检索与内容抓取，需显式开启 egress） | `MIT` |
 | **pi-observational-memory** | https://github.com/elpapi42/pi-observational-memory | `3.1.4` | Pi 观测记忆与上下文压缩扩展（经 DeepSonar 受审 wrapper 接入 Gateway） | `MIT` |
 | **Claude Code**（`@anthropic-ai/claude-code`） | https://www.npmjs.com/package/@anthropic-ai/claude-code | `2.1.312` | 受治理 Agent CLI 执行器（**非开源，适用 Anthropic 商业许可条款**） | `Commercial`（`SEE LICENSE IN README.md`） |
 
@@ -141,13 +142,13 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 
 | 组件 / 工具 | 上游仓库或官网 | 钉选版本 / 来源 | 用途 | 许可证 |
 | --- | --- | --- | --- | --- |
-| **fd** | https://github.com/sharkdp/fd | `10.3.0`（[`deploy/Dockerfile.agent`](deploy/Dockerfile.agent)） | 快速文件检索（供 Pi 等工具使用，镜像内保留 `LICENSE-MIT` / `LICENSE-APACHE`） | `MIT OR Apache-2.0` |
+| **fd** | https://github.com/sharkdp/fd | `10.5.2`（[`deploy/Dockerfile.agent`](deploy/Dockerfile.agent)） | 快速文件检索（供 Pi 等工具使用，镜像内保留 `LICENSE-MIT` / `LICENSE-APACHE`） | `MIT OR Apache-2.0` |
 | **ripgrep (`rg`)** | https://github.com/BurntSushi/ripgrep | `13.0.0-4+b2` / Debian & Kali `dpkg` | 高性能代码全文正则搜索 | `MIT OR Unlicense` |
 | **jq** | https://github.com/jqlang/jq | `1.6-2.1+deb12u3` / `dpkg` | 结构化 JSON 处理与协议校验 | `MIT` |
-| **uv** | https://github.com/astral-sh/uv | `0.11.32` | Python 版本与包管理工具 | `Apache-2.0 OR MIT` |
+| **uv** | https://github.com/astral-sh/uv | `0.14.0` | Python 版本与包管理工具 | `Apache-2.0 OR MIT` |
 | **Python & python-build-standalone** | https://github.com/python/cpython · https://github.com/astral-sh/python-build-standalone | `3.10`–`3.14` | 多版本 Python 脚本与测试运行时 | `PSF-2.0` |
-| **Apache Maven** | https://github.com/apache/maven | `3.9.16` | Java 项目构建工具（`deepsonar-kali-minimal`） | `Apache-2.0` |
-| **Eclipse Temurin JDK** | https://github.com/adoptium/temurin-build | JDK `8` / `11` / `17` / `21`（按 OCI digest 钉选） | Java 运行时与编译环境（含 Ghidra / JADX / Apktool 依赖） | `GPL-2.0-only WITH Classpath-exception-2.0` |
+| **Apache Maven** | https://github.com/apache/maven | `3.10.3` | Java 项目构建工具（`deepsonar-kali-minimal`） | `Apache-2.0` |
+| **Eclipse Temurin JDK** | https://github.com/adoptium/temurin-build | JDK `8` / `11` / `17` / `25`（按 OCI digest 钉选） | Java 运行时与编译环境（含 Ghidra / JADX / Apktool 依赖） | `GPL-2.0-only WITH Classpath-exception-2.0` |
 | **Git / curl / file / unzip / xz-utils / binutils / ca-certificates** | Debian Bookworm & Kali 官方包仓库 | 见 `runtime-images.json` 与 `kali-minimal-runtime.json` | 源码检出、HTTP 客户端、文件识别、归档与二进制基础检查 | `GPL-2.0-only`、`curl`、`BSD-2-Clause`、`Info-ZIP`、`0BSD/LGPL-2.1+/GPL-2.0+`、`GPL-3.0-or-later`、`MPL-2.0` |
 | **Go / Rust & Cargo / build-essential / pkg-config** | Debian / Kali 官方包仓库 | `dpkg`（`deepsonar-kali-minimal`） | 常用多语言编译与 PoC 构建工具链 | `BSD-3-Clause`、`Apache-2.0 OR MIT`、`GPL-2.0-or-later` |
 | **netcat-openbsd / socat / OpenSSL / bind9-dnsutils / iproute2 / procps / sqlite3** | Kali 官方包仓库 | `dpkg`（`deepsonar-kali-minimal`） | 网络探测、TLS/协议调试、DNS 查询、进程与本地 SQLite 验证 | `BSD-3-Clause`、`GPL-2.0-only`、`Apache-2.0`、`MPL-2.0`、`GPL-2.0-or-later AND LGPL-2.1-or-later`、`blessing` |
@@ -158,8 +159,8 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 
 | 组件 / 工具 | 上游仓库 | 钉选版本 | 用途 | 许可证 |
 | --- | --- | --- | --- | --- |
-| **Ghidra** | https://github.com/NationalSecurityAgency/ghidra | `12.1.4` | 无头二进制反编译、反汇编与交叉引用分析 | `Apache-2.0` |
-| **REA CLI（`rea-agents`）** | https://github.com/morluto/rea | `6.4.0` | 面向 Agent 的本地二进制逆向 CLI（仅 CLI 模式，不启用 MCP） | `MIT`（并含其随包第三方声明） |
+| **Ghidra** | https://github.com/NationalSecurityAgency/ghidra | `12.2` | 无头二进制反编译、反汇编与交叉引用分析 | `Apache-2.0` |
+| **REA CLI（`rea-agents`）** | https://github.com/morluto/rea | `7.2.0` | 面向 Agent 的本地二进制逆向 CLI（仅 CLI 模式，不启用 MCP） | `MIT`（并含其随包第三方声明） |
 
 ### 4.3 移动端安全审计运行时（`deepsonar-mobile`）
 
@@ -167,20 +168,20 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 
 | 组件 / 工具 | 上游仓库或来源 | 钉选版本 | 用途 | 许可证 |
 | --- | --- | --- | --- | --- |
-| **JADX** | https://github.com/skylot/jadx | `1.5.6` | APK / DEX 反编译 CLI | `Apache-2.0` |
+| **JADX** | https://github.com/skylot/jadx | `1.5.7` | APK / DEX 反编译 CLI | `Apache-2.0` |
 | **Apktool** | https://github.com/iBotPeaches/Apktool | `3.0.3` | APK 资源解码与反汇编 | `Apache-2.0` |
 | **bundletool** | https://github.com/google/bundletool | `1.18.3` | Android App Bundle（AAB）解析工具 | `Apache-2.0` |
 | **apkeep** | https://github.com/EFForg/apkeep | `1.0.0` | APK 样本获取工具 | `MIT` |
-| **radare2** | https://github.com/radareorg/radare2 | `6.2.0` | 轻量级 ELF / `.so` 反汇编分析 | `LGPL-3.0-only` |
-| **rust_ASC** | https://github.com/MG1937/rust_ASC | `v0.1.1`（commit `236dd096669c`） | APK 类、Manifest 与交叉引用快速查询 CLI | `Apache-2.0`（注：内含 `MG1937/radguard` 子模块无独立许可证声明，覆盖范围未确认） |
-| **droidasc（ASC）** | https://github.com/MG1937/ASC | `0.1.1.post1` | APK 静态查询 Python 回退 CLI | `Apache-2.0` |
-| **Frida（`frida` / `frida-server` / `frida-tools`）** | https://github.com/frida/frida | `17.17.0` / `14.10.4` | 移动端动态插桩与设备伴随端 | `wxWindows Library Licence 3.1` |
+| **radare2** | https://github.com/radareorg/radare2 | `6.2.6` | 轻量级 ELF / `.so` 反汇编分析 | `LGPL-3.0-only` |
+| **rust_ASC** | https://github.com/MG1937/rust_ASC | `v0.1.2-post1`（commit `0daddfb832b2`） | APK 类、Manifest 与交叉引用快速查询 CLI | `Apache-2.0`（注：内含 `MG1937/radguard` 子模块无独立许可证声明，覆盖范围未确认） |
+| **droidasc（ASC）** | https://github.com/MG1937/ASC | `0.1.2.post6` | APK 静态查询 Python 回退 CLI | `Apache-2.0` |
+| **Frida（`frida` / `frida-server` / `frida-tools`）** | https://github.com/frida/frida | `17.32.1` / `14.13.2` | 移动端动态插桩与设备伴随端 | `wxWindows Library Licence 3.1` |
 | **objection** | https://github.com/sensepost/objection | `1.12.5` | 基于 Frida 的移动应用运行时探测工具 | `GPL-3.0-only` |
 | **Androguard** | https://github.com/androguard/androguard | `4.1.4` | Android APK 静态分析 Python 库 | `Apache-2.0` |
 | **LIEF** | https://github.com/lief-project/LIEF | `1.0.0` | ELF / Mach-O / PE 二进制格式解析库 | `Apache-2.0` |
 | **libimobiledevice 工具集**（`libimobiledevice-utils`、`ideviceinstaller`、`libplist-utils`、`libusbmuxd-tools`） | https://github.com/libimobiledevice/libimobiledevice | Debian `apt` | iOS 设备通信、plist 解析与应用管理 | `LGPL-2.1-or-later` / `GPL-2.0-or-later` |
 | **ApkCheckPack** | https://github.com/moyuwa/ApkCheckPack | `20260618` | APK 加固壳与 SDK 指纹识别 CLI | `NOASSERTION`（上游未声明许可证） |
-| **Android SDK platform-tools (`adb`)** | https://dl.google.com/android/repository/platform-tools_r36.0.0-linux.zip | `36.0.0` | Android 设备调试协议客户端（**非开源**） | `Android SDK License` |
+| **Android SDK platform-tools (`adb`)** | https://dl.google.com/android/repository/platform-tools_r37.0.4-linux.zip | `37.0.4` | Android 设备调试协议客户端（**非开源**） | `Android SDK License` |
 
 ### 4.4 Chrome / V8 审计、测试与 Fuzz 运行时（`deepsonar-chrome-*`）
 
@@ -191,7 +192,7 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 | **Chromium** | https://chromium.googlesource.com/chromium/src | `151.0.7922.71-1~deb12u1`（Debian security snapshot） | 无头浏览器与 CDP 复现验证环境 | `BSD-3-Clause`（含多第三方组件许可） |
 | **V8** | https://chromium.googlesource.com/v8/v8.git | `15.1.206.10`（commit `792d9716fea4`） | 从源码构建 `d8` 与 `v8_json_libfuzzer` 验证目标 | `BSD-3-Clause` |
 | **depot_tools** | https://chromium.googlesource.com/chromium/tools/depot_tools.git | commit `921e61b35fbc` | 构建期 V8 源码检出与 `gn` / `gclient` 引导 | `BSD-3-Clause` |
-| **Playwright Core** | https://github.com/microsoft/playwright | `1.62.1` | CDP 浏览器自动化客户端 | `Apache-2.0` |
+| **Playwright Core** | https://github.com/microsoft/playwright | `1.66.1` | CDP 浏览器自动化客户端 | `Apache-2.0` |
 | **LLVM / Clang / LLD / compiler-rt / libFuzzer** | https://github.com/llvm/llvm-project | Debian `16.0.6` 与 `compiler-rt` commit `53d18800eda3` | C/C++ 静态分析、Sanitizer 与 libFuzzer 编译工具链 | `Apache-2.0 WITH LLVM-exception` |
 | **AFL++** | https://github.com/AFLplusplus/AFLplusplus | Debian snapshot `afl++` | 覆盖率引导模糊测试工具链 | `AGPL-3.0-or-later`（部分文件 `Apache-2.0`） |
 
@@ -202,7 +203,7 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 | 组件 / 工具 | 上游仓库或来源 | 钉选版本 / 提交 | 用途 | 许可证 |
 | --- | --- | --- | --- | --- |
 | **OpenHarmony Public SDK `hdc` & `libusb_shared.so`** | https://gitcode.com/openharmony/manifest.git · OpenHarmony `6.0-Release` Public SDK | `hdc 3.2.0b`（SDK `6.0.0.47`） | OpenHarmony 设备连接与调试协议（同时用于 `deepsonar-mobile`） | `Apache-2.0` |
-| **AFL++** | https://github.com/AFLplusplus/AFLplusplus | commit `c340a022e254`（基于 LLVM 19 源码编译） | OpenHarmony 动态模糊测试与 SanitizerCoverage 插桩（镜像保留 `LICENSE`） | `AGPL-3.0-or-later`（部分文件 `Apache-2.0`） |
+| **AFL++** | https://github.com/AFLplusplus/AFLplusplus | `v5.03c`（commit `dbaf11913c1b`，基于 LLVM 19 源码编译） | OpenHarmony 动态模糊测试与 SanitizerCoverage 插桩（镜像保留 `LICENSE`） | `AGPL-3.0-or-later`（部分文件 `Apache-2.0`） |
 | **LLVM 19 / Clang 19 / LLD 19** | https://github.com/llvm/llvm-project | `1:19.1.7-3~deb12u1` | 内存安全静态分析（`clang-tidy` / `scan-build`）与 ASan/UBSan/libFuzzer 编译 | `Apache-2.0 WITH LLVM-exception` |
 | **Sparse** | https://git.kernel.org/pub/scm/devel/sparse/sparse.git | Debian `apt` | C 语言语义与内核风格静态检查 | `MIT` |
 | **Cppcheck** | https://github.com/danmar/cppcheck | Debian `apt` | C/C++ 静态缺陷分析 | `GPL-3.0-or-later` |

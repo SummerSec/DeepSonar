@@ -66,8 +66,8 @@ fi
 
 # 默认阿里云 ACR；可用 deploy/.env 覆盖
 DEFAULT_IMAGE_REGISTRY="crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec"
-DEFAULT_SHARED_ASSETS_HELPER_IMAGE="docker.io/library/busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23"
-DEFAULT_SILO_IMAGE="docker.io/pgsty/silo:RELEASE.2026-08-06T00-00-00Z"
+DEFAULT_SHARED_ASSETS_HELPER_IMAGE="docker.io/library/busybox@sha256:d08c8fa1bd2ff48a2e28bab531d5076edf66eed42730a526557206210ebe529c"
+DEFAULT_SILO_IMAGE="docker.io/pgsty/silo:RELEASE.2026-12-16T00-00-00Z"
 
 case "$ACTION" in up|down|status|logs|check|pull) ;; *)
   echo "用法: $0 [up|down|status|logs|check|pull] [real|fake|worker-join] [pull|build]" >&2

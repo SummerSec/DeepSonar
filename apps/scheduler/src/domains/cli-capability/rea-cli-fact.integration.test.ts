@@ -40,7 +40,7 @@ test("REA archive guard rejects forged scope/provenance, stale attempts and corr
     const archive = {
       schema: "deepsonar.rea-observation/v1", job_id: jobId, attempt_id: String(attempt.id), operation: "function",
       sample_path: "/workspace/sample", sample_sha256: "a".repeat(64), image_digest: digest,
-      tool_versions: { rea: "6.4.0", ghidra: "12.1.4", java: "openjdk 21" }, argv: ["rea", "function", "/workspace/sample", "main", "--json"],
+      tool_versions: { rea: "7.2.0", ghidra: "12.2", java: "openjdk 25" }, argv: ["rea", "function", "/workspace/sample", "main", "--json"],
       exit_code: 0, stdout: JSON.stringify({ fabricated_fixture: true }), stderr: "", stdout_truncated: false, stderr_truncated: false,
       timed_out: false, cancelled: false, analysis_limits: { timeout_ms: 1000, max_output_bytes: 1024, note: "Explicit DB fixture; not real execution evidence" },
     };

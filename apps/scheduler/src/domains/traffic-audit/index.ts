@@ -5,6 +5,7 @@ export * from "./capture-runtime.js";
 export * from "./ingest-auth.js";
 export * from "./ingest-idempotency.js";
 export * from "./mappers.js";
+export * from "./retention-cleanup.js";
 export * from "./scope-facets.js";
 export * from "./store.js";
 export * from "./surface-projection.js";

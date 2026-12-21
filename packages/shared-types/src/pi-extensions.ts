@@ -152,14 +152,14 @@ export const PI_EXTENSION_REGISTRY = {
   "pi-web-access": {
     id: "pi-web-access",
     package: "pi-web-access",
-    version: "0.29.0",
-    integrity: "sha512-1l4sAWYkFhiBynJf/mXuxmCHxjhiAyWJ4rfQVFu8UPa0JQhCS9oXAmNXcL0Q1SfrO00plmb6L4IkypJ3n1Q4Kg==",
+    version: "0.49.0",
+    integrity: "sha512-MiE3NO5Rx/b9waOtHjKyutQH39aPVHnS6i5aR1qx38mKu4XiTGrGO3Ohq24eGMntwFCY2/qNsgsJtc5wNG/5Gw==",
     license: "MIT",
     capabilities: ["web-search", "content-extract", "url-fetch"],
     requires_egress: true,
     requires_gateway: false,
     compatible_image_keys: ["deepsonar-audit", "deepsonar-kali-minimal"],
-    entry: "index.ts",
+    entry: "dist/index.js",
   },
   "pi-observational-memory": {
     id: "pi-observational-memory",

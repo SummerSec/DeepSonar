@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-19
+> 同步日期：2026-12-20
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -79,6 +79,14 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 - **验证证据**：通用完整性、outcome 不绕过、整契约版本、判据与 Fact/Artifact 来源、依据保存及冻结压缩传播行为测试；实际运行结果见 PR，不以研究候选计目标完成。
 
 非 Finding 交付与执行观察的实现边界见[任务执行结果评审](../TASK_RESULT_REVIEW.md)：通过既有 Fact Artifact 表达 delivery/negative_result/blocked/not_executed，声明种类与判据满足分离；工程任务不得被迫生成漏洞 Finding，阻塞和未执行不计成果。该扩展已接严格声明、恰好一个 Finding/Fact subject 的评审请求、宿主来源绑定和报告投影；失败 Job 的声明仍可显示缺口，不贡献正向成果。来源/评审/报告共享[证据预算](../../apps/scheduler/src/domains/plan-protocol/criterion-evidence.ts)，超限 fail closed；实际验收见 PR，不自动改变 #775 的完成 authority。
+
+### FR-TASK-009 服务端交付自动化触发规则与只读基线交付摘要
+
+- **规范要求**：系统必须在服务端支持周期（Cron + IANA 时区 + misfire 宽限窗口不补发历史槽位）与事件（共享资产版本发布、任务收敛/阻塞）两类确定性触发规则，经 PostgreSQL 持久事件盒、`pg_notify('deepsonar_automation')` 与低频补扫驱动。外部前置探测与模板实时重验（目标授权、角色快照、已准入镜像摘要、项目配额）必须在数据库事务外完成；触发回执、去重占位、画布与入口 `hub_reason` Job 必须在同一 PostgreSQL 事务内原子提交，任一失败全事务回滚且不留孤立画布。规则必须默认阻止自动任务级联触发并阻断循环与预算超限；缺材料跳过不得占用后续就绪建单资格；人工显式放行重跑必须保留历史回执不可变。只读交付摘要必须将材料版本核对（区分符合基线、版本不符、对象不符、历史无版本未核实与基线未声明未核实，不以目录最新版代填）与独立交付判据（区分已验收、证据不足、不满足、待人工决定、进行中）正交分离，聚合共同平台阻塞并在平台恢复后区分已恢复推进与仍受阻任务，严格遵守 `project-scope.ts` 权限隔离且零写操作。
+- **决策来源**：#1689 事件与周期驱动的项目交付自动化（Phase 1 与 Phase 2 收敛共识）；不新增大模型管家、跨项目调度器、Project Hub 或独立 RBAC。
+- **实现状态**：as-built（Phase 1 与 Phase 2 已接线）；Phase 3 跨任务语义对照实验与 Phase 4 独立 RBAC 跨项目撤权留作后续。
+- **代码入口**：[交付契约](../../packages/shared-types/src/task-contract.ts)、[自动化契约](../../packages/shared-types/src/delivery-automation.ts)、[交付自动化域](../../apps/scheduler/src/domains/delivery-automation/)、[专题文档](../DELIVERY_AUTOMATION.md)、[前端核对与规则面板](../../apps/web/src/components/delivery-automation/)。
+- **验证证据**：`pnpm ci:unit:delivery-automation`、`pnpm ci:integration:delivery-automation`、`pnpm ci:unit:web-facts`、`pnpm ci:unit:scheduler-characterization`、`pnpm ci:unit:docs-freshness`。
 
 ### FR-HUB-001 Scheduler 派生 Hub Job
 
@@ -1153,6 +1161,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 ### NFR-UX-001 人的注意力与可行动交互
 
 - **规范要求**：需求、架构、交互及评审遵守 [DESIGN 的单一权威定义](../../DESIGN.md#核心理念优化人的注意力)，评估人工负担与新增配置/通知/决策/维护代价；优先复用和在既有授权内自行处理。可行动决定、实质阻塞、风险变化与可验收成果优先呈现，细节按需展开且保留审计；必须提问时说明缺失输入、影响、具体动作、回复方式和回复后的计划。新的人工请求增加四项结构化指导输入；预期收益是减少用户解读阻塞、查找回复入口和反复澄清的负担，新增字段与阅读内容本身也会增加填写和阅读成本，收益尚无实测数据。不得隐瞒失败、默认扩权、自动批准/合并或降低验证标准。
+- 按[新功能默认开启](../../DESIGN.md#新功能默认开启)的要求交付新增功能。必须分别验证未配置时可以使用已授权功能、用户指定的关闭选择得到保留，以及缺少适用授权或撤权后不启动相关敏感操作。
 - **决策来源**：[#830](https://github.com/SummerSec/DeepSonar/issues/830) 集中明确已有设计方向，不新增执行架构或权限。
 - **实现状态**：开发规范、评审问题和正反例已接入；本轮人工请求字段、详情呈现和待办合并按本需求实现；未测量注意力收益。 #967 的[统一操作反馈](04-quality-attributes.md#操作反馈的统一规则967)覆盖页面内与全局提示、明确错误类型、恢复清理及生命周期，最终 SHA Actions 另验。
 - **代码入口**：[AGENTS](../../AGENTS.md)、[工程评审与示例](11-engineering-specs.md#11-注意力成本评审830)、[贡献入口](../../README.md#反馈与贡献)（本需求仅属开发治理）。
@@ -1221,7 +1230,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 ### IR-007 Git Skill Source
 
 - **规范要求**：第三方 Skill source 同步必须由 Scheduler 受控浅克隆、扫描和缓存 `SKILL.md`/commands；新内容只能暂存候选，由全局管理主体精确确认候选 hash 与当前 epoch 后原子发布，不得在 trusted 源上因自动同步隐式发布。运行 Job 只能读取已冻结且 trusted+enabled 范围内的 selector/content hash，不得在任务执行时任意访问 Git 网络。
-- **官方发行目录（#1478）**：随包目录必须支持断开 GitHub 的空库首条 Job。自动更新限定官方发行渠道、固定目录版本及摘要和审核过的文档型 Skill。发布必须先验证运行时清单，再原子更新新 Job 的目录版本。失败保留上一个有效版本。平台和项目停用、撤销及已建 Job 冻结版本优先。
+- **官方发行目录（#1478）**：随包目录必须支持断开 GitHub 的空库首条 Job。自动更新限定官方发行渠道、固定目录版本及摘要和审核过的文档型 Skill。目录内容变化必须递增版本。发布必须先验证运行时清单，再原子更新新 Job 的目录版本。失败保留上一个有效版本。启动和周期自动检查须遵守同一来源的限流重置时间。平台和项目停用、撤销及已建 Job 冻结版本优先。
 - **决策来源**：Skill 源是外部供应链，运行期网络访问会破坏快照和审计。
 - **实现状态**：as-built；内容在 sync 时缓存，Job 内拉取不重新访问 Git。
 - **第三方保鲜与发布隔离（#954/#960）**：周期检查与 boot/manual 共用跨实例同源 session advisory lock，网络 clone 不持业务行锁；仅原完整 ref 的 SHA 匹配且 CAS 原字节/hash/source/commit/count/content 健康时可 skip。不同内容只保存候选，不能改 live/trust/enabled/epoch/RoleConfig。全局管理员显式提交候选 hash、expected epoch 与所见 source instance，短事务精确重验实例/repo/branch/epoch/CAS，原子发布、heal 和审计；已有 live 授权不自动迁移或重造历史审批，旧 Job 不改写。

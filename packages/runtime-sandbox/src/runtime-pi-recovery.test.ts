@@ -7,6 +7,7 @@ import { createRuntimeWarningReporter, type RuntimeWarning } from "./runtime-war
 import { PiRpcDriver } from "./pi-rpc-driver.js";
 import type { RuntimeHost, RuntimeProcess, RuntimeProcessChunk } from "./runtime-host.js";
 import { createContextState, contextIdentity, contextTextDigest } from "./context-contract.js";
+import { RuntimeProcessFailure } from "./runtime-process-diagnostic.js";
 import { nativeHumanSessionPath, projectNativeHumanSession, type NativeHumanSession } from "./human-session-import.js";
 
 test("human native import uses the normal runner resume path with fresh execution inputs",async()=>{
@@ -761,6 +762,7 @@ test("#958 diagnostic get_state cannot replay the bootstrap or replace Session i
 });
 
 test("#958 provider-internal length/empty compaction loop stops without a settled event", async () => {
+  const events: Record<string, unknown>[] = [];
   const fake = host(() => new PiProcess((command, process) => {
     if (command.type === "get_state") state(process, command);
     else if (command.type === "prompt") {
@@ -773,9 +775,12 @@ test("#958 provider-internal length/empty compaction loop stops without a settle
       }
     }
   }));
-  const result = await runRealAgent(fake.runtime, { provider: "pi", env: {}, input: "bootstrap", recoveryGuard: allowedRecoveryGuard, completionGate: () => false });
+  const result = await runRealAgent(fake.runtime, { provider: "pi", env: {}, input: "bootstrap", recoveryGuard: allowedRecoveryGuard, completionGate: () => false,
+    onEvent: event => events.push(event) });
   assert.match(result.error ?? "", /PI_COMPACTION_NO_PROGRESS/u);
-  assert.match(result.error ?? "", /"length_count":3/u);
+  assert.doesNotMatch(result.error ?? "", /pi_length_recovery/u);
+  const diagnostic = events.find(event => event.code === "PI_LENGTH_RECOVERY_FINAL")!;
+  assert.equal(diagnostic.length_count, 3);
   assert.equal(result.terminalOutcome, "failure");
   assert.deepEqual(fake.processes[0]!.commands.map(command => command.type), ["get_state", "prompt"]);
 });
@@ -856,6 +861,7 @@ for (const error of ["Auto-compaction failed: unknown_external_effect", "Auto-co
 
 test("#958 length does not launder a later structured provider refusal even with an accepted completion", async () => {
   let prompts = 0;
+  const events: Record<string, unknown>[] = [];
   const fake = host(() => new PiProcess((command, process) => {
     if (command.type === "get_state") state(process, command);
     else if (command.type === "prompt") {
@@ -864,11 +870,83 @@ test("#958 length does not launder a later structured provider refusal even with
       else turn(process, command, completionRefusal);
     }
   }));
-  const result = await runRealAgent(fake.runtime, { provider: "pi", env: {}, input: "bootstrap", recoveryGuard: allowedRecoveryGuard, completionGate: () => prompts >= 2 });
-  assert.match(result.error ?? "", /Pi message ended: error: 409 Completion already accepted/u);
+  const result = await runRealAgent(fake.runtime, { provider: "pi", env: {}, input: "bootstrap", recoveryGuard: allowedRecoveryGuard, completionGate: () => prompts >= 2,
+    onEvent: event => events.push(event) });
+  assert.equal(result.error, `Pi message ended: error: ${completionRefusal}`);
   assert.equal(result.runnerErrorSource, "structured_terminal");
   assert.equal(result.terminalOutcome, "failure");
+  const diagnostic = events.find(event => event.code === "PI_LENGTH_RECOVERY_FINAL")!;
+  assert.equal(diagnostic.length_count, 1);
 });
+
+for (const exitCode of [0, 1] as const) {
+  test(`#1715 length diagnostic stays in independent event without mutating COMPLETION_ALREADY_ACCEPTED (exit=${exitCode})`, async () => {
+    const events: Record<string, unknown>[] = [];
+    const fake = host(() => {
+      const proc = new PiProcess((command, process) => {
+        if (command.type === "get_state") state(process, command);
+        else if (command.type === "prompt") {
+          process.emit({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } });
+          process.emit({ type: "agent_start" });
+          process.emit({ type: "message_end", message: { role: "assistant", stopReason: "length", content: truncatedShapes[0], usage: { input: 200, output: 80 } } });
+          process.emit({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "continued" }], usage: { input: 220, output: 12 } } });
+          process.emit({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "COMPLETION_ALREADY_ACCEPTED" } });
+          process.emit({ type: "agent_end" });
+          process.emit({ type: "agent_settled", aborted: false });
+        }
+      });
+      proc.exitCode = exitCode;
+      return proc;
+    });
+    const result = await runRealAgent(fake.runtime, { provider: "pi", env: {}, input: "bootstrap", recoveryGuard: allowedRecoveryGuard, completionGate: () => true,
+      onEvent: event => events.push(event) });
+    assert.equal(result.error, exitCode === 0
+      ? "Pi message ended: error: COMPLETION_ALREADY_ACCEPTED"
+      : "agent CLI 退出码 1: Pi message ended: error: COMPLETION_ALREADY_ACCEPTED");
+    assert.equal(result.errorKind, "runner");
+    assert.equal(result.runnerErrorSource, exitCode === 0 ? "structured_terminal" : "process");
+    assert.equal(result.terminalOutcome, "failure");
+    const diagnostic = events.find(event => event.code === "PI_LENGTH_RECOVERY_FINAL")!;
+    assert.equal(diagnostic.length_count, 1);
+    assert.equal(diagnostic.valid_responses, 1);
+    assert.equal(diagnostic.recovery_attempts, 0);
+  });
+}
+
+for (const [code, termination] of [
+  ["OPENSANDBOX_PTY_TRANSPORT_ERROR", "transport_error"],
+  ["OPENSANDBOX_PTY_TRANSPORT_CLOSED", "transport_closed"],
+] as const) {
+  test(`#1715 length diagnostic stays in independent event without mutating ${code}`, async () => {
+    const events: Record<string, unknown>[] = [];
+    const fake = host(() => {
+      const proc = new PiProcess((command, process) => {
+        if (command.type === "get_state") state(process, command);
+        else if (command.type === "prompt") {
+          process.emit({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } });
+          process.emit({ type: "agent_start" });
+          process.emit({ type: "message_end", message: { role: "assistant", stopReason: "length", content: truncatedShapes[0], usage: { input: 200, output: 80 } } });
+          process.transportError = new RuntimeProcessFailure(code, {
+            source: "opensandbox_pty", phase: "stream", termination,
+            exit_frame: null, websocket_close: null, websocket_error: null,
+            host_kill_requested: false, close_requested: false, connection_lifetime_ms: 42,
+          });
+          process.ended = true;
+          process.wake?.();
+        }
+      });
+      return proc;
+    });
+    const result = await runRealAgent(fake.runtime, { provider: "pi", env: {}, input: "bootstrap", recoveryGuard: allowedRecoveryGuard, completionGate: () => false,
+      onEvent: event => events.push(event) });
+    assert.equal(result.error, code);
+    assert.equal(result.errorKind, "runner");
+    assert.equal(result.runnerErrorSource, "process");
+    assert.equal(result.terminalOutcome, "failure");
+    const diagnostic = events.find(event => event.code === "PI_LENGTH_RECOVERY_FINAL")!;
+    assert.equal(diagnostic.length_count, 1);
+  });
+}
 
 for (const stopReason of ["waiting_human", "guard_missing"]) {
   test(`#958 successful response does not nudge ${stopReason} after length repair`, async () => {

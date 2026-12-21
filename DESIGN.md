@@ -1,7 +1,7 @@
 # DeepSonar Design
 
 > 状态：**当前主线 as-built 执行摘要与演进边界**。实现、工程验收与独立质量分开记录。
-> 同步日期：2026-12-15
+> 同步日期：2026-12-20
 > **事实入口**：本文为架构执行摘要；详细规格与专题按 [架构归属表](docs/architecture/README.md) 定位，专题状态见 [`docs/README.md`](docs/README.md)，长期 AI-native 演进方案见 [`docs/AI_NATIVE_TRUSTED_KERNEL.md`](docs/AI_NATIVE_TRUSTED_KERNEL.md)。实现事实以代码、[`database/schema.sql`](database/schema.sql)、OpenAPI 和测试为准；规范违约记录为缺陷，不改写规范迎合 bug。
 >
 > **质量验收与历史范围边界**：常规开发按 [`AGENTS.md#豁免范围`](AGENTS.md#豁免范围)不要求生产部署与真实模型试验，但非模型质量验收原则上不豁免。2026-11-01/02 的独立标注、留出集、后续质量门、Host 外部证据认证/当前证书、CAS 晋升和公开强关系暂缓决定仅限 **v0.6.3 / v0.6.4** 历史发布窗口，不作为后续 PR/发布的长期豁免。工程验收以最终 SHA 在 GitHub Actions 的全部适用检查实际全绿为准；质量效果如实保持 `unknown` / `not_evaluated`，强关系保持 `published=false`，**工程完成不等于质量通过**。
@@ -10,7 +10,7 @@
 
 ## 目录
 
-1. [设计判断与核心理念](#1-设计判断)（含[核心理念：优化人的注意力](#核心理念优化人的注意力)、[核心原则：平台负责平台故障](#核心原则平台负责平台故障)、[不向后兼容](#不向后兼容)）
+1. [设计判断与核心理念](#1-设计判断)（含[核心理念：优化人的注意力](#核心理念优化人的注意力)、[新功能默认开启](#新功能默认开启)、[核心原则：平台负责平台故障](#核心原则平台负责平台故障)、[不向后兼容](#不向后兼容)）
 2. [四层真相与职责](#2-四层真相与职责)（含任务契约、目标授权与成果评审分层）
 3. [核心实体](#3-核心实体)
 4. [AI-native 能力模型](#4-ai-native-能力模型)（Skill 控制面、Capability Pack、Runtime Profile、Pi OM、Plan v2、[4.3 失败反馈与修正](#43-失败反馈与修正)）
@@ -44,6 +44,14 @@ DeepSonar 的产品形态是 **「可信执行内核 + 可组合能力」**：�
 界面与沟通优先呈现可行动的决定、实质阻塞、风险变化和可验收成果；正常运行与重复状态合并展示，证据和执行详情按需展开并保留审计。既有授权内可自行核实和完成的事项先自行处理；必须提问时说明缺失输入、影响和需要的具体决定，不机械重复索取有效授权。
 
 少打扰不能靠隐瞒失败、把不确定性转嫁给用户、默认扩权、自动批准/合并或降低验证要求实现。执行结束、草稿、未知状态分别按其真实证据表达，不冒充目标达成、交付或通过。本节是原则的单一权威定义；[工程评审问题与正反例](docs/architecture/11-engineering-specs.md#11-注意力成本评审830)说明落实方式，[NFR-UX-001](docs/architecture/01-system-specification.md#nfr-ux-001-人的注意力与可行动交互)登记需求与验收。可行动人工请求用结构化指导减少用户猜测操作和反复澄清，同时增加请求填写与阅读成本，预期收益尚无实测数据。
+
+### 新功能默认开启
+
+**所有新功能默认开启。只有用户明确要求某项功能默认关闭，才对该项例外。** 这条规则也适用于已有功能新增的能力。功能交付后，未做过设置的用户和项目可在原有权限内直接使用，无需先找开关、设置环境变量或申请开通。保留用户已经明确作出的关闭选择。没有独立配置需求时，不增加开关。
+
+**功能可用和具体操作的授权分别判断。** 用户能看到入口、角色有操作权限，均不能代替项目对具体动作和数据范围的授权。新增敏感数据采集、解密、外部写入或自动执行前，必须核对现有明确授权是否覆盖该项目、对象和动作。授权已覆盖时直接按原流程处理，无需重复确认。缺少授权、超出范围或授权已撤回时，不得启动相关动作。新老项目都不能把未配置或未回复当作同意。质量验收和发布条件保持不变。
+
+例如，按共享文件分类方案，用户无需配置即可浏览、筛选已获准读取的项目文件。上传后自动给出有依据的分类建议，写入权限允许时可直接更正和换版。只有通过独立评测的规则才能自动确定分类。项目未获准访问平台文件或授权已撤回时，即使管理员能看到设置入口，也不能因此读取平台文件或触发后台采集。
 
 ### 核心原则：平台负责平台故障
 
@@ -98,13 +106,13 @@ Project 1 ── * finding dedupe clusters
 | 实体 | 当前语义 |
 | --- | --- |
 | `Project` | 资产范围、配置、凭据绑定与项目级权限边界。 |
-| `Canvas` | 一任务一画布；`kind=standard` 为普通任务，`kind=compose` 为带冻结 Finding 种子的组合任务（支持在任务发现与项目发现显式勾选 2–8 条发现按需预填串链组合表单，不自动执行且不阻断普通任务默认 `complete`，#1699）。 |
+| `Canvas` | 一任务一画布；`kind=standard` 为普通任务，`kind=compose` 为带冻结 Finding 种子的组合任务（支持在任务发现与项目发现显式勾选多条发现按需预填串链组合表单，数量上下限见 [composeTaskModel.ts](apps/web/src/composeTaskModel.ts)，核对日期 2026-12-19 为 2–8 条，不自动执行且不阻断普通任务默认 `complete`，#1699）。 |
 | `Intent` | Hub 对下一步工作的提案：角色/能力、完整 prompt、引用节点、预算与可选运行时镜像。 |
 | `Job` | 一次受调度的沙箱执行（Hub、工作角色、Verify 或 Report）；状态由 Scheduler 判定。 |
 | `Attempt` | Job 的一次领取与执行尝试；持有快照身份、沙箱身份、取消标记与效果账本。 |
 | `Artifact` | 版本化内部写入真相，保存 kind、schema version、claims、evidence、relations 与 provenance。 |
 | `Fact` | 工作角色提交的结构化观察或验证证据；拥有独立的 `verification_status`。 |
-| `Finding` | Artifact 的可查询安全投影，保留 profile、category、severity、scoring、tags、`evidence_refs` 等领域字段；复合 Finding 可通过可选 `derived_from_finding_ids`（1–8 条同画布或当前 compose 冻结种子 UUID）在事务内写入 `artifact_relations('derived_from')` 与同画布 `canvas_edges('derived_from')`，绝不改写来源 Finding 状态，独立进入 Fact-first Verify（#1699）。 |
+| `Finding` | Artifact 的可查询安全投影，保留 profile、category、severity、scoring、tags、`evidence_refs` 等领域字段；复合 Finding 可通过可选 `derived_from_finding_ids`（同画布或当前 compose 冻结种子去重 UUID，数量上下限见 [finding-derivation.ts](packages/shared-types/src/finding-derivation.ts)，核对日期 2026-12-19 为 1–8 条）在事务内写入 `artifact_relations('derived_from')` 与同画布 `canvas_edges('derived_from')`，绝不改写来源 Finding 状态，独立进入 Fact-first Verify（#1699）。 |
 | `Finding research` | 对 Finding 做语义去重、canonical anchor 与相对优先级；不改变技术验证与报告门禁。 |
 | `Report` | Task Report 与 Finding Report 均为冻结输入后的版本化 Projection；SARIF 仅作为人类交付导出投影。 |
 
@@ -117,7 +125,7 @@ Project 1 ── * finding dedupe clusters
 ### 4.0 Skill 与模块源控制面（#603 / #691 / #953 / #954 / #960）
 
 - **平台控制面**：平台 `trusted + enabled` Skill 源默认进入项目 Job 快照可见集合；`project_skill_sources` 只保留显式停用这类收紧。CLI × Provider × 平台镜像 × Skill 从信任基线自由组合（已移除 `image_strategy` / `role_runtime_images`）。官方镜像平台默认可用（`deepsonar-base` 永不可停用）；第三方镜像经平台绑定 `visible_project_ids` 后项目可启用。
-- **官方发行目录（#1478）**：Scheduler 从随生产镜像交付的固定摘要目录引导空库。启动和周期检查可原子发布经验证的正式发行版本。停用、撤销、旧 Job 冻结版本和人工选择保持原样。见[发行目录](docs/architecture/07-deployment-view.md#官方-skill-发行目录1478)。
+- **官方发行目录（#1478）**：Scheduler 从随生产镜像交付的固定摘要目录引导空库。启动和周期检查可原子发布经验证的正式发行版本。内容更新须递增目录版本。两种自动检查在同一进程内共享上游限流等待时间。停用、撤销、旧 Job 冻结版本和人工选择保持原样。见[发行目录](docs/architecture/07-deployment-view.md#官方-skill-发行目录1478)。
 - **平台控制 Skill 隔离**：`deepsonar-control` 对真实 Job **强制注入**，不可被 RoleConfig 同名覆盖，不计入项目 Skill 白名单。
 - **运行时自主拉取与快照冻结**：业务 Skill 不因 RoleConfig 为空而默认注入；Agent 在 Job 内调用 `list_available_skills` / `search_skills` / `pull_skill` 按需拉取，受当前 Job token、预算、网络和审计边界约束。Job 创建时冻结 `module_selectors`、digest、模块内容 hash 与 missing；后续源同步不影响在途 Job。RoleConfig `modules_json` 为过渡态缺省建议，候选必须 ⊆ 项目白名单。
 - **源保鲜、候选审批与就地登记（#953 / #954 / #960）**：
@@ -380,6 +388,7 @@ Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。�
 | Finding Research（#448/#770/#819） | 项目级语义聚类、来源身份、项目筛选、可重建特征、词法候选与操作员身份/关系账本已落地 | 独立人工标注/留出质量门、Host 外部证据证书、CAS 晋升与公开强关系暂缓（`published=false`） |
 | Quality / Replay（#445/#580） | 只读指标与 Hub replay 基线已落地；人工标签为质量真值 | Experience、成本感知计划与冻结基线对比 |
 | 任务与报告工作台（#449/#561/#1606） | 八视图工作台（含群聊与一级流量审计页签）、「风险与报告」统一台、恢复面板与重试前检已落地 | 研究地图增强、统一详情抽屉、服务端 overview 聚合 |
+| 项目交付自动化与基线摘要（#1689） | 服务端周期/事件触发规则、持久事件盒 + `pg_notify('deepsonar_automation')`、事务外前置探测与实时重验、同事务原子建单与双维度/跨规则防重、循环阻断、只读交付基线核对（材料版本与交付判据正交分离）及共同平台阻塞归并已落地（schema 94） | Phase 3 跨任务语义对照实验（决定是否立项 Project Hub）与 Phase 4 独立 RBAC 跨项目撤权待后续独立评估 |
 | 平台升级与运维（#740/#1124） | 全局暂停、不可变 digest 契约、维护模式候选库重建、历史库回收与受管 SSH 已落地 | P3 Web 发起升级未实现；正式发布签名以对应 Release 证据为准 |
 | 真实设备接入（#494/#505/#1211） | device broker 租约、多 rig 准入、任务创建冻结与补证继承已落地 | 真机 rig 验收、Phase 2 hdc/串口/电源、跨 rig 调度 |
 | CI 治理与成本（#836/#972/#992） | Draft/Ready 分层、五片 gate、Reverse 子套件分流、构建输入冻结与只读成本观测已落地 | PR→main 同 tree 结论复用未实现，详见 [CI 验收记录](docs/CI_COST_ACCEPTANCE_992.md) |

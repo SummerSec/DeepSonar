@@ -33,7 +33,7 @@ import {createMaintenanceTransport, durablePrivateWrite} from './platform-upgrad
 const DEPLOY_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(DEPLOY_DIR, '..');
 const SOURCE_1_3_0 = 'docker.io/opensandbox/server@sha256:7b7b314cc7e5e9c04f315d7b159ea2fd23cf473b09e9a50079991062a422c160';
-const HELPER_TAR_IMAGE = 'node:22-bookworm-slim@sha256:f32b81066cde10a75dbac96646099533316d94bac4150c55da1636e1f0ffdc46';
+const HELPER_TAR_IMAGE = 'node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e';
 
 async function readPinned131Image() {
   const source = await readFile(resolve(REPO_ROOT, 'packages/runtime-sandbox/src/opensandbox-version.ts'), 'utf8');

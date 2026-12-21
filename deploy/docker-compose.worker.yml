@@ -55,7 +55,7 @@ services:
       retries: 20
 
   worker-agent:
-    image: ${DEEPSONAR_WORKER_AGENT_IMAGE:-node:22-bookworm-slim@sha256:f32b81066cde10a75dbac96646099533316d94bac4150c55da1636e1f0ffdc46}
+    image: ${DEEPSONAR_WORKER_AGENT_IMAGE:-node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e}
     restart: unless-stopped
     depends_on:
       opensandbox:

@@ -7,7 +7,7 @@ import {mkdir, readFile, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {startLoopbackSshFixture} from './platform-upgrade-nodes-ssh.fixture.mjs';
 import {docker, dc, health} from './platform-upgrade-maintenance.fixture.mjs';
-const NODE_IMAGE = 'node:22-bookworm-slim@sha256:f32b81066cde10a75dbac96646099533316d94bac4150c55da1636e1f0ffdc46';
+const NODE_IMAGE = 'node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e';
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const envOf = row => Object.fromEntries(row.Config.Env.map(line => {const at = line.indexOf('=');return [line.slice(0,at),line.slice(at+1)];}));
 const escapeEnvironment = env => Object.fromEntries(Object.entries(env).map(([key,value]) => [key,String(value).replaceAll('$',()=> '$$')]));

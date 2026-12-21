@@ -7,8 +7,8 @@ import {assertPlatformManifest} from './generate-runtime-image-registry.mjs';
 import {releasePlatformSignatures} from './platform-signature-release.mjs';
 import {verifyPlatformSignatures} from '../deploy/platform-upgrade-signature.mjs';
 export const TRUST = Object.freeze({
-  cosignUrl: 'https://github.com/sigstore/cosign/releases/download/v3.1.4/cosign-linux-amd64',
-  cosignSha256: '424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa',
+  cosignUrl: 'https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64',
+  cosignSha256: '51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe',
   trustedRootUrl: 'https://raw.githubusercontent.com/sigstore/root-signing/f138b503846c9b9c5a78eeee470aae395ee85dfa/targets/trusted_root.json',
   trustedRootSha256: '6494e21ea73fa7ee769f85f57d5a3e6a08725eae1e38c755fc3517c9e6bc0b66',
 });
