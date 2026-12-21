@@ -870,6 +870,7 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
       assert.equal(res.statusCode, 200, sample.id);
     }
     await check("展览", "domains=web&domains=mobile&kinds=api", "藏品接口");
+    await check("步行", "platforms=harmony", "鸿蒙定位说明");
     await check("笔记", "domains=desktop&platforms=windows&platforms=macos", "桌面偏好", "笔记偏好");
     await check("订花", "kinds=api&unclassified=domains", "运输接口");
     await check("相册", "unclassified=domains&query=" + encodeURIComponent("图块"), "未知图块");

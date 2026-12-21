@@ -9,8 +9,10 @@ import { classificationSamples, type Sample } from "./classification-quality.fix
 import { inspectAsset } from "./recognition.js";
 
 const categories = { domains: assetDomains, kinds: assetKinds, platforms: assetPlatforms };
+// 明确区分已有自动识别规则的平台与仅支持人工标签、暂无自动识别规则的平台（不得虚构自动识别结果）。
+const manualOnlyPlatforms = new Set<string>(["harmony"]);
 const sha256 = (input: Buffer | string) => createHash("sha256").update(input).digest("hex");
-const fingerprint = "9e85121ed6c49b6623749e059a5ca2d7600818e24f0dd9b4e62cd8a7ccbb2f4b";
+const fingerprint = "e228986a755f5849fdc9a42f0d6d2c2314fd697cb9824d8269cdd457801d0309";
 
 function checkSplit(rows: Sample[]) {
   const keys = rows.map(({ bytes, ...row }) => ({ ...row, sha256: sha256(bytes) }));
@@ -183,6 +185,11 @@ test("模拟留出集分别评测建议和确定值，模拟更正不回填自�
           const { known, tp, fp, fn, abstain } = score(cases, value);
           const positives = tp + fn;
           if (group === "全部") assert.ok(positives && known > positives, assetCategoryNames[value]);
+          if (output === "suggestions" && group === "全部" && facet === "platforms" && manualOnlyPlatforms.has(value)) {
+            assert.equal(tp, 0, `${assetCategoryNames[value]} 暂无自动识别规则，不得虚构自动命中`);
+            assert.equal(fp, 0, `${assetCategoryNames[value]} 暂无自动识别规则，不得产生误报`);
+            assert.equal(abstain, positives, `${assetCategoryNames[value]} 暂无自动识别规则，应保守拒判留给人工标注`);
+          }
           if (group !== "全部" && !positives && !fp) continue;
           t.diagnostic([output === "suggestions" ? "建议" : "确定", group, facet, assetCategoryNames[value],
             known, positives, tp, fp, fn, abstain, rate(tp, tp + fp), rate(tp, positives),
