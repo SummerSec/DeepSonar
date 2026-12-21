@@ -143,7 +143,7 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 文件创建和正文更新时，Scheduler 用本次提交的字节做本地判断。已通过原发布校验的文件走同一版本写入逻辑。列表接口返回结果，详情接口返回判断依据。数据库只保存结构代码、建议值和规则修订，不收录内部文件名、原文片段或模型判断。
 
-- [识别规则](../apps/scheduler/src/domains/shared-assets/recognition.ts)只在限定字节数内处理完整输入。它们核对部分 JSON 清单、文本结构、PDF 标志和小型 ZIP 目录，不读取压缩条目正文，不执行或外发文件。具体上限见该文件及[文本预览上限](../apps/scheduler/src/domains/shared-assets/preview.ts)。
+- [识别规则](../apps/scheduler/src/domains/shared-assets/recognition-rules.ts)在[独立解析线程](../apps/scheduler/src/domains/shared-assets/recognition.ts)中串行处理限定字节数内的完整输入，受独立内存、单次超时和队列上限约束。规则核对 JSON/YAML 清单、Expo/Tauri/macOS 应用属性列表、OpenTelemetry 日志、结构化表格与时间日志、完整 HTML、源码、Markdown、PDF 标志和小型 ZIP 目录，不读取压缩条目正文，不执行或外发文件。具体上限见识别实现及[文本预览上限](../apps/scheduler/src/domains/shared-assets/preview.ts)。
 - 接口定义本身不能证明产品领域。多种清单特征冲突、仅有文件后缀、超限或依据不足时，对应维度保留为空。大安装包、固件和通用二进制不保证自动识别。独立标注质量尚未验收，所有自动值仅作为建议。
 - [存量补算](../apps/scheduler/src/domains/shared-assets/classification-backfill.ts)随平台维护门启动，按版本创建时间从新到旧分批处理活跃资产的当前版。后台串行使用独立读取名额，交互读取满载时让行。超限文件仅记录超限。其余版本先复核字节数与摘要，再在资产行锁内核对活跃状态、版本、摘要和规则修订。缺件或读取失败保留待识别，有限重试后仍可按名称找到。补算不覆盖人工值，不修改内容时间和分类之外的记录。
 

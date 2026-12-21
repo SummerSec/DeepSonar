@@ -68,8 +68,9 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
       expected_classification_revision: 1, classification_changes: { domains: { add: ["mobile", "web"], remove: [] } } },
   });
   const a = await put("甲.txt"), b = await put("乙.txt"), c = await put("丙.txt"), foreign = await put("甲.txt", other);
-  // 阶段 C 报告仅纳入本画布显式关联来源：模拟审计作业在本画布已确认交付 a/b/c。
+  // 阶段 C 报告仅纳入本画布显式关联来源：模拟审计作业在本画布已确认交付 a/b/c，且审计 Attempt 已正常收口避免阻塞 maybeDispatchReport(active_attempt)。
   const auditAttempt = await sql.begin(tx => createAttempt(tx as unknown as typeof sql, job));
+  await sql`UPDATE job_attempts SET status = 'succeeded', phase = 'terminal', finished_at = now() WHERE id = ${String(auditAttempt.id)}`;
   const recordCanvasDelivered = async (versionId: string, contentSha256: string) => {
     await sql`
       INSERT INTO job_attempt_effects (

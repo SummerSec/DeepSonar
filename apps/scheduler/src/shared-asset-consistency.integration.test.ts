@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { EventEmitter, once } from "node:events";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { Worker } from "node:worker_threads";
 import postgres from "postgres";
 import type { Actor } from "./auth.js";
+import { classificationSamples } from "./domains/shared-assets/classification-quality.fixture.js";
 
 const base = process.env.TEST_DATABASE_URL;
 test("共享文件提交、失败清理和按版本补算", { skip: !base && "需要 TEST_DATABASE_URL" }, async (t) => {
@@ -35,7 +38,7 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
   await migrate();
   const { createSharedAsset, updateSharedAsset } = await import("./domains/shared-assets/application.js");
   const { registerSharedAssetRoutes } = await import("./domains/shared-assets/routes.js");
-  const { backfillAssetClassifications } = await import("./domains/shared-assets/classification-backfill.js");
+  const { backfillAssetClassifications, startAssetClassificationBackfill } = await import("./domains/shared-assets/classification-backfill.js");
   const { AssetConflict, readClassification, saveClassification } = await import("./domains/shared-assets/classification.js");
   const { reclaimAssetUploads } = await import("./domains/shared-assets/upload-storage.js");
   const { getSharedAssetBlobStore, setSharedAssetBlobStoreForTests, LocalBlobStore } = await import("./blob-store/index.js");
@@ -570,5 +573,305 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     } finally { await sql`DROP TRIGGER one_check ON shared_asset_version_classifications`; }
     assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
     for (const id of ids) assert.equal((await readClassification(sql, id)).revision, 1);
+  });
+
+  const waitForClassification = async (id: string) => {
+    for (let i = 0; i < 100; i++) {
+      const value = await readClassification(sql, id);
+      if (!value.pending) return value;
+      await delay(40);
+    }
+    assert.fail("服务没有在本次运行内补算");
+  };
+
+  await t.test("排队只剩一毫秒时仍先保存短文件，空闲后自动补齐建议", { timeout: 10_000 }, async t => {
+    const { inspectAsset, unknownAsset } = await import("./domains/shared-assets/recognition.js");
+    const stop = startAssetClassificationBackfill();
+    t.after(stop);
+    const events = new EventEmitter();
+    const send = t.mock.method(Worker.prototype, "postMessage", function (this: Worker) { events.emit("sent", this); });
+    let now = 0;
+    const timers: { at: number; controller: AbortController }[] = [];
+    const realTimeout = AbortSignal.timeout;
+    const clock = t.mock.method(AbortSignal, "timeout", (ms: number) => {
+      if (ms !== 3000) return realTimeout(ms);
+      const controller = new AbortController();
+      timers.push({ at: now + ms, controller });
+      events.emit("deadline");
+      return controller.signal;
+    });
+    function advance(ms: number) {
+      now += ms;
+      for (const timer of timers) if (timer.at <= now) timer.controller.abort();
+    }
+    const content = "openapi: 3.1.0\ninfo: {title: 排队, version: '1'}\npaths: {}";
+    const firstSent = once(events, "sent", { signal: t.signal });
+    const first = inspectAsset(Buffer.from("先到的文件"));
+    const [parser] = await firstSent;
+    const enqueued = once(events, "deadline", { signal: t.signal });
+    const queued = upload("排队.yaml", content);
+    await enqueued;
+    assert.deepEqual(timers.map(timer => timer.at), [3000, 3000]);
+    assert.equal(send.mock.callCount(), 1);
+    advance(2999);
+    const secondSent = once(events, "sent", { signal: t.signal });
+    parser.emit("message", unknownAsset());
+    await first;
+    await secondSent;
+    assert.equal(send.mock.callCount(), 2);
+    advance(1);
+    clock.mock.restore();
+    send.mock.restore();
+    const file = await queued;
+    const id = String(file.version_id);
+    const initial = await readClassification(sql, id);
+    assert.equal(initial.pending, true, "排队耗时不能判为文件超限");
+    assert.equal(initial.rule_revision, 0);
+    assert.equal(initial.observations.evidence, "unknown");
+    const original = await app.inject({ method: "GET", url: `/shared-assets/${file.id}/content` });
+    assert.equal(original.statusCode, 200);
+    assert.equal(original.body, content);
+    const ready = await waitForClassification(id);
+    assert.equal(ready.revision, initial.revision + 1);
+    assert.deepEqual(ready.suggestions.kinds, ["api"]);
+  });
+
+  await t.test("线程内存超限只记一次，保留原件且不重复补算", async t => {
+    let failed: Worker | undefined;
+    t.after(async () => { await failed?.terminate(); });
+    const failure = Object.assign(new Error("模拟工作线程内存耗尽"), { code: "ERR_WORKER_OUT_OF_MEMORY" });
+    t.mock.method(Worker.prototype, "postMessage", function (this: Worker) {
+      failed = this;
+      queueMicrotask(() => this.emit("error", failure));
+    }, { times: 1 });
+    const file = await upload("超限说明.md", "# 示例\n\n正文");
+    const id = String(file.version_id);
+    const initial = await readClassification(sql, id);
+    assert.equal(initial.observations.evidence, "limit");
+    assert.equal(initial.pending, false);
+    assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
+    assert.deepEqual(await readClassification(sql, id), initial);
+    const original = await app.inject({ method: "GET", url: `/shared-assets/${file.id}/content` });
+    assert.equal(original.statusCode, 200);
+    assert.equal(original.body, "# 示例\n\n正文");
+    const next = await upload("普通说明.md", "# 说明\n\n下一份");
+    assert.equal((await readClassification(sql, String(next.version_id))).observations.evidence, "markdown");
+  });
+
+  await t.test("解析线程故障不丢原件，新建和更新均自动补算，保留补算前的人工更正", async t => {
+    const stop = startAssetClassificationBackfill();
+    t.after(stop);
+    const failOnce = () => t.mock.method(Worker.prototype, "postMessage", () => {
+      throw new Error("模拟分类线程退出");
+    }, { times: 1 });
+    const content = "openapi: 3.1.0\ninfo: {title: 清单, version: '1'}\npaths: {}";
+    failOnce();
+    const file = await upload("资料.yaml", content);
+    const id = String(file.version_id);
+    const initial = await readClassification(sql, id);
+    assert.equal(initial.pending, true);
+    assert.equal(initial.revision, 1, "待补算的分类应与新版本一起提交");
+    assert.equal(initial.rule_revision, 0);
+    assert.deepEqual(file.classification, initial);
+    const changed = await saveClassification(sql, id, {
+      version_id: id, expected_classification_revision: initial.revision,
+      classification_changes: { domains: { add: ["mobile"], remove: [] } },
+    }, initial);
+    const ready = await waitForClassification(id);
+    assert.deepEqual(ready.domains, ["mobile"]);
+    assert.deepEqual(ready.suggestions.kinds, ["api"]);
+    assert.equal(ready.revision, changed.revision + 1);
+    const original = await app.inject({ method: "GET", url: `/shared-assets/${file.id}/content` });
+    assert.equal(original.statusCode, 200);
+    assert.equal(original.body, content);
+
+    failOnce();
+    const next = await updateSharedAsset({
+      id: String(file.id), expectedVersion: 1, actor: "验收", content: Buffer.from("# 新版说明\n\n正文"),
+    });
+    const nextId = String(next.version_id);
+    assert.notEqual(nextId, id);
+    const deferred = await readClassification(sql, nextId);
+    assert.equal(deferred.pending, true);
+    assert.equal(deferred.revision, 1);
+    assert.deepEqual(next.classification, deferred);
+    assert.equal((await waitForClassification(nextId)).observations.evidence, "markdown");
+    assert.deepEqual(await readClassification(sql, id), ready);
+  });
+
+  await t.test("应用属性列表从旧规则补算时保留人工排除，换版后重新建议", async () => {
+    const owner = randomUUID();
+    await sql`INSERT INTO projects (id, name) VALUES (${owner}, '海报编辑')`;
+    const xml = "<plist><dict><key>NSPrincipalClass</key><string>NSApplication</string></dict></plist>";
+    const file = await createSharedAsset({ scope: "project", projectId: owner, key: "偏好.txt", origin: "human",
+      actor: "验收", bytes: Buffer.from(xml), contentType: "text/plain" });
+    const version = String(file.version_id);
+    const empty = { domains: [], kinds: [], platforms: [] };
+    await sql`UPDATE shared_asset_version_classifications SET rule_revision=9,
+      observations_json=${sql.json({ ...empty, format: "text", evidence: "unknown" })},
+      effective_json=${sql.json({ ...empty, suggestions: empty })} WHERE version_id=${version}`;
+    const pending = await readClassification(sql, version);
+    assert.ok(pending.pending);
+    const edited = await saveClassification(sql, version, {
+      version_id: version, expected_classification_revision: pending.revision,
+      classification_changes: { platforms: { add: [], remove: ["macos"] } },
+    }, pending);
+    assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
+    const ready = await readClassification(sql, version);
+    assert.equal(ready.pending, false);
+    assert.equal(ready.revision, edited.revision + 1);
+    assert.equal(ready.observations.evidence, "macos_app_plist");
+    assert.deepEqual(ready.corrections, edited.corrections);
+    assert.deepEqual(ready.suggestions, { domains: ["desktop"], kinds: ["config"], platforms: [] });
+    const content = Buffer.from(xml.replace("<dict>", "<dict><key>颜色</key><string>蓝</string>"));
+    const next = await updateSharedAsset({ id: String(file.id), expectedVersion: 1, actor: "验收", content });
+    assert.notEqual(next.version_id, version);
+    assert.deepEqual((await readClassification(sql, String(next.version_id))).suggestions.platforms, ["macos"]);
+    assert.deepEqual(await readClassification(sql, version), ready);
+  });
+
+  await t.test("第 9 版混合目录补算时名称和精确结果可查，缺件不阻塞后续建议", async t => {
+    const owner = randomUUID();
+    await sql`INSERT INTO projects (id, name) VALUES (${owner}, '展馆资料')`;
+    actor = { ...internal, projectId: owner };
+    t.after(() => { actor = internal; });
+    const add = async (key: string, value: string) => {
+      const file = await createSharedAsset({ scope: "project", projectId: owner, key, origin: "human",
+        actor: "验收", bytes: Buffer.from(value), contentType: "text/plain" });
+      const [blob] = await sql`SELECT blob_uri FROM shared_asset_blobs WHERE content_sha256=${String(file.content_sha256)}`;
+      return { version: String(file.version_id), uri: String(blob.blob_uri) };
+    };
+    const prefs = await add("色板.plist", "<plist><dict><key>NSPrincipalClass</key><string>NSApplication</string></dict></plist>");
+    const guide = await add("展览指南.md", "# 展览导读\n\n按展厅顺序参观。");
+    const missing = await add("展览附录.md", "# 展览附录\n\n往期陈列。");
+    const slow = await add("展览前言.md", "# 展览前言\n\n策展说明。");
+    await saveClassification(sql, slow.version, { version_id: slow.version, expected_classification_revision: 1,
+      classification_changes: { kinds: { add: ["document"], remove: [] } } }, await readClassification(sql, slow.version));
+    const empty = { domains: [], kinds: [], platforms: [] };
+    await sql`UPDATE shared_asset_version_classifications SET rule_revision=9,
+      observations_json=${sql.json({ ...empty, format: "text", evidence: "unknown" })},
+      effective_json=${sql.json({ ...empty, suggestions: empty })} WHERE version_id=${prefs.version}`;
+    await sql`UPDATE shared_asset_version_classifications SET rule_revision=9
+      WHERE version_id IN ${sql([guide.version, missing.version, slow.version])}`;
+    const page = async (query: string) => {
+      const res = await app.inject({ method: "GET", url: `/projects/${owner}/shared-assets?${query}` });
+      assert.equal(res.statusCode, 200);
+      const { items, counts } = res.json();
+      return { ids: items.map((item: { version_id: string }) => item.version_id), pending: counts.pending };
+    };
+    const original = store.readStream.bind(store);
+    const reading = new EventEmitter();
+    const release = once(reading, "继续");
+    t.mock.method(store, "readStream", async function* (uri: string, signal: AbortSignal) {
+      if (uri === slow.uri) { reading.emit("慢读"); await release; }
+      yield* original(uri, signal);
+    });
+    const bytes = await store.get(missing.uri);
+    assert.ok(await store.delete(missing.uri));
+    const suggested = "kinds=document&match=suggested";
+    const name = "query=" + encodeURIComponent("展览");
+    try {
+      const started = once(reading, "慢读");
+      const work = backfillAssetClassifications(new AbortController().signal);
+      try {
+        assert.ok(await Promise.race([started, work.then(() => false)]), "应进入慢读");
+        assert.deepEqual(await page(name), { ids: [slow.version, missing.version, guide.version], pending: 3 });
+        assert.deepEqual(await page("kinds=document"), { ids: [slow.version], pending: 4 });
+        assert.deepEqual(await page(suggested), { ids: [], pending: 4 });
+      } finally {
+        reading.emit("继续");
+        assert.equal(await work, 1);
+      }
+      assert.deepEqual(await page(suggested), { ids: [guide.version], pending: 1 });
+      assert.deepEqual(await page("platforms=macos&match=suggested"), { ids: [prefs.version], pending: 1 });
+    } finally { await store.put(missing.uri, bytes); }
+    assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
+    assert.deepEqual(await page(suggested), { ids: [missing.version, guide.version], pending: 0 });
+    assert.deepEqual(await page("kinds=document"), { ids: [slow.version], pending: 0 });
+    assert.deepEqual(await page(name), { ids: [slow.version, missing.version, guide.version], pending: 0 });
+  });
+
+  await t.test("旧规则补算改为依据不一致，保留跨领域更正、摘要与原件", async () => {
+    const content = JSON.stringify({ name: "手册", display: "browser", start_url: "/home",
+      openapi: "3.0.3", info: { title: "手册", version: "1" }, paths: {} });
+    const file = await upload("说明清单.json", content);
+    const id = String(file.version_id);
+    const initial = await readClassification(sql, id);
+    assert.equal(initial.observations.evidence, "conflict");
+    const corrected = await saveClassification(sql, id, {
+      version_id: id, expected_classification_revision: initial.revision,
+      classification_changes: { domains: { add: ["mobile", "web"], remove: [] } },
+    }, initial);
+    await sql`UPDATE shared_asset_version_classifications SET rule_revision=2,
+      observations_json=jsonb_set(observations_json, '{evidence}', '"unknown"') WHERE version_id=${id}`;
+    assert.equal((await readClassification(sql, id)).pending, true);
+    assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
+    const detail = (await app.inject({ method: "GET", url: `/shared-assets/${file.id}` })).json();
+    assert.equal(detail.version_id, id);
+    assert.equal(detail.content_sha256, file.content_sha256);
+    assert.equal(detail.metadata_etag, file.metadata_etag);
+    assert.equal(detail.classification.observations.evidence, "conflict");
+    assert.equal(detail.classification.observations.format, "json");
+    assert.equal(detail.classification.revision, corrected.revision + 1);
+    assert.deepEqual(detail.classification.domains, ["mobile", "web"]);
+    assert.deepEqual(detail.classification.suggestions, { domains: [], kinds: [], platforms: [] });
+    assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
+    assert.deepEqual(await readClassification(sql, id), detail.classification);
+  });
+
+  await t.test("模拟资料更正前后按用户指定条件查找，建议与精确结果互斥，共用文件只返回原版本一次", async t => {
+    t.after(() => { actor = internal; });
+    const samples = (await classificationSamples()).filter((row) => row.split === "留出");
+    const projects = new Map<string, string>();
+    const files = new Map<string, { id: string; version: string }>();
+    for (const sample of samples) {
+      if (!projects.has(sample.project)) {
+        const owner = randomUUID();
+        await sql`INSERT INTO projects (id, name) VALUES (${owner}, ${sample.project})`;
+        projects.set(sample.project, owner);
+      }
+      const file = await createSharedAsset({
+        scope: "project", projectId: projects.get(sample.project)!, origin: "human", actor: "模拟成员",
+        key: sample.id, bytes: sample.bytes, contentType: "application/octet-stream",
+      });
+      files.set(sample.id, { id: String(file.id), version: String(file.version_id) });
+    }
+    const check = async (name: string, filter: string, ...matches: string[]) => {
+      const owner = projects.get(name)!;
+      actor = { ...internal, projectId: owner };
+      const res = await app.inject({ method: "GET", url: `/projects/${owner}/shared-assets?limit=5&${filter}` });
+      assert.equal(res.statusCode, 200, filter);
+      const { items, counts } = res.json();
+      const versions = items.map((item: { version_id: string }) => item.version_id);
+      assert.deepEqual(versions.sort(), matches.map(key => files.get(key)!.version).sort(), filter);
+      assert.equal(filter.includes("match=suggested") ? counts.suggested : counts.exact, matches.length, filter);
+    };
+    await check("展览", "kinds=api");
+    await check("展览", "kinds=api&match=suggested", "藏品接口");
+    await check("步行", "platforms=ios&match=suggested", "步行版", "路线版");
+    await check("笔记", "domains=desktop&platforms=macos&kinds=config");
+    await check("笔记", "domains=desktop&platforms=macos&kinds=config&match=suggested", "笔记偏好");
+    await check("展览", "kinds=source");
+    await check("展览", "kinds=source&match=suggested", "展品页面");
+    await check("展览", "kinds=source&match=suggested&query=" + encodeURIComponent("藏品说明"));
+    await check("展览", "kinds=dataset&match=suggested", "展签清单");
+    await check("花房", "kinds=dataset&unclassified=domains&match=suggested", "采集记录");
+    await check("订花", "kinds=log&unclassified=platforms&match=suggested", "库存记录");
+    await check("相册", "kinds=log&unclassified=domains&match=suggested", "预览记录");
+    for (const sample of samples) {
+      const entries = Object.entries(sample.labels).filter(([, values]) => values?.length);
+      if (!entries.length) continue;
+      const file = files.get(sample.id)!;
+      actor = { ...internal, projectId: projects.get(sample.project)! };
+      const res = await app.inject({ method: "PATCH", url: `/shared-assets/${file.id}/classification`, payload: {
+        version_id: file.version, expected_classification_revision: 1,
+        classification_changes: Object.fromEntries(entries.map(([key, add]) => [key, { add, remove: [] }])),
+      } });
+      assert.equal(res.statusCode, 200, sample.id);
+    }
+    await check("展览", "domains=web&domains=mobile&kinds=api", "藏品接口");
+    await check("笔记", "domains=desktop&platforms=windows&platforms=macos", "桌面偏好", "笔记偏好");
+    await check("订花", "kinds=api&unclassified=domains", "运输接口");
+    await check("相册", "unclassified=domains&query=" + encodeURIComponent("图块"), "未知图块");
   });
 });
