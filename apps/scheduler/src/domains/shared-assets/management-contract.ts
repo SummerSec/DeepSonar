@@ -1,0 +1,103 @@
+import { z } from "zod";
+import { AssetClassificationChanges, assetDomains, assetFacets, assetKinds, assetPlatforms } from "@deepsonar/shared-types";
+
+const VersionGuard = z.object({
+  expected_version: z.number().int().min(1),
+  expected_metadata_etag: z.string().regex(/^[0-9a-f]{64}$/),
+});
+export const CorrectAssetBody = z.object({
+  version_id: z.string().uuid(),
+  expected_classification_revision: z.number().int().min(0),
+  classification_changes: AssetClassificationChanges,
+}).strict();
+export const UpdateAssetBody = VersionGuard.extend({
+  content: z.string().optional(),
+  content_type: z.string().trim().min(1).max(160).optional(),
+  summary: z.string().trim().max(200).nullable().optional(),
+  labels: z.record(z.string().min(1).max(60), z.string().max(200)).optional(),
+}).strict().refine(
+  (value) => value.content !== undefined || value.summary !== undefined || value.labels !== undefined,
+  { message: "至少提供 content、summary 或 labels 之一" },
+);
+
+const arrayOf = (values: readonly string[]) => ({
+  type: "array", items: { type: "string", enum: values }, maxItems: values.length,
+});
+const facets = { domains: arrayOf(assetDomains), kinds: arrayOf(assetKinds), platforms: arrayOf(assetPlatforms) };
+const classification = {
+  type: "object", required: [...assetFacets, "suggestions", "revision", "pending", "corrected"],
+  properties: { ...facets, suggestions: { type: "object", required: assetFacets, properties: facets }, revision: { type: "integer", minimum: 0 }, pending: { type: "boolean" }, corrected: { type: "boolean" } },
+};
+const changes = z.toJSONSchema(AssetClassificationChanges, { target: "openapi-3.0", io: "input" });
+const detail = {
+  type: "object", required: [...classification.required, "rule_revision", "observations", "corrections"],
+  properties: {
+    ...classification.properties, rule_revision: { type: "integer", minimum: 0 }, corrections: changes,
+    observations: { type: "object", properties: { ...facets, format: { type: "string" }, evidence: { type: "string" } } },
+  },
+};
+const versionFields = {
+  version_id: { type: "string", format: "uuid" }, version: { type: "integer", minimum: 1 },
+  metadata_etag: { type: "string", pattern: "^[0-9a-f]{64}$" },
+};
+const file = { type: "object", properties: {
+  ...versionFields, classification: detail, version_origin: { type: "string", enum: ["human", "agent", "system"] },
+} };
+const binary = { type: "string", format: "binary" };
+const fileType = { type: "string", maxLength: 160 };
+const conflicts = {
+  "409": {
+    description: "重名、历史内容重复或版本已变化。仅有读取权限时返回对应的版本提示，重新核对后再提交。",
+    content: { "application/json": { schema: { type: "object", properties: {
+      error: { type: "string" }, asset_id: versionFields.version_id, metadata_etag: versionFields.metadata_etag,
+      current_version: versionFields.version, duplicate_version: versionFields.version,
+      classification_revision: { type: "integer", minimum: 0 },
+    } } } },
+  },
+};
+
+const optionCounts = { type: "object", additionalProperties: { type: "integer", minimum: 1 } };
+export const assetDirectory = {
+  description: "同一维度重复参数取并集，跨维度和关键词取交集。未确定与同维度的具体值互斥。先按授权范围筛选，再分页。counts.exact 与 counts.suggested 分别统计分页前的精确命中和仅凭建议命中，两组互斥。counts.domains、counts.kinds 和 counts.platforms 只计确定值，忽略本维度的具体多选，保留其余条件，未列出的选项为零，分项可重叠。match=suggested 至少指定一个具体分类，只返回需要建议才可匹配的文件。",
+  query: {
+    ...facets, match: { type: "string", enum: ["suggested"] }, unclassified: { type: "string", enum: assetFacets }, query: { type: "string", maxLength: 120 },
+    limit: { type: "integer", minimum: 1, maximum: 100 }, offset: { type: "integer", minimum: 0 },
+  },
+  responses: { "200": { type: "object", required: ["items", "counts", "limit", "offset"], properties: {
+    counts: { type: "object", required: ["exact", "suggested", ...assetFacets], properties: {
+      exact: { type: "integer", minimum: 0 }, suggested: { type: "integer", minimum: 0 },
+      domains: optionCounts, kinds: optionCounts, platforms: optionCounts,
+    } },
+    items: { type: "array", items: { type: "object", properties: { ...versionFields, classification } } },
+    limit: { type: "integer" }, offset: { type: "integer" },
+  } } },
+};
+export const assetUpload = {
+  bodyContentType: "application/octet-stream", body: binary, successStatus: "201" as const,
+  requiredHeaders: ["X-Asset-Key"],
+  headers: {
+    "X-Asset-Key": { type: "string", minLength: 1, maxLength: 2160, description: "解码后相对路径最长 240 字符，以正斜杠分隔" },
+    "X-Asset-Key-Encoding": { type: "string", enum: ["percent"], description: "指定后按 UTF-8 百分号编码解码一次" },
+    "X-Asset-Labels": { type: "string", maxLength: 4000 }, "X-Asset-Content-Type": fileType,
+  },
+  responses: { "201": file, ...conflicts },
+};
+export const assetDetails = {
+  ...file, properties: { ...file.properties, labels_json: { type: "object", additionalProperties: { type: "string" } } },
+};
+const writer = "要求 assets:read 和 assets:write，平台文件另需管理员身份。";
+const saved = { "200": file, ...conflicts };
+export const assetUpdate = {
+  description: writer + "在线编辑正文、摘要或标签，核对当前版本和元数据校验值。",
+  body: z.toJSONSchema(UpdateAssetBody, { target: "openapi-3.0", io: "input" }), responses: saved,
+};
+export const assetCorrection = {
+  description: writer + "仅核对版本标识与分类修订。每个维度提交完整增减集合，传 null 恢复自动判断，省略保留。",
+  body: z.toJSONSchema(CorrectAssetBody, { target: "openapi-3.0", io: "input" }), responses: saved,
+};
+export const assetVersion = {
+  description: writer + "按当前版号提交原始文件，沿用提交时的路径和最新说明。重复当前内容不升版。",
+  bodyContentType: "application/octet-stream", body: binary, requiredHeaders: ["X-Expected-Version"],
+  headers: { "X-Expected-Version": versionFields.version, "X-Asset-Content-Type": fileType },
+  responses: saved,
+};

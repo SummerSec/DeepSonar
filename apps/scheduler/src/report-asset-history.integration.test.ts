@@ -63,6 +63,10 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
     return { id: String(row.id), etag: String(row.metadata_etag),
       ref: { section: "technical_context", version_id: String(row.version_id), content_sha256: String(row.content_sha256) } };
   };
+  const classify = (file: Awaited<ReturnType<typeof put>>) => updateSharedAsset({
+    id: file.id, actor: "更正者", classification: { version_id: file.ref.version_id,
+      expected_classification_revision: 1, classification_changes: { domains: { add: ["mobile", "web"], remove: [] } } },
+  });
   const a = await put("甲.txt"), b = await put("乙.txt"), c = await put("丙.txt"), foreign = await put("甲.txt", other);
   const task = async () => {
     const result = await sql.begin(tx => maybeDispatchReport(tx as unknown as typeof sql, canvas));
@@ -126,7 +130,14 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
     assert.equal((await get(`${endpoint}/${c.ref.version_id}/preview`)).statusCode, 404);
   });
   await t.test("更新后旧报告仍读原文件，报告与原件权限分开，作业清单变化不重绑", async () => {
-    await updateSharedAsset({ id: a.id, expectedVersion: 1, expectedMetadataEtag: a.etag, actor: "编辑者", content: "新版" });
+    const cited = (await get(endpoint)).json();
+    const markdown = (await get(`/reports/${first.id}/markdown`)).rawPayload;
+    await classify(a);
+    await updateSharedAsset({ id: a.id, expectedVersion: 1, expectedMetadataEtag: a.etag,
+      actor: "编辑者", content: "新版", summary: "当前目录的新说明" });
+    assert.deepEqual((await get(endpoint)).json(), cited);
+    assert.deepEqual((await get(`/reports/${first.id}/markdown`)).rawPayload, markdown);
+    assert.equal("classification" in cited.items[0], false);
     const file = `${endpoint}/${a.ref.version_id}`;
     const reader = await token(project, ["tasks:read"]);
     assert.equal((await get(endpoint, reader)).statusCode, 200);
@@ -174,6 +185,9 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
     assert.ok(!("input_uri" in history[0]));
     const listed = await get(path, reader);
     assert.equal(listed.json().items.length, 1, listed.payload);
+    await classify(c);
+    assert.deepEqual((await get(path, reader)).json(), listed.json());
+    assert.equal("classification" in listed.json().items[0], false);
     assert.equal((await get(`${path}/${c.ref.version_id}/content`, reader)).payload, "丙.txt");
     await sql`INSERT INTO task_reports(canvas_id,project_id,version,status,input_uri,input_sha256)
       VALUES (${canvas},${project},3,'succeeded','history','history') RETURNING id`.then(async ([row]) => {

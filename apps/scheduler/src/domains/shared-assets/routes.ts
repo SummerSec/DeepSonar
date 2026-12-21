@@ -1,5 +1,10 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
+import {
+  assetDomains, assetFacets, assetKinds, assetPlatforms, type AssetClassificationDetail,
+} from "@deepsonar/shared-types";
+import { lockAssetWriteAccess } from "./write-access.js";
+import { AssetConflict, classificationDetail } from "./classification.js";
 import { audit, recordDurableAudit } from "../../audit.js";
 import { actorHasScope } from "../../auth.js";
 import { config } from "../../config.js";
@@ -14,34 +19,63 @@ import {
   updateSharedAsset,
   type SharedAssetScope,
 } from "./application.js";
+import { CorrectAssetBody, UpdateAssetBody } from "./management-contract.js";
 import { buildSharedAssetPreview } from "./preview.js";
 import { withVerifiedAssetRead } from "./verified-read.js";
 
 const Id = z.string().uuid();
+const repeated = <T extends string>(values: readonly T[]) => z.preprocess(
+  (value) => typeof value === "string" ? [value] : value, z.array(z.enum(values)).min(1).max(values.length),
+).optional();
+
 const ListQuery = z.object({
+  domains: repeated(assetDomains),
+  kinds: repeated(assetKinds),
+  platforms: repeated(assetPlatforms),
+  unclassified: z.enum(assetFacets).optional(),
+  match: z.literal("suggested").optional(),
   query: z.string().trim().min(1).max(120).optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
   offset: z.coerce.number().int().min(0).default(0),
+}).strict().refine((input) => !input.unclassified || !input[input.unclassified], {
+  message: "同一维度不能同时指定分类和未确定", path: ["unclassified"],
+}).refine((input) => !input.match || assetFacets.some((key) => input[key]?.length), {
+  message: "查看建议匹配前请先选择领域、资料类型或适用平台", path: ["match"],
 });
-const UpdateAssetBody = z.object({
-  expected_version: z.number().int().min(1),
-  expected_metadata_etag: z.string().regex(/^[0-9a-f]{64}$/),
-  content: z.string().optional(),
-  content_type: z.string().trim().min(1).max(160).optional(),
-  summary: z.string().trim().max(200).nullable().optional(),
-  labels: z.record(z.string().min(1).max(60), z.string().max(200)).optional(),
-}).strict().refine(
-  (value) => value.content !== undefined || value.summary !== undefined || value.labels !== undefined,
-  { message: "至少提供 content、summary 或 labels 之一" },
-);
+
+type Edit = "file" | "classification" | "text";
+function parseUpdate(req: FastifyRequest, kind: Edit) {
+  if (kind === "classification") return { classification: CorrectAssetBody.parse(req.body) };
+  if (kind === "file") {
+    const headers = req.headers;
+    if (!Buffer.isBuffer(req.body) || headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/octet-stream" ||
+        Object.keys(headers).some((key) => key.startsWith("x-asset-") && key !== "x-asset-content-type")) {
+      throw new Error("asset_update_headers_invalid");
+    }
+    return {
+      expectedVersion: z.coerce.number().int().positive().parse(headers["x-expected-version"]),
+      content: req.body,
+      contentType: z.string().trim().min(1).max(160).optional().parse(headers["x-asset-content-type"]),
+    };
+  }
+  const body = UpdateAssetBody.parse(req.body);
+  return {
+    expectedVersion: body.expected_version, expectedMetadataEtag: body.expected_metadata_etag,
+    content: body.content, contentType: body.content_type, summary: body.summary, labels: body.labels,
+  };
+}
 const UploadHeaders = z.object({
-  "x-asset-key": z.string().min(1).max(240),
+  "x-asset-key": z.string().min(1).max(2160),
+  "x-asset-key-encoding": z.literal("percent").optional(),
   "content-type": z.string().min(1).max(160),
   "x-asset-content-type": z.string().min(1).max(160).optional(),
   "x-asset-labels": z.string().max(4000).optional(),
 }).passthrough();
 
 function errorReply(reply: FastifyReply, error: unknown) {
+  if (error instanceof AssetConflict && reply.request.actor && actorHasScope(reply.request.actor, "assets:read")) {
+    return reply.code(409).send({ error: error.message, ...error.details });
+  }
   // #490: a Zod/validation failure must use the shared envelope, not echo the
   // raw Zod issue array (which leaks `origin`/`format` and drops error_code).
   const mapped = validationHttpError(error);
@@ -97,7 +131,10 @@ async function upload(req: FastifyRequest, reply: FastifyReply, input: {
   let key: string | undefined;
   try {
     const headers = UploadHeaders.parse(req.headers);
-    key = headers["x-asset-key"];
+    try {
+      key = headers["x-asset-key-encoding"] ? decodeURIComponent(headers["x-asset-key"]) : headers["x-asset-key"];
+    } catch { throw new Error("invalid_asset_key"); }
+    if (key.length > 240 || key.trim().startsWith("/") || /[\\\x00-\x1f\x7f]/.test(key)) throw new Error("invalid_asset_key");
     if (!Buffer.isBuffer(req.body)) throw new Error("asset_upload_body_required");
     const bytes = req.body;
     const created = await createSharedAsset({
@@ -108,8 +145,13 @@ async function upload(req: FastifyRequest, reply: FastifyReply, input: {
       origin: "human",
       actor: req.actor?.name ?? "anonymous",
       labels: parseLabels(headers["x-asset-labels"]),
+      checkAccess: tx => lockAssetWriteAccess(tx, req, input.scope, input.projectId ?? null, false),
+      onBeforeCommit: (tx, assetId, sha256) => recordDurableAudit(req, {
+        action: "shared_asset.upload", projectId: input.projectId ?? null,
+        resourceType: "shared_asset", resourceId: assetId,
+        after: { scope: input.scope, key, sha256, bytes: bytes.byteLength },
+      }, tx),
     });
-    await audit(req, { action: "shared_asset.upload", projectId: input.projectId ?? null, resourceType: "shared_asset", resourceId: String(created.id), after: { scope: input.scope, key, sha256: created.content_sha256, bytes: created.bytes } });
     return reply.code(201).send(created);
   } catch (error) {
     await audit(req, { action: "shared_asset.upload", projectId: input.projectId ?? null, resourceType: "shared_asset", result: "denied", errorCode: error instanceof Error ? error.message : "shared_asset_error", after: { scope: input.scope, key: key ?? null } });
@@ -119,10 +161,13 @@ async function upload(req: FastifyRequest, reply: FastifyReply, input: {
 
 async function resolveAsset(req: FastifyRequest, assetId: string) {
   const [asset] = await sql`
-    SELECT a.*,v.id AS version_id,v.version,v.content_sha256,v.bytes,v.content_type,b.blob_uri,b.bytes AS blob_bytes
+    SELECT a.*,v.id AS version_id,v.version,v.content_sha256,v.bytes,v.content_type,b.blob_uri,b.bytes AS blob_bytes,
+      v.origin AS version_origin,v.created_at AS version_created_at,v.created_by_job_id AS version_job_id,
+      to_jsonb(c) AS version_classification
     FROM shared_assets a
     JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version
     JOIN shared_asset_blobs b ON b.content_sha256=v.content_sha256
+    LEFT JOIN shared_asset_version_classifications c ON c.version_id=v.id
     WHERE a.id=${assetId}`;
   if (!asset) throw new Error("asset_not_found");
   if (asset.scope_type === "platform") {
@@ -249,7 +294,8 @@ async function serveAsset(
             .header("content-disposition", `attachment; filename*=UTF-8''${encodeURIComponent(name)}`)
             .send(body.file.createReadStream({ start: 0, autoClose: false, signal: controller.signal }));
         } else {
-          reply.send(preview);
+          reply.send(source === "current" ? { ...preview, version_id: live.version_id,
+            metadata_etag: sharedAssetMetadataEtag(meta.version, live.labels_json) } : preview);
         }
         await Promise.all([reply, audit(req, { ...entry, after: preview
           ? { ...after, previewable: preview.previewable, truncated: preview.truncated } : after })]);
@@ -338,26 +384,47 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
 
   app.get("/reports/:id/citations/:versionId/content", (req, reply) => serveAsset(req, reply, "citation", "download"));
   app.get("/reports/:id/citations/:versionId/preview", (req, reply) => serveAsset(req, reply, "citation", "preview"));
+  app.get("/shared-assets/:id", async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      const row = await resolveAsset(req, Id.parse((req.params as { id: string }).id));
+      if (row.status !== "active") return reply.code(409).send({
+        error: row.status === "quarantined" ? "asset_quarantined" : "asset_archived",
+      });
+      // 显式选择人用字段。查阅分类、说明和当前版号不读取原件。
+      return {
+        id: row.id, scope_type: row.scope_type, project_id: row.project_id, finding_id: row.finding_id,
+        logical_key: row.logical_key, origin: row.origin, immutable: row.immutable, labels_json: row.labels_json,
+        status: row.status, created_at: row.created_at, current_version: row.current_version,
+        version_id: row.version_id, version: row.version, version_origin: row.version_origin,
+        updated_at: row.version_created_at, created_by_job_id: row.version_job_id,
+        content_sha256: row.content_sha256, content_type: row.content_type, bytes: Number(row.bytes),
+        metadata_etag: sharedAssetMetadataEtag(Number(row.version), row.labels_json),
+        classification: classificationDetail(row.version_classification ?? undefined),
+      };
+    } catch (error) { return errorReply(reply, error); }
+  });
   app.get("/shared-assets/:id/content", (req, reply) => serveAsset(req, reply, "current", "download"));
   app.get("/shared-assets/:id/preview", (req, reply) => serveAsset(req, reply, "current", "preview"));
   app.get("/canvases/:id/messages/:messageId/attachments/:versionId/content", (req, reply) => serveAsset(req, reply, "attachment", "download"));
   app.get("/canvases/:id/messages/:messageId/attachments/:versionId/preview", (req, reply) => serveAsset(req, reply, "attachment", "preview"));
 
-  app.patch("/shared-assets/:id", { bodyLimit: config.sharedAssets.maxFileBytes + 16_384 }, async (req, reply) => {
+  async function editAsset(req: FastifyRequest, reply: FastifyReply, kind: Edit) {
     try {
       const id = Id.parse((req.params as { id: string }).id);
       const asset = await resolveAsset(req, id);
       if (!requireWriter(req, reply, asset.scope_type === "platform")) return;
-      const body = UpdateAssetBody.parse(req.body);
+      // 所有更新先核对同一资产的读写资格。不得利用去重结果向只写调用方披露历史。
+      if (!req.actor || !actorHasScope(req.actor, "assets:read")) {
+        await audit(req, { action: "auth.denied", resourceType: "route", resourceId: req.routeOptions.url,
+          result: "denied", errorCode: "ASSETS_READ_REQUIRED" });
+        return reply.code(403).send({ error: "ASSETS_READ_REQUIRED" });
+      }
+      if (asset.status !== "active") throw new Error("asset_not_found");
+      const change = parseUpdate(req, kind);
       const updated = await updateSharedAsset({
-        id,
-        expectedVersion: body.expected_version,
-        expectedMetadataEtag: body.expected_metadata_etag,
-        actor: req.actor?.name ?? "anonymous",
-        content: body.content,
-        contentType: body.content_type,
-        summary: body.summary,
-        labels: body.labels,
+        id, actor: req.actor.name, ...change,
+        checkAccess: (tx, scope, projectId) => lockAssetWriteAccess(tx, req, scope, projectId, true),
         onBeforeCommit: async (tx, { before, updated: next }) => {
           await recordDurableAudit(req, {
             action: "shared_asset.update",
@@ -370,13 +437,23 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
               sha256: next.content_sha256,
               bytes: next.bytes,
               metadata_etag: next.metadata_etag,
+              classification_revision: (next.classification as AssetClassificationDetail).revision,
+              ...(change.classification ? {
+                version_id: change.classification.version_id, classification_changes: change.classification.classification_changes,
+              } : {}),
             },
           }, tx);
         },
       });
       return updated;
     } catch (error) { return errorReply(reply, error); }
-  });
+  }
+  app.patch("/shared-assets/:id", { bodyLimit: config.sharedAssets.maxFileBytes + 16_384 },
+    (req, reply) => editAsset(req, reply, "text"));
+  app.patch("/shared-assets/:id/classification", { bodyLimit: 8192 },
+    (req, reply) => editAsset(req, reply, "classification"));
+  app.post("/shared-assets/:id/versions", { bodyLimit: config.sharedAssets.maxFileBytes },
+    (req, reply) => editAsset(req, reply, "file"));
 
   app.delete("/shared-assets/:id", async (req, reply) => {
     try {
