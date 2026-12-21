@@ -60,12 +60,12 @@ test("ADR-0033 阶段 C：request_shared_asset 按需交付、幂等、RepairFee
     createSharedAsset,
     materializeSharedAssetBlob,
     updateSharedAsset,
+    executeListSharedAssetsForJob,
     executeRequestSharedAsset,
     readSharedAssetDeliveryReceipt,
     SharedAssetDeliveryRejectionError,
   } = await import("./domains/shared-assets/index.js");
   const { createSharedAssetRequester } = await import("./shared-asset-request-control.js");
-  const { handleListSharedAssetsOperation } = await import("./shared-asset-executor-projection.js");
   const { resolveReportCitations } = await import("./report-citations.js");
   const { maybeDispatchReport } = await import("./report.js");
   const { ControlInputError } = await import("./control-input.js");
@@ -224,17 +224,25 @@ test("ADR-0033 阶段 C：request_shared_asset 按需交付、幂等、RepairFee
 
   api.registerRuntimeHandler(jobId, async (context) => {
     if (context.operationId === "list_shared_assets") {
+      const findingIds = [...new Set(
+        (snapshot.shared_assets ?? [])
+          .filter((item) => item.scope === "finding" && typeof item.finding_id === "string" && item.finding_id)
+          .map((item) => item.finding_id as string),
+      )];
+      const rawInput = context.input && typeof context.input === "object" && !Array.isArray(context.input)
+        ? context.input as Record<string, unknown>
+        : {};
       return {
         accepted: true,
         operation: "list_shared_assets",
-        ...await handleListSharedAssetsOperation({
-          db: sql,
+        ...await executeListSharedAssetsForJob(sql, {
           jobId,
           jobType: "audit",
           attemptId,
           projectId: projectA,
+          findingIds,
           snapshot,
-          rawInput: context.input,
+          rawInput,
         }),
       };
     }
