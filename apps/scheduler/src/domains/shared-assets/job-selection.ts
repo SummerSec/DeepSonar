@@ -136,6 +136,16 @@ const SYSTEM_ASSET_FREE_JOB_TYPES = new Set([
   "platform_status_summary",
 ]);
 
+/**
+ * 阶段 B 独立合入过渡边界（恒为 false，不暴露运行时配置）：
+ * 在阶段 C 同 PR 接入 `request_shared_asset` 与按需只读卷之前，未传 `shared_asset_inputs` 的
+ * 非隔离作业（`hub_reason` 与 `standard`）及无显式关联记录的报告作业保持既有已授权文件的初始可读交付，
+ * 避免主线出现无补取通道的读取空窗；`knowledge_isolated`、`trial_arm_asset_free`、`system_asset_free`
+ * 与 `independent_review` 始终严格保持零挂载隔离。
+ * 阶段 C 上线 `request_shared_asset` 与按需只读卷时同 PR 切换为 true 并移除此过渡分支。
+ */
+export const PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE = false;
+
 /** 按作业角色、隔离标记与显式输入推导唯一共享资产隔离策略（提案 §5.5 与 ADR-0033 §5.2）。 */
 export function defaultSharedAssetIsolationModeForJob(input: {
   readonly jobType: string;
@@ -144,6 +154,8 @@ export function defaultSharedAssetIsolationModeForJob(input: {
   readonly isVerificationReview?: boolean;
   readonly isGoalReview?: boolean;
   readonly knowledgeAssignment?: KnowledgeJobAssignment | null;
+  /** 仅用于单测校验阶段 C 目标切换口径；生产默认读取 PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE。 */
+  readonly onDemandDeliveryAvailable?: boolean;
 }): JobIsolationMode {
   if (input.knowledgeAssignment?.stage === "trial") return "trial_arm_asset_free";
   if (input.knowledgeAssignment?.source_mode === "project_collection") return "knowledge_isolated";
@@ -159,7 +171,8 @@ export function defaultSharedAssetIsolationModeForJob(input: {
     return "independent_review";
   }
   if (normalizedType === "hub_reason" || input.roleKind === "hub") {
-    return input.hasExplicitInputs ? "standard" : "catalog_readonly";
+    const onDemandAvailable = input.onDemandDeliveryAvailable ?? PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE;
+    return input.hasExplicitInputs || !onDemandAvailable ? "standard" : "catalog_readonly";
   }
   return "standard";
 }
@@ -264,7 +277,7 @@ export async function resolvePhaseBSharedAssetSelection(
     ? options.forbidRequestAssets
       ? options.allowedTools.filter((tool) => tool !== "request_shared_asset")
       : [...options.allowedTools]
-    : options.forbidRequestAssets
+    : options.forbidRequestAssets || !PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE
       ? ["list_shared_assets"]
       : ["list_shared_assets", "request_shared_asset"];
 
@@ -354,8 +367,15 @@ export async function resolvePhaseBSharedAssetSelection(
         bestByAsset.set(assetId, row);
       }
     }
-    rows = [...bestByAsset.values()];
-    effectiveExplicitAssocIds = rows.map((row) => String(row.version_id));
+    if (bestByAsset.size === 0 && explicitAssocUuids.length === 0 && !PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE) {
+      // 阶段 C 上线按需交付与全量显式来源前，无显式关联记录的画布/历史报告保持既有已授权活跃范围；
+      // 待阶段 C 同 PR 切换 PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE = true 时一次性切换为严格显式来源。
+      rows = rawRows.filter((row) => Number(row.version) === Number(row.current_version));
+      effectiveExplicitAssocIds = rows.map((row) => String(row.version_id));
+    } else {
+      rows = [...bestByAsset.values()];
+      effectiveExplicitAssocIds = rows.map((row) => String(row.version_id));
+    }
   }
 
   const isolatedVersionIds: string[] = [];
@@ -542,7 +562,29 @@ export async function resolvePhaseBSharedAssetSelection(
     throw new SharedAssetInputValidationError(frozen.input_validation);
   }
 
-  const initialSet = new Set(frozen.initial_delivery_version_ids);
+  // 阶段 B 独立合入过渡规则（#33 方案 1）：
+  // 当阶段 C 的 request_shared_asset 尚未启用（can_request_assets === false）且非隔离 standard 作业
+  // 未传 shared_asset_inputs 时，保持既有已授权共享文件的初始可读交付与 read_path 暴露；
+  // 隔离作业（knowledge_isolated/trial_arm_asset_free/system_asset_free/independent_review）与显式
+  // catalog_readonly 绝不命中此分支。阶段 C 同 PR 接入 request_shared_asset 与按需卷时一次性切为零初始交付。
+  const preserveAuthorizedInitialDelivery =
+    !PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE
+    && isolationMode === "standard"
+    && requestedInputs.length === 0
+    && !frozen.isolation.can_request_assets
+    && frozen.isolation.allow_initial_delivery;
+  const effectiveInitialDeliveryIds = preserveAuthorizedInitialDelivery
+    ? frozen.candidates.map((candidate) => candidate.version_id)
+    : [...frozen.initial_delivery_version_ids];
+  const effectiveRevision = preserveAuthorizedInitialDelivery
+    ? computeFrozenSelectionRevision({
+        isolation: frozen.isolation,
+        candidates: frozen.candidates,
+        initial_delivery_version_ids: effectiveInitialDeliveryIds,
+      })
+    : frozen.selection_revision;
+
+  const initialSet = new Set(effectiveInitialDeliveryIds);
   const explicitAssociatedSet = new Set(frozen.explicitly_associated_version_ids);
   const inputSourceByVersion = new Map(
     frozen.input_validation.accepted.map((item) => [item.version_id, item.source] as const),
@@ -600,12 +642,12 @@ export async function resolvePhaseBSharedAssetSelection(
   });
 
   return {
-    revision: frozen.selection_revision,
+    revision: effectiveRevision,
     assets,
     isolationMode: frozen.isolation.mode,
     policy: toFrozenPolicy(
       frozen.isolation,
-      frozen.initial_delivery_version_ids,
+      effectiveInitialDeliveryIds,
       frozen.explicitly_associated_version_ids,
     ),
   };
@@ -702,6 +744,7 @@ export async function resolveExplicitReportSourceContext(
       if (
         item && typeof item === "object"
         && (item as { initial_delivery?: unknown }).initial_delivery === true
+        && (item as { selection_reason?: unknown }).selection_reason !== "scope_candidate"
         && typeof (item as { version_id?: unknown }).version_id === "string"
       ) {
         versionIds.add(String((item as { version_id: string }).version_id));

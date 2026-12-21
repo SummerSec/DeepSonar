@@ -280,7 +280,9 @@ if (!testDatabaseUrl) {
         const beforeFileEntry = beforeChanges.files.find((r: { version_id: string }) => r.version_id === file.version_id);
         assert.deepEqual(beforeFileEntry.classification.domains, []);
         assert.deepEqual(beforeFileEntry.classification.suggestions.kinds, ["api"]);
-        assert.equal(beforeFileEntry.initial_delivery, false);
+        // 阶段 B 独立合入过渡期（阶段 C request_shared_asset 上线前）：默认无显式输入的普通作业保持既有已授权文件初始可读交付。
+        assert.equal(beforeFileEntry.initial_delivery, true);
+        assert.equal(beforeFileEntry.selection_reason, "scope_candidate");
         // 跨领域精确查询用两个明确添加的领域。文件自身只有资料类型建议。
         const dual = { domains: { add: ["mobile", "web"], remove: [] }, platforms: { add: ["ios"], remove: [] } };
         assert.equal((await patch({ version_id: file.version_id, expected_classification_revision: 1,

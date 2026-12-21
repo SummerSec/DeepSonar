@@ -14,6 +14,7 @@ import {
   defaultSharedAssetIsolationModeForJob,
   emptyIsolatedSharedAssetsSnapshot,
   encodeSharedAssetsCursor,
+  PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE,
   queryJobSharedAssetsCatalog,
   selectInitialDeliveredAssets,
   SharedAssetInputValidationError,
@@ -161,11 +162,23 @@ function makePhaseBSnapshot(overrides: Record<string, unknown> = {}) {
 }
 
 test("defaultSharedAssetIsolationModeForJob maps all job types and isolation overrides accurately", () => {
+  assert.equal(PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE, false);
   assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "audit" }), "standard");
   assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "test" }), "standard");
-  assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "hub_reason", hasExplicitInputs: false }), "catalog_readonly");
+  // 阶段 B 独立合入过渡期：阶段 C 未上线前无显式输入的 Hub 作业保持 standard（保留既有已授权可读交付）。
+  assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "hub_reason", hasExplicitInputs: false }), "standard");
   assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "hub_reason", hasExplicitInputs: true }), "standard");
-  assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "custom", roleKind: "hub", hasExplicitInputs: false }), "catalog_readonly");
+  assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "custom", roleKind: "hub", hasExplicitInputs: false }), "standard");
+  // 阶段 C 上线按需交付后，无显式输入的 Hub 作业切回 catalog_readonly。
+  assert.equal(
+    defaultSharedAssetIsolationModeForJob({ jobType: "hub_reason", hasExplicitInputs: false, onDemandDeliveryAvailable: true }),
+    "catalog_readonly",
+  );
+  assert.equal(
+    defaultSharedAssetIsolationModeForJob({ jobType: "custom", roleKind: "hub", hasExplicitInputs: false, onDemandDeliveryAvailable: true }),
+    "catalog_readonly",
+  );
+  // 隔离类作业在阶段 B 与阶段 C 均严格维持对应隔离模式，绝不回退。
   assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "verify_finding" }), "independent_review");
   assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "verify" }), "independent_review");
   assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "review", isVerificationReview: true }), "independent_review");
@@ -437,9 +450,28 @@ test("queryJobSharedAssetsCatalog enforces filters, prefer aliases, delivered-on
     runtimeDeliveredVersionIds: new Set([V1]),
   });
   assert.equal(hubReadonly.can_request_assets, false);
-  for (const item of hubReadonly.assets) {
-    assert.equal(item.availability, "catalog_only");
+  // 8. 独立复核（independent_review）无显式输入时零初始交付且严禁暴露 read_path。
+  const reviewZeroMount = queryJobSharedAssetsCatalog({
+    snapshot: makePhaseBSnapshot({
+      shared_assets: snapshot.shared_assets.map((a) => ({ ...a, initial_delivery: false, delivery_mode: "candidate" })),
+      shared_assets_isolation_mode: "independent_review",
+      shared_assets_policy: {
+        ...snapshot.shared_assets_policy,
+        isolation_mode: "independent_review",
+        can_request_assets: false,
+        allow_initial_delivery: true,
+        initial_delivery_version_ids: [],
+      },
+      platform_tools: ["list_shared_assets"],
+    }),
+    rawInput: {},
+  });
+  assert.equal(reviewZeroMount.total, 3);
+  assert.equal(reviewZeroMount.counts.delivered, 0);
+  for (const item of reviewZeroMount.assets) {
+    assert.equal(item.delivered, false);
     assert.equal("read_path" in item, false);
+    assert.equal("mount_path" in item, false);
   }
 });
 
@@ -505,8 +537,9 @@ test("Phase B static wiring audit: all 20 job creation/rewrite paths route throu
   assert.match(jobSelectionSrc, /严格剥离 blob_uri/);
   const snapshotReturnBlock = jobSelectionSrc.slice(
     jobSelectionSrc.indexOf("严格剥离 blob_uri"),
-    jobSelectionSrc.indexOf("return {\n    revision: frozen.selection_revision"),
+    jobSelectionSrc.indexOf("return {\n    revision: effectiveRevision"),
   );
+  assert.ok(snapshotReturnBlock.length > 0);
   assert.equal(/\bblob_uri\s*:/.test(snapshotReturnBlock), false);
 
   // 2. 全部核心创建与重跑路径接线核对（对应 PR #1732 20 处清单）

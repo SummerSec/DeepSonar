@@ -154,29 +154,48 @@ test(
     });
     await deleteSharedAsset(String(archivedAsset.id));
 
-    await t.test("POST /projects/:id/tasks 默认不传 shared_asset_inputs 时走 catalog_readonly 零初始交付", async () => {
+    await t.test("POST /projects/:id/tasks 默认不传 shared_asset_inputs 在阶段 C 上线前保持既有已授权文件可读且不扩权", async () => {
       const res = await app.inject({
         method: "POST",
         url: `/projects/${projectId}/tasks`,
         headers: fullHeaders,
-        payload: { title: "默认任务零初始交付", content: "按需查找项目资料", allow_egress: false },
+        payload: { title: "默认任务保留既有可读交付", content: "读取项目已授权合成资料", allow_egress: false },
       });
       assert.equal(res.statusCode, 201, res.payload);
       const created = res.json() as { canvas_id: string; job: { id: string } };
       const [row] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${created.job.id}`;
       const snap = row.agent_snapshot_json as Record<string, unknown>;
-      assert.equal(snap.shared_assets_isolation_mode, "catalog_readonly");
+      assert.equal(snap.shared_assets_isolation_mode, "standard");
       const policy = snap.shared_assets_policy as Record<string, unknown>;
-      assert.equal(policy.allow_initial_delivery, false);
+      assert.equal(policy.allow_initial_delivery, true);
       assert.equal(policy.can_request_assets, false);
       const assets = snap.shared_assets as Array<Record<string, unknown>>;
       assert.equal(assets.length, 3);
       assert.ok(assets.every((a) => !("blob_uri" in a)));
-      assert.ok(assets.every((a) => a.initial_delivery === false && a.delivery_mode === "candidate"));
+      assert.ok(assets.every((a) => a.initial_delivery === true && a.delivery_mode === "delivered" && a.selection_reason === "scope_candidate"));
+      // 严禁突破跨项目与归档边界。
+      assert.equal(assets.some((a) => a.version_id === String(foreignAsset.version_id)), false);
+      assert.equal(assets.some((a) => a.version_id === String(archivedAsset.version_id)), false);
 
+      // Dispatcher 物化所有已授权初始交付文件并通过 shared_asset_blobs 查 blob_uri。
       const mat = await resolveInitialMaterializationFiles(sql, snap as never);
-      assert.equal(mat.deliveredAssets.length, 0);
-      assert.equal(mat.blobUrisBySha256.size, 0);
+      assert.equal(mat.deliveredAssets.length, 3);
+      assert.equal(mat.blobUrisBySha256.size, 3);
+
+      // list_shared_assets 对已授权初始交付项暴露 read_path，且不包含跨项目或已归档文件。
+      const listed = await executeListSharedAssetsForJob(sql, {
+        jobId: created.job.id,
+        attemptId: null,
+        projectId,
+        findingIds: [],
+        snapshot: snap as never,
+        rawInput: {},
+      });
+      assert.equal(listed.total, 3);
+      assert.equal(listed.counts.delivered, 3);
+      assert.ok(listed.assets.every((a) => a.delivered === true && typeof a.read_path === "string" && a.read_path.length > 0));
+      assert.equal(listed.assets.some((a) => a.version_id === String(foreignAsset.version_id)), false);
+      assert.equal(listed.assets.some((a) => a.version_id === String(archivedAsset.version_id)), false);
     });
 
     let explicitCanvasId = "";
@@ -348,8 +367,8 @@ test(
       assert.ok(!boundRows.some((r) => r.version_id === String(apkV1.version_id)));
     });
 
-    await t.test("POST /jobs、/projects/:id/events 与 verify_finding 独立复核隔离边界", async () => {
-      // 1. /projects/:id/events -> catalog_readonly
+    await t.test("POST /jobs、/projects/:id/events 与 verify_finding 独立复核零挂载隔离边界", async () => {
+      // 1. /projects/:id/events：阶段 C 上线前无显式输入保持已授权初始可读交付，不越权不带跨项目/归档资产。
       const evtRes = await app.inject({
         method: "POST",
         url: `/projects/${projectId}/events`,
@@ -358,9 +377,31 @@ test(
       });
       assert.equal(evtRes.statusCode, 201, evtRes.payload);
       const [evtJob] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${evtRes.json().job.id as string}`;
-      assert.equal(evtJob.agent_snapshot_json.shared_assets_isolation_mode, "catalog_readonly");
+      assert.equal(evtJob.agent_snapshot_json.shared_assets_isolation_mode, "standard");
+      assert.equal(evtJob.agent_snapshot_json.shared_assets_policy.can_request_assets, false);
+      const evtAssets = evtJob.agent_snapshot_json.shared_assets as Array<{ version_id: string; initial_delivery: boolean }>;
+      assert.ok(evtAssets.every((a) => a.initial_delivery === true));
+      assert.equal(evtAssets.some((a) => a.version_id === String(foreignAsset.version_id)), false);
 
-      // 2. POST /jobs with audit + shared_asset_inputs -> standard + initial_delivery
+      // 2. POST /jobs 无 shared_asset_inputs 的普通 audit 同样保留既有已授权可读交付，且仅含授权文件。
+      const plainAuditRes = await app.inject({
+        method: "POST",
+        url: "/jobs",
+        headers: fullHeaders,
+        payload: {
+          project_id: projectId,
+          canvas_id: explicitCanvasId,
+          type: "audit",
+          payload: {},
+        },
+      });
+      assert.equal(plainAuditRes.statusCode, 201, plainAuditRes.payload);
+      const [plainAuditRow] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${String(plainAuditRes.json().id)}`;
+      const plainAuditMat = await resolveInitialMaterializationFiles(sql, plainAuditRow.agent_snapshot_json as never);
+      assert.equal(plainAuditMat.deliveredAssets.length, 3);
+      assert.equal(plainAuditMat.deliveredAssets.some((a) => a.version_id === String(foreignAsset.version_id)), false);
+
+      // 3. POST /jobs 传 shared_asset_inputs -> 仅初始交付指定版本，其余候选不含 read_path。
       const auditRes = await app.inject({
         method: "POST",
         url: "/jobs",
@@ -381,7 +422,7 @@ test(
         .filter((a) => a.initial_delivery === true);
       assert.deepEqual(makerDelivered.map((a) => a.version_id), [apkV2VersionId]);
 
-      // 3. verify_finding 独立复核（反例 16）：隔离 maker 发布的 agent 资产，保留人工上传资产。
+      // 4. verify_finding 独立复核（反例 16）：严格隔离 maker 发布的 agent 资产，且始终保持零初始挂载与零 read_path。
       const makerSandboxId = "phase-b-maker-sb";
       await sql`UPDATE jobs SET status = 'running', sandbox_id = ${makerSandboxId}, lease_expires_at = now() + interval '10 minutes'
         WHERE id = ${makerJobId}`;
@@ -416,9 +457,23 @@ test(
       assert.ok(verifyRound);
       const [verifyJob] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${verifyRound.jobId}`;
       assert.equal(verifyJob.agent_snapshot_json.shared_assets_isolation_mode, "independent_review");
-      const verifyVersionIds = (verifyJob.agent_snapshot_json.shared_assets as Array<{ version_id: string }>).map((a) => a.version_id);
+      const verifyAssets = verifyJob.agent_snapshot_json.shared_assets as Array<{ version_id: string; initial_delivery: boolean }>;
+      const verifyVersionIds = verifyAssets.map((a) => a.version_id);
       assert.equal(verifyVersionIds.includes(String(makerArtifact.version_id)), false, "独立复核必须隔离 maker 发布的 Agent 资产");
-      assert.equal(verifyVersionIds.includes(apkV2VersionId), true, "独立复核保留人工来源资产");
+      assert.equal(verifyVersionIds.includes(apkV2VersionId), true, "独立复核保留人工来源资产候选");
+      assert.ok(verifyAssets.every((a) => a.initial_delivery === false), "独立复核严格保持零初始挂载");
+      const verifyMat = await resolveInitialMaterializationFiles(sql, verifyJob.agent_snapshot_json as never);
+      assert.equal(verifyMat.deliveredAssets.length, 0, "独立复核 Dispatcher 不得物化初始文件");
+      const verifyList = await executeListSharedAssetsForJob(sql, {
+        jobId: verifyRound.jobId,
+        attemptId: null,
+        projectId,
+        findingIds: [findingId],
+        snapshot: verifyJob.agent_snapshot_json as never,
+        rawInput: {},
+      });
+      assert.equal(verifyList.counts.delivered, 0);
+      assert.ok(verifyList.assets.every((a) => !("read_path" in a)));
     });
 
     await t.test("反例 06/08/15：executeListSharedAssetsForJob 实时重验权限、游标绑定与已确认交付 read_path 门禁", async () => {
