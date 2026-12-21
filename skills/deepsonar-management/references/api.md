@@ -143,7 +143,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | GET / POST | /platform/shared-assets | assets:manage + admin actor | 平台管理员目录与上传；GET 支持 `query/limit/offset` |
 | GET | /shared-assets/:id/content | assets:read | 只下载活跃资产当前版，先核对长度与 SHA-256。项目限定主体读取平台资产需要启用平台策略。响应头 `X-Shared-Asset-Version-Id` 标明版本 |
 | GET | /shared-assets/:id/preview | assets:read | 同下载资格与完整性校验。按 UTF-8 字符边界截断，二进制或非法文本不作文本预览 |
-| GET | /shared-assets/:id | assets:read | 读取当前版文件信息和分类依据，不加载正文。`classification.pending` 表示待补算，期间保留此前的观察与人工值且建议列表为空 |
+| GET | /shared-assets/:id | assets:read | 读取当前版文件信息和分类依据，不加载正文。`classification.pending` 表示待补算，期间保留此前的观察与人工值且建议列表为空；`observations.format` 与 `observations.evidence` 采用共享枚举（含 `yaml`、`macos_app_plist`、`conflict` 等），建议不等于人工确认 |
 | PATCH | /shared-assets/:id | assets:read + assets:write | 编辑正文和说明，更新与审计原子提交。平台文件的各项更新另查管理员身份 |
 | PATCH | /shared-assets/:id/classification | assets:read + assets:write | 只更正当前版本分类 |
 | POST | /shared-assets/:id/versions | assets:read + assets:write | 上传新版本，保留当前路径和提交时的最新说明 |
