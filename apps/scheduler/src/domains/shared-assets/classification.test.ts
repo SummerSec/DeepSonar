@@ -5,7 +5,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 import JSZip from "jszip";
-import { AssetClassificationChanges, assetEvidenceCodes, assetFormats } from "@deepsonar/shared-types";
+import { AssetClassificationChanges, assetCategoryNames, assetEvidenceCodes, assetFormats, assetPlatforms } from "@deepsonar/shared-types";
 import { classificationDetail, effectiveSelection } from "./classification.js";
 import { ASSET_INSPECTION_MAX_BYTES, inspectAsset as inspect, unknownAsset } from "./recognition.js";
 import { buildOpenApiDocument } from "../../openapi.js";
@@ -399,31 +399,51 @@ test("逐维度更正保留自动依据，删除排除值后使用当前自动�
     assert.equal(AssetClassificationChanges.safeParse(invalid).success, false);
   }
   assert.equal(AssetClassificationChanges.safeParse({ ...change, platforms: null }).success, true);
+  assert.ok(assetPlatforms.includes("harmony"));
+  assert.equal(assetCategoryNames.harmony, "HarmonyOS");
+  const harmony = { platforms: { add: ["harmony" as const], remove: [] } };
+  assert.equal(AssetClassificationChanges.safeParse(harmony).success, true);
+  assert.deepEqual(effectiveSelection(observed, harmony).platforms, ["harmony"]);
 });
 
 test("三类目录声明相同的多值筛选，编辑请求明确区分文件和两类 JSON", () => {
   const { paths } = buildOpenApiDocument() as { paths: Record<string, {
-    get: { parameters: { name: string }[]; responses: Record<string, { content: Record<string, {
-      schema: { required: string[]; properties: { counts: { required: string[] }; result_revision: { type: string; pattern: string } } };
-    }> }> };
+    get: {
+      parameters: { name: string; schema?: { items?: { enum?: string[] } } }[];
+      responses: Record<string, { content: Record<string, {
+        schema: {
+          required: string[];
+          properties: {
+            counts?: { required: string[] };
+            result_revision?: { type: string; pattern: string };
+            classification?: { properties: { platforms: { items: { enum: string[] } } } };
+          };
+        };
+      }> }>;
+    };
     post: { parameters: { name: string; required: boolean; in: string }[]; requestBody: { content: Record<string, unknown> } };
     delete: { parameters: { name: string; required: boolean; in: string; schema: { format: string } }[];
       responses: Record<string, { content: Record<string, { schema: { required: string[] } }> }> };
-    patch: { requestBody: { content: Record<string, { schema: { required: string[] } }> } };
+    patch: { requestBody: { content: Record<string, { schema: { required: string[]; properties?: Record<string, unknown> } }> } };
   }> };
   for (const path of ["/projects/{id}/shared-assets", "/findings/{id}/shared-assets", "/platform/shared-assets"]) {
     const names = paths[path].get.parameters.map((p) => p.name);
     for (const key of ["domains", "kinds", "platforms", "unclassified", "match"]) assert.ok(names.includes(key));
+    const platformsParam = paths[path].get.parameters.find((p) => p.name === "platforms");
+    assert.deepEqual(platformsParam?.schema?.items?.enum, [...assetPlatforms]);
+    assert.ok(platformsParam?.schema?.items?.enum?.includes("harmony"));
     const listing = paths[path].get.responses["200"].content["application/json"].schema;
     assert.ok(listing.required.includes("counts"));
     assert.ok(listing.required.includes("result_revision"));
-    assert.equal(listing.properties.result_revision.type, "string");
-    assert.equal(listing.properties.result_revision.pattern, "^[0-9a-f]{64}$");
-    assert.deepEqual(listing.properties.counts.required, ["exact", "suggested", "pending", "domains", "kinds", "platforms"]);
+    assert.equal(listing.properties.result_revision?.type, "string");
+    assert.equal(listing.properties.result_revision?.pattern, "^[0-9a-f]{64}$");
+    assert.deepEqual(listing.properties.counts?.required, ["exact", "suggested", "pending", "domains", "kinds", "platforms"]);
     const required = paths[path].post.parameters.filter((p) => p.in === "header" && p.required);
     assert.deepEqual(required.map((p) => p.name), ["X-Asset-Key"]);
   }
-  const detail = paths["/shared-assets/{id}"].get.responses["200"].content["application/json"].schema.properties as unknown as {
+  const detailSchema = paths["/shared-assets/{id}"].get.responses["200"].content["application/json"].schema;
+  assert.deepEqual(detailSchema.properties.classification?.properties.platforms.items.enum, [...assetPlatforms]);
+  const detail = detailSchema.properties as unknown as {
     classification: { properties: { observations: { required: string[]; properties: Record<string, { enum: string[] }> } } };
   };
   const observed = detail.classification.properties.observations;
@@ -437,6 +457,7 @@ test("三类目录声明相同的多值筛选，编辑请求明确区分文件�
   const correction = paths["/shared-assets/{id}/classification"].patch.requestBody.content;
   assert.deepEqual(correction["application/json"].schema.required,
     ["version_id", "expected_classification_revision", "classification_changes"]);
+  assert.ok(JSON.stringify(correction["application/json"].schema).includes("\"harmony\""));
   const remove = paths["/shared-assets/{id}"].delete;
   const expected = remove.parameters.filter(p => p.in === "header" && p.required);
   assert.deepEqual(expected.map(p => [p.name, p.schema.format]), [["X-Expected-Version-Id", "uuid"]]);

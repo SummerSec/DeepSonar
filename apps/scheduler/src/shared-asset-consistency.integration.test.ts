@@ -874,4 +874,26 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     await check("订花", "kinds=api&unclassified=domains", "运输接口");
     await check("相册", "unclassified=domains&query=" + encodeURIComponent("图块"), "未知图块");
   });
+
+  await t.test("适用平台支持 harmony 更正与目录筛选计数", async () => {
+    const asset = await upload("鸿蒙/应用说明.txt", "HarmonyOS 样本");
+    const edit = await app.inject({ method: "PATCH", url: `/shared-assets/${asset.id}/classification`, payload: {
+      version_id: asset.version_id, expected_classification_revision: 1,
+      classification_changes: { domains: { add: ["mobile"], remove: [] }, platforms: { add: ["harmony"], remove: [] } },
+    } });
+    assert.equal(edit.statusCode, 200, edit.payload);
+    assert.deepEqual(edit.json().classification.platforms, ["harmony"]);
+    const baseUrl = `/projects/${project}/shared-assets?query=${encodeURIComponent("鸿蒙/")}`;
+    const matched = await app.inject({ method: "GET", url: `${baseUrl}&platforms=harmony` });
+    assert.equal(matched.statusCode, 200, matched.payload);
+    const body = matched.json();
+    assert.deepEqual(body.items.map((item: { id: string }) => item.id), [asset.id]);
+    assert.equal(body.counts.exact, 1);
+    assert.equal(body.counts.platforms.harmony, 1);
+    const other = await app.inject({ method: "GET", url: `${baseUrl}&platforms=ios` });
+    assert.equal(other.statusCode, 200, other.payload);
+    assert.equal(other.json().items.length, 0);
+    assert.equal(other.json().counts.exact, 0);
+    assert.equal(other.json().counts.platforms.harmony, 1);
+  });
 });
