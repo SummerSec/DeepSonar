@@ -25,6 +25,7 @@ const DERIVED_TABLES = [
   ...QUALITY_TABLES,
   "human_requests",
   "project_knowledge_search_hits",
+  "project_knowledge_human_reviews",
   "job_execution_clocks",
   "job_continuations",
   "job_snapshots",
