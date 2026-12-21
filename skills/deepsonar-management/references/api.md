@@ -152,6 +152,8 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 
 人用目录中，`domains`、`kinds`、`platforms` 可重复传入[枚举值](../../../packages/shared-types/src/asset-classification.ts)。同一维度任一命中即可，不同维度和关键词同时约束结果。`unclassified` 取一个维度名，不能同时指定该维度值。列表返回有效分类、`classification.suggestions` 和修订，当前版详情另给判断依据和更正集合。默认精确匹配不计建议。指定具体分类后可传 `match=suggested`，只列需要建议才能命中的文件。仅有建议的维度仍属未确定。
 
+目录按版本创建时间、资产 ID 倒序分页。同一访问范围、筛选和匹配组内，仅拼接 `result_revision` 相同的页。即使总数相同，修订不同也应重读所需范围。撤权即清空原结果。
+
 - 新建时用 `x-asset-key` 提交相对路径，用正斜杠分隔目录，正文为原始字节。含中文时将路径做 UTF-8 百分号编码并携带 `X-Asset-Key-Encoding: percent`。同名不覆盖。
 - JSON 编辑须带 `expected_version` 与 `expected_metadata_etag`。分类更正仅带 `version_id`、`expected_classification_revision`、`classification_changes`，不得混写正文和说明。每个维度提交完整的 `add` 和 `remove` 数组，传 `null` 恢复自动判断。
 - 同一文件上传新版本用 `application/octet-stream`，必传 `X-Expected-Version`，可传 `X-Asset-Content-Type`。不传路径或归属。遇到 `409` 先核对当前版本和修订，禁止自动覆盖。
