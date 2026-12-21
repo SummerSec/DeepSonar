@@ -8,11 +8,11 @@ import test from "node:test";
 import postgres from "postgres";
 import { sharedAssetBlobUri } from "./blob-store/keys.js";
 import type { MigrationConnection } from "./migration-runner.js";
+import { restoreFindingSourceBackup as restoreBackup } from "./schema-rebuild-finding-fixture.js";
 import { rebuildSchemaOnReservedSession } from "./schema-rebuild.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 
 const baseUrl = process.env.TEST_DATABASE_URL?.trim();
-const LEGACY_SCHEMA_COMMIT = "7c9417c98";
 
 function restoreEnv(name: string, value: string | undefined): void {
   if (value === undefined) delete process.env[name];
@@ -28,16 +28,30 @@ async function createDatabase(admin: ReturnType<typeof postgres>) {
   return { name, url };
 }
 
-if (!baseUrl) {
-  test("schema 94 → 95 shared asset rebuild requires TEST_DATABASE_URL", { skip: "TEST_DATABASE_URL 未设置" }, () => {});
-} else {
-  test("schema 94 → 95 保留共享资产历史并在当前库完成分类补算", async () => {
+async function captureHistory(db: ReturnType<typeof postgres>) {
+  const history: Record<string, unknown> = {};
+  for (const table of [
+    "shared_assets", "shared_asset_blobs", "shared_asset_versions", "shared_asset_project_policies",
+    "jobs", "job_shared_asset_versions", "task_reports", "report_asset_citations", "human_messages", "human_message_attachments",
+  ]) {
+    const rows = await db`SELECT to_jsonb(t) AS row FROM ${db(table)} t ORDER BY to_jsonb(t)::text`;
+    assert.equal(rows.length, 1, `${table} 应保留原记录`);
+    history[table] = rows[0]!.row;
+  }
+  return history;
+}
+
+// 每个起始版本单独启动测试进程，避免调度器连接池复用上一个临时库。
+export function testSharedAssetRebuild(version: number, commit: string) {
+  test(`schema ${version} → ${SCHEMA_VERSION} 重建、恢复备份并保留共享资产历史`, async (t) => {
+    if (!baseUrl) return t.skip("TEST_DATABASE_URL 未设置");
     const adminUrl = new URL(baseUrl);
     adminUrl.pathname = "/postgres";
     adminUrl.search = "";
     const admin = postgres(adminUrl.toString(), { max: 1 });
     const target = await createDatabase(admin);
     const db = postgres(target.url.toString(), { max: 1 });
+    let backup: Awaited<ReturnType<typeof createDatabase>> | undefined;
     const blobDir = await mkdtemp(join(tmpdir(), "deepsonar-asset-rebuild-"));
     const previousDatabaseUrl = process.env.DATABASE_URL;
     const previousBlobDir = process.env.BLOB_DIR;
@@ -57,18 +71,18 @@ if (!baseUrl) {
     const nodeId = randomUUID();
     const workspacePath = `/workspace/.deepsonar/inbox/${messageId}/openapi.json`;
     try {
-      const legacySchema = execFileSync("git", ["show", `${LEGACY_SCHEMA_COMMIT}:database/schema.sql`], {
+      const legacySchema = execFileSync("git", ["show", `${commit}:database/schema.sql`], {
         cwd: process.cwd(), encoding: "utf8", maxBuffer: 32 * 1024 * 1024,
       });
       await db.unsafe(legacySchema);
       const [legacyVersion] = await db`SELECT version FROM schema_meta WHERE id = 'global'`;
-      assert.equal(Number(legacyVersion?.version), 94);
+      assert.equal(Number(legacyVersion?.version), version);
 
       await db`INSERT INTO projects(id,name) VALUES(${projectId}, '旧版共享资产升级')`;
       await db`INSERT INTO canvases(id,project_id,title) VALUES(${canvasId},${projectId},'历史复查')`;
       await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json)
         VALUES(${jobId},${projectId},${canvasId},'audit','succeeded',${db.json({
-          shared_assets: [{ version_id: versionId, content_sha256: sha, mount_path: "/workspace/.deepsonar/shared/legacy.yaml" }],
+          shared_assets: [{ version_id: versionId, content_sha256: sha, mount_path: "/workspace/.deepsonar/shared/project/legacy/openapi.json" }],
         })})`;
       await db`INSERT INTO shared_asset_blobs(content_sha256,bytes,content_type,blob_uri)
         VALUES(${sha},${bytes.byteLength},'application/json',${blobUri})`;
@@ -77,9 +91,9 @@ if (!baseUrl) {
       await db`INSERT INTO shared_asset_versions(id,asset_id,version,content_sha256,bytes,content_type,origin)
         VALUES(${versionId},${assetId},1,${sha},${bytes.byteLength},'application/json','human')`;
       await db`INSERT INTO shared_asset_project_policies(project_id,platform_enabled,revision)
-        VALUES(${projectId},true,4)`;
+        VALUES(${projectId},false,4)`;
       await db`INSERT INTO job_shared_asset_versions(job_id,version_id,mount_path,content_sha256)
-        VALUES(${jobId},${versionId},'/workspace/.deepsonar/shared/legacy.yaml',${sha})`;
+        VALUES(${jobId},${versionId},'/workspace/.deepsonar/shared/project/legacy/openapi.json',${sha})`;
       await db`INSERT INTO task_reports(id,canvas_id,project_id,version,status,input_uri,input_sha256)
         VALUES(${reportId},${canvasId},${projectId},1,'succeeded','test://legacy-report',${sha})`;
       await db`INSERT INTO report_asset_citations(task_report_id,section,version_id,scope_type,version,filename,content_sha256,bytes,position)
@@ -90,38 +104,53 @@ if (!baseUrl) {
       await db`INSERT INTO human_message_attachments(message_id,version_id,filename,workspace_path,content_sha256,bytes)
         VALUES(${messageId},${versionId},'openapi.json',${workspacePath},${sha},${bytes.byteLength})`;
 
-      const result = await rebuildSchemaOnReservedSession(
-        () => db.reserve() as unknown as Promise<MigrationConnection & { release: () => void }>,
-        { mode: "apply", force: true, dump: false, keepStaging: true, terminateScheduler: false },
-      );
+      process.env.DATABASE_URL = target.url.toString();
+      process.env.BLOB_DIR = blobDir;
+      process.env.BLOB_STORE = "fs";
+      blobStoreModule = await import("./blob-store/index.js");
+      const store = new blobStoreModule.LocalBlobStore(blobDir);
+      await store.put(blobUri, bytes);
+      const history = await captureHistory(db);
+      const reserve = () => db.reserve() as unknown as Promise<MigrationConnection & { release: () => void }>;
+      const preview = await rebuildSchemaOnReservedSession(reserve, { mode: "plan", terminateScheduler: false });
+      assert.equal(preview.applied, false);
+      assert.equal(preview.plan.currentVersion, version);
+      assert.equal(preview.plan.targetVersion, SCHEMA_VERSION);
+      assert.equal(preview.plan.alreadyCurrent, false);
+      assert.deepEqual(preview.plan.droppedTables, []);
+      assert.ok(preview.plan.newTables.includes("shared_asset_uploads"));
+      assert.ok(preview.plan.newTables.includes("shared_asset_version_classifications"));
+      assert.deepEqual(await captureHistory(db), history, "预览不得改写历史");
+      const result = await rebuildSchemaOnReservedSession(reserve, {
+        mode: "apply", dumpDir: blobDir, keepStaging: true, terminateScheduler: false,
+      });
       assert.equal(result.applied, true);
-      assert.equal(result.plan.currentVersion, 94);
+      assert.equal(result.plan.currentVersion, version);
       assert.equal(result.plan.targetVersion, SCHEMA_VERSION);
       assert.ok(result.copiedTables.includes("shared_assets"));
       assert.ok(result.copiedTables.includes("human_message_attachments"));
 
       const [meta] = await db`SELECT version FROM schema_meta WHERE id = 'global'`;
       assert.equal(Number(meta?.version), SCHEMA_VERSION);
-      const [asset] = await db`SELECT logical_key,status,current_version FROM shared_assets WHERE id=${assetId}`;
-      assert.deepEqual({ ...asset }, { logical_key: "legacy/openapi.json", status: "active", current_version: 1 });
-      const [attachment] = await db`SELECT version_id,filename,content_sha256 FROM human_message_attachments WHERE message_id=${messageId}`;
-      assert.deepEqual({ ...attachment }, { version_id: versionId, filename: "openapi.json", content_sha256: sha });
-      const [citation] = await db`SELECT version_id,filename,content_sha256 FROM report_asset_citations WHERE task_report_id=${reportId}`;
-      assert.deepEqual({ ...citation }, { version_id: versionId, filename: "legacy/openapi.json", content_sha256: sha });
-      const [frozen] = await db`SELECT version_id,content_sha256 FROM job_shared_asset_versions WHERE job_id=${jobId}`;
-      assert.deepEqual({ ...frozen }, { version_id: versionId, content_sha256: sha });
+      assert.deepEqual(await captureHistory(db), history, "重建须保留文件、策略和引用");
+      assert.deepEqual(await store.get(blobUri), bytes);
+      assert.ok(result.dumpPath, "重建须生成可恢复的备份");
+      backup = await createDatabase(admin);
+      restoreBackup(backup.url, result.dumpPath);
+      const restored = postgres(backup.url.toString(), { max: 1 });
+      try {
+        const [original] = await restored`SELECT version FROM schema_meta WHERE id = 'global'`;
+        assert.equal(Number(original?.version), version);
+        assert.deepEqual(await captureHistory(restored), history, "备份须能独立恢复原库历史");
+      } finally {
+        await restored.end();
+      }
 
-      process.env.DATABASE_URL = target.url.toString();
-      process.env.BLOB_DIR = blobDir;
-      process.env.BLOB_STORE = "fs";
-      blobStoreModule = await import("./blob-store/index.js");
-      const { LocalBlobStore } = blobStoreModule;
-      await new LocalBlobStore(blobDir).put(blobUri, bytes);
       const [{ sql }, { backfillAssetClassifications }, { ASSET_RULE_REVISION }] = await Promise.all([
         import("./db.js"), import("./domains/shared-assets/classification-backfill.js"), import("./domains/shared-assets/recognition.js"),
       ]);
       endSql = () => sql.end({ timeout: 5 });
-      blobStoreModule.setSharedAssetBlobStoreForTests(new LocalBlobStore(blobDir));
+      blobStoreModule.setSharedAssetBlobStoreForTests(store);
       const [before] = await sql`SELECT COUNT(*)::int AS count FROM shared_asset_version_classifications`;
       assert.equal(Number(before?.count), 0);
       assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
@@ -130,6 +159,7 @@ if (!baseUrl) {
       assert.equal(Number(classification?.revision), 1);
       assert.deepEqual(classification?.effective_json.kinds, []);
       assert.deepEqual(classification?.effective_json.suggestions.kinds, ["api"]);
+      assert.deepEqual(await captureHistory(db), history, "分类补算不得改写原记录");
     } finally {
       blobStoreModule?.setSharedAssetBlobStoreForTests(null);
       await endSql?.().catch(() => {});
@@ -137,6 +167,7 @@ if (!baseUrl) {
       restoreEnv("BLOB_DIR", previousBlobDir);
       restoreEnv("BLOB_STORE", previousBlobStore);
       await db.end();
+      if (backup) await admin.unsafe(`DROP DATABASE IF EXISTS "${backup.name}"`);
       await admin.unsafe(`DROP DATABASE IF EXISTS "${target.name}"`);
       await admin.end();
       await rm(blobDir, { recursive: true, force: true });
