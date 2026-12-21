@@ -1518,7 +1518,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/projects/{id}/finding-research/recluster",
     summary: "项目级显式重聚类（支持 dry-run 预览与冲突审计）",
-    description: "对项目全部 Finding 按最新研究去重规则（上游 Bug/CVE/修复提交锚点、规范化 location 与防长摘要稀释相似度）幂等重聚类。默认 dry_run=true 仅只读预览归组变动与簇内 verify_status/disposition/severity 冲突；显式 dry_run=false 时仅写入 finding_research* 表并清理孤立 cluster，绝不修改 findings 表的 verify_status、severity 或 disposition。",
+    description: "对项目全部 Finding 按最新研究去重规则（上游 Bug/CVE/修复提交锚点、规范化 location 与防长摘要稀释相似度）幂等重聚类。默认 dry_run=true 仅只读预览归组变动与簇内 verify_status/disposition/severity 冲突；显式 dry_run=false 时仅写入 finding_research* 表并清理孤立 cluster，对含相反验证/处置结论（has_opposing_verdict）的冲突簇跳过归属改写以保留独立可见性，绝不修改 findings 表的 verify_status、severity 或 disposition。",
     scope: "findings:write",
     tags: ["Findings"],
     body: {
@@ -1533,7 +1533,7 @@ const OPS: Op[] = [
       "200": {
         type: "object",
         additionalProperties: false,
-        required: ["status", "project_id", "dry_run", "run_id", "model", "prompt_revision", "summary", "duplicate_clusters", "changes", "conflicts"],
+        required: ["status", "project_id", "dry_run", "run_id", "model", "prompt_revision", "summary", "duplicate_clusters", "changes", "conflicts", "skipped_finding_ids"],
         properties: {
           status: { type: "string", enum: ["succeeded", "noop"] },
           project_id: { type: "string", format: "uuid" },
@@ -1553,6 +1553,8 @@ const OPS: Op[] = [
               "changed_count",
               "conflict_cluster_count",
               "opposing_verdict_cluster_count",
+              "skipped_opposing_verdict_cluster_count",
+              "skipped_opposing_verdict_finding_count",
             ],
             properties: {
               total_findings: { type: "integer", minimum: 0 },
@@ -1563,12 +1565,15 @@ const OPS: Op[] = [
               changed_count: { type: "integer", minimum: 0 },
               conflict_cluster_count: { type: "integer", minimum: 0 },
               opposing_verdict_cluster_count: { type: "integer", minimum: 0 },
+              skipped_opposing_verdict_cluster_count: { type: "integer", minimum: 0 },
+              skipped_opposing_verdict_finding_count: { type: "integer", minimum: 0 },
             },
           },
           duplicate_clusters: { type: "array", items: { type: "object", additionalProperties: true } },
           clusters: { type: "array", items: { type: "object", additionalProperties: true } },
           changes: { type: "array", items: { type: "object", additionalProperties: true } },
           conflicts: { type: "array", items: { type: "object", additionalProperties: true } },
+          skipped_finding_ids: { type: "array", items: { type: "string", format: "uuid" } },
         },
       },
       "400": { description: "无效项目 ID 或请求体", content: { "application/json": { schema: ErrorSchema } } },

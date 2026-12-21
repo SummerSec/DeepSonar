@@ -4,6 +4,7 @@
  * 边界红线：
  * - 只读 `findings` / `jobs`，只写 `finding_research_runs` / `finding_dedupe_clusters` / `finding_research`。
  * - 绝不 UPDATE findings（verify_status / severity / disposition 保持原值，冲突由独立人工裁决路径处理）。
+ * - 含相反验证/处置结论（`has_opposing_verdict`）的冲突簇在 apply 时跳过归属写入，保持原归属与独立可见性。
  * - 同一项目连续执行结果幂等。
  */
 import { randomUUID } from "node:crypto";
@@ -57,6 +58,7 @@ export interface ReclusterClusterView {
   has_conflict: boolean;
   conflict_dimensions: ReclusterConflictDimension[];
   has_opposing_verdict: boolean;
+  apply_blocked: boolean;
   members: ReclusterClusterMemberView[];
 }
 
@@ -77,6 +79,7 @@ export interface ReclusterConflictView {
   member_count: number;
   conflict_dimensions: ReclusterConflictDimension[];
   has_opposing_verdict: boolean;
+  apply_blocked: boolean;
   members: ReclusterClusterMemberView[];
 }
 
@@ -96,11 +99,14 @@ export interface ReclusterReport {
     changed_count: number;
     conflict_cluster_count: number;
     opposing_verdict_cluster_count: number;
+    skipped_opposing_verdict_cluster_count: number;
+    skipped_opposing_verdict_finding_count: number;
   };
   duplicate_clusters: ReclusterClusterView[];
   clusters?: ReclusterClusterView[];
   changes: ReclusterChangeView[];
   conflicts: ReclusterConflictView[];
+  skipped_finding_ids: string[];
 }
 
 const POSITIVE_VERIFY = new Set(["confirmed"]);
@@ -161,6 +167,7 @@ export function buildReclusterPlan(input: {
 }): {
   report: ReclusterReport;
   computed: ReturnType<typeof reclusterAllCandidates>;
+  skippedFindingIds: string[];
 } {
   const model = input.model ?? FINDING_RESEARCH_MODEL;
   const promptRevision = input.promptRevision ?? FINDING_RESEARCH_PROMPT_REVISION;
@@ -173,6 +180,7 @@ export function buildReclusterPlan(input: {
   if (input.records.length === 0) {
     return {
       computed,
+      skippedFindingIds: [],
       report: {
         status: "noop",
         project_id: input.projectId,
@@ -189,11 +197,14 @@ export function buildReclusterPlan(input: {
           changed_count: 0,
           conflict_cluster_count: 0,
           opposing_verdict_cluster_count: 0,
+          skipped_opposing_verdict_cluster_count: 0,
+          skipped_opposing_verdict_finding_count: 0,
         },
         duplicate_clusters: [],
         ...(input.includeSingletons ? { clusters: [] } : {}),
         changes: [],
         conflicts: [],
+        skipped_finding_ids: [],
       },
     };
   }
@@ -201,7 +212,6 @@ export function buildReclusterPlan(input: {
   const recordById = new Map(input.records.map((record) => [record.id, record]));
   const existingById = new Map(input.existing.map((row) => [row.findingId, row]));
   const membersByCanonical = new Map<string, ReclusterClusterMemberView[]>();
-  const changes: ReclusterChangeView[] = [];
 
   for (const assignment of computed.assignments) {
     const record = recordById.get(assignment.findingId);
@@ -223,8 +233,59 @@ export function buildReclusterPlan(input: {
     const list = membersByCanonical.get(assignment.canonicalFindingId) ?? [];
     list.push(view);
     membersByCanonical.set(assignment.canonicalFindingId, list);
+  }
 
+  const allClusters: ReclusterClusterView[] = [];
+  const skippedSet = new Set<string>();
+  for (const [canonicalId, members] of membersByCanonical.entries()) {
+    const canonical = recordById.get(canonicalId);
+    const orderedMembers = [...members].sort((left, right) => {
+      if (left.is_canonical !== right.is_canonical) return left.is_canonical ? -1 : 1;
+      return left.finding_id.localeCompare(right.finding_id);
+    });
+    const conflict = detectClusterConflict(canonicalId, orderedMembers);
+    const applyBlocked = conflict.hasOpposingVerdict;
+    if (applyBlocked) {
+      for (const member of orderedMembers) {
+        skippedSet.add(member.finding_id);
+      }
+    }
+    allClusters.push({
+      canonical_finding_id: canonicalId,
+      canonical_title: canonical?.title ?? "",
+      member_count: orderedMembers.length,
+      has_conflict: conflict.dimensions.length > 0,
+      conflict_dimensions: conflict.dimensions,
+      has_opposing_verdict: conflict.hasOpposingVerdict,
+      apply_blocked: applyBlocked,
+      members: orderedMembers,
+    });
+  }
+  allClusters.sort(
+    (left, right) => right.member_count - left.member_count || left.canonical_finding_id.localeCompare(right.canonical_finding_id),
+  );
+
+  // 含相反验证/处置结论的冲突簇在 apply 时保持原归属，绝不进入变更集或折叠任一成员。
+  const changes: ReclusterChangeView[] = [];
+  let canonicalCount = 0;
+  const effectiveClusterKeys = new Set<string>();
+  for (const assignment of computed.assignments) {
+    const record = recordById.get(assignment.findingId);
+    if (!record) continue;
     const prev = existingById.get(record.id);
+    if (skippedSet.has(record.id)) {
+      if (!prev || prev.isCanonical) canonicalCount += 1;
+      effectiveClusterKeys.add(
+        prev?.dedupeClusterId
+          ? `existing:${prev.dedupeClusterId}`
+          : prev?.canonicalFindingId
+            ? `existing-canonical:${prev.canonicalFindingId}`
+            : `unclustered:${record.id}`,
+      );
+      continue;
+    }
+    if (assignment.isCanonical) canonicalCount += 1;
+    effectiveClusterKeys.add(`computed:${assignment.canonicalFindingId}`);
     if (
       !prev
       || prev.canonicalFindingId !== assignment.canonicalFindingId
@@ -243,28 +304,6 @@ export function buildReclusterPlan(input: {
     }
   }
 
-  const allClusters: ReclusterClusterView[] = [];
-  for (const [canonicalId, members] of membersByCanonical.entries()) {
-    const canonical = recordById.get(canonicalId);
-    const orderedMembers = [...members].sort((left, right) => {
-      if (left.is_canonical !== right.is_canonical) return left.is_canonical ? -1 : 1;
-      return left.finding_id.localeCompare(right.finding_id);
-    });
-    const conflict = detectClusterConflict(canonicalId, orderedMembers);
-    allClusters.push({
-      canonical_finding_id: canonicalId,
-      canonical_title: canonical?.title ?? "",
-      member_count: orderedMembers.length,
-      has_conflict: conflict.dimensions.length > 0,
-      conflict_dimensions: conflict.dimensions,
-      has_opposing_verdict: conflict.hasOpposingVerdict,
-      members: orderedMembers,
-    });
-  }
-  allClusters.sort(
-    (left, right) => right.member_count - left.member_count || left.canonical_finding_id.localeCompare(right.canonical_finding_id),
-  );
-
   const duplicateClusters = allClusters.filter((cluster) => cluster.member_count > 1);
   const conflicts: ReclusterConflictView[] = duplicateClusters
     .filter((cluster) => cluster.has_conflict)
@@ -274,14 +313,17 @@ export function buildReclusterPlan(input: {
       member_count: cluster.member_count,
       conflict_dimensions: cluster.conflict_dimensions,
       has_opposing_verdict: cluster.has_opposing_verdict,
+      apply_blocked: cluster.apply_blocked,
       members: cluster.members,
     }));
 
-  const canonicalCount = computed.anchors.length;
+  const skippedFindingIds = [...skippedSet].sort((left, right) => left.localeCompare(right));
+  const opposingVerdictClusterCount = conflicts.filter((item) => item.has_opposing_verdict).length;
   const duplicateCount = computed.assignments.length - canonicalCount;
 
   return {
     computed,
+    skippedFindingIds,
     report: {
       status: "succeeded",
       project_id: input.projectId,
@@ -293,16 +335,19 @@ export function buildReclusterPlan(input: {
         total_findings: computed.assignments.length,
         canonical_count: canonicalCount,
         duplicate_count: duplicateCount,
-        cluster_count: allClusters.length,
+        cluster_count: effectiveClusterKeys.size,
         duplicate_cluster_count: duplicateClusters.length,
         changed_count: changes.length,
         conflict_cluster_count: conflicts.length,
-        opposing_verdict_cluster_count: conflicts.filter((item) => item.has_opposing_verdict).length,
+        opposing_verdict_cluster_count: opposingVerdictClusterCount,
+        skipped_opposing_verdict_cluster_count: opposingVerdictClusterCount,
+        skipped_opposing_verdict_finding_count: skippedFindingIds.length,
       },
       duplicate_clusters: duplicateClusters,
       ...(input.includeSingletons ? { clusters: allClusters } : {}),
       changes,
       conflicts,
+      skipped_finding_ids: skippedFindingIds,
     },
   };
 }
@@ -402,7 +447,7 @@ export async function reclusterProjectFindings(
 
     const records = findingRows.map(mapFindingRow);
     const existing = researchRows.map(mapExistingRow);
-    const { report, computed } = buildReclusterPlan({
+    const { report, computed, skippedFindingIds } = buildReclusterPlan({
       projectId: options.projectId,
       records,
       existing,
@@ -416,6 +461,10 @@ export async function reclusterProjectFindings(
     if (dryRun || records.length === 0) {
       return report;
     }
+
+    const skippedSet = new Set(skippedFindingIds);
+    const applicableAssignments = computed.assignments.filter((item) => !skippedSet.has(item.findingId));
+    const applicablePriorities = computed.priorities.filter((item) => !skippedSet.has(item.findingId));
 
     const runId = randomUUID();
     const runCanvasId = records[records.length - 1]!.canvasId;
@@ -436,11 +485,12 @@ export async function reclusterProjectFindings(
           mode: "recluster",
           dry_run: false,
           total_findings: records.length,
+          skipped_opposing_verdict_finding_count: skippedFindingIds.length,
         } as never,
       })}`;
 
     const clusterIdByCanonical = new Map<string, string>();
-    for (const assignment of computed.assignments) {
+    for (const assignment of applicableAssignments) {
       let clusterId = clusterIdByCanonical.get(assignment.canonicalFindingId);
       if (!clusterId) {
         const [existingCluster] = await tx<{ id: string }[]>`
@@ -493,7 +543,7 @@ export async function reclusterProjectFindings(
           updated_at = now()`;
     }
 
-    for (const priority of computed.priorities) {
+    for (const priority of applicablePriorities) {
       await tx`
         UPDATE finding_research SET
           priority_score = ${priority.score},
@@ -518,7 +568,8 @@ export async function reclusterProjectFindings(
         result_json = ${tx.json({
           mode: "recluster",
           summary: report.summary,
-          processed_ids: computed.assignments.map((item) => item.findingId),
+          processed_ids: applicableAssignments.map((item) => item.findingId),
+          skipped_finding_ids: skippedFindingIds,
         } as never)},
         error = NULL,
         finished_at = now()
