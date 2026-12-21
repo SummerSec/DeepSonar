@@ -23,6 +23,7 @@ import { selectCredentialSnapshotModel } from "../role-runtime-snapshot/credenti
 import type { AgentRuntimeSnapshot } from "../role-runtime-snapshot/index.js";
 import type { RoleRuntimeSnapshotTransaction } from "../role-runtime-snapshot/ports.js";
 import { resolveEffectiveSandboxLimits } from "../role-runtime-snapshot/sandbox-limits.js";
+import { emptyIsolatedSharedAssetsSnapshot } from "../shared-assets/job-selection.js";
 
 const type = NATIVE_PLATFORM_STATUS_SUMMARY;
 const bodySchema = z.strictObject({
@@ -78,7 +79,8 @@ async function freezeSnapshot(tx: typeof sql, projectId: string): Promise<AgentR
     platform_tools: [], context_window_tokens: null, settings_config_json: {}, config_files: [], pi_extensions: [],
     role_config_id: null, role_config_version: null, runtime_image_key: image.image_key, runtime_image: image,
     sandbox_limits: resolveEffectiveSandboxLimits(undefined, config.runtime.sandboxLimits),
-    network_policy: { allow_egress: false }, shared_assets: [], shared_assets_isolation_mode: "system_asset_free",
+    network_policy: { allow_egress: false },
+    ...emptyIsolatedSharedAssetsSnapshot("system_asset_free"),
   };
 }
 

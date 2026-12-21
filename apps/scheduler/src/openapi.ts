@@ -5,8 +5,8 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
-import { assetCorrection, assetDetails, assetDirectory, assetPolicyResponses, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
-import { HumanRequestGuidance, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody } from "@deepsonar/shared-types";
+import { assetCorrection, assetDelete, assetDetails, assetDirectory, assetPolicyResponses, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
+import { HumanRequestGuidance, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody } from "@deepsonar/shared-types";
 import { PlanGoalReviewBinding } from "./domains/plan-protocol/criterion-model.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1058,7 +1058,7 @@ const OPS: Op[] = [
   { method: "patch", path: "/shared-assets/{id}", summary: "编辑共享资产正文或说明", scope: "assets:write", tags: ["Shared Assets"], ...assetUpdate },
   { method: "patch", path: "/shared-assets/{id}/classification", summary: "更正当前版本分类", scope: "assets:write", tags: ["Shared Assets"], ...assetCorrection },
   { method: "post", path: "/shared-assets/{id}/versions", summary: "上传共享资产新版本", scope: "assets:write", tags: ["Shared Assets"], ...assetVersion },
-  { method: "delete", path: "/shared-assets/{id}", summary: "删除共享资产（拒绝隔离资产，存在历史 Job/消息引用时转为归档）", scope: "assets:write", tags: ["Shared Assets"] },
+  { method: "delete", path: "/shared-assets/{id}", summary: "删除共享资产（拒绝隔离资产，存在历史 Job/消息引用时转为归档）", scope: "assets:write", tags: ["Shared Assets"], ...assetDelete },
   { method: "get", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots", summary: "Canvas 只读工作区快照清单（#1512）", scope: "assets:read", tags: ["Shared Assets"] },
   { method: "post", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots", summary: "发布 Canvas 只读工作区快照（source_baseline / build_and_index_cache / analysis_context，tar.gz 持久化前硬拒凭据与路径逃逸）", scope: "assets:write", tags: ["Shared Assets"], bodyContentType: "application/gzip", body: { type: "string", format: "binary" } },
   { method: "get", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}", summary: "查看 Canvas 工作区快照元数据", scope: "assets:read", tags: ["Shared Assets"] },
@@ -1086,10 +1086,13 @@ const OPS: Op[] = [
         } } },
       },
       "409": {
-        description: "必要契约条件阻塞或既有任务/配置冲突；task_contract_blocked 时未创建任务",
+        description: "必要契约条件阻塞、shared_asset_inputs 提交前升版冲突（shared_asset_input_superseded，需用户确认且保留草稿）或既有任务/配置冲突；未创建任务",
         content: { "application/json": { schema: {
           type: "object", properties: {
             error: { type: "string" }, error_code: { type: "string" },
+            requires_user_confirmation: { type: "boolean" },
+            preserve_draft: { type: "boolean" },
+            shared_asset_input_errors: { type: "array", items: { type: "object" } },
             task_contract_warnings: TaskContractFeedbackListSchema,
             task_contract_blockers: TaskContractFeedbackListSchema,
           },
@@ -1137,6 +1140,10 @@ const OPS: Op[] = [
           type: "string",
           format: "date-time",
           description: "定时开始（ISO-8601）；到点前 Job 保持 pending。与 schedule_beijing_8am 同时给出时以本字段为准",
+        },
+        shared_asset_inputs: {
+          ...z.toJSONSchema(SharedAssetInputsList, { target: "openapi-3.0", io: "input" }),
+          description: "可选精确共享资产版本引用数组（上限见 MAX_SHARED_ASSET_INPUTS，每项为 version_id + 64 位小写 content_sha256）；Hub 保持 catalog_readonly 零挂载，提供时冻结到画布并透传给实际执行 Worker 作为初始交付，省略时执行 Worker 默认零初始挂载并按需调用 request_shared_asset 补取。提交前若所选文件已升版，返回 409 shared_asset_input_superseded 且不静默替换。",
         },
         schedule_beijing_8am: {
           type: "boolean",
@@ -1732,6 +1739,10 @@ const OPS: Op[] = [
         shell_command_timeout_sec: { type: "integer", minimum: 10, maximum: 10800, description: "本 Job 单条 Shell 命令超时（秒，10–10800）；仅作用于受治理 CLI 的 bash/shell 命令，不覆盖文件读写、MCP 或子代理调用。" },
         max_requests: { type: "integer", minimum: 0, description: "本 Job Token 请求上限；0 不限制。" },
         pty_continuation: { type: "string", enum: ["checkpoint_once"], description: "真实管理员用户在创建期显式授权一次 PTY 续做。固定只读摘要必须提供该字段。冻结快照须使用当前注册的 Pi 或 Claude Code 持久会话适配器，且共享资产数组为空。其他离线候选仅记录许可。旧效果保持禁止重放。" },
+        shared_asset_inputs: {
+          ...z.toJSONSchema(SharedAssetInputsList, { target: "openapi-3.0", io: "input" }),
+          description: "可选精确共享资产版本引用数组（最多 50 项，version_id + content_sha256）；服务端按当前授权活跃范围核验去重并标记为初始交付，越权不披露存在性，升版冲突返回 409 shared_asset_input_superseded。",
+        },
       },
     },
     responses: {

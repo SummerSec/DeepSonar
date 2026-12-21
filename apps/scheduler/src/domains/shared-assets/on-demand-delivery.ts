@@ -33,6 +33,7 @@ import type {
   SharedAssetSelection,
 } from "./application.js";
 import { SHARED_ASSETS_READONLY_ROOT } from "./catalog.js";
+import { SELECTION_POLICY_VERSION } from "./selection-policy.js";
 
 export const SHARED_ASSET_DELIVER_EFFECT_KIND = "shared_asset_deliver" as const;
 
@@ -403,12 +404,14 @@ export function applyIndependentVerifySharedAssetPolicy(
       shared_assets_revision: undefined,
       shared_assets_isolation_mode: mode,
       shared_assets_policy: {
+        policy_version: snapshot.shared_assets_policy?.policy_version ?? SELECTION_POLICY_VERSION,
         isolation_mode: mode,
         can_list_catalog: false,
         can_request_assets: false,
         allow_initial_delivery: false,
         expose_prompt_hint: false,
         initial_delivery_version_ids: [],
+        explicitly_associated_version_ids: [],
       },
     };
   }
@@ -450,7 +453,9 @@ export function applyIndependentVerifySharedAssetPolicy(
   }
 
   const candidates = Array.isArray(snapshot.shared_assets) ? snapshot.shared_assets : [];
-  const approved: SharedAssetSelection[] = [];
+  const preFilteredIndependent = snapshot.shared_assets_policy?.isolation_mode === "independent_review";
+  const finalAssets: SharedAssetSelection[] = [];
+  const approvedInitialIds: string[] = [];
   const seenVersionIds = new Set<string>();
   for (const candidate of candidates) {
     const versionKey = candidate.version_id.toLowerCase();
@@ -468,27 +473,42 @@ export function applyIndependentVerifySharedAssetPolicy(
       || approvedMountPaths.has(candidate.mount_path)
       || approvedSharedKeys.has(candidate.key)
       || (relativeMountKey !== null && approvedSharedKeys.has(relativeMountKey));
-    if (!isApproved) continue;
-    seenVersionIds.add(versionKey);
-    approved.push({
-      ...candidate,
-      initial_delivery: true,
-      delivery_mode: "delivered",
-    });
+    if (isApproved) {
+      seenVersionIds.add(versionKey);
+      approvedInitialIds.push(candidate.version_id);
+      finalAssets.push({
+        ...candidate,
+        initial_delivery: true,
+        delivery_mode: "delivered",
+      });
+    } else if (preFilteredIndependent) {
+      seenVersionIds.add(versionKey);
+      finalAssets.push({
+        ...candidate,
+        initial_delivery: false,
+        delivery_mode: "candidate",
+      });
+    }
   }
 
   return {
     ...snapshot,
-    shared_assets: approved,
-    shared_assets_revision: computeSharedAssetSelectionRevision(approved),
+    shared_assets: finalAssets,
+    shared_assets_revision: preFilteredIndependent && approvedInitialIds.length === 0 && snapshot.shared_assets_revision
+      ? snapshot.shared_assets_revision
+      : computeSharedAssetSelectionRevision(finalAssets),
     shared_assets_isolation_mode: "independent_review",
     shared_assets_policy: {
+      policy_version: snapshot.shared_assets_policy?.policy_version ?? SELECTION_POLICY_VERSION,
       isolation_mode: "independent_review",
-      can_list_catalog: false,
+      can_list_catalog: preFilteredIndependent ? snapshot.shared_assets_policy!.can_list_catalog : false,
       can_request_assets: false,
-      allow_initial_delivery: approved.length > 0,
-      expose_prompt_hint: approved.length > 0,
-      initial_delivery_version_ids: approved.map((item) => item.version_id),
+      allow_initial_delivery: approvedInitialIds.length > 0,
+      expose_prompt_hint: preFilteredIndependent
+        ? snapshot.shared_assets_policy!.expose_prompt_hint || approvedInitialIds.length > 0
+        : approvedInitialIds.length > 0,
+      initial_delivery_version_ids: approvedInitialIds,
+      explicitly_associated_version_ids: snapshot.shared_assets_policy?.explicitly_associated_version_ids ?? [],
     },
   };
 }

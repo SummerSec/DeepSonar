@@ -3,7 +3,7 @@ import { inspectGatewayRequestBudget, ensureGatewayRequestBudget, GatewayRequest
 import { readRepairRequeueAdmission } from "../job-control/repair-admission.js";
 import { admitRepairGeneration } from "../job-attempt/repair-generation.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { DeviceRequirement, FindingProtocolConfig, RuntimeProfileOverridePayload, TaskContract, normalizeTaskContract, taskContractWarnings } from "@deepsonar/shared-types";
+import { DeviceRequirement, FindingProtocolConfig, RuntimeProfileOverridePayload, SharedAssetInputsList, TaskContract, normalizeTaskContract, taskContractWarnings } from "@deepsonar/shared-types";
 import { z } from "zod";
 import { audit, recordDurableAudit } from "../../audit.js";
 import { freezeJobRuntimeConfiguration } from "../../job-runtime-freeze.js";
@@ -47,7 +47,7 @@ import {
   releaseDeviceLeasesForJobQuietly,
 } from "../device/index.js";
 import { freezeSnapshotEnvironment } from "../../snapshot-environment.js";
-import { recordJobSharedAssets } from "../shared-assets/index.js";
+import { recordJobSharedAssets, SharedAssetInputValidationError } from "../shared-assets/index.js";
 import { runtimeImageHttpError } from "../../runtime-images.js";
 import { projectJobProviderFields, projectJobSnapshot } from "../credential/projection.js";
 import {
@@ -130,6 +130,8 @@ const CreateTaskBody = z.object({
    * (#887).
    */
   plan_objective: PlanObjectivePatch.optional(),
+  /** 可选精确共享资产版本引用（用户从项目数据页或表单显式指定，不增加必填步骤）。 */
+  shared_asset_inputs: SharedAssetInputsList.optional(),
 }).strict();
 const TriggerTaskBody = z.object({
   event_id: z.string().trim().min(1).max(200),
@@ -476,13 +478,21 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       return reply.code(400).send({ error: error instanceof Error ? error.message : String(error) });
     }
 
+    const explicitAssetInputs = body.shared_asset_inputs?.length
+      ? body.shared_asset_inputs.map((item) => ({
+          version_id: item.version_id,
+          content_sha256: item.content_sha256.toLowerCase(),
+          source: "explicit_user_input" as const,
+        }))
+      : undefined;
+
     try {
       const initialSnapshot = await resolveAgentSnapshotForJob(
         sql,
         id,
         "hub_reason",
         body.kind === "compose" ? body.seed_finding_ids ?? [] : [],
-        { runtimeProfile: body.runtime_profile ?? null },
+        { runtimeProfile: body.runtime_profile ?? null, sharedAssetInputs: explicitAssetInputs },
       );
       const blockers = taskContract ? taskContractRuntimeBlockers(taskContract, initialSnapshot, taskAllowEgress) : [];
       if (blockers.length) return reply.code(409).send({
@@ -490,6 +500,9 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
         task_contract_warnings: warnings, task_contract_blockers: blockers,
       });
     } catch (error) {
+      if (error instanceof SharedAssetInputValidationError) {
+        return reply.code(error.httpStatus).send(error.toResponseBody());
+      }
       if (isSnapshotUnresolvableError(error)) {
         return reply.code(409).send(currentSnapshotUnresolvableBody(error));
       }
@@ -533,6 +546,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
             ? { target_environment: inheritedEnvironment }
             : {}),
         ...(body.runtime_profile !== undefined ? { runtime_profile: body.runtime_profile } : {}),
+        ...(explicitAssetInputs ? { shared_asset_inputs: explicitAssetInputs.map(({ version_id, content_sha256 }) => ({ version_id, content_sha256 })) } : {}),
         ...(schedule ? { schedule } : {}),
       } satisfies Record<string, unknown>;
       // Canvas, root, frozen inputs and initial Job commit together. Admission failures roll everything back.
@@ -540,6 +554,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
         projectId: id,
         type: "hub_reason",
         runtimeProfile: body.runtime_profile ?? null,
+        sharedAssetInputs: explicitAssetInputs,
         payload: {
           title: body.title,
           content: body.content,
@@ -556,6 +571,9 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
         initialPlanObjective: body.plan_objective,
       });
     } catch (error) {
+      if (error instanceof SharedAssetInputValidationError) {
+        return reply.code(error.httpStatus).send(error.toResponseBody());
+      }
       if (error instanceof DeviceNotAuthorizedError) {
         return reply.code(409).send({ error: error.message, error_code: "device_not_authorized" });
       }
@@ -594,6 +612,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
         scheduled_start_at: schedule?.start_at ?? null,
         kind: body.kind,
         seed_finding_ids: frozenSeedIds,
+        shared_asset_input_count: explicitAssetInputs?.length ?? 0,
       },
     });
     return reply.code(201).send({
@@ -1404,6 +1423,12 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       if (seedFindings.length > 0) {
         payload.related_finding_ids = seedFindings.map((seed) => seed.id);
       }
+      const retrySharedAssetInputsParsed = retryTarget.shared_asset_inputs !== undefined
+        ? SharedAssetInputsList.safeParse(retryTarget.shared_asset_inputs)
+        : null;
+      const retrySharedAssetInputs = retrySharedAssetInputsParsed?.success && retrySharedAssetInputsParsed.data.length > 0
+        ? retrySharedAssetInputsParsed.data.map((item) => ({ ...item, source: "explicit_user_input" as const }))
+        : undefined;
       let snapshot = await freezeSnapshotDeviceRequirement(
         // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
         tx as unknown as typeof sql,
@@ -1419,7 +1444,10 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
             projectId,
             "hub_reason",
             seedFindings.map((seed) => seed.id),
-            { runtimeProfile: (retryTarget.runtime_profile ?? null) as RuntimeProfileOverridePayload | null },
+            {
+              runtimeProfile: (retryTarget.runtime_profile ?? null) as RuntimeProfileOverridePayload | null,
+              sharedAssetInputs: retrySharedAssetInputs,
+            },
           ),
         ),
       );
@@ -1505,6 +1533,9 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       return { job: hubJob, reason: undefined };
       });
     } catch (error) {
+      if (error instanceof SharedAssetInputValidationError) {
+        return reply.code(error.httpStatus).send(error.toResponseBody());
+      }
       if (error instanceof TaskSeedInputError) {
         return reply.code(409).send({ error: error.message, error_code: "COMPOSE_SEEDS_STALE" });
       }

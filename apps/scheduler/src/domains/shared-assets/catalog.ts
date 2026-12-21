@@ -12,7 +12,7 @@ export const SHARED_ASSET_ACCESS_GUIDE = {
   mode: "on_demand_readonly" as const,
   how: "list_then_request_or_read_delivered",
   note:
-    "Static catalog.json lists ONLY initial delivered files at generated_at. Call list_shared_assets for the full authorized candidate list and live delivery status. When authorized, call request_shared_asset with exact (version_id, content_sha256) to deliver a candidate into the read-only mount; open read_path only for confirmed delivered entries, or copy into /workspace for edits.",
+    "Static catalog.json lists ONLY initially delivered read-only files materialized at generated_at (never the full candidate set). Call list_shared_assets to browse authorized candidates with classification/preference ranking and live delivery status; when authorized, call request_shared_asset with exact (version_id, content_sha256) to deliver a candidate into the read-only mount. Only confirmed delivered items include read_path; open read_path with normal Read/cat tools, or copy into /workspace for edits.",
   copy_hint: "cp <read_path> /workspace/<name>",
   forbid: [
     `Do not modify files under ${SHARED_ASSETS_READONLY_ROOT}`,
@@ -38,6 +38,9 @@ export interface JobSharedAssetCatalogEntry {
   labels?: Record<string, string>;
   updated_at?: string | null;
   delivered: true;
+  classification?: Record<string, unknown>;
+  initial_delivery?: boolean;
+  delivery_mode?: "delivered";
   mount_path: string;
   /** Alias of mount_path for confirmed delivered entries only. */
   read_path: string;
@@ -46,6 +49,7 @@ export interface JobSharedAssetCatalogEntry {
 
 export interface JobSharedAssetCatalog {
   version: 1;
+  scope: "initial_delivery_only";
   delivery_mode: "on_demand_readonly";
   generated_at: string;
   revision: string | null;
@@ -58,7 +62,10 @@ export interface JobSharedAssetCatalog {
   assets: JobSharedAssetCatalogEntry[];
 }
 
-/** Strip host-only fields (blob_uri) and emit ONLY initial delivered entries with explicit generated_at. */
+/**
+ * 构造静态只读目录副本：严格剥离宿主私有字段（blob_uri 等），
+ * 且仅保留初始已交付文件，绝不向沙箱静态目录写入未交付候选全集（ADR-0033 §3.2）。
+ */
 export function buildJobSharedAssetCatalog(input: {
   revision?: string | null;
   /** Initial delivered files ONLY — never pass undelivered candidates. */
@@ -66,10 +73,21 @@ export function buildJobSharedAssetCatalog(input: {
   candidateCount?: number;
   generatedAt?: string;
   onDemandEnabled?: boolean;
+  /** 默认 true：自动剔除 delivered===false、initial_delivery===false 或 delivery_mode==='candidate' 的未交付候选。 */
+  initialDeliveryOnly?: boolean;
 }): JobSharedAssetCatalog {
-  const deliveredAssets = input.assets.filter((raw) => raw.delivered !== false);
-  const assets: JobSharedAssetCatalogEntry[] = deliveredAssets.map((raw) => {
-    const { blob_uri: _blobUri, ...rest } = raw;
+  const initialOnly = input.initialDeliveryOnly !== false;
+  const filtered = initialOnly
+    ? input.assets.filter((raw) => raw.delivered !== false && raw.initial_delivery !== false && raw.delivery_mode !== "candidate")
+    : input.assets;
+  const assets: JobSharedAssetCatalogEntry[] = filtered.map((raw) => {
+    const {
+      blob_uri: _blobUri,
+      storage_path: _storagePath,
+      host_path: _hostPath,
+      credentials: _credentials,
+      ...rest
+    } = raw;
     const mountPath = typeof rest.mount_path === "string" && rest.mount_path
       ? rest.mount_path
       : `${SHARED_ASSETS_READONLY_ROOT}/unknown`;
@@ -98,6 +116,8 @@ export function buildJobSharedAssetCatalog(input: {
       ...(summary ? { summary } : {}),
       ...(updatedAt ? { updated_at: updatedAt } : {}),
       delivered: true as const,
+      initial_delivery: true,
+      delivery_mode: "delivered" as const,
       mount_path: mountPath,
       read_path: mountPath,
     } as JobSharedAssetCatalogEntry;
@@ -107,6 +127,7 @@ export function buildJobSharedAssetCatalog(input: {
     : assets.length;
   return {
     version: 1,
+    scope: "initial_delivery_only",
     delivery_mode: "on_demand_readonly",
     generated_at: input.generatedAt ?? new Date().toISOString(),
     revision: input.revision ?? null,

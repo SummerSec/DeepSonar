@@ -352,33 +352,55 @@ async function checkRequiredSharedAssets(
   db: typeof sql,
   projectId: string,
   precondition: Extract<AutomationPrecondition, { kind: "required_shared_assets" }>,
-): Promise<{ ok: true } | { ok: false; missing: string[] }> {
+): Promise<
+  | { ok: true; inputs: Array<{ version_id: string; content_sha256: string; source: "contract_required" }> }
+  | { ok: false; missing: string[] }
+> {
   const missing: string[] = [];
+  const byVersion = new Map<string, { version_id: string; content_sha256: string; source: "contract_required" }>();
   if (precondition.logical_keys.length > 0) {
-    const rows = await db<{ logical_key: string }[]>`
-      SELECT logical_key FROM shared_assets
-      WHERE project_id = ${projectId}
-        AND scope_type = 'project'
-        AND status = 'active'
-        AND logical_key = ANY(${precondition.logical_keys}::text[])`;
+    const rows = await db<Array<{ logical_key: string; version_id: string; content_sha256: string }>>`
+      SELECT a.logical_key, v.id::text AS version_id, v.content_sha256
+      FROM shared_assets a
+      JOIN shared_asset_versions v ON v.asset_id = a.id AND v.version = a.current_version
+      WHERE a.project_id = ${projectId}
+        AND a.scope_type = 'project'
+        AND a.status = 'active'
+        AND a.logical_key = ANY(${precondition.logical_keys}::text[])`;
     const found = new Set(rows.map((r) => String(r.logical_key)));
+    for (const r of rows) {
+      byVersion.set(String(r.version_id), {
+        version_id: String(r.version_id),
+        content_sha256: String(r.content_sha256).toLowerCase(),
+        source: "contract_required",
+      });
+    }
     for (const key of precondition.logical_keys) {
       if (!found.has(key)) missing.push(`key:${key}`);
     }
   }
   if (precondition.asset_ids.length > 0) {
     const lowerIds = precondition.asset_ids.map((id) => id.toLowerCase());
-    const rows = await db<{ id: string }[]>`
-      SELECT id::text AS id FROM shared_assets
-      WHERE project_id = ${projectId}
-        AND status = 'active'
-        AND id = ANY(${lowerIds}::uuid[])`;
+    const rows = await db<Array<{ id: string; version_id: string; content_sha256: string }>>`
+      SELECT a.id::text AS id, v.id::text AS version_id, v.content_sha256
+      FROM shared_assets a
+      JOIN shared_asset_versions v ON v.asset_id = a.id AND v.version = a.current_version
+      WHERE a.project_id = ${projectId}
+        AND a.status = 'active'
+        AND a.id = ANY(${lowerIds}::uuid[])`;
     const found = new Set(rows.map((r) => String(r.id).toLowerCase()));
+    for (const r of rows) {
+      byVersion.set(String(r.version_id), {
+        version_id: String(r.version_id),
+        content_sha256: String(r.content_sha256).toLowerCase(),
+        source: "contract_required",
+      });
+    }
     for (const id of lowerIds) {
       if (!found.has(id)) missing.push(`asset:${id}`);
     }
   }
-  return missing.length === 0 ? { ok: true } : { ok: false, missing };
+  return missing.length === 0 ? { ok: true, inputs: [...byVersion.values()] } : { ok: false, missing };
 }
 
 async function insertNonCreatedReceipt(
@@ -772,6 +794,7 @@ export async function evaluateAndDispatchRule(
   }
   const precondition: AutomationPrecondition | null = preconditionParsed?.success ? preconditionParsed.data : null;
 
+  let probeRequiredAssetInputs: Array<{ version_id: string; content_sha256: string; source: "contract_required" }> = [];
   if (precondition?.kind === "external_probe") {
     const probeFn = hooks.externalProbe ?? defaultExternalPreconditionProbe;
     const probeResult = await probeFn({
@@ -801,6 +824,7 @@ export async function evaluateAndDispatchRule(
       await advanceRuleScheduleWatermark(db, rule.id, effectiveCtx.advanceSchedule);
       return { receipt, canvasId: null, jobId: null, idempotentReplay: false };
     }
+    probeRequiredAssetInputs = assetsCheck.inputs;
   }
 
   // Real-time project, authorization, runtime image & budget re-verification OUTSIDE tx.
@@ -868,7 +892,10 @@ export async function evaluateAndDispatchRule(
       rule.project_id,
       "hub_reason",
       [],
-      { runtimeProfile: template.runtime_profile ?? null },
+      {
+        runtimeProfile: template.runtime_profile ?? null,
+        ...(probeRequiredAssetInputs.length > 0 ? { sharedAssetInputs: probeRequiredAssetInputs } : {}),
+      },
     );
     const runtimeBlockers = taskContractRuntimeBlockers(frozenContract, probeSnapshot, taskAllowEgress);
     if (runtimeBlockers.length > 0) {
@@ -973,6 +1000,7 @@ export async function evaluateAndDispatchRule(
       }
 
       // Re-verify declarative shared asset material precondition inside the locked tx.
+      let txRequiredAssetInputs: Array<{ version_id: string; content_sha256: string; source: "contract_required" }> = [];
       if (precondition?.kind === "required_shared_assets") {
         const inTxCheck = await checkRequiredSharedAssets(tx, lockedRule.project_id, precondition);
         if (!inTxCheck.ok) {
@@ -984,6 +1012,7 @@ export async function evaluateAndDispatchRule(
           await advanceRuleScheduleWatermark(tx, lockedRule.id, effectiveCtx.advanceSchedule);
           return { receipt, canvasId: null, jobId: null, idempotentReplay: false };
         }
+        txRequiredAssetInputs = inTxCheck.inputs;
       }
 
       // Check existing created receipt (dedup / lost-ack replay).
@@ -1119,6 +1148,7 @@ export async function evaluateAndDispatchRule(
             type: "hub_reason",
             ingressKey: `automation:${receiptId}`,
             runtimeProfile: template.runtime_profile ?? null,
+            ...(txRequiredAssetInputs.length > 0 ? { sharedAssetInputs: txRequiredAssetInputs } : {}),
             payload: {
               title,
               content,

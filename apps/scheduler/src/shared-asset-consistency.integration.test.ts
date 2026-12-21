@@ -257,27 +257,85 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     assert.equal(read.mock.callCount(), 0);
   });
 
-  await t.test("说明和分类更正也必须等候先到的撤权事务，拒绝后不泄露版本", async () => {
+  async function writerWaiting(tx: import("postgres").ISql) {
+    for (let n = 0; n < 100; n++) {
+      const [waiting] = await tx`SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+        AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`;
+      if (waiting) return true;
+      await delay(20);
+    }
+    return false;
+  }
+
+  await t.test("正文换版先持锁，已提交的旧删除确认不能删除新版，重新确认才可删除", async () => {
+    const asset = await upload("删除确认.txt", "原稿");
+    const id = String(asset.id), url = `/shared-assets/${id}`;
+    const remove = (version: string) => app.inject({ method: "DELETE", url, headers: { "x-expected-version-id": version } }).then(res => res);
+    let pending!: ReturnType<typeof remove>;
+    let blocked = false;
+    const updated = await updateSharedAsset({
+      id, actor: "编辑者", content: "第二稿", expectedVersion: 1, expectedMetadataEtag: String(asset.metadata_etag),
+      onBeforeCommit: async tx => {
+        pending = remove(String(asset.version_id));
+        blocked = await writerWaiting(tx);
+      },
+    });
+    const stale = await pending;
+    assert.ok(blocked);
+    assert.equal(stale.statusCode, 409, stale.payload);
+    assert.deepEqual(stale.json(), { error: "asset_version_conflict" });
+    assert.equal((await app.inject({ method: "GET", url: url + "/content" })).payload, "第二稿");
+    const audit = () => sql`SELECT before_json,after_json FROM audit_logs WHERE resource_id=${id} AND action='shared_asset.delete' AND result='ok'`;
+    assert.equal((await audit()).length, 0);
+    const receipt = await remove(String(updated.version_id));
+    assert.equal(receipt.statusCode, 200, receipt.payload);
+    assert.deepEqual(receipt.json(), { id, version_id: updated.version_id, deleted: true, mode: "deleted", reason: null });
+    const rows = await audit();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].before_json.version_id, updated.version_id);
+    assert.deepEqual(rows[0].after_json, receipt.json());
+    assert.equal((await app.inject({ method: "GET", url })).statusCode, 404);
+  });
+
+  await t.test("删除需要本文件的版本标识，单改说明和分类不使正文确认过期", async () => {
+    const asset = await upload("核对确认.txt", "确认原件");
+    const id = String(asset.id), url = `/shared-assets/${id}`;
+    const remove = (version?: string) => app.inject({ method: "DELETE", url,
+      headers: version ? { "x-expected-version-id": version } : {} });
+    for (const value of [undefined, "1"]) assert.equal((await remove(value)).statusCode, 400);
+    const [untouched] = await sql`SELECT status, current_version FROM shared_assets WHERE id=${id}`;
+    assert.equal(untouched.status, "active");
+    assert.equal(Number(untouched.current_version), 1);
+    assert.equal((await sql`SELECT id FROM audit_logs WHERE resource_id=${id} AND action='shared_asset.delete'`).length, 0);
+    const foreign = await remove(String(row.version_id));
+    assert.equal(foreign.statusCode, 409);
+    assert.deepEqual(foreign.json(), { error: "asset_version_conflict" });
+    await updateSharedAsset({ id, expectedVersion: 1, expectedMetadataEtag: String(asset.metadata_etag), actor: "编辑者", summary: "补充说明" });
+    const edit = await app.inject({ method: "PATCH", url: url + "/classification", payload: {
+      version_id: asset.version_id, expected_classification_revision: 1, classification_changes: { kinds: { add: ["document"], remove: [] } },
+    } });
+    assert.equal(edit.statusCode, 200, edit.payload);
+    const result = await remove(String(asset.version_id));
+    assert.equal(result.statusCode, 200, result.payload);
+    assert.equal(result.json().version_id, asset.version_id);
+  });
+
+  await t.test("说明、分类更正和删除都必须等候先到的撤权事务，拒绝后不泄露版本", async () => {
     const asset = await upload("授权检查.txt", "说明原件", true);
     const root = `/shared-assets/${asset.id}`;
     const requests = [
-      { url: root, payload: { expected_version: 1, expected_metadata_etag: asset.metadata_etag, summary: "拟更改" } },
-      { url: root + "/classification", payload: { version_id: String(asset.version_id), expected_classification_revision: 1,
+      { method: "PATCH", url: root, payload: { expected_version: 1, expected_metadata_etag: asset.metadata_etag, summary: "拟更改" } },
+      { method: "PATCH", url: root + "/classification", payload: { version_id: String(asset.version_id), expected_classification_revision: 1,
         classification_changes: { domains: { add: ["web"], remove: [] } } } },
-    ];
+      { method: "DELETE", url: root, headers: { "x-expected-version-id": String(asset.version_id) } },
+    ] as const;
     for (const request of requests) {
       await sql`UPDATE shared_asset_project_policies SET platform_enabled=true WHERE project_id=${project}`;
       let blocked = false;
       const { pending } = await sql.begin(async tx => {
         await tx`UPDATE shared_asset_project_policies SET platform_enabled=false WHERE project_id=${project}`;
-        const pending = app.inject({ method: "PATCH", ...request }).then(resp => resp);
-        // 同一事务已锁住开关。等被测写入真正进入等待，避免靠固定延时猜提交先后。
-        for (let n = 0; n < 100; n++) {
-          const [waiting] = await tx`SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
-            AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`;
-          if (waiting) { blocked = true; break; }
-          await delay(20);
-        }
+        const pending = app.inject(request).then(resp => resp);
+        blocked = await writerWaiting(tx);
         return { pending };
       });
       const response = await pending;
@@ -288,6 +346,7 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     const [saved] = await sql`SELECT labels_json FROM shared_assets WHERE id=${String(asset.id)}`;
     assert.deepEqual(saved!.labels_json, {});
     assert.equal((await readClassification(sql, String(asset.version_id))).revision, 1);
+    assert.equal((await sql`SELECT id FROM shared_assets WHERE id=${String(asset.id)} AND status='active'`).length, 1);
     assert.equal((await sql`SELECT id FROM audit_logs WHERE resource_id=${String(asset.id)} AND result='ok'`).length, 0);
   });
 
@@ -341,10 +400,10 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     const read = async (query: string) => (await app.inject({ method: "GET", url: path + query })).json();
     const first = await read("&domains=web&domains=mobile");
     assert.equal(first.items.length, 1);
-    assert.deepEqual(first.counts, { exact: 3, suggested: 0, domains: { web: 3, mobile: 2, desktop: 1 },
+    assert.deepEqual(first.counts, { exact: 3, suggested: 0, pending: 0, domains: { web: 3, mobile: 2, desktop: 1 },
       kinds: { document: 3 }, platforms: { macos: 1, ios: 2 } });
     assert.deepEqual((await read("&platforms=ios&domains=web")).counts, {
-      exact: 2, suggested: 0, domains: { mobile: 2, web: 2 }, kinds: { document: 2 }, platforms: { macos: 1, ios: 2 },
+      exact: 2, suggested: 0, pending: 0, domains: { mobile: 2, web: 2 }, kinds: { document: 2 }, platforms: { macos: 1, ios: 2 },
     });
   });
 
@@ -432,6 +491,36 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
           expected.slice(offset, offset + 3));
       }
     }
+  });
+
+  await t.test("旧规则待补算期间停用旧建议，人工更正仍可检索，补算后恢复当前建议", async () => {
+    const manifest = JSON.stringify({ name: "门户", start_url: "/portal", display: "browser" });
+    const file = await upload("旧规则/manifest.json", manifest);
+    const edit = await app.inject({ method: "PATCH", url: `/shared-assets/${file.id}/classification`, payload: {
+      version_id: file.version_id, expected_classification_revision: 1,
+      classification_changes: { domains: { add: ["mobile"], remove: [] } },
+    } });
+    assert.equal(edit.statusCode, 200, edit.payload);
+    await sql`UPDATE shared_asset_version_classifications SET rule_revision=1 WHERE version_id=${String(file.version_id)}`;
+    const read = async (query: string) => (await app.inject({
+      method: "GET", url: `/projects/${project}/shared-assets?query=${encodeURIComponent("旧规则/")}${query}`,
+    })).json();
+    const staleDetail = (await app.inject({ method: "GET", url: `/shared-assets/${file.id}` })).json();
+    assert.equal(staleDetail.classification.pending, true);
+    assert.deepEqual(staleDetail.classification.domains, ["mobile"]);
+    assert.deepEqual(staleDetail.classification.suggestions.domains, []);
+    const staleList = await read("&domains=mobile");
+    assert.equal(staleList.counts.exact, 1);
+    assert.equal(staleList.counts.pending, 1);
+    assert.deepEqual(staleList.items[0].classification.suggestions.domains, []);
+    const staleSuggested = await read("&domains=web&match=suggested");
+    assert.equal(staleSuggested.items.length, 0);
+    assert.equal(staleSuggested.counts.suggested, 0);
+    assert.equal(staleSuggested.counts.pending, 1);
+    assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
+    const restored = await read("&domains=web&match=suggested");
+    assert.deepEqual(restored.items.map((item: { id: string }) => item.id), [file.id]);
+    assert.equal(restored.counts.pending, 0);
   });
 
   await t.test("条件写入落空时返回最新分类修订，不回传调用者提供的旧值", async () => {

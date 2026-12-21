@@ -265,13 +265,87 @@ test("Docker 发布子树挂载规范构造与准入校验：无候选返回 nul
     { kind: "volume_subpath", volumeName: VOL_NAME_1 },
   ));
 
-  // inspect 缺少 Subpath（旧整卷挂载）必须 fail closed
+  // inspect 缺少 Subpath（旧整卷挂载）必须 fail closed（即使 Source 路径含 /published 后缀也不得猜测放行）
   assert.throws(
     () => assertDockerOnDemandContainerMount(
-      { Mounts: [{ Type: "volume", Name: VOL_NAME_1, Destination: SHARED_ASSETS_MOUNT_PATH, RW: false }] },
+      {
+        Mounts: [{
+          Type: "volume",
+          Name: VOL_NAME_1,
+          Source: `/var/lib/docker/volumes/${VOL_NAME_1}/_data/published`,
+          Destination: SHARED_ASSETS_MOUNT_PATH,
+          RW: false,
+        }],
+      },
       { kind: "volume_subpath", volumeName: VOL_NAME_1 },
     ),
     (error: unknown) => error instanceof OnDemandVolumeAdmissionError && error.code === "VOLUME_ROOT_EXPOSED",
+  );
+
+  // Docker Engine 26+/27+ 真实 inspect：顶层 Mounts[] 无 Subpath，仅 HostConfig.Mounts[] 精确唯一匹配时放行
+  const docker26TopMount = {
+    Type: "volume",
+    Name: VOL_NAME_1,
+    Source: `/var/lib/docker/volumes/${VOL_NAME_1}/_data/published`,
+    Destination: SHARED_ASSETS_MOUNT_PATH,
+    Driver: "local",
+    RW: false,
+  };
+  assert.doesNotThrow(() => assertDockerOnDemandContainerMount(
+    {
+      Mounts: [docker26TopMount],
+      HostConfig: {
+        Mounts: [
+          { Type: "bind", Source: "/tmp/other-workspace", Target: "/workspace", ReadOnly: false },
+          {
+            Type: "volume",
+            Source: VOL_NAME_1,
+            Target: SHARED_ASSETS_MOUNT_PATH,
+            ReadOnly: true,
+            VolumeOptions: { Subpath: "published" },
+          },
+        ],
+      },
+    },
+    { kind: "volume_subpath", volumeName: VOL_NAME_1 },
+  ));
+
+  // Docker 26+ HostConfig.Mounts 反例：缺 Subpath / 非只读 / 源卷名不符 / 多条冲突一律 fail closed 抛 VOLUME_ROOT_EXPOSED
+  for (const badHostMounts of [
+    [{ Type: "volume", Source: VOL_NAME_1, Target: SHARED_ASSETS_MOUNT_PATH, ReadOnly: true }],
+    [{ Type: "volume", Source: VOL_NAME_1, Target: SHARED_ASSETS_MOUNT_PATH, ReadOnly: false, VolumeOptions: { Subpath: "published" } }],
+    [{ Type: "volume", Source: onDemandSharedAssetsVolumeName(GEN_2), Target: SHARED_ASSETS_MOUNT_PATH, ReadOnly: true, VolumeOptions: { Subpath: "published" } }],
+    [
+      { Type: "volume", Source: VOL_NAME_1, Target: SHARED_ASSETS_MOUNT_PATH, ReadOnly: true, VolumeOptions: { Subpath: "published" } },
+      { Type: "volume", Source: VOL_NAME_1, Target: "/tmp/extra-mount", ReadOnly: true },
+    ],
+  ]) {
+    assert.throws(
+      () => assertDockerOnDemandContainerMount(
+        { Mounts: [docker26TopMount], HostConfig: { Mounts: badHostMounts } },
+        { kind: "volume_subpath", volumeName: VOL_NAME_1 },
+      ),
+      (error: unknown) => error instanceof OnDemandVolumeAdmissionError && error.code === "VOLUME_ROOT_EXPOSED",
+    );
+  }
+  // HostConfig.Mounts 子路径非法（如 staging）必抛 INVALID_PUBLISHED_SUBPATH
+  assert.throws(
+    () => assertDockerOnDemandContainerMount(
+      {
+        Mounts: [docker26TopMount],
+        HostConfig: {
+          Mounts: [{
+            Type: "volume",
+            Source: VOL_NAME_1,
+            Target: SHARED_ASSETS_MOUNT_PATH,
+            ReadOnly: true,
+            VolumeOptions: { Subpath: "staging" },
+          }],
+        },
+      },
+      { kind: "volume_subpath", volumeName: VOL_NAME_1 },
+    ),
+    (error: unknown) => error instanceof OnDemandVolumeAdmissionError && error.code === "INVALID_PUBLISHED_SUBPATH",
   );
 
   // inspect 可写挂载（RW=true）或额外挂载同一卷必须 fail closed

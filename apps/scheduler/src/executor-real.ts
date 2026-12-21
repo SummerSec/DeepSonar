@@ -8,7 +8,6 @@ import { createCompletionFailureDiagnostics } from "./completion-failure-diagnos
 import { createPiRuntimeRecoveryGuard } from "./pi-runtime-recovery-guard.js";
 import { createSharedAssetPublisher } from "./shared-asset-publish-control.js";
 import { createSharedAssetRequester, createVolumeManagerDeliveryRuntime } from "./shared-asset-request-control.js";
-import { buildSharedAssetExecutorProjection, handleListSharedAssetsOperation } from "./shared-asset-executor-projection.js";
 import { normalizeArchivedReaFact } from "./domains/cli-capability/rea-cli-fact.js";
 import { assertFrozenCliCapabilities } from "./domains/cli-capability/frozen.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -100,7 +99,7 @@ import {
   routeMaterializedProviderFilesThroughGateway,
 } from "./provider-settings.js";
 import { snapshotUpstreamModel } from "./provider-effective-model.js";
-import { SHARED_ASSETS_WORKSPACE_CATALOG } from "./domains/shared-assets/index.js";
+import { buildSharedAssetsRuntimeArtifacts, executeListSharedAssetsForJob, SHARED_ASSETS_WORKSPACE_CATALOG } from "./domains/shared-assets/index.js";
 import { buildWorkspaceSnapshotSandboxExtras, executeAgentPublishWorkspaceSnapshot } from "./domains/workspace-snapshots/index.js";
 import { assertChromeRuntimeEgressAllowed, requireFrozenSnapshotAllowEgress } from "./domains/role-runtime-snapshot/index.js";
 import { createToolCallActivityRecorder } from "./domains/job-lifecycle/tool-call-activity.js";
@@ -1115,8 +1114,8 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
   }
   const workspaceSnapshotExtras = buildWorkspaceSnapshotSandboxExtras(snapshot);
   if (workspaceSnapshotExtras.promptSuffix) initialInput += workspaceSnapshotExtras.promptSuffix;
-  const sharedAssetProjection = buildSharedAssetExecutorProjection(snapshot, { type, payload_json: payload });
-  if (sharedAssetProjection.promptHint) initialInput += `\n\n${sharedAssetProjection.promptHint}`;
+  const sharedAssetsRuntime = buildSharedAssetsRuntimeArtifacts(snapshot, controlToolNames, { type, payload_json: payload });
+  if (sharedAssetsRuntime.promptSuffix) initialInput += `\n\n${sharedAssetsRuntime.promptSuffix}`;
   const compactRetry = readContextWindowCompactRetryMarker(payload);
   let contextWindowCompactMeta: ReturnType<typeof compactPromptForContextWindowRetry> | null = null;
   if (compactRetry) {
@@ -1204,7 +1203,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       digest: snapshot.runtime_image.image_digest,
       registry_channel: snapshot.runtime_image.registry_channel ?? null,
     },
-    shared_assets: sharedAssetProjection.manifestSection,
+    shared_assets: sharedAssetsRuntime.componentManifestSharedAssets,
     semantic_event_transport: controlTransport,
     canvas_update_delivery: "agent_attach_sendMessage",
     interfaces: {
@@ -1224,8 +1223,8 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
     "/workspace/.deepsonar/runtime-manifest.json": JSON.stringify(componentManifest, null, 2),
     ...workspaceSnapshotExtras.files,
   };
-  if (sharedAssetProjection.workspaceCatalog) {
-    workspaceFiles[SHARED_ASSETS_WORKSPACE_CATALOG] = `${JSON.stringify(sharedAssetProjection.workspaceCatalog, null, 2)}\n`;
+  if (sharedAssetsRuntime.workspaceCatalog) {
+    workspaceFiles[SHARED_ASSETS_WORKSPACE_CATALOG] = `${JSON.stringify(sharedAssetsRuntime.workspaceCatalog, null, 2)}\n`;
   }
   for (const file of runtimeConfigFiles) {
     if (file.path.startsWith(".pi/agent/extensions/")) continue;
@@ -1334,7 +1333,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
     capability_pack_id: snapshot.capability_pack?.id ?? null,
     capability_pack_digest: snapshot.capability_pack?.digest ?? null,
     skill_revisions: moduleEvidence.skill_revisions,
-    ...sharedAssetProjection.runtimeEvidenceFields,
+    ...sharedAssetsRuntime.runtimeEvidenceFields,
     context: runtimeContext,
     ...(contextWindowCompactMeta
       ? {
@@ -1629,7 +1628,9 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       });
     }
     if (operation === "list_shared_assets") {
-      return { accepted: true, operation, ...await handleListSharedAssetsOperation({ db: sql, jobId, jobType: type, attemptId, projectId: job.project_id as string, snapshot, rawInput: context.input }) };
+      const input = context.input && typeof context.input === "object" && !Array.isArray(context.input) ? context.input as Record<string, unknown> : {};
+      const findingIds = [...(job.finding_id ? [String(job.finding_id)] : []), ...(Array.isArray(payload.related_finding_ids) ? payload.related_finding_ids.map(String) : [])];
+      return { accepted: true, operation, ...(await executeListSharedAssetsForJob(sql, { jobId, jobType: type, attemptId, projectId: String(job.project_id), findingIds, snapshot, rawInput: input })) };
     }
     if (operation === "request_shared_asset") {
       return { ...await requestSharedAsset(context.input, context.idempotencyKey) };

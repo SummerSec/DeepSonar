@@ -164,10 +164,22 @@ test("ADR-0033 阶段 C：request_shared_asset 按需交付、幂等、RepairFee
       mount_path: `${SHARED_ASSETS_READONLY_ROOT}/${scope}/${key}`,
       finding_id: null,
       origin: "human" as const,
+      classification: {
+        domains: [],
+        kinds: [],
+        platforms: [],
+        suggestions: { domains: [], kinds: [], platforms: [] },
+        revision: 0,
+      },
+      classification_revision: 0,
+      initial_delivery: false,
+      delivery_mode: "candidate" as const,
+      selection_reason: "scope_candidate" as const,
+      selection_basis: ["scope_candidate"] as Array<"scope_candidate">,
     };
   };
 
-  const snapshot: AgentRuntimeSnapshot = {
+  const snapshot = {
     name: "audit",
     role_kind: "role",
     platform_tools: ["list_shared_assets", "request_shared_asset", "emit_fact", "mark_job_done"],
@@ -178,7 +190,7 @@ test("ADR-0033 阶段 C：request_shared_asset 按需交付、幂等、RepairFee
       makeCandidate(asset2, "project"),
       makeCandidate(platformAsset, "platform"),
     ],
-  } as AgentRuntimeSnapshot;
+  } as unknown as AgentRuntimeSnapshot;
 
   const jobId = randomUUID();
   const generation = randomUUID();
@@ -679,7 +691,13 @@ test("ADR-0033 阶段 C：request_shared_asset 按需交付、幂等、RepairFee
     // 冻结多条来源，仅 1 条在 job_attempt_effects 结算 delivered。
     const reportCanvas = randomUUID();
     await sql`INSERT INTO canvases(id, project_id, title, target_json)
-      VALUES (${reportCanvas}, ${projectA}, '按需交付报告引用验证', ${sql.json({ network_policy: { allow_egress: false } })})`;
+      VALUES (${reportCanvas}, ${projectA}, '按需交付报告引用验证', ${sql.json({
+        network_policy: { allow_egress: false },
+        shared_asset_inputs: [
+          { version_id: String(asset1.version_id), content_sha256: String(asset1.content_sha256) },
+          { version_id: String(asset2.version_id), content_sha256: String(asset2.content_sha256) },
+        ],
+      })})`;
     await sql`INSERT INTO jobs(id, project_id, canvas_id, type, status, agent_snapshot_json)
       VALUES (${randomUUID()}, ${projectA}, ${reportCanvas}, 'audit', 'succeeded', '{}')`;
     await sql`INSERT INTO canvas_nodes(canvas_id, node_type, title, status) VALUES (${reportCanvas}, 'root', '按需交付报告引用验证', 'analysis_complete')`;

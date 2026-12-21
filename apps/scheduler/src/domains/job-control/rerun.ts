@@ -37,7 +37,9 @@ import {
   freezeAgentSnapshotNetworkPolicy,
   SnapshotUnresolvableError,
 } from "../role-runtime-snapshot/index.js";
-import { recordJobSharedAssets } from "../shared-assets/index.js";
+import { emptyIsolatedSharedAssetsSnapshot, recordJobSharedAssets, resolveRerunCurrentSharedAssetOptions } from "../shared-assets/index.js";
+import { isolateKnowledgeJob } from "../project-knowledge/job-isolation.js";
+import type { KnowledgeJobAssignment } from "@deepsonar/shared-types";
 import { runtimeImageKeyFromSnapshot } from "../job-lifecycle/stall-policy.js";
 import { importedResumeBlockedReason, jobProvenance, type JobProvenance } from "../../import-provenance.js";
 
@@ -268,6 +270,7 @@ export async function resolveCurrentSnapshotForExistingJob(
       ...parseRelatedFindingIds(payload),
     ]),
   ];
+  const rerunAssetOptions = await resolveRerunCurrentSharedAssetOptions(tx, job, findingIds);
   const resolved = await freezeAgentSnapshotNetworkPolicy(
     tx,
     String(job.canvas_id),
@@ -276,14 +279,35 @@ export async function resolveCurrentSnapshotForExistingJob(
       String(job.project_id),
       String(job.type),
       findingIds,
-      { ...frozenRuntimeImageOverride(job.agent_snapshot_json), existingJobId: String(job.id),
+      {
+        ...frozenRuntimeImageOverride(job.agent_snapshot_json),
+        existingJobId: String(job.id),
         existingCredentialId: typeof objectValue(job.agent_snapshot_json).credential_id === "string"
-          ? String(objectValue(job.agent_snapshot_json).credential_id) : null },
+          ? String(objectValue(job.agent_snapshot_json).credential_id) : null,
+        sharedAssetIsolationMode: rerunAssetOptions.isolationMode,
+        sharedAssetInputs: rerunAssetOptions.sharedAssetInputs,
+        explicitlyAssociatedVersionIds: rerunAssetOptions.explicitlyAssociatedVersionIds,
+        isolatedMakerJobIds: rerunAssetOptions.isolatedMakerJobIds,
+        knowledgeAssignment: (objectValue(job.agent_snapshot_json).knowledge_assignment as KnowledgeJobAssignment | undefined) ?? null,
+      },
     ),
   );
-  const { snapshotWithKnobs: current } = await freezeJobRuntimeConfiguration(tx,
+  const previousKnowledgeAssignment = objectValue(job.agent_snapshot_json).knowledge_assignment as KnowledgeJobAssignment | undefined;
+  const isolatedResolved = previousKnowledgeAssignment
+    ? isolateKnowledgeJob(resolved, previousKnowledgeAssignment)
+    : resolved;
+  const { snapshotWithKnobs: runtimeCurrent } = await freezeJobRuntimeConfiguration(tx,
     { projectId: String(job.project_id), type: String(job.type),
-      ...(typeof job.timeout_sec === "number" ? { timeoutSec: job.timeout_sec } : {}) }, resolved, { snapshot: job.agent_snapshot_json });
+      ...(typeof job.timeout_sec === "number" ? { timeoutSec: job.timeout_sec } : {}) }, isolatedResolved, { snapshot: job.agent_snapshot_json });
+  const current = previousKnowledgeAssignment?.stage === "trial"
+    ? {
+        ...runtimeCurrent,
+        knowledge_assignment: previousKnowledgeAssignment,
+        ...emptyIsolatedSharedAssetsSnapshot("trial_arm_asset_free"),
+      }
+    : previousKnowledgeAssignment
+      ? { ...runtimeCurrent, knowledge_assignment: previousKnowledgeAssignment }
+      : runtimeCurrent;
   // #1320：换模型重跑会重建快照，不能因此丢掉创建期冻结的目标环境（否则 2.0 任务会搜到 1.0 的知识）。
   // 原快照里有就沿用；没有再从 Canvas target 重新冻结一次（与创建期同一来源）。
   const snapshotBefore = objectValue(job.agent_snapshot_json);

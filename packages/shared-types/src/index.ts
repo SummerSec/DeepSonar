@@ -1,4 +1,5 @@
 export * from "./asset-classification.js";
+import { assetDomains, assetFacets, assetKinds, assetPlatforms } from "./asset-classification.js";
 import { TaskGoalReviewRequest, TaskGoalReviewResult } from "./task-goal-review.js";
 export * from "./finding-verification.js";
 import { DerivedFromFindingIds } from "./finding-derivation.js";
@@ -904,15 +905,31 @@ export const RequestSharedAssetPayload = z.object({
 }).strict();
 export type RequestSharedAssetPayload = z.infer<typeof RequestSharedAssetPayload>;
 
+export const ListSharedAssetsPreferPayload = z.object({
+  domains: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
+  kinds: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
+  platforms: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
+  keywords: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
+  prefer_newest: z.boolean().optional(),
+}).strict();
+export type ListSharedAssetsPreferPayload = z.infer<typeof ListSharedAssetsPreferPayload>;
+
 export const ListSharedAssetsPayload = z.object({
   scope: z.enum(["platform", "project", "finding"]).optional(),
   prefix: z.string().trim().min(1).max(120).optional(),
   query: z.string().trim().min(1).max(120).optional(),
   labels: z.record(z.string().min(1).max(60), z.string().max(200)).optional(),
-  sort: z.enum(["key", "newest"]).optional(),
+  domains: z.array(z.enum(assetDomains)).max(assetDomains.length).optional(),
+  kinds: z.array(z.enum(assetKinds)).max(assetKinds.length).optional(),
+  platforms: z.array(z.enum(assetPlatforms)).max(assetPlatforms.length).optional(),
+  unclassified: z.array(z.enum(assetFacets)).max(assetFacets.length).optional(),
+  match: z.enum(["exact", "suggested"]).optional(),
+  prefer: ListSharedAssetsPreferPayload.optional(),
+  sort: z.enum(["relevance", "key", "newest"]).optional(),
   // Host listSharedAssets caps at 100.
   limit: z.number().int().min(1).max(100).optional(),
   offset: z.number().int().min(0).max(1_000_000).optional(),
+  cursor: z.string().trim().min(1).max(1024).optional(),
 }).strict();
 export type ListSharedAssetsPayload = z.infer<typeof ListSharedAssetsPayload>;
 

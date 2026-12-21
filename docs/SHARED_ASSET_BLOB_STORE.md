@@ -1,7 +1,7 @@
 # Shared Asset BlobStore
 
 > 状态：**as-built（#41/#158/#871/#1039/#1144/#1489/#1512/#1649）**；索引见 [`README.md`](README.md)。
-> 同步日期 2026-12-21。FR-ASSET-004 仅记录本分支的后端能力。
+> 同步日期 2026-12-22。FR-ASSET-003 / FR-ASSET-004 覆盖目录分类与更新、阶段 B 作业选择接线与阶段 C 运行中 `request_shared_asset` 及双运行时 `published/` 按需只读子树交付。
 
 共享资产采用**元数据存 PostgreSQL、字节存可插拔 BlobStore** 的分层存储方案：
 
@@ -104,7 +104,7 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 1. **上传与发布**。人工上传和已有发布流程共用版本写入。先预留配额，再准备原件。提交事务复核权限和配额，登记原件、版本与分类。失败后按独占编号回收，清理未确认的预留仍计入占用。发布的可选摘要保存到 `labels.summary`。
 2. **人工查阅与修改**。项目「数据」页位于 `/projects/:projectId/data`。普通目录只列出活跃资产，`query` 可匹配逻辑键和标签。消息中可以直接打开原附件。
    - `PATCH /shared-assets/:id` 要求内容版本和元数据校验值同时匹配。只改说明和标签时原地更新，改正文时创建不可变新版本并复查配额。
-   - `DELETE /shared-assets/:id` 在无引用时删除资产元数据，保留内容供后续回收。有作业或消息引用时转为归档。隔离资产拒绝归档和删除，无论是否存在历史引用。
+   - `DELETE /shared-assets/:id` 现要求必传请求头 `X-Expected-Version-Id`（已确认的 `version_id`）。旧页面、独立客户端及滚动更新期间缺头或格式非法请求统一返回 `400`，不修改资产也不写删除审计；服务端严禁自动重取最新版代删，调用方须刷新页面或升级客户端后再携带已确认的 `version_id` 提交。事务在行锁内复核写权限与当前版本，正文换版导致旧确认过期时返回 `409 asset_version_conflict` 且不删除或归档。无引用时删除资产元数据并保留内容供后续回收，有作业或消息引用时转为归档。隔离资产拒绝归档和删除，无论是否存在历史引用。
    - 项目包导入导出仍在 `/projects/:projectId/transfer`。本次未扩大原件导出范围。
 3. **Job 准备与按需只读交付（ADR-0033 阶段 C）**：取消启动期全量预挂载。Job 仅对必需初始交付项（或显式绑定的报告来源）经 BlobStore `materializeLocal` 写入受管卷 `published/` 子树；无候选且无初始文件的作业不建空卷；有候选且获准按需交付的普通 Worker 仅挂载受管卷 `published/` 只读子树至 `/workspace/.deepsonar/shared`（同卷根兄弟目录 `staging/` 与 `host-meta/` 绝不暴露给来宾），运行中按需经 `request_shared_asset` 实时复核权限/完整性/租约/额度后硬链接原子发布并记入 `job_attempt_effects`（`effect_kind = 'shared_asset_deliver'`，`replay_policy = 'never'`）。`mark_job_done.report_citations` 仅接纳本 Attempt 在 `job_attempt_effects` 中已确认结算为 `delivered` 的共享资产来源。
 
@@ -125,7 +125,7 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 **精确匹配和建议匹配**
 
-精确匹配只查已确定的分类。首版的自动规则尚未通过独立质量评测，因此只有人工添加的值进入精确结果。有建议但没有确定值的维度仍属“未确定”。至少传入一个具体分类时，可用 `match=suggested` 查询建议匹配。同一文件不会同时出现在两组结果中。
+精确匹配只查已确定的分类。首版的自动规则尚未通过独立质量评测，因此只有人工添加的值进入精确结果。有建议但没有确定值的维度仍属“未确定”。至少传入一个具体分类时，可用 `match=suggested` 查询建议匹配。同一文件不会同时出现在两组结果中。目录同时在同一读快照返回 `counts.pending`（授权范围内符合关键词和未确定条件的待识别数，不计入匹配总数）。规则升级导致版本待补算期间，读路径立即停用旧规则建议并保留人工更正。
 
 例如，文件已经归到 Web，系统另有“接口定义”建议。只筛 Web 时，文件在精确结果中。再选“接口定义”时，文件在建议结果中。采纳建议后，同样的组合筛选就能在精确结果里找到它。无需先分类才能按名称查找或更新。
 
@@ -226,11 +226,11 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 | 工具 | Agent 视角 | 存储后端（fs / S3） |
 | --- | --- | --- |
-| `list_shared_assets` | 查看冻结候选目录与当前 Attempt 交付状态（`delivered`、`candidate_count`、`delivered_count`、`summary`、`updated_at`）；仅已确认交付条目返回 `read_path` / `mount_path`，实时隐藏已撤权/隔离/禁用平台策略候选 | 透明：元数据来自冻结快照与实时数据库授权/交付账本 |
-| `request_shared_asset` | 仅普通 Worker 角色可用；成对提交 `(version_id, content_sha256)` 与 UUID `Idempotency-Key` 申请单文件只读交付；可修正错误走 `RepairFeedback`，`effect_pending`/`unknown` 仅允许 `GET ?receipt_key=<uuid>` 只读对账、严禁自动重放 | Scheduler 事务外从 `shared_asset_blobs` 读取字节到同卷根 `staging/` 校验摘要，短临界区复核权限/租约/代际后硬链接原子曝光至 `published/` |
+| `list_shared_assets` | 按 `scope`、`prefix`、`query`、`labels`、`domains`、`kinds`、`platforms`、`unclassified`、`match`、`prefer`（含中文别名）、`sort`（`relevance` / `key` / `newest`）与绑定修订的 `cursor` 分页查询冻结候选目录与当前 Attempt 交付状态（`delivered`、`candidate_count`、`delivered_count`、`summary`、`updated_at`）；每页实时重验当前权限与项目平台开关，**仅本 Attempt 已确认交付条目返回 `read_path` / `mount_path`** | 透明：元数据来自冻结快照（剥离 `blob_uri`）与实时数据库授权/交付账本，静态副本仅含初始交付文件 |
+| `request_shared_asset` | 仅普通 Worker 角色（`role_kind=role`）可用；成对提交 `(version_id, content_sha256)` 与 UUID `Idempotency-Key` 申请单文件只读交付；可修正错误走 `RepairFeedback`，`effect_pending`/`unknown` 仅允许 `GET ?receipt_key=<uuid>` 只读对账、严禁自动重放 | Scheduler 事务外从 `shared_asset_blobs` 读取字节到同卷根 `staging/` 校验摘要，短临界区复核权限/租约/代际后硬链接原子曝光至 `published/` |
 | `publish_shared_asset` | 提案工作区文件路径与可选 `summary` / `labels` | Scheduler `createSharedAsset` → BlobStore `put` |
 
-Agent 不会获得任何 S3 凭据，也不得直接访问对象存储。平台有意**不提供**对象存储直连下载工具：受控按需交付与只读 `published/` 发布子树继续保持「Agent 只提案、Scheduler 拥有字节、权限校验与外部访问」的可信内核边界。
+Agent 不会获得任何 S3 凭据，也不得直接访问对象存储。平台有意**不提供**直连对象存储的 `download_shared_asset` 控制工具：受控按需交付（`request_shared_asset`）与双运行时只读 `published/` 发布子树继续保持「Agent 只提案、Scheduler 拥有字节、权限校验与外部访问」的可信内核边界。
 
 ### Real 沙箱 helper
 

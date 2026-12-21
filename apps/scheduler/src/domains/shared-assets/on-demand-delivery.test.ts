@@ -56,6 +56,18 @@ function sampleCandidate(overrides: Partial<SharedAssetSelection> = {}): SharedA
     mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/specs/auth.md`,
     finding_id: null,
     origin: "human",
+    classification: {
+      domains: [],
+      kinds: [],
+      platforms: [],
+      suggestions: { domains: [], kinds: [], platforms: [] },
+      revision: 0,
+    },
+    classification_revision: 0,
+    initial_delivery: false,
+    delivery_mode: "candidate",
+    selection_reason: "scope_candidate",
+    selection_basis: ["scope_candidate"],
     ...overrides,
   };
 }
@@ -158,12 +170,14 @@ test("isolation modes and initial delivery selection enforce zero initial bytes 
     platform_tools: ["list_shared_assets", "request_shared_asset"],
     shared_assets: [hubRequired],
     shared_assets_policy: {
+      policy_version: "phase-b.selection-policy/v1",
       isolation_mode: "standard",
       can_list_catalog: true,
       can_request_assets: true,
       allow_initial_delivery: true,
       expose_prompt_hint: true,
       initial_delivery_version_ids: [hubRequired.version_id],
+      explicitly_associated_version_ids: [],
     },
   });
   assert.equal(resolveSnapshotSharedAssetIsolationMode(hub, "hub_reason"), "catalog_readonly");
@@ -229,7 +243,7 @@ test("executor projection distinguishes candidate_count from initial_delivered_c
   assert.equal(projection.runtimeEvidenceFields.shared_asset_count, 0);
   assert.ok(projection.promptHint);
   assert.match(projection.promptHint, /2 个共享资产候选/);
-  assert.match(projection.promptHint, /已初始交付 0 个/);
+  assert.match(projection.promptHint, /初始已交付 0 个/);
   assert.match(projection.promptHint, /request_shared_asset/);
   assert.doesNotMatch(projection.promptHint, /预挂载到/);
 });
@@ -808,6 +822,39 @@ test("#74：verify_finding 仅对经独立性核准的客观归档初始只读�
   );
   assert.deepEqual(trialVerify.shared_assets, []);
   assert.equal(planAttemptSharedAssetsPreparation(trialVerify, { type: "verify_finding" }).createVolume, false);
+
+  // 5) 已由阶段 B independent_review 预过滤（去除 maker 产物、保留人工来源候选）的快照：
+  // 保留人工来源候选为 initial_delivery=false（零挂载），同时仅将经客观证据核准的归档升级为 initial_delivery=true。
+  const preFilteredVerify = applyIndependentVerifySharedAssetPolicy(
+    baseSnapshot({
+      name: "verify",
+      role_kind: "system",
+      platform_tools: ["emit_progress", "mark_job_done"],
+      shared_assets: [reaArchive, unapprovedProject],
+      shared_assets_isolation_mode: "independent_review",
+      shared_assets_policy: {
+        policy_version: "phase-b.selection-policy/v1",
+        isolation_mode: "independent_review",
+        can_list_catalog: false,
+        can_request_assets: false,
+        allow_initial_delivery: true,
+        expose_prompt_hint: false,
+        initial_delivery_version_ids: [],
+        explicitly_associated_version_ids: [],
+      },
+    }),
+    { findingId, approvedVersionIds: [reaArchive.version_id] },
+  );
+  assert.equal(preFilteredVerify.shared_assets?.length, 2);
+  assert.deepEqual(preFilteredVerify.shared_assets_policy?.initial_delivery_version_ids, [reaArchive.version_id]);
+  assert.equal(
+    preFilteredVerify.shared_assets?.find((a) => a.version_id === reaArchive.version_id)?.initial_delivery,
+    true,
+  );
+  assert.equal(
+    preFilteredVerify.shared_assets?.find((a) => a.version_id === unapprovedProject.version_id)?.initial_delivery,
+    false,
+  );
 });
 
 test("#86：createSharedAssetRequester 必须将 ControlInputError 映射为 422 model_correctable（绝不漏出 500 HANDLER_FAILED）", async () => {

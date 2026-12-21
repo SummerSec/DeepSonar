@@ -628,7 +628,10 @@ export async function createVerifyRound(
   const frozenSubject = freezeVerifyFindingSubject(opts.finding);
   const resolvedVerifySnapshot = await freezeVerifySharedAssetSnapshot(
     tx as unknown as typeof sql,
-    await resolveAgentSnapshotForJob(tx as unknown as typeof sql, opts.projectId, "verify_finding", [findingId]),
+    await resolveAgentSnapshotForJob(tx as unknown as typeof sql, opts.projectId, "verify_finding", [findingId], {
+      sharedAssetIsolationMode: "independent_review",
+      isolatedMakerJobIds: opts.finding.job_id ? [String(opts.finding.job_id)] : undefined,
+    }),
     { findingId, subjectArtifactRefs: frozenSubject.artifact_refs, evidence },
   );
   const snapshot = await freezeAgentSnapshotNetworkPolicy(tx as unknown as typeof sql, opts.canvasId, resolvedVerifySnapshot);

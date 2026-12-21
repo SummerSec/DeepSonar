@@ -71,7 +71,11 @@ import * as reportConvergence from "./report.js";
 import { revokeJobTokensInTransaction } from "./gateway-token-revocation.js";
 import { revokeJobCapabilityTokens } from "./domains/platform-api/tokens.js";
 import { settleAttemptTerminal } from "./domains/job-attempt/index.js";
-import { recordJobSharedAssets, resolveSharedAssetSelection } from "./domains/shared-assets/index.js";
+import {
+  defaultSharedAssetIsolationModeForJob,
+  recordJobSharedAssets,
+  resolveSharedAssetSelection,
+} from "./domains/shared-assets/index.js";
 import { freezeTaskSeedTarget, frozenTaskSeeds, insertTaskSeedProjections } from "./task-compose.js";
 import { applyPlanObjectivePatch, type PlanObjectivePatch } from "./domains/plan-protocol/objective.js";
 import {
@@ -922,6 +926,12 @@ export interface CreateJobInput {
   targetAuthorization?: TargetAuthorizationSnapshot;
   /** Trusted Management user identity; never sourced from arbitrary Job payload. */
   ptyContinuationConsentActorId?: string;
+  /** 可选精确共享资产版本引用（创建任务/作业显式绑定，服务端校验并去重）。 */
+  sharedAssetInputs?: ReadonlyArray<{ version_id: string; content_sha256: string; source?: "explicit_user_input" | "contract_required" }>;
+  /** 可选共享资产隔离策略覆盖；默认由作业类型与上下文自动推导。 */
+  sharedAssetIsolationMode?: import("@deepsonar/shared-types").SharedAssetIsolationMode;
+  /** 独立复核场景下需严格隔离的 maker Job ID 集合。 */
+  isolatedMakerJobIds?: readonly string[];
 }
 
 export const MAX_RELATED_FINDING_IDS = 8;
@@ -985,6 +995,18 @@ export async function createJobInTransaction(tx: Tx, input: CreateJobInput, assi
     scheduling_purpose: purpose,
     ...(input.runtimeProfile ? { runtime_profile: input.runtimeProfile } : {}),
   };
+  const goalReviewMakerJobIds: string[] = [];
+  if (reviewRequest?.success) {
+    const [artifactRow] = await (tx as unknown as typeof sql)<Array<{ job_id: string | null }>>`
+      SELECT job_id::text AS job_id
+      FROM artifacts
+      WHERE id = ${reviewRequest.data.candidate_artifact_id} AND project_id = ${input.projectId}`;
+    if (artifactRow?.job_id) goalReviewMakerJobIds.push(String(artifactRow.job_id));
+  }
+  const isolatedMakerJobIds = [
+    ...(input.isolatedMakerJobIds ?? []),
+    ...goalReviewMakerJobIds,
+  ];
   // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
   let snapshot = await freezeSnapshotDeviceRequirement(
     tx as unknown as typeof sql,
@@ -1000,7 +1022,14 @@ export async function createJobInTransaction(tx: Tx, input: CreateJobInput, assi
         input.projectId,
         input.type,
         snapshotFindingIds,
-        { runtimeProfile: input.runtimeProfile ?? null },
+        {
+          runtimeProfile: input.runtimeProfile ?? null,
+          sharedAssetInputs: input.sharedAssetInputs,
+          sharedAssetIsolationMode: input.sharedAssetIsolationMode,
+          isGoalReview: Boolean(reviewRequest?.success),
+          isolatedMakerJobIds: isolatedMakerJobIds.length > 0 ? isolatedMakerJobIds : undefined,
+          knowledgeAssignment: assignment ?? null,
+        },
       ),
       { trustedTargetAuthorization: input.targetAuthorization },
     ),
@@ -1749,7 +1778,30 @@ export async function resolveAgentSnapshotForJob(
   projectId: string,
   jobType: string,
   findingIds: string[] = [],
-  options?: { existingCredentialId?: string | null; existingJobId?: string | null; runtimeImageKey?: string | null; agentCli?: string | null; provider?: string | null; modelRef?: string | null; modelRequirements?: Record<string, unknown> | null; runtimeProfile?: import("@deepsonar/shared-types").RuntimeProfileOverridePayload | null; taskPromptOverride?: string | null; roleDefinition?: import("@deepsonar/shared-types").HubRoleDefinitionPayload | null; baseRoleName?: string | null; languageServerCapabilityId?: string | null; cliCapabilityIds?: readonly string[] | null; piExtensionIds?: readonly string[] | null },
+  options?: {
+    existingCredentialId?: string | null;
+    existingJobId?: string | null;
+    runtimeImageKey?: string | null;
+    agentCli?: string | null;
+    provider?: string | null;
+    modelRef?: string | null;
+    modelRequirements?: Record<string, unknown> | null;
+    runtimeProfile?: import("@deepsonar/shared-types").RuntimeProfileOverridePayload | null;
+    taskPromptOverride?: string | null;
+    roleDefinition?: import("@deepsonar/shared-types").HubRoleDefinitionPayload | null;
+    baseRoleName?: string | null;
+    languageServerCapabilityId?: string | null;
+    cliCapabilityIds?: readonly string[] | null;
+    piExtensionIds?: readonly string[] | null;
+    sharedAssetInputs?: ReadonlyArray<{ version_id: string; content_sha256: string; source?: "explicit_user_input" | "contract_required" }>;
+    preserveFrozenInputs?: boolean;
+    sharedAssetIsolationMode?: import("@deepsonar/shared-types").SharedAssetIsolationMode;
+    explicitlyAssociatedVersionIds?: readonly string[];
+    isolatedMakerJobIds?: readonly string[];
+    isVerificationReview?: boolean;
+    isGoalReview?: boolean;
+    knowledgeAssignment?: import("@deepsonar/shared-types").KnowledgeJobAssignment | null;
+  },
 ): Promise<AgentRuntimeSnapshot> {
   const snapshot = (await roleRuntimeSnapshotApplication.resolveAgentSnapshotForJob(
     db as never,
@@ -1757,11 +1809,29 @@ export async function resolveAgentSnapshotForJob(
     jobType,
     options,
   )) as AgentRuntimeSnapshot;
-  const selection = await resolveSharedAssetSelection(db, projectId, findingIds);
+  const isolationMode = options?.sharedAssetIsolationMode ?? defaultSharedAssetIsolationModeForJob({
+    jobType,
+    roleKind: snapshot.role_kind,
+    hasExplicitInputs: Boolean(options?.sharedAssetInputs?.length),
+    isVerificationReview: options?.isVerificationReview,
+    isGoalReview: options?.isGoalReview,
+    knowledgeAssignment: options?.knowledgeAssignment,
+  });
+  const selection = await resolveSharedAssetSelection(db, projectId, findingIds, {
+    isolationMode,
+    allowedTools: snapshot.platform_tools,
+    forbidRequestAssets: jobType === "hub_reason" || snapshot.role_kind === "hub",
+    sharedAssetInputs: options?.sharedAssetInputs,
+    preserveFrozenInputs: options?.preserveFrozenInputs,
+    explicitlyAssociatedVersionIds: options?.explicitlyAssociatedVersionIds,
+    isolatedMakerJobIds: options?.isolatedMakerJobIds,
+  });
   return {
     ...snapshot,
     shared_assets_revision: selection.revision,
     shared_assets: selection.assets,
+    shared_assets_isolation_mode: selection.isolationMode,
+    shared_assets_policy: selection.policy,
     project_knowledge_catalog: await freezeProjectKnowledgeCatalog(db, projectId),
   };
 }

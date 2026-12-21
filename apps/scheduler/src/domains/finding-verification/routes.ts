@@ -426,7 +426,18 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
       let snapshot = await freezeAgentSnapshotNetworkPolicy(
         tx,
         canvasId,
-        await resolveAgentSnapshotForJob(tx, finding.project_id as string, role, [id]),
+        await resolveAgentSnapshotForJob(
+          tx,
+          finding.project_id as string,
+          role,
+          [id],
+          role === "review"
+            ? {
+                sharedAssetIsolationMode: "independent_review",
+                isolatedMakerJobIds: finding.job_id ? [String(finding.job_id)] : undefined,
+              }
+            : undefined,
+        ),
       );
       try {
         snapshot = await freezeSnapshotDeviceRequirement(tx, String(finding.project_id), canvasId, snapshot);

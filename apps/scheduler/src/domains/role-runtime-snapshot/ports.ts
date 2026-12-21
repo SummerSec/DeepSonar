@@ -122,8 +122,8 @@ export interface RoleRuntimeSnapshotResult {
   /** Exact immutable shared-asset candidate versions frozen when this Job is created. */
   shared_assets?: SharedAssetSelection[];
   shared_assets_revision?: string;
-  shared_assets_isolation_mode?: import("../shared-assets/index.js").SharedAssetIsolationMode;
-  shared_assets_policy?: import("../shared-assets/index.js").FrozenSharedAssetsPolicy;
+  shared_assets_isolation_mode?: import("@deepsonar/shared-types").SharedAssetIsolationMode;
+  shared_assets_policy?: import("@deepsonar/shared-types").FrozenSharedAssetsPolicy;
   /** Exact immutable Canvas workspace snapshots frozen at Job creation (#1512; source_baseline only). */
   workspace_snapshots?: import("@deepsonar/shared-types").WorkspaceSnapshotFrozenRef[];
 }

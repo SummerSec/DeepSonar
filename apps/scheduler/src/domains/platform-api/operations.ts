@@ -107,7 +107,7 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
   },
   list_shared_assets: {
     summary: "List shared assets available to the current Job",
-    description: "Return the frozen shared asset candidate catalog for this Job with optional scope, prefix, keyword query, exact labels filter, sort (key/newest), and pagination. Only entries confirmed delivered in the current Attempt include read_path/mount_path; undelivered candidates omit read_path and require request_shared_asset when authorized.",
+    description: "Return live-authorized entries from this Job's frozen shared asset candidate catalog with optional scope, prefix, keyword query, exact labels, structured classification filters (domains/kinds/platforms/unclassified/match), deterministic ranking preferences (prefer), sort (relevance/key/newest), and revision-bound pagination (limit/offset/cursor). Only entries confirmed delivered in this Attempt include read_path/mount_path; undelivered candidates never expose read_path and require request_shared_asset when authorized.",
     readOnly: true,
     eventType: null,
   },

@@ -33,7 +33,7 @@ import {
   type PlanTaskMaterializationInput,
 } from "../plan-protocol/execution.js";
 import { readPersistedPlanObjective } from "../plan-protocol/objective.js";
-import type { SharedAssetSelection } from "../shared-assets/index.js";
+import { extractCanvasExplicitSharedAssetInputs, SharedAssetInputValidationError, type SharedAssetSelection } from "../shared-assets/index.js";
 import { recordJobWorkspaceSnapshots, resolveAndFreezeWorkspaceSnapshotsForJob, workspaceSnapshotControlError, WorkspaceSnapshotError } from "../workspace-snapshots/index.js";
 import {
   freezeAgentSnapshotNetworkPolicy,
@@ -227,7 +227,24 @@ export interface EventIngestionSideEffectPorts {
     projectId: string,
     jobType: string,
     findingIds?: string[],
-    options?: { runtimeImageKey?: string | null; agentCli?: string | null; provider?: string | null; modelRef?: string | null; modelRequirements?: Record<string, unknown> | null; taskPromptOverride?: string | null; roleDefinition?: HubRoleDefinitionPayload | null; baseRoleName?: string | null; languageServerCapabilityId?: string | null; cliCapabilityIds?: readonly string[] | null; piExtensionIds?: readonly string[] | null },
+    options?: {
+      runtimeImageKey?: string | null;
+      agentCli?: string | null;
+      provider?: string | null;
+      modelRef?: string | null;
+      modelRequirements?: Record<string, unknown> | null;
+      taskPromptOverride?: string | null;
+      roleDefinition?: HubRoleDefinitionPayload | null;
+      baseRoleName?: string | null;
+      languageServerCapabilityId?: string | null;
+      cliCapabilityIds?: readonly string[] | null;
+      piExtensionIds?: readonly string[] | null;
+      isVerificationReview?: boolean;
+      isGoalReview?: boolean;
+      isolatedMakerJobIds?: readonly string[];
+      sharedAssetInputs?: ReadonlyArray<{ version_id: string; content_sha256: string; source?: "explicit_user_input" | "contract_required" }>;
+      preserveFrozenInputs?: boolean;
+    },
   ) => Promise<AgentRuntimeSnapshot>;
   recordJobSharedAssets: (
     tx: EventIngestionTransaction,
@@ -636,6 +653,7 @@ export function createEventIngestionSideEffectApplication(
         findingByNodeId,
         ambiguousFindingNodeIds,
         composeCanvas: false,
+        canvasSharedAssetInputs: [] as ReturnType<typeof extractCanvasExplicitSharedAssetInputs>,
         allowedImageKeys: [] as string[],
       };
     }
@@ -774,6 +792,7 @@ export function createEventIngestionSideEffectApplication(
               languageServerCapabilityId: intentLs || null,
               cliCapabilityIds: intentCliCaps.length > 0 ? intentCliCaps : null,
               piExtensionIds: intentPiExt.length > 0 ? intentPiExt : null,
+              isGoalReview: Boolean(intent.goal_review),
             },
           );
         } catch (error) {
@@ -839,6 +858,7 @@ export function createEventIngestionSideEffectApplication(
     const [canvas] = await tx<{ target_json: unknown }[]>`
       SELECT target_json FROM canvases WHERE id = ${canvasId}`;
     const composeCanvas = ((canvas?.target_json ?? {}) as Record<string, unknown>).kind === "compose";
+    const canvasSharedAssetInputs = extractCanvasExplicitSharedAssetInputs(canvas?.target_json);
     const importedSeedNodeIds = new Set(
       [...findingByNodeId.values()].filter((finding) => finding.imported).map((finding) => finding.node_id),
     );
@@ -893,6 +913,7 @@ export function createEventIngestionSideEffectApplication(
       findingByNodeId,
       ambiguousFindingNodeIds,
       composeCanvas,
+      canvasSharedAssetInputs,
       allowedImageKeys,
     };
   }
@@ -927,6 +948,7 @@ export function createEventIngestionSideEffectApplication(
       findingByNodeId,
       ambiguousFindingNodeIds,
       composeCanvas,
+      canvasSharedAssetInputs,
       allowedImageKeys,
     } = validation;
     const title = intent.description.trim().slice(0, 120);
@@ -993,6 +1015,16 @@ export function createEventIngestionSideEffectApplication(
       throw invalidControlPayload("评审候选不能扩大既有 Finding 关联数量上限。", "intents.goal_review");
     }
 
+    const intentGoalReviewMakerIds: string[] = [];
+    if (intent.goal_review) {
+      const [artifactRow] = await tx`SELECT job_id::text AS job_id FROM artifacts
+        WHERE id = ${intent.goal_review.candidate_artifact_id} AND project_id = ${job.project_id as string}`;
+      if (artifactRow?.job_id) intentGoalReviewMakerIds.push(String(artifactRow.job_id));
+    }
+    const isVerifyReview = baseRole === "review" && Boolean(verificationFollowup || followupFindingId);
+    const workerSharedAssetInputs = !isVerifyReview && !intent.goal_review && canvasSharedAssetInputs.length > 0
+      ? canvasSharedAssetInputs
+      : undefined;
     let snapshot: AgentRuntimeSnapshot;
     try {
       snapshot = await freezeAgentSnapshotNetworkPolicy(
@@ -1015,11 +1047,18 @@ export function createEventIngestionSideEffectApplication(
             languageServerCapabilityId: intent.language_server_capability_id ?? null,
             cliCapabilityIds: Array.isArray(intent.cli_capability_ids) ? intent.cli_capability_ids : null,
             piExtensionIds: Array.isArray(intent.pi_extension_ids) ? intent.pi_extension_ids : null,
+            isVerificationReview: isVerifyReview,
+            isGoalReview: Boolean(intent.goal_review),
+            ...(intentGoalReviewMakerIds.length > 0 ? { isolatedMakerJobIds: intentGoalReviewMakerIds } : {}),
+            ...(workerSharedAssetInputs ? { sharedAssetInputs: workerSharedAssetInputs, preserveFrozenInputs: true } : {}),
           },
         ),
       );
       snapshot = await freezeSnapshotDeviceRequirement(tx, String(job.project_id), canvasId, snapshot);
     } catch (error) {
+      if (error instanceof SharedAssetInputValidationError) {
+        throw new ControlInputError("invalid_payload", error.message, "intents");
+      }
       if (error instanceof DeviceNotAuthorizedError) {
         throw new ControlInputError("tool_not_allowed", "画布设备要求尚未获得平台授权，请由管理员核对设备接入配置。", "intents");
       }

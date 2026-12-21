@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import type { FrozenSharedAssetsPolicy, SharedAssetIsolationMode } from "@deepsonar/shared-types";
+import { queryJobSharedAssetsCatalog } from "./domains/shared-assets/job-selection.js";
 
 /** 平台控制协议 Skill 的保留名称；它不是业务能力 Skill。 */
 export const DEEPSONAR_CONTROL_SKILL_NAME = "deepsonar-control" as const;
@@ -192,131 +194,43 @@ export interface FrozenSharedAsset {
   read_path?: string;
 }
 
-function sharedAssetMatchesQuery(candidate: FrozenSharedAsset, needle: string): boolean {
-  const haystack: string[] = [String(candidate.key ?? "")];
-  if (typeof candidate.summary === "string") haystack.push(candidate.summary);
-  if (candidate.labels && typeof candidate.labels === "object" && !Array.isArray(candidate.labels)) {
-    for (const [labelKey, labelValue] of Object.entries(candidate.labels)) {
-      haystack.push(labelKey, String(labelValue ?? ""));
-    }
-  }
-  return haystack.join(" ").toLocaleLowerCase().includes(needle);
-}
-
-function sharedAssetMatchesLabels(candidate: FrozenSharedAsset, required: Record<string, string>): boolean {
-  const entries = Object.entries(required);
-  if (entries.length === 0) return true;
-  if (!candidate.labels || typeof candidate.labels !== "object" || Array.isArray(candidate.labels)) return false;
-  return entries.every(([k, v]) => String((candidate.labels as Record<string, unknown>)[k] ?? "") === v);
-}
-
-function sharedAssetUpdatedMs(candidate: FrozenSharedAsset): number {
-  if (typeof candidate.updated_at !== "string") return 0;
-  const parsed = Date.parse(candidate.updated_at);
-  return Number.isFinite(parsed) ? parsed : 0;
-}
-
-/** 按范围、前缀、关键词、标签与排序筛选已经清洗、冻结的共享资产目录。
- * 严格遵守 ADR-0033：剥离 blob_uri，仅本 Attempt 已确认交付的条目携带 read_path / mount_path，
- * 未交付候选严禁返回可读路径或假路径。
- */
+/** 按结构化分类、范围、前缀、关键词、标签、prefer 偏好、排序与游标筛选冻结的共享资产目录。 */
 export function filterFrozenSharedAssets(
   catalog: Record<string, unknown>,
-  input: { scope?: unknown; prefix?: unknown; query?: unknown; labels?: unknown; sort?: unknown; limit?: unknown; offset?: unknown } = {},
+  input: Record<string, unknown> = {},
   deliveryContext?: {
     deliveredVersionIds?: ReadonlySet<string>;
     deliveredReadPaths?: ReadonlyMap<string, string>;
     canRequestAssets?: boolean;
   },
 ): Record<string, unknown> {
-  const scope = typeof input.scope === "string" ? input.scope : undefined;
-  const prefix = typeof input.prefix === "string" ? input.prefix : undefined;
-  const query = typeof input.query === "string" && input.query.trim() ? input.query.trim().toLocaleLowerCase() : undefined;
-  const labels = (input.labels && typeof input.labels === "object" && !Array.isArray(input.labels))
-    ? Object.fromEntries(
-        Object.entries(input.labels as Record<string, unknown>)
-          .filter(([, value]) => typeof value === "string")
-          .map(([key, value]) => [key, value as string]),
-      )
+  const all = Array.isArray(catalog.assets) ? catalog.assets as Array<Record<string, unknown>> : [];
+  const policy = catalog.shared_assets_policy && typeof catalog.shared_assets_policy === "object"
+    ? catalog.shared_assets_policy as FrozenSharedAssetsPolicy
     : undefined;
-  const sort = input.sort === "newest" ? "newest" : "key";
-  const all = Array.isArray(catalog.assets) ? catalog.assets : [];
-  const matched = all.filter((asset): asset is FrozenSharedAsset => {
-    if (!asset || typeof asset !== "object" || Array.isArray(asset)) return false;
-    const candidate = asset as FrozenSharedAsset;
-    return (!scope || candidate.scope === scope)
-      && (!prefix || String(candidate.key ?? "").startsWith(prefix))
-      && (!query || sharedAssetMatchesQuery(candidate, query))
-      && (!labels || sharedAssetMatchesLabels(candidate, labels));
+  const isolationMode = typeof catalog.shared_assets_isolation_mode === "string"
+    ? catalog.shared_assets_isolation_mode as SharedAssetIsolationMode
+    : undefined;
+  const platformTools = deliveryContext?.canRequestAssets === true
+    ? ["list_shared_assets", "request_shared_asset"]
+    : deliveryContext?.canRequestAssets === false
+      ? ["list_shared_assets"]
+      : undefined;
+  const result = queryJobSharedAssetsCatalog({
+    snapshot: {
+      shared_assets: all,
+      shared_assets_revision: typeof catalog.revision === "string" ? catalog.revision : null,
+      shared_assets_policy: policy,
+      shared_assets_isolation_mode: isolationMode,
+      ...(platformTools ? { platform_tools: platformTools } : {}),
+    },
+    rawInput: input,
+    ...(deliveryContext?.deliveredVersionIds
+      ? { authoritativeDeliveredVersionIds: deliveryContext.deliveredVersionIds }
+      : {}),
+    ...(deliveryContext?.deliveredReadPaths
+      ? { deliveredReadPaths: deliveryContext.deliveredReadPaths }
+      : {}),
   });
-  const ordered = sort === "newest"
-    ? [...matched].sort((a, b) => {
-        const diff = sharedAssetUpdatedMs(b) - sharedAssetUpdatedMs(a);
-        return diff !== 0 ? diff : String(a.key ?? "").localeCompare(String(b.key ?? ""));
-      })
-    : input.sort === "key"
-      ? [...matched].sort((a, b) => String(a.key ?? "").localeCompare(String(b.key ?? "")))
-      : matched;
-  const rawLimit = Number.isSafeInteger(input.limit) ? Number(input.limit) : 100;
-  const rawOffset = Number.isSafeInteger(input.offset) ? Number(input.offset) : 0;
-  const limit = Math.max(0, Math.min(rawLimit, 500));
-  const offset = Math.max(0, rawOffset);
-  const deliveredIds = deliveryContext?.deliveredVersionIds;
-  const deliveredPaths = deliveryContext?.deliveredReadPaths;
-  const canRequest = deliveryContext?.canRequestAssets === true;
-
-  const isDelivered = (asset: FrozenSharedAsset): boolean => {
-    const versionId = typeof asset.version_id === "string" ? asset.version_id : "";
-    if (deliveredIds) return Boolean(versionId && deliveredIds.has(versionId));
-    return asset.delivered === true;
-  };
-
-  let deliveredCount = 0;
-  for (const item of all) {
-    if (item && typeof item === "object" && !Array.isArray(item) && isDelivered(item as FrozenSharedAsset)) {
-      deliveredCount += 1;
-    }
-  }
-
-  const assets = ordered.slice(offset, offset + limit).map((asset) => {
-    const { blob_uri: _blobUri, mount_path: rawMountPath, read_path: rawReadPath, ...rest } = asset;
-    const versionId = typeof asset.version_id === "string" ? asset.version_id : "";
-    const delivered = isDelivered(asset);
-    const contentSha = typeof rest.content_sha256 === "string"
-      ? rest.content_sha256
-      : typeof rest.sha256 === "string"
-        ? rest.sha256
-        : undefined;
-    const availability = delivered ? "delivered" : canRequest ? "requestable" : "catalog_only";
-    if (!delivered) {
-      return {
-        ...rest,
-        ...(contentSha ? { content_sha256: contentSha } : {}),
-        delivered: false,
-        availability,
-      };
-    }
-    const resolvedPath = (versionId ? deliveredPaths?.get(versionId) : undefined)
-      ?? (typeof rawReadPath === "string" && rawReadPath ? rawReadPath : undefined)
-      ?? (typeof rawMountPath === "string" && rawMountPath ? rawMountPath : null);
-    return {
-      ...rest,
-      ...(contentSha ? { content_sha256: contentSha } : {}),
-      delivered: true,
-      availability,
-      ...(resolvedPath ? { mount_path: resolvedPath, read_path: resolvedPath } : {}),
-    };
-  });
-  return {
-    ...catalog,
-    readonly: true,
-    assets,
-    total: ordered.length,
-    candidate_count: all.length,
-    delivered_count: deliveredCount,
-    can_request_assets: canRequest,
-    limit,
-    offset,
-    next_offset: offset + assets.length < ordered.length ? offset + assets.length : null,
-  };
+  return { ...catalog, ...result };
 }

@@ -109,6 +109,7 @@ export const GATE_SUITE_INVENTORY = Object.freeze([
   Object.freeze({ suite: "pnpm ci:integration:credential-catalog", shard: "gate-db-core" }),
   Object.freeze({ suite: "pnpm ci:integration:role-config", shard: "gate-db-core" }),
   Object.freeze({ suite: "pnpm ci:unit:runtime-sandbox", shard: "gate-runtime" }),
+  Object.freeze({ suite: "pnpm ci:integration:shared-assets-k8s", shard: "gate-runtime" }),
   Object.freeze({ suite: "pnpm ci:integration:platform-api", shard: "gate-db-domain" }),
   Object.freeze({ suite: "pnpm ci:unit:authz", shard: "gate-contract" }),
   Object.freeze({ suite: "pnpm ci:integration:authz-boundaries", shard: "gate-db-domain" }),

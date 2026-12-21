@@ -8,7 +8,16 @@ import { ApiRequestError } from "../login-error";
 import { CaretRight, Plus, WarningCircle, X } from "@phosphor-icons/react";
 import { GitMerge } from "kubai-icons-react";
 import { useEffect, useMemo, useState } from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import type { SharedAssetInputErrorDetail } from "@deepsonar/shared-types";
+import { TaskSharedAssetInputsEditor } from "../components/TaskSharedAssetInputsEditor";
+import {
+  applySupersededVersionUpdate,
+  parseInitialTaskSharedAssetInputs,
+  removeTaskSharedAssetInput,
+  toCreateTaskSharedAssetInputsPayload,
+  type TaskSharedAssetInputDraft,
+} from "../task-shared-asset-inputs";
 import { api, type CanvasSummary, type EffectiveFindingProtocol, type FindingProtocolConfig, type FindingSummary, type Project } from "../api";
 import { useTaskCanvasList } from "./useTaskCanvasList";
 import { useOperationFeedback } from "../use-operation-feedback";
@@ -31,7 +40,7 @@ type Filter = "" | "active" | "findings" | "archived" | "knowledge_history";
 /** 立即开始，或指定墙钟时间（按浏览器本地时区选择，提交为 ISO UTC）。 */
 type ScheduleMode = "immediate" | "at";
 
-function NewTaskForm({ projectId, initialSeedIds = [], initialChainMode = false, onDone, onCancel, flash }: { projectId: string; initialSeedIds?: string[]; initialChainMode?: boolean; onDone: (canvasId: string) => void; onCancel: () => void; flash: ReturnType<typeof useOperationFeedback>["flash"] }) {
+function NewTaskForm({ projectId, initialSeedIds = [], initialChainMode = false, initialAssetInputs = [], onDone, onCancel, flash }: { projectId: string; initialSeedIds?: string[]; initialChainMode?: boolean; initialAssetInputs?: TaskSharedAssetInputDraft[]; onDone: (canvasId: string) => void; onCancel: () => void; flash: ReturnType<typeof useOperationFeedback>["flash"] }) {
   const projectDefault = useProjectDefault(projectId);
   const initialTemplate = defaultComposeTaskTemplate(initialSeedIds.length, initialChainMode);
   const [form, setForm] = useState<{ title: string; content: string; kind: "standard" | "compose"; network: "project" | "allow" | "deny"; schedule: ScheduleMode; startAtLocal: string; targetSoftware: string; targetVersion: string }>({
@@ -49,6 +58,8 @@ function NewTaskForm({ projectId, initialSeedIds = [], initialChainMode = false,
   const [deviceDraft, setDeviceDraft] = useState(EMPTY_TASK_DEVICE);
   const parsedDevice = parseTaskDevice(deviceDraft);
   const [contractFeedback, setContractFeedback] = useState<TaskContractFeedback>({});
+  const [selectedAssetInputs, setSelectedAssetInputs] = useState<TaskSharedAssetInputDraft[]>(() => initialAssetInputs);
+  const [assetInputErrors, setAssetInputErrors] = useState<SharedAssetInputErrorDetail[]>([]);
   const [createdCanvasId, setCreatedCanvasId] = useState<string | null>(null);
   const parsedContract = parseTaskContractDraft(contractDraft);
   const [findingProtocol, setFindingProtocol] = useState<FindingProtocolConfig | null>(null);
@@ -150,6 +161,7 @@ function NewTaskForm({ projectId, initialSeedIds = [], initialChainMode = false,
           if (parsedContract.error) { setOptionsOpen(true); return flash(parsedContract.error, "error"); }
           if (parsedDevice.error) { setOptionsOpen(true); return flash(parsedDevice.error, "error"); }
           setContractFeedback({});
+          setAssetInputErrors([]);
           if (!form.title.trim()) return flash("请填写任务标题", "error");
           if (!form.content.trim()) return flash("请填写任务描述", "error");
           if (form.kind === "compose" && selectedSeedIds.size === 0) {
@@ -166,6 +178,7 @@ function NewTaskForm({ projectId, initialSeedIds = [], initialChainMode = false,
           }
           setSubmitting(true);
           try {
+            const sharedAssetInputsPayload = toCreateTaskSharedAssetInputsPayload(selectedAssetInputs);
             const result = await api.createTask(projectId, {
               ...(parsedContract.contract ? { task_contract: parsedContract.contract } : {}),
               ...(parsedDevice.device ? { device: parsedDevice.device } : {}),
@@ -176,6 +189,7 @@ function NewTaskForm({ projectId, initialSeedIds = [], initialChainMode = false,
               ...(form.network === "project" ? {} : { allow_egress: form.network === "allow" }),
               ...(findingProtocol ? { finding_protocol: findingProtocol } : {}),
               ...(scheduledStartAt ? { scheduled_start_at: scheduledStartAt } : {}),
+              ...(sharedAssetInputsPayload ? { shared_asset_inputs: sharedAssetInputsPayload } : {}),
               // #1320：目标环境随创建一起提交，服务端冻结进 Job 快照；留空则不声明。
               ...taskEnvironmentPayload(form.targetSoftware, form.targetVersion),
             });
@@ -190,7 +204,14 @@ function NewTaskForm({ projectId, initialSeedIds = [], initialChainMode = false,
               setCreatedCanvasId(result.canvas_id);
             } else onDone(result.canvas_id);
           } catch (error) {
-            if (error instanceof ApiRequestError) setContractFeedback(error.taskContractFeedback);
+            if (error instanceof ApiRequestError) {
+              setContractFeedback(error.taskContractFeedback);
+              const inputErrs = error.sharedAssetInputFeedback.shared_asset_input_errors;
+              if (inputErrs?.length) {
+                setAssetInputErrors(inputErrs);
+                return;
+              }
+            }
             flash(`创建失败：${error instanceof Error ? error.message : error}`, "error");
           } finally {
             setSubmitting(false);
@@ -333,6 +354,22 @@ function NewTaskForm({ projectId, initialSeedIds = [], initialChainMode = false,
               </div>
             </section>
           )}
+
+          <TaskSharedAssetInputsEditor
+            projectId={projectId}
+            value={selectedAssetInputs}
+            onChange={(next) => { setSelectedAssetInputs(next); setAssetInputErrors([]); }}
+            errors={assetInputErrors}
+            onAcceptSuperseded={(detail) => {
+              setSelectedAssetInputs((current) => applySupersededVersionUpdate(current, detail));
+              setAssetInputErrors((current) => current.filter((err) => err.superseded_detail?.selected_version_id !== detail.selected_version_id));
+            }}
+            onRemoveVersion={(versionId) => {
+              setSelectedAssetInputs((current) => removeTaskSharedAssetInput(current, versionId));
+              setAssetInputErrors((current) => current.filter((err) => err.superseded_detail?.selected_version_id !== versionId));
+            }}
+            disabled={submitting || Boolean(createdCanvasId)}
+          />
 
           <TaskContractFeedbackView feedback={contractFeedback} />
           <SnapshotConfigurationNotice feedback={contractFeedback} projectId={projectId} />
@@ -478,6 +515,7 @@ export function TasksPage() {
   const { projectId } = useParams<{ projectId: string }>();
   const retryAction = useTaskRetry(projectId, confirm);
   const navigate = useNavigate();
+  const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const activeView = searchParams.get("view") === "automation" ? "automation" : "tasks";
   const setActiveView = (nextView: "tasks" | "automation") => {
@@ -494,10 +532,14 @@ export function TasksPage() {
     () => isComposeChainMode(searchParams.get("mode")),
     [searchParams],
   );
+  const initialAssetInputs = useMemo(
+    () => parseInitialTaskSharedAssetInputs(searchParams, location.state),
+    [searchParams, location.state],
+  );
   const [project, setProject] = useState<Project | undefined>();
   const [filter, setFilter] = useState<Filter>("");
   const { message, kind, flash, clear } = useOperationFeedback(projectId);
-  const [creating, setCreating] = useState(initialSeedIds.length > 0);
+  const [creating, setCreating] = useState(initialSeedIds.length > 0 || initialAssetInputs.length > 0);
   const [clock, setClock] = useState(() => Date.now());
 
   const listStatus = filter === "archived" || filter === "knowledge_history" ? filter : "active";
@@ -706,7 +748,7 @@ export function TasksPage() {
           {hasData && <div role="group" aria-label="任务列表统计" className="mb-5 flex flex-wrap gap-2"><span className="rounded-full bg-white/[.025] px-3 py-2 font-mono text-[9px] text-zinc-600 ring-1 ring-white/[.045]"><strong className="mr-2 text-zinc-300">{visibleCount}</strong>{listLabel}</span><span className="rounded-full bg-run-400/[.055] px-3 py-2 font-mono text-[9px] text-run-400 ring-1 ring-run-400/10"><strong className="mr-2">{activeCount}</strong>正在推进</span><span className="rounded-full bg-high-500/[.055] px-3 py-2 font-mono text-[9px] text-high-500 ring-1 ring-high-500/10"><strong className="mr-2">{findingCount}</strong>风险发现</span></div>}
           {error && <div role="alert" className="mb-4 rounded-2xl bg-red-950/20 px-4 py-3 text-[12px] text-red-300 ring-1 ring-red-500/20">{error}</div>}
           <FeedbackNotice message={message} kind={kind} onDismiss={clear} />
-          {creating && <NewTaskForm projectId={projectId} initialSeedIds={initialSeedIds} initialChainMode={initialChainMode} flash={flash} onCancel={() => { setCreating(false); setSearchParams({}, { replace: true }); }} onDone={(canvasId) => navigate(`/projects/${projectId}/tasks/${canvasId}`)} />}
+          {creating && <NewTaskForm projectId={projectId} initialSeedIds={initialSeedIds} initialChainMode={initialChainMode} initialAssetInputs={initialAssetInputs} flash={flash} onCancel={() => { setCreating(false); setSearchParams({}, { replace: true }); }} onDone={(canvasId) => navigate(`/projects/${projectId}/tasks/${canvasId}`)} />}
 
           {loading ? <div role="status" aria-label="正在加载任务列表"><PageSkeleton rows={3} /></div> : !hasData ? null : filtered.length === 0 ? <EmptyState title={listStatus === "knowledge_history" ? "暂无知识整理历史" : canvases.length ? "没有匹配当前筛选的任务" : "下达第一项任务"} hint={canvases.length || listStatus === "knowledge_history" ? "切换筛选条件查看其它任务。" : "新建任务后将在这里展示进度与发现。"} action={!canvases.length && project?.status === "active" && listStatus === "active" && <PrimaryButton onClick={() => setCreating(true)}>下达任务</PrimaryButton>} /> : (
             <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-3">
