@@ -156,7 +156,11 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 - JSON 编辑须带 `expected_version` 与 `expected_metadata_etag`。分类更正仅带 `version_id`、`expected_classification_revision`、`classification_changes`，不得混写正文和说明。每个维度提交完整的 `add` 和 `remove` 数组，传 `null` 恢复自动判断。
 - 同一文件上传新版本用 `application/octet-stream`，必传 `X-Expected-Version`，可传 `X-Asset-Content-Type`。不传路径或归属。遇到 `409` 先核对当前版本和修订，禁止自动覆盖。
 
-Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻结的 `list_shared_assets` / `publish_shared_asset`。前者支持 `scope/prefix/query/labels/sort/limit/offset` 并投影 `summary/updated_at`，后者支持可选 `summary` 且只能发布普通 `/workspace` 正则文件到 project 或当前绑定 Finding，不能写 platform。
+Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻结的 `list_shared_assets` / `request_shared_asset` / `publish_shared_asset`（通过 Job-scoped Control API `/control/v1/jobs/:jobId/operations/:operationId`）：
+- `list_shared_assets` 支持 `scope/prefix/query/labels/sort/limit/offset` 并投影 `summary/updated_at/delivered/candidate_count/delivered_count`；仅本 Attempt 已确认交付的条目带 `read_path` / `mount_path`，实时过滤已撤权/隔离/归档/禁用平台策略的候选且不披露隔离状态。
+- `request_shared_asset` 仅普通 Worker 角色（`role_kind=role`）可用（Hub/Verify/Report/隔离作业一律拒绝）；接收严格 `{version_id, content_sha256, reason?}` 与 UUID `Idempotency-Key`，经 `job_attempt_effects`（`effect_kind='shared_asset_deliver'`，`replay_policy='never'`）登记额度并原子硬链接发布到受管卷 `published/` 只读子树；可修正错误走 `RepairFeedback` 同会话闭环，`effect_pending`/`unknown` 仅允许 `GET /control/v1/jobs/:jobId/operations/request_shared_asset?receipt_key=<uuid>` 只读对账、严禁自动重放。
+- `publish_shared_asset` 支持可选 `summary` 且只能发布普通 `/workspace` 正则文件到 project 或当前绑定 Finding，不能写 platform。
+- `mark_job_done.report_citations` 仅接受本 Attempt 在 `job_attempt_effects` 中已确认交付（`status='settled'` 且 `outcome='delivered'`）的共享资产版本，未交付候选不得冒充本次已读原件。
 
 ### Canvas 工作区快照（#1512）
 

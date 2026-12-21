@@ -106,7 +106,7 @@ export BLOB_S3_FORCE_PATH_STYLE=true
    - `PATCH /shared-assets/:id` 要求内容版本和元数据校验值同时匹配。只改说明和标签时原地更新，改正文时创建不可变新版本并复查配额。
    - `DELETE /shared-assets/:id` 在无引用时删除资产元数据，保留内容供后续回收。有作业或消息引用时转为归档。隔离资产拒绝归档和删除，无论是否存在历史引用。
    - 项目包导入导出仍在 `/projects/:projectId/transfer`。本次未扩大原件导出范围。
-3. **Job 准备**：Job provision → BlobStore `materializeLocal`（S3 模式下载至 `BLOB_S3_CACHE_DIR`）→ 写入命名卷并以只读（`:ro`）挂载至 `/workspace/.deepsonar/shared`，同时在目录清单中投影 `summary` 与 `updated_at`。
+3. **Job 准备与按需只读交付（ADR-0033 阶段 C）**：取消启动期全量预挂载。Job 仅对必需初始交付项（或显式绑定的报告来源）经 BlobStore `materializeLocal` 写入受管卷 `published/` 子树；无候选且无初始文件的作业不建空卷；有候选且获准按需交付的普通 Worker 仅挂载受管卷 `published/` 只读子树至 `/workspace/.deepsonar/shared`（同卷根兄弟目录 `staging/` 与 `host-meta/` 绝不暴露给来宾），运行中按需经 `request_shared_asset` 实时复核权限/完整性/租约/额度后硬链接原子发布并记入 `job_attempt_effects`（`effect_kind = 'shared_asset_deliver'`，`replay_policy = 'never'`）。`mark_job_done.report_citations` 仅接纳本 Attempt 在 `job_attempt_effects` 中已确认结算为 `delivered` 的共享资产来源。
 
 数据库中的 `blob_uri` 始终保存逻辑 CAS 路径；设置 `BLOB_S3_PREFIX` 后，桶内实际对象键为 `BLOB_S3_PREFIX` 与该逻辑路径的拼接。
 
@@ -222,11 +222,11 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 | 工具 | Agent 视角 | 存储后端（fs / S3） |
 | --- | --- | --- |
-| `list_shared_assets` | 查看冻结目录清单及 `mount_path` / `read_path` / `summary` / `updated_at`；支持按 `scope`、`prefix`、`query`、`labels` 筛选与 `sort`（`key` / `newest`）排序 | 透明：清单来自挂载卷或工作区副本 |
-| *（无下载工具）* | 用常规 `Read` / `cat` 读取 `mount_path` 下的文件 | Scheduler 已预先将字节物化进只读卷 |
+| `list_shared_assets` | 查看冻结候选目录与当前 Attempt 交付状态（`delivered`、`candidate_count`、`delivered_count`、`summary`、`updated_at`）；仅已确认交付条目返回 `read_path` / `mount_path`，实时隐藏已撤权/隔离/禁用平台策略候选 | 透明：元数据来自冻结快照与实时数据库授权/交付账本 |
+| `request_shared_asset` | 仅普通 Worker 角色可用；成对提交 `(version_id, content_sha256)` 与 UUID `Idempotency-Key` 申请单文件只读交付；可修正错误走 `RepairFeedback`，`effect_pending`/`unknown` 仅允许 `GET ?receipt_key=<uuid>` 只读对账、严禁自动重放 | Scheduler 事务外从 `shared_asset_blobs` 读取字节到同卷根 `staging/` 校验摘要，短临界区复核权限/租约/代际后硬链接原子曝光至 `published/` |
 | `publish_shared_asset` | 提案工作区文件路径与可选 `summary` / `labels` | Scheduler `createSharedAsset` → BlobStore `put` |
 
-Agent 不会获得任何 S3 凭据，也不得直接访问对象存储。平台有意**不提供** `download_shared_asset` 控制工具：预挂载保持「Agent 只提案、Scheduler 拥有字节与外部访问」的安全边界。
+Agent 不会获得任何 S3 凭据，也不得直接访问对象存储。平台有意**不提供**对象存储直连下载工具：受控按需交付与只读 `published/` 发布子树继续保持「Agent 只提案、Scheduler 拥有字节、权限校验与外部访问」的可信内核边界。
 
 ### Real 沙箱 helper
 
@@ -256,7 +256,7 @@ Dispatcher、Reaper、reconcile 与受管资源清理共用同一套 fence 语�
   - 已核验可回收：`deepsonar_shared_assets_orphan_volumes_reclaimable`、`deepsonar_shared_assets_orphan_volume_age_seconds`
   - 无分配回执且本库无对应 Job，待人工核对：`deepsonar_shared_assets_orphan_volumes_untracked`、`deepsonar_shared_assets_orphan_volume_untracked_age_seconds`
   - 回执核验冲突：`deepsonar_shared_assets_orphan_volumes_conflict`、`deepsonar_shared_assets_orphan_volume_conflict_age_seconds`
-- **Kubernetes 边界**：Kubernetes PVC 清理仍依赖本库中存在对应 Job 记录，不扩展上述 generation 隔离语义。
+- **Kubernetes 代际隔离与发布子树（ADR-0033 阶段 C）**：[Kubernetes 共享资产卷管理器](../packages/runtime-sandbox/src/kubernetes-shared-assets-volume.ts)已同步升级为代际隔离 PVC（`deepsonar-assets-g<32hex>`），与 Docker 共用 `allocationReceipt` 归属核验与 `published/` / `staging/` / `host-meta/` 分离布局，并强制向 Pod VolumeMount 注入 `subPath: "published"` + `readOnly: true`（未证实支持 `subPath` 时 fail closed 拒绝准入）。
 
 ### Docker 管理器 generation 隔离
 

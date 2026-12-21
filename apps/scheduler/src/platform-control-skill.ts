@@ -122,6 +122,15 @@ Job 终态后 Control token 不再可用，由管理面按项目权限查看既�
 
 \`reconcile_effects\` 只请求 Scheduler 按逐 effect 的宿主证据安全对账；\`stop\` 请求既有生命周期停止。\`interrupted\`、sandbox_id 缺失和 unknown 数量为零都不是完成证明。HTTP 200 仍只表示 \`persisted_deferred\`，不等于已对账、已停止或 Job 成功。旧回执不改写；只有原活动 Attempt 收到允许修正的反馈，才可用新 key/下一 revision 重提完成，并重新经过原来的 Completion、Verify、Plan 与预算门。
 
+## 共享资产按需只读交付
+
+共享资产采用「按 Job 冻结候选上限、按 Attempt 按需只读交付」：
+- 静态 \`catalog.json\` 只列出启动时已初始交付的原件，并带 \`generated_at\`；候选全集不会自动预挂载。
+- 调用 \`list_shared_assets\` 查看本 Job 冻结候选与当前 Attempt 交付状态；**仅 \`delivered=true\` 的条目返回 \`read_path\` / \`mount_path\`**，未交付候选不含可读路径。
+- 获准 \`request_shared_asset\` 时，从 \`list_shared_assets\` 成对复制同一条记录的 \`version_id\` 与 \`content_sha256\`，携带新的 UUID \`Idempotency-Key\` 提交；宿主重验当前权限、完整性、租约与额度后原子发布到 \`/workspace/.deepsonar/shared\` 只读发布子树并返回 \`read_path\`。
+- 若请求参数错误或版本/摘要不符，按 \`RepairFeedback\`（\`model_correctable\`）重查 \`list_shared_assets\` 并修正后换新 \`Idempotency-Key\` 重提，单次拒绝不终止主任务。
+- 若响应丢失或返回 \`effect_pending\` / \`unknown\`，调用 \`GET $DEEPSONAR_API_BASE_URL/operations/request_shared_asset?receipt_key=<原UUID>\` 做只读回执/对账查询；**严禁对未确认或未知效果换新 key 自动重放**。
+
 ## 操作与完成
 
 只能调用能力发现和本 Job 冻结的 \`platform_tools\` 操作，遵守返回的参数 Schema、相对
@@ -207,10 +216,18 @@ function sharedAssetUpdatedMs(candidate: FrozenSharedAsset): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-/** 按范围、前缀、关键词、标签与排序筛选已经清洗、冻结的共享资产目录。 */
+/** 按范围、前缀、关键词、标签与排序筛选已经清洗、冻结的共享资产目录。
+ * 严格遵守 ADR-0033：剥离 blob_uri，仅本 Attempt 已确认交付的条目携带 read_path / mount_path，
+ * 未交付候选严禁返回可读路径或假路径。
+ */
 export function filterFrozenSharedAssets(
   catalog: Record<string, unknown>,
   input: { scope?: unknown; prefix?: unknown; query?: unknown; labels?: unknown; sort?: unknown; limit?: unknown; offset?: unknown } = {},
+  deliveryContext?: {
+    deliveredVersionIds?: ReadonlySet<string>;
+    deliveredReadPaths?: ReadonlyMap<string, string>;
+    canRequestAssets?: boolean;
+  },
 ): Record<string, unknown> {
   const scope = typeof input.scope === "string" ? input.scope : undefined;
   const prefix = typeof input.prefix === "string" ? input.prefix : undefined;
@@ -244,11 +261,62 @@ export function filterFrozenSharedAssets(
   const rawOffset = Number.isSafeInteger(input.offset) ? Number(input.offset) : 0;
   const limit = Math.max(0, Math.min(rawLimit, 500));
   const offset = Math.max(0, rawOffset);
-  const assets = ordered.slice(offset, offset + limit).map((asset) => ({
-    ...asset,
-    mount_path: asset.mount_path ?? asset.read_path ?? null,
-    read_path: asset.read_path ?? asset.mount_path ?? null,
-  }));
-  return { ...catalog, readonly: true, assets, total: ordered.length, limit, offset,
-    next_offset: offset + assets.length < ordered.length ? offset + assets.length : null };
+  const deliveredIds = deliveryContext?.deliveredVersionIds;
+  const deliveredPaths = deliveryContext?.deliveredReadPaths;
+  const canRequest = deliveryContext?.canRequestAssets === true;
+
+  const isDelivered = (asset: FrozenSharedAsset): boolean => {
+    const versionId = typeof asset.version_id === "string" ? asset.version_id : "";
+    if (deliveredIds) return Boolean(versionId && deliveredIds.has(versionId));
+    return asset.delivered === true;
+  };
+
+  let deliveredCount = 0;
+  for (const item of all) {
+    if (item && typeof item === "object" && !Array.isArray(item) && isDelivered(item as FrozenSharedAsset)) {
+      deliveredCount += 1;
+    }
+  }
+
+  const assets = ordered.slice(offset, offset + limit).map((asset) => {
+    const { blob_uri: _blobUri, mount_path: rawMountPath, read_path: rawReadPath, ...rest } = asset;
+    const versionId = typeof asset.version_id === "string" ? asset.version_id : "";
+    const delivered = isDelivered(asset);
+    const contentSha = typeof rest.content_sha256 === "string"
+      ? rest.content_sha256
+      : typeof rest.sha256 === "string"
+        ? rest.sha256
+        : undefined;
+    const availability = delivered ? "delivered" : canRequest ? "requestable" : "catalog_only";
+    if (!delivered) {
+      return {
+        ...rest,
+        ...(contentSha ? { content_sha256: contentSha } : {}),
+        delivered: false,
+        availability,
+      };
+    }
+    const resolvedPath = (versionId ? deliveredPaths?.get(versionId) : undefined)
+      ?? (typeof rawReadPath === "string" && rawReadPath ? rawReadPath : undefined)
+      ?? (typeof rawMountPath === "string" && rawMountPath ? rawMountPath : null);
+    return {
+      ...rest,
+      ...(contentSha ? { content_sha256: contentSha } : {}),
+      delivered: true,
+      availability,
+      ...(resolvedPath ? { mount_path: resolvedPath, read_path: resolvedPath } : {}),
+    };
+  });
+  return {
+    ...catalog,
+    readonly: true,
+    assets,
+    total: ordered.length,
+    candidate_count: all.length,
+    delivered_count: deliveredCount,
+    can_request_assets: canRequest,
+    limit,
+    offset,
+    next_offset: offset + assets.length < ordered.length ? offset + assets.length : null,
+  };
 }

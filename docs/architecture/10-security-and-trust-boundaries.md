@@ -124,7 +124,7 @@ Installed-SDK regression is local engineering evidence, not actual new pinned-se
 
 缺少本库回执的历史存量卷（如 #1489 现场既有旧卷）在 Job 不存在时永久保留、绝不自动删除，需人工核对后手动清理并单独计入 `deepsonar_cleanup_untracked_volumes`；其余无回执卷仍须有本库 Job。
 
-显式生命周期中的精确共享资产清理保留既有语义，不供扫描追认未知归属。共享资产 guest 探针要求唯一的只读挂载，不能以目录存在或可写挂载冒充已落实冻结的 read-only 约束；此探针不认证远端来源。
+显式生命周期中的精确共享资产清理保留既有语义，不供扫描追认未知归属。共享资产挂载在 Docker 与 Kubernetes 双运行时均只允许挂载 `published/` 只读发布子树并由 guest 探针拒绝卷根、`staging/`、`host-meta/` 或 `.staging` 暴露，不能以目录存在或可写挂载冒充已落实冻结的 read-only 约束；此探针不认证远端来源。`request_shared_asset` 仅限普通 Worker 角色（隔离作业、Hub、Verify、Report 一律 fail closed 且不披露越权/隔离资产存在性），交付通过 `job_attempt_effects`（`replay_policy='never'`）登记，`effect_pending` / `unknown` 仅允许只读对账、严禁自动重放。
 
 OCI 镜像导入在创建扫描的事务内校验并锁定凭据，与删除互斥；凭据检查通过但未提交的导入不能在删除之后留下悬空扫描引用。既有活动扫描阻止删除，导入失去凭据时原子回滚，不依赖 JSON 引用存在外键，也不扩大准入权限。
 
