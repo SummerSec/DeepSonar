@@ -219,7 +219,7 @@ Finding 记录保持不可变历史真相：重复仅体现在查询与计数口
 | `GET /findings`（`fingerprint` 过滤） | `findings:read` | 逗号分隔精确匹配，用于跨 Job 同值查询，仍受项目 scope 与游标页约束 |
 | `PATCH /findings/:id/disposition`（`duplicate`） | `findings:write` | `disposition=duplicate` 须提供同项目、存在且非自身的 `duplicate_of`（不可见返 400 `DUPLICATE_TARGET_NOT_FOUND`，非 duplicate 携带返 400 `DUPLICATE_TARGET_NOT_ALLOWED`）；`confirmed_vuln` 可独立于 `verify_status` 人工确认（#1264） |
 | `GET /projects/:id/findings/summary` | `findings:read` | 除记录数外返回 `distinct_by_fingerprint` / `distinct_by_cluster`（未分组按记录计）；`duplicate` 在 disposition 桶单列，不与 `refuted` / `inconclusive` 混算 |
-| `POST /projects/:id/finding-research/recluster` | `findings:write` | 项目级显式重聚类（#1725）；请求体 `{dry_run?, include_singletons?}`，缺省 `dry_run=true` 只读预览归组变化与簇内 `verify_status`/`disposition`/`severity` 冲突；显式 `dry_run=false` 在项目 advisory lock 内幂等重算 `finding_research*` 并写审计，绝不修改 `findings` 表；配套离线运维脚本 `pnpm finding-research:recluster` |
+| `POST /projects/:id/finding-research/recluster` | `findings:write` | 项目级显式重聚类（#1725）；请求体 `{dry_run?, include_singletons?}`，缺省 `dry_run=true` 只读预览归组变化与簇内 `verify_status`/`disposition`/`severity` 冲突；显式 `dry_run=false` 在项目 advisory lock 内幂等重算 `finding_research*` 并写审计，对含相反结论（`has_opposing_verdict`）的冲突簇跳过归属改写以保留成员独立可见性，绝不修改 `findings` 表；配套离线运维脚本 `pnpm finding-research:recluster` |
 
 数据库以复合外键 `(project_id, duplicate_of) → findings(project_id, id)`、成对约束 `duplicate ⟺ duplicate_of NOT NULL` 及防自指向 CHECK 兜底。Agent 控制面 `graph_query(kind="findings")` 同步支持可选 `scope="project"` 与 `query`/`location` 做项目内有界只读查重摘要（仍由当前 Job 绑定 `project_id`，禁止传 `project_id`/`canvas_id`，不含全文 `summary`，跨画布不进 `referable_ids`，`verify` 盲审拒绝），`emit_finding` 成功接受后返回非阻断 `duplicate_candidates` 提示（不因启发式命中硬阻断合法提交）。
 

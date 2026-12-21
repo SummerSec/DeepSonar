@@ -651,7 +651,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：Research 必须以有界批次产生 canonical anchor、dedupe cluster、重复理由和保留全部来源 Finding 的映射；不得删除候选或修改 Finding 的 verify_status、severity、disposition。
 - **决策来源**：研究排序辅助注意力，不能成为技术验证或人工处置的隐式写入者。
-- **实现状态**：as-built；批次与累计上限见[研究策略](../../apps/scheduler/src/domains/finding-research/policy.ts)，研究失败只记录 run。#1725 升级为 `finding-research-v2`（上游 Bug/CVE/GHSA/OSS-Fuzz/修复 commit 启发式锚点、location 装饰前后缀规范化、有界前段摘要防稀释，并排除受检基线提交与否定/参考语境），新增显式幂等项目级重聚类 `POST /projects/:id/finding-research/recluster` 与 `pnpm finding-research:recluster`（默认 `dry_run` 只读预览并独立报告簇内 `verify_status`/`disposition`/`severity` 冲突，不改写 `findings`），以及 `emit_finding` 非阻断 `duplicate_candidates` 回执提示。
+- **实现状态**：as-built；批次与累计上限见[研究策略](../../apps/scheduler/src/domains/finding-research/policy.ts)，研究失败只记录 run。#1725 升级为 `finding-research-v2`（上游 Bug/CVE/GHSA/OSS-Fuzz/修复 commit 启发式锚点、location 装饰前后缀规范化、有界前段摘要防稀释，并排除受检基线提交与否定/参考语境），新增显式幂等项目级重聚类 `POST /projects/:id/finding-research/recluster` 与 `pnpm finding-research:recluster`（默认 `dry_run` 只读预览并独立报告簇内 `verify_status`/`disposition`/`severity` 冲突，`apply` 跳过含相反结论 `has_opposing_verdict` 冲突簇的归属改写以保持独立可见性，不改写 `findings`），以及 `emit_finding` 非阻断 `duplicate_candidates` 回执提示。
 - **代码入口**：[Research anchors](../../apps/scheduler/src/domains/finding-research/anchors.ts)、[Research policy](../../apps/scheduler/src/domains/finding-research/policy.ts)、[Research application](../../apps/scheduler/src/domains/finding-research/application.ts)、[Research recluster](../../apps/scheduler/src/domains/finding-research/recluster.ts)、[Research lookup](../../apps/scheduler/src/domains/finding-research/lookup.ts)、[schema](../../database/schema.sql)。
 - **验证证据**：`pnpm ci:unit:finding-research`、`pnpm ci:integration:finding-research`。
 
