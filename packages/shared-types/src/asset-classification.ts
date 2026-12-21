@@ -5,11 +5,14 @@ export const assetDomains = ["web", "mobile", "desktop", "iot", "server", "cloud
 export const assetKinds = ["source", "api", "document", "package", "firmware", "config", "dataset", "log"] as const;
 export const assetPlatforms = ["android", "ios", "windows", "macos", "linux"] as const;
 export const assetFacets = ["domains", "kinds", "platforms"] as const;
+export type AssetDomain = typeof assetDomains[number];
+export type AssetKind = typeof assetKinds[number];
+export type AssetPlatform = typeof assetPlatforms[number];
 export type AssetFacet = typeof assetFacets[number];
 export type AssetSelections = {
-  domains: Array<typeof assetDomains[number]>;
-  kinds: Array<typeof assetKinds[number]>;
-  platforms: Array<typeof assetPlatforms[number]>;
+  domains: AssetDomain[];
+  kinds: AssetKind[];
+  platforms: AssetPlatform[];
 };
 
 export const assetCategoryNames = {
@@ -54,3 +57,83 @@ export type AssetClassificationDetail = AssetClassification & {
   observations: AssetObservations;
   corrections: AssetCorrections;
 };
+
+// ---------- 阶段 B：任务显式共享资产输入与冻结快照共享契约 ----------
+
+export const MAX_SHARED_ASSET_INPUTS = 50;
+export const SHARED_ASSET_SHA256_RE = /^[0-9a-f]{64}$/;
+
+/** 创建任务/作业时可选提交的精确共享资产版本引用；严禁接受宿主机路径或跨项目开关。 */
+export const SharedAssetInputRef = z.object({
+  version_id: z.string().uuid(),
+  content_sha256: z.string().trim().toLowerCase().regex(
+    SHARED_ASSET_SHA256_RE,
+    "content_sha256 必须为 64 位小写十六进制 SHA-256 摘要",
+  ),
+}).strict();
+export type SharedAssetInputRef = z.infer<typeof SharedAssetInputRef>;
+
+export const SharedAssetInputsList = z.array(SharedAssetInputRef).max(MAX_SHARED_ASSET_INPUTS);
+
+export const sharedAssetIsolationModes = [
+  "standard",
+  "catalog_readonly",
+  "independent_review",
+  "report",
+  "knowledge_isolated",
+  "trial_arm_asset_free",
+  "system_asset_free",
+] as const;
+export type SharedAssetIsolationMode = typeof sharedAssetIsolationModes[number];
+
+export type SharedAssetDeliveryState = "delivered" | "candidate";
+
+export type SharedAssetSelectionBasis =
+  | "explicit_user_input"
+  | "contract_required"
+  | "finding_association"
+  | "report_bound_source"
+  | "scope_candidate";
+
+export type FrozenSharedAssetClassification = AssetSelections & {
+  suggestions: AssetSelections;
+  revision: number;
+};
+
+export interface FrozenSharedAssetsPolicy {
+  policy_version: string;
+  isolation_mode: SharedAssetIsolationMode;
+  can_list_catalog: boolean;
+  can_request_assets: boolean;
+  allow_initial_delivery: boolean;
+  expose_prompt_hint: boolean;
+  initial_delivery_version_ids: string[];
+  explicitly_associated_version_ids: string[];
+}
+
+export interface SharedAssetSupersededDetail {
+  asset_id: string;
+  key: string;
+  selected_version_id: string;
+  selected_version: number;
+  current_version_id: string;
+  current_version: number;
+  current_sha256: string;
+}
+
+export interface SharedAssetInputErrorDetail {
+  index: number;
+  field: string;
+  code:
+    | "invalid_shared_asset_input"
+    | "conflicting_shared_asset_input"
+    | "version_not_in_authorized_scope"
+    | "content_sha256_mismatch"
+    | "version_superseded_requires_confirmation";
+  message: string;
+  guidance: string;
+  repairable: boolean;
+  requires_user_confirmation: boolean;
+  preserve_draft: boolean;
+  superseded_detail?: SharedAssetSupersededDetail;
+}
