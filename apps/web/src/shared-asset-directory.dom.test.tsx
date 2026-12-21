@@ -1245,3 +1245,96 @@ test("目录参数重复传入，中文路径只编码一次，原始文件更�
   assert.equal(seen[2].headers.get("x-expected-metadata-etag"), null);
   assert.equal(seen[2].body, uploaded);
 });
+
+test("稳定翻页复用保留行后，从旧行打开详情以最新读取的摘要与分类修订为准且不把旧行元数据当作最新状态保存", async (t) => {
+  const { root, click, dom, document } = await setup(t);
+  const makeRow = (index: number): SavedAsset => {
+    const base = asAsset(preview(1));
+    return {
+      ...base, id: `id-${index}`, version_id: `ver-${index}`, logical_key: `项-${index}.txt`,
+      metadata_etag: `etag-${index}`, labels_json: { summary: `旧摘要-${index}` },
+    };
+  };
+  const page0 = Array.from({ length: 50 }, (_, i) => makeRow(i));
+  const page1 = [makeRow(50)];
+  const rev = "b".repeat(64);
+  t.mock.method(api, "projectSharedAssets", async (_projectId: string, query?: { offset?: number }) => {
+    const offset = query?.offset ?? 0;
+    const items = offset === 0 ? page0 : page1;
+    return {
+      items, offset, limit: 50, result_revision: rev,
+      counts: { exact: 51, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
+    };
+  });
+  const latestDetail: SavedAsset = {
+    ...page0[0]!,
+    metadata_etag: "fresh-etag-from-other-session",
+    labels_json: { summary: "他人并发修改后的最新摘要" },
+    classification: {
+      domains: ["web"], kinds: [], platforms: [],
+      suggestions: { domains: [], kinds: [], platforms: [] },
+      revision: 3, pending: false, corrected: true, rule_revision: 10,
+      observations: { domains: [], kinds: [], platforms: [], format: "text", evidence: "unknown" },
+      corrections: { domains: { add: ["web"], remove: [] } },
+    },
+  };
+  const detailsMock = t.mock.method(api, "sharedAssetDetails", async (id: string) => {
+    assert.equal(id, "id-0");
+    return latestDetail;
+  });
+  let savedCorrection: SharedAssetCorrection | undefined;
+  t.mock.method(api, "correctSharedAsset", async (_id: string, body: SharedAssetCorrection) => {
+    savedCorrection = body;
+    return {
+      ...latestDetail,
+      classification: { ...latestDetail.classification, domains: ["mobile", "web"], revision: 4 },
+    };
+  });
+  let savedSummaryEdit: Parameters<typeof api.updateSharedAsset>[1] | undefined;
+  t.mock.method(api, "updateSharedAsset", async (_id: string, body: Parameters<typeof api.updateSharedAsset>[1]) => {
+    savedSummaryEdit = body;
+    return {
+      ...latestDetail,
+      metadata_etag: "etag-after-summary-edit",
+      labels_json: { summary: body.summary ?? undefined },
+      classification: { ...latestDetail.classification, domains: ["mobile", "web"], revision: 4 },
+    };
+  });
+  const { AuthProvider } = await import("./auth");
+  const { SharedAssetsPanel } = await import("./SharedAssetsPanel");
+  t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
+  t.mock.method(api, "sharedAssetPolicy", async () => ({ platform_enabled: false, revision: 1 }));
+  t.mock.method(api, "previewSharedAsset", async (asset: SharedAsset) => ({
+    ...preview(asset.version),
+    id: asset.id, version_id: asset.version_id, metadata_etag: asset.metadata_etag, logical_key: asset.logical_key,
+    content_sha256: asset.content_sha256,
+  }));
+  await act(async () => root.render(<AuthProvider><SharedAssetsPanel projectId="project" /></AuthProvider>));
+  await click("加载更多");
+  assert.equal(document.body.textContent!.includes("项-50.txt"), true);
+  // 翻页后保留行 id-0 仍来自 page0；点击打开详情必须重读最新元数据与分类修订。
+  const firstRowButton = [...document.querySelectorAll("button")].find((b) => b.textContent?.includes("项-0.txt"));
+  assert.ok(firstRowButton);
+  await act(async () => { firstRowButton.click(); });
+  assert.equal(detailsMock.mock.callCount(), 1);
+  assert.match(document.body.textContent!, /他人并发修改后的最新摘要/);
+  await click("更正分类");
+  await click("移动端");
+  await click("保存分类");
+  assert.ok(savedCorrection, "应使用最新详情的分类修订提交保存");
+  assert.equal(savedCorrection.version_id, "ver-0");
+  assert.equal(savedCorrection.expected_classification_revision, 3);
+  await click("编辑");
+  const summaryInput = document.querySelector<HTMLInputElement>("[role=dialog] input")!;
+  assert.ok(summaryInput);
+  assert.equal(summaryInput.value, "他人并发修改后的最新摘要");
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(summaryInput, "基于最新摘要继续补充");
+    summaryInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  await click("保存修改");
+  assert.ok(savedSummaryEdit, "摘要编辑应携带最新详情的 expected_metadata_etag 提交");
+  assert.equal(savedSummaryEdit.expected_version, 1);
+  assert.equal(savedSummaryEdit.expected_metadata_etag, "fresh-etag-from-other-session");
+  assert.equal(savedSummaryEdit.summary, "基于最新摘要继续补充");
+});

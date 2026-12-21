@@ -6,6 +6,8 @@ export type PageAction = "first" | "previous" | "next" | "refresh";
 export type AssetWindow = Pick<SharedAssetPage, "items" | "counts" | "offset" | "result_revision">;
 
 // 按页滑动，只保留相邻三页。翻页只取新增的一页，重读也不从目录开头逐页追赶。
+// result_revision 仅保证当前筛选组的版本成员与顺序一致，不作为保留行的元数据快照；
+// 打开或编辑保留行时，由详情抽屉重新读取 GET /shared-assets/:id 取得最新摘要、ETag 与分类修订。
 export async function readAssetWindow(
   previous: AssetWindow | null,
   action: PageAction,
