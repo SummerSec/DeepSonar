@@ -69,6 +69,39 @@ const fakeSql = Object.assign(async (strings: TemplateStringsArray, ...values: u
     return publication.attemptCurrent === false ? [] : [{ id: attemptId }];
   }
   if (query.includes("FROM human_requests")) return []; // This fixture has no durable continuation checkpoint.
+  if (query.includes("FROM job_attempt_effects") && query.includes("effect_kind = ?")) {
+    return snapshot.shared_assets
+      .filter((item) => typeof item.mount_path === "string" && Boolean(frozenResourceFiles[item.mount_path]))
+      .map((item) => ({
+        effect_id: `shared_asset_deliver:${String(item.version_id ?? item.key)}`,
+        resource_identity_json: {
+          version_id: item.version_id,
+          content_sha256: item.sha256,
+          mount_path: item.mount_path,
+          bytes: item.bytes ?? 0,
+        },
+        settlement_json: {
+          outcome: "delivered",
+          external_effect: true,
+          read_path: item.mount_path,
+          delivered_bytes: item.bytes ?? 0,
+        },
+      }));
+  }
+  if (query.includes("FROM shared_asset_versions v JOIN shared_assets a")) {
+    return snapshot.shared_assets.map((item) => ({
+      asset_id: item.asset_id,
+      scope_type: item.scope ?? "project",
+      project_id: projectId,
+      finding_id: item.finding_id ?? null,
+      asset_status: "active",
+      version_id: item.version_id,
+      content_sha256: item.sha256,
+      bytes: item.bytes ?? 0,
+      platform_enabled: true,
+      finding_valid: true,
+    }));
+  }
   throw new Error(`Unexpected executor database access: ${query}`);
 }, { json: (value: unknown) => value });
 mock.module(new URL("./db.js", import.meta.url), { namedExports: { ...database, sql: fakeSql } });

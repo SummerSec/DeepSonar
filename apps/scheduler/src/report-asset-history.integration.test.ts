@@ -74,11 +74,27 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
     const [row] = await sql`SELECT * FROM task_reports WHERE canvas_id=${canvas} ORDER BY version DESC LIMIT 1`;
     return row;
   };
-  const prepare = async (jobId: string) => {
+  const prepare = async (jobId: string, deliveredVersionIds?: ReadonlySet<string>) => {
     const [row] = await sql`UPDATE jobs SET status='running',started_at=now(),lease_expires_at=now()+interval '1 hour'
       WHERE id=${jobId} RETURNING payload_json`;
     const input = JSON.parse(row.payload_json.report_input_json);
     const attempt = await sql.begin(tx => createAttempt(tx as unknown as typeof sql, jobId));
+    for (const source of (input.shared_asset_sources ?? []) as Array<{ version_id: string; content_sha256: string; mount_path: string }>) {
+      if (deliveredVersionIds && !deliveredVersionIds.has(source.version_id)) continue;
+      const readPath = source.mount_path;
+      await sql`
+        INSERT INTO job_attempt_effects (
+          attempt_id, job_id, effect_id, effect_kind, replay_policy, status,
+          resource_identity_json, intent_json, settlement_json, settled_at
+        ) VALUES (
+          ${String(attempt.id)}, ${jobId}, ${`shared_asset_deliver:${source.version_id}`},
+          'shared_asset_deliver', 'never', 'settled',
+          ${sql.json({ version_id: source.version_id, content_sha256: source.content_sha256, mount_path: readPath, bytes: 0 })},
+          ${sql.json({ mode: "initial", reserved_bytes: 0 })},
+          ${sql.json({ outcome: "delivered", external_effect: true, read_path: readPath, delivered_bytes: 0, counted_bytes: 0 })},
+          now()
+        )`;
+    }
     const grant = await api.mintJobCapabilityToken(jobId);
     let count = 0;
     api.registerRuntimeHandler(jobId, async context => {
@@ -216,5 +232,15 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
     assert.equal((await get(file)).statusCode, 403);
     await sql`UPDATE shared_asset_project_policies SET platform_enabled=true WHERE project_id=${project}`;
     assert.equal((await get(file)).statusCode, 409);
+  });
+  await t.test("ADR-0033 未在本 Attempt 确认交付的候选不得进入 report_citations", async () => {
+    const report = await task();
+    const runner = await prepare(String(report.report_job_id), new Set([a.ref.version_id]));
+    const rejected = await runner.post(0, [c.ref], report.version);
+    assert.equal(rejected.statusCode, 409, rejected.payload);
+    assert.equal(rejected.json().repair.category, "model_correctable");
+    assert.match(rejected.json().repair.message, /确认交付/);
+    const accepted = await runner.post(1, [a.ref], report.version);
+    assert.equal(accepted.statusCode, 200, accepted.payload);
   });
 });
