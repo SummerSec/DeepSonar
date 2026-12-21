@@ -325,7 +325,8 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
     const projectId = Id.parse((req.params as { id: string }).id);
     if (!requireProject(req, reply, projectId)) return;
     const [policy] = await sql`SELECT * FROM shared_asset_project_policies WHERE project_id=${projectId}`;
-    return policy ?? { project_id: projectId, platform_enabled: false, revision: 0 };
+    return policy ? { ...policy, revision: Number(policy.revision) }
+      : { project_id: projectId, platform_enabled: false, revision: 0 };
   });
   app.patch("/projects/:id/shared-assets/policy", async (req, reply) => {
     const projectId = Id.parse((req.params as { id: string }).id);
@@ -333,7 +334,7 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
     const body = z.object({ platform_enabled: z.boolean() }).strict().parse(req.body);
     const [policy] = await sql`INSERT INTO shared_asset_project_policies (project_id,platform_enabled,updated_by) VALUES (${projectId},${body.platform_enabled},${req.actor?.name ?? "anonymous"}) ON CONFLICT (project_id) DO UPDATE SET platform_enabled=EXCLUDED.platform_enabled,revision=shared_asset_project_policies.revision+1,updated_by=EXCLUDED.updated_by,updated_at=now() RETURNING *`;
     await audit(req, { action: "shared_asset.policy.update", projectId, resourceType: "shared_asset_policy", resourceId: projectId, after: { platform_enabled: body.platform_enabled, revision: policy.revision } });
-    return policy;
+    return { ...policy, revision: Number(policy.revision) };
   });
 
   app.get("/findings/:id/shared-assets", async (req, reply) => {

@@ -5,7 +5,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
-import { assetCorrection, assetDetails, assetDirectory, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
+import { assetCorrection, assetDetails, assetDirectory, assetPolicyResponses, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
 import { HumanRequestGuidance, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody } from "@deepsonar/shared-types";
 import { PlanGoalReviewBinding } from "./domains/plan-protocol/criterion-model.js";
 import path from "node:path";
@@ -1045,8 +1045,8 @@ const OPS: Op[] = [
   // shared assets
   { method: "get", path: "/projects/{id}/shared-assets", summary: "项目共享资产目录", scope: "assets:read", tags: ["Shared Assets"], ...assetDirectory },
   { method: "post", path: "/projects/{id}/shared-assets", summary: "上传项目共享资产（x-asset-key 指定逻辑路径）", scope: "assets:write", tags: ["Shared Assets"], ...assetUpload },
-  { method: "get", path: "/projects/{id}/shared-assets/policy", summary: "项目共享资产策略", scope: "assets:read", tags: ["Shared Assets"] },
-  { method: "patch", path: "/projects/{id}/shared-assets/policy", summary: "更新平台资产 opt-in", scope: "assets:write", tags: ["Shared Assets"], body: { type: "object", required: ["platform_enabled"], additionalProperties: false, properties: { platform_enabled: { type: "boolean" } } } },
+  { method: "get", path: "/projects/{id}/shared-assets/policy", summary: "项目共享资产策略", scope: "assets:read", tags: ["Shared Assets"], responses: assetPolicyResponses },
+  { method: "patch", path: "/projects/{id}/shared-assets/policy", summary: "更新项目对平台共享资产的访问设置", scope: "assets:write", tags: ["Shared Assets"], responses: assetPolicyResponses, body: { type: "object", required: ["platform_enabled"], additionalProperties: false, properties: { platform_enabled: { type: "boolean" } } } },
   { method: "get", path: "/findings/{id}/shared-assets", summary: "Finding 只读工作包目录", scope: "assets:read", tags: ["Shared Assets"], ...assetDirectory },
   { method: "post", path: "/findings/{id}/shared-assets", summary: "上传 Finding 共享资产", scope: "assets:write", tags: ["Shared Assets"], ...assetUpload },
   { method: "get", path: "/platform/shared-assets", summary: "平台共享资产目录（管理员）", scope: "assets:manage", tags: ["Shared Assets"], ...assetDirectory },

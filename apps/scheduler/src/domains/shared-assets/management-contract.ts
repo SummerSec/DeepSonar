@@ -56,6 +56,17 @@ const conflicts = {
   },
 };
 
+export const assetPolicyResponses = {
+  "200": {
+    type: "object", required: ["project_id", "platform_enabled", "revision"],
+    properties: {
+      project_id: { type: "string", format: "uuid" }, platform_enabled: { type: "boolean" },
+      revision: { type: "integer", minimum: 0, description: "未设置时为 0，首次保存后为 1，每次保存递增。" },
+      updated_by: { type: "string", nullable: true }, updated_at: { type: "string", format: "date-time" },
+    },
+  },
+};
+
 const optionCounts = { type: "object", additionalProperties: { type: "integer", minimum: 1 } };
 export const assetDirectory = {
   description: "同一维度重复参数取并集，跨维度和关键词取交集。未确定与同维度的具体值互斥。先按授权范围筛选，再分页。counts.exact 与 counts.suggested 分别统计分页前的精确命中和仅凭建议命中，两组互斥。counts.domains、counts.kinds 和 counts.platforms 只计确定值，忽略本维度的具体多选，保留其余条件，未列出的选项为零，分项可重叠。match=suggested 至少指定一个具体分类，只返回需要建议才可匹配的文件。",
@@ -63,7 +74,11 @@ export const assetDirectory = {
     ...facets, match: { type: "string", enum: ["suggested"] }, unclassified: { type: "string", enum: assetFacets }, query: { type: "string", maxLength: 120 },
     limit: { type: "integer", minimum: 1, maximum: 100 }, offset: { type: "integer", minimum: 0 },
   },
-  responses: { "200": { type: "object", required: ["items", "counts", "limit", "offset"], properties: {
+  responses: { "200": { type: "object", required: ["items", "result_revision", "counts", "limit", "offset"], properties: {
+    result_revision: {
+      type: "string", pattern: "^[0-9a-f]{64}$",
+      description: "当前筛选和匹配组内、分页前的有序版本清单摘要。翻页时只合并同一范围、相同修订的结果。不能用于授权或修改文件。",
+    },
     counts: { type: "object", required: ["exact", "suggested", ...assetFacets], properties: {
       exact: { type: "integer", minimum: 0 }, suggested: { type: "integer", minimum: 0 },
       domains: optionCounts, kinds: optionCounts, platforms: optionCounts,

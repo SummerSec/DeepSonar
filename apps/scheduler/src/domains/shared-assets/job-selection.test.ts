@@ -169,9 +169,13 @@ test("defaultSharedAssetIsolationModeForJob maps all job types and isolation ove
   assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "hub_reason", hasExplicitInputs: false }), "standard");
   assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "hub_reason", hasExplicitInputs: true }), "standard");
   assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "custom", roleKind: "hub", hasExplicitInputs: false }), "standard");
-  // 阶段 C 上线按需交付后，无显式输入的 Hub 作业切回 catalog_readonly。
+  // 阶段 C 上线按需交付后，role_kind === "hub" 无论有无显式输入均统一收口为严格 catalog_readonly（显式输入透传给执行 worker）。
   assert.equal(
     defaultSharedAssetIsolationModeForJob({ jobType: "hub_reason", hasExplicitInputs: false, onDemandDeliveryAvailable: true }),
+    "catalog_readonly",
+  );
+  assert.equal(
+    defaultSharedAssetIsolationModeForJob({ jobType: "hub_reason", hasExplicitInputs: true, onDemandDeliveryAvailable: true }),
     "catalog_readonly",
   );
   assert.equal(

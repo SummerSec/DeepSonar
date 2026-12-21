@@ -171,8 +171,11 @@ export function defaultSharedAssetIsolationModeForJob(input: {
     return "independent_review";
   }
   if (normalizedType === "hub_reason" || input.roleKind === "hub") {
+    // 阶段 B 独立合入过渡期（PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE = false）保持方案 1；
+    // 阶段 C 上线后，role_kind === "hub" 统一收口为严格 catalog_readonly（仅读目录，
+    // 显式 shared_asset_inputs 透传交付给实际执行 worker，不往 hub 沙箱挂载原件）。
     const onDemandAvailable = input.onDemandDeliveryAvailable ?? PHASE_C_ON_DEMAND_DELIVERY_AVAILABLE;
-    return input.hasExplicitInputs || !onDemandAvailable ? "standard" : "catalog_readonly";
+    return !onDemandAvailable ? "standard" : "catalog_readonly";
   }
   return "standard";
 }
