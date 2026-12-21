@@ -83,7 +83,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
-| POST | /projects/:id/tasks | tasks:write | 创建任务 `{title, content, kind?, seed_finding_ids?, allow_egress?, schedule_beijing_8am?, scheduled_start_at?, device?, task_contract?}`；`device` = 真实设备需求 `{transport, key?, model?, exclusive?, ttl_sec?, roles?}`（缺省 `roles:["test"]`），冻结进 Job 快照并需要项目先 `device_access_enabled=true`，否则 `409 device_not_authorized`；`kind` 缺省为 `standard` 且禁止种子，`compose` 必须显式提交同项目 1–8 个当前可代入（未否定处置，含未确认）Finding UUID；省略出网字段时继承项目默认值；`scheduled_start_at`（ISO）优先于北京时间 08:00 快捷项 |
+| POST | /projects/:id/tasks | tasks:write | 创建任务 `{title, content, kind?, seed_finding_ids?, shared_asset_inputs?, allow_egress?, schedule_beijing_8am?, scheduled_start_at?, device?, task_contract?}`；`shared_asset_inputs` 为可选精确共享资产版本引用数组（最多 50 项，`{version_id, content_sha256}`），不强制选填；提交前若所选资产已升版返回 `409 shared_asset_input_superseded`（`requires_user_confirmation=true`、`preserve_draft=true`、`shared_asset_input_errors`），绝不静默替换；越权版本拒绝且不披露存在性；`device` = 真实设备需求 `{transport, key?, model?, exclusive?, ttl_sec?, roles?}`（缺省 `roles:["test"]`），冻结进 Job 快照并需要项目先 `device_access_enabled=true`，否则 `409 device_not_authorized`；`kind` 缺省为 `standard` 且禁止种子，`compose` 必须显式提交同项目 1–8 个当前可代入（未否定处置，含未确认）Finding UUID；省略出网字段时继承项目默认值；`scheduled_start_at`（ISO）优先于北京时间 08:00 快捷项 |
 | PATCH | /tasks/:canvasId | tasks:write | 就地更新 `{title?, content?, plan_objective?}`（至少一项）；`plan_objective` 只能由授权用户提交 `{expected_revision, goal, completion, budget, require_operator_attestation?}`（`require_operator_attestation` 默认 `true`），在 Canvas 行锁内做当前目标 revision CAS（也可接管 `origin=scheduler_default` 目标升级为 `origin=user`），冲突返回 `409 plan_stale_revision`，不接受 Agent 的 Plan payload。同步 `canvases.title` 与 `target_json.title/content/goal/plan_objective` 及 root 节点；只影响后续 Hub 读图 / 新派生 Job / 显式重试，不改写已冻结 Job `agent_snapshot_json`、Attempt 或事件。归档返回 `409 TASK_ARCHIVED`。`200` 返回当前 `plan_objective` 与 `snapshot_rewritten:false` |
 | POST | /tasks/:canvasId/pause | jobs:control | 幂等 drain pause；阻止该 Canvas 继续 claim，已在 claimed/provisioning/running/waiting_human 的 Job 安全收尾。返回 `execution_state/active_count/pending_count/changed` |
 | POST | /tasks/:canvasId/start | jobs:control | 幂等解除执行门禁并 `pg_notify`；不清 schedule，不重试 failed/orphan/cancelled；归档任务返回 `409 TASK_ARCHIVED` |
@@ -156,7 +156,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 - JSON 编辑须带 `expected_version` 与 `expected_metadata_etag`。分类更正仅带 `version_id`、`expected_classification_revision`、`classification_changes`，不得混写正文和说明。每个维度提交完整的 `add` 和 `remove` 数组，传 `null` 恢复自动判断。
 - 同一文件上传新版本用 `application/octet-stream`，必传 `X-Expected-Version`，可传 `X-Asset-Content-Type`。不传路径或归属。遇到 `409` 先核对当前版本和修订，禁止自动覆盖。
 
-Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻结的 `list_shared_assets` / `publish_shared_asset`。前者支持 `scope/prefix/query/labels/sort/limit/offset` 并投影 `summary/updated_at`，后者支持可选 `summary` 且只能发布普通 `/workspace` 正则文件到 project 或当前绑定 Finding，不能写 platform。
+Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻结的 `list_shared_assets` / `publish_shared_asset`。前者支持 `scope/prefix/query/labels/domains/kinds/platforms/unclassified/match/prefer/sort(relevance|key|newest)/limit/offset/cursor`，每页实时重验当前权限与项目平台开关并按确定性五级规则排序，严格区分 `delivered` 与未交付候选（**仅已确认交付条目返回 `read_path` / `mount_path`**，未交付候选不含可读路径）；后者支持可选 `summary` 且只能发布普通 `/workspace` 正则文件到 project 或当前绑定 Finding，不能写 platform。
 
 ### Canvas 工作区快照（#1512）
 
@@ -172,7 +172,7 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
-| POST | /jobs | tasks:write | 直接建公共角色 job `{project_id, type, title?, payload?, priority?, timeout_sec?}`；`type` 必须是当前角色名；公共入口对 `hub_reason` / `verify_finding` / `report` 返回 409；leftover `audit_module` / `hub` 不再映射为当前身份；`verify` 仅为 runtime-image smoke 兼容别名，不能伪造 scheduling purpose；系统 Job 由 Scheduler 创建 |
+| POST | /jobs | tasks:write | 直接建公共角色 job `{project_id, type, title?, payload?, shared_asset_inputs?, priority?, timeout_sec?}`；`shared_asset_inputs` 为可选精确版本引用数组，越权拒绝不披露存在性、升版冲突返回 `409 shared_asset_input_superseded`；`type` 必须是当前角色名；公共入口对 `hub_reason` / `verify_finding` / `report` 返回 409；leftover `audit_module` / `hub` 不再映射为当前身份；`verify` 仅为 runtime-image smoke 兼容别名，不能伪造 scheduling purpose；系统 Job 由 Scheduler 创建 |
 | — | `POST /jobs` 的 `payload.goal_review` | tasks:write | 可选严格评审请求 `{schema_version:1, finding_id? , fact_id?, candidate_artifact_id, task_contract_sha256, criterion_ids}`，`finding_id` 与 `fact_id` 必须恰好提供一个；前者为研究候选，后者为 `emit_fact.artifact.task_result` 生成的 delivery/negative_result Fact（blocked/not_executed 不可评为成果），对应 Artifact 必须一致。复用当前项目候选所属 Canvas 并冻结来源；非法结构 400、来源不可用 404、版本/前置条件不符 409，拒绝不创建新 Canvas。普通 Job 与 Hub 共用冻结规则，不能用请求自授权；详见[任务判据评审](../../../docs/TASK_GOAL_REVIEW.md)。 |
 | GET | /jobs | tasks:read | 列表；`?project_id=` 可选 |
 | GET | /jobs/:id | tasks:read | 详情（含事件）；`query_plane=current`，含导入 `provenance`；`human_request` 独立有界读取最近持久人工请求（无事件为 null），返回事件/Attempt 引用、时间、current 与原因/subject/guidance；不受首批 50 条事件影响。终态保留接受历史但不建议继续等待人工，历史读取不授权恢复 |
