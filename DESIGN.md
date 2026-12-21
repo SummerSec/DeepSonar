@@ -376,7 +376,7 @@ Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。�
 
 | 方向 | 当前状态（as-built） | 开放演进 / 待补边界 |
 | --- | --- | --- |
-| 共享文件目录（FR-ASSET-004） | [项目数据与平台共享数据](docs/SHARED_ASSET_BLOB_STORE.md#目录分类和更新)可按领域、资料类型和适用平台查找同一版本。建议与精确结果分开，有读写权限的用户可更正或撤销。内容变化追加新版，重新判断。 | 识别准确率未经独立评测。分类不授予读取权限，不影响作业挂载、历史引用或项目包。 |
+| 共享文件目录（FR-ASSET-004） | [目录接口](docs/SHARED_ASSET_BLOB_STORE.md#目录分类和更新)按领域、资料类型和适用平台查找同一版本，区分建议与精确结果。有读写权限的用户可提交更正。正文变化追加新版，重新识别。网页筛选和撤销单独交付。 | 识别准确率未经独立评测。分类不授予读取权限，不影响作业挂载、历史引用或项目包。 |
 | 共享资产与工作区快照（#871 / #1489 / #1512） | 单文件 `shared_assets` 与 Canvas 级三类只读工作区快照（schema 88：`source_baseline`、`build_and_index_cache`、`analysis_context`；统一权限判定、撤销阻断新交付、持久化前凭据/路径硬拒、独立复核角色禁读 `analysis_context` 与 maker `build_and_index_cache`、多卷 `:ro` 挂载、三层回收含 CAS blob GC、任务运行页 Web 管理面板与合成 benchmark manifest）已落地 | Kubernetes 只读多挂与真实模型/真实仓库召回收益未实测（`unknown`） |
 | 形式化漏洞验证（#1493 / #1553 / #1581） | 常驻 `deepsonar-vulnology serve` 客户端、Verify 桥接门禁、默认观察兼容模式与 Prometheus 指标、`Dockerfile.scheduler` `node:24-bookworm-slim` 内置构建、Web/Report 只读投影已落地 | 默认切硬门（`ENFORCE=true`）待真实任务观察期数据；独立复核内核（如 `nanoda`）与真实误报拦截收益保持 `unknown` |
 | 架构治理（#741） | 编号规格、十二视图、追溯矩阵、[ADR 索引](docs/architecture/adr/README.md)与文档同步 Skill 已接入 CI 门禁 | 语义一致性与可变数字仍须人工逐条复核 |
