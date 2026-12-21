@@ -13,7 +13,7 @@ export const ReaObservationArchive = z.object({
   operation: z.enum(["analyze", "search", "function", "decompile", "instructions", "xrefs", "trace-native-values", "inspect-analysis-view"]),
   sample_path: z.string().max(1024).startsWith("/workspace/").refine((value) => !value.includes("\\") && !value.includes("\0") && !value.split("/").slice(2).some((part) => !part || part === "." || part === "..")), sample_sha256: z.string().regex(/^[a-f0-9]{64}$/),
   image_digest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-  tool_versions: z.object({ rea: z.literal("6.4.0"), ghidra: z.literal("12.1.4"), java: z.string().min(1).max(100) }).strict(),
+  tool_versions: z.object({ rea: z.literal("7.2.0"), ghidra: z.literal("12.2"), java: z.string().min(1).max(100) }).strict(),
   argv: z.array(z.string().min(1).max(4000)).min(1).max(64),
   exit_code: z.number().int().min(-1).max(255).nullable(),
   stdout: z.string().max(4_194_304), stderr: z.string().max(4_194_304),

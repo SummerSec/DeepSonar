@@ -1,7 +1,7 @@
 {
   "contract": "deepsonar.runtime.contract/v1",
-  "baseImage": "kalilinux/kali-last-release@sha256:01a402ec78a2b3bd86394f34f8c3d6adefe3c593ae259ac0779c4d1f971c8ff5",
-  "aptSource": "kali:2026.2-last-release",
+  "baseImage": "kalilinux/kali-last-release@sha256:e52af877764829e76fb27a3e1ff986e3359e73da70e2fd357a83c0eb4566fd12",
+  "aptSource": "kali:2026.4-last-release",
   "platforms": ["linux/amd64", "linux/arm64"],
   "apt": {
     "ca-certificates": { "version": "dpkg", "license": "MPL-2.0", "capabilities": ["tls"] },
@@ -76,13 +76,13 @@
   "piExtensions": {
     "pi-web-access": {
       "package": "pi-web-access",
-      "version": "0.29.0",
-      "integrity": "sha512-1l4sAWYkFhiBynJf/mXuxmCHxjhiAyWJ4rfQVFu8UPa0JQhCS9oXAmNXcL0Q1SfrO00plmb6L4IkypJ3n1Q4Kg==",
+      "version": "0.49.0",
+      "integrity": "sha512-MiE3NO5Rx/b9waOtHjKyutQH39aPVHnS6i5aR1qx38mKu4XiTGrGO3Ohq24eGMntwFCY2/qNsgsJtc5wNG/5Gw==",
       "license": "MIT",
       "capabilities": ["web-search", "content-extract", "url-fetch"],
       "requires_egress": true,
       "compatible_image_keys": ["deepsonar-kali-minimal"],
-      "entry": "index.ts"
+      "entry": "dist/index.js"
     },
     "pi-observational-memory": {
       "package": "pi-observational-memory",
@@ -108,38 +108,38 @@
   },
   "downloads": {
     "node": {
-      "version": "24.22.3",
+      "version": "24.24.0",
       "license": "MIT",
       "capabilities": ["node-runtime", "node-package-manager"],
       "assets": {
-        "amd64": { "url": "https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.xz", "sha256": "4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb" },
-        "arm64": { "url": "https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-arm64.tar.xz", "sha256": "6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c" }
+        "amd64": { "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64.tar.xz", "sha256": "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17" },
+        "arm64": { "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-arm64.tar.xz", "sha256": "1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31" }
       }
     },
     "uv": {
-      "version": "0.11.32",
+      "version": "0.14.0",
       "source": "github-release",
       "license": "Apache-2.0 OR MIT",
       "capabilities": ["python-version-manager", "python-package-manager"],
       "assets": {
-        "amd64": { "url": "https://github.com/astral-sh/uv/releases/download/0.11.32/uv-x86_64-unknown-linux-gnu.tar.gz", "sha256": "aab924fd522efd06f1c5f3b93a243864fc453132c94b2dc49f1371b528a4b967" },
-        "arm64": { "url": "https://github.com/astral-sh/uv/releases/download/0.11.32/uv-aarch64-unknown-linux-gnu.tar.gz", "sha256": "4d4fa08d95b06642e5800df6a22bd71455f23f988269e18da2847971d8c0bf31" }
+        "amd64": { "url": "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-unknown-linux-gnu.tar.gz", "sha256": "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9" },
+        "arm64": { "url": "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-aarch64-unknown-linux-gnu.tar.gz", "sha256": "8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef" }
       }
     },
     "maven": {
-      "version": "3.9.16",
+      "version": "3.10.3",
       "source": "Apache Maven distribution",
       "license": "Apache-2.0",
       "capabilities": ["java-build", "maven-build"],
       "assets": {
-        "all": { "url": "https://archive.apache.org/dist/maven/maven-3/3.9.16/binaries/apache-maven-3.9.16-bin.tar.gz", "sha512": "831a8591fe20c8243b1dbe7d71e3244f31d1665b0804b2e825e38cbbe5ce0cafb8338851f90780735568773e0a6cd07bbec107cda0b896b008b861075358b6f6" }
+        "all": { "url": "https://archive.apache.org/dist/maven/maven-3/3.10.3/binaries/apache-maven-3.10.3-bin.tar.gz", "sha512": "7d3df2acfb4fd2a6e0e2bd19509e336484cc7c205e6c26bdba4cf5656a6513ee64d97e8de0350eb484b8e905c9b4b0058b9a14086293fed788599b593a3c16ff" }
       }
     }
   },
   "managed": {
     "python": {
       "source": "astral/python-build-standalone",
-      "manager": "uv@0.11.32",
+      "manager": "uv@0.14.0",
       "versions": ["3.10.20", "3.11.15", "3.12.13", "3.13.14", "3.14.6"],
       "default": "3.14.6",
       "license": "PSF-2.0",
@@ -148,9 +148,9 @@
     "jdk": {
       "source": "Eclipse Temurin OCI",
       "versions": [
-        { "major": "8", "version": "8u492-b09", "image": "eclipse-temurin:8-jdk@sha256:9fd5233e39b963aad25dae3ca002c5a1b435c378f6d484c24f0c68be34b54b72" },
-        { "major": "11", "version": "11.0.31+11", "image": "eclipse-temurin:11-jdk@sha256:51cad80517b1e18e289460e0a48657374d17711c83270263054a4a22cc1a992a" },
-        { "major": "17", "version": "17.0.19+10", "image": "eclipse-temurin:17-jdk@sha256:068a8f9ae4b74d9a20de3ecca771ba1a6437f1d7a8a8ad6deaf9dbdd2274397a" }
+        { "major": "8", "version": "8u514-b01", "image": "eclipse-temurin:8-jdk@sha256:79858ffa9e993df822562517e2503ad03efd1743288ebdeeb2ac198e17a522bc" },
+        { "major": "11", "version": "11.0.33.1+1", "image": "eclipse-temurin:11-jdk@sha256:a03ee444ecf147b139b84f7b920ce004a4197a3fae368c7a9ddf01e76e0ed339" },
+        { "major": "17", "version": "17.0.21.1+2", "image": "eclipse-temurin:17-jdk@sha256:1d0ac6d98a063ae0e3971141faa815077dbf7a76aff7759fd1123d7256307ca9" }
       ],
       "default": "17",
       "license": "GPL-2.0-only WITH Classpath-exception-2.0",

@@ -116,10 +116,10 @@ export interface CreateProjectTrafficAuditPayload {
   allow_tls_decryption?: boolean;
 }
 
-/** Web 项目创建表单默认状态：清楚披露默认开启基础采集，TLS 解密保持默认关闭且须独立勾选。 */
+/** Web 项目创建表单默认状态：清楚披露默认开启网络流量审计与 TLS 解密，创建前均可取消。 */
 export const DEFAULT_NEW_PROJECT_TRAFFIC_AUDIT = Object.freeze({
   enabled: true,
-  allowTlsDecryption: false,
+  allowTlsDecryption: true,
 });
 
 export function buildNewProjectTrafficAuditPayload(state: {

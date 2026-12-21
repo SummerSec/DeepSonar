@@ -6,7 +6,7 @@
 
 ## 目标
 
-按需为 DeepSonar 增加 **CLI-only** 的深度原生二进制解析：通过钉死的 [REA](https://github.com/morluto/rea)（`rea-agents@6.4.0`）驱动 Ghidra 12.1.4，对 ELF / `.so` / PE 获取函数伪代码、汇编、调用关系、交叉引用与有界静态值流，并接入现有 Evidence 链。
+按需为 DeepSonar 增加 **CLI-only** 的深度原生二进制解析：通过钉死的 [REA](https://github.com/morluto/rea)（`rea-agents@7.2.0`）驱动 Ghidra 12.2，对 ELF / `.so` / PE 获取函数伪代码、汇编、调用关系、交叉引用与有界静态值流，并接入现有 Evidence 链。
 
 ## 架构约束
 
@@ -18,10 +18,10 @@
 
 | 组件 | 版本 / 完整性 |
 | --- | --- |
-| rea-agents | `6.4.0`，gitHead `a56f7bb668ab23fec8d33f7af353ac7ed2fe1895`，npm integrity 构建期校验 |
-| Ghidra | `12.1.4` PUBLIC zip，SHA-256 `ddac49f9…d4db` |
-| JDK | 完整 64 位 Temurin 21（`JAVA_HOME=/opt/deepsonar/jdks/21`） |
-| Node | `^22.19.0 \|\| ^24.11.0 \|\| >=26.0.0`（继承 base，严格匹配发布包 engines） |
+| rea-agents | `7.2.0`，tag `rea-agents-7.2.0` / commit `b945c9c83362fc49e12082378d09f77b2a386544`，npm integrity 构建期三重校验（`--omit=optional` 排除 `frida`） |
+| Ghidra | `12.2` PUBLIC zip（`ghidra_12.2_PUBLIC_20261016.zip`），SHA-256 `2c2cd776…be67` |
+| JDK | 完整 64 位 Temurin 25（`JAVA_HOME=/opt/deepsonar/jdks/25`） |
+| Node | `^22.23.4 \|\| ^24.22.1 \|\| >=26.12.1`（继承 base，严格匹配发布包 engines） |
 
 ## 受治理能力
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Only use source from the SHA-256-verified Ghidra 12.1.4 PUBLIC zip.
-# Upstream 12.1.4 PUBLIC ships Linux x86_64, but no Linux arm64 native decompiler.
+# Only use source from the SHA-256-verified Ghidra 12.2 PUBLIC zip.
+# Upstream 12.2 PUBLIC ships Linux x86_64, but no Linux arm64 native decompiler.
 # The bundled standalone Makefile defaults non-x86_64 Linux to -m32; override it.
 set -euo pipefail
 [[ $# == 2 ]] || { echo 'usage: reverse-ghidra-native.sh GHIDRA_ROOT amd64|arm64' >&2; exit 2; }
@@ -12,7 +12,7 @@ case "$arch:$(uname -m)" in
   *) echo 'Ghidra native build architecture differs from the builder; refusing cross/emulated claim' >&2; exit 1 ;;
 esac
 node "$(dirname "$0")/reverse-toolchain-check.mjs" --node-version "$(node -p 'process.versions.node')"
-grep -qx 'application.version=12.1.4' "$root/Ghidra/application.properties"
+grep -qx 'application.version=12.2' "$root/Ghidra/application.properties"
 source_dir="$root/Ghidra/Features/Decompiler/src/decompile/cpp"
 binary="$root/Ghidra/Features/Decompiler/os/$platform/decompile"
 method=public-zip-prebuilt
@@ -39,7 +39,7 @@ import { execFileSync } from 'node:child_process';
 const [binary, arch, method] = process.argv.slice(2);
 const provenance = {
   schema: 'deepsonar.reverse.native-decompiler/v1', architecture: arch, method,
-  ghidra_version: '12.1.4', public_zip_sha256: 'ddac49f903da9d5bac833e5cc79395098b9c33cfd3279be5f31bd00387d2d4db',
+  ghidra_version: '12.2', public_zip_sha256: '2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67',
   sha256: createHash('sha256').update(readFileSync(binary)).digest('hex'),
   compiler: method.includes('source') ? execFileSync('g++', ['--version'], {encoding:'utf8'}).split('\n')[0] : null,
   make_target: method.includes('source') ? 'ghidra_opt ARCH_TYPE= OSDIR=linux_arm_64 CXX=g++ -std=c++11' : null,

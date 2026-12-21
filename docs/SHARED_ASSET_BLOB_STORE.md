@@ -58,7 +58,7 @@ BLOB_S3_CACHE_DIR=./data/blobs
 
 # 仅 real local-docker：写入 Job 只读卷的 helper，必须是 immutable digest。
 # 部署脚本优先解析官方 deepsonar-assets-helper 的 RepoDigest；未发布前用此 busybox pin。
-DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE=docker.io/library/busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23
+DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE=docker.io/library/busybox@sha256:d08c8fa1bd2ff48a2e28bab531d5076edf66eed42730a526557206210ebe529c
 # 仅在 global_settings.maxConcurrentProvisioning 缺失时使用的回退值。
 PROVISION_CONCURRENCY=2
 ```
@@ -227,7 +227,7 @@ Agent 不会获得任何 S3 凭据，也不得直接访问对象存储。平台�
 
 ### Real 沙箱 helper
 
-- **镜像钉死规则**：local-docker 卷写入器的运行时默认回退镜像为 `docker.io/library/busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23`。`DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE` 仅允许覆盖为另一个以小写 64 位 `sha256` digest 结尾的不可变 OCI 引用。
+- **镜像钉死规则**：local-docker 卷写入器的运行时默认回退镜像为 `docker.io/library/busybox@sha256:d08c8fa1bd2ff48a2e28bab531d5076edf66eed42730a526557206210ebe529c`。`DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE` 仅允许覆盖为另一个以小写 64 位 `sha256` digest 结尾的不可变 OCI 引用。
 - **部署与拉取策略**：real 模式下，`deploy.sh` 与 `deploy.ps1` 优先拉取同 registry/tag 的官方 `deepsonar-assets-helper`，并将其 RepoDigest 写入该环境变量；官方标签尚未发布时回退到 busybox pin；拉取失败即中止部署。运行时以 `--pull=never` 创建写入器，禁止 Job 触发隐式 registry 拉取。
 - **范围边界**：fake 模式不使用也不预拉该 helper。官方 helper 由 Release 流程随 scheduler/web 一并发布；仓库不内置容器 tar，也不手写尚未发布的官方 digest。
 

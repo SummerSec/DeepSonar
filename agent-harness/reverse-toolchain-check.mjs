@@ -5,12 +5,17 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
-export const REA_NODE_ENGINES = '^22.19.0 || ^24.11.0 || >=26.0.0';
+export const REA_NODE_ENGINES = '^22.23.4 || ^24.22.1 || >=26.12.1';
 export function supportedNodeVersion(version) {
   const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
   if (!match) return false;
-  const [major, minor] = match.slice(1).map(Number);
-  return (major === 22 && minor >= 19) || (major === 24 && minor >= 11) || major >= 26;
+  const [major, minor, patch] = match.slice(1).map(Number);
+  return (
+    (major === 22 && (minor > 23 || (minor === 23 && patch >= 4))) ||
+    (major === 24 && (minor > 22 || (minor === 22 && patch >= 1))) ||
+    (major === 26 && (minor > 12 || (minor === 12 && patch >= 1))) ||
+    major > 26
+  );
 }
 export function verifyIntegrity(bytes, integrity) {
   assert.match(integrity, /^sha512-[A-Za-z0-9+/]{86}==$/, 'expected pinned SHA-512 SRI');

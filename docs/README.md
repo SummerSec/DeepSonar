@@ -1,7 +1,7 @@
 # DeepSonar 文档索引
 
 > 状态：**现行文档与历史资料索引**。代码实现、工程验收、独立质量验收与正式发行分别记录。
-> 同步日期：2026-12-16
+> 同步日期：2026-12-20
 
 | 你要解决的问题 | 阅读顺序 |
 | --- | --- |
@@ -42,7 +42,7 @@
 | [任务调度](architecture/06-runtime-view.md#持久跨项目公平领取1118)、[项目任务队列退役](PROJECT_TASK_QUEUE.md) | 调度配额、并发、持久公平领取与暂停；旧项目队列的历史边界见 [ADR 0026](architecture/adr/0026-remove-project-task-queue.md)。 |
 | [Plan v2](PLAN_GAP_PROJECTION.md)、[任务判据评审](TASK_GOAL_REVIEW.md) | 操作员目标、累计预算、留存输出与完成门。离线回放见 [Plan replay](../agent-harness/plan-replay/README.md)。 |
 | [项目知识](PROJECT_KNOWLEDGE.md) | 任务收尾显式沉淀、人类维护和卡片、软件版本过滤、按版本反馈及阅读/采纳。自动下架可在符合条件时恢复；旧批量整理退役，`backfill` 只读历史。 |
-| [官方 Skill 发行目录](architecture/07-deployment-view.md#官方-skill-发行目录1478) | Scheduler 随包离线引导、正式发布同步和失败保留。 |
+| [官方 Skill 发行目录](architecture/07-deployment-view.md#官方-skill-发行目录1478) | Scheduler 随包离线引导、跨版本检查、限流退避和失败保留。 |
 | [Skill 条件建议](SKILL_SUGGESTIONS.md)、[能力证据检查](../agent-harness/capability-evidence/README.md)、[适用证据检查](../agent-harness/capability-applicability/README.md) | 精确版本匹配和选择回执；离线工具不证明真实模型收益。 |
 | [审计范围、证据可见性与留存](AUDIT_EVIDENCE_RETENTION.md) | 审计写入与 append-only、证据可见性（`BLOB_DIR` / 4415）、人工续做封存限制与受管网络流量审计（#1484 / #1546 / #1567）。 |
 | [Finding 查询与研究](PROJECT_FINDING_RESEARCH.md)、[去重实现](../apps/scheduler/src/domains/finding-research/policy.ts)、[离线评估](PROJECT_FINDING_EVALUATION.md) | 项目级聚类与 CJK 分词护栏；来源、独立技术验证与人工处置不合并。独立质量与公开强关系不由工程验收证明。 |

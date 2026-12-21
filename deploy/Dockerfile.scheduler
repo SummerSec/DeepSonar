@@ -1,6 +1,6 @@
 # Scheduler 生产镜像（#1581）：采用 multi-arch glibc 基础层（node:24-bookworm-slim）
 # 以原生内置 Lean 4 DeepSonar-Vulnology 验证内核，同时保持 linux/amd64 与 linux/arm64 一致。
-ARG SCHEDULER_NODE_BASE=node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54
+ARG SCHEDULER_NODE_BASE=node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
 
 FROM ${SCHEDULER_NODE_BASE} AS vulnology-builder
 ARG TARGETARCH
@@ -51,8 +51,8 @@ FROM ${SCHEDULER_NODE_BASE}
 # kubectl is required when OPEN_SANDBOX_KUBERNETES=1 (Gateway ClusterIP bind + PVC seeder).
 # docker static CLI is required for OpenSandbox managed Docker cleanup and shared asset lifecycle.
 ARG TARGETARCH
-ARG KUBECTL_VERSION=v1.36.4
-ARG DOCKER_CLI_VERSION=28.1.1
+ARG KUBECTL_VERSION=v1.38.0
+ARG DOCKER_CLI_VERSION=29.10.2
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates curl git tar \
   && rm -rf /var/lib/apt/lists/* \
@@ -60,13 +60,13 @@ RUN apt-get update \
   && native_arch="$(dpkg --print-architecture)" \
   && if [ "$arch" != "$native_arch" ]; then echo "arch mismatch: TARGETARCH=$arch vs container=$native_arch" >&2; exit 1; fi \
   && if [ "$arch" = "amd64" ]; then \
-       sha="8b8f088da2dab964f853b38464033b1be15ede2839eca751482357c45abdd05a"; \
+       sha="1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd"; \
        docker_arch="x86_64"; \
-       docker_sha="ff34bd799b5e4c3738a3b1a383cf4067c672add48c7203fcd003fcb0aacebc94"; \
+       docker_sha="6813af07af22b513006ef8c5a06ce9de8e19342274fdd300999ebd11ef5501d9"; \
      elif [ "$arch" = "arm64" ]; then \
-       sha="0ecf44450ee6063bf19dd166a103ee6df4a9034455c2abce626e6eea657d73fb"; \
+       sha="221b7e17e75568a6b65f8c73e8c2db5392784c0083328b83e9c80e603817eee0"; \
        docker_arch="aarch64"; \
-       docker_sha="836bbaea204251922ec4dc79dbe81e323ccedaa726efc01f62683f547d721871"; \
+       docker_sha="99b00c61e432feedd1c723fb95c9d8b639e7d46948d527346764f467611d205f"; \
      else echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1; fi \
   && curl -fsSL -o /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${arch}/kubectl" \
   && echo "${sha}  /usr/local/bin/kubectl" | sha256sum -c - \

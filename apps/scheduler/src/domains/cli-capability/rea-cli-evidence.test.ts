@@ -33,7 +33,7 @@ test("success: valid JSON exit 0 is conclusive observation (still not a Finding)
   assert.equal(result.truncated, false);
   assert.equal(result.unavailable_code, null);
   assert.equal(result.capability_id, REA_CLI_CAPABILITY_ID);
-  assert.equal(result.tool_version, "6.4.0");
+  assert.equal(result.tool_version, "7.2.0");
   assert.equal(result.exit_code, 0);
   assert.equal((result.result as { operation?: string }).operation, "analyze_function");
 });
@@ -161,7 +161,7 @@ test("missing capability / unadmitted image: capability_unavailable", () => {
   if (ok.ok) {
     assert.equal(ok.frozen.tool, "rea");
     assert.equal(ok.frozen.image_key, "deepsonar-reverse");
-    assert.equal(ok.frozen.tool_version, "6.4.0");
+    assert.equal(ok.frozen.tool_version, "7.2.0");
   }
 });
 

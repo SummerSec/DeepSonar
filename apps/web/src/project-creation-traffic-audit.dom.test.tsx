@@ -51,7 +51,7 @@ function findCheckboxByLabelText(doc: Document, pattern: RegExp): HTMLInputEleme
   return checkbox;
 }
 
-test("#1609 NewProjectForm separates default-on capture from opt-in TLS decryption across untouched, deny, and opt-in paths", async () => {
+test("#1609 NewProjectForm defaults capture and TLS decryption on and preserves explicit opt-outs", async () => {
   const env = installDom();
   const { createRoot } = await import("react-dom/client");
   const { MemoryRouter } = await import("react-router-dom");
@@ -104,16 +104,16 @@ test("#1609 NewProjectForm separates default-on capture from opt-in TLS decrypti
   };
 
   try {
-    // 1. Untouched form: capture defaults ON with clear disclosure; TLS decrypt defaults OFF.
-    await mountAndRun(async (doc, win) => {
+    // 1. Untouched form: both capture and TLS decryption default ON with clear disclosure.
+    await mountAndRun(async (doc) => {
       const captureBox = findCheckboxByLabelText(doc, /默认开启网络流量审计/);
-      const tlsBox = findCheckboxByLabelText(doc, /同时授权 TLS 解密/);
+      const tlsBox = findCheckboxByLabelText(doc, /默认开启 TLS 解密/);
       assert.equal(captureBox.checked, true, "capture checkbox must default ON");
-      assert.equal(tlsBox.checked, false, "TLS decryption checkbox must default OFF");
+      assert.equal(tlsBox.checked, true, "TLS decryption checkbox must default ON");
       assert.equal(tlsBox.disabled, false, "TLS checkbox is selectable while capture is ON");
 
       const nameInput = doc.querySelector<HTMLInputElement>('input[required]')!;
-      await act(async () => { setControlValue(nameInput, "Untouched Capture Only"); });
+      await act(async () => { setControlValue(nameInput, "Untouched Default On"); });
       const form = doc.querySelector("form")!;
       await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
       await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
@@ -121,18 +121,19 @@ test("#1609 NewProjectForm separates default-on capture from opt-in TLS decrypti
 
     assert.deepEqual(createdPayloads[0]?.traffic_audit, {
       enabled: true,
-      allow_tls_decryption: false,
+      allow_tls_decryption: true,
     });
 
-    // 2. Explicit opt-in for TLS decryption, then explicit deny of capture clears and disables TLS.
-    await mountAndRun(async (doc, win) => {
+    // 2. Explicit opt-out of TLS decryption keeps capture ON (metadata_only).
+    await mountAndRun(async (doc) => {
       const captureBox = findCheckboxByLabelText(doc, /默认开启网络流量审计/);
-      const tlsBox = findCheckboxByLabelText(doc, /同时授权 TLS 解密/);
+      const tlsBox = findCheckboxByLabelText(doc, /默认开启 TLS 解密/);
+      assert.equal(captureBox.checked, true);
       await act(async () => { tlsBox.click(); });
-      assert.equal(tlsBox.checked, true);
+      assert.equal(tlsBox.checked, false);
 
       const nameInput = doc.querySelector<HTMLInputElement>('input[required]')!;
-      await act(async () => { setControlValue(nameInput, "Capture Plus TLS"); });
+      await act(async () => { setControlValue(nameInput, "Capture Only Opt Out TLS"); });
       const form = doc.querySelector("form")!;
       await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
       await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
@@ -140,14 +141,13 @@ test("#1609 NewProjectForm separates default-on capture from opt-in TLS decrypti
 
     assert.deepEqual(createdPayloads[1]?.traffic_audit, {
       enabled: true,
-      allow_tls_decryption: true,
+      allow_tls_decryption: false,
     });
 
     // 3. Explicit deny: unchecking capture disables and unchecks TLS decrypt, submits enabled=false.
-    await mountAndRun(async (doc, win) => {
+    await mountAndRun(async (doc) => {
       const captureBox = findCheckboxByLabelText(doc, /默认开启网络流量审计/);
-      const tlsBox = findCheckboxByLabelText(doc, /同时授权 TLS 解密/);
-      await act(async () => { tlsBox.click(); });
+      const tlsBox = findCheckboxByLabelText(doc, /默认开启 TLS 解密/);
       assert.equal(tlsBox.checked, true);
       await act(async () => { captureBox.click(); });
       assert.equal(captureBox.checked, false);
@@ -255,12 +255,12 @@ test("#1609 IntentLaunchRail separates capture/TLS checkboxes and forwards allow
   };
 
   try {
-    // 1. Untouched quick-start with egress denied -> capture=true, tls=false, and allow_egress=false passed to readiness/task.
+    // 1. Untouched quick-start with egress denied -> capture=true, tls=true, and allow_egress=false passed to readiness/task.
     await mountAndSubmit(async (doc) => {
       const captureBox = findCheckboxByLabelText(doc, /默认开启网络流量审计/);
-      const tlsBox = findCheckboxByLabelText(doc, /同时授权 TLS 解密/);
+      const tlsBox = findCheckboxByLabelText(doc, /默认开启 TLS 解密/);
       assert.equal(captureBox.checked, true);
-      assert.equal(tlsBox.checked, false);
+      assert.equal(tlsBox.checked, true);
       const denyRadio = doc.querySelector<HTMLInputElement>('input[type="radio"][value="deny"]')!;
       assert.ok(denyRadio, "deny egress radio must exist");
       await act(async () => { denyRadio.click(); });
@@ -268,7 +268,7 @@ test("#1609 IntentLaunchRail separates capture/TLS checkboxes and forwards allow
 
     assert.deepEqual(createdProjects[0]?.traffic_audit, {
       enabled: true,
-      allow_tls_decryption: false,
+      allow_tls_decryption: true,
     });
     assert.deepEqual(readinessCalls[0]?.options, { allow_egress: false });
     assert.equal(taskPayloads[0]?.payload.allow_egress, false);
@@ -276,9 +276,10 @@ test("#1609 IntentLaunchRail separates capture/TLS checkboxes and forwards allow
     // 2. Explicit capture=false -> disables TLS and submits enabled=false, allow_tls_decryption=false.
     await mountAndSubmit(async (doc) => {
       const captureBox = findCheckboxByLabelText(doc, /默认开启网络流量审计/);
-      const tlsBox = findCheckboxByLabelText(doc, /同时授权 TLS 解密/);
+      const tlsBox = findCheckboxByLabelText(doc, /默认开启 TLS 解密/);
       await act(async () => { captureBox.click(); });
       assert.equal(captureBox.checked, false);
+      assert.equal(tlsBox.checked, false);
       assert.equal(tlsBox.disabled, true);
     });
     assert.deepEqual(createdProjects[1]?.traffic_audit, {

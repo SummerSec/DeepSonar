@@ -60,7 +60,7 @@ for tool in ["rust-asc", "droidasc"]:
   results.append(dict(tool=tool, case=argument, command=[tool, argument],
                       status=proc.returncode, stdout=proc.stdout, stderr=proc.stderr))
   if argument == "--version":
-   if proc.returncode != 0 or "v0.1.1" not in proc.stdout or "236dd096669c99eb30f6e1af0b24e668eff55dd5" not in proc.stdout:
+   if proc.returncode != 0 or "v0.1.2-post1" not in proc.stdout or "0daddfb832b24bd0e43e76a9365eab4673db0cec" not in proc.stdout:
     failures.append(tool + ": source version identity mismatch")
   elif argument == "--help":
    if proc.returncode != 0 or not all(token in proc.stdout for token in ["getclass", "findrefs"]) or "mcp" in proc.stdout.lower():

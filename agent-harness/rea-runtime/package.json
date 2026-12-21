@@ -2,6 +2,6 @@
   "name": "@deepsonar/rea-runtime",
   "private": true,
   "dependencies": {
-    "rea-agents": "6.4.0"
+    "rea-agents": "7.2.0"
   }
 }

@@ -59,7 +59,7 @@ test('#1609 P1-2: single isolated instance v0.8.2 real control-plane /health mai
   const directory = await mkdtemp(join(tmpdir(), 'p12-v082-chain-'));
   const project = `p12-${randomBytes(6).toString('hex')}`;
   const pgImage = 'postgres:16-alpine';
-  const nodeImage = 'node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5';
+  const nodeImage = 'node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f';
   const targetVersion = '0.8.6';
   const bootstrapPassword = randomBytes(24).toString('hex');
   const masterKeyHex = randomBytes(32).toString('hex');

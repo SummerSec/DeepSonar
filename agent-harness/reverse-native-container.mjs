@@ -25,19 +25,19 @@ try {
   await run('preflight','reverse-env.sh',['--check']);
   const doctor=JSON.parse((await run('doctor','rea',['doctor','--provider','ghidra','--json'])).output);
   assert.equal(doctor.healthy,true,'REA scoped Ghidra doctor must be healthy');
-  assert.equal(doctor.identity.cli_package_version,'6.4.0');
+  assert.equal(doctor.identity.cli_package_version,'7.2.0');
   const help=(await run('trace_help','rea',['trace-native-values','--help'])).output;
   for (const flag of ['--max-depth','--max-functions','--max-call-sites','--max-nodes','--max-edges']) assert(help.includes(flag));
-  report.toolchain={rea_agents:'6.4.0',ghidra:'12.1.4',node:process.versions.node,java_home:process.env.JAVA_HOME,ghidra_headless_maxmem:process.env.GHIDRA_HEADLESS_MAXMEM,manifest:JSON.parse(readFileSync('/opt/deepsonar/tool-manifest.json','utf8'))};
+  report.toolchain={rea_agents:'7.2.0',ghidra:'12.2',node:process.versions.node,java_home:process.env.JAVA_HOME,ghidra_headless_maxmem:process.env.GHIDRA_HEADLESS_MAXMEM,manifest:JSON.parse(readFileSync('/opt/deepsonar/tool-manifest.json','utf8'))};
   const os=arch==='amd64'?'linux_x86_64':'linux_arm_64';
   report.toolchain.native_decompiler=JSON.parse(readFileSync(`/opt/deepsonar/ghidra/Ghidra/Features/Decompiler/os/${os}/decompile.provenance.json`,'utf8'));
   report.checks.toolchain=true; save();
   // Validate against this exact installed REA version's actual public schemas.
   const pkg='/opt/deepsonar/rea/node_modules/rea-agents/dist';
   const {evidenceSchema}=await import(`${pkg}/domain/evidence.js`);
-  const {functionDossierSchema}=await import(`${pkg}/domain/hopperValues.js`);
+  const {functionDossierSchema}=await import(`${pkg}/domain/native/functionDossier.js`);
   const {nativeValueTraceSchema}=await import(`${pkg}/domain/native/nativeValueTrace.js`);
-  const {analysisViewResultSchema}=await import(`${pkg}/domain/analysisView/analysisView.js`);
+  const {analysisViewResultSchema}=await import(`${pkg}/domain/analysisView/analysisViewResult.js`);
   const samples=JSON.parse(readFileSync('/inputs/samples.json','utf8'));
   report.samples=samples;
   const execute=async (name,sample,command,selector,operation,extra=[])=>{
@@ -61,9 +61,16 @@ try {
   const snapshot=join(directory,'elf-snapshot.json');
   const cold=await execute('cold_analyze',elf,'analyze',null,'binary_overview',['--snapshot',snapshot]);
   overview(cold.result);
+  assert(!cold.value.limitations?.some(line=>/Loaded from a local REA analysis snapshot;/.test(line)),'cold analyze unexpectedly replayed snapshot');
   const repeat=await execute('repeat_analyze_with_snapshot',elf,'analyze',null,'binary_overview',['--snapshot',snapshot]);
   overview(repeat.result);
-  assert.equal(repeat.value.evidence_id,cold.value.evidence_id,'exact repeated query snapshot evidence differs');
+  assert.deepEqual(repeat.result,cold.result,'exact repeated query snapshot result differs');
+  assert.equal(repeat.value.analysis_profile.digest,cold.value.analysis_profile.digest,'exact repeated query snapshot profile differs');
+  assert(
+    Array.isArray(repeat.value.limitations) &&
+      repeat.value.limitations.some(line=>/Loaded from a local REA analysis snapshot; this call did not re-run the provider\./.test(line)),
+    'exact repeated query did not replay from local snapshot',
+  );
   const fn=await execute('different_query_function',elf,'function','vulnerable_copy','analyze_function',['--snapshot',snapshot]);
   dossier(fn.result);
   const found=(await execute('search_procedure',elf,'search','vulnerable_copy','search_procedures',['--kind','procedures'])).result;
@@ -82,7 +89,7 @@ try {
   writeFileSync(viewPath,JSON.stringify({source:{kind:'inline',evidence:fn.value},view:{kind:'native',facet:'value_flow_summary',offset:0,limit:32}})+'\n');
   const view=JSON.parse((await run('inspect_analysis_view','rea',['inspect-analysis-view',viewPath,'--json'])).output);
   assert(evidenceSchema.safeParse(view).success); assert.equal(view.operation,'inspect_analysis_view');
-  assert.equal(view.subject.digest.sha256,elf.sha256);
+  assert.equal(view.subject?.identity?.sha256, elf.sha256);
   assert.equal(view.provider.id,'rea-analysis-view');
   assert(analysisViewResultSchema.safeParse(view.normalized_result).success,'invalid selected native view');
   assert.equal(view.normalized_result.parent_evidence_id,fn.value.evidence_id);

@@ -149,9 +149,9 @@ except AssertionError as error:
 sample_sha = hashlib.sha256((ROOT / 'sample_elf').read_bytes()).hexdigest()
 assert sample_sha == context['sample_sha256']
 version = subprocess.run(['rea', '--version'], capture_output=True, text=True, check=True)
-assert '6.4.0' in version.stdout + version.stderr
+assert '7.2.0' in version.stdout + version.stderr
 java = subprocess.run(['java', '-version'], capture_output=True, text=True, check=True)
-assert '21.' in java.stderr + java.stdout
+assert '25.' in java.stderr + java.stdout
 operation = 'function'
 argv = ['rea', 'function', str(ROOT / 'sample_elf'), 'vulnerable_copy', '--provider', 'ghidra', '--json']
 if mode == 'failure':
@@ -175,7 +175,7 @@ def checkpoint(exit_code=None):
         'job_id': runtime['job_id'], 'attempt_id': runtime['attempt_id'],
         'operation': operation, 'sample_path': str(ROOT / 'sample_elf'), 'sample_sha256': sample_sha,
         'image_digest': context['image_digest'],
-        'tool_versions': {'rea': '6.4.0', 'ghidra': '12.1.4', 'java': (java.stderr + java.stdout).splitlines()[0][:100]},
+        'tool_versions': {'rea': '7.2.0', 'ghidra': '12.2', 'java': (java.stderr + java.stdout).splitlines()[0][:100]},
         'argv': argv, 'exit_code': exit_code,
         'stdout': stdout[:cap].decode('utf-8', errors='replace'), 'stderr': stderr[:cap].decode('utf-8', errors='replace'),
         'stdout_truncated': len(stdout) > cap, 'stderr_truncated': len(stderr) > cap,

@@ -366,7 +366,7 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
                       disabled={busy || !newProjectTrafficAudit}
                     />
                     <span className="intent-launch-checkbox-copy">
-                      <strong className="intent-launch-checkbox-title">同时授权 TLS 解密（可选，默认关闭；未勾选时仅采集元信息与明文）</strong>
+                      <strong className="intent-launch-checkbox-title">默认开启 TLS 解密（创建前可取消；取消勾选时仅采集元信息与明文）</strong>
                     </span>
                   </label>
                 </div>

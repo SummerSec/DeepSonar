@@ -162,9 +162,9 @@ export function NewProjectForm({ onProjectCreated, onCancel, canCancel = false }
                       disabled={busy || !trafficAuditEnabled}
                     />
                     <span className="intent-launch-checkbox-copy">
-                      <strong className="intent-launch-checkbox-title">同时授权 TLS 解密（可选，默认关闭）</strong>
+                      <strong className="intent-launch-checkbox-title">默认开启 TLS 解密（创建前可取消）</strong>
                       <small className="intent-launch-checkbox-hint">
-                        需独立勾选才会解密加密流量；未勾选时仅采集元信息与明文，禁止外部网络时不启动采集。
+                        未取消时解密加密流量；取消勾选时仅采集元信息与明文，禁止外部网络时不启动采集。
                       </small>
                     </span>
                   </label>

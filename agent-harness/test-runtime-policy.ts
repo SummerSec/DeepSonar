@@ -135,6 +135,6 @@ const reversePolicy = withRuntimeTestToolchainPolicy("audit", null, "deepsonar-r
 if (!reversePolicy.includes("Reverse / REA+Ghidra runtime")) {
   throw new Error("reverse specialty policy missing");
 }
-if (!reversePolicy.includes("binary.rea.cli") && !reversePolicy.includes("rea-agents@6.4.0")) {
+if (!reversePolicy.includes("binary.rea.cli") && !reversePolicy.includes("rea-agents@7.2.0")) {
   throw new Error("reverse policy missing REA pin guidance");
 }
