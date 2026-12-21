@@ -72,7 +72,7 @@ test("逐维度更正保留自动依据，删除排除值后使用当前自动�
 test("三类目录声明相同的多值筛选，编辑请求明确区分文件和两类 JSON", () => {
   const { paths } = buildOpenApiDocument() as { paths: Record<string, {
     get: { parameters: { name: string }[]; responses: Record<string, { content: Record<string, {
-      schema: { required: string[]; properties: { counts: { required: string[] } } };
+      schema: { required: string[]; properties: { counts: { required: string[] }; result_revision: { type: string; pattern: string } } };
     }> }> };
     post: { parameters: { name: string; required: boolean; in: string }[]; requestBody: { content: Record<string, unknown> } };
     patch: { requestBody: { content: Record<string, { schema: { required: string[] } }> } };
@@ -82,6 +82,9 @@ test("三类目录声明相同的多值筛选，编辑请求明确区分文件�
     for (const key of ["domains", "kinds", "platforms", "unclassified", "match"]) assert.ok(names.includes(key));
     const listing = paths[path].get.responses["200"].content["application/json"].schema;
     assert.ok(listing.required.includes("counts"));
+    assert.ok(listing.required.includes("result_revision"));
+    assert.equal(listing.properties.result_revision.type, "string");
+    assert.equal(listing.properties.result_revision.pattern, "^[0-9a-f]{64}$");
     assert.deepEqual(listing.properties.counts.required, ["exact", "suggested", "domains", "kinds", "platforms"]);
     const required = paths[path].post.parameters.filter((p) => p.in === "header" && p.required);
     assert.deepEqual(required.map((p) => p.name), ["X-Asset-Key"]);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -326,7 +326,8 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
   });
 
   await t.test("分项计数保留其他维度限制，同一文件跨领域不增加总数", async () => {
-    for (const [key, domain, platform] of [["甲", "mobile", "ios"], ["乙", "desktop", "macos"]]) {
+    // 甲与丙分类相同。数组合并统计后仍要按文件计数，不能按分类组合去重。
+    for (const [key, domain, platform] of [["甲", "mobile", "ios"], ["乙", "desktop", "macos"], ["丙", "mobile", "ios"]]) {
       const asset = await upload(`分项/${key}.txt`, "相同说明");
       const res = await app.inject({ method: "PATCH", url: `/shared-assets/${asset.id}/classification`, payload: {
         version_id: asset.version_id, expected_classification_revision: 1, classification_changes: {
@@ -340,11 +341,97 @@ test("共享文件提交、失败清理和按版本补算", { skip: !base && "�
     const read = async (query: string) => (await app.inject({ method: "GET", url: path + query })).json();
     const first = await read("&domains=web&domains=mobile");
     assert.equal(first.items.length, 1);
-    assert.deepEqual(first.counts, { exact: 2, suggested: 0, domains: { web: 2, mobile: 1, desktop: 1 },
-      kinds: { document: 2 }, platforms: { macos: 1, ios: 1 } });
+    assert.deepEqual(first.counts, { exact: 3, suggested: 0, domains: { web: 3, mobile: 2, desktop: 1 },
+      kinds: { document: 3 }, platforms: { macos: 1, ios: 2 } });
     assert.deepEqual((await read("&platforms=ios&domains=web")).counts, {
-      exact: 1, suggested: 0, domains: { mobile: 1, web: 1 }, kinds: { document: 1 }, platforms: { macos: 1, ios: 1 },
+      exact: 2, suggested: 0, domains: { mobile: 2, web: 2 }, kinds: { document: 2 }, platforms: { macos: 1, ios: 2 },
     });
+  });
+
+  await t.test("目录分页核对整组可见版本，替换同数量的文件也会改变结果修订", async () => {
+    const page = async (offset: number, limit = 1, filter = "") => {
+      const query = new URLSearchParams({ query: "图册/", offset: String(offset), limit: String(limit) });
+      const response = await app.inject({ method: "GET", url: `/projects/${project}/shared-assets?${query}${filter}` });
+      assert.equal(response.statusCode, 200);
+      return response.json();
+    };
+    const first = await upload("图册/春.txt", "春");
+    const second = await upload("图册/夏.txt", "夏");
+    const start = await page(0);
+    assert.match(start.result_revision, /^[0-9a-f]{64}$/);
+    assert.equal(start.counts.exact, 2);
+    const both = await page(0, 50);
+    const expected = new Map([[first.id, first.version_id], [second.id, second.version_id]]);
+    const digest = createHash("sha256");
+    for (const file of both.items) {
+      assert.equal(file.version_id, expected.get(file.id));
+      expected.delete(file.id);
+      digest.update(Buffer.from(file.version_id.replaceAll("-", ""), "hex"));
+    }
+    assert.equal(expected.size, 0);
+    assert.equal(start.result_revision, digest.digest("hex"));
+    assert.deepEqual(both.counts, start.counts);
+    assert.equal((await page(1)).result_revision, start.result_revision);
+    assert.equal((await page(2, 10)).result_revision, start.result_revision);
+    await upload("日记/秋.txt", "秋");
+    await upload("图册/冬.txt", "冬", true);
+    assert.equal((await page(0, 50)).result_revision, start.result_revision);
+    const empty = await page(0, 10, "&domains=web");
+    assert.equal(empty.counts.exact, 0);
+    assert.equal(empty.result_revision, createHash("sha256").digest("hex"));
+    await sql`UPDATE shared_assets SET status='archived' WHERE id=${String(first.id)}`;
+    const removed = await page(1);
+    assert.equal(removed.items.length, 0);
+    assert.notEqual(removed.result_revision, start.result_revision);
+    await upload("图册/新增.txt", "春");
+    const replaced = await page(0);
+    assert.equal(replaced.counts.exact, start.counts.exact);
+    assert.notEqual(replaced.result_revision, start.result_revision);
+    assert.equal((await page(0, 10, "&domains=web")).result_revision, empty.result_revision);
+    await updateSharedAsset({ id: String(second.id), actor: "验收", expectedVersion: 1, content: Buffer.from("夏至") });
+    const updated = await page(1);
+    assert.equal(updated.counts.exact, start.counts.exact);
+    assert.notEqual(updated.result_revision, replaced.result_revision);
+    // 同一组版本顺序改变必须换修订。分类建议组只受匹配集合影响。
+    const active = (await page(0, 10)).items;
+    await sql`UPDATE shared_asset_versions SET created_at=created_at - interval '1 day' WHERE id=${active[0].version_id}`;
+    const reordered = await page(0, 10);
+    assert.equal(reordered.items[0].version_id, active[1].version_id);
+    assert.notEqual(reordered.result_revision, updated.result_revision);
+    const suggestions = "&domains=web&match=suggested";
+    const absent = await page(0, 10, suggestions);
+    const manifest = await upload("图册/应用.json", JSON.stringify({ name: "图册", start_url: "/album", display: "browser" }));
+    const suggested = await page(0, 10, suggestions);
+    assert.deepEqual(suggested.items.map((item: { id: string }) => item.id), [manifest.id]);
+    assert.notEqual(suggested.result_revision, absent.result_revision);
+    assert.equal((await page(0, 10, "&domains=web")).result_revision, empty.result_revision);
+    await upload("图册/补录.txt", "冬");
+    assert.equal((await page(1, 10, suggestions)).result_revision, suggested.result_revision);
+  });
+
+  await t.test("同一时刻创建的文件按资产标识稳定分页，末页、非整页偏移和空页共用整组修订", async () => {
+    const expected: { id: string; version_id: string }[] = [];
+    for (let i = 0; i < 7; i++) {
+      const file = await upload(`同刻/${i}.md`, "# 标题\n\n正文");
+      expected.push({ id: String(file.id), version_id: String(file.version_id) });
+    }
+    await sql`UPDATE shared_asset_versions SET created_at=now() WHERE id IN ${sql(expected.map(f => f.version_id))}`;
+    expected.sort((a, b) => a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
+    const digest = createHash("sha256");
+    for (const file of expected) digest.update(Buffer.from(file.version_id.replaceAll("-", ""), "hex"));
+    const revision = digest.digest("hex");
+    for (const match of ["", "&match=suggested&kinds=document"]) {
+      for (const offset of [0, 1, 3, 6, 7, 9950]) {
+        const query = new URLSearchParams({ query: "同刻/", limit: "3", offset: String(offset) });
+        const response = await app.inject({ method: "GET", url: `/projects/${project}/shared-assets?${query}${match}` });
+        assert.equal(response.statusCode, 200);
+        const { items, counts, result_revision } = response.json();
+        assert.equal(counts[match ? "suggested" : "exact"], expected.length);
+        assert.equal(result_revision, revision);
+        assert.deepEqual(items.map(({ id, version_id }: typeof expected[number]) => ({ id, version_id })),
+          expected.slice(offset, offset + 3));
+      }
+    }
   });
 
   await t.test("条件写入落空时返回最新分类修订，不回传调用者提供的旧值", async () => {
