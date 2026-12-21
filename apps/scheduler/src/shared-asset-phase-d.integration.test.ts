@@ -355,7 +355,8 @@ if (!testDatabaseUrl) {
       // 反例 09：标记失败后按旧快照 resume-frozen 重试，仍严格锁定 v1
       await sql`UPDATE jobs SET status = 'failed', finished_at = now() WHERE id = ${rerunTargetJobId}`;
       const resumed = await rerunModule.requeueJob(rerunTargetJobId, "resume-frozen");
-      assert.equal(resumed.kind, "requeued", JSON.stringify(resumed));
+      assert.equal(resumed.kind, "ok", JSON.stringify(resumed));
+      assert.equal(resumed.snapshot_refreshed, false, JSON.stringify(resumed));
       const refsAfterResume = await sql`SELECT version_id FROM job_shared_asset_versions WHERE job_id = ${rerunTargetJobId}`;
       assert.ok(refsAfterResume.some((r) => r.version_id === ordersAsset.version_id));
       assert.equal(refsAfterResume.some((r) => r.version_id === ordersV2.version_id), false);
@@ -363,7 +364,8 @@ if (!testDatabaseUrl) {
       // 按当前配置 rerun-current 重跑，才会重新选中 v2
       await sql`UPDATE jobs SET status = 'failed', finished_at = now() WHERE id = ${rerunTargetJobId}`;
       const rerunCurrent = await rerunModule.requeueJob(rerunTargetJobId, "rerun-current");
-      assert.equal(rerunCurrent.kind, "requeued", JSON.stringify(rerunCurrent));
+      assert.equal(rerunCurrent.kind, "ok", JSON.stringify(rerunCurrent));
+      assert.equal(rerunCurrent.snapshot_refreshed, true, JSON.stringify(rerunCurrent));
       const refsAfterRerun = await sql`SELECT version_id FROM job_shared_asset_versions WHERE job_id = ${rerunTargetJobId}`;
       assert.ok(refsAfterRerun.some((r) => r.version_id === ordersV2.version_id));
       assert.equal(refsAfterRerun.some((r) => r.version_id === ordersAsset.version_id), false);
