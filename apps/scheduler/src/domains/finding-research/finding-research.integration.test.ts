@@ -538,6 +538,8 @@ if (!testDatabaseUrl) {
       const fClean2 = randomUUID();
       const fDistinct = randomUUID();
       const fOtherProj = randomUUID();
+      const artRound2 = randomUUID();
+      const emitEventRound2 = randomUUID();
       const clOld1 = randomUUID();
       const clOld2 = randomUUID();
       const clOldClean1 = randomUUID();
@@ -560,36 +562,39 @@ if (!testDatabaseUrl) {
           (${nRound1}, ${cRound1}, ${jRound1}, 'finding', 'Round1 UAF', ${sql.json({})}, 'open'),
           (${nRound2}, ${cRound2}, ${jRound2}, 'finding', 'Round2 UAF', ${sql.json({})}, 'open'),
           (${nOther}, ${cOther}, ${jOther}, 'finding', 'Other Project UAF', ${sql.json({})}, 'open')`;
+      await sql`
+        INSERT INTO artifacts (id, project_id, canvas_id, job_id, node_id, artifact_key, kind, source_event_id, source_operation) VALUES
+          (${artRound2}, ${p1725}, ${cRound2}, ${jRound2}, ${nRound2}, 'finding:1725-round2-uaf', 'security.vulnerability', ${emitEventRound2}, 'emit_finding')`;
       const longNoiseA = "第一轮调用栈跟踪与分析上下文记录：".repeat(70);
       const longNoiseB = "第二轮从不同入口复核并整理的细节描述：".repeat(70);
       await sql`
-        INSERT INTO findings (id, project_id, job_id, node_id, fingerprint, title, severity, location, summary, category, verify_status, disposition, created_at) VALUES
-          (${fRound1}, ${p1725}, ${jRound1}, ${nRound1}, 'fp-1725-1',
+        INSERT INTO findings (id, project_id, job_id, artifact_id, node_id, fingerprint, title, severity, location, summary, category, verify_status, disposition, created_at) VALUES
+          (${fRound1}, ${p1725}, ${jRound1}, NULL, ${nRound1}, 'fp-1725-1',
             'Blink DOM 节点销毁期间触发释放后使用（crbug.com/40068234）', 'medium',
             'chromium/src@9f8e7d6c5b4a:third_party/blink/renderer/core/dom/node.cc:120',
             ${`上游修复提交 fixed in commit a1b2c3d4e5f67890。${longNoiseA}`},
             NULL, 'confirmed', 'accepted', ${"2026-12-01T00:00:00.000Z"}),
-          (${fRound2}, ${p1725}, ${jRound2}, ${nRound2}, 'fp-1725-2',
+          (${fRound2}, ${p1725}, ${jRound2}, ${artRound2}, ${nRound2}, 'fp-1725-2',
             '渲染进程元素生命周期异常导致悬空指针访问', 'high',
             'third_party/blink/renderer/core/dom/node.cc:120 (M159 9f8e7d6c5b4a)',
             ${`确认对应上游 Bug #40068234（修复提交 a1b2c3d4e5f6）。${longNoiseB}`},
             NULL, 'refuted', 'rejected_fp', ${"2026-12-02T00:00:00.000Z"}),
-          (${fClean1}, ${p1725}, ${jRound1}, NULL, 'fp-1725-clean-1',
+          (${fClean1}, ${p1725}, ${jRound1}, NULL, NULL, 'fp-1725-clean-1',
             'WebGPU 命令编码器并发释放越界（crbug.com/40077777）', 'medium',
             'chromium/src@9f8e7d6c5b4a:third_party/dawn/src/dawn/native/CommandEncoder.cpp:240',
             ${`第一轮确认上游 Bug 40077777。${longNoiseA}`},
             NULL, 'pending', 'open', ${"2026-12-02T12:00:00.000Z"}),
-          (${fClean2}, ${p1725}, ${jRound2}, NULL, 'fp-1725-clean-2',
+          (${fClean2}, ${p1725}, ${jRound2}, NULL, NULL, 'fp-1725-clean-2',
             'Dawn 命令缓冲区悬空指针解引用', 'medium',
             'third_party/dawn/src/dawn/native/CommandEncoder.cpp:240 (M159 9f8e7d6c5b4a)',
             ${`第二轮复核同源缺陷 crbug 40077777。${longNoiseB}`},
             NULL, 'pending', 'open', ${"2026-12-02T13:00:00.000Z"}),
-          (${fDistinct}, ${p1725}, ${jRound1}, NULL, 'fp-1725-3',
+          (${fDistinct}, ${p1725}, ${jRound1}, NULL, NULL, 'fp-1725-3',
             '同文件但不同上游 Bug 缺陷（crbug 40099999）', 'low',
             'third_party/blink/renderer/core/dom/node.cc:120',
             '不同于 crbug 40068234，本记录对应上游 Bug 40099999。',
             NULL, 'pending', 'open', ${"2026-12-03T00:00:00.000Z"}),
-          (${fOtherProj}, ${pOther}, ${jOther}, ${nOther}, 'fp-1725-other',
+          (${fOtherProj}, ${pOther}, ${jOther}, NULL, ${nOther}, 'fp-1725-other',
             '其他项目的同上游 Bug 40068234 记录', 'critical',
             'third_party/blink/renderer/core/dom/node.cc:120',
             '跨项目隔离测试记录，对应 crbug 40068234，绝不得泄漏到项目 A。',
@@ -771,12 +776,12 @@ if (!testDatabaseUrl) {
       assert.ok(!crossLookup.referable_ids.includes(nRound1), "跨画布节点不得进入 referable_ids");
       assert.ok(crossLookup.referable_ids.includes(nRound2), "当前画布命中节点保留在 referable_ids");
 
-      // 5) emit_finding 重复候选非阻断回执：返回同项目跨画布同源记录，严禁返回项目 B 记录
+      // 5) emit_finding 重复候选非阻断回执：按 source_event_id 精确定位 fRound2（即使同 Job 有更新记录），并验证兜底回落至最新 fClean2
       const receipt = await lookupModule.readEmitFindingDuplicateReceipt(sql, {
         jobId: jRound2,
         projectId: p1725,
         canvasId: cRound2,
-        eventId: randomUUID(),
+        eventId: emitEventRound2,
       });
       assert.equal(receipt.finding_id, fRound2);
       assert.equal(receipt.canonical_finding_id, fRound2);
@@ -784,6 +789,17 @@ if (!testDatabaseUrl) {
       assert.ok((receipt.duplicate_candidates ?? []).some((item) => item.finding_id === fRound1 && item.same_canvas === false));
       assert.ok(!(receipt.duplicate_candidates ?? []).some((item) => item.finding_id === fOtherProj), "emit_finding 重复提示必须严格项目隔离");
       assert.match(receipt.duplicate_warning ?? "", /疑似重复 Finding/);
+
+      const fallbackReceipt = await lookupModule.readEmitFindingDuplicateReceipt(sql, {
+        jobId: jRound2,
+        projectId: p1725,
+        canvasId: cRound2,
+        eventId: randomUUID(),
+      });
+      assert.equal(fallbackReceipt.finding_id, fClean2);
+      assert.equal(fallbackReceipt.canonical_finding_id, fClean1);
+      assert.equal(fallbackReceipt.is_canonical, false);
+      assert.ok((fallbackReceipt.duplicate_candidates ?? []).some((item) => item.finding_id === fClean1 && item.same_canvas === false));
     } finally {
       if (closeApp) await closeApp().catch(() => {});
       if (endSql) await endSql().catch(() => {});
