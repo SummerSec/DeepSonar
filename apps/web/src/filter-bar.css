@@ -131,3 +131,25 @@ html[data-color-scheme] .searchable-select-popup .searchable-select-popup-search
   }
   .filter-bar-result button, .searchable-select-popup[aria-multiselectable=true] :is([role=option], .theme-divider button) { min-height: 44px; }
 }
+
+/* 文件搜索独占一行，展开四个条件后仍给关键词留足空间。 */
+.filter-bar .filter-bar-fields:has(> .asset-search) {
+  grid-auto-flow: row;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.filter-bar .filter-bar-fields > .asset-search { grid-column: 1 / -1; }
+.filter-bar .filter-bar-fields:has(> .asset-search) > :last-child:not(.asset-search) { grid-column: auto; }
+@container filters (max-width: 48rem) {
+  .filter-bar .filter-bar-fields:has(> .asset-search) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container filters (max-width: 18rem) {
+  .filter-bar .filter-bar-fields:has(> .asset-search) { grid-template-columns: minmax(0, 1fr); }
+}
+/* 分项数量只显示在菜单中，选中后保持筛选框等高。 */
+.asset-directory .filter-bar .searchable-select-trigger-hint { display: none; }
+.asset-directory :is(.ds-chip-btn, .ds-primary-btn) { min-height: 44px; justify-content: center; }
+.asset-directory .ds-chip-btn[aria-pressed=true] {
+  color: var(--text-strong);
+  border-color: var(--accent);
+  background: var(--surface-tint-strong);
+}

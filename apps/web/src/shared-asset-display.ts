@@ -1,5 +1,112 @@
+import {
+  assetCategoryNames, assetDomains, assetKinds, assetPlatforms, type AssetFacet,
+  type AssetObservations, type AssetSelections,
+} from "@deepsonar/shared-types";
+import type { AssetVersionGuard } from "./api";
+
 export function formatBytes(value: number): string {
   if (value < 1024) return `${value} B`;
   if (value < 1024 ** 2) return `${(value / 1024).toFixed(1)} KB`;
   return `${(value / 1024 ** 2).toFixed(1)} MB`;
+}
+
+export const facetValues = { domains: assetDomains, kinds: assetKinds, platforms: assetPlatforms };
+export const facetNames: Record<AssetFacet, string> = { domains: "领域", kinds: "资料类型", platforms: "适用平台" };
+export const formatNames = { text: "文本", json: "JSON", yaml: "YAML", zip: "ZIP", binary: "二进制", pdf: "PDF", unknown: "格式未确定" };
+const explanations: Record<Exclude<AssetObservations["evidence"], "expo_config" | "tauri_config">, string> = {
+  openapi: "符合接口定义的版本、说明和路径结构，无法据此确定产品领域。",
+  web_manifest: "网页应用清单包含名称、启动地址和显示方式。",
+  ios_package: "目录包含 iOS 应用清单和同名程序。",
+  android_package: "目录同时包含 Android 应用清单、程序和资源表。",
+  android_manifest: "文件包含 Android 应用清单的命名空间和应用声明。",
+  macos_app_plist: "应用属性列表声明了 macOS 的应用主类 NSApplication。",
+  tabular_data: "文件包含表格字段定义，各行数据与字段一一对应。",
+  otlp_logs: "OpenTelemetry 日志按来源分组，每条记录都有时间、级别和正文。",
+  delimited_table: "表格的列名不重复，各行列数相同，并含数值列。",
+  timestamped_log: "每行都包含日期、时间、日志级别和事件内容。",
+  html_page: "网页包含完整的 HTML 文档结构、标题和正文。",
+  desktop_entry: "桌面应用入口在同一段声明名称、类型和启动项。",
+  cloud_template: "文件声明了云资源模板版本与资源类型。",
+  thing_description: "设备描述包含物联网标准标识和设备能力。",
+  service: "服务清单包含名称和服务端口。",
+  source: "文本中有函数定义。",
+  markdown: "文本包含 Markdown 标题和正文。",
+  pdf: "文件包含 PDF 开头和结束标记。",
+  archive: "仅凭压缩包的目录无法确定用途。",
+  conflict: "分类依据不一致，未自动建议分类。仍可按名称查找。",
+  limit: "文件超出自动识别范围，仍可按名称查找。",
+  unknown: "文件中没有足够的分类依据。",
+};
+
+export function evidenceText(observed: AssetObservations) {
+  const { evidence, domains, platforms } = observed;
+  if (evidence === "expo_config") {
+    const web = domains.includes("web") ? "Expo 清单将 Web 列为网页端目标。" : "";
+    const mobile = platforms.length ? `移动端明确支持 ${facetText(platforms)}。` : "";
+    return web + mobile;
+  }
+  if (evidence === "tauri_config") return `Tauri 配置声明了桌面窗口，打包目标对应 ${facetText(platforms)}。`;
+  return explanations[evidence];
+}
+
+export function facetText(values: readonly AssetSelections[AssetFacet][number][], short = false) {
+  const names = values.map((v) => assetCategoryNames[v]);
+  return short && names.length > 1 ? `${names[0]} +${names.length - 1}` : names.join("、");
+}
+
+interface WriteProblem {
+  error?: string;
+  current_version?: number;
+  duplicate_version?: number;
+  asset_id?: string;
+  metadata_etag?: string;
+}
+
+function writeProblem(status: number, info: WriteProblem | null) {
+  if (status === 401) return "登录已失效，请重新登录。";
+  if (status === 403) return "当前账号无权修改此文件。";
+  if (status === 404) return "文件已不在当前目录，请刷新目录。";
+  switch (info?.error) {
+    case "asset_classification_conflict": return "分类已更新。你的选择已保留，请先查看最新分类。";
+    case "asset_version_conflict": return `文件已更新${info.current_version ? `到第 ${info.current_version} 版` : ""}。请核对后再提交。`;
+    case "asset_metadata_conflict": return "文件说明已更新，请核对后再提交。";
+    case "immutable_asset_key_exists": return "这个路径已有同名文件，请更换路径后另存。";
+    case "asset_content_version_exists": return info.duplicate_version
+      ? `内容与第 ${info.duplicate_version} 版相同，未更新。` : "内容与历史版本相同，未更新。";
+    case "asset_quota_exceeded": return "存储空间不足，文件未更新。";
+    case "asset_quarantined": return "文件已隔离，无法修改。";
+    case "invalid_asset_key": return "请用相对路径和正斜杠，避开空目录、冒号和上级目录。";
+  }
+  if (status === 413) return "文件过大，请选择更小的文件。";
+  if (status === 409) return "路径与已有文件冲突，请检查目录和文件名。";
+  if (status === 400) return "提交内容不符合要求，请检查文件和填写的内容。";
+  return "保存结果暂时无法确认，请核对当前版本。";
+}
+
+export class AssetWriteError extends Error {
+  readonly existing?: AssetVersionGuard;
+  readonly needsReview: boolean;
+  readonly versionConflict: boolean;
+  constructor(status: number, info: WriteProblem | null) {
+    super(writeProblem(status, info));
+    this.versionConflict = status === 409 && info?.error === "asset_version_conflict";
+    this.needsReview = status === 408 || status >= 500 || this.versionConflict ||
+      status === 409 && ["asset_metadata_conflict", "asset_classification_conflict"].includes(info?.error ?? "");
+    if (info?.error === "immutable_asset_key_exists" && info.asset_id && info.current_version && info.metadata_etag) {
+      this.existing = { id: info.asset_id, version: info.current_version, metadata_etag: info.metadata_etag };
+    }
+  }
+}
+
+// 没有收到可判定的写入结果时只允许先核对，不自动重发。
+export function needsAssetReview(error: unknown) {
+  return !(error instanceof AssetWriteError) || error.needsReview;
+}
+
+export function writeFailure(error: unknown) {
+  return error instanceof AssetWriteError ? error.message : "连接中断，保存结果尚未确认。请核对当前版本后再试。";
+}
+
+export function versionResult(previous: number, next: number) {
+  return previous === next ? `内容没有变化，仍为第 ${next} 版。` : `已保存第 ${next} 版，旧版本已保留。`;
 }

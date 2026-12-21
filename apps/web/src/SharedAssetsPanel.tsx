@@ -1,22 +1,58 @@
-import { DownloadSimple, Eye, FileArrowUp, LockSimple, MagnifyingGlass, PencilSimple, SpinnerGap, Trash, X } from "@phosphor-icons/react";
+import { DownloadSimple, Eye, File, PencilSimple, Trash, X } from "@phosphor-icons/react";
+import { assetFacets } from "@deepsonar/shared-types";
 import { Target } from "kubai-icons-react";
-import { useCallback, useEffect, useState } from "react";
+import { memo, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { api, AssetReadError, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPolicy } from "./api";
-import { formatBytes } from "./shared-asset-display";
+import { api, AssetReadError, AssetUnavailableError, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPolicy, type SharedAssetFilter } from "./api";
+import { AssetDirectoryFilters } from "./components/AssetDirectoryFilters";
+import { SharedAssetUpload } from "./components/SharedAssetUpload";
+import { PAGE_SIZE, readAssetWindow, type AssetWindow, type PageAction } from "./shared-asset-directory";
+import { AssetWriteError, facetText, formatBytes } from "./shared-asset-display";
 import { useAuth } from "./auth";
 import { SharedAssetDetailDrawer } from "./components/SharedAssetDetailDrawer";
+import { usePendingClassification } from "./usePendingClassification";
 import { canAccessAnyScope } from "./permissions";
 import { buildUseAssetInTaskUrl, draftFromSharedAsset } from "./task-shared-asset-inputs";
 
-const PAGE_SIZE = 50;
+// 图标不依赖文件状态。切换一行时，其他行直接沿用已有图标。
+const rowIcons = {
+  file: <File size={16} className="shrink-0 text-[var(--muted)]" />,
+  preview: <Eye size={15} />,
+  edit: <PencilSimple size={15} />,
+  download: <DownloadSimple size={15} />,
+  remove: <Trash size={15} />,
+};
+
+const FileSummary = memo(function FileSummary({ asset }: { asset: SharedAsset }) {
+  const summary = asset.labels_json?.summary;
+  const c = asset.classification;
+  const confirmed = assetFacets.map(key => facetText(c[key], c[key].length > 2)).filter(Boolean);
+  const suggestions = assetFacets.map(key => facetText(c.suggestions[key], c.suggestions[key].length > 2)).filter(Boolean);
+  const status = c.pending ? "待识别" : !c.domains.length && !c.suggestions.domains.length ? "领域未确定" : "";
+  const labels = [...confirmed, ...(suggestions.length ? ["建议", ...suggestions] : []), status].filter(Boolean).join(" · ");
+  return <>
+    {summary && (
+      <p className="mt-1 truncate text-[12px] text-[var(--text-secondary,var(--muted))]" title={summary}>
+        {summary}
+      </p>
+    )}
+    {/* 补算完成时只换同一行的分类，避免把下方操作按钮推走。 */}
+    <div className="mt-1 flex min-w-0 items-center gap-3 text-[12px] text-[var(--muted)]">
+      <span className="shrink-0">{formatBytes(Number(asset.bytes))}</span>
+      <span className="truncate" title={labels}>{labels}</span>
+    </div>
+  </>;
+});
 
 function AssetRows({
   assets,
   writable,
-  pendingDeleteId,
+  pendingDelete,
   busy,
   onInspect,
+  onDownload,
+  rowError,
+  staleVersions,
   onRefresh,
   onEdit,
   onRequestDelete,
@@ -25,11 +61,14 @@ function AssetRows({
   onUseInTask,
 }: {
   assets: SharedAsset[];
+  rowError?: { id: string; content: React.ReactNode; below?: boolean };
+  staleVersions?: string[];
   writable: boolean;
-  pendingDeleteId: string | null;
+  pendingDelete: Pick<SharedAsset, "id" | "version_id"> | null;
   busy: boolean;
-  onInspect: (asset: SharedAsset) => void;
-  onRefresh: () => void;
+  onInspect: (asset: SharedAsset, preview?: boolean) => void;
+  onDownload: (asset: SharedAsset) => Promise<void>;
+  onRefresh: (unavailable?: AssetUnavailableError, assetId?: string) => void;
   onEdit?: (asset: SharedAsset) => void;
   onRequestDelete?: (asset: SharedAsset) => void;
   onConfirmDelete?: (asset: SharedAsset) => void;
@@ -43,119 +82,136 @@ function AssetRows({
     setDownloading(asset.id);
     setDownloadError(null);
     try {
-      await api.downloadSharedAsset(asset);
+      await onDownload(asset);
     } catch (err) {
-      setDownloadError({ versionId: asset.version_id, error: AssetReadError.from(err) });
+      if (err instanceof AssetUnavailableError) onRefresh(err, asset.id);
+      else setDownloadError({ versionId: asset.version_id, error: AssetReadError.from(err) });
     } finally {
       setDownloading(null);
     }
   }
-  if (!assets.length) return <p className="py-6 text-center text-[13px] text-[var(--muted)]">暂无数据文件</p>;
+  function focusFile(button: HTMLElement) {
+    button.closest("[data-asset-row]")?.querySelector<HTMLButtonElement>("[data-asset-id]")?.focus({ preventScroll: true });
+  }
+
+  const warning = useId();
+  if (!assets.length) return null;
   return (
     <div className="divide-y divide-[var(--line)]">
       {assets.map((asset) => {
-        const summary = asset.labels_json?.summary;
-        const confirming = pendingDeleteId === asset.id;
+        const issue = rowError?.id === asset.id ? rowError : undefined;
+        const stale = staleVersions?.includes(asset.version_id);
+        const confirming = pendingDelete?.id === asset.id && pendingDelete.version_id === asset.version_id;
         return (
-          <div key={asset.id} className="py-3 space-y-2">
+          <div key={asset.id} data-asset-row={asset.id} className="scroll-my-1 py-3 space-y-2">
             <div className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
               <button
                 type="button"
+                data-asset-id={asset.id}
                 onClick={() => onInspect(asset)}
                 className="min-w-0 text-left group"
               >
                 <div className="flex min-w-0 items-center gap-2">
-                  <LockSimple size={13} className="shrink-0 text-[var(--muted)]" />
-                  <span className="truncate font-mono text-[13px] text-[var(--text)] group-hover:underline" title={asset.logical_key}>
+                  {rowIcons.file}
+                  <span className={`${confirming ? "break-all" : "truncate"} font-mono text-[13px] text-[var(--text)] group-hover:underline`} title={asset.logical_key}>
                     {asset.logical_key}
                   </span>
                   <span className="ds-pill shrink-0 font-mono">v{asset.version}</span>
                 </div>
-                {summary && (
-                  <p className="mt-1 truncate text-[12px] text-[var(--text-secondary,var(--muted))]" title={summary}>
-                    {summary}
-                  </p>
-                )}
-                <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-[var(--muted)]">
-                  <span>{asset.scope_type}</span><span>{asset.origin}</span><span>{formatBytes(Number(asset.bytes))}</span>
-                  <span title={asset.content_sha256}>sha256:{asset.content_sha256.slice(0, 10)}</span>
-                  {asset.created_by_job_id && <span title={asset.created_by_job_id}>job:{asset.created_by_job_id.slice(0, 8)}</span>}
-                </div>
+                {confirming ? <div className="grid">
+                  <div className="invisible col-start-1 row-start-1 min-w-0"><FileSummary asset={asset} /></div>
+                  <span id={warning} className="col-start-1 row-start-1 mt-1 text-[12px] text-[var(--badge-failed)]">
+                    有引用则归档，否则永久删除，无法撤销
+                  </span>
+                </div> : <FileSummary asset={asset} />}
               </button>
-              <div className="flex items-center gap-1">
-                {onUseInTask && (
+              <div className="flex flex-wrap items-center gap-1">
+                {!issue?.below && issue?.content}
+                {confirming && onConfirmDelete && onCancelDelete ? (
+                  // 保留原来四个操作和三处间隔的宽度，原位再点一次落在“取消”。
+                  <div role="group" data-delete-version={asset.version_id} aria-label={`删除「${asset.logical_key}」`} aria-describedby={warning}
+                    className="flex w-[11.75rem] max-w-full flex-wrap items-center justify-end gap-1.5" onKeyDown={event => {
+                      if (busy || event.key !== "Escape") return;
+                      event.preventDefault();
+                      event.stopPropagation();
+                      focusFile(event.currentTarget);
+                      onCancelDelete();
+                    }}>
+                    <button type="button" disabled={busy} onClick={event => {
+                      focusFile(event.currentTarget);
+                      onConfirmDelete(asset);
+                    }} className="ds-primary-btn px-2.5 text-[12px] bg-red-600 hover:bg-red-500">
+                      确认删除
+                    </button>
+                    <button type="button" autoFocus disabled={busy} onClick={event => {
+                      focusFile(event.currentTarget);
+                      onCancelDelete();
+                    }} className="ds-chip-btn px-2.5 text-[12px]">
+                      取消
+                    </button>
+                  </div>
+                ) : <>
+                  {onUseInTask && (
+                    <button
+                      type="button"
+                      onClick={() => onUseInTask(asset)}
+                      className="ds-chip-btn min-h-11 px-2.5 text-[11px]"
+                    >
+                      <Target size={13} trigger="auto" />用于任务
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => onUseInTask(asset)}
-                    className="ds-chip-btn h-8 px-2.5 text-[11px]"
+                    title="预览正文"
+                    aria-label={`预览 ${asset.logical_key}`}
+                    onClick={() => onInspect(asset, true)}
+                    className="inline-grid min-h-11 min-w-11 place-items-center rounded-md p-2 text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
                   >
-                    <Target size={13} trigger="auto" />用于任务
+                    {rowIcons.preview}
                   </button>
-                )}
-                <button
-                  type="button"
-                  title="预览与查看"
-                  aria-label={`预览 ${asset.logical_key}`}
-                  onClick={() => onInspect(asset)}
-                  className="rounded-md p-2 text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
-                >
-                  <Eye size={15} />
-                </button>
-                {writable && onEdit && (
+                  {writable && onEdit && (
+                    <button
+                      type="button"
+                      title="编辑数据"
+                      aria-label={`编辑 ${asset.logical_key}`}
+                      onClick={() => onEdit(asset)}
+                      className="inline-grid min-h-11 min-w-11 place-items-center rounded-md p-2 text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+                    >
+                      {rowIcons.edit}
+                    </button>
+                  )}
                   <button
                     type="button"
-                    title="编辑数据"
-                    aria-label={`编辑 ${asset.logical_key}`}
-                    onClick={() => onEdit(asset)}
-                    className="rounded-md p-2 text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+                    aria-disabled={!!downloading}
+                    title="下载文件"
+                    aria-label={`下载 ${asset.logical_key}`}
+                    onClick={() => void download(asset)}
+                    className="inline-grid min-h-11 min-w-11 place-items-center rounded-md p-2 text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
                   >
-                    <PencilSimple size={15} />
+                    {downloading === asset.id ? <span role="status">下载中…</span> : rowIcons.download}
                   </button>
-                )}
-                <button
-                  type="button"
-                  aria-disabled={!!downloading}
-                  title="下载文件"
-                  aria-label={`下载 ${asset.logical_key}`}
-                  onClick={() => void download(asset)}
-                  className="rounded-md p-2 text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
-                >
-                  {downloading === asset.id ? <span role="status">下载中…</span> : <DownloadSimple size={15} />}
-                </button>
-                {writable && onRequestDelete && (
-                  <button
-                    type="button"
-                    title="删除数据"
-                    aria-label={`删除 ${asset.logical_key}`}
-                    onClick={() => onRequestDelete(asset)}
-                    className="rounded-md p-2 text-[var(--muted)] hover:bg-red-400/10 hover:text-[var(--badge-failed)]"
-                  >
-                    <Trash size={15} />
-                  </button>
-                )}
+                  {writable && onRequestDelete && (
+                    <button
+                      type="button"
+                      disabled={stale}
+                      title={stale ? "请先刷新目录" : "删除数据"}
+                      aria-label={`删除 ${asset.logical_key}`}
+                      onClick={() => onRequestDelete(asset)}
+                      className="inline-grid min-h-11 min-w-11 place-items-center rounded-md p-2 text-[var(--muted)] hover:bg-red-400/10 hover:text-[var(--badge-failed)]"
+                    >
+                      {rowIcons.remove}
+                    </button>
+                  )}
+                </>}
               </div>
             </div>
+            {issue?.below && issue.content}
             {downloadError?.versionId === asset.version_id && (
               <div role="alert" className="ds-inline-alert">
                 {downloadError.error.message}
                 {downloadError.error.action === "refresh" && (
                   <button type="button" className="ds-chip-btn" onClick={() => { setDownloadError(null); onRefresh(); }}>刷新目录</button>
                 )}
-              </div>
-            )}
-            {confirming && onConfirmDelete && onCancelDelete && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-400/30 bg-red-400/10 px-3 py-2 text-[12px]">
-                <span className="text-[var(--text)]">
-                  确认删除「{asset.logical_key}」？活跃列表与后续任务不再挂载；已有历史引用时自动转为归档。
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <button type="button" disabled={busy} onClick={() => onConfirmDelete(asset)} className="ds-primary-btn h-7 px-2.5 text-[11px] bg-red-600 hover:bg-red-500">
-                    确认删除
-                  </button>
-                  <button type="button" disabled={busy} onClick={onCancelDelete} className="ds-chip-btn h-7 px-2.5 text-[11px]">
-                    取消
-                  </button>
-                </div>
               </div>
             )}
           </div>
@@ -165,279 +221,391 @@ function AssetRows({
   );
 }
 
+const deleteVersionChanged = "文件已更新，未删除。请核对新版本后重新确认。";
+
+type DirectoryProps = { projectId: string | null; findingId?: string; writable: boolean; onUseInTask?: (asset: SharedAsset) => void };
+
+function AssetDirectory({ projectId, findingId, writable, onUseInTask }: DirectoryProps) {
+  const platform = projectId === null && !findingId;
+  const [directory, setDirectory] = useState<(AssetWindow & { rangeChanged: boolean; awaitingCounts?: boolean; staleVersions?: string[] }) | null>(null);
+  const { items: assets = [], offset = 0 } = directory ?? {};
+  const counts = directory?.awaitingCounts ? null : directory?.counts ?? null;
+  const [policy, setPolicy] = useState<SharedAssetPolicy | null>(null);
+  const [policyError, setPolicyError] = useState(false);
+  const [filter, setFilter] = useState<SharedAssetFilter>({});
+  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [retryPage, setRetryPage] = useState<PageAction | null>(null);
+  const section = useRef<HTMLElement>(null);
+  const focusNext = useRef<{ from: Element; id?: string; revealRow?: boolean } | null>(null);
+  const [loadError, setLoadError] = useState<AssetReadError | null>(null);
+  const [error, setError] = useState<{ message: string; id?: string } | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [selected, setSelected] = useState<{ asset: SharedAsset; editing: boolean; preview?: boolean } | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<Pick<SharedAsset, "id" | "version_id"> | null>(null);
+  // 目录请求可能早于确认发出，返回时要核对屏幕上正在确认的版本。
+  useLayoutEffect(() => {
+    if (!pendingDelete) return;
+    const current = assets.find(item => item.id === pendingDelete.id);
+    if (current?.version_id === pendingDelete.version_id) return;
+    setPendingDelete(null);
+    if (current && !busy) setError({ id: current.id, message: deleteVersionChanged });
+  }, [assets, pendingDelete, busy]);
+  const [reload, setReload] = useState<{ assetId?: string }>({});
+  const directoryError = useRef<HTMLDivElement>(null);
+  const previousFilter = useRef(filter);
+  const request = useRef(0);
+  // 写入本身无法撤回。目录失权后，旧回执即使晚于重新授权到达，也不得更新页面。
+  const [access, setAccess] = useState<AbortController | null>(() => new AbortController());
+  const canUpdate = () => access && !access.signal.aborted;
+  function revokeAccess() {
+    access?.abort();
+    setAccess(null);
+  }
+
+  // 关闭抽屉不取消已发起的下载。离开目录、失权或文件下架时，由目录按范围中止。
+  const downloads = useRef(new Map<AbortController, string>());
+  const forgetUploadTarget = useRef<((assetId: string) => void) | null>(null);
+
+  function cancelDownloads(assetId?: string) {
+    for (const [controller, id] of downloads.current) {
+      if (assetId === undefined || assetId === id) controller.abort();
+    }
+  }
+
+  function invalidateFile(assetId: string) {
+    cancelDownloads(assetId);
+    forgetUploadTarget.current?.(assetId);
+  }
+
+  useLayoutEffect(() => () => cancelDownloads(), []);
+
+  async function downloadFile(asset: SharedAsset) {
+    if (!access) return;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([access.signal, controller.signal]);
+    downloads.current.set(controller, asset.id);
+    try {
+      await api.downloadSharedAsset(asset, signal);
+    } catch (err) {
+      if (!signal.aborted) throw err;
+    } finally {
+      downloads.current.delete(controller);
+    }
+  }
+
+  useEffect(() => {
+    if (!projectId) return;
+    let active = true;
+    api.sharedAssetPolicy(projectId)
+      .then((value) => { if (active) { setPolicy(value); setPolicyError(false); } })
+      .catch(() => { if (active) setPolicyError(true); });
+    return () => { active = false; };
+  }, [projectId, reload]);
+
+  async function loadPage(action: PageAction, signal?: AbortSignal) {
+    const id = ++request.current;
+    const changed = previousFilter.current !== filter;
+    previousFilter.current = filter;
+    if (changed) {
+      setDirectory(null);
+      setPendingDelete(null);
+    }
+    if (!signal) { setLoadError(null); setLoading(true); }
+    try {
+      const next = await readAssetWindow(changed ? null : directory, action, filter.match ?? "exact", async offset => {
+        const params = { ...filter, limit: PAGE_SIZE, offset };
+        const page = findingId ? await api.findingSharedAssets(findingId, params, signal)
+          : projectId ? await api.projectSharedAssets(projectId, params, signal) : await api.platformSharedAssets(params, signal);
+        return request.current === id && !signal?.aborted ? page : undefined;
+      });
+      if (!next || request.current !== id || signal?.aborted) return;
+      const paging = action === "next" || action === "previous";
+      const rangeChanged = paging && assets.length > 0 && next.items.length > 0 &&
+        directory?.result_revision !== next.result_revision &&
+        !next.items.some(item => item.version_id === assets[0].version_id || item.version_id === assets.at(-1)?.version_id);
+      const active = document.activeElement;
+      const row = active?.closest<HTMLElement>("[data-asset-row]");
+      const pager = active instanceof HTMLElement && section.current?.contains(active) && active.dataset.assetPage;
+      if (active && pager) {
+        const atEnd = next.offset + next.items.length >= next.counts[filter.match ?? "exact"];
+        if (rangeChanged) {
+          focusNext.current = { from: active, id: next.items[0].id, revealRow: true };
+        } else if (paging) {
+          // 从原末行之后或原首行之前继续阅读。即使并发换版或裁掉远页，也不依赖旧行号。
+          const seen = new Map(assets.map(item => [item.id, item.version_id]));
+          const forward = action === "next";
+          const rows = forward ? next.items : [...next.items].reverse();
+          let index = rows.length;
+          while (index && seen.get(rows[index - 1].id) !== rows[index - 1].version_id) index--;
+          focusNext.current = { from: active, id: (rows[index] ?? rows.at(-1))?.id, revealRow: true };
+        } else if (action === "first" || (pager === "next" ? atEnd : pager === "first" ? next.offset <= PAGE_SIZE : !next.offset)) {
+          focusNext.current = { from: active, id: (pager === "next" ? next.items.at(-1) : next.items[0])?.id };
+        }
+      } else if (active && row && section.current?.contains(row)) {
+        const current = next.items.find(item => item.id === row.dataset.assetRow);
+        const confirming = active.closest<HTMLElement>("[data-delete-version]")?.dataset.deleteVersion;
+        if (!current) {
+          const index = Array.from(row.parentElement!.children).indexOf(row);
+          focusNext.current = { from: active, id: next.items[Math.min(index, next.items.length - 1)]?.id };
+        } else if (confirming && current.version_id !== confirming) {
+          focusNext.current = { from: active, id: current.id };
+        }
+      }
+      if (!access) setAccess(new AbortController());
+      setDirectory({ ...next, rangeChanged });
+    } catch (err) {
+      if (request.current !== id || signal?.aborted) return;
+      const failure = err instanceof AssetReadError ? err : new AssetReadError("目录暂时无法加载。", "retry");
+      setLoadError(failure);
+      const retry = action !== "refresh" && failure.action ? action : null;
+      setRetryPage(retry);
+      const active = document.activeElement;
+      const losingPager = active instanceof HTMLElement && active.dataset.assetPage && active.dataset.assetPage !== retry && section.current?.contains(active);
+      const losingRow = !failure.action && active?.closest("[data-asset-row]") && section.current?.contains(active);
+      if (active && (losingPager || losingRow)) focusNext.current = { from: active };
+      if (failure instanceof AssetUnavailableError) revokeAccess();
+      if (!failure.action) clearDirectory();
+    } finally { if (request.current === id) setLoading(false); }
+  }
+
+  const readCurrent = useEffectEvent(() => loadPage("refresh"));
+  useEffect(() => {
+    void readCurrent();
+    return () => { request.current++; };
+  }, [projectId, findingId, filter, reload]);
+
+  useLayoutEffect(() => {
+    const next = focusNext.current;
+    focusNext.current = null;
+    // 只在焦点随旧内容消失时接管。主动翻页需按版本接续到目标行。
+    if (!next || (document.activeElement !== document.body && (!next.id || document.activeElement !== next.from))) return;
+    const target = next.id ? section.current?.querySelector<HTMLButtonElement>(`[data-asset-id="${next.id}"]`) : null;
+    (target ?? directoryError.current ?? section.current?.querySelector<HTMLInputElement>(".asset-search input"))?.focus({ preventScroll: true });
+    // 只有主动翻页才滚动。原位置消失时同时露出新范围说明和第一行。
+    if (next.revealRow) {
+      const range = section.current?.querySelector("[data-asset-range]");
+      if (range) range.scrollIntoView?.({ block: "start", inline: "nearest" });
+      else target?.closest("[data-asset-row]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
+  }, [assets, loadError]);
+
+  function clearDirectory(removedId?: string) {
+    setDirectory(null);
+    setSelected(current => removedId && current?.asset.id !== removedId ? current : null);
+    setPendingDelete(null);
+    setError(null);
+    setNotice(null);
+  }
+
+  function refresh() { setReload({}); }
+  function refreshFile(unavailable?: AssetReadError, assetId?: string) {
+    if (!canUpdate()) return;
+    if (!unavailable) return refresh();
+    // 旧分页即使稍后成功，也不能把已失权的内容放回页面。
+    request.current++;
+    const denied = unavailable instanceof AssetUnavailableError && unavailable.scope === "directory";
+    const active = document.activeElement;
+    if (active) focusNext.current = { from: active };
+    if (denied) revokeAccess();
+    else if (unavailable instanceof AssetUnavailableError && assetId) invalidateFile(assetId);
+    clearDirectory(denied ? undefined : assetId);
+    setRetryPage(null);
+    if (denied) {
+      setLoadError(unavailable);
+      setLoading(false);
+    } else {
+      setError({ message: unavailable.message });
+      refresh();
+    }
+  }
+  function saved(message: string) {
+    if (!canUpdate()) return;
+    setNotice(message);
+    setError(null);
+    setPendingDelete(null);
+    refresh();
+  }
+  function deleted(asset: SharedAsset, res: SharedAssetDeleteResult) {
+    if (!canUpdate()) return;
+    // 删除已确认。即使随后刷新失败，也不能再展示旧行或用旧统计数描述剩下的文件。
+    request.current++;
+    invalidateFile(asset.id);
+    const active = document.activeElement;
+    const row = active?.closest<HTMLElement>("[data-asset-row]");
+    if (active && row?.dataset.assetRow === asset.id && section.current?.contains(row)) {
+      const neighbor = row.nextElementSibling ?? row.previousElementSibling;
+      focusNext.current = { from: active, id: neighbor?.getAttribute("data-asset-row") ?? undefined };
+    }
+    setSelected(current => current?.asset.id === asset.id ? null : current);
+    setDirectory(current => current && { ...current, items: current.items.filter(item => item.id !== asset.id),
+      rangeChanged: false, awaitingCounts: true });
+    setRetryPage(null);
+    setLoading(true);
+    saved(res.mode === "archived" ? "已移出目录，原引用仍可复查。" : `已删除 ${asset.logical_key}。`);
+  }
+  async function remove(asset: SharedAsset) {
+    if (busy) return;
+    setBusy(true); setError(null); setNotice(null);
+    try { deleted(asset, await api.deleteSharedAsset(asset)); }
+    catch (err) {
+      if (!canUpdate()) return;
+      setPendingDelete(null);
+      if (err instanceof AssetUnavailableError) return refreshFile(err, asset.id);
+      setSelected(current => current?.asset.id === asset.id ? null : current);
+      const changed = err instanceof AssetWriteError && err.versionConflict;
+      if (changed) {
+        // 失效的是本次目录中的旧版本。操作别行或关闭提示都不能让旧确认重新生效。
+        request.current++;
+        setDirectory(current => current && { ...current, staleVersions: [...(current.staleVersions ?? []), asset.version_id] });
+      }
+      setError({ id: asset.id, message: changed ? deleteVersionChanged : "删除结果尚未确认。请核对当前目录，避免重复删除。" });
+      refresh();
+    } finally { setBusy(false); }
+  }
+
+  const filtered = !!(filter.query || filter.unclassified || assetFacets.some((key) => filter[key]?.length));
+  const hasFacet = assetFacets.some((key) => filter[key]?.length);
+  // 有筛选时，待识别文件尚未进入建议结果，即使空页也要检查。长列表不在后台反复重读多页。
+  // 翻页时后端可能已完成补算。新页的待识别数归零也不能遗留首屏旧行。
+  const pending = assets.some(item => item.classification.pending) || (hasFacet && !!counts?.pending);
+  const canCheck = pending && !selected && !loading && !loadError && !busy && !pendingDelete;
+  const longList = assets.length > 2 * PAGE_SIZE;
+  const paused = usePendingClassification(canCheck && !longList, signal => loadPage("refresh", signal));
+  const retryAt = loadError?.action && !retryPage && assets.some(asset => asset.id === reload.assetId) ? reload.assetId : undefined;
+  const errorAt = !retryAt && error?.id && assets.some(item => item.id === error.id) ? error.id : undefined;
+  const message = error && <div role="alert" className="ds-inline-alert">{error.message}</div>;
+  const failure = loadError && !retryPage && (
+    <div ref={directoryError} role="alert" tabIndex={-1}
+      className={retryAt ? "order-last flex min-w-0 items-center gap-1 text-[12px] text-[var(--badge-failed)] sm:order-first" : "ds-inline-alert"}>
+      {retryAt ? <span className="shrink-0 leading-4" title={loadError.message}>
+        <span className="block text-[var(--muted)]">已保存</span>刷新失败<span className="sr-only">，仍显示上次加载的结果。</span>
+      </span>
+        : <span>{loadError.message}{(counts || assets.length > 0) && " 仍显示上次加载的结果。"}</span>}
+      {loadError.action && <button type="button" className="ds-chip-btn shrink-0" onClick={event => {
+        const row = event.currentTarget.closest("[data-asset-row]");
+        (row?.querySelector<HTMLButtonElement>("[data-asset-id]") ?? section.current?.querySelector<HTMLInputElement>(".asset-search input"))?.focus({ preventScroll: true });
+        void loadPage("refresh");
+      }}>重试</button>}
+    </div>
+  );
+  const total = counts?.[filter.match ?? "exact"];
+  const hasMore = total !== undefined && offset + assets.length < total;
+  const result = loading ? "正在加载…" : total === undefined || (hasFacet && total === 0) ? "" :
+    offset ? `第 ${offset + 1}–${offset + assets.length} 个，共 ${total} 个文件` :
+    assets.length === total ? `共 ${total} 个文件` : `已加载 ${assets.length} / ${total} 个文件`;
+  function pageButton(action: Exclude<PageAction, "refresh">, label: string) {
+    if (loadError && retryPage !== action) return null;
+    return <>
+      <button type="button" data-asset-page={action} aria-disabled={loading || busy}
+        onClick={event => {
+          if (loading || busy) return;
+          event.currentTarget.focus({ preventScroll: true });
+          void loadPage(action);
+        }} className="ds-chip-btn min-h-11">
+        {loading ? "加载中…" : loadError ? "重试" : label}
+      </button>
+      {loadError && <span role="alert" className="ds-inline-alert flex-1">{loadError.message} 仍显示上次加载的结果。</span>}
+    </>;
+  }
+  return (
+    <section ref={section} className={findingId ? "asset-directory mt-6" : "asset-directory ds-surface"} aria-label={findingId ? "Finding 只读工作包" : undefined}>
+      <div className={findingId ? "mb-2" : "ds-surface-head"}>
+        <h2 className="ds-surface-title">{findingId ? "只读工作包" : platform ? "平台共享数据" : "共享文件"}</h2>
+        {projectId && policy && !policyError && <label className="ds-check-label text-[13px]">
+          <input type="checkbox" checked={policy.platform_enabled} disabled={!writable || busy}
+            onChange={async (event) => {
+              setBusy(true); setError(null);
+              try { setPolicy(await api.updateSharedAssetPolicy(projectId, event.target.checked)); }
+              catch { setPolicyError(true); }
+              finally { setBusy(false); }
+            }} />
+          启用平台共享数据
+        </label>}
+      </div>
+      <div className={findingId ? "min-w-0" : "ds-surface-body"}>
+        {policyError && <div role="alert" className="ds-inline-alert">
+          暂时无法确认平台共享数据是否启用。<button type="button" className="ds-chip-btn" onClick={refresh}>重新加载</button>
+        </div>}
+        {writable && access && <SharedAssetUpload ref={forgetUploadTarget} projectId={projectId} busy={busy} setBusy={setBusy} onSaved={saved}
+          onReviewed={refreshFile} onStart={() => { setNotice(null); setError(null); }} />}
+        {!errorAt && message}
+        {notice && <div role="status" className="flex items-center justify-between gap-2 break-all text-[13px]">
+          {notice}<button type="button" aria-label="关闭提示" className="ds-chip-btn" onClick={() => setNotice(null)}><X size={14} /></button>
+        </div>}
+        <AssetDirectoryFilters value={filter} onChange={setFilter} counts={counts} result={result} />
+        {!retryAt && !errorAt && failure}
+        {!loading && !loadError && !assets.length && <p className="py-6 text-center text-[13px] text-[var(--muted)]">
+          {hasFacet && counts?.pending && (filter.match || !counts.suggested) ? "清空筛选后可按名称查找。"
+            : filter.match ? "没有其他建议匹配。" : hasFacet && counts?.suggested ? `没有精确匹配，可查看 ${counts.suggested} 个建议匹配的文件。`
+            : filtered ? "没有符合条件的文件，请调整或清空筛选。" : "暂时没有共享文件。"}
+        </p>}
+        {offset > 0 && <div className="flex flex-wrap items-center gap-2">
+          {pageButton("previous", `查看前 ${PAGE_SIZE} 个`)}
+          {offset > PAGE_SIZE && pageButton("first", "回到开头")}
+        </div>}
+        {directory?.rangeChanged && <p role="status" data-asset-range="" className="text-[13px] text-[var(--muted)]">
+          目录已变化，原位置已不在当前范围。现显示第 {offset + 1}–{offset + assets.length} 个文件。
+        </p>}
+        <AssetRows assets={assets} writable={writable} pendingDelete={pendingDelete} busy={busy}
+          staleVersions={directory?.staleVersions}
+          rowError={retryAt ? { id: retryAt, content: failure } : errorAt
+            ? { id: errorAt, below: true, content: <>{message}{failure}</> }
+            : undefined}
+          onRefresh={refreshFile} onDownload={downloadFile}
+          onInspect={(asset, preview) => { setPendingDelete(null); setSelected({ asset, editing: false, preview }); }}
+          onEdit={asset => { setPendingDelete(null); setSelected({ asset, editing: true }); }}
+          onRequestDelete={({ id, version_id }) => {
+            setError(current => current?.id === id ? null : current);
+            setPendingDelete({ id, version_id });
+          }}
+          onConfirmDelete={(asset) => void remove(asset)} onCancelDelete={() => setPendingDelete(null)}
+          onUseInTask={onUseInTask} />
+        {hasMore && assets.length > 0 && <div className="flex flex-wrap items-center gap-2">
+          {pageButton("next", "加载更多")}
+        </div>}
+        {canCheck && (paused || longList) && <button type="button" className="ds-chip-btn min-h-11" onClick={event => {
+          if (event.currentTarget === document.activeElement) {
+            const last = section.current?.querySelector<HTMLButtonElement>("[data-asset-row]:last-child [data-asset-id]");
+            (last ?? section.current?.querySelector<HTMLInputElement>(".asset-search input"))?.focus({ preventScroll: true });
+          }
+          refresh();
+        }}>刷新分类</button>}
+      </div>
+      {selected && <SharedAssetDetailDrawer
+        asset={selected.asset} writable={writable} initialEditing={selected.editing} initialPreview={selected.preview}
+        onDownload={downloadFile} onRefresh={failure => refreshFile(failure, selected.asset.id)}
+        listedAsset={assets.find(item => item.id === selected.asset.id)}
+        onClose={reason => {
+          setSelected(null);
+          if (reason === "version_changed") setError({ id: selected.asset.id, message: deleteVersionChanged });
+        }}
+        onUpdated={updated => {
+          if (!canUpdate()) return;
+          setSelected({ asset: updated, editing: false });
+          setReload({ assetId: updated.id });
+        }}
+        onUseInTask={onUseInTask}
+        onDelete={busy ? undefined : remove} />}
+    </section>
+  );
+}
+
 export function SharedAssetsPanel({ projectId }: { projectId: string | null }) {
   const { me } = useAuth();
   const navigate = useNavigate();
-  const platform = projectId === null;
   const handleUseInTask = projectId
     ? (asset: SharedAsset) => navigate(buildUseAssetInTaskUrl(projectId, asset), {
         state: { sharedAssetInputs: [draftFromSharedAsset(asset)] },
       })
     : undefined;
-  const writable = canAccessAnyScope(me, [platform ? "assets:manage" : "assets:write"]);
-  const [assets, setAssets] = useState<SharedAsset[]>([]);
-  const [policy, setPolicy] = useState<SharedAssetPolicy | null>(null);
-  const [file, setFile] = useState<File | null>(null);
-  const [key, setKey] = useState("");
-  const [summary, setSummary] = useState("");
-  const [queryInput, setQueryInput] = useState("");
-  const [appliedQuery, setAppliedQuery] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [hasMore, setHasMore] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [selected, setSelected] = useState<{ asset: SharedAsset; editing: boolean } | null>(null);
-  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
-
-  const loadPage = useCallback(async (offset: number, replace: boolean, searchQuery: string) => {
-    setError(null);
-    try {
-      const params = { limit: PAGE_SIZE, offset, ...(searchQuery ? { query: searchQuery } : {}) };
-      const page = platform
-        ? await api.platformSharedAssets(params)
-        : await api.projectSharedAssets(projectId, params);
-      setAssets((current) => replace ? page.items : [...current, ...page.items]);
-      setHasMore(page.items.length === PAGE_SIZE);
-      if (projectId && replace && !searchQuery) setPolicy(await api.sharedAssetPolicy(projectId));
-    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-  }, [platform, projectId]);
-
-  useEffect(() => { void loadPage(0, true, appliedQuery); }, [loadPage, appliedQuery]);
-
-  const submit = async () => {
-    if (!file || !key.trim()) return;
-    setBusy(true); setError(null); setNotice(null);
-    try {
-      const labels = summary.trim() ? { summary: summary.trim() } : undefined;
-      if (platform) await api.uploadPlatformSharedAsset(file, key.trim(), labels);
-      else await api.uploadProjectSharedAsset(projectId, file, key.trim(), labels);
-      setFile(null); setKey(""); setSummary("");
-      setNotice("已上传数据文件。");
-      await loadPage(0, true, appliedQuery);
-    } catch (e) { setError(e instanceof Error ? e.message : String(e)); } finally { setBusy(false); }
-  };
-
-  const handleDeleteAsset = async (asset: SharedAsset) => {
-    setBusy(true); setError(null); setNotice(null);
-    try {
-      const res: SharedAssetDeleteResult = await api.deleteSharedAsset(asset);
-      setPendingDeleteId(null);
-      if (selected?.asset.id === asset.id) setSelected(null);
-      setNotice(res.mode === "archived" ? (res.reason ?? "已转为归档并移出活跃列表。") : `已删除 ${asset.logical_key}。`);
-      await loadPage(0, true, appliedQuery);
-    } catch (e) {
-      if (e instanceof AssetReadError) {
-        setPendingDeleteId(null);
-        await loadPage(0, true, appliedQuery);
-      }
-      setError(e instanceof Error ? e.message : String(e));
-    } finally { setBusy(false); }
-  };
-
-  const refresh = () => { setSelected(null); void loadPage(0, true, appliedQuery); };
-  return (
-    <div className="ds-settings-column">
-      <section className="ds-surface">
-        <div className="ds-surface-head">
-          <h2 className="ds-surface-title">{platform ? "平台共享数据" : "项目数据"}</h2>
-          {projectId && policy && (
-            <label className="ds-check-label text-[13px]">
-              <input
-                type="checkbox"
-                checked={policy.platform_enabled}
-                disabled={!writable || busy}
-                onChange={async (event) => {
-                  setBusy(true);
-                  try { setPolicy(await api.updateSharedAssetPolicy(projectId, event.target.checked)); }
-                  catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-                  finally { setBusy(false); }
-                }}
-              />
-              启用平台共享数据
-            </label>
-          )}
-        </div>
-        <div className="ds-surface-body">
-          {error && <div role="alert" className="ds-inline-alert">{error}</div>}
-          {notice && <div role="status" className="rounded-lg border border-[var(--line)] bg-[var(--surface-tint)] px-3 py-2 text-[12px] text-[var(--text)]">{notice}</div>}
-          {writable && (
-            <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end">
-              <label className="ds-field">
-                <span className="ds-field-label">文件</span>
-                <input
-                  type="file"
-                  disabled={busy}
-                  onChange={(event) => {
-                    const selectedFile = event.target.files?.[0] ?? null;
-                    setFile(selectedFile);
-                    if (selectedFile && !key) setKey(selectedFile.name);
-                  }}
-                  className="theme-input-surface ds-input text-[12px] file:mr-3 file:rounded-md file:border-0 file:bg-[var(--surface-tint-strong)] file:px-2.5 file:py-1 file:text-[var(--text)]"
-                />
-              </label>
-              <label className="ds-field">
-                <span className="ds-field-label">逻辑路径</span>
-                <input
-                  value={key}
-                  onChange={(event) => setKey(event.target.value)}
-                  placeholder="scripts/reproduce.sh"
-                  className="theme-input-surface ds-input ds-input-mono"
-                />
-              </label>
-              <label className="ds-field">
-                <span className="ds-field-label">摘要（非必填）</span>
-                <input
-                  value={summary}
-                  maxLength={200}
-                  onChange={(event) => setSummary(event.target.value)}
-                  placeholder="用途或内容简述，便于检索"
-                  className="theme-input-surface ds-input"
-                />
-              </label>
-              <button
-                type="button"
-                disabled={!file || !key.trim() || busy}
-                onClick={() => void submit()}
-                className="ds-primary-btn h-10"
-              >
-                {busy ? <SpinnerGap size={15} className="animate-spin" /> : <FileArrowUp size={15} />}上传
-              </button>
-            </div>
-          )}
-
-          <form
-            className={`flex flex-wrap items-center gap-2 ${writable ? "ds-divider-top pt-3" : ""}`}
-            onSubmit={(event) => { event.preventDefault(); setAppliedQuery(queryInput.trim()); }}
-          >
-            <div className="relative flex-1 min-w-[200px]">
-              <MagnifyingGlass size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[var(--muted)]" />
-              <input
-                value={queryInput}
-                onChange={(event) => setQueryInput(event.target.value)}
-                placeholder="按路径、摘要或标签搜索数据文件"
-                className="theme-input-surface ds-input pl-8 pr-8"
-              />
-              {queryInput && (
-                <button
-                  type="button"
-                  aria-label="清空搜索"
-                  onClick={() => { setQueryInput(""); setAppliedQuery(""); }}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--muted)] hover:text-[var(--text)]"
-                >
-                  <X size={13} />
-                </button>
-              )}
-            </div>
-            <button type="submit" disabled={busy} className="ds-chip-btn h-9">搜索</button>
-          </form>
-
-          <AssetRows
-            assets={assets}
-            writable={writable}
-            pendingDeleteId={pendingDeleteId}
-            busy={busy}
-            onRefresh={refresh}
-            onInspect={(asset) => setSelected({ asset, editing: false })}
-            onEdit={(asset) => setSelected({ asset, editing: true })}
-            onRequestDelete={(asset) => setPendingDeleteId((cur) => cur === asset.id ? null : asset.id)}
-            onConfirmDelete={(asset) => void handleDeleteAsset(asset)}
-            onCancelDelete={() => setPendingDeleteId(null)}
-            onUseInTask={handleUseInTask}
-          />
-
-          {hasMore && (
-            <div>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => { setBusy(true); void loadPage(assets.length, false, appliedQuery).finally(() => setBusy(false)); }}
-                className="ds-chip-btn"
-              >
-                加载更多
-              </button>
-            </div>
-          )}
-        </div>
-      </section>
-
-      {selected && (
-        <SharedAssetDetailDrawer
-          asset={selected.asset}
-          writable={writable}
-          initialEditing={selected.editing}
-          onRefresh={refresh}
-          onClose={() => setSelected(null)}
-          onUseInTask={handleUseInTask}
-          onUpdated={(updated) => {
-            setSelected({ asset: updated, editing: false });
-            setNotice(`已保存 ${updated.logical_key}（v${updated.version}）。`);
-            void loadPage(0, true, appliedQuery);
-          }}
-          onDeleted={(res) => {
-            const keyLabel = selected.asset.logical_key;
-            setSelected(null);
-            setNotice(res.mode === "archived" ? (res.reason ?? "已转为归档并移出活跃列表。") : `已删除 ${keyLabel}。`);
-            void loadPage(0, true, appliedQuery);
-          }}
-        />
-      )}
-    </div>
-  );
+  const writable = canAccessAnyScope(me, ["assets:read"]) && canAccessAnyScope(me, [projectId ? "assets:write" : "assets:manage"]) &&
+    (!!projectId || !me?.auth_required || me.actor?.role === "admin" || me.actor?.scopes.includes("admin") === true);
+  return <div className="ds-settings-column">
+    <AssetDirectory key={projectId ?? "platform"} projectId={projectId} writable={writable} onUseInTask={handleUseInTask} />
+  </div>;
 }
 
 export function FindingSharedAssets({ findingId }: { findingId: string }) {
-  const [assets, setAssets] = useState<SharedAsset[]>([]);
-  const [hasMore, setHasMore] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [selected, setSelected] = useState<SharedAsset | null>(null);
-  const loadPage = useCallback(async (offset: number, replace: boolean, isLive: () => boolean = () => true) => {
-    setBusy(true); setError(null);
-    try {
-      const page = await api.findingSharedAssets(findingId, { limit: PAGE_SIZE, offset });
-      if (!isLive()) return;
-      setAssets((current) => replace ? page.items : [...current, ...page.items]);
-      setHasMore(page.items.length === PAGE_SIZE);
-    } catch (e) { if (isLive()) setError(String(e)); } finally { if (isLive()) setBusy(false); }
-  }, [findingId]);
-  const refresh = () => { setSelected(null); void loadPage(0, true); };
-  useEffect(() => { let live = true; void loadPage(0, true, () => live); return () => { live = false; }; }, [loadPage]);
-  return (
-    <section className="mt-6" aria-label="Finding 只读工作包">
-      <div className="mb-2 flex items-center gap-2">
-        <LockSimple size={14} className="text-zinc-500" />
-        <h3 className="text-[13px] font-medium text-zinc-200">只读工作包</h3>
-        <span className="font-mono text-[10px] text-zinc-600">{assets.length}</span>
-      </div>
-      {error ? (
-        <p role="alert" className="text-[11px] text-red-300">{error}</p>
-      ) : (
-        <>
-          <AssetRows
-            assets={assets}
-            writable={false}
-            pendingDeleteId={null}
-            busy={false}
-            onRefresh={refresh}
-            onInspect={(asset) => setSelected(asset)}
-          />
-          {hasMore && (
-            <button type="button" disabled={busy} onClick={() => void loadPage(assets.length, false)} className="mt-2 inline-flex h-8 items-center rounded-md border border-ink-700 px-3 text-[11px] text-zinc-400 disabled:opacity-40">
-              {busy ? "加载中" : "加载更多"}
-            </button>
-          )}
-        </>
-      )}
-      {selected && (
-        <SharedAssetDetailDrawer
-          asset={selected}
-          writable={false}
-          onRefresh={refresh}
-          onClose={() => setSelected(null)}
-          onUpdated={() => {}}
-          onDeleted={() => {}}
-        />
-      )}
-    </section>
-  );
+  return <AssetDirectory key={findingId} projectId={null} findingId={findingId} writable={false} />;
 }
