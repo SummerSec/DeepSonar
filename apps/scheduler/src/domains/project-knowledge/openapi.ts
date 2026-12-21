@@ -7,13 +7,19 @@ const get = (path: string, summary: string, query?: Record<string, unknown>): Op
   ({ method: "get", path, summary, tags: ["Project knowledge"], scope: "projects:read", ...(query ? { query } : {}) });
 const post = (path: string, summary: string, body: Record<string, unknown>): Op =>
   ({ method: "post", path, summary, tags: ["Project knowledge"], scope: "projects:write", body });
+const put = (path: string, summary: string, body: Record<string, unknown>): Op =>
+  ({ method: "put", path, summary, tags: ["Project knowledge"], scope: "projects:write", body });
+const del = (path: string, summary: string): Op =>
+  ({ method: "delete", path, summary, tags: ["Project knowledge"], scope: "projects:write" });
 export const KNOWLEDGE_MANAGEMENT_OPERATIONS: Op[] = [
-  get("/knowledge", "全局跨项目知识目录（按当前身份授权项目与版本来源可见性在分页前过滤；返回 project_name、summary、feedback、eligibility 与 usage）", {
+  get("/knowledge", "全局跨项目知识目录（按当前身份授权项目与版本来源可见性在分页前过滤；支持 sort=updated|human_up|human_down|adoptions|hits|reads|helpful|inapplicable|failure|unrated 与 order=desc|asc 分页前排序及关键词标签检索；返回 project_name、summary、feedback、eligibility、usage 与 human_reviews）", {
     ...page,
     project_id: { type: "string", format: "uuid" },
     kind: { type: "string", enum: ["memory", "skill"] },
     status: { type: "string", enum: ["draft", "active", "stale", "retired", "revoked"] },
     query: { type: "string", maxLength: 200 },
+    sort: { type: "string", enum: ["updated", "human_up", "human_down", "adoptions", "hits", "reads", "helpful", "inapplicable", "failure", "unrated"], default: "updated" },
+    order: { type: "string", enum: ["desc", "asc"], default: "desc" },
   }),
   get("/canvases/{id}/knowledge", "任务视角关联知识目录（按任务实际创建/修订/使用的固定版本 pinned_version_id 展示；当前版本编辑不改写任务历史版本指针与正文）", {
     ...page,
@@ -33,10 +39,10 @@ export const KNOWLEDGE_MANAGEMENT_OPERATIONS: Op[] = [
     type: "object", additionalProperties: false, required: ["candidate_ref"],
     properties: { candidate_ref: { type: "string", pattern: "^[a-f0-9]{64}$" } },
   }),
-  get(prefix, "项目知识目录（包含候选和历史状态，无人工激活入口；每项附带当前版本短文摘要 summary 与按该版本聚合的 feedback 计数，含 unrated，零记录时各计数为 0；每项另附只读 eligibility（挂在条目上、不在 versions 内）：negative_distinct_tasks=建议下架的独立根任务数（failure+next_action=retire+有效原因+可核实时间，按 budgets 根任务去重，仅标题/关键词润色延续原票）、confirmed_negative_distinct_tasks=显式确认采用（adopted=true）且带证据的独立根任务负评数（自动下架唯一负评依据）、last_success_feedback_at=显式成功评价的记录时间、idle_status=unproven|not_elapsed|elapsed（受全局规则阈值控制）、idle_days、idle_basis=provisional|confirmed；GET 仅只读投影，不写库）", { ...page, kind: { type: "string", enum: ["memory", "skill"] }, status: { type: "string", enum: ["draft", "active", "stale", "retired", "revoked"] }, query: { type: "string", maxLength: 200 } }),
+  get(prefix, "项目知识目录（包含候选和历史状态，无人工激活入口；支持 sort=updated|human_up|human_down|adoptions|hits|reads|helpful|inapplicable|failure|unrated 与 order=desc|asc 在分页前按更新时间、人工赞踩或当前可见生效版本的采纳/命中/读取/有用/不适用/无用/未评价计数升降序排列，query 同时检索标题、逻辑键与关键词标签；每项附带当前版本短文摘要 summary、按该版本聚合的 feedback 计数（含 unrated，零记录时各计数为 0）与 human_reviews 人工点赞摘要；每项另附只读 eligibility（挂在条目上、不在 versions 内）：negative_distinct_tasks=建议下架的独立根任务数（failure+next_action=retire+有效原因+可核实时间，按 budgets 根任务去重，仅标题/关键词润色延续原票）、confirmed_negative_distinct_tasks=显式确认采用（adopted=true）且带证据的独立根任务负评数（自动下架唯一负评依据）、last_success_feedback_at=显式成功评价的记录时间、idle_status=unproven|not_elapsed|elapsed（受全局规则阈值控制）、idle_days、idle_basis=provisional|confirmed；GET 仅只读投影，不写库）", { ...page, kind: { type: "string", enum: ["memory", "skill"] }, status: { type: "string", enum: ["draft", "active", "stale", "retired", "revoked"] }, query: { type: "string", maxLength: 200 }, sort: { type: "string", enum: ["updated", "human_up", "human_down", "adoptions", "hits", "reads", "helpful", "inapplicable", "failure", "unrated"], default: "updated" }, order: { type: "string", enum: ["desc", "asc"], default: "desc" } }),
   { ...get(prefix + "/receipts", "按原 Job 读取持久操作回执，适用于终态与重启后", { ...page, job_id: { type: "string", format: "uuid" } }), requiredQuery: ["job_id"] },
   get(prefix + "/receipts/{receiptId}", "读取项目范围内持久回执"),
-  get(prefix + "/{itemId}", "知识详情、版本、来源、评测审查和使用记录；eligibility 挂在详情顶层（口径同目录接口，只读不写库）；已下架条目另附只读 retirement 投影（retired_reason、宽限期 grace、restorable、protected_references 与 deletion_enabled=false）"),
+  get(prefix + "/{itemId}", "知识详情、版本、来源、评测审查、使用记录与人工点赞摘要 human_reviews；eligibility 挂在详情顶层（口径同目录接口，只读不写库）；已下架条目另附只读 retirement 投影（retired_reason、宽限期 grace、restorable、protected_references 与 deletion_enabled=false）"),
   get(prefix + "/{itemId}/versions", "分页读取历史版本", page),
   get(version + "/feedback", "某版本的评价计数与明细（时间倒序；outcome=success|failure|inapplicable|unrated，unrated 表示读过但未分类评价；只有所属项目可读，来源引用保持不透明）", { ...page, outcome: { type: "string", enum: ["success", "failure", "inapplicable", "unrated"] } }),
   get(version, "读取知识精确版本（来源项目管理权限）"),
@@ -78,4 +84,13 @@ export const KNOWLEDGE_MANAGEMENT_OPERATIONS: Op[] = [
       reason: { type: "string", minLength: 1, maxLength: 2000, description: "可选的恢复说明，写入持久审计" },
     },
   }),
+  get(prefix + "/{itemId}/human-reviews", "分页查看知识条目的人工点赞、踩与评语列表及当前操作者投票状态；仅用于团队协作与排序，与 Agent 使用反馈和自动淘汰隔离", page),
+  put(prefix + "/{itemId}/human-review", "项目操作员为知识条目提交或更新人工点赞（up）/踩（down）及可选评语；每条目每操作者一票，写入持久审计，不计入 Agent 采纳或自动淘汰", {
+    type: "object", additionalProperties: false, required: ["vote"],
+    properties: {
+      vote: { type: "string", enum: ["up", "down"] },
+      comment: { type: "string", maxLength: 1000, nullable: true, description: "可选评语；传 null 或空串可清空已有评语，省略则保留原评语" },
+    },
+  }),
+  del(prefix + "/{itemId}/human-review", "项目操作员撤回自己对该知识条目的人工点赞或踩与评语（幂等，写持久审计）"),
 ];

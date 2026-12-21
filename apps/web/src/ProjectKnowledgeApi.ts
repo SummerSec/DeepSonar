@@ -1,5 +1,43 @@
 import { getLocalToken } from "./api";
 
+export type KnowledgeListSort =
+  | "updated"
+  | "human_up"
+  | "human_down"
+  | "adoptions"
+  | "hits"
+  | "reads"
+  | "helpful"
+  | "inapplicable"
+  | "failure"
+  | "unrated";
+export type KnowledgeListOrder = "desc" | "asc";
+export type KnowledgeHumanVote = "up" | "down";
+
+export interface KnowledgeHumanReviewSummary {
+  up: number;
+  down: number;
+  comment_count: number;
+  my_vote: KnowledgeHumanVote | null;
+  my_comment: string | null;
+}
+
+export interface KnowledgeHumanReviewItem {
+  id: string;
+  actor_name: string;
+  vote: KnowledgeHumanVote;
+  comment: string | null;
+  is_mine: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KnowledgeHumanReviewPage {
+  summary: KnowledgeHumanReviewSummary;
+  items: KnowledgeHumanReviewItem[];
+  next_offset: number | null;
+}
+
 /** #1321：每版本的只读使用统计；统计失败时 available=false 且各项为 null（不是零）。 */
 export interface KnowledgeUsage {
   available: boolean;
@@ -76,6 +114,8 @@ export interface KnowledgeItem {
   usage?: KnowledgeUsage | null;
   /** 活跃版本的只读淘汰风险统计。 */
   eligibility?: KnowledgeEligibility | null;
+  /** 条目人工点赞/踩/评语摘要（与 Agent 使用反馈与自动淘汰隔离）。 */
+  human_reviews?: KnowledgeHumanReviewSummary | null;
 }
 
 export interface GlobalKnowledgeItem extends KnowledgeItem {
@@ -236,7 +276,16 @@ export const projectKnowledgeApi = {
   activity: (projectId: string, input: { limit?: number; offset?: number } = {}) =>
     request<KnowledgeActivity>(`${base(projectId)}/activity?limit=${input.limit ?? 10}&offset=${input.offset ?? 0}`),
   listGlobal: (
-    input: { project_id?: string; kind?: string; status?: string; query?: string; offset?: number; limit?: number } = {},
+    input: {
+      project_id?: string;
+      kind?: string;
+      status?: string;
+      query?: string;
+      sort?: KnowledgeListSort;
+      order?: KnowledgeListOrder;
+      offset?: number;
+      limit?: number;
+    } = {},
     signal?: AbortSignal,
   ) => {
     const params = new URLSearchParams();
@@ -244,6 +293,8 @@ export const projectKnowledgeApi = {
     if (input.kind) params.set("kind", input.kind);
     if (input.status) params.set("status", input.status);
     if (input.query) params.set("query", input.query);
+    if (input.sort && input.sort !== "updated") params.set("sort", input.sort);
+    if (input.order && input.order !== "desc") params.set("order", input.order);
     params.set("offset", String(input.offset ?? 0));
     params.set("limit", String(input.limit ?? 20));
     return request<Page<GlobalKnowledgeItem>>(`/knowledge?${params}`, "GET", undefined, { signal });
@@ -262,13 +313,23 @@ export const projectKnowledgeApi = {
   },
   list: (
     projectId: string,
-    input: { kind?: string; status?: string; query?: string; offset?: number; limit?: number },
+    input: {
+      kind?: string;
+      status?: string;
+      query?: string;
+      sort?: KnowledgeListSort;
+      order?: KnowledgeListOrder;
+      offset?: number;
+      limit?: number;
+    },
     signal?: AbortSignal,
   ) => {
     const params = new URLSearchParams();
     if (input.kind) params.set("kind", input.kind);
     if (input.status) params.set("status", input.status);
     if (input.query) params.set("query", input.query);
+    if (input.sort && input.sort !== "updated") params.set("sort", input.sort);
+    if (input.order && input.order !== "desc") params.set("order", input.order);
     params.set("offset", String(input.offset ?? 0));
     params.set("limit", String(input.limit ?? 20));
     return request<Page<KnowledgeItem>>(`${base(projectId)}?${params}`, "GET", undefined, { signal });
@@ -307,6 +368,32 @@ export const projectKnowledgeApi = {
     request<{ item_ref: string; status: string }>(`${base(projectId)}/${encodeURIComponent(itemId)}/archive`, "POST", {}),
   restore: (projectId: string, itemId: string) =>
     request<{ item_ref: string; status: string }>(`${base(projectId)}/${encodeURIComponent(itemId)}/restore`, "POST", {}),
+  humanReviews: (
+    projectId: string,
+    itemId: string,
+    input: { limit?: number; offset?: number } = {},
+  ) => {
+    const params = new URLSearchParams();
+    params.set("limit", String(input.limit ?? 20));
+    if (input.offset) params.set("offset", String(input.offset));
+    return request<KnowledgeHumanReviewPage>(
+      `${base(projectId)}/${encodeURIComponent(itemId)}/human-reviews?${params}`,
+    );
+  },
+  upsertHumanReview: (
+    projectId: string,
+    itemId: string,
+    body: { vote: KnowledgeHumanVote; comment?: string | null },
+  ) => request<{ summary: KnowledgeHumanReviewSummary; review: KnowledgeHumanReviewItem }>(
+    `${base(projectId)}/${encodeURIComponent(itemId)}/human-review`,
+    "PUT",
+    body,
+  ),
+  deleteHumanReview: (projectId: string, itemId: string) =>
+    request<{ summary: KnowledgeHumanReviewSummary; removed: boolean }>(
+      `${base(projectId)}/${encodeURIComponent(itemId)}/human-review`,
+      "DELETE",
+    ),
   receipts: (projectId: string, jobId: string) =>
     request<Page<{ id: string; operation: string; result_json: Record<string, unknown>; created_at: string }>>(
       `${base(projectId)}/receipts?job_id=${encodeURIComponent(jobId)}`),

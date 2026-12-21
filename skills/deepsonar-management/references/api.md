@@ -573,15 +573,18 @@ AgentPack（`deepsonar.agentpack/v1`）是 Web 本地导入/安装格式；当�
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
-| GET | /knowledge | projects:read | 全局跨项目知识目录：`?project_id=&kind=&status=&query=&limit=&offset=`；项目作用域与版本来源可见性均在分页前过滤，自动排除已归档项目，每项附带 `project_name`、`summary`、`feedback`、`eligibility` 与 `usage` |
+| GET | /knowledge | projects:read | 全局跨项目知识目录：`?project_id=&kind=&status=&query=&sort=&order=&limit=&offset=`；项目作用域与版本来源可见性均在分页前过滤，支持 `sort=updated\|human_up\|human_down\|adoptions\|hits\|reads\|helpful\|inapplicable\|failure\|unrated` 与 `order=desc\|asc` 分页前排序，自动排除已归档项目，每项附带 `project_name`、`summary`、`feedback`、`eligibility`、`usage` 与 `human_reviews` |
 | GET | /canvases/:id/knowledge | projects:read | 任务视角知识目录：`?kind=&query=&limit=&offset=`；返回该任务创建/修订/使用的固定版本（`pinned_version_id`、`pinned_version`、`pinned_title`、`pinned_summary`、`relations`、`adopted`）与当前版本元数据，后续对当前版本的编辑不改写任务固定版本 |
-| GET | /projects/:id/knowledge | projects:read | 目录：`?kind=&status=&query=&limit=&offset=`（`limit+1` 探测 `next_offset`）；只列元数据与 active 版本 hash |
+| GET | /projects/:id/knowledge | projects:read | 目录：`?kind=&status=&query=&sort=&order=&limit=&offset=`（`limit+1` 探测 `next_offset`）；支持 `sort=updated\|human_up\|human_down\|adoptions\|hits\|reads\|helpful\|inapplicable\|failure\|unrated` 与 `order=desc\|asc` 分页前排序及关键词标签检索；附带 `summary`、`feedback`、`eligibility`、`usage` 与 `human_reviews` |
 | GET | /projects/:id/knowledge/backfill | projects:read | 只读查询历史任务沉淀：来源登记/采集/跳过审计与旧收尾状态；不判定资格、不触发整理 |
 | GET | /projects/:id/knowledge/closeout/:rootId | projects:read | 按任务根节点读取候选与评测摘要，详情还要求来源与修订目标读取权限 |
 | POST | /projects/:id/knowledge | projects:write | `{kind,logical_key,title,keywords?,content?\|files?}` 新建人类维护知识（记忆正文 ≤12288 字节或 Skill 文件包，二者互斥），直接生效并记录作者；同标识已存在 `409 KNOWLEDGE_BASE_CONFLICT` |
 | POST | /projects/:id/knowledge/:itemId/versions | projects:write | `{expected_version,title,keywords?,content?\|files?,reason?}` 生成新版本并保留历史（`reason` 可选，随这一版保留）；版本列表与精确版本都返回 `created_by_type/created_by`（`job` 或 `human`）与 `revision_reason`；版本已变 `409 KNOWLEDGE_VERSION_CONFLICT`，撤回条目 `409 KNOWLEDGE_REVOKED`，已下架条目 `409 KNOWLEDGE_ITEM_ARCHIVED`（先恢复再编辑） |
 | POST | /projects/:id/knowledge/:itemId/archive | projects:write | 用户下架（`retired` + `retired_reason=archived_by_user`），不删除历史版本；撤回条目 `409 KNOWLEDGE_REVOKED` |
 | POST | /projects/:id/knowledge/:itemId/restore | projects:write | 只恢复用户下架的条目；评测淘汰或撤回 `409 KNOWLEDGE_RESTORE_DENIED` |
+| GET | /projects/:id/knowledge/:itemId/human-reviews | projects:read | 分页查看条目人工点赞/踩与评语列表及当前操作者投票摘要；仅用于团队协作与排序，与 Agent 反馈和自动淘汰隔离 |
+| PUT | /projects/:id/knowledge/:itemId/human-review | projects:write | `{vote:"up"\|"down",comment?:string\|null}` 提交或更新本人对该条目的人工点赞/踩及可选评语（要求非 viewer，写审计） |
+| DELETE | /projects/:id/knowledge/:itemId/human-review | projects:write | 撤回本人对该条目的人工点赞/踩及评语（幂等，要求非 viewer，写审计） |
 | POST | /projects/:id/knowledge/closeout/:rootId/evaluate | projects:write | 以 candidate_ref 送评单条画布候选，同一候选复用原工作，还需 projects:read 和 tasks:read。评测结果留在原节点 |
 | GET | /projects/:id/knowledge/activity | projects:read | 积累/复用摘要与分页 work：`?limit=10&offset=0`，含来源登记/纳入/跳过、生效 Memory/Skill、usage/模型反馈、阻塞原因；来源正文不返回，反馈不表示质量认证 |
 | GET | /projects/:id/knowledge/:itemId | projects:read | 条目详情（含 active 版本指针）；不存在 `404 KNOWLEDGE_ITEM_NOT_FOUND` |

@@ -686,11 +686,69 @@ test("an accepted completion supersedes the Gateway's already-accepted refusal",
     assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...refusal, error }, true), false, error);
   }
 
+  // #1740: Pi 自动压缩包装的完成拒绝必须同时携带运行时适配层产出的结构化错误码与合法来源/外壳。
+  const compactionRefusal = {
+    errorKind: "runner" as const,
+    error: "Auto-compaction failed: Turn prefix summarization failed: COMPLETION_ALREADY_ACCEPTED",
+    terminalOutcome: "failure" as const,
+    runnerErrorSource: "structured_terminal" as const,
+    runnerErrorCode: "COMPLETION_ALREADY_ACCEPTED" as const,
+  };
+  assert.equal(acceptedCompletionSupersedesRunnerFailure(compactionRefusal, true), true);
+  assert.equal(acceptedCompletionSupersedesRunnerFailure({
+    ...compactionRefusal,
+    error: "Auto-compaction failed: Summarization failed: COMPLETION_ALREADY_ACCEPTED",
+  }, true), true);
+  assert.equal(acceptedCompletionSupersedesRunnerFailure(compactionRefusal, false), false,
+    "without an accepted completion, compaction refusal stays authoritative");
+  assert.equal(acceptedCompletionSupersedesRunnerFailure({
+    ...compactionRefusal,
+    runnerErrorCode: undefined,
+  }, true), false, "unstructured compaction text without adapter runnerErrorCode must fail closed");
+  assert.equal(acceptedCompletionSupersedesRunnerFailure({
+    ...compactionRefusal,
+    runnerErrorSource: "process",
+  }, true), false, "bare process provenance without exit framing must fail closed even with runnerErrorCode");
+  assert.equal(acceptedCompletionSupersedesRunnerFailure({
+    ...compactionRefusal,
+    runnerErrorSource: undefined,
+  }, true), false, "missing provenance must fail closed even with runnerErrorCode");
+  assert.equal(acceptedCompletionSupersedesRunnerFailure({
+    ...compactionRefusal,
+    errorKind: "semantic",
+  }, true), false, "semantic failures must stay fail closed even with runnerErrorCode");
+  assert.equal(acceptedCompletionSupersedesRunnerFailure({
+    ...compactionRefusal,
+    runnerErrorSource: "process",
+    error: `agent CLI 退出码 1: ${compactionRefusal.error}`,
+  }, true), true, "ordinary exit-1 locally framed compaction refusal with structured code settles");
+  assert.equal(acceptedCompletionSupersedesRunnerFailure({
+    ...compactionRefusal,
+    runnerErrorSource: "process",
+    runnerErrorCode: undefined,
+    error: `agent CLI 退出码 1: ${compactionRefusal.error}`,
+  }, true), false, "exit-1 compaction text without structured code stays fail closed");
+  for (const invalid of [
+    { ...compactionRefusal, runnerErrorSource: "process" as const, error: `agent CLI 退出码 137: ${compactionRefusal.error}` },
+    { ...compactionRefusal, error: "Auto-compaction failed: 403 Forbidden: COMPLETION_ALREADY_ACCEPTED" },
+    { ...compactionRefusal, error: `${compactionRefusal.error} (retry suppressed)` },
+    { ...compactionRefusal, error: "Auto-compaction failed: Turn prefix \u017fummarization failed: COMPLETION_ALREADY_ACCEPTED" },
+    { ...compactionRefusal, runnerErrorSource: "process" as const, error: `agent CLI 退出码 1: ${dshRefusal.error}` },
+  ]) {
+    assert.equal(acceptedCompletionSupersedesRunnerFailure(invalid, true), false, invalid.error);
+  }
+
   // The branch must exist *before* the unconditional runner-failure throw, otherwise the
   // accepted terminal never reaches the settling block below it.
   const source = readFileSync(new URL("./executor-real.ts", import.meta.url), "utf8");
-  assert.equal(source.split("COMPLETION_ALREADY_ACCEPTED").length - 1, 1,
-    "拒绝码只能在共享码表里定义一次，不得再复制第二份");
+  const refusalTruthSource = readFileSync(
+    new URL("../../../packages/runtime-sandbox/src/completion-refusal.ts", import.meta.url),
+    "utf8",
+  );
+  assert.equal(source.split("COMPLETION_ALREADY_ACCEPTED").length - 1, 0,
+    "executor-real.ts 不得再复制完成拒绝码，必须复用 runtime-sandbox 单一真相源");
+  assert.equal(refusalTruthSource.split('"COMPLETION_ALREADY_ACCEPTED"').length - 1, 1,
+    "completion-refusal.ts 只允许字面量出现一次，不得重复定义");
   const override = source.indexOf("acceptedCompletionSupersedesRunnerFailure(result, Boolean(semanticState.done))");
   const throwSite = source.indexOf('throw reconstructAgentRunError(result.error!, result.errorDetails, result.runnerErrorSource)');
   assert.ok(override > 0, "the executor must consult the accepted-completion override");

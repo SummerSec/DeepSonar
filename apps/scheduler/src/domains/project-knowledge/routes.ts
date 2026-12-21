@@ -18,7 +18,18 @@ import { registerTaskKnowledgeCloseoutRoutes } from "./closeout-routes.js";
 import { registerKnowledgeHistoryRoutes } from "./history-routes.js";
 import { registerKnowledgeActivityRoutes } from "./activity-routes.js";
 import { registerHumanKnowledgeRoutes } from "./human-routes.js";
+import {
+  EMPTY_HUMAN_REVIEW_SUMMARY,
+  readHumanReviewSummaries,
+  registerHumanKnowledgeReviewRoutes,
+} from "./human-reviews.js";
 import { registerKnowledgeMultiViewRoutes } from "./multi-view-routes.js";
+import {
+  KnowledgeListOrderSchema,
+  KnowledgeListSortSchema,
+  knowledgeSortJoinSql,
+  knowledgeSortOrderSql,
+} from "./list-sort.js";
 
 const Id = z.string().uuid();
 const Page = z.object({
@@ -29,6 +40,8 @@ const List = Page.extend({
   kind: z.enum(["memory", "skill"]).optional(),
   status: z.enum(["draft", "active", "stale", "retired", "revoked"]).optional(),
   query: z.string().trim().max(200).optional(),
+  sort: KnowledgeListSortSchema.default("updated"),
+  order: KnowledgeListOrderSchema.default("desc"),
 });
 const GrantBody = z.object({ grantee_project_id: Id }).strict();
 const RevokeBody = z.object({ reason: z.string().trim().min(1).max(2000) }).strict();
@@ -208,7 +221,9 @@ async function itemDetail(db: Db, projectId: string, itemId: string, actor?: Act
   const retirement = item.status === "retired"
     ? await assessKnowledgeRetirementProtection(db, projectId, itemId)
     : null;
-  return { ...item, eligibility, retirement, versions: visibleVersions.slice(0, 50),
+  const human_reviews = (await readHumanReviewSummaries(db, projectId, [itemId], actor)).get(itemId)
+    ?? { ...EMPTY_HUMAN_REVIEW_SUMMARY };
+  return { ...item, eligibility, retirement, human_reviews, versions: visibleVersions.slice(0, 50),
     versions_next_offset: versions.length > 50 ? 50 : null, proposals, evaluations, usages };
 }
 
@@ -366,16 +381,24 @@ export function registerProjectKnowledgeRoutes(
         FROM project_knowledge_items i
         LEFT JOIN project_knowledge_versions v ON v.id=i.active_version_id AND v.project_id=i.project_id
           AND ${publicKnowledgeVersion(db)}
+        ${knowledgeSortJoinSql(db, input.sort)}
         WHERE i.project_id=${projectId} AND ${publicKnowledgeItem(db)}
           AND (v.id IS NULL OR ${readableVersionSources(db, keysText)})
           AND (i.active_version_id IS NULL OR EXISTS (SELECT 1 FROM project_knowledge_versions v
             WHERE v.id=i.active_version_id AND ${readableVersionSources(db, keysText)}))
           AND (${input.kind ?? null}::text IS NULL OR i.kind=${input.kind ?? null})
           AND (${input.status ?? null}::text IS NULL OR i.status=${input.status ?? null})
-          AND (${pattern}::text IS NULL OR i.title ILIKE ${pattern} ESCAPE '\\' OR i.logical_key ILIKE ${pattern} ESCAPE '\\')
-        ORDER BY i.updated_at DESC,i.id DESC LIMIT ${input.limit + 1} OFFSET ${input.offset}`;
+          AND (${pattern}::text IS NULL OR i.title ILIKE ${pattern} ESCAPE '\\' OR i.logical_key ILIKE ${pattern} ESCAPE '\\'
+            OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(i.keywords_json) kw WHERE kw ILIKE ${pattern} ESCAPE '\\'))
+        ORDER BY ${knowledgeSortOrderSql(db, input.sort, input.order)} LIMIT ${input.limit + 1} OFFSET ${input.offset}`;
       const page = rows.slice(0, input.limit);
       const { summaries, feedback, eligibility, usage, usageAvailable } = await knowledgeCardFacts(db, projectId, page);
+      const humanReviews = await readHumanReviewSummaries(
+        db,
+        projectId,
+        page.map((row) => String(row.id)),
+        req.actor,
+      );
       const usageFor = (versionId: string | null): VersionUsage =>
         !usageAvailable
           ? UNAVAILABLE_VERSION_USAGE
@@ -388,6 +411,7 @@ export function registerProjectKnowledgeRoutes(
         eligibility: row.active_version_id ? eligibility.get(String(row.active_version_id)) ?? EMPTY_ELIGIBILITY : EMPTY_ELIGIBILITY,
         // #1321：阅读/采纳计数，缺省为零值（只读投影）。
         usage: usageFor(typeof row.active_version_id === "string" ? String(row.active_version_id) : null),
+        human_reviews: humanReviews.get(String(row.id)) ?? { ...EMPTY_HUMAN_REVIEW_SUMMARY },
       }));
       return { items, next_offset: rows.length > input.limit ? input.offset + input.limit : null };
     } catch (error) { return errorReply(reply, error); }
@@ -597,4 +621,5 @@ export function registerProjectKnowledgeRoutes(
   });
 
   registerHumanKnowledgeRoutes(app, { db, recordAudit });
+  registerHumanKnowledgeReviewRoutes(app, { db, recordAudit });
 }

@@ -4,6 +4,13 @@ import { actorHasScope } from "../../auth.js";
 import { sql } from "../../db.js";
 import { projectScopeAllows } from "../../project-scope.js";
 import { readKnowledgeBlob } from "./blobs.js";
+import { EMPTY_HUMAN_REVIEW_SUMMARY, readHumanReviewSummaries } from "./human-reviews.js";
+import {
+  KnowledgeListOrderSchema,
+  KnowledgeListSortSchema,
+  knowledgeSortJoinSql,
+  knowledgeSortOrderSql,
+} from "./list-sort.js";
 import {
   EMPTY_ELIGIBILITY,
   EMPTY_FEEDBACK,
@@ -28,6 +35,8 @@ const GlobalList = Page.extend({
   kind: z.enum(["memory", "skill"]).optional(),
   status: z.enum(["draft", "active", "stale", "retired", "revoked"]).optional(),
   query: z.string().trim().max(200).optional(),
+  sort: KnowledgeListSortSchema.default("updated"),
+  order: KnowledgeListOrderSchema.default("desc"),
 });
 const TaskList = Page.extend({
   kind: z.enum(["memory", "skill"]).optional(),
@@ -82,6 +91,7 @@ export function registerKnowledgeMultiViewRoutes(
         JOIN projects p ON p.id=i.project_id AND p.status<>'archived'
         LEFT JOIN project_knowledge_versions v ON v.id=i.active_version_id AND v.project_id=i.project_id
           AND ${publicKnowledgeVersion(db)}
+        ${knowledgeSortJoinSql(db, input.sort)}
         WHERE (${effectiveProjectId}::uuid IS NULL OR i.project_id=${effectiveProjectId})
           AND ${publicKnowledgeItem(db)}
           AND (v.id IS NULL OR ${readableVersionSources(db, keysText)})
@@ -91,8 +101,9 @@ export function registerKnowledgeMultiViewRoutes(
           AND (${input.status ?? null}::text IS NULL OR i.status=${input.status ?? null})
           AND (${pattern}::text IS NULL OR i.title ILIKE ${pattern} ESCAPE '\\'
             OR i.logical_key ILIKE ${pattern} ESCAPE '\\'
-            OR p.name ILIKE ${pattern} ESCAPE '\\')
-        ORDER BY i.updated_at DESC,i.id DESC LIMIT ${input.limit + 1} OFFSET ${input.offset}`;
+            OR p.name ILIKE ${pattern} ESCAPE '\\'
+            OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(i.keywords_json) kw WHERE kw ILIKE ${pattern} ESCAPE '\\'))
+        ORDER BY ${knowledgeSortOrderSql(db, input.sort, input.order)} LIMIT ${input.limit + 1} OFFSET ${input.offset}`;
 
       const page = rows.slice(0, input.limit);
       const byProject = new Map<string, Row[]>();
@@ -106,6 +117,12 @@ export function registerKnowledgeMultiViewRoutes(
       const hydratedById = new Map<string, Row>();
       for (const [pid, group] of byProject.entries()) {
         const { summaries, feedback, eligibility, usage, usageAvailable } = await knowledgeCardFacts(db, pid, group);
+        const humanReviews = await readHumanReviewSummaries(
+          db,
+          pid,
+          group.map((row) => String(row.id)),
+          req.actor,
+        );
         const usageFor = (versionId: string | null): VersionUsage =>
           !usageAvailable
             ? UNAVAILABLE_VERSION_USAGE
@@ -119,6 +136,7 @@ export function registerKnowledgeMultiViewRoutes(
             feedback: activeVersionId ? feedback.get(activeVersionId) ?? EMPTY_FEEDBACK : EMPTY_FEEDBACK,
             eligibility: activeVersionId ? eligibility.get(activeVersionId) ?? EMPTY_ELIGIBILITY : EMPTY_ELIGIBILITY,
             usage: usageFor(activeVersionId),
+            human_reviews: humanReviews.get(String(row.id)) ?? { ...EMPTY_HUMAN_REVIEW_SUMMARY },
           });
         }
       }

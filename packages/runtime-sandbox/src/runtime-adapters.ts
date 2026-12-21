@@ -8,6 +8,13 @@ import { PI_MEMORY_IMAGE_GUARD_SOURCE } from "./pi-memory-image-guard.js";
 import { isPiObservationalMemoryCustomType, redactPiObservationalMemoryText } from "@deepsonar/shared-types";
 import { isPiObservationalMemoryExpectedWorkerFailure } from "./pi-observational-memory.js";
 import { isCorrectablePiCompactionError } from "./pi-length-recovery.js";
+import {
+  COMPLETION_ALREADY_ACCEPTED_CODE,
+  isDshCompletionRefusal,
+  isPiBareCompletionRefusal,
+  isPiCompactionCompletionRefusal,
+  isPiMessageCompletionRefusal,
+} from "./completion-refusal.js";
 import { PI_MAIN_REQUEST_BUDGET_PATH } from "./pi-main-request-budget.js";
 import { modelRequestPolicyCommand } from "./model-request-policy.js";
 import { DSH_REQUEST_BUDGET_IMAGE_GUARD_SOURCE } from "./dsh-runtime-image-guard.js";
@@ -532,12 +539,28 @@ function decodePi(line: Record<string, unknown>, state: AdapterRuntimeState): Re
     state.runnerErrorSource = runnerErrorSource;
     return [{ ...event, ...(runnerErrorSource ? { runnerErrorSource } : {}) }];
   };
-  if (type === "compaction_end" && line.aborted === true) return fail("Pi context compaction aborted", "process");
-  if (type === "compaction_end" && line.result === null && !state.piLengthTruncated
-    && !(typeof line.errorMessage === "string" && /malformed server-sent event JSON/iu.test(line.errorMessage))) return fail("Pi context compaction failed");
-  if (type === "compaction_end" && !line.result && typeof line.errorMessage === "string"
-    && !isCorrectablePiCompactionError(line.errorMessage)) {
-    return failRuntime(line.errorMessage, "Pi context compaction failed", "process");
+  if (type === "compaction_end") {
+    if (line.aborted === true) return fail("Pi context compaction aborted", "process");
+    if (!line.result) {
+      const errorMessage = typeof line.errorMessage === "string" && line.errorMessage.trim()
+        ? line.errorMessage
+        : undefined;
+      if (errorMessage && isPiCompactionCompletionRefusal(errorMessage)) {
+        // #1740: Pi 自动压缩命中宿主完成门时，不将其降级为 process 错误，
+        // 也不覆盖更早出现的真实失败或结构化消息拒绝；延至 agent_settled 统一收口。
+        if (!state.failed && !state.piPendingMessageError) {
+          const errorResult = runtimeErrorResult(errorMessage, "Pi context compaction failed");
+          if (typeof errorResult.result === "string" && isPiCompactionCompletionRefusal(errorResult.result)) {
+            errorResult.runnerErrorCode = COMPLETION_ALREADY_ACCEPTED_CODE;
+          }
+          state.piPendingMessageError = errorResult;
+        }
+      } else if (errorMessage && !isCorrectablePiCompactionError(errorMessage)) {
+        return failRuntime(errorMessage, "Pi context compaction failed", "process");
+      } else if (line.result === null && !state.piLengthTruncated) {
+        return fail("Pi context compaction failed");
+      }
+    }
   }
   const contextEvents = contextEventFromLine(line, state);
   if (contextEvents.length > 0) return contextEvents;
@@ -584,7 +607,10 @@ function decodePi(line: Record<string, unknown>, state: AdapterRuntimeState): Re
       if (message?.role === "assistant" && ["error", "aborted"].includes(String(message.stopReason))) {
         const events = decodePi({ type: "message_end", message }, state);
         // An update alone is process evidence; only message_end establishes structured provenance.
-        if (message.stopReason === "error" && state.piPendingMessageError) state.piPendingMessageError.runnerErrorSource = "process";
+        if (message.stopReason === "error" && state.piPendingMessageError) {
+          state.piPendingMessageError.runnerErrorSource = "process";
+          delete state.piPendingMessageError.runnerErrorCode;
+        }
         return events;
       }
       return fail(textFrom(event.error ?? event.message) ?? "Pi assistant message failed", "process");
@@ -612,7 +638,11 @@ function decodePi(line: Record<string, unknown>, state: AdapterRuntimeState): Re
       const raw = piMessageEndErrorRaw(line, message);
       const fallback = `Pi message ended: ${stopReason}`;
       if (stopReason === "aborted") return failRuntime(raw ? `${fallback}: ${raw}` : undefined, fallback, "process");
-      state.piPendingMessageError = runtimeErrorResult(raw ? `${fallback}: ${raw}` : undefined, fallback);
+      const errorResult = runtimeErrorResult(raw ? `${fallback}: ${raw}` : undefined, fallback);
+      if (raw && isPiBareCompletionRefusal(raw) && typeof errorResult.result === "string" && isPiMessageCompletionRefusal(errorResult.result)) {
+        errorResult.runnerErrorCode = COMPLETION_ALREADY_ACCEPTED_CODE;
+      }
+      state.piPendingMessageError = errorResult;
       return [];
     }
     const text = piMessageText(message);
@@ -1040,7 +1070,15 @@ function decodeDsh(line: Record<string, unknown>, state: AdapterRuntimeState): R
   }
   if (method === "session.status") {
     if (params.status === "idle") {
-      if (state.dshTurnError) return [{ type: "result", subtype: "error", is_error: true, result: state.dshTurnError }];
+      if (state.dshTurnError) {
+        return [{
+          type: "result",
+          subtype: "error",
+          is_error: true,
+          result: state.dshTurnError,
+          ...(isDshCompletionRefusal(state.dshTurnError) ? { runnerErrorCode: COMPLETION_ALREADY_ACCEPTED_CODE } : {}),
+        }];
+      }
       // Parent idle is a pause while descendants run, not a completion-gate
       // attempt. Child idle precedes parent delivery; only finished clears it.
       if (state.dshActiveChildren?.size) return [];

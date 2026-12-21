@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { projectKnowledgeApi } from "../ProjectKnowledgeApi";
-import { formatKnowledgeError } from "../project-knowledge-card.js";
+import { formatKnowledgeError, parseKnowledgeKeywords } from "../project-knowledge-card.js";
 
 /** 保存成功后决定编辑草稿的去留：内容没再变就收起，变了就挪到新版本上继续写。 */
 export function rebaseEditDraft(current: EditDraft | null, snapshot: EditDraft,
   result: { version: number; version_ref: string }): EditDraft | null {
   if (!current || current.itemId !== snapshot.itemId) return current;
   const untouched = current.title === snapshot.title && current.content === snapshot.content
-    && current.reason === snapshot.reason;
+    && current.reason === snapshot.reason && (current.keywords ?? "") === (snapshot.keywords ?? "");
   if (untouched) return null;
   return { ...current, versionId: result.version_ref, expectedVersion: result.version };
 }
@@ -27,6 +27,10 @@ export interface EditDraft {
   expectedVersion: number;
   title: string;
   content: string;
+  /** 可选标签编辑串（逗号/空格分隔）。 */
+  keywords?: string;
+  /** 打开编辑时的原始标签串，用于判断是否需要显式提交 keywords。 */
+  initialKeywords?: string;
   /** 可选修订原因，随这一版一起保存。 */
   reason?: string;
 }
@@ -54,15 +58,15 @@ export interface MaintenanceInput {
 export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
   const { projectId, selectedId, versionId, onSelectItem, onSelectVersion, onRefresh } = input;
   // 新建草稿按项目隔离：切到别的项目不会带着上一个项目的正文，回到原项目还能接着写。
-  interface CreateDraft { open: boolean; title: string; content: string; suffix: string }
+  interface CreateDraft { open: boolean; title: string; content: string; keywords: string; suffix: string }
   const [drafts, setDrafts] = useState<Record<string, CreateDraft>>({});
   const draftsRef = useRef<Record<string, CreateDraft>>({});
   draftsRef.current = drafts;
   const newSuffix = (): string => Math.random().toString(36).slice(2, 8);
-  const draft: CreateDraft = drafts[projectId] ?? { open: false, title: "", content: "", suffix: newSuffix() };
+  const draft: CreateDraft = drafts[projectId] ?? { open: false, title: "", content: "", keywords: "", suffix: newSuffix() };
   const updateDraft = useCallback((change: Partial<CreateDraft>) => {
     setDrafts((map) => {
-      const current = map[projectId] ?? { open: false, title: "", content: "", suffix: newSuffix() };
+      const current = map[projectId] ?? { open: false, title: "", content: "", keywords: "", suffix: newSuffix() };
       return { ...map, [projectId]: { ...current, ...change } };
     });
   }, [projectId]);
@@ -72,6 +76,8 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
   const setDraftTitle = useCallback((value: string) => updateDraft({ title: value }), [updateDraft]);
   const draftContent = draft.content;
   const setDraftContent = useCallback((value: string) => updateDraft({ content: value }), [updateDraft]);
+  const draftKeywords = draft.keywords;
+  const setDraftKeywords = useCallback((value: string) => updateDraft({ keywords: value }), [updateDraft]);
   const draftSuffix = draft.suffix;
 
   // 新建提交状态与反馈按项目隔离：A 的进行中/失败不影响 B 的按钮与提示。
@@ -169,10 +175,10 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
   currentProject.current = projectId;
 
   // 提交成功后的处理：判断草稿是否被继续编辑过、必要时保留草稿并换新标识。
-  const settleCreate = useCallback((requestProject: string, draftOwnerProject: string, snapshot: { title: string; content: string },
+  const settleCreate = useCallback((requestProject: string, draftOwnerProject: string, snapshot: { title: string; content: string; keywords: string },
     itemRef: string, suffixAfterSubmit: string): void => {
     const current = draftsRef.current[draftOwnerProject];
-    const unchanged = !current || (current.title === snapshot.title && current.content === snapshot.content);
+    const unchanged = !current || (current.title === snapshot.title && current.content === snapshot.content && current.keywords === snapshot.keywords);
     setDrafts((map) => {
       if (unchanged) {
         const next = { ...map };
@@ -199,13 +205,18 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
   const submitCreate = useCallback((overrideProjectId?: string) => {
     const draftOwnerProject = projectId;
     const requestProject = typeof overrideProjectId === "string" && overrideProjectId ? overrideProjectId : projectId;
-    const snapshot = { title: draftTitle, content: draftContent };
+    const snapshot = { title: draftTitle, content: draftContent, keywords: draftKeywords };
+    const parsedKeywords = parseKnowledgeKeywords(draftKeywords);
     patchSubmit(draftOwnerProject, { busy: true, notice: null, error: null });
     projectKnowledgeApi.create(requestProject, {
-      kind: "memory", logical_key: draftKey, title: draftTitle.trim(), content: draftContent,
+      kind: "memory",
+      logical_key: draftKey,
+      title: draftTitle.trim(),
+      ...(parsedKeywords.length > 0 ? { keywords: parsedKeywords } : {}),
+      content: draftContent,
     }).then((result) => settleCreate(requestProject, draftOwnerProject, snapshot, result.item_ref, newSuffix()))
       .catch((error) => patchSubmit(draftOwnerProject, { busy: false, error: formatKnowledgeError(error) }));
-  }, [projectId, draftTitle, draftContent, draftKey, patchSubmit, settleCreate]);
+  }, [projectId, draftTitle, draftContent, draftKeywords, draftKey, patchSubmit, settleCreate]);
 
   const editRequest = useRef<{ requestId: number; projectId: string; itemId: string } | null>(null);
   const settleEdit = useCallback((snapshot: EditDraft, requestId: number, result: { version: number; version_ref: string }): void => {
@@ -246,8 +257,13 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
     editBusyRef.current = true;
     setBusyEdits((map) => ({ ...map, [busyKey(projectId, snapshot.itemId)]: true }));
     setEditError(null);
+    const keywordsChanged = snapshot.keywords !== undefined
+      && snapshot.keywords !== (snapshot.initialKeywords ?? "");
     projectKnowledgeApi.revise(projectId, snapshot.itemId, {
-      expected_version: snapshot.expectedVersion, title: snapshot.title.trim(), content: snapshot.content,
+      expected_version: snapshot.expectedVersion,
+      title: snapshot.title.trim(),
+      ...(keywordsChanged ? { keywords: parseKnowledgeKeywords(snapshot.keywords ?? "") } : {}),
+      content: snapshot.content,
       ...(snapshot.reason?.trim() ? { reason: snapshot.reason.trim() } : {}),
     }).then((result) => settleEdit(snapshot, requestId, result))
       .catch((error) => failEdit(requestId, error))
@@ -325,7 +341,7 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
   }, []);
 
   return {
-    createOpen, setCreateOpen, draftTitle, setDraftTitle, draftContent, setDraftContent, draftKey,
+    createOpen, setCreateOpen, draftTitle, setDraftTitle, draftContent, setDraftContent, draftKeywords, setDraftKeywords, draftKey,
     createBusy, createNotice, createError, submitCreate,
     editDraft, setEditDraft, editActive, editBusy, editNotice, editError, submitEdit, openEdit,
     archiveReceipts, canUndoArchive, isUndoBarOpen, undoBarReceiptId, dismissUndoBar, activeUndoTarget,
