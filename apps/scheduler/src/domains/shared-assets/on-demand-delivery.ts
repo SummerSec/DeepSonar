@@ -180,6 +180,8 @@ export function resolveSnapshotSharedAssetIsolationMode(
   if (snapshot.knowledge_assignment?.source_mode === "project_collection") return "knowledge_isolated";
   if (jobType === "report" || snapshot.name === "report") return "report";
   if (jobType === "verify_finding" || jobType === "verify" || snapshot.name === "verify") return "independent_review";
+  // 阶段 C 正式收口口径：role_kind === "hub" 严格保持 catalog_readonly（仅读目录元数据，不向 hub 沙箱挂载或按需补取原件；
+  // 显式 shared_asset_inputs 透传交付给实际执行 worker role_kind === "role"，结束阶段 B #1738 的过渡期放行）。
   if (snapshot.role_kind === "hub") return "catalog_readonly";
   if (snapshot.role_kind === "system") return "system_asset_free";
   return snapshot.shared_assets_isolation_mode ?? snapshot.shared_assets_policy?.isolation_mode ?? "standard";
@@ -259,9 +261,10 @@ function parseReportSourceVersionIds(payloadJson: unknown): Map<string, { conten
 
 /**
  * 筛选准备阶段需要初始交付的共享资产（ADR-0033 §3.2 / §6.1）：
- * - 隔离/只读目录作业一律返回空；
+ * - 隔离与只读目录作业（含 `role_kind === "hub"` 最终 `catalog_readonly` 口径，即便携带显式 `shared_asset_inputs`
+ *   亦仅透传给实际执行 worker `role_kind === "role"`，绝不向 hub 沙箱挂载原件）一律返回空；
  * - 报告作业仅预置已落入本版冻结 `shared_asset_sources` 的明确来源；
- * - 普通作业仅预置显式标记 `initial_delivery === true`（或写入 `shared_assets_policy.initial_delivery_version_ids`）的必需原件；
+ * - 普通 worker 作业仅预置显式标记 `initial_delivery === true`（或写入 `shared_assets_policy.initial_delivery_version_ids`）的必需原件；
  * - 普通未指定候选返回空数组（初始原件字节传输量为 0）。
  */
 export function selectInitialDeliveredSharedAssets(

@@ -144,12 +144,31 @@ test("isolation modes and initial delivery selection enforce zero initial bytes 
     [requiredAsset.version_id],
   );
 
-  // 4. Hub：仅目录只读，禁止 request_shared_asset，零卷。
-  const hub = baseSnapshot({ name: "hub_reason", role_kind: "hub", platform_tools: ["list_shared_assets", "request_shared_asset"] });
+  // 4. Hub：阶段 C 最终口径严格 catalog_readonly（仅查目录元数据、禁止 request_shared_asset、零卷；
+  // 即使快照携带显式 initial_delivery / initial_delivery_version_ids 亦不向 hub 沙箱挂载原件）。
+  const hubRequired = sampleCandidate({ initial_delivery: true });
+  const hub = baseSnapshot({
+    name: "hub_reason",
+    role_kind: "hub",
+    platform_tools: ["list_shared_assets", "request_shared_asset"],
+    shared_assets: [hubRequired],
+    shared_assets_policy: {
+      isolation_mode: "standard",
+      can_list_catalog: true,
+      can_request_assets: true,
+      allow_initial_delivery: true,
+      expose_prompt_hint: true,
+      initial_delivery_version_ids: [hubRequired.version_id],
+    },
+  });
   assert.equal(resolveSnapshotSharedAssetIsolationMode(hub, "hub_reason"), "catalog_readonly");
   assert.equal(canSnapshotListSharedAssets(hub, "hub_reason"), true);
   assert.equal(canSnapshotRequestSharedAssets(hub, "hub_reason"), false);
-  assert.equal(planAttemptSharedAssetsPreparation(hub, { type: "hub_reason" }).createVolume, false);
+  assert.deepEqual(selectInitialDeliveredSharedAssets(hub, { type: "hub_reason" }), []);
+  const hubPlan = planAttemptSharedAssetsPreparation(hub, { type: "hub_reason" });
+  assert.equal(hubPlan.createVolume, false);
+  assert.equal(hubPlan.onDemandEnabled, false);
+  assert.deepEqual(hubPlan.initialAssets, []);
 
   // 5. knowledge_isolated 与 trial_arm_asset_free：目录与按需请求全部禁用，且不暴露提示词与目录。
   for (const isolated of [
