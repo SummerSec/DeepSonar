@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-19
+> 同步日期：2026-12-21
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -219,8 +219,9 @@ Finding 记录保持不可变历史真相：重复仅体现在查询与计数口
 | `GET /findings`（`fingerprint` 过滤） | `findings:read` | 逗号分隔精确匹配，用于跨 Job 同值查询，仍受项目 scope 与游标页约束 |
 | `PATCH /findings/:id/disposition`（`duplicate`） | `findings:write` | `disposition=duplicate` 须提供同项目、存在且非自身的 `duplicate_of`（不可见返 400 `DUPLICATE_TARGET_NOT_FOUND`，非 duplicate 携带返 400 `DUPLICATE_TARGET_NOT_ALLOWED`）；`confirmed_vuln` 可独立于 `verify_status` 人工确认（#1264） |
 | `GET /projects/:id/findings/summary` | `findings:read` | 除记录数外返回 `distinct_by_fingerprint` / `distinct_by_cluster`（未分组按记录计）；`duplicate` 在 disposition 桶单列，不与 `refuted` / `inconclusive` 混算 |
+| `POST /projects/:id/finding-research/recluster` | `findings:write` | 项目级显式重聚类（#1725）；请求体 `{dry_run?, include_singletons?}`，缺省 `dry_run=true` 只读预览归组变化与簇内 `verify_status`/`disposition`/`severity` 冲突；显式 `dry_run=false` 在项目 advisory lock 内幂等重算 `finding_research*` 并写审计，对含相反结论（`has_opposing_verdict`）的冲突簇跳过归属改写以保留成员独立可见性，绝不修改 `findings` 表；配套离线运维脚本 `pnpm finding-research:recluster` |
 
-数据库以复合外键 `(project_id, duplicate_of) → findings(project_id, id)`、成对约束 `duplicate ⟺ duplicate_of NOT NULL` 及防自指向 CHECK 兜底。
+数据库以复合外键 `(project_id, duplicate_of) → findings(project_id, id)`、成对约束 `duplicate ⟺ duplicate_of NOT NULL` 及防自指向 CHECK 兜底。Agent 控制面 `graph_query(kind="findings")` 同步支持可选 `scope="project"` 与 `query`/`location` 做项目内有界只读查重摘要（仍由当前 Job 绑定 `project_id`，禁止传 `project_id`/`canvas_id`，不含全文 `summary`，跨画布不进 `referable_ids`，`verify` 盲审拒绝），`emit_finding` 成功接受后返回非阻断 `duplicate_candidates` 提示（不因启发式命中硬阻断合法提交）。
 
 ### Finding 评论的停止目标拒绝（#1002）
 
@@ -332,8 +333,11 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 
 ### 共享资产预览、编辑、删除与发现增强
 
+- **项目策略**。`GET /projects/:id/shared-assets/policy` 和同路径的 `PATCH` 分别要求 `assets:read` 和 `assets:write`。两者均返回 `project_id`、`platform_enabled` 和整数 `revision`。未设置时修订号为 `0`，首次保存为 `1`，此后每次保存递增。开关只控制该项目对平台共享文件的访问。
+
 - **目录**。项目、平台和 Finding 的普通目录只列出 `active` 资产，支持按逻辑键和标签搜索，返回 `metadata_etag`。通用 `GET /shared-assets/:id/preview` 和 `/content` 只读活跃资产的当前版本，要求 `assets:read`。
 - **人用筛选（FR-ASSET-004）**。三个目录均接受 `domains`、`kinds`、`platforms` 重复枚举参数，以及指定单个维度的 `unclassified`。同维度取并集、不同维度和关键词取交集。未确定和同一维度具体值不能同时传。先按范围筛选，再分页。列表返回有效集合、`classification.suggestions` 和修订，当前详情另给依据和人工更正。历史预览没有这些字段。
+- **分页修订**。三个目录都返回 `result_revision`。对授权范围内当前筛选和匹配组的全部结果，按版本创建时间降序、资产 ID 降序排列，将每个版本 UUID 的原始字节依次连接，取 SHA-256 小写十六进制摘要。空集合取空字节串的摘要。修订、计数和本页共用一次数据库查询，超出末页仍返回该组修订和计数。修订只用于核对结果成员和顺序，不授予权限，也不能校验文件内容或替代修改时的并发检查。
 - **文件详情**。`GET /shared-assets/:id` 要求 `assets:read`，只查当前活跃版元数据和分类依据，不读取原件。`origin` 是资产创建来源，`version_origin` 是当前版本来源。平台文件受原有项目策略限制。
 - **匹配方式**。默认只查有效集合，集合为空即未确定。`match=suggested` 至少要选一个具体分类。在范围、关键词及未确定条件不变的前提下，每个已选维度可由有效值或建议满足，但剔除所有维度均精确命中的文件。
 - **新建文件**。三个目录的上传请求以 `X-Asset-Key` 传相对路径，层级用正斜杠分隔。中文路径须采用 UTF-8 百分号编码并提供 `X-Asset-Key-Encoding: percent`。

@@ -138,7 +138,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
 | GET / POST | /projects/:id/shared-assets | assets:read / assets:write | 项目目录；GET 支持 `query/limit/offset`，POST 为原始字节并要求 `x-asset-key` |
-| GET / PATCH | /projects/:id/shared-assets/policy | assets:read / assets:write | 读取或设置 `{platform_enabled}` |
+| GET / PATCH | /projects/:id/shared-assets/policy | assets:read / assets:write | 读取或设置 `{platform_enabled}`，读写结果的 `revision` 均为整数，未设置时为 `0` |
 | GET / POST | /findings/:id/shared-assets | assets:read / assets:write | Finding 工作包；GET 支持 `query/limit/offset`，服务端校验 Finding 归属项目 |
 | GET / POST | /platform/shared-assets | assets:manage + admin actor | 平台管理员目录与上传；GET 支持 `query/limit/offset` |
 | GET | /shared-assets/:id/content | assets:read | 只下载活跃资产当前版，先核对长度与 SHA-256。项目限定主体读取平台资产需要启用平台策略。响应头 `X-Shared-Asset-Version-Id` 标明版本 |
@@ -151,6 +151,8 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | POST | /shared-assets/:id/archive | assets:write | 保留原引用和版本，拒绝归档隔离资产。平台资产另需管理员权限 |
 
 人用目录中，`domains`、`kinds`、`platforms` 可重复传入[枚举值](../../../packages/shared-types/src/asset-classification.ts)。同一维度任一命中即可，不同维度和关键词同时约束结果。`unclassified` 取一个维度名，不能同时指定该维度值。列表返回有效分类、`classification.suggestions` 和修订，当前版详情另给判断依据和更正集合。默认精确匹配不计建议。指定具体分类后可传 `match=suggested`，只列需要建议才能命中的文件。仅有建议的维度仍属未确定。
+
+目录按版本创建时间、资产 ID 倒序分页。同一访问范围、筛选和匹配组内，仅拼接 `result_revision` 相同的页。即使总数相同，修订不同也应重读所需范围。撤权即清空原结果。
 
 - 新建时用 `x-asset-key` 提交相对路径，用正斜杠分隔目录，正文为原始字节。含中文时将路径做 UTF-8 百分号编码并携带 `X-Asset-Key-Encoding: percent`。同名不覆盖。
 - JSON 编辑须带 `expected_version` 与 `expected_metadata_etag`。分类更正仅带 `version_id`、`expected_classification_revision`、`classification_changes`，不得混写正文和说明。每个维度提交完整的 `add` 和 `remove` 数组，传 `null` 恢复自动判断。
@@ -241,6 +243,7 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 | GET | /findings/:id/lexical-search | findings:read | 字面检索（非语义关联）；同上 cursor 与 `no-store` 约束；预算超限 503 `SEARCH_BUDGET_EXCEEDED` |
 | GET | /findings/:id/evidence-trace | findings:read | Fact↔Evidence 可追溯性只读视图；`runtime_proof=false`、`replay.kind=evidence_integrity_check`，不改变 verify verdict。详见 [EVIDENCE_TRACE](../../../docs/EVIDENCE_TRACE.md) |
 | GET | /canvases/:id/finding-research | findings:read | 研究运行与去重簇投影：最近 50 次 `finding_research_runs`（含 `error`）+ canvas 内簇及其 canonical Finding（最多 1000 条）；只读，不改变 severity / verify 门 / 报告收敛 |
+| POST | /projects/:id/finding-research/recluster | findings:write | 项目级显式幂等重聚类（#1725）：`{dry_run?: true, include_singletons?: false}`；默认 `dry_run=true` 只读预览归组变化与簇内 `verify_status`/`disposition`/`severity` 冲突，`dry_run=false` 仅更新 `finding_research*` 表并写审计，对含相反结论（`has_opposing_verdict`）冲突簇跳过归属改写以保留独立可见性，绝不改写 `findings` |
 | PATCH | /findings/:id/verify-status | findings:write | 严格 verify_status 判别请求。needs_human 沿用等待 Hub 的人工处理。inconclusive 仅允许 needs_human 且无活动执行、未决效果和开放轮次，必须 reason、expected（verify_status/subject_revision/latest_round_id）与 UUID mutation_id。CAS 过期或同编号异决定409，同决定重试返回原结果；新增终结轮次和同事务请求身份审计，业务 disposition 独立 |
 
 ### Finding 身份与关系（#819）

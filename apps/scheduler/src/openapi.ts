@@ -5,7 +5,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
-import { assetCorrection, assetDetails, assetDirectory, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
+import { assetCorrection, assetDetails, assetDirectory, assetPolicyResponses, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
 import { HumanRequestGuidance, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody } from "@deepsonar/shared-types";
 import { PlanGoalReviewBinding } from "./domains/plan-protocol/criterion-model.js";
 import path from "node:path";
@@ -1045,8 +1045,8 @@ const OPS: Op[] = [
   // shared assets
   { method: "get", path: "/projects/{id}/shared-assets", summary: "项目共享资产目录", scope: "assets:read", tags: ["Shared Assets"], ...assetDirectory },
   { method: "post", path: "/projects/{id}/shared-assets", summary: "上传项目共享资产（x-asset-key 指定逻辑路径）", scope: "assets:write", tags: ["Shared Assets"], ...assetUpload },
-  { method: "get", path: "/projects/{id}/shared-assets/policy", summary: "项目共享资产策略", scope: "assets:read", tags: ["Shared Assets"] },
-  { method: "patch", path: "/projects/{id}/shared-assets/policy", summary: "更新平台资产 opt-in", scope: "assets:write", tags: ["Shared Assets"], body: { type: "object", required: ["platform_enabled"], additionalProperties: false, properties: { platform_enabled: { type: "boolean" } } } },
+  { method: "get", path: "/projects/{id}/shared-assets/policy", summary: "项目共享资产策略", scope: "assets:read", tags: ["Shared Assets"], responses: assetPolicyResponses },
+  { method: "patch", path: "/projects/{id}/shared-assets/policy", summary: "更新项目对平台共享资产的访问设置", scope: "assets:write", tags: ["Shared Assets"], responses: assetPolicyResponses, body: { type: "object", required: ["platform_enabled"], additionalProperties: false, properties: { platform_enabled: { type: "boolean" } } } },
   { method: "get", path: "/findings/{id}/shared-assets", summary: "Finding 只读工作包目录", scope: "assets:read", tags: ["Shared Assets"], ...assetDirectory },
   { method: "post", path: "/findings/{id}/shared-assets", summary: "上传 Finding 共享资产", scope: "assets:write", tags: ["Shared Assets"], ...assetUpload },
   { method: "get", path: "/platform/shared-assets", summary: "平台共享资产目录（管理员）", scope: "assets:manage", tags: ["Shared Assets"], ...assetDirectory },
@@ -1518,6 +1518,73 @@ const OPS: Op[] = [
     description: "只读投影 finding_research_runs / clusters / members。排序与归并不改写 verify_status、severity 或报告门禁；失败 run 显式保留 error。",
     scope: "findings:read",
     tags: ["Findings"],
+  },
+  {
+    method: "post",
+    path: "/projects/{id}/finding-research/recluster",
+    summary: "项目级显式重聚类（支持 dry-run 预览与冲突审计）",
+    description: "对项目全部 Finding 按最新研究去重规则（上游 Bug/CVE/修复提交锚点、规范化 location 与防长摘要稀释相似度）幂等重聚类。默认 dry_run=true 仅只读预览归组变动与簇内 verify_status/disposition/severity 冲突；显式 dry_run=false 时仅写入 finding_research* 表并清理孤立 cluster，对含相反验证/处置结论（has_opposing_verdict）的冲突簇跳过归属改写以保留独立可见性，绝不修改 findings 表的 verify_status、severity 或 disposition。",
+    scope: "findings:write",
+    tags: ["Findings"],
+    body: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        dry_run: { type: "boolean", default: true, description: "默认 true 只读预览；设为 false 时落库更新 finding_research* 表。" },
+        include_singletons: { type: "boolean", default: false, description: "是否在响应中附带单成员组全集。" },
+      },
+    },
+    responses: {
+      "200": {
+        type: "object",
+        additionalProperties: false,
+        required: ["status", "project_id", "dry_run", "run_id", "model", "prompt_revision", "summary", "duplicate_clusters", "changes", "conflicts", "skipped_finding_ids"],
+        properties: {
+          status: { type: "string", enum: ["succeeded", "noop"] },
+          project_id: { type: "string", format: "uuid" },
+          dry_run: { type: "boolean" },
+          run_id: { type: "string", format: "uuid", nullable: true },
+          model: { type: "string" },
+          prompt_revision: { type: "string" },
+          summary: {
+            type: "object",
+            additionalProperties: false,
+            required: [
+              "total_findings",
+              "canonical_count",
+              "duplicate_count",
+              "cluster_count",
+              "duplicate_cluster_count",
+              "changed_count",
+              "conflict_cluster_count",
+              "opposing_verdict_cluster_count",
+              "skipped_opposing_verdict_cluster_count",
+              "skipped_opposing_verdict_finding_count",
+            ],
+            properties: {
+              total_findings: { type: "integer", minimum: 0 },
+              canonical_count: { type: "integer", minimum: 0 },
+              duplicate_count: { type: "integer", minimum: 0 },
+              cluster_count: { type: "integer", minimum: 0 },
+              duplicate_cluster_count: { type: "integer", minimum: 0 },
+              changed_count: { type: "integer", minimum: 0 },
+              conflict_cluster_count: { type: "integer", minimum: 0 },
+              opposing_verdict_cluster_count: { type: "integer", minimum: 0 },
+              skipped_opposing_verdict_cluster_count: { type: "integer", minimum: 0 },
+              skipped_opposing_verdict_finding_count: { type: "integer", minimum: 0 },
+            },
+          },
+          duplicate_clusters: { type: "array", items: { type: "object", additionalProperties: true } },
+          clusters: { type: "array", items: { type: "object", additionalProperties: true } },
+          changes: { type: "array", items: { type: "object", additionalProperties: true } },
+          conflicts: { type: "array", items: { type: "object", additionalProperties: true } },
+          skipped_finding_ids: { type: "array", items: { type: "string", format: "uuid" } },
+        },
+      },
+      "400": { description: "无效项目 ID 或请求体", content: { "application/json": { schema: ErrorSchema } } },
+      "403": { description: "缺少 findings:write 权限或跨项目访问被拒", content: { "application/json": { schema: ErrorSchema } } },
+      "404": { description: "项目不存在", content: { "application/json": { schema: ErrorSchema } } },
+    },
   },
   {
     method: "post",

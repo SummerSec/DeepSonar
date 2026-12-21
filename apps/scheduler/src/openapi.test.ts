@@ -2,6 +2,20 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildOpenApiDocument } from "./openapi.js";
 
+test("平台文件策略的读写使用同一整数修订号契约，沿用各自权限", () => {
+  const paths = buildOpenApiDocument().paths as Record<string, Record<string, any>>;
+  const policy = paths["/projects/{id}/shared-assets/policy"];
+  for (const method of ["get", "patch"]) {
+    const op = policy[method];
+    const schema = op.responses["200"].content["application/json"].schema;
+    assert.deepEqual(schema.required, ["project_id", "platform_enabled", "revision"]);
+    assert.equal(schema.properties.platform_enabled.type, "boolean");
+    assert.equal(schema.properties.revision.type, "integer");
+    assert.equal(schema.properties.revision.minimum, 0);
+    assert.equal(op["x-deepsonar-scope"], method === "get" ? "assets:read" : "assets:write");
+  }
+});
+
 test("报告引用和迁移预览明确来源、原件范围及实际下载权限", () => {
   const paths = buildOpenApiDocument().paths as Record<string, Record<string, any>>;
   const json = (op: any) => op.responses["200"].content["application/json"].schema;
@@ -297,4 +311,20 @@ test("#1219 create task OpenAPI declares the optional environment object", () =>
     assert.equal(field.maxLength, 80);
   }
   assert.equal((schema.required ?? []).includes("environment"), false, "environment 必须可选");
+});
+
+test("#1725 finding-research recluster OpenAPI defaults to dry_run and requires findings:write", () => {
+  const document = buildOpenApiDocument();
+  const paths = document.paths as Record<string, Record<string, any>>;
+  const op = paths["/projects/{id}/finding-research/recluster"]?.post;
+  assert.ok(op, "POST /projects/{id}/finding-research/recluster 必须在 OpenAPI 中登记");
+  assert.equal(op["x-deepsonar-scope"], "findings:write");
+  const reqSchema = op.requestBody?.content?.["application/json"]?.schema;
+  assert.equal(reqSchema?.additionalProperties, false);
+  assert.equal(reqSchema?.properties?.dry_run?.default, true);
+  assert.equal(reqSchema?.properties?.include_singletons?.default, false);
+  const resSchema = op.responses?.["200"]?.content?.["application/json"]?.schema;
+  assert.equal(resSchema?.additionalProperties, false);
+  assert.ok(resSchema?.required?.includes("duplicate_clusters"));
+  assert.ok(resSchema?.required?.includes("conflicts"));
 });

@@ -1,7 +1,7 @@
 # 架构决策记录（ADR）
 
-> 状态：**现行决策与历史记录索引**。采纳一项决策，不代表已经通过工程验收或部署。0001–0006 为历史回填，0009、0031 仍是提议。查阅原始决定前，先核对下表中的取代关系。
-> 同步日期：2026-12-15
+> 状态：**现行决策与历史记录索引**。采纳一项决策，不代表已经通过工程验收或部署。0001–0006 为历史回填，0009、0031、0033 仍是提议。查阅原始决定前，先核对下表中的取代关系。
+> 同步日期：2026-12-21
 
 **项目知识**：0020、0021、0023、0024 记录从自动整理到项目批次的演变。#1219 已退役自动来源登记与批量整理。现行入口及历史记录的读取限制见[项目知识专题](../../PROJECT_KNOWLEDGE.md)。
 
@@ -83,6 +83,7 @@ ADR 记录**已定案**的架构决策及其理由，让「为什么这样建」
 | [0030](0030-plan-v2-autonomous-dag-and-attestation-gate.md) | 解耦 Plan v2 DAG 编排与人工签收门，允许 Hub 按默认预算自主启用 | 已采纳；扩展细化 0012，分离 `origin`（`user`/`scheduler_default`）与 `require_operator_attestation` | #1589 / FR-CAP-006 / FR-CANVAS-002 / NFR-UX-001 |
 | [0031](0031-project-surface-ledger.md) | 项目级目标对象台账采用对象观测分离、版本固定证据与读时基线比对 | 提议（2026-12-15 修订）；已采纳 #1631/#1635 评审并同步 #1632 前端基线，待首版静态双样本实现验收后转已采纳 | #1631 / FR-CANVAS-005 / FR-CTRL-001 / FR-ASSET-001 / NFR-UX-001 |
 | [0032](0032-shared-asset-version-references.md) | 消息与报告各自固定共享资产版本，跨实例保留来源 | 已采纳，工程验收以最终提交为准 | #1649 / FR-ASSET-001 / FR-RPT-001 / FR-RPT-002 / FR-XFER-001 |
+| [0033](0033-shared-asset-on-demand-delivery.md) | 共享资产按 Job 冻结候选上限与按 Attempt 受控按需只读交付 | 提议（待评审）；阶段 B–C 实施前置架构决策，当前 main 仍为既有目录与 FR-ASSET-003 全量冻结预挂载，阶段 A 实施 #1723 待合并 | [#1668](https://github.com/SummerSec/DeepSonar/pull/1668) / FR-ASSET-003 / FR-JOB-004 / FR-JOB-005 / FR-JOB-009 / FR-CTRL-001 / FR-CTRL-007 / FR-CTRL-009 / FR-RPT-001 / FR-RPT-002 / NFR-SEC-001 / NFR-UX-001 |
 
 ---
 

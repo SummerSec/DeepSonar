@@ -1,16 +1,37 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  extractUpstreamAnchors,
+  hasConflictingUpstreamAnchors,
+  matchUpstreamAnchors,
+  stripLocationDecorations,
+} from "./anchors.js";
+import {
   FINDING_RESEARCH_MERGE_THRESHOLD,
   FINDING_RESEARCH_PROMPT_REVISION,
   FindingResearchJudgeError,
   clusterCandidates,
   heuristicCompare,
+  locationParts,
   rankCanonicalSet,
+  reclusterAllCandidates,
   runResearchPipeline,
   semanticSimilarity,
   type ResearchCandidate,
 } from "./policy.js";
+import {
+  buildReclusterPlan,
+  reclusterProjectFindings,
+  type ExistingResearchRow,
+  type ReclusterDatabase,
+  type ReclusterFindingRecord,
+} from "./recluster.js";
+import { parseReclusterCliArgs, ReclusterCliInputError } from "./recluster-cli.js";
+import {
+  filterAndRankProjectFindings,
+  selectDuplicateCandidatesForFinding,
+  type ProjectFindingLookupRecord,
+} from "./lookup.js";
 
 function finding(overrides: Partial<ResearchCandidate> = {}): ResearchCandidate {
   return {
@@ -319,4 +340,543 @@ test("#1609 合成夹具区分历史单成员组、跨任务新候选与相似�
   assert.equal(byId["new-similar-diff"]?.isCanonical, true);
   assert.equal(byId["new-same-file-diff"]?.canonicalFindingId, "new-same-file-diff");
   assert.equal(byId["new-same-file-diff"]?.isCanonical, true);
+});
+
+test("#1725 上游 Bug 号与 fix commit 硬锚点在不同措辞、不同 location 写法下稳定合并", () => {
+  assert.equal(FINDING_RESEARCH_PROMPT_REVISION, "finding-research-v2");
+  const longPaddingA = "第一轮调用栈跟踪与内存布局排查记录：".repeat(65);
+  const longPaddingB = "第二轮从不同入口逆向分析并构造复现细节：".repeat(65);
+
+  const round1 = finding({
+    id: "cr-1",
+    title: "Blink DOM 节点销毁期间触发释放后使用（crbug.com/40068234）",
+    location: "chromium/src@9f8e7d6c5b4a:third_party/blink/renderer/core/dom/node.cc:120",
+    summary: `根因与上游修复提交 fixed in commit a1b2c3d4e5f67890 对应。${longPaddingA}`,
+    category: null,
+    severity: "medium",
+    createdAt: "2026-12-01T00:00:00.000Z",
+  });
+  const round2 = finding({
+    id: "cr-2",
+    title: "渲染进程元素生命周期异常导致悬空指针访问",
+    location: "third_party/blink/renderer/core/dom/node.cc:120 (M159 9f8e7d6c5b4a)",
+    summary: `已核对为上游 Bug #40068234 同源缺陷（修复提交 a1b2c3d4e5f6）。${longPaddingB}`,
+    category: null,
+    severity: "high",
+    createdAt: "2026-12-02T00:00:00.000Z",
+  });
+
+  const loc1 = locationParts(round1.location);
+  const loc2 = locationParts(round2.location);
+  assert.equal(loc1.exact, loc2.exact, "带仓库前缀与 (M159 commit) 后缀的同一位置必须归一化一致");
+  assert.equal(loc1.file, loc2.file);
+
+  const anchors1 = extractUpstreamAnchors(round1.title, round1.summary);
+  const anchors2 = extractUpstreamAnchors(round2.title, round2.summary);
+  const matched = matchUpstreamAnchors(anchors1, anchors2);
+  assert.ok(matched.includes("bug:40068234"), `应命中共享 bug 锚点，实得=${matched.join(",")}`);
+  assert.ok(matched.includes("fix_commit:a1b2c3d4e5f6"), `短/长 fix commit SHA 应前缀匹配，实得=${matched.join(",")}`);
+
+  const decision = heuristicCompare(round2, [round1]);
+  assert.equal(decision.matchAnchorId, "cr-1");
+  assert.match(decision.reason, /shared upstream anchor/);
+  assert.ok(semanticSimilarity(round1, round2) >= FINDING_RESEARCH_MERGE_THRESHOLD);
+
+  const clustered = clusterCandidates([round2], [round1]);
+  assert.equal(clustered.assignments[0]?.canonicalFindingId, "cr-1");
+  assert.equal(clustered.assignments[0]?.isCanonical, false);
+});
+
+test("#1725 无 Bug 号但长摘要（1500+ 字）稀释场景下，标题重合与规范化 location 仍能合并", () => {
+  const verboseA = "第一轮详细反汇编与符号追踪细节说明：".repeat(90);
+  const verboseB = "第二轮源码逐行审阅与边界条件核查记录：".repeat(90);
+
+  const a = finding({
+    id: "long-1",
+    title: "V8 TurboFan 数组越界优化检查被绕过",
+    location: "chromium/src@deadbeef1234:v8/src/compiler/simplified-lowering.cc:884",
+    summary: `边界检查消除阶段忽略了负零索引导致数组越界读写。${verboseA}`,
+    category: null,
+  });
+  const b = finding({
+    id: "long-2",
+    title: "V8 TurboFan 数组越界优化检查绕过漏洞",
+    location: "v8/src/compiler/simplified-lowering.cc:884 (M159 deadbeef1234)",
+    summary: `简化降级阶段对负零索引处理缺失引发越界访问。${verboseB}`,
+    category: null,
+  });
+
+  const score = semanticSimilarity(a, b);
+  assert.ok(score >= FINDING_RESEARCH_MERGE_THRESHOLD, `长摘要不得把同漏洞稀释到阈值以下，实测=${score.toFixed(4)}`);
+  assert.equal(heuristicCompare(b, [a]).matchAnchorId, "long-1");
+});
+
+test("#1725 负向回归：基线 commit、参考/对比语境、不同 Bug 号、CWE/短号均不得误合并", () => {
+  // 1. 同一受检基线 commit（location 前缀/后缀与正文基线声明）绝不当作修复锚点
+  const baseA = finding({
+    id: "base-a",
+    title: "GPU 命令缓冲区缺少纹理尺寸上限校验",
+    location: "chromium/src@9f8e7d6c5b4a:gpu/command_buffer/service/texture.cc:112",
+    summary: "基线 commit 9f8e7d6c5b4a 上纹理宽度未校验导致整数乘法溢出。",
+    category: null,
+  });
+  const baseB = finding({
+    id: "base-b",
+    title: "音频解码器采样率转换出现空指针解引用",
+    location: "media/audio/decoder.cc:45 (M159 9f8e7d6c5b4a)",
+    summary: "受检版本 9f8e7d6c5b4a 采样率设为 0 时解码上下文为空。",
+    category: null,
+  });
+  assert.deepEqual(extractUpstreamAnchors(baseA.title, baseA.summary), []);
+  assert.deepEqual(extractUpstreamAnchors(baseB.title, baseB.summary), []);
+  assert.equal(heuristicCompare(baseB, [baseA]).matchAnchorId, null);
+
+  // 2. 对比/参考语境（前置「不同于/参考/unrelated to」与后置中文「与 crbug N 无关」）不得抽成主锚点
+  const primary = finding({
+    id: "ref-primary",
+    title: "IndexedDB 事务关闭后回调触发 UAF（crbug.com/41492345）",
+    location: "content/browser/indexed_db/transaction.cc:90",
+    summary: "对应上游 Bug 41492345，事务析构未取消异步回调。",
+    category: "memory",
+  });
+  const unrelatedRef1 = finding({
+    id: "ref-unrelated-1",
+    title: "ServiceWorker 缓存键解析越界读取",
+    location: "content/browser/service_worker/cache.cc:210",
+    summary: "不同于 crbug.com/41492345，本缺陷源自缓存键头部长度截断；另见 CVE-2026-99999 参考实现。",
+    category: "memory",
+  });
+  const unrelatedRef2 = finding({
+    id: "ref-unrelated-2",
+    title: "存储配额统计逻辑出现除零崩溃",
+    location: "storage/browser/quota/manager.cc:77",
+    summary: "与 crbug 41492345 无关，此处在空配额分母计算时崩溃。",
+    category: "memory",
+  });
+  assert.deepEqual(extractUpstreamAnchors(unrelatedRef1.title, unrelatedRef1.summary), []);
+  assert.deepEqual(extractUpstreamAnchors(unrelatedRef2.title, unrelatedRef2.summary), []);
+  assert.equal(heuristicCompare(unrelatedRef1, [primary]).matchAnchorId, null);
+  assert.equal(heuristicCompare(unrelatedRef2, [primary]).matchAnchorId, null);
+
+  // 3. 明确指向不同上游 Bug 号的两条记录，即使同文件且措辞相近也不得误合并
+  const bugA = finding({
+    id: "diff-bug-a",
+    title: "PDF 字体解析器缓冲区越界读取（crbug 40011111）",
+    location: "third_party/pdfium/core/fpdfapi/font/parser.cpp:120",
+    summary: "字形表偏移未检查边界导致越界读取，上游 Bug 40011111。",
+    category: "memory",
+  });
+  const bugB = finding({
+    id: "diff-bug-b",
+    title: "PDF 字体解析器缓冲区越界读取（crbug 40022222）",
+    location: "third_party/pdfium/core/fpdfapi/font/parser.cpp:120",
+    summary: "字形表偏移未检查边界导致越界读取，上游 Bug 40022222。",
+    category: "memory",
+  });
+  assert.equal(
+    hasConflictingUpstreamAnchors(
+      extractUpstreamAnchors(bugA.title, bugA.summary),
+      extractUpstreamAnchors(bugB.title, bugB.summary),
+    ),
+    true,
+  );
+  assert.equal(semanticSimilarity(bugA, bugB), 0);
+  assert.equal(heuristicCompare(bugB, [bugA]).matchAnchorId, null);
+
+  // 4. CWE 编号与短数字（M159 / issue #2）不得误抽成上游 Bug 锚点
+  const cweOnly = finding({
+    id: "cwe-1",
+    title: "CWE-416 堆内存释放后使用（M159 issue #2）",
+    location: "net/http/stream.cc:42",
+    summary: "符合 CWE-416 模式，见第 2 轮测试。",
+    category: "memory",
+  });
+  assert.deepEqual(extractUpstreamAnchors(cweOnly.title, cweOnly.summary), []);
+
+  // 5. stripLocationDecorations 覆盖 #L 行号、反斜杠、多层括号与 ./ 前缀
+  assert.deepEqual(
+    stripLocationDecorations("./src\\blink\\node.cc#L120-L135 (M159 abc1234)"),
+    { exactRaw: "src/blink/node.cc:120-135", fileRaw: "src/blink/node.cc" },
+  );
+});
+
+test("#1725 121 条合成样本（14 组同源重复：2 组 3 条 + 12 组 2 条 + 91 条独立）dry-run 重聚类精准判重、暴露冲突且幂等", () => {
+  const projectId = "00000000-0000-4000-8000-000000000121";
+  const records: ReclusterFindingRecord[] = [];
+  const existing: ExistingResearchRow[] = [];
+  let seq = 0;
+  const pushRecord = (input: Partial<ReclusterFindingRecord> & { title: string; location: string; summary: string }) => {
+    seq += 1;
+    const id = `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}`;
+    const canvasId = `00000000-0000-4000-8100-${String((seq % 6) + 1).padStart(12, "0")}`;
+    records.push({
+      id,
+      canvasId,
+      title: input.title,
+      location: input.location,
+      summary: input.summary,
+      category: input.category ?? null,
+      profile: "security.vulnerability",
+      severity: input.severity ?? "medium",
+      verifyStatus: input.verifyStatus ?? "pending",
+      disposition: input.disposition ?? "open",
+      duplicateOf: input.duplicateOf ?? null,
+      evidenceRefs: ["fact-1"],
+      createdAt: new Date(Date.UTC(2026, 11, 1, 0, seq, 0)).toISOString(),
+    });
+    // 模拟旧 v1 算法产物：全部 121 条各自 canonical（is_canonical = true）
+    existing.push({
+      findingId: id,
+      dedupeClusterId: `old-cluster-${seq}`,
+      canonicalFindingId: id,
+      isCanonical: true,
+      dedupeReason: "no semantic anchor above 0.42; grow canonical set",
+    });
+  };
+
+  // 2 组各 3 条 + 12 组各 2 条 = 30 条（每组共享同一上游 Bug 号，不同措辞/不同 location 格式/长摘要）
+  const groupSizes = [3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2];
+  for (let g = 0; g < groupSizes.length; g += 1) {
+    const bugId = 41000000 + g * 137;
+    const size = groupSizes[g]!;
+    for (let m = 0; m < size; m += 1) {
+      const loc = m === 0
+        ? `chromium/src@9f8e7d6c5b4a:components/mod_${g}/handler_${g}.cc:${100 + g}`
+        : m === 1
+          ? `components/mod_${g}/handler_${g}.cc:${100 + g} (M159 9f8e7d6c5b4a)`
+          : `components/mod_${g}/helper_${g}.cc:${200 + g}`;
+      const tag = m === 0 ? `crbug.com/${bugId}` : m === 1 ? `上游 Bug #${bugId}` : `b/${bugId}`;
+      const pad = `第 ${m + 1} 轮独立审计上下文噪声段落 ${g}-${m}：`.repeat(60);
+      // 第 0 组模拟正文描述的冲突口径：medium/confirmed vs high/rejected_fp
+      const isConflictGroup = g === 0;
+      pushRecord({
+        title: `模块 ${g} 轮次 ${m + 1} 缺陷报告（${tag}）`,
+        location: loc,
+        summary: `轮次 ${m + 1} 确认对应 ${tag}，${pad}`,
+        severity: isConflictGroup && m === 1 ? "high" : "medium",
+        verifyStatus: isConflictGroup ? (m === 0 ? "confirmed" : m === 1 ? "refuted" : "pending") : "pending",
+        disposition: isConflictGroup && m === 1 ? "rejected_fp" : "open",
+      });
+    }
+  }
+
+  // 91 条独立唯一 finding（各自不同模块、不同文件、不同独立上游 Bug 号）
+  for (let u = 0; u < 91; u += 1) {
+    const uniqueBug = 42000000 + u * 97;
+    pushRecord({
+      title: `独立模块 unique_subsys_${u} 缺陷 ${u}（crbug ${uniqueBug}）`,
+      location: `services/unique_${u}/file_${u}.cc:${10 + u}`,
+      summary: `独立漏洞 ${u} 仅影响子系统 unique_subsys_${u}，对应上游 Bug ${uniqueBug}。`,
+    });
+  }
+
+  assert.equal(records.length, 121);
+  const firstRun = buildReclusterPlan({ projectId, records, existing, dryRun: true });
+  assert.equal(firstRun.report.status, "succeeded");
+  assert.equal(firstRun.report.dry_run, true);
+  assert.equal(firstRun.report.summary.total_findings, 121);
+  assert.equal(firstRun.report.summary.duplicate_cluster_count, 14, "全部 14 组同源重复簇均应被检出");
+  assert.equal(firstRun.report.summary.conflict_cluster_count, 1);
+  assert.equal(firstRun.report.summary.opposing_verdict_cluster_count, 1);
+  assert.equal(firstRun.report.summary.skipped_opposing_verdict_cluster_count, 1);
+  assert.equal(firstRun.report.summary.skipped_opposing_verdict_finding_count, 3, "第 0 组含相反结论的 3 条记录必须在 apply 中跳过改写");
+  assert.equal(firstRun.report.skipped_finding_ids.length, 3);
+  assert.equal(firstRun.report.summary.canonical_count, 107, "13 组无相反结论重复收敛 14 条，冲突组 3 条保持各自原归属，生效 canonical 为 107");
+  assert.equal(firstRun.report.summary.duplicate_count, 14);
+  assert.equal(firstRun.report.summary.cluster_count, 107);
+  assert.equal(firstRun.report.summary.changed_count, 14, "仅 13 组无相反结论重复簇的 14 条进入变更集");
+  assert.ok(
+    firstRun.report.changes.every((item) => !firstRun.report.skipped_finding_ids.includes(item.finding_id)),
+    "相反结论冲突簇成员不得进入 changes",
+  );
+
+  const conflict = firstRun.report.conflicts[0]!;
+  assert.deepEqual(conflict.conflict_dimensions.sort(), ["disposition", "severity", "verify_status"]);
+  assert.equal(conflict.has_opposing_verdict, true);
+  assert.equal(conflict.apply_blocked, true);
+  // 原始成员的相反结论全部保留在冲突视图中，未被静默覆盖
+  assert.ok(conflict.members.some((m) => m.verify_status === "confirmed" && m.severity === "medium"));
+  assert.ok(conflict.members.some((m) => m.verify_status === "refuted" && m.disposition === "rejected_fp" && m.severity === "high"));
+
+  // 幂等性验证：模拟仅对非跳过成员落库后的状态再跑一次，归组完全一致且 changed_count = 0
+  const skippedSet = new Set(firstRun.skippedFindingIds);
+  const existingById = new Map(existing.map((row) => [row.findingId, row]));
+  const afterFirstExisting = firstRun.computed.assignments.map((a) => {
+    if (skippedSet.has(a.findingId)) {
+      return existingById.get(a.findingId)!;
+    }
+    return {
+      findingId: a.findingId,
+      dedupeClusterId: a.clusterId,
+      canonicalFindingId: a.canonicalFindingId,
+      isCanonical: a.isCanonical,
+      dedupeReason: a.dedupeReason,
+    };
+  });
+  const secondRun = buildReclusterPlan({ projectId, records, existing: afterFirstExisting, dryRun: true });
+  assert.equal(secondRun.report.summary.changed_count, 0, "连续重聚类必须 100% 幂等");
+  assert.equal(secondRun.report.summary.canonical_count, 107);
+  assert.equal(secondRun.report.summary.skipped_opposing_verdict_finding_count, 3);
+  assert.deepEqual(
+    secondRun.computed.assignments.map((a) => [a.findingId, a.canonicalFindingId, a.isCanonical]),
+    firstRun.computed.assignments.map((a) => [a.findingId, a.canonicalFindingId, a.isCanonical]),
+  );
+  assert.equal(reclusterAllCandidates(records).anchors.length, 105);
+});
+
+test("#1725 apply 重聚类跳过 confirmed / rejected_fp 相反结论冲突对并保留各自独立归属", async () => {
+  const projectId = "00000000-0000-4000-8000-000000000725";
+  const canvas1 = "00000000-0000-4000-8100-000000000001";
+  const canvas2 = "00000000-0000-4000-8100-000000000002";
+  const fConfirmed = "00000000-0000-4000-8000-000000000c01";
+  const fRejectedFp = "00000000-0000-4000-8000-000000000c02";
+  const fClean1 = "00000000-0000-4000-8000-000000000c03";
+  const fClean2 = "00000000-0000-4000-8000-000000000c04";
+
+  const findingRows = [
+    {
+      id: fConfirmed,
+      canvas_id: canvas1,
+      title: "V8 JIT 边界检查消除失误（crbug.com/40077777）",
+      location: "chromium/src@9f8e7d6c5b4a:v8/src/compiler/simplified-lowering.cc:1200",
+      summary: "对应上游 Bug 40077777，已复现触发越界读写。",
+      category: "memory",
+      profile: "security.vulnerability",
+      severity: "high",
+      verify_status: "confirmed",
+      disposition: "open",
+      duplicate_of: null,
+      evidence_refs_json: ["fact-1"],
+      created_at: "2026-12-01T00:00:00.000Z",
+    },
+    {
+      id: fRejectedFp,
+      canvas_id: canvas2,
+      title: "编译器范围分析异常告警（上游 Bug #40077777）",
+      location: "v8/src/compiler/simplified-lowering.cc:1200 (M159 9f8e7d6c5b4a)",
+      summary: "对应 crbug 40077777，但人工复核标记为误报。",
+      category: "memory",
+      profile: "security.vulnerability",
+      severity: "medium",
+      verify_status: "pending",
+      disposition: "rejected_fp",
+      duplicate_of: null,
+      evidence_refs_json: ["fact-2"],
+      created_at: "2026-12-02T00:00:00.000Z",
+    },
+    {
+      id: fClean1,
+      canvas_id: canvas1,
+      title: "Blink 音频缓冲区释放后使用（crbug.com/40088888）",
+      location: "chromium/src@9f8e7d6c5b4a:third_party/blink/renderer/modules/webaudio/audio_node.cc:88",
+      summary: "对应上游 Bug 40088888。",
+      category: "memory",
+      profile: "security.vulnerability",
+      severity: "medium",
+      verify_status: "pending",
+      disposition: "open",
+      duplicate_of: null,
+      evidence_refs_json: ["fact-3"],
+      created_at: "2026-12-03T00:00:00.000Z",
+    },
+    {
+      id: fClean2,
+      canvas_id: canvas2,
+      title: "WebAudio 节点悬空指针（上游 Bug #40088888）",
+      location: "third_party/blink/renderer/modules/webaudio/audio_node.cc:88 (M159 9f8e7d6c5b4a)",
+      summary: "确认对应 crbug 40088888。",
+      category: "memory",
+      profile: "security.vulnerability",
+      severity: "medium",
+      verify_status: "pending",
+      disposition: "open",
+      duplicate_of: null,
+      evidence_refs_json: ["fact-4"],
+      created_at: "2026-12-04T00:00:00.000Z",
+    },
+  ];
+  const existingResearchRows = [
+    { finding_id: fConfirmed, dedupe_cluster_id: "cl-1", canonical_finding_id: fConfirmed, is_canonical: true, dedupe_reason: "legacy" },
+    { finding_id: fRejectedFp, dedupe_cluster_id: "cl-2", canonical_finding_id: fRejectedFp, is_canonical: true, dedupe_reason: "legacy" },
+    { finding_id: fClean1, dedupe_cluster_id: "cl-3", canonical_finding_id: fClean1, is_canonical: true, dedupe_reason: "legacy" },
+    { finding_id: fClean2, dedupe_cluster_id: "cl-4", canonical_finding_id: fClean2, is_canonical: true, dedupe_reason: "legacy" },
+  ];
+
+  const writtenResearchRows: Array<Record<string, unknown>> = [];
+  const updatedPriorityFindingIds: string[] = [];
+  let recordedRunResult: Record<string, unknown> | null = null;
+
+  const fakeTx = Object.assign(
+    (strings: TemplateStringsArray | Record<string, unknown>, ...values: unknown[]) => {
+      if (!Array.isArray(strings)) {
+        return { __helperPayload: strings };
+      }
+      const query = strings.join("?");
+      if (query.includes("FROM findings f")) return Promise.resolve(findingRows);
+      if (query.includes("FROM finding_research") && query.includes("SELECT finding_id")) return Promise.resolve(existingResearchRows);
+      if (query.includes("SELECT id FROM finding_dedupe_clusters")) {
+        const canonicalId = String(values[1] ?? "");
+        if (canonicalId === fClean1) return Promise.resolve([{ id: "cl-3" }]);
+        return Promise.resolve([]);
+      }
+      if (query.includes("INSERT INTO finding_research ")) {
+        const payload = (values[0] as { __helperPayload?: Record<string, unknown> })?.__helperPayload;
+        if (payload) writtenResearchRows.push(payload);
+        return Promise.resolve([]);
+      }
+      if (query.includes("UPDATE finding_research SET")) {
+        const findingId = String(values[5] ?? "");
+        if (findingId) updatedPriorityFindingIds.push(findingId);
+        return Promise.resolve([]);
+      }
+      if (query.includes("UPDATE finding_research_runs SET")) {
+        recordedRunResult = (values[0] as { __jsonPayload?: Record<string, unknown> })?.__jsonPayload ?? null;
+        return Promise.resolve([]);
+      }
+      return Promise.resolve([]);
+    },
+    { json: (value: unknown) => ({ __jsonPayload: value }) },
+  ) as unknown as ReclusterDatabase;
+
+  const report = await reclusterProjectFindings(fakeTx, { projectId, dryRun: false });
+  assert.equal(report.status, "succeeded");
+  assert.equal(report.dry_run, false);
+  assert.ok(report.run_id);
+  assert.equal(report.summary.duplicate_cluster_count, 2);
+  assert.equal(report.summary.opposing_verdict_cluster_count, 1);
+  assert.equal(report.summary.skipped_opposing_verdict_cluster_count, 1);
+  assert.equal(report.summary.skipped_opposing_verdict_finding_count, 2);
+  assert.equal(report.summary.canonical_count, 3);
+  assert.equal(report.summary.duplicate_count, 1);
+  assert.equal(report.summary.changed_count, 1);
+  assert.deepEqual(report.skipped_finding_ids, [fConfirmed, fRejectedFp].sort());
+
+  const writtenIds = writtenResearchRows.map((row) => String(row.finding_id));
+  assert.ok(!writtenIds.includes(fConfirmed), "confirmed 冲突成员不得被 apply 改写");
+  assert.ok(!writtenIds.includes(fRejectedFp), "rejected_fp 冲突成员不得被 apply 折叠");
+  assert.deepEqual(writtenIds.sort(), [fClean1, fClean2].sort(), "无相反结论重复对必须正常落库");
+  assert.equal(writtenResearchRows.find((row) => row.finding_id === fClean2)?.is_canonical, false);
+  assert.equal(writtenResearchRows.find((row) => row.finding_id === fClean2)?.canonical_finding_id, fClean1);
+  assert.ok(!updatedPriorityFindingIds.includes(fConfirmed));
+  assert.ok(!updatedPriorityFindingIds.includes(fRejectedFp));
+  assert.deepEqual(
+    ((recordedRunResult as { processed_ids?: string[] } | null)?.processed_ids ?? []).sort(),
+    [fClean1, fClean2].sort(),
+  );
+  assert.deepEqual(
+    ((recordedRunResult as { skipped_finding_ids?: string[] } | null)?.skipped_finding_ids ?? []).sort(),
+    [fConfirmed, fRejectedFp].sort(),
+  );
+});
+
+test("#1725 项目级只读查重与 emit_finding 重复候选筛选遵守锚点、摘要最小化与跨画布 referable_ids 隔离", () => {
+  const canvasA = "00000000-0000-4000-8000-0000000000a1";
+  const canvasB = "00000000-0000-4000-8000-0000000000b2";
+  const nodeA = "00000000-0000-4000-8000-000000000aa1";
+  const nodeB = "00000000-0000-4000-8000-000000000bb2";
+
+  const histRefuted: ProjectFindingLookupRecord = {
+    id: "00000000-0000-4000-8000-000000000f01",
+    nodeId: nodeA,
+    canvasId: canvasA,
+    fingerprint: "fp-hist-1",
+    title: "Blink DOM 节点释放后使用（crbug 40068234）",
+    location: "chromium/src@9f8e7d6c5b4a:third_party/blink/renderer/core/dom/node.cc:120",
+    summary: "敏感详细全文不得原样返回给跨画布查重：上游 Bug 40068234 已被往轮验证排除。",
+    category: "memory",
+    profile: "security.vulnerability",
+    severity: "high",
+    verifyStatus: "refuted",
+    disposition: "rejected_fp",
+    duplicateOf: null,
+    evidenceRefs: [],
+    createdAt: "2026-12-01T00:00:00.000Z",
+    dedupeClusterId: "cluster-1",
+    canonicalFindingId: "00000000-0000-4000-8000-000000000f01",
+    isCanonical: true,
+  };
+  const sameCanvasOther: ProjectFindingLookupRecord = {
+    id: "00000000-0000-4000-8000-000000000f02",
+    nodeId: nodeB,
+    canvasId: canvasB,
+    fingerprint: "fp-curr-2",
+    title: "同画布其他缺陷（crbug 40099999）",
+    location: "third_party/blink/renderer/core/dom/node.cc:120",
+    summary: "明确对应不同上游 Bug 40099999。",
+    category: "memory",
+    profile: "security.vulnerability",
+    severity: "low",
+    verifyStatus: "pending",
+    disposition: "open",
+    duplicateOf: null,
+    evidenceRefs: [],
+    createdAt: "2026-12-02T00:00:00.000Z",
+    dedupeClusterId: "cluster-2",
+    canonicalFindingId: "00000000-0000-4000-8000-000000000f02",
+    isCanonical: true,
+  };
+
+  // 画布 B 的 Worker 按上游 Bug 号查重：命中画布 A 的 refuted/rejected_fp 记录，排除明确不同 Bug 的同文件记录
+  const lookup = filterAndRankProjectFindings([histRefuted, sameCanvasOther], {
+    currentCanvasId: canvasB,
+    query: "crbug 40068234",
+    location: "third_party/blink/renderer/core/dom/node.cc:120 (M159 9f8e7d6c5b4a)",
+    limit: 10,
+  });
+  assert.equal(lookup.items.length, 1);
+  assert.equal(lookup.items[0]?.finding_id, histRefuted.id);
+  assert.equal(lookup.items[0]?.same_canvas, false);
+  assert.equal(lookup.items[0]?.verify_status, "refuted");
+  assert.equal(lookup.items[0]?.disposition, "rejected_fp");
+  assert.equal("summary" in lookup.items[0]!, false, "只读摘要不得泄出历史全文 summary");
+  assert.equal("node_id" in lookup.items[0]!, false, "跨画布记录不得暴露 node_id");
+  assert.deepEqual(lookup.referable_ids, [], "跨画布记录绝不得进入当前画布 referable_ids");
+
+  // emit_finding 后重复候选提示：命中同上游 Bug 的跨画布历史记录，排除不同 Bug 号记录
+  const newlyEmitted: ProjectFindingLookupRecord = {
+    ...histRefuted,
+    id: "00000000-0000-4000-8000-000000000f03",
+    nodeId: "00000000-0000-4000-8000-000000000bb3",
+    canvasId: canvasB,
+    fingerprint: "fp-new-3",
+    title: "元素析构期悬空指针访问",
+    location: "third_party/blink/renderer/core/dom/node.cc:120 (M159 9f8e7d6c5b4a)",
+    summary: "对应上游 Bug #40068234。",
+    verifyStatus: "pending",
+    disposition: "open",
+    isCanonical: false,
+  };
+  const dupHints = selectDuplicateCandidatesForFinding(
+    newlyEmitted,
+    [histRefuted, sameCanvasOther, newlyEmitted],
+    { currentCanvasId: canvasB, limit: 5 },
+  );
+  assert.equal(dupHints.length, 1);
+  assert.equal(dupHints[0]?.finding_id, histRefuted.id);
+  assert.ok(dupHints[0]?.match_reasons?.includes("upstream_anchor"));
+  assert.ok(dupHints[0]?.matched_anchors?.includes("bug:40068234"));
+});
+
+test("#1725 recluster CLI 参数解析默认 dry-run 并拒绝冲突与非法参数", () => {
+  const pid = "00000000-0000-4000-8000-000000000121";
+  const dry = parseReclusterCliArgs(["--project-id", pid], "postgres://127.0.0.1/test");
+  assert.equal(dry.dryRun, true);
+  assert.equal(dry.includeSingletons, false);
+
+  const apply = parseReclusterCliArgs(["--project-id", pid, "--apply", "--include-singletons"], "postgres://127.0.0.1/test");
+  assert.equal(apply.dryRun, false);
+  assert.equal(apply.includeSingletons, true);
+
+  assert.throws(
+    () => parseReclusterCliArgs(["--project-id", pid, "--dry-run", "--apply"], "postgres://127.0.0.1/test"),
+    (err: unknown) => err instanceof ReclusterCliInputError && err.code === "RECLUSTER_MODE_CONFLICT",
+  );
+  assert.throws(
+    () => parseReclusterCliArgs(["--project-id", "not-uuid"], "postgres://127.0.0.1/test"),
+    (err: unknown) => err instanceof ReclusterCliInputError && err.code === "RECLUSTER_INVALID_PROJECT_ID",
+  );
+  assert.throws(
+    () => parseReclusterCliArgs(["--project-id", pid], ""),
+    (err: unknown) => err instanceof ReclusterCliInputError && err.code === "RECLUSTER_DATABASE_URL_REQUIRED",
+  );
 });
