@@ -10,6 +10,7 @@ import { join } from "node:path";
 import test from "node:test";
 import postgres from "postgres";
 import {
+  OnDemandPublishError,
   initializeOnDemandVolumeLayout,
   publishFrozenAssetOnce,
   reconcilePendingPublish,
@@ -409,10 +410,9 @@ test("ADR-0033 阶段 C：request_shared_asset 按需交付、幂等、RepairFee
           idempotencyKey: randomUUID(),
         },
       ),
-      (err: unknown) => err instanceof SharedAssetDeliveryRejectionError
-        && err.rejection.statusCode === 422
-        && err.rejection.errorCode === "shared_asset_delivery_quota_exceeded"
-        && err.rejection.category === "model_correctable",
+      (err: unknown) => err instanceof ControlInputError
+        && err.code === "shared_asset_delivery_quota_exceeded"
+        && err.retryable === true,
     );
 
     // 5. 修正为正确 (version_id, content_sha256) -> 200 交付成功且 Job 仍 running
@@ -720,5 +720,166 @@ test("ADR-0033 阶段 C：request_shared_asset 按需交付、幂等、RepairFee
     }, reportAttemptId);
     assert.equal(acceptedDelivered.length, 1);
     assert.equal(acceptedDelivered[0]!.version_id, deliveredSource.version_id);
+  });
+
+  await t.test("#34 回归：link() 后抛 VOLUME_LAYOUT_INVALID 必须落 unknown 保留额度；running 缺 provision generation 必须阻断", async () => {
+    const asset5 = await createSharedAsset({
+      key: "docs/post-link-corrupt.txt",
+      bytes: Buffer.from("post-link-visible-bytes\n"),
+      scope: "project",
+      projectId: projectA,
+      origin: "human",
+      actor: "测试者",
+      contentType: "text/plain",
+    });
+    const asset6 = await createSharedAsset({
+      key: "docs/quota-probe.txt",
+      bytes: Buffer.from("quota-probe-bytes\n"),
+      scope: "project",
+      projectId: projectA,
+      origin: "human",
+      actor: "测试者",
+      contentType: "text/plain",
+    });
+    const snap3: AgentRuntimeSnapshot = {
+      ...snapshot,
+      shared_assets: [
+        ...snapshot.shared_assets!,
+        makeCandidate(asset5, "project"),
+        makeCandidate(asset6, "project"),
+      ],
+    };
+
+    // 1) P1-1：模拟文件已硬链接进 published/ 后在落盘记录阶段抛出 VOLUME_LAYOUT_INVALID -> 必须置 unknown 且保留额度。
+    const postLinkCorruptRuntime: SharedAssetDeliveryRuntime = {
+      publish: async (input) => {
+        await sharedRuntime.publish(input);
+        throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "宿主私有交付归属记录损坏，拒绝覆盖");
+      },
+      reconcile: sharedRuntime.reconcile,
+    };
+    await assert.rejects(
+      executeRequestSharedAsset(
+        {
+          db: sql,
+          jobId,
+          jobType: "audit",
+          attemptId,
+          projectId: projectA,
+          snapshot: snap3,
+          volumeGeneration: generation,
+          runtime: postLinkCorruptRuntime,
+          materializeBlob: materializeSharedAssetBlob,
+        },
+        {
+          rawPayload: { version_id: String(asset5.version_id), content_sha256: String(asset5.content_sha256) },
+          idempotencyKey: randomUUID(),
+        },
+      ),
+      (err: unknown) => err instanceof SharedAssetDeliveryRejectionError
+        && err.rejection.errorCode === "shared_asset_delivery_unknown"
+        && err.rejection.category === "unknown_external_effect"
+        && err.rejection.details?.auto_replay_allowed === false,
+    );
+    const [eff5] = await sql`
+      SELECT status, settlement_json
+        FROM job_attempt_effects
+       WHERE attempt_id = ${attemptId} AND effect_id = ${`shared_asset_deliver:${String(asset5.version_id)}`}`;
+    assert.equal(eff5!.status, "unknown");
+    assert.equal((eff5!.settlement_json as Record<string, unknown>).auto_replay_allowed, false);
+
+    // 验证该 unknown 记录仍占用文件数额度（若把上限设成当前已占数，再请求 asset6 必须因超额度被拒）。
+    const [{ occupied }] = await sql`
+      SELECT count(*)::int AS occupied
+        FROM job_attempt_effects
+       WHERE attempt_id = ${attemptId}
+         AND effect_kind = 'shared_asset_deliver'
+         AND (status IN ('effect_pending', 'unknown') OR settlement_json->>'outcome' = 'delivered')`;
+    await assert.rejects(
+      executeRequestSharedAsset(
+        {
+          db: sql,
+          jobId,
+          jobType: "audit",
+          attemptId,
+          projectId: projectA,
+          snapshot: snap3,
+          volumeGeneration: generation,
+          runtime: sharedRuntime,
+          materializeBlob: materializeSharedAssetBlob,
+          quotas: {
+            maxFileBytes: 1024 * 1024,
+            maxJobDeliveredFiles: Number(occupied),
+            maxJobDeliveredBytes: 256 * 1024 * 1024,
+            maxConcurrentDeliveriesPerJob: 4,
+          },
+        },
+        {
+          rawPayload: { version_id: String(asset6.version_id), content_sha256: String(asset6.content_sha256) },
+          idempotencyKey: randomUUID(),
+        },
+      ),
+      (err: unknown) => err instanceof ControlInputError
+        && err.code === "shared_asset_delivery_quota_exceeded"
+        && err.retryable === true,
+    );
+
+    // 验证对已落 unknown 的 asset5 再次请求时绝不自动重放 publish，只通过只读对账收敛结果。
+    let replayPublishCalls = 0;
+    const noReplayRuntime: SharedAssetDeliveryRuntime = {
+      publish: async (input) => {
+        replayPublishCalls += 1;
+        return sharedRuntime.publish(input);
+      },
+      reconcile: sharedRuntime.reconcile,
+    };
+    const reconciled5 = await executeRequestSharedAsset(
+      {
+        db: sql,
+        jobId,
+        jobType: "audit",
+        attemptId,
+        projectId: projectA,
+        snapshot: snap3,
+        volumeGeneration: generation,
+        runtime: noReplayRuntime,
+        materializeBlob: materializeSharedAssetBlob,
+      },
+      {
+        rawPayload: { version_id: String(asset5.version_id), content_sha256: String(asset5.content_sha256) },
+        idempotencyKey: randomUUID(),
+      },
+    );
+    assert.equal(replayPublishCalls, 0, "对 unknown 交付再次请求严禁自动重放 publish");
+    assert.equal(reconciled5.status, "delivered");
+    assert.equal(reconciled5.reconciled, true);
+
+    // 2) P1-2：抹除 provision effect 中的 shared_assets_generation -> running 阶段请求必须以 job_not_running 拒绝且不写盘。
+    await sql`
+      UPDATE job_attempt_effects
+         SET resource_identity_json = resource_identity_json - 'shared_assets_generation'
+       WHERE attempt_id = ${attemptId} AND effect_kind = 'provision'`;
+    await assert.rejects(
+      executeRequestSharedAsset(
+        {
+          db: sql,
+          jobId,
+          jobType: "audit",
+          attemptId,
+          projectId: projectA,
+          snapshot: snap3,
+          volumeGeneration: generation,
+          runtime: sharedRuntime,
+          materializeBlob: materializeSharedAssetBlob,
+        },
+        {
+          rawPayload: { version_id: String(asset6.version_id), content_sha256: String(asset6.content_sha256) },
+          idempotencyKey: randomUUID(),
+        },
+      ),
+      (err: unknown) => err instanceof SharedAssetDeliveryRejectionError
+        && err.rejection.errorCode === "job_not_running",
+    );
+    await assert.rejects(lstat(join(volumeRoot, "published", "project", "docs", "quota-probe.txt")));
   });
 });

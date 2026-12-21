@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { OnDemandPublishError, type OnDemandPublishErrorCode } from "@deepsonar/runtime-sandbox";
 import {
   REQUEST_SHARED_ASSET_OPERATION,
   RequestSharedAssetPayload,
@@ -12,13 +16,22 @@ import { buildPlatformOpenApiDocument } from "../platform-api/operations.js";
 import { controlRuntimeRejection } from "../platform-api/repair.js";
 import type { AgentRuntimeSnapshot } from "../role-runtime-snapshot/index.js";
 import { buildSharedAssetExecutorProjection } from "../../shared-asset-executor-projection.js";
-import { planAttemptSharedAssetsPreparation } from "../../shared-asset-request-control.js";
 import {
+  planAttemptSharedAssetsPreparation,
+  resolveInitialPrepareFailureOutcome,
+  settleFailedInitialSharedAssetsPreparation,
+} from "../../shared-asset-request-control.js";
+import {
+  PROVEN_PRE_PUBLISH_ERROR_CODES,
   SHARED_ASSET_DELIVER_EFFECT_KIND,
+  SharedAssetDeliveryRejectionError,
   canSnapshotListSharedAssets,
   canSnapshotRequestSharedAssets,
+  executeRequestSharedAsset,
   resolveSnapshotSharedAssetIsolationMode,
   selectInitialDeliveredSharedAssets,
+  verifyLiveSharedAssetDeliveryAccess,
+  type SharedAssetDeliveryRuntime,
 } from "./on-demand-delivery.js";
 import type { SharedAssetSelection } from "./application.js";
 import { SHARED_ASSETS_READONLY_ROOT } from "./catalog.js";
@@ -258,4 +271,386 @@ test("RepairFeedback classification and Control OpenAPI document cover request_s
   assert.ok(opPath?.get, "OpenAPI must expose GET request_shared_asset");
   const getParams = opPath.get.parameters as Array<{ name: string }> | undefined;
   assert.ok(getParams?.some((param) => param.name === "receipt_key"), "GET request_shared_asset must document receipt_key");
+});
+
+/** 轻量级 postgres.Sql 夹具：记录 SQL 语句并按模式分发结果，供无数据库环境测试控制面核心状态转移。 */
+function createMockSql(handler: (query: string, params: unknown[]) => unknown[]) {
+  const updates: Array<{ query: string; params: unknown[] }> = [];
+  const fn = ((strings: TemplateStringsArray | Record<string, unknown>, ...values: unknown[]) => {
+    // 兼容 tx({ ... }) 标识符对象助手
+    if (!Array.isArray(strings)) {
+      return { __valuesObject: strings };
+    }
+    const query = strings.join("?").replace(/\s+/gu, " ").trim();
+    if (/^UPDATE\s+job_attempt_effects/iu.test(query)) {
+      updates.push({ query, params: values });
+    }
+    return Promise.resolve(handler(query, values));
+  }) as unknown as {
+    (strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown[]>;
+    json: (value: unknown) => unknown;
+    begin: <T>(cb: (tx: unknown) => Promise<T>) => Promise<T>;
+  };
+  fn.json = (value: unknown) => value;
+  fn.begin = async <T>(cb: (tx: unknown) => Promise<T>): Promise<T> => cb(fn);
+  return { db: fn as unknown as typeof import("../../db.js").sql, updates };
+}
+
+test("#34 P1-1：PROVEN_PRE_PUBLISH_ERROR_CODES 严禁包含任何 link() 后可能抛出的错误码，发布后失败必须落 unknown", async () => {
+  const mustStayUnknown: OnDemandPublishErrorCode[] = [
+    "VOLUME_LAYOUT_INVALID",
+    "SYMLINK_TRAVERSAL_REJECTED",
+    "PATH_PREFIX_CONFLICT",
+    "VOLUME_GENERATION_MISMATCH",
+    "VOLUME_OWNERSHIP_MISMATCH",
+    "TARGET_CONTENT_CONFLICT",
+    "TARGET_VERSION_CONFLICT",
+    "TARGET_ATTEMPT_CONFLICT",
+    "TARGET_PROVENANCE_UNVERIFIED",
+  ];
+  for (const code of mustStayUnknown) {
+    assert.equal(
+      PROVEN_PRE_PUBLISH_ERROR_CODES.has(code),
+      false,
+      `${code} 可能在 link() 后抛出，绝不可归入 PROVEN_PRE_PUBLISH_ERROR_CODES`,
+    );
+  }
+  assert.deepEqual(
+    [...PROVEN_PRE_PUBLISH_ERROR_CODES].sort(),
+    [
+      "BYTE_LENGTH_MISMATCH",
+      "INVALID_INPUT",
+      "INVALID_RELATIVE_PATH",
+      "PRE_PUBLISH_CHECK_REJECTED",
+      "SHA256_MISMATCH",
+      "SOURCE_INVALID",
+      "STAGING_INSIDE_GUEST_MOUNT",
+      "VOLUME_METADATA_MISSING",
+    ],
+  );
+
+  const jobId = "10000000-0000-4000-8000-000000000001";
+  const attemptId = "10000000-0000-4000-8000-000000000002";
+  const projectId = "00000000-0000-4000-8000-000000000001";
+  const generation = "10000000-0000-4000-8000-000000000003";
+  const candidate = sampleCandidate();
+
+  const buildMockDb = () => createMockSql((query) => {
+    if (query.includes("FROM jobs j JOIN job_attempts a")) {
+      return [{
+        job_status: "running",
+        leased: true,
+        attempt_status: "active",
+        cancel_requested: false,
+        recorded_generation: generation,
+      }];
+    }
+    if (query.includes("FROM shared_asset_versions v")) {
+      return [{
+        asset_id: candidate.asset_id,
+        scope_type: "project",
+        project_id: projectId,
+        finding_id: null,
+        asset_status: "active",
+        version_id: candidate.version_id,
+        content_sha256: candidate.sha256,
+        bytes: candidate.bytes,
+        blob_uri: "fs://blob-1",
+        platform_enabled: true,
+        finding_valid: true,
+      }];
+    }
+    if (query.includes("FOR NO KEY UPDATE OF a")) {
+      return [{
+        id: attemptId,
+        status: "active",
+        cancel_requested: false,
+        job_status: "running",
+        leased: true,
+      }];
+    }
+    if (query.includes("FROM job_attempt_effects WHERE attempt_id")) {
+      return [];
+    }
+    if (query.includes("INSERT INTO job_attempt_effects")) {
+      return [{
+        id: "eff-row-1",
+        attempt_id: attemptId,
+        job_id: jobId,
+        effect_id: `shared_asset_deliver:${candidate.version_id}`,
+        status: "effect_pending",
+        resource_identity_json: {
+          version_id: candidate.version_id,
+          content_sha256: candidate.sha256,
+          bytes: candidate.bytes,
+          relative_path: "project/specs/auth.md",
+          mount_path: candidate.mount_path,
+          volume_generation: generation,
+        },
+        intent_json: { reserved_bytes: candidate.bytes },
+        settlement_json: {},
+      }];
+    }
+    return [];
+  });
+
+  // 1) 模拟 link() 后 recordOrVerifyDelivered 抛出 VOLUME_LAYOUT_INVALID -> 必须落 status='unknown' 且禁自动重放。
+  const postLinkDb = buildMockDb();
+  const postLinkRuntime: SharedAssetDeliveryRuntime = {
+    publish: async () => {
+      throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "宿主私有交付归属记录损坏，拒绝覆盖");
+    },
+    reconcile: async () => {
+      throw new Error("reconcile should not be called on initial publish error");
+    },
+  };
+  await assert.rejects(
+    executeRequestSharedAsset(
+      {
+        db: postLinkDb.db,
+        jobId,
+        jobType: "audit",
+        attemptId,
+        projectId,
+        snapshot: baseSnapshot(),
+        volumeGeneration: generation,
+        runtime: postLinkRuntime,
+        materializeBlob: async () => "/tmp/source.bin",
+      },
+      {
+        rawPayload: { version_id: candidate.version_id, content_sha256: candidate.sha256 },
+        idempotencyKey: "55555555-5555-4555-8555-555555555551",
+      },
+    ),
+    (err: unknown) => {
+      assert.ok(err instanceof SharedAssetDeliveryRejectionError);
+      assert.equal(err.rejection.statusCode, 409);
+      assert.equal(err.rejection.errorCode, "shared_asset_delivery_unknown");
+      assert.equal(err.rejection.category, "unknown_external_effect");
+      assert.equal(err.rejection.details?.auto_replay_allowed, false);
+      return true;
+    },
+  );
+  assert.equal(postLinkDb.updates.length, 1);
+  assert.match(postLinkDb.updates[0]!.query, /SET status = 'unknown'/u);
+  assert.equal((postLinkDb.updates[0]!.params[0] as Record<string, unknown>).outcome, "unknown");
+  assert.equal((postLinkDb.updates[0]!.params[0] as Record<string, unknown>).auto_replay_allowed, false);
+
+  // 2) 对照：发布前临界区复核拒绝（PRE_PUBLISH_CHECK_REJECTED）可安全结算 not_delivered 并释放额度。
+  const preLinkDb = buildMockDb();
+  const preLinkRuntime: SharedAssetDeliveryRuntime = {
+    publish: async () => {
+      throw new OnDemandPublishError("PRE_PUBLISH_CHECK_REJECTED", "代际不匹配", { reason: "generation_mismatch" });
+    },
+    reconcile: async () => {
+      throw new Error("not expected");
+    },
+  };
+  await assert.rejects(
+    executeRequestSharedAsset(
+      {
+        db: preLinkDb.db,
+        jobId,
+        jobType: "audit",
+        attemptId,
+        projectId,
+        snapshot: baseSnapshot(),
+        volumeGeneration: generation,
+        runtime: preLinkRuntime,
+        materializeBlob: async () => "/tmp/source.bin",
+      },
+      {
+        rawPayload: { version_id: candidate.version_id, content_sha256: candidate.sha256 },
+        idempotencyKey: "55555555-5555-4555-8555-555555555552",
+      },
+    ),
+    (err: unknown) => err instanceof SharedAssetDeliveryRejectionError && err.rejection.errorCode === "job_not_running",
+  );
+  assert.equal(preLinkDb.updates.length, 1);
+  assert.match(preLinkDb.updates[0]!.query, /SET status = 'settled'/u);
+  assert.equal((preLinkDb.updates[0]!.params[0] as Record<string, unknown>).outcome, "not_delivered");
+});
+
+test("#34 P1-2：running 阶段 provision 缺少 shared_assets_generation 时必须 fail closed 为 generation_mismatch", async () => {
+  const jobId = "10000000-0000-4000-8000-000000000011";
+  const attemptId = "10000000-0000-4000-8000-000000000012";
+  const projectId = "00000000-0000-4000-8000-000000000001";
+  const expectedGen = "10000000-0000-4000-8000-000000000013";
+  const candidate = sampleCandidate();
+
+  let assetQueries = 0;
+  const makeDb = (jobStatus: "running" | "provisioning", recordedGeneration: string | null) => createMockSql((query) => {
+    if (query.includes("FROM jobs j JOIN job_attempts a")) {
+      return [{
+        job_status: jobStatus,
+        leased: true,
+        attempt_status: "active",
+        cancel_requested: false,
+        recorded_generation: recordedGeneration,
+      }];
+    }
+    if (query.includes("FROM shared_asset_versions v")) {
+      assetQueries += 1;
+      return [{
+        asset_id: candidate.asset_id,
+        scope_type: "project",
+        project_id: projectId,
+        finding_id: null,
+        asset_status: "active",
+        version_id: candidate.version_id,
+        content_sha256: candidate.sha256,
+        bytes: candidate.bytes,
+        blob_uri: "fs://blob-1",
+        platform_enabled: true,
+        finding_valid: true,
+      }];
+    }
+    return [];
+  });
+
+  // running 阶段 recorded_generation 为 null -> fail closed，禁止穿透到资产查询。
+  const deniedMissing = await verifyLiveSharedAssetDeliveryAccess(makeDb("running", null).db, {
+    jobId,
+    attemptId,
+    projectId,
+    expectedJobStatus: "running",
+    expectedVolumeGeneration: expectedGen,
+    candidate,
+  });
+  assert.deepEqual(deniedMissing, { ok: false, reason: "generation_mismatch" });
+  assert.equal(assetQueries, 0);
+
+  // running 阶段 recorded_generation 为旧代际 -> 同样 fail closed。
+  const deniedStale = await verifyLiveSharedAssetDeliveryAccess(
+    makeDb("running", "10000000-0000-4000-8000-000000000099").db,
+    {
+      jobId,
+      attemptId,
+      projectId,
+      expectedJobStatus: "running",
+      expectedVolumeGeneration: expectedGen,
+      candidate,
+    },
+  );
+  assert.deepEqual(deniedStale, { ok: false, reason: "generation_mismatch" });
+  assert.equal(assetQueries, 0);
+
+  // provisioning 阶段尚未写 provision effect（recorded_generation 为 null）仍可合法通过前置核验。
+  const allowedProvisioning = await verifyLiveSharedAssetDeliveryAccess(makeDb("provisioning", null).db, {
+    jobId,
+    attemptId,
+    projectId,
+    expectedJobStatus: "provisioning",
+    expectedVolumeGeneration: expectedGen,
+    candidate,
+  });
+  assert.equal(allowedProvisioning.ok, true);
+  assert.equal(assetQueries, 1);
+});
+
+test("#34 P1-3：初始卷 prepare 失败在拷贝启动后必须经权威 volume_absent 核验才允许结算 not_delivered，其余一律 unknown", async () => {
+  const jobId = "10000000-0000-4000-8000-000000000021";
+  const attemptId = "10000000-0000-4000-8000-000000000022";
+  const generation = "10000000-0000-4000-8000-000000000023";
+  const item = {
+    asset: sampleCandidate(),
+    relativePath: "project/specs/auth.md",
+    effectId: `shared_asset_deliver:${sampleCandidate().version_id}`,
+  };
+
+  // 1) 未开始拷贝：直接安全结算 not_delivered。
+  assert.equal(
+    await resolveInitialPrepareFailureOutcome({
+      copyStarted: false,
+      prepareError: new Error("stage failed before copy"),
+    }),
+    "not_delivered",
+  );
+
+  // 2) Docker 拷贝后 helper/staging 清理抛普通 Error（非 AggregateError）且卷仍存在 -> 必须结算 unknown。
+  const dockerBusyDb = createMockSql(() => []);
+  const dockerBusyOutcome = await settleFailedInitialSharedAssetsPreparation({
+    db: dockerBusyDb.db,
+    jobId,
+    attemptId,
+    volumeGeneration: generation,
+    items: [item],
+    copyStarted: true,
+    prepareError: new Error("helper cleanup failed while volume stays busy"),
+    volumeManager: {
+      reconcileOnDemand: async () => ({
+        status: "unknown",
+        canSettleDelivered: false,
+        autoReplayAllowed: false,
+        reason: "volume_unaccessible",
+        volumeGeneration: generation,
+        relativePath: item.relativePath,
+      }),
+    },
+  });
+  assert.equal(dockerBusyOutcome, "unknown");
+  assert.match(dockerBusyDb.updates[0]!.query, /SET status = 'unknown'/u);
+
+  // 3) Kubernetes PVC 删除失败抛 AggregateError -> 直接结算 unknown，不信任任何缺失断言。
+  let reconcileCalledOnAggregate = false;
+  const k8sFailOutcome = await resolveInitialPrepareFailureOutcome({
+    copyStarted: true,
+    prepareError: new AggregateError([new Error("cp failed"), new Error("delete pvc failed")], "k8s cleanup failed"),
+    confirmVolumeAbsent: async () => {
+      reconcileCalledOnAggregate = true;
+      return true;
+    },
+  });
+  assert.equal(k8sFailOutcome, "unknown");
+  assert.equal(reconcileCalledOnAggregate, false);
+
+  // 4) 核验器抛异常或未提供卷管理器 -> fail closed 为 unknown。
+  assert.equal(
+    await resolveInitialPrepareFailureOutcome({
+      copyStarted: true,
+      prepareError: new Error("cp failed"),
+      confirmVolumeAbsent: async () => { throw new Error("daemon unreachable"); },
+    }),
+    "unknown",
+  );
+  assert.equal(
+    await resolveInitialPrepareFailureOutcome({
+      copyStarted: true,
+      prepareError: new Error("cp failed"),
+    }),
+    "unknown",
+  );
+
+  // 5) 拷贝启动后抛非 AggregateError，且运行时只读对账权威证实 volume_absent -> 允许结算 not_delivered。
+  const absentDb = createMockSql(() => []);
+  const absentOutcome = await settleFailedInitialSharedAssetsPreparation({
+    db: absentDb.db,
+    jobId,
+    attemptId,
+    volumeGeneration: generation,
+    items: [item],
+    copyStarted: true,
+    prepareError: new Error("cp failed and volume deleted cleanly"),
+    volumeManager: {
+      reconcileOnDemand: async () => ({
+        status: "not_visible",
+        canSettleDelivered: false,
+        autoReplayAllowed: false,
+        reason: "volume_absent",
+        volumeGeneration: generation,
+        relativePath: item.relativePath,
+      }),
+    },
+  });
+  assert.equal(absentOutcome, "not_delivered");
+  assert.match(absentDb.updates[0]!.query, /SET status = 'settled'/u);
+  assert.equal((absentDb.updates[0]!.params[0] as Record<string, unknown>).outcome, "not_delivered");
+});
+
+test("#34 P2：Attempt 行锁必须使用 FOR NO KEY UPDATE OF a，避免无谓阻塞并发外键写路径", async () => {
+  const sourcePath = path.join(path.dirname(fileURLToPath(import.meta.url)), "on-demand-delivery.ts");
+  const source = await readFile(sourcePath, "utf8");
+  const noKeyLocks = source.match(/FOR\s+NO\s+KEY\s+UPDATE\s+OF\s+a\b/gu) ?? [];
+  assert.equal(noKeyLocks.length, 2, "reserveInitialSharedAssetDeliveries 与 executeRequestSharedAsset 均须使用 FOR NO KEY UPDATE OF a");
+  assert.equal(/\bFOR\s+UPDATE\b/u.test(source), false, "不得在 on-demand-delivery.ts 中使用过重的裸 FOR UPDATE");
 });

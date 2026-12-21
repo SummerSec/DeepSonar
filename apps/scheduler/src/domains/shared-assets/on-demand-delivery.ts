@@ -39,20 +39,20 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const SHA256_RE = /^[0-9a-f]{64}$/u;
 const MAX_RECORDED_IDEMPOTENCY_KEYS = 32;
 
-/** 仅在 `link()` 曝光前已证实未写入发布子树的错误码，可安全结算 `not_delivered` 并释放额度。 */
-const PROVEN_PRE_PUBLISH_ERROR_CODES: ReadonlySet<OnDemandPublishErrorCode> = new Set([
+/**
+ * 仅包含数学上绝不可能在 `link()` 曝光之后抛出的前置错误码，才允许安全结算 `not_delivered` 并释放额度。
+ * `VOLUME_LAYOUT_INVALID`、`SYMLINK_TRAVERSAL_REJECTED`、`PATH_PREFIX_CONFLICT`、
+ * `VOLUME_GENERATION_MISMATCH`、`VOLUME_OWNERSHIP_MISMATCH` 与 `TARGET_*` 均可能在 `link()` 后
+ * （如 `recordOrVerifyDelivered` / `EEXIST` 分支）抛出，一律排除并按 `unknown` 处理。
+ */
+export const PROVEN_PRE_PUBLISH_ERROR_CODES: ReadonlySet<OnDemandPublishErrorCode> = new Set([
   "INVALID_INPUT",
   "INVALID_RELATIVE_PATH",
-  "VOLUME_LAYOUT_INVALID",
   "VOLUME_METADATA_MISSING",
   "STAGING_INSIDE_GUEST_MOUNT",
-  "SYMLINK_TRAVERSAL_REJECTED",
-  "PATH_PREFIX_CONFLICT",
   "BYTE_LENGTH_MISMATCH",
   "SHA256_MISMATCH",
   "PRE_PUBLISH_CHECK_REJECTED",
-  "VOLUME_GENERATION_MISMATCH",
-  "VOLUME_OWNERSHIP_MISMATCH",
   "SOURCE_INVALID",
 ]);
 
@@ -453,12 +453,14 @@ export async function verifyLiveSharedAssetDeliveryAccess(
   const recordedGeneration = typeof state.recorded_generation === "string" && UUID_RE.test(state.recorded_generation)
     ? state.recorded_generation.toLowerCase()
     : null;
-  if (
-    input.expectedVolumeGeneration
-    && recordedGeneration
-    && recordedGeneration !== input.expectedVolumeGeneration.toLowerCase()
-  ) {
-    return { ok: false, reason: "generation_mismatch" };
+  if (input.expectedVolumeGeneration) {
+    // running 阶段必须已登记明确的 provision 卷代际；缺失或不一致一律 fail closed。
+    if (input.expectedJobStatus === "running" && recordedGeneration === null) {
+      return { ok: false, reason: "generation_mismatch" };
+    }
+    if (recordedGeneration !== null && recordedGeneration !== input.expectedVolumeGeneration.toLowerCase()) {
+      return { ok: false, reason: "generation_mismatch" };
+    }
   }
 
   const [assetRow] = await db`
@@ -717,10 +719,10 @@ export async function reserveInitialSharedAssetDeliveries(input: {
   await db.begin(async (transaction) => {
     const tx = transaction as unknown as typeof sql;
     const [attempt] = await tx`
-      SELECT id, status, cancel_requested
-        FROM job_attempts
-       WHERE id = ${input.attemptId} AND job_id = ${input.jobId}
-       FOR UPDATE`;
+      SELECT a.id, a.status, a.cancel_requested
+        FROM job_attempts a
+       WHERE a.id = ${input.attemptId} AND a.job_id = ${input.jobId}
+       FOR NO KEY UPDATE OF a`;
     if (!attempt || attempt.status !== "active" || attempt.cancel_requested === true) {
       throw new Error("shared_asset_initial_attempt_inactive");
     }
@@ -1090,7 +1092,7 @@ export async function executeRequestSharedAsset(deps: {
         FROM job_attempts a
         JOIN jobs j ON j.id = a.job_id
        WHERE a.id = ${deps.attemptId} AND a.job_id = ${deps.jobId}
-       FOR UPDATE`;
+       FOR NO KEY UPDATE OF a`;
     if (!attempt || attempt.status !== "active" || attempt.cancel_requested === true || attempt.job_status !== "running" || attempt.leased !== true) {
       rejectDelivery({
         statusCode: 409,

@@ -29,7 +29,7 @@ import { assertPiSnapshotLaunchSelection } from "./provider-settings.js";
 import { sql } from "./db.js";
 import { SHARED_ASSETS_PUBLISHED_SUBDIR } from "@deepsonar/runtime-sandbox";
 import { reserveInitialSharedAssetDeliveries, settleInitialSharedAssetDeliveries } from "./domains/shared-assets/index.js";
-import { materializeReservedInitialAssets, planAttemptSharedAssetsPreparation } from "./shared-asset-request-control.js";
+import { materializeReservedInitialAssets, planAttemptSharedAssetsPreparation, settleFailedInitialSharedAssetsPreparation } from "./shared-asset-request-control.js";
 import { prepareWorkspaceSnapshotMountsForJob } from "./domains/workspace-snapshots/index.js";
 import { executeReal, preparePlatformCapability, type PreparedPlatformCapability } from "./executor-real.js";
 import { inc } from "./metrics.js";
@@ -1095,10 +1095,9 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         });
         await settleInitialSharedAssetDeliveries({ db: sql, jobId, attemptId: attemptId!, volumeGeneration: sharedAssetsGeneration, items: reservedInitial, outcome: "delivered" });
       } catch (prepareError) {
-        const outcome = !copyStarted || !(prepareError instanceof AggregateError) ? "not_delivered" : "unknown";
-        await settleInitialSharedAssetDeliveries({
-          db: sql, jobId, attemptId: attemptId!, volumeGeneration: sharedAssetsGeneration, items: reservedInitial,
-          outcome, reason: prepareError instanceof Error ? prepareError.message.slice(0, 200) : "prepare_failed",
+        await settleFailedInitialSharedAssetsPreparation({
+          db: sql, jobId, attemptId: attemptId!, volumeGeneration: sharedAssetsGeneration,
+          allocationReceipt, items: reservedInitial, copyStarted, prepareError, volumeManager: sharedAssetsVolumeManager,
         }).catch(() => {});
         throw prepareError;
       }
