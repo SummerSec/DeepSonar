@@ -686,8 +686,9 @@ test("硬链接不可覆盖、同版本幂等不重计（含并发）与异内�
     assert.deepEqual(await readdir(stagingDir), []);
   });
 
-  // 目标路径预先存在异内容文件且无宿主 claim 时，硬链接 EEXIST 同样拒绝覆盖且不遗留脏 claim
+  // 目标路径预先存在异内容文件且无宿主原始归属时，直接 fail closed 拒绝，绝不覆盖且不写任何归属记录
   await withInitializedVolume(async ({ root, publishedDir, stagingDir }) => {
+    const layout = resolveOnDemandVolumeLayout(root);
     const existingContent = Buffer.from("seeded-initial-v1", "utf8");
     const targetPath = path.join(publishedDir, "initial.txt");
     await writeFile(targetPath, existingContent);
@@ -707,10 +708,13 @@ test("硬链接不可覆盖、同版本幂等不重计（含并发）与异内�
         source: { kind: "bytes", content: conflicting },
         verifyBeforePublish: () => ({ ok: true }),
       }),
-      (error: unknown) => error instanceof OnDemandPublishError && error.code === "TARGET_CONTENT_CONFLICT",
+      (error: unknown) => error instanceof OnDemandPublishError && error.code === "TARGET_PROVENANCE_UNVERIFIED",
     );
     assert.equal((await stat(targetPath)).ino, originalInode);
     assert.deepEqual(await readFile(targetPath), existingContent);
+    assert.deepEqual(await readdir(layout.claimsDir), []);
+    assert.deepEqual(await readdir(layout.attemptsDir), []);
+    assert.deepEqual(await readdir(layout.deliveredDir), []);
     assert.deepEqual(await readdir(stagingDir), []);
   });
 });
@@ -1076,25 +1080,61 @@ test("effect_pending 崩溃后对账：已可见 vs 未可见 vs 摘要/长度/�
     assert.equal(verified.observedSha256, digest);
     assert.equal(verified.observedByteLength, payload.byteLength);
 
-    // 1b. 即使硬链接后立刻崩溃而无 claim 文件，只要卷代际+路径+长度+SHA-256 吻合仍可核实可见
-    const rawStage = path.join(stagingDir, "manual-crash.part");
+    // 1b. 同字节但无任何原始归属记录（claims/、attempts/、delivered/ 均缺失）：
+    // 对账必须返回 unknown 且 canSettleDelivered=false，发布亦必须 fail closed 且不补造任何归属文件。
+    const layout = resolveOnDemandVolumeLayout(root);
+    const rawStage = path.join(stagingDir, "manual-unclaimed.part");
     const rawTarget = path.join(publishedDir, "project", "manual.txt");
     await writeFile(rawStage, payload);
     await link(rawStage, rawTarget);
     await rm(rawStage);
-    const verifiedWithoutClaim = await reconcilePendingPublish({
-      volumeRoot: root,
-      jobId: JOB_ID,
-      attemptId: ATTEMPT_ID,
-      expectedVolumeGeneration: GEN_1,
-      versionId: "ver-no-claim",
-      relativePath: "project/manual.txt",
-      expectedSha256: digest,
-      expectedByteLength: payload.byteLength,
+    const claimsBefore = await readdir(layout.claimsDir);
+    const attemptsBefore = await readdir(layout.attemptsDir);
+    const deliveredBefore = await readdir(layout.deliveredDir);
+
+    await assert.rejects(
+      publishFrozenAssetOnce({
+        volumeRoot: root, jobId: JOB_ID, attemptId: ATTEMPT_ID, volumeGeneration: GEN_1,
+        versionId: "ver-no-claim", relativePath: "project/manual.txt",
+        expectedSha256: digest, expectedByteLength: payload.byteLength,
+        source: { kind: "bytes", content: payload }, verifyBeforePublish: () => ({ ok: true }),
+      }),
+      (error: unknown) => error instanceof OnDemandPublishError && error.code === "TARGET_PROVENANCE_UNVERIFIED",
+    );
+    assert.deepEqual(await readdir(layout.claimsDir), claimsBefore, "禁止为无原始归属文件补写 claims/");
+    assert.deepEqual(await readdir(layout.attemptsDir), attemptsBefore, "禁止为无原始归属文件补写 attempts/");
+    assert.deepEqual(await readdir(layout.deliveredDir), deliveredBefore, "禁止为无原始归属文件补写 delivered/");
+
+    const unverifiedWithoutClaim = await reconcilePendingPublish({
+      volumeRoot: root, jobId: JOB_ID, attemptId: ATTEMPT_ID, expectedVolumeGeneration: GEN_1,
+      versionId: "ver-no-claim", relativePath: "project/manual.txt",
+      expectedSha256: digest, expectedByteLength: payload.byteLength,
     });
-    assert.equal(verifiedWithoutClaim.status, "visible_verified");
-    assert.equal(verifiedWithoutClaim.canSettleDelivered, true);
-    assert.equal(verifiedWithoutClaim.autoReplayAllowed, false);
+    assert.equal(unverifiedWithoutClaim.status, "unknown");
+    assert.equal(unverifiedWithoutClaim.reason, "provenance_missing");
+    assert.equal(unverifiedWithoutClaim.canSettleDelivered, false);
+    assert.equal(unverifiedWithoutClaim.autoReplayAllowed, false);
+
+    // 符号链接目标返回 unknown，目录类型冲突返回 mismatch
+    await symlink(published.publishedPath, path.join(publishedDir, "doc-link.txt"));
+    const symReconcile = await reconcilePendingPublish({
+      volumeRoot: root, jobId: JOB_ID, attemptId: ATTEMPT_ID, expectedVolumeGeneration: GEN_1,
+      versionId: "ver-crash-1", relativePath: "doc-link.txt",
+      expectedSha256: digest, expectedByteLength: payload.byteLength,
+    });
+    assert.equal(symReconcile.status, "unknown");
+    assert.equal(symReconcile.reason, "volume_layout_invalid");
+    assert.equal(symReconcile.autoReplayAllowed, false);
+
+    await mkdir(path.join(publishedDir, "is-dir"));
+    const dirReconcile = await reconcilePendingPublish({
+      volumeRoot: root, jobId: JOB_ID, attemptId: ATTEMPT_ID, expectedVolumeGeneration: GEN_1,
+      versionId: "ver-crash-1", relativePath: "is-dir",
+      expectedSha256: digest, expectedByteLength: payload.byteLength,
+    });
+    assert.equal(dirReconcile.status, "mismatch");
+    assert.equal(dirReconcile.reason, "path_type_mismatch");
+    assert.equal(dirReconcile.autoReplayAllowed, false);
 
     // 2. 崩溃发生在硬链接之前（文件未出现在 published/，即使 staging 有残留）-> not_visible
     await writeFile(path.join(stagingDir, "orphan-before-link.part"), payload);
@@ -1219,7 +1259,7 @@ test("effect_pending 崩溃后对账：已可见 vs 未可见 vs 摘要/长度/�
     assert.equal(unaccessible.autoReplayAllowed, false);
   });
 
-  // 6. 磁盘缺少 volume-meta.json 且未提供外部 observedVolumeGeneration 时，证据不足必须保持 unknown
+  // 6. 磁盘缺少 host-meta/volume-meta.json（即便字节一致且传入外部 observedVolumeGeneration）必须全部 fail closed
   await withTempDir(async (baseDir) => {
     const manualRoot = path.join(baseDir, "no-meta-vol");
     await mkdir(path.join(manualRoot, "published"), { recursive: true });
@@ -1228,100 +1268,27 @@ test("effect_pending 崩溃后对账：已可见 vs 未可见 vs 摘要/长度/�
     const digest = sha256Hex(content);
     await writeFile(path.join(manualRoot, "published", "doc.txt"), content);
 
-    const unverified = await reconcilePendingPublish({
-      volumeRoot: manualRoot,
-      jobId: JOB_ID,
-      attemptId: ATTEMPT_ID,
-      expectedVolumeGeneration: GEN_1,
-      versionId: "ver-1",
-      relativePath: "doc.txt",
-      expectedSha256: digest,
-      expectedByteLength: content.byteLength,
-    });
-    assert.equal(unverified.status, "unknown");
-    assert.equal(unverified.reason, "volume_generation_unverified");
-    assert.equal(unverified.canSettleDelivered, false);
-    assert.equal(unverified.autoReplayAllowed, false);
-
-    // 若外部权威 inspect 明确证实代际匹配，则可完成核实
-    const externallyVerified = await reconcilePendingPublish({
-      volumeRoot: manualRoot,
-      jobId: JOB_ID,
-      attemptId: ATTEMPT_ID,
-      expectedVolumeGeneration: GEN_1,
-      observedVolumeGeneration: GEN_1,
-      versionId: "ver-1",
-      relativePath: "doc.txt",
-      expectedSha256: digest,
-      expectedByteLength: content.byteLength,
-    });
-    assert.equal(externallyVerified.status, "visible_verified");
-    assert.equal(externallyVerified.canSettleDelivered, true);
-    assert.equal(externallyVerified.autoReplayAllowed, false);
-
-    // 符号链接目标返回 unknown，目录类型冲突返回 mismatch
-    await symlink(path.join(manualRoot, "published", "doc.txt"), path.join(manualRoot, "published", "doc-link.txt"));
-    const symReconcile = await reconcilePendingPublish({
-      volumeRoot: manualRoot,
-      jobId: JOB_ID,
-      attemptId: ATTEMPT_ID,
-      expectedVolumeGeneration: GEN_1,
-      observedVolumeGeneration: GEN_1,
-      versionId: "ver-1",
-      relativePath: "doc-link.txt",
-      expectedSha256: digest,
-      expectedByteLength: content.byteLength,
-    });
-    assert.equal(symReconcile.status, "unknown");
-    assert.equal(symReconcile.reason, "volume_layout_invalid");
-    assert.equal(symReconcile.autoReplayAllowed, false);
-
-    await mkdir(path.join(manualRoot, "published", "is-dir"));
-    const dirReconcile = await reconcilePendingPublish({
-      volumeRoot: manualRoot,
-      jobId: JOB_ID,
-      attemptId: ATTEMPT_ID,
-      expectedVolumeGeneration: GEN_1,
-      observedVolumeGeneration: GEN_1,
-      versionId: "ver-1",
-      relativePath: "is-dir",
-      expectedSha256: digest,
-      expectedByteLength: content.byteLength,
-    });
-    assert.equal(dirReconcile.status, "mismatch");
-    assert.equal(dirReconcile.reason, "path_type_mismatch");
-    assert.equal(dirReconcile.autoReplayAllowed, false);
-
-    // 无卷根元数据时，不同 Attempt 复用同一已发布路径仍受宿主 claim 阻断（TARGET_ATTEMPT_CONFLICT）
-    const claimPayload = Buffer.from("attempt-scoped", "utf8");
-    const claimSha = sha256Hex(claimPayload);
-    await publishFrozenAssetOnce({
-      volumeRoot: manualRoot,
-      jobId: JOB_ID,
-      attemptId: ATTEMPT_ID,
-      volumeGeneration: GEN_1,
-      versionId: "ver-att-1",
-      relativePath: "project/scoped.txt",
-      expectedSha256: claimSha,
-      expectedByteLength: claimPayload.byteLength,
-      source: { kind: "bytes", content: claimPayload },
-      verifyBeforePublish: () => ({ ok: true }),
-    });
     await assert.rejects(
       publishFrozenAssetOnce({
-        volumeRoot: manualRoot,
-        jobId: JOB_ID,
-        attemptId: OTHER_ATTEMPT_ID,
-        volumeGeneration: GEN_1,
-        versionId: "ver-att-1",
-        relativePath: "project/scoped.txt",
-        expectedSha256: claimSha,
-        expectedByteLength: claimPayload.byteLength,
-        source: { kind: "bytes", content: claimPayload },
-        verifyBeforePublish: () => ({ ok: true }),
+        volumeRoot: manualRoot, jobId: JOB_ID, attemptId: ATTEMPT_ID, volumeGeneration: GEN_1,
+        versionId: "ver-1", relativePath: "project/new.txt",
+        expectedSha256: digest, expectedByteLength: content.byteLength,
+        source: { kind: "bytes", content }, verifyBeforePublish: () => ({ ok: true }),
       }),
-      (error: unknown) => error instanceof OnDemandPublishError && error.code === "TARGET_ATTEMPT_CONFLICT",
+      (error: unknown) => error instanceof OnDemandPublishError && error.code === "VOLUME_METADATA_MISSING",
     );
+
+    for (const observedVolumeGeneration of [undefined, GEN_1] as const) {
+      const unverified = await reconcilePendingPublish({
+        volumeRoot: manualRoot, jobId: JOB_ID, attemptId: ATTEMPT_ID, expectedVolumeGeneration: GEN_1,
+        observedVolumeGeneration, versionId: "ver-1", relativePath: "doc.txt",
+        expectedSha256: digest, expectedByteLength: content.byteLength,
+      });
+      assert.equal(unverified.status, "unknown");
+      assert.equal(unverified.reason, "volume_metadata_missing");
+      assert.equal(unverified.canSettleDelivered, false);
+      assert.equal(unverified.autoReplayAllowed, false);
+    }
   });
 });
 
@@ -1687,185 +1654,174 @@ await publishFrozenAssetOnceWithHooksForTests(
   assert.equal(signal, "SIGKILL", "子进程必须由真实 SIGKILL 强杀以绕过 finally 清理");
 }
 
-test("[P1 回归] 真实子进程 SIGKILL 崩溃残局不永久阻塞同路径，新 Attempt 与对账均可正确恢复", async () => {
+test("[P1 回归] 真实子进程 SIGKILL 崩溃残局、唯一意向恢复与多意向冲突拒绝", async () => {
   await withTempDir(async (baseDir) => {
-    // 使用无 volume-meta.json 的同代际卷布局，以验证 Attempt 1 在 link 前 SIGKILL 崩溃后，
-    // 同代际新 Attempt 2 仍能接续同一冻结版本发布，且已发布后仍拦住跨 Attempt 复用。
-    const volumeRoot = path.join(baseDir, "crash-vol");
+    // 使用带合法 host-meta/volume-meta.json 的代际级卷布局（绑定 jobId + volumeGeneration，不锁死单一 attemptId）。
     const scriptDir = path.join(baseDir, "scripts");
-    await mkdir(path.join(volumeRoot, "published"), { recursive: true });
-    await mkdir(path.join(volumeRoot, "staging"), { recursive: true });
     await mkdir(scriptDir, { recursive: true });
-    const layout = resolveOnDemandVolumeLayout(volumeRoot);
-
+    const layout = await initializeOnDemandVolumeLayout({
+      volumeRoot: path.join(baseDir, "crash-vol"),
+      jobId: JOB_ID,
+      volumeGeneration: GEN_1,
+    });
+    const volumeRoot = layout.volumeRoot;
     const relativePath = "project/crash/spec.json";
     const keyFileName = `${sha256Hex(relativePath)}.json`;
     const payloadText = "{\"endpoint\":\"/v1/orders\"}\n";
     const payload = Buffer.from(payloadText, "utf8");
     const digest = sha256Hex(payload);
 
-    // 1. 子进程在写入 claim 与创建父目录后、执行 link() 前被真实 SIGKILL 强杀
+    // 1. 子进程在写入 claim 与 attempt 意向后、执行 link() 前被真实 SIGKILL 强杀
     await runSigkillCrashChild({
-      scriptDir,
-      volumeRoot,
-      attemptId: ATTEMPT_ID,
-      versionId: "ver-crash-1",
-      relativePath,
-      payloadText,
-      crashPoint: "before_link",
+      scriptDir, volumeRoot, attemptId: ATTEMPT_ID, versionId: "ver-crash-1",
+      relativePath, payloadText, crashPoint: "before_link",
     });
 
-    // 核验真实崩溃残局：staging 留有孤立 .part，claims 已落盘，无任何持久锁文件，published 无目标文件，无 delivered 记录
-    const stagingLeftovers = await readdir(layout.stagingDir);
-    assert.equal(stagingLeftovers.some((name) => name.endsWith(".part")), true, "SIGKILL 应留下真实孤立 staging 暂存文件");
-    assert.equal((await readdir(layout.claimsDir)).includes(keyFileName), true, "claims 原子记录应已在强杀前落盘");
-    assert.deepEqual(await readdir(layout.deliveredDir), [], "link 前强杀不得生成 delivered 记录");
-    assert.equal((await readdir(layout.hostMetaDir)).includes("locks"), false, "不得生成任何持久锁目录或锁文件");
+    assert.equal((await readdir(layout.stagingDir)).some((name) => name.endsWith(".part")), true);
+    assert.equal((await readdir(layout.claimsDir)).includes(keyFileName), true);
+    assert.equal((await readdir(layout.attemptsDir)).some((name) => name.startsWith(`${sha256Hex(relativePath)}--`)), true);
+    assert.deepEqual(await readdir(layout.deliveredDir), []);
+    assert.equal((await readdir(layout.hostMetaDir)).includes("locks"), false);
 
-    // 只读对账必须如实判定未见于 published/ 且绝不自动重放
-    const reconciledAfterBeforeLinkCrash = await reconcilePendingPublish({
-      volumeRoot,
-      jobId: JOB_ID,
-      attemptId: ATTEMPT_ID,
-      expectedVolumeGeneration: GEN_1,
-      observedVolumeGeneration: GEN_1,
-      versionId: "ver-crash-1",
-      relativePath,
-      expectedSha256: digest,
-      expectedByteLength: payload.byteLength,
+    // 只读对账如实判定未见于 published/ 且绝不自动重放
+    const beforeLinkRec = await reconcilePendingPublish({
+      volumeRoot, jobId: JOB_ID, attemptId: ATTEMPT_ID, expectedVolumeGeneration: GEN_1,
+      versionId: "ver-crash-1", relativePath, expectedSha256: digest, expectedByteLength: payload.byteLength,
     });
-    assert.equal(reconciledAfterBeforeLinkCrash.status, "not_visible");
-    assert.equal(reconciledAfterBeforeLinkCrash.reason, "target_absent");
-    assert.equal(reconciledAfterBeforeLinkCrash.canSettleDelivered, false);
-    assert.equal(reconciledAfterBeforeLinkCrash.autoReplayAllowed, false);
+    assert.equal(beforeLinkRec.status, "not_visible");
+    assert.equal(beforeLinkRec.reason, "target_absent");
+    assert.equal(beforeLinkRec.canSettleDelivered, false);
+    assert.equal(beforeLinkRec.autoReplayAllowed, false);
 
-    // 崩溃残局上提交异版本仍严格 fail closed
+    // 异版本仍 fail closed；同代际新 Attempt 接续同一冻结版本可干净发布
     const badBytes = Buffer.from("{\"endpoint\":\"/v2/evil\"}\n", "utf8");
     await assert.rejects(
       publishFrozenAssetOnce({
-        volumeRoot,
-        jobId: JOB_ID,
-        attemptId: OTHER_ATTEMPT_ID,
-        volumeGeneration: GEN_1,
-        versionId: "ver-crash-evil",
-        relativePath,
-        expectedSha256: sha256Hex(badBytes),
-        expectedByteLength: badBytes.byteLength,
-        source: { kind: "bytes", content: badBytes },
+        volumeRoot, jobId: JOB_ID, attemptId: OTHER_ATTEMPT_ID, volumeGeneration: GEN_1,
+        versionId: "ver-crash-evil", relativePath, expectedSha256: sha256Hex(badBytes),
+        expectedByteLength: badBytes.byteLength, source: { kind: "bytes", content: badBytes },
         verifyBeforePublish: () => ({ ok: true }),
       }),
       (error: unknown) => error instanceof OnDemandPublishError && error.code === "TARGET_VERSION_CONFLICT",
     );
 
-    // 同代际新 Attempt（attempt-002）显式交付同一冻结版本：不被旧崩溃 Attempt 卡死，干净完成发布
-    const recoveredByNewAttempt = await publishFrozenAssetOnce({
-      volumeRoot,
-      jobId: JOB_ID,
-      attemptId: OTHER_ATTEMPT_ID,
-      volumeGeneration: GEN_1,
-      versionId: "ver-crash-1",
-      relativePath,
-      expectedSha256: digest,
-      expectedByteLength: payload.byteLength,
-      source: { kind: "bytes", content: payload },
+    const recovered = await publishFrozenAssetOnce({
+      volumeRoot, jobId: JOB_ID, attemptId: OTHER_ATTEMPT_ID, volumeGeneration: GEN_1,
+      versionId: "ver-crash-1", relativePath, expectedSha256: digest,
+      expectedByteLength: payload.byteLength, source: { kind: "bytes", content: payload },
       verifyBeforePublish: () => ({ ok: true }),
     });
-    assert.equal(recoveredByNewAttempt.status, "published");
-    assert.equal(recoveredByNewAttempt.newlyPublished, true);
-    assert.equal(recoveredByNewAttempt.countedBytes, payload.byteLength);
-    assert.deepEqual(await readFile(recoveredByNewAttempt.publishedPath), payload);
+    assert.equal(recovered.status, "published");
+    assert.equal(recovered.countedBytes, payload.byteLength);
+    assert.deepEqual(await readFile(recovered.publishedPath), payload);
 
-    // 一旦由 attempt-002 真实发布后，attempt-001 不得跨 Attempt 复用其已发布路径，对账亦准确识别归属
+    // 已由 att2 真实发布并写入 delivered/ 后，att1 不可跨 Attempt 复用且对账报 attempt_mismatch
     await assert.rejects(
       publishFrozenAssetOnce({
-        volumeRoot,
-        jobId: JOB_ID,
-        attemptId: ATTEMPT_ID,
-        volumeGeneration: GEN_1,
-        versionId: "ver-crash-1",
-        relativePath,
-        expectedSha256: digest,
-        expectedByteLength: payload.byteLength,
-        source: { kind: "bytes", content: payload },
+        volumeRoot, jobId: JOB_ID, attemptId: ATTEMPT_ID, volumeGeneration: GEN_1,
+        versionId: "ver-crash-1", relativePath, expectedSha256: digest,
+        expectedByteLength: payload.byteLength, source: { kind: "bytes", content: payload },
         verifyBeforePublish: () => ({ ok: true }),
       }),
       (error: unknown) => error instanceof OnDemandPublishError && error.code === "TARGET_ATTEMPT_CONFLICT",
     );
-
-    const verifiedForAttempt2 = await reconcilePendingPublish({
-      volumeRoot,
-      jobId: JOB_ID,
-      attemptId: OTHER_ATTEMPT_ID,
-      expectedVolumeGeneration: GEN_1,
-      observedVolumeGeneration: GEN_1,
-      versionId: "ver-crash-1",
-      relativePath,
-      expectedSha256: digest,
-      expectedByteLength: payload.byteLength,
+    const verifiedAtt2 = await reconcilePendingPublish({
+      volumeRoot, jobId: JOB_ID, attemptId: OTHER_ATTEMPT_ID, expectedVolumeGeneration: GEN_1,
+      versionId: "ver-crash-1", relativePath, expectedSha256: digest, expectedByteLength: payload.byteLength,
     });
-    assert.equal(verifiedForAttempt2.status, "visible_verified");
-    assert.equal(verifiedForAttempt2.canSettleDelivered, true);
-    assert.equal(verifiedForAttempt2.autoReplayAllowed, false);
-
-    const wrongAttemptReconcile = await reconcilePendingPublish({
-      volumeRoot,
-      jobId: JOB_ID,
-      attemptId: ATTEMPT_ID,
-      expectedVolumeGeneration: GEN_1,
-      observedVolumeGeneration: GEN_1,
-      versionId: "ver-crash-1",
-      relativePath,
-      expectedSha256: digest,
-      expectedByteLength: payload.byteLength,
+    assert.equal(verifiedAtt2.status, "visible_verified");
+    assert.equal(verifiedAtt2.canSettleDelivered, true);
+    const wrongAttRec = await reconcilePendingPublish({
+      volumeRoot, jobId: JOB_ID, attemptId: ATTEMPT_ID, expectedVolumeGeneration: GEN_1,
+      versionId: "ver-crash-1", relativePath, expectedSha256: digest, expectedByteLength: payload.byteLength,
     });
-    assert.equal(wrongAttemptReconcile.status, "mismatch");
-    assert.equal(wrongAttemptReconcile.reason, "attempt_mismatch");
+    assert.equal(wrongAttRec.status, "mismatch");
+    assert.equal(wrongAttRec.reason, "attempt_mismatch");
 
-    // 2. 子进程在 link() 真实生效之后、写回 delivered 与清理 staging 之前被 SIGKILL 强杀
-    const postLinkPath = "project/crash/post-link.json";
-    const postLinkText = "{\"postLink\":true}\n";
-    const postLinkBuf = Buffer.from(postLinkText, "utf8");
-    const postLinkSha = sha256Hex(postLinkBuf);
+    // 2. 写 delivered/ 前真实 SIGKILL 崩溃（仅 att1 有 claims/ + attempts/ 唯一意向）：
+    // att1 可唯一证明归属结算并幂等补落 delivered/；att2 对账与发布必须拒绝且不写任何记录。
+    const uniquePath = "project/crash/unique-post-link.json";
+    const uniqueText = "{\"postLink\":true}\n";
+    const uniqueBuf = Buffer.from(uniqueText, "utf8");
+    const uniqueSha = sha256Hex(uniqueBuf);
     await runSigkillCrashChild({
-      scriptDir,
-      volumeRoot,
-      attemptId: ATTEMPT_ID,
-      versionId: "ver-post-link",
-      relativePath: postLinkPath,
-      payloadText: postLinkText,
-      crashPoint: "after_link",
+      scriptDir, volumeRoot, attemptId: ATTEMPT_ID, versionId: "ver-post-link",
+      relativePath: uniquePath, payloadText: uniqueText, crashPoint: "after_link",
     });
 
-    const verifiedPostLink = await reconcilePendingPublish({
-      volumeRoot,
-      jobId: JOB_ID,
-      attemptId: ATTEMPT_ID,
-      expectedVolumeGeneration: GEN_1,
-      observedVolumeGeneration: GEN_1,
-      versionId: "ver-post-link",
-      relativePath: postLinkPath,
-      expectedSha256: postLinkSha,
-      expectedByteLength: postLinkBuf.byteLength,
+    const uniqueRecAtt1 = await reconcilePendingPublish({
+      volumeRoot, jobId: JOB_ID, attemptId: ATTEMPT_ID, expectedVolumeGeneration: GEN_1,
+      versionId: "ver-post-link", relativePath: uniquePath, expectedSha256: uniqueSha, expectedByteLength: uniqueBuf.byteLength,
     });
-    assert.equal(verifiedPostLink.status, "visible_verified");
-    assert.equal(verifiedPostLink.canSettleDelivered, true);
-    assert.equal(verifiedPostLink.autoReplayAllowed, false);
+    assert.equal(uniqueRecAtt1.status, "visible_verified");
+    assert.equal(uniqueRecAtt1.canSettleDelivered, true);
+    assert.equal(uniqueRecAtt1.autoReplayAllowed, false);
 
-    // 同 Attempt 显式重复调用幂等返回 already_published（不重计字节）并补齐 delivered 记录
-    const idempotentAfterCrash = await publishFrozenAssetOnce({
-      volumeRoot,
-      jobId: JOB_ID,
-      attemptId: ATTEMPT_ID,
-      volumeGeneration: GEN_1,
-      versionId: "ver-post-link",
-      relativePath: postLinkPath,
-      expectedSha256: postLinkSha,
-      expectedByteLength: postLinkBuf.byteLength,
-      source: { kind: "bytes", content: postLinkBuf },
+    const uniqueRecAtt2 = await reconcilePendingPublish({
+      volumeRoot, jobId: JOB_ID, attemptId: OTHER_ATTEMPT_ID, expectedVolumeGeneration: GEN_1,
+      versionId: "ver-post-link", relativePath: uniquePath, expectedSha256: uniqueSha, expectedByteLength: uniqueBuf.byteLength,
+    });
+    assert.equal(uniqueRecAtt2.canSettleDelivered, false);
+    assert.equal(uniqueRecAtt2.autoReplayAllowed, false);
+
+    const attemptsBeforeAtt2 = await readdir(layout.attemptsDir);
+    await assert.rejects(
+      publishFrozenAssetOnce({
+        volumeRoot, jobId: JOB_ID, attemptId: OTHER_ATTEMPT_ID, volumeGeneration: GEN_1,
+        versionId: "ver-post-link", relativePath: uniquePath, expectedSha256: uniqueSha,
+        expectedByteLength: uniqueBuf.byteLength, source: { kind: "bytes", content: uniqueBuf },
+        verifyBeforePublish: () => ({ ok: true }),
+      }),
+      (error: unknown) => error instanceof OnDemandPublishError && error.code === "TARGET_ATTEMPT_CONFLICT",
+    );
+    assert.deepEqual(await readdir(layout.attemptsDir), attemptsBeforeAtt2, "att2 被拒时不得污染 attempts/");
+    assert.equal((await readdir(layout.deliveredDir)).includes(`${sha256Hex(uniquePath)}.json`), false);
+
+    const idempotentAtt1 = await publishFrozenAssetOnce({
+      volumeRoot, jobId: JOB_ID, attemptId: ATTEMPT_ID, volumeGeneration: GEN_1,
+      versionId: "ver-post-link", relativePath: uniquePath, expectedSha256: uniqueSha,
+      expectedByteLength: uniqueBuf.byteLength, source: { kind: "bytes", content: uniqueBuf },
       verifyBeforePublish: () => ({ ok: true }),
     });
-    assert.equal(idempotentAfterCrash.status, "already_published");
-    assert.equal(idempotentAfterCrash.newlyPublished, false);
-    assert.equal(idempotentAfterCrash.countedBytes, 0);
+    assert.equal(idempotentAtt1.status, "already_published");
+    assert.equal(idempotentAtt1.countedBytes, 0);
+    assert.equal((await readdir(layout.deliveredDir)).includes(`${sha256Hex(uniquePath)}.json`), true);
+
+    // 3. 同时存在 att1 与 att2 两条意向且无 delivered/（att1 link 前崩溃，att2 link 后写 delivered 前崩溃）：
+    // 对账与发布对两者均无法唯一证明归属，必须返回 unknown / fail closed 且不补写 delivered/。
+    const ambPath = "project/crash/ambiguous-intents.json";
+    const ambText = "{\"ambiguous\":true}\n";
+    const ambBuf = Buffer.from(ambText, "utf8");
+    const ambSha = sha256Hex(ambBuf);
+    await runSigkillCrashChild({
+      scriptDir, volumeRoot, attemptId: ATTEMPT_ID, versionId: "ver-amb",
+      relativePath: ambPath, payloadText: ambText, crashPoint: "before_link",
+    });
+    await runSigkillCrashChild({
+      scriptDir, volumeRoot, attemptId: OTHER_ATTEMPT_ID, versionId: "ver-amb",
+      relativePath: ambPath, payloadText: ambText, crashPoint: "after_link",
+    });
+
+    for (const candidateAttempt of [ATTEMPT_ID, OTHER_ATTEMPT_ID]) {
+      const ambRec = await reconcilePendingPublish({
+        volumeRoot, jobId: JOB_ID, attemptId: candidateAttempt, expectedVolumeGeneration: GEN_1,
+        versionId: "ver-amb", relativePath: ambPath, expectedSha256: ambSha, expectedByteLength: ambBuf.byteLength,
+      });
+      assert.equal(ambRec.status, "unknown");
+      assert.equal(ambRec.reason, "provenance_ambiguous");
+      assert.equal(ambRec.canSettleDelivered, false);
+      assert.equal(ambRec.autoReplayAllowed, false);
+
+      await assert.rejects(
+        publishFrozenAssetOnce({
+          volumeRoot, jobId: JOB_ID, attemptId: candidateAttempt, volumeGeneration: GEN_1,
+          versionId: "ver-amb", relativePath: ambPath, expectedSha256: ambSha,
+          expectedByteLength: ambBuf.byteLength, source: { kind: "bytes", content: ambBuf },
+          verifyBeforePublish: () => ({ ok: true }),
+        }),
+        (error: unknown) => error instanceof OnDemandPublishError && error.code === "TARGET_PROVENANCE_UNVERIFIED",
+      );
+    }
+    assert.equal((await readdir(layout.deliveredDir)).includes(`${sha256Hex(ambPath)}.json`), false, "归属不明绝不得补写 delivered/");
   });
 });

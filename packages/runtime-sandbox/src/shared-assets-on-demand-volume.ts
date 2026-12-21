@@ -18,6 +18,7 @@ import {
   lstat,
   mkdir,
   open,
+  readdir,
   realpath,
   rmdir,
   unlink,
@@ -38,9 +39,10 @@ export const SHARED_ASSETS_PUBLISHED_SUBDIR = "published";
 export const SHARED_ASSETS_STAGING_SUBDIR = "staging";
 /** 宿主私有元数据目录名（与 `published` 同卷根兄弟目录，绝不可见于来宾）。 */
 export const SHARED_ASSETS_HOST_META_SUBDIR = "host-meta";
-/** 宿主私有卷归属与代际标记文件名（位于卷根下，来宾挂载 `published/` 不可见）。 */
+/** 宿主私有卷归属与代际标记文件名（位于 `host-meta/` 下，来宾挂载 `published/` 不可见）。 */
 export const SHARED_ASSETS_VOLUME_META_FILE = "volume-meta.json";
 const SHARED_ASSETS_CLAIMS_SUBDIR = "claims";
+const SHARED_ASSETS_ATTEMPTS_SUBDIR = "attempts";
 const SHARED_ASSETS_DELIVERED_SUBDIR = "delivered";
 const RESERVED_CATALOG_FILE = "catalog.json";
 const FORBIDDEN_HIDDEN_STAGING_DIR = ".staging";
@@ -81,6 +83,7 @@ export type OnDemandPublishErrorCode =
   | "INVALID_INPUT"
   | "INVALID_RELATIVE_PATH"
   | "VOLUME_LAYOUT_INVALID"
+  | "VOLUME_METADATA_MISSING"
   | "STAGING_INSIDE_GUEST_MOUNT"
   | "SYMLINK_TRAVERSAL_REJECTED"
   | "PATH_PREFIX_CONFLICT"
@@ -92,6 +95,7 @@ export type OnDemandPublishErrorCode =
   | "TARGET_CONTENT_CONFLICT"
   | "TARGET_VERSION_CONFLICT"
   | "TARGET_ATTEMPT_CONFLICT"
+  | "TARGET_PROVENANCE_UNVERIFIED"
   | "SOURCE_INVALID";
 
 export type PrePublishDenialReason =
@@ -126,6 +130,7 @@ export interface OnDemandVolumeLayout {
   stagingDir: string;
   hostMetaDir: string;
   claimsDir: string;
+  attemptsDir: string;
   deliveredDir: string;
   volumeMetaPath: string;
 }
@@ -133,8 +138,9 @@ export interface OnDemandVolumeLayout {
 export interface OnDemandVolumeMetadata {
   schema: number;
   jobId: string;
-  attemptId: string;
   volumeGeneration: string;
+  /** 可选：单 Attempt 专属卷可固定 attemptId；省略时为代际级卷，由 `attempts/` 与 `delivered/` 守卫 Attempt 归属。 */
+  attemptId?: string;
 }
 
 export interface VerifiedOnDemandVolumeLayout {
@@ -364,10 +370,13 @@ export type ReconcilePendingPublishResult =
       autoReplayAllowed: false;
       reason:
         | "volume_unaccessible"
+        | "volume_metadata_missing"
         | "volume_generation_unverified"
         | "volume_generation_mismatch"
         | "volume_ownership_mismatch"
         | "volume_layout_invalid"
+        | "provenance_missing"
+        | "provenance_ambiguous"
         | "io_error";
       volumeGeneration: string;
       relativePath: string;
@@ -542,8 +551,9 @@ export function resolveOnDemandVolumeLayout(volumeRoot: string): OnDemandVolumeL
     stagingDir: path.join(normalizedRoot, SHARED_ASSETS_STAGING_SUBDIR),
     hostMetaDir,
     claimsDir: path.join(hostMetaDir, SHARED_ASSETS_CLAIMS_SUBDIR),
+    attemptsDir: path.join(hostMetaDir, SHARED_ASSETS_ATTEMPTS_SUBDIR),
     deliveredDir: path.join(hostMetaDir, SHARED_ASSETS_DELIVERED_SUBDIR),
-    volumeMetaPath: path.join(normalizedRoot, SHARED_ASSETS_VOLUME_META_FILE),
+    volumeMetaPath: path.join(hostMetaDir, SHARED_ASSETS_VOLUME_META_FILE),
   };
 }
 
@@ -1063,40 +1073,37 @@ async function writeExclusiveJsonViaHardLink(
 
 function parseVolumeMetadata(raw: unknown): OnDemandVolumeMetadata {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "卷归属元数据格式非法");
+    failPublish("VOLUME_LAYOUT_INVALID", "卷归属元数据格式非法");
   }
   const obj = raw as Record<string, unknown>;
   if (
     obj.schema !== VOLUME_META_SCHEMA
-    || typeof obj.jobId !== "string"
-    || !UUID_RE.test(obj.jobId)
-    || typeof obj.attemptId !== "string"
-    || obj.attemptId.length === 0
-    || typeof obj.volumeGeneration !== "string"
-    || !UUID_RE.test(obj.volumeGeneration)
+    || typeof obj.jobId !== "string" || !UUID_RE.test(obj.jobId)
+    || typeof obj.volumeGeneration !== "string" || !UUID_RE.test(obj.volumeGeneration)
+    || (obj.attemptId !== undefined && (typeof obj.attemptId !== "string" || obj.attemptId.length === 0))
   ) {
-    throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "卷归属元数据缺少合法的 jobId / attemptId / volumeGeneration");
+    failPublish("VOLUME_LAYOUT_INVALID", "卷归属元数据缺少合法的 jobId / volumeGeneration");
   }
   return {
     schema: VOLUME_META_SCHEMA,
     jobId: obj.jobId.toLowerCase(),
-    attemptId: obj.attemptId,
     volumeGeneration: obj.volumeGeneration.toLowerCase(),
+    ...(obj.attemptId !== undefined ? { attemptId: obj.attemptId } : {}),
   };
 }
 
 /**
- * 在本地卷根初始化分离目录布局（`published/`、`staging/`、`host-meta/`）并写入宿主私有卷代际元数据。
+ * 在本地卷根初始化分离目录布局（`published/`、`staging/`、`host-meta/`）并写入宿主私有卷代际元数据 `host-meta/volume-meta.json`。
  * 绝不把任何宿主元数据写入 `published/`。
  */
 export async function initializeOnDemandVolumeLayout(input: {
   volumeRoot: string;
   jobId: string;
-  attemptId: string;
+  attemptId?: string;
   volumeGeneration: string;
 }): Promise<OnDemandVolumeLayout> {
   const canonicalJobId = assertUuid(input.jobId, "jobId");
-  const attemptId = assertSafeIdentifier(input.attemptId, "attemptId");
+  const attemptId = input.attemptId !== undefined ? assertSafeIdentifier(input.attemptId, "attemptId") : undefined;
   const canonicalGeneration = assertUuid(input.volumeGeneration, "volumeGeneration");
   const requestedRoot = assertAbsoluteHostPath(input.volumeRoot, "volumeRoot", false);
 
@@ -1104,7 +1111,7 @@ export async function initializeOnDemandVolumeLayout(input: {
   if (!rootStats) {
     await mkdir(requestedRoot, { recursive: true, mode: 0o755 });
   } else if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
-    throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "卷根目录必须是真实目录，不得为符号链接或文件");
+    failPublish("VOLUME_LAYOUT_INVALID", "卷根目录必须是真实目录，不得为符号链接或文件");
   }
   const realRoot = await realpath(requestedRoot);
   const layout = resolveOnDemandVolumeLayout(realRoot);
@@ -1113,75 +1120,71 @@ export async function initializeOnDemandVolumeLayout(input: {
   const stagingStats = await ensureRealDirectory(layout.stagingDir, 0o700, SHARED_ASSETS_STAGING_SUBDIR);
   await ensureRealDirectory(layout.hostMetaDir, 0o700, SHARED_ASSETS_HOST_META_SUBDIR);
   await ensureRealDirectory(layout.claimsDir, 0o700, SHARED_ASSETS_CLAIMS_SUBDIR);
+  await ensureRealDirectory(layout.attemptsDir, 0o700, SHARED_ASSETS_ATTEMPTS_SUBDIR);
   await ensureRealDirectory(layout.deliveredDir, 0o700, SHARED_ASSETS_DELIVERED_SUBDIR);
 
   if (publishedStats.dev !== stagingStats.dev) {
-    throw new OnDemandPublishError(
-      "VOLUME_LAYOUT_INVALID",
-      "published/ 与 staging/ 不在同一文件系统上，无法保证硬链接原子发布",
-    );
+    failPublish("VOLUME_LAYOUT_INVALID", "published/ 与 staging/ 不在同一文件系统上，无法保证硬链接原子发布");
   }
   if (publishedStats.ino === stagingStats.ino) {
-    throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "published/ 与 staging/ 不得指向同一目录 inode");
+    failPublish("VOLUME_LAYOUT_INVALID", "published/ 与 staging/ 不得指向同一目录 inode");
   }
   if (await lstatOrNull(path.join(layout.publishedDir, FORBIDDEN_HIDDEN_STAGING_DIR))) {
-    throw new OnDemandPublishError(
-      "STAGING_INSIDE_GUEST_MOUNT",
-      "检测到 published/.staging 隐藏暂存目录，拒绝初始化按需卷布局",
-    );
+    failPublish("STAGING_INSIDE_GUEST_MOUNT", "检测到 published/.staging 隐藏暂存目录，拒绝初始化按需卷布局");
   }
 
   const desiredMeta: OnDemandVolumeMetadata = {
     schema: VOLUME_META_SCHEMA,
     jobId: canonicalJobId,
-    attemptId,
     volumeGeneration: canonicalGeneration,
+    ...(attemptId !== undefined ? { attemptId } : {}),
   };
   const writeStatus = await writeExclusiveJsonViaHardLink(layout.stagingDir, layout.volumeMetaPath, desiredMeta);
   if (writeStatus === "exists") {
     const existing = parseVolumeMetadata(await readJsonWithoutSymlink<unknown>(layout.volumeMetaPath));
     if (existing.volumeGeneration !== canonicalGeneration) {
-      throw new OnDemandPublishError("VOLUME_GENERATION_MISMATCH", "卷根已绑定其他代际，禁止复用旧代或异代卷");
+      failPublish("VOLUME_GENERATION_MISMATCH", "卷根已绑定其他代际，禁止复用旧代或异代卷");
     }
     if (existing.jobId !== canonicalJobId || existing.attemptId !== attemptId) {
-      throw new OnDemandPublishError("VOLUME_OWNERSHIP_MISMATCH", "卷根已绑定其他 Job 或 Attempt，拒绝复用");
+      failPublish("VOLUME_OWNERSHIP_MISMATCH", "卷根已绑定其他 Job 或 Attempt，拒绝复用");
     }
   }
   return layout;
 }
 
-/** 核验磁盘上卷根的 `published/` 与 `staging/` 隔离布局、同文件系统约束及宿主私有元数据。 */
+/** 核验磁盘上卷根的 `published/` 与 `staging/` 隔离布局、同文件系统约束及宿主私有 `host-meta/volume-meta.json`。 */
 export async function verifyOnDemandVolumeLayoutOnDisk(volumeRoot: string): Promise<VerifiedOnDemandVolumeLayout> {
   const requestedRoot = assertAbsoluteHostPath(volumeRoot, "volumeRoot", false);
   const rootLstat = await lstatOrNull(requestedRoot);
   if (!rootLstat || rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
-    throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "卷根目录不存在或不是真实目录");
+    failPublish("VOLUME_LAYOUT_INVALID", "卷根目录不存在或不是真实目录");
   }
   const realRoot = await realpath(requestedRoot);
   const layout = resolveOnDemandVolumeLayout(realRoot);
 
   const publishedStats = await lstatOrNull(layout.publishedDir);
   if (!publishedStats || publishedStats.isSymbolicLink() || !publishedStats.isDirectory()) {
-    throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "缺少真实的 published/ 发布子树目录");
+    failPublish("VOLUME_LAYOUT_INVALID", "缺少真实的 published/ 发布子树目录");
   }
   const stagingStats = await lstatOrNull(layout.stagingDir);
   if (!stagingStats || stagingStats.isSymbolicLink() || !stagingStats.isDirectory()) {
-    throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "缺少真实的 staging/ 宿主私有暂存目录");
+    failPublish("VOLUME_LAYOUT_INVALID", "缺少真实的 staging/ 宿主私有暂存目录");
   }
   if (publishedStats.dev !== stagingStats.dev) {
-    throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "published/ 与 staging/ 不在同一文件系统，无法原子硬链接发布");
+    failPublish("VOLUME_LAYOUT_INVALID", "published/ 与 staging/ 不在同一文件系统，无法原子硬链接发布");
   }
   if (publishedStats.ino === stagingStats.ino) {
-    throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "published/ 与 staging/ 指向同一 inode");
+    failPublish("VOLUME_LAYOUT_INVALID", "published/ 与 staging/ 指向同一 inode");
   }
   if (await lstatOrNull(path.join(layout.publishedDir, FORBIDDEN_HIDDEN_STAGING_DIR))) {
-    throw new OnDemandPublishError(
-      "STAGING_INSIDE_GUEST_MOUNT",
-      "检测到发布子树内存在禁止的 .staging 目录，拒绝继续发布",
-    );
+    failPublish("STAGING_INSIDE_GUEST_MOUNT", "检测到发布子树内存在禁止的 .staging 目录，拒绝继续发布");
+  }
+  const hostMetaStats = await lstatOrNull(layout.hostMetaDir);
+  if (hostMetaStats && (hostMetaStats.isSymbolicLink() || !hostMetaStats.isDirectory())) {
+    failPublish("VOLUME_LAYOUT_INVALID", "host-meta/ 必须是真实目录，不得为符号链接或普通文件");
   }
 
-  const rawMeta = await readJsonWithoutSymlink<unknown>(layout.volumeMetaPath);
+  const rawMeta = hostMetaStats ? await readJsonWithoutSymlink<unknown>(layout.volumeMetaPath) : null;
   const metadata = rawMeta === null ? null : parseVolumeMetadata(rawMeta);
   return { layout, deviceId: publishedStats.dev, metadata };
 }
@@ -1416,8 +1419,34 @@ function claimPathFor(layout: OnDemandVolumeLayout, relativePath: string): strin
   return path.join(layout.claimsDir, `${targetKeyHash(relativePath)}.json`);
 }
 
+function attemptIntentPathFor(layout: OnDemandVolumeLayout, relativePath: string, attemptId: string): string {
+  const attemptHash = createHash("sha256").update(attemptId, "utf8").digest("hex");
+  return path.join(layout.attemptsDir, `${targetKeyHash(relativePath)}--${attemptHash}.json`);
+}
+
 function deliveredPathFor(layout: OnDemandVolumeLayout, relativePath: string): string {
   return path.join(layout.deliveredDir, `${targetKeyHash(relativePath)}.json`);
+}
+
+async function listAttemptIntentsForPath(
+  layout: OnDemandVolumeLayout,
+  relativePath: string,
+): Promise<DeliveredAttemptRecord[]> {
+  const dirStats = await lstatOrNull(layout.attemptsDir);
+  if (!dirStats) return [];
+  if (dirStats.isSymbolicLink() || !dirStats.isDirectory()) {
+    failPublish("VOLUME_LAYOUT_INVALID", "host-meta/attempts/ 必须是真实目录，不得为符号链接或文件");
+  }
+  const prefix = `${targetKeyHash(relativePath)}--`;
+  const names = (await readdir(layout.attemptsDir)).filter((name) => name.startsWith(prefix) && name.endsWith(".json")).sort();
+  const records: DeliveredAttemptRecord[] = [];
+  for (const name of names) {
+    const raw = await readJsonWithoutSymlink<unknown>(path.join(layout.attemptsDir, name));
+    const parsed = parseDeliveredRecord(raw);
+    if (!parsed) failPublish("VOLUME_LAYOUT_INVALID", "宿主私有 Attempt 提交意向记录损坏，拒绝信任");
+    records.push(parsed);
+  }
+  return records;
 }
 
 const inProcessTargetQueues = new Map<string, Promise<void>>();
@@ -1548,13 +1577,14 @@ export async function publishFrozenAssetOnceWithHooksForTests(
   const verifiedLayout = await verifyOnDemandVolumeLayoutOnDisk(input.volumeRoot);
   const { layout, metadata } = verifiedLayout;
 
-  if (metadata) {
-    if (metadata.volumeGeneration !== canonicalGeneration) {
-      failPublish("VOLUME_GENERATION_MISMATCH", "卷根代际与本次交付预期卷代际不一致，拒绝向旧代或新代卷写入");
-    }
-    if (metadata.jobId !== canonicalJobId || metadata.attemptId !== attemptId) {
-      failPublish("VOLUME_OWNERSHIP_MISMATCH", "卷根归属的 Job 或 Attempt 与本次交付不符");
-    }
+  if (!metadata) {
+    failPublish("VOLUME_METADATA_MISSING", "缺少宿主私有卷代际元数据 host-meta/volume-meta.json，拒绝发布");
+  }
+  if (metadata.volumeGeneration !== canonicalGeneration) {
+    failPublish("VOLUME_GENERATION_MISMATCH", "卷根代际与本次交付预期卷代际不一致，拒绝向旧代或新代卷写入");
+  }
+  if (metadata.jobId !== canonicalJobId || (metadata.attemptId !== undefined && metadata.attemptId !== attemptId)) {
+    failPublish("VOLUME_OWNERSHIP_MISMATCH", "卷根归属的 Job 或 Attempt 与本次交付不符");
   }
 
   // 只读预检已有目录与目标，不提前 mkdir，保证任何前置/复核失败都在 published/ 留下零残留。
@@ -1619,68 +1649,93 @@ export async function publishFrozenAssetOnceWithHooksForTests(
       }
     };
 
-    const runPublishSection = async (): Promise<PublishFrozenAssetOnceResult> => {
-      await ensureRealDirectory(layout.hostMetaDir, 0o700, SHARED_ASSETS_HOST_META_SUBDIR);
-      await ensureRealDirectory(layout.claimsDir, 0o700, SHARED_ASSETS_CLAIMS_SUBDIR);
-      await ensureRealDirectory(layout.deliveredDir, 0o700, SHARED_ASSETS_DELIVERED_SUBDIR);
-      const claimPath = claimPathFor(layout, relativePath);
-      const deliveredPath = deliveredPathFor(layout, relativePath);
-      const targetPath = path.join(layout.publishedDir, ...relativePath.split("/"));
+    const verifyExistingTargetProvenance = async (
+      targetPath: string,
+      claimPath: string,
+      deliveredPath: string,
+    ): Promise<PublishFrozenAssetOnceResult> => {
+      // 严禁对无原始可信归属的既有文件补造 claims/、attempts/ 或 delivered/。
+      const rawExistingClaim = await readJsonWithoutSymlink<unknown>(claimPath);
+      if (rawExistingClaim === null) {
+        failPublish("TARGET_PROVENANCE_UNVERIFIED", `目标路径 ${relativePath} 缺少原始版本归属记录，禁止仅凭字节补造凭证`);
+      }
+      const existingClaim = parseClaimRecord(rawExistingClaim);
+      if (!existingClaim) failPublish("VOLUME_LAYOUT_INVALID", "宿主私有版本归属记录损坏，拒绝覆盖");
+      assertClaimMatchesOrThrow(existingClaim, expectedClaim);
 
-      // 写入新 claim 前先核查目标是否已存在，避免为既有异内容冲突路径写出脏 claim。
-      await precheckExistingPublishedPath(layout.publishedDir, relativePath);
-      const preExistingTarget = await lstatOrNull(targetPath);
-      if (preExistingTarget) {
-        const rawExistingClaim = await readJsonWithoutSymlink<unknown>(claimPath);
-        if (rawExistingClaim !== null) {
-          const existingClaim = parseClaimRecord(rawExistingClaim);
-          if (!existingClaim) failPublish("VOLUME_LAYOUT_INVALID", "宿主私有版本归属记录损坏，拒绝覆盖");
-          assertClaimMatchesOrThrow(existingClaim, expectedClaim);
-        }
-        const rawExistingDelivered = await readJsonWithoutSymlink<unknown>(deliveredPath);
-        if (rawExistingDelivered !== null) {
-          const existingDelivered = parseDeliveredRecord(rawExistingDelivered);
-          if (!existingDelivered) failPublish("VOLUME_LAYOUT_INVALID", "宿主私有交付归属记录损坏，拒绝覆盖");
-          assertDeliveredMatchesOrThrow(existingDelivered, expectedDelivered);
-        }
+      const rawExistingDelivered = await readJsonWithoutSymlink<unknown>(deliveredPath);
+      if (rawExistingDelivered !== null) {
+        const existingDelivered = parseDeliveredRecord(rawExistingDelivered);
+        if (!existingDelivered) failPublish("VOLUME_LAYOUT_INVALID", "宿主私有交付归属记录损坏，拒绝覆盖");
+        assertDeliveredMatchesOrThrow(existingDelivered, expectedDelivered);
         const observed = await hashRegularFileNoFollow(targetPath);
         if (observed.byteLength !== expectedByteLength || observed.sha256 !== expectedSha256) {
           failPublish("TARGET_CONTENT_CONFLICT", `目标路径 ${relativePath} 已存在不同内容，不可覆盖发布已拒绝`);
         }
-        if (rawExistingClaim === null) {
-          const claimStatus = await writeExclusiveJsonViaHardLink(layout.stagingDir, claimPath, expectedClaim);
-          if (claimStatus === "exists") {
-            const racedClaim = parseClaimRecord(await readJsonWithoutSymlink<unknown>(claimPath));
-            if (!racedClaim) failPublish("VOLUME_LAYOUT_INVALID", "宿主私有版本归属记录损坏，拒绝覆盖");
-            assertClaimMatchesOrThrow(racedClaim, expectedClaim);
-          }
+      } else {
+        // 写 delivered/ 前崩溃恢复：仅当磁盘上已有且仅有本 attemptId 一条合法意向记录且字节吻合时才允许补落 delivered/。
+        const intents = await listAttemptIntentsForPath(layout, relativePath);
+        if (intents.length === 0) {
+          failPublish("TARGET_PROVENANCE_UNVERIFIED", `目标路径 ${relativePath} 缺少原始 Attempt 归属记录，拒绝补造 delivered`);
+        }
+        if (intents.length > 1) {
+          failPublish("TARGET_PROVENANCE_UNVERIFIED", `目标路径 ${relativePath} 存在多条未落账 Attempt 意向，无法唯一证明归属`);
+        }
+        assertDeliveredMatchesOrThrow(intents[0]!, expectedDelivered);
+        const observed = await hashRegularFileNoFollow(targetPath);
+        if (observed.byteLength !== expectedByteLength || observed.sha256 !== expectedSha256) {
+          failPublish("TARGET_CONTENT_CONFLICT", `目标路径 ${relativePath} 已存在不同内容，不可覆盖发布已拒绝`);
         }
         await recordOrVerifyDelivered(deliveredPath);
-        return {
-          status: "already_published",
-          newlyPublished: false,
-          countedBytes: 0,
-          relativePath,
-          guestReadPath: `${mountPath}/${relativePath}`,
-          publishedPath: targetPath,
-          versionId,
-          sha256: expectedSha256,
-          byteLength: expectedByteLength,
-          volumeGeneration: canonicalGeneration,
-          attemptId,
-        };
+      }
+
+      return {
+        status: "already_published",
+        newlyPublished: false,
+        countedBytes: 0,
+        relativePath,
+        guestReadPath: `${mountPath}/${relativePath}`,
+        publishedPath: targetPath,
+        versionId,
+        sha256: expectedSha256,
+        byteLength: expectedByteLength,
+        volumeGeneration: canonicalGeneration,
+        attemptId,
+      };
+    };
+
+    const runPublishSection = async (): Promise<PublishFrozenAssetOnceResult> => {
+      await ensureRealDirectory(layout.hostMetaDir, 0o700, SHARED_ASSETS_HOST_META_SUBDIR);
+      await ensureRealDirectory(layout.claimsDir, 0o700, SHARED_ASSETS_CLAIMS_SUBDIR);
+      await ensureRealDirectory(layout.attemptsDir, 0o700, SHARED_ASSETS_ATTEMPTS_SUBDIR);
+      await ensureRealDirectory(layout.deliveredDir, 0o700, SHARED_ASSETS_DELIVERED_SUBDIR);
+      const claimPath = claimPathFor(layout, relativePath);
+      const attemptPath = attemptIntentPathFor(layout, relativePath, attemptId);
+      const deliveredPath = deliveredPathFor(layout, relativePath);
+      const targetPath = path.join(layout.publishedDir, ...relativePath.split("/"));
+
+      // 写入新 claim/attempt 前先核查目标是否已存在，严禁对无原始归属的既有文件补写任何记录。
+      await precheckExistingPublishedPath(layout.publishedDir, relativePath);
+      if (await lstatOrNull(targetPath)) {
+        return await verifyExistingTargetProvenance(targetPath, claimPath, deliveredPath);
       }
 
       let createdDirs: string[] = [];
       let targetConfirmedMatching = false;
 
       try {
-        // 原子写入或核对不可变代际内版本归属记录；一经落盘永不在 catch 中删除，防止并发失败误删。
+        // link() 前原子写入不可变代际版本绑定 claims/ 与本 Attempt 提交意向 attempts/；一经落盘永不删除。
         const claimWrite = await writeExclusiveJsonViaHardLink(layout.stagingDir, claimPath, expectedClaim);
         if (claimWrite === "exists") {
           const existingClaim = parseClaimRecord(await readJsonWithoutSymlink<unknown>(claimPath));
           if (!existingClaim) failPublish("VOLUME_LAYOUT_INVALID", "宿主私有版本归属记录损坏，拒绝覆盖");
           assertClaimMatchesOrThrow(existingClaim, expectedClaim);
+        }
+        const attemptWrite = await writeExclusiveJsonViaHardLink(layout.stagingDir, attemptPath, expectedDelivered);
+        if (attemptWrite === "exists") {
+          const existingAttempt = parseDeliveredRecord(await readJsonWithoutSymlink<unknown>(attemptPath));
+          if (!existingAttempt) failPublish("VOLUME_LAYOUT_INVALID", "宿主私有 Attempt 意向记录损坏，拒绝覆盖");
+          assertDeliveredMatchesOrThrow(existingAttempt, expectedDelivered);
         }
 
         let ensured = await ensurePublishedParentDirectories(layout.publishedDir, relativePath);
@@ -1692,7 +1747,6 @@ export async function publishFrozenAssetOnceWithHooksForTests(
             await linkFn(stagingPath, targetPath);
           } catch (firstLinkError) {
             if (errnoCode(firstLinkError) !== "ENOENT") throw firstLinkError;
-            // 若跨进程并发失败方刚回滚了空父目录，重建父目录并重试硬链接一次。
             ensured = await ensurePublishedParentDirectories(layout.publishedDir, relativePath);
             createdDirs = ensured.createdDirs;
             await linkFn(stagingPath, targetPath);
@@ -1717,46 +1771,16 @@ export async function publishFrozenAssetOnceWithHooksForTests(
           if (errnoCode(error) !== "EEXIST") throw error;
 
           const existingStats = await lstat(targetPath);
-          if (existingStats.isSymbolicLink()) {
-            failPublish("SYMLINK_TRAVERSAL_REJECTED", "目标发布路径已存在符号链接，拒绝覆盖");
-          }
-          if (existingStats.isDirectory()) {
-            failPublish("PATH_PREFIX_CONFLICT", `路径前缀冲突：${relativePath} 已作为目录存在`);
-          }
-          if (!existingStats.isFile()) {
-            failPublish("TARGET_CONTENT_CONFLICT", `目标发布路径 ${relativePath} 不是普通文件`);
-          }
+          if (existingStats.isSymbolicLink()) failPublish("SYMLINK_TRAVERSAL_REJECTED", "目标发布路径已存在符号链接，拒绝覆盖");
+          if (existingStats.isDirectory()) failPublish("PATH_PREFIX_CONFLICT", `路径前缀冲突：${relativePath} 已作为目录存在`);
+          if (!existingStats.isFile()) failPublish("TARGET_CONTENT_CONFLICT", `目标发布路径 ${relativePath} 不是普通文件`);
 
-          const rawExistingDelivered = await readJsonWithoutSymlink<unknown>(deliveredPath);
-          if (rawExistingDelivered !== null) {
-            const existingDelivered = parseDeliveredRecord(rawExistingDelivered);
-            if (!existingDelivered) failPublish("VOLUME_LAYOUT_INVALID", "宿主私有交付归属记录损坏，拒绝覆盖");
-            assertDeliveredMatchesOrThrow(existingDelivered, expectedDelivered);
-          }
-
-          const observed = await hashRegularFileNoFollow(targetPath);
-          if (observed.byteLength !== expectedByteLength || observed.sha256 !== expectedSha256) {
-            failPublish("TARGET_CONTENT_CONFLICT", `目标路径 ${relativePath} 已存在不同内容，不可覆盖发布已拒绝`);
-          }
-
+          const verified = await verifyExistingTargetProvenance(targetPath, claimPath, deliveredPath);
           targetConfirmedMatching = true;
-          return {
-            status: "already_published",
-            newlyPublished: false,
-            countedBytes: 0,
-            relativePath,
-            guestReadPath: `${mountPath}/${relativePath}`,
-            publishedPath: targetPath,
-            versionId,
-            sha256: expectedSha256,
-            byteLength: expectedByteLength,
-            volumeGeneration: canonicalGeneration,
-            attemptId,
-          };
+          return verified;
         }
       } catch (error) {
-        // 永不删除已原子创建的 claims/ 与 delivered/ 归属记录；仅尝试回滚自身新建的空父目录
-        //（rmdir 仅在目录严格为空时生效，对并发成功方已链接的文件天然安全）。
+        // 永不删除已原子创建的 claims/、attempts/ 与 delivered/ 归属记录；仅安全尝试 rmdir 空父目录。
         if (!targetConfirmedMatching && createdDirs.length > 0) {
           await rollbackEmptyDirectories(createdDirs);
         }
@@ -1826,6 +1850,8 @@ export async function reconcilePendingPublish(
   }
 
   const { layout, metadata } = verifiedLayout;
+  if (!metadata) return unknown("volume_metadata_missing");
+
   const observedExternalGeneration = typeof input.observedVolumeGeneration === "string"
     && UUID_RE.test(input.observedVolumeGeneration)
     ? input.observedVolumeGeneration.toLowerCase()
@@ -1834,13 +1860,13 @@ export async function reconcilePendingPublish(
   if (input.observedVolumeGeneration !== undefined && input.observedVolumeGeneration !== null && !observedExternalGeneration) {
     return unknown("volume_generation_unverified");
   }
-  if (metadata && observedExternalGeneration && metadata.volumeGeneration !== observedExternalGeneration) {
+  if (observedExternalGeneration && metadata.volumeGeneration !== observedExternalGeneration) {
     return unknown("volume_generation_mismatch", metadata.volumeGeneration);
   }
-  const authoritativeGeneration = metadata?.volumeGeneration ?? observedExternalGeneration;
-  if (!authoritativeGeneration) return unknown("volume_generation_unverified");
-  if (authoritativeGeneration !== canonicalGeneration) return unknown("volume_generation_mismatch", authoritativeGeneration);
-  if (metadata && (metadata.jobId !== canonicalJobId || metadata.attemptId !== attemptId)) {
+  if (metadata.volumeGeneration !== canonicalGeneration) {
+    return unknown("volume_generation_mismatch", metadata.volumeGeneration);
+  }
+  if (metadata.jobId !== canonicalJobId || (metadata.attemptId !== undefined && metadata.attemptId !== attemptId)) {
     return unknown("volume_ownership_mismatch");
   }
 
@@ -1873,37 +1899,59 @@ export async function reconcilePendingPublish(
       return mismatch("sha256_mismatch", { observedByteLength: observed.byteLength, observedSha256: observed.sha256 });
     }
 
+    // 严禁仅凭字节一致放行结算：必须存在原始可信 claims/，且存在匹配 delivered/ 或唯一匹配的 attempts/ 意向记录。
     const rawClaim = await readJsonWithoutSymlink<unknown>(claimPathFor(layout, relativePath));
-    if (rawClaim !== null) {
-      const claim = parseClaimRecord(rawClaim);
-      if (!claim) return unknown("volume_layout_invalid");
-      if (claim.volumeGeneration !== canonicalGeneration) return unknown("volume_generation_mismatch", claim.volumeGeneration);
-      if (claim.jobId !== canonicalJobId) return unknown("volume_ownership_mismatch");
-      if (claim.versionId !== versionId) {
-        return mismatch("version_mismatch", {
-          observedByteLength: observed.byteLength, observedSha256: observed.sha256, observedVersionId: claim.versionId,
+    if (rawClaim === null) return unknown("provenance_missing");
+    const claim = parseClaimRecord(rawClaim);
+    if (!claim) return unknown("volume_layout_invalid");
+    if (claim.volumeGeneration !== canonicalGeneration) return unknown("volume_generation_mismatch", claim.volumeGeneration);
+    if (claim.jobId !== canonicalJobId) return unknown("volume_ownership_mismatch");
+    if (claim.versionId !== versionId) {
+      return mismatch("version_mismatch", {
+        observedByteLength: observed.byteLength, observedSha256: observed.sha256, observedVersionId: claim.versionId,
+      });
+    }
+    if (claim.byteLength !== expectedByteLength) {
+      return mismatch("byte_length_mismatch", { observedByteLength: observed.byteLength, observedSha256: observed.sha256 });
+    }
+    if (claim.sha256 !== expectedSha256) {
+      return mismatch("sha256_mismatch", { observedByteLength: observed.byteLength, observedSha256: observed.sha256 });
+    }
+
+    const checkAttemptRecord = (record: DeliveredAttemptRecord): ReconcilePendingPublishResult | null => {
+      if (record.volumeGeneration !== canonicalGeneration) return unknown("volume_generation_mismatch", record.volumeGeneration);
+      if (record.jobId !== canonicalJobId) return unknown("volume_ownership_mismatch");
+      if (record.attemptId !== attemptId) {
+        return mismatch("attempt_mismatch", {
+          observedByteLength: observed.byteLength, observedSha256: observed.sha256, observedVersionId: record.versionId,
         });
       }
-    }
+      if (record.versionId !== versionId) {
+        return mismatch("version_mismatch", {
+          observedByteLength: observed.byteLength, observedSha256: observed.sha256, observedVersionId: record.versionId,
+        });
+      }
+      if (record.byteLength !== expectedByteLength) {
+        return mismatch("byte_length_mismatch", { observedByteLength: observed.byteLength, observedSha256: observed.sha256 });
+      }
+      if (record.sha256 !== expectedSha256) {
+        return mismatch("sha256_mismatch", { observedByteLength: observed.byteLength, observedSha256: observed.sha256 });
+      }
+      return null;
+    };
 
     const rawDelivered = await readJsonWithoutSymlink<unknown>(deliveredPathFor(layout, relativePath));
     if (rawDelivered !== null) {
       const delivered = parseDeliveredRecord(rawDelivered);
       if (!delivered) return unknown("volume_layout_invalid");
-      if (delivered.volumeGeneration !== canonicalGeneration) {
-        return unknown("volume_generation_mismatch", delivered.volumeGeneration);
-      }
-      if (delivered.jobId !== canonicalJobId) return unknown("volume_ownership_mismatch");
-      if (delivered.attemptId !== attemptId) {
-        return mismatch("attempt_mismatch", {
-          observedByteLength: observed.byteLength, observedSha256: observed.sha256, observedVersionId: delivered.versionId,
-        });
-      }
-      if (delivered.versionId !== versionId) {
-        return mismatch("version_mismatch", {
-          observedByteLength: observed.byteLength, observedSha256: observed.sha256, observedVersionId: delivered.versionId,
-        });
-      }
+      const problem = checkAttemptRecord(delivered);
+      if (problem) return problem;
+    } else {
+      const intents = await listAttemptIntentsForPath(layout, relativePath);
+      if (intents.length === 0) return unknown("provenance_missing");
+      if (intents.length > 1) return unknown("provenance_ambiguous");
+      const problem = checkAttemptRecord(intents[0]!);
+      if (problem) return problem;
     }
 
     return {
@@ -1919,7 +1967,10 @@ export async function reconcilePendingPublish(
       observedSha256: observed.sha256,
     };
   } catch (error) {
-    if (error instanceof OnDemandPublishError && error.code === "SYMLINK_TRAVERSAL_REJECTED") {
+    if (
+      error instanceof OnDemandPublishError
+      && (error.code === "SYMLINK_TRAVERSAL_REJECTED" || error.code === "VOLUME_LAYOUT_INVALID")
+    ) {
       return unknown("volume_layout_invalid");
     }
     return unknown("io_error");
