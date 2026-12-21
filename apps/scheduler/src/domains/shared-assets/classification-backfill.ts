@@ -11,7 +11,7 @@ async function observe(row: Record<string, unknown>, signal: AbortSignal): Promi
   await withVerifiedAssetRead({
     uri: String(row.blob_uri), size, sha256: String(row.content_sha256), operation: "backfill", signal,
   }, async (result) => {
-    if ("prefix" in result) observed = await inspectAsset(result.prefix);
+    if ("prefix" in result) observed = await inspectAsset(result.prefix, signal);
   });
   return observed;
 }

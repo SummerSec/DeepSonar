@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AssetClassificationChanges, assetDomains, assetFacets, assetKinds, assetPlatforms } from "@deepsonar/shared-types";
+import { AssetClassificationChanges, assetDomains, assetEvidenceCodes, assetFacets, assetFormats, assetKinds, assetPlatforms } from "@deepsonar/shared-types";
 
 const VersionGuard = z.object({
   expected_version: z.number().int().min(1),
@@ -33,7 +33,12 @@ const detail = {
   type: "object", required: [...classification.required, "rule_revision", "observations", "corrections"],
   properties: {
     ...classification.properties, rule_revision: { type: "integer", minimum: 0 }, corrections: changes,
-    observations: { type: "object", properties: { ...facets, format: { type: "string" }, evidence: { type: "string" } } },
+    observations: {
+      type: "object", required: [...assetFacets, "format", "evidence"],
+      properties: {
+        ...facets, format: { type: "string", enum: assetFormats }, evidence: { type: "string", enum: assetEvidenceCodes },
+      },
+    },
   },
 };
 const versionFields = {
