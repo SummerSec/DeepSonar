@@ -540,6 +540,44 @@ jobs:
         run: pnpm ci:unit:credential-compatibility
       - name: Runtime sandbox semantic tool unit
         run: pnpm ci:unit:runtime-sandbox
+      - name: Shared assets real kind/Kubernetes published-subtree isolation
+        run: |
+          set -euo pipefail
+          bin_dir="$RUNNER_TEMP/deepsonar-k8s-bin"
+          mkdir -p "$bin_dir"
+          sh agent-harness/fetch-verified.sh \
+            "https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64" \
+            "$bin_dir/kind" \
+            "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d" \
+            3 10
+          chmod +x "$bin_dir/kind"
+          if ! command -v kubectl >/dev/null 2>&1; then
+            sh agent-harness/fetch-verified.sh \
+              "https://dl.k8s.io/release/v1.38.0/bin/linux/amd64/kubectl" \
+              "$bin_dir/kubectl" \
+              "1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd" \
+              3 10
+            chmod +x "$bin_dir/kubectl"
+          fi
+          export PATH="$bin_dir:$PATH"
+          cluster_name="deepsonar-assets-ci"
+          kubeconfig="$RUNNER_TEMP/kind-shared-assets.kubeconfig"
+          cleanup() {
+            kind delete cluster --name "$cluster_name" >/dev/null 2>&1 || true
+            rm -f "$kubeconfig"
+          }
+          trap cleanup EXIT
+          kind create cluster \
+            --name "$cluster_name" \
+            --image "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5" \
+            --kubeconfig "$kubeconfig" \
+            --wait 120s
+          export KUBECONFIG="$kubeconfig"
+          for attempt in $(seq 1 30); do
+            if kubectl get storageclass -o name | grep -q .; then break; fi
+            sleep 2
+          done
+          RUN_K8S_SHARED_ASSETS_TEST=1 pnpm ci:integration:shared-assets-k8s
       - name: Controlled first-attempt isolation probe
         if: github.event_name == 'workflow_dispatch' && inputs.isolation_probe && github.run_attempt == 1
         run: |

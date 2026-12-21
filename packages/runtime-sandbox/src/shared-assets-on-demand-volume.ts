@@ -741,13 +741,31 @@ function readDockerMountSubpath(mount: Record<string, unknown>): string | undefi
   return undefined;
 }
 
+function readHostConfigDockerVolumeSubpath(hostConfig: unknown, volumeName: string, target: string): string | undefined {
+  if (!hostConfig || typeof hostConfig !== "object" || Array.isArray(hostConfig)) return undefined;
+  const raw = (hostConfig as Record<string, unknown>).Mounts;
+  if (!Array.isArray(raw)) return undefined;
+  const related = raw
+    .filter((e): e is Record<string, unknown> => Boolean(e) && typeof e === "object")
+    .filter((e) => e.Target === target || (e.Type === "volume" && e.Source === volumeName));
+  if (related.length !== 1) return undefined;
+  const entry = related[0]!;
+  if (entry.Type !== "volume" || entry.Source !== volumeName || entry.Target !== target || entry.ReadOnly !== true) {
+    return undefined;
+  }
+  const opts = entry.VolumeOptions;
+  return opts && typeof opts === "object" && !Array.isArray(opts) && typeof (opts as Record<string, unknown>).Subpath === "string"
+    ? ((opts as Record<string, unknown>).Subpath as string)
+    : undefined;
+}
+
 /**
  * 断言 Docker 容器 inspect 的 Mounts 列表严格满足发布子树只读隔离：
  * - 目标挂载点唯一、只读且仅暴露 `published/`；
  * - 容器内其他任意挂载点均不得暴露卷根或宿主 `staging/`。
  */
 export function assertDockerOnDemandContainerMount(
-  inspected: { Mounts?: unknown },
+  inspected: { Mounts?: unknown; HostConfig?: { Mounts?: unknown } | null },
   expected: ExpectedDockerOnDemandMount,
 ): void {
   const target = normalizeMountPath(expected.targetPath, true);
@@ -770,7 +788,8 @@ export function assertDockerOnDemandContainerMount(
     if (mount.Type !== "volume" || mount.Name !== expected.volumeName) {
       throw new OnDemandVolumeAdmissionError("VOLUME_OWNERSHIP_INVALID", "容器共享资产挂载卷类型或名称与预期不符");
     }
-    const subpath = readDockerMountSubpath(mount);
+    const subpath = readDockerMountSubpath(mount)
+      ?? readHostConfigDockerVolumeSubpath(inspected.HostConfig, expected.volumeName, target);
     if (!subpath) {
       throw new OnDemandVolumeAdmissionError(
         "VOLUME_ROOT_EXPOSED",
