@@ -16,7 +16,7 @@ import { buildPlatformOpenApiDocument } from "../platform-api/operations.js";
 import { PlatformRuntimeHandlerError } from "../platform-api/registry.js";
 import { controlRuntimeRejection, withScopedReferenceRefresh } from "../platform-api/repair.js";
 import type { AgentRuntimeSnapshot } from "../role-runtime-snapshot/index.js";
-import { buildSharedAssetExecutorProjection } from "../../shared-asset-executor-projection.js";
+import { buildSharedAssetsRuntimeArtifacts } from "./index.js";
 import {
   createSharedAssetRequester,
   planAttemptSharedAssetsPreparation,
@@ -196,11 +196,11 @@ test("isolation modes and initial delivery selection enforce zero initial bytes 
   ]) {
     assert.equal(canSnapshotListSharedAssets(isolated, "audit"), false);
     assert.equal(canSnapshotRequestSharedAssets(isolated, "audit"), false);
-    const projection = buildSharedAssetExecutorProjection(isolated, { type: "audit" });
-    assert.equal(projection.promptHint, null);
-    assert.equal(projection.workspaceCatalog, null);
-    assert.equal(projection.candidateCount, 0);
-    assert.equal(projection.initialDeliveredCount, 0);
+    const runtime = buildSharedAssetsRuntimeArtifacts(isolated, isolated.platform_tools ?? [], { type: "audit" });
+    assert.equal(runtime.promptSuffix, null);
+    assert.equal(runtime.workspaceCatalog, null);
+    assert.equal(runtime.candidateCount, 0);
+    assert.equal(runtime.initialDeliveredCount, 0);
   }
 
   // 6. Report 作业只初始交付显式绑定的 shared_asset_sources，且禁止 request_shared_asset。
@@ -229,23 +229,23 @@ test("isolation modes and initial delivery selection enforce zero initial bytes 
   );
 });
 
-test("executor projection distinguishes candidate_count from initial_delivered_count honestly", () => {
+test("executor runtime artifacts distinguish candidate_count from initial_delivered_count honestly", () => {
   const worker = baseSnapshot();
-  const projection = buildSharedAssetExecutorProjection(worker, { type: "audit" });
-  assert.equal(projection.candidateCount, 2);
-  assert.equal(projection.initialDeliveredCount, 0);
-  assert.equal(projection.manifestSection.candidate_count, 2);
-  assert.equal(projection.manifestSection.initial_delivered_count, 0);
-  assert.equal(projection.manifestSection.count, 0);
-  assert.equal(projection.manifestSection.access, "on_demand_readonly");
-  assert.equal(projection.runtimeEvidenceFields.shared_asset_candidate_count, 2);
-  assert.equal(projection.runtimeEvidenceFields.shared_asset_initial_delivered_count, 0);
-  assert.equal(projection.runtimeEvidenceFields.shared_asset_count, 0);
-  assert.ok(projection.promptHint);
-  assert.match(projection.promptHint, /2 个共享资产候选/);
-  assert.match(projection.promptHint, /初始已交付 0 个/);
-  assert.match(projection.promptHint, /request_shared_asset/);
-  assert.doesNotMatch(projection.promptHint, /预挂载到/);
+  const runtime = buildSharedAssetsRuntimeArtifacts(worker, worker.platform_tools ?? [], { type: "audit" });
+  assert.equal(runtime.candidateCount, 2);
+  assert.equal(runtime.initialDeliveredCount, 0);
+  assert.equal(runtime.componentManifestSharedAssets.candidate_count, 2);
+  assert.equal(runtime.componentManifestSharedAssets.initial_delivered_count, 0);
+  assert.equal(runtime.componentManifestSharedAssets.count, 0);
+  assert.equal(runtime.componentManifestSharedAssets.access, "on_demand_readonly");
+  assert.equal(runtime.runtimeEvidenceFields.shared_asset_candidate_count, 2);
+  assert.equal(runtime.runtimeEvidenceFields.shared_asset_initial_delivered_count, 0);
+  assert.equal(runtime.runtimeEvidenceFields.shared_asset_count, 0);
+  assert.ok(runtime.promptSuffix);
+  assert.match(runtime.promptSuffix, /2 个共享资产候选/);
+  assert.match(runtime.promptSuffix, /初始已交付 0 个/);
+  assert.match(runtime.promptSuffix, /request_shared_asset/);
+  assert.doesNotMatch(runtime.promptSuffix, /预挂载到/);
 });
 
 test("shared_asset_deliver effect is strictly replay_policy=never and undecided on DB-only reconcile", () => {

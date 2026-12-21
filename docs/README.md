@@ -1,7 +1,7 @@
 # DeepSonar 文档索引
 
 > 状态：**现行文档与历史资料索引**。代码实现、工程验收、独立质量验收与正式发行分别记录。
-> 同步日期：2026-12-20
+> 同步日期：2026-12-22
 
 | 你要解决的问题 | 阅读顺序 |
 | --- | --- |
@@ -74,7 +74,7 @@
 | [数据库操作](../database/README.md)、[候选库回收](../deploy/GENERATION_GC.md) | 基线重建、验证与安全回收；当前 schema 编号查[代码](../apps/scheduler/src/schema-version.ts)。 |
 | [发布与运行镜像](RELEASE_RUNTIME_IMAGES.md)、[失败发布恢复](runbooks/failed-release-tag-recovery.md)、[镜像目录](RUNTIME_IMAGE_REGISTRY_CONTRACT.md)、[退役](DEPRECATIONS.md) | 发布硬门、不可变产物、失败 tag 应急恢复、签名、镜像准入与退休边界。独立核对正式发行与生产部署。 |
 | [运行镜像治理](RUNTIME_IMAGE_GOVERNANCE_979.md)、[契约部署与自检](RUNTIME_IMAGE_CONTRACT_DEPLOY.md)、[角色镜像矩阵](RUNTIME_ROLE_IMAGE_MATRIX.md)、[工具链](RUNTIME_TEST_TOOLCHAINS.md)、[工具手册](RUNTIME_TOOL_MANUALS.md) | 镜像角色、构建前置、部署生效与启动校验、验证工具及离线说明书。 |
-| [共享文件分类和更新](SHARED_ASSET_BLOB_STORE.md#目录分类和更新) | 目录接口支持上传和更新文件、按多个领域查阅、更正建议和拒绝并发冲突。网页交互单独交付。 |
+| [共享文件分类和更新](SHARED_ASSET_BLOB_STORE.md#目录分类和更新) | 独立解析线程、目录多维筛选与有序分页、`DELETE X-Expected-Version-Id`、Web 分类更正/原地换版/三页深页窗口与「用于任务」入口、阶段 B 作业选择与阶段 C 按需只读交付；自动识别维持建议层。 |
 | [OpenSandbox](OPENSANDBOX_1_2_UPGRADE.md)、[共享资产](SHARED_ASSET_BLOB_STORE.md)、[消息附件](SHARED_ASSET_BLOB_STORE.md#按原消息查阅附件1649)、[报告引用](SHARED_ASSET_BLOB_STORE.md#按报告版本复查)、[跨实例迁移](SHARED_ASSET_BLOB_STORE.md#跨实例带走引用或原件)、[历史卷归属核对](SHARED_ASSET_BLOB_STORE.md#历史-docker-卷只读归属核对1489)、[镜像部分拉取失败](runbooks/runtime-image-pull-partial-failure.md) | SDK、鉴权与创建熔断；[1.3.1 Server 升级与恢复边界](OPENSANDBOX_1_2_UPGRADE.md#server-131-升级与-linux-宿主端口冲突验收1645)及 [1.3.0 验收](OPENSANDBOX_1_2_UPGRADE.md#正式版-130-兼容性验收1485)；资源准入、共享卷归属和恢复操作。 |
 | [CI 成本验收](CI_COST_ACCEPTANCE_992.md)、[运行镜像构建量测](RUNTIME_BUILD_TIMING.md)、[集成测试池收尾](INTEGRATION_POOL_TEARDOWN.md) | 测试分片和构建样本的观测范围；不以少量样本推导提速或替代验收。 |
 
@@ -82,7 +82,7 @@
 
 | 文档 | 已有能力和缺口 |
 | --- | --- |
-| [共享资产分类与按需获取提案](SHARED_ASSET_CLASSIFICATION_PROPOSAL.md) | **待架构评审**。[首版实现 #1675](https://github.com/SummerSec/DeepSonar/pull/1675)单独评审。先定稿提案，再审查目录查找、并发翻页、内容更新、配额与提交授权。后续范围另行验收，现行行为见[共享资产专题](SHARED_ASSET_BLOB_STORE.md)。 |
+| [共享资产分类与按需获取提案](SHARED_ASSET_CLASSIFICATION_PROPOSAL.md) | **工程主路径已拆段落地，独立质量与生产边界未实测**。阶段 A–D 工程实现与隔离 CI 实证已随 `#1723` / `#1727–#1734` / `#1736–#1739` 落地（原总稿 `#1675` 已关闭），现行行为见[共享资产专题](SHARED_ASSET_BLOB_STORE.md)与 [ADR 0033](architecture/adr/0033-shared-asset-on-demand-delivery.md)；独立人工标注留出集、生产 `BLOB_STORE=s3`、多节点生产 Kubernetes 与真实模型收益仍未实测。 |
 | [Canvas 过程真相](TODO_CANVAS_PROCESS_TRUTH.md) | 广播与可见投影已落地；全图服务端权威布局（#148）暂缓。 |
 | [设备接入](DEVICE_ACCESS.md) | Broker 租约、多 rig 与任务级冻结已落地；真机及 Phase 2 设备范围按专题分别验收。 |
 | [模型知识收益评测协议](../agent-harness/knowledge-live/STUDY.md) | 离线协议已提供；真实模型的对照试验未独立验收。 |

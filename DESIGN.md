@@ -1,7 +1,7 @@
 # DeepSonar Design
 
 > 状态：**当前主线 as-built 执行摘要与演进边界**。实现、工程验收与独立质量分开记录。
-> 同步日期：2026-12-20
+> 同步日期：2026-12-22
 > **事实入口**：本文为架构执行摘要；详细规格与专题按 [架构归属表](docs/architecture/README.md) 定位，专题状态见 [`docs/README.md`](docs/README.md)，长期 AI-native 演进方案见 [`docs/AI_NATIVE_TRUSTED_KERNEL.md`](docs/AI_NATIVE_TRUSTED_KERNEL.md)。实现事实以代码、[`database/schema.sql`](database/schema.sql)、OpenAPI 和测试为准；规范违约记录为缺陷，不改写规范迎合 bug。
 >
 > **质量验收与历史范围边界**：常规开发按 [`AGENTS.md#豁免范围`](AGENTS.md#豁免范围)不要求生产部署与真实模型试验，但非模型质量验收原则上不豁免。2026-11-01/02 的独立标注、留出集、后续质量门、Host 外部证据认证/当前证书、CAS 晋升和公开强关系暂缓决定仅限 **v0.6.3 / v0.6.4** 历史发布窗口，不作为后续 PR/发布的长期豁免。工程验收以最终 SHA 在 GitHub Actions 的全部适用检查实际全绿为准；质量效果如实保持 `unknown` / `not_evaluated`，强关系保持 `published=false`，**工程完成不等于质量通过**。
@@ -376,7 +376,7 @@ Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。�
 
 | 方向 | 当前状态（as-built） | 开放演进 / 待补边界 |
 | --- | --- | --- |
-| 共享文件目录（FR-ASSET-004） | [目录接口](docs/SHARED_ASSET_BLOB_STORE.md#目录分类和更新)按领域、资料类型和适用平台查找同一版本，区分建议与精确结果。有读写权限的用户可提交更正。正文变化追加新版，重新识别。网页筛选和撤销单独交付。 | 识别准确率未经独立评测。分类不授予读取权限，不影响作业挂载、历史引用或项目包。 |
+| 共享文件目录与按需供给（FR-ASSET-003 / FR-ASSET-004，#1668 / #1723 / #1727–#1734 / #1736–#1739） | [共享资产专题](docs/SHARED_ASSET_BLOB_STORE.md#目录分类和更新)与 [ADR 0033](docs/architecture/adr/0033-shared-asset-on-demand-delivery.md) 工程落地：独立 `worker_threads` 解析与第 10 版识别规则、`counts.pending`、有序分页修订 `result_revision`、`DELETE` 版本锁 `X-Expected-Version-Id`、适用平台 `HarmonyOS`（`harmony`，人工标签层）、Web 多维筛选/精确建议切换/详情分类更正/原地换版/三页深页窗口与「用于任务」入口（#1733 / #1738）、创建任务可选 `shared_asset_inputs[]`、全路径冻结候选上限与 `list_shared_assets` 确定性排序，以及阶段 C 按需只读交付控制面（`request_shared_asset`、`job_attempt_effects` 预留结算、`report_citations` 已交付核对与 Docker/Kubernetes `published/` 只读子树隔离挂载，#1734 / #1739）。 | 独立人工标注留出集未交付，自动识别保持「建议」层（质量与传输节省比例保持 `unknown`）；分类不授予读取权限；生产 `BLOB_STORE=s3`、多节点生产 Kubernetes 集群与真实模型效果未实测。 |
 | 共享资产与工作区快照（#871 / #1489 / #1512） | 单文件 `shared_assets` 与 Canvas 级三类只读工作区快照（schema 88：`source_baseline`、`build_and_index_cache`、`analysis_context`；统一权限判定、撤销阻断新交付、持久化前凭据/路径硬拒、独立复核角色禁读 `analysis_context` 与 maker `build_and_index_cache`、多卷 `:ro` 挂载、三层回收含 CAS blob GC、任务运行页 Web 管理面板与合成 benchmark manifest）已落地 | Kubernetes 只读多挂与真实模型/真实仓库召回收益未实测（`unknown`） |
 | 形式化漏洞验证（#1493 / #1553 / #1581） | 常驻 `deepsonar-vulnology serve` 客户端、Verify 桥接门禁、默认观察兼容模式与 Prometheus 指标、`Dockerfile.scheduler` `node:24-bookworm-slim` 内置构建、Web/Report 只读投影已落地 | 默认切硬门（`ENFORCE=true`）待真实任务观察期数据；独立复核内核（如 `nanoda`）与真实误报拦截收益保持 `unknown` |
 | 架构治理（#741） | 编号规格、十二视图、追溯矩阵、[ADR 索引](docs/architecture/adr/README.md)与文档同步 Skill 已接入 CI 门禁 | 语义一致性与可变数字仍须人工逐条复核 |
@@ -385,7 +385,7 @@ Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。�
 | Capability Pack（#447/#603/#611） | Manifest、Job 级发现、Skill 源候选审批、LSP/CLI 模块与快照冻结已落地 | live catalog 漂移门禁、task/session Pack 生命周期、评估晋升与推荐 |
 | Pi 会话观测记忆（#815） | 受审 wrapper、独立 workload 凭据、Gateway 归因/额度与脱敏预览已合入主线 | 真实模型质量与成本收益 `unknown` |
 | Plan v2（#443/#775/#1589） | 用户 objective CAS、Hub 自主默认预算 DAG、独立 `require_operator_attestation` 开关、多轮推进、留存输出核验与 Reaper 非成功出口已落地 | 模型规划收益 `unknown`；Verify/报告硬门不变，开启人工验签时另受操作员判据门控 |
-| 项目知识（#752 / #1219 / #1256 / #1308 / #1321） | 显式沉淀、人类维护、软件版本过滤、按版本反馈与可恢复下架已落地；旧批量整理已退役，只保留只读历史 | 真实模型闭环与知识复用收益未实测（`unknown`） |
+| 项目知识（#752 / #1219 / #1256 / #1308 / #1321 / #1735） | 显式沉淀、人类维护、软件版本过滤、按版本反馈、可恢复下架，以及重构后的知识工作台十维升降序排序与团队人工点赞/踩评语（schema 98，与自动淘汰账本隔离）已落地；旧批量整理已退役，只保留只读历史 | 真实模型闭环与知识复用收益未实测（`unknown`） |
 | Finding Research（#448/#770/#819） | 项目级语义聚类、来源身份、项目筛选、可重建特征、词法候选与操作员身份/关系账本已落地 | 独立人工标注/留出质量门、Host 外部证据证书、CAS 晋升与公开强关系暂缓（`published=false`） |
 | Quality / Replay（#445/#580） | 只读指标与 Hub replay 基线已落地；人工标签为质量真值 | Experience、成本感知计划与冻结基线对比 |
 | 任务与报告工作台（#449/#561/#1606） | 八视图工作台（含群聊与一级流量审计页签）、「风险与报告」统一台、恢复面板与重试前检已落地 | 研究地图增强、统一详情抽屉、服务端 overview 聚合 |
