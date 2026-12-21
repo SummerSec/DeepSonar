@@ -207,7 +207,10 @@ function NewTaskForm({ projectId, initialSeedIds = [], initialChainMode = false,
             if (error instanceof ApiRequestError) {
               setContractFeedback(error.taskContractFeedback);
               const inputErrs = error.sharedAssetInputFeedback.shared_asset_input_errors;
-              if (inputErrs?.length) setAssetInputErrors(inputErrs);
+              if (inputErrs?.length) {
+                setAssetInputErrors(inputErrs);
+                return;
+              }
             }
             flash(`创建失败：${error instanceof Error ? error.message : error}`, "error");
           } finally {

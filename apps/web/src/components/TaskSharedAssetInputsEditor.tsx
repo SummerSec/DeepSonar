@@ -184,7 +184,7 @@ export function TaskSharedAssetInputsEditor({
                 }}
                 placeholder="按路径或摘要查找本项目资料…"
                 aria-label="搜索本项目共享资料"
-                className="theme-input-surface ds-input pl-8"
+                className="theme-input-surface ds-input !pl-8"
               />
             </div>
             <button
