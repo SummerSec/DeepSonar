@@ -147,21 +147,25 @@ test("ADR-0033 阶段 C：request_shared_asset 按需交付、幂等、RepairFee
     contentType: "text/plain",
   });
 
-  const makeCandidate = (row: Record<string, unknown>, scope: "project" | "platform") => ({
-    asset_id: String(row.id),
-    version_id: String(row.version_id),
-    scope,
-    project_id: scope === "project" ? projectA : null,
-    key: String(row.key),
-    version: Number(row.current_version ?? 1),
-    sha256: String(row.content_sha256),
-    bytes: Number(row.bytes),
-    content_type: String(row.content_type ?? "application/octet-stream"),
-    labels: (row.labels_json as Record<string, string> | undefined) ?? {},
-    mount_path: `${SHARED_ASSETS_READONLY_ROOT}/${scope}/${String(row.key)}`,
-    finding_id: null,
-    origin: "human" as const,
-  });
+  const makeCandidate = (row: Record<string, unknown>, scope: "project" | "platform") => {
+    const key = String(row.logical_key ?? row.key ?? "");
+    assert.ok(key && key !== "undefined", `shared asset row 缺少 logical_key: ${JSON.stringify(row)}`);
+    return {
+      asset_id: String(row.id),
+      version_id: String(row.version_id),
+      scope,
+      project_id: scope === "project" ? projectA : null,
+      key,
+      version: Number(row.current_version ?? 1),
+      sha256: String(row.content_sha256),
+      bytes: Number(row.bytes),
+      content_type: String(row.content_type ?? "application/octet-stream"),
+      labels: (row.labels_json as Record<string, string> | undefined) ?? {},
+      mount_path: `${SHARED_ASSETS_READONLY_ROOT}/${scope}/${key}`,
+      finding_id: null,
+      origin: "human" as const,
+    };
+  };
 
   const snapshot: AgentRuntimeSnapshot = {
     name: "audit",
@@ -671,11 +675,17 @@ test("ADR-0033 阶段 C：request_shared_asset 按需交付、幂等、RepairFee
       );
     }
 
-    // 反例 17：通过真实 maybeDispatchReport 生成报告作业，冻结多条来源，仅 1 条在 job_attempt_effects 结算 delivered。
-    await sql`INSERT INTO canvas_nodes(canvas_id, node_type, title, status) VALUES (${canvasA}, 'root', '按需交付验证', 'analysis_complete')`;
-    const dispatched = await sql.begin((tx) => maybeDispatchReport(tx as unknown as typeof sql, canvasA));
+    // 反例 17：通过真实 maybeDispatchReport 生成报告作业（使用独立已收敛画布避免受 canvasA 运行中 jobId 阻塞），
+    // 冻结多条来源，仅 1 条在 job_attempt_effects 结算 delivered。
+    const reportCanvas = randomUUID();
+    await sql`INSERT INTO canvases(id, project_id, title, target_json)
+      VALUES (${reportCanvas}, ${projectA}, '按需交付报告引用验证', ${sql.json({ network_policy: { allow_egress: false } })})`;
+    await sql`INSERT INTO jobs(id, project_id, canvas_id, type, status, agent_snapshot_json)
+      VALUES (${randomUUID()}, ${projectA}, ${reportCanvas}, 'audit', 'succeeded', '{}')`;
+    await sql`INSERT INTO canvas_nodes(canvas_id, node_type, title, status) VALUES (${reportCanvas}, 'root', '按需交付报告引用验证', 'analysis_complete')`;
+    const dispatched = await sql.begin((tx) => maybeDispatchReport(tx as unknown as typeof sql, reportCanvas));
     assert.equal(dispatched.dispatched, true, JSON.stringify(dispatched));
-    const [reportRow] = await sql`SELECT id, report_job_id, version FROM task_reports WHERE canvas_id = ${canvasA} ORDER BY version DESC LIMIT 1`;
+    const [reportRow] = await sql`SELECT id, report_job_id, version FROM task_reports WHERE canvas_id = ${reportCanvas} ORDER BY version DESC LIMIT 1`;
     const reportJobId = String(reportRow!.report_job_id);
     const [reportJob] = await sql`SELECT payload_json FROM jobs WHERE id = ${reportJobId}`;
     const reportInput = JSON.parse(String((reportJob!.payload_json as Record<string, unknown>).report_input_json)) as {

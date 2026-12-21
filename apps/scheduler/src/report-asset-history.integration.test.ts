@@ -235,12 +235,20 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
   });
   await t.test("ADR-0033 未在本 Attempt 确认交付的候选不得进入 report_citations", async () => {
     const report = await task();
-    const runner = await prepare(String(report.report_job_id), new Set([a.ref.version_id]));
-    const rejected = await runner.post(0, [c.ref], report.version);
+    // 此时 a 已升版至 v2，仅交付 c.ref；验证未交付的本版冻结候选 latestA 被拒绝，已确认交付的 c.ref 被接纳。
+    const runner = await prepare(String(report.report_job_id), new Set([c.ref.version_id]));
+    const latestA = (runner.input.shared_asset_sources as Array<{ version_id: string; content_sha256: string }>)
+      .find((source) => source.version_id !== c.ref.version_id);
+    assert.ok(latestA, "本版报告冻结来源应包含除 c 外的另一条活跃候选");
+    const rejected = await runner.post(
+      0,
+      [{ section: "technical_context", version_id: latestA.version_id, content_sha256: latestA.content_sha256 }],
+      report.version,
+    );
     assert.equal(rejected.statusCode, 409, rejected.payload);
     assert.equal(rejected.json().repair.category, "model_correctable");
     assert.match(rejected.json().repair.message, /确认交付/);
-    const accepted = await runner.post(1, [a.ref], report.version);
+    const accepted = await runner.post(1, [c.ref], report.version);
     assert.equal(accepted.statusCode, 200, accepted.payload);
   });
 });
