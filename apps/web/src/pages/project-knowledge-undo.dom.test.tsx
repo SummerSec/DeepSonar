@@ -378,3 +378,370 @@ test("#1609 UndoBar handles slow undo, failed undo with retry, manual close, swi
     env.restore();
   }
 });
+
+test("knowledge workbench supports all-condition asc/desc sort and human upvote/comment/retract", async () => {
+  const env = installDom();
+  const { createRoot } = await import("react-dom/client");
+  const { MemoryRouter, Route, Routes } = await import("react-router-dom");
+  const { AuthProvider } = await import("../auth");
+  const { ProjectKnowledgePage } = await import("./ProjectKnowledgePage");
+
+  const origApi = { ...api };
+  const origKnowledge = { ...projectKnowledgeApi };
+  const requestedSorts: Array<{ sort?: string; order?: string }> = [];
+
+  const lowItem: KnowledgeItem = {
+    id: "item-newest",
+    project_id: "project-s",
+    kind: "memory",
+    logical_key: "key-newest",
+    title: "最新低赞条目",
+    keywords_json: ["fresh"],
+    status: "active",
+    active_version_id: "ver-newest",
+    version: 1,
+    content_sha256: null,
+    generation: 1,
+    updated_at: "2026-12-20T00:00:00.000Z",
+    summary: "更新时间最新但暂无点赞",
+    feedback: { total: 0, success: 0, failure: 0, inapplicable: 0, unrated: 0 },
+    usage: { available: true, reads: 1, adoptions: 0, hits: 2 },
+    human_reviews: { up: 0, down: 0, comment_count: 0, my_vote: null, my_comment: null },
+  };
+  const topItem: KnowledgeItem = {
+    id: "item-helpful",
+    project_id: "project-s",
+    kind: "skill",
+    logical_key: "key-helpful",
+    title: "高赞鉴权排查手册",
+    keywords_json: ["auth", "sw:nginx:1.25"],
+    status: "active",
+    active_version_id: "ver-helpful",
+    version: 2,
+    content_sha256: null,
+    generation: 2,
+    updated_at: "2026-12-10T00:00:00.000Z",
+    summary: "多次任务确认有效的鉴权边界排查步骤",
+    feedback: { total: 8, success: 6, failure: 1, inapplicable: 1, unrated: 0 },
+    usage: { available: true, reads: 12, adoptions: 5, hits: 20 },
+    human_reviews: { up: 2, down: 0, comment_count: 1, my_vote: null, my_comment: null },
+    eligibility: {
+      negative_distinct_tasks: 1,
+      confirmed_negative_distinct_tasks: 1,
+      last_success_feedback_at: "2026-12-19T00:00:00.000Z",
+      idle_status: "not_elapsed",
+      idle_days: 2,
+      idle_basis: "confirmed",
+    },
+  };
+  let topHumanSummary = { ...topItem.human_reviews! };
+  const topHumanItems = [
+    {
+      id: "hr-1",
+      actor_name: "Bob",
+      vote: "up" as const,
+      comment: "排查链路很稳",
+      is_mine: false,
+      created_at: "2026-12-18T00:00:00.000Z",
+      updated_at: "2026-12-18T00:00:00.000Z",
+    },
+  ];
+
+  Object.assign(api, {
+    authStatus: async () => ({ auth_required: true }),
+    authMe: async () => ({
+      authenticated: true,
+      auth_required: true,
+      actor: { type: "api_token", id: "maintainer", name: "maintainer", role: "operator", scopes: ["projects:read", "projects:write"] },
+    }),
+    projects: async () => [],
+    credentials: async () => [],
+  });
+  Object.assign(projectKnowledgeApi, {
+    list: async (_projectId: string, params?: { sort?: string; order?: string }) => {
+      requestedSorts.push({ sort: params?.sort, order: params?.order });
+      const asc = params?.order === "asc";
+      const rows = [
+        { ...lowItem },
+        { ...topItem, human_reviews: { ...topHumanSummary } },
+      ];
+      if (params?.sort === "human_up") {
+        rows.sort((a, b) => (asc ? 1 : -1) * ((a.human_reviews?.up ?? 0) - (b.human_reviews?.up ?? 0)));
+      } else if (params?.sort === "helpful") {
+        rows.sort((a, b) => (asc ? 1 : -1) * ((a.feedback?.success ?? 0) - (b.feedback?.success ?? 0)));
+      } else if (params?.sort === "reads") {
+        rows.sort((a, b) => (asc ? 1 : -1) * ((a.usage?.reads ?? 0) - (b.usage?.reads ?? 0)));
+      } else {
+        rows.sort((a, b) => (asc ? 1 : -1) * a.updated_at.localeCompare(b.updated_at));
+      }
+      return { items: rows, next_offset: null };
+    },
+    detail: async () => ({
+      ...topItem,
+      human_reviews: { ...topHumanSummary },
+      versions: [],
+      versions_next_offset: null,
+      proposals: [],
+      evaluations: [],
+      usages: [],
+    }),
+    version: async () => ({
+      id: "ver-helpful",
+      version: 2,
+      content_sha256: "a".repeat(64),
+      creator_job_id: null,
+      created_by_type: "human",
+      created_by: "maintainer",
+      sources_json: [],
+      revoked_at: null,
+      revoked_reason: null,
+      created_at: "2026-12-10T00:00:00.000Z",
+      item: { id: topItem.id, kind: "skill", title: topItem.title, logical_key: topItem.logical_key },
+      candidate: { kind: "skill", files: { "SKILL.md": "# Guide" } },
+    }) as never,
+    versionFeedback: async () => ({ counts: topItem.feedback!, items: [], next_offset: null }),
+    humanReviews: async () => ({ summary: { ...topHumanSummary }, items: [...topHumanItems], next_offset: null }),
+    upsertHumanReview: async (_projectId: string, _itemId: string, body: { vote: "up" | "down"; comment?: string | null }) => {
+      const hadUp = topHumanSummary.my_vote === "up";
+      const hadDown = topHumanSummary.my_vote === "down";
+      const up = topHumanSummary.up - (hadUp ? 1 : 0) + (body.vote === "up" ? 1 : 0);
+      const down = topHumanSummary.down - (hadDown ? 1 : 0) + (body.vote === "down" ? 1 : 0);
+      const nextComment = body.comment === undefined ? topHumanSummary.my_comment : body.comment;
+      topHumanSummary = {
+        up,
+        down,
+        comment_count: (nextComment ? 1 : 0) + 1,
+        my_vote: body.vote,
+        my_comment: nextComment,
+      };
+      return {
+        summary: { ...topHumanSummary },
+        review: {
+          id: "hr-mine",
+          actor_name: "maintainer",
+          vote: body.vote,
+          comment: nextComment,
+          is_mine: true,
+          created_at: "2026-12-21T00:00:00.000Z",
+          updated_at: "2026-12-21T00:00:00.000Z",
+        },
+      };
+    },
+    deleteHumanReview: async () => {
+      topHumanSummary = {
+        up: topHumanSummary.up - (topHumanSummary.my_vote === "up" ? 1 : 0),
+        down: topHumanSummary.down - (topHumanSummary.my_vote === "down" ? 1 : 0),
+        comment_count: 1,
+        my_vote: null,
+        my_comment: null,
+      };
+      return { summary: { ...topHumanSummary }, removed: true };
+    },
+    grants: async () => [],
+  });
+
+  const doc = env.dom.window.document;
+  const root = createRoot(doc.getElementById("root")!);
+  const flush = async (ms = 0) => { await act(async () => { await new Promise((r) => setTimeout(r, ms)); }); };
+
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          MemoryRouter,
+          { initialEntries: ["/projects/project-s/knowledge"] },
+          createElement(
+            AuthProvider,
+            null,
+            createElement(
+              Routes,
+              null,
+              createElement(Route, { path: "/projects/:projectId/knowledge", element: createElement(ProjectKnowledgePage) }),
+            ),
+          ),
+        ),
+      );
+    });
+    await flush();
+
+    // 默认按更新时间降序，目录呈现关键词标签、淘汰提醒与人工点赞计数。
+    const rowTitles = () => [...doc.querySelectorAll("[aria-label='知识目录'] button strong")].map((el) => el.textContent);
+    assert.deepEqual(rowTitles(), ["最新低赞条目", "高赞鉴权排查手册"]);
+    assert.match(doc.body.textContent ?? "", /sw:nginx:1\.25/u);
+    assert.match(doc.body.textContent ?? "", /淘汰提醒/u);
+
+    // 切换排序为「人工点赞」：默认降序置顶高赞条目。
+    const sortTrigger = doc.querySelector<HTMLButtonElement>("[aria-label='排序方式']")!;
+    assert.ok(sortTrigger, "排序选择器必须渲染");
+    await act(async () => { sortTrigger.click(); });
+    await flush();
+    const humanUpOption = [...doc.querySelectorAll<HTMLButtonElement>("[role='listbox'] [role='option']")]
+      .find((btn) => (btn.textContent ?? "").includes("人工点赞"));
+    assert.ok(humanUpOption, "排序菜单必须包含「人工点赞」选项");
+    await act(async () => { humanUpOption!.click(); });
+    await flush();
+
+    assert.deepEqual(requestedSorts.at(-1), { sort: "human_up", order: "desc" });
+    assert.deepEqual(rowTitles(), ["高赞鉴权排查手册", "最新低赞条目"]);
+
+    // 切换排序方向为升序：低赞条目排到首位。
+    const orderBtn = doc.querySelector<HTMLButtonElement>("[aria-label='切换排序方向']")!;
+    assert.ok(orderBtn, "排序方向切换按钮必须渲染");
+    await act(async () => { orderBtn.click(); });
+    await flush();
+    assert.deepEqual(requestedSorts.at(-1), { sort: "human_up", order: "asc" });
+    assert.deepEqual(rowTitles(), ["最新低赞条目", "高赞鉴权排查手册"]);
+
+    // 打开高赞条目并提交人工点赞 + 评语，再撤回评价。
+    const openTop = [...doc.querySelectorAll<HTMLButtonElement>("[aria-label='知识目录'] button")]
+      .find((btn) => (btn.textContent ?? "").includes("高赞鉴权排查手册"));
+    assert.ok(openTop);
+    await act(async () => { openTop!.click(); });
+    await flush();
+
+    const upvoteBtn = doc.querySelector<HTMLButtonElement>("button[aria-label^='人工点赞']")!;
+    assert.ok(upvoteBtn, "详情页必须显示人工点赞按钮");
+    await act(async () => { upvoteBtn.click(); });
+    await flush();
+    assert.equal(topHumanSummary.up, 3);
+    assert.equal(topHumanSummary.my_vote, "up");
+
+    const commentOpenBtn = [...doc.querySelectorAll<HTMLButtonElement>("button")].find((b) => (b.textContent ?? "").trim() === "写评语");
+    assert.ok(commentOpenBtn);
+    await act(async () => { commentOpenBtn!.click(); });
+    await flush();
+    const commentBox = doc.querySelector<HTMLTextAreaElement>("[aria-label='人工评语']")!;
+    await act(async () => { setControlValue(commentBox, "实测在 1.25 网关完全适用"); });
+    const saveReviewBtn = [...doc.querySelectorAll<HTMLButtonElement>("button")].find((b) => (b.textContent ?? "").trim() === "保存评价");
+    await act(async () => { saveReviewBtn!.click(); });
+    await flush();
+    assert.equal(topHumanSummary.my_comment, "实测在 1.25 网关完全适用");
+    assert.match(doc.body.textContent ?? "", /实测在 1\.25 网关完全适用/u);
+
+    const retractBtn = [...doc.querySelectorAll<HTMLButtonElement>("button")].find((b) => (b.textContent ?? "").trim() === "撤回评价");
+    assert.ok(retractBtn);
+    await act(async () => { retractBtn!.click(); });
+    await flush();
+    assert.equal(topHumanSummary.my_vote, null);
+    assert.equal(topHumanSummary.up, 2);
+
+    // 点击「清空筛选」恢复默认「更新时间 + 降序」。
+    const clearBtn = [...doc.querySelectorAll("button")].find((btn) => (btn.textContent ?? "").trim() === "清空筛选");
+    assert.ok(clearBtn, "非默认排序激活时必须显示清空筛选");
+    await act(async () => { clearBtn!.click(); });
+    await flush();
+    assert.equal(requestedSorts.at(-1)?.sort, "updated");
+    assert.equal(requestedSorts.at(-1)?.order, "desc");
+    assert.deepEqual(rowTitles(), ["最新低赞条目", "高赞鉴权排查手册"]);
+  } finally {
+    Object.assign(api, origApi);
+    Object.assign(projectKnowledgeApi, origKnowledge);
+    await act(async () => root.unmount());
+    env.restore();
+  }
+});
+
+test("viewer role renders read-only human review counts without interactive vote buttons", async () => {
+  const env = installDom();
+  const { createRoot } = await import("react-dom/client");
+  const { MemoryRouter, Route, Routes } = await import("react-router-dom");
+  const { AuthProvider } = await import("../auth");
+  const { ProjectKnowledgePage } = await import("./ProjectKnowledgePage");
+
+  const origApi = { ...api };
+  const origKnowledge = { ...projectKnowledgeApi };
+
+  const item: KnowledgeItem = {
+    id: "item-viewer",
+    project_id: "project-v",
+    kind: "memory",
+    logical_key: "key-viewer",
+    title: "只读视角知识条目",
+    keywords_json: ["readonly"],
+    status: "active",
+    active_version_id: "ver-viewer",
+    version: 1,
+    content_sha256: null,
+    generation: 1,
+    updated_at: "2026-12-20T00:00:00.000Z",
+    summary: "只读角色可见摘要",
+    feedback: { total: 1, success: 1, failure: 0, inapplicable: 0, unrated: 0 },
+    usage: { available: true, reads: 2, adoptions: 1, hits: 3 },
+    human_reviews: { up: 4, down: 1, comment_count: 1, my_vote: null, my_comment: null },
+  };
+
+  Object.assign(api, {
+    authStatus: async () => ({ auth_required: true }),
+    authMe: async () => ({
+      authenticated: true,
+      auth_required: true,
+      actor: { type: "user", id: "viewer-1", name: "Viewer", role: "viewer", scopes: ["projects:read", "projects:write"] },
+    }),
+    projects: async () => [],
+    credentials: async () => [],
+  });
+  Object.assign(projectKnowledgeApi, {
+    list: async () => ({ items: [item], next_offset: null }),
+    detail: async () => ({
+      ...item,
+      versions: [],
+      versions_next_offset: null,
+      proposals: [],
+      evaluations: [],
+      usages: [],
+    }),
+    version: async () => ({
+      id: "ver-viewer",
+      version: 1,
+      content_sha256: "a".repeat(64),
+      creator_job_id: null,
+      created_by_type: "human",
+      created_by: "maintainer",
+      sources_json: [],
+      revoked_at: null,
+      revoked_reason: null,
+      created_at: "2026-12-20T00:00:00.000Z",
+      item: { id: item.id, kind: "memory", title: item.title, logical_key: item.logical_key },
+      candidate: { kind: "memory", content: "正文" },
+    }) as never,
+    versionFeedback: async () => ({ counts: item.feedback!, items: [], next_offset: null }),
+    humanReviews: async () => ({ summary: item.human_reviews!, items: [], next_offset: null }),
+    grants: async () => [],
+  });
+
+  const doc = env.dom.window.document;
+  const root = createRoot(doc.getElementById("root")!);
+  const flush = async (ms = 0) => { await act(async () => { await new Promise((r) => setTimeout(r, ms)); }); };
+
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          MemoryRouter,
+          { initialEntries: ["/projects/project-v/knowledge?item=item-viewer"] },
+          createElement(
+            AuthProvider,
+            null,
+            createElement(
+              Routes,
+              null,
+              createElement(Route, { path: "/projects/:projectId/knowledge", element: createElement(ProjectKnowledgePage) }),
+            ),
+          ),
+        ),
+      );
+    });
+    await flush();
+
+    assert.match(doc.body.textContent ?? "", /赞 4/u);
+    assert.match(doc.body.textContent ?? "", /踩 1/u);
+    assert.match(doc.body.textContent ?? "", /只读/u);
+    assert.equal(doc.querySelector("button[aria-label^='人工点赞']"), null, "viewer 角色不得渲染人工点赞按钮");
+    assert.equal(doc.querySelector("button[aria-label^='人工点踩']"), null, "viewer 角色不得渲染人工点踩按钮");
+  } finally {
+    Object.assign(api, origApi);
+    Object.assign(projectKnowledgeApi, origKnowledge);
+    await act(async () => root.unmount());
+    env.restore();
+  }
+});

@@ -277,7 +277,7 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
     <section className="min-w-0 space-y-3" aria-label="本任务关联知识">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h2 className="text-[15px] font-medium text-zinc-200">本任务关联知识</h2>
+          <h2 className="text-[15px] font-medium text-[var(--text)]">本任务关联知识</h2>
           <p className="text-xs text-[var(--muted)]">展示本轮任务创建、修订与使用的固定历史版本；编辑当前版本不改写历史记录。</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">

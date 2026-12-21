@@ -1,4 +1,9 @@
-import type { KnowledgeEligibility, KnowledgeRetirementProtection } from "./ProjectKnowledgeApi";
+import type {
+  KnowledgeEligibility,
+  KnowledgeListOrder,
+  KnowledgeListSort,
+  KnowledgeRetirementProtection,
+} from "./ProjectKnowledgeApi";
 
 /**
  * 项目知识状态与展示口径的唯一映射：
@@ -28,6 +33,90 @@ export const KNOWLEDGE_STATUS_OPTIONS: ReadonlyArray<{ value: string; label: str
   { value: "stale", label: "待更新" },
   { value: "revoked", label: "已撤销" },
 ];
+
+export const KNOWLEDGE_SORT_OPTIONS: ReadonlyArray<{ value: KnowledgeListSort; label: string }> = [
+  { value: "updated", label: "更新时间" },
+  { value: "human_up", label: "人工点赞" },
+  { value: "human_down", label: "人工点踩" },
+  { value: "adoptions", label: "确认采纳" },
+  { value: "hits", label: "搜索命中" },
+  { value: "reads", label: "读取次数" },
+  { value: "helpful", label: "Agent 有用" },
+  { value: "inapplicable", label: "不适用" },
+  { value: "failure", label: "无用负评" },
+  { value: "unrated", label: "未评价" },
+];
+
+const SORT_LABELS: Record<KnowledgeListSort, string> = {
+  updated: "更新时间",
+  human_up: "人工点赞",
+  human_down: "人工点踩",
+  adoptions: "确认采纳",
+  hits: "搜索命中",
+  reads: "读取次数",
+  helpful: "Agent 有用",
+  inapplicable: "不适用",
+  failure: "无用负评",
+  unrated: "未评价",
+};
+
+const ORDER_LABELS: Record<KnowledgeListOrder, string> = {
+  desc: "降序",
+  asc: "升序",
+};
+
+export function isKnowledgeListSort(value: string | null | undefined): value is KnowledgeListSort {
+  return (
+    value === "updated"
+    || value === "human_up"
+    || value === "human_down"
+    || value === "adoptions"
+    || value === "hits"
+    || value === "reads"
+    || value === "helpful"
+    || value === "inapplicable"
+    || value === "failure"
+    || value === "unrated"
+  );
+}
+
+export function isKnowledgeListOrder(value: string | null | undefined): value is KnowledgeListOrder {
+  return value === "desc" || value === "asc";
+}
+
+export function knowledgeSortLabel(sort: KnowledgeListSort): string {
+  return SORT_LABELS[sort];
+}
+
+export function knowledgeOrderLabel(order: KnowledgeListOrder): string {
+  return ORDER_LABELS[order];
+}
+
+export function knowledgeStatusToneClass(status: string): "is-ok" | "is-warn" | "is-danger" | "is-muted" {
+  if (status === "active") return "is-ok";
+  if (status === "stale") return "is-warn";
+  if (status === "revoked") return "is-danger";
+  return "is-muted";
+}
+
+/** 将输入框中的逗号/空格/换行分隔标签归一化为最多 20 个去重标签，单标签不超过 80 字。 */
+export function parseKnowledgeKeywords(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[\s,，、;；]+/u)) {
+    const trimmed = part.trim().slice(0, 80);
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+export function formatKnowledgeKeywords(keywords?: readonly string[] | null): string {
+  if (!keywords || keywords.length === 0) return "";
+  return keywords.join(", ");
+}
 
 const STATUS_LABELS: Record<string, string> = {
   active: "生效中",

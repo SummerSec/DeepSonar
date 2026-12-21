@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 97);
+INSERT INTO schema_meta (id, version) VALUES ('global', 98);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -3278,6 +3278,27 @@ CREATE TABLE project_knowledge_search_hits (
 CREATE INDEX project_knowledge_search_hits_project_idx ON project_knowledge_search_hits (project_id, created_at DESC);
 CREATE INDEX project_knowledge_search_hits_version_idx ON project_knowledge_search_hits (project_id, version_id);
 CREATE INDEX project_knowledge_search_hits_item_idx ON project_knowledge_search_hits (project_id, item_id);
+
+-- 知识条目人工点赞、踩与评语（按条目 + 操作者唯一）；
+-- 仅用于团队协作与目录排序，与 Agent 使用反馈（project_knowledge_usages）及自动淘汰完全隔离。
+CREATE TABLE project_knowledge_human_reviews (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id uuid NOT NULL REFERENCES projects(id),
+  item_id uuid NOT NULL,
+  actor_key text NOT NULL CHECK (length(actor_key) BETWEEN 1 AND 200 AND btrim(actor_key) <> ''),
+  actor_name text NOT NULL CHECK (length(actor_name) BETWEEN 1 AND 200 AND btrim(actor_name) <> ''),
+  vote text NOT NULL CHECK (vote IN ('up', 'down')),
+  comment text CHECK (comment IS NULL OR (length(comment) BETWEEN 1 AND 1000 AND btrim(comment) <> '')),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT project_knowledge_human_reviews_actor_uniq UNIQUE (project_id, item_id, actor_key),
+  CONSTRAINT project_knowledge_human_reviews_item_fk FOREIGN KEY (project_id, item_id)
+    REFERENCES project_knowledge_items (project_id, id) ON DELETE CASCADE
+);
+CREATE INDEX project_knowledge_human_reviews_item_updated_idx
+  ON project_knowledge_human_reviews (project_id, item_id, updated_at DESC, id DESC);
+CREATE INDEX project_knowledge_human_reviews_item_vote_idx
+  ON project_knowledge_human_reviews (project_id, item_id, vote);
 
 -- #1484：受管授权环境下的网络流量审计策略、采集会话与统一流量证据表。
 CREATE TABLE project_traffic_audit_policies (
