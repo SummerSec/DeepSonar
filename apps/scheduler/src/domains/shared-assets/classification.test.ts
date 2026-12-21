@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import test from "node:test";
+import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 import JSZip from "jszip";
 import { AssetClassificationChanges, assetEvidenceCodes, assetFormats } from "@deepsonar/shared-types";
@@ -241,6 +244,61 @@ test("解析线程冷启动超时归为平台暂不可用并保留待补算，�
   clock.mock.restore();
   assert.equal(await cold, undefined, "线程未就绪前超时不得返回 limit");
   assert.deepEqual((await json(api)).kinds, ["api"], "恢复后正常小文件应可重新识别");
+});
+
+test("构建产物 dist 下的真实解析线程能发送就绪信号，并分别通过冷启动恢复与文件解析超限回归", async (t) => {
+  const distDir = new URL("../../../dist/domains/shared-assets/", import.meta.url);
+  const distRecognition = new URL("recognition.js", distDir);
+  const distRules = new URL("recognition-rules.js", distDir);
+  if (!existsSync(distRecognition) || !existsSync(distRules)) {
+    if (process.env.CI) assert.fail("CI 环境必须先构建 @deepsonar/scheduler 产物 dist/domains/shared-assets/recognition*.js");
+    t.skip("本地尚未构建 @deepsonar/scheduler dist 产物，跳过编译产物解析线程实测");
+    return;
+  }
+  const env: NodeJS.ProcessEnv = { ...process.env, DIST_RULES_URL: distRules.href, DIST_RECOGNITION_URL: distRecognition.href };
+  delete env.NODE_OPTIONS;
+  const script = `
+    import assert from "node:assert/strict";
+    import { once } from "node:events";
+    import { Worker } from "node:worker_threads";
+
+    const worker = new Worker(new URL(process.env.DIST_RULES_URL), {
+      execArgv: [], env: {},
+      resourceLimits: { maxOldGenerationSizeMb: 48, maxYoungGenerationSizeMb: 8 },
+      workerData: { role: "shared-file-classification", maxTextBytes: 128 * 1024 },
+    });
+    const [ready] = await once(worker, "message", { signal: AbortSignal.timeout(5000) });
+    assert.deepEqual(ready, { type: "ready" });
+    await worker.terminate();
+
+    const { inspectAsset, unknownAsset } = await import(process.env.DIST_RECOGNITION_URL);
+    const apiSample = Buffer.from(JSON.stringify({ openapi: "3.1.0", info: { title: "订单", version: "1" }, paths: {} }));
+    const webSample = Buffer.from(JSON.stringify({ name: "订单", start_url: "/orders", display: "browser" }));
+    const realTimeout = AbortSignal.timeout;
+
+    const bootAbort = new AbortController();
+    AbortSignal.timeout = (ms) => (ms === 5000 ? bootAbort.signal : realTimeout(ms));
+    const cold = inspectAsset(apiSample);
+    await Promise.resolve();
+    bootAbort.abort();
+    AbortSignal.timeout = realTimeout;
+    assert.equal(await cold, undefined);
+    const recovered = await inspectAsset(apiSample);
+    assert.equal(recovered?.evidence, "openapi");
+    assert.deepEqual(recovered?.kinds, ["api"]);
+
+    const parseAbort = new AbortController();
+    AbortSignal.timeout = (ms) => (ms === 3000 ? parseAbort.signal : realTimeout(ms));
+    const slow = inspectAsset(webSample);
+    await Promise.resolve();
+    parseAbort.abort();
+    AbortSignal.timeout = realTimeout;
+    assert.deepEqual(await slow, { ...unknownAsset(), evidence: "limit" });
+    const next = await inspectAsset(webSample);
+    assert.equal(next?.evidence, "web_manifest");
+    assert.deepEqual(next?.domains, ["web"]);
+  `;
+  await promisify(execFile)(process.execPath, ["--input-type=module", "--eval", script], { env, timeout: 20_000 });
 });
 
 test("并发识别不无限缓存文件，繁忙时返回待补算，空闲后按原内容识别", async () => {
