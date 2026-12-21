@@ -1,6 +1,6 @@
 # 0033. 共享资产按 Job 冻结候选上限与按 Attempt 受控按需只读交付
 
-> 状态：**提议（待评审）**（阶段 B–C 实施前置架构决策；尚未进入代码实现与工程验收，不得作为已落地能力引用；当前 `as-built` 仍以阶段 A 人用目录与既有 `FR-ASSET-003` 全量冻结预挂载生效）
+> 状态：**提议（待评审）**（阶段 B–C 实施前置架构决策；尚未进入代码实现与工程验收，不得作为已落地能力引用；当前 `main` `as-built` 仅运行既有共享资产目录与既有 `FR-ASSET-003` 全量冻结预挂载，提案 [#1668](https://github.com/SummerSec/DeepSonar/pull/1668) 阶段 A 后端与 Web 实施 [#1723](https://github.com/SummerSec/DeepSonar/pull/1723) 尚未合并）
 > 决策日期：2026-12-21（提议态）
 > 同步日期：2026-12-21
 > 来源：[#1668](https://github.com/SummerSec/DeepSonar/pull/1668) / [ADR 0032](0032-shared-asset-version-references.md) / [`application.ts`](../../../apps/scheduler/src/domains/shared-assets/application.ts) / [`catalog.ts`](../../../apps/scheduler/src/domains/shared-assets/catalog.ts) / [`shared-assets-volume.ts`](../../../packages/runtime-sandbox/src/shared-assets-volume.ts) / [`kubernetes-shared-assets-volume.ts`](../../../packages/runtime-sandbox/src/kubernetes-shared-assets-volume.ts)
@@ -14,7 +14,7 @@
 2. **现行规范与双运行时约束必须在阶段 B–C 实施前正式收口**：
    - 现行 [FR-ASSET-003](../01-system-specification.md#fr-asset-003-job-资产选择和只读挂载冻结) 规定 Job 冻结资产选择并直接以只读路径挂载；要拆分为「冻结候选上限 + 初始仅提供必需原件 + 运行中按需只读交付」，必须在实施前通过独立 ADR 正式修订该规范口径，同时严格沿用 [ADR 0032](0032-shared-asset-version-references.md) 建立的消息、报告与项目包不可变版本引用边界。
    - 现有 [`DockerSharedAssetsVolumeManager`](../../../packages/runtime-sandbox/src/shared-assets-volume.ts) 与 [`KubernetesSharedAssetsVolumeManager`](../../../packages/runtime-sandbox/src/kubernetes-shared-assets-volume.ts) 均为一次性全量写入并把整个卷以只读方式挂载给来宾，且两者目前均**没有**「宿主私有暂存区与来宾可见发布子树隔离 + 同卷原子不可覆盖发布」的真实环境证明；Kubernetes PVC 路径亦尚未具备 Docker 侧的 generation 隔离语义（见[共享资产专题](../../SHARED_ASSET_BLOB_STORE.md#跨-attempt-共享卷生命周期871)）。
-   - 提案 [#1668](https://github.com/SummerSec/DeepSonar/pull/1668) 将落地分为 A（人用目录与分类基础）、B（任务意图到冻结候选选择与排序离线验证）、C（受控按需只读交付与双运行时验证）、D（多任务复用、长期复查与独立质量上线门）四个阶段。为避免阶段 B 与阶段 C 并行开发时在快照格式、控制契约、效果结算、报告引用和运行时边界上产生接口漂移，需要本 ADR 先行冻结双方共用的单一目标契约。
+   - 截至 `2026-12-21`，当前 `main` 仅运行既有共享资产目录与既有 `FR-ASSET-003` 全量冻结预挂载；提案 [#1668](https://github.com/SummerSec/DeepSonar/pull/1668) 将后续演进分为 A（人用目录与分类基础，后端与 Web 实施见待合并的 [#1723](https://github.com/SummerSec/DeepSonar/pull/1723)）、B（任务意图到冻结候选选择与排序离线验证）、C（受控按需只读交付与双运行时验证）、D（多任务复用、长期复查与独立质量上线门）四个阶段。为避免阶段 B 与阶段 C 并行开发时在快照格式、控制契约、效果结算、报告引用和运行时边界上产生接口漂移，需要本 ADR 先行冻结双方共用的单一目标契约。
    - 当前 [`TasksPage.tsx`](../../../apps/web/src/pages/TasksPage.tsx) 无通用共享资产版本选择项；[`isolateKnowledgeJob`](../../../apps/scheduler/src/domains/project-knowledge/job-isolation.ts) 与 [`persistPreparedJob`](../../../apps/scheduler/src/job-creation.ts) 中的 `trial` 分支仅清空 `shared_assets: []`；[`resolveReportCitations`](../../../apps/scheduler/src/report-citations.ts) 仅校验冻结来源与作业清单交集，尚未核对 Attempt 级已确认交付事实。
 
 ## 决策
@@ -98,7 +98,7 @@
 
 1. 拟在 [`packages/shared-types/src/index.ts`](../../../packages/shared-types/src/index.ts) 与 Scheduler Control API 新增受治理操作 `request_shared_asset`（遵循 [ADR 0003](0003-api-only-control.md) 与 `FR-CTRL-007` / `FR-CTRL-008` / `FR-CTRL-009`）：
    - **第一层（shared Zod 严格校验）**：单次仅接受本作业候选清单返回的一对精确 `(version_id, content_sha256)`，拒绝未知键与越界字段，沿用统一受控操作信封中的幂等键与修订号；**严禁**接受宿主机路径、对象存储 URI、目标挂载路径、任意 `project_id`、权限开关或版本号切换指令，不支持改写内容或执行文件；
-   - **第二层（宿主 handler 边界核验）**：校验短期 Job capability token、操作白名单、Job/Attempt 活跃状态、有效租约、冻结候选上限归属，并实时重验当前项目权限、平台开关与资产状态（冻结清单只限定上限：权限撤销或隔离立即缩小范围，新增授权不得为已冻结作业扩容）；
+   - **第二层（宿主 handler 边界核验）**：校验短期 Job capability token、操作白名单、Job/Attempt 活跃状态、有效租约、冻结候选上限归属，并实时重验当前项目权限、平台开关与资产状态（冻结清单只限定上限：权限撤销或隔离对后续发现与补取立即缩小范围，新增授权不得为已冻结作业扩容；撤权与跨系统首次可见的残余窗口边界见 §7.2）；
    - **第三层（应用事务与效果结算）**：在同一事务内执行去重、额度原子预留与 `job_attempt_effects` 登记，外部物化与发布严格位于数据库授权事务之外。
 
 #### 5.2 最小权限白名单与强隔离作业禁权
@@ -148,10 +148,11 @@
    - 对象存储/本地 BlobStore 读取与完整 SHA-256 校验必须在数据库授权事务之外执行，禁止在数据库事务中等待外部 I/O；
    - 校验通过后，在短临界区内重验当前权限、项目 `platform_enabled`、资产活跃/非隔离状态、Job/Attempt 活跃态、有效租约、取消标记与卷代际；
    - 通过后在同一文件系统内执行**原子、不可覆盖发布**（如硬链接至发布子树目标路径后清理暂存项，目标已存在时拒绝覆盖），再经运行时核验目标路径与预期版本可见，才在 `job_attempt_effects` 结算 `settled` 并对外返回 `read_path`。
-2. **中途撤权、归档、隔离、取消、租约过期与换代**：
-   - 数据库提交与外部文件可见性不具备跨系统原子性；发布前最后一次复核所见的撤权、归档、隔离、平台关停、Job 取消、租约过期或卷换代必须立即生效，阻止尚未交付的文件进入发布子树；
-   - 旧 Attempt 或旧代际的迟到动作**严禁**写入或污染新代际卷；
-   - 对撤权前已进入只读发布子树的副本，系统如实声明**无法追回**，既不承诺撤销已交付字节，也不改写历史引用。
+2. **中途撤权、归档、隔离、取消、租约过期、换代与残余竞态窗口**：
+   - 数据库撤权/状态变更提交与跨系统外部文件首次可见之间**不具备跨系统原子性**。在「最后一次复核通过 → 数据库提交撤权/归档/隔离/平台关停/取消/租约过期 → 外部文件才在发布子树首次可见」之间客观存在残余竞态窗口；**除非目标运行时明确证明撤权与发布经过共同的顺序控制，否则必须如实声明该残余窗口存在，严禁宣称绝对零窗口立即阻断**；
+   - **可承诺的阻断边界**：发布前最后一次复核已观测到的撤权、归档、隔离、平台关停、Job 取消、租约过期或卷换代，必须阻止该文件进入发布子树；撤权提交后对所有后续新发起的目录发现与按需补取立即阻断；旧 Attempt 或旧代际的迟到动作**严禁**写入或污染新代际卷；
+   - **窗口内已发生或未知效果的处理**：对撤权前已进入只读发布子树的副本、以及落入上述残余窗口内已发生首次可见或状态未知（`effect_pending` / `unknown`）的外部效果，系统仅如实记录事实并按卷、代际、版本、路径与摘要对账，**不承诺追回已可见字节**，**不把未知效果标为成功**，**严禁自动重放**，也不改写历史引用；
+   - **并发撤权实测验收**：Docker 与 Kubernetes 两种运行时必须分别使用**无敏感内容的合成文件**构造「最后一次复核通过后并发提交撤权」的交错场景，**直接从来宾侧观测目标文件是否首次可见及其内容**并与效果账本交叉核对，不得仅凭最终回执认定阻断成立。
 
 #### 7.3 按需建卷、卷代际归属与双运行时独立实证
 
@@ -186,13 +187,13 @@
 2. **阶段 C（从冻结清单到只读交付，双运行时单契约验收）**：在同一冻结清单上打通初始提供、`list_shared_assets` 排序过滤、`request_shared_asset` 运行中补取、`job_attempt_effects` 回执核对、`report_citations` 已交付核对及全部失败恢复路径（覆盖提案 [#1668](https://github.com/SummerSec/DeepSonar/pull/1668) 第 10.1 节场景 06–20）。Docker 与 Kubernetes 分别完成真实环境（含远端执行、慢存储、重复清理）验收。
 3. **阶段 D（多任务复用、长期复查与上线硬门）**：未满足以下全部硬门时**禁止宣告整体交付或上线切换**：
    - **独立人工标注留出集评测**：按项目、产品家族与相同内容分组隔离调参与留出集，查看留出集前冻结统计口径（不得看结果后回改门槛）；记录每领域确定分类精确率、召回率、拒判率、纠错率与样本数（2026-12-16 提案评审阈值：每领域确定分类精确率 ≥ 95%、明确可判断样本召回率 ≥ 80%、独立标注相关资料任务前 5 条至少命中 1 份 ≥ 90%，明确必需版本误放行、静默错版与漏报均为 0；当前实测结果均为 `unknown`）。缺样本或未达标的领域/规则仅关闭确定值判断并保持未验证，绝不以降低权限门槛或要求用户全量复核换取指标；
-   - **双运行时真实环境证明**：Docker 与 Kubernetes 各自独立提交来宾只读发布子树隔离、宿主私有暂存不可见、同卷原子不可覆盖发布、卷代际归属与重复清理的实证记录；
+   - **双运行时真实环境证明**：Docker 与 Kubernetes 各自独立提交来宾只读发布子树隔离、宿主私有暂存不可见、同卷原子不可覆盖发布、卷代际归属、重复清理，以及使用无敏感内容合成文件构造「复核后并发撤权」交错并直接观测来宾侧首次可见性（不以最终回执替代）的实证记录；
    - **生产级对象存储验证**：在 S3 兼容对象存储（`BLOB_STORE=s3`）独立真实环境下验证按需物化、完整长度/SHA-256 校验、存储暂不可用与临时空间不足下的零半写入及恢复语义；
    - **复用与长期复查闭环**：验证双任务共用同一 `version_id`、消息附件、两类报告定稿引用、按当前配置重跑、`.deepsonarpack` 双向迁移，以及同授权对照组下的真实交付字节开销（无真实样本前不承诺传输节省比例）；权限、版本、隔离、交付原子性与历史引用任一失败均阻止切换。
 
 ## 状态
 
-- **2026-12-21：提议（待评审）**。作为提案 [#1668](https://github.com/SummerSec/DeepSonar/pull/1668) 阶段 B–C 实施前置独立架构决策起草，固化三份记录分层、`shared_asset_inputs[]`、`agent_snapshot_json.shared_assets` / `shared_assets_revision`、`list_shared_assets`、`request_shared_asset`、`report_citations` 已交付核对与 Docker/Kubernetes 双运行时只读按需交付单一契约。当前未修改任何代码、schema 或 OpenAPI，不改变现有 `as-built` 全量冻结预挂载与阶段 A 人用目录行为；待架构评审定稿并随阶段 B–C 实现与对应工程/运行时验收通过后，再按阶段推进为「已采纳」并同步修订 `01`、`06`、`07`、`08`、`09`、`10`、`12` 架构视图与 `traceability.md`。
+- **2026-12-21：提议（待评审）**。作为提案 [#1668](https://github.com/SummerSec/DeepSonar/pull/1668) 阶段 B–C 实施前置独立架构决策起草，固化三份记录分层、`shared_asset_inputs[]`、`agent_snapshot_json.shared_assets` / `shared_assets_revision`、`list_shared_assets`、`request_shared_asset`、`report_citations` 已交付核对与 Docker/Kubernetes 双运行时只读按需交付单一契约。当前未修改任何代码、schema 或 OpenAPI，不改变当前 `main` 已运行的既有共享资产目录与既有 `FR-ASSET-003` 全量冻结预挂载行为，也不改变待合并阶段 A 实施（[#1723](https://github.com/SummerSec/DeepSonar/pull/1723)）的人用目录范围；待架构评审定稿并随阶段 B–C 实现与对应工程/运行时验收通过后，再按阶段推进为「已采纳」并同步修订 `01`、`06`、`07`、`08`、`09`、`10`、`12` 架构视图与 `traceability.md`。
 
 ## 后果
 
@@ -211,7 +212,7 @@
   - **阶段 B–D 实施验收（随对应代码 PR 接线并实测）**：
     - 单元与契约：`pnpm ci:unit:shared-assets`、`pnpm ci:unit:runtime-sandbox`、`pnpm ci:unit:job-lifecycle`、`pnpm ci:unit:authz`、`pnpm ci:unit:executor-real`（覆盖快照冻结、排序确定性、三层校验、白名单隔离、错版 `RepairFeedback` 修正闭环与去重逻辑）；
     - 数据库与集成：`pnpm ci:integration:shared-assets`、`pnpm ci:integration:shared-assets-volume`、`pnpm ci:integration:platform-api`、`pnpm ci:integration:dispatch-limits`、`pnpm ci:integration:authz-boundaries`、`pnpm ci:integration:transfer-export`（覆盖事务一致性、并发原子额度预留、中途撤权/隔离/取消/换代阻断、`effect_pending`/`unknown` 对账恢复、`report_citations` 已交付核对与项目包往返）；
-    - 真实环境与质量门：Docker 与 Kubernetes 独立真实环境证明、S3 兼容存储真实/独立环境验证、以及阶段 D 独立人工标注留出集与对照组实测报告。
+    - 真实环境与质量门：Docker 与 Kubernetes 独立真实环境证明（含使用无敏感内容合成文件构造复核后并发撤权交错并直接观测来宾侧首次可见性）、S3 兼容存储真实/独立环境验证、以及阶段 D 独立人工标注留出集与对照组实测报告。
 
 ## 替代方案
 
