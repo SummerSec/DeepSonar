@@ -22,7 +22,7 @@ import {
   rulesForProject,
   SEVERITY_RANK,
 } from "./core.js";
-import { recordJobSharedAssets } from "./domains/shared-assets/index.js";
+import { freezeVerifySharedAssetSnapshot, recordJobSharedAssets } from "./domains/shared-assets/index.js";
 import { maybeDispatchFindingReport } from "./report.js";
 import { freezeAgentSnapshotNetworkPolicy } from "./domains/role-runtime-snapshot/index.js";
 import { inc } from "./metrics.js";
@@ -625,11 +625,13 @@ export async function createVerifyRound(
 
   if (openRound && !existingRoundIsWaiting) return null;
 
-  const snapshot = await freezeAgentSnapshotNetworkPolicy(
+  const frozenSubject = freezeVerifyFindingSubject(opts.finding);
+  const resolvedVerifySnapshot = await freezeVerifySharedAssetSnapshot(
     tx as unknown as typeof sql,
-    opts.canvasId,
     await resolveAgentSnapshotForJob(tx as unknown as typeof sql, opts.projectId, "verify_finding", [findingId]),
+    { findingId, subjectArtifactRefs: frozenSubject.artifact_refs, evidence },
   );
+  const snapshot = await freezeAgentSnapshotNetworkPolicy(tx as unknown as typeof sql, opts.canvasId, resolvedVerifySnapshot);
   const { snapshotWithKnobs: runtimeSnapshot, knobs } = await freezeJobRuntimeConfiguration(
     // SAFETY: postgres.js transaction handles have the same tagged-template interface.
     tx as unknown as typeof sql, { projectId: opts.projectId, type: "verify_finding" }, snapshot);
@@ -649,7 +651,7 @@ export async function createVerifyRound(
         payload_json: {
           scheduling_purpose: "verify",
           verification_eligibility: "eligible",
-          finding: freezeVerifyFindingSubject(opts.finding),
+          finding: frozenSubject,
           verification_attempt: nextAttempt,
           reason: opts.reason ?? "auto",
           ...(opts.manualOverride

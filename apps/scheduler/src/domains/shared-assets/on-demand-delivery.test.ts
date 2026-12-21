@@ -25,9 +25,11 @@ import {
   PROVEN_PRE_PUBLISH_ERROR_CODES,
   SHARED_ASSET_DELIVER_EFFECT_KIND,
   SharedAssetDeliveryRejectionError,
+  applyIndependentVerifySharedAssetPolicy,
   canSnapshotListSharedAssets,
   canSnapshotRequestSharedAssets,
   executeRequestSharedAsset,
+  extractVerifyEvidenceAssetApprovals,
   resolveSnapshotSharedAssetIsolationMode,
   selectInitialDeliveredSharedAssets,
   verifyLiveSharedAssetDeliveryAccess,
@@ -672,4 +674,135 @@ test("#34 P2：Attempt 行锁必须使用 FOR NO KEY UPDATE OF a，避免无谓�
   const noKeyLocks = source.match(/FOR\s+NO\s+KEY\s+UPDATE\s+OF\s+a\b/gu) ?? [];
   assert.equal(noKeyLocks.length, 2, "reserveInitialSharedAssetDeliveries 与 executeRequestSharedAsset 均须使用 FOR NO KEY UPDATE OF a");
   assert.equal(/\bFOR\s+UPDATE\b/u.test(source), false, "不得在 on-demand-delivery.ts 中使用过重的裸 FOR UPDATE");
+});
+
+test("#74：verify_finding 仅对经独立性核准的客观归档初始只读挂载，未核准候选与 request_shared_asset 严格拒绝", async () => {
+  const findingId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const otherFindingId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const reaArchive = sampleCandidate({
+    asset_id: "11111111-1111-4111-8111-111111111121",
+    version_id: "22222222-2222-4222-8222-222222222121",
+    key: "rea-e2e/maker-job/observation.json",
+    sha256: "1".repeat(64),
+    mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/rea-e2e/maker-job/observation.json`,
+  });
+  const findingArchive = sampleCandidate({
+    asset_id: "11111111-1111-4111-8111-111111111122",
+    version_id: "22222222-2222-4222-8222-222222222122",
+    scope: "finding",
+    finding_id: findingId,
+    key: "poc/crash.bin",
+    sha256: "2".repeat(64),
+    mount_path: `${SHARED_ASSETS_READONLY_ROOT}/finding/${findingId}/poc/crash.bin`,
+  });
+  const unapprovedProject = sampleCandidate({
+    asset_id: "11111111-1111-4111-8111-111111111123",
+    version_id: "22222222-2222-4222-8222-222222222123",
+    key: "internal/unapproved-notes.md",
+    sha256: "3".repeat(64),
+    mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/internal/unapproved-notes.md`,
+  });
+  const unapprovedOtherFinding = sampleCandidate({
+    asset_id: "11111111-1111-4111-8111-111111111124",
+    version_id: "22222222-2222-4222-8222-222222222124",
+    scope: "finding",
+    finding_id: otherFindingId,
+    key: "poc/other.bin",
+    sha256: "4".repeat(64),
+    mount_path: `${SHARED_ASSETS_READONLY_ROOT}/finding/${otherFindingId}/poc/other.bin`,
+  });
+
+  const rawVerifySnapshot = baseSnapshot({
+    name: "verify",
+    role_kind: "system",
+    platform_tools: ["emit_progress", "mark_job_done", "request_shared_asset"],
+    shared_assets: [reaArchive, findingArchive, unapprovedProject, unapprovedOtherFinding],
+  });
+
+  // 1) 未经核准原始 verify 快照：禁止全量预挂载且禁止按需补取。
+  assert.deepEqual(selectInitialDeliveredSharedAssets(rawVerifySnapshot, { type: "verify_finding" }), []);
+  assert.equal(canSnapshotRequestSharedAssets(rawVerifySnapshot, "verify_finding"), false);
+  assert.equal(planAttemptSharedAssetsPreparation(rawVerifySnapshot, { type: "verify_finding" }).createVolume, false);
+
+  // 2) 经 applyIndependentVerifySharedAssetPolicy 冻结后：仅核准的客观归档进入初始只读挂载，未核准候选全部剥离。
+  const approvals = extractVerifyEvidenceAssetApprovals(
+    [{ uri: "shared://poc/unused-missing.bin" }],
+    {
+      review: [{ node_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", artifact_refs: [{ uri: reaArchive.mount_path, sha256: reaArchive.sha256 }] }],
+      test: [],
+    },
+  );
+  const frozenVerify = applyIndependentVerifySharedAssetPolicy(rawVerifySnapshot, {
+    findingId,
+    artifactRefs: approvals.artifactRefs,
+    observedDigests: approvals.observedDigests,
+  });
+
+  assert.equal(frozenVerify.shared_assets_isolation_mode, "independent_review");
+  assert.equal(frozenVerify.shared_assets_policy?.can_request_assets, false);
+  assert.equal(frozenVerify.shared_assets_policy?.can_list_catalog, false);
+  assert.equal(frozenVerify.shared_assets_policy?.allow_initial_delivery, true);
+  assert.deepEqual(
+    (frozenVerify.shared_assets ?? []).map((item) => item.version_id),
+    [reaArchive.version_id, findingArchive.version_id],
+  );
+  assert.deepEqual(
+    frozenVerify.shared_assets_policy?.initial_delivery_version_ids,
+    [reaArchive.version_id, findingArchive.version_id],
+  );
+  assert.equal((frozenVerify.shared_assets ?? []).every((item) => item.initial_delivery === true), true);
+
+  const initial = selectInitialDeliveredSharedAssets(frozenVerify, { type: "verify_finding" });
+  assert.deepEqual(initial.map((item) => item.version_id), [reaArchive.version_id, findingArchive.version_id]);
+
+  const plan = planAttemptSharedAssetsPreparation(frozenVerify, { type: "verify_finding" });
+  assert.equal(plan.createVolume, true);
+  assert.equal(plan.onDemandEnabled, false);
+  assert.equal(plan.candidateCount, 2);
+  assert.deepEqual(plan.initialAssets.map((item) => item.version_id), [reaArchive.version_id, findingArchive.version_id]);
+
+  // 3) 即使已核准部分初始只读归档，verify_finding 仍严禁调用 request_shared_asset。
+  assert.equal(canSnapshotRequestSharedAssets(frozenVerify, "verify_finding"), false);
+  await assert.rejects(
+    executeRequestSharedAsset(
+      {
+        db: createMockSql(() => []).db,
+        jobId: "10000000-0000-4000-8000-000000000091",
+        jobType: "verify_finding",
+        attemptId: "10000000-0000-4000-8000-000000000092",
+        projectId: "00000000-0000-4000-8000-000000000001",
+        snapshot: frozenVerify,
+        volumeGeneration: "10000000-0000-4000-8000-000000000093",
+        runtime: null,
+        materializeBlob: async () => "/tmp/unused",
+      },
+      {
+        rawPayload: { version_id: reaArchive.version_id, content_sha256: reaArchive.sha256 },
+        idempotencyKey: "55555555-5555-4555-8555-555555555599",
+      },
+    ),
+    (err: unknown) => err instanceof SharedAssetDeliveryRejectionError
+      && err.rejection.errorCode === "shared_asset_request_forbidden",
+  );
+
+  // 4) 无任何核准归档时不建空卷；若叠加 knowledge_isolated / trial 则强制零资产。
+  const noApproved = applyIndependentVerifySharedAssetPolicy(
+    baseSnapshot({ name: "verify", role_kind: "system", shared_assets: [unapprovedProject] }),
+    { findingId },
+  );
+  assert.deepEqual(noApproved.shared_assets, []);
+  assert.equal(noApproved.shared_assets_policy?.allow_initial_delivery, false);
+  assert.equal(planAttemptSharedAssetsPreparation(noApproved, { type: "verify_finding" }).createVolume, false);
+
+  const trialVerify = applyIndependentVerifySharedAssetPolicy(
+    baseSnapshot({
+      name: "verify",
+      role_kind: "system",
+      knowledge_assignment: { stage: "trial" } as never,
+      shared_assets: [reaArchive, findingArchive],
+    }),
+    { findingId, approvedVersionIds: [reaArchive.version_id] },
+  );
+  assert.deepEqual(trialVerify.shared_assets, []);
+  assert.equal(planAttemptSharedAssetsPreparation(trialVerify, { type: "verify_finding" }).createVolume, false);
 });

@@ -8,6 +8,7 @@
  * 3. `effect_pending` 与 `unknown` 严格走只读对账（`reconcilePendingPublish`），严禁自动重放。
  * 4. 隔离/无权/跨项目请求一律 fail closed 且不披露资产是否存在、是否隔离或归属。
  */
+import { createHash } from "node:crypto";
 import type {
   OnDemandPublishErrorCode,
   PrePublishCheckResult,
@@ -310,6 +311,225 @@ export function selectInitialDeliveredSharedAssets(
     }
   }
   return [...deduped.values()];
+}
+
+export interface IndependentVerifySharedAssetApprovalInput {
+  findingId?: string | null;
+  artifactRefs?: ReadonlyArray<{ uri?: string | null; sha256?: string | null }>;
+  observedDigests?: ReadonlyArray<string | null | undefined>;
+  approvedVersionIds?: ReadonlyArray<string | null | undefined>;
+}
+
+const SHARED_ASSET_VERSION_URI_RE = /^shared-asset-version:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/iu;
+
+function computeSharedAssetSelectionRevision(
+  assets: ReadonlyArray<Pick<SharedAssetSelection, "version_id" | "sha256" | "mount_path">>,
+): string {
+  return createHash("sha256")
+    .update(JSON.stringify(assets.map(({ version_id, sha256, mount_path }) => ({ version_id, sha256, mount_path }))))
+    .digest("hex");
+}
+
+function normalizeSharedUriKey(uri: string): string | null {
+  if (!uri.startsWith("shared://")) return null;
+  const stripped = uri.slice("shared://".length).replace(/^\/+/u, "").trim();
+  return stripped.length > 0 ? stripped : null;
+}
+
+/**
+ * 从 `freezeVerifyFindingSubject` 客观物证引用与独立 `evidence`（已剔除原 maker Job）中提取核准依据，
+ * 供 `verify.ts` 构造 `independent_review` 客观归档初始交付白名单（绝不消费 maker 文本自述）。
+ */
+export function extractVerifyEvidenceAssetApprovals(
+  subjectArtifactRefs: ReadonlyArray<{ uri: string; sha256?: string }>,
+  evidence: { review?: ReadonlyArray<Record<string, unknown>>; test?: ReadonlyArray<Record<string, unknown>> },
+): {
+  artifactRefs: Array<{ uri?: string; sha256?: string }>;
+  observedDigests: string[];
+  evidenceNodeIds: string[];
+} {
+  const artifactRefs: Array<{ uri?: string; sha256?: string }> = subjectArtifactRefs.map((ref) => ({
+    uri: ref.uri,
+    ...(ref.sha256 ? { sha256: ref.sha256 } : {}),
+  }));
+  const observedDigests: string[] = [];
+  const evidenceNodeIds: string[] = [];
+
+  for (const row of [...(evidence.review ?? []), ...(evidence.test ?? [])]) {
+    if (typeof row.node_id === "string" && UUID_RE.test(row.node_id)) {
+      evidenceNodeIds.push(row.node_id);
+    }
+    const refs = Array.isArray(row.artifact_refs) ? row.artifact_refs : [];
+    for (const item of refs) {
+      if (typeof item === "string" && item.trim()) {
+        artifactRefs.push({ uri: item.trim() });
+      } else if (item && typeof item === "object") {
+        const uri = typeof (item as { uri?: unknown }).uri === "string" ? String((item as { uri: string }).uri).trim() : "";
+        const sha256 = typeof (item as { sha256?: unknown }).sha256 === "string" ? String((item as { sha256: string }).sha256).trim() : "";
+        if (uri || sha256) artifactRefs.push({ ...(uri ? { uri } : {}), ...(sha256 ? { sha256 } : {}) });
+      }
+    }
+    const digests = Array.isArray(row.observed_content_digests) ? row.observed_content_digests : [];
+    for (const digest of digests) {
+      if (typeof digest === "string" && SHA256_RE.test(digest.trim().toLowerCase())) {
+        observedDigests.push(digest.trim().toLowerCase());
+      } else if (digest && typeof digest === "object") {
+        const raw = typeof (digest as { sha256?: unknown }).sha256 === "string"
+          ? String((digest as { sha256: string }).sha256).trim().toLowerCase()
+          : "";
+        if (SHA256_RE.test(raw)) observedDigests.push(raw);
+      }
+    }
+  }
+  return { artifactRefs, observedDigests, evidenceNodeIds: [...new Set(evidenceNodeIds)] };
+}
+
+/**
+ * 为 `verify_finding`（`independent_review`）冻结独立复核共享资产交付边界（ADR-0033 §5.2）：
+ * - 严禁 `request_shared_asset`（`can_request_assets: false`）、严禁全量预挂载、严禁暴露未经独立性核准的项目目录文件；
+ * - 仅保留并标记经独立性核准的客观复核归档为 `initial_delivery: true`（同步写入 `shared_assets_policy.initial_delivery_version_ids`），
+ *   使其通过 `published/` 只读子树挂载给独立复核沙箱；
+ * - 若作业同时处于 `knowledge_isolated` / `trial_arm_asset_free` 隔离态，严格保持零资产、零挂载。
+ */
+export function applyIndependentVerifySharedAssetPolicy(
+  snapshot: AgentRuntimeSnapshot,
+  input: IndependentVerifySharedAssetApprovalInput,
+): AgentRuntimeSnapshot {
+  const mode = resolveSnapshotSharedAssetIsolationMode(snapshot, "verify_finding");
+  if (mode === "knowledge_isolated" || mode === "trial_arm_asset_free") {
+    return {
+      ...snapshot,
+      shared_assets: [],
+      shared_assets_revision: undefined,
+      shared_assets_isolation_mode: mode,
+      shared_assets_policy: {
+        isolation_mode: mode,
+        can_list_catalog: false,
+        can_request_assets: false,
+        allow_initial_delivery: false,
+        expose_prompt_hint: false,
+        initial_delivery_version_ids: [],
+      },
+    };
+  }
+
+  const canonicalFindingId = typeof input.findingId === "string" && UUID_RE.test(input.findingId.trim())
+    ? input.findingId.trim().toLowerCase()
+    : null;
+  const approvedVersions = new Set<string>();
+  const approvedSha256 = new Set<string>();
+  const approvedMountPaths = new Set<string>();
+  const approvedSharedKeys = new Set<string>();
+
+  for (const id of input.approvedVersionIds ?? []) {
+    if (typeof id === "string" && UUID_RE.test(id.trim())) {
+      approvedVersions.add(id.trim().toLowerCase());
+    }
+  }
+  for (const digest of input.observedDigests ?? []) {
+    if (typeof digest === "string") {
+      const normalized = digest.trim().toLowerCase();
+      if (SHA256_RE.test(normalized)) approvedSha256.add(normalized);
+    }
+  }
+  for (const ref of input.artifactRefs ?? []) {
+    const uri = typeof ref.uri === "string" ? ref.uri.trim() : "";
+    if (uri) {
+      const versionMatch = SHARED_ASSET_VERSION_URI_RE.exec(uri);
+      if (versionMatch) {
+        approvedVersions.add(versionMatch[1]!.toLowerCase());
+      } else if (uri.startsWith(`${SHARED_ASSETS_READONLY_ROOT}/`)) {
+        approvedMountPaths.add(uri);
+      } else {
+        const sharedKey = normalizeSharedUriKey(uri);
+        if (sharedKey) approvedSharedKeys.add(sharedKey);
+      }
+    }
+    const sha = typeof ref.sha256 === "string" ? ref.sha256.trim().toLowerCase() : "";
+    if (SHA256_RE.test(sha)) approvedSha256.add(sha);
+  }
+
+  const candidates = Array.isArray(snapshot.shared_assets) ? snapshot.shared_assets : [];
+  const approved: SharedAssetSelection[] = [];
+  const seenVersionIds = new Set<string>();
+  for (const candidate of candidates) {
+    const versionKey = candidate.version_id.toLowerCase();
+    if (seenVersionIds.has(versionKey)) continue;
+    let relativeMountKey: string | null = null;
+    try {
+      relativeMountKey = relativePathForSharedAssetMountPath(candidate.mount_path);
+    } catch {
+      relativeMountKey = null;
+    }
+    const isApproved =
+      (candidate.scope === "finding" && canonicalFindingId !== null && candidate.finding_id?.toLowerCase() === canonicalFindingId)
+      || approvedVersions.has(versionKey)
+      || approvedSha256.has(candidate.sha256.toLowerCase())
+      || approvedMountPaths.has(candidate.mount_path)
+      || approvedSharedKeys.has(candidate.key)
+      || (relativeMountKey !== null && approvedSharedKeys.has(relativeMountKey));
+    if (!isApproved) continue;
+    seenVersionIds.add(versionKey);
+    approved.push({
+      ...candidate,
+      initial_delivery: true,
+      delivery_mode: "delivered",
+    });
+  }
+
+  return {
+    ...snapshot,
+    shared_assets: approved,
+    shared_assets_revision: computeSharedAssetSelectionRevision(approved),
+    shared_assets_isolation_mode: "independent_review",
+    shared_assets_policy: {
+      isolation_mode: "independent_review",
+      can_list_catalog: false,
+      can_request_assets: false,
+      allow_initial_delivery: approved.length > 0,
+      expose_prompt_hint: approved.length > 0,
+      initial_delivery_version_ids: approved.map((item) => item.version_id),
+    },
+  };
+}
+
+/**
+ * 生产 `verify_finding` 冻结入口：基于 `freezeVerifyFindingSubject` 客观物证引用、独立 `evidence` 事实及
+ * 关联独立事实节点在 `artifacts` 中登记的客观工具归档版本，调用 `applyIndependentVerifySharedAssetPolicy`
+ * 仅放行经独立性核准的客观归档作为初始只读挂载。
+ */
+export async function freezeVerifySharedAssetSnapshot(
+  db: typeof sql,
+  snapshot: AgentRuntimeSnapshot,
+  input: {
+    findingId: string;
+    subjectArtifactRefs: ReadonlyArray<{ uri: string; sha256?: string }>;
+    evidence: { review?: ReadonlyArray<Record<string, unknown>>; test?: ReadonlyArray<Record<string, unknown>> };
+  },
+): Promise<AgentRuntimeSnapshot> {
+  const approvals = extractVerifyEvidenceAssetApprovals(input.subjectArtifactRefs, input.evidence);
+  const approvedVersionIds: string[] = [];
+  if (approvals.evidenceNodeIds.length > 0) {
+    const artifactRows = await db`
+      SELECT extensions_json, evidence_json
+        FROM artifacts
+       WHERE node_id = ANY(${approvals.evidenceNodeIds}::uuid[])`;
+    for (const row of artifactRows) {
+      const reaExt = (row.extensions_json as Record<string, unknown> | null)?.["binary.rea-cli"] as Record<string, unknown> | undefined;
+      if (typeof reaExt?.evidence_version_id === "string") approvedVersionIds.push(reaExt.evidence_version_id);
+      const evList = Array.isArray(row.evidence_json) ? row.evidence_json : [];
+      for (const ev of evList) {
+        const ref = typeof (ev as { ref?: unknown })?.ref === "string" ? String((ev as { ref: string }).ref) : "";
+        if (ref.startsWith("shared-asset-version:")) approvedVersionIds.push(ref.slice("shared-asset-version:".length));
+      }
+    }
+  }
+  return applyIndependentVerifySharedAssetPolicy(snapshot, {
+    findingId: input.findingId,
+    artifactRefs: approvals.artifactRefs,
+    observedDigests: approvals.observedDigests,
+    approvedVersionIds,
+  });
 }
 
 export function sharedAssetDeliveryEffectId(versionId: string, retrySuffix?: number): string {

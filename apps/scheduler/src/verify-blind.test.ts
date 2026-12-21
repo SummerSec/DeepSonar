@@ -8,6 +8,14 @@ import {
   hasMachineCheckableEvidence,
 } from "./verify.js";
 import { buildVerifyJobPrompt } from "./verify-prompt.js";
+import {
+  SHARED_ASSETS_READONLY_ROOT,
+  applyIndependentVerifySharedAssetPolicy,
+  canSnapshotRequestSharedAssets,
+  extractVerifyEvidenceAssetApprovals,
+  selectInitialDeliveredSharedAssets,
+} from "./domains/shared-assets/index.js";
+import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index.js";
 
 function reviewRow(overrides: Record<string, unknown> = {}) {
   return {
@@ -164,4 +172,64 @@ test("verify prompt is Fact-only close proposal and does not ask for a second re
   assert.doesNotMatch(prompt, /标题：/);
   assert.doesNotMatch(prompt, /严重度：/);
   assert.doesNotMatch(prompt, /描述：/);
+});
+
+test("blind-verify shared-asset freeze mounts ONLY approved objective archives and blocks unapproved catalog + request_shared_asset", () => {
+  const findingId = "00000000-0000-4000-8000-000000000001";
+  const subject = freezeVerifyFindingSubject({
+    id: findingId,
+    fingerprint: "fp-maker",
+    title: "secret-maker-title-never-approve",
+    summary: "maker prose mentioning internal/unapproved.md",
+    severity: "critical",
+    location: "src/auth/login.ts:42",
+    evidence_refs_json: [{ uri: "shared://project/rea-e2e/observation.json", sha256: "a".repeat(64) }],
+  });
+  const approvals = extractVerifyEvidenceAssetApprovals(subject.artifact_refs, {
+    review: [reviewRow()],
+    test: [testRow()],
+  });
+  const approvedArchive = {
+    asset_id: "11111111-1111-4111-8111-111111111101",
+    version_id: "22222222-2222-4222-8222-222222222101",
+    scope: "project" as const,
+    project_id: "00000000-0000-4000-8000-000000000010",
+    key: "rea-e2e/observation.json",
+    version: 1,
+    sha256: "a".repeat(64),
+    bytes: 512,
+    content_type: "application/json",
+    labels: {},
+    mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/rea-e2e/observation.json`,
+    finding_id: null,
+    origin: "agent" as const,
+  };
+  const unapprovedDoc = {
+    ...approvedArchive,
+    asset_id: "11111111-1111-4111-8111-111111111102",
+    version_id: "22222222-2222-4222-8222-222222222102",
+    key: "internal/unapproved.md",
+    sha256: "b".repeat(64),
+    mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/internal/unapproved.md`,
+  };
+  const snapshot = applyIndependentVerifySharedAssetPolicy(
+    {
+      name: "verify",
+      role_kind: "system",
+      platform_tools: ["emit_progress", "mark_job_done"],
+      shared_assets: [approvedArchive, unapprovedDoc],
+    } as AgentRuntimeSnapshot,
+    {
+      findingId,
+      artifactRefs: approvals.artifactRefs,
+      observedDigests: approvals.observedDigests,
+    },
+  );
+  assert.deepEqual(
+    selectInitialDeliveredSharedAssets(snapshot, { type: "verify_finding" }).map((item) => item.version_id),
+    [approvedArchive.version_id],
+  );
+  assert.equal((snapshot.shared_assets ?? []).some((item) => item.version_id === unapprovedDoc.version_id), false);
+  assert.equal(canSnapshotRequestSharedAssets(snapshot, "verify_finding"), false);
+  assert.equal(snapshot.shared_assets_policy?.can_request_assets, false);
 });
