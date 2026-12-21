@@ -81,6 +81,7 @@
 
 | 文档 | 已有能力和缺口 |
 | --- | --- |
+| [共享资产分类与按需获取提案](SHARED_ASSET_CLASSIFICATION_PROPOSAL.md) | **待架构评审**。[首版实现 #1675](https://github.com/SummerSec/DeepSonar/pull/1675)单独评审。先定稿提案，再审查目录查找、并发翻页、内容更新、配额与提交授权。后续范围另行验收，现行行为见[共享资产专题](SHARED_ASSET_BLOB_STORE.md)。 |
 | [Canvas 过程真相](TODO_CANVAS_PROCESS_TRUTH.md) | 广播与可见投影已落地；全图服务端权威布局（#148）暂缓。 |
 | [设备接入](DEVICE_ACCESS.md) | Broker 租约、多 rig 与任务级冻结已落地；真机及 Phase 2 设备范围按专题分别验收。 |
 | [模型知识收益评测协议](../agent-harness/knowledge-live/STUDY.md) | 离线协议已提供；真实模型的对照试验未独立验收。 |
