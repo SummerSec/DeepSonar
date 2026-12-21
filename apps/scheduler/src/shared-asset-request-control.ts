@@ -3,6 +3,7 @@ import {
   type SharedAssetsVolumeManager,
   type SharedAssetVolumeFile,
 } from "@deepsonar/runtime-sandbox";
+import { ControlInputError } from "./control-input.js";
 import { sql } from "./db.js";
 import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index.js";
 import { PlatformRuntimeHandlerError } from "./domains/platform-api/registry.js";
@@ -204,6 +205,16 @@ export function createSharedAssetRequester(scope: {
           next_action: rejection.next_action,
           path: rejection.path,
           details: rejection.details,
+        });
+      }
+      if (error instanceof ControlInputError) {
+        throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", error.message, {
+          statusCode: error.retryable ? 422 : 409,
+          errorCode: error.code,
+          retryable: error.retryable,
+          category: error.retryable ? "model_correctable" : "permanent_failure",
+          ...(error.path ? { path: error.path } : {}),
+          ...(error.details ? { details: error.details } : {}),
         });
       }
       throw error;

@@ -13,10 +13,12 @@ import {
 import { EFFECT_KINDS, SAFE_REPLAY_EFFECT_KINDS } from "../job-attempt/model.js";
 import { classifyEffect } from "../job-attempt/reconcile-effects.js";
 import { buildPlatformOpenApiDocument } from "../platform-api/operations.js";
-import { controlRuntimeRejection } from "../platform-api/repair.js";
+import { PlatformRuntimeHandlerError } from "../platform-api/registry.js";
+import { controlRuntimeRejection, withScopedReferenceRefresh } from "../platform-api/repair.js";
 import type { AgentRuntimeSnapshot } from "../role-runtime-snapshot/index.js";
 import { buildSharedAssetExecutorProjection } from "../../shared-asset-executor-projection.js";
 import {
+  createSharedAssetRequester,
   planAttemptSharedAssetsPreparation,
   resolveInitialPrepareFailureOutcome,
   settleFailedInitialSharedAssetsPreparation,
@@ -805,4 +807,100 @@ test("#74：verify_finding 仅对经独立性核准的客观归档初始只读�
   );
   assert.deepEqual(trialVerify.shared_assets, []);
   assert.equal(planAttemptSharedAssetsPreparation(trialVerify, { type: "verify_finding" }).createVolume, false);
+});
+
+test("#86：createSharedAssetRequester 必须将 ControlInputError 映射为 422 model_correctable（绝不漏出 500 HANDLER_FAILED）", async () => {
+  const jobId = "10000000-0000-4000-8000-000000000101";
+  const attemptId = "10000000-0000-4000-8000-000000000102";
+  const projectId = "00000000-0000-4000-8000-000000000001";
+  const generation = "10000000-0000-4000-8000-000000000103";
+  const candidate = sampleCandidate();
+
+  const mock = createMockSql((query) => {
+    if (query.includes("FROM jobs j JOIN job_attempts a")) {
+      return [{
+        job_status: "running",
+        leased: true,
+        attempt_status: "active",
+        cancel_requested: false,
+        recorded_generation: generation,
+      }];
+    }
+    if (query.includes("effect_kind = 'provision'")) {
+      return [{ generation, allocation_receipt: "11" }];
+    }
+    if (query.includes("FROM shared_asset_versions v")) {
+      return [{
+        asset_id: candidate.asset_id,
+        scope_type: "project",
+        project_id: projectId,
+        finding_id: null,
+        asset_status: "active",
+        version_id: candidate.version_id,
+        content_sha256: candidate.sha256,
+        bytes: candidate.bytes,
+        blob_uri: "fs://blob-1",
+        platform_enabled: true,
+        finding_valid: true,
+      }];
+    }
+    return [];
+  });
+
+  const requester = createSharedAssetRequester({
+    db: mock.db,
+    jobId,
+    jobType: "audit",
+    attemptId,
+    projectId,
+    snapshot: baseSnapshot(),
+    runtime: null,
+    materializeBlob: async () => "/tmp/unused",
+  });
+
+  // 1) 非候选/跨项目 version_id -> PlatformRuntimeHandlerError(OPERATION_REJECTED, 422, model_correctable) + list_shared_assets 刷新指引。
+  let nonCandidateErr: unknown;
+  try {
+    await requester(
+      { version_id: "99999999-9999-4999-8999-999999999999", content_sha256: "e".repeat(64) },
+      "55555555-5555-4555-8555-555555555601",
+    );
+  } catch (err) {
+    nonCandidateErr = err;
+  }
+  assert.ok(nonCandidateErr instanceof PlatformRuntimeHandlerError);
+  assert.equal(nonCandidateErr.code, "OPERATION_REJECTED");
+  assert.equal(nonCandidateErr.rejection?.statusCode, 422);
+  assert.equal(nonCandidateErr.rejection?.errorCode, "invalid_shared_asset_ref");
+  assert.equal(nonCandidateErr.rejection?.category, "model_correctable");
+  assert.equal(nonCandidateErr.rejection?.retryable, true);
+  const refreshedBody = withScopedReferenceRefresh(
+    controlRuntimeRejection({
+      operation: REQUEST_SHARED_ASSET_OPERATION,
+      code: nonCandidateErr.rejection!.errorCode,
+      message: nonCandidateErr.message,
+      retryable: nonCandidateErr.rejection!.retryable,
+      category: nonCandidateErr.rejection!.category,
+      statusCode: nonCandidateErr.rejection!.statusCode,
+      path: nonCandidateErr.rejection!.path,
+      details: nonCandidateErr.rejection!.details,
+    }),
+    { jobId, canvasId: null, operationIds: ["list_shared_assets", "request_shared_asset"] },
+  );
+  assert.equal(refreshedBody.repair.category, "model_correctable");
+  assert.equal(refreshedBody.repair.current_state_ref, `/control/v1/jobs/${jobId}/operations/list_shared_assets`);
+  assert.match(refreshedBody.repair.next_action ?? "", /list_shared_assets/);
+
+  // 2) content_sha256 不匹配 -> 同样映射为 422 model_correctable（shared_asset_sha256_mismatch）。
+  await assert.rejects(
+    requester(
+      { version_id: candidate.version_id, content_sha256: "f".repeat(64) },
+      "55555555-5555-4555-8555-555555555602",
+    ),
+    (err: unknown) => err instanceof PlatformRuntimeHandlerError
+      && err.code === "OPERATION_REJECTED"
+      && err.rejection?.statusCode === 422
+      && err.rejection?.errorCode === "shared_asset_sha256_mismatch"
+      && err.rejection?.category === "model_correctable",
+  );
 });

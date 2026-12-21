@@ -192,7 +192,7 @@ export function withScopedReferenceRefresh(
       repair: {
         ...body.repair,
         current_state_ref: ref,
-        next_action: "先向 current_state_ref POST 查询本作业冻结清单，成对复制同一条记录的 version_id 与 content_sha256，修正后使用新的 Idempotency-Key 重新提交 request_shared_asset。",
+        next_action: "先向 current_state_ref（list_shared_assets）POST 查询本作业冻结清单，成对复制同一条记录的 version_id 与 content_sha256，修正后使用新的 Idempotency-Key 重新提交 request_shared_asset。",
       },
     };
   }
