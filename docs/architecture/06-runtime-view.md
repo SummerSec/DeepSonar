@@ -1,7 +1,7 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2026-12-19
+> 同步日期：2026-12-21
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -196,7 +196,7 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 - **OM 唯一身份结算查询（#1230）**：OM wrapper 为请求登记 UUID，收到终止结果后按同 Job、原 token、请求 ID、workload 与 `gateway_model_request` effect 的唯一身份查询持久 effect/usage 状态（原 Attempt 终态及后续活动 Attempt 均可读，多条匹配保持 `unknown`），仅 `settled` 才提交，未知保持硬失败。详见[透明传输](../MODEL_GATEWAY_TRANSPARENCY.md)、[OM Gateway](../PI_OBSERVATIONAL_MEMORY_GATEWAY.md)与 [ADR 0017](adr/0017-transparent-gateway-settlement.md)。
 - **Responses 完成尾部与结算时序（#1252）**：[Responses 完成尾部与结算时序](../MODEL_GATEWAY_TRANSPARENCY.md#responses-完成尾部与结算时序1252)在已验证完成后允许单个精确结束标记。未压缩 Responses SSE 暂存当前完成块，待原流结束及 usage/effect 事务处理后再交付；前序内容保持流式，原 deadline、取消、回显与未知效果规则不变。
 - **主执行准入适配器与预算限制**：主执行启动/恢复由上传的[请求准入适配器](../../packages/runtime-sandbox/src/model-request-policy.ts)包装，Pi 与 DSH 主 endpoint 在运行时投影到 loopback，OM 保持真实 Gateway。每次模型 JSON 查询自身 workload allowance，cap/usage 合规才原字节转发。Pi 与 DSH 均已接 SDK 生成前逐次配置。未准入 quota/DB 回滚拒绝以原 `events` 的 scoped kernel 回执确认 `not_started`，保存失败为 `unknown`，同 UUID 不重发。
-- **完成拒绝与终态时序（#1011 / #1072）**：主扩展仅以私有宿主错误身份保留 HTTP 409 / `COMPLETION_ALREADY_ACCEPTED`，SDK 抛出的同名异常不升级为可信拒绝，既有 yielded event 转发保持独立信任边界。SDK 完整 assistant error update 等待 `message_end` 保留结构化消息错误来源，#1072 将执行终态延至 `agent_settled`；实际持久完成回执与既有 executor 门共同决定原结算。缺终态、非零退出、未知用量与其他预算拒绝均不放行，不重放模型或效果。详见[CLI 契约](../AGENT_CLI_RUNTIME_ADAPTERS.md#runner-failure-provenance-919)。
+- **完成拒绝与终态时序（#1011 / #1072 / #1740）**：主扩展仅以私有宿主错误身份保留 HTTP 409 / `COMPLETION_ALREADY_ACCEPTED`，SDK 抛出的同名异常不升级为可信拒绝，既有 yielded event 转发保持独立信任边界。SDK 完整 assistant error update 等待 `message_end` 保留结构化消息错误来源，#1072 将执行终态延至 `agent_settled`；#1740 将完成拒绝码收敛到 [`completion-refusal.ts`](../../packages/runtime-sandbox/src/completion-refusal.ts) 单一真相源，并由适配器透传 `RealAgentResult.runnerErrorCode` 覆盖 Pi 自动压缩包装的精确拒绝（不覆盖先验真实失败，非压缩外壳与伪造正文仍 fail closed）。实际持久完成回执与既有 executor 门共同决定原结算；缺终态、信号/非合规退出、未知用量与其他预算拒绝均不放行，不重放模型或效果。详见[CLI 契约](../AGENT_CLI_RUNTIME_ADAPTERS.md#runner-failure-provenance-919)。
 - **凭据文件通道与文本出口脱敏（#1032）**：
   - **三 CLI 私有凭据文件通道（A1）**：文件创建、认证读取、清理及 P0-1 / P1-3 / P1-4 覆盖边界见[凭据文件通道](../MODEL_GATEWAY_TRANSPARENCY.md#三-cli-私有凭据文件通道1032-a1)（同 UID 工具可读，A2 未交付）。
   - **Pi 模型上下文凭据投影（首片）**：将当前 Job 的 main/Control/OM 凭据在 Pi 主请求与 OM 的 SDK context 字符串投影中精确替换，不改原历史或认证选项；Gateway 原字节拒绝、预算与 settlement 独立执行。工具读 env/认证文件与 OM 来源共用同一函数，镜像 guard 同时绑定 wrapper 及其共享源码（不隔离同 UID 工具与认证客户端）。详见[模型上下文凭据投影](../MODEL_GATEWAY_TRANSPARENCY.md#pi-模型上下文凭据投影1032-首片)。
@@ -361,6 +361,13 @@ PostgreSQL 生命周期夹具通过真实 `closeVerifyRound` 事务覆盖 0 下�
 - **预算核验边界**：预算来源须核对原版本/拒绝结果、Job-scoped receipt ID、同 Job dedup 与 Attempt 绑定，并验证原 repair owner 授权当前执行，不按未知状态或外来历史计数。不新增模型 stop operation、服务、定时工作流或账本，不把资源清理当作用量或成功证据，也不使用 directed grant 停止 target；已接受 human/完成、人工等待与不确定用量予以保留，失败项轮转至后续 tick 重核。
 
 详细边界与注意力评审见[Kernel 平台门禁出口](../AGENT_REPAIR_LIFECYCLE.md#kernel-平台门禁出口1002-p0-3)。真实 Reaper/SQL/Control 拒绝与隔离历史回归接入 `ci:integration:completion-recovery`（工程验收以最终 SHA 的 GitHub Actions 为准，不代表原 P0-3 全部交付）。
+
+### 共享文件的维护与中断恢复（FR-ASSET-004）
+
+[平台维护门](../../apps/scheduler/src/index.ts)开启时启动[预留回收](../../apps/scheduler/src/domains/shared-assets/upload-storage.ts)和[分类补算](../../apps/scheduler/src/domains/shared-assets/classification-backfill.ts)。停止时取消后续轮次，已开始的事务仍按其提交结果对账。
+
+- 预留事务在配额锁内复核授权，再比较历史、核算字节。提交事务重新复核授权。两次检查之间不持有授权锁。原件在上传预留的行锁下写入。进程中断或提交结果未知时，先查预留和原件索引，再决定能否删除本次独占副本。回收跳过正在使用的预留，单个后端错误不阻断其他文件。未确认删除的副本继续计入配额。
+- 分类补算在事务外读取原件，逐版提交；新版本提交后若处于待补算状态，通知已开启的维护服务合并唤醒，扫描期间再次收到请求则在本轮结束后重查。升级规则后同步更新判断依据和列表所用的分类，按当前人工更正重新计算，保留版本标识和说明校验值。单个版本读取失败或事务冲突只计入跳过数，继续处理同批文件。只对未完成项作有限重试，用户可以照常按文件名查找。
 
 ## 非正常路径
 

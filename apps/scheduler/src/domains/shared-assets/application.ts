@@ -22,6 +22,7 @@ import {
   type ResolveSharedAssetSelectionOptions,
   type ResolvedSharedAssetSelection,
 } from "./job-selection.js";
+import { requestAssetClassificationBackfill } from "./classification-backfill.js";
 
 export type SharedAssetScope = "platform" | "project" | "finding";
 /**
@@ -155,6 +156,7 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
   if (input.scope !== "platform" && !input.projectId) throw new Error("asset_project_required");
   if (input.scope === "finding" && !input.findingId) throw new Error("asset_finding_required");
   try {
+    let deferred = false;
     const result = await withPreparedBlob(scope, { sha: sha256, content: input.bytes, contentType }, input.checkAccess, upload => sql.begin(async tx => {
       if (!upload) throw new Error("asset_upload_expired");
       if (input.origin === "agent") {
@@ -261,6 +263,7 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
         origin: input.origin, actor: input.actor, jobId: input.jobId ?? null,
       });
       const classification = await saveClassification(tx, createdVersion.id, { observed }, classificationDetail(undefined));
+      deferred = classification.pending;
       const finalLabels = existing ? (input.labels ?? existing.labels_json ?? {}) : (input.labels ?? {});
       if (existing) await tx`UPDATE shared_assets SET current_version=${version}, labels_json=${tx.json(finalLabels)} WHERE id=${asset.id}`;
       await input.onBeforeCommit?.(tx as unknown as typeof sql, String(asset.id), sha256);
@@ -278,6 +281,7 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
       };
     }));
     const output = result as Record<string, unknown>;
+    if (deferred) requestAssetClassificationBackfill();
     if (input.origin === "agent" && input.jobId) {
       await sql`INSERT INTO audit_logs (actor_type,actor_id,action,project_id,resource_type,resource_id,after_json,result) VALUES ('internal',${`job:${input.jobId}`},'shared_asset.publish',${input.projectId ?? null},'shared_asset',${String(output.id)},${sql.json({ scope: input.scope, key, sha256, bytes: input.bytes.byteLength } as never)},'ok')`.catch((error) => console.error("[shared-assets] publish audit failed", error));
     }
@@ -332,7 +336,8 @@ export async function listSharedAssets(input: AssetListQuery & {
     if (!values?.length) return sql`true`;
     const exact = sql`(c.effective_json -> ${key}::text) ?| ${sql.array(values)}::text[]`;
     return suggestions
-      ? sql`(${exact} OR (c.effective_json -> 'suggestions' -> ${key}::text) ?| ${sql.array(values)}::text[])`
+      ? sql`(${exact} OR (c.rule_revision>=${ASSET_RULE_REVISION}
+          AND (c.effective_json -> 'suggestions' -> ${key}::text) ?| ${sql.array(values)}::text[]))`
       : exact;
   };
   // 分项只保留其他维度的精确条件，避免已选领域把其余可选领域显示成零。
@@ -346,7 +351,7 @@ export async function listSharedAssets(input: AssetListQuery & {
   // 一次查询固定授权范围、计数和本页。每份文件只落入一个组，分页为空也返回计数。
   const rows = await sql`
     WITH scoped AS (
-      SELECT a.id,v.id AS version_id,v.created_at,
+      SELECT a.id,v.id AS version_id,v.created_at, coalesce(c.rule_revision,0)<${ASSET_RULE_REVISION} AS pending,
         CASE WHEN ${matches("domains")} AND ${matches("kinds")} AND ${matches("platforms")} THEN 'exact'
           WHEN ${matches("domains", true)} AND ${matches("kinds", true)} AND ${matches("platforms", true)} THEN 'suggested'
         END AS bucket,
@@ -362,11 +367,12 @@ export async function listSharedAssets(input: AssetListQuery & {
     ), grouped AS (
       -- 总数与三个维度分别分组。每个维度的相同数组只展开一次，按文件数累加。
       -- 未参与当前分组的列为 NULL，不会计入其他维度或总数。
-      SELECT bucket,domains,kinds,platforms,count(*)::int AS file_count
-      FROM scoped GROUP BY GROUPING SETS ((bucket),(domains),(kinds),(platforms))
+      SELECT bucket,pending,domains,kinds,platforms,count(*)::int AS file_count
+      FROM scoped GROUP BY GROUPING SETS ((bucket,pending),(domains),(kinds),(platforms))
     ), counts AS (
       SELECT coalesce(sum(file_count) FILTER (WHERE bucket='exact'),0)::int AS exact,
         coalesce(sum(file_count) FILTER (WHERE bucket='suggested'),0)::int AS suggested,
+        coalesce(sum(file_count) FILTER (WHERE pending),0)::int AS pending,
         ${facetCounts("domains")} AS domains, ${facetCounts("kinds")} AS kinds, ${facetCounts("platforms")} AS platforms
       FROM grouped
     ), ranked AS (
@@ -392,6 +398,7 @@ export async function listSharedAssets(input: AssetListQuery & {
     LEFT JOIN shared_assets a ON a.id=v.asset_id
     LEFT JOIN shared_asset_version_classifications c ON c.version_id=v.id
     ORDER BY v.created_at DESC,a.id DESC`;
+  const empty = effectiveSelection(unknownAsset(), {});
   // 修订只标识当前结果组内的有序版本，不含其他筛选的文件，也不参与写入校验。
   const { result_revision, ...counts } = rows[0]!.counts;
   return {
@@ -399,7 +406,8 @@ export async function listSharedAssets(input: AssetListQuery & {
     counts,
     items: rows.filter(row => row.id).map(({ counts, classification_revision, effective_json, pending, corrected, ...row }) => ({
       ...row,
-      classification: { ...(effective_json ?? effectiveSelection(unknownAsset(), {})),
+      // 补算前保留人工确认值，列表和筛选均不再提供旧规则的建议。
+      classification: { ...(effective_json ?? empty), ...(pending ? { suggestions: empty.suggestions } : {}),
         revision: Number(classification_revision ?? 0), pending, corrected },
       metadata_etag: sharedAssetMetadataEtag(Number(row.current_version), row.labels_json),
     })),
@@ -449,8 +457,9 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
   const contentType = prepare ? validateAssetContentType(input.contentType ?? String(scopeRow.content_type), String(scopeRow.logical_key))
     : String(scopeRow.content_type);
   const file = prepare ? { sha: sha256, content: bytes, contentType, assetId: input.id } : null;
-  return withPreparedBlob(scope, file, input.checkAccess, async upload => {
-    const observed = upload && bytes ? await inspectAsset(bytes) : null;
+  let deferred = false;
+  const result = await withPreparedBlob(scope, file, input.checkAccess, async upload => {
+    const observed = upload && bytes ? await inspectAsset(bytes) : undefined;
     return sql.begin(async tx => {
       await lockQuota(tx, scope);
 
@@ -513,7 +522,7 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
         WHERE asset_id=${existing.id} AND content_sha256=${sha256!}`;
       if (sameHistorical) throw new AssetConflict("asset_content_version_exists", { duplicate_version: Number(sameHistorical.version) });
 
-      if (!observed || !upload) throw new Error("asset_version_conflict");
+      if (!upload) throw new Error("asset_version_conflict");
       await registerPreparedBlob(tx, scope, upload, contentType);
       const nextVersion = currentVersion + 1;
       const [createdVersion] = await tx`
@@ -539,10 +548,12 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
         origin: "human",
         actor: input.actor,
       });
+      const classification = await saveClassification(tx, createdVersion.id, { observed }, classificationDetail(undefined));
+      deferred = classification.pending;
       const payload: Record<string, unknown> = {
         ...updated,
         version_origin: "human",
-        classification: await saveClassification(tx, createdVersion.id, { observed }, classificationDetail(undefined)),
+        classification,
         current_version: nextVersion,
         version_id: createdVersion.id,
         version: nextVersion,
@@ -556,12 +567,24 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
       return payload;
     });
   });
+  if (deferred) requestAssetClassificationBackfill();
+  return result;
+}
+
+interface SharedAssetDeleteResult {
+  deleted: true;
+  mode: "deleted" | "archived";
+  id: string;
+  version_id: string;
+  reason: string | null;
 }
 
 export interface DeleteSharedAssetOptions {
+  expectedVersionId: string;
+  checkAccess?: UpdateSharedAssetInput["checkAccess"];
   onBeforeCommit?: (tx: typeof sql, outcome: {
-    before: { status: string; key: string; version: number };
-    deleted: { deleted: true; mode: "deleted" | "archived"; id: string; reason: string | null };
+    before: { status: string; key: string; version: number; version_id: string };
+    deleted: SharedAssetDeleteResult;
   }) => Promise<void>;
 }
 
@@ -569,10 +592,7 @@ export interface DeleteSharedAssetOptions {
  * 删除共享资产：未被历史 Job 或人工消息引用时物理删除主记录与版本行（CAS blob 交由 GC）；
  * 已有历史引用时转为归档，立即移出活跃列表、释放逻辑路径并保留审计追溯链。
  */
-export async function deleteSharedAsset(
-  id: string,
-  options?: DeleteSharedAssetOptions,
-): Promise<{ deleted: true; mode: "deleted" | "archived"; id: string; reason: string | null }> {
+export async function deleteSharedAsset(id: string, options: DeleteSharedAssetOptions): Promise<SharedAssetDeleteResult> {
   return sql.begin(async (tx) => {
     const [scopeRow] = await tx`SELECT scope_type, project_id, finding_id FROM shared_assets WHERE id=${id}`;
     if (!scopeRow) throw new Error("asset_not_found");
@@ -580,8 +600,14 @@ export async function deleteSharedAsset(
 
     const [existing] = await tx`SELECT id, status, logical_key, current_version FROM shared_assets WHERE id=${id} FOR UPDATE`;
     if (!existing) throw new Error("asset_not_found");
+    await options.checkAccess?.(tx, String(scopeRow.scope_type), scopeRow.project_id as string | null);
     if (existing.status === "quarantined") throw new Error("asset_quarantined");
+    // 等锁期间正文可能已换版。以锁定行指向的版本核对确认，归档和物理删除共用此判断。
+    const [version] = await tx`SELECT id FROM shared_asset_versions
+      WHERE asset_id=${id} AND version=${existing.current_version} AND id=${options.expectedVersionId}`;
+    if (!version) throw new Error("asset_version_conflict");
     const before = {
+      version_id: String(version.id),
       status: String(existing.status),
       key: String(existing.logical_key),
       version: Number(existing.current_version),
@@ -598,18 +624,14 @@ export async function deleteSharedAsset(
       LIMIT 1`;
     if (ref) {
       await tx`UPDATE shared_assets SET status='archived', archived_at=COALESCE(archived_at, now()) WHERE id=${id}`;
-      const outcome = {
-        deleted: true as const,
-        mode: "archived" as const,
-        id,
-        reason: "该数据已被历史任务、人工消息或报告引用，已移出活跃数据列表并保留历史追溯记录。",
-      };
-      if (options?.onBeforeCommit) await options.onBeforeCommit(tx as unknown as typeof sql, { before, deleted: outcome });
-      return outcome;
+    } else {
+      await tx`DELETE FROM shared_assets WHERE id=${id}`;
     }
-    await tx`DELETE FROM shared_assets WHERE id=${id}`;
-    const outcome = { deleted: true as const, mode: "deleted" as const, id, reason: null };
-    if (options?.onBeforeCommit) await options.onBeforeCommit(tx as unknown as typeof sql, { before, deleted: outcome });
+    const outcome: SharedAssetDeleteResult = {
+      deleted: true, mode: ref ? "archived" : "deleted", id, version_id: before.version_id,
+      reason: ref ? "该数据已被历史任务、人工消息或报告引用，已移出活跃数据列表并保留历史追溯记录。" : null,
+    };
+    await options.onBeforeCommit?.(tx as unknown as typeof sql, { before, deleted: outcome });
     return outcome;
   });
 }

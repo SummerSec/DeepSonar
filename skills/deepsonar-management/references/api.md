@@ -143,14 +143,14 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | GET / POST | /platform/shared-assets | assets:manage + admin actor | 平台管理员目录与上传；GET 支持 `query/limit/offset` |
 | GET | /shared-assets/:id/content | assets:read | 只下载活跃资产当前版，先核对长度与 SHA-256。项目限定主体读取平台资产需要启用平台策略。响应头 `X-Shared-Asset-Version-Id` 标明版本 |
 | GET | /shared-assets/:id/preview | assets:read | 同下载资格与完整性校验。按 UTF-8 字符边界截断，二进制或非法文本不作文本预览 |
-| GET | /shared-assets/:id | assets:read | 读取当前版文件信息和分类依据，不加载正文 |
+| GET | /shared-assets/:id | assets:read | 读取当前版文件信息和分类依据，不加载正文。`classification.pending` 表示待补算，期间保留此前的观察与人工值且建议列表为空 |
 | PATCH | /shared-assets/:id | assets:read + assets:write | 编辑正文和说明，更新与审计原子提交。平台文件的各项更新另查管理员身份 |
 | PATCH | /shared-assets/:id/classification | assets:read + assets:write | 只更正当前版本分类 |
 | POST | /shared-assets/:id/versions | assets:read + assets:write | 上传新版本，保留当前路径和提交时的最新说明 |
-| DELETE | /shared-assets/:id | assets:write | 隔离时拒绝。无历史引用时删除元数据，有引用时归档。平台资产另需管理员权限 |
+| DELETE | /shared-assets/:id | assets:write | 现要求必传 `X-Expected-Version-Id`（已确认的 `version_id`）。旧页面、独立客户端或滚动更新期间缺头及格式错误返回 `400` 且不修改资产、不写删除审计；服务端严禁自动重取最新版代删，调用方须刷新或升级后再带确认的 `version_id` 提交。正文换版后旧确认返回 `409 asset_version_conflict`，须重新核对并确认。隔离时拒绝。无历史引用时删除元数据，有引用时归档。平台资产另需管理员权限 |
 | POST | /shared-assets/:id/archive | assets:write | 保留原引用和版本，拒绝归档隔离资产。平台资产另需管理员权限 |
 
-人用目录中，`domains`、`kinds`、`platforms` 可重复传入[枚举值](../../../packages/shared-types/src/asset-classification.ts)。同一维度任一命中即可，不同维度和关键词同时约束结果。`unclassified` 取一个维度名，不能同时指定该维度值。列表返回有效分类、`classification.suggestions` 和修订，当前版详情另给判断依据和更正集合。默认精确匹配不计建议。指定具体分类后可传 `match=suggested`，只列需要建议才能命中的文件。仅有建议的维度仍属未确定。
+人用目录中，`domains`、`kinds`、`platforms` 可重复传入[枚举值](../../../packages/shared-types/src/asset-classification.ts)。同一维度任一命中即可，不同维度和关键词同时约束结果。`unclassified` 取一个维度名，不能同时指定该维度值。列表返回 `counts`（含 `exact`、`suggested`、`pending` 与分项）、有效分类、`classification.suggestions` 和修订，当前版详情另给判断依据和更正集合。旧规则待补算期间停用旧建议并保留人工值。默认精确匹配不计建议。指定具体分类后可传 `match=suggested`，只列需要建议才能命中的文件。仅有建议的维度仍属未确定。
 
 目录按版本创建时间、资产 ID 倒序分页。同一访问范围、筛选和匹配组内，仅拼接 `result_revision` 相同的页。即使总数相同，修订不同也应重读所需范围。撤权即清空原结果。
 

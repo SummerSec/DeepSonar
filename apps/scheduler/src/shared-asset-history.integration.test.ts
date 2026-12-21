@@ -218,7 +218,8 @@ test("共享资产按消息固定版本只读查阅", { skip: !base && "需要 T
       await checkDenied(asset.current, 409, "asset_quarantined");
       assert.equal((await get(asset.current)).statusCode, 409);
       for (const method of ["POST", "DELETE"] as const) {
-        const result = await app.inject({ method, url: asset.current + (method === "POST" ? "/archive" : ""), headers: owner });
+        const result = await app.inject({ method, url: asset.current + (method === "POST" ? "/archive" : ""),
+          headers: method === "POST" ? owner : { ...owner, "x-expected-version-id": asset.version } });
         assert.equal(result.statusCode, 409, result.payload);
         assert.equal(result.json().error, "asset_quarantined");
         const [row] = await sql`SELECT status,archived_at FROM shared_assets WHERE id=${asset.id}`;
@@ -233,9 +234,24 @@ test("共享资产按消息固定版本只读查阅", { skip: !base && "需要 T
     for (const method of ["POST", "DELETE"] as const) {
       const archived = await putFile(`${method}.txt`, original);
       const pinned = await attach(archived.version);
-      const result = await app.inject({ method, url: archived.current + (method === "POST" ? "/archive" : ""), headers: owner });
+      let current = archived.version;
+      if (method === "DELETE") {
+        const next = await updateSharedAsset({ id: archived.id, expectedVersion: 1, expectedMetadataEtag: archived.etag,
+          actor: "编辑者", content: "新原件" });
+        current = String(next.version_id);
+        const stale = await app.inject({ method, url: archived.current, headers: { ...owner, "x-expected-version-id": archived.version } });
+        assert.equal(stale.statusCode, 409, stale.payload);
+        assert.deepEqual(stale.json(), { error: "asset_version_conflict" });
+        assert.equal((await get(archived.current + "/content")).payload, "新原件");
+        assert.deepEqual((await get(pinned.path + "/content")).rawPayload, original);
+      }
+      const result = await app.inject({ method, url: archived.current + (method === "POST" ? "/archive" : ""),
+        headers: method === "POST" ? owner : { ...owner, "x-expected-version-id": current } });
       assert.equal(result.statusCode, 200, result.payload);
-      if (method === "DELETE") assert.equal(result.json().mode, "archived");
+      if (method === "DELETE") {
+        assert.equal(result.json().mode, "archived");
+        assert.equal(result.json().version_id, current);
+      }
       await checkDenied(archived.current, 409, "asset_archived");
       assert.equal((await get(archived.current)).statusCode, 409);
       assert.equal((await get(`${pinned.path}/preview`)).json().version_id, archived.version);

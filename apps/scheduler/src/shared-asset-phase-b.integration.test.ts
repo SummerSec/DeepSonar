@@ -152,7 +152,9 @@ test(
       origin: "human",
       actor: "tester",
     });
-    await deleteSharedAsset(String(archivedAsset.id));
+    await deleteSharedAsset(String(archivedAsset.id), {
+      expectedVersionId: String(archivedAsset.version_id),
+    });
 
     await t.test("POST /projects/:id/tasks 默认不传 shared_asset_inputs 在阶段 C 上线前保持既有已授权文件可读且不扩权", async () => {
       const res = await app.inject({

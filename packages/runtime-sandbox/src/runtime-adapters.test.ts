@@ -700,6 +700,182 @@ test("#1679 Pi 1.10.0 摘要重试三类事件按已知边界解码，保留真�
   assert.equal(unknownDecoded[0]?.type, "unknown_runtime");
 });
 
+test("#1740 Pi 自动压缩包装的 COMPLETION_ALREADY_ACCEPTED 保留结构化完成拒绝来源，不覆盖先验错误且防伪造", () => {
+  const adapter = AGENT_CLI_RUNTIME_ADAPTERS.pi;
+
+  // 1) 线上现场顺序：先 message_end 收到 COMPLETION_ALREADY_ACCEPTED，后 compaction_end 包装同一拒绝码，
+  //    再到达 agent_settled 时保留干净主消息完成拒绝与结构化错误码，不再被降级为 process。
+  for (const errorMessage of [
+    "Auto-compaction failed: Turn prefix summarization failed: COMPLETION_ALREADY_ACCEPTED",
+    "Auto-compaction failed: Summarization failed: COMPLETION_ALREADY_ACCEPTED",
+  ]) {
+    const state: Record<string, unknown> = {};
+    assert.deepEqual(adapter.decodeOutput({
+      type: "message_end",
+      message: { role: "assistant", stopReason: "error", errorMessage: "COMPLETION_ALREADY_ACCEPTED", content: [] },
+    }, state), []);
+    const compaction = adapter.decodeOutput({
+      type: "compaction_end", reason: "threshold", aborted: false, errorMessage,
+    }, state);
+    assert.equal(compaction.some(ev => ev.is_error === true || ev.type === "result"), false);
+    assert.equal(compaction[0]?.type, "context.compaction_unknown");
+    assert.equal(state.failed, undefined);
+    const settled = adapter.decodeOutput({ type: "agent_settled", aborted: false }, state);
+    assert.equal(settled[0]?.type, "result");
+    assert.equal(settled[0]?.is_error, true);
+    assert.equal(settled[0]?.result, "Pi message ended: error: COMPLETION_ALREADY_ACCEPTED");
+    assert.equal(settled[0]?.runnerErrorSource, undefined);
+    assert.equal(settled[0]?.runnerErrorCode, "COMPLETION_ALREADY_ACCEPTED");
+  }
+
+  // 2) 直接触发自动压缩顺序（无前置错误 message_end），覆盖所有合法压缩外壳及 result=undefined/null。
+  for (const resultField of [undefined, null] as const) {
+    for (const errorMessage of [
+      "Auto-compaction failed: Turn prefix summarization failed: COMPLETION_ALREADY_ACCEPTED",
+      "Auto-compaction failed: Summarization failed: COMPLETION_ALREADY_ACCEPTED",
+      "Auto-compaction failed: COMPLETION_ALREADY_ACCEPTED",
+      "Context overflow recovery failed: Summarization failed: 409: COMPLETION_ALREADY_ACCEPTED",
+      "Compaction failed: Turn prefix summarization failed: 409 Completion already accepted; reconcile its receipt",
+      "Summarization failed: A completion is already durably accepted; read its receipt",
+    ]) {
+      const state: Record<string, unknown> = {};
+      const line: Record<string, unknown> = { type: "compaction_end", reason: "threshold", aborted: false, errorMessage };
+      if (resultField === null) line.result = null;
+      const compaction = adapter.decodeOutput(line, state);
+      assert.equal(compaction.some(ev => ev.is_error === true || ev.type === "result"), false, errorMessage);
+      const settled = adapter.decodeOutput({ type: "agent_settled", aborted: false }, state);
+      assert.equal(settled[0]?.type, "result");
+      assert.equal(settled[0]?.is_error, true);
+      assert.equal(settled[0]?.result, errorMessage);
+      assert.equal(settled[0]?.runnerErrorSource, undefined);
+      assert.equal(settled[0]?.runnerErrorCode, "COMPLETION_ALREADY_ACCEPTED");
+    }
+  }
+
+  // 3) 先有真实消息失败或 update-only 进程错误时，后续压缩完成拒绝不得覆盖或提权原失败。
+  {
+    const state: Record<string, unknown> = {};
+    adapter.decodeOutput({
+      type: "message_end",
+      message: { role: "assistant", stopReason: "error", errorMessage: "403 Forbidden", content: [] },
+    }, state);
+    adapter.decodeOutput({
+      type: "compaction_end", reason: "threshold", aborted: false,
+      errorMessage: "Auto-compaction failed: Turn prefix summarization failed: COMPLETION_ALREADY_ACCEPTED",
+    }, state);
+    const settled = adapter.decodeOutput({ type: "agent_settled", aborted: false }, state);
+    assert.equal(settled[0]?.result, "Pi message ended: error: 403 Forbidden");
+    assert.equal(settled[0]?.runnerErrorCode, undefined);
+  }
+  {
+    const state: Record<string, unknown> = {};
+    adapter.decodeOutput({
+      type: "message_update",
+      assistantMessageEvent: {
+        type: "error",
+        error: { role: "assistant", stopReason: "error", errorMessage: "COMPLETION_ALREADY_ACCEPTED", content: [] },
+      },
+    }, state);
+    adapter.decodeOutput({
+      type: "compaction_end", reason: "threshold", aborted: false,
+      errorMessage: "Auto-compaction failed: Summarization failed: COMPLETION_ALREADY_ACCEPTED",
+    }, state);
+    const settled = adapter.decodeOutput({ type: "agent_settled", aborted: false }, state);
+    assert.equal(settled[0]?.runnerErrorSource, "process");
+    assert.equal(settled[0]?.runnerErrorCode, undefined);
+  }
+
+  // 4) 压缩完成拒绝之后发生真实错误（后续 message_end 错误、aborted 或普通压缩失败）必须覆盖为真实失败。
+  {
+    const state: Record<string, unknown> = {};
+    adapter.decodeOutput({
+      type: "compaction_end", reason: "threshold", aborted: false,
+      errorMessage: "Auto-compaction failed: Summarization failed: COMPLETION_ALREADY_ACCEPTED",
+    }, state);
+    adapter.decodeOutput({
+      type: "message_end",
+      message: { role: "assistant", stopReason: "error", errorMessage: "upstream 500", content: [] },
+    }, state);
+    const settled = adapter.decodeOutput({ type: "agent_settled", aborted: false }, state);
+    assert.equal(settled[0]?.result, "Pi message ended: error: upstream 500");
+    assert.equal(settled[0]?.runnerErrorCode, undefined);
+  }
+  {
+    const state: Record<string, unknown> = {};
+    adapter.decodeOutput({
+      type: "compaction_end", reason: "threshold", aborted: false,
+      errorMessage: "Auto-compaction failed: Summarization failed: COMPLETION_ALREADY_ACCEPTED",
+    }, state);
+    const settled = adapter.decodeOutput({ type: "agent_settled", aborted: true }, state);
+    assert.equal(settled[0]?.result, "Pi agent aborted");
+    assert.equal(settled[0]?.runnerErrorSource, "process");
+    assert.equal(settled[0]?.runnerErrorCode, undefined);
+  }
+
+  // 5) 伪造、夹带文本、裸码、JSON 包装、Unicode 长 s 折叠、aborted=true 全部保留 process 失败且无结构化码。
+  for (const forged of [
+    "COMPLETION_ALREADY_ACCEPTED",
+    "Auto-compaction failed: 403 Forbidden: COMPLETION_ALREADY_ACCEPTED",
+    "Auto-compaction failed: Turn prefix summarization failed: COMPLETION_ALREADY_ACCEPTED (retry suppressed)",
+    'Auto-compaction failed: {"error":{"message":"COMPLETION_ALREADY_ACCEPTED"}}',
+    "Auto-compaction failed: Turn prefix \u017fummarization failed: COMPLETION_ALREADY_ACCEPTED",
+    "unrelated: Auto-compaction failed: Summarization failed: COMPLETION_ALREADY_ACCEPTED",
+  ]) {
+    const state: Record<string, unknown> = {};
+    const events = adapter.decodeOutput({
+      type: "compaction_end", reason: "threshold", aborted: false, result: null, errorMessage: forged,
+    }, state);
+    assert.equal(events[0]?.is_error, true, forged);
+    assert.equal(events[0]?.runnerErrorSource, "process", forged);
+    assert.equal(events[0]?.runnerErrorCode, undefined, forged);
+  }
+  {
+    const state: Record<string, unknown> = {};
+    const events = adapter.decodeOutput({
+      type: "compaction_end", reason: "threshold", aborted: true,
+      errorMessage: "Auto-compaction failed: Summarization failed: COMPLETION_ALREADY_ACCEPTED",
+    }, state);
+    assert.equal(events[0]?.result, "Pi context compaction aborted");
+    assert.equal(events[0]?.runnerErrorSource, "process");
+    assert.equal(events[0]?.runnerErrorCode, undefined);
+  }
+  // 6) result: null 且无 errorMessage 时仍保持原裸失败消息；有普通 errorMessage 时保留真实错误文本。
+  {
+    const bare = adapter.decodeOutput({ type: "compaction_end", reason: "threshold", result: null, aborted: false }, {});
+    assert.equal(bare[0]?.result, "Pi context compaction failed");
+    const detailed = adapter.decodeOutput({
+      type: "compaction_end", reason: "threshold", result: null, aborted: false,
+      errorMessage: "Auto-compaction failed: upstream 503",
+    }, {});
+    assert.equal(detailed[0]?.result, "Auto-compaction failed: upstream 503");
+    assert.equal(detailed[0]?.runnerErrorSource, "process");
+    assert.equal(detailed[0]?.runnerErrorCode, undefined);
+  }
+
+  // 7) DSH 结构化 turn/end 拒绝同步产出 runnerErrorCode，JSON-RPC process 失败不产出该码。
+  {
+    const dsh = AGENT_CLI_RUNTIME_ADAPTERS.dsh;
+    const state: Record<string, unknown> = { sessionId: "dsh-session-1740" };
+    dsh.decodeOutput({
+      method: "session.event",
+      params: {
+        sessionId: "dsh-session-1740",
+        event: { type: "turn/end", data: { reason: { kind: "error", message: "COMPLETION_ALREADY_ACCEPTED" } } },
+      },
+    }, state);
+    const settled = dsh.decodeOutput({
+      method: "session.status",
+      params: { sessionId: "dsh-session-1740", status: "idle" },
+    }, state);
+    assert.equal(settled[0]?.result, "DSH turn ended: error: COMPLETION_ALREADY_ACCEPTED");
+    assert.equal(settled[0]?.runnerErrorSource, undefined);
+    assert.equal(settled[0]?.runnerErrorCode, "COMPLETION_ALREADY_ACCEPTED");
+    const rpcErr = dsh.decodeOutput({ id: "req-1", error: { message: "COMPLETION_ALREADY_ACCEPTED" } }, {});
+    assert.equal(rpcErr[0]?.runnerErrorSource, "process");
+    assert.equal(rpcErr[0]?.runnerErrorCode, undefined);
+  }
+});
+
 test("适配器只接受带完整身份的压缩事件，缺字段时记录未知", () => {
   const adapter = AGENT_CLI_RUNTIME_ADAPTERS.pi;
   const state = {
