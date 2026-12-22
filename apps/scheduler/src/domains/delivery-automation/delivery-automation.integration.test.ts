@@ -503,7 +503,8 @@ if (!testDatabaseUrl) {
       });
       assert.equal(summaryProjARes.statusCode, 200);
       const summaryA = summaryProjARes.json() as DeliverySummaryResponse;
-      assert.equal(summaryA.scope, "project");
+      assert.equal(summaryA.scope.mode, "project");
+      assert.equal(summaryA.scope.project_id, projectA);
       assert.equal(summaryA.items.some((item) => item.canvas_id === dispatchedCanvasId), true);
 
       const summaryProjBForbidden = await app.inject({
