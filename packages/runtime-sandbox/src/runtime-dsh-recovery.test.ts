@@ -165,6 +165,7 @@ for (const interruption of ["job cancelled", "runtime deadline timeout"]) {
 
 class ScriptedDshProcess extends DshProcess {
   shutdowns = 0;
+  promptInputs: unknown[] = [];
   constructor(private readonly turns: Array<(sessionId: string) => Record<string, unknown>[]>) {
     super();
   }
@@ -176,6 +177,7 @@ class ScriptedDshProcess extends DshProcess {
       return super.write(input);
     }
     assert.equal(command.method, "session/prompt");
+    this.promptInputs.push(command.params?.content ?? command.params?.input ?? command.params);
     const turn = this.turns[this.prompts++];
     assert.ok(turn, `unexpected prompt #${this.prompts}`);
     this.emit({ jsonrpc: "2.0", id: command.id, result: { messageId: `msg-${this.prompts}` } });
@@ -411,3 +413,155 @@ for (const reason of [
     assert.equal(state.dshStepOutput?.stopWithoutOutput, "empty");
   });
 }
+
+function dshTextTurn(turn: number, text: string) {
+  return (sid: string) => [
+    { jsonrpc: "2.0", method: "session.status", params: { sessionId: sid, status: "running" } },
+    dshSessionEvent(sid, { type: "turn/start", data: { turn } }),
+    dshSessionEvent(sid, {
+      type: "assistant/message",
+      data: { turn, step: 1, message: { role: "assistant", content: [{ type: "text", text }] } },
+    }),
+    dshSessionEvent(sid, { type: "turn/end", data: { turn, reason: { kind: "completed" } } }),
+    { jsonrpc: "2.0", method: "session.status", params: { sessionId: sid, status: "idle" } },
+  ];
+}
+
+for (const reason of ["unknown_external_effect", "completion_recovery_stopped"] as const) {
+  test(`#1750 DSH 平台未决阻塞 (${reason}) 时停止完成门催促：不发消息、不恢复会话、不扣次数`, async () => {
+    const process = new ScriptedDshProcess([dshTextTurn(1, "blocked on platform reconciliation")]);
+    const processes: ScriptedDshProcess[] = [];
+    const events: Record<string, unknown>[] = [];
+    let checks = 0;
+    const host: RuntimeHost = {
+      run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+      runAsync: async () => { processes.push(process); return process; },
+      uploadFile: async () => {},
+      readWorkspaceFile: async () => Buffer.from(""),
+      writeHumanInboxFile: async () => {},
+    };
+    const result = await runRealAgent(host, {
+      ...dshSpecBase,
+      completionGate: () => false,
+      completionNudgeDecision: async () => {
+        checks++;
+        return { allowed: false, reason };
+      },
+      nudgeMessage: "MUST NOT SEND TO DSH",
+      onEvent: (event) => { events.push(event); },
+    });
+    assert.equal(checks, 1);
+    assert.equal(processes.length, 1, "不得恢复或启动新会话");
+    assert.equal(process.prompts, 1);
+    assert.equal(process.shutdowns, 1);
+    assert.equal(JSON.stringify(process.promptInputs).includes("MUST NOT SEND TO DSH"), false);
+    const skipped = events.filter((event) => event.type === "runtime.diagnostic" && event.code === "COMPLETION_NUDGE_SKIPPED");
+    assert.equal(skipped.length, 1);
+    assert.equal(skipped[0]?.reason, reason);
+    assert.equal(skipped[0]?.completion_nudges_used, 0);
+    assert.equal(skipped[0]?.nudges_left, 3);
+    assert.equal(result.terminalOutcome, "success");
+    assert.equal(result.text, "blocked on platform reconciliation");
+    assert.equal(result.error, undefined);
+  });
+}
+
+test("#1750 DSH 真正未提交完成且催促决策放行时照常催促直至完成门通过", async () => {
+  const process = new ScriptedDshProcess([
+    dshTextTurn(1, "forgot mark_job_done"),
+    dshTextTurn(2, "submitted mark_job_done"),
+  ]);
+  const events: Record<string, unknown>[] = [];
+  let checks = 0;
+  const host: RuntimeHost = {
+    run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    runAsync: async () => process,
+    uploadFile: async () => {},
+    readWorkspaceFile: async () => Buffer.from(""),
+    writeHumanInboxFile: async () => {},
+  };
+  const result = await runRealAgent(host, {
+    ...dshSpecBase,
+    completionGate: () => process.prompts >= 2,
+    completionNudgeDecision: async () => {
+      checks++;
+      return { allowed: true };
+    },
+    nudgeMessage: "please call mark_job_done in dsh",
+    onEvent: (event) => { events.push(event); },
+  });
+  assert.equal(checks, 1);
+  assert.equal(process.prompts, 2);
+  assert.equal(process.shutdowns, 1);
+  assert.equal(JSON.stringify(process.promptInputs[1]).includes("please call mark_job_done in dsh"), true);
+  assert.equal(events.some((event) => event.code === "COMPLETION_NUDGE_SKIPPED"), false);
+  assert.equal(result.terminalOutcome, "success");
+  assert.equal(result.text, "submitted mark_job_done");
+  assert.equal(result.error, undefined);
+});
+
+test("#1750 DSH 异步等待 completionNudgeDecision 期间完成门通过时不发催促也不记跳过", async () => {
+  let completed = false;
+  const process = new ScriptedDshProcess([dshTextTurn(1, "completing concurrently")]);
+  const events: Record<string, unknown>[] = [];
+  const host: RuntimeHost = {
+    run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    runAsync: async () => process,
+    uploadFile: async () => {},
+    readWorkspaceFile: async () => Buffer.from(""),
+    writeHumanInboxFile: async () => {},
+  };
+  const result = await runRealAgent(host, {
+    ...dshSpecBase,
+    completionGate: () => completed,
+    completionNudgeDecision: async () => {
+      await Promise.resolve();
+      completed = true;
+      return { allowed: true };
+    },
+    nudgeMessage: "MUST NOT SEND AFTER RACE",
+    onEvent: (event) => { events.push(event); },
+  });
+  assert.equal(process.prompts, 1);
+  assert.equal(process.shutdowns, 1);
+  assert.equal(events.some((event) => event.code === "COMPLETION_NUDGE_SKIPPED"), false);
+  assert.equal(result.terminalOutcome, "success");
+  assert.equal(result.text, "completing concurrently");
+  assert.equal(result.error, undefined);
+});
+
+test("#1750 DSH 首轮催促后进入平台未决阻塞时停止后续催促且保留剩余 nudge 次数", async () => {
+  const process = new ScriptedDshProcess([
+    dshTextTurn(1, "first-turn"),
+    dshTextTurn(2, "second-turn-blocked"),
+  ]);
+  const events: Record<string, unknown>[] = [];
+  let checks = 0;
+  const host: RuntimeHost = {
+    run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    runAsync: async () => process,
+    uploadFile: async () => {},
+    readWorkspaceFile: async () => Buffer.from(""),
+    writeHumanInboxFile: async () => {},
+  };
+  const result = await runRealAgent(host, {
+    ...dshSpecBase,
+    completionGate: () => false,
+    completionNudgeDecision: async () => {
+      checks++;
+      return checks === 1 ? { allowed: true } : { allowed: false, reason: "unknown_external_effect" };
+    },
+    nudgeMessage: "please call mark_job_done",
+    onEvent: (event) => { events.push(event); },
+  });
+  assert.equal(checks, 2);
+  assert.equal(process.prompts, 2);
+  assert.equal(process.shutdowns, 1);
+  const skipped = events.filter((event) => event.code === "COMPLETION_NUDGE_SKIPPED");
+  assert.equal(skipped.length, 1);
+  assert.equal(skipped[0]?.reason, "unknown_external_effect");
+  assert.equal(skipped[0]?.completion_nudges_used, 1);
+  assert.equal(skipped[0]?.nudges_left, 2);
+  assert.equal(result.terminalOutcome, "success");
+  assert.equal(result.text, "second-turn-blocked");
+});
