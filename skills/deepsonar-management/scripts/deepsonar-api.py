@@ -753,7 +753,7 @@ def _builtin_prompt_templates(schema_path: Path) -> Dict[str, str]:
     )
     # 保留 dollar-quoted 文本的原始换行，使全新数据库与线上同步得到完全相同的 Prompt 哈希。
     templates = {name: prompt for name, prompt in pairs}
-    expected = {"explore", "analyze", "review", "test", "code", "audit", "hub_reason", "verify", "report"}
+    expected = {"explore", "analyze", "review", "test", "code", "audit", "hub_reason", "verify", "report", "goal_dispatcher"}
     missing = sorted(expected - templates.keys())
     if missing:
         raise ApiError(f"schema 缺少内置 Prompt: {', '.join(missing)}")

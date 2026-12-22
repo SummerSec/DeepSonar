@@ -207,7 +207,7 @@ test("#1720/#1721 两种已发布版本 4 目录从 schema 93 重建后升级，
   assert.equal(upgraded.size, 1);
 });
 
-test("#1721 主线 schema 94（#1689）重建至 schema 95 保留交付自动化规则并允许记录限流与超限错误码", { ...options, timeout: 90_000 }, async () => {
+test("#1721 主线 schema 94（#1689）重建至当前基线退役旧交付自动化表并允许记录限流与超限错误码", { ...options, timeout: 90_000 }, async () => {
   const baselineV94 = execFileSync("git", ["show", "0c78cafcd:database/schema.sql"],
     { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
   await isolated(async f => {
@@ -215,7 +215,7 @@ test("#1721 主线 schema 94（#1689）重建至 schema 95 保留交付自动化
     const liveBefore = await f.source();
     await f.db`
       INSERT INTO project_automation_rules (project_id, name, trigger_kind, event_type, template_json)
-      VALUES (${f.projectId}, 'v94-交付自动化保留规则', 'event', 'project_task.converged', '{}'::jsonb)
+      VALUES (${f.projectId}, 'v94-交付自动化旧规则', 'event', 'project_task.converged', '{}'::jsonb)
     `;
     // 旧主线 v94 约束尚未包含 official_rate_limited，落库会被 CHECK 拒绝。
     await assert.rejects(f.sync(async () => new Response(null, { status: 429 })), /skill_sources_last_sync_error_check/);
@@ -228,9 +228,13 @@ test("#1721 主线 schema 94（#1689）重建至 schema 95 保留交付自动化
     assert.equal(result.plan.targetVersion, SCHEMA_VERSION);
     assert.equal(result.applied, true);
 
-    const rules = await f.db`SELECT name, trigger_kind, event_type FROM project_automation_rules WHERE project_id=${f.projectId}`;
-    assert.equal(rules.length, 1);
-    assert.equal(rules[0]?.name, "v94-交付自动化保留规则");
+    assert.deepEqual(result.plan.droppedTables, [
+      "project_automation_events",
+      "project_automation_receipts",
+      "project_automation_rules",
+    ]);
+    const [retired] = await f.db`SELECT to_regclass('public.project_automation_rules')::text AS rel`;
+    assert.equal(retired?.rel, null);
 
     await assert.rejects(f.sync(async () => new Response(null, { status: 429 })),
       error => error instanceof OfficialCatalogError && error.code === "official_rate_limited");

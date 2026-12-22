@@ -125,7 +125,7 @@ export function projectKnowledgeReuseHint(snapshot: {
   knowledge_assignment?: unknown; platform_tools?: readonly string[];
   project_knowledge_catalog?: { entries: Array<{kind: string}>; hash: string };
 }, jobType: string): string {
-  if (snapshot.knowledge_assignment || ["verify_finding", "independent_review", "report"].includes(jobType)) return "";
+  if (snapshot.knowledge_assignment || ["verify_finding", "independent_review", "report", "goal_dispatcher"].includes(jobType)) return "";
   const catalog = snapshot.project_knowledge_catalog;
   if (!catalog?.entries.length || catalog.hash !== sha256(canonical(catalog.entries))) return "";
   const tools = snapshot.platform_tools ?? [];
