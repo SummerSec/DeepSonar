@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-21
+> 同步日期：2026-12-22
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -214,7 +214,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 - **决策来源**：未知效果是事实状态，不是普通 transient error；猜测重放可能重复创建资源或修改目标。
 - **实现状态**：as-built；`effect_pending`/`unknown` 与 `replay_policy=never` 被单独处理并进入清理/对账路径。#899 允许对非 active 历史效果提供受审计单条人工证据，CLI 单条成功与全局残留分开，未核验计数不报零；#1002 P1-9 在同一结清内核新增 admin/项目归属限定 Management 单条入口，精确重试与活动/排队/覆盖拒绝；不扩大重放、恢复预算或维护权限。
 
-  #1036 A/D 新增两条 admin-only 只读投影（[等待分类](../../apps/scheduler/src/domains/job-control/recovery-diagnostics.ts)与[恢复诊断路由](../../apps/scheduler/src/domains/job-control/recovery-diagnostics-routes.ts)）：把历史等待按内核事实分类（未知效果／平台死路／业务决定／授权等待／无信号），并列出单 Job 未结清效果与既有动作入口；
+  #1036 A/D 新增两条 admin-only 只读投影（[等待分类](../../apps/scheduler/src/domains/job-control/recovery-diagnostics.ts)与[恢复诊断路由](../../apps/scheduler/src/domains/job-control/recovery-diagnostics-routes.ts)）：把历史等待按内核事实分类（未知效果／已确认平台死路／模型修正耗尽／原因未确认的修正耗尽／业务决定／授权等待／无信号；#1752 明确回执身份核对不等于平台死路归因已确认，按受控 `error_code` 白名单与最新 Attempt 平台恢复失败事实区分平台阻塞、模型可修正与历史缺码/混合耗尽），并列出单 Job 未结清效果与既有动作入口；
 
   投影不改变结清/恢复 gate，不以无信号等待启动恢复。#1012 正常人工等待的 pending agent_run 仅在宿主已确认原 sandbox 消失且同一活动 Attempt/持久 human 事件仍匹配时，先原子撤销旧运行 grants 再结清；等待标签或中断状态不是退出证明，unknown/清理失败/取消与其他效果仍闭锁。
 - **代码入口**：[Attempt 应用](../../apps/scheduler/src/domains/job-attempt/application.ts)、[reconcile](../../apps/scheduler/src/reconcile.ts)、[Effect schema](../../database/schema.sql)、[工作台重试投影](../../apps/web/src)。
