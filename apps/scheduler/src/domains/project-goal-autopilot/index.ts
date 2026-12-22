@@ -1,8 +1,12 @@
 export { registerProjectGoalAutopilotRoutes } from "./routes.js";
 export { PROJECT_GOAL_AUTOPILOT_OPERATIONS } from "./openapi.js";
 export {
+  DEFAULT_SWEEP_PAGE_SIZE,
+  selectSweepBatch,
   startProjectGoalAutopilotWorker,
   sweepActiveProjectGoalAutopilot,
+  type GoalAutopilotSweepCursor,
+  type SweepBatchItem,
 } from "./worker.js";
 export {
   evaluateProjectGoalAutopilot,
@@ -33,6 +37,7 @@ export {
   computeProjectSlotBreakdown,
   computeAllowedDispatchCount,
   computeProjectStateFingerprint,
+  isSleepProposalStale,
   evaluateAutopilotGate,
   normalizeTaskTitleForDedupe,
   detectDuplicateProposedTasks,

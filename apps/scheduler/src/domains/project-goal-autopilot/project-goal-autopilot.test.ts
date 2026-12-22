@@ -24,8 +24,10 @@ import {
   deriveProjectGoalUiMode,
   detectDuplicateProposedTasks,
   evaluateAutopilotGate,
+  isSleepProposalStale,
   type CanvasSlotInput,
 } from "./slot-model.js";
+import { DEFAULT_SWEEP_PAGE_SIZE, selectSweepBatch } from "./worker.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -294,4 +296,77 @@ test("ADR-0034 角色工具隔离与严格契约：仅 goal_dispatcher 拥有两
   const bridgeSrc = readFileSync(path.join(HERE, "runtime-bridge.ts"), "utf8");
   const revisionChecks = bridgeSrc.match(/Number\(lockedRound\.revision\) !== ctx\.goalRevision/gu) ?? [];
   assert.equal(revisionChecks.length, 2, "propose_next_tasks 与 enter_idle_sleep 均须在行锁内复核修订号");
+});
+
+test("ADR-0034 过期休眠指纹防误写与 101+ 活跃项目定时补扫分页轮转", () => {
+  const fpA = computeProjectStateFingerprint({
+    goalRoundId: "r-1",
+    goalRevision: 1,
+    maxDispatchPerWake: 1,
+    canvases: [],
+    waitingHumanJobIds: [],
+    latestHumanReplyAt: null,
+    latestAssetVersionAt: null,
+    platformBlockerCode: null,
+  });
+  const fpB = computeProjectStateFingerprint({
+    goalRoundId: "r-1",
+    goalRevision: 1,
+    maxDispatchPerWake: 1,
+    canvases: [],
+    waitingHumanJobIds: [],
+    latestHumanReplyAt: null,
+    latestAssetVersionAt: "2026-12-22T15:00:00.000Z",
+    platformBlockerCode: null,
+  });
+
+  // 调度在状态 A 运行期间发布了新共享资产（状态变为 B），旧休眠提案必须被识别为过期
+  assert.equal(isSleepProposalStale({ observedFingerprint: fpA, liveFingerprint: fpB }), true);
+  assert.equal(isSleepProposalStale({ observedFingerprint: fpA, liveFingerprint: fpA }), false);
+  assert.equal(isSleepProposalStale({ observedFingerprint: null, liveFingerprint: fpB }), false);
+  assert.equal(isSleepProposalStale({ observedFingerprint: fpA, liveFingerprint: null }), false);
+
+  // 未覆盖为 B 时，状态 B 的后续唤醒必须放行而非被误判为 sleep_fingerprint_unchanged
+  const wakeOnB = evaluateAutopilotGate({
+    projectActive: true,
+    round: {
+      status: "active",
+      autopilot_enabled: true,
+      max_dispatch_per_wake: 1,
+      sleep_state_fingerprint: null,
+      consecutive_no_progress: 0,
+    },
+    platformBlocker: { active: false, cause_code: null, detail: null },
+    inFlightDecisionJobId: null,
+    freeSlots: 1,
+    stateFingerprint: fpB,
+    triggerSignal: "project_idle",
+    lastDecisionAtMs: null,
+  });
+  assert.deepEqual(wakeOnB, { action: "spawn_dispatcher", allowed_dispatch_count: 1 });
+
+  // 101 个活跃项目按 (updated_at, id) 分页轮转，前 100 个持续休眠不更新 updated_at 时第 101 个仍会被扫到
+  assert.equal(DEFAULT_SWEEP_PAGE_SIZE, 100);
+  const allRows = Array.from({ length: 101 }, (_, idx) => ({
+    id: `00000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+    project_id: `proj-${idx + 1}`,
+    updated_at: `2026-12-22 10:00:${String(Math.floor(idx / 60)).padStart(2, "0")}.${String((idx % 60) * 1000 + 456).padStart(6, "0")}+00`,
+  }));
+
+  const page1 = selectSweepBatch(allRows.slice(0, DEFAULT_SWEEP_PAGE_SIZE + 1), DEFAULT_SWEEP_PAGE_SIZE);
+  assert.equal(page1.items.length, 100);
+  assert.equal(page1.items[0]?.project_id, "proj-1");
+  assert.equal(page1.items[99]?.project_id, "proj-100");
+  assert.deepEqual(page1.nextCursor, {
+    updatedAt: allRows[99]!.updated_at,
+    id: allRows[99]!.id,
+  });
+
+  // 保留 PostgreSQL 微秒精度字符串，不因 JS Date 截断而重复命中第 100 项
+  assert.match(page1.nextCursor!.updatedAt, /\.039456\+00$/);
+
+  const page2 = selectSweepBatch(allRows.slice(DEFAULT_SWEEP_PAGE_SIZE), DEFAULT_SWEEP_PAGE_SIZE);
+  assert.equal(page2.items.length, 1);
+  assert.equal(page2.items[0]?.project_id, "proj-101");
+  assert.equal(page2.nextCursor, null);
 });

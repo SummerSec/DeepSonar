@@ -37,6 +37,7 @@ import { taskContractPreflight } from "../../task-contract-preflight.js";
 import {
   computeAllowedDispatchCount,
   detectDuplicateProposedTasks,
+  isSleepProposalStale,
 } from "./slot-model.js";
 import {
   readProjectAutopilotSnapshot,
@@ -514,7 +515,34 @@ export async function executeAgentEnterIdleSleep(input: {
 
     const snapshot = await readProjectAutopilotSnapshot(tx, input.projectId);
     const liveFingerprint = snapshot?.stateFingerprint ?? ctx.stateFingerprint;
+
+    // If project state changed (e.g. new shared asset published, human replied, or
+    // another task transitioned) while this goal_dispatcher was running on observed
+    // fingerprint A, discard the stale sleep conclusion instead of writing live
+    // fingerprint B into sleep_state_fingerprint.
+    if (isSleepProposalStale({ observedFingerprint: ctx.stateFingerprint, liveFingerprint })) {
+      const decisionId = randomUUID();
+      const staleDetail = "休眠提案基于旧项目状态，期间已有新状态变化（如新共享资产、人工回复或任务变更），已丢弃过期休眠并安排重新评估。";
+      await tx`
+        INSERT INTO project_autodispatch_decisions (
+          id, project_id, goal_round_id, goal_revision, trigger_signal, trigger_canvas_id,
+          decision_job_id, outcome, reason_code, reason_detail, state_fingerprint
+        ) VALUES (
+          ${decisionId}::uuid, ${input.projectId}::uuid, ${lockedRound.id}::uuid, ${ctx.goalRevision},
+          ${ctx.triggerSignal}, ${ctx.triggerCanvasId}, ${input.jobId}::uuid,
+          'skipped_no_change', 'stale_state_fingerprint', ${staleDetail}, ${ctx.stateFingerprint}
+        )`;
+      return {
+        decision_id: decisionId,
+        stale: true,
+        applied: false,
+        reason_code: "stale_state_fingerprint",
+        reason_detail: staleDetail,
+      };
+    }
+
     const decisionId = randomUUID();
+    const persistedFingerprint = ctx.stateFingerprint ?? liveFingerprint;
     const nextStatus = reason_code === "goal_achieved" ? "achieved" : lockedRound.status;
     const nextAutopilotEnabled = reason_code === "goal_achieved" ? false : lockedRound.autopilot_enabled;
 
@@ -525,7 +553,7 @@ export async function executeAgentEnterIdleSleep(input: {
       ) VALUES (
         ${decisionId}::uuid, ${input.projectId}::uuid, ${lockedRound.id}::uuid, ${lockedRound.revision},
         ${ctx.triggerSignal}, ${ctx.triggerCanvasId}, ${input.jobId}::uuid,
-        'slept', ${reason_code}, ${reason_detail}, ${liveFingerprint}
+        'slept', ${reason_code}, ${reason_detail}, ${persistedFingerprint}
       )`;
 
     await tx`
@@ -534,7 +562,7 @@ export async function executeAgentEnterIdleSleep(input: {
           autopilot_enabled = ${nextAutopilotEnabled},
           sleep_reason_code = ${reason_code},
           sleep_reason_detail = ${reason_detail},
-          sleep_state_fingerprint = ${liveFingerprint},
+          sleep_state_fingerprint = ${persistedFingerprint},
           consecutive_no_progress = CASE WHEN ${reason_code} = 'goal_achieved' THEN 0 ELSE consecutive_no_progress + 1 END,
           updated_at = now()
       WHERE id = ${lockedRound.id}::uuid`;
@@ -543,7 +571,7 @@ export async function executeAgentEnterIdleSleep(input: {
       decision_id: decisionId,
       status: nextStatus,
       sleep_reason_code: reason_code,
-      state_fingerprint: liveFingerprint,
+      state_fingerprint: persistedFingerprint,
     };
   });
 }

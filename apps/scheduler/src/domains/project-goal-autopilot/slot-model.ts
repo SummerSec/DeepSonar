@@ -432,6 +432,14 @@ export function detectDuplicateProposedTasks(
   return null;
 }
 
+export function isSleepProposalStale(input: {
+  observedFingerprint: string | null | undefined;
+  liveFingerprint: string | null | undefined;
+}): boolean {
+  if (!input.observedFingerprint || !input.liveFingerprint) return false;
+  return input.observedFingerprint !== input.liveFingerprint;
+}
+
 export function deriveProjectGoalUiMode(input: {
   currentRound: {
     status: GoalRoundStatus;

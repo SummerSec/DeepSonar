@@ -3,7 +3,8 @@
  *
  * Uses PostgreSQL LISTEN/NOTIFY (`deepsonar_goal_autopilot`) for immediate wakes
  * on task terminal / waiting_human / goal edit / human reply / shared asset events,
- * plus a lightweight 60s fallback sweep for projects with active goals & free slots.
+ * plus a keyset-paginated 60s fallback sweep so sleeping projects never starve
+ * active projects beyond page 1 (e.g. project #101+).
  */
 
 import type { AutodispatchTriggerSignal } from "@deepsonar/shared-types";
@@ -13,6 +14,7 @@ import { GOAL_AUTOPILOT_NOTIFY_CHANNEL } from "./store.js";
 
 const DEFAULT_FALLBACK_SWEEP_MS = 60_000;
 const DEBOUNCE_DELAY_MS = 150;
+export const DEFAULT_SWEEP_PAGE_SIZE = 100;
 
 interface WakeItem {
   projectId: string;
@@ -20,19 +22,78 @@ interface WakeItem {
   canvasId: string | null;
 }
 
-export async function sweepActiveProjectGoalAutopilot(db: typeof sql = sql): Promise<number> {
-  const rows = await db<{ project_id: string }[]>`
-    SELECT r.project_id::text AS project_id
-    FROM project_goal_rounds r
-    JOIN projects p ON p.id = r.project_id
-    WHERE r.status = 'active'
-      AND r.autopilot_enabled = true
-      AND p.status = 'active'
-    ORDER BY r.updated_at ASC, r.id ASC
-    LIMIT 100`;
+export interface GoalAutopilotSweepCursor {
+  updatedAt: string;
+  id: string;
+}
+
+export interface SweepBatchItem {
+  project_id: string;
+  updated_at: string | Date;
+  id: string;
+}
+
+/**
+ * Pure keyset pagination helper for rotating through active goal rounds
+ * without starving projects past index `pageSize` when earlier projects stay sleeping.
+ */
+export function selectSweepBatch(
+  orderedRows: readonly SweepBatchItem[],
+  pageSize = DEFAULT_SWEEP_PAGE_SIZE,
+): {
+  items: SweepBatchItem[];
+  nextCursor: GoalAutopilotSweepCursor | null;
+} {
+  const safePageSize = Math.max(1, Math.trunc(pageSize));
+  const hasMore = orderedRows.length > safePageSize;
+  const items = hasMore ? orderedRows.slice(0, safePageSize) : [...orderedRows];
+  const last = items.at(-1);
+  const nextCursor = hasMore && last
+    ? {
+        updatedAt: typeof last.updated_at === "string"
+          ? last.updated_at
+          : new Date(last.updated_at).toISOString(),
+        id: last.id,
+      }
+    : null;
+  return { items, nextCursor };
+}
+
+export async function sweepActiveProjectGoalAutopilot(
+  db: typeof sql = sql,
+  options: {
+    pageSize?: number;
+    cursor?: GoalAutopilotSweepCursor | null;
+  } = {},
+): Promise<{ spawned: number; scanned: number; nextCursor: GoalAutopilotSweepCursor | null }> {
+  const pageSize = Math.max(1, Math.trunc(options.pageSize ?? DEFAULT_SWEEP_PAGE_SIZE));
+  const cursor = options.cursor ?? null;
+
+  const rows = cursor
+    ? await db<SweepBatchItem[]>`
+        SELECT r.id::text AS id, r.project_id::text AS project_id, r.updated_at::text AS updated_at
+        FROM project_goal_rounds r
+        JOIN projects p ON p.id = r.project_id
+        WHERE r.status = 'active'
+          AND r.autopilot_enabled = true
+          AND p.status = 'active'
+          AND (r.updated_at, r.id) > (${cursor.updatedAt}::timestamptz, ${cursor.id}::uuid)
+        ORDER BY r.updated_at ASC, r.id ASC
+        LIMIT ${pageSize + 1}`
+    : await db<SweepBatchItem[]>`
+        SELECT r.id::text AS id, r.project_id::text AS project_id, r.updated_at::text AS updated_at
+        FROM project_goal_rounds r
+        JOIN projects p ON p.id = r.project_id
+        WHERE r.status = 'active'
+          AND r.autopilot_enabled = true
+          AND p.status = 'active'
+        ORDER BY r.updated_at ASC, r.id ASC
+        LIMIT ${pageSize + 1}`;
+
+  const { items, nextCursor } = selectSweepBatch(rows, pageSize);
 
   let spawned = 0;
-  for (const row of rows) {
+  for (const row of items) {
     try {
       const result = await evaluateProjectGoalAutopilot(db, row.project_id, "project_idle", null);
       if (result.action === "spawned") spawned += 1;
@@ -43,15 +104,18 @@ export async function sweepActiveProjectGoalAutopilot(db: typeof sql = sql): Pro
       );
     }
   }
-  return spawned;
+  return { spawned, scanned: items.length, nextCursor };
 }
 
 export function startProjectGoalAutopilotWorker(options: {
   fallbackSweepMs?: number;
+  pageSize?: number;
 } = {}): () => void {
   const sweepMs = options.fallbackSweepMs ?? DEFAULT_FALLBACK_SWEEP_MS;
+  const pageSize = options.pageSize ?? DEFAULT_SWEEP_PAGE_SIZE;
   let stopped = false;
   let sweeping = false;
+  let sweepCursor: GoalAutopilotSweepCursor | null = null;
   let drainTimer: ReturnType<typeof setTimeout> | null = null;
   const pendingByProject = new Map<string, WakeItem>();
   let unlisten: (() => Promise<void>) | null = null;
@@ -125,7 +189,10 @@ export function startProjectGoalAutopilotWorker(options: {
   const interval = setInterval(() => {
     if (stopped || sweeping) return;
     sweeping = true;
-    void sweepActiveProjectGoalAutopilot(sql)
+    void sweepActiveProjectGoalAutopilot(sql, { pageSize, cursor: sweepCursor })
+      .then((res) => {
+        sweepCursor = res.nextCursor;
+      })
       .catch((error) => {
         console.error(
           "[goal-autopilot] periodic sweep error:",

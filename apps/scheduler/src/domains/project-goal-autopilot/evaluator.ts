@@ -19,6 +19,7 @@ import { createJobInTransaction } from "../../core.js";
 import { sql } from "../../db.js";
 import { evaluateAutopilotGate } from "./slot-model.js";
 import {
+  notifyProjectGoalAutopilotInTx,
   readProjectAutopilotSnapshot,
   type ProjectAutopilotSnapshot,
 } from "./store.js";
@@ -256,12 +257,25 @@ export async function onGoalDispatcherJobTerminal(
   const projectId = job.project_id ? String(job.project_id) : null;
   if (!projectId) return;
 
-  const [existingDecision] = await tx<{ id: string }[]>`
-    SELECT id::text AS id
+  const [existingDecision] = await tx<{ id: string; reason_code: string | null }[]>`
+    SELECT id::text AS id, reason_code
     FROM project_autodispatch_decisions
     WHERE decision_job_id = ${jobId}::uuid
     LIMIT 1`;
-  if (existingDecision) return;
+  if (existingDecision) {
+    // When this job's decision was discarded because state or goal revision changed
+    // while it was in flight, re-trigger a wake now that the serial lock is released.
+    if (
+      existingDecision.reason_code === "stale_state_fingerprint"
+      || existingDecision.reason_code === "stale_goal_revision"
+    ) {
+      await notifyProjectGoalAutopilotInTx(tx, {
+        projectId,
+        signal: existingDecision.reason_code === "stale_goal_revision" ? "goal_updated" : "project_idle",
+      });
+    }
+    return;
+  }
 
   const payload = (job.payload_json && typeof job.payload_json === "object" && !Array.isArray(job.payload_json))
     ? (job.payload_json as Record<string, unknown>)

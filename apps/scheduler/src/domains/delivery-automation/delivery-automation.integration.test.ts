@@ -281,6 +281,75 @@ if (!testDatabaseUrl) {
       assert.equal(afterStaleSleep?.current_round?.sleep_reason_code, null);
       await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${eval3.jobId!}::uuid`;
 
+      // 7b. 新材料发布早于旧休眠返回：旧 goal_dispatcher 基于状态 A 返回 enter_idle_sleep 时不得把最新状态 B 标为已休眠
+      const snapBeforeAsset = await goalAutopilot.readProjectAutopilotSnapshot(sql, projectA);
+      assert.ok(snapBeforeAsset?.stateFingerprint);
+      const evalAssetRace = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectA, "manual_recheck", null);
+      assert.equal(evalAssetRace.action, "spawned");
+      await sql`UPDATE jobs SET status = 'running' WHERE id = ${evalAssetRace.jobId!}::uuid`;
+
+      // 调度运行期间发布新的项目共享资产（状态指纹从 A 变为 B）
+      const assetSha = "b".repeat(64);
+      const assetId = randomUUID();
+      const assetVersionId = randomUUID();
+      await sql`
+        INSERT INTO shared_asset_blobs (content_sha256, bytes, content_type, blob_uri)
+        VALUES (${assetSha}, 16, 'application/json', ${`shared-assets/sha256/${assetSha}`})`;
+      await sql`
+        INSERT INTO shared_assets (id, scope_type, project_id, logical_key, origin, status, current_version)
+        VALUES (${assetId}::uuid, 'project', ${projectA}::uuid, 'specs/webhook-auth.json', 'human', 'active', 1)`;
+      await sql`
+        INSERT INTO shared_asset_versions (id, asset_id, version, content_sha256, bytes, content_type, origin)
+        VALUES (${assetVersionId}::uuid, ${assetId}::uuid, 1, ${assetSha}, 16, 'application/json', 'human')`;
+
+      const snapAfterAsset = await goalAutopilot.readProjectAutopilotSnapshot(sql, projectA);
+      assert.ok(snapAfterAsset?.stateFingerprint);
+      assert.notEqual(snapAfterAsset.stateFingerprint, snapBeforeAsset.stateFingerprint, "新共享资产必须改变状态指纹");
+
+      // 在途期间收到的材料通知因串行锁被跳过
+      const skippedWhileInFlight = await goalAutopilot.evaluateProjectGoalAutopilot(
+        sql,
+        projectA,
+        "asset_published",
+        null,
+      );
+      assert.equal(skippedWhileInFlight.action, "skipped");
+      assert.equal(skippedWhileInFlight.reason, "in_flight_decision");
+
+      // 旧调度任务随后按状态 A 提交 enter_idle_sleep：必须识别为过期并丢弃，不得写入 B 的休眠指纹
+      const staleFingerprintSleep = await goalAutopilot.executeAgentEnterIdleSleep({
+        jobId: evalAssetRace.jobId!,
+        projectId: projectA,
+        rawPayload: { reason_code: "insufficient_inputs", reason_detail: "状态 A 缺少 Webhook 规范材料" },
+      });
+      assert.equal(staleFingerprintSleep.stale, true);
+      assert.equal(staleFingerprintSleep.applied, false);
+      assert.equal(staleFingerprintSleep.reason_code, "stale_state_fingerprint");
+
+      const roundAfterStaleFp = await goalAutopilot.readProjectAutopilotSnapshot(sql, projectA);
+      assert.equal(roundAfterStaleFp?.currentRound?.sleep_state_fingerprint, null, "过期休眠不得覆盖最新状态 B 的休眠指纹");
+
+      // 模拟旧有效决策已过冷却期，仅本次刚写入的 stale_state_fingerprint 记录仍在当前时刻
+      await sql`
+        UPDATE project_autodispatch_decisions
+        SET created_at = now() - interval '60 seconds'
+        WHERE project_id = ${projectA}::uuid
+          AND reason_code IS DISTINCT FROM 'stale_state_fingerprint'`;
+      await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${evalAssetRace.jobId!}::uuid`;
+      await goalAutopilot.onGoalDispatcherJobTerminal(
+        sql,
+        { id: evalAssetRace.jobId!, project_id: projectA },
+        "succeeded",
+      );
+
+      // 终态后立即以非强制信号重评状态 B：不得被 sleep_fingerprint_unchanged 或自身过期记录冷却阻塞
+      const rewakeOnStateB = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectA, "project_idle", null);
+      assert.equal(rewakeOnStateB.action, "spawned");
+      const [rewakeJob] = await sql<{ payload_json: { state_fingerprint?: string } }[]>`
+        SELECT payload_json FROM jobs WHERE id = ${rewakeOnStateB.jobId!}::uuid`;
+      assert.equal(rewakeJob?.payload_json?.state_fingerprint, snapAfterAsset.stateFingerprint);
+      await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${rewakeOnStateB.jobId!}::uuid`;
+
       // 8. 正常 goal_achieved + 开启第 2 轮目标保留第 1 轮历史
       const eval4 = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectA, "manual_recheck", null);
       assert.equal(eval4.action, "spawned");
@@ -310,6 +379,38 @@ if (!testDatabaseUrl) {
       assert.equal(round2View.current_round?.max_dispatch_per_wake, 2);
       assert.equal(round2View.past_rounds.length, 1);
       assert.equal(round2View.past_rounds[0]?.status, "achieved");
+
+      // 8b. 定时补扫按 (updated_at, id) 分页轮转：靠前项目休眠不变时不得饿死靠后项目
+      const snapA = await goalAutopilot.readProjectAutopilotSnapshot(sql, projectA);
+      assert.ok(snapA?.currentRound && snapA.stateFingerprint);
+      await sql`
+        UPDATE project_goal_rounds
+        SET sleep_reason_code = 'waiting_human',
+            sleep_reason_detail = '前排项目持续休眠',
+            sleep_state_fingerprint = ${snapA.stateFingerprint},
+            updated_at = now() - interval '10 minutes'
+        WHERE id = ${snapA.currentRound.id}::uuid`;
+
+      const setGoalB = await app.inject({
+        method: "PUT",
+        url: `/projects/${projectB}/goal-autopilot/goal`,
+        headers: globalHeaders,
+        payload: { goal_text: "后排项目待补位目标", max_dispatch_per_wake: 1 },
+      });
+      assert.equal(setGoalB.statusCode, 200);
+      const page1 = await goalAutopilot.sweepActiveProjectGoalAutopilot(sql, { pageSize: 1 });
+      assert.equal(page1.scanned, 1);
+      assert.equal(page1.spawned, 0, "前排休眠项目应被跳过");
+      assert.ok(page1.nextCursor, "仍有靠后项目时必须返回下一页游标");
+
+      const page2 = await goalAutopilot.sweepActiveProjectGoalAutopilot(sql, {
+        pageSize: 1,
+        cursor: page1.nextCursor,
+      });
+      assert.equal(page2.scanned, 1);
+      assert.equal(page2.spawned, 1, "第 2 页必须扫描并唤醒靠后项目");
+      assert.equal(page2.nextCursor, null, "到达末尾后游标归零以供下轮循环");
+      await sql`UPDATE jobs SET status = 'succeeded' WHERE project_id = ${projectB}::uuid AND type = 'goal_dispatcher'`;
 
       // 9. Phase 2 只读交付摘要（零写入 + project-scope 隔离 + 识别 goal_autodispatch 来源）
       const summaryProjARes = await app.inject({

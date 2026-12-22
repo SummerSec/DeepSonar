@@ -455,8 +455,13 @@ export async function readProjectAutopilotSnapshot(
       })
     : null;
 
-  const lastDecision = decisions[0] ?? null;
-  const lastDecisionAtMs = lastDecision ? new Date(lastDecision.created_at).getTime() : null;
+  const lastEffectiveDecision = decisions.find(
+    (d) => !(
+      d.outcome === "skipped_no_change"
+      && (d.reason_code === "stale_state_fingerprint" || d.reason_code === "stale_goal_revision")
+    ),
+  ) ?? null;
+  const lastDecisionAtMs = lastEffectiveDecision ? new Date(lastEffectiveDecision.created_at).getTime() : null;
 
   return {
     projectId: project.id,
