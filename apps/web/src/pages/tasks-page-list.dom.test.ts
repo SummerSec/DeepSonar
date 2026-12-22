@@ -6,6 +6,7 @@ import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { api, type CanvasSummary, type Project } from "../api";
 import { AuthProvider } from "../auth";
 import { ConfirmDialogProvider } from "../components/ConfirmDialog";
+import { goalAutopilotApi } from "../components/goal-autopilot/goal-autopilot-api";
 
 function deferred() {
   let resolve!: (rows: CanvasSummary[]) => void;
@@ -45,6 +46,29 @@ async function mountTasksPage(options: {
   let nextTimer = 0;
   const mocks = [
     mock.method(api, "projects", async () => options.projects ?? []),
+    mock.method(goalAutopilotApi, "get", async (projectId: string) => ({
+      project_id: projectId,
+      ui_mode: "unset" as const,
+      current_round: null,
+      slots: {
+        project_limit: 2,
+        occupied_slots: 0,
+        free_slots: 2,
+        running_count: 0,
+        waiting_human_count: 0,
+        idle_count: 0,
+        completed_count: 0,
+        failed_count: 0,
+        paused_count: 0,
+        scheduled_count: 0,
+      },
+      in_flight_decision_job_id: null,
+      platform_blocker: { active: false, cause_code: null, cause_label: null, detail: null },
+      waiting_human_tasks: [],
+      latest_decision: null,
+      decisions: [],
+      past_rounds: [],
+    })),
     mock.method(api, "authStatus", async () => ({
       auth_required: true, has_users: true, bootstrap_available: false,
       default_admin_credentials_active: false, session_ttl_days: 1,
@@ -495,6 +519,34 @@ test("#1761 HelpTip 区分点击固定与悬停暂显（mouseEnter→pointerDown
     } finally {
       env.dom.window.HTMLElement.prototype.getBoundingClientRect = origGetRect;
     }
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("旧书签 /tasks?view=automation 不渲染手工规则表单或分区标签，渲染项目目标条与自动补位徽标并保留实际运行中筛选", async () => {
+  const env = await mountTasksPage({
+    initialPath: "/projects/A/tasks?view=automation",
+    projects: [{ id: "A", name: "测试项目", status: "active" } as Project],
+  });
+  try {
+    await act(async () => env.request().resolve([
+      canvas("自动补位任务 A", 1, {
+        trigger_source: "goal_autodispatch",
+        job_count: 1, active_count: 1, execution_active_count: 1, has_running_job: true,
+      }),
+      canvas("排队画布 B", 0, {
+        job_count: 1, active_count: 1, execution_active_count: 0, pending_count: 1, has_running_job: false,
+      }),
+    ]));
+    assert.doesNotMatch(env.text(), /自动触发规则|新建规则/);
+    assert.equal(env.container.querySelector('[role="tablist"][aria-label="任务工作台分区"]'), null);
+    assert.ok(env.container.querySelector('[aria-label="项目目标与自动推进"]'));
+    assert.match(env.text(), /自动补位/);
+    assert.deepEqual(env.counters(), ["2", "2", "1", "1"]);
+    const runningBtn = await env.clickButton(/^实际运行中1$/);
+    assert.equal(runningBtn.getAttribute("aria-pressed"), "true");
+    assert.deepEqual(env.cardTitles(), ["自动补位任务 A"]);
   } finally {
     env.cleanup();
   }

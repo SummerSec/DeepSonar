@@ -24,6 +24,8 @@ import {
 import {
   ALL_PLATFORM_TOOLS,
   ControlToolInputSchemasJson,
+  GOAL_DISPATCHER_PLATFORM_TOOLS,
+  allowedPlatformTools,
   resolvePlatformTools,
 } from "../packages/shared-types/src/index.js";
 
@@ -115,14 +117,26 @@ assert.deepEqual(
   ["emit_fact", "mark_job_done", "emit_fact"],
 );
 
+const workerAllowedTools = allowedPlatformTools("explore", "role");
 const workerTools = resolvePlatformTools("explore", "role", {});
-assert.deepEqual(workerTools, ALL_PLATFORM_TOOLS);
+assert.deepEqual(workerTools, workerAllowedTools);
+assert.equal(workerTools.includes("propose_next_tasks"), false);
+assert.equal(workerTools.includes("enter_idle_sleep"), false);
 assert.deepEqual(
   resolvePlatformTools("explore", "role", {
     suggest_project_skills: false,
     record_skill_choice: false,
   }),
-  ALL_PLATFORM_TOOLS.filter((tool) => tool !== "suggest_project_skills" && tool !== "record_skill_choice"),
+  workerAllowedTools.filter((tool) => tool !== "suggest_project_skills" && tool !== "record_skill_choice"),
+);
+assert.deepEqual(resolvePlatformTools("goal_dispatcher", "system", {}), GOAL_DISPATCHER_PLATFORM_TOOLS);
+assert.deepEqual(
+  resolvePlatformTools("goal_dispatcher", "system", {
+    emit_finding: true,
+    mark_job_done: false,
+    ack_human_message: false,
+  }),
+  GOAL_DISPATCHER_PLATFORM_TOOLS,
 );
 assert.deepEqual(PLATFORM_OPERATION_IDS.filter((id: string) => id !== "read_project_memory"), ALL_PLATFORM_TOOLS);
 const workerGuide = platformToolGuide(["emit_progress", "emit_fact", "mark_job_done", "request_human"]);

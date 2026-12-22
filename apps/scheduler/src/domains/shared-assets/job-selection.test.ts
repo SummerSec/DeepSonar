@@ -550,7 +550,7 @@ test("Phase B static wiring audit: all 20 job creation/rewrite paths route throu
   assert.match(read("domains/project-task/routes.ts"), /shared_asset_inputs/);
   assert.match(read("domains/project-task/routes.ts"), /SharedAssetInputValidationError/);
   assert.match(read("domains/job-control/routes.ts"), /shared_asset_inputs/);
-  assert.match(read("domains/delivery-automation/dispatch.ts"), /contract_required/);
+  assert.match(read("domains/project-goal-autopilot/runtime-bridge.ts"), /contract_required/);
   assert.match(read("domains/event-ingestion/side-effects.ts"), /isVerificationReview/);
   assert.match(read("domains/event-ingestion/side-effects.ts"), /extractCanvasExplicitSharedAssetInputs/);
   assert.match(read("verify.ts"), /sharedAssetIsolationMode:\s*"independent_review"/);

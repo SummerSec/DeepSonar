@@ -1,6 +1,6 @@
 # 0034. 项目目标驱动的单项目自动补位与旧手工规则后端退役
 
-> 状态：**提议**（2026-12-22 起草；尚未进入实现与工程验收，不得作为已落地能力引用）
+> 状态：**已采纳**（2026-12-22；Slice 1–3 工程实现落地，schema v99，工程验收以最终提交 Actions 全绿为准；真实模型收益保持 `unknown`）
 > 决策日期：2026-12-22
 > 同步日期：2026-12-22
 > 来源：#1688 / #1689 / #1713 / #1760（已关闭） / #1762（已关闭） / #1764 / [`task-lifecycle.ts`](../../../apps/web/src/task-lifecycle.ts) / [`schema.sql`](../../../database/schema.sql)
@@ -37,7 +37,7 @@
 | `completed` / `analysis_complete` | 「已完成」/「分析完成 · 等待报告」 | 否 | 触发补位，检查是否派发后续任务或判定本轮达成 |
 | `failed` | 「失败」 | 否 | 触发补位，允许基于失败证据换方向或停止 |
 | `idle` | 「空闲」 | 否 | 触发补位，避免任务无活动运行而静默空转 |
-| `running`（仅 `waiting_human`） | 「进行中」（等待人工） | 否 | 判为单任务阻塞，触发补位其他不依赖该人工回复的独立任务 |
+| `running`（仅 `waiting_human`） | 「进行中」（等待人工 / 恢复等待） | 否 | 区分两类子态：存在开放 `human_requests` 的真实人工等待进入待人工提示并触发补位其他独立任务；`#1759` 无开放 `human_requests` 的单任务平台恢复等待同样不占槽且不展示虚假人工回复入口，也不将整个项目切为停派 |
 | `running`（含 `pending`/`claimed`/`provisioning`/`running`） | 「进行中」 | 是 | 正在占用算力执行，不重复补位 |
 | `reporting` | 「生成报告」 | 是 | 正在收尾生成报告，不重复补位 |
 | `paused` / `pausing` | 「已暂停」/「暂停中」 | 否 | 尊重人工暂停，不得自动重启原任务；项目仍有空槽时仅允许补位其他独立新任务 |
@@ -81,8 +81,8 @@
 1. **受治理 Control API（仅授予系统补位角色，FR-CTRL-007 / FR-CTRL-008）**：
    - 只读输入由宿主在 Job 创建期冻结摘要注入（项目当前目标与修订、近期活跃/终态/阻塞/空闲任务摘要、已确认发现摘要、共享资产目录摘要与项目知识目录摘要），不得泄露长期凭据或跨项目数据（NFR-SEC-001）。
    - 仅开放 2 个受治理写操作（带 `idempotency_key` 与 `RepairFeedback` 闭环，FR-CTRL-001 / FR-CTRL-009）：
-     - `propose_next_tasks`：提交 `1..N` 条新任务提案（每条含标题、任务意图、可选标准 `task_contract`、可选绑定精确 `shared_asset_inputs`、触发依据与「避免与现有任务重复」说明）。超出 `min(free_slots, configured_max_dispatch_per_wake)`、重复标题/目标、越权扩网或授权检查失败时返回可修正 `RepairFeedback`；通过后内核在同一事务内复用既有建单逻辑原子创建画布、入口 `hub_reason` Job 与 `project_autodispatch_decisions` 记录。
-     - `enter_idle_sleep`：提交结构化休眠分类（`goal_achieved` / `waiting_human` / `insufficient_inputs`）与可核实依据；内核写入当前 `state_fingerprint` 与休眠原因，后续指纹不变时零模型调用。
+     - `propose_next_tasks`：提交 `1..N` 条新任务提案（每条含标题、任务意图、可选标准 `task_contract`、可选绑定精确 `shared_asset_inputs`、触发依据与「避免与现有任务重复」说明）。超出 `min(free_slots, configured_max_dispatch_per_wake)`、重复标题/目标、越权扩网或授权检查失败时返回可修正 `RepairFeedback`；内核在 `project_goal_rounds` 行锁事务内复核当前轮次、活跃开关、精确 `goal_revision` 与实时空闲槽位，若决策返回前用户已暂停或修改为新修订，则仅记录跳过原因且新增画布为 `0`；通过后复用既有建单逻辑原子创建画布、入口 `hub_reason` Job 与 `project_autodispatch_decisions` 记录。
+     - `enter_idle_sleep`：提交结构化休眠分类（`goal_achieved` / `waiting_human` / `insufficient_inputs`）与可核实依据；内核在行锁事务内复核当前轮次、开关与精确 `goal_revision`（旧修订或已暂停的迟到休眠不得覆写新目标状态），通过后写入当前 `state_fingerprint` 与休眠原因，后续指纹不变时零模型调用。
 2. **项目管理 HTTP API（沿用既有 `project-scope.ts` 鉴权）**：
    - `GET /projects/:id/goal-autopilot`（`tasks:read`）：返回当前目标轮次、实时槽位与三态计数（运行中 / 阻塞等待人工 / 空闲）、最新一条补位动态及最近决策记录（分页）。
    - `PUT /projects/:id/goal-autopilot/goal`（`tasks:write`）：首次设定目标（默认开启自动推进）或修改当前轮次目标（递增 `revision` 并立即唤醒补位）；接受可选 `max_dispatch_per_wake`（新建省略默认 `1`，修改省略沿用原值）。
@@ -135,7 +135,8 @@
 
 ## 状态
 
-- **2026-12-22（提议）**：基于用户明确的核心场景（任务完成、阻塞、空闲时自动派发新任务，不让用户配置规则，支持目标随时修改与多轮推进，填目标后默认开启，派发粒度可配且默认 `1` 个）起草本 ADR 与前端 UI 规格；同期已关闭 #1760 / PR #1762 并通过 PR #1764 移除前端人工规则配置界面。本 ADR 待评审与本地 UI 原型确认后进入 Slice 1–3 实现。
+- **2026-12-22（提议）**：基于用户明确的核心场景（任务完成、阻塞、空闲时自动派发新任务，不让用户配置规则，支持目标随时修改与多轮推进，填目标后默认开启，派发粒度可配且默认 `1` 个）起草本 ADR 与前端 UI 规格；同期关闭 #1760 / PR #1762 并开启 PR #1764 移除前端人工规则配置界面。
+- **2026-12-22（已采纳）**：维护者确认本地交互式 UI 预览后，Slice 1–3（共享契约、schema v99 与旧规则退役、`project-goal-autopilot` 领域与受治理 `goal_dispatcher` Control API、前端「项目目标条」与内联「任务数量」步进器及架构文档同步）已实现落地，并补齐 `#1759` 恢复等待区分与旧修订行锁防覆写验收；工程验收以最终提交 Actions 全绿为准。
 
 ## 后果
 

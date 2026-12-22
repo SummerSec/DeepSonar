@@ -1,0 +1,417 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  ALL_PLATFORM_TOOLS,
+  CreateProjectGoalRoundBodySchema,
+  DEFAULT_MAX_DISPATCH_PER_WAKE,
+  EnterIdleSleepPayload,
+  GOAL_DISPATCHER_PLATFORM_TOOLS,
+  PatchProjectGoalStateBodySchema,
+  ProposeNextTasksPayload,
+  PutProjectGoalBodySchema,
+  allowedPlatformTools,
+} from "@deepsonar/shared-types";
+import {
+  MAX_CONSECUTIVE_NO_PROGRESS,
+  clampMaxDispatchPerWake,
+  classifyCanvasAutopilotSlot,
+  computeAllowedDispatchCount,
+  computeProjectSlotBreakdown,
+  computeProjectStateFingerprint,
+  deriveProjectGoalUiMode,
+  detectDuplicateProposedTasks,
+  evaluateAutopilotGate,
+  isSleepProposalStale,
+  type CanvasSlotInput,
+} from "./slot-model.js";
+import { DEFAULT_SWEEP_PAGE_SIZE, selectSweepBatch } from "./worker.js";
+import { freezeAgentSnapshotNetworkPolicy } from "../role-runtime-snapshot/sandbox-limits.js";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+
+function makeCanvas(id: string, overrides: Partial<CanvasSlotInput> = {}): CanvasSlotInput {
+  return {
+    id,
+    title: `任务 ${id}`,
+    canvas_status: "active",
+    root_status: "active",
+    report_status: null,
+    paused: false,
+    scheduled_start_at: null,
+    job_count: 1,
+    real_execution_jobs: 0,
+    waiting_human_jobs: 0,
+    recovery_waiting_jobs: 0,
+    active_report_jobs: 0,
+    last_job_status: null,
+    updated_at: "2026-12-22T12:00:00.000Z",
+    ...overrides,
+  };
+}
+
+test("ADR-0034 10 态槽位映射：waiting_human 与 #1759 恢复等待均不占槽，paused/scheduled/archived 绝不自动重启", () => {
+  const nowMs = Date.parse("2026-12-22T12:00:00.000Z");
+
+  // 1. running & reporting 占槽且不唤醒
+  const running = classifyCanvasAutopilotSlot(makeCanvas("c-run", { real_execution_jobs: 1 }), nowMs);
+  assert.deepEqual(running, { lifecycle: "running", occupies_slot: true, triggers_wake: false, never_auto_restart: false });
+
+  const reporting = classifyCanvasAutopilotSlot(makeCanvas("c-rep", { root_status: "reporting", active_report_jobs: 1 }), nowMs);
+  assert.deepEqual(reporting, { lifecycle: "reporting", occupies_slot: true, triggers_wake: false, never_auto_restart: false });
+
+  // 2. waiting_human（存在 open human_requests）：不占槽、可唤醒补位
+  const waitingHuman = classifyCanvasAutopilotSlot(makeCanvas("c-wh", { waiting_human_jobs: 1 }), nowMs);
+  assert.deepEqual(waitingHuman, { lifecycle: "waiting_human", occupies_slot: false, triggers_wake: true, never_auto_restart: false });
+
+  // 3. #1759 平台恢复等待（waiting_human 且 0 条 open human_requests）：不占槽、不伪造人工回复入口
+  const recoveryWait = classifyCanvasAutopilotSlot(makeCanvas("c-rec", { recovery_waiting_jobs: 1 }), nowMs);
+  assert.deepEqual(recoveryWait, { lifecycle: "recovery_waiting", occupies_slot: false, triggers_wake: true, never_auto_restart: false });
+
+  // 4. completed / analysis_complete / failed / idle：不占槽、可唤醒补位
+  assert.equal(classifyCanvasAutopilotSlot(makeCanvas("c-done", { root_status: "succeeded" }), nowMs).lifecycle, "completed");
+  assert.equal(classifyCanvasAutopilotSlot(makeCanvas("c-ac", { root_status: "analysis_complete" }), nowMs).lifecycle, "analysis_complete");
+  assert.equal(classifyCanvasAutopilotSlot(makeCanvas("c-fail", { last_job_status: "failed" }), nowMs).lifecycle, "failed");
+  assert.equal(classifyCanvasAutopilotSlot(makeCanvas("c-rf", { root_status: "report_failed" }), nowMs).lifecycle, "failed");
+  assert.equal(classifyCanvasAutopilotSlot(makeCanvas("c-idle", { root_status: "active", last_job_status: "succeeded" }), nowMs).lifecycle, "idle");
+
+  // 5. paused / pausing / scheduled / archived：用户受控态，绝不自动重启
+  const paused = classifyCanvasAutopilotSlot(makeCanvas("c-pause", { paused: true }), nowMs);
+  assert.deepEqual(paused, { lifecycle: "paused", occupies_slot: false, triggers_wake: false, never_auto_restart: true });
+
+  const pausing = classifyCanvasAutopilotSlot(makeCanvas("c-pausing", { paused: true, real_execution_jobs: 1 }), nowMs);
+  assert.deepEqual(pausing, { lifecycle: "pausing", occupies_slot: true, triggers_wake: false, never_auto_restart: true });
+
+  const scheduled = classifyCanvasAutopilotSlot(makeCanvas("c-sched", { job_count: 0, scheduled_start_at: "2026-12-23T00:00:00.000Z" }), nowMs);
+  assert.deepEqual(scheduled, { lifecycle: "scheduled", occupies_slot: false, triggers_wake: false, never_auto_restart: true });
+
+  const archived = classifyCanvasAutopilotSlot(makeCanvas("c-arch", { canvas_status: "archived" }), nowMs);
+  assert.deepEqual(archived, { lifecycle: "archived", occupies_slot: false, triggers_wake: false, never_auto_restart: true });
+
+  // 槽位聚合验证：project_limit=3，1 running + 1 waiting_human + 1 recovery_waiting + 1 paused + 1 completed -> occupied=1, free=2, waiting_human_count=1（不含 recovery_waiting）
+  const { slots } = computeProjectSlotBreakdown(3, [
+    makeCanvas("c1", { real_execution_jobs: 1 }),
+    makeCanvas("c2", { waiting_human_jobs: 1 }),
+    makeCanvas("c3", { recovery_waiting_jobs: 1 }),
+    makeCanvas("c4", { paused: true }),
+    makeCanvas("c5", { root_status: "succeeded" }),
+  ], nowMs);
+  assert.equal(slots.project_limit, 3);
+  assert.equal(slots.occupied_slots, 1);
+  assert.equal(slots.free_slots, 2);
+  assert.equal(slots.running_count, 1);
+  assert.equal(slots.waiting_human_count, 1, "单任务恢复等待不计入需人工处理计数");
+  assert.equal(slots.paused_count, 1);
+  assert.equal(slots.completed_count, 1);
+});
+
+test("ADR-0034 任务数量默认 1、范围 1..5，且始终被剩余空闲槽位封顶", () => {
+  assert.equal(DEFAULT_MAX_DISPATCH_PER_WAKE, 1);
+  assert.equal(clampMaxDispatchPerWake(undefined), 1);
+  assert.equal(clampMaxDispatchPerWake(0), 1);
+  assert.equal(clampMaxDispatchPerWake(3), 3);
+  assert.equal(clampMaxDispatchPerWake(99), 5);
+
+  assert.equal(computeAllowedDispatchCount({ freeSlots: 4, maxDispatchPerWake: undefined }), 1);
+  assert.equal(computeAllowedDispatchCount({ freeSlots: 4, maxDispatchPerWake: 3 }), 3);
+  assert.equal(computeAllowedDispatchCount({ freeSlots: 1, maxDispatchPerWake: 5 }), 1);
+  assert.equal(computeAllowedDispatchCount({ freeSlots: 0, maxDispatchPerWake: 3 }), 0);
+});
+
+test("ADR-0034 状态指纹确定性、平台阻塞零 LLM 熔断、休眠去重与连续无进展停机", () => {
+  const fp1 = computeProjectStateFingerprint({
+    goalRoundId: "r-1",
+    goalRevision: 1,
+    maxDispatchPerWake: 1,
+    canvases: [
+      { id: "b", lifecycle: "completed", root_status: "succeeded", updated_at: "2026-12-22T12:00:00Z" },
+      { id: "a", lifecycle: "running", root_status: "active", updated_at: "2026-12-22T12:01:00Z" },
+    ],
+    waitingHumanJobIds: ["j2", "j1"],
+    latestHumanReplyAt: null,
+    latestAssetVersionAt: null,
+    platformBlockerCode: null,
+  });
+  const fp2 = computeProjectStateFingerprint({
+    goalRoundId: "r-1",
+    goalRevision: 1,
+    maxDispatchPerWake: 1,
+    canvases: [
+      { id: "a", lifecycle: "running", root_status: "active", updated_at: "2026-12-22T12:01:00Z" },
+      { id: "b", lifecycle: "completed", root_status: "succeeded", updated_at: "2026-12-22T12:00:00Z" },
+    ],
+    waitingHumanJobIds: ["j1", "j2"],
+    latestHumanReplyAt: null,
+    latestAssetVersionAt: null,
+    platformBlockerCode: null,
+  });
+  assert.equal(fp1, fp2, "指纹对画布和等待 ID 顺序不敏感");
+
+  const fpRev2 = computeProjectStateFingerprint({
+    goalRoundId: "r-1",
+    goalRevision: 2,
+    maxDispatchPerWake: 1,
+    canvases: [
+      { id: "a", lifecycle: "running", root_status: "active", updated_at: "2026-12-22T12:01:00Z" },
+      { id: "b", lifecycle: "completed", root_status: "succeeded", updated_at: "2026-12-22T12:00:00Z" },
+    ],
+    waitingHumanJobIds: ["j1", "j2"],
+    latestHumanReplyAt: null,
+    latestAssetVersionAt: null,
+    platformBlockerCode: null,
+  });
+  assert.notEqual(fp1, fpRev2, "修订递增必须刷新指纹");
+
+  const baseRound = {
+    status: "active" as const,
+    autopilot_enabled: true,
+    max_dispatch_per_wake: 2,
+    sleep_state_fingerprint: null as string | null,
+    consecutive_no_progress: 0,
+  };
+
+  // 平台阻塞直接熔断（零 LLM）
+  const platformGate = evaluateAutopilotGate({
+    projectActive: true,
+    round: baseRound,
+    platformBlocker: { active: true, cause_code: "platform_claims_paused", detail: "维护暂停" },
+    inFlightDecisionJobId: null,
+    freeSlots: 3,
+    stateFingerprint: fp1,
+    triggerSignal: "task_completed",
+    lastDecisionAtMs: null,
+  });
+  assert.equal(platformGate.action, "suspend_platform");
+
+  // 连续 3 轮无进展停机（零 LLM）
+  const noProgressGate = evaluateAutopilotGate({
+    projectActive: true,
+    round: { ...baseRound, consecutive_no_progress: MAX_CONSECUTIVE_NO_PROGRESS },
+    platformBlocker: { active: false, cause_code: null, detail: null },
+    inFlightDecisionJobId: null,
+    freeSlots: 3,
+    stateFingerprint: fp1,
+    triggerSignal: "project_idle",
+    lastDecisionAtMs: null,
+  });
+  assert.equal(noProgressGate.action, "halt_no_progress");
+
+  // 在途串行锁
+  const inFlightGate = evaluateAutopilotGate({
+    projectActive: true,
+    round: baseRound,
+    platformBlocker: { active: false, cause_code: null, detail: null },
+    inFlightDecisionJobId: "job-1",
+    freeSlots: 3,
+    stateFingerprint: fp1,
+    triggerSignal: "task_completed",
+    lastDecisionAtMs: null,
+  });
+  assert.deepEqual(inFlightGate, { action: "skip", reason: "in_flight_decision" });
+
+  // 休眠指纹一致直接零 LLM 跳过；但 manual_recheck / goal_updated 可绕过
+  const sleepSkip = evaluateAutopilotGate({
+    projectActive: true,
+    round: { ...baseRound, sleep_state_fingerprint: fp1 },
+    platformBlocker: { active: false, cause_code: null, detail: null },
+    inFlightDecisionJobId: null,
+    freeSlots: 3,
+    stateFingerprint: fp1,
+    triggerSignal: "project_idle",
+    lastDecisionAtMs: null,
+  });
+  assert.deepEqual(sleepSkip, { action: "skip", reason: "sleep_fingerprint_unchanged" });
+
+  const manualWake = evaluateAutopilotGate({
+    projectActive: true,
+    round: { ...baseRound, sleep_state_fingerprint: fp1 },
+    platformBlocker: { active: false, cause_code: null, detail: null },
+    inFlightDecisionJobId: null,
+    freeSlots: 1,
+    stateFingerprint: fp1,
+    triggerSignal: "manual_recheck",
+    lastDecisionAtMs: Date.now(),
+  });
+  assert.deepEqual(manualWake, { action: "spawn_dispatcher", allowed_dispatch_count: 1 });
+});
+
+test("ADR-0034 重复标题检测与六态 UI 模式推导（含单任务恢复等待不误判人工等待）", () => {
+  assert.equal(
+    detectDuplicateProposedTasks(["审计支付回调验签"], ["登录认证审计"]),
+    null,
+  );
+  assert.equal(
+    detectDuplicateProposedTasks(["审计支付回调验签", "审计支付回调验签"], [])?.conflict,
+    "within_batch",
+  );
+  assert.equal(
+    detectDuplicateProposedTasks(["审计：支付回调验签"], ["审计 支付回调验签"])?.conflict,
+    "existing_active_task",
+  );
+
+  assert.equal(deriveProjectGoalUiMode({ currentRound: null, platformBlockerActive: false, waitingHumanCount: 0, runningCount: 0 }), "unset");
+  assert.equal(deriveProjectGoalUiMode({ currentRound: { status: "achieved", autopilot_enabled: false, sleep_reason_code: "goal_achieved" }, platformBlockerActive: false, waitingHumanCount: 0, runningCount: 0 }), "achieved");
+  assert.equal(deriveProjectGoalUiMode({ currentRound: { status: "active", autopilot_enabled: true, sleep_reason_code: null }, platformBlockerActive: true, waitingHumanCount: 0, runningCount: 0 }), "platform_blocked");
+  assert.equal(deriveProjectGoalUiMode({ currentRound: { status: "paused", autopilot_enabled: false, sleep_reason_code: "user_paused" }, platformBlockerActive: false, waitingHumanCount: 0, runningCount: 1 }), "paused");
+  assert.equal(deriveProjectGoalUiMode({ currentRound: { status: "active", autopilot_enabled: true, sleep_reason_code: null }, platformBlockerActive: false, waitingHumanCount: 1, runningCount: 0 }), "waiting_human");
+  // 单任务仅处于恢复等待（waitingHumanCount=0）时保持 active，不误切 waiting_human
+  assert.equal(deriveProjectGoalUiMode({ currentRound: { status: "active", autopilot_enabled: true, sleep_reason_code: null }, platformBlockerActive: false, waitingHumanCount: 0, runningCount: 0 }), "active");
+});
+
+test("ADR-0034 角色工具隔离与严格契约：仅 goal_dispatcher 拥有两个调度操作，且事务内复核目标修订", () => {
+  assert.ok(ALL_PLATFORM_TOOLS.includes("propose_next_tasks"));
+  assert.ok(ALL_PLATFORM_TOOLS.includes("enter_idle_sleep"));
+
+  const dispatcherTools = allowedPlatformTools("goal_dispatcher", "system");
+  assert.deepEqual(dispatcherTools, [...GOAL_DISPATCHER_PLATFORM_TOOLS]);
+  assert.ok(dispatcherTools.includes("propose_next_tasks"));
+  assert.ok(dispatcherTools.includes("enter_idle_sleep"));
+  assert.ok(dispatcherTools.includes("mark_job_done"));
+  assert.equal(dispatcherTools.includes("submit_hub_decision"), false);
+
+  for (const [role, kind] of [
+    ["hub_reason", "hub"],
+    ["explore", "role"],
+    ["audit", "role"],
+    ["verify", "system"],
+    ["report", "system"],
+  ] as const) {
+    const tools = allowedPlatformTools(role, kind);
+    assert.equal(tools.includes("propose_next_tasks"), false, `${role} 不得拥有 propose_next_tasks`);
+    assert.equal(tools.includes("enter_idle_sleep"), false, `${role} 不得拥有 enter_idle_sleep`);
+  }
+
+  // Zod 校验：max_dispatch_per_wake 仅允许 1..5，拒绝未知字段
+  assert.equal(PutProjectGoalBodySchema.parse({ goal_text: "完成认证模块审计" }).max_dispatch_per_wake, undefined);
+  assert.equal(PutProjectGoalBodySchema.parse({ goal_text: "完成认证模块审计", max_dispatch_per_wake: 3 }).max_dispatch_per_wake, 3);
+  assert.throws(() => PutProjectGoalBodySchema.parse({ goal_text: "完成认证模块审计", max_dispatch_per_wake: 0 }));
+  assert.throws(() => PutProjectGoalBodySchema.parse({ goal_text: "完成认证模块审计", max_dispatch_per_wake: 6 }));
+  assert.throws(() => CreateProjectGoalRoundBodySchema.parse({ goal_text: "", max_dispatch_per_wake: 1 }));
+  assert.throws(() => PatchProjectGoalStateBodySchema.parse({ action: "delete" }));
+  assert.throws(() => ProposeNextTasksPayload.parse({ tasks: [], summary: "empty" }));
+  assert.throws(() => EnterIdleSleepPayload.parse({ reason_code: "platform_blocked", reason_detail: "forbidden" }));
+
+  // 静态防线：runtime-bridge 必须在行锁事务内同时校验 status/autopilot_enabled 与 goalRevision
+  const bridgeSrc = readFileSync(path.join(HERE, "runtime-bridge.ts"), "utf8");
+  const revisionChecks = bridgeSrc.match(/Number\(lockedRound\.revision\) !== ctx\.goalRevision/gu) ?? [];
+  assert.equal(revisionChecks.length, 2, "propose_next_tasks 与 enter_idle_sleep 均须在行锁内复核修订号");
+
+  // 静态防线：evaluator 不得在加锁前预构建摘要再与锁内指纹混用
+  const evaluatorSrc = readFileSync(path.join(HERE, "evaluator.ts"), "utf8");
+  const evalFn = evaluatorSrc.slice(evaluatorSrc.indexOf("export async function evaluateProjectGoalAutopilot"));
+  const lockPos = evalFn.indexOf("pg_advisory_xact_lock");
+  const summaryPos = evalFn.indexOf("buildBoundedProjectSummary(");
+  assert.ok(lockPos > 0 && summaryPos > lockPos, "project_summary 必须在 pg_advisory_xact_lock 之后按锁内快照生成");
+  assert.equal(evalFn.includes("buildBoundedProjectSummary(db, preSnapshot)"), false);
+});
+
+test("ADR-0034 过期休眠指纹防误写与 101+ 活跃项目定时补扫分页轮转", () => {
+  const fpA = computeProjectStateFingerprint({
+    goalRoundId: "r-1",
+    goalRevision: 1,
+    maxDispatchPerWake: 1,
+    canvases: [],
+    waitingHumanJobIds: [],
+    latestHumanReplyAt: null,
+    latestAssetVersionAt: null,
+    platformBlockerCode: null,
+  });
+  const fpB = computeProjectStateFingerprint({
+    goalRoundId: "r-1",
+    goalRevision: 1,
+    maxDispatchPerWake: 1,
+    canvases: [],
+    waitingHumanJobIds: [],
+    latestHumanReplyAt: null,
+    latestAssetVersionAt: "2026-12-22T15:00:00.000Z",
+    platformBlockerCode: null,
+  });
+
+  // 调度在状态 A 运行期间发布了新共享资产（状态变为 B），旧休眠提案必须被识别为过期
+  assert.equal(isSleepProposalStale({ observedFingerprint: fpA, liveFingerprint: fpB }), true);
+  assert.equal(isSleepProposalStale({ observedFingerprint: fpA, liveFingerprint: fpA }), false);
+  assert.equal(isSleepProposalStale({ observedFingerprint: null, liveFingerprint: fpB }), false);
+  assert.equal(isSleepProposalStale({ observedFingerprint: fpA, liveFingerprint: null }), false);
+
+  // 未覆盖为 B 时，状态 B 的后续唤醒必须放行而非被误判为 sleep_fingerprint_unchanged
+  const wakeOnB = evaluateAutopilotGate({
+    projectActive: true,
+    round: {
+      status: "active",
+      autopilot_enabled: true,
+      max_dispatch_per_wake: 1,
+      sleep_state_fingerprint: null,
+      consecutive_no_progress: 0,
+    },
+    platformBlocker: { active: false, cause_code: null, detail: null },
+    inFlightDecisionJobId: null,
+    freeSlots: 1,
+    stateFingerprint: fpB,
+    triggerSignal: "project_idle",
+    lastDecisionAtMs: null,
+  });
+  assert.deepEqual(wakeOnB, { action: "spawn_dispatcher", allowed_dispatch_count: 1 });
+
+  // 101 个活跃项目按 (updated_at, id) 分页轮转，前 100 个持续休眠不更新 updated_at 时第 101 个仍会被扫到
+  assert.equal(DEFAULT_SWEEP_PAGE_SIZE, 100);
+  const allRows = Array.from({ length: 101 }, (_, idx) => ({
+    id: `00000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+    project_id: `proj-${idx + 1}`,
+    updated_at: `2026-12-22 10:00:${String(Math.floor(idx / 60)).padStart(2, "0")}.${String((idx % 60) * 1000 + 456).padStart(6, "0")}+00`,
+  }));
+
+  const page1 = selectSweepBatch(allRows.slice(0, DEFAULT_SWEEP_PAGE_SIZE + 1), DEFAULT_SWEEP_PAGE_SIZE);
+  assert.equal(page1.items.length, 100);
+  assert.equal(page1.items[0]?.project_id, "proj-1");
+  assert.equal(page1.items[99]?.project_id, "proj-100");
+  assert.deepEqual(page1.nextCursor, {
+    updatedAt: allRows[99]!.updated_at,
+    id: allRows[99]!.id,
+  });
+
+  // 保留 PostgreSQL 微秒精度字符串，不因 JS Date 截断而重复命中第 100 项
+  assert.match(page1.nextCursor!.updatedAt, /\.039456\+00$/);
+
+  const page2 = selectSweepBatch(allRows.slice(DEFAULT_SWEEP_PAGE_SIZE), DEFAULT_SWEEP_PAGE_SIZE);
+  assert.equal(page2.items.length, 1);
+  assert.equal(page2.items[0]?.project_id, "proj-101");
+  assert.equal(page2.nextCursor, null);
+
+  // 静态防线：游标回传必须先绑定为 ::text::timestamptz，避免 postgres.js OID 1184 截断微秒
+  const workerSrc = readFileSync(path.join(HERE, "worker.ts"), "utf8");
+  assert.match(workerSrc, /\$\{cursor\.updatedAt\}::text::timestamptz/);
+});
+
+test("ADR-0034 无画布 goal_dispatcher 网络策略 fail-closed 冻结为禁止出网", async () => {
+  const unusedDb = (() => {
+    throw new Error("canvasless no-egress freeze must not query canvases");
+  }) as never;
+
+  const frozen = await freezeAgentSnapshotNetworkPolicy(
+    unusedDb,
+    null,
+    { runtime_image: { image_key: "deepsonar-base" }, target_authorization: { forged: true } },
+    { allowCanvaslessNoEgress: true },
+  );
+  assert.deepEqual(frozen.network_policy, { allow_egress: false });
+  assert.equal("target_authorization" in frozen, false);
+
+  // 未显式允许的普通无画布 Job 仍必须 fail-closed 拒绝
+  await assert.rejects(
+    () => freezeAgentSnapshotNetworkPolicy(unusedDb, null, { runtime_image: { image_key: "deepsonar-base" } }),
+    /缺少 canvas_id/,
+  );
+
+  // Chrome 镜像即使声明无画布也必须被拒绝（Chrome 要求 allow_egress=true）
+  await assert.rejects(
+    () => freezeAgentSnapshotNetworkPolicy(
+      unusedDb,
+      null,
+      { runtime_image: { image_key: "deepsonar-chrome-test" } },
+      { allowCanvaslessNoEgress: true },
+    ),
+    /Chrome runtime deepsonar-chrome-test requires canvas network_policy\.allow_egress=true/,
+  );
+});

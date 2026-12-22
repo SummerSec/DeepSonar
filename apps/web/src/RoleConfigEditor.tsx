@@ -86,6 +86,8 @@ const PLATFORM_TOOL_META: Record<PlatformToolName, { title: string; description:
   mark_job_done: { title: "正常完成", description: "提交 Job 最终摘要并形成合法终态。" },
   request_human: { title: "请求人工", description: "遇到授权或高风险阻塞时结束本轮并请求人工介入。" },
   ack_human_message: { title: "确认人工消息", description: "仅在当前 Job 实际收到人工消息后显式 ACK；普通文本回复不会确认。" },
+  propose_next_tasks: { title: "提案补位任务", description: "仅目标自动补位系统角色可用，按空闲槽位与任务数量提案下一批独立任务。" },
+  enter_idle_sleep: { title: "目标休眠与达成", description: "仅目标自动补位系统角色可用，记录目标已达成或绑定状态指纹的事件休眠。" },
 };
 
 // ---------- 表单状态 ----------

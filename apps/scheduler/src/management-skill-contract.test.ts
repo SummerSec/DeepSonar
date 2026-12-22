@@ -19,7 +19,7 @@ type View = Record<string, unknown> & { role_id: string; instructions_markdown: 
 type Request = { method: string | undefined; path: string | undefined; body: unknown };
 
 function fixtures() {
-  assert.equal(prompts.length, 9, "read the current SQL seed, not a second prompt template");
+  assert.equal(prompts.length, 10, "read the current SQL seed, not a second prompt template");
   return prompts.map(({ name, prompt }, index) => {
     const expected = {
       agent_cli: index === 0 ? null : "dsh",
@@ -47,7 +47,7 @@ function fixtures() {
       id: `22222222-2222-4222-8222-${String(index).padStart(12, "0")}`,
       role_id: `33333333-3333-4333-8333-${String(index).padStart(12, "0")}`,
       project_id: null, role_name: name, role_title: name,
-      role_kind: name === "hub_reason" ? "hub" : ["verify", "report"].includes(name) ? "system" : "role",
+      role_kind: name === "hub_reason" ? "hub" : ["verify", "report", "goal_dispatcher"].includes(name) ? "system" : "role",
       version: 7, created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-02T00:00:00.000Z",
       agent_cli: expected.agent_cli, dsh_task_mode: expected.dsh_task_mode,
       model: expected.model, allow_model_catalog_passthrough: expected.allow_model_catalog_passthrough,

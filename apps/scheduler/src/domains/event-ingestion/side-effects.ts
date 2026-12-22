@@ -1,4 +1,5 @@
 import { recordHumanRequest } from "../job-control/human-continuation-store.js";
+import { notifyProjectGoalAutopilotInTx } from "../project-goal-autopilot/store.js";
 import { DeviceNotAuthorizedError, freezeSnapshotDeviceRequirement } from "../device/index.js";
 import type { sql } from "../../db.js";
 import { freezeJobRuntimeConfiguration } from "../../job-runtime-freeze.js";
@@ -331,6 +332,7 @@ export function createEventIngestionSideEffectApplication(
     verify: "system",
     verify_finding: "system",
     report: "system",
+    goal_dispatcher: "system",
   };
 
   // A Plan task is a normal Worker Intent.  Keep the distinction explicit at
@@ -339,6 +341,7 @@ export function createEventIngestionSideEffectApplication(
   // Verify, or Report Job.
   const PLAN_FORBIDDEN_WORKER_ROLES = new Set([
     "audit_module",
+    "goal_dispatcher",
     "hub",
     "hub_reason",
     "report",
@@ -361,6 +364,7 @@ export function createEventIngestionSideEffectApplication(
     "verify",
     "verify_finding",
     "report",
+    "goal_dispatcher",
   ]);
 
   function isSemanticRoleKind(value: unknown): value is SemanticRoleKind {
@@ -1945,6 +1949,11 @@ export function createEventIngestionSideEffectApplication(
       await validatePlanDecision(tx,jobId,job,p.plan_basis,'human',{eventId:services.eventId,final:true});
       await markJobWaitingHuman(tx, jobId);
       await recordHumanRequest(tx as unknown as typeof sql,jobId,String(services.eventId),p);
+      await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {
+        projectId: job.project_id ? String(job.project_id) : null,
+        signal: "task_blocked",
+        canvasId,
+      });
       const [jobNode] = await tx`
       SELECT id, canvas_id, x, y FROM canvas_nodes
       WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent"]})

@@ -64,7 +64,9 @@ test('actual knowledge schema 61 upgrades to integrated maintenance schema witho
     assert.equal((await candidate`SELECT content_sha256 FROM project_knowledge_versions WHERE id=${version}`)[0].content_sha256,digest);
     assert.deepEqual((await candidate`SELECT result_json FROM project_knowledge_receipts WHERE idempotency_key=${key}`)[0].result_json,{preserved:true});
     assert.deepEqual((await candidate`SELECT agent_snapshot_json FROM jobs WHERE id=${job}`)[0].agent_snapshot_json,{model:'historical-model',agent_cli:'pi'});
-    assert.ok((await candidate`SELECT model,agent_cli FROM role_configs WHERE project_id IS NULL`).every(row=>row.model==='explicit-global-preference'&&row.agent_cli==='pi'));
+    const preUpgradeGlobalRoles=await candidate<{name:string;model:string|null;agent_cli:string|null}[]>`SELECT r.name,rc.model,rc.agent_cli FROM role_configs rc JOIN agent_roles r ON r.id=rc.role_id WHERE rc.project_id IS NULL ORDER BY r.name`;
+    const preUpgradeRoleNames=new Set(preUpgradeGlobalRoles.map(row=>row.name));
+    assert.ok(preUpgradeGlobalRoles.length>0&&preUpgradeGlobalRoles.every(row=>row.model==='explicit-global-preference'&&row.agent_cli==='pi'));
     const reserved=await candidate.reserve();
     try {
       const current=await runUpgradeSchema(reserved as unknown as MigrationConnection,{action:'plan',candidate_database:candidateName,source_schema_sha256:sourceHash});
@@ -79,7 +81,13 @@ test('actual knowledge schema 61 upgrades to integrated maintenance schema witho
     assert.equal((await candidate`SELECT content_sha256 FROM project_knowledge_versions WHERE id=${version}`)[0].content_sha256,digest);
     assert.deepEqual((await candidate`SELECT result_json FROM project_knowledge_receipts WHERE idempotency_key=${key}`)[0].result_json,{preserved:true});
     assert.equal((await candidate`SELECT agent_snapshot_json FROM jobs WHERE id=${job}`)[0].agent_snapshot_json.model,'historical-model');
-    assert.ok((await candidate`SELECT model,agent_cli FROM role_configs WHERE project_id IS NULL`).every(row=>row.model==='explicit-global-preference'&&row.agent_cli==='pi'));
+    const upgradedGlobalRoles=await candidate<{name:string;model:string|null;agent_cli:string|null}[]>`SELECT r.name,rc.model,rc.agent_cli FROM role_configs rc JOIN agent_roles r ON r.id=rc.role_id WHERE rc.project_id IS NULL ORDER BY r.name`;
+    const preservedGlobalRoles=upgradedGlobalRoles.filter(row=>preUpgradeRoleNames.has(row.name));
+    assert.equal(preservedGlobalRoles.length,preUpgradeRoleNames.size);
+    assert.ok(preservedGlobalRoles.every(row=>row.model==='explicit-global-preference'&&row.agent_cli==='pi'));
+    const seededGlobalRoles=upgradedGlobalRoles.filter(row=>!preUpgradeRoleNames.has(row.name));
+    assert.deepEqual(seededGlobalRoles.map(row=>row.name),['goal_dispatcher']);
+    assert.ok(seededGlobalRoles.every(row=>row.model===null&&row.agent_cli===null));
     assert.equal((await candidate`SELECT claims_paused FROM global_settings WHERE id='global'`)[0].claims_paused,true);
     assert.equal((await candidate`SELECT phase FROM platform_upgrade_state WHERE id='global'`)[0].phase,'active');
     const generation=randomUUID();let started=0;

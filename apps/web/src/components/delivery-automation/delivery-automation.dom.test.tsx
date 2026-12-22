@@ -4,10 +4,7 @@ import { JSDOM } from "jsdom";
 import { act, createElement } from "react";
 import { MemoryRouter } from "react-router-dom";
 import type { DeliverySummaryResponse } from "@deepsonar/shared-types";
-import { ConfirmDialogProvider } from "../ConfirmDialog";
 import { ProjectDeliverySummaryPanel } from "./ProjectDeliverySummaryPanel";
-import { ProjectAutomationPanel } from "./ProjectAutomationPanel";
-import type { AutomationReceiptItem, AutomationRuleItem } from "../../delivery-automation-api";
 
 const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
 
@@ -311,125 +308,35 @@ test("交付核对面板在缺少 assets:read / findings:read 时显式提示来
   }
 });
 
-test("自动触发规则面板支持列表展示、启停切换、手动放行重跑与回执展示", async () => {
-  const { dom, container, root, cleanup } = await setupDom();
+test("交付核对面板不暴露前端自动触发规则配置入口，空态仅引导前往任务工作台", async () => {
+  const { container, root, cleanup } = await setupDom();
   const originalFetch = globalThis.fetch;
-
-  const rules: AutomationRuleItem[] = [
-    {
-      id: "22222222-2222-4222-8222-222222222222",
-      project_id: PROJECT_ID,
-      name: "每周一例行基线核对",
-      description: "离线周期派单",
-      enabled: true,
-      trigger_kind: "schedule",
-      cron_expr: "0 9 * * 1",
-      timezone: "Asia/Shanghai",
-      misfire_grace_seconds: 300,
-      next_fire_at: "2026-12-21T01:00:00Z",
-      last_evaluated_slot_at: "2026-12-14T01:00:00Z",
-      event_type: null,
-      event_filter: {},
-      work_dedupe_mode: "shared_delivery_unit",
-      allow_automation_chain: false,
-      max_chain_depth: 3,
-      max_dispatches_per_window: 20,
-      dispatch_window_seconds: 86400,
-      precondition: null,
-      template: {
-        title_template: "周一核对",
-        content_template: "只读核对",
-        task_contract: {
-          schema_version: 1,
-          template_id: "whitebox",
-          template_version: 1,
-          targets: ["spec.md"],
-          scope: ["只读"],
-          exclusions: [],
-          acceptance: ["通过评审"],
-          evidence: ["引用"],
-          stop_conditions: [],
-          cleanup: [],
-          materials: [],
-          hypotheses: [],
-          allowed_actions: ["read"],
-          required_actions: ["read"],
-          forbidden_actions: ["write"],
-          credential_refs: [],
-          prerequisites: [],
-        },
-      },
-      created_by: "admin",
-      updated_by: "admin",
-      created_at: "2026-12-19T01:00:00Z",
-      updated_at: "2026-12-19T01:00:00Z",
-      stats: { created: 2, deduplicated: 1, skipped: 0, blocked: 0, last_receipt_at: "2026-12-19T09:00:00Z" },
-    },
-  ];
-  const receipts: AutomationReceiptItem[] = [
-    {
-      id: "33333333-3333-4333-8333-333333333333",
-      project_id: PROJECT_ID,
-      rule_id: rules[0].id,
-      rule_name_snapshot: rules[0].name,
-      trigger_kind: "schedule",
-      outcome: "deduplicated",
-      reason_code: "duplicate_shared_delivery_unit",
-      reason_detail: "同交付单元已由事件规则建单，复用原任务。",
-      schedule_slot: "2026-12-21T01:00:00Z",
-      source_event_key: null,
-      delivery_batch: "2026-W51",
-      object_key: "spec.md",
-      target_asset_id: null,
-      target_version: "v2",
-      check_item_key: "sec-check",
-      work_dedupe_key: "k",
-      manual_override_seq: 0,
-      manual_override_reason: null,
-      triggered_by: "scheduler",
-      root_trigger_id: "33333333-3333-4333-8333-333333333333",
-      parent_receipt_id: null,
-      trigger_depth: 0,
-      ancestor_rule_ids: [rules[0].id],
-      canvas_id: "c-reused",
-      job_id: "j-reused",
-      reused_receipt_id: null,
-      source_payload_json: {},
-      created_at: "2026-12-19T09:00:00Z",
-    },
-  ];
-
-  let patchCalled = false;
-  let manualTriggerCalled = false;
-
-  globalThis.fetch = (async (input, init) => {
-    const url = String(input);
-    const method = init?.method ?? "GET";
-    if (url.includes("/automation-rules") && url.endsWith("/trigger") && method === "POST") {
-      manualTriggerCalled = true;
-      return new Response(
-        JSON.stringify({
-          receipt: { ...receipts[0], id: "44444444-4444-4444-8444-444444444444", trigger_kind: "manual_override", outcome: "created", manual_override_seq: 1, manual_override_reason: "人工复核重跑" },
-          canvas_id: "c-manual",
-          job_id: "j-manual",
-          idempotent_replay: false,
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify(
+        makeSyntheticSummary({
+          counts: {
+            total_tasks: 0,
+            period_compliant: 0,
+            baseline_matched: 0,
+            baseline_version_mismatch: 0,
+            baseline_object_mismatch: 0,
+            baseline_unverified_missing_version: 0,
+            baseline_unverified_missing_baseline: 0,
+            verdict_accepted: 0,
+            verdict_insufficient_evidence: 0,
+            verdict_not_satisfied: 0,
+            verdict_needs_human: 0,
+            verdict_in_progress: 0,
+            shared_blocker_still_blocked_tasks: 0,
+          },
+          available_batches: [],
+          shared_blockers: [],
+          items: [],
         }),
-        { status: 201 },
-      );
-    }
-    if (url.includes("/automation-rules/") && method === "PATCH") {
-      patchCalled = true;
-      rules[0] = { ...rules[0], enabled: !rules[0].enabled };
-      return new Response(JSON.stringify(rules[0]), { status: 200 });
-    }
-    if (url.includes("/automation-rules") && method === "GET") {
-      return new Response(JSON.stringify({ items: rules }), { status: 200 });
-    }
-    if (url.includes("/automation-receipts") && method === "GET") {
-      return new Response(JSON.stringify({ items: receipts, truncated: false }), { status: 200 });
-    }
-    return new Response(JSON.stringify({}), { status: 200 });
-  }) as typeof fetch;
+      ),
+      { status: 200 },
+    )) as typeof fetch;
 
   try {
     await act(async () => {
@@ -437,11 +344,7 @@ test("自动触发规则面板支持列表展示、启停切换、手动放行�
         createElement(
           MemoryRouter,
           null,
-          createElement(
-            ConfirmDialogProvider,
-            null,
-            createElement(ProjectAutomationPanel, { projectId: PROJECT_ID, projectActive: true }),
-          ),
+          createElement(ProjectDeliverySummaryPanel, { projectId: PROJECT_ID }),
         ),
       );
     });
@@ -450,40 +353,12 @@ test("自动触发规则面板支持列表展示、启停切换、手动放行�
     });
 
     const text = container.textContent ?? "";
-    assert.match(text, /每周一例行基线核对/);
-    assert.match(text, /跨规则同交付单元去重/);
-    assert.match(text, /禁止自动级联/);
-    assert.match(text, /去重复用/);
-    assert.match(text, /查看复用任务/);
-
-    // Toggle rule disable.
-    const disableBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "停用");
-    assert.ok(disableBtn);
-    await act(async () => {
-      disableBtn.click();
-    });
-    assert.equal(patchCalled, true);
-
-    // Open manual override panel, fill reason, submit.
-    const manualBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("手动放行"));
-    assert.ok(manualBtn);
-    await act(async () => {
-      manualBtn.click();
-    });
-    const reasonInput = container.querySelector<HTMLInputElement>(`#da-manual-reason-${rules[0].id}`);
-    assert.ok(reasonInput);
-    const nativeSetter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!;
-    await act(async () => {
-      nativeSetter.call(reasonInput, "平台瞬态故障后人工复核重跑");
-      reasonInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
-      reasonInput.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
-    });
-    const confirmManualBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("确认放行重跑"));
-    assert.ok(confirmManualBtn);
-    await act(async () => {
-      confirmManualBtn.click();
-    });
-    assert.equal(manualTriggerCalled, true);
+    assert.doesNotMatch(text, /管理自动触发规则|配置自动触发规则/);
+    const links = [...container.querySelectorAll<HTMLAnchorElement>("a")];
+    assert.equal(links.some((a) => a.getAttribute("href")?.includes("view=automation")), false);
+    const tasksLink = links.find((a) => a.textContent?.includes("前往任务工作台"));
+    assert.ok(tasksLink);
+    assert.equal(tasksLink.getAttribute("href"), `/projects/${PROJECT_ID}/tasks`);
   } finally {
     globalThis.fetch = originalFetch;
     await cleanup();

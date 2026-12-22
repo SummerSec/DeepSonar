@@ -92,7 +92,7 @@ def main() -> None:
     pid = project["id"]
     print("project:", pid)
 
-    # 1. 全局角色表：6 个 Hub 工作角色 + 2 个系统角色 + 1 个中枢
+    # 1. 全局角色表：6 个 Hub 工作角色 + 3 个系统角色 + 1 个中枢
     roles = req("GET", "/agent-roles")
     print("agent-roles:", [(r["name"], r["builtin"]) for r in roles])
     taxonomy = {r["name"]: r["kind"] for r in roles if r["builtin"]}
@@ -105,6 +105,7 @@ def main() -> None:
         "audit": "role",
         "verify": "system",
         "report": "system",
+        "goal_dispatcher": "system",
         "hub_reason": "hub",
     }, taxonomy
 
@@ -118,7 +119,7 @@ def main() -> None:
     assert all("request_human" in by_prompt for by_prompt in [
         (c.get("instructions_markdown") or "")
         for c in global_configs
-        if c.get("role_name") not in {"verify", "report"}
+        if c.get("role_name") not in {"verify", "report", "goal_dispatcher"}
     ]), global_configs
     assert all(
         has_job_scoped_http_api_contract(c.get("instructions_markdown") or "")

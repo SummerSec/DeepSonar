@@ -41,7 +41,7 @@ import {
   type TaskListStatus,
 } from "../task-running-summary";
 import { useProjectDefault } from "./use-project-default.js";
-import { ProjectAutomationPanel } from "../components/delivery-automation/ProjectAutomationPanel";
+import { ProjectGoalBar } from "../components/goal-autopilot/ProjectGoalBar";
 
 /** 立即开始，或指定墙钟时间（按浏览器本地时区选择，提交为 ISO UTC）。 */
 type ScheduleMode = "immediate" | "at";
@@ -523,13 +523,6 @@ export function TasksPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const activeView = searchParams.get("view") === "automation" ? "automation" : "tasks";
-  const setActiveView = (nextView: "tasks" | "automation") => {
-    const next = new URLSearchParams(searchParams);
-    if (nextView === "automation") next.set("view", "automation");
-    else next.delete("view");
-    setSearchParams(next, { replace: true });
-  };
   const initialSeedIds = useMemo(
     () => parseComposeSeedQuery(searchParams.get("compose")),
     [searchParams],
@@ -735,45 +728,38 @@ export function TasksPage() {
       <PageHeader
         title="任务工作台"
         actions={
-          activeView === "tasks" ? (
-            <>
-              <FilterSelect
-                value={filter}
-                onChange={(value) => setFilter(value as TaskListFilter)}
-                placeholder="全部任务"
-                options={[
-                  { value: "active", label: "正在推进" },
-                  { value: "running", label: "实际运行中" },
-                  { value: "findings", label: "已有发现" },
-                  { value: "knowledge_history", label: "知识整理历史" },
-                  { value: "archived", label: "已归档" },
-                ]}
-              />
-              {filter !== "" && (
-                <SecondaryButton type="button" onClick={() => setFilter("")}>
-                  清除筛选
-                </SecondaryButton>
-              )}
-              {project?.status === "active" && <PrimaryButton onClick={() => setCreating(true)}><Plus size={15} weight="bold" />下达任务</PrimaryButton>}
-            </>
-          ) : undefined
+          <>
+            <FilterSelect
+              value={filter}
+              onChange={(value) => setFilter(value as TaskListFilter)}
+              placeholder="全部任务"
+              options={[
+                { value: "active", label: "正在推进" },
+                { value: "running", label: "实际运行中" },
+                { value: "findings", label: "已有发现" },
+                { value: "knowledge_history", label: "知识整理历史" },
+                { value: "archived", label: "已归档" },
+              ]}
+            />
+            {filter !== "" && (
+              <SecondaryButton type="button" onClick={() => setFilter("")}>
+                清除筛选
+              </SecondaryButton>
+            )}
+            {project?.status === "active" && <PrimaryButton onClick={() => setCreating(true)}><Plus size={15} weight="bold" />下达任务</PrimaryButton>}
+          </>
         }
       />
 
-      <nav className="ds-segmented mb-5 max-w-full overflow-x-auto [scrollbar-width:none]" role="tablist" aria-label="任务工作台分区">
-        <button type="button" role="tab" aria-selected={activeView === "tasks"} onClick={() => setActiveView("tasks")} className="ds-segmented-btn">
-          任务列表
-        </button>
-        <button type="button" role="tab" aria-selected={activeView === "automation"} onClick={() => setActiveView("automation")} className="ds-segmented-btn">
-          自动触发规则
-        </button>
-      </nav>
+      {projectId && (
+        <ProjectGoalBar
+          projectId={projectId}
+          projectActive={project?.status === "active"}
+          onTaskDispatched={reload}
+        />
+      )}
 
-      {activeView === "automation" ? (
-        <ProjectAutomationPanel projectId={projectId} projectActive={project?.status === "active"} />
-      ) : (
-        <>
-          <TaskListStatsBar
+      <TaskListStatsBar
             listStatus={listStatus}
             listLabel={listLabel}
             filter={filter}
@@ -881,8 +867,6 @@ export function TasksPage() {
               </div>
             </>
           )}
-        </>
-      )}
     </div>
   );
 }

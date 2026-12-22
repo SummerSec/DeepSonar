@@ -679,6 +679,7 @@ export type CanvasSummary = CanvasLifecycleRollup & {
   id: string;
   title: string;
   target_json: Record<string, unknown>;
+  trigger_source?: string | null;
   created_at: string;
   status: "active" | "archived";
   archived_at: string | null;

@@ -201,6 +201,18 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
     readOnly: false,
     eventType: "human_message_ack",
   },
+  propose_next_tasks: {
+    summary: "Propose independent next tasks for a project goal round",
+    description: "Goal dispatcher system role only. Submit up to allowed_dispatch_count non-duplicate tasks to advance the active project goal round. Scheduler re-validates round revision, autopilot switch, live free slots, TaskContract preflight, and shared asset inputs inside one transaction; correctable errors return RepairFeedback.",
+    readOnly: false,
+    eventType: null,
+  },
+  enter_idle_sleep: {
+    summary: "Put the project goal autopilot into idle sleep or mark goal achieved",
+    description: "Goal dispatcher system role only. Record sleep reason (goal_achieved, waiting_human, or insufficient_inputs) bound to the current project state fingerprint so identical project state triggers zero additional LLM evaluations. Stale goal revisions never mutate a newer revision.",
+    readOnly: false,
+    eventType: null,
+  },
 };
 
 function cloneSchema(value: ControlJsonSchema): ControlJsonSchema {

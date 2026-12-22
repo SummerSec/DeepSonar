@@ -19,6 +19,7 @@ import "./knowledge-workspace.css";
 import "./interactions.css";
 import "./ux-hierarchy.css";
 import "./components/delivery-automation/delivery-automation.css";
+import "./components/goal-autopilot/goal-autopilot.css";
 
 applyEffect(readEffect());
 installTouchLight();
