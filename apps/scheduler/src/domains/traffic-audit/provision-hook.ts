@@ -53,7 +53,6 @@ export async function prepareAttemptTrafficAudit(input: {
         : "metadata_only",
     status: frozen.enabled ? "active" : "not_attached",
     decryptionAuthorized: frozen.allow_tls_decryption,
-    bytesLimit: frozen.max_bytes_per_attempt,
     policySnapshot: frozen as unknown as Record<string, unknown>,
   }, db);
 
@@ -75,12 +74,10 @@ export async function prepareAttemptTrafficAudit(input: {
     attemptId: input.attemptId,
     agentInstanceId,
     agentRole: input.agentRole,
-    maxBytes: frozen.max_bytes_per_attempt,
   });
   return {
     enabled: true,
     allowTlsDecryption: frozen.allow_tls_decryption,
-    maxBytes: frozen.max_bytes_per_attempt,
     platformHosts,
     agentInstanceId,
     agentRole: input.agentRole,

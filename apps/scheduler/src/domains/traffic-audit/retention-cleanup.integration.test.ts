@@ -226,8 +226,7 @@ if (!testDatabaseUrl) {
         url: `/traffic-audit/${recExpireUnlocked.id}/raw`,
         headers: { authorization: authHeader },
       });
-      assert.equal(unlockedExpiredRaw.statusCode, 410);
-      assert.equal(unlockedExpiredRaw.json().visibility, "expired");
+      assert.equal(unlockedExpiredRaw.statusCode, 404, "physically purged expired record must return 404");
     } finally {
       if (closeApp) await closeApp();
       if (endSql) await endSql();

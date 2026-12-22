@@ -111,6 +111,7 @@ export function detectHasParams(
   if (pathQuery && pathQuery.includes("?") && pathQuery.split("?")[1]?.trim()) return true;
   if (typeof summary.request_bytes === "number" && summary.request_bytes > 0) return true;
   if (payload?.request?.body_base64 && payload.request.body_base64.length > 0) return true;
+  if (payload?.request?.body_blob && payload.request.body_blob.bytes > 0) return true;
   return false;
 }
 
@@ -209,7 +210,6 @@ export function needsPayloadForBurpFilter(filters: BurpFilterInput): boolean {
     ? filters.searchIn
     : BURP_SEARCH_LOCATIONS;
   if (hasQuery && locations.some((loc) => loc !== "url")) return true;
-  if (filters.mimeTypes && filters.mimeTypes.length > 0) return true;
   return false;
 }
 
