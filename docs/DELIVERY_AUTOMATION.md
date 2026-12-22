@@ -1,7 +1,7 @@
 # 项目交付自动化与只读基线摘要（#1689）
 
-> 状态：**as-built（Phase 1 与 Phase 2）**。Phase 3 项目层对照实验与 Phase 4 独立 RBAC 跨项目撤权未纳入本切片。
-> 同步日期：2026-12-19
+> 状态：**as-built（Phase 1 与 Phase 2）**。Phase 3 项目层对照实验与 Phase 4 独立 RBAC 跨项目撤权未纳入本切片。Web 仅保留只读交付基线核对面板，已移除前端人工规则配置界面（按注意力优先原则另行设计免配置机制）。
+> 同步日期：2026-12-22
 
 本专题记录项目交付自动化的已落地边界：服务端确定性周期/事件触发规则、同事务建单与双维度去重、规则防循环护栏，以及分离材料版本与交付判据的只读交付基线摘要和共同平台阻塞归并。
 
@@ -11,7 +11,7 @@
   - 服务端确定性周期触发（标准 5 段 Cron + IANA 时区 + `misfire_grace_seconds` 不补发历史槽位）与事件触发（`shared_asset.version_published`、`project_task.converged`、`project_task.blocked`）；
   - 复用 PostgreSQL 持久状态/事件盒（`project_automation_events`）+ `pg_notify('deepsonar_automation')` 唤醒门铃 + 低频补扫兜底，不引入外部消息队列；
   - `TaskContract.delivery` 冻结 `delivery_batch`、`object_key`、`target_asset_id`、`target_version`、`check_item_key`，并自动纳入 `task_contract_sha256` 与 `target_authorization` 绑定；纯调度元数据仅留在不可变回执与画布触发来源；
-  - 确定性只读交付摘要（`GET /projects/:id/delivery-summary` 与 `GET /delivery-summary`）及共同平台阻塞归并。
+  - 确定性只读交付摘要（`GET /projects/:id/delivery-summary` 与 `GET /delivery-summary`）及共同平台阻塞归并；Web 仅提供只读交付基线核对面板（`ProjectDeliverySummaryPanel`），不暴露人工规则配置表单；
 - **明确排除 / 后置**：
   - 不引入大模型平台管家或运维自动恢复（故障探测、熔断与恢复仍归 Scheduler 内核）；
   - 不引入跨项目大模型调度器；

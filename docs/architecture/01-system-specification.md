@@ -84,8 +84,8 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：系统必须在服务端支持周期（Cron + IANA 时区 + misfire 宽限窗口不补发历史槽位）与事件（共享资产版本发布、任务收敛/阻塞）两类确定性触发规则，经 PostgreSQL 持久事件盒、`pg_notify('deepsonar_automation')` 与低频补扫驱动。外部前置探测与模板实时重验（目标授权、角色快照、已准入镜像摘要、项目配额）必须在数据库事务外完成；触发回执、去重占位、画布与入口 `hub_reason` Job 必须在同一 PostgreSQL 事务内原子提交，任一失败全事务回滚且不留孤立画布。规则必须默认阻止自动任务级联触发并阻断循环与预算超限；缺材料跳过不得占用后续就绪建单资格；人工显式放行重跑必须保留历史回执不可变。只读交付摘要必须将材料版本核对（区分符合基线、版本不符、对象不符、历史无版本未核实与基线未声明未核实，不以目录最新版代填）与独立交付判据（区分已验收、证据不足、不满足、待人工决定、进行中）正交分离，聚合共同平台阻塞并在平台恢复后区分已恢复推进与仍受阻任务，严格遵守 `project-scope.ts` 权限隔离且零写操作。
 - **决策来源**：#1689 事件与周期驱动的项目交付自动化（Phase 1 与 Phase 2 收敛共识）；不新增大模型管家、跨项目调度器、Project Hub 或独立 RBAC。
-- **实现状态**：as-built（Phase 1 与 Phase 2 已接线）；Phase 3 跨任务语义对照实验与 Phase 4 独立 RBAC 跨项目撤权留作后续。
-- **代码入口**：[交付契约](../../packages/shared-types/src/task-contract.ts)、[自动化契约](../../packages/shared-types/src/delivery-automation.ts)、[交付自动化域](../../apps/scheduler/src/domains/delivery-automation/)、[专题文档](../DELIVERY_AUTOMATION.md)、[前端核对与规则面板](../../apps/web/src/components/delivery-automation/)。
+- **实现状态**：as-built（Phase 1 服务端引擎与 Phase 2 只读摘要已接线；Web 仅保留只读交付核对面板，前端人工规则配置界面已移除并待重新设计免配置方案）；Phase 3 跨任务语义对照实验与 Phase 4 独立 RBAC 跨项目撤权留作后续。
+- **代码入口**：[交付契约](../../packages/shared-types/src/task-contract.ts)、[自动化契约](../../packages/shared-types/src/delivery-automation.ts)、[交付自动化域](../../apps/scheduler/src/domains/delivery-automation/)、[专题文档](../DELIVERY_AUTOMATION.md)、[前端只读交付核对面板](../../apps/web/src/components/delivery-automation/)。
 - **验证证据**：`pnpm ci:unit:delivery-automation`、`pnpm ci:integration:delivery-automation`、`pnpm ci:unit:web-facts`、`pnpm ci:unit:scheduler-characterization`、`pnpm ci:unit:docs-freshness`。
 
 ### FR-HUB-001 Scheduler 派生 Hub Job
