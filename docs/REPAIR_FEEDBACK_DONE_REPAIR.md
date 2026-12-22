@@ -1,7 +1,7 @@
 # `mark_job_done` 持久修正回执（#776 B）
 
-> 状态：**as-built（#776 B/C、#874 受治理恢复 v1、#923、#1082、#1518）**。工程验收以 GitHub Actions 对应测试套件为准；真实模型理解与恢复质量未评测。
-> 同步日期：2026-11-19
+> 状态：**as-built（#776 B/C、#874 受治理恢复 v1、#923、#1082、#1518、#1749）**。工程验收以 GitHub Actions 对应测试套件为准；真实模型理解与恢复质量未评测。
+> 同步日期：2026-12-22
 
 `mark_job_done` 持久修正回执机制仅覆盖完成提案链路，复用现有 Control HTTP、语义 `events`、Job/Attempt 与效果边界：不引入第二执行通道，不新增数据表或 schema bump，也不自动重跑 Job。前置冻结矩阵见 #776 A 设计，C0/C1 的限定扩展见下文，整体收口范围见[验收矩阵](REPAIR_FEEDBACK_ACCEPTANCE.md)。
 
@@ -145,8 +145,8 @@ recovery: {
 ### 调度推进、停止收口与代际边界
 
 - **Reaper 有界调度**：Reaper 沿用原 timer 与 in-flight guard，每 tick 执行有界 keyset 扫描，按恢复根 round-robin 推进，失败不丢请求。首次原 deadline 冻结，wake 身份与 Hub 插入同事务完成；失败 Hub 计入有界额度，换 key、证据变化或 Scheduler 重启均不重置 lifetime / repair / token 预算。证据变化可生成新的 `NO_PROGRESS` 身份，但不延长原 deadline。唤醒上限与扫描参数以[恢复实现](../apps/scheduler/src/domains/job-attempt/recovery.ts)为准，本文不复制易漂移默认值。
-- **并发保护与终态收口**：其他活动 Hub、真实 `waiting_human` / Verify 等待、手工 pause 与既有 auto-stop 门均予保留。若恢复目标本身是运行中的 Hub，不派发并行恢复 Hub；原目标保持阻塞，直至冻结原 deadline 到期由既有生命周期有界停止，防止自阻塞导致永不收口。无精确证据的恢复明确保留 `blocked` / `unknown`；达到原 deadline / 额度或收到合法 `stop` 请求时，以 Canvas → Job → Attempt 事务调用既有 lifecycle，收口原 Attempt / effects 并原子撤销模型与 Control token，runner / 卷清理随后在事务外重新 fencing 执行。失败的终态 CAS 不吞请求；停止不意味着未知外部效果已消失。
-- **重提与代际扩展**：仅仍活跃的原 Attempt 可在允许对账后以新 revision 与新 key 重提完成，继续经过 Completion、Verify、Plan、人工及权限门。旧接受 / 拒绝回执不可改写，不复活 `failed` / `cancelled` / `timeout` / `orphan`，也不自动转为 `succeeded`。v1 本身不启动新执行；#903 依据 [ADR 0016](architecture/adr/0016-repair-execution-generations.md) 扩展了显式恢复准入的新执行代际（不恢复原运行器也不重放未知效果），详见[生命周期契约](AGENT_REPAIR_LIFECYCLE.md)。
+- **并发保护、平台阻塞移交与终态收口**：其他活动 Hub、真实 `waiting_human` / Verify 等待、手工 pause 与既有 auto-stop 门均予保留。若恢复目标本身是运行中的 Hub，不派发并行恢复 Hub；原目标保持阻塞，直至冻结原 deadline 到期由既有生命周期有界停止，防止自阻塞导致永不收口。当业务会话收到 `COMPLETION_EFFECT_UNKNOWN` / `REPAIR_USAGE_UNKNOWN` / `REPAIR_USAGE_PENDING` 并持久化 `status='needed'` 的 `completion_recovery` 后若会话结束，执行器不再以 `AGENT_COMPLETION_UNOBSERVED` 失败关闭 Attempt（避免恢复泵以 `RECOVERY_ORIGINAL_EXECUTION_CLOSED` 提前终止恢复），而是在满足画布绑定、冻结期限与活动 Attempt 守卫时写入不可变宿主 `completion_recovery` `kind='handoff'` 回执，将 Job 移交至受治理平台阻塞等待态（复用 `waiting_human` 状态，不创建 `human` 事件、`human_requests` 或人工待办；随后由宿主清理销毁沙箱、撤销运行 grants 并结清本轮 `agent_run`，保留未决平台效果、原 Attempt 活跃身份、原拒绝回执、已产出业务结果与冻结 `deadline`），对外诊断表达为 `PLATFORM_COMPLETION_BLOCKED`（透出脱敏 `recovery_ref`、恢复状态与 `effects[].effect_kind/status`，不混入无关可选工具拒绝）。无精确证据的恢复明确保留 `blocked` / `unknown`；对运行中目标或宿主移交的平台恢复等待态，达到原冻结 `deadline` / 唤醒额度耗尽或收到合法 `stop` 请求时，恢复泵以 Canvas → Job → Attempt 事务调用既有 lifecycle 停止并关闭 `completion_recovery` 为 `closed`，原子撤销模型与 Control token（真实人工等待仍绝不触发自动停止），runner / 卷清理随后在事务外重新 fencing 执行。失败的终态 CAS 不吞请求；停止不意味着未知外部效果已消失。
+- **重提与代际扩展**：负回执仅保存输入摘要与回执引用，不保留原始完成提案正文，系统绝不自动重放未知效果或自动转为 `succeeded`。若原活动会话仍在运行，仅仍活跃的原 Attempt 可在证据对账修复后以新 revision 与新 key 重提完成；若原会话已退出并移交至受治理平台恢复等待态，对账完成后所有阻塞效果结算，须经既有显式恢复准入（#903 新执行代际，见[ADR 0016](architecture/adr/0016-repair-execution-generations.md)与[生命周期契约](AGENT_REPAIR_LIFECYCLE.md)，保留原冻结快照、已有业务产物与累计 revision / 预算）重新过 Completion、Verify、Plan、人工及权限门。旧接受 / 拒绝回执不可改写，旧 key 始终返回原结果，不复活 `failed` / `cancelled` / `timeout` / `orphan`。
 
 ### 工程测试入口
 

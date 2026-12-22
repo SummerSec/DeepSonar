@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-21
+> 同步日期：2026-12-22
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -381,7 +381,7 @@ Control API 由 Scheduler 动态注册 operation、schema 与当前 Job 的 allo
 
 `mark_job_done` 的接受判定、`done` 事件落地的 commit 门槛、画布收口门（[`close-gate.ts`](../../apps/scheduler/src/domains/hub-orchestration/close-gate.ts)）、Plan 协议与持久决策回执（`plan-receipt.ts` / `plan-protocol/*`）、跨画布恢复与完成恢复状态机（`recovery.ts`）、单 Job 执行态与恢复诊断面（`completion-state.ts` / `recovery-diagnostics.ts`）以及画布知识收尾投影共享同一 `gatewayUsageAwaitingVerification` 谓词：当 `gateway_model_request` 满足 `settlement_json.result='unknown_effect'`、同作用域用量账本 `settlement_status='unknown'`、`source IN ('gateway_error','gateway_response','gateway_stream')` 且 token/`request_no`/workload 与效果资源身份一致时，属**用量待核实**而不阻塞业务完成或画布收口；不得按兄弟 Job 终态一刀切排除未知效果，其余 `status='unknown'` 与 `effect_pending` 在所有门禁继续阻塞。原效果与账本保持 `unknown`、`replay_policy='never'`，并在 `GET /jobs/{id}`（`effect_reconciliation`）、`GET /jobs/{id}/recovery-diagnostics`（`unresolved_effects` 与 `usage_awaiting_verification` 分列且不对待核实用量推荐 `settle_effect`）与 `GET /canvases/{id}/report/availability`（两组独立窗口查询输出 `blocking_effects` / `usage_awaiting_verification` 与对应 `*_truncated` 截断标记，阻塞原因显式区分为 `unsettled_effect` 而非 `findings_not_converged`）中作为独立只读清单呈现；人工回复唤醒 Hub 前执行纯证据自动对账（仅结算 provable 项，绝不触碰 `undecided`），未决阻塞项以确定性 `requires_admin_settlement` 反馈与对账状态告知调用方；前端（`JobDetailPanel` 与 `ReportPanel`）管理员单条见证表单初始不预选结论，仅由操作者按宿主证据主动选择并由服务端重验权限、非活跃状态与允许结论。
 
-「只接受不落地」（回执 `persisted_deferred` 但无 `done` 事件）、「已拒绝」（`rejected`）与「没有回执」须在诊断措辞中严格区分：前者仅表述「已接受完成回执，但未观察到 done 事件落地」并指向核对 commit 调用、`done` 事件与 Job 持久终态（不得断言 commit 未执行）；后两者在结束前存在宿主控制面拒绝（例如 `submit_hub_decision` 被 `analysis_complete_gate` 拒绝，含 `unsettled_effect` 与 `plan_unknown_effect`）时均附带脱敏的 `last_host_rejection` 与白名单 `gate_blockers`，且后续 `mark_job_done` 拒绝不覆写早先的收口门阻塞项（#1624）。全部情形均禁止换幂等键重放或重置额度。
+「只接受不落地」（回执 `persisted_deferred` 但无 `done` 事件）、「平台未决效果阻塞」（`rejected` 且为 `COMPLETION_EFFECT_UNKNOWN` / `REPAIR_USAGE_UNKNOWN` / `REPAIR_USAGE_PENDING` 或存在核验通过的 `completion_recovery`）、「业务/完成门拒绝」（其余 `rejected`）与「没有回执」须在诊断措辞与持久化记录中严格区分（#1498 / #1624 / #1749 / #1751）：「只接受不落地」仅表述「已接受完成回执，但未观察到 done 事件落地」并指向核对 commit 调用、`done` 事件与 Job 持久终态（不得断言 commit 未执行）；「平台未决效果阻塞」对外归因为 `PLATFORM_COMPLETION_BLOCKED`（透出脱敏的 `recovery_ref`、恢复状态、阻塞计数与 `effects[].effect_kind/status`），在满足画布绑定、冻结期限与活动 Attempt 守卫时通过不可变 `completion_recovery` `kind='handoff'` 宿主回执移交至受治理平台恢复等待态（不新增人工请求或人工待办，保持原 Attempt 为 `active` 供恢复泵唤醒并在到期/耗尽/显式停止时有界收口），绝不误报为 `AGENT_COMPLETION_UNOBSERVED` 或混入无关可选工具拒绝；业务拒绝与无回执场景将「完成回执/完成门拒绝」、「历史分析收口门阻塞（`analysis_gate_rejection`，独立保留早先的 `analysis_complete_gate` 白名单 `gate_blockers`，含 `unsettled_effect` 与 `plan_unknown_effect`）」与「最近一次核心工具 handler 拒绝（`last_host_rejection`，按真实发生顺序带 `sequence` 与 `observed_at` 记录，不再被更早的收口门拒绝覆盖，也不使用「结束前最后一次宿主拒绝」措辞）」严格分列，可选收尾/辅助工具拒绝（如 `submit_task_knowledge_suggestion` 的 `KNOWLEDGE_SCOPE_DENIED`）仅保存于独立辅助字段 `optional_tool_rejection`，不进入完成失败主因或完成拒绝消息。全部情形均保持脱敏白名单边界，禁止换幂等键重放未知效果或重置额度。
 
 ### 任务声明的前置条件反馈（#1245，2026-11-23）
 
