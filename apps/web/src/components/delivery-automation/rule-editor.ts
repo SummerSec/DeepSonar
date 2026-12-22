@@ -7,19 +7,44 @@ type Filter = AutomationRuleItem["event_filter"];
 export const fileEvent = "shared_asset.version_published";
 export const weekdays = ["日", "一", "二", "三", "四", "五", "六", "日"];
 
+export const twoDigits = (value: number) => String(value).padStart(2, "0");
+
+// Recognize only schedules that can be represented without losing day or hour constraints.
+// Keep the stored expression untouched until a visual field actually changes.
 export function readTime(expression: string) {
-  const match = /^(\d|[1-5]\d) (\d|1\d|2[0-3]) \* \* (\*|1-5|[0-7])$/.exec(expression);
+  const match = /^(\d|[1-5]\d) (\S+) \* \* (\*|1-5|[0-7])$/.exec(expression.trim().replace(/\s+/g, " "));
   if (!match) return null;
-  const [, minute, hour, day] = match;
-  const time = hour.padStart(2, "0") + ":" + minute.padStart(2, "0");
+  const [, minute, hours, day] = match;
+  const mm = twoDigits(Number(minute));
+  if (day === "*" && hours === "*") {
+    return { mode: "hourly", day, minute: mm, frequency: "每小时", label: mm === "00" ? "整点" : "第 " + mm + " 分钟" };
+  }
+  const pair = /^(\d|1[01]),(1[2-9]|2[0-3])$/.exec(hours);
+  const step = /^(\*|\d|1[01])\/12$/.exec(hours);
+  const start = step ? Number(step[1] === "*" ? 0 : step[1])
+    : pair && Number(pair[2]) === Number(pair[1]) + 12 ? Number(pair[1]) : null;
+  if (day === "*" && start !== null) {
+    const time = twoDigits(start) + ":" + mm;
+    return { mode: "halfday", day, time, frequency: "每半天", label: time + "、" + (start + 12) + ":" + mm };
+  }
+  if (!/^(\d|1\d|2[0-3])$/.test(hours)) return null;
+  const time = twoDigits(Number(hours)) + ":" + mm;
   const frequency = day === "*" ? "每天" : day === "1-5" ? "周一至周五" : "每周" + weekdays[Number(day)];
-  return { day, time, frequency };
+  const mode = day === "*" || day === "1-5" ? day : "weekly";
+  return { mode, day, time, frequency, label: time };
+}
+
+export function visualCron(mode: string, time: string, weekday: string) {
+  const [hour, minute] = time.split(":").map(Number);
+  if (mode === "hourly") return minute + " * * * *";
+  if (mode === "halfday") return minute + " " + (hour % 12) + "," + (hour % 12 + 12) + " * * *";
+  return minute + " " + hour + " * * " + (mode === "weekly" ? weekday : mode);
 }
 
 export function scheduleText(expression: string, zone: string) {
   const parsed = readTime(expression);
   const label = TIMEZONE_OPTIONS.find(o => o.value === zone)?.label.split("（")[0] ?? zone;
-  return (parsed ? parsed.frequency + " " + parsed.time : "自定义时间 " + expression) + "（" + label + "）";
+  return (parsed ? parsed.frequency + " " + parsed.label : "自定义时间 " + expression) + "（" + label + "）";
 }
 
 export function eventText(event: AutomationEventType, filter: Filter) {

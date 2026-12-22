@@ -8,7 +8,7 @@ import { ConfirmDialogProvider } from "../ConfirmDialog";
 import { ProjectDeliverySummaryPanel } from "./ProjectDeliverySummaryPanel";
 import { ProjectAutomationRuleForm } from "./ProjectAutomationRuleForm";
 import { RuleFiles } from "./RuleFiles";
-import { activeFilter, eventText, fileEvent, initEditor, nextTime, readTime, ruleBody, scheduleText } from "./rule-editor";
+import { activeFilter, eventText, fileEvent, initEditor, nextTime, readTime, ruleBody, scheduleText, visualCron } from "./rule-editor";
 import { ProjectAutomationPanel } from "./ProjectAutomationPanel";
 import type { AutomationReceiptItem, AutomationRuleItem } from "../../delivery-automation-api";
 
@@ -583,6 +583,32 @@ test("只改名称不会重算触发时间，旧规则保留非默认窗口、�
     { kind: "required_shared_assets", logical_keys: ["added"], asset_ids: [PROJECT_ID] });
 });
 
+test("每小时、每半天与自定义 Cron 的预览、编辑回填、提交一致", () => {
+  assert.equal(visualCron("hourly", "09:05", "1"), "5 * * * *");
+  assert.equal(visualCron("halfday", "23:59", "1"), "59 11,23 * * *");
+  assert.equal(visualCron("weekly", "08:00", "3"), "0 8 * * 3");
+  assert.equal(visualCron("1-5", "10:30", "1"), "30 10 * * 1-5");
+  for (const [expr, mode, expected] of [
+    ["0 * * * *", "hourly", "每小时 整点"],
+    ["45 * * * *", "hourly", "每小时 第 45 分钟"],
+    ["0 */12 * * *", "halfday", "每半天 00:00、12:00"],
+    ["15 8/12 * * *", "halfday", "每半天 08:15、20:15"],
+    ["59 11,23 * * *", "halfday", "每半天 11:59、23:59"],
+  ]) {
+    assert.equal(readTime(expr)?.mode, mode);
+    assert.equal(scheduleText(expr, "UTC"), expected + "（协调世界时）");
+    const original = { ...storedRule(), cron_expr: expr };
+    const edit = initEditor(original);
+    assert.equal(edit.custom, false);
+    assert.deepEqual(ruleBody({ ...edit, name: "仅重命名" }, original), { name: "仅重命名" });
+  }
+  for (const expr of ["0 * * * 1-5", "0 8,19 * * *", "0 8,20 * * 1", "*/30 * * * *", "0 12/12 * * *"]) {
+    const d = initEditor({ ...storedRule(), cron_expr: expr });
+    assert.equal(d.custom, true);
+    assert.equal(ruleBody(d).cron_expr, expr);
+  }
+});
+
 test("规则预览和变量插入无写入，保存失败保留输入，切换事件和取消不提交", async () => {
   const { root, container, dom, cleanup } = await setupDom();
   const writes: unknown[] = [];
@@ -595,6 +621,12 @@ test("规则预览和变量插入无写入，保存失败保留输入，切换�
     const button = (text: string) => [...container.querySelectorAll("button")].find(b => b.textContent?.includes(text))!;
     const click = async (el: HTMLElement) => act(async () => { el.click(); });
     await click(button("使用建议名称"));
+    await click(button("每小时整点"));
+    assert.match(container.querySelector("aside")!.textContent!, /每小时 整点/);
+    await click(button("每半天 09:00、21:00"));
+    assert.match(container.querySelector("aside")!.textContent!, /每半天 09:00、21:00/);
+    await click(button("自定义 Cron"));
+    assert.equal(container.querySelector<HTMLInputElement>('input[title="请填写五段 Cron 表达式"]')?.value, "0 9,21 * * *");
     await click(button("每天 08:00"));
     assert.match(container.querySelector("aside")!.textContent!, /每天 08:00/);
     await click(container.querySelector<HTMLInputElement>('input[value="event"]')!);

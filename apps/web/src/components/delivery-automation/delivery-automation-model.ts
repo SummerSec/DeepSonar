@@ -94,11 +94,12 @@ export const RECEIPT_OUTCOME_OPTIONS = [
 ] as const;
 
 export const CRON_PRESET_OPTIONS = [
+  { value: "0 * * * *", label: "每小时整点" },
+  { value: "0 9,21 * * *", label: "每半天 09:00、21:00" },
   { value: "0 8 * * *", label: "每天 08:00" },
   { value: "0 9 * * 1", label: "每周一 09:00" },
   { value: "0 9 * * 1-5", label: "工作日 09:00" },
   { value: "0 20 * * 5", label: "每周五 20:00" },
-  { value: "custom", label: "自定义 5 段 Cron" },
 ] as const;
 
 export const TIMEZONE_OPTIONS = [

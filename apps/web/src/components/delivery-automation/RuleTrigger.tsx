@@ -1,7 +1,7 @@
 import type { AutomationEventType } from "@deepsonar/shared-types";
 import { SearchableSelect } from "../../SearchableSelect";
 import { CRON_PRESET_OPTIONS, TIMEZONE_OPTIONS } from "./delivery-automation-model";
-import { eventScope, fileEvent, readTime, weekdays, type EditorProps } from "./rule-editor";
+import { eventScope, fileEvent, readTime, twoDigits, visualCron, weekdays, type EditorProps } from "./rule-editor";
 import { RuleFiles } from "./RuleFiles";
 
 export function Choices({ label, value, options, onChange }: {
@@ -18,14 +18,22 @@ export function Choices({ label, value, options, onChange }: {
   </fieldset>;
 }
 
+const minutes = Array.from({ length: 60 }, (_, minute) => ({
+  value: twoDigits(minute), label: twoDigits(minute) + " 分",
+}));
+const morningHours = Array.from({ length: 12 }, (_, hour) => ({
+  value: twoDigits(hour), label: twoDigits(hour) + " 时 / " + (hour + 12) + " 时",
+}));
+
 function Schedule({ draft: d, update }: EditorProps) {
   const parsed = readTime(d.cron);
-  const day = parsed?.day ?? "1";
-  const time = parsed?.time ?? "09:00";
-  const frequency = d.custom ? "custom" : day === "*" || day === "1-5" ? day : "weekly";
-  const change = (when: string, weekday: string) => {
-    const [hour, minute] = when.split(":");
-    update({ custom: false, cron: Number(minute) + " " + Number(hour) + " * * " + weekday });
+  const frequency = d.custom ? "custom" : parsed?.mode ?? "custom";
+  const day = parsed?.mode === "weekly" ? parsed.day : "1";
+  const time = parsed?.time ?? "09:" + (parsed?.minute ?? "00");
+  const [hour, minute] = time.split(":");
+  const change = (mode: string, when = time, weekday = day) => {
+    if (mode === "custom") update({ custom: true });
+    else update({ custom: false, cron: visualCron(mode, when, weekday) });
   };
   const zones = TIMEZONE_OPTIONS.map(o => ({
     value: String(o.value), label: o.label.split("（")[0], keywords: [String(o.value)],
@@ -33,25 +41,36 @@ function Schedule({ draft: d, update }: EditorProps) {
   if (!zones.some(o => o.value === d.zone)) zones.push({ value: d.zone, label: d.zone, keywords: [] });
   return <>
     <div className="ar-grid">
-      <SearchableSelect className="da-field" label="执行频率" placeholder="选择频率" value={frequency} searchable={false}
-        options={[{ value: "*", label: "每天" }, { value: "weekly", label: "每周" },
-          { value: "1-5", label: "周一至周五" }, { value: "custom", label: "自定义 Cron" }]}
-        onChange={value => value === "custom" ? update({ custom: true }) : change(time, value === "weekly" ? "1" : value)} />
-      {frequency === "weekly" && <SearchableSelect className="da-field" label="星期" placeholder="选择星期" searchable={false}
-        value={day === "7" ? "0" : day} onChange={v => change(time, v)}
+      <SearchableSelect className="da-field" label="执行频率" placeholder="选择频率" value={frequency}
+        clearable={false} searchable={false} options={[
+          { value: "hourly", label: "每小时" }, { value: "halfday", label: "每半天" },
+          { value: "*", label: "每天" }, { value: "weekly", label: "每周" },
+          { value: "1-5", label: "周一至周五" }, { value: "custom", label: "自定义 Cron" },
+        ]} onChange={value => change(value)} />
+      {frequency === "weekly" && <SearchableSelect className="da-field" label="星期" placeholder="选择星期"
+        clearable={false} searchable={false} value={day === "7" ? "0" : day} onChange={v => change(frequency, time, v)}
         options={[1, 2, 3, 4, 5, 6, 0].map(i => ({ label: "星期" + weekdays[i], value: String(i) }))} />}
-      {!d.custom && <label className="da-field">执行时间
-        <input type="time" className="da-input" required value={time}
-          onChange={e => { if (e.target.value) change(e.target.value, day); }} />
-      </label>}
-      <SearchableSelect className="da-field" label="时区" placeholder="选择时区" value={d.zone} options={zones} onChange={zone => update({ zone })} />
+      {frequency === "halfday" && <SearchableSelect className="da-field" label="每天两次（间隔 12 小时）" placeholder="选择时段"
+        clearable={false} options={morningHours} value={hour} onChange={v => change(frequency, v + ":" + minute)} />}
+      {frequency === "hourly" || frequency === "halfday"
+        ? <SearchableSelect className="da-field" label="执行分钟" placeholder="选择分钟" clearable={false}
+            options={minutes} value={minute} onChange={v => change(frequency, hour + ":" + v)} />
+        : !d.custom && <label className="da-field">执行时间
+            <input type="time" className="da-input" required value={time}
+              onChange={e => { if (e.target.value) change(frequency, e.target.value); }} />
+          </label>}
+      <SearchableSelect className="da-field" label="时区" clearable={false} placeholder="选择时区" value={d.zone} options={zones} onChange={zone => update({ zone })} />
     </div>
-    {d.custom && <label className="da-field">自定义 Cron（分 时 日 月 周）
-      <input className="da-input da-mono" required maxLength={100} pattern="\S+(\s+\S+){4}"
+    {d.custom ? <label className="da-field">自定义 Cron（分 时 日 月 周）
+      <input className="da-input da-mono" required maxLength={100} pattern="\s*\S+(\s+\S+){4}\s*"
         title="请填写五段 Cron 表达式" value={d.cron} onChange={e => update({ cron: e.target.value })} />
-    </label>}
+      <small>五段表达式，不含秒。例如 <code>0 */2 * * *</code> 表示每隔两小时的整点执行。</small>
+    </label> : <div className="da-actions-row">
+      <button type="button" className="ar-link" onClick={() => change("custom")}>自定义 Cron</button>
+      <code className="da-mono">{d.cron}</code>
+    </div>}
     <div className="da-actions-row ar-presets"><small>常用</small>
-      {CRON_PRESET_OPTIONS.slice(0, -1).map(o => <button type="button" className="ar-link" key={o.value}
+      {CRON_PRESET_OPTIONS.map(o => <button type="button" className="ar-link" key={o.value}
         onClick={() => update({ cron: o.value, custom: false })}>{o.label.replace("工作日", "周一至周五")}</button>)}
     </div>
   </>;
