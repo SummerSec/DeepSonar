@@ -501,11 +501,16 @@ transfer 域校验格式、hash、版本/计数、项目 scope、路径与 prove
 - **Control API**：`list_coverage_frontier`（只读）与 `upsert_coverage_items`（事务内行锁迁移、跨画布 `evidence_fact_id` 校验并写 `coverage` 语义事件；均禁止携带 `canvas_id` / `project_id`，`verify`/`report` 系统角色不含写入权限）；`emit_fact` 支持可选严格字段 `preconditions`（身份、角色、环境、请求上下文、阻塞原因、未测维度），非法/空对象返回可修正 `RepairFeedback`，并在 Artifact 与图投影透传。
 - **Plan v2 与完成门**：`CompletionPolicy.convergence_mode` 支持 `reachability`（默认）与 `coverage`（随用户 CAS 锁定）；`coverage` 模式下未清零且预算未耗尽时，Hub `complete` 返回 `coverage_frontier_incomplete` 与固定结构五态汇总（不泄露自由文本，不绕过 `goal_review` 与 `Verify`）。暴露面树视图（前端「研究地图」页签内 `?map=surface`）严格保持只读分层，细粒度权限分裂（仅有 `tasks:read` 无 `findings:read`）时隐藏 Finding 节点与数量，遇撤权或 401/403 立即清空已加载数据并丢弃晚到响应。
 
-### 服务端交付自动化与只读基线摘要接口（#1689）
+### 项目目标自动补位与只读交付摘要接口（ADR-0034 / #1689 Phase 2）
 
-- **触发规则与回执管理**：
-  - `GET /projects/{id}/automation-rules`（`tasks:read`）、`POST /projects/{id}/automation-rules`（`tasks:write`）、`PATCH /projects/{id}/automation-rules/{ruleId}`（`tasks:write`）、`DELETE /projects/{id}/automation-rules/{ruleId}`（`tasks:write`，保留历史不可变回执）、`POST /projects/{id}/automation-rules/{ruleId}/trigger`（`tasks:write`，人工显式放行重跑，必填 `reason`，可选 `client_override_key` 支持失联幂等查回）及 `GET /projects/{id}/automation-receipts`（`tasks:read`）。
-  - 模板中的 `task_contract` 支持可选 `delivery` 结构（`delivery_batch`、`object_key`、`target_asset_id`、`target_version`、`check_item_key`），规范化后纳入 `task_contract_sha256` 与 `target_authorization` 绑定；触发时刻在数据库事务外执行外部前置探测与实时重验，在单一事务内原子提交回执、画布与入口 `hub_reason` Job。
-- **只读交付摘要与权限隔离**：
+- **项目目标自动补位管理 API（单项目隔离）**：
+  - `GET /projects/{id}/goal-autopilot`（`tasks:read`）：返回当前目标轮次、10 态槽位统计（`waiting_human` 与无开放 `human_requests` 的单任务恢复等待均不占并发槽位；仅真实开放 `human_requests` 进入 `waiting_human_tasks`）、平台阻塞摘要、调度决策流水与往期目标轮次。
+  - `PUT /projects/{id}/goal-autopilot/goal`（`tasks:write`）：首次设定目标默认开启自动推进与默认任务数量（常量见 [`project-goal-autopilot.ts`](../../packages/shared-types/src/project-goal-autopilot.ts)）；修改当前轮次目标递增 `revision`、刷新状态指纹、保留在途任务且不覆写未修改的任务数量。
+  - `POST /projects/{id}/goal-autopilot/rounds`（`tasks:write`）：开启第 `N+1` 轮目标，将上一轮保留为只读历史并默认开启新一轮推进。
+  - `PATCH /projects/{id}/goal-autopilot/state`（`tasks:write`）：执行 `pause`、`resume` 或 `recheck`，不影响已在途任务。
+- **受治理 Control API（仅 `goal_dispatcher` 系统角色）**：
+  - `propose_next_tasks`：按 `allowed_dispatch_count` 提案下一批互不重复的独立任务；在事务外完成 `taskContractPreflight`，在 `project_goal_rounds` 行锁事务内复核轮次活跃态、自动推进开关、目标修订号 `revision` 与实时空闲槽位，随后在 `SAVEPOINT` 内原子创建画布（`trigger_source='goal_autodispatch'`）、入口 `hub_reason` Job 与决策记录；旧修订或暂停后的迟到提案新增 `0` 个画布。
+  - `enter_idle_sleep`：记录 `goal_achieved`、`waiting_human` 或 `insufficient_inputs` 休眠与状态指纹；旧修订或暂停后的迟到休眠不得覆写当前目标状态。
+- **只读交付摘要与权限隔离（#1689 Phase 2）**：
   - `GET /projects/{id}/delivery-summary` 与 `GET /delivery-summary`（`tasks:read`）严格零写操作、无跨身份共享缓存，并经 `projectScopeHook` 与 `resolveActorProjectId` 强制项目边界：单项目 `api_token` 请求 `/delivery-summary` 仅返回所属项目，跨项目请求返回 `403 PROJECT_MISMATCH`，吊销凭据返回 `401`。
-  - 响应将 `baseline_status`（`matched` / `version_mismatch` / `object_mismatch` / `unverified_missing_version` / `unverified_missing_baseline`）与 `delivery_verdict`（`accepted` / `insufficient_evidence` / `not_satisfied` / `needs_human` / `in_progress`）正交返回，并聚合 `shared_blockers`（显式区分 `platform_status=active|recovered` 与各任务的 `still_blocked_tasks` / `resumed_tasks`）。详见[交付自动化专题](../DELIVERY_AUTOMATION.md)。
+  - 响应将 `baseline_status`（`matched` / `version_mismatch` / `object_mismatch` / `unverified_missing_version` / `unverified_missing_baseline`）与 `delivery_verdict`（`accepted` / `insufficient_evidence` / `not_satisfied` / `needs_human` / `in_progress`）正交返回，并聚合 `shared_blockers`（显式区分 `platform_status=active|recovered` 与各任务的 `still_blocked_tasks` / `resumed_tasks`）。详见[项目目标自动补位与只读交付摘要专题](../DELIVERY_AUTOMATION.md)。
