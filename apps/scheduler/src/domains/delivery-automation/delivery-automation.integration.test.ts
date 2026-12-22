@@ -1,10 +1,46 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type { DeliverySummaryResponse, ProjectGoalAutopilotResponse } from "@deepsonar/shared-types";
+import {
+  deriveTaskGoalCriteria,
+  normalizeTaskContract,
+  type DeliverySummaryResponse,
+  type ProjectGoalAutopilotResponse,
+} from "@deepsonar/shared-types";
+import { taskContractDigest } from "../../task-outcome-snapshot.js";
+
+function makeReadOnlyContract(delivery?: {
+  delivery_batch?: string;
+  object_key?: string;
+  target_asset_id?: string;
+  target_version?: string;
+  check_item_key?: string;
+}) {
+  return normalizeTaskContract({
+    schema_version: 1,
+    template_id: "whitebox",
+    template_version: 1,
+    objective: "按本期基线执行只读交付核对",
+    targets: ["project-release-spec"],
+    ...(delivery ? { delivery } : {}),
+    scope: ["只读基线核对"],
+    exclusions: [],
+    acceptance: ["核对指定基线版本并保留可追溯证据"],
+    evidence: ["共享资产版本引用与独立评审"],
+    stop_conditions: ["遇到权限不足或前置缺失停止"],
+    cleanup: [],
+    materials: [],
+    hypotheses: [],
+    allowed_actions: ["read"],
+    required_actions: ["read"],
+    forbidden_actions: ["write"],
+    credential_refs: [],
+    prerequisites: [],
+  });
+}
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
@@ -42,6 +78,9 @@ if (!testDatabaseUrl) {
         { migrate, sql },
         { registerRoutes },
         { generateToken },
+        { ingestEvent },
+        { freezeGoalReviewAssignment },
+        sharedAssets,
         { pausePlatformClaims, resumePlatformClaims },
         goalAutopilot,
       ] = await Promise.all([
@@ -50,6 +89,9 @@ if (!testDatabaseUrl) {
         import("../../db.js"),
         import("../../routes.js"),
         import("../../auth.js"),
+        import("../../core.js"),
+        import("../../task-goal-review-source.js"),
+        import("../shared-assets/application.js"),
         import("../platform-claims/store.js"),
         import("../project-goal-autopilot/index.js"),
       ]);
@@ -77,9 +119,10 @@ if (!testDatabaseUrl) {
       const globalHeaders = { authorization: `Bearer ${globalTok.plaintext}` };
 
       const projBTok = generateToken();
-      await sql`
+      const [projBTokenRow] = await sql<{ id: string }[]>`
         INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
-        VALUES ('project-b-only', ${projectB}, ${projBTok.prefix}, ${projBTok.hash}, ${["tasks:read"]})`;
+        VALUES ('project-b-only', ${projectB}, ${projBTok.prefix}, ${projBTok.hash}, ${["tasks:read"]})
+        RETURNING id::text AS id`;
       const projBHeaders = { authorization: `Bearer ${projBTok.plaintext}` };
 
       // 1. 初始未设目标状态 + 项目作用域隔离（Project B Token 访问 Project A 返回 403）
@@ -495,24 +538,607 @@ if (!testDatabaseUrl) {
       assert.equal(page2.nextCursor, null, "到达末尾后游标归零以供下轮循环");
       await sql`UPDATE jobs SET status = 'succeeded' WHERE project_id = ${projectB}::uuid AND type = 'goal_dispatcher'`;
 
-      // 9. Phase 2 只读交付摘要（零写入 + project-scope 隔离 + 识别 goal_autodispatch 来源）
+      // 9. Phase 2 只读交付摘要（绑定验收报告达标 vs 同画布旧报告/错契约/仅挂载材料不达标、零写入不变量、automation_origin 与最小权限隔离）
+      const assetA = await sharedAssets.createSharedAsset({
+        scope: "project",
+        projectId: projectA,
+        key: "release/spec.md",
+        bytes: Buffer.from("spec v1 content"),
+        contentType: "text/markdown",
+        origin: "human",
+        actor: "operator",
+      });
+      const assetAv2 = await sharedAssets.updateSharedAsset({
+        id: String(assetA.id),
+        expectedVersion: 1,
+        expectedMetadataEtag: String(assetA.metadata_etag),
+        content: "spec v2 content",
+        contentType: "text/markdown",
+        actor: "operator",
+      });
+      await sharedAssets.updateSharedAsset({
+        id: String(assetA.id),
+        expectedVersion: 2,
+        expectedMetadataEtag: String(assetAv2.metadata_etag),
+        content: "spec v3 newer catalog content",
+        contentType: "text/markdown",
+        actor: "operator",
+      });
+      const assetB = await sharedAssets.createSharedAsset({
+        scope: "project",
+        projectId: projectA,
+        key: "release/other.md",
+        bytes: Buffer.from("other v1"),
+        contentType: "text/markdown",
+        origin: "human",
+        actor: "operator",
+      });
+      await sharedAssets.updateSharedAsset({
+        id: String(assetB.id),
+        expectedVersion: 1,
+        expectedMetadataEtag: String(assetB.metadata_etag),
+        content: "other v2",
+        contentType: "text/markdown",
+        actor: "operator",
+      });
+
+      const assetAId = String(assetA.id);
+      const assetBId = String(assetB.id);
+      const [verA1] = await sql`SELECT id, content_sha256, bytes FROM shared_asset_versions WHERE asset_id = ${assetAId}::uuid AND version = 1`;
+      const [verA2] = await sql`SELECT id, content_sha256, bytes FROM shared_asset_versions WHERE asset_id = ${assetAId}::uuid AND version = 2`;
+      const [verA3] = await sql`SELECT id, content_sha256, bytes FROM shared_asset_versions WHERE asset_id = ${assetAId}::uuid AND version = 3`;
+      const [verB2] = await sql`SELECT id, content_sha256, bytes FROM shared_asset_versions WHERE asset_id = ${assetBId}::uuid AND version = 2`;
+
+      const fixtureProtocol = {
+        mode: "hybrid",
+        default_profile: "general",
+        allowed_profiles: ["general", "security.vulnerability"],
+        scoring: {
+          default_standard: "CVSS",
+          default_version: "3.1",
+          accepted_versions: ["3.1", "4.0"],
+          require_scoring_for_profiles: [],
+        },
+        display_name: "fixture",
+        source: "task",
+      };
+
+      const createDeliveryFixtureTask = async (opts: {
+        projectId: string;
+        title: string;
+        delivery?: { delivery_batch?: string; object_key?: string; target_asset_id?: string; target_version?: string; check_item_key?: string };
+        legacyBaseline?: string;
+        goalReviewed?: boolean;
+        declaredResultBaseline?: string;
+        findingVerifyStatus?: "confirmed" | "needs_human";
+        mountedVersion?: { versionId: string; sha256: string; mountPath: string; alsoOnReviewer?: boolean };
+        citedTaskReport?: {
+          versionId: string;
+          sha256: string;
+          bytes: number;
+          version: number;
+          filename: string;
+          summaryJson?: Record<string, unknown> | ((ctx: { contractDigest: string | null; criteriaCount: number }) => Record<string, unknown>);
+          earlierThanReview?: boolean;
+        };
+        citedFindingReport?: {
+          versionId: string;
+          sha256: string;
+          bytes: number;
+          version: number;
+          filename: string;
+          summaryJson?: Record<string, unknown> | ((ctx: { findingId: string; fingerprint: string; contractDigest: string | null }) => Record<string, unknown>);
+        };
+      }) => {
+        const cid = randomUUID();
+        const jid = randomUUID();
+        const contract = opts.delivery || opts.legacyBaseline
+          ? normalizeTaskContract({
+              ...makeReadOnlyContract(opts.delivery),
+              ...(opts.legacyBaseline ? { baseline: opts.legacyBaseline } : {}),
+            })
+          : null;
+        const contractDigest = contract ? taskContractDigest(contract) : null;
+        const criteriaIds = contract ? deriveTaskGoalCriteria(contract).map((c) => c.id) : [];
+        const baseSnapshot = {
+          name: "audit",
+          role_kind: "role",
+          ...(contract ? { task_contract: contract } : {}),
+          platform_tools: ["emit_fact", "emit_finding", "mark_job_done"],
+          network_policy: { allow_egress: false },
+        };
+        const target = contract
+          ? { title: opts.title, task_contract: contract, effective_finding_protocol: fixtureProtocol, network_policy: { allow_egress: false } }
+          : { title: opts.title };
+        await sql`INSERT INTO canvases (id, project_id, title, target_json) VALUES (${cid}, ${opts.projectId}::uuid, ${opts.title}, ${sql.json(target as never)})`;
+        await sql`INSERT INTO canvas_nodes (canvas_id, node_type, title, status, body_json) VALUES (${cid}, 'root', ${opts.title}, 'succeeded', '{}'::jsonb)`;
+
+        let findingId: string | null = null;
+        let findingFp = `fp-${cid}`;
+        let reviewerJobId: string | null = null;
+
+        if (opts.goalReviewed && contract && contractDigest) {
+          const makerAttemptId = randomUUID();
+          await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, payload_json)
+            VALUES (${jid}::uuid, ${opts.projectId}::uuid, ${cid}, 'audit', 'running', ${sql.json(baseSnapshot as never)}, '{}'::jsonb)`;
+          await sql`INSERT INTO job_attempts (id, job_id, attempt_no, status, phase)
+            VALUES (${makerAttemptId}::uuid, ${jid}::uuid, 1, 'active', 'agent.ready')`;
+          await sql`INSERT INTO canvas_nodes (canvas_id, job_id, node_type, title, status)
+            VALUES (${cid}, ${jid}::uuid, 'intent', 'maker fixture', 'running')`;
+
+          const obsEventId = randomUUID();
+          await ingestEvent(jid, {
+            v: 1,
+            event_id: obsEventId,
+            type: "fact",
+            payload: {
+              title: "Observed delivery baseline fixture",
+              description: "The delivery baseline fixture returned the measured behavior recorded by this isolated test.",
+            },
+          } as never);
+          const [obsRow] = await sql`SELECT node_id FROM artifacts WHERE source_event_id = ${obsEventId} AND job_id = ${jid}::uuid`;
+          assert.ok(obsRow?.node_id);
+          const obsFactId = String(obsRow.node_id);
+
+          const claim = {
+            schema_version: 1,
+            task_contract_sha256: contractDigest,
+            target: "project-release-spec",
+            ...(contract.baseline ? { baseline: contract.baseline } : {}),
+            evidence_refs: [obsFactId],
+            criterion_assessments: criteriaIds.map((criterion_id) => ({
+              criterion_id,
+              result: "matches",
+              evidence_refs: [obsFactId],
+            })),
+          };
+          await ingestEvent(jid, {
+            v: 1,
+            event_id: randomUUID(),
+            type: "finding",
+            payload: {
+              title: `Secret Finding ${cid}`,
+              summary: "The delivery baseline fixture returned a measurable verified finding in this isolated integration test.",
+              profile: "general",
+              outcome_claim: claim,
+            },
+          } as never);
+          await sql`UPDATE job_attempts SET status = 'succeeded', phase = 'terminal' WHERE id = ${makerAttemptId}::uuid`;
+          await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${jid}::uuid`;
+          await sql`UPDATE canvas_nodes SET status = 'succeeded' WHERE job_id = ${jid}::uuid AND node_type = 'intent'`;
+
+          const [fRow] = await sql<{ id: string; artifact_id: string; fingerprint: string }[]>`
+            SELECT id::text AS id, artifact_id::text AS artifact_id, fingerprint FROM findings WHERE job_id = ${jid}::uuid`;
+          assert.ok(fRow);
+          findingId = fRow.id;
+          findingFp = fRow.fingerprint;
+          await sql`UPDATE findings SET verify_status = 'confirmed' WHERE id = ${findingId}::uuid`;
+
+          const reviewRequest = {
+            schema_version: 1 as const,
+            finding_id: findingId,
+            candidate_artifact_id: fRow.artifact_id,
+            task_contract_sha256: contractDigest,
+            criterion_ids: criteriaIds,
+          };
+          const frozenReviewer = await freezeGoalReviewAssignment(sql, opts.projectId, cid, baseSnapshot, reviewRequest);
+          reviewerJobId = randomUUID();
+          const revAttemptId = randomUUID();
+          await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, payload_json)
+            VALUES (${reviewerJobId}::uuid, ${opts.projectId}::uuid, ${cid}, 'audit', 'running', ${sql.json(frozenReviewer as never)}, '{}'::jsonb)`;
+          await sql`INSERT INTO job_attempts (id, job_id, attempt_no, status, phase)
+            VALUES (${revAttemptId}::uuid, ${reviewerJobId}::uuid, 1, 'active', 'agent.ready')`;
+          await sql`INSERT INTO canvas_nodes (canvas_id, job_id, node_type, title, status)
+            VALUES (${cid}, ${reviewerJobId}::uuid, 'intent', 'reviewer fixture', 'running')`;
+
+          const relative = `attempts/${revAttemptId}/result.txt`;
+          const bytes = Buffer.from("independent delivery review retained output: all criteria satisfied\n");
+          const hash = createHash("sha256").update(bytes).digest("hex");
+          const dir = path.join(blobDir, "jobs", reviewerJobId);
+          const file = path.join(dir, relative);
+          await mkdir(path.dirname(file), { recursive: true });
+          await writeFile(file, bytes);
+          await writeFile(
+            path.join(dir, "manifest.json"),
+            JSON.stringify({ v: 1, job_id: reviewerJobId, finalized_at: new Date().toISOString(), files: [{ path: relative, bytes: bytes.length, sha256: hash }] }),
+          );
+
+          const proofEventId = randomUUID();
+          await ingestEvent(reviewerJobId, {
+            v: 1,
+            event_id: proofEventId,
+            type: "fact",
+            payload: {
+              title: "Independent delivery review observation",
+              description: "Independent reviewer observed and retained the full delivery output in this isolated test.",
+              artifact: {
+                evidence: [{ kind: "runtime.result", statement: "Retained independent delivery output", uri: `jobs/${reviewerJobId}/${relative}`, sha256: hash }],
+              },
+            },
+          } as never);
+          const [proofRow] = await sql`SELECT node_id FROM artifacts WHERE source_event_id = ${proofEventId} AND job_id = ${reviewerJobId}::uuid`;
+          assert.ok(proofRow?.node_id);
+          const proofFactId = String(proofRow.node_id);
+
+          await ingestEvent(reviewerJobId, {
+            v: 1,
+            event_id: randomUUID(),
+            type: "fact",
+            payload: {
+              title: "Independent criterion evaluation",
+              description: "This independent evaluator compares every frozen contract criterion with its own retained evidence.",
+              artifact: {
+                goal_review: {
+                  schema_version: 1,
+                  assignment_sha256: frozenReviewer.task_goal_review.assignment_sha256,
+                  criteria: criteriaIds.map((criterion_id) => ({
+                    criterion_id,
+                    scope: "entire_criterion",
+                    assessment: "satisfied",
+                    expected: "Frozen delivery criterion is satisfied",
+                    actual: "Retained independent delivery review output",
+                    rationale: "Compared complete frozen criterion against retained independent observation",
+                    limitations: [],
+                    evidence_refs: [proofFactId],
+                  })),
+                },
+              },
+            },
+          } as never);
+
+          await sql`UPDATE job_attempts SET status = 'succeeded', phase = 'terminal' WHERE id = ${revAttemptId}::uuid`;
+          await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${reviewerJobId}::uuid`;
+          await sql`UPDATE canvas_nodes SET status = 'succeeded' WHERE job_id = ${reviewerJobId}::uuid AND node_type = 'intent'`;
+        } else {
+          await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+            VALUES (${jid}::uuid, ${opts.projectId}::uuid, ${cid}, 'hub_reason', 'succeeded', ${sql.json(baseSnapshot as never)})`;
+          if (opts.findingVerifyStatus) {
+            const [fRow] = await sql<{ id: string }[]>`
+              INSERT INTO findings (project_id, job_id, fingerprint, title, severity, verify_status)
+              VALUES (${opts.projectId}::uuid, ${jid}::uuid, ${findingFp}, ${`Secret Finding ${cid}`}, 'high', ${opts.findingVerifyStatus})
+              RETURNING id::text AS id`;
+            findingId = fRow.id;
+          }
+        }
+
+        if (opts.mountedVersion) {
+          await sql`
+            INSERT INTO job_shared_asset_versions (job_id, version_id, mount_path, content_sha256)
+            VALUES (${jid}::uuid, ${opts.mountedVersion.versionId}::uuid, ${opts.mountedVersion.mountPath}, ${opts.mountedVersion.sha256})`;
+          if (opts.mountedVersion.alsoOnReviewer && reviewerJobId) {
+            await sql`
+              INSERT INTO job_shared_asset_versions (job_id, version_id, mount_path, content_sha256)
+              VALUES (${reviewerJobId}::uuid, ${opts.mountedVersion.versionId}::uuid, ${opts.mountedVersion.mountPath}, ${opts.mountedVersion.sha256})`;
+          }
+        }
+        if (opts.declaredResultBaseline) {
+          await sql`
+            INSERT INTO artifacts (project_id, canvas_id, job_id, artifact_key, kind, source_operation, extensions_json)
+            VALUES (
+              ${opts.projectId}::uuid, ${cid}, ${jid}::uuid, ${`task-result:${jid}`}, 'task.result', 'emit_fact',
+              ${sql.json({
+                task_result: {
+                  proposal: { kind: "delivery", target: "legacy-target", baseline: opts.declaredResultBaseline },
+                },
+              } as never)}
+            )`;
+        }
+        if (opts.citedTaskReport) {
+          const reportId = randomUUID();
+          const summaryJson = typeof opts.citedTaskReport.summaryJson === "function"
+            ? opts.citedTaskReport.summaryJson({ contractDigest, criteriaCount: criteriaIds.length })
+            : (opts.citedTaskReport.summaryJson ?? {
+                asset_citations_recorded: true,
+                ...(contractDigest
+                  ? {
+                      task_outcome: {
+                        ...(opts.goalReviewed
+                          ? { result_semantics: "task_outcome_review", satisfied_criterion_count: criteriaIds.length }
+                          : {}),
+                        task_contract_sha256: contractDigest,
+                      },
+                    }
+                  : {}),
+              });
+          await sql`
+            INSERT INTO task_reports (id, canvas_id, project_id, version, status, input_uri, input_sha256, summary_json, created_at)
+            VALUES (
+              ${reportId}::uuid, ${cid}, ${opts.projectId}::uuid, 1, 'succeeded',
+              ${`reports/${cid}/v1/input.json`}, ${"a".repeat(64)},
+              ${sql.json(summaryJson as never)},
+              ${opts.citedTaskReport.earlierThanReview ? sql`now() - interval '1 hour'` : sql`now() + interval '5 seconds'`}
+            )`;
+          await sql`
+            INSERT INTO report_asset_citations (task_report_id, section, version_id, scope_type, version, filename, content_sha256, bytes, position)
+            VALUES (
+              ${reportId}::uuid, 'summary', ${opts.citedTaskReport.versionId}::uuid, 'project',
+              ${opts.citedTaskReport.version}, ${opts.citedTaskReport.filename},
+              ${opts.citedTaskReport.sha256}, ${opts.citedTaskReport.bytes}, 0
+            )`;
+        }
+        if (opts.citedFindingReport && findingId) {
+          const frId = randomUUID();
+          const frSummaryJson = typeof opts.citedFindingReport.summaryJson === "function"
+            ? opts.citedFindingReport.summaryJson({ findingId, fingerprint: findingFp, contractDigest })
+            : (opts.citedFindingReport.summaryJson ?? {
+                asset_citations_recorded: true,
+                finding_id: findingId,
+                fingerprint: findingFp,
+                ...(contractDigest ? { task_outcome: { task_contract_sha256: contractDigest } } : {}),
+              });
+          await sql`
+            INSERT INTO finding_reports (id, finding_id, canvas_id, project_id, version, status, input_uri, input_sha256, summary_json, created_at)
+            VALUES (
+              ${frId}::uuid, ${findingId}::uuid, ${cid}, ${opts.projectId}::uuid, 1, 'succeeded',
+              ${`finding-reports/${findingId}/v1/input.json`}, ${"b".repeat(64)},
+              ${sql.json(frSummaryJson as never)},
+              now() + interval '5 seconds'
+            )`;
+          await sql`
+            INSERT INTO report_asset_citations (finding_report_id, section, version_id, scope_type, version, filename, content_sha256, bytes, position)
+            VALUES (
+              ${frId}::uuid, 'summary', ${opts.citedFindingReport.versionId}::uuid, 'project',
+              ${opts.citedFindingReport.version}, ${opts.citedFindingReport.filename},
+              ${opts.citedFindingReport.sha256}, ${opts.citedFindingReport.bytes}, 0
+            )`;
+        }
+        return { cid, jid, findingId, contractDigest };
+      };
+
+      const taskMatchedNoReview = await createDeliveryFixtureTask({
+        projectId: projectA,
+        title: "A-合规v2-缺独立评审",
+        delivery: { delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: assetAId, target_version: "v2", check_item_key: "item-1" },
+        citedTaskReport: { versionId: String(verA2.id), sha256: String(verA2.content_sha256), bytes: Number(verA2.bytes), version: 2, filename: "spec.md" },
+      });
+      const taskVersionMismatch = await createDeliveryFixtureTask({
+        projectId: projectA,
+        title: "A-旧版v1缺口",
+        delivery: { delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: assetAId, target_version: "v2", check_item_key: "item-2" },
+        citedTaskReport: { versionId: String(verA1.id), sha256: String(verA1.content_sha256), bytes: Number(verA1.bytes), version: 1, filename: "spec.md" },
+      });
+      const taskObjectMismatch = await createDeliveryFixtureTask({
+        projectId: projectA,
+        title: "A-错引资产B的v2",
+        delivery: { delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: assetAId, target_version: "v2", check_item_key: "item-3" },
+        citedTaskReport: { versionId: String(verB2.id), sha256: String(verB2.content_sha256), bytes: Number(verB2.bytes), version: 2, filename: "other.md" },
+      });
+      const taskNoBaseline = await createDeliveryFixtureTask({
+        projectId: projectA,
+        title: "A-未声明基线任务",
+      });
+      const taskSelfDeclaredOnlyV3 = await createDeliveryFixtureTask({
+        projectId: projectA,
+        title: "A-仅自述v3无实际引用",
+        legacyBaseline: "v3",
+        goalReviewed: true,
+        declaredResultBaseline: "v3",
+      });
+      const taskVerifiedFindingReportV3 = await createDeliveryFixtureTask({
+        projectId: projectA,
+        title: "A-绑定Finding报告引用v3且已验收",
+        legacyBaseline: "v3",
+        goalReviewed: true,
+        declaredResultBaseline: "v3",
+        citedFindingReport: { versionId: String(verA3.id), sha256: String(verA3.content_sha256), bytes: Number(verA3.bytes), version: 3, filename: "spec.md" },
+      });
+      const taskVerifiedTaskReportV3 = await createDeliveryFixtureTask({
+        projectId: projectA,
+        title: "A-绑定任务报告引用v3且已验收",
+        delivery: { delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: assetAId, target_version: "v3", check_item_key: "item-bound-tr" },
+        goalReviewed: true,
+        citedTaskReport: { versionId: String(verA3.id), sha256: String(verA3.content_sha256), bytes: Number(verA3.bytes), version: 3, filename: "spec.md" },
+      });
+      const taskMountedOnlyWithoutCitation = await createDeliveryFixtureTask({
+        projectId: projectA,
+        title: "A-作业仅挂载v3未引用",
+        delivery: { delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: assetAId, target_version: "v3", check_item_key: "item-mount-only" },
+        goalReviewed: true,
+        mountedVersion: { versionId: String(verA3.id), sha256: String(verA3.content_sha256), mountPath: "/workspace/.deepsonar/shared/project/release/spec.md", alsoOnReviewer: true },
+      });
+      const taskUnboundEarlierReport = await createDeliveryFixtureTask({
+        projectId: projectA,
+        title: "A-同画布旧报告引v3未绑定本次验收",
+        delivery: { delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: assetAId, target_version: "v3", check_item_key: "item-stale-report" },
+        goalReviewed: true,
+        citedTaskReport: {
+          versionId: String(verA3.id),
+          sha256: String(verA3.content_sha256),
+          bytes: Number(verA3.bytes),
+          version: 3,
+          filename: "spec.md",
+          earlierThanReview: true,
+        },
+      });
+      const taskWrongDigestReport = await createDeliveryFixtureTask({
+        projectId: projectA,
+        title: "A-任务报告旧契约指纹不匹配",
+        delivery: { delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: assetAId, target_version: "v3", check_item_key: "item-wrong-digest" },
+        goalReviewed: true,
+        citedTaskReport: {
+          versionId: String(verA3.id),
+          sha256: String(verA3.content_sha256),
+          bytes: Number(verA3.bytes),
+          version: 3,
+          filename: "spec.md",
+          summaryJson: ({ criteriaCount }) => ({
+            asset_citations_recorded: true,
+            task_outcome: {
+              result_semantics: "task_outcome_review",
+              satisfied_criterion_count: criteriaCount,
+              task_contract_sha256: `sha256:${"e".repeat(64)}`,
+            },
+          }),
+        },
+      });
+      const taskFindingNeedsHuman = await createDeliveryFixtureTask({
+        projectId: projectA,
+        title: "A-含待人工Finding任务",
+        findingVerifyStatus: "needs_human",
+      });
+      const taskProjB = await createDeliveryFixtureTask({
+        projectId: projectB,
+        title: "B-专属交付任务",
+        delivery: { delivery_batch: "2026-W51", object_key: "beta/doc.md", target_version: "v1" },
+      });
+
+      const beforeSummaryHash = createHash("sha256")
+        .update(JSON.stringify(await sql`SELECT id, target_json, change_revision FROM canvases ORDER BY id`))
+        .digest("hex");
+
       const summaryProjARes = await app.inject({
         method: "GET",
         url: `/projects/${projectA}/delivery-summary`,
         headers: globalHeaders,
       });
-      assert.equal(summaryProjARes.statusCode, 200);
+      assert.equal(summaryProjARes.statusCode, 200, summaryProjARes.payload);
       const summaryA = summaryProjARes.json() as DeliverySummaryResponse;
       assert.equal(summaryA.scope.mode, "project");
       assert.equal(summaryA.scope.project_id, projectA);
-      assert.equal(summaryA.items.some((item) => item.canvas_id === dispatchedCanvasId), true);
+      const projAByCanvas = new Map(summaryA.items.map((item) => [item.canvas_id, item]));
+      const autoSummaryItem = projAByCanvas.get(dispatchedCanvasId);
+      assert.ok(autoSummaryItem, "项目交付摘要必须包含自动补位创建的画布");
+      assert.deepEqual(autoSummaryItem.automation_origin, {
+        rule_id: createdView.current_round!.id,
+        receipt_id: String(accepted.decision_id),
+        trigger_kind: "manual_recheck",
+      });
 
-      const summaryProjBForbidden = await app.inject({
+      const globalSummaryRes = await app.inject({
         method: "GET",
-        url: `/projects/${projectA}/delivery-summary`,
+        url: "/delivery-summary",
+        headers: globalHeaders,
+      });
+      assert.equal(globalSummaryRes.statusCode, 200, globalSummaryRes.payload);
+      const globalSummary = globalSummaryRes.json() as DeliverySummaryResponse;
+      assert.deepEqual(globalSummary.source_access, {
+        assets_readable: true,
+        findings_readable: true,
+        platform_ops_readable: true,
+      });
+      const byCanvas = new Map(globalSummary.items.map((item) => [item.canvas_id, item]));
+
+      const matchedNoReviewItem = byCanvas.get(taskMatchedNoReview.cid)!;
+      assert.equal(matchedNoReviewItem.baseline_status, "matched", "目录升到 v3 后引用 v2 仍符合本期冻结基线");
+      assert.equal(matchedNoReviewItem.catalog_latest.current_version, 3);
+      assert.equal(matchedNoReviewItem.catalog_latest.newer_than_expected, true);
+      assert.equal(matchedNoReviewItem.delivery_verdict, "insufficient_evidence");
+      assert.equal(matchedNoReviewItem.period_compliant, false);
+
+      assert.equal(byCanvas.get(taskVersionMismatch.cid)!.baseline_status, "version_mismatch");
+      assert.equal(byCanvas.get(taskObjectMismatch.cid)!.baseline_status, "object_mismatch");
+      assert.equal(byCanvas.get(taskNoBaseline.cid)!.baseline_status, "unverified_missing_baseline");
+
+      const selfDeclItem = byCanvas.get(taskSelfDeclaredOnlyV3.cid)!;
+      assert.equal(selfDeclItem.declared_baseline, "v3");
+      assert.equal(selfDeclItem.baseline_status, "unverified_missing_version");
+      assert.equal(selfDeclItem.delivery_verdict, "accepted");
+      assert.equal(selfDeclItem.period_compliant, false);
+
+      const verifiedFrItem = byCanvas.get(taskVerifiedFindingReportV3.cid)!;
+      assert.equal(verifiedFrItem.baseline_status, "matched");
+      assert.equal(verifiedFrItem.delivery_verdict, "accepted");
+      assert.equal(verifiedFrItem.period_compliant, true);
+
+      const verifiedTrItem = byCanvas.get(taskVerifiedTaskReportV3.cid)!;
+      assert.equal(verifiedTrItem.delivery_verdict, "accepted");
+      assert.equal(verifiedTrItem.baseline_status, "matched");
+      assert.equal(verifiedTrItem.period_compliant, true);
+      assert.equal(verifiedTrItem.actual_citation.citations.length, 1);
+      assert.equal(verifiedTrItem.context_asset_bindings.length, 0);
+
+      const mountOnlyItem = byCanvas.get(taskMountedOnlyWithoutCitation.cid)!;
+      assert.equal(mountOnlyItem.delivery_verdict, "accepted");
+      assert.equal(mountOnlyItem.baseline_status, "unverified_missing_version");
+      assert.equal(mountOnlyItem.period_compliant, false);
+      assert.equal(mountOnlyItem.actual_citation.citations.length, 0);
+      assert.equal(mountOnlyItem.context_asset_bindings.length, 2);
+      assert.ok(mountOnlyItem.context_asset_bindings.every((b) => b.source === "job_shared_asset" && b.version === 3));
+
+      const staleReportItem = byCanvas.get(taskUnboundEarlierReport.cid)!;
+      assert.equal(staleReportItem.delivery_verdict, "accepted");
+      assert.equal(staleReportItem.baseline_status, "unverified_missing_version");
+      assert.equal(staleReportItem.period_compliant, false);
+      assert.equal(staleReportItem.actual_citation.citations.length, 0);
+      assert.equal(staleReportItem.context_asset_bindings.length, 1);
+      assert.equal(staleReportItem.context_asset_bindings[0].source, "report_citation");
+      assert.equal(staleReportItem.context_asset_bindings[0].version, 3);
+
+      const wrongDigestItem = byCanvas.get(taskWrongDigestReport.cid)!;
+      assert.equal(wrongDigestItem.delivery_verdict, "accepted");
+      assert.equal(wrongDigestItem.baseline_status, "unverified_missing_version");
+      assert.equal(wrongDigestItem.period_compliant, false);
+      assert.equal(wrongDigestItem.actual_citation.citations.length, 0);
+      assert.equal(wrongDigestItem.context_asset_bindings.length, 1);
+      assert.equal(wrongDigestItem.context_asset_bindings[0].source, "report_citation");
+      assert.equal(wrongDigestItem.context_asset_bindings[0].version, 3);
+
+      assert.equal(byCanvas.get(taskFindingNeedsHuman.cid)!.delivery_verdict, "needs_human");
+      assert.equal(byCanvas.has(taskProjB.cid), true, "全局身份应同时可见项目 A 与项目 B");
+
+      // 只读零写入不变量：读取交付摘要前后画布目标和修订号必须完全一致
+      const afterSummaryHash = createHash("sha256")
+        .update(JSON.stringify(await sql`SELECT id, target_json, change_revision FROM canvases ORDER BY id`))
+        .digest("hex");
+      assert.equal(afterSummaryHash, beforeSummaryHash, "只读交付摘要严禁改写任何画布或历史记录");
+
+      // 最小权限 tasks:read 隔离：不得泄露资产引用、目录版本、Finding、项目名称或平台状态
+      const projATasksOnlyTok = generateToken();
+      const [projATasksOnlyRow] = await sql<{ id: string }[]>`
+        INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
+        VALUES ('project-a-tasks-only', ${projectA}, ${projATasksOnlyTok.prefix}, ${projATasksOnlyTok.hash}, ${["tasks:read"]})
+        RETURNING id::text AS id`;
+      const projATasksOnlyHeaders = { authorization: `Bearer ${projATasksOnlyTok.plaintext}` };
+
+      for (const routeUrl of [`/projects/${projectA}/delivery-summary`, "/delivery-summary"]) {
+        const res = await app.inject({ method: "GET", url: routeUrl, headers: projATasksOnlyHeaders });
+        assert.equal(res.statusCode, 200, `${routeUrl}: ${res.payload}`);
+        const body = res.json() as DeliverySummaryResponse;
+        assert.deepEqual(body.source_access, {
+          assets_readable: false,
+          findings_readable: false,
+          platform_ops_readable: false,
+        });
+        assert.equal(body.shared_blockers.length, 0);
+        assert.ok(body.items.every((item) => item.project_id === projectA));
+        assert.ok(body.items.every((item) => item.actual_citation.citations.length === 0));
+        assert.ok(body.items.every((item) => item.catalog_latest.current_version === null));
+        const serialized = JSON.stringify(body);
+        assert.equal(serialized.includes("Project Alpha Autopilot"), false, "缺 projects:read 不得暴露项目名称");
+        assert.equal(serialized.includes("release/other.md"), false, "缺 assets:read 不得暴露引用文件名");
+        assert.equal(serialized.includes("Secret Finding"), false, "缺 findings:read 不得暴露 Finding 信息");
+
+        const map = new Map(body.items.map((item) => [item.canvas_id, item]));
+        assert.equal(map.get(taskMatchedNoReview.cid)!.baseline_status, "unverified_missing_version");
+        assert.match(map.get(taskMatchedNoReview.cid)!.baseline_reason, /assets:read/);
+        assert.equal(map.get(taskVerifiedFindingReportV3.cid)!.delivery_verdict, "insufficient_evidence");
+        assert.equal(map.get(taskVerifiedFindingReportV3.cid)!.period_compliant, false);
+        assert.equal(map.get(taskFindingNeedsHuman.cid)!.delivery_verdict, "insufficient_evidence");
+        assert.match(map.get(taskFindingNeedsHuman.cid)!.verdict_reason, /findings:read/);
+      }
+
+      await sql`UPDATE api_tokens SET revoked_at = now() WHERE id = ${projATasksOnlyRow.id}::uuid`;
+      assert.equal((await app.inject({ method: "GET", url: `/projects/${projectA}/delivery-summary`, headers: projATasksOnlyHeaders })).statusCode, 401);
+      assert.equal((await app.inject({ method: "GET", url: "/delivery-summary", headers: projATasksOnlyHeaders })).statusCode, 401);
+
+      // 跨项目隔离与 Token 吊销
+      const projBSummaryRes = await app.inject({
+        method: "GET",
+        url: "/delivery-summary",
         headers: projBHeaders,
       });
-      assert.equal(summaryProjBForbidden.statusCode, 403);
+      assert.equal(projBSummaryRes.statusCode, 200, projBSummaryRes.payload);
+      const projBSummary = projBSummaryRes.json() as DeliverySummaryResponse;
+      assert.equal(projBSummary.scope.project_id, projectB);
+      assert.ok(projBSummary.items.every((item) => item.project_id === projectB));
+      assert.equal(JSON.stringify(projBSummary).includes("Project Alpha Autopilot"), false);
+
+      assert.equal((await app.inject({ method: "GET", url: `/projects/${projectA}/delivery-summary`, headers: projBHeaders })).statusCode, 403);
+      assert.equal((await app.inject({ method: "GET", url: `/delivery-summary?project_id=${projectA}`, headers: projBHeaders })).statusCode, 403);
+
+      await sql`UPDATE api_tokens SET revoked_at = now() WHERE id = ${projBTokenRow.id}::uuid`;
+      assert.equal((await app.inject({ method: "GET", url: "/delivery-summary", headers: projBHeaders })).statusCode, 401);
+      assert.equal((await app.inject({ method: "GET", url: `/projects/${projectB}/delivery-summary`, headers: projBHeaders })).statusCode, 401);
     } finally {
       if (closeApp) await closeApp().catch(() => {});
       if (endSql) await endSql().catch(() => {});
