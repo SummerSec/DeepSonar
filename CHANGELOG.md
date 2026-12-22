@@ -1,5 +1,49 @@
 ## [Unreleased]
 
+## [0.8.13] - 2026-12-23
+
+### 新增
+
+- **单项目目标驱动自动补位与项目目标条（[ADR 0034](docs/architecture/adr/0034-project-goal-autodispatch.md)，#1766、#1767，Schema v99）**。
+  - 新增 `project_goal_rounds`、`project_goal_revisions` 与 `project_autodispatch_decisions` 三表及内置系统角色 `goal_dispatcher`，经 `pg_notify('deepsonar_goal_autopilot')` 唤醒与低频补扫驱动单项目目标多轮演进与中途修订。
+  - 实现 10 态任务并发槽位统计（`waiting_human` 与 `#1759` 无开放人工请求的单任务恢复等待不占并发槽位；`paused` / `pausing` / `scheduled` / `archived` 永不自动重启）、确定性状态指纹、平台阻塞零 LLM 熔断、休眠去重与连续无进展停机。
+  - 仅向 `goal_dispatcher` 系统角色开放受治理 Control API 操作 `propose_next_tasks` 与 `enter_idle_sleep`（事务外预检 `TaskContract`、行锁事务内复核轮次与精确 `goal_revision` 后经 `SAVEPOINT` 原子建单，可修正错误返回 `RepairFeedback`）；新增 `GET/PUT/POST/PATCH /projects/:id/goal-autopilot*` 管理接口，并完整保留 Phase 2 只读交付基线核对摘要（支持识别 `goal_autodispatch` 来源）。
+- **流量审计保留期内无大小上限流式采集、两级保留期配置与三模块高数据量懒加载（#1768，Schema v100）**。
+  - **无大小上限流式采集与下载**：彻底移除流量审计字节配额限制（`max_bytes_per_attempt`、`max_bytes_per_project`、`bytes_limit`）；新增 `BlobStore.putStream`（本地文件系统与 S3 均以 O(1) 内存流式落盘哈希）及沙箱内网路由 `POST /internal/traffic-audit/v1/attempts/:attemptId/blobs`；`traffic_audit_addon.py` 对大请求/响应体流式落盘上传并在主信封保留 `body_blob` 引用，`dispatcher.ts` 在销毁沙箱前优雅排空采集缓冲；`traffic_evidence_records` 新增 `auxiliary_blob_keys` 记录全部外部流式 body Blob。
+  - **两级保留期与到期物理清理**：保留天数默认由代码常量 `DEFAULT_RETENTION_DAYS` 定义（按 2026-12-23 基线为 30 天，合法范围 `1–3650` 天），支持全局默认（`global_settings.rules.traffic_audit_retention_days`，`null` 恢复默认）与项目级覆盖（`project_traffic_audit_policies.retention_days`，`NULL` 继承全局）；到期清理器按保留期物理删除数据库行，并在事务提交后仅删除不再被活跃记录引用的主信封与外部流式 body Blob。
+  - **大报文受控预览与流式下载**：`GET /traffic-audit/:id/raw` 按代码常量 `TRAFFIC_RAW_PREVIEW_BODY_MAX_BYTES`（按 2026-12-23 基线为 256 KiB）流式截断大报文正文预览并标记 `body_truncated`；新增流式下载端点 `GET /traffic-audit/:id/download?part=envelope|request|response` 支持零整件内存缓冲下载完整报文或大载荷。
+  - **高数据量查询优化与异步分面**：流量审计将结构化 Burp 筛选下推至 SQL、支持 `include_facets=false` 与 `include_total=false` 跳过全表计数，新增异步分面接口 `GET /traffic-audit/facets`、`GET /projects/:id/traffic/facets` 与 `GET /canvases/:id/traffic/facets`；数据库新增流量审计、共享资产与项目知识复合 / trigram / GIN 索引；项目知识可见性查询改写为 `CROSS JOIN LATERAL` + 主键 `LEFT JOIN` 并并行化卡片与 CAS 读取；共享资产列表移除空闲 `ILIKE` 与冗余排序并保持 `result_revision` 校验一致性。
+- **项目任务列表独立统计「实际运行中」画布数量并支持筛选（#1761、#1765）**。`GET /projects/:id/canvases` 新增只读布尔字段 `has_running_job`（仅存在至少一项 `status='running'` 的 Job 时为 `true`，与 `execution_state` 独立），支持在任务列表按实际运行中状态统计与筛选。
+
+### 变更
+
+- **退役旧手工交付自动化规则（#1767，Schema v99）**。遵循 [ADR 0001](docs/architecture/adr/0001-no-backward-compatibility.md) 与 [ADR 0034](docs/architecture/adr/0034-project-goal-autodispatch.md)，物理删除 `project_automation_rules`、`project_automation_events`、`project_automation_receipts` 三表、触发器 `notify_project_automation_event()`、6 条 `/automation-rules*` / `/automation-receipts` 路由及前端规则表单，保留只读 `delivery-summary`。
+- **同步 `v0.8.12` 随附的运行镜像清单与平台镜像摘要（#1744）**。
+
+### 修复
+
+- **完成门诊断、平台阻塞隔离与未决外部效果恢复收口（#1755、#1757、#1758、#1759）**。
+  - 按受控拒绝码与恢复事实区分等待分类耗尽归因（#1752 / #1755）；
+  - 统一活动在途 `gateway_model_request` 豁免谓词并补齐 commit 门诊断（#1753 / #1758）；
+  - 平台未决外部效果阻塞完成时停止 Pi 与 DSH 完成门催促（#1750 / #1757）；
+  - 修正完成失败诊断时序因果隔离并将平台未决效果阻塞移交受治理恢复（#1749 / #1751 / #1759）。
+- **按真实归因拆分 `submit_task_knowledge_suggestion` 拒绝码并修正重复提交指引（#1754、#1756）**。
+- **修复 Web 登录会话过期后未退出跳转的问题（#1745、#1763）**。统一前端管理接口经 `authFetch` 处理 401 会话失效，自动退出并跳转登录页，重新登录后恢复原站内路径。
+
+### 界面
+
+- **任务工作台上线单表面「项目目标条」与内联任务数量步进器（#1767）**。提供六态项目目标条（未设目标/自动推进中/已暂停/本轮已达成/等待人工处理/平台暂不可用）与设定/修改/开启新一轮目标时的轻量「任务数量」步进器，移除旧手工规则配置页签与表单；任务列表新增「实际运行中」统计卡片与一键筛选（#1765）。
+- **流量审计、共享资产与项目/全局知识工作台全面接入滚动懒加载与大报文交互（#1768）**。三模块接入 `IntersectionObserver` 滚动懒加载、防抖检索与 `AbortController` 过期请求取消；全局平台设置新增「流量审计默认保留天数」配置与恢复默认操作，项目流量审计页移除字节配额输入框并支持保留天数覆盖与回落继承；流量报文详情面板新增大载荷预览截断提示与完整流式下载按钮。
+
+### 升级注意事项
+
+- **数据库基线由 `v0.8.12` 的 `98` 推进至 `100`**（依次纳入 v99 单项目目标自动补位三表与旧 `project_automation_*` 退役，以及 v100 流量审计 `retention_days` 可空化、`auxiliary_blob_keys`、字节配额列移除与三模块高数据量索引）。非空数据库无增量自动迁移，升级前**必须先备份并验证可恢复**，再以 `pnpm db:rebuild -- --plan` 核对重建计划并按受控维护升级路径重建数据库。
+- **不向后兼容契约变更（#1767、#1768）**：
+  - 旧 `/projects/:id/automation-rules*`、`/projects/:id/automation-receipts` 路由与 `project_automation_*` 表已物理删除，请改用项目目标自动补位接口 `/projects/:id/goal-autopilot*`；只读交付基线核对摘要 `/projects/:id/delivery-summary` 与 `/delivery-summary` 保持不变。
+  - `PUT /projects/:id/traffic/policy` 已移除 `max_bytes_per_attempt` 与 `max_bytes_per_project` 字段（提交旧字段返回 400 校验拒绝）；到期流量证据改为物理删除记录与无引用 Blob；超过预览上限的报文通过 `GET /traffic-audit/:id/download` 流式下载完整原文。
+- **工程实证与未实测边界（诚实声明）**：本版经 GitHub Actions 隔离 Linux 环境全套工程实证（PostgreSQL 16、Docker 26+ 含 512 MiB 内存上限真实 mitmdump 24 MiB 流式采集与 `/download` SHA-256 校验、单节点 kind Kubernetes 与双架构 OpenSandbox REA）及隔离浏览器三模块懒加载/保留期/深浅主题/窄宽屏交互复核。**生产级 `BLOB_STORE=s3` 大对象流式存储、生产百万级数据实库压测、多节点生产 Kubernetes 集群与真实模型质量收益（含 `goal_dispatcher` 自动补位效果）均未实测，保持 `unknown`**。
+- 平台镜像摘要与运行时镜像清单以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，请勿以默认分支中的旧版随附清单代替。
+
 ## [0.8.12] - 2026-12-22
 
 ### 新增
@@ -2409,3 +2453,4 @@
 [0.8.9]: https://github.com/SummerSec/DeepSonar/compare/v0.8.8...v0.8.9
 [0.8.11]: https://github.com/SummerSec/DeepSonar/compare/v0.8.10...v0.8.11
 [0.8.12]: https://github.com/SummerSec/DeepSonar/compare/v0.8.11...v0.8.12
+[0.8.13]: https://github.com/SummerSec/DeepSonar/compare/v0.8.12...v0.8.13
