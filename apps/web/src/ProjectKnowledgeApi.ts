@@ -1,4 +1,4 @@
-import { getLocalToken } from "./api";
+import { apiFetch, getLocalToken } from "./api";
 
 export type KnowledgeListSort =
   | "updated"
@@ -256,7 +256,7 @@ async function request<T>(path: string, method = "GET", body?: unknown, readOpti
   const token = getLocalToken();
   const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
   if (body !== undefined) headers["content-type"] = "application/json";
-  const response = await fetch(`/api${path}`, { ...readOptions, method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const response = await apiFetch(`/api${path}`, { ...readOptions, method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   if (!response.ok) {
     const detail = await response.json().catch(() => ({})) as { error?: string; error_code?: string };
     throw new Error(detail.error_code ?? detail.error ?? `HTTP ${response.status}`);

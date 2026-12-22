@@ -8,6 +8,7 @@
  */
 import type { CoverageItemStatus, CoverageSurfaceKind } from "@deepsonar/shared-types";
 import {
+  apiFetch,
   getLocalToken,
   type AuthMe,
   type FindingSummary,
@@ -176,7 +177,7 @@ function buildAuthHeaders(): Record<string, string> {
 }
 
 async function requestJson<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(`/api${path}`, {
+  const response = await apiFetch(`/api${path}`, {
     method: "GET",
     headers: buildAuthHeaders(),
     signal,

@@ -19,7 +19,7 @@ import type {
   ManualTriggerAutomationRuleBody,
   PatchAutomationRuleBody,
 } from "@deepsonar/shared-types";
-import { getLocalToken } from "./api";
+import { apiFetch, getLocalToken } from "./api";
 import { ApiRequestError } from "./login-error";
 
 export interface AutomationRuleItem {
@@ -140,7 +140,7 @@ async function requestJson<T>(
   options: { method?: string; body?: unknown; signal?: AbortSignal } = {},
 ): Promise<T> {
   const hasBody = options.body !== undefined;
-  const response = await fetch(`/api${path}`, {
+  const response = await apiFetch(`/api${path}`, {
     method: options.method ?? "GET",
     headers: buildHeaders(hasBody),
     ...(hasBody ? { body: JSON.stringify(options.body) } : {}),

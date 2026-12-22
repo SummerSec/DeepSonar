@@ -1,5 +1,5 @@
 import type { WorkspaceSnapshotKind, WorkspaceSnapshotOrigin, WorkspaceSnapshotStatus } from "@deepsonar/shared-types";
-import { getLocalToken } from "./api";
+import { apiFetch, getLocalToken } from "./api";
 
 export interface WorkspaceSnapshotItem {
   id: string;
@@ -104,7 +104,7 @@ export const workspaceSnapshotsApi = {
     if (params.offset != null) query.set("offset", String(params.offset));
     const qs = query.toString();
     const url = `/api/projects/${encodeURIComponent(projectId)}/canvases/${encodeURIComponent(canvasId)}/workspace-snapshots${qs ? `?${qs}` : ""}`;
-    const response = await fetch(url, { headers: authHeaders(), signal });
+    const response = await apiFetch(url, { headers: authHeaders(), signal });
     if (!response.ok) {
       throw new Error(await parseErrorMessage(response, "工作区快照列表读取失败"));
     }
@@ -113,7 +113,7 @@ export const workspaceSnapshotsApi = {
 
   async archive(projectId: string, canvasId: string, snapshotId: string): Promise<WorkspaceSnapshotArchiveResult> {
     const url = `/api/projects/${encodeURIComponent(projectId)}/canvases/${encodeURIComponent(canvasId)}/workspace-snapshots/${encodeURIComponent(snapshotId)}/archive`;
-    const response = await fetch(url, { method: "POST", headers: authHeaders() });
+    const response = await apiFetch(url, { method: "POST", headers: authHeaders() });
     if (!response.ok) {
       throw new Error(await parseErrorMessage(response, "工作区快照归档失败"));
     }
@@ -127,7 +127,7 @@ export const workspaceSnapshotsApi = {
     reason?: string,
   ): Promise<WorkspaceSnapshotRevokeResult> {
     const url = `/api/projects/${encodeURIComponent(projectId)}/canvases/${encodeURIComponent(canvasId)}/workspace-snapshots/${encodeURIComponent(snapshotId)}/revoke`;
-    const response = await fetch(url, {
+    const response = await apiFetch(url, {
       method: "POST",
       headers: authHeaders({ "content-type": "application/json" }),
       body: JSON.stringify(reason?.trim() ? { reason: reason.trim() } : {}),
@@ -140,7 +140,7 @@ export const workspaceSnapshotsApi = {
 
   async downloadArchive(projectId: string, canvasId: string, item: WorkspaceSnapshotItem): Promise<void> {
     const url = `/api/projects/${encodeURIComponent(projectId)}/canvases/${encodeURIComponent(canvasId)}/workspace-snapshots/${encodeURIComponent(item.id)}/archive`;
-    const response = await fetch(url, { headers: authHeaders() });
+    const response = await apiFetch(url, { headers: authHeaders() });
     if (!response.ok) {
       throw new Error(await parseErrorMessage(response, "工作区快照归档下载失败"));
     }

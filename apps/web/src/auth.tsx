@@ -15,6 +15,7 @@ import { Navigate, useLocation } from "react-router-dom";
 import {
   api,
   getLocalToken,
+  onSessionExpired,
   setLocalToken,
   type AuthMe,
   type AuthStatus,
@@ -68,6 +69,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setTokenState(getLocalToken());
   }, []);
 
+  const clearLogin = useCallback(() => {
+    setToken("");
+    setMe({ auth_required: true, authenticated: false, actor: null, user: null });
+  }, [setToken]);
+
+  useEffect(() => onSessionExpired(clearLogin), [clearLogin]);
+
   const refresh = useCallback(async () => {
     try {
       // 鉴权探针没有超时会把用户永久留在「检查登录状态…」；超时后走已有错误态并提供重试。
@@ -83,18 +91,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         });
         return;
       }
-      if (!getLocalToken()) {
+      const current = getLocalToken();
+      if (!current) {
         setMe({ auth_required: true, authenticated: false, actor: null, user: null });
         return;
       }
       try {
         const m = await api.authMe();
+        if (getLocalToken() !== current) return;
         setMe(m);
-        setTokenState(getLocalToken());
+        setTokenState(current);
       } catch {
-        setLocalToken("");
-        setTokenState("");
-        setMe({ auth_required: true, authenticated: false, actor: null, user: null });
+        if (getLocalToken() === current) clearLogin();
       }
     } catch (error) {
       setStatus(null);
@@ -102,7 +110,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [clearLogin]);
 
   useEffect(() => {
     void refresh();
@@ -218,7 +226,7 @@ export function RequireAuth({ children }: { children: ReactNode }) {
   }
 
   if (status?.auth_required && !me?.authenticated) {
-    return <Navigate to="/login" replace state={{ from: location.pathname }} />;
+    return <Navigate to="/login" replace state={{ from: location.pathname + location.search + location.hash }} />;
   }
 
   return <>{children}</>;

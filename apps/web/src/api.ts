@@ -307,7 +307,7 @@ function checkAssetVisibility(operation: "read" | "write", status: number, code?
 }
 
 async function readReportPart(reportId: string, part: "citations" | "markdown", signal: AbortSignal) {
-  const res = await fetch(`/api/reports/${encodeURIComponent(reportId)}/${part}`, { headers: authHeaders(), cache: "no-store", signal });
+  const res = await apiFetch(`/api/reports/${encodeURIComponent(reportId)}/${part}`, { headers: authHeaders(), cache: "no-store", signal });
   if (res.ok) return res;
   if (res.status === 401) throw new AssetReadError("登录已失效，请重新登录。");
   if (res.status === 403) throw new AssetReadError("当前账号无权读取这版报告。");
@@ -316,7 +316,7 @@ async function readReportPart(reportId: string, part: "citations" | "markdown", 
 }
 
 async function readAsset(path: string, signal?: AbortSignal): Promise<Response> {
-  const res = await fetch(`/api${path}`, { headers: authHeaders(), cache: "no-store", signal });
+  const res = await apiFetch(`/api${path}`, { headers: authHeaders(), cache: "no-store", signal });
   if (res.ok) return res;
   const body = [401, 403, 404, 410].includes(res.status) ? null : await res.json().catch(() => null);
   checkAssetVisibility("read", res.status, body?.error);
@@ -2213,7 +2213,7 @@ async function get<T>(
   signalOrOpts?: AbortSignal | { signal?: AbortSignal; cache?: RequestCache },
 ): Promise<T> {
   const opts = signalOrOpts && "aborted" in signalOrOpts ? { signal: signalOrOpts } : signalOrOpts;
-  const res = await fetch(`/api${path}`, {
+  const res = await apiFetch(`/api${path}`, {
     headers: authHeaders(),
     ...(opts?.signal ? { signal: opts.signal } : {}),
     ...(opts?.cache ? { cache: opts.cache } : {}),
@@ -2232,7 +2232,7 @@ async function get<T>(
 }
 
 async function getTaskReport(path: string): Promise<TaskReport> {
-  const res = await fetch(`/api${path}`, { headers: authHeaders() });
+  const res = await apiFetch(`/api${path}`, { headers: authHeaders() });
   if (!res.ok) {
     let body: unknown;
     try {
@@ -2265,7 +2265,7 @@ async function getTaskReport(path: string): Promise<TaskReport> {
 }
 
 async function readDirectory(path: string, signal?: AbortSignal) {
-  const res = await fetch(`/api${path}`, { headers: authHeaders(), cache: "no-store", signal });
+  const res = await apiFetch(`/api${path}`, { headers: authHeaders(), cache: "no-store", signal });
   if (res.status === 401 || res.status === 403) throw new AssetUnavailableError("当前账号无权查看这个文件目录。", "directory");
   if (res.status === 404 || res.status === 410) throw new AssetUnavailableError("该文件目录已不可用。", "directory");
   if (!res.ok) {
@@ -2289,7 +2289,7 @@ function directoryQuery(page: SharedAssetQuery) {
 }
 
 async function writeAsset<T = SavedAsset>(path: string, method: "POST" | "PATCH" | "DELETE", headers: Record<string, string>, body?: File | string) {
-  const res = await fetch(`/api${path}`, { method, headers: { ...authHeaders(), ...headers }, body });
+  const res = await apiFetch(`/api${path}`, { method, headers: { ...authHeaders(), ...headers }, body });
   if (!res.ok) {
     const problem = await res.json().catch(() => null);
     checkAssetVisibility("write", res.status, problem?.error);
@@ -2364,7 +2364,7 @@ async function responseErrorDetail(res: Response): Promise<string> {
 
 /** Fetch an authenticated binary and trigger a local browser download. */
 export async function downloadAuthenticatedFile(path: string, fallbackFilename: string): Promise<void> {
-  const res = await fetch(`/api${path}`, { headers: authHeaders() });
+  const res = await apiFetch(`/api${path}`, { headers: authHeaders() });
   if (!res.ok) throw new Error(await responseErrorDetail(res));
   return saveFileResponse(res, fallbackFilename);
 }
@@ -2477,6 +2477,47 @@ function authHeaders(): Record<string, string> {
   return t ? { Authorization: `Bearer ${t}` } : {};
 }
 
+const sessionExpiredListeners = new Set<() => void>();
+export function onSessionExpired(listener: () => void): () => void {
+  sessionExpiredListeners.add(listener);
+  return () => { sessionExpiredListeners.delete(listener); };
+}
+
+let sessionCheck: { token: string; done: Promise<void> } | undefined;
+
+async function confirmSessionExpiry(token: string): Promise<void> {
+  // 修改账号时密码错误也会返回 401。只让身份接口确认会话失效，保留原请求的响应和错误提示。
+  try {
+    const me = await fetch("/api/auth/me", {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: "no-store",
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (me.status !== 401 || getLocalToken() !== token) return;
+    for (const listener of sessionExpiredListeners) listener();
+  } catch {
+    // 网络中断或超时不能证明会话失效。下一次 401 可重新检查。
+  }
+}
+
+/** 管理页的 JSON、上传和下载共用。并发失败共用一次检查，绝不重放业务请求。 */
+export async function apiFetch(url: string, init: RequestInit): Promise<Response> {
+  const response = await fetch(url, init);
+  if (response.status !== 401 || !sessionExpiredListeners.size ||
+      /^\/api\/auth\/(?:login|logout|bootstrap|status)(?:[?#]|$)/.test(url)) return response;
+  const token = getLocalToken();
+  if (!isUserSessionToken(token) || new Headers(init.headers).get("authorization") !== `Bearer ${token}`) return response;
+  if (url === "/api/auth/me") {
+    for (const listener of sessionExpiredListeners) listener();
+  } else if (sessionCheck?.token !== token) {
+    const done = confirmSessionExpiry(token).finally(() => {
+      if (sessionCheck?.done === done) sessionCheck = undefined;
+    });
+    sessionCheck = { token, done };
+  }
+  return response;
+}
+
 export interface AuthStatus {
   auth_required: boolean;
   has_users: boolean;
@@ -2523,7 +2564,7 @@ async function send<T>(method: string, path: string, body?: unknown, signal?: Ab
     headers["content-type"] = "application/json";
     payload = JSON.stringify(body);
   }
-  const res = await fetch(`/api${path}`, { method, headers, body: payload, signal });
+  const res = await apiFetch(`/api${path}`, { method, headers, body: payload, signal });
   if (!res.ok) {
     let errorBody: ApiErrorBody | null = null;
     try {
@@ -2986,12 +3027,12 @@ export const api = {
     get<ProjectFindingsSummary>(`/projects/${projectId}/findings/summary${qs({ ...opts })}`),
   finding: (id: string) => get<FindingDetail>(`/findings/${id}`),
   findingCandidates: async (id: string, cursor?: string | null, signal?: AbortSignal): Promise<FindingCandidatePage> => {
-    const response = await fetch(`/api/findings/${encodeURIComponent(id)}/candidates${qs({ cursor })}`, { headers: authHeaders(), signal });
+    const response = await apiFetch(`/api/findings/${encodeURIComponent(id)}/candidates${qs({ cursor })}`, { headers: authHeaders(), signal });
     if (!response.ok) throw Object.assign(new Error("候选读取失败"), { status: response.status });
     return response.json() as Promise<FindingCandidatePage>;
   },
   findingLexicalSearch: async (id: string, cursor?: string | null, signal?: AbortSignal): Promise<FindingLexicalSearchResult> => {
-    const response = await fetch(`/api/findings/${encodeURIComponent(id)}/lexical-search${qs({ cursor })}`, { headers: authHeaders(), signal });
+    const response = await apiFetch(`/api/findings/${encodeURIComponent(id)}/lexical-search${qs({ cursor })}`, { headers: authHeaders(), signal });
     if (!response.ok) throw Object.assign(new Error("词法检索读取失败"), { status: response.status });
     return response.json() as Promise<FindingLexicalSearchResult>;
   },
@@ -3197,7 +3238,7 @@ export const api = {
   listPlatformExports: () => get<DataExportRow[]>(`/platform/exports`),
   getExport: (id: string) => get<DataExportRow>(`/exports/${id}`),
   downloadExport: async (id: string): Promise<void> => {
-    const res = await fetch(`/api/exports/${id}/download`, { headers: authHeaders(), cache: "no-store" });
+    const res = await apiFetch(`/api/exports/${id}/download`, { headers: authHeaders(), cache: "no-store" });
     if (res.status === 403) throw new Error("当前账号无权下载该数据包。");
     if (res.status === 410) throw new Error("数据包已过期，请重新导出。");
     if (res.status === 409) {
@@ -3211,7 +3252,7 @@ export const api = {
   deleteExport: (id: string) => send<{ ok: boolean }>("DELETE", `/exports/${id}`),
   /** 上传 .deepsonarpack（raw body） */
   uploadImport: async (file: Blob): Promise<DataImportRow> => {
-    const res = await fetch(`/api/imports`, {
+    const res = await apiFetch(`/api/imports`, {
       method: "POST",
       headers: {
         ...authHeaders(),
