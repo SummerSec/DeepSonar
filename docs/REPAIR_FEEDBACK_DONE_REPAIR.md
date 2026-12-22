@@ -1,7 +1,7 @@
 # `mark_job_done` 持久修正回执（#776 B）
 
-> 状态：**as-built（#776 B/C、#874 受治理恢复 v1、#923、#1082、#1518）**。工程验收以 GitHub Actions 对应测试套件为准；真实模型理解与恢复质量未评测。
-> 同步日期：2026-11-19
+> 状态：**as-built（#776 B/C、#874 受治理恢复 v1、#923、#1082、#1518、#1750）**。工程验收以 GitHub Actions 对应测试套件为准；真实模型理解与恢复质量未评测。
+> 同步日期：2026-12-22
 
 `mark_job_done` 持久修正回执机制仅覆盖完成提案链路，复用现有 Control HTTP、语义 `events`、Job/Attempt 与效果边界：不引入第二执行通道，不新增数据表或 schema bump，也不自动重跑 Job。前置冻结矩阵见 #776 A 设计，C0/C1 的限定扩展见下文，整体收口范围见[验收矩阵](REPAIR_FEEDBACK_ACCEPTANCE.md)。
 
@@ -118,6 +118,7 @@
 
 - **负回执与恢复根**：`COMPLETION_EFFECT_UNKNOWN` / `REPAIR_USAGE_UNKNOWN` 在原 Job 锁事务内保留负回执并追加恢复事实；原 key 重放继续返回原拒绝，不改成功也不重复扣减修正额度。恢复根身份不取自客户端 key，而是绑定原 project / Canvas / Job / Attempt 与冻结快照；宿主状态仅写 `events` / `event_dedup`，Canvas recovery 节点属于可重建、只读、脱敏投影。Job-only 回执事务不直接修改可能隐式锁 Canvas 的节点，投影由 Canvas-first 恢复泵 / application 异步刷新。
 - **在途模型请求不误判为未知效果（#1518）**：活跃且未取消 Attempt 自身的在途 `gateway_model_request`（`effect_pending`，含修复窗口内带 `repair_receipt_ref` 的在途请求）不属于未知外部效果。若无其他阻塞效果或未知修正用量，`mark_job_done` 返回 `transient_retryable` 的 `COMPLETION_GATEWAY_REQUEST_INFLIGHT`（不写负回执、不创建恢复根，待落账后以原 key 与 revision 重试）。已有恢复根时，`readCompletionRecoveryEvidence` 仅对 `unknown` 与非活跃排除的 `effect_pending` 计算 `blocking.pending` 与 `effects_sha256`，防止并发子请求反复刷新哈希并撤回待启动的恢复 Hub。
+- **平台未决阻塞停止完成门催促（#1750）**：Pi 与 DSH 共用的完成门催促路径在扣减催促次数、发送催促消息或恢复会话前，调用 Scheduler 注入的只读催促决策（[完成门催促守卫](../apps/scheduler/src/completion-nudge-guard.ts)，复用[完成执行态](../apps/scheduler/src/domains/platform-api/completion-state.ts)与 `readCompletionRecovery`），并在异步返回后复核本地完成门。当阻塞为 `effects_require_reconciliation` 或已持久化 `completion_recovery` 处于 `needed` / `stop_requested` / `closed` 时停止催促，记录脱敏 `COMPLETION_NUDGE_SKIPPED` 诊断，不发催促消息、不恢复会话、不扣次数；对账解除阻塞进入 `awaiting_completion`、真正尚未提交完成或普通模型可修正拒绝时继续按原规则催促。完成门、原回执与未知效果禁止重放语义保持不变。
 
 ### 恢复 Hub 授权与协议分支
 
@@ -151,6 +152,8 @@ recovery: {
 ### 工程测试入口
 
 - `pnpm ci:unit:completion-recovery`
+- `pnpm ci:unit:runtime-sandbox`
+- `pnpm ci:unit:executor-real`
 - `pnpm ci:integration:completion-recovery`
 - `pnpm ci:integration:platform-api`
 
