@@ -436,6 +436,8 @@ export interface CanvasDelta {
   active_count: CanvasLifecycleRollup["active_count"];
   execution_active_count?: number;
   pending_count?: number;
+  /** 仅当画布存在至少 1 项 jobs.status='running' 的工作时为 true；缺失时保留未知。 */
+  has_running_job?: boolean;
   execution_state?: TaskExecutionState;
   job_count: CanvasLifecycleRollup["job_count"];
   started_at: CanvasLifecycleRollup["started_at"];
@@ -639,6 +641,8 @@ export type CanvasLifecycle = CanvasLifecycleRollup & {
   /** Execution pause drain count; pending Jobs are counted separately. */
   execution_active_count: number;
   pending_count: number;
+  /** 画布是否存在至少 1 项 status='running' 的工作；缺值时按未知处理，不得误作 false。 */
+  has_running_job?: boolean;
   execution_state: TaskExecutionState;
   /** 画布上累计 Job 数量。 */
   job_count: number;
@@ -663,6 +667,8 @@ export type CanvasSummary = CanvasLifecycleRollup & {
   active_count: number;
   execution_active_count: number;
   pending_count: number;
+  /** 画布是否存在至少 1 项 status='running' 的工作；缺值时按未知处理，不得误作 false。 */
+  has_running_job?: boolean;
   execution_state: TaskExecutionState;
   /** 当前根节点/报告阶段，避免列表从 last_job_status 推断任务终态。 */
   root_status: string | null;
@@ -2220,13 +2226,18 @@ async function get<T>(
   });
   if (!res.ok) {
     let detail = "";
+    let errorCode: string | null = null;
     try {
       const err = (await res.json()) as { error?: string; message?: string; error_code?: string };
+      errorCode = typeof err.error_code === "string" ? err.error_code : null;
       detail = [err.error_code, err.error ?? err.message].filter(Boolean).join(": ");
     } catch {
       /* ignore non-JSON error body */
     }
-    throw new Error(detail ? `${path} -> ${res.status}: ${detail}` : `${path} -> ${res.status}`);
+    throw Object.assign(
+      new Error(detail ? `${path} -> ${res.status}: ${detail}` : `${path} -> ${res.status}`),
+      { status: res.status, errorCode },
+    );
   }
   return res.json() as Promise<T>;
 }
