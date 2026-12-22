@@ -31,7 +31,6 @@ export interface TrafficCaptureSessionItem {
   records_captured: number;
   records_dropped: number;
   bytes_captured: number;
-  bytes_limit: number;
   alert_code: string | null;
   alert_message: string | null;
   started_at: string;
@@ -151,13 +150,20 @@ export interface TrafficSearchWindowMeta {
 
 export interface TrafficQueryResponse {
   items: TrafficEvidenceRecord[];
-  total: number;
+  total: number | null;
   has_more: boolean;
   next_cursor?: string | null;
   capture_state: "observed" | "no_traffic_observed" | "not_attached" | "incomplete" | "failed";
   sessions: TrafficCaptureSessionItem[];
   facets?: TrafficQueryFacets;
   search_window?: TrafficSearchWindowMeta;
+}
+
+export interface TrafficFacetsResponse {
+  total: number;
+  capture_state: TrafficQueryResponse["capture_state"];
+  sessions: TrafficCaptureSessionItem[];
+  facets: TrafficQueryFacets;
 }
 
 export interface TrafficRawPayloadResponse {
@@ -182,10 +188,18 @@ export interface TrafficAuditPolicyDto {
     upstream_proxy?: string | null;
   };
   retention_days: number;
-  max_bytes_per_attempt: number;
-  max_bytes_per_project: number;
+  retention_days_override: number | null;
+  global_retention_days: number;
+  retention_days_source: "project" | "global";
   updated_by: string | null;
   updated_at: string | null;
+}
+
+export interface TrafficAuditPolicyPatch {
+  enabled?: boolean;
+  allow_tls_decryption?: boolean;
+  authorized_scope?: TrafficAuditPolicyDto["authorized_scope"];
+  retention_days?: number | null;
 }
 
 export interface TrafficQueryParams {
@@ -229,6 +243,8 @@ export interface TrafficQueryParams {
   limit?: number;
   offset?: number;
   cursor?: string;
+  include_facets?: boolean;
+  include_total?: boolean;
 }
 
 export const CAPTURE_STATE_COPY: Record<
@@ -238,7 +254,7 @@ export const CAPTURE_STATE_COPY: Record<
   observed: { label: "已采集流量证据", hint: "以下展示当前权限范围内已留存的网络记录。", tone: "ok" },
   no_traffic_observed: { label: "未观察到流量", hint: "审计已接入，当前范围内没有记录到出站连接。", tone: "neutral" },
   not_attached: { label: "未接入流量采集", hint: "该项目未开启流量审计，或该运行关闭了出网；空列表不代表零出站流量。", tone: "warn" },
-  incomplete: { label: "采集不完整", hint: "存在截断、丢弃、重启或存储上限触发，部分原文未留存。", tone: "warn" },
+  incomplete: { label: "采集不完整", hint: "存在截断、丢弃或采集重启，部分原文未留存。", tone: "warn" },
   failed: { label: "采集失败", hint: "采集会话出现失败，当前记录不可视为完整流量账。", tone: "danger" },
 };
 
@@ -392,13 +408,17 @@ export function mergeTrafficQueryPage(
   const nextCursor = nextPage.items.length > 0 && nextPage.has_more && nextPage.next_cursor
     ? nextPage.next_cursor
     : null;
-  const total = nextPage.items.length === 0 && nextPage.total === 0 && previous.items.length > 0
+  const total = nextPage.total === null
     ? previous.total
-    : nextPage.total;
+    : nextPage.items.length === 0 && nextPage.total === 0 && previous.items.length > 0
+      ? previous.total
+      : nextPage.total;
+  const sessions = nextPage.sessions.length > 0 ? nextPage.sessions : previous.sessions;
   return {
     ...nextPage,
     items: mergedItems,
     total,
+    sessions,
     has_more: Boolean(nextCursor),
     next_cursor: nextCursor,
     facets: nextPage.facets ?? previous.facets,
@@ -426,6 +446,35 @@ export function buildTrafficListEndpoint(
   if (scope === "task") return `/canvases/${encodeURIComponent(ids.canvasId ?? "")}/traffic${suffix}`;
   if (scope === "project") return `/projects/${encodeURIComponent(ids.projectId ?? "")}/traffic${suffix}`;
   return `/traffic-audit${suffix}`;
+}
+
+const FACETS_EXCLUDED_KEYS = new Set(["limit", "offset", "cursor", "sort_dir", "include_facets", "include_total"]);
+
+export function buildTrafficFacetsEndpoint(
+  scope: "task" | "project" | "global",
+  ids: { projectId?: string; canvasId?: string },
+  params: TrafficQueryParams,
+): string {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (FACETS_EXCLUDED_KEYS.has(k)) continue;
+    if (v !== undefined && v !== null && String(v).trim() !== "") {
+      qs.set(k, String(v).trim());
+    }
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  if (scope === "task") return `/canvases/${encodeURIComponent(ids.canvasId ?? "")}/traffic/facets${suffix}`;
+  if (scope === "project") return `/projects/${encodeURIComponent(ids.projectId ?? "")}/traffic/facets${suffix}`;
+  return `/traffic-audit/facets${suffix}`;
+}
+
+export type TrafficDownloadPart = "envelope" | "request" | "response";
+
+export function buildTrafficDownloadEndpoint(
+  evidenceId: string,
+  part: TrafficDownloadPart = "envelope",
+): string {
+  return `/traffic-audit/${encodeURIComponent(evidenceId)}/download?part=${encodeURIComponent(part)}`;
 }
 
 async function trafficFetch<T>(path: string, init?: RequestInit): Promise<T> {
@@ -464,12 +513,15 @@ export function decodeBase64Payload(base64: string | null | undefined): { text: 
       return { text: bytes.length > 256 ? `${hex} … (+${bytes.length - 256} bytes)` : hex, isBinary: true, byteLength: bytes.length };
     }
     const decoded = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-    try {
-      const parsed = JSON.parse(decoded);
-      return { text: JSON.stringify(parsed, null, 2), isBinary: false, byteLength: bytes.length };
-    } catch {
-      return { text: decoded, isBinary: false, byteLength: bytes.length };
+    if (bytes.length <= 256 * 1024) {
+      try {
+        const parsed = JSON.parse(decoded);
+        return { text: JSON.stringify(parsed, null, 2), isBinary: false, byteLength: bytes.length };
+      } catch {
+        return { text: decoded, isBinary: false, byteLength: bytes.length };
+      }
     }
+    return { text: decoded, isBinary: false, byteLength: bytes.length };
   } catch {
     return { text: base64, isBinary: false, byteLength: base64.length };
   }
@@ -478,18 +530,57 @@ export function decodeBase64Payload(base64: string | null | undefined): { text: 
 export function formatBytesCompact(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
 }
 
 export const trafficAuditApi = {
-  list(scope: "task" | "project" | "global", ids: { projectId?: string; canvasId?: string }, params: TrafficQueryParams): Promise<TrafficQueryResponse> {
-    return trafficFetch<TrafficQueryResponse>(buildTrafficListEndpoint(scope, ids, params));
+  list(
+    scope: "task" | "project" | "global",
+    ids: { projectId?: string; canvasId?: string },
+    params: TrafficQueryParams,
+    signal?: AbortSignal,
+  ): Promise<TrafficQueryResponse> {
+    return trafficFetch<TrafficQueryResponse>(buildTrafficListEndpoint(scope, ids, params), { signal });
   },
-  detail(evidenceId: string): Promise<TrafficEvidenceRecord> {
-    return trafficFetch<TrafficEvidenceRecord>(`/traffic-audit/${encodeURIComponent(evidenceId)}`);
+  facets(
+    scope: "task" | "project" | "global",
+    ids: { projectId?: string; canvasId?: string },
+    params: TrafficQueryParams,
+    signal?: AbortSignal,
+  ): Promise<TrafficFacetsResponse> {
+    return trafficFetch<TrafficFacetsResponse>(buildTrafficFacetsEndpoint(scope, ids, params), { signal });
   },
-  raw(evidenceId: string): Promise<TrafficRawPayloadResponse> {
-    return trafficFetch<TrafficRawPayloadResponse>(`/traffic-audit/${encodeURIComponent(evidenceId)}/raw`);
+  detail(evidenceId: string, signal?: AbortSignal): Promise<TrafficEvidenceRecord> {
+    return trafficFetch<TrafficEvidenceRecord>(`/traffic-audit/${encodeURIComponent(evidenceId)}`, { signal });
+  },
+  raw(evidenceId: string, signal?: AbortSignal): Promise<TrafficRawPayloadResponse> {
+    return trafficFetch<TrafficRawPayloadResponse>(`/traffic-audit/${encodeURIComponent(evidenceId)}/raw`, { signal });
+  },
+  async download(evidenceId: string, part: TrafficDownloadPart = "envelope"): Promise<void> {
+    const token = getLocalToken();
+    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+    const path = buildTrafficDownloadEndpoint(evidenceId, part);
+    const res = await fetch(`/api${path}`, { headers });
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const err = (await res.json()) as { error?: string; error_code?: string };
+        detail = [err.error_code, err.error].filter(Boolean).join(": ") || detail;
+      } catch {
+        // ignore non-json error body
+      }
+      throw new Error(detail);
+    }
+    const blob = await res.blob();
+    const ext = part === "envelope" ? "json" : "bin";
+    const filename = `traffic-evidence-${evidenceId.slice(0, 8)}-${part}.${ext}`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
   },
   deleteEvidence(evidenceId: string, reason: string): Promise<{ id: string; capture_status: string; blob_deleted: boolean }> {
     return trafficFetch(`/traffic-audit/${encodeURIComponent(evidenceId)}`, {
@@ -500,7 +591,7 @@ export const trafficAuditApi = {
   getPolicy(projectId: string): Promise<TrafficAuditPolicyDto> {
     return trafficFetch<TrafficAuditPolicyDto>(`/projects/${encodeURIComponent(projectId)}/traffic-audit-policy`);
   },
-  updatePolicy(projectId: string, body: Partial<TrafficAuditPolicyDto>): Promise<TrafficAuditPolicyDto> {
+  updatePolicy(projectId: string, body: TrafficAuditPolicyPatch): Promise<TrafficAuditPolicyDto> {
     return trafficFetch<TrafficAuditPolicyDto>(`/projects/${encodeURIComponent(projectId)}/traffic-audit-policy`, {
       method: "PATCH",
       body: JSON.stringify(body),

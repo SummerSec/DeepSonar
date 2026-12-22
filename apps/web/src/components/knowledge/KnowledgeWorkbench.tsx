@@ -43,6 +43,28 @@ function shortRef(value: string | null | undefined): string {
   return value ? `${value.slice(0, 8)}…` : "—";
 }
 
+function isAbortError(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && (error as { name?: string }).name === "AbortError");
+}
+
+function mergeCatalogItems(
+  scope: "project" | "global",
+  current: readonly KnowledgeCatalogItem[],
+  incoming: readonly KnowledgeCatalogItem[],
+): KnowledgeCatalogItem[] {
+  const keyOf = (row: KnowledgeCatalogItem) => (scope === "global" ? `${row.project_id}:${row.id}` : row.id);
+  const seen = new Set(current.map(keyOf));
+  const merged = [...current];
+  for (const row of incoming) {
+    const key = keyOf(row);
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(row);
+    }
+  }
+  return merged;
+}
+
 export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps) {
   const [params, setParams] = useSearchParams();
   const { me } = useAuth();
@@ -82,13 +104,26 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
   const [kind, setKind] = useState("");
   const [status, setStatus] = useState("");
   const [query, setQuery] = useState("");
-  const [offset, setOffset] = useState(0);
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [pageSize, setPageSize] = useState(20);
 
   const [items, setItems] = useState<KnowledgeCatalogItem[]>([]);
   const [nextOffset, setNextOffset] = useState<number | null>(null);
   const [listLoading, setListLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const listEpochRef = useRef(0);
+  const loadMoreControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (query === "") {
+      setDebouncedQuery("");
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedQuery(query), 220);
+    return () => window.clearTimeout(timer);
+  }, [query]);
 
   const [detail, setDetail] = useState<KnowledgeDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -146,43 +181,98 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
   useEffect(() => {
     if (!canRead) return;
     if (scope === "project" && !projectId) return;
+    const controller = new AbortController();
     let active = true;
+    loadMoreControllerRef.current?.abort();
+    loadMoreControllerRef.current = null;
+    const epoch = listEpochRef.current + 1;
+    listEpochRef.current = epoch;
     setListLoading(true);
+    setLoadingMore(false);
     setListError(null);
+    setLoadMoreError(null);
     const req = scope === "global"
       ? projectKnowledgeApi.listGlobal({
           project_id: projectFilter || undefined,
           kind: kind || undefined,
           status: status || undefined,
-          query: query || undefined,
+          query: debouncedQuery || undefined,
           sort,
           order,
-          offset,
+          offset: 0,
           limit: pageSize,
-        })
+        }, controller.signal)
       : projectKnowledgeApi.list(projectId!, {
           kind: kind || undefined,
           status: status || undefined,
-          query: query || undefined,
+          query: debouncedQuery || undefined,
           sort,
           order,
-          offset,
+          offset: 0,
           limit: pageSize,
-        });
+        }, controller.signal);
     req
       .then((result) => {
-        if (!active) return;
+        if (!active || controller.signal.aborted || listEpochRef.current !== epoch) return;
         setItems(result.items);
         setNextOffset(result.next_offset);
         setListLoading(false);
       })
       .catch((error) => {
-        if (!active) return;
+        if (!active || controller.signal.aborted || isAbortError(error) || listEpochRef.current !== epoch) return;
         setListError(formatKnowledgeError(error));
         setListLoading(false);
       });
-    return () => { active = false; };
-  }, [scope, projectId, canRead, projectFilter, kind, status, query, sort, order, offset, pageSize, refresh, listRefresh]);
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [scope, projectId, canRead, projectFilter, kind, status, debouncedQuery, sort, order, pageSize, refresh, listRefresh]);
+
+  const loadMoreItems = useCallback(() => {
+    if (!canRead || nextOffset === null || listLoading || loadingMore) return;
+    if (scope === "project" && !projectId) return;
+    const epoch = listEpochRef.current;
+    loadMoreControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadMoreControllerRef.current = controller;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    const req = scope === "global"
+      ? projectKnowledgeApi.listGlobal({
+          project_id: projectFilter || undefined,
+          kind: kind || undefined,
+          status: status || undefined,
+          query: debouncedQuery || undefined,
+          sort,
+          order,
+          offset: nextOffset,
+          limit: pageSize,
+        }, controller.signal)
+      : projectKnowledgeApi.list(projectId!, {
+          kind: kind || undefined,
+          status: status || undefined,
+          query: debouncedQuery || undefined,
+          sort,
+          order,
+          offset: nextOffset,
+          limit: pageSize,
+        }, controller.signal);
+    req
+      .then((result) => {
+        if (controller.signal.aborted || listEpochRef.current !== epoch) return;
+        setItems((current) => mergeCatalogItems(scope, current, result.items));
+        setNextOffset(result.items.length > 0 ? result.next_offset : null);
+      })
+      .catch((error) => {
+        if (controller.signal.aborted || isAbortError(error) || listEpochRef.current !== epoch) return;
+        setLoadMoreError(formatKnowledgeError(error));
+      })
+      .finally(() => {
+        if (loadMoreControllerRef.current === controller) loadMoreControllerRef.current = null;
+        if (!controller.signal.aborted && listEpochRef.current === epoch) setLoadingMore(false);
+      });
+  }, [canRead, debouncedQuery, kind, listLoading, loadingMore, nextOffset, order, pageSize, projectFilter, projectId, scope, sort, status]);
 
   useEffect(() => {
     if (!canRead || !selectedProjectId || !selectedItemId) {
@@ -201,14 +291,15 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
       setVersionId(null);
       versionIdRef.current = null;
     }
+    const controller = new AbortController();
     let active = true;
     setDetailError(null);
     setDetailLoading(true);
     setVersion(null);
     setVersions([]);
-    projectKnowledgeApi.detail(selectedProjectId, selectedItemId)
+    projectKnowledgeApi.detail(selectedProjectId, selectedItemId, controller.signal)
       .then(async (result) => {
-        if (!active) return;
+        if (!active || controller.signal.aborted) return;
         setDetail(result);
         setVersions(result.versions);
         rememberUsage(result.versions);
@@ -221,19 +312,22 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
           return;
         }
         try {
-          await projectKnowledgeApi.version(selectedProjectId, selectedItemId, wanted);
-          setVersionId(wanted);
+          await projectKnowledgeApi.version(selectedProjectId, selectedItemId, wanted, controller.signal);
+          if (active && !controller.signal.aborted) setVersionId(wanted);
         } catch {
-          setVersionId(fallback);
+          if (active && !controller.signal.aborted) setVersionId(fallback);
         }
       })
       .catch((error) => {
-        if (!active) return;
+        if (!active || controller.signal.aborted || isAbortError(error)) return;
         setDetail(null);
         setDetailError(formatKnowledgeError(error));
         setDetailLoading(false);
       });
-    return () => { active = false; };
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, [selectedProjectId, selectedItemId, canRead, refresh]);
 
   useEffect(() => {
@@ -246,24 +340,28 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
       setGrants([]);
       return;
     }
+    const controller = new AbortController();
     let active = true;
     setDetailError(null);
-    projectKnowledgeApi.version(selectedProjectId, selectedItemId, versionId)
+    projectKnowledgeApi.version(selectedProjectId, selectedItemId, versionId, controller.signal)
       .then((detailVersion) => {
-        if (!active) return;
+        if (!active || controller.signal.aborted) return;
         setVersion(detailVersion);
         if (detailVersion.item.kind === "skill" && typeof projectKnowledgeApi.grants === "function") {
           projectKnowledgeApi.grants(selectedProjectId, selectedItemId, versionId)
-            .then((versionGrants) => { if (active) setGrants(versionGrants); })
-            .catch(() => { if (active) setGrants([]); });
+            .then((versionGrants) => { if (active && !controller.signal.aborted) setGrants(versionGrants); })
+            .catch(() => { if (active && !controller.signal.aborted) setGrants([]); });
         } else {
           setGrants([]);
         }
       })
       .catch((error) => {
-        if (active) setDetailError(formatKnowledgeError(error));
+        if (active && !controller.signal.aborted && !isAbortError(error)) setDetailError(formatKnowledgeError(error));
       });
-    return () => { active = false; };
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, [selectedProjectId, selectedItemId, versionId, canRead, refresh]);
 
   useEffect(() => {
@@ -436,7 +534,6 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
   }
 
   const setSort = (nextSort: KnowledgeListSort) => {
-    setOffset(0);
     setParams((current) => {
       const next = new URLSearchParams(current);
       if (nextSort === "updated") next.delete("sort");
@@ -447,7 +544,6 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
 
   const toggleOrder = () => {
     const nextOrder: KnowledgeListOrder = order === "desc" ? "asc" : "desc";
-    setOffset(0);
     setParams((current) => {
       const next = new URLSearchParams(current);
       if (nextOrder === "desc") next.delete("order");
@@ -467,10 +563,10 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
 
   const clearFilters = () => {
     setQuery("");
+    setDebouncedQuery("");
     setKind("");
     setStatus("");
     if (scope === "global" && !actorProjectId) setProjectFilter("");
-    setOffset(0);
     setParams((current) => {
       const next = new URLSearchParams(current);
       next.delete("sort");
@@ -569,10 +665,10 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
     if (listLoading && items.length === 0) return "正在加载…";
     if (listError) return "读取失败";
     if (items.length === 0) return "当前显示 0 条";
-    if (offset > 0 || nextOffset !== null) {
-      return `第 ${offset + 1}–${offset + items.length} 条${nextOffset !== null ? "（有更多）" : ""}`;
+    if (nextOffset !== null) {
+      return `已载 ${items.length} 条（滚动加载更多）`;
     }
-    return `当前显示 ${items.length} 条`;
+    return `共 ${items.length} 条`;
   })();
 
   const catalogSection = (
@@ -587,14 +683,13 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
       order={order}
       onToggleOrder={toggleOrder}
       loading={listLoading}
+      loadingMore={loadingMore}
       error={listError}
-      offset={offset}
-      pageSize={pageSize}
+      loadMoreError={loadMoreError}
       nextOffset={nextOffset}
       hasActiveFilters={hasActiveFilters}
       onOpenItem={openItem}
-      onPrevPage={() => setOffset(Math.max(0, offset - pageSize))}
-      onNextPage={() => setOffset(nextOffset ?? offset)}
+      onLoadMore={loadMoreItems}
       onRetry={() => setRefresh((value) => value + 1)}
       onClearFilters={hasActiveFilters ? clearFilters : undefined}
     />
@@ -714,19 +809,19 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
           showProjectFilter={scope === "global" && !actorProjectId}
           projectOptions={projectOptions}
           projectFilter={projectFilter}
-          onChangeProjectFilter={(value) => { setProjectFilter(value); setOffset(0); }}
+          onChangeProjectFilter={(value) => setProjectFilter(value)}
           query={query}
-          onChangeQuery={(value) => { setQuery(value); setOffset(0); }}
+          onChangeQuery={(value) => setQuery(value)}
           kind={kind}
-          onChangeKind={(value) => { setKind(value); setOffset(0); }}
+          onChangeKind={(value) => setKind(value)}
           status={status}
-          onChangeStatus={(value) => { setStatus(value); setOffset(0); }}
+          onChangeStatus={(value) => setStatus(value)}
           sort={sort}
           onChangeSort={setSort}
           order={order}
           onToggleOrder={toggleOrder}
           pageSize={pageSize}
-          onChangePageSize={(value) => { setPageSize(value); setOffset(0); }}
+          onChangePageSize={(value) => setPageSize(value)}
           summary={filterSummary}
           onClear={hasActiveFilters ? clearFilters : undefined}
         />

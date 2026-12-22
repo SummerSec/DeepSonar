@@ -11,7 +11,8 @@ import {
   TriangleAlert,
 } from "kubai-icons-react";
 import { ArrowDown, ArrowUp, Search } from "kubai-icons-react/line";
-import type { RefObject } from "react";
+import { useCallback, useState, type MutableRefObject, type RefObject } from "react";
+import { useInfiniteScrollTrigger } from "../../hooks/useInfiniteScrollTrigger";
 import {
   eligibilityHint,
   knowledgeKindLabel,
@@ -35,14 +36,13 @@ export interface KnowledgeCatalogListProps {
   order: KnowledgeListOrder;
   onToggleOrder: () => void;
   loading: boolean;
+  loadingMore: boolean;
   error: string | null;
-  offset: number;
-  pageSize: number;
+  loadMoreError: string | null;
   nextOffset: number | null;
   hasActiveFilters: boolean;
   onOpenItem: (item: KnowledgeCatalogItem) => void;
-  onPrevPage: () => void;
-  onNextPage: () => void;
+  onLoadMore: () => void;
   onRetry: () => void;
   onClearFilters?: () => void;
 }
@@ -69,20 +69,27 @@ export function KnowledgeCatalogList({
   order,
   onToggleOrder,
   loading,
+  loadingMore,
   error,
-  offset,
-  pageSize,
+  loadMoreError,
   nextOffset,
   hasActiveFilters,
   onOpenItem,
-  onPrevPage,
-  onNextPage,
+  onLoadMore,
   onRetry,
   onClearFilters,
 }: KnowledgeCatalogListProps) {
-  const showPager = offset > 0 || nextOffset !== null;
-  const rangeStart = items.length > 0 ? offset + 1 : 0;
-  const rangeEnd = offset + items.length;
+  const [scrollerEl, setScrollerEl] = useState<HTMLDivElement | null>(null);
+  const attachScroller = useCallback((node: HTMLDivElement | null) => {
+    (scrollerRef as MutableRefObject<HTMLDivElement | null>).current = node;
+    setScrollerEl(node);
+  }, [scrollerRef]);
+
+  const loadMoreSentinelRef = useInfiniteScrollTrigger({
+    enabled: Boolean(nextOffset !== null && !loading && !loadingMore && !loadMoreError),
+    onLoadMore,
+    root: scrollerEl,
+  });
 
   return (
     <section
@@ -104,7 +111,7 @@ export function KnowledgeCatalogList({
         </button>
       </div>
 
-      <div ref={scrollerRef} data-knowledge-scroller="true" className="kb-catalog-scroll">
+      <div ref={attachScroller} data-knowledge-scroller="true" className="kb-catalog-scroll">
         {error && (
           <div className="p-3">
             <div role="alert" className="ds-inline-alert justify-between">
@@ -303,31 +310,31 @@ export function KnowledgeCatalogList({
             </button>
           );
         })}
-      </div>
 
-      {showPager && (
-        <div className="kb-catalog-pager">
-          <button
-            type="button"
-            className="kb-btn is-compact"
-            disabled={offset === 0}
-            onClick={onPrevPage}
-          >
-            上一页
-          </button>
-          <span className="kb-pager-meta">
-            {items.length > 0 ? `第 ${rangeStart}–${rangeEnd} 条` : `每页 ${pageSize} 条`}
-          </span>
-          <button
-            type="button"
-            className="kb-btn is-compact"
-            disabled={nextOffset === null}
-            onClick={onNextPage}
-          >
-            下一页
-          </button>
-        </div>
-      )}
+        {loadMoreError && (
+          <div className="p-3">
+            <div role="alert" className="ds-inline-alert justify-between">
+              <span>加载更多失败：{loadMoreError}</span>
+              <button type="button" onClick={onLoadMore} className="shrink-0 underline">
+                重试
+              </button>
+            </div>
+          </div>
+        )}
+
+        {nextOffset !== null && items.length > 0 && (
+          <div ref={loadMoreSentinelRef} data-infinite-sentinel="knowledge" className="kb-catalog-pager justify-center">
+            <button
+              type="button"
+              className="kb-btn is-compact"
+              disabled={loadingMore}
+              onClick={onLoadMore}
+            >
+              {loadingMore ? "加载中…" : `加载更多（已载 ${items.length} 条）`}
+            </button>
+          </div>
+        )}
+      </div>
     </section>
   );
 }

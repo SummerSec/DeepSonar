@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
+import { useInfiniteScrollTrigger } from "../hooks/useInfiniteScrollTrigger";
 import {
   CAPTURE_STATE_COPY,
   TRAFFIC_CAPTURE_STATUS_LABEL,
@@ -15,6 +16,7 @@ import {
   trafficAuditApi,
   trafficStatusBadgeTone,
   type TrafficEvidenceRecord,
+  type TrafficFacetsResponse,
   type TrafficQueryResponse,
   type TrafficRawPayloadResponse,
 } from "../traffic-audit-api";
@@ -73,6 +75,10 @@ function columnsForScope(scope: "task" | "project" | "global"): readonly TableCo
   ];
 }
 
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === "object" && (err as { name?: string }).name === "AbortError");
+}
+
 export interface TrafficAuditExplorerProps {
   scope: "task" | "project" | "global";
   projectId?: string;
@@ -96,19 +102,36 @@ export function TrafficAuditExplorer({
     [scopeSelection],
   );
   const [filter, setFilter] = useState<BurpFilterState>(INITIAL_BURP_FILTER);
+  const [debouncedQ, setDebouncedQ] = useState("");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [renderedSortDir, setRenderedSortDir] = useState<"asc" | "desc">("desc");
   const [refreshTick, setRefreshTick] = useState(0);
 
   const [data, setData] = useState<TrafficQueryResponse | null>(null);
+  const [facetsData, setFacetsData] = useState<TrafficFacetsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadedPages, setLoadedPages] = useState(1);
   const [error, setError] = useState<string | null>(null);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const queryEpochRef = useRef(0);
+  const loadMoreControllerRef = useRef<AbortController | null>(null);
   const nextCursorRef = useRef<string | null>(null);
   const baselineTotalRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (filter.q === "") {
+      setDebouncedQ("");
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedQ(filter.q), 220);
+    return () => window.clearTimeout(timer);
+  }, [filter.q]);
+
+  const effectiveFilter = useMemo(
+    () => (filter.q === debouncedQ ? filter : { ...filter, q: debouncedQ }),
+    [filter, debouncedQ],
+  );
 
   const detailPanelId = useId();
   const detailSectionRef = useRef<HTMLElement | null>(null);
@@ -182,17 +205,33 @@ export function TrafficAuditExplorer({
     () => buildTrafficQueryParams({
       scope,
       scopeSelection,
-      filter,
+      filter: effectiveFilter,
       staticExtensionsCsv: STATIC_EXTENSIONS_CSV,
       sortDir,
       limit: TRAFFIC_PAGE_SIZE,
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- scopeKey tracks deep scopeSelection changes
-    [scope, scopeKey, filter, sortDir],
+    [scope, scopeKey, effectiveFilter, sortDir],
+  );
+
+  const facetsQueryParams = useMemo(
+    () => buildTrafficQueryParams({
+      scope,
+      scopeSelection,
+      filter: effectiveFilter,
+      staticExtensionsCsv: STATIC_EXTENSIONS_CSV,
+      sortDir: "desc",
+      limit: TRAFFIC_PAGE_SIZE,
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- scopeKey tracks deep scopeSelection changes
+    [scope, scopeKey, effectiveFilter],
   );
 
   useEffect(() => {
+    const controller = new AbortController();
     let cancelled = false;
+    loadMoreControllerRef.current?.abort();
+    loadMoreControllerRef.current = null;
     const epoch = queryEpochRef.current + 1;
     queryEpochRef.current = epoch;
     nextCursorRef.current = null;
@@ -204,36 +243,73 @@ export function TrafficAuditExplorer({
     setLoadMoreError(null);
 
     trafficAuditApi
-      .list(scope, { projectId, canvasId }, listQueryParams)
+      .list(
+        scope,
+        { projectId, canvasId },
+        { ...listQueryParams, include_facets: false, include_total: false },
+        controller.signal,
+      )
       .then((res) => {
-        if (cancelled || queryEpochRef.current !== epoch) return;
+        if (cancelled || controller.signal.aborted || queryEpochRef.current !== epoch) return;
         nextCursorRef.current = res.has_more && res.next_cursor ? res.next_cursor : null;
-        baselineTotalRef.current = res.total;
+        if (res.total !== null) baselineTotalRef.current = res.total;
         setData(res);
         setRenderedSortDir(sortDir);
       })
       .catch((err) => {
-        if (cancelled || queryEpochRef.current !== epoch) return;
+        if (cancelled || controller.signal.aborted || isAbortError(err) || queryEpochRef.current !== epoch) return;
         setError(err instanceof Error ? err.message : String(err));
       })
       .finally(() => {
-        if (!cancelled && queryEpochRef.current === epoch) setLoading(false);
+        if (!cancelled && !controller.signal.aborted && queryEpochRef.current === epoch) setLoading(false);
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [scope, projectId, canvasId, listQueryParams, sortDir, refreshTick]);
+
+  // 独立异步加载分面、采集会话与精确总条数，避免阻塞首屏与翻页渲染
+  useEffect(() => {
+    const controller = new AbortController();
+    let cancelled = false;
+    setFacetsData(null);
+    trafficAuditApi
+      .facets(scope, { projectId, canvasId }, facetsQueryParams, controller.signal)
+      .then((res) => {
+        if (cancelled || controller.signal.aborted) return;
+        setFacetsData(res);
+        if (baselineTotalRef.current === null && typeof res.total === "number") {
+          baselineTotalRef.current = res.total;
+        }
+      })
+      .catch(() => {
+        // 分面请求失败或被取消时不打断已渲染的主列表
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [scope, projectId, canvasId, facetsQueryParams, refreshTick]);
 
   const loadMore = useCallback(() => {
     const cursor = nextCursorRef.current;
     if (!data?.has_more || !cursor || loading || loadingMore) return;
     const epoch = queryEpochRef.current;
+    loadMoreControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadMoreControllerRef.current = controller;
     setLoadingMore(true);
     setLoadMoreError(null);
     trafficAuditApi
-      .list(scope, { projectId, canvasId }, { ...listQueryParams, cursor })
+      .list(
+        scope,
+        { projectId, canvasId },
+        { ...listQueryParams, cursor, include_facets: false, include_total: false },
+        controller.signal,
+      )
       .then((nextPage) => {
-        if (queryEpochRef.current !== epoch) return;
+        if (controller.signal.aborted || queryEpochRef.current !== epoch) return;
         nextCursorRef.current = nextPage.items.length > 0 && nextPage.has_more && nextPage.next_cursor
           ? nextPage.next_cursor
           : null;
@@ -241,13 +317,26 @@ export function TrafficAuditExplorer({
         setData((current) => (current ? mergeTrafficQueryPage(current, nextPage) : nextPage));
       })
       .catch((err) => {
-        if (queryEpochRef.current !== epoch) return;
+        if (controller.signal.aborted || isAbortError(err) || queryEpochRef.current !== epoch) return;
         setLoadMoreError(err instanceof Error ? err.message : String(err));
       })
       .finally(() => {
-        if (queryEpochRef.current === epoch) setLoadingMore(false);
+        if (loadMoreControllerRef.current === controller) loadMoreControllerRef.current = null;
+        if (!controller.signal.aborted && queryEpochRef.current === epoch) setLoadingMore(false);
       });
   }, [canvasId, data?.has_more, listQueryParams, loading, loadingMore, projectId, scope]);
+
+  const canAutoLoadMore = Boolean(
+    data?.has_more
+    && nextCursorRef.current
+    && !loading
+    && !loadingMore
+    && !loadMoreError,
+  );
+  const loadMoreSentinelRef = useInfiniteScrollTrigger({
+    enabled: canAutoLoadMore,
+    onLoadMore: loadMore,
+  });
 
   useEffect(() => {
     if (!selectedId) {
@@ -257,6 +346,7 @@ export function TrafficAuditExplorer({
       setRawError(null);
       return;
     }
+    const controller = new AbortController();
     let cancelled = false;
     setDetail(null);
     setDetailLoading(true);
@@ -264,31 +354,34 @@ export function TrafficAuditExplorer({
     setRawError(null);
     setRawPayload(null);
     trafficAuditApi
-      .detail(selectedId)
+      .detail(selectedId, controller.signal)
       .then(async (rec) => {
-        if (cancelled) return;
+        if (cancelled || controller.signal.aborted) return;
         setDetail(rec);
         setDetailLoading(false);
         if (rec.raw_visibility === "available") {
           try {
-            const raw = await trafficAuditApi.raw(selectedId);
-            if (!cancelled) setRawPayload(raw);
+            const raw = await trafficAuditApi.raw(selectedId, controller.signal);
+            if (!cancelled && !controller.signal.aborted) setRawPayload(raw);
           } catch (err) {
-            if (!cancelled) setRawError(err instanceof Error ? err.message : String(err));
+            if (!cancelled && !controller.signal.aborted && !isAbortError(err)) {
+              setRawError(err instanceof Error ? err.message : String(err));
+            }
           }
         }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!cancelled && !controller.signal.aborted && !isAbortError(err)) {
           setDetailLoading(false);
           setRawError(err instanceof Error ? err.message : String(err));
         }
       })
       .finally(() => {
-        if (!cancelled) setRawLoading(false);
+        if (!cancelled && !controller.signal.aborted) setRawLoading(false);
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [selectedId, refreshTick]);
 
@@ -350,20 +443,37 @@ export function TrafficAuditExplorer({
   });
 
   const columns = useMemo(() => columnsForScope(scope), [scope]);
+  const effectiveFacets = facetsData?.facets ?? data?.facets;
+  const effectiveSessions = useMemo(() => {
+    if (data?.sessions && data.sessions.length > 0) return data.sessions;
+    return facetsData?.sessions ?? data?.sessions ?? [];
+  }, [data?.sessions, facetsData?.sessions]);
+  const effectiveTotal = data?.total ?? facetsData?.total ?? null;
+  const effectiveCaptureState = (() => {
+    if (data && data.sessions.length > 0) return data.capture_state;
+    if (facetsData) {
+      if (facetsData.capture_state === "no_traffic_observed" && (data?.items.length ?? 0) > 0) {
+        return "observed";
+      }
+      return facetsData.capture_state;
+    }
+    return data?.capture_state ?? null;
+  })();
+
   const scopeChips = useMemo(
-    () => summarizeTrafficScopeChips(scope, scopeSelection, data?.facets),
-    [scope, scopeSelection, data?.facets],
+    () => summarizeTrafficScopeChips(scope, scopeSelection, effectiveFacets),
+    [scope, scopeSelection, effectiveFacets],
   );
   const activePreset = useMemo(() => detectTrafficPreset(filter), [filter]);
   const showCol = (key: string) => !hiddenCols.has(key);
   const visibleColCount = columns.filter((col) => showCol(col.key)).length;
 
-  const stateMeta = data ? CAPTURE_STATE_COPY[data.capture_state] : null;
+  const stateMeta = effectiveCaptureState ? CAPTURE_STATE_COPY[effectiveCaptureState] : null;
   const incompleteCount = data ? data.items.filter((i) => i.capture_status !== "complete").length : 0;
   const unknownAttributionCount = data ? data.items.filter((i) => i.attribution_status === "unknown").length : 0;
-  const totalBytesCaptured = data ? data.sessions.reduce((sum, s) => sum + s.bytes_captured, 0) : 0;
-  const alertedSessions = data ? data.sessions.filter(isAlertedTrafficSession) : [];
-  const sessionWindowCapped = (data?.sessions.length ?? 0) >= TRAFFIC_SESSION_SAMPLE_LIMIT;
+  const totalBytesCaptured = effectiveSessions.reduce((sum, s) => sum + s.bytes_captured, 0);
+  const alertedSessions = effectiveSessions.filter(isAlertedTrafficSession);
+  const sessionWindowCapped = effectiveSessions.length >= TRAFFIC_SESSION_SAMPLE_LIMIT;
   const selectedInVisibleList = Boolean(selectedId && data?.items.some((item) => item.id === selectedId));
 
   return (
@@ -389,9 +499,15 @@ export function TrafficAuditExplorer({
         </div>
         <div className="traffic-kpi-cell">
           <span className="traffic-kpi-label">匹配记录</span>
-          <span className="traffic-kpi-value">{data ? data.total : "—"}</span>
+          <span className="traffic-kpi-value">
+            {effectiveTotal !== null
+              ? effectiveTotal
+              : data
+                ? `${data.items.length}${data.has_more ? "+" : ""}`
+                : "—"}
+          </span>
           <span className="traffic-kpi-meta">
-            当前页 {data?.items.length ?? 0} · 未知归属 {unknownAttributionCount}
+            当前已载 {data?.items.length ?? 0} · 未知归属 {unknownAttributionCount}
           </span>
         </div>
         <div className="traffic-kpi-cell">
@@ -407,8 +523,8 @@ export function TrafficAuditExplorer({
             className="traffic-kpi-value"
             title={sessionWindowCapped ? `仅统计按开始时间倒序返回的最近 ${TRAFFIC_SESSION_SAMPLE_LIMIT} 个采集会话` : undefined}
           >
-            {data
-              ? (sessionWindowCapped ? `最近 ${data.sessions.length} 会话` : `${data.sessions.length} 会话`)
+            {(data || facetsData)
+              ? (sessionWindowCapped ? `最近 ${effectiveSessions.length} 会话` : `${effectiveSessions.length} 会话`)
               : "—"}
           </span>
           <span className="traffic-kpi-meta">
@@ -419,23 +535,23 @@ export function TrafficAuditExplorer({
         </div>
       </div>
 
-      <TrafficSessionAlertBanner sessions={data?.sessions ?? []} />
+      <TrafficSessionAlertBanner sessions={effectiveSessions} />
       <TrafficSearchWindowNotice window={data?.search_window} />
       <TrafficPaginationDriftNotice
         baselineTotal={loadedPages > 1 ? baselineTotalRef.current : null}
-        currentTotal={data?.total ?? 0}
+        currentTotal={data?.total ?? null}
         loadedCount={data?.items.length ?? 0}
         onRefresh={loadList}
       />
 
       <TrafficBurpFilterBar
         value={filter}
-        facets={data?.facets}
+        facets={effectiveFacets}
         scopeHeader={(
           <TrafficScopeFilterBar
             scope={scope}
             value={scopeSelection}
-            facets={data?.facets}
+            facets={effectiveFacets}
             onChange={updateScope}
           />
         )}
@@ -444,7 +560,7 @@ export function TrafficAuditExplorer({
         onChange={setFilter}
         onReset={resetFilters}
         onRefresh={loadList}
-        total={data?.total ?? null}
+        total={effectiveTotal}
       />
 
       <div className="ds-table-toolbar">
@@ -454,7 +570,7 @@ export function TrafficAuditExplorer({
           onSelect={applyPreset}
           ariaLabel="流量筛选视图预设"
           presets={[
-            { id: "all", label: "全部流量", count: data?.total },
+            { id: "all", label: "全部流量", count: effectiveTotal ?? undefined },
             { id: "target_errors", label: "目标 4xx / 5xx" },
             { id: "target_only", label: "仅目标流量" },
             { id: "capture_issues", label: "采集异常", count: incompleteCount || undefined },
@@ -698,14 +814,18 @@ export function TrafficAuditExplorer({
             )}
 
             {data.has_more && Boolean(nextCursorRef.current) && (
-              <div className="flex justify-center">
+              <div ref={loadMoreSentinelRef} data-infinite-sentinel="traffic" className="flex justify-center">
                 <button
                   type="button"
                   disabled={loadingMore}
                   onClick={loadMore}
                   className="traffic-btn"
                 >
-                  {loadingMore ? "加载中…" : `加载更多（${data.items.length} / ${data.total}）`}
+                  {loadingMore
+                    ? "加载中…"
+                    : effectiveTotal !== null
+                      ? `加载更多（${data.items.length} / ${effectiveTotal}）`
+                      : `加载更多（已载 ${data.items.length} 条）`}
                 </button>
               </div>
             )}

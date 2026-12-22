@@ -36,11 +36,11 @@ export function TrafficPaginationDriftNotice({
   onRefresh,
 }: {
   baselineTotal: number | null;
-  currentTotal: number;
+  currentTotal: number | null;
   loadedCount: number;
   onRefresh: () => void;
 }) {
-  if (baselineTotal === null || baselineTotal === currentTotal) return null;
+  if (baselineTotal === null || currentTotal === null || baselineTotal === currentTotal) return null;
   return (
     <div role="status" className="traffic-alert-banner is-warn flex flex-wrap items-center justify-between gap-2" data-pagination-drift="true">
       <span>
