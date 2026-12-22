@@ -3,6 +3,7 @@ import { Eye, EyeSlash } from "@phosphor-icons/react";
 import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import { DeepSonarMark } from "../components/DeepSonarMark";
 import { useAuth } from "../auth";
+import { getLocalToken, normalizeReturnPath } from "../auth-session";
 import { isExplicitAuthDisabled } from "../auth-status";
 import { authFormErrorMessage } from "../login-error";
 
@@ -63,10 +64,10 @@ function SecretField({
 }
 
 export function LoginPage() {
-  const { loading, status, me, login, bootstrap, setToken, refresh } = useAuth();
+  const { loading, status, statusError, me, login, bootstrap, setToken, refresh } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
-  const from = (location.state as { from?: string } | null)?.from || "/";
+  const from = normalizeReturnPath((location.state as { from?: string } | null)?.from);
 
   const [mode, setMode] = useState<"login" | "bootstrap" | "token">("login");
   const [username, setUsername] = useState("");
@@ -75,6 +76,7 @@ export function LoginPage() {
   const [tokenInput, setTokenInput] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const alertMessage = error ?? (mode === "token" && statusError ? authFormErrorMessage(statusError) : null);
 
   useEffect(() => {
     if (status?.bootstrap_available) setMode("bootstrap");
@@ -105,6 +107,10 @@ export function LoginPage() {
       if (mode === "token") {
         setToken(tokenInput.trim());
         await refresh();
+        if (!getLocalToken()) {
+          setError("Token 无效或已失效，请检查后重试");
+        }
+        return;
       } else if (mode === "bootstrap") {
         await bootstrap(username, password, displayName || undefined);
       } else {
@@ -203,9 +209,9 @@ export function LoginPage() {
             />
           )}
 
-          {error && (
+          {alertMessage && (
             <div className="ds-inline-alert" role="alert">
-              {error}
+              {alertMessage}
             </div>
           )}
 

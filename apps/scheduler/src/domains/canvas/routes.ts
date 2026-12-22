@@ -20,7 +20,7 @@ import { parseCanvasBroadcastLimit } from "./broadcast-contract.js";
 import { createHumanMessage, HumanInterventionError, ignoreHumanIntervention, listHumanMessages } from "./human-messages.js";
 import { registerCanvasFactRoutes } from "./facts.js";
 import { registerCanvasCoverageRoutes } from "../coverage-frontier/routes.js";
-import { projectTaskExecution } from "../../task-execution-control.js";
+import { projectHasRunningJob, projectTaskExecution } from "../../task-execution-control.js";
 
 const ACTIVE_JOB_STATUSES = new Set(["pending", "claimed", "provisioning", "running", "waiting_human"]);
 
@@ -77,6 +77,10 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
            AND j.status IN ('claimed','provisioning','running','waiting_human')) AS execution_active_count,
         (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
            AND j.status = 'pending') AS pending_count,
+        EXISTS (
+          SELECT 1 FROM jobs j
+          WHERE j.canvas_id = c.id AND j.status = 'running'
+        ) AS has_running_job,
         -- Lifecycle rollups are derived from Job execution timestamps. Pending work and
         -- waiting_human are both active work: pending has no started_at yet, while a
         -- human gate keeps the running interval open until the Job reaches a terminal state.
@@ -124,6 +128,10 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
            AND j.status IN ('claimed','provisioning','running','waiting_human')) AS execution_active_count,
         (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
            AND j.status = 'pending') AS pending_count,
+        EXISTS (
+          SELECT 1 FROM jobs j
+          WHERE j.canvas_id = c.id AND j.status = 'running'
+        ) AS has_running_job,
         (SELECT MIN(j.started_at) FROM jobs j WHERE j.canvas_id = c.id) AS started_at,
         (SELECT CASE
            WHEN COUNT(*) FILTER (WHERE j.status IN ('pending','claimed','provisioning','running','waiting_human')) = 0
@@ -180,6 +188,10 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
              AND j.status IN ('claimed','provisioning','running','waiting_human')) AS execution_active_count,
           (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
              AND j.status = 'pending') AS pending_count,
+          EXISTS (
+            SELECT 1 FROM jobs j
+            WHERE j.canvas_id = c.id AND j.status = 'running'
+          ) AS has_running_job,
           (SELECT MIN(j.started_at) FROM jobs j WHERE j.canvas_id = c.id) AS started_at,
           (SELECT CASE
              WHEN COUNT(*) FILTER (WHERE j.status IN ('pending','claimed','provisioning','running','waiting_human')) = 0
@@ -458,6 +470,10 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
                AND j.status IN ('claimed','provisioning','running','waiting_human')) AS execution_active_count,
             (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = canvases.id
                AND j.status = 'pending') AS pending_count,
+            EXISTS (
+              SELECT 1 FROM jobs j
+              WHERE j.canvas_id = canvases.id AND j.status = 'running'
+            ) AS has_running_job,
             (SELECT MIN(j.started_at) FROM jobs j WHERE j.canvas_id = canvases.id) AS started_at,
             (SELECT CASE
                WHEN COUNT(*) FILTER (WHERE j.status IN ('pending','claimed','provisioning','running','waiting_human')) = 0
@@ -498,6 +514,9 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
           active_count: Number(canvas.active_count ?? 0),
           execution_active_count: Number(canvas.execution_active_count ?? 0),
           pending_count: Number(canvas.pending_count ?? 0),
+          ...(projectHasRunningJob(canvas.has_running_job) !== undefined
+            ? { has_running_job: projectHasRunningJob(canvas.has_running_job) }
+            : {}),
           execution_state: projectTaskExecution(canvas as Record<string, unknown>).execution_state,
           job_count: Number(canvas.job_count ?? 0),
           started_at: canvas.started_at,
@@ -525,6 +544,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         active_count: result.active_count,
         execution_active_count: result.execution_active_count,
         pending_count: result.pending_count,
+        ...(result.has_running_job !== undefined ? { has_running_job: result.has_running_job } : {}),
         execution_state: result.execution_state,
         job_count: result.job_count,
         started_at: result.started_at,

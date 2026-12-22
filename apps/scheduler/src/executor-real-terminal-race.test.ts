@@ -5,7 +5,9 @@ import { randomUUID } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
-import { agentControlSkills, readFrozenResource, call, completionReady, completionDiagnosticEvidence, runtimeDiagnosticEvidence, runProductionRealAgent, frozenRuntimeBudget, piRecoveryAllowed, jobId, attemptId, rootId, runExecutor, setPreflight, terminalBundleCalls, terminalEvents, setSharedAssetPublication, sharedAssetPublicationState, sharedAssetControlApp } from "./executor-real-terminal-race.fixture.js";
+import { agentControlSkills, readFrozenResource, call, completionReady, completionDiagnosticEvidence, runtimeDiagnosticEvidence, runProductionRealAgent, frozenRuntimeBudget, piRecoveryAllowed, jobId, attemptId, rootId, runExecutor, setCompletionBlockerFixture, setPreflight, terminalBundleCalls, terminalEvents, setSharedAssetPublication, sharedAssetPublicationState, sharedAssetControlApp, setCompletionRecoveryDiagnosticFixture, completionRecoveryHandoffCalls, fixtureSnapshot, fixtureProjectId, fixtureCanvasId } from "./executor-real-terminal-race.fixture.js";
+import { completionInputDigest, completionReceiptId } from "./domains/event-ingestion/completion-receipt.js";
+import { completionRecoveryIdentity } from "./domains/job-attempt/recovery.js";
 import { formatDshTurnError, getAgentCliRuntimeAdapter, resolveTerminalProcessOutcome, type RealAgentResult, type RuntimeHost, type RuntimeProcess, type RuntimeProcessChunk } from "@deepsonar/runtime-sandbox";
 import { PlatformRuntimeHandlerError } from "./domains/platform-api/registry.js";
 
@@ -1181,3 +1183,339 @@ test('executeReal: failed Plan persistence releases only its own reservation', {
   });
   assert.equal(terminals.length,1);assert.equal((terminals[0].payload as typeof human).reason,human.reason);
 });
+
+test("#1749 executeReal 在存在 status=needed 的平台 completion_recovery 时走受治理移交而非抛出 AGENT_COMPLETION_UNOBSERVED", async () => {
+  const receiptKey = randomUUID();
+  const effectRef = randomUUID();
+  const recoveryRef = completionRecoveryIdentity(jobId, attemptId);
+  const receiptEventId = completionReceiptId(jobId, receiptKey);
+  const snap = fixtureSnapshot();
+  // 注意：runExecutor 会按参数同步更新 snapshot.role_kind/agent_cli/agent_runtime，这里固定先算对应快照摘要。
+  const snapshotDigest = completionInputDigest({
+    ...snap,
+    role_kind: "role",
+    agent_cli: "pi",
+    model_budget: undefined,
+    shared_assets: [],
+  });
+  const baseFixture = {
+    receipt: {
+      event_id: receiptEventId,
+      payload_json: {
+        v: 1,
+        operation: "mark_job_done",
+        idempotency_key: receiptKey,
+        proposal_revision: 0,
+        attempt_id: attemptId,
+        snapshot_digest: snapshotDigest,
+        status: "rejected",
+        recovery_ref: recoveryRef,
+        result: { statusCode: 409, body: { accepted: false, error_code: "COMPLETION_EFFECT_UNKNOWN" } },
+      },
+    },
+    recovery: {
+      job_seq: 7,
+      payload_json: {
+        v: 1,
+        authority: "scheduler",
+        subtype: "completion_recovery",
+        kind: "state",
+        recovery_ref: recoveryRef,
+        target_job_id: jobId,
+        target_attempt_id: attemptId,
+        project_id: fixtureProjectId(),
+        canvas_id: fixtureCanvasId(),
+        snapshot_sha256: snapshotDigest,
+        recovery_revision: 7,
+        evidence_sha256: "a".repeat(64),
+        status: "needed",
+        code: "COMPLETION_EFFECT_UNKNOWN",
+        receipt_ref: receiptEventId,
+        first_observed_at: "2026-12-22T09:00:00.000Z",
+        deadline: "2026-12-22T10:00:00.000Z",
+        wake_limit: 3,
+        wakes_used: 0,
+        blocking: { unknown: 1, pending: 0 },
+        effects: [{ effect_ref: effectRef, effect_kind: "gateway_model_request", status: "unknown" }],
+        truncated: false,
+        remaining: 0,
+      },
+    },
+  };
+
+  try {
+    // 1. 移交成功：executeReal 正常返回，不抛 AGENT_COMPLETION_UNOBSERVED，也不提交 done/human 事件。
+    setCompletionRecoveryDiagnosticFixture({ ...baseFixture, handoffResult: true });
+    const terminals = await runExecutor(async () => {});
+    assert.deepEqual(terminals, []);
+    assert.equal(completionRecoveryHandoffCalls().length, 1);
+    const handoffCall = completionRecoveryHandoffCalls()[0]!;
+    assert.equal(handoffCall.jobId, jobId);
+    assert.equal(handoffCall.attemptId, attemptId);
+    assert.match(handoffCall.errorMessage, /^PLATFORM_COMPLETION_BLOCKED:/);
+    assert.match(handoffCall.errorMessage, new RegExp(`recovery_ref=${recoveryRef}`));
+    assert.match(handoffCall.errorMessage, /effects=gateway_model_request:unknown/);
+    assert.doesNotMatch(handoffCall.errorMessage, /AGENT_COMPLETION_UNOBSERVED/);
+    assert.equal(completionDiagnosticEvidence().length, 1);
+    assert.equal((completionDiagnosticEvidence()[0]!.completion_recovery as Record<string, unknown>).recovery_ref, recoveryRef);
+
+    // 2. 移交未满足守卫（如已超期或无绑定画布）：fail closed 抛出 PLATFORM_COMPLETION_BLOCKED，仍绝不误报 AGENT_COMPLETION_UNOBSERVED。
+    setCompletionRecoveryDiagnosticFixture({ ...baseFixture, handoffResult: false });
+    await assert.rejects(
+      runExecutor(async () => {}),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.equal((error as Error & { code?: string }).code, "PLATFORM_COMPLETION_BLOCKED");
+        assert.match(error.message, /^PLATFORM_COMPLETION_BLOCKED:/);
+        assert.match(error.message, new RegExp(`recovery_ref=${recoveryRef}`));
+        assert.doesNotMatch(error.message, /AGENT_COMPLETION_UNOBSERVED/);
+        return true;
+      },
+    );
+  } finally {
+    setCompletionRecoveryDiagnosticFixture({});
+  }
+});
+
+// #1750：把生产 executeReal + createCompletionNudgeDecision + runRealAgent 贯通，同时验证 Pi 与 DSH 两条运行器路径。
+function createSyntheticTextTurnHost(provider: "pi" | "dsh", onPrompt: (turn: number) => Promise<void> | void) {
+  const prompts: string[] = [];
+  let shutdowns = 0;
+  let starts = 0;
+  const sessionFile = "/workspace/.deepsonar-home/.pi/agent/session.jsonl";
+  const host: RuntimeHost = {
+    run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    runAsync: async () => {
+      starts++;
+      const queue: RuntimeProcessChunk[] = [];
+      let wake: (() => void) | undefined;
+      let ended = false;
+      let stdinClosed = false;
+      const emit = (record: Record<string, unknown>) => {
+        queue.push({ type: "stdout", chunk: `${JSON.stringify(record)}\n` });
+        wake?.();
+      };
+      const proc: RuntimeProcess = {
+        get stdinClosed() { return stdinClosed; },
+        async write(data: string) {
+          const command = JSON.parse(data) as Record<string, unknown>;
+          if (provider === "pi") {
+            if (command.type === "get_state") {
+              emit({ type: "response", id: command.id, command: "get_state", success: true, data: {
+                sessionId: "session-1750-pi", sessionFile, isStreaming: false, isCompacting: false,
+                pendingMessageCount: 0, messageCount: 0, autoCompactionEnabled: true,
+              } });
+            } else if (command.type === "prompt") {
+              prompts.push(String(command.message ?? ""));
+              await onPrompt(prompts.length);
+              emit({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } });
+              emit({ type: "agent_start" });
+              emit({ type: "message_end", message: { role: "assistant", stopReason: "stop",
+                content: [{ type: "text", text: `pi-turn-${prompts.length}` }], usage: { input: 100, output: 20 } } });
+              emit({ type: "agent_end", willRetry: false });
+              emit({ type: "agent_settled", aborted: false });
+            }
+            return;
+          }
+          if (command.method === "initialize") {
+            emit({ jsonrpc: "2.0", id: command.id, result: { serverInfo: { name: "deepseek-harness-sdk-runtime", version: "0.0.1" } } });
+          } else if (command.method === "shutdown") {
+            shutdowns++;
+            emit({ jsonrpc: "2.0", id: command.id, result: {} });
+            ended = true; wake?.();
+          } else if (command.method === "session/prompt") {
+            const params = command.params as { sessionId: string; content?: unknown; input?: unknown };
+            prompts.push(JSON.stringify(params.content ?? params.input ?? params));
+            await onPrompt(prompts.length);
+            emit({ jsonrpc: "2.0", id: command.id, result: { messageId: `dsh-msg-${prompts.length}` } });
+            emit({ jsonrpc: "2.0", method: "session.status", params: { sessionId: params.sessionId, status: "running" } });
+            emit({ jsonrpc: "2.0", method: "session.event", params: { sessionId: params.sessionId, event: { type: "turn/start", data: { turn: prompts.length } } } });
+            emit({ jsonrpc: "2.0", method: "session.event", params: { sessionId: params.sessionId, event: {
+              type: "assistant/message",
+              data: { turn: prompts.length, step: 1, message: { role: "assistant", content: [{ type: "text", text: `dsh-turn-${prompts.length}` }] } },
+            } } });
+            emit({ jsonrpc: "2.0", method: "session.event", params: { sessionId: params.sessionId, event: { type: "turn/end", data: { turn: prompts.length, reason: { kind: "completed" } } } } });
+            emit({ jsonrpc: "2.0", method: "session.status", params: { sessionId: params.sessionId, status: "idle" } });
+          }
+        },
+        async closeStdin() { stdinClosed = true; ended = true; wake?.(); },
+        async kill() { ended = true; wake?.(); },
+        async *[Symbol.asyncIterator]() {
+          while (!ended || queue.length) {
+            const chunk = queue.shift();
+            if (chunk) yield chunk;
+            else await new Promise<void>(resolve => { wake = resolve; });
+          }
+          yield { type: "exit" as const, exitCode: 0 };
+        },
+      };
+      return proc;
+    },
+    uploadFile: async () => {},
+    readWorkspaceFile: async () => Buffer.from(""),
+    writeHumanInboxFile: async () => {},
+  };
+  return { host, prompts, getStats: () => ({ starts, shutdowns }) };
+}
+
+for (const agentCli of ["pi", "dsh"] as const) {
+  test(`#1750 executeReal + runRealAgent (${agentCli}): 平台未决效果阻塞时停止完成门催促且保持完成门 fail-closed`, async () => {
+    const fake = createSyntheticTextTurnHost(agentCli, () => {});
+    await assert.rejects(
+      runExecutor(async (runnerOptions) => {
+        assert.equal(typeof runnerOptions.completionNudgeDecision, "function", `${agentCli} 必须注入 completionNudgeDecision`);
+        if (agentCli === "dsh") {
+          assert.equal(runnerOptions.recoveryGuard, undefined, "DSH 不依赖 Pi 专属 recoveryGuard");
+        }
+        setCompletionBlockerFixture({ effectCount: 1 });
+        return runProductionRealAgent(fake.host, {
+          provider: agentCli,
+          env: {},
+          input: "synthetic-1750-blocked",
+          ...(agentCli === "dsh" ? { dshProvider: runnerOptions.dshProvider, contextIdentity: runnerOptions.contextIdentity } : {}),
+          completionGate: runnerOptions.completionGate,
+          completionNudgeDecision: runnerOptions.completionNudgeDecision,
+          recoveryGuard: runnerOptions.recoveryGuard,
+          nudgeMessage: runnerOptions.nudgeMessage,
+          onEvent: runnerOptions.onEvent,
+        });
+      }, "role", false, agentCli),
+      /AGENT_COMPLETION_UNOBSERVED/u,
+    );
+    assert.equal(fake.prompts.length, 1, "平台未决效果阻塞时不得发送任何完成催促");
+    assert.equal(fake.getStats().starts, 1, "不得恢复或重启会话");
+    if (agentCli === "dsh") assert.equal(fake.getStats().shutdowns, 1);
+    const skipped = runtimeDiagnosticEvidence().filter((row) => row.code === "COMPLETION_NUDGE_SKIPPED");
+    assert.equal(skipped.length, 1);
+    assert.equal(skipped[0]?.reason, "unknown_external_effect");
+    assert.equal(skipped[0]?.completion_nudges_used, 0);
+    assert.equal(skipped[0]?.nudges_left, 3);
+    assert.equal(terminalBundleCalls(), 0, "不得放宽完成门或自动 succeeded");
+    assert.deepEqual(terminalEvents(), []);
+  });
+
+  test(`#1750 executeReal + runRealAgent (${agentCli}): 真正未提交完成时照常催促并接受补交`, async () => {
+    const fake = createSyntheticTextTurnHost(agentCli, async (turn) => {
+      if (turn === 2) await call("mark_job_done", done);
+    });
+    const terminals = await runExecutor(async (runnerOptions) => {
+      setCompletionBlockerFixture({ effectCount: 0 });
+      return runProductionRealAgent(fake.host, {
+        provider: agentCli,
+        env: {},
+        input: "synthetic-1750-normal-nudge",
+        ...(agentCli === "dsh" ? { dshProvider: runnerOptions.dshProvider, contextIdentity: runnerOptions.contextIdentity } : {}),
+        completionGate: runnerOptions.completionGate,
+        completionNudgeDecision: runnerOptions.completionNudgeDecision,
+        recoveryGuard: runnerOptions.recoveryGuard,
+        nudgeMessage: runnerOptions.nudgeMessage,
+        onEvent: runnerOptions.onEvent,
+      });
+    }, "role", false, agentCli);
+    assert.equal(fake.prompts.length, 2, "真正未提交完成时必须照常发送完成门催促");
+    assert.equal(runtimeDiagnosticEvidence().some((row) => row.code === "COMPLETION_NUDGE_SKIPPED"), false);
+    assert.equal(terminalBundleCalls(), 1);
+    assert.deepEqual(terminals.map((event) => event.type), ["done"]);
+  });
+
+  test(`#1750 / #1758 executeReal + runRealAgent (${agentCli}): 仅有活动在途 gateway_model_request 时不误停催促，落账结算后正常补交完成`, async () => {
+    const receiptId = randomUUID();
+    const rejectedReceipt = {
+      event_id: receiptId,
+      payload_json: {
+        attempt_id: attemptId,
+        repair_token_limit: 0,
+        execution_deadline: new Date(Date.now() + 60_000).toISOString(),
+      },
+    };
+    const fake = createSyntheticTextTurnHost(agentCli, async (turn) => {
+      if (turn === 2) {
+        // 催促送达后该在途模型请求完成落账，Agent 补交合法 mark_job_done。
+        setCompletionBlockerFixture({
+          rejectedReceipt,
+          effects: [{
+            effect_kind: "gateway_model_request",
+            status: "settled",
+            attempt_id: attemptId,
+            settlement_status: "settled",
+            total_tokens: 120,
+            repair_receipt_ref: receiptId,
+          }],
+        });
+        await call("mark_job_done", done);
+      }
+    });
+    const terminals = await runExecutor(async (runnerOptions) => {
+      // 第 1 轮文本收尾瞬间仅存在当前活动未取消 Attempt 的在途 gateway_model_request（含修复窗口 pending）。
+      setCompletionBlockerFixture({
+        rejectedReceipt,
+        effects: [{
+          effect_kind: "gateway_model_request",
+          status: "effect_pending",
+          attempt_id: attemptId,
+          settlement_status: null,
+          total_tokens: null,
+          repair_receipt_ref: receiptId,
+        }],
+      });
+      return runProductionRealAgent(fake.host, {
+        provider: agentCli,
+        env: {},
+        input: "synthetic-1750-1758-inflight-then-settled",
+        ...(agentCli === "dsh" ? { dshProvider: runnerOptions.dshProvider, contextIdentity: runnerOptions.contextIdentity } : {}),
+        completionGate: runnerOptions.completionGate,
+        completionNudgeDecision: runnerOptions.completionNudgeDecision,
+        recoveryGuard: runnerOptions.recoveryGuard,
+        nudgeMessage: runnerOptions.nudgeMessage,
+        onEvent: runnerOptions.onEvent,
+      });
+    }, "role", false, agentCli);
+    assert.equal(fake.prompts.length, 2, "仅有活动在途 gateway_model_request 时不得误停催促而漏掉正常补交机会");
+    assert.equal(fake.getStats().starts, 1);
+    assert.equal(runtimeDiagnosticEvidence().some((row) => row.code === "COMPLETION_NUDGE_SKIPPED"), false);
+    assert.equal(terminalBundleCalls(), 1);
+    assert.deepEqual(terminals.map((event) => event.type), ["done"]);
+  });
+
+  for (const [label, blockerEffect] of [
+    ["unknown 外部效果", { effect_kind: "gateway_model_request", status: "unknown" as const, attempt_id: attemptId }],
+    ["非豁免在途 shared_asset_deliver", { effect_kind: "shared_asset_deliver", status: "effect_pending" as const, attempt_id: attemptId }],
+    ["历史 Attempt 在途 gateway_model_request", { effect_kind: "gateway_model_request", status: "effect_pending" as const, attempt_id: randomUUID() }],
+  ] as const) {
+    test(`#1750 / #1758 executeReal + runRealAgent (${agentCli}): 同时存在${label}时仍停止催促并保持完成门 fail-closed`, async () => {
+      const fake = createSyntheticTextTurnHost(agentCli, () => {});
+      await assert.rejects(
+        runExecutor(async (runnerOptions) => {
+          setCompletionBlockerFixture({
+            effects: [
+              { effect_kind: "gateway_model_request", status: "effect_pending", attempt_id: attemptId },
+              blockerEffect,
+            ],
+          });
+          return runProductionRealAgent(fake.host, {
+            provider: agentCli,
+            env: {},
+            input: `synthetic-1750-1758-real-blocker-${label}`,
+            ...(agentCli === "dsh" ? { dshProvider: runnerOptions.dshProvider, contextIdentity: runnerOptions.contextIdentity } : {}),
+            completionGate: runnerOptions.completionGate,
+            completionNudgeDecision: runnerOptions.completionNudgeDecision,
+            recoveryGuard: runnerOptions.recoveryGuard,
+            nudgeMessage: runnerOptions.nudgeMessage,
+            onEvent: runnerOptions.onEvent,
+          });
+        }, "role", false, agentCli),
+        /AGENT_COMPLETION_UNOBSERVED/u,
+      );
+      assert.equal(fake.prompts.length, 1, "存在真正阻塞外部效果时不得发送完成催促");
+      assert.equal(fake.getStats().starts, 1, "不得恢复或重启会话");
+      if (agentCli === "dsh") assert.equal(fake.getStats().shutdowns, 1);
+      const skipped = runtimeDiagnosticEvidence().filter((row) => row.code === "COMPLETION_NUDGE_SKIPPED");
+      assert.equal(skipped.length, 1);
+      assert.equal(skipped[0]?.reason, "unknown_external_effect");
+      assert.equal(skipped[0]?.completion_nudges_used, 0);
+      assert.equal(skipped[0]?.nudges_left, 3);
+      assert.equal(terminalBundleCalls(), 0, "不得放宽完成门或自动 succeeded");
+      assert.deepEqual(terminalEvents(), []);
+    });
+  }
+}

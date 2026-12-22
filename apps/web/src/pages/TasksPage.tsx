@@ -30,12 +30,18 @@ import { deriveTaskLifecycle, readScheduledStartAt } from "../task-lifecycle";
 import { formatBeijingTime, nextBeijing8amLocalValue, parseDatetimeLocalToIso, scheduleTimeIssue } from "../task-schedule";
 import { SEED_SEVERITY_OPTIONS, composeRetryErrorMessage, COMPOSE_SEED_VERIFY_OPTIONS, defaultComposeTaskTemplate, filterComposeSeedCandidates, isComposeChainMode, MAX_COMPOSE_SEEDS, parseComposeSeedQuery } from "../composeTaskModel";
 import { useTaskRetry } from "../use-task-retry";
-import { DISPOSITION_OPTIONS, EmptyState, FilterSelect, PageHeader, PageSkeleton, PrimaryButton, SecondaryButton, SeverityBadge } from "../ui";
+import { DISPOSITION_OPTIONS, EmptyState, FilterSelect, PageHeader, PageSkeleton, PrimaryButton, SecondaryButton, SeverityBadge, formatTime } from "../ui";
 import { TaskEnvironmentFields } from "./TaskEnvironmentFields.js";
 import { TaskListCard } from "./TaskListCard";
+import { TaskListStatsBar } from "./TaskListStatsBar";
+import {
+  filterActualRunningCanvases,
+  summarizeRunningCanvases,
+  type TaskListFilter,
+  type TaskListStatus,
+} from "../task-running-summary";
 import { useProjectDefault } from "./use-project-default.js";
 
-type Filter = "" | "active" | "findings" | "archived" | "knowledge_history";
 /** 立即开始，或指定墙钟时间（按浏览器本地时区选择，提交为 ISO UTC）。 */
 type ScheduleMode = "immediate" | "at";
 
@@ -529,14 +535,14 @@ export function TasksPage() {
     [searchParams, location.state],
   );
   const [project, setProject] = useState<Project | undefined>();
-  const [filter, setFilter] = useState<Filter>("");
+  const [filter, setFilter] = useState<TaskListFilter>("");
   const { message, kind, flash, clear } = useOperationFeedback(projectId);
   const [creating, setCreating] = useState(initialSeedIds.length > 0 || initialAssetInputs.length > 0);
   const [clock, setClock] = useState(() => Date.now());
 
-  const listStatus = filter === "archived" || filter === "knowledge_history" ? filter : "active";
+  const listStatus: TaskListStatus = filter === "archived" || filter === "knowledge_history" ? filter : "active";
   const listLabel = listStatus === "knowledge_history" ? "知识整理历史" : listStatus === "archived" ? "已归档" : "全部任务";
-  const { canvases, setCanvases, error, loading, hasData } = useTaskCanvasList(projectId, listStatus);
+  const { canvases, setCanvases, error, accessDenied, lastSuccessAt, loading, hasData, reload } = useTaskCanvasList(projectId, listStatus);
 
   // Keep active and total lifecycle counters moving between the five-second API polls.
   useEffect(() => {
@@ -551,6 +557,8 @@ export function TasksPage() {
     api.projects().then((list) => { if (!stop) setProject(list.find((item) => item.id === projectId)); }).catch(() => {});
     return () => { stop = true; };
   }, [projectId]);
+
+  const runningSummary = useMemo(() => summarizeRunningCanvases(canvases), [canvases]);
 
   const filtered = useMemo(() => {
     if (filter === "active") return canvases.filter((c) => deriveTaskLifecycle({
@@ -567,6 +575,7 @@ export function TasksPage() {
       pendingCount: c.pending_count,
       nowMs: clock,
     }).isActive);
+    if (filter === "running") return filterActualRunningCanvases(canvases);
     if (filter === "findings") return canvases.filter((c) => c.finding_count > 0);
     return canvases;
   }, [canvases, filter, clock]);
@@ -598,6 +607,9 @@ export function TasksPage() {
         execution_state: result.execution_state,
         execution_active_count: result.active_count,
         pending_count: result.pending_count,
+        ...(result.active_count === 0 && typeof item.has_running_job === "boolean"
+          ? { has_running_job: false }
+          : {}),
       } : item));
       if (result.execution_state === "pausing") {
         flash(`暂停中，尚有 ${result.active_count} 个 Job 安全收尾`, "warn");
@@ -716,37 +728,135 @@ export function TasksPage() {
         title="任务工作台"
         actions={
           <>
-            <FilterSelect value={filter} onChange={(value) => setFilter(value as Filter)} placeholder="全部任务" options={[{ value: "active", label: "正在推进" }, { value: "findings", label: "已有发现" }, { value: "knowledge_history", label: "知识整理历史" }, { value: "archived", label: "已归档" }]} />
+            <FilterSelect
+              value={filter}
+              onChange={(value) => setFilter(value as TaskListFilter)}
+              placeholder="全部任务"
+              options={[
+                { value: "active", label: "正在推进" },
+                { value: "running", label: "实际运行中" },
+                { value: "findings", label: "已有发现" },
+                { value: "knowledge_history", label: "知识整理历史" },
+                { value: "archived", label: "已归档" },
+              ]}
+            />
+            {filter !== "" && (
+              <SecondaryButton type="button" onClick={() => setFilter("")}>
+                清除筛选
+              </SecondaryButton>
+            )}
             {project?.status === "active" && <PrimaryButton onClick={() => setCreating(true)}><Plus size={15} weight="bold" />下达任务</PrimaryButton>}
           </>
         }
       />
 
-      {hasData && <div role="group" aria-label="任务列表统计" className="mb-5 flex flex-wrap gap-2"><span className="rounded-full bg-white/[.025] px-3 py-2 font-mono text-[9px] text-zinc-600 ring-1 ring-white/[.045]"><strong className="mr-2 text-zinc-300">{visibleCount}</strong>{listLabel}</span><span className="rounded-full bg-run-400/[.055] px-3 py-2 font-mono text-[9px] text-run-400 ring-1 ring-run-400/10"><strong className="mr-2">{activeCount}</strong>正在推进</span><span className="rounded-full bg-high-500/[.055] px-3 py-2 font-mono text-[9px] text-high-500 ring-1 ring-high-500/10"><strong className="mr-2">{findingCount}</strong>风险发现</span></div>}
-      {error && <div role="alert" className="mb-4 rounded-2xl bg-red-950/20 px-4 py-3 text-[12px] text-red-300 ring-1 ring-red-500/20">{error}</div>}
+      <TaskListStatsBar
+        listStatus={listStatus}
+        listLabel={listLabel}
+        filter={filter}
+        loading={loading}
+        hasData={hasData}
+        visibleCount={visibleCount}
+        activeCount={activeCount}
+        runningSummary={runningSummary}
+        findingCount={findingCount}
+        onSelectFilter={setFilter}
+      />
+      {error && (
+        <div
+          role="alert"
+          className={`ds-task-list-alert ${hasData && !accessDenied ? "is-stale" : "is-error"}`}
+        >
+          <div className="ds-task-list-alert-copy">
+            <strong>
+              {accessDenied
+                ? "无权查看当前项目的任务列表，已停止展示历史数据。"
+                : hasData
+                  ? "刷新失败，显示上次结果"
+                  : "任务列表加载失败"}
+            </strong>
+            {hasData && !accessDenied && lastSuccessAt && (
+              <span className="ds-task-list-alert-meta">
+                上次成功时间：{formatTime(lastSuccessAt)}
+              </span>
+            )}
+            <span className="ds-task-list-alert-detail">{error}</span>
+          </div>
+          <SecondaryButton type="button" onClick={reload}>重试</SecondaryButton>
+        </div>
+      )}
       <FeedbackNotice message={message} kind={kind} onDismiss={clear} />
       {creating && <NewTaskForm projectId={projectId} initialSeedIds={initialSeedIds} initialChainMode={initialChainMode} initialAssetInputs={initialAssetInputs} flash={flash} onCancel={() => { setCreating(false); setSearchParams({}, { replace: true }); }} onDone={(canvasId) => navigate(`/projects/${projectId}/tasks/${canvasId}`)} />}
 
-      {loading ? <div role="status" aria-label="正在加载任务列表"><PageSkeleton rows={3} /></div> : !hasData ? null : filtered.length === 0 ? <EmptyState title={listStatus === "knowledge_history" ? "暂无知识整理历史" : canvases.length ? "没有匹配当前筛选的任务" : "下达第一项任务"} hint={canvases.length || listStatus === "knowledge_history" ? "切换筛选条件查看其它任务。" : "新建任务后将在这里展示进度与发现。"} action={!canvases.length && project?.status === "active" && listStatus === "active" && <PrimaryButton onClick={() => setCreating(true)}>下达任务</PrimaryButton>} /> : (
-        <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-3">
-          {filtered.map((canvas, index) => (
-            <TaskListCard
-              key={canvas.id}
-              projectId={projectId}
-              canvas={canvas}
-              index={index}
-              clock={clock}
-              onToggleExecution={(item, paused) => void handleToggleExecution(item, paused)}
-              onCancelLastJob={(jobId) => void handleCancelLastJob(jobId)}
-              onStartNow={(id) => void handleStartNow(id)}
-              onResume={(id) => void handleResume(id)}
-              onRetry={(item, isCompose) => void handleRetry(item, isCompose)}
-              onArchive={(id) => void handleArchive(id)}
-              onUnarchive={(id) => void handleUnarchive(id)}
-              onDelete={(item) => void handleDelete(item)}
+      {loading ? (
+        <div role="status" aria-label="正在加载任务列表"><PageSkeleton rows={3} /></div>
+      ) : !hasData ? null : filtered.length === 0 ? (
+        filter === "running" ? (
+          runningSummary.status === "unknown" ? (
+            <EmptyState
+              title="当前无法确认实际运行中的画布"
+              hint="列表数据缺少实际执行状态，暂不能确认是否为 0；请刷新重试或查看全部任务。"
+              action={<SecondaryButton type="button" onClick={() => setFilter("")}>查看全部任务</SecondaryButton>}
             />
-          ))}
-        </div>
+          ) : (
+            <EmptyState
+              title="当前没有实际运行中的画布"
+              hint="正在排队、等待人工回复或准备环境的画布不计入实际运行中。"
+              action={<SecondaryButton type="button" onClick={() => setFilter("")}>查看全部任务</SecondaryButton>}
+            />
+          )
+        ) : listStatus === "knowledge_history" ? (
+          <EmptyState
+            title="暂无知识整理历史"
+            hint="切换筛选条件查看其它任务。"
+            action={<SecondaryButton type="button" onClick={() => setFilter("")}>查看全部任务</SecondaryButton>}
+          />
+        ) : listStatus === "archived" ? (
+          <EmptyState
+            title="暂无已归档任务"
+            hint="切换筛选条件查看其它任务。"
+            action={<SecondaryButton type="button" onClick={() => setFilter("")}>查看全部任务</SecondaryButton>}
+          />
+        ) : canvases.length > 0 ? (
+          <EmptyState
+            title="没有匹配当前筛选的任务"
+            hint="切换筛选条件查看其它任务。"
+            action={<SecondaryButton type="button" onClick={() => setFilter("")}>查看全部任务</SecondaryButton>}
+          />
+        ) : (
+          <EmptyState
+            title="下达第一项任务"
+            hint="新建任务后将在这里展示进度与发现。"
+            action={project?.status === "active" && <PrimaryButton onClick={() => setCreating(true)}>下达任务</PrimaryButton>}
+          />
+        )
+      ) : (
+        <>
+          {filter === "running" && runningSummary.status === "unknown" && (
+            <div role="status" className="ds-task-partial-unknown">
+              部分画布缺少实际执行状态（{runningSummary.unknownCount} 个未确认），当前仅展示已确认实际运行中的画布，总数暂未确认。
+            </div>
+          )}
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-3">
+            {filtered.map((canvas, index) => (
+              <TaskListCard
+                key={canvas.id}
+                projectId={projectId}
+                canvas={canvas}
+                index={index}
+                clock={clock}
+                onToggleExecution={(item, paused) => void handleToggleExecution(item, paused)}
+                onCancelLastJob={(jobId) => void handleCancelLastJob(jobId)}
+                onStartNow={(id) => void handleStartNow(id)}
+                onResume={(id) => void handleResume(id)}
+                onRetry={(item, isCompose) => void handleRetry(item, isCompose)}
+                onArchive={(id) => void handleArchive(id)}
+                onUnarchive={(id) => void handleUnarchive(id)}
+                onDelete={(item) => void handleDelete(item)}
+              />
+            ))}
+          </div>
+        </>
       )}
     </div>
   );

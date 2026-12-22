@@ -270,6 +270,75 @@ if (!testDatabaseUrl) {
       assert.equal(scheduledProjection.execution_state, "running");
       assert.equal(scheduledProjection.pending_count, 1);
       assert.equal(scheduledProjection.execution_active_count, 0);
+      assert.equal(scheduledProjection.has_running_job, false);
+
+      // #1761 成对回归 + 准备态/暂停收尾反例：验证数据库只读聚合严格以 jobs.status = 'running' 判定 has_running_job
+      const runningProjectId = randomUUID();
+      const canvasRunningAndWaiting = randomUUID();
+      const canvasWaitingOnly = randomUUID();
+      const canvasPreparingOnly = randomUUID();
+      const canvasPausingRunning = randomUUID();
+      const canvasMultiRunning = randomUUID();
+      const canvasIdle = randomUUID();
+      await sql`INSERT INTO projects (id, name) VALUES (${runningProjectId}, ${`issue-1761-${randomUUID()}`})`;
+      await sql`
+        INSERT INTO canvases (id, project_id, title, target_json)
+        VALUES
+          (${canvasRunningAndWaiting}, ${runningProjectId}, 'running + waiting', '{}'::jsonb),
+          (${canvasWaitingOnly}, ${runningProjectId}, 'waiting + waiting', '{}'::jsonb),
+          (${canvasPreparingOnly}, ${runningProjectId}, 'claimed + provisioning', '{}'::jsonb),
+          (${canvasPausingRunning}, ${runningProjectId}, 'pausing + running', ${sql.json({
+            execution_control: {
+              paused: true,
+              paused_at: "2026-12-22T00:00:00.000Z",
+              paused_by: "operator",
+              reason: "manual_pause",
+            },
+          } as never)}),
+          (${canvasMultiRunning}, ${runningProjectId}, 'multi running', '{}'::jsonb),
+          (${canvasIdle}, ${runningProjectId}, 'idle', '{}'::jsonb)`;
+      await sql`
+        INSERT INTO jobs (project_id, canvas_id, type, status, priority, agent_snapshot_json, created_at)
+        VALUES
+          (${runningProjectId}, ${canvasRunningAndWaiting}, 'explore', 'running', 0, '{}'::jsonb, '2026-12-22T00:00:01.000Z'),
+          (${runningProjectId}, ${canvasRunningAndWaiting}, 'explore', 'waiting_human', 0, '{}'::jsonb, '2026-12-22T00:00:02.000Z'),
+          (${runningProjectId}, ${canvasWaitingOnly}, 'explore', 'waiting_human', 0, '{}'::jsonb, '2026-12-22T00:00:01.000Z'),
+          (${runningProjectId}, ${canvasWaitingOnly}, 'explore', 'waiting_human', 0, '{}'::jsonb, '2026-12-22T00:00:02.000Z'),
+          (${runningProjectId}, ${canvasPreparingOnly}, 'explore', 'claimed', 0, '{}'::jsonb, '2026-12-22T00:00:01.000Z'),
+          (${runningProjectId}, ${canvasPreparingOnly}, 'explore', 'provisioning', 0, '{}'::jsonb, '2026-12-22T00:00:02.000Z'),
+          (${runningProjectId}, ${canvasPausingRunning}, 'explore', 'running', 0, '{}'::jsonb, '2026-12-22T00:00:01.000Z'),
+          (${runningProjectId}, ${canvasMultiRunning}, 'explore', 'running', 0, '{}'::jsonb, '2026-12-22T00:00:01.000Z'),
+          (${runningProjectId}, ${canvasMultiRunning}, 'analyze', 'running', 0, '{}'::jsonb, '2026-12-22T00:00:02.000Z')`;
+      const runningListRes = await app.inject({
+        method: "GET",
+        url: `/projects/${runningProjectId}/canvases`,
+      });
+      assert.equal(runningListRes.statusCode, 200);
+      const byId = new Map(
+        (runningListRes.json() as Array<Record<string, unknown>>).map((row) => [String(row.id), row]),
+      );
+      // 成对回归：最新 Job 都是 waiting_human、execution_active_count 都是 2、execution_state 都是 running，但 has_running_job 精确区分
+      assert.equal(byId.get(canvasRunningAndWaiting)?.last_job_status, "waiting_human");
+      assert.equal(byId.get(canvasRunningAndWaiting)?.execution_active_count, 2);
+      assert.equal(byId.get(canvasRunningAndWaiting)?.execution_state, "running");
+      assert.equal(byId.get(canvasRunningAndWaiting)?.has_running_job, true);
+
+      assert.equal(byId.get(canvasWaitingOnly)?.last_job_status, "waiting_human");
+      assert.equal(byId.get(canvasWaitingOnly)?.execution_active_count, 2);
+      assert.equal(byId.get(canvasWaitingOnly)?.execution_state, "running");
+      assert.equal(byId.get(canvasWaitingOnly)?.has_running_job, false);
+
+      // 仅 claimed + provisioning 不计为实际运行中
+      assert.equal(byId.get(canvasPreparingOnly)?.execution_active_count, 2);
+      assert.equal(byId.get(canvasPreparingOnly)?.has_running_job, false);
+
+      // 已请求暂停但仍有 running：pausing + has_running_job=true
+      assert.equal(byId.get(canvasPausingRunning)?.execution_state, "pausing");
+      assert.equal(byId.get(canvasPausingRunning)?.has_running_job, true);
+
+      // 同画布多项 running：单画布布尔 true，空闲画布 false
+      assert.equal(byId.get(canvasMultiRunning)?.has_running_job, true);
+      assert.equal(byId.get(canvasIdle)?.has_running_job, false);
     } finally {
       if (stopListening) await stopListening().catch(() => undefined);
       await app.close().catch(() => undefined);

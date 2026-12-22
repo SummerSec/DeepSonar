@@ -5,6 +5,7 @@ import { checkpointManagedSecrets, prepareHumanCheckpointContext, persistHumanWa
 import { taskContractPrompt } from "./task-contract-preflight.js";
 import { prepareCompletionPayload } from "./completion-payload.js";
 import { createCompletionFailureDiagnostics } from "./completion-failure-diagnostic.js";
+import { createCompletionNudgeDecision } from "./completion-nudge-guard.js";
 import { createPiRuntimeRecoveryGuard } from "./pi-runtime-recovery-guard.js";
 import { createSharedAssetPublisher } from "./shared-asset-publish-control.js";
 import { createSharedAssetRequester, createVolumeManagerDeliveryRuntime } from "./shared-asset-request-control.js";
@@ -1792,6 +1793,11 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       publishStream(jobId, safeDiag as { type: string } & Record<string, unknown>, evidenceAttemptId, sequence);
       initialInput = `${hubResume.continuationInput}\n\n${initialInput}`;
     }
+    const localTerminal = () => ({
+      done: semanticState.done,
+      human: semanticState.human,
+      prepared: Boolean(completionReservation || planReservation),
+    });
     result = await runRealAgent(
     host,
     {
@@ -1803,9 +1809,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       model: runtimeModel,
       ...(piLaunch ? { modelProvider: piLaunch.provider } : {}),
       ...(provider === "pi" ? { modelBudget: snapshot.model_budget,
-        recoveryGuard: createPiRuntimeRecoveryGuard(sql, jobId, attemptId ?? "", () => ({
-          done: semanticState.done, human: semanticState.human, prepared: Boolean(completionReservation || planReservation),
-        })) } : {}),
+        recoveryGuard: createPiRuntimeRecoveryGuard(sql, jobId, attemptId ?? "", localTerminal) } : {}),
       reasoning,
       dshProvider,
       dshTaskMode: snapshot.dsh_task_mode,
@@ -1888,8 +1892,10 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
           },
         };
       },
-      // 协议完成门禁：mark_job_done 未到时由驱动层催促同一会话补齐（最多 3 次）
+      // 协议完成门禁：mark_job_done 未到时由驱动层催促同一会话补齐（最多 3 次）；
+      // Pi 与 DSH 共用同源催促决策，平台未决外部效果阻塞时停止催促。
       completionGate: () => Boolean(semanticState.done),
+      completionNudgeDecision: createCompletionNudgeDecision(sql, jobId, attemptId ?? "", localTerminal),
       nudgeMessage: platformControlNudge(controlToolNames, isHub ? "hub" : isVerify ? "verify" : "worker"),
       onProgress: (message) => {
         void emit("progress", { message }).catch(() => {});
@@ -1946,7 +1952,10 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
   } else if (isFinalAgentRunnerError(result)) {
     throw reconstructAgentRunError(result.error!, result.errorDetails, result.runnerErrorSource);
   }
-  if (!semanticState.done) throw completionDiagnostics.missingCompletionError();
+  if (!semanticState.done) {
+    if (await completionDiagnostics.tryHandoffPlatformBlocker(attemptId)) return;
+    throw completionDiagnostics.missingCompletionError();
+  }
 
   // Hub 决策在 Agent 结束后落地：避免工具调用后 Agent 尚未收尾时提前派生下一轮。
   const decision = isHub && semanticState.hub

@@ -3,7 +3,7 @@ import test, { mock } from "node:test";
 import { JSDOM } from "jsdom";
 import { act, createElement } from "react";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
-import { api, type CanvasSummary } from "../api";
+import { api, type CanvasSummary, type Project } from "../api";
 import { AuthProvider } from "../auth";
 import { ConfirmDialogProvider } from "../components/ConfirmDialog";
 
@@ -14,18 +14,23 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function canvas(id: string, findings: number): CanvasSummary {
+function canvas(id: string, findings: number, overrides: Partial<CanvasSummary> = {}): CanvasSummary {
   return {
     id, title: id, target_json: {}, created_at: "2026-11-21T00:00:00Z",
     status: "active", archived_at: null, started_at: null, ended_at: null,
     job_count: 0, active_count: 0, execution_active_count: 0, pending_count: 0,
+    has_running_job: false,
     execution_state: "running", root_status: null, report_status: null,
     finding_count: findings, confirmed_count: 0, last_job_id: null,
     last_job_status: null, last_job_priority: null, last_job_at: null,
+    ...overrides,
   };
 }
 
-test("task lists and counters belong to the selected project and status through loading, failures and polling", async () => {
+async function mountTasksPage(options: {
+  initialPath?: string;
+  projects?: Project[];
+} = {}) {
   const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://127.0.0.1" });
   const globals = {
     window: dom.window, document: dom.window.document, navigator: dom.window.navigator,
@@ -35,15 +40,27 @@ test("task lists and counters belong to the selected project and status through 
   const previous = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { value, configurable: true });
   const requests: { projectId: string; status: string; result: ReturnType<typeof deferred> }[] = [];
+  let detailCalls = 0;
   const polls = new Map<number, () => void>();
   let nextTimer = 0;
   const mocks = [
-    mock.method(api, "projects", async () => []),
-    mock.method(api, "authStatus", async () => ({ auth_required: true, has_users: true, bootstrap_available: false, default_admin_credentials_active: false, session_ttl_days: 1 })),
-    mock.method(api, "canvases", (projectId: string, options: { status: string }) => {
+    mock.method(api, "projects", async () => options.projects ?? []),
+    mock.method(api, "authStatus", async () => ({
+      auth_required: true, has_users: true, bootstrap_available: false,
+      default_admin_credentials_active: false, session_ttl_days: 1,
+    })),
+    mock.method(api, "canvases", (projectId: string, opts: { status: string }) => {
       const result = deferred();
-      requests.push({ projectId, status: options.status, result });
+      requests.push({ projectId, status: opts.status, result });
       return result.promise;
+    }),
+    mock.method(api, "canvas", async () => {
+      detailCalls += 1;
+      throw new Error("list page must not fetch per-canvas detail");
+    }),
+    mock.method(api, "canvasSummary", async () => {
+      detailCalls += 1;
+      throw new Error("list page must not fetch per-canvas summary");
     }),
     mock.method(globalThis, "setInterval", (callback: () => void, delay: number) => {
       const id = ++nextTimer;
@@ -63,8 +80,20 @@ test("task lists and counters belong to the selected project and status through 
     navigate = useNavigate();
     return createElement(TasksPage);
   }
+  await act(async () => root.render(createElement(
+    MemoryRouter,
+    { initialEntries: [options.initialPath ?? "/projects/A/tasks"] },
+    createElement(AuthProvider, null, createElement(ConfirmDialogProvider, null, createElement(
+      Routes,
+      null,
+      createElement(Route, { path: "/projects/:projectId/tasks", element: createElement(Page) }),
+    ))),
+  )));
+
   const text = () => container.textContent ?? "";
+  const statsGroup = () => container.querySelector('[role="group"][aria-label="任务列表统计"]');
   const counters = () => [...container.querySelectorAll('[role="group"][aria-label="任务列表统计"] strong')].map(node => node.textContent);
+  const cardTitles = () => [...container.querySelectorAll("article")].map(card => card.querySelector("a")?.textContent?.trim() ?? "");
   const request = () => requests.at(-1)!.result;
   const poll = () => act(async () => {
     assert.equal(polls.size, 1, "only the current list poll remains installed");
@@ -78,66 +107,20 @@ test("task lists and counters belong to the selected project and status through 
     });
     await act(async () => {
       const option = [...dom.window.document.querySelectorAll<HTMLButtonElement>('[role="option"]')].find(node => node.textContent?.trim() === label);
-      assert.ok(option);
+      assert.ok(option, `option ${label} exists`);
       option.click();
     });
   };
-  const noPreviousResult = (title: string) => {
-    assert.equal(container.querySelectorAll("article").length, 0, title);
-    assert.deepEqual(counters(), [], "unloaded counters must not reuse previous values or claim zero");
-    assert.doesNotMatch(text(), /下达第一项任务|暂无知识整理历史/, "unavailable data is not an empty result");
+  const clickButton = async (matcher: string | RegExp) => {
+    const button = [...container.querySelectorAll<HTMLButtonElement>("button")].find((node) => {
+      const label = node.textContent?.trim() ?? "";
+      return typeof matcher === "string" ? label === matcher : matcher.test(label);
+    });
+    assert.ok(button, `button matching ${String(matcher)} exists`);
+    await act(async () => button.click());
+    return button;
   };
-  try {
-    await act(async () => root.render(createElement(MemoryRouter, { initialEntries: ["/projects/A/tasks"] },
-      createElement(AuthProvider, null, createElement(ConfirmDialogProvider, null,
-        createElement(Routes, null, createElement(Route, { path: "/projects/:projectId/tasks", element: createElement(Page) })))))));
-    await act(async () => request().resolve([
-      { ...canvas("常用任务 A", 7), job_count: 1, active_count: 1, execution_active_count: 1 },
-      canvas("常用任务 B", 0),
-    ]));
-    assert.match(text(), /常用任务 A/);
-    assert.doesNotMatch(text(), /自动触发规则/);
-    assert.equal(container.querySelector('[role="tablist"][aria-label="任务工作台分区"]'), null);
-    assert.deepEqual(counters(), ["2", "1", "7"]);
-
-    await select("知识整理历史");
-    assert.deepEqual([requests.at(-1)!.projectId, requests.at(-1)!.status], ["A", "knowledge_history"]);
-    noPreviousResult("switching filters immediately hides the old tasks while the request is delayed");
-    assert.ok(container.querySelector('[role="status"][aria-label="正在加载任务列表"]'));
-    await act(async () => request().reject(new Error("历史暂不可用")));
-    assert.match(container.querySelector('[role="alert"]')?.textContent ?? "", /历史暂不可用/);
-    noPreviousResult("a failed history request must not leave active tasks under its heading");
-
-    await poll();
-    await act(async () => request().resolve([canvas("知识历史 A", 3)]));
-    assert.match(text(), /知识历史 A/);
-    assert.doesNotMatch(text(), /常用任务 A|历史暂不可用/);
-    assert.deepEqual(counters(), ["1", "0", "3"]);
-
-    await poll();
-    assert.match(text(), /知识历史 A/, "a refresh of the same filter keeps its last successful result");
-    const pendingRefresh = request();
-    await poll();
-    assert.equal(request(), pendingRefresh, "a slow refresh must not overlap another poll that could finish out of order");
-    assert.match(text(), /知识历史 A/);
-    await act(async () => request().reject(new Error("刷新暂不可用")));
-    assert.match(text(), /知识历史 A/);
-    assert.match(text(), /刷新暂不可用/);
-    assert.deepEqual(counters(), ["1", "0", "3"]);
-
-    await act(async () => navigate("/projects/B/tasks"));
-    assert.deepEqual([requests.at(-1)!.projectId, requests.at(-1)!.status], ["B", "knowledge_history"]);
-    noPreviousResult("switching projects hides the previous project's tasks and counters");
-    assert.doesNotMatch(text(), /刷新暂不可用/, "errors also belong to their project and filter");
-    const lateHistory = request();
-    await select("已归档");
-    const archived = request();
-    await act(async () => lateHistory.resolve([canvas("迟到的旧筛选结果", 9)]));
-    noPreviousResult("a late response cannot replace the current filter's loading state");
-    await act(async () => archived.resolve([]));
-    assert.deepEqual(counters(), ["0", "0", "0"], "a successful empty result can show real zero counts");
-    assert.doesNotMatch(text(), /迟到的旧筛选结果|知识历史 A/);
-  } finally {
+  const cleanup = () => {
     act(() => root.unmount());
     for (const item of mocks.reverse()) item.mock.restore();
     dom.window.close();
@@ -145,5 +128,394 @@ test("task lists and counters belong to the selected project and status through 
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
       else delete (globalThis as Record<string, unknown>)[key];
     }
+  };
+  return {
+    dom, container, requests, polls, navigate: (to: string) => act(async () => navigate(to)),
+    text, statsGroup, counters, cardTitles, request, poll, select, clickButton, cleanup,
+    detailCalls: () => detailCalls,
+  };
+}
+
+test("task lists and counters belong to the selected project and status through loading, failures and polling", async () => {
+  const env = await mountTasksPage();
+  const noPreviousResult = (title: string) => {
+    assert.equal(env.container.querySelectorAll("article").length, 0, title);
+    assert.deepEqual(env.counters(), [], "unloaded counters must not reuse previous values or claim zero");
+    assert.doesNotMatch(env.text(), /下达第一项任务|暂无知识整理历史/, "unavailable data is not an empty result");
+  };
+  try {
+    // 首次加载未完成时显示占位，不显示 0
+    assert.ok(env.container.querySelector('[data-testid="task-list-stats-skeleton"]'));
+    noPreviousResult("initial load displays placeholder without zero counts");
+
+    await act(async () => env.request().resolve([
+      { ...canvas("常用任务 A", 7), job_count: 1, active_count: 1, execution_active_count: 1, has_running_job: true },
+      canvas("常用任务 B", 0),
+    ]));
+    assert.match(env.text(), /常用任务 A/);
+    assert.deepEqual(env.counters(), ["2", "1", "1", "7"]);
+
+    await env.select("知识整理历史");
+    assert.deepEqual([env.requests.at(-1)!.projectId, env.requests.at(-1)!.status], ["A", "knowledge_history"]);
+    noPreviousResult("switching filters immediately hides the old tasks while the request is delayed");
+    assert.ok(env.container.querySelector('[role="status"][aria-label="正在加载任务列表"]'));
+    await act(async () => env.request().reject(new Error("历史暂不可用")));
+    assert.match(env.container.querySelector('[role="alert"]')?.textContent ?? "", /历史暂不可用/);
+    noPreviousResult("a failed history request must not leave active tasks under its heading");
+
+    await env.poll();
+    await act(async () => env.request().resolve([canvas("知识历史 A", 3)]));
+    assert.match(env.text(), /知识历史 A/);
+    assert.doesNotMatch(env.text(), /常用任务 A|历史暂不可用/);
+    assert.doesNotMatch(env.statsGroup()?.textContent ?? "", /实际运行中/, "知识整理历史视图隐藏实际运行中指标");
+    assert.deepEqual(env.counters(), ["1", "0", "3"]);
+
+    await env.poll();
+    assert.match(env.text(), /知识历史 A/, "a refresh of the same filter keeps its last successful result");
+    const pendingRefresh = env.request();
+    await env.poll();
+    assert.equal(env.request(), pendingRefresh, "a slow refresh must not overlap another poll that could finish out of order");
+    assert.match(env.text(), /知识历史 A/);
+    await act(async () => env.request().reject(new Error("刷新暂不可用")));
+    assert.match(env.text(), /知识历史 A/);
+    assert.match(env.container.querySelector('[role="alert"]')?.textContent ?? "", /刷新失败，显示上次结果.*上次成功时间.*刷新暂不可用/);
+    assert.deepEqual(env.counters(), ["1", "0", "3"]);
+
+    await env.navigate("/projects/B/tasks");
+    assert.deepEqual([env.requests.at(-1)!.projectId, env.requests.at(-1)!.status], ["B", "knowledge_history"]);
+    noPreviousResult("switching projects hides the previous project's tasks and counters");
+    assert.doesNotMatch(env.text(), /刷新暂不可用/, "errors also belong to their project and filter");
+    const lateHistory = env.request();
+    await env.select("已归档");
+    const archived = env.request();
+    await act(async () => lateHistory.resolve([canvas("迟到的旧筛选结果", 9)]));
+    noPreviousResult("a late response cannot replace the current filter's loading state");
+    await act(async () => archived.resolve([]));
+    assert.doesNotMatch(env.statsGroup()?.textContent ?? "", /实际运行中/, "归档视图隐藏实际运行中指标");
+    assert.deepEqual(env.counters(), ["0", "0", "0"], "a successful empty result can show real zero counts");
+    assert.doesNotMatch(env.text(), /迟到的旧筛选结果|知识历史 A/);
+    assert.equal(env.detailCalls(), 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("#1761 五画布样例：统计栏顺序、点击与下拉等价筛选、基数稳定、刷新同步与口径边界", async () => {
+  const env = await mountTasksPage();
+  const fiveCanvases: CanvasSummary[] = [
+    // A：1 项运行中 + 1 项等待人工（最新为 waiting_human，等待不遮盖执行）
+    canvas("画布 A", 2, {
+      job_count: 2, active_count: 2, execution_active_count: 2,
+      has_running_job: true, last_job_status: "waiting_human",
+    }),
+    // B：同画布多项同时执行，只计 1 个；已请求暂停但仍有 running，保留原暂停收尾提示
+    canvas("画布 B", 0, {
+      job_count: 3, active_count: 2, execution_active_count: 2,
+      execution_state: "pausing", has_running_job: true, last_job_status: "running",
+    }),
+    // C：仅排队（pending）
+    canvas("画布 C", 1, {
+      job_count: 1, active_count: 1, execution_active_count: 0, pending_count: 1,
+      has_running_job: false, last_job_status: "pending",
+    }),
+    // D：仅等待人工（成对反例：execution_active_count=2 但无 running）
+    canvas("画布 D", 0, {
+      job_count: 2, active_count: 2, execution_active_count: 2,
+      has_running_job: false, last_job_status: "waiting_human",
+    }),
+    // E：尚未到计划开始时间
+    canvas("画布 E", 0, {
+      job_count: 1, active_count: 1, execution_active_count: 0, pending_count: 1,
+      target_json: { schedule: { start_at: "2099-01-01T00:00:00.000Z" } },
+      has_running_job: false, last_job_status: "pending",
+    }),
+  ];
+  try {
+    await act(async () => env.request().resolve(fiveCanvases));
+
+    // 顺序与数值：全部任务 5、正在推进 5、实际运行中 2、风险发现 3
+    const statsText = env.statsGroup()?.textContent ?? "";
+    assert.match(statsText, /全部任务5.*正在推进5.*实际运行中2.*风险发现3/);
+    assert.deepEqual(env.counters(), ["5", "5", "2", "3"]);
+    assert.deepEqual(env.cardTitles(), ["画布 A", "画布 B", "画布 C", "画布 D", "画布 E"]);
+
+    // 点击「实际运行中」统计按钮：仅显示 A、B，保留 B 原暂停进度提示，且统计基数保持稳定
+    const runningBtn = await env.clickButton(/^实际运行中2$/);
+    assert.equal(runningBtn.getAttribute("aria-pressed"), "true");
+    assert.deepEqual(env.cardTitles(), ["画布 A", "画布 B"]);
+    assert.match(env.text(), /暂停中 · 2 个收尾/);
+    assert.deepEqual(env.counters(), ["5", "5", "2", "3"], "切换本地筛选时统计基数保持稳定");
+    assert.equal(env.requests.length, 1, "本地筛选复用同一批列表数据，不发新请求");
+
+    // 点击「清除筛选」恢复全部 5 项
+    await env.clickButton("清除筛选");
+    assert.deepEqual(env.cardTitles(), ["画布 A", "画布 B", "画布 C", "画布 D", "画布 E"]);
+
+    // 下拉框选择「实际运行中」进入完全相同的筛选结果，点「全部任务」可回到全部任务
+    await env.select("实际运行中");
+    assert.deepEqual(env.cardTitles(), ["画布 A", "画布 B"]);
+    assert.equal(
+      env.container.querySelector<HTMLButtonElement>('button[aria-label^="实际运行中"]')?.getAttribute("aria-pressed"),
+      "true",
+    );
+    await env.clickButton(/^全部任务5$/);
+    assert.deepEqual(env.cardTitles(), ["画布 A", "画布 B", "画布 C", "画布 D", "画布 E"]);
+
+    // 既有「正在推进」「已有发现」回归通过且基数不变
+    await env.select("正在推进");
+    assert.deepEqual(env.cardTitles(), ["画布 A", "画布 B", "画布 C", "画布 D", "画布 E"]);
+    assert.deepEqual(env.counters(), ["5", "5", "2", "3"]);
+    await env.select("已有发现");
+    assert.deepEqual(env.cardTitles(), ["画布 A", "画布 C"]);
+    assert.deepEqual(env.counters(), ["5", "5", "2", "3"]);
+
+    // 切回「实际运行中」，并在下一次定时刷新中让 B 结束执行 -> 数字与明细同批更新
+    await env.clickButton(/^实际运行中2$/);
+    assert.deepEqual(env.cardTitles(), ["画布 A", "画布 B"]);
+    await env.poll();
+    await act(async () => env.request().resolve([
+      fiveCanvases[0],
+      canvas("画布 B", 0, {
+        job_count: 3, active_count: 0, execution_active_count: 0,
+        execution_state: "paused", has_running_job: false, ended_at: "2026-12-22T01:00:00.000Z",
+        root_status: "succeeded", last_job_status: "succeeded",
+      }),
+      ...fiveCanvases.slice(2),
+    ]));
+    assert.deepEqual(env.counters(), ["5", "4", "1", "3"]);
+    assert.deepEqual(env.cardTitles(), ["画布 A"]);
+
+    // 键盘聚焦查看指标说明并按 Escape 关闭
+    const helpBtn = env.container.querySelector<HTMLButtonElement>('button[aria-label="实际运行中统计说明"]');
+    assert.ok(helpBtn, "实际运行中说明按钮存在且可聚焦");
+    await act(async () => { helpBtn.focus(); });
+    const tooltip = env.dom.window.document.querySelector('[role="tooltip"]');
+    assert.ok(tooltip);
+    assert.equal(
+      tooltip.textContent?.trim(),
+      "按画布计数。同一画布里多项工作同时执行，只计 1 个。只在等待的画布不计入。",
+    );
+    await act(async () => {
+      helpBtn.dispatchEvent(new env.dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    assert.equal(env.dom.window.document.querySelector('[role="tooltip"]'), null);
+
+    // 切到归档视图时不串「实际运行中」筛选，切回后不污染历史数据
+    await env.select("已归档");
+    assert.equal(env.requests.at(-1)!.status, "archived");
+    await act(async () => env.request().resolve([
+      canvas("归档画布 Z", 0, { status: "archived", archived_at: "2026-12-22T00:00:00Z", has_running_job: false }),
+    ]));
+    assert.deepEqual(env.cardTitles(), ["归档画布 Z"]);
+    assert.doesNotMatch(env.statsGroup()?.textContent ?? "", /实际运行中/);
+    assert.equal(env.detailCalls(), 0, "绝不为每个画布额外请求详情");
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("#1761 首次失败可重试、合法零值与空项目引导、未知状态不伪造 0、刷新恢复与失去权限立即清旧数据", async () => {
+  const env = await mountTasksPage({
+    projects: [{ id: "A", name: "测试项目", status: "active" } as Project],
+  });
+  try {
+    // 1) 首次加载失败：提示可重试，不显示 0，不误报空项目
+    await act(async () => env.request().reject(new Error("后端暂不可用")));
+    assert.deepEqual(env.counters(), []);
+    assert.match(env.container.querySelector('[role="alert"]')?.textContent ?? "", /任务列表加载失败.*后端暂不可用/);
+    assert.doesNotMatch(env.text(), /下达第一项任务/);
+
+    // 点击「重试」重新请求，返回仅有 claimed/provisioning 的画布 -> 合法零值
+    await env.clickButton("重试");
+    assert.equal(env.requests.length, 2);
+    await act(async () => env.request().resolve([
+      canvas("仅准备环境画布", 0, {
+        job_count: 2, active_count: 2, execution_active_count: 2,
+        has_running_job: false, last_job_status: "provisioning",
+      }),
+    ]));
+    assert.equal(env.container.querySelector('[role="alert"]'), null);
+    assert.deepEqual(env.counters(), ["1", "1", "0", "0"]);
+
+    // 筛选「实际运行中」无结果：显示「当前没有实际运行中的画布」+「查看全部任务」
+    await env.clickButton(/^实际运行中0$/);
+    assert.match(env.text(), /当前没有实际运行中的画布/);
+    await env.clickButton("查看全部任务");
+    assert.deepEqual(env.cardTitles(), ["仅准备环境画布"]);
+
+    // 2) 空项目本身：保留新建任务引导，且合法零值显示 0
+    await env.poll();
+    await act(async () => env.request().resolve([]));
+    assert.deepEqual(env.counters(), ["0", "0", "0", "0"]);
+    assert.match(env.text(), /下达第一项任务/);
+
+    // 3) 数据未知（缺少 has_running_job）：显示占位「—」而非 0，筛选时诚实提示无法确认
+    await env.poll();
+    await act(async () => env.request().resolve([
+      canvas("缺字段画布", 0, {
+        job_count: 1, active_count: 1, execution_active_count: 1,
+        has_running_job: undefined, last_job_status: "running",
+      }),
+    ]));
+    assert.deepEqual(env.counters(), ["1", "1", "—", "0"]);
+    await env.clickButton(/^实际运行中—$/);
+    assert.match(env.text(), /当前无法确认实际运行中的画布/);
+    assert.doesNotMatch(env.text(), /当前没有实际运行中的画布/);
+    await env.clickButton("查看全部任务");
+
+    // 4) 部分缺失（1 条已确认 running + 1 条缺字段）：总数仍显示「—」，筛选展示已确认子集并给未确认提示
+    await env.poll();
+    await act(async () => env.request().resolve([
+      canvas("已确认运行", 0, { job_count: 1, active_count: 1, execution_active_count: 1, has_running_job: true }),
+      canvas("状态缺失", 0, { job_count: 1, active_count: 1, execution_active_count: 1, has_running_job: undefined }),
+    ]));
+    assert.deepEqual(env.counters(), ["2", "2", "—", "0"]);
+    await env.clickButton(/^实际运行中—$/);
+    assert.deepEqual(env.cardTitles(), ["已确认运行"]);
+    assert.match(env.text(), /部分画布缺少实际执行状态（1 个未确认）/);
+    await env.clickButton("清除筛选");
+    assert.deepEqual(env.cardTitles(), ["已确认运行", "状态缺失"]);
+
+    // 5) 后续普通刷新失败：保留上次结果 + 显示「刷新失败，显示上次结果」与上次成功时间；恢复成功后移除提示
+    await env.poll();
+    await act(async () => env.request().resolve([
+      canvas("恢复基线画布", 0, { job_count: 1, active_count: 1, execution_active_count: 1, has_running_job: true }),
+    ]));
+    assert.deepEqual(env.counters(), ["1", "1", "1", "0"]);
+    await env.poll();
+    await act(async () => env.request().reject(new Error("502 gateway error")));
+    assert.deepEqual(env.counters(), ["1", "1", "1", "0"]);
+    assert.deepEqual(env.cardTitles(), ["恢复基线画布"]);
+    assert.match(
+      env.container.querySelector('[role="alert"]')?.textContent ?? "",
+      /刷新失败，显示上次结果.*上次成功时间：.+502 gateway error/,
+    );
+    await env.poll();
+    await act(async () => env.request().resolve([
+      canvas("恢复基线画布", 0, { job_count: 1, active_count: 1, execution_active_count: 1, has_running_job: true }),
+    ]));
+    assert.equal(env.container.querySelector('[role="alert"]'), null, "恢复成功后移除刷新失败提示");
+
+    // 6) 失去权限（403 / 401）：立即清空曾经可见的数字和明细，不得继续展示旧数据
+    await env.poll();
+    await act(async () => env.request().reject(
+      Object.assign(new Error("/projects/A/canvases -> 403: PROJECT_SCOPE_FORBIDDEN"), { status: 403 }),
+    ));
+    assert.equal(env.container.querySelectorAll("article").length, 0, "403 立即隐藏旧任务卡片");
+    assert.deepEqual(env.counters(), [], "403 立即清空旧统计数字");
+    assert.match(env.container.querySelector('[role="alert"]')?.textContent ?? "", /无权查看当前项目的任务列表/);
+    assert.equal(env.detailCalls(), 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("旧书签 /tasks?view=automation 不渲染手工规则表单或分区标签，且保留实际运行中筛选", async () => {
+  const env = await mountTasksPage({
+    initialPath: "/projects/A/tasks?view=automation",
+  });
+  try {
+    await act(async () => env.request().resolve([
+      canvas("运行画布 A", 1, { job_count: 1, active_count: 1, execution_active_count: 1, has_running_job: true }),
+      canvas("排队画布 B", 0, { job_count: 1, active_count: 1, execution_active_count: 0, pending_count: 1, has_running_job: false }),
+    ]));
+    assert.doesNotMatch(env.text(), /自动触发规则|新建规则/);
+    assert.equal(env.container.querySelector('[role="tablist"][aria-label="任务工作台分区"]'), null);
+    assert.deepEqual(env.counters(), ["2", "2", "1", "1"]);
+    const runningBtn = await env.clickButton(/^实际运行中1$/);
+    assert.equal(runningBtn.getAttribute("aria-pressed"), "true");
+    assert.deepEqual(env.cardTitles(), ["运行画布 A"]);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("#1761 HelpTip 区分点击固定与悬停暂显（mouseEnter→pointerDown→click 保持展开、再次点击关闭）且 375px 视口不越界", async () => {
+  const env = await mountTasksPage();
+  try {
+    await act(async () => env.request().resolve([
+      canvas("运行画布 A", 0, { job_count: 1, active_count: 1, execution_active_count: 1, has_running_job: true }),
+    ]));
+
+    const helpBtn = env.container.querySelector<HTMLButtonElement>('button[aria-label="实际运行中统计说明"]');
+    assert.ok(helpBtn, "实际运行中统计说明按钮存在");
+    assert.equal(helpBtn.getAttribute("aria-expanded"), "false");
+
+    // 模拟桌面鼠标完整链路：mouseEnter → pointerDown → click（必须 pin 住并保持展开，不能被误关）
+    await act(async () => {
+      helpBtn.dispatchEvent(new env.dom.window.MouseEvent("mouseover", { bubbles: true }));
+    });
+    assert.equal(helpBtn.getAttribute("aria-expanded"), "true");
+    assert.ok(env.dom.window.document.querySelector('[role="tooltip"]'));
+
+    await act(async () => {
+      helpBtn.dispatchEvent(new env.dom.window.Event("pointerdown", { bubbles: true }));
+      helpBtn.click();
+    });
+    // 鼠标移开超过 80ms 后，已点击固定的气泡仍须保持展开
+    await act(async () => {
+      helpBtn.dispatchEvent(new env.dom.window.MouseEvent("mouseout", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    });
+    assert.equal(helpBtn.getAttribute("aria-expanded"), "true");
+    assert.ok(
+      env.dom.window.document.querySelector('[role="tooltip"]'),
+      "mouseEnter 后点击应固定展开，鼠标移开不应在 80ms 后关闭",
+    );
+
+    // 再次点击 ?：取消固定并立即关闭
+    await act(async () => {
+      helpBtn.click();
+    });
+    assert.equal(helpBtn.getAttribute("aria-expanded"), "false");
+    assert.equal(env.dom.window.document.querySelector('[role="tooltip"]'), null);
+
+    // 点击展开后，点击页面外部应关闭气泡
+    await act(async () => {
+      helpBtn.click();
+    });
+    assert.equal(helpBtn.getAttribute("aria-expanded"), "true");
+    await act(async () => {
+      env.dom.window.document.body.dispatchEvent(new env.dom.window.Event("pointerdown", { bubbles: true }));
+    });
+    assert.equal(helpBtn.getAttribute("aria-expanded"), "false");
+    assert.equal(env.dom.window.document.querySelector('[role="tooltip"]'), null);
+
+    // 375px 窄屏：无论触发按钮靠右边缘还是左边缘，气泡中心坐标与左右边界均不得越出视口 [0, 375]
+    Object.defineProperty(env.dom.window, "innerWidth", { value: 375, configurable: true });
+    const mockRect = (left: number, width: number, top = 200): DOMRect => ({
+      x: left, y: top, left, top, width, height: 24, right: left + width, bottom: top + 24,
+      toJSON: () => ({}),
+    });
+    const bubbleWidth = 280;
+    const origGetRect = env.dom.window.HTMLElement.prototype.getBoundingClientRect;
+    env.dom.window.HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      if (this.getAttribute("role") === "tooltip") return mockRect(0, bubbleWidth, 160);
+      return origGetRect.call(this);
+    };
+    try {
+      // 靠右边缘：left=340, width=24
+      helpBtn.getBoundingClientRect = () => mockRect(340, 24, 200);
+      await act(async () => { helpBtn.click(); });
+      const rightEdgeTip = env.dom.window.document.querySelector<HTMLElement>('[role="tooltip"]');
+      assert.ok(rightEdgeTip);
+      const rightCenter = Number.parseFloat(rightEdgeTip.style.left);
+      assert.ok(rightCenter - bubbleWidth / 2 >= 12, `右侧贴边时气泡左缘 ${rightCenter - bubbleWidth / 2} 不得越界`);
+      assert.ok(rightCenter + bubbleWidth / 2 <= 375 - 12, `右侧贴边时气泡右缘 ${rightCenter + bubbleWidth / 2} 不得越界`);
+      await act(async () => { helpBtn.click(); });
+
+      // 靠左边缘：left=6, width=18
+      helpBtn.getBoundingClientRect = () => mockRect(6, 18, 200);
+      await act(async () => { helpBtn.click(); });
+      const leftEdgeTip = env.dom.window.document.querySelector<HTMLElement>('[role="tooltip"]');
+      assert.ok(leftEdgeTip);
+      const leftCenter = Number.parseFloat(leftEdgeTip.style.left);
+      assert.ok(leftCenter - bubbleWidth / 2 >= 12, `左侧贴边时气泡左缘 ${leftCenter - bubbleWidth / 2} 不得越界`);
+      assert.ok(leftCenter + bubbleWidth / 2 <= 375 - 12, `左侧贴边时气泡右缘 ${leftCenter + bubbleWidth / 2} 不得越界`);
+    } finally {
+      env.dom.window.HTMLElement.prototype.getBoundingClientRect = origGetRect;
+    }
+  } finally {
+    env.cleanup();
   }
 });

@@ -28,6 +28,28 @@ import type {
 } from "@deepsonar/shared-types";
 
 import { ApiRequestError, parseRetryAfterSec, type ApiErrorBody } from "./login-error";
+import {
+  authFetch,
+  getApiAccessToken,
+  getLocalToken,
+  getSessionToken,
+  isUserSessionToken,
+  maskTokenForDisplay,
+  setApiAccessToken,
+  setLocalToken,
+  setSessionToken,
+} from "./auth-session";
+
+export {
+  getApiAccessToken,
+  getLocalToken,
+  getSessionToken,
+  isUserSessionToken,
+  maskTokenForDisplay,
+  setApiAccessToken,
+  setLocalToken,
+  setSessionToken,
+};
 
 export type { ModuleSelectorKind, ParsedModuleSelector } from "@deepsonar/shared-types";
 export type { EffectiveFindingProtocol, FindingProtocolConfig } from "@deepsonar/shared-types";
@@ -307,7 +329,7 @@ function checkAssetVisibility(operation: "read" | "write", status: number, code?
 }
 
 async function readReportPart(reportId: string, part: "citations" | "markdown", signal: AbortSignal) {
-  const res = await fetch(`/api/reports/${encodeURIComponent(reportId)}/${part}`, { headers: authHeaders(), cache: "no-store", signal });
+  const res = await authFetch(`/reports/${encodeURIComponent(reportId)}/${part}`, { cache: "no-store", signal });
   if (res.ok) return res;
   if (res.status === 401) throw new AssetReadError("登录已失效，请重新登录。");
   if (res.status === 403) throw new AssetReadError("当前账号无权读取这版报告。");
@@ -316,7 +338,7 @@ async function readReportPart(reportId: string, part: "citations" | "markdown", 
 }
 
 async function readAsset(path: string, signal?: AbortSignal): Promise<Response> {
-  const res = await fetch(`/api${path}`, { headers: authHeaders(), cache: "no-store", signal });
+  const res = await authFetch(path, { cache: "no-store", signal });
   if (res.ok) return res;
   const body = [401, 403, 404, 410].includes(res.status) ? null : await res.json().catch(() => null);
   checkAssetVisibility("read", res.status, body?.error);
@@ -436,6 +458,8 @@ export interface CanvasDelta {
   active_count: CanvasLifecycleRollup["active_count"];
   execution_active_count?: number;
   pending_count?: number;
+  /** 仅当画布存在至少 1 项 jobs.status='running' 的工作时为 true；缺失时保留未知。 */
+  has_running_job?: boolean;
   execution_state?: TaskExecutionState;
   job_count: CanvasLifecycleRollup["job_count"];
   started_at: CanvasLifecycleRollup["started_at"];
@@ -639,6 +663,8 @@ export type CanvasLifecycle = CanvasLifecycleRollup & {
   /** Execution pause drain count; pending Jobs are counted separately. */
   execution_active_count: number;
   pending_count: number;
+  /** 画布是否存在至少 1 项 status='running' 的工作；缺值时按未知处理，不得误作 false。 */
+  has_running_job?: boolean;
   execution_state: TaskExecutionState;
   /** 画布上累计 Job 数量。 */
   job_count: number;
@@ -663,6 +689,8 @@ export type CanvasSummary = CanvasLifecycleRollup & {
   active_count: number;
   execution_active_count: number;
   pending_count: number;
+  /** 画布是否存在至少 1 项 status='running' 的工作；缺值时按未知处理，不得误作 false。 */
+  has_running_job?: boolean;
   execution_state: TaskExecutionState;
   /** 当前根节点/报告阶段，避免列表从 last_job_status 推断任务终态。 */
   root_status: string | null;
@@ -2213,26 +2241,30 @@ async function get<T>(
   signalOrOpts?: AbortSignal | { signal?: AbortSignal; cache?: RequestCache },
 ): Promise<T> {
   const opts = signalOrOpts && "aborted" in signalOrOpts ? { signal: signalOrOpts } : signalOrOpts;
-  const res = await fetch(`/api${path}`, {
-    headers: authHeaders(),
+  const res = await authFetch(path, {
     ...(opts?.signal ? { signal: opts.signal } : {}),
     ...(opts?.cache ? { cache: opts.cache } : {}),
   });
   if (!res.ok) {
     let detail = "";
+    let errorCode: string | null = null;
     try {
       const err = (await res.json()) as { error?: string; message?: string; error_code?: string };
+      errorCode = typeof err.error_code === "string" ? err.error_code : null;
       detail = [err.error_code, err.error ?? err.message].filter(Boolean).join(": ");
     } catch {
       /* ignore non-JSON error body */
     }
-    throw new Error(detail ? `${path} -> ${res.status}: ${detail}` : `${path} -> ${res.status}`);
+    throw Object.assign(
+      new Error(detail ? `${path} -> ${res.status}: ${detail}` : `${path} -> ${res.status}`),
+      { status: res.status, errorCode },
+    );
   }
   return res.json() as Promise<T>;
 }
 
 async function getTaskReport(path: string): Promise<TaskReport> {
-  const res = await fetch(`/api${path}`, { headers: authHeaders() });
+  const res = await authFetch(path);
   if (!res.ok) {
     let body: unknown;
     try {
@@ -2265,7 +2297,7 @@ async function getTaskReport(path: string): Promise<TaskReport> {
 }
 
 async function readDirectory(path: string, signal?: AbortSignal) {
-  const res = await fetch(`/api${path}`, { headers: authHeaders(), cache: "no-store", signal });
+  const res = await authFetch(path, { cache: "no-store", signal });
   if (res.status === 401 || res.status === 403) throw new AssetUnavailableError("当前账号无权查看这个文件目录。", "directory");
   if (res.status === 404 || res.status === 410) throw new AssetUnavailableError("该文件目录已不可用。", "directory");
   if (!res.ok) {
@@ -2289,7 +2321,7 @@ function directoryQuery(page: SharedAssetQuery) {
 }
 
 async function writeAsset<T = SavedAsset>(path: string, method: "POST" | "PATCH" | "DELETE", headers: Record<string, string>, body?: File | string) {
-  const res = await fetch(`/api${path}`, { method, headers: { ...authHeaders(), ...headers }, body });
+  const res = await authFetch(path, { method, headers, body });
   if (!res.ok) {
     const problem = await res.json().catch(() => null);
     checkAssetVisibility("write", res.status, problem?.error);
@@ -2364,7 +2396,7 @@ async function responseErrorDetail(res: Response): Promise<string> {
 
 /** Fetch an authenticated binary and trigger a local browser download. */
 export async function downloadAuthenticatedFile(path: string, fallbackFilename: string): Promise<void> {
-  const res = await fetch(`/api${path}`, { headers: authHeaders() });
+  const res = await authFetch(path);
   if (!res.ok) throw new Error(await responseErrorDetail(res));
   return saveFileResponse(res, fallbackFilename);
 }
@@ -2391,90 +2423,6 @@ async function saveFileResponse(res: Response, fallbackFilename: string, signal?
     // revoking synchronously can cancel downloads in Chromium/WebKit.
     setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
   }
-}
-
-/**
- * 浏览器侧鉴权材料（DEEPSONAR_AUTH_REQUIRED 时 Web 调 API 用）。
- * 用户会话与平台 API Token 分 key 存放，避免设置页把会话 secret 当成「可编辑本机令牌」摊开。
- * 请求优先级：会话 token > API Token。
- */
-const SESSION_TOKEN_KEY = "deepsonar_session";
-const API_TOKEN_KEY = "deepsonar_api_token";
-
-/** 用户会话明文形如 deepsonar_user_<env>_<prefix>_<secret> */
-export function isUserSessionToken(token: string): boolean {
-  return token.startsWith("deepsonar_user_");
-}
-
-export function getSessionToken(): string {
-  try {
-    return localStorage.getItem(SESSION_TOKEN_KEY) ?? "";
-  } catch {
-    return "";
-  }
-}
-
-export function setSessionToken(token: string): void {
-  try {
-    if (token) localStorage.setItem(SESSION_TOKEN_KEY, token);
-    else localStorage.removeItem(SESSION_TOKEN_KEY);
-  } catch {
-    /* ignore */
-  }
-}
-
-export function getApiAccessToken(): string {
-  try {
-    return localStorage.getItem(API_TOKEN_KEY) ?? "";
-  } catch {
-    return "";
-  }
-}
-
-export function setApiAccessToken(token: string): void {
-  try {
-    if (token) localStorage.setItem(API_TOKEN_KEY, token);
-    else localStorage.removeItem(API_TOKEN_KEY);
-  } catch {
-    /* ignore */
-  }
-}
-
-/** 当前请求实际使用的 Bearer（会话优先） */
-export function getLocalToken(): string {
-  return getSessionToken() || getApiAccessToken();
-}
-
-/**
- * 写入鉴权材料：空串清空两者；用户会话 / API Token 按格式分流。
- * 粘贴 API Token 时会清掉会话，避免「会话优先」导致新 Token 不生效。
- */
-export function setLocalToken(token: string): void {
-  if (!token) {
-    setSessionToken("");
-    setApiAccessToken("");
-    return;
-  }
-  if (isUserSessionToken(token)) {
-    setSessionToken(token);
-  } else {
-    setSessionToken("");
-    setApiAccessToken(token);
-  }
-}
-
-/** 展示用：保留前缀，遮住 secret（不用于鉴权） */
-export function maskTokenForDisplay(token: string): string {
-  if (!token) return "";
-  const m = token.match(/^(deepsonar_(?:user_)?[a-z0-9]+_[0-9a-f]{8})_([A-Za-z0-9_-]+)$/i);
-  if (m) return `${m[1]}_${"•".repeat(Math.min(12, m[2].length))}`;
-  if (token.length <= 16) return "•".repeat(token.length);
-  return `${token.slice(0, 12)}${"•".repeat(8)}…`;
-}
-
-function authHeaders(): Record<string, string> {
-  const t = getLocalToken();
-  return t ? { Authorization: `Bearer ${t}` } : {};
 }
 
 export interface AuthStatus {
@@ -2517,13 +2465,13 @@ export interface LoginResult {
 async function send<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   // 无 body 时不要带 application/json，否则 Fastify 会因空 JSON body 直接 400
   // （FST_ERR_CTP_EMPTY_JSON_BODY）—— 凭据测试/同步/取消/归档等无参 POST 都会踩中
-  const headers: Record<string, string> = { ...authHeaders() };
+  const headers: Record<string, string> = {};
   let payload: string | undefined;
   if (body !== undefined) {
     headers["content-type"] = "application/json";
     payload = JSON.stringify(body);
   }
-  const res = await fetch(`/api${path}`, { method, headers, body: payload, signal });
+  const res = await authFetch(path, { method, headers, body: payload, signal });
   if (!res.ok) {
     let errorBody: ApiErrorBody | null = null;
     try {
@@ -2986,12 +2934,12 @@ export const api = {
     get<ProjectFindingsSummary>(`/projects/${projectId}/findings/summary${qs({ ...opts })}`),
   finding: (id: string) => get<FindingDetail>(`/findings/${id}`),
   findingCandidates: async (id: string, cursor?: string | null, signal?: AbortSignal): Promise<FindingCandidatePage> => {
-    const response = await fetch(`/api/findings/${encodeURIComponent(id)}/candidates${qs({ cursor })}`, { headers: authHeaders(), signal });
+    const response = await authFetch(`/findings/${encodeURIComponent(id)}/candidates${qs({ cursor })}`, { signal });
     if (!response.ok) throw Object.assign(new Error("候选读取失败"), { status: response.status });
     return response.json() as Promise<FindingCandidatePage>;
   },
   findingLexicalSearch: async (id: string, cursor?: string | null, signal?: AbortSignal): Promise<FindingLexicalSearchResult> => {
-    const response = await fetch(`/api/findings/${encodeURIComponent(id)}/lexical-search${qs({ cursor })}`, { headers: authHeaders(), signal });
+    const response = await authFetch(`/findings/${encodeURIComponent(id)}/lexical-search${qs({ cursor })}`, { signal });
     if (!response.ok) throw Object.assign(new Error("词法检索读取失败"), { status: response.status });
     return response.json() as Promise<FindingLexicalSearchResult>;
   },
@@ -3197,7 +3145,7 @@ export const api = {
   listPlatformExports: () => get<DataExportRow[]>(`/platform/exports`),
   getExport: (id: string) => get<DataExportRow>(`/exports/${id}`),
   downloadExport: async (id: string): Promise<void> => {
-    const res = await fetch(`/api/exports/${id}/download`, { headers: authHeaders(), cache: "no-store" });
+    const res = await authFetch(`/exports/${id}/download`, { cache: "no-store" });
     if (res.status === 403) throw new Error("当前账号无权下载该数据包。");
     if (res.status === 410) throw new Error("数据包已过期，请重新导出。");
     if (res.status === 409) {
@@ -3211,10 +3159,9 @@ export const api = {
   deleteExport: (id: string) => send<{ ok: boolean }>("DELETE", `/exports/${id}`),
   /** 上传 .deepsonarpack（raw body） */
   uploadImport: async (file: Blob): Promise<DataImportRow> => {
-    const res = await fetch(`/api/imports`, {
+    const res = await authFetch(`/imports`, {
       method: "POST",
       headers: {
-        ...authHeaders(),
         "content-type": "application/x-deepsonarpack",
       },
       body: file,
@@ -3298,8 +3245,8 @@ export const api = {
     { auto_update, ...options },
   ),
   /** 用户认证 */
-  authStatus: () => get<AuthStatus>("/auth/status"),
-  authMe: () => get<AuthMe>("/auth/me"),
+  authStatus: (signal?: AbortSignal) => get<AuthStatus>("/auth/status", signal),
+  authMe: (signal?: AbortSignal) => get<AuthMe>("/auth/me", signal),
   createWsTicket: (jobId: string, purpose: "stream" | "terminal" = "stream") =>
     send<WsTicket>("POST", "/auth/ws-ticket", { job_id: jobId, purpose }),
   login: (body: { username: string; password: string }) =>

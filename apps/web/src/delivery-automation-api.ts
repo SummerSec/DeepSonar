@@ -8,7 +8,7 @@ import type {
   DeliverySummaryResponse,
   DeliveryVerdict,
 } from "@deepsonar/shared-types";
-import { getLocalToken } from "./api";
+import { authFetch } from "./auth-session";
 import { ApiRequestError } from "./login-error";
 
 export interface DeliverySummaryFilters {
@@ -17,13 +17,6 @@ export interface DeliverySummaryFilters {
   delivery_verdict?: DeliveryVerdict | "";
   search?: string;
   limit?: number;
-}
-
-function buildHeaders(): Record<string, string> {
-  const headers: Record<string, string> = {};
-  const token = getLocalToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
-  return headers;
 }
 
 function buildQuery(params: Record<string, string | number | undefined | null>): string {
@@ -41,9 +34,8 @@ async function requestJson<T>(
   path: string,
   options: { signal?: AbortSignal } = {},
 ): Promise<T> {
-  const response = await fetch(`/api${path}`, {
+  const response = await authFetch(path, {
     method: "GET",
-    headers: buildHeaders(),
     signal: options.signal,
   });
   if (!response.ok) {
