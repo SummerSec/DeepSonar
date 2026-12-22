@@ -400,7 +400,6 @@ if (!testDatabaseUrl || !dockerEnabled) {
         attempt_id: attemptId,
         agent_instance_id: 'audit:p15-real-mitm',
         agent_role: 'audit',
-        max_bytes: 1024 * 1024,
         allow_tls_decryption: true,
         platform_hosts: ['scheduler.internal'],
         gateway_hosts: ['deepsonar-gateway-proxy'],

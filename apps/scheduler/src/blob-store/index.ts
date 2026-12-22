@@ -3,7 +3,7 @@ import { LocalBlobStore } from "./local.js";
 import { S3BlobStore } from "./s3.js";
 import type { BlobStore, BlobStoreKind } from "./types.js";
 
-export type { BlobStore, BlobStoreKind, BlobPutOptions } from "./types.js";
+export type { BlobStore, BlobStoreKind, BlobPutOptions, BlobPutStreamResult } from "./types.js";
 export {
   assertManagedBlobUri,
   assertSharedAssetBlobUri,

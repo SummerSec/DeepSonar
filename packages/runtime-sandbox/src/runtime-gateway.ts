@@ -35,7 +35,7 @@ const https = require("node:https");
 const upstream = new URL(process.env.DEEPSONAR_GATEWAY_UPSTREAM);
 const prefix = upstream.pathname.replace(/\/$/, "");
 const controlPrefix = "/control/v1";
-const trafficAuditPathRe = /^\/internal\/traffic-audit\/v1\/attempts\/[0-9a-fA-F-]{36}\/(attach|ingest)$/;
+const trafficAuditPathRe = /^\/internal\/traffic-audit\/v1\/attempts\/[0-9a-fA-F-]{36}\/(attach|ingest|blobs)$/;
 // Unix socket upstream (#685): no DNS lookup, so multi-homed nameserver races
 // cannot misroute or fail the Scheduler hop.
 const socketPath = process.env.DEEPSONAR_GATEWAY_UPSTREAM_SOCKET || "";

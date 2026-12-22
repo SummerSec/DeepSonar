@@ -6,8 +6,8 @@ Strict invariants:
 - Never disables upstream TLS verification.
 - Every traffic class is recorded as captured. Headers, query strings, bodies, and
   WebSocket frames are not redacted.
-- Bytes are kept up to the bounded byte ceiling; when the ceiling is exceeded,
-  records are explicitly marked truncated/capture_failed.
+- All traffic within the configured retention window is saved regardless of payload size;
+  large request/response bodies spill to disk and stream directly to `/blobs` in O(1) RAM.
 - Optional DEEPSONAR_TRAFFIC_AUDIT_TLS_SERVER_CIPHERS / _MIN / _MAX configure
   mitmproxy's upstream server-side TLS options (ciphers_server / tls_version_server_*).
 """
@@ -293,7 +293,7 @@ _INTERNAL_INGEST_PATH_PREFIX = "/internal/traffic-audit/v1/"
 _DEFAULT_SIDECAR_CONFIG_PATH = "/run/deepsonar-traffic-audit/ingest.json"
 _DEFAULT_STREAM_LARGE_BODIES = "16m"
 _STREAM_LARGE_BODIES_RE = re.compile(r"^([1-9]\d*)([kmg]?)$", re.IGNORECASE)
-_SHIPPER_MAX_QUEUE = 2000
+_SHIPPER_MAX_QUEUE = 10000
 _SHIPPER_MAX_QUEUE_BYTES = 32 * 1024 * 1024
 _SHIPPER_BATCH_SIZE = 20
 _SHIPPER_MAX_BATCH_BYTES = 4 * 1024 * 1024
@@ -302,8 +302,10 @@ _SHIPPER_SPLIT_RETRY_MIN_BYTES = 256 * 1024
 _SHIPPER_WRITE_CHUNK_BYTES = 64 * 1024
 _SHIPPER_MAX_BATCH_REQUEUES = 3
 _SHIPPER_POLL_INTERVAL_S = 0.2
-_SHIPPER_HTTP_TIMEOUT_S = 10.0
+_SHIPPER_HTTP_TIMEOUT_S = 30.0
+_SHIPPER_BLOB_UPLOAD_TIMEOUT_S = 120.0
 _SHIPPER_RETRY_DELAYS_S = (0.1, 0.3, 0.7)
+_BLOB_SPILL_THRESHOLD_BYTES = 1 * 1024 * 1024
 _STREAMING_CONTENT_TYPES = (
     "text/event-stream",
     "application/x-ndjson",
@@ -1605,6 +1607,159 @@ class _SchedulerIngestShipper:
                 time.sleep(delays[attempt])
         return False, False, last_err
 
+    def _post_blob_file(
+        self,
+        file_path: Path,
+        content_type: str,
+        *,
+        retry_delays_s: tuple[float, ...] | None = None,
+    ) -> tuple[dict[str, Any] | None, bool, str | None]:
+        """Stream an arbitrarily large spilled body file directly to POST <ingest_url>/blobs in O(1) RAM."""
+        with self._lock:
+            base_url = self._ingest_url
+            token = self._ingest_token
+        if not base_url or not token:
+            return None, False, "missing_config"
+        if not file_path.is_file():
+            return None, False, "spill_file_missing"
+        file_size = file_path.stat().st_size
+        url = f"{base_url}/blobs"
+        parsed = urllib.parse.urlparse(url)
+        scheme = (parsed.scheme or "http").lower()
+        host = parsed.hostname or ""
+        if scheme not in ("http", "https") or not host:
+            return None, False, "invalid_ingest_url"
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        delays = self._retry_delays_s if retry_delays_s is None else retry_delays_s
+        last_err: str | None = None
+        upload_timeout = max(self._http_timeout_s, _SHIPPER_BLOB_UPLOAD_TIMEOUT_S)
+        for attempt in range(len(delays) + 1):
+            conn: http.client.HTTPConnection = (
+                http.client.HTTPSConnection(host, port, timeout=upload_timeout)
+                if scheme == "https"
+                else http.client.HTTPConnection(host, port, timeout=upload_timeout)
+            )
+            try:
+                conn.putrequest("POST", path)
+                conn.putheader("Content-Type", "application/octet-stream")
+                conn.putheader("X-Traffic-Content-Type", content_type or "application/octet-stream")
+                conn.putheader("Authorization", f"Bearer {token}")
+                conn.putheader("Content-Length", str(file_size))
+                conn.putheader("Connection", "close")
+                conn.endheaders()
+                early_resp: http.client.HTTPResponse | None = None
+                with file_path.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(_SHIPPER_WRITE_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        try:
+                            conn.send(chunk)
+                        except OSError as write_exc:
+                            is_peer_close = isinstance(
+                                write_exc, (BrokenPipeError, ConnectionResetError)
+                            ) or getattr(write_exc, "errno", None) in (errno.EPIPE, errno.ECONNRESET)
+                            if not is_peer_close:
+                                raise
+                            try:
+                                early_resp = conn.getresponse()
+                            except Exception:
+                                raise write_exc from None
+                            break
+                resp = early_resp if early_resp is not None else conn.getresponse()
+                status = int(resp.status)
+                resp_raw = b""
+                try:
+                    resp_raw = resp.read()
+                except Exception:
+                    pass
+                if 200 <= status < 300:
+                    parsed_body = json.loads(resp_raw.decode("utf-8"))
+                    blob_key = parsed_body.get("blob_key")
+                    sha256 = parsed_body.get("sha256")
+                    uploaded_bytes = parsed_body.get("bytes")
+                    if isinstance(blob_key, str) and isinstance(sha256, str) and isinstance(uploaded_bytes, int):
+                        return {
+                            "blob_key": blob_key,
+                            "sha256": sha256,
+                            "bytes": uploaded_bytes,
+                            "content_type": parsed_body.get("content_type") or content_type or "application/octet-stream",
+                        }, False, None
+                    last_err = "invalid_blob_upload_response"
+                else:
+                    last_err = f"http_{status}"
+                    if status in (401, 403):
+                        return None, True, last_err
+                    if 400 <= status < 500:
+                        return None, False, last_err
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}:{exc}"
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            if attempt < len(delays) and not self._stop.is_set():
+                time.sleep(delays[attempt])
+        return None, False, last_err
+
+    @staticmethod
+    def _cleanup_item_spills(items: list[dict[str, Any]]) -> None:
+        for item in items:
+            raw_payload = item.get("raw_payload")
+            if not isinstance(raw_payload, dict):
+                continue
+            for part_key in ("request", "response"):
+                part = raw_payload.get(part_key)
+                if not isinstance(part, dict):
+                    continue
+                spill = part.get("_spill_body")
+                if isinstance(spill, dict) and isinstance(spill.get("path"), str):
+                    try:
+                        Path(spill["path"]).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+    def _materialize_batch_spills(
+        self,
+        batch: list[dict[str, Any]],
+    ) -> tuple[bool, bool, str | None]:
+        """Upload any spilled large bodies via /blobs and replace them with body_blob references."""
+        for item in batch:
+            raw_payload = item.get("raw_payload")
+            if not isinstance(raw_payload, dict):
+                continue
+            for part_key in ("request", "response"):
+                part = raw_payload.get(part_key)
+                if not isinstance(part, dict):
+                    continue
+                spill = part.get("_spill_body")
+                if not isinstance(spill, dict):
+                    continue
+                spill_path_str = spill.get("path")
+                if not isinstance(spill_path_str, str) or not spill_path_str:
+                    part.pop("_spill_body", None)
+                    continue
+                spill_path = Path(spill_path_str)
+                ct = str(spill.get("content_type") or "application/octet-stream")
+                ref, revoked, err = self._post_blob_file(spill_path, ct)
+                if revoked:
+                    return False, True, err
+                if ref is None:
+                    return False, False, err or "blob_upload_failed"
+                part.pop("_spill_body", None)
+                part.pop("body_base64", None)
+                part["body_blob"] = ref
+                part["body_bytes"] = ref["bytes"]
+                try:
+                    spill_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return True, False, None
+
     def _send_attach(self) -> None:
         if self._attached or self._revoked:
             return
@@ -1685,15 +1840,27 @@ class _SchedulerIngestShipper:
             err_msg = self._last_error
 
         while True:
-            payload: dict[str, Any] = {"records": batch}
-            if dropped_delta > 0:
-                payload["dropped_delta"] = dropped_delta
-                payload["dropped_total"] = dropped_total
-                payload["alert_code"] = "shipper_dropped"
-                payload["alert_message"] = err_msg or f"sidecar shipper dropped {dropped_delta} record(s)"
-                payload["session_status"] = "incomplete"
+            spills_ok, spills_revoked, spills_err = self._materialize_batch_spills(batch)
+            if spills_revoked:
+                self._cleanup_item_spills(batch)
+                with self._lock:
+                    self._item_retries.clear()
+                    self._revoked = True
+                    self._last_error = spills_err
+                    self._drained.set()
+                return False
+            if not spills_ok:
+                ok, revoked, err = False, False, spills_err
+            else:
+                payload: dict[str, Any] = {"records": batch}
+                if dropped_delta > 0:
+                    payload["dropped_delta"] = dropped_delta
+                    payload["dropped_total"] = dropped_total
+                    payload["alert_code"] = "shipper_dropped"
+                    payload["alert_message"] = err_msg or f"sidecar shipper dropped {dropped_delta} record(s)"
+                    payload["session_status"] = "incomplete"
 
-            ok, revoked, err = self._post_json("ingest", payload)
+                ok, revoked, err = self._post_json("ingest", payload)
             if ok:
                 with self._lock:
                     for item in batch:
@@ -1705,20 +1872,20 @@ class _SchedulerIngestShipper:
                         self._drained.set()
                     return bool(self._queue)
             if revoked:
+                self._cleanup_item_spills(batch)
                 with self._lock:
                     self._item_retries.clear()
                     self._revoked = True
                     self._last_error = err
                     self._drained.set()
                 return False
-            # Recover from 413 Payload Too Large — or large-body 502/Broken pipe/reset when
-            # an intermediate proxy or older Scheduler cuts the socket on an oversized batch —
-            # by splitting multi-record batches without losing raw_payload.
-            payload_bytes = self._estimate_item_bytes(payload)
+            # Recover from 413 Payload Too Large, 409 single-seq conflict in a multi-record batch,
+            # or large-body 502/Broken pipe/reset by splitting multi-record batches without losing raw_payload.
+            payload_bytes = self._estimate_item_bytes({"records": batch})
             size_related_reset = _is_payload_reset_error(err) and (
                 err == "http_413" or payload_bytes > self._split_retry_min_bytes
             )
-            if size_related_reset and len(batch) > 1:
+            if (size_related_reset or err == "http_409") and len(batch) > 1:
                 mid = max(1, len(batch) // 2)
                 overflow = batch[mid:]
                 overflow_bytes = batch_item_bytes[mid:]
@@ -1793,6 +1960,7 @@ class _SchedulerIngestShipper:
                         self._last_error = probe_err
                         self._drained.set()
                     return False
+            self._cleanup_item_spills(batch)
             with self._lock:
                 for item in batch:
                     self._item_retries.pop(id(item), None)
@@ -1818,7 +1986,6 @@ class DeepSonarTrafficAuditAddon:
     def __init__(
         self,
         output_dir: str | None = None,
-        max_bytes: int | None = None,
         control_hosts: set[str] | None = None,
         gateway_hosts: set[str] | None = None,
         job_id: str | None = None,
@@ -1843,6 +2010,7 @@ class DeepSonarTrafficAuditAddon:
         stream_segment_bytes: int | None = None,
         ws_segment_frames: int | None = None,
         ws_segment_bytes: int | None = None,
+        blob_spill_threshold_bytes: int | None = None,
     ) -> None:
         self._response_factory = response_factory
         self._async_session_factory = async_session_factory
@@ -1895,15 +2063,19 @@ class DeepSonarTrafficAuditAddon:
             self.output_dir.mkdir(parents=True, exist_ok=True)
         self.manifest_path = self.output_dir / "records.ndjson"
         self.blobs_dir = self.output_dir / "blobs"
+        self._spill_dir = self.output_dir / ".spill"
         if self._capture_enabled:
             self.blobs_dir.mkdir(parents=True, exist_ok=True)
+            self._spill_dir.mkdir(parents=True, exist_ok=True)
 
-        raw_max = os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_MAX_BYTES", str(64 * 1024 * 1024))
-        try:
-            env_max = int(raw_max)
-        except ValueError:
-            env_max = 64 * 1024 * 1024
-        self.max_bytes = max(1024, max_bytes if max_bytes is not None else env_max)
+        self._blob_spill_threshold_bytes = (
+            max(1024, int(blob_spill_threshold_bytes))
+            if blob_spill_threshold_bytes is not None
+            else parse_size_bytes(
+                os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_BLOB_SPILL_BYTES"),
+                _BLOB_SPILL_THRESHOLD_BYTES,
+            )
+        )
         self.stream_segment_bytes = self._parse_segment_threshold(
             stream_segment_bytes, "DEEPSONAR_TRAFFIC_AUDIT_STREAM_SEGMENT_BYTES", 256 * 1024
         )
@@ -1915,7 +2087,6 @@ class DeepSonarTrafficAuditAddon:
         )
         self.bytes_written = 0
         self.seq = 0
-        self.quota_exceeded = False
 
         platform_hosts = _parse_hosts(os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_PLATFORM_HOSTS"))
         self.control_hosts = control_hosts if control_hosts is not None else platform_hosts
@@ -1985,6 +2156,7 @@ class DeepSonarTrafficAuditAddon:
             try:
                 self.output_dir.mkdir(parents=True, exist_ok=True)
                 self.blobs_dir.mkdir(parents=True, exist_ok=True)
+                self._spill_dir.mkdir(parents=True, exist_ok=True)
             except Exception:
                 pass
         if cfg.get("job_id"):
@@ -2004,9 +2176,6 @@ class DeepSonarTrafficAuditAddon:
         token = cfg.get("ingest_token")
         if isinstance(token, str) and token.strip():
             self._known_platform_secrets = self._known_platform_secrets | {token.strip()}
-        raw_max = cfg.get("max_bytes")
-        if isinstance(raw_max, int) and raw_max >= 1024:
-            self.max_bytes = raw_max
         hosts = cfg.get("platform_hosts")
         if isinstance(hosts, list):
             for h in hosts:
@@ -2037,19 +2206,32 @@ class DeepSonarTrafficAuditAddon:
         port = getattr(req, "port", None)
         return self._shipper.matches_ingest_endpoint(host, port, path)
 
-    def _persist_blob(self, payload: dict[str, Any]) -> tuple[str | None, int, str | None, bool]:
+    def _write_spill_bytes(self, raw: bytes) -> Path | None:
+        try:
+            self._spill_dir.mkdir(parents=True, exist_ok=True)
+            spill_path = self._spill_dir / f"{secrets.token_hex(12)}.bin"
+            spill_path.write_bytes(raw)
+            return spill_path
+        except OSError:
+            return None
+
+    def _persist_blob(self, payload: dict[str, Any]) -> tuple[str | None, int, str | None]:
         if not self._capture_enabled:
-            return None, 0, None, False
+            return None, 0, None
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        if self.bytes_written + len(raw) > self.max_bytes:
-            self.quota_exceeded = True
-            return None, 0, None, True
         digest = hashlib.sha256(raw).hexdigest()
         blob_file = self.blobs_dir / f"{digest}.json"
-        if not blob_file.exists():
-            blob_file.write_bytes(raw)
+        blob_path_str: str | None = None
+        try:
+            self.blobs_dir.mkdir(parents=True, exist_ok=True)
+            if not blob_file.exists():
+                blob_file.write_bytes(raw)
+            blob_path_str = str(blob_file)
+        except OSError:
+            # Local container disk failure must never block shipping to Scheduler.
+            blob_path_str = None
         self.bytes_written += len(raw)
-        return digest, len(raw), str(blob_file), False
+        return digest, len(raw), blob_path_str
 
     def _append_record(
         self,
@@ -2061,8 +2243,12 @@ class DeepSonarTrafficAuditAddon:
         self.seq += 1
         if not self._capture_enabled:
             return record
-        with self.manifest_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+        try:
+            with self.manifest_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+        except OSError:
+            # Local manifest write error must not prevent shipping to Scheduler.
+            pass
         if self._shipper is not None:
             self._shipper.enqueue(record, raw_payload=raw_payload)
         return record
@@ -2122,42 +2308,89 @@ class DeepSonarTrafficAuditAddon:
             return default
         return 0 if parsed <= 0 else max(minimum, parsed)
 
-    def _make_stream_tap(self, flow: Any) -> Any:
+    def _make_stream_tap(self, flow: Any, *, is_event_stream: bool = False) -> Any:
         meta = _flow_meta(flow)
         chunks: list[bytes] = meta.setdefault("deepsonar_stream_chunks", [])
-        limit = min(self.max_bytes, _MAX_IMPERSONATED_BODY_BYTES)
-        state = {
+        use_segments = is_event_stream and self.stream_segment_bytes > 0
+        spill_threshold = self._blob_spill_threshold_bytes
+        state: dict[str, Any] = {
             "total_bytes": int(meta.get("deepsonar_stream_total_bytes", sum(len(c) for c in chunks))),
             "segment_bytes": sum(len(c) for c in chunks),
+            "spill_fh": meta.get("deepsonar_stream_spill_fh"),
+            "spill_path": meta.get("deepsonar_stream_spill_path"),
+            "spill_hash": meta.get("deepsonar_stream_spill_hash"),
         }
+
+        def _close_spill() -> None:
+            fh = state.get("spill_fh")
+            if fh is not None:
+                try:
+                    fh.flush()
+                    fh.close()
+                except OSError:
+                    pass
+                state["spill_fh"] = None
+                meta["deepsonar_stream_spill_fh"] = None
 
         def _tap(chunk: bytes) -> bytes:
             if not chunk:
                 meta["deepsonar_stream_eof"] = True
+                _close_spill()
                 return b""
             raw = bytes(chunk)
-            if not meta.get("deepsonar_stream_truncated"):
-                if state["total_bytes"] + len(raw) <= limit:
+            state["total_bytes"] += len(raw)
+            meta["deepsonar_stream_total_bytes"] = state["total_bytes"]
+            if use_segments:
+                chunks.append(raw)
+                state["segment_bytes"] += len(raw)
+                if state["segment_bytes"] >= self.stream_segment_bytes:
+                    stream_id = meta.setdefault("deepsonar_stream_id", secrets.token_hex(8))
+                    seg_idx = int(meta.get("deepsonar_stream_segment_index", 0))
+                    seg_body = b"".join(chunks)
+                    chunks.clear()
+                    state["segment_bytes"] = 0
+                    meta["deepsonar_stream_segment_index"] = seg_idx + 1
+                    self.record_http_flow(
+                        flow,
+                        segment_body=seg_body,
+                        segment_index=seg_idx,
+                        segment_final=False,
+                        stream_id=stream_id,
+                    )
+                return raw
+
+            # Unlimited non-SSE streaming body: keep small bodies in RAM and spill large ones
+            # directly to a temp file so multi-GB downloads stay in O(1) RAM without truncation.
+            if state["spill_fh"] is not None:
+                try:
+                    state["spill_fh"].write(raw)
+                    state["spill_hash"].update(raw)
+                except OSError:
+                    pass
+                return raw
+
+            if state["total_bytes"] > spill_threshold:
+                try:
+                    self._spill_dir.mkdir(parents=True, exist_ok=True)
+                    spill_path = self._spill_dir / f"{secrets.token_hex(12)}.bin"
+                    fh = spill_path.open("wb")
+                    h = hashlib.sha256()
+                    for prev in chunks:
+                        fh.write(prev)
+                        h.update(prev)
+                    chunks.clear()
+                    fh.write(raw)
+                    h.update(raw)
+                    state["spill_fh"] = fh
+                    state["spill_path"] = str(spill_path)
+                    state["spill_hash"] = h
+                    meta["deepsonar_stream_spill_fh"] = fh
+                    meta["deepsonar_stream_spill_path"] = str(spill_path)
+                    meta["deepsonar_stream_spill_hash"] = h
+                except OSError:
                     chunks.append(raw)
-                    state["total_bytes"] += len(raw)
-                    state["segment_bytes"] += len(raw)
-                    meta["deepsonar_stream_total_bytes"] = state["total_bytes"]
-                    if self.stream_segment_bytes > 0 and state["segment_bytes"] >= self.stream_segment_bytes:
-                        stream_id = meta.setdefault("deepsonar_stream_id", secrets.token_hex(8))
-                        seg_idx = int(meta.get("deepsonar_stream_segment_index", 0))
-                        seg_body = b"".join(chunks)
-                        chunks.clear()
-                        state["segment_bytes"] = 0
-                        meta["deepsonar_stream_segment_index"] = seg_idx + 1
-                        self.record_http_flow(
-                            flow,
-                            segment_body=seg_body,
-                            segment_index=seg_idx,
-                            segment_final=False,
-                            stream_id=stream_id,
-                        )
-                else:
-                    meta["deepsonar_stream_truncated"] = True
+            else:
+                chunks.append(raw)
             return raw
 
         return _tap
@@ -2184,13 +2417,14 @@ class DeepSonarTrafficAuditAddon:
                 except ValueError:
                     pass
         meta = _flow_meta(flow)
+        is_event_stream = _is_streaming_content_type(content_type)
         large_body = (
-            (content_length is not None and content_length >= self._stream_large_body_bytes)
+            (content_length is not None and content_length >= min(self._stream_large_body_bytes, self._blob_spill_threshold_bytes))
             or getattr(response, "stream", False) is True
         )
-        if _is_streaming_content_type(content_type) or meta.get("deepsonar_streaming") or large_body:
+        if is_event_stream or meta.get("deepsonar_streaming") or large_body:
             meta["deepsonar_streaming"] = True
-            response.stream = self._make_stream_tap(flow)
+            response.stream = self._make_stream_tap(flow, is_event_stream=is_event_stream)
 
     def _route_to_stream_bridge(
         self,
@@ -2336,20 +2570,35 @@ class DeepSonarTrafficAuditAddon:
         elif resp is None:
             capture_status = "interrupted"
             visibility_reason = "missing_response"
-        elif meta.get("deepsonar_stream_truncated"):
-            capture_status = "truncated"
-            visibility_reason = "stream_capture_limit_exceeded"
 
+        spill_fh = meta.pop("deepsonar_stream_spill_fh", None)
+        if spill_fh is not None:
+            try:
+                spill_fh.flush()
+                spill_fh.close()
+            except OSError:
+                pass
+        resp_spill_path: str | None = None
+        resp_spill_sha256: str | None = None
+        resp_spill_bytes = 0
         if segment_body is not None:
             resp_raw = segment_body
         else:
-            stream_chunks = meta.get("deepsonar_stream_chunks")
-            if isinstance(stream_chunks, list) and stream_chunks:
-                resp_raw = b"".join(stream_chunks)
-            elif meta.get("deepsonar_stream_segment_index", 0) > 0:
+            raw_spill = meta.pop("deepsonar_stream_spill_path", None)
+            spill_hash = meta.pop("deepsonar_stream_spill_hash", None)
+            if isinstance(raw_spill, str) and raw_spill and Path(raw_spill).is_file():
+                resp_spill_path = raw_spill
+                resp_spill_bytes = Path(raw_spill).stat().st_size
+                resp_spill_sha256 = spill_hash.hexdigest() if spill_hash is not None else None
                 resp_raw = b""
             else:
-                resp_raw = (getattr(resp, "raw_content", b"") or b"") if resp is not None else b""
+                stream_chunks = meta.get("deepsonar_stream_chunks")
+                if isinstance(stream_chunks, list) and stream_chunks:
+                    resp_raw = b"".join(stream_chunks)
+                elif meta.get("deepsonar_stream_segment_index", 0) > 0:
+                    resp_raw = b""
+                else:
+                    resp_raw = (getattr(resp, "raw_content", b"") or b"") if resp is not None else b""
 
         if scrub_platform_credentials:
             req_url, req_path, req_headers, req_raw, _ = scrub_platform_credentials_from_request(
@@ -2370,30 +2619,81 @@ class DeepSonarTrafficAuditAddon:
             and self._tls_decryption_explicitly_denied
             and not self._tls_decryption_authorized
         )
+        req_total_bytes = 0 if metadata_only_tls else len(req_raw)
+        resp_total_bytes = 0 if metadata_only_tls else (resp_spill_bytes if resp_spill_path else len(resp_raw))
+        shipper_payload: dict[str, Any] | None = None
         if metadata_only_tls:
             if error_override is None:
                 capture_status = "plaintext_unavailable"
                 visibility_reason = visibility_reason or "tls_decryption_disabled"
-            sha256, blob_bytes, blob_path, truncated = None, 0, None, False
+            if resp_spill_path:
+                try:
+                    Path(resp_spill_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            sha256, blob_bytes, blob_path = None, 0, None
             payload = None
             dns_evidence = None
             recorded_path = "/"
         else:
+            req_spill_path: str | None = None
+            if self._shipper is not None and len(req_raw) > self._blob_spill_threshold_bytes:
+                spilled = self._write_spill_bytes(req_raw)
+                if spilled is not None:
+                    req_spill_path = str(spilled)
+            if self._shipper is not None and resp_spill_path is None and len(resp_raw) > self._blob_spill_threshold_bytes:
+                spilled = self._write_spill_bytes(resp_raw)
+                if spilled is not None:
+                    resp_spill_path = str(spilled)
+                    resp_spill_bytes = len(resp_raw)
+                    resp_spill_sha256 = hashlib.sha256(resp_raw).hexdigest()
+
+            sanitized_req_headers = sanitize_headers(req_headers, traffic_class)
+            sanitized_resp_headers = sanitize_headers(resp_headers, traffic_class) if resp is not None else []
+            req_ct_clean = req_ct.split(";")[0].strip() if req_ct else "application/octet-stream"
+            resp_ct_clean = content_type.split(";")[0].strip() if content_type else "application/octet-stream"
+
+            local_req: dict[str, Any] = {
+                "method": req_method,
+                "url": req_url,
+                "headers": sanitized_req_headers,
+            }
+            if req_spill_path is not None:
+                local_req["body_bytes"] = len(req_raw)
+                local_req["body_sha256"] = hashlib.sha256(req_raw).hexdigest()
+            else:
+                local_req["body_base64"] = base64.b64encode(req_raw).decode("ascii")
+
+            local_resp: dict[str, Any] | None = None
+            if resp is not None:
+                local_resp = {
+                    "status_code": getattr(resp, "status_code", None),
+                    "headers": sanitized_resp_headers,
+                }
+                if resp_spill_path is not None:
+                    local_resp["body_bytes"] = resp_spill_bytes
+                    if resp_spill_sha256:
+                        local_resp["body_sha256"] = resp_spill_sha256
+                    if self._shipper is None:
+                        # Local disk-only mode: preserve full spilled body under blobs/ with O(1) RAM.
+                        try:
+                            self.blobs_dir.mkdir(parents=True, exist_ok=True)
+                            dest_name = f"{resp_spill_sha256 or secrets.token_hex(12)}.bin"
+                            dest_path = self.blobs_dir / dest_name
+                            if not dest_path.exists():
+                                Path(resp_spill_path).replace(dest_path)
+                            else:
+                                Path(resp_spill_path).unlink(missing_ok=True)
+                            local_resp["body_blob_path"] = str(dest_path)
+                        except OSError:
+                            local_resp["body_blob_path"] = resp_spill_path
+                else:
+                    local_resp["body_base64"] = base64.b64encode(resp_raw).decode("ascii")
+
             payload = {
                 "kind": "dns" if is_doh else protocol,
-                "request": {
-                    "method": req_method,
-                    "url": req_url,
-                    "headers": sanitize_headers(req_headers, traffic_class),
-                    "body_base64": base64.b64encode(req_raw).decode("ascii"),
-                },
-                "response": None
-                if resp is None
-                else {
-                    "status_code": getattr(resp, "status_code", None),
-                    "headers": sanitize_headers(resp_headers, traffic_class),
-                    "body_base64": base64.b64encode(resp_raw).decode("ascii"),
-                },
+                "request": local_req,
+                "response": local_resp,
             }
             dns_evidence = None
             if is_doh:
@@ -2408,10 +2708,37 @@ class DeepSonarTrafficAuditAddon:
                     "error": visibility_reason,
                 }
                 payload["dns"] = dns_evidence
-            sha256, blob_bytes, blob_path, truncated = self._persist_blob(payload)
-            if truncated:
-                capture_status = "truncated"
-                visibility_reason = "storage_quota_exceeded"
+
+            sha256, blob_bytes, blob_path = self._persist_blob(payload)
+            if resp_spill_path is not None:
+                blob_bytes += resp_spill_bytes
+            if req_spill_path is not None:
+                blob_bytes += len(req_raw)
+
+            if self._shipper is not None:
+                ship_req = dict(local_req)
+                if req_spill_path is not None:
+                    ship_req.pop("body_sha256", None)
+                    ship_req["_spill_body"] = {
+                        "path": req_spill_path,
+                        "bytes": len(req_raw),
+                        "content_type": req_ct_clean,
+                    }
+                ship_resp = dict(local_resp) if local_resp is not None else None
+                if ship_resp is not None and resp_spill_path is not None:
+                    ship_resp.pop("body_sha256", None)
+                    ship_resp.pop("body_blob_path", None)
+                    ship_resp["_spill_body"] = {
+                        "path": resp_spill_path,
+                        "bytes": resp_spill_bytes,
+                        "content_type": resp_ct_clean,
+                    }
+                shipper_payload = {
+                    "kind": payload["kind"],
+                    "request": ship_req,
+                    "response": ship_resp,
+                    **({"dns": dns_evidence} if dns_evidence is not None else {}),
+                }
             recorded_path = req_path
 
         rec = self._base_record(
@@ -2451,17 +2778,16 @@ class DeepSonarTrafficAuditAddon:
             "tls_profile": meta.get("deepsonar_tls_profile"),
             **({"dns_evidence": dns_evidence} if dns_evidence is not None else {}),
             "summary": {
-                "request_bytes": 0 if metadata_only_tls else len(req_raw),
-                "response_bytes": 0 if metadata_only_tls else len(resp_raw),
+                "request_bytes": req_total_bytes,
+                "response_bytes": resp_total_bytes,
                 "platform_credentials_scrubbed": bool(scrub_platform_credentials),
                 "tls_profile": meta.get("deepsonar_tls_profile"),
                 **({"tls_custom_fp": True} if meta.get("deepsonar_tls_custom_fp") else {}),
                 "streaming": bool(meta.get("deepsonar_streaming")),
-                **({"truncated": True} if meta.get("deepsonar_stream_truncated") or truncated else {}),
                 **segment_summary,
             },
         })
-        return self._append_record(rec, raw_payload=None if (truncated or payload is None) else payload)
+        return self._append_record(rec, raw_payload=shipper_payload if shipper_payload is not None else payload)
 
     def running(self) -> None:
         if not (self._capture_enabled or self._impersonation_enabled):
@@ -2723,16 +3049,14 @@ class DeepSonarTrafficAuditAddon:
         }
         capture_status = "interrupted" if (failed or err_obj is not None or resp is None) else "complete"
         payload = {"kind": "dns", "dns": dns_evidence}
-        sha256, blob_bytes, blob_path, truncated = self._persist_blob(payload)
-        if truncated:
-            capture_status = "truncated"
+        sha256, blob_bytes, blob_path = self._persist_blob(payload)
         rec = self._base_record(
             traffic_class="dns",
             protocol=protocol,
             capture_status=capture_status,
             target_host=qname,
             target_port=resolver_port,
-            visibility_reason="storage_quota_exceeded" if truncated else err_msg,
+            visibility_reason=err_msg,
             observed_proxy_entry="mitmproxy:dns",
             observed_target_ip=resolver_ip,
         )
@@ -2744,7 +3068,7 @@ class DeepSonarTrafficAuditAddon:
             "blob_path": blob_path,
             "summary": {"query_name": qname, "query_type": qtype, "rcode": rcode, "answer_count": len(answers)},
         })
-        return self._append_record(rec, raw_payload=None if truncated else payload)
+        return self._append_record(rec, raw_payload=payload)
 
     def dns_response(self, flow: Any) -> None:
         self._record_dns_flow(flow, failed=False)
@@ -2790,16 +3114,14 @@ class DeepSonarTrafficAuditAddon:
                 "sample_base64": base64.b64encode(bytes(sample)).decode("ascii") if sample else None,
             },
         }
-        sha256, blob_bytes, blob_path, truncated = self._persist_blob(payload)
-        if truncated:
-            capture_status = "truncated"
+        sha256, blob_bytes, blob_path = self._persist_blob(payload)
         rec = self._base_record(
             traffic_class=traffic_class,
             protocol=protocol,
             capture_status=capture_status,
             target_host=host,
             target_port=peer_port,
-            visibility_reason="storage_quota_exceeded" if truncated else (err_msg or ("dot_encrypted_transport" if is_dot else None)),
+            visibility_reason=err_msg or ("dot_encrypted_transport" if is_dot else None),
             observed_proxy_entry="mitmproxy:18081",
             observed_target_ip=peer_ip,
             observed_egress_ip=sock_ip,
@@ -2810,7 +3132,7 @@ class DeepSonarTrafficAuditAddon:
             "blob_path": blob_path,
             "summary": {"bytes_sent": bytes_sent, "bytes_received": bytes_received, "transport": transport},
         })
-        return self._append_record(rec, raw_payload=None if truncated else payload)
+        return self._append_record(rec, raw_payload=payload)
 
     def tcp_end(self, flow: Any) -> None:
         self._record_transport_flow(flow, transport="tcp")
@@ -2865,8 +3187,8 @@ class DeepSonarTrafficAuditAddon:
             })
         return encoded
 
-    def _advance_ws_window(self, flow: Any, raw_messages: Any) -> tuple[int, int, int, int, bool, int]:
-        """Inspect only newly arrived WS frames in O(delta) time without copying history."""
+    def _advance_ws_window(self, flow: Any, raw_messages: Any) -> tuple[int, int, int, int]:
+        """Inspect only newly arrived WS frames in O(delta) time without copying history or imposing byte caps."""
         meta = _flow_meta(flow)
         total = len(raw_messages) if raw_messages is not None else 0
         seen = int(meta.get("deepsonar_ws_seen_count", 0))
@@ -2874,21 +3196,11 @@ class DeepSonarTrafficAuditAddon:
         accepted_end = int(meta.get("deepsonar_ws_accepted_count", flushed))
         pending_bytes = int(meta.get("deepsonar_ws_pending_bytes", 0))
         total_bytes = int(meta.get("deepsonar_ws_total_bytes", 0))
-        dropped_frames = int(meta.get("deepsonar_ws_dropped_frames", 0))
-        ws_truncated = bool(meta.get("deepsonar_ws_truncated", False))
-        limit = min(self.max_bytes, _MAX_IMPERSONATED_BODY_BYTES)
 
         for idx in range(seen, total):
-            if ws_truncated:
-                dropped_frames += 1
-                continue
             msg = raw_messages[idx]
             content = getattr(msg, "content", b"") or b""
             frame_bytes = len(content) if isinstance(content, (bytes, bytearray)) else len(str(content).encode("utf-8"))
-            if total_bytes + frame_bytes > limit:
-                ws_truncated = True
-                dropped_frames += 1
-                continue
             total_bytes += frame_bytes
             pending_bytes += frame_bytes
             accepted_end = idx + 1
@@ -2897,9 +3209,7 @@ class DeepSonarTrafficAuditAddon:
         meta["deepsonar_ws_accepted_count"] = accepted_end
         meta["deepsonar_ws_pending_bytes"] = pending_bytes
         meta["deepsonar_ws_total_bytes"] = total_bytes
-        meta["deepsonar_ws_dropped_frames"] = dropped_frames
-        meta["deepsonar_ws_truncated"] = ws_truncated
-        return flushed, accepted_end, pending_bytes, total_bytes, ws_truncated, dropped_frames
+        return flushed, accepted_end, pending_bytes, total_bytes
 
     def websocket_message(self, flow: Any) -> None:
         if not self._capture_enabled:
@@ -2911,15 +3221,13 @@ class DeepSonarTrafficAuditAddon:
         if not raw_messages:
             return
         meta = _flow_meta(flow)
-        was_truncated = bool(meta.get("deepsonar_ws_truncated", False))
-        flushed, accepted_end, pending_bytes, _total_bytes, ws_truncated, dropped_frames = self._advance_ws_window(flow, raw_messages)
+        flushed, accepted_end, pending_bytes, _total_bytes = self._advance_ws_window(flow, raw_messages)
         pending_count = max(0, accepted_end - flushed)
-        just_truncated = ws_truncated and not was_truncated
-        if pending_count == 0 and not just_truncated:
+        if pending_count == 0:
             return
         hit_frames = self.ws_segment_frames > 0 and pending_count >= self.ws_segment_frames
         hit_bytes = self.ws_segment_bytes > 0 and pending_bytes >= self.ws_segment_bytes
-        if not (hit_frames or hit_bytes or just_truncated):
+        if not (hit_frames or hit_bytes):
             return
         req = flow.request
         host = getattr(req, "pretty_host", None) or getattr(req, "host", "")
@@ -2933,21 +3241,14 @@ class DeepSonarTrafficAuditAddon:
             "kind": "wss" if scheme == "https" else "ws",
             "ws_frames": encoded,
         }
-        sha256, blob_bytes, blob_path, quota_truncated = self._persist_blob(payload)
-        is_truncated = quota_truncated or ws_truncated
-        capture_status = "truncated" if is_truncated else "complete"
-        visibility_reason = (
-            "storage_quota_exceeded"
-            if quota_truncated
-            else ("ws_capture_limit_exceeded" if ws_truncated else "ws_segment")
-        )
+        sha256, blob_bytes, blob_path = self._persist_blob(payload)
         rec = self._base_record(
             traffic_class=traffic_class,
             protocol="wss" if scheme == "https" else "ws",
-            capture_status=capture_status,
+            capture_status="complete",
             target_host=host,
             target_port=port,
-            visibility_reason=visibility_reason,
+            visibility_reason="ws_segment",
             observed_proxy_entry="mitmproxy:18081",
         )
         rec.update({
@@ -2962,13 +3263,12 @@ class DeepSonarTrafficAuditAddon:
                 "stream_id": stream_id,
                 "segment_index": seg_idx,
                 "segment_final": False,
-                **({"truncated": True, "dropped_frames": dropped_frames} if is_truncated else {}),
             },
         })
         meta["deepsonar_ws_flushed_count"] = accepted_end
         meta["deepsonar_ws_pending_bytes"] = 0
         meta["deepsonar_ws_segment_index"] = seg_idx + 1
-        self._append_record(rec, raw_payload=None if quota_truncated else payload)
+        self._append_record(rec, raw_payload=payload)
 
     def websocket_end(self, flow: Any) -> None:
         if not self._capture_enabled:
@@ -2982,7 +3282,7 @@ class DeepSonarTrafficAuditAddon:
         meta = _flow_meta(flow)
         seg_idx = int(meta.get("deepsonar_ws_segment_index", 0))
         raw_messages = getattr(ws, "messages", None) if ws is not None else None
-        flushed, accepted_end, _pending_bytes, _total_bytes, ws_truncated, dropped_frames = self._advance_ws_window(flow, raw_messages)
+        flushed, accepted_end, _pending_bytes, _total_bytes = self._advance_ws_window(flow, raw_messages)
         messages = self._encode_ws_messages(raw_messages[flushed:accepted_end]) if raw_messages and accepted_end > flushed else []
         close_code = getattr(ws, "close_code", None) if ws is not None else None
         close_reason = getattr(ws, "close_reason", "") if ws is not None else ""
@@ -2993,15 +3293,8 @@ class DeepSonarTrafficAuditAddon:
             "ws_frames": messages,
             "ws_close": {"code": close_code, "reason": close_reason or "", "abnormal": abnormal},
         }
-        sha256, blob_bytes, blob_path, quota_truncated = self._persist_blob(payload)
-        is_truncated = quota_truncated or ws_truncated
-        if is_truncated:
-            capture_status = "truncated"
-        visibility_reason = (
-            "storage_quota_exceeded"
-            if quota_truncated
-            else ("ws_capture_limit_exceeded" if ws_truncated else ("abnormal_close" if abnormal else None))
-        )
+        sha256, blob_bytes, blob_path = self._persist_blob(payload)
+        visibility_reason = "abnormal_close" if abnormal else None
         rec = self._base_record(
             traffic_class=traffic_class,
             protocol="wss" if scheme == "https" else "ws",
@@ -3029,13 +3322,12 @@ class DeepSonarTrafficAuditAddon:
                 "frame_count": len(messages),
                 "close_code": close_code,
                 "close_reason": close_reason,
-                **({"truncated": True, "dropped_frames": dropped_frames} if is_truncated else {}),
                 **segment_summary,
             },
         })
         meta["deepsonar_ws_flushed_count"] = accepted_end
         meta["deepsonar_ws_pending_bytes"] = 0
-        self._append_record(rec, raw_payload=None if quota_truncated else payload)
+        self._append_record(rec, raw_payload=payload)
 
     def tls_failed_server(self, data: Any) -> None:
         if not self._capture_enabled:

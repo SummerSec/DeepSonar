@@ -1,17 +1,23 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createReadStream, createWriteStream } from "node:fs";
+import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { addAbortSignal, Readable } from "node:stream";
+import { finished } from "node:stream/promises";
 import {
+  AbortMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
+  CreateMultipartUploadCommand,
   DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
   PutObjectCommand,
   S3Client,
+  UploadPartCommand,
   type S3ClientConfig,
 } from "@aws-sdk/client-s3";
 import { assertManagedBlobUri, objectKeyFor } from "./keys.js";
-import type { BlobPutOptions, BlobStore } from "./types.js";
+import type { BlobPutOptions, BlobPutStreamResult, BlobStore } from "./types.js";
 
 export interface S3BlobStoreOptions {
   bucket: string;
@@ -108,6 +114,118 @@ export class S3BlobStore implements BlobStore {
         "content-sha256": createHash("sha256").update(bytes).digest("hex"),
       },
     }));
+  }
+
+  async putStream(
+    keyForDigest: (sha256: string) => string,
+    stream: AsyncIterable<Uint8Array>,
+    options?: BlobPutOptions,
+  ): Promise<BlobPutStreamResult> {
+    const tmpDir = path.join(this.cacheDir, ".stream-tmp");
+    await mkdir(tmpDir, { recursive: true });
+    const temp = path.join(tmpDir, `${randomUUID()}.tmp`);
+    const hash = createHash("sha256");
+    let bytes = 0;
+    const writer = createWriteStream(temp, { flags: "wx", mode: 0o600 });
+    try {
+      for await (const chunk of stream) {
+        if (!chunk || chunk.byteLength === 0) continue;
+        hash.update(chunk);
+        bytes += chunk.byteLength;
+        if (!writer.write(chunk)) {
+          await new Promise<void>((resolve, reject) => {
+            const onDrain = () => {
+              writer.off("error", onErr);
+              resolve();
+            };
+            const onErr = (err: Error) => {
+              writer.off("drain", onDrain);
+              reject(err);
+            };
+            writer.once("drain", onDrain);
+            writer.once("error", onErr);
+          });
+        }
+      }
+      writer.end();
+      await finished(writer);
+      const sha256 = hash.digest("hex");
+      const key = assertManagedBlobUri(keyForDigest(sha256));
+      if (!options?.unpublished && await this.exists(key)) {
+        return { key, sha256, bytes };
+      }
+      const objectKey = this.objectKey(key);
+      const contentType = options?.contentType || "application/octet-stream";
+      const MULTIPART_THRESHOLD = 32 * 1024 * 1024;
+      const PART_SIZE = 8 * 1024 * 1024;
+      if (bytes <= MULTIPART_THRESHOLD) {
+        await this.client.send(new PutObjectCommand({
+          Bucket: this.bucket,
+          Key: objectKey,
+          Body: createReadStream(temp),
+          ContentType: contentType,
+          ContentLength: bytes,
+          Metadata: { "content-sha256": sha256 },
+        }));
+      } else {
+        const created = await this.client.send(new CreateMultipartUploadCommand({
+          Bucket: this.bucket,
+          Key: objectKey,
+          ContentType: contentType,
+          Metadata: { "content-sha256": sha256 },
+        }));
+        const uploadId = created.UploadId;
+        if (!uploadId) throw new Error("s3_multipart_init_failed");
+        const parts: Array<{ ETag: string; PartNumber: number }> = [];
+        const fh = await open(temp, "r");
+        try {
+          let offset = 0;
+          let partNumber = 1;
+          while (offset < bytes) {
+            const chunkLen = Math.min(PART_SIZE, bytes - offset);
+            const buf = Buffer.allocUnsafe(chunkLen);
+            let filled = 0;
+            while (filled < chunkLen) {
+              const { bytesRead } = await fh.read(buf, filled, chunkLen - filled, offset + filled);
+              if (bytesRead <= 0) break;
+              filled += bytesRead;
+            }
+            const partBody = filled === chunkLen ? buf : buf.subarray(0, filled);
+            const uploaded = await this.client.send(new UploadPartCommand({
+              Bucket: this.bucket,
+              Key: objectKey,
+              UploadId: uploadId,
+              PartNumber: partNumber,
+              Body: partBody,
+              ContentLength: partBody.byteLength,
+            }));
+            if (!uploaded.ETag) throw new Error("s3_multipart_missing_etag");
+            parts.push({ ETag: uploaded.ETag, PartNumber: partNumber });
+            offset += filled;
+            partNumber += 1;
+          }
+          await this.client.send(new CompleteMultipartUploadCommand({
+            Bucket: this.bucket,
+            Key: objectKey,
+            UploadId: uploadId,
+            MultipartUpload: { Parts: parts },
+          }));
+        } catch (error) {
+          await this.client.send(new AbortMultipartUploadCommand({
+            Bucket: this.bucket,
+            Key: objectKey,
+            UploadId: uploadId,
+          })).catch(() => undefined);
+          throw error;
+        } finally {
+          await fh.close();
+        }
+      }
+      return { key, sha256, bytes };
+    } finally {
+      writer.destroy();
+      await rm(temp, { force: true }).catch(() => undefined);
+    }
   }
 
   async get(key: string): Promise<Buffer> {
