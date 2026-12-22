@@ -6,6 +6,7 @@ import type { JobEvidenceWriter } from "./evidence.js";
 import { PlatformRuntimeHandlerError, type PlatformRuntimeHandlerContext } from "./domains/platform-api/registry.js";
 import { completionDoneEventId, completionInputDigest, completionReceiptId } from "./domains/event-ingestion/completion-receipt.js";
 import { completionRecoveryIdentity } from "./domains/job-attempt/recovery.js";
+import { handoffJobToCompletionRecoveryWait } from "./domains/job-attempt/completion-recovery-handoff.js";
 import {
   completionUnobservedMessage,
   isOptionalAuxiliaryControlOperation,
@@ -348,6 +349,18 @@ export function createCompletionFailureDiagnostics(input: {
         code: completionRecoverySummary.code,
         message: platformCompletionBlockedMessage(current),
       };
+    },
+    async tryHandoffPlatformBlocker(targetAttemptId: string | null | undefined): Promise<boolean> {
+      const current = messageInput();
+      if (!targetAttemptId || !completionRecoverySummary || completionRecoverySummary.status !== "needed" || !isPlatformCompletionBlocked(current)) {
+        return false;
+      }
+      const handed = await handoffJobToCompletionRecoveryWait(input.database ?? sql, {
+        jobId: input.jobId,
+        attemptId: targetAttemptId,
+        errorMessage: platformCompletionBlockedMessage(current),
+      });
+      return handed.handedOff;
     },
     missingCompletionError() {
       const current = messageInput();

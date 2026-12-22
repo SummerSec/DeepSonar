@@ -5,7 +5,6 @@ import { checkpointManagedSecrets, prepareHumanCheckpointContext, persistHumanWa
 import { taskContractPrompt } from "./task-contract-preflight.js";
 import { prepareCompletionPayload } from "./completion-payload.js";
 import { createCompletionFailureDiagnostics } from "./completion-failure-diagnostic.js";
-import { handoffJobToCompletionRecoveryWait } from "./domains/job-attempt/completion-recovery-handoff.js";
 import { createCompletionNudgeDecision } from "./completion-nudge-guard.js";
 import { createPiRuntimeRecoveryGuard } from "./pi-runtime-recovery-guard.js";
 import { createSharedAssetPublisher } from "./shared-asset-publish-control.js";
@@ -1954,11 +1953,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
     throw reconstructAgentRunError(result.error!, result.errorDetails, result.runnerErrorSource);
   }
   if (!semanticState.done) {
-    const platformBlocker = completionDiagnostics.platformCompletionBlocker();
-    if (attemptId && platformBlocker?.status === "needed"
-      && (await handoffJobToCompletionRecoveryWait(sql, { jobId, attemptId, errorMessage: platformBlocker.message })).handedOff) {
-      return;
-    }
+    if (await completionDiagnostics.tryHandoffPlatformBlocker(attemptId)) return;
     throw completionDiagnostics.missingCompletionError();
   }
 
