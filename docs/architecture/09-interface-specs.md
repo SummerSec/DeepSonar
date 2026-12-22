@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-21
+> 同步日期：2026-12-22
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -163,9 +163,9 @@ FR-JOB-008 的手动恢复接口在人工等待期间优先返回当前请求准
 
 `GET /jobs/waiting-classification` 与 `GET /jobs/{id}/recovery-diagnostics` 为两条 admin-only 只读投影（[路由](../../apps/scheduler/src/domains/job-control/recovery-diagnostics-routes.ts)、[核心分类](../../apps/scheduler/src/domains/job-control/recovery-diagnostics.ts)），服务于人工结清与人业决策取证分工：
 
-- **跨 Job 分类（`waiting-classification`）**：将 `waiting_human` / `failed` / `timeout` / `orphan` 按内核可判事实归类为「未知效果 / 平台死路（objective stopped，或被拒完成达上限且逐条核对派生事件 ID、`event_dedup`/Attempt 归属与 4xx `accepted:false`）/ 业务决定 / 授权等待 / 无信号」；人工等待主题先看 subject `type`（`finding` 整体投影，`platform_blocker` 按合法 kind，其余不猜）。`?project_id` 对每项校验权限，任一越界整体 403，项目限定 admin 未带参数也强制收敛至自身项目。
-- **单 Job 诊断（`recovery-diagnostics`）**：列出未结清效果（含账本结算态与用量已知性）、修正预算状态与既有动作入口引用，并单列 `settled_usage_unknown`（已人工结清但用量账本仍缺失/未知的效果，只提供读取入口，不建议重复结清、不补零、不放宽预算）。
-- **脱敏与边界**：两端仅返回枚举、UUID、计数与时间戳，不含 summary、message 或 effect error 原文（业务文本经证据端点人工读取）；投影不改 Gate 语义，不将无信号等待自动恢复为可执行。
+- **跨 Job 分类（`waiting-classification`）**：将 `waiting_human` / `failed` / `timeout` / `orphan` 按内核可判事实归类为「未知效果（`unknown_effects`，最高优先级不变）/ 平台死路（`confirmed_platform_dead_end`：仅 `objective` 已停止、最新 Attempt 存在经内核核验的 `completion_recovery` 平台恢复停止失败 `platform_recovery_failed`，或被拒完成达上限、逐条核对派生事件 ID 与 `event_dedup`/Attempt 归属及 4xx/5xx `accepted:false` 且全部受控 `result.body.error_code` 属平台账本/生命周期阻塞白名单）/ 模型修正耗尽（`model_repair_exhausted`：达上限且身份核对通过、全部受控错误码属模型可修正白名单且无平台停止事实）/ 原因未确认的修正耗尽（`unconfirmed_repair_exhausted`：达上限且身份核对通过，但历史回执缺 `error_code`、含未识别码或平台/模型原因混合）/ 授权等待（`authorized_operator`）/ 业务决定（`human_decision`）/ 无信号（`no_signal`）」。**回执身份核对（`rejected_completion_verified`）不等于归因已确认**，受控归因与白名单错误码分别经 `rejected_completion_cause` 与 `rejected_completion_error_codes` 暴露；仅形状相似而身份核对不通过时不判死路或耗尽。人工等待主题先看 subject `type`（`finding` 整体投影，`platform_blocker` 按合法 kind，其余不猜）。`?project_id` 对每项校验权限，任一越界整体 403，项目限定 admin 未带参数也强制收敛至自身项目（#1752）。
+- **单 Job 诊断（`recovery-diagnostics`）**：列出与 `waiting-classification` 同源的 `classification`、未结清效果（含账本结算态与用量已知性）、修正预算状态与既有动作入口引用，并单列 `settled_usage_unknown`（已人工结清但用量账本仍缺失/未知的效果，只提供读取入口，不建议重复结清、不补零、不放宽预算）。
+- **脱敏与边界**：两端仅返回枚举、受控错误码白名单、UUID、计数与时间戳，不含 summary、message、未识别错误码原文或 effect error 原文（业务文本经证据端点人工读取）；投影不改 Gate 语义、修正额度或既有动作授权，不将无信号等待自动恢复为可执行。
 
 #### 宿主维护升级接口
 

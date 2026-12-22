@@ -415,11 +415,16 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
       assert.equal((await f.post(randomUUID(), 0, { summary: "valid completion" })).json().error_code, "COMPLETION_EFFECT_UNKNOWN");
       assert.equal(f.calls.prepare, 0);
     }
-    // #1518: active-attempt in-flight gateway_model_request returns transient_retryable without persisting a negative receipt or recovery root.
+    // #1518 / #1753: active-attempt in-flight gateway_model_request returns transient_retryable without persisting a negative receipt or recovery root,
+    // and execution_state must NOT misreport effects_require_reconciliation while cancelled/superseded/non-exempt effects still block.
     const inflight = await setup();
     const inflightKey = randomUUID();
+    const { readCompletionExecutionState } = await import("./completion-state.js");
     await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
       VALUES(${inflight.attemptId},${inflight.jobId},'gateway:inflight','gateway_model_request','effect_pending')`;
+    const inflightExecState = await readCompletionExecutionState(sql, inflight.jobId);
+    assert.equal(inflightExecState?.blocker, null, "active-attempt in-flight gateway_model_request must not report effects_require_reconciliation");
+    assert.deepEqual(inflightExecState?.allowed_actions, ["correct_proposal"]);
     const inflightRes = await inflight.post(inflightKey, 0, { summary: "valid completion" });
     assert.equal(inflightRes.statusCode, 409, inflightRes.body);
     assert.equal(inflightRes.json().error_code, "COMPLETION_GATEWAY_REQUEST_INFLIGHT");
@@ -431,6 +436,165 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
     const inflightRetry = await inflight.post(inflightKey, 0, { summary: "valid completion" });
     assert.equal(inflightRetry.statusCode, 200, inflightRetry.body);
     assert.equal(inflight.calls.prepare, 1);
+
+    await t.test("#1753 execution_state blocks cancelled/superseded/non-active Attempt gateway_model_request and non-exempt effect kinds", async () => {
+      const { markAttemptInterrupted } = await import("../job-attempt/application.js");
+      // 1. 已取消 Attempt 的 pending gateway_model_request 必须报 effects_require_reconciliation
+      const cancelled = await setup();
+      await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
+        VALUES(${cancelled.attemptId},${cancelled.jobId},'gateway:cancelled','gateway_model_request','effect_pending')`;
+      await sql`UPDATE job_attempts SET cancel_requested=true,cancel_requested_at=now() WHERE id=${cancelled.attemptId}`;
+      const cancelledState = await readCompletionExecutionState(sql, cancelled.jobId);
+      assert.equal(cancelledState?.blocker, "effects_require_reconciliation");
+      assert.deepEqual(cancelledState?.allowed_actions, ["reconcile_effects"]);
+
+      // 2. 已换代历史 Attempt 的 pending gateway_model_request 必须报 effects_require_reconciliation
+      const superseded = await setup();
+      await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
+        VALUES(${superseded.attemptId},${superseded.jobId},'gateway:prior-attempt','gateway_model_request','effect_pending')`;
+      await sql.begin(tx => markAttemptInterrupted(tx as unknown as typeof sql, superseded.jobId, "superseded before next attempt"));
+      const interruptedState = await readCompletionExecutionState(sql, superseded.jobId);
+      assert.equal(interruptedState?.blocker, "effects_require_reconciliation");
+      await sql.begin(tx => createAttempt(tx as unknown as typeof sql, superseded.jobId));
+      await sql`UPDATE job_attempt_effects SET status='effect_pending' WHERE attempt_id=${superseded.attemptId} AND effect_id='gateway:prior-attempt'`;
+      const supersededState = await readCompletionExecutionState(sql, superseded.jobId);
+      assert.equal(supersededState?.blocker, "effects_require_reconciliation");
+      assert.deepEqual(supersededState?.allowed_actions, ["reconcile_effects"]);
+
+      // 3. provision / shared_asset_deliver 与非待核实 unknown 绝不豁免
+      for (const [kind, status] of [
+        ["provision", "effect_pending"],
+        ["shared_asset_deliver", "effect_pending"],
+        ["gateway_model_request", "unknown"],
+      ] as const) {
+        const nonExempt = await setup();
+        await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
+          VALUES(${nonExempt.attemptId},${nonExempt.jobId},${`nonexempt:${kind}`},${kind},${status})`;
+        const state = await readCompletionExecutionState(sql, nonExempt.jobId);
+        assert.equal(state?.blocker, "effects_require_reconciliation", `${kind}:${status} must block`);
+        assert.deepEqual(state?.allowed_actions, ["reconcile_effects"]);
+      }
+    });
+
+    await t.test("#1753 post-acceptance concurrent active-attempt gateway_model_request runs commit once while real blockers defer observably", async () => {
+      const { invokeDurableCompletion } = await import("./completion.js");
+      const { renderMetrics } = await import("../../metrics.js");
+
+      // 1. 接受后立刻并发出现活动 Attempt 在途 gateway_model_request：commit 阶段必须执行，落账后只写一次 done
+      const concurrent = await setup();
+      const concurrentKey = randomUUID();
+      const expectedDoneEventId = completionDoneEventId(concurrent.jobId, concurrentKey);
+      let committedPayload: { eventId?: string; summary?: string } | null = null;
+      api.registerRuntimeHandler(concurrent.jobId, async context => {
+        if (context.completionPhase === "prepare") { concurrent.calls.prepare++; return { completion_prepared: true }; }
+        if (context.completionPhase === "commit") {
+          concurrent.calls.commit++;
+          committedPayload = { eventId: context.eventId, summary: (context.input as { summary?: string } | null)?.summary };
+          return {};
+        }
+        return {};
+      }, ["mark_job_done"]);
+      const principal = await api.authenticateJobCapabilityToken(concurrent.jobId, concurrent.grant.token);
+      let injectedAfterAccept = false;
+      const injectConcurrentGatewayDb = new Proxy(sql, {
+        get(target, property) {
+          if (property === "begin") {
+            return async (callback: (tx: typeof sql) => Promise<unknown>) => {
+              const out = await sql.begin(callback as never);
+              if (!injectedAfterAccept) {
+                injectedAfterAccept = true;
+                await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
+                  VALUES(${concurrent.attemptId},${concurrent.jobId},'gateway:post-accept-inflight','gateway_model_request','effect_pending')`;
+              }
+              return out;
+            };
+          }
+          return Reflect.get(target, property);
+        },
+      });
+      const accepted = await invokeDurableCompletion({
+        principal, key: concurrentKey, revision: 0,
+        payload: { summary: "Accepted before concurrent active gateway request." },
+      }, injectConcurrentGatewayDb);
+      assert.equal(accepted.statusCode, 200);
+      assert.equal(accepted.body.receipt_status, "persisted_deferred");
+      assert.equal(concurrent.calls.prepare, 1);
+      assert.equal(concurrent.calls.commit, 1, "active-attempt in-flight gateway_model_request must not skip completionPhase: commit");
+      assert.deepEqual(committedPayload, {
+        eventId: expectedDoneEventId,
+        summary: "Accepted before concurrent active gateway request.",
+      });
+      // 在途请求落账后，原执行器落地最终 done 事件且全链路仅写入一次 done
+      await sql`UPDATE job_attempt_effects SET status='settled',settled_at=now(),updated_at=now()
+        WHERE job_id=${concurrent.jobId} AND effect_id='gateway:post-accept-inflight'`;
+      await ingestEvent(concurrent.jobId, {
+        v: 1, event_id: expectedDoneEventId, type: "done",
+        payload: { summary: "Accepted before concurrent active gateway request." },
+      }, concurrent.attemptId);
+      const doneRows = await sql`SELECT event_id FROM events WHERE job_id=${concurrent.jobId} AND type='done'`;
+      assert.deepEqual(doneRows.map(row => String(row.event_id)), [expectedDoneEventId]);
+      assert.equal((await sql`SELECT status FROM jobs WHERE id=${concurrent.jobId}`)[0].status, "succeeded");
+      const replayAfterSettle = await concurrent.post(concurrentKey, 0, { summary: "Accepted before concurrent active gateway request." });
+      assert.equal(replayAfterSettle.statusCode, 401);
+      assert.equal(replayAfterSettle.json().error_code, "CAPABILITY_TOKEN_REVOKED");
+      assert.equal((await sql`SELECT count(*)::int AS n FROM events WHERE job_id=${concurrent.jobId} AND type='done'`)[0].n, 1);
+
+      // 2. 接受后首次 live commit 失败、随后同 key 重试时遇到活动在途 gateway_model_request：仍必须恢复 commit
+      const replayLive = await setup(true);
+      const replayKey = randomUUID();
+      const replayPayload = { summary: "Restore local commit while active gateway request is inflight." };
+      assert.equal((await replayLive.post(replayKey, 0, replayPayload)).statusCode, 200);
+      assert.deepEqual(replayLive.calls, { prepare: 1, commit: 1, abort: 0, done: false });
+      await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
+        VALUES(${replayLive.attemptId},${replayLive.jobId},'gateway:replay-inflight','gateway_model_request','effect_pending')`;
+      api.clearPlatformApiIdempotencyCache();
+      const restored = await replayLive.post(replayKey, 0, replayPayload);
+      assert.equal(restored.statusCode, 200, restored.body);
+      assert.deepEqual(replayLive.calls, { prepare: 1, commit: 2, abort: 0, done: true });
+
+      // 3. 反例：接受后出现 provision / shared_asset_deliver / unknown / 历史 Attempt gateway / 取消标记时，
+      // 严禁放行 commit，保留持久回执，并记录低基数可观察计数。
+      const countDeferred = async (reason: string) => {
+        const line = (await renderMetrics()).split("\n").find(row =>
+          row.startsWith(`deepsonar_completion_commit_deferred_total{reason="${reason}"} `));
+        return line ? Number(line.split(" ").at(-1)) : 0;
+      };
+      const { markAttemptInterrupted } = await import("../job-attempt/application.js");
+      for (const mode of ["provision", "shared_asset_deliver", "unknown", "prior_attempt", "cancelled"] as const) {
+        const runner = await setup(true);
+        const priorAttemptId = runner.attemptId;
+        if (mode === "prior_attempt") {
+          await sql.begin(tx => markAttemptInterrupted(tx as unknown as typeof sql, runner.jobId, "superseded before completion acceptance"));
+          await sql.begin(tx => createAttempt(tx as unknown as typeof sql, runner.jobId));
+        }
+        const key = randomUUID();
+        const body = { summary: `Post-accept negative blocker ${mode}.` };
+        assert.equal((await runner.post(key, 0, body)).statusCode, 200);
+        assert.equal(runner.calls.commit, 1);
+        assert.equal(runner.calls.done, false);
+        const expectedReason = mode === "cancelled" ? "attempt_inactive" : "blocking_effect";
+        const beforeCount = await countDeferred(expectedReason);
+        if (mode === "cancelled") {
+          await sql`UPDATE job_attempts SET cancel_requested=true,cancel_requested_at=now() WHERE id=${runner.attemptId}`;
+        } else if (mode === "prior_attempt") {
+          await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
+            VALUES(${priorAttemptId},${runner.jobId},'gateway:post-prior-attempt','gateway_model_request','effect_pending')`;
+        } else if (mode === "unknown") {
+          await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
+            VALUES(${runner.attemptId},${runner.jobId},'gateway:post-unknown','gateway_model_request','unknown')`;
+        } else {
+          await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
+            VALUES(${runner.attemptId},${runner.jobId},${`blocker:${mode}`},${mode},'effect_pending')`;
+        }
+        api.clearPlatformApiIdempotencyCache();
+        const blockedReplay = await runner.post(key, 0, body);
+        assert.equal(blockedReplay.statusCode, 200, blockedReplay.body);
+        assert.equal(blockedReplay.json().receipt_status, "persisted_deferred");
+        assert.equal(runner.calls.commit, 1, `${mode} must block post-acceptance commit`);
+        assert.equal(runner.calls.done, false);
+        assert.equal(await countDeferred(expectedReason), beforeCount + 1, `${mode} must record observable deferral metric`);
+      }
+    });
     const g = await setup();
     await sql`UPDATE jobs SET lease_expires_at=now()-interval '1 second' WHERE id=${g.jobId}`;
     assert.equal((await g.post(randomUUID(), 0, { summary: "valid completion" })).json().error_code, "job_not_running");

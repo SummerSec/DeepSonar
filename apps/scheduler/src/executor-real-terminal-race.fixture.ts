@@ -81,6 +81,7 @@ const fakeSql = Object.assign(async (strings: TemplateStringsArray, ...values: u
     return [{ count: completionBlockerFixture.effectCount ?? 0 }];
   }
   if (query.includes("COALESCE(e.status='unknown'")) return [];
+  if (query.includes("e.effect_kind IN ('agent_run','agent_resume','gateway_model_request')")) return [];
   if (query === "SELECT c.target_json FROM jobs j JOIN canvases c ON c.id = j.canvas_id AND c.project_id = j.project_id WHERE j.id = ? AND j.canvas_id = ? AND c.id = ?") {
     assert.deepEqual(values, [jobId, canvasId, canvasId]);
     return [{ target_json: { effective_finding_protocol: DEFAULT_FINDING_PROTOCOL } }];
