@@ -286,6 +286,32 @@ export const EMPTY_ELIGIBILITY: KnowledgeEligibility = {
 };
 export const EMPTY_FEEDBACK: FeedbackCounts = { total: 0, success: 0, failure: 0, inapplicable: 0, unrated: 0 };
 const CARD_SUMMARY_READ_LIMIT = 50;
+const CARD_SUMMARY_READ_CONCURRENCY = 8;
+
+async function readCardSummaries(db: Db, hashes: readonly string[]): Promise<Map<string, string>> {
+  const summaries = new Map<string, string>();
+  if (hashes.length === 0) return summaries;
+  let index = 0;
+  const workers = Math.min(CARD_SUMMARY_READ_CONCURRENCY, hashes.length);
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      while (true) {
+        const current = index;
+        index += 1;
+        if (current >= hashes.length) return;
+        const hash = hashes[current]!;
+        try {
+          const candidate: unknown = await readKnowledgeBlob(db, hash);
+          // 版本 CAS 字节是完整 KnowledgeCandidate；这里只读可选的 content 作为卡片摘要。
+          const content = typeof candidate === "object" && candidate !== null && "content" in candidate
+            ? candidate.content : undefined;
+          if (typeof content === "string") summaries.set(hash, content.replace(/\s+/gu, " ").trim().slice(0, 240));
+        } catch { /* 摘要缺失不影响列表本身 */ }
+      }
+    }),
+  );
+  return summaries;
+}
 
 /**
  * #1321：按版本（含润色队列与全局阈值）聚合只读资格统计——独立任务口径的负评数、最后一次显式正面评价时间。
@@ -302,29 +328,31 @@ export async function knowledgeCardFacts(db: Db, projectId: string, rows: Row[])
   usage: Map<string, VersionUsage>; usageAvailable: boolean;
 }> {
   const feedback = new Map<string, FeedbackCounts>();
-  const summaries = new Map<string, string>();
   // 计票与摘要都只认可见的当前版本：join 已按 publicKnowledgeVersion 过滤，隐藏版本不会带 hash。
   const visible = rows.filter((row): row is Row & { active_version_id: string; content_sha256: string } =>
     typeof row.active_version_id === "string" && typeof row.content_sha256 === "string");
-  if (!visible.length) return { summaries, feedback, eligibility: new Map(), usage: new Map(), usageAvailable: true };
+  if (!visible.length) return { summaries: new Map(), feedback, eligibility: new Map(), usage: new Map(), usageAvailable: true };
   for (const row of visible) feedback.set(String(row.active_version_id), { ...EMPTY_FEEDBACK });
   const versionIds = visible.map((row) => String(row.active_version_id));
-  const { usage, available: usageAvailable } = await readVersionUsage(db, projectId, versionIds);
-  // 资格统计是只读投影：它失败不得让整个列表 500（#1321 列表 500 的止血修复）。
-  let eligibility: Map<string, KnowledgeEligibility>;
-  try {
-    eligibility = await readVersionEligibility(db, projectId, versionIds);
-  } catch (error) {
-    console.error(`[knowledge] eligibility projection failed: ${error instanceof Error ? error.message : "unknown"}`);
-    eligibility = new Map();
-  }
-  // 一页条目一次分组查询：口径绑定 (project, version_id, owner_project_id)，同 hash 不同版本互不串票。
-  const grouped = await db<Array<{ version_id: string; outcome: string | null; count: number }>>`
-    SELECT u.version_id, u.feedback_json->>'outcome' AS outcome, count(*)::int AS count
-    FROM project_knowledge_usages u
-    WHERE u.project_id=${projectId} AND u.owner_project_id=${projectId}
-      AND u.version_id = ANY(${versionIds}::uuid[])
-    GROUP BY u.version_id, u.feedback_json->>'outcome'`;
+  const hashes = [...new Set(visible.map((row) => String(row.content_sha256)))].slice(0, CARD_SUMMARY_READ_LIMIT);
+
+  const [usageResult, eligibility, grouped, summaries] = await Promise.all([
+    readVersionUsage(db, projectId, versionIds),
+    // 资格统计是只读投影：它失败不得让整个列表 500（#1321 列表 500 的止血修复）。
+    readVersionEligibility(db, projectId, versionIds).catch((error) => {
+      console.error(`[knowledge] eligibility projection failed: ${error instanceof Error ? error.message : "unknown"}`);
+      return new Map<string, KnowledgeEligibility>();
+    }),
+    // 一页条目一次分组查询：口径绑定 (project, version_id, owner_project_id)，同 hash 不同版本互不串票。
+    db<Array<{ version_id: string; outcome: string | null; count: number }>>`
+      SELECT u.version_id, u.feedback_json->>'outcome' AS outcome, count(*)::int AS count
+      FROM project_knowledge_usages u
+      WHERE u.project_id=${projectId} AND u.owner_project_id=${projectId}
+        AND u.version_id = ANY(${versionIds}::uuid[])
+      GROUP BY u.version_id, u.feedback_json->>'outcome'`,
+    readCardSummaries(db, hashes),
+  ]);
+
   for (const row of grouped) {
     const counts = feedback.get(String(row.version_id));
     if (!counts) continue;
@@ -334,17 +362,7 @@ export async function knowledgeCardFacts(db: Db, projectId: string, rows: Row[])
     else if (row.outcome === "inapplicable") counts.inapplicable += Number(row.count);
     else counts.unrated += Number(row.count);
   }
-  const hashes = [...new Set(visible.map((row) => String(row.content_sha256)))].slice(0, CARD_SUMMARY_READ_LIMIT);
-  for (const hash of hashes) {
-    try {
-      const candidate: unknown = await readKnowledgeBlob(db, hash);
-      // 版本 CAS 字节是完整 KnowledgeCandidate；这里只读可选的 content 作为卡片摘要。
-      const content = typeof candidate === "object" && candidate !== null && "content" in candidate
-        ? candidate.content : undefined;
-      if (typeof content === "string") summaries.set(hash, content.replace(/\s+/gu, " ").trim().slice(0, 240));
-    } catch { /* 摘要缺失不影响列表本身 */ }
-  }
-  return { summaries, feedback, eligibility, usage, usageAvailable };
+  return { summaries, feedback, eligibility, usage: usageResult.usage, usageAvailable: usageResult.available };
 }
 
 /** Routes are locally scoped too; auth.ts must additionally register their route scopes. */
@@ -383,22 +401,27 @@ export function registerProjectKnowledgeRoutes(
           AND ${publicKnowledgeVersion(db)}
         ${knowledgeSortJoinSql(db, input.sort)}
         WHERE i.project_id=${projectId} AND ${publicKnowledgeItem(db)}
-          AND (v.id IS NULL OR ${readableVersionSources(db, keysText)})
-          AND (i.active_version_id IS NULL OR EXISTS (SELECT 1 FROM project_knowledge_versions v
-            WHERE v.id=i.active_version_id AND ${readableVersionSources(db, keysText)}))
+          AND (
+            i.active_version_id IS NULL
+            OR (v.id IS NOT NULL AND ${readableVersionSources(db, keysText)})
+            OR (v.id IS NULL AND EXISTS (SELECT 1 FROM project_knowledge_versions v
+              WHERE v.id=i.active_version_id AND ${readableVersionSources(db, keysText)}))
+          )
           AND (${input.kind ?? null}::text IS NULL OR i.kind=${input.kind ?? null})
           AND (${input.status ?? null}::text IS NULL OR i.status=${input.status ?? null})
           AND (${pattern}::text IS NULL OR i.title ILIKE ${pattern} ESCAPE '\\' OR i.logical_key ILIKE ${pattern} ESCAPE '\\'
             OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(i.keywords_json) kw WHERE kw ILIKE ${pattern} ESCAPE '\\'))
         ORDER BY ${knowledgeSortOrderSql(db, input.sort, input.order)} LIMIT ${input.limit + 1} OFFSET ${input.offset}`;
       const page = rows.slice(0, input.limit);
-      const { summaries, feedback, eligibility, usage, usageAvailable } = await knowledgeCardFacts(db, projectId, page);
-      const humanReviews = await readHumanReviewSummaries(
-        db,
-        projectId,
-        page.map((row) => String(row.id)),
-        req.actor,
-      );
+      const [{ summaries, feedback, eligibility, usage, usageAvailable }, humanReviews] = await Promise.all([
+        knowledgeCardFacts(db, projectId, page),
+        readHumanReviewSummaries(
+          db,
+          projectId,
+          page.map((row) => String(row.id)),
+          req.actor,
+        ),
+      ]);
       const usageFor = (versionId: string | null): VersionUsage =>
         !usageAvailable
           ? UNAVAILABLE_VERSION_USAGE

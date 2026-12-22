@@ -94,9 +94,12 @@ export function registerKnowledgeMultiViewRoutes(
         ${knowledgeSortJoinSql(db, input.sort)}
         WHERE (${effectiveProjectId}::uuid IS NULL OR i.project_id=${effectiveProjectId})
           AND ${publicKnowledgeItem(db)}
-          AND (v.id IS NULL OR ${readableVersionSources(db, keysText)})
-          AND (i.active_version_id IS NULL OR EXISTS (SELECT 1 FROM project_knowledge_versions v
-            WHERE v.id=i.active_version_id AND ${readableVersionSources(db, keysText)}))
+          AND (
+            i.active_version_id IS NULL
+            OR (v.id IS NOT NULL AND ${readableVersionSources(db, keysText)})
+            OR (v.id IS NULL AND EXISTS (SELECT 1 FROM project_knowledge_versions v
+              WHERE v.id=i.active_version_id AND ${readableVersionSources(db, keysText)}))
+          )
           AND (${input.kind ?? null}::text IS NULL OR i.kind=${input.kind ?? null})
           AND (${input.status ?? null}::text IS NULL OR i.status=${input.status ?? null})
           AND (${pattern}::text IS NULL OR i.title ILIKE ${pattern} ESCAPE '\\'
@@ -115,31 +118,35 @@ export function registerKnowledgeMultiViewRoutes(
       }
 
       const hydratedById = new Map<string, Row>();
-      for (const [pid, group] of byProject.entries()) {
-        const { summaries, feedback, eligibility, usage, usageAvailable } = await knowledgeCardFacts(db, pid, group);
-        const humanReviews = await readHumanReviewSummaries(
-          db,
-          pid,
-          group.map((row) => String(row.id)),
-          req.actor,
-        );
-        const usageFor = (versionId: string | null): VersionUsage =>
-          !usageAvailable
-            ? UNAVAILABLE_VERSION_USAGE
-            : versionId ? usage.get(versionId) ?? EMPTY_VERSION_USAGE : EMPTY_VERSION_USAGE;
-        for (const row of group) {
-          const activeVersionId = typeof row.active_version_id === "string" ? String(row.active_version_id) : null;
-          hydratedById.set(String(row.id), {
-            ...row,
-            project_name: String(row.project_name),
-            summary: typeof row.content_sha256 === "string" ? summaries.get(row.content_sha256) ?? null : null,
-            feedback: activeVersionId ? feedback.get(activeVersionId) ?? EMPTY_FEEDBACK : EMPTY_FEEDBACK,
-            eligibility: activeVersionId ? eligibility.get(activeVersionId) ?? EMPTY_ELIGIBILITY : EMPTY_ELIGIBILITY,
-            usage: usageFor(activeVersionId),
-            human_reviews: humanReviews.get(String(row.id)) ?? { ...EMPTY_HUMAN_REVIEW_SUMMARY },
-          });
-        }
-      }
+      await Promise.all(
+        [...byProject.entries()].map(async ([pid, group]) => {
+          const [{ summaries, feedback, eligibility, usage, usageAvailable }, humanReviews] = await Promise.all([
+            knowledgeCardFacts(db, pid, group),
+            readHumanReviewSummaries(
+              db,
+              pid,
+              group.map((row) => String(row.id)),
+              req.actor,
+            ),
+          ]);
+          const usageFor = (versionId: string | null): VersionUsage =>
+            !usageAvailable
+              ? UNAVAILABLE_VERSION_USAGE
+              : versionId ? usage.get(versionId) ?? EMPTY_VERSION_USAGE : EMPTY_VERSION_USAGE;
+          for (const row of group) {
+            const activeVersionId = typeof row.active_version_id === "string" ? String(row.active_version_id) : null;
+            hydratedById.set(String(row.id), {
+              ...row,
+              project_name: String(row.project_name),
+              summary: typeof row.content_sha256 === "string" ? summaries.get(row.content_sha256) ?? null : null,
+              feedback: activeVersionId ? feedback.get(activeVersionId) ?? EMPTY_FEEDBACK : EMPTY_FEEDBACK,
+              eligibility: activeVersionId ? eligibility.get(activeVersionId) ?? EMPTY_ELIGIBILITY : EMPTY_ELIGIBILITY,
+              usage: usageFor(activeVersionId),
+              human_reviews: humanReviews.get(String(row.id)) ?? { ...EMPTY_HUMAN_REVIEW_SUMMARY },
+            });
+          }
+        }),
+      );
 
       const items = page.map((row) => hydratedById.get(String(row.id)) ?? row);
       return { items, next_offset: rows.length > input.limit ? input.offset + input.limit : null };
@@ -228,13 +235,24 @@ export function registerKnowledgeMultiViewRoutes(
 
       const page = rows.slice(0, input.limit);
       const pinnedCandidates = new Map<string, unknown>();
-      for (const hash of new Set(page.map((row) => String(row.pinned_content_sha256)))) {
-        try {
-          pinnedCandidates.set(hash, await readKnowledgeBlob(db, hash));
-        } catch {
-          // 历史 CAS 缺失时不阻塞目录渲染，回落到元数据标题
-        }
-      }
+      const uniqueHashes = [...new Set(page.map((row) => String(row.pinned_content_sha256)))];
+      let hashIdx = 0;
+      const hashWorkers = Math.min(8, uniqueHashes.length);
+      await Promise.all(
+        Array.from({ length: hashWorkers }, async () => {
+          while (true) {
+            const cur = hashIdx;
+            hashIdx += 1;
+            if (cur >= uniqueHashes.length) return;
+            const hash = uniqueHashes[cur]!;
+            try {
+              pinnedCandidates.set(hash, await readKnowledgeBlob(db, hash));
+            } catch {
+              // 历史 CAS 缺失时不阻塞目录渲染，回落到元数据标题
+            }
+          }
+        }),
+      );
 
       const items = page.map((row) => {
         const hash = String(row.pinned_content_sha256);
