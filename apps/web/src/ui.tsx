@@ -145,7 +145,11 @@ export function HelpTip({
   const tipId = useId();
   const markRef = useRef<HTMLButtonElement>(null);
   const bubbleRef = useRef<HTMLSpanElement>(null);
+  const interactingBubbleRef = useRef(false);
+  /** 悬停或键盘聚焦触发的暂显态；与点击固定态 pinned 分离，避免 hover 后点击反而立刻关闭。 */
   const [open, setOpen] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const visible = open || pinned;
   const [coords, setCoords] = useState<{ top: number; left: number; place: "above" | "below" }>({
     top: 0,
     left: 0,
@@ -159,7 +163,12 @@ export function HelpTip({
     const gap = 8;
     const preferAbove = rect.top > 120;
     const top = preferAbove ? rect.top - gap : rect.bottom + gap;
-    const left = Math.min(Math.max(rect.left + rect.width / 2, 12), window.innerWidth - 12);
+    const viewportWidth = window.innerWidth || 375;
+    const bubbleWidth = bubbleRef.current?.getBoundingClientRect().width || Math.min(320, Math.max(180, viewportWidth - 24));
+    const halfWidth = Math.min(bubbleWidth / 2, Math.max(0, viewportWidth / 2 - 12));
+    const minLeft = halfWidth + 12;
+    const maxLeft = Math.max(minLeft, viewportWidth - halfWidth - 12);
+    const left = Math.min(Math.max(rect.left + rect.width / 2, minLeft), maxLeft);
     setCoords({
       top,
       left,
@@ -168,12 +177,12 @@ export function HelpTip({
   }, []);
 
   useLayoutEffect(() => {
-    if (!open) return;
+    if (!visible) return;
     updatePosition();
-  }, [open, updatePosition, children]);
+  }, [visible, updatePosition, children]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!visible) return;
     const onReposition = () => updatePosition();
     window.addEventListener("scroll", onReposition, true);
     window.addEventListener("resize", onReposition);
@@ -181,7 +190,7 @@ export function HelpTip({
       window.removeEventListener("scroll", onReposition, true);
       window.removeEventListener("resize", onReposition);
     };
-  }, [open, updatePosition]);
+  }, [visible, updatePosition]);
 
   // Keep open while pointer moves from mark into portal bubble.
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -197,6 +206,19 @@ export function HelpTip({
     if (closeTimer.current) clearTimeout(closeTimer.current);
   }, []);
 
+  useEffect(() => {
+    if (!pinned) return;
+    const onOutsidePointerDown = (event: Event) => {
+      const target = event.target as Node | null;
+      if (target && (markRef.current?.contains(target) || bubbleRef.current?.contains(target))) return;
+      cancelClose();
+      setPinned(false);
+      setOpen(false);
+    };
+    document.addEventListener("pointerdown", onOutsidePointerDown, true);
+    return () => document.removeEventListener("pointerdown", onOutsidePointerDown, true);
+  }, [pinned]);
+
   const show = () => {
     cancelClose();
     updatePosition();
@@ -206,10 +228,11 @@ export function HelpTip({
   // #967: Escape closes the tip and keeps focus on the trigger, so keyboard
   // users are not left with a tooltip they cannot dismiss.
   const closeFromKeyboard = (event: KeyboardEvent<HTMLButtonElement>) => {
-    if (event.key !== "Escape" || !open) return;
+    if (event.key !== "Escape" || !visible) return;
     event.preventDefault();
     event.stopPropagation();
     cancelClose();
+    setPinned(false);
     setOpen(false);
   };
 
@@ -220,23 +243,40 @@ export function HelpTip({
         type="button"
         className="help-tip-mark"
         aria-label={label}
-        aria-describedby={open ? tipId : undefined}
+        aria-expanded={visible}
+        aria-describedby={visible ? tipId : undefined}
         onClick={(event) => {
           // Avoid toggling parent <details>/<summary> when the tip sits in a collapsible header.
           event.preventDefault();
           event.stopPropagation();
-          if (open) scheduleClose();
-          else show();
+          cancelClose();
+          if (pinned) {
+            setPinned(false);
+            setOpen(false);
+          } else {
+            updatePosition();
+            setPinned(true);
+            setOpen(true);
+          }
         }}
         onMouseEnter={show}
         onMouseLeave={scheduleClose}
         onFocus={show}
-        onBlur={scheduleClose}
+        onBlur={(event) => {
+          const next = event.relatedTarget as Node | null;
+          if (next && (markRef.current?.contains(next) || bubbleRef.current?.contains(next))) return;
+          if (interactingBubbleRef.current) {
+            interactingBubbleRef.current = false;
+            return;
+          }
+          setPinned(false);
+          scheduleClose();
+        }}
         onKeyDown={closeFromKeyboard}
       >
         ?
       </button>
-      {open
+      {visible
         && createPortal(
           <span
             ref={bubbleRef}
@@ -244,6 +284,10 @@ export function HelpTip({
             role="tooltip"
             className={`help-tip-bubble is-portal is-${coords.place}`}
             style={{ top: coords.top, left: coords.left }}
+            onPointerDown={() => {
+              interactingBubbleRef.current = true;
+              cancelClose();
+            }}
             onMouseEnter={cancelClose}
             onMouseLeave={scheduleClose}
           >

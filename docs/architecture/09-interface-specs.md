@@ -325,11 +325,13 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 
   见[共享 schema](../../packages/shared-types/src/project-knowledge.ts)与[发布回执](../../apps/scheduler/src/shared-asset-publish-control.ts)。
 
-### 任务工作台的知识整理历史（#1192）
+### 任务工作台的知识整理历史与实际运行中画布投影（#1192 / #1761）
 
 同项目 `tasks:read` 下，`GET /projects/:id/canvases` 的默认与 `status=active` 排除已收口知识整理，`status=knowledge_history` 仅返回其中仍为 `active` 的 Canvas。识别须核对平台来源标记、work ID 与 Canvas 关联（未回填关联仅接受双方标记一致且无 Job 记录）；含在途执行、人工续做、待审提案或未结算效果的 Canvas 仍留常用列表，`status=archived`、`status=all` 与详情保持原契约。
 
-任务工作台按项目与列表状态绑定结果、计数与错误：切换后等待当前读取，首次失败仅报错、成功空结果才示零计数；同列表定时刷新保留已有结果，刷新失败叠加报错，迟到旧响应不覆盖当前列表。
+为准确区分画布内「实际执行中」与仅排队/等待/准备状态（#1761），`GET /projects/:id/canvases`、`GET /canvases/:id`、`GET /canvases/:id/summary` 与 `GET /canvases/:id/delta` 统一在原只读查询内按画布投影布尔字段 `has_running_job`（仅在该画布存在至少 1 项 `jobs.status = 'running'` 的工作时为 `true`；仅 `pending`、`claimed`、`provisioning`、`waiting_human` 时为 `false`；已请求暂停但仍有 `running` 工作时保持 `true`；字段缺失或非布尔时保留未知，严禁回退 `execution_active_count`、`execution_state` 或 `last_job_status` 推断）。原有 `execution_state`、`execution_active_count`、`pending_count` 及「正在推进」口径不变，不新增写操作或逐画布详情请求。
+
+任务工作台按项目与列表状态绑定结果、计数、上次成功时间与错误：切换项目或视图后立即清除旧数据并丢弃迟到响应，首次加载显示占位、首次失败提供重试且不显示 `0`，成功取得完整数据且确认为零时才显示 `0`；同列表后续普通刷新失败保留上次成功结果并提示「刷新失败，显示上次结果」与上次成功时间，恢复后移除提示；遇到 `401`/`403` 鉴权失效或权限撤回时立即清空曾经可见的统计与明细。
 
 ### 共享资产预览、编辑、删除与发现增强
 

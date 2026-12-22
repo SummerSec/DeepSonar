@@ -126,7 +126,9 @@ export function applyCanvasDelta(
       ["pausing", "paused", "running"].includes(String(delta.execution_state)) &&
       (current.canvas.execution_active_count !== delta.execution_active_count ||
         current.canvas.pending_count !== delta.pending_count ||
-        current.canvas.execution_state !== delta.execution_state))
+        current.canvas.execution_state !== delta.execution_state)) ||
+    (typeof delta.has_running_job === "boolean" &&
+      current.canvas.has_running_job !== delta.has_running_job)
   );
   if (
     !hasTopologyChange &&
@@ -195,6 +197,9 @@ export function applyCanvasDelta(
             pending_count: delta.pending_count,
             execution_state: delta.execution_state!,
           }
+        : {}),
+      ...(typeof delta.has_running_job === "boolean"
+        ? { has_running_job: delta.has_running_job }
         : {}),
     };
   }
