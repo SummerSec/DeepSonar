@@ -1,4 +1,4 @@
-import { getLocalToken } from "./api";
+import { authFetch } from "./auth-session";
 
 export interface TrafficPathEvidence {
   target_host: string | null;
@@ -478,12 +478,11 @@ export function buildTrafficDownloadEndpoint(
 }
 
 async function trafficFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const token = getLocalToken();
   const headers: Record<string, string> = {
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...(init?.body ? { "Content-Type": "application/json" } : {}),
+    ...(init?.headers as Record<string, string> | undefined),
   };
-  const res = await fetch(`/api${path}`, { ...init, headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) } });
+  const res = await authFetch(path, { ...init, headers });
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
@@ -558,10 +557,8 @@ export const trafficAuditApi = {
     return trafficFetch<TrafficRawPayloadResponse>(`/traffic-audit/${encodeURIComponent(evidenceId)}/raw`, { signal });
   },
   async download(evidenceId: string, part: TrafficDownloadPart = "envelope"): Promise<void> {
-    const token = getLocalToken();
-    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
     const path = buildTrafficDownloadEndpoint(evidenceId, part);
-    const res = await fetch(`/api${path}`, { headers });
+    const res = await authFetch(path);
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
       try {

@@ -6,7 +6,7 @@ import {
 import { lockQuota, registerPreparedBlob, withPreparedBlob, type QuotaScope } from "./upload-storage.js";
 import { config } from "../../config.js";
 import { sql } from "../../db.js";
-import { emitSharedAssetVersionPublishedInTx } from "../delivery-automation/events.js";
+import { notifyProjectGoalAutopilotInTx } from "../project-goal-autopilot/store.js";
 import { SHARED_ASSETS_READONLY_ROOT } from "./catalog.js";
 import type {
   AssetFacet,
@@ -269,10 +269,9 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
         content_type: contentType, origin: input.origin, created_by: input.actor,
         created_by_job_id: input.jobId ?? null,
       })} RETURNING *`;
-      await emitSharedAssetVersionPublishedInTx(tx as unknown as typeof sql, {
+      await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {
         projectId: (asset.project_id as string | null) ?? input.projectId ?? null,
-        assetId: String(asset.id), logicalKey: key, version,
-        origin: input.origin, actor: input.actor, jobId: input.jobId ?? null,
+        signal: "asset_published",
       });
       const classification = await saveClassification(tx, createdVersion.id, { observed }, classificationDetail(undefined));
       deferred = classification.pending;
@@ -555,13 +554,9 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
         UPDATE shared_assets SET current_version=${nextVersion}, labels_json=${tx.json(nextLabels)}
         WHERE id=${existing.id}
         RETURNING *`;
-      await emitSharedAssetVersionPublishedInTx(tx as unknown as typeof sql, {
+      await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {
         projectId: (existing.project_id as string | null) ?? null,
-        assetId: String(existing.id),
-        logicalKey: String(existing.logical_key),
-        version: nextVersion,
-        origin: "human",
-        actor: input.actor,
+        signal: "asset_published",
       });
       const classification = await saveClassification(tx, createdVersion.id, { observed }, classificationDetail(undefined));
       deferred = classification.pending;

@@ -47,6 +47,7 @@ import { useOperationFeedback } from "./use-operation-feedback";
 import { SkillSourceCatalogActions } from "./components/SkillSourceCatalogActions";
 import { formatSkillSourceRegistrationFlash } from "./skill-source-sync-flash";
 import { GlobalJobQuotaSection } from "./components/GlobalJobQuotaSection";
+import { GlobalTrafficRetentionRow, useGlobalTrafficRetention } from "./components/GlobalTrafficRetentionRow";
 import { ProjectJobQuotaSection } from "./components/ProjectJobQuotaSection";
 
 /**
@@ -117,9 +118,7 @@ export function SettingsPanel({
   const [configFailed, setConfigFailed] = useState(false);
   const [cliActive, setCliActive] = useState<Record<string, number>>({});
   const [providerActive, setProviderActive] = useState<Record<string, number>>({});
-  const [trafficRetentionInput, setTrafficRetentionInput] = useState("");
-  const [storedTrafficRetention, setStoredTrafficRetention] = useState<number | null>(null);
-  const [effectiveTrafficRetention, setEffectiveTrafficRetention] = useState(30);
+  const trafficRetention = useGlobalTrafficRetention();
   const [sources, setSources] = useState<SkillSource[]>([]);
   const [credentials, setCredentials] = useState<ProviderCredential[]>([]);
   const [credentialLoad, setCredentialLoad] = useState<{ projectId: string; status: "loading" | "loaded" | "error" } | null>(null);
@@ -199,16 +198,7 @@ export function SettingsPanel({
         setEffectiveFindingProtocol(g.effective_finding_protocol);
         setCliActive(g.active_by_agent_cli ?? {});
         setProviderActive(g.active_by_provider ?? {});
-        const storedRetention = typeof g.rules?.traffic_audit_retention_days === "number"
-          ? g.rules.traffic_audit_retention_days
-          : null;
-        setStoredTrafficRetention(storedRetention);
-        setTrafficRetentionInput(storedRetention !== null ? String(storedRetention) : "");
-        setEffectiveTrafficRetention(
-          typeof g.effective_traffic_audit_retention_days === "number"
-            ? g.effective_traffic_audit_retention_days
-            : (storedRetention ?? g.default_traffic_audit_retention_days ?? 30),
-        );
+        trafficRetention.syncFromGlobalSettings(g);
       }).catch((error) => showAgentLoadError("平台调度设置", error)));
     }
     if (projectId && dataNeeds.providerCredentials && canLoadTab("roles")) {
@@ -287,19 +277,11 @@ export function SettingsPanel({
       ruleBody.provisionTimeoutSec = rules.provisionTimeoutSec;
       ruleBody.maxConcurrentByAgentCli = rules.maxConcurrentByAgentCli ?? {};
       ruleBody.maxConcurrentByProvider = rules.maxConcurrentByProvider ?? {};
-      const trimmedRetention = trafficRetentionInput.trim();
-      let parsedRetention: number | null = null;
-      if (trimmedRetention !== "") {
-        const parsed = Number(trimmedRetention);
-        if (!Number.isInteger(parsed) || parsed < 1 || parsed > 3650) {
-          setRulesFailed(true);
-          flash("流量审计默认保留天数须为 1–3650 的整数，或留空恢复默认 30 天", "error");
-          return;
-        }
-        parsedRetention = parsed;
-      }
-      if (parsedRetention !== storedTrafficRetention) {
-        ruleBody.traffic_audit_retention_days = parsedRetention;
+      const retentionError = trafficRetention.applyToRuleBody(ruleBody);
+      if (retentionError) {
+        setRulesFailed(true);
+        flash(retentionError, "error");
+        return;
       }
     }
     // 项目调度配额由 ProjectJobQuotaSection 独立保存（#644），此处不捎带
@@ -814,44 +796,7 @@ export function SettingsPanel({
                 </div>
               </section>
 
-              {!projectId && (
-                <section className="ds-setting-row">
-                  <div className="ds-setting-row-copy">
-                    <label htmlFor="global-traffic-retention-days" className="ds-field-label">
-                      流量审计默认保留天数
-                      <HelpTip>
-                        保留期内无论大小全量保存，到期后自动物理清理。留空恢复默认 30 天，各项目可在流量审计页单独覆盖；仅影响新采集记录。
-                      </HelpTip>
-                    </label>
-                    <span className="ds-field-hint">
-                      当前生效：{effectiveTrafficRetention} 天（保留期内不限流量大小）
-                    </span>
-                  </div>
-                  <div className="ds-setting-row-control">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <input
-                        id="global-traffic-retention-days"
-                        type="number"
-                        min={1}
-                        max={3650}
-                        placeholder="默认 30 天"
-                        value={trafficRetentionInput}
-                        onChange={(e) => setTrafficRetentionInput(e.target.value)}
-                        className={`${inputCls} max-w-[180px]`}
-                      />
-                      {trafficRetentionInput.trim() !== "" && (
-                        <button
-                          type="button"
-                          onClick={() => setTrafficRetentionInput("")}
-                          className="ds-chip-btn"
-                        >
-                          恢复默认 30 天
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </section>
-              )}
+              {!projectId && <GlobalTrafficRetentionRow state={trafficRetention} inputClassName={inputCls} />}
 
               <section className="ds-setting-row">
                 <div className="ds-setting-row-copy">

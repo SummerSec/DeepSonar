@@ -440,6 +440,7 @@ test("no-op delta preserves CanvasData reference and rollup-only delta preserves
     upper_revision: "6",
     active_count: 0,
     execution_active_count: 0,
+    has_running_job: false,
     ended_at: "2026-08-04T00:02:00.000Z",
     root_status: "succeeded",
   });
@@ -447,4 +448,17 @@ test("no-op delta preserves CanvasData reference and rollup-only delta preserves
   assert.equal(rollupOnly.nodes, current.nodes);
   assert.equal(rollupOnly.edges, current.edges);
   assert.equal(rollupOnly.canvas?.root_status, "succeeded");
+  assert.equal(rollupOnly.canvas?.has_running_job, false);
+
+  const runningFlip = applyCanvasDelta(rollupOnly, {
+    ...noopDelta,
+    since: "6",
+    upper_revision: "7",
+    active_count: 1,
+    execution_active_count: 1,
+    has_running_job: true,
+    ended_at: null,
+    root_status: "running",
+  });
+  assert.equal(runningFlip.canvas?.has_running_job, true);
 });

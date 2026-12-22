@@ -8,6 +8,7 @@ import { ApiRequestError } from "../login-error";
 import { EMPTY_TASK_DEVICE, parseTaskDevice } from "../components/TaskDeviceEditor";
 import { AuthProvider } from "../auth";
 import { ConfirmDialogProvider } from "../components/ConfirmDialog";
+import { goalAutopilotApi } from "../components/goal-autopilot/goal-autopilot-api";
 import { clearToasts, ToastHost } from "../toast";
 
 function deferred<T>() {
@@ -42,6 +43,22 @@ async function setup(context: TestContext, projects: Project[] = [], task: Canva
   context.mock.method(dom.window, "setInterval", () => ++nextTimer);
   context.mock.method(dom.window, "clearInterval", () => {});
   context.mock.method(api, "projects", async () => projects);
+  context.mock.method(goalAutopilotApi, "get", async (projectId: string) => ({
+    project_id: projectId,
+    ui_mode: "unset" as const,
+    current_round: null,
+    slots: {
+      project_limit: 2, occupied_slots: 0, free_slots: 2, running_count: 0,
+      waiting_human_count: 0, idle_count: 0, completed_count: 0, failed_count: 0,
+      paused_count: 0, scheduled_count: 0,
+    },
+    in_flight_decision_job_id: null,
+    platform_blocker: { active: false, cause_code: null, cause_label: null, detail: null },
+    waiting_human_tasks: [],
+    latest_decision: null,
+    decisions: [],
+    past_rounds: [],
+  }));
   context.mock.method(api, "authStatus", async () => ({ auth_required: true, has_users: true, bootstrap_available: false, default_admin_credentials_active: false, session_ttl_days: 1 }));
   context.mock.method(api, "canvases", async () => (Array.isArray(task) ? task : [task]).map(item => ({ ...item })));
   const { createRoot } = await import("react-dom/client");

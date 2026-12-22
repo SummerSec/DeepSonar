@@ -1,39 +1,34 @@
-# 项目交付自动化与只读基线摘要（#1689）
+# 项目目标自动补位与只读交付摘要（ADR-0034 / #1689 Phase 2）
 
-> 状态：**as-built（Phase 1 与 Phase 2）**。Phase 3 项目层对照实验与 Phase 4 独立 RBAC 跨项目撤权未纳入本切片。
-> 同步日期：2026-12-19
+> 状态：**as-built（单项目目标驱动自动补位 + Phase 2 只读交付基线核对摘要）**。旧 `#1689` Phase 1 人工触发规则（Cron / 事件过滤器 / 模板变量）已按 [ADR-0034](architecture/adr/0034-project-goal-autodispatch.md) 整套退役并删除；Phase 4 独立 RBAC 跨项目撤权未纳入本切片。
+> 同步日期：2026-12-22
 
-本专题记录项目交付自动化的已落地边界：服务端确定性周期/事件触发规则、同事务建单与双维度去重、规则防循环护栏，以及分离材料版本与交付判据的只读交付基线摘要和共同平台阻塞归并。
+本专题记录项目级自动推进与只读交付核对的已落地边界：零手工规则配置的单项目目标驱动自动补位、10 态任务槽位映射、可信内核 `goal_dispatcher` 受治理控制面，以及分离材料版本与交付判据的只读交付基线摘要和共同平台阻塞归并。
 
 ## 1. 范围与排除红线
 
-- **已落地（Phase 1 & Phase 2）**：
-  - 服务端确定性周期触发（标准 5 段 Cron + IANA 时区 + `misfire_grace_seconds` 不补发历史槽位）与事件触发（`shared_asset.version_published`、`project_task.converged`、`project_task.blocked`）；
-  - 复用 PostgreSQL 持久状态/事件盒（`project_automation_events`）+ `pg_notify('deepsonar_automation')` 唤醒门铃 + 低频补扫兜底，不引入外部消息队列；
-  - `TaskContract.delivery` 冻结 `delivery_batch`、`object_key`、`target_asset_id`、`target_version`、`check_item_key`，并自动纳入 `task_contract_sha256` 与 `target_authorization` 绑定；纯调度元数据仅留在不可变回执与画布触发来源；
-  - 确定性只读交付摘要（`GET /projects/:id/delivery-summary` 与 `GET /delivery-summary`）及共同平台阻塞归并。
+- **已落地（ADR-0034 目标自动补位）**：
+  - 用户仅需在任务工作台顶部「项目目标条」填写一句话项目目标（支持编辑递增修订与达成后开启下一轮），保存后自动开启推进；
+  - 每次唤醒派发的任务数量（`max_dispatch_per_wake`，常量定义见 [`project-goal-autopilot.ts`](../packages/shared-types/src/project-goal-autopilot.ts)）在目标编辑交互内联配置，不进入项目设置页，运行时始终受项目剩余空闲并发槽位封顶；
+  - 复用 PostgreSQL 持久状态表（`project_goal_rounds`、`project_goal_revisions`、`project_autodispatch_decisions`）+ `pg_notify('deepsonar_goal_autopilot')` 唤醒门铃 + 低频补扫兜底，不引入外部消息队列；
+  - 10 态任务槽位映射：`waiting_human`（含 `#1759` 无开放 `human_requests` 的单任务平台恢复等待）不占项目并发槽位；`paused`、`pausing`、`scheduled`、`archived` 绝不被自动重启；
+  - 平台阻塞零 LLM 熔断、状态指纹休眠零 LLM 去重、连续无进展停机与串行在途锁全部由 Scheduler 内核确定性执行；需要规划下一步任务时派生只读受治理系统 Job（`goal_dispatcher`，`canvas_id = NULL`），通过短期 Job Token 调用 `propose_next_tasks` 或 `enter_idle_sleep`；
+  - 建单与休眠写入均在 `project_goal_rounds` 行锁事务内复核轮次状态、自动推进开关与精确 `goal_revision`，旧修订或暂停后的迟到提案新增画布为 `0` 且不覆写新目标状态。
+- **已落地（#1689 Phase 2 只读交付基线摘要）**：
+  - `TaskContract.delivery` 冻结 `delivery_batch`、`object_key`、`target_asset_id`、`target_version`、`check_item_key`，并自动纳入 `task_contract_sha256` 与 `target_authorization` 绑定；
+  - 确定性只读交付摘要（`GET /projects/:id/delivery-summary` 与 `GET /delivery-summary`）及共同平台阻塞归并，并识别 `trigger_source = 'goal_autodispatch'` 来源任务。
 - **明确排除 / 后置**：
-  - 不引入大模型平台管家或运维自动恢复（故障探测、熔断与恢复仍归 Scheduler 内核）；
-  - 不引入跨项目大模型调度器；
-  - 不新增常驻项目 Agent、全站聊天浮窗或项目级编排层（Project Hub，待 Phase 3 对照实验决定）；
-  - 不替代独立 RBAC（Phase 4）；只读摘要严格沿用现有 `project-scope.ts` 鉴权与 `api_tokens` 单项目绑定/吊销边界；
-  - 绝不改写历史报告、Artifact、Finding 或 Plan v2 状态。
+  - 不引入手工 Cron / 事件规则表单或跨项目大模型调度器；
+  - 不允许 Scheduler 进程直接调用上游 LLM（所有模型推理经受治理 `goal_dispatcher` 系统 Job 与 Job-scoped Control API）；
+  - 不替代独立 RBAC；只读摘要与目标接口严格沿用现有 `project-scope.ts` 鉴权与 `api_tokens` 单项目绑定/吊销边界；
+  - 绝不改写历史报告、Artifact、Finding、冻结快照或 Plan v2 状态。
 
-## 2. 两阶段事务边界与实时重验
+## 2. 受治理控制面与单事务原子建单
 
-1. **事务外前置探测与重验（零数据库行锁）**：外部前置探测（`external_probe`）与模板实时重验（`taskContractPreflight` 目标授权调用、角色能力与已准入镜像摘要、项目默认目标环境、项目并发配额）全部在 PostgreSQL 事务外完成；任一探测超时/失败或授权失效均 fail closed 记录 `skipped`/`blocked` 回执且不建单。
-2. **单事务原子建单**：进入单一 PostgreSQL 事务后锁规则行（`FOR UPDATE`），复核规则启用状态、项目活跃状态、必需共享材料、窗口建单预算与因果链上限，并在 `SAVEPOINT` 内依次执行画布创建（`ensureCanvasForTaskInTransaction`）、入口 Hub Job 创建（`createJobInTransaction`）与 `created` 回执写入。任一步抛错时全事务回滚，不留孤立画布或成功回执。
+1. **事务外预检（零数据库行锁）**：`propose_next_tasks` 先校验 `goal_dispatcher` 身份、负载结构、任务数量不超过 `allowed_dispatch_count`，并在 PostgreSQL 事务外执行 `taskContractPreflight` 与项目默认目标环境读取；任何可修正问题抛出 `ControlInputError` 返回结构化 `RepairFeedback`，允许同会话修正重提。
+2. **单事务行锁复核与原子提交**：进入单一 PostgreSQL 事务后锁 `project_goal_rounds`（`FOR UPDATE`），复核轮次活跃态、自动推进开关、目标修订号 `revision`、实时平台阻塞、实时空闲槽位与防重标题集合；随后在 `SAVEPOINT` 内依次执行画布创建（`ensureCanvasForTaskInTransaction`，`triggerSource = 'goal_autodispatch'`）、入口 `hub_reason` Job 创建（`createJobInTransaction`，支持 `contract_required` 共享资产绑定）与 `project_autodispatch_decisions` 决策写入。任一步抛错时全事务回滚，不留孤立画布或决策记录。
 
-## 3. 双维度去重、材料补齐与防循环
-
-- **触发级去重与工作级去重分离**：
-  - 周期触发按 `(rule_id, schedule_slot)` 去重；事件触发按 `(rule_id, project_id, delivery_batch, object_key, target_version, check_item_key)` 与 `(rule_id, source_event_key)` 去重；
-  - 仅显式声明 `work_dedupe_mode='shared_delivery_unit'` 的规则共享跨规则交付单元去重键 `(project_id, work_dedupe_key)`，第二条命中规则记录 `deduplicated` 回执并指向已有 `canvas_id` 与 `job_id`；纯日历例行规则（`per_rule`）不受影响；
-  - 缺材料导致的 `skipped`（`precondition_material_missing`）不占用建单唯一约束；材料补齐发布后自动重新核验并仅建单一次；
-  - 人工显式放行重跑（`POST /projects/:id/automation-rules/:ruleId/trigger`）递增 `manual_override_seq` 并保留历史回执不可变，支持 `client_override_key` 失联重放查回。
-- **循环阻断**：自动创建任务的画布记录因果链（`root_trigger_id`、`parent_receipt_id`、`trigger_depth`、`ancestor_rule_ids`）。`allow_automation_chain` 默认关闭；显式启用时强制校验无环、深度上限与因果链累计建单上限。
-
-## 4. 只读基线核对、正交判据、按源鉴权与共同阻塞
+## 3. 只读基线核对、正交判据、按源鉴权与共同阻塞
 
 - **按数据来源原有权限前置核对**：`GET /projects/:id/delivery-summary` 与 `GET /delivery-summary` 在读取与聚合前分别校验 `projects:read`、`assets:read`、`findings:read` 及平台级权限（项目限定 token 不读取全局 `platform.claims` / `worker_nodes` / `audit_logs`），返回 `source_access` 标记。未获授权的来源跳过 SQL 读取，不得通过文件名、编号、计数、分组或验收理由间接暴露，并在基线/判据说明中明确提示缺少对应权限而非暗示数据不存在。
 - **材料版本核对（`baseline_status`）**：仅使用同时满足以下条件的固定版本报告引用（`report_asset_citations`，且 `asset_citations_recorded = true`）与任务冻结的 `expected_baseline` 对比：最新且绑定当前验收结果的成功 `task_reports`（含精确匹配的 `summary_json.task_outcome.task_contract_sha256`、`result_semantics`/`confirmed_count` 与验收时间顺序），或对应已确认 Finding 的最新成功 `finding_reports`（同时核验 `summary_json.finding_id`、`summary_json.fingerprint`、Finding 来源作业冻结契约摘要与报告 `task_contract_sha256` 一致）。全部作业工作区挂载（`job_shared_asset_versions`，含评审/执行/失败 Job）、缺少或格式错误/不匹配契约摘要的报告、未绑定本次验收的同画布旧报告引用（统一归入背景字段 `context_asset_bindings`）以及任务结果自述 `task.result.proposal.baseline`（`declared_baseline`）一律仅作背景展示，绝不参与 `matched` 或 `period_compliant` 判定。严格区分 `matched`（目录后续上传新版仍保持达标）、`version_mismatch`（同资产旧版缺口）、`object_mismatch`（跨资产同版本号不匹配）、`unverified_missing_version`（无绑定固定版本引用、缺资产身份或缺少 `assets:read`）与 `unverified_missing_baseline`（未声明基线不代填目录最新版且不阻塞其余条目）。

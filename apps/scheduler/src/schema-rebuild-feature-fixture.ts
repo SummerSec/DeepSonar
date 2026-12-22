@@ -39,9 +39,9 @@ const DERIVED_TABLES = [
   "report_asset_citations",
   "shared_asset_uploads",
   "shared_asset_version_classifications",
-  "project_automation_rules",
-  "project_automation_events",
-  "project_automation_receipts",
+  "project_goal_rounds",
+  "project_goal_revisions",
+  "project_autodispatch_decisions",
 ];
 const FEATURE_INDEXES = ["project_finding_feature_work_due", "project_finding_features_project", "findings_project_scan_idx"];
 

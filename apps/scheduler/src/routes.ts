@@ -33,6 +33,7 @@ import { registerDeviceRoutes } from "./domains/device/routes.js";
 import { registerProjectKnowledgeRoutes } from "./domains/project-knowledge/routes.js";
 import { registerTrafficAuditRoutes } from "./domains/traffic-audit/routes.js";
 import { registerDeliveryAutomationRoutes } from "./domains/delivery-automation/index.js";
+import { registerProjectGoalAutopilotRoutes } from "./domains/project-goal-autopilot/index.js";
 import { validationHttpError } from "./http-validation-error.js";
 import { runtimeImageHttpError } from "./runtime-images.js";
 
@@ -92,6 +93,7 @@ export function registerRoutes(app: FastifyInstance) {
   registerAuditRoutes(app);
   registerTrafficAuditRoutes(app);
   registerDeliveryAutomationRoutes(app);
+  registerProjectGoalAutopilotRoutes(app);
   registerTransferRoutes(app);
   registerSystemRoutes(app);
   registerWorkerNodeRoutes(app);

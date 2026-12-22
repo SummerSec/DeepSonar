@@ -92,15 +92,26 @@ export async function freezeAgentSnapshotNetworkPolicy<T extends object>(
   db: NetworkPolicyQuery,
   canvasId: string | null | undefined,
   snapshot: T,
-  options: { trustedTargetAuthorization?: unknown } = {},
+  options: { trustedTargetAuthorization?: unknown; allowCanvaslessNoEgress?: boolean } = {},
 ): Promise<T & { network_policy: FrozenNetworkPolicy; task_contract?: TaskContract }> {
-  if (!canvasId)
-    throw new Error(
-      "Job 创建缺少 canvas_id，无法冻结 network_policy.allow_egress",
-    );
   if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
     throw new Error(
       "Job 创建缺少合法的 Agent 运行快照，无法冻结 network_policy.allow_egress",
+    );
+  }
+  if (!canvasId) {
+    if (options.allowCanvaslessNoEgress === true) {
+      assertChromeRuntimeEgressAllowed(snapshotRuntimeImageKey(snapshot), false);
+      const { target_authorization: _ignoredAuthorization, ...untrustedSnapshotFields } = snapshot as T & {
+        target_authorization?: unknown;
+      };
+      return {
+        ...(untrustedSnapshotFields as T),
+        network_policy: { allow_egress: false },
+      };
+    }
+    throw new Error(
+      "Job 创建缺少 canvas_id，无法冻结 network_policy.allow_egress",
     );
   }
   const [canvas] =

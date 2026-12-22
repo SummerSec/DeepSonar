@@ -11,6 +11,14 @@ export const TASK_EXECUTION_ACTIVE_STATUSES = [
   "waiting_human",
 ] as const;
 
+/** 仅处于 `running` 状态的 Job 计入画布「实际运行中」只读投影，排除排队、领取、准备与等待人工。 */
+export const TASK_RUNNING_JOB_STATUS = "running" as const;
+
+/** 仅透传已确认的布尔值；字段缺失或为 null 时保持未知，绝不伪造为 false。 */
+export function projectHasRunningJob(value: unknown): boolean | undefined {
+  return typeof value === "boolean" ? value : undefined;
+}
+
 function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
@@ -75,16 +83,22 @@ export function taskExecutionProjection(
   };
 }
 
-export function projectTaskExecution<T extends Record<string, unknown>>(row: T): T & {
+export function projectTaskExecution<T extends Record<string, unknown>>(row: T): Omit<
+  T,
+  "execution_state" | "execution_active_count" | "pending_count" | "has_running_job"
+> & {
   execution_state: TaskExecutionState;
   execution_active_count: number;
   pending_count: number;
+  has_running_job?: boolean | null;
 } {
   const activeCount = Number(row.execution_active_count ?? 0);
+  const hasRunningJob = projectHasRunningJob(row.has_running_job);
   return {
     ...row,
     execution_state: taskExecutionState(row.target_json, activeCount),
     execution_active_count: activeCount,
     pending_count: Number(row.pending_count ?? 0),
+    ...(hasRunningJob !== undefined ? { has_running_job: hasRunningJob } : {}),
   };
 }

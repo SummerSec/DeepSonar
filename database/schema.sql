@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 99);
+INSERT INTO schema_meta (id, version) VALUES ('global', 100);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -2480,7 +2480,8 @@ INSERT INTO agent_roles (name, title, description, builtin, kind, ui_color) VALU
   ('audit', '审计', '围绕任务目标确定审计范围与检查深度，产出带定位与结构化影响的漏洞 Finding', true, 'role', '#facc15'),
   ('hub_reason', '决策中枢', '读取任务画布并判断完成度；未完成时选择角色并编写自包含 Worker prompt；不可下发 verify/report', true, 'hub', NULL),
   ('verify', '验证', '系统角色：默认在最小基础环境中验证 Finding；提案 confirmed/rework/needs_human/refuted，Scheduler 证据与形式化硬门通过后才可写终态（冲突/预算耗尽可落库 inconclusive）；需要专项工具时可由 RoleConfig 覆盖镜像；Hub 不可下发', true, 'system', NULL),
-  ('report', '报告', '系统角色：整合全部 Finding，分栏已确认/已排除/未证实/待人工确认/未自动验证撰写任务总报告；Hub 不可下发', true, 'system', NULL)
+  ('report', '报告', '系统角色：整合全部 Finding，分栏已确认/已排除/未证实/待人工确认/未自动验证撰写任务总报告；Hub 不可下发', true, 'system', NULL),
+  ('goal_dispatcher', '目标补位', '系统角色：围绕项目当前目标，在任务完成、阻塞或空闲且存在空槽时，只读审阅项目状态并提案不重复的新任务或进入休眠；Hub 不可下发', true, 'system', NULL)
 ON CONFLICT (name) DO NOTHING;
 
 -- 覆盖内置系统角色描述（与上方 VALUES 对齐，避免旧库描述漂移）
@@ -2492,6 +2493,10 @@ UPDATE agent_roles SET
   description = '系统角色：整合全部 Finding，分栏已确认/已排除/未证实/待人工确认/未自动验证撰写任务总报告；Hub 不可下发',
   updated_at = now()
 WHERE name = 'report' AND builtin = true;
+UPDATE agent_roles SET
+  description = '系统角色：围绕项目当前目标，在任务完成、阻塞或空闲且存在空槽时，只读审阅项目状态并提案不重复的新任务或进入休眠；Hub 不可下发',
+  updated_at = now()
+WHERE name = 'goal_dispatcher' AND builtin = true;
 
 -- 首次建库内置一组可编辑的长期指令模板。平台会在每个 Job 中把模板与通用运行契约
 -- 合成为 /workspace/AGENTS.md 和 /workspace/CLAUDE.md；任务正文只经 CLI prompt 注入。
@@ -2743,6 +2748,23 @@ $instructions$),
 - 阶段进展：长报告生成时可调用 `emit_progress({"message":"已完成 Finding 分组，正在整理执行摘要","percent":70})`；report 的受治理 operation 为 `emit_progress` / `mark_job_done` / `ack_human_message` / `list_available_skills` / `search_skills` / `pull_skill`，以本 Job 冻结 allowlist 为准，没有 `emit_fact`、`emit_finding` 或 `request_human`。
 - 正常结束：只调用一次 `mark_job_done`，`summary` 最多 8192 UTF-8 字节。能容纳时提交完整 Markdown 正文，使用「已确认」「已排除」「未证实」「待人工确认」「未自动验证（严重度策略）」二级标题并保留精确 Finding ID；不能容纳时提交有界摘要，由 Scheduler 生成完整确定性模板，保留全部 Finding 与数值口径。
 - 输入中的业务背景或披露口径不足时，在报告中如实列为限制；report 不使用 `request_human`，也不因此改变 Finding 状态。
+
+平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。
+$instructions$),
+  ('goal_dispatcher', $instructions$
+### 长期职责
+
+本角色是 DeepSonar 单项目目标驱动自动补位系统角色（ADR-0034）。仅消费宿主冻结注入的项目只读摘要（当前项目目标与修订、允许派发的任务数量上限、活跃/终态/阻塞/空闲任务清单、近期发现与共享资产目录），判断此刻是否值得补位新任务：
+
+1. 若存在尚未覆盖、且与当前运行中/已完成任务不重复的高价值独立工作，调用 `propose_next_tasks` 提交不超过允许上限的新任务提案，每项写明简洁标题、自包含任务正文和去重依据；严禁重启 `paused`、`pausing`、`scheduled` 或 `archived` 的既有画布。
+2. 若本轮目标已全部覆盖、剩余方向均依赖待人工回复的任务，或缺少必要材料无法推进，调用 `enter_idle_sleep` 提交结构化休眠原因（`goal_achieved` / `waiting_human` / `insufficient_inputs`）与可核实依据，不得为填满并发而派发重复或低价值任务。
+3. 严禁绕过受治理平台工具、严禁猜测未注入的跨项目信息、不得泄露或探测环境变量与凭据。
+
+### 平台工具使用
+
+- 阶段进展：分析项目只读摘要时可调用 `emit_progress({"message":"已完成项目任务与发现核对，正在生成补位决策","percent":60})`；本角色受治理 operation 为 `emit_progress` / `propose_next_tasks` / `enter_idle_sleep` / `mark_job_done` / `ack_human_message`，以本 Job 冻结 allowlist 为准，不使用 `request_human`、`emit_fact` 或 `emit_finding`。
+- 补位或休眠：单轮仅二选一调用一次 `propose_next_tasks` 或 `enter_idle_sleep`；收到可修正拒绝时按 `RepairFeedback` 修正后重提。
+- 正常结束：决策被接纳后只调用一次 `mark_job_done`，提交简洁决策摘要结束本轮。
 
 平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。
 $instructions$)
@@ -3485,230 +3507,106 @@ CREATE INDEX canvas_coverage_items_source_job_idx
 CREATE INDEX canvas_coverage_items_last_job_idx
   ON canvas_coverage_items (last_job_id);
 
--- #1689：项目交付自动化（服务端周期/事件触发规则、持久事件盒、不可变回执与双维度防重）。
-CREATE TABLE project_automation_rules (
+-- ADR-0034：项目目标驱动单项目自动补位（替代 #1689 手工触发规则表，保留只读交付基线核对摘要）。
+CREATE TABLE project_goal_rounds (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  name text NOT NULL,
-  description text NOT NULL DEFAULT '',
-  enabled boolean NOT NULL DEFAULT true,
-  trigger_kind text NOT NULL,
-  cron_expr text,
-  timezone text,
-  misfire_grace_seconds integer NOT NULL DEFAULT 300,
-  next_fire_at timestamptz,
-  last_evaluated_slot_at timestamptz,
-  event_type text,
-  event_filter_json jsonb NOT NULL DEFAULT '{}'::jsonb,
-  work_dedupe_mode text NOT NULL DEFAULT 'per_rule',
-  allow_automation_chain boolean NOT NULL DEFAULT false,
-  max_chain_depth integer NOT NULL DEFAULT 3,
-  max_dispatches_per_window integer NOT NULL DEFAULT 20,
-  dispatch_window_seconds integer NOT NULL DEFAULT 86400,
-  precondition_json jsonb,
-  template_json jsonb NOT NULL,
+  round_number integer NOT NULL,
+  revision integer NOT NULL DEFAULT 1,
+  goal_text text NOT NULL,
+  max_dispatch_per_wake integer NOT NULL DEFAULT 1,
+  status text NOT NULL DEFAULT 'active',
+  autopilot_enabled boolean NOT NULL DEFAULT true,
+  sleep_reason_code text,
+  sleep_reason_detail text,
+  sleep_state_fingerprint text,
+  consecutive_no_progress integer NOT NULL DEFAULT 0,
   created_by text,
   updated_by text,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
-  CONSTRAINT project_automation_rules_name_check CHECK (
-    char_length(btrim(name)) BETWEEN 1 AND 120 AND name !~ '[[:cntrl:]]'
+  CONSTRAINT project_goal_rounds_round_num_check CHECK (round_number >= 1),
+  CONSTRAINT project_goal_rounds_revision_check CHECK (revision >= 1),
+  CONSTRAINT project_goal_rounds_goal_text_check CHECK (char_length(btrim(goal_text)) BETWEEN 1 AND 4000),
+  CONSTRAINT project_goal_rounds_max_dispatch_check CHECK (max_dispatch_per_wake BETWEEN 1 AND 5),
+  CONSTRAINT project_goal_rounds_status_check CHECK (
+    status IN ('active', 'paused', 'achieved', 'superseded')
   ),
-  CONSTRAINT project_automation_rules_desc_check CHECK (
-    char_length(description) <= 2000
+  CONSTRAINT project_goal_rounds_sleep_reason_check CHECK (
+    sleep_reason_code IS NULL OR sleep_reason_code IN (
+      'goal_achieved', 'waiting_human', 'platform_blocked',
+      'no_progress_halted', 'user_paused', 'insufficient_inputs'
+    )
   ),
-  CONSTRAINT project_automation_rules_trigger_kind_check CHECK (
-    trigger_kind IN ('schedule', 'event')
-  ),
-  CONSTRAINT project_automation_rules_schedule_fields_check CHECK (
-    (trigger_kind = 'schedule' AND cron_expr IS NOT NULL AND timezone IS NOT NULL AND event_type IS NULL)
-    OR (trigger_kind = 'event' AND event_type IS NOT NULL AND cron_expr IS NULL)
-  ),
-  CONSTRAINT project_automation_rules_misfire_check CHECK (
-    misfire_grace_seconds BETWEEN 0 AND 86400
-  ),
-  CONSTRAINT project_automation_rules_event_type_check CHECK (
-    event_type IS NULL OR event_type IN ('shared_asset.version_published', 'project_task.converged', 'project_task.blocked')
-  ),
-  CONSTRAINT project_automation_rules_dedupe_mode_check CHECK (
-    work_dedupe_mode IN ('per_rule', 'shared_delivery_unit')
-  ),
-  CONSTRAINT project_automation_rules_chain_depth_check CHECK (
-    max_chain_depth BETWEEN 1 AND 10
-  ),
-  CONSTRAINT project_automation_rules_window_budget_check CHECK (
-    max_dispatches_per_window BETWEEN 1 AND 500
-    AND dispatch_window_seconds BETWEEN 60 AND 2592000
-  )
+  CONSTRAINT project_goal_rounds_no_progress_check CHECK (consecutive_no_progress >= 0),
+  UNIQUE (project_id, round_number),
+  UNIQUE (project_id, id)
 );
-CREATE INDEX project_automation_rules_project_idx
-  ON project_automation_rules (project_id, created_at DESC, id DESC);
-CREATE INDEX project_automation_rules_due_schedule_idx
-  ON project_automation_rules (next_fire_at ASC)
-  WHERE enabled = true AND trigger_kind = 'schedule' AND next_fire_at IS NOT NULL;
-CREATE INDEX project_automation_rules_event_idx
-  ON project_automation_rules (project_id, event_type)
-  WHERE enabled = true AND trigger_kind = 'event';
+CREATE UNIQUE INDEX project_goal_rounds_current_uniq
+  ON project_goal_rounds (project_id)
+  WHERE status IN ('active', 'paused');
+CREATE INDEX project_goal_rounds_project_round_idx
+  ON project_goal_rounds (project_id, round_number DESC);
+CREATE INDEX project_goal_rounds_active_autopilot_idx
+  ON project_goal_rounds (updated_at ASC, id ASC)
+  WHERE status = 'active' AND autopilot_enabled = true;
 
--- #1689：服务端领域事件持久盒，配合 pg_notify('deepsonar_automation') 唤醒与低频补扫兜底。
-CREATE TABLE project_automation_events (
+CREATE TABLE project_goal_revisions (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  event_type text NOT NULL,
-  event_key text NOT NULL,
-  object_key text,
-  target_asset_id uuid,
-  target_version text,
-  source_canvas_id text REFERENCES canvases(id) ON DELETE SET NULL,
-  source_job_id uuid REFERENCES jobs(id) ON DELETE SET NULL,
-  payload_json jsonb NOT NULL DEFAULT '{}'::jsonb,
-  processed_at timestamptz,
+  goal_round_id uuid NOT NULL,
+  revision integer NOT NULL,
+  goal_text text NOT NULL,
+  max_dispatch_per_wake integer NOT NULL DEFAULT 1,
+  changed_by text,
   created_at timestamptz NOT NULL DEFAULT now(),
-  CONSTRAINT project_automation_events_type_check CHECK (
-    event_type IN ('shared_asset.version_published', 'project_task.converged', 'project_task.blocked')
-  ),
-  CONSTRAINT project_automation_events_key_check CHECK (
-    char_length(btrim(event_key)) BETWEEN 1 AND 256 AND event_key !~ '[[:cntrl:]]'
-  ),
-  UNIQUE (project_id, event_key)
+  CONSTRAINT project_goal_revisions_revision_check CHECK (revision >= 1),
+  CONSTRAINT project_goal_revisions_goal_text_check CHECK (char_length(btrim(goal_text)) BETWEEN 1 AND 4000),
+  CONSTRAINT project_goal_revisions_max_dispatch_check CHECK (max_dispatch_per_wake BETWEEN 1 AND 5),
+  FOREIGN KEY (project_id, goal_round_id)
+    REFERENCES project_goal_rounds (project_id, id) ON DELETE CASCADE,
+  UNIQUE (goal_round_id, revision)
 );
-CREATE INDEX project_automation_events_unprocessed_idx
-  ON project_automation_events (created_at ASC, id ASC)
-  WHERE processed_at IS NULL;
-CREATE INDEX project_automation_events_project_idx
-  ON project_automation_events (project_id, created_at DESC);
-CREATE INDEX project_automation_events_source_canvas_idx
-  ON project_automation_events (source_canvas_id)
-  WHERE source_canvas_id IS NOT NULL;
-CREATE INDEX project_automation_events_source_job_idx
-  ON project_automation_events (source_job_id)
-  WHERE source_job_id IS NOT NULL;
+CREATE INDEX project_goal_revisions_round_idx
+  ON project_goal_revisions (goal_round_id, revision DESC);
 
-CREATE OR REPLACE FUNCTION notify_project_automation_event() RETURNS trigger AS $$
-BEGIN
-  PERFORM pg_notify('deepsonar_automation', NEW.id::text);
-  RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
-
-CREATE TRIGGER project_automation_events_notify
-  AFTER INSERT ON project_automation_events
-  FOR EACH ROW
-  EXECUTE FUNCTION notify_project_automation_event();
-
--- #1689：不可变触发回执表，承载双维度防重、跨规则共享交付单元去重、循环因果链与手动放行序号。
-CREATE TABLE project_automation_receipts (
+CREATE TABLE project_autodispatch_decisions (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  rule_id uuid REFERENCES project_automation_rules(id) ON DELETE SET NULL,
-  rule_name_snapshot text NOT NULL,
-  trigger_kind text NOT NULL,
+  goal_round_id uuid NOT NULL,
+  goal_revision integer NOT NULL,
+  trigger_signal text NOT NULL,
+  trigger_canvas_id text REFERENCES canvases(id) ON DELETE SET NULL,
+  state_fingerprint text NOT NULL,
+  decision_job_id uuid REFERENCES jobs(id) ON DELETE SET NULL,
   outcome text NOT NULL,
   reason_code text,
   reason_detail text,
-  schedule_slot timestamptz,
-  source_event_key text,
-  delivery_batch text,
-  object_key text,
-  target_asset_id uuid,
-  target_version text,
-  check_item_key text,
-  work_dedupe_key text,
-  manual_override_seq integer NOT NULL DEFAULT 0,
-  manual_override_reason text,
-  triggered_by text NOT NULL DEFAULT 'scheduler',
-  root_trigger_id uuid NOT NULL,
-  parent_receipt_id uuid REFERENCES project_automation_receipts(id) ON DELETE SET NULL,
-  trigger_depth integer NOT NULL DEFAULT 0,
-  ancestor_rule_ids jsonb NOT NULL DEFAULT '[]'::jsonb,
-  canvas_id text REFERENCES canvases(id) ON DELETE SET NULL,
-  job_id uuid REFERENCES jobs(id) ON DELETE SET NULL,
-  reused_receipt_id uuid REFERENCES project_automation_receipts(id) ON DELETE SET NULL,
-  source_payload_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+  dispatched_canvas_ids text[] NOT NULL DEFAULT ARRAY[]::text[],
   created_at timestamptz NOT NULL DEFAULT now(),
-  CONSTRAINT project_automation_receipts_trigger_kind_check CHECK (
-    trigger_kind IN ('schedule', 'event', 'manual_override')
+  CONSTRAINT project_autodispatch_decisions_revision_check CHECK (goal_revision >= 1),
+  CONSTRAINT project_autodispatch_decisions_signal_check CHECK (
+    trigger_signal IN (
+      'task_completed', 'task_failed', 'task_idle', 'task_blocked', 'project_idle',
+      'goal_updated', 'goal_round_started', 'human_replied', 'asset_published',
+      'platform_recovered', 'manual_recheck'
+    )
   ),
-  CONSTRAINT project_automation_receipts_outcome_check CHECK (
-    outcome IN ('created', 'deduplicated', 'skipped', 'blocked', 'missed_slot', 'failed')
+  CONSTRAINT project_autodispatch_decisions_outcome_check CHECK (
+    outcome IN (
+      'dispatched', 'slept', 'suspended_platform',
+      'skipped_no_change', 'rejected_preflight', 'failed'
+    )
   ),
-  CONSTRAINT project_automation_receipts_override_seq_check CHECK (
-    manual_override_seq >= 0
-  ),
-  CONSTRAINT project_automation_receipts_depth_check CHECK (
-    trigger_depth >= 0
-  )
+  FOREIGN KEY (project_id, goal_round_id)
+    REFERENCES project_goal_rounds (project_id, id) ON DELETE CASCADE
 );
-CREATE INDEX project_automation_receipts_project_time_idx
-  ON project_automation_receipts (project_id, created_at DESC, id DESC);
-CREATE INDEX project_automation_receipts_rule_time_idx
-  ON project_automation_receipts (rule_id, created_at DESC, id DESC)
-  WHERE rule_id IS NOT NULL;
-CREATE INDEX project_automation_receipts_canvas_idx
-  ON project_automation_receipts (canvas_id)
-  WHERE canvas_id IS NOT NULL;
-CREATE INDEX project_automation_receipts_job_idx
-  ON project_automation_receipts (job_id)
-  WHERE job_id IS NOT NULL;
-CREATE INDEX project_automation_receipts_root_chain_idx
-  ON project_automation_receipts (root_trigger_id, created_at ASC);
-CREATE INDEX project_automation_receipts_parent_idx
-  ON project_automation_receipts (parent_receipt_id)
-  WHERE parent_receipt_id IS NOT NULL;
-CREATE INDEX project_automation_receipts_reused_idx
-  ON project_automation_receipts (reused_receipt_id)
-  WHERE reused_receipt_id IS NOT NULL;
-
--- 周期触发槽位并发/重启防重：仅限制同槽位建单一次，重复评估可写入 deduplicated 回执，跳过不占位，手动放行不冲突。
-CREATE UNIQUE INDEX project_automation_receipts_schedule_slot_created_uniq
-  ON project_automation_receipts (rule_id, schedule_slot)
-  WHERE rule_id IS NOT NULL
-    AND schedule_slot IS NOT NULL
-    AND manual_override_seq = 0
-    AND outcome = 'created';
-
--- 周期触发错过槽位幂等去重：避免重启补扫对同一过期槽位重复写入 missed_slot。
-CREATE UNIQUE INDEX project_automation_receipts_schedule_slot_missed_uniq
-  ON project_automation_receipts (rule_id, schedule_slot)
-  WHERE rule_id IS NOT NULL
-    AND schedule_slot IS NOT NULL
-    AND manual_override_seq = 0
-    AND outcome = 'missed_slot';
-
--- 事件触发同对象同版本（按交付批次与核对项区分）仅建单一次：跳过记录不占用建单资格。
-CREATE UNIQUE INDEX project_automation_receipts_event_target_created_uniq
-  ON project_automation_receipts (
-    rule_id,
-    project_id,
-    COALESCE(delivery_batch, ''),
-    object_key,
-    target_version,
-    COALESCE(check_item_key, '')
-  )
-  WHERE rule_id IS NOT NULL
-    AND trigger_kind = 'event'
-    AND object_key IS NOT NULL
-    AND target_version IS NOT NULL
-    AND manual_override_seq = 0
-    AND outcome = 'created';
-
--- 通用来源事件键建单防重（含客户端手动放行幂等键查回）。
-CREATE UNIQUE INDEX project_automation_receipts_source_event_created_uniq
-  ON project_automation_receipts (rule_id, source_event_key)
-  WHERE rule_id IS NOT NULL
-    AND source_event_key IS NOT NULL
-    AND outcome = 'created';
-
--- 跨规则共享交付单元建单防重：仅显式声明 shared_delivery_unit 的规则填充 work_dedupe_key。
-CREATE UNIQUE INDEX project_automation_receipts_shared_work_created_uniq
-  ON project_automation_receipts (project_id, work_dedupe_key)
-  WHERE work_dedupe_key IS NOT NULL
-    AND manual_override_seq = 0
-    AND outcome = 'created';
-
--- 手动放行重跑序号单调唯一（保留历史回执不可变）。
-CREATE UNIQUE INDEX project_automation_receipts_manual_override_uniq
-  ON project_automation_receipts (rule_id, manual_override_seq)
-  WHERE rule_id IS NOT NULL AND manual_override_seq > 0;
+CREATE INDEX project_autodispatch_decisions_project_time_idx
+  ON project_autodispatch_decisions (project_id, created_at DESC, id DESC);
+CREATE INDEX project_autodispatch_decisions_round_time_idx
+  ON project_autodispatch_decisions (goal_round_id, created_at DESC, id DESC);
+CREATE INDEX project_autodispatch_decisions_job_idx
+  ON project_autodispatch_decisions (decision_job_id)
+  WHERE decision_job_id IS NOT NULL;
 
 COMMIT;

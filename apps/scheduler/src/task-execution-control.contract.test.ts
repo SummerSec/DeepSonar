@@ -33,3 +33,37 @@ test("task execution control routes require jobs:control and publish their respo
     assert.deepEqual(schema.properties.execution_state.enum, ["pausing", "paused", "running"]);
   }
 });
+
+test("#1761 canvas list OpenAPI exposes read-only boolean has_running_job under tasks:read", () => {
+  assert.equal(requiredScopeForRoute("GET", "/projects/:id/canvases"), "tasks:read");
+  const document = buildOpenApiDocument() as {
+    paths: Record<string, {
+      get: {
+        "x-deepsonar-scope": string;
+        description: string;
+        responses: Record<string, {
+          content: {
+            "application/json": {
+              schema: {
+                type: string;
+                items: {
+                  required: string[];
+                  properties: Record<string, { type?: string; description?: string }>;
+                };
+              };
+            };
+          };
+        }>;
+      };
+    }>;
+  };
+  const operation = document.paths["/projects/{id}/canvases"]?.get;
+  assert.ok(operation, "GET /projects/{id}/canvases must be documented");
+  assert.equal(operation["x-deepsonar-scope"], "tasks:read");
+  assert.match(operation.description, /has_running_job/);
+  assert.match(operation.description, /status='running'/);
+  const schema = operation.responses["200"].content["application/json"].schema;
+  assert.equal(schema.type, "array");
+  assert.ok(schema.items.required.includes("has_running_job"));
+  assert.equal(schema.items.properties.has_running_job?.type, "boolean");
+});

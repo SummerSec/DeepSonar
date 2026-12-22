@@ -456,7 +456,7 @@ export async function drainInFlight(timeoutMs = 15_000): Promise<void> {
 }
 
 /** 内置 real 类型；其余 job.type 若在角色注册表（agent_roles）中也为 real（Phase ② 自定义角色） */
-const REAL_BASE_TYPES = new Set(["verify_finding", "hub_reason", "report"]);
+const REAL_BASE_TYPES = new Set(["verify_finding", "hub_reason", "report", "goal_dispatcher"]);
 
 async function isRealType(type: string): Promise<boolean> {
   if (REAL_BASE_TYPES.has(type)) return true;

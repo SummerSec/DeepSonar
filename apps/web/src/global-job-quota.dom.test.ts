@@ -165,7 +165,8 @@ test("global quota DOM preserves stored drafts, validates input and saves explic
     await act(async () => {
       Array.from(container.querySelectorAll("button")).find(button => /保存规则|已保存/.test(button.textContent?.trim() ?? ""))!.click();
     });
-    assert.equal(writes.at(-1)!.traffic_audit_retention_days, 45);
+    const retentionWrite: Record<string, unknown> = writes.at(-1)!;
+    assert.equal(retentionWrite.traffic_audit_retention_days, 45);
   } finally {
     await act(async () => root.unmount());
     api.patchGlobalSettings = original;

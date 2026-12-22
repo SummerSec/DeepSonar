@@ -726,13 +726,19 @@ export async function readDeliverySummary(
 
     const latestJob = jobs[jobs.length - 1] ?? null;
     const triggerPayload = asObj(canvas.trigger_payload_json);
-    const automationOrigin = canvas.trigger_source === "automation_rule"
+    const automationOrigin = canvas.trigger_source === "goal_autodispatch"
       ? {
-          rule_id: asTrimmed(triggerPayload.rule_id),
-          receipt_id: asTrimmed(triggerPayload.receipt_id),
-          trigger_kind: asTrimmed(triggerPayload.trigger_kind),
+          rule_id: asTrimmed(triggerPayload.goal_round_id),
+          receipt_id: asTrimmed(triggerPayload.decision_id),
+          trigger_kind: asTrimmed(triggerPayload.trigger_signal) ?? "goal_autodispatch",
         }
-      : null;
+      : canvas.trigger_source === "automation_rule"
+        ? {
+            rule_id: asTrimmed(triggerPayload.rule_id),
+            receipt_id: asTrimmed(triggerPayload.receipt_id),
+            trigger_kind: asTrimmed(triggerPayload.trigger_kind),
+          }
+        : null;
 
     allItems.push({
       canvas_id: canvas.id,

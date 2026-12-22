@@ -94,8 +94,8 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | POST | /tasks/:canvasId/retry | jobs:control | 同画布重试（复用同一 canvas）；compose 在清空前重验冻结种子，失效时返回 `409 COMPOSE_SEEDS_STALE` 且不清空现有数据；当前 Hub RoleConfig/Credential 无法解析时返回 `409 SNAPSHOT_STALE` 且不清空 |
 | GET | /tasks/:canvasId/retry-availability | jobs:control | 只读查询归档、活动执行与历史保留引用，返回 allowed 及结构化保留原因和下一步。查询通过后实际重试仍按事务内最新事实重新校验 |
 | POST | /projects/:id/events | tasks:write | 外部事件 `{source, event_id, event_type, title?, content?, data?}`，`source+event_id` 幂等 |
-| GET | /projects/:id/canvases | tasks:read | 画布列表（一次任务 = 一个画布）。默认及 `status=active` 跳过已收口的知识整理，`status=knowledge_history` 单独查看这批历史，`archived` 和 `all` 沿用画布状态。投影 `execution_state=pausing\|paused\|running`、`execution_active_count` 与 `pending_count` |
-| GET | /canvases/:id | tasks:read | 画布节点/边；`canvas` 含任务执行控制投影 |
+| GET | /projects/:id/canvases | tasks:read | 画布列表（一次任务 = 一个画布）。默认及 `status=active` 跳过已收口的知识整理，`status=knowledge_history` 单独查看这批历史，`archived` 和 `all` 沿用画布状态。投影 `execution_state=pausing\|paused\|running`、`execution_active_count`、`pending_count` 与只读布尔 `has_running_job`（仅当存在 `jobs.status='running'` 时为 `true`） |
+| GET | /canvases/:id | tasks:read | 画布节点/边；`canvas` 含任务执行控制投影与 `has_running_job` |
 | GET | /canvases/:id/summary | tasks:read | 画布摘要 |
 | GET | /canvases/:id/delta | tasks:read | `?since=` 增量图数据 |
 | GET | /canvases/:id/coverage | tasks:read | 分页查询画布覆盖前沿定列条目与五态统计（`status`/`surface_kind`/`limit`/`offset`）；仅作覆盖视图，不替代 Verify 与 goal_review |
@@ -118,18 +118,16 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | POST | /canvases/:id/convergence/run-hub-now | jobs:control | 立即唤醒一轮 Hub，无 body；已有活动 Hub 时不重复入队 |
 | POST | /canvases/:id/jobs/cancel-active | jobs:control | 取消画布上全部活动 Job `{reason?}`；逐 Job 回收沙箱、吊销 Job Token 并把节点标记为 cancelled |
 
-### 项目交付自动化与只读基线摘要（#1689）
+### 项目目标自动补位与只读交付摘要（ADR-0034 / #1689 Phase 2）
 
-服务端确定性周期/事件触发规则与严格只读交付摘要（Phase 1 & Phase 2）。触发前在 PG 事务外完成外部前置探测与实时授权/镜像/配额重验，建单与不可变回执在单一 PG 事务内原子提交；摘要接口仅执行只读 `SELECT`，绝不改写历史报告、Artifact、Finding 或 Plan v2 状态，严格复用 `project-scope.ts` 权限隔离。完整边界见 [交付自动化专题](../../../docs/DELIVERY_AUTOMATION.md)。
+零手工规则的单项目目标驱动自动补位与严格只读交付摘要。设定目标后自动开启推进；系统仅经 `goal_dispatcher` 系统角色和受治理 Control API 提案新任务，所有行锁复核与原子建单归 Scheduler 内核；摘要接口仅执行只读 `SELECT`，严格复用 `project-scope.ts` 权限隔离。完整边界见 [项目目标自动补位与交付摘要专题](../../../docs/DELIVERY_AUTOMATION.md)。
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
-| GET | /projects/:id/automation-rules | tasks:read | 查询项目服务端触发规则及不可变回执聚合计数（created/deduplicated/skipped/blocked） |
-| POST | /projects/:id/automation-rules | tasks:write | 创建周期（标准 5 段 Cron + IANA 时区 + `misfire_grace_seconds`，绝不补发历史槽位）或事件（`shared_asset.version_published` / `project_task.converged` / `project_task.blocked`）触发规则；`allow_automation_chain` 默认关闭 |
-| PATCH | /projects/:id/automation-rules/:ruleId | tasks:write | 更新触发规则配置或启停状态；调度规则变更自动重算 `next_fire_at` 并唤醒调度器 |
-| DELETE | /projects/:id/automation-rules/:ruleId | tasks:write | 删除触发规则；关联的历史不可变回执完整保留（`rule_id` 置空并保留 `rule_name_snapshot`） |
-| POST | /projects/:id/automation-rules/:ruleId/trigger | tasks:write | 人工显式放行重跑 `{reason, client_override_key?, delivery_batch?, object_key?, target_asset_id?, target_version?, check_item_key?}`；生成递增 `manual_override_seq` 独立回执，保留历史回执不可变，支持 `client_override_key` 失联重放查回 |
-| GET | /projects/:id/automation-receipts | tasks:read | 查询项目不可变触发回执流水；支持 `rule_id`/`outcome`/`trigger_kind`/`delivery_batch`/`limit` |
+| GET | /projects/:id/goal-autopilot | tasks:read | 查询项目目标自动补位状态：当前目标轮次、10 态槽位统计、平台阻塞摘要、真实待人工任务列表、调度决策流水与往期目标轮次 |
+| PUT | /projects/:id/goal-autopilot/goal | tasks:write | 首次设定目标（默认开启自动推进与默认任务数量 1）或修改当前轮次目标 `{goal_text, max_dispatch_per_wake?}`（递增修订、刷新指纹、保留在途任务；未传 `max_dispatch_per_wake` 时保持当前值） |
+| POST | /projects/:id/goal-autopilot/rounds | tasks:write | 开启下一轮目标 `{goal_text, max_dispatch_per_wake?}`；保留上一轮为只读历史并默认开启新一轮自动推进 |
+| PATCH | /projects/:id/goal-autopilot/state | tasks:write | 控制当前轮次状态 `{action: "pause" | "resume" | "recheck"}`；暂停不影响在途任务继续运行 |
 | GET | /projects/:id/delivery-summary | tasks:read | 项目级严格只读交付基线核对摘要；按源前置校验 `projects:read`/`assets:read`/`findings:read`/平台运维权限并回传 `source_access`（缺权限跳过读取且不暗示不存在），仅凭同时绑定冻结契约摘要（`task_contract_sha256`）与本次交付/验收结果身份（含 `finding_id`/`fingerprint` 与来源作业冻结契约）的成功报告引用（`report_asset_citations` 且 `asset_citations_recorded=true`）判定基线；缺/错契约摘要报告、全部 `job_shared_asset_versions` 挂载与任务自述均隔离在 `context_asset_bindings`/`declared_baseline` 仅作背景展示；支持 `delivery_batch`/`baseline_status`/`delivery_verdict`/`search`/`limit` |
 | GET | /delivery-summary | tasks:read | 全局/当前授权范围只读交付摘要；沿用按源权限核对与 `project-scope.ts` 隔离，项目级 token 自动收窄到所属项目且不读取平台运维来源，传跨项目 `project_id` 返回 `403 PROJECT_MISMATCH` |
 
@@ -553,16 +551,20 @@ AgentPack（`deepsonar.agentpack/v1`）是 Web 本地导入/安装格式；当�
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
-| GET | /projects/:id/traffic-audit-policy | projects:read | 读取项目流量审计策略：启用开关、显式 TLS 解密授权（无策略行 fail-closed 默认关闭，开启后受 `allow_egress` 约束）、授权范围、保留天数与单次/项目存储上限 |
-| PATCH | /projects/:id/traffic-audit-policy | projects:write | 更新项目流量审计策略；仅登记范围不自动开启 TLS 解密，关闭审计时同步关闭解密，变更与 `audit_logs` 同事务提交 |
+| GET | /projects/:id/traffic-audit-policy | projects:read | 读取项目流量审计策略：启用开关、TLS 解密开关（无策略行默认开启，仍受 `allow_egress` 约束）、授权范围以及全局/项目两级保留天数（保留期内不设字节配额上限） |
+| PATCH | /projects/:id/traffic-audit-policy | projects:write | 更新项目流量审计策略；支持按项目设置 `retention_days`（`1–3650` 或 `null` 恢复继承全局默认，仅影响新采集记录），关闭审计时同步关闭解密，变更与 `audit_logs` 同事务提交 |
 | GET | /canvases/:id/surface-traffic | tasks:read | 暴露面树只读脱敏目标流量聚合（仅 `traffic_class=target` 与同项目范围，仅消费具显式公开依据的模板且无来源时只返回粗粒度合计与固定方法枚举 `OTHER`，绝不回写 `canvas_coverage_items`） |
-| GET | /canvases/:id/traffic | tasks:read | 任务视角流量证据：汇总本任务及其子 Job，支持 Burp 风格筛选与多位置搜索，返回 `facets` 分面 |
-| GET | /projects/:id/traffic | tasks:read | 项目视角流量证据：仅本项目任务，无权限时不返回列表、计数或详情 |
-| GET | /traffic-audit | tasks:read | 全局视角流量检索：跨项目聚合但不绕过项目权限，支持 `target_ips`、`egress_ips`、`target_hosts` 等多选筛选 |
+| GET | /canvases/:id/traffic | tasks:read | 任务视角流量证据：汇总本任务及其子 Job，支持 Burp 风格筛选、游标分页与 `include_facets=false` / `include_total=false` 快路径 |
+| GET | /canvases/:id/traffic/facets | tasks:read | 任务视角流量分面、采集会话与精确总条数异步查询 |
+| GET | /projects/:id/traffic | tasks:read | 项目视角流量证据：仅本项目任务，无权限时不返回列表、计数或详情，支持游标分页与 `include_facets=false` / `include_total=false` 快路径 |
+| GET | /projects/:id/traffic/facets | tasks:read | 项目视角流量分面、采集会话与精确总条数异步查询 |
+| GET | /traffic-audit | tasks:read | 全局视角流量检索：跨项目聚合但不绕过项目权限，支持多选范围/Burp 筛选与 `include_facets=false` / `include_total=false` 快路径 |
+| GET | /traffic-audit/facets | tasks:read | 全局视角流量分面、采集会话与精确总条数异步查询 |
 | GET | /traffic-audit/:id | tasks:read | 按统一证据 ID 查看详情；任务、项目、全局三入口指向同一条记录 |
-| GET | /traffic-audit/:id/raw | tasks:read | 读取原文；过期返回 `410`（`TRAFFIC_EVIDENCE_EXPIRED`），已删除返回 `410`（`TRAFFIC_EVIDENCE_DELETED`），本副本不可见返回 `409`（`TRAFFIC_BLOB_UNAVAILABLE`） |
-| DELETE | /traffic-audit/:id | projects:write | 删除原文并留存墓碑，请求体必须包含 `reason`，与 `audit_logs` 同事务提交 |
-| POST | /traffic-audit/cleanup | admin | 按保留期清理到期原文并标记 `expired`，写入系统审计日志 |
+| GET | /traffic-audit/:id/raw | tasks:read | 读取原文（外置大正文返回 256 KiB 有界预览并标注 `body_truncated=true`）；过期返回 `410`（`TRAFFIC_EVIDENCE_EXPIRED`），已删除返回 `410`（`TRAFFIC_EVIDENCE_DELETED`），本副本不可见返回 `409`（`TRAFFIC_BLOB_UNAVAILABLE`） |
+| GET | /traffic-audit/:id/download | tasks:read | 按 `?part=envelope\|request\|response` 直接流式下载完整流量证据或外置原始请求/响应正文，与 `/raw` 共用同项目边界 |
+| DELETE | /traffic-audit/:id | projects:write | 删除原文（含未引用外置正文 Blob）并留存墓碑，请求体必须包含 `reason`，与 `audit_logs` 同事务提交 |
+| POST | /traffic-audit/cleanup | admin | 按保留期手动触发物理清理：直接删除到期记录行及不再被引用的主信封与外置正文 Blob，并写入系统审计日志 |
 
 | GET | /ws | tasks:read | Job 实时流 WebSocket；升级入口不在 `/openapi.json` 的 HTTP operation 清单内，必须先 `POST /auth/ws-ticket` 拿一次性 ticket |
 | GET | /terminal-ws | jobs:control | Job 终端 WebSocket（同上）；`purpose=terminal` 的 ticket 需 admin 或 jobs:control |

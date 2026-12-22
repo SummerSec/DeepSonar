@@ -11,6 +11,7 @@ import { beginEffect, markEffectUnknown, settleEffect } from "../job-attempt/ind
 import { readCanvasEffectCloseSummary, type CanvasEffectVisibilityItem } from "../hub-orchestration/close-gate.js";
 import { readSharedAssetBlob } from "../shared-assets/index.js";
 import { pumpHumanContinuations } from "../job-control/human-continuation-pump.js";
+import { notifyProjectGoalAutopilotInTx } from "../project-goal-autopilot/store.js";
 
 const HUB_WAKE_FINISHED_ROOT_STATUSES = new Set(["analysis_complete", "reporting", "succeeded"]);
 
@@ -564,6 +565,11 @@ export async function createHumanMessage(input: {
       }
       await tx`SELECT pg_notify('deepsonar_jobs', 'human_message')`;
     }
+    await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {
+      projectId: String(canvas.project_id),
+      signal: "human_replied",
+      canvasId: input.canvasId,
+    });
     return { message, created: true, canvasPaused, hubResume, parallelDispatch };
   });
   if (result.created) {

@@ -244,6 +244,9 @@ export function runtimeEvidencePolicy(roleName: string): string {
   if (roleName === "hub_reason") return `${heading}
 
 - Hub records gaps in its decision and routes authorized evidence work through available Job operations; runtime manuals do not grant evidence-writing operations.`;
+  if (roleName === "goal_dispatcher") return `${heading}
+
+- Goal dispatcher only evaluates the frozen project summary and submits propose_next_tasks or enter_idle_sleep before mark_job_done; it does not emit facts, findings, or human requests.`;
   return `${heading}
 
 - Only a Job bound to a supplied target Finding may submit emit_fact.verification, using that exact finding_id and subject_revision. Missing tools/devices/services use outcome=inconclusive; never fabricate runtime output.

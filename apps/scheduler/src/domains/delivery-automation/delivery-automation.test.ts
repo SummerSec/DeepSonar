@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  CreateAutomationRuleBodySchema,
   TaskContract,
   canonicalDeliveryVersionKey,
   canonicalTaskContract,
@@ -10,19 +9,6 @@ import {
 } from "@deepsonar/shared-types";
 import { taskContractDigest } from "../../task-outcome-snapshot.js";
 import { targetBinding } from "../target-authorization/contract.js";
-import {
-  assertValidTimeZone,
-  enumerateDueCronSlots,
-  formatDeliveryBatch,
-  nextCronOccurrence,
-  parseCronExpression,
-  renderAutomationTemplate,
-} from "./cron.js";
-import {
-  buildFrozenTaskContract,
-  computeWorkDedupeKey,
-  eventMatchesRuleFilter,
-} from "./dispatch.js";
 import {
   aggregateSharedPlatformBlockers,
   evaluateTaskBaselineStatus,
@@ -92,146 +78,12 @@ test("#1689 TaskContract.delivery 规范化并纳入目标授权契约摘要，�
     targetBinding("check content", cV2).revision,
     targetBinding("check content", cV3).revision,
   );
+  assert.equal(canonicalDeliveryVersionKey("2"), "v2");
+  assert.equal(canonicalDeliveryVersionKey("V2"), "v2");
 
   // Empty delivery object or unknown fields must fail closed.
   assert.throws(() => TaskContract.parse(baseContract({ delivery: {} })));
   assert.throws(() => TaskContract.parse(baseContract({ delivery: { rule_id: "should-reject" } })));
-
-  // buildFrozenTaskContract merges resolved delivery without injecting scheduling metadata.
-  const frozen = buildFrozenTaskContract(withoutDelivery, {
-    delivery_batch: "2026-W51",
-    object_key: "release/spec.md",
-    target_asset_id: assetUuidUpper.toLowerCase(),
-    target_version: "v2",
-    check_item_key: "sec-1",
-  });
-  assert.deepEqual(frozen.delivery, {
-    delivery_batch: "2026-W51",
-    object_key: "release/spec.md",
-    target_asset_id: assetUuidUpper.toLowerCase(),
-    target_version: "v2",
-    check_item_key: "sec-1",
-  });
-});
-
-test("#1689 Cron 表达式校验、时区换算与 misfire 宽限窗口绝不集中补发历史槽位", () => {
-  assert.throws(() => parseCronExpression("0 8 * *"));
-  assert.throws(() => parseCronExpression("60 8 * * *"));
-  assert.throws(() => parseCronExpression("*/0 8 * * *"));
-  assert.throws(() => assertValidTimeZone("Mars/Olympus"));
-
-  // Asia/Shanghai (UTC+8): Monday 09:00 CST == Monday 01:00 UTC.
-  const beforeMon = new Date("2026-12-20T12:00:00Z"); // Sunday
-  const nextMon = nextCronOccurrence("0 9 * * 1", "Asia/Shanghai", beforeMon);
-  assert.equal(nextMon.toISOString(), "2026-12-21T01:00:00.000Z");
-
-  // Server offline across 4 hourly slots (01:00, 02:00, 03:00, 04:00), wakes at 04:03 with 300s grace:
-  // Earlier 3 slots -> missedSlots; latest 04:00 within 180s <= 300s -> single dueSlot.
-  const outageWithGrace = enumerateDueCronSlots({
-    cronExpr: "0 * * * *",
-    timezone: "UTC",
-    sinceExclusive: new Date("2026-12-21T00:00:00Z"),
-    now: new Date("2026-12-21T04:03:00Z"),
-    misfireGraceSeconds: 300,
-  });
-  assert.equal(outageWithGrace.dueSlot?.toISOString(), "2026-12-21T04:00:00.000Z");
-  assert.deepEqual(
-    outageWithGrace.missedSlots.map((d) => d.toISOString()),
-    ["2026-12-21T01:00:00.000Z", "2026-12-21T02:00:00.000Z", "2026-12-21T03:00:00.000Z"],
-  );
-  assert.equal(outageWithGrace.totalMissedCount, 3);
-  assert.equal(outageWithGrace.nextFireAt.toISOString(), "2026-12-21T05:00:00.000Z");
-
-  // Same outage with strict 0s grace window: even latest 04:00 (3min late) is strictly skipped as missed_slot!
-  const strictSkip = enumerateDueCronSlots({
-    cronExpr: "0 * * * *",
-    timezone: "UTC",
-    sinceExclusive: new Date("2026-12-21T00:00:00Z"),
-    now: new Date("2026-12-21T04:03:00Z"),
-    misfireGraceSeconds: 0,
-  });
-  assert.equal(strictSkip.dueSlot, null);
-  assert.equal(strictSkip.totalMissedCount, 4);
-  assert.equal(strictSkip.missedSlots.at(-1)?.toISOString(), "2026-12-21T04:00:00.000Z");
-
-  // ISO week delivery batches separate consecutive weeks cleanly.
-  const week1 = formatDeliveryBatch("iso_week", undefined, new Date("2026-12-21T01:00:00Z"), "Asia/Shanghai");
-  const week2 = formatDeliveryBatch("iso_week", undefined, new Date("2026-12-28T01:00:00Z"), "Asia/Shanghai");
-  assert.equal(week1, "2026-W52");
-  assert.equal(week2, "2026-W53");
-  assert.notEqual(week1, week2);
-
-  assert.equal(
-    renderAutomationTemplate("核对 {{delivery_batch}} {{object_key}} {{target_version}}", {
-      delivery_batch: "2026-W52",
-      object_key: "spec.md",
-      target_version: "v2",
-    }, 200),
-    "核对 2026-W52 spec.md v2",
-  );
-});
-
-test("#1689 工作去重键分离按规则独立模式与跨规则共享交付单元，并区分下周或独立核对项", () => {
-  const projectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
-  const deliveryWeek1 = {
-    delivery_batch: "2026-W51",
-    object_key: "spec.md",
-    target_asset_id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
-    target_version: "2",
-    check_item_key: "sec-check",
-  };
-  assert.equal(computeWorkDedupeKey(projectId, "per_rule", deliveryWeek1), null);
-
-  const keyA = computeWorkDedupeKey(projectId, "shared_delivery_unit", deliveryWeek1);
-  const keyB = computeWorkDedupeKey(projectId, "shared_delivery_unit", {
-    ...deliveryWeek1,
-    target_version: "v2",
-  });
-  const keyScheduleKeyOnly = computeWorkDedupeKey(projectId, "shared_delivery_unit", {
-    ...deliveryWeek1,
-    target_asset_id: null,
-    target_version: "v2",
-  });
-  assert.ok(keyA);
-  assert.equal(keyA, keyB, "2 与 v2 规范化为同一工作去重键");
-  assert.equal(keyA, keyScheduleKeyOnly, "周期规则仅填 object_key 与事件规则携带 target_asset_id 必须落到同一工作去重键");
-  assert.equal(canonicalDeliveryVersionKey("2"), "v2");
-  assert.equal(canonicalDeliveryVersionKey("V2"), "v2");
-
-  // Next week or another check_item_key must produce distinct keys.
-  const keyNextWeek = computeWorkDedupeKey(projectId, "shared_delivery_unit", {
-    ...deliveryWeek1,
-    delivery_batch: "2026-W52",
-  });
-  const keyOtherCheck = computeWorkDedupeKey(projectId, "shared_delivery_unit", {
-    ...deliveryWeek1,
-    check_item_key: "compliance-check",
-  });
-  assert.notEqual(keyA, keyNextWeek);
-  assert.notEqual(keyA, keyOtherCheck);
-
-  assert.equal(
-    eventMatchesRuleFilter(
-      { logical_key_prefix: "release/", check_item_key: "sec" },
-      { object_key: "release/spec.md", target_asset_id: null, payload_json: { check_item_key: "sec" } },
-    ),
-    true,
-  );
-  assert.equal(
-    eventMatchesRuleFilter(
-      { logical_key_prefix: "release/" },
-      { object_key: "draft/spec.md", target_asset_id: null, payload_json: {} },
-    ),
-    false,
-  );
-
-  // Rule body schema enforces schedule vs event mutual exclusion.
-  assert.throws(() => CreateAutomationRuleBodySchema.parse({
-    name: "bad",
-    trigger_kind: "schedule",
-    event_type: "shared_asset.version_published",
-    template: { title_template: "t", content_template: "c", task_contract: baseContract() },
-  }));
 });
 
 test("#1689 Phase 2 基线冻结反例：目录上传 v3 不影响 v2 达标，区分版本不符、对象不符与两类未核实", () => {

@@ -2100,6 +2100,241 @@ html[data-color-scheme="light"] .ds-sb-sbar-pill {
   .ds-sb-qact { height: 26px; padding: 0 8px; font-size: 11.5px; }
 }
 
+/* 13. 任务列表统计栏与刷新异常提示（#1761） */
+.ds-task-stats-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+.ds-task-stat-btn,
+.ds-task-stat-chip,
+.ds-task-stat-group {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-control);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.25;
+  transition:
+    background-color 140ms var(--ease-decel),
+    border-color 140ms var(--ease-decel),
+    color 140ms var(--ease-decel),
+    transform 100ms var(--ease-decel);
+}
+.ds-task-stat-btn,
+.ds-task-stat-chip {
+  gap: 8px;
+  padding: 6px 13px;
+}
+.ds-task-stat-btn {
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ds-task-stat-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+  color: var(--text-strong);
+}
+.ds-task-stat-btn:active {
+  transform: scale(0.98);
+}
+.ds-task-stat-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.ds-task-stat-group {
+  gap: 2px;
+  padding: 0 9px 0 0;
+}
+.ds-task-stat-group .ds-task-stat-btn.is-grouped {
+  min-height: 34px;
+  border: 0;
+  background: transparent;
+  padding: 6px 6px 6px 13px;
+}
+.ds-task-stat-group .ds-task-stat-btn.is-grouped:hover {
+  background: transparent;
+}
+.ds-task-stat-group:hover {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+}
+.ds-task-stat-btn.is-selected,
+.ds-task-stat-group.is-selected {
+  background: var(--surface-selected);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line-strong));
+  color: var(--text-strong);
+}
+.ds-task-stat-group.is-unknown {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--badge-warn) 48%, var(--line-strong));
+}
+.ds-task-stat-label {
+  white-space: nowrap;
+  font-weight: 500;
+}
+.ds-task-stat-value {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-strong);
+}
+.ds-task-stat-btn.is-active-tone .ds-task-stat-value,
+.ds-task-stat-chip.is-active-tone .ds-task-stat-value {
+  color: var(--badge-success);
+}
+.ds-task-stat-group.is-running-tone .ds-task-stat-value {
+  color: var(--badge-running);
+}
+.ds-task-stat-group.is-running-tone.is-unknown .ds-task-stat-value {
+  color: var(--text-muted);
+}
+.ds-task-stat-btn.is-finding-tone .ds-task-stat-value,
+.ds-task-stat-chip.is-finding-tone .ds-task-stat-value {
+  color: var(--badge-high);
+}
+.ds-task-stat-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: none;
+}
+.ds-task-stat-dot.is-active {
+  background: var(--badge-success);
+}
+.ds-task-stat-dot.is-running {
+  background: var(--badge-running);
+}
+.ds-task-stat-dot.is-running.is-live {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--badge-running) 22%, transparent);
+}
+.ds-task-stat-dot.is-unknown {
+  background: var(--badge-warn);
+}
+.ds-task-stat-dot.is-finding {
+  background: var(--badge-high);
+}
+.ds-task-stat-chip.is-placeholder {
+  pointer-events: none;
+  opacity: 0.82;
+}
+.ds-task-stat-placeholder {
+  display: inline-block;
+  width: 22px;
+  height: 12px;
+  border-radius: 999px;
+}
+.ds-task-list-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  margin-bottom: 16px;
+  border-radius: 14px;
+  padding: 12px 16px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.ds-task-list-alert.is-error {
+  border: 1px solid var(--toast-error-border);
+  background: var(--toast-error-bg);
+  color: var(--toast-error-fg);
+}
+.ds-task-list-alert.is-stale {
+  border: 1px solid var(--toast-warn-border);
+  background: var(--toast-warn-bg);
+  color: var(--toast-warn-fg);
+}
+.ds-task-list-alert-copy {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 240px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+.ds-task-list-alert-meta {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.9;
+}
+.ds-task-list-alert-detail {
+  width: 100%;
+  font-size: 12px;
+  opacity: 0.88;
+  overflow-wrap: anywhere;
+}
+.ds-task-partial-unknown {
+  margin-bottom: 12px;
+  border: 1px solid var(--toast-warn-border);
+  border-radius: 12px;
+  background: var(--toast-warn-bg);
+  padding: 9px 13px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--toast-warn-fg);
+}
+@media (max-width: 520px) {
+  .ds-task-stats-bar {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .ds-task-stat-btn,
+  .ds-task-stat-chip,
+  .ds-task-stat-group {
+    width: 100%;
+    min-height: 44px;
+    justify-content: space-between;
+    border-radius: 12px;
+  }
+  .ds-task-stat-btn,
+  .ds-task-stat-chip {
+    padding: 8px 11px;
+    gap: 6px;
+  }
+  .ds-task-stat-group {
+    padding: 0 8px 0 0;
+  }
+  .ds-task-stat-group .ds-task-stat-btn.is-grouped {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 42px;
+    justify-content: flex-start;
+    padding: 8px 4px 8px 11px;
+    gap: 5px;
+  }
+  .ds-task-stat-group .ds-task-stat-value {
+    margin-left: auto;
+  }
+  .ds-task-stat-btn:not(.is-grouped) .ds-task-stat-value,
+  .ds-task-stat-chip .ds-task-stat-value {
+    margin-left: auto;
+  }
+  .ds-task-stat-label {
+    font-size: 12px;
+  }
+}
+@media (pointer: coarse) {
+  .ds-task-stat-btn,
+  .ds-task-stat-group {
+    min-height: 44px;
+  }
+  .ds-task-stat-group .help-tip-mark {
+    width: 24px;
+    height: 24px;
+    font-size: 11px;
+  }
+}
+
 /* 12. 减少动态效果与减少透明降级 */
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
   html:not([data-color-scheme="light"]) .task-workbench-header,
@@ -2108,6 +2343,9 @@ html[data-color-scheme="light"] .ds-sb-sbar-pill {
   .ds-sb-kpi-tile,
   .ds-sb-card,
   .ds-sb-fresh-pill,
+  .ds-task-stat-btn,
+  .ds-task-stat-chip,
+  .ds-task-stat-group,
   .overview-page.ds-dashboard .usage-ledger .surface-core {
     background: var(--panel);
     border-color: var(--line-strong);
@@ -2127,6 +2365,8 @@ html[data-color-scheme="light"] .ds-sb-sbar-pill {
   }
   .ds-sem-chip,
   .ds-action-btn,
+  .ds-task-stat-btn,
+  .ds-task-stat-group,
   .ds-pi-composer-send,
   .ds-chat-rail-toggle,
   .ds-chat-round-toggle,

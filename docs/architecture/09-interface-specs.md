@@ -325,11 +325,13 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 
   见[共享 schema](../../packages/shared-types/src/project-knowledge.ts)与[发布回执](../../apps/scheduler/src/shared-asset-publish-control.ts)。
 
-### 任务工作台的知识整理历史（#1192）
+### 任务工作台的知识整理历史与实际运行中画布投影（#1192 / #1761）
 
 同项目 `tasks:read` 下，`GET /projects/:id/canvases` 的默认与 `status=active` 排除已收口知识整理，`status=knowledge_history` 仅返回其中仍为 `active` 的 Canvas。识别须核对平台来源标记、work ID 与 Canvas 关联（未回填关联仅接受双方标记一致且无 Job 记录）；含在途执行、人工续做、待审提案或未结算效果的 Canvas 仍留常用列表，`status=archived`、`status=all` 与详情保持原契约。
 
-任务工作台按项目与列表状态绑定结果、计数与错误：切换后等待当前读取，首次失败仅报错、成功空结果才示零计数；同列表定时刷新保留已有结果，刷新失败叠加报错，迟到旧响应不覆盖当前列表。
+为准确区分画布内「实际执行中」与仅排队/等待/准备状态（#1761），`GET /projects/:id/canvases`、`GET /canvases/:id`、`GET /canvases/:id/summary` 与 `GET /canvases/:id/delta` 统一在原只读查询内按画布投影布尔字段 `has_running_job`（仅在该画布存在至少 1 项 `jobs.status = 'running'` 的工作时为 `true`；仅 `pending`、`claimed`、`provisioning`、`waiting_human` 时为 `false`；已请求暂停但仍有 `running` 工作时保持 `true`；字段缺失或非布尔时保留未知，严禁回退 `execution_active_count`、`execution_state` 或 `last_job_status` 推断）。原有 `execution_state`、`execution_active_count`、`pending_count` 及「正在推进」口径不变，不新增写操作或逐画布详情请求。
+
+任务工作台按项目与列表状态绑定结果、计数、上次成功时间与错误：切换项目或视图后立即清除旧数据并丢弃迟到响应，首次加载显示占位、首次失败提供重试且不显示 `0`，成功取得完整数据且确认为零时才显示 `0`；同列表后续普通刷新失败保留上次成功结果并提示「刷新失败，显示上次结果」与上次成功时间，恢复后移除提示；遇到 `401`/`403` 鉴权失效或权限撤回时立即清空曾经可见的统计与明细。
 
 ### 共享资产预览、编辑、删除与发现增强
 
@@ -381,7 +383,7 @@ Control API 由 Scheduler 动态注册 operation、schema 与当前 Job 的 allo
 
 `mark_job_done` 的接受判定、`done` 事件落地的 commit 门槛、画布收口门（[`close-gate.ts`](../../apps/scheduler/src/domains/hub-orchestration/close-gate.ts)）、Plan 协议与持久决策回执（`plan-receipt.ts` / `plan-protocol/*`）、跨画布恢复与完成恢复状态机（`recovery.ts`）、单 Job 执行态与恢复诊断面（`completion-state.ts` / `recovery-diagnostics.ts`）以及画布知识收尾投影共享同一 `gatewayUsageAwaitingVerification` 谓词：当 `gateway_model_request` 满足 `settlement_json.result='unknown_effect'`、同作用域用量账本 `settlement_status='unknown'`、`source IN ('gateway_error','gateway_response','gateway_stream')` 且 token/`request_no`/workload 与效果资源身份一致时，属**用量待核实**而不阻塞业务完成或画布收口；不得按兄弟 Job 终态一刀切排除未知效果，其余 `status='unknown'` 与 `effect_pending` 在所有门禁继续阻塞。原效果与账本保持 `unknown`、`replay_policy='never'`，并在 `GET /jobs/{id}`（`effect_reconciliation`）、`GET /jobs/{id}/recovery-diagnostics`（`unresolved_effects` 与 `usage_awaiting_verification` 分列且不对待核实用量推荐 `settle_effect`）与 `GET /canvases/{id}/report/availability`（两组独立窗口查询输出 `blocking_effects` / `usage_awaiting_verification` 与对应 `*_truncated` 截断标记，阻塞原因显式区分为 `unsettled_effect` 而非 `findings_not_converged`）中作为独立只读清单呈现；人工回复唤醒 Hub 前执行纯证据自动对账（仅结算 provable 项，绝不触碰 `undecided`），未决阻塞项以确定性 `requires_admin_settlement` 反馈与对账状态告知调用方；前端（`JobDetailPanel` 与 `ReportPanel`）管理员单条见证表单初始不预选结论，仅由操作者按宿主证据主动选择并由服务端重验权限、非活跃状态与允许结论。
 
-「只接受不落地」（回执 `persisted_deferred` 但无 `done` 事件）、「已拒绝」（`rejected`）与「没有回执」须在诊断措辞中严格区分：前者仅表述「已接受完成回执，但未观察到 done 事件落地」并指向核对 commit 调用、`done` 事件与 Job 持久终态（不得断言 commit 未执行）；后两者在结束前存在宿主控制面拒绝（例如 `submit_hub_decision` 被 `analysis_complete_gate` 拒绝，含 `unsettled_effect` 与 `plan_unknown_effect`）时均附带脱敏的 `last_host_rejection` 与白名单 `gate_blockers`，且后续 `mark_job_done` 拒绝不覆写早先的收口门阻塞项（#1624）。全部情形均禁止换幂等键重放或重置额度。
+「只接受不落地」（回执 `persisted_deferred` 但无 `done` 事件）、「平台未决效果阻塞」（`rejected` 且为 `COMPLETION_EFFECT_UNKNOWN` / `REPAIR_USAGE_UNKNOWN` / `REPAIR_USAGE_PENDING` 或存在核验通过的 `completion_recovery`）、「业务/完成门拒绝」（其余 `rejected`）与「没有回执」须在诊断措辞与持久化记录中严格区分（#1498 / #1624 / #1749 / #1751）：「只接受不落地」仅表述「已接受完成回执，但未观察到 done 事件落地」并指向核对 commit 调用、`done` 事件与 Job 持久终态（不得断言 commit 未执行）；「平台未决效果阻塞」对外归因为 `PLATFORM_COMPLETION_BLOCKED`（透出脱敏的 `recovery_ref`、恢复状态、阻塞计数与 `effects[].effect_kind/status`），在满足画布绑定、冻结期限与活动 Attempt 守卫时通过不可变 `completion_recovery` `kind='handoff'` 宿主回执移交至受治理平台恢复等待态（不新增人工请求或人工待办，保持原 Attempt 为 `active` 供恢复泵唤醒并在到期/耗尽/显式停止时有界收口），绝不误报为 `AGENT_COMPLETION_UNOBSERVED` 或混入无关可选工具拒绝；业务拒绝与无回执场景将「完成回执/完成门拒绝」、「历史分析收口门阻塞（`analysis_gate_rejection`，独立保留早先的 `analysis_complete_gate` 白名单 `gate_blockers`，含 `unsettled_effect` 与 `plan_unknown_effect`）」与「最近一次核心工具 handler 拒绝（`last_host_rejection`，按真实发生顺序带 `sequence` 与 `observed_at` 记录，不再被更早的收口门拒绝覆盖，也不使用「结束前最后一次宿主拒绝」措辞）」严格分列，可选收尾/辅助工具拒绝（如 `submit_task_knowledge_suggestion` 的 `KNOWLEDGE_SCOPE_DENIED`）仅保存于独立辅助字段 `optional_tool_rejection`，不进入完成失败主因或完成拒绝消息。全部情形均保持脱敏白名单边界，禁止换幂等键重放未知效果或重置额度。
 
 ### 任务声明的前置条件反馈（#1245，2026-11-23）
 
@@ -499,14 +501,19 @@ transfer 域校验格式、hash、版本/计数、项目 scope、路径与 prove
 - **Control API**：`list_coverage_frontier`（只读）与 `upsert_coverage_items`（事务内行锁迁移、跨画布 `evidence_fact_id` 校验并写 `coverage` 语义事件；均禁止携带 `canvas_id` / `project_id`，`verify`/`report` 系统角色不含写入权限）；`emit_fact` 支持可选严格字段 `preconditions`（身份、角色、环境、请求上下文、阻塞原因、未测维度），非法/空对象返回可修正 `RepairFeedback`，并在 Artifact 与图投影透传。
 - **Plan v2 与完成门**：`CompletionPolicy.convergence_mode` 支持 `reachability`（默认）与 `coverage`（随用户 CAS 锁定）；`coverage` 模式下未清零且预算未耗尽时，Hub `complete` 返回 `coverage_frontier_incomplete` 与固定结构五态汇总（不泄露自由文本，不绕过 `goal_review` 与 `Verify`）。暴露面树视图（前端「研究地图」页签内 `?map=surface`）严格保持只读分层，细粒度权限分裂（仅有 `tasks:read` 无 `findings:read`）时隐藏 Finding 节点与数量，遇撤权或 401/403 立即清空已加载数据并丢弃晚到响应。
 
-### 服务端交付自动化与只读基线摘要接口（#1689）
+### 项目目标自动补位与只读交付摘要接口（ADR-0034 / #1689 Phase 2）
 
-- **触发规则与回执管理**：
-  - `GET /projects/{id}/automation-rules`（`tasks:read`）、`POST /projects/{id}/automation-rules`（`tasks:write`）、`PATCH /projects/{id}/automation-rules/{ruleId}`（`tasks:write`）、`DELETE /projects/{id}/automation-rules/{ruleId}`（`tasks:write`，保留历史不可变回执）、`POST /projects/{id}/automation-rules/{ruleId}/trigger`（`tasks:write`，人工显式放行重跑，必填 `reason`，可选 `client_override_key` 支持失联幂等查回）及 `GET /projects/{id}/automation-receipts`（`tasks:read`）。
-  - 模板中的 `task_contract` 支持可选 `delivery` 结构（`delivery_batch`、`object_key`、`target_asset_id`、`target_version`、`check_item_key`），规范化后纳入 `task_contract_sha256` 与 `target_authorization` 绑定；触发时刻在数据库事务外执行外部前置探测与实时重验，在单一事务内原子提交回执、画布与入口 `hub_reason` Job。
-- **只读交付摘要与权限隔离**：
+- **项目目标自动补位管理 API（单项目隔离）**：
+  - `GET /projects/{id}/goal-autopilot`（`tasks:read`）：返回当前目标轮次、10 态槽位统计（`waiting_human` 与无开放 `human_requests` 的单任务恢复等待均不占并发槽位；仅真实开放 `human_requests` 进入 `waiting_human_tasks`）、平台阻塞摘要、调度决策流水与往期目标轮次。
+  - `PUT /projects/{id}/goal-autopilot/goal`（`tasks:write`）：首次设定目标默认开启自动推进与默认任务数量（常量见 [`project-goal-autopilot.ts`](../../packages/shared-types/src/project-goal-autopilot.ts)）；修改当前轮次目标递增 `revision`、刷新状态指纹、保留在途任务且不覆写未修改的任务数量。
+  - `POST /projects/{id}/goal-autopilot/rounds`（`tasks:write`）：开启第 `N+1` 轮目标，将上一轮保留为只读历史并默认开启新一轮推进。
+  - `PATCH /projects/{id}/goal-autopilot/state`（`tasks:write`）：执行 `pause`、`resume` 或 `recheck`，不影响已在途任务。
+- **受治理 Control API（仅 `goal_dispatcher` 系统角色）**：
+  - `propose_next_tasks`：按 `allowed_dispatch_count` 提案下一批互不重复的独立任务；在事务外完成 `taskContractPreflight`，在 `project_goal_rounds` 行锁事务内复核轮次活跃态、自动推进开关、目标修订号 `revision` 与实时空闲槽位，随后在 `SAVEPOINT` 内原子创建画布（`trigger_source='goal_autodispatch'`）、入口 `hub_reason` Job 与决策记录；旧修订或暂停后的迟到提案新增 `0` 个画布。
+  - `enter_idle_sleep`：记录 `goal_achieved`、`waiting_human` 或 `insufficient_inputs` 休眠与状态指纹；旧修订或暂停后的迟到休眠不得覆写当前目标状态。
+- **只读交付摘要与权限隔离（#1689 Phase 2）**：
   - `GET /projects/{id}/delivery-summary` 与 `GET /delivery-summary`（`tasks:read`）严格零写操作、无跨身份共享缓存，并经 `projectScopeHook` 与 `resolveActorProjectId` 强制项目边界：单项目 `api_token` 请求 `/delivery-summary` 仅返回所属项目，跨项目请求返回 `403 PROJECT_MISMATCH`，吊销凭据返回 `401`。
-  - 响应将 `baseline_status`（`matched` / `version_mismatch` / `object_mismatch` / `unverified_missing_version` / `unverified_missing_baseline`）与 `delivery_verdict`（`accepted` / `insufficient_evidence` / `not_satisfied` / `needs_human` / `in_progress`）正交返回，并聚合 `shared_blockers`（显式区分 `platform_status=active|recovered` 与各任务的 `still_blocked_tasks` / `resumed_tasks`）。详见[交付自动化专题](../DELIVERY_AUTOMATION.md)。
+  - 响应将 `baseline_status`（`matched` / `version_mismatch` / `object_mismatch` / `unverified_missing_version` / `unverified_missing_baseline`）与 `delivery_verdict`（`accepted` / `insufficient_evidence` / `not_satisfied` / `needs_human` / `in_progress`）正交返回，并聚合 `shared_blockers`（显式区分 `platform_status=active|recovered` 与各任务的 `still_blocked_tasks` / `resumed_tasks`）。详见[项目目标自动补位与只读交付摘要专题](../DELIVERY_AUTOMATION.md)。
 
 ### 流量审计异步分面、流式下载与两级保留天数接口
 

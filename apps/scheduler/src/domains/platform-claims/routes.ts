@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { audit } from "../../audit.js";
 import { sql } from "../../db.js";
+import { notifyAllActiveAutopilotProjects } from "../project-goal-autopilot/store.js";
 import {
   PLATFORM_CLAIMS_ALREADY_PAUSED,
   PLATFORM_CLAIMS_INVALID_BODY,
@@ -129,6 +130,7 @@ export function registerPlatformClaimsRoutes(app: FastifyInstance, db: Db = sql)
         before: { claims_paused: true, reason: result.before.reason },
         after: { claims_paused: false },
       });
+      void notifyAllActiveAutopilotProjects(db, "platform_recovered");
     }
     return { changed, ...(await currentStatus(db)) };
   });
