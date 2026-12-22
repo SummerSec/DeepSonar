@@ -1,21 +1,32 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import test from "node:test";
-import { repairFeedbackFromControlRejection } from "@deepsonar/shared-types";
+import {
+  repairFeedbackFromControlRejection,
+  TASK_KNOWLEDGE_SUGGESTION_OPERATION,
+} from "@deepsonar/shared-types";
+import { hashJobSnapshot } from "../platform-api/tokens.js";
 import { KnowledgeOperationError, reject, type KnowledgeDb } from "./types.js";
 import { createKnowledgeRuntime } from "./runtime.js";
-import { PlatformRuntimeHandlerError } from "../platform-api/registry.js";
+import { PlatformRuntimeHandlerError, type PlatformRuntimeHandlerContext } from "../platform-api/registry.js";
 import { controlRuntimeRejection } from "../platform-api/repair.js";
 
 const permanent = ["KNOWLEDGE_JOB_INACTIVE", "KNOWLEDGE_SCOPE_DENIED", "KNOWLEDGE_REVOKED", "KNOWLEDGE_SNAPSHOT_INVALID",
-  "KNOWLEDGE_BUDGET_EXHAUSTED", "KNOWLEDGE_CATALOG_LIMIT", "KNOWLEDGE_SUGGESTION_CATALOG_LIMIT", "KNOWLEDGE_IDEMPOTENCY_CONFLICT"];
+  "KNOWLEDGE_BUDGET_EXHAUSTED", "KNOWLEDGE_CATALOG_LIMIT", "KNOWLEDGE_SUGGESTION_CATALOG_LIMIT",
+  "KNOWLEDGE_IDEMPOTENCY_CONFLICT", "KNOWLEDGE_SUGGESTION_ALREADY_ACCEPTED"];
 test("Knowledge constructor and reject share fail-closed classification without making input errors permanent", () => {
-  for (const code of [...permanent, "KNOWLEDGE_INPUT_INVALID", "KNOWLEDGE_HASH_MISMATCH", "KNOWLEDGE_INPUT_TOO_LARGE"]) {
+  for (const code of [...permanent, "KNOWLEDGE_INPUT_INVALID", "KNOWLEDGE_HASH_MISMATCH", "KNOWLEDGE_INPUT_TOO_LARGE",
+    "KNOWLEDGE_IDEMPOTENCY_REQUIRED", "KNOWLEDGE_SUGGESTION_EVIDENCE_UNAVAILABLE", "KNOWLEDGE_SUGGESTION_SECRET"]) {
     const direct = new KnowledgeOperationError(code, "fixture", undefined, undefined, "input");
     assert.equal(direct.category, permanent.includes(code) ? "permanent_failure" : "model_correctable", code);
     assert.match(direct.next_action, permanent.includes(code) ? /^Stop/ : /correct.*new Idempotency-Key/);
     assert.throws(() => reject(code, "fixture", "input"), (error: unknown) => error instanceof KnowledgeOperationError
       && error.category === direct.category && error.next_action === direct.next_action && error.path === "input");
   }
+  const accepted = new KnowledgeOperationError("KNOWLEDGE_SUGGESTION_ALREADY_ACCEPTED", "fixture");
+  assert.equal(accepted.category, "permanent_failure");
+  assert.match(accepted.next_action, /Stop duplicate.*accepted suggestion receipt.*Preserve the original receipt.*continue normal task completion.*without retrying with a new Idempotency-Key/i);
+  assert.doesNotMatch(accepted.next_action, /submit with a new Idempotency-Key/i);
 });
 
 test("explicit domain category and action survive shared and HTTP builders; details cannot override them", () => {
@@ -183,4 +194,337 @@ test("#1130 读写两侧只认 assignment 冻结清单（不各自回退 work �
   assert.doesNotMatch(proposals, /workManifest|work_manifest/);
   // 读侧（read_knowledge_input）沿用 assignment 行本身，两侧同源。
   assert.match(inputs, /SELECT a\.\*,w\.governance_hash FROM project_knowledge_job_assignments a/);
+});
+
+test("#1754 submit_task_knowledge_suggestion 按真实归因拆分生命周期/授权/快照/幂等/证据错误并保持可选收尾闭环", async () => {
+  const { setSharedAssetBlobStoreForTests } = await import("../../blob-store/index.js");
+  const { controlInputDigest } = await import("../event-ingestion/control-receipt.js");
+  const operation = TASK_KNOWLEDGE_SUGGESTION_OPERATION;
+  const projectId = randomUUID();
+  const canvasId = randomUUID();
+  const jobId = randomUUID();
+  const attemptId = randomUUID();
+  const otherAttemptId = randomUUID();
+  const tokenId = randomUUID();
+  const rootId = randomUUID();
+  const validFactId = randomUUID();
+  const foreignFactId = randomUUID();
+  const targetUsageRef = randomUUID();
+  const validSnapshot = { platform_tools: [operation] };
+
+  type FixtureState = {
+    canvas: Record<string, unknown> | null;
+    job: Record<string, unknown> | null;
+    token: Record<string, unknown> | null;
+    attempt: Record<string, unknown> | null;
+    root: Record<string, unknown> | null;
+    project: Record<string, unknown> | null;
+    prior: Record<string, unknown> | null;
+    usedEvent: boolean;
+    controlReceipt: Record<string, unknown> | null;
+    existingAttemptReceipt: Record<string, unknown> | null;
+    validFactIds: Set<string>;
+    targetResolved: boolean;
+    locks: string[];
+    inserts: string[];
+  };
+
+  const baseState = (): FixtureState => ({
+    canvas: { id: canvasId },
+    job: {
+      id: jobId,
+      type: "explore",
+      status: "running",
+      lease_active: true,
+      agent_snapshot_json: validSnapshot,
+      is_governance: false,
+    },
+    token: {
+      id: tokenId,
+      revoked_at: null,
+      not_expired: true,
+      operation_ids: [operation],
+      snapshot_sha256: hashJobSnapshot(validSnapshot),
+    },
+    attempt: { id: attemptId, session_id: `session-${jobId}`, status: "active", cancel_requested: false },
+    root: { id: rootId },
+    project: { id: projectId },
+    prior: null,
+    usedEvent: false,
+    controlReceipt: null,
+    existingAttemptReceipt: null,
+    validFactIds: new Set([validFactId]),
+    targetResolved: false,
+    locks: [],
+    inserts: [],
+  });
+
+  const makeDb = (state: FixtureState): KnowledgeDb => {
+    const query = (async (parts: TemplateStringsArray, ...values: unknown[]) => {
+      const statement = parts.join("?");
+      if (statement.includes("FROM canvases WHERE")) { state.locks.push("canvases"); return state.canvas ? [state.canvas] : []; }
+      if (statement.includes("FROM jobs j WHERE")) { state.locks.push("jobs"); return state.job ? [state.job] : []; }
+      if (statement.includes("FROM job_capability_tokens")) { state.locks.push("job_capability_tokens"); return state.token ? [state.token] : []; }
+      if (statement.includes("FROM job_attempts")) { state.locks.push("job_attempts"); return state.attempt ? [state.attempt] : []; }
+      if (statement.includes("FROM canvas_nodes") && statement.includes("node_type='root'")) return state.root ? [state.root] : [];
+      if (statement.includes("FROM projects WHERE")) return state.project ? [state.project] : [];
+      if (statement.includes("FROM project_knowledge_receipts") && statement.includes("idempotency_key=")) return state.prior ? [state.prior] : [];
+      if (statement.includes("FROM event_dedup")) return state.usedEvent ? [{ event_id: values[0] }] : [];
+      if (statement.includes("type='control_receipt'")) return state.controlReceipt ? [{ payload_json: state.controlReceipt }] : [];
+      if (statement.includes("FROM project_knowledge_receipts") && statement.includes("attempt_id=")) return state.existingAttemptReceipt ? [state.existingAttemptReceipt] : [];
+      if (statement.includes("FROM canvas_nodes n")) {
+        const ref = String(values[0]);
+        return state.validFactIds.has(ref) ? [{ id: ref, body_json: { summary: "verified fact" }, verification_status: "unverified" }] : [];
+      }
+      if (statement.includes("FROM project_knowledge_usages u")) {
+        return state.targetResolved
+          ? [{ item_ref: randomUUID(), version_ref: randomUUID(), logical_key: "task/fixture", generation: "1", content_hash: "a".repeat(64) }]
+          : [];
+      }
+      if (statement.includes("INTO job_event_rate_limits")) return [];
+      if (statement.includes("FROM job_event_rate_limits")) {
+        return [{ job_id: jobId, window_started_at: new Date(), progress_count: 0, standard_count: 0, terminal_count: 0 }];
+      }
+      if (statement.includes("UPDATE job_event_rate_limits")) return [];
+      if (statement.includes("INTO shared_asset_blobs")) { state.inserts.push("shared_asset_blobs"); return []; }
+      if (statement.includes("SELECT COALESCE(MAX(job_seq),0)+1")) return [{ next: 1 }];
+      if (statement.includes("INSERT INTO event_dedup")) { state.inserts.push("event_dedup"); return []; }
+      if (statement.includes("INSERT INTO events")) { state.inserts.push("events"); return []; }
+      if (statement.includes("INSERT INTO project_knowledge_receipts")) { state.inserts.push("project_knowledge_receipts"); return []; }
+      throw new Error(`Unexpected fixture SQL: ${statement}`);
+    });
+    const fake = Object.assign(query, {
+      begin: async (fn: (tx: unknown) => Promise<unknown>) => fn(fake),
+      json: (value: unknown) => value,
+    });
+    return fake as unknown as KnowledgeDb;
+  };
+
+  const baseItem = {
+    kind: "skill" as const,
+    title: "Reusable procedure",
+    scope: "Known scope",
+    content: "Validated observation",
+    evidence_refs: [{ kind: "fact" as const, ref: validFactId }],
+  };
+  const baseContext: PlatformRuntimeHandlerContext = {
+    jobId,
+    projectId,
+    canvasId,
+    operationId: operation,
+    input: { result: "suggestions", items: [baseItem] },
+    eventId: randomUUID(),
+    tokenId,
+    idempotencyKey: randomUUID(),
+  };
+
+  const invoke = (
+    state: FixtureState,
+    ctxOverride: Partial<PlatformRuntimeHandlerContext> = {},
+    origin: { attemptId: string | null | undefined; secrets: readonly string[] } = { attemptId, secrets: ["fixture-secret-value"] },
+  ) => {
+    const runtime = createKnowledgeRuntime({
+      db: makeDb(state),
+      governanceHash: "a".repeat(64),
+      taskSuggestionContext: () => origin,
+    });
+    return runtime({ ...baseContext, ...ctxOverride });
+  };
+
+  const expectRejection = async (
+    promise: Promise<unknown>,
+    expected: {
+      code: string;
+      category: "permanent_failure" | "model_correctable";
+      path?: string;
+      actionMatch: RegExp;
+      actionReject?: RegExp;
+    },
+  ) => {
+    let body!: ReturnType<typeof controlRuntimeRejection>;
+    await assert.rejects(promise, (error: unknown) => {
+      assert.ok(error instanceof PlatformRuntimeHandlerError, String(error));
+      assert.ok(error.rejection);
+      assert.equal(error.rejection.errorCode, expected.code);
+      assert.equal(error.rejection.category, expected.category);
+      assert.equal(error.rejection.retryable, false);
+      assert.equal(error.rejection.path, expected.path);
+      body = controlRuntimeRejection({
+        operation,
+        code: error.rejection.errorCode,
+        message: error.message,
+        ...error.rejection,
+      });
+      assert.equal(body.error_code, expected.code);
+      assert.equal(body.repair.category, expected.category);
+      assert.equal(body.repair.path, expected.path);
+      assert.match(body.repair.next_action ?? "", expected.actionMatch);
+      if (expected.actionReject) assert.doesNotMatch(body.repair.next_action ?? "", expected.actionReject);
+      return true;
+    });
+    return body;
+  };
+
+  // 1. 生命周期失效 -> KNOWLEDGE_JOB_INACTIVE (permanent_failure)
+  await expectRejection(invoke(baseState(), {}, { attemptId: null, secrets: ["fixture-secret-value"] }), {
+    code: "KNOWLEDGE_JOB_INACTIVE", category: "permanent_failure", actionMatch: /^Stop.*runtime is unavailable/i,
+  });
+  await expectRejection(invoke(baseState(), {}, { attemptId, secrets: [] }), {
+    code: "KNOWLEDGE_JOB_INACTIVE", category: "permanent_failure", actionMatch: /^Stop.*runtime is unavailable/i,
+  });
+  await expectRejection(invoke(baseState(), { canvasId: null }), {
+    code: "KNOWLEDGE_JOB_INACTIVE", category: "permanent_failure", actionMatch: /^Stop.*no active Canvas/i, actionReject: /Report the scope blocker/i,
+  });
+  for (const mutate of [
+    (s: FixtureState) => { s.canvas = null; },
+    (s: FixtureState) => { s.job = null; },
+    (s: FixtureState) => { s.job!.status = "cancelled"; },
+    (s: FixtureState) => { s.job!.lease_active = false; },
+    (s: FixtureState) => { s.project = null; },
+    (s: FixtureState) => { s.root = null; },
+    (s: FixtureState) => { s.attempt = null; },
+    (s: FixtureState) => { s.attempt!.id = otherAttemptId; },
+    (s: FixtureState) => { s.attempt!.status = "interrupted"; },
+    (s: FixtureState) => { s.attempt!.cancel_requested = true; },
+    (s: FixtureState) => { s.token = null; },
+    (s: FixtureState) => { s.token!.revoked_at = new Date().toISOString(); },
+    (s: FixtureState) => { s.token!.not_expired = false; },
+  ]) {
+    const state = baseState();
+    mutate(state);
+    await expectRejection(invoke(state), {
+      code: "KNOWLEDGE_JOB_INACTIVE", category: "permanent_failure", actionMatch: /^Stop.*optional suggestion/i,
+      actionReject: /Report the scope blocker/i,
+    });
+  }
+
+  // 2. 授权范围拒绝 -> KNOWLEDGE_SCOPE_DENIED (permanent_failure, 不把可选建议报成任务完成阻塞)
+  for (const mutate of [
+    (s: FixtureState) => { s.job!.agent_snapshot_json = { platform_tools: ["emit_fact"] }; },
+    (s: FixtureState) => { s.token!.operation_ids = ["emit_fact"]; },
+    (s: FixtureState) => { s.job!.type = "hub_reason"; },
+    (s: FixtureState) => { s.job!.type = "report"; },
+    (s: FixtureState) => { s.job!.is_governance = true; },
+  ]) {
+    const state = baseState();
+    mutate(state);
+    await expectRejection(invoke(state), {
+      code: "KNOWLEDGE_SCOPE_DENIED",
+      category: "permanent_failure",
+      actionMatch: /^Stop this optional suggestion.*continue normal task completion/i,
+      actionReject: /Report the scope blocker/i,
+    });
+    assert.deepEqual(state.locks, ["canvases", "jobs", "job_capability_tokens", "job_attempts"], "锁序必须保持不变");
+  }
+
+  // 3. 冻结快照摘要漂移（仍含 operation 但与 token 绑定摘要不一致）-> KNOWLEDGE_SNAPSHOT_INVALID
+  {
+    const state = baseState();
+    state.token!.snapshot_sha256 = "0".repeat(64);
+    await expectRejection(invoke(state), {
+      code: "KNOWLEDGE_SNAPSHOT_INVALID", category: "permanent_failure", actionMatch: /^Stop.*frozen snapshot/i,
+    });
+  }
+
+  // 4. 幂等键缺失 / 冲突 / 当前 Attempt 已接受后换新 key 重复提交
+  await expectRejection(invoke(baseState(), { idempotencyKey: null }), {
+    code: "KNOWLEDGE_IDEMPOTENCY_REQUIRED", category: "model_correctable", path: "idempotency_key",
+    actionMatch: /Idempotency-Key.*continue normal task completion/i,
+  });
+  {
+    const state = baseState();
+    state.prior = { operation, input_digest: controlInputDigest(baseContext.input), attempt_id: otherAttemptId, result_json: {} };
+    await expectRejection(invoke(state), {
+      code: "KNOWLEDGE_IDEMPOTENCY_CONFLICT", category: "permanent_failure", path: "idempotency_key",
+      actionMatch: /^Stop.*prior Attempt.*does not block normal task completion/i,
+      actionReject: /submit with a new Idempotency-Key/i,
+    });
+  }
+  {
+    const state = baseState();
+    state.prior = { operation, input_digest: "f".repeat(64), attempt_id: attemptId, result_json: {} };
+    await expectRejection(invoke(state), {
+      code: "KNOWLEDGE_IDEMPOTENCY_CONFLICT", category: "permanent_failure", path: "idempotency_key",
+      actionMatch: /^Stop.*different knowledge submission.*does not block normal task completion/i,
+    });
+  }
+  {
+    const state = baseState();
+    state.controlReceipt = { operation: "mark_job_done" };
+    await expectRejection(invoke(state), {
+      code: "KNOWLEDGE_IDEMPOTENCY_CONFLICT", category: "permanent_failure", path: "idempotency_key",
+      actionMatch: /^Stop.*another control operation.*does not block normal task completion/i,
+    });
+  }
+  {
+    const state = baseState();
+    state.existingAttemptReceipt = { id: randomUUID() };
+    await expectRejection(invoke(state), {
+      code: "KNOWLEDGE_SUGGESTION_ALREADY_ACCEPTED",
+      category: "permanent_failure",
+      actionMatch: /^Stop duplicate.*accepted suggestion receipt.*Preserve the original receipt.*continue normal task completion/i,
+      actionReject: /submit with a new Idempotency-Key/i,
+    });
+  }
+
+  // 5. 凭据命中 & 修订目标不可用
+  {
+    const secretBody = await expectRejection(invoke(baseState(), {
+      input: { result: "suggestions", items: [{ ...baseItem, content: "leak fixture-secret-value here" }] },
+    }), {
+      code: "KNOWLEDGE_SUGGESTION_SECRET", category: "model_correctable", path: "items.0.content",
+      actionMatch: /Remove credential.*new Idempotency-Key.*continue normal task completion/i,
+    });
+    assert.ok(!JSON.stringify(secretBody).includes("fixture-secret-value"), "凭据原文不得回显到拒绝反馈");
+  }
+  {
+    const state = baseState();
+    await expectRejection(invoke(state, {
+      input: { result: "suggestions", items: [{ ...baseItem, target: { usage_ref: targetUsageRef } }] },
+    }), {
+      code: "KNOWLEDGE_REVOKED", category: "permanent_failure", path: "items.0.target",
+      actionMatch: /^Stop targeting this version.*continue normal task completion/i,
+    });
+  }
+
+  // 6. 证据引用越界 -> 精确字段路径可修正反馈 -> 修正后换新 key 成功接受（完整闭环）
+  const blobs = new Map<string, Buffer>();
+  setSharedAssetBlobStoreForTests({
+    kind: "fs",
+    put: async (key, bytes) => { blobs.set(key, Buffer.from(bytes)); },
+    exists: async (key) => blobs.has(key),
+    get: async (key) => blobs.get(key)!,
+    materializeLocal: async () => { throw new Error("unused"); },
+  });
+  try {
+    const state = baseState();
+    const evidenceBody = await expectRejection(invoke(state, {
+      input: {
+        result: "suggestions",
+        items: [{
+          ...baseItem,
+          evidence_refs: [{ kind: "fact", ref: validFactId }, { kind: "fact", ref: foreignFactId }],
+        }],
+      },
+    }), {
+      code: "KNOWLEDGE_SUGGESTION_EVIDENCE_UNAVAILABLE",
+      category: "model_correctable",
+      path: "items.0.evidence_refs.1",
+      actionMatch: /emit_fact knowledge_source_refs.*new Idempotency-Key.*continue normal task completion/i,
+    });
+    assert.ok(!JSON.stringify(evidenceBody).includes(foreignFactId), "越界引用 UUID 不得回显");
+    assert.equal(state.inserts.length, 0, "被拒提交不得写入事件或回执");
+
+    // 按反馈修正为本 Attempt 合法 Fact 引用并换新 key 重新提交 -> 接受
+    const accepted = await invoke(state, {
+      idempotencyKey: randomUUID(),
+      input: { result: "suggestions", items: [baseItem] },
+    });
+    assert.equal(accepted?.accepted, true);
+    assert.equal(accepted?.operation, operation);
+    assert.equal(accepted?.receipt_status, "settled");
+    assert.deepEqual(state.inserts, ["shared_asset_blobs", "event_dedup", "events", "project_knowledge_receipts"]);
+  } finally {
+    setSharedAssetBlobStoreForTests(null);
+  }
 });
