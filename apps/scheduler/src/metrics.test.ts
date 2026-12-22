@@ -155,3 +155,13 @@ test("#1508 Prometheus exports Reaper tick, step failure, skipped tick, and heal
   assert.match(output, /^deepsonar_reaper_stalled_execution_last_success_timestamp_seconds 1700000000$/mu);
   assert.match(output, /^deepsonar_reaper_provision_timeout_last_success_timestamp_seconds 1700000000$/mu);
 });
+
+test("#1753 Prometheus exports completion commit deferred counter with low-cardinality reasons", async () => {
+  inc("deepsonar_completion_commit_deferred_total", { reason: "blocking_effect" });
+  inc("deepsonar_completion_commit_deferred_total", { reason: "handler_delivery_failed" });
+  const output = await renderMetrics();
+  assert.match(output, /^# HELP deepsonar_completion_commit_deferred_total .+$/mu);
+  assert.match(output, /^# TYPE deepsonar_completion_commit_deferred_total counter$/mu);
+  assert.match(output, /^deepsonar_completion_commit_deferred_total\{reason="blocking_effect"\} 1$/mu);
+  assert.match(output, /^deepsonar_completion_commit_deferred_total\{reason="handler_delivery_failed"\} 1$/mu);
+});
