@@ -1,4 +1,4 @@
-import { getLocalToken } from "./api";
+import { authFetch } from "./auth-session";
 
 export interface TrafficPathEvidence {
   target_host: string | null;
@@ -429,12 +429,11 @@ export function buildTrafficListEndpoint(
 }
 
 async function trafficFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const token = getLocalToken();
   const headers: Record<string, string> = {
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...(init?.body ? { "Content-Type": "application/json" } : {}),
+    ...(init?.headers as Record<string, string> | undefined),
   };
-  const res = await fetch(`/api${path}`, { ...init, headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) } });
+  const res = await authFetch(path, { ...init, headers });
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
