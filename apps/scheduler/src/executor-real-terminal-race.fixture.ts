@@ -20,6 +20,10 @@ export const rootId = randomUUID();
 const operations = ["mark_job_done", "request_human", "submit_plan", "submit_hub_decision", "publish_shared_asset", "list_shared_assets"];
 const snapshot = {
   name: "audit", role_kind: "role", agent_cli: "pi",
+  model: undefined as string | undefined,
+  credential_id: undefined as string | undefined,
+  credential_provider: undefined as string | undefined,
+  settings_config_json: undefined as Record<string, unknown> | undefined,
   model_budget: undefined as import("@deepsonar/shared-types").ModelTokenBudget | undefined,
   agent_runtime: runtime.freezeAgentCliRuntime(runtime.AGENT_CLI_RUNTIME_ADAPTERS.pi),
   platform_tools: operations, network_policy: { allow_egress: false },
@@ -45,13 +49,38 @@ let publishedInputs: Array<Parameters<typeof import("./domains/shared-assets/ind
 let workspaceReads = 0;
 let frozenResourceFiles: Record<string, Buffer> = {};
 let runtimeControlSkills = "";
+let completionBlockerFixture: { effectCount?: number; recoveryRow?: Record<string, unknown> | null } = {};
 const fakeSql = Object.assign(async (strings: TemplateStringsArray, ...values: unknown[]) => {
   const query = strings.join("?").replace(/\s+/g, " ").trim();
   if (query === "SELECT * FROM job_continuations WHERE target_job_id=?") {
     assert.deepEqual(values, [jobId]);
     return [];
   }
+  if (query.includes("FROM human_requests")) return []; // This fixture has no durable continuation checkpoint.
   if (query.startsWith("SELECT * FROM jobs")) return [job];
+  if (query.startsWith("SELECT * FROM credentials WHERE id =")) {
+    return [{ id: snapshot.credential_id, status: "active", provider: snapshot.credential_provider ?? "openai" }];
+  }
+  if (query.includes("SELECT id,project_id,status,lease_expires_at")) {
+    return [{ id: jobId, project_id: projectId, status: "running", leased: true, within_time: true }];
+  }
+  if (query.startsWith("SELECT id,status,cancel_requested FROM job_attempts")) {
+    return [{ id: attemptId, status: "active", cancel_requested: false }];
+  }
+  if (query.includes("COALESCE(budget_owner_job_id,id) AS root")) return [{ root: jobId }];
+  if (query.includes("SELECT id FROM jobs WHERE id=")) return [{ id: jobId }];
+  if (query.includes("FROM job_continuations")) return [];
+  if (query.includes("AS revision")) return [{ count: 0, revision: null }];
+  if (query.includes("payload_json->>'subtype'=") && query.includes("payload_json->>'kind'='state'")) {
+    return completionBlockerFixture.recoveryRow ? [completionBlockerFixture.recoveryRow] : [];
+  }
+  if (query.includes("payload_json->>'subtype'=") && query.includes("payload_json->>'kind'='wake'")) {
+    return [{ count: 0 }];
+  }
+  if (query.includes("SELECT COUNT(*)::int AS count FROM job_attempt_effects")) {
+    return [{ count: completionBlockerFixture.effectCount ?? 0 }];
+  }
+  if (query.includes("COALESCE(e.status='unknown'")) return [];
   if (query === "SELECT c.target_json FROM jobs j JOIN canvases c ON c.id = j.canvas_id AND c.project_id = j.project_id WHERE j.id = ? AND j.canvas_id = ? AND c.id = ?") {
     assert.deepEqual(values, [jobId, canvasId, canvasId]);
     return [{ target_json: { effective_finding_protocol: DEFAULT_FINDING_PROTOCOL } }];
@@ -61,7 +90,8 @@ const fakeSql = Object.assign(async (strings: TemplateStringsArray, ...values: u
   if (query.startsWith("SELECT j.id FROM jobs j JOIN job_attempts")) { assert.deepEqual(values, [jobId, attemptId]); return [{ id: jobId }]; }
   if (query.includes("AS artifacts")) return [{ artifacts: "0", findings: "0", facts: "0", unattributed_job_artifacts: "0" }];
   if (query.startsWith("SELECT event_id,payload_json FROM events")) return [];
-  if (query.startsWith("SELECT 1 FROM events") || query.startsWith("SELECT payload_json FROM events")) return [];
+  if (query.startsWith("SELECT 1 FROM events") || query.startsWith("SELECT payload_json FROM events")
+    || query.startsWith("SELECT event_id,type FROM events")) return [];
   if (query.startsWith("SELECT a.id FROM job_attempts a JOIN jobs j")) {
     assert.deepEqual(values, [attemptId, jobId, "offline-sandbox"]);
     assert.match(query, /a\.status='active' AND a\.cancel_requested=false/);
@@ -86,7 +116,10 @@ const fakeSql = Object.assign(async (strings: TemplateStringsArray, ...values: u
       }));
   }
   throw new Error(`Unexpected executor database access: ${query}`);
-}, { json: (value: unknown) => value });
+}, {
+  json: (value: unknown) => value,
+  begin: async (callback: (tx: unknown) => Promise<unknown>) => callback(fakeSql),
+});
 mock.module(new URL("./db.js", import.meta.url), { namedExports: { ...database, sql: fakeSql } });
 const runtimeModule = await import("./runtime.js");
 const host = {
@@ -135,6 +168,10 @@ mock.module(new URL("./domains/platform-api/tokens.js", import.meta.url), { name
     assert.equal(actualJob, jobId); assert.equal(token, "offline-capability");
     return { jobId, projectId, canvasId, tokenId: "offline-token", operationIds: operations };
   },
+} });
+const gateway = await import("./gateway.js");
+mock.module(new URL("./gateway.js", import.meta.url), { namedExports: { ...gateway,
+  mintJobToken: async () => ({ id: "offline-gateway-token-id", plaintext: "offline-gateway-token" }),
 } });
 const graph = await import("./graph.js");
 mock.module(new URL("./graph.js", import.meta.url), { namedExports: { ...graph,
@@ -228,14 +265,24 @@ export async function sharedAssetControlApp() {
   const app = Fastify(); registerPlatformControlRoutes(app);
   return { app, clearCache: clearPlatformApiIdempotencyCache };
 }
+export function setCompletionBlockerFixture(options: { effectCount?: number; recoveryRow?: Record<string, unknown> | null }) {
+  completionBlockerFixture = options;
+}
 export async function runExecutor(act: (runnerOptions: Parameters<typeof runtime.runRealAgent>[1]) => Promise<void | RealAgentResult>, roleKind = "role", skipRunnerDispose = false,
   agentCli: "pi" | "dsh" = "pi", modelBudget?: import("@deepsonar/shared-types").ModelTokenBudget,
   resources: { assets: Array<Record<string, unknown>>; files: Record<string, Buffer> } = { assets: [], files: {} }) {
   omitRunnerDispose = skipRunnerDispose;
   snapshot.role_kind = roleKind;
   snapshot.agent_cli = agentCli; snapshot.agent_runtime = runtime.freezeAgentCliRuntime(runtime.AGENT_CLI_RUNTIME_ADAPTERS[agentCli]);
+  snapshot.model = agentCli === "dsh" ? "smoke" : undefined;
+  snapshot.credential_id = agentCli === "dsh" ? "00000000-0000-4000-8000-000000000999" : undefined;
+  snapshot.credential_provider = agentCli === "dsh" ? "openai" : undefined;
+  snapshot.settings_config_json = agentCli === "dsh"
+    ? runtime.defaultDshPiAiSettings({ route: "openai", protocol: "openai-completions", baseURL: "http://127.0.0.1:1", model: "smoke" })
+    : undefined;
   snapshot.model_budget = modelBudget; recoveryGuard = undefined; runtimeBudget = undefined;
   snapshot.shared_assets = resources.assets; frozenResourceFiles = resources.files; runtimeControlSkills = "";
+  completionBlockerFixture = {};
   publication = {}; publishedInputs = []; workspaceReads = 0;
   events = []; diagnosticRows = []; runnerCalls = 0; bundleCalls = 0; preflight = async () => {}; gate = undefined; scenario = act;
   const token = "offline-capability";
