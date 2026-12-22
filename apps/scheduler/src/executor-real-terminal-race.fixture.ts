@@ -4,6 +4,7 @@ import { mock } from "node:test";
 import type { PlatformRuntimeHandlerContext } from "./domains/platform-api/registry.js";
 import type { EventEnvelopeInput } from "@deepsonar/shared-types";
 import type { RealAgentResult } from "@deepsonar/runtime-sandbox";
+import { isActiveInflightPendingEffect } from "./domains/job-attempt/active-inflight-effect.js";
 
 // Only transport/storage boundaries are replaced. executeReal and the registry
 // retain their production semantic state, validation and terminal selection.
@@ -49,7 +50,20 @@ let publishedInputs: Array<Parameters<typeof import("./domains/shared-assets/ind
 let workspaceReads = 0;
 let frozenResourceFiles: Record<string, Buffer> = {};
 let runtimeControlSkills = "";
-let completionBlockerFixture: { effectCount?: number; recoveryRow?: Record<string, unknown> | null } = {};
+type FixtureEffectRow = {
+  effect_kind: string;
+  status: "effect_pending" | "unknown" | "settled";
+  attempt_id?: string;
+  settlement_status?: string | null;
+  total_tokens?: number | null;
+  repair_receipt_ref?: string | null;
+};
+let completionBlockerFixture: {
+  effectCount?: number;
+  effects?: FixtureEffectRow[];
+  rejectedReceipt?: { event_id: string; payload_json: Record<string, unknown> } | null;
+  recoveryRow?: Record<string, unknown> | null;
+} = {};
 const fakeSql = Object.assign(async (strings: TemplateStringsArray, ...values: unknown[]) => {
   const query = strings.join("?").replace(/\s+/g, " ").trim();
   if (query === "SELECT * FROM job_continuations WHERE target_job_id=?") {
@@ -70,14 +84,50 @@ const fakeSql = Object.assign(async (strings: TemplateStringsArray, ...values: u
   if (query.includes("COALESCE(budget_owner_job_id,id) AS root")) return [{ root: jobId }];
   if (query.includes("SELECT id FROM jobs WHERE id=")) return [{ id: jobId }];
   if (query.includes("FROM job_continuations")) return [];
-  if (query.includes("AS revision")) return [{ count: 0, revision: null }];
+  if (query.includes("AS revision")) {
+    return [{
+      count: completionBlockerFixture.rejectedReceipt ? 1 : 0,
+      revision: completionBlockerFixture.rejectedReceipt ? 0 : null,
+    }];
+  }
+  if (query.includes("payload_json->>'status'='rejected'")) {
+    return completionBlockerFixture.rejectedReceipt ? [completionBlockerFixture.rejectedReceipt] : [];
+  }
+  if (query.includes("FROM job_attempt_effects e JOIN jobs j")) {
+    const receiptRef = completionBlockerFixture.rejectedReceipt?.event_id;
+    return (completionBlockerFixture.effects ?? [])
+      .filter((row) => row.effect_kind === "gateway_model_request" && receiptRef && row.repair_receipt_ref === receiptRef)
+      .map((row) => ({
+        status: row.status,
+        settlement_status: row.settlement_status ?? null,
+        total_tokens: row.total_tokens ?? null,
+      }));
+  }
   if (query.includes("payload_json->>'subtype'=") && query.includes("payload_json->>'kind'='state'")) {
     return completionBlockerFixture.recoveryRow ? [completionBlockerFixture.recoveryRow] : [];
   }
   if (query.includes("payload_json->>'subtype'=") && query.includes("payload_json->>'kind'='wake'")) {
     return [{ count: 0 }];
   }
+  if (query.includes("payload_json->>'subtype'='repair_generation'")) {
+    return [];
+  }
   if (query.includes("SELECT COUNT(*)::int AS count FROM job_attempt_effects")) {
+    if (completionBlockerFixture.effects) {
+      const blockingCount = completionBlockerFixture.effects.filter((row) =>
+        row.status === "unknown"
+        || (row.status === "effect_pending" && !isActiveInflightPendingEffect({
+          jobStatus: "running",
+          attemptStatus: "active",
+          attemptCancelRequested: false,
+          effectStatus: row.status,
+          effectKind: row.effect_kind,
+          effectAttemptId: row.attempt_id ?? attemptId,
+          attemptId,
+        })),
+      ).length;
+      return [{ count: blockingCount }];
+    }
     return [{ count: completionBlockerFixture.effectCount ?? 0 }];
   }
   if (query.includes("COALESCE(e.status='unknown'")) return [];
@@ -266,7 +316,12 @@ export async function sharedAssetControlApp() {
   const app = Fastify(); registerPlatformControlRoutes(app);
   return { app, clearCache: clearPlatformApiIdempotencyCache };
 }
-export function setCompletionBlockerFixture(options: { effectCount?: number; recoveryRow?: Record<string, unknown> | null }) {
+export function setCompletionBlockerFixture(options: {
+  effectCount?: number;
+  effects?: FixtureEffectRow[];
+  rejectedReceipt?: { event_id: string; payload_json: Record<string, unknown> } | null;
+  recoveryRow?: Record<string, unknown> | null;
+}) {
   completionBlockerFixture = options;
 }
 export async function runExecutor(act: (runnerOptions: Parameters<typeof runtime.runRealAgent>[1]) => Promise<void | RealAgentResult>, roleKind = "role", skipRunnerDispose = false,

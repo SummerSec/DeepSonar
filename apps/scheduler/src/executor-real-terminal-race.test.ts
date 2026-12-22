@@ -1322,4 +1322,105 @@ for (const agentCli of ["pi", "dsh"] as const) {
     assert.equal(terminalBundleCalls(), 1);
     assert.deepEqual(terminals.map((event) => event.type), ["done"]);
   });
+
+  test(`#1750 / #1758 executeReal + runRealAgent (${agentCli}): 仅有活动在途 gateway_model_request 时不误停催促，落账结算后正常补交完成`, async () => {
+    const receiptId = randomUUID();
+    const rejectedReceipt = {
+      event_id: receiptId,
+      payload_json: {
+        attempt_id: attemptId,
+        repair_token_limit: 0,
+        execution_deadline: new Date(Date.now() + 60_000).toISOString(),
+      },
+    };
+    const fake = createSyntheticTextTurnHost(agentCli, async (turn) => {
+      if (turn === 2) {
+        // 催促送达后该在途模型请求完成落账，Agent 补交合法 mark_job_done。
+        setCompletionBlockerFixture({
+          rejectedReceipt,
+          effects: [{
+            effect_kind: "gateway_model_request",
+            status: "settled",
+            attempt_id: attemptId,
+            settlement_status: "settled",
+            total_tokens: 120,
+            repair_receipt_ref: receiptId,
+          }],
+        });
+        await call("mark_job_done", done);
+      }
+    });
+    const terminals = await runExecutor(async (runnerOptions) => {
+      // 第 1 轮文本收尾瞬间仅存在当前活动未取消 Attempt 的在途 gateway_model_request（含修复窗口 pending）。
+      setCompletionBlockerFixture({
+        rejectedReceipt,
+        effects: [{
+          effect_kind: "gateway_model_request",
+          status: "effect_pending",
+          attempt_id: attemptId,
+          settlement_status: null,
+          total_tokens: null,
+          repair_receipt_ref: receiptId,
+        }],
+      });
+      return runProductionRealAgent(fake.host, {
+        provider: agentCli,
+        env: {},
+        input: "synthetic-1750-1758-inflight-then-settled",
+        ...(agentCli === "dsh" ? { dshProvider: runnerOptions.dshProvider, contextIdentity: runnerOptions.contextIdentity } : {}),
+        completionGate: runnerOptions.completionGate,
+        completionNudgeDecision: runnerOptions.completionNudgeDecision,
+        recoveryGuard: runnerOptions.recoveryGuard,
+        nudgeMessage: runnerOptions.nudgeMessage,
+        onEvent: runnerOptions.onEvent,
+      });
+    }, "role", false, agentCli);
+    assert.equal(fake.prompts.length, 2, "仅有活动在途 gateway_model_request 时不得误停催促而漏掉正常补交机会");
+    assert.equal(fake.getStats().starts, 1);
+    assert.equal(runtimeDiagnosticEvidence().some((row) => row.code === "COMPLETION_NUDGE_SKIPPED"), false);
+    assert.equal(terminalBundleCalls(), 1);
+    assert.deepEqual(terminals.map((event) => event.type), ["done"]);
+  });
+
+  for (const [label, blockerEffect] of [
+    ["unknown 外部效果", { effect_kind: "gateway_model_request", status: "unknown" as const, attempt_id: attemptId }],
+    ["非豁免在途 shared_asset_deliver", { effect_kind: "shared_asset_deliver", status: "effect_pending" as const, attempt_id: attemptId }],
+    ["历史 Attempt 在途 gateway_model_request", { effect_kind: "gateway_model_request", status: "effect_pending" as const, attempt_id: randomUUID() }],
+  ] as const) {
+    test(`#1750 / #1758 executeReal + runRealAgent (${agentCli}): 同时存在${label}时仍停止催促并保持完成门 fail-closed`, async () => {
+      const fake = createSyntheticTextTurnHost(agentCli, () => {});
+      await assert.rejects(
+        runExecutor(async (runnerOptions) => {
+          setCompletionBlockerFixture({
+            effects: [
+              { effect_kind: "gateway_model_request", status: "effect_pending", attempt_id: attemptId },
+              blockerEffect,
+            ],
+          });
+          return runProductionRealAgent(fake.host, {
+            provider: agentCli,
+            env: {},
+            input: `synthetic-1750-1758-real-blocker-${label}`,
+            ...(agentCli === "dsh" ? { dshProvider: runnerOptions.dshProvider, contextIdentity: runnerOptions.contextIdentity } : {}),
+            completionGate: runnerOptions.completionGate,
+            completionNudgeDecision: runnerOptions.completionNudgeDecision,
+            recoveryGuard: runnerOptions.recoveryGuard,
+            nudgeMessage: runnerOptions.nudgeMessage,
+            onEvent: runnerOptions.onEvent,
+          });
+        }, "role", false, agentCli),
+        /AGENT_COMPLETION_UNOBSERVED/u,
+      );
+      assert.equal(fake.prompts.length, 1, "存在真正阻塞外部效果时不得发送完成催促");
+      assert.equal(fake.getStats().starts, 1, "不得恢复或重启会话");
+      if (agentCli === "dsh") assert.equal(fake.getStats().shutdowns, 1);
+      const skipped = runtimeDiagnosticEvidence().filter((row) => row.code === "COMPLETION_NUDGE_SKIPPED");
+      assert.equal(skipped.length, 1);
+      assert.equal(skipped[0]?.reason, "unknown_external_effect");
+      assert.equal(skipped[0]?.completion_nudges_used, 0);
+      assert.equal(skipped[0]?.nudges_left, 3);
+      assert.equal(terminalBundleCalls(), 0, "不得放宽完成门或自动 succeeded");
+      assert.deepEqual(terminalEvents(), []);
+    });
+  }
 }
