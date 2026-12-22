@@ -27,6 +27,7 @@ import { expandModules } from "./skill-sources.js";
 import { platformToolGuide, PLATFORM_CONTROL_CALLING_RULES } from "./platform-tools.js";
 import { createCompletionFailureDiagnostics, readCompletionFailureDiagnostic } from "./completion-failure-diagnostic.js";
 import { completionInputDigest, completionReceiptId } from "./domains/event-ingestion/completion-receipt.js";
+import { completionRecoveryIdentity } from "./domains/job-attempt/recovery.js";
 import { PlatformRuntimeHandlerError } from "./domains/platform-api/registry.js";
 
 const findingId = "00000000-0000-4000-8000-000000000011";
@@ -161,6 +162,80 @@ test("#1498 completion diagnostic missingCompletionError distinguishes unobserve
   assert.match(forged.message, /Scheduler 未能核验完成回执状态/);
   assert.match(forged.message, /completion_state=unknown/);
   assert.doesNotMatch(forged.message, /receipt_event=|已接受完成回执|已收到完成提交但已拒绝/);
+});
+
+test("#1749 / #1751 completion diagnostic projects verified completion_recovery and isolates optional tool rejections", async () => {
+  const recoveryRef = completionRecoveryIdentity(diagnosticInput.jobId, diagnosticInput.attemptId);
+  const receiptEventId = completionReceiptId(diagnosticInput.jobId, diagnosticKey);
+  const snapshotDigest = completionInputDigest(diagnosticInput.snapshot);
+  const effectRef = "00000000-0000-4000-8000-000000000199";
+  const db = (async (strings: TemplateStringsArray) => {
+    const query = strings.join("?").replace(/\s+/g, " ").trim();
+    assert.match(query, /^SELECT /);
+    if (query.startsWith("SELECT j.id")) return [{ id: diagnosticInput.jobId }];
+    if (query.includes("AS artifacts")) return [{ artifacts: "1", findings: "1", facts: "2", unattributed_job_artifacts: "0" }];
+    if (query.startsWith("SELECT event_id,payload_json")) {
+      return [{
+        event_id: receiptEventId,
+        payload_json: {
+          v: 1, operation: "mark_job_done", idempotency_key: diagnosticKey, proposal_revision: 0,
+          attempt_id: diagnosticInput.attemptId, snapshot_digest: snapshotDigest, status: "rejected",
+          recovery_ref: recoveryRef,
+          result: { statusCode: 409, body: { accepted: false, error_code: "COMPLETION_EFFECT_UNKNOWN" } },
+        },
+      }];
+    }
+    if (query.startsWith("SELECT payload_json,job_seq")) {
+      return [{
+        job_seq: 5,
+        payload_json: {
+          v: 1, authority: "scheduler", subtype: "completion_recovery", kind: "state",
+          recovery_ref: recoveryRef, target_job_id: diagnosticInput.jobId, target_attempt_id: diagnosticInput.attemptId,
+          project_id: findingId, canvas_id: "canvas-diag", snapshot_sha256: snapshotDigest,
+          recovery_revision: 5, evidence_sha256: "a".repeat(64), status: "needed",
+          code: "COMPLETION_EFFECT_UNKNOWN", receipt_ref: receiptEventId,
+          first_observed_at: "2026-12-22T09:00:00.000Z", deadline: "2026-12-22T10:00:00.000Z",
+          wake_limit: 3, wakes_used: 0, blocking: { unknown: 1, pending: 0 },
+          effects: [{ effect_ref: effectRef, effect_kind: "gateway_model_request", status: "unknown" }],
+          truncated: false, remaining: 0,
+        },
+      }];
+    }
+    assert.fail(`unexpected diagnostic query: ${query}`);
+  }) as unknown as Parameters<typeof readCompletionFailureDiagnostic>[1];
+
+  const rows: Record<string, unknown>[] = [];
+  const recorder = createCompletionFailureDiagnostics({
+    ...diagnosticInput,
+    database: db,
+    writer: { async appendNormalized(row) { rows.push(row); return rows.length; } },
+  });
+  const knowledgeHandler = recorder.wrapControlHandler(async () => {
+    throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "scope denied", {
+      statusCode: 409, errorCode: "KNOWLEDGE_SCOPE_DENIED", retryable: false,
+    });
+  });
+  await assert.rejects(knowledgeHandler({
+    jobId: diagnosticInput.jobId, projectId: findingId, canvasId: "canvas-diag",
+    operationId: "submit_task_knowledge_suggestion", input: {}, eventId: diagnosticKey,
+    tokenId: "token-1", idempotencyKey: diagnosticKey,
+  }));
+  await recorder.capture({ phase: "completion_missing", host_done_observed: false });
+
+  assert.equal(rows[0].next_action, "wait_for_governed_completion_recovery");
+  assert.equal(rows[0].last_host_rejection, null);
+  assert.equal((rows[0].optional_tool_rejection as { operation?: string; code?: string }).operation, "submit_task_knowledge_suggestion");
+  assert.equal((rows[0].optional_tool_rejection as { operation?: string; code?: string }).code, "KNOWLEDGE_SCOPE_DENIED");
+  assert.deepEqual((rows[0].completion_recovery as { effects?: unknown }).effects, [
+    { effect_kind: "gateway_model_request", status: "unknown" },
+  ]);
+  const blocker = recorder.platformCompletionBlocker();
+  assert.equal(blocker?.status, "needed");
+  assert.equal(blocker?.recoveryRef, recoveryRef);
+  const err = recorder.missingCompletionError();
+  assert.equal((err as Error & { code?: string }).code, "PLATFORM_COMPLETION_BLOCKED");
+  assert.match(err.message, /^PLATFORM_COMPLETION_BLOCKED:/);
+  assert.doesNotMatch(err.message, /AGENT_COMPLETION_UNOBSERVED|KNOWLEDGE_SCOPE_DENIED|submit_task_knowledge_suggestion/);
 });
 
 test("payload_file expansion uses the semantic byte ceiling and returns stable retryable input errors", async () => {
