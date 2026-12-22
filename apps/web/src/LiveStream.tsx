@@ -1,6 +1,7 @@
 import { Funnel, TextAlignLeft, X } from "@phosphor-icons/react";
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, type CanvasHumanMessage, type StreamPage } from "./api";
+import { reverifyActiveUserSession } from "./auth-session";
 import { SlidingTabPill, ThinkingPill } from "./components/interactions/ActionPrimitives";
 import {
   classifyWsTicketFailure,
@@ -476,7 +477,10 @@ export function LiveStream({
           const terminal = event.code === 4400 || event.code === 4410 || event.code === 4401 || event.code === 4403 || event.code === 4404 || event.code === 4409 || event.code === 4415;
           if (event.code === 4400) setStatus("实时流游标 INVALID_CURSOR，请刷新归档");
           else if (event.code === 4410) setStatus("实时流游标 CURSOR_GAP，请刷新归档");
-          else if (event.code === 4401) setStatus("实时流鉴权失败，请重新登录");
+          else if (event.code === 4401) {
+            setStatus("实时流鉴权失败，请重新登录");
+            void reverifyActiveUserSession();
+          }
           else if (event.code === 4404) setStatus("Job 不存在，无法读取实时流");
           else if (event.code === 4415) setStatus("本副本看不到已确认的过程证据（未共享 BLOB_DIR，或 Job 在其他 Scheduler）");
           else if (event.code === 1013) setStatus("实时流背压，正在通过 HTTP 补齐…");
