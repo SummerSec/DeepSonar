@@ -5,6 +5,7 @@ import {
   isValidRetirementEffectiveAt,
   KNOWLEDGE_RETIRE_BOUNDS,
 } from "./domains/project-knowledge/eligibility.js";
+import { TRAFFIC_AUDIT_RETENTION_BOUNDS } from "./domains/traffic-audit/contract.js";
 import { RUNTIME_KNOB_BOUNDS } from "./runtime-knobs.js";
 export const LEFTOVER_RULE_ALIAS_KEYS = ["autoVerifySeverities", "hubWaitSeverities", "AUTO_VERIFY_SEVERITIES"] as const;
 const RULE_CONCURRENCY_KEYS = new Set(["maxGlobalJobs", "maxJobsPerProject", "maxConcurrentProvisioning"]);
@@ -32,6 +33,7 @@ const GLOBAL_ONLY_RULE_KEYS = new Set([
   "knowledge_retirement_negative_tasks",
   "knowledge_retirement_idle_days",
   "knowledge_retirement_grace_days",
+  "traffic_audit_retention_days",
 ]);
 const CLI_CONCURRENCY_KEYS = new Set(["pi", "dsh"]);
 const RulesPatch = z.record(z.string(), z.unknown()).superRefine((rules, ctx) => {
@@ -134,6 +136,17 @@ const RulesPatch = z.record(z.string(), z.unknown()).superRefine((rules, ctx) =>
         code: "custom",
         path: [key],
         message: `${key} 必须是 null（默认 ${bound.default}）或 ${bound.min}-${bound.max} 的整数`,
+      });
+    }
+  }
+  if (Object.hasOwn(rules, "traffic_audit_retention_days")) {
+    const value = rules.traffic_audit_retention_days;
+    const bound = TRAFFIC_AUDIT_RETENTION_BOUNDS;
+    if (value !== null && (typeof value !== "number" || !Number.isInteger(value) || value < bound.min || value > bound.max)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["traffic_audit_retention_days"],
+        message: `traffic_audit_retention_days 必须是 null（默认 ${bound.default}）或 ${bound.min}-${bound.max} 的整数`,
       });
     }
   }
