@@ -15,8 +15,6 @@ export interface TrafficAuditProvisionConfig {
   enabled: boolean;
   /** Explicit TLS decryption consent; registering scope alone keeps this false. */
   allowTlsDecryption: boolean;
-  /** Hard byte ceiling for captured raw evidence in this Attempt. */
-  maxBytes: number;
   /** Optional platform control / gateway hostnames used to classify traffic. */
   platformHosts?: string[];
   agentInstanceId?: string | null;

@@ -1450,7 +1450,7 @@ test("#1484 mapOpenSandboxCreateInput wires passive mitmproxy only when egress a
     ...base,
     network: "restricted",
     gatewayUpstreamUrl: "http://127.0.0.1:3100/gateway",
-    trafficAudit: { enabled: true, allowTlsDecryption: true, maxBytes: 4096 },
+    trafficAudit: { enabled: true, allowTlsDecryption: true },
   });
   assert.equal(restricted.env.OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT, undefined);
   assert.equal(restricted.env.OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE, undefined);
@@ -1485,7 +1485,7 @@ test("#1484 mapOpenSandboxCreateInput wires passive mitmproxy only when egress a
   const scopeOnly = mapOpenSandboxCreateInput({
     ...base,
     network: "egress",
-    trafficAudit: { enabled: true, allowTlsDecryption: false, maxBytes: 8192, agentInstanceId: "hub-1", agentRole: "hub" },
+    trafficAudit: { enabled: true, allowTlsDecryption: false, agentInstanceId: "hub-1", agentRole: "hub" },
   });
   assert.equal(scopeOnly.metadata["deepsonar.traffic_audit"], "enabled");
   assert.equal(scopeOnly.metadata["deepsonar.traffic_decrypt"], "false");
@@ -1503,7 +1503,6 @@ test("#1484 mapOpenSandboxCreateInput wires passive mitmproxy only when egress a
     trafficAudit: {
       enabled: true,
       allowTlsDecryption: true,
-      maxBytes: 16384,
       platformHosts: ["scheduler.internal", "deepsonar-gateway-proxy"],
       agentInstanceId: "worker-sub-1",
       agentRole: "audit",
@@ -1543,7 +1542,6 @@ test("#1546 Phase 2 delivers sidecar-only 0600 ingest config via stdin and never
     trafficAudit: {
       enabled: true,
       allowTlsDecryption: true,
-      maxBytes: 32768,
       platformHosts: ["deepsonar-gateway-proxy"],
       agentInstanceId: "audit:11111111:22222222",
       agentRole: "audit",
@@ -1559,7 +1557,6 @@ test("#1546 Phase 2 delivers sidecar-only 0600 ingest config via stdin and never
     trafficAudit: {
       enabled: true,
       allowTlsDecryption: false,
-      maxBytes: 32768,
       platformHosts: ["deepsonar-gateway-proxy"],
       agentInstanceId: "audit:11111111:22222222",
       agentRole: "audit",
@@ -1682,7 +1679,6 @@ test("#1546 Phase 2 delivers sidecar-only 0600 ingest config via stdin and never
       trafficAudit: {
         enabled: true,
         allowTlsDecryption: true,
-        maxBytes: 32768,
         ingestUrl,
         ingestToken: secretToken,
       },
@@ -1715,7 +1711,6 @@ test("#1567 mapOpenSandboxCreateInput sanitizes OpenSandbox 1.3.0 metadata label
     trafficAudit: {
       enabled: true,
       allowTlsDecryption: true,
-      maxBytes: 67108864,
       agentInstanceId: "hub_reason:90f98d01:c8f29a30",
       agentRole: "hub_reason:custom/role_" + "x".repeat(70),
     },
@@ -1736,7 +1731,6 @@ test("#1567 mapOpenSandboxCreateInput sanitizes OpenSandbox 1.3.0 metadata label
     trafficAudit: {
       enabled: true,
       allowTlsDecryption: true,
-      maxBytes: 67108864,
       agentInstanceId: "中文角色:90f98d01:c8f29a30",
       agentRole: "中文安全审计角色",
     },

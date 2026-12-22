@@ -53,37 +53,31 @@ export function readableVersionSources(db: KnowledgeDb, keysText: string) {
   return db`NOT EXISTS (
       SELECT 1
       FROM jsonb_array_elements(CASE WHEN jsonb_typeof(v.sources_json) = 'array' THEN v.sources_json ELSE '[]'::jsonb END) AS s
-      LEFT JOIN LATERAL (
+      CROSS JOIN LATERAL (
+        SELECT
+          CASE WHEN (s->>'ref') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            THEN (s->>'ref')::uuid END AS ref_uuid,
+          CASE WHEN (s->>'job_id') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            THEN (s->>'job_id')::uuid END AS job_uuid
+      ) parsed
+      LEFT JOIN artifact_evidence ev ON s->>'kind' = 'evidence' AND parsed.ref_uuid IS NOT NULL AND ev.id = parsed.ref_uuid
+      LEFT JOIN artifacts ar ON ar.id = ev.artifact_id
+      LEFT JOIN canvas_nodes cn ON s->>'kind' = 'fact' AND parsed.ref_uuid IS NOT NULL AND cn.id = parsed.ref_uuid
+      LEFT JOIN canvases c ON c.id = cn.canvas_id
+      LEFT JOIN jobs j ON s->>'kind' = 'task' AND parsed.job_uuid IS NOT NULL AND j.id = parsed.job_uuid
+      CROSS JOIN LATERAL (
         SELECT
           CASE s->>'kind'
-            WHEN 'evidence' THEN (
-              SELECT ar.project_id FROM artifact_evidence ev JOIN artifacts ar ON ar.id = ev.artifact_id
-              WHERE CASE WHEN (s->>'ref') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN ev.id = (s->>'ref')::uuid END
-            )
-            WHEN 'fact' THEN (
-              SELECT c.project_id FROM canvas_nodes cn JOIN canvases c ON c.id = cn.canvas_id
-              WHERE CASE WHEN (s->>'ref') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN cn.id = (s->>'ref')::uuid END
-            )
-            ELSE (
-              SELECT j.project_id FROM jobs j
-              WHERE CASE WHEN (s->>'job_id') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN j.id = (s->>'job_id')::uuid END
-            )
+            WHEN 'evidence' THEN ar.project_id
+            WHEN 'fact' THEN c.project_id
+            ELSE j.project_id
           END AS owner_project,
           CASE s->>'kind'
-            WHEN 'evidence' THEN (
-              SELECT ar.job_id FROM artifact_evidence ev JOIN artifacts ar ON ar.id = ev.artifact_id
-              WHERE CASE WHEN (s->>'ref') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN ev.id = (s->>'ref')::uuid END
-            )
-            WHEN 'fact' THEN (
-              SELECT cn.job_id FROM canvas_nodes cn
-              WHERE CASE WHEN (s->>'ref') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN cn.id = (s->>'ref')::uuid END
-            )
-            ELSE (
-              SELECT j.id FROM jobs j
-              WHERE CASE WHEN (s->>'job_id') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN j.id = (s->>'job_id')::uuid END
-            )
+            WHEN 'evidence' THEN ar.job_id
+            WHEN 'fact' THEN cn.job_id
+            ELSE j.id
           END AS owner_job
-      ) r ON true
+      ) r
       WHERE s->>'kind' IN ('fact','evidence','task')
         AND (
           r.owner_project IS NULL

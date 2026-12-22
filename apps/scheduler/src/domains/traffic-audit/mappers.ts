@@ -5,8 +5,6 @@ import type {
   BurpStatusClass,
 } from "./burp-filter.js";
 import {
-  DEFAULT_MAX_BYTES_PER_ATTEMPT,
-  DEFAULT_MAX_BYTES_PER_PROJECT,
   DEFAULT_RETENTION_DAYS,
   type CaptureMode,
   type CaptureSessionStatus,
@@ -39,7 +37,6 @@ export interface TrafficCaptureSessionRecord {
   records_captured: number;
   records_dropped: number;
   bytes_captured: number;
-  bytes_limit: number;
   alert_code: string | null;
   alert_message: string | null;
   started_at: string;
@@ -140,6 +137,10 @@ export interface TrafficQueryFilters {
   limit?: number;
   offset?: number;
   cursor?: string;
+  /** 为 false 时跳过高开销聚合 facet 查询（默认 true 以兼容既有调用，懒加载列表传 false 并改调 /facets）。 */
+  includeFacets?: boolean;
+  /** 为 false 时跳过全量 COUNT(*)（游标翻页和懒加载默认可跳过，避免百万行全扫）。 */
+  includeTotal?: boolean;
 }
 
 export type TaskTrafficCaptureState =
@@ -165,39 +166,59 @@ export interface TrafficQueryFacets {
 
 export interface TrafficQueryResult {
   items: TrafficEvidenceSummary[];
-  total: number;
+  /** 当 include_total=false 时为 null（由独立 /facets 接口或调用方按需获取），避免主列表全表 COUNT(*)。 */
+  total: number | null;
   has_more: boolean;
   next_cursor: string | null;
   capture_state: TaskTrafficCaptureState;
   sessions: TrafficCaptureSessionRecord[];
-  facets: TrafficQueryFacets;
+  facets?: TrafficQueryFacets;
   search_window?: TrafficSearchWindowMeta;
 }
 
-export function defaultTrafficAuditPolicy(projectId: string): TrafficAuditPolicy {
+export interface TrafficFacetsResult {
+  total: number;
+  capture_state: TaskTrafficCaptureState;
+  sessions: TrafficCaptureSessionRecord[];
+  facets: TrafficQueryFacets;
+}
+
+export function defaultTrafficAuditPolicy(
+  projectId: string,
+  globalRetentionDays = DEFAULT_RETENTION_DAYS,
+): TrafficAuditPolicy {
   return {
     project_id: projectId,
     enabled: true,
     allow_tls_decryption: true,
     authorized_scope: {},
-    retention_days: DEFAULT_RETENTION_DAYS,
-    max_bytes_per_attempt: DEFAULT_MAX_BYTES_PER_ATTEMPT,
-    max_bytes_per_project: DEFAULT_MAX_BYTES_PER_PROJECT,
+    retention_days: globalRetentionDays,
+    retention_days_override: null,
+    global_retention_days: globalRetentionDays,
+    retention_days_source: "global",
     updated_by: null,
     updated_at: null,
   };
 }
 
-export function mapPolicyRow(projectId: string, row: Record<string, unknown> | undefined): TrafficAuditPolicy {
-  if (!row) return defaultTrafficAuditPolicy(projectId);
+export function mapPolicyRow(
+  projectId: string,
+  row: Record<string, unknown> | undefined,
+  globalRetentionDays = DEFAULT_RETENTION_DAYS,
+): TrafficAuditPolicy {
+  if (!row) return defaultTrafficAuditPolicy(projectId, globalRetentionDays);
+  const rawOverride = row.retention_days;
+  const override = rawOverride === null || rawOverride === undefined ? null : Number(rawOverride);
+  const hasOverride = override !== null && Number.isFinite(override) && override >= 1;
   return {
     project_id: String(row.project_id),
     enabled: Boolean(row.enabled),
     allow_tls_decryption: Boolean(row.allow_tls_decryption),
     authorized_scope: (row.authorized_scope_json ?? {}) as TrafficAuditPolicy["authorized_scope"],
-    retention_days: Number(row.retention_days ?? DEFAULT_RETENTION_DAYS),
-    max_bytes_per_attempt: Number(row.max_bytes_per_attempt ?? DEFAULT_MAX_BYTES_PER_ATTEMPT),
-    max_bytes_per_project: Number(row.max_bytes_per_project ?? DEFAULT_MAX_BYTES_PER_PROJECT),
+    retention_days: hasOverride ? override : globalRetentionDays,
+    retention_days_override: hasOverride ? override : null,
+    global_retention_days: globalRetentionDays,
+    retention_days_source: hasOverride ? "project" : "global",
     updated_by: row.updated_by ? String(row.updated_by) : null,
     updated_at: row.updated_at ? new Date(String(row.updated_at)).toISOString() : null,
   };
@@ -218,7 +239,6 @@ export function mapSessionRow(row: Record<string, unknown>): TrafficCaptureSessi
     records_captured: Number(row.records_captured ?? 0),
     records_dropped: Number(row.records_dropped ?? 0),
     bytes_captured: Number(row.bytes_captured ?? 0),
-    bytes_limit: Number(row.bytes_limit ?? DEFAULT_MAX_BYTES_PER_ATTEMPT),
     alert_code: row.alert_code ? String(row.alert_code) : null,
     alert_message: row.alert_message ? String(row.alert_message) : null,
     started_at: new Date(String(row.started_at)).toISOString(),

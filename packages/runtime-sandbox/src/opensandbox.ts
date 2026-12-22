@@ -355,7 +355,6 @@ export function mapOpenSandboxTrafficAuditConfig(
       },
     };
   }
-  const maxBytes = Math.max(1024, Math.floor(cfg.maxBytes));
   const metadata: Record<string, string> = {
     [OPENSANDBOX_TRAFFIC_AUDIT_META]: "enabled",
     [OPENSANDBOX_TRAFFIC_DECRYPT_META]: decrypt ? "true" : "false",
@@ -370,7 +369,6 @@ export function mapOpenSandboxTrafficAuditConfig(
     DEEPSONAR_TRAFFIC_AUDIT_ENABLED: "1",
     DEEPSONAR_TRAFFIC_AUDIT_JOB_ID: input.jobId,
     DEEPSONAR_TRAFFIC_AUDIT_ATTEMPT_ID: input.attemptId,
-    DEEPSONAR_TRAFFIC_AUDIT_MAX_BYTES: String(maxBytes),
     ...(cfg.agentInstanceId ? { DEEPSONAR_TRAFFIC_AUDIT_AGENT_INSTANCE: cfg.agentInstanceId } : {}),
     ...(cfg.agentRole ? { DEEPSONAR_TRAFFIC_AUDIT_AGENT_ROLE: cfg.agentRole } : {}),
     ...(cfg.platformHosts && cfg.platformHosts.length > 0

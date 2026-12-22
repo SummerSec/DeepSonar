@@ -333,11 +333,12 @@ export const projectKnowledgeApi = {
     params.set("limit", String(input.limit ?? 20));
     return request<Page<KnowledgeItem>>(`${base(projectId)}?${params}`, "GET", undefined, { signal });
   },
-  detail: (projectId: string, itemId: string) => request<KnowledgeDetail>(`${base(projectId)}/${encodeURIComponent(itemId)}`),
-  versions: (projectId: string, itemId: string, offset: number) =>
-    request<Page<KnowledgeVersion>>(`${base(projectId)}/${encodeURIComponent(itemId)}/versions?offset=${offset}&limit=50`),
-  version: (projectId: string, itemId: string, versionId: string) =>
-    request<KnowledgeVersionDetail>(`${base(projectId)}/${encodeURIComponent(itemId)}/versions/${encodeURIComponent(versionId)}`),
+  detail: (projectId: string, itemId: string, signal?: AbortSignal) =>
+    request<KnowledgeDetail>(`${base(projectId)}/${encodeURIComponent(itemId)}`, "GET", undefined, { signal }),
+  versions: (projectId: string, itemId: string, offset: number, signal?: AbortSignal) =>
+    request<Page<KnowledgeVersion>>(`${base(projectId)}/${encodeURIComponent(itemId)}/versions?offset=${offset}&limit=50`, "GET", undefined, { signal }),
+  version: (projectId: string, itemId: string, versionId: string, signal?: AbortSignal) =>
+    request<KnowledgeVersionDetail>(`${base(projectId)}/${encodeURIComponent(itemId)}/versions/${encodeURIComponent(versionId)}`, "GET", undefined, { signal }),
   versionFeedback: (
     projectId: string,
     itemId: string,

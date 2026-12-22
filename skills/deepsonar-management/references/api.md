@@ -551,16 +551,20 @@ AgentPack（`deepsonar.agentpack/v1`）是 Web 本地导入/安装格式；当�
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
-| GET | /projects/:id/traffic-audit-policy | projects:read | 读取项目流量审计策略：启用开关、显式 TLS 解密授权（无策略行 fail-closed 默认关闭，开启后受 `allow_egress` 约束）、授权范围、保留天数与单次/项目存储上限 |
-| PATCH | /projects/:id/traffic-audit-policy | projects:write | 更新项目流量审计策略；仅登记范围不自动开启 TLS 解密，关闭审计时同步关闭解密，变更与 `audit_logs` 同事务提交 |
+| GET | /projects/:id/traffic-audit-policy | projects:read | 读取项目流量审计策略：启用开关、TLS 解密开关（无策略行默认开启，仍受 `allow_egress` 约束）、授权范围以及全局/项目两级保留天数（保留期内不设字节配额上限） |
+| PATCH | /projects/:id/traffic-audit-policy | projects:write | 更新项目流量审计策略；支持按项目设置 `retention_days`（`1–3650` 或 `null` 恢复继承全局默认，仅影响新采集记录），关闭审计时同步关闭解密，变更与 `audit_logs` 同事务提交 |
 | GET | /canvases/:id/surface-traffic | tasks:read | 暴露面树只读脱敏目标流量聚合（仅 `traffic_class=target` 与同项目范围，仅消费具显式公开依据的模板且无来源时只返回粗粒度合计与固定方法枚举 `OTHER`，绝不回写 `canvas_coverage_items`） |
-| GET | /canvases/:id/traffic | tasks:read | 任务视角流量证据：汇总本任务及其子 Job，支持 Burp 风格筛选与多位置搜索，返回 `facets` 分面 |
-| GET | /projects/:id/traffic | tasks:read | 项目视角流量证据：仅本项目任务，无权限时不返回列表、计数或详情 |
-| GET | /traffic-audit | tasks:read | 全局视角流量检索：跨项目聚合但不绕过项目权限，支持 `target_ips`、`egress_ips`、`target_hosts` 等多选筛选 |
+| GET | /canvases/:id/traffic | tasks:read | 任务视角流量证据：汇总本任务及其子 Job，支持 Burp 风格筛选、游标分页与 `include_facets=false` / `include_total=false` 快路径 |
+| GET | /canvases/:id/traffic/facets | tasks:read | 任务视角流量分面、采集会话与精确总条数异步查询 |
+| GET | /projects/:id/traffic | tasks:read | 项目视角流量证据：仅本项目任务，无权限时不返回列表、计数或详情，支持游标分页与 `include_facets=false` / `include_total=false` 快路径 |
+| GET | /projects/:id/traffic/facets | tasks:read | 项目视角流量分面、采集会话与精确总条数异步查询 |
+| GET | /traffic-audit | tasks:read | 全局视角流量检索：跨项目聚合但不绕过项目权限，支持多选范围/Burp 筛选与 `include_facets=false` / `include_total=false` 快路径 |
+| GET | /traffic-audit/facets | tasks:read | 全局视角流量分面、采集会话与精确总条数异步查询 |
 | GET | /traffic-audit/:id | tasks:read | 按统一证据 ID 查看详情；任务、项目、全局三入口指向同一条记录 |
-| GET | /traffic-audit/:id/raw | tasks:read | 读取原文；过期返回 `410`（`TRAFFIC_EVIDENCE_EXPIRED`），已删除返回 `410`（`TRAFFIC_EVIDENCE_DELETED`），本副本不可见返回 `409`（`TRAFFIC_BLOB_UNAVAILABLE`） |
-| DELETE | /traffic-audit/:id | projects:write | 删除原文并留存墓碑，请求体必须包含 `reason`，与 `audit_logs` 同事务提交 |
-| POST | /traffic-audit/cleanup | admin | 按保留期清理到期原文并标记 `expired`，写入系统审计日志 |
+| GET | /traffic-audit/:id/raw | tasks:read | 读取原文（外置大正文返回 256 KiB 有界预览并标注 `body_truncated=true`）；过期返回 `410`（`TRAFFIC_EVIDENCE_EXPIRED`），已删除返回 `410`（`TRAFFIC_EVIDENCE_DELETED`），本副本不可见返回 `409`（`TRAFFIC_BLOB_UNAVAILABLE`） |
+| GET | /traffic-audit/:id/download | tasks:read | 按 `?part=envelope\|request\|response` 直接流式下载完整流量证据或外置原始请求/响应正文，与 `/raw` 共用同项目边界 |
+| DELETE | /traffic-audit/:id | projects:write | 删除原文（含未引用外置正文 Blob）并留存墓碑，请求体必须包含 `reason`，与 `audit_logs` 同事务提交 |
+| POST | /traffic-audit/cleanup | admin | 按保留期手动触发物理清理：直接删除到期记录行及不再被引用的主信封与外置正文 Blob，并写入系统审计日志 |
 
 | GET | /ws | tasks:read | Job 实时流 WebSocket；升级入口不在 `/openapi.json` 的 HTTP operation 清单内，必须先 `POST /auth/ws-ticket` 拿一次性 ticket |
 | GET | /terminal-ws | jobs:control | Job 终端 WebSocket（同上）；`purpose=terminal` 的 ticket 需 admin 或 jobs:control |

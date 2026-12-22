@@ -1,4 +1,4 @@
-import { withProvisionTimeout } from "./dispatcher-provision-timeout.js"; import { prepareAttemptTrafficAudit } from "./domains/traffic-audit/provision-hook.js"; import { closeTrafficAuditAttempt } from "./domains/traffic-audit/capture-ingest.js";
+import { withProvisionTimeout } from "./dispatcher-provision-timeout.js"; import { prepareAttemptTrafficAudit } from "./domains/traffic-audit/provision-hook.js"; import { closeTrafficAuditAttempt, drainTrafficAuditAttemptBeforeDestroy } from "./domains/traffic-audit/capture-ingest.js";
 import { adoptUnknownProvisionSandbox } from "./provision-adoption.js";
 import { runPendingWorkerHealthChecks, startWorkerHealthCheckLoop } from "./domains/worker-nodes/health.js";
 import { lockContinuationBudget } from "./domains/job-control/continuation-budget.js";
@@ -1584,6 +1584,9 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     }
   } finally {
     stopLease?.();
+    if (attemptId && handle && !sandboxCleanupHandled) {
+      await drainTrafficAuditAttemptBeforeDestroy(attemptId).catch(() => {});
+    }
     if (handle && !sandboxCleanupHandled) {
       const h = handle;
       await cleanupDispatcherSandbox(sql, runner, { jobId, attemptId, sandboxId: h.sandboxId }).catch((e) => {

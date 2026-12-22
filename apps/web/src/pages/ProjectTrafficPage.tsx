@@ -2,7 +2,11 @@ import { useEffect, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { api } from "../api";
 import { TrafficAuditExplorer } from "../components/TrafficAuditExplorer";
-import { trafficAuditApi, type TrafficAuditPolicyDto } from "../traffic-audit-api";
+import {
+  trafficAuditApi,
+  type TrafficAuditPolicyDto,
+  type TrafficAuditPolicyPatch,
+} from "../traffic-audit-api";
 import { PageHeader } from "../ui";
 
 export function ProjectTrafficPage() {
@@ -12,11 +16,18 @@ export function ProjectTrafficPage() {
   const [allowEgress, setAllowEgress] = useState<boolean | null>(null);
   const [envLabel, setEnvLabel] = useState("");
   const [targetsText, setTargetsText] = useState("");
-  const [retentionDays, setRetentionDays] = useState("30");
-  const [maxAttemptMiB, setMaxAttemptMiB] = useState("64");
+  const [retentionDaysInput, setRetentionDaysInput] = useState("");
   const [policyExpanded, setPolicyExpanded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [policyMsg, setPolicyMsg] = useState<string | null>(null);
+  const [policyErr, setPolicyErr] = useState<string | null>(null);
+
+  const syncPolicyDraft = (p: TrafficAuditPolicyDto) => {
+    setPolicy(p);
+    setEnvLabel(p.authorized_scope?.environment_label ?? "");
+    setTargetsText((p.authorized_scope?.targets ?? []).join(", "));
+    setRetentionDaysInput(p.retention_days_override !== null ? String(p.retention_days_override) : "");
+  };
 
   useEffect(() => {
     if (!projectId) return;
@@ -25,11 +36,7 @@ export function ProjectTrafficPage() {
       .getPolicy(projectId)
       .then((p) => {
         if (cancelled) return;
-        setPolicy(p);
-        setEnvLabel(p.authorized_scope?.environment_label ?? "");
-        setTargetsText((p.authorized_scope?.targets ?? []).join(", "));
-        setRetentionDays(String(p.retention_days));
-        setMaxAttemptMiB(String(Math.max(1, Math.round(p.max_bytes_per_attempt / (1024 * 1024)))));
+        syncPolicyDraft(p);
       })
       .catch(() => {
         if (!cancelled) setPolicy(null);
@@ -49,27 +56,35 @@ export function ProjectTrafficPage() {
 
   if (!projectId) return null;
 
-  const savePolicy = async (patch: Partial<TrafficAuditPolicyDto>) => {
+  const savePolicy = async (patch: TrafficAuditPolicyPatch) => {
     setSaving(true);
     setPolicyMsg(null);
+    setPolicyErr(null);
     try {
       const next = await trafficAuditApi.updatePolicy(projectId, patch);
-      setPolicy(next);
-      setPolicyMsg("已保存，下一 Job 生效");
+      syncPolicyDraft(next);
+      setPolicyMsg("已保存，新采集记录与下一 Job 生效");
     } catch (err) {
-      setPolicyMsg(err instanceof Error ? err.message : String(err));
+      setPolicyErr(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
   };
 
   const saveFullPolicy = async () => {
-    const days = Math.max(1, Math.min(3650, Number(retentionDays) || 30));
-    const attemptBytes = Math.max(1024, (Number(maxAttemptMiB) || 64) * 1024 * 1024);
+    const trimmed = retentionDaysInput.trim();
+    let parsedRetention: number | null = null;
+    if (trimmed !== "") {
+      const num = Number(trimmed);
+      if (!Number.isInteger(num) || num < 1 || num > 3650) {
+        setPolicyErr("项目保留天数须为 1–3650 的整数，或留空继承全局默认");
+        return;
+      }
+      parsedRetention = num;
+    }
     const targets = targetsText.split(",").map((s) => s.trim()).filter(Boolean);
     await savePolicy({
-      retention_days: days,
-      max_bytes_per_attempt: attemptBytes,
+      retention_days: parsedRetention,
       authorized_scope: {
         ...(envLabel.trim() ? { environment_label: envLabel.trim() } : {}),
         targets,
@@ -110,21 +125,24 @@ export function ProjectTrafficPage() {
                   />
                   TLS 解密
                 </label>
-                <span className="ds-pill">保留 {policy.retention_days} 天</span>
-                {policyMsg && <span className="ds-surface-meta text-[var(--accent)]">{policyMsg}</span>}
+                <span className="ds-pill">
+                  保留 {policy.retention_days} 天（{policy.retention_days_source === "project" ? "项目覆盖" : "继承全局"} · 不限大小）
+                </span>
+                {policyMsg && <span role="status" className="ds-surface-meta text-[var(--accent)]">{policyMsg}</span>}
+                {policyErr && <span role="alert" className="ds-field-error">{policyErr}</span>}
               </div>
               <button
                 type="button"
                 onClick={() => setPolicyExpanded((v) => !v)}
                 className="traffic-btn is-compact"
               >
-                {policyExpanded ? "收起配额与范围" : "配额与范围"}
+                {policyExpanded ? "收起保留策略与范围" : "保留策略与范围"}
               </button>
             </div>
 
             {policyExpanded && (
               <div className="ds-surface-body">
-                <div className="ds-grid-4">
+                <div className="ds-grid-3">
                   <label className="ds-field">
                     <span className="ds-field-label">环境标签</span>
                     <input
@@ -144,35 +162,39 @@ export function ProjectTrafficPage() {
                     />
                   </label>
                   <label className="ds-field">
-                    <span className="ds-field-label">保留天数</span>
+                    <span className="ds-field-label">项目保留天数（留空继承全局 {policy.global_retention_days} 天）</span>
                     <input
                       type="number"
                       min={1}
                       max={3650}
-                      value={retentionDays}
-                      onChange={(e) => setRetentionDays(e.target.value)}
+                      placeholder={`继承全局默认（${policy.global_retention_days} 天）`}
+                      value={retentionDaysInput}
+                      onChange={(e) => setRetentionDaysInput(e.target.value)}
                       className="theme-input-surface ds-input ds-input-mono"
                     />
-                  </label>
-                  <label className="ds-field">
-                    <span className="ds-field-label">单 Attempt 上限 (MiB)</span>
-                    <input
-                      type="number"
-                      min={1}
-                      value={maxAttemptMiB}
-                      onChange={(e) => setMaxAttemptMiB(e.target.value)}
-                      className="theme-input-surface ds-input ds-input-mono"
-                    />
+                    <span className="ds-field-hint">
+                      保留期内无论大小全量保存，到期后自动物理清理；仅影响新采集记录。
+                    </span>
                   </label>
                 </div>
-                <div className="flex justify-end">
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  {policy.retention_days_source === "project" && (
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => void savePolicy({ retention_days: null })}
+                      className="traffic-btn"
+                    >
+                      恢复继承全局（{policy.global_retention_days} 天）
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={saving}
                     onClick={() => void saveFullPolicy()}
                     className="ds-primary-btn"
                   >
-                    保存策略
+                    {saving ? "保存中…" : "保存策略"}
                   </button>
                 </div>
               </div>

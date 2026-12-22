@@ -304,7 +304,6 @@ if (!testDatabaseUrl) {
           enabled: true,
           authorized_scope: { environment_label: "lab-isolated", targets: ["127.0.0.1"] },
           retention_days: 7,
-          max_bytes_per_attempt: 4096,
         },
       });
       assert.equal(policyPatch1.statusCode, 200);
@@ -395,16 +394,16 @@ if (!testDatabaseUrl) {
         rawPayload: { kind: "https", request: { method: "GET", url: "https://secret-project-b.internal/b" }, response: { status_code: 200, body_base64: Buffer.from("project-b-raw").toString("base64") } },
       }, { db: sql, blobStore });
 
-      // Quota exhaustion test: oversized payload on attA1_2 -> truncated + storage_full session status
-      const recQuotaHit = await ingestTrafficRecord({
+      // Large payload within retention window is saved in full without byte quota truncation
+      const recLargeSaved = await ingestTrafficRecord({
         projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: attA1_2, seq: 2,
         agentInstanceId: "hub-agent-1", agentRole: "hub",
         trafficClass: "target", protocol: "http", captureStatus: "complete",
         method: "POST", scheme: "http", targetHost: "large.target.local", targetPort: 80, pathQuery: "/big", statusCode: 200,
         rawPayload: { kind: "http", response: { status_code: 200, body_base64: Buffer.alloc(6000, 65).toString("base64") } },
       }, { db: sql, blobStore });
-      assert.equal(recQuotaHit.capture_status, "truncated");
-      assert.equal(recQuotaHit.visibility_reason, "attempt_storage_quota_exceeded");
+      assert.equal(recLargeSaved.capture_status, "complete");
+      assert.equal(recLargeSaved.has_raw_payload, true);
 
       // Verify existing Job frozen snapshot was NOT mutated!
       const [jobSnapRow] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${jobA1}`;
@@ -415,7 +414,7 @@ if (!testDatabaseUrl) {
       assert.equal(taskRes.statusCode, 200);
       const taskBody = taskRes.json();
       assert.equal(taskBody.total, 6); // 3 from attA1_1 + 2 from attA1_2 + 1 from jobA2
-      assert.equal(taskBody.capture_state, "incomplete"); // quota exceeded on attA1_2 -> never silently complete!
+      assert.equal(taskBody.capture_state, "observed");
       assert.ok(taskBody.items.some((i: { id: string }) => i.id === recA1Main.id));
       assert.ok(taskBody.items.some((i: { id: string }) => i.id === recA1Retry.id));
       assert.ok(taskBody.items.some((i: { id: string }) => i.id === recA2Concurrent.id));
@@ -568,7 +567,7 @@ if (!testDatabaseUrl) {
         WHERE action = 'traffic_audit.evidence.delete' AND resource_id = ${recA1Sub.id}`;
       assert.ok(delAudit, "deletion must record durable audit_logs entry");
 
-      // 6. Retention expiry purge deletes blob & blocks subsequent raw reads
+      // 6. Retention expiry purge physically deletes row + blob
       await sql`UPDATE traffic_evidence_records SET expires_at = now() - interval '1 hour' WHERE id = ${recA1Main.id}`;
       const purge = await purgeExpiredTrafficEvidence({ db: sql, blobStore });
       assert.equal(purge.expiredCount, 1);
@@ -579,8 +578,7 @@ if (!testDatabaseUrl) {
         url: `/traffic-audit/${recA1Main.id}/raw`,
         headers: { authorization: tokenA.header },
       });
-      assert.equal(expiredRaw.statusCode, 410);
-      assert.equal(expiredRaw.json().visibility, "expired");
+      assert.equal(expiredRaw.statusCode, 404);
 
       // 7. Capture session restart alert + not_attached distinction
       await openTrafficCaptureSession({
@@ -612,7 +610,7 @@ if (!testDatabaseUrl) {
       }, sql);
       const { token: phase2Token } = issueTrafficAuditIngestToken({
         projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: phase2Att,
-        agentInstanceId: "audit:phase2", agentRole: "audit", maxBytes: 1024 * 1024,
+        agentInstanceId: "audit:phase2", agentRole: "audit",
       });
 
       const unauthAttach = await app.inject({
@@ -925,7 +923,7 @@ if (!testDatabaseUrl) {
       }, sql);
       const { token: idempToken } = issueTrafficAuditIngestToken({
         projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: idempAtt,
-        agentInstanceId: "audit:idemp", agentRole: "audit", maxBytes: 1024 * 1024,
+        agentInstanceId: "audit:idemp", agentRole: "audit",
       });
 
       const makeHttpAddonRecord = (
@@ -1181,7 +1179,7 @@ if (!testDatabaseUrl) {
       }, sql);
       const { token: quotaToken } = issueTrafficAuditIngestToken({
         projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: quotaAtt,
-        agentInstanceId: "audit:quota", agentRole: "audit", maxBytes: 16,
+        agentInstanceId: "audit:quota", agentRole: "audit",
       });
       const quotaRecOriginal = makeHttpAddonRecord(0, "/quota-path", "ORIGINAL-LARGE-PAYLOAD", {
         agent_instance_id: "audit:quota",
@@ -1219,14 +1217,14 @@ if (!testDatabaseUrl) {
       });
       assert.equal(quotaConflict.statusCode, 409, quotaConflict.payload);
       assert.equal(quotaConflict.json().error_code, "TRAFFIC_SEQ_CONFLICT");
-      assert.ok((quotaConflict.json().mismatched_fields as string[]).includes("payload_sha256"));
+      assert.ok((quotaConflict.json().mismatched_fields as string[]).includes("blob_sha256"));
 
       const [quotaSession] = await sql<{ records_captured: number; records_dropped: number }[]>`
         SELECT records_captured, records_dropped
         FROM traffic_capture_sessions
         WHERE job_id = ${jobA1} AND attempt_id = ${quotaAtt}`;
       assert.equal(Number(quotaSession?.records_captured), 1);
-      assert.equal(Number(quotaSession?.records_dropped), 1);
+      assert.equal(Number(quotaSession?.records_dropped), 0);
 
       await closeTrafficAuditAttempt(jobA1, quotaAtt);
 
@@ -1308,11 +1306,11 @@ if (!testDatabaseUrl) {
 
         const tok1 = issueTrafficAuditIngestToken({
           projectId: p15Project, canvasId: p15Canvas, jobId: p15Job1, attemptId: p15Att1,
-          agentInstanceId: "audit:p15-main", agentRole: "audit", maxBytes: 4 * 1024 * 1024,
+          agentInstanceId: "audit:p15-main", agentRole: "audit",
         }).token;
         const tok2 = issueTrafficAuditIngestToken({
           projectId: p15Project, canvasId: p15Canvas, jobId: p15Job2, attemptId: p15Att2,
-          agentInstanceId: "verify:p15-concurrent", agentRole: "verify", maxBytes: 4 * 1024 * 1024,
+          agentInstanceId: "verify:p15-concurrent", agentRole: "verify",
         }).token;
 
         // Verify real OpenSandbox provision mapping never exposes ingestToken or long-term provider secret in main sandbox env/metadata.
@@ -1326,7 +1324,6 @@ if (!testDatabaseUrl) {
           trafficAudit: {
             enabled: true,
             allowTlsDecryption: true,
-            maxBytes: 4 * 1024 * 1024,
             agentInstanceId: "audit:p15-main",
             agentRole: "audit",
             platformHosts: ["scheduler.internal"],
@@ -1423,7 +1420,6 @@ try:
         "attempt_id": cfg["att1"]["attempt_id"],
         "agent_instance_id": cfg["att1"]["agent_instance_id"],
         "agent_role": cfg["att1"]["agent_role"],
-        "max_bytes": 4 * 1024 * 1024,
         "platform_hosts": ["scheduler.internal"],
     }), encoding="utf-8")
     cfg2_path.write_text(json.dumps({
@@ -1433,7 +1429,6 @@ try:
         "attempt_id": cfg["att2"]["attempt_id"],
         "agent_instance_id": cfg["att2"]["agent_instance_id"],
         "agent_role": cfg["att2"]["agent_role"],
-        "max_bytes": 4 * 1024 * 1024,
         "platform_hosts": ["scheduler.internal"],
     }), encoding="utf-8")
 
@@ -1580,11 +1575,11 @@ finally:
         }, sql);
         const tokRetry = issueTrafficAuditIngestToken({
           projectId: p15Project, canvasId: p15Canvas, jobId: p15Job1, attemptId: p15AttRetry,
-          agentInstanceId: "audit:p15-retry", agentRole: "audit", maxBytes: 4 * 1024 * 1024,
+          agentInstanceId: "audit:p15-retry", agentRole: "audit",
         }).token;
         const tokUnknown = issueTrafficAuditIngestToken({
           projectId: p15Project, canvasId: p15Canvas, jobId: p15Job2, attemptId: p15AttUnknown,
-          agentInstanceId: null, agentRole: "unknown", maxBytes: 4 * 1024 * 1024,
+          agentInstanceId: null, agentRole: "unknown",
         }).token;
 
         const stage2Cfg = {
@@ -1949,7 +1944,7 @@ for key, path, body in [("retry", "/p15-retry-only", b"retry-ok"), ("unknown", "
       await sql`UPDATE job_attempts SET status = 'succeeded', phase = 'terminal' WHERE id = ${cursorAtt}`;
       await sql`INSERT INTO job_attempts (id, job_id, attempt_no, status, phase) VALUES (${interruptedAtt}, ${jobA1}, 103, 'active', 'agent.ready')`;
       await openTrafficCaptureSession({ projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: interruptedAtt, agentInstanceId: "audit:tls-reset", agentRole: "explore", captureMode: "mitmproxy_transparent", decryptionAuthorized: true }, sql);
-      const { token: interruptedToken } = issueTrafficAuditIngestToken({ projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: interruptedAtt, agentInstanceId: "audit:tls-reset", agentRole: "explore", maxBytes: 64 * 1024 * 1024 });
+      const { token: interruptedToken } = issueTrafficAuditIngestToken({ projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: interruptedAtt, agentInstanceId: "audit:tls-reset", agentRole: "explore" });
       const largeBundleB64 = Buffer.alloc(7 * 1024 * 1024, 0x42).toString("base64");
       const interruptedIngestRes = await app.inject({
         method: "POST", url: `/internal/traffic-audit/v1/attempts/${interruptedAtt}/ingest`, headers: { authorization: `Bearer ${interruptedToken}` },

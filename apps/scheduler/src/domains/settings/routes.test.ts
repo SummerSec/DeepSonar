@@ -189,9 +189,20 @@ test("#1321 知识淘汰阈值仅允许全局配置，项目设置拒绝且非�
       { knowledge_retirement_idle_days: 3651 },
       { knowledge_retirement_grace_days: 0 },
       { knowledge_retirement_grace_days: 366 },
+      { traffic_audit_retention_days: 0 },
+      { traffic_audit_retention_days: -7 },
+      { traffic_audit_retention_days: 3651 },
+      { traffic_audit_retention_days: 14.5 },
+      { traffic_audit_retention_days: "30" },
     ]) {
       const res = await app.inject({ method: "PATCH", url: "/global-settings", payload: { rules: bad } });
-      assert.equal(res.statusCode, 400, `非法全局淘汰配置应被拒绝: ${JSON.stringify(bad)} -> ${res.body}`);
+      assert.equal(res.statusCode, 400, `非法全局配置应被拒绝: ${JSON.stringify(bad)} -> ${res.body}`);
     }
+    const projTrafficRet = await app.inject({
+      method: "PATCH",
+      url: "/projects/11111111-1111-4111-8111-111111111111/settings",
+      payload: { rules: { traffic_audit_retention_days: 15 } },
+    });
+    assert.equal(projTrafficRet.statusCode, 400, `traffic_audit_retention_days 禁止写在项目设置: ${projTrafficRet.body}`);
   } finally { await app.close(); }
 });

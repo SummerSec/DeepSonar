@@ -64,10 +64,31 @@ export const CAPTURE_SESSION_STATUSES = [
 export type CaptureSessionStatus = (typeof CAPTURE_SESSION_STATUSES)[number];
 
 export const DEFAULT_RETENTION_DAYS = 30;
-export const DEFAULT_MAX_BYTES_PER_ATTEMPT = 64 * 1024 * 1024;
-export const DEFAULT_MAX_BYTES_PER_PROJECT = 1024 * 1024 * 1024;
-/** Sidecar batch ingest route ceiling (24 MiB) so a full 16 MiB base64-encoded response (~21.3 MiB + JSON envelope) does not trip Fastify's bodyLimit. */
+export const TRAFFIC_AUDIT_RETENTION_BOUNDS = {
+  min: 1,
+  max: 3650,
+  default: DEFAULT_RETENTION_DAYS,
+} as const;
+/** Sidecar batch ingest route ceiling (24 MiB) for batched metadata + small inline payloads; large bodies stream via `/blobs`. */
 export const TRAFFIC_AUDIT_INGEST_BODY_LIMIT_BYTES = 24 * 1024 * 1024;
+/** Preview byte cap for request/response bodies returned inline by `GET /traffic-audit/:id/raw`; full bytes stream via `/download`. */
+export const TRAFFIC_RAW_PREVIEW_BODY_MAX_BYTES = 256 * 1024;
+
+export function resolveGlobalTrafficAuditRetentionDays(rulesJson: unknown): number {
+  if (!rulesJson || typeof rulesJson !== "object" || Array.isArray(rulesJson)) {
+    return DEFAULT_RETENTION_DAYS;
+  }
+  const raw = (rulesJson as Record<string, unknown>).traffic_audit_retention_days;
+  if (
+    typeof raw === "number"
+    && Number.isInteger(raw)
+    && raw >= TRAFFIC_AUDIT_RETENTION_BOUNDS.min
+    && raw <= TRAFFIC_AUDIT_RETENTION_BOUNDS.max
+  ) {
+    return raw;
+  }
+  return DEFAULT_RETENTION_DAYS;
+}
 
 export const TRAFFIC_SORT_DIRS = ["asc", "desc"] as const;
 export type TrafficSortDir = (typeof TRAFFIC_SORT_DIRS)[number];
@@ -98,9 +119,14 @@ export interface TrafficAuditPolicy {
     targets?: string[];
     upstream_proxy?: string | null;
   };
+  /** 生效保留天数（项目显式覆盖值，未覆盖时继承全局配置，默认 30 天）。 */
   retention_days: number;
-  max_bytes_per_attempt: number;
-  max_bytes_per_project: number;
+  /** 项目级保留天数覆盖；null 表示继承全局配置。 */
+  retention_days_override: number | null;
+  /** 当前全局默认保留天数（来自 global_settings.rules_json.traffic_audit_retention_days，默认 30 天）。 */
+  global_retention_days: number;
+  /** 当前生效保留天数的来源。 */
+  retention_days_source: "project" | "global";
   updated_by: string | null;
   updated_at: string | null;
 }
@@ -109,8 +135,7 @@ export interface FrozenTrafficAuditSnapshot {
   enabled: boolean;
   allow_tls_decryption: boolean;
   retention_days: number;
-  max_bytes_per_attempt: number;
-  max_bytes_per_project: number;
+  retention_days_source: "project" | "global";
   authorized_scope: TrafficAuditPolicy["authorized_scope"];
 }
 
@@ -152,9 +177,7 @@ export const TrafficAuditPolicyPatchSchema = z.object({
     targets: z.array(z.string().trim().min(1).max(255)).max(200).optional(),
     upstream_proxy: z.string().trim().max(512).nullable().optional(),
   }).strict().optional(),
-  retention_days: z.number().int().min(1).max(3650).optional(),
-  max_bytes_per_attempt: z.number().int().min(1024).max(2 * 1024 * 1024 * 1024).optional(),
-  max_bytes_per_project: z.number().int().min(10240).max(100 * 1024 * 1024 * 1024).optional(),
+  retention_days: z.number().int().min(1).max(3650).nullable().optional(),
 }).strict();
 
 export const TrafficDeleteBodySchema = z.object({
@@ -184,6 +207,13 @@ export const DnsEvidenceSchema = z.object({
   error: z.string().trim().max(500).nullable().optional(),
 }).strict();
 
+export interface TrafficBodyBlobRef {
+  blob_key: string;
+  sha256: string;
+  bytes: number;
+  content_type?: string | null;
+}
+
 export interface RawTrafficPayload {
   kind: "http" | "https" | "sse" | "ws" | "wss" | "dns" | "transport";
   request?: {
@@ -191,11 +221,17 @@ export interface RawTrafficPayload {
     url?: string;
     headers?: Array<[string, string]>;
     body_base64?: string | null;
+    body_blob?: TrafficBodyBlobRef | null;
+    body_bytes?: number;
+    body_truncated?: boolean;
   };
   response?: {
     status_code?: number | null;
     headers?: Array<[string, string]>;
     body_base64?: string | null;
+    body_blob?: TrafficBodyBlobRef | null;
+    body_bytes?: number;
+    body_truncated?: boolean;
   } | null;
   sse_events?: Array<{ event?: string; id?: string; data: string }>;
   ws_frames?: Array<{

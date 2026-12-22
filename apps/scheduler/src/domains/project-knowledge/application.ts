@@ -124,8 +124,6 @@ async function readOnly(db: KnowledgeDb, actor: KnowledgeActor, operation: Knowl
     return { item_ref: entry.item_id, version: entry.version, content_hash: entry.hash, content: candidate.content ?? "", title: entry.title ?? candidate.title, usage_ref: usageRef };
   }
   if (operation === "search_project_knowledge") {
-    const visible: CatalogEntry[] = [];
-    for (const entry of catalog.entries) if (await visibleEntry(db, actor, entry)) visible.push(entry);
     const query = String(input.query ?? "").toLocaleLowerCase();
     const keywords = (input.keywords ?? []) as string[];
     // #1219：按适用软件版本过滤。条目用 `sw:<software>:<version>`（或历史 `sw:<version>`）
@@ -136,9 +134,6 @@ async function readOnly(db: KnowledgeDb, actor: KnowledgeActor, operation: Knowl
     const context: ApplicabilityContext = snapshotEnvironment(actor.snapshot);
     const applicabilityOf = (entry: CatalogEntry) => evaluateApplicability(entry.keywords, context);
     const appliesTo = (entry: CatalogEntry): boolean => applicabilityOf(entry) !== "inapplicable";
-    const filtered = visible.filter((entry) => (!input.kind || entry.kind === input.kind) && appliesTo(entry)
-      && (!query || `${entry.title ?? ""} ${entry.logical_key ?? ""} ${(entry.keywords ?? []).join(" ")}`.toLocaleLowerCase().includes(query))
-      && keywords.every((term) => (entry.keywords ?? []).includes(term)));
     const binding = sha256(canonical({ job: actor.jobId, catalog: catalog.hash, query, kind: input.kind ?? null, keywords, context }));
     const sign = (offset: number) => createHmac("sha256", cursorSecret).update(`${binding}:${offset}`).digest("hex");
     let start = 0;
@@ -150,7 +145,25 @@ async function readOnly(db: KnowledgeDb, actor: KnowledgeActor, operation: Knowl
       } catch { return reject("KNOWLEDGE_CURSOR_INVALID", "Invalid knowledge cursor"); }
     }
     if (!Number.isSafeInteger(start) || start < 0) return reject("KNOWLEDGE_CURSOR_INVALID", "Invalid knowledge cursor");
-    const page = filtered.slice(start, start + Number(input.limit ?? 10)).map((entry) =>
+    // 先在内存中按 kind/适用版本/关键词剪枝，再按需分批校验实时可见性并在凑足本页+1 条后立即停止，避免 1000 次串行 DB 往返。
+    const candidates = catalog.entries.filter((entry) => (!input.kind || entry.kind === input.kind) && appliesTo(entry)
+      && (!query || `${entry.title ?? ""} ${entry.logical_key ?? ""} ${(entry.keywords ?? []).join(" ")}`.toLocaleLowerCase().includes(query))
+      && keywords.every((term) => (entry.keywords ?? []).includes(term)));
+    const limit = Number(input.limit ?? 10);
+    const needed = start + limit + 1;
+    const filtered: CatalogEntry[] = [];
+    const batchSize = 16;
+    for (let i = 0; i < candidates.length && filtered.length < needed; i += batchSize) {
+      const slice = candidates.slice(i, i + batchSize);
+      const checks = await Promise.all(slice.map((entry) => visibleEntry(db, actor, entry)));
+      for (let j = 0; j < slice.length; j += 1) {
+        if (checks[j]) {
+          filtered.push(slice[j]!);
+          if (filtered.length >= needed) break;
+        }
+      }
+    }
+    const page = filtered.slice(start, start + limit).map((entry) =>
       applicabilityOf(entry) === "unknown" ? { ...entry, applicability: "unknown" as const } : entry);
     // #1321：只对本次返回页记账；失败不影响搜索本身（命中统计是旁路观测）。
     const hitAttemptId = typeof actor.attemptId === "string" && actor.attemptId.length > 0 ? actor.attemptId : null;

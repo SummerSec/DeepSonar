@@ -47,6 +47,7 @@ import { useOperationFeedback } from "./use-operation-feedback";
 import { SkillSourceCatalogActions } from "./components/SkillSourceCatalogActions";
 import { formatSkillSourceRegistrationFlash } from "./skill-source-sync-flash";
 import { GlobalJobQuotaSection } from "./components/GlobalJobQuotaSection";
+import { GlobalTrafficRetentionRow, useGlobalTrafficRetention } from "./components/GlobalTrafficRetentionRow";
 import { ProjectJobQuotaSection } from "./components/ProjectJobQuotaSection";
 
 /**
@@ -117,6 +118,7 @@ export function SettingsPanel({
   const [configFailed, setConfigFailed] = useState(false);
   const [cliActive, setCliActive] = useState<Record<string, number>>({});
   const [providerActive, setProviderActive] = useState<Record<string, number>>({});
+  const trafficRetention = useGlobalTrafficRetention();
   const [sources, setSources] = useState<SkillSource[]>([]);
   const [credentials, setCredentials] = useState<ProviderCredential[]>([]);
   const [credentialLoad, setCredentialLoad] = useState<{ projectId: string; status: "loading" | "loaded" | "error" } | null>(null);
@@ -196,6 +198,7 @@ export function SettingsPanel({
         setEffectiveFindingProtocol(g.effective_finding_protocol);
         setCliActive(g.active_by_agent_cli ?? {});
         setProviderActive(g.active_by_provider ?? {});
+        trafficRetention.syncFromGlobalSettings(g);
       }).catch((error) => showAgentLoadError("平台调度设置", error)));
     }
     if (projectId && dataNeeds.providerCredentials && canLoadTab("roles")) {
@@ -269,11 +272,17 @@ export function SettingsPanel({
       maxIntentsPerDecision: rules.maxIntentsPerDecision,
       allowEgress: rules.allowEgress,
     };
-    // CLI / Provider 协议并发仅全局可写（#707 Phase 2 补入口）
+    // CLI / Provider 协议并发与流量审计默认保留天数仅全局可写
     if (!projectId) {
       ruleBody.provisionTimeoutSec = rules.provisionTimeoutSec;
       ruleBody.maxConcurrentByAgentCli = rules.maxConcurrentByAgentCli ?? {};
       ruleBody.maxConcurrentByProvider = rules.maxConcurrentByProvider ?? {};
+      const retentionError = trafficRetention.applyToRuleBody(ruleBody);
+      if (retentionError) {
+        setRulesFailed(true);
+        flash(retentionError, "error");
+        return;
+      }
     }
     // 项目调度配额由 ProjectJobQuotaSection 独立保存（#644），此处不捎带
     setRulesBusy(true);
@@ -786,6 +795,8 @@ export function SettingsPanel({
                   </label>
                 </div>
               </section>
+
+              {!projectId && <GlobalTrafficRetentionRow state={trafficRetention} inputClassName={inputCls} />}
 
               <section className="ds-setting-row">
                 <div className="ds-setting-row-copy">

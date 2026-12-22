@@ -1,10 +1,11 @@
-import { useEffect, useId, useState, type RefObject } from "react";
+import { useEffect, useId, useMemo, useState, type RefObject } from "react";
 import { Link } from "react-router-dom";
 import {
   buildTrafficEvidenceTaskLink,
   decodeBase64Payload,
   formatBytesCompact,
   trafficAuditApi,
+  type TrafficDownloadPart,
   type TrafficEvidenceRecord,
   type TrafficRawPayloadResponse,
 } from "../traffic-audit-api";
@@ -30,6 +31,14 @@ type DecodedHttpPart = {
   status_code?: number | null;
   headers?: Array<[string, string]>;
   body_base64?: string | null;
+  body_blob?: {
+    sha256: string;
+    bytes: number;
+    content_type?: string | null;
+    truncated?: boolean;
+  } | null;
+  body_bytes?: number;
+  body_truncated?: boolean;
 };
 
 type WsFrame = {
@@ -78,29 +87,66 @@ function HeaderTable({ headers }: { headers?: Array<[string, string]> }) {
   );
 }
 
-function DecodedBodyBlock({ label, base64 }: { label: string; base64?: string | null }) {
-  if (!base64) {
+function DecodedBodyBlock({
+  label,
+  base64,
+  totalBytes,
+  truncated = false,
+  onDownload,
+  downloading = false,
+}: {
+  label: string;
+  base64?: string | null;
+  totalBytes?: number;
+  truncated?: boolean;
+  onDownload?: () => void;
+  downloading?: boolean;
+}) {
+  const decoded = useMemo(() => (base64 ? decodeBase64Payload(base64) : null), [base64]);
+  const displayTotalBytes = typeof totalBytes === "number" && totalBytes > 0
+    ? totalBytes
+    : (decoded?.byteLength ?? 0);
+
+  if (!base64 || !decoded) {
     return (
       <div className="flex min-h-0 flex-col gap-1.5">
         <div className="flex min-h-[28px] items-center justify-between gap-2">
           <span className="ds-field-meta font-medium">{label}</span>
+          {truncated && onDownload && (
+            <button type="button" disabled={downloading} onClick={onDownload} className="traffic-btn is-compact">
+              {downloading ? "下载中…" : `下载完整${label}（${formatBytesCompact(displayTotalBytes)}）`}
+            </button>
+          )}
         </div>
-        <div className="traffic-code-box flex-1 text-[var(--muted)]">（空）</div>
+        <div className="traffic-code-box flex-1 text-[var(--muted)]">
+          {truncated ? `正文已外置归档（${formatBytesCompact(displayTotalBytes)}），请流式下载查看完整内容。` : "（空）"}
+        </div>
       </div>
     );
   }
-  const decoded = decodeBase64Payload(base64);
   return (
     <div className="flex min-h-0 flex-col gap-1.5">
-      <div className="flex min-h-[28px] items-center justify-between gap-2">
+      <div className="flex min-h-[28px] flex-wrap items-center justify-between gap-2">
         <span className="ds-field-meta font-medium">{label}</span>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <span className="ds-pill font-mono">
-            {decoded.isBinary ? "HEX" : "UTF-8"} · {formatBytesCompact(decoded.byteLength)}
+            {decoded.isBinary ? "HEX" : "UTF-8"} · {truncated
+              ? `预览 ${formatBytesCompact(decoded.byteLength)} / 共 ${formatBytesCompact(displayTotalBytes)}`
+              : formatBytesCompact(decoded.byteLength)}
           </span>
+          {truncated && onDownload && (
+            <button type="button" disabled={downloading} onClick={onDownload} className="traffic-btn is-compact">
+              {downloading ? "下载中…" : "下载完整正文"}
+            </button>
+          )}
           <CopyMorphButton text={decoded.text} label="复制" copiedLabel="已复制" ariaLabel={`复制${label}`} />
         </div>
       </div>
+      {truncated && (
+        <div role="status" className="ds-field-hint">
+          正文超过在线预览上限，当前仅展示前 {formatBytesCompact(decoded.byteLength)}；完整 {formatBytesCompact(displayTotalBytes)} 已全量保存，可随时流式下载。
+        </div>
+      )}
       <pre className="traffic-code-box flex-1">{decoded.text || "（空）"}</pre>
     </div>
   );
@@ -126,12 +172,16 @@ export function TrafficEvidenceDetailPane({
   const [deleteArmed, setDeleteArmed] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteErr, setDeleteErr] = useState<string | null>(null);
+  const [downloadingPart, setDownloadingPart] = useState<TrafficDownloadPart | null>(null);
+  const [downloadErr, setDownloadErr] = useState<string | null>(null);
 
   useEffect(() => {
     setDeleteOpen(false);
     setDeleteReason("");
     setDeleteArmed(false);
     setDeleteErr(null);
+    setDownloadingPart(null);
+    setDownloadErr(null);
   }, [detail?.id]);
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
@@ -153,16 +203,23 @@ export function TrafficEvidenceDetailPane({
   const dnsData = (payload?.dns ?? detail?.dns_evidence ?? null) as Record<string, unknown> | null;
   const transportData = (payload?.transport ?? null) as { protocol_hint?: string; bytes_sent: number; bytes_received: number } | null;
 
-  const downloadRaw = () => {
-    if (!detail || !rawPayload) return;
-    const blob = new Blob([JSON.stringify(rawPayload, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `traffic-evidence-${detail.id.slice(0, 8)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+  const downloadPart = async (part: TrafficDownloadPart) => {
+    if (!detail || downloadingPart) return;
+    setDownloadingPart(part);
+    setDownloadErr(null);
+    try {
+      await trafficAuditApi.download(detail.id, part);
+    } catch (err) {
+      setDownloadErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDownloadingPart(null);
+    }
   };
+
+  const rawJsonText = useMemo(() => {
+    if (activeTab !== "json") return "";
+    return JSON.stringify({ detail, raw: rawPayload?.payload ?? null }, null, 2);
+  }, [activeTab, detail, rawPayload]);
 
   const confirmDelete = async () => {
     if (!detail) return;
@@ -236,9 +293,14 @@ export function TrafficEvidenceDetailPane({
               <Link to={buildTrafficEvidenceTaskLink(detail.project_id, detail.canvas_id, detail.id)} className="traffic-btn is-compact">
                 来源任务
               </Link>
-              {rawPayload && (
-                <button type="button" onClick={downloadRaw} className="traffic-btn is-compact">
-                  下载原件
+              {(rawPayload || detail.raw_visibility === "available") && (
+                <button
+                  type="button"
+                  disabled={downloadingPart !== null}
+                  onClick={() => void downloadPart("envelope")}
+                  className="traffic-btn is-compact"
+                >
+                  {downloadingPart === "envelope" ? "下载中…" : "下载原件"}
                 </button>
               )}
               {canDelete && (
@@ -401,7 +463,7 @@ export function TrafficEvidenceDetailPane({
 
         {activeTab === "json" && (
           <pre className="traffic-code-box">
-            {JSON.stringify({ detail, raw: rawPayload?.payload ?? null }, null, 2)}
+            {rawJsonText}
           </pre>
         )}
 
@@ -420,6 +482,11 @@ export function TrafficEvidenceDetailPane({
             </div>
           ) : (
             <div className="flex flex-col gap-3">
+              {downloadErr && (
+                <div role="alert" className="ds-inline-alert">
+                  流式下载失败：{downloadErr}
+                </div>
+              )}
               {detail.traffic_class !== "target" && detail.traffic_class !== "dns" && (
                 <div className="ds-field-hint">
                   属于 {detail.traffic_class} 平台通信，正文与凭据已按安全边界剥离。
@@ -436,7 +503,14 @@ export function TrafficEvidenceDetailPane({
                       </span>
                     </div>
                     <HeaderTable headers={reqPart?.headers} />
-                    <DecodedBodyBlock label="请求正文" base64={reqPart?.body_base64} />
+                    <DecodedBodyBlock
+                      label="请求正文"
+                      base64={reqPart?.body_base64}
+                      totalBytes={reqPart?.body_bytes ?? reqPart?.body_blob?.bytes}
+                      truncated={Boolean(reqPart?.body_truncated || reqPart?.body_blob?.truncated)}
+                      downloading={downloadingPart === "request"}
+                      onDownload={reqPart?.body_blob ? () => void downloadPart("request") : undefined}
+                    />
                   </div>
                   <div className="traffic-payload-pane">
                     <div className="flex min-h-[26px] items-center justify-between gap-2 font-mono text-[12px]">
@@ -446,7 +520,14 @@ export function TrafficEvidenceDetailPane({
                       </span>
                     </div>
                     <HeaderTable headers={respPart?.headers} />
-                    <DecodedBodyBlock label="响应正文" base64={respPart?.body_base64} />
+                    <DecodedBodyBlock
+                      label="响应正文"
+                      base64={respPart?.body_base64}
+                      totalBytes={respPart?.body_bytes ?? respPart?.body_blob?.bytes}
+                      truncated={Boolean(respPart?.body_truncated || respPart?.body_blob?.truncated)}
+                      downloading={downloadingPart === "response"}
+                      onDownload={respPart?.body_blob ? () => void downloadPart("response") : undefined}
+                    />
                   </div>
                 </div>
               )}

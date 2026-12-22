@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { finished } from "node:stream/promises";
 import { assertManagedBlobUri } from "./keys.js";
-import type { BlobPutOptions, BlobStore } from "./types.js";
+import type { BlobPutOptions, BlobPutStreamResult, BlobStore } from "./types.js";
 
 function absolutePath(root: string, key: string): string {
   const safe = assertManagedBlobUri(key);
@@ -50,6 +51,65 @@ export class LocalBlobStore implements BlobStore {
         await rm(temp, { force: true });
         return;
       }
+      await rm(temp, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async putStream(
+    keyForDigest: (sha256: string) => string,
+    stream: AsyncIterable<Uint8Array>,
+  ): Promise<BlobPutStreamResult> {
+    const tmpDir = path.join(path.resolve(this.rootDir), ".stream-tmp");
+    await mkdir(tmpDir, { recursive: true });
+    const temp = path.join(tmpDir, `${randomUUID()}.tmp`);
+    const hash = createHash("sha256");
+    let bytes = 0;
+    const writer = createWriteStream(temp, { flags: "wx", mode: 0o600 });
+    try {
+      for await (const chunk of stream) {
+        if (!chunk || chunk.byteLength === 0) continue;
+        hash.update(chunk);
+        bytes += chunk.byteLength;
+        if (!writer.write(chunk)) {
+          await new Promise<void>((resolve, reject) => {
+            const onDrain = () => {
+              writer.off("error", onErr);
+              resolve();
+            };
+            const onErr = (err: Error) => {
+              writer.off("drain", onDrain);
+              reject(err);
+            };
+            writer.once("drain", onDrain);
+            writer.once("error", onErr);
+          });
+        }
+      }
+      writer.end();
+      await finished(writer);
+      const sha256 = hash.digest("hex");
+      const key = assertManagedBlobUri(keyForDigest(sha256));
+      const absolute = absolutePath(this.rootDir, key);
+      await mkdir(path.dirname(absolute), { recursive: true });
+      const existing = await stat(absolute).catch(() => null);
+      if (existing?.isFile()) {
+        await rm(temp, { force: true }).catch(() => undefined);
+        return { key, sha256, bytes };
+      }
+      try {
+        await rename(temp, absolute);
+      } catch (error) {
+        const raced = await stat(absolute).catch(() => null);
+        if (raced?.isFile()) {
+          await rm(temp, { force: true }).catch(() => undefined);
+          return { key, sha256, bytes };
+        }
+        throw error;
+      }
+      return { key, sha256, bytes };
+    } catch (error) {
+      writer.destroy();
       await rm(temp, { force: true }).catch(() => undefined);
       throw error;
     }

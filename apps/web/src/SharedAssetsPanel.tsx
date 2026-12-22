@@ -11,6 +11,7 @@ import { AssetWriteError, facetText, formatBytes } from "./shared-asset-display"
 import { useAuth } from "./auth";
 import { SharedAssetDetailDrawer } from "./components/SharedAssetDetailDrawer";
 import { usePendingClassification } from "./usePendingClassification";
+import { useInfiniteScrollTrigger } from "./hooks/useInfiniteScrollTrigger";
 import { canAccessAnyScope } from "./permissions";
 import { buildUseAssetInTaskUrl, draftFromSharedAsset } from "./task-shared-asset-inputs";
 
@@ -255,6 +256,7 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
   const directoryError = useRef<HTMLDivElement>(null);
   const previousFilter = useRef(filter);
   const request = useRef(0);
+  const fetchAbortRef = useRef<AbortController | null>(null);
   // 写入本身无法撤回。目录失权后，旧回执即使晚于重新授权到达，也不得更新页面。
   const [access, setAccess] = useState<AbortController | null>(() => new AbortController());
   const canUpdate = () => access && !access.signal.aborted;
@@ -305,6 +307,13 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
 
   async function loadPage(action: PageAction, signal?: AbortSignal) {
     const id = ++request.current;
+    let foregroundController: AbortController | null = null;
+    if (!signal) {
+      fetchAbortRef.current?.abort();
+      foregroundController = new AbortController();
+      fetchAbortRef.current = foregroundController;
+    }
+    const activeSignal = signal ?? foregroundController?.signal;
     const changed = previousFilter.current !== filter;
     previousFilter.current = filter;
     if (changed) {
@@ -315,11 +324,11 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
     try {
       const next = await readAssetWindow(changed ? null : directory, action, filter.match ?? "exact", async offset => {
         const params = { ...filter, limit: PAGE_SIZE, offset };
-        const page = findingId ? await api.findingSharedAssets(findingId, params, signal)
-          : projectId ? await api.projectSharedAssets(projectId, params, signal) : await api.platformSharedAssets(params, signal);
-        return request.current === id && !signal?.aborted ? page : undefined;
+        const page = findingId ? await api.findingSharedAssets(findingId, params, activeSignal)
+          : projectId ? await api.projectSharedAssets(projectId, params, activeSignal) : await api.platformSharedAssets(params, activeSignal);
+        return request.current === id && !activeSignal?.aborted ? page : undefined;
       });
-      if (!next || request.current !== id || signal?.aborted) return;
+      if (!next || request.current !== id || activeSignal?.aborted) return;
       const paging = action === "next" || action === "previous";
       const rangeChanged = paging && assets.length > 0 && next.items.length > 0 &&
         directory?.result_revision !== next.result_revision &&
@@ -355,7 +364,7 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
       if (!access) setAccess(new AbortController());
       setDirectory({ ...next, rangeChanged });
     } catch (err) {
-      if (request.current !== id || signal?.aborted) return;
+      if (request.current !== id || activeSignal?.aborted) return;
       const failure = err instanceof AssetReadError ? err : new AssetReadError("目录暂时无法加载。", "retry");
       setLoadError(failure);
       const retry = action !== "refresh" && failure.action ? action : null;
@@ -366,13 +375,20 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
       if (active && (losingPager || losingRow)) focusNext.current = { from: active };
       if (failure instanceof AssetUnavailableError) revokeAccess();
       if (!failure.action) clearDirectory();
-    } finally { if (request.current === id) setLoading(false); }
+    } finally {
+      if (foregroundController && fetchAbortRef.current === foregroundController) fetchAbortRef.current = null;
+      if (request.current === id) setLoading(false);
+    }
   }
 
   const readCurrent = useEffectEvent(() => loadPage("refresh"));
   useEffect(() => {
     void readCurrent();
-    return () => { request.current++; };
+    return () => {
+      request.current++;
+      fetchAbortRef.current?.abort();
+      fetchAbortRef.current = null;
+    };
   }, [projectId, findingId, filter, reload]);
 
   useLayoutEffect(() => {
@@ -491,6 +507,10 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
   );
   const total = counts?.[filter.match ?? "exact"];
   const hasMore = total !== undefined && offset + assets.length < total;
+  const loadMoreAssetsSentinel = useInfiniteScrollTrigger({
+    enabled: Boolean(hasMore && assets.length > 0 && !loading && !busy && !loadError && !pendingDelete),
+    onLoadMore: () => { void loadPage("next"); },
+  });
   const result = loading ? "正在加载…" : total === undefined || (hasFacet && total === 0) ? "" :
     offset ? `第 ${offset + 1}–${offset + assets.length} 个，共 ${total} 个文件` :
     assets.length === total ? `共 ${total} 个文件` : `已加载 ${assets.length} / ${total} 个文件`;
@@ -561,7 +581,7 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
           }}
           onConfirmDelete={(asset) => void remove(asset)} onCancelDelete={() => setPendingDelete(null)}
           onUseInTask={onUseInTask} />
-        {hasMore && assets.length > 0 && <div className="flex flex-wrap items-center gap-2">
+        {hasMore && assets.length > 0 && <div ref={loadMoreAssetsSentinel} data-infinite-sentinel="shared-assets" className="flex flex-wrap items-center gap-2">
           {pageButton("next", "加载更多")}
         </div>}
         {canCheck && (paused || longList) && <button type="button" className="ds-chip-btn min-h-11" onClick={event => {

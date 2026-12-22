@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 99);
+INSERT INTO schema_meta (id, version) VALUES ('global', 100);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1109,6 +1109,13 @@ CREATE UNIQUE INDEX shared_assets_active_finding_key_uniq
   ON shared_assets (finding_id, logical_key) WHERE scope_type = 'finding' AND status = 'active';
 CREATE INDEX shared_assets_project_idx ON shared_assets (project_id, status, created_at DESC);
 CREATE INDEX shared_assets_finding_idx ON shared_assets (finding_id, status, created_at DESC);
+CREATE INDEX shared_assets_platform_active_idx
+  ON shared_assets (status, created_at DESC, id DESC) WHERE scope_type = 'platform';
+CREATE INDEX shared_assets_project_active_idx
+  ON shared_assets (project_id, status, created_at DESC, id DESC) WHERE scope_type = 'project';
+CREATE INDEX shared_assets_finding_active_idx
+  ON shared_assets (project_id, finding_id, status, created_at DESC, id DESC) WHERE scope_type = 'finding';
+CREATE INDEX shared_assets_logical_key_trgm ON shared_assets USING gin (logical_key gin_trgm_ops);
 
 CREATE FUNCTION shared_asset_finding_project_guard() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -1145,6 +1152,8 @@ CREATE TABLE shared_asset_versions (
   UNIQUE (asset_id, content_sha256)
 );
 CREATE INDEX shared_asset_versions_blob_idx ON shared_asset_versions (content_sha256);
+CREATE INDEX shared_asset_versions_asset_ver_created_idx
+  ON shared_asset_versions (asset_id, version, created_at DESC);
 
 -- 每版独立的目录投影。检索值仅由观察与更正计算，不参与权限、内容摘要或作业冻结。
 CREATE TABLE shared_asset_version_classifications (
@@ -1156,6 +1165,8 @@ CREATE TABLE shared_asset_version_classifications (
   effective_json jsonb NOT NULL CHECK (jsonb_typeof(effective_json) = 'object'),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE INDEX shared_asset_version_classifications_effective_gin_idx
+  ON shared_asset_version_classifications USING gin (effective_json);
 
 -- Agent writes are accepted only while the publishing execution still owns a
 -- live lease. The row lock makes this check linearize with terminal/cancel
@@ -1928,6 +1939,7 @@ CREATE TABLE audit_logs (
 
 CREATE INDEX audit_logs_at_idx ON audit_logs (at DESC);
 CREATE INDEX audit_logs_project_idx ON audit_logs (project_id, at DESC);
+CREATE INDEX audit_logs_project_action_at_idx ON audit_logs (project_id, action, at DESC);
 
 -- append-only 兜底：禁止 UPDATE/DELETE（§7.2）
 CREATE OR REPLACE FUNCTION audit_logs_append_only() RETURNS trigger AS $$
@@ -3091,6 +3103,12 @@ CREATE TABLE project_knowledge_items (
   UNIQUE (project_id,id), UNIQUE (project_id,kind,logical_key),
   CHECK (status <> 'active' OR active_version_id IS NOT NULL)
 );
+CREATE INDEX project_knowledge_items_updated_idx
+  ON project_knowledge_items (updated_at DESC, id DESC);
+CREATE INDEX project_knowledge_items_project_updated_idx
+  ON project_knowledge_items (project_id, updated_at DESC, id DESC);
+CREATE INDEX project_knowledge_items_title_trgm
+  ON project_knowledge_items USING gin (title gin_trgm_ops);
 CREATE TABLE project_knowledge_versions (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   project_id uuid NOT NULL,
@@ -3114,6 +3132,10 @@ CREATE TABLE project_knowledge_versions (
   CHECK ((created_by_type = 'human') = (created_by IS NOT NULL)),
   FOREIGN KEY (project_id,item_id) REFERENCES project_knowledge_items(project_id,id)
 );
+CREATE INDEX project_knowledge_versions_project_item_ver_idx
+  ON project_knowledge_versions (project_id, item_id, version DESC);
+CREATE INDEX project_knowledge_versions_creator_job_idx
+  ON project_knowledge_versions (creator_job_id) WHERE creator_job_id IS NOT NULL;
 ALTER TABLE project_knowledge_items ADD CONSTRAINT project_knowledge_active_version_fk
   FOREIGN KEY (project_id,id,active_version_id) REFERENCES project_knowledge_versions(project_id,item_id,id)
   DEFERRABLE INITIALLY DEFERRED;
@@ -3150,6 +3172,8 @@ CREATE TABLE project_knowledge_proposals (
   FOREIGN KEY (project_id,parent_proposal_id) REFERENCES project_knowledge_proposals(project_id,id),
   FOREIGN KEY (project_id,candidate_version_id) REFERENCES project_knowledge_versions(project_id,id)
 );
+CREATE INDEX project_knowledge_proposals_candidate_idx
+  ON project_knowledge_proposals (project_id, candidate_version_id) WHERE candidate_version_id IS NOT NULL;
 CREATE TABLE project_knowledge_job_assignments (
   job_id uuid PRIMARY KEY REFERENCES jobs(id),
   project_id uuid NOT NULL,
@@ -3245,6 +3269,10 @@ CREATE TABLE project_knowledge_usages (
 );
 CREATE UNIQUE INDEX project_knowledge_usage_once ON project_knowledge_usages(job_id,attempt_id,selector,content_sha256);
 CREATE INDEX project_knowledge_usages_job_idx ON project_knowledge_usages(job_id,created_at);
+CREATE INDEX project_knowledge_usages_version_idx
+  ON project_knowledge_usages (project_id, owner_project_id, version_id);
+CREATE INDEX project_knowledge_usages_owner_version_idx
+  ON project_knowledge_usages (owner_project_id, version_id) WHERE version_id IS NOT NULL;
 
 -- Composite references stop forged Job/Attempt provenance at the database boundary.
 ALTER TABLE jobs ADD CONSTRAINT jobs_project_id_id_key UNIQUE(project_id,id);
@@ -3328,9 +3356,8 @@ CREATE TABLE project_traffic_audit_policies (
   enabled boolean NOT NULL DEFAULT true,
   allow_tls_decryption boolean NOT NULL DEFAULT true,
   authorized_scope_json jsonb NOT NULL DEFAULT '{}',
-  retention_days integer NOT NULL DEFAULT 30 CHECK (retention_days >= 1 AND retention_days <= 3650),
-  max_bytes_per_attempt bigint NOT NULL DEFAULT 67108864 CHECK (max_bytes_per_attempt >= 1024 AND max_bytes_per_attempt <= 2147483648),
-  max_bytes_per_project bigint NOT NULL DEFAULT 1073741824 CHECK (max_bytes_per_project >= 10240 AND max_bytes_per_project <= 107374182400),
+  -- NULL 表示继承全局配置 global_settings.rules_json.traffic_audit_retention_days（默认 30 天）。
+  retention_days integer CHECK (retention_days IS NULL OR (retention_days >= 1 AND retention_days <= 3650)),
   updated_by text,
   updated_at timestamptz NOT NULL DEFAULT now()
 );
@@ -3349,7 +3376,6 @@ CREATE TABLE traffic_capture_sessions (
   records_captured integer NOT NULL DEFAULT 0 CHECK (records_captured >= 0),
   records_dropped integer NOT NULL DEFAULT 0 CHECK (records_dropped >= 0),
   bytes_captured bigint NOT NULL DEFAULT 0 CHECK (bytes_captured >= 0),
-  bytes_limit bigint NOT NULL DEFAULT 67108864 CHECK (bytes_limit >= 0),
   alert_code text,
   alert_message text,
   policy_snapshot_json jsonb NOT NULL DEFAULT '{}',
@@ -3397,6 +3423,7 @@ CREATE TABLE traffic_evidence_records (
   dns_evidence_json jsonb,
   summary_json jsonb NOT NULL DEFAULT '{}',
   blob_key text,
+  auxiliary_blob_keys text[] NOT NULL DEFAULT '{}',
   blob_sha256 text CHECK (blob_sha256 IS NULL OR blob_sha256 ~ '^[a-f0-9]{64}$'),
   blob_bytes bigint NOT NULL DEFAULT 0 CHECK (blob_bytes >= 0),
   expires_at timestamptz NOT NULL,
@@ -3426,12 +3453,18 @@ CREATE TABLE traffic_evidence_records (
   FOREIGN KEY (job_id, attempt_id) REFERENCES job_attempts (job_id, id) ON DELETE CASCADE,
   UNIQUE (job_id, attempt_id, seq)
 );
-CREATE INDEX traffic_evidence_project_time_idx ON traffic_evidence_records (project_id, observed_at DESC, id DESC);
-CREATE INDEX traffic_evidence_canvas_time_idx ON traffic_evidence_records (canvas_id, observed_at DESC, id DESC);
+CREATE INDEX traffic_evidence_observed_idx ON traffic_evidence_records (observed_at DESC, seq DESC, id DESC);
+CREATE INDEX traffic_evidence_project_time_idx ON traffic_evidence_records (project_id, observed_at DESC, seq DESC, id DESC);
+CREATE INDEX traffic_evidence_canvas_time_idx ON traffic_evidence_records (canvas_id, observed_at DESC, seq DESC, id DESC);
+CREATE INDEX traffic_evidence_job_time_idx ON traffic_evidence_records (job_id, observed_at DESC, seq DESC, id DESC);
+CREATE INDEX traffic_evidence_attempt_time_idx ON traffic_evidence_records (attempt_id, observed_at DESC, seq DESC, id DESC);
 CREATE INDEX traffic_evidence_job_attempt_idx ON traffic_evidence_records (job_id, attempt_id, seq);
 CREATE INDEX traffic_evidence_host_idx ON traffic_evidence_records (target_host) WHERE target_host IS NOT NULL;
+CREATE INDEX traffic_evidence_host_trgm_idx ON traffic_evidence_records USING gin (target_host gin_trgm_ops) WHERE target_host IS NOT NULL;
 CREATE INDEX traffic_evidence_egress_ip_idx ON traffic_evidence_records (observed_egress_ip) WHERE observed_egress_ip IS NOT NULL;
-CREATE INDEX traffic_evidence_expiry_idx ON traffic_evidence_records (expires_at) WHERE deleted_at IS NULL AND blob_key IS NOT NULL;
+CREATE INDEX traffic_evidence_expiry_idx ON traffic_evidence_records (expires_at) WHERE deleted_at IS NULL;
+CREATE INDEX traffic_evidence_blob_key_idx ON traffic_evidence_records (blob_key) WHERE blob_key IS NOT NULL;
+CREATE INDEX traffic_evidence_aux_blobs_gin_idx ON traffic_evidence_records USING gin (auxiliary_blob_keys) WHERE cardinality(auxiliary_blob_keys) > 0;
 
 -- #1579：Canvas 级显式覆盖前沿定列骨架（骨架进定列、领域扩展进 details_json）。
 CREATE TABLE canvas_coverage_items (

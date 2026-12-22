@@ -1,3 +1,4 @@
+import { Readable } from "node:stream";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { sql } from "../../db.js";
 import { isUuid, PROJECT_MISMATCH, projectScopeAllows } from "../../project-scope.js";
@@ -19,25 +20,31 @@ import {
   TrafficAuditPolicyPatchSchema,
   TrafficDeleteBodySchema,
   parseTrafficSortDir,
+  type IngestTrafficRecordInput,
 } from "./contract.js";
 import { addonLineToIngest } from "./capture-ingest.js";
 import {
   applyIdempotentShipperDropTotal,
+  beginTrafficAuditIngestRequest,
   markTrafficAuditAttemptAttached,
   recordLegacyShipperDropDelta,
+  registerTrafficAuditUploadedBlob,
   verifyTrafficAuditIngestToken,
 } from "./ingest-auth.js";
 import {
-  TrafficAuditSeqConflictError,
   deleteTrafficEvidence,
   getProjectTrafficAuditPolicy,
   getTrafficEvidenceDetail,
-  ingestTrafficRecordIdempotent,
+  ingestTrafficRecordsBatch,
+  openTrafficEvidenceDownload,
   purgeExpiredTrafficEvidence,
+  putTrafficBodyBlobStream,
   queryTrafficEvidence,
+  queryTrafficFacets,
   readTrafficEvidenceRaw,
   recordTrafficCaptureAlert,
   upsertProjectTrafficAuditPolicy,
+  type TrafficDownloadPart,
   type TrafficQueryFilters,
 } from "./store.js";
 import {
@@ -87,6 +94,8 @@ type TrafficQueryParams = {
   limit?: string;
   offset?: string;
   cursor?: string;
+  include_facets?: string;
+  include_total?: string;
 };
 
 function parseOptionalInt(raw: string | undefined): number | undefined {
@@ -97,7 +106,9 @@ function parseOptionalInt(raw: string | undefined): number | undefined {
 
 function parseBoolParam(raw: string | undefined): boolean | undefined {
   if (raw === undefined || raw === "") return undefined;
-  return raw === "true" || raw === "1";
+  if (raw === "true" || raw === "1") return true;
+  if (raw === "false" || raw === "0") return false;
+  return undefined;
 }
 
 function parseCsvParam(raw: string | undefined): string[] | undefined {
@@ -197,12 +208,25 @@ function buildBurpQueryFields(
     limit: parseOptionalInt(q.limit),
     offset: parseOptionalInt(q.offset),
     cursor,
+    includeFacets: parseBoolParam(q.include_facets),
+    includeTotal: parseBoolParam(q.include_total),
   };
 }
 
 async function runQueryOrReplyError(reply: FastifyReply, buildFilters: () => TrafficQueryFilters) {
   try {
     return await queryTrafficEvidence(buildFilters());
+  } catch (error) {
+    if (error instanceof InvalidTrafficFilterError) {
+      return reply.code(error.statusCode).send({ error: error.message, error_code: error.code });
+    }
+    throw error;
+  }
+}
+
+async function runFacetsOrReplyError(reply: FastifyReply, buildFilters: () => TrafficQueryFilters) {
+  try {
+    return await queryTrafficFacets(buildFilters());
   } catch (error) {
     if (error instanceof InvalidTrafficFilterError) {
       return reply.code(error.statusCode).send({ error: error.message, error_code: error.code });
@@ -278,7 +302,7 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
     return queryCanvasSurfaceTraffic(canvasId, projectId, { limit });
   });
 
-  app.get("/canvases/:id/traffic", async (req, reply) => {
+  const handleCanvasTraffic = async (req: { params: unknown; query?: unknown; actor?: { projectId?: string | null } }, reply: FastifyReply, facetsOnly: boolean) => {
     const { id: canvasId } = req.params as { id: string };
     const [canvas] = await sql`SELECT id, project_id FROM canvases WHERE id = ${canvasId}`;
     if (!canvas) return reply.code(404).send({ error: "canvas not found", error_code: "NOT_FOUND" });
@@ -289,17 +313,21 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
       return reply.code(400).send({ error: "invalid filter uuid", error_code: "INVALID_ID" });
     }
     const projectId = String(canvas.project_id);
-    return runQueryOrReplyError(reply, () => ({
+    const build = (): TrafficQueryFilters => ({
       actorProjectId: req.actor?.projectId,
       lockedProjectId: projectId,
       lockedCanvasId: canvasId,
       projectId,
       canvasId,
       ...buildBurpQueryFields(q, jobScope.ids, attemptScope.ids),
-    }));
-  });
+    });
+    return facetsOnly ? runFacetsOrReplyError(reply, build) : runQueryOrReplyError(reply, build);
+  };
 
-  app.get("/projects/:id/traffic", async (req, reply) => {
+  app.get("/canvases/:id/traffic", (req, reply) => handleCanvasTraffic(req, reply, false));
+  app.get("/canvases/:id/traffic/facets", (req, reply) => handleCanvasTraffic(req, reply, true));
+
+  const handleProjectTraffic = async (req: { params: unknown; query?: unknown; actor?: { projectId?: string | null } }, reply: FastifyReply, facetsOnly: boolean) => {
     const { id: projectId } = req.params as { id: string };
     const [project] = await sql`SELECT id FROM projects WHERE id = ${projectId}`;
     if (!project) return reply.code(404).send({ error: "project not found", error_code: "NOT_FOUND" });
@@ -319,16 +347,20 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
         return reply.code(404).send({ error: "canvas not found", error_code: "NOT_FOUND" });
       }
     }
-    return runQueryOrReplyError(reply, () => ({
+    const build = (): TrafficQueryFilters => ({
       actorProjectId: req.actor?.projectId,
       lockedProjectId: projectId,
       projectId,
       canvasIds: canvasScope.ids.length > 0 ? canvasScope.ids : undefined,
       ...buildBurpQueryFields(q, jobScope.ids, attemptScope.ids),
-    }));
-  });
+    });
+    return facetsOnly ? runFacetsOrReplyError(reply, build) : runQueryOrReplyError(reply, build);
+  };
 
-  app.get("/traffic-audit", async (req, reply) => {
+  app.get("/projects/:id/traffic", (req, reply) => handleProjectTraffic(req, reply, false));
+  app.get("/projects/:id/traffic/facets", (req, reply) => handleProjectTraffic(req, reply, true));
+
+  const handleGlobalTraffic = async (req: { query?: unknown; actor?: { projectId?: string | null } }, reply: FastifyReply, facetsOnly: boolean) => {
     const q = (req.query ?? {}) as TrafficQueryParams;
     const projectScope = parseScopeIdList(q.project_id, q.project_ids, isUuid);
     const canvasScope = parseScopeIdList(q.canvas_id, q.canvas_ids, isValidCanvasId);
@@ -361,13 +393,17 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
         return reply.code(404).send({ error: "canvas not found", error_code: "NOT_FOUND" });
       }
     }
-    return runQueryOrReplyError(reply, () => ({
+    const build = (): TrafficQueryFilters => ({
       actorProjectId,
       projectIds: effectiveProjectIds,
       canvasIds: canvasScope.ids.length > 0 ? canvasScope.ids : undefined,
       ...buildBurpQueryFields(q, jobScope.ids, attemptScope.ids),
-    }));
-  });
+    });
+    return facetsOnly ? runFacetsOrReplyError(reply, build) : runQueryOrReplyError(reply, build);
+  };
+
+  app.get("/traffic-audit", (req, reply) => handleGlobalTraffic(req, reply, false));
+  app.get("/traffic-audit/facets", (req, reply) => handleGlobalTraffic(req, reply, true));
 
   app.get("/traffic-audit/:id", async (req, reply) => {
     const { id } = req.params as { id: string };
@@ -407,6 +443,45 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
       sha256: result.sha256,
       payload: result.payload,
     };
+  });
+
+  app.get("/traffic-audit/:id/download", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!isUuid(id)) return reply.code(400).send({ error: "invalid traffic evidence id", error_code: "INVALID_ID" });
+    const rawPart = String(((req.query ?? {}) as { part?: string }).part ?? "envelope").trim().toLowerCase();
+    if (rawPart !== "envelope" && rawPart !== "request" && rawPart !== "response") {
+      return reply.code(400).send({ error: "invalid download part", error_code: "INVALID_QUERY" });
+    }
+    const controller = new AbortController();
+    req.raw.once("close", () => controller.abort());
+    const result = await openTrafficEvidenceDownload(
+      id,
+      req.actor?.projectId,
+      rawPart as TrafficDownloadPart,
+      controller.signal,
+    );
+    if (result.status !== "ok") {
+      if (result.status === "not_found") return reply.code(404).send({ error: "traffic evidence not found", error_code: "NOT_FOUND" });
+      if (result.status === "forbidden") return reply.code(403).send({ error: "project mismatch", error_code: PROJECT_MISMATCH });
+      if (result.status === "expired") {
+        return reply.code(410).send({ error: "traffic evidence expired", error_code: "TRAFFIC_EVIDENCE_EXPIRED", visibility: "expired" });
+      }
+      if (result.status === "deleted") {
+        return reply.code(410).send({ error: "traffic evidence deleted", error_code: "TRAFFIC_EVIDENCE_DELETED", visibility: "deleted" });
+      }
+      if (result.status === "unavailable") {
+        return reply.code(409).send({ error: "traffic evidence blob unavailable", error_code: "TRAFFIC_BLOB_UNAVAILABLE", visibility: "unavailable" });
+      }
+      return reply.code(404).send({ error: "metadata only record has no raw payload", error_code: "TRAFFIC_METADATA_ONLY", visibility: "metadata_only" });
+    }
+    reply.header("content-type", result.contentType);
+    reply.header("content-disposition", `attachment; filename="${result.filename}"`);
+    reply.header("x-content-type-options", "nosniff");
+    reply.header("cache-control", "no-store");
+    if (result.contentLength !== undefined) {
+      reply.header("content-length", String(result.contentLength));
+    }
+    return reply.send(Readable.from(result.stream));
   });
 
   app.delete("/traffic-audit/:id", async (req, reply) => {
@@ -470,6 +545,61 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
   });
 
   /**
+   * Internal sidecar-only streaming raw body blob upload endpoint.
+   * Streams arbitrarily large request/response bodies directly into CAS BlobStore with O(1) RAM.
+   */
+  void app.register(async (blobApp) => {
+    blobApp.removeAllContentTypeParsers();
+    blobApp.addContentTypeParser("*", (_req, payload, done) => {
+      done(null, payload);
+    });
+    blobApp.post("/internal/traffic-audit/v1/attempts/:attemptId/blobs", async (req, reply) => {
+      const { attemptId } = req.params as { attemptId: string };
+      if (!isUuid(attemptId)) {
+        return reply.code(400).send({ error: "invalid attempt id", error_code: "INVALID_ID" });
+      }
+      const lease = verifyTrafficAuditIngestToken(attemptId, req.headers.authorization);
+      if (!lease) {
+        return reply.code(401).send({ error: "invalid or expired traffic audit ingest token", error_code: "INVALID_INGEST_TOKEN" });
+      }
+      const endInFlight = beginTrafficAuditIngestRequest(attemptId);
+      try {
+        const contentTypeHeader = req.headers["x-traffic-content-type"] ?? req.headers["content-type"];
+        const contentType = typeof contentTypeHeader === "string" && contentTypeHeader.trim()
+          ? contentTypeHeader.split(";")[0]!.trim().slice(0, 160)
+          : "application/octet-stream";
+        const bodyStream = req.body as AsyncIterable<Uint8Array> | Buffer | undefined;
+        const iterable: AsyncIterable<Uint8Array> = Buffer.isBuffer(bodyStream)
+          ? (async function* () { yield bodyStream; })()
+          : (bodyStream ?? (async function* () {})());
+        const stored = await putTrafficBodyBlobStream(
+          lease.projectId,
+          lease.attemptId,
+          iterable,
+          { contentType },
+        );
+        markTrafficAuditAttemptAttached(attemptId);
+        registerTrafficAuditUploadedBlob(attemptId, {
+          blobKey: stored.blobKey,
+          sha256: stored.sha256,
+          bytes: stored.bytes,
+          contentType,
+        });
+        return {
+          ok: true,
+          attempt_id: attemptId,
+          blob_key: stored.blobKey,
+          sha256: stored.sha256,
+          bytes: stored.bytes,
+          content_type: contentType,
+        };
+      } finally {
+        endInFlight();
+      }
+    });
+  });
+
+  /**
    * Internal sidecar-only batch ingest endpoint (#1484 Phase 2).
    * Scope (project/canvas/job/attempt) is forced from the verified Attempt lease, never trusted from body.
    */
@@ -493,97 +623,106 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
         details: parsed.error.issues,
       });
     }
-    const scope = {
-      projectId: lease.projectId,
-      canvasId: lease.canvasId,
-      jobId: lease.jobId,
-      attemptId: lease.attemptId,
-    };
-    let ingested = 0;
-    let duplicates = 0;
-    let degradedDuplicates = 0;
-    let skipped = 0;
-    for (const rawItem of parsed.data.records) {
-      const recordInput = addonLineToIngest(rawItem, scope);
-      if (!recordInput) {
-        skipped += 1;
-        continue;
+    const endInFlight = beginTrafficAuditIngestRequest(attemptId);
+    try {
+      const scope = {
+        projectId: lease.projectId,
+        canvasId: lease.canvasId,
+        jobId: lease.jobId,
+        attemptId: lease.attemptId,
+      };
+      const validRecords: IngestTrafficRecordInput[] = [];
+      let skipped = 0;
+      for (const rawItem of parsed.data.records) {
+        const recordInput = addonLineToIngest(rawItem, scope);
+        if (!recordInput) {
+          skipped += 1;
+          continue;
+        }
+        if (!recordInput.agentInstanceId && lease.agentInstanceId) {
+          recordInput.agentInstanceId = lease.agentInstanceId;
+        }
+        if ((!recordInput.agentRole || recordInput.agentRole === "unknown") && lease.agentRole) {
+          recordInput.agentRole = lease.agentRole;
+        }
+        validRecords.push(recordInput);
       }
-      if (!recordInput.agentInstanceId && lease.agentInstanceId) {
-        recordInput.agentInstanceId = lease.agentInstanceId;
-      }
-      if ((!recordInput.agentRole || recordInput.agentRole === "unknown") && lease.agentRole) {
-        recordInput.agentRole = lease.agentRole;
-      }
+
+      let batchResult: Awaited<ReturnType<typeof ingestTrafficRecordsBatch>>;
       try {
-        const result = await ingestTrafficRecordIdempotent(recordInput, { maxBytesPerAttempt: lease.maxBytes });
-        if (result.outcome === "inserted") ingested += 1;
-        else if (result.outcome === "degraded_duplicate") degradedDuplicates += 1;
-        else duplicates += 1;
+        batchResult = await ingestTrafficRecordsBatch(validRecords);
       } catch (error) {
-        if (error instanceof TrafficAuditSeqConflictError) {
-          markTrafficAuditAttemptAttached(attemptId, ingested);
-          return reply.code(409).send({
-            error: error.message,
-            error_code: error.errorCode,
-            seq: error.seq,
-            mismatched_fields: error.mismatchedFields,
-            ingested,
-            duplicates,
-            degraded_duplicates: degradedDuplicates,
-            skipped,
-          });
+        if (error instanceof Error && error.message.startsWith("traffic_body_blob_")) {
+          return reply.code(400).send({ error: error.message, error_code: "INVALID_BODY_BLOB_REF" });
         }
         throw error;
       }
-    }
-    markTrafficAuditAttemptAttached(attemptId, ingested);
-    let droppedRecorded = 0;
-    if (parsed.data.dropped_total !== undefined) {
-      const targetTotal = parsed.data.dropped_total;
-      if (targetTotal > 0 || parsed.data.alert_code) {
-        const applied = await applyIdempotentShipperDropTotal(
-          attemptId,
-          targetTotal,
-          async (effectiveDelta, previousTotal) => {
-            const shouldRecordAlert = effectiveDelta > 0
-              || (Boolean(parsed.data.alert_code)
-                && (targetTotal === 0 || parsed.data.alert_code !== "shipper_dropped" || previousTotal === 0));
-            if (!shouldRecordAlert) return;
-            await recordTrafficCaptureAlert({
-              jobId: lease.jobId,
-              attemptId: lease.attemptId,
-              status: parsed.data.session_status ?? "incomplete",
-              alertCode: parsed.data.alert_code ?? "shipper_dropped",
-              alertMessage: parsed.data.alert_message ?? `sidecar dropped ${effectiveDelta} traffic record(s)`,
-              recordsDroppedDelta: effectiveDelta,
-            });
-          },
-        );
-        droppedRecorded = applied.effectiveDelta;
-      }
-    } else if ((parsed.data.dropped_delta && parsed.data.dropped_delta > 0) || parsed.data.alert_code) {
-      const legacyDelta = parsed.data.dropped_delta ?? 0;
-      await recordLegacyShipperDropDelta(attemptId, legacyDelta, async () => {
-        await recordTrafficCaptureAlert({
-          jobId: lease.jobId,
-          attemptId: lease.attemptId,
-          status: parsed.data.session_status ?? "incomplete",
-          alertCode: parsed.data.alert_code ?? "shipper_dropped",
-          alertMessage: parsed.data.alert_message ?? `sidecar dropped ${legacyDelta} traffic record(s)`,
-          recordsDroppedDelta: legacyDelta,
+
+      if (batchResult.conflict) {
+        markTrafficAuditAttemptAttached(attemptId, batchResult.ingested);
+        return reply.code(409).send({
+          error: batchResult.conflict.message,
+          error_code: batchResult.conflict.errorCode,
+          seq: batchResult.conflict.seq,
+          mismatched_fields: batchResult.conflict.mismatchedFields,
+          ingested: batchResult.ingested,
+          duplicates: batchResult.duplicates,
+          degraded_duplicates: batchResult.degradedDuplicates,
+          skipped,
         });
-      });
-      droppedRecorded = legacyDelta;
+      }
+
+      const { ingested, duplicates, degradedDuplicates } = batchResult;
+      markTrafficAuditAttemptAttached(attemptId, ingested);
+      let droppedRecorded = 0;
+      if (parsed.data.dropped_total !== undefined) {
+        const targetTotal = parsed.data.dropped_total;
+        if (targetTotal > 0 || parsed.data.alert_code) {
+          const applied = await applyIdempotentShipperDropTotal(
+            attemptId,
+            targetTotal,
+            async (effectiveDelta, previousTotal) => {
+              const shouldRecordAlert = effectiveDelta > 0
+                || (Boolean(parsed.data.alert_code)
+                  && (targetTotal === 0 || parsed.data.alert_code !== "shipper_dropped" || previousTotal === 0));
+              if (!shouldRecordAlert) return;
+              await recordTrafficCaptureAlert({
+                jobId: lease.jobId,
+                attemptId: lease.attemptId,
+                status: parsed.data.session_status ?? "incomplete",
+                alertCode: parsed.data.alert_code ?? "shipper_dropped",
+                alertMessage: parsed.data.alert_message ?? `sidecar dropped ${effectiveDelta} traffic record(s)`,
+                recordsDroppedDelta: effectiveDelta,
+              });
+            },
+          );
+          droppedRecorded = applied.effectiveDelta;
+        }
+      } else if ((parsed.data.dropped_delta && parsed.data.dropped_delta > 0) || parsed.data.alert_code) {
+        const legacyDelta = parsed.data.dropped_delta ?? 0;
+        await recordLegacyShipperDropDelta(attemptId, legacyDelta, async () => {
+          await recordTrafficCaptureAlert({
+            jobId: lease.jobId,
+            attemptId: lease.attemptId,
+            status: parsed.data.session_status ?? "incomplete",
+            alertCode: parsed.data.alert_code ?? "shipper_dropped",
+            alertMessage: parsed.data.alert_message ?? `sidecar dropped ${legacyDelta} traffic record(s)`,
+            recordsDroppedDelta: legacyDelta,
+          });
+        });
+        droppedRecorded = legacyDelta;
+      }
+      return {
+        ok: true,
+        attempt_id: attemptId,
+        ingested,
+        duplicates,
+        degraded_duplicates: degradedDuplicates,
+        skipped,
+        dropped_recorded: droppedRecorded,
+      };
+    } finally {
+      endInFlight();
     }
-    return {
-      ok: true,
-      attempt_id: attemptId,
-      ingested,
-      duplicates,
-      degraded_duplicates: degradedDuplicates,
-      skipped,
-      dropped_recorded: droppedRecorded,
-    };
   });
 }

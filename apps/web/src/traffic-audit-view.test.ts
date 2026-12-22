@@ -3,12 +3,13 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { JSDOM } from "jsdom";
 import { act, createElement } from "react";
-import { createRoot } from "react-dom/client";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import {
   CAPTURE_STATE_COPY,
   TRAFFIC_PAGE_SIZE,
+  buildTrafficDownloadEndpoint,
   buildTrafficEvidenceTaskLink,
+  buildTrafficFacetsEndpoint,
   buildTrafficListEndpoint,
   decodeBase64Payload,
   formatBytesCompact,
@@ -18,6 +19,9 @@ import {
   type TrafficQueryResponse,
 } from "./traffic-audit-api";
 import { TrafficAuditExplorer } from "./components/TrafficAuditExplorer";
+import { TrafficEvidenceDetailPane } from "./components/TrafficEvidenceDetailPane";
+import { ProjectTrafficPage } from "./pages/ProjectTrafficPage";
+import { api } from "./api";
 import {
   TRAFFIC_SESSION_SAMPLE_LIMIT,
   summarizeTrafficSessionAlerts,
@@ -239,8 +243,10 @@ test("inline traffic detail expands directly below the activated row, keeps focu
     window: dom.window,
     document: dom.window.document,
     HTMLElement: dom.window.HTMLElement,
+    HTMLInputElement: dom.window.HTMLInputElement,
     Element: dom.window.Element,
     Node: dom.window.Node,
+    Event: dom.window.Event,
     getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
     IS_REACT_ACT_ENVIRONMENT: true,
   };
@@ -308,6 +314,7 @@ test("inline traffic detail expands directly below the activated row, keeps focu
     },
   });
 
+  const { createRoot } = await import("react-dom/client");
   const container = dom.window.document.getElementById("root")!;
   const root = createRoot(container);
   try {
@@ -472,7 +479,6 @@ test("session alert banner aggregates incomplete drop alerts, collapses by defau
       records_captured: 12,
       records_dropped: 2,
       bytes_captured: 4096,
-      bytes_limit: 65536,
       alert_code: "shipper_dropped",
       alert_message: "http_502",
       started_at: "2026-12-13T07:00:00.000Z",
@@ -492,7 +498,6 @@ test("session alert banner aggregates incomplete drop alerts, collapses by defau
       records_captured: 9,
       records_dropped: 1,
       bytes_captured: 2048,
-      bytes_limit: 65536,
       alert_code: "shipper_dropped",
       alert_message: "URLError:<urlopen error [Errno 32] Broken pipe>",
       started_at: "2026-12-13T07:06:00.000Z",
@@ -512,7 +517,6 @@ test("session alert banner aggregates incomplete drop alerts, collapses by defau
       records_captured: 8,
       records_dropped: 2,
       bytes_captured: 1024,
-      bytes_limit: 65536,
       alert_code: "shipper_dropped",
       alert_message: "http_502",
       started_at: "2026-12-13T07:11:00.000Z",
@@ -535,8 +539,10 @@ test("session alert banner aggregates incomplete drop alerts, collapses by defau
     window: dom.window,
     document: dom.window.document,
     HTMLElement: dom.window.HTMLElement,
+    HTMLInputElement: dom.window.HTMLInputElement,
     Element: dom.window.Element,
     Node: dom.window.Node,
+    Event: dom.window.Event,
     getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
     IS_REACT_ACT_ENVIRONMENT: true,
   };
@@ -566,6 +572,7 @@ test("session alert banner aggregates incomplete drop alerts, collapses by defau
     },
   });
 
+  const { createRoot } = await import("react-dom/client");
   const container = dom.window.document.getElementById("root")!;
   const root = createRoot(container);
   try {
@@ -633,7 +640,6 @@ test("101 synthetic sessions truncated to the newest 100 never present hidden ol
     records_captured: 10,
     records_dropped: alerted ? 2 : 0,
     bytes_captured: 1024,
-    bytes_limit: 65536,
     alert_code: alerted ? "shipper_dropped" : null,
     alert_message: alerted ? "http_502" : null,
     started_at: new Date(Date.UTC(2026, 11, 14, 10, 0, 0) - index * 60_000).toISOString(),
@@ -667,8 +673,10 @@ test("101 synthetic sessions truncated to the newest 100 never present hidden ol
     window: dom.window,
     document: dom.window.document,
     HTMLElement: dom.window.HTMLElement,
+    HTMLInputElement: dom.window.HTMLInputElement,
     Element: dom.window.Element,
     Node: dom.window.Node,
+    Event: dom.window.Event,
     getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
     IS_REACT_ACT_ENVIRONMENT: true,
   };
@@ -699,6 +707,7 @@ test("101 synthetic sessions truncated to the newest 100 never present hidden ol
     },
   });
 
+  const { createRoot } = await import("react-dom/client");
   const container = dom.window.document.getElementById("root")!;
   const root = createRoot(container);
   try {
@@ -739,8 +748,10 @@ test("#1609 truncated search discloses incomplete window on empty results and ar
     window: dom.window,
     document: dom.window.document,
     HTMLElement: dom.window.HTMLElement,
+    HTMLInputElement: dom.window.HTMLInputElement,
     Element: dom.window.Element,
     Node: dom.window.Node,
+    Event: dom.window.Event,
     getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
     IS_REACT_ACT_ENVIRONMENT: true,
   };
@@ -842,6 +853,7 @@ test("#1609 truncated search discloses incomplete window on empty results and ar
     });
   };
 
+  const { createRoot } = await import("react-dom/client");
   const container = dom.window.document.getElementById("root")!;
   const root = createRoot(container);
   try {
@@ -949,8 +961,10 @@ test("TrafficAuditExplorer paginates beyond 200 records via keyset cursor, retri
     window: dom.window,
     document: dom.window.document,
     HTMLElement: dom.window.HTMLElement,
+    HTMLInputElement: dom.window.HTMLInputElement,
     Element: dom.window.Element,
     Node: dom.window.Node,
+    Event: dom.window.Event,
     getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
     IS_REACT_ACT_ENVIRONMENT: true,
   };
@@ -1019,6 +1033,7 @@ test("TrafficAuditExplorer paginates beyond 200 records via keyset cursor, retri
     return response;
   };
 
+  const { createRoot } = await import("react-dom/client");
   const container = dom.window.document.getElementById("root")!;
   const root = createRoot(container);
   const findLoadMoreBtn = () =>
@@ -1130,6 +1145,332 @@ test("TrafficAuditExplorer paginates beyond 200 records via keyset cursor, retri
   } finally {
     await act(async () => root.unmount());
     trafficAuditApi.list = originalList;
+    dom.window.close();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
+
+test("TrafficAuditExplorer splits list from async /facets and triggers cursor loadMore when IntersectionObserver intersects sentinel", async () => {
+  assert.equal(
+    buildTrafficFacetsEndpoint("global", {}, { project_ids: "p1", limit: 50, cursor: "cur", include_facets: false }),
+    "/traffic-audit/facets?project_ids=p1",
+  );
+  assert.equal(
+    buildTrafficDownloadEndpoint("ev-1", "response"),
+    "/traffic-audit/ev-1/download?part=response",
+  );
+  assert.equal(formatBytesCompact(2 * 1024 * 1024 * 1024), "2.00 GiB");
+
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://127.0.0.1/traffic-audit" });
+  const observerCallbacks: Array<IntersectionObserverCallback> = [];
+  class FakeIntersectionObserver {
+    constructor(cb: IntersectionObserverCallback) {
+      observerCallbacks.push(cb);
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+    takeRecords() { return []; }
+    root = null;
+    rootMargin = "";
+    thresholds = [];
+  }
+  const globals = {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    IntersectionObserver: FakeIntersectionObserver,
+    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = new Map(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { value, writable: true, configurable: true });
+  }
+
+  const origList = trafficAuditApi.list;
+  const origFacets = trafficAuditApi.facets;
+  const listCalls: Array<Record<string, unknown>> = [];
+  let facetsCallCount = 0;
+
+  trafficAuditApi.list = async (_scope, _ids, params) => {
+    listCalls.push({ ...params });
+    if (!params.cursor) {
+      return {
+        items: [makeRecord(1), makeRecord(2)],
+        total: null,
+        has_more: true,
+        next_cursor: "cur-2",
+        capture_state: "observed",
+        sessions: [],
+      };
+    }
+    return {
+      items: [makeRecord(3)],
+      total: null,
+      has_more: false,
+      next_cursor: null,
+      capture_state: "observed",
+      sessions: [],
+    };
+  };
+  trafficAuditApi.facets = async () => {
+    facetsCallCount += 1;
+    return {
+      total: 3,
+      capture_state: "observed",
+      sessions: [],
+      facets: {
+        target_ips: ["10.20.0.11"],
+        egress_ips: ["172.20.0.5"],
+        proxy_entries: [],
+        target_hosts: ["svc-1.example.internal"],
+        agent_instance_ids: ["auditor-1"],
+        job_ids: ["job-11111111"],
+        attempt_ids: ["att-111111"],
+        projects: [{ id: "proj-1", name: "Async Facet Project", record_count: 3 }],
+        canvases: [],
+        jobs: [],
+        attempts: [],
+      },
+    };
+  };
+
+  const { createRoot } = await import("react-dom/client");
+  const container = dom.window.document.getElementById("root")!;
+  const root = createRoot(container);
+  try {
+    await act(async () => {
+      root.render(createElement(MemoryRouter, { initialEntries: ["/traffic-audit"] }, createElement(TrafficAuditExplorer, { scope: "global" })));
+    });
+    assert.equal(listCalls.length, 1);
+    assert.equal(listCalls[0]?.include_facets, false);
+    assert.equal(listCalls[0]?.include_total, false);
+    assert.equal(facetsCallCount, 1);
+    assert.equal(container.querySelectorAll("tbody tr.traffic-table-row").length, 2);
+    assert.match(container.textContent ?? "", /加载更多（2 \/ 3）/);
+    assert.ok(observerCallbacks.length >= 1, "sentinel registers IntersectionObserver");
+
+    await act(async () => {
+      observerCallbacks.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+    });
+    assert.equal(listCalls.length, 2);
+    assert.equal(listCalls[1]?.cursor, "cur-2");
+    assert.equal(facetsCallCount, 1, "loadMore must not re-fetch /facets");
+    assert.equal(container.querySelectorAll("tbody tr.traffic-table-row").length, 3);
+  } finally {
+    await act(async () => root.unmount());
+    trafficAuditApi.list = origList;
+    trafficAuditApi.facets = origFacets;
+    dom.window.close();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
+
+test("ProjectTrafficPage displays inherited vs project retention override without byte quota inputs and resets to global default", async () => {
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://127.0.0.1/projects/proj-1/traffic" });
+  const globals = {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    HTMLInputElement: dom.window.HTMLInputElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    Event: dom.window.Event,
+    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = new Map(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { value, writable: true, configurable: true });
+  }
+
+  const origGetPolicy = trafficAuditApi.getPolicy;
+  const origUpdatePolicy = trafficAuditApi.updatePolicy;
+  const origList = trafficAuditApi.list;
+  const origFacets = trafficAuditApi.facets;
+  const origSettings = api.settings;
+
+  const patches: Array<Record<string, unknown>> = [];
+  let currentPolicy = {
+    project_id: "proj-1",
+    enabled: true,
+    allow_tls_decryption: true,
+    authorized_scope: { environment_label: "lab", targets: ["127.0.0.1"] },
+    retention_days: 30,
+    retention_days_override: null as number | null,
+    global_retention_days: 30,
+    retention_days_source: "global" as "global" | "project",
+    updated_by: null,
+    updated_at: null,
+  };
+
+  trafficAuditApi.getPolicy = async () => ({ ...currentPolicy });
+  trafficAuditApi.updatePolicy = async (_pid, patch) => {
+    patches.push({ ...patch });
+    if ("retention_days" in patch) {
+      if (patch.retention_days === null) {
+        currentPolicy = { ...currentPolicy, retention_days: 30, retention_days_override: null, retention_days_source: "global" };
+      } else if (typeof patch.retention_days === "number") {
+        currentPolicy = { ...currentPolicy, retention_days: patch.retention_days, retention_days_override: patch.retention_days, retention_days_source: "project" };
+      }
+    }
+    return { ...currentPolicy };
+  };
+  trafficAuditApi.list = async () => ({
+    items: [],
+    total: null,
+    has_more: false,
+    next_cursor: null,
+    capture_state: "no_traffic_observed",
+    sessions: [],
+  });
+  trafficAuditApi.facets = async () => ({
+    total: 0,
+    capture_state: "no_traffic_observed",
+    sessions: [],
+    facets: {
+      target_ips: [], egress_ips: [], proxy_entries: [], target_hosts: [],
+      agent_instance_ids: [], job_ids: [], attempt_ids: [],
+    },
+  });
+  api.settings = async () => ({ effective_rules: { allowEgress: true } } as never);
+
+  const { createRoot } = await import("react-dom/client");
+  const container = dom.window.document.getElementById("root")!;
+  const root = createRoot(container);
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          MemoryRouter,
+          { initialEntries: ["/projects/proj-1/traffic"] },
+          createElement(Routes, null, createElement(Route, { path: "/projects/:projectId/traffic", element: createElement(ProjectTrafficPage) })),
+        ),
+      );
+    });
+    assert.match(container.textContent ?? "", /保留 30 天（继承全局 · 不限大小）/);
+    assert.doesNotMatch(container.textContent ?? "", /单 Attempt 上限/);
+
+    const expandBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent?.includes("保留策略与范围"));
+    assert.ok(expandBtn);
+    await act(async () => { expandBtn.click(); });
+    assert.doesNotMatch(container.textContent ?? "", /单 Attempt 上限/);
+
+    const numInput = container.querySelector<HTMLInputElement>('input[type="number"]')!;
+    assert.equal(numInput.value, "");
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(numInput, "90");
+      numInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      numInput.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    });
+    const saveBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent?.trim() === "保存策略")!;
+    await act(async () => { saveBtn.click(); });
+    assert.equal(patches.at(-1)?.retention_days, 90);
+    assert.match(container.textContent ?? "", /保留 90 天（项目覆盖 · 不限大小）/);
+
+    const resetBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent?.includes("恢复继承全局"))!;
+    assert.ok(resetBtn);
+    await act(async () => { resetBtn.click(); });
+    assert.equal(patches.at(-1)?.retention_days, null);
+    assert.match(container.textContent ?? "", /保留 30 天（继承全局 · 不限大小）/);
+  } finally {
+    await act(async () => root.unmount());
+    trafficAuditApi.getPolicy = origGetPolicy;
+    trafficAuditApi.updatePolicy = origUpdatePolicy;
+    trafficAuditApi.list = origList;
+    trafficAuditApi.facets = origFacets;
+    api.settings = origSettings;
+    dom.window.close();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
+
+test("TrafficEvidenceDetailPane shows truncated large-body preview banner and triggers streaming part download", async () => {
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://127.0.0.1/traffic" });
+  const globals = {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    HTMLInputElement: dom.window.HTMLInputElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    Event: dom.window.Event,
+    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = new Map(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { value, writable: true, configurable: true });
+  }
+
+  const origDownload = trafficAuditApi.download;
+  const downloads: Array<{ id: string; part: string }> = [];
+  trafficAuditApi.download = async (id, part = "envelope") => {
+    downloads.push({ id, part });
+  };
+
+  const { createRoot } = await import("react-dom/client");
+  const container = dom.window.document.getElementById("root")!;
+  const root = createRoot(container);
+  try {
+    const rec = makeRecord(1);
+    await act(async () => {
+      root.render(
+        createElement(
+          MemoryRouter,
+          null,
+          createElement(TrafficEvidenceDetailPane, {
+            detail: rec,
+            rawPayload: {
+              id: rec.id,
+              project_id: rec.project_id,
+              canvas_id: rec.canvas_id,
+              job_id: rec.job_id,
+              attempt_id: rec.attempt_id,
+              capture_status: "complete",
+              visibility: "available",
+              sha256: "a".repeat(64),
+              payload: {
+                request: { method: "GET", url: "https://svc-1.example.internal/large", headers: [], body_base64: null },
+                response: {
+                  status_code: 200,
+                  headers: [["content-type", "application/octet-stream"]],
+                  body_base64: Buffer.from("preview-bytes").toString("base64"),
+                  body_blob: { sha256: "b".repeat(64), bytes: 80 * 1024 * 1024, truncated: true },
+                  body_bytes: 80 * 1024 * 1024,
+                  body_truncated: true,
+                },
+              },
+            },
+            rawLoading: false,
+            rawError: null,
+            onClose: () => {},
+            onDeleted: () => {},
+          }),
+        ),
+      );
+    });
+    assert.match(container.textContent ?? "", /正文超过在线预览上限/);
+    assert.match(container.textContent ?? "", /80\.00 MiB/);
+    const downloadBodyBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent?.includes("下载完整正文"));
+    assert.ok(downloadBodyBtn);
+    await act(async () => { downloadBodyBtn.click(); });
+    assert.deepEqual(downloads, [{ id: rec.id, part: "response" }]);
+  } finally {
+    await act(async () => root.unmount());
+    trafficAuditApi.download = origDownload;
     dom.window.close();
     for (const [key, descriptor] of previous) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);

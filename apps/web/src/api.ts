@@ -1482,6 +1482,8 @@ export interface GlobalSettings {
   effective_finding_protocol: EffectiveFindingProtocol;
   active_by_agent_cli: Record<string, number>;
   active_by_provider: Record<string, number>;
+  effective_traffic_audit_retention_days?: number;
+  default_traffic_audit_retention_days?: number;
 }
 
 export interface DataExportRow {

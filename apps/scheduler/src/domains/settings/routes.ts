@@ -13,6 +13,10 @@ import {
   stripFindingProtocolFromRules,
 } from "../../core.js";
 import { PLATFORM_DEFAULT_AGENT_CLI } from "../role-runtime-snapshot/index.js";
+import {
+  DEFAULT_RETENTION_DAYS,
+  resolveGlobalTrafficAuditRetentionDays,
+} from "../traffic-audit/contract.js";
 import { sql } from "../../db.js";
 import { lockCredentialProjectReferences } from "../../credential-project-references.js";
 import { loadReadiness, type ReadinessMaterialSource } from "../../readiness.js";
@@ -180,6 +184,8 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
     return {
       rules,
       effective_rules: await globalRules(sql),
+      effective_traffic_audit_retention_days: resolveGlobalTrafficAuditRetentionDays(rules),
+      default_traffic_audit_retention_days: DEFAULT_RETENTION_DAYS,
       finding_protocol: findingProtocol ?? null,
       effective_finding_protocol: resolveFindingProtocol(findingProtocol),
       active_by_agent_cli: aggregateActive(activeRows, "agent_cli"),
@@ -230,9 +236,12 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
              agent_snapshot_json->>'credential_provider' AS provider,
              COUNT(*)::int AS count
       FROM jobs WHERE status IN ('claimed','provisioning','running') GROUP BY 1, 2`;
+    const savedRules = stripFindingProtocolFromRules(merged);
     return {
-      rules: stripFindingProtocolFromRules(merged),
+      rules: savedRules,
       effective_rules: await globalRules(sql),
+      effective_traffic_audit_retention_days: resolveGlobalTrafficAuditRetentionDays(savedRules),
+      default_traffic_audit_retention_days: DEFAULT_RETENTION_DAYS,
       finding_protocol: parseStoredFindingProtocolConfig(merged.finding_protocol) ?? null,
       effective_finding_protocol: effectiveFindingProtocol,
       active_by_agent_cli: aggregateActive(activeRows, "agent_cli"),

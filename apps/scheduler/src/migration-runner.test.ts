@@ -22,11 +22,13 @@ test("schema baseline declares SCHEMA_VERSION and has no migration ledger", asyn
   );
   assert.ok(match, "schema.sql must declare schema_meta version");
   assert.equal(Number(match[1]), SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 99);
+  assert.equal(SCHEMA_VERSION, 100);
   assert.match(body, /CREATE TABLE project_goal_rounds/);
   assert.match(body, /CREATE TABLE project_goal_revisions/);
   assert.match(body, /CREATE TABLE project_autodispatch_decisions/);
   assert.doesNotMatch(body, /CREATE TABLE project_automation_(?:rules|events|receipts)/);
+  assert.match(body, /auxiliary_blob_keys text\[\] NOT NULL DEFAULT '\{\}'/);
+  assert.doesNotMatch(body, /max_bytes_per_attempt|max_bytes_per_project|bytes_limit/);
   assert.match(body, /CREATE TABLE project_knowledge_human_reviews[\s\S]*?vote text NOT NULL CHECK \(vote IN \('up', 'down'\)\)/);
   assert.match(body, /CREATE TABLE project_traffic_audit_policies[\s\S]*?enabled boolean NOT NULL DEFAULT true,\s*allow_tls_decryption boolean NOT NULL DEFAULT true,/);
   assert.match(body, /CREATE TABLE runtime_data_layers[\s\S]*?enabled boolean NOT NULL DEFAULT true,/);
