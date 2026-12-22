@@ -1,3 +1,5 @@
+@import "./rule-editor.css";
+
 /* Delivery baseline summary & server-side automation rules UI styles.
  * Adheres to docs/UI_DESIGN_SPEC.md: single-surface glass, theme tokens only,
  * tabular numerals, zero nested cards, full light/dark and reduced-motion parity. */

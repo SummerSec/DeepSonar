@@ -29,7 +29,6 @@ import { FilterBar } from "../FilterBar";
 import { useOperationFeedback } from "../../use-operation-feedback";
 import { EmptyState, PageSkeleton, PrimaryButton, SecondaryButton } from "../../ui";
 import {
-  EVENT_TYPE_LABELS,
   RECEIPT_OUTCOME_META,
   RECEIPT_OUTCOME_OPTIONS,
   TRIGGER_KIND_LABELS,
@@ -38,13 +37,18 @@ import {
   isAccessDeniedError,
 } from "./delivery-automation-model";
 import { ProjectAutomationRuleForm } from "./ProjectAutomationRuleForm";
+import { eventText, nextTime, scheduleText, taskLabel } from "./rule-editor";
 
 interface ProjectAutomationPanelProps {
   projectId: string;
   projectActive?: boolean;
 }
 
-export function ProjectAutomationPanel({
+export function ProjectAutomationPanel(props: ProjectAutomationPanelProps) {
+  return <AutomationPanel key={props.projectId} {...props} />;
+}
+
+function AutomationPanel({
   projectId,
   projectActive = true,
 }: ProjectAutomationPanelProps) {
@@ -71,6 +75,7 @@ export function ProjectAutomationPanel({
   const [receiptRuleFilter, setReceiptRuleFilter] = useState("");
   const [receiptOutcomeFilter, setReceiptOutcomeFilter] = useState<AutomationReceiptOutcome | "">("");
 
+  const receiptAnchor = useRef<HTMLDivElement>(null);
   const seqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -160,8 +165,6 @@ export function ProjectAutomationPanel({
       setComposerOpen(false);
       setEditingRule(null);
       await load(true);
-    } catch (err) {
-      flash(`保存失败：${err instanceof Error ? err.message : err}`, "error");
     } finally {
       setSubmittingForm(false);
     }
@@ -260,6 +263,19 @@ export function ProjectAutomationPanel({
     );
   }
 
+  if (composerOpen) return (
+    <ProjectAutomationRuleForm
+      projectId={projectId}
+      initialRule={editingRule}
+      submitting={submittingForm}
+      onCancel={() => {
+        setComposerOpen(false);
+        setEditingRule(null);
+      }}
+      onSubmit={handleSaveRule}
+    />
+  );
+
   const ruleList = rules ?? [];
   const hasReceiptFilters = Boolean(receiptRuleFilter || receiptOutcomeFilter);
 
@@ -300,25 +316,10 @@ export function ProjectAutomationPanel({
         </div>
       </section>
 
-      {composerOpen && (
-        <ProjectAutomationRuleForm
-          initialRule={editingRule}
-          submitting={submittingForm}
-          onCancel={() => {
-            setComposerOpen(false);
-            setEditingRule(null);
-          }}
-          onSubmit={handleSaveRule}
-        />
-      )}
-
       <section className="ds-surface" aria-label="服务端触发规则列表">
         <div className="da-surface-header">
           <div className="da-surface-heading">
             <h2 className="da-surface-title">服务端触发规则</h2>
-            <p className="da-surface-subtitle">
-              脱离个人电脑在线依赖；建单与触发回执在单一数据库事务内原子提交，触发前实时重验授权与镜像。
-            </p>
           </div>
           <div className="da-actions-row">
             <Link to={`/projects/${projectId}/findings?panel=summary`} className="da-link-btn">
@@ -334,7 +335,7 @@ export function ProjectAutomationPanel({
               <RotateCw size={14} trigger="auto" />
               {refreshing ? "刷新中…" : "刷新"}
             </button>
-            {projectActive && !composerOpen && (
+            {projectActive && (
               <PrimaryButton
                 onClick={() => {
                   setEditingRule(null);
@@ -352,7 +353,7 @@ export function ProjectAutomationPanel({
           <div className="p-6">
             <EmptyState
               title="尚未配置服务端触发规则"
-              hint="新建周期或事件触发规则后，服务端会在关机离线状态下按预授权模板自动建单并防重。"
+              hint="设置定时执行或事件触发，规则由服务端运行。"
               action={
                 projectActive && (
                   <PrimaryButton
@@ -390,33 +391,29 @@ export function ProjectAutomationPanel({
                         {rule.allow_automation_chain ? `允许级联 ≤${rule.max_chain_depth} 层` : "禁止自动级联"}
                       </span>
                     </div>
+                    <div className="ar-summary">
+                      {rule.trigger_kind === "schedule"
+                        ? scheduleText(rule.cron_expr ?? "", rule.timezone ?? "Asia/Shanghai")
+                        : rule.event_type && eventText(rule.event_type, rule.event_filter)}
+                      {" · 尝试创建" + taskLabel(rule.template)}
+                    </div>
                     {rule.description && <p className="da-surface-subtitle">{rule.description}</p>}
+                    {rule.trigger_kind === "schedule" && <div className="da-row-meta">
+                      {rule.enabled && <span>下次触发 {nextTime(rule) ?? "暂未确定"} {rule.timezone}</span>}
+                      <span>允许延迟 {rule.misfire_grace_seconds} 秒</span>
+                    </div>}
                     <div className="da-row-meta">
-                      {rule.trigger_kind === "schedule" ? (
-                        <>
-                          <span className="da-mono">Cron: {rule.cron_expr}</span>
-                          <span>时区: {rule.timezone}</span>
-                          <span>宽限: {rule.misfire_grace_seconds}s</span>
-                          <span>下次触发: {formatShortTimestamp(rule.next_fire_at)}</span>
-                        </>
-                      ) : (
-                        <>
-                          <span>事件: {rule.event_type ? EVENT_TYPE_LABELS[rule.event_type] : "—"}</span>
-                          {rule.event_filter.object_key && (
-                            <span className="da-mono">对象: {rule.event_filter.object_key}</span>
-                          )}
-                          {rule.event_filter.logical_key_prefix && (
-                            <span className="da-mono">前缀: {rule.event_filter.logical_key_prefix}</span>
-                          )}
-                        </>
-                      )}
-                      <span>
-                        建单 {rule.stats.created} · 去重 {rule.stats.deduplicated} · 跳过 {rule.stats.skipped} · 阻断 {rule.stats.blocked}
-                      </span>
+                      累计已创建 {rule.stats.created} · 去重 {rule.stats.deduplicated} · 跳过 {rule.stats.skipped} · 受阻或失败 {rule.stats.blocked}
                     </div>
                   </div>
 
                   <div className="da-actions-row">
+                    <button type="button" className="da-link-btn" onClick={() => {
+                      setReceiptRuleFilter(rule.id);
+                      setReceiptOutcomeFilter("");
+                      receiptAnchor.current?.focus();
+                      receiptAnchor.current?.scrollIntoView?.({ block: "start" });
+                    }}>查看记录</button>
                     <button
                       type="button"
                       className="da-link-btn"
@@ -429,33 +426,36 @@ export function ProjectAutomationPanel({
                       type="button"
                       className="da-link-btn"
                       onClick={() => {
-                        setManualRuleId((curr) => (curr === rule.id ? null : rule.id));
-                        setManualReason("");
-                        setManualVersion("");
-                      }}
-                    >
-                      <Workflow size={14} trigger="auto" />
-                      手动放行
-                    </button>
-                    <button
-                      type="button"
-                      className="da-link-btn"
-                      onClick={() => {
                         setEditingRule(rule);
                         setComposerOpen(true);
                       }}
                     >
                       编辑
                     </button>
-                    <button
-                      type="button"
-                      className="da-link-btn"
-                      data-tone="danger"
-                      onClick={() => void handleDeleteRule(rule)}
-                    >
-                      <Trash size={14} trigger="auto" />
-                      删除
-                    </button>
+                    <details className="ar-more">
+                      <summary className="da-link-btn">更多</summary>
+                      <button
+                        type="button"
+                        className="da-link-btn"
+                        onClick={() => {
+                          setManualRuleId((curr) => (curr === rule.id ? null : rule.id));
+                          setManualReason("");
+                          setManualVersion("");
+                        }}
+                      >
+                        <Workflow size={14} trigger="auto" />
+                        手动放行
+                      </button>
+                      <button
+                        type="button"
+                        className="da-link-btn"
+                        data-tone="danger"
+                        onClick={() => void handleDeleteRule(rule)}
+                      >
+                        <Trash size={14} trigger="auto" />
+                        删除
+                      </button>
+                    </details>
                   </div>
                 </div>
 
@@ -515,42 +515,44 @@ export function ProjectAutomationPanel({
       </section>
 
       {/* 不可变触发回执流水 */}
-      <FilterBar
-        label="触发回执筛选"
-        summary={
-          receiptsTruncated
-            ? `展示最近 ${receipts.length} 条不可变回执（已截断）`
-            : `共 ${receipts.length} 条不可变触发回执`
-        }
-        onClear={
-          hasReceiptFilters
-            ? () => {
-                setReceiptRuleFilter("");
-                setReceiptOutcomeFilter("");
-              }
-            : undefined
-        }
-      >
-        <SearchableSelect
-          label="按规则筛选"
-          placeholder="全部规则"
-          value={receiptRuleFilter}
-          onChange={setReceiptRuleFilter}
-          options={ruleFilterOptions}
-          clearable
-          searchable={ruleFilterOptions.length > 6}
-          emptyText="暂无规则"
-        />
-        <SearchableSelect
-          label="回执结果"
-          placeholder="全部结果"
-          value={receiptOutcomeFilter}
-          onChange={(v) => setReceiptOutcomeFilter(v as AutomationReceiptOutcome | "")}
-          options={RECEIPT_OUTCOME_OPTIONS}
-          clearable
-          searchable={false}
-        />
-      </FilterBar>
+      <div tabIndex={-1} ref={receiptAnchor} aria-label="查看触发记录" role="region">
+        <FilterBar
+          label="触发回执筛选"
+          summary={
+            receiptsTruncated
+              ? `展示最近 ${receipts.length} 条不可变回执（已截断）`
+              : `共 ${receipts.length} 条不可变触发回执`
+          }
+          onClear={
+            hasReceiptFilters
+              ? () => {
+                  setReceiptRuleFilter("");
+                  setReceiptOutcomeFilter("");
+                }
+              : undefined
+          }
+        >
+          <SearchableSelect
+            label="按规则筛选"
+            placeholder="全部规则"
+            value={receiptRuleFilter}
+            onChange={setReceiptRuleFilter}
+            options={ruleFilterOptions}
+            clearable
+            searchable={ruleFilterOptions.length > 6}
+            emptyText="暂无规则"
+          />
+          <SearchableSelect
+            label="回执结果"
+            placeholder="全部结果"
+            value={receiptOutcomeFilter}
+            onChange={(v) => setReceiptOutcomeFilter(v as AutomationReceiptOutcome | "")}
+            options={RECEIPT_OUTCOME_OPTIONS}
+            clearable
+            searchable={false}
+          />
+        </FilterBar>
+      </div>
 
       <section className="ds-surface" aria-label="不可变触发回执记录">
         <div className="da-surface-header">

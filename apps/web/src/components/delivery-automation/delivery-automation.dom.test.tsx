@@ -6,6 +6,9 @@ import { MemoryRouter } from "react-router-dom";
 import type { DeliverySummaryResponse } from "@deepsonar/shared-types";
 import { ConfirmDialogProvider } from "../ConfirmDialog";
 import { ProjectDeliverySummaryPanel } from "./ProjectDeliverySummaryPanel";
+import { ProjectAutomationRuleForm } from "./ProjectAutomationRuleForm";
+import { RuleFiles } from "./RuleFiles";
+import { activeFilter, eventText, fileEvent, initEditor, nextTime, readTime, ruleBody, scheduleText } from "./rule-editor";
 import { ProjectAutomationPanel } from "./ProjectAutomationPanel";
 import type { AutomationReceiptItem, AutomationRuleItem } from "../../delivery-automation-api";
 
@@ -464,6 +467,11 @@ test("自动触发规则面板支持列表展示、启停切换、手动放行�
     });
     assert.equal(patchCalled, true);
 
+    // Inspect receipts without triggering a manual dispatch.
+    const inspect = [...container.querySelectorAll("button")].find(b => b.textContent === "查看记录")!;
+    await act(async () => { inspect.click(); });
+    assert.equal(manualTriggerCalled, false);
+    assert.match(container.textContent!, /累计已创建 2/);
     // Open manual override panel, fill reason, submit.
     const manualBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("手动放行"));
     assert.ok(manualBtn);
@@ -488,4 +496,159 @@ test("自动触发规则面板支持列表展示、启停切换、手动放行�
     globalThis.fetch = originalFetch;
     await cleanup();
   }
+});
+
+test("新建保留原有时间、契约、权限和配额默认值，事件切换不提交隐藏条件", () => {
+  const d = initEditor();
+  d.name = "  周一  ";
+  assert.deepEqual(ruleBody(d), {
+    name: "周一", description: "", enabled: true, trigger_kind: "schedule",
+    cron_expr: "0 9 * * 1", timezone: "Asia/Shanghai", misfire_grace_seconds: 300,
+    event_filter: {}, precondition: null, work_dedupe_mode: "per_rule",
+    allow_automation_chain: false, max_chain_depth: 3, max_dispatches_per_window: 20,
+    dispatch_window_seconds: 86400,
+    template: {
+      title_template: "周期核对：{{delivery_batch}} {{object_key}} {{target_version}}",
+      content_template: "按预授权模板执行只读基线核对并输出可追溯证据。",
+      allow_egress: false, delivery_defaults: { delivery_batch_mode: "iso_week" },
+      task_contract: {
+        schema_version: 1, template_id: "whitebox", template_version: 1,
+        objective: "核对指定基线版本的材料完整性与风险状态", targets: ["project-baseline"],
+        scope: ["只读交付核对"], exclusions: [], acceptance: ["输出带引用版本的只读核对证据与独立复核结论"],
+        evidence: ["引用共享资产版本与核对记录"], stop_conditions: ["遇到权限或前置缺失立即停止"],
+        cleanup: [], materials: [], hypotheses: [], allowed_actions: ["read"], required_actions: ["read"],
+        forbidden_actions: ["write"], credential_refs: [], prerequisites: [],
+      },
+    },
+  });
+  d.kind = "event";
+  d.eventDrafts[fileEvent] = { scope: "exact", filter: { object_key: "spec", logical_key_prefix: "release/" } };
+  assert.deepEqual(activeFilter(d), { object_key: "spec" });
+  d.event = "project_task.blocked";
+  assert.deepEqual(ruleBody(d).event_filter, {});
+  assert.equal("cron_expr" in ruleBody(d), false);
+  d.event = "project_task.converged";
+  assert.equal(ruleBody(d).event_type, "project_task.converged");
+  d.event = fileEvent;
+  assert.deepEqual(ruleBody(d).event_filter, { object_key: "spec" });
+  d.pre = "required_shared_assets";
+  d.keys = ["a,b", "other"];
+  assert.deepEqual(ruleBody(d).precondition, { kind: d.pre, logical_keys: d.keys, asset_ids: [] });
+  d.pre = "external_probe";
+  d.probe = "release.ready";
+  assert.deepEqual(ruleBody(d).precondition, { kind: d.pre, probe_key: d.probe, timeout_ms: 3000 });
+});
+
+function storedRule(): AutomationRuleItem {
+  const template = initEditor().template;
+  return {
+    id: "rule", project_id: PROJECT_ID, name: "原规则", description: "说明", enabled: false,
+    trigger_kind: "schedule", cron_expr: "*/15 0-10 * * 2,4", timezone: "Asia/Tokyo",
+    next_fire_at: "2026-12-28T01:00:00Z", last_evaluated_slot_at: null, misfire_grace_seconds: 37,
+    event_type: null, event_filter: {}, work_dedupe_mode: "shared_delivery_unit",
+    allow_automation_chain: false, max_chain_depth: 7, max_dispatches_per_window: 24,
+    dispatch_window_seconds: 7200,
+    precondition: { kind: "external_probe", probe_key: "spec.ready", timeout_ms: 1425 },
+    template: { ...template, environment: { software: "fixture" }, allow_egress: true,
+      task_contract: { ...template.task_contract, targets: ["a,b"], acceptance: ["line 1\nline 2"] },
+      delivery_defaults: { delivery_batch_mode: "static", delivery_batch: "A", target_asset_id: PROJECT_ID } },
+    created_at: "", updated_at: "", created_by: null, updated_by: null,
+    stats: { created: 0, deduplicated: 0, skipped: 0, blocked: 0, last_receipt_at: null },
+  };
+}
+
+test("只改名称不会重算触发时间，旧规则保留非默认窗口、复合条件和未展示的契约字段", () => {
+  const original = storedRule();
+  const edit = initEditor(original);
+  assert.ok(edit.custom);
+  assert.equal(readTime(edit.cron), null);
+  assert.match(scheduleText(edit.cron, edit.zone), /自定义时间.*Asia\/Tokyo/);
+  assert.equal(nextTime(original), null);
+  assert.match(nextTime({ ...original, enabled: true })!, /10:00/);
+  assert.equal(scheduleText("15 8 * * 1-5", "Asia/Shanghai"), "周一至周五 08:15（北京时间）");
+  assert.deepEqual(ruleBody({ ...edit, name: "新名称" }, original), { name: "新名称" });
+  assert.deepEqual(ruleBody({ ...edit, probe: "asset.check" }, original), {
+    precondition: { kind: "external_probe", probe_key: "asset.check", timeout_ms: 1425 },
+  });
+  const changed = ruleBody({ ...edit, template: { ...edit.template, title_template: "新标题" } }, original);
+  assert.deepEqual(changed, { template: { ...original.template, title_template: "新标题" } });
+  const event: AutomationRuleItem = { ...original, trigger_kind: "event", event_type: fileEvent,
+    event_filter: { object_key: "spec", asset_id: PROJECT_ID, delivery_batch: "Q4", check_item_key: "docs", logical_key_prefix: "s" },
+    precondition: { kind: "required_shared_assets", asset_ids: [PROJECT_ID], logical_keys: [] } };
+  const draft = initEditor(event);
+  assert.deepEqual(activeFilter(draft), event.event_filter);
+  assert.deepEqual(ruleBody({ ...draft, name: "新名称" }, event), { name: "新名称" });
+  assert.match(eventText(fileEvent, activeFilter(draft)), /spec.*Q4.*docs/);
+  assert.deepEqual(ruleBody({ ...draft, keys: ["added"] }, event).precondition,
+    { kind: "required_shared_assets", logical_keys: ["added"], asset_ids: [PROJECT_ID] });
+});
+
+test("规则预览和变量插入无写入，保存失败保留输入，切换事件和取消不提交", async () => {
+  const { root, container, dom, cleanup } = await setupDom();
+  const writes: unknown[] = [];
+  let cancelled = false;
+  try {
+    await act(async () => root.render(createElement(ProjectAutomationRuleForm, {
+      projectId: PROJECT_ID, submitting: false, onCancel: () => { cancelled = true; },
+      onSubmit: async body => { writes.push(body); throw new Error("保存错误"); },
+    })));
+    const button = (text: string) => [...container.querySelectorAll("button")].find(b => b.textContent?.includes(text))!;
+    const click = async (el: HTMLElement) => act(async () => { el.click(); });
+    await click(button("使用建议名称"));
+    await click(button("每天 08:00"));
+    assert.match(container.querySelector("aside")!.textContent!, /每天 08:00/);
+    await click(container.querySelector<HTMLInputElement>('input[value="event"]')!);
+    assert.match(container.textContent!, /任何共享文件/);
+    await click(container.querySelector<HTMLInputElement>('input[value="schedule"]')!);
+    const title = container.querySelector<HTMLTextAreaElement>("textarea[rows='1']")!;
+    title.setSelectionRange(0, 0);
+    await click(button("插入变量"));
+    await click(button("当前规则"));
+    assert.ok(title.value.startsWith("{{rule_name}}"));
+    assert.equal(writes.length, 0);
+    await act(async () => { container.querySelector("form")!.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true })); });
+    assert.equal(writes.length, 1);
+    assert.match(container.textContent!, /保存错误/);
+    assert.ok(title.value.startsWith("{{rule_name}}"));
+    await click(button("取消编辑"));
+    assert.equal(cancelled, true);
+    assert.equal(writes.length, 1);
+  } finally { await cleanup(); }
+});
+
+test("共享文件按项目分页，使用逻辑标识，跨页保留选择，无权限时可手填", async () => {
+  const { root, container, cleanup } = await setupDom();
+  const originalFetch = globalThis.fetch;
+  const selected: string[][] = [];
+  const calls: string[] = [];
+  const render = (projectId: string, keys: string[]) => root.render(createElement(RuleFiles, {
+    projectId, keys, multiple: true, onChange: next => selected.push(next),
+  }));
+  const tick = async () => act(async () => { await new Promise(resolve => setTimeout(resolve, 25)); });
+  globalThis.fetch = (async input => {
+    const url = String(input);
+    calls.push(url);
+    if (url.includes("denied")) return new Response("{}", { status: 403 });
+    const start = Number(new URL(url, "http://127.0.0.1").searchParams.get("offset"));
+    return Response.json({ result_revision: "a".repeat(64),
+      items: Array.from({ length: 12 }, (_, i) => ({ logical_key: "spec/" + (start + i), current_version: 9, id: String(i) })) });
+  }) as typeof fetch;
+  try {
+    await act(async () => render(PROJECT_ID, []));
+    await tick();
+    const pick = async () => act(async () => { container.querySelector<HTMLButtonElement>(".ar-files button")!.click(); });
+    await pick();
+    assert.deepEqual(selected[0], ["spec/0"]);
+    await act(async () => render(PROJECT_ID, selected[0]));
+    await act(async () => { [...container.querySelectorAll("button")].find(b => b.textContent === "下一页")!.click(); });
+    await tick();
+    await pick();
+    assert.deepEqual(selected[1], ["spec/0", "spec/12"]);
+    assert.match(calls[1], /offset=12/);
+    await act(async () => render("denied", selected[1]));
+    await tick();
+    assert.match(container.textContent!, /无权/);
+    assert.match(container.textContent!, /spec\/12/);
+    assert.ok(container.querySelector('input[type="search"]'));
+  } finally { globalThis.fetch = originalFetch; await cleanup(); }
 });

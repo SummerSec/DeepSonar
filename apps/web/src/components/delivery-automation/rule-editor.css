@@ -1,0 +1,175 @@
+.ds-surface.ar-editor {
+  overflow: clip;
+  font-size: 14px;
+  color: var(--text);
+  scroll-margin-top: 12px;
+}
+
+.ar-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(260px, 31%);
+  align-items: start;
+}
+
+.ar-fields { min-width: 0; border-inline-end: 1px solid var(--line); }
+.ar-section, .ar-advanced { padding: 20px 24px; }
+.ar-section { display: grid; gap: 16px; grid-template-columns: minmax(0,1fr); border-bottom: 1px solid var(--line); }
+.ar-section h3 {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 16px;
+  color: var(--text-strong);
+  font-weight: 600;
+  margin: 0;
+}
+.ar-section h3 span {
+  display: inline-grid;
+  place-items: center;
+  width: 23px;
+  height: 23px;
+  font-size: 13px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
+.ar-editor summary, .ar-more summary { cursor: pointer; }
+.ar-editor summary { font-size: 13px; font-weight: 550; }
+.ar-editor details[open] summary { margin-bottom: 14px; }
+.ar-editor small, .ar-files small {
+  font-size: 12px;
+  line-height: 1.6;
+  font-weight: 400;
+  color: var(--muted);
+  display: block;
+}
+.ar-editor .da-field { font-weight: 500; font-size: 13px; }
+.ar-editor .da-input, .ar-editor .da-textarea {
+  min-width: 0;
+  font-weight: 400;
+  font-size: 14px;
+  resize: vertical;
+}
+.ar-editor .searchable-select-trigger {
+  min-width: 0;
+  width: 100%;
+  min-height: 40px;
+  font-size: 13px;
+  border-radius: 12px;
+}
+.ar-editor :where(label,fieldset,button,.ar-grid > *) { min-width: 0; }
+.ar-editor :where(button,summary):focus-visible, .ar-more summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.ar-stack, .ar-picker { display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; }
+.ar-advanced .ar-stack { gap: 16px; }
+.ar-advanced summary small { display: inline; margin-inline-start: 6px; }
+.ar-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(145px,100%), 1fr)); gap: 14px; align-items: start; }
+.ar-choices { padding: 0; margin: 0; border: none; }
+.ar-choices legend { font-size: 13px; margin-bottom: 7px; }
+.ar-choices > div { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0,1fr); gap: 10px; }
+.ar-choices label {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  font-weight: 550;
+  padding: 12px;
+  cursor: pointer;
+}
+.ar-choices label:has(:checked) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+.ar-choices input[type="radio"] { margin: 4px 0 0; accent-color: var(--accent); flex-shrink: 0; }
+.ar-choices label:has(:focus-visible), .ar-target:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ar-choices small { margin-top: 3px; }
+.ar-link, .ar-token, .ar-target, .ar-vars button, .ar-files button {
+  text-align: start;
+  font-size: 13px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  color: var(--accent);
+  min-height: 30px;
+}
+.ar-link { justify-self: start; }
+.ar-link:hover { text-decoration: underline; }
+.ar-editor button:disabled { cursor: default; opacity: 0.65; }
+.ar-presets { column-gap: 14px; }
+.ar-target, .ar-token { border-radius: 10px; padding: 5px 9px; background: var(--surface-tint); border: 1px solid var(--line); }
+.ar-target, .ar-criterion { display: flex; align-items: center; gap: 10px; max-width: 100%; }
+.ar-target input { border: 0; outline: 0; background: transparent; color: var(--text); min-width: 0; }
+.ar-target button, .ar-criterion button { flex-shrink: 0; min-width: 28px; min-height: 30px; }
+.ar-files { max-height: 248px; overflow-y: auto; }
+.ar-files button {
+  width: 100%;
+  display: flex;
+  color: var(--text);
+  text-align: left;
+  padding: 9px;
+  border-bottom: 1px solid var(--line);
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.ar-files button span:last-child { white-space: nowrap; color: var(--accent); }
+.ar-vars { display: grid; grid-template-columns: repeat(auto-fit, minmax(124px,1fr)); gap: 4px; }
+.ar-vars button { padding: 8px; border-radius: 8px; }
+.ar-vars button:hover, .ar-files button:hover { background: var(--surface-tint); }
+.ar-editor .ar-warning {
+  margin: 0;
+  padding-inline-start: 10px;
+  border-inline-start: 3px solid var(--badge-warn);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.ar-preview {
+  position: sticky;
+  top: 0;
+  padding: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-wrap: anywhere;
+  max-height: 85vh;
+  overflow-y: auto;
+  font-size: 13px;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+}
+.ar-preview strong { font-size: 16px; color: var(--accent); }
+.ar-preview p, .ar-preview dd { margin: 0; }
+.ar-preview .ar-title { padding-inline-start: 10px; border-inline-start: 2px solid var(--accent); }
+.ar-preview dl {
+  margin: 4px 0;
+  display: grid;
+  grid-template-columns: max-content minmax(0,1fr);
+  padding-block: 16px;
+  gap: 10px 14px;
+  border-block: 1px solid var(--line);
+}
+.ar-preview dt { color: var(--muted); }
+.ar-footer { display: flex; justify-content: flex-end; gap: 10px; padding: 16px 22px; border-top: 1px solid var(--line); }
+.ar-summary { font-size: 13px; color: var(--text); overflow-wrap: anywhere; }
+.ar-more[open] summary { display: inline-flex; }
+.ar-more summary::after { content: "⌄"; }
+.ar-more[open] summary::after { content: "⌃"; }
+
+@container ds-surface (max-width: 810px) {
+  .ar-layout { grid-template-columns: minmax(0,1fr); }
+  .ar-fields { border-inline-end: none; }
+  .ar-preview { position: static; max-height: none; border-top: 1px solid var(--line); }
+}
+@container ds-surface (max-width: 520px) {
+  .ar-choices > div { grid-auto-flow: row; }
+  .ar-section, .ar-advanced, .ar-preview, .ar-footer { padding: 16px; }
+  .ar-editor .ar-grid { grid-template-columns: minmax(0, 1fr); }
+  .ar-advanced summary small { margin: 5px 0 0; display: block; }
+  .ar-footer { flex-wrap: wrap; }
+  .ar-footer button { flex: 1 1 auto; justify-content: center; }
+}
+@media (prefers-reduced-motion: reduce) {
+  form.ds-surface.ar-editor :is(input, textarea, button, *), .ar-more * { transition: none !important; animation: none !important; }
+}
