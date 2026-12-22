@@ -1,7 +1,7 @@
 # DeepSonar Design
 
 > 状态：**当前主线 as-built 执行摘要与演进边界**。实现、工程验收与独立质量分开记录。
-> 同步日期：2026-12-22
+> 同步日期：2026-12-23
 > **事实入口**：本文为架构执行摘要；详细规格与专题按 [架构归属表](docs/architecture/README.md) 定位，专题状态见 [`docs/README.md`](docs/README.md)，长期 AI-native 演进方案见 [`docs/AI_NATIVE_TRUSTED_KERNEL.md`](docs/AI_NATIVE_TRUSTED_KERNEL.md)。实现事实以代码、[`database/schema.sql`](database/schema.sql)、OpenAPI 和测试为准；规范违约记录为缺陷，不改写规范迎合 bug。
 >
 > **质量验收与历史范围边界**：常规开发按 [`AGENTS.md#豁免范围`](AGENTS.md#豁免范围)不要求生产部署与真实模型试验，但非模型质量验收原则上不豁免。2026-11-01/02 的独立标注、留出集、后续质量门、Host 外部证据认证/当前证书、CAS 晋升和公开强关系暂缓决定仅限 **v0.6.3 / v0.6.4** 历史发布窗口，不作为后续 PR/发布的长期豁免。工程验收以最终 SHA 在 GitHub Actions 的全部适用检查实际全绿为准；质量效果如实保持 `unknown` / `not_evaluated`，强关系保持 `published=false`，**工程完成不等于质量通过**。
@@ -354,7 +354,7 @@ Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。�
   4. **事实证据**：Fact、Artifact、验证状态、证据边与来源；
   5. **任务发现**：服务端筛选与游标分页（URL 持久化）、中文技术验证状态、disposition 与追踪入口（[#1199](docs/architecture/09-interface-specs.md#任务发现的状态显示与筛选1199)）；
   6. **任务运行**：Job、Attempt、Session、Pi 风格对话过程流（含流式工具输出与内联发消息）、广播与用量；
-  7. **流量审计**：任务级受管出站网络流量、多选范围筛选、时间排序与报文证据（`tab=traffic`，#1484 / #1606）；
+  7. **流量审计**：任务级受管出站网络流量、多选范围筛选、SQL 下推、滚动懒加载、时间排序、受控正文预览（上限见 [`contract.ts`](apps/scheduler/src/domains/traffic-audit/contract.ts)）与大报文流式下载（`tab=traffic`，#1484 / #1606 / #1768）；
   8. **报告**：Finding Report 与 Task Report 版本、checksum 与正文。项目侧「风险与报告」统一台（`/projects/:id/findings`，`?panel=reports`）复用同一 `ReportDeliverable` 投影（旧 `/projects/:id/reports` 重定向）。
 - **Canvas 与列表约束**：Canvas 为只读高级审计视图，前端在 Web Worker 中运行 elkjs 布局并支持语义聚合簇、三档缩放 LOD、触控板操控与键盘导图导航（超阈值/失败退固定列；服务端 `x/y` 仅 hint，全图服务端布局按 #148 暂缓，见 [12-risks-and-tech-debt.md](docs/architecture/12-risks-and-tech-debt.md#31-全图服务端权威布局148)）。列表用服务端分页与可搜索多选（跨维度 AND、同维度 OR）。
 
@@ -388,7 +388,7 @@ Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。�
 | 项目知识（#752 / #1219 / #1256 / #1308 / #1321 / #1735） | 显式沉淀、人类维护、软件版本过滤、按版本反馈、可恢复下架，以及重构后的知识工作台十维升降序排序与团队人工点赞/踩评语（schema 98，与自动淘汰账本隔离）已落地；旧批量整理已退役，只保留只读历史 | 真实模型闭环与知识复用收益未实测（`unknown`） |
 | Finding Research（#448/#770/#819） | 项目级语义聚类、来源身份、项目筛选、可重建特征、词法候选与操作员身份/关系账本已落地 | 独立人工标注/留出质量门、Host 外部证据证书、CAS 晋升与公开强关系暂缓（`published=false`） |
 | Quality / Replay（#445/#580） | 只读指标与 Hub replay 基线已落地；人工标签为质量真值 | Experience、成本感知计划与冻结基线对比 |
-| 任务与报告工作台（#449/#561/#1606） | 八视图工作台（含群聊与一级流量审计页签）、「风险与报告」统一台、恢复面板与重试前检已落地 | 研究地图增强、统一详情抽屉、服务端 overview 聚合 |
+| 任务与报告工作台（#449/#561/#1606/#1768） | 八视图工作台（含群聊与一级流量审计页签）、「风险与报告」统一台、恢复面板与重试前检，以及流量审计无大小上限流式采集/两级保留期（全局默认+项目覆盖、到期物理清理，schema 100）/三模块滚动懒加载与高数据量索引优化已落地 | 研究地图增强、统一详情抽屉、服务端 overview 聚合；生产 S3 大载荷与百万级实库压测未实测（`unknown`） |
 | 项目目标自动补位与交付摘要（ADR-0034 / #1689 Phase 2） | 单项目目标驱动自动补位（`project_goal_rounds`/`project_goal_revisions`/`project_autodispatch_decisions`、`pg_notify('deepsonar_goal_autopilot')`、10 态槽位与 `#1759` 恢复等待隔离、平台阻塞零 LLM 熔断、受治理 `goal_dispatcher` 与 `propose_next_tasks`/`enter_idle_sleep` 行锁修订复核、前端单表面「项目目标条」与内联任务数量）及 Phase 2 只读交付基线核对摘要已落地（schema 99）；旧 `#1689` 手工触发规则已整套退役 | 真实模型自动补位质量收益 `unknown`；独立 RBAC 跨项目撤权待后续独立评估 |
 | 平台升级与运维（#740/#1124） | 全局暂停、不可变 digest 契约、维护模式候选库重建、历史库回收与受管 SSH 已落地 | P3 Web 发起升级未实现；正式发布签名以对应 Release 证据为准 |
 | 真实设备接入（#494/#505/#1211） | device broker 租约、多 rig 准入、任务创建冻结与补证继承已落地 | 真机 rig 验收、Phase 2 hdc/串口/电源、跨 rig 调度 |
