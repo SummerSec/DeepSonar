@@ -6,6 +6,7 @@
 | 你要解决的问题 | 阅读顺序 |
 | --- | --- |
 | 第一次运行平台 | [选择体验或真实执行](../README.md#快速开始) → [部署与登录](ONE_CLICK_DEPLOYMENT.md#登录) → [检查服务](../README.md#常用运维命令) |
+| 如何按日期查任务、报告和风险？ | [日期选择](UI_DESIGN_SPEC.md#列表筛选栏) → [查询口径](architecture/09-interface-specs.md#项目列表日期筛选1747) |
 | 任务为什么没完成？ | [任务判据](TASK_GOAL_REVIEW.md) → [结果声明](TASK_OUTCOME_REPORT.md) → [完成回执](REPAIR_FEEDBACK_DONE_REPAIR.md) |
 | 执行中断后能否继续？ | [生命周期与恢复](AGENT_REPAIR_LIFECYCLE.md) → [人工续做](HUMAN_CONTINUATION.md) → [审计与证据](AUDIT_EVIDENCE_RETENTION.md) |
 | 修改代码前要核对什么？ | [仓库规则](../AGENTS.md) → [设计摘要](../DESIGN.md) → [系统架构设计](architecture/README.md) → [风险与技术债](architecture/12-risks-and-tech-debt.md) |

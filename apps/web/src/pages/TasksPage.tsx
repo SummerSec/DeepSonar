@@ -19,6 +19,8 @@ import {
   type TaskSharedAssetInputDraft,
 } from "../task-shared-asset-inputs";
 import { api, type CanvasSummary, type EffectiveFindingProtocol, type FindingProtocolConfig, type FindingSummary, type Project } from "../api";
+import { ProjectDateFilter } from "../components/ProjectDateFilter";
+import { readDates, timeQuery } from "../project-dates";
 import { useTaskCanvasList } from "./useTaskCanvasList";
 import { useOperationFeedback } from "../use-operation-feedback";
 import { FeedbackNotice } from "../FeedbackNotice";
@@ -543,8 +545,10 @@ export function TasksPage() {
   const [clock, setClock] = useState(() => Date.now());
 
   const listStatus = filter === "archived" || filter === "knowledge_history" ? filter : "active";
-  const listLabel = listStatus === "knowledge_history" ? "知识整理历史" : listStatus === "archived" ? "已归档" : "全部任务";
-  const { canvases, setCanvases, error, loading, hasData } = useTaskCanvasList(projectId, listStatus);
+  const dateValue = searchParams.get("task_date");
+  const range = useMemo(() => timeQuery(readDates(dateValue)), [dateValue]);
+  const listLabel = listStatus === "knowledge_history" ? "知识整理历史" : listStatus === "archived" ? "已归档" : filter || range ? "匹配任务" : "全部任务";
+  const { canvases, setCanvases, error, loading, hasData } = useTaskCanvasList(projectId, listStatus, range);
 
   // Keep active and total lifecycle counters moving between the five-second API polls.
   useEffect(() => {
@@ -579,7 +583,7 @@ export function TasksPage() {
     return canvases;
   }, [canvases, filter, clock]);
   if (!projectId) return null;
-  const activeCount = canvases.filter((canvas) => deriveTaskLifecycle({
+  const activeCount = filtered.filter((canvas) => deriveTaskLifecycle({
     status: canvas.status,
     activeCount: canvas.active_count,
     jobCount: canvas.job_count,
@@ -593,8 +597,8 @@ export function TasksPage() {
     pendingCount: canvas.pending_count,
     nowMs: clock,
   }).isActive).length;
-  const findingCount = canvases.reduce((total, canvas) => total + canvas.finding_count, 0);
-  const visibleCount = canvases.length;
+  const findingCount = filtered.reduce((total, canvas) => total + canvas.finding_count, 0);
+  const visibleCount = filtered.length;
 
   const handleToggleExecution = async (canvas: CanvasSummary, executionPaused: boolean) => {
     try {
@@ -745,12 +749,15 @@ export function TasksPage() {
         <ProjectAutomationPanel projectId={projectId} projectActive={project?.status === "active"} />
       ) : (
         <>
+          <ProjectDateFilter dateKey="task_date" />
           {hasData && <div role="group" aria-label="任务列表统计" className="mb-5 flex flex-wrap gap-2"><span className="rounded-full bg-white/[.025] px-3 py-2 font-mono text-[9px] text-zinc-600 ring-1 ring-white/[.045]"><strong className="mr-2 text-zinc-300">{visibleCount}</strong>{listLabel}</span><span className="rounded-full bg-run-400/[.055] px-3 py-2 font-mono text-[9px] text-run-400 ring-1 ring-run-400/10"><strong className="mr-2">{activeCount}</strong>正在推进</span><span className="rounded-full bg-high-500/[.055] px-3 py-2 font-mono text-[9px] text-high-500 ring-1 ring-high-500/10"><strong className="mr-2">{findingCount}</strong>风险发现</span></div>}
           {error && <div role="alert" className="mb-4 rounded-2xl bg-red-950/20 px-4 py-3 text-[12px] text-red-300 ring-1 ring-red-500/20">{error}</div>}
           <FeedbackNotice message={message} kind={kind} onDismiss={clear} />
-          {creating && <NewTaskForm projectId={projectId} initialSeedIds={initialSeedIds} initialChainMode={initialChainMode} initialAssetInputs={initialAssetInputs} flash={flash} onCancel={() => { setCreating(false); setSearchParams({}, { replace: true }); }} onDone={(canvasId) => navigate(`/projects/${projectId}/tasks/${canvasId}`)} />}
+          {creating && <NewTaskForm projectId={projectId} initialSeedIds={initialSeedIds} initialChainMode={initialChainMode} initialAssetInputs={initialAssetInputs} flash={flash} onCancel={() => { setCreating(false); setSearchParams(dateValue ? { task_date: dateValue } : {}, { replace: true }); }} onDone={(canvasId) => navigate(`/projects/${projectId}/tasks/${canvasId}`)} />}
 
-          {loading ? <div role="status" aria-label="正在加载任务列表"><PageSkeleton rows={3} /></div> : !hasData ? null : filtered.length === 0 ? <EmptyState title={listStatus === "knowledge_history" ? "暂无知识整理历史" : canvases.length ? "没有匹配当前筛选的任务" : "下达第一项任务"} hint={canvases.length || listStatus === "knowledge_history" ? "切换筛选条件查看其它任务。" : "新建任务后将在这里展示进度与发现。"} action={!canvases.length && project?.status === "active" && listStatus === "active" && <PrimaryButton onClick={() => setCreating(true)}>下达任务</PrimaryButton>} /> : (
+          {loading ? <div role="status" aria-label="正在加载任务列表"><PageSkeleton rows={3} /></div> : !hasData ? null : filtered.length === 0 && range ? (
+            <EmptyState title="当前时间范围内没有匹配的任务" hint="选择「全部时间」可取消日期限制。" />
+          ) : filtered.length === 0 ? <EmptyState title={listStatus === "knowledge_history" ? "暂无知识整理历史" : canvases.length ? "没有匹配当前筛选的任务" : "下达第一项任务"} hint={canvases.length || listStatus === "knowledge_history" ? "切换筛选条件查看其它任务。" : "新建任务后将在这里展示进度与发现。"} action={!canvases.length && project?.status === "active" && listStatus === "active" && <PrimaryButton onClick={() => setCreating(true)}>下达任务</PrimaryButton>} /> : (
             <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-3">
               {filtered.map((canvas, index) => (
                 <TaskListCard

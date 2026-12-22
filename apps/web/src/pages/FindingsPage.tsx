@@ -6,6 +6,7 @@ import { api, type FindingSummary, type Project, type ProjectFindingsSummary } f
 import { useOptionalAuth } from "../auth";
 import { FindingDetailPanel } from "../FindingDetailPanel";
 import { ComposeChainToolbar } from "../components/ComposeChainToolbar";
+import { ProjectDateFilter } from "../components/ProjectDateFilter";
 import { FilterBar } from "../components/FilterBar";
 import { BulkSelectBar } from "../components/interactions/BulkSelectBar";
 import {
@@ -115,8 +116,9 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
   const selectedFinding = searchParams.get("finding");
 
   const cursor = searchParams.get("cursor");
+  const filters = findingQueryFilters(searchParams, scope, projectId);
   const { rows, summary, facets, nextCursor, error, loading } = useFindingsQuery(
-    scope, projectId, findingQueryFilters(searchParams, scope, projectId), cursor, true,
+    scope, projectId, filters, cursor, true,
     () => setSearchParams((prev) => updateFindingQuery(prev, "cursor", null), { replace: true }),
   );
   const [projects, setProjects] = useState<Project[]>([]);
@@ -176,7 +178,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
   const visible = rows;
 
   const filterActive = Boolean(
-    severities.length || profiles.length || verifyStatuses.length || dispositions.length || q.trim()
+    filters.time_from || severities.length || profiles.length || verifyStatuses.length || dispositions.length || q.trim()
       || (scope === "global" && projectFilters.length)
       || (scope === "project" && canvasFilters.length),
   );
@@ -201,6 +203,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
 
   const applyPreset = (presetId: string) => {
     const next = clearFindingQuery(searchParams);
+    if (filters.time_from) next.set("risk_date", searchParams.get("risk_date")!);
     if (presetId === "high_human") {
       next.append("severity", "critical");
       next.append("severity", "high");
@@ -242,8 +245,6 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
     });
   }, [rows]);
 
-  if (loading) return <PageSkeleton rows={5} />;
-
   const body = (
     <>
       {!hidePageChrome && (
@@ -252,6 +253,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
         />
       )}
 
+      {scope === "project" && <ProjectDateFilter dateKey="risk_date" />}
       {scope === "project" && summary && (
         <ProjectRiskSummary
           summary={summary}
@@ -266,7 +268,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
 
       <FilterBar
         label="发现筛选"
-        summary={!error && filterSummary}
+        summary={!loading && !error && filterSummary}
         onClear={filterActive ? clearFilters : undefined}
       >
         <div className="filter-control project-search">
@@ -347,6 +349,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
         />
       </FilterBar>
 
+      {loading ? <PageSkeleton rows={5} /> : <>
       <div className="mb-3 ds-table-toolbar">
         <SavedViewPresetTabs
           layoutId={`findings-preset-${scope}`}
@@ -354,7 +357,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
           onSelect={applyPreset}
           ariaLabel="发现视图预设"
           presets={[
-            { id: "all", label: "全部发现", count: totalCount },
+            { id: "all", label: "全部发现", count: filters.time_from ? undefined : totalCount },
             { id: "high_human", label: "高危待人工" },
             { id: "confirmed", label: "已技术验证" },
             { id: "open", label: "待人工处置" },
@@ -363,7 +366,9 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
         <div className="flex flex-wrap items-center gap-2">
           <RowDensityToggle density={density} onChange={setDensity} />
           <ColumnToggleMenu
-            columns={FINDING_COLUMNS}
+            columns={filters.time_from ? FINDING_COLUMNS.map(column =>
+              column.key === "updated_at" ? { ...column, label: "首次发现时间" } : column,
+            ) : FINDING_COLUMNS}
             hiddenKeys={hiddenCols}
             onToggle={toggleCol}
             onReset={() => setHiddenCols(new Set())}
@@ -416,7 +421,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                 {showCol("source") && scope === "project" && <th className={`${thCls} whitespace-nowrap`}>来源任务</th>}
                 {showCol("location") && <th className={`${thCls} whitespace-nowrap`}>位置</th>}
                 {showCol("state") && <th className={`${thCls} whitespace-nowrap`}>验证与处置</th>}
-                {showCol("updated_at") && <th className={`${thCls} whitespace-nowrap`}>更新时间</th>}
+                {showCol("updated_at") && <th className={`${thCls} whitespace-nowrap`}>{filters.time_from ? "首次发现时间" : "更新时间"}</th>}
               </tr>
             </thead>
             <tbody>
@@ -428,7 +433,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                   >
                     {error
                       ? error
-                      : cursor ? "本页暂无发现，可回到首页" : filterActive ? "没有匹配当前筛选的发现，可调整或清空上方条件" : "暂无发现 · 审计产出 finding 后会汇总到这里"}
+                      : cursor ? "本页暂无发现，可回到首页" : filters.time_from ? "当前时间范围内没有匹配的风险" : filterActive ? "没有匹配当前筛选的发现，可调整或清空上方条件" : "暂无发现 · 审计产出 finding 后会汇总到这里"}
                   </td>
                 </tr>
               ) : (
@@ -507,9 +512,9 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                     {showCol("updated_at") && (
                       <td
                         className={`${tdCls} align-top whitespace-nowrap font-mono text-[12px] text-zinc-500`}
-                        title={formatTime(f.updated_at ?? f.created_at)}
+                        title={formatTime(filters.time_from ? f.created_at : f.updated_at ?? f.created_at)}
                       >
-                        {relativeTime(f.updated_at ?? f.created_at)}
+                        {filters.time_from ? formatTime(f.created_at) : relativeTime(f.updated_at ?? f.created_at)}
                       </td>
                     )}
                   </tr>
@@ -524,7 +529,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
       <div className="md:hidden">
         {visible.length === 0 ? (
           <EmptyState
-            title={error ? "发现读取失败" : cursor ? "本页暂无发现" : filterActive ? "没有匹配当前筛选的发现" : "暂无发现"}
+            title={error ? "发现读取失败" : cursor ? "本页暂无发现" : filters.time_from ? "当前时间范围内没有匹配的风险" : filterActive ? "没有匹配当前筛选的发现" : "暂无发现"}
             hint={error ? "请重试；当前不展示缓存结果" : cursor ? "可回到首页重新查看" : filterActive ? "调整上方筛选条件，或清除筛选" : "审计产出 finding 后会汇总到这里"}
           />
         ) : (
@@ -546,7 +551,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                       )}
                       <SeverityBadge severity={finding.severity} />
                     </div>
-                    <span className="shrink-0 font-mono text-[9px] text-zinc-600">更新 {relativeTime(finding.updated_at ?? finding.created_at)}</span>
+                    <span className="shrink-0 font-mono text-[9px] text-zinc-600">{filters.time_from ? `首次发现 ${formatTime(finding.created_at)}` : `更新 ${relativeTime(finding.updated_at ?? finding.created_at)}`}</span>
                   </div>
                   <button type="button" onClick={() => openFinding(finding.id)} className="mt-3 block max-w-full break-words text-left text-[14px] font-medium leading-6 text-zinc-100 hover:text-acc-300">
                     {finding.title}
@@ -570,7 +575,8 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
           </div>
         )}
       </div>
-      {selectedFinding && !error && (
+      </>}
+      {selectedFinding && !error && !loading && (
         <FindingDetailPanel findingId={selectedFinding} onClose={() => openFinding(null)} />
       )}
       {canLaunchCompose && (

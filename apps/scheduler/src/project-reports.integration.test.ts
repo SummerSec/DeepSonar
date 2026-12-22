@@ -54,7 +54,7 @@ if (!testDatabaseUrl) {
       await sql`
         INSERT INTO task_reports (canvas_id, project_id, version, status, input_uri, input_sha256, summary_json)
         VALUES
-          (${canvasA}, ${projectId}, 1, 'succeeded', 'reports/a/v1/input.json', ${"1".repeat(64)}, ${sql.json({ confirmed_count: 1 })}),
+          (${canvasA}, ${projectId}, 1, 'succeeded', 'reports/a/v1/input.json', ${"1".repeat(64)}, ${sql.json({ confirmed_count: 1, generated_at: "2026-09-01T23:59:59.999Z" })}),
           (${canvasA}, ${projectId}, 2, 'generating', 'reports/a/v2/input.json', ${"2".repeat(64)}, ${sql.json({})})`;
       await sql`
         INSERT INTO finding_reports (
@@ -62,6 +62,17 @@ if (!testDatabaseUrl) {
         ) VALUES
           (${findingA}, ${canvasA}, ${projectId}, 1, 'succeeded', 'fr/a/v1.json', ${"a".repeat(64)}, ${sql.json({ generated_at: "2026-09-01T00:00:00Z" })}),
           (${findingA}, ${canvasA}, ${projectId}, 2, 'succeeded', 'fr/a/v2.json', ${"b".repeat(64)}, ${sql.json({ generated_at: "2026-09-02T00:00:00Z" })})`;
+
+      const window = "time_from=2026-09-01T00:00:00.000Z&time_before=2026-09-02T00:00:00.000Z";
+      const dated = await app.inject({ method: "GET", url: `/projects/${projectId}/reports?${window}` });
+      assert.equal(dated.statusCode, 200, dated.payload);
+      const [matchingTask] = dated.json().tasks;
+      assert.equal(dated.json().tasks.length, 1);
+      assert.equal(matchingTask.canvas_id, canvasA);
+      assert.deepEqual(matchingTask.task_reports.map((row: { version: number }) => row.version), [1]);
+      assert.equal(matchingTask.finding_reports[0].report.version, 1);
+      const empty = await app.inject({ method: "GET", url: `/projects/${projectId}/reports?canvas_id=${canvasB}&${window}` });
+      assert.deepEqual(empty.json().tasks, []);
 
       const missing = await app.inject({ method: "GET", url: `/projects/${randomUUID()}/reports` });
       assert.equal(missing.statusCode, 404);

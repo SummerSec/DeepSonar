@@ -26,6 +26,7 @@ export type ReportDeliverable = {
   version: number | null;
   evidenceSnapshotAt: string | null;
   updatedAt: string | null;
+  generatedAt?: string;
   nextActions: ReportDeliverableNextAction[];
   href: string;
 };
@@ -235,6 +236,7 @@ export function projectTaskReportDeliverable(projectId: string, task: ProjectRep
     reportId,
     version: latest?.version ?? null,
     evidenceSnapshotAt: latest ? reportEvidenceSnapshotAt(latest) : null,
+    generatedAt: latest?.summary_json?.generated_at,
     updatedAt: latest?.updated_at ?? latest?.created_at ?? task.created_at,
     nextActions: nextActionsForDeliverable("task_report", status, reportId),
     href: projectTaskReportHref(projectId, task.canvas_id),
@@ -261,6 +263,7 @@ export function projectFindingReportDeliverable(
     reportId,
     version: item.report?.version ?? null,
     evidenceSnapshotAt: item.report ? reportEvidenceSnapshotAt(item.report) : null,
+    generatedAt: item.report?.summary_json?.generated_at,
     updatedAt: item.report?.updated_at ?? item.report?.created_at ?? task.created_at,
     nextActions: nextActionsForDeliverable("finding_report", status, reportId),
     href: projectFindingDetailHref(projectId, item.finding_id),

@@ -110,7 +110,7 @@ test("project reports page and task report tab consume the aggregation API", () 
   assert.doesNotMatch(layout, /to: "reports"/);
   assert.doesNotMatch(shell, /seg: "reports"/);
   assert.match(delivery, /ProjectReportsPage embedded/);
-  assert.match(page, /api\.projectReports\(projectId\)/);
+  assert.match(page, /api\.projectReports\(projectId, \{ range \}\)/);
   assert.match(page, /projectReportDeliverables/);
   assert.match(page, /defaultExpandedTaskIds/);
   assert.match(page, /data-expanded-count/);

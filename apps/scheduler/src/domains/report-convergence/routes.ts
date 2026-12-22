@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { audit } from "../../audit.js";
+import { parseListTimeRange } from "../../list-time-range.js";
 import { sql } from "../../db.js";
 import { isUuid } from "../../project-scope.js";
 import { listProjectReports } from "../../project-reports.js";
@@ -30,7 +31,8 @@ export function registerReportRoutes(app: FastifyInstance): void {
     if (canvasId && !isUuid(canvasId)) {
       return reply.code(400).send({ error: "invalid canvas id", error_code: "INVALID_ID" });
     }
-    const result = await listProjectReports(id, { canvasId });
+    const range = parseListTimeRange(req.query as Record<string, unknown>);
+    const result = await listProjectReports(id, { canvasId, range });
     if (!result.ok) {
       return reply.code(404).send({
         error: result.error === "canvas_not_found" ? "canvas not found" : "project not found",

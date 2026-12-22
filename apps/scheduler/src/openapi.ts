@@ -425,6 +425,14 @@ const RuntimeImageChannelUnavailableSchema = {
 };
 
 /** 核心 API 操作表（OpenAPI paths 的单一来源） */
+function listTimeQuery(field: string) {
+  const format = "与另一端成对传入，UTC 毫秒时间戳 YYYY-MM-DDTHH:mm:ss.sssZ";
+  return {
+    time_from: { type: "string", format: "date-time", description: `${field}起点（含），${format}` },
+    time_before: { type: "string", format: "date-time", description: `${field}终点（不含），${format}` },
+  };
+}
+
 const OPS: Op[] = [
   ...PROGRAM_ELIGIBILITY_OPERATIONS,
   ...FINDING_RELATION_OPERATIONS,
@@ -1004,6 +1012,7 @@ const OPS: Op[] = [
     scope: "findings:read",
     tags: ["Findings"],
     query: {
+      ...listTimeQuery("首次发现时间"),
       canvas_id: { type: "string", description: "逗号分隔的来源画布 UUID，收窄聚合范围" },
       severity: { type: "string" },
       profile: { type: "string" },
@@ -1018,10 +1027,11 @@ const OPS: Op[] = [
     method: "get",
     path: "/projects/{id}/reports",
     summary: "项目报告聚合（任务总报告版本 + 各 confirmed Finding 独立报告）",
-    description: "只读编组已有 task_reports 与 finding_reports；不派发、不改版本。可选 canvas_id 收窄到单个任务。",
+    description: "只读编组已有 task_reports 与 finding_reports；不派发、不改版本。可选 canvas_id 收窄到单个任务。指定时间范围时只返回区间内成功生成的版本，每条已确认发现取区间内最新版本，省略无匹配的任务和发现。",
     scope: "tasks:read",
     tags: ["Reports"],
     query: {
+      ...listTimeQuery("报告生成时间"),
       canvas_id: { type: "string", format: "uuid", description: "只返回该任务画布的报告编组" },
     },
   },
@@ -1222,7 +1232,7 @@ const OPS: Op[] = [
       },
     },
   },
-  { method: "get", path: "/projects/{id}/canvases", summary: "画布列表", description: "默认及 status=active 将已收口的知识整理移入 status=knowledge_history。status=archived 与 status=all 沿用画布状态。每项投影 execution_state、execution_active_count、pending_count。", scope: "tasks:read", tags: ["Tasks"] },
+  { method: "get", path: "/projects/{id}/canvases", summary: "画布列表", query: listTimeQuery("任务创建时间"), description: "默认及 status=active 将已收口的知识整理移入 status=knowledge_history。status=archived 与 status=all 沿用画布状态。每项投影 execution_state、execution_active_count、pending_count。", scope: "tasks:read", tags: ["Tasks"] },
   { method: "get", path: "/canvases/{id}", summary: "画布节点与边", description: "canvas 投影 execution_state、execution_active_count、pending_count。", scope: "tasks:read", tags: ["Tasks"] },
   {
     method: "get",
@@ -2136,6 +2146,7 @@ const OPS: Op[] = [
     scope: "findings:read",
     tags: ["Findings"],
     query: {
+      ...listTimeQuery("首次发现时间"),
       project_id: { type: "string", description: "逗号分隔的项目 UUID（同维度 OR）" },
       canvas_id: { type: "string" },
       severity: { type: "string" },

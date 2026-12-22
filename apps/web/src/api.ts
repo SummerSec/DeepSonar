@@ -927,7 +927,9 @@ export type FindingDisposition =
   | "duplicate"
   | "archived";
 
-export interface FindingQueryFilters {
+export type ListTimeRange = { time_from: string; time_before: string };
+
+export interface FindingQueryFilters extends Partial<ListTimeRange> {
   project_id?: string;
   severity?: string;
   profile?: string;
@@ -2792,9 +2794,9 @@ export const api = {
     ),
   setJobPriority: (jobId: string, priority: number) =>
     send<{ id: string; status: string; priority: number }>("PATCH", `/jobs/${jobId}/priority`, { priority }),
-  canvases: (projectId: string, opts?: { status?: "active" | "archived" | "all" | "knowledge_history" }) =>
+  canvases: (projectId: string, opts?: { status?: "active" | "archived" | "all" | "knowledge_history"; range?: ListTimeRange }) =>
     get<CanvasSummary[]>(
-      `/projects/${projectId}/canvases${opts?.status ? `?status=${opts.status}` : ""}`,
+      `/projects/${projectId}/canvases${qs({ status: opts?.status, ...opts?.range })}`,
     ),
   canvas: (canvasId: string) => get<CanvasData>(`/canvases/${canvasId}`),
   /** L0 graph projection; node body_json is a bounded summary. */
@@ -2939,29 +2941,12 @@ export const api = {
     get<PageEnvelope<JobSummary>>(`/jobs${qs({ project_id: opts?.project_id, canvas_id: opts?.canvas_id, status: opts?.status, after: opts?.after, limit: opts?.limit ? String(opts.limit) : undefined })}`),
   jobs: async (opts?: { project_id?: string; canvas_id?: string; status?: string }) =>
     unwrapPage(await get<JobSummary[] | PageEnvelope<JobSummary>>(`/jobs${qs({ project_id: opts?.project_id, canvas_id: opts?.canvas_id, status: opts?.status })}`)),
-  findingsPage: (opts?: {
-    project_id?: string;
-    severity?: string;
-    profile?: string;
-    category?: string;
-    q?: string;
-    verify_status?: string;
-    disposition?: string;
-    /** 只拉某任务画布的发现，不混其它任务 */
-    canvas_id?: string;
+  findingsPage: (opts?: FindingQueryFilters & {
     after?: string | null;
     limit?: number;
   }) => get<PageEnvelope<FindingSummary>>(
       `/findings${qs({
-        project_id: opts?.project_id,
-        severity: opts?.severity,
-        profile: opts?.profile,
-        category: opts?.category,
-        q: opts?.q,
-        verify_status: opts?.verify_status,
-        disposition: opts?.disposition,
-        canvas_id: opts?.canvas_id,
-        after: opts?.after,
+        ...opts,
         limit: opts?.limit ? String(opts.limit) : undefined,
       })}`,
     ),
@@ -3151,8 +3136,8 @@ export const api = {
   /** 任务报告（§8）：404 返回服务端完成门阻塞原因 */
   canvasReport: (canvasId: string) => getTaskReport(`/canvases/${canvasId}/report`),
   canvasReports: (canvasId: string) => get<TaskReport[]>(`/canvases/${canvasId}/reports`),
-  projectReports: (projectId: string, opts?: { canvas_id?: string }) =>
-    get<ProjectReportAggregation>(`/projects/${projectId}/reports${qs({ canvas_id: opts?.canvas_id })}`),
+  projectReports: (projectId: string, opts?: { canvas_id?: string; range?: ListTimeRange }) =>
+    get<ProjectReportAggregation>(`/projects/${projectId}/reports${qs({ canvas_id: opts?.canvas_id, ...opts?.range })}`),
   canvasReportAvailability: (canvasId: string) =>
     get<TaskReportAvailability>(`/canvases/${canvasId}/report/availability`),
   settleJobEffect: (

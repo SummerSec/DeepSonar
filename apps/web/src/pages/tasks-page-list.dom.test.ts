@@ -135,6 +135,21 @@ test("task lists and counters belong to the selected project and status through 
     await act(async () => archived.resolve([]));
     assert.deepEqual(counters(), ["0", "0", "0"], "a successful empty result can show real zero counts");
     assert.doesNotMatch(text(), /迟到的旧筛选结果|知识历史 A/);
+    const changeDate = async (label: string) => {
+      const button = [...container.querySelectorAll("button")].find(node => node.textContent === label)!;
+      await act(async () => button.click());
+      assert.equal(requests.at(-1)?.status, "archived");
+    };
+    await changeDate("今天");
+    const previousDay = request();
+    await changeDate("近 7 天");
+    await act(async () => request().resolve([]));
+    await act(async () => previousDay.resolve([canvas("过期的日期结果", 1)]));
+    assert.match(text(), /当前时间范围内没有匹配的任务/);
+    assert.doesNotMatch(text(), /过期的日期结果/);
+    await changeDate("全部时间");
+    await act(async () => request().resolve([canvas("已归档的任务", 3)]));
+    assert.deepEqual(counters(), ["1", "0", "3"]);
   } finally {
     act(() => root.unmount());
     for (const item of mocks.reverse()) item.mock.restore();
