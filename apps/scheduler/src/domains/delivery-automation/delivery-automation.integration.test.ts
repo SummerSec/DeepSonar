@@ -214,16 +214,23 @@ if (!testDatabaseUrl) {
       assert.equal(recoveryView?.ui_mode, "active");
 
       // 再插入 1 条真实 open human_requests：仍不占并发槽位，但进入 waiting_human_tasks
-      const reqEventId = randomUUID();
+      const reqId = randomUUID();
+      const reqEventId = `evt-${randomUUID()}`;
       const attemptId = randomUUID();
       await sql`
         INSERT INTO job_attempts (id, job_id, attempt_no, status)
         VALUES (${attemptId}::uuid, ${dispatchedHubJob.id}::uuid, 1, 'active')`;
       await sql`
+        INSERT INTO events (job_id, event_id, job_seq, attempt_id, type, payload_json)
+        VALUES (
+          ${dispatchedHubJob.id}::uuid, ${reqEventId}, 1, ${attemptId}::uuid,
+          'human_request', ${sql.json({ reason: "需要测试环境只读凭据" } as never)}
+        )`;
+      await sql`
         INSERT INTO human_requests (
-          source_event_id, project_id, canvas_id, job_id, attempt_id, payload_json, status
+          id, source_event_id, project_id, canvas_id, job_id, attempt_id, payload_json, status
         ) VALUES (
-          ${reqEventId}::uuid, ${projectA}::uuid, ${dispatchedCanvasId}, ${dispatchedHubJob.id}::uuid,
+          ${reqId}::uuid, ${reqEventId}, ${projectA}::uuid, ${dispatchedCanvasId}, ${dispatchedHubJob.id}::uuid,
           ${attemptId}::uuid, ${sql.json({ reason: "需要测试环境只读凭据" } as never)}, 'open'
         )`;
       const realWaitView = await goalAutopilot.readProjectGoalAutopilotView(sql, projectA);
@@ -336,19 +343,81 @@ if (!testDatabaseUrl) {
         WHERE project_id = ${projectA}::uuid
           AND reason_code IS DISTINCT FROM 'stale_state_fingerprint'`;
       await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${evalAssetRace.jobId!}::uuid`;
-      await goalAutopilot.onGoalDispatcherJobTerminal(
-        sql,
-        { id: evalAssetRace.jobId!, project_id: projectA },
-        "succeeded",
-      );
+      await sql.begin(async (tx) => {
+        await goalAutopilot.onGoalDispatcherJobTerminal(
+          tx as unknown as typeof sql,
+          { id: evalAssetRace.jobId!, project_id: projectA },
+          "succeeded",
+        );
+      });
 
       // 终态后立即以非强制信号重评状态 B：不得被 sleep_fingerprint_unchanged 或自身过期记录冷却阻塞
       const rewakeOnStateB = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectA, "project_idle", null);
       assert.equal(rewakeOnStateB.action, "spawned");
-      const [rewakeJob] = await sql<{ payload_json: { state_fingerprint?: string } }[]>`
-        SELECT payload_json FROM jobs WHERE id = ${rewakeOnStateB.jobId!}::uuid`;
+      const [rewakeJob] = await sql<{
+        payload_json: {
+          state_fingerprint?: string;
+          project_summary?: { active_shared_assets?: Array<{ logical_key: string }> };
+        };
+      }[]>`SELECT payload_json FROM jobs WHERE id = ${rewakeOnStateB.jobId!}::uuid`;
       assert.equal(rewakeJob?.payload_json?.state_fingerprint, snapAfterAsset.stateFingerprint);
+      assert.equal(
+        rewakeJob?.payload_json?.project_summary?.active_shared_assets?.some((a) => a.logical_key === "specs/webhook-auth.json"),
+        true,
+        "重评任务摘要必须包含已发布的新共享资产",
+      );
       await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${rewakeOnStateB.jobId!}::uuid`;
+
+      // 7c. 加锁前并发发布材料窗口：preSnapshot 读完后、获取咨询锁前发布新资产，锁内建单必须同时包含新摘要与新指纹
+      const locker = (await import("postgres")).default(targetUrl.toString(), { max: 1 });
+      try {
+        await locker`SELECT pg_advisory_lock(883401, hashtext(${projectA}))`;
+        const pendingEval = goalAutopilot.evaluateProjectGoalAutopilot(sql, projectA, "manual_recheck", null);
+        // 等待 evaluateProjectGoalAutopilot 完成 preSnapshot 并阻塞在 pg_advisory_xact_lock 上
+        const waitDeadline = Date.now() + 5_000;
+        while (Date.now() < waitDeadline) {
+          const [waiting] = await locker<{ cnt: number }[]>`
+            SELECT COUNT(*)::int AS cnt
+            FROM pg_locks
+            WHERE locktype = 'advisory' AND classid = 883401 AND NOT granted`;
+          if (Number(waiting?.cnt ?? 0) > 0) break;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+
+        const raceAssetSha = "c".repeat(64);
+        const raceAssetId = randomUUID();
+        const raceVersionId = randomUUID();
+        await locker`
+          INSERT INTO shared_asset_blobs (content_sha256, bytes, content_type, blob_uri)
+          VALUES (${raceAssetSha}, 24, 'application/json', ${`shared-assets/sha256/${raceAssetSha}`})`;
+        await locker`
+          INSERT INTO shared_assets (id, scope_type, project_id, logical_key, origin, status, current_version)
+          VALUES (${raceAssetId}::uuid, 'project', ${projectA}::uuid, 'specs/pre-lock-race.json', 'human', 'active', 1)`;
+        await locker`
+          INSERT INTO shared_asset_versions (id, asset_id, version, content_sha256, bytes, content_type, origin)
+          VALUES (${raceVersionId}::uuid, ${raceAssetId}::uuid, 1, ${raceAssetSha}, 24, 'application/json', 'human')`;
+        await locker`SELECT pg_advisory_unlock(883401, hashtext(${projectA}))`;
+
+        const raceResult = await pendingEval;
+        assert.equal(raceResult.action, "spawned");
+        const snapWithTwoAssets = await goalAutopilot.readProjectAutopilotSnapshot(sql, projectA);
+        const [raceJob] = await sql<{
+          payload_json: {
+            state_fingerprint?: string;
+            project_summary?: { active_shared_assets?: Array<{ logical_key: string }> };
+          };
+        }[]>`SELECT payload_json FROM jobs WHERE id = ${raceResult.jobId!}::uuid`;
+        assert.equal(raceJob?.payload_json?.state_fingerprint, snapWithTwoAssets?.stateFingerprint);
+        assert.equal(
+          raceJob?.payload_json?.project_summary?.active_shared_assets?.some((a) => a.logical_key === "specs/pre-lock-race.json"),
+          true,
+          "加锁前发布的新共享资产必须进入锁内生成的 project_summary，不得复用过期 preSnapshot 摘要",
+        );
+        await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${raceResult.jobId!}::uuid`;
+      } finally {
+        await locker`SELECT pg_advisory_unlock_all()`.catch(() => {});
+        await locker.end({ timeout: 5 }).catch(() => {});
+      }
 
       // 8. 正常 goal_achieved + 开启第 2 轮目标保留第 1 轮历史
       const eval4 = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectA, "manual_recheck", null);
@@ -397,7 +466,7 @@ if (!testDatabaseUrl) {
         headers: globalHeaders,
         payload: { goal_text: "后排项目待补位目标", max_dispatch_per_wake: 1 },
       });
-      assert.equal(setGoalB.statusCode, 200);
+      assert.equal(setGoalB.statusCode, 201, setGoalB.payload);
       const page1 = await goalAutopilot.sweepActiveProjectGoalAutopilot(sql, { pageSize: 1 });
       assert.equal(page1.scanned, 1);
       assert.equal(page1.spawned, 0, "前排休眠项目应被跳过");

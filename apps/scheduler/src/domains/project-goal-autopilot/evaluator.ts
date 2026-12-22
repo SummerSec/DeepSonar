@@ -140,10 +140,6 @@ export async function evaluateProjectGoalAutopilot(
     return { action: "skipped", reason: preGate.reason };
   }
 
-  const projectSummary = preGate.action === "spawn_dispatcher"
-    ? await buildBoundedProjectSummary(db, preSnapshot)
-    : null;
-
   return db.begin(async (txRaw) => {
     const tx = txRaw as unknown as typeof sql;
     await tx`SELECT pg_advisory_xact_lock(${GOAL_AUTOPILOT_LOCK_NAMESPACE}, hashtext(${projectId}))`;
@@ -216,7 +212,9 @@ export async function evaluateProjectGoalAutopilot(
       return { action: "halted_no_progress" as const, reason: "no_progress_halted" };
     }
 
-    const summary = projectSummary ?? (await buildBoundedProjectSummary(tx, snapshot));
+    // Always build the bounded summary inside the advisory-locked transaction from the
+    // exact locked snapshot so project_summary can never be older than state_fingerprint.
+    const summary = await buildBoundedProjectSummary(tx, snapshot);
     const prepared = await createJobInTransaction(tx, {
       projectId,
       type: GOAL_DISPATCHER_ROLE_NAME,

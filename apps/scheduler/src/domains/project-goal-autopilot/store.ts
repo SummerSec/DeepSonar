@@ -330,7 +330,8 @@ export async function readProjectAutopilotSnapshot(
         COALESCE(
           GREATEST(
             c.created_at,
-            COALESCE((SELECT MAX(j.updated_at) FROM jobs j WHERE j.canvas_id = c.id), c.created_at)
+            COALESCE((SELECT MAX(COALESCE(j.finished_at, j.started_at, j.claimed_at, j.created_at)) FROM jobs j WHERE j.canvas_id = c.id), c.created_at),
+            COALESCE((SELECT MAX(n.updated_at) FROM canvas_nodes n WHERE n.canvas_id = c.id), c.created_at)
           ),
           c.created_at
         ) AS updated_at,

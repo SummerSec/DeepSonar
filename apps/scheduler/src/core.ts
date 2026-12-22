@@ -16,6 +16,7 @@ import { createHash } from "node:crypto";
 import {
   FindingProtocolConfig as FindingProtocolConfigSchema,
   CANONICAL_UUID_PATTERN,
+  GOAL_DISPATCHER_ROLE_NAME,
   SEMANTIC_EVENT_PAYLOAD_MAX_BYTES,
   isCurrentAgentCli,
   type EventEnvelopeInput,
@@ -1034,7 +1035,10 @@ export async function createJobInTransaction(tx: Tx, input: CreateJobInput, assi
           knowledgeAssignment: assignment ?? null,
         },
       ),
-      { trustedTargetAuthorization: input.targetAuthorization },
+      {
+        trustedTargetAuthorization: input.targetAuthorization,
+        allowCanvaslessNoEgress: !input.canvasId && input.type === GOAL_DISPATCHER_ROLE_NAME,
+      },
     ),
   );
   snapshot = await freezeSnapshotEnvironment(tx as unknown as typeof sql, input.canvasId, snapshot);

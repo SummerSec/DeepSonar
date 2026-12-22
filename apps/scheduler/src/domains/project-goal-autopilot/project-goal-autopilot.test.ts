@@ -28,6 +28,7 @@ import {
   type CanvasSlotInput,
 } from "./slot-model.js";
 import { DEFAULT_SWEEP_PAGE_SIZE, selectSweepBatch } from "./worker.js";
+import { freezeAgentSnapshotNetworkPolicy } from "../role-runtime-snapshot/sandbox-limits.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -296,6 +297,14 @@ test("ADR-0034 角色工具隔离与严格契约：仅 goal_dispatcher 拥有两
   const bridgeSrc = readFileSync(path.join(HERE, "runtime-bridge.ts"), "utf8");
   const revisionChecks = bridgeSrc.match(/Number\(lockedRound\.revision\) !== ctx\.goalRevision/gu) ?? [];
   assert.equal(revisionChecks.length, 2, "propose_next_tasks 与 enter_idle_sleep 均须在行锁内复核修订号");
+
+  // 静态防线：evaluator 不得在加锁前预构建摘要再与锁内指纹混用
+  const evaluatorSrc = readFileSync(path.join(HERE, "evaluator.ts"), "utf8");
+  const evalFn = evaluatorSrc.slice(evaluatorSrc.indexOf("export async function evaluateProjectGoalAutopilot"));
+  const lockPos = evalFn.indexOf("pg_advisory_xact_lock");
+  const summaryPos = evalFn.indexOf("buildBoundedProjectSummary(");
+  assert.ok(lockPos > 0 && summaryPos > lockPos, "project_summary 必须在 pg_advisory_xact_lock 之后按锁内快照生成");
+  assert.equal(evalFn.includes("buildBoundedProjectSummary(db, preSnapshot)"), false);
 });
 
 test("ADR-0034 过期休眠指纹防误写与 101+ 活跃项目定时补扫分页轮转", () => {
@@ -369,4 +378,36 @@ test("ADR-0034 过期休眠指纹防误写与 101+ 活跃项目定时补扫分�
   assert.equal(page2.items.length, 1);
   assert.equal(page2.items[0]?.project_id, "proj-101");
   assert.equal(page2.nextCursor, null);
+});
+
+test("ADR-0034 无画布 goal_dispatcher 网络策略 fail-closed 冻结为禁止出网", async () => {
+  const unusedDb = (() => {
+    throw new Error("canvasless no-egress freeze must not query canvases");
+  }) as never;
+
+  const frozen = await freezeAgentSnapshotNetworkPolicy(
+    unusedDb,
+    null,
+    { runtime_image: { image_key: "deepsonar-base" }, target_authorization: { forged: true } },
+    { allowCanvaslessNoEgress: true },
+  );
+  assert.deepEqual(frozen.network_policy, { allow_egress: false });
+  assert.equal("target_authorization" in frozen, false);
+
+  // 未显式允许的普通无画布 Job 仍必须 fail-closed 拒绝
+  await assert.rejects(
+    () => freezeAgentSnapshotNetworkPolicy(unusedDb, null, { runtime_image: { image_key: "deepsonar-base" } }),
+    /缺少 canvas_id/,
+  );
+
+  // Chrome 镜像即使声明无画布也必须被拒绝（Chrome 要求 allow_egress=true）
+  await assert.rejects(
+    () => freezeAgentSnapshotNetworkPolicy(
+      unusedDb,
+      null,
+      { runtime_image: { image_key: "deepsonar-chrome-test" } },
+      { allowCanvaslessNoEgress: true },
+    ),
+    /Chrome runtime deepsonar-chrome-test requires canvas network_policy\.allow_egress=true/,
+  );
 });
