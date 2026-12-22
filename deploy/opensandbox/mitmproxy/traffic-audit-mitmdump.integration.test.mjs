@@ -22,7 +22,7 @@ const dockerEnabled = process.env.CI === 'true' || process.env.DEEPSONAR_EGRESS_
 //    并验证同一 record ID 在任务/项目/全局/详情/原始载荷五处一致；
 // 2. 经真实 mitmdump 流式传输 24 MiB 响应体（超过默认 16m stream_large_bodies 阈值），
 //    校验客户端收到完整字节（SHA-256 一致）、容器 OOMKilled=false 且 cgroup 内存峰值 < 512 MiB、
-//    证据如实标记 truncated；
+//    证据完整落盘（capture_status=complete，/raw 返回 256 KiB 受控预览，/download?part=response 流式下载完整 24 MiB 且 SHA-256 一致）；
 // 3. 经真实透明代理访问 Scheduler Model Gateway（客户端仅持短期 Job Token），
 //    验证上游 Mock LLM 收到服务端解密的 Provider 长期密钥，且该密钥在数据库、BlobStore、
 //    sidecar 配置与容器日志中零泄露，且 model_gateway 流量不进入目标证据视图。
@@ -381,7 +381,6 @@ if (!testDatabaseUrl || !dockerEnabled) {
       attemptId,
       agentInstanceId: 'audit:p15-real-mitm',
       agentRole: 'audit',
-      maxBytes: 1024 * 1024,
     }).token;
     const jobToken = await gatewayMod.mintJobToken({
       jobId,
@@ -667,10 +666,44 @@ print(f"{total} {h.hexdigest()}")
 
     const largeRecs = await waitForRecords(
       `/canvases/${canvasId}/traffic?q=p15-mitm-large-24m&search_in=url`,
-      (d) => d.items.some((r) => r.capture_status === 'truncated'),
-      'truncated 24 MiB record',
+      (d) => d.items.some((r) => r.capture_status === 'complete'),
+      'complete 24 MiB streaming record',
     );
-    assert.ok(largeRecs.items.some((r) => r.capture_status === 'truncated'));
+    const largeRec = largeRecs.items.find((r) => r.capture_status === 'complete');
+    assert.ok(largeRec, '24 MiB response must be completely captured via streaming blob upload');
+    assert.ok(
+      Number(largeRec.blob_bytes) >= expectedLargeBytes,
+      `expected blob_bytes >= ${expectedLargeBytes}, got ${largeRec.blob_bytes}`,
+    );
+
+    const largeRawRes = await app.inject({
+      method: 'GET',
+      url: `/traffic-audit/${largeRec.id}/raw`,
+      headers: { authorization: `Bearer ${projTok.plaintext}` },
+    });
+    assert.equal(largeRawRes.statusCode, 200);
+    const largeRawResp = largeRawRes.json().payload.response;
+    assert.equal(largeRawResp.body_truncated, true, '/raw must cap inline preview for 24 MiB body');
+    assert.equal(largeRawResp.body_bytes, expectedLargeBytes);
+    assert.equal(largeRawResp.body_blob?.bytes, expectedLargeBytes);
+    assert.equal(largeRawResp.body_blob?.sha256, expectedLargeSha256);
+    assert.ok(
+      Buffer.from(largeRawResp.body_base64 ?? '', 'base64').byteLength <= 256 * 1024,
+      '/raw preview body must stay within 256 KiB',
+    );
+
+    const largeDownloadRes = await app.inject({
+      method: 'GET',
+      url: `/traffic-audit/${largeRec.id}/download?part=response`,
+      headers: { authorization: `Bearer ${projTok.plaintext}` },
+    });
+    assert.equal(largeDownloadRes.statusCode, 200);
+    assert.equal(largeDownloadRes.rawPayload.byteLength, expectedLargeBytes);
+    assert.equal(
+      createHash('sha256').update(largeDownloadRes.rawPayload).digest('hex'),
+      expectedLargeSha256,
+      '/download?part=response must stream the full intact 24 MiB payload',
+    );
 
     // Assert container stayed alive under 512 MiB hard memory cap with OOMKilled=false.
     const stateJson = JSON.parse(execFileSync(
