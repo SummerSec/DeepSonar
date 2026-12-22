@@ -612,6 +612,8 @@ if (!testDatabaseUrl) {
         declaredResultBaseline?: string;
         findingVerifyStatus?: "confirmed" | "needs_human";
         mountedVersion?: { versionId: string; sha256: string; mountPath: string; alsoOnReviewer?: boolean };
+        extraFailedJobMount?: { versionId: string; sha256: string; mountPath: string };
+        extraOldContractFindingReport?: { versionId: string; sha256: string; bytes: number; version: number; filename: string };
         citedTaskReport?: {
           versionId: string;
           sha256: string;
@@ -656,6 +658,7 @@ if (!testDatabaseUrl) {
         let findingId: string | null = null;
         let findingFp = `fp-${cid}`;
         let reviewerJobId: string | null = null;
+        let failedJobId: string | null = null;
 
         if (opts.goalReviewed && contract && contractDigest) {
           const makerAttemptId = randomUUID();
@@ -811,6 +814,42 @@ if (!testDatabaseUrl) {
               VALUES (${reviewerJobId}::uuid, ${opts.mountedVersion.versionId}::uuid, ${opts.mountedVersion.mountPath}, ${opts.mountedVersion.sha256})`;
           }
         }
+        if (opts.extraFailedJobMount) {
+          failedJobId = randomUUID();
+          await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, error, agent_snapshot_json)
+            VALUES (${failedJobId}::uuid, ${opts.projectId}::uuid, ${cid}, 'audit', 'failed', 'job failed before delivery', '{}'::jsonb)`;
+          await sql`
+            INSERT INTO job_shared_asset_versions (job_id, version_id, mount_path, content_sha256)
+            VALUES (${failedJobId}::uuid, ${opts.extraFailedJobMount.versionId}::uuid, ${opts.extraFailedJobMount.mountPath}, ${opts.extraFailedJobMount.sha256})`;
+        }
+        if (opts.extraOldContractFindingReport) {
+          const oldJobId = randomUUID();
+          const oldContract = makeReadOnlyContract({ delivery_batch: "2026-W50", object_key: "release/spec.md", target_asset_id: assetAId, target_version: "v3", check_item_key: "item-old" });
+          const oldDigest = taskContractDigest(oldContract);
+          await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+            VALUES (${oldJobId}::uuid, ${opts.projectId}::uuid, ${cid}, 'audit', 'succeeded', ${sql.json({ task_contract: oldContract } as never)})`;
+          const oldFp = `fp-old-${cid}`;
+          const [oldFinding] = await sql<{ id: string }[]>`
+            INSERT INTO findings (project_id, job_id, fingerprint, title, severity, verify_status)
+            VALUES (${opts.projectId}::uuid, ${oldJobId}::uuid, ${oldFp}, 'Old Contract Finding', 'high', 'confirmed')
+            RETURNING id::text AS id`;
+          const oldFrId = randomUUID();
+          await sql`
+            INSERT INTO finding_reports (id, finding_id, canvas_id, project_id, version, status, input_uri, input_sha256, summary_json, created_at)
+            VALUES (
+              ${oldFrId}::uuid, ${oldFinding.id}::uuid, ${cid}, ${opts.projectId}::uuid, 1, 'succeeded',
+              ${`finding-reports/${oldFinding.id}/v1/input.json`}, ${"c".repeat(64)},
+              ${sql.json({ asset_citations_recorded: true, finding_id: oldFinding.id, fingerprint: oldFp, task_outcome: { task_contract_sha256: oldDigest } } as never)},
+              now() + interval '5 seconds'
+            )`;
+          await sql`
+            INSERT INTO report_asset_citations (finding_report_id, section, version_id, scope_type, version, filename, content_sha256, bytes, position)
+            VALUES (
+              ${oldFrId}::uuid, 'summary', ${opts.extraOldContractFindingReport.versionId}::uuid, 'project',
+              ${opts.extraOldContractFindingReport.version}, ${opts.extraOldContractFindingReport.filename},
+              ${opts.extraOldContractFindingReport.sha256}, ${opts.extraOldContractFindingReport.bytes}, 0
+            )`;
+        }
         if (opts.declaredResultBaseline) {
           await sql`
             INSERT INTO artifacts (project_id, canvas_id, job_id, artifact_key, kind, source_operation, extensions_json)
@@ -882,7 +921,7 @@ if (!testDatabaseUrl) {
               ${opts.citedFindingReport.sha256}, ${opts.citedFindingReport.bytes}, 0
             )`;
         }
-        return { cid, jid, findingId, contractDigest };
+        return { cid, jid, findingId, contractDigest, failedJobId };
       };
 
       const taskMatchedNoReview = await createDeliveryFixtureTask({
@@ -970,6 +1009,20 @@ if (!testDatabaseUrl) {
             },
           }),
         },
+      });
+      const taskFindingOldJobContract = await createDeliveryFixtureTask({
+        projectId: projectA,
+        title: "A-Finding来源作业为旧契约",
+        delivery: { delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: assetAId, target_version: "v3", check_item_key: "item-r5-old-job-contract" },
+        goalReviewed: true,
+        extraOldContractFindingReport: { versionId: String(verA3.id), sha256: String(verA3.content_sha256), bytes: Number(verA3.bytes), version: 3, filename: "spec.md" },
+      });
+      const taskFailedJobMountedAcceptedOther = await createDeliveryFixtureTask({
+        projectId: projectA,
+        title: "A-失败Job绑v3但验收Job无引用",
+        delivery: { delivery_batch: "2026-W51", object_key: "release/spec.md", target_asset_id: assetAId, target_version: "v3", check_item_key: "item-r3-neg" },
+        goalReviewed: true,
+        extraFailedJobMount: { versionId: String(verA3.id), sha256: String(verA3.content_sha256), mountPath: "/workspace/.deepsonar/shared/project/release/spec.md" },
       });
       const taskFindingNeedsHuman = await createDeliveryFixtureTask({
         projectId: projectA,
@@ -1072,6 +1125,25 @@ if (!testDatabaseUrl) {
       assert.equal(wrongDigestItem.context_asset_bindings.length, 1);
       assert.equal(wrongDigestItem.context_asset_bindings[0].source, "report_citation");
       assert.equal(wrongDigestItem.context_asset_bindings[0].version, 3);
+
+      const oldJobContractItem = byCanvas.get(taskFindingOldJobContract.cid)!;
+      assert.equal(oldJobContractItem.delivery_verdict, "accepted");
+      assert.equal(oldJobContractItem.baseline_status, "unverified_missing_version", "旧契约来源作业的 Finding 报告不得绑定本期交付");
+      assert.equal(oldJobContractItem.period_compliant, false);
+      assert.equal(oldJobContractItem.actual_citation.citations.length, 0);
+      assert.equal(oldJobContractItem.context_asset_bindings.length, 1);
+      assert.equal(oldJobContractItem.context_asset_bindings[0].source, "report_citation");
+      assert.equal(oldJobContractItem.context_asset_bindings[0].version, 3);
+
+      const crossJobItem = byCanvas.get(taskFailedJobMountedAcceptedOther.cid)!;
+      assert.equal(crossJobItem.delivery_verdict, "accepted");
+      assert.equal(crossJobItem.baseline_status, "unverified_missing_version", "同画布失败 Job 绑定的 v3 不得归属给无引用的验收 Job");
+      assert.equal(crossJobItem.period_compliant, false);
+      assert.equal(crossJobItem.actual_citation.citations.length, 0);
+      assert.equal(crossJobItem.context_asset_bindings.length, 1);
+      assert.equal(crossJobItem.context_asset_bindings[0].source, "job_shared_asset");
+      assert.equal(crossJobItem.context_asset_bindings[0].version, 3);
+      assert.equal(crossJobItem.context_asset_bindings[0].job_id, taskFailedJobMountedAcceptedOther.failedJobId);
 
       assert.equal(byCanvas.get(taskFindingNeedsHuman.cid)!.delivery_verdict, "needs_human");
       assert.equal(byCanvas.has(taskProjB.cid), true, "全局身份应同时可见项目 A 与项目 B");
