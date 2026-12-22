@@ -1952,7 +1952,10 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
   } else if (isFinalAgentRunnerError(result)) {
     throw reconstructAgentRunError(result.error!, result.errorDetails, result.runnerErrorSource);
   }
-  if (!semanticState.done) throw completionDiagnostics.missingCompletionError();
+  if (!semanticState.done) {
+    if (await completionDiagnostics.tryHandoffPlatformBlocker(attemptId)) return;
+    throw completionDiagnostics.missingCompletionError();
+  }
 
   // Hub 决策在 Agent 结束后落地：避免工具调用后 Agent 尚未收尾时提前派生下一轮。
   const decision = isHub && semanticState.hub

@@ -1254,6 +1254,206 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
       assert.equal(mixedRecovery?.status, "needed", "unknown repair usage alongside in-flight request must fail closed into needed recovery");
     });
 
+    await t.test("#1749 platform completion blocker handoff keeps recovery pump alive, reconciles without auto-succeeding, admits frozen recovery, and enforces bounded stop", async () => {
+      const { handoffJobToCompletionRecoveryWait } = await import("./completion-recovery-handoff.js");
+      const { destroyAndSettleCompletionRecoveryHandoffRun } = await import("../../dispatcher-human-wait.js");
+      const { readCompletionExecutionState } = await import("../platform-api/completion-state.js");
+      const { requeueJob } = await import("../job-control/rerun.js");
+      const { readRepairTokenBudget } = await import("../event-ingestion/repair-token-budget.js");
+      const snapshots = await import("../role-runtime-snapshot/index.js");
+      const { freezeJobRuntimeConfiguration } = await import("../../job-runtime-freeze.js");
+      const { reapOnce } = await import("../../reaper.js");
+
+      // 1. 业务 Job 持有正规冻结快照与沙箱资源绑定，存在未决未知效果，mark_job_done 返回 409 COMPLETION_EFFECT_UNKNOWN 后会话退出并移交平台阻塞等待态。
+      const f = await setup();
+      const resolvedSnapshot = await snapshots.freezeAgentSnapshotNetworkPolicy(
+        sql,
+        f.canvasId,
+        await core.resolveAgentSnapshotForJob(sql, f.projectId, "audit"),
+      );
+      const { snapshotWithKnobs } = await freezeJobRuntimeConfiguration(
+        sql,
+        { projectId: f.projectId, type: "audit", timeoutSec: 3600 },
+        resolvedSnapshot,
+      );
+      await sql`UPDATE jobs SET agent_snapshot_json=${sql.json(snapshotWithKnobs as never)} WHERE id=${f.jobId}`;
+
+      const sandboxId = `sandbox-handoff-${randomUUID()}`;
+      await sql.begin(async raw => {
+        const db = raw as unknown as Db;
+        await db`SELECT id FROM jobs WHERE id=${f.jobId} FOR UPDATE`;
+        await db`UPDATE jobs SET sandbox_id=${sandboxId} WHERE id=${f.jobId}`;
+        await attempts.updateAttemptResource(db, f.attemptId, { sandboxId, phase: "provisioned" });
+        await attempts.beginEffect(db, f.attemptId, {
+          effectId: "agent_run:1",
+          kind: "agent_run",
+          resourceIdentity: { job_id: f.jobId, attempt_id: f.attemptId, sandbox_id: sandboxId },
+        });
+      });
+      const [boundAttempt] = await sql`SELECT sandbox_id, state_json FROM job_attempts WHERE id=${f.attemptId}`;
+      assert.equal(boundAttempt.sandbox_id, sandboxId, "job_attempts.sandbox_id column must stay bound after beginEffect");
+      assert.equal(boundAttempt.state_json?.sandbox_id, sandboxId, "job_attempts.state_json.sandbox_id must stay bound after beginEffect");
+      await effect(f, "gateway:1", "gateway_model_request", "unknown");
+
+      const token = await api.mintJobCapabilityToken(f.jobId);
+      registered.add(f.jobId);
+      api.registerRuntimeHandler(f.jobId, () => ({ completion_prepared: true }), ["mark_job_done"]);
+      const doneKey = randomUUID();
+      const refused = await app.inject({
+        method: "POST",
+        url: `/control/v1/jobs/${f.jobId}/operations/mark_job_done`,
+        payload: { summary: "Business artifacts and findings already submitted." },
+        headers: { authorization: `Bearer ${token.token}`, "idempotency-key": doneKey, "x-deepsonar-proposal-revision": "0" },
+      });
+      assert.equal(refused.statusCode, 409, refused.body);
+      assert.equal(refused.json().error_code, "COMPLETION_EFFECT_UNKNOWN");
+      const originalReceipt = await completion.readCompletionReceipt(sql, f.jobId, doneKey);
+      assert.equal(originalReceipt?.status, "rejected");
+
+      const handoff = await handoffJobToCompletionRecoveryWait(sql, {
+        jobId: f.jobId,
+        attemptId: f.attemptId,
+        errorMessage: `PLATFORM_COMPLETION_BLOCKED: recovery_ref=${recovery.completionRecoveryIdentity(f.jobId, f.attemptId)}`,
+      });
+      assert.equal(handoff.handedOff, true);
+      assert.equal((await readJob(f.jobId)).sandbox_id, sandboxId);
+      assert.equal((await sql`SELECT sandbox_id FROM job_attempts WHERE id=${f.attemptId}`)[0].sandbox_id, sandboxId);
+      assert.equal(await recovery.hasActiveCompletionRecoveryHandoff(sql, f.jobId, f.attemptId), true);
+
+      let destroyedSandbox: string | null = null;
+      const cleaned = await destroyAndSettleCompletionRecoveryHandoffRun(sql, {
+        destroy: async ({ sandboxId: id }) => { destroyedSandbox = id; },
+      }, { jobId: f.jobId, attemptId: f.attemptId, sandboxId });
+      assert.equal(cleaned, true);
+      assert.equal(destroyedSandbox, sandboxId);
+
+      // 核对移交后持久态：waiting_human（无人工请求/无 human 事件）、Attempt 保持 active、agent_run 结清、未知效果保持 unknown。
+      const afterHandoffJob = await readJob(f.jobId);
+      assert.equal(afterHandoffJob.status, "waiting_human");
+      assert.match(String(afterHandoffJob.error), /^PLATFORM_COMPLETION_BLOCKED:/);
+      assert.doesNotMatch(String(afterHandoffJob.error), /AGENT_COMPLETION_UNOBSERVED/);
+      assert.equal(afterHandoffJob.sandbox_id, null);
+      assert.equal(afterHandoffJob.lease_expires_at, null);
+      assert.equal((await sql`SELECT count(*)::int AS n FROM events WHERE job_id=${f.jobId} AND type='human'`)[0].n, 0);
+      assert.equal((await sql`SELECT count(*)::int AS n FROM human_requests WHERE job_id=${f.jobId}`)[0].n, 0);
+      assert.equal((await sql`SELECT status FROM job_attempts WHERE id=${f.attemptId}`)[0].status, "active");
+      const effectsAfterCleanup = await sql`SELECT effect_id,status FROM job_attempt_effects WHERE attempt_id=${f.attemptId} ORDER BY effect_id`;
+      assert.deepEqual(effectsAfterCleanup.map(r => ({ id: r.effect_id, status: r.status })), [
+        { id: "agent_run:1", status: "settled" },
+        { id: "gateway:1", status: "unknown" },
+      ]);
+      const stateWhileBlocked = await readCompletionExecutionState(sql, f.jobId);
+      assert.equal(stateWhileBlocked?.blocker, "effects_require_reconciliation");
+      assert.deepEqual(stateWhileBlocked?.allowed_actions, ["reconcile_effects"]);
+      assert.equal(stateWhileBlocked?.accepted_terminal, null);
+
+      // 2. 恢复泵不把移交态提前关闭为 RECOVERY_ORIGINAL_EXECUTION_CLOSED，并正常唤醒定向恢复 Hub。
+      const firstPump = await pump(f);
+      assert.equal(firstPump.woken, 1, "handoff waiting Job must wake directed recovery Hub instead of closing as RECOVERY_ORIGINAL_EXECUTION_CLOSED");
+      const firstRecovery = (await recovery.readCompletionRecovery(sql, f.jobId, f.attemptId))!;
+      assert.equal(firstRecovery.status, "needed");
+      assert.notEqual(firstRecovery.code, "RECOVERY_ORIGINAL_EXECUTION_CLOSED");
+      const pendingHub = await hubFor(f);
+      assert.equal(await recovery.pendingCompletionRecoveryClaimTarget(sql, pendingHub), f.jobId);
+
+      // 3. 补齐权威已结算账本 -> 恢复泵退休旧 pending Hub 并唤醒新定向 Hub -> 执行 reconcile_effects（不自动 succeeded）。
+      await ledger(f, "gateway:1", "settled");
+      const secondPump = await pump(f);
+      assert.equal(secondPump.woken, 1);
+      const refreshedRecovery = (await recovery.readCompletionRecovery(sql, f.jobId, f.attemptId))!;
+      const { hub, post } = await runHub(f);
+      const decision = decisionFor(refreshedRecovery, "reconcile_effects");
+      const recKey = randomUUID();
+      const accepted = await post({ recovery: decision }, recKey);
+      assert.equal(accepted.statusCode, 200, accepted.body);
+      await finalApply(String(hub.id), decision, recKey);
+
+      const [reconciledEffect] = await sql`SELECT status,settlement_json FROM job_attempt_effects WHERE attempt_id=${f.attemptId} AND effect_id='gateway:1'`;
+      assert.equal(reconciledEffect.status, "settled");
+      assert.equal(reconciledEffect.settlement_json.reconciled_by, "completion-recovery");
+      assert.equal((await readJob(f.jobId)).status, "waiting_human", "reconcile must never auto-transition target Job to succeeded");
+      assert.equal((await recovery.readCompletionRecovery(sql, f.jobId, f.attemptId))?.status, "awaiting_completion");
+      // 原负回执保持不可变。
+      assert.deepEqual(await completion.readCompletionReceipt(sql, f.jobId, doneKey), originalReceipt);
+      // 对账完成后执行态暴露显式恢复准入（request_recovery），且绝不误标为人工请求。
+      const stateAfterReconcile = await readCompletionExecutionState(sql, f.jobId);
+      assert.equal(stateAfterReconcile?.accepted_terminal, null);
+      assert.equal(stateAfterReconcile?.human_wait_kind, null);
+      assert.ok(stateAfterReconcile?.allowed_actions.includes("request_recovery"));
+
+      // 4. 实际调用冻结快照恢复入口（resume-frozen）：成功入队新执行代际、前一轮 Attempt 正确结束、历史回执与累计额度全部保留。
+      const budgetBeforeRequeue = await readRepairTokenBudget(sql, f.jobId);
+      assert.ok(budgetBeforeRequeue, "rejected completion must retain repair token budget before explicit recovery");
+      assert.equal(budgetBeforeRequeue.usage_status, "known");
+      const resumed = await requeueJob(f.jobId, "resume-frozen");
+      assert.equal(resumed.kind, "ok", `requeueJob(resume-frozen) must succeed after reconciliation: ${JSON.stringify(resumed)}`);
+      assert.equal(resumed.from_status, "waiting_human");
+      assert.equal(resumed.snapshot_refreshed, false);
+      const resumedJob = await readJob(f.jobId);
+      assert.equal(resumedJob.status, "pending");
+      assert.equal(resumedJob.error, null);
+      assert.equal(resumedJob.sandbox_id, null);
+      assert.equal(resumedJob.lease_expires_at, null);
+      assert.equal(controlInputDigest(resumedJob.agent_snapshot_json), controlInputDigest(snapshotWithKnobs));
+      const [prevAttempt] = await sql`SELECT status, phase, finished_at FROM job_attempts WHERE id=${f.attemptId}`;
+      assert.equal(prevAttempt.status, "interrupted");
+      assert.equal(prevAttempt.phase, "interrupted");
+      assert.ok(prevAttempt.finished_at);
+      const [revokedCap] = await sql`SELECT revoked_at FROM job_capability_tokens WHERE id=${token.id}`;
+      assert.ok(revokedCap?.revoked_at, "old runtime capability token must remain revoked");
+      assert.deepEqual(await completion.readCompletionReceipt(sql, f.jobId, doneKey), originalReceipt, "historical negative receipt must stay immutable after requeue");
+      const budgetAfterRequeue = await readRepairTokenBudget(sql, f.jobId);
+      assert.equal(budgetAfterRequeue?.receipt_ref, budgetBeforeRequeue.receipt_ref);
+      assert.equal(budgetAfterRequeue?.limit_tokens, budgetBeforeRequeue.limit_tokens);
+      assert.equal(budgetAfterRequeue?.known_tokens, budgetBeforeRequeue.known_tokens);
+      assert.ok(budgetAfterRequeue?.generation_ref, "explicit recovery must admit a #903 repair_generation");
+      assert.ok(budgetAfterRequeue?.deadline, "original frozen deadline must be preserved on repair_generation");
+      assert.ok(Math.abs(Date.parse(budgetAfterRequeue.deadline) - Date.parse(firstRecovery.deadline)) <= 1000);
+      const [genEvent] = await sql`SELECT payload_json FROM events WHERE job_id=${f.jobId}
+        AND type='control_receipt' AND payload_json->>'subtype'='repair_generation' ORDER BY job_seq DESC LIMIT 1`;
+      assert.equal(genEvent?.payload_json?.mode, "resume-frozen");
+      assert.equal(genEvent?.payload_json?.supersedes_attempt_id, f.attemptId);
+      assert.equal(genEvent?.payload_json?.target_attempt_no, 2);
+      assert.equal(genEvent?.payload_json?.root_receipt_ref, budgetBeforeRequeue.receipt_ref);
+      assert.equal((await sql`SELECT count(*)::int AS n FROM events WHERE job_id=${f.jobId}
+        AND type='control_receipt' AND payload_json->>'operation'='gateway_request_budget'`)[0].n, 1);
+      const stateAfterRequeue = await readCompletionExecutionState(sql, f.jobId);
+      assert.equal(stateAfterRequeue?.status, "pending");
+      assert.equal(stateAfterRequeue?.next_proposal_revision, 1);
+      assert.equal(stateAfterRequeue?.remaining_attempts, stateAfterReconcile?.remaining_attempts);
+      // 原 Attempt 已由新代际接替后，恢复泵正常关闭旧 Attempt 的 completion_recovery。
+      await pump(f);
+      assert.equal((await recovery.readCompletionRecovery(sql, f.jobId, f.attemptId))?.status, "closed");
+
+      // 5. 平台移交等待态在到达原冻结 deadline 时，reapOnce 必须有界停止（不会因 waiting_human 永久挂死）。
+      const expiredHandoff = await setup();
+      await effect(expiredHandoff, "gateway:1", "gateway_model_request", "unknown");
+      const expiredState = await observe(expiredHandoff);
+      const expiredHanded = await handoffJobToCompletionRecoveryWait(sql, {
+        jobId: expiredHandoff.jobId,
+        attemptId: expiredHandoff.attemptId,
+        errorMessage: "PLATFORM_COMPLETION_BLOCKED: deadline bound fixture",
+      });
+      assert.equal(expiredHanded.handedOff, true);
+      await sql`UPDATE jobs SET lease_expires_at=NULL WHERE id=${expiredHandoff.jobId}`;
+      await sql`UPDATE projects SET config_json='{"rules":{"hubEnabled":false}}' WHERE id=${expiredHandoff.projectId}`;
+      const [expiredRoot] = await sql`SELECT id::text AS id FROM events WHERE job_id=${expiredHandoff.jobId}
+        AND event_id=${recovery.completionRecoveryIdentity(expiredHandoff.jobId, expiredHandoff.attemptId)}`;
+      assert.ok(expiredRoot?.id);
+      const clock = t.mock.method(Date, "now", () => Date.parse(expiredState.deadline) + 1);
+      try {
+        // 显式传入游标定位至本子用例恢复根，避免隔离库前序子用例 >32 个恢复根占满单页扫描预算。
+        const reaped = await reapOnce(String(BigInt(expiredRoot.id) - 1n));
+        assert.equal(reaped.recoveryStops, 1, "expired handoff wait must be stopped boundedly by recovery pump");
+      } finally {
+        clock.mock.restore();
+      }
+      assert.equal((await readJob(expiredHandoff.jobId)).status, "failed");
+      assert.equal((await readJob(expiredHandoff.jobId)).error, "platform_recovery_deadline");
+      assert.equal((await sql`SELECT status FROM job_attempts WHERE id=${expiredHandoff.attemptId}`)[0].status, "failed");
+      assert.equal((await recovery.readCompletionRecovery(sql, expiredHandoff.jobId, expiredHandoff.attemptId))?.status, "closed");
+    });
+
     await t.test("#1753 recovery Hub hubGate and foreignEffect exempt active running gateway_model_request while blocking cancelled/exited/non-exempt effects", async () => {
       const f = await setup();
       await effect(f);

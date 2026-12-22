@@ -11,6 +11,7 @@ import { parseFrozenPiExtensions } from "../../pi-extensions.js";
 import { inspectGatewayRequestBudget, ensureGatewayRequestBudget, inspectRerunGatewayRequestBudget, ensureRerunGatewayRequestBudget, GatewayRequestBudgetError } from "../../gateway-request-policy.js";
 import { readRepairRequeueAdmission } from "./repair-admission.js";
 import { admitRepairGeneration } from "../job-attempt/repair-generation.js";
+import { hasActiveCompletionRecoveryHandoff } from "../job-attempt/recovery.js";
 import { normalizeTaskContract, normalizeTaskGoalReviewRequest } from "@deepsonar/shared-types";
 import { taskContractDigest } from "../../task-outcome-snapshot.js";
 import { freezeGoalReviewAssignment, goalReviewDigest } from "../../task-goal-review-source.js";
@@ -527,6 +528,7 @@ async function requeueJobInternal(
         error_code:"CHECKPOINT_ABANDON_NOT_APPLICABLE",reason:verdict.reason};
       abandonRequestId=verdict.requestId;
     }
+    let recoveryHandoffWait = false;
     if(status==='waiting_human'&&!humanRequestId&&!abandonCheckpoint) {
       const admission=await readRepairRequeueAdmission(tx,jobId);
       if(admission.blocker) return {kind:"not_resumable" as const,status,provenance,
@@ -559,6 +561,8 @@ async function requeueJobInternal(
           reason: blocker ? reasons[blocker] ?? "无法恢复已保存的现场，请根据错误码核对当前人工请求。"
             : "回复已保存，正在等待调度器从原现场继续。" };
       }
+      // #1749：平台完成恢复移交等待（无人工请求且全部未决效果已对账结算）允许经既有显式恢复准入进入新执行代际。
+      recoveryHandoffWait = await hasActiveCompletionRecoveryHandoff(tx, jobId);
     }
     const [previousContinuation]=!humanRequestId&&['failed','timeout','orphan'].includes(status)
       ?await tx`SELECT id FROM human_requests WHERE job_id=${jobId} AND resumed_at IS NOT NULL ORDER BY created_at DESC,id DESC LIMIT 1`:[];
@@ -566,7 +570,7 @@ async function requeueJobInternal(
     const continuation=continuationId?await humanContinuationAdmission(tx,job,String(continuationId),!humanRequestId):null;
     if(continuation&&mode==='rerun-current') return {kind:'not_resumable' as const,status,provenance,
       error_code:'HUMAN_CONTINUATION_REQUIRES_FROZEN',reason:'已封存续做只接受原冻结快照；更换配置须另建任务。'};
-    if(!abandonCheckpoint&&(continuation?.blocker||(status==='waiting_human'&&!humanRequestId))) return {
+    if(!abandonCheckpoint&&(continuation?.blocker||(status==='waiting_human'&&!humanRequestId&&!recoveryHandoffWait))) return {
       kind:"not_resumable" as const,status,provenance,error_code:continuation?.blocker??"HUMAN_REPLY_REQUIRED",
       reason:"人工回复和可校验断点均须通过当前续做准入。",
     };

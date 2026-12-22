@@ -1,10 +1,23 @@
 import { z } from "zod";
+import { projectCompletionRecovery } from "@deepsonar/shared-types";
 import type { RealAgentResult } from "@deepsonar/runtime-sandbox";
 import { sql } from "./db.js";
 import type { JobEvidenceWriter } from "./evidence.js";
 import { PlatformRuntimeHandlerError, type PlatformRuntimeHandlerContext } from "./domains/platform-api/registry.js";
 import { completionDoneEventId, completionInputDigest, completionReceiptId } from "./domains/event-ingestion/completion-receipt.js";
-import { completionUnobservedMessage, type CompletionDiagnosticState, type CompletionHostRejectionSummary } from "./completion-unobserved-message.js";
+import { completionRecoveryIdentity } from "./domains/job-attempt/recovery.js";
+import { handoffJobToCompletionRecoveryWait } from "./domains/job-attempt/completion-recovery-handoff.js";
+import {
+  completionUnobservedMessage,
+  isOptionalAuxiliaryControlOperation,
+  isPlatformCompletionBlocked,
+  isPlatformCompletionBlockerCode,
+  platformCompletionBlockedMessage,
+  type CompletionDiagnosticState,
+  type CompletionHostRejectionSummary,
+  type CompletionRecoveryDiagnosticSummary,
+  type CompletionUnobservedInput,
+} from "./completion-unobserved-message.js";
 
 const ANALYSIS_GATE_BLOCKER_KEYS = [
   "active_work",
@@ -49,6 +62,7 @@ const receiptShape = z.object({
   v: z.literal(1), operation: z.literal("mark_job_done"), idempotency_key: z.string().uuid(),
   proposal_revision: z.number().int().nonnegative(), attempt_id: z.string().uuid(), snapshot_digest: z.string(),
   status: z.enum(["rejected", "persisted_deferred"]),
+  recovery_ref: z.string().uuid().optional(),
   result: z.object({ statusCode: z.number().int(), body: z.object({ accepted: z.boolean().optional(), error_code: z.string().optional() }) }),
 });
 const code = (value: unknown): string | null => typeof value === "string" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(value) ? value : null;
@@ -58,6 +72,102 @@ const count = (value: unknown): number | null => {
   else if (typeof value === "string" && /^\d+$/.test(value)) n = Number(value);
   return Number.isSafeInteger(n) && n >= 0 ? n : null;
 };
+
+type RecordedHostRejection = CompletionHostRejectionSummary & {
+  sequence: number;
+  observed_at: string;
+};
+
+type SanitizedRecoveryDiagnostic = {
+  recovery_ref: string;
+  recovery_revision: number;
+  status: CompletionRecoveryDiagnosticSummary["status"];
+  code: string;
+  deadline: string;
+  wake_limit: number;
+  wakes_used: number;
+  blocking: { unknown: number; pending: number };
+  effects: Array<{ effect_kind: string; status: "unknown" | "effect_pending" }>;
+  truncated: boolean;
+  remaining: number;
+};
+
+function toRecoverySummary(value: unknown): CompletionRecoveryDiagnosticSummary | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Partial<SanitizedRecoveryDiagnostic>;
+  if (typeof raw.recovery_ref !== "string" || typeof raw.status !== "string" || typeof raw.code !== "string") return null;
+  if (!raw.blocking || typeof raw.blocking.unknown !== "number" || typeof raw.blocking.pending !== "number") return null;
+  const effects = Array.isArray(raw.effects)
+    ? raw.effects
+      .filter((item): item is { effect_kind: string; status: "unknown" | "effect_pending" } =>
+        Boolean(item) && typeof item.effect_kind === "string"
+        && (item.status === "unknown" || item.status === "effect_pending"))
+      .map((item) => ({ effectKind: item.effect_kind, status: item.status }))
+    : [];
+  return {
+    recoveryRef: raw.recovery_ref,
+    status: raw.status,
+    code: raw.code,
+    blocking: { unknown: raw.blocking.unknown, pending: raw.blocking.pending },
+    effects,
+    ...(typeof raw.truncated === "boolean" ? { truncated: raw.truncated } : {}),
+    ...(typeof raw.remaining === "number" ? { remaining: raw.remaining } : {}),
+  };
+}
+
+function toHostRejectionSummary(recorded: RecordedHostRejection | null): CompletionHostRejectionSummary | null {
+  if (!recorded) return null;
+  return {
+    operation: recorded.operation,
+    code: recorded.code,
+    ...(recorded.gateBlockers?.length ? { gateBlockers: recorded.gateBlockers } : {}),
+    sequence: recorded.sequence,
+    observedAt: recorded.observed_at,
+  };
+}
+
+/** 只读核验当前 Job/Attempt 的受治理完成恢复投影（脱敏，绝不修改状态）。 */
+async function readVerifiedCompletionRecoveryDiagnostic(
+  database: typeof sql,
+  input: { jobId: string; attemptId: string; snapshotDigest: string; expectedRecoveryRef?: string },
+): Promise<SanitizedRecoveryDiagnostic | null> {
+  try {
+    const [row] = await database`SELECT payload_json,job_seq FROM events WHERE job_id=${input.jobId}
+      AND attempt_id=${input.attemptId} AND type='control_receipt'
+      AND payload_json->>'authority'='scheduler'
+      AND payload_json->>'subtype'='completion_recovery'
+      AND payload_json->>'kind'='state'
+      ORDER BY job_seq DESC LIMIT 1`;
+    if (!row?.payload_json) return null;
+    const projection = projectCompletionRecovery(row.payload_json);
+    if (!projection) return null;
+    const expectedRef = completionRecoveryIdentity(input.jobId, input.attemptId);
+    const raw = row.payload_json as Record<string, unknown>;
+    if (projection.recovery_ref !== expectedRef
+      || projection.target_job_id !== input.jobId
+      || projection.target_attempt_id !== input.attemptId
+      || (input.expectedRecoveryRef && projection.recovery_ref !== input.expectedRecoveryRef)
+      || (row.job_seq !== undefined && row.job_seq !== null && projection.recovery_revision !== Number(row.job_seq))
+      || (typeof raw.snapshot_sha256 === "string" && raw.snapshot_sha256 !== input.snapshotDigest)) {
+      return null;
+    }
+    return {
+      recovery_ref: projection.recovery_ref,
+      recovery_revision: projection.recovery_revision,
+      status: projection.status,
+      code: projection.code,
+      deadline: projection.deadline,
+      wake_limit: projection.wake_limit,
+      wakes_used: projection.wakes_used,
+      blocking: projection.blocking,
+      effects: projection.effects.map((effect) => ({ effect_kind: effect.effect_kind, status: effect.status })),
+      truncated: projection.truncated,
+      remaining: projection.remaining,
+    };
+  } catch {
+    return null;
+  }
+}
 
 /** Read-only observations, not completion/settlement authority or permission to replay. */
 export async function readCompletionFailureDiagnostic(input: {
@@ -87,19 +197,38 @@ export async function readCompletionFailureDiagnostic(input: {
       AND attempt_id=${input.attemptId} AND type='control_receipt' AND payload_json->>'operation'='mark_job_done'
       ORDER BY job_seq DESC LIMIT 1`;
     if (!row) return { ...base, read_status: "ok", output_counts: outputCounts, completion_state: "no_durable_receipt_observed" };
+    const snapshotDigest = completionInputDigest(input.snapshot);
     const parsed = receiptShape.safeParse(row.payload_json);
     if (!parsed.success || parsed.data.attempt_id !== input.attemptId
-      || parsed.data.snapshot_digest !== completionInputDigest(input.snapshot)
+      || parsed.data.snapshot_digest !== snapshotDigest
       || row.event_id !== completionReceiptId(input.jobId, parsed.data.idempotency_key)) {
       return { ...base, read_status: "receipt_unverified", output_counts: outputCounts, completion_state: "unknown" };
     }
     const receipt = parsed.data;
+    const rejectionCode = code(receipt.result.body.error_code);
     const receiptMetadata = { key: receipt.idempotency_key, revision: receipt.proposal_revision,
-      status: receipt.status, status_code: receipt.result.statusCode, rejection_code: code(receipt.result.body.error_code) };
+      status: receipt.status, status_code: receipt.result.statusCode, rejection_code: rejectionCode };
     const receiptReference = `${references.completion}?receipt_key=${receipt.idempotency_key}`;
     if (receipt.status === "rejected" && receipt.result.statusCode >= 400 && receipt.result.statusCode < 500
-      && receipt.result.body.accepted !== true) return { ...base, read_status: "ok", output_counts: outputCounts,
-      completion_state: "rejected", receipt: receiptMetadata, references: { ...references, completion: receiptReference } };
+      && receipt.result.body.accepted !== true) {
+      const shouldReadRecovery = isPlatformCompletionBlockerCode(rejectionCode) || Boolean(receipt.recovery_ref);
+      const completionRecovery = shouldReadRecovery
+        ? await readVerifiedCompletionRecoveryDiagnostic(database, {
+          jobId: input.jobId, attemptId: input.attemptId, snapshotDigest, expectedRecoveryRef: receipt.recovery_ref,
+        })
+        : null;
+      const platformBlocked = isPlatformCompletionBlockerCode(rejectionCode) || Boolean(completionRecovery);
+      return {
+        ...base,
+        ...(platformBlocked ? { next_action: "wait_for_governed_completion_recovery" } : {}),
+        read_status: "ok",
+        output_counts: outputCounts,
+        completion_state: "rejected",
+        receipt: receiptMetadata,
+        ...(completionRecovery ? { completion_recovery: completionRecovery } : {}),
+        references: { ...references, completion: receiptReference },
+      };
+    }
     if (receipt.status !== "persisted_deferred" || receipt.result.statusCode !== 200 || receipt.result.body.accepted !== true) {
       return { ...base, read_status: "receipt_unverified", output_counts: outputCounts, completion_state: "unknown" };
     }
@@ -119,13 +248,30 @@ export function createCompletionFailureDiagnostics(input: {
   database?: typeof sql;
 }) {
   let lastTool: Record<string, unknown> | null = null;
-  let lastHostRejection: (CompletionHostRejectionSummary & { observed_at: string }) | null = null;
-  let lastAnalysisGateRejection: (CompletionHostRejectionSummary & { observed_at: string }) | null = null;
+  let rejectionSequence = 0;
+  let lastHostRejection: RecordedHostRejection | null = null;
+  let lastAnalysisGateRejection: RecordedHostRejection | null = null;
+  let lastOptionalToolRejection: RecordedHostRejection | null = null;
   let completionState: CompletionDiagnosticState | undefined;
   let acceptedReceiptEventId: string | null = null;
   let rejectedReceiptEventId: string | null = null;
   let rejectionCode: string | null = null;
+  let completionRecoverySummary: CompletionRecoveryDiagnosticSummary | null = null;
   let captureState: "not_attempted" | "persisted" | "unavailable" = "not_attempted";
+
+  const messageInput = (): CompletionUnobservedInput => ({
+    jobId: input.jobId,
+    attemptId: input.attemptId,
+    diagnostic: captureState,
+    completionState,
+    acceptedReceiptEventId,
+    rejectedReceiptEventId,
+    rejectionCode,
+    lastHostRejection: toHostRejectionSummary(lastHostRejection),
+    analysisGateRejection: toHostRejectionSummary(lastAnalysisGateRejection),
+    completionRecovery: completionRecoverySummary,
+  });
+
   return {
     observePersisted(event: Record<string, unknown>, evidenceSeq: number) {
       if (event.type !== "tool.call.started" && event.type !== "tool.call.completed") return;
@@ -139,17 +285,26 @@ export function createCompletionFailureDiagnostics(input: {
     wrapControlHandler(handler: (context: PlatformRuntimeHandlerContext) => Promise<Record<string, unknown>>) {
       return async (context: PlatformRuntimeHandlerContext) => {
         try { return await handler(context); } catch (error) {
+          rejectionSequence += 1;
+          const operation = code(context.operationId);
           const gateBlockers = error instanceof PlatformRuntimeHandlerError
             ? extractAnalysisGateBlockers(error.rejection?.details)
             : [];
-          const nextRejection = {
-            operation: code(context.operationId),
+          const nextRejection: RecordedHostRejection = {
+            operation,
             code: error instanceof PlatformRuntimeHandlerError ? code(error.rejection?.errorCode ?? error.code) : "UNCLASSIFIED",
             ...(gateBlockers.length ? { gateBlockers } : {}),
+            sequence: rejectionSequence,
             observed_at: new Date().toISOString(),
           };
-          lastHostRejection = nextRejection;
-          if (gateBlockers.length > 0) lastAnalysisGateRejection = nextRejection;
+          // #1751 / #1749：可选收尾/辅助工具拒绝独立隔离，不覆盖核心工具拒绝，也不混入完成失败主因。
+          // 核心工具拒绝按真实发生顺序记录，不再被更早的 analysis_complete_gate 覆盖；早先收口门阻塞项另存独立历史字段（#1624）。
+          if (isOptionalAuxiliaryControlOperation(operation)) {
+            lastOptionalToolRejection = nextRejection;
+          } else {
+            lastHostRejection = nextRejection;
+            if (gateBlockers.length > 0) lastAnalysisGateRejection = nextRejection;
+          }
           throw error;
         }
       };
@@ -157,7 +312,7 @@ export function createCompletionFailureDiagnostics(input: {
     async capture(reason: { phase: "runner_exception" | "runtime_failure" | "completion_missing";
       host_done_observed: boolean; error_kind?: RealAgentResult["errorKind"]; runner_error_source?: RealAgentResult["runnerErrorSource"] }) {
       const diagnostic = await readCompletionFailureDiagnostic(input, input.database);
-      // #1457 / #1498：只复用已核验诊断事实，不额外查未核验回执；把未观察到回执、已拒绝、已接受未结算与未知兜底带到用户可见错误。
+      // #1457 / #1498 / #1749：只复用已核验诊断事实，不额外查未核验回执；区分平台阻塞、未观察到回执、已拒绝、已接受未结算与未知兜底。
       completionState = isCompletionDiagnosticState(diagnostic.completion_state) ? diagnostic.completion_state : "unknown";
       const receipt = diagnostic.receipt && typeof diagnostic.receipt === "object"
         ? diagnostic.receipt as { key?: unknown; rejection_code?: unknown }
@@ -170,24 +325,51 @@ export function createCompletionFailureDiagnostics(input: {
         : null;
       rejectedReceiptEventId = completionState === "rejected" ? verifiedReceiptEventId : null;
       rejectionCode = completionState === "rejected" ? code(receipt?.rejection_code) : null;
-      const effectiveHostRejection = lastHostRejection?.gateBlockers?.length
-        ? lastHostRejection
-        : (lastAnalysisGateRejection ?? lastHostRejection);
+      completionRecoverySummary = completionState === "rejected" ? toRecoverySummary(diagnostic.completion_recovery) : null;
       try {
-        await input.writer.appendNormalized({ type: "run.completion_diagnostic", v: 1, ...diagnostic,
-          reason, last_persisted_tool: lastTool, last_host_rejection: effectiveHostRejection });
+        await input.writer.appendNormalized({
+          type: "run.completion_diagnostic",
+          v: 1,
+          ...diagnostic,
+          reason,
+          last_persisted_tool: lastTool,
+          last_host_rejection: lastHostRejection,
+          ...(lastAnalysisGateRejection ? { analysis_gate_rejection: lastAnalysisGateRejection } : {}),
+          ...(lastOptionalToolRejection ? { optional_tool_rejection: lastOptionalToolRejection } : {}),
+        });
         captureState = "persisted";
       } catch { captureState = "unavailable"; }
     },
+    platformCompletionBlocker() {
+      const current = messageInput();
+      if (!completionRecoverySummary || !isPlatformCompletionBlocked(current)) return null;
+      return {
+        recoveryRef: completionRecoverySummary.recoveryRef,
+        status: completionRecoverySummary.status,
+        code: completionRecoverySummary.code,
+        message: platformCompletionBlockedMessage(current),
+      };
+    },
+    async tryHandoffPlatformBlocker(targetAttemptId: string | null | undefined): Promise<boolean> {
+      const current = messageInput();
+      if (!targetAttemptId || !completionRecoverySummary || completionRecoverySummary.status !== "needed" || !isPlatformCompletionBlocked(current)) {
+        return false;
+      }
+      const handed = await handoffJobToCompletionRecoveryWait(input.database ?? sql, {
+        jobId: input.jobId,
+        attemptId: targetAttemptId,
+        errorMessage: platformCompletionBlockedMessage(current),
+      });
+      return handed.handedOff;
+    },
     missingCompletionError() {
-      const effectiveHostRejection = lastHostRejection?.gateBlockers?.length
-        ? lastHostRejection
-        : (lastAnalysisGateRejection ?? lastHostRejection);
-      const error = new Error(completionUnobservedMessage({ jobId: input.jobId, attemptId: input.attemptId,
-        diagnostic: captureState, completionState, acceptedReceiptEventId, rejectedReceiptEventId, rejectionCode,
-        lastHostRejection: effectiveHostRejection
-          ? { operation: effectiveHostRejection.operation, code: effectiveHostRejection.code, gateBlockers: effectiveHostRejection.gateBlockers }
-          : null }));
+      const current = messageInput();
+      if (isPlatformCompletionBlocked(current)) {
+        const error = new Error(platformCompletionBlockedMessage(current));
+        Object.assign(error, { code: "PLATFORM_COMPLETION_BLOCKED" });
+        return error;
+      }
+      const error = new Error(completionUnobservedMessage(current));
       Object.assign(error, { code: "AGENT_COMPLETION_UNOBSERVED" });
       return error;
     },
