@@ -1,10 +1,58 @@
 import type { CapabilityPrincipal } from "./tokens.js";
 import { sql } from "../../db.js";
+import { inc } from "../../metrics.js";
 import { EventRateLimitError } from "../event-ingestion/rate-limit.js";
+import { activeInflightPendingEffectForJoinedAttemptSql } from "../job-attempt/active-inflight-effect.js";
 import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 import { PlatformRuntimeHandlerError, invokeRuntimeHandler } from "./registry.js";
 import { controlPlatformFailure, controlRuntimeRejection } from "./repair.js";
-import { recordCompletionProposal, readCompletionReceipt, completionInputDigest, completionDoneEventId, type CompletionResult } from "../event-ingestion/completion-receipt.js";
+import {
+  recordCompletionProposal,
+  readCompletionReceipt,
+  completionInputDigest,
+  completionDoneEventId,
+  completionReceiptId,
+  type CompletionResult,
+} from "../event-ingestion/completion-receipt.js";
+
+export interface CompletionCommitGateRow {
+  id: unknown;
+  attempt_active: unknown;
+  job_running: unknown;
+  leased: unknown;
+  within_time: unknown;
+  has_blocking_effect: unknown;
+}
+
+export type CompletionCommitDeferReason =
+  | "attempt_not_found"
+  | "attempt_inactive"
+  | "job_not_running"
+  | "lease_expired"
+  | "deadline_expired"
+  | "blocking_effect"
+  | "handler_delivery_failed";
+
+export type CompletionCommitGateDecision =
+  | { allowed: true; attemptId: string }
+  | { allowed: false; reason: Exclude<CompletionCommitDeferReason, "handler_delivery_failed"> };
+
+/**
+ * 判定已持久接受（`persisted_deferred`）的完成回执是否满足推进运行时 `commit` 阶段的准入门（#1753）。
+ * 任何缺失/非布尔字段均 fail closed，并输出低基数诊断原因供可观察日志与计数使用。
+ */
+export function evaluateCompletionCommitGate(
+  row: CompletionCommitGateRow | undefined | null,
+): CompletionCommitGateDecision {
+  const attemptId = typeof row?.id === "string" && row.id.length > 0 ? row.id : "";
+  if (!row || !attemptId) return { allowed: false, reason: "attempt_not_found" };
+  if (row.attempt_active !== true) return { allowed: false, reason: "attempt_inactive" };
+  if (row.job_running !== true) return { allowed: false, reason: "job_not_running" };
+  if (row.leased !== true) return { allowed: false, reason: "lease_expired" };
+  if (row.within_time !== true) return { allowed: false, reason: "deadline_expired" };
+  if (row.has_blocking_effect !== false) return { allowed: false, reason: "blocking_effect" };
+  return { allowed: true, attemptId };
+}
 
 export async function invokeDurableCompletion(input: {
   principal: CapabilityPrincipal; key: string; revision: number; payload: unknown;
@@ -74,19 +122,43 @@ export async function invokeDurableCompletion(input: {
   if (result.receipt?.status === "persisted_deferred") {
     // No process is launched here. An original live registration may restore its
     // immutable deferred state. Missing registration leaves the receipt queryable.
-    const [active] = await database`SELECT a.id FROM job_attempts a JOIN jobs j ON j.id=a.job_id
-      WHERE a.id=${result.receipt.attempt_id} AND a.job_id=${principal.jobId} AND a.status='active'
-      AND NOT a.cancel_requested AND j.status='running' AND j.lease_expires_at>clock_timestamp()
-      AND COALESCE(j.execution_deadline_at,j.started_at+j.timeout_sec*interval '1 second')>clock_timestamp()
-      -- #1457：commit 门槛与接受判定同源；用量待核实的 gateway 请求不构成完成阻塞。
-      AND NOT EXISTS (SELECT 1 FROM job_attempt_effects e
+    const [gateRow] = await database<CompletionCommitGateRow[]>`SELECT
+      a.id::text AS id,
+      (a.status='active' AND NOT a.cancel_requested) AS attempt_active,
+      (j.status='running') AS job_running,
+      (j.lease_expires_at>clock_timestamp()) AS leased,
+      (COALESCE(j.execution_deadline_at,j.started_at+j.timeout_sec*interval '1 second')>clock_timestamp()) AS within_time,
+      -- #1457 / #1753：commit 门槛与接受判定及执行状态投影同源；
+      -- 用量待核实的 gateway 请求与当前活动未取消 Attempt 在途的 agent_run/agent_resume/gateway_model_request 不阻塞 commit。
+      EXISTS (SELECT 1 FROM job_attempt_effects e
         LEFT JOIN job_usage_ledger l ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id
           AND l.job_id=e.job_id AND l.project_id=j.project_id
         WHERE e.job_id=j.id AND ((e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(database)})
-          OR (e.status='effect_pending' AND NOT (e.attempt_id=a.id AND e.effect_kind IN ('agent_run','agent_resume')))))`;
-    if (active) {
-      await invokeRuntimeHandler({ ...context, completionPhase: "commit", completionAttemptId: String(active.id) }).catch(() => {
+          OR (e.status='effect_pending' AND NOT ${activeInflightPendingEffectForJoinedAttemptSql(database)}))) AS has_blocking_effect
+      FROM job_attempts a JOIN jobs j ON j.id=a.job_id
+      WHERE a.id=${result.receipt.attempt_id} AND a.job_id=${principal.jobId}`;
+    const gate = evaluateCompletionCommitGate(gateRow);
+    const receiptRef = completionReceiptId(principal.jobId, key);
+    if (gate.allowed) {
+      await invokeRuntimeHandler({ ...context, completionPhase: "commit", completionAttemptId: gate.attemptId }).catch(error => {
         // Durable acceptance is not settlement or proof that the original model processed it.
+        inc("deepsonar_completion_commit_deferred_total", { reason: "handler_delivery_failed" });
+        const code = error instanceof PlatformRuntimeHandlerError ? error.code : "HANDLER_ERROR";
+        console.warn("[platform-api] completion commit delivery deferred", {
+          job_id: principal.jobId,
+          attempt_id: gate.attemptId,
+          receipt_ref: receiptRef,
+          reason: "handler_delivery_failed",
+          code,
+        });
+      });
+    } else {
+      inc("deepsonar_completion_commit_deferred_total", { reason: gate.reason });
+      console.warn("[platform-api] completion commit gate deferred", {
+        job_id: principal.jobId,
+        attempt_id: result.receipt.attempt_id,
+        receipt_ref: receiptRef,
+        reason: gate.reason,
       });
     }
   }

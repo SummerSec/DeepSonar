@@ -1,7 +1,7 @@
 # `mark_job_done` 持久修正回执（#776 B）
 
-> 状态：**as-built（#776 B/C、#874 受治理恢复 v1、#923、#1082、#1518）**。工程验收以 GitHub Actions 对应测试套件为准；真实模型理解与恢复质量未评测。
-> 同步日期：2026-11-19
+> 状态：**as-built（#776 B/C、#874 受治理恢复 v1、#923、#1082、#1518、#1753）**。工程验收以 GitHub Actions 对应测试套件为准；真实模型理解与恢复质量未评测。
+> 同步日期：2026-12-22
 
 `mark_job_done` 持久修正回执机制仅覆盖完成提案链路，复用现有 Control HTTP、语义 `events`、Job/Attempt 与效果边界：不引入第二执行通道，不新增数据表或 schema bump，也不自动重跑 Job。前置冻结矩阵见 #776 A 设计，C0/C1 的限定扩展见下文，整体收口范围见[验收矩阵](REPAIR_FEEDBACK_ACCEPTANCE.md)。
 
@@ -117,7 +117,7 @@
 ### 负回执、在途排除与只读投影
 
 - **负回执与恢复根**：`COMPLETION_EFFECT_UNKNOWN` / `REPAIR_USAGE_UNKNOWN` 在原 Job 锁事务内保留负回执并追加恢复事实；原 key 重放继续返回原拒绝，不改成功也不重复扣减修正额度。恢复根身份不取自客户端 key，而是绑定原 project / Canvas / Job / Attempt 与冻结快照；宿主状态仅写 `events` / `event_dedup`，Canvas recovery 节点属于可重建、只读、脱敏投影。Job-only 回执事务不直接修改可能隐式锁 Canvas 的节点，投影由 Canvas-first 恢复泵 / application 异步刷新。
-- **在途模型请求不误判为未知效果（#1518）**：活跃且未取消 Attempt 自身的在途 `gateway_model_request`（`effect_pending`，含修复窗口内带 `repair_receipt_ref` 的在途请求）不属于未知外部效果。若无其他阻塞效果或未知修正用量，`mark_job_done` 返回 `transient_retryable` 的 `COMPLETION_GATEWAY_REQUEST_INFLIGHT`（不写负回执、不创建恢复根，待落账后以原 key 与 revision 重试）。已有恢复根时，`readCompletionRecoveryEvidence` 仅对 `unknown` 与非活跃排除的 `effect_pending` 计算 `blocking.pending` 与 `effects_sha256`，防止并发子请求反复刷新哈希并撤回待启动的恢复 Hub。
+- **在途模型请求不误判为未知效果（#1518 / #1753）**：运行态 Job 当前活动且未取消 Attempt 自身的在途 `agent_run` / `agent_resume` / `gateway_model_request`（`effect_pending`，含修复窗口内带 `repair_receipt_ref` 的在途请求）不属于需对账的未知外部效果；该豁免谓词集中定义于 [`active-inflight-effect.ts`](../apps/scheduler/src/domains/job-attempt/active-inflight-effect.ts)，由 `readCompletionRecoveryEvidence`、执行态投影 `readCompletionExecutionState`、持久接受后的 commit 准入门 `invokeDurableCompletion`、恢复 Hub 门禁 `validateCompletionRecoveryDecision` 与跨 Job 恢复准入 `triggerCompletionRecovery` 共同复用（已取消/历史 Attempt、非运行态 Job、`provision` / `shared_asset_deliver` 及非待核实 `unknown` 仍 fail closed）。接受前若无其他阻塞效果或未知修正用量，`mark_job_done` 仍返回 `transient_retryable` 的 `COMPLETION_GATEWAY_REQUEST_INFLIGHT`（不写负回执、不创建恢复根，待落账后以原 key 与 revision 重试）；已有恢复根时 `readCompletionRecoveryEvidence` 仅对非豁免的未决效果计算 `blocking.pending` 与 `effects_sha256`。已持久接受（`persisted_deferred`）推进 `commit` 阶段若未通过准入门或运行时交付失败，保留原持久回执并记录低基数诊断计数（`deepsonar_completion_commit_deferred_total`）与脱敏告警，不静默吞错。
 
 ### 恢复 Hub 授权与协议分支
 

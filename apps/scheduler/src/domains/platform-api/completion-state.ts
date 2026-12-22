@@ -3,10 +3,30 @@ import { readRepairRequeueAdmission } from "../job-control/repair-admission.js";
 import { readJobHumanRequest } from "../job-control/job-human-request.js";
 import { readHumanContinuation } from "../job-control/human-continuation-store.js";
 import { sql } from "../../db.js";
+import {
+  activeInflightPendingEffectForAttemptSql,
+  isActiveRunningAttempt,
+} from "../job-attempt/active-inflight-effect.js";
 import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 import { COMPLETION_REPAIR_LIMIT } from "../event-ingestion/completion-receipt.js";
 import { readRepairTokenBudget } from "../event-ingestion/repair-token-budget.js";
 import { listRuntimeHandlers, readRuntimeTerminalState, readRuntimeHumanSubject } from "./registry.js";
+
+/**
+ * 判断修复窗口的 `RepairTokenBudget.usage_status` 是否构成需人工/平台对账的阻塞（#1753）。
+ * - `unknown` 始终阻塞；
+ * - `pending` 仅在确认当前运行态活动未取消 Attempt 在途且连续预算链上无其他 Job 的 pending 修正请求时豁免，
+ *   本 Job 历史 Attempt 或非豁免效果已由 `effects.count` 拦截。
+ */
+export function repairBudgetRequiresReconciliation(input: {
+  budget: { usage_status: "known" | "pending" | "unknown" } | null;
+  activeRunningAttempt: boolean;
+  hasForeignPendingRepairEffect: boolean;
+}): boolean {
+  if (!input.budget || input.budget.usage_status === "known") return false;
+  if (input.budget.usage_status === "unknown") return true;
+  return !input.activeRunningAttempt || input.hasForeignPendingRepairEffect;
+}
 
 /** Read-only advice, never a grant. Every write rechecks authorization and lifecycle. */
 export async function readCompletionExecutionState(db: typeof sql, jobId: string) {
@@ -29,12 +49,27 @@ export async function readCompletionExecutionState(db: typeof sql, jobId: string
       ORDER BY CASE WHEN type='human' THEN 1 ELSE 0 END,job_seq DESC LIMIT 1`;
     const humanRequest = await readJobHumanRequest(tx, jobId);
     const continuation=await readHumanContinuation(tx,jobId);
+    const activeRunningAttempt = isActiveRunningAttempt({
+      jobStatus: job.status,
+      attemptStatus: attempt?.status,
+      attemptCancelRequested: attempt?.cancel_requested,
+    });
     const [effects] = await tx`SELECT COUNT(*)::int AS count FROM job_attempt_effects e
       LEFT JOIN job_usage_ledger l
         ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id AND l.job_id=e.job_id AND l.project_id=${String(job.project_id)}
       WHERE e.job_id=${jobId}
-        AND ((e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(tx)}) OR (e.status='effect_pending' AND NOT
-          (e.attempt_id=${attempt?.id ?? null} AND e.effect_kind IN ('agent_run','agent_resume') AND ${job.status === "running"})))`;
+        AND ((e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(tx)})
+          OR (e.status='effect_pending' AND NOT ${activeInflightPendingEffectForAttemptSql(tx, activeRunningAttempt, attempt?.id ? String(attempt.id) : null)}))`;
+    let hasForeignPendingRepairEffect = false;
+    if (budget?.usage_status === "pending" && activeRunningAttempt && jobIds.length > 1) {
+      const [foreignPending] = await tx`SELECT 1 FROM job_attempt_effects e
+        LEFT JOIN job_usage_ledger l ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id
+        WHERE e.job_id=ANY(${jobIds}::uuid[]) AND e.job_id<>${jobId}
+          AND e.effect_kind='gateway_model_request'
+          AND e.intent_json->>'repair_receipt_ref'=${budget.receipt_ref}
+          AND e.status='effect_pending' AND l.settlement_status IS NULL LIMIT 1`;
+      hasForeignPendingRepairEffect = Boolean(foreignPending);
+    }
     const stopped = ["failed", "timeout", "orphan", "waiting_human"].includes(job.status);
     const admission = stopped ? await readRepairRequeueAdmission(tx, jobId) : null;
     const actions: string[] = [];
@@ -55,7 +90,10 @@ export async function readCompletionExecutionState(db: typeof sql, jobId: string
         ? String(subject.kind) : "unknown";
     const platformWait = humanWaitKind === "authorization" || humanWaitKind === "credential";
     const decisionWait = humanWaitKind === "finding" || humanWaitKind === "high_risk_action" || humanWaitKind === "business_decision";
-    if (Number(effects.count) > 0 || (budget && budget.usage_status !== "known")) blocker = "effects_require_reconciliation";
+    if (
+      Number(effects.count) > 0
+      || repairBudgetRequiresReconciliation({ budget, activeRunningAttempt, hasForeignPendingRepairEffect })
+    ) blocker = "effects_require_reconciliation";
     else if (acceptedTerminal === "done") blocker = "completion_already_accepted";
     else if (acceptedTerminal === "human" && !currentHuman) blocker = "human_request_closed";
     else if(acceptedTerminal==='human'&&continuation?.status==='answered') blocker=continuation.resume_error_code??"human_reply_saved";
