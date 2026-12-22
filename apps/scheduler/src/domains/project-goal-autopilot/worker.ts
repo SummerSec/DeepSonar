@@ -65,10 +65,18 @@ export async function sweepActiveProjectGoalAutopilot(
     pageSize?: number;
     cursor?: GoalAutopilotSweepCursor | null;
   } = {},
-): Promise<{ spawned: number; scanned: number; nextCursor: GoalAutopilotSweepCursor | null }> {
+): Promise<{
+  spawned: number;
+  scanned: number;
+  scannedProjectIds: string[];
+  nextCursor: GoalAutopilotSweepCursor | null;
+}> {
   const pageSize = Math.max(1, Math.trunc(options.pageSize ?? DEFAULT_SWEEP_PAGE_SIZE));
   const cursor = options.cursor ?? null;
 
+  // Bind cursor.updatedAt explicitly as ::text::timestamptz so postgres.js sends it
+  // with text OID (25) instead of timestamptz OID (1184), whose JS Date serializer
+  // truncates PostgreSQL microsecond timestamps (.123456) to milliseconds (.123).
   const rows = cursor
     ? await db<SweepBatchItem[]>`
         SELECT r.id::text AS id, r.project_id::text AS project_id, r.updated_at::text AS updated_at
@@ -77,7 +85,7 @@ export async function sweepActiveProjectGoalAutopilot(
         WHERE r.status = 'active'
           AND r.autopilot_enabled = true
           AND p.status = 'active'
-          AND (r.updated_at, r.id) > (${cursor.updatedAt}::timestamptz, ${cursor.id}::uuid)
+          AND (r.updated_at, r.id) > (${cursor.updatedAt}::text::timestamptz, ${cursor.id}::uuid)
         ORDER BY r.updated_at ASC, r.id ASC
         LIMIT ${pageSize + 1}`
     : await db<SweepBatchItem[]>`
@@ -93,7 +101,9 @@ export async function sweepActiveProjectGoalAutopilot(
   const { items, nextCursor } = selectSweepBatch(rows, pageSize);
 
   let spawned = 0;
+  const scannedProjectIds: string[] = [];
   for (const row of items) {
+    scannedProjectIds.push(row.project_id);
     try {
       const result = await evaluateProjectGoalAutopilot(db, row.project_id, "project_idle", null);
       if (result.action === "spawned") spawned += 1;
@@ -104,7 +114,7 @@ export async function sweepActiveProjectGoalAutopilot(
       );
     }
   }
-  return { spawned, scanned: items.length, nextCursor };
+  return { spawned, scanned: items.length, scannedProjectIds, nextCursor };
 }
 
 export function startProjectGoalAutopilotWorker(options: {

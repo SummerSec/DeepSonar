@@ -373,16 +373,27 @@ if (!testDatabaseUrl) {
       try {
         await locker`SELECT pg_advisory_lock(883401, hashtext(${projectA}))`;
         const pendingEval = goalAutopilot.evaluateProjectGoalAutopilot(sql, projectA, "manual_recheck", null);
-        // 等待 evaluateProjectGoalAutopilot 完成 preSnapshot 并阻塞在 pg_advisory_xact_lock 上
+        // 等待 evaluateProjectGoalAutopilot 完成 preSnapshot 并阻塞在当前项目的 pg_advisory_xact_lock 上
+        let observedLockWait = false;
         const waitDeadline = Date.now() + 5_000;
         while (Date.now() < waitDeadline) {
           const [waiting] = await locker<{ cnt: number }[]>`
             SELECT COUNT(*)::int AS cnt
             FROM pg_locks
-            WHERE locktype = 'advisory' AND classid = 883401 AND NOT granted`;
-          if (Number(waiting?.cnt ?? 0) > 0) break;
+            WHERE locktype = 'advisory'
+              AND classid = 883401
+              AND objid::bigint = CASE
+                WHEN hashtext(${projectA}) < 0 THEN hashtext(${projectA})::bigint + 4294967296
+                ELSE hashtext(${projectA})::bigint
+              END
+              AND NOT granted`;
+          if (Number(waiting?.cnt ?? 0) > 0) {
+            observedLockWait = true;
+            break;
+          }
           await new Promise((resolve) => setTimeout(resolve, 25));
         }
+        assert.equal(observedLockWait, true, "必须先观察到当前项目的咨询锁等待后再发布新共享资产");
 
         const raceAssetSha = "c".repeat(64);
         const raceAssetId = randomUUID();
@@ -449,7 +460,7 @@ if (!testDatabaseUrl) {
       assert.equal(round2View.past_rounds.length, 1);
       assert.equal(round2View.past_rounds[0]?.status, "achieved");
 
-      // 8b. 定时补扫按 (updated_at, id) 分页轮转：靠前项目休眠不变时不得饿死靠后项目
+      // 8b. 定时补扫按 (updated_at, id) 微秒键集分页轮转：固定非整毫秒时间，前排项目休眠不变时不得重复命中也不得饿死后排项目
       const snapA = await goalAutopilot.readProjectAutopilotSnapshot(sql, projectA);
       assert.ok(snapA?.currentRound && snapA.stateFingerprint);
       await sql`
@@ -457,7 +468,7 @@ if (!testDatabaseUrl) {
         SET sleep_reason_code = 'waiting_human',
             sleep_reason_detail = '前排项目持续休眠',
             sleep_state_fingerprint = ${snapA.stateFingerprint},
-            updated_at = now() - interval '10 minutes'
+            updated_at = '2026-01-01T00:00:00.123456Z'::timestamptz
         WHERE id = ${snapA.currentRound.id}::uuid`;
 
       const setGoalB = await app.inject({
@@ -469,14 +480,17 @@ if (!testDatabaseUrl) {
       assert.equal(setGoalB.statusCode, 201, setGoalB.payload);
       const page1 = await goalAutopilot.sweepActiveProjectGoalAutopilot(sql, { pageSize: 1 });
       assert.equal(page1.scanned, 1);
+      assert.deepEqual(page1.scannedProjectIds, [projectA], "第 1 页必须命中前排休眠项目 A");
       assert.equal(page1.spawned, 0, "前排休眠项目应被跳过");
       assert.ok(page1.nextCursor, "仍有靠后项目时必须返回下一页游标");
+      assert.match(page1.nextCursor.updatedAt, /\.123456/, "游标必须保留微秒精度");
 
       const page2 = await goalAutopilot.sweepActiveProjectGoalAutopilot(sql, {
         pageSize: 1,
         cursor: page1.nextCursor,
       });
       assert.equal(page2.scanned, 1);
+      assert.deepEqual(page2.scannedProjectIds, [projectB], "第 2 页必须跨过微秒时间戳命中后排项目 B");
       assert.equal(page2.spawned, 1, "第 2 页必须扫描并唤醒靠后项目");
       assert.equal(page2.nextCursor, null, "到达末尾后游标归零以供下轮循环");
       await sql`UPDATE jobs SET status = 'succeeded' WHERE project_id = ${projectB}::uuid AND type = 'goal_dispatcher'`;

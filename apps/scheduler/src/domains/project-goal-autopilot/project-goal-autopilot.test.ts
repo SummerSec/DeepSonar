@@ -378,6 +378,10 @@ test("ADR-0034 过期休眠指纹防误写与 101+ 活跃项目定时补扫分�
   assert.equal(page2.items.length, 1);
   assert.equal(page2.items[0]?.project_id, "proj-101");
   assert.equal(page2.nextCursor, null);
+
+  // 静态防线：游标回传必须先绑定为 ::text::timestamptz，避免 postgres.js OID 1184 截断微秒
+  const workerSrc = readFileSync(path.join(HERE, "worker.ts"), "utf8");
+  assert.match(workerSrc, /\$\{cursor\.updatedAt\}::text::timestamptz/);
 });
 
 test("ADR-0034 无画布 goal_dispatcher 网络策略 fail-closed 冻结为禁止出网", async () => {
