@@ -19,6 +19,7 @@ import { PROGRAM_ELIGIBILITY_OPERATIONS, PROGRAM_ELIGIBILITY_OPENAPI_SCHEMAS } f
 import { FINDING_RELATION_OPERATIONS, FINDING_RELATION_SCHEMAS } from "./domains/project-finding-research/relation-openapi.js";
 import { FINDING_QUALITY_OPERATIONS, FINDING_QUALITY_SCHEMAS } from "./domains/project-finding-research/quality-openapi.js";
 import { DELIVERY_AUTOMATION_OPERATIONS } from "./domains/delivery-automation/openapi.js";
+import { PROJECT_GOAL_AUTOPILOT_OPERATIONS } from "./domains/project-goal-autopilot/openapi.js";
 import {
   REJECTED_COMPLETION_CAUSES,
   WAITING_CATEGORIES,
@@ -641,6 +642,7 @@ const OPS: Op[] = [
   ...FINDING_QUALITY_OPERATIONS,
   ...KNOWLEDGE_MANAGEMENT_OPERATIONS,
   ...DELIVERY_AUTOMATION_OPERATIONS,
+  ...PROJECT_GOAL_AUTOPILOT_OPERATIONS,
   // 设备准入与管理面（#505 阶段 1）：平台是权威，写操作后把期望集合整集推给 rig broker。
   { method: "get", path: "/devices", summary: "设备登记列表（含在途租约与 rig 准入状态；不返回租约 token）", scope: "tasks:read", tags: ["Devices"] },
   { method: "post", path: "/devices", summary: "登记/更新一台真实设备（key = broker 侧设备句柄；登记后下发给 rig）", scope: "admin", tags: ["Devices"] },

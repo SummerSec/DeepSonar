@@ -68,6 +68,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
       )`;
     const rows = await sql`
       SELECT c.id, c.title, c.target_json,
+        c.trigger_source,
         c.created_at,
         c.status, c.archived_at,
         (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id) AS job_count,

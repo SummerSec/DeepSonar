@@ -10,7 +10,7 @@ import { getSharedAssetBlobStore } from "./blob-store/index.js";
 import { buildTrustProxyOption, config, managesHostDockerRuntime } from "./config.js";
 import { migrate, sql, SCHEMA_VERSION } from "./db.js";
 import { drainInFlight, kickDispatcher, startDispatcher } from "./dispatcher.js";
-import { startDeliveryAutomationWorker } from "./domains/delivery-automation/worker.js";
+import { startProjectGoalAutopilotWorker } from "./domains/project-goal-autopilot/worker.js";
 import { startReaper } from "./reaper.js";
 import { reconcileOnBoot } from "./reconcile.js";
 import { DEFAULT_EFFECT_RECONCILE_LIMIT, startEffectReconcileLoop } from "./effect-reconcile-loop.js";
@@ -115,7 +115,7 @@ async function main() {
         if (dispatcherRuntimeStatus().enabled) kickDispatcher();
       }) : () => {});
       registerStop(startDispatcher());
-      registerStop(startDeliveryAutomationWorker());
+      registerStop(startProjectGoalAutopilotWorker());
       markDispatcherEnabled(true);
     },
   });

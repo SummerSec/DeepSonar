@@ -45,9 +45,6 @@ export async function projectScopeHook(req: FastifyRequest, reply: FastifyReply)
   if (routeUrl.startsWith("/projects/:id/runtime-images/:imageId") && !isUuid(params.imageId)) {
     return reply.code(400).send({ error: "invalid runtime image id", error_code: "INVALID_ID" });
   }
-  if (routeUrl.startsWith("/projects/:id/automation-rules/:ruleId") && !isUuid(params.ruleId)) {
-    return reply.code(400).send({ error: "invalid automation rule id", error_code: "INVALID_ID" });
-  }
   if (routeUrl.startsWith("/projects/:id") && !isUuid(params.id)) {
     return reply.code(400).send({ error: "invalid project id", error_code: "INVALID_ID" });
   }
