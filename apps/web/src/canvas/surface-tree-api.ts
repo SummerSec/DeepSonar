@@ -7,12 +7,12 @@
  * - 仅调用只读查询端点，绝不写入 `canvas_coverage_items`。
  */
 import type { CoverageItemStatus, CoverageSurfaceKind } from "@deepsonar/shared-types";
-import {
-  getLocalToken,
-  type AuthMe,
-  type FindingSummary,
-  type PageEnvelope,
+import type {
+  AuthMe,
+  FindingSummary,
+  PageEnvelope,
 } from "../api";
+import { authFetch } from "../auth-session";
 import type { TrafficQueryResponse } from "../traffic-audit-api";
 import { ApiRequestError, parseRetryAfterSec, type ApiErrorBody } from "../login-error";
 
@@ -170,15 +170,9 @@ export function isAbortError(error: unknown): boolean {
   return (error as { name?: unknown }).name === "AbortError";
 }
 
-function buildAuthHeaders(): Record<string, string> {
-  const token = getLocalToken();
-  return token ? { Authorization: `Bearer ${token}` } : {};
-}
-
 async function requestJson<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(`/api${path}`, {
+  const response = await authFetch(path, {
     method: "GET",
-    headers: buildAuthHeaders(),
     signal,
   });
   if (!response.ok) {

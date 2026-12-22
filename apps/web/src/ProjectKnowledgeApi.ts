@@ -1,4 +1,4 @@
-import { getLocalToken } from "./api";
+import { authFetch } from "./auth-session";
 
 export type KnowledgeListSort =
   | "updated"
@@ -253,10 +253,9 @@ export interface KnowledgeActivity extends Page<KnowledgeActivityWork> {
 }
 
 async function request<T>(path: string, method = "GET", body?: unknown, readOptions?: Pick<RequestInit, "cache" | "signal">): Promise<T> {
-  const token = getLocalToken();
-  const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+  const headers: Record<string, string> = {};
   if (body !== undefined) headers["content-type"] = "application/json";
-  const response = await fetch(`/api${path}`, { ...readOptions, method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const response = await authFetch(path, { ...readOptions, method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   if (!response.ok) {
     const detail = await response.json().catch(() => ({})) as { error?: string; error_code?: string };
     throw new Error(detail.error_code ?? detail.error ?? `HTTP ${response.status}`);

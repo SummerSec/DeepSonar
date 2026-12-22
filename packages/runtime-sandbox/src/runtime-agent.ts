@@ -81,6 +81,15 @@ export { createStdinCloseKiller, DEFAULT_STDIN_CLOSE_KILL_MS } from "./runtime-s
 export const PI_THINKING_ONLY_MAX_RECOVERIES = 2;
 export const PI_THINKING_ONLY_MAX_TOTAL_RECOVERIES = 6;
 export const PI_THINKING_ONLY_RECOVERY_MESSAGE = "你上一轮仅输出了思考过程，没有产生正式工具调用或可见正文。请不要在思考块中手写原始工具标签（如 XML 工具调用）；请直接发起合法的结构化工具调用，或直接输出明确正文与阻塞说明。不要重复已成功的副作用，原完成门与预算不变。";
+export type CompletionNudgeDecision = { allowed: boolean; reason?: string };
+const COMPLETION_NUDGE_SKIP_REASONS = new Set([
+  "unknown_external_effect", "completion_recovery_stopped", "completion_accepted", "waiting_human",
+  "terminal_prepared", "cancelled", "timeout", "budget_exhausted",
+  "attempt_identity_missing", "attempt_identity_mismatch", "inactive", "unknown",
+]);
+function completionNudgeSkipReason(reason?: string): string {
+  return reason && COMPLETION_NUDGE_SKIP_REASONS.has(reason) ? reason : "unknown";
+}
 export interface RealAgentSpec {
   /** Scheduler-owned, bounded and filtered conversation from an acknowledged human checkpoint. */
   humanSession?: NativeHumanSession;
@@ -142,6 +151,11 @@ export interface RealAgentSpec {
    * mark_job_done）还没齐，驱动层会用 nudgeMessage 催促同一会话继续，最多 3 次。
    */
   completionGate?: () => boolean;
+  /**
+   * 完成门催促决策（Pi 与 DSH 共用）：在扣减 nudge 次数、发送催促消息或恢复会话前调用。
+   * 未提供时默认允许催促；返回 `allowed: false`（如平台未决效果阻塞）时停止催促且不扣次数。
+   */
+  completionNudgeDecision?: () => CompletionNudgeDecision | Promise<CompletionNudgeDecision>;
   /** Scheduler-owned lifecycle/effect/budget authority, rechecked before each Pi recovery command. */
   recoveryGuard?: () => { allowed: boolean; reason?: string } | Promise<{ allowed: boolean; reason?: string }>;
   /** Diagnostic copy of immutable Job model limits; never used to expand a request allowance. */
@@ -1641,7 +1655,29 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
                 // 重试耗尽时以最后一次失败为准。
                 attemptFinalText = outcome.finalText;
                 finalText = outcome.finalText;
+                let shouldNudge = false;
                 if (outcome.isError !== true && spec.completionGate && !spec.completionGate() && nudgesLeft > 0) {
+                  if (!spec.completionNudgeDecision) {
+                    shouldNudge = true;
+                  } else {
+                    const decision = await spec.completionNudgeDecision();
+                    // 异步查询后先复核 completionGate，防止等待期间完成已被调度器接纳。
+                    if (!spec.completionGate()) {
+                      if (decision?.allowed === true) {
+                        shouldNudge = true;
+                      } else {
+                        spec.onEvent?.({
+                          type: "runtime.diagnostic",
+                          code: "COMPLETION_NUDGE_SKIPPED",
+                          reason: completionNudgeSkipReason(decision?.reason),
+                          completion_nudges_used: maxCompletionNudges - nudgesLeft,
+                          nudges_left: nudgesLeft,
+                        });
+                      }
+                    }
+                  }
+                }
+                if (shouldNudge) {
                   nudgesLeft--;
                   const nudge = spec.nudgeMessage ??
                     "协议要求的系统工具调用还没有完成。请立即通过 Job 控制 API 提交（不要只用文本描述），然后结束本轮。";

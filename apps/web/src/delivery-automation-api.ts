@@ -19,7 +19,7 @@ import type {
   ManualTriggerAutomationRuleBody,
   PatchAutomationRuleBody,
 } from "@deepsonar/shared-types";
-import { getLocalToken } from "./api";
+import { authFetch } from "./auth-session";
 import { ApiRequestError } from "./login-error";
 
 export interface AutomationRuleItem {
@@ -117,11 +117,7 @@ export interface AutomationReceiptsFilters {
 }
 
 function buildHeaders(hasBody: boolean): Record<string, string> {
-  const headers: Record<string, string> = {};
-  const token = getLocalToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
-  if (hasBody) headers["Content-Type"] = "application/json";
-  return headers;
+  return hasBody ? { "Content-Type": "application/json" } : {};
 }
 
 function buildQuery(params: Record<string, string | number | undefined | null>): string {
@@ -140,7 +136,7 @@ async function requestJson<T>(
   options: { method?: string; body?: unknown; signal?: AbortSignal } = {},
 ): Promise<T> {
   const hasBody = options.body !== undefined;
-  const response = await fetch(`/api${path}`, {
+  const response = await authFetch(path, {
     method: options.method ?? "GET",
     headers: buildHeaders(hasBody),
     ...(hasBody ? { body: JSON.stringify(options.body) } : {}),
