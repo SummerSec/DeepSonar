@@ -5,6 +5,7 @@ import test from "node:test";
 import { CompletionRecoveryDecision, repairFeedbackFromControlRejection } from "@deepsonar/shared-types";
 import { ControlInputError } from "../../control-input.js";
 import type { sql } from "../../db.js";
+import { destroyAndSettleCompletionRecoveryHandoffRun } from "../../dispatcher-human-wait.js";
 import {
   ACTIVE_INFLIGHT_PENDING_EFFECT_KINDS,
   activeInflightPendingEffectForAttemptSql,
@@ -13,6 +14,8 @@ import {
   isActiveInflightPendingEffect,
   isActiveRunningAttempt,
 } from "./active-inflight-effect.js";
+import { beginEffect, updateAttemptResource } from "./application.js";
+import { buildAttemptState } from "./model.js";
 import {
   completionRecoveryFeedback,
   completionRecoveryIdentity,
@@ -348,6 +351,189 @@ test("#1749 pumpCompletionRecoveries 对平台移交等待态可唤醒且到达 
   const realHuman = await runPumpCase({ handoff: false, deadline: "2020-01-01T00:00:00.000Z", humanSubjectType: "finding" });
   assert.equal(realHuman.woken, 0);
   assert.deepEqual(realHuman.stoppedReasons, []);
+});
+
+test("#1749 updateAttemptResource 与 beginEffect 保持 job_attempts.sandbox_id 与 state_json.sandbox_id 一致，未同步列会被 state_json 覆盖", async () => {
+  const sandboxId = "sandbox-sync-1749";
+  const runBindFlow = async (mode: "via_update_resource" | "column_only_drift") => {
+    let row: Record<string, unknown> = {
+      id: attempt,
+      job_id: job,
+      attempt_no: 1,
+      status: "active",
+      phase: "preparing",
+      cancel_requested: false,
+      sandbox_id: null,
+      session_id: null,
+      state_json: buildAttemptState({ attemptId: attempt, jobId: job, attemptNo: 1 }),
+    };
+    const db = Object.assign(
+      async (strings: TemplateStringsArray | Record<string, unknown>, ...values: unknown[]) => {
+        if (!Array.isArray(strings)) return strings;
+        const q = strings.join("?").replace(/\s+/g, " ").trim();
+        if (q.startsWith("SELECT * FROM job_attempts WHERE id =")) return [row];
+        if (q.startsWith("INSERT INTO job_attempt_effects")) return [{ id: "eff-agent-run-1" }];
+        if (q.startsWith("UPDATE job_attempts SET")) {
+          row = {
+            ...row,
+            phase: values[0],
+            cancel_requested: values[1],
+            sandbox_id: values[3],
+            session_id: values[4],
+            state_json: values[5],
+          };
+          return [row];
+        }
+        return [];
+      },
+      { json: (v: unknown) => v },
+    );
+
+    if (mode === "via_update_resource") {
+      await updateAttemptResource(db as never, attempt, { sandboxId, phase: "provisioned" });
+    } else {
+      // 模拟只改列未改 state_json 的非法旁路：随后 beginEffect -> updateState 会以 state_json 回写列。
+      row = { ...row, sandbox_id: sandboxId };
+    }
+    await beginEffect(db as never, attempt, {
+      effectId: "agent_run:1",
+      kind: "agent_run",
+      resourceIdentity: { job_id: job, attempt_id: attempt, sandbox_id: sandboxId },
+    });
+    return row;
+  };
+
+  const synced = await runBindFlow("via_update_resource");
+  assert.equal(synced.sandbox_id, sandboxId);
+  assert.equal((synced.state_json as { sandbox_id?: string | null }).sandbox_id, sandboxId);
+  assert.equal(synced.phase, "agent.effect_pending");
+
+  const drifted = await runBindFlow("column_only_drift");
+  assert.equal(drifted.sandbox_id, null);
+  assert.equal((drifted.state_json as { sandbox_id?: string | null }).sandbox_id, null);
+});
+
+test("#1749 destroyAndSettleCompletionRecoveryHandoffRun 严格校验沙箱归属、无人工事件与 handoff 回执后才销毁并结清 agent_run", async () => {
+  const sandboxId = "sandbox-handoff-1749";
+  const snapshot = { name: "audit", agent_cli: "pi" };
+  const snapSha = controlInputDigest(snapshot);
+  const recoveryRef = completionRecoveryIdentity(job, attempt);
+  const statePayload = {
+    v: 1, authority: "scheduler", subtype: "completion_recovery", kind: "state",
+    recovery_ref: recoveryRef, target_job_id: job, target_attempt_id: attempt,
+    project_id: project, canvas_id: "canvas-1749", snapshot_sha256: snapSha,
+    recovery_revision: 4, evidence_sha256: sha, status: "needed",
+    code: "COMPLETION_EFFECT_UNKNOWN", receipt_ref: project,
+    first_observed_at: "2026-12-22T09:00:00.000Z",
+    deadline: new Date(Date.now() + 3600_000).toISOString(),
+    wake_limit: 3, wakes_used: 0, blocking: { unknown: 1, pending: 0 },
+    effects: [], truncated: false, remaining: 0,
+  };
+
+  const runCleanup = async (opts: {
+    attemptSandboxId?: string | null;
+    hasHumanEvent?: boolean;
+    hasHandoffReceipt?: boolean;
+  } = {}) => {
+    let destroyed: string | null = null;
+    const writes: string[] = [];
+    let attemptRow: Record<string, unknown> = {
+      id: attempt,
+      job_id: job,
+      attempt_no: 1,
+      status: "active",
+      phase: "agent.effect_pending",
+      cancel_requested: false,
+      sandbox_id: opts.attemptSandboxId !== undefined ? opts.attemptSandboxId : sandboxId,
+      session_id: null,
+      state_json: {
+        ...buildAttemptState({ attemptId: attempt, jobId: job, attemptNo: 1, phase: "agent.effect_pending" }),
+        sandbox_id: opts.attemptSandboxId !== undefined ? opts.attemptSandboxId : sandboxId,
+      },
+    };
+    const tx = Object.assign(
+      async (strings: TemplateStringsArray | Record<string, unknown>, ...values: unknown[]) => {
+        if (!Array.isArray(strings)) return strings;
+        const q = strings.join("?").replace(/\s+/g, " ").trim();
+        if (q.startsWith("SELECT canvas_id FROM jobs")) return [{ canvas_id: "canvas-1749" }];
+        if (q.startsWith("SELECT id FROM canvases")) return [{ id: "canvas-1749" }];
+        if (q.startsWith("SELECT status,canvas_id,sandbox_id FROM jobs")) {
+          return [{ status: "waiting_human", canvas_id: "canvas-1749", sandbox_id: sandboxId }];
+        }
+        if (q.startsWith("SELECT id,attempt_no,status,cancel_requested,sandbox_id FROM job_attempts")) {
+          return [attemptRow];
+        }
+        if (q.startsWith("SELECT event_id FROM events") && q.includes("type='human'")) {
+          return opts.hasHumanEvent ? [{ event_id: "human-evt-1" }] : [];
+        }
+        if (q.startsWith("SELECT payload_json,job_seq FROM events")) {
+          return [{ job_seq: 4, payload_json: statePayload }];
+        }
+        if (q.startsWith("SELECT count(*)::int AS count FROM events")) return [{ count: 0 }];
+        if (q.includes("kind'='handoff'")) return opts.hasHandoffReceipt === false ? [] : [{ job_seq: 5 }];
+        if (q.startsWith("SELECT id FROM job_attempt_effects")) return [{ id: "eff-agent-run-1" }];
+        if (q.startsWith("SELECT job_id,attempt_id FROM worker_sandbox_leases")) return [];
+        if (q.startsWith("SELECT * FROM job_attempts WHERE id =")) return [attemptRow];
+        if (q.startsWith("UPDATE job_attempt_effects SET status =")) {
+          writes.push("settle_agent_run");
+          return [{ effect_kind: "agent_run" }];
+        }
+        if (q.startsWith("UPDATE job_attempts SET")) {
+          writes.push("update_attempt_state");
+          attemptRow = { ...attemptRow, phase: values[0], sandbox_id: values[3], state_json: values[5] };
+          return [attemptRow];
+        }
+        if (q.startsWith("UPDATE job_tokens")) { writes.push("revoke_job_tokens"); return []; }
+        if (q.startsWith("UPDATE job_capability_tokens")) { writes.push("revoke_capability_tokens"); return []; }
+        if (q.startsWith("UPDATE job_attempt_effects SET intent_json=")) { writes.push("mark_host_cleanup"); return []; }
+        if (q.includes("budget_owner_job_id")) return [{ root_id: job, id: job }];
+        if (q.startsWith("SELECT id FROM jobs WHERE id=")) return [{ id: job }];
+        if (q.startsWith("UPDATE jobs SET sandbox_id=NULL")) { writes.push("clear_job_sandbox_and_lease"); return []; }
+        if (q.startsWith("DELETE FROM worker_sandbox_leases")) { writes.push("delete_sandbox_lease"); return []; }
+        return [];
+      },
+      {
+        json: (v: unknown) => v,
+        begin: async <T>(fn: (t: unknown) => Promise<T>) => fn(tx),
+      },
+    );
+    const cleaned = await destroyAndSettleCompletionRecoveryHandoffRun(
+      tx as never,
+      { destroy: async ({ sandboxId: id }) => { destroyed = id; } },
+      { jobId: job, attemptId: attempt, sandboxId },
+    );
+    return { cleaned, destroyed, writes, attemptRow };
+  };
+
+  // 1. 合法移交等待态：销毁沙箱、撤销 grants、结清 agent_run、清理 Job 沙箱/租约，并保持 Attempt active
+  const ok = await runCleanup();
+  assert.equal(ok.cleaned, true);
+  assert.equal(ok.destroyed, sandboxId);
+  assert.equal(ok.attemptRow.status, "active");
+  assert.equal(ok.attemptRow.phase, "settling");
+  assert.ok(ok.writes.includes("revoke_job_tokens"));
+  assert.ok(ok.writes.includes("revoke_capability_tokens"));
+  assert.ok(ok.writes.includes("settle_agent_run"));
+  assert.ok(ok.writes.includes("mark_host_cleanup"));
+  assert.ok(ok.writes.includes("clear_job_sandbox_and_lease"));
+  assert.ok(ok.writes.includes("delete_sandbox_lease"));
+
+  // 2. 反例：Attempt 沙箱编号为 null 或漂移（如未通过 updateAttemptResource 同步）时必须 fail-closed，绝不销毁沙箱
+  for (const badSandbox of [null, "sandbox-other"]) {
+    const mismatched = await runCleanup({ attemptSandboxId: badSandbox });
+    assert.equal(mismatched.cleaned, false);
+    assert.equal(mismatched.destroyed, null);
+    assert.deepEqual(mismatched.writes, []);
+  }
+
+  // 3. 反例：存在 human 事件或缺少 handoff 回执时必须拒绝，避免误清理真实人工等待
+  const withHuman = await runCleanup({ hasHumanEvent: true });
+  assert.equal(withHuman.cleaned, false);
+  assert.equal(withHuman.destroyed, null);
+
+  const withoutHandoff = await runCleanup({ hasHandoffReceipt: false });
+  assert.equal(withoutHandoff.cleaned, false);
+  assert.equal(withoutHandoff.destroyed, null);
 });
 
 test("#1753 active in-flight pending effect predicate strictly binds running Job and active uncancelled Attempt", () => {

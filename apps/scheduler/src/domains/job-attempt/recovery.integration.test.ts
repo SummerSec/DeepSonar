@@ -1254,26 +1254,45 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
       assert.equal(mixedRecovery?.status, "needed", "unknown repair usage alongside in-flight request must fail closed into needed recovery");
     });
 
-    await t.test("#1749 platform completion blocker handoff keeps recovery pump alive, reconciles without auto-succeeding, and enforces bounded stop", async () => {
+    await t.test("#1749 platform completion blocker handoff keeps recovery pump alive, reconciles without auto-succeeding, admits frozen recovery, and enforces bounded stop", async () => {
       const { handoffJobToCompletionRecoveryWait } = await import("./completion-recovery-handoff.js");
       const { destroyAndSettleCompletionRecoveryHandoffRun } = await import("../../dispatcher-human-wait.js");
       const { readCompletionExecutionState } = await import("../platform-api/completion-state.js");
+      const { requeueJob } = await import("../job-control/rerun.js");
+      const { readRepairTokenBudget } = await import("../event-ingestion/repair-token-budget.js");
+      const snapshots = await import("../role-runtime-snapshot/index.js");
+      const { freezeJobRuntimeConfiguration } = await import("../../job-runtime-freeze.js");
       const { reapOnce } = await import("../../reaper.js");
 
-      // 1. 业务 Job 存在未决未知效果，mark_job_done 返回 409 COMPLETION_EFFECT_UNKNOWN 后会话退出并移交平台阻塞等待态。
+      // 1. 业务 Job 持有正规冻结快照与沙箱资源绑定，存在未决未知效果，mark_job_done 返回 409 COMPLETION_EFFECT_UNKNOWN 后会话退出并移交平台阻塞等待态。
       const f = await setup();
+      const resolvedSnapshot = await snapshots.freezeAgentSnapshotNetworkPolicy(
+        sql,
+        f.canvasId,
+        await core.resolveAgentSnapshotForJob(sql, f.projectId, "audit"),
+      );
+      const { snapshotWithKnobs } = await freezeJobRuntimeConfiguration(
+        sql,
+        { projectId: f.projectId, type: "audit", timeoutSec: 3600 },
+        resolvedSnapshot,
+      );
+      await sql`UPDATE jobs SET agent_snapshot_json=${sql.json(snapshotWithKnobs as never)} WHERE id=${f.jobId}`;
+
       const sandboxId = `sandbox-handoff-${randomUUID()}`;
-      await sql`UPDATE jobs SET sandbox_id=${sandboxId} WHERE id=${f.jobId}`;
-      await sql`UPDATE job_attempts SET sandbox_id=${sandboxId} WHERE id=${f.attemptId}`;
       await sql.begin(async raw => {
         const db = raw as unknown as Db;
         await db`SELECT id FROM jobs WHERE id=${f.jobId} FOR UPDATE`;
+        await db`UPDATE jobs SET sandbox_id=${sandboxId} WHERE id=${f.jobId}`;
+        await attempts.updateAttemptResource(db, f.attemptId, { sandboxId, phase: "provisioned" });
         await attempts.beginEffect(db, f.attemptId, {
           effectId: "agent_run:1",
           kind: "agent_run",
           resourceIdentity: { job_id: f.jobId, attempt_id: f.attemptId, sandbox_id: sandboxId },
         });
       });
+      const [boundAttempt] = await sql`SELECT sandbox_id, state_json FROM job_attempts WHERE id=${f.attemptId}`;
+      assert.equal(boundAttempt.sandbox_id, sandboxId, "job_attempts.sandbox_id column must stay bound after beginEffect");
+      assert.equal(boundAttempt.state_json?.sandbox_id, sandboxId, "job_attempts.state_json.sandbox_id must stay bound after beginEffect");
       await effect(f, "gateway:1", "gateway_model_request", "unknown");
 
       const token = await api.mintJobCapabilityToken(f.jobId);
@@ -1297,6 +1316,9 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
         errorMessage: `PLATFORM_COMPLETION_BLOCKED: recovery_ref=${recovery.completionRecoveryIdentity(f.jobId, f.attemptId)}`,
       });
       assert.equal(handoff.handedOff, true);
+      assert.equal((await readJob(f.jobId)).sandbox_id, sandboxId);
+      assert.equal((await sql`SELECT sandbox_id FROM job_attempts WHERE id=${f.attemptId}`)[0].sandbox_id, sandboxId);
+      assert.equal(await recovery.hasActiveCompletionRecoveryHandoff(sql, f.jobId, f.attemptId), true);
 
       let destroyedSandbox: string | null = null;
       const cleaned = await destroyAndSettleCompletionRecoveryHandoffRun(sql, {
@@ -1359,7 +1381,51 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
       assert.equal(stateAfterReconcile?.human_wait_kind, null);
       assert.ok(stateAfterReconcile?.allowed_actions.includes("request_recovery"));
 
-      // 4. 平台移交等待态在到达原冻结 deadline 时，reapOnce 必须有界停止（不会因 waiting_human 永久挂死）。
+      // 4. 实际调用冻结快照恢复入口（resume-frozen）：成功入队新执行代际、前一轮 Attempt 正确结束、历史回执与累计额度全部保留。
+      const budgetBeforeRequeue = await readRepairTokenBudget(sql, f.jobId);
+      assert.ok(budgetBeforeRequeue, "rejected completion must retain repair token budget before explicit recovery");
+      assert.equal(budgetBeforeRequeue.usage_status, "known");
+      const resumed = await requeueJob(f.jobId, "resume-frozen");
+      assert.equal(resumed.kind, "ok", `requeueJob(resume-frozen) must succeed after reconciliation: ${JSON.stringify(resumed)}`);
+      assert.equal(resumed.from_status, "waiting_human");
+      assert.equal(resumed.snapshot_refreshed, false);
+      const resumedJob = await readJob(f.jobId);
+      assert.equal(resumedJob.status, "pending");
+      assert.equal(resumedJob.error, null);
+      assert.equal(resumedJob.sandbox_id, null);
+      assert.equal(resumedJob.lease_expires_at, null);
+      assert.equal(controlInputDigest(resumedJob.agent_snapshot_json), controlInputDigest(snapshotWithKnobs));
+      const [prevAttempt] = await sql`SELECT status, phase, finished_at FROM job_attempts WHERE id=${f.attemptId}`;
+      assert.equal(prevAttempt.status, "interrupted");
+      assert.equal(prevAttempt.phase, "interrupted");
+      assert.ok(prevAttempt.finished_at);
+      const [revokedCap] = await sql`SELECT revoked_at FROM job_capability_tokens WHERE id=${token.id}`;
+      assert.ok(revokedCap?.revoked_at, "old runtime capability token must remain revoked");
+      assert.deepEqual(await completion.readCompletionReceipt(sql, f.jobId, doneKey), originalReceipt, "historical negative receipt must stay immutable after requeue");
+      const budgetAfterRequeue = await readRepairTokenBudget(sql, f.jobId);
+      assert.equal(budgetAfterRequeue?.receipt_ref, budgetBeforeRequeue.receipt_ref);
+      assert.equal(budgetAfterRequeue?.limit_tokens, budgetBeforeRequeue.limit_tokens);
+      assert.equal(budgetAfterRequeue?.known_tokens, budgetBeforeRequeue.known_tokens);
+      assert.ok(budgetAfterRequeue?.generation_ref, "explicit recovery must admit a #903 repair_generation");
+      assert.ok(budgetAfterRequeue?.deadline, "original frozen deadline must be preserved on repair_generation");
+      assert.ok(Math.abs(Date.parse(budgetAfterRequeue.deadline) - Date.parse(firstRecovery.deadline)) <= 1000);
+      const [genEvent] = await sql`SELECT payload_json FROM events WHERE job_id=${f.jobId}
+        AND type='control_receipt' AND payload_json->>'subtype'='repair_generation' ORDER BY job_seq DESC LIMIT 1`;
+      assert.equal(genEvent?.payload_json?.mode, "resume-frozen");
+      assert.equal(genEvent?.payload_json?.supersedes_attempt_id, f.attemptId);
+      assert.equal(genEvent?.payload_json?.target_attempt_no, 2);
+      assert.equal(genEvent?.payload_json?.root_receipt_ref, budgetBeforeRequeue.receipt_ref);
+      assert.equal((await sql`SELECT count(*)::int AS n FROM events WHERE job_id=${f.jobId}
+        AND type='control_receipt' AND payload_json->>'operation'='gateway_request_budget'`)[0].n, 1);
+      const stateAfterRequeue = await readCompletionExecutionState(sql, f.jobId);
+      assert.equal(stateAfterRequeue?.status, "pending");
+      assert.equal(stateAfterRequeue?.next_proposal_revision, 1);
+      assert.equal(stateAfterRequeue?.remaining_attempts, stateAfterReconcile?.remaining_attempts);
+      // 原 Attempt 已由新代际接替后，恢复泵正常关闭旧 Attempt 的 completion_recovery。
+      await pump(f);
+      assert.equal((await recovery.readCompletionRecovery(sql, f.jobId, f.attemptId))?.status, "closed");
+
+      // 5. 平台移交等待态在到达原冻结 deadline 时，reapOnce 必须有界停止（不会因 waiting_human 永久挂死）。
       const expiredHandoff = await setup();
       await effect(expiredHandoff, "gateway:1", "gateway_model_request", "unknown");
       const expiredState = await observe(expiredHandoff);
@@ -1371,10 +1437,14 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
       assert.equal(expiredHanded.handedOff, true);
       await sql`UPDATE jobs SET lease_expires_at=NULL WHERE id=${expiredHandoff.jobId}`;
       await sql`UPDATE projects SET config_json='{"rules":{"hubEnabled":false}}' WHERE id=${expiredHandoff.projectId}`;
+      const [expiredRoot] = await sql`SELECT id::text AS id FROM events WHERE job_id=${expiredHandoff.jobId}
+        AND event_id=${recovery.completionRecoveryIdentity(expiredHandoff.jobId, expiredHandoff.attemptId)}`;
+      assert.ok(expiredRoot?.id);
       const clock = t.mock.method(Date, "now", () => Date.parse(expiredState.deadline) + 1);
       try {
-        const reaped = await reapOnce();
-        assert.ok(reaped.recoveryStops >= 1, "expired handoff wait must be stopped boundedly by recovery pump");
+        // 显式传入游标定位至本子用例恢复根，避免隔离库前序子用例 >32 个恢复根占满单页扫描预算。
+        const reaped = await reapOnce(String(BigInt(expiredRoot.id) - 1n));
+        assert.equal(reaped.recoveryStops, 1, "expired handoff wait must be stopped boundedly by recovery pump");
       } finally {
         clock.mock.restore();
       }
