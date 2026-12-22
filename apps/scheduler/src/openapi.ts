@@ -19,6 +19,11 @@ import { PROGRAM_ELIGIBILITY_OPERATIONS, PROGRAM_ELIGIBILITY_OPENAPI_SCHEMAS } f
 import { FINDING_RELATION_OPERATIONS, FINDING_RELATION_SCHEMAS } from "./domains/project-finding-research/relation-openapi.js";
 import { FINDING_QUALITY_OPERATIONS, FINDING_QUALITY_SCHEMAS } from "./domains/project-finding-research/quality-openapi.js";
 import { DELIVERY_AUTOMATION_OPERATIONS } from "./domains/delivery-automation/openapi.js";
+import {
+  REJECTED_COMPLETION_CAUSES,
+  WAITING_CATEGORIES,
+  WAITING_CLASSIFICATION_STATUSES,
+} from "./domains/job-control/recovery-diagnostics.js";
 
 const TaskContractFeedbackSchema = {
   type: "object",
@@ -98,6 +103,211 @@ const AttachmentPreviewSchema = {
     previewable: { type: "boolean" }, format: { type: "string", enum: ["text", "markdown", "json", "binary"] },
     truncated: { type: "boolean" }, preview_bytes: { type: "integer", minimum: 0 },
     reason: { type: "string", nullable: true }, content: { type: "string", nullable: true },
+  },
+};
+
+const WaitingClassificationSignalsSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "unresolved_effect_count",
+    "unresolved_effect_kinds",
+    "human_subject_kind",
+    "rejected_completion_count",
+    "rejected_completion_verified",
+    "rejected_completion_cause",
+    "rejected_completion_error_codes",
+    "platform_recovery_failed",
+    "completion_accepted",
+    "plan_objective_stopped",
+  ],
+  properties: {
+    unresolved_effect_count: { type: "integer", minimum: 0 },
+    unresolved_effect_kinds: { type: "array", items: { type: "string" } },
+    human_subject_kind: { type: "string", nullable: true },
+    rejected_completion_count: { type: "integer", minimum: 0 },
+    rejected_completion_verified: {
+      type: "boolean",
+      nullable: true,
+      description: "仅表示回执内核身份核对结论（派生事件 ID、event_dedup/Attempt 归属与 4xx/5xx accepted:false），不等于平台死路归因已确认",
+    },
+    rejected_completion_cause: {
+      type: "string",
+      nullable: true,
+      enum: [...REJECTED_COMPLETION_CAUSES, null],
+      description: "被拒完成达上限且身份核对通过时的受控归因：platform_blocker / model_correctable / mixed / unconfirmed；未达上限或身份未核对通过时为 null",
+    },
+    rejected_completion_error_codes: {
+      type: "array",
+      items: { type: "string" },
+      description: "仅含受控白名单内的去重排序拒绝码，绝不回显业务文本或未识别错误码",
+    },
+    platform_recovery_failed: {
+      type: "boolean",
+      description: "最新 Attempt 是否存在经内核身份核验的 completion_recovery 平台恢复停止/失败事实",
+    },
+    completion_accepted: { type: "boolean" },
+    plan_objective_stopped: { type: "boolean" },
+  },
+};
+
+const UnresolvedEffectDiagnosticSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "effect_id",
+    "effect_kind",
+    "status",
+    "step",
+    "created_at",
+    "updated_at",
+    "ledger_settlement_status",
+    "ledger_usage_tokens",
+    "operator_settled",
+    "replay_policy",
+    "attempt_id",
+  ],
+  properties: {
+    effect_id: { type: "string", format: "uuid" },
+    effect_kind: { type: "string" },
+    status: { type: "string", enum: ["unknown", "effect_pending"] },
+    step: { type: "integer" },
+    created_at: { type: "string", format: "date-time" },
+    updated_at: { type: "string", format: "date-time" },
+    ledger_settlement_status: { type: "string", nullable: true },
+    ledger_usage_tokens: { type: "integer", nullable: true },
+    operator_settled: { type: "boolean" },
+    replay_policy: { type: "string" },
+    attempt_id: { type: "string", format: "uuid" },
+  },
+};
+
+const WaitingClassificationResponseSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["items", "count", "limit", "project_scoped"],
+  properties: {
+    items: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: [
+          "job_id",
+          "project_id",
+          "canvas_id",
+          "type",
+          "status",
+          "created_at",
+          "started_at",
+          "finished_at",
+          "category",
+          "signals",
+          "budget",
+        ],
+        properties: {
+          job_id: { type: "string", format: "uuid" },
+          project_id: { type: "string", format: "uuid" },
+          canvas_id: { type: "string", nullable: true },
+          type: { type: "string" },
+          status: { type: "string", enum: [...WAITING_CLASSIFICATION_STATUSES] },
+          created_at: { type: "string", format: "date-time" },
+          started_at: { type: "string", format: "date-time", nullable: true },
+          finished_at: { type: "string", format: "date-time", nullable: true },
+          category: { type: "string", enum: [...WAITING_CATEGORIES] },
+          signals: WaitingClassificationSignalsSchema,
+          budget: {
+            type: "object",
+            nullable: true,
+            additionalProperties: false,
+            required: ["usage_status", "remaining_tokens", "deadline_exhausted"],
+            properties: {
+              usage_status: { type: "string", nullable: true, enum: ["known", "pending", "unknown", null] },
+              remaining_tokens: { type: "integer", nullable: true },
+              deadline_exhausted: { type: "boolean" },
+            },
+          },
+        },
+      },
+    },
+    count: { type: "integer", minimum: 0 },
+    limit: { type: "integer", minimum: 1, maximum: 100 },
+    project_scoped: { type: "boolean" },
+  },
+};
+
+const RecoveryDiagnosticsResponseSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "job_id",
+    "status",
+    "project_id",
+    "classification",
+    "unresolved_effects",
+    "usage_awaiting_verification",
+    "settled_usage_unknown",
+    "repair_budget",
+    "next_actions",
+  ],
+  properties: {
+    job_id: { type: "string", format: "uuid" },
+    status: { type: "string" },
+    project_id: { type: "string", format: "uuid" },
+    classification: {
+      type: "object",
+      additionalProperties: false,
+      required: ["category", "signals"],
+      properties: {
+        category: { type: "string", enum: [...WAITING_CATEGORIES] },
+        signals: WaitingClassificationSignalsSchema,
+      },
+    },
+    unresolved_effects: { type: "array", items: UnresolvedEffectDiagnosticSchema },
+    usage_awaiting_verification: { type: "array", items: UnresolvedEffectDiagnosticSchema },
+    settled_usage_unknown: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["effect_id", "effect_kind", "attempt_id", "settled_via", "ledger_settlement_status"],
+        properties: {
+          effect_id: { type: "string", format: "uuid" },
+          effect_kind: { type: "string" },
+          attempt_id: { type: "string", format: "uuid" },
+          settled_via: { type: "string", enum: ["operator-settlement"] },
+          ledger_settlement_status: { type: "string", nullable: true },
+        },
+      },
+    },
+    repair_budget: {
+      type: "object",
+      nullable: true,
+      additionalProperties: false,
+      required: ["receipt_ref", "attempt_id", "usage_status", "known_tokens", "remaining_tokens", "deadline"],
+      properties: {
+        receipt_ref: { type: "string" },
+        attempt_id: { type: "string" },
+        usage_status: { type: "string", enum: ["known", "pending", "unknown"] },
+        known_tokens: { type: "integer", minimum: 0 },
+        remaining_tokens: { type: "integer", nullable: true },
+        deadline: { type: "string", format: "date-time", nullable: true },
+      },
+    },
+    next_actions: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["action", "path", "note"],
+        properties: {
+          action: { type: "string" },
+          method: { type: "string", enum: ["POST"] },
+          path: { type: "string" },
+          note: { type: "string" },
+        },
+      },
+    },
   },
 };
 
@@ -2081,17 +2291,19 @@ const OPS: Op[] = [
   {
     method: "get", path: "/jobs/{id}/recovery-diagnostics",
     summary: "读取单 Job 的未结清效果、修正预算与下一步诊断", scope: "admin", tags: ["Jobs"],
-    description: "只读管理面：按 NFR-REL-009 分列该 Job 的阻塞外部效果（unresolved_effects，含账本结算态与用量是否已知，不含 effect error 原文）与待核实用量的网关请求（usage_awaiting_verification，不阻塞业务收口且不推荐管理员结清），并输出修正预算状态与既有动作入口引用，不执行任何动作。settled_usage_unknown 另列已人工结清但用量账本仍缺失/未知的效果，只给读取入口（不重复建议结清、不补零、不放宽预算）；人工看原文走 /jobs/{id}/evidence*。项目限定 admin 仍受资源归属约束。",
+    description: "只读管理面：按 NFR-REL-009 分列该 Job 的阻塞外部效果（unresolved_effects，含账本结算态与用量是否已知，不含 effect error 原文）与待核实用量的网关请求（usage_awaiting_verification，不阻塞业务收口且不推荐管理员结清），并输出与 /jobs/waiting-classification 同源的 classification（回执身份核对不等于平台死路归因已确认）、修正预算状态与既有动作入口引用，不执行任何动作。settled_usage_unknown 另列已人工结清但用量账本仍缺失/未知的效果，只给读取入口（不重复建议结清、不补零、不放宽预算）；人工看原文走 /jobs/{id}/evidence*。项目限定 admin 仍受资源归属约束。",
+    responses: { "200": RecoveryDiagnosticsResponseSchema },
   },
   {
     method: "get", path: "/jobs/waiting-classification",
     summary: "跨 Job 等待与终态恢复分类盘点", scope: "admin", tags: ["Jobs"],
-    description: "只读跨 Job 诊断：对 waiting_human/failed/timeout/orphan 按 #1036 A 项给主分类（unknown_effects / confirmed_platform_dead_end / human_decision / authorized_operator / no_signal），附带未结清效果计数与 kind、人工等待主题（subject 先看 type：finding 类投影为 finding，platform_blocker 按合法 kind，其余不猜）、被拒完成次数与该项是否已按内核回执身份核对、objective 停止与修正预算状态。被拒完成达到修正上限时还会逐条核对事件 ID 派生、event_dedup/Attempt 归属与 4xx accepted:false，只有核对通过才判 confirmed_platform_dead_end。含 project_id（逗号多选包含条件，每个 id 都要逐个在当前 admin 范围内，任一越界整体 403）；项目限定 admin 即使不带 project_id 也会强制收敛到自身项目，过滤值不是授权。status 子集与 limit（≤100）；不返回业务文本，单 Job 细节走 /jobs/{id}/recovery-diagnostics。",
+    description: "只读跨 Job 诊断：对 waiting_human/failed/timeout/orphan 按内核事实给主分类（unknown_effects / confirmed_platform_dead_end / model_repair_exhausted / unconfirmed_repair_exhausted / human_decision / authorized_operator / no_signal），附带未结清效果计数与 kind、人工等待主题（subject 先看 type：finding 类投影为 finding，platform_blocker 按合法 kind，其余不猜）、被拒完成次数、回执身份核对（rejected_completion_verified）、受控拒绝归因（rejected_completion_cause 与白名单 rejected_completion_error_codes）、最新 Attempt 平台恢复失败事实（platform_recovery_failed）、objective 停止与修正预算状态。回执身份核对不等于归因已确认：达到修正上限时先逐条核对事件 ID 派生、event_dedup/Attempt 归属与 4xx/5xx accepted:false，再读取受控 result.body.error_code 与平台恢复停止事实——仅当 objective 停止、platform_recovery_failed 为真，或全部已核验回执均为平台阻塞码（如 COMPLETION_EFFECT_UNKNOWN / REPAIR_USAGE_UNKNOWN 等）时才判 confirmed_platform_dead_end；全部为模型可修正拒绝码（如 invalid_done / INVALID_REPORT_CITATIONS / HUMAN_REPLY_ACK_REQUIRED 等）时归为 model_repair_exhausted；历史缺码、未识别码或平台/模型混合时归为 unconfirmed_repair_exhausted（次数已耗尽、原因未确认）；仅形状相似而身份核对不通过时不判死路或耗尽。含 project_id（逗号多选包含条件，每个 id 都要逐个在当前 admin 范围内，任一越界整体 403）；项目限定 admin 即使不带 project_id 也会强制收敛到自身项目，过滤值不是授权。status 子集与 limit（≤100）；不返回业务文本，单 Job 细节走 /jobs/{id}/recovery-diagnostics。",
     query: {
       project_id: { type: "string", description: "逗号分隔的项目 UUID（包含条件，逐项校验项目范围）" },
       status: { type: "string", description: "逗号分隔的状态子集：waiting_human/failed/timeout/orphan" },
       limit: { type: "integer", minimum: 1, maximum: 100, default: 50 },
     },
+    responses: { "200": WaitingClassificationResponseSchema },
   },
   {
     method: "post",

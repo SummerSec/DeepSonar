@@ -1,12 +1,25 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { ControlToolInputSchemasJson } from "@deepsonar/shared-types";
+import type { sql } from "../../db.js";
+import { isActiveInflightPendingEffect } from "../job-attempt/active-inflight-effect.js";
+import { completionInputDigest, completionReceiptId } from "../event-ingestion/completion-receipt.js";
 import {
   buildCapabilitiesProjection,
   buildPlatformOpenApiDocument,
   getPlatformOperation,
   PLATFORM_CONTROL_ROUTE_PATHS,
 } from "./operations.js";
+import {
+  readCompletionExecutionState,
+  repairBudgetRequiresReconciliation,
+} from "./completion-state.js";
+import {
+  evaluateCompletionCommitGate,
+  invokeDurableCompletion,
+  type CompletionCommitGateRow,
+} from "./completion.js";
 import {
   capabilityExpiryForJob,
   generateCapabilityToken,
@@ -422,4 +435,382 @@ test("mark_job_done projection keeps required verdict and rework-only missing_ev
 
   const sharedProps = (ControlToolInputSchemasJson.mark_job_done as Record<string, any>).properties;
   assert.deepEqual(Object.keys(sharedProps).sort(), ["missing_evidence", "report_citations", "summary", "verdict"]);
+});
+
+test("#1753 repairBudgetRequiresReconciliation only exempts current active-attempt pending repair usage", () => {
+  assert.equal(repairBudgetRequiresReconciliation({ budget: null, activeRunningAttempt: false, hasForeignPendingRepairEffect: true }), false);
+  assert.equal(repairBudgetRequiresReconciliation({ budget: { usage_status: "known" }, activeRunningAttempt: false, hasForeignPendingRepairEffect: true }), false);
+  assert.equal(repairBudgetRequiresReconciliation({ budget: { usage_status: "unknown" }, activeRunningAttempt: true, hasForeignPendingRepairEffect: false }), true);
+  assert.equal(repairBudgetRequiresReconciliation({ budget: { usage_status: "pending" }, activeRunningAttempt: true, hasForeignPendingRepairEffect: false }), false);
+  assert.equal(repairBudgetRequiresReconciliation({ budget: { usage_status: "pending" }, activeRunningAttempt: false, hasForeignPendingRepairEffect: false }), true);
+  assert.equal(repairBudgetRequiresReconciliation({ budget: { usage_status: "pending" }, activeRunningAttempt: true, hasForeignPendingRepairEffect: true }), true);
+});
+
+test("#1753 readCompletionExecutionState exempts active running gateway_model_request and blocks cancelled/prior/terminal/non-exempt effects", async () => {
+  type MockEffect = {
+    job_id: string;
+    attempt_id: string;
+    effect_kind: string;
+    status: "effect_pending" | "unknown" | "settled";
+    repair_receipt_ref?: string;
+    ledger_settlement_status?: "settled" | "unknown" | null;
+  };
+  const runScenario = async (input: {
+    jobStatus: string;
+    attempt: { id: string; status: string; cancel_requested: boolean } | null;
+    effects: MockEffect[];
+    rejectedReceiptRef?: string;
+    memberJobIds?: string[];
+  }) => {
+    const jobId = randomUUID();
+    const projectId = randomUUID();
+    const members = input.memberJobIds ?? [jobId];
+    const effects = input.effects.map(effect => ({ ...effect, job_id: effect.job_id || jobId }));
+    let lastAttemptPredArgs: unknown[] | null = null;
+    registerRuntimeHandler(jobId, async () => ({}), ["mark_job_done"]);
+    try {
+      const db = Object.assign(async (strings: TemplateStringsArray, ...parameters: unknown[]) => {
+        const query = strings.join("?").replace(/\s+/g, " ");
+        if (query.includes("COALESCE(budget_owner_job_id,id) AS root")) return [{ root: members[0] }];
+        if (query.includes("SELECT id FROM jobs WHERE id=")) return members.map(id => ({ id }));
+        if (query.includes("FROM job_continuations")) return [];
+        if (query.includes("FROM human_requests")) return [];
+        if (query.includes("FROM jobs j LEFT JOIN canvases c ON c.id=j.canvas_id")) {
+          return [{ started_at: new Date(), timeout_sec: 3600, execution_deadline_at: null, agent_snapshot_json: {}, target_json: {} }];
+        }
+        if (query.includes("host_process_audits")) return [];
+        if (query.includes("FROM job_attempt_effects WHERE job_id=ANY") && query.includes("status<>'settled'")) {
+          return effects.some(e => e.status !== "settled") ? [{ id: randomUUID() }] : [];
+        }
+        if (query.includes("SELECT id,project_id,status,lease_expires_at")) {
+          return [{ id: jobId, project_id: projectId, status: input.jobStatus, leased: true, within_time: true }];
+        }
+        if (query.includes("SELECT id,status,cancel_requested FROM job_attempts")) {
+          return input.attempt ? [input.attempt] : [];
+        }
+        if (query.includes("AND payload_json->>'status'='rejected'")) {
+          return input.rejectedReceiptRef
+            ? [{ event_id: input.rejectedReceiptRef, payload_json: { repair_token_limit: 0, attempt_id: input.attempt?.id } }]
+            : [];
+        }
+        if (query.includes("subtype'='repair_generation'")) return [];
+        if (query.includes("e.intent_json->>'repair_receipt_ref'=") && query.includes("AS reservation_bound_tokens")) {
+          return effects
+            .filter(e => e.effect_kind === "gateway_model_request" && e.repair_receipt_ref === input.rejectedReceiptRef)
+            .map(e => ({
+              status: e.status,
+              settlement_status: e.ledger_settlement_status ?? null,
+              total_tokens: e.ledger_settlement_status === "settled" ? 10 : null,
+              accounting_pending: false,
+              reservation_bound_tokens: null,
+            }));
+        }
+        if (query.includes("AND e.job_id<>?") && query.includes("repair_receipt_ref")) {
+          const hasForeign = effects.some(e =>
+            e.job_id !== jobId
+            && e.effect_kind === "gateway_model_request"
+            && e.repair_receipt_ref === input.rejectedReceiptRef
+            && e.status === "effect_pending"
+            && (e.ledger_settlement_status ?? null) === null);
+          return hasForeign ? [{ "?column?": 1 }] : [];
+        }
+        if (query.includes("AS revision")) {
+          return [{ count: input.rejectedReceiptRef ? 1 : 0, revision: input.rejectedReceiptRef ? 0 : null }];
+        }
+        if (query.includes("FROM events")) return [];
+        if (query.includes("COALESCE(e.status='unknown'")) return { kind: "awaiting_usage" };
+        if (query.includes("e.effect_kind IN ('agent_run','agent_resume','gateway_model_request')")) {
+          lastAttemptPredArgs = parameters;
+          return { kind: "active_inflight", activeRunningAttempt: Boolean(parameters[0]), attemptId: parameters[1] ?? null };
+        }
+        if (query.includes("SELECT COUNT(*)::int AS count FROM job_attempt_effects")) {
+          const resolvedParams = await Promise.all(parameters);
+          const pred = resolvedParams.find(p => p && typeof p === "object" && (p as { kind?: string }).kind === "active_inflight") as
+            | { activeRunningAttempt: boolean; attemptId: string | null }
+            | undefined;
+          assert.ok(pred, "effects query must use activeInflightPendingEffectForAttemptSql");
+          const count = effects.filter(e => {
+            if (e.job_id !== jobId) return false;
+            if (e.status === "unknown") return true;
+            if (e.status === "effect_pending") {
+              const exempt = pred.activeRunningAttempt && isActiveInflightPendingEffect({
+                effectStatus: e.status,
+                effectKind: e.effect_kind,
+                effectAttemptId: e.attempt_id,
+                jobStatus: input.jobStatus,
+                attemptId: pred.attemptId,
+                attemptStatus: input.attempt?.status,
+                attemptCancelRequested: input.attempt?.cancel_requested,
+              });
+              return !exempt;
+            }
+            return false;
+          }).length;
+          return [{ count }];
+        }
+        throw new Error(`unexpected query: ${query}`);
+      }, { begin: async (callback: (tx: unknown) => Promise<unknown>) => callback(db) }) as unknown as typeof sql;
+      const state = await readCompletionExecutionState(db, jobId);
+      return { state, lastAttemptPredArgs };
+    } finally {
+      unregisterRuntimeHandler(jobId);
+    }
+  };
+
+  const currentAttemptId = randomUUID();
+  const priorAttemptId = randomUUID();
+  const receiptRef = randomUUID();
+
+  // 1. 正常在途 gateway_model_request（活动未取消运行态 Attempt）不误报 effects_require_reconciliation
+  const activeInflight = await runScenario({
+    jobStatus: "running",
+    attempt: { id: currentAttemptId, status: "active", cancel_requested: false },
+    effects: [{ job_id: "", attempt_id: currentAttemptId, effect_kind: "gateway_model_request", status: "effect_pending" }],
+  });
+  assert.deepEqual(activeInflight.lastAttemptPredArgs, [true, currentAttemptId]);
+  assert.equal(activeInflight.state?.blocker, null);
+  assert.deepEqual(activeInflight.state?.allowed_actions, ["correct_proposal"]);
+
+  // 2. 修复窗口内同 Attempt 在途 gateway_model_request（usage_status=pending）同样不误报 effects_require_reconciliation
+  const activeRepairInflight = await runScenario({
+    jobStatus: "running",
+    attempt: { id: currentAttemptId, status: "active", cancel_requested: false },
+    rejectedReceiptRef: receiptRef,
+    effects: [{
+      job_id: "", attempt_id: currentAttemptId, effect_kind: "gateway_model_request",
+      status: "effect_pending", repair_receipt_ref: receiptRef,
+    }],
+  });
+  assert.equal(activeRepairInflight.state?.blocker, null);
+  assert.deepEqual(activeRepairInflight.state?.allowed_actions, ["correct_proposal"]);
+
+  // 3. 反例：已取消 Attempt 的 pending gateway_model_request 必须阻塞
+  const cancelled = await runScenario({
+    jobStatus: "running",
+    attempt: { id: currentAttemptId, status: "active", cancel_requested: true },
+    effects: [{ job_id: "", attempt_id: currentAttemptId, effect_kind: "gateway_model_request", status: "effect_pending" }],
+  });
+  assert.deepEqual(cancelled.lastAttemptPredArgs, [false, currentAttemptId]);
+  assert.equal(cancelled.state?.blocker, "effects_require_reconciliation");
+  assert.deepEqual(cancelled.state?.allowed_actions, ["reconcile_effects"]);
+
+  // 4. 反例：已换代（历史 Attempt）的 pending gateway_model_request 必须阻塞
+  const superseded = await runScenario({
+    jobStatus: "running",
+    attempt: { id: currentAttemptId, status: "active", cancel_requested: false },
+    effects: [{ job_id: "", attempt_id: priorAttemptId, effect_kind: "gateway_model_request", status: "effect_pending" }],
+  });
+  assert.equal(superseded.state?.blocker, "effects_require_reconciliation");
+  assert.deepEqual(superseded.state?.allowed_actions, ["reconcile_effects"]);
+
+  // 5. 反例：非活动最新 Attempt 或终态 Job 的 pending gateway_model_request 必须阻塞
+  for (const bad of [
+    { jobStatus: "running", attempt: { id: currentAttemptId, status: "interrupted", cancel_requested: false } },
+    { jobStatus: "failed", attempt: { id: currentAttemptId, status: "active", cancel_requested: false } },
+    { jobStatus: "cancelled", attempt: { id: currentAttemptId, status: "active", cancel_requested: false } },
+  ]) {
+    const res = await runScenario({
+      ...bad,
+      effects: [{ job_id: "", attempt_id: currentAttemptId, effect_kind: "gateway_model_request", status: "effect_pending" }],
+    });
+    assert.equal(res.state?.blocker, "effects_require_reconciliation");
+    assert.deepEqual(res.state?.allowed_actions, ["reconcile_effects"]);
+  }
+
+  // 6. 反例：provision / shared_asset_deliver / unknown 绝不豁免
+  for (const effect of [
+    { job_id: "", attempt_id: currentAttemptId, effect_kind: "provision", status: "effect_pending" as const },
+    { job_id: "", attempt_id: currentAttemptId, effect_kind: "shared_asset_deliver", status: "effect_pending" as const },
+    { job_id: "", attempt_id: currentAttemptId, effect_kind: "gateway_model_request", status: "unknown" as const },
+  ]) {
+    const res = await runScenario({
+      jobStatus: "running",
+      attempt: { id: currentAttemptId, status: "active", cancel_requested: false },
+      effects: [effect],
+    });
+    assert.equal(res.state?.blocker, "effects_require_reconciliation", `${effect.effect_kind}:${effect.status} must block`);
+    assert.deepEqual(res.state?.allowed_actions, ["reconcile_effects"]);
+  }
+
+  // 7. 反例：连续预算链上祖先 Job 遗留 pending 修正请求，即使当前 Job 无阻塞效果仍须报 effects_require_reconciliation
+  const rootJobId = randomUUID();
+  const childJobId = randomUUID();
+  const foreignRepair = await runScenario({
+    jobStatus: "running",
+    attempt: { id: currentAttemptId, status: "active", cancel_requested: false },
+    rejectedReceiptRef: receiptRef,
+    memberJobIds: [rootJobId, childJobId],
+    effects: [{
+      job_id: rootJobId, attempt_id: priorAttemptId, effect_kind: "gateway_model_request",
+      status: "effect_pending", repair_receipt_ref: receiptRef,
+    }],
+  });
+  assert.equal(foreignRepair.state?.blocker, "effects_require_reconciliation");
+  assert.deepEqual(foreignRepair.state?.allowed_actions, ["reconcile_effects"]);
+});
+
+test("#1753 evaluateCompletionCommitGate classifies all pass/defer branches and fails closed on missing fields", () => {
+  const attemptId = randomUUID();
+  const okRow: CompletionCommitGateRow = {
+    id: attemptId,
+    attempt_active: true,
+    job_running: true,
+    leased: true,
+    within_time: true,
+    has_blocking_effect: false,
+  };
+  assert.deepEqual(evaluateCompletionCommitGate(okRow), { allowed: true, attemptId });
+  assert.deepEqual(evaluateCompletionCommitGate(undefined), { allowed: false, reason: "attempt_not_found" });
+  assert.deepEqual(evaluateCompletionCommitGate(null), { allowed: false, reason: "attempt_not_found" });
+  assert.deepEqual(evaluateCompletionCommitGate({ ...okRow, id: "" }), { allowed: false, reason: "attempt_not_found" });
+  assert.deepEqual(evaluateCompletionCommitGate({ ...okRow, attempt_active: false }), { allowed: false, reason: "attempt_inactive" });
+  assert.deepEqual(evaluateCompletionCommitGate({ ...okRow, job_running: false }), { allowed: false, reason: "job_not_running" });
+  assert.deepEqual(evaluateCompletionCommitGate({ ...okRow, leased: null }), { allowed: false, reason: "lease_expired" });
+  assert.deepEqual(evaluateCompletionCommitGate({ ...okRow, within_time: false }), { allowed: false, reason: "deadline_expired" });
+  assert.deepEqual(evaluateCompletionCommitGate({ ...okRow, has_blocking_effect: true }), { allowed: false, reason: "blocking_effect" });
+  assert.deepEqual(evaluateCompletionCommitGate({ ...okRow, has_blocking_effect: null }), { allowed: false, reason: "blocking_effect" });
+});
+
+test("#1753 invokeDurableCompletion runs commit for concurrent active-attempt gateway_model_request and logs observable deferral diagnostics on real blockers", async (t) => {
+  const snapshot = { name: "audit", platform_tools: ["mark_job_done"] };
+  const snapshotSha256 = completionInputDigest(snapshot);
+  const payload = { summary: "Post-acceptance commit gate verification." };
+
+  const runCommitCase = async (options: {
+    gateRow: CompletionCommitGateRow;
+    throwOnCommit?: boolean;
+  }) => {
+    const jobId = randomUUID();
+    const projectId = randomUUID();
+    const attemptId = String(options.gateRow.id);
+    const key = randomUUID();
+    const receiptRef = completionReceiptId(jobId, key);
+    const persistedReceipt = {
+      v: 1,
+      operation: "mark_job_done",
+      idempotency_key: key,
+      input_digest: completionInputDigest(payload),
+      proposal_revision: 0,
+      attempt_id: attemptId,
+      snapshot_digest: snapshotSha256,
+      status: "persisted_deferred",
+      result: {
+        statusCode: 200,
+        body: {
+          accepted: true,
+          operation: "mark_job_done",
+          receipt_ref: receiptRef,
+          receipt_status: "persisted_deferred",
+          proposal_revision: 0,
+        },
+      },
+      repair_token_limit: null,
+    };
+    let commitCalls = 0;
+    let sawUnifiedCommitPredicate = false;
+    registerRuntimeHandler(jobId, async context => {
+      if (context.completionPhase === "commit") {
+        commitCalls++;
+        if (options.throwOnCommit) throw new Error("synthetic commit delivery failure");
+        return {};
+      }
+      assert.fail(`unexpected phase ${String(context.completionPhase)}`);
+    }, ["mark_job_done"]);
+    const warnings: Array<unknown[]> = [];
+    const warnMock = t.mock.method(console, "warn", (...args: unknown[]) => { warnings.push(args); });
+    try {
+      const db = Object.assign(async (strings: TemplateStringsArray, ...parameters: unknown[]) => {
+        const query = strings.join("?").replace(/\s+/g, " ");
+        if (query.includes("COALESCE(budget_owner_job_id,id) AS root")) return [{ root: jobId }];
+        if (query.includes("SELECT id FROM jobs WHERE id=? FOR UPDATE")) return [{ id: jobId }];
+        if (query.includes("SELECT id FROM jobs WHERE id=ANY")) return [{ id: jobId }];
+        if (query.includes("SELECT id,project_id,canvas_id,status,agent_snapshot_json")) {
+          return [{
+            id: jobId, project_id: projectId, canvas_id: null, status: "running",
+            agent_snapshot_json: snapshot, started_at: new Date(), timeout_sec: 3600,
+            execution_deadline_at: null, leased: true, within_time: true,
+          }];
+        }
+        if (query.includes("SELECT payload_json FROM events WHERE job_id=?")) {
+          return [{ payload_json: persistedReceipt }];
+        }
+        if (query.includes("COALESCE(e.status='unknown'")) return { kind: "awaiting_usage" };
+        if (query.includes("j.status='running' AND a.status='active' AND NOT a.cancel_requested")
+          && query.includes("e.effect_kind IN ('agent_run','agent_resume','gateway_model_request')")) {
+          sawUnifiedCommitPredicate = true;
+          return { kind: "active_inflight_joined" };
+        }
+        if (query.includes("AS has_blocking_effect")) {
+          assert.equal(parameters.at(-2), attemptId);
+          assert.equal(parameters.at(-1), jobId);
+          return [options.gateRow];
+        }
+        throw new Error(`unexpected query: ${query}`);
+      }, { begin: async (callback: (tx: unknown) => Promise<unknown>) => callback(db) }) as unknown as typeof sql;
+
+      const res = await invokeDurableCompletion({
+        principal: {
+          tokenId: randomUUID(),
+          tokenPrefix: "deepsonarcap_test",
+          jobId,
+          jobType: "audit",
+          projectId,
+          canvasId: null,
+          roleName: "audit",
+          roleConfigId: null,
+          roleConfigVersion: null,
+          snapshotSha256,
+          operationIds: ["mark_job_done"],
+          issuedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        },
+        key,
+        revision: 0,
+        payload,
+      }, db);
+      return { res, commitCalls, sawUnifiedCommitPredicate, warnings, receiptRef, expectedBody: persistedReceipt.result.body };
+    } finally {
+      warnMock.mock.restore();
+      unregisterRuntimeHandler(jobId);
+    }
+  };
+
+  // 1. 活动 Attempt 在途 gateway_model_request 经统一谓词放行 commit，无告警
+  const allowed = await runCommitCase({
+    gateRow: { id: randomUUID(), attempt_active: true, job_running: true, leased: true, within_time: true, has_blocking_effect: false },
+  });
+  assert.equal(allowed.sawUnifiedCommitPredicate, true, "commit gate must reuse activeInflightPendingEffectForJoinedAttemptSql");
+  assert.equal(allowed.res.statusCode, 200);
+  assert.deepEqual(allowed.res.body, allowed.expectedBody);
+  assert.equal(allowed.commitCalls, 1);
+  assert.equal(allowed.warnings.length, 0);
+
+  // 2. 真实阻塞效果（provision / shared_asset_deliver / unknown / 历史 Attempt）禁止 commit 且留下可观察脱敏告警
+  const blocked = await runCommitCase({
+    gateRow: { id: randomUUID(), attempt_active: true, job_running: true, leased: true, within_time: true, has_blocking_effect: true },
+  });
+  assert.equal(blocked.res.statusCode, 200);
+  assert.deepEqual(blocked.res.body, blocked.expectedBody, "persisted receipt response stays immutable");
+  assert.equal(blocked.commitCalls, 0);
+  assert.equal(blocked.warnings.length, 1);
+  assert.equal((blocked.warnings[0]?.[1] as Record<string, unknown>)?.reason, "blocking_effect");
+  assert.equal((blocked.warnings[0]?.[1] as Record<string, unknown>)?.receipt_ref, blocked.receiptRef);
+  assert.equal(JSON.stringify(blocked.warnings).includes(payload.summary), false, "warning must not echo free business text");
+
+  // 3. 已取消 Attempt 禁止 commit 且记录 attempt_inactive
+  const inactive = await runCommitCase({
+    gateRow: { id: randomUUID(), attempt_active: false, job_running: true, leased: true, within_time: true, has_blocking_effect: false },
+  });
+  assert.equal(inactive.commitCalls, 0);
+  assert.equal((inactive.warnings[0]?.[1] as Record<string, unknown>)?.reason, "attempt_inactive");
+
+  // 4. 运行时 handler 投递失败时保留回执并记录 handler_delivery_failed
+  const deliveryFailed = await runCommitCase({
+    gateRow: { id: randomUUID(), attempt_active: true, job_running: true, leased: true, within_time: true, has_blocking_effect: false },
+    throwOnCommit: true,
+  });
+  assert.equal(deliveryFailed.res.statusCode, 200);
+  assert.deepEqual(deliveryFailed.res.body, deliveryFailed.expectedBody);
+  assert.equal(deliveryFailed.commitCalls, 1);
+  assert.equal((deliveryFailed.warnings[0]?.[1] as Record<string, unknown>)?.reason, "handler_delivery_failed");
 });

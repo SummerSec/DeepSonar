@@ -1,8 +1,8 @@
 /**
- * Operator 友好的只读诊断面（#1036 A item1 / D item3）。
+ * Operator 友好的只读诊断面（#1036 A item1 / D item3，#1752 拒绝归因修复）。
  *
- * — `readWaitingclassification`：跨 Job 历史等待分类盘点（业务决定 / 授权等待 /
- *   未知效果 / 已确认平台死路 / 无信号）。
+ * — `readWaitingClassification`：跨 Job 历史等待分类盘点（未知效果 / 已确认平台死路 /
+ *   模型修正耗尽 / 原因未确认的修正耗尽 / 授权等待 / 业务决定 / 无信号）。
  * — `readRecoveryDiagnostics`：单 Job 的未结清效果 + 修正预算 + 既有平台动作引用。
  *
  * 两条都是纯 SELECT 投影：不改状态机、不登记 receipt、不扩大动作。分类只使用
@@ -15,19 +15,94 @@ import { sql } from "../../db.js";
 import { COMPLETION_REPAIR_LIMIT, completionReceiptId } from "../event-ingestion/completion-receipt.js";
 import { readRepairTokenBudget, readRepairTokenBudgets, type RepairTokenBudget } from "../event-ingestion/repair-token-budget.js";
 import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
+import { completionRecoveryIdentity } from "../job-attempt/recovery.js";
 
 type Database = typeof sql;
 
 export const WAITING_CLASSIFICATION_STATUSES = ["waiting_human", "failed", "timeout", "orphan"] as const;
 export const WAITING_CLASSIFICATION_MAX_LIMIT = 100;
 
-/** 与 #1036 A 项一致的四类主分类；无内核信号时显式 `no_signal`，不臆测。 */
-export type WaitingCategory =
-  | "unknown_effects"
-  | "confirmed_platform_dead_end"
-  | "human_decision"
-  | "authorized_operator"
-  | "no_signal";
+/**
+ * 跨 Job 等待分类枚举：
+ * - `unknown_effects`：存在阻塞收口的未决/未知外部效果（最高优先级，不改变）
+ * - `confirmed_platform_dead_end`：已确认的平台死路（objective 停止、平台恢复失败停止，
+ *   或 8 次核验通过且全部为平台账本/生命周期阻塞码的完成拒绝）
+ * - `model_repair_exhausted`：8 次核验通过且全部为模型可修正拒绝码导致的修正耗尽
+ * - `unconfirmed_repair_exhausted`：8 次核验通过，但历史回执缺错误码、含未识别码或
+ *   平台/模型原因混合（次数已耗尽、归因未确认）
+ * - `authorized_operator` / `human_decision`：人工授权或业务决定等待
+ * - `no_signal`：无内核信号，不臆测
+ */
+export const WAITING_CATEGORIES = [
+  "unknown_effects",
+  "confirmed_platform_dead_end",
+  "model_repair_exhausted",
+  "unconfirmed_repair_exhausted",
+  "human_decision",
+  "authorized_operator",
+  "no_signal",
+] as const;
+export type WaitingCategory = (typeof WAITING_CATEGORIES)[number];
+
+export const REJECTED_COMPLETION_CAUSES = [
+  "platform_blocker",
+  "model_correctable",
+  "mixed",
+  "unconfirmed",
+] as const;
+export type RejectedCompletionCause = (typeof REJECTED_COMPLETION_CAUSES)[number];
+
+/** 受控白名单：平台账本、恢复或生命周期导致的完成拒绝码（仅此类可归入平台死路）。 */
+export const PLATFORM_BLOCKER_COMPLETION_ERROR_CODES: ReadonlySet<string> = new Set([
+  "COMPLETION_EFFECT_UNKNOWN",
+  "REPAIR_USAGE_UNKNOWN",
+  "REPAIR_USAGE_PENDING",
+  "COMPLETION_ATTEMPT_CHANGED",
+  "COMPLETION_RECOVERY_STOPPED",
+  "COMPLETION_SNAPSHOT_CHANGED",
+  "COMPLETION_SCOPE_INVALID",
+  "COMPLETION_PREPARE_UNSUPPORTED",
+  "COMPLETION_ATTEMPT_INACTIVE",
+  "REPAIR_DEADLINE_EXHAUSTED",
+  "REPAIR_TOKEN_LIMIT_UNCONFIGURED",
+  "tool_not_allowed",
+  "job_not_running",
+  "platform_recovery_stop",
+  "platform_recovery_deadline",
+  "platform_recovery_exhausted",
+]);
+
+/** 受控白名单：模型可修正的完成提案拒绝码（耗尽时归 model_repair_exhausted，不得标平台死路）。 */
+export const MODEL_CORRECTABLE_COMPLETION_ERROR_CODES: ReadonlySet<string> = new Set([
+  "invalid_done",
+  "INVALID_REPORT_CITATIONS",
+  "HUMAN_REPLY_ACK_REQUIRED",
+  "COMPLETION_REVISION_CONFLICT",
+  "invalid_payload",
+  "unknown_field",
+  "duplicate_tool_call",
+]);
+
+/** 内核 `completion_recovery` 持久停止/失败受控码（区别于正常关闭 `RECOVERY_ORIGINAL_EXECUTION_CLOSED`）。 */
+export const PLATFORM_RECOVERY_FAILURE_CODES: ReadonlySet<string> = new Set([
+  "platform_recovery_stop",
+  "platform_recovery_deadline",
+  "platform_recovery_exhausted",
+]);
+
+export interface RejectedCompletionVerification {
+  /** 回执身份核对结论（事件 ID 派生、event_dedup/Attempt 归属、4xx/5xx accepted:false）；不等于归因已确认。 */
+  verified: boolean;
+  /** 仅在 verified === true 时给出的受控归因；verified === false 时恒为 null。 */
+  cause: RejectedCompletionCause | null;
+  /** 仅含白名单内的受控错误码（去重排序），绝不回显未受控字符串或业务文本。 */
+  error_codes: string[];
+}
+
+export interface WaitingRowVerification {
+  rejectedCompletion?: RejectedCompletionVerification | null;
+  platformRecoveryFailed?: boolean;
+}
 
 export interface WaitingRow {
   id: string;
@@ -48,6 +123,8 @@ export interface WaitingRow {
   /** 规范化后的布尔（未传前 raw 列名 objective_status）。 */
   objective_stopped: boolean;
   objective_raw_status: string | null;
+  /** SQL 候选标记：最新 Attempt 是否存在 completion_recovery state 事件，仅用于按需触发内核身份核验。 */
+  has_platform_recovery_state?: boolean;
 }
 
 export interface WaitingClassificationEntry {
@@ -60,18 +137,24 @@ export interface WaitingClassificationEntry {
   started_at: Date | null;
   finished_at: Date | null;
   category: WaitingCategory;
-  /** 细分信号；只含枚举/计数，不含业务文本（脱敏边界）。 */
+  /** 细分信号；只含枚举/受控错误码/计数，不含业务文本（脱敏边界）。 */
   signals: {
     unresolved_effect_count: number;
     unresolved_effect_kinds: string[];
     human_subject_kind: string | null;
     rejected_completion_count: number;
     /**
-     * `true` 表示已按内核回执身份（event_dedup/Attempt 归属 + 事件 ID 派生 + 4xx/5xx
-     * accepted:false）逐条核对通过，`false` 表示形状像回执但不满足内核身份、
-     * 不能据此判平台死路，`null` 表示未到阈值、无需核对。
+     * 回执身份核对结论（不等于归因已确认）：`true` 表示已按内核回执身份
+     * （event_dedup/Attempt 归属 + 事件 ID 派生 + 4xx/5xx accepted:false）逐条核对通过，
+     * `false` 表示形状像回执但不满足内核身份、`null` 表示未到阈值或未核对。
      */
     rejected_completion_verified: boolean | null;
+    /** 仅当达到阈值且回执身份核对通过时给出的受控归因；否则为 null。 */
+    rejected_completion_cause: RejectedCompletionCause | null;
+    /** 仅当达到阈值且回执身份核对通过时收集的白名单受控错误码（去重排序）。 */
+    rejected_completion_error_codes: string[];
+    /** 最新 Attempt 是否存在经内核身份核验的 completion_recovery 平台停止/失败事实。 */
+    platform_recovery_failed: boolean;
     completion_accepted: boolean;
     plan_objective_stopped: boolean;
   };
@@ -97,11 +180,38 @@ function normalizeWaitingHumanSubject(type: string | null, kind: string | null):
   return null;
 }
 
+/** 仅按受控白名单对已核验回执的 `result.body.error_code` 做归因；缺码或未知码一律 fail-closed 为 unconfirmed。 */
+export function classifyRejectedCompletionErrorCodes(
+  rawCodes: readonly unknown[],
+): Pick<RejectedCompletionVerification, "cause" | "error_codes"> {
+  let hasPlatform = false;
+  let hasModel = false;
+  let hasUnconfirmed = false;
+  const recognized = new Set<string>();
+  for (const raw of rawCodes) {
+    if (typeof raw === "string" && PLATFORM_BLOCKER_COMPLETION_ERROR_CODES.has(raw)) {
+      hasPlatform = true;
+      recognized.add(raw);
+    } else if (typeof raw === "string" && MODEL_CORRECTABLE_COMPLETION_ERROR_CODES.has(raw)) {
+      hasModel = true;
+      recognized.add(raw);
+    } else {
+      hasUnconfirmed = true;
+    }
+  }
+  let cause: RejectedCompletionCause;
+  if (hasPlatform && !hasModel && !hasUnconfirmed) cause = "platform_blocker";
+  else if (hasModel && !hasPlatform && !hasUnconfirmed) cause = "model_correctable";
+  else if (hasPlatform && hasModel) cause = "mixed";
+  else cause = "unconfirmed";
+  return { cause, error_codes: [...recognized].sort() };
+}
+
 export function waitingRowToEntry(
   row: WaitingRow,
   budget: RepairTokenBudget | null,
-  /** 只在计数达到阈值时由调用方做内核身份核对；不足阈值时为 null。 */
-  rejectedCompletionVerified: boolean | null = null,
+  /** 只在计数达到阈值或存在恢复状态候选时由调用方传入内核核验结果。 */
+  verification: WaitingRowVerification = {},
 ): WaitingClassificationEntry {
   // array_agg(DISTINCT ...) has no stable order; sort so the projection is deterministic.
   const unresolvedKinds = Array.isArray(row.unresolved_effect_kinds)
@@ -110,16 +220,39 @@ export function waitingRowToEntry(
   const completed = row.last_completion_receipt === "persisted_deferred";
   const subject = normalizeWaitingHumanSubject(row.human_subject_type, row.human_subject_kind);
   const deadlineElapsed = Boolean(budget?.deadline && Date.parse(budget.deadline) <= Date.now());
-  // 分类优先级与 #1036 A 一致：未知效果不受其它信号影响；死路只在无未结清
-  // 效果时才判，避免把可对账的窗口误报成终点；再按人工类，最后 fallback。
+  const rejectedVerification = verification.rejectedCompletion ?? null;
+  const rejectedCompletionVerified = rejectedVerification ? rejectedVerification.verified : null;
+  // 只有计数达上限且回执身份核对明确为 true 时才视作有效耗尽；未核对(null)或核对失败(false)均不构成耗尽。
+  const rejectedExhausted = row.rejected_completions >= COMPLETION_REPAIR_LIMIT && rejectedCompletionVerified === true;
+  const rejectedCause: RejectedCompletionCause | null = rejectedExhausted ? (rejectedVerification?.cause ?? "unconfirmed") : null;
+  const rejectedErrorCodes = rejectedExhausted
+    ? [...new Set((rejectedVerification?.error_codes ?? []).filter((code) =>
+      PLATFORM_BLOCKER_COMPLETION_ERROR_CODES.has(code) || MODEL_CORRECTABLE_COMPLETION_ERROR_CODES.has(code)))].sort()
+    : [];
+  const platformRecoveryFailed = verification.platformRecoveryFailed === true;
+  // 分类优先级：未知效果最高且不变；平台死路仅认 objective 停止、已核验平台恢复失败、
+  // 或全部回执确认为平台阻塞码的耗尽；纯模型可修正耗尽单独归类；缺码/混合保留未确认耗尽；
+  // 再按人工等待主题，最后 no_signal。
   let category: WaitingCategory;
-  if (row.unresolved_effects > 0) category = "unknown_effects";
-  else if (row.objective_stopped
-    || (row.rejected_completions >= COMPLETION_REPAIR_LIMIT && rejectedCompletionVerified !== false)) {
+  if (row.unresolved_effects > 0) {
+    category = "unknown_effects";
+  } else if (
+    row.objective_stopped
+    || platformRecoveryFailed
+    || (rejectedExhausted && rejectedCause === "platform_blocker")
+  ) {
     category = "confirmed_platform_dead_end";
-  } else if (HUMAN_AUTHORIZED_KINDS.has(subject ?? "")) category = "authorized_operator";
-  else if (HUMAN_DECISION_KINDS.has(subject ?? "")) category = "human_decision";
-  else category = "no_signal";
+  } else if (rejectedExhausted && rejectedCause === "model_correctable") {
+    category = "model_repair_exhausted";
+  } else if (rejectedExhausted) {
+    category = "unconfirmed_repair_exhausted";
+  } else if (HUMAN_AUTHORIZED_KINDS.has(subject ?? "")) {
+    category = "authorized_operator";
+  } else if (HUMAN_DECISION_KINDS.has(subject ?? "")) {
+    category = "human_decision";
+  } else {
+    category = "no_signal";
+  }
   return {
     job_id: row.id,
     project_id: row.project_id,
@@ -136,6 +269,9 @@ export function waitingRowToEntry(
       human_subject_kind: subject,
       rejected_completion_count: row.rejected_completions,
       rejected_completion_verified: rejectedCompletionVerified,
+      rejected_completion_cause: rejectedCause,
+      rejected_completion_error_codes: rejectedErrorCodes,
+      platform_recovery_failed: platformRecoveryFailed,
       completion_accepted: completed,
       plan_objective_stopped: row.objective_stopped,
     },
@@ -185,7 +321,16 @@ export async function readWaitingClassification(input: {
           ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = j.project_id
         WHERE e.job_id = j.id
           AND (e.status = 'effect_pending' OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(db)}))) AS unresolved_effect_kinds,
-      (c.target_json->'plan_objective'->>'status') AS objective_raw_status
+      (c.target_json->'plan_objective'->>'status') AS objective_raw_status,
+      EXISTS (
+        SELECT 1 FROM events e
+        WHERE e.job_id = j.id
+          AND e.attempt_id = (SELECT a.id FROM job_attempts a WHERE a.job_id = j.id ORDER BY a.attempt_no DESC LIMIT 1)
+          AND e.type = 'control_receipt'
+          AND e.payload_json->>'authority' = 'scheduler'
+          AND e.payload_json->>'subtype' = 'completion_recovery'
+          AND e.payload_json->>'kind' = 'state'
+      ) AS has_platform_recovery_state
     FROM jobs j
     LEFT JOIN canvases c ON c.id = j.canvas_id
     WHERE j.status = ANY(${statuses}::text[])
@@ -197,9 +342,11 @@ export async function readWaitingClassification(input: {
   for (const row of rows) {
     const budget = budgets.get(String(row.id)) ?? null;
     const normalized: WaitingRow = { ...row, objective_stopped: row.objective_raw_status === "stopped" };
-    const verified = row.objective_raw_status === "stopped" || row.rejected_completions < COMPLETION_REPAIR_LIMIT
+    const rejectedCompletion = normalized.rejected_completions < COMPLETION_REPAIR_LIMIT
       ? null : await verifyCompletionRepairExhausted(db, String(row.id));
-    entries.push(waitingRowToEntry(normalized, budget, verified));
+    const platformRecoveryFailed = row.has_platform_recovery_state === true
+      ? await verifyPlatformRecoveryFailed(db, String(row.id)) : false;
+    entries.push(waitingRowToEntry(normalized, budget, { rejectedCompletion, platformRecoveryFailed }));
   }
   return entries;
 }
@@ -289,9 +436,12 @@ export async function readRecoveryDiagnostics(db0: Database, jobId: string): Pro
   }
   const classificationRow: WaitingRow | undefined = waitingRows;
   const entry = classificationRow
-    ? waitingRowToEntry(classificationRow, budget,
-      classificationRow.objective_stopped || classificationRow.rejected_completions < COMPLETION_REPAIR_LIMIT
-        ? null : await verifyCompletionRepairExhausted(db, jobId))
+    ? waitingRowToEntry(classificationRow, budget, {
+      rejectedCompletion: classificationRow.rejected_completions < COMPLETION_REPAIR_LIMIT
+        ? null : await verifyCompletionRepairExhausted(db, jobId),
+      platformRecoveryFailed: classificationRow.has_platform_recovery_state === true
+        ? await verifyPlatformRecoveryFailed(db, jobId) : false,
+    })
     : null;
   const next_actions: RecoveryDiagnostics["next_actions"] = [];
   const settledUsageUnknown = await db<SettledUsageUnknownRaw[]>`
@@ -339,6 +489,7 @@ export async function readRecoveryDiagnostics(db0: Database, jobId: string): Pro
       category: "no_signal" as WaitingCategory,
       signals: { unresolved_effect_count: unresolved.length, unresolved_effect_kinds: unresolved.map((r: UnresolvedEffectDiagnosticRow) => r.effect_kind),
         human_subject_kind: null, rejected_completion_count: 0, rejected_completion_verified: null,
+        rejected_completion_cause: null, rejected_completion_error_codes: [], platform_recovery_failed: false,
         completion_accepted: false, plan_objective_stopped: false },
     },
     unresolved_effects: unresolved,
@@ -379,11 +530,13 @@ type UnresolvedEffectDiagnosticRaw = {
 };
 
 /**
- * 与 `hub-platform-stop.ts#readStopCode` 相同的回执身份核对：形状像 mark_job_done
- * 拒绝的 control_receipt 必须同时具备事件 ID 派生、event_dedup/Attempt 归属、
- * 4xx/5xx 且 accepted:false，才允许计入"平台死路"。任一条不满足即整组不算。
+ * 与 `hub-platform-stop.ts#readStopCode` 相同的回执身份核对，并进一步读取受控
+ * `result.body.error_code` 做归因分类：
+ * - 先逐条核对版本、status=rejected、operation=mark_job_done、key/revision/digest、
+ *   event_dedup/Attempt 归属、事件 ID 派生、4xx/5xx 与 accepted:false；任一条不满足即 verified=false。
+ * - 身份核对通过不等于归因已确认：仅白名单内的受控错误码参与归因，缺码/未识别码保持 unconfirmed。
  */
-type ControlReceiptHistoryRow = {
+export type ControlReceiptHistoryRow = {
   event_id: string;
   attempt_id: string | null;
   attempt_job_id: string | null;
@@ -391,25 +544,26 @@ type ControlReceiptHistoryRow = {
   payload_json: ControlReceiptHistoryPayload;
 };
 
-/** 只读回执身份核对需要的字段；其余 payload 不是本投影的契约。 */
-type ControlReceiptHistoryPayload = {
+/** 只读回执身份核对与受控归因需要的字段；其余 payload 不是本投影的契约。 */
+export type ControlReceiptHistoryPayload = {
   v?: number; status?: string; operation?: string; idempotency_key?: string; proposal_revision?: number;
   input_digest?: string; snapshot_digest?: string; attempt_id?: string | null;
-  result?: { statusCode?: number; body?: { accepted?: boolean } };
+  result?: { statusCode?: number; body?: { accepted?: boolean; error_code?: unknown } };
 };
 
-async function verifyCompletionRepairExhausted(db: Database, jobId: string): Promise<boolean> {
-  const history = await db<ControlReceiptHistoryRow[]>`
-    SELECT e.event_id,e.attempt_id,e.payload_json,a.job_id AS attempt_job_id,d.job_id AS dedup_job_id
-    FROM events e LEFT JOIN job_attempts a ON a.id=e.attempt_id LEFT JOIN event_dedup d ON d.event_id=e.event_id
-    WHERE e.job_id=${jobId} AND e.type='control_receipt' AND e.payload_json->>'operation'='mark_job_done'
-    ORDER BY e.job_seq LIMIT ${COMPLETION_REPAIR_LIMIT + 1}`;
-  if (history.length < COMPLETION_REPAIR_LIMIT) return false;
+export function verifyCompletionRepairReceipts(
+  jobId: string,
+  history: readonly ControlReceiptHistoryRow[],
+): RejectedCompletionVerification {
+  if (history.length < COMPLETION_REPAIR_LIMIT) {
+    return { verified: false, cause: null, error_codes: [] };
+  }
+  const rawCodes: unknown[] = [];
   for (const event of history) {
     const receipt = event.payload_json;
-    const key = receipt.idempotency_key;
-    const revision = receipt.proposal_revision;
-    const statusCode = receipt.result?.statusCode;
+    const key = receipt?.idempotency_key;
+    const revision = receipt?.proposal_revision;
+    const statusCode = receipt?.result?.statusCode;
     if (receipt?.v !== 1 || receipt.status !== "rejected" || receipt.operation !== "mark_job_done"
       || typeof key !== "string" || !key
       || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0
@@ -417,9 +571,108 @@ async function verifyCompletionRepairExhausted(db: Database, jobId: string): Pro
       || receipt.attempt_id !== event.attempt_id || event.attempt_job_id !== jobId || event.dedup_job_id !== jobId
       || event.event_id !== completionReceiptId(jobId, key)
       || typeof statusCode !== "number" || !Number.isInteger(statusCode) || statusCode < 400 || statusCode > 599
-      || receipt.result?.body?.accepted !== false) return false;
+      || receipt.result?.body?.accepted !== false) {
+      return { verified: false, cause: null, error_codes: [] };
+    }
+    rawCodes.push(receipt.result?.body?.error_code);
   }
-  return true;
+  return { verified: true, ...classifyRejectedCompletionErrorCodes(rawCodes) };
+}
+
+export async function verifyCompletionRepairExhausted(
+  db: Database,
+  jobId: string,
+): Promise<RejectedCompletionVerification> {
+  const history = await db<ControlReceiptHistoryRow[]>`
+    SELECT e.event_id,e.attempt_id::text AS attempt_id,e.payload_json,
+      a.job_id::text AS attempt_job_id,d.job_id::text AS dedup_job_id
+    FROM events e LEFT JOIN job_attempts a ON a.id=e.attempt_id LEFT JOIN event_dedup d ON d.event_id=e.event_id
+    WHERE e.job_id=${jobId} AND e.type='control_receipt' AND e.payload_json->>'operation'='mark_job_done'
+    ORDER BY e.job_seq LIMIT ${COMPLETION_REPAIR_LIMIT + 1}`;
+  return verifyCompletionRepairReceipts(jobId, history);
+}
+
+export type PlatformRecoveryStateRow = {
+  event_id: string;
+  attempt_id: string | null;
+  job_seq: number | string;
+  attempt_job_id: string | null;
+  dedup_job_id: string | null;
+  root_verified: boolean;
+  payload_json: {
+    v?: number;
+    authority?: string;
+    subtype?: string;
+    kind?: string;
+    recovery_ref?: string;
+    target_job_id?: string;
+    target_attempt_id?: string;
+    recovery_revision?: number;
+    status?: string;
+    code?: unknown;
+    stop_reason?: unknown;
+  };
+};
+
+/** 核对最新 Attempt 的 completion_recovery 状态是否具备内核身份且已进入平台恢复失败/停止。 */
+export function isVerifiedPlatformRecoveryFailure(
+  jobId: string,
+  latestAttemptId: string,
+  row: PlatformRecoveryStateRow | undefined,
+): boolean {
+  if (!row) return false;
+  const payload = row.payload_json;
+  const seq = Number(row.job_seq);
+  if (row.attempt_id !== latestAttemptId || row.attempt_job_id !== jobId || row.dedup_job_id !== jobId
+    || row.root_verified !== true || !Number.isSafeInteger(seq) || seq < 1) {
+    return false;
+  }
+  if (payload?.v !== 1 || payload.authority !== "scheduler"
+    || payload.subtype !== "completion_recovery" || payload.kind !== "state"
+    || payload.target_job_id !== jobId || payload.target_attempt_id !== latestAttemptId
+    || payload.recovery_ref !== completionRecoveryIdentity(jobId, latestAttemptId)
+    || typeof payload.recovery_revision !== "number" || payload.recovery_revision !== seq) {
+    return false;
+  }
+  if (payload.status !== "stop_requested" && payload.status !== "closed") return false;
+  const code = typeof payload.code === "string" ? payload.code : null;
+  const stopReason = typeof payload.stop_reason === "string" ? payload.stop_reason : null;
+  return (code !== null && PLATFORM_RECOVERY_FAILURE_CODES.has(code))
+    || (stopReason !== null && PLATFORM_RECOVERY_FAILURE_CODES.has(stopReason));
+}
+
+async function verifyPlatformRecoveryFailed(db: Database, jobId: string): Promise<boolean> {
+  const [latestAttempt] = await db<Array<{ id: string }>>`
+    SELECT id::text AS id FROM job_attempts WHERE job_id=${jobId} ORDER BY attempt_no DESC LIMIT 1`;
+  if (!latestAttempt?.id) return false;
+  const latestAttemptId = String(latestAttempt.id);
+  const expectedRecoveryRef = completionRecoveryIdentity(jobId, latestAttemptId);
+  const [row] = await db<PlatformRecoveryStateRow[]>`
+    SELECT e.event_id, e.attempt_id::text AS attempt_id, e.job_seq, e.payload_json,
+      a.job_id::text AS attempt_job_id, d.job_id::text AS dedup_job_id,
+      EXISTS (
+        SELECT 1 FROM events r
+        JOIN event_dedup rd ON rd.event_id = r.event_id AND rd.job_id = r.job_id
+        WHERE r.job_id = ${jobId}
+          AND r.attempt_id = ${latestAttemptId}
+          AND r.event_id = ${expectedRecoveryRef}
+          AND r.type = 'control_receipt'
+          AND r.payload_json->>'authority' = 'scheduler'
+          AND r.payload_json->>'subtype' = 'completion_recovery'
+          AND r.payload_json->>'kind' = 'state'
+      ) AS root_verified
+    FROM events e
+    LEFT JOIN job_attempts a ON a.id = e.attempt_id
+    LEFT JOIN event_dedup d ON d.event_id = e.event_id
+    WHERE e.job_id = ${jobId}
+      AND e.attempt_id = ${latestAttemptId}
+      AND e.type = 'control_receipt'
+      AND e.payload_json->>'authority' = 'scheduler'
+      AND e.payload_json->>'subtype' = 'completion_recovery'
+      AND e.payload_json->>'kind' = 'state'
+    ORDER BY e.job_seq DESC
+    LIMIT 1`;
+  return isVerifiedPlatformRecoveryFailure(jobId, latestAttemptId, row);
 }
 
 /** 内部共用：单 Job 的 waiting 行 select（与批量查询同一字段面）。 */
@@ -446,7 +699,16 @@ async function readWaitingClassificationRowsForJob(db: Database, jobId: string):
           ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = j.project_id
         WHERE e.job_id=${jobId}
           AND (e.status = 'effect_pending' OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(db)}))) AS unresolved_effect_kinds,
-      (c.target_json->'plan_objective'->>'status') AS objective_raw_status
+      (c.target_json->'plan_objective'->>'status') AS objective_raw_status,
+      EXISTS (
+        SELECT 1 FROM events e
+        WHERE e.job_id = ${jobId}
+          AND e.attempt_id = (SELECT a.id FROM job_attempts a WHERE a.job_id = ${jobId} ORDER BY a.attempt_no DESC LIMIT 1)
+          AND e.type = 'control_receipt'
+          AND e.payload_json->>'authority' = 'scheduler'
+          AND e.payload_json->>'subtype' = 'completion_recovery'
+          AND e.payload_json->>'kind' = 'state'
+      ) AS has_platform_recovery_state
     FROM jobs j LEFT JOIN canvases c ON c.id = j.canvas_id WHERE j.id=${jobId}`;
   const first = rows[0];
   if (!first) return [];

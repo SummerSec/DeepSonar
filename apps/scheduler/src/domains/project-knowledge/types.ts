@@ -13,6 +13,12 @@ const STOP_ACTIONS: Readonly<Record<string, string>> = {
   KNOWLEDGE_CATALOG_LIMIT: "Stop and report the frozen catalog size blocker to Scheduler; changing tool input cannot reduce the snapshot.",
   KNOWLEDGE_SUGGESTION_CATALOG_LIMIT: "Stop and report the authorized catalog size blocker to Scheduler; do not bypass the bounded read budget.",
   KNOWLEDGE_IDEMPOTENCY_CONFLICT: "Stop this conflicting operation and report the conflict to Scheduler; do not assume this request has a receipt or change keys to replay an accepted or unknown effect.",
+  KNOWLEDGE_SUGGESTION_ALREADY_ACCEPTED: "Stop duplicate task knowledge suggestions; this Attempt already has an accepted suggestion receipt. Preserve the original receipt and continue normal task completion without retrying with a new Idempotency-Key.",
+};
+const CORRECTABLE_ACTIONS: Readonly<Record<string, string>> = {
+  KNOWLEDGE_IDEMPOTENCY_REQUIRED: "Provide a UUID Idempotency-Key, correct the request, and submit with a new Idempotency-Key while this Job and Attempt remain active.",
+  KNOWLEDGE_SUGGESTION_EVIDENCE_UNAVAILABLE: "Replace the rejected evidence_refs entry with an authorized current-Attempt Fact or Evidence {kind, ref} copied from emit_fact knowledge_source_refs (within the read size limit), correct the input, and submit with a new Idempotency-Key while this Job and Attempt remain active; or submit {\"result\":\"no_new\",\"items\":[]} or omit this optional suggestion and continue normal task completion.",
+  KNOWLEDGE_SUGGESTION_SECRET: "Remove credential or secret material from the rejected field, correct the input, and submit with a new Idempotency-Key while this Job and Attempt remain active; or omit this optional suggestion and continue normal task completion.",
 };
 
 export class KnowledgeOperationError extends Error {
@@ -20,7 +26,9 @@ export class KnowledgeOperationError extends Error {
     public readonly error_code: string,
     message: string,
     public readonly category: RepairFeedbackCategory = STOP_ACTIONS[error_code] ? "permanent_failure" : "model_correctable",
-    public readonly next_action = STOP_ACTIONS[error_code] ?? "Re-read the current authorized state, correct the input, and submit with a new Idempotency-Key while this Job and Attempt remain active",
+    public readonly next_action = STOP_ACTIONS[error_code]
+      ?? CORRECTABLE_ACTIONS[error_code]
+      ?? "Re-read the current authorized state, correct the input, and submit with a new Idempotency-Key while this Job and Attempt remain active",
     public readonly path?: string,
   ) { super(message); this.name = "KnowledgeOperationError"; }
 }

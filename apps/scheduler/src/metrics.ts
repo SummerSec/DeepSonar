@@ -272,6 +272,7 @@ const HELP: Record<string, string> = {
   deepsonar_reaper_skipped_ticks_total: "Reaper scheduled ticks skipped because a previous tick was still in flight (#1508)",
   deepsonar_vulnology_verifications_total: "DeepSonar-Vulnology Lean 4 formal verification evaluations by mode (advisory/enforce), status, and blocking (#1581)",
   deepsonar_vulnology_platform_unavailable_total: "DeepSonar-Vulnology platform verifier unavailable failures separated from model evidence rejections (#1581)",
+  deepsonar_completion_commit_deferred_total: "Durable mark_job_done commit deliveries deferred by gate or runtime handler failure, by low-cardinality reason (#1753)",
 };
 
 const OBSERVE_HELP: Record<string, string> = {

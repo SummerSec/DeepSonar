@@ -8,6 +8,11 @@ import { ControlInputError } from "../../control-input.js";
 import { canvasExecutionIsPaused } from "../../task-execution-control.js";
 import { controlInputDigest } from "../event-ingestion/control-receipt.js";
 import { readRepairTokenBudget } from "../event-ingestion/repair-token-budget.js";
+import {
+  activeInflightPendingEffectForAttemptSql,
+  activeInflightPendingEffectForOwnerSql,
+  isActiveRunningAttempt,
+} from "./active-inflight-effect.js";
 import { gatewayUsageAwaitingVerification } from "./gateway-usage-evidence.js";
 import { freezeAgentSnapshotNetworkPolicy } from "../role-runtime-snapshot/index.js";
 
@@ -66,25 +71,26 @@ export interface CompletionRecoveryEvidence {
 /** Hash ALL scoped recovery-relevant evidence in PostgreSQL; only bounded secret-free samples leave it. */
 export async function readCompletionRecoveryEvidence(db: typeof sql, job: Job, attemptId: string): Promise<CompletionRecoveryEvidence> {
   const [attempt] = await db`SELECT status,cancel_requested FROM job_attempts WHERE job_id=${String(job.id)} AND id=${attemptId}`;
-  const active = attempt?.status === "active" && !attempt.cancel_requested;
+  const active = isActiveRunningAttempt({
+    jobStatus: job.status,
+    attemptStatus: attempt?.status,
+    attemptCancelRequested: attempt?.cancel_requested,
+  });
   const [counts] = await db`SELECT
     count(*) FILTER (WHERE e.status='unknown')::int AS unknown,
     count(*) FILTER (WHERE e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(db)})::int AS completion_blocking_unknown,
-    count(*) FILTER (WHERE e.status='effect_pending' AND NOT
-      (${active} AND e.attempt_id=${attemptId} AND e.effect_kind IN ('agent_run','agent_resume','gateway_model_request')))::int AS pending,
+    count(*) FILTER (WHERE e.status='effect_pending' AND NOT ${activeInflightPendingEffectForAttemptSql(db, active, attemptId)})::int AS pending,
     count(*) FILTER (WHERE e.status='effect_pending'
       AND ${active} AND e.attempt_id=${attemptId} AND e.effect_kind='gateway_model_request')::int AS inflight_gateway_pending,
     count(*) FILTER (WHERE e.status='settled')::int AS accepted,
     encode(sha256(convert_to(COALESCE(string_agg(encode(sha256(convert_to(jsonb_build_array(e.id,e.attempt_id,e.effect_id,e.effect_kind,e.status,
       e.updated_at,e.settlement_json,l.id,l.settlement_status,l.input_tokens,l.output_tokens,l.total_tokens,
       l.cache_read_input_tokens,l.cache_creation_input_tokens,l.adjustment_tokens,l.source,l.observed_at)::text,'UTF8')),'hex'),
-      '' ORDER BY e.id) FILTER (WHERE e.status='unknown' OR (e.status='effect_pending' AND NOT
-        (${active} AND e.attempt_id=${attemptId} AND e.effect_kind IN ('agent_run','agent_resume','gateway_model_request')))),''),'UTF8')),'hex') AS effects_sha256
+      '' ORDER BY e.id) FILTER (WHERE e.status='unknown' OR (e.status='effect_pending' AND NOT ${activeInflightPendingEffectForAttemptSql(db, active, attemptId)})),''),'UTF8')),'hex') AS effects_sha256
     FROM job_attempt_effects e LEFT JOIN job_usage_ledger l ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id
       AND l.job_id=e.job_id AND l.project_id=${String(job.project_id)} WHERE e.job_id=${String(job.id)}`;
-  const rows = await db`SELECT id,effect_kind,status FROM job_attempt_effects WHERE job_id=${String(job.id)}
-    AND (status='unknown' OR (status='effect_pending' AND NOT
-      (${active} AND attempt_id=${attemptId} AND effect_kind IN ('agent_run','agent_resume','gateway_model_request')))) ORDER BY id LIMIT 8`;
+  const rows = await db`SELECT e.id,e.effect_kind,e.status FROM job_attempt_effects e WHERE e.job_id=${String(job.id)}
+    AND (e.status='unknown' OR (e.status='effect_pending' AND NOT ${activeInflightPendingEffectForAttemptSql(db, active, attemptId)})) ORDER BY e.id LIMIT 8`;
   const accepted = await db`SELECT id,status FROM job_attempt_effects WHERE job_id=${String(job.id)} AND status='settled'
     ORDER BY id LIMIT ${COMPLETION_RECOVERY_EFFECT_LIMIT}`;
   const blocking = { unknown: Number(counts.unknown), pending: Number(counts.pending) };
@@ -417,10 +423,8 @@ export async function validateCompletionRecoveryDecision(db: typeof sql, hub: Jo
         AND l.job_id=e.job_id AND l.project_id=owner.project_id
       WHERE owner.canvas_id=j.canvas_id AND owner.project_id=j.project_id
       AND NOT (e.job_id=${grant.target_job_id} AND e.attempt_id=${grant.target_attempt_id})
-      AND ((e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(db)}) OR (e.status='effect_pending' AND NOT
-        (owner.status='running' AND e.effect_kind IN ('agent_run','agent_resume') AND EXISTS (
-          SELECT 1 FROM job_attempts active WHERE active.id=e.attempt_id AND active.job_id=e.job_id
-          AND active.status='active' AND NOT active.cancel_requested)))))`;
+      AND ((e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(db)})
+        OR (e.status='effect_pending' AND NOT ${activeInflightPendingEffectForOwnerSql(db)})))`;
   const [otherJob] = await db`SELECT id FROM jobs WHERE canvas_id=${grant.canvas_id} AND project_id=${grant.project_id}
     AND id NOT IN (${String(hub.id)},${grant.target_job_id}) AND status IN ('pending','claimed','provisioning','running','waiting_human') LIMIT 1`;
   if (!hubGate || otherJob || await completionRecoveryVerifyBlocked(db, grant.canvas_id, grant.target_job_id)) {

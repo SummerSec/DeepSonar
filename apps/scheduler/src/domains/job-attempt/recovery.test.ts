@@ -1,7 +1,18 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import { CompletionRecoveryDecision, repairFeedbackFromControlRejection } from "@deepsonar/shared-types";
 import { ControlInputError } from "../../control-input.js";
+import type { sql } from "../../db.js";
+import {
+  ACTIVE_INFLIGHT_PENDING_EFFECT_KINDS,
+  activeInflightPendingEffectForAttemptSql,
+  activeInflightPendingEffectForJoinedAttemptSql,
+  activeInflightPendingEffectForOwnerSql,
+  isActiveInflightPendingEffect,
+  isActiveRunningAttempt,
+} from "./active-inflight-effect.js";
 import {
   completionRecoveryFeedback,
   completionRecoveryIdentity,
@@ -337,4 +348,84 @@ test("#1749 pumpCompletionRecoveries 对平台移交等待态可唤醒且到达 
   const realHuman = await runPumpCase({ handoff: false, deadline: "2020-01-01T00:00:00.000Z", humanSubjectType: "finding" });
   assert.equal(realHuman.woken, 0);
   assert.deepEqual(realHuman.stoppedReasons, []);
+});
+
+test("#1753 active in-flight pending effect predicate strictly binds running Job and active uncancelled Attempt", () => {
+  assert.deepEqual([...ACTIVE_INFLIGHT_PENDING_EFFECT_KINDS], ["agent_run", "agent_resume", "gateway_model_request"]);
+  const base = {
+    effectStatus: "effect_pending",
+    effectKind: "gateway_model_request",
+    effectAttemptId: attempt,
+    jobStatus: "running",
+    attemptId: attempt,
+    attemptStatus: "active",
+    attemptCancelRequested: false,
+  };
+  assert.equal(isActiveRunningAttempt(base), true);
+  for (const kind of ACTIVE_INFLIGHT_PENDING_EFFECT_KINDS) {
+    assert.equal(isActiveInflightPendingEffect({ ...base, effectKind: kind }), true, `active ${kind} effect_pending must be exempt`);
+  }
+  // 非豁免效果种类、非 effect_pending 状态均严禁放行
+  for (const kind of ["provision", "shared_asset_deliver", "canvas_delivery", "sandbox_destroy", "external_write", "", null]) {
+    assert.equal(isActiveInflightPendingEffect({ ...base, effectKind: kind }), false, `${String(kind)} must never be exempt`);
+  }
+  for (const status of ["unknown", "settled", "planned", null]) {
+    assert.equal(isActiveInflightPendingEffect({ ...base, effectStatus: status }), false, `status=${String(status)} must never be exempt`);
+  }
+  // 反例：已取消 Attempt、非活动 Attempt、已换代（历史 Attempt）、终态/非运行 Job 均不得豁免
+  for (const patch of [
+    { attemptCancelRequested: true },
+    { attemptCancelRequested: undefined },
+    { attemptCancelRequested: null },
+    { attemptStatus: "interrupted" },
+    { attemptStatus: "failed" },
+    { attemptStatus: "cancelled" },
+    { attemptStatus: "succeeded" },
+    { attemptStatus: null },
+    { jobStatus: "waiting_human" },
+    { jobStatus: "failed" },
+    { jobStatus: "timeout" },
+    { jobStatus: "cancelled" },
+    { jobStatus: "orphan" },
+    { jobStatus: "succeeded" },
+    { jobStatus: "pending" },
+    { effectAttemptId: project },
+    { attemptId: project },
+    { effectAttemptId: null },
+    { attemptId: null },
+  ]) {
+    assert.equal(isActiveInflightPendingEffect({ ...base, ...patch }), false, `must fail closed for ${JSON.stringify(patch)}`);
+  }
+});
+
+test("#1753 SQL active-inflight predicates stay unified across recovery, hub-orchestration, completion-state and completion", () => {
+  const capture = (strings: TemplateStringsArray, ...values: unknown[]) => ({
+    sql: strings.join("?").replace(/\s+/g, " ").trim(),
+    values,
+  });
+  const fakeDb = capture as unknown as typeof sql;
+  const attemptFrag = activeInflightPendingEffectForAttemptSql(fakeDb, true, attempt) as unknown as { sql: string; values: unknown[] };
+  assert.match(attemptFrag.sql, /^COALESCE\(\? AND e\.attempt_id=\? AND e\.effect_kind IN \('agent_run','agent_resume','gateway_model_request'\),false\)$/);
+  assert.deepEqual(attemptFrag.values, [true, attempt]);
+
+  const ownerFrag = activeInflightPendingEffectForOwnerSql(fakeDb) as unknown as { sql: string; values: unknown[] };
+  assert.match(ownerFrag.sql, /COALESCE\(owner\.status='running' AND e\.effect_kind IN \('agent_run','agent_resume','gateway_model_request'\)/);
+  assert.match(ownerFrag.sql, /active\.status='active' AND NOT active\.cancel_requested/);
+  assert.doesNotMatch(ownerFrag.sql, /provision|shared_asset_deliver/);
+
+  const joinedFrag = activeInflightPendingEffectForJoinedAttemptSql(fakeDb) as unknown as { sql: string; values: unknown[] };
+  assert.match(joinedFrag.sql, /COALESCE\(j\.status='running' AND a\.status='active' AND NOT a\.cancel_requested AND e\.attempt_id=a\.id AND e\.effect_kind IN \('agent_run','agent_resume','gateway_model_request'\),false\)/);
+  assert.doesNotMatch(joinedFrag.sql, /provision|shared_asset_deliver/);
+
+  const domainsDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  for (const rel of [
+    "job-attempt/recovery.ts",
+    "hub-orchestration/application.ts",
+    "platform-api/completion-state.ts",
+    "platform-api/completion.ts",
+  ]) {
+    const src = readFileSync(path.join(domainsDir, rel), "utf8");
+    assert.match(src, /active-inflight-effect\.js/, `${rel} must import the unified active-inflight predicate`);
+    assert.doesNotMatch(src, /IN\s*\(\s*'agent_run'\s*,\s*'agent_resume'\s*\)/, `${rel} must not drift back to omitting gateway_model_request`);
+  }
 });

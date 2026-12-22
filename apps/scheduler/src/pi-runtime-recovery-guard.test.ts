@@ -55,6 +55,7 @@ function storage(onRead: () => void, override: Record<string, unknown> = {}, mem
     if (query.includes("AS revision")) return [{ count: 0, revision: null, ...override }];
     if (query.includes("FROM events")||query.includes("FROM human_requests")) return [];
     if (query.includes("COALESCE(e.status='unknown'")) return [];
+    if (query.includes("e.effect_kind IN ('agent_run','agent_resume','gateway_model_request')")) return [];
     if (query.includes("SELECT id,project_id,status,lease_expires_at")) {
       onRead(); return [{ id:String(parameters[0]),project_id: randomUUID(),status: "running", leased: true, within_time: true, ...override }];
     }

@@ -1,7 +1,7 @@
 # 项目 Memory 与 Skill
 
 > 状态：#752 生命周期与 #1321 按版本评价及自动下架已落地当前代码；项目采集/自动来源登记已于 #1219 第四阶段第 3 步退役。代码、[schema 基线](../database/schema.sql)、OpenAPI 与隔离测试是事实入口；模型效果不能由状态机夹具推定。
-> 同步日期：2026-12-21
+> 同步日期：2026-12-22
 
 项目知识分为 Memory（有来源的简短事实）和 Skill（触发条件、步骤、输入输出、不适用边界）。两者有稳定身份、不可变版本和 active 指针。草稿、候选和评测资料不进入普通 Job 目录。
 
@@ -162,6 +162,14 @@ reviewer 与 maker/evaluator 必须不同 Job，绑定 proposal revision、输�
 ## 任务会话收尾（#1197）
 
 普通业务角色默认启用 `submit_task_knowledge_suggestion`（可通过全局或项目 `platform_tools` 显式收紧关闭，`hub` / `system` 角色仍不可用）；获授权的业务 Job 可在原会话使用 `submit_task_knowledge_suggestion` 提交待核验建议或明确无新增，再照常完成任务。每个 Attempt 最多接受一次，最多两项、每项最多四个本 Attempt 提交的 Fact 或 Evidence 引用，建议合计限 4 KiB。Scheduler 绑定来源哈希，拒绝识别出的凭据内容，并用现有持久回执记录提交结果。建议正文存入内容寻址存储，通用事件和画布只显示状态与引用。
+
+收尾建议拒绝按真实归因通过既有 `RepairFeedback` 返回，不把可选建议失败升级为主任务完成阻塞（#1754）：
+
+- **生命周期失效（`KNOWLEDGE_JOB_INACTIVE` / `permanent_failure`）**：活动运行环境/秘钥校验上下文缺失、无绑定画布、Job/Canvas/Project/root 不存在或非活跃、租约过期、Attempt 切换/非活跃/取消中，以及 capability token 缺失/过期/撤销；
+- **授权范围拒绝（`KNOWLEDGE_SCOPE_DENIED` / `permanent_failure`）**：非普通业务角色（`hub_reason`、`report`、知识治理 Job）或冻结快照 `platform_tools` / token 能力集合未包含 `submit_task_knowledge_suggestion`，行动指引明确停止该可选建议并继续正常完成主任务，不将其报成完成阻塞；
+- **快照摘要失配（`KNOWLEDGE_SNAPSHOT_INVALID` / `permanent_failure`）**：操作仍在授权列表但冻结 Job 快照与 capability token 绑定摘要不一致；
+- **幂等与重复提交**：缺幂等键返 `KNOWLEDGE_IDEMPOTENCY_REQUIRED`（`model_correctable`，`path: "idempotency_key"`）；同 key 归属先前 Attempt、不同操作/载荷或其他控制回执返 `KNOWLEDGE_IDEMPOTENCY_CONFLICT`（`permanent_failure`，`path: "idempotency_key"`）；当前 Attempt 已接受过建议后换新 key 再提返 `KNOWLEDGE_SUGGESTION_ALREADY_ACCEPTED`（`permanent_failure`，指引停止重复建议、保留原回执并继续主任务收尾，不提示换新 key 重提）；
+- **可修正内容与证据错误（`model_correctable`）**：`evidence_refs` 未绑定到当前 Attempt 已提交 Fact/Evidence 或超过读取上限时返 `KNOWLEDGE_SUGGESTION_EVIDENCE_UNAVAILABLE`（`path: "items.<index>.evidence_refs.<refIndex>"`），凭据命中返 `KNOWLEDGE_SUGGESTION_SECRET`（`path: "items.<index>.<field>"`），均指引修正后换新 `Idempotency-Key` 重提，或改交 `no_new` / 省略此可选建议继续完成主任务；修订目标不可用或已撤销继续返 `KNOWLEDGE_REVOKED`（`permanent_failure`，`path: "items.<index>.target"`）。
 
 正式报告和根任务成功后，且任务画布没有活跃或等待人工的 Job、没有未决效果，Scheduler 汇总最新成功 Attempt 的建议。画布只出现一个收尾节点，显示有建议、无新增或未提交。详情读取重新核对来源和修订目标，同页有一条无法核对时不返回该页正文。通用回执仅公开登记结果和回执引用。
 

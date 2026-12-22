@@ -1110,6 +1110,7 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
 
     await t.test("#1518 repair-window active in-flight gateway_model_request returns transient_retryable while cancelled/prior-Attempt/unknown fail closed", async () => {
       const { admitRepairGeneration } = await import("./repair-generation.js");
+      const { readCompletionExecutionState } = await import("../platform-api/completion-state.js");
       // 1. Prior rejected mark_job_done -> in-flight current-Attempt gateway_model_request with repair_receipt_ref
       // returns 409 COMPLETION_GATEWAY_REQUEST_INFLIGHT (no negative receipt, no recovery root) -> settles -> same key/revision succeeds.
       const f = await setup();
@@ -1134,6 +1135,8 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
       assert.equal((await completion.readCompletionReceipt(sql, f.jobId, firstKey))?.status, "rejected");
 
       await effect(f, "gateway:repair-inflight-1", "gateway_model_request", "effect_pending", { repair_receipt_ref: firstReceiptRef });
+      const repairInflightState = await readCompletionExecutionState(sql, f.jobId);
+      assert.notEqual(repairInflightState?.blocker, "effects_require_reconciliation", "active repair-window in-flight gateway request must not report effects_require_reconciliation");
       const retryKey = randomUUID();
       const inflight = await postDone(retryKey, 1);
       assert.equal(inflight.statusCode, 409, inflight.body);
@@ -1172,6 +1175,8 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
         repair_receipt_ref: completion.completionReceiptId(cancelled.jobId, cKey0),
       });
       await sql`UPDATE job_attempts SET cancel_requested=true,cancel_requested_at=now() WHERE id=${cancelled.attemptId}`;
+      const cancelledExecState = await readCompletionExecutionState(sql, cancelled.jobId);
+      assert.equal(cancelledExecState?.blocker, "effects_require_reconciliation", "cancelled Attempt pending repair request must report effects_require_reconciliation");
       const cAfterCancel = await app.inject({
         method: "POST", url: `/control/v1/jobs/${cancelled.jobId}/operations/mark_job_done`,
         payload: { summary: "Done after cancel" },
@@ -1219,6 +1224,8 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
       assert.equal(pBlocked.json().retryable, false);
       const priorRecovery = await recovery.readCompletionRecovery(sql, prior.jobId, String(nextAttempt.id));
       assert.equal(priorRecovery?.status, "needed", "prior-Attempt repair_receipt_ref effect_pending must fail closed into needed recovery");
+      const priorExecState = await readCompletionExecutionState(sql, prior.jobId);
+      assert.equal(priorExecState?.blocker, "effects_require_reconciliation", "prior-Attempt pending repair request must report effects_require_reconciliation");
 
       // 4. Repair-window unknown usage alongside an active in-flight request still fails closed (repairUsageStatus === "unknown").
       const mixed = await setup();
@@ -1375,6 +1382,52 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
       assert.equal((await readJob(expiredHandoff.jobId)).error, "platform_recovery_deadline");
       assert.equal((await sql`SELECT status FROM job_attempts WHERE id=${expiredHandoff.attemptId}`)[0].status, "failed");
       assert.equal((await recovery.readCompletionRecovery(sql, expiredHandoff.jobId, expiredHandoff.attemptId))?.status, "closed");
+    });
+
+    await t.test("#1753 recovery Hub hubGate and foreignEffect exempt active running gateway_model_request while blocking cancelled/exited/non-exempt effects", async () => {
+      const f = await setup();
+      await effect(f);
+      await ledger(f);
+      const state = await observe(f);
+      assert.equal(await queue(f), true);
+      const { hub, post } = await runHub(f);
+      const [hubAttempt] = await sql`SELECT id FROM job_attempts WHERE job_id=${hub.id} AND status='active'`;
+      // 运行中的恢复 Hub 自身存在活动在途 gateway_model_request（effect_pending）时，hubGate 不得误判为 recovery_inactive
+      await sql.begin(tx => attempts.beginEffect(tx as unknown as Db, String(hubAttempt.id), {
+        effectId: "gateway:hub-inflight", kind: "gateway_model_request",
+      }));
+      const decision = decisionFor(state);
+      const validated = await recovery.validateCompletionRecoveryDecision(sql, hub, decision);
+      assert.equal(validated.grant.recovery_ref, state.recovery_ref);
+      const accepted = await post({ recovery: decision }, randomUUID());
+      assert.equal(accepted.statusCode, 200, accepted.body);
+
+      // 反例 1：非豁免效果（provision / shared_asset_deliver）在同画布上仍阻塞 hubGate
+      for (const kind of ["provision", "shared_asset_deliver"] as const) {
+        await sql.begin(tx => attempts.beginEffect(tx as unknown as Db, String(hubAttempt.id), {
+          effectId: `hub-blocker:${kind}`, kind,
+        }));
+        await assert.rejects(
+          recovery.validateCompletionRecoveryDecision(sql, hub, decision),
+          assertCode("recovery_inactive"),
+          `${kind} effect_pending must still block recovery hubGate`,
+        );
+        await sql`DELETE FROM job_attempt_effects WHERE attempt_id=${hubAttempt.id} AND effect_id=${`hub-blocker:${kind}`}`;
+      }
+
+      // 反例 2：同画布已失败兄弟 Job 遗留 effect_pending 的 gateway_model_request 仍阻塞 triggerCompletionRecovery 与 hubGate
+      const f2 = await setup();
+      await effect(f2);
+      await observe(f2);
+      const exitedPeer = randomUUID();
+      await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json)
+        VALUES(${exitedPeer},${f2.projectId},${f2.canvasId},'audit','running','{}')`;
+      const peerAttempt = await sql.begin(tx => attempts.createAttempt(tx as unknown as Db, exitedPeer));
+      await sql.begin(tx => attempts.beginEffect(tx as unknown as Db, String(peerAttempt.id), {
+        effectId: "gateway:exited-peer", kind: "gateway_model_request",
+      }));
+      await sql`UPDATE jobs SET status='failed' WHERE id=${exitedPeer}`;
+      assert.equal(await queue(f2), false, "exited sibling Job pending gateway_model_request must block triggerCompletionRecovery");
     });
   } finally {
     // Every failure path (including CREATE/import/migrate/assertion failures) releases all acquired handles.
