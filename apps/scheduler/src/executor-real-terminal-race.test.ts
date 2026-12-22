@@ -5,7 +5,9 @@ import { randomUUID } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
-import { agentControlSkills, readFrozenResource, call, completionReady, completionDiagnosticEvidence, runtimeDiagnosticEvidence, runProductionRealAgent, frozenRuntimeBudget, piRecoveryAllowed, jobId, attemptId, rootId, runExecutor, setPreflight, terminalBundleCalls, terminalEvents, setSharedAssetPublication, sharedAssetPublicationState, sharedAssetControlApp } from "./executor-real-terminal-race.fixture.js";
+import { agentControlSkills, readFrozenResource, call, completionReady, completionDiagnosticEvidence, runtimeDiagnosticEvidence, runProductionRealAgent, frozenRuntimeBudget, piRecoveryAllowed, jobId, attemptId, rootId, runExecutor, setPreflight, terminalBundleCalls, terminalEvents, setSharedAssetPublication, sharedAssetPublicationState, sharedAssetControlApp, setCompletionRecoveryDiagnosticFixture, completionRecoveryHandoffCalls, fixtureSnapshot, fixtureProjectId, fixtureCanvasId } from "./executor-real-terminal-race.fixture.js";
+import { completionInputDigest, completionReceiptId } from "./domains/event-ingestion/completion-receipt.js";
+import { completionRecoveryIdentity } from "./domains/job-attempt/recovery.js";
 import { formatDshTurnError, getAgentCliRuntimeAdapter, resolveTerminalProcessOutcome, type RealAgentResult, type RuntimeHost, type RuntimeProcess, type RuntimeProcessChunk } from "@deepsonar/runtime-sandbox";
 import { PlatformRuntimeHandlerError } from "./domains/platform-api/registry.js";
 
@@ -1180,4 +1182,97 @@ test('executeReal: failed Plan persistence releases only its own reservation', {
     await call('request_human',human);
   });
   assert.equal(terminals.length,1);assert.equal((terminals[0].payload as typeof human).reason,human.reason);
+});
+
+test("#1749 executeReal 在存在 status=needed 的平台 completion_recovery 时走受治理移交而非抛出 AGENT_COMPLETION_UNOBSERVED", async () => {
+  const receiptKey = randomUUID();
+  const effectRef = randomUUID();
+  const recoveryRef = completionRecoveryIdentity(jobId, attemptId);
+  const receiptEventId = completionReceiptId(jobId, receiptKey);
+  const snap = fixtureSnapshot();
+  // 注意：runExecutor 会按参数同步更新 snapshot.role_kind/agent_cli/agent_runtime，这里固定先算对应快照摘要。
+  const snapshotDigest = completionInputDigest({
+    ...snap,
+    role_kind: "role",
+    agent_cli: "pi",
+    model_budget: undefined,
+    shared_assets: [],
+  });
+  const baseFixture = {
+    receipt: {
+      event_id: receiptEventId,
+      payload_json: {
+        v: 1,
+        operation: "mark_job_done",
+        idempotency_key: receiptKey,
+        proposal_revision: 0,
+        attempt_id: attemptId,
+        snapshot_digest: snapshotDigest,
+        status: "rejected",
+        recovery_ref: recoveryRef,
+        result: { statusCode: 409, body: { accepted: false, error_code: "COMPLETION_EFFECT_UNKNOWN" } },
+      },
+    },
+    recovery: {
+      job_seq: 7,
+      payload_json: {
+        v: 1,
+        authority: "scheduler",
+        subtype: "completion_recovery",
+        kind: "state",
+        recovery_ref: recoveryRef,
+        target_job_id: jobId,
+        target_attempt_id: attemptId,
+        project_id: fixtureProjectId(),
+        canvas_id: fixtureCanvasId(),
+        snapshot_sha256: snapshotDigest,
+        recovery_revision: 7,
+        evidence_sha256: "a".repeat(64),
+        status: "needed",
+        code: "COMPLETION_EFFECT_UNKNOWN",
+        receipt_ref: receiptEventId,
+        first_observed_at: "2026-12-22T09:00:00.000Z",
+        deadline: "2026-12-22T10:00:00.000Z",
+        wake_limit: 3,
+        wakes_used: 0,
+        blocking: { unknown: 1, pending: 0 },
+        effects: [{ effect_ref: effectRef, effect_kind: "gateway_model_request", status: "unknown" }],
+        truncated: false,
+        remaining: 0,
+      },
+    },
+  };
+
+  try {
+    // 1. 移交成功：executeReal 正常返回，不抛 AGENT_COMPLETION_UNOBSERVED，也不提交 done/human 事件。
+    setCompletionRecoveryDiagnosticFixture({ ...baseFixture, handoffResult: true });
+    const terminals = await runExecutor(async () => {});
+    assert.deepEqual(terminals, []);
+    assert.equal(completionRecoveryHandoffCalls().length, 1);
+    const handoffCall = completionRecoveryHandoffCalls()[0]!;
+    assert.equal(handoffCall.jobId, jobId);
+    assert.equal(handoffCall.attemptId, attemptId);
+    assert.match(handoffCall.errorMessage, /^PLATFORM_COMPLETION_BLOCKED:/);
+    assert.match(handoffCall.errorMessage, new RegExp(`recovery_ref=${recoveryRef}`));
+    assert.match(handoffCall.errorMessage, /effects=gateway_model_request:unknown/);
+    assert.doesNotMatch(handoffCall.errorMessage, /AGENT_COMPLETION_UNOBSERVED/);
+    assert.equal(completionDiagnosticEvidence().length, 1);
+    assert.equal((completionDiagnosticEvidence()[0]!.completion_recovery as Record<string, unknown>).recovery_ref, recoveryRef);
+
+    // 2. 移交未满足守卫（如已超期或无绑定画布）：fail closed 抛出 PLATFORM_COMPLETION_BLOCKED，仍绝不误报 AGENT_COMPLETION_UNOBSERVED。
+    setCompletionRecoveryDiagnosticFixture({ ...baseFixture, handoffResult: false });
+    await assert.rejects(
+      runExecutor(async () => {}),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.equal((error as Error & { code?: string }).code, "PLATFORM_COMPLETION_BLOCKED");
+        assert.match(error.message, /^PLATFORM_COMPLETION_BLOCKED:/);
+        assert.match(error.message, new RegExp(`recovery_ref=${recoveryRef}`));
+        assert.doesNotMatch(error.message, /AGENT_COMPLETION_UNOBSERVED/);
+        return true;
+      },
+    );
+  } finally {
+    setCompletionRecoveryDiagnosticFixture({});
+  }
 });

@@ -45,6 +45,12 @@ let publishedInputs: Array<Parameters<typeof import("./domains/shared-assets/ind
 let workspaceReads = 0;
 let frozenResourceFiles: Record<string, Buffer> = {};
 let runtimeControlSkills = "";
+let completionDiagnosticStub: {
+  receipt?: { event_id: string; payload_json: Record<string, unknown> } | null;
+  recovery?: { job_seq: number; payload_json: Record<string, unknown> } | null;
+  handoffResult?: boolean;
+} = {};
+let handoffCalls: Array<{ jobId: string; attemptId: string; errorMessage: string }> = [];
 const fakeSql = Object.assign(async (strings: TemplateStringsArray, ...values: unknown[]) => {
   const query = strings.join("?").replace(/\s+/g, " ").trim();
   if (query === "SELECT * FROM job_continuations WHERE target_job_id=?") {
@@ -60,7 +66,12 @@ const fakeSql = Object.assign(async (strings: TemplateStringsArray, ...values: u
   if (query.startsWith("UPDATE jobs SET payload_json") || query.startsWith("UPDATE jobs SET transcript_uri")) return [];
   if (query.startsWith("SELECT j.id FROM jobs j JOIN job_attempts")) { assert.deepEqual(values, [jobId, attemptId]); return [{ id: jobId }]; }
   if (query.includes("AS artifacts")) return [{ artifacts: "0", findings: "0", facts: "0", unattributed_job_artifacts: "0" }];
-  if (query.startsWith("SELECT event_id,payload_json FROM events")) return [];
+  if (query.startsWith("SELECT event_id,payload_json FROM events")) {
+    return completionDiagnosticStub.receipt ? [completionDiagnosticStub.receipt] : [];
+  }
+  if (query.startsWith("SELECT payload_json,job_seq FROM events")) {
+    return completionDiagnosticStub.recovery ? [completionDiagnosticStub.recovery] : [];
+  }
   if (query.startsWith("SELECT 1 FROM events") || query.startsWith("SELECT payload_json FROM events")) return [];
   if (query.startsWith("SELECT a.id FROM job_attempts a JOIN jobs j")) {
     assert.deepEqual(values, [attemptId, jobId, "offline-sandbox"]);
@@ -196,6 +207,15 @@ mock.module("@deepsonar/runtime-sandbox", { namedExports: { ...runtime,
     }
   },
 } });
+const completionRecoveryHandoff = await import("./domains/job-attempt/completion-recovery-handoff.js");
+mock.module(new URL("./domains/job-attempt/completion-recovery-handoff.js", import.meta.url), { namedExports: { ...completionRecoveryHandoff,
+  handoffJobToCompletionRecoveryWait: async (_db: unknown, input: { jobId: string; attemptId: string; errorMessage: string }) => {
+    handoffCalls.push(input);
+    return completionDiagnosticStub.handoffResult === false
+      ? { handedOff: false as const }
+      : { handedOff: true as const, state: {} as never };
+  },
+} });
 const { executeReal } = await import("./executor-real.js");
 const { invokeRuntimeHandler, listRuntimeHandlers } = await import("./domains/platform-api/registry.js");
 
@@ -212,6 +232,11 @@ export function terminalEvents() { return events.filter(event => ["human", "done
 export function terminalBundleCalls() { return bundleCalls; }
 export function completionDiagnosticEvidence() { return diagnosticRows.filter(row => row.type === "run.completion_diagnostic"); }
 export function runtimeDiagnosticEvidence() { return diagnosticRows.filter(row => row.type === "runtime.diagnostic"); }
+export function setCompletionRecoveryDiagnosticFixture(next: typeof completionDiagnosticStub) { completionDiagnosticStub = next; }
+export function completionRecoveryHandoffCalls() { return handoffCalls; }
+export function fixtureSnapshot() { return snapshot; }
+export function fixtureProjectId() { return projectId; }
+export function fixtureCanvasId() { return canvasId; }
 export const runProductionRealAgent = productionRunRealAgent;
 export function setSharedAssetPublication(options: { source?: string; error?: Error; readError?: Error;
   result?: Record<string, unknown>; current?: boolean; attemptCurrent?: boolean;
@@ -236,7 +261,7 @@ export async function runExecutor(act: (runnerOptions: Parameters<typeof runtime
   snapshot.agent_cli = agentCli; snapshot.agent_runtime = runtime.freezeAgentCliRuntime(runtime.AGENT_CLI_RUNTIME_ADAPTERS[agentCli]);
   snapshot.model_budget = modelBudget; recoveryGuard = undefined; runtimeBudget = undefined;
   snapshot.shared_assets = resources.assets; frozenResourceFiles = resources.files; runtimeControlSkills = "";
-  publication = {}; publishedInputs = []; workspaceReads = 0;
+  publication = {}; publishedInputs = []; workspaceReads = 0; handoffCalls = [];
   events = []; diagnosticRows = []; runnerCalls = 0; bundleCalls = 0; preflight = async () => {}; gate = undefined; scenario = act;
   const token = "offline-capability";
   try { await executeReal(jobId, "audit", { jobId, token, operationIds: operations, env: {

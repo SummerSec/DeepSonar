@@ -4,6 +4,7 @@ import { readJobHumanRequest } from "../job-control/job-human-request.js";
 import { readHumanContinuation } from "../job-control/human-continuation-store.js";
 import { sql } from "../../db.js";
 import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
+import { hasActiveCompletionRecoveryHandoff } from "../job-attempt/recovery.js";
 import { COMPLETION_REPAIR_LIMIT } from "../event-ingestion/completion-receipt.js";
 import { readRepairTokenBudget } from "../event-ingestion/repair-token-budget.js";
 import { listRuntimeHandlers, readRuntimeTerminalState, readRuntimeHumanSubject } from "./registry.js";
@@ -44,8 +45,11 @@ export async function readCompletionExecutionState(db: typeof sql, jobId: string
     const localTerminal = liveAttempt ? readRuntimeTerminalState(jobId, String(attempt.id)) : null;
     const terminalJob = ["failed", "timeout", "cancelled", "orphan", "succeeded"].includes(job.status);
     const terminalHumanOwner=humanRequest&&(!attempt||humanRequest.attempt_id===attempt.id);
+    const recoveryHandoff = job.status === "waiting_human" && Boolean(attempt)
+      && !humanRequest?.current
+      && await hasActiveCompletionRecoveryHandoff(tx, jobId, String(attempt.id));
     const acceptedTerminal = accepted?.type === "human" ? "human" : accepted ? "done"
-      : localTerminal ?? (job.status === "waiting_human" || (terminalJob && terminalHumanOwner) ? "human" : null);
+      : localTerminal ?? ((job.status === "waiting_human" && !recoveryHandoff) || (terminalJob && terminalHumanOwner) ? "human" : null);
     const currentHuman = acceptedTerminal === "human" && (liveAttempt||humanRequest?.current)
       && (humanRequest?.current || localTerminal === "human" || (job.status === "waiting_human" && !humanRequest));
     const subject = humanRequest?.current ? humanRequest.payload.subject
@@ -77,7 +81,7 @@ export async function readCompletionExecutionState(db: typeof sql, jobId: string
       actions.push(platformWait ? "wait_for_platform" : decisionWait ? "wait_for_human" : "inspect_state");
       if (job.status === "waiting_human" && !continuation && !admission?.blocker) actions.push("inspect_state");
     }
-    else if (blocker && ["failed", "timeout", "orphan"].includes(job.status)
+    else if (blocker && (["failed", "timeout", "orphan"].includes(job.status) || recoveryHandoff)
       && blocker !== "repair_budget_exhausted" && !admission?.blocker) actions.push("request_recovery");
     else if (blocker) actions.push("inspect_state");
     return { authority: "scheduler" as const, status: String(job.status), active_attempt_id: liveAttempt ? String(attempt.id) : null,

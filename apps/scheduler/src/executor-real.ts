@@ -5,6 +5,7 @@ import { checkpointManagedSecrets, prepareHumanCheckpointContext, persistHumanWa
 import { taskContractPrompt } from "./task-contract-preflight.js";
 import { prepareCompletionPayload } from "./completion-payload.js";
 import { createCompletionFailureDiagnostics } from "./completion-failure-diagnostic.js";
+import { handoffJobToCompletionRecoveryWait } from "./domains/job-attempt/completion-recovery-handoff.js";
 import { createPiRuntimeRecoveryGuard } from "./pi-runtime-recovery-guard.js";
 import { createSharedAssetPublisher } from "./shared-asset-publish-control.js";
 import { createSharedAssetRequester, createVolumeManagerDeliveryRuntime } from "./shared-asset-request-control.js";
@@ -1946,7 +1947,14 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
   } else if (isFinalAgentRunnerError(result)) {
     throw reconstructAgentRunError(result.error!, result.errorDetails, result.runnerErrorSource);
   }
-  if (!semanticState.done) throw completionDiagnostics.missingCompletionError();
+  if (!semanticState.done) {
+    const platformBlocker = completionDiagnostics.platformCompletionBlocker();
+    if (attemptId && platformBlocker?.status === "needed"
+      && (await handoffJobToCompletionRecoveryWait(sql, { jobId, attemptId, errorMessage: platformBlocker.message })).handedOff) {
+      return;
+    }
+    throw completionDiagnostics.missingCompletionError();
+  }
 
   // Hub 决策在 Agent 结束后落地：避免工具调用后 Agent 尚未收尾时提前派生下一轮。
   const decision = isHub && semanticState.hub

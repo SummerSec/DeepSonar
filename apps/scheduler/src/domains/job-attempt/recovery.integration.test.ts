@@ -1246,6 +1246,136 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
       const mixedRecovery = await recovery.readCompletionRecovery(sql, mixed.jobId, mixed.attemptId);
       assert.equal(mixedRecovery?.status, "needed", "unknown repair usage alongside in-flight request must fail closed into needed recovery");
     });
+
+    await t.test("#1749 platform completion blocker handoff keeps recovery pump alive, reconciles without auto-succeeding, and enforces bounded stop", async () => {
+      const { handoffJobToCompletionRecoveryWait } = await import("./completion-recovery-handoff.js");
+      const { destroyAndSettleCompletionRecoveryHandoffRun } = await import("../../dispatcher-human-wait.js");
+      const { readCompletionExecutionState } = await import("../platform-api/completion-state.js");
+      const { reapOnce } = await import("../../reaper.js");
+
+      // 1. 业务 Job 存在未决未知效果，mark_job_done 返回 409 COMPLETION_EFFECT_UNKNOWN 后会话退出并移交平台阻塞等待态。
+      const f = await setup();
+      const sandboxId = `sandbox-handoff-${randomUUID()}`;
+      await sql`UPDATE jobs SET sandbox_id=${sandboxId} WHERE id=${f.jobId}`;
+      await sql`UPDATE job_attempts SET sandbox_id=${sandboxId} WHERE id=${f.attemptId}`;
+      await sql.begin(async raw => {
+        const db = raw as unknown as Db;
+        await db`SELECT id FROM jobs WHERE id=${f.jobId} FOR UPDATE`;
+        await attempts.beginEffect(db, f.attemptId, {
+          effectId: "agent_run:1",
+          kind: "agent_run",
+          resourceIdentity: { job_id: f.jobId, attempt_id: f.attemptId, sandbox_id: sandboxId },
+        });
+      });
+      await effect(f, "gateway:1", "gateway_model_request", "unknown");
+
+      const token = await api.mintJobCapabilityToken(f.jobId);
+      registered.add(f.jobId);
+      api.registerRuntimeHandler(f.jobId, () => ({ completion_prepared: true }), ["mark_job_done"]);
+      const doneKey = randomUUID();
+      const refused = await app.inject({
+        method: "POST",
+        url: `/control/v1/jobs/${f.jobId}/operations/mark_job_done`,
+        payload: { summary: "Business artifacts and findings already submitted." },
+        headers: { authorization: `Bearer ${token.token}`, "idempotency-key": doneKey, "x-deepsonar-proposal-revision": "0" },
+      });
+      assert.equal(refused.statusCode, 409, refused.body);
+      assert.equal(refused.json().error_code, "COMPLETION_EFFECT_UNKNOWN");
+      const originalReceipt = await completion.readCompletionReceipt(sql, f.jobId, doneKey);
+      assert.equal(originalReceipt?.status, "rejected");
+
+      const handoff = await handoffJobToCompletionRecoveryWait(sql, {
+        jobId: f.jobId,
+        attemptId: f.attemptId,
+        errorMessage: `PLATFORM_COMPLETION_BLOCKED: recovery_ref=${recovery.completionRecoveryIdentity(f.jobId, f.attemptId)}`,
+      });
+      assert.equal(handoff.handedOff, true);
+
+      let destroyedSandbox: string | null = null;
+      const cleaned = await destroyAndSettleCompletionRecoveryHandoffRun(sql, {
+        destroy: async ({ sandboxId: id }) => { destroyedSandbox = id; },
+      }, { jobId: f.jobId, attemptId: f.attemptId, sandboxId });
+      assert.equal(cleaned, true);
+      assert.equal(destroyedSandbox, sandboxId);
+
+      // 核对移交后持久态：waiting_human（无人工请求/无 human 事件）、Attempt 保持 active、agent_run 结清、未知效果保持 unknown。
+      const afterHandoffJob = await readJob(f.jobId);
+      assert.equal(afterHandoffJob.status, "waiting_human");
+      assert.match(String(afterHandoffJob.error), /^PLATFORM_COMPLETION_BLOCKED:/);
+      assert.doesNotMatch(String(afterHandoffJob.error), /AGENT_COMPLETION_UNOBSERVED/);
+      assert.equal(afterHandoffJob.sandbox_id, null);
+      assert.equal(afterHandoffJob.lease_expires_at, null);
+      assert.equal((await sql`SELECT count(*)::int AS n FROM events WHERE job_id=${f.jobId} AND type='human'`)[0].n, 0);
+      assert.equal((await sql`SELECT count(*)::int AS n FROM human_requests WHERE job_id=${f.jobId}`)[0].n, 0);
+      assert.equal((await sql`SELECT status FROM job_attempts WHERE id=${f.attemptId}`)[0].status, "active");
+      const effectsAfterCleanup = await sql`SELECT effect_id,status FROM job_attempt_effects WHERE attempt_id=${f.attemptId} ORDER BY effect_id`;
+      assert.deepEqual(effectsAfterCleanup.map(r => ({ id: r.effect_id, status: r.status })), [
+        { id: "agent_run:1", status: "settled" },
+        { id: "gateway:1", status: "unknown" },
+      ]);
+      const stateWhileBlocked = await readCompletionExecutionState(sql, f.jobId);
+      assert.equal(stateWhileBlocked?.blocker, "effects_require_reconciliation");
+      assert.deepEqual(stateWhileBlocked?.allowed_actions, ["reconcile_effects"]);
+      assert.equal(stateWhileBlocked?.accepted_terminal, null);
+
+      // 2. 恢复泵不把移交态提前关闭为 RECOVERY_ORIGINAL_EXECUTION_CLOSED，并正常唤醒定向恢复 Hub。
+      const firstPump = await pump(f);
+      assert.equal(firstPump.woken, 1, "handoff waiting Job must wake directed recovery Hub instead of closing as RECOVERY_ORIGINAL_EXECUTION_CLOSED");
+      const firstRecovery = (await recovery.readCompletionRecovery(sql, f.jobId, f.attemptId))!;
+      assert.equal(firstRecovery.status, "needed");
+      assert.notEqual(firstRecovery.code, "RECOVERY_ORIGINAL_EXECUTION_CLOSED");
+      const pendingHub = await hubFor(f);
+      assert.equal(await recovery.pendingCompletionRecoveryClaimTarget(sql, pendingHub), f.jobId);
+
+      // 3. 补齐权威已结算账本 -> 恢复泵退休旧 pending Hub 并唤醒新定向 Hub -> 执行 reconcile_effects（不自动 succeeded）。
+      await ledger(f, "gateway:1", "settled");
+      const secondPump = await pump(f);
+      assert.equal(secondPump.woken, 1);
+      const refreshedRecovery = (await recovery.readCompletionRecovery(sql, f.jobId, f.attemptId))!;
+      const { hub, post } = await runHub(f);
+      const decision = decisionFor(refreshedRecovery, "reconcile_effects");
+      const recKey = randomUUID();
+      const accepted = await post({ recovery: decision }, recKey);
+      assert.equal(accepted.statusCode, 200, accepted.body);
+      await finalApply(String(hub.id), decision, recKey);
+
+      const [reconciledEffect] = await sql`SELECT status,settlement_json FROM job_attempt_effects WHERE attempt_id=${f.attemptId} AND effect_id='gateway:1'`;
+      assert.equal(reconciledEffect.status, "settled");
+      assert.equal(reconciledEffect.settlement_json.reconciled_by, "completion-recovery");
+      assert.equal((await readJob(f.jobId)).status, "waiting_human", "reconcile must never auto-transition target Job to succeeded");
+      assert.equal((await recovery.readCompletionRecovery(sql, f.jobId, f.attemptId))?.status, "awaiting_completion");
+      // 原负回执保持不可变。
+      assert.deepEqual(await completion.readCompletionReceipt(sql, f.jobId, doneKey), originalReceipt);
+      // 对账完成后执行态暴露显式恢复准入（request_recovery），且绝不误标为人工请求。
+      const stateAfterReconcile = await readCompletionExecutionState(sql, f.jobId);
+      assert.equal(stateAfterReconcile?.accepted_terminal, null);
+      assert.equal(stateAfterReconcile?.human_wait_kind, null);
+      assert.ok(stateAfterReconcile?.allowed_actions.includes("request_recovery"));
+
+      // 4. 平台移交等待态在到达原冻结 deadline 时，reapOnce 必须有界停止（不会因 waiting_human 永久挂死）。
+      const expiredHandoff = await setup();
+      await effect(expiredHandoff, "gateway:1", "gateway_model_request", "unknown");
+      const expiredState = await observe(expiredHandoff);
+      const expiredHanded = await handoffJobToCompletionRecoveryWait(sql, {
+        jobId: expiredHandoff.jobId,
+        attemptId: expiredHandoff.attemptId,
+        errorMessage: "PLATFORM_COMPLETION_BLOCKED: deadline bound fixture",
+      });
+      assert.equal(expiredHanded.handedOff, true);
+      await sql`UPDATE jobs SET lease_expires_at=NULL WHERE id=${expiredHandoff.jobId}`;
+      await sql`UPDATE projects SET config_json='{"rules":{"hubEnabled":false}}' WHERE id=${expiredHandoff.projectId}`;
+      const clock = t.mock.method(Date, "now", () => Date.parse(expiredState.deadline) + 1);
+      try {
+        const reaped = await reapOnce();
+        assert.ok(reaped.recoveryStops >= 1, "expired handoff wait must be stopped boundedly by recovery pump");
+      } finally {
+        clock.mock.restore();
+      }
+      assert.equal((await readJob(expiredHandoff.jobId)).status, "failed");
+      assert.equal((await readJob(expiredHandoff.jobId)).error, "platform_recovery_deadline");
+      assert.equal((await sql`SELECT status FROM job_attempts WHERE id=${expiredHandoff.attemptId}`)[0].status, "failed");
+      assert.equal((await recovery.readCompletionRecovery(sql, expiredHandoff.jobId, expiredHandoff.attemptId))?.status, "closed");
+    });
   } finally {
     // Every failure path (including CREATE/import/migrate/assertion failures) releases all acquired handles.
     try { await cleanupRuntime?.(); }

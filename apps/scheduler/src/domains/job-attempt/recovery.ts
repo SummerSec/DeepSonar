@@ -164,8 +164,66 @@ export function completionRecoveryFeedback(input: { key: string; revision: numbe
     remaining_budget: { attempts: input.remainingAttempts, wall_time_sec: Math.max(0, input.remainingWallTime),
       ...(input.remainingTokens !== null && input.remainingTokens >= 0 ? { tokens: input.remainingTokens } : {}) },
     current_state_ref: `/control/v1/jobs/${input.state.target_job_id}/operations/mark_job_done?receipt_key=${input.key}`,
-    next_action: `读取 recovery 投影，等待受治理 Hub 对账；不要重放外部效果或把 pending 当未执行。原 Attempt 仍活动且证据改变后，用新 key 与 revision ${input.revision + 1} 重新提交合法 done；旧 key 永远保留原结果。`,
+    next_action: `读取 recovery 投影，等待受治理 Hub 对账；不要重放外部效果或把 pending 当未执行。若原 Attempt 会话仍活动且证据改变，用新 key 与 revision ${input.revision + 1} 重新提交合法 done；若会话已退出，平台保留已产出结果并移交受治理恢复等待，对账完成后须经既有显式恢复准入（新执行代际）重新过完成门；旧 key 永远保留原结果。`,
   };
+}
+
+/**
+ * #1749：核验当前 waiting_human 是否由宿主执行器在平台完成阻塞时移交。
+ * 必须存在同 Job/Attempt/快照绑定的不可变 Scheduler handoff 回执（含 event_dedup），
+ * 且不存在更新的 human 事件或未关闭人工请求，避免与真实人工等待混淆。
+ */
+export async function isCompletionRecoveryHandoffWait(
+  db: typeof sql,
+  jobId: string,
+  attemptId: string,
+  state: Pick<CompletionRecoveryState, "recovery_ref" | "project_id" | "canvas_id" | "snapshot_sha256">,
+): Promise<boolean> {
+  const handoffEventId = completionRecoveryIdentity(jobId, attemptId, "handoff");
+  const [row] = await db`SELECT e.job_seq FROM events e
+    JOIN event_dedup d ON d.event_id=e.event_id AND d.job_id=e.job_id
+    WHERE e.job_id=${jobId} AND e.attempt_id=${attemptId} AND e.event_id=${handoffEventId}
+      AND e.type='control_receipt'
+      AND e.payload_json->>'authority'='scheduler'
+      AND e.payload_json->>'subtype'=${subtype}
+      AND e.payload_json->>'kind'='handoff'
+      AND e.payload_json->>'recovery_ref'=${state.recovery_ref}
+      AND e.payload_json->>'target_job_id'=${jobId}
+      AND e.payload_json->>'target_attempt_id'=${attemptId}
+      AND e.payload_json->>'project_id'=${state.project_id}
+      AND e.payload_json->>'canvas_id' IS NOT DISTINCT FROM ${state.canvas_id}
+      AND e.payload_json->>'snapshot_sha256'=${state.snapshot_sha256}
+      AND NOT EXISTS (
+        SELECT 1 FROM events h
+        WHERE h.job_id=${jobId} AND h.attempt_id=${attemptId} AND h.type='human' AND h.job_seq > e.job_seq
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM human_requests r
+        WHERE r.job_id=${jobId} AND r.status IN ('open', 'answered') AND r.resumed_at IS NULL
+      )`;
+  return Boolean(row);
+}
+
+/** 只读核验某 Job（或其指定 Attempt）是否正处于宿主移交的平台完成恢复等待态。 */
+export async function hasActiveCompletionRecoveryHandoff(
+  db: typeof sql,
+  jobId: string,
+  attemptId?: string | null,
+): Promise<boolean> {
+  let targetAttemptId = attemptId ?? null;
+  if (!targetAttemptId) {
+    const [latest] = await db`SELECT id FROM job_attempts WHERE job_id=${jobId} ORDER BY attempt_no DESC LIMIT 1`;
+    if (!latest?.id) return false;
+    targetAttemptId = String(latest.id);
+  }
+  let state: CompletionRecoveryState | null;
+  try {
+    state = await readCompletionRecovery(db, jobId, targetAttemptId);
+  } catch {
+    return false;
+  }
+  if (!state || state.status === "closed" || state.status === "completion_accepted") return false;
+  return isCompletionRecoveryHandoffWait(db, jobId, targetAttemptId, state);
 }
 
 export async function recordCompletionRecoveryAccepted(db: typeof sql, job: Job, attemptId: string, evidence: CompletionRecoveryEvidence) {
@@ -307,11 +365,16 @@ export async function validateCompletionRecoveryDecision(db: typeof sql, hub: Jo
       AND EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id=j.id AND a.status='active' AND NOT a.cancel_requested)`;
     if (!liveHub) throw new ControlInputError("recovery_inactive", "Stale release requires this Hub's active Attempt, lease and deadline", "recovery");
     const evidence = await readCompletionRecoveryEvidence(db, target, grant.target_attempt_id);
+    const handoffWait = target.status === "waiting_human"
+      && await isCompletionRecoveryHandoffWait(db, grant.target_job_id, grant.target_attempt_id, state);
+    const leaseAlive = handoffWait
+      ? Boolean(target.started_at && Date.parse(state.deadline) > Date.now())
+      : Boolean(target.lease_expires_at && new Date(target.lease_expires_at as string).getTime() > Date.now());
     const stale = state.recovery_revision !== grant.recovery_revision || state.evidence_sha256 !== grant.evidence_sha256
       || evidence.sha256 !== grant.evidence_sha256 || state.status !== "needed"
       || attempt?.status !== "active" || attempt.cancel_requested || !["running", "waiting_human"].includes(String(target.status))
       || controlInputDigest(target.agent_snapshot_json) !== grant.snapshot_sha256 || Date.parse(state.deadline) <= Date.now()
-      || !target.lease_expires_at || new Date(target.lease_expires_at as string).getTime() <= Date.now();
+      || !leaseAlive;
     if (!stale) throw new ControlInputError("recovery_inactive", "The frozen grant is still current; use its authorized recovery action", "recovery");
     return { decision, grant, target, attempt, state, evidence };
   }
@@ -322,12 +385,19 @@ export async function validateCompletionRecoveryDecision(db: typeof sql, hub: Jo
     || !["running", "waiting_human"].includes(String(target.status)) || Date.parse(state.deadline) <= Date.now()) {
     throw new ControlInputError("recovery_inactive", "Recovery cannot revive an exited, cancelled, terminal or expired execution", "recovery");
   }
-  const [lease] = await db`SELECT id FROM jobs WHERE id=${grant.target_job_id} AND lease_expires_at>clock_timestamp()
-    AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second')>clock_timestamp()`;
+  const handoffWait = target.status === "waiting_human"
+    && await isCompletionRecoveryHandoffWait(db, grant.target_job_id, grant.target_attempt_id, state);
+  const [lease] = handoffWait
+    ? await db`SELECT id FROM jobs WHERE id=${grant.target_job_id}
+        AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second')>clock_timestamp()`
+    : await db`SELECT id FROM jobs WHERE id=${grant.target_job_id} AND lease_expires_at>clock_timestamp()
+        AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second')>clock_timestamp()`;
   if (!lease) throw new ControlInputError("recovery_inactive", "Original execution lease or deadline expired", "recovery");
-  const [human] = await db`SELECT payload_json FROM events WHERE job_id=${grant.target_job_id} AND type='human' ORDER BY job_seq DESC LIMIT 1`;
-  if (target.status === "waiting_human" && human?.payload_json?.subject?.type !== "platform_blocker") {
-    throw new ControlInputError("recovery_paused", "A real human decision remains authoritative", "recovery");
+  if (target.status === "waiting_human" && !handoffWait) {
+    const [human] = await db`SELECT payload_json FROM events WHERE job_id=${grant.target_job_id} AND type='human' ORDER BY job_seq DESC LIMIT 1`;
+    if (human?.payload_json?.subject?.type !== "platform_blocker") {
+      throw new ControlInputError("recovery_paused", "A real human decision remains authoritative", "recovery");
+    }
   }
   await assertTargetBinding(db, target);
   await assertTargetBinding(db, hub);
@@ -456,11 +526,18 @@ export async function completionRecoveryCanWake(db: typeof sql, job: Job, reques
     || state.project_id !== target.project_id || state.canvas_id !== target.canvas_id
     || controlInputDigest(target.agent_snapshot_json) !== state.snapshot_sha256 || Date.parse(state.deadline) <= Date.now()
     || !["running", "waiting_human"].includes(String(target.status))) return false;
-  const [lease] = await db`SELECT id FROM jobs WHERE id=${state.target_job_id} AND lease_expires_at>clock_timestamp()
-    AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second')>clock_timestamp()`;
+  const handoffWait = target.status === "waiting_human"
+    && await isCompletionRecoveryHandoffWait(db, state.target_job_id, state.target_attempt_id, state);
+  const [lease] = handoffWait
+    ? await db`SELECT id FROM jobs WHERE id=${state.target_job_id}
+        AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second')>clock_timestamp()`
+    : await db`SELECT id FROM jobs WHERE id=${state.target_job_id} AND lease_expires_at>clock_timestamp()
+        AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second')>clock_timestamp()`;
   if (!lease) return false;
-  const [human] = await db`SELECT payload_json FROM events WHERE job_id=${state.target_job_id} AND type='human' ORDER BY job_seq DESC LIMIT 1`;
-  if (target.status === "waiting_human" && human?.payload_json?.subject?.type !== "platform_blocker") return false;
+  if (target.status === "waiting_human" && !handoffWait) {
+    const [human] = await db`SELECT payload_json FROM events WHERE job_id=${state.target_job_id} AND type='human' ORDER BY job_seq DESC LIMIT 1`;
+    if (human?.payload_json?.subject?.type !== "platform_blocker") return false;
+  }
   const [prior] = await db`SELECT event_id FROM events WHERE job_id=${state.target_job_id}
     AND event_id=${completionRecoveryIdentity(state.target_job_id, state.target_attempt_id, `wake:${state.evidence_sha256}`)}`;
   if (prior) return false;
@@ -551,8 +628,11 @@ export async function pumpCompletionRecoveries(input: {
           || await completionRecoveryVerifyBlocked(tx, String(job.canvas_id), state.target_job_id)) return {};
         let [hub] = await tx`SELECT id FROM jobs WHERE canvas_id=${String(job.canvas_id)} AND id<>${state.target_job_id}
           AND type='hub_reason' AND status IN ('pending','claimed','provisioning','running','waiting_human') LIMIT 1`;
-        // A true human wait never consumes Stop. Platform waits may observe/wake, not close an execution here.
-        if (job.status === "waiting_human") {
+        // A true human wait never consumes Stop. Platform completion-recovery handoff waits
+        // remain governed by bounded stop (stop_requested / deadline / exhausted) so they never hang forever.
+        const handoffWait = job.status === "waiting_human"
+          && await isCompletionRecoveryHandoffWait(tx, state.target_job_id, state.target_attempt_id, state);
+        if (job.status === "waiting_human" && !handoffWait) {
           const [human] = await tx`SELECT payload_json FROM events WHERE job_id=${state.target_job_id} AND type='human' ORDER BY job_seq DESC LIMIT 1`;
           if (human?.payload_json?.subject?.type !== "platform_blocker") return {};
         }
@@ -563,7 +643,8 @@ export async function pumpCompletionRecoveries(input: {
         if (hub) return {}; // Started, unrelated or unproven Hubs retain ownership.
         const exhausted = state.status === "needed" && state.wakes_used >= state.wake_limit;
         const expired = Date.parse(state.deadline) <= Date.now();
-        if (job.status !== "waiting_human" && (state.status === "stop_requested" || expired || exhausted)) {
+        const canStopTarget = job.status !== "waiting_human" || handoffWait;
+        if (canStopTarget && (state.status === "stop_requested" || expired || exhausted)) {
           const reason = state.stop_reason ?? (expired ? "platform_recovery_deadline" : "platform_recovery_exhausted");
           state = await appendState(tx, job, { ...state, status: "stop_requested", code: reason, stop_reason: reason });
           const stopped = await input.stop(tx, job, { recoveryRef: state.recovery_ref, jobId: state.target_job_id, attemptId: state.target_attempt_id, reason });

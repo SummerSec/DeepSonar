@@ -2,8 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { CompletionRecoveryDecision, repairFeedbackFromControlRejection } from "@deepsonar/shared-types";
 import { ControlInputError } from "../../control-input.js";
-import { completionRecoveryFeedback, completionRecoveryIdentity, recoveryGrantForHub, recoveryUsageIsKnown,
-  type CompletionRecoveryEvidence, type CompletionRecoveryState } from "./recovery.js";
+import {
+  completionRecoveryFeedback,
+  completionRecoveryIdentity,
+  pumpCompletionRecoveries,
+  recoveryGrantForHub,
+  recoveryUsageIsKnown,
+  type CompletionRecoveryEvidence,
+  type CompletionRecoveryState,
+} from "./recovery.js";
+import { handoffJobToCompletionRecoveryWait } from "./completion-recovery-handoff.js";
+import { controlInputDigest } from "../event-ingestion/control-receipt.js";
 
 const job = "11111111-1111-4111-8111-111111111111";
 const attempt = "22222222-2222-4222-8222-222222222222";
@@ -95,4 +104,237 @@ test("#1518 active in-flight gateway completion rejection is classified as trans
     statusCode: 409,
   });
   assert.equal(feedback.category, "transient_retryable");
+});
+
+test("#1749 completionRecoveryFeedback 区分活跃会话重提与会话退出后的显式代际恢复边界，handoff 身份独立确定", () => {
+  assert.equal(completionRecoveryIdentity(job, attempt, "handoff"), completionRecoveryIdentity(job, attempt, "handoff"));
+  assert.notEqual(completionRecoveryIdentity(job, attempt, "handoff"), completionRecoveryIdentity(job, attempt));
+  assert.notEqual(completionRecoveryIdentity(job, attempt, "handoff"), completionRecoveryIdentity(job, attempt, "wake:" + sha));
+
+  const state: CompletionRecoveryState = {
+    v: 1, authority: "scheduler", subtype: "completion_recovery", kind: "state",
+    ...grant, recovery_revision: 3, evidence_sha256: sha, target_job_id: job, target_attempt_id: attempt,
+    status: "needed", code: "COMPLETION_EFFECT_UNKNOWN", receipt_ref: project, first_observed_at: "2026-11-03T00:00:00.000Z",
+    deadline: "2026-11-03T01:00:00.000Z", wake_limit: 3, wakes_used: 0, blocking: { unknown: 1, pending: 0 }, effects: [], truncated: false, remaining: 0,
+  };
+  const evidence: CompletionRecoveryEvidence = {
+    sha256: sha, blocking: state.blocking, effects: [],
+    acceptedEffects: [], acceptedTotal: 0, truncated: false, remaining: 0,
+    repairUsageStatus: "known", completionBlockingUnknown: 1, inflightGatewayPending: 0,
+  };
+  const feedback = completionRecoveryFeedback({
+    key: job, revision: 0, repairAttempt: 1, remainingAttempts: 7,
+    state, evidence, remainingTokens: null, remainingWallTime: 600,
+  });
+  assert.match(feedback.next_action!, /原 Attempt 会话仍活动/);
+  assert.match(feedback.next_action!, /新执行代际/);
+  assert.match(feedback.next_action!, /旧 key 永远保留原结果/);
+});
+
+test("#1749 handoffJobToCompletionRecoveryWait 仅在绑定画布且存在有效 needed 恢复根时移交 waiting_human（不伪造人工请求）", async () => {
+  const snapshot = { name: "audit", agent_cli: "pi" };
+  const snapSha = controlInputDigest(snapshot);
+  const recoveryRef = completionRecoveryIdentity(job, attempt);
+  const futureDeadline = new Date(Date.now() + 3600_000).toISOString();
+
+  const makeDb = (opts: { canvasId?: string | null; status?: string; blockingUnknown?: number; deadline?: string } = {}) => {
+    const writes: string[] = [];
+    const tx = Object.assign(
+      (strings: TemplateStringsArray | Record<string, unknown>, ..._values: unknown[]) => {
+        if (!Array.isArray(strings)) return strings;
+        return (async () => {
+        const q = strings.join("?").replace(/\s+/g, " ").trim();
+        if (q.startsWith("SELECT canvas_id, project_id FROM jobs")) {
+          return [{ canvas_id: opts.canvasId === undefined ? "canvas-1749" : opts.canvasId, project_id: project }];
+        }
+        if (q.startsWith("SELECT id FROM canvases")) return [{ id: "canvas-1749" }];
+        if (q.startsWith("SELECT * FROM jobs")) {
+          return [{
+            id: job, project_id: project, canvas_id: "canvas-1749", status: "running",
+            agent_snapshot_json: snapshot, started_at: new Date(), timeout_sec: 3600,
+          }];
+        }
+        if (q.includes("COALESCE(execution_deadline_at")) return [{ id: job }];
+        if (q.startsWith("SELECT id, status, cancel_requested FROM job_attempts")) {
+          return [{ id: attempt, status: "active", cancel_requested: false }];
+        }
+        if (q.startsWith("SELECT 1 FROM events")) return [];
+        if (q.startsWith("SELECT payload_json,job_seq FROM events")) {
+          return [{
+            job_seq: 4,
+            payload_json: {
+              v: 1, authority: "scheduler", subtype: "completion_recovery", kind: "state",
+              recovery_ref: recoveryRef, target_job_id: job, target_attempt_id: attempt,
+              project_id: project, canvas_id: "canvas-1749", snapshot_sha256: snapSha,
+              recovery_revision: 4, evidence_sha256: sha, status: opts.status ?? "needed",
+              code: "COMPLETION_EFFECT_UNKNOWN", receipt_ref: project,
+              first_observed_at: "2026-12-22T09:00:00.000Z", deadline: opts.deadline ?? futureDeadline,
+              wake_limit: 3, wakes_used: 0, blocking: { unknown: opts.blockingUnknown ?? 1, pending: 0 },
+              effects: [], truncated: false, remaining: 0,
+            },
+          }];
+        }
+        if (q.startsWith("SELECT count(*)::int AS count FROM events")) return [{ count: 0 }];
+        if (q.startsWith("SELECT status,cancel_requested FROM job_attempts")) return [{ status: "active", cancel_requested: false }];
+        if (q.includes("AS completion_blocking_unknown")) {
+          return [{ unknown: opts.blockingUnknown ?? 1, completion_blocking_unknown: opts.blockingUnknown ?? 1, pending: 0, inflight_gateway_pending: 0, accepted: 0, effects_sha256: sha }];
+        }
+        if (q.startsWith("SELECT id,effect_kind,status FROM job_attempt_effects")) return [];
+        if (q.startsWith("SELECT id,status FROM job_attempt_effects")) return [];
+        if (q.includes("FROM events") && q.includes("repair_token_limit")) return [];
+        if (q.startsWith("SELECT event_id FROM events WHERE job_id=")) return [];
+        if (q.startsWith("SELECT COALESCE(MAX(job_seq)")) return [{ next: 5 }];
+        if (q.startsWith("INSERT INTO event_dedup") || q.startsWith("INSERT INTO events")) {
+          writes.push(q);
+          return [];
+        }
+        if (q.startsWith("UPDATE jobs SET")) {
+          writes.push(q);
+          return [{ id: job, status: "waiting_human" }];
+        }
+        if (q.startsWith("UPDATE canvas_nodes")) {
+          writes.push(q);
+          return [];
+        }
+        if (q.includes("budget_owner_job_id")) return [{ id: job, budget_owner_job_id: null }];
+        return [];
+        })();
+      },
+      {
+        json: (v: unknown) => v,
+        begin: async <T>(fn: (t: unknown) => Promise<T>) => fn(tx),
+      },
+    );
+    return { db: tx as never, writes };
+  };
+
+  // 无绑定画布不移交（防止无恢复泵可唤醒导致永久挂死）
+  const noCanvas = makeDb({ canvasId: null });
+  assert.deepEqual(await handoffJobToCompletionRecoveryWait(noCanvas.db, {
+    jobId: job, attemptId: attempt, errorMessage: "PLATFORM_COMPLETION_BLOCKED: test",
+  }), { handedOff: false });
+  assert.equal(noCanvas.writes.length, 0);
+
+  // 已过 deadline 不移交
+  const expired = makeDb({ deadline: "2020-01-01T00:00:00.000Z" });
+  assert.deepEqual(await handoffJobToCompletionRecoveryWait(expired.db, {
+    jobId: job, attemptId: attempt, errorMessage: "PLATFORM_COMPLETION_BLOCKED: test",
+  }), { handedOff: false });
+  assert.equal(expired.writes.length, 0);
+
+  // 正常平台阻塞移交：写 handoff 回执并经 lifecycle 转入 waiting_human，绝不创建 human 事件或 human_requests
+  const ok = makeDb();
+  const res = await handoffJobToCompletionRecoveryWait(ok.db, {
+    jobId: job, attemptId: attempt, errorMessage: "PLATFORM_COMPLETION_BLOCKED: test",
+  });
+  assert.equal(res.handedOff, true);
+  assert.ok(ok.writes.some((w) => w.includes("INSERT INTO events") && w.includes("'control_receipt'")));
+  assert.ok(ok.writes.some((w) => w.startsWith("UPDATE jobs SET")));
+  assert.ok(!ok.writes.some((w) => w.includes("human_requests") || w.includes("'human'")));
+});
+
+test("#1749 pumpCompletionRecoveries 对平台移交等待态可唤醒且到达 deadline/额度耗尽时有界停止，真实人工等待仍不触发自动停止", async () => {
+  const snapshot = { name: "audit", agent_cli: "pi" };
+  const snapSha = controlInputDigest(snapshot);
+  const recoveryRef = completionRecoveryIdentity(job, attempt);
+  const runPumpCase = async (opts: { handoff: boolean; deadline: string; wakesUsed?: number; humanSubjectType?: string }) => {
+    let woken = 0;
+    let stoppedReasons: string[] = [];
+    let closedAppended = false;
+    const statePayload = {
+      v: 1, authority: "scheduler", subtype: "completion_recovery", kind: "state",
+      recovery_ref: recoveryRef, target_job_id: job, target_attempt_id: attempt,
+      project_id: project, canvas_id: "canvas-1749", snapshot_sha256: snapSha,
+      recovery_revision: 4, evidence_sha256: sha, status: "needed",
+      code: "COMPLETION_EFFECT_UNKNOWN", receipt_ref: project,
+      first_observed_at: "2026-12-22T09:00:00.000Z", deadline: opts.deadline,
+      wake_limit: 3, wakes_used: opts.wakesUsed ?? 0, blocking: { unknown: 1, pending: 0 },
+      effects: [], truncated: false, remaining: 0,
+    };
+    const tx = Object.assign(
+      async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const q = strings.join("?").replace(/\s+/g, " ").trim();
+        if (q.startsWith("SELECT e.id::text AS cursor")) {
+          return [{ cursor: "10", job_id: job, attempt_id: attempt, canvas_id: "canvas-1749" }];
+        }
+        if (q.startsWith("SELECT id FROM canvases")) return [{ id: "canvas-1749" }];
+        if (q.startsWith("SELECT * FROM jobs")) {
+          return [{
+            id: job, project_id: project, canvas_id: "canvas-1749", status: "waiting_human",
+            agent_snapshot_json: snapshot, started_at: new Date(), timeout_sec: 3600, lease_expires_at: null,
+          }];
+        }
+        if (q.startsWith("SELECT * FROM job_attempts")) {
+          return [{ id: attempt, job_id: job, status: "active", cancel_requested: false }];
+        }
+        if (q.startsWith("SELECT payload_json,job_seq FROM events")) {
+          return [{ job_seq: 4, payload_json: statePayload }];
+        }
+        if (q.startsWith("SELECT count(*)::int AS count FROM events")) {
+          return [{ count: opts.wakesUsed ?? 0 }];
+        }
+        if (q.startsWith("SELECT status,cancel_requested FROM job_attempts")) {
+          return [{ status: "active", cancel_requested: false }];
+        }
+        if (q.includes("AS completion_blocking_unknown")) {
+          return [{ unknown: 1, completion_blocking_unknown: 1, pending: 0, inflight_gateway_pending: 0, accepted: 0, effects_sha256: sha }];
+        }
+        if (q.startsWith("SELECT id,effect_kind,status FROM job_attempt_effects")) return [];
+        if (q.startsWith("SELECT id,status FROM job_attempt_effects")) return [];
+        if (q.includes("repair_token_limit")) return [];
+        if (q.includes("budget_owner_job_id")) return [{ id: job, budget_owner_job_id: null }];
+        if (q.includes("clock_timestamp() AS observed_at")) return [{ observed_at: new Date(), deadline: new Date(opts.deadline) }];
+        if (q.startsWith("SELECT status,target_json,target_json->'convergence'")) {
+          return [{ status: "active", target_json: {}, convergence_json: {} }];
+        }
+        if (q.includes("AS blocked")) return [{ blocked: false }];
+        if (q.includes("type='hub_reason'")) return [];
+        if (q.includes("kind'='handoff'")) return opts.handoff ? [{ job_seq: 5 }] : [];
+        if (q.includes("AND type='human'")) {
+          return opts.humanSubjectType ? [{ payload_json: { subject: { type: opts.humanSubjectType } } }] : [];
+        }
+        if (q.startsWith("SELECT payload_json FROM events WHERE job_id=")) return [];
+        if (q.startsWith("SELECT COALESCE(MAX(job_seq)")) return [{ next: 6 }];
+        if (q.startsWith("INSERT INTO events")) {
+          const payload = values.at(-1) as { status?: string } | undefined;
+          if (payload?.status === "closed") closedAppended = true;
+          return [];
+        }
+        return [];
+      },
+      {
+        json: (v: unknown) => v,
+        begin: async <T>(fn: (t: unknown) => Promise<T>) => fn(tx),
+      },
+    );
+    const result = await pumpCompletionRecoveries({
+      db: tx as never,
+      wake: async () => { woken += 1; return true; },
+      stop: async (_db, targetJob, req) => { stoppedReasons.push(req.reason); return { ...targetJob, status: "failed" }; },
+    });
+    return { result, woken, stoppedReasons, closedAppended };
+  };
+
+  // 1. 移交等待态在有效期内：正常唤醒定向恢复 Hub，不提前关闭为 RECOVERY_ORIGINAL_EXECUTION_CLOSED
+  const liveHandoff = await runPumpCase({ handoff: true, deadline: new Date(Date.now() + 3600_000).toISOString(), wakesUsed: 0 });
+  assert.equal(liveHandoff.woken, 1);
+  assert.deepEqual(liveHandoff.stoppedReasons, []);
+  assert.equal(liveHandoff.closedAppended, false);
+
+  // 2. 移交等待态到达原冻结 deadline：必须按有界规则停止，绝不无限挂死
+  const expiredHandoff = await runPumpCase({ handoff: true, deadline: "2020-01-01T00:00:00.000Z", wakesUsed: 1 });
+  assert.equal(expiredHandoff.woken, 0);
+  assert.deepEqual(expiredHandoff.stoppedReasons, ["platform_recovery_deadline"]);
+  assert.equal(expiredHandoff.closedAppended, true);
+
+  // 3. 移交等待态唤醒额度耗尽：必须按有界规则停止
+  const exhaustedHandoff = await runPumpCase({ handoff: true, deadline: new Date(Date.now() + 3600_000).toISOString(), wakesUsed: 3 });
+  assert.equal(exhaustedHandoff.woken, 0);
+  assert.deepEqual(exhaustedHandoff.stoppedReasons, ["platform_recovery_exhausted"]);
+  assert.equal(exhaustedHandoff.closedAppended, true);
+
+  // 4. 真实人工等待态（无 handoff，human subject 为 finding）：绝不触发自动停止或唤醒
+  const realHuman = await runPumpCase({ handoff: false, deadline: "2020-01-01T00:00:00.000Z", humanSubjectType: "finding" });
+  assert.equal(realHuman.woken, 0);
+  assert.deepEqual(realHuman.stoppedReasons, []);
 });
