@@ -695,7 +695,7 @@ test("并发多个 401 只复核一次 /auth/me；复核遇 5xx 不登出，确�
     const round2 = await Promise.allSettled([
       api.projects(),
       api.jobs(),
-      deliveryAutomationApi.listRules("proj-1"),
+      deliveryAutomationApi.getProjectDeliverySummary("proj-1"),
       surfaceTreeApi.getCoverage("canvas-1"),
     ]);
     assert.ok(round2.every((r) => r.status === "rejected"));
