@@ -1,15 +1,10 @@
 /**
- * Pure presentation labels, filter options, and validation helpers for
- * delivery baseline summary and server-side automation rules UI.
+ * Pure presentation labels, filter options, and helpers for the read-only
+ * delivery baseline summary UI.
  */
 
 import type {
-  AutomationEventType,
-  AutomationReceiptOutcome,
-  AutomationReceiptTriggerKind,
-  AutomationWorkDedupeMode,
   DeliveryBaselineStatus,
-  DeliveryBatchMode,
   DeliveryVerdict,
 } from "@deepsonar/shared-types";
 
@@ -31,38 +26,6 @@ export const DELIVERY_VERDICT_META: Record<DeliveryVerdict, { label: string; ton
   in_progress: { label: "进行中", tone: "info" },
 };
 
-export const RECEIPT_OUTCOME_META: Record<AutomationReceiptOutcome, { label: string; tone: BadgeTone }> = {
-  created: { label: "已建单", tone: "ok" },
-  deduplicated: { label: "去重复用", tone: "info" },
-  skipped: { label: "已跳过", tone: "muted" },
-  blocked: { label: "已阻断", tone: "danger" },
-  missed_slot: { label: "错过槽位", tone: "warn" },
-  failed: { label: "建单失败", tone: "danger" },
-};
-
-export const EVENT_TYPE_LABELS: Record<AutomationEventType, string> = {
-  "shared_asset.version_published": "共享资产发布新版本",
-  "project_task.converged": "任务收敛完成",
-  "project_task.blocked": "任务进入阻塞",
-};
-
-export const TRIGGER_KIND_LABELS: Record<AutomationReceiptTriggerKind, string> = {
-  schedule: "周期触发",
-  event: "事件触发",
-  manual_override: "人工放行",
-};
-
-export const WORK_DEDUPE_LABELS: Record<AutomationWorkDedupeMode, string> = {
-  per_rule: "按规则独立去重",
-  shared_delivery_unit: "跨规则同交付单元去重",
-};
-
-export const BATCH_MODE_LABELS: Record<DeliveryBatchMode, string> = {
-  static: "固定批次号",
-  iso_week: "按周自动生成（ISO 周）",
-  iso_date: "按日自动生成（日期）",
-};
-
 export const CITATION_SOURCE_LABELS: Record<string, string> = {
   report_citation: "定稿报告引用",
   job_shared_asset: "作业冻结挂载",
@@ -82,43 +45,6 @@ export const VERDICT_FILTER_OPTIONS = [
   { value: "not_satisfied", label: "不满足" },
   { value: "needs_human", label: "待人工决定" },
   { value: "in_progress", label: "进行中" },
-] as const;
-
-export const RECEIPT_OUTCOME_OPTIONS = [
-  { value: "created", label: "已建单" },
-  { value: "deduplicated", label: "去重复用" },
-  { value: "skipped", label: "已跳过" },
-  { value: "blocked", label: "已阻断" },
-  { value: "missed_slot", label: "错过槽位" },
-  { value: "failed", label: "建单失败" },
-] as const;
-
-export const CRON_PRESET_OPTIONS = [
-  { value: "0 8 * * *", label: "每天 08:00" },
-  { value: "0 9 * * 1", label: "每周一 09:00" },
-  { value: "0 9 * * 1-5", label: "工作日 09:00" },
-  { value: "0 20 * * 5", label: "每周五 20:00" },
-  { value: "custom", label: "自定义 5 段 Cron" },
-] as const;
-
-export const TIMEZONE_OPTIONS = [
-  { value: "Asia/Shanghai", label: "北京时间（Asia/Shanghai）" },
-  { value: "UTC", label: "协调世界时（UTC）" },
-  { value: "America/New_York", label: "美东时间（America/New_York）" },
-  { value: "Europe/London", label: "伦敦时间（Europe/London）" },
-] as const;
-
-export const EVENT_TYPE_OPTIONS = [
-  { value: "shared_asset.version_published", label: "共享资产发布新版本" },
-  { value: "project_task.converged", label: "任务收敛完成" },
-  { value: "project_task.blocked", label: "任务进入阻塞" },
-] as const;
-
-export const CONTRACT_TEMPLATE_OPTIONS = [
-  { value: "engineering", label: "工程任务" },
-  { value: "whitebox", label: "白盒审查" },
-  { value: "graybox", label: "灰盒验证" },
-  { value: "blackbox", label: "黑盒验证" },
 ] as const;
 
 export function formatShortTimestamp(iso: string | null | undefined): string {

@@ -1,4 +1,4 @@
-/* Delivery baseline summary & server-side automation rules UI styles.
+/* Read-only delivery baseline summary UI styles.
  * Adheres to docs/UI_DESIGN_SPEC.md: single-surface glass, theme tokens only,
  * tabular numerals, zero nested cards, full light/dark and reduced-motion parity. */
 
@@ -289,27 +289,13 @@
   font-size: 12px;
 }
 
-.da-form-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 14px;
-}
-
-.da-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-
 .da-field-label {
   font-size: 12px;
   font-weight: 500;
   color: var(--muted);
 }
 
-.da-input,
-.da-textarea {
+.da-input {
   width: 100%;
   border-radius: 12px;
   border: 1px solid var(--line);
@@ -322,54 +308,9 @@
   transition: border-color 140ms var(--ease-decel);
 }
 
-.da-input:focus-visible,
-.da-textarea:focus-visible {
+.da-input:focus-visible {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 28%, transparent);
-}
-
-.da-checkbox-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  border: 1px solid var(--line);
-  background: var(--surface-tint);
-  cursor: pointer;
-}
-
-.da-checkbox-input {
-  width: 16px;
-  height: 16px;
-  margin-top: 2px;
-  flex-shrink: 0;
-  accent-color: var(--accent);
-}
-
-.da-checkbox-text {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  font-size: 13px;
-  color: var(--text);
-}
-
-.da-checkbox-hint {
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.da-inline-trigger {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  margin-top: 6px;
-  padding: 12px 14px;
-  border-radius: 14px;
-  border: 1px solid var(--line-strong);
-  background: var(--surface-tint);
 }
 
 .da-link-btn {
@@ -400,11 +341,6 @@
   outline-offset: 2px;
 }
 
-.da-link-btn[data-tone="danger"] {
-  color: var(--toast-error-fg);
-  border-color: var(--toast-error-border);
-}
-
 html[data-color-scheme="light"] .da-badge[data-tone="accent"] {
   color: var(--accent-deep);
 }
@@ -429,7 +365,6 @@ html[data-color-scheme="light"] .da-badge[data-tone="info"] {
 @media (prefers-reduced-motion: reduce) {
   .da-row,
   .da-input,
-  .da-textarea,
   .da-link-btn {
     transition: none;
   }

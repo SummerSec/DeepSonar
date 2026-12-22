@@ -6,7 +6,6 @@ import {
   RotateCw,
   ShieldAlert,
   TriangleAlert,
-  Workflow,
 } from "kubai-icons-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
@@ -385,10 +384,6 @@ export function ProjectDeliverySummaryPanel({ projectId }: ProjectDeliverySummar
             </p>
           </div>
           <div className="da-actions-row">
-            <Link to={`/projects/${projectId}/tasks?view=automation`} className="da-link-btn">
-              <Workflow size={14} trigger="auto" />
-              管理自动触发规则
-            </Link>
             <button
               type="button"
               className="da-link-btn"
@@ -408,14 +403,14 @@ export function ProjectDeliverySummaryPanel({ projectId }: ProjectDeliverySummar
               hint={
                 hasFilters
                   ? "清空筛选条件可查看本项目全部交付核对记录。"
-                  : "创建带基线契约的任务或配置自动触发规则后，这里会汇总本期材料核对与验收状态。"
+                  : "创建带基线契约的任务后，这里会汇总本期材料核对与验收状态。"
               }
               action={
                 hasFilters ? (
                   <SecondaryButton onClick={clearFilters}>清空筛选</SecondaryButton>
                 ) : (
-                  <Link to={`/projects/${projectId}/tasks?view=automation`} className="da-link-btn">
-                    配置自动触发规则
+                  <Link to={`/projects/${projectId}/tasks`} className="da-link-btn">
+                    前往任务工作台
                   </Link>
                 )
               }

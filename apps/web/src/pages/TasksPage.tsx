@@ -34,7 +34,6 @@ import { DISPOSITION_OPTIONS, EmptyState, FilterSelect, PageHeader, PageSkeleton
 import { TaskEnvironmentFields } from "./TaskEnvironmentFields.js";
 import { TaskListCard } from "./TaskListCard";
 import { useProjectDefault } from "./use-project-default.js";
-import { ProjectAutomationPanel } from "../components/delivery-automation/ProjectAutomationPanel";
 
 type Filter = "" | "active" | "findings" | "archived" | "knowledge_history";
 /** 立即开始，或指定墙钟时间（按浏览器本地时区选择，提交为 ISO UTC）。 */
@@ -517,13 +516,6 @@ export function TasksPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const activeView = searchParams.get("view") === "automation" ? "automation" : "tasks";
-  const setActiveView = (nextView: "tasks" | "automation") => {
-    const next = new URLSearchParams(searchParams);
-    if (nextView === "automation") next.set("view", "automation");
-    else next.delete("view");
-    setSearchParams(next, { replace: true });
-  };
   const initialSeedIds = useMemo(
     () => parseComposeSeedQuery(searchParams.get("compose")),
     [searchParams],
@@ -723,55 +715,38 @@ export function TasksPage() {
       <PageHeader
         title="任务工作台"
         actions={
-          activeView === "tasks" ? (
-            <>
-              <FilterSelect value={filter} onChange={(value) => setFilter(value as Filter)} placeholder="全部任务" options={[{ value: "active", label: "正在推进" }, { value: "findings", label: "已有发现" }, { value: "knowledge_history", label: "知识整理历史" }, { value: "archived", label: "已归档" }]} />
-              {project?.status === "active" && <PrimaryButton onClick={() => setCreating(true)}><Plus size={15} weight="bold" />下达任务</PrimaryButton>}
-            </>
-          ) : undefined
+          <>
+            <FilterSelect value={filter} onChange={(value) => setFilter(value as Filter)} placeholder="全部任务" options={[{ value: "active", label: "正在推进" }, { value: "findings", label: "已有发现" }, { value: "knowledge_history", label: "知识整理历史" }, { value: "archived", label: "已归档" }]} />
+            {project?.status === "active" && <PrimaryButton onClick={() => setCreating(true)}><Plus size={15} weight="bold" />下达任务</PrimaryButton>}
+          </>
         }
       />
 
-      <nav className="ds-segmented mb-5 max-w-full overflow-x-auto [scrollbar-width:none]" role="tablist" aria-label="任务工作台分区">
-        <button type="button" role="tab" aria-selected={activeView === "tasks"} onClick={() => setActiveView("tasks")} className="ds-segmented-btn">
-          任务列表
-        </button>
-        <button type="button" role="tab" aria-selected={activeView === "automation"} onClick={() => setActiveView("automation")} className="ds-segmented-btn">
-          自动触发规则
-        </button>
-      </nav>
+      {hasData && <div role="group" aria-label="任务列表统计" className="mb-5 flex flex-wrap gap-2"><span className="rounded-full bg-white/[.025] px-3 py-2 font-mono text-[9px] text-zinc-600 ring-1 ring-white/[.045]"><strong className="mr-2 text-zinc-300">{visibleCount}</strong>{listLabel}</span><span className="rounded-full bg-run-400/[.055] px-3 py-2 font-mono text-[9px] text-run-400 ring-1 ring-run-400/10"><strong className="mr-2">{activeCount}</strong>正在推进</span><span className="rounded-full bg-high-500/[.055] px-3 py-2 font-mono text-[9px] text-high-500 ring-1 ring-high-500/10"><strong className="mr-2">{findingCount}</strong>风险发现</span></div>}
+      {error && <div role="alert" className="mb-4 rounded-2xl bg-red-950/20 px-4 py-3 text-[12px] text-red-300 ring-1 ring-red-500/20">{error}</div>}
+      <FeedbackNotice message={message} kind={kind} onDismiss={clear} />
+      {creating && <NewTaskForm projectId={projectId} initialSeedIds={initialSeedIds} initialChainMode={initialChainMode} initialAssetInputs={initialAssetInputs} flash={flash} onCancel={() => { setCreating(false); setSearchParams({}, { replace: true }); }} onDone={(canvasId) => navigate(`/projects/${projectId}/tasks/${canvasId}`)} />}
 
-      {activeView === "automation" ? (
-        <ProjectAutomationPanel projectId={projectId} projectActive={project?.status === "active"} />
-      ) : (
-        <>
-          {hasData && <div role="group" aria-label="任务列表统计" className="mb-5 flex flex-wrap gap-2"><span className="rounded-full bg-white/[.025] px-3 py-2 font-mono text-[9px] text-zinc-600 ring-1 ring-white/[.045]"><strong className="mr-2 text-zinc-300">{visibleCount}</strong>{listLabel}</span><span className="rounded-full bg-run-400/[.055] px-3 py-2 font-mono text-[9px] text-run-400 ring-1 ring-run-400/10"><strong className="mr-2">{activeCount}</strong>正在推进</span><span className="rounded-full bg-high-500/[.055] px-3 py-2 font-mono text-[9px] text-high-500 ring-1 ring-high-500/10"><strong className="mr-2">{findingCount}</strong>风险发现</span></div>}
-          {error && <div role="alert" className="mb-4 rounded-2xl bg-red-950/20 px-4 py-3 text-[12px] text-red-300 ring-1 ring-red-500/20">{error}</div>}
-          <FeedbackNotice message={message} kind={kind} onDismiss={clear} />
-          {creating && <NewTaskForm projectId={projectId} initialSeedIds={initialSeedIds} initialChainMode={initialChainMode} initialAssetInputs={initialAssetInputs} flash={flash} onCancel={() => { setCreating(false); setSearchParams({}, { replace: true }); }} onDone={(canvasId) => navigate(`/projects/${projectId}/tasks/${canvasId}`)} />}
-
-          {loading ? <div role="status" aria-label="正在加载任务列表"><PageSkeleton rows={3} /></div> : !hasData ? null : filtered.length === 0 ? <EmptyState title={listStatus === "knowledge_history" ? "暂无知识整理历史" : canvases.length ? "没有匹配当前筛选的任务" : "下达第一项任务"} hint={canvases.length || listStatus === "knowledge_history" ? "切换筛选条件查看其它任务。" : "新建任务后将在这里展示进度与发现。"} action={!canvases.length && project?.status === "active" && listStatus === "active" && <PrimaryButton onClick={() => setCreating(true)}>下达任务</PrimaryButton>} /> : (
-            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-3">
-              {filtered.map((canvas, index) => (
-                <TaskListCard
-                  key={canvas.id}
-                  projectId={projectId}
-                  canvas={canvas}
-                  index={index}
-                  clock={clock}
-                  onToggleExecution={(item, paused) => void handleToggleExecution(item, paused)}
-                  onCancelLastJob={(jobId) => void handleCancelLastJob(jobId)}
-                  onStartNow={(id) => void handleStartNow(id)}
-                  onResume={(id) => void handleResume(id)}
-                  onRetry={(item, isCompose) => void handleRetry(item, isCompose)}
-                  onArchive={(id) => void handleArchive(id)}
-                  onUnarchive={(id) => void handleUnarchive(id)}
-                  onDelete={(item) => void handleDelete(item)}
-                />
-              ))}
-            </div>
-          )}
-        </>
+      {loading ? <div role="status" aria-label="正在加载任务列表"><PageSkeleton rows={3} /></div> : !hasData ? null : filtered.length === 0 ? <EmptyState title={listStatus === "knowledge_history" ? "暂无知识整理历史" : canvases.length ? "没有匹配当前筛选的任务" : "下达第一项任务"} hint={canvases.length || listStatus === "knowledge_history" ? "切换筛选条件查看其它任务。" : "新建任务后将在这里展示进度与发现。"} action={!canvases.length && project?.status === "active" && listStatus === "active" && <PrimaryButton onClick={() => setCreating(true)}>下达任务</PrimaryButton>} /> : (
+        <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-3">
+          {filtered.map((canvas, index) => (
+            <TaskListCard
+              key={canvas.id}
+              projectId={projectId}
+              canvas={canvas}
+              index={index}
+              clock={clock}
+              onToggleExecution={(item, paused) => void handleToggleExecution(item, paused)}
+              onCancelLastJob={(jobId) => void handleCancelLastJob(jobId)}
+              onStartNow={(id) => void handleStartNow(id)}
+              onResume={(id) => void handleResume(id)}
+              onRetry={(item, isCompose) => void handleRetry(item, isCompose)}
+              onArchive={(id) => void handleArchive(id)}
+              onUnarchive={(id) => void handleUnarchive(id)}
+              onDelete={(item) => void handleDelete(item)}
+            />
+          ))}
+        </div>
       )}
     </div>
   );

@@ -96,6 +96,8 @@ test("task lists and counters belong to the selected project and status through 
       canvas("常用任务 B", 0),
     ]));
     assert.match(text(), /常用任务 A/);
+    assert.doesNotMatch(text(), /自动触发规则/);
+    assert.equal(container.querySelector('[role="tablist"][aria-label="任务工作台分区"]'), null);
     assert.deepEqual(counters(), ["2", "1", "7"]);
 
     await select("知识整理历史");
