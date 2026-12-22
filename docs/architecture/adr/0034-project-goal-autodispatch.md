@@ -25,7 +25,7 @@
 1. **零用户规则配置（NFR-UX-001）**：用户只维护项目目标与自动推进开关（填写目标后默认开启，随时可一键暂停），不得要求用户填写 Cron、事件过滤、模板变量、去重键或串联深度。
 2. **单项目自治与目标多轮演进**：补位严格限定在单项目范围内，不引入跨项目大模型调度器。项目目标必须支持中途修改（递增 `goal_revision`，刷新状态指纹，不中断在途任务、不改写冻结快照）与多轮连续推进（一轮目标达标或休眠后，输入新目标开启 `round + 1` 并清零本轮无进展计数，同时保留历史轮次与任务结果供只读复用）。
 3. **可信内核提案闭环（CON-001 / CON-004 / FR-CTRL-001）**：补位决策必须作为受治理的只读系统 Job 运行，通过短期 Job Token 调用 Control API 提案，非法提案返回 `RepairFeedback` 同会话修正；实际建单必须由 Scheduler 内核在单一事务内复核目标授权（[ADR 0011](0011-trusted-target-authorization.md)）、准入镜像摘要、项目默认环境与并发配额后原子提交。
-4. **单次派发粒度可配置，默认 `1` 个**：在项目策略与全局规则护栏中提供单次补位上限配置项（2026-12-22 提议默认值：`1`；有效上限受项目剩余空闲并发槽位与内核硬上限双重约束），不在任务页「项目目标条」首屏堆叠配置控件。
+4. **单次派发粒度随目标交互按需微调，默认 `1` 个**：在设定目标、修改目标或开启新一轮目标的就地编辑底栏提供轻量「单次补位」步进器（2026-12-22 提议默认值：`1`；有效上限受项目剩余空闲并发槽位与内核硬上限双重约束）。用户不修改则直接保存推进，不在项目设置页或全局规则页新增独立配置项，也不附冗长说明。
 5. **不向后兼容与只读摘要保留（CON-002 / CON-003）**：新机制落地时，在唯一基线 [`database/schema.sql`](../../../database/schema.sql) 同步删除旧手工规则表（`project_automation_rules`、`project_automation_receipts`、`project_automation_events`）及对应后端路由、定时循环与 Zod 契约；`GET /projects/:id/delivery-summary`、`GET /delivery-summary` 与前端只读交付核对面板保持独立保留。
 
 ### 2. 全部任务状态与槽位触发映射
@@ -67,15 +67,14 @@
 落地时直接更新 [`database/schema.sql`](../../../database/schema.sql) 并递增 `SCHEMA_VERSION`（[ADR 0002](0002-schema-baseline.md)），不写增量 migration：
 
 1. **`project_goal_rounds`（项目目标轮次与当前修订）**：
-   - 定列：`id`（UUID）、`project_id`（外键 `projects(id) ON DELETE CASCADE`）、`round_number`（正整数，`UNIQUE (project_id, round_number)`）、`revision`（正整数，每次编辑目标递增）、`goal_text`（非空目标文本）、`status`（`active` / `paused` / `achieved` / `superseded`）、`autopilot_enabled`（布尔，新建目标默认 `true`）、`sleep_reason_code`（可空：`goal_achieved` / `waiting_human` / `platform_blocked` / `no_progress_halted` / `user_paused`）、`sleep_reason_detail`（可空中文说明）、`sleep_state_fingerprint`（可空，记录进入休眠时的指纹）、`consecutive_no_progress`（整数，切轮或改目标时重置为 `0`）、`created_by`、`updated_by`、`created_at`、`updated_at`。
+   - 定列：`id`（UUID）、`project_id`（外键 `projects(id) ON DELETE CASCADE`）、`round_number`（正整数，`UNIQUE (project_id, round_number)`）、`revision`（正整数，每次编辑目标递增）、`goal_text`（非空目标文本）、`max_dispatch_per_wake`（整数，2026-12-22 提议默认值 `1`，区间 `1..5`，随目标设定/修改一并保存且运行时始终钳位至 `free_slots`）、`status`（`active` / `paused` / `achieved` / `superseded`）、`autopilot_enabled`（布尔，新建目标默认 `true`）、`sleep_reason_code`（可空：`goal_achieved` / `waiting_human` / `platform_blocked` / `no_progress_halted` / `user_paused`）、`sleep_reason_detail`（可空中文说明）、`sleep_state_fingerprint`（可空，记录进入休眠时的指纹）、`consecutive_no_progress`（整数，切轮或改目标时重置为 `0`）、`created_by`、`updated_by`、`created_at`、`updated_at`。
    - 约束：部分唯一索引保证每个项目最多存在 `1` 条 `status IN ('active', 'paused')` 的当前轮次。
 2. **`project_goal_revisions`（不可变目标修订历史）**：
-   - 定列：`id`、`project_id`、`goal_round_id`、`revision`、`goal_text`、`changed_by`、`created_at`，保留每次中途修改记录（CON-009），不覆盖历史快照。
+   - 定列：`id`、`project_id`、`goal_round_id`、`revision`、`goal_text`、`max_dispatch_per_wake`、`changed_by`、`created_at`，保留每次中途修改记录（CON-009），不覆盖历史快照。
 3. **`project_autodispatch_decisions`（不可变补位决策与触发审计）**：
    - 定列：`id`、`project_id`、`goal_round_id`、`goal_revision`、`trigger_signal`（`task_completed` / `task_failed` / `task_idle` / `task_blocked` / `project_idle` / `goal_updated` / `human_replied` / `asset_published` / `platform_recovered`）、`trigger_canvas_id`（可空）、`state_fingerprint`、`decision_job_id`（关联系统补位 Job，可空：内核熔断或休眠跳过不建 Job）、`outcome`（`dispatched` / `slept` / `suspended_platform` / `skipped_no_change` / `rejected_preflight` / `failed`）、`reason_code`、`reason_detail`、`dispatched_canvas_ids`（`text[]`）、`created_at`。
    - 同时保留在 `canvases` 上记录 `trigger_source = 'goal_autodispatch'` 与决策外键溯源，方便任务卡片展示轻量「自动补位」标识与跳转。
-4. **单次补位粒度配置**：写入现有项目规则 `projects.config_json.rules.maxAutodispatchPerWake` 与全局规则 `global_settings.rules_json.maxAutodispatchPerWake`（2026-12-22 提议默认值：`1`，整数区间 `1..5` 且运行时始终钳位至 `free_slots`），不新增独立配置表。
-5. **删除旧规则结构**：在同次 schema 递增中移除 `project_automation_rules`、`project_automation_receipts`、`project_automation_events` 表及关联索引/触发器；清理 `canvases` 上仅服务旧规则循环链的冗余列（如 `automation_root_trigger_id` / `automation_ancestor_rule_ids`）。
+4. **删除旧规则结构**：在同次 schema 递增中移除 `project_automation_rules`、`project_automation_receipts`、`project_automation_events` 表及关联索引/触发器；清理 `canvases` 上仅服务旧规则循环链的冗余列（如 `automation_root_trigger_id` / `automation_ancestor_rule_ids`）。不向 `projects.config_json.rules` 或 `global_settings.rules_json` 新增补位配置项。
 
 ### 5. 受治理 Control API 与管理接口
 
@@ -86,8 +85,8 @@
      - `enter_idle_sleep`：提交结构化休眠分类（`goal_achieved` / `waiting_human` / `insufficient_inputs`）与可核实依据；内核写入当前 `state_fingerprint` 与休眠原因，后续指纹不变时零模型调用。
 2. **项目管理 HTTP API（沿用既有 `project-scope.ts` 鉴权）**：
    - `GET /projects/:id/goal-autopilot`（`tasks:read`）：返回当前目标轮次、实时槽位与三态计数（运行中 / 阻塞等待人工 / 空闲）、最新一条补位动态及最近决策记录（分页）。
-   - `PUT /projects/:id/goal-autopilot/goal`（`tasks:write`）：首次设定目标（默认开启自动推进）或修改当前轮次目标（递增 `revision` 并立即唤醒补位）。
-   - `POST /projects/:id/goal-autopilot/rounds`（`tasks:write`）：在当前轮次达成或结束后开启新一轮目标（`round + 1`，默认开启自动推进，清零本轮无进展计数）。
+   - `PUT /projects/:id/goal-autopilot/goal`（`tasks:write`）：首次设定目标（默认开启自动推进）或修改当前轮次目标（递增 `revision` 并立即唤醒补位）；接受可选 `max_dispatch_per_wake`（新建省略默认 `1`，修改省略沿用原值）。
+   - `POST /projects/:id/goal-autopilot/rounds`（`tasks:write`）：在当前轮次达成或结束后开启新一轮目标（`round + 1`，默认开启自动推进，清零本轮无进展计数）；接受可选 `max_dispatch_per_wake`（省略默认 `1`）。
    - `PATCH /projects/:id/goal-autopilot/state`（`tasks:write`）：人工暂停（`paused`）或继续（`active`）；支持显式「立即重新检查一次」（人工唤醒，不受同指纹休眠阻挡，仍受平台熔断与并发配额约束）。
    - 同步移除原 `GET/POST/PATCH/DELETE /projects/:id/automation-rules`、`/trigger` 与 `/automation-receipts` 路由及 OpenAPI 定义；`GET /projects/:id/delivery-summary` 与 `GET /delivery-summary` 保留。
 
@@ -99,7 +98,7 @@
 
 - 落点：[`TasksPage.tsx`](../../../apps/web/src/pages/TasksPage.tsx) 顶部，位于 `PageHeader`（标题「任务工作台」与筛选/「下达任务」）正下方、任务卡片网格上方。
 - 容器：复用单一 `.ds-surface` 磨砂玻璃表面，禁止卡片套卡片、禁止大段操作说明书或英文眉题。
-- 配置收口：单次补位上限（2026-12-22 提议默认 `1`）仅放在现有 [`SettingsPanel.tsx`](../../../apps/web/src/SettingsPanel.tsx) 的「执行边界与护栏」区域（项目覆盖 / 全局默认），不出现在任务页首屏。
+- 配置收口：单次补位数量（2026-12-22 提议默认 `1`）仅以内联步进器（`单次补位 − 1 +`）随「设定目标 / 修改目标 / 开启下一轮目标」编辑交互出现，不修改即直接保存推进；不放进项目设置页，也不展示长段说明文案。
 
 #### 6.2 六种状态视觉与操作矩阵
 
@@ -114,7 +113,7 @@
 
 #### 6.3 就地交互、焦点守卫与动效要求
 
-1. **就地编辑与开新轮**：点击「修改目标」或「开启下一轮目标」时，在同一 `.ds-surface` 内就地展开多行输入框与「保存并继续推进 / 取消」（或「开启第 N+1 轮 / 取消」），保留页面滚动位置与任务列表上下文，不弹全屏遮罩、不跳转路由。
+1. **就地编辑与开新轮**：点击「修改目标」或「开启下一轮目标」时，在同一 `.ds-surface` 内就地展开多行输入框、轻量「单次补位」步进器（修改目标时预填当前值、开启新轮次默认 `1`，不调整则直接提交）与「保存并继续推进 / 取消」（或「开启第 N+1 轮 / 取消」），保留页面滚动位置与任务列表上下文，不弹全屏遮罩、不跳转路由。
 2. **后台刷新焦点守卫**：任务页 5 秒轮询同步槽位与补位状态时，若用户正在编辑目标草稿或展开「记录」抽屉，绝不得清空输入、收起折叠区或抢走键盘焦点。
 3. **按需展开「记录」**：默认收起；点击「记录 ▾」就地展开两个轻分区——「最近补位决策」（触发信号标签、决策结果、理由、派发任务链接、时间）与「历史目标轮次」（轮次号、目标文本、终态）。
 4. **任务卡片轻量微标**：`TaskListCard` 仅对 `trigger_source === 'goal_autodispatch'` 的任务追加一枚克制的「自动补位」标签，保留原有卡片布局、排序与全部操作。
@@ -125,14 +124,14 @@
 按 [工程规范 §1.1](../11-engineering-specs.md#11-注意力成本评审830) 核对：
 
 - **减少的人工负担**：彻底消除规则配置（16 个字段、Cron、事件过滤、变量模板与去重模式），减少用户在任务完成、阻塞或空闲时手动守候与反复点击「下达任务」的切换负担。
-- **新增成本与控制**：新增项目目标文本（填目标即默认开启，零额外开关步骤）与一个折叠在既有设置页的「单次补位上限」数字项；无新增一级导航、无新增常驻浮窗、无轮询重复告警。
+- **新增成本与控制**：新增项目目标文本（填目标即默认开启，零额外开关步骤）与目标编辑交互内联的「单次补位」步进器（默认 `1`，不改直接保存推进）；零新增设置页字段、无新增一级导航、无新增常驻浮窗、无轮询重复告警。
 - **风险与不隐瞒边界**：平台受阻、等待人工与连续无进展停机分别显式呈现原因与依据；自动补位不绕过任何既有目标授权、镜像准入与预算门禁；真实模型探索效率与召回收益在独立基准实测前保持 `unknown`。
 
 ### 7. 分阶段最小端到端实施切片
 
 1. **Slice 1（契约、Schema 与旧规则后端清理）**：在 `@deepsonar/shared-types` 定义目标轮次、状态映射、Control API 提案与管理接口契约；更新 [`database/schema.sql`](../../../database/schema.sql) 与 `SCHEMA_VERSION`，新增 3 张目标自动补位表并彻底删除旧手工规则表与后端路由/worker（保留 `delivery-summary`）；通过受控 `pnpm db:rebuild`、schema 门禁与单测。
 2. **Slice 2（内核触发、槽位口径与受治理补位 Job）**：实现 10 态槽位计算（排除纯 `waiting_human`）、3 类内置信号 + 平台共同阻塞熔断 + 状态指纹休眠 + 单项目串行锁 + 系统补位角色与 `propose_next_tasks` / `enter_idle_sleep` Control API（含 `RepairFeedback` 闭环与事务回滚集成测试）。
-3. **Slice 3（前端「项目目标条」与设置项接入）**：实现任务页「项目目标条」6 态、就地编辑、多轮切换、记录折叠、`TaskListCard` 微标及设置页「单次补位上限」；补齐 DOM 回归与真实浏览器明暗/375px/`prefers-reduced-motion` 实测；同步更新 `DESIGN.md`、`01-system-specification.md`、`traceability.md` 与 `docs/DELIVERY_AUTOMATION.md` 为 as-built。
+3. **Slice 3（前端「项目目标条」接入）**：实现任务页「项目目标条」6 态、就地编辑（含内联「单次补位」步进器）、多轮切换、记录折叠与 `TaskListCard` 微标；补齐 DOM 回归与真实浏览器明暗/375px/`prefers-reduced-motion` 实测；同步更新 `DESIGN.md`、`01-system-specification.md`、`traceability.md` 与 `docs/DELIVERY_AUTOMATION.md` 为 as-built。
 
 ## 状态
 
