@@ -1,5 +1,52 @@
 ## [Unreleased]
 
+## [0.8.14] - 2026-12-23
+
+### 新增
+
+- **全部 Agent 控制面接口返回下一步动作 `note`，知识/技能读取附带 `feedback_hint`（#1774、#1776）**。
+  - 所有 Job-scoped Control API 接口（`/capabilities`、`/agent/capabilities_list`、`GET/POST /operations/:operationId` 含延后回执与知识回执及全部 4xx/5xx 拒绝响应，以及 `/openapi.json` 的 `x-deepsonar-note`）统一返回顶层字符串字段 `note`，基于当前操作、冻结授权清单与返回结果提示下一步动作（含 `repair.next_action` 时保持一致，图查询在字节预算计算前拼入 `note` 以确保字节口径精确），绝不回显模型自由输入或凭据、不扩大权限。
+  - `read_project_knowledge`（含迁移窗口只读别名 `read_project_memory`）与 `pull_skill` 在当前 Job 已授权 `record_knowledge_feedback` 时，在 `usage_ref` 旁附带非阻塞结构化 `feedback_hint`（未授权 Job 省略），提示实际采用并具备可核对证据后的评价格式与边界。
+- **项目任务、报告与风险支持日期范围筛选（#1747、#1748）**。
+  - 为 `GET /projects/:id/canvases`（按画布创建时间）、`GET /findings` 与 `GET /projects/:id/findings/summary`（按首次发现时间 `f.created_at`，保持全项目基数 `project_total` 不变）以及 `GET /projects/:id/reports`（按成功报告 `summary_json.generated_at`，历史日期视图跳过当前过时判断并按生成时间倒序排列）新增成对 UTC 毫秒级查询参数 `time_from`（含）与 `time_before`（不含），缺一端、格式错误或倒序返回 400。
+- **项目目标自动补位透出实时评估运行态与最近执行结果（#1784）**。
+  - `GET /projects/:id/goal-autopilot` 同步返回在途 `goal_dispatcher` 的实时运行阶段、耗时锚点与最新进度事件（`in_flight_decision_job`）、最近调度运行摘要（`latest_decision_job`）以及决策关联的真实任务标题与执行状态（`dispatched_tasks`、`decision_job_status`），替代旧单字段 `in_flight_decision_job_id`。
+- **Finding 详情支持一键复制交接摘要与剪贴板失败就地降级（#1775、#1787）**。
+  - 在 Finding 详情头部原复制完整 ID 入口旁新增「复制交接摘要」（保留原有复制 ID 行为不变、无弹窗确认或额外配置），仅基于当前已授权加载详情按「已知什么 / 依据是什么 / 还有什么未确认」输出脱敏可追溯 Markdown；明确区分已纳入验证追踪的合格运行实测、仅见测试来源 Fact、仅有源码/静态分析与证据冲突，排除不可读 Fact，未记录的环境/版本/修订版一律标为「未记录」不自行补全，剥离链接临时授权参数、凭据与长代码块；剪贴板失败时就地展开全选只读降级区展示同一份文本并防止异步复制切换竞态。
+
+### 变更
+
+- **同步 `v0.8.13` 随附的运行镜像清单与平台镜像摘要**（`109f13809`）。
+
+### 修复
+
+- **修复容器化 Scheduler 缺少宿主机卷根路径解析器时的共享资产按需发布与对账失败（#1773、#1779）**。
+  - `DockerSharedAssetsVolumeManager.publishOnDemand()` 与 `reconcileOnDemand()` 在未注入 `volumeRootResolver` 时改经同一不可变 helper 镜像创建单卷隔离操作容器（`--pull=never --network none --cap-drop ALL --security-opt no-new-privileges --read-only`，仅附加单卷最小能力：`publish` 附 `DAC_OVERRIDE` / `FOWNER`，只读对账附 `DAC_READ_SEARCH`；存活上限自动覆盖复制与控制超时并立即销毁），经 `docker cp` 写入 `staging/`、先校验 `claims/` 再写 `attempts/` 并以同文件系统不可覆盖硬链接 `ln` 首次曝光至 `published/`，对账以 `:ro` 只读挂载核验；`removeForJob` 同步清理遗留 helper；在 GitHub Actions 真实 Ubuntu 24.04 Docker 环境补齐无 `volumeRootResolver` 集成回归。
+- **修复 `completion_recovery` 移交与推进死锁（#1771、#1777）**。
+  - 解除尚无活跃验证作业、等待普通 Hub `verify_rework` 补证的 `waiting_evidence` 验证轮及同画布未启动普通 `pending` Hub 对受治理平台恢复移交与有界止损的互锁，同时完整保留活跃 `verify_finding`、已启动 Hub、真实 `waiting_human` 与手工暂停门禁。
+- **修复高频流量审计批量入库 PostgreSQL `40P01` 死锁并统一主线锁序（#1772、#1778）**。
+  - 统一 `canvases -> jobs` 锁序并将热路径 `jobs` 行锁降级为 `FOR NO KEY UPDATE`；流量审计批量入库收敛为单事务聚合写入并接入有界 `40P01` 死锁退避重试与 `503` 降级，补齐并发 PostgreSQL 回归并修复过期样本测试时间戳。
+- **修复 `goal_dispatcher` 运行时与异常终态闭环（#1780、#1781）**。
+  - 移除 `PlatformToolName` 重复工具声明，将 `goal_dispatcher` 纳入 `system_asset_free` 共享资产隔离模式，补齐无画布协议豁免、启动前 `agent_run` 效应结算、缺失 `payload_json` 回读、全非 finalize 终态收口与旧目标修订终态隔离（不污染新版无进展计数），修复项目目标条首次自动派发跳过任务列表刷新的问题，并将 `dispatcher.ts` 图准入逻辑拆至独立模块 `dispatcher-graph-eligibility.ts`。
+- **修复 Hub 恢复/完成/派发决策携带 `expected_revision` 入库回执摘要不匹配（#1782、#1785）**。
+  - 全链路打通顶层可选 `expected_revision`：`executor-real.ts` 延后终态事件保留该字段、`packages/shared-types` 内部严格契约 `HubDecisionEnvelopeInput` 补齐可选 `HubDecisionRevision`、`recovery.ts` 与 `side-effects.ts` 在最终恢复校验与执行阶段改用 `planSettlementDigest("submit_hub_decision", ...)` 与受理阶段对齐，同时保持篡改拒绝与 `snapshot_digest` 绑定 fail-closed。
+- **修复 OpenSandbox 托管 Gateway 并发连接 `bridge` 遇 `endpoint already exists` 导致 Job 启动失败（#1783、#1786）**。
+  - 在 `bindGatewayProxyToOpenSandboxNetwork` 捕获普通连接回退的 `endpoint already exists` 冲突后，按 `GATEWAY_PROXY` 名称重查当前容器 ID 并强校验与预期 `proxyId` 一致，再校验目标网络存在严格合法 IPv4 后复用绑定；容器替换、缺少有效 IPv4 或非冲突连接错误均保留原错误失败关闭。
+
+### 界面
+
+- **项目任务、报告与风险页上线统一日期范围筛选器（#1747、#1748）**。提供今天、近 7 天、近一个月与自定义起止日期预设，各列表独立保存在 URL，切换范围时重置分页并保留其他筛选条件，任务统计按当前日期范围列表计算。
+- **项目目标条上线实时评估状态条、最近执行结果与运行详情抽屉，并收敛为单定时器串行轮询（#1784）**。首屏直显评估补位阶段、触发原因、最新动态、耗时与失败诊断，支持就地打开 `JobDetailPanel` 查看实时过程与日志（同步修正排队中 Job 实时流状态文案）；将常规轮询与评估轮询收敛为单一定时器串行调度，消除慢响应被并发轮询自取消的问题，并拆分 `ProjectGoalBar` 子模块。
+- **Finding 详情头部新增「复制交接摘要」按钮与剪贴板失败就地手动复制面板（#1775、#1787）**。复用项目 `.ds-copy-morph` 交互原语与 `kubai-icons-react` 图标，遵守明暗主题令牌与 `prefers-reduced-motion` 降级。
+
+### 升级注意事项
+
+- **数据库基线与 `v0.8.13` 保持一致（Schema 100）**：本版本未修改 `database/schema.sql` 与 `SCHEMA_VERSION`；已处于 `v0.8.13`（Schema 100）的实例可按同基线不可变平台镜像方式升级（无需重建表结构）；处于 `v0.8.12`（Schema 98）及更早版本的非空数据库升级前仍须先备份并验证可恢复，再按受控维护升级路径重建数据库。
+- **不向后兼容契约变更（#1784）**：`GET /projects/:id/goal-autopilot` 响应以结构化对象 `in_flight_decision_job` 与 `latest_decision_job` 替代旧字段 `in_flight_decision_job_id`；外部调用方若直接消费该管理接口须同步更新字段读取。
+- **上游 OpenSandbox 依赖状态（#1693）**：上游 `opensandbox-group/OpenSandbox` 截至 2026-12-23 最新正式版仍为 `release-1.3.1`（`release-1.3.2-rc.1` 仍为预发布版），本版未升级上游 OpenSandbox 组件，继续由 `#1693` 跟踪正式版发布后再成组同步升级。
+- **工程实证与未实测边界（诚实声明）**：本版经 GitHub Actions 隔离 Linux 环境全套工程实证（PostgreSQL 16 含恢复/并发死锁集成回归、Ubuntu 24.04 真实 Docker 无 `volumeRootResolver` 共享资产 helper 隔离集成回归、单节点 kind Kubernetes 与双架构 OpenSandbox REA）以及隔离浏览器（Ego Browser）验证 Finding 交接摘要复制、降级与 `prefers-reduced-motion` 降级。**Podman 4.9.4、生产级 `BLOB_STORE=s3`、多节点生产 Kubernetes、真实远程 Worker、生产宿主机流量/并发压测与真实模型质量收益（含 `note` / `feedback_hint` 对知识评价覆盖率的提升效果）均未实测，保持 `unknown`**。
+- 平台镜像摘要与运行时镜像清单以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，请勿以默认分支中的旧版随附清单代替。
+
 ## [0.8.13] - 2026-12-23
 
 ### 新增
@@ -2454,3 +2501,4 @@
 [0.8.11]: https://github.com/SummerSec/DeepSonar/compare/v0.8.10...v0.8.11
 [0.8.12]: https://github.com/SummerSec/DeepSonar/compare/v0.8.11...v0.8.12
 [0.8.13]: https://github.com/SummerSec/DeepSonar/compare/v0.8.12...v0.8.13
+[0.8.14]: https://github.com/SummerSec/DeepSonar/compare/v0.8.13...v0.8.14
