@@ -8,6 +8,7 @@ import {
   type BlobStore,
 } from "../../blob-store/index.js";
 import { sql as defaultSql } from "../../db.js";
+import { withOperationConflictRetry } from "../../db-conflict-retry.js";
 import {
   deleteTrafficEvidence,
   getTrafficEvidenceDetail,
@@ -565,7 +566,7 @@ export async function ingestTrafficRecordIdempotent(
   const observedAt = input.observedAt ? new Date(input.observedAt) : new Date();
   const expiresAt = new Date(observedAt.getTime() + retentionDays * 86_400_000);
 
-  const txResult = await db.begin(async (txRaw) => {
+  const txResult = await withOperationConflictRetry("traffic_audit_ingest", () => db.begin(async (txRaw) => {
     const tx = txRaw as unknown as Db;
     const [row] = await tx`
       INSERT INTO traffic_evidence_records (
@@ -638,7 +639,7 @@ export async function ingestTrafficRecordIdempotent(
         updated_at = now()`;
 
     return { row: row as Record<string, unknown>, outcome: "inserted" as const };
-  });
+  }));
 
   for (const key of auxiliaryBlobKeys) {
     markTrafficAuditUploadedBlobCommitted(input.attemptId, key);
@@ -692,11 +693,7 @@ export async function ingestTrafficRecordsBatch(
     return { item, payload, serialized, sha256, blobKey, auxiliaryBlobKeys, auxiliaryBlobBytes };
   });
 
-  let ingested = 0;
-  let duplicates = 0;
-  let degradedDuplicates = 0;
-
-  for (const entry of prepared) {
+  const normalizedEntries = prepared.map((entry) => {
     const { item, payload, serialized, sha256, blobKey, auxiliaryBlobKeys, auxiliaryBlobBytes } = entry;
     const { agentInstanceId, attributionStatus } = resolveAttribution(item.agentInstanceId, item.attributionStatus);
     const pathEvidence = normalizePathEvidence(item.pathEvidence, item.targetHost, item.targetPort);
@@ -710,7 +707,6 @@ export async function ingestTrafficRecordsBatch(
     );
     scrubbedSummary.has_params = detectHasParams(cleanedPathQuery, scrubbedSummary, payload);
     const blobBytes = auxiliaryBlobBytes + (serialized?.byteLength ?? 0);
-
     const incomingFingerprint: IncomingTrafficRecordFingerprint = {
       agentInstanceId,
       agentRole: item.agentRole ?? "unknown",
@@ -729,97 +725,184 @@ export async function ingestTrafficRecordsBatch(
       dnsEvidence: scrubbedDns as Record<string, unknown> | null,
       blobSha256: sha256,
     };
-
     const observedAt = item.observedAt ? new Date(item.observedAt) : new Date();
     const expiresAt = new Date(observedAt.getTime() + retentionDays * 86_400_000);
+    return {
+      item,
+      agentInstanceId,
+      attributionStatus,
+      pathEvidence,
+      cleanedPathQuery,
+      scrubbedSummary,
+      scrubbedDns,
+      sha256,
+      blobKey,
+      auxiliaryBlobKeys,
+      blobBytes,
+      incomingFingerprint,
+      observedAt,
+      expiresAt,
+    };
+  });
 
-    try {
-      const outcome = await db.begin(async (txRaw) => {
-        const tx = txRaw as unknown as Db;
-        const [row] = await tx`
-          INSERT INTO traffic_evidence_records (
-            project_id, canvas_id, job_id, attempt_id, seq,
-            agent_instance_id, agent_role, attribution_status,
-            traffic_class, protocol, capture_status, visibility_reason,
-            method, scheme, target_host, target_port, path_query, status_code,
-            observed_proxy_entry, observed_target_ip, observed_egress_ip,
-            path_evidence_json, dns_evidence_json, summary_json,
-            blob_key, auxiliary_blob_keys, blob_sha256, blob_bytes, expires_at, observed_at
-          ) VALUES (
-            ${item.projectId}, ${item.canvasId}, ${item.jobId}, ${item.attemptId}, ${item.seq},
-            ${agentInstanceId}, ${item.agentRole ?? "unknown"}, ${attributionStatus},
-            ${item.trafficClass}, ${item.protocol}, ${item.captureStatus}, ${item.visibilityReason ?? null},
-            ${item.method ?? null}, ${item.scheme ?? null},
-            ${pathEvidence.target_host}, ${pathEvidence.target_port},
-            ${cleanedPathQuery}, ${item.statusCode ?? null},
-            ${pathEvidence.observed_proxy_entry},
-            ${pathEvidence.observed_target_ip === "unknown" ? null : pathEvidence.observed_target_ip},
-            ${pathEvidence.observed_egress_ip === "unknown" ? null : pathEvidence.observed_egress_ip},
-            ${tx.json(pathEvidence as never)},
-            ${scrubbedDns ? tx.json(scrubbedDns as never) : null},
-            ${tx.json(scrubbedSummary as never)},
-            ${blobKey}, ${auxiliaryBlobKeys}::text[], ${sha256}, ${blobBytes}, ${expiresAt}, ${observedAt}
-          )
-          ON CONFLICT (job_id, attempt_id, seq) DO NOTHING
-          RETURNING id`;
+  // 单批单事务写入 + 合并会话计数 upsert + 40P01/40001/55P03 有界冲突重试（#1772）：
+  // 1) 将每批最多 20 次事务与 session 行锁收敛为 1 次；
+  // 2) 冲突时整批原子回滚、局部计数归零后安全重放，杜绝半批提交与计数漂移；
+  // 3) 遇 seq 内容冲突时不回滚已插入前缀，保留既有 409 前缀计数契约。
+  const txResult = await withOperationConflictRetry("traffic_audit_ingest_batch", () => db.begin(async (txRaw) => {
+    const tx = txRaw as unknown as Db;
+    let ingested = 0;
+    let duplicates = 0;
+    let degradedDuplicates = 0;
+    let conflict: TrafficAuditSeqConflictError | undefined;
+    const committedAuxKeys: Array<{ attemptId: string; key: string }> = [];
+    const sessionAggs = new Map<string, {
+      projectId: string;
+      canvasId: string;
+      jobId: string;
+      attemptId: string;
+      agentInstanceId: string | null;
+      agentRole: string;
+      insertedCount: number;
+      insertedBytes: number;
+      hasCaptureFailed: boolean;
+      hasTruncated: boolean;
+    }>();
 
-        if (!row) {
-          const [existingRace] = await tx`
-            SELECT * FROM traffic_evidence_records
-            WHERE job_id = ${item.jobId} AND attempt_id = ${item.attemptId} AND seq = ${item.seq}
-            LIMIT 1`;
-          if (!existingRace) {
-            throw new Error(`traffic evidence seq ${item.seq} conflict lookup returned no row`);
-          }
-          const verdict = compareExistingTrafficRecord(existingRace as Record<string, unknown>, incomingFingerprint);
-          if (verdict.kind === "conflict") {
-            throw new TrafficAuditSeqConflictError(item.jobId, item.attemptId, item.seq, verdict.mismatchedFields);
-          }
-          return verdict.kind === "degraded_duplicate" ? ("degraded_duplicate" as const) : ("duplicate" as const);
+    for (const entry of normalizedEntries) {
+      const {
+        item,
+        agentInstanceId,
+        attributionStatus,
+        pathEvidence,
+        cleanedPathQuery,
+        scrubbedSummary,
+        scrubbedDns,
+        sha256,
+        blobKey,
+        auxiliaryBlobKeys,
+        blobBytes,
+        incomingFingerprint,
+        observedAt,
+        expiresAt,
+      } = entry;
+
+      const [row] = await tx`
+        INSERT INTO traffic_evidence_records (
+          project_id, canvas_id, job_id, attempt_id, seq,
+          agent_instance_id, agent_role, attribution_status,
+          traffic_class, protocol, capture_status, visibility_reason,
+          method, scheme, target_host, target_port, path_query, status_code,
+          observed_proxy_entry, observed_target_ip, observed_egress_ip,
+          path_evidence_json, dns_evidence_json, summary_json,
+          blob_key, auxiliary_blob_keys, blob_sha256, blob_bytes, expires_at, observed_at
+        ) VALUES (
+          ${item.projectId}, ${item.canvasId}, ${item.jobId}, ${item.attemptId}, ${item.seq},
+          ${agentInstanceId}, ${item.agentRole ?? "unknown"}, ${attributionStatus},
+          ${item.trafficClass}, ${item.protocol}, ${item.captureStatus}, ${item.visibilityReason ?? null},
+          ${item.method ?? null}, ${item.scheme ?? null},
+          ${pathEvidence.target_host}, ${pathEvidence.target_port},
+          ${cleanedPathQuery}, ${item.statusCode ?? null},
+          ${pathEvidence.observed_proxy_entry},
+          ${pathEvidence.observed_target_ip === "unknown" ? null : pathEvidence.observed_target_ip},
+          ${pathEvidence.observed_egress_ip === "unknown" ? null : pathEvidence.observed_egress_ip},
+          ${tx.json(pathEvidence as never)},
+          ${scrubbedDns ? tx.json(scrubbedDns as never) : null},
+          ${tx.json(scrubbedSummary as never)},
+          ${blobKey}, ${auxiliaryBlobKeys}::text[], ${sha256}, ${blobBytes}, ${expiresAt}, ${observedAt}
+        )
+        ON CONFLICT (job_id, attempt_id, seq) DO NOTHING
+        RETURNING id`;
+
+      if (!row) {
+        const [existingRace] = await tx`
+          SELECT * FROM traffic_evidence_records
+          WHERE job_id = ${item.jobId} AND attempt_id = ${item.attemptId} AND seq = ${item.seq}
+          LIMIT 1`;
+        if (!existingRace) {
+          throw new Error(`traffic evidence seq ${item.seq} conflict lookup returned no row`);
         }
+        const verdict = compareExistingTrafficRecord(existingRace as Record<string, unknown>, incomingFingerprint);
+        if (verdict.kind === "conflict") {
+          conflict = new TrafficAuditSeqConflictError(item.jobId, item.attemptId, item.seq, verdict.mismatchedFields);
+          break;
+        }
+        if (verdict.kind === "degraded_duplicate") degradedDuplicates += 1;
+        else duplicates += 1;
+        for (const key of auxiliaryBlobKeys) {
+          committedAuxKeys.push({ attemptId: item.attemptId, key });
+        }
+        continue;
+      }
 
-        await tx`
-          INSERT INTO traffic_capture_sessions (
-            project_id, canvas_id, job_id, attempt_id, agent_instance_id, agent_role,
-            capture_mode, status, decryption_authorized,
-            records_captured, records_dropped, bytes_captured,
-            alert_code, alert_message
-          ) VALUES (
-            ${item.projectId}, ${item.canvasId}, ${item.jobId}, ${item.attemptId},
-            ${agentInstanceId}, ${item.agentRole ?? "unknown"},
-            ${policy?.allow_tls_decryption ? "mitmproxy_transparent" : "metadata_only"},
-            ${item.captureStatus === "capture_failed" ? "failed" : item.captureStatus === "truncated" ? "incomplete" : "active"},
-            ${Boolean(policy?.allow_tls_decryption)},
-            1, 0, ${blobBytes},
-            ${null}, ${null}
-          )
-          ON CONFLICT (job_id, attempt_id) DO UPDATE SET
-            records_captured = traffic_capture_sessions.records_captured + 1,
-            bytes_captured = traffic_capture_sessions.bytes_captured + ${blobBytes},
-            status = CASE
-              WHEN ${item.captureStatus === "capture_failed"} THEN 'failed'
-              WHEN ${item.captureStatus === "truncated"} AND traffic_capture_sessions.status = 'active' THEN 'incomplete'
-              ELSE traffic_capture_sessions.status
-            END,
-            updated_at = now()`;
-
-        return "inserted" as const;
-      });
+      ingested += 1;
       for (const key of auxiliaryBlobKeys) {
-        markTrafficAuditUploadedBlobCommitted(item.attemptId, key);
+        committedAuxKeys.push({ attemptId: item.attemptId, key });
       }
-      if (outcome === "inserted") ingested += 1;
-      else if (outcome === "degraded_duplicate") degradedDuplicates += 1;
-      else duplicates += 1;
-    } catch (error) {
-      if (error instanceof TrafficAuditSeqConflictError) {
-        return { ingested, duplicates, degradedDuplicates, conflict: error };
+      const sessionKey = `${item.jobId}:${item.attemptId}`;
+      const existingAgg = sessionAggs.get(sessionKey);
+      if (existingAgg) {
+        existingAgg.insertedCount += 1;
+        existingAgg.insertedBytes += blobBytes;
+        if (item.captureStatus === "capture_failed") existingAgg.hasCaptureFailed = true;
+        else if (item.captureStatus === "truncated") existingAgg.hasTruncated = true;
+      } else {
+        sessionAggs.set(sessionKey, {
+          projectId: item.projectId,
+          canvasId: item.canvasId,
+          jobId: item.jobId,
+          attemptId: item.attemptId,
+          agentInstanceId,
+          agentRole: item.agentRole ?? "unknown",
+          insertedCount: 1,
+          insertedBytes: blobBytes,
+          hasCaptureFailed: item.captureStatus === "capture_failed",
+          hasTruncated: item.captureStatus === "truncated",
+        });
       }
-      throw error;
     }
-  }
 
-  return { ingested, duplicates, degradedDuplicates };
+    // 固定按 (jobId, attemptId) 顺序合并更新会话统计，避免多会话批次跨序加锁。
+    for (const [, agg] of [...sessionAggs.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+      const insertStatus = agg.hasCaptureFailed ? "failed" : agg.hasTruncated ? "incomplete" : "active";
+      await tx`
+        INSERT INTO traffic_capture_sessions (
+          project_id, canvas_id, job_id, attempt_id, agent_instance_id, agent_role,
+          capture_mode, status, decryption_authorized,
+          records_captured, records_dropped, bytes_captured,
+          alert_code, alert_message
+        ) VALUES (
+          ${agg.projectId}, ${agg.canvasId}, ${agg.jobId}, ${agg.attemptId},
+          ${agg.agentInstanceId}, ${agg.agentRole},
+          ${policy?.allow_tls_decryption ? "mitmproxy_transparent" : "metadata_only"},
+          ${insertStatus},
+          ${Boolean(policy?.allow_tls_decryption)},
+          ${agg.insertedCount}, 0, ${agg.insertedBytes},
+          ${null}, ${null}
+        )
+        ON CONFLICT (job_id, attempt_id) DO UPDATE SET
+          records_captured = traffic_capture_sessions.records_captured + ${agg.insertedCount},
+          bytes_captured = traffic_capture_sessions.bytes_captured + ${agg.insertedBytes},
+          status = CASE
+            WHEN ${agg.hasCaptureFailed} THEN 'failed'
+            WHEN ${agg.hasTruncated} AND traffic_capture_sessions.status = 'active' THEN 'incomplete'
+            ELSE traffic_capture_sessions.status
+          END,
+          updated_at = now()`;
+    }
+
+    return { ingested, duplicates, degradedDuplicates, conflict, committedAuxKeys };
+  }));
+
+  for (const { attemptId, key } of txResult.committedAuxKeys) {
+    markTrafficAuditUploadedBlobCommitted(attemptId, key);
+  }
+  return {
+    ingested: txResult.ingested,
+    duplicates: txResult.duplicates,
+    degradedDuplicates: txResult.degradedDuplicates,
+    ...(txResult.conflict ? { conflict: txResult.conflict } : {}),
+  };
 }
 
 export async function ingestTrafficRecord(
