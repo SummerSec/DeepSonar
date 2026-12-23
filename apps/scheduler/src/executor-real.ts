@@ -901,6 +901,8 @@ export async function executeReal(
             ? ((payload.trigger as { source_node_ids: string[] }).source_node_ids)
             : [],
           minVerifySeverity: rules.minVerifySeverity,
+          roleKind: snapshot.role_kind,
+          roleName: snapshot.name,
         })
       : null;
   if (graph) {
@@ -1625,6 +1627,8 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
         canvasId: context.canvasId ?? canvasId,
         payload: context.input,
         scope: graphScope ?? "agent",
+        roleKind: snapshot.role_kind,
+        roleName: snapshot.name,
         liveProjectedIds: hubProjectedIds,
         allowedOperationIds: controlToolNames,
       }) };

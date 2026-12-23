@@ -14,9 +14,16 @@ import type { GraphScope } from "./graph.js";
 import { loadCoverageFrontierCounts } from "./domains/coverage-frontier/store.js";
 import type { CoverageFrontierCounts } from "./domains/coverage-frontier/model.js";
 import {
+  assertWorkspaceSnapshotAllowedForRole,
   isSupportedWorkspaceSnapshotKind,
   mountPathForWorkspaceSnapshot,
+  WorkspaceSnapshotError,
 } from "./domains/workspace-snapshots/policy.js";
+
+export interface GraphRoleBoundary {
+  roleKind?: string | null;
+  roleName?: string | null;
+}
 
 export interface GraphWorkspaceSnapshotProjection {
   snapshot_id: string;
@@ -57,7 +64,39 @@ export function allowsContextProjectionForScope(scope: GraphScope): boolean {
   return scope === "hub" || scope === "agent";
 }
 
-/** 纯函数投影：将活跃工作区快照行裁剪为有界摘要，严格剥离 blob_uri 并按 scope 隔离。 */
+/** 判断角色是否受独立盲审工作区快照过滤约束（与 policy.ts 保持同源判定）。 */
+function isIndependentReviewerGraphRole(role?: GraphRoleBoundary): boolean {
+  if (!role) return false;
+  return (
+    role.roleKind === "system" ||
+    role.roleName === "verify" ||
+    role.roleName === "verify_finding" ||
+    role.roleName === "review"
+  );
+}
+
+/** 按角色与来源边界过滤已投影的工作区快照摘要（统一走 assertWorkspaceSnapshotAllowedForRole 单一真相源）。 */
+export function filterWorkspaceSnapshotsForGraphRole(
+  snapshots: readonly GraphWorkspaceSnapshotProjection[],
+  role?: GraphRoleBoundary,
+): GraphWorkspaceSnapshotProjection[] {
+  if (!role || (!role.roleKind && !role.roleName)) return [...snapshots];
+  const roleKind = String(role.roleKind ?? "role");
+  const roleName = String(role.roleName ?? "");
+  const allowed: GraphWorkspaceSnapshotProjection[] = [];
+  for (const item of snapshots) {
+    try {
+      assertWorkspaceSnapshotAllowedForRole(roleKind, roleName, item.kind, item.origin);
+    } catch (error) {
+      if (error instanceof WorkspaceSnapshotError) continue;
+      throw error;
+    }
+    allowed.push(item);
+  }
+  return allowed;
+}
+
+/** 纯函数投影：将活跃工作区快照行裁剪为有界摘要，严格剥离 blob_uri 并按 scope 与角色边界隔离。 */
 export function projectWorkspaceSnapshotsForScope(
   rows: ReadonlyArray<{
     id: string;
@@ -72,15 +111,28 @@ export function projectWorkspaceSnapshotsForScope(
   }>,
   scope: GraphScope,
   limit = MAX_PROJECTED_SNAPSHOTS,
+  role?: GraphRoleBoundary,
 ): GraphWorkspaceSnapshotProjection[] {
   if (!allowsContextProjectionForScope(scope)) return [];
   const cap = Math.max(1, Math.min(limit, MAX_PROJECTED_SNAPSHOTS));
+  const enforceRoleBoundary = Boolean(role && (role.roleKind || role.roleName));
+  const roleKind = String(role?.roleKind ?? "role");
+  const roleName = String(role?.roleName ?? "");
   const projected: GraphWorkspaceSnapshotProjection[] = [];
   for (const row of rows) {
     if (row.status && row.status !== "active") continue;
     const rawKind = String(row.kind ?? "");
     if (!isSupportedWorkspaceSnapshotKind(rawKind)) continue;
     const kind = rawKind;
+    const origin = (row.origin === "human" || row.origin === "system" ? row.origin : "agent") as WorkspaceSnapshotOrigin;
+    if (enforceRoleBoundary) {
+      try {
+        assertWorkspaceSnapshotAllowedForRole(roleKind, roleName, kind, origin);
+      } catch (error) {
+        if (error instanceof WorkspaceSnapshotError) continue;
+        throw error;
+      }
+    }
     const mountPath = mountPathForWorkspaceSnapshot(kind);
     const meta = row.source_meta_json && typeof row.source_meta_json === "object" && !Array.isArray(row.source_meta_json)
       ? row.source_meta_json
@@ -97,7 +149,7 @@ export function projectWorkspaceSnapshotsForScope(
       snapshot_version: Math.max(1, Math.trunc(Number(row.snapshot_version ?? 1))),
       content_sha256: String(row.content_sha256),
       mount_path: mountPath,
-      origin: (row.origin === "human" || row.origin === "system" ? row.origin : "agent") as WorkspaceSnapshotOrigin,
+      origin,
       file_count: Math.max(0, Math.trunc(Number(row.file_count ?? 0))),
       archive_bytes: Math.max(0, Math.trunc(Number(row.archive_bytes ?? 0))),
       ...(sourceRevision ? { source_revision: sourceRevision } : {}),
@@ -151,15 +203,17 @@ export function projectCoverageFrontierForScope(
   };
 }
 
-/** 只读加载 Canvas 活跃工作区快照摘要（verify/report 零查询短路）。 */
+/** 只读加载 Canvas 活跃工作区快照摘要（verify/report 零查询短路，review/system 严格按角色边界过滤）。 */
 export async function loadCanvasWorkspaceSnapshotsForGraph(
   db: typeof sql,
   canvasId: string,
   scope: GraphScope,
   limit = MAX_PROJECTED_SNAPSHOTS,
+  role?: GraphRoleBoundary,
 ): Promise<GraphWorkspaceSnapshotProjection[]> {
   if (!allowsContextProjectionForScope(scope)) return [];
   const cap = Math.max(1, Math.min(limit, MAX_PROJECTED_SNAPSHOTS));
+  const fetchLimit = isIndependentReviewerGraphRole(role) ? Math.max(cap * 4, 32) : cap;
   const rows = await db<Array<Record<string, unknown>>>`
     SELECT s.id::text AS id,
            s.kind,
@@ -175,7 +229,7 @@ export async function loadCanvasWorkspaceSnapshotsForGraph(
      WHERE s.canvas_id = ${canvasId}
        AND s.status = 'active'
      ORDER BY s.created_at DESC, s.snapshot_version DESC
-     LIMIT ${cap}`;
+     LIMIT ${fetchLimit}`;
   return projectWorkspaceSnapshotsForScope(
     rows.map((r) => ({
       id: String(r.id),
@@ -190,6 +244,7 @@ export async function loadCanvasWorkspaceSnapshotsForGraph(
     })),
     scope,
     cap,
+    role,
   );
 }
 

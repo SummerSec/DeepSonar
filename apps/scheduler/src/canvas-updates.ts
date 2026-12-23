@@ -66,7 +66,7 @@ function safeTrimmed(value: unknown, maxChars: number): string | undefined {
   return cleaned.length > maxChars ? `${cleaned.slice(0, Math.max(0, maxChars - 1))}…` : cleaned;
 }
 
-/** 盲审防御纵深：verify / system 订阅者不得接收 maker Finding 的画布广播文本。 */
+/** 盲审防御纵深：review / verify / system 订阅者不得接收 maker Finding 的画布广播文本。 */
 export function shouldSkipCanvasBroadcastForTarget(input: {
   nodeType: string;
   targetRole?: string | null;
@@ -74,6 +74,7 @@ export function shouldSkipCanvasBroadcastForTarget(input: {
 }): boolean {
   if (input.nodeType !== "finding") return false;
   return (
+    input.targetRole === "review" ||
     input.targetRole === "verify" ||
     input.targetRole === "verify_finding" ||
     input.targetRoleKind === "system"

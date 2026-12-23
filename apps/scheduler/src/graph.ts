@@ -37,6 +37,8 @@ export interface GraphSnapshotOptions {
   relatedNodeIds?: string[];
   maxYamlChars?: number;
   minVerifySeverity?: string;
+  roleKind?: string | null;
+  roleName?: string | null;
 }
 
 export const HUB_SMALL_GRAPH_MAX_NODES = 40;
@@ -418,10 +420,13 @@ export async function buildGraphSnapshot(
     scope === "hub" || scope === "verify"
       ? await findingVerificationSummaries(sql, findingIds)
       : new Map<string, Record<string, unknown>>();
+  const roleBoundary = options.roleKind || options.roleName
+    ? { roleKind: options.roleKind, roleName: options.roleName }
+    : undefined;
   const [workspaceSnapshots, coverageFrontier] =
     scope === "hub" || scope === "agent"
       ? await Promise.all([
-          loadCanvasWorkspaceSnapshotsForGraph(sql, canvasId, scope),
+          loadCanvasWorkspaceSnapshotsForGraph(sql, canvasId, scope, undefined, roleBoundary),
           loadCanvasCoverageFrontierForGraph(sql, canvasId, scope),
         ])
       : [[], null];

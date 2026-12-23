@@ -47,9 +47,11 @@ import {
 } from "./domains/finding-research/index.js";
 import {
   allowsContextProjectionForScope,
+  filterWorkspaceSnapshotsForGraphRole,
   loadCanvasCoverageFrontierForGraph,
   loadCanvasWorkspaceSnapshotsForGraph,
   type GraphCoverageFrontierProjection,
+  type GraphRoleBoundary,
   type GraphWorkspaceSnapshotProjection,
 } from "./graph-context-projections.js";
 
@@ -174,7 +176,11 @@ export interface GraphQueryStore {
     next_cursor?: string;
   }>;
   loadHubDecisionRevision?(canvasId: string, excludeJobId?: string | null): Promise<string>;
-  loadCanvas(canvasId: string, excludeJobId?: string | null): Promise<CanvasGraph>;
+  loadCanvas(
+    canvasId: string,
+    excludeJobId?: string | null,
+    options?: { scope?: GraphScope; roleKind?: string | null; roleName?: string | null },
+  ): Promise<CanvasGraph>;
   loadState(jobId: string): Promise<GraphQueryState>;
   saveState(jobId: string, state: GraphQueryState): Promise<void>;
 }
@@ -238,7 +244,11 @@ function parseState(payload: unknown): GraphQueryState {
   };
 }
 
-export async function loadCanvasGraph(canvasId: string, excludeJobId?: string | null): Promise<CanvasGraph> {
+export async function loadCanvasGraph(
+  canvasId: string,
+  excludeJobId?: string | null,
+  options?: { scope?: GraphScope; roleKind?: string | null; roleName?: string | null },
+): Promise<CanvasGraph> {
   return sql.begin(async (txRaw) => {
     const tx = txRaw as unknown as typeof sql;
     await tx`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`;
@@ -295,10 +305,17 @@ export async function loadCanvasGraph(canvasId: string, excludeJobId?: string | 
     const findingIds = findings.flatMap((finding) => (finding.imported ? [] : [finding.id]));
     const verificationSummaries = await findingVerificationSummaries(tx, findingIds);
     const hubDecisionRevision = await computeHubDecisionRevision(tx, canvasId, excludeJobId);
-    const [workspaceSnapshots, coverageFrontier] = await Promise.all([
-      loadCanvasWorkspaceSnapshotsForGraph(tx, canvasId, "hub"),
-      loadCanvasCoverageFrontierForGraph(tx, canvasId, "hub"),
-    ]);
+    const projectionScope: GraphScope = options?.scope ?? "hub";
+    const roleBoundary: GraphRoleBoundary | undefined =
+      options?.roleKind || options?.roleName
+        ? { roleKind: options.roleKind, roleName: options.roleName }
+        : undefined;
+    const [workspaceSnapshots, coverageFrontier] = allowsContextProjectionForScope(projectionScope)
+      ? await Promise.all([
+          loadCanvasWorkspaceSnapshotsForGraph(tx, canvasId, projectionScope, undefined, roleBoundary),
+          loadCanvasCoverageFrontierForGraph(tx, canvasId, projectionScope),
+        ])
+      : [[], null];
     const target = asRecord(canvas?.target_json);
     const currentObjective = readPersistedPlanObjective(target);
     return {
@@ -423,8 +440,8 @@ export const sqlGraphQueryStore: GraphQueryStore = {
       limit: input.limit ?? GRAPH_QUERY_LIMITS.findings,
     }),
   loadHubDecisionRevision: (canvasId, excludeJobId) => computeHubDecisionRevision(sql, canvasId, excludeJobId),
-  async loadCanvas(canvasId, excludeJobId) {
-    return loadCanvasGraph(canvasId, excludeJobId);
+  async loadCanvas(canvasId, excludeJobId, options) {
+    return loadCanvasGraph(canvasId, excludeJobId, options);
   },
   async loadState(jobId) {
     const [row] = await sql`SELECT payload_json FROM jobs WHERE id = ${jobId}`;
@@ -697,7 +714,11 @@ export function projectIntentFrontier(
   };
 }
 
-export function projectOverview(graph: CanvasGraph, scope: GraphScope = "hub"): {
+export function projectOverview(
+  graph: CanvasGraph,
+  scope: GraphScope = "hub",
+  role?: GraphRoleBoundary,
+): {
   items: Record<string, unknown>[];
   truncated: boolean;
   omitted: Record<string, number>;
@@ -719,6 +740,9 @@ export function projectOverview(graph: CanvasGraph, scope: GraphScope = "hub"): 
   const root = graph.nodes.find((node) => node.node_type === "root");
   const openIntents = graph.nodes.filter((node) => node.node_type === "intent" && OPEN_INTENT.has(String(node.status ?? "")));
   const hints = graph.nodes.filter((node) => node.node_type === "human").slice(-4).map((hint) => humanHintProjection(hint));
+  const visibleWorkspaceSnapshots = allowsContextProjectionForScope(scope) && Array.isArray(graph.workspaceSnapshots)
+    ? filterWorkspaceSnapshotsForGraphRole(graph.workspaceSnapshots, role)
+    : [];
   const item = {
     goal: short(graph.goal, 240),
     plan_objective: planObjectiveReadHandle(graph.target),
@@ -737,8 +761,8 @@ export function projectOverview(graph: CanvasGraph, scope: GraphScope = "hub"): 
       open_intent_roles: unique(openIntents.map((intent) => String(intent.body_json.role ?? "explore"))).slice(0, 12),
       recent_human_hints: hints.length,
     },
-    ...(allowsContextProjectionForScope(scope) && Array.isArray(graph.workspaceSnapshots) && graph.workspaceSnapshots.length > 0
-      ? { workspace_snapshots: graph.workspaceSnapshots }
+    ...(visibleWorkspaceSnapshots.length > 0
+      ? { workspace_snapshots: visibleWorkspaceSnapshots }
       : {}),
     ...(allowsContextProjectionForScope(scope) && graph.coverageFrontier
       ? { coverage_frontier: graph.coverageFrontier }
@@ -815,14 +839,19 @@ function remainingOf(state: GraphQueryState, maxCalls: number, maxBytes: number)
   };
 }
 
-function projectKind(graph: CanvasGraph, input: GraphQueryInput, scope: GraphScope = "hub"): {
+function projectKind(
+  graph: CanvasGraph,
+  input: GraphQueryInput,
+  scope: GraphScope = "hub",
+  role?: GraphRoleBoundary,
+): {
   items: unknown[];
   truncated: boolean;
   omitted: Record<string, number>;
   referable_ids: string[];
   next_cursor?: string;
 } {
-  if (input.kind === "overview") return projectOverview(graph, scope);
+  if (input.kind === "overview") return projectOverview(graph, scope, role);
   if (input.kind === "index") {
     return projectNodeIndex(graph.nodes, {
       node_type: input.node_type,
@@ -861,6 +890,8 @@ export async function executeGraphQuery(input: {
   canvasId: string | null;
   payload: unknown;
   scope?: GraphScope;
+  roleKind?: string | null;
+  roleName?: string | null;
   store?: GraphQueryStore;
   maxCalls?: number;
   maxBytes?: number;
@@ -917,7 +948,13 @@ export async function executeGraphQuery(input: {
       statusCode: 422, errorCode: "invalid_payload", retryable: false,
     });
   }
-  const graph = planObjective || isDelta || isProjectFindings ? null : await store.loadCanvas(input.canvasId, input.jobId);
+  const roleBoundary: GraphRoleBoundary | undefined =
+    input.roleKind || input.roleName
+      ? { roleKind: input.roleKind, roleName: input.roleName }
+      : undefined;
+  const graph = planObjective || isDelta || isProjectFindings
+    ? null
+    : await store.loadCanvas(input.canvasId, input.jobId, { scope, ...roleBoundary });
   if (parsed.data.kind === "plan_gap" && !store.loadPlanGap) {
     throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "Plan gap reader is unavailable", {
       statusCode: 422, errorCode: "invalid_payload", retryable: false,
@@ -954,7 +991,7 @@ export async function executeGraphQuery(input: {
           ).catch(mapReaderError)
         : isProjectFindings
           ? await store.loadProjectFindings!(input.jobId, input.canvasId, parsed.data).catch(mapReaderError)
-          : projectKind(graph!, parsed.data, scope);
+          : projectKind(graph!, parsed.data, scope, roleBoundary);
   const membership = new Set(
     (graph?.nodes ?? [])
       .filter((node) => node.node_type === "root" || node.node_type === "fact" || node.node_type === "finding")

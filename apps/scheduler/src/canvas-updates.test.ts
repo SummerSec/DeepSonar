@@ -227,6 +227,10 @@ test("A-T2: compactCanvasBroadcastPreview compresses 6KB payloads into bounded s
 
 test("A-T2: blind-verify guard skips broadcasting maker findings to verify/system subscribers", () => {
   assert.equal(
+    shouldSkipCanvasBroadcastForTarget({ nodeType: "finding", targetRole: "review", targetRoleKind: "role" }),
+    true,
+  );
+  assert.equal(
     shouldSkipCanvasBroadcastForTarget({ nodeType: "finding", targetRole: "verify", targetRoleKind: "system" }),
     true,
   );
@@ -240,6 +244,10 @@ test("A-T2: blind-verify guard skips broadcasting maker findings to verify/syste
   );
   assert.equal(
     shouldSkipCanvasBroadcastForTarget({ nodeType: "finding", targetRole: "audit", targetRoleKind: "role" }),
+    false,
+  );
+  assert.equal(
+    shouldSkipCanvasBroadcastForTarget({ nodeType: "fact", targetRole: "review", targetRoleKind: "role" }),
     false,
   );
   assert.equal(

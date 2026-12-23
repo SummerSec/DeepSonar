@@ -1392,3 +1392,109 @@ test("A-T2: workspace_snapshots and coverage_frontier project into hub/agent ove
   assert.equal("workspace_snapshots" in executedVerifyItem, false);
   assert.equal("coverage_frontier" in executedVerifyItem, false);
 });
+
+test("A-T2 P0: independent review role under agent graph scope filters out maker analysis_context and agent build cache", async () => {
+  const mixedRows = [
+    {
+      id: id(930),
+      kind: "source_baseline",
+      snapshot_version: 1,
+      content_sha256: "1".repeat(64),
+      origin: "agent",
+      status: "active",
+      file_count: 100,
+      archive_bytes: 4096,
+    },
+    {
+      id: id(931),
+      kind: "build_and_index_cache",
+      snapshot_version: 1,
+      content_sha256: "2".repeat(64),
+      origin: "agent",
+      status: "active",
+      file_count: 50,
+      archive_bytes: 8192,
+    },
+    {
+      id: id(932),
+      kind: "build_and_index_cache",
+      snapshot_version: 2,
+      content_sha256: "3".repeat(64),
+      origin: "system",
+      status: "active",
+      file_count: 60,
+      archive_bytes: 9000,
+    },
+    {
+      id: id(933),
+      kind: "analysis_context",
+      snapshot_version: 1,
+      content_sha256: "4".repeat(64),
+      origin: "agent",
+      status: "active",
+      file_count: 5,
+      archive_bytes: 1024,
+    },
+  ];
+
+  // audit role sees all 4 active snapshots
+  const auditProjected = projectWorkspaceSnapshotsForScope(mixedRows, "agent", 8, {
+    roleKind: "role",
+    roleName: "audit",
+  });
+  assert.equal(auditProjected.length, 4);
+
+  // review role (independent reviewer) must NEVER see analysis_context or agent build_and_index_cache
+  const reviewProjected = projectWorkspaceSnapshotsForScope(mixedRows, "agent", 8, {
+    roleKind: "role",
+    roleName: "review",
+  });
+  assert.deepEqual(
+    reviewProjected.map((item) => item.snapshot_id),
+    [id(930), id(932)],
+  );
+
+  // Defense-in-depth in projectOverview & executeGraphQuery even when loadCanvas returns unfiltered snapshots
+  const graph = fixtureGraph();
+  graph.workspaceSnapshots = auditProjected;
+  const reviewOverview = projectOverview(graph, "agent", { roleKind: "role", roleName: "review" });
+  const reviewSnapshots = (reviewOverview.items[0] as Record<string, unknown>).workspace_snapshots as Array<{
+    snapshot_id: string;
+    kind: string;
+    origin: string;
+  }>;
+  assert.deepEqual(
+    reviewSnapshots.map((item) => item.snapshot_id),
+    [id(930), id(932)],
+  );
+
+  let capturedLoadOptions: { scope?: string; roleKind?: string | null; roleName?: string | null } | undefined;
+  const store = memoryStore(graph);
+  const baseLoadCanvas = store.loadCanvas.bind(store);
+  store.loadCanvas = async (canvasId, excludeJobId, options) => {
+    capturedLoadOptions = options;
+    return baseLoadCanvas(canvasId, excludeJobId, options);
+  };
+  const executedReview = await executeGraphQuery({
+    jobId: JOB,
+    canvasId: CANVAS,
+    payload: { kind: "overview" },
+    scope: "agent",
+    roleKind: "role",
+    roleName: "review",
+    store,
+  });
+  assert.deepEqual(capturedLoadOptions, { scope: "agent", roleKind: "role", roleName: "review" });
+  const executedReviewSnapshots = (executedReview.items[0] as Record<string, unknown>).workspace_snapshots as Array<{
+    snapshot_id: string;
+  }>;
+  assert.deepEqual(
+    executedReviewSnapshots.map((item) => item.snapshot_id),
+    [id(930), id(932)],
+  );
+
+  // Source-level guarantee: executor-real passes roleKind and roleName into both graph entrypoints
+  const executorSource = readFileSync(new URL("./executor-real.ts", import.meta.url), "utf8");
+  assert.match(executorSource, /buildGraphSnapshot\(canvasId,\s*graphScope,\s*\{[\s\S]*?roleKind:\s*snapshot\.role_kind,\s*roleName:\s*snapshot\.name,/);
+  assert.match(executorSource, /executeGraphQuery\(\{[\s\S]*?scope:\s*graphScope \?\? "agent",\s*roleKind:\s*snapshot\.role_kind,\s*roleName:\s*snapshot\.name,/);
+});
