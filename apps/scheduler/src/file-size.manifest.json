@@ -62,6 +62,16 @@
       "class": "web",
       "maxLines": 894,
       "issue": "#544"
+    },
+    "deploy/opensandbox/mitmproxy/test_traffic_audit_addon.py": {
+      "class": "logic",
+      "maxLines": 2939,
+      "issue": "#544"
+    },
+    "deploy/opensandbox/mitmproxy/traffic_audit_addon.py": {
+      "class": "logic",
+      "maxLines": 3357,
+      "issue": "#544"
     }
   }
 }

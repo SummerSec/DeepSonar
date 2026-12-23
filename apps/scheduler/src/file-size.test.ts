@@ -6,10 +6,12 @@ import test from "node:test";
 import {
   MANIFEST_RELATIVE,
   MANIFEST_SCHEMA,
+  SOURCE_EXTENSIONS,
   classifyPath,
   countLines,
   evaluateGate,
   hardLimitFor,
+  hasSourceExtension,
   isExcludedPath,
   loadManifest,
   looksGenerated,
@@ -214,4 +216,93 @@ test("helpers: classifyPath, hardLimitFor, countLines, looksGenerated", () => {
   assert.equal(countLines(""), 0);
   assert.equal(looksGenerated("/* DO NOT EDIT */\nexport {}\n"), true);
   assert.equal(looksGenerated("export const ok = true;\n"), false);
+  assert.equal(SOURCE_EXTENSIONS.has(".py"), true);
+  assert.equal(hasSourceExtension("deploy/opensandbox/mitmproxy/traffic_audit_addon.py"), true);
+});
+
+test("T9: .py files are governed by logicHard, exact-line grandfathering passes without false raise, and slack ceilings fail", () => {
+  const pyPath = "deploy/opensandbox/mitmproxy/traffic_audit_addon.py";
+
+  // 1. 未豁免的超大 .py 文件必须立即被 logicHard 拦截
+  const ungrandfathered = evaluateGate({
+    manifest: manifest({ contractPaths: [] }),
+    previous: null,
+    files: [pyPath],
+    contentsByPath: { [pyPath]: linesOf(2500) },
+  });
+  assert.ok(
+    ungrandfathered.findings.some(
+      (f) => f.kind === "error" && f.path === pyPath && /exceeds hard limit 2000/.test(f.message),
+    ),
+  );
+
+  // 2. 新增纳入扩展名的存量 .py 文件按当前精确行数登记封顶时，对比无该条目的 previous 不误报 ratchet 抬升
+  const previous = manifest({
+    contractPaths: [],
+    grandfathered: {
+      "apps/scheduler/src/core.ts": { class: "logic", maxLines: 100, issue: "#544" },
+    },
+  });
+  const exactCurrent = manifest({
+    contractPaths: [],
+    grandfathered: {
+      "apps/scheduler/src/core.ts": { class: "logic", maxLines: 100, issue: "#544" },
+      [pyPath]: { class: "logic", maxLines: 3357, issue: "#544" },
+    },
+  });
+  const exactResult = evaluateGate({
+    manifest: exactCurrent,
+    previous,
+    files: ["apps/scheduler/src/core.ts", pyPath],
+    contentsByPath: {
+      "apps/scheduler/src/core.ts": linesOf(100),
+      [pyPath]: linesOf(3357),
+    },
+  });
+  assert.deepEqual(
+    exactResult.findings.filter((f) => f.kind === "error"),
+    [],
+  );
+
+  // 3. 新增 grandfathered 条目若登记高于当前精确行数的松弛上限必须报错
+  const slackCurrent = manifest({
+    contractPaths: [],
+    grandfathered: {
+      "apps/scheduler/src/core.ts": { class: "logic", maxLines: 100, issue: "#544" },
+      [pyPath]: { class: "logic", maxLines: 3400, issue: "#544" },
+    },
+  });
+  const slackResult = evaluateGate({
+    manifest: slackCurrent,
+    previous,
+    files: ["apps/scheduler/src/core.ts", pyPath],
+    contentsByPath: {
+      "apps/scheduler/src/core.ts": linesOf(100),
+      [pyPath]: linesOf(3357),
+    },
+  });
+  assert.ok(
+    slackResult.findings.some(
+      (f) => f.kind === "error" && f.path === pyPath && /exceeds current line count/.test(f.message),
+    ),
+  );
+
+  // 4. 既有已登记文件（含 .py）一旦涨行或抬升 maxLines 依然严格报错
+  const existingPyPrev = manifest({
+    contractPaths: [],
+    grandfathered: {
+      [pyPath]: { class: "logic", maxLines: 3357, issue: "#544" },
+    },
+  });
+  const grownPy = evaluateGate({
+    manifest: existingPyPrev,
+    previous: existingPyPrev,
+    files: [pyPath],
+    contentsByPath: { [pyPath]: linesOf(3358) },
+  });
+  assert.ok(
+    grownPy.findings.some(
+      (f) => f.kind === "error" && f.path === pyPath && /split the file/.test(f.message),
+    ),
+  );
 });
