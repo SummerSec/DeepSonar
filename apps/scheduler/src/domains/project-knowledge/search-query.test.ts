@@ -4,11 +4,13 @@ import test from "node:test";
 import {
   buildBoundedKnowledgeCatalogEntries,
   extractBoundedKnowledgeSummary,
+  freezeProjectKnowledgeCatalog,
   KNOWLEDGE_CATALOG_SUMMARY_MAX_BYTES,
   KNOWLEDGE_CATALOG_SUMMARY_MAX_CHARS,
   truncateBoundedKnowledgeSummary,
   type KnowledgeCatalogEntry,
 } from "./catalog-snapshot.js";
+import { setSharedAssetBlobStoreForTests, sharedAssetBlobUri, type BlobStore } from "../../blob-store/index.js";
 import {
   createProjectKnowledgeApplication,
   filterAndRankKnowledgeCatalogEntries,
@@ -258,4 +260,116 @@ test("#1790 search_project_knowledge 支持省略 query 确定性分页浏览、
   const multiPage2 = await invoke({ query: "project-a pre-auth 敏感信息", limit: 1, cursor: multi.next_cursor });
   assert.equal((multiPage2.items as KnowledgeSearchCatalogEntry[])[0]?.item_id, e1.item_id);
   assert.equal(multiPage2.next_cursor, null);
+});
+
+test("#1790 freezeProjectKnowledgeCatalog 仅读取同项目非受限条目摘要，绝不读取跨项目授权或受限版本 CAS Blob", async () => {
+  const FOREIGN_PROJECT_ID = "99999999-9999-4999-8999-999999999999";
+  const localBody = Buffer.from(JSON.stringify({ kind: "memory", content: "本地项目可复用登录前边界摘要" }), "utf8");
+  const localHash = sha256(localBody);
+  const foreignBody = Buffer.from(JSON.stringify({ kind: "skill", files: { "SKILL.md": "源项目私有技能正文绝不能被拷贝" } }), "utf8");
+  const foreignHash = sha256(foreignBody);
+  const restrictedBody = Buffer.from(JSON.stringify({ kind: "memory", content: "受限送评私有内容绝不能进入目录摘要" }), "utf8");
+  const restrictedHash = sha256(restrictedBody);
+
+  const blobs = new Map<string, Buffer>([
+    [sharedAssetBlobUri(localHash), localBody],
+    [sharedAssetBlobUri(foreignHash), foreignBody],
+    [sharedAssetBlobUri(restrictedHash), restrictedBody],
+  ]);
+  const existsCalls: string[] = [];
+  const getCalls: string[] = [];
+  setSharedAssetBlobStoreForTests({
+    kind: "fs",
+    exists: async (key) => { existsCalls.push(key); return blobs.has(key); },
+    get: async (key) => { getCalls.push(key); return blobs.get(key)!; },
+    put: async () => { throw new Error("unused"); },
+    materializeLocal: async () => { throw new Error("unused"); },
+  } satisfies BlobStore);
+
+  let capturedSql = "";
+  const mockDb = (async (strings: TemplateStringsArray) => {
+    capturedSql = strings.join("?");
+    return [
+      {
+        item_id: "00000000-0000-4000-8000-000000000001",
+        owner_project_id: PROJECT_ID,
+        version_id: "10000000-0000-4000-8000-000000000001",
+        version: 1,
+        kind: "memory",
+        hash: localHash,
+        title: "本地记忆",
+        logical_key: "task/local-memory",
+        keywords_json: ["web"],
+        grant_id: null,
+        blob_uri: sharedAssetBlobUri(localHash),
+        bytes: localBody.length,
+        skip_summary: false,
+      },
+      {
+        // 即使假想返回行意外带有 blob_uri，JS 双重防线也必须拦截跨项目 grant 条目。
+        item_id: "00000000-0000-4000-8000-000000000002",
+        owner_project_id: FOREIGN_PROJECT_ID,
+        version_id: "10000000-0000-4000-8000-000000000002",
+        version: 1,
+        kind: "skill",
+        hash: foreignHash,
+        title: "跨项目授权技能",
+        logical_key: "skill/foreign",
+        keywords_json: ["granted"],
+        grant_id: "20000000-0000-4000-8000-000000000002",
+        blob_uri: sharedAssetBlobUri(foreignHash),
+        bytes: foreignBody.length,
+        skip_summary: false,
+      },
+      {
+        // 同项目跨共享 hash 的受限 closeout 版本不得挂摘要，也不得单独触发 CAS 读取。
+        item_id: "00000000-0000-4000-8000-000000000003",
+        owner_project_id: PROJECT_ID,
+        version_id: "10000000-0000-4000-8000-000000000003",
+        version: 1,
+        kind: "memory",
+        hash: restrictedHash,
+        title: "受限送评版本",
+        logical_key: "task/restricted",
+        keywords_json: [],
+        grant_id: null,
+        blob_uri: sharedAssetBlobUri(restrictedHash),
+        bytes: restrictedBody.length,
+        skip_summary: true,
+      },
+      {
+        // 即使与本地普通条目共享同一内容 hash，跨项目授权条目也不得复用 summariesByHash。
+        item_id: "00000000-0000-4000-8000-000000000004",
+        owner_project_id: FOREIGN_PROJECT_ID,
+        version_id: "10000000-0000-4000-8000-000000000004",
+        version: 1,
+        kind: "skill",
+        hash: localHash,
+        title: "同哈希跨项目技能",
+        logical_key: "skill/foreign-same-hash",
+        keywords_json: ["granted"],
+        grant_id: "20000000-0000-4000-8000-000000000004",
+        blob_uri: null,
+        bytes: 0,
+        skip_summary: true,
+      },
+    ];
+  }) as unknown as KnowledgeDb;
+
+  try {
+    const frozen = await freezeProjectKnowledgeCatalog(mockDb, PROJECT_ID);
+    assert.equal(frozen.entries.length, 4);
+    assert.equal(frozen.entries[0]?.summary, "本地项目可复用登录前边界摘要");
+    assert.equal(frozen.entries[1]?.summary, undefined);
+    assert.equal(frozen.entries[2]?.summary, undefined);
+    assert.equal(frozen.entries[3]?.summary, undefined);
+    assert.deepEqual(existsCalls, [sharedAssetBlobUri(localHash)]);
+    assert.deepEqual(getCalls, [sharedAssetBlobUri(localHash)]);
+    // 校验 SQL 第二分支不关联 shared_asset_blobs
+    const unionParts = capturedSql.split(/UNION ALL/iu);
+    assert.equal(unionParts.length, 2);
+    assert.doesNotMatch(unionParts[1] ?? "", /shared_asset_blobs/iu);
+  } finally {
+    setSharedAssetBlobStoreForTests(null);
+  }
 });

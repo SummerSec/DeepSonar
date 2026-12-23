@@ -149,7 +149,7 @@ async function loadBoundedSummariesByHash(
   return summaries;
 }
 
-/** Metadata + bounded retrieval summary only. Exact grants never include source-project Memory or future versions. */
+/** Metadata + bounded retrieval summary for same-project unrestricted entries only. Exact grants never read or copy source-project content. */
 export async function freezeProjectKnowledgeCatalog(db: KnowledgeDb, projectId: string): Promise<FrozenKnowledgeCatalog> {
   const rows = await db`
     SELECT i.id AS item_id,i.project_id AS owner_project_id,v.id AS version_id,v.version,
@@ -160,16 +160,15 @@ export async function freezeProjectKnowledgeCatalog(db: KnowledgeDb, projectId: 
         JOIN project_knowledge_work w ON w.id=p.work_id
         WHERE p.project_id=v.project_id AND p.candidate_version_id=v.id
           AND w.trigger_key LIKE ${CLOSEOUT_EVALUATION_PREFIX + "%"}
-      ) AS is_restricted_closeout
+      ) AS skip_summary
     FROM project_knowledge_items i JOIN project_knowledge_versions v ON v.id=i.active_version_id
       LEFT JOIN shared_asset_blobs b ON b.content_sha256=v.content_sha256
     WHERE i.project_id=${projectId} AND i.status='active' AND v.revoked_at IS NULL
     UNION ALL
     SELECT i.id,i.project_id,v.id,v.version,i.kind,v.content_sha256,i.title,i.logical_key,i.keywords_json,g.id,
-      b.blob_uri,b.bytes,false
+      NULL::text,0::bigint,true
     FROM project_knowledge_grants g JOIN project_knowledge_items i ON i.id=g.item_id
       JOIN project_knowledge_versions v ON v.id=g.version_id
-      LEFT JOIN shared_asset_blobs b ON b.content_sha256=v.content_sha256
     WHERE g.grantee_project_id=${projectId} AND g.revoked_at IS NULL AND v.revoked_at IS NULL
       AND i.kind='skill' AND i.status='active'
       AND (i.active_version_id=v.id OR EXISTS (
@@ -188,12 +187,13 @@ export async function freezeProjectKnowledgeCatalog(db: KnowledgeDb, projectId: 
   const restrictedVersionIds = new Set<string>();
   const summaryRows = rows.map((row) => {
     const hash = String(row.hash);
-    const skipSummary = Boolean(row.is_restricted_closeout);
+    const ownerProjectId = String(row.owner_project_id);
+    const skipSummary = Boolean(row.skip_summary) || Boolean(row.grant_id) || ownerProjectId !== projectId;
     if (skipSummary) restrictedVersionIds.add(String(row.version_id));
     return {
       hash,
-      blobUri: typeof row.blob_uri === "string" ? row.blob_uri : null,
-      bytes: Number(row.bytes ?? 0),
+      blobUri: skipSummary ? null : (typeof row.blob_uri === "string" ? row.blob_uri : null),
+      bytes: skipSummary ? 0 : Number(row.bytes ?? 0),
       skipSummary,
     };
   });
