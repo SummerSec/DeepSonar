@@ -19,6 +19,8 @@ import {
   gatewayUpstreamSocketFromEnv,
   bindGatewayProxyToOpenSandboxNetwork,
   ensureGatewayProxy,
+  isNetworkEndpointAlreadyExistsError,
+  isValidIpv4,
   resetManagedGatewayStateForTests,
   setGatewayDockerForTests,
 } from "./runtime-gateway.js";
@@ -232,6 +234,162 @@ test.describe("managed gateway stale cache rediscovery", { concurrency: 1 }, () 
     });
     assert.deepEqual(bind, { hostname: GATEWAY_PROXY, ip: "172.20.0.8" });
     assert.equal(countCreates(fake.calls), 0);
+  });
+
+  test("#1783 concurrent bridge connect hitting endpoint already exists re-verifies proxy identity and valid IPv4", async () => {
+    assert.equal(isValidIpv4("172.17.0.3"), true);
+    assert.equal(isValidIpv4("256.0.0.1"), false);
+    assert.equal(isValidIpv4("::1"), false);
+    assert.equal(isValidIpv4(""), false);
+    assert.equal(
+      isNetworkEndpointAlreadyExistsError(
+        new Error("Error response from daemon: endpoint with name deepsonar-gateway-proxy already exists in network bridge"),
+      ),
+      true,
+    );
+    assert.equal(isNetworkEndpointAlreadyExistsError(new Error("Error response from daemon: network bridge not found")), false);
+
+    // 1) 并发竞态：两条绑定同时在初次 inspect 时未看到 bridge，第一条抢先连上；
+    //    第二条带别名连接失败，普通连接报 endpoint already exists，复核同一容器 ID 且 IPv4 有效后复用绑定。
+    const proxyId = "gateway-race-id-1783";
+    let live: LiveGateway = { id: proxyId, networks: defaultNetworks() };
+    let bridgeConnected = false;
+    let firstConnectSeen = false;
+    let releaseFirstInspect!: () => void;
+    const bothInspectedBeforeConnect = new Promise<void>((resolve) => {
+      releaseFirstInspect = resolve;
+    });
+    let initialProxyNetInspects = 0;
+
+    const baseFake = createGatewayDockerFake({ live: () => live });
+    const raceDocker = async (...args: string[]): Promise<string> => {
+      const [cmd] = args;
+      if (cmd === "inspect") {
+        const format = args[2] ?? "";
+        const target = args.at(-1) ?? "";
+        if (target.startsWith("sandbox-egress-")) {
+          if (format.includes("json .NetworkSettings.Networks")) {
+            return JSON.stringify({ bridge: { IPAddress: "172.17.0.5" } });
+          }
+          return target;
+        }
+        if (target === proxyId && format.includes("json .NetworkSettings.Networks") && !bridgeConnected) {
+          initialProxyNetInspects += 1;
+          const snapshot = JSON.stringify(live.networks ?? defaultNetworks());
+          if (initialProxyNetInspects === 2) releaseFirstInspect();
+          if (initialProxyNetInspects <= 2) await bothInspectedBeforeConnect;
+          return snapshot;
+        }
+      }
+      if (cmd === "network" && args[1] === "connect") {
+        const hasAlias = args[2] === "--alias";
+        if (hasAlias) {
+          throw new Error("Error response from daemon: network-scoped alias is supported only for containers in user defined networks");
+        }
+        if (!firstConnectSeen) {
+          firstConnectSeen = true;
+          bridgeConnected = true;
+          live.networks = { ...(live.networks ?? defaultNetworks()), bridge: { IPAddress: "172.17.0.9" } };
+          return "";
+        }
+        throw new Error(`Error response from daemon: endpoint with name ${GATEWAY_PROXY} already exists in network bridge`);
+      }
+      return baseFake.docker(...args);
+    };
+
+    setGatewayDockerForTests({
+      docker: baseFake.docker,
+      dockerTimed: baseFake.dockerTimed,
+      dockerApiJson: baseFake.dockerApiJson,
+    });
+    // 预热托管 Gateway 缓存，复现生产中两个并发 Job 同时进入 bridge 网络绑定阶段的竞态。
+    await ensureGatewayProxy(UPSTREAM, IMAGE);
+
+    setGatewayDockerForTests({
+      docker: raceDocker,
+      dockerTimed: baseFake.dockerTimed,
+      dockerApiJson: baseFake.dockerApiJson,
+    });
+    const [a, b] = await Promise.all([
+      bindGatewayProxyToOpenSandboxNetwork({ sandboxId: "sbx-race-1", upstreamUrl: UPSTREAM, image: IMAGE }),
+      bindGatewayProxyToOpenSandboxNetwork({ sandboxId: "sbx-race-2", upstreamUrl: UPSTREAM, image: IMAGE }),
+    ]);
+    assert.deepEqual(a, { hostname: GATEWAY_PROXY, ip: "172.17.0.9" });
+    assert.deepEqual(b, { hostname: GATEWAY_PROXY, ip: "172.17.0.9" });
+  });
+
+  test("#1783 endpoint already exists fails closed on replaced container identity, missing/invalid IPv4, or unrelated connect error", async () => {
+    const scenarios = [
+      {
+        name: "different container owns GATEWAY_PROXY name",
+        onPlainConnect: (state: { live: LiveGateway }) => {
+          state.live = {
+            id: "different-container-id-9999",
+            networks: { ...defaultNetworks(), bridge: { IPAddress: "172.17.0.9" } },
+          };
+          throw new Error(`Error response from daemon: endpoint with name ${GATEWAY_PROXY} already exists in network bridge`);
+        },
+        expectError: /container identity changed/,
+      },
+      {
+        name: "same container lacks IPv4 on bridge",
+        onPlainConnect: (state: { live: LiveGateway }) => {
+          state.live.networks = { ...defaultNetworks(), bridge: { IPAddress: "" } };
+          throw new Error(`Error response from daemon: endpoint with name ${GATEWAY_PROXY} already exists in network bridge`);
+        },
+        expectError: /no valid IPv4/,
+      },
+      {
+        name: "same container only has non-IPv4 address on bridge",
+        onPlainConnect: (state: { live: LiveGateway }) => {
+          state.live.networks = { ...defaultNetworks(), bridge: { IPAddress: "fd00::2" } };
+          throw new Error(`Error response from daemon: endpoint with name ${GATEWAY_PROXY} already exists in network bridge`);
+        },
+        expectError: /no valid IPv4/,
+      },
+      {
+        name: "unrelated docker network connect error is not swallowed",
+        onPlainConnect: () => {
+          throw new Error("Error response from daemon: network bridge not found");
+        },
+        expectError: /network bridge not found/,
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      resetManagedGatewayStateForTests();
+      const state: { live: LiveGateway } = {
+        live: { id: "expected-gateway-id-1783", networks: defaultNetworks() },
+      };
+      const baseFake = createGatewayDockerFake({ live: () => state.live });
+      setGatewayDockerForTests({
+        docker: async (...args: string[]) => {
+          const [cmd] = args;
+          if (cmd === "inspect" && (args.at(-1) ?? "").startsWith("sandbox-egress-")) {
+            if ((args[2] ?? "").includes("json .NetworkSettings.Networks")) {
+              return JSON.stringify({ bridge: { IPAddress: "172.17.0.5" } });
+            }
+            return args.at(-1) ?? "";
+          }
+          if (cmd === "network" && args[1] === "connect") {
+            if (args[2] === "--alias") throw new Error("network-scoped alias unsupported on bridge");
+            scenario.onPlainConnect(state);
+          }
+          return baseFake.docker(...args);
+        },
+        dockerTimed: baseFake.dockerTimed,
+        dockerApiJson: baseFake.dockerApiJson,
+      });
+      await assert.rejects(
+        () => bindGatewayProxyToOpenSandboxNetwork({
+          sandboxId: `sbx-neg-${scenario.name.slice(0, 6)}`,
+          upstreamUrl: UPSTREAM,
+          image: IMAGE,
+        }),
+        scenario.expectError,
+        scenario.name,
+      );
+    }
   });
 });
 

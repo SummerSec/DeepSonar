@@ -679,6 +679,18 @@ export async function preheatManagedGateway(input: {
   await ensureGatewayProxy(input.upstreamUrl, input.image, { createTimeoutMs: input.createTimeoutMs });
 }
 
+const IPV4_OCTET_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+
+export function isValidIpv4(value: string): boolean {
+  const parts = value.split(".");
+  return parts.length === 4 && parts.every((part) => IPV4_OCTET_RE.test(part));
+}
+
+export function isNetworkEndpointAlreadyExistsError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return /endpoint(?:\s+with\s+name\s+[^\r\n]+?)?\s+already\s+exists\s+in\s+network/i.test(message);
+}
+
 /** Attach the path-filtering sidecar to an OpenSandbox egress network and return its IPv4. */
 export async function bindGatewayProxyToOpenSandboxNetwork(input: {
   sandboxId: string;
@@ -700,26 +712,57 @@ export async function bindGatewayProxyToOpenSandboxNetwork(input: {
     string,
     { IPAddress?: string }
   >;
-  const networkName = Object.keys(peerNets).find((name) => peerNets[name]?.IPAddress?.trim());
+  const networkName = Object.keys(peerNets).find((name) => {
+    const candidate = peerNets[name]?.IPAddress?.trim() ?? "";
+    return candidate.length > 0 && isValidIpv4(candidate);
+  });
   if (!networkName) throw new Error("OpenSandbox sandbox has no IPv4 network for Gateway proxy");
   const proxyId = (await docker("inspect", "--format", "{{.Id}}", GATEWAY_PROXY)).trim();
   const proxyNets = JSON.parse(await docker("inspect", "--format", "{{json .NetworkSettings.Networks}}", proxyId)) as Record<
     string,
     { IPAddress?: string }
   >;
+  let endpointAlreadyExistsError: unknown = null;
   if (!(networkName in proxyNets)) {
     try {
       await docker("network", "connect", "--alias", GATEWAY_PROXY, networkName, proxyId);
     } catch {
-      await docker("network", "connect", networkName, proxyId);
+      try {
+        await docker("network", "connect", networkName, proxyId);
+      } catch (connectError) {
+        if (!isNetworkEndpointAlreadyExistsError(connectError)) throw connectError;
+        endpointAlreadyExistsError = connectError;
+      }
+    }
+  }
+  if (endpointAlreadyExistsError) {
+    let currentProxyId: string;
+    try {
+      currentProxyId = (await docker("inspect", "--format", "{{.Id}}", GATEWAY_PROXY)).trim();
+    } catch (inspectError) {
+      throw new Error(
+        `${GATEWAY_PROXY} endpoint already exists on ${networkName}, and re-inspecting proxy identity failed: ${inspectError instanceof Error ? inspectError.message : String(inspectError)}`,
+        { cause: endpointAlreadyExistsError },
+      );
+    }
+    if (!currentProxyId || currentProxyId !== proxyId) {
+      throw new Error(
+        `${GATEWAY_PROXY} endpoint already exists on ${networkName}, but container identity changed (expected=${proxyId.slice(0, 12)}, actual=${currentProxyId.slice(0, 12) || "missing"})`,
+        { cause: endpointAlreadyExistsError },
+      );
     }
   }
   const refreshed = JSON.parse(await docker("inspect", "--format", "{{json .NetworkSettings.Networks}}", proxyId)) as Record<
     string,
     { IPAddress?: string }
   >;
-  const ip = refreshed[networkName]?.IPAddress?.trim();
-  if (!ip) throw new Error(`${GATEWAY_PROXY} missing IPv4 on ${networkName}`);
+  const ip = refreshed[networkName]?.IPAddress?.trim() ?? "";
+  if (!ip || !isValidIpv4(ip)) {
+    const detail = endpointAlreadyExistsError
+      ? `${GATEWAY_PROXY} endpoint already exists on ${networkName}, but expected container ${proxyId.slice(0, 12)} has no valid IPv4 (observed=${ip || "empty"})`
+      : `${GATEWAY_PROXY} missing valid IPv4 on ${networkName}`;
+    throw new Error(detail, endpointAlreadyExistsError ? { cause: endpointAlreadyExistsError } : undefined);
+  }
   return { hostname: GATEWAY_PROXY, ip };
 }
 
