@@ -2578,7 +2578,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/findings/{id}/report",
     summary: "为 confirmed Finding 生成或刷新版本化报告",
-    description: "同一 Finding 最多一个活动报告；刷新追加版本，不改写 Finding 技术状态。",
+    description: "同一 Finding 最多一个活动报告；刷新追加版本，不改写 Finding 技术状态。默认走免 LLM 沙箱的确定性模板直出；显式传 llm_polish=true 时启用模型润色。",
     scope: "jobs:control",
     tags: ["Reports"],
   },

@@ -18,6 +18,8 @@ import { frozenTaskContract, taskContractPreflight, TaskContractBlockedError } f
 import {requestKnowledgeAdvance} from "./dispatcher-knowledge-gate.js";
 import { assertFrozenCliCapabilities } from "./domains/cli-capability/frozen.js";
 import { materializeReportInput } from "./report-input.js";
+import { allowedVerifyTriggerFindingIds } from "./domains/hub-orchestration/waiting-evidence-batch.js";
+import { executeDeterministicFindingReportJob, isDeterministicFindingReportJob } from "./deterministic-finding-report.js";
 import { assertCurrentRuntimeImageKey } from "@deepsonar/shared-types";
 import { randomUUID } from "node:crypto";
 import { attemptSnapshotIdentity } from "./domains/job-attempt/snapshot-identity.js";
@@ -750,9 +752,10 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     const snapshot = job.agent_snapshot_json as AgentRuntimeSnapshot | null;
     if (!snapshot) throw new Error(`job ${jobId} 缺少冻结的 Agent 运行快照`);
     await preflightHumanContinuation(job,attemptId);
+    const deterministicFindingReport = isDeterministicFindingReportJob(job);
     // First pre-call checkpoint: persist the kernel budget receipt or durable
     // no-start authority before any runtime IO; never start an Agent on invalid history.
-    if (useReal) {
+    if (useReal && !deterministicFindingReport) {
       try { if (!await ensureDispatchGatewayRequestBudget(sql, { jobId, attemptId, snapshot })) return; }
       catch (error) {
         gatewaySnapshotPreflightRejected = error instanceof GatewayRequestBudgetError;
@@ -764,6 +767,10 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     }
     assertFrozenCliCapabilities(snapshot);
     if (job.type === "report") await materializeReportInput(job);
+    if (deterministicFindingReport) {
+      await executeDeterministicFindingReportJob(job, attemptId);
+      return;
+    }
     // Fail closed before sandbox provision when a Pi catalog id cannot be
     // mapped to one authenticated models.json route.
     assertPiSnapshotLaunchSelection(snapshot);
@@ -1487,31 +1494,35 @@ async function executeFake(jobId: string, type: string) {
         });
         return;
       }
-      // verify 未通过 / 失败 → 派发 review + test 补证（绑定 finding）
+      // verify 未通过 / 失败 → 为批量（最多 K<=5）待证 Finding 派发独立 review + test 补证
       if (trigger.kind === "verify_rework" || trigger.kind === "verify_failed") {
-        const findingId = trigger.finding_id;
-        const refs = findingId
-          ? await sql`SELECT node_id AS id FROM findings WHERE id = ${findingId} AND node_id IS NOT NULL`
-          : [];
-        const from = refs.map((r) => r.id as string);
+        const batchIds = [...allowedVerifyTriggerFindingIds(trigger as Record<string, unknown>)];
         const review = chooseRole("review");
         const test = chooseRole("test");
+        const projectRules = job ? await rulesForProject(sql, job.project_id as string) : null;
+        const maxIntents = Math.max(2, Number(projectRules?.maxIntentsPerDecision ?? 8));
         const intents: Array<Record<string, unknown>> = [];
-        if (review) {
-          intents.push({
-            from,
-            role: review.name,
-            description: `独立复核 Finding：补充 review 证据`,
-            prompt: `对绑定 Finding 做独立静态/逻辑复核，通过 emit_fact 提交 verification.evidence_kind=review 的结构化证据。finding_id=${findingId}`,
-          });
-        }
-        if (test) {
-          intents.push({
-            from,
-            role: test.name,
-            description: `实测 Finding：补充 runtime test 证据`,
-            prompt: `对绑定 Finding 做实际 runtime_test，通过 emit_fact 提交 verification.evidence_kind=test 的结构化证据（含 subject_revision/steps/expected/actual/artifact_refs/attempted_refutation）。先依据目标语言和构建文件检查 Scheduler 冻结镜像内与目标相关的预装工具：Java 用 command -v java、java -version；使用 Maven 时再用 command -v mvn、mvn -v；Python 用对应 python3.x/uv；Go 用 command -v go、go version；Rust 用 command -v rustc、rustc --version、command -v cargo、cargo --version。禁止 apt-get、下载 JDK/Maven 压缩包、./mvnw 或其它工具链 bootstrap fallback。相关工具缺失时提交 outcome=inconclusive 的结构化 Fact；人工授权阻塞使用 request_human 与显式 subject，不得臆造 confirmed。finding_id=${findingId}`,
-          });
+        for (const findingId of batchIds) {
+          if (intents.length >= maxIntents) break;
+          const refs = await sql`SELECT node_id AS id FROM findings WHERE id = ${findingId} AND node_id IS NOT NULL`;
+          const from = refs.map((r) => r.id as string);
+          if (from.length === 0) continue;
+          if (review && intents.length < maxIntents) {
+            intents.push({
+              from,
+              role: review.name,
+              description: `独立复核 Finding：补充 review 证据`,
+              prompt: `对绑定 Finding 做独立静态/逻辑复核，通过 emit_fact 提交 verification.evidence_kind=review 的结构化证据。finding_id=${findingId}`,
+            });
+          }
+          if (test && intents.length < maxIntents) {
+            intents.push({
+              from,
+              role: test.name,
+              description: `实测 Finding：补充 runtime test 证据`,
+              prompt: `对绑定 Finding 做实际 runtime_test，通过 emit_fact 提交 verification.evidence_kind=test 的结构化证据（含 subject_revision/steps/expected/actual/artifact_refs/attempted_refutation）。先依据目标语言和构建文件检查 Scheduler 冻结镜像内与目标相关的预装工具：Java 用 command -v java、java -version；使用 Maven 时再用 command -v mvn、mvn -v；Python 用对应 python3.x/uv；Go 用 command -v go、go version；Rust 用 command -v rustc、rustc --version、command -v cargo、cargo --version。禁止 apt-get、下载 JDK/Maven 压缩包、./mvnw 或其它工具链 bootstrap fallback。相关工具缺失时提交 outcome=inconclusive 的结构化 Fact；人工授权阻塞使用 request_human 与显式 subject，不得臆造 confirmed。finding_id=${findingId}`,
+            });
+          }
         }
         if (intents.length > 0) {
           await emit("hub_decision", { intents });

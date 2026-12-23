@@ -10,6 +10,7 @@ import { sql } from "./db.js";
 import { freezeJobRuntimeConfiguration } from "./job-runtime-freeze.js";
 import { planCompletionBlockers } from "./domains/plan-protocol/decision.js";
 import { evaluateAttemptAndEffectCloseBlockers, evaluateCoverageFrontierCloseBlockers } from "./domains/hub-orchestration/close-gate.js";
+import { resolveVerifyFollowupMissingEvidence } from "./domains/hub-orchestration/waiting-evidence-batch.js";
 import { invalidVerification } from "./control-input.js";
 import {
   careSeverities,
@@ -1438,9 +1439,7 @@ export function buildVerificationFollowupPayload(
   if (kind === "hub_finding" && role !== "review" && role !== "test") return null;
   const findingId = trigger.finding_id as string | undefined;
   if (!findingId) return null;
-  const missing = Array.isArray(trigger.missing_evidence)
-    ? (trigger.missing_evidence as string[])
-    : ["independent_review", "runtime_test"];
+  const missing = resolveVerifyFollowupMissingEvidence(trigger, findingId);
   return {
     finding_id: findingId,
     // 每个补证 Job 只承担一种证据职责；服务端接收证据时再次校验 role ↔ evidence_kind。

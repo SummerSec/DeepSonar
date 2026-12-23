@@ -9,6 +9,7 @@ import { assertNoGoalReviewAuthority } from "../../task-goal-review-input.js";
 import { prepareTaskResult } from "../../task-result-ingestion.js";
 import { analysisCompleteGateExpected, type AnalysisGateEffectReconciliation } from "./completion-feedback.js";
 import { readCanvasEffectCloseSummary } from "../hub-orchestration/close-gate.js";
+import { allowedVerifyTriggerFindingIds } from "../hub-orchestration/waiting-evidence-batch.js";
 import { createHash } from "node:crypto";
 import { findingSourceDigest } from "../artifacts/model.js";
 import { admitTaskOutcomeCandidate } from "../../task-outcome-admission.js";
@@ -886,7 +887,7 @@ export function createEventIngestionSideEffectApplication(
       const finding = resolution.finding;
       if (
         ["verify_rework", "verify_failed"].includes(decisionTrigger.kind ?? "")
-        && (!finding || decisionTrigger.finding_id !== finding.id)
+        && (!finding || !allowedVerifyTriggerFindingIds(decisionTrigger).has(finding.id))
       ) {
         throw invalidVerification(
           "Verify trigger 必须与 review/test intent 的 canonical Finding 一致，无法绑定验证目标。",

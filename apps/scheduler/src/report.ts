@@ -102,6 +102,12 @@ async function reconcileTerminalFindingReportJob(
 }
 
 import { attachVulnologyToFindingMarkdown, extractVulnologyReportSummary, renderVulnologyReportLines, type VulnologyReportSummary } from "./vulnology-report-projection.js";
+import {
+  compactTaskReportInputForFreeze,
+  DETERMINISTIC_FINDING_REPORT_SUMMARY,
+  hydrateTaskReportInput,
+  renderDeterministicFindingMarkdown,
+} from "./deterministic-finding-report.js";
 
 export interface ReportInputFinding {
   id: string;
@@ -869,7 +875,7 @@ function defaultMarkdown(input: ReportInput): string {
   return lines.join("\n");
 }
 
-export type ReportMarkdownFallback = "coverage" | "numeric" | "task_outcome" | null;
+export type ReportMarkdownFallback = "coverage" | "numeric" | "task_outcome" | "deterministic" | null;
 
 
 /**
@@ -943,10 +949,20 @@ export function finalizeFindingReportMarkdown(
     return { markdown, numeric: checkReportNumericFidelity(declared, { markdown: body }), usedDefault: "task_outcome" };
   }
   let markdown = agentText.trim();
+  if (markdown === DETERMINISTIC_FINDING_REPORT_SUMMARY) {
+    markdown = renderDeterministicFindingMarkdown(input);
+    const declared = declaredQuantitiesFromPayloads([
+      { id: input.finding.id, verify_status: "confirmed", quantities: input.finding.quantities },
+    ]);
+    const numeric = checkReportNumericFidelity(declared, { markdown });
+    markdown = [reportCitationSection(deliveredCitations(citations, "deterministic")), markdown].filter(Boolean).join("\n\n");
+    markdown = attachVulnologyToFindingMarkdown(markdown, input.finding.formal_verification);
+    return { markdown, numeric, usedDefault: "deterministic" };
+  }
   const coverageOk = markdown.includes(input.finding.id) || markdown.includes(input.finding.title);
   let usedDefault: ReportMarkdownFallback = null;
   if (markdown.length < 20 || !coverageOk) {
-    markdown = defaultFindingMarkdown(input);
+    markdown = renderDeterministicFindingMarkdown(input);
     usedDefault = "coverage";
   }
   const declared = declaredQuantitiesFromPayloads([
@@ -954,59 +970,13 @@ export function finalizeFindingReportMarkdown(
   ]);
   let numeric = checkReportNumericFidelity(declared, { markdown });
   if (!numeric.ok && usedDefault === null && coverageOk) {
-    markdown = defaultFindingMarkdown(input);
+    markdown = renderDeterministicFindingMarkdown(input);
     usedDefault = "numeric";
     numeric = checkReportNumericFidelity(declared, { markdown });
   }
   markdown = [reportCitationSection(deliveredCitations(citations, usedDefault)), markdown].filter(Boolean).join("\n\n");
   markdown = attachVulnologyToFindingMarkdown(markdown, input.finding.formal_verification);
   return { markdown, numeric, usedDefault };
-}
-
-function defaultFindingMarkdown(input: FindingReportInput): string {
-  const f = input.finding;
-  const lines = [
-    `# [${f.severity ?? "未评分"}] ${f.title}`,
-    "",
-    `- Finding ID: \`${f.id}\``,
-    `- Fingerprint: \`${f.fingerprint}\``,
-    `- Project: ${input.project.name}`,
-    `- Task: ${input.task.title}`,
-    `- Verification: confirmed`,
-    `- Profile: ${f.profile}`,
-    `- Category: ${f.category ?? "uncategorized"}`,
-    `- Report version: ${input.report_version}`,
-  ];
-  if (f.scoring) {
-    lines.push(`- Scoring: ${String(f.scoring.standard)} ${String(f.scoring.version)} · ${String(f.scoring.base_score ?? "unsupported")}`);
-    lines.push(`- Vector: \`${String(f.scoring.vector ?? "unknown")}\``);
-  }
-  if (f.location) lines.push(`- Location: \`${f.location}\``);
-  lines.push("", "## Summary", "", f.summary || "No summary was recorded.");
-  if ((f.quantities ?? []).length > 0) {
-    lines.push("", "## Quantities", "");
-    for (const quantity of f.quantities ?? []) {
-      lines.push(`- ${formatQuantityLine(quantity)}`);
-    }
-  }
-  lines.push("", "## Verification", "");
-  for (const round of input.verification_rounds) {
-    lines.push(`- Round ${round.attempt}: ${round.final_outcome ?? round.status}${round.summary ? ` - ${round.summary}` : ""}`);
-  }
-  lines.push("", "## Evidence snapshot", "", `- Review evidence: ${input.evidence.review.length}`);
-  lines.push(`- Test evidence: ${input.evidence.test.length}`);
-  if (input.input_truncated) {
-    lines.push(`- Input truncated to ${input.input_budget_chars} characters`);
-    lines.push(`- Omitted: review=${input.evidence.omitted.review}, test=${input.evidence.omitted.test}, rounds=${input.evidence.omitted.rounds}`);
-  }
-  if (input.limitations.length > 0) lines.push(`- Limitations: ${input.limitations.join(", ")}`);
-  if (Object.keys(f.details).length > 0) {
-    lines.push("", "## Structured details", "", "```json", JSON.stringify(f.details, null, 2), "```");
-  }
-  const vulnologyLines = renderVulnologyReportLines(f.formal_verification);
-  if (vulnologyLines.length > 0) lines.push("", ...vulnologyLines);
-  lines.push("", "---", `_Frozen at ${input.frozen_at}; this report does not change Finding state._`);
-  return lines.join("\n");
 }
 
 export interface FindingReportDispatchResult {
@@ -1024,7 +994,7 @@ export interface FindingReportDispatchResult {
 export async function maybeDispatchFindingReport(
   tx: Tx,
   findingId: string,
-  opts: { force?: boolean } = {},
+  opts: { force?: boolean; llmPolish?: boolean } = {},
 ): Promise<FindingReportDispatchResult> {
   const [candidate] = await tx`
     SELECT j.canvas_id FROM findings f JOIN jobs j ON j.id = f.job_id WHERE f.id = ${findingId}`;
@@ -1098,6 +1068,7 @@ export async function maybeDispatchFindingReport(
       payload_json: {
         scheduling_purpose: "report",
         kind: "finding_report",
+        report_mode: opts.llmPolish ? "llm_polish" : "deterministic",
         finding_id: findingId,
         finding_report_id: reportId,
         report_version: version,
@@ -1315,7 +1286,7 @@ export async function maybeDispatchReport(
     // SAFETY: postgres.js transaction handles have the same tagged-template interface.
     tx as unknown as typeof sql, { projectId, type: "report" }, snapshot);
   const reportInput = await buildReportInput(canvasId, tx as unknown as typeof sql);
-  const inputBytes = freezeReportSources(reportInput, runtimeSnapshot.shared_assets ?? []);
+  const inputBytes = freezeReportSources(compactTaskReportInputForFreeze(reportInput), runtimeSnapshot.shared_assets ?? []);
   const inputSha = sha256(inputBytes);
   const versionPlan = planTaskReportVersion(
     existing
@@ -1509,6 +1480,7 @@ async function finalizeFindingReportJob(
     await storeReportCitations(tx, "finding", String(report.id), deliveredCitations(opts.reportCitations, resolved.usedDefault));
     const summary = {
       asset_citations_recorded: true,
+      generation_mode: resolved.usedDefault === "deterministic" ? "deterministic" : "llm",
       task_outcome: outcomeSarifProperties(input.task_outcome),
       finding_id: input.finding.id,
       fingerprint: input.finding.fingerprint,
@@ -1681,7 +1653,7 @@ export async function finalizeReportJob(
   if (sha256(inputBytes) !== report.input_sha256) {
     throw new Error(`task report input digest mismatch: ${report.id}`);
   }
-  const input = JSON.parse(inputBytes.toString("utf8")) as ReportInput;
+  const input = hydrateTaskReportInput(JSON.parse(inputBytes.toString("utf8")) as Record<string, unknown>);
   const version = Number(report.version);
   const dir = reportDir(canvasId, version);
   await mkdir(dir, { recursive: true });
@@ -1905,9 +1877,10 @@ export async function getFindingReportById(id: string) {
 export async function createFindingReport(
   findingId: string,
   force = true,
+  opts: { llmPolish?: boolean } = {},
 ): Promise<FindingReportDispatchResult> {
   return sql.begin(async (txRaw) =>
-    maybeDispatchFindingReport(txRaw as unknown as Tx, findingId, { force })
+    maybeDispatchFindingReport(txRaw as unknown as Tx, findingId, { force, llmPolish: opts.llmPolish })
   );
 }
 
