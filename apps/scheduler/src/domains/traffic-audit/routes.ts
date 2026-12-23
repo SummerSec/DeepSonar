@@ -1,6 +1,7 @@
 import { Readable } from "node:stream";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { sql } from "../../db.js";
+import { DatabaseConflictExhaustedError } from "../../db-conflict-retry.js";
 import { isUuid, PROJECT_MISMATCH, projectScopeAllows } from "../../project-scope.js";
 import {
   BURP_HISTORY_TABS,
@@ -654,6 +655,12 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
       } catch (error) {
         if (error instanceof Error && error.message.startsWith("traffic_body_blob_")) {
           return reply.code(400).send({ error: error.message, error_code: "INVALID_BODY_BLOB_REF" });
+        }
+        if (error instanceof DatabaseConflictExhaustedError) {
+          return reply.code(503).send({
+            error: "traffic audit ingest temporarily conflicted; retry later",
+            error_code: "TRAFFIC_INGEST_DB_CONFLICT",
+          });
         }
         throw error;
       }

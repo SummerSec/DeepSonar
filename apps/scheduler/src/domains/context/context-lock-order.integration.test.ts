@@ -217,10 +217,10 @@ if (!testDatabaseUrl) {
         })(), release);
         try {
           await jobHeld.promise;
-          await waitForBlocked(sql, contextPid, gatewayPid, /\bSELECT\b[\s\S]*\bFROM jobs\b[\s\S]*\bFOR UPDATE\b/i);
+          await waitForBlocked(sql, contextPid, gatewayPid, /\bSELECT\b[\s\S]*\bFROM jobs\b[\s\S]*\bFOR (?:NO KEY )?UPDATE\b/i);
           probeAttempt.resolve();
           await attemptProbed.promise;
-          await waitForBlocked(sql, contextPid, gatewayPid, /\bSELECT\b[\s\S]*\bFROM jobs\b[\s\S]*\bFOR UPDATE\b/i);
+          await waitForBlocked(sql, contextPid, gatewayPid, /\bSELECT\b[\s\S]*\bFROM jobs\b[\s\S]*\bFOR (?:NO KEY )?UPDATE\b/i);
         } finally {
           release();
           await Promise.allSettled([gateway, persist]);
