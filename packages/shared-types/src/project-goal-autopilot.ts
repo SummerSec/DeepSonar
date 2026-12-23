@@ -165,6 +165,48 @@ export interface ProjectGoalRevisionItem {
   created_at: string;
 }
 
+export const IN_FLIGHT_DECISION_JOB_STATUSES = [
+  "pending",
+  "claimed",
+  "provisioning",
+  "running",
+] as const;
+export type InFlightDecisionJobStatus = typeof IN_FLIGHT_DECISION_JOB_STATUSES[number];
+
+export interface ProjectGoalDispatchedTaskRef {
+  canvas_id: string;
+  title: string;
+}
+
+export interface ProjectGoalInFlightDecisionJob {
+  id: string;
+  status: InFlightDecisionJobStatus;
+  goal_round_id: string | null;
+  goal_revision: number | null;
+  trigger_signal: AutodispatchTriggerSignal | null;
+  agent_cli: string | null;
+  model: string | null;
+  created_at: string;
+  claimed_at: string | null;
+  started_at: string | null;
+  heartbeat_at: string | null;
+  latest_event_type: string | null;
+  latest_event_message: string | null;
+  latest_event_at: string | null;
+}
+
+export interface ProjectGoalRecentDecisionJob {
+  id: string;
+  status: string;
+  goal_round_id: string | null;
+  goal_revision: number | null;
+  trigger_signal: AutodispatchTriggerSignal | null;
+  error: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
 export interface ProjectAutodispatchDecisionItem {
   id: string;
   project_id: string;
@@ -173,10 +215,15 @@ export interface ProjectAutodispatchDecisionItem {
   trigger_signal: AutodispatchTriggerSignal;
   trigger_canvas_id: string | null;
   decision_job_id: string | null;
+  decision_job_status: string | null;
+  decision_job_started_at: string | null;
+  decision_job_finished_at: string | null;
+  decision_job_error: string | null;
   outcome: AutodispatchDecisionOutcome;
   reason_code: string | null;
   reason_detail: string | null;
   dispatched_canvas_ids: string[];
+  dispatched_tasks: ProjectGoalDispatchedTaskRef[];
   created_at: string;
 }
 
@@ -199,7 +246,8 @@ export interface ProjectGoalAutopilotResponse {
   ui_mode: ProjectGoalUiMode;
   current_round: ProjectGoalRoundItem | null;
   slots: ProjectSlotBreakdown;
-  in_flight_decision_job_id: string | null;
+  in_flight_decision_job: ProjectGoalInFlightDecisionJob | null;
+  latest_decision_job: ProjectGoalRecentDecisionJob | null;
   platform_blocker: {
     active: boolean;
     cause_code: string | null;

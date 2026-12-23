@@ -197,8 +197,22 @@ if (!testDatabaseUrl) {
       assert.ok(eval1.jobId);
       assert.equal(eval1.allowedDispatchCount, 2);
 
-      // 模拟认领运行中的 goal_dispatcher
-      await sql`UPDATE jobs SET status = 'running' WHERE id = ${eval1.jobId!}::uuid`;
+      // 模拟认领运行中的 goal_dispatcher 并写入进度事件，核对 GET /projects/:id/goal-autopilot 返回实时阶段与最新动态
+      await sql`UPDATE jobs SET status = 'running', started_at = now() WHERE id = ${eval1.jobId!}::uuid`;
+      await sql`
+        INSERT INTO events (job_id, event_id, job_seq, type, payload_json)
+        VALUES (${eval1.jobId!}::uuid, 'ev-goal-progress-1', 1, 'progress', '{"message":"正在核对未覆盖的支付回调模块"}'::jsonb)`;
+      const inFlightRes = await app.inject({
+        method: "GET",
+        url: `/projects/${projectA}/goal-autopilot`,
+        headers: globalHeaders,
+      });
+      assert.equal(inFlightRes.statusCode, 200);
+      const inFlightView = inFlightRes.json() as ProjectGoalAutopilotResponse;
+      assert.equal(inFlightView.in_flight_decision_job?.id, eval1.jobId);
+      assert.equal(inFlightView.in_flight_decision_job?.status, "running");
+      assert.equal(inFlightView.in_flight_decision_job?.trigger_signal, "manual_recheck");
+      assert.equal(inFlightView.in_flight_decision_job?.latest_event_message, "正在核对未覆盖的支付回调模块");
 
       // 超额提交（3 > 2）返回可修正拒绝（ControlInputError retryable），0 个新建画布
       await assert.rejects(
@@ -243,7 +257,20 @@ if (!testDatabaseUrl) {
       const autoCanvas = canvases.find((c) => c.id === dispatchedCanvasId);
       assert.equal(autoCanvas?.trigger_source, "goal_autodispatch");
 
-      await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${eval1.jobId!}::uuid`;
+      await sql`UPDATE jobs SET status = 'succeeded', finished_at = now() WHERE id = ${eval1.jobId!}::uuid`;
+      const postDispatchRes = await app.inject({
+        method: "GET",
+        url: `/projects/${projectA}/goal-autopilot`,
+        headers: globalHeaders,
+      });
+      assert.equal(postDispatchRes.statusCode, 200);
+      const postDispatchView = postDispatchRes.json() as ProjectGoalAutopilotResponse;
+      assert.equal(postDispatchView.in_flight_decision_job, null);
+      assert.equal(postDispatchView.latest_decision?.outcome, "dispatched");
+      assert.equal(postDispatchView.latest_decision?.decision_job_status, "succeeded");
+      assert.deepEqual(postDispatchView.latest_decision?.dispatched_tasks, [
+        { canvas_id: dispatchedCanvasId, title: "审计支付回调签名校验" },
+      ]);
 
       // 6. #1759 区分：真实 open human_requests vs 0 条 open human_requests 的单任务恢复等待
       const [dispatchedHubJob] = await sql<{ id: string }[]>`

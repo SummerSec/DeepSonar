@@ -4,16 +4,22 @@
  */
 
 import {
+  AUTODISPATCH_TRIGGER_SIGNALS,
   DEFAULT_MAX_DISPATCH_PER_WAKE,
   GOAL_DISPATCHER_ROLE_NAME,
+  IN_FLIGHT_DECISION_JOB_STATUSES,
   type AutodispatchDecisionOutcome,
   type AutodispatchTriggerSignal,
   type CreateProjectGoalRoundBody,
   type GoalRoundStatus,
   type GoalSleepReasonCode,
+  type InFlightDecisionJobStatus,
   type ProjectAutodispatchDecisionItem,
   type ProjectGoalAutopilotBlockerRef,
   type ProjectGoalAutopilotResponse,
+  type ProjectGoalDispatchedTaskRef,
+  type ProjectGoalInFlightDecisionJob,
+  type ProjectGoalRecentDecisionJob,
   type ProjectGoalRoundItem,
   type PutProjectGoalBody,
 } from "@deepsonar/shared-types";
@@ -63,12 +69,45 @@ export interface AutodispatchDecisionRow {
   trigger_signal: AutodispatchTriggerSignal;
   trigger_canvas_id: string | null;
   decision_job_id: string | null;
+  decision_job_status?: string | null;
+  decision_job_started_at?: string | Date | null;
+  decision_job_finished_at?: string | Date | null;
+  decision_job_error?: string | null;
   outcome: AutodispatchDecisionOutcome;
   reason_code: string | null;
   reason_detail: string | null;
   state_fingerprint: string | null;
   dispatched_canvas_ids: string[] | null;
   created_at: string | Date;
+}
+
+export interface InFlightDecisionJobRow {
+  id: string;
+  status: string;
+  goal_round_id: string | null;
+  goal_revision: number | null;
+  trigger_signal: string | null;
+  agent_cli: string | null;
+  model: string | null;
+  created_at: string | Date;
+  claimed_at: string | Date | null;
+  started_at: string | Date | null;
+  heartbeat_at: string | Date | null;
+  latest_event_type: string | null;
+  latest_event_message: string | null;
+  latest_event_at: string | Date | null;
+}
+
+export interface RecentDecisionJobRow {
+  id: string;
+  status: string;
+  goal_round_id: string | null;
+  goal_revision: number | null;
+  trigger_signal: string | null;
+  error: string | null;
+  created_at: string | Date;
+  started_at: string | Date | null;
+  finished_at: string | Date | null;
 }
 
 export interface PlatformBlockerStatus {
@@ -85,9 +124,12 @@ export interface ProjectAutopilotSnapshot {
   currentRound: GoalRoundRow | null;
   pastRounds: GoalRoundRow[];
   decisions: AutodispatchDecisionRow[];
+  canvasTitleById: Map<string, string>;
   slots: ProjectGoalAutopilotResponse["slots"];
   classifiedCanvases: Array<{ canvas: CanvasSlotInput; classification: CanvasAutopilotClassification }>;
   inFlightDecisionJobId: string | null;
+  inFlightDecisionJob: ProjectGoalInFlightDecisionJob | null;
+  latestDecisionJob: ProjectGoalRecentDecisionJob | null;
   platformBlocker: PlatformBlockerStatus;
   waitingHumanTasks: ProjectGoalAutopilotBlockerRef[];
   waitingHumanJobIds: string[];
@@ -128,7 +170,76 @@ export function serializeGoalRound(row: GoalRoundRow): ProjectGoalRoundItem {
   };
 }
 
-export function serializeDecision(row: AutodispatchDecisionRow): ProjectAutodispatchDecisionItem {
+const VALID_TRIGGER_SIGNALS = new Set<string>(AUTODISPATCH_TRIGGER_SIGNALS);
+const VALID_IN_FLIGHT_STATUSES = new Set<string>(IN_FLIGHT_DECISION_JOB_STATUSES);
+
+function toIsoOrNull(value: string | Date | null | undefined): string | null {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function clipText(value: string | null | undefined, max = 240): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return trimmed.length > max ? `${trimmed.slice(0, max - 1)}…` : trimmed;
+}
+
+function parseTriggerSignal(value: string | null | undefined): AutodispatchTriggerSignal | null {
+  if (!value || !VALID_TRIGGER_SIGNALS.has(value)) return null;
+  return value as AutodispatchTriggerSignal;
+}
+
+function parseInFlightStatus(value: string | null | undefined): InFlightDecisionJobStatus {
+  if (value && VALID_IN_FLIGHT_STATUSES.has(value)) {
+    return value as InFlightDecisionJobStatus;
+  }
+  return "pending";
+}
+
+export function serializeInFlightDecisionJob(row: InFlightDecisionJobRow): ProjectGoalInFlightDecisionJob {
+  return {
+    id: row.id,
+    status: parseInFlightStatus(row.status),
+    goal_round_id: row.goal_round_id ?? null,
+    goal_revision: row.goal_revision != null && Number.isFinite(Number(row.goal_revision)) ? Number(row.goal_revision) : null,
+    trigger_signal: parseTriggerSignal(row.trigger_signal),
+    agent_cli: clipText(row.agent_cli, 64),
+    model: clipText(row.model, 120),
+    created_at: new Date(row.created_at).toISOString(),
+    claimed_at: toIsoOrNull(row.claimed_at),
+    started_at: toIsoOrNull(row.started_at),
+    heartbeat_at: toIsoOrNull(row.heartbeat_at),
+    latest_event_type: clipText(row.latest_event_type, 64),
+    latest_event_message: clipText(row.latest_event_message, 240),
+    latest_event_at: toIsoOrNull(row.latest_event_at),
+  };
+}
+
+export function serializeRecentDecisionJob(row: RecentDecisionJobRow): ProjectGoalRecentDecisionJob {
+  return {
+    id: row.id,
+    status: row.status,
+    goal_round_id: row.goal_round_id ?? null,
+    goal_revision: row.goal_revision != null && Number.isFinite(Number(row.goal_revision)) ? Number(row.goal_revision) : null,
+    trigger_signal: parseTriggerSignal(row.trigger_signal),
+    error: clipText(row.error, 240),
+    created_at: new Date(row.created_at).toISOString(),
+    started_at: toIsoOrNull(row.started_at),
+    finished_at: toIsoOrNull(row.finished_at),
+  };
+}
+
+export function serializeDecision(
+  row: AutodispatchDecisionRow,
+  canvasTitleById?: ReadonlyMap<string, string>,
+): ProjectAutodispatchDecisionItem {
+  const dispatchedCanvasIds = Array.isArray(row.dispatched_canvas_ids) ? row.dispatched_canvas_ids : [];
+  const dispatchedTasks: ProjectGoalDispatchedTaskRef[] = dispatchedCanvasIds.map((canvasId) => ({
+    canvas_id: canvasId,
+    title: canvasTitleById?.get(canvasId)?.trim() || `任务 ${canvasId.slice(0, 8)}`,
+  }));
   return {
     id: row.id,
     project_id: row.project_id,
@@ -137,10 +248,15 @@ export function serializeDecision(row: AutodispatchDecisionRow): ProjectAutodisp
     trigger_signal: row.trigger_signal,
     trigger_canvas_id: row.trigger_canvas_id ?? null,
     decision_job_id: row.decision_job_id ?? null,
+    decision_job_status: row.decision_job_status ?? null,
+    decision_job_started_at: toIsoOrNull(row.decision_job_started_at),
+    decision_job_finished_at: toIsoOrNull(row.decision_job_finished_at),
+    decision_job_error: clipText(row.decision_job_error, 240),
     outcome: row.outcome,
     reason_code: row.reason_code ?? null,
     reason_detail: row.reason_detail ?? null,
-    dispatched_canvas_ids: Array.isArray(row.dispatched_canvas_ids) ? row.dispatched_canvas_ids : [],
+    dispatched_canvas_ids: dispatchedCanvasIds,
+    dispatched_tasks: dispatchedTasks,
     created_at: new Date(row.created_at).toISOString(),
   };
 }
@@ -291,6 +407,7 @@ export async function readProjectAutopilotSnapshot(
     decisions,
     canvasRows,
     inFlightJobs,
+    latestDecisionJobs,
     platformBlocker,
     waitingHumanRows,
     latestReplyRow,
@@ -303,9 +420,16 @@ export async function readProjectAutopilotSnapshot(
       ORDER BY round_number DESC
       LIMIT 12`,
     db<AutodispatchDecisionRow[]>`
-      SELECT * FROM project_autodispatch_decisions
-      WHERE project_id = ${projectId}::uuid
-      ORDER BY created_at DESC, id DESC
+      SELECT
+        d.*,
+        j.status AS decision_job_status,
+        j.started_at AS decision_job_started_at,
+        j.finished_at AS decision_job_finished_at,
+        j.error AS decision_job_error
+      FROM project_autodispatch_decisions d
+      LEFT JOIN jobs j ON j.id = d.decision_job_id
+      WHERE d.project_id = ${projectId}::uuid
+      ORDER BY d.created_at DESC, d.id DESC
       LIMIT 20`,
     db<Array<{
       id: string;
@@ -348,13 +472,63 @@ export async function readProjectAutopilotSnapshot(
       FROM canvases c
       WHERE c.project_id = ${projectId}::uuid
       ORDER BY c.created_at DESC`,
-    db<{ id: string }[]>`
-      SELECT id::text AS id
-      FROM jobs
-      WHERE project_id = ${projectId}::uuid
-        AND type = ${GOAL_DISPATCHER_ROLE_NAME}
-        AND status IN ('pending','claimed','provisioning','running')
-      ORDER BY created_at DESC
+    db<InFlightDecisionJobRow[]>`
+      SELECT
+        j.id::text AS id,
+        j.status,
+        NULLIF(j.payload_json->>'goal_round_id', '') AS goal_round_id,
+        CASE
+          WHEN (j.payload_json->>'goal_revision') ~ '^[0-9]+$'
+          THEN (j.payload_json->>'goal_revision')::int
+          ELSE NULL
+        END AS goal_revision,
+        NULLIF(j.payload_json->>'trigger_signal', '') AS trigger_signal,
+        NULLIF(j.agent_snapshot_json->>'agent_cli', '') AS agent_cli,
+        NULLIF(j.agent_snapshot_json->>'model', '') AS model,
+        j.created_at,
+        j.claimed_at,
+        j.started_at,
+        j.heartbeat_at,
+        ev.type AS latest_event_type,
+        COALESCE(
+          NULLIF(ev.payload_json->>'message', ''),
+          NULLIF(ev.payload_json->>'summary', ''),
+          NULLIF(ev.payload_json->>'title', ''),
+          NULLIF(ev.payload_json->>'text', '')
+        ) AS latest_event_message,
+        ev.created_at AS latest_event_at
+      FROM jobs j
+      LEFT JOIN LATERAL (
+        SELECT e.type, e.payload_json, e.created_at
+        FROM events e
+        WHERE e.job_id = j.id
+        ORDER BY e.id DESC
+        LIMIT 1
+      ) ev ON true
+      WHERE j.project_id = ${projectId}::uuid
+        AND j.type = ${GOAL_DISPATCHER_ROLE_NAME}
+        AND j.status IN ('pending','claimed','provisioning','running')
+      ORDER BY j.created_at DESC
+      LIMIT 1`,
+    db<RecentDecisionJobRow[]>`
+      SELECT
+        j.id::text AS id,
+        j.status,
+        NULLIF(j.payload_json->>'goal_round_id', '') AS goal_round_id,
+        CASE
+          WHEN (j.payload_json->>'goal_revision') ~ '^[0-9]+$'
+          THEN (j.payload_json->>'goal_revision')::int
+          ELSE NULL
+        END AS goal_revision,
+        NULLIF(j.payload_json->>'trigger_signal', '') AS trigger_signal,
+        j.error,
+        j.created_at,
+        j.started_at,
+        j.finished_at
+      FROM jobs j
+      WHERE j.project_id = ${projectId}::uuid
+        AND j.type = ${GOAL_DISPATCHER_ROLE_NAME}
+      ORDER BY j.created_at DESC
       LIMIT 1`,
     readPlatformBlockerStatus(db),
     db<Array<{ job_id: string; canvas_id: string | null; canvas_title: string | null; reason: string | null }>>`
@@ -464,6 +638,13 @@ export async function readProjectAutopilotSnapshot(
   ) ?? null;
   const lastDecisionAtMs = lastEffectiveDecision ? new Date(lastEffectiveDecision.created_at).getTime() : null;
 
+  const canvasTitleById = new Map<string, string>();
+  for (const row of canvasRows) {
+    canvasTitleById.set(row.id, row.title);
+  }
+  const inFlightDecisionJob = inFlightJobs[0] ? serializeInFlightDecisionJob(inFlightJobs[0]) : null;
+  const latestDecisionJob = latestDecisionJobs[0] ? serializeRecentDecisionJob(latestDecisionJobs[0]) : null;
+
   return {
     projectId: project.id,
     projectName: project.name,
@@ -471,9 +652,12 @@ export async function readProjectAutopilotSnapshot(
     currentRound,
     pastRounds,
     decisions,
+    canvasTitleById,
     slots,
     classifiedCanvases: classified,
-    inFlightDecisionJobId: inFlightJobs[0]?.id ?? null,
+    inFlightDecisionJobId: inFlightDecisionJob?.id ?? null,
+    inFlightDecisionJob,
+    latestDecisionJob,
     platformBlocker,
     waitingHumanTasks,
     waitingHumanJobIds,
@@ -492,7 +676,7 @@ export async function readProjectGoalAutopilotView(
   if (!snapshot) return null;
 
   const currentRound = snapshot.currentRound ? serializeGoalRound(snapshot.currentRound) : null;
-  const serializedDecisions = snapshot.decisions.map(serializeDecision);
+  const serializedDecisions = snapshot.decisions.map((row) => serializeDecision(row, snapshot.canvasTitleById));
 
   const uiMode = deriveProjectGoalUiMode({
     currentRound,
@@ -506,7 +690,8 @@ export async function readProjectGoalAutopilotView(
     ui_mode: uiMode,
     current_round: currentRound,
     slots: snapshot.slots,
-    in_flight_decision_job_id: snapshot.inFlightDecisionJobId,
+    in_flight_decision_job: snapshot.inFlightDecisionJob,
+    latest_decision_job: snapshot.latestDecisionJob,
     platform_blocker: snapshot.platformBlocker,
     waiting_human_tasks: snapshot.waitingHumanTasks,
     latest_decision: serializedDecisions[0] ?? null,

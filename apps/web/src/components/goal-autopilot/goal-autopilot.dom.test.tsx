@@ -1,14 +1,44 @@
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 import test, { mock } from "node:test";
 import { JSDOM } from "jsdom";
 import { act, createElement } from "react";
 import { MemoryRouter } from "react-router-dom";
-import type { ProjectGoalAutopilotResponse } from "@deepsonar/shared-types";
+import type {
+  ProjectAutodispatchDecisionItem,
+  ProjectGoalAutopilotResponse,
+} from "@deepsonar/shared-types";
+import { api } from "../../api";
+import { ConfirmDialogProvider } from "../ConfirmDialog";
 import { ApiRequestError } from "../../login-error";
 import { goalAutopilotApi } from "./goal-autopilot-api";
 import { ProjectGoalBar } from "./ProjectGoalBar";
 
 const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
+
+function makeDecision(overrides: Partial<ProjectAutodispatchDecisionItem> = {}): ProjectAutodispatchDecisionItem {
+  const dispatchedCanvasIds = overrides.dispatched_canvas_ids ?? [];
+  return {
+    id: "44444444-4444-4444-8444-444444444444",
+    project_id: PROJECT_ID,
+    goal_round_id: "22222222-2222-4222-8222-222222222222",
+    goal_revision: 1,
+    trigger_signal: "task_completed",
+    trigger_canvas_id: null,
+    decision_job_id: null,
+    decision_job_status: null,
+    decision_job_started_at: null,
+    decision_job_finished_at: null,
+    decision_job_error: null,
+    outcome: "dispatched",
+    reason_code: "dispatched",
+    reason_detail: "补位支付回调验签审计任务",
+    dispatched_canvas_ids: dispatchedCanvasIds,
+    dispatched_tasks: dispatchedCanvasIds.map((canvas_id) => ({ canvas_id, title: `任务 ${canvas_id.slice(0, 8)}` })),
+    created_at: "2026-12-22T10:15:00.000Z",
+    ...overrides,
+  };
+}
 
 function makeResponse(overrides: Partial<ProjectGoalAutopilotResponse> = {}): ProjectGoalAutopilotResponse {
   return {
@@ -27,7 +57,8 @@ function makeResponse(overrides: Partial<ProjectGoalAutopilotResponse> = {}): Pr
       paused_count: 0,
       scheduled_count: 0,
     },
-    in_flight_decision_job_id: null,
+    in_flight_decision_job: null,
+    latest_decision_job: null,
     platform_blocker: { active: false, cause_code: null, cause_label: null, detail: null },
     waiting_human_tasks: [],
     latest_decision: null,
@@ -63,10 +94,28 @@ async function setupDom() {
     url: `http://127.0.0.1/projects/${PROJECT_ID}/tasks`,
     pretendToBeVisual: true,
   });
+  if (typeof dom.window.matchMedia !== "function") {
+    Object.defineProperty(dom.window, "matchMedia", {
+      configurable: true,
+      writable: true,
+      value: () => ({
+        matches: false,
+        media: "",
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }),
+    });
+  }
   const globals: Record<string, unknown> = {
     window: dom.window,
     document: dom.window.document,
     navigator: dom.window.navigator,
+    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+    matchMedia: dom.window.matchMedia.bind(dom.window),
     Element: dom.window.Element,
     HTMLElement: dom.window.HTMLElement,
     HTMLInputElement: dom.window.HTMLInputElement,
@@ -227,20 +276,10 @@ test("项目目标条：暂停/恢复、已达成开启下一轮、等待人工�
       { canvas_id: "33333333-3333-4333-8333-333333333333", title: "支付回调验签", reason: "缺少沙箱测试凭据" },
     ],
     decisions: [
-      {
-        id: "44444444-4444-4444-8444-444444444444",
-        project_id: PROJECT_ID,
-        goal_round_id: "22222222-2222-4222-8222-222222222222",
-        goal_revision: 1,
-        trigger_signal: "task_completed",
-        trigger_canvas_id: null,
-        decision_job_id: null,
-        outcome: "dispatched",
-        reason_code: "dispatched",
-        reason_detail: "补位支付回调验签审计任务",
+      makeDecision({
         dispatched_canvas_ids: ["33333333-3333-4333-8333-333333333333"],
-        created_at: "2026-12-22T10:15:00.000Z",
-      },
+        dispatched_tasks: [{ canvas_id: "33333333-3333-4333-8333-333333333333", title: "支付回调验签" }],
+      }),
     ],
   });
   let rejectNextGetWith403 = false;
@@ -348,5 +387,211 @@ test("项目目标条：暂停/恢复、已达成开启下一轮、等待人工�
   } finally {
     for (const m of mocks.reverse()) m.mock.restore();
     await env.cleanup();
+  }
+});
+
+test("项目目标条：展示评估补位实时阶段、运行成功结果、失败诊断、首派回调与运行详情抽屉", async () => {
+  const moduleHooks = registerHooks({
+    load(url, options, nextLoad) {
+      if (url.endsWith("/TerminalPanel.tsx")) {
+        return { format: "module", source: "export function TerminalPanel() { return null; }", shortCircuit: true };
+      }
+      if (url.endsWith(".css")) {
+        return { format: "module", source: "export {};", shortCircuit: true };
+      }
+      return nextLoad(url, options);
+    },
+  });
+  const env = await setupDom();
+  const JOB_RUNNING_ID = "55555555-5555-4555-8555-555555555555";
+  const JOB_FAILED_ID = "66666666-6666-4666-8666-666666666666";
+  const TASK_CANVAS_ID = "77777777-7777-4777-8777-777777777777";
+  const dispatchedNotices: number[] = [];
+  const stateActions: string[] = [];
+  const loadedJobIds: string[] = [];
+
+  let currentData = makeResponse({
+    ui_mode: "active",
+    current_round: makeRound({ revision: 2 }),
+    in_flight_decision_job: {
+      id: JOB_RUNNING_ID,
+      status: "running",
+      goal_round_id: "22222222-2222-4222-8222-222222222222",
+      goal_revision: 2,
+      trigger_signal: "goal_updated",
+      agent_cli: "pi",
+      model: "gpt-5.4",
+      created_at: new Date(Date.now() - 18_000).toISOString(),
+      claimed_at: new Date(Date.now() - 16_000).toISOString(),
+      started_at: new Date(Date.now() - 15_000).toISOString(),
+      heartbeat_at: new Date(Date.now() - 2_000).toISOString(),
+      latest_event_type: "progress",
+      latest_event_message: "正在比对未覆盖的支付回调与退款接口",
+      latest_event_at: new Date(Date.now() - 3_000).toISOString(),
+    },
+  });
+
+  const mocks = [
+    mock.method(goalAutopilotApi, "get", async () => currentData),
+    mock.method(goalAutopilotApi, "updateState", async (_pid: string, action: "pause" | "resume" | "recheck") => {
+      stateActions.push(action);
+      return currentData;
+    }),
+    mock.method(api, "credentials", async () => []),
+    mock.method(api, "authMe", async () => ({ scopes: ["tasks:read"], role: "member", username: "tester" }) as never),
+    mock.method(api, "job", async (id: string) => {
+      loadedJobIds.push(id);
+      return {
+        job: {
+          id,
+          project_id: PROJECT_ID,
+          canvas_id: null,
+          type: "goal_dispatcher",
+          status: id === JOB_FAILED_ID ? "failed" : "running",
+          error: id === JOB_FAILED_ID ? "FROZEN_FINDING_PROTOCOL_MISSING" : null,
+          payload_json: {
+            goal_round_number: 1,
+            goal_revision: 2,
+            goal_text: "完成认证与支付模块静态和动态安全审计",
+            trigger_signal: "goal_updated",
+            allowed_dispatch_count: 1,
+          },
+          agent_snapshot_json: { agent_cli: "pi", model: "gpt-5.4", name: "goal_dispatcher" },
+          started_at: "2026-12-23T12:00:00.000Z",
+          finished_at: id === JOB_FAILED_ID ? "2026-12-23T12:00:02.000Z" : null,
+          created_at: "2026-12-23T11:59:58.000Z",
+        },
+        events: [],
+        findings: [],
+        effects: [],
+        dispatched_prompt: null,
+        context_diagnostics: null,
+        human_request: null,
+        device_binding: null,
+        process_diagnostics: [],
+        gateway_stream_diagnostic: null,
+        missing_modules: [],
+      } as never;
+    }),
+    mock.method(api, "jobEvidence", async () => ({ manifest: { synthetic: false, files: [] } }) as never),
+    mock.method(api, "jobStreamPage", async () => ({ items: [], next_cursor: null, has_more: false }) as never),
+    mock.method(api, "jobEventsPage", async () => ({ items: [], next_cursor: null, has_more: false }) as never),
+    mock.method(api, "jobSession", async () => {
+      throw new Error("404 not found");
+    }),
+  ];
+
+  try {
+    await act(async () => {
+      env.root.render(
+        createElement(
+          MemoryRouter,
+          null,
+          createElement(
+            ConfirmDialogProvider,
+            null,
+            createElement(ProjectGoalBar, {
+              projectId: PROJECT_ID,
+              projectActive: true,
+              onTaskDispatched: () => { dispatchedNotices.push(Date.now()); },
+            }),
+          ),
+        ),
+      );
+    });
+
+    // 1. 评估中：可见具体阶段、触发原因、最新动态与「查看实时过程」按钮
+    assert.match(env.container.textContent ?? "", /评估补位中/);
+    assert.match(env.container.textContent ?? "", /评估补位 · 正在评估并规划任务/);
+    assert.match(env.container.textContent ?? "", /触发：目标更新/);
+    assert.match(env.container.textContent ?? "", /最新动态：正在比对未覆盖的支付回调与退款接口/);
+
+    const inspectLiveBtn = [...env.container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((b) => b.textContent?.includes("查看实时过程"));
+    assert.ok(inspectLiveBtn, "评估中必须提供查看实时过程入口");
+    await act(async () => {
+      inspectLiveBtn.click();
+      await Promise.resolve();
+    });
+    // Wait for lazy JobDetailPanel chunk resolution + data fetch
+    for (let i = 0; i < 6 && loadedJobIds.length === 0; i += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+    }
+    assert.deepEqual(loadedJobIds, [JOB_RUNNING_ID]);
+    assert.match(env.dom.window.document.body.textContent ?? "", /运行详情/);
+
+    const closeDrawerBtn = env.dom.window.document.querySelector<HTMLButtonElement>('button[aria-label="关闭运行详情"]');
+    assert.ok(closeDrawerBtn);
+    await act(async () => { closeDrawerBtn.click(); });
+
+    // 2. 首次评估成功并派发任务：默认视图直接展示成功结果、真实任务名、耗时、详情入口，并触发首次 onTaskDispatched
+    const dispatchedDecision = makeDecision({
+      id: "88888888-8888-4888-8888-888888888888",
+      goal_revision: 2,
+      trigger_signal: "goal_updated",
+      decision_job_id: JOB_RUNNING_ID,
+      decision_job_status: "succeeded",
+      decision_job_started_at: "2026-12-23T12:00:00.000Z",
+      decision_job_finished_at: "2026-12-23T12:00:18.000Z",
+      outcome: "dispatched",
+      reason_detail: "优先补齐支付回调验签与重放保护动态审计",
+      dispatched_canvas_ids: [TASK_CANVAS_ID],
+      dispatched_tasks: [{ canvas_id: TASK_CANVAS_ID, title: "审计支付回调签名校验" }],
+    });
+    currentData = makeResponse({
+      ui_mode: "active",
+      current_round: makeRound({ revision: 2 }),
+      in_flight_decision_job: null,
+      latest_decision: dispatchedDecision,
+      decisions: [dispatchedDecision],
+    });
+    await act(async () => {
+      for (const cb of env.polls.values()) cb();
+    });
+
+    assert.equal(dispatchedNotices.length, 1, "首次派发成功必须触发 onTaskDispatched 刷新任务列表");
+    assert.match(env.container.textContent ?? "", /最近评估 · 运行成功 · 已派发 1 项任务/);
+    assert.match(env.container.textContent ?? "", /用时 18 秒/);
+    assert.match(env.container.textContent ?? "", /优先补齐支付回调验签与重放保护动态审计/);
+    assert.match(env.container.textContent ?? "", /审计支付回调签名校验/);
+    const inspectDoneBtn = [...env.container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((b) => b.textContent?.includes("查看执行详情"));
+    assert.ok(inspectDoneBtn, "已完成评估必须提供查看执行详情入口");
+
+    // 3. 未落决策表的终态失败 Job（防御性兜底）：默认视图必须显式报红并支持查看失败日志与立即重评
+    currentData = makeResponse({
+      ui_mode: "active",
+      current_round: makeRound({ revision: 2 }),
+      in_flight_decision_job: null,
+      latest_decision: null,
+      decisions: [],
+      latest_decision_job: {
+        id: JOB_FAILED_ID,
+        status: "failed",
+        goal_round_id: "22222222-2222-4222-8222-222222222222",
+        goal_revision: 2,
+        trigger_signal: "project_idle",
+        error: "FROZEN_FINDING_PROTOCOL_MISSING",
+        created_at: "2026-12-23T12:05:00.000Z",
+        started_at: "2026-12-23T12:05:01.000Z",
+        finished_at: "2026-12-23T12:05:02.000Z",
+      },
+    });
+    await act(async () => {
+      for (const cb of env.polls.values()) cb();
+    });
+    assert.match(env.container.textContent ?? "", /最近评估运行失败/);
+    assert.match(env.container.textContent ?? "", /FROZEN_FINDING_PROTOCOL_MISSING/);
+    const recheckBtn = [...env.container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((b) => b.textContent?.includes("立即重评"));
+    assert.ok(recheckBtn, "失败后在存在空闲槽位时应提供立即重评按钮");
+    await act(async () => { recheckBtn.click(); });
+    assert.deepEqual(stateActions, ["recheck"]);
+  } finally {
+    for (const m of mocks.reverse()) m.mock.restore();
+    await env.cleanup();
+    moduleHooks.deregister();
   }
 });

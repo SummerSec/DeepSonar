@@ -28,6 +28,11 @@ import {
   type CanvasSlotInput,
 } from "./slot-model.js";
 import { DEFAULT_SWEEP_PAGE_SIZE, selectSweepBatch } from "./worker.js";
+import {
+  serializeDecision,
+  serializeInFlightDecisionJob,
+  serializeRecentDecisionJob,
+} from "./store.js";
 import { freezeAgentSnapshotNetworkPolicy } from "../role-runtime-snapshot/sandbox-limits.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -414,4 +419,98 @@ test("ADR-0034 无画布 goal_dispatcher 网络策略 fail-closed 冻结为禁�
     ),
     /Chrome runtime deepsonar-chrome-test requires canvas network_policy\.allow_egress=true/,
   );
+});
+
+test("ADR-0034 评估补位在途运行态、最近运行结果与已派发任务标题序列化", () => {
+  const inFlight = serializeInFlightDecisionJob({
+    id: "55555555-5555-4555-8555-555555555555",
+    status: "running",
+    goal_round_id: "22222222-2222-4222-8222-222222222222",
+    goal_revision: 3,
+    trigger_signal: "goal_updated",
+    agent_cli: "pi",
+    model: "gpt-5.4",
+    created_at: "2026-12-23T13:00:00.000Z",
+    claimed_at: "2026-12-23T13:00:01.000Z",
+    started_at: "2026-12-23T13:00:03.000Z",
+    heartbeat_at: "2026-12-23T13:00:10.000Z",
+    latest_event_type: "progress",
+    latest_event_message: "正在检查未覆盖的支付回调模块",
+    latest_event_at: "2026-12-23T13:00:09.000Z",
+  });
+  assert.equal(inFlight.status, "running");
+  assert.equal(inFlight.trigger_signal, "goal_updated");
+  assert.equal(inFlight.goal_revision, 3);
+  assert.equal(inFlight.latest_event_message, "正在检查未覆盖的支付回调模块");
+
+  // 非法状态与未知触发信号安全降级，超长文本截断
+  const invalidInFlight = serializeInFlightDecisionJob({
+    id: "55555555-5555-4555-8555-555555555556",
+    status: "unknown_status",
+    goal_round_id: null,
+    goal_revision: null,
+    trigger_signal: "non_existent_signal",
+    agent_cli: "  ",
+    model: null,
+    created_at: "2026-12-23T13:00:00.000Z",
+    claimed_at: null,
+    started_at: null,
+    heartbeat_at: null,
+    latest_event_type: "progress",
+    latest_event_message: "x".repeat(300),
+    latest_event_at: null,
+  });
+  assert.equal(invalidInFlight.status, "pending");
+  assert.equal(invalidInFlight.trigger_signal, null);
+  assert.equal(invalidInFlight.agent_cli, null);
+  assert.equal(invalidInFlight.latest_event_message?.length, 240);
+  assert.ok(invalidInFlight.latest_event_message?.endsWith("…"));
+
+  const recentJob = serializeRecentDecisionJob({
+    id: "66666666-6666-4666-8666-666666666666",
+    status: "failed",
+    goal_round_id: "22222222-2222-4222-8222-222222222222",
+    goal_revision: 2,
+    trigger_signal: "manual_recheck",
+    error: "sandbox startup failed",
+    created_at: "2026-12-23T13:01:00.000Z",
+    started_at: "2026-12-23T13:01:02.000Z",
+    finished_at: "2026-12-23T13:01:05.000Z",
+  });
+  assert.equal(recentJob.status, "failed");
+  assert.equal(recentJob.error, "sandbox startup failed");
+  assert.equal(recentJob.finished_at, "2026-12-23T13:01:05.000Z");
+
+  const titles = new Map([
+    ["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "审计支付回调签名校验"],
+  ]);
+  const decision = serializeDecision({
+    id: "77777777-7777-4777-8777-777777777777",
+    project_id: "11111111-1111-4111-8111-111111111111",
+    goal_round_id: "22222222-2222-4222-8222-222222222222",
+    goal_revision: 3,
+    trigger_signal: "goal_updated",
+    trigger_canvas_id: null,
+    decision_job_id: "55555555-5555-4555-8555-555555555555",
+    decision_job_status: "succeeded",
+    decision_job_started_at: "2026-12-23T13:00:03.000Z",
+    decision_job_finished_at: "2026-12-23T13:00:21.000Z",
+    decision_job_error: null,
+    outcome: "dispatched",
+    reason_code: "dispatched",
+    reason_detail: "补位支付回调审计任务",
+    state_fingerprint: "fp",
+    dispatched_canvas_ids: [
+      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    ],
+    created_at: "2026-12-23T13:00:21.000Z",
+  }, titles);
+  assert.equal(decision.decision_job_status, "succeeded");
+  assert.equal(decision.decision_job_started_at, "2026-12-23T13:00:03.000Z");
+  assert.equal(decision.decision_job_finished_at, "2026-12-23T13:00:21.000Z");
+  assert.deepEqual(decision.dispatched_tasks, [
+    { canvas_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", title: "审计支付回调签名校验" },
+    { canvas_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", title: "任务 bbbbbbbb" },
+  ]);
 });
