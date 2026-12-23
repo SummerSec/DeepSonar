@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -394,12 +394,16 @@ test("进程重启冷发现已有 CAS 卷先执行一次性只读完整性校验
     assert.ok(verifyRun.includes("-v") && verifyRun.includes(`${created.volumeName}:/assets:ro`));
     assert.ok(verifyRun.includes("--read-only") && verifyRun.includes("--network") && verifyRun.includes("none"));
 
-    // 验证校验脚本检查了 published 非软链、不含 staging/host-meta 与目标文件字节数。
+    // 验证校验脚本检查了 published/host-meta 非软链、禁止项防悬空软链、逐层祖先目录与 sha256sum 校验。
     const spec = computeSharedAssetsCasDigest({ scopeKey: "project:cold-1", files: [fileInput], catalog: { rev: "r1" } });
     const script = buildCasReadonlyVerifyScript(spec);
-    assert.match(script, /test ! -e \/assets\/published\/host-meta/);
-    assert.match(script, /test ! -e \/assets\/published\/staging/);
+    assert.match(script, /test ! -e \/assets\/published\/host-meta && test ! -L \/assets\/published\/host-meta/);
+    assert.match(script, /test ! -e \/assets\/published\/staging && test ! -L \/assets\/published\/staging/);
+    assert.match(script, /test ! -e \/assets\/published\/\.staging && test ! -L \/assets\/published\/\.staging/);
+    assert.match(script, /test -d '\/assets\/published\/project' && test ! -L '\/assets\/published\/project'/);
     assert.match(script, /test ! -L '\/assets\/published\/project\/payload\.bin'/);
+    assert.match(script, new RegExp(`sha256sum '\\/assets\\/published\\/catalog\\.json'.*${spec.catalogSha256}`));
+    assert.match(script, new RegExp(`sha256sum '\\/assets\\/published\\/project\\/payload\\.bin'.*${fileInput.sha256}`));
 
     // 模拟半成品损坏卷（cas-ready.json 丢失）：必须删除半成品卷并重新物化。
     const thirdManager = new DockerSharedAssetsCasVolumeManager(
@@ -620,6 +624,157 @@ test("DockerSharedAssetsVolumeManager 可选接入 CAS：仅确定性只读集�
         [SHARED_ASSETS_CAS_FILE_COUNT_LABEL]: "1",
       },
     }, { volumeName: vol1! }), /labels_invalid/);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("对抗回归：同名外部卷绝不误删、重试删卷重检归属/许可、按不可变容器 ID 删 writer 且拒绝符号链接源文件与保障只读权限", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "deepsonar-cas-sec-"));
+  try {
+    const content = Buffer.from("cas security hardening payload", "utf8");
+    const realSource = path.join(tmp, "real.txt");
+    const linkSource = path.join(tmp, "link.txt");
+    await writeFile(realSource, content);
+    await symlink(realSource, linkSource);
+    const digestHex = sha256(content);
+
+    // 1. 源文件为符号链接时必须被 lstat / O_NOFOLLOW 拒绝，零卷创建。
+    const symDocker = createFakeDockerHarness();
+    const symManager = new DockerSharedAssetsCasVolumeManager(
+      DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
+      symDocker.executeDocker,
+      async () => {},
+      symDocker.executeCopy,
+    );
+    await assert.rejects(
+      symManager.ensure({
+        scopeKey: "project:sym",
+        files: [{ sourcePath: linkSource, relativePath: "project/nested/a.txt", sha256: digestHex, byteLength: content.length }],
+        catalog: { rev: 1 },
+      }),
+      /source_not_file/,
+    );
+    assert.equal(symDocker.volumes.size, 0);
+
+    // 2. 并发竞态下宿主机在 volume create 前已存在同名外部卷（docker volume create 幂等不改标签）：
+    //    必须 fail-closed 抛归属不匹配且绝不可调用 docker volume rm 误删外部卷！
+    const spec = computeSharedAssetsCasDigest({
+      scopeKey: "project:foreign-race",
+      files: [{ sourcePath: realSource, relativePath: "project/nested/a.txt", sha256: digestHex, byteLength: content.length }],
+      catalog: { rev: 1 },
+    });
+    const foreignDocker = createFakeDockerHarness();
+    let inspectCount = 0;
+    const baseForeignExec = foreignDocker.executeDocker;
+    const racingExec = async (...args: string[]): Promise<string> => {
+      if (args[0] === "volume" && args[1] === "inspect" && args[2] === spec.volumeName) {
+        inspectCount += 1;
+        if (inspectCount === 1) {
+          // 首次 cold-check 尚未见到外部卷；随后外部在 volume create 前抢先创建了无受管标签的同名卷。
+          foreignDocker.volumes.set(spec.volumeName, {
+            Name: spec.volumeName,
+            Driver: "local",
+            Scope: "local",
+            Labels: { "external.owner": "third-party" },
+            CreatedAt: "2026-12-24T00:00:00Z",
+          });
+          throw new DockerCommandExitError(args, 1, `Error: No such volume: ${spec.volumeName}`);
+        }
+      }
+      if (args[0] === "volume" && args[1] === "create" && foreignDocker.volumes.has(spec.volumeName)) {
+        // 模拟真实 Docker volume create 对已存在同名卷幂等返回 0 且保留原外部标签。
+        foreignDocker.calls.push(args);
+        return spec.volumeName;
+      }
+      return baseForeignExec(...args);
+    };
+    const foreignManager = new DockerSharedAssetsCasVolumeManager(
+      DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
+      racingExec,
+      async () => {},
+      foreignDocker.executeCopy,
+    );
+    await assert.rejects(
+      foreignManager.ensure({
+        scopeKey: "project:foreign-race",
+        files: [{ sourcePath: realSource, relativePath: "project/nested/a.txt", sha256: digestHex, byteLength: content.length }],
+        catalog: { rev: 1 },
+      }),
+      /ownership_mismatch/,
+    );
+    assert.equal(foreignDocker.volumes.has(spec.volumeName), true, "外部同名卷必须完好保留");
+    assert.equal(
+      foreignDocker.calls.some((c) => c[0] === "volume" && c[1] === "rm"),
+      false,
+      "对外部同名卷严禁发起 docker volume rm",
+    );
+
+    // 3. 验证正常物化：writer 容器通过不可变 64-hex daemon ID 删除，且 staging 落盘权限覆盖 umask（0755/0444/0700/0400）。
+    const permDocker = createFakeDockerHarness();
+    let observedPublishedDirMode = 0;
+    let observedNestedDirMode = 0;
+    let observedFileMode = 0;
+    let observedHostMetaMode = 0;
+    let observedReadyFileMode = 0;
+    const permCopy = async (...args: string[]): Promise<string> => {
+      const stagingDir = args[1]!.endsWith(`${path.sep}.`) ? args[1]!.slice(0, -2) : args[1]!;
+      observedPublishedDirMode = (await stat(path.join(stagingDir, SHARED_ASSETS_PUBLISHED_SUBDIR))).mode & 0o777;
+      observedNestedDirMode = (await stat(path.join(stagingDir, SHARED_ASSETS_PUBLISHED_SUBDIR, "project", "nested"))).mode & 0o777;
+      observedFileMode = (await stat(path.join(stagingDir, SHARED_ASSETS_PUBLISHED_SUBDIR, "project", "nested", "a.txt"))).mode & 0o777;
+      observedHostMetaMode = (await stat(path.join(stagingDir, SHARED_ASSETS_HOST_META_SUBDIR))).mode & 0o777;
+      observedReadyFileMode = (await stat(path.join(stagingDir, SHARED_ASSETS_HOST_META_SUBDIR, SHARED_ASSETS_CAS_READY_FILE))).mode & 0o777;
+      return permDocker.executeCopy(...args);
+    };
+    const permManager = new DockerSharedAssetsCasVolumeManager(
+      DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
+      permDocker.executeDocker,
+      async () => {},
+      permCopy,
+    );
+    const created = await permManager.ensure({
+      scopeKey: "project:perm-and-id",
+      files: [{ sourcePath: realSource, relativePath: "project/nested/a.txt", sha256: digestHex, byteLength: content.length }],
+      catalog: { rev: 2 },
+    });
+    if (process.platform !== "win32") {
+      assert.equal(observedPublishedDirMode, 0o755);
+      assert.equal(observedNestedDirMode, 0o755);
+      assert.equal(observedFileMode, 0o444);
+      assert.equal(observedHostMetaMode, 0o700);
+      assert.equal(observedReadyFileMode, 0o400);
+    }
+    const rmCall = permDocker.calls.find((c) => c[0] === "rm" && c[1] === "-f");
+    assert.ok(rmCall, "应清理临时 writer 容器");
+    assert.match(rmCall[2] ?? "", /^[0-9a-f]{64}$/, "removeWriterContainer 必须按 64 位不可变 daemon ID 删除，而非可变容器名");
+
+    // 4. removeVolume 遇 busy 重试前，若许可失效或卷被替换成外部卷，必须中止且不再删替身卷。
+    let rmAttempts = 0;
+    let permitCalls = 0;
+    const retryExec = async (...args: string[]): Promise<string> => {
+      if (args[0] === "volume" && args[1] === "rm" && args[2] === created.volumeName) {
+        rmAttempts += 1;
+        if (rmAttempts === 1) {
+          // 首次 busy 失败后，将卷替换成外部异属卷：第二次重试前必须被重检归属拦截！
+          permDocker.volumes.get(created.volumeName)!.Labels = { "external.owner": "replaced" };
+          throw new DockerCommandExitError(args, 1, `volume ${created.volumeName} is in use`);
+        }
+      }
+      return permDocker.executeDocker(...args);
+    };
+    const retryManager = new DockerSharedAssetsCasVolumeManager(
+      DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
+      retryExec,
+      async () => {},
+      permDocker.executeCopy,
+    );
+    await assert.rejects(
+      retryManager.removeVolume(created.volumeName, async () => { permitCalls += 1; }),
+      /ownership_mismatch/,
+    );
+    assert.equal(rmAttempts, 1, "重试前检测到卷已被外部替换时绝不可发起第 2 次 volume rm");
+    assert.equal(permitCalls, 1);
+    assert.equal(permDocker.volumes.has(created.volumeName), true);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { mkdir, mkdtemp, open, rm, stat, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { chmod, lstat, mkdir, mkdtemp, open, rm, writeFile, type FileHandle } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -39,6 +39,8 @@ const IMMUTABLE_OCI_REF_RE = new RegExp(
 );
 const VOLUME_REMOVE_MAX_ATTEMPTS = 3;
 const VOLUME_REMOVE_RETRY_BASE_DELAY_MS = 100;
+const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+const COPY_BUFFER_BYTES = 64 * 1024;
 
 type DockerCommand = (...args: string[]) => Promise<string>;
 type Sleep = (ms: number) => Promise<void>;
@@ -332,46 +334,86 @@ export function assertSharedAssetsCasVolumeOwnership(
   };
 }
 
-/** 流式复制并同时校验源文件精确字节长度与 SHA-256，防止将损坏或被篡改源文件写入受管 CAS 卷。 */
+async function writeAll(handle: FileHandle, chunk: Buffer): Promise<void> {
+  let offset = 0;
+  while (offset < chunk.length) {
+    const { bytesWritten } = await handle.write(chunk, offset, chunk.length - offset);
+    if (bytesWritten <= 0) {
+      throw new Error("shared_assets_cas_short_write: 写入 CAS 暂存文件返回 0 字节");
+    }
+    offset += bytesWritten;
+  }
+}
+
+async function ensurePublishedSubdirsMode(publishedRoot: string, relativeFilePath: string): Promise<void> {
+  const segments = relativeFilePath.split("/").slice(0, -1);
+  let current = publishedRoot;
+  for (const segment of segments) {
+    current = path.join(current, segment);
+    await mkdir(current, { recursive: true, mode: 0o755 });
+    if (process.platform !== "win32") {
+      await chmod(current, 0o755);
+    }
+  }
+}
+
+/**
+ * 防符号链接跟随与 TOCTOU 的安全拷贝校验：
+ * - `lstat` 拒绝符号链接与非普通文件；
+ * - `open(O_RDONLY | O_NOFOLLOW)` 后立即 `fstat` 复核普通文件；
+ * - 使用 64 KiB 缓冲循环 `read` + `writeAll` 处理短写并流式校验精确字节长度与 SHA-256；
+ * - 显式 `chmod` 覆盖严格宿主 `umask`，确保非 root 沙箱对 `published/` 只读可访问。
+ */
 async function copyAndVerifyRegularFile(
   sourcePath: string,
-  targetPath: string,
+  publishedRoot: string,
+  relativePath: string,
   expectedSha256: string,
   expectedByteLength: number,
 ): Promise<void> {
-  const sourceStat = await stat(sourcePath);
-  if (!sourceStat.isFile()) {
-    throw new Error(`shared_assets_cas_source_not_file: 源文件不是常规文件`);
+  const sourceStats = await lstat(sourcePath);
+  if (sourceStats.isSymbolicLink() || !sourceStats.isFile()) {
+    throw new Error("shared_assets_cas_source_not_file: 源文件必须是常规文件，严禁符号链接或目录");
   }
-  await mkdir(path.dirname(targetPath), { recursive: true });
-  const handle = await open(targetPath, "wx", 0o444);
-  const hash = createHash("sha256");
-  let bytes = 0;
+  await ensurePublishedSubdirsMode(publishedRoot, relativePath);
+  const targetPath = path.join(publishedRoot, ...relativePath.split("/"));
+
+  let sourceHandle: FileHandle | undefined;
+  let outHandle: FileHandle | undefined;
   try {
-    await new Promise<void>((resolve, reject) => {
-      const stream = createReadStream(sourcePath);
-      stream.on("error", reject);
-      stream.on("data", (chunk: Buffer | string) => {
-        const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-        stream.pause();
-        bytes += buf.length;
-        if (bytes > expectedByteLength) {
-          stream.destroy(new Error("shared_assets_cas_source_size_mismatch: 源文件字节数超出声明上限"));
-          return;
-        }
-        hash.update(buf);
-        handle.write(buf).then(() => stream.resume(), (err) => stream.destroy(err));
-      });
-      stream.on("end", () => resolve());
-    });
+    sourceHandle = await open(sourcePath, fsConstants.O_RDONLY | O_NOFOLLOW);
+    const openedStats = await sourceHandle.stat();
+    if (!openedStats.isFile()) {
+      throw new Error("shared_assets_cas_source_not_file: 打开后的源文件描述符不是常规文件");
+    }
+    outHandle = await open(targetPath, "wx", 0o444);
+    const hash = createHash("sha256");
+    const buffer = Buffer.allocUnsafe(COPY_BUFFER_BYTES);
+    let bytes = 0;
+    for (;;) {
+      const { bytesRead } = await sourceHandle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      bytes += bytesRead;
+      if (bytes > expectedByteLength) {
+        throw new Error("shared_assets_cas_source_size_mismatch: 源文件字节数超出声明上限");
+      }
+      const chunk = buffer.subarray(0, bytesRead);
+      await writeAll(outHandle, chunk);
+      hash.update(chunk);
+    }
     const actualSha = hash.digest("hex");
     if (bytes !== expectedByteLength || actualSha !== expectedSha256) {
       throw new Error(
         `shared_assets_cas_source_digest_mismatch: 源文件内容与冻结摘要不一致（bytes=${bytes}/${expectedByteLength}）`,
       );
     }
+    await outHandle.sync();
+    if (process.platform !== "win32") {
+      await outHandle.chmod(0o444);
+    }
   } finally {
-    await handle.close();
+    if (outHandle) await outHandle.close();
+    if (sourceHandle) await sourceHandle.close();
   }
 }
 
@@ -381,27 +423,41 @@ function shellSingleQuote(value: string): string {
 
 /**
  * 构造只读 helper 完整性校验脚本：
- * 1. 验证 `/assets/published` 为真实目录（非符号链接）且不含 `staging` / `host-meta` / `.staging`；
- * 2. 验证 `/assets/published/catalog.json` 为常规文件且字节长度一致；
- * 3. 验证 `/assets/host-meta/cas-ready.json` 为常规文件并原样输出到 stdout 供宿主做完整字段比对；
- * 4. 逐一验证每个目标只读文件为真实常规文件（非符号链接）且字节数精确匹配。
+ * 1. 验证 `/assets/published` 与 `/assets/host-meta` 为真实目录（非软链），且 `published/` 下不含 `staging` / `host-meta` / `.staging`（含悬空软链）；
+ * 2. 验证 `/assets/published/catalog.json` 为真实常规文件、字节数一致且 `sha256sum` 与冻结 `catalogSha256` 一致；
+ * 3. 验证 `/assets/host-meta/cas-ready.json` 为真实常规文件并原样输出到 stdout 供宿主做完整字段比对；
+ * 4. 对每个目标只读文件逐层验证所有中间祖先目录为真实目录（非软链），并验证末级常规文件字节数与 `sha256sum` 精确匹配。
  */
 export function buildCasReadonlyVerifyScript(spec: SharedAssetsCasDigestResult): string {
+  const catalogPath = `/assets/${SHARED_ASSETS_PUBLISHED_SUBDIR}/catalog.json`;
   const lines: string[] = [
     "set -eu",
     `test -d /assets/${SHARED_ASSETS_PUBLISHED_SUBDIR} && test ! -L /assets/${SHARED_ASSETS_PUBLISHED_SUBDIR}`,
-    `test ! -e /assets/${SHARED_ASSETS_PUBLISHED_SUBDIR}/staging`,
-    `test ! -e /assets/${SHARED_ASSETS_PUBLISHED_SUBDIR}/${SHARED_ASSETS_HOST_META_SUBDIR}`,
-    `test ! -e /assets/${SHARED_ASSETS_PUBLISHED_SUBDIR}/.staging`,
-    `test -f /assets/${SHARED_ASSETS_PUBLISHED_SUBDIR}/catalog.json && test ! -L /assets/${SHARED_ASSETS_PUBLISHED_SUBDIR}/catalog.json`,
-    `test "$(wc -c < /assets/${SHARED_ASSETS_PUBLISHED_SUBDIR}/catalog.json | tr -d '[:space:]')" = '${Buffer.byteLength(spec.catalogJson, "utf8")}'`,
+    `test -d /assets/${SHARED_ASSETS_HOST_META_SUBDIR} && test ! -L /assets/${SHARED_ASSETS_HOST_META_SUBDIR}`,
+    `test ! -e /assets/${SHARED_ASSETS_PUBLISHED_SUBDIR}/staging && test ! -L /assets/${SHARED_ASSETS_PUBLISHED_SUBDIR}/staging`,
+    `test ! -e /assets/${SHARED_ASSETS_PUBLISHED_SUBDIR}/${SHARED_ASSETS_HOST_META_SUBDIR} && test ! -L /assets/${SHARED_ASSETS_PUBLISHED_SUBDIR}/${SHARED_ASSETS_HOST_META_SUBDIR}`,
+    `test ! -e /assets/${SHARED_ASSETS_PUBLISHED_SUBDIR}/.staging && test ! -L /assets/${SHARED_ASSETS_PUBLISHED_SUBDIR}/.staging`,
+    `test -f ${shellSingleQuote(catalogPath)} && test ! -L ${shellSingleQuote(catalogPath)}`,
+    `test "$(wc -c < ${shellSingleQuote(catalogPath)} | tr -d '[:space:]')" = '${Buffer.byteLength(spec.catalogJson, "utf8")}'`,
+    `cat_sha=$(sha256sum ${shellSingleQuote(catalogPath)}); test "\${cat_sha%% *}" = '${spec.catalogSha256}'`,
     `test -f /assets/${SHARED_ASSETS_HOST_META_SUBDIR}/${SHARED_ASSETS_CAS_READY_FILE} && test ! -L /assets/${SHARED_ASSETS_HOST_META_SUBDIR}/${SHARED_ASSETS_CAS_READY_FILE}`,
   ];
+  const checkedAncestors = new Set<string>();
   for (const file of spec.files) {
+    const segments = file.relativePath.split("/");
+    let dirAcc = `/assets/${SHARED_ASSETS_PUBLISHED_SUBDIR}`;
+    for (let i = 0; i < segments.length - 1; i += 1) {
+      dirAcc = `${dirAcc}/${segments[i]}`;
+      if (checkedAncestors.has(dirAcc)) continue;
+      checkedAncestors.add(dirAcc);
+      const qDir = shellSingleQuote(dirAcc);
+      lines.push(`test -d ${qDir} && test ! -L ${qDir}`);
+    }
     const guestPath = `/assets/${SHARED_ASSETS_PUBLISHED_SUBDIR}/${file.relativePath}`;
     const quoted = shellSingleQuote(guestPath);
     lines.push(`test -f ${quoted} && test ! -L ${quoted}`);
     lines.push(`test "$(wc -c < ${quoted} | tr -d '[:space:]')" = '${file.byteLength}'`);
+    lines.push(`f_sha=$(sha256sum ${quoted}); test "\${f_sha%% *}" = '${file.sha256}'`);
   }
   lines.push(`cat /assets/${SHARED_ASSETS_HOST_META_SUBDIR}/${SHARED_ASSETS_CAS_READY_FILE}`);
   return lines.join("\n");
@@ -562,8 +618,15 @@ export class DockerSharedAssetsCasVolumeManager implements SharedAssetsCasVolume
           verifiedViaHelper: true,
         };
       }
-      // 崩溃遗留的半成品 CAS 卷：按归属移除后重建，绝不复挂损坏目录。
-      await this.removeOwnedVolumeWithRetry(spec.volumeName);
+      // 崩溃遗留的半成品 CAS 卷：每次删前重新校验完整归属与摘要标签后移除再重建，绝不复挂或误删外部卷。
+      await this.removeOwnedVolumeWithRetry(spec.volumeName, {
+        expected: {
+          digest: spec.digest,
+          scopeHash: spec.scopeHash,
+          catalogSha256: spec.catalogSha256,
+          fileCount: spec.files.length,
+        },
+      });
     }
 
     await this.materializeVolume(spec, onProgress);
@@ -629,17 +692,31 @@ export class DockerSharedAssetsCasVolumeManager implements SharedAssetsCasVolume
     let cleanupFailed = false;
     let cleanupError: unknown;
 
+    const expectedOwnership = {
+      digest: spec.digest,
+      scopeHash: spec.scopeHash,
+      catalogSha256: spec.catalogSha256,
+      fileCount: spec.files.length,
+    };
+
     try {
       const publishedDir = path.join(staging, SHARED_ASSETS_PUBLISHED_SUBDIR);
       const hostMetaDir = path.join(staging, SHARED_ASSETS_HOST_META_SUBDIR);
       await mkdir(publishedDir, { recursive: true, mode: 0o755 });
       await mkdir(hostMetaDir, { recursive: true, mode: 0o700 });
+      if (process.platform !== "win32") {
+        await chmod(publishedDir, 0o755);
+        await chmod(hostMetaDir, 0o700);
+      }
 
       for (const file of spec.files) {
-        const targetPath = path.join(publishedDir, ...file.relativePath.split("/"));
-        await copyAndVerifyRegularFile(file.sourcePath, targetPath, file.sha256, file.byteLength);
+        await copyAndVerifyRegularFile(file.sourcePath, publishedDir, file.relativePath, file.sha256, file.byteLength);
       }
-      await writeFile(path.join(publishedDir, "catalog.json"), spec.catalogJson, { flag: "wx", mode: 0o444 });
+      const catalogTargetPath = path.join(publishedDir, "catalog.json");
+      await writeFile(catalogTargetPath, spec.catalogJson, { flag: "wx", mode: 0o444 });
+      if (process.platform !== "win32") {
+        await chmod(catalogTargetPath, 0o444);
+      }
       const readyManifest: CasReadyManifest = {
         schema: SHARED_ASSETS_CAS_SCHEMA,
         digest: spec.digest,
@@ -652,12 +729,22 @@ export class DockerSharedAssetsCasVolumeManager implements SharedAssetsCasVolume
           bytes: file.byteLength,
         })),
       };
+      const readyTargetPath = path.join(hostMetaDir, SHARED_ASSETS_CAS_READY_FILE);
       await writeFile(
-        path.join(hostMetaDir, SHARED_ASSETS_CAS_READY_FILE),
+        readyTargetPath,
         `${JSON.stringify(readyManifest, null, 2)}\n`,
         { flag: "wx", mode: 0o400 },
       );
+      if (process.platform !== "win32") {
+        await chmod(readyTargetPath, 0o400);
+      }
 
+      // 建卷前先检查宿主机是否已存在同名异属卷：docker volume create 对同名卷幂等不改标签，
+      // 严禁对非受管外部卷置 volumeCleanupRequired 或尝试删除。
+      const preExisting = await this.inspectVolume(spec.volumeName);
+      if (preExisting) {
+        assertSharedAssetsCasVolumeOwnership(preExisting, { volumeName: spec.volumeName, ...expectedOwnership });
+      }
       volumeCleanupRequired = true;
       await this.executeDocker("volume", "create", "--driver", "local", ...labels, spec.volumeName);
       await this.requireOwnedVolume(spec);
@@ -683,7 +770,7 @@ export class DockerSharedAssetsCasVolumeManager implements SharedAssetsCasVolume
 
     if (writerCleanupRequired) {
       try {
-        await this.removeWriterContainer(writerName);
+        await this.removeWriterContainer(writerName, spec);
       } catch (error) {
         cleanupFailed = true;
         cleanupError = error;
@@ -703,7 +790,10 @@ export class DockerSharedAssetsCasVolumeManager implements SharedAssetsCasVolume
 
     if (volumeCleanupRequired) {
       try {
-        await this.removeOwnedVolumeWithRetry(spec.volumeName);
+        await this.removeOwnedVolumeWithRetry(spec.volumeName, {
+          expected: expectedOwnership,
+          skipIfForeign: primaryFailed,
+        });
       } catch (error) {
         if (!cleanupFailed) {
           cleanupFailed = true;
@@ -752,14 +842,7 @@ export class DockerSharedAssetsCasVolumeManager implements SharedAssetsCasVolume
     if (!CAS_VOLUME_NAME_RE.test(volumeName)) {
       throw new Error(`shared_assets_cas_invalid_volume_name: 非法 CAS 卷名 ${volumeName}`);
     }
-    const inspected = await this.inspectVolume(volumeName);
-    if (!inspected) {
-      this.verifiedVolumes.delete(volumeName);
-      return;
-    }
-    assertSharedAssetsCasVolumeOwnership(inspected, { volumeName });
-    await assertPermitted?.();
-    await this.removeOwnedVolumeWithRetry(volumeName);
+    await this.removeOwnedVolumeWithRetry(volumeName, { assertPermitted });
     this.verifiedVolumes.delete(volumeName);
   }
 
@@ -790,8 +873,17 @@ export class DockerSharedAssetsCasVolumeManager implements SharedAssetsCasVolume
     });
   }
 
-  private async inspectWriterContainer(writerName: string, spec: SharedAssetsCasDigestResult): Promise<string> {
-    const raw = await this.executeDocker("container", "inspect", writerName, "--format", "{{json .}}");
+  private async inspectWriterContainerOrNull(
+    writerName: string,
+    spec: SharedAssetsCasDigestResult,
+  ): Promise<string | null> {
+    let raw: string;
+    try {
+      raw = await this.executeDocker("container", "inspect", writerName, "--format", "{{json .}}");
+    } catch (error) {
+      if (isMissingResourceError(error, "container", writerName)) return null;
+      throw error;
+    }
     const parsed = JSON.parse(raw) as {
       Id?: unknown;
       Name?: unknown;
@@ -814,16 +906,49 @@ export class DockerSharedAssetsCasVolumeManager implements SharedAssetsCasVolume
     return parsed.Id;
   }
 
-  private async removeWriterContainer(writerName: string): Promise<void> {
+  private async inspectWriterContainer(writerName: string, spec: SharedAssetsCasDigestResult): Promise<string> {
+    const id = await this.inspectWriterContainerOrNull(writerName, spec);
+    if (!id) {
+      throw new Error(`shared_assets_cas_writer_missing: 写入容器 ${writerName} 意外消失`);
+    }
+    return id;
+  }
+
+  private async removeWriterContainer(writerName: string, spec: SharedAssetsCasDigestResult): Promise<void> {
+    // 严格先检容器归属并取不可变 daemon ID 删除，严禁按可变容器名盲删外部或同名替身容器。
+    const writerId = await this.inspectWriterContainerOrNull(writerName, spec);
+    if (!writerId) return;
     try {
-      await this.executeDocker("rm", "-f", writerName);
+      await this.executeDocker("rm", "-f", writerId);
     } catch (error) {
-      if (!isMissingResourceError(error, "container", writerName)) throw error;
+      if (!isMissingResourceError(error, "container", writerId)) throw error;
     }
   }
 
-  private async removeOwnedVolumeWithRetry(volumeName: string): Promise<void> {
+  private async removeOwnedVolumeWithRetry(
+    volumeName: string,
+    options: {
+      expected?: {
+        digest?: string;
+        scopeHash?: string;
+        catalogSha256?: string;
+        fileCount?: number;
+      };
+      assertPermitted?: AssertPermitted;
+      skipIfForeign?: boolean;
+    } = {},
+  ): Promise<void> {
     for (let attempt = 1; attempt <= VOLUME_REMOVE_MAX_ATTEMPTS; attempt += 1) {
+      // 每次删除尝试前（含 busy 重试后）都必须重新 inspect 核验完整归属标签与删除许可，严禁误删外部/同名替身卷。
+      const inspected = await this.inspectVolume(volumeName);
+      if (!inspected) return;
+      try {
+        assertSharedAssetsCasVolumeOwnership(inspected, { volumeName, ...options.expected });
+      } catch (ownershipError) {
+        if (options.skipIfForeign) return;
+        throw ownershipError;
+      }
+      await options.assertPermitted?.();
       try {
         await this.executeDocker("volume", "rm", volumeName);
         return;
