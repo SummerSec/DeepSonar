@@ -281,6 +281,11 @@ test("#1094 startup and completion nudges share HTTP bootstrap without expanding
     assert.equal(nudge.includes("verdict（confirmed/rework/needs_human/refuted）"), role === "verify");
   }
   assert.match(platformControlNudge(["submit_hub_decision", "mark_job_done"], "hub"), /仅决策尚未接受.*已接受决策不得用新 key.*原样恢复/);
+  assert.doesNotMatch(platformControlNudge(["mark_job_done"], "worker"), /record_knowledge_feedback/);
+  assert.match(
+    platformControlNudge(["pull_skill", "record_knowledge_feedback", "mark_job_done"], "worker"),
+    /pull_skill.*usage_ref.*record_knowledge_feedback.*不阻塞完成/u,
+  );
 });
 
 test("#1094 HTTP guidance preserves receipt recovery rather than replaying accepted proposals", () => {
