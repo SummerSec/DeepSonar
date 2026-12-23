@@ -18,6 +18,8 @@ import { FINDING_VERIFY_LABELS } from "./finding-verification";
 import { useFlashMessage } from "./use-flash-message";
 import { FindingCandidates } from "./FindingCandidates";
 import { FindingIdCopy } from "./FindingIdCopy";
+import { FindingHandoffCopy, FindingHandoffFallback } from "./FindingHandoffCopy";
+import { FINDING_TRACE_GAP_LABELS } from "./finding-handoff";
 import { FindingLexicalSearch } from "./FindingLexicalSearch";
 import { SearchableSelect } from "./SearchableSelect";
 import { DISPOSITION_OPTIONS, SeverityBadge, StatusBadge, formatTime } from "./ui";
@@ -67,19 +69,7 @@ function SidebarField({ label, children }: { label: string; children: ReactNode 
   );
 }
 
-const GAP_LABEL: Record<string, string> = {
-  missing_review: "缺少独立复核证据",
-  missing_test: "缺少运行实测证据",
-  hub_unlinked: "Hub 未留下结构化 Finding 关联",
-  source_node_missing: "来源 Finding 节点缺失",
-  non_independent_evidence: "复核与实测证据不独立",
-  missing_supporting_test: "缺少支持结论的实测证据",
-  unresolved_conflict: "存在未解决的冲突证据",
-  evidence_edge_missing: "证据存在，但画布结构化边缺失",
-  trace_node_missing: "冻结链路中的节点已不在当前画布",
-  trace_truncated: "链路超过安全展示上限，当前为截断视图",
-  unqualified_evidence: "存在未通过 Verify 门禁的证据尝试，已保留在流向图中",
-};
+const GAP_LABEL = FINDING_TRACE_GAP_LABELS;
 
 const FLOW_NODE_LABEL: Record<string, string> = {
   intent: "Intent",
@@ -139,6 +129,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
   const findingReport = reportVersions?.find(r => r.id === selectedReportId) ?? latestReport;
   const [reportBusy, setReportBusy] = useState(false);
   const [reportError, setReportError] = useState<string | null>(null);
+  const [handoffFallback, setHandoffFallback] = useState<string | null>(null);
 
   const reload = useCallback(() => {
     setError(null);
@@ -154,6 +145,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
   useEffect(() => {
     let alive = true;
     setDetail(null);
+    setHandoffFallback(null);
     api
       .finding(findingId)
       .then((value) => {
@@ -368,6 +360,13 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
               <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-zinc-500">
                 <span className="text-zinc-600">Finding</span>
                 <FindingIdCopy findingId={findingId} onResult={flash} />
+                {detail && detail.finding.id.toLowerCase() === findingId.toLowerCase() && (
+                  <FindingHandoffCopy
+                    detail={detail}
+                    onResult={flash}
+                    onFallbackText={setHandoffFallback}
+                  />
+                )}
                 {f && (
                   <>
                     <span className="text-zinc-700">·</span>
@@ -401,6 +400,12 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
           <div role="status">
             {msg && <div className="mt-3 break-words font-mono text-[12px] text-acc-400">{msg}</div>}
           </div>
+          {handoffFallback && (
+            <FindingHandoffFallback
+              markdown={handoffFallback}
+              onClose={() => setHandoffFallback(null)}
+            />
+          )}
           {error && (
             <div className="mt-3 break-words rounded-xl bg-red-950/30 px-4 py-2.5 text-sm text-red-300 ring-1 ring-red-400/20">
               {error}
