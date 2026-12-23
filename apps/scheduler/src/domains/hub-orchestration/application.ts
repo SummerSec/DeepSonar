@@ -19,6 +19,13 @@ import {
   shouldEscalateUnclosedVerify,
   shouldWakeEvidenceHub,
 } from "./policy.js";
+import {
+  allowedVerifyTriggerFindingIds,
+  buildWaitingEvidenceBatchTrigger,
+  MAX_WAITING_EVIDENCE_BATCH_SIZE,
+  selectWaitingEvidenceBatch,
+  type WaitingEvidenceCandidate,
+} from "./waiting-evidence-batch.js";
 import type {
   HubCanvasConvergence,
   HubCanvasJobTerminalStatus,
@@ -140,19 +147,11 @@ export function createHubOrchestrationApplication(
     return rows.length > 0;
   }
 
-  async function waitingEvidenceRound(tx: HubOrchestrationTransaction, canvasId: string): Promise<{
-    id: string;
-    finding_id: string;
-    origin_job_id: string | null;
-    missing: string[];
-    evidence_signature: string;
-    hub_evidence_signature: string | null;
-    gate_fingerprint: string | null;
-    hub_gate_fingerprint: string | null;
-    hub_wake_attempts: number;
-    never_verified: boolean;
-    node_id: string | null;
-  } | null> {
+  async function waitingEvidenceRounds(
+    tx: HubOrchestrationTransaction,
+    canvasId: string,
+    maxBatchSize: number = MAX_WAITING_EVIDENCE_BATCH_SIZE,
+  ): Promise<WaitingEvidenceCandidate[]> {
     const rows = await tx`
       SELECT r.id, r.finding_id, r.requirements_json, r.evidence_snapshot_json,
              f.job_id AS origin_job_id, f.node_id
@@ -165,62 +164,7 @@ export function createHubOrchestrationApplication(
         AND r.requirements_json->>'eligibility' = 'waiting_evidence'
       ORDER BY r.created_at ASC, r.id ASC
       FOR UPDATE OF r`;
-    for (const row of rows) {
-      const req = asRecord(row.requirements_json);
-      const snap = asRecord(row.evidence_snapshot_json);
-      const ids = (key: string) =>
-        Array.isArray(snap[key])
-          ? (snap[key] as Array<Record<string, unknown>>)
-              .map((item) => String(item.node_id ?? ""))
-              .filter(Boolean)
-              .sort()
-          : [];
-      const missing = Array.isArray(req.missing)
-        ? (req.missing as unknown[]).map(String).filter(Boolean).sort()
-        : [];
-      const reviewIds = ids("review");
-      const testIds = ids("test");
-      const never_verified = reviewIds.length === 0 && testIds.length === 0;
-      const hub_wake_attempts = Math.max(0, Number(req.hub_wake_attempts ?? 0) || 0);
-      const evidence_signature = JSON.stringify({ review: reviewIds, test: testIds, missing });
-      const hub_evidence_signature = (req.hub_evidence_signature as string | null) ?? null;
-      const gate_fingerprint =
-        typeof req.gate_fingerprint === "string" && req.gate_fingerprint.trim().length > 0
-          ? req.gate_fingerprint
-          : null;
-      const hub_gate_fingerprint =
-        typeof req.hub_gate_fingerprint === "string" && req.hub_gate_fingerprint.trim().length > 0
-          ? req.hub_gate_fingerprint
-          : null;
-      // Never-verified pending stays wakeable until escalate floor (#574).
-      // Otherwise skip a consumed evidence edge so an older stalled finding
-      // cannot starve a newer waiting round. Gate fingerprint unchanged = no progress (#519).
-      const allowNeverVerifiedWake =
-        never_verified && !shouldEscalateUnclosedVerify(hub_wake_attempts);
-      if (
-        !shouldWakeEvidenceHub(hub_evidence_signature, evidence_signature, {
-          lastGateFingerprint: hub_gate_fingerprint,
-          gateFingerprint: gate_fingerprint,
-          neverVerified: allowNeverVerifiedWake,
-        })
-      ) {
-        continue;
-      }
-      return {
-        id: row.id as string,
-        finding_id: row.finding_id as string,
-        origin_job_id: (row.origin_job_id as string | null) ?? null,
-        missing,
-        evidence_signature,
-        hub_evidence_signature,
-        gate_fingerprint,
-        hub_gate_fingerprint,
-        hub_wake_attempts,
-        never_verified,
-        node_id: (row.node_id as string | null) ?? null,
-      };
-    }
-    return null;
+    return selectWaitingEvidenceBatch(rows, maxBatchSize);
   }
 
   async function hasWaitingEvidenceRound(tx: HubOrchestrationTransaction, canvasId: string): Promise<boolean> {
@@ -448,13 +392,14 @@ export function createHubOrchestrationApplication(
     }
 
     const waitSeverities = ports.careSeverities(rules.minVerifySeverity);
-    const waiting = options.completionRecovery ? null : await waitingEvidenceRound(tx, canvasId);
-    let waitingWake: {
+    const waitingBatch = options.completionRecovery ? [] : await waitingEvidenceRounds(tx, canvasId);
+    const waiting = waitingBatch[0] ?? null;
+    let waitingWakes: Array<{
       id: string;
       evidence_signature: string;
       gate_fingerprint: string | null;
       hub_wake_attempts: number;
-    } | null = null;
+    }> = [];
     let trigger = options.trigger ?? {
       kind: options.idleWake ? "canvas_idle" : "graph_progress",
     };
@@ -468,24 +413,16 @@ export function createHubOrchestrationApplication(
           neverVerified: allowNeverVerifiedWake,
         })
       ) {
-        // Signature-stale (or escalate floor): stop observably instead of silent return (#574).
         await stopHubForUnclosedVerify(tx, canvasId, waitSeverities);
         return;
       }
-      trigger = {
-        kind: "verify_rework",
-        finding_id: waiting.finding_id,
-        missing_evidence: waiting.missing,
-        summary: "Verify 缺少独立 review/test 证据，先派发补证工作",
-        evidence_signature: waiting.evidence_signature,
-        gate_fingerprint: waiting.gate_fingerprint,
-      };
-      waitingWake = {
-        id: waiting.id,
-        evidence_signature: waiting.evidence_signature,
-        gate_fingerprint: waiting.gate_fingerprint,
-        hub_wake_attempts: waiting.hub_wake_attempts,
-      };
+      trigger = buildWaitingEvidenceBatchTrigger(waitingBatch);
+      waitingWakes = waitingBatch.map((item) => ({
+        id: item.id,
+        evidence_signature: item.evidence_signature,
+        gate_fingerprint: item.gate_fingerprint,
+        hub_wake_attempts: item.hub_wake_attempts,
+      }));
     } else if (!waiting && !options.manual && !options.completionRecovery && (await hasWaitingEvidenceRound(tx, canvasId))) {
       // All waiting_evidence rounds failed the wake gate — escalate + paused_reason (#574).
       await stopHubForUnclosedVerify(tx, canvasId, waitSeverities);
@@ -545,7 +482,7 @@ export function createHubOrchestrationApplication(
       return;
     }
 
-    if (waitingWake) {
+    for (const waitingWake of waitingWakes) {
       await tx`
         UPDATE finding_verification_rounds
         SET requirements_json = requirements_json || ${tx.json({
@@ -556,11 +493,11 @@ export function createHubOrchestrationApplication(
         WHERE id = ${waitingWake.id}`;
     }
 
-    const triggerFindingId = typeof trigger.finding_id === "string" ? trigger.finding_id : null;
+    const triggerFindingIds = [...allowedVerifyTriggerFindingIds(trigger)];
     const snapshot = await freezeAgentSnapshotNetworkPolicy(
       tx,
       canvasId,
-      await ports.resolveAgentSnapshotForJob(tx, projectId, "hub_reason", triggerFindingId ? [triggerFindingId] : []) as object,
+      await ports.resolveAgentSnapshotForJob(tx, projectId, "hub_reason", triggerFindingIds) as object,
     );
     const knobs = frozenRuntimeKnobsFromSnapshot(snapshot);
     if (!knobs) throw new Error("Hub creation requires frozen runtime_knobs");

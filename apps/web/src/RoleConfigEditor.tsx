@@ -76,6 +76,7 @@ const PLATFORM_TOOL_META: Record<PlatformToolName, { title: string; description:
   list_coverage_frontier: { title: "查询覆盖前沿", description: "按状态与暴露面类型分页查询当前画布的覆盖前沿条目与五态统计；仅作规划与收口视图，不替代 Verify 与 goal_review。" },
   upsert_coverage_items: { title: "更新覆盖前沿", description: "在当前画布登记暴露面分母并按行锁校验推进覆盖状态（untested/in_progress/tested/blocked/ruled_out）。" },
   publish_shared_asset: { title: "发布共享资产", description: "把 /workspace 普通文件发布为不可变版本；Scheduler 经 BlobStore（本地/S3）落库，禁止从只读挂载树发布。" },
+  list_workspace_snapshots: { title: "查询工作区快照", description: "只读分页查询当前 Canvas 的活跃工作区快照摘要（含 snapshot_id、kind、content_sha256 与挂载路径），自动遵循角色独立复核边界。" },
   publish_workspace_snapshot: { title: "发布工作区基线", description: "把 /workspace 普通目录发布为 Canvas 级只读 source_baseline 快照；宿主负责安全归档与凭据阻断。" },
   emit_progress: { title: "过程进度", description: "允许 Worker 增量上报当前动作和完成百分比。" },
   emit_fact: { title: "事实提交", description: "允许工作角色把新证据写成画布 Fact。" },

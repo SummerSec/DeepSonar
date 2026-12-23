@@ -2,10 +2,13 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
+  ListWorkspaceSnapshotsPayload,
   PublishWorkspaceSnapshotPayload,
   WORKSPACE_SNAPSHOT_CATALOG_PATH,
   WorkspaceSnapshotFrozenRef,
   type WorkspaceSnapshotFrozenRef as FrozenRef,
+  type WorkspaceSnapshotKind,
+  type WorkspaceSnapshotOrigin,
 } from "@deepsonar/shared-types";
 import type {
   RuntimeHost,
@@ -18,6 +21,7 @@ import { inspectAndNormalizeWorkspaceSnapshotArchive, packFilesToWorkspaceSnapsh
 import {
   authorizeCanvasWorkspaceSnapshotAccess,
   buildJobWorkspaceSnapshotCatalog,
+  listCanvasWorkspaceSnapshots,
   materializeWorkspaceSnapshotArchiveLocal,
   publicWorkspaceSnapshotView,
   publishWorkspaceSnapshot,
@@ -28,7 +32,7 @@ import {
   reapInactiveWorkspaceSnapshotsAndBlobs,
   withWorkspaceSnapshotMountLock,
 } from "./lifecycle.js";
-import { mountPathForWorkspaceSnapshot, WorkspaceSnapshotError } from "./policy.js";
+import { assertWorkspaceSnapshotAllowedForRole, mountPathForWorkspaceSnapshot, WorkspaceSnapshotError } from "./policy.js";
 
 /** 从冻结 Job 快照解析只读 source_baseline 引用（不读取可变数据库最新列表）。 */
 export function frozenWorkspaceSnapshotsFromSnapshot(snapshot: unknown): FrozenRef[] {
@@ -289,6 +293,199 @@ export async function executeAgentPublishWorkspaceSnapshot(input: {
       limits,
     });
     return { snapshot: publicWorkspaceSnapshotView(saved) };
+  } catch (error) {
+    throw workspaceSnapshotControlError(error);
+  }
+}
+
+export interface AgentWorkspaceSnapshotListItem {
+  snapshot_id: string;
+  kind: WorkspaceSnapshotKind;
+  snapshot_version: number;
+  content_sha256: string;
+  mount_path: string;
+  origin: WorkspaceSnapshotOrigin;
+  file_count: number;
+  archive_bytes: number;
+  unpacked_bytes: number;
+  source_revision?: string;
+  tool_version?: string;
+  labels: Record<string, string>;
+  created_at: string;
+  authoritative_truth: false;
+  is_finding: false;
+}
+
+export interface WorkspaceSnapshotFilterRow {
+  id: string;
+  kind: WorkspaceSnapshotKind;
+  snapshot_version: number;
+  content_sha256: string;
+  mount_path: string;
+  origin: WorkspaceSnapshotOrigin;
+  status?: string;
+  file_count: number;
+  archive_bytes: number;
+  unpacked_bytes: number;
+  source_meta_json?: Record<string, unknown>;
+  labels_json?: Record<string, string>;
+  created_at: string;
+}
+
+/** 按角色独立复核边界过滤工作区快照列表，并剥离存储内部字段（不含 blob_uri）。 */
+export function filterWorkspaceSnapshotsForRole(
+  items: ReadonlyArray<WorkspaceSnapshotFilterRow>,
+  role: { roleKind: string; roleName: string },
+): { items: AgentWorkspaceSnapshotListItem[]; omittedByRoleBoundary: number } {
+  const allowed: AgentWorkspaceSnapshotListItem[] = [];
+  let omittedByRoleBoundary = 0;
+  for (const item of items) {
+    if (item.status && item.status !== "active") continue;
+    try {
+      assertWorkspaceSnapshotAllowedForRole(role.roleKind, role.roleName, item.kind, item.origin);
+    } catch (error) {
+      if (error instanceof WorkspaceSnapshotError) {
+        omittedByRoleBoundary += 1;
+        continue;
+      }
+      throw error;
+    }
+    const meta = item.source_meta_json ?? {};
+    allowed.push({
+      snapshot_id: item.id,
+      kind: item.kind,
+      snapshot_version: item.snapshot_version,
+      content_sha256: item.content_sha256,
+      mount_path: item.mount_path,
+      origin: item.origin,
+      file_count: item.file_count,
+      archive_bytes: item.archive_bytes,
+      unpacked_bytes: item.unpacked_bytes,
+      ...(typeof meta.source_revision === "string" && meta.source_revision.trim()
+        ? { source_revision: meta.source_revision.trim().slice(0, 120) }
+        : {}),
+      ...(typeof meta.tool_version === "string" && meta.tool_version.trim()
+        ? { tool_version: meta.tool_version.trim().slice(0, 120) }
+        : {}),
+      labels: item.labels_json ?? {},
+      created_at: item.created_at,
+      authoritative_truth: false,
+      is_finding: false,
+    });
+  }
+  return { items: allowed, omittedByRoleBoundary };
+}
+
+const LIST_WORKSPACE_SNAPSHOTS_BATCH_SIZE = 100;
+/** 单次控制面查询硬扫描上限，避免深翻页或高过滤比场景无界全表扫描。 */
+const LIST_WORKSPACE_SNAPSHOTS_MAX_SCAN_ROWS = 2_000;
+
+/**
+ * 按批次顺扫底层快照并实时套用角色可见性过滤，直至凑满 `offset + limit + 1` 条角色可见项、
+ * 底层耗尽或命中硬扫描上限。`hasMore` 仅在真实观察到下一条角色可见项时为 true，彻底杜绝空页死循环。
+ */
+export async function collectRoleVisibleWorkspaceSnapshotsPage(input: {
+  fetchBatch: (batchOffset: number, batchLimit: number) => Promise<ReadonlyArray<WorkspaceSnapshotFilterRow>>;
+  role: { roleKind: string; roleName: string };
+  offset: number;
+  limit: number;
+  batchSize?: number;
+  maxScanRows?: number;
+}): Promise<{
+  items: AgentWorkspaceSnapshotListItem[];
+  hasMore: boolean;
+  omittedByRoleBoundary: number;
+  scanTruncated: boolean;
+}> {
+  const offset = Math.max(0, Math.trunc(input.offset));
+  const limit = Math.max(1, Math.trunc(input.limit));
+  const batchSize = Math.max(1, Math.min(Math.trunc(input.batchSize ?? LIST_WORKSPACE_SNAPSHOTS_BATCH_SIZE), 100));
+  const maxScanRows = Math.max(batchSize, Math.trunc(input.maxScanRows ?? LIST_WORKSPACE_SNAPSHOTS_MAX_SCAN_ROWS));
+  const targetVisibleCount = offset + limit + 1;
+
+  const visible: AgentWorkspaceSnapshotListItem[] = [];
+  let omittedByRoleBoundary = 0;
+  let batchOffset = 0;
+  let scanned = 0;
+  let exhausted = false;
+
+  while (visible.length < targetVisibleCount && scanned < maxScanRows) {
+    const requestLimit = Math.min(batchSize, maxScanRows - scanned);
+    const batch = await input.fetchBatch(batchOffset, requestLimit);
+    scanned += batch.length;
+    batchOffset += batch.length;
+    if (batch.length > 0) {
+      const filtered = filterWorkspaceSnapshotsForRole(batch, input.role);
+      visible.push(...filtered.items);
+      omittedByRoleBoundary += filtered.omittedByRoleBoundary;
+    }
+    if (batch.length < requestLimit) {
+      exhausted = true;
+      break;
+    }
+  }
+
+  const items = visible.slice(offset, offset + limit);
+  const hasMore = visible.length > offset + limit;
+  const scanTruncated = !hasMore && !exhausted && scanned >= maxScanRows;
+  return { items, hasMore, omittedByRoleBoundary, scanTruncated };
+}
+
+/** 受控 Agent Control API `list_workspace_snapshots`（有界只读，严格绑定当前 Job 画布与角色边界）。 */
+export async function executeAgentListWorkspaceSnapshots(input: {
+  projectId: string;
+  canvasId: string | null;
+  roleKind: string;
+  roleName: string;
+  rawPayload: unknown;
+}): Promise<Record<string, unknown>> {
+  if (!input.canvasId) {
+    throw workspaceSnapshotControlError(
+      new WorkspaceSnapshotError("workspace_snapshot_canvas_required", "当前 Job 未绑定 Canvas，无法查询工作区快照。"),
+    );
+  }
+  const parsed = ListWorkspaceSnapshotsPayload.safeParse(input.rawPayload ?? {});
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    throw new ControlInputError(
+      "invalid_payload",
+      `list_workspace_snapshots 参数不合法：${issue?.message ?? "invalid payload"}`,
+      issue?.path.join(".") || "payload",
+    );
+  }
+  const limit = parsed.data.limit ?? 20;
+  const offset = parsed.data.offset ?? 0;
+  try {
+    const pageResult = await collectRoleVisibleWorkspaceSnapshotsPage({
+      fetchBatch: async (batchOffset, batchLimit) => {
+        const fetched = await listCanvasWorkspaceSnapshots(sql, {
+          projectId: input.projectId,
+          canvasId: input.canvasId!,
+          kind: parsed.data.kind,
+          includeInactive: false,
+          limit: batchLimit,
+          offset: batchOffset,
+        });
+        return fetched.items;
+      },
+      role: {
+        roleKind: input.roleKind,
+        roleName: input.roleName,
+      },
+      offset,
+      limit,
+    });
+    return {
+      items: pageResult.items,
+      total_returned: pageResult.items.length,
+      limit,
+      offset,
+      has_more: pageResult.hasMore,
+      ...(pageResult.omittedByRoleBoundary > 0
+        ? { omitted_by_role_boundary: pageResult.omittedByRoleBoundary }
+        : {}),
+      ...(pageResult.scanTruncated ? { scan_truncated: true } : {}),
+    };
   } catch (error) {
     throw workspaceSnapshotControlError(error);
   }

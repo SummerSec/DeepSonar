@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   CONTEXT_WINDOW_EXCEEDED_REASON,
   TaskContractPromptBudgetExceededError,
+  buildContextCompactionDeltaPrompt,
   compactPromptForContextWindowRetry,
   countConsumedContextWindowRetries,
   estimatePromptTokens,
@@ -88,11 +89,53 @@ test("compact retry marker round-trips on payload", () => {
   assert.equal(readContextWindowCompactRetryMarker({}), null);
 });
 
-test("same-session compaction resume hook is deferred stub", () => {
-  assert.deepEqual(
-    planSameSessionContextCompactionResume({ hasSessionId: true, adapterSupportsCompaction: true }),
-    { resume: false, cause: "compaction_hook_deferred" },
+test("A-T3: same-session compaction resume enforces session/adapter/effect/budget gates and carries canvas_revision delta query", () => {
+  const ready = planSameSessionContextCompactionResume({
+    hasSessionId: true,
+    adapterSupportsCompaction: true,
+    hasUnsettledEffects: false,
+    consumedCompactionResumes: 0,
+    contextWindowTokens: 100_000,
+    canvasRevision: "42",
+  });
+  assert.equal(ready.resume, true);
+  assert.equal(ready.cause, "same_session_compaction_ready");
+  assert.equal(ready.nextCompactionCount, 1);
+  assert.equal(ready.targetTokens, 55_000);
+  assert.equal(ready.deltaSinceRevision, "42");
+  assert.match(ready.deltaInstruction ?? "", /"kind":"delta","since_revision":"42"/);
+
+  // 未决外部效果严禁自动续跑（effect_pending / unknown 边界）
+  const unsettled = planSameSessionContextCompactionResume({
+    hasSessionId: true,
+    adapterSupportsCompaction: true,
+    hasUnsettledEffects: true,
+    canvasRevision: "42",
+  });
+  assert.equal(unsettled.resume, false);
+  assert.equal(unsettled.cause, "unsettled_effects_block_resume");
+  assert.equal(unsettled.deltaInstruction, null);
+
+  // 缺 session、adapter 不支持或预算耗尽均拒绝
+  assert.equal(
+    planSameSessionContextCompactionResume({ hasSessionId: false, adapterSupportsCompaction: true }).cause,
+    "missing_session_id",
   );
+  assert.equal(
+    planSameSessionContextCompactionResume({ hasSessionId: true, adapterSupportsCompaction: false }).cause,
+    "adapter_compaction_unsupported",
+  );
+  assert.equal(
+    planSameSessionContextCompactionResume({
+      hasSessionId: true,
+      adapterSupportsCompaction: true,
+      consumedCompactionResumes: 1,
+    }).cause,
+    "compaction_budget_exhausted",
+  );
+
+  // 缺 canvas_revision 时降级为 overview 引导
+  assert.match(buildContextCompactionDeltaPrompt(null), /"kind":"overview"/);
 });
 
 

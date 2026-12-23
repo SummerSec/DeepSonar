@@ -207,6 +207,8 @@ export const AGENT_OPERATION_NEXT_ACTION_NOTES: Readonly<Record<string, Operatio
     `覆盖前沿已更新（不替代独立 Verify 与完成门）；继续推进剩余范围并按需提交 emit_fact / emit_finding，${doneHint(ctx)}`,
   publish_shared_asset: (ctx) =>
     `共享资产发布提案已接纳；继续执行剩余检查，${doneHint(ctx)}`,
+  list_workspace_snapshots: (ctx) =>
+    `已读取当前画布活跃工作区快照摘要（仅作只读工作上下文，不构成 Fact/Finding）；可将其 snapshot_id / content_sha256 用于 Hub 派发冻结挂载，${doneHint(ctx)}`,
   publish_workspace_snapshot: (ctx) =>
     `工作区只读快照已持久化；记录返回快照信息供后续协作复用，${doneHint(ctx)}`,
   emit_progress: (ctx) =>

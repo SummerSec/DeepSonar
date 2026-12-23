@@ -6,9 +6,12 @@ import { config } from "../../config.js";
 import { clearJobEvidenceWritersForTests, JobEvidenceWriter, type JobEvidenceManifest } from "../../evidence.js";
 import {
   extractAssistantTextExcerpt,
+  extractCanvasRevisionFromJobPayload,
   extractHubResumeSourceJobId,
+  formatHubDeltaResumeGuidance,
   formatRecentHumanMessagesSection,
   inspectHubResumeArchiveEligibility,
+  isAutoHubResumeEligibleTrigger,
   prepareHubResumeContext,
   previewHubResumeForTarget,
 } from "./hub-session-resume.js";
@@ -265,5 +268,125 @@ test("prepareHubResumeContext imports clean Pi evidence session natively and deg
   } finally {
     await wipe(sourceHubId);
     await wipe(omHubId);
+  }
+});
+
+test("A-T3: auto Hub session reuse covers regular same-canvas rounds with canvas_revision delta query and excludes compact retry / user_task", async () => {
+  assert.equal(extractCanvasRevisionFromJobPayload({ runtime_evidence: { canvas_revision: "17" } }), "17");
+  assert.equal(extractCanvasRevisionFromJobPayload({ canvas_revision: 23 }), "23");
+  assert.equal(extractCanvasRevisionFromJobPayload({ runtime_evidence: { canvas_revision: "bad" } }), null);
+
+  assert.equal(isAutoHubResumeEligibleTrigger({ trigger: { kind: "graph_progress" } }), true);
+  assert.equal(isAutoHubResumeEligibleTrigger({ trigger: { kind: "canvas_idle" } }), true);
+  assert.equal(isAutoHubResumeEligibleTrigger({ trigger: { kind: "verify_rework" } }), true);
+  assert.equal(isAutoHubResumeEligibleTrigger({ trigger: { kind: "user_task" } }), false);
+  assert.equal(isAutoHubResumeEligibleTrigger({ trigger: { kind: "completion_recovery" } }), false);
+  assert.equal(isAutoHubResumeEligibleTrigger({ trigger: { kind: "graph_progress", disable_auto_resume: true } }), false);
+  assert.equal(
+    isAutoHubResumeEligibleTrigger({
+      trigger: { kind: "graph_progress" },
+      context_window_compact_retry: {
+        requested: true,
+        reason: "context_window_exceeded",
+        requested_at: "2026-12-23T00:00:00.000Z",
+      },
+    }),
+    false,
+  );
+
+  assert.match(
+    formatHubDeltaResumeGuidance({ sinceCanvasRevision: "17", currentCanvasRevision: "21" }),
+    /graph_query\(\{"kind":"delta","since_revision":"17","limit":50\}\)/,
+  );
+  assert.match(
+    formatHubDeltaResumeGuidance({ sinceCanvasRevision: null }),
+    /graph_query\(\{"kind":"overview"\}\)/,
+  );
+
+  const canvasId = "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const prevHubId = "22222222-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const nextHubId = "33333333-cccc-4ccc-8ccc-cccccccccccc";
+  const attemptId = "44444444-dddd-4ddd-8ddd-dddddddddddd";
+  const sessionId = "55555555-eeee-4eee-8eee-eeeeeeeeeeee";
+  const wipe = async (jobId: string) => {
+    clearJobEvidenceWritersForTests();
+    await rm(path.join(config.storage.blobDir, "jobs", jobId), { recursive: true, force: true });
+  };
+  await wipe(prevHubId);
+  try {
+    const piSessionContent = [
+      JSON.stringify({ type: "session", version: 3, id: sessionId, cwd: "/workspace", timestamp: "2026-12-23T10:00:00.000Z" }),
+      JSON.stringify({ type: "message", id: "m1", parentId: null, timestamp: "2026-12-23T10:00:01.000Z", message: { role: "user", content: "第一轮分析" } }),
+      JSON.stringify({ type: "message", id: "m2", parentId: "m1", timestamp: "2026-12-23T10:00:02.000Z", message: { role: "assistant", content: [{ type: "text", text: "已派发 explore 排查登录接口。" }] } }),
+    ].join("\n") + "\n";
+    const writer = new JobEvidenceWriter(prevHubId, "pi", attemptId);
+    writer.setSession({
+      cli: "pi",
+      sessionId,
+      artifacts: [{ name: `${sessionId}.jsonl`, sourcePath: "/unused", kind: "main", content: piSessionContent }],
+    });
+    await writer.finalize();
+
+    const makeAutoDb = (sourceModel: string | null) =>
+      ((strings: TemplateStringsArray) => {
+        const text = strings.join("?");
+        if (text.includes("FROM jobs j")) {
+          return Promise.resolve([
+            {
+              id: prevHubId,
+              status: "succeeded",
+              summary: "第一轮已派发 explore",
+              payload_json: { runtime_evidence: { canvas_revision: "17" } },
+              agent_snapshot_json: { agent_cli: "pi", model: sourceModel },
+              attempt_id: attemptId,
+              session_id: sessionId,
+            },
+          ]);
+        }
+        if (text.includes("FROM human_messages")) {
+          return Promise.resolve([]);
+        }
+        return Promise.resolve([]);
+      }) as never;
+
+    const autoCtx = await prepareHubResumeContext(makeAutoDb("claude-sonnet"), {
+      jobId: nextHubId,
+      canvasId,
+      payloadJson: { trigger: { kind: "graph_progress" } },
+      snapshot: { agent_cli: "pi", model: "claude-sonnet", agent_runtime: { adapter_version: "1.10.0" } },
+      currentCanvasRevision: "21",
+      managedSecrets: [],
+    });
+    assert.ok(autoCtx);
+    assert.equal(autoCtx.scope, "same_canvas_auto");
+    assert.equal(autoCtx.mode, "restricted_native");
+    assert.equal(autoCtx.sourceJobId, prevHubId);
+    assert.equal(autoCtx.sinceCanvasRevision, "17");
+    assert.ok(autoCtx.nativeSession);
+    assert.match(autoCtx.continuationInput, /"kind":"delta","since_revision":"17","limit":50/);
+
+    // 模型切换时自动复用安全跳过（返回 null，不强行复用不兼容会话）
+    const mismatchModel = await prepareHubResumeContext(makeAutoDb("claude-sonnet"), {
+      jobId: nextHubId,
+      canvasId,
+      payloadJson: { trigger: { kind: "graph_progress" } },
+      snapshot: { agent_cli: "pi", model: "gpt-5", agent_runtime: { adapter_version: "1.10.0" } },
+      currentCanvasRevision: "21",
+      managedSecrets: [],
+    });
+    assert.equal(mismatchModel, null);
+
+    // 首次任务不触发自动复用
+    const firstRound = await prepareHubResumeContext(makeAutoDb("claude-sonnet"), {
+      jobId: nextHubId,
+      canvasId,
+      payloadJson: { trigger: { kind: "user_task" } },
+      snapshot: { agent_cli: "pi", model: "claude-sonnet", agent_runtime: { adapter_version: "1.10.0" } },
+      currentCanvasRevision: "1",
+      managedSecrets: [],
+    });
+    assert.equal(firstRound, null);
+  } finally {
+    await wipe(prevHubId);
   }
 });

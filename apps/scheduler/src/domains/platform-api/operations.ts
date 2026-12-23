@@ -142,6 +142,12 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
     readOnly: false,
     eventType: "shared_asset_publish",
   },
+  list_workspace_snapshots: {
+    summary: "List active read-only Canvas workspace snapshots visible to this Job",
+    description: "Return bounded read-only summaries (snapshot_id, kind, snapshot_version, content_sha256, mount_path, origin, file_count, sizes) of active workspace snapshots in this Job's frozen canvas. Automatically enforces independent-reviewer blind boundaries (omitting analysis_context and agent-origin build_and_index_cache for review/verify/system roles) and never exposes storage blob URIs or credentials. canvas_id and project_id are not accepted.",
+    readOnly: true,
+    eventType: null,
+  },
   publish_workspace_snapshot: {
     summary: "Publish a read-only Canvas workspace snapshot (source_baseline / build_and_index_cache / analysis_context)",
     description: "Propose a /workspace relative directory for Scheduler-hosted validation, credential exclusion, deterministic tar.gz packaging, and immutable Canvas-scoped persistence.",
@@ -344,24 +350,84 @@ export function operationIdsFromSnapshot(snapshot: unknown): string[] {
   return result;
 }
 
+export type CapabilitiesProjectionView = "full" | "compact";
+
+export interface PlatformCapabilitiesOperationFull {
+  operation_id: string;
+  summary: string;
+  description: string;
+  read_only: boolean;
+  event_type: string | null;
+  input_schema: ControlJsonSchema;
+  input_schema_url: string;
+  invoke_url: string;
+}
+
+export interface PlatformCapabilitiesOperationCompact {
+  operation_id: string;
+  summary: string;
+  read_only: boolean;
+  event_type: string | null;
+  required_fields: string[];
+  input_schema_url: string;
+  invoke_url: string;
+}
+
 export interface PlatformCapabilitiesProjection {
+  view?: "full";
   job_id: string;
   project_id: string;
   canvas_id: string | null;
   expires_at: string;
   operation_ids: string[];
-  operations: Array<{
-    operation_id: string;
-    summary: string;
-    description: string;
-    read_only: boolean;
-    event_type: string | null;
-    input_schema: ControlJsonSchema;
-    input_schema_url: string;
-    invoke_url: string;
-  }>;
+  operations: PlatformCapabilitiesOperationFull[];
   openapi_url: string;
   note: string;
+}
+
+export interface PlatformCapabilitiesCompactProjection {
+  view: "compact";
+  job_id: string;
+  project_id: string;
+  canvas_id: string | null;
+  expires_at: string;
+  operation_ids: string[];
+  operations: PlatformCapabilitiesOperationCompact[];
+  openapi_url: string;
+  note: string;
+}
+
+export type AnyPlatformCapabilitiesProjection =
+  | PlatformCapabilitiesProjection
+  | PlatformCapabilitiesCompactProjection;
+
+/** 解析 GET /capabilities 查询参数，默认 full；遇到非法 view/compact 返回 null 触发 400。 */
+export function parseCapabilitiesView(query: unknown): CapabilitiesProjectionView | null {
+  if (!query || typeof query !== "object" || Array.isArray(query)) return "full";
+  const record = query as Record<string, unknown>;
+  if (record.view !== undefined) {
+    if (record.view === "full" || record.view === "compact") return record.view;
+    return null;
+  }
+  if (record.compact !== undefined) {
+    if (record.compact === true || record.compact === "true" || record.compact === "1") return "compact";
+    if (record.compact === false || record.compact === "false" || record.compact === "0" || record.compact === "") return "full";
+    return null;
+  }
+  return "full";
+}
+
+function requiredFieldsFromSchema(schema: ControlJsonSchema): string[] {
+  return Array.isArray(schema.required)
+    ? schema.required.filter((item): item is string => typeof item === "string")
+    : [];
+}
+
+function buildCompactCapabilitiesNote(operationIds: readonly string[], jobType?: string | null): string {
+  const verifyHint = isVerifyJobType(jobType)
+    ? "验证结束调用 mark_job_done 并提交 summary 与 verdict。"
+    : "完成后调用 mark_job_done 提交 summary。";
+  return `当前返回精简索引视图（view=compact，不含完整 input_schema 与长说明）；调用任一 operation 前，先按需 GET 对应 input_schema_url 读取完整参数 Schema，再携带 Idempotency-Key 向 invoke_url 发起 POST。已授权 ${operationIds.length} 项操作；${verifyHint}note 仅作操作指引，不授予新权限。`;
 }
 
 const JOB_PATH = "/control/v1/jobs/{jobId}";
@@ -389,13 +455,14 @@ function operationSummarySchema() {
   return {
     type: "object",
     additionalProperties: false,
-    required: ["operation_id", "summary", "description", "read_only", "input_schema", "input_schema_url", "invoke_url"],
+    required: ["operation_id", "summary", "read_only", "input_schema_url", "invoke_url"],
     properties: {
       operation_id: { type: "string" },
       summary: { type: "string" },
       description: { type: "string" },
       read_only: { type: "boolean" },
       event_type: { type: "string", nullable: true },
+      required_fields: { type: "array", items: { type: "string" } },
       input_schema: { type: "object", additionalProperties: true },
       input_schema_url: { type: "string" },
       invoke_url: { type: "string" },
@@ -403,30 +470,67 @@ function operationSummarySchema() {
   };
 }
 
-export function buildCapabilitiesProjection(input: {
+export interface CapabilitiesProjectionInput {
   jobId: string;
   jobType?: string | null;
   projectId: string;
   canvasId: string | null;
   expiresAt: Date | string;
   operationIds: readonly string[];
-}): PlatformCapabilitiesProjection {
+  view?: CapabilitiesProjectionView;
+}
+
+export function buildCapabilitiesProjection(
+  input: CapabilitiesProjectionInput & { view: "compact" },
+): PlatformCapabilitiesCompactProjection;
+export function buildCapabilitiesProjection(
+  input: CapabilitiesProjectionInput & { view?: "full" },
+): PlatformCapabilitiesProjection;
+export function buildCapabilitiesProjection(
+  input: CapabilitiesProjectionInput,
+): AnyPlatformCapabilitiesProjection;
+export function buildCapabilitiesProjection(
+  input: CapabilitiesProjectionInput,
+): AnyPlatformCapabilitiesProjection {
   const base = `/control/v1/jobs/${encodeURIComponent(input.jobId)}`;
-  const operations = input.operationIds
+  const definitions = input.operationIds
     .map((operationId) => getPlatformOperation(operationId, { jobType: input.jobType }))
-    .filter((definition): definition is PlatformOperationDefinition => definition !== null)
-    .map((definition) => ({
+    .filter((definition): definition is PlatformOperationDefinition => definition !== null);
+  const operationIds = definitions.map((definition) => definition.operationId);
+  if (input.view === "compact") {
+    const operations: PlatformCapabilitiesOperationCompact[] = definitions.map((definition) => ({
       operation_id: definition.operationId,
       summary: definition.summary,
-      description: definition.description,
       read_only: definition.readOnly,
       event_type: definition.eventType,
-      input_schema: cloneSchema(definition.inputSchema),
+      required_fields: requiredFieldsFromSchema(definition.inputSchema),
       input_schema_url: `${base}/operations/${encodeURIComponent(definition.operationId)}`,
       invoke_url: `${base}/operations/${encodeURIComponent(definition.operationId)}`,
     }));
-  const operationIds = operations.map((operation) => operation.operation_id);
+    return {
+      view: "compact",
+      job_id: input.jobId,
+      project_id: input.projectId,
+      canvas_id: input.canvasId,
+      expires_at: new Date(input.expiresAt).toISOString(),
+      operation_ids: operationIds,
+      operations,
+      openapi_url: `${base}/openapi.json`,
+      note: buildCompactCapabilitiesNote(operationIds, input.jobType),
+    };
+  }
+  const operations: PlatformCapabilitiesOperationFull[] = definitions.map((definition) => ({
+    operation_id: definition.operationId,
+    summary: definition.summary,
+    description: definition.description,
+    read_only: definition.readOnly,
+    event_type: definition.eventType,
+    input_schema: cloneSchema(definition.inputSchema),
+    input_schema_url: `${base}/operations/${encodeURIComponent(definition.operationId)}`,
+    invoke_url: `${base}/operations/${encodeURIComponent(definition.operationId)}`,
+  }));
   return {
+    view: "full",
     job_id: input.jobId,
     project_id: input.projectId,
     canvas_id: input.canvasId,
@@ -455,6 +559,16 @@ export function buildPlatformOpenApiDocument(input: {
         operationId: "discoverJobCapabilities",
         summary: "Discover the current Job capability projection",
         security: [{ capabilityBearer: [] }],
+        parameters: [
+          { name: "jobId", in: "path", required: true, schema: { type: "string", format: "uuid" } },
+          {
+            name: "view",
+            in: "query",
+            required: false,
+            schema: { type: "string", enum: ["full", "compact"], default: "full" },
+            description: "Projection density: full returns complete input_schema and descriptions; compact returns a lightweight index with required_fields and input_schema_url for on-demand schema fetch via GET /operations/:operationId.",
+          },
+        ],
         responses: {
           "200": {
             description: "Allowed operations for this Job",
@@ -464,6 +578,7 @@ export function buildPlatformOpenApiDocument(input: {
                   type: "object",
                   required: ["job_id", "project_id", "expires_at", "operation_ids", "operations", "openapi_url", "note"],
                   properties: {
+                    view: { type: "string", enum: ["full", "compact"] },
                     job_id: { type: "string", format: "uuid" },
                     project_id: { type: "string", format: "uuid" },
                     canvas_id: { type: "string", nullable: true },
@@ -477,6 +592,7 @@ export function buildPlatformOpenApiDocument(input: {
               },
             },
           },
+          "400": { description: "Invalid capabilities view parameter", content: { "application/json": { schema: errorSchema() } } },
           "401": { description: "Capability token is missing, invalid, expired, or revoked", content: { "application/json": { schema: errorSchema() } } },
           "409": { description: "Job is no longer active", content: { "application/json": { schema: errorSchema() } } },
         },

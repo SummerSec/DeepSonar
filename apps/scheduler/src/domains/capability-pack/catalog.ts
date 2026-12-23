@@ -35,6 +35,7 @@ export const CAPABILITY_TOKENS = [
   "list_coverage_frontier",
   "upsert_coverage_items",
   "publish_shared_asset",
+  "list_workspace_snapshots",
   "publish_workspace_snapshot",
   "ack_human_message",
   "manage_platform",

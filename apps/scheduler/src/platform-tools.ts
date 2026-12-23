@@ -214,6 +214,12 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
     '- 示例：`{"scope":"project","source_path":"/workspace/dist/repro.sh","key":"scripts/repro.sh","content_type":"text/x-shellscript","summary":"最小复现脚本（含阴性对照）"}`',
     '- 二进制/PoC 示例：`{"scope":"finding","source_path":"/workspace/poc/harness","key":"openharmony/poc/harness.bin","content_type":"application/octet-stream"}`',
   ].join("\n"),
+  list_workspace_snapshots: [
+    "### `list_workspace_snapshots` — 只读查询当前 Canvas 活跃工作区快照摘要",
+    "- 参数（均可选）：`kind`（source_baseline|build_and_index_cache|analysis_context）、`limit`（1..50）、`offset`（0..10000）；禁止传 `canvas_id` / `project_id`。",
+    "- 边界：仅返回当前 Job 画布的活跃快照元数据（snapshot_id、kind、snapshot_version、content_sha256、mount_path、origin、文件数与大小），自动按角色独立复核边界过滤（review/verify 不可见 analysis_context 与 agent 来源缓存），不暴露对象存储 URI；快照不构成 Fact/Finding。",
+    '- 示例：`{}` 或 `{"kind":"source_baseline","limit":10}`',
+  ].join("\n"),
   publish_workspace_snapshot: [
     "### `publish_workspace_snapshot` — 发布 Canvas 级不可变只读工作区基线（source_baseline）",
     "- 参数：`source_dir`（必填，`/workspace/` 下的相对目录，不含 `..`、符号链接、硬链接、`.deepsonar` 或凭据文件）、`kind`（当前仅允许 `source_baseline`）、可选 `source_revision`、`repo_ref`、`labels`。",
@@ -270,6 +276,7 @@ const PLATFORM_TOOL_CAUTIONS: Record<string, string> = {
   list_shared_assets: "注意：仅对已确认交付条目返回 read_path，未交付候选不含可读路径；筛选或游标冲突按 RepairFeedback 修正，确需原件时由 request_shared_asset 按需交付；不得修改共享挂载，也不得通过 HTTP、curl 或 S3 另行获取。",
   request_shared_asset: "注意：只从本轮 list_shared_assets 成对复制 version_id 与 content_sha256；可修正拒绝按 RepairFeedback 修正后换新 Idempotency-Key 重提，结果未知（effect_pending/unknown）只读查询 GET ?receipt_key=<key> 对账，严禁自动重放。",
   publish_shared_asset: "注意：只发布普通 /workspace 工作文件；不得发布平台运行目录或 CLI 用户/配置目录中的内容，拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。",
+  list_workspace_snapshots: "注意：按需只读查询当前画布活跃工作区快照摘要；Hub 可将返回的 snapshot_id/content_sha256 显式冻结到后续 intent，独立复核角色自动隔离 maker 主观笔记与缓存。",
   publish_workspace_snapshot: "注意：仅发布 /workspace 下不含符号链接、硬链接与凭据文件的普通目录为只读 source_baseline；快照仅作输入基线，不构成 Fact/Finding。",
   ack_human_message: "注意：只有显式 ACK 才算已确认；message_id 必须来自注入文本，不得用自然语言替代；拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。",
   propose_next_tasks: "注意：tasks 长度不得超过本轮 allowed_dispatch_count，不得与已有活跃/等待/暂停/定时任务重复；收到可修正拒绝按 RepairFeedback 调整后重提，随后调用 mark_job_done 结束。",
@@ -282,9 +289,25 @@ const PLATFORM_TOOL_CAUTIONS: Record<string, string> = {
 export const PLATFORM_CONTROL_CALLING_RULES =
   "调用规则：只能按静态 `deepsonar-control` Skill，通过 Agent 自身 HTTP 工具直接调用本 Job 已声明并注入的 Job-scoped control API（Runtime Adapter 不代发 HTTP）。决策/Finding/事实/摘要仅以实际 API 调用为准，普通文本不算提交。不得使用其他控制通道、shell 写控制文件或猜测管理路由，也不得在 API 失败后回退。API 返回 `accepted` 只表示 Scheduler 已接收，仍会重验并记账；不得把失败或结果未知当作已上报。结束前核对本轮契约与回执状态。\n\n" + PLATFORM_CONTROL_HTTP_BOOTSTRAP;
 
+/**
+ * 精简 HTTP 控制面调用引导：保留端点、鉴权文件、幂等与修订号核心指令，
+ * 避免在 initialInput / AGENTS.md / runtime-manifest.json 中重复灌注约 2.6KB 的完整 PLATFORM_CONTROL_HTTP_BOOTSTRAP
+ * （完整单处权威文案已驻留系统提示词与静态 deepsonar-control Skill）。
+ */
+export const PLATFORM_CONTROL_HTTP_BOOTSTRAP_COMPACT =
+  "平台清单中的 HTTP operation 不是 CLI 原生工具；首次调用前先读 deepsonar-control Skill 并调用 GET $DEEPSONAR_API_BASE_URL/agent/capabilities_list（可带 ?view=compact 取精简索引，再按需 GET /operations/:operationId 查完整 Schema），执行用 POST $DEEPSONAR_API_BASE_URL/operations/:operationId。请求进程从 DEEPSONAR_CONTROL_TOKEN_FILE 读取 token 构造 Authorization: Bearer，POST 必带 Content-Type: application/json 与 UUID Idempotency-Key（仅 mark_job_done 必带 X-DeepSonar-Proposal-Revision，首次 0）。详细回执恢复、repair 与未知效果对账规则见系统提示词「调用规则」与 deepsonar-control Skill。";
+
+export const PLATFORM_CONTROL_CALLING_RULES_COMPACT =
+  `调用规则：按静态 deepsonar-control Skill 通过 HTTP 调用本 Job 已授权控制 API，普通文本不算提交。\n${PLATFORM_CONTROL_HTTP_BOOTSTRAP_COMPACT}`;
+
 /** Startup and completion nudges use the same HTTP transport and exact frozen operations. */
-export function platformControlPrompt(operationIds: readonly string[], contract: string): string {
-  return [PLATFORM_CONTROL_CALLING_RULES, `已授权 HTTP operation：${operationIds.join(", ")}`,
+export function platformControlPrompt(
+  operationIds: readonly string[],
+  contract: string,
+  options?: { includeBootstrap?: boolean },
+): string {
+  const rules = options?.includeBootstrap ? PLATFORM_CONTROL_CALLING_RULES : PLATFORM_CONTROL_CALLING_RULES_COMPACT;
+  return [rules, `已授权 HTTP operation：${operationIds.join(", ")}`,
     "只按此 allowlist 与能力发现结果调用；业务指令中的示例不增加授权。", contract].join("\n\n");
 }
 
@@ -294,15 +317,21 @@ export function platformControlNudge(operationIds: readonly string[], role: "hub
   const knowledgeFeedback = operationIds.includes("record_knowledge_feedback")
     ? "若本轮实际应用过读过的项目知识或通过 pull_skill 拉取的 Skill 且有可核对证据，可在 mark_job_done 前对对应 usage_ref 提交 record_knowledge_feedback（未应用、效果不明或无证据跳过，缺评记未知，不阻塞完成）。" : "";
   const completion = role === "verify" ? "summary 和 verdict（confirmed/rework/needs_human/refuted）" : "summary";
-  return platformControlPrompt(operationIds,
-    `先核对本轮结果、执行状态与原回执，按原结果契约补交尚未接受且已授权的 operation。${decision}${knowledgeFeedback}仅首次提案尚未提交时通过 HTTP 提交 mark_job_done，带上 ${completion}；明确可修正拒绝按 repair 用新 key/下一 revision 修正。已接受提案按原回执处理；persisted_deferred 只按 Skill 恢复原活动执行器的本地门。已接受人工请求则停止业务执行；原样传输恢复不授权继续业务；结果未知按该 operation 契约查询回执或状态，不换 key 或重复已接受效果。`);
+  return platformControlPrompt(
+    operationIds,
+    `先核对本轮结果、执行状态与原回执，按原结果契约补交尚未接受且已授权的 operation。${decision}${knowledgeFeedback}仅首次提案尚未提交时通过 HTTP 提交 mark_job_done，带上 ${completion}；明确可修正拒绝按 repair 用新 key/下一 revision 修正。已接受提案按原回执处理；persisted_deferred 只按 Skill 恢复原活动执行器的本地门。已接受人工请求则停止业务执行；原样传输恢复不授权继续业务；结果未知按该 operation 契约查询回执或状态，不换 key 或重复已接受效果。`,
+    { includeBootstrap: true },
+  );
 }
 
-export function platformToolGuide(toolNames: string[]): string {
+export function platformToolGuide(toolNames: string[], options?: { includeBootstrap?: boolean }): string {
   const enabled = new Set(toolNames);
   const incremental = ["emit_progress", "emit_fact", "emit_finding"].filter((name) => enabled.has(name));
+  const callingRules = options?.includeBootstrap === false
+    ? PLATFORM_CONTROL_CALLING_RULES_COMPACT
+    : PLATFORM_CONTROL_CALLING_RULES;
   return [
-    PLATFORM_CONTROL_CALLING_RULES,
+    callingRules,
     `生命周期：${incremental.length > 0 ? `${incremental.map((name) => `\`${name}\``).join("、")} 可增量调用；` : ""}正常完成以一次 \`mark_job_done\` 或 API 对应 operation 结束${enabled.has("request_human") ? "，人工阻塞以一次 `request_human` 结束，二者不要同时调用" : ""}。平台收到事件后负责实时入库、画布更新、派生与终态处理。`,
     ...toolNames.flatMap((name) => [PLATFORM_TOOL_USAGE[name], PLATFORM_TOOL_CAUTIONS[name]]).filter((entry): entry is string => Boolean(entry)),
   ].join("\n\n");

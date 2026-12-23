@@ -83,7 +83,10 @@ export function registerReportRoutes(app: FastifyInstance): void {
     if (finding.verify_status !== "confirmed") {
       return reply.code(409).send({ error: "finding_not_confirmed", verify_status: finding.verify_status });
     }
-    const result = await createFindingReport(id, true);
+    const body = req.body && typeof req.body === "object" && !Array.isArray(req.body)
+      ? (req.body as { llm_polish?: unknown })
+      : {};
+    const result = await createFindingReport(id, true, { llmPolish: body.llm_polish === true });
     await audit(req, {
       action: "finding.report.create",
       resourceType: "finding",
