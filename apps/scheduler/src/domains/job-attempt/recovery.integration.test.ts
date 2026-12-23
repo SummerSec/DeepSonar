@@ -1621,10 +1621,10 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
       const humanSiblingId = randomUUID();
       await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json)
         VALUES(${humanSiblingId},${f3.projectId},${f3.canvasId},'audit','waiting_human','{}')`;
-      assert.equal(await queue(f3), false, "real waiting_human sibling must block directed recovery Hub wake");
+      assert.equal((await pump(f3)).woken, 0, "real waiting_human sibling must block directed recovery Hub wake");
       // 即使提前已有 pending 定向恢复 Hub，在出现真实人工等待兄弟后认领校验也必须拒绝
       await sql`UPDATE jobs SET status='succeeded' WHERE id=${humanSiblingId}`;
-      assert.equal(await queue(f3), true);
+      assert.equal((await pump(f3)).woken, 1, "directed recovery Hub wakes once real waiting_human sibling finishes");
       const pendingDirected3 = await hubFor(f3);
       assert.equal(await recovery.pendingCompletionRecoveryClaimTarget(sql, pendingDirected3), f3.jobId);
       await sql`UPDATE jobs SET status='waiting_human' WHERE id=${humanSiblingId}`;
