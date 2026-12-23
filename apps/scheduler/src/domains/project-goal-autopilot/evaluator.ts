@@ -19,10 +19,10 @@ import { createJobInTransaction } from "../../core.js";
 import { sql } from "../../db.js";
 import { evaluateAutopilotGate } from "./slot-model.js";
 import {
-  notifyProjectGoalAutopilotInTx,
   readProjectAutopilotSnapshot,
   type ProjectAutopilotSnapshot,
 } from "./store.js";
+export { onGoalDispatcherJobTerminal } from "./terminal.js";
 
 export interface EvaluateAutopilotResult {
   action: "skipped" | "suspended_platform" | "halted_no_progress" | "spawned";
@@ -239,78 +239,4 @@ export async function evaluateProjectGoalAutopilot(
       allowedDispatchCount: gate.allowed_dispatch_count,
     };
   });
-}
-
-/**
- * Called from `finalizeJob` in core.ts when a `goal_dispatcher` system Job ends.
- * Never enters Canvas convergence and never self-retriggers another wake.
- */
-export async function onGoalDispatcherJobTerminal(
-  tx: typeof sql,
-  job: { id: unknown; project_id?: unknown; payload_json?: unknown },
-  status: string,
-  error?: string | null,
-): Promise<void> {
-  const jobId = String(job.id);
-  const projectId = job.project_id ? String(job.project_id) : null;
-  if (!projectId) return;
-
-  const [existingDecision] = await tx<{ id: string; reason_code: string | null }[]>`
-    SELECT id::text AS id, reason_code
-    FROM project_autodispatch_decisions
-    WHERE decision_job_id = ${jobId}::uuid
-    LIMIT 1`;
-  if (existingDecision) {
-    // When this job's decision was discarded because state or goal revision changed
-    // while it was in flight, re-trigger a wake now that the serial lock is released.
-    if (
-      existingDecision.reason_code === "stale_state_fingerprint"
-      || existingDecision.reason_code === "stale_goal_revision"
-    ) {
-      await notifyProjectGoalAutopilotInTx(tx, {
-        projectId,
-        signal: existingDecision.reason_code === "stale_goal_revision" ? "goal_updated" : "project_idle",
-      });
-    }
-    return;
-  }
-
-  const payload = (job.payload_json && typeof job.payload_json === "object" && !Array.isArray(job.payload_json))
-    ? (job.payload_json as Record<string, unknown>)
-    : {};
-  const goalRoundId = typeof payload.goal_round_id === "string" ? payload.goal_round_id : null;
-  const goalRevision = Number(payload.goal_revision ?? 1) || 1;
-  const triggerSignal = typeof payload.trigger_signal === "string"
-    ? (payload.trigger_signal as AutodispatchTriggerSignal)
-    : "project_idle";
-  const triggerCanvasId = typeof payload.trigger_canvas_id === "string" ? payload.trigger_canvas_id : null;
-  const stateFingerprint = typeof payload.state_fingerprint === "string" ? payload.state_fingerprint : null;
-
-  if (!goalRoundId) return;
-
-  const [round] = await tx<{ id: string }[]>`
-    SELECT id::text AS id FROM project_goal_rounds WHERE id = ${goalRoundId}::uuid`;
-  if (!round) return;
-
-  const isFailed = status !== "succeeded";
-  const reasonCode = isFailed ? "dispatcher_job_failed" : "no_decision_submitted";
-  const reasonDetail = isFailed
-    ? `目标调度 Job 异常结束（${status}${error ? `: ${error.slice(0, 200)}` : ""}）。`
-    : "目标调度 Job 正常结束但未提交派发或休眠决策。";
-
-  await tx`
-    INSERT INTO project_autodispatch_decisions (
-      project_id, goal_round_id, goal_revision, trigger_signal, trigger_canvas_id,
-      decision_job_id, outcome, reason_code, reason_detail, state_fingerprint
-    ) VALUES (
-      ${projectId}::uuid, ${goalRoundId}::uuid, ${goalRevision}, ${triggerSignal},
-      ${triggerCanvasId}, ${jobId}::uuid, ${isFailed ? "failed" : "skipped_no_change"},
-      ${reasonCode}, ${reasonDetail}, ${stateFingerprint}
-    )`;
-
-  await tx`
-    UPDATE project_goal_rounds
-    SET consecutive_no_progress = consecutive_no_progress + 1,
-        updated_at = now()
-    WHERE id = ${goalRoundId}::uuid AND status = 'active'`;
 }
