@@ -14,11 +14,65 @@ const SAFE_MODE_MASK = 0o755;
 const BASE64_CHUNK_CHARS = 64 * 1024;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
-export const WORKSPACE_TAR_EXTRACT_COMMAND =
-  `test -d ${shellQuote(WORKSPACE_ROOT)} && test ! -L ${shellQuote(WORKSPACE_ROOT)} && tar -xf - -C ${shellQuote(WORKSPACE_ROOT)}`;
+/**
+ * 构造解包前的纯 POSIX `sh` 安全前置校验命令（阻断 GNU `tar` 穿过既有目录/文件符号链接向 `/workspace` 外逃逸写）：
+ * - 校验 `/workspace` 根为真实目录且非符号链接；
+ * - 逐层校验本批次所有目标祖先目录：严禁符号链接（exit 65），若已存在则必须为目录（exit 66）；
+ * - 校验本批次所有目标文件路径：严禁符号链接（exit 65），且不得覆盖既有目录（exit 66）。
+ */
+export function buildWorkspaceTarPrecheckCommand(relativePaths: readonly string[] = []): string {
+  const checks: string[] = [
+    `test -d ${shellQuote(WORKSPACE_ROOT)} && test ! -L ${shellQuote(WORKSPACE_ROOT)}`,
+  ];
+  const ancestorSet = new Set<string>();
+  const normalizedPaths: string[] = [];
+  for (const rel of relativePaths) {
+    const safeRel = normalizeWorkspaceTarRelativePath(`${WORKSPACE_ROOT}/${rel}`);
+    normalizedPaths.push(safeRel);
+    const segments = safeRel.split("/");
+    for (let i = 1; i < segments.length; i += 1) {
+      ancestorSet.add(segments.slice(0, i).join("/"));
+    }
+  }
+  const sortedAncestors = [...ancestorSet].sort((a, b) => a.split("/").length - b.split("/").length || (a < b ? -1 : a > b ? 1 : 0));
+  for (const dirRel of sortedAncestors) {
+    const qDir = shellQuote(`${WORKSPACE_ROOT}/${dirRel}`);
+    checks.push(`if [ -L ${qDir} ]; then exit 65; fi; if [ -e ${qDir} ] && [ ! -d ${qDir} ]; then exit 66; fi`);
+  }
+  for (const fileRel of normalizedPaths) {
+    const qFile = shellQuote(`${WORKSPACE_ROOT}/${fileRel}`);
+    checks.push(`if [ -L ${qFile} ]; then exit 65; fi; if [ -d ${qFile} ]; then exit 66; fi`);
+  }
+  return checks.join(" && ");
+}
 
-export const WORKSPACE_TAR_BASE64_EXTRACT_COMMAND =
-  `test -d ${shellQuote(WORKSPACE_ROOT)} && test ! -L ${shellQuote(WORKSPACE_ROOT)} && base64 -d | tar -xf - -C ${shellQuote(WORKSPACE_ROOT)}`;
+/** 构造单次原生二进制 stdin 解包命令（含反软链前置校验）。 */
+export function buildWorkspaceTarExtractCommand(relativePaths: readonly string[] = []): string {
+  const precheck = buildWorkspaceTarPrecheckCommand(relativePaths);
+  return `${precheck} && tar -xf - -C ${shellQuote(WORKSPACE_ROOT)}`;
+}
+
+/**
+ * 构造纯 POSIX `sh` base64 管道解包命令（零临时文件，兼容 `--read-only` 根文件系统与无 `pipefail` 的 Debian `dash`）：
+ * 通过 fd3/fd4 同时捕获 `base64 -d` 与 `tar -xf -` 两者退出码，任一失败均以非零退出。
+ */
+export function buildWorkspaceTarBase64ExtractCommand(relativePaths: readonly string[] = []): string {
+  const precheck = buildWorkspaceTarPrecheckCommand(relativePaths);
+  const tarCmd = `tar -xf - -C ${shellQuote(WORKSPACE_ROOT)}`;
+  const pipeline = [
+    "exec 4>&1",
+    `_b64_rc=$({ { base64 -d; printf '%s' "$?" >&3; } 4>&- | ${tarCmd} 1>&4 3>&-; } 3>&1)`,
+    "_tar_rc=$?",
+    "exec 4>&-",
+    '[ "$_b64_rc" = 0 ] || exit "$_b64_rc"',
+    'exit "$_tar_rc"',
+  ].join("; ");
+  return `${precheck} && { ${pipeline}; }`;
+}
+
+export const WORKSPACE_TAR_EXTRACT_COMMAND = buildWorkspaceTarExtractCommand();
+
+export const WORKSPACE_TAR_BASE64_EXTRACT_COMMAND = buildWorkspaceTarBase64ExtractCommand();
 
 export type TarArchiveValidationErrorCode =
   | "INVALID_PATH"
@@ -429,43 +483,66 @@ export function inspectWorkspaceTarArchive(archive: Buffer): ParsedWorkspaceTarE
 async function runTarViaRuntimeHostBase64(
   host: Pick<RuntimeHost, "runAsync">,
   archive: Buffer,
+  relativePaths: readonly string[],
   timeoutMs?: number,
 ): Promise<RuntimeCommandResult> {
-  const proc = await host.runAsync(WORKSPACE_TAR_BASE64_EXTRACT_COMMAND, {
+  const command = buildWorkspaceTarBase64ExtractCommand(relativePaths);
+  const proc = await host.runAsync(command, {
     cwd: WORKSPACE_ROOT,
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
   });
   let stdout = "";
   let stderr = "";
   let exitCode = -1;
+  let exitReceived = false;
   const consumeOutput = (async () => {
     for await (const chunk of proc) {
       if (chunk.type === "stdout") stdout += chunk.chunk;
       else if (chunk.type === "stderr") stderr += chunk.chunk;
-      else if (chunk.type === "exit") exitCode = chunk.exitCode;
+      else if (chunk.type === "exit") {
+        exitCode = chunk.exitCode;
+        exitReceived = true;
+      }
     }
   })();
 
   const encoded = archive.toString("base64");
+  let writeError: unknown;
   try {
     for (let offset = 0; offset < encoded.length; offset += BASE64_CHUNK_CHARS) {
       await proc.write(encoded.slice(offset, offset + BASE64_CHUNK_CHARS));
     }
     await proc.closeStdin();
-    await consumeOutput;
   } catch (error) {
+    // 远端进程可能因前置检查失败或缺少 tar/base64 提前退出并关闭 stdin：
+    // 先消费输出流读取真实 exitCode，避免跳过错误分类或受控回退。
+    writeError = error;
+  }
+
+  try {
+    await consumeOutput;
+  } catch (consumeError) {
     await proc.kill().catch(() => {});
-    await consumeOutput.catch(() => {});
-    throw error;
+    throw writeError ?? consumeError;
+  }
+
+  if (writeError !== undefined) {
+    if (exitReceived && exitCode !== 0) {
+      return { exitCode, stdout, stderr };
+    }
+    await proc.kill().catch(() => {});
+    throw writeError;
   }
   return { exitCode, stdout, stderr };
 }
 
 /**
  * 通过单次内存 USTAR tar stdin 流将多文件批次原子校验并一次性写盘至沙箱 `/workspace`。
+ * - 解包前强制校验所有目标祖先目录与目标路径非符号链接，阻断 GNU tar 穿透既有软链写盘；
  * - 优先使用 `options.execBinaryStdin` 直通二进制流（零 base64 膨胀）；
- * - 否则经 `host.runAsync` 通过 `base64 -d | tar -xf - -C /workspace` 一次性流式落盘；
- * - 仅在 `options.fallbackToIndividualUploads === true` 且远端命令返回非零退出码时回退逐文件 `host.uploadFile`。
+ * - 否则经 `host.runAsync` 通过纯 POSIX 双退出码 `base64 -d | tar -xf - -C /workspace` 一次性流式落盘；
+ * - 仅当 `options.fallbackToIndividualUploads === true`、远端命令返回非零退出码且批次全部使用默认权限（0o644）时，
+ *   允许回退逐文件 `host.uploadFile`；若批次含自定义权限（如 0o600 / 0o755），严禁静默降级权限，直接 fail-closed 抛错。
  */
 export async function uploadWorkspaceFilesViaTar(
   host: Pick<RuntimeHost, "runAsync" | "uploadFile">,
@@ -477,11 +554,11 @@ export async function uploadWorkspaceFilesViaTar(
   }
   const built = buildWorkspaceTarArchive(entries, options);
   const result = options.execBinaryStdin
-    ? await options.execBinaryStdin(WORKSPACE_TAR_EXTRACT_COMMAND, built.archive, {
+    ? await options.execBinaryStdin(buildWorkspaceTarExtractCommand(built.relativePaths), built.archive, {
       cwd: WORKSPACE_ROOT,
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     })
-    : await runTarViaRuntimeHostBase64(host, built.archive, options.timeoutMs);
+    : await runTarViaRuntimeHostBase64(host, built.archive, built.relativePaths, options.timeoutMs);
 
   if (result.exitCode === 0) {
     return {
@@ -493,6 +570,19 @@ export async function uploadWorkspaceFilesViaTar(
   }
 
   if (options.fallbackToIndividualUploads === true) {
+    const customModeEntries = entries.filter(
+      (entry) => entry.mode !== undefined && sanitizeTarFileMode(entry.mode) !== DEFAULT_TAR_FILE_MODE,
+    );
+    if (customModeEntries.length > 0) {
+      const paths = customModeEntries
+        .slice(0, 5)
+        .map((e) => `${e.destPath}(0o${sanitizeTarFileMode(e.mode).toString(8)})`)
+        .join(", ");
+      throw new Error(
+        `tar 批量上传失败（exitCode=${result.exitCode}），且批次包含自定义权限文件（${paths}），`
+        + "拒绝回退到不保留 POSIX 权限的 uploadFile 以防权限外泄或丢失可执行位",
+      );
+    }
     for (const entry of entries) {
       await host.uploadFile(entry.content, entry.destPath);
     }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -9,9 +10,10 @@ import {
   DEFAULT_TAR_FILE_MODE,
   TAR_BLOCK_SIZE,
   TarArchiveValidationError,
-  WORKSPACE_TAR_BASE64_EXTRACT_COMMAND,
-  WORKSPACE_TAR_EXTRACT_COMMAND,
   buildWorkspaceTarArchive,
+  buildWorkspaceTarBase64ExtractCommand,
+  buildWorkspaceTarExtractCommand,
+  buildWorkspaceTarPrecheckCommand,
   inspectWorkspaceTarArchive,
   normalizeWorkspaceTarRelativePath,
   sanitizeTarFileMode,
@@ -241,7 +243,7 @@ test("uploadWorkspaceFilesViaTar 支持原生二进制 stdin、base64 runAsync �
   );
   assert.equal(binRes.method, "tar_stdin_binary");
   assert.equal(binRes.uploaded, 2);
-  assert.equal(receivedCommand, WORKSPACE_TAR_EXTRACT_COMMAND);
+  assert.equal(receivedCommand, buildWorkspaceTarExtractCommand(["a.txt", "sub/b.bin"]));
   assert.ok(receivedBinary);
   const parsedBinary = inspectWorkspaceTarArchive(receivedBinary);
   assert.deepEqual(parsedBinary.map((e) => e.relativePath), ["a.txt", "sub/b.bin"]);
@@ -256,13 +258,13 @@ test("uploadWorkspaceFilesViaTar 支持原生二进制 stdin、base64 runAsync �
   assert.equal(base64Res.method, "tar_stdin_base64");
   assert.equal(base64Res.uploaded, 2);
   assert.equal(runAsyncCommands.length, 1);
-  assert.equal(runAsyncCommands[0], WORKSPACE_TAR_BASE64_EXTRACT_COMMAND);
+  assert.equal(runAsyncCommands[0], buildWorkspaceTarBase64ExtractCommand(["large.bin", "meta.json"]));
   const decodedArchive = Buffer.from(writtenBase64, "base64");
   const parsedBase64 = inspectWorkspaceTarArchive(decodedArchive);
   assert.equal(parsedBase64.length, 2);
   assert.deepEqual(parsedBase64[0]!.content, largePayload);
 
-  // 4. 命令失败默认 fail-closed 抛错；显式开启 fallbackToIndividualUploads 才回退逐文件上传。
+  // 4. 命令失败默认 fail-closed 抛错；显式开启 fallbackToIndividualUploads 且全部默认权限时才回退逐文件上传。
   nextExitCode = 127;
   await assert.rejects(
     uploadWorkspaceFilesViaTar(fakeHost, [{ destPath: "/workspace/fail.txt", content: "x" }]),
@@ -278,4 +280,120 @@ test("uploadWorkspaceFilesViaTar 支持原生二进制 stdin、base64 runAsync �
   assert.equal(fallbackRes.method, "fallback_individual");
   assert.equal(fallbackRes.uploaded, 1);
   assert.deepEqual(uploadedSingle, [{ destPath: "/workspace/fb.txt", content: "fallback-ok" }]);
+});
+
+test("对抗回归：POSIX /bin/sh 反既有目录/文件软链、双退出码防 base64 吞错、远端早退写错捕获与自定义权限禁止静默降级回退", async () => {
+  // 1. 真实在 /bin/sh 下运行反软链前置校验与 POSIX fd3/fd4 base64|tar 管道：
+  //    ① 目标祖先目录是指向 workspace 外的符号链接 → 必须 exit 65 阻断且外部目录零写入；
+  //    ② 目标路径是指向外部文件的符号链接 → 必须 exit 65 阻断；
+  //    ③ 非法 base64 输入（上游失败）→ 在无 pipefail 的 /bin/sh 下仍返回非零退出码！
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "deepsonar-tar-sec-"));
+  try {
+    const fakeWorkspace = path.join(tmpRoot, "workspace");
+    const outsideDir = path.join(tmpRoot, "outside");
+    await mkdir(fakeWorkspace, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+    await symlink(outsideDir, path.join(fakeWorkspace, "escape-dir"));
+    await writeFile(path.join(outsideDir, "victim.txt"), "original");
+    await symlink(path.join(outsideDir, "victim.txt"), path.join(fakeWorkspace, "escape-file.txt"));
+
+    const runSh = async (script: string, stdin: Buffer): Promise<{ exitCode: number; stderr: string }> => {
+      return await new Promise((resolve, reject) => {
+        const child = spawn("/bin/sh", ["-c", script], { stdio: ["pipe", "pipe", "pipe"] });
+        let stderr = "";
+        child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+        child.on("error", reject);
+        child.on("close", (code) => resolve({ exitCode: code ?? -1, stderr }));
+        child.stdin.on("error", () => {});
+        child.stdin.end(stdin);
+      });
+    };
+
+    const escapeArchive = buildWorkspaceTarArchive([
+      { destPath: "/workspace/escape-dir/pwned.txt", content: "escaped!" },
+    ]);
+    const dirEscapeCmd = buildWorkspaceTarBase64ExtractCommand(escapeArchive.relativePaths)
+      .replaceAll("'/workspace", `'${fakeWorkspace}`);
+    const dirEscapeRes = await runSh(dirEscapeCmd, Buffer.from(escapeArchive.archive.toString("base64"), "ascii"));
+    assert.equal(dirEscapeRes.exitCode, 65, "既有目录符号链接必须在前置校验中被 exit 65 阻断");
+    assert.equal(existsSync(path.join(outsideDir, "pwned.txt")), false, "外部目录严禁落盘任何文件");
+
+    const fileEscapeArchive = buildWorkspaceTarArchive([
+      { destPath: "/workspace/escape-file.txt", content: "overwritten!" },
+    ]);
+    const fileEscapeCmd = buildWorkspaceTarExtractCommand(fileEscapeArchive.relativePaths)
+      .replaceAll("'/workspace", `'${fakeWorkspace}`);
+    const fileEscapeRes = await runSh(fileEscapeCmd, fileEscapeArchive.archive);
+    assert.equal(fileEscapeRes.exitCode, 65, "既有文件符号链接必须在前置校验中被 exit 65 阻断");
+    assert.equal(await readFile(path.join(outsideDir, "victim.txt"), "utf8"), "original");
+
+    // 纯 POSIX sh 下验证非法 base64 触发非零退出码（不被右侧 tar 吞掉）。
+    const normalCmd = buildWorkspaceTarBase64ExtractCommand(["ok.txt"])
+      .replaceAll("'/workspace", `'${fakeWorkspace}`);
+    const badB64Res = await runSh(normalCmd, Buffer.from("!!!not-valid-base64!!!", "ascii"));
+    assert.notEqual(badB64Res.exitCode, 0, "上游 base64 -d 失败绝不能被 POSIX 管道右侧掩盖");
+
+    // 正常归档通过同一纯 POSIX base64|tar 命令成功解包。
+    const goodArchive = buildWorkspaceTarArchive([{ destPath: "/workspace/sub/ok.txt", content: "clean-ok" }]);
+    const goodCmd = buildWorkspaceTarBase64ExtractCommand(goodArchive.relativePaths)
+      .replaceAll("'/workspace", `'${fakeWorkspace}`);
+    const goodRes = await runSh(goodCmd, Buffer.from(goodArchive.archive.toString("base64"), "ascii"));
+    assert.equal(goodRes.exitCode, 0, `正常 POSIX base64|tar 解包失败: ${goodRes.stderr}`);
+    assert.equal(await readFile(path.join(fakeWorkspace, "sub", "ok.txt"), "utf8"), "clean-ok");
+    assert.match(buildWorkspaceTarPrecheckCommand(["a/b/c.txt"]), /'\/workspace\/a'.*'\/workspace\/a\/b'.*'\/workspace\/a\/b\/c\.txt'/);
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true });
+  }
+
+  // 2. 远端早退（>64KiB 归档在第 2 次 proc.write 抛出 EPIPE，远端真实退出码为 127）：
+  //    ① 默认权限允许受控回退；② 含 0o600 / 0o755 自定义权限时必须 fail-closed 拒绝回退，绝不降级权限！
+  const fallbackUploaded: string[] = [];
+  const makeEarlyExitHost = (): Pick<RuntimeHost, "runAsync" | "uploadFile"> => ({
+    async uploadFile(_content, destPath) {
+      fallbackUploaded.push(destPath);
+    },
+    async runAsync() {
+      let writeCalls = 0;
+      let closed = false;
+      const proc: RuntimeProcess = {
+        get stdinClosed() { return closed; },
+        async write() {
+          writeCalls += 1;
+          if (writeCalls >= 2) {
+            closed = true;
+            throw new Error("write EPIPE: remote tar missing");
+          }
+        },
+        async closeStdin() { closed = true; },
+        async kill() { closed = true; },
+        async *[Symbol.asyncIterator]() {
+          yield { type: "stderr", chunk: "sh: tar: not found\n" };
+          yield { type: "exit", exitCode: 127 };
+        },
+      };
+      return proc;
+    },
+  });
+
+  const bigDefaultEntry = { destPath: "/workspace/big-default.bin", content: Buffer.alloc(90_000, 0x31) };
+  const recovered = await uploadWorkspaceFilesViaTar(
+    makeEarlyExitHost(),
+    [bigDefaultEntry],
+    { fallbackToIndividualUploads: true },
+  );
+  assert.equal(recovered.method, "fallback_individual");
+  assert.deepEqual(fallbackUploaded, ["/workspace/big-default.bin"]);
+
+  fallbackUploaded.length = 0;
+  for (const mode of [0o600, 0o755]) {
+    await assert.rejects(
+      uploadWorkspaceFilesViaTar(
+        makeEarlyExitHost(),
+        [{ destPath: "/workspace/priv.dat", content: Buffer.alloc(90_000, 0x32), mode }],
+        { fallbackToIndividualUploads: true },
+      ),
+      /拒绝回退到不保留 POSIX 权限的 uploadFile/,
+    );
+  }
+  assert.equal(fallbackUploaded.length, 0, "包含自定义权限的文件绝不可静默降级回退到 uploadFile");
 });
