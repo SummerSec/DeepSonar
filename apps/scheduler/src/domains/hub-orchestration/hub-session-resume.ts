@@ -12,12 +12,24 @@ import {
   type JobEvidenceManifest,
 } from "../../evidence.js";
 import { redactJobHumanRequestText } from "../job-control/job-human-request.js";
+import { readContextWindowCompactRetryMarker } from "../../context-window-exceeded.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+const CANVAS_REVISION_RE = /^\d+$/;
 const ACTIVE_HUB_STATUSES = new Set(["pending", "claimed", "provisioning", "running", "waiting_human"]);
 
+/** 允许同画布自动跨轮复用最近成功 Hub 会话的常规触发类型（不含首次任务、人工点名与异常恢复）。 */
+export const AUTO_HUB_RESUME_ELIGIBLE_TRIGGERS = new Set([
+  "canvas_idle",
+  "graph_progress",
+  "verify_rework",
+  "confirmed_finding",
+  "risk_acceptance_followup",
+  "report_gate_failed",
+]);
+
 export type HubResumeMode = "restricted_native" | "structured_excerpt";
-export type HubResumeScope = "selected_hub_only";
+export type HubResumeScope = "selected_hub_only" | "same_canvas_auto";
 
 export interface HubResumePreview {
   source_job_id: string;
@@ -33,6 +45,7 @@ export interface PreparedHubResumeContext {
   status: "supported" | "unsupported" | "rejected";
   reason: string;
   scope: HubResumeScope;
+  sinceCanvasRevision: string | null;
   continuationInput: string;
   nativeSession?: NativeHumanSession;
 }
@@ -74,6 +87,53 @@ export function extractHubResumeSourceJobId(payloadJson: unknown): string | null
   if (typeof candidate !== "string") return null;
   const trimmed = candidate.trim();
   return UUID_RE.test(trimmed) ? trimmed : null;
+}
+
+/** 从历史 Hub Job payload_json（优先 runtime_evidence.canvas_revision）提取合法非负整数画布修订号。 */
+export function extractCanvasRevisionFromJobPayload(payloadJson: unknown): string | null {
+  const payload = parsePayloadObject(payloadJson);
+  const runtimeEvidence = parsePayloadObject(payload.runtime_evidence);
+  const candidates = [runtimeEvidence.canvas_revision, payload.canvas_revision];
+  for (const candidate of candidates) {
+    if (typeof candidate === "number" && Number.isSafeInteger(candidate) && candidate >= 0) {
+      return String(candidate);
+    }
+    if (typeof candidate === "string" && CANVAS_REVISION_RE.test(candidate.trim())) {
+      return candidate.trim();
+    }
+  }
+  return null;
+}
+
+/** 判断常规自动 Hub 轮次是否允许安全自动复用同画布上一轮成功 Hub 会话。 */
+export function isAutoHubResumeEligibleTrigger(payloadJson: unknown): boolean {
+  const payload = parsePayloadObject(payloadJson);
+  // 上下文超限压缩重试必须从干净上下文启动，不得重新导入已膨胀的历史会话。
+  if (readContextWindowCompactRetryMarker(payload)) return false;
+  const trigger = parsePayloadObject(payload.trigger);
+  if (trigger.disable_auto_resume === true) return false;
+  const kind = typeof trigger.kind === "string" ? trigger.kind.trim() : "";
+  return AUTO_HUB_RESUME_ELIGIBLE_TRIGGERS.has(kind);
+}
+
+/** 构造携带 canvas_revision 的增量图查询引导，引导复用会话优先走 graph_query(kind="delta")。 */
+export function formatHubDeltaResumeGuidance(input: {
+  sinceCanvasRevision: string | null;
+  currentCanvasRevision?: string | null;
+}): string {
+  const sinceRev = input.sinceCanvasRevision && CANVAS_REVISION_RE.test(input.sinceCanvasRevision)
+    ? input.sinceCanvasRevision
+    : null;
+  const currentRev = input.currentCanvasRevision && CANVAS_REVISION_RE.test(input.currentCanvasRevision)
+    ? input.currentCanvasRevision
+    : null;
+  if (sinceRev) {
+    if (currentRev && currentRev === sinceRev) {
+      return `增量图游标：上一轮 Hub 记录的 canvas_revision=${sinceRev}（与当前修订一致）。如需确认最新状态或获取新 hub_decision_revision，请先调用 graph_query({"kind":"delta","since_revision":"${sinceRev}","limit":50}) 或 overview，无需重读全图。`;
+    }
+    return `增量图游标：上一轮 Hub 记录的 canvas_revision=${sinceRev}${currentRev ? `（当前修订 ${currentRev}）` : ""}。请优先调用 graph_query({"kind":"delta","since_revision":"${sinceRev}","limit":50}) 只读两轮之间的增量变化（若返回 resync_required=true 再回退 overview），禁止重复拉取全图。`;
+  }
+  return `增量图游标：上一轮 Hub 未记录 canvas_revision；请先调用 graph_query({"kind":"overview"}) 读取最新 canvas_revision 后按需增量查询。`;
 }
 
 /** Extract bounded assistant natural-language reply turns from normalized stream records. */
@@ -337,10 +397,12 @@ export async function previewHubResumeForTarget(
 }
 
 /**
- * Prepare Hub continuation context for a newly started hub_reason Job carrying
- * `trigger.resume_from_job_id`. Never mutates the historical Hub Job, Attempt,
- * or Evidence; always creates a fresh execution identity with explicit canvas
- * freshness boundaries.
+ * Prepare Hub continuation context for a newly started hub_reason Job:
+ * - Explicit `trigger.resume_from_job_id` → `scope="selected_hub_only"`
+ * - Regular automatic same-canvas Hub rounds (`canvas_idle`/`graph_progress`/`verify_rework`/etc.)
+ *   → `scope="same_canvas_auto"`, reusing the latest succeeded same-canvas Hub with matching CLI/model
+ *   and injecting `sinceCanvasRevision` delta-query guidance.
+ * Never mutates the historical Hub Job, Attempt, or Evidence; always creates a fresh execution identity.
  */
 export async function prepareHubResumeContext(
   db: typeof sql,
@@ -350,42 +412,80 @@ export async function prepareHubResumeContext(
     payloadJson: unknown;
     snapshot: unknown;
     managedSecrets: readonly string[];
+    currentCanvasRevision?: string | null;
   },
 ): Promise<PreparedHubResumeContext | null> {
-  const sourceJobId = extractHubResumeSourceJobId(input.payloadJson);
-  if (!sourceJobId || !input.canvasId) return null;
-
-  const [source] = await db`
-    SELECT j.id, j.status, j.summary, j.agent_snapshot_json,
-           a.id AS attempt_id, a.session_id
-    FROM jobs j
-    LEFT JOIN LATERAL (
-      SELECT id, session_id FROM job_attempts
-      WHERE job_id = j.id
-      ORDER BY attempt_no DESC LIMIT 1
-    ) a ON true
-    WHERE j.id = ${sourceJobId} AND j.canvas_id = ${input.canvasId} AND j.type = 'hub_reason'
-    LIMIT 1`;
-  if (!source || ACTIVE_HUB_STATUSES.has(String(source.status ?? ""))) {
-    return {
-      sourceJobId,
-      mode: "structured_excerpt",
-      status: "rejected",
-      reason: "source_hub_not_terminal",
-      scope: "selected_hub_only",
-      continuationInput: `[Scheduler Hub continuation: source Hub ${sourceJobId.slice(0, 8)} unavailable; running with current canvas state only]`,
-    };
-  }
+  if (!input.canvasId) return null;
+  const explicitSourceJobId = extractHubResumeSourceJobId(input.payloadJson);
+  const autoResume = !explicitSourceJobId && isAutoHubResumeEligibleTrigger(input.payloadJson);
+  if (!explicitSourceJobId && !autoResume) return null;
+  const scope: HubResumeScope = explicitSourceJobId ? "selected_hub_only" : "same_canvas_auto";
 
   const targetSnap = (input.snapshot ?? {}) as {
     agent_cli?: string;
+    model?: string | null;
     agent_runtime?: { adapter_version?: string };
   };
-  const sourceSnap = (source.agent_snapshot_json ?? {}) as { agent_cli?: string };
   const targetCli = String(targetSnap.agent_cli ?? "pi");
+  const targetModel = typeof targetSnap.model === "string" && targetSnap.model.trim() ? targetSnap.model.trim() : null;
   const targetVersion = typeof targetSnap.agent_runtime?.adapter_version === "string"
     ? targetSnap.agent_runtime.adapter_version
     : "unknown";
+
+  const [source] = explicitSourceJobId
+    ? await db`
+        SELECT j.id, j.status, j.summary, j.payload_json, j.agent_snapshot_json,
+               a.id AS attempt_id, a.session_id
+        FROM jobs j
+        LEFT JOIN LATERAL (
+          SELECT id, session_id FROM job_attempts
+          WHERE job_id = j.id
+          ORDER BY attempt_no DESC LIMIT 1
+        ) a ON true
+        WHERE j.id = ${explicitSourceJobId} AND j.canvas_id = ${input.canvasId} AND j.type = 'hub_reason'
+        LIMIT 1`
+    : await db`
+        SELECT j.id, j.status, j.summary, j.payload_json, j.agent_snapshot_json,
+               a.id AS attempt_id, a.session_id
+        FROM jobs j
+        LEFT JOIN LATERAL (
+          SELECT id, session_id FROM job_attempts
+          WHERE job_id = j.id
+          ORDER BY attempt_no DESC LIMIT 1
+        ) a ON true
+        WHERE j.canvas_id = ${input.canvasId}
+          AND j.type = 'hub_reason'
+          AND j.status = 'succeeded'
+          AND j.id <> ${input.jobId}
+        ORDER BY j.finished_at DESC NULLS LAST, j.created_at DESC, j.id DESC
+        LIMIT 1`;
+
+  if (!source || ACTIVE_HUB_STATUSES.has(String(source.status ?? ""))) {
+    if (autoResume) return null;
+    return {
+      sourceJobId: explicitSourceJobId!,
+      mode: "structured_excerpt",
+      status: "rejected",
+      reason: "source_hub_not_terminal",
+      scope,
+      sinceCanvasRevision: null,
+      continuationInput: `[Scheduler Hub continuation: source Hub ${explicitSourceJobId!.slice(0, 8)} unavailable; running with current canvas state only]`,
+    };
+  }
+
+  const sourceJobId = String(source.id);
+  const sourceSnap = (source.agent_snapshot_json ?? {}) as { agent_cli?: string; model?: string | null };
+  const sourceModel = typeof sourceSnap.model === "string" && sourceSnap.model.trim() ? sourceSnap.model.trim() : null;
+  if (autoResume) {
+    if (sourceSnap.agent_cli && sourceSnap.agent_cli !== targetCli) return null;
+    if (sourceModel && targetModel && sourceModel !== targetModel) return null;
+  }
+
+  const sinceCanvasRevision = extractCanvasRevisionFromJobPayload(source.payload_json);
+  const deltaGuidance = formatHubDeltaResumeGuidance({
+    sinceCanvasRevision,
+    currentCanvasRevision: input.currentCanvasRevision ?? null,
+  });
 
   const resolved = await resolveNativeSessionFromSourceHub({
     sourceJobId,
@@ -397,7 +497,7 @@ export async function prepareHubResumeContext(
     managedSecrets: input.managedSecrets,
   });
 
-  // 严格限定收件范围：只读取用户显式选定的历史 Hub 自身收到的消息，
+  // 严格限定收件范围：只读取所选历史 Hub 自身收到的消息，
   // 绝不把同画布其他成员私聊或其他历史 Hub 轮次的正文混入新会话。
   const recentMessages = await db`
     SELECT id, target_kind, target_job_id, body, delivery_status, ack_summary, planned_at
@@ -425,8 +525,9 @@ export async function prepareHubResumeContext(
 
   if (resolved.mode === "restricted_native" && resolved.nativeSession) {
     const sections = [
-      `[Scheduler Hub continuation: restricted native conversation from Hub ${sourceJobId.slice(0, 8)}; scope=selected_hub_only; new execution identity]`,
+      `[Scheduler Hub continuation: restricted native conversation from Hub ${sourceJobId.slice(0, 8)}; scope=${scope}; new execution identity]`,
       freshnessGuard,
+      deltaGuidance,
       recentSection,
     ].filter(Boolean);
     return {
@@ -434,7 +535,8 @@ export async function prepareHubResumeContext(
       mode: "restricted_native",
       status: resolved.status,
       reason: resolved.reason,
-      scope: "selected_hub_only",
+      scope,
+      sinceCanvasRevision,
       continuationInput: sections.join("\n\n"),
       nativeSession: resolved.nativeSession,
     };
@@ -451,8 +553,9 @@ export async function prepareHubResumeContext(
     ? String(redactJobHumanRequestText(String(source.summary))).trim().slice(0, 1_200)
     : "";
   const excerptParts = [
-    `[Scheduler Hub continuation: structured excerpt from Hub ${sourceJobId.slice(0, 8)}; scope=selected_hub_only; reason=${resolved.reason}; new execution identity]`,
+    `[Scheduler Hub continuation: structured excerpt from Hub ${sourceJobId.slice(0, 8)}; scope=${scope}; reason=${resolved.reason}; new execution identity]`,
     freshnessGuard,
+    deltaGuidance,
     sourceSummary ? `上一轮 Hub 结束摘要：\n${sourceSummary}` : "",
     assistantExcerpt ? `上一轮 Hub 助手回复摘录：\n${assistantExcerpt}` : "",
     recentSection,
@@ -463,7 +566,8 @@ export async function prepareHubResumeContext(
     mode: "structured_excerpt",
     status: resolved.status,
     reason: resolved.reason,
-    scope: "selected_hub_only",
+    scope,
+    sinceCanvasRevision,
     continuationInput: excerptParts.join("\n\n"),
   };
 }

@@ -1274,6 +1274,7 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
     role_config_id: snapshot.role_config_id,
     role_config_version: snapshot.role_config_version,
     input_sha256: sha256(initialInput),
+    canvas_revision: graph?.canvasRevision ?? null,
     graph_scope: graph?.scope ?? null,
     graph_yaml_chars: graph?.yamlChars ?? 0,
     graph_truncated: graph?.truncated ?? false,
@@ -1753,9 +1754,9 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
       publishStream(jobId, safeDiagnostic as { type: string } & Record<string, unknown>, evidenceAttemptId, sequence);
     }
     if (checkpointContext.continuationInput) initialInput = appendDynamicPromptSuffix(initialInput, checkpointContext.continuationInput);
-    const hubResume = isHub && !checkpointContext.nativeSession ? await prepareHubResumeContext(sql, { jobId, canvasId, payloadJson: job.payload_json, snapshot, managedSecrets: [platformToken, gatewayToken, observationalMemoryGatewayToken].filter((v): v is string => Boolean(v)) }) : null;
+    const hubResume = isHub && !checkpointContext.nativeSession ? await prepareHubResumeContext(sql, { jobId, canvasId, payloadJson: job.payload_json, snapshot, currentCanvasRevision: graph?.canvasRevision ?? null, managedSecrets: [platformToken, gatewayToken, observationalMemoryGatewayToken].filter((v): v is string => Boolean(v)) }) : null;
     if (hubResume) {
-      const { seq: sequence, event: safeDiag } = await evidenceWriter.appendNormalizedPersisted({ type: "runtime.diagnostic", code: "HUB_RESUME_SESSION_MODE", source_job_id: hubResume.sourceJobId, mode: hubResume.mode, status: hubResume.status, reason: hubResume.reason, scope: hubResume.scope });
+      const { seq: sequence, event: safeDiag } = await evidenceWriter.appendNormalizedPersisted({ type: "runtime.diagnostic", code: "HUB_RESUME_SESSION_MODE", source_job_id: hubResume.sourceJobId, mode: hubResume.mode, status: hubResume.status, reason: hubResume.reason, scope: hubResume.scope, since_canvas_revision: hubResume.sinceCanvasRevision });
       publishStream(jobId, safeDiag as { type: string } & Record<string, unknown>, evidenceAttemptId, sequence);
       initialInput = appendDynamicPromptSuffix(initialInput, hubResume.continuationInput);
     }

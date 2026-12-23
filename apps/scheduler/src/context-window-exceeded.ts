@@ -202,13 +202,104 @@ export function formatContextWindowExceededMessage(input: {
   return `${detail} | ${original.slice(0, 400)}`;
 }
 
+export interface SameSessionCompactionResumePlan {
+  resume: boolean;
+  cause:
+    | "same_session_compaction_ready"
+    | "missing_session_id"
+    | "adapter_compaction_unsupported"
+    | "unsettled_effects_block_resume"
+    | "compaction_budget_exhausted";
+  nextCompactionCount: number;
+  targetTokens: number;
+  deltaSinceRevision: string | null;
+  deltaInstruction: string | null;
+}
+
+const CANVAS_REVISION_RE = /^\d+$/;
+
+function normalizeCanvasRevision(value: unknown): string | null {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value);
+  if (typeof value === "string" && CANVAS_REVISION_RE.test(value.trim())) return value.trim();
+  return null;
+}
+
+/** 构造同会话压缩续接时的增量图查询提示，避免压缩后重复拉取整图。 */
+export function buildContextCompactionDeltaPrompt(canvasRevision: string | null | undefined): string {
+  const rev = normalizeCanvasRevision(canvasRevision);
+  if (rev) {
+    return `[Scheduler context compaction resume] 会话已完成上下文压缩；先调用 graph_query({"kind":"delta","since_revision":"${rev}","limit":50}) 读取自修订 ${rev} 以来的增量画布变化（若返回 resync_required=true 再回退 overview），不要重复拉取全图。`;
+  }
+  return `[Scheduler context compaction resume] 会话已完成上下文压缩；请先调用 graph_query({"kind":"overview"}) 获取当前 canvas_revision 后按需增量查询，不要重复拉取全图。`;
+}
+
 /**
- * Follow-up hook：同会话压缩后续跑入口占位。
- * 当前 dispatcher 走 Job 级一次压缩重试；真正的 session compact+resume 在此挂接。
+ * 同会话上下文压缩后安全续跑决策：
+ * - 必须具备有效 session_id 且当前 CLI adapter 支持压缩；
+ * - 存在未决外部效果（effect_pending / unknown）时严禁自动续跑；
+ * - 复用一次自动压缩预算，并透传 `canvas_revision` 走增量 `graph_query(kind="delta")`。
  */
-export function planSameSessionContextCompactionResume(_input: {
+export function planSameSessionContextCompactionResume(input: {
   hasSessionId: boolean;
   adapterSupportsCompaction: boolean;
-}): { resume: false; cause: "compaction_hook_deferred" } {
-  return { resume: false, cause: "compaction_hook_deferred" };
+  hasUnsettledEffects?: boolean;
+  consumedCompactionResumes?: number;
+  contextWindowTokens?: number | null;
+  canvasRevision?: string | number | null;
+}): SameSessionCompactionResumePlan {
+  const consumed = Number.isFinite(input.consumedCompactionResumes)
+    ? Math.max(0, Math.floor(input.consumedCompactionResumes ?? 0))
+    : 0;
+  const budgetTokens = resolveContextWindowBudgetTokens(input.contextWindowTokens);
+  const targetTokens = Math.max(1024, Math.floor(budgetTokens * COMPACT_TARGET_RATIO));
+  const deltaSinceRevision = normalizeCanvasRevision(input.canvasRevision);
+
+  if (!input.hasSessionId) {
+    return {
+      resume: false,
+      cause: "missing_session_id",
+      nextCompactionCount: consumed,
+      targetTokens,
+      deltaSinceRevision,
+      deltaInstruction: null,
+    };
+  }
+  if (!input.adapterSupportsCompaction) {
+    return {
+      resume: false,
+      cause: "adapter_compaction_unsupported",
+      nextCompactionCount: consumed,
+      targetTokens,
+      deltaSinceRevision,
+      deltaInstruction: null,
+    };
+  }
+  if (input.hasUnsettledEffects === true) {
+    return {
+      resume: false,
+      cause: "unsettled_effects_block_resume",
+      nextCompactionCount: consumed,
+      targetTokens,
+      deltaSinceRevision,
+      deltaInstruction: null,
+    };
+  }
+  if (consumed >= MAX_AUTOMATIC_CONTEXT_WINDOW_RETRIES) {
+    return {
+      resume: false,
+      cause: "compaction_budget_exhausted",
+      nextCompactionCount: consumed,
+      targetTokens,
+      deltaSinceRevision,
+      deltaInstruction: null,
+    };
+  }
+  return {
+    resume: true,
+    cause: "same_session_compaction_ready",
+    nextCompactionCount: consumed + 1,
+    targetTokens,
+    deltaSinceRevision,
+    deltaInstruction: buildContextCompactionDeltaPrompt(deltaSinceRevision),
+  };
 }
