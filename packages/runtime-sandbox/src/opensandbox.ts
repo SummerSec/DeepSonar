@@ -36,6 +36,7 @@ import {
   type SidecarTrafficAuditInjectResult,
 } from "./traffic-audit-sidecar.js";
 import type { RuntimeProcessDiagnostic } from "./runtime-process-diagnostic.js";
+import type { CleanSandboxPool } from "./sandbox-pool.js";
 import type { ProvisionFailureDiagnostic, ProvisionHostAbsenceProof, ProvisionInput, RunHandle, SandboxLimits, SandboxRunner, SandboxTerminalSession, TerminalOpenInput } from "./index.js";
 import { isManagedRuntimeResource, OPENSANDBOX_ATTEMPT_META, OPENSANDBOX_JOB_META, type OpenSandboxPin } from "./opensandbox-version.js";
 import {
@@ -157,6 +158,8 @@ export interface OpenSandboxClient {
   connect(id: string): Promise<OpenSandboxSession | undefined>;
   list(filter?: { jobId?: string; attemptId?: string }): Promise<RuntimeResource[]>;
   destroy?(id: string): Promise<void>;
+  /** 可选：从洁净预热池接管沙箱时，将 worker 平面租约原子改绑至实际 `(jobId, attemptId)`。 */
+  rebindLease?(input: { sandboxId: string; jobId: string; attemptId: string }): Promise<void>;
   /**
    * Authoritative host/control-plane check confirming zero sandboxes exist for `(jobId, attemptId)`.
    * Implementations MUST return `false` when the target host cannot be queried completely
@@ -346,9 +349,19 @@ export function mapOpenSandboxTrafficAuditConfig(
   // 2. deepsonar.traffic_audit: whether traffic capture/indexing is attached (requires project policy)
   // 3. deepsonar.traffic_decrypt: whether decrypted HTTPS plaintext archival/retention is authorized
   const transparentIntercept = decrypt || impersonationRequested;
+  // OpenSandbox 1.3.x bootstrap.sh defaults MITM_CA_STABILIZE_WINDOW=15s, causing every fresh
+  // egress container to sleep 15s even though the egress sidecar already wrote the CA before boot.
+  // Passing 0 to the main container (non-OPENSANDBOX_EGRESS_* env) eliminates the idle sleep while
+  // still honoring explicit caller overrides.
+  const mitmStabilizeEnv: Record<string, string> =
+    transparentIntercept && input.env?.MITM_CA_STABILIZE_WINDOW === undefined
+      ? { MITM_CA_STABILIZE_WINDOW: "0" }
+      : {};
   if (!cfg?.enabled) {
     return {
-      env: transparentIntercept ? { OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT: "true" } : {},
+      env: transparentIntercept
+        ? { OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT: "true", ...mitmStabilizeEnv }
+        : {},
       metadata: {
         [OPENSANDBOX_TLS_INTERCEPT_META]: transparentIntercept ? "true" : "false",
         [OPENSANDBOX_TLS_IMPERSONATE_META]: impersonationRequested ? "enabled" : "disabled",
@@ -377,6 +390,7 @@ export function mapOpenSandboxTrafficAuditConfig(
   };
   if (transparentIntercept) {
     env.OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT = "true";
+    Object.assign(env, mitmStabilizeEnv);
   }
   // Only enable plaintext audit capture output when TLS decryption is explicitly authorized;
   // never disable upstream TLS verification.
@@ -513,16 +527,44 @@ export function awaitProvisionSession<T>(created: Promise<T>, signal?: AbortSign
 }
 
 export function createOpenSandboxRuntimeHost(session: OpenSandboxSession): RuntimeHost {
+  const ensuredDirs = new Set<string>(["/", ".", "/workspace"]);
+  const recordEnsuredDir = (dir: string) => {
+    let cursor = dir;
+    while (cursor && !ensuredDirs.has(cursor)) {
+      ensuredDirs.add(cursor);
+      const parent = path.posix.dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+  };
+  const ensureDirectories = async (dirs: readonly string[]): Promise<void> => {
+    const missing: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of dirs) {
+      if (!raw || ensuredDirs.has(raw) || seen.has(raw)) continue;
+      seen.add(raw);
+      missing.push(raw);
+    }
+    if (missing.length === 0) return;
+    for (let i = 0; i < missing.length; i += 64) {
+      const chunk = missing.slice(i, i + 64);
+      const res = await session.run(`mkdir -p -- ${chunk.map(shellQuote).join(" ")}`);
+      if (res.exitCode === 0) {
+        for (const dir of chunk) recordEnsuredDir(dir);
+      }
+    }
+  };
   return {
     run: (command, options) => session.run(command, options),
     async runAsync(command, options) {
       return wrapOpenSandboxProcess(await session.runAsync(command, options));
     },
+    ensureDirectories,
     async uploadFile(content, destPath) {
       const normalized = assertWorkspaceWritePath(destPath);
       const dir = path.posix.dirname(normalized);
-      if (dir !== "/" && dir !== ".") {
-        await session.run(`mkdir -p -- ${shellQuote(dir)}`);
+      if (!ensuredDirs.has(dir)) {
+        await ensureDirectories([dir]);
       }
       await session.writeFile(normalized, content);
     },
@@ -822,6 +864,8 @@ export interface OpenSandboxRunnerOptions {
     payload: SidecarTrafficAuditConfigPayload;
     gatewayBind?: { hostname: string; ip: string };
   }) => Promise<SidecarTrafficAuditInjectResult>;
+  /** 可选洁净预热沙箱池（严格一次性消费，绝不复用脏容器）。 */
+  warmPool?: CleanSandboxPool;
 }
 
 export async function inspectPreparedSharedAssetsVolume(
@@ -889,15 +933,32 @@ export class OpenSandboxRunner implements SandboxRunner {
       await inspect(input.sharedAssetsMount.volumeName, input.jobId, input.sharedAssetsMount.generation);
     }
     const key = `${input.jobId}:${input.attemptId}`;
-    const created = this.client.create(mapOpenSandboxCreateInput({
+    const resolvedInput: ProvisionInput = {
       ...input,
-      kubernetesResources: input.kubernetesResources ?? this.options.kubernetesResources,
-    }));
-    this.provisioning.set(key, created);
+      kubernetesResources: kubernetes,
+    };
+    let created: Promise<OpenSandboxSession> | undefined;
     let session: OpenSandboxSession | undefined;
     let stage: ProvisionFailureDiagnostic["stage"] = "create";
     try {
-      session = await awaitProvisionSession(created, input.signal);
+      const warmSession = this.options.warmPool
+        ? await this.options.warmPool.acquire(resolvedInput)
+        : undefined;
+      if (warmSession) {
+        session = warmSession;
+        if (input.signal?.aborted) throw new Error("provision 已取消");
+        if (this.client.rebindLease) {
+          await this.client.rebindLease({
+            sandboxId: warmSession.id,
+            jobId: input.jobId,
+            attemptId: input.attemptId,
+          });
+        }
+      } else {
+        created = this.client.create(mapOpenSandboxCreateInput(resolvedInput));
+        this.provisioning.set(key, created);
+        session = await awaitProvisionSession(created, input.signal);
+      }
       if (input.signal?.aborted) throw new Error("provision 已取消");
       const live = session;
       this.sessions.set(live.id, live);
@@ -913,12 +974,16 @@ export class OpenSandboxRunner implements SandboxRunner {
       }
       if (input.sharedAssetsMount || snapshotMounts.length > 0) {
         stage = "shared_assets";
-        const mounts = await host.run("cat /proc/mounts", { timeoutMs: 5_000 });
+        const [mounts, subtreeProbe] = input.sharedAssetsMount
+          ? await Promise.all([
+              host.run("cat /proc/mounts", { timeoutMs: 5_000 }),
+              host.run(sharedAssetsPublishedSubtreeProbeCommand(), { timeoutMs: 5_000 }),
+            ])
+          : [await host.run("cat /proc/mounts", { timeoutMs: 5_000 }), undefined];
         if (mounts.exitCode !== 0) throw new RuntimeImageContractError("shared assets mount probe failed");
         if (input.sharedAssetsMount) {
           assertSharedAssetsGuestMount(mounts.stdout);
-          const subtreeProbe = await host.run(sharedAssetsPublishedSubtreeProbeCommand(), { timeoutMs: 5_000 });
-          if (subtreeProbe.exitCode !== 0) {
+          if (!subtreeProbe || subtreeProbe.exitCode !== 0) {
             throw new OnDemandVolumeAdmissionError(
               "VOLUME_ROOT_EXPOSED",
               "来宾共享资产挂载点暴露了卷根、staging 或 host-meta 私有目录",
@@ -941,15 +1006,20 @@ export class OpenSandboxRunner implements SandboxRunner {
       }
       if (input.expectedToolsManifestSha256) {
         const expected = input.expectedToolsManifestSha256.replace(/^sha256:/i, "").trim().toLowerCase();
-        const hashResult = await host.run("sha256sum /opt/deepsonar/tool-manifest.json | cut -d' ' -f1", { timeoutMs: 5_000 });
-        const fileHash = hashResult.exitCode === 0 ? hashResult.stdout.trim().toLowerCase() : "";
         const embeddedRaw = (manifest as { sha256?: unknown }).sha256;
         const embedded = typeof embeddedRaw === "string"
           ? embeddedRaw.replace(/^sha256:/i, "").trim().toLowerCase()
           : "";
-        // Catalog registers the embedded/canonical digest; sha256sum is raw file bytes.
-        // Accept either so official images are not fail-closed on definition drift (#629).
-        if (!expected || (fileHash !== expected && embedded !== expected)) {
+        // 已通过上一步 cat 读取完整清单文本，先在宿主侧离线计算 SHA-256 避免多余 execd 往返；
+        // 仅当离线摘要与内嵌摘要均未命中时，再回退沙箱内 sha256sum 校验原始字节（兼容 #629）。
+        const inlineHash = createHash("sha256").update(contractResult.stdout, "utf8").digest("hex");
+        let matched = Boolean(expected) && (inlineHash === expected || embedded === expected);
+        if (expected && !matched) {
+          const hashResult = await host.run("sha256sum /opt/deepsonar/tool-manifest.json | cut -d' ' -f1", { timeoutMs: 5_000 });
+          const fileHash = hashResult.exitCode === 0 ? hashResult.stdout.trim().toLowerCase() : "";
+          matched = fileHash === expected;
+        }
+        if (!matched) {
           throw new RuntimeImageContractError("tool manifest sha256 mismatch");
         }
       }
@@ -1073,10 +1143,12 @@ export class OpenSandboxRunner implements SandboxRunner {
       }
       const cleanedLeftovers = await this.destroyByLabels(input.jobId, input.attemptId).catch(() => -1);
       // 先把迟到句柄的清理接上，保证它不依赖下面那条纯诊断查询（评审 r3）。
-      void created.then(async (late) => {
-        if (late.id === session?.id) return;
-        await this.destroyResource({ resourceId: late.id, jobId: input.jobId, attemptId: input.attemptId }).catch(() => {});
-      }).catch(() => {});
+      if (created) {
+        void created.then(async (late) => {
+          if (late.id === session?.id) return;
+          await this.destroyResource({ resourceId: late.id, jobId: input.jobId, attemptId: input.attemptId }).catch(() => {});
+        }).catch(() => {});
+      }
       // #1309：只有在 create 阶段明确收到 5xx、未观察到 session、未被取消、无传输中断/超时信号，
       // 且通过宿主侧权威 verifyAbsent 实查确认零残留沙箱时，才向宿主上报 host_verified_absent。
       // 绝不凭错误文本、本地无句柄或部分列表推断无残留。
@@ -1232,6 +1304,26 @@ export class OpenSandboxRunner implements SandboxRunner {
     if (!session) return;
     await session.kill();
     await session.close();
+  }
+
+  /** 清理洁净预热池中某个已退役或刷新镜像的空闲容器。 */
+  async invalidateWarmPoolImage(imageRef: string): Promise<number> {
+    return this.options.warmPool ? this.options.warmPool.invalidateImage(imageRef) : 0;
+  }
+
+  /** 返回当前空闲预热池持有的容器 ID 列表。 */
+  listWarmPoolSandboxIds(): string[] {
+    return this.options.warmPool ? this.options.warmPool.listIdleSandboxIds() : [];
+  }
+
+  /** 启动恢复期清理上次异常退出遗留的 warm-pool 孤儿容器。 */
+  async cleanupWarmPoolOrphans(activeSandboxIds?: ReadonlySet<string>): Promise<number> {
+    return this.options.warmPool ? this.options.warmPool.cleanupOrphans(activeSandboxIds) : 0;
+  }
+
+  /** 优雅退出时销毁所有空闲与在途预热池容器。 */
+  async close(): Promise<void> {
+    await this.options.warmPool?.close();
   }
 
   private async sessionOf(id: string): Promise<OpenSandboxSession | undefined> {

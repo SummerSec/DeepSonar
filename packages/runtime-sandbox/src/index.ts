@@ -555,3 +555,22 @@ export {
   type ManagedWorkspaceSnapshotVolume,
   type WorkspaceSnapshotVolumeManager,
 } from "./workspace-snapshot-volume.js";
+export {
+  DEFAULT_WORKSPACE_UPLOAD_CONCURRENCY,
+  MAX_MKDIR_BATCH_SIZE,
+  ensureRuntimeHomeOnce,
+  uploadWorkspaceFilesBatched,
+  type UploadWorkspaceFilesOptions,
+  type WorkspaceFileBatchHost,
+} from "./runtime-file-batch.js";
+export {
+  CleanSandboxPool,
+  DEFAULT_WARM_POOL_IDLE_TTL_MS,
+  MAX_WARM_POOL_SIZE_PER_BUCKET,
+  WARM_POOL_INSTANCE_META,
+  WARM_POOL_JOB_META,
+  resolveCleanPoolBucket,
+  type CleanSandboxPoolEvent,
+  type CleanSandboxPoolOptions,
+  type CleanSandboxPoolStats,
+} from "./sandbox-pool.js";
