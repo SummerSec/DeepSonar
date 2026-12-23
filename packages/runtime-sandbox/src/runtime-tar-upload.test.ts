@@ -9,6 +9,8 @@ import type { RuntimeHost, RuntimeProcess, RuntimeProcessChunk } from "./runtime
 import {
   DEFAULT_TAR_FILE_MODE,
   TAR_BLOCK_SIZE,
+  TAR_PRECHECK_PATH_CONFLICT_EXIT_CODE,
+  TAR_PRECHECK_SYMLINK_EXIT_CODE,
   TarArchiveValidationError,
   buildWorkspaceTarArchive,
   buildWorkspaceTarBase64ExtractCommand,
@@ -341,8 +343,55 @@ test("对抗回归：POSIX /bin/sh 反既有目录/文件软链、双退出码�
     assert.equal(goodRes.exitCode, 0, `正常 POSIX base64|tar 解包失败: ${goodRes.stderr}`);
     assert.equal(await readFile(path.join(fakeWorkspace, "sub", "ok.txt"), "utf8"), "clean-ok");
     assert.match(buildWorkspaceTarPrecheckCommand(["a/b/c.txt"]), /'\/workspace\/a'.*'\/workspace\/a\/b'.*'\/workspace\/a\/b\/c\.txt'/);
+
+    // P0 回归 1：/workspace 根本身为指向外部目录的符号链接且 relativePaths 非空时，
+    // 不得因 POSIX `;` 与 `&&` 优先级被绕过，必须直接以 exit 65 阻断且外部目录零写入！
+    const outsideRootTarget = path.join(tmpRoot, "outside-root");
+    await mkdir(outsideRootTarget, { recursive: true });
+    const symlinkWorkspace = path.join(tmpRoot, "ws-symlink");
+    await symlink(outsideRootTarget, symlinkWorkspace);
+    const rootEscapeArchive = buildWorkspaceTarArchive([
+      { destPath: "/workspace/sub/pwn.txt", content: "root-symlink-escape!" },
+    ]);
+    const rootEscapeCmd = buildWorkspaceTarBase64ExtractCommand(rootEscapeArchive.relativePaths)
+      .replaceAll("'/workspace", `'${symlinkWorkspace}`);
+    const rootEscapeRes = await runSh(rootEscapeCmd, Buffer.from(rootEscapeArchive.archive.toString("base64"), "ascii"));
+    assert.equal(rootEscapeRes.exitCode, TAR_PRECHECK_SYMLINK_EXIT_CODE, "/workspace 根为符号链接时必须返回 exit 65 阻断");
+    assert.equal(existsSync(path.join(outsideRootTarget, "sub", "pwn.txt")), false, "外部目录严禁落盘任何文件");
   } finally {
     await rm(tmpRoot, { recursive: true, force: true });
+  }
+
+  // P0 回归 2：安全前置校验拦截（exit 65 符号链接 / exit 66 路径冲突）即使开启 fallbackToIndividualUploads=true
+  // 且全部为默认 0o644 权限，也一律 fail-closed 抛错且 uploadFile 调用次数必须为 0！
+  for (const [securityExitCode, expectedErrCode] of [
+    [TAR_PRECHECK_SYMLINK_EXIT_CODE, "INVALID_PATH"],
+    [TAR_PRECHECK_PATH_CONFLICT_EXIT_CODE, "PATH_PREFIX_CONFLICT"],
+  ] as const) {
+    let singleUploadCalls = 0;
+    const secHost: Pick<RuntimeHost, "runAsync" | "uploadFile"> = {
+      async uploadFile() { singleUploadCalls += 1; },
+      async runAsync() {
+        return {
+          get stdinClosed() { return true; },
+          async write() {},
+          async closeStdin() {},
+          async kill() {},
+          async *[Symbol.asyncIterator]() {
+            yield { type: "exit", exitCode: securityExitCode };
+          },
+        };
+      },
+    };
+    await assert.rejects(
+      uploadWorkspaceFilesViaTar(
+        secHost,
+        [{ destPath: "/workspace/default-mode.txt", content: "should-not-fallback" }],
+        { fallbackToIndividualUploads: true },
+      ),
+      (err: unknown) => err instanceof TarArchiveValidationError && err.code === expectedErrCode,
+    );
+    assert.equal(singleUploadCalls, 0, `安全拦截 exit=${securityExitCode} 绝不可触发 uploadFile 回退`);
   }
 
   // 2. 远端早退（>64KiB 归档在第 2 次 proc.write 抛出 EPIPE，远端真实退出码为 127）：

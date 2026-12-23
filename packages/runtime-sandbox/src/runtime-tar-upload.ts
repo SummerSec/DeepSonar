@@ -3,6 +3,8 @@ import { assertWorkspaceWritePath, shellQuote, type RuntimeCommandResult, type R
 export const WORKSPACE_ROOT = "/workspace";
 export const TAR_BLOCK_SIZE = 512;
 export const DEFAULT_TAR_FILE_MODE = 0o644;
+export const TAR_PRECHECK_SYMLINK_EXIT_CODE = 65;
+export const TAR_PRECHECK_PATH_CONFLICT_EXIT_CODE = 66;
 export const DEFAULT_TAR_MAX_FILES = 2_000;
 export const DEFAULT_TAR_MAX_FILE_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_TAR_MAX_TOTAL_BYTES = 64 * 1024 * 1024;
@@ -16,13 +18,15 @@ const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
 /**
  * 构造解包前的纯 POSIX `sh` 安全前置校验命令（阻断 GNU `tar` 穿过既有目录/文件符号链接向 `/workspace` 外逃逸写）：
- * - 校验 `/workspace` 根为真实目录且非符号链接；
+ * - 每条检查均为独立的 `if ...; then exit 65/66; fi` 复合命令原子项，绝不混用顶层裸 `;` 与 `&&` 避免优先级绕过；
+ * - 校验 `/workspace` 根为真实目录且非符号链接（不满足直接 exit 65）；
  * - 逐层校验本批次所有目标祖先目录：严禁符号链接（exit 65），若已存在则必须为目录（exit 66）；
  * - 校验本批次所有目标文件路径：严禁符号链接（exit 65），且不得覆盖既有目录（exit 66）。
  */
 export function buildWorkspaceTarPrecheckCommand(relativePaths: readonly string[] = []): string {
+  const qRoot = shellQuote(WORKSPACE_ROOT);
   const checks: string[] = [
-    `test -d ${shellQuote(WORKSPACE_ROOT)} && test ! -L ${shellQuote(WORKSPACE_ROOT)}`,
+    `if [ ! -d ${qRoot} ] || [ -L ${qRoot} ]; then exit ${TAR_PRECHECK_SYMLINK_EXIT_CODE}; fi`,
   ];
   const ancestorSet = new Set<string>();
   const normalizedPaths: string[] = [];
@@ -37,11 +41,13 @@ export function buildWorkspaceTarPrecheckCommand(relativePaths: readonly string[
   const sortedAncestors = [...ancestorSet].sort((a, b) => a.split("/").length - b.split("/").length || (a < b ? -1 : a > b ? 1 : 0));
   for (const dirRel of sortedAncestors) {
     const qDir = shellQuote(`${WORKSPACE_ROOT}/${dirRel}`);
-    checks.push(`if [ -L ${qDir} ]; then exit 65; fi; if [ -e ${qDir} ] && [ ! -d ${qDir} ]; then exit 66; fi`);
+    checks.push(`if [ -L ${qDir} ]; then exit ${TAR_PRECHECK_SYMLINK_EXIT_CODE}; fi`);
+    checks.push(`if [ -e ${qDir} ] && [ ! -d ${qDir} ]; then exit ${TAR_PRECHECK_PATH_CONFLICT_EXIT_CODE}; fi`);
   }
   for (const fileRel of normalizedPaths) {
     const qFile = shellQuote(`${WORKSPACE_ROOT}/${fileRel}`);
-    checks.push(`if [ -L ${qFile} ]; then exit 65; fi; if [ -d ${qFile} ]; then exit 66; fi`);
+    checks.push(`if [ -L ${qFile} ]; then exit ${TAR_PRECHECK_SYMLINK_EXIT_CODE}; fi`);
+    checks.push(`if [ -d ${qFile} ]; then exit ${TAR_PRECHECK_PATH_CONFLICT_EXIT_CODE}; fi`);
   }
   return checks.join(" && ");
 }
@@ -64,7 +70,7 @@ export function buildWorkspaceTarBase64ExtractCommand(relativePaths: readonly st
     `_b64_rc=$({ { base64 -d; printf '%s' "$?" >&3; } 4>&- | ${tarCmd} 1>&4 3>&-; } 3>&1)`,
     "_tar_rc=$?",
     "exec 4>&-",
-    '[ "$_b64_rc" = 0 ] || exit "$_b64_rc"',
+    '[ "$_b64_rc" = 0 ] || exit "${_b64_rc:-1}"',
     'exit "$_tar_rc"',
   ].join("; ");
   return `${precheck} && { ${pipeline}; }`;
@@ -567,6 +573,20 @@ export async function uploadWorkspaceFilesViaTar(
       archiveBytes: built.archive.length,
       payloadBytes: built.payloadBytes,
     };
+  }
+
+  // 安全前置校验触发的符号链接拦截（65）或路径类型冲突（66）一律 fail-closed，严禁回退到 uploadFile 绕过安全门禁。
+  if (result.exitCode === TAR_PRECHECK_SYMLINK_EXIT_CODE) {
+    throw new TarArchiveValidationError(
+      "INVALID_PATH",
+      `tar 批量上传被安全前置校验拦截（exitCode=${TAR_PRECHECK_SYMLINK_EXIT_CODE}）：目标根目录、祖先目录或文件为符号链接，禁止回退写入`,
+    );
+  }
+  if (result.exitCode === TAR_PRECHECK_PATH_CONFLICT_EXIT_CODE) {
+    throw new TarArchiveValidationError(
+      "PATH_PREFIX_CONFLICT",
+      `tar 批量上传被安全前置校验拦截（exitCode=${TAR_PRECHECK_PATH_CONFLICT_EXIT_CODE}）：目标路径存在文件与目录类型冲突，禁止回退写入`,
+    );
   }
 
   if (options.fallbackToIndividualUploads === true) {
