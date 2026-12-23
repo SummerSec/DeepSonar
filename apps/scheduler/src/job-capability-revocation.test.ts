@@ -42,8 +42,13 @@ test("终态凭据由事务所有者吊销，异步清理不能按 Job 误撤下
 
 test("priority-drain cancellation revokes platform capability tokens", async () => {
   const body = await source("./core.ts");
-  assert.ok(body.includes("UPDATE jobs j SET status = 'cancelled'"));
-  assert.ok(body.includes('revokeJobCapabilityTokens(String(row.id), "drain-priority", owner)'));
+  const drainStart = body.indexOf("export async function drainNonGateVerifies(");
+  assert.notEqual(drainStart, -1, "drainNonGateVerifies must exist in core.ts");
+  const drainSection = body.slice(drainStart, body.indexOf("\n// ----------", drainStart));
+  assert.ok(drainSection.includes("withCanvasLock(db, canvasId, async (tx) =>"));
+  assert.ok(drainSection.includes("UPDATE jobs j SET status = 'cancelled'"));
+  assert.ok(drainSection.includes('revokeJobTokensInTransaction(tx, jobId, "drain-priority")'));
+  assert.ok(drainSection.includes('revokeJobCapabilityTokens(jobId, "drain-priority", tx)'));
 });
 
 test("dispatcher finally revokes gateway and platform capability tokens together", async () => {
