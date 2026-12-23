@@ -1,5 +1,53 @@
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-24
+
+### 新增
+
+- **目标 B：沙箱启动加速、无凭据纯净预热池、CAS 只读共享资产卷与镜像分层复用（#1791、#1797）**。
+  - **消除一次性沙箱 MITM CA 启动死等与批量工作区物化（#1791）**：受管新建一次性沙箱在透明拦截且未显式覆写时自动注入 `MITM_CA_STABILIZE_WINDOW=0`，避免启动阶段白等 15 秒并释放 30 秒健康检查窗口；将多文件工作区上传合并为批处理物化（写前全量校验路径），`tool-manifest.json` 改用离线 SHA-256 校验，并升级 `metrics.ts` 拆分毫秒级分阶段启动直方图。
+  - **无凭据纯净预热沙箱池（`CleanSandboxPool`，#1791）**：新增按不可变 `@sha256` 镜像摘要、网络模式与资源上限分桶的后台预热池（默认 `DEEPSONAR_SANDBOX_WARM_POOL_SIZE=0` 显式 opt-in，配置见 `apps/scheduler/src/config.ts`，核对日期 2026-12-24）；池内容器严禁接触任何凭据、共享资产、工作区快照或流量审计，借出即消费永不回池；补齐补池唯一 `attempt_id` 与移交保护窗口（`handingOffIds` 延后至 `provision()` 全部校验与网关绑定后的 `finally` 释放，`loadProtectedWarmPoolSandboxIds` 并入 `worker_sandbox_leases JOIN jobs` 防误杀在途与 `waiting_human` 沙箱）、按 `workerNodes.maxSandboxes` 限制总容量 + LRU 驱逐 + 缺槽主动驱逐重试、按镜像 ref/摘要递增失效 epoch 并联动路线/目录同步/GC 清退，以及移除空 `catch` 补齐无租约孤儿清理与失败计数指标。
+  - **CAS 只读共享资产卷与零依赖 USTAR tar 上传原语（#1797）**：新增 `packages/runtime-sandbox/src/shared-assets-cas-volume.ts`（在 `shared-assets-volume.ts` 可选接入），为确定性只读共享资产集合提供按项目作用域 `scopeHash` 与 `catalog_sha256` 隔离的不可变卷命名空间 `deepsonar-assets-cas-g<digest32>`（热命中零 `busybox`/零拷贝；冷发现经只读加固 helper 逐层防软链与 BusyBox `sha256sum` 校验；`lstat` + `O_NOFOLLOW` + `writeAll` + 显式 `chmod`；每次删卷前重检归属与许可、按 64-hex 容器 ID 清理 writer；按需动态交付强制绕过保持隔离）；新增纯 TypeScript 内存 USTAR tar 批量上传原语 `runtime-tar-upload.ts`（单次解包前以无顶层分号原子 `if` 阻断 `/workspace` 根及祖先/目标路径符号链接与类型冲突，纯 POSIX fd3/fd4 零临时文件捕获 `base64 -d` 与 `tar` 双退出码，安全拦截退出码 `65`/`66` 与自定义权限严禁回退 `uploadFile`）。
+  - **`hub_reason` / 系统零资产 / 无显式来源 `report` 跳过冗余建卷与 `Dockerfile.agent` 分层复用（#1797）**：加固 `on-demand-delivery.ts` 与 `shared-asset-request-control.ts` 短路返回 `createVolume=false`；移除 `deploy/Dockerfile.agent` 末尾 `FROM scratch` 压扁并将 `ARG TOOLSET` 延后至公共 APT/`fd`/`dsh`/`pi` 层之后，显式清空 `ENTRYPOINT []`，恢复跨镜像底层共享并新增分层与入口守卫单测。
+- **目标 A 数据面：Finding 检索/去重/候选/强关系批处理与关键索引补齐（#1795，Schema 101）**。
+  - `finding-research` 新增单次特征预计算与双倒排索引（token 倒排 + `fix_commit` 7 位前缀倒排）及单条增量查重 `matchFindingAgainstCanonicals`，保证与全量两两聚类结果逐位一致（`exactDiffs === 0`）；同步 `emit_finding` 仅查未聚类与 canonical 行，重复命中已评分 canonical 时跳过项目级重排，并改用单条 `UNNEST` 批量持久化。
+  - `project-finding-research` 落地共享 128 窗预分词与词元倒排（保留精确 15 列 `sourceInputDigest` 与证据预算门）、单次规范 UUID 升序批量 `FOR SHARE` 与 `UNNEST` 写入；`worker.ts` 有工作量时 `setImmediate` 连续 drain；`relation-read.ts` 新增双索引 `UNION ALL` 并在未发布态（`!STRONG_RELATIONS_PUBLISHED && !includeSuppressed`）以 O(1) 有界聚合 SQL 短路（严格保留 `IDENTITY_MAPPING_HISTORY_LIMIT`、`blocked`/`truncated`/`pair_truncated` 与 `used_findings` 契约，不扫 `project_finding_relations`）。
+  - `database/schema.sql` 补齐 6 项高频缺失索引（`finding_research(project_id, is_canonical)`、`finding_dedupe_clusters(project_id, canonical_finding_id)`、`findings(project_id, created_at DESC, id DESC)`、`jobs(finding_id)` 部分索引、`project_finding_identity_source_revisions` `root_cause` 表达式索引与 `project_finding_quality_work` 待办部分索引），并将 `SCHEMA_VERSION` 由 `100` 递增至 `101`。
+- **目标 A 控制面：Verify 并发补证、单项报告确定性直出、稳定前缀与工作区快照控制面（#1796）**。
+  - 消除多处 `PLATFORM_CONTROL_HTTP_BOOTSTRAP` 重复注入；`GET /capabilities` 新增 `?view=compact` 精简索引视图（非法参数 fail closed 返回 400）；新增 `role-prompt-prefix.ts` 将静态协议置顶、动态画布/续接置底推广至全部 6 类角色。
+  - 新增只读 Control API 操作 `list_workspace_snapshots`（按 100 条批次顺扫 + 2,000 行硬扫描上限，仅在存在下一条角色可见项时返回 `has_more: true`，剥离 `blob_uri`），并在 `graph-context-projections.ts` 中为 `hub`/`agent` 接入有界 `workspace_snapshots` 与 `coverage_frontier` 图投影（`verify`/`report` 零查询短路，`review` 经 `assertWorkspaceSnapshotAllowedForRole` 严格过滤）；`canvas-updates.ts` 将画布 `steer` 广播压缩为 480 字符高信号摘要并排除 `review`/`verify`/`system` 接收 maker `finding` 广播。
+  - 新增 `deterministic-finding-report.ts` 实现单项 `finding_report` 免 LLM 沙箱确定性快速直出（严格经 `claimed→provisioning→running→succeeded` 状态机与 `lease_expires_at` 租约守卫收口，仅 `task_report` 或显式 `llm_polish=true` 走模型）并消除 `task_report` 冻结 JSON 中 `findings` 双倍序列化；新增 `waiting-evidence-batch.ts` 支持同画布单批上限 5 条并发补证调度（严守盲审与独立 `review`/`test` Job 边界）；扩展 `hub-session-resume.ts` 与 `context-window-exceeded.ts` 支持常规自动 Hub 同画布会话复用与 `canvas_revision` 增量读图。
+- **目标 C 结构性可靠性守卫（#1794）与三大 100× 架构提案（#1788）**。
+  - 新增 `apps/scheduler/src/db-locks.ts` 品牌锁令牌 `CanvasLockedTx` 与 `withCanvasLock`，在编译期约束 Canvas-first 锁序；新增 `core-state-write-inventory.test.ts` 对 `findings.verify_status`、`job_attempts.status`、`job_attempt_effects.status`、`human_requests.status` 建立 ratchet 写入盘点守卫；新增 `state-machine-interleaving.test.ts` 执行 10,000 步固定种子随机交错 + 2,000 步 `40P01` 冲突重试不变量检验。
+  - 新增 [`docs/PERFORMANCE_AND_RELIABILITY_100X_PROPOSAL.md`](docs/PERFORMANCE_AND_RELIABILITY_100X_PROPOSAL.md)（#1788）并在 [`docs/README.md`](docs/README.md) 登记入口，系统化沉淀目标 A/B/C 分阶段路线、证据口径与量化验证矩阵。
+
+### 变更
+
+- **收紧静态与 CI 测试门禁（#1794）**：
+  - 加固 `ci-test-hook-gate.ts`，仅采信真实被 `.github/workflows/*.{yml,yaml}` 或 `agent-harness/gate-shards.mjs`、`ci-run-plan.mjs` 调用的测试脚本（剥离注释并支持 `dist/*.test.js`），将 4 份未入 CI 的单测接入真实 CI 脚本，并将 `ci-test-hook.manifest.json` allowlist 由 45 项收缩至 40 项。
+  - `file-size-gate.ts` 将 `.py` 纳入 `SOURCE_EXTENSIONS` 治理，为 `deploy/opensandbox/mitmproxy/traffic_audit_addon.py` 与 `test_traffic_audit_addon.py` 登记精确行数 ratchet 封顶。
+- **同步 `v0.9.0` 发版前架构与顶层文档保鲜**：同步更新 `DESIGN.md`、`docs/README.md`、`docs/architecture/README.md`、`docs/architecture/06-runtime-view.md`、`docs/architecture/08-data-architecture.md`、`docs/architecture/09-interface-specs.md` 与 `docs/PERFORMANCE_AND_RELIABILITY_100X_PROPOSAL.md`。
+
+### 修复
+
+- **修复新建标准任务跨任务项目知识、共享资产与历史 Finding 零复用缺陷（#1790、#1793）**。
+  - 新增 `apps/scheduler/src/text-search.ts` 中英文分词与确定性整数相关性打分，升级 `search_project_knowledge` 与 `list_shared_assets`（`filter.query`）由整串 `.includes()` 改为分词相关性召回，避免空格分隔多词查询 0 命中；支持省略 `query` 确定性分页浏览知识目录。
+  - `catalog-snapshot.ts` 在冻结目录中为同项目非受限条目纳入有界正文摘要（单条 160 字符 / 240 字节，整份目录总摘要硬封顶 64 KiB），并在 SQL 与代码双层排除跨项目 `grant` 与受限 closeout 送评版本，严守跨项目零 CAS 读取隔离；`task-knowledge-ingest.ts` 拆分结构化短标签（单标签 ≤ 24 字符）与 `sw:` 版本声明，不再把整句 `scope` 塞成单个 `keywords_json` 元素。
+  - 修复 `apps/scheduler/src/domains/platform-api/agent-note.ts` 中 `buildKnowledgeSearchNote` 字段契约错配（由错误提示 `version_id`/`content_hash` 修正为对齐 `ReadProjectKnowledgePayload` 的 `item_id→item_ref`、`version`、`hash→expected_hash`）并新增对照 Zod Schema 防回归单测；在 `list_shared_assets` 摘要与提示中明确存在未分类 `origin="agent"` 历史资产时优先无过滤分页或按关键词检索（隔离态归零防存在性泄露）。
+  - 新增独立模块 `apps/scheduler/src/hub-project-reuse-baseline.ts`，仅在普通 `hub_reason` + `user_task` 首轮向动态尾部注入有界项目历史 Finding/Memory/共享资产计数与「先查后派」指引（严格排除 `verify_finding`/`independent_review`/`report`/`goal_dispatcher`/知识治理作业，不破坏前缀缓存与盲审隔离）。
+- **修复线上 P0 关系表无限换代空转、锁序/事务外裸写与报告阻塞 `idleWake`（#1794）**。
+  - 修复 `relation-computation.ts`（#1124）与 `store.ts` 每 30 秒无条件换代空转：空闲刷新周期调整至 7 天（`604_800` 秒），`succeeded` 项目仅在 Finding 与活跃关系/特征源计数偏离时唤醒，并导出 500 行有界 `FOR UPDATE` 清理函数 `pruneInactiveRelationBatch`（绝不触碰 `generation`/`active_generation`）。
+  - 重构 `apps/scheduler/src/core.ts` 中 `drainNonGateVerifies` 在单个 `withCanvasLock` 事务内按 Canvas-first 锁序原子完成 `jobs`、`canvas_nodes`、`findings.verify_status` 更新与令牌吊销，消除事务外裸写与崩溃卡死窗口。
+  - 修复 `apps/scheduler/src/domains/hub-orchestration/application.ts` 中 `hasActiveRunnableJobs` 排除 `type = 'report'`，解除在飞报告对 `idleWake` 的阻塞。
+
+### 升级注意事项
+
+- **数据库基线升级至 Schema 101（#1795）**：本版本在 `database/schema.sql` 中新增 6 项数据面索引并将 `SCHEMA_VERSION` 由 `100` 递增至 `101`。非空生产库升级前必须先备份并验证可恢复，再通过受控维护升级路径执行基线重建（无启动时增量 `ALTER` 迁移链）。
+- **运行时镜像分层与入口变更（#1797）**：`deploy/Dockerfile.agent` 已改为多层共享构建并显式设置 `ENTRYPOINT []`；请以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）中的不可变摘要为准，勿用默认分支旧随附清单替代。
+- **默认开关与分阶段原语边界**：无凭据纯净预热沙箱池默认保持 `DEEPSONAR_SANDBOX_WARM_POOL_SIZE=0`（显式 opt-in，见 `apps/scheduler/src/config.ts`，核对日期 2026-12-24）；`DockerSharedAssetsCasVolumeManager` 与 `runtime-tar-upload` 首期交付经完整对抗单测验证的底层原语（Scheduler 运行期 `casManager` 默认实例化与定时 GC 待后续 PR 接入）；项目强关系继续保持 `STRONG_RELATIONS_PUBLISHED=false`。
+- **上游 OpenSandbox 依赖状态（#1693）**：上游 `opensandbox-group/OpenSandbox` 截至 2026-12-24 仍以 `release-1.3.1` 为正式版基线，本版未单升上游 OpenSandbox 组件，继续按 `#1693` 成组同步策略跟进。
+- **工程实证与未实测边界（诚实声明）**：本版 7 项合并 PR 均在最终 head SHA 通过独立对抗代码评审及 GitHub Actions 隔离 Linux 全套工程门禁（PostgreSQL 16 集成、`ci/gate-*`、`ci/runtime-images` 双变体实构与压缩体积预算、单节点 kind Kubernetes 与双架构 OpenSandbox REA/Reverse 套件全绿）。**生产宿主机端到端冷/热启动延迟、生产高并发真实数据库压测、生产 `BLOB_STORE=s3`、多节点生产 Kubernetes、真实远程 Worker 以及真实 LLM 模型验证收敛率与 Token 节省幅度均未实测，保持 `unknown`**。
+
 ## [0.8.14] - 2026-12-23
 
 ### 新增
@@ -2502,3 +2550,4 @@
 [0.8.12]: https://github.com/SummerSec/DeepSonar/compare/v0.8.11...v0.8.12
 [0.8.13]: https://github.com/SummerSec/DeepSonar/compare/v0.8.12...v0.8.13
 [0.8.14]: https://github.com/SummerSec/DeepSonar/compare/v0.8.13...v0.8.14
+[0.9.0]: https://github.com/SummerSec/DeepSonar/compare/v0.8.14...v0.9.0

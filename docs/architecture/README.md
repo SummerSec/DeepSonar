@@ -1,7 +1,7 @@
 # DeepSonar 系统架构设计
 
 > 状态：**as-built 与规范索引**。实现、规范和验证证据分别记录。
-> 同步日期：2026-12-23
+> 同步日期：2026-12-24
 
 先读 [DESIGN 摘要](../../DESIGN.md)了解系统如何执行任务。要定位具体规则，按下表选择视图；要判断由谁维护，查[权威归属与迁移表](#2-权威归属与迁移表)。
 
@@ -43,7 +43,7 @@
 | --- | --- | --- |
 | 系统范围、角色与构件 | 02 / 03 / 05；[Scheduler 领域与锁序](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md) | 领域拥有规则，Scheduler 内核拥有调度与外部效果。 |
 | 注意力与界面反馈 | NFR-UX-001；04；[工程评审](11-engineering-specs.md#11-注意力成本评审830) | 统一使用 [DESIGN 的注意力原则](../../DESIGN.md#核心理念优化人的注意力)。 |
-| 数据真相、重建与保留 | CON-003；08；[schema](../../database/schema.sql)、[数据库操作](../../database/README.md)、[审计与证据留存](../AUDIT_EVIDENCE_RETENTION.md) | 基线、证据、事件与流分责；流量审计保留期内无大小上限流式落盘、支持全局/项目两级保留期与到期物理清理（#1768，schema 100）；历史事实不因当前契约变化而改写。 |
+| 数据真相、重建与保留 | CON-003；08；[schema](../../database/schema.sql)、[数据库操作](../../database/README.md)、[审计与证据留存](../AUDIT_EVIDENCE_RETENTION.md) | 基线、证据、事件与流分责；流量审计保留期内无大小上限流式落盘与两级保留期（#1768，schema 100）及 Finding 数据面 6 项高频索引（#1795，schema 101）；历史事实不因当前契约变化而改写。 |
 | 生命周期与效果结清 | FR-JOB-005 / FR-JOB-006；06 / 08 / 10；[生命周期](../AGENT_REPAIR_LIFECYCLE.md)、[单条效果结清](../../deploy/README.md#管理-api-的单条效果结清1002-p1-9) | Job/Attempt、精确清理、恢复与见证分离；未知效果不得自动重放。 |
 | 调度与任务队列退役 | FR-TASK-008 / NFR-REL-001；06；[删除专题](../PROJECT_TASK_QUEUE.md)、[ADR 0026](adr/0026-remove-project-task-queue.md) | 持久公平领取，有界唤醒；普通调度和任务执行门替代项目等待队列。 |
 | 任务环境与终态快照 | FR-TASK-001 / FR-JOB-009；[环境读取](../../apps/scheduler/src/domains/project-task/project-environment.ts)、[快照归档](../../apps/scheduler/src/domains/job-lifecycle/terminal-snapshot.ts) | 显式软件环境优先，未声明时读项目默认并冻结（#1320）；终态快照第一阶段双写，不切读、不补全历史（#1313）。 |
@@ -57,15 +57,15 @@
 | 镜像与部署 | FR-IMG-001 / FR-IMG-002 / FR-IMG-003；07；[镜像目录](../RUNTIME_IMAGE_REGISTRY_CONTRACT.md)、[部署](../ONE_CLICK_DEPLOYMENT.md)、[发布](../RELEASE_RUNTIME_IMAGES.md)、[退役](../DEPRECATIONS.md) | 不可变 digest、准入和退休；目录或源码状态不代表正式产物可用。 |
 | 共享文件分类和更新 | FR-ASSET-004，05 / 06 / 08 / 09 / 10，[目录分类](../SHARED_ASSET_BLOB_STORE.md#目录分类和更新)、[ADR 0033](adr/0033-shared-asset-on-demand-delivery.md) | 独立解析线程按版本保存建议与人工更正（含 `HarmonyOS` 人工平台与 `DELETE X-Expected-Version-Id`）；Web 已接入多维筛选、精确/建议切换、详情更正、原地换版、三页深页窗口与「用于任务」入口；自动识别保持建议层。 |
 | 共享资产版本、按需供给、消息、报告与项目包 | FR-ASSET-001 / FR-ASSET-003 / FR-CANVAS-004 / FR-CTRL-001 / FR-CTRL-004 / FR-RPT-001 / FR-RPT-002 / FR-XFER-001 至 003 / NFR-SEC-001 / CON-009，05 / 06 / 08 / 09 / 10，[ADR 0032](adr/0032-shared-asset-version-references.md)、[ADR 0033](adr/0033-shared-asset-on-demand-delivery.md)、[复查与迁移](../SHARED_ASSET_BLOB_STORE.md#按原消息查阅附件1649) | 按 Job 冻结候选上限与可选 `shared_asset_inputs[]`，运行中经 `list_shared_assets` / `request_shared_asset` 与 `job_attempt_effects` 按需发布至双运行时 `published/` 只读子树；报告引用须核对已确认交付证据；消息与报告各自固定版本，项目包保留来源，打开原件时重新判权。 |
-| OpenSandbox 与安全资源 | IR-001 / IR-003；06 / 07 / 10；[SDK 与资源](../OPENSANDBOX_1_2_UPGRADE.md)、[设备](../DEVICE_ACCESS.md)、[共享资产](../SHARED_ASSET_BLOB_STORE.md) | 资源 init、鉴权和创建熔断分开；只读探活先于凭据写入，未知写入不重试。 |
+| OpenSandbox 与安全资源 | IR-001 / IR-003；06 / 07 / 10；[SDK 与资源](../OPENSANDBOX_1_2_UPGRADE.md)、[设备](../DEVICE_ACCESS.md)、[共享资产](../SHARED_ASSET_BLOB_STORE.md) | 资源 init、鉴权和创建熔断分开；只读探活先于凭据写入，未知写入不重试；支持一次性沙箱受控 `MITM_CA_STABILIZE_WINDOW=0`、默认关闭的无凭据纯净预热池（借出即焚，#1791）、确定性只读共享资产 CAS 卷与内存 USTAR tar 上传原语（#1797）。 |
 | 全局 Git Skill 源 | IR-007 / FR-CAP-003 / FR-KNOW-002；[候选数据](08-data-architecture.md#skill-源已批准目录与候选960)、[审批接口](09-interface-specs.md#全局-skill-源候选审批960) | 官方发行目录自动发布。第三方沿用精确候选审批。旧 Job 保留冻结版本。 |
-| 项目 Memory / Skill | FR-KNOW-001 / FR-KNOW-002；06 / 08 / 09 / 10；[项目知识](../PROJECT_KNOWLEDGE.md) | 显式沉淀、人类维护、软件版本过滤、按版本反馈及可恢复下架。旧采集和批量整理退役，`backfill` 只读历史；[ADR 0023](adr/0023-project-knowledge-collection.md)和 [ADR 0024](adr/0024-project-knowledge-batching-admission.md)记录历史批量路径。 |
+| 项目 Memory / Skill | FR-KNOW-001 / FR-KNOW-002；06 / 08 / 09 / 10；[项目知识](../PROJECT_KNOWLEDGE.md) | 显式沉淀（短标签拆分）、中英文分词检索、同项目有界目录摘要（跨项目零 CAS 读隔离）、Hub 首轮复用基线（#1790 / #1793）、人类维护、软件版本过滤、按版本反馈及可恢复下架。旧采集和批量整理退役，`backfill` 只读历史；[ADR 0023](adr/0023-project-knowledge-collection.md)和 [ADR 0024](adr/0024-project-knowledge-batching-admission.md)记录历史批量路径。 |
 | 可信目标与评审 | FR-TASK-006 / FR-TASK-007 / FR-FIND-008；[目标授权](adr/0011-trusted-target-authorization.md)、[任务下发](../TASK_DISPATCH_ACCEPTANCE.md)、[程序资格](../PROGRAM_ELIGIBILITY.md) | 只读 authority、目标 grant、技术 Verify 与提交资格互不替代。 |
 | Plan v2 与覆盖前沿 | FR-CAP-006 / FR-HUB-002 / FR-HUB-003 / FR-HUB-004 / FR-HUB-005 / FR-CANVAS-005；[ADR 0012](adr/0012-plan-v2-execution.md)、[ADR 0029](adr/0029-coverage-frontier-and-convergence-mode.md)、[ADR 0030](adr/0030-plan-v2-autonomous-dag-and-attestation-gate.md)、[Plan 专题](../PLAN_GAP_PROJECTION.md) | 目标 CAS 与内核默认预算自主 DAG、独立 `require_operator_attestation` 签收门、原累计预算、依赖、完成门与 Canvas 级定列覆盖前沿（不替代 Verify 与 goal_review）；旧写入契约仅作历史。 |
 | Finding 去重与强关系 | FR-RSCH-001 / FR-FIND-007 / FR-FIND-009；[研究](../PROJECT_FINDING_RESEARCH.md)、[去重策略](../../apps/scheduler/src/domains/finding-research/policy.ts)、[ADR 0014](adr/0014-operator-finding-identity.md) | 去重按项目，画布只返回本画布成员使用的组；CJK 文本零交集不合并。技术验证、处置及公开强关系质量独立。 |
 | 技术验证、形式化门禁与人工处置 | FR-VERIFY-005 / FR-VERIFY-007 / FR-WEB-003 / FR-FACT-003；[人工确认漏洞](09-interface-specs.md#人工确认漏洞存在1264)、[Vulnology 运行基线](07-deployment-view.md#scheduler-内置-vulnology-运行基线1581)、[证据追踪](../EVIDENCE_TRACE.md) | 人工 `confirmed_vuln` 不改 Verify；Vulnology 默认观察模式且不阻塞主执行；按权限读取逐次处置和对应证据。 |
 | 项目列表日期筛选 | FR-WEB-005，[时间口径](09-interface-specs.md#项目列表日期筛选1747) | 任务按创建、报告按生成、风险按首次发现时间查询。 |
-| 任务报告 | FR-RPT-001；08 / 09；[报告读者口径](09-interface-specs.md#任务总报告的读者口径125012512026-11-24) | 报告基于冻结输入；可信结果与审计投影全部在不可信正文之前。 |
+| 任务报告 | FR-RPT-001；08 / 09；[报告读者口径](09-interface-specs.md#任务总报告的读者口径125012512026-11-24) | 报告基于冻结输入（单项 `finding_report` 默认走免 LLM 沙箱确定性直出快速路径，#1796）；可信结果与审计投影全部在不可信正文之前。 |
 | 项目目标自动补位与交付摘要 | FR-TASK-009；08 / 09；[ADR 0034](adr/0034-project-goal-autodispatch.md)、[专题文档](../DELIVERY_AUTOMATION.md) | 零手工规则的单项目目标驱动自动补位（10 态槽位、`goal_dispatcher` 受治理控制面、项目目标条与内联任务数量）及 Phase 2 只读基线核对摘要；旧手工规则整套退役。 |
 | 工程验收、风险与发布 | 11 / 12；[仓库规则](../../AGENTS.md)、[发布证据](../RELEASE_RUNTIME_IMAGES.md)、[CI 成本](../CI_COST_ACCEPTANCE_992.md) | 最终 SHA 的工程检查、独立质量、实机和发行分别留证。 |
 

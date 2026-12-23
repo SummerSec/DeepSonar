@@ -1,7 +1,7 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2026-12-23
+> 同步日期：2026-12-24
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -105,7 +105,7 @@ Hub/Report follow-on admission 在 savepoint 内处理该拒绝：回滚本批�
 
 ### 有界读取和语义事件
 
-真实执行器按 `hub`、`agent`、`verify`、`report` scope 构造各自的服务端图快照：全部角色（`hub`、`role`、`audit`、`verify`、`report`、`goal_dispatcher`）统一采用静态协议/控制引导置顶、动态画布 YAML/触发上下文/续接输入置底的前缀稳定拼装（[`prompt-prefix-stability.ts`](../../apps/scheduler/src/prompt-prefix-stability.ts)、[`role-prompt-prefix.ts`](../../apps/scheduler/src/role-prompt-prefix.ts)），`hub` 与 `agent` 作用域同步投影活跃 `workspace_snapshots` 与 `coverage_frontier` 只读摘要（`verify` 与 `report` 作用域零查询短路以守护盲审边界，见 [`graph-context-projections.ts`](../../apps/scheduler/src/graph-context-projections.ts)），并要求在增量到达后调用 `graph_query(overview)` 或携带已知 `canvas_revision` 调用 `graph_query(delta)` 只读增量新息；Worker/Verify/Report 使用各自的任务快照与证据输入。初始 L0/overview 仅提供有界 handle；`graph_query(kind=plan_objective)` 为独立的 Job-scoped 纯只读读取，返回 `items[0]` 持久化 objective tuple 或无持久化目标时的内核确定性派生默认 tuple（损坏键与历史 v1 仍拒绝），不提供 selectors、cross-scope 或 wholeGraph，预算或 input hash 不满足时明确失败且不写入部分 Plan 读取证明。单任务按轮次输入上下文增长与缓存命中趋势由既有 Gateway `job_usage_ledger` 只读聚合（[`context-cache-trend.ts`](../../apps/scheduler/src/domains/dashboard/context-cache-trend.ts)），不新建第二套账本。
+真实执行器按 `hub`、`agent`、`verify`、`report` scope 构造各自的服务端图快照：全部角色（`hub`、`role`、`audit`、`verify`、`report`、`goal_dispatcher`）统一采用静态协议/控制引导置顶、动态画布 YAML/触发上下文/续接输入置底的前缀稳定拼装（[`prompt-prefix-stability.ts`](../../apps/scheduler/src/prompt-prefix-stability.ts)、[`role-prompt-prefix.ts`](../../apps/scheduler/src/role-prompt-prefix.ts)），`hub` 与 `agent` 作用域同步投影活跃 `workspace_snapshots` 与 `coverage_frontier` 只读摘要（`verify` 与 `report` 作用域零查询短路，`review` 独立复核角色经 `assertWorkspaceSnapshotAllowedForRole` 严格过滤不可见快照且 [`canvas-updates.ts`](../../apps/scheduler/src/canvas-updates.ts) 排除 `review`/`verify`/`system` 接收 maker `finding` 广播以守护盲审边界，见 [`graph-context-projections.ts`](../../apps/scheduler/src/graph-context-projections.ts)），并要求在增量到达后调用 `graph_query(overview)` 或携带已知 `canvas_revision` 调用 `graph_query(delta)` 只读增量新息；Worker/Verify/Report 使用各自的任务快照与证据输入。初始 L0/overview 仅提供有界 handle；`graph_query(kind=plan_objective)` 为独立的 Job-scoped 纯只读读取，返回 `items[0]` 持久化 objective tuple 或无持久化目标时的内核确定性派生默认 tuple（损坏键与历史 v1 仍拒绝），不提供 selectors、cross-scope 或 wholeGraph，预算或 input hash 不满足时明确失败且不写入部分 Plan 读取证明。单任务按轮次输入上下文增长与缓存命中趋势由既有 Gateway `job_usage_ledger` 只读聚合（[`context-cache-trend.ts`](../../apps/scheduler/src/domains/dashboard/context-cache-trend.ts)），不新建第二套账本。
 
 所有 `graph_query` 均受 kind、引用、脱敏和单次投影硬上限约束；累计字节/调用额度默认不限，仅在显式配置正整数时生效：
 
