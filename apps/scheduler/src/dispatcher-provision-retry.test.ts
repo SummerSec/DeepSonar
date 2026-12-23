@@ -261,4 +261,21 @@ test("dispatcher failure path destroys observed sandbox before failExecution and
     failPath.indexOf("finishObservedRuntimeCleanupInTx") < failPath.indexOf("advancePlanTaskAfterTerminalJob"),
     "agent_run 结算必须在推进 Plan 之前完成，避免误判 unknown_external_effect",
   );
+  // pre-launch 失败仅在 agentRunExternalStarted=false 且持活动执行锁时结清 agent_run 为 never_started
+  assert.match(failPath, /if \(!nativeStatus && !agentRunExternalStarted && agentRunEffectId && attemptId\)/);
+  assert.ok(
+    failPath.indexOf("lockActiveExecution(tx, jobId, attemptId)") < failPath.indexOf("settleUnstartedAgentRunEffect(tx, attemptId, agentRunEffectId, msg)"),
+    "结算未启动 agent_run 前必须校验并锁定活动执行所有权",
+  );
+  assert.ok(
+    failPath.indexOf("settleUnstartedAgentRunEffect(tx, attemptId, agentRunEffectId, msg)") < failPath.indexOf("txLifecycle.failExecution"),
+    "未启动 agent_run 必须在 failExecution 统一标 unknown 之前结清",
+  );
+  // executeReal 必须在接触外部沙箱宿主（runner.ensureHost）之前拉起外部执行围栏
+  const executor = readFileSync(new URL("./executor-real.ts", import.meta.url), "utf8");
+  assert.ok(
+    executor.indexOf("options?.onExternalStart?.()") > 0
+      && executor.indexOf("options?.onExternalStart?.()") < executor.indexOf("runner.ensureHost("),
+    "onExternalStart 必须在 runner.ensureHost 之前触发，防止已接触沙箱的失败误标 never_started",
+  );
 });

@@ -10,10 +10,12 @@ import {
   EnterIdleSleepPayload,
   GOAL_DISPATCHER_PLATFORM_TOOLS,
   PatchProjectGoalStateBodySchema,
+  PlatformToolName,
   ProposeNextTasksPayload,
   PutProjectGoalBodySchema,
   allowedPlatformTools,
 } from "@deepsonar/shared-types";
+import { onGoalDispatcherJobTerminal } from "./terminal.js";
 import {
   MAX_CONSECUTIVE_NO_PROGRESS,
   clampMaxDispatchPerWake,
@@ -414,4 +416,140 @@ test("ADR-0034 无画布 goal_dispatcher 网络策略 fail-closed 冻结为禁�
     ),
     /Chrome runtime deepsonar-chrome-test requires canvas network_policy\.allow_egress=true/,
   );
+});
+
+test("ADR-0034 异常终态闭环：onGoalDispatcherJobTerminal 补读 payload、行锁去重并接通全部非 finalize 终态路径", async () => {
+  // 1. 行为验证：调用方只传 { id }（如 cancelJob 返回行缺 payload_json）时自动从 jobs 回读，
+  //    写入 failed 决策、递增 consecutive_no_progress，缺失 state_fingerprint 回退非空 'unknown'，且二次重入幂等。
+  const insertedDecisions: Array<Record<string, unknown>> = [];
+  const emittedNotifications: Array<{ channel: unknown; payload: string }> = [];
+  let noProgress = 0;
+  let currentRoundRevision = 2;
+  let lockedRoundForUpdate = false;
+  const fakeTx = (async (parts: TemplateStringsArray, ...values: unknown[]) => {
+    const query = parts.join("?").replace(/\s+/gu, " ").trim();
+    if (query.startsWith("SELECT project_id::text AS project_id, payload_json FROM jobs")) {
+      const jobId = String(values[0]);
+      return [{
+        project_id: "11111111-1111-4111-8111-111111111111",
+        payload_json: {
+          goal_round_id: "22222222-2222-4222-8222-222222222222",
+          goal_revision: jobId === "44444444-4444-4444-8444-444444444444" ? 1 : 2,
+          trigger_signal: "project_idle",
+          trigger_canvas_id: null,
+          // 刻意省略 state_fingerprint，验证 NOT NULL 列不会因 null 抛错
+        },
+      }];
+    }
+    if (query.startsWith("SELECT id::text AS id, reason_code FROM project_autodispatch_decisions")) {
+      const jobId = String(values[0]);
+      const found = insertedDecisions.find((d) => String(d.decision_job_id) === jobId);
+      return found ? [{ id: "dec-1", reason_code: String(found.reason_code) }] : [];
+    }
+    if (query.startsWith("SELECT id::text AS id, revision, status, autopilot_enabled FROM project_goal_rounds")) {
+      if (query.includes("FOR UPDATE")) lockedRoundForUpdate = true;
+      return [{
+        id: "22222222-2222-4222-8222-222222222222",
+        revision: currentRoundRevision,
+        status: "active",
+        autopilot_enabled: true,
+      }];
+    }
+    if (query.startsWith("INSERT INTO project_autodispatch_decisions")) {
+      insertedDecisions.push({
+        project_id: values[0],
+        goal_round_id: values[1],
+        goal_revision: values[2],
+        trigger_signal: values[3],
+        trigger_canvas_id: values[4],
+        decision_job_id: values[5],
+        outcome: values[6],
+        reason_code: values[7],
+        reason_detail: values[8],
+        state_fingerprint: values[9],
+      });
+      return [];
+    }
+    if (query.startsWith("UPDATE project_goal_rounds SET consecutive_no_progress")) {
+      noProgress += 1;
+      return [];
+    }
+    if (query === "SAVEPOINT goal_autopilot_notify" || query === "RELEASE SAVEPOINT goal_autopilot_notify") {
+      return [];
+    }
+    if (query.startsWith("SELECT pg_notify(")) {
+      emittedNotifications.push({ channel: values[0], payload: String(values[1]) });
+      return [];
+    }
+    throw new Error(`unexpected query in onGoalDispatcherJobTerminal test: ${query}`);
+  }) as never;
+
+  await onGoalDispatcherJobTerminal(
+    fakeTx,
+    { id: "33333333-3333-4333-8333-333333333333" },
+    "failed",
+    "FROZEN_FINDING_PROTOCOL_MISSING",
+  );
+  assert.equal(lockedRoundForUpdate, true, "写入失败决策前必须行锁目标轮次");
+  assert.equal(insertedDecisions.length, 1);
+  assert.equal(insertedDecisions[0]!.outcome, "failed");
+  assert.equal(insertedDecisions[0]!.reason_code, "dispatcher_job_failed");
+  assert.equal(insertedDecisions[0]!.state_fingerprint, "unknown");
+  assert.match(String(insertedDecisions[0]!.reason_detail), /FROZEN_FINDING_PROTOCOL_MISSING/);
+  assert.equal(noProgress, 1);
+
+  // 重复终态回调（如 cancel 与 dispatcher 竞争）不得重复插入决策或二次递增无进展计数
+  await onGoalDispatcherJobTerminal(
+    fakeTx,
+    { id: "33333333-3333-4333-8333-333333333333" },
+    "cancelled",
+    "cancelled",
+  );
+  assert.equal(insertedDecisions.length, 1);
+  assert.equal(noProgress, 1);
+
+  // 同轮修改目标递增 revision 后，旧版在途任务超时/失败保留 stale_goal_revision 记录、唤醒新目标，且不得污染新版无进展计数
+  currentRoundRevision = 2;
+  noProgress = 0;
+  await onGoalDispatcherJobTerminal(
+    fakeTx,
+    { id: "44444444-4444-4444-8444-444444444444" },
+    "timeout",
+    "reaper_timeout",
+  );
+  assert.equal(insertedDecisions.length, 2);
+  assert.equal(insertedDecisions[1]!.goal_revision, 1);
+  assert.equal(insertedDecisions[1]!.outcome, "skipped_no_change");
+  assert.equal(insertedDecisions[1]!.reason_code, "stale_goal_revision");
+  assert.match(String(insertedDecisions[1]!.reason_detail), /reaper_timeout/);
+  assert.equal(noProgress, 0, "旧修订终态不得计入新版无进展计数");
+  assert.equal(emittedNotifications.length, 1);
+  assert.equal(JSON.parse(emittedNotifications[0]!.payload).signal, "goal_updated");
+
+  // 旧版重复终态回调保持幂等，不重复记账也不增加计数
+  await onGoalDispatcherJobTerminal(
+    fakeTx,
+    { id: "44444444-4444-4444-8444-444444444444" },
+    "timeout",
+    "reaper_timeout",
+  );
+  assert.equal(insertedDecisions.length, 2);
+  assert.equal(noProgress, 0);
+
+  // 2. 接线防线：全部非 finalize 终态路径均已接入 onGoalDispatcherJobTerminal
+  const schedulerRoot = path.resolve(HERE, "../..");
+  for (const rel of [
+    "dispatcher.ts",
+    "reaper.ts",
+    "reconcile.ts",
+    "core.ts",
+    "domains/job-control/recovery.ts",
+  ]) {
+    const src = readFileSync(path.join(schedulerRoot, rel), "utf8");
+    assert.match(src, /onGoalDispatcherJobTerminal\(/, `${rel} 必须接入 onGoalDispatcherJobTerminal`);
+  }
+
+  // 3. PlatformToolName 枚举不得存在重复工具名
+  const uniqueTools = new Set(PlatformToolName.options);
+  assert.equal(uniqueTools.size, PlatformToolName.options.length, "PlatformToolName 枚举不得包含重复工具名");
 });

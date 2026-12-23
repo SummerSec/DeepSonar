@@ -1705,8 +1705,6 @@ export const PlatformToolName = z.enum([
   "upsert_coverage_items",
   "publish_shared_asset",
   "publish_workspace_snapshot",
-  "propose_next_tasks",
-  "enter_idle_sleep",
   "ack_human_message",
 ]);
 export type PlatformToolName = z.infer<typeof PlatformToolName>;
