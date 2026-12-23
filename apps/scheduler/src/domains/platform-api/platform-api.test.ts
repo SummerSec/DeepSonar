@@ -6,10 +6,20 @@ import type { sql } from "../../db.js";
 import { isActiveInflightPendingEffect } from "../job-attempt/active-inflight-effect.js";
 import { completionInputDigest, completionReceiptId } from "../event-ingestion/completion-receipt.js";
 import {
+  AGENT_OPERATION_NEXT_ACTION_NOTES,
+  attachAgentResponseNote,
+  buildAgentOperationNote,
+  buildCapabilitiesNote,
+  buildControlErrorNote,
+  buildOpenApiNote,
+  buildOperationContractNote,
+} from "./agent-note.js";
+import {
   buildCapabilitiesProjection,
   buildPlatformOpenApiDocument,
   getPlatformOperation,
   PLATFORM_CONTROL_ROUTE_PATHS,
+  PLATFORM_OPERATION_IDS,
 } from "./operations.js";
 import {
   readCompletionExecutionState,
@@ -813,4 +823,115 @@ test("#1753 invokeDurableCompletion runs commit for concurrent active-attempt ga
   assert.deepEqual(deliveryFailed.res.body, deliveryFailed.expectedBody);
   assert.equal(deliveryFailed.commitCalls, 1);
   assert.equal((deliveryFailed.warnings[0]?.[1] as Record<string, unknown>)?.reason, "handler_delivery_failed");
+});
+
+test("#1774 全部 44 个 Agent 控制面 operation 与发现/错误接口都返回非空下一步 note，且不越权、不与 repair.next_action 冲突", () => {
+  const registeredIds = [...PLATFORM_OPERATION_IDS].sort();
+  const notedIds = Object.keys(AGENT_OPERATION_NEXT_ACTION_NOTES).sort();
+  assert.deepEqual(notedIds, registeredIds, "每个已注册的 Agent 控制面 operation 都必须定义下一步 note");
+
+  const capabilities = buildCapabilitiesProjection({
+    jobId: "00000000-0000-4000-8000-000000000001",
+    jobType: "verify_finding",
+    projectId: "00000000-0000-4000-8000-000000000002",
+    canvasId: null,
+    expiresAt: new Date("2030-01-01T00:00:00.000Z"),
+    operationIds: ["emit_progress", "mark_job_done"],
+  });
+  assert.match(capabilities.note, /input_schema/);
+  assert.match(capabilities.note, /verdict/);
+  assert.match(buildCapabilitiesNote([]), /未开放/);
+
+  const openApi = buildPlatformOpenApiDocument({
+    jobId: "00000000-0000-4000-8000-000000000001",
+    operationIds: ["emit_fact", "mark_job_done"],
+  });
+  assert.equal(openApi["x-deepsonar-note"], buildOpenApiNote(["emit_fact", "mark_job_done"]));
+  assert.match(String((openApi.info as Record<string, unknown>).description), /Idempotency-Key/);
+
+  const doneContractNote = buildOperationContractNote(
+    { operationId: "mark_job_done" },
+    { executionState: { allowed_actions: ["correct_proposal"], next_proposal_revision: 2 } },
+  );
+  assert.match(doneContractNote, /correct_proposal/);
+  assert.match(doneContractNote, /X-DeepSonar-Proposal-Revision: 2/);
+
+  for (const opId of registeredIds) {
+    const withAll = buildAgentOperationNote({
+      operationId: opId,
+      statusCode: 200,
+      body: { accepted: true, operation: opId, usage_ref: "11111111-1111-4111-8111-111111111111" },
+      allowedOperationIds: registeredIds,
+    });
+    assert.equal(typeof withAll, "string");
+    assert.ok(withAll.trim().length > 0, `${opId} 必须返回非空 note`);
+
+    const withSelfOnly = buildAgentOperationNote({
+      operationId: opId,
+      statusCode: 200,
+      body: { accepted: true, operation: opId, usage_ref: "11111111-1111-4111-8111-111111111111" },
+      allowedOperationIds: [opId],
+    });
+    assert.ok(withSelfOnly.trim().length > 0, `${opId} 仅授权自身时也必须返回非空 note`);
+  }
+
+  // 权限收窄不诱导未授权操作
+  const readNoFeedback = buildAgentOperationNote({
+    operationId: "read_project_knowledge",
+    statusCode: 200,
+    body: { accepted: true, usage_ref: "11111111-1111-4111-8111-111111111111" },
+    allowedOperationIds: ["read_project_knowledge"],
+  });
+  assert.match(readNoFeedback, /无需提交 record_knowledge_feedback/);
+
+  const listAssetsNoRequest = buildAgentOperationNote({
+    operationId: "list_shared_assets",
+    statusCode: 200,
+    body: { accepted: true, can_request_assets: false },
+    allowedOperationIds: ["list_shared_assets"],
+  });
+  assert.match(listAssetsNoRequest, /未授权按需补取/);
+
+  // 状态感知分支：graph_query、request_shared_asset、emit_finding、mark_job_done
+  assert.match(
+    buildAgentOperationNote({ operationId: "graph_query", statusCode: 200, body: { resync_required: true }, allowedOperationIds: ["graph_query"] }),
+    /overview/,
+  );
+  assert.match(
+    buildAgentOperationNote({ operationId: "graph_query", statusCode: 200, body: { has_more: true }, allowedOperationIds: ["graph_query"] }),
+    /next_cursor/,
+  );
+  assert.match(
+    buildAgentOperationNote({ operationId: "request_shared_asset", statusCode: 200, body: { status: "unknown" }, allowedOperationIds: ["request_shared_asset"] }),
+    /严禁换新 Idempotency-Key 自动重放/,
+  );
+  assert.match(
+    buildAgentOperationNote({ operationId: "emit_finding", statusCode: 200, body: { duplicate_candidates: [{ id: "dup" }] }, allowedOperationIds: ["emit_finding", "mark_job_done"] }),
+    /duplicate_candidates/,
+  );
+  assert.match(
+    buildAgentOperationNote({ operationId: "mark_job_done", statusCode: 200, body: { receipt_status: "persisted_deferred" }, allowedOperationIds: ["mark_job_done"] }),
+    /不等于 Job 已成功/,
+  );
+
+  // 4xx/5xx 含 repair.next_action 时直接复用，确保单一真相
+  const repairText = "先读取当前状态并修正 summary 后用新 Idempotency-Key 重提。";
+  assert.equal(
+    buildAgentOperationNote({
+      operationId: "mark_job_done",
+      statusCode: 422,
+      body: { accepted: false, error_code: "invalid_done", repair: { next_action: repairText } },
+      allowedOperationIds: ["mark_job_done"],
+    }),
+    repairText,
+  );
+  assert.match(buildControlErrorNote("CAPABILITY_TOKEN_REQUIRED", 401), /DEEPSONAR_CONTROL_TOKEN_FILE/);
+  assert.match(buildControlErrorNote("OPERATION_NOT_ALLOWED", 403), /capabilities_list/);
+
+  // attachAgentResponseNote 不覆盖既有非空 note，且不原地修改原对象
+  const original = { accepted: true };
+  const attached = attachAgentResponseNote(original, "继续任务");
+  assert.equal("note" in original, false);
+  assert.equal((attached as Record<string, unknown>).note, "继续任务");
+  assert.equal(attachAgentResponseNote({ accepted: true, note: "已有说明" }, "不应覆盖").note, "已有说明");
 });

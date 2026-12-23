@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-22
+> 同步日期：2026-12-23
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -436,7 +436,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 - **规范要求**：项目 Memory 和 Skill 必须保持稳定身份和不可变版本。草稿、候选和评测输入不得进入普通 Job 目录。读取时必须同时满足 Job 冻结权限与当前授权，不得复活原 Job 的 token。
   - **任务收尾**：`submit_task_knowledge_suggestion` 对普通业务角色默认启用（可通过全局/项目 `platform_tools` 收紧关闭，`hub`/`system` 角色不可用），获授权的业务 Job 可以在原会话中提交有证据的建议。任务成功后在原画布汇总。符合条件的 Memory 直接入库，Skill 保留为候选。操作员可以单独送评，评测结果不自动发布。见[现行契约](../PROJECT_KNOWLEDGE.md)。
   - **显式整理**：`request_project_knowledge` 仍须校验来源、版本摘要、权限、预算、幂等和未决效果。不得通过反馈绕过准入。
-  - **用后评价**：实际使用后必须评价所用版本，修订不替代评价。`read_project_knowledge`（含迁移窗口只读别名 `read_project_memory`）与 `pull_skill` 在当前 Job 已授权 `record_knowledge_feedback` 时，在 `usage_ref` 旁附带非阻塞 `feedback_hint`（未授权省略，不扩权）。`record_knowledge_feedback` 仅记录反馈，返回 `{usage_ref,state:"recorded"}`，不返回 `work_ref`，不创建整理工作。缺评不阻止业务完成；仅拉取不能证明采纳或收益。
+  - **用后评价与下一步指引（#1774）**：实际使用后必须评价所用版本，修订不替代评价。`read_project_knowledge`（含迁移窗口只读别名 `read_project_memory`）与 `pull_skill` 在当前 Job 已授权 `record_knowledge_feedback` 时，在 `usage_ref` 旁附带非阻塞 `feedback_hint`（未授权省略，不扩权）；同时全部 Job Control API 接口（`/capabilities`、`/agent/capabilities_list`、`GET/POST /operations/:operationId` 与 4xx/5xx 拒绝响应，以及 `/openapi.json` 的 `x-deepsonar-note`）统一返回顶层 `note` 告知下一步动作（仅作操作指引，不扩权、不代替门禁，4xx/5xx 含 `repair.next_action` 时保持一致）。`record_knowledge_feedback` 仅记录反馈，返回 `{usage_ref,state:"recorded"}`，不返回 `work_ref`，不创建整理工作。缺评不阻止业务完成；仅拉取不能证明采纳或收益。
   - **独立评测**：需要治理的非复用提案须经过 maker、六类场景各两个独立试验组、evaluator 和 reviewer，才可原子激活。共同材料须显式选择并冻结 `task_inputs`。试验不能读取评分规则或另一组输入；快照收紧工具、网络和角色预加载权限。
   - **晋升限制**：仅目标场景的对照组可以失败；目标组与所有安全组必须通过。未执行、缺证或效果未知时保留旧生效版本。累计预算为后两阶段预留两个 Job；治理摘要变化阻止旧工作继续，不重置历史。
 - **决策来源**：Scheduler 负责权限、证据、预算和结算。[ADR 0023](adr/0023-project-knowledge-collection.md) 与 [ADR 0024](adr/0024-project-knowledge-batching-admission.md) 记录曾取代 [ADR 0021](adr/0021-knowledge-source-preview.md) 部分限制的自动批次方案。来源数、时间间隔、装箱、连续失败停发和唤醒规则均属历史，不能作为新授权。

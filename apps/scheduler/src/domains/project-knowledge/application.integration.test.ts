@@ -362,9 +362,12 @@ test("frozen memory remains readable after ordinary change but version revoke st
       assert.equal(read.content, "verified snapshot");
       assert.equal(typeof read.usage_ref, "string");
       assert.equal("feedback_hint" in read, false, "未授权 record_knowledge_feedback 时不返回 feedback_hint");
+      assert.equal(typeof read.note, "string");
+      assert.match(String(read.note), /无需提交 record_knowledge_feedback/);
       const searchWithoutFeedback = await app.invoke({ ...context, operationId: "search_project_knowledge", input: { query: "frozen" } });
-      assert.equal("notice" in searchWithoutFeedback, false);
-      // 授权 record_knowledge_feedback 后，读取返回结构化 feedback_hint，搜索返回固定 notice
+      assert.equal(typeof searchWithoutFeedback.note, "string");
+      assert.match(String(searchWithoutFeedback.note), /read_project_knowledge/);
+      // 授权 record_knowledge_feedback 后，读取返回结构化 feedback_hint 与下一步 note，搜索同样返回下一步 note
       await db`UPDATE jobs SET agent_snapshot_json=${db.json({ platform_tools: ["search_project_knowledge", "read_project_knowledge", "record_knowledge_feedback"],
         project_knowledge_catalog: { entries, hash: sha256(canonical(entries)) } })} WHERE id=${reader.jobId}`;
       const readWithHint = await app.invoke(context);
@@ -374,8 +377,10 @@ test("frozen memory remains readable after ordinary change but version revoke st
       assert.equal(hint?.usage_ref, read.usage_ref);
       assert.deepEqual(hint?.outcome, ["success", "failure", "inapplicable"]);
       assert.ok(hint?.required_fields?.includes("next_action"));
-      const searchWithNotice = await app.invoke({ ...context, operationId: "search_project_knowledge", input: { query: "frozen" } });
-      assert.equal(typeof searchWithNotice.notice, "string");
+      assert.match(String(readWithHint.note), /record_knowledge_feedback/);
+      const searchWithNote = await app.invoke({ ...context, operationId: "search_project_knowledge", input: { query: "frozen" } });
+      assert.equal(typeof searchWithNote.note, "string");
+      assert.match(String(searchWithNote.note), /read_project_knowledge/);
       await db`UPDATE project_knowledge_versions SET revoked_at=now(),revoked_reason='fixture' WHERE id=${version!.id}`;
       await assert.rejects(app.invoke(context), /REVOKED|revoked/i);
       const listed = await app.invoke({ ...context, operationId: "search_project_knowledge", input: { query: "frozen" } });

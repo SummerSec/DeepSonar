@@ -92,6 +92,8 @@ test("real runtime rejects an unfrozen REA fixture and accepts its persisted sou
         job_skill_catalog: await freezeJobSkillCatalog(db as never, job.projectId),
         project_knowledge_catalog: await freezeProjectKnowledgeCatalog(db, job.projectId) } as never)} WHERE id=${job.jobId}`;
       const result = await runtime(search);
+      assert.equal(typeof result!.note, "string");
+      assert.match(String(result!.note), /pull_skill/);
       const entry = (result!.skills as Array<{ selector: string; content_hash: string; name: string }>).find((item) => item.name === "deepsonar-rea-cli");
       assert.ok(entry);
       const pulled = await runtime({ ...context, operationId: "pull_skill",
@@ -99,12 +101,14 @@ test("real runtime rejects an unfrozen REA fixture and accepts its persisted sou
       assert.equal(pulled!.accepted, true);
       assert.equal(typeof pulled!.usage_ref, "string");
       assert.equal("feedback_hint" in pulled!, false);
+      assert.equal(typeof pulled!.note, "string");
       await db`UPDATE jobs SET agent_snapshot_json=${db.json({ platform_tools: ["search_skills", "pull_skill", "record_knowledge_feedback"],
         job_skill_catalog: await freezeJobSkillCatalog(db as never, job.projectId),
         project_knowledge_catalog: await freezeProjectKnowledgeCatalog(db, job.projectId) } as never)} WHERE id=${job.jobId}`;
       const pulledWithHint = await runtime({ ...context, operationId: "pull_skill",
         input: { selector: entry.selector, expected_content_hash: entry.content_hash } });
       assert.equal((pulledWithHint!.feedback_hint as { usage_ref?: string } | undefined)?.usage_ref, pulled!.usage_ref);
+      assert.match(String(pulledWithHint!.note), /record_knowledge_feedback/);
     });
   } finally { setSharedAssetBlobStoreForTests(null); }
 });

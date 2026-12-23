@@ -80,6 +80,8 @@ if (!testDatabaseUrl) {
       const beforeRunning = await app.inject({ method: "GET", url: `${base}/agent/capabilities_list`, headers: auth });
       assert.equal(beforeRunning.statusCode, 409, beforeRunning.payload);
       assert.equal(beforeRunning.json().error_code, "CAPABILITY_JOB_NOT_ACTIVE");
+      assert.equal(typeof beforeRunning.json().note, "string");
+      assert.ok(beforeRunning.json().note.length > 0);
       await sql`UPDATE jobs SET status = 'running', started_at = now() WHERE id = ${jobId}`;
       assert.equal(await activateProvisionedJobCapabilityTokens(jobId), 1);
       const { readTaskSuggestionFactRefs } = await import("../project-knowledge/runtime.js");
@@ -98,6 +100,8 @@ if (!testDatabaseUrl) {
       const capabilities = await app.inject({ method: "GET", url: `${base}/agent/capabilities_list`, headers: auth });
       assert.equal(capabilities.statusCode, 200, capabilities.payload);
       const projection = capabilities.json();
+      assert.equal(typeof projection.note, "string");
+      assert.ok(projection.note.length > 0);
       assert.deepEqual(projection.operation_ids, operations);
       assert.equal(projection.operations.length, operations.length);
       for (const operation of projection.operations) {
@@ -114,6 +118,8 @@ if (!testDatabaseUrl) {
       const auditOpenApi = await app.inject({ method: "GET", url: `${base}/openapi.json`, headers: auth });
       assert.equal(auditOpenApi.statusCode, 200, auditOpenApi.payload);
       const auditOpenApiBody = auditOpenApi.json();
+      assert.equal(typeof auditOpenApiBody["x-deepsonar-note"], "string");
+      assert.ok(auditOpenApiBody["x-deepsonar-note"].length > 0);
       const auditDoneOpenApiSchema = auditOpenApiBody.paths["/control/v1/jobs/{jobId}/operations/mark_job_done"].post.requestBody.content["application/json"].schema;
       assert.deepEqual(Object.keys(auditDoneOpenApiSchema.properties), ["summary"]);
       assert.deepEqual(Object.keys(auditOpenApiBody.components.schemas.mark_job_done.properties), ["summary"]);
@@ -121,6 +127,8 @@ if (!testDatabaseUrl) {
 
       const auditDoneDescribe = await app.inject({ method: "GET", url: `${base}/operations/mark_job_done`, headers: auth });
       assert.equal(auditDoneDescribe.statusCode, 200, auditDoneDescribe.payload);
+      assert.equal(typeof auditDoneDescribe.json().note, "string");
+      assert.ok(auditDoneDescribe.json().note.length > 0);
       assert.deepEqual(Object.keys(auditDoneDescribe.json().input_schema.properties), ["summary"]);
       assert.equal(auditDoneDescribe.json().input_schema.additionalProperties, false);
 
@@ -182,6 +190,7 @@ if (!testDatabaseUrl) {
       assert.equal(oversizedBody.repair.observed_shape.type, "string");
       assert.ok(oversizedBody.repair.observed_shape.utf8_bytes > 8192);
       assert.match(String(oversizedBody.repair.next_action), /Idempotency-Key/);
+      assert.equal(oversizedBody.note, oversizedBody.repair.next_action);
       assert.equal(JSON.stringify(oversizedBody).includes("界".repeat(8)), false);
       assert.equal(calls.length, 0, "oversized done must be rejected before the runtime handler");
       const [stillRunning] = await sql<{ status: string }[]>`SELECT status FROM jobs WHERE id = ${jobId}`;
@@ -236,6 +245,8 @@ if (!testDatabaseUrl) {
       await sql`INSERT INTO artifact_evidence(id,artifact_id,statement) VALUES(${evidenceId},${artifactId},'Published evidence')`;
       const submittedFact = await invoke("emit_fact", factKey, fact);
       assert.equal(submittedFact.statusCode, 200, submittedFact.payload);
+      assert.equal(typeof submittedFact.json().note, "string");
+      assert.match(submittedFact.json().note, /knowledge_source_refs|mark_job_done/);
       assert.deepEqual(submittedFact.json().knowledge_source_refs, [{ kind: "fact", ref: factId }, { kind: "evidence", ref: evidenceId }]);
       const replayedFact = await invoke("emit_fact", factKey, fact);
       assert.equal(replayedFact.statusCode, 200, replayedFact.payload);
@@ -562,6 +573,7 @@ if (!testDatabaseUrl) {
       assert.equal(crashBody.error_code, "HANDLER_FAILED");
       assert.equal(crashBody.retryable, false);
       assert.equal(crashBody.repair.category, "unknown_external_effect");
+      assert.equal(crashBody.note, crashBody.repair.next_action);
       assert.equal(crashRes.payload.includes("downstream-internal-secret-marker"), false);
 
       const receiptRes = await app.inject({
@@ -579,6 +591,7 @@ if (!testDatabaseUrl) {
       assert.match(String(receiptBody.repair.next_action), /不代表未产生外部效果/);
       assert.match(String(receiptBody.repair.next_action), /不要因 404 换新 Idempotency-Key 重放/);
       assert.match(String(receiptBody.repair.next_action), /画布.*不能证明/);
+      assert.equal(receiptBody.note, receiptBody.repair.next_action);
 
       // A later malformed request cannot clear the uncertainty of the original decision.
       const readsBeforeRejection = fileReads;
@@ -637,6 +650,8 @@ if (!testDatabaseUrl) {
       });
       assert.equal(denied.statusCode, 403, denied.payload);
       assert.equal(denied.json().error_code, "OPERATION_NOT_ALLOWED");
+      assert.equal(typeof denied.json().note, "string");
+      assert.ok(denied.json().note.length > 0);
 
       await sql`UPDATE jobs SET status = 'succeeded', finished_at = now() WHERE id = ${jobId}`;
       const terminal = await app.inject({ method: "GET", url: `${base}/capabilities`, headers: auth });

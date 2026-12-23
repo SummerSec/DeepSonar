@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { injectKnowledgePlatformSkills, PROJECT_KNOWLEDGE_GOVERNANCE_HASH, projectKnowledgeReuseHint } from "./platform-skills.js";
-import { buildKnowledgeFeedbackHint, canRecordKnowledgeFeedback, KNOWLEDGE_SEARCH_FEEDBACK_NOTICE } from "./feedback-hint.js";
+import { buildKnowledgeFeedbackHint, canRecordKnowledgeFeedback } from "./feedback-hint.js";
+import { buildKnowledgeReadNote, buildKnowledgeSearchNote, buildPullSkillNote, buildSkillCatalogNote } from "../platform-api/agent-note.js";
 import { canonical, sha256 } from "./types.js";
 
 test("platform discovery cannot be overridden and ordinary Jobs do not receive governance Skill", () => {
@@ -91,7 +92,10 @@ test("#1774 feedback_hint 仅在授权 record_knowledge_feedback 时返回，且
   assert.match(hint.note, /inapplicable/u);
   assert.match(hint.note, /never block task completion/u);
   assert.doesNotMatch(hint.note, /submit (an )?unknown|outcome unknown/u);
-  assert.match(KNOWLEDGE_SEARCH_FEEDBACK_NOTICE, /record_knowledge_feedback/u);
+  assert.match(buildKnowledgeSearchNote(["search_project_knowledge", "read_project_knowledge"]), /read_project_knowledge/u);
+  assert.match(buildSkillCatalogNote(["search_skills", "pull_skill"]), /pull_skill/u);
+  assert.match(buildKnowledgeReadNote(["read_project_knowledge", "record_knowledge_feedback"], true), /record_knowledge_feedback/u);
+  assert.match(buildPullSkillNote(["pull_skill", "record_knowledge_feedback"], true), /record_knowledge_feedback/u);
 
   const entries = [{ kind: "memory", title: "m" }, { kind: "skill", title: "s" }];
   const withFeedback = projectKnowledgeReuseHint({
