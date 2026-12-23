@@ -362,6 +362,7 @@ export function createHubOrchestrationApplication(
         SELECT 1 FROM jobs
         WHERE canvas_id = ${canvasId}
           AND id <> ${excludeJobId}
+          AND type <> 'report'
           AND status IN ('pending','claimed','provisioning','running','waiting_human')
         LIMIT 1`;
       return rows.length > 0;
@@ -369,6 +370,7 @@ export function createHubOrchestrationApplication(
     const rows = await tx`
       SELECT 1 FROM jobs
       WHERE canvas_id = ${canvasId}
+        AND type <> 'report'
         AND status IN ('pending','claimed','provisioning','running','waiting_human')
       LIMIT 1`;
     return rows.length > 0;
