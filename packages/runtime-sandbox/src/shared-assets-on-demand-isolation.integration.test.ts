@@ -35,9 +35,11 @@ import {
   SHARED_ASSETS_HOST_META_SUBDIR,
   SHARED_ASSETS_PUBLISHED_SUBDIR,
   SHARED_ASSETS_STAGING_SUBDIR,
+  SHARED_ASSETS_VOLUME_META_SCHEMA,
   assertDockerOnDemandContainerMount,
   assertDockerOnDemandVolumeOwnership,
   buildDockerOnDemandMountSpec,
+  claimFileNameFor,
   initializeOnDemandVolumeLayout,
   onDemandSharedAssetsVolumeName,
   publishFrozenAssetOnce,
@@ -662,6 +664,65 @@ test(
       assert.equal(reconciledAbsent.status, "not_visible");
       assert.equal(reconciledAbsent.reason, "target_absent");
       assert.equal(reconciledAbsent.autoReplayAllowed, false);
+
+      // 6. 真实 Docker 崩溃恢复顺序：卷里仅存在版本 A 的 claim -> 拒绝版本 B 且不留新 attempt -> A 可恢复发布
+      const crashRelPath = "project/crash-recovery/item.txt";
+      const crashVersionA = randomUUID();
+      const crashVersionB = randomUUID();
+      const crashClaimFile = claimFileNameFor(crashRelPath);
+      const crashClaimJson = JSON.stringify({
+        schema: SHARED_ASSETS_VOLUME_META_SCHEMA,
+        jobId,
+        volumeGeneration: generation,
+        versionId: crashVersionA,
+        relativePath: crashRelPath,
+        sha256,
+        byteLength: payload.byteLength,
+      });
+      await execFileP("docker", [
+        "run", "--pull=never", "--rm", "--network", "none",
+        "-v", `${preparedVolume!}:/assets`,
+        "--entrypoint", "/bin/sh",
+        DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
+        "-eu", "-c",
+        `mkdir -p /assets/${SHARED_ASSETS_HOST_META_SUBDIR}/claims && printf '%s\\n' "$1" > "/assets/${SHARED_ASSETS_HOST_META_SUBDIR}/claims/$2"`,
+        "seed",
+        crashClaimJson,
+        crashClaimFile,
+      ]);
+      await assert.rejects(
+        manager.publishOnDemand({
+          jobId,
+          attemptId,
+          generation,
+          allocationReceipt,
+          versionId: crashVersionB,
+          relativePath: crashRelPath,
+          expectedSha256: sha256,
+          expectedByteLength: payload.byteLength,
+          sourcePath,
+          verifyBeforePublish: () => ({ ok: true }),
+        }),
+        (err: unknown) => err instanceof OnDemandPublishError && err.code === "TARGET_VERSION_CONFLICT",
+      );
+      const recoveredReal = await manager.publishOnDemand({
+        jobId,
+        attemptId,
+        generation,
+        allocationReceipt,
+        versionId: crashVersionA,
+        relativePath: crashRelPath,
+        expectedSha256: sha256,
+        expectedByteLength: payload.byteLength,
+        sourcePath,
+        verifyBeforePublish: () => ({ ok: true }),
+      });
+      assert.equal(recoveredReal.status, "published");
+      assert.equal(recoveredReal.newlyPublished, true);
+      assert.equal(
+        await execGuest(guestId, `cat ${SHARED_ASSETS_MOUNT_PATH}/${crashRelPath}`),
+        "real-docker-helper-publish-on-demand-1773",
+      );
 
       await execFileP("docker", ["rm", "-f", guestId]);
       guestId = "";

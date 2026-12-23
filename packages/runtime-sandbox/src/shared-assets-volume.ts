@@ -697,12 +697,24 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
         if (allocationReceipt !== undefined) labels.push("--label", `${ALLOCATION_RECEIPT_LABEL}=${allocationReceipt}`);
         await this.executeDocker("image", "inspect", this.helperImage);
         await this.requireVolume(targetVolume, jobId, generation, allocationReceipt);
+        // 在 --cap-drop ALL 基础上仅授予单卷文件遍历/硬链接所需的最小能力：
+        // prepare()/docker cp 写入的 0700 目录在 Linux 上可能保留非 root 宿主 UID，
+        // 缺少 DAC_OVERRIDE/FOWNER 会使无权根进程遍历 0700 目录或在 fs.protected_hardlinks=1 下执行 ln 失败；
+        // 只读对账容器仅授予 DAC_READ_SEARCH 并配合内核级 :ro 挂载保持零写入。
+        const capabilityArgs = readOnly
+          ? ["--cap-drop", "ALL", "--cap-add", "DAC_READ_SEARCH"]
+          : ["--cap-drop", "ALL", "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER"];
+        const keepaliveCmd = opHelperKeepaliveCommand({
+          copyTimeoutMs: sharedAssetsCopyTimeoutMs(),
+          commandTimeoutMs: SHARED_ASSETS_DOCKER_COMMAND_TIMEOUT_MS,
+          readOnly,
+        });
         await this.executeDocker(
-          "create", "--pull=never", "--name", opName, ...labels, "--network", "none", "--cap-drop", "ALL",
+          "create", "--pull=never", "--name", opName, ...labels, "--network", "none", ...capabilityArgs,
           "--security-opt", "no-new-privileges", "--read-only",
           "-v", `${targetVolume}:/assets${readOnly ? ":ro" : ""}`,
           "--entrypoint", "/bin/sh",
-          this.helperImage, "-c", opHelperKeepaliveCommand(),
+          this.helperImage, "-c", keepaliveCmd,
         );
         const created = await this.inspectHelperByName(opName, jobId, generation, allocationReceipt);
         if (!created) throw new Error("shared assets op helper disappeared after create");

@@ -62,10 +62,36 @@ export interface IsolatedHelperRunner {
   removeOpHelperById: (containerId: string) => Promise<void>;
 }
 
-const HELPER_KEEPALIVE_CMD = "trap 'exit 0' TERM INT; sleep 300";
+/**
+ * 辅助容器兜底存活秒数：覆盖整次按需操作预算（最多 2 次 `docker cp` 拷贝超时 + 多段 `docker exec`
+ * 控制命令超时 + 60 秒裕量，下限 300 秒），防止合法慢拷贝在 `DEEPSONAR_ASSET_COPY_TIMEOUT_MS`
+ * 预算内完成时辅助容器先一步退出导致交付落入 `unknown`。
+ * 正常完成与异常路径均在 `finally` 立即 `docker rm -f`，残留容器由 `removeForJob` 清理。
+ */
+export function computeOpHelperKeepaliveSeconds(options: {
+  copyTimeoutMs: number;
+  commandTimeoutMs: number;
+  readOnly?: boolean;
+}): number {
+  const copyStages = options.readOnly ? 0 : 2;
+  const execStages = options.readOnly ? 2 : 6;
+  const totalMs = copyStages * options.copyTimeoutMs + execStages * options.commandTimeoutMs + 60_000;
+  return Math.max(300, Math.ceil(totalMs / 1_000));
+}
 
-export function opHelperKeepaliveCommand(): string {
-  return HELPER_KEEPALIVE_CMD;
+export function opHelperKeepaliveCommand(options?: {
+  copyTimeoutMs?: number;
+  commandTimeoutMs?: number;
+  readOnly?: boolean;
+}): string {
+  const seconds = options?.copyTimeoutMs !== undefined && options?.commandTimeoutMs !== undefined
+    ? computeOpHelperKeepaliveSeconds({
+        copyTimeoutMs: options.copyTimeoutMs,
+        commandTimeoutMs: options.commandTimeoutMs,
+        readOnly: options.readOnly,
+      })
+    : 300;
+  return `trap 'exit 0' TERM INT; sleep ${seconds}`;
 }
 
 export function buildOpHelperName(generation: string): string {
@@ -90,9 +116,9 @@ set -f
 is_real_dir() { [ ! -L "$1" ] && [ -d "$1" ]; }
 is_real_file() { [ ! -L "$1" ] && [ -f "$1" ]; }
 emit_b64_file() {
-  if [ -L "$2" ]; then printf 'ERR=VOLUME_LAYOUT_INVALID\\n'; exit 0; fi
+  if [ -L "$2" ]; then printf 'ERR=VOLUME_LAYOUT_INVALID\\nERR_DETAIL=meta_symlink\\n'; exit 0; fi
   if [ -e "$2" ]; then
-    if [ ! -f "$2" ]; then printf 'ERR=VOLUME_LAYOUT_INVALID\\n'; exit 0; fi
+    if [ ! -f "$2" ]; then printf 'ERR=VOLUME_LAYOUT_INVALID\\nERR_DETAIL=meta_not_file\\n'; exit 0; fi
     val=$(base64 "$2" | tr -d '\\r\\n')
     printf '%s=%s\\n' "$1" "$val"
   fi
@@ -104,14 +130,14 @@ emit_provenance() {
   emit_b64_file CLAIM_B64 "/assets/${DIR_HOST_META}/${DIR_CLAIMS}/$cf"
   emit_b64_file DELIVERED_B64 "/assets/${DIR_HOST_META}/${DIR_DELIVERED}/$df"
   adir="/assets/${DIR_HOST_META}/${DIR_ATTEMPTS}"
-  if [ -L "$adir" ]; then printf 'ERR=VOLUME_LAYOUT_INVALID\\n'; exit 0; fi
+  if [ -L "$adir" ]; then printf 'ERR=VOLUME_LAYOUT_INVALID\\nERR_DETAIL=attempts_symlink\\n'; exit 0; fi
   if [ -e "$adir" ]; then
-    if [ ! -d "$adir" ]; then printf 'ERR=VOLUME_LAYOUT_INVALID\\n'; exit 0; fi
+    if [ ! -d "$adir" ]; then printf 'ERR=VOLUME_LAYOUT_INVALID\\nERR_DETAIL=attempts_not_dir\\n'; exit 0; fi
     for f in $(ls -1 "$adir" 2>/dev/null | sort); do
       case "$f" in
         "\${th}--"*.json)
           fp="$adir/$f"
-          if [ -L "$fp" ] || [ ! -f "$fp" ]; then printf 'ERR=VOLUME_LAYOUT_INVALID\\n'; exit 0; fi
+          if [ -L "$fp" ] || [ ! -f "$fp" ]; then printf 'ERR=VOLUME_LAYOUT_INVALID\\nERR_DETAIL=attempt_entry_invalid\\n'; exit 0; fi
           val=$(base64 "$fp" | tr -d '\\r\\n')
           printf 'ATTEMPT_B64=%s\\n' "$val"
           ;;
@@ -119,19 +145,19 @@ emit_provenance() {
     done
   fi
 }
-if ! is_real_dir /assets; then printf 'ERR=VOLUME_LAYOUT_INVALID\\n'; exit 0; fi
-if ! is_real_dir "/assets/${DIR_PUBLISHED}"; then printf 'ERR=VOLUME_LAYOUT_INVALID\\n'; exit 0; fi
-if ! is_real_dir "/assets/${DIR_STAGING}"; then printf 'ERR=VOLUME_LAYOUT_INVALID\\n'; exit 0; fi
+if ! is_real_dir /assets; then printf 'ERR=VOLUME_LAYOUT_INVALID\\nERR_DETAIL=root_not_dir\\n'; exit 0; fi
+if ! is_real_dir "/assets/${DIR_PUBLISHED}"; then printf 'ERR=VOLUME_LAYOUT_INVALID\\nERR_DETAIL=published_not_dir\\n'; exit 0; fi
+if ! is_real_dir "/assets/${DIR_STAGING}"; then printf 'ERR=VOLUME_LAYOUT_INVALID\\nERR_DETAIL=staging_not_dir\\n'; exit 0; fi
 pub_dev=$(stat -c '%d' "/assets/${DIR_PUBLISHED}")
 pub_ino=$(stat -c '%i' "/assets/${DIR_PUBLISHED}")
 stg_dev=$(stat -c '%d' "/assets/${DIR_STAGING}")
 stg_ino=$(stat -c '%i' "/assets/${DIR_STAGING}")
-if [ "$pub_dev" != "$stg_dev" ] || [ "$pub_ino" = "$stg_ino" ]; then printf 'ERR=VOLUME_LAYOUT_INVALID\\n'; exit 0; fi
+if [ "$pub_dev" != "$stg_dev" ] || [ "$pub_ino" = "$stg_ino" ]; then printf 'ERR=VOLUME_LAYOUT_INVALID\\nERR_DETAIL=dev_or_ino_mismatch\\n'; exit 0; fi
 if [ -e "/assets/${DIR_PUBLISHED}/${DIR_FORBIDDEN_STAGING}" ] || [ -L "/assets/${DIR_PUBLISHED}/${DIR_FORBIDDEN_STAGING}" ]; then
   printf 'ERR=STAGING_INSIDE_GUEST_MOUNT\\n'; exit 0
 fi
 if [ -e "/assets/${DIR_HOST_META}" ] || [ -L "/assets/${DIR_HOST_META}" ]; then
-  if ! is_real_dir "/assets/${DIR_HOST_META}"; then printf 'ERR=VOLUME_LAYOUT_INVALID\\n'; exit 0; fi
+  if ! is_real_dir "/assets/${DIR_HOST_META}"; then printf 'ERR=VOLUME_LAYOUT_INVALID\\nERR_DETAIL=host_meta_not_dir\\n'; exit 0; fi
 fi
 `;
 
@@ -141,7 +167,7 @@ rel="$1"
 part="$2"
 emit_b64_file META_B64 "/assets/${DIR_HOST_META}/${FILE_VOLUME_META}"
 staged="/assets/${DIR_STAGING}/$part"
-if ! is_real_file "$staged"; then printf 'ERR=VOLUME_LAYOUT_INVALID\\n'; exit 0; fi
+if ! is_real_file "$staged"; then printf 'ERR=VOLUME_LAYOUT_INVALID\\nERR_DETAIL=staged_not_file\\n'; exit 0; fi
 chmod 0444 "$staged"
 cur="/assets/${DIR_PUBLISHED}"
 rem="$rel"
@@ -165,18 +191,19 @@ sh="\${sh%% *}"
 printf 'STATUS=OK\\nSTAGED_SIZE=%s\\nSTAGED_SHA=%s\\n' "$sz" "$sh"
 `;
 
-/** 阶段 3a：在触碰 published/ 之前核查目标是否已存在；不存在时原子硬链接写入 claims/ 与 attempts/。 */
-export const PRE_LINK_RESERVE_SCRIPT = `${SH_CHECK_LAYOUT}
+/**
+ * 阶段 3a-1：在触碰 published/ 与 attempts/ 之前核查目标是否已存在；不存在时仅原子硬链接 claims/。
+ * 绝不在核验已有版本声明之前写入 attempts/，避免冲突请求污染崩溃恢复状态。
+ */
+export const PRE_LINK_RESERVE_CLAIM_SCRIPT = `${SH_CHECK_LAYOUT}
 rel="$1"
 th="$2"
 cf="$3"
-af="$4"
-df="$5"
-ctmp="$6"
-atmp="$7"
+df="$4"
+ctmp="$5"
 ensure_dir() {
   if [ ! -e "$1" ] && [ ! -L "$1" ]; then mkdir -m "$2" "$1" 2>/dev/null || true; fi
-  if ! is_real_dir "$1"; then printf 'ERR=VOLUME_LAYOUT_INVALID\\n'; exit 0; fi
+  if ! is_real_dir "$1"; then printf 'ERR=VOLUME_LAYOUT_INVALID\\nERR_DETAIL=ensure_dir_failed\\n'; exit 0; fi
 }
 ensure_dir "/assets/${DIR_HOST_META}" 0700
 ensure_dir "/assets/${DIR_HOST_META}/${DIR_CLAIMS}" 0700
@@ -207,13 +234,21 @@ if [ -n "$cur" ]; then
   fi
 fi
 cpath="/assets/${DIR_HOST_META}/${DIR_CLAIMS}/$cf"
-apath="/assets/${DIR_HOST_META}/${DIR_ATTEMPTS}/$af"
 if ln "/assets/${DIR_STAGING}/$ctmp" "$cpath" 2>/dev/null; then
   printf 'CLAIM_STATUS=created\\n'
 else
   printf 'CLAIM_STATUS=exists\\n'
   emit_b64_file CLAIM_B64 "$cpath"
 fi
+sync
+printf 'STATUS=CLAIM_RESERVED\\n'
+`;
+
+/** 阶段 3a-2：仅在 Node 端已确认 claims/ 与本次版本完全一致后，才原子硬链接 attempts/ 意向文件。 */
+export const PRE_LINK_RESERVE_ATTEMPT_SCRIPT = `${SH_CHECK_LAYOUT}
+af="$1"
+atmp="$2"
+apath="/assets/${DIR_HOST_META}/${DIR_ATTEMPTS}/$af"
 if ln "/assets/${DIR_STAGING}/$atmp" "$apath" 2>/dev/null; then
   printf 'ATTEMPT_STATUS=created\\n'
 else
@@ -221,7 +256,7 @@ else
   emit_b64_file ATTEMPT_B64 "$apath"
 fi
 sync
-printf 'STATUS=RESERVED\\n'
+printf 'STATUS=ATTEMPT_RESERVED\\n'
 `;
 
 /** 阶段 3b：建父目录（无符号链接逃逸）、原子硬链接首次曝光目标、落盘 delivered/。 */
@@ -397,7 +432,7 @@ function decodeB64Json(b64: string | undefined): unknown | null {
   }
 }
 
-function throwHelperScriptError(code: string, relativePath: string): never {
+function throwHelperScriptError(code: string, relativePath: string, detail?: string): never {
   switch (code) {
     case "STAGING_INSIDE_GUEST_MOUNT":
       throw new OnDemandPublishError("STAGING_INSIDE_GUEST_MOUNT", "检测到发布子树内存在禁止的 .staging 目录，拒绝继续发布");
@@ -407,8 +442,10 @@ function throwHelperScriptError(code: string, relativePath: string): never {
       throw new OnDemandPublishError("PATH_PREFIX_CONFLICT", `路径前缀冲突：${relativePath} 与已有文件或目录冲突`);
     case "TARGET_CONTENT_CONFLICT":
       throw new OnDemandPublishError("TARGET_CONTENT_CONFLICT", `目标发布路径 ${relativePath} 不是普通文件`);
-    case "VOLUME_LAYOUT_INVALID":
-      throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "共享资产卷 published/staging/host-meta 隔离布局校验失败");
+    case "VOLUME_LAYOUT_INVALID": {
+      const safeDetail = detail && /^[a-z0-9_]{1,40}$/.test(detail) ? `（${detail}）` : "";
+      throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", `共享资产卷 published/staging/host-meta 隔离布局校验失败${safeDetail}`);
+    }
     default:
       throw new Error(`shared assets helper execution error: ${code}`);
   }
@@ -475,10 +512,10 @@ export async function publishOnDemandViaHelper(
 
     // 4. 阶段 1：只读核验卷布局、volume-meta.json、published 祖先/目标段及暂存字节完整性。
     const stageRaw = await runner.executeDocker(
-      "exec", helperId, "/bin/sh", "-c", STAGE_PRECHECK_SCRIPT, "--", relativePath, partName,
+      "exec", helperId, "/bin/sh", "-c", STAGE_PRECHECK_SCRIPT, "helper", relativePath, partName,
     );
     const stageOut = parseHelperOutput(stageRaw);
-    if (stageOut.values.ERR) throwHelperScriptError(stageOut.values.ERR, relativePath);
+    if (stageOut.values.ERR) throwHelperScriptError(stageOut.values.ERR, relativePath, stageOut.values.ERR_DETAIL);
     if (stageOut.values.STATUS !== "OK") {
       throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "共享资产卷暂存预检未返回有效确认");
     }
@@ -599,10 +636,10 @@ export async function publishOnDemandViaHelper(
 
         // 崩溃恢复补落 delivered/
         const recRaw = await runner.executeDocker(
-          "exec", helperId!, "/bin/sh", "-c", RECORD_DELIVERED_SCRIPT, "--", deliveredFile, deliveredTmp,
+          "exec", helperId!, "/bin/sh", "-c", RECORD_DELIVERED_SCRIPT, "helper", deliveredFile, deliveredTmp,
         );
         const recOut = parseHelperOutput(recRaw);
-        if (recOut.values.ERR) throwHelperScriptError(recOut.values.ERR, relativePath);
+        if (recOut.values.ERR) throwHelperScriptError(recOut.values.ERR, relativePath, recOut.values.ERR_DETAIL);
         if (recOut.values.DELIVERED_STATUS === "exists") {
           const existingDelivered = parseDeliveredRecord(decodeB64Json(recOut.values.DELIVERED_B64));
           if (!existingDelivered) throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "宿主私有交付归属记录损坏，拒绝覆盖");
@@ -625,37 +662,47 @@ export async function publishOnDemandViaHelper(
       };
     };
 
-    // 6. 阶段 3：同进程按 (volumeName, relativePath) 串行化提交，保留 claims/ -> ln -> delivered/ 原子顺序。
+    // 6. 阶段 3：同进程按 (volumeName, relativePath) 串行化提交，严格维持 claims/ 核验 -> attempts/ -> ln -> delivered/ 顺序。
     return await withInProcessTargetQueueKey(`docker-volume:${volumeName}`, relativePath, async () => {
-      const reserveRaw = await runner.executeDocker(
-        "exec", helperId!, "/bin/sh", "-c", PRE_LINK_RESERVE_SCRIPT, "--",
-        relativePath, keyHash, claimFile, attemptFile, deliveredFile, claimTmp, attemptTmp,
+      const claimRaw = await runner.executeDocker(
+        "exec", helperId!, "/bin/sh", "-c", PRE_LINK_RESERVE_CLAIM_SCRIPT, "helper",
+        relativePath, keyHash, claimFile, deliveredFile, claimTmp,
       );
-      const reserveOut = parseHelperOutput(reserveRaw);
-      if (reserveOut.values.ERR) throwHelperScriptError(reserveOut.values.ERR, relativePath);
-      if (reserveOut.values.STATUS === "TARGET_EXISTS") {
-        return await verifyExistingFromHelperOutput(reserveOut);
+      const claimOut = parseHelperOutput(claimRaw);
+      if (claimOut.values.ERR) throwHelperScriptError(claimOut.values.ERR, relativePath, claimOut.values.ERR_DETAIL);
+      if (claimOut.values.STATUS === "TARGET_EXISTS") {
+        return await verifyExistingFromHelperOutput(claimOut);
       }
-      if (reserveOut.values.STATUS !== "RESERVED") {
-        throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "共享资产卷归属预留未返回有效确认");
+      if (claimOut.values.STATUS !== "CLAIM_RESERVED") {
+        throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "共享资产卷版本归属预留未返回有效确认");
       }
-      if (reserveOut.values.CLAIM_STATUS === "exists") {
-        const existingClaim = parseClaimRecord(decodeB64Json(reserveOut.values.CLAIM_B64));
+      if (claimOut.values.CLAIM_STATUS === "exists") {
+        const existingClaim = parseClaimRecord(decodeB64Json(claimOut.values.CLAIM_B64));
         if (!existingClaim) throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "宿主私有版本归属记录损坏，拒绝覆盖");
         assertClaimMatchesOrThrow(existingClaim, expectedClaim);
       }
-      if (reserveOut.values.ATTEMPT_STATUS === "exists") {
-        const existingAttempt = parseDeliveredRecord(decodeB64Json(reserveOut.values.ATTEMPT_B64));
+
+      const attemptRaw = await runner.executeDocker(
+        "exec", helperId!, "/bin/sh", "-c", PRE_LINK_RESERVE_ATTEMPT_SCRIPT, "helper",
+        attemptFile, attemptTmp,
+      );
+      const attemptOut = parseHelperOutput(attemptRaw);
+      if (attemptOut.values.ERR) throwHelperScriptError(attemptOut.values.ERR, relativePath, attemptOut.values.ERR_DETAIL);
+      if (attemptOut.values.STATUS !== "ATTEMPT_RESERVED") {
+        throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "共享资产卷 Attempt 意向预留未返回有效确认");
+      }
+      if (attemptOut.values.ATTEMPT_STATUS === "exists") {
+        const existingAttempt = parseDeliveredRecord(decodeB64Json(attemptOut.values.ATTEMPT_B64));
         if (!existingAttempt) throw new OnDemandPublishError("VOLUME_LAYOUT_INVALID", "宿主私有 Attempt 意向记录损坏，拒绝覆盖");
         assertDeliveredMatchesOrThrow(existingAttempt, expectedDelivered);
       }
 
       const linkRaw = await runner.executeDocker(
-        "exec", helperId!, "/bin/sh", "-c", LINK_AND_DELIVER_SCRIPT, "--",
+        "exec", helperId!, "/bin/sh", "-c", LINK_AND_DELIVER_SCRIPT, "helper",
         relativePath, keyHash, partName, claimFile, deliveredFile, deliveredTmp,
       );
       const linkOut = parseHelperOutput(linkRaw);
-      if (linkOut.values.ERR) throwHelperScriptError(linkOut.values.ERR, relativePath);
+      if (linkOut.values.ERR) throwHelperScriptError(linkOut.values.ERR, relativePath, linkOut.values.ERR_DETAIL);
       if (linkOut.values.STATUS === "TARGET_EEXIST") {
         return await verifyExistingFromHelperOutput(linkOut);
       }
@@ -686,7 +733,7 @@ export async function publishOnDemandViaHelper(
       await runner.executeDocker(
         "exec", helperId, "/bin/sh", "-c",
         `rm -f "/assets/${SHARED_ASSETS_STAGING_SUBDIR}/$1" "/assets/${SHARED_ASSETS_STAGING_SUBDIR}/$2" "/assets/${SHARED_ASSETS_STAGING_SUBDIR}/$3" "/assets/${SHARED_ASSETS_STAGING_SUBDIR}/$4"`,
-        "--", partName, claimTmp, attemptTmp, deliveredTmp,
+        "helper", partName, claimTmp, attemptTmp, deliveredTmp,
       ).catch(() => {});
       await runner.removeOpHelperById(helperId).catch(() => {});
     }
@@ -742,7 +789,7 @@ export async function reconcileOnDemandViaHelper(
     const claimFile = claimFileNameFor(relativePath);
     const deliveredFile = deliveredFileNameFor(relativePath);
     const rawOut = await runner.executeDocker(
-      "exec", helperId, "/bin/sh", "-c", RECONCILE_READONLY_SCRIPT, "--",
+      "exec", helperId, "/bin/sh", "-c", RECONCILE_READONLY_SCRIPT, "helper",
       relativePath, keyHash, claimFile, deliveredFile,
     );
     const parsed = parseHelperOutput(rawOut);

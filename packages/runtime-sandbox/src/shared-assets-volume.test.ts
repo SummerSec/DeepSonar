@@ -7,8 +7,11 @@ import test from "node:test";
 import { SHARED_ASSETS_JOB_LABEL, SHARED_ASSETS_VOLUME_LABEL } from "./runtime-shared.js";
 import {
   OnDemandPublishError,
+  SHARED_ASSETS_VOLUME_META_SCHEMA,
+  claimFileNameFor,
   initializeOnDemandVolumeLayout,
 } from "./shared-assets-on-demand-volume.js";
+import { computeOpHelperKeepaliveSeconds } from "./shared-assets-docker-helper.js";
 import {
   isMissingResourceError,
   DockerCommandOutputLimitError,
@@ -1152,10 +1155,20 @@ test("#1773 无 volumeRootResolver 时经单卷隔离 helper 容器执行按需�
     const sourcePath = path.join(sourceDir, "spec.md");
     await writeFile(sourcePath, payload);
 
-    const containers = new Map<string, { id: string; name: string; labels: Record<string, string>; readOnly: boolean; started: boolean }>();
+    const containers = new Map<string, {
+      id: string;
+      name: string;
+      labels: Record<string, string>;
+      readOnly: boolean;
+      started: boolean;
+      keepaliveSeconds: number;
+      createdAtSec: number;
+    }>();
     const byId = new Map<string, string>();
     let seq = 1;
     let volumePresent = true;
+    let simulatedClockSec = 0;
+    let simulatedCopyAdvanceSec = 0;
     const calls: string[][] = [];
 
     const resolveContainerPath = (containerPath: string) => {
@@ -1217,9 +1230,9 @@ test("#1773 无 volumeRootResolver 时经单卷隔离 helper 容器执行按需�
           `STAGED_SHA=${sha}`,
         ].join("\n");
       }
-      if (script.includes("STATUS=RESERVED")) {
+      if (script.includes("STATUS=CLAIM_RESERVED")) {
         assert.equal(readOnly, false);
-        const [rel, th, cf, af, df, ctmp, atmp] = scriptArgs;
+        const [rel, th, cf, df, ctmp] = scriptArgs;
         const dst = path.join(volumeRoot, "published", ...rel!.split("/"));
         try {
           const st = await lstat(dst);
@@ -1243,6 +1256,14 @@ test("#1773 无 volumeRootResolver 时经单卷隔离 helper 容器执行按需�
           const c = await b64File(path.join(volumeRoot, "host-meta", "claims", cf!));
           if (c.b64) lines.push(`CLAIM_B64=${c.b64}`);
         }
+        lines.push("STATUS=CLAIM_RESERVED");
+        return lines.join("\n");
+      }
+      if (script.includes("STATUS=ATTEMPT_RESERVED")) {
+        assert.equal(readOnly, false);
+        const [af, atmp] = scriptArgs;
+        const { link } = await import("node:fs/promises");
+        const lines: string[] = [];
         try {
           await link(path.join(volumeRoot, "staging", atmp!), path.join(volumeRoot, "host-meta", "attempts", af!));
           lines.push("ATTEMPT_STATUS=created");
@@ -1251,7 +1272,7 @@ test("#1773 无 volumeRootResolver 时经单卷隔离 helper 容器执行按需�
           const a = await b64File(path.join(volumeRoot, "host-meta", "attempts", af!));
           if (a.b64) lines.push(`ATTEMPT_B64=${a.b64}`);
         }
-        lines.push("STATUS=RESERVED");
+        lines.push("STATUS=ATTEMPT_RESERVED");
         return lines.join("\n");
       }
       if (script.includes("STATUS=PUBLISHED")) {
@@ -1317,6 +1338,20 @@ test("#1773 无 volumeRootResolver 时经单卷隔离 helper 容器执行按需�
         const name = args[args.indexOf("--name") + 1]!;
         const volArg = args[args.indexOf("-v") + 1]!;
         assert.ok(volArg === `${volumeName}:/assets` || volArg === `${volumeName}:/assets:ro`);
+        const isRo = volArg.endsWith(":ro");
+        const capAdds: string[] = [];
+        args.forEach((arg, idx) => {
+          if (arg === "--cap-add") capAdds.push(args[idx + 1]!);
+        });
+        assert.deepEqual(
+          capAdds,
+          isRo ? ["DAC_READ_SEARCH"] : ["DAC_OVERRIDE", "FOWNER"],
+          "helper 容器仅授予最小单卷 DAC/硬链接能力",
+        );
+        const keepaliveCmd = args[args.indexOf("-c") + 1]!;
+        const sleepMatch = /sleep (\d+)/.exec(keepaliveCmd);
+        assert.ok(sleepMatch, `keepalive 命令必须包含显式 sleep 秒数: ${keepaliveCmd}`);
+        const keepaliveSeconds = Number(sleepMatch![1]);
         const labels: Record<string, string> = {};
         args.forEach((arg, idx) => {
           if (arg === "--label") {
@@ -1325,7 +1360,15 @@ test("#1773 无 volumeRootResolver 时经单卷隔离 helper 容器执行按需�
           }
         });
         const id = (seq++).toString(16).padStart(64, "b");
-        containers.set(name, { id, name, labels, readOnly: volArg.endsWith(":ro"), started: false });
+        containers.set(name, {
+          id,
+          name,
+          labels,
+          readOnly: isRo,
+          started: false,
+          keepaliveSeconds,
+          createdAtSec: simulatedClockSec,
+        });
         byId.set(id, name);
         return id;
       }
@@ -1346,6 +1389,9 @@ test("#1773 无 volumeRootResolver 时经单卷隔离 helper 容器执行按需�
         const c = containers.get(byId.get(cid!)!)!;
         assert.equal(c.readOnly, false);
         assert.ok(cpath!.startsWith("/assets/staging"), `docker cp 绝不得直写 published/: ${cpath}`);
+        if (simulatedCopyAdvanceSec > 0) {
+          simulatedClockSec += simulatedCopyAdvanceSec;
+        }
         const destFs = resolveContainerPath(cpath!);
         if (src.endsWith(`${path.sep}.`)) {
           const dir = src.slice(0, -2);
@@ -1361,9 +1407,13 @@ test("#1773 无 volumeRootResolver 时经单卷隔离 helper 容器执行按需�
         const cid = args[1]!;
         const c = containers.get(byId.get(cid)!)!;
         assert.equal(c.started, true);
-        const sepIdx = args.indexOf("--");
-        const script = args[args.indexOf("-c") + 1]!;
-        const scriptArgs = sepIdx >= 0 ? args.slice(sepIdx + 1) : [];
+        if (simulatedClockSec - c.createdAtSec >= c.keepaliveSeconds) {
+          throw new Error(`Error response from daemon: Container ${cid} is not running`);
+        }
+        const cIdx = args.indexOf("-c");
+        const script = args[cIdx + 1]!;
+        assert.equal(args[cIdx + 2], "helper", "sh -c 的 $0 必须使用非连字符标识，避免 -- 解析歧义");
+        const scriptArgs = args.slice(cIdx + 3);
         return runMockHelperExec(c.readOnly, script, scriptArgs);
       }
       if (args[0] === "ps") {
@@ -1468,7 +1518,80 @@ test("#1773 无 volumeRootResolver 时经单卷隔离 helper 容器执行按需�
     assert.equal(unverified.reason, "provenance_missing");
     assert.equal(unverified.autoReplayAllowed, false);
 
-    // 6. 模拟上次崩溃遗留的 op helper 容器，验证 removeForJob 先按归属清理 op helper 再删除卷
+    // 6. 崩溃恢复顺序（先核验 claims/ 再写 attempts/）：卷里仅有版本 A 的 claim 且未发布目标时，
+    //    同路径同 Attempt 请求版本 B 必须直接拒绝且不留任何 B 的 attempt 意向，随后重试 A 可正常恢复发布。
+    const recoverRelPath = "project/recover-order.md";
+    const versionA = randomUUID();
+    const versionB = randomUUID();
+    const claimAFile = claimFileNameFor(recoverRelPath);
+    await writeFile(
+      path.join(volumeRoot, "host-meta", "claims", claimAFile),
+      `${JSON.stringify({
+        schema: SHARED_ASSETS_VOLUME_META_SCHEMA,
+        jobId,
+        volumeGeneration: generation,
+        versionId: versionA,
+        relativePath: recoverRelPath,
+        sha256,
+        byteLength: payload.byteLength,
+      })}\n`,
+      { mode: 0o600 },
+    );
+    const attemptsBeforeConflict = await readdir(path.join(volumeRoot, "host-meta", "attempts"));
+    await assert.rejects(
+      managerNoResolver.publishOnDemand({
+        jobId, attemptId, generation, allocationReceipt: "77",
+        versionId: versionB, relativePath: recoverRelPath,
+        expectedSha256: sha256, expectedByteLength: payload.byteLength, sourcePath,
+        verifyBeforePublish: () => ({ ok: true }),
+      }),
+      (err: unknown) => err instanceof OnDemandPublishError && err.code === "TARGET_VERSION_CONFLICT",
+    );
+    assert.deepEqual(
+      await readdir(path.join(volumeRoot, "host-meta", "attempts")),
+      attemptsBeforeConflict,
+      "claim 不匹配时不得抢先写入新 attempt 意向污染后续恢复",
+    );
+    const recoveredA = await managerNoResolver.publishOnDemand({
+      jobId, attemptId, generation, allocationReceipt: "77",
+      versionId: versionA, relativePath: recoverRelPath,
+      expectedSha256: sha256, expectedByteLength: payload.byteLength, sourcePath,
+      verifyBeforePublish: () => ({ ok: true }),
+    });
+    assert.equal(recoveredA.status, "published");
+    assert.equal(recoveredA.newlyPublished, true);
+    assert.equal(recoveredA.versionId, versionA);
+    assert.equal(containers.size, 0);
+
+    // 7. 慢拷贝模拟时钟：配置 DEEPSONAR_ASSET_COPY_TIMEOUT_MS=600000 且两次拷贝累计耗时 620 秒（超过旧 300 秒上限）时，
+    //    辅助容器存活时间覆盖整次操作预算，交付成功且 finally 仍立即清理容器。
+    const prevCopyTimeout = process.env.DEEPSONAR_ASSET_COPY_TIMEOUT_MS;
+    process.env.DEEPSONAR_ASSET_COPY_TIMEOUT_MS = "600000";
+    simulatedCopyAdvanceSec = 310;
+    try {
+      assert.ok(
+        computeOpHelperKeepaliveSeconds({
+          copyTimeoutMs: 600_000,
+          commandTimeoutMs: SHARED_ASSETS_DOCKER_COMMAND_TIMEOUT_MS,
+          readOnly: false,
+        }) >= 1560,
+      );
+      const slowPublished = await managerNoResolver.publishOnDemand({
+        jobId, attemptId, generation, allocationReceipt: "77",
+        versionId: randomUUID(), relativePath: "project/slow-copy.md",
+        expectedSha256: sha256, expectedByteLength: payload.byteLength, sourcePath,
+        verifyBeforePublish: () => ({ ok: true }),
+      });
+      assert.equal(slowPublished.status, "published");
+      assert.equal(slowPublished.newlyPublished, true);
+      assert.equal(containers.size, 0, "慢拷贝完成后 finally 仍立即删除 helper 容器");
+    } finally {
+      simulatedCopyAdvanceSec = 0;
+      if (prevCopyTimeout === undefined) delete process.env.DEEPSONAR_ASSET_COPY_TIMEOUT_MS;
+      else process.env.DEEPSONAR_ASSET_COPY_TIMEOUT_MS = prevCopyTimeout;
+    }
+
+    // 8. 模拟上次崩溃遗留的 op helper 容器，验证 removeForJob 先按归属清理 op helper 再删除卷
     const leakedName = `deepsonar-assets-op-g${generation.replaceAll("-", "")}-deadbeef0001`;
     const leakedId = "c".repeat(64);
     containers.set(leakedName, {
@@ -1477,6 +1600,8 @@ test("#1773 无 volumeRootResolver 时经单卷隔离 helper 容器执行按需�
       labels: { ...ownedLabels(), "deepsonar.shared_assets.allocation_receipt": "77" },
       readOnly: false,
       started: true,
+      keepaliveSeconds: 600,
+      createdAtSec: simulatedClockSec,
     });
     byId.set(leakedId, leakedName);
     await managerNoResolver.removeForJob(jobId, generation, undefined, "77");
