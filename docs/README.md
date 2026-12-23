@@ -83,6 +83,7 @@
 
 | 文档 | 已有能力和缺口 |
 | --- | --- |
+| [三大 100× 性能与可靠性优化提案](PERFORMANCE_AND_RELIABILITY_100X_PROPOSAL.md) | **待架构评审（未改代码）**。基于 `main d82252036`、受限单机部署只读观测、598 条 Issue 与离线基准提出漏洞发现/验证收敛、沙箱启动与工程降 Bug 三大方向的分阶段路线与验收矩阵；线上与真实模型收益待独立实测。 |
 | [共享资产分类与按需获取提案](SHARED_ASSET_CLASSIFICATION_PROPOSAL.md) | **工程主路径已拆段落地，独立质量与生产边界未实测**。阶段 A–D 工程实现与隔离 CI 实证已随 `#1723` / `#1727–#1734` / `#1736–#1739` 落地（原总稿 `#1675` 已关闭），现行行为见[共享资产专题](SHARED_ASSET_BLOB_STORE.md)与 [ADR 0033](architecture/adr/0033-shared-asset-on-demand-delivery.md)；独立人工标注留出集、生产 `BLOB_STORE=s3`、多节点生产 Kubernetes 与真实模型收益仍未实测。 |
 | [Canvas 过程真相](TODO_CANVAS_PROCESS_TRUTH.md) | 广播与可见投影已落地；全图服务端权威布局（#148）暂缓。 |
 | [设备接入](DEVICE_ACCESS.md) | Broker 租约、多 rig 与任务级冻结已落地；真机及 Phase 2 设备范围按专题分别验收。 |
