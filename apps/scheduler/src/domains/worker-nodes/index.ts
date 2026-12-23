@@ -5,10 +5,16 @@ export {
   clearWorkerApiKeysForTests,
   finalizeSandboxLease,
   forgetWorkerNode,
+  invalidateWarmPoolImageRef,
+  isWarmPoolLeaseProtected,
   listWorkerNodes,
+  rebindSandboxLease,
+  registerWarmPoolImageInvalidator,
+  registerWarmPoolLeaseProtectionProvider,
   releaseOrphanSandboxLeases,
   seedLocalWorkerNode,
   workerApiKey,
+  type WarmPoolProtectedLeaseState,
 } from "./registry.js";
 export {
   pickRoundRobinWorker,

@@ -45,7 +45,7 @@ export type GateResult = {
 export const MANIFEST_SCHEMA = "deepsonar.file-size/v1";
 export const MANIFEST_RELATIVE = "apps/scheduler/src/file-size.manifest.json";
 
-const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".mjs", ".cjs", ".sql"]);
+export const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".mjs", ".cjs", ".sql", ".py"]);
 const GENERATED_MARKERS = [/generated/i, /DO NOT EDIT/i, /自动生成/];
 const EXCLUDED_DIR_SEGMENTS = new Set(["node_modules", "dist", "build"]);
 
@@ -206,12 +206,28 @@ export function evaluateGate(options: {
   if (previous) {
     for (const [rel, entry] of Object.entries(manifest.grandfathered)) {
       const prior = previous.grandfathered[rel];
-      if (prior && entry.maxLines > prior.maxLines) {
-        findings.push({
-          path: rel,
-          kind: "error",
-          message: `maxLines raised from ${prior.maxLines} to ${entry.maxLines}; split the file, or (not allowed) raise the ceiling; lower with --update`,
-        });
+      if (prior) {
+        if (entry.maxLines > prior.maxLines) {
+          findings.push({
+            path: rel,
+            kind: "error",
+            message: `maxLines raised from ${prior.maxLines} to ${entry.maxLines}; split the file, or (not allowed) raise the ceiling; lower with --update`,
+          });
+        }
+        continue;
+      }
+      // 新增纳管扩展名的存量文件首次入表按当前精确行数封顶，不误报 ratchet 抬升；
+      // 但若登记的 maxLines 高于当前实测行数，则拒绝变相预留涨行空间。
+      const content = contentsByPath[rel];
+      if (content != null) {
+        const actualLines = countLines(content);
+        if (entry.maxLines > actualLines) {
+          findings.push({
+            path: rel,
+            kind: "error",
+            message: `new grandfathered maxLines (${entry.maxLines}) exceeds current line count (${actualLines}); record the exact current line count`,
+          });
+        }
       }
     }
   }

@@ -165,3 +165,31 @@ test("#1753 Prometheus exports completion commit deferred counter with low-cardi
   assert.match(output, /^deepsonar_completion_commit_deferred_total\{reason="blocking_effect"\} 1$/mu);
   assert.match(output, /^deepsonar_completion_commit_deferred_total\{reason="handler_delivery_failed"\} 1$/mu);
 });
+
+test("Prometheus exports sub-second sandbox startup stage histogram and warm pool counters", async () => {
+  observe("deepsonar_sandbox_startup_stage_duration_seconds", 0.18, {
+    stage: "provision_total",
+    provider: "opensandbox",
+    result: "ok",
+  });
+  observe("deepsonar_sandbox_startup_stage_duration_seconds", 0.04, {
+    stage: "assets_prepare",
+    provider: "opensandbox",
+    result: "ok",
+  });
+  inc("deepsonar_sandbox_warm_pool_events_total", { result: "hit" }, 2);
+  inc("deepsonar_sandbox_warm_pool_events_total", { result: "bypass" });
+
+  const output = await renderMetrics();
+  assert.match(output, /^# TYPE deepsonar_sandbox_startup_stage_duration_seconds histogram$/mu);
+  assert.match(
+    output,
+    /^deepsonar_sandbox_startup_stage_duration_seconds_bucket\{stage="provision_total",provider="opensandbox",result="ok",le="0\.25"\} 1$/mu,
+  );
+  assert.match(
+    output,
+    /^deepsonar_sandbox_startup_stage_duration_seconds_bucket\{stage="assets_prepare",provider="opensandbox",result="ok",le="0\.05"\} 1$/mu,
+  );
+  assert.match(output, /^deepsonar_sandbox_warm_pool_events_total\{result="hit"\} 2$/mu);
+  assert.match(output, /^deepsonar_sandbox_warm_pool_events_total\{result="bypass"\} 1$/mu);
+});

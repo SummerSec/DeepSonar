@@ -11,7 +11,7 @@ import {
   type PlatformIdentityField,
   type StrongRelationKind,
 } from "./identity.js";
-import { loadCurrentIdentitySnapshot } from "./identity-mapping-store.js";
+import { IDENTITY_MAPPING_HISTORY_LIMIT, loadCurrentIdentitySnapshot } from "./identity-mapping-store.js";
 import { loadFindingEnvelope } from "./relation-computation.js";
 import { fail } from "./relation-errors.js";
 import { IDENTITY_SOURCE_AUTHORITY_BASIS } from "./identity-source-store.js";
@@ -128,6 +128,29 @@ function emptyPage(findingId: string, projectId: string): StrongRelationPage {
   };
 }
 
+/** 双索引有界扫描（PK + project_finding_relations_right），替代 OR + ORDER BY CASE 全扫排序。 */
+export function relationWindowQuery(
+  tx: Db,
+  projectId: string,
+  generation: string,
+  findingId: string,
+  after: string | null,
+) {
+  return tx`SELECT * FROM (
+    (SELECT *, right_id AS peer_id FROM project_finding_relations
+      WHERE project_id = ${projectId}::uuid AND generation = ${generation}::uuid AND left_id = ${findingId}::uuid
+        ${after ? tx`AND right_id > ${after}::uuid` : tx``}
+      ORDER BY right_id LIMIT ${RELATION_RESULT_LIMIT + 1})
+    UNION ALL
+    (SELECT *, left_id AS peer_id FROM project_finding_relations
+      WHERE project_id = ${projectId}::uuid AND generation = ${generation}::uuid AND right_id = ${findingId}::uuid
+        ${after ? tx`AND left_id > ${after}::uuid` : tx``}
+      ORDER BY left_id LIMIT ${RELATION_RESULT_LIMIT + 1})
+  ) relations
+  ORDER BY peer_id
+  LIMIT ${RELATION_RESULT_LIMIT + 1}`;
+}
+
 async function readStrongRelationPageInTransaction(
   findingId: string,
   cursor: RelationCursor | null,
@@ -189,12 +212,17 @@ async function readStrongRelationPageInTransaction(
     items: [],
   };
   if (readStatus === "blocked" || !work?.active_generation) return result;
-  const rows = await tx`SELECT * FROM project_finding_relations
-    WHERE project_id = ${envelope.project_id}::uuid AND generation = ${work.active_generation}::uuid
-      AND ((left_id = ${findingId}::uuid ${cursor ? tx`AND right_id > ${cursor.after}::uuid` : tx``})
-        OR (right_id = ${findingId}::uuid ${cursor ? tx`AND left_id > ${cursor.after}::uuid` : tx``}))
-    ORDER BY CASE WHEN left_id = ${findingId}::uuid THEN right_id ELSE left_id END
-    LIMIT ${RELATION_RESULT_LIMIT + 1}`;
+  // 强关系未发布且未显式请求抑制项时，直接短路返回空列表，跳过关系扫描与逐 peer 复验 SQL。
+  if (!STRONG_RELATIONS_PUBLISHED && !includeSuppressed) {
+    if (result.pair_truncated) {
+      result.read_status = "truncated";
+      result.read_reason = result.read_reason ?? "DERIVATION_PAIR_LIMIT";
+    }
+    return result;
+  }
+  const rows = await relationWindowQuery(
+    tx, envelope.project_id, String(work.active_generation), findingId, cursor?.after ?? null,
+  );
   const pageRows = rows.slice(0, RELATION_RESULT_LIMIT);
   for (const row of pageRows) {
     const leftId = String(row.left_id);
@@ -325,6 +353,70 @@ export async function readCanvasStrongRelations(
       WHERE j.canvas_id = ${canvasId}::text AND f.project_id = ${canvas.project_id}::uuid
       ORDER BY f.id LIMIT ${CANVAS_FINDING_LIMIT + 1}`;
     const findingTruncated = findings.length > CANVAS_FINDING_LIMIT;
+    const boundedFindingIds = findings.slice(0, CANVAS_FINDING_LIMIT).map((row) => String(row.id));
+    const findingCount = boundedFindingIds.length;
+    // 未发布态画布级查询通过至多 2 条有界聚合 SQL 保留 blocked/truncated 契约语义，
+    // 随后直接短路返回空列表，消除最坏 500×105 = 52,500 次无意义 SQL。
+    if (!STRONG_RELATIONS_PUBLISHED && !includeSuppressed) {
+      let readStatus: CanvasStrongRelationPage["read_status"] = findingTruncated ? "truncated" : "complete";
+      let readReason: string | null = findingTruncated ? "CANVAS_FINDING_LIMIT" : null;
+      if (findingCount > 0) {
+        const [historyExceeded] = await tx`SELECT 1 AS exceeded
+          FROM project_finding_identity_mappings
+          WHERE project_id = ${canvas.project_id}::uuid
+            AND finding_id = ANY(${boundedFindingIds}::uuid[])
+            AND field = ANY(${[...PLATFORM_IDENTITY_FIELDS]}::text[])
+          GROUP BY finding_id, field
+          HAVING count(*) > ${IDENTITY_MAPPING_HISTORY_LIMIT}
+          LIMIT 1`;
+        if (historyExceeded) {
+          readStatus = "blocked";
+          readReason = "IDENTITY_MAPPING_HISTORY_LIMIT";
+        } else {
+          const [sourceState] = await tx`SELECT s.read_status, s.read_reason, s.pair_truncated
+            FROM project_finding_relation_work w
+            JOIN project_finding_relation_sources s
+              ON s.project_id = w.project_id AND s.generation = w.active_generation
+            WHERE w.project_id = ${canvas.project_id}::uuid
+              AND w.active_generation IS NOT NULL
+              AND s.finding_id = ANY(${boundedFindingIds}::uuid[])
+              AND (
+                s.read_status IN ('blocked', 'truncated')
+                OR (s.pair_truncated = true AND s.rule_version = ${STRONG_RELATION_RULE_VERSION})
+              )
+            ORDER BY CASE WHEN s.read_status = 'blocked' THEN 0 ELSE 1 END, s.finding_id
+            LIMIT 1`;
+          if (sourceState?.read_status === "blocked") {
+            readStatus = "blocked";
+            readReason = sourceState.read_reason ? String(sourceState.read_reason) : "RELATION_READ_BLOCKED";
+          } else if (sourceState) {
+            readStatus = "truncated";
+            readReason = readReason ?? (sourceState.read_reason ? String(sourceState.read_reason) : "DERIVATION_PAIR_LIMIT");
+          }
+        }
+      }
+      return {
+        authority_basis: IDENTITY_SOURCE_AUTHORITY_BASIS,
+        independent_external_verification: false,
+        canvas_id: String(canvas.id),
+        project_id: String(canvas.project_id),
+        quality_gate_status: STRONG_RELATION_QUALITY_GATE_STATUS,
+        published: STRONG_RELATIONS_PUBLISHED,
+        read_status: readStatus,
+        read_reason: readReason,
+        truncated: readStatus === "truncated",
+        finding_count: findingCount,
+        query_budget: {
+          max_findings: CANVAS_FINDING_LIMIT,
+          max_relations: CANVAS_RELATION_LIMIT,
+          max_response_bytes: CANVAS_RESPONSE_BYTES,
+          used_findings: findingCount,
+          used_relations: 0,
+          used_response_bytes: 0,
+        },
+        items: [],
+      };
+    }
     const budget: ReadBudget = { usedRelations: 0, usedBytes: 0 };
     const items: CanvasStrongRelationPage["items"] = [];
     const seen = new Set<string>();

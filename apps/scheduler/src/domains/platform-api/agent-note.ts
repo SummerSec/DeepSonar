@@ -44,10 +44,10 @@ function doneHint(ctx: Pick<AgentOperationNoteContext, "allowedOperationIds">): 
 
 export function buildKnowledgeSearchNote(allowedOperationIds: readonly string[]): string {
   if (allowedOperationIds.includes("read_project_knowledge")) {
-    return "检索仅返回知识目录摘要且不计为使用；按需复制 version_id 与 content_hash 调用 read_project_knowledge 读取正文后再决定是否采用。";
+    return "检索仅返回知识目录摘要且不计为使用（可省略 query 分页浏览目录，或传空格分隔的中英文多词 query 按词项相关性检索）；按需复制返回条目的 item_id→item_ref、version、hash→expected_hash 调用 read_project_knowledge 读取正文后再决定是否采用。";
   }
   if (allowedOperationIds.includes("read_project_memory")) {
-    return "检索仅返回知识目录摘要且不计为使用；按需复制 version_id 与 content_hash 调用 read_project_memory 读取正文后再决定是否采用。";
+    return "检索仅返回知识目录摘要且不计为使用（可省略 query 分页浏览目录，或传空格分隔的中英文多词 query 按词项相关性检索）；按需复制返回条目的 item_id→item_ref、version、hash→expected_hash 调用 read_project_memory 读取正文后再决定是否采用。";
   }
   return "检索仅返回知识目录摘要且不计为使用；结合当前已授权信息继续执行任务。";
 }
@@ -152,9 +152,19 @@ export const AGENT_OPERATION_NEXT_ACTION_NOTES: Readonly<Record<string, Operatio
     "已完成能力包物化预览（未激活或修改 RoleConfig）；依据解析摘要与权限投影继续后续编排或决策。",
   list_shared_assets: (ctx) => {
     const canRequest = ctx.body.can_request_assets === true || hasOp(ctx, "request_shared_asset");
-    return canRequest
+    const unclassifiedCount = typeof ctx.body.unclassified_candidate_count === "number"
+      ? ctx.body.unclassified_candidate_count
+      : 0;
+    const total = typeof ctx.body.total === "number" ? ctx.body.total : undefined;
+    const unclassifiedHint = unclassifiedCount > 0
+      ? (total === 0
+        ? "注意：授权目录仍有未分类历史资产，请改用无过滤分页 list_shared_assets({}) 或按多词 query / prefer.keywords 检索，避免精确 domains/kinds/platforms 过滤筛空。"
+        : "注意：授权目录含未分类历史资产，建议优先无过滤分页或按多词 query / prefer.keywords 检索，避免精确 domains/kinds/platforms 过滤漏检。")
+      : "";
+    const base = canRequest
       ? "已交付条目（delivered=true）可直接读取 read_path；未交付条目如需原件，成对复制 version_id 与 content_sha256 并携带新 UUID Idempotency-Key 调用 request_shared_asset。"
       : "已获取冻结共享资产目录；仅可读取已交付条目的 read_path，当前未授权按需补取，按现有信息继续任务。";
+    return unclassifiedHint ? `${base}${unclassifiedHint}` : base;
   },
   request_shared_asset: (ctx) => {
     const status = typeof ctx.body.status === "string" ? ctx.body.status : "";

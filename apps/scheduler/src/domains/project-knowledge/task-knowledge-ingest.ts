@@ -73,7 +73,7 @@ export async function ingestTaskKnowledgeSuggestions(
       attempt_id: owner.attemptId, operation: "submit_task_knowledge_suggestion", logical_key: logicalKey,
       content_hash: blob.hash }));
     const resolution = await resolveIngestItem(tx, owner, { target,
-      logicalKey, title: item.title, scope: item.scope, hash: blob.hash });
+      logicalKey, title: item.title, keywords, hash: blob.hash });
     if (resolution.kind === "skip") {
       outcomes.push(resolution.outcome);
       continue;
@@ -124,7 +124,7 @@ type ItemResolution =
 async function resolveIngestItem(
   tx: KnowledgeDb,
   owner: IngestOwner,
-  input: { target: IngestTarget | null; logicalKey: string; title: string; scope: string; hash: string },
+  input: { target: IngestTarget | null; logicalKey: string; title: string; keywords: readonly string[]; hash: string },
 ): Promise<ItemResolution> {
   if (input.target) return resolveRevisionTarget(tx, owner, input.target, input.logicalKey);
   // 先在数据库里按 (项目,kind,逻辑键) 串行化：对新行 FOR UPDATE 加不上锁，
@@ -146,7 +146,7 @@ async function resolveIngestItem(
       logical_key: input.logicalKey, outcome: "skipped", reason: "同名条目已存在且内容不同；修订需要显式 target 基线" } };
   }
   const [created] = await tx`INSERT INTO project_knowledge_items(project_id,kind,logical_key,title,keywords_json)
-    VALUES(${owner.projectId},'memory',${input.logicalKey},${input.title.slice(0, 200)},${tx.json([input.scope.slice(0, 80)])})
+    VALUES(${owner.projectId},'memory',${input.logicalKey},${input.title.slice(0, 200)},${tx.json([...input.keywords])})
     RETURNING id`;
   return { kind: "use", itemId: String(created?.id), itemKey: input.logicalKey, version: 1, mode: "created" };
 }
@@ -177,36 +177,127 @@ async function resolveRevisionTarget(
     version: Number(number?.next ?? 1), mode: "revised" };
 }
 
+export const TASK_SCOPE_SHORT_TAG_MAX_CHARS = 24;
+export const TASK_SCOPE_MAX_EXTRACTED_TAGS = 10;
+
+const SCOPE_DELIMITER_RE = /[\s,，、;；|()（）[\]【】{}<>《》"'“”‘’。？！?!~`/\\]+/gu;
+const SCOPE_HAS_DELIMITER_RE = /[\s,，、;；|()（）[\]【】{}<>《》"'“”‘’。？！?!~`/\\]/u;
+const SCOPE_CONNECTOR_RE = /(?:仅适用于|不适用于|适用于|仅用于|用于|针对|覆盖|面向|以及|并且|同时|包括|包含|的|与|及|和|或)+/gu;
+const SCOPE_TOKEN_SPLIT_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+|(?:(?![\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])[\p{L}\p{N}])+(?:[-_.:](?:(?![\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])[\p{L}\p{N}])+)+|(?:(?![\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])[\p{L}\p{N}])+/gu;
+const CJK_ONLY_RE = /^[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+$/u;
+const ASCII_ONLY_RE = /^[\x20-\x7e]+$/u;
+
+export interface ParsedTaskScope {
+  readonly declarations: readonly string[];
+  readonly malformedDeclarations: readonly string[];
+  readonly tags: readonly string[];
+}
+
 /**
- * 修订时的关键词合并：显式给 `sw:` 声明才算修改适用范围，普通 scope 只当作补充关键词，
+ * #1790：将任务沉淀的 `item.scope` 分离为：
+ * 1. 结构化软件版本声明（`sw:<software>:<version>` / `sw:<version>`）与非法声明标记；
+ * 2. 短标签集合（单标签 ≤ 24 字符、最多 10 个）；
+ * 完整适用边界描述原样保留在 `project_knowledge_versions.sources_json[].scope`，不再把整段 80 字句子塞成单个 `keywords_json` 元素。
+ */
+export function extractTaskScopeTags(scope: string): ParsedTaskScope {
+  const trimmed = scope.normalize("NFKC").trim();
+  if (!trimmed) return { declarations: [], malformedDeclarations: [], tags: [] };
+
+  // 整体就是一条 sw: 声明（或非法声明如 "sw:" / "sw::16.0"）时按原契约精确保留。
+  if (/^sw:/iu.test(trimmed) && !SCOPE_HAS_DELIMITER_RE.test(trimmed)) {
+    const declared = canonicalDeclaration(trimmed.slice(0, 80));
+    return declared
+      ? { declarations: [declared], malformedDeclarations: [], tags: [] }
+      : { declarations: [], malformedDeclarations: [trimmed.slice(0, 80)], tags: [] };
+  }
+
+  const declarations: string[] = [];
+  const malformedDeclarations: string[] = [];
+  const tags: string[] = [];
+  const seenTagKeys = new Set<string>();
+  const pushTag = (raw: string, allowSingleChar: boolean) => {
+    const cleaned = raw.trim();
+    if (!cleaned) return;
+    const value = ASCII_ONLY_RE.test(cleaned) ? cleaned.toLowerCase() : cleaned;
+    const length = [...value].length;
+    if (length > TASK_SCOPE_SHORT_TAG_MAX_CHARS) return;
+    if (!allowSingleChar && length < 2) return;
+    const key = value.toLocaleLowerCase();
+    if (seenTagKeys.has(key)) return;
+    if (tags.length >= TASK_SCOPE_MAX_EXTRACTED_TAGS) return;
+    seenTagKeys.add(key);
+    tags.push(value);
+  };
+
+  const segments = trimmed.split(SCOPE_DELIMITER_RE).filter(Boolean);
+  const singleSegment = segments.length === 1;
+  for (const segment of segments) {
+    if (/^sw:/iu.test(segment)) {
+      const declared = canonicalDeclaration(segment.slice(0, 80));
+      if (declared) {
+        if (!declarations.includes(declared)) declarations.push(declared);
+      } else {
+        const bad = segment.slice(0, 80);
+        if (!malformedDeclarations.includes(bad)) malformedDeclarations.push(bad);
+      }
+      continue;
+    }
+    const subTokens = segment.match(SCOPE_TOKEN_SPLIT_RE) ?? [segment];
+    const allowSingle = singleSegment && subTokens.length === 1;
+    for (const token of subTokens) {
+      if (CJK_ONLY_RE.test(token)) {
+        const pieces = token.split(SCOPE_CONNECTOR_RE).filter(Boolean);
+        for (const piece of pieces) pushTag(piece, allowSingle && pieces.length === 1);
+      } else {
+        pushTag(token, allowSingle);
+      }
+    }
+  }
+  return { declarations, malformedDeclarations, tags };
+}
+
+/**
+ * 修订时的关键词合并：显式给 `sw:` 声明才算修改适用范围，普通 scope 拆分为结构化短标签补充进关键词，
  * 既有的适用声明与普通关键词都要继承——否则「只修正文」会把 16.0 限制抹成通用知识。
  */
 export function mergeTaskKeywords(existing: readonly string[], scope: string): string[] {
   const clean = (value: string) => value.trim().slice(0, 80);
-  const scopeValue = clean(scope);
-  const next = canonicalDeclaration(scopeValue);
-  // 看起来像声明但不合法（如 "sw:"）：保留旧范围，不把它当普通关键词，更不能因此放宽。
-  const malformed = next === null && /^sw:/iu.test(scopeValue);
+  const parsedScope = extractTaskScopeTags(scope);
   const kept: string[] = [];
   const ordinary: string[] = [];
   const invalid: string[] = [];
+  const seenOrdinary = new Set<string>();
+  const addOrdinary = (value: string) => {
+    const key = value.toLocaleLowerCase();
+    if (!key || seenOrdinary.has(key)) return;
+    seenOrdinary.add(key);
+    ordinary.push(value);
+  };
+
   for (const value of existing.map(clean)) {
     if (!value) continue;
     const declared = canonicalDeclaration(value);
     if (declared) { if (!kept.includes(declared)) kept.push(declared); continue; }
     // 声明写错的词原样留着：检索会把它判成「未知」，不会变成通用知识。
     if (/^sw:/iu.test(value)) { if (!invalid.includes(value)) invalid.push(value); continue; }
-    ordinary.push(value);
+    if ([...value].length > TASK_SCOPE_SHORT_TAG_MAX_CHARS) {
+      for (const tag of extractTaskScopeTags(value).tags) addOrdinary(tag);
+    } else {
+      addOrdinary(value);
+    }
   }
-  const declarations = next ? [next] : kept;
-  const extras = next
-    ? [...invalid, ...ordinary]
-    : malformed
-      // 已有合法声明时以旧范围为准；只有完全新建才把写错的词留下当「未知」标记。
-      ? (kept.length > 0 ? [...invalid, ...ordinary] : [...invalid, scopeValue, ...ordinary])
-      : scopeValue ? [...invalid, ...ordinary, scopeValue] : [...invalid, ...ordinary];
+
+  const declarations = parsedScope.declarations.length > 0 ? [...parsedScope.declarations] : kept;
+  const malformedToKeep =
+    parsedScope.declarations.length === 0 && kept.length === 0
+      ? [...invalid, ...parsedScope.malformedDeclarations]
+      : [...invalid];
+  for (const tag of parsedScope.tags) addOrdinary(tag);
+
   const merged: string[] = [];
-  for (const value of [...declarations, ...extras]) if (!merged.includes(value)) merged.push(value);
+  for (const value of [...declarations, ...malformedToKeep, ...ordinary]) {
+    if (!merged.includes(value)) merged.push(value);
+  }
   return merged.slice(0, 20);
 }
 

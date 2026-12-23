@@ -1,4 +1,8 @@
-import { isManagedRuntimeResource, type ManagedSharedAssetVolume } from "@deepsonar/runtime-sandbox";
+import {
+  isManagedRuntimeResource,
+  type ManagedSharedAssetVolume,
+  type WarmPoolOrphanCleanupResult,
+} from "@deepsonar/runtime-sandbox";
 import { sharedAssetsVolumeManager, runner } from "./runtime.js";
 import { sql } from "./db.js";
 import { withOperationConflictRetry } from "./db-conflict-retry.js";
@@ -12,7 +16,7 @@ import {
 } from "./core.js";
 import { finalizeReportJob } from "./report.js";
 import { config } from "./config.js";
-import { cleanupManagedResourcesOnce } from "./resource-cleanup.js";
+import { cleanupManagedResourcesOnce, loadProtectedWarmPoolSandboxIds } from "./resource-cleanup.js";
 import {
   cleanupSharedAssetsForJob,
   classifyScannedSharedAssetOwnership,
@@ -142,6 +146,30 @@ export async function reconcileOnBoot(): Promise<void> {
   await finalizeBootOrphanJobs(orphaned);
   if (orphaned.length > 0) {
     console.warn(`[reconcile] ${orphaned.length} 个 running job 已标记 orphan（可 resume）`);
+  }
+
+  if (managesReal) {
+    const warmPoolRunner = runner as {
+      cleanupWarmPoolOrphans?: (activeIds: ReadonlySet<string>) => Promise<WarmPoolOrphanCleanupResult>;
+    };
+    if (warmPoolRunner.cleanupWarmPoolOrphans) {
+      try {
+        // 受保护集合严格覆盖 claimed/provisioning/running/waiting_human 与待 host_cleanup 沙箱，
+        // 且即使当前 warmPoolSize === 0 仍会清退上次开启预热池遗留的无主 warm-pool 容器。
+        const protectedWarmSandboxIds = await loadProtectedWarmPoolSandboxIds();
+        const warmCleanup = await warmPoolRunner.cleanupWarmPoolOrphans(protectedWarmSandboxIds);
+        if (warmCleanup.removed > 0) {
+          console.warn(`[reconcile] 回收 ${warmCleanup.removed} 个异常退出遗留的 warm-pool 沙箱`);
+        }
+        if (warmCleanup.failed > 0) {
+          inc("deepsonar_sandbox_cleanup_failed_total", undefined, warmCleanup.failed);
+          console.error(`[reconcile] ${warmCleanup.failed} 个 warm-pool 孤儿沙箱回收失败`);
+        }
+      } catch (error) {
+        inc("deepsonar_sandbox_cleanup_failed_total");
+        console.error("[reconcile] warm-pool 孤儿沙箱清理异常:", error instanceof Error ? error.message : error);
+      }
+    }
   }
 
   const releasedLeases = await releaseOrphanSandboxLeases();

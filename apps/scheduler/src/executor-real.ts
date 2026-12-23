@@ -85,6 +85,7 @@ import { mintJobCapabilityToken } from "./domains/platform-api/tokens.js";
 import { inc } from "./metrics.js";
 import { acknowledgeHumanMessage, registerHumanMessageRuntime } from "./domains/canvas/human-messages.js";
 import { evaluateHumanMessageHubDoneWithoutDecision, humanMessageHubPromptSuffix, prepareHubResumeContext } from "./domains/hub-orchestration/index.js";
+import { loadHubProjectReuseBaselinePrompt } from "./hub-project-reuse-baseline.js";
 import { composeHubInstruction, composeScopeForPrompt, composeWorkerInstruction } from "./compose-scope.js";
 import { frozenTaskSeeds } from "./task-compose.js";
 import {
@@ -953,16 +954,21 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
       ...commonStaticPrefix,
     ];
     const hubDynamicSuffix: string[] = [];
+    const hubTrigger = payload.trigger && typeof payload.trigger === "object" && !Array.isArray(payload.trigger)
+      ? (payload.trigger as Record<string, unknown>)
+      : undefined;
     const hubTriggerSuffix = buildHubTriggerPromptSuffix({
-      trigger: payload.trigger && typeof payload.trigger === "object" && !Array.isArray(payload.trigger)
-        ? (payload.trigger as Record<string, unknown>)
-        : undefined,
+      trigger: hubTrigger,
       projectId: String(job.project_id ?? ""),
       canvasId: String(job.canvas_id ?? ""),
       verifyReworkRoleRule:
         "只能派发 review 或 test 补充独立复核或实测证据；每个 intent 绑定一个 Finding（prompt 写明 finding_id）与一种证据类型（review 或 test）；不得派发 audit/explore 或其他角色；",
     });
     if (hubTriggerSuffix) hubDynamicSuffix.push(hubTriggerSuffix);
+    if (hubTrigger?.kind === "user_task") {
+      const reuseBaseline = await loadHubProjectReuseBaselinePrompt(sql, { jobType: type, roleKind: snapshot.role_kind, triggerKind: String(hubTrigger.kind), projectId: String(job.project_id ?? ""), canvasId, snapshot, controlToolNames });
+      if (reuseBaseline.trim()) hubDynamicSuffix.push(reuseBaseline.trim());
+    }
     const humanHubSuffix = await humanMessageHubPromptSuffix(sql, canvasId, jobId, job.payload_json);
     if (humanHubSuffix.trim()) hubDynamicSuffix.push(humanHubSuffix);
     initialInput = composeStablePrompt({

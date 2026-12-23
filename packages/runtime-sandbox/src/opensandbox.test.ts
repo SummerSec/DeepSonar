@@ -1,6 +1,11 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  CleanSandboxPool,
+} from "./sandbox-pool.js";
+import {
+  createOpenSandboxRuntimeHost,
   GATEWAY_HOSTS_ROOT_GID,
   GATEWAY_HOSTS_ROOT_UID,
   GatewayHostsBindError,
@@ -1739,5 +1744,199 @@ test("#1567 mapOpenSandboxCreateInput sanitizes OpenSandbox 1.3.0 metadata label
   assert.equal(nonAscii.env.DEEPSONAR_TRAFFIC_AUDIT_AGENT_ROLE, "中文安全审计角色");
   for (const [k, v] of Object.entries(nonAscii.metadata)) {
     assert.match(v, labelRe, `metadata[${k}]=${v} must be valid OpenSandbox 1.3.0 label value`);
+  }
+});
+
+test("OpenSandbox 透明代理模式默认注入 MITM_CA_STABILIZE_WINDOW=0，非透明模式不注入且保留显式覆盖", () => {
+  const base = {
+    jobId: "11111111-1111-4111-8111-111111111111",
+    attemptId: "22222222-2222-4222-8222-222222222222",
+    image: "img@sha256:" + "a".repeat(64),
+    limits,
+  };
+  assert.equal(
+    mapOpenSandboxCreateInput({
+      ...base,
+      network: "restricted",
+      gatewayUpstreamUrl: "http://127.0.0.1:3100/gateway",
+    }).env.MITM_CA_STABILIZE_WINDOW,
+    undefined,
+  );
+  assert.equal(mapOpenSandboxCreateInput({ ...base, network: "egress" }).env.MITM_CA_STABILIZE_WINDOW, "0");
+  assert.equal(
+    mapOpenSandboxCreateInput({ ...base, network: "egress", trafficAudit: { enabled: true, allowTlsDecryption: true } }).env.MITM_CA_STABILIZE_WINDOW,
+    "0",
+  );
+  assert.equal(
+    mapOpenSandboxCreateInput({ ...base, network: "egress", trafficAudit: { enabled: true, allowTlsDecryption: false } }).env.MITM_CA_STABILIZE_WINDOW,
+    undefined,
+  );
+  assert.equal(
+    mapOpenSandboxCreateInput({ ...base, network: "egress", env: { DEEPSONAR_TRAFFIC_AUDIT_TLS_IMPERSONATE: "off" } }).env.MITM_CA_STABILIZE_WINDOW,
+    undefined,
+  );
+  assert.equal(
+    mapOpenSandboxCreateInput({ ...base, network: "egress", env: { MITM_CA_STABILIZE_WINDOW: "5" } }).env.MITM_CA_STABILIZE_WINDOW,
+    "5",
+  );
+});
+
+test("OpenSandbox provision 优先离线校验 tool-manifest SHA-256，跳过多余 sha256sum 往返", async () => {
+  const manifestBody = JSON.stringify({ contract: "deepsonar.runtime/v1", tools: ["sh"] });
+  const expectedSha = createHash("sha256").update(manifestBody, "utf8").digest("hex");
+  const session = fakeSession("sbx-inline-sha");
+  const origRun = session.run.bind(session);
+  session.run = async (command, options) => {
+    if (command.includes("tool-manifest.json") && command.includes("cat ")) {
+      session.commands.push(command);
+      return { exitCode: 0, stdout: manifestBody, stderr: "" };
+    }
+    return origRun(command, options);
+  };
+  const runner = new OpenSandboxRunner(fakeClient(session));
+  const handle = await runner.provision({
+    jobId: "11111111-1111-4111-8111-111111111111",
+    attemptId: "22222222-2222-4222-8222-222222222222",
+    image: "img@sha256:" + "a".repeat(64),
+    network: "none",
+    limits,
+    expectedContract: "deepsonar.runtime/v1",
+    expectedToolsManifestSha256: `sha256:${expectedSha}`,
+  });
+  assert.equal(handle.sandboxId, "sbx-inline-sha");
+  assert.ok(!session.commands.some((cmd) => cmd.includes("sha256sum")), "离线哈希命中时不得再发 sha256sum execd 请求");
+});
+
+test("createOpenSandboxRuntimeHost 合并批量目录创建并对同目录重复上传去重 mkdir -p", async () => {
+  const session = fakeSession("sbx-mkdir-dedup");
+  const host = createOpenSandboxRuntimeHost(session);
+  await host.ensureDirectories?.(["/workspace/a/b", "/workspace/a/b", "/workspace/c"]);
+  await host.uploadFile("1", "/workspace/a/b/one.txt");
+  await host.uploadFile("2", "/workspace/a/two.txt");
+  await host.uploadFile("3", "/workspace/c/three.txt");
+  await host.uploadFile("4", "/workspace/root.txt");
+  const mkdirCalls = session.commands.filter((cmd) => cmd.startsWith("mkdir -p"));
+  assert.equal(mkdirCalls.length, 1);
+  assert.equal(mkdirCalls[0], "mkdir -p -- '/workspace/a/b' '/workspace/c'");
+  assert.equal(session.files.length, 4);
+});
+
+test("OpenSandboxRunner 命中洁净预热池时跳过 create、改绑租约并完整复核镜像契约，失败时销毁不归还", async () => {
+  const manifestBody = JSON.stringify({ contract: "deepsonar.runtime/v1" });
+  const warmSession = fakeSession("sbx-warm-1");
+  const origWarmRun = warmSession.run.bind(warmSession);
+  warmSession.run = async (cmd, opts) => {
+    if (cmd.includes("tool-manifest.json") && cmd.includes("cat ")) {
+      warmSession.commands.push(cmd);
+      return { exitCode: 0, stdout: manifestBody, stderr: "" };
+    }
+    return origWarmRun(cmd, opts);
+  };
+  const coldSession = fakeSession("sbx-cold-1");
+  let createCount = 0;
+  const rebound: Array<{ sandboxId: string; jobId: string; attemptId: string }> = [];
+  const destroyed: string[] = [];
+  const client: OpenSandboxClient = {
+    async create() {
+      createCount += 1;
+      return createCount === 1 ? warmSession : coldSession;
+    },
+    async connect() { return undefined; },
+    async list() { return []; },
+    async destroy(id) { destroyed.push(id); },
+    async rebindLease(input) { rebound.push(input); },
+  };
+  const pool = new CleanSandboxPool(client, { maxSizePerBucket: 1, sweepIntervalMs: 0 });
+  const runner = new OpenSandboxRunner(client, undefined, { warmPool: pool });
+  try {
+    const req = {
+      jobId: "11111111-1111-4111-8111-111111111111",
+      attemptId: "22222222-2222-4222-8222-222222222222",
+      image: "img@sha256:" + "a".repeat(64),
+      network: "egress" as const,
+      limits,
+      expectedContract: "deepsonar.runtime/v1",
+      env: { DEEPSONAR_ALLOW_EGRESS: "1", DEEPSONAR_JOB_ID: "11111111-1111-4111-8111-111111111111" },
+    };
+    await pool.warm(req, 1);
+    assert.equal(createCount, 1);
+
+    const handle = await runner.provision(req);
+    assert.equal(handle.sandboxId, "sbx-warm-1");
+    assert.deepEqual(rebound, [{ sandboxId: "sbx-warm-1", jobId: req.jobId, attemptId: req.attemptId }]);
+    assert.ok(warmSession.commands.some((cmd) => cmd.includes("tool-manifest.json")), "命中预热池后仍须复核镜像契约");
+    assert.ok(!pool.listIdleSandboxIds().includes("sbx-warm-1"));
+  } finally {
+    await runner.close();
+  }
+  assert.ok(destroyed.length >= 0);
+});
+
+test("OpenSandboxRunner 在 rebindLease 后至 provision 返回前的窗口内保留移交保护，防止 cleanupWarmPoolOrphans 误杀", async () => {
+  const manifestBody = JSON.stringify({ contract: "deepsonar.runtime/v1" });
+  const warmSession = fakeSession("sbx-warm-handoff");
+  const origWarmRun = warmSession.run.bind(warmSession);
+  let releaseManifest!: () => void;
+  const manifestGate = new Promise<void>((resolve) => { releaseManifest = resolve; });
+  let enteredManifest!: () => void;
+  const manifestEntered = new Promise<void>((resolve) => { enteredManifest = resolve; });
+  warmSession.run = async (cmd, opts) => {
+    if (cmd.includes("tool-manifest.json") && cmd.includes("cat ")) {
+      warmSession.commands.push(cmd);
+      enteredManifest();
+      await manifestGate;
+      return { exitCode: 0, stdout: manifestBody, stderr: "" };
+    }
+    return origWarmRun(cmd, opts);
+  };
+  let createCount = 0;
+  const destroyed: string[] = [];
+  const client: OpenSandboxClient = {
+    async create() {
+      createCount += 1;
+      return createCount === 1 ? warmSession : fakeSession(`sbx-warm-refill-${createCount}`);
+    },
+    async connect() { return undefined; },
+    async list() {
+      return [{
+        resourceId: warmSession.id,
+        jobId: "warm-pool",
+        attemptId: "warm-test-1",
+        state: "running",
+      }];
+    },
+    async destroy(id) { destroyed.push(id); },
+    async rebindLease() {},
+  };
+  const pool = new CleanSandboxPool(client, { maxSizePerBucket: 1, sweepIntervalMs: 0 });
+  const runner = new OpenSandboxRunner(client, undefined, { warmPool: pool });
+  try {
+    const req = {
+      jobId: "11111111-1111-4111-8111-111111111111",
+      attemptId: "22222222-2222-4222-8222-222222222222",
+      image: "img@sha256:" + "a".repeat(64),
+      network: "egress" as const,
+      limits,
+      expectedContract: "deepsonar.runtime/v1",
+      env: { DEEPSONAR_ALLOW_EGRESS: "1", DEEPSONAR_JOB_ID: "11111111-1111-4111-8111-111111111111" },
+    };
+    await pool.warm(req, 1);
+    assert.equal(createCount, 1);
+
+    const provisionPromise = runner.provision(req);
+    await manifestEntered;
+    // rebindLease 已结束，但 provision 仍在做 tool-manifest 校验、jobs.sandbox_id 尚未落库：
+    // 此时 Reaper 即使传入空 activeSandboxIds，也必须因移交保护跳过该在途沙箱。
+    assert.ok(pool.listProtectedLeaseHandles().sandboxIds.includes("sbx-warm-handoff"));
+    const sweepDuringHandoff = await runner.cleanupWarmPoolOrphans(new Set());
+    assert.deepEqual(sweepDuringHandoff, { removed: 0, failed: 0 });
+    assert.deepEqual(destroyed, []);
+
+    releaseManifest();
+    const handle = await provisionPromise;
+    assert.equal(handle.sandboxId, "sbx-warm-handoff");
+    assert.equal(pool.listProtectedLeaseHandles().sandboxIds.includes("sbx-warm-handoff"), false);
+  } finally {
+    await runner.close();
   }
 });

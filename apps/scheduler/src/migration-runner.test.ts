@@ -22,7 +22,15 @@ test("schema baseline declares SCHEMA_VERSION and has no migration ledger", asyn
   );
   assert.ok(match, "schema.sql must declare schema_meta version");
   assert.equal(Number(match[1]), SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 100);
+  assert.equal(SCHEMA_VERSION, 101);
+  for (const definition of [
+    "CREATE INDEX jobs_finding_idx ON jobs (finding_id) WHERE finding_id IS NOT NULL;",
+    "CREATE INDEX findings_project_created_idx ON findings (project_id, created_at DESC, id DESC);",
+    "CREATE INDEX finding_dedupe_clusters_project_canonical_idx\n  ON finding_dedupe_clusters (project_id, canonical_finding_id);",
+    "CREATE INDEX finding_research_project_canonical_idx\n  ON finding_research (project_id, is_canonical);",
+    "CREATE INDEX project_finding_identity_source_revisions_root_cause_idx\n  ON project_finding_identity_source_revisions(project_id, (identity_fields_json ->> 'root_cause'), finding_id);",
+    "CREATE INDEX project_finding_quality_work_pending_idx\n  ON project_finding_quality_work (updated_at, project_id, protocol_id)\n  WHERE status IN ('pending', 'running') AND processed_generation < generation;",
+  ]) assert.ok(body.includes(definition), definition);
   assert.match(body, /CREATE TABLE project_goal_rounds/);
   assert.match(body, /CREATE TABLE project_goal_revisions/);
   assert.match(body, /CREATE TABLE project_autodispatch_decisions/);
