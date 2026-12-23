@@ -516,7 +516,7 @@ transfer 域校验格式、hash、版本/计数、项目 scope、路径与 prove
 ### 项目目标自动补位与只读交付摘要接口（ADR-0034 / #1689 Phase 2）
 
 - **项目目标自动补位管理 API（单项目隔离）**：
-  - `GET /projects/{id}/goal-autopilot`（`tasks:read`）：返回当前目标轮次、10 态槽位统计（`waiting_human` 与无开放 `human_requests` 的单任务恢复等待均不占并发槽位；仅真实开放 `human_requests` 进入 `waiting_human_tasks`）、平台阻塞摘要、调度决策流水与往期目标轮次。
+  - `GET /projects/{id}/goal-autopilot`（`tasks:read`）：返回当前目标轮次、10 态槽位统计（`waiting_human` 与无开放 `human_requests` 的单任务恢复等待均不占并发槽位；仅真实开放 `human_requests` 进入 `waiting_human_tasks`）、在途 `goal_dispatcher` 运行态与最新进度事件（`in_flight_decision_job`）、最近调度运行摘要（`latest_decision_job`）、平台阻塞摘要、带真实任务标题与 Job 执行结果的调度决策流水及往期目标轮次。
   - `PUT /projects/{id}/goal-autopilot/goal`（`tasks:write`）：首次设定目标默认开启自动推进与默认任务数量（常量见 [`project-goal-autopilot.ts`](../../packages/shared-types/src/project-goal-autopilot.ts)）；修改当前轮次目标递增 `revision`、刷新状态指纹、保留在途任务且不覆写未修改的任务数量。
   - `POST /projects/{id}/goal-autopilot/rounds`（`tasks:write`）：开启第 `N+1` 轮目标，将上一轮保留为只读历史并默认开启新一轮推进。
   - `PATCH /projects/{id}/goal-autopilot/state`（`tasks:write`）：执行 `pause`、`resume` 或 `recheck`，不影响已在途任务。

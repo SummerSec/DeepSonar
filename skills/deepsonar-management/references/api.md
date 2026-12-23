@@ -124,7 +124,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
-| GET | /projects/:id/goal-autopilot | tasks:read | 查询项目目标自动补位状态：当前目标轮次、10 态槽位统计、平台阻塞摘要、真实待人工任务列表、调度决策流水与往期目标轮次 |
+| GET | /projects/:id/goal-autopilot | tasks:read | 查询项目目标自动补位状态：当前目标轮次、10 态槽位统计、在途评估运行态与最新动态、最近评估执行结果、平台阻塞摘要、真实待人工任务列表、调度决策流水与往期目标轮次 |
 | PUT | /projects/:id/goal-autopilot/goal | tasks:write | 首次设定目标（默认开启自动推进与默认任务数量 1）或修改当前轮次目标 `{goal_text, max_dispatch_per_wake?}`（递增修订、刷新指纹、保留在途任务；未传 `max_dispatch_per_wake` 时保持当前值） |
 | POST | /projects/:id/goal-autopilot/rounds | tasks:write | 开启下一轮目标 `{goal_text, max_dispatch_per_wake?}`；保留上一轮为只读历史并默认开启新一轮自动推进 |
 | PATCH | /projects/:id/goal-autopilot/state | tasks:write | 控制当前轮次状态 `{action: "pause" | "resume" | "recheck"}`；暂停不影响在途任务继续运行 |
