@@ -262,8 +262,8 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
           setDetail(v);
           setJobEvents((before) => before.length > 0 ? before : v.events);
           setError(null);
-          // 运行中默认实时流；已结束默认「结果」（prompt + 摘要 + 产出）
-          setTab(wasActive ? "live" : "result");
+          // 运行中或排队中默认实时流；已结束默认「结果」（prompt + 摘要 + 产出）
+          setTab(wasActive || v.job.status === "pending" ? "live" : "result");
         })
         .catch((e) => alive && setError(String(e)));
 
@@ -356,6 +356,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
   }, [jobId]);
 
   const active = detail ? ACTIVE.has(detail.job.status) : false;
+  const pending = detail?.job.status === "pending";
   const jobProjection = detail
     ? projectJobActions({
       job: {
@@ -687,9 +688,11 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
                     ? evidence.manifest.synthetic
                       ? `${evidence.manifest.files.length} inflight files`
                       : `${evidence.manifest.files.length} files`
-                    : active
-                      ? "采集中"
-                      : "无归档",
+                    : pending
+                      ? "待开始"
+                      : active
+                        ? "采集中"
+                        : "无归档",
                 ],
               ] as const
             ).map(([k, v]) => (
@@ -808,6 +811,10 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
                   <div className="theme-input-surface rounded-xl px-3 py-3 ring-1">
                     <MarkdownView markdown={runSummary} scrollable={false} />
                   </div>
+                ) : pending ? (
+                  <p className="font-mono text-[12px] text-zinc-600">
+                    排队等待调度，开始执行后可切到「实时流」查看输出。
+                  </p>
                 ) : active ? (
                   <p className="font-mono text-[12px] text-zinc-600">
                     仍在运行，尚无终态摘要。可切到「实时流」查看输出。
@@ -927,9 +934,21 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
           )}
           {detail && !active && tab === "live" && (
             <div className="relative flex h-full min-h-0 flex-col overflow-hidden">
-              <div className="border-b border-white/[.06] px-3 py-1.5 font-mono text-[10px] text-zinc-600">运行已结束 · 显示归档过程</div>
+              <div className="border-b border-white/[.06] px-3 py-1.5 font-mono text-[10px] text-zinc-600">
+                {pending ? "排队等待调度 · 开始执行后自动接入实时流" : "运行已结束 · 显示归档过程"}
+              </div>
               <div className="min-h-0 flex-1">
-                <StreamView blocks={archivedBlocks} runEnded={!active} hasMore={streamHasMore} agentLabel={agentLabel} modelLabel={model !== "—" ? model : undefined} dispatchedPrompt={dispatchPrompt} humanMessages={mergedMessages} composer={inlineComposer} emptyHint="此运行没有归档过程记录" />
+                <StreamView
+                  blocks={archivedBlocks}
+                  runEnded={!active && !pending}
+                  hasMore={streamHasMore}
+                  agentLabel={agentLabel}
+                  modelLabel={model !== "—" ? model : undefined}
+                  dispatchedPrompt={dispatchPrompt}
+                  humanMessages={mergedMessages}
+                  composer={inlineComposer}
+                  emptyHint={pending ? "任务正在排队等待调度，尚无过程输出" : "此运行没有归档过程记录"}
+                />
               </div>
               <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-white/[.06] px-3 py-2">
                 {streamHasMore && (
