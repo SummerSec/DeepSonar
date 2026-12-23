@@ -134,10 +134,8 @@ function ReportResults({ projectId, range }: { projectId: string; range?: ListTi
 
   const deliverables = useMemo(
     () => {
-      const rows = projectReportDeliverables(projectId, data?.tasks ?? []);
-      return range
-        ? sortHistoricalReportDeliverables(rows.filter((row) => row.reportId))
-        : sortReportDeliverables(rows);
+      const rows = projectReportDeliverables(projectId, data?.tasks ?? [], range ? "history" : "queue");
+      return range ? sortHistoricalReportDeliverables(rows) : sortReportDeliverables(rows);
     },
     [data, projectId, range],
   );

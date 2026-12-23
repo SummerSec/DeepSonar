@@ -856,7 +856,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **决策来源**：#1747 项目周报需要核对一段时间内的新增记录，后续修改不能把旧记录算入新增。
 - **实现状态**：as-built。默认全部时间，浏览器按本地日历展开日期，服务端在分页或选择报告版本之前筛选。
 - **代码入口**：[日期控件](../../apps/web/src/components/ProjectDateFilter.tsx)、[查询边界](../../apps/scheduler/src/list-time-range.ts)、[接口口径](09-interface-specs.md#项目列表日期筛选1747)。
-- **验证证据**：`pnpm ci:unit:web-facts`、`pnpm ci:unit:report-download-openapi`、`pnpm ci:integration:finding-protocol`、`pnpm ci:integration:report-download`。
+- **验证证据**：`pnpm ci:unit:web-facts`、`pnpm ci:unit:web-report-download`、`pnpm ci:unit:report-download-openapi`、`pnpm ci:integration:canvas-lifecycle`、`pnpm ci:integration:finding-protocol`、`pnpm ci:integration:report-download`。
 
 ### FR-DEV-001 设备接入经 Broker 与租约
 

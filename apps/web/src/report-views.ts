@@ -217,10 +217,16 @@ function taskReportSummary(report: TaskReport | null): string | null {
   return null;
 }
 
-export function projectTaskReportDeliverable(projectId: string, task: ProjectReportTaskGroup): ReportDeliverable | null {
+type ReportView = "queue" | "history";
+
+export function projectTaskReportDeliverable(
+  projectId: string,
+  task: ProjectReportTaskGroup,
+  view: ReportView = "queue",
+): ReportDeliverable | null {
   const latest = task.task_reports[0] ?? null;
   if (!latest && task.finding_reports.length === 0) return null;
-  const stale = latest ? isTaskReportStale(latest, task.finding_reports) : false;
+  const stale = view === "queue" && latest !== null && isTaskReportStale(latest, task.finding_reports);
   const status = deliverableStatusFromReport(latest?.status, stale);
   const reportId = latest?.id ?? null;
   return {
@@ -273,16 +279,19 @@ export function projectFindingReportDeliverable(
 export function projectReportDeliverables(
   projectId: string,
   tasks: readonly ProjectReportTaskGroup[],
+  view: ReportView = "queue",
 ): ReportDeliverable[] {
   const rows: ReportDeliverable[] = [];
   for (const task of tasks) {
-    const taskRow = projectTaskReportDeliverable(projectId, task);
+    const taskRow = projectTaskReportDeliverable(projectId, task, view);
     if (taskRow) rows.push(taskRow);
     for (const item of task.finding_reports) {
       rows.push(projectFindingReportDeliverable(projectId, task, item));
     }
   }
-  return rows;
+  return view === "history"
+    ? rows.filter(row => row.status === "readable" && row.reportId && row.generatedAt)
+    : rows;
 }
 
 export function sortReportDeliverables(items: readonly ReportDeliverable[]): ReportDeliverable[] {
@@ -298,8 +307,8 @@ export function sortReportDeliverables(items: readonly ReportDeliverable[]): Rep
 /** 历史日期视图不评估当前是否过时，仅按生成时间倒序，同一时刻按报告 ID 稳定排序。 */
 export function sortHistoricalReportDeliverables(items: readonly ReportDeliverable[]): ReportDeliverable[] {
   return [...items].sort((left, right) => {
-    const leftTs = Date.parse(left.generatedAt ?? left.updatedAt ?? left.evidenceSnapshotAt ?? "") || 0;
-    const rightTs = Date.parse(right.generatedAt ?? right.updatedAt ?? right.evidenceSnapshotAt ?? "") || 0;
+    const leftTs = Date.parse(left.generatedAt ?? "") || 0;
+    const rightTs = Date.parse(right.generatedAt ?? "") || 0;
     if (rightTs !== leftTs) return rightTs - leftTs;
     const leftKey = left.reportId ?? left.id;
     const rightKey = right.reportId ?? right.id;

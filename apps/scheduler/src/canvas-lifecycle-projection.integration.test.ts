@@ -37,7 +37,8 @@ if (!testDatabaseUrl) {
 
     try {
       await sql`INSERT INTO projects (id, name) VALUES (${projectId}, 'lifecycle projection integration')`;
-      await sql`INSERT INTO canvases (id, project_id, title, target_json) VALUES (${canvasId}, ${projectId}, 'lifecycle', ${sql.json({})})`;
+      await sql`INSERT INTO canvases (id, project_id, title, target_json, created_at)
+        VALUES (${canvasId}, ${projectId}, 'lifecycle', ${sql.json({})}, '2026-08-05T00:00:00Z')`;
       const [job] = await sql`
         INSERT INTO jobs (project_id, canvas_id, type, status, agent_snapshot_json, started_at)
         VALUES (${projectId}, ${canvasId}, 'audit', 'running', ${sql.json({})}, '2026-08-05T01:00:00.000Z')
@@ -55,6 +56,18 @@ if (!testDatabaseUrl) {
           })})`;
 
       const listActive = (await read(`/projects/${projectId}/canvases?status=all`))[0] as Record<string, any>;
+      await t.test("日期范围与任务状态共同筛选，保留实际运行标记，包含起点并排除终点", async () => {
+        const list = (status: string, from: string, before: string) =>
+          read(`/projects/${projectId}/canvases?status=${status}&time_from=${from}&time_before=${before}`);
+        const start = "2026-08-05T00:00:00.000Z";
+        const end = "2026-08-06T00:00:00.000Z";
+        const matches = await list("active", start, end);
+        assert.equal(matches.length, 1);
+        assert.equal(matches[0].id, canvasId);
+        assert.equal(matches[0].has_running_job, true);
+        assert.deepEqual(await list("archived", start, end), []);
+        assert.deepEqual(await list("active", "2026-08-04T00:00:00.000Z", start), []);
+      });
       const detailActive = (await read(`/canvases/${canvasId}`)).canvas as Record<string, any>;
       const summaryResponse = await read(`/canvases/${canvasId}/summary`);
       const summaryActive = summaryResponse.canvas as Record<string, any>;

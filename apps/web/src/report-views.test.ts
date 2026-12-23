@@ -407,7 +407,7 @@ test("#1747 历史日期视图按生成时间倒序且同时间戳按报告 ID �
   );
 
   // 延长到 12/17：新增 A 下的单条发现报告 F（17日），A 在全量交付视图会被标成 stale
-  const extendedRows = projectReportDeliverables("proj-1", [
+  const extendedTasks = [
     taskGroup({
       canvas_id: "canvas-a",
       title: "总报告 A",
@@ -421,16 +421,24 @@ test("#1747 历史日期视图按生成时间倒序且同时间戳按报告 ID �
       }],
     }),
     taskGroup({ canvas_id: "canvas-b", title: "总报告 B", task_reports: [reportB] }),
-  ]);
+  ];
+  const extendedRows = projectReportDeliverables("proj-1", extendedTasks);
   assert.equal(extendedRows.find((row) => row.title === "总报告 A")?.status, "stale");
   // 全部时间视图仍保留原交付排序（stale 排在 readable 后：F, B, A）
   assert.deepEqual(
     sortReportDeliverables(extendedRows).map((row) => row.title),
     ["发现报告 F", "总报告 B", "总报告 A"],
   );
-  // 历史日期视图忽略 stale，严格按生成时间倒序（F, A, B）
+  assert.deepEqual(sortHistoricalReportDeliverables(extendedRows).map(row => row.reportId),
+    [findingF.id, reportA.id, reportB.id]);
+  // 历史日期视图不判断是否过时，也不使用更新时间代替缺失的生成时间。
+  const history = projectReportDeliverables("proj-1", [
+    ...extendedTasks,
+    taskGroup({ task_reports: [taskReport({ id: "imported", version: 1 })] }),
+  ], "history");
+  assert.equal(history.find((row) => row.reportId === reportA.id)?.status, "readable");
   assert.deepEqual(
-    sortHistoricalReportDeliverables(extendedRows).map((row) => row.title),
+    sortHistoricalReportDeliverables(history).map((row) => row.title),
     ["发现报告 F", "总报告 A", "总报告 B"],
   );
 
