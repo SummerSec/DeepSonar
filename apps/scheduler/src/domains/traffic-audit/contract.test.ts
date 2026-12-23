@@ -21,11 +21,13 @@ import {
 } from "./contract.js";
 import {
   ingestTrafficRecordIdempotent,
+  ingestTrafficRecordsBatch,
   purgeExpiredTrafficEvidence,
   putTrafficBodyBlobStream,
   queryTrafficEvidence,
   readBlobPrefix,
 } from "./store.js";
+import { DatabaseConflictExhaustedError } from "../../db-conflict-retry.js";
 import { LocalBlobStore } from "../../blob-store/local.js";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
@@ -1279,4 +1281,173 @@ test("queryTrafficEvidence skips COUNT(*) OVER() and facet queries when includeF
   assert.ok(!executedQueries.some((q) => q.includes("COUNT(*) OVER()")), "must skip window COUNT(*)");
   assert.ok(!executedQueries.some((q) => q.includes("SELECT DISTINCT")), "must skip facet DISTINCT scan");
   assert.ok(!executedQueries.some((q) => q.includes("record_counts")), "must skip scope facet GROUP BY scans");
+});
+
+test("#1772 ingestTrafficRecordsBatch 单事务聚合会话计数，40P01 原子回滚重试零重复零漏记，耗尽抛 DatabaseConflictExhaustedError", async () => {
+  const projectId = "11111111-1111-4111-8111-111111111111";
+  const canvasId = "canvas-batch-retry";
+  const jobId = "22222222-2222-4222-8222-222222222222";
+  const attemptId = "33333333-3333-4333-8333-333333333333";
+
+  const makeInput = (seq: number, pathQuery: string, captureStatus: "complete" | "truncated" = "complete") => ({
+    projectId,
+    canvasId,
+    jobId,
+    attemptId,
+    seq,
+    agentInstanceId: "agent-1",
+    agentRole: "explore",
+    trafficClass: "target" as const,
+    protocol: "https" as const,
+    captureStatus,
+    visibilityReason: null,
+    method: "GET",
+    scheme: "https",
+    targetHost: "target.internal",
+    targetPort: 443,
+    pathQuery,
+    statusCode: 200,
+    observedAt: "2026-12-23T06:44:36.000Z",
+    rawPayload: {
+      kind: "https" as const,
+      request: { method: "GET", url: `https://target.internal${pathQuery}`, headers: [], body_base64: "" },
+      response: { status_code: 200, headers: [], body_base64: Buffer.from(`body-${seq}`).toString("base64") },
+    },
+  });
+
+  function buildBatchDb(failDeadlockTimes: number) {
+    let beginCount = 0;
+    let sessionUpsertCount = 0;
+    let remainingDeadlocks = failDeadlockTimes;
+    const committedSeqs = new Map<number, { blob_bytes: number; path_query: string; blob_sha256: string | null; capture_status: string }>();
+    let sessionRecords = 0;
+    let sessionBytes = 0;
+    let sessionStatus = "active";
+    const blobs = new Map<string, Buffer>();
+    const blobStore = {
+      kind: "fs" as const,
+      put: async (key: string, data: Buffer | Uint8Array | string) => {
+        blobs.set(key, Buffer.isBuffer(data) ? data : Buffer.from(data));
+      },
+      get: async (key: string) => blobs.get(key)!,
+      exists: async (key: string) => blobs.has(key),
+      materializeLocal: async () => { throw new Error("unused"); },
+    };
+
+    const makeQueryFn = (stagedSeqs: Map<number, { blob_bytes: number; path_query: string; blob_sha256: string | null; capture_status: string }>, stagedSession: { records: number; bytes: number; status: string }) =>
+      Object.assign((strings: TemplateStringsArray, ...values: unknown[]) => {
+        const q = strings.join("?");
+        if (q.includes("FROM project_traffic_audit_policies")) {
+          return Promise.resolve([{ project_id: projectId, enabled: true, allow_tls_decryption: true, retention_days: 30 }]);
+        }
+        if (q.includes("INSERT INTO traffic_evidence_records")) {
+          const seq = Number(values[4]);
+          const captureStatus = String(values[10]);
+          const pathQuery = String(values[16]);
+          const sha = (values[26] as string | null) ?? null;
+          const bytes = Number(values[27]);
+          if (seq === 1 && remainingDeadlocks > 0) {
+            remainingDeadlocks -= 1;
+            return Promise.reject(Object.assign(new Error("deadlock detected"), { code: "40P01" }));
+          }
+          if (committedSeqs.has(seq) || stagedSeqs.has(seq)) return Promise.resolve([]);
+          stagedSeqs.set(seq, { blob_bytes: bytes, path_query: pathQuery, blob_sha256: sha, capture_status: captureStatus });
+          return Promise.resolve([{ id: `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}` }]);
+        }
+        if (q.includes("FROM traffic_evidence_records") && q.includes("SELECT *")) {
+          const seq = Number(values[2]);
+          const existing = stagedSeqs.get(seq) ?? committedSeqs.get(seq);
+          if (!existing) return Promise.resolve([]);
+          return Promise.resolve([{
+            agent_instance_id: "agent-1",
+            agent_role: "explore",
+            attribution_status: "verified",
+            observed_at: new Date("2026-12-23T06:44:36.000Z"),
+            traffic_class: "target",
+            protocol: "https",
+            capture_status: existing.capture_status,
+            visibility_reason: null,
+            method: "GET",
+            scheme: "https",
+            target_host: "target.internal",
+            target_port: 443,
+            path_query: existing.path_query,
+            status_code: 200,
+            dns_evidence_json: null,
+            blob_sha256: existing.blob_sha256,
+          }]);
+        }
+        if (q.includes("INSERT INTO traffic_capture_sessions")) {
+          sessionUpsertCount += 1;
+          stagedSession.records += Number(values[9]);
+          stagedSession.bytes += Number(values[10]);
+          stagedSession.status = String(values[7]);
+          return Promise.resolve([]);
+        }
+        return Promise.resolve([]);
+      }, { json: (v: unknown) => v });
+
+    const rootQuery = makeQueryFn(new Map(), { records: 0, bytes: 0, status: "active" });
+    const mockDb = Object.assign(rootQuery, {
+      begin: async <T>(fn: (txSql: unknown) => Promise<T>) => {
+        beginCount += 1;
+        const stagedSeqs = new Map<number, { blob_bytes: number; path_query: string; blob_sha256: string | null; capture_status: string }>();
+        const stagedSession = { records: 0, bytes: 0, status: sessionStatus };
+        const result = await fn(makeQueryFn(stagedSeqs, stagedSession));
+        for (const [k, v] of stagedSeqs) committedSeqs.set(k, v);
+        sessionRecords += stagedSession.records;
+        sessionBytes += stagedSession.bytes;
+        sessionStatus = stagedSession.status;
+        return result;
+      },
+    }) as unknown as NonNullable<Parameters<typeof ingestTrafficRecordsBatch>[1]>["db"];
+
+    return {
+      mockDb,
+      blobStore,
+      stats: () => ({
+        beginCount,
+        sessionUpsertCount,
+        committedSeqs: [...committedSeqs.keys()].sort((a, b) => a - b),
+        sessionRecords,
+        sessionBytes,
+        totalCommittedBytes: [...committedSeqs.values()].reduce((s, r) => s + r.blob_bytes, 0),
+        sessionStatus,
+      }),
+    };
+  }
+
+  // 1) 首次在第 2 条（seq=1）触发 40P01 死锁：整批事务原子回滚，原地重试一次成功；
+  // 最终 3 条全部落库，会话只 upsert 一次，记录数=3，字节数精确相等，状态聚合 truncated->incomplete。
+  const retryable = buildBatchDb(1);
+  const res = await ingestTrafficRecordsBatch(
+    [makeInput(0, "/a"), makeInput(1, "/b", "truncated"), makeInput(2, "/c")],
+    { db: retryable.mockDb, blobStore: retryable.blobStore },
+  );
+  assert.deepEqual(res, { ingested: 3, duplicates: 0, degradedDuplicates: 0 });
+  const s1 = retryable.stats();
+  assert.equal(s1.beginCount, 2, "第一次 40P01 回滚后仅需一次重试即可成功");
+  assert.equal(s1.sessionUpsertCount, 1, "单批 3 条记录合并为 1 次 session upsert");
+  assert.deepEqual(s1.committedSeqs, [0, 1, 2]);
+  assert.equal(s1.sessionRecords, 3);
+  assert.equal(s1.sessionBytes, s1.totalCommittedBytes);
+  assert.equal(s1.sessionStatus, "incomplete");
+
+  // 2) 重复发送整批（幂等重放）：零新增、零 session upsert
+  const replay = await ingestTrafficRecordsBatch(
+    [makeInput(0, "/a"), makeInput(1, "/b", "truncated"), makeInput(2, "/c")],
+    { db: retryable.mockDb, blobStore: retryable.blobStore },
+  );
+  assert.deepEqual(replay, { ingested: 0, duplicates: 3, degradedDuplicates: 0 });
+  assert.equal(retryable.stats().sessionRecords, 3);
+  assert.equal(retryable.stats().sessionUpsertCount, 1);
+
+  // 3) 连续 40P01 重试耗尽：抛出 DatabaseConflictExhaustedError，且零脏写入
+  const exhausted = buildBatchDb(5);
+  await assert.rejects(
+    ingestTrafficRecordsBatch([makeInput(0, "/x"), makeInput(1, "/y")], { db: exhausted.mockDb, blobStore: exhausted.blobStore }),
+    (err) => err instanceof DatabaseConflictExhaustedError && err.code === "DATABASE_CONFLICT_EXHAUSTED",
+  );
+  assert.equal(exhausted.stats().committedSeqs.length, 0);
+  assert.equal(exhausted.stats().sessionRecords, 0);
 });
