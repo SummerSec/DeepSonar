@@ -19,6 +19,7 @@ import { proposeKnowledge, type PreparedCandidate } from "./proposals.js";
 import { evaluateKnowledge, prepareTrialEvidence } from "./evaluation.js";
 import { reviewKnowledge } from "./settlement.js";
 import { recordKnowledgeFeedback, prepareKnowledgeFeedback, type PreparedKnowledgeFeedback } from "./feedback.js";
+import { buildKnowledgeFeedbackHint, canRecordKnowledgeFeedback, KNOWLEDGE_SEARCH_FEEDBACK_NOTICE } from "./feedback-hint.js";
 import { frozenGovernorRecipe } from "./recipe.js";
 import { approvedKnowledgeVersion } from "./grant-policy.js";
 import { recordKnowledgeUsage } from "./usage.js";
@@ -121,7 +122,16 @@ async function readOnly(db: KnowledgeDb, actor: KnowledgeActor, operation: Knowl
     const usageRef = await recordKnowledgeUsage(db, { projectId: actor.projectId, jobId: actor.jobId, attemptId: actor.attemptId,
       selector: `project-memory:${entry.item_id}@${entry.version}`, contentHash: entry.hash,
       ownerProjectId: entry.owner_project_id, versionId: entry.version_id });
-    return { item_ref: entry.item_id, version: entry.version, content_hash: entry.hash, content: candidate.content ?? "", title: entry.title ?? candidate.title, usage_ref: usageRef };
+    const feedbackHint = buildKnowledgeFeedbackHint(usageRef, actor.snapshot.platform_tools);
+    return {
+      item_ref: entry.item_id,
+      version: entry.version,
+      content_hash: entry.hash,
+      content: candidate.content ?? "",
+      title: entry.title ?? candidate.title,
+      usage_ref: usageRef,
+      ...(feedbackHint ? { feedback_hint: feedbackHint } : {}),
+    };
   }
   if (operation === "search_project_knowledge") {
     const query = String(input.query ?? "").toLocaleLowerCase();
@@ -177,7 +187,12 @@ async function readOnly(db: KnowledgeDb, actor: KnowledgeActor, operation: Knowl
       }, page).catch(() => 0);
     }
     const next = start + page.length;
-    return { items: page, next_cursor: next < filtered.length ? Buffer.from(JSON.stringify([next, sign(next)])).toString("base64url") : null, catalog_hash: catalog.hash };
+    return {
+      items: page,
+      next_cursor: next < filtered.length ? Buffer.from(JSON.stringify([next, sign(next)])).toString("base64url") : null,
+      catalog_hash: catalog.hash,
+      ...(canRecordKnowledgeFeedback(actor.snapshot.platform_tools) ? { notice: KNOWLEDGE_SEARCH_FEEDBACK_NOTICE } : {}),
+    };
   }
   return reject("KNOWLEDGE_OPERATION_INVALID", "Unsupported read operation");
 }
