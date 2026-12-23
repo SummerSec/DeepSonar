@@ -90,7 +90,7 @@ export async function recordCompletionProposal(input: {
     const [job] = await tx`SELECT id,project_id,canvas_id,status,agent_snapshot_json,started_at,timeout_sec,execution_deadline_at,
       lease_expires_at > clock_timestamp() AS leased,
       COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') > clock_timestamp() AS within_time
-      FROM jobs WHERE id=${input.jobId} FOR UPDATE`;
+      FROM jobs WHERE id=${input.jobId} FOR NO KEY UPDATE`;
     if (!job || job.project_id !== input.projectId) return reject("COMPLETION_SCOPE_INVALID", "Completion Job scope is invalid");
     if (completionInputDigest(job.agent_snapshot_json) !== input.snapshotDigest) {
       return reject("COMPLETION_SNAPSHOT_CHANGED", "Completion snapshot changed; stop repair");
@@ -109,7 +109,7 @@ export async function recordCompletionProposal(input: {
       return reject("job_not_running", "Completion repair stopped: Job, lease or time budget is no longer active");
     }
     const [attempt] = await tx`SELECT id,attempt_no,cancel_requested FROM job_attempts
-      WHERE job_id=${input.jobId} AND status='active' FOR UPDATE`;
+      WHERE job_id=${input.jobId} AND status='active' FOR NO KEY UPDATE`;
     if (!attempt || attempt.cancel_requested) return reject("COMPLETION_ATTEMPT_INACTIVE", "Completion repair requires the active, uncancelled Attempt");
     const [knowledgeOwner] = await tx`SELECT id FROM project_knowledge_receipts
       WHERE job_id=${input.jobId} AND idempotency_key=${input.key}`;

@@ -1416,7 +1416,7 @@ export function createEventIngestionSideEffectApplication(
                     : payload;
     // Preserve the fail-fast parse boundary before taking the Job row lock.
     const hubDecision = type === "hub_decision" ? parseHubDecisionPayload(payload) : undefined;
-    const [job] = await tx`SELECT * FROM jobs WHERE id = ${jobId} FOR UPDATE`;
+    const [job] = await tx`SELECT * FROM jobs WHERE id = ${jobId} FOR NO KEY UPDATE`;
     if (!job) throw new Error(`job ${jobId} 不存在`);
     assertSemanticJobRunning(job as Record<string, unknown>, type, services);
     assertSemanticToolAuthority(job as Record<string, unknown>, type);

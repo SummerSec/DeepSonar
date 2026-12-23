@@ -284,13 +284,13 @@ async function appendAndApplyBundle(
     // convergence commit or roll back together.  This removes the crash gap
     // that a Job-only append followed by a second transaction would create.
     if (hint.canvasId) {
-      const [canvas] = await tx`SELECT id FROM canvases WHERE id = ${hint.canvasId} FOR UPDATE`;
+      const [canvas] = await tx`SELECT id FROM canvases WHERE id = ${hint.canvasId} FOR NO KEY UPDATE`;
       if (!canvas) throw new Error(`canvas ${hint.canvasId} does not exist`);
     }
 
     await lockContinuationBudget(tx, jobId, false);
     const [job] = await tx<{ id: string; canvas_id: string | null; status: string }[]>`
-      SELECT id, canvas_id, status FROM jobs WHERE id = ${jobId} FOR UPDATE`;
+      SELECT id, canvas_id, status FROM jobs WHERE id = ${jobId} FOR NO KEY UPDATE`;
     if (!job) throw new Error(`job ${jobId} does not exist`);
     const [attempt] = await tx<{ id: string }[]>`
       SELECT id FROM job_attempts

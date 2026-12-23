@@ -65,7 +65,7 @@ function database(options: {
       return (async () => {
         const query = input.join("?").replace(/\s+/gu, " ").trim();
         if (query.startsWith("SELECT id FROM jobs")) {
-          assert.match(query, /FOR UPDATE$/u);
+          assert.match(query, /FOR (?:NO KEY )?UPDATE$/u);
           assert.equal(values[0], jobId);
           await lock(transaction, "job");
           return rows.has("job") ? [read("job")] : [];
