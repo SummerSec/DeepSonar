@@ -25,8 +25,10 @@ function has(body: string, value: string): void { assert.ok(body.includes(value)
 const history = ["protocols", "records", "observations"];
 
 test("quality foundation has exactly six stable tables and synchronized current schema", () => {
-  assert.equal(SCHEMA_VERSION, 100);
+  assert.equal(SCHEMA_VERSION, 101);
   has(schema, `VALUES ('global', ${SCHEMA_VERSION})`);
+  has(schema, "CREATE INDEX project_finding_quality_work_pending_idx");
+  has(schema, "WHERE status IN ('pending', 'running') AND processed_generation < generation;");
   const manifest = parseTableManifest(schema);
   assert.deepEqual([...manifest.keys()].filter(name => name.startsWith(prefix)).sort(), Object.keys(expected).map(name => prefix + name).sort());
   for (const [name, columns] of Object.entries(expected)) {

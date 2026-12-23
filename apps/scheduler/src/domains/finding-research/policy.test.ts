@@ -7,14 +7,19 @@ import {
   stripLocationDecorations,
 } from "./anchors.js";
 import {
+  FINDING_RESEARCH_ANCHOR_MATCH_SCORE,
   FINDING_RESEARCH_MERGE_THRESHOLD,
   FINDING_RESEARCH_PROMPT_REVISION,
+  FINDING_RESEARCH_SUMMARY_LEAD_CHARS,
   FindingResearchJudgeError,
+  ResearchAnchorIndex,
   clusterCandidates,
   heuristicCompare,
   locationParts,
+  matchFindingAgainstCanonicals,
   rankCanonicalSet,
   reclusterAllCandidates,
+  researchTokens,
   runResearchPipeline,
   semanticSimilarity,
   type ResearchCandidate,
@@ -878,5 +883,219 @@ test("#1725 recluster CLI 参数解析默认 dry-run 并拒绝冲突与非法参
   assert.throws(
     () => parseReclusterCliArgs(["--project-id", pid], ""),
     (err: unknown) => err instanceof ReclusterCliInputError && err.code === "RECLUSTER_DATABASE_URL_REQUIRED",
+  );
+});
+
+/** 原两两全量比较参考实现（无预分词、无倒排索引），用于逐位等价性对照。 */
+function legacyPairwiseCompare(
+  candidate: ResearchCandidate,
+  anchors: readonly ResearchCandidate[],
+): { matchAnchorId: string | null; reason: string } {
+  const jaccardRef = (left: Set<string>, right: Set<string>): number => {
+    if (left.size === 0 && right.size === 0) return 0;
+    let inter = 0;
+    for (const token of left) if (right.has(token)) inter += 1;
+    return inter / (left.size + right.size - inter);
+  };
+  const leadOf = (summary: string | null | undefined): string => {
+    const raw = String(summary ?? "").trim();
+    if (!raw) return "";
+    return raw.length <= FINDING_RESEARCH_SUMMARY_LEAD_CHARS ? raw : raw.slice(0, FINDING_RESEARCH_SUMMARY_LEAD_CHARS);
+  };
+  const baseSim = (left: ResearchCandidate, right: ResearchCandidate): number => {
+    const leadLeft = leadOf(left.summary);
+    const leadRight = leadOf(right.summary);
+    const combinedScore = jaccardRef(researchTokens(left.title, leadLeft), researchTokens(right.title, leadRight));
+    const titleOnlyScore = jaccardRef(researchTokens(left.title), researchTokens(right.title));
+    const leadSummaryScore = jaccardRef(researchTokens(leadLeft), researchTokens(leadRight));
+    if (combinedScore === 0 && titleOnlyScore === 0 && leadSummaryScore === 0) return 0;
+    const splitScore = titleOnlyScore > 0 ? 0.75 * titleOnlyScore + 0.25 * leadSummaryScore : 0.6 * leadSummaryScore;
+    const textScore = Math.max(combinedScore, splitScore);
+    const leftLoc = locationParts(left.location);
+    const rightLoc = locationParts(right.location);
+    const locationScore = leftLoc.exact && leftLoc.exact === rightLoc.exact
+      ? 1
+      : leftLoc.file && leftLoc.file === rightLoc.file ? 0.5 : 0;
+    const categoryScore = left.category && right.category ? (left.category === right.category ? 1 : 0) : 0.5;
+    return 0.55 * textScore + 0.3 * locationScore + 0.15 * categoryScore;
+  };
+
+  const candidateAnchors = extractUpstreamAnchors(candidate.title, candidate.summary);
+  let bestAnchorHit: { id: string; score: number; matched: string[] } | null = null;
+  let bestSemantic: { id: string; score: number } | null = null;
+  for (const anchor of anchors) {
+    const anchorRefs = extractUpstreamAnchors(anchor.title, anchor.summary);
+    const shared = matchUpstreamAnchors(candidateAnchors, anchorRefs);
+    if (shared.length > 0) {
+      const score = Math.max(baseSim(candidate, anchor), FINDING_RESEARCH_ANCHOR_MATCH_SCORE);
+      if (!bestAnchorHit || shared.length > bestAnchorHit.matched.length || (shared.length === bestAnchorHit.matched.length && score > bestAnchorHit.score)) {
+        bestAnchorHit = { id: anchor.id, score, matched: shared };
+      }
+      continue;
+    }
+    if (hasConflictingUpstreamAnchors(candidateAnchors, anchorRefs)) continue;
+    const score = baseSim(candidate, anchor);
+    if (!bestSemantic || score > bestSemantic.score) {
+      bestSemantic = { id: anchor.id, score };
+    }
+  }
+  if (bestAnchorHit) {
+    return {
+      matchAnchorId: bestAnchorHit.id,
+      reason: `shared upstream anchor ${bestAnchorHit.matched.join(", ")} with ${bestAnchorHit.id} (score ${bestAnchorHit.score.toFixed(2)}); keep source finding`,
+    };
+  }
+  if (!bestSemantic || bestSemantic.score < FINDING_RESEARCH_MERGE_THRESHOLD) {
+    return {
+      matchAnchorId: null,
+      reason: `no semantic anchor above ${FINDING_RESEARCH_MERGE_THRESHOLD}; grow canonical set`,
+    };
+  }
+  return {
+    matchAnchorId: bestSemantic.id,
+    reason: `same root cause as ${bestSemantic.id} (score ${bestSemantic.score.toFixed(2)}); keep source finding`,
+  };
+}
+
+test("600 条多样样本下双倒排索引聚类与增量匹配与原两两全量比较 exactDiffs === 0 且显著加速", () => {
+  const categories = ["memory", "injection", "xss", "auth", "rce", "ssrf", null] as const;
+  const subsys = [
+    "blink", "v8", "dawn", "pdfium", "skia", "net", "storage", "media", "gpu", "mojo",
+    "indexeddb", "service_worker", "payments", "webgpu", "webrtc", "audio", "crypto", "sandbox",
+  ];
+  const corpus: ResearchCandidate[] = [];
+  const total = 600;
+  for (let i = 0; i < total; i += 1) {
+    const mod = subsys[i % subsys.length]!;
+    const bucket = Math.floor(i / 3);
+    const variant = i % 3;
+    const createdAt = new Date(Date.UTC(2026, 11, 1, 0, Math.floor(i / 60), i % 60)).toISOString();
+    if (i < 60 && variant > 0) {
+      // 上游 Bug + 短/长 fix_commit 前缀共享簇
+      const bug = 43000000 + bucket * 17;
+      const sha = variant === 1 ? `a1b2c3d${String(bucket).padStart(5, "0")}` : `a1b2c3d${String(bucket).padStart(5, "0")}ff9988`;
+      corpus.push(finding({
+        id: `f-${String(i).padStart(4, "0")}`,
+        title: `异源描述 ${mod} 生命周期异常 变体 ${variant}（crbug.com/${bug}）`,
+        location: variant === 1
+          ? `chromium/src@9f8e7d6c5b4a:components/${mod}/unit_${bucket}.cc:${100 + bucket}`
+          : `components/${mod}/unit_${bucket}.cc:${100 + bucket} (M159 9f8e7d6c5b4a)`,
+        summary: `确认同源上游修复提交 fixed in commit ${sha}，${"背景日志噪声：".repeat(35)}`,
+        category: categories[bucket % categories.length]!,
+        createdAt,
+      }));
+      continue;
+    }
+    if (i >= 60 && i < 120 && variant === 2) {
+      // 同文件但明确冲突的不同 Bug 号，以及 7 位 SHA 相同前缀但后段不同的非匹配提交
+      const conflictBug = 49000000 + i;
+      corpus.push(finding({
+        id: `f-${String(i).padStart(4, "0")}`,
+        title: `子系统 ${mod} 解析器边界检查缺失 编号 ${bucket}（crbug ${conflictBug}）`,
+        location: `src/${mod}/parser_${bucket}.cc:${50 + bucket}`,
+        summary: `固定边界检查缺陷，修复提交 fixed in commit deadbee${String(i).padStart(5, "0")}，独立路径。`,
+        category: categories[bucket % categories.length]!,
+        createdAt,
+      }));
+      continue;
+    }
+    if (i >= 120 && i < 240 && variant === 1) {
+      // 纯文本语义重复（无上游 Bug 锚点，含长摘要与位置装饰差异）
+      corpus.push(finding({
+        id: `f-${String(i).padStart(4, "0")}`,
+        title: `子系统 ${mod} 解析器边界检查缺失 编号 ${bucket} 复测`,
+        location: `src/${mod}/parser_${bucket}.cc:${50 + bucket} (M159 abcdef1234)`,
+        summary: `边界校验遗漏导致堆越界访问 场景 ${bucket}。${"补充追踪详情：".repeat(30)}`,
+        category: categories[bucket % categories.length]!,
+        createdAt,
+      }));
+      continue;
+    }
+    if (i === 598 || i === 599) {
+      // 显式平分场景：两条完全等价但先出现者必须稳定胜出
+      corpus.push(finding({
+        id: `f-${String(i).padStart(4, "0")}`,
+        title: "完全同分平局验证标题 unique_tiebreak_alpha",
+        location: "src/tie/case.ts:10",
+        summary: "平局场景摘要 unique_tiebreak_beta",
+        category: "auth",
+        createdAt,
+      }));
+      continue;
+    }
+    const uniqueBug = i < 120 ? `（crbug ${43000000 + bucket * 17}）` : "";
+    const uniqueCommit = i >= 60 && i < 120 ? ` fixed in commit deadbee${String(bucket).padStart(5, "0")}` : "";
+    corpus.push(finding({
+      id: `f-${String(i).padStart(4, "0")}`,
+      title: `子系统 ${mod} 解析器边界检查缺失 编号 ${bucket} 独有标记_${i}${uniqueBug}`,
+      location: `src/${mod}/parser_${bucket}.cc:${50 + bucket}`,
+      summary: `边界校验遗漏导致堆越界访问 场景 ${bucket} 轨迹_${i}。${uniqueCommit}`,
+      category: categories[bucket % categories.length]!,
+      createdAt,
+    }));
+  }
+
+  const refStart = performance.now();
+  const baseline = clusterCandidates(corpus, [], {
+    batchLimit: corpus.length,
+    judge: { compare: legacyPairwiseCompare },
+  });
+  const refMs = performance.now() - refStart;
+
+  const optStart = performance.now();
+  const optimized = clusterCandidates(corpus, [], { batchLimit: corpus.length });
+  const optMs = performance.now() - optStart;
+
+  let exactDiffs = 0;
+  assert.equal(optimized.assignments.length, baseline.assignments.length);
+  for (let i = 0; i < baseline.assignments.length; i += 1) {
+    const a = baseline.assignments[i]!;
+    const b = optimized.assignments[i]!;
+    if (
+      a.findingId !== b.findingId
+      || a.clusterId !== b.clusterId
+      || a.canonicalFindingId !== b.canonicalFindingId
+      || a.isCanonical !== b.isCanonical
+      || a.dedupeReason !== b.dedupeReason
+    ) {
+      exactDiffs += 1;
+    }
+  }
+  assert.equal(exactDiffs, 0, "全量聚类结果必须与旧两两比较逐位完全一致");
+  assert.ok(refMs > optMs * 3, `双倒排索引全量聚类应显著快于旧两两比较（ref=${refMs.toFixed(1)}ms, opt=${optMs.toFixed(1)}ms）`);
+
+  // 单条增量匹配对照：复用 ResearchAnchorIndex 对 80 条新候选逐条查重
+  const canonicals = optimized.newAnchors;
+  const anchorIndex = new ResearchAnchorIndex(canonicals);
+  const probes = corpus.slice(0, 80).map((item, idx) => ({
+    ...item,
+    id: `probe-${idx}`,
+  }));
+
+  const incRefStart = performance.now();
+  const incBaseline = probes.map((item) =>
+    matchFindingAgainstCanonicals(item, canonicals, { judge: { compare: legacyPairwiseCompare } }),
+  );
+  const incRefMs = performance.now() - incRefStart;
+
+  const incOptStart = performance.now();
+  const incOptimized = probes.map((item) =>
+    matchFindingAgainstCanonicals(item, canonicals, { index: anchorIndex }),
+  );
+  const incOptMs = performance.now() - incOptStart;
+
+  let incDiffs = 0;
+  for (let i = 0; i < probes.length; i += 1) {
+    if (JSON.stringify(incBaseline[i]) !== JSON.stringify(incOptimized[i])) incDiffs += 1;
+  }
+  assert.equal(incDiffs, 0, "增量单条匹配结果必须与旧全量扫描逐位完全一致");
+  assert.ok(incRefMs > incOptMs * 10, `增量倒排查重应大幅快于全量扫描（ref=${incRefMs.toFixed(2)}ms, opt=${incOptMs.toFixed(2)}ms）`);
+
+  // 自定义 judge 命中未知 anchor 仍必须 fail closed 抛出 FindingResearchJudgeError
+  assert.throws(
+    () => matchFindingAgainstCanonicals(probes[0]!, canonicals, {
+      judge: { compare: () => ({ matchAnchorId: "missing-anchor", reason: "bad" }) },
+    }),
+    FindingResearchJudgeError,
   );
 });

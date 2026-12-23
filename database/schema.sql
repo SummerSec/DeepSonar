@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 100);
+INSERT INTO schema_meta (id, version) VALUES ('global', 101);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -119,6 +119,7 @@ CREATE UNIQUE INDEX jobs_one_active_verify_per_finding
   WHERE type = 'verify_finding'
     AND finding_id IS NOT NULL
     AND status IN ('pending','claimed','provisioning','running','waiting_human');
+CREATE INDEX jobs_finding_idx ON jobs (finding_id) WHERE finding_id IS NOT NULL;
 
 -- 调度器拥有的单次 Job 执行程序计数器。
 -- Job 仍是宏观生命周期权威；此行只解释当前执行位置，Agent 不能写入。
@@ -595,6 +596,8 @@ CREATE TABLE project_finding_identity_source_revisions (
 );
 CREATE INDEX project_finding_identity_source_revisions_current_idx
   ON project_finding_identity_source_revisions(project_id, source_id, finding_id, revision);
+CREATE INDEX project_finding_identity_source_revisions_root_cause_idx
+  ON project_finding_identity_source_revisions(project_id, (identity_fields_json ->> 'root_cause'), finding_id);
 CREATE FUNCTION deepsonar_identity_source_revision_append_only() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -786,6 +789,9 @@ CREATE TABLE project_finding_quality_work (
   FOREIGN KEY (dataset_record_id, project_id, protocol_id) REFERENCES project_finding_quality_records(id, project_id, protocol_id),
   FOREIGN KEY (evaluation_record_id, project_id, protocol_id) REFERENCES project_finding_quality_records(id, project_id, protocol_id)
 );
+CREATE INDEX project_finding_quality_work_pending_idx
+  ON project_finding_quality_work (updated_at, project_id, protocol_id)
+  WHERE status IN ('pending', 'running') AND processed_generation < generation;
 -- Raw selector trace and raw decisions only; human labels belong to sealed records.
 CREATE TABLE project_finding_quality_observations (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -870,6 +876,7 @@ CREATE INDEX findings_artifact_idx ON findings (artifact_id) WHERE artifact_id I
 CREATE INDEX findings_filter_idx ON findings (project_id, severity, verify_status);
 CREATE INDEX findings_profile_category_idx ON findings (project_id, profile, category, verify_status);
 CREATE INDEX findings_disposition_idx ON findings (project_id, disposition, updated_at DESC);
+CREATE INDEX findings_project_created_idx ON findings (project_id, created_at DESC, id DESC);
 CREATE INDEX findings_title_trgm ON findings USING gin (title gin_trgm_ops);
 CREATE INDEX findings_location_trgm ON findings USING gin (location gin_trgm_ops);
 CREATE INDEX findings_summary_trgm ON findings USING gin (summary gin_trgm_ops);
@@ -1030,6 +1037,8 @@ CREATE INDEX finding_dedupe_clusters_canvas_idx
   ON finding_dedupe_clusters (canvas_id, updated_at DESC);
 CREATE UNIQUE INDEX finding_dedupe_clusters_canonical_uniq
   ON finding_dedupe_clusters (canvas_id, canonical_finding_id);
+CREATE INDEX finding_dedupe_clusters_project_canonical_idx
+  ON finding_dedupe_clusters (project_id, canonical_finding_id);
 
 CREATE TABLE finding_research (
   finding_id uuid PRIMARY KEY REFERENCES findings(id) ON DELETE CASCADE,
@@ -1050,6 +1059,8 @@ CREATE INDEX finding_research_canvas_canonical_idx
   ON finding_research (canvas_id, is_canonical);
 CREATE INDEX finding_research_cluster_idx
   ON finding_research (dedupe_cluster_id);
+CREATE INDEX finding_research_project_canonical_idx
+  ON finding_research (project_id, is_canonical);
 
 CREATE TABLE shared_asset_blobs (
   content_sha256 text PRIMARY KEY,
