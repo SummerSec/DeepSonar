@@ -350,3 +350,83 @@ test("项目目标条：暂停/恢复、已达成开启下一轮、等待人工�
     await env.cleanup();
   }
 });
+
+test("项目目标条：首次从空调度记录收到 dispatched 决策时触发任务列表刷新，重复轮询不重触，后续新派发再触发", async () => {
+  const env = await setupDom();
+  let currentData = makeResponse({
+    ui_mode: "active",
+    current_round: makeRound(),
+    decisions: [],
+  });
+  let dispatchedCalls = 0;
+
+  const mocks = [
+    mock.method(goalAutopilotApi, "get", async () => currentData),
+  ];
+
+  const makeDispatched = (id: string, canvasId: string) => ({
+    id,
+    project_id: PROJECT_ID,
+    goal_round_id: "22222222-2222-4222-8222-222222222222",
+    goal_revision: 1,
+    trigger_signal: "project_idle" as const,
+    trigger_canvas_id: null,
+    decision_job_id: null,
+    outcome: "dispatched" as const,
+    reason_code: "dispatched",
+    reason_detail: "自动补位新任务",
+    dispatched_canvas_ids: [canvasId],
+    created_at: "2026-12-23T12:00:00.000Z",
+  });
+
+  try {
+    await act(async () => {
+      env.root.render(
+        createElement(
+          MemoryRouter,
+          null,
+          createElement(ProjectGoalBar, {
+            projectId: PROJECT_ID,
+            projectActive: true,
+            onTaskDispatched: () => { dispatchedCalls += 1; },
+          }),
+        ),
+      );
+    });
+    assert.equal(dispatchedCalls, 0, "首屏加载不得误触发刷新");
+
+    // 1. 首次从空列表变为第 1 条 dispatched -> 必须触发一次刷新
+    currentData = makeResponse({
+      ui_mode: "active",
+      current_round: makeRound(),
+      decisions: [makeDispatched("55555555-5555-4555-8555-555555555551", "66666666-6666-4666-8666-666666666661")],
+    });
+    await act(async () => {
+      for (const cb of env.polls.values()) cb();
+    });
+    assert.equal(dispatchedCalls, 1, "首次自动派发必须触发 onTaskDispatched");
+
+    // 2. 相同决策 ID 再次轮询 -> 不得重复触发
+    await act(async () => {
+      for (const cb of env.polls.values()) cb();
+    });
+    assert.equal(dispatchedCalls, 1);
+
+    // 3. 出现第 2 条新 dispatched -> 再次触发
+    currentData = makeResponse({
+      ui_mode: "active",
+      current_round: makeRound(),
+      decisions: [
+        makeDispatched("55555555-5555-4555-8555-555555555552", "66666666-6666-4666-8666-666666666662"),
+        makeDispatched("55555555-5555-4555-8555-555555555551", "66666666-6666-4666-8666-666666666661"),
+      ],
+    });
+    await act(async () => {
+      for (const cb of env.polls.values()) cb();
+    });
+    assert.equal(dispatchedCalls, 2);
+  } finally {
+    for (const m of mocks.reverse()) m.mock.restore();
+    await env.cleanup();
+  }
+});

@@ -202,14 +202,14 @@ export function ProjectGoalBar({
 
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
-  const lastDispatchedDecisionIdRef = useRef<string | null>(null);
+  const lastDispatchedDecisionIdRef = useRef<string | null | undefined>(undefined);
   const onTaskDispatchedRef = useRef(onTaskDispatched);
   onTaskDispatchedRef.current = onTaskDispatched;
 
   const syncDispatchedNotice = useCallback((next: ProjectGoalAutopilotResponse, isInitial: boolean) => {
     const latestDispatched = next.decisions.find((d) => d.outcome === "dispatched");
     const nextId = latestDispatched?.id ?? null;
-    if (!isInitial && nextId && lastDispatchedDecisionIdRef.current !== null && nextId !== lastDispatchedDecisionIdRef.current) {
+    if (!isInitial && lastDispatchedDecisionIdRef.current !== undefined && nextId && nextId !== lastDispatchedDecisionIdRef.current) {
       onTaskDispatchedRef.current?.();
     }
     lastDispatchedDecisionIdRef.current = nextId;
@@ -261,7 +261,7 @@ export function ProjectGoalBar({
     setUnsetTaskCount(DEFAULT_MAX_DISPATCH_PER_WAKE);
     setActionError(null);
     setFeedback(null);
-    lastDispatchedDecisionIdRef.current = null;
+    lastDispatchedDecisionIdRef.current = undefined;
 
     void load(true);
     const timer = globalThis.setInterval(() => {
