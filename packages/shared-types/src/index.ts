@@ -1629,6 +1629,7 @@ const HubDecisionEnvelopeInput = z
     intents: z.unknown().optional(),
     recovery: CompletionRecoveryDecision.optional(),
     plan_basis: PlanDecisionBasis.optional(),
+    expected_revision: HubDecisionRevision.optional(),
   })
   .strict();
 

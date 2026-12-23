@@ -579,7 +579,7 @@ export function createEventIngestionSideEffectApplication(
       throw new ControlInputError("recovery_not_authorized", "A directed recovery Hub cannot issue ordinary complete or intents", "recovery");
     }
     if (decision.recovery) await validateCompletionRecoveryDecision(tx, job, decision.recovery, {
-      final: phase === "apply", eventId: services.eventId,
+      final: phase === "apply", eventId: services.eventId, expectedRevision: decision.expected_revision,
     });
     if (decision.expected_revision) {
       const currentRevision = await (services.hubDecisionRevisionLookup ?? computeHubDecisionRevision)(
@@ -1852,7 +1852,7 @@ export function createEventIngestionSideEffectApplication(
       );
       if (!validation) return;
       if (validation.decision.recovery) {
-        await applyCompletionRecoveryDecision(tx, job, validation.decision.recovery, services.eventId ?? "");
+        await applyCompletionRecoveryDecision(tx, job, validation.decision.recovery, services.eventId ?? "", validation.decision.expected_revision);
         return;
       }
       const {
