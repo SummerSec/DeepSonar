@@ -13,7 +13,11 @@ import {
   WorkspaceSnapshotBenchmarkManifest,
   WorkspaceSnapshotFrozenRef,
 } from "@deepsonar/shared-types";
-import { filterWorkspaceSnapshotsForRole } from "./runtime-bridge.js";
+import {
+  collectRoleVisibleWorkspaceSnapshotsPage,
+  filterWorkspaceSnapshotsForRole,
+  type WorkspaceSnapshotFilterRow,
+} from "./runtime-bridge.js";
 import {
   assertWorkspaceSnapshotBlobUri,
   LocalBlobStore,
@@ -514,4 +518,120 @@ test("A-T2: list_workspace_snapshots schema rejects foreign scope fields and enf
     assert.ok(view.items.every((item) => item.kind !== "analysis_context"));
     assert.ok(view.items.every((item) => !(item.kind === "build_and_index_cache" && item.origin === "agent")));
   }
+});
+
+test("A-T2 P1: list_workspace_snapshots bounded batch scan terminates cleanly on 100-row boundary and role-filtered tail pages", async () => {
+  const makeRow = (
+    idx: number,
+    kind: WorkspaceSnapshotFilterRow["kind"],
+    origin: WorkspaceSnapshotFilterRow["origin"] = "agent",
+  ): WorkspaceSnapshotFilterRow => ({
+    id: `00000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+    kind,
+    snapshot_version: idx + 1,
+    content_sha256: String(idx % 10).repeat(64),
+    mount_path:
+      kind === "source_baseline"
+        ? SOURCE_BASELINE_MOUNT_PATH
+        : kind === "build_and_index_cache"
+          ? BUILD_AND_INDEX_CACHE_MOUNT_PATH
+          : ANALYSIS_CONTEXT_MOUNT_PATH,
+    origin,
+    status: "active",
+    file_count: 10,
+    archive_bytes: 512,
+    unpacked_bytes: 1024,
+    created_at: "2026-12-23T00:00:00.000Z",
+  });
+
+  // 1. 恰好 100 条全部可见快照：offset=80, limit=20 必须返回 20 条且 hasMore=false（不再恒真）
+  const exact100 = Array.from({ length: 100 }, (_, i) => makeRow(i, "source_baseline"));
+  const tailExact100 = await collectRoleVisibleWorkspaceSnapshotsPage({
+    fetchBatch: async (batchOffset, batchLimit) => exact100.slice(batchOffset, batchOffset + batchLimit),
+    role: { roleKind: "role", roleName: "audit" },
+    offset: 80,
+    limit: 20,
+  });
+  assert.equal(tailExact100.items.length, 20);
+  assert.equal(tailExact100.hasMore, false);
+  assert.equal(tailExact100.scanTruncated, false);
+
+  // 2. 101 条可见快照：offset=80, limit=20 必须 hasMore=true，下一页 offset=100 返回最后 1 条且 hasMore=false
+  const rows101 = Array.from({ length: 101 }, (_, i) => makeRow(i, "source_baseline"));
+  const pageBeforeEnd = await collectRoleVisibleWorkspaceSnapshotsPage({
+    fetchBatch: async (batchOffset, batchLimit) => rows101.slice(batchOffset, batchOffset + batchLimit),
+    role: { roleKind: "role", roleName: "audit" },
+    offset: 80,
+    limit: 20,
+  });
+  assert.equal(pageBeforeEnd.items.length, 20);
+  assert.equal(pageBeforeEnd.hasMore, true);
+  const lastSingle = await collectRoleVisibleWorkspaceSnapshotsPage({
+    fetchBatch: async (batchOffset, batchLimit) => rows101.slice(batchOffset, batchOffset + batchLimit),
+    role: { roleKind: "role", roleName: "audit" },
+    offset: 100,
+    limit: 20,
+  });
+  assert.equal(lastSingle.items.length, 1);
+  assert.equal(lastSingle.hasMore, false);
+
+  // 3. 100 条快照含 40 条 analysis_context，review 仅可见 60 条：
+  //    offset=40, limit=20 满尾页 hasMore=false；offset=60, limit=20 返回空页且 hasMore=false（彻底杜绝死循环）
+  const mixed100 = [
+    ...Array.from({ length: 40 }, (_, i) => makeRow(i, "analysis_context", "agent")),
+    ...Array.from({ length: 60 }, (_, i) => makeRow(40 + i, "source_baseline", "agent")),
+  ];
+  const reviewTail = await collectRoleVisibleWorkspaceSnapshotsPage({
+    fetchBatch: async (batchOffset, batchLimit) => mixed100.slice(batchOffset, batchOffset + batchLimit),
+    role: { roleKind: "role", roleName: "review" },
+    offset: 40,
+    limit: 20,
+  });
+  assert.equal(reviewTail.items.length, 20);
+  assert.equal(reviewTail.hasMore, false);
+  assert.equal(reviewTail.omittedByRoleBoundary, 40);
+
+  const reviewPastEnd = await collectRoleVisibleWorkspaceSnapshotsPage({
+    fetchBatch: async (batchOffset, batchLimit) => mixed100.slice(batchOffset, batchOffset + batchLimit),
+    role: { roleKind: "role", roleName: "review" },
+    offset: 60,
+    limit: 20,
+  });
+  assert.equal(reviewPastEnd.items.length, 0);
+  assert.equal(reviewPastEnd.hasMore, false);
+  assert.equal(reviewPastEnd.omittedByRoleBoundary, 40);
+
+  // 4. 跨批次顺扫：前 100 条全是 analysis_context，后 15 条是 source_baseline，review 首屏仍能拿到全部 15 条
+  const hiddenFront115 = [
+    ...Array.from({ length: 100 }, (_, i) => makeRow(i, "analysis_context", "agent")),
+    ...Array.from({ length: 15 }, (_, i) => makeRow(100 + i, "source_baseline", "agent")),
+  ];
+  const reviewCrossBatch = await collectRoleVisibleWorkspaceSnapshotsPage({
+    fetchBatch: async (batchOffset, batchLimit) => hiddenFront115.slice(batchOffset, batchOffset + batchLimit),
+    role: { roleKind: "role", roleName: "review" },
+    offset: 0,
+    limit: 20,
+  });
+  assert.equal(reviewCrossBatch.items.length, 15);
+  assert.equal(reviewCrossBatch.omittedByRoleBoundary, 100);
+  assert.equal(reviewCrossBatch.hasMore, false);
+
+  // 5. 硬扫描上限：超深 offset 不会无界全表扫描，且返回 hasMore=false + scanTruncated=true 保证翻页终止
+  let batchesFetched = 0;
+  const hugeRows = Array.from({ length: 500 }, (_, i) => makeRow(i, "source_baseline"));
+  const capped = await collectRoleVisibleWorkspaceSnapshotsPage({
+    fetchBatch: async (batchOffset, batchLimit) => {
+      batchesFetched += 1;
+      return hugeRows.slice(batchOffset, batchOffset + batchLimit);
+    },
+    role: { roleKind: "role", roleName: "audit" },
+    offset: 300,
+    limit: 20,
+    batchSize: 50,
+    maxScanRows: 150,
+  });
+  assert.equal(batchesFetched, 3);
+  assert.equal(capped.items.length, 0);
+  assert.equal(capped.hasMore, false);
+  assert.equal(capped.scanTruncated, true);
 });

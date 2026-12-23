@@ -316,23 +316,25 @@ export interface AgentWorkspaceSnapshotListItem {
   is_finding: false;
 }
 
+export interface WorkspaceSnapshotFilterRow {
+  id: string;
+  kind: WorkspaceSnapshotKind;
+  snapshot_version: number;
+  content_sha256: string;
+  mount_path: string;
+  origin: WorkspaceSnapshotOrigin;
+  status?: string;
+  file_count: number;
+  archive_bytes: number;
+  unpacked_bytes: number;
+  source_meta_json?: Record<string, unknown>;
+  labels_json?: Record<string, string>;
+  created_at: string;
+}
+
 /** 按角色独立复核边界过滤工作区快照列表，并剥离存储内部字段（不含 blob_uri）。 */
 export function filterWorkspaceSnapshotsForRole(
-  items: ReadonlyArray<{
-    id: string;
-    kind: WorkspaceSnapshotKind;
-    snapshot_version: number;
-    content_sha256: string;
-    mount_path: string;
-    origin: WorkspaceSnapshotOrigin;
-    status?: string;
-    file_count: number;
-    archive_bytes: number;
-    unpacked_bytes: number;
-    source_meta_json?: Record<string, unknown>;
-    labels_json?: Record<string, string>;
-    created_at: string;
-  }>,
+  items: ReadonlyArray<WorkspaceSnapshotFilterRow>,
   role: { roleKind: string; roleName: string },
 ): { items: AgentWorkspaceSnapshotListItem[]; omittedByRoleBoundary: number } {
   const allowed: AgentWorkspaceSnapshotListItem[] = [];
@@ -374,6 +376,61 @@ export function filterWorkspaceSnapshotsForRole(
   return { items: allowed, omittedByRoleBoundary };
 }
 
+const LIST_WORKSPACE_SNAPSHOTS_BATCH_SIZE = 100;
+/** 单次控制面查询硬扫描上限，避免深翻页或高过滤比场景无界全表扫描。 */
+const LIST_WORKSPACE_SNAPSHOTS_MAX_SCAN_ROWS = 2_000;
+
+/**
+ * 按批次顺扫底层快照并实时套用角色可见性过滤，直至凑满 `offset + limit + 1` 条角色可见项、
+ * 底层耗尽或命中硬扫描上限。`hasMore` 仅在真实观察到下一条角色可见项时为 true，彻底杜绝空页死循环。
+ */
+export async function collectRoleVisibleWorkspaceSnapshotsPage(input: {
+  fetchBatch: (batchOffset: number, batchLimit: number) => Promise<ReadonlyArray<WorkspaceSnapshotFilterRow>>;
+  role: { roleKind: string; roleName: string };
+  offset: number;
+  limit: number;
+  batchSize?: number;
+  maxScanRows?: number;
+}): Promise<{
+  items: AgentWorkspaceSnapshotListItem[];
+  hasMore: boolean;
+  omittedByRoleBoundary: number;
+  scanTruncated: boolean;
+}> {
+  const offset = Math.max(0, Math.trunc(input.offset));
+  const limit = Math.max(1, Math.trunc(input.limit));
+  const batchSize = Math.max(1, Math.min(Math.trunc(input.batchSize ?? LIST_WORKSPACE_SNAPSHOTS_BATCH_SIZE), 100));
+  const maxScanRows = Math.max(batchSize, Math.trunc(input.maxScanRows ?? LIST_WORKSPACE_SNAPSHOTS_MAX_SCAN_ROWS));
+  const targetVisibleCount = offset + limit + 1;
+
+  const visible: AgentWorkspaceSnapshotListItem[] = [];
+  let omittedByRoleBoundary = 0;
+  let batchOffset = 0;
+  let scanned = 0;
+  let exhausted = false;
+
+  while (visible.length < targetVisibleCount && scanned < maxScanRows) {
+    const requestLimit = Math.min(batchSize, maxScanRows - scanned);
+    const batch = await input.fetchBatch(batchOffset, requestLimit);
+    scanned += batch.length;
+    batchOffset += batch.length;
+    if (batch.length > 0) {
+      const filtered = filterWorkspaceSnapshotsForRole(batch, input.role);
+      visible.push(...filtered.items);
+      omittedByRoleBoundary += filtered.omittedByRoleBoundary;
+    }
+    if (batch.length < requestLimit) {
+      exhausted = true;
+      break;
+    }
+  }
+
+  const items = visible.slice(offset, offset + limit);
+  const hasMore = visible.length > offset + limit;
+  const scanTruncated = !hasMore && !exhausted && scanned >= maxScanRows;
+  return { items, hasMore, omittedByRoleBoundary, scanTruncated };
+}
+
 /** 受控 Agent Control API `list_workspace_snapshots`（有界只读，严格绑定当前 Job 画布与角色边界）。 */
 export async function executeAgentListWorkspaceSnapshots(input: {
   projectId: string;
@@ -399,26 +456,35 @@ export async function executeAgentListWorkspaceSnapshots(input: {
   const limit = parsed.data.limit ?? 20;
   const offset = parsed.data.offset ?? 0;
   try {
-    const fetched = await listCanvasWorkspaceSnapshots(sql, {
-      projectId: input.projectId,
-      canvasId: input.canvasId,
-      kind: parsed.data.kind,
-      includeInactive: false,
-      limit: Math.min(100, offset + limit + 1),
-      offset: 0,
+    const pageResult = await collectRoleVisibleWorkspaceSnapshotsPage({
+      fetchBatch: async (batchOffset, batchLimit) => {
+        const fetched = await listCanvasWorkspaceSnapshots(sql, {
+          projectId: input.projectId,
+          canvasId: input.canvasId!,
+          kind: parsed.data.kind,
+          includeInactive: false,
+          limit: batchLimit,
+          offset: batchOffset,
+        });
+        return fetched.items;
+      },
+      role: {
+        roleKind: input.roleKind,
+        roleName: input.roleName,
+      },
+      offset,
+      limit,
     });
-    const { items: filtered, omittedByRoleBoundary } = filterWorkspaceSnapshotsForRole(fetched.items, {
-      roleKind: input.roleKind,
-      roleName: input.roleName,
-    });
-    const page = filtered.slice(offset, offset + limit);
     return {
-      items: page,
-      total_returned: page.length,
+      items: pageResult.items,
+      total_returned: pageResult.items.length,
       limit,
       offset,
-      has_more: filtered.length > offset + limit || fetched.items.length >= 100,
-      ...(omittedByRoleBoundary > 0 ? { omitted_by_role_boundary: omittedByRoleBoundary } : {}),
+      has_more: pageResult.hasMore,
+      ...(pageResult.omittedByRoleBoundary > 0
+        ? { omitted_by_role_boundary: pageResult.omittedByRoleBoundary }
+        : {}),
+      ...(pageResult.scanTruncated ? { scan_truncated: true } : {}),
     };
   } catch (error) {
     throw workspaceSnapshotControlError(error);
