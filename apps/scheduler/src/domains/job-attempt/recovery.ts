@@ -6,7 +6,7 @@ import {
 import { sql } from "../../db.js";
 import { ControlInputError } from "../../control-input.js";
 import { canvasExecutionIsPaused } from "../../task-execution-control.js";
-import { controlInputDigest } from "../event-ingestion/control-receipt.js";
+import { controlInputDigest, planSettlementDigest } from "../event-ingestion/control-receipt.js";
 import { readRepairTokenBudget } from "../event-ingestion/repair-token-budget.js";
 import {
   activeInflightPendingEffectForAttemptSql,
@@ -315,7 +315,7 @@ async function assertRecoveryWake(db: typeof sql, hub: Job, grant: CompletionRec
 
 /** Read-only preflight or locked final validation; the caller must lock Canvas first when final=true. */
 export async function validateCompletionRecoveryDecision(db: typeof sql, hub: Job, raw: unknown,
-  options: { final?: boolean; lockTarget?: boolean; tokenId?: string; eventId?: string; pendingClaim?: boolean } = {}) {
+  options: { final?: boolean; lockTarget?: boolean; tokenId?: string; eventId?: string; pendingClaim?: boolean; expectedRevision?: string } = {}) {
   const decision = CompletionRecoveryDecision.parse(raw);
   const locked = options.final || options.lockTarget;
   const grant = recoveryGrantForHub(hub, decision);
@@ -325,8 +325,11 @@ export async function validateCompletionRecoveryDecision(db: typeof sql, hub: Jo
     const [receipt] = await db`SELECT payload_json FROM events WHERE job_id=${String(hub.id)} AND type='control_receipt'
       AND payload_json->>'operation'='submit_hub_decision' AND payload_json->>'status'='persisted_deferred'
       AND payload_json->>'idempotency_key'=${options.eventId ?? ""} LIMIT 1`;
+    const settlementPayload = options.expectedRevision !== undefined
+      ? { recovery: decision, expected_revision: options.expectedRevision }
+      : { recovery: decision };
     if (!receipt || receipt.payload_json.snapshot_digest !== controlInputDigest(hub.agent_snapshot_json)
-      || receipt.payload_json.settlement_digest !== controlInputDigest({ recovery: decision })) {
+      || receipt.payload_json.settlement_digest !== planSettlementDigest("submit_hub_decision", settlementPayload)) {
       throw new ControlInputError("recovery_not_authorized", "Recovery execution requires its matching durable proposal receipt", "recovery");
     }
     tokenId = receipt.payload_json.capability_token_id;
@@ -449,8 +452,14 @@ export function recoveryUsageIsKnown(row: { effect_kind: string; status: string;
 }
 
 /** Semantic ingestion is the ONLY executor. This has no runner/provider call and never marks either Job successful. */
-export async function applyCompletionRecoveryDecision(db: typeof sql, hub: Job, raw: unknown, eventId: string) {
-  const checked = await validateCompletionRecoveryDecision(db, hub, raw, { final: true, eventId });
+export async function applyCompletionRecoveryDecision(
+  db: typeof sql,
+  hub: Job,
+  raw: unknown,
+  eventId: string,
+  expectedRevision?: string,
+) {
+  const checked = await validateCompletionRecoveryDecision(db, hub, raw, { final: true, eventId, expectedRevision });
   const { decision, target, state } = checked;
   if (decision.action === "release_stale") return state; // Immutable semantic receipt; normal Hub settlement releases ownership.
   if (decision.action === "stop") {
