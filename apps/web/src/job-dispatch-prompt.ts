@@ -98,6 +98,22 @@ export function extractDispatchPrompt(
         : "",
     ].filter(Boolean).join("\n");
   }
+  if (jobType === "goal_dispatcher") {
+    const goalText = text(payload.goal_text);
+    const roundNo = payload.goal_round_number != null ? `第 ${payload.goal_round_number} 轮` : "";
+    const revision = payload.goal_revision != null ? `v${payload.goal_revision}` : "";
+    const header = [roundNo, revision].filter(Boolean).join(" · ");
+    const signal = text(payload.trigger_signal);
+    const allowed = payload.allowed_dispatch_count != null
+      ? `最多可派发任务数量：${payload.allowed_dispatch_count}`
+      : "";
+    return [
+      header ? `项目目标自动补位（${header}）` : "项目目标自动补位",
+      goalText ? `项目目标：\n${goalText}` : "",
+      signal ? `触发信号：${signal}` : "",
+      allowed,
+    ].filter(Boolean).join("\n\n");
+  }
   if (jobType === "hub_reason" || jobType === "hub") {
     const parts = [goal ? `任务内容：\n${goal}` : "", trigger].filter(Boolean);
     if (parts.length) return parts.join("\n\n");

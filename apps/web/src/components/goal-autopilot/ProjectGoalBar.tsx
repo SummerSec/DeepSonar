@@ -8,7 +8,6 @@
  */
 
 import {
-  ArrowRight,
   ChevronDown,
   CircleCheck,
   History,
@@ -21,23 +20,27 @@ import {
   Target,
   TriangleAlert,
 } from "kubai-icons-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
-import type {
-  AutodispatchDecisionOutcome,
-  AutodispatchTriggerSignal,
-  ProjectAutodispatchDecisionItem,
-  ProjectGoalAutopilotResponse,
-  ProjectGoalUiMode,
-} from "@deepsonar/shared-types";
-import {
-  DEFAULT_MAX_DISPATCH_PER_WAKE,
-  MAX_MAX_DISPATCH_PER_WAKE,
-  MIN_MAX_DISPATCH_PER_WAKE,
-} from "@deepsonar/shared-types";
-import { ApiRequestError } from "../../login-error";
-import { formatTime } from "../../ui";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import type { ProjectGoalAutopilotResponse } from "@deepsonar/shared-types";
+import { DEFAULT_MAX_DISPATCH_PER_WAKE } from "@deepsonar/shared-types";
 import { goalAutopilotApi } from "./goal-autopilot-api";
+import {
+  errorMessage,
+  findUnrecordedTerminalJob,
+  formatInFlightElapsed,
+  isAccessDeniedError,
+  MODE_BADGE,
+  SIGNAL_LABELS,
+} from "./goal-autopilot-view-model";
+import {
+  GoalDecisionHistoryPanel,
+  GoalStatusStrips,
+  TaskCountStepper,
+} from "./ProjectGoalBarPanels";
+
+const JobDetailPanel = lazy(() =>
+  import("../../JobDetailPanel").then((module) => ({ default: module.JobDetailPanel })),
+);
 
 export interface ProjectGoalBarProps {
   projectId: string;
@@ -48,132 +51,8 @@ export interface ProjectGoalBarProps {
 type EditorMode = "closed" | "edit" | "new_round";
 
 const POLL_INTERVAL_MS = 6000;
-
-const SIGNAL_LABELS: Record<AutodispatchTriggerSignal, string> = {
-  task_completed: "任务完成",
-  task_failed: "任务失败",
-  task_idle: "任务空闲",
-  task_blocked: "任务待人工",
-  project_idle: "槽位空闲",
-  goal_updated: "目标更新",
-  goal_round_started: "新一轮开始",
-  human_replied: "人工已回复",
-  asset_published: "资产更新",
-  platform_recovered: "平台恢复",
-  manual_recheck: "手动重评",
-};
-
-const OUTCOME_META: Record<AutodispatchDecisionOutcome, { label: string; tone: "ok" | "info" | "warn" | "danger" | "muted" }> = {
-  dispatched: { label: "已派发", tone: "ok" },
-  slept: { label: "已休眠", tone: "info" },
-  suspended_platform: { label: "平台挂起", tone: "danger" },
-  skipped_no_change: { label: "无变化", tone: "muted" },
-  rejected_preflight: { label: "预检未通过", tone: "warn" },
-  failed: { label: "调度异常", tone: "danger" },
-};
-
-const MODE_BADGE: Record<ProjectGoalUiMode, { label: string; tone: "accent" | "muted" | "ok" | "warn" | "danger" }> = {
-  unset: { label: "未设目标", tone: "muted" },
-  active: { label: "自动推进中", tone: "accent" },
-  paused: { label: "已暂停", tone: "muted" },
-  achieved: { label: "本轮已达成", tone: "ok" },
-  waiting_human: { label: "等待人工处理", tone: "warn" },
-  platform_blocked: { label: "平台暂不可用", tone: "danger" },
-};
-
-function isAccessDeniedError(err: unknown): boolean {
-  if (err instanceof ApiRequestError) return err.status === 401 || err.status === 403;
-  if (typeof err === "object" && err !== null && "status" in err) {
-    const status = (err as { status?: unknown }).status;
-    return status === 401 || status === 403;
-  }
-  return false;
-}
-
-function errorMessage(err: unknown, fallback: string): string {
-  return err instanceof Error && err.message.trim() ? err.message : fallback;
-}
-
-function clampTaskCount(value: number): number {
-  return Math.max(MIN_MAX_DISPATCH_PER_WAKE, Math.min(MAX_MAX_DISPATCH_PER_WAKE, Math.trunc(value)));
-}
-
-function TaskCountStepper({
-  value,
-  disabled,
-  onChange,
-}: {
-  value: number;
-  disabled?: boolean;
-  onChange: (next: number) => void;
-}) {
-  return (
-    <div className="ds-goal-stepper" role="group" aria-label="任务数量">
-      <span className="ds-goal-stepper-label">任务数量</span>
-      <div className="ds-goal-stepper-controls">
-        <button
-          type="button"
-          className="ds-goal-step-btn"
-          aria-label="减少任务数量"
-          disabled={disabled || value <= MIN_MAX_DISPATCH_PER_WAKE}
-          onClick={() => onChange(clampTaskCount(value - 1))}
-        >
-          −
-        </button>
-        <output className="ds-goal-step-val" aria-live="polite">{value}</output>
-        <button
-          type="button"
-          className="ds-goal-step-btn"
-          aria-label="增加任务数量"
-          disabled={disabled || value >= MAX_MAX_DISPATCH_PER_WAKE}
-          onClick={() => onChange(clampTaskCount(value + 1))}
-        >
-          +
-        </button>
-      </div>
-    </div>
-  );
-}
-
-function DecisionRow({
-  projectId,
-  item,
-}: {
-  projectId: string;
-  item: ProjectAutodispatchDecisionItem;
-}) {
-  const meta = OUTCOME_META[item.outcome] ?? { label: item.outcome, tone: "muted" as const };
-  const signalLabel = SIGNAL_LABELS[item.trigger_signal] ?? item.trigger_signal;
-  return (
-    <li className="ds-goal-history-item">
-      <div className="ds-goal-history-head">
-        <span className="ds-goal-pill" data-tone={meta.tone}>{meta.label}</span>
-        <span className="ds-goal-history-signal">{signalLabel}</span>
-        <span className="ds-goal-history-meta">v{item.goal_revision}</span>
-        <time className="ds-goal-history-time" dateTime={item.created_at}>
-          {formatTime(item.created_at)}
-        </time>
-      </div>
-      {item.reason_detail && (
-        <p className="ds-goal-history-detail">{item.reason_detail}</p>
-      )}
-      {item.dispatched_canvas_ids.length > 0 && (
-        <div className="ds-goal-history-links">
-          {item.dispatched_canvas_ids.map((canvasId) => (
-            <Link
-              key={canvasId}
-              to={`/projects/${projectId}/tasks/${canvasId}`}
-              className="ds-goal-inline-link"
-            >
-              任务 {canvasId.slice(0, 8)}
-              <ArrowRight size={12} trigger="auto" />
-            </Link>
-          ))}
-        </div>
-      )}
-    </li>
-  );
-}
+const EVAL_POLL_INTERVAL_MS = 2500;
+const CLOCK_TICK_INTERVAL_MS = 1000;
 
 export function ProjectGoalBar({
   projectId,
@@ -196,15 +75,29 @@ export function ProjectGoalBar({
   const [editorInitialTaskCount, setEditorInitialTaskCount] = useState<number>(DEFAULT_MAX_DISPATCH_PER_WAKE);
 
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [inspectJobId, setInspectJobId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [submitting, setSubmitting] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+  const inFlightLoadRef = useRef(false);
+  const isEvaluatingRef = useRef(false);
+  const accessDeniedRef = useRef(false);
   const lastDispatchedDecisionIdRef = useRef<string | null | undefined>(undefined);
   const onTaskDispatchedRef = useRef(onTaskDispatched);
   onTaskDispatchedRef.current = onTaskDispatched;
+
+  const clearPollTimer = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      globalThis.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
 
   const syncDispatchedNotice = useCallback((next: ProjectGoalAutopilotResponse, isInitial: boolean) => {
     const latestDispatched = next.decisions.find((d) => d.outcome === "dispatched");
@@ -215,28 +108,50 @@ export function ProjectGoalBar({
     lastDispatchedDecisionIdRef.current = nextId;
   }, []);
 
+  const loadRef = useRef<(isInitial: boolean) => Promise<void>>(async () => {});
+
+  const scheduleNextPoll = useCallback((evaluating: boolean) => {
+    clearPollTimer();
+    if (!mountedRef.current || accessDeniedRef.current) return;
+    const delayMs = evaluating ? EVAL_POLL_INTERVAL_MS : POLL_INTERVAL_MS;
+    pollTimerRef.current = globalThis.setTimeout(() => {
+      pollTimerRef.current = null;
+      void loadRef.current(false);
+    }, delayMs);
+  }, [clearPollTimer]);
+
   const load = useCallback(async (isInitial: boolean) => {
+    clearPollTimer();
     const seq = ++requestSeqRef.current;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    inFlightLoadRef.current = true;
 
     if (isInitial) {
       setLoading(true);
       setError(null);
     }
 
+    let nextEvaluating = isEvaluatingRef.current;
+    let denied = false;
     try {
       const next = await goalAutopilotApi.get(projectId, controller.signal);
       if (seq !== requestSeqRef.current) return;
+      accessDeniedRef.current = false;
       setAccessDenied(false);
       setError(null);
       setData(next);
+      nextEvaluating = Boolean(next.in_flight_decision_job);
+      isEvaluatingRef.current = nextEvaluating;
       syncDispatchedNotice(next, isInitial);
     } catch (err) {
       if (seq !== requestSeqRef.current) return;
       if (err instanceof DOMException && err.name === "AbortError") return;
       if (isAccessDeniedError(err)) {
+        denied = true;
+        accessDeniedRef.current = true;
+        isEvaluatingRef.current = false;
         setData(null);
         setAccessDenied(true);
         setError("无权查看当前项目的目标推进状态，已停止展示历史数据。");
@@ -245,33 +160,66 @@ export function ProjectGoalBar({
       }
     } finally {
       if (seq === requestSeqRef.current) {
+        inFlightLoadRef.current = false;
         setLoading(false);
+        if (mountedRef.current && !denied && !accessDeniedRef.current) {
+          scheduleNextPoll(nextEvaluating);
+        }
       }
     }
-  }, [projectId, syncDispatchedNotice]);
+  }, [clearPollTimer, projectId, scheduleNextPoll, syncDispatchedNotice]);
+  loadRef.current = load;
+
+  const applyUpdatedResponse = useCallback((updated: ProjectGoalAutopilotResponse) => {
+    setData(updated);
+    const nextEvaluating = Boolean(updated.in_flight_decision_job);
+    isEvaluatingRef.current = nextEvaluating;
+    syncDispatchedNotice(updated, false);
+    if (!inFlightLoadRef.current && mountedRef.current && !accessDeniedRef.current) {
+      scheduleNextPoll(nextEvaluating);
+    }
+  }, [scheduleNextPoll, syncDispatchedNotice]);
 
   useEffect(() => {
+    mountedRef.current = true;
     // Reset local state cleanly on project switch
     setData(null);
     setError(null);
     setAccessDenied(false);
     setEditorMode("closed");
     setHistoryOpen(false);
+    setInspectJobId(null);
     setUnsetDraft("");
     setUnsetTaskCount(DEFAULT_MAX_DISPATCH_PER_WAKE);
     setActionError(null);
     setFeedback(null);
+    accessDeniedRef.current = false;
+    isEvaluatingRef.current = false;
     lastDispatchedDecisionIdRef.current = undefined;
 
     void load(true);
-    const timer = globalThis.setInterval(() => {
-      void load(false);
-    }, POLL_INTERVAL_MS);
     return () => {
-      globalThis.clearInterval(timer);
+      mountedRef.current = false;
+      requestSeqRef.current += 1;
+      clearPollTimer();
       abortRef.current?.abort();
+      inFlightLoadRef.current = false;
     };
-  }, [load, projectId]);
+  }, [clearPollTimer, load, projectId]);
+
+  const inFlightJob = data?.in_flight_decision_job ?? null;
+  const isEvaluating = Boolean(inFlightJob);
+
+  useEffect(() => {
+    if (!isEvaluating) return;
+    setNowMs(Date.now());
+    const tick = globalThis.setInterval(() => {
+      setNowMs(Date.now());
+    }, CLOCK_TICK_INTERVAL_MS);
+    return () => {
+      globalThis.clearInterval(tick);
+    };
+  }, [isEvaluating]);
 
   const openEditGoal = () => {
     if (!data?.current_round) return;
@@ -304,11 +252,10 @@ export function ProjectGoalBar({
         goal_text: goalText,
         ...(unsetTaskCount !== DEFAULT_MAX_DISPATCH_PER_WAKE ? { max_dispatch_per_wake: unsetTaskCount } : {}),
       });
-      setData(updated);
+      applyUpdatedResponse(updated);
       setUnsetDraft("");
       setUnsetTaskCount(DEFAULT_MAX_DISPATCH_PER_WAKE);
       setFeedback("已设定项目目标并开启自动推进。");
-      syncDispatchedNotice(updated, false);
     } catch (err) {
       setActionError(errorMessage(err, "保存项目目标失败"));
     } finally {
@@ -339,9 +286,8 @@ export function ProjectGoalBar({
         });
         setFeedback("目标已更新并按最新内容继续推进。");
       }
-      setData(updated);
+      applyUpdatedResponse(updated);
       setEditorMode("closed");
-      syncDispatchedNotice(updated, false);
     } catch (err) {
       setActionError(errorMessage(err, "保存目标失败"));
     } finally {
@@ -356,7 +302,7 @@ export function ProjectGoalBar({
     setFeedback(null);
     try {
       const updated = await goalAutopilotApi.updateState(projectId, action);
-      setData(updated);
+      applyUpdatedResponse(updated);
       setFeedback(
         action === "pause"
           ? "已暂停自动补位，在途任务继续运行。"
@@ -364,7 +310,6 @@ export function ProjectGoalBar({
             ? "已恢复自动推进。"
             : "已触发重新评估。",
       );
-      syncDispatchedNotice(updated, false);
     } catch (err) {
       setActionError(errorMessage(err, "更新自动推进状态失败"));
     } finally {
@@ -412,11 +357,52 @@ export function ProjectGoalBar({
   const mode = data.ui_mode;
   const round = data.current_round;
   const badge = MODE_BADGE[mode];
-  const isEvaluating = Boolean(data.in_flight_decision_job_id);
   const badgeLabel = mode === "active" && isEvaluating ? "评估补位中" : badge.label;
   const historyCount = data.decisions.length + data.past_rounds.length;
+  const currentRoundLatestDecision = data.latest_decision && (!round || data.latest_decision.goal_round_id === round.id)
+    ? data.latest_decision
+    : null;
+  const unrecordedTerminalJob = findUnrecordedTerminalJob(
+    data.latest_decision_job,
+    round?.id ?? null,
+    currentRoundLatestDecision,
+  );
+  const inFlightElapsed = inFlightJob ? formatInFlightElapsed(inFlightJob, nowMs) : null;
+  const inFlightSignalLabel = inFlightJob?.trigger_signal
+    ? (SIGNAL_LABELS[inFlightJob.trigger_signal] ?? inFlightJob.trigger_signal)
+    : null;
+  const showWaitingHumanDecisionButton = Boolean(
+    mode === "waiting_human"
+    && currentRoundLatestDecision?.decision_job_id
+    && currentRoundLatestDecision.outcome === "slept",
+  );
+  const showAchievedResultStrip = Boolean(
+    mode === "achieved"
+    && (currentRoundLatestDecision || round?.sleep_reason_detail),
+  );
+  const showLatestDecisionStrip = Boolean(
+    !unrecordedTerminalJob
+    && currentRoundLatestDecision
+    && mode !== "achieved"
+    && !(mode === "waiting_human" && currentRoundLatestDecision.outcome === "slept")
+    && !(mode === "platform_blocked" && currentRoundLatestDecision.outcome === "suspended_platform"),
+  );
+  const showIdleWaitingHint = Boolean(
+    mode === "active"
+    && !isEvaluating
+    && !currentRoundLatestDecision
+    && !unrecordedTerminalJob
+    && data.slots.free_slots > 0,
+  );
+  const canRecheckNow = Boolean(
+    mode === "active"
+    && projectActive
+    && !isEvaluating
+    && data.slots.free_slots > 0,
+  );
 
   return (
+    <>
     <section
       className="ds-goal-surface"
       data-goal-mode={mode}
@@ -634,50 +620,32 @@ export function ProjectGoalBar({
                   <span>在途任务继续运行</span>
                 </>
               )}
-              {mode === "achieved" && round?.sleep_reason_detail && (
+              {mode === "active" && !isEvaluating && data.slots.free_slots === 0 && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span>{round.sleep_reason_detail}</span>
+                  <span>并发槽位已满，任务空出后自动评估补位</span>
                 </>
               )}
             </div>
 
-            {mode === "waiting_human" && (
-              <div className="ds-goal-strip is-warn" role="status">
-                <div className="ds-goal-strip-head">
-                  <TriangleAlert size={14} trigger="none" />
-                  <span>
-                    {data.waiting_human_tasks.length > 0
-                      ? `有 ${data.waiting_human_tasks.length} 项任务等待人工回复`
-                      : round?.sleep_reason_detail ?? "当前需要补充输入后才能继续自动推进"}
-                  </span>
-                </div>
-                {data.waiting_human_tasks.length > 0 && (
-                  <div className="ds-goal-strip-links">
-                    {data.waiting_human_tasks.map((task) => (
-                      <Link
-                        key={task.canvas_id}
-                        to={`/projects/${projectId}/tasks/${task.canvas_id}`}
-                        className="ds-goal-inline-link"
-                      >
-                        {task.title}：去处理
-                        <ArrowRight size={12} trigger="auto" />
-                      </Link>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {mode === "platform_blocked" && (
-              <div className="ds-goal-strip is-danger" role="status">
-                <div className="ds-goal-strip-head">
-                  <ShieldAlert size={14} trigger="none" />
-                  <strong>{data.platform_blocker.cause_label ?? "平台暂不可用"}</strong>
-                  <span>{data.platform_blocker.detail ?? "平台恢复后自动继续推进。"}</span>
-                </div>
-              </div>
-            )}
+            <GoalStatusStrips
+              projectId={projectId}
+              projectActive={projectActive}
+              data={data}
+              inFlightJob={inFlightJob}
+              inFlightElapsed={inFlightElapsed}
+              inFlightSignalLabel={inFlightSignalLabel}
+              unrecordedTerminalJob={unrecordedTerminalJob}
+              currentRoundLatestDecision={currentRoundLatestDecision}
+              showAchievedResultStrip={showAchievedResultStrip}
+              showLatestDecisionStrip={showLatestDecisionStrip}
+              showIdleWaitingHint={showIdleWaitingHint}
+              showWaitingHumanDecisionButton={showWaitingHumanDecisionButton}
+              canRecheckNow={canRecheckNow}
+              submitting={submitting}
+              onInspectJob={setInspectJobId}
+              onRecheck={() => void handleStateAction("recheck")}
+            />
           </>
         )}
 
@@ -704,44 +672,24 @@ export function ProjectGoalBar({
       </div>
 
       {historyOpen && mode !== "unset" && (
-        <div className="ds-goal-history" aria-label="目标推进记录">
-          <div className="ds-goal-history-section">
-            <h3 className="ds-goal-history-title">近期调度记录</h3>
-            {data.decisions.length === 0 ? (
-              <p className="ds-goal-history-empty">暂无调度记录。</p>
-            ) : (
-              <ul className="ds-goal-history-list">
-                {data.decisions.slice(0, 8).map((item) => (
-                  <DecisionRow key={item.id} projectId={projectId} item={item} />
-                ))}
-              </ul>
-            )}
-          </div>
-
-          {data.past_rounds.length > 0 && (
-            <div className="ds-goal-history-section">
-              <h3 className="ds-goal-history-title">往期目标轮次</h3>
-              <ul className="ds-goal-history-list">
-                {data.past_rounds.map((past) => (
-                  <li key={past.id} className="ds-goal-history-item">
-                    <div className="ds-goal-history-head">
-                      <span className="ds-goal-round-tag">第 {past.round_number} 轮</span>
-                      <span
-                        className="ds-goal-pill"
-                        data-tone={past.status === "achieved" ? "ok" : "muted"}
-                      >
-                        {past.status === "achieved" ? "已达成" : "已切换"}
-                      </span>
-                      <span className="ds-goal-history-meta">任务数量 {past.max_dispatch_per_wake}</span>
-                    </div>
-                    <p className="ds-goal-history-detail">{past.goal_text}</p>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-        </div>
+        <GoalDecisionHistoryPanel
+          projectId={projectId}
+          data={data}
+          onInspectJob={setInspectJobId}
+        />
       )}
     </section>
+    {inspectJobId && (
+      <Suspense fallback={null}>
+        <JobDetailPanel
+          jobId={inspectJobId}
+          onClose={() => {
+            setInspectJobId(null);
+            void load(false);
+          }}
+        />
+      </Suspense>
+    )}
+    </>
   );
 }

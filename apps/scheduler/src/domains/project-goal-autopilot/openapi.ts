@@ -14,7 +14,7 @@ export const PROJECT_GOAL_AUTOPILOT_OPERATIONS: ProjectGoalAutopilotOpenApiOp[] 
   {
     method: "get",
     path: "/projects/{id}/goal-autopilot",
-    summary: "读取项目目标自动补位状态（当前目标轮次、10 态槽位统计、阻塞信息、决策记录与往期轮次）",
+    summary: "读取项目目标自动补位状态（当前目标轮次、10 态槽位统计、在途评估运行态、最近评估执行结果、阻塞信息、决策记录与往期轮次）",
     scope: "tasks:read",
     tags: ["Project Goal Autopilot"],
   },

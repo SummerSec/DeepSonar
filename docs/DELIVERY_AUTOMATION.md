@@ -1,7 +1,7 @@
 # 项目目标自动补位与只读交付摘要（ADR-0034 / #1689 Phase 2）
 
 > 状态：**as-built（单项目目标驱动自动补位 + Phase 2 只读交付基线核对摘要）**。旧 `#1689` Phase 1 人工触发规则（Cron / 事件过滤器 / 模板变量）已按 [ADR-0034](architecture/adr/0034-project-goal-autodispatch.md) 整套退役并删除；Phase 4 独立 RBAC 跨项目撤权未纳入本切片。
-> 同步日期：2026-12-22
+> 同步日期：2026-12-23
 
 本专题记录项目级自动推进与只读交付核对的已落地边界：零手工规则配置的单项目目标驱动自动补位、10 态任务槽位映射、可信内核 `goal_dispatcher` 受治理控制面，以及分离材料版本与交付判据的只读交付基线摘要和共同平台阻塞归并。
 
@@ -13,6 +13,7 @@
   - 复用 PostgreSQL 持久状态表（`project_goal_rounds`、`project_goal_revisions`、`project_autodispatch_decisions`）+ `pg_notify('deepsonar_goal_autopilot')` 唤醒门铃 + 低频补扫兜底，不引入外部消息队列；
   - 10 态任务槽位映射：`waiting_human`（含 `#1759` 无开放 `human_requests` 的单任务平台恢复等待）不占项目并发槽位；`paused`、`pausing`、`scheduled`、`archived` 绝不被自动重启；
   - 平台阻塞零 LLM 熔断、状态指纹休眠零 LLM 去重、连续无进展停机与串行在途锁全部由 Scheduler 内核确定性执行；需要规划下一步任务时派生只读受治理系统 Job（`goal_dispatcher`，`canvas_id = NULL`），通过短期 Job Token 调用 `propose_next_tasks` 或 `enter_idle_sleep`；
+  - `GET /projects/:id/goal-autopilot` 同步投影在途 `goal_dispatcher` 的实时运行阶段、耗时锚点与最新进度事件（`in_flight_decision_job`）、最近一次调度运行记录（`latest_decision_job`）以及决策关联的真实任务标题与执行结果（`dispatched_tasks`、`decision_job_status`），前端「项目目标条」首屏直显评估运行态与最近执行结果并支持就地打开 `JobDetailPanel` 查看实时流与日志；
   - 建单与休眠写入均在 `project_goal_rounds` 行锁事务内复核轮次状态、自动推进开关与精确 `goal_revision`，旧修订或暂停后的迟到提案新增画布为 `0` 且不覆写新目标状态。
 - **已落地（#1689 Phase 2 只读交付基线摘要）**：
   - `TaskContract.delivery` 冻结 `delivery_batch`、`object_key`、`target_asset_id`、`target_version`、`check_item_key`，并自动纳入 `task_contract_sha256` 与 `target_authorization` 绑定；

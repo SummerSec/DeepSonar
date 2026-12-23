@@ -67,3 +67,17 @@ test("stringified payload_json still yields intent prompt", () => {
     "读 AGENTS.md",
   );
 });
+
+test("goal_dispatcher formats project goal context before dispatched_prompt is frozen", () => {
+  const prompt = extractDispatchPrompt("goal_dispatcher", {
+    goal_round_number: 2,
+    goal_revision: 4,
+    goal_text: "完成认证与支付模块动态验证",
+    trigger_signal: "goal_updated",
+    allowed_dispatch_count: 2,
+  });
+  assert.match(prompt, /第 2 轮 · v4/);
+  assert.match(prompt, /完成认证与支付模块动态验证/);
+  assert.match(prompt, /触发信号：goal_updated/);
+  assert.match(prompt, /最多可派发任务数量：2/);
+});
