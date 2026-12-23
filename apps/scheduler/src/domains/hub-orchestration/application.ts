@@ -446,7 +446,6 @@ export function createHubOrchestrationApplication(
     }
 
     const waitSeverities = ports.careSeverities(rules.minVerifySeverity);
-    if (options.completionRecovery && await hasWaitingEvidenceRound(tx, canvasId)) return;
     const waiting = options.completionRecovery ? null : await waitingEvidenceRound(tx, canvasId);
     let waitingWake: {
       id: string;
@@ -485,7 +484,7 @@ export function createHubOrchestrationApplication(
         gate_fingerprint: waiting.gate_fingerprint,
         hub_wake_attempts: waiting.hub_wake_attempts,
       };
-    } else if (!waiting && !options.manual && (await hasWaitingEvidenceRound(tx, canvasId))) {
+    } else if (!waiting && !options.manual && !options.completionRecovery && (await hasWaitingEvidenceRound(tx, canvasId))) {
       // All waiting_evidence rounds failed the wake gate — escalate + paused_reason (#574).
       await stopHubForUnclosedVerify(tx, canvasId, waitSeverities);
       return;

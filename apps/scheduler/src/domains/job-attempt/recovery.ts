@@ -508,11 +508,11 @@ export async function recordCompletionRecoveryWake(db: typeof sql, state: Comple
 }
 
 export async function completionRecoveryVerifyBlocked(db: typeof sql, canvasId: string, targetJobId: string): Promise<boolean> {
+  // 仅活跃的 verify_finding 作业才构成独立 Verify 等待门。
+  // verify_job_id IS NULL 且 eligibility='waiting_evidence' 的验证轮是等待普通 Hub（verify_rework）
+  // 在当前角色 Job 收口后派发补证的下游被动状态，不阻断平台未决效果的 completion_recovery 对账或有界止损（#1771）。
   const [row] = await db`SELECT EXISTS (SELECT 1 FROM jobs j WHERE j.canvas_id=${canvasId}
-    AND j.id<>${targetJobId} AND j.type='verify_finding' AND j.status IN ('pending','claimed','provisioning','running','waiting_human'))
-    OR EXISTS (SELECT 1 FROM finding_verification_rounds r JOIN findings f ON f.id=r.finding_id JOIN jobs origin ON origin.id=f.job_id
-      WHERE origin.canvas_id=${canvasId} AND r.status='pending' AND r.verify_job_id IS NULL
-      AND r.requirements_json->>'eligibility'='waiting_evidence') AS blocked`;
+    AND j.id<>${targetJobId} AND j.type='verify_finding' AND j.status IN ('pending','claimed','provisioning','running','waiting_human')) AS blocked`;
   return Boolean(row?.blocked);
 }
 
@@ -613,9 +613,11 @@ export async function pumpCompletionRecoveries(input: {
         if (job.canvas_id !== candidate.canvas_id || state.canvas_id !== job.canvas_id || state.project_id !== job.project_id) throw new Error("recovery binding changed");
         if (state.status === "closed" || !["claimed", "provisioning", "running", "waiting_human"].includes(String(job.status))
           || !attempt || attempt.status !== "active" || attempt.cancel_requested) {
-          const [pendingHub] = await tx`SELECT id FROM jobs WHERE canvas_id=${String(job.canvas_id)} AND id<>${state.target_job_id}
-            AND type='hub_reason' AND status='pending' LIMIT 1`;
-          if (pendingHub) await retireStalePendingRecoveryHub(tx, state, String(pendingHub.id), true);
+          const pendingHubs = await tx`SELECT id FROM jobs WHERE canvas_id=${String(job.canvas_id)} AND id<>${state.target_job_id}
+            AND type='hub_reason' AND status='pending'`;
+          for (const pendingHub of pendingHubs) {
+            await retireStalePendingRecoveryHub(tx, state, String(pendingHub.id), true);
+          }
           if (state.status !== "closed") state = await appendState(tx, job, { ...state, status: "closed", code: "RECOVERY_ORIGINAL_EXECUTION_CLOSED" });
           const [latest] = await tx`SELECT id FROM job_attempts WHERE job_id=${state.target_job_id} ORDER BY attempt_no DESC LIMIT 1`;
           if (latest?.id === state.target_attempt_id) await projectCompletionRecoveryToCanvas(tx, state);
@@ -630,8 +632,6 @@ export async function pumpCompletionRecoveries(input: {
         const [canvas] = job.canvas_id ? await tx`SELECT status,target_json,target_json->'convergence' AS convergence_json FROM canvases WHERE id=${String(job.canvas_id)}` : [];
         if (!canvas || canvas.status === "archived" || canvasExecutionIsPaused(canvas.target_json) || canvas.convergence_json?.hub_paused || canvas.convergence_json?.auto_stopped
           || await completionRecoveryVerifyBlocked(tx, String(job.canvas_id), state.target_job_id)) return {};
-        let [hub] = await tx`SELECT id FROM jobs WHERE canvas_id=${String(job.canvas_id)} AND id<>${state.target_job_id}
-          AND type='hub_reason' AND status IN ('pending','claimed','provisioning','running','waiting_human') LIMIT 1`;
         // A true human wait never consumes Stop. Platform completion-recovery handoff waits
         // remain governed by bounded stop (stop_requested / deadline / exhausted) so they never hang forever.
         const handoffWait = job.status === "waiting_human"
@@ -640,15 +640,31 @@ export async function pumpCompletionRecoveries(input: {
           const [human] = await tx`SELECT payload_json FROM events WHERE job_id=${state.target_job_id} AND type='human' ORDER BY job_seq DESC LIMIT 1`;
           if (human?.payload_json?.subject?.type !== "platform_blocker") return {};
         }
-        if (hub && await retireStalePendingRecoveryHub(tx, state, String(hub.id))) {
-          [hub] = await tx`SELECT id FROM jobs WHERE canvas_id=${String(job.canvas_id)} AND id<>${state.target_job_id}
-            AND type='hub_reason' AND status IN ('pending','claimed','provisioning','running','waiting_human') LIMIT 1`;
+        const hubRows = await tx`SELECT id,status,payload_json->'trigger'->>'kind' AS trigger_kind FROM jobs
+          WHERE canvas_id=${String(job.canvas_id)} AND id<>${state.target_job_id}
+            AND type='hub_reason' AND status IN ('pending','claimed','provisioning','running','waiting_human')`;
+        const remainingHubs: Array<{ id: string; status: string; trigger_kind: string | null }> = [];
+        for (const h of hubRows) {
+          if (h.status === "pending" && await retireStalePendingRecoveryHub(tx, state, String(h.id))) {
+            continue;
+          }
+          remainingHubs.push({
+            id: String(h.id),
+            status: String(h.status),
+            trigger_kind: typeof h.trigger_kind === "string" ? h.trigger_kind : null,
+          });
         }
-        if (hub) return {}; // Started, unrelated or unproven Hubs retain ownership.
+        if (remainingHubs.some((h) => h.status !== "pending")) return {}; // Started or waiting_human Hubs retain ownership.
+        const hasPendingRecoveryHub = remainingHubs.some((h) => h.trigger_kind === "completion_recovery");
         const exhausted = state.status === "needed" && state.wakes_used >= state.wake_limit;
         const expired = Date.parse(state.deadline) <= Date.now();
         const canStopTarget = job.status !== "waiting_human" || handoffWait;
-        if (canStopTarget && (state.status === "stop_requested" || expired || exhausted)) {
+        // 平台移交等待态下，Dispatcher 的 activeWaitingHuman 会拦截所有未启动的普通 pending Hub；
+        // 普通 pending Hub 不得反过来阻断平台移交等待态的有界止损，目标停止后普通 Hub 保持 pending 并立即恢复可调度（#1771）。
+        const hubBlocksStop = handoffWait
+          ? (hasPendingRecoveryHub && !expired)
+          : remainingHubs.length > 0;
+        if (canStopTarget && !hubBlocksStop && (state.status === "stop_requested" || expired || exhausted)) {
           const reason = state.stop_reason ?? (expired ? "platform_recovery_deadline" : "platform_recovery_exhausted");
           state = await appendState(tx, job, { ...state, status: "stop_requested", code: reason, stop_reason: reason });
           const stopped = await input.stop(tx, job, { recoveryRef: state.recovery_ref, jobId: state.target_job_id, attemptId: state.target_attempt_id, reason });
@@ -657,7 +673,8 @@ export async function pumpCompletionRecoveries(input: {
           await projectCompletionRecoveryToCanvas(tx, state);
           return { stopped };
         }
-        const queued = !hub && state.status === "needed" && ["running", "waiting_human"].includes(String(job.status))
+        if (remainingHubs.length > 0) return {}; // Any remaining pending Hub retains queue ownership.
+        const queued = state.status === "needed" && ["running", "waiting_human"].includes(String(job.status))
           ? await input.wake(tx, job, state) : false;
         if (queued) await projectCompletionRecoveryToCanvas(tx, (await readCompletionRecovery(tx, state.target_job_id, state.target_attempt_id))!);
         return { woken: queued };
