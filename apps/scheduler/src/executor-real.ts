@@ -1667,6 +1667,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
         payload: context.input,
         scope: graphScope ?? "agent",
         liveProjectedIds: hubProjectedIds,
+        allowedOperationIds: controlToolNames,
       }) };
     }
     if (operation === "list_coverage_frontier" || operation === "upsert_coverage_items") {

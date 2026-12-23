@@ -170,10 +170,11 @@ export const AGENT_OPERATION_NEXT_ACTION_NOTES: Readonly<Record<string, Operatio
     return "已读取共享资产交付回执；按返回的交付状态与 read_path 继续任务，未确认状态严禁换新 Idempotency-Key 重放。";
   },
   graph_query: (ctx) => {
-    if (ctx.body.resync_required === true) {
+    const firstItem = Array.isArray(ctx.body.items) ? asObject(ctx.body.items[0]) : null;
+    if (ctx.body.resync_required === true || firstItem?.resync_required === true) {
       return '增量游标已失效（resync_required=true）；请重新调用 graph_query({kind:"overview"}) 同步最新快照后再继续决策。';
     }
-    if (ctx.body.has_more === true) {
+    if (ctx.body.has_more === true || firstItem?.has_more === true || (typeof ctx.body.next_cursor === "string" && ctx.body.next_cursor.length > 0)) {
       return "当前查询分页未读完（has_more=true）；使用返回的 next_cursor（delta 场景使用 delivered_revision）继续翻页，勿跳过未读页。";
     }
     const inputObj = asObject(ctx.input);

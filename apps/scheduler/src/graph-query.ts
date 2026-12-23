@@ -31,6 +31,7 @@ import {
   short,
 } from "./graph.js";
 import { PlatformRuntimeHandlerError } from "./domains/platform-api/registry.js";
+import { buildAgentOperationNote } from "./domains/platform-api/agent-note.js";
 import { computeHubDecisionRevision } from "./domains/hub-orchestration/decision-revision.js";
 import type { GraphScope } from "./graph.js";
 import {
@@ -69,6 +70,7 @@ export interface GraphQueryResult {
   referable_ids: string[];
   budget: GraphQueryBudget;
   next_cursor?: string;
+  note: string;
 }
 
 export interface GraphQueryState {
@@ -842,6 +844,7 @@ export async function executeGraphQuery(input: {
   maxCalls?: number;
   maxBytes?: number;
   liveProjectedIds?: Set<string>;
+  allowedOperationIds?: readonly string[];
 }): Promise<GraphQueryResult> {
   if (!input.canvasId) {
     throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "graph_query requires a Job bound to a canvas", {
@@ -959,7 +962,7 @@ export async function executeGraphQuery(input: {
       ? (isDelta ? snapshotRevision : undefined)
       : snapshotRevision ??
         (store.loadHubDecisionRevision ? await store.loadHubDecisionRevision(input.canvasId, input.jobId) : undefined);
-  const result: GraphQueryResult = {
+  const resultBase: Omit<GraphQueryResult, "note"> = {
     accepted: true,
     operation: "graph_query",
     kind: parsed.data.kind,
@@ -973,6 +976,16 @@ export async function executeGraphQuery(input: {
       bytes_left: remaining.bytes_left,
     },
     ...(projection.next_cursor ? { next_cursor: projection.next_cursor } : {}),
+  };
+  const result: GraphQueryResult = {
+    ...resultBase,
+    note: buildAgentOperationNote({
+      operationId: "graph_query",
+      statusCode: 200,
+      body: resultBase as unknown as Record<string, unknown>,
+      allowedOperationIds: input.allowedOperationIds ?? [],
+      input: parsed.data,
+    }),
   };
   // Avoid a self-referential byte counter: advertise conservatively, account the final wire bytes exactly.
   result.budget.bytes_left = remaining.bytes_left === null ? null : Math.max(0, remaining.bytes_left - utf8Bytes(result));
