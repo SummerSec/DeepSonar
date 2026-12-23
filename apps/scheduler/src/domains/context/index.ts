@@ -88,7 +88,7 @@ export async function persistJobRuntimeContext(
       // Match Gateway admission / Attempt creation: Job before Attempt, held
       // through both writes. Taking the Job lock after updateAttemptContext
       // can deadlock against beginEffect in a Job-locked transaction (#871).
-      const [job] = await tx`SELECT id FROM jobs WHERE id = ${jobId} FOR UPDATE`;
+      const [job] = await tx`SELECT id FROM jobs WHERE id = ${jobId} FOR NO KEY UPDATE`;
       if (!job) throw new Error("CONTEXT_JOB_NOT_FOUND");
       const attempt = await updateAttemptContext(tx, context.attempt_id, context);
       if (!attempt) throw new Error("CONTEXT_ATTEMPT_NOT_ACTIVE");

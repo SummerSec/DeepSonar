@@ -54,7 +54,7 @@ export async function getActiveAttempt(
   forUpdate = false,
 ): Promise<AttemptRow | null> {
   const rows = forUpdate
-    ? await db`SELECT * FROM job_attempts WHERE job_id = ${jobId} AND status = 'active' ORDER BY attempt_no DESC LIMIT 1 FOR UPDATE`
+    ? await db`SELECT * FROM job_attempts WHERE job_id = ${jobId} AND status = 'active' ORDER BY attempt_no DESC LIMIT 1 FOR NO KEY UPDATE`
     : await db`SELECT * FROM job_attempts WHERE job_id = ${jobId} AND status = 'active' ORDER BY attempt_no DESC LIMIT 1`;
   return rows[0] ? (rows[0] as AttemptRow) : null;
 }
@@ -67,7 +67,7 @@ export async function createAttempt(
 ): Promise<AttemptRow> {
   assertBoundedJson(snapshotIdentity, "snapshot_identity", ATTEMPT_MAX_IDENTITY_BYTES);
   assertBoundedJson(resourceLabels, "resource_labels", ATTEMPT_MAX_RESOURCE_BYTES);
-  const [job] = await db`SELECT id FROM jobs WHERE id = ${jobId} FOR UPDATE`;
+  const [job] = await db`SELECT id FROM jobs WHERE id = ${jobId} FOR NO KEY UPDATE`;
   if (!job) throw new Error(`Job ${jobId} 不存在，无法创建 Attempt`);
   const active = await getActiveAttempt(db, jobId, true);
   if (active) return active;
@@ -305,7 +305,7 @@ export async function requestAttemptCancel(
   jobId: string,
   reason?: string,
 ): Promise<AttemptRow | null> {
-  const [attempt] = await db`SELECT * FROM job_attempts WHERE job_id = ${jobId} AND status = 'active' ORDER BY attempt_no DESC LIMIT 1 FOR UPDATE`;
+  const [attempt] = await db`SELECT * FROM job_attempts WHERE job_id = ${jobId} AND status = 'active' ORDER BY attempt_no DESC LIMIT 1 FOR NO KEY UPDATE`;
   if (!attempt) return null;
   const current = stateFromRow(attempt as AttemptRow);
   const next = {
@@ -367,7 +367,7 @@ export async function settleAttemptTerminal(
   }
   outcome = compacted;
   const safeError = error ? sanitizeError(error) : null;
-  const [attempt] = await db`SELECT * FROM job_attempts WHERE job_id = ${jobId} AND status = 'active' ORDER BY attempt_no DESC LIMIT 1 FOR UPDATE`;
+  const [attempt] = await db`SELECT * FROM job_attempts WHERE job_id = ${jobId} AND status = 'active' ORDER BY attempt_no DESC LIMIT 1 FOR NO KEY UPDATE`;
   if (!attempt) return null;
   // #1339：PTY 传输失败若还没留下宿主归属，就在收口这一刻补一次「当时确认的 Worker ID」，
   // 供事后核对故障是否集中在同一台；归属只写进这次失败记录，不改变任何派发或重试决定。
@@ -508,7 +508,7 @@ export async function settleInterruptedEffects(
 export async function markAttemptInterrupted(db: AttemptDatabase, jobId: string, reason: unknown,
   options: { preservePendingGatewayRequests?: boolean } = {}): Promise<AttemptRow | null> {
   const safeReason = sanitizeError(reason);
-  const [attempt] = await db`SELECT * FROM job_attempts WHERE job_id = ${jobId} AND status = 'active' ORDER BY attempt_no DESC LIMIT 1 FOR UPDATE`;
+  const [attempt] = await db`SELECT * FROM job_attempts WHERE job_id = ${jobId} AND status = 'active' ORDER BY attempt_no DESC LIMIT 1 FOR NO KEY UPDATE`;
   if (!attempt) return null;
   const current = stateFromRow(attempt as AttemptRow);
   const next = { ...current, phase: "interrupted" as const, current_effect_id: null, outcome: { ...current.outcome, result: "interrupted" } } satisfies AttemptState;
