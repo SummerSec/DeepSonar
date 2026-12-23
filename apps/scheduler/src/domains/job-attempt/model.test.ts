@@ -5,6 +5,7 @@ import {
   buildAttemptState,
   compactAttemptOutcome,
   canReplayEffect,
+  agentRunNeverStartedSettlement,
   effectCrashRecovery,
   provisionNeverStartedSettlement,
   sanitizeError,
@@ -84,6 +85,11 @@ test("显式宿主 pre-call/no-start 证明可保留 never_started settlement", 
   assert.equal(settlement.status, "settled");
   assert.equal(settlement.error, "HOST_PROVISION_NOT_CALLED");
   assert.deepEqual(settlement.outcome, { result: "never_started", external_effect: false });
+
+  const agentRun = agentRunNeverStartedSettlement("FROZEN_FINDING_PROTOCOL_MISSING");
+  assert.equal(agentRun.status, "settled");
+  assert.equal(agentRun.error, "FROZEN_FINDING_PROTOCOL_MISSING");
+  assert.deepEqual(agentRun.outcome, { result: "never_started", external_effect: false });
 });
 
 

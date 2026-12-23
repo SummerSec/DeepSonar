@@ -122,6 +122,23 @@ export function provisionNeverStartedSettlement(error?: unknown): EffectSettleme
 }
 
 /**
+ * Explicit host no-start proof for `agent_run`, established only when host-side
+ * setup threw before invoking `runner.ensureHost` / launching any sandbox process.
+ * Once sandbox host execution may have started, failures remain unknown until
+ * confirmed process cleanup or operator settlement.
+ */
+export function agentRunNeverStartedSettlement(error?: unknown): EffectSettlement {
+  return {
+    status: "settled",
+    error: error === undefined ? null : sanitizeError(error),
+    outcome: {
+      result: "never_started",
+      external_effect: false,
+    },
+  };
+}
+
+/**
  * Host-verified absence after a create-stage 5xx failure (#1309):
  * distinct from `never_started` (pre-call) and `reconcile`'s `outcome=not_applied` (local DB only).
  * Only produced when the runner confirmed via authoritative host `verifyAbsent` that zero sandboxes remain.

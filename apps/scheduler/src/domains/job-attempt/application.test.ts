@@ -7,6 +7,7 @@ import {
   requestAttemptCancel,
   settleAttemptTerminal,
   settleEffect,
+  settleUnstartedAgentRunEffect,
   settleUnstartedProvisionEffect,
   updateAttemptResource,
   updateAttemptSession,
@@ -419,6 +420,32 @@ test("settleUnstartedProvisionEffect 仅记录显式宿主 no-start 证明，终
   assert.equal(after.state.phase, "settling");
   await settleAttemptTerminal(db, "job-race-1", "failed", { reason: "host_pre_call_rejected" });
   assert.equal(read().effect?.status, "settled", "terminal settlement preserves already explicit host proof");
+});
+
+test("settleUnstartedAgentRunEffect 在未启动外部进程前结清 agent_run，终态保留 settled；未显式证明时仍标 unknown", async () => {
+  const preLaunch = fakeAttemptDatabase(attemptState());
+  await beginEffect(preLaunch.db, "attempt-race-1", {
+    effectId: "agent_run:1",
+    kind: "agent_run",
+    intent: { runner: "real", job_type: "goal_dispatcher" },
+  });
+  await settleUnstartedAgentRunEffect(preLaunch.db, "attempt-race-1", "agent_run:1", "FROZEN_FINDING_PROTOCOL_MISSING");
+  assert.equal(preLaunch.read().effect?.status, "settled");
+  assert.equal(preLaunch.read().state.phase, "settling");
+  await settleAttemptTerminal(preLaunch.db, "job-race-1", "failed", { reason: "exception" }, "FROZEN_FINDING_PROTOCOL_MISSING");
+  assert.equal(preLaunch.read().status, "failed");
+  assert.equal(preLaunch.read().effect?.status, "settled", "显式 pre-launch no-start 证明必须在终态保留 settled");
+
+  // 反例：已进入外部执行（未调用 settleUnstartedAgentRunEffect）时，失败必须 fail-closed 为 unknown
+  const started = fakeAttemptDatabase(attemptState());
+  await beginEffect(started.db, "attempt-race-1", {
+    effectId: "agent_run:1",
+    kind: "agent_run",
+    intent: { runner: "real", job_type: "goal_dispatcher" },
+  });
+  await settleAttemptTerminal(started.db, "job-race-1", "failed", { reason: "exception" }, "SANDBOX_STREAM_ABORTED");
+  assert.equal(started.read().status, "failed");
+  assert.equal(started.read().effect?.status, "unknown", "无显式 no-start 证明时 agent_run 失败必须保持 unknown");
 });
 
 test("terminal 收口后，迟到的 Agent effect settlement 是幂等 no-op", async () => {
