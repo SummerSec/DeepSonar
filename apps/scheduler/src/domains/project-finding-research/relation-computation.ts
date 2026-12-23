@@ -18,6 +18,10 @@ type Db = typeof sql;
 
 export const RELATION_BATCH_SIZE = 5;
 export const RELATION_PROJECT_SCAN_SIZE = 25;
+/** #1124：一轮发布后默认休眠 7 天，避免无来源变化时每 30 秒无限换代空转。 */
+export const RELATION_IDLE_REFRESH_SECONDS = 604_800;
+/** 运维批量清理过期 generation 的单批行数硬上限。 */
+export const RELATION_PRUNE_BATCH_LIMIT = 500;
 export { RELATION_PAIR_LIMIT } from "./strong-candidate-selector.js";
 
 export interface FindingEnvelope {
@@ -50,7 +54,7 @@ export async function loadFindingEnvelope(
   } : null;
 }
 
-async function scanRelationProjects(tx: TransactionSql): Promise<number> {
+export async function scanRelationProjects(tx: TransactionSql): Promise<number> {
   const [scan] = await tx`SELECT cursor_id FROM project_finding_relation_scan
     WHERE id = 'global' FOR UPDATE SKIP LOCKED`;
   if (!scan) return 0;
@@ -64,6 +68,13 @@ async function scanRelationProjects(tx: TransactionSql): Promise<number> {
         rule_version=EXCLUDED.rule_version, cursor_id=NULL, status='pending', attempts=0,
         error_code=NULL, next_run_at=now(), updated_at=now()
       WHERE project_finding_relation_work.rule_version IS DISTINCT FROM EXCLUDED.rule_version`;
+    // #1124/#1122：仅在 findings 计数与当前活跃 generation 的 relation_sources 计数偏离时
+    // 唤醒已发布项目，取代 succeeded 后每 30 秒无条件全量换代重算。
+    await tx`UPDATE project_finding_relation_work w SET next_run_at = now(), updated_at = now()
+      WHERE w.project_id = ${project.id}::uuid AND w.status = 'succeeded'
+        AND (SELECT count(*) FROM findings f WHERE f.project_id = w.project_id)
+          IS DISTINCT FROM (SELECT count(*) FROM project_finding_relation_sources s
+            WHERE s.project_id = w.project_id AND s.generation = w.active_generation)`;
   }
   await tx`UPDATE project_finding_relation_scan SET cursor_id =
     ${projects.length < RELATION_PROJECT_SCAN_SIZE ? null : projects.at(-1)?.id}::uuid
@@ -213,7 +224,7 @@ export async function processStrongRelationBatch(db: Db = sql, enabled = () => t
           ${done ? null : ids.at(-1)?.id}::uuid, status = ${done ? "succeeded" : "running"},
           active_generation = CASE WHEN ${done} THEN generation ELSE active_generation END,
           attempts = 0, error_code = NULL, updated_at = now(),
-          next_run_at = now() + ${done ? 30 : 0} * interval '1 second'
+          next_run_at = now() + ${done ? RELATION_IDLE_REFRESH_SECONDS : 0} * interval '1 second'
           WHERE project_id = ${project}::uuid AND generation = ${work.generation}::uuid`;
         return ids.length;
       });
@@ -228,4 +239,41 @@ export async function processStrongRelationBatch(db: Db = sql, enabled = () => t
       return 0;
     }
   });
+}
+
+/**
+ * 运维显式批量清理非活跃 generation 的强关系与来源记录：单批上限 500 行，
+ * 绝不触碰当前构建中的 generation 与已发布的 active_generation。
+ */
+export async function pruneInactiveRelationBatch(
+  projectId: string,
+  tx: TransactionSql,
+): Promise<number> {
+  const [work] = await tx`SELECT generation, active_generation
+    FROM project_finding_relation_work
+    WHERE project_id = ${projectId}::uuid FOR UPDATE`;
+  if (!work) return 0;
+  const relations = await tx`DELETE FROM project_finding_relations
+    WHERE (project_id, generation, left_id, right_id) IN (
+      SELECT project_id, generation, left_id, right_id
+      FROM project_finding_relations
+      WHERE project_id = ${projectId}::uuid
+        AND generation <> ${work.generation}::uuid
+        AND generation IS DISTINCT FROM ${work.active_generation}::uuid
+      ORDER BY generation, left_id, right_id
+      LIMIT ${RELATION_PRUNE_BATCH_LIMIT}
+    ) RETURNING left_id`;
+  const remaining = RELATION_PRUNE_BATCH_LIMIT - relations.length;
+  if (remaining <= 0) return relations.length;
+  const sources = await tx`DELETE FROM project_finding_relation_sources
+    WHERE (project_id, generation, finding_id) IN (
+      SELECT project_id, generation, finding_id
+      FROM project_finding_relation_sources
+      WHERE project_id = ${projectId}::uuid
+        AND generation <> ${work.generation}::uuid
+        AND generation IS DISTINCT FROM ${work.active_generation}::uuid
+      ORDER BY generation, finding_id
+      LIMIT ${remaining}
+    ) RETURNING finding_id`;
+  return relations.length + sources.length;
 }
