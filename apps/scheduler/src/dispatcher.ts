@@ -53,6 +53,7 @@ import {
 } from "./domains/device/index.js";
 import { activateProvisionedJobCapabilityTokens, revokeJobCapabilityTokens } from "./domains/platform-api/tokens.js";
 import { revokeJobTokens } from "./gateway.js";
+import { onGoalDispatcherJobTerminal } from "./domains/project-goal-autopilot/index.js";
 import {
   beginEffect,
   createOrGetActiveAttempt,
@@ -61,6 +62,7 @@ import {
   markEffectUnknown,
   registerProvisionCancellation,
   settleEffect,
+  settleUnstartedAgentRunEffect,
   settleUnstartedProvisionEffect,
   updateAttemptResource,
 } from "./domains/job-attempt/index.js";
@@ -974,6 +976,8 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
   let provisionEffectId: string | null = null;
   let provisionAttempted = false;
   let lateProvisionExternalUncertain = false;
+  let agentRunEffectId: string | null = null;
+  let agentRunExternalStarted = false;
   let gatewaySnapshotPreflightRejected = false;
   let activeAttempt: Record<string, unknown> | null = null;
   let nativeStatus: { resume?: NativeSummaryResume } | undefined;
@@ -1325,8 +1329,9 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       await assertContinuationExecutionOwner(tx as unknown as typeof sql, jobId, attemptId!);
       if (nativeStatus && !await canStartNativeStatusSummary(tx as unknown as typeof sql, jobId, attemptId!, nativeStatus.resume, true)) throw new UnauthorizedPtyRecoveryError();
       // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
+      const nextAgentRunEffectId = `agent_run:${String(attempt.attempt_no)}`;
       const started = await beginEffect(tx as unknown as typeof sql, attemptId!, {
-        effectId: `agent_run:${String(attempt.attempt_no)}`,
+        effectId: nextAgentRunEffectId,
         kind: "agent_run",
         inputDigest: String(
           attempt.snapshot_identity_json && typeof attempt.snapshot_identity_json === "object"
@@ -1337,14 +1342,19 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         intent: { runner: useReal ? "real" : "fake", job_type: String(job.type) },
       });
       if (!started) throw new Error(`job ${jobId} 的 Attempt 已不再活动，禁止启动 agent_run`);
+      agentRunEffectId = nextAgentRunEffectId;
     });
     stopLease = leaseRenewals.start({ jobId, attemptId: attemptId!, sandboxId: handle.sandboxId });
 
     // 画布：job 节点（如不存在）——claim 时由任务路由建 root 之外的 job 节点
-    if (nativeStatus) await executeNativeStatusSummary(job, attemptId, handle.sandboxId, nativeStatus.resume);
-    else {
+    if (nativeStatus) {
+      agentRunExternalStarted = true;
+      await executeNativeStatusSummary(job, attemptId, handle.sandboxId, nativeStatus.resume);
+    } else {
       await ensureJobNode(jobId, job);
-      await execute(jobId, job.type, platformCapability);
+      await execute(jobId, job.type, platformCapability, () => {
+        agentRunExternalStarted = true;
+      });
     }
     // execute 内部通过 done 事件 finalize；若 type 未主动发送 done，这里兜底
     // finalizeJob 有 running 守卫：执行期间被 cancel 时这个兜底 done 会被安全忽略
@@ -1517,7 +1527,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     }
     // Destroy an observed sandbox before marking the Job terminal so `agent_run` settles in the
     // same transaction as `failExecution` and Plan advancement never trips a false unknown effect.
-    const preCleanup = !nativeStatus && handle && attemptId
+    const preCleanup = !nativeStatus && handle && attemptId && agentRunExternalStarted
       ? await destroyObservedRuntimeBeforeFail(sql, runner, { jobId, attemptId, sandboxId: handle.sandboxId }).catch((err) => {
           console.error(`[dispatcher] 失败前观测沙箱清理失败 ${handle!.sandboxId}:`, err);
           return null;
@@ -1534,8 +1544,9 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         canvas_id: string | null;
         project_id: string | null;
         priority: number | null;
+        payload_json: unknown;
       }[]>`
-        SELECT id, type, canvas_id, project_id, priority FROM jobs WHERE id = ${jobId}`;
+        SELECT id, type, canvas_id, project_id, priority, payload_json FROM jobs WHERE id = ${jobId}`;
       const canvasId = (locator?.canvas_id as string | null) ?? null;
       await lockCanvasForConvergence(tx, canvasId);
       if (preCleanup) await lockContinuationBudget(tx, jobId, false);
@@ -1544,6 +1555,10 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         FROM jobs j WHERE j.id = ${jobId} FOR NO KEY UPDATE OF j`;
       if (!owner || owner.canvas_id !== canvasId || owner.project_id !== locator?.project_id
         || owner.latest_attempt_id !== attemptId) return null;
+      if (!nativeStatus && !agentRunExternalStarted && agentRunEffectId && attemptId) {
+        if (!await lockActiveExecution(tx, jobId, attemptId)) return null;
+        await settleUnstartedAgentRunEffect(tx, attemptId, agentRunEffectId, msg);
+      }
       const txLifecycle = createSqlJobLifecycleApplication(tx);
       const row = await txLifecycle.failExecution(jobId, attemptId, msg, { reason: failureReason });
       if (!row) return null;
@@ -1552,8 +1567,15 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         UPDATE canvas_nodes SET status = 'failed', updated_at = now()
         WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]}) AND status IN ('running','pending')`;
       if (!nativeStatus && !unauthorizedPtyRecovery) await advancePlanTaskAfterTerminalJob(tx, jobId);
-      // 授权拒绝后保留终态，等待显式处置。
-      if (!nativeStatus && !gatewaySnapshotPreflightRejected && !unauthorizedPtyRecovery && row.type !== "report" && canvasId && locator) {
+      if (row.type === "goal_dispatcher" && locator) {
+        await onGoalDispatcherJobTerminal(
+          tx,
+          { id: locator.id, project_id: locator.project_id, payload_json: locator.payload_json },
+          "failed",
+          msg,
+        );
+      } else if (!nativeStatus && !gatewaySnapshotPreflightRejected && !unauthorizedPtyRecovery && row.type !== "report" && canvasId && locator) {
+        // 授权拒绝后保留终态，等待显式处置。
         await advanceCanvasAfterTerminalJob(
           tx,
           {
@@ -1622,12 +1644,18 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
 export { withProvisionTimeout };
 
 /** 执行器路由：real 模式走 provider-neutral RuntimeHost；否则内置假 agent（联调/演示用） */
-async function execute(jobId: string, type: string, platformCapability: PreparedPlatformCapability | null) {
+async function execute(
+  jobId: string,
+  type: string,
+  platformCapability: PreparedPlatformCapability | null,
+  onExternalStart?: () => void,
+) {
   if (config.runtime.agentMode === "real" && (await isRealType(type))) {
     if (!platformCapability) throw new Error(`job ${jobId} 缺少 provision 阶段的平台 capability`);
-    await executeReal(jobId, type, platformCapability);
+    await executeReal(jobId, type, platformCapability, { onExternalStart });
     return;
   }
+  onExternalStart?.();
   await executeFake(jobId, type);
 }
 

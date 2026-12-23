@@ -36,7 +36,7 @@ import { executeGraphQuery, seedGraphQueryProjectedIds } from "./graph-query.js"
 import { executeAgentListCoverageFrontier, executeAgentUpsertCoverageItems } from "./domains/coverage-frontier/runtime-bridge.js";
 import { buildGoalDispatcherInitialInput, executeAgentGoalAutopilotOp, GOAL_DISPATCHER_RESULT_CONTRACT } from "./domains/project-goal-autopilot/runtime-bridge.js";
 import { readPersistedPlanObjective } from "./domains/plan-protocol/objective.js";
-import { parseFrozenFindingProtocol } from "./finding-protocol.js";
+import { canOmitFrozenFindingProtocol, formatFindingProtocolGuide, parseFrozenFindingProtocol } from "./finding-protocol.js";
 import { listHubRuntimeImageCatalog } from "./runtime-images.js";
 import { listHubAgentCliCatalog, listHubProviderCatalog } from "./domains/project-agent-allowlist/index.js";
 import { listHubSkillSourceCatalog } from "./domains/project-skill-allowlist/index.js";
@@ -670,6 +670,7 @@ export async function executeReal(
   jobId: string,
   type: string,
   platformCapability: PreparedPlatformCapability,
+  options?: { onExternalStart?: () => void },
 ): Promise<void> {
   const [job] = await sql`SELECT * FROM jobs WHERE id = ${jobId}`;
   if (!job) throw new Error(`job ${jobId} 不存在`);
@@ -751,18 +752,13 @@ export async function executeReal(
   const taskTarget = ((canvas?.target_json ?? {}) as Record<string, unknown>);
   const persistedPlanObjective = readPersistedPlanObjective(taskTarget);
   const effectiveFindingProtocol = parseFrozenFindingProtocol(taskTarget.effective_finding_protocol);
-  if (!effectiveFindingProtocol) {
+  if (
+    !effectiveFindingProtocol
+    && !canOmitFrozenFindingProtocol({ roleName: snapshot.name, canvasId, controlToolNames })
+  ) {
     throw new Error("FROZEN_FINDING_PROTOCOL_MISSING");
   }
-  const findingProtocolGuide = `## 当前生效 Finding 协议（Scheduler 冻结）
-名称：${effectiveFindingProtocol.display_name}
-来源：${effectiveFindingProtocol.source}
-模式：${effectiveFindingProtocol.mode}
-默认 profile：${effectiveFindingProtocol.default_profile}
-允许 profiles：${effectiveFindingProtocol.allowed_profiles.join(", ")}
-评分：${effectiveFindingProtocol.scoring.default_standard} ${effectiveFindingProtocol.scoring.default_version}；接受 ${effectiveFindingProtocol.scoring.accepted_versions.join(", ")}
-必须评分的 profiles：${effectiveFindingProtocol.scoring.require_scoring_for_profiles.join(", ") || "无"}
-emit_finding 必须遵守以上范围；Scheduler 会校验 profile、重算受支持 CVSS 分数并拒绝冲突输入。`;
+  const findingProtocolGuide = formatFindingProtocolGuide(effectiveFindingProtocol);
   // Hub 与 Worker 一样继承 Job 创建时冻结的 allow_egress；该开关只控制目标网络。
   // 模型通道始终经 Gateway，沙箱不会直连 Credential 中的 Provider endpoint。
   const allowEgress = snapshotAllowEgress;
@@ -1109,7 +1105,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       initialInput += `\n\n${composeWorkerInstruction(composeScopeForPrompt(frozenTaskSeeds(taskTarget)).locations)}`;
     }
   }
-  initialInput += `\n\n${findingProtocolGuide}\n\n${platformControlPrompt(controlToolNames, contract)}`;
+  initialInput += `${findingProtocolGuide ? `\n\n${findingProtocolGuide}` : ""}\n\n${platformControlPrompt(controlToolNames, contract)}`;
   initialInput += `\n\n${CONTROL_TRANSPORT_POINTER} 完整调用规则见 /workspace/AGENTS.md「调用规则」与 deepsonar-control Skill。`;
   const knowledgeReuseHint = projectKnowledgeReuseHint(snapshot, type);
   if (knowledgeReuseHint) initialInput += `\n\n${knowledgeReuseHint}`;
@@ -1145,7 +1141,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
     customInstructions: snapshot.instructions_markdown,
     allowEgress,
     contract,
-    toolGuide: `${findingProtocolGuide}\n\n${toolGuide}`,
+    toolGuide: findingProtocolGuide ? `${findingProtocolGuide}\n\n${toolGuide}` : toolGuide,
     enabledTools: controlToolNames,
     disabledTools: disabledControlToolNames,
     composeScope: taskTarget.kind === "compose",
@@ -1167,7 +1163,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
     role_kind: snapshot.role_kind,
     provider,
     network: { allow_egress: allowEgress },
-    finding_protocol: effectiveFindingProtocol,
+    finding_protocol: effectiveFindingProtocol ?? null,
     env_names: [...new Set([
       ...Object.keys(env),
       ...(platformApiEnabled ? ["DEEPSONAR_API_BASE_URL", "DEEPSONAR_CONTROL_TOKEN_FILE", "DEEPSONAR_JOB_ID"] : []),
@@ -1781,6 +1777,9 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
   let result: Awaited<ReturnType<typeof runRealAgent>>;
   let checkpointContext: Awaited<ReturnType<typeof prepareHumanCheckpointContext>> | undefined;
   try {
+    // External execution fence: raise before touching the sandbox host or launching
+    // any process so only pre-launch host setup failures may settle `agent_run` as `never_started`.
+    options?.onExternalStart?.();
     const host = await runner.ensureHost({ sandboxId: job.sandbox_id as string });
     checkpointContext=await prepareHumanCheckpointContext({jobId,attemptNo:Number(activeAttempt.attempt_no),snapshot,host});
     if(checkpointContext.nativeStatus) {

@@ -29,6 +29,7 @@ import { pumpCompletionRecoveries } from "./domains/job-attempt/recovery.js";
 import { triggerCompletionRecovery } from "./core.js";
 import { stopPlatformBlockedHubs } from "./domains/job-lifecycle/hub-platform-stop.js";
 import { recoverNativeStatusSummaries } from "./domains/job-lifecycle/native-status-recovery.js";
+import { onGoalDispatcherJobTerminal } from "./domains/project-goal-autopilot/index.js";
 
 /**
  * Reaper（§3.3 兜底）：调度器唯一可信的终局判定者
@@ -240,7 +241,8 @@ export async function defaultConvergeTerminalJob(
     canvas_id: string | null;
     project_id: string | null;
     priority: number | null;
-  }[]>`SELECT type, error, canvas_id, project_id, priority, id FROM jobs WHERE id = ${jobId}`;
+    payload_json: unknown;
+  }[]>`SELECT type, error, canvas_id, project_id, priority, payload_json, id FROM jobs WHERE id = ${jobId}`;
 
   const converged = await sql.begin(async (txRaw) => {
     const tx = txRaw as unknown as typeof sql;
@@ -256,7 +258,14 @@ export async function defaultConvergeTerminalJob(
       WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})`;
     if (!isPlatformStop) await advancePlanTaskAfterTerminalJob(tx, jobId);
     if (!isPlatformStop && meta?.canvas_id) await expireDanglingHumanNodes(tx, meta.canvas_id);
-    if (meta?.type === "report") {
+    if (meta?.type === "goal_dispatcher") {
+      await onGoalDispatcherJobTerminal(
+        tx,
+        { id: meta.id, project_id: meta.project_id, payload_json: meta.payload_json },
+        terminalStatus,
+        (meta.error as string | null) ?? reason,
+      );
+    } else if (meta?.type === "report") {
       await finalizeReportJob(tx, jobId, {
         failed: true,
         error: (meta.error as string) ?? "reaper",

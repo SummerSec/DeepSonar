@@ -25,6 +25,7 @@ import { releaseOrphanSandboxLeases } from "./domains/worker-nodes/registry.js";
 import { recoverPlatformStatusSummaries } from "./domains/job-lifecycle/platform-status-summary.js";
 import { recoverNativeStatusSummaries } from "./domains/job-lifecycle/native-status-recovery.js";
 import { NATIVE_PLATFORM_STATUS_SUMMARY } from "./domains/job-lifecycle/replay-licence.js";
+import { onGoalDispatcherJobTerminal } from "./domains/project-goal-autopilot/index.js";
 
 /**
  * 重启 reconcile（JOB-04）：进程重启后内存沙箱注册表清空，DB 与 docker 引擎可能不一致：
@@ -285,7 +286,7 @@ async function closeOrphanJob(
     // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
     const tx = txRaw as unknown as typeof sql;
     if (!(await lockCanvasForConvergence(tx, (job.canvas_id as string | null) ?? null))) return;
-    const [lockedJob] = await tx`SELECT canvas_id,status FROM jobs WHERE id = ${jobId} FOR UPDATE`;
+    const [lockedJob] = await tx`SELECT canvas_id, status, project_id, payload_json, error FROM jobs WHERE id = ${jobId} FOR UPDATE`;
     if (!lockedJob || lockedJob.status !== "orphan") return;
     if (lockedJob.canvas_id !== job.canvas_id) throw new Error("orphan recovery Canvas changed");
     await tx`SELECT id FROM job_attempts WHERE job_id = ${jobId} ORDER BY attempt_no, id FOR UPDATE`;
@@ -293,7 +294,18 @@ async function closeOrphanJob(
       UPDATE canvas_nodes SET status = 'failed', updated_at = now()
       WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})`;
     if (!recoveryDenied) await advancePlanTaskAfterTerminalJob(tx, jobId);
-    if (job.type === "report") {
+    if (job.type === "goal_dispatcher") {
+      await onGoalDispatcherJobTerminal(
+        tx,
+        {
+          id: jobId,
+          project_id: lockedJob.project_id ?? job.project_id,
+          payload_json: lockedJob.payload_json ?? job.payload_json,
+        },
+        "orphan",
+        (lockedJob.error as string | null) ?? (job.error as string | null) ?? "orphan_reconcile",
+      );
+    } else if (job.type === "report") {
       await finalizeReportJob(tx, jobId, {
         failed: true,
         error: (job.error as string) ?? "orphan_reconcile",
