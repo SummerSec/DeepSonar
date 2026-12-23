@@ -569,8 +569,13 @@ export {
   MAX_WARM_POOL_SIZE_PER_BUCKET,
   WARM_POOL_INSTANCE_META,
   WARM_POOL_JOB_META,
+  cleanupWarmPoolOrphansWithClient,
+  isWorkerPlaneNoCapacityError,
   resolveCleanPoolBucket,
+  resolveWarmPoolMaxTotalSize,
   type CleanSandboxPoolEvent,
   type CleanSandboxPoolOptions,
   type CleanSandboxPoolStats,
+  type WarmPoolLeaseProtection,
+  type WarmPoolOrphanCleanupResult,
 } from "./sandbox-pool.js";

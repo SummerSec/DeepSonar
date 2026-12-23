@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ProvisionInput } from "./index.js";
-import type { OpenSandboxClient, OpenSandboxCreateInput, OpenSandboxSession } from "./opensandbox.js";
+import {
+  OpenSandboxRunner,
+  type OpenSandboxClient,
+  type OpenSandboxCreateInput,
+  type OpenSandboxSession,
+} from "./opensandbox.js";
 import {
   CleanSandboxPool,
   WARM_POOL_JOB_META,
   resolveCleanPoolBucket,
+  resolveWarmPoolMaxTotalSize,
   type CleanSandboxPoolEvent,
 } from "./sandbox-pool.js";
 
@@ -210,11 +216,285 @@ test("CleanSandboxPool cleanupOrphans 仅清理无主 warm-pool 容器，不误�
     );
 
     const removed = await pool.cleanupOrphans(new Set(["handed-off-active"]));
-    assert.equal(removed, 1);
+    assert.deepEqual(removed, { removed: 1, failed: 0 });
     assert.deepEqual(client.destroyed, ["stale-warm-1"]);
     assert.equal(pool.stats().idleCount, 1);
   } finally {
     await pool.close();
   }
   assert.ok(client.destroyed.includes("warm-sbx-1"), "close() 必须销毁全部空闲池容器");
+});
+
+test("缺陷 1：补池在途唯一 attempt_id 与移交保护集防止孤儿租约误删，rebindLease 失败必销毁活容器", async () => {
+  let releaseCreate!: () => void;
+  let seenAttemptIds: string[] = [];
+  let protectedDuringCreate: { sandboxIds: string[]; inflightAttemptIds: string[] } | undefined;
+  const client = createFakePoolClient({
+    async onCreate(_id, input) {
+      seenAttemptIds.push(input.metadata["deepsonar.attempt"] ?? "");
+      protectedDuringCreate = pool.listProtectedLeaseHandles();
+      if (seenAttemptIds.length === 1) {
+        await new Promise<void>((resolve) => { releaseCreate = resolve; });
+      }
+    },
+  });
+  const pool = new CleanSandboxPool(client, { maxSizePerBucket: 1, sweepIntervalMs: 0 });
+  try {
+    const warmPromise = pool.warm(baseInput(), 1);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(seenAttemptIds.length, 1);
+    assert.match(seenAttemptIds[0]!, /^warm-[0-9a-f]{8}-1$/);
+    assert.ok(
+      protectedDuringCreate?.inflightAttemptIds.includes(seenAttemptIds[0]!),
+      "补池 create 在途期间唯一 attempt_id 必须受保护",
+    );
+    releaseCreate();
+    await warmPromise;
+    assert.deepEqual(pool.listProtectedLeaseHandles().inflightAttemptIds, []);
+    assert.deepEqual(pool.listProtectedLeaseHandles().sandboxIds, ["warm-sbx-1"]);
+
+    // 模拟移交期间 rebindLease 报 WORKER_PLANE_LEASE_MISSING 且 client.destroy 报 OWNER_UNKNOWN：
+    // OpenSandboxRunner 必须已将 warmSession 写入 sessions 缓存并直接调用 kill()，绝不泄漏活容器。
+    let killed = 0;
+    const origRun = client.create;
+    void origRun;
+    let releaseRebind!: (err: Error) => void;
+    const handoffClient: OpenSandboxClient = {
+      async create() {
+        const s = await client.create({
+          image: DIGEST_A,
+          env: {},
+          metadata: { "deepsonar.job": WARM_POOL_JOB_META, "deepsonar.attempt": "a" },
+          resource: { cpu: "1", memory: "512Mi" },
+          timeoutSeconds: null,
+          networkPolicy: { defaultAction: "deny", egress: [] },
+          volumes: [],
+        });
+        s.kill = async () => { killed += 1; };
+        return s;
+      },
+      async connect() { return undefined; },
+      async list() { return []; },
+      async destroy() { throw new Error("WORKER_PLANE_SANDBOX_OWNER_UNKNOWN"); },
+      async rebindLease() {
+        await new Promise<void>((_resolve, reject) => { releaseRebind = reject; });
+      },
+    };
+    const handoffPool = new CleanSandboxPool(handoffClient, { maxSizePerBucket: 1, sweepIntervalMs: 0 });
+    const runner = new OpenSandboxRunner(handoffClient, undefined, { warmPool: handoffPool });
+    try {
+      await handoffPool.warm(baseInput(), 1);
+      const id = handoffPool.listIdleSandboxIds()[0]!;
+      const provisionPromise = runner.provision(baseInput());
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.ok(
+        handoffPool.listProtectedLeaseHandles().sandboxIds.includes(id),
+        "移交期间（queue.shift 至 rebindLease 完成前）必须仍在保护集中",
+      );
+      releaseRebind(new Error("WORKER_PLANE_LEASE_MISSING"));
+      await assert.rejects(provisionPromise, /WORKER_PLANE_LEASE_MISSING/);
+      assert.equal(killed, 1, "rebindLease 失败即使 client.destroy 缺租约报错，也必须通过 sessions.kill() 终止容器");
+      assert.ok(
+        !handoffPool.listProtectedLeaseHandles().sandboxIds.includes(id),
+        "失败销毁结束后必须释放移交保护标记",
+      );
+    } finally {
+      await runner.close();
+    }
+  } finally {
+    await pool.close();
+  }
+});
+
+test("缺陷 1/2：cancelProvision 覆盖预热移交在途，warmPoolSize=0 仍清理无主 warm-pool 且 connect+kill 兜底不吞错", async () => {
+  let killed = 0;
+  let releaseRebind!: () => void;
+  const warmSession: OpenSandboxSession = {
+    id: "warm-cancel-1",
+    async run() { return { exitCode: 0, stdout: JSON.stringify({ contract: "deepsonar.runtime/v1" }), stderr: "" }; },
+    async runAsync() { throw new Error("unused"); },
+    async writeFile() {},
+    async readFile() { return Buffer.alloc(0); },
+    async getState() { return "Running"; },
+    async kill() { killed += 1; },
+    async close() {},
+  };
+  const client: OpenSandboxClient = {
+    async create() { return warmSession; },
+    async connect() { return undefined; },
+    async list() { return []; },
+    async destroy() {},
+    async rebindLease() { await new Promise<void>((resolve) => { releaseRebind = resolve; }); },
+  };
+  const pool = new CleanSandboxPool(client, { maxSizePerBucket: 1, sweepIntervalMs: 0 });
+  const runner = new OpenSandboxRunner(client, undefined, { warmPool: pool });
+  try {
+    await pool.warm(baseInput(), 1);
+    const req = baseInput();
+    const prov = runner.provision(req);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await runner.cancelProvision({ jobId: req.jobId, attemptId: req.attemptId });
+    assert.ok(killed >= 1, "cancelProvision 必须能终止预热移交在途容器");
+    releaseRebind();
+    await prov.catch(() => {});
+  } finally {
+    await runner.close();
+  }
+
+  // warmPool 未启用（warmPoolSize === 0）时，OpenSandboxRunner.cleanupWarmPoolOrphans 仍清理遗留孤儿：
+  // - 无租约孤儿走 connect + kill 兜底成功计 removed；
+  // - 真正销毁失败计 failed 且不谎报 removed；
+  // - waiting_human / host_cleanup 受保护沙箱绝不被误删。
+  const listed = [
+    { resourceId: "orphan-no-lease", jobId: WARM_POOL_JOB_META, attemptId: "old-1" },
+    { resourceId: "orphan-broken", jobId: WARM_POOL_JOB_META, attemptId: "old-2" },
+    { resourceId: "waiting-human-sbx", jobId: WARM_POOL_JOB_META, attemptId: "old-3" },
+  ];
+  let fallbackKilled = 0;
+  const zeroPoolClient: OpenSandboxClient = {
+    async create() { throw new Error("unused"); },
+    async list() { return [...listed]; },
+    async destroy(id) {
+      if (id === "orphan-no-lease") {
+        if (fallbackKilled > 0) {
+          const idx = listed.findIndex((i) => i.resourceId === id);
+          if (idx >= 0) listed.splice(idx, 1);
+          return;
+        }
+        throw new Error("WORKER_PLANE_SANDBOX_OWNER_UNKNOWN");
+      }
+      throw new Error("daemon offline");
+    },
+    async connect(id) {
+      if (id !== "orphan-no-lease") return undefined;
+      return {
+        ...warmSession,
+        id,
+        async kill() { fallbackKilled += 1; },
+      };
+    },
+  };
+  const zeroPoolRunner = new OpenSandboxRunner(zeroPoolClient);
+  const cleanupResult = await zeroPoolRunner.cleanupWarmPoolOrphans(new Set(["waiting-human-sbx"]));
+  assert.deepEqual(cleanupResult, { removed: 1, failed: 1 });
+  assert.equal(fallbackKilled, 1);
+  assert.ok(listed.some((item) => item.resourceId === "waiting-human-sbx"), "waiting_human 沙箱绝不可被误杀");
+});
+
+test("缺陷 3：按 workerMaxSandboxes 限顶预热池总容量，满容 LRU 驱逐旧桶，冷创建缺槽主动驱逐空闲预热容器重试", async () => {
+  assert.equal(resolveWarmPoolMaxTotalSize({ requestedPerBucket: 4, workerMaxSandboxes: 8 }), 4);
+  assert.equal(resolveWarmPoolMaxTotalSize({ requestedPerBucket: 8, workerMaxSandboxes: 8 }), 4);
+  assert.equal(resolveWarmPoolMaxTotalSize({ requestedPerBucket: 2, workerMaxSandboxes: 2 }), 1);
+  assert.equal(resolveWarmPoolMaxTotalSize({ requestedPerBucket: 2, workerMaxSandboxes: 1 }), 0);
+
+  // 多桶满额时，新镜像补池必须 LRU 驱逐旧桶最老空闲容器，不锁死新镜像预热。
+  let now = 1_000;
+  const client = createFakePoolClient();
+  const pool = new CleanSandboxPool(client, {
+    maxSizePerBucket: 2,
+    maxTotalSize: 2,
+    sweepIntervalMs: 0,
+    now: () => { now += 100; return now; },
+  });
+  try {
+    await pool.warm(baseInput({ image: DIGEST_A }), 2);
+    assert.equal(pool.stats().idleCount, 2);
+    const warmedB = await pool.warm(baseInput({ image: DIGEST_B }), 1);
+    assert.equal(warmedB, 1, "满总容量时新桶必须通过 LRU 驱逐旧桶最老容器腾出名额");
+    assert.ok(client.destroyed.includes("warm-sbx-1"), "应优先驱逐最旧空闲容器 warm-sbx-1");
+    assert.equal(pool.stats().idleCount, 2);
+  } finally {
+    await pool.close();
+  }
+
+  // 非预热任务冷创建遭遇 WORKER_PLANE_NO_CAPACITY 时，必须主动驱逐最旧空闲预热容器并重试成功。
+  const capacity = 1;
+  const activeLeases = new Set<string>();
+  let seq = 0;
+  const manifestBody = JSON.stringify({ contract: "deepsonar.runtime/v1" });
+  const cappedClient: OpenSandboxClient = {
+    async create() {
+      if (activeLeases.size >= capacity) {
+        throw new Error("WORKER_PLANE_NO_CAPACITY");
+      }
+      seq += 1;
+      const id = `capped-sbx-${seq}`;
+      activeLeases.add(id);
+      return {
+        id,
+        async run(cmd) {
+          if (cmd.includes("tool-manifest.json") && cmd.includes("cat ")) {
+            return { exitCode: 0, stdout: manifestBody, stderr: "" };
+          }
+          if (cmd === "cat /proc/mounts") {
+            return { exitCode: 0, stdout: "overlay /workspace/.deepsonar/shared overlay ro 0 0\n", stderr: "" };
+          }
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+        async runAsync() { throw new Error("unused"); },
+        async writeFile() {},
+        async readFile() { return Buffer.alloc(0); },
+        async getState() { return "Running"; },
+        async kill() {},
+        async close() {},
+      };
+    },
+    async connect() { return undefined; },
+    async list() { return []; },
+    async destroy(id) { activeLeases.delete(id); },
+  };
+  const cappedPool = new CleanSandboxPool(cappedClient, { maxSizePerBucket: 1, maxTotalSize: 1, sweepIntervalMs: 0 });
+  const runner = new OpenSandboxRunner(cappedClient, undefined, {
+    warmPool: cappedPool,
+  });
+  try {
+    await cappedPool.warm(baseInput({ image: DIGEST_A }), 1);
+    assert.equal(activeLeases.size, 1);
+    const coldHandle = await runner.provision(baseInput({
+      image: DIGEST_A,
+      // 携带非白名单自定义 env 强制绕过预热池走冷创建
+      env: { DEEPSONAR_ALLOW_EGRESS: "1", DEEPSONAR_DEVICE_BROKER_TOKEN: "tok" },
+    }));
+    assert.equal(coldHandle.sandboxId, "capped-sbx-2");
+    assert.equal(cappedPool.stats().idleCount, 0, "冷创建缺槽时必须已驱逐空闲预热容器释放租约");
+  } finally {
+    await runner.close();
+  }
+});
+
+test("缺陷 4：invalidateImage 按代次拦截旧在途补池回填，即使期间并发 acquire 也不得解除失效保护", async () => {
+  let releaseOldRefill!: () => void;
+  let createCalls = 0;
+  const client = createFakePoolClient({
+    async onCreate() {
+      createCalls += 1;
+      if (createCalls === 1) {
+        await new Promise<void>((resolve) => { releaseOldRefill = resolve; });
+      }
+    },
+  });
+  const pool = new CleanSandboxPool(client, { maxSizePerBucket: 2, sweepIntervalMs: 0 });
+  try {
+    // 1. 触发旧补池（挂起在 create 中）
+    const oldWarm = pool.warm(baseInput({ image: DIGEST_A }), 1);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(createCalls, 1);
+
+    // 2. 按裸 sha256 摘要触发镜像失效，推进代次
+    const digestOnly = DIGEST_A.slice(DIGEST_A.indexOf("sha256:"));
+    await pool.invalidateImage(digestOnly);
+
+    // 3. 在旧补池返回前，模拟一个旧冻结快照 Job 调用 acquire（绝不得清除失效代次）
+    const missed = await pool.acquire(baseInput({ image: DIGEST_A }));
+    assert.equal(missed, undefined);
+
+    // 4. 放行旧补池：必须因 epoch 过期而被销毁，绝不入桶！
+    releaseOldRefill();
+    await oldWarm;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(client.destroyed.includes("warm-sbx-1"), "失效前发起的旧在途补池必须被销毁，绝不入桶");
+    assert.ok(!pool.listIdleSandboxIds().includes("warm-sbx-1"));
+  } finally {
+    await pool.close();
+  }
 });

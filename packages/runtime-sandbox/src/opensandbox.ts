@@ -36,7 +36,13 @@ import {
   type SidecarTrafficAuditInjectResult,
 } from "./traffic-audit-sidecar.js";
 import type { RuntimeProcessDiagnostic } from "./runtime-process-diagnostic.js";
-import type { CleanSandboxPool } from "./sandbox-pool.js";
+import {
+  cleanupWarmPoolOrphansWithClient,
+  isWorkerPlaneNoCapacityError,
+  type CleanSandboxPool,
+  type WarmPoolLeaseProtection,
+  type WarmPoolOrphanCleanupResult,
+} from "./sandbox-pool.js";
 import type { ProvisionFailureDiagnostic, ProvisionHostAbsenceProof, ProvisionInput, RunHandle, SandboxLimits, SandboxRunner, SandboxTerminalSession, TerminalOpenInput } from "./index.js";
 import { isManagedRuntimeResource, OPENSANDBOX_ATTEMPT_META, OPENSANDBOX_JOB_META, type OpenSandboxPin } from "./opensandbox-version.js";
 import {
@@ -866,6 +872,8 @@ export interface OpenSandboxRunnerOptions {
   }) => Promise<SidecarTrafficAuditInjectResult>;
   /** 可选洁净预热沙箱池（严格一次性消费，绝不复用脏容器）。 */
   warmPool?: CleanSandboxPool;
+  /** 预热孤儿清理失败回调（无活池实例时同样上报，绝不吞错）。 */
+  onWarmPoolCleanupFailure?: (sandboxId: string, error: unknown) => void;
 }
 
 export async function inspectPreparedSharedAssetsVolume(
@@ -912,7 +920,7 @@ export function describeProvisionFailure(error: unknown, stage: ProvisionFailure
 
 export class OpenSandboxRunner implements SandboxRunner {
   private readonly sessions = new Map<string, OpenSandboxSession>();
-  private readonly provisioning = new Map<string, Promise<OpenSandboxSession>>();
+  private readonly provisioning = new Map<string, Promise<OpenSandboxSession | undefined>>();
   private readonly terminals = new Map<string, Set<SandboxTerminalSession>>();
 
   constructor(
@@ -939,13 +947,20 @@ export class OpenSandboxRunner implements SandboxRunner {
     };
     let created: Promise<OpenSandboxSession> | undefined;
     let session: OpenSandboxSession | undefined;
+    let warmSessionIdForHandoff: string | undefined;
     let stage: ProvisionFailureDiagnostic["stage"] = "create";
     try {
-      const warmSession = this.options.warmPool
-        ? await this.options.warmPool.acquire(resolvedInput)
-        : undefined;
+      let warmSession: OpenSandboxSession | undefined;
+      if (this.options.warmPool) {
+        const warmAcquire = this.options.warmPool.acquire(resolvedInput);
+        this.provisioning.set(key, warmAcquire);
+        warmSession = await warmAcquire;
+      }
       if (warmSession) {
+        warmSessionIdForHandoff = warmSession.id;
         session = warmSession;
+        // 在 signal?.aborted 与 rebindLease 之前即登记会话，确保任何失败路径都能直接 kill 活容器。
+        this.sessions.set(warmSession.id, warmSession);
         if (input.signal?.aborted) throw new Error("provision 已取消");
         if (this.client.rebindLease) {
           await this.client.rebindLease({
@@ -954,10 +969,36 @@ export class OpenSandboxRunner implements SandboxRunner {
             attemptId: input.attemptId,
           });
         }
+        this.options.warmPool?.completeHandoff(warmSession.id);
+        warmSessionIdForHandoff = undefined;
       } else {
-        created = this.client.create(mapOpenSandboxCreateInput(resolvedInput));
-        this.provisioning.set(key, created);
-        session = await awaitProvisionSession(created, input.signal);
+        const createCold = async (): Promise<OpenSandboxSession> => {
+          const pending = this.client.create(mapOpenSandboxCreateInput(resolvedInput));
+          created = pending;
+          this.provisioning.set(key, pending);
+          return await awaitProvisionSession(pending, input.signal);
+        };
+        const poolStats = this.options.warmPool?.stats();
+        const maxEvictions = poolStats ? Math.min(16, Math.max(1, poolStats.idleCount + poolStats.inflightRefills)) : 0;
+        let evictions = 0;
+        for (;;) {
+          try {
+            session = await createCold();
+            break;
+          } catch (createError) {
+            if (
+              this.options.warmPool
+              && evictions < maxEvictions
+              && !input.signal?.aborted
+              && isWorkerPlaneNoCapacityError(createError)
+              && await this.options.warmPool.evictOldestIdle()
+            ) {
+              evictions += 1;
+              continue;
+            }
+            throw createError;
+          }
+        }
       }
       if (input.signal?.aborted) throw new Error("provision 已取消");
       const live = session;
@@ -1181,6 +1222,9 @@ export class OpenSandboxRunner implements SandboxRunner {
       }
       throw error;
     } finally {
+      if (warmSessionIdForHandoff !== undefined) {
+        this.options.warmPool?.completeHandoff(warmSessionIdForHandoff);
+      }
       this.provisioning.delete(key);
     }
   }
@@ -1316,9 +1360,24 @@ export class OpenSandboxRunner implements SandboxRunner {
     return this.options.warmPool ? this.options.warmPool.listIdleSandboxIds() : [];
   }
 
-  /** 启动恢复期清理上次异常退出遗留的 warm-pool 孤儿容器。 */
-  async cleanupWarmPoolOrphans(activeSandboxIds?: ReadonlySet<string>): Promise<number> {
-    return this.options.warmPool ? this.options.warmPool.cleanupOrphans(activeSandboxIds) : 0;
+  /** 返回当前预热池全部受保护租约句柄（空闲容器 + 移交在途 + 补池在途 attempt_id）。 */
+  listWarmPoolProtectedLeases(): WarmPoolLeaseProtection {
+    return this.options.warmPool
+      ? this.options.warmPool.listProtectedLeaseHandles()
+      : { sandboxIds: [], inflightAttemptIds: [] };
+  }
+
+  /**
+   * 清理遗留的无主 warm-pool 孤儿容器。
+   * 即使当前进程 warmPoolSize === 0（无活池实例），仍扫描并清理上次开启预热池遗留的无主容器。
+   */
+  async cleanupWarmPoolOrphans(activeSandboxIds?: ReadonlySet<string>): Promise<WarmPoolOrphanCleanupResult> {
+    if (this.options.warmPool) {
+      return this.options.warmPool.cleanupOrphans(activeSandboxIds);
+    }
+    return cleanupWarmPoolOrphansWithClient(this.client, {
+      protectedSandboxIds: activeSandboxIds,
+    });
   }
 
   /** 优雅退出时销毁所有空闲与在途预热池容器。 */
