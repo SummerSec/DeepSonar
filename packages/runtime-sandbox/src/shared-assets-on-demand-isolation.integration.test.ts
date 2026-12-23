@@ -595,7 +595,7 @@ test(
           `if echo mutate > ${SHARED_ASSETS_MOUNT_PATH}/project/nested/report-asset.txt 2>/dev/null; then exit 91; fi`,
         ].join(" && "),
       );
-      assert.equal(guestCheck, "real-docker-helper-publish-on-demand-1773");
+      assert.equal(guestCheck, payload.toString("utf8"));
 
       // 3. 同 Attempt 幂等重放
       const replay = await manager.publishOnDemand({
@@ -634,7 +634,7 @@ test(
         guestId,
         `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/project/blocked && echo CLEAN_REJECT`,
       );
-      assert.equal(absentCheck, "CLEAN_REJECT");
+      assert.equal(absentCheck.trim(), "CLEAN_REJECT");
 
       // 5. 只读对账（-v <vol>:/assets:ro）验证已交付与未交付
       const reconciled = await manager.reconcileOnDemand({
@@ -721,7 +721,7 @@ test(
       assert.equal(recoveredReal.newlyPublished, true);
       assert.equal(
         await execGuest(guestId, `cat ${SHARED_ASSETS_MOUNT_PATH}/${crashRelPath}`),
-        "real-docker-helper-publish-on-demand-1773",
+        payload.toString("utf8"),
       );
 
       await execFileP("docker", ["rm", "-f", guestId]);
