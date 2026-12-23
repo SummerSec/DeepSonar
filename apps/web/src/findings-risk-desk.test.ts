@@ -6,6 +6,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { FindingIdCopy } from "./FindingIdCopy";
 import { api, type FindingSummary } from "./api";
+import { presetDates, readDates, timeQuery, writeDates } from "./project-dates";
 import { clearFindingQuery, findingQueryFilters, taskFindingQueryFilters, updateFindingQuery } from "./finding-query-state";
 import { FINDING_VERIFY_OPTIONS } from "./finding-verification";
 import {
@@ -88,6 +89,54 @@ test("delivery panel query helpers keep risk default and reports bookmarkable", 
   assert.equal(writeProjectDeliveryPanel(new URLSearchParams("finding=f1"), "summary").get("panel"), "summary");
   assert.equal(writeProjectDeliveryPanel(new URLSearchParams("panel=reports&finding=f1"), "risk").get("panel"), null);
   assert.equal(projectReportsRedirectPath("proj-1"), "/projects/proj-1/findings?panel=reports");
+});
+
+test("project date presets include both local calendar days and clamp short months", () => {
+  const today = new Date(2027, 0, 3, 10, 30);
+  assert.deepEqual(presetDates("today", today), { start: "2027-01-03", end: "2027-01-03" });
+  assert.deepEqual(presetDates("week", today), { start: "2026-12-28", end: "2027-01-03" });
+  assert.equal(presetDates("month", new Date(2024, 2, 31)).start, "2024-02-29");
+  assert.equal(presetDates("month", new Date(2026, 2, 31)).start, "2026-02-28");
+  assert.equal(presetDates("month", today).start, "2026-12-03");
+  assert.equal(readDates("2026-02-29..2026-03-01"), null);
+  assert.equal(readDates("2026-02-15..2026-02-14"), null);
+  assert.equal(readDates("2026-02-15"), null);
+  assert.deepEqual(timeQuery(presetDates("week", today)), timeQuery(readDates("2026-12-28..2027-01-03")));
+  assert.deepEqual(timeQuery(presetDates("today", today)), {
+    time_from: new Date(2027, 0, 3).toISOString(),
+    time_before: new Date(2027, 0, 4).toISOString(),
+  });
+});
+
+test("local day with skipped midnight ends at the next midnight", () => {
+  const previous = process.env.TZ;
+  try {
+    process.env.TZ = "America/Santiago";
+    assert.deepEqual(timeQuery(readDates("2026-09-06..2026-09-06")), {
+      time_from: "2026-09-06T04:00:00.000Z",
+      time_before: "2026-09-07T03:00:00.000Z",
+    });
+  } finally {
+    if (previous == null) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+});
+
+test("date queries are scoped to a list and only a risk date change resets its cursor", () => {
+  const initial = new URLSearchParams("severity=high&cursor=p2&q=name&panel=reports");
+  const dates = presetDates("week", new Date(2026, 11, 31));
+  const reports = writeDates(initial, "report_date", dates);
+  assert.equal(reports.get("cursor"), "p2");
+  const risks = writeDates(reports, "risk_date", dates);
+  assert.equal(risks.get("cursor"), null);
+  assert.equal(findingQueryFilters(risks, "project", "p").time_from, timeQuery(dates)?.time_from);
+  assert.equal(findingQueryFilters(risks, "global").time_from, undefined);
+  const cleared = writeDates(risks, "risk_date", null);
+  assert.equal(cleared.get("severity"), "high");
+  assert.equal(cleared.get("q"), "name");
+  assert.equal(cleared.get("risk_date"), null);
+  assert.equal(clearFindingQuery(risks).get("report_date"), reports.get("report_date"));
+  assert.equal(clearFindingQuery(risks).has("risk_date"), false);
 });
 
 test("finding URL filters are translated once for server list and summary", () => {

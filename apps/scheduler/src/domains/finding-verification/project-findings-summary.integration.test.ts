@@ -70,6 +70,31 @@ if (!testDatabaseUrl) {
       assert.equal(summary.severity.find((item) => item.key === "high")?.count, 1);
       assert.equal(summary.canvases.find((item) => item.id === canvasB)?.count, 1);
 
+      // Both lists use creation time. Updating a finding must not move it to a later day.
+      const window = "time_from=2026-12-31T16:00:00.000Z&time_before=2027-01-01T16:00:00.000Z";
+      await sql`UPDATE canvases SET created_at = CASE WHEN id = ${canvasA} THEN '2026-12-31T16:00Z'::timestamptz
+        ELSE '2027-01-01T16:00Z'::timestamptz END WHERE project_id = ${projectId}`;
+      await sql`UPDATE findings SET created_at = CASE WHEN id = ${findingA} THEN '2026-12-31T16:00Z'::timestamptz
+        ELSE '2027-01-01T16:00Z'::timestamptz END WHERE project_id = ${projectId}`;
+      const tasks = await app.inject({ method: "GET", url: `/projects/${projectId}/canvases?status=active&${window}` });
+      assert.deepEqual(tasks.json().map((task: { id: string }) => task.id), [canvasA]);
+      const listUrl = `/findings?project_id=${projectId}&limit=1&${window}`;
+      const summaryUrl = `/projects/${projectId}/findings/summary?${window}`;
+      const dated = await app.inject({ method: "GET", url: listUrl });
+      assert.equal(dated.json().items[0].id, findingA);
+      assert.equal(dated.json().has_more, false);
+      const datedSummary = (await app.inject({ method: "GET", url: summaryUrl })).json();
+      assert.equal(datedSummary.total, 1);
+      assert.equal(datedSummary.project_total, 2);
+      assert.equal((await app.inject({ method: "GET", url: summaryUrl + "&severity=medium" })).json().total, 0);
+      await sql`UPDATE findings SET created_at = '2027-01-01T15:59:59.999999Z' WHERE id = ${findingB}`;
+      const firstPage = (await app.inject({ method: "GET", url: listUrl })).json();
+      assert.equal(firstPage.items[0].id, findingB);
+      assert.equal(firstPage.has_more, true);
+      const secondPage = (await app.inject({ method: "GET", url: listUrl + "&cursor=" + firstPage.next_cursor })).json();
+      assert.equal(secondPage.items[0].id, findingA);
+      assert.equal((await app.inject({ method: "GET", url: summaryUrl })).json().total, 2);
+
       const canvasSummary = await app.inject({
         method: "GET",
         url: `/projects/${projectId}/findings/summary?canvas_id=${canvasA}`,

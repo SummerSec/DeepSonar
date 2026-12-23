@@ -1,7 +1,8 @@
+import { readDates, timeQuery } from "./project-dates";
 import type { FindingQueryFilters } from "./api";
 import { readMultiSearchParam, writeMultiSearchParam } from "./searchable-select-model";
 
-export const FINDING_FILTER_PARAMS = ["severity", "profile", "verify", "disposition", "project", "canvas", "q"] as const;
+export const FINDING_FILTER_PARAMS = ["severity", "profile", "verify", "disposition", "project", "canvas", "q", "risk_date"] as const;
 export const FINDING_PAGE_SIZE = 50;
 
 /** Task scope comes from the route, never from optional project/list URL parameters. */
@@ -18,6 +19,7 @@ export function taskFindingQueryFilters(params: URLSearchParams, canvasId: strin
 export function findingQueryFilters(params: URLSearchParams, scope: "project" | "global", projectId?: string): FindingQueryFilters {
   const csv = (key: string) => readMultiSearchParam(params, key).join(",") || undefined;
   return {
+    ...(scope === "project" ? timeQuery(readDates(params.get("risk_date"))) : undefined),
     project_id: scope === "project" ? projectId : csv("project"),
     severity: csv("severity"),
     profile: csv("profile"),

@@ -10,6 +10,7 @@ import { FindingLocation } from "./FindingLocation";
 import { FindingDispositionEditor } from "./FindingDispositionEditor";
 import { FINDING_VERIFY_OPTIONS } from "./finding-verification";
 import { ConfirmDialogProvider } from "./components/ConfirmDialog";
+import { ProjectReportsPage } from "./pages/ProjectReportsPage";
 import { FindingsPage } from "./pages/FindingsPage";
 import { ApiRequestError } from "./login-error";
 import { useFindingsQuery } from "./useFindingsQuery";
@@ -141,6 +142,63 @@ test("FindingsPage survives slow filter/page changes and ignores superseded resp
     assert.ok(!env.container.textContent?.includes("stale-response"));
     assert.ok(env.renders() < 40);
   } finally {
+    router.dispose();
+    await env.cleanup();
+  }
+});
+
+test("risk dates keep other filters and reset the cursor even during a slow request", async () => {
+  const env = setup();
+  const router = createMemoryRouter([{ path: "/projects/:projectId/findings", element: <FindingsPage scope="project" /> }], {
+    initialEntries: ["/projects/project-a/findings?severity=high&cursor=two&q=query"],
+  });
+  const button = (label: string) => Array.from(env.container.querySelectorAll("button")).find(b => b.textContent === label)!;
+  try {
+    await act(async () => env.root.render(<RouterProvider router={router} />));
+    await act(async () => button("近 7 天").click());
+    const options = env.requests[1].options!;
+    assert.equal(options.after, null);
+    assert.ok(options.time_from && options.time_before);
+    assert.equal(options.severity, "high");
+    assert.equal(options.q, "query");
+    await act(async () => button("全部时间").click());
+    assert.equal(env.requests[2].options?.time_from, undefined);
+    assert.equal(env.requests[2].options?.severity, "high");
+    await act(async () => env.requests[2].pending.resolve(page("current-results")));
+    await act(async () => env.requests[1].pending.resolve(page("obsolete-day")));
+    assert.match(env.container.textContent!, /current-results/);
+    assert.doesNotMatch(env.container.textContent!, /obsolete-day/);
+  } finally {
+    router.dispose();
+    await env.cleanup();
+  }
+});
+
+test("report generation filter ignores older replies and never invents an ungenerated task report", async () => {
+  const env = setup();
+  const original = api.projectReports;
+  const late = deferred<Awaited<ReturnType<typeof original>>>();
+  api.projectReports = async (project_id, opts) => opts?.range ? {
+    project_id, tasks: [{
+      canvas_id: "c", title: "task", status: "active", kind: "standard", created_at: "2026-01-01", archived_at: null,
+      task_reports: [], finding_reports: [{
+        finding_id: "f", title: "matched-report", severity: "low", verify_status: "confirmed",
+        report: { id: "version-1", status: "succeeded", version: 1, summary_json: { generated_at: opts.range.time_from } } as import("./api").FindingReport,
+      }],
+    }],
+  } : late.promise;
+  const router = createMemoryRouter([{ path: "/projects/:projectId/reports", element: <ProjectReportsPage /> }], {
+    initialEntries: ["/projects/project-a/reports"],
+  });
+  try {
+    await act(async () => env.root.render(<RouterProvider router={router} />));
+    await act(async () => Array.from(env.container.querySelectorAll("button")).find(b => b.textContent === "今天")!.click());
+    await act(async () => late.resolve({ project_id: "project-a", tasks: [] }));
+    assert.match(env.container.textContent!, /matched-report/);
+    assert.equal(env.container.querySelectorAll('[aria-label="交付物队列"] li').length, 1);
+    assert.match(env.container.textContent!, /查看此版本/);
+  } finally {
+    api.projectReports = original;
     router.dispose();
     await env.cleanup();
   }

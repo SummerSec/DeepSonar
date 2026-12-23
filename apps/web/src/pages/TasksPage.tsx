@@ -19,6 +19,8 @@ import {
   type TaskSharedAssetInputDraft,
 } from "../task-shared-asset-inputs";
 import { api, type CanvasSummary, type EffectiveFindingProtocol, type FindingProtocolConfig, type FindingSummary, type Project } from "../api";
+import { ProjectDateFilter } from "../components/ProjectDateFilter";
+import { readDates, timeQuery } from "../project-dates";
 import { useTaskCanvasList } from "./useTaskCanvasList";
 import { useOperationFeedback } from "../use-operation-feedback";
 import { FeedbackNotice } from "../FeedbackNotice";
@@ -542,8 +544,10 @@ export function TasksPage() {
   const [clock, setClock] = useState(() => Date.now());
 
   const listStatus: TaskListStatus = filter === "archived" || filter === "knowledge_history" ? filter : "active";
+  const dateValue = searchParams.get("task_date");
+  const range = useMemo(() => timeQuery(readDates(dateValue)), [dateValue]);
   const listLabel = listStatus === "knowledge_history" ? "知识整理历史" : listStatus === "archived" ? "已归档" : "全部任务";
-  const { canvases, setCanvases, error, accessDenied, lastSuccessAt, loading, hasData, reload } = useTaskCanvasList(projectId, listStatus);
+  const { canvases, setCanvases, error, accessDenied, lastSuccessAt, loading, hasData, reload } = useTaskCanvasList(projectId, listStatus, range);
 
   // Keep active and total lifecycle counters moving between the five-second API polls.
   useEffect(() => {
@@ -759,48 +763,54 @@ export function TasksPage() {
         />
       )}
 
+      <ProjectDateFilter dateKey="task_date" />
       <TaskListStatsBar
-            listStatus={listStatus}
-            listLabel={listLabel}
-            filter={filter}
-            loading={loading}
-            hasData={hasData}
-            visibleCount={visibleCount}
-            activeCount={activeCount}
-            runningSummary={runningSummary}
-            findingCount={findingCount}
-            onSelectFilter={setFilter}
-          />
-          {error && (
-            <div
-              role="alert"
-              className={`ds-task-list-alert ${hasData && !accessDenied ? "is-stale" : "is-error"}`}
-            >
-              <div className="ds-task-list-alert-copy">
-                <strong>
-                  {accessDenied
-                    ? "无权查看当前项目的任务列表，已停止展示历史数据。"
-                    : hasData
-                      ? "刷新失败，显示上次结果"
-                      : "任务列表加载失败"}
-                </strong>
-                {hasData && !accessDenied && lastSuccessAt && (
-                  <span className="ds-task-list-alert-meta">
-                    上次成功时间：{formatTime(lastSuccessAt)}
-                  </span>
-                )}
-                <span className="ds-task-list-alert-detail">{error}</span>
-              </div>
-              <SecondaryButton type="button" onClick={reload}>重试</SecondaryButton>
-            </div>
-          )}
+        listStatus={listStatus}
+        listLabel={listLabel}
+        filter={filter}
+        loading={loading}
+        hasData={hasData}
+        visibleCount={visibleCount}
+        activeCount={activeCount}
+        runningSummary={runningSummary}
+        findingCount={findingCount}
+        onSelectFilter={setFilter}
+      />
+      {error && (
+        <div
+          role="alert"
+          className={`ds-task-list-alert ${hasData && !accessDenied ? "is-stale" : "is-error"}`}
+        >
+          <div className="ds-task-list-alert-copy">
+            <strong>
+              {accessDenied
+                ? "无权查看当前项目的任务列表，已停止展示历史数据。"
+                : hasData
+                  ? "刷新失败，显示上次结果"
+                  : "任务列表加载失败"}
+            </strong>
+            {hasData && !accessDenied && lastSuccessAt && (
+              <span className="ds-task-list-alert-meta">
+                上次成功时间：{formatTime(lastSuccessAt)}
+              </span>
+            )}
+            <span className="ds-task-list-alert-detail">{error}</span>
+          </div>
+          <SecondaryButton type="button" onClick={reload}>重试</SecondaryButton>
+        </div>
+      )}
           <FeedbackNotice message={message} kind={kind} onDismiss={clear} />
-          {creating && <NewTaskForm projectId={projectId} initialSeedIds={initialSeedIds} initialChainMode={initialChainMode} initialAssetInputs={initialAssetInputs} flash={flash} onCancel={() => { setCreating(false); setSearchParams({}, { replace: true }); }} onDone={(canvasId) => navigate(`/projects/${projectId}/tasks/${canvasId}`)} />}
+          {creating && <NewTaskForm projectId={projectId} initialSeedIds={initialSeedIds} initialChainMode={initialChainMode} initialAssetInputs={initialAssetInputs} flash={flash} onCancel={() => { setCreating(false); setSearchParams(dateValue ? { task_date: dateValue } : {}, { replace: true }); }} onDone={(canvasId) => navigate(`/projects/${projectId}/tasks/${canvasId}`)} />}
 
           {loading ? (
             <div role="status" aria-label="正在加载任务列表"><PageSkeleton rows={3} /></div>
           ) : !hasData ? null : filtered.length === 0 ? (
-            filter === "running" ? (
+            canvases.length === 0 && range ? (
+              <EmptyState
+                title="当前时间范围内没有匹配的任务"
+                hint="选择「全部时间」可取消日期限制。"
+              />
+            ) : filter === "running" ? (
               runningSummary.status === "unknown" ? (
                 <EmptyState
                   title="当前无法确认实际运行中的画布"

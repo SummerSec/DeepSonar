@@ -1,7 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { assembleProjectReports, canvasReportKind } from "./project-reports.js";
+import { parseListTimeRange } from "./list-time-range.js";
+import { QueryParameterError } from "./pagination.js";
 import { requiredScopeForRoute } from "./auth.js";
+
+test("list time bounds require an ordered pair of real UTC instants", () => {
+  const time_from = "2026-12-31T16:00:00.000Z";
+  const time_before = "2027-01-01T16:00:00.000Z";
+  assert.equal(parseListTimeRange({}), undefined);
+  assert.deepEqual(parseListTimeRange({ time_from, time_before }), { from: time_from, before: time_before });
+  for (const query of [
+    { time_from }, { time_before }, { time_from, time_before: time_from },
+    { time_from: time_before, time_before: time_from }, { time_from: [time_from], time_before },
+    { time_from: "2026-02-29T00:00:00.000Z", time_before }, { time_from, time_before: "tomorrow" },
+  ]) assert.throws(() => parseListTimeRange(query), QueryParameterError);
+});
 
 test("project reports list is a read-only tasks:read route", () => {
   assert.equal(requiredScopeForRoute("GET", "/projects/:id/reports"), "tasks:read");
