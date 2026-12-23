@@ -12,8 +12,12 @@ import {
   FINDING_RESEARCH_MODEL,
   FINDING_RESEARCH_PROMPT_REVISION,
   FindingResearchJudgeError,
+  ResearchAnchorIndex,
+  matchFindingAgainstCanonicals,
+  rankCanonicalSet,
   runResearchPipeline,
   type ResearchCandidate,
+  type ResearchMembership,
   type SemanticJudge,
 } from "./policy.js";
 
@@ -72,6 +76,7 @@ interface ResearchRow {
   dedupe_cluster_id: string | null;
   canonical_finding_id: string | null;
   is_canonical: boolean;
+  priority_score: string | number | null;
 }
 
 function asCandidate(row: FindingRow): ResearchCandidate {
@@ -93,13 +98,37 @@ function asCandidate(row: FindingRow): ResearchCandidate {
 
 // 去重按项目作用域：同一漏洞在不同 canvas / 不同 Job 被重复上报时必须能合并，
 // 只在单画布内比较会让每份记录都成为独立 canonical（#1294）。
-async function loadProjectFindings(tx: FindingResearchTransaction, projectId: string): Promise<FindingRow[]> {
+// 仅加载未聚类候选与既有 canonical 行，跳过已归并的非 canonical 重复记录。
+async function loadUnclusteredProjectFindings(
+  tx: FindingResearchTransaction,
+  projectId: string,
+): Promise<FindingRow[]> {
   return tx`
     SELECT f.id, j.canvas_id AS finding_canvas_id, f.title, f.location, f.summary, f.category, f.profile, f.severity,
            f.evidence_refs_json, f.created_at
     FROM findings f
     LEFT JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
     WHERE f.project_id = ${projectId}
+      AND NOT EXISTS (
+        SELECT 1 FROM finding_research r
+        WHERE r.finding_id = f.id
+      )
+    ORDER BY f.created_at ASC, f.id ASC`;
+}
+
+async function loadCanonicalProjectFindings(
+  tx: FindingResearchTransaction,
+  projectId: string,
+  canonicalIds: readonly string[],
+): Promise<FindingRow[]> {
+  if (canonicalIds.length === 0) return [];
+  return tx`
+    SELECT f.id, j.canvas_id AS finding_canvas_id, f.title, f.location, f.summary, f.category, f.profile, f.severity,
+           f.evidence_refs_json, f.created_at
+    FROM findings f
+    LEFT JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
+    WHERE f.project_id = ${projectId}
+      AND f.id = ANY(${[...canonicalIds]}::uuid[])
     ORDER BY f.created_at ASC, f.id ASC`;
 }
 
@@ -135,10 +164,18 @@ async function persistAssignments(
   tx: FindingResearchTransaction,
   input: FindingResearchRunInput,
   runId: string,
-  assignments: ReturnType<typeof runResearchPipeline>["assignments"],
+  assignments: readonly ResearchMembership[],
   clusterIds: Map<string, string>,
   canvasByFindingId: ReadonlyMap<string, string>,
 ): Promise<void> {
+  if (assignments.length === 0) return;
+  const findingIds: string[] = [];
+  const canvasIds: string[] = [];
+  const dedupeClusterIds: string[] = [];
+  const canonicalFindingIds: string[] = [];
+  const isCanonicals: string[] = [];
+  const dedupeReasons: string[] = [];
+
   for (const assignment of assignments) {
     let clusterId = clusterIds.get(assignment.canonicalFindingId);
     if (!clusterId) {
@@ -161,26 +198,46 @@ async function persistAssignments(
       clusterIds.set(assignment.canonicalFindingId, clusterId);
     }
     const memberCanvasId = canvasByFindingId.get(assignment.findingId) ?? input.canvasId;
-    await tx`
-      INSERT INTO finding_research ${tx({
-        finding_id: assignment.findingId,
-        project_id: input.projectId,
-        canvas_id: memberCanvasId,
-        dedupe_cluster_id: clusterId,
-        canonical_finding_id: assignment.canonicalFindingId,
-        is_canonical: assignment.isCanonical,
-        dedupe_reason: assignment.dedupeReason,
-        last_run_id: runId,
-      })}
-      ON CONFLICT (finding_id) DO UPDATE SET
-        canvas_id = EXCLUDED.canvas_id,
-        dedupe_cluster_id = EXCLUDED.dedupe_cluster_id,
-        canonical_finding_id = EXCLUDED.canonical_finding_id,
-        is_canonical = EXCLUDED.is_canonical,
-        dedupe_reason = EXCLUDED.dedupe_reason,
-        last_run_id = EXCLUDED.last_run_id,
-        updated_at = now()`;
+    findingIds.push(assignment.findingId);
+    canvasIds.push(memberCanvasId);
+    dedupeClusterIds.push(clusterId);
+    canonicalFindingIds.push(assignment.canonicalFindingId);
+    isCanonicals.push(assignment.isCanonical ? "true" : "false");
+    dedupeReasons.push(assignment.dedupeReason);
   }
+
+  // postgres.js 对裸 boolean[] 会把 OID 推断成标量 bool(16) 导致 PG 拒绝 cast 为 boolean[]；
+  // 改以 text[] 传入并在 SQL 端转为 boolean，兼容真实 PG16 与 savepoint。
+  await tx`
+    INSERT INTO finding_research (
+      finding_id, project_id, canvas_id, dedupe_cluster_id,
+      canonical_finding_id, is_canonical, dedupe_reason, last_run_id
+    )
+    SELECT
+      v.finding_id,
+      ${input.projectId}::uuid,
+      v.canvas_id,
+      v.dedupe_cluster_id,
+      v.canonical_finding_id,
+      v.is_canonical::boolean,
+      v.dedupe_reason,
+      ${runId}::uuid
+    FROM unnest(
+      ${findingIds}::uuid[],
+      ${canvasIds}::text[],
+      ${dedupeClusterIds}::uuid[],
+      ${canonicalFindingIds}::uuid[],
+      ${isCanonicals}::text[],
+      ${dedupeReasons}::text[]
+    ) AS v(finding_id, canvas_id, dedupe_cluster_id, canonical_finding_id, is_canonical, dedupe_reason)
+    ON CONFLICT (finding_id) DO UPDATE SET
+      canvas_id = EXCLUDED.canvas_id,
+      dedupe_cluster_id = EXCLUDED.dedupe_cluster_id,
+      canonical_finding_id = EXCLUDED.canonical_finding_id,
+      is_canonical = EXCLUDED.is_canonical,
+      dedupe_reason = EXCLUDED.dedupe_reason,
+      last_run_id = EXCLUDED.last_run_id,
+      updated_at = now()`;
 }
 
 async function persistPriorities(
@@ -190,17 +247,25 @@ async function persistPriorities(
   promptRevision: string,
   priorities: ReturnType<typeof runResearchPipeline>["priorities"],
 ): Promise<void> {
-  for (const priority of priorities) {
-    await tx`
-      UPDATE finding_research SET
-        priority_score = ${priority.score},
-        priority_reason = ${priority.reason},
-        priority_model = ${model},
-        priority_prompt_revision = ${promptRevision},
-        last_run_id = ${runId},
-        updated_at = now()
-      WHERE finding_id = ${priority.findingId} AND is_canonical = true`;
-  }
+  if (priorities.length === 0) return;
+  const findingIds = priorities.map((item) => item.findingId);
+  const scores = priorities.map((item) => item.score);
+  const reasons = priorities.map((item) => item.reason);
+  await tx`
+    UPDATE finding_research AS fr SET
+      priority_score = v.score,
+      priority_reason = v.reason,
+      priority_model = ${model},
+      priority_prompt_revision = ${promptRevision},
+      last_run_id = ${runId}::uuid,
+      updated_at = now()
+    FROM unnest(
+      ${findingIds}::uuid[],
+      ${scores}::numeric[],
+      ${reasons}::text[]
+    ) AS v(finding_id, score, reason)
+    WHERE fr.finding_id = v.finding_id
+      AND fr.is_canonical = true`;
 }
 
 export async function runFindingResearch(
@@ -211,37 +276,50 @@ export async function runFindingResearch(
   const maxBatches = input.maxBatches ?? (input.kind === "dedupe" ? 1 : FINDING_RESEARCH_MAX_BATCHES);
   const model = input.model ?? FINDING_RESEARCH_MODEL;
   const promptRevision = input.promptRevision ?? FINDING_RESEARCH_PROMPT_REVISION;
-  const findings = await loadProjectFindings(tx, input.projectId);
-  if (findings.length === 0) return { status: "noop", runIds: [], processed: 0, remaining: 0 };
 
-  const membership = await tx<ResearchRow[]>`
-    SELECT finding_id, dedupe_cluster_id, canonical_finding_id, is_canonical
-    FROM finding_research
-    WHERE project_id = ${input.projectId}`;
-  const clusteredIds = new Set(membership.map((row) => String(row.finding_id)));
-  const canvasByFindingId = new Map<string, string>();
-  for (const row of findings) {
-    if (row.finding_canvas_id) canvasByFindingId.set(String(row.id), String(row.finding_canvas_id));
-  }
-  const candidates = findings.map(asCandidate);
-  const anchors = candidates.filter((item) =>
-    membership.some((row) => row.finding_id === item.id && row.is_canonical),
-  );
-  const unclustered = candidates.filter((item) => !clusteredIds.has(item.id));
-  if (unclustered.length === 0 && input.kind === "dedupe") {
+  const unclusteredRows = await loadUnclusteredProjectFindings(tx, input.projectId);
+  if (unclusteredRows.length === 0 && input.kind === "dedupe") {
     return { status: "noop", runIds: [], processed: 0, remaining: 0 };
   }
 
-  const runIds: string[] = [];
-  let processed = 0;
-  let remaining = unclustered;
-  let liveAnchors = anchors;
+  const canonicalMembership = await tx<ResearchRow[]>`
+    SELECT finding_id, dedupe_cluster_id, canonical_finding_id, is_canonical, priority_score
+    FROM finding_research
+    WHERE project_id = ${input.projectId} AND is_canonical = true`;
+
+  if (unclusteredRows.length === 0 && canonicalMembership.length === 0) {
+    const [anyFinding] = await tx<{ present: number }[]>`
+      SELECT 1 AS present FROM findings WHERE project_id = ${input.projectId} LIMIT 1`;
+    if (!anyFinding) return { status: "noop", runIds: [], processed: 0, remaining: 0 };
+  }
+
+  const canonicalIds = canonicalMembership.map((row) => String(row.finding_id));
+  const canonicalRows = await loadCanonicalProjectFindings(tx, input.projectId, canonicalIds);
+
+  const canvasByFindingId = new Map<string, string>();
+  for (const row of canonicalRows) {
+    if (row.finding_canvas_id) canvasByFindingId.set(String(row.id), String(row.finding_canvas_id));
+  }
+  for (const row of unclusteredRows) {
+    if (row.finding_canvas_id) canvasByFindingId.set(String(row.id), String(row.finding_canvas_id));
+  }
+
+  const liveAnchors = canonicalRows.map(asCandidate);
+  let remaining = unclusteredRows.map(asCandidate);
   const clusterIds = new Map<string, string>();
-  for (const row of membership) {
+  let needsInitialPriorityRank = false;
+  for (const row of canonicalMembership) {
     if (row.is_canonical && row.dedupe_cluster_id && row.canonical_finding_id) {
       clusterIds.set(String(row.canonical_finding_id), String(row.dedupe_cluster_id));
     }
+    if (row.priority_score == null) needsInitialPriorityRank = true;
   }
+
+  // 默认启发式路径在多批次间复用同一双倒排索引，避免重复分词和重建。
+  const anchorIndex = input.judge ? undefined : new ResearchAnchorIndex(liveAnchors);
+  const runIds: string[] = [];
+  let processed = 0;
+  let addedCanonicalCount = 0;
 
   try {
     for (let batch = 0; batch < maxBatches; batch += 1) {
@@ -265,36 +343,66 @@ export async function runFindingResearch(
           } as never,
         })}`;
       try {
-        const result = runResearchPipeline(remaining, liveAnchors, {
-          batchLimit,
-          judge: input.judge,
-          model,
-          promptRevision,
-        });
-        await persistAssignments(tx, input, runId, result.assignments, clusterIds, canvasByFindingId);
-        liveAnchors = [
-          ...liveAnchors,
-          ...candidates.filter((item) =>
-            result.assignments.some((assignment) => assignment.findingId === item.id && assignment.isCanonical),
-          ),
-        ];
-        if (input.kind !== "dedupe") {
-          await persistPriorities(tx, runId, model, promptRevision, result.priorities);
+        let assignments: ResearchMembership[];
+        let remainingIds: string[];
+        let priorities: ReturnType<typeof runResearchPipeline>["priorities"];
+
+        // 同步 emit_finding 单条热路径：直接走单条增量倒排查重 + 单条写入，减少锁持有时间。
+        if (input.kind === "dedupe" && slice.length === 1) {
+          const target = slice[0]!;
+          const membership = matchFindingAgainstCanonicals(target, liveAnchors, {
+            judge: input.judge,
+            index: anchorIndex,
+          });
+          assignments = [membership];
+          remainingIds = remaining.slice(1).map((item) => item.id);
+          priorities = [];
+          await persistAssignments(tx, input, runId, assignments, clusterIds, canvasByFindingId);
+          if (membership.isCanonical) {
+            liveAnchors.push(target);
+            anchorIndex?.add(target);
+            addedCanonicalCount += 1;
+          }
+        } else {
+          const result = runResearchPipeline(remaining, liveAnchors, {
+            batchLimit,
+            judge: input.judge,
+            index: anchorIndex,
+            model,
+            promptRevision,
+          });
+          assignments = result.assignments;
+          remainingIds = result.remainingIds;
+          priorities = result.priorities;
+          await persistAssignments(tx, input, runId, assignments, clusterIds, canvasByFindingId);
+          const sliceById = new Map(slice.map((item) => [item.id, item]));
+          for (const assignment of assignments) {
+            if (!assignment.isCanonical) continue;
+            const added = sliceById.get(assignment.findingId);
+            if (added) {
+              liveAnchors.push(added);
+              addedCanonicalCount += 1;
+            }
+          }
+          if (input.kind !== "dedupe") {
+            await persistPriorities(tx, runId, model, promptRevision, priorities);
+          }
         }
         await tx`
           UPDATE finding_research_runs SET
             status = 'succeeded',
             result_json = ${tx.json({
-              processed_ids: result.assignments.map((item) => item.findingId),
-              remaining_ids: result.remainingIds,
-              priorities: result.priorities,
+              processed_ids: assignments.map((item) => item.findingId),
+              remaining_ids: remainingIds,
+              priorities,
             } as never)},
             error = NULL,
             finished_at = now()
           WHERE id = ${runId}`;
         runIds.push(runId);
-        processed += result.assignments.length;
-        remaining = remaining.filter((item) => result.remainingIds.includes(item.id));
+        processed += assignments.length;
+        const remainingSet = new Set(remainingIds);
+        remaining = remaining.filter((item) => remainingSet.has(item.id));
         if (input.kind === "dedupe") break;
       } catch (error) {
         const message = error instanceof FindingResearchJudgeError
@@ -311,7 +419,7 @@ export async function runFindingResearch(
         return { status: "failed", runIds: [...runIds, runId], processed, remaining: remaining.length, error: message };
       }
     }
-    if (input.kind === "dedupe" && liveAnchors.length > 0) {
+    if (input.kind === "dedupe" && liveAnchors.length > 0 && (addedCanonicalCount > 0 || needsInitialPriorityRank)) {
       const rankRunId = randomUUID();
       await tx`
         INSERT INTO finding_research_runs ${tx({
@@ -326,12 +434,12 @@ export async function runFindingResearch(
           input_json: { anchor_ids: liveAnchors.map((item) => item.id) } as never,
         })}`;
       try {
-        const ranked = runResearchPipeline([], liveAnchors, { judge: input.judge, model, promptRevision });
-        await persistPriorities(tx, rankRunId, model, promptRevision, ranked.priorities);
+        const priorities = rankCanonicalSet(liveAnchors);
+        await persistPriorities(tx, rankRunId, model, promptRevision, priorities);
         await tx`
           UPDATE finding_research_runs SET
             status = 'succeeded',
-            result_json = ${tx.json({ priorities: ranked.priorities } as never)},
+            result_json = ${tx.json({ priorities } as never)},
             finished_at = now()
           WHERE id = ${rankRunId}`;
         runIds.push(rankRunId);
