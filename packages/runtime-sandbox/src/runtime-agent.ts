@@ -352,6 +352,7 @@ function yamlScalar(value: string): string {
 }
 
 import { RUNTIME_DIR, RUNTIME_HOME, commandMaterializationPath, duplicatePaths, materializationPaths, skillMaterializationPath, subAgentMaterializationPath} from "./runtime-agent-paths.js";
+import { ensureRuntimeHomeOnce, uploadWorkspaceFilesBatched } from "./runtime-file-batch.js";
 export { materializationPathCollisions, skillMaterializationPath } from "./runtime-agent-paths.js";
 
 /**
@@ -361,7 +362,7 @@ export { materializationPathCollisions, skillMaterializationPath } from "./runti
  * Pi `.pi/agent/skills`、DSH `.dsh/skills`）；repo skills 禁止 Job 内动态安装（#615）。
  */
 async function materializeAgentFiles(
-  host: Pick<RuntimeHost, "run" | "uploadFile">,
+  host: Pick<RuntimeHost, "run" | "uploadFile" | "ensureDirectories">,
   spec: RealAgentSpec,
   cliEnv: Record<string, string>,
 ): Promise<void> {
@@ -388,16 +389,12 @@ async function materializeAgentFiles(
     writes.push([subAgentMaterializationPath(sub.name), `---\n${lines.join("\n")}\n---\n\n${sub.instructions.trim()}\n`]);
   }
   for (const skill of spec.skills ?? []) {
-    if (!("files" in skill) || !skill.files) continue; // repo skill 走下方安装命令
+    if (!("files" in skill) || !skill.files) continue; // repo skill 走下方校验拒绝
     for (const [rel, content] of Object.entries(skill.files)) {
       writes.push([skillMaterializationPath(skill.name, rel, provider), content]);
     }
   }
-  for (const [filePath, content] of writes) {
-    const dir = path.posix.dirname(filePath);
-    await host.run(`mkdir -p -- ${shellQuote(dir)}`);
-    await host.uploadFile(content, filePath);
-  }
+  await uploadWorkspaceFilesBatched(host, writes);
   // repo 形式 skill：Job 运行时禁止 npx/npm/pip 动态安装（#615）。
   // 必须在 Job 创建时冻结进 Extension Materialization Registry / 使用 embedded files。
   for (const skill of spec.skills ?? []) {
@@ -1071,7 +1068,7 @@ export async function runRealAgent(host: RuntimeHost, spec: RealAgentSpec): Prom
   if (!Object.keys(files).length) return runAgentWithPrivateFiles(host, spec);
   const privateFiles = await materializePrivateJobFiles(host, files);
   try {
-    await ensureRuntimeHome(host);
+    await ensureRuntimeHomeOnce(host, ensureRuntimeHome);
     if (files["pi-auth.json"]) await privateFiles.installPiAuth();
     await privateFiles.check();
     const env = privateCredentialEnvironment(spec.env, privateFiles);
@@ -1128,12 +1125,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   }
   // 1. 从冻结快照生成本 Job 的完整 /workspace。目标内容不由 Scheduler 预下载，
   // Worker 根据 Hub prompt 与网络策略自行决定如何取材。
-  for (const [filePath, content] of Object.entries(spec.workspaceFiles ?? {})) {
-    const normalized = assertWorkspaceWritePath(filePath);
-    const dir = path.posix.dirname(normalized);
-    if (dir !== "/workspace") await host.run(`mkdir -p -- ${shellQuote(dir)}`);
-    await host.uploadFile(content, normalized);
-  }
+  await uploadWorkspaceFilesBatched(host, Object.entries(spec.workspaceFiles ?? {}));
 
   // 2. Runtime Adapter 驱动官方 CLI 协议；HTTP 准入层不改写已形成请求。
   //    语义事件只接受 Job 级控制 API；CLI 流里的伪造控制 MCP tool call 只告警，不映射为事件。
@@ -1147,31 +1139,29 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     ...(piShellTimeoutEnabled ? { [PI_SHELL_COMMAND_TIMEOUT_ENV]: String(resolvedShellCommandTimeoutSec) } : {}),
   };
   const piMainBudgetEnabled = spec.provider === "pi" && Boolean(cliEnv.DEEPSONAR_REQUEST_POLICY_UPSTREAM);
+  const runtimeSupportFiles: Array<[string, string]> = [];
   if (cliEnv.DEEPSONAR_REQUEST_POLICY_UPSTREAM) {
     if (!cliEnv.DEEPSONAR_GATEWAY_TOKEN_FILE) throw new Error("MODEL_REQUEST_POLICY_TOKEN_MISSING");
-    await host.run(`mkdir -p -- ${shellQuote(RUNTIME_DIR)}`);
-    await host.uploadFile(MODEL_REQUEST_POLICY_SOURCE, MODEL_REQUEST_POLICY_PATH);
+    runtimeSupportFiles.push([MODEL_REQUEST_POLICY_PATH, MODEL_REQUEST_POLICY_SOURCE]);
   }
-  await ensureRuntimeHome(host);
-  if (piMainBudgetEnabled || piShellTimeoutEnabled) {
-    await host.run(`mkdir -p -- ${shellQuote(path.posix.dirname(PI_MAIN_REQUEST_BUDGET_PATH))}`);
-  }
+  await ensureRuntimeHomeOnce(host, ensureRuntimeHome);
   if (piMainBudgetEnabled) {
-    await host.uploadFile(PI_MAIN_REQUEST_BUDGET_SOURCE, PI_MAIN_REQUEST_BUDGET_PATH);
+    runtimeSupportFiles.push([PI_MAIN_REQUEST_BUDGET_PATH, PI_MAIN_REQUEST_BUDGET_SOURCE]);
   }
   if (piShellTimeoutEnabled) {
-    await host.uploadFile(PI_SHELL_COMMAND_TIMEOUT_SOURCE, PI_SHELL_COMMAND_TIMEOUT_PATH);
+    runtimeSupportFiles.push([PI_SHELL_COMMAND_TIMEOUT_PATH, PI_SHELL_COMMAND_TIMEOUT_SOURCE]);
   }
-  await materializeAgentFiles(host, spec, cliEnv);
   const mcpConfigPath = `${RUNTIME_DIR}/mcp.json`;
   if (spec.provider !== "pi") {
-    await host.uploadFile(buildMcpConfigJson(spec.mcps ?? []), mcpConfigPath);
+    runtimeSupportFiles.push([mcpConfigPath, buildMcpConfigJson(spec.mcps ?? [])]);
   }
   let systemPromptPath: string | null = null;
   if (spec.systemPrompt) {
     systemPromptPath = `${RUNTIME_DIR}/system-prompt.txt`;
-    await host.uploadFile(spec.systemPrompt, systemPromptPath);
+    runtimeSupportFiles.push([systemPromptPath, spec.systemPrompt]);
   }
+  await uploadWorkspaceFilesBatched(host, runtimeSupportFiles);
+  await materializeAgentFiles(host, spec, cliEnv);
   await adapter.materialize?.({
     host,
     cwd: "/workspace",
