@@ -1,11 +1,6 @@
 {
   "schema": "deepsonar.ci-test-hook/v1",
   "allowlist": [
-    "apps/image-admission/src/cosign-verify.test.ts",
-    "apps/image-admission/src/registry-ref.test.ts",
-    "apps/image-admission/src/runtime-manual.test.ts",
-    "apps/image-admission/src/scanner-config.test.ts",
-    "apps/image-admission/src/trust-policy.test.ts",
     "apps/scheduler/src/canvas-change-log.integration.test.ts",
     "apps/scheduler/src/canvas-convergence-120.test.ts",
     "apps/scheduler/src/canvas-projection-order.test.ts",
