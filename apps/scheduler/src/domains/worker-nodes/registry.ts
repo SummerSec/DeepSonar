@@ -507,6 +507,30 @@ export async function lookupSandboxLease(sandboxId: string): Promise<string | nu
   return row?.worker_id ?? null;
 }
 
+/** 从洁净预热池移交容器给真实 Job 时，原子将租约归属改绑到真实 (jobId, attemptId)。 */
+export async function rebindSandboxLease(input: {
+  sandboxId: string;
+  jobId: string;
+  attemptId: string;
+}): Promise<void> {
+  const rows = await sql`
+    UPDATE worker_sandbox_leases
+       SET job_id = ${input.jobId},
+           attempt_id = ${input.attemptId}
+     WHERE sandbox_id = ${input.sandboxId}
+    RETURNING sandbox_id`;
+  if (rows.length === 0) {
+    throw new Error(`WORKER_PLANE_LEASE_MISSING: ${input.sandboxId}`);
+  }
+}
+
+let warmPoolSandboxIdsProvider: () => readonly string[] = () => [];
+
+/** 注册当前进程预热池空闲容器 ID 提供者，避免运行期孤儿租约清理误删活池租约。 */
+export function registerWarmPoolSandboxIdsProvider(provider: () => readonly string[]): void {
+  warmPoolSandboxIdsProvider = provider;
+}
+
 export async function releaseSandboxLease(sandboxId: string): Promise<void> {
   // Retain the exact owner across destroy -> failed run-settlement commit. A
   // restarted Scheduler must never infer disappearance from a missing API key.
@@ -756,6 +780,7 @@ export async function releaseWorkerHealthProbe(workerId: string, round: WorkerHe
  * (or a pre-#431 leak) permanently pin worker capacity.
  */
 export async function releaseOrphanSandboxLeases(): Promise<number> {
+  const liveWarmIds = [...warmPoolSandboxIdsProvider()];
   const rows = await sql<{ sandbox_id: string; worker_id: string }[]>`
     DELETE FROM worker_sandbox_leases l
      WHERE NOT EXISTS (SELECT 1 FROM job_attempt_effects e
@@ -763,6 +788,7 @@ export async function releaseOrphanSandboxLeases(): Promise<number> {
          AND e.attempt_id::text=l.attempt_id AND e.job_id::text=l.job_id
          AND jsonb_array_length(COALESCE(e.intent_json->'host_process_audits','[]'::jsonb))>0
          AND COALESCE(e.intent_json->'host_cleanup'->>'state','pending')='pending')
+     AND NOT (l.job_id = 'warm-pool' AND l.sandbox_id = ANY(${liveWarmIds}))
      AND NOT EXISTS (
        SELECT 1 FROM jobs j
         WHERE j.status = ANY(${SANDBOX_LEASE_HOLDING_JOB_STATUSES as unknown as string[]})

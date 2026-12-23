@@ -218,8 +218,9 @@ async function main() {
     maintenance.close();
     await stopGatewayUpstreamSocket().catch(() => {});
     stopRuntimeImageWarmup();
-    // 优雅退出（§12.2）：先等在执行的 job 收尾，再关 HTTP 与 DB
+    // 优雅退出（§12.2）：先等在执行的 job 收尾，再回收预热池并关 HTTP 与 DB
     await drainInFlight(15_000);
+    await (runner as { close?: () => Promise<void> }).close?.().catch(() => {});
     await app.close();
     await Promise.all(qualityDrains);
     await sql.end();

@@ -1,4 +1,5 @@
 import {
+  CleanSandboxPool,
   DockerSharedAssetsVolumeManager,
   DockerWorkspaceSnapshotVolumeManager,
   KubernetesSharedAssetsVolumeManager,
@@ -16,7 +17,8 @@ import {
   type WorkspaceSnapshotVolumeManager,
 } from "@deepsonar/runtime-sandbox";
 import { config } from "./config.js";
-import { createWorkerPlaneOpenSandboxClient } from "./domains/worker-nodes/index.js";
+import { createWorkerPlaneOpenSandboxClient, registerWarmPoolSandboxIdsProvider } from "./domains/worker-nodes/index.js";
+import { inc } from "./metrics.js";
 import { registerSharedAssetDeliveryRuntime } from "./domains/platform-api/registry.js";
 import { createVolumeManagerDeliveryRuntime } from "./shared-asset-request-control.js";
 
@@ -57,12 +59,23 @@ async function createRealRunner(): Promise<SandboxRunner> {
         pin,
       }),
     });
+  const warmPool = config.runtime.openSandbox.warmPoolSize > 0
+    ? new CleanSandboxPool(client, {
+      maxSizePerBucket: config.runtime.openSandbox.warmPoolSize,
+      idleTtlMs: config.runtime.openSandbox.warmPoolIdleTtlSec * 1000,
+      onEvent: (result) => inc("deepsonar_sandbox_warm_pool_events_total", { result }),
+    })
+    : undefined;
+  if (warmPool) {
+    registerWarmPoolSandboxIdsProvider(() => warmPool.listIdleSandboxIds());
+  }
   return new OpenSandboxRunner(client, {
     bind: config.runtime.openSandbox.kubernetes
       ? bindGatewayProxyToKubernetesService
       : bindGatewayProxyToOpenSandboxNetwork,
   }, {
     kubernetesResources: config.runtime.openSandbox.kubernetes,
+    ...(warmPool ? { warmPool } : {}),
   });
 }
 

@@ -372,3 +372,21 @@ test("#1309 worker-plane verifyAbsent queries ONLY the exact attempted worker an
   w1Key = undefined;
   assert.equal(await plane.verifyAbsent!({ jobId, attemptId }), false);
 });
+
+test("createWorkerPlaneOpenSandboxClient forwards rebindLease for warm-pool handoff", async () => {
+  const rebound: Array<{ sandboxId: string; jobId: string; attemptId: string }> = [];
+  const plane = createWorkerPlaneOpenSandboxClient({
+    createClient: () => { throw new Error("unexpected createClient"); },
+    rebindLease: async (input) => { rebound.push(input); },
+  });
+  await plane.rebindLease!({
+    sandboxId: "sbx-warm-1",
+    jobId: "11111111-1111-4111-8111-111111111111",
+    attemptId: "22222222-2222-4222-8222-222222222222",
+  });
+  assert.deepEqual(rebound, [{
+    sandboxId: "sbx-warm-1",
+    jobId: "11111111-1111-4111-8111-111111111111",
+    attemptId: "22222222-2222-4222-8222-222222222222",
+  }]);
+});

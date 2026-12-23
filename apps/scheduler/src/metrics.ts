@@ -227,6 +227,7 @@ const HELP: Record<string, string> = {
   deepsonar_sandbox_provision_seconds_count: "Count of successful sandbox provisions by provider",
   deepsonar_sandbox_provision_failed_total: "Sandbox provision failures by provider",
   deepsonar_sandbox_provision_retry_total: "Automatic sandbox provision retries",
+  deepsonar_sandbox_warm_pool_events_total: "Clean sandbox warm pool acquire outcomes by result (hit/miss/bypass/evict)",
   deepsonar_pi_stream_truncation_retry_total: "Automatic Job retries after Pi Anthropic stream truncation",
   deepsonar_agent_context_window_exceeded_total: "Agent runs that hit provider context window limits (Prompt is too long)",
   deepsonar_context_window_exceeded_retry_total: "Automatic Job retries after context_window_exceeded with prompt compaction",
@@ -279,6 +280,7 @@ const OBSERVE_HELP: Record<string, string> = {
   deepsonar_gateway_allowance_duration_seconds: "Advisory /gateway/_allowance 咨询耗时分布，按 ok/denied/error 区分；allowance 只是咨询，真正扣减在 admission 的 Job 锁内（#1260）",
   deepsonar_api_list_query_seconds: "Job 列表查询（GET /jobs）耗时分布，按分页与结果（success/error）区分；失败查询同样计入（#1136）",
   deepsonar_vulnology_duration_seconds: "DeepSonar-Vulnology Lean 4 verification call latency in seconds, by status (#1581)",
+  deepsonar_sandbox_startup_stage_duration_seconds: "沙箱启动各阶段次秒级耗时分布（秒），按 stage（assets_prepare/workspace_snapshots/provision_total）、provider 与 result 区分",
 };
 
 const PROCESS_GAUGE_HELP: Record<string, string> = {

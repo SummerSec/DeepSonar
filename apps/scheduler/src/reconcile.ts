@@ -144,6 +144,19 @@ export async function reconcileOnBoot(): Promise<void> {
     console.warn(`[reconcile] ${orphaned.length} 个 running job 已标记 orphan（可 resume）`);
   }
 
+  if (managesReal) {
+    const activeSandboxIds = new Set(
+      activeJobs
+        .map((j) => (typeof j.sandbox_id === "string" && j.sandbox_id ? j.sandbox_id : null))
+        .filter((id): id is string => id !== null),
+    );
+    const warmPoolRunner = runner as { cleanupWarmPoolOrphans?: (activeIds: ReadonlySet<string>) => Promise<number> };
+    const removedWarmOrphans = await warmPoolRunner.cleanupWarmPoolOrphans?.(activeSandboxIds).catch(() => 0);
+    if (removedWarmOrphans && removedWarmOrphans > 0) {
+      console.warn(`[reconcile] 回收 ${removedWarmOrphans} 个异常退出遗留的 warm-pool 沙箱`);
+    }
+  }
+
   const releasedLeases = await releaseOrphanSandboxLeases();
   if (releasedLeases > 0) {
     console.warn(`[reconcile] 回收 ${releasedLeases} 条终态/缺失 Job 的沙箱租约`);

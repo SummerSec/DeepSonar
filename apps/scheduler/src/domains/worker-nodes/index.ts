@@ -6,6 +6,8 @@ export {
   finalizeSandboxLease,
   forgetWorkerNode,
   listWorkerNodes,
+  rebindSandboxLease,
+  registerWarmPoolSandboxIdsProvider,
   releaseOrphanSandboxLeases,
   seedLocalWorkerNode,
   workerApiKey,
