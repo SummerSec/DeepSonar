@@ -13,6 +13,7 @@ import {
   rulesForProject,
 } from "../../core.js";
 import { sql } from "../../db.js";
+import { parseListTimeRange } from "../../list-time-range.js";
 import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 import { page, pageLimit, parseBoundedLimit } from "../../pagination.js";
 import { buildCanvasDelta, cursorGap, parseCanvasRevision } from "../../canvas-delta.js";
@@ -32,6 +33,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
   app.get("/projects/:id/canvases", async (req) => {
     const { id } = req.params as { id: string };
     const q = req.query as { status?: string };
+    const range = parseListTimeRange(q);
     // Keep history separate from the Canvas lifecycle. In-flight and unproven
     // knowledge work remains visible in the normal task list.
     const statusFilter =
@@ -108,6 +110,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
       ) lj ON true
       WHERE c.project_id = ${id}
         AND (${statusFilter}::text IS NULL OR c.status = ${statusFilter})
+        ${range ? sql`AND c.created_at >= ${range.from}::timestamptz AND c.created_at < ${range.before}::timestamptz` : sql``}
         ${historyFilter}
       ORDER BY c.created_at DESC`;
     return rows.map((row) => projectTaskExecution(row as Record<string, unknown>));

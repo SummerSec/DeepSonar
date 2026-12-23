@@ -20,6 +20,12 @@ test("report download OpenAPI advertises scopes, attachment headers, and binary 
   assert.equal(retry["x-deepsonar-scope"], "jobs:control");
   assert.equal(findingReport.get["x-deepsonar-scope"], "findings:read");
   assert.equal(findingReport.post["x-deepsonar-scope"], "jobs:control");
+  for (const path of ["/projects/{id}/canvases", "/projects/{id}/reports", "/findings", "/projects/{id}/findings/summary"]) {
+    const query = document.paths[path].get.parameters;
+    for (const name of ["time_from", "time_before"]) {
+      assert.equal(query.find((p: { name: string }) => p.name === name)?.schema.format, "date-time", path);
+    }
+  }
   assert.equal(projectReports["x-deepsonar-scope"], "tasks:read");
   assert.ok(projectReports.parameters?.some((parameter: { name?: string }) => parameter.name === "canvas_id"));
 });

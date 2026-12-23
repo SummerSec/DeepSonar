@@ -356,6 +356,7 @@ Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。�
   6. **任务运行**：Job、Attempt、Session、Pi 风格对话过程流（含流式工具输出与内联发消息）、广播与用量；
   7. **流量审计**：任务级受管出站网络流量、多选范围筛选、SQL 下推、滚动懒加载、时间排序、受控正文预览（上限见 [`contract.ts`](apps/scheduler/src/domains/traffic-audit/contract.ts)）与大报文流式下载（`tab=traffic`，#1484 / #1606 / #1768）；
   8. **报告**：Finding Report 与 Task Report 版本、checksum 与正文。项目侧「风险与报告」统一台（`/projects/:id/findings`，`?panel=reports`）复用同一 `ReportDeliverable` 投影（旧 `/projects/:id/reports` 重定向）。
+- **[项目列表日期筛选](docs/architecture/09-interface-specs.md#项目列表日期筛选1747)**：任务、报告与风险共用日期控件，按各自的业务时间筛选，列表和汇总沿用同一日期范围。
 - **Canvas 与列表约束**：Canvas 为只读高级审计视图，前端在 Web Worker 中运行 elkjs 布局并支持语义聚合簇、三档缩放 LOD、触控板操控与键盘导图导航（超阈值/失败退固定列；服务端 `x/y` 仅 hint，全图服务端布局按 #148 暂缓，见 [12-risks-and-tech-debt.md](docs/architecture/12-risks-and-tech-debt.md#31-全图服务端权威布局148)）。列表用服务端分页与可搜索多选（跨维度 AND、同维度 OR）。
 
 ---

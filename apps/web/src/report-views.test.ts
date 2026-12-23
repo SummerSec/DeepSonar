@@ -21,6 +21,7 @@ import {
   reportEvidenceSnapshotAt,
   reportGeneratedAt,
   resolveSelectedTaskReport,
+  sortHistoricalReportDeliverables,
   sortReportDeliverables,
   taskReportGroupHasContent,
 } from "./report-views";
@@ -110,7 +111,7 @@ test("project reports page and task report tab consume the aggregation API", () 
   assert.doesNotMatch(layout, /to: "reports"/);
   assert.doesNotMatch(shell, /seg: "reports"/);
   assert.match(delivery, /ProjectReportsPage embedded/);
-  assert.match(page, /api\.projectReports\(projectId\)/);
+  assert.match(page, /api\.projectReports\(projectId, \{ range \}\)/);
   assert.match(page, /projectReportDeliverables/);
   assert.match(page, /defaultExpandedTaskIds/);
   assert.match(page, /data-expanded-count/);
@@ -366,6 +367,98 @@ test("deliverable sort puts failed and not-yet-generated ahead of readable and s
     stale: 1,
     total: 6,
   });
+});
+
+test("#1747 历史日期视图按生成时间倒序且同时间戳按报告 ID 稳定排序，不受 stale 状态影响", () => {
+  const reportA = taskReport({
+    id: "rep-task-a",
+    canvas_id: "canvas-a",
+    version: 1,
+    summary_json: { generated_at: "2026-12-16T10:00:00Z" },
+    created_at: "2026-12-16T10:00:00Z",
+    updated_at: "2026-12-16T10:00:00Z",
+  });
+  const reportB = taskReport({
+    id: "rep-task-b",
+    canvas_id: "canvas-b",
+    version: 1,
+    summary_json: { generated_at: "2026-12-14T10:00:00Z" },
+    created_at: "2026-12-14T10:00:00Z",
+    updated_at: "2026-12-14T10:00:00Z",
+  });
+  const findingF = findingReport({
+    id: "rep-finding-f",
+    finding_id: "f-a1",
+    canvas_id: "canvas-a",
+    version: 1,
+    summary_json: { generated_at: "2026-12-17T10:00:00Z", frozen_at: "2026-12-17T10:00:00Z" },
+    created_at: "2026-12-17T10:00:00Z",
+    updated_at: "2026-12-17T10:00:00Z",
+  });
+
+  // 12/14..12/16：仅含总报告 A（16日）和 B（14日）
+  const narrowRows = projectReportDeliverables("proj-1", [
+    taskGroup({ canvas_id: "canvas-a", title: "总报告 A", task_reports: [reportA] }),
+    taskGroup({ canvas_id: "canvas-b", title: "总报告 B", task_reports: [reportB] }),
+  ]);
+  assert.deepEqual(
+    sortHistoricalReportDeliverables(narrowRows).map((row) => row.title),
+    ["总报告 A", "总报告 B"],
+  );
+
+  // 延长到 12/17：新增 A 下的单条发现报告 F（17日），A 在全量交付视图会被标成 stale
+  const extendedTasks = [
+    taskGroup({
+      canvas_id: "canvas-a",
+      title: "总报告 A",
+      task_reports: [reportA],
+      finding_reports: [{
+        finding_id: "f-a1",
+        title: "发现报告 F",
+        severity: "high",
+        verify_status: "confirmed",
+        report: findingF,
+      }],
+    }),
+    taskGroup({ canvas_id: "canvas-b", title: "总报告 B", task_reports: [reportB] }),
+  ];
+  const extendedRows = projectReportDeliverables("proj-1", extendedTasks);
+  assert.equal(extendedRows.find((row) => row.title === "总报告 A")?.status, "stale");
+  // 全部时间视图仍保留原交付排序（stale 排在 readable 后：F, B, A）
+  assert.deepEqual(
+    sortReportDeliverables(extendedRows).map((row) => row.title),
+    ["发现报告 F", "总报告 B", "总报告 A"],
+  );
+  assert.deepEqual(sortHistoricalReportDeliverables(extendedRows).map(row => row.reportId),
+    [findingF.id, reportA.id, reportB.id]);
+  // 历史日期视图不判断是否过时，也不使用更新时间代替缺失的生成时间。
+  const history = projectReportDeliverables("proj-1", [
+    ...extendedTasks,
+    taskGroup({ task_reports: [taskReport({ id: "imported", version: 1 })] }),
+  ], "history");
+  assert.equal(history.find((row) => row.reportId === reportA.id)?.status, "readable");
+  assert.deepEqual(
+    sortHistoricalReportDeliverables(history).map((row) => row.title),
+    ["发现报告 F", "总报告 A", "总报告 B"],
+  );
+
+  // 同一生成时刻按 reportId 稳定升序
+  const sameTsRows = projectReportDeliverables("proj-1", [
+    taskGroup({
+      canvas_id: "canvas-z",
+      title: "同刻 Z",
+      task_reports: [taskReport({ id: "rep-002", canvas_id: "canvas-z", version: 1, summary_json: { generated_at: "2026-12-16T10:00:00Z" } })],
+    }),
+    taskGroup({
+      canvas_id: "canvas-a2",
+      title: "同刻 A",
+      task_reports: [taskReport({ id: "rep-001", canvas_id: "canvas-a2", version: 1, summary_json: { generated_at: "2026-12-16T10:00:00Z" } })],
+    }),
+  ]);
+  assert.deepEqual(
+    sortHistoricalReportDeliverables(sameTsRows).map((row) => row.reportId),
+    ["rep-001", "rep-002"],
+  );
 });
 
 test("empty states distinguish no tasks, no confirmed Finding, and loading", () => {

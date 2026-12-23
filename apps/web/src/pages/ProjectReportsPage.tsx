@@ -1,7 +1,10 @@
 import { DownloadSimple, FileText } from "@phosphor-icons/react";
 import { useEffect, useMemo, useState } from "react";
-import { Link, useParams } from "react-router-dom";
-import { api, type ProjectReportAggregation } from "../api";
+import { Link, useParams, useSearchParams } from "react-router-dom";
+import { api, type ProjectReportAggregation, type ListTimeRange } from "../api";
+import { ProjectDateFilter } from "../components/ProjectDateFilter";
+import { ReportContent } from "../components/ReportContent";
+import { readDates, timeQuery } from "../project-dates";
 import {
   DELIVERABLE_KIND_LABEL,
   DELIVERABLE_NEXT_ACTION_LABEL,
@@ -12,6 +15,7 @@ import {
   projectReportDeliverables,
   projectReportsWorkbenchKind,
   projectTaskContexts,
+  sortHistoricalReportDeliverables,
   sortReportDeliverables,
   type ReportDeliverable,
   type ReportDeliverableNextAction,
@@ -30,15 +34,22 @@ const SUMMARY_ORDER: ReportDeliverableStatus[] = [
 function DeliverableActions({
   row,
   busy,
+  onRead,
+  reading,
   onAction,
 }: {
   row: ReportDeliverable;
   busy: boolean;
+  onRead?: () => void;
+  reading: boolean;
   onAction: (row: ReportDeliverable, action: ReportDeliverableNextAction) => void;
 }) {
   return (
     <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
       {row.nextActions.map((action) => {
+        if (action === "read" && onRead) {
+          return <button type="button" key={action} onClick={onRead} aria-expanded={reading} className="text-[12px] text-[var(--accent)]">{reading ? "收起正文" : "查看此版本"}</button>;
+        }
         if (action === "read" || action === "view_finding") {
           return (
             <Link
@@ -69,6 +80,22 @@ function DeliverableActions({
 
 export function ProjectReportsPage({ embedded = false }: { embedded?: boolean } = {}) {
   const { projectId } = useParams<{ projectId: string }>();
+  const [params] = useSearchParams();
+  const dateValue = params.get("report_date");
+  const range = useMemo(() => timeQuery(readDates(dateValue)), [dateValue]);
+  if (!projectId) return null;
+  const body = (
+    <>
+      {!embedded && <PageHeader title="项目报告" eyebrow="交付物" />}
+      <ProjectDateFilter dateKey="report_date" />
+      <ReportResults key={projectId + ":" + dateValue} projectId={projectId} range={range} />
+    </>
+  );
+  return embedded ? body : <div className="page-scroll">{body}</div>;
+}
+
+function ReportResults({ projectId, range }: { projectId: string; range?: ListTimeRange }) {
+  const [readingId, setReadingId] = useState<string | null>(null);
   const [data, setData] = useState<ProjectReportAggregation | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -77,10 +104,12 @@ export function ProjectReportsPage({ embedded = false }: { embedded?: boolean } 
   const expandedTaskIds = defaultExpandedTaskIds(data?.tasks ?? []);
 
   useEffect(() => {
-    if (!projectId) return;
     let stop = false;
+    let inFlight = false;
     const tick = () => {
-      api.projectReports(projectId)
+      if (inFlight) return;
+      inFlight = true;
+      api.projectReports(projectId, { range })
         .then((next) => {
           if (stop) return;
           setData(next);
@@ -90,8 +119,10 @@ export function ProjectReportsPage({ embedded = false }: { embedded?: boolean } 
         .catch((e) => {
           if (stop) return;
           setError(String(e));
+          setData(null);
           setLoading(false);
-        });
+        })
+        .finally(() => { inFlight = false; });
     };
     tick();
     const timer = window.setInterval(tick, 8000);
@@ -99,15 +130,18 @@ export function ProjectReportsPage({ embedded = false }: { embedded?: boolean } 
       stop = true;
       window.clearInterval(timer);
     };
-  }, [projectId]);
+  }, [projectId, range]);
 
   const deliverables = useMemo(
-    () => sortReportDeliverables(projectReportDeliverables(projectId ?? "", data?.tasks ?? [])),
-    [data, projectId],
+    () => {
+      const rows = projectReportDeliverables(projectId, data?.tasks ?? [], range ? "history" : "queue");
+      return range ? sortHistoricalReportDeliverables(rows) : sortReportDeliverables(rows);
+    },
+    [data, projectId, range],
   );
   const counts = useMemo(() => countReportDeliverables(deliverables), [deliverables]);
   const taskContexts = useMemo(
-    () => (projectId ? projectTaskContexts(projectId, data?.tasks ?? [], deliverables) : []),
+    () => projectTaskContexts(projectId, data?.tasks ?? [], deliverables),
     [data, deliverables, projectId],
   );
   const workbench = projectReportsWorkbenchKind({
@@ -122,8 +156,6 @@ export function ProjectReportsPage({ embedded = false }: { embedded?: boolean } 
     if (!latest || Date.parse(stamp) > Date.parse(latest)) return stamp;
     return latest;
   }, null);
-
-  if (!projectId) return null;
 
   const runAction = async (row: ReportDeliverable, action: ReportDeliverableNextAction) => {
     setActionError(null);
@@ -147,20 +179,14 @@ export function ProjectReportsPage({ embedded = false }: { embedded?: boolean } 
     }
   };
 
-  const body = (
+  return (
     <>
-      {!embedded && (
-        <PageHeader
-          title="项目报告"
-          eyebrow="交付物"
-        />
-      )}
-      {embedded && (
-        <p className="mb-4 font-mono text-[11px] text-zinc-600">
-          先看可阅读结论、生成中或失败的报告，以及已确认但尚未生成的 Finding。任务只作为上下文，不会默认展开。
+      {data && range && (
+        <p className="mb-4 text-sm text-[var(--muted)]" aria-label="交付物摘要">
+          共 {counts.total} 份报告，每项展示区间内最新生成的版本。缺少生成时间的报告可在「全部时间」查看。
         </p>
       )}
-      <div className="mb-5 flex flex-wrap gap-2" aria-label="交付物摘要">
+      {data && !range && <div className="mb-5 flex flex-wrap gap-2" aria-label="交付物摘要">
         {SUMMARY_ORDER.map((status) => (
           <span
             key={status}
@@ -175,11 +201,13 @@ export function ProjectReportsPage({ embedded = false }: { embedded?: boolean } 
             更新 {formatTime(latestAt)}
           </span>
         )}
-      </div>
+      </div>}
       {error && <div className="mb-4 rounded-2xl bg-red-950/20 px-4 py-3 text-[12px] text-red-300 ring-1 ring-red-500/20">{error}</div>}
       {actionError && <div className="mb-4 rounded-2xl bg-red-950/20 px-4 py-3 text-[12px] text-red-300 ring-1 ring-red-500/20">{actionError}</div>}
       {workbench === "loading" ? (
         <EmptyState title={PROJECT_REPORTS_EMPTY.loading.title} />
+      ) : range && !error && !deliverables.length ? (
+        <EmptyState title="当前时间范围内没有生成的报告" hint="选择「全部时间」可查看所有生成状态。" />
       ) : workbench === "no_tasks" ? (
         <EmptyState title={PROJECT_REPORTS_EMPTY.no_tasks.title} hint={PROJECT_REPORTS_EMPTY.no_tasks.hint} />
       ) : workbench === "no_confirmed_finding" ? (
@@ -190,15 +218,16 @@ export function ProjectReportsPage({ embedded = false }: { embedded?: boolean } 
       ) : workbench === "ready" ? (
         <div className="flex flex-col gap-6">
           <section aria-label="交付物队列">
-            <h2 className="mb-2 text-[13px] font-medium text-zinc-300">交付物队列</h2>
+            <h2 className="mb-2 text-[13px] font-medium text-zinc-300">{range ? "历史报告" : "交付物队列"}</h2>
             <ul className="divide-y divide-white/[.06] rounded-[16px] border border-white/[.06]">
               {deliverables.map((row) => (
-                <li key={row.id} className="flex flex-col gap-2.5 px-3.5 py-3 sm:flex-row sm:items-center sm:gap-3">
+                <li key={row.id}>
+                <div className="flex flex-col gap-2.5 px-3.5 py-3 sm:flex-row sm:items-center sm:gap-3">
                   <div className="flex shrink-0 flex-wrap items-center gap-2">
                     <FileText size={14} className="shrink-0 text-acc-400" />
                     <span className="font-mono text-[10px] text-zinc-500">{DELIVERABLE_KIND_LABEL[row.kind]}</span>
                     {row.severity && <SeverityBadge severity={row.severity} />}
-                    <span className="ml-auto sm:hidden"><StatusBadge status={row.status} /></span>
+                    {!range && <span className="ml-auto sm:hidden"><StatusBadge status={row.status} /></span>}
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="break-words text-[13px] font-medium text-zinc-200 sm:truncate">{row.title}</div>
@@ -206,13 +235,20 @@ export function ProjectReportsPage({ embedded = false }: { embedded?: boolean } 
                       {row.task.title}
                       {row.summary ? ` · ${row.summary}` : ""}
                       {row.version != null ? ` · v${row.version}` : ""}
-                      {row.evidenceSnapshotAt ? ` · 证据 ${formatTime(row.evidenceSnapshotAt)}` : ""}
+                      {range && row.generatedAt ? ` · 生成 ${formatTime(row.generatedAt)}` : ""}
+                      {!range && row.evidenceSnapshotAt ? ` · 证据 ${formatTime(row.evidenceSnapshotAt)}` : ""}
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
-                    <span className="hidden sm:inline-flex"><StatusBadge status={row.status} /></span>
-                    <DeliverableActions row={row} busy={busyId === row.id} onAction={(item, action) => void runAction(item, action)} />
+                    {!range && <span className="hidden sm:inline-flex"><StatusBadge status={row.status} /></span>}
+                    <DeliverableActions row={row} busy={busyId === row.id} reading={readingId === row.reportId}
+                      onRead={range ? () => setReadingId(readingId === row.reportId ? null : row.reportId) : undefined}
+                      onAction={(item, action) => void runAction(item, action)} />
                   </div>
+                </div>
+                {readingId && readingId === row.reportId && (
+                  <div className="min-w-0 overflow-auto px-4 pb-4"><ReportContent reportId={readingId} /></div>
+                )}
                 </li>
               ))}
             </ul>
@@ -229,7 +265,7 @@ export function ProjectReportsPage({ embedded = false }: { embedded?: boolean } 
                     <div className="break-words text-[13px] font-medium text-zinc-200 sm:truncate">{task.title}</div>
                     <div className="mt-1 break-words font-mono text-[10px] leading-relaxed text-zinc-600">
                       {task.kind} · {task.taskReportCount} 个总报告版本 · {task.confirmedFindingCount} 条 Finding 报告
-                      {task.pendingCount > 0 ? ` · ${task.pendingCount} 项待处理` : ""}
+                      {!range && task.pendingCount > 0 ? ` · ${task.pendingCount} 项待处理` : ""}
                       {!task.hasOutput ? " · 无产出" : ""}
                     </div>
                   </div>
@@ -249,7 +285,4 @@ export function ProjectReportsPage({ embedded = false }: { embedded?: boolean } 
       ) : null}
     </>
   );
-
-  if (embedded) return body;
-  return <div className="page-scroll">{body}</div>;
 }

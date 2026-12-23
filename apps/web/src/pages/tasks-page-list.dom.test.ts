@@ -3,7 +3,7 @@ import test, { mock } from "node:test";
 import { JSDOM } from "jsdom";
 import { act, createElement } from "react";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
-import { api, type CanvasSummary, type Project } from "../api";
+import { api, type CanvasSummary, type ListTimeRange, type Project } from "../api";
 import { AuthProvider } from "../auth";
 import { ConfirmDialogProvider } from "../components/ConfirmDialog";
 import { goalAutopilotApi } from "../components/goal-autopilot/goal-autopilot-api";
@@ -31,6 +31,7 @@ function canvas(id: string, findings: number, overrides: Partial<CanvasSummary> 
 async function mountTasksPage(options: {
   initialPath?: string;
   projects?: Project[];
+  goalAutopilotGet?: typeof goalAutopilotApi.get;
 } = {}) {
   const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://127.0.0.1" });
   const globals = {
@@ -40,13 +41,14 @@ async function mountTasksPage(options: {
   };
   const previous = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { value, configurable: true });
-  const requests: { projectId: string; status: string; result: ReturnType<typeof deferred> }[] = [];
+  const requests: { projectId: string; status: string; range?: ListTimeRange; result: ReturnType<typeof deferred> }[] = [];
   let detailCalls = 0;
   const polls = new Map<number, () => void>();
+  const goalPolls = new Map<number, () => void>();
   let nextTimer = 0;
   const mocks = [
     mock.method(api, "projects", async () => options.projects ?? []),
-    mock.method(goalAutopilotApi, "get", async (projectId: string) => ({
+    mock.method(goalAutopilotApi, "get", options.goalAutopilotGet ?? (async (projectId: string) => ({
       project_id: projectId,
       ui_mode: "unset" as const,
       current_round: null,
@@ -68,14 +70,14 @@ async function mountTasksPage(options: {
       latest_decision: null,
       decisions: [],
       past_rounds: [],
-    })),
+    }))),
     mock.method(api, "authStatus", async () => ({
       auth_required: true, has_users: true, bootstrap_available: false,
       default_admin_credentials_active: false, session_ttl_days: 1,
     })),
-    mock.method(api, "canvases", (projectId: string, opts: { status: string }) => {
+    mock.method(api, "canvases", (projectId: string, opts: { status: string; range?: ListTimeRange }) => {
       const result = deferred();
-      requests.push({ projectId, status: opts.status, result });
+      requests.push({ projectId, status: opts.status, range: opts.range, result });
       return result.promise;
     }),
     mock.method(api, "canvas", async () => {
@@ -89,11 +91,21 @@ async function mountTasksPage(options: {
     mock.method(globalThis, "setInterval", (callback: () => void, delay: number) => {
       const id = ++nextTimer;
       if (delay === 5000) polls.set(id, callback);
+      if (delay === 6000) goalPolls.set(id, callback);
       return id;
     }),
-    mock.method(globalThis, "clearInterval", (id: number) => { polls.delete(id); }),
-    mock.method(dom.window, "setInterval", () => ++nextTimer),
-    mock.method(dom.window, "clearInterval", () => {}),
+    mock.method(globalThis, "clearInterval", (id: number) => {
+      polls.delete(id);
+      goalPolls.delete(id);
+    }),
+    mock.method(dom.window, "setInterval", (callback: () => void, delay: number) => {
+      const id = ++nextTimer;
+      if (delay === 6000) goalPolls.set(id, callback);
+      return id;
+    }),
+    mock.method(dom.window, "clearInterval", (id: number) => {
+      goalPolls.delete(id);
+    }),
   ];
   const { createRoot } = await import("react-dom/client");
   const { TasksPage } = await import("./TasksPage");
@@ -144,6 +156,11 @@ async function mountTasksPage(options: {
     await act(async () => button.click());
     return button;
   };
+  const pollGoalBar = () => act(async () => {
+    for (const callback of goalPolls.values()) callback();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
   const cleanup = () => {
     act(() => root.unmount());
     for (const item of mocks.reverse()) item.mock.restore();
@@ -155,7 +172,7 @@ async function mountTasksPage(options: {
   };
   return {
     dom, container, requests, polls, navigate: (to: string) => act(async () => navigate(to)),
-    text, statsGroup, counters, cardTitles, request, poll, select, clickButton, cleanup,
+    text, statsGroup, counters, cardTitles, request, poll, pollGoalBar, select, clickButton, cleanup,
     detailCalls: () => detailCalls,
   };
 }
@@ -218,6 +235,22 @@ test("task lists and counters belong to the selected project and status through 
     assert.doesNotMatch(env.statsGroup()?.textContent ?? "", /实际运行中/, "归档视图隐藏实际运行中指标");
     assert.deepEqual(env.counters(), ["0", "0", "0"], "a successful empty result can show real zero counts");
     assert.doesNotMatch(env.text(), /迟到的旧筛选结果|知识历史 A/);
+
+    // 切换日期范围时，保留当前列表状态且忽略迟到的旧日期响应
+    await env.clickButton("今天");
+    assert.equal(env.requests.at(-1)?.status, "archived");
+    assert.ok(env.requests.at(-1)?.range?.time_from);
+    const previousDay = env.request();
+    await env.clickButton("近 7 天");
+    assert.equal(env.requests.at(-1)?.status, "archived");
+    await act(async () => env.request().resolve([]));
+    await act(async () => previousDay.resolve([canvas("过期的日期结果", 1)]));
+    assert.match(env.text(), /当前时间范围内没有匹配的任务/);
+    assert.doesNotMatch(env.text(), /过期的日期结果/);
+    await env.clickButton("全部时间");
+    assert.equal(env.requests.at(-1)?.range, undefined);
+    await act(async () => env.request().resolve([canvas("已归档的任务", 3)]));
+    assert.deepEqual(env.counters(), ["1", "0", "3"]);
     assert.equal(env.detailCalls(), 0);
   } finally {
     env.cleanup();
@@ -547,6 +580,152 @@ test("旧书签 /tasks?view=automation 不渲染手工规则表单或分区标�
     const runningBtn = await env.clickButton(/^实际运行中1$/);
     assert.equal(runningBtn.getAttribute("aria-pressed"), "true");
     assert.deepEqual(env.cardTitles(), ["自动补位任务 A"]);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("#1747 切换日期首次请求返回 500 时不沿用上周任务和统计，重试成功后仅展示今天数据", async () => {
+  const env = await mountTasksPage({
+    initialPath: "/projects/A/tasks?task_date=2026-12-14..2026-12-20",
+    projects: [{ id: "A", name: "测试项目", status: "active" } as Project],
+  });
+  try {
+    // 1) 上周有 2 条任务，其中 1 条实际运行中
+    assert.ok(env.requests.at(-1)?.range?.time_from);
+    await act(async () => env.request().resolve([
+      canvas("上周运行任务", 4, { job_count: 1, active_count: 1, execution_active_count: 1, has_running_job: true }),
+      canvas("上周历史任务", 2, { job_count: 1, active_count: 0, execution_active_count: 0, has_running_job: false }),
+    ]));
+    assert.deepEqual(env.counters(), ["2", "1", "1", "6"]);
+    assert.deepEqual(env.cardTitles(), ["上周运行任务", "上周历史任务"]);
+
+    // 2) 切换到「今天」，首次请求返回 500：不得沿用上周的任务卡片或统计数字
+    await env.clickButton("今天");
+    const todayRange = env.requests.at(-1)?.range;
+    assert.ok(todayRange?.time_from && todayRange?.time_before);
+    assert.deepEqual(env.counters(), [], "切换日期加载期间不复用上周统计");
+    assert.equal(env.container.querySelectorAll("article").length, 0);
+
+    await act(async () => env.request().reject(new Error("/projects/A/canvases -> 500: internal error")));
+    assert.deepEqual(env.counters(), [], "新日期首次加载失败不得显示上周的统计数字");
+    assert.deepEqual(env.cardTitles(), [], "新日期首次加载失败不得显示上周的任务卡片");
+    assert.match(env.container.querySelector('[role="alert"]')?.textContent ?? "", /任务列表加载失败.*500/);
+    assert.doesNotMatch(env.text(), /上周运行任务|刷新失败，显示上次结果/);
+
+    // 3) 点击重试成功，仅返回今天的 1 条实际运行中任务和 1 条未运行任务
+    await env.clickButton("重试");
+    assert.deepEqual(env.requests.at(-1)?.range, todayRange, "重试沿用今天的日期范围");
+    await act(async () => env.request().resolve([
+      canvas("今天运行任务", 1, { job_count: 1, active_count: 1, execution_active_count: 1, has_running_job: true }),
+      canvas("今天排队任务", 0, { job_count: 1, active_count: 1, execution_active_count: 0, pending_count: 1, has_running_job: false }),
+    ]));
+    assert.equal(env.container.querySelector('[role="alert"]'), null);
+    assert.deepEqual(env.counters(), ["2", "2", "1", "1"]);
+    assert.deepEqual(env.cardTitles(), ["今天运行任务", "今天排队任务"]);
+
+    // 筛选「实际运行中」只展示今天的数据
+    await env.clickButton(/^实际运行中1$/);
+    assert.deepEqual(env.cardTitles(), ["今天运行任务"]);
+    assert.deepEqual(env.counters(), ["2", "2", "1", "1"]);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("#1747 旧书签 /tasks?view=automation 选定日期后触发项目目标条派发刷新，保留日期范围并保持目标条可见", async () => {
+  let autopilotCall = 0;
+  const makeDecision = (projectId: string, id: string, canvasId: string) => ({
+    id,
+    project_id: projectId,
+    goal_round_id: "round-1",
+    goal_revision: 1,
+    trigger_signal: "project_idle" as const,
+    trigger_canvas_id: null,
+    decision_job_id: null,
+    outcome: "dispatched" as const,
+    reason_code: "slot_free",
+    reason_detail: "自动补位新任务",
+    dispatched_canvas_ids: [canvasId],
+    created_at: "2026-12-23T08:00:00Z",
+  });
+  const env = await mountTasksPage({
+    initialPath: "/projects/A/tasks?view=automation",
+    projects: [{ id: "A", name: "测试项目", status: "active" } as Project],
+    goalAutopilotGet: async (projectId: string) => {
+      autopilotCall += 1;
+      const decision = autopilotCall === 1
+        ? makeDecision(projectId, "dec-1", "canvas-old")
+        : makeDecision(projectId, "dec-2", "canvas-new");
+      return {
+        project_id: projectId,
+        ui_mode: "active" as const,
+        current_round: {
+          id: "round-1",
+          project_id: projectId,
+          round_number: 1,
+          revision: 1,
+          goal_text: "持续巡检登录链路",
+          max_dispatch_per_wake: 1,
+          status: "active" as const,
+          autopilot_enabled: true,
+          sleep_reason_code: null,
+          sleep_reason_detail: null,
+          consecutive_no_progress: 0,
+          created_by: null,
+          updated_by: null,
+          created_at: "2026-12-23T07:00:00Z",
+          updated_at: "2026-12-23T08:00:00Z",
+        },
+        slots: {
+          project_limit: 2,
+          occupied_slots: 1,
+          free_slots: 1,
+          running_count: 1,
+          waiting_human_count: 0,
+          idle_count: 0,
+          completed_count: 0,
+          failed_count: 0,
+          paused_count: 0,
+          scheduled_count: 0,
+        },
+        in_flight_decision_job_id: null,
+        platform_blocker: { active: false, cause_code: null, cause_label: null, detail: null },
+        waiting_human_tasks: [],
+        latest_decision: decision,
+        decisions: [decision],
+        past_rounds: [],
+      };
+    },
+  });
+  try {
+    await act(async () => env.request().resolve([
+      canvas("区间外旧任务", 0, { has_running_job: false }),
+      canvas("今天已有任务", 1, { has_running_job: true }),
+    ]));
+    assert.ok(env.container.querySelector('[aria-label="项目目标与自动推进"]'));
+
+    // 选定「今天」日期范围
+    await env.clickButton("今天");
+    const todayRange = env.requests.at(-1)?.range;
+    assert.ok(todayRange?.time_from && todayRange?.time_before);
+    await act(async () => env.request().resolve([
+      canvas("今天已有任务", 1, { has_running_job: true }),
+    ]));
+    assert.deepEqual(env.cardTitles(), ["今天已有任务"]);
+
+    // 模拟项目目标条轮询检测到新派发，触发 onTaskDispatched={reload}
+    const beforeCount = env.requests.length;
+    await env.pollGoalBar();
+    assert.equal(env.requests.length, beforeCount + 1, "项目目标条检测到新派发后应触发任务列表刷新");
+    assert.deepEqual(env.requests.at(-1)?.range, todayRange, "派发后的刷新请求必须继续携带当前选定日期范围");
+    await act(async () => env.request().resolve([
+      canvas("今天新派发任务", 0, { trigger_source: "goal_autodispatch", has_running_job: true }),
+      canvas("今天已有任务", 1, { has_running_job: true }),
+    ]));
+    assert.deepEqual(env.cardTitles(), ["今天新派发任务", "今天已有任务"]);
+    assert.doesNotMatch(env.text(), /区间外旧任务/);
+    assert.ok(env.container.querySelector('[aria-label="项目目标与自动推进"]'), "项目目标条仍保持可见");
   } finally {
     env.cleanup();
   }

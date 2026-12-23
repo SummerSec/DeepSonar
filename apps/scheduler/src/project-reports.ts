@@ -2,6 +2,7 @@
  * 项目/任务报告聚合只读模型（#408）。
  * 不派发、不改版本、不碰产物；只把已有 task_reports / finding_reports 按任务编组。
  */
+import type { ListTimeRange } from "./list-time-range.js";
 import { sql } from "./db.js";
 
 export type ProjectReportTaskKind = "standard" | "compose";
@@ -43,6 +44,7 @@ export function canvasReportKind(targetJson: unknown): ProjectReportTaskKind {
 
 export function assembleProjectReports(input: {
   projectId: string;
+  generatedOnly?: boolean;
   canvases: readonly {
     id: string;
     title: string;
@@ -76,6 +78,7 @@ export function assembleProjectReports(input: {
 
   const findingsByCanvas = new Map<string, ProjectFindingReportItem[]>();
   for (const finding of input.findings) {
+    if (input.generatedOnly && !latestFindingReport.has(finding.id)) continue;
     const list = findingsByCanvas.get(finding.canvas_id) ?? [];
     list.push({
       finding_id: finding.id,
@@ -89,7 +92,9 @@ export function assembleProjectReports(input: {
 
   return {
     project_id: input.projectId,
-    tasks: input.canvases.map((canvas) => ({
+    tasks: input.canvases.filter((canvas) =>
+      !input.generatedOnly || taskReportsByCanvas.has(canvas.id) || findingsByCanvas.has(canvas.id),
+    ).map((canvas) => ({
       canvas_id: canvas.id,
       title: canvas.title,
       kind: canvasReportKind(canvas.target_json),
@@ -104,7 +109,7 @@ export function assembleProjectReports(input: {
 
 export async function listProjectReports(
   projectId: string,
-  opts: { canvasId?: string } = {},
+  opts: { canvasId?: string; range?: ListTimeRange } = {},
 ): Promise<ListProjectReportsResult> {
   const [project] = await sql`SELECT id FROM projects WHERE id = ${projectId}`;
   if (!project) return { ok: false, error: "project_not_found" };
@@ -127,11 +132,17 @@ export async function listProjectReports(
   }
 
   const canvasIds = canvases.map((row) => String(row.id));
+  // Filter before choosing a version so later runs cannot hide earlier reports.
+  const generated = opts.range ? sql`
+    AND status = 'succeeded'
+    AND (summary_json->>'generated_at')::timestamptz >= ${opts.range.from}::timestamptz
+    AND (summary_json->>'generated_at')::timestamptz < ${opts.range.before}::timestamptz` : sql``;
   const [taskReports, findings] = await Promise.all([
     sql`
       SELECT * FROM task_reports
       WHERE project_id = ${projectId}
         AND canvas_id = ANY(${canvasIds as unknown as string[]})
+        ${generated}
       ORDER BY canvas_id, version DESC`,
     sql`
       SELECT f.id, f.title, f.severity, f.verify_status, j.canvas_id, f.created_at
@@ -151,12 +162,14 @@ export async function listProjectReports(
         FROM finding_reports
         WHERE project_id = ${projectId}
           AND finding_id = ANY(${findingIds as unknown as string[]}::uuid[])
+          ${generated}
         ORDER BY finding_id, version DESC`;
 
   return {
     ok: true,
     data: assembleProjectReports({
       projectId,
+      generatedOnly: Boolean(opts.range),
       canvases: canvases.map((row) => ({
         id: String(row.id),
         title: String(row.title),

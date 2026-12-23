@@ -850,6 +850,14 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **代码入口**：[Report panel](../../apps/web/src/ReportPanel.tsx)、[report view model](../../apps/web/src/report-views.ts)、[Report tests](../../apps/web/src/report-panel-state.test.ts)。
 - **验证证据**：`pnpm ci:unit:web-report-download`、`pnpm ci:unit:web-facts`、`pnpm ci:integration:report-download`。
 
+### FR-WEB-005 项目列表日期筛选
+
+- **规范要求**：项目内按任务创建、报告生成、风险首次发现时间查询。三个列表都提供今天、近 7 天、近一个月和自定义起止日期。更改范围时重置该列表分页，保留其他条件，结果和汇总使用同一范围。
+- **决策来源**：#1747 项目周报需要核对一段时间内的新增记录，后续修改不能把旧记录算入新增。
+- **实现状态**：as-built。默认全部时间，浏览器按本地日历展开日期，服务端在分页或选择报告版本之前筛选。
+- **代码入口**：[日期控件](../../apps/web/src/components/ProjectDateFilter.tsx)、[查询边界](../../apps/scheduler/src/list-time-range.ts)、[接口口径](09-interface-specs.md#项目列表日期筛选1747)。
+- **验证证据**：`pnpm ci:unit:web-facts`、`pnpm ci:unit:web-report-download`、`pnpm ci:unit:report-download-openapi`、`pnpm ci:integration:canvas-lifecycle`、`pnpm ci:integration:finding-protocol`、`pnpm ci:integration:report-download`。
+
 ### FR-DEV-001 设备接入经 Broker 与租约
 
 - **规范要求**：物理设备必须经 device broker 暴露为可租借 endpoint，设备租约必须绑定 Job/Attempt、独占并落库审计；沙箱不得直连或持有设备长期凭据。
