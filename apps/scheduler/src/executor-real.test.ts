@@ -27,6 +27,8 @@ import { expandModules } from "./skill-sources.js";
 import { platformToolGuide, PLATFORM_CONTROL_CALLING_RULES } from "./platform-tools.js";
 import { createCompletionFailureDiagnostics, readCompletionFailureDiagnostic } from "./completion-failure-diagnostic.js";
 import { completionInputDigest, completionReceiptId } from "./domains/event-ingestion/completion-receipt.js";
+import { planSettlementDigest } from "./domains/event-ingestion/control-receipt.js";
+import { parseHubDecisionPayload } from "./graph.js";
 import { completionRecoveryIdentity } from "./domains/job-attempt/recovery.js";
 import { PlatformRuntimeHandlerError } from "./domains/platform-api/registry.js";
 
@@ -617,6 +619,88 @@ test("deferred Verify terminal event preserves verdict and missing evidence", ()
     verdict: "rework",
     missing_evidence: ["reproduction transcript"],
   });
+});
+
+test("#1782 deferred Hub terminal events preserve expected_revision across recovery, complete and intents and match planSettlementDigest", () => {
+  const rev = "hrev:0123456789abcdef";
+  const otherRev = "hrev:fedcba9876543210";
+  const cases = [
+    {
+      label: "recovery",
+      raw: {
+        recovery: {
+          recovery_ref: "00000000-0000-4000-8000-000000000101",
+          target_job_id: "00000000-0000-4000-8000-000000000102",
+          target_attempt_id: "00000000-0000-4000-8000-000000000103",
+          expected_recovery_revision: 1,
+          expected_evidence_sha256: "a".repeat(64),
+          action: "reconcile_effects",
+          reason: "Reconcile the exact durable effect ledger before settling",
+        },
+        expected_revision: rev,
+      },
+    },
+    {
+      label: "complete",
+      raw: {
+        complete: {
+          from: ["00000000-0000-4000-8000-000000000104"],
+          description: "All scoped checks completed with verified evidence.",
+        },
+        expected_revision: rev,
+      },
+    },
+    {
+      label: "intents",
+      raw: {
+        intents: [{
+          from: ["00000000-0000-4000-8000-000000000104"],
+          role: " audit ",
+          description: " Inspect remaining surface ",
+          prompt: " Collect evidence for the remaining endpoint with complete steps. ",
+        }],
+        expected_revision: rev,
+      },
+    },
+  ];
+  for (const item of cases) {
+    const parsed = parseHubDecisionPayload(item.raw);
+    const hubEventId = "00000000-0000-4000-8000-000000000201";
+    const doneEventId = "00000000-0000-4000-8000-000000000202";
+    const events = buildDeferredSemanticTerminalEvents({
+      state: {
+        hub: { eventId: hubEventId, payload: item.raw },
+        done: { eventId: doneEventId, summary: "Hub decision settled cleanly" },
+        human: null,
+      },
+      isHub: true,
+      isVerify: false,
+      hubDecision: parsed,
+      maxIntentsPerDecision: 10,
+      factCount: 0,
+      findingCount: 0,
+    });
+    assert.deepEqual(events.map((e) => e.type), ["hub_decision", "done"], item.label);
+    const hubPayload = events[0]!.payload as Record<string, unknown>;
+    assert.equal(hubPayload.expected_revision, rev, `${item.label} must retain expected_revision`);
+    assert.equal(
+      planSettlementDigest("submit_hub_decision", hubPayload),
+      planSettlementDigest("submit_hub_decision", item.raw),
+      `${item.label} terminal event digest must match accepted plan receipt settlement_digest`,
+    );
+    assert.notEqual(
+      planSettlementDigest("submit_hub_decision", { ...hubPayload, expected_revision: otherRev }),
+      planSettlementDigest("submit_hub_decision", item.raw),
+      `${item.label} tampered expected_revision must fail settlement_digest check`,
+    );
+    const withoutRev = { ...hubPayload };
+    delete withoutRev.expected_revision;
+    assert.notEqual(
+      planSettlementDigest("submit_hub_decision", withoutRev),
+      planSettlementDigest("submit_hub_decision", item.raw),
+      `${item.label} dropped expected_revision must not match accepted settlement_digest`,
+    );
+  }
 });
 
 test("accepted request_human is ingested before runner errors so the wait gate survives", () => {

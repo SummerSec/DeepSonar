@@ -1634,6 +1634,91 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
         "real waiting_human sibling must block directed recovery Hub claim",
       );
     });
+
+    await t.test("#1782 directed recovery Hub with expected_revision preserves settlement_digest and settles hub_decision + done", async () => {
+      const { computeHubDecisionRevision } = await import("../hub-orchestration/decision-revision.js");
+      const { parseHubDecisionPayload } = await import("../../graph.js");
+      const { buildDeferredSemanticTerminalEvents } = await import("../../executor-real.js");
+      const { planSettlementDigest } = await import("../event-ingestion/control-receipt.js");
+      const { readPlanReceipt } = await import("../platform-api/plan-receipt.js");
+      const f = await setup();
+      await effect(f, "shared_asset_deliver:1782", "shared_asset_deliver", "unknown");
+      await observe(f);
+      assert.equal(await queue(f), true);
+      const { hub, token, post } = await runHub(f);
+      const hubId = String(hub.id);
+      const [hubAttempt] = await sql`SELECT id FROM job_attempts WHERE job_id=${hubId} AND status='active'`;
+      assert.ok(hubAttempt);
+      const state = await recovery.readCompletionRecovery(sql, f.jobId, f.attemptId);
+      assert.ok(state);
+      const liveRev = await computeHubDecisionRevision(sql as never, f.canvasId, hubId);
+      const decisionPayload = { recovery: decisionFor(state, "reconcile_effects"), expected_revision: liveRev };
+      const hubKey = randomUUID();
+      const doneKey = randomUUID();
+
+      // 1) 提交带顶层 expected_revision 的恢复决策（不使用 payload_file）与独立幂等键的 mark_job_done
+      const hubResp = await post(decisionPayload, hubKey);
+      assert.equal(hubResp.statusCode, 200, hubResp.body);
+      assert.equal(hubResp.json().accepted, true);
+      assert.equal(hubResp.json().receipt_status, "persisted_deferred");
+
+      const doneSummary = "Directed recovery Hub submitted reconcile_effects with expected_revision.";
+      const doneResp = await app.inject({
+        method: "POST",
+        url: `/control/v1/jobs/${hubId}/operations/mark_job_done`,
+        headers: {
+          authorization: `Bearer ${token.token}`,
+          "idempotency-key": doneKey,
+          "x-deepsonar-proposal-revision": "0",
+          "content-type": "application/json",
+        },
+        payload: JSON.stringify({ summary: doneSummary }),
+      });
+      assert.equal(doneResp.statusCode, 200, doneResp.body);
+      assert.equal(doneResp.json().accepted, true);
+      assert.equal(doneResp.json().receipt_status, "persisted_deferred");
+
+      // 2) 由真实执行器构造延迟终态事件，校验 hub_decision 摘要与已受理回执完全一致
+      const storedReceipt = await readPlanReceipt(sql, hubId, hubKey);
+      assert.ok(storedReceipt);
+      const parsedDecision = parseHubDecisionPayload(decisionPayload);
+      const deferredEvents = buildDeferredSemanticTerminalEvents({
+        state: {
+          hub: { eventId: hubKey, payload: decisionPayload },
+          done: { eventId: completion.completionDoneEventId(hubId, doneKey), summary: doneSummary },
+          human: null,
+        },
+        isHub: true,
+        isVerify: false,
+        hubDecision: parsedDecision,
+        maxIntentsPerDecision: 10,
+        factCount: 0,
+        findingCount: 0,
+      });
+      assert.deepEqual(deferredEvents.map(event => event.type), ["hub_decision", "done"]);
+      assert.equal((deferredEvents[0]!.payload as Record<string, unknown>).expected_revision, liveRev);
+      assert.equal(
+        planSettlementDigest("submit_hub_decision", deferredEvents[0]!.payload),
+        storedReceipt.settlement_digest,
+      );
+
+      // 3) 负例：篡改 expected_revision 仍被入库摘要校验拒绝，不落事件
+      await assert.rejects(
+        () => core.ingestEventBundle(hubId, [
+          { v: 1, event_id: hubKey, type: "hub_decision", payload: { recovery: decisionPayload.recovery, expected_revision: "hrev:0000000000000000" } },
+          deferredEvents[1]!,
+        ]),
+        (error: unknown) => error instanceof ControlInputError && /different accepted control proposal/.test(error.message),
+      );
+
+      // 4) 正例：真实终态事件包整包原子入库成功，hub_decision 与 done 均落地且 Hub 收口成功
+      await core.ingestEventBundle(hubId, deferredEvents);
+      const committedTypes = (await sql`SELECT type FROM events WHERE job_id=${hubId} AND type IN ('hub_decision','done') ORDER BY job_seq ASC`)
+        .map(row => String(row.type));
+      assert.deepEqual(committedTypes, ["hub_decision", "done"]);
+      assert.equal((await readJob(hubId)).status, "succeeded");
+      assert.equal((await sql`SELECT status FROM job_attempts WHERE id=${hubAttempt.id}`)[0]!.status, "succeeded");
+    });
   } finally {
     // Every failure path (including CREATE/import/migrate/assertion failures) releases all acquired handles.
     try { await cleanupRuntime?.(); }

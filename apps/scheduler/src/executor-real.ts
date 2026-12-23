@@ -360,25 +360,15 @@ export function buildDeferredSemanticTerminalEvents(input: {
   if (input.isHub && (state.hub || (!state.executionPlan && !input.allowHubDoneWithoutDecision))) {
     const decision = input.hubDecision;
     if (!decision || !state.hub) throw new Error("Hub 未通过 submit_hub_decision 提交合法决策");
+    const rev = decision.expected_revision ? { expected_revision: decision.expected_revision } : {};
+    const basis = decision.plan_basis ? { plan_basis: decision.plan_basis } : {};
     if (decision.recovery) {
-      events.push({ v: 1, event_id: state.hub.eventId, type: "hub_decision", payload: { recovery: decision.recovery } });
+      events.push({ v: 1, event_id: state.hub.eventId, type: "hub_decision", payload: { recovery: decision.recovery, ...rev } });
     } else if (decision.complete) {
-      events.push({
-        v: 1,
-        event_id: state.hub.eventId,
-        type: "hub_decision",
-        payload: { complete: decision.complete, ...(decision.plan_basis ? {plan_basis:decision.plan_basis} : {}) },
-      });
+      events.push({ v: 1, event_id: state.hub.eventId, type: "hub_decision", payload: { complete: decision.complete, ...basis, ...rev } });
     } else {
       const intents = (decision.intents ?? []).slice(0, input.maxIntentsPerDecision);
-      if (intents.length > 0) {
-        events.push({
-          v: 1,
-          event_id: state.hub.eventId,
-          type: "hub_decision",
-          payload: { intents, ...(decision.plan_basis ? {plan_basis:decision.plan_basis} : {}) },
-        });
-      }
+      if (intents.length > 0) events.push({ v: 1, event_id: state.hub.eventId, type: "hub_decision", payload: { intents, ...basis, ...rev } });
     }
   }
 
