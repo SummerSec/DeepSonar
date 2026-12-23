@@ -1,9 +1,9 @@
 # DeepSonar 三大 100× 性能与可靠性架构优化提案
 
-> 状态：**待架构评审（第一性原理优化提案）**。本文仅提出候选架构与分阶段落地计划，尚未修改任何业务代码或改变现行契约；现行实现与权威边界见 [DESIGN.md](../DESIGN.md) 与 [架构总索引](architecture/README.md)。
+> 状态：**架构评审与首批落地中（第一性原理优化提案）**。本文提出候选架构与分阶段落地计划（目标 B 首批实现已提交 PR `#1791`，其余改造按分阶段 PR 推进）；现行实现与权威边界见 [DESIGN.md](../DESIGN.md) 与 [架构总索引](architecture/README.md)。
 > 同步日期：2026-12-23
 >
-> **核对基线**：代码与本地微基准均核对于 `origin/main` `d82252036`（数据库基线见 [`schema-version.ts`](../apps/scheduler/src/schema-version.ts) 当前 `SCHEMA_VERSION = 100`）；线上运行采样来自一套受限单机部署的只读观测（Windows 11 + Docker Desktop WSL2，6 vCPU / 7.76 GiB RAM 限额，运行 `v0.8.13`）；历史缺陷来自本仓全部 **598 条 GitHub Issue** 与 **4,120 条 Git 提交**（3,288 条非 merge 提交）。
+> **核对基线**：初版代码与本地微基准核对于 `origin/main` `d82252036`（2026-12-23 核对，数据库基线见 [`schema-version.ts`](../apps/scheduler/src/schema-version.ts)，当时 `SCHEMA_VERSION = 100`）；Issue `#1790`（新建标准任务跨任务历史复用失效）根因已逐条对照 `origin/main` `0420f436a`（`v0.8.14`）核实确认；目标 B 首批实现已提交 PR `#1791`（`perf/sandbox-startup-acceleration`）；线上运行采样来自一套受限单机部署的只读观测（Windows 11 + Docker Desktop WSL2，6 vCPU / 7.76 GiB RAM 限额，运行 `v0.8.13`）；历史缺陷来自本仓全部 **598 条 GitHub Issue** 与 **4,120 条 Git 提交**（3,288 条非 merge 提交）。
 >
 > **证据口径声明**：文中严格区分「单机部署只读观测」「本地离线基准实测」与「架构推演目标（未在生产验证）」。任何真实模型召回率、端到端 Token 节省幅度与长期缺陷率降幅均保持 `unknown` / 待实测，须按第 5 节验证矩阵独立验收。
 
@@ -45,19 +45,22 @@ flowchart LR
 | **B. 镜像与沙箱启动速度** | 普通 Job `claimed→started` p50 = **`23.02s`**（p90 = `25.85s`）；无 MITM 的 `report` p50 = `5.96s` | `/opt/opensandbox/bootstrap.sh` **硬睡 15.0s** 等 MITM CA + 每容器拷 204MB `execd`（2.2s）+ 每 Job 建 busybox 卷拷资产 + 35~100 次串行上传 + 并发上限为 2 | **3.6×**（关 15s 死等）~ **25×**（极限冷建 ~0.8s） | **100×+**（`23.5s → 0.12s~0.22s`：纯净无凭据热池 + CAS 只读卷 + 预烘焙单次 tar 注入） |
 | **C. 项目 Bug 出现率** | GitHub Issue Bug 率 **60.2%**（近两月 68.7%/62.6%）；Git `fix` 占比 **43.1%**；单机 Attempt 失败率 **43.3%** | 三轨手写契约（`openapi.ts` 4,961L + `api.ts` 3,449L）+ 2,556 条裸 SQL + 104 无 Codec JSONB + 49 状态列仅 1 守卫 + 292 手工锁序 + 45 allowlist / 4 幽灵测试 | 2× ~ 3×（加人工单测） | 结构性缺陷逃逸率下降 **20× ~ 100×**（编译期/类型锁/模型检验/简化拓扑整类消灭） |
 
-### 与最新主线进展的对齐说明（核对 `main d82252036`）
+### 与最新主线进展的对齐说明（核对 `main d82252036` / `0420f436a`）
 
 近期主线已合入多项重要改进，本提案在以下既有进展之上继续推进，避免重复建设：
 
 - **`#1725`（`61b89abcd`）**：已在 [`finding-research/policy.ts`](../apps/scheduler/src/domains/finding-research/policy.ts) 引入上游锚点、location 规范化、300 字符摘要防稀释及项目级 `graph_query` 查重。但因单对比较扩大到 **6 次 `researchTokens` + 2 次 `extractUpstreamAnchors`**，且仍同步在 `canvases FOR UPDATE` 事务内全项目扫描，CPU 与锁竞争反而进一步放大（1,000 条全量聚类已达 7.12s）。
-- **`#1723` / `#1727–#1739`（[ADR 0033](architecture/adr/0033-shared-asset-on-demand-delivery.md)）与 `#1781`（`bfe7c2e4f`）**：已落地共享资产按需交付与 `goal_dispatcher` 的 `system_asset_free` 隔离模式。但 [`shared-assets-volume.ts`](../packages/runtime-sandbox/src/shared-assets-volume.ts#L448) 仍按每 Job 建一次性 Docker 卷与 busybox helper 拷贝，且 `hub_reason`、`report` 尚未纳入免全量挂载隔离。
+- **`#1723` / `#1727–#1739`（[ADR 0033](architecture/adr/0033-shared-asset-on-demand-delivery.md)）与 `#1781`（`bfe7c2e4f`）**：已落地共享资产按需交付与 `goal_dispatcher` 的 `system_asset_free` 隔离模式。但 [`shared-assets-volume.ts`](../packages/runtime-sandbox/src/shared-assets-volume.ts#L448) 仍按每 Job 建一次性 Docker 卷与 busybox helper 拷贝，且 `hub_reason`、`report` 尚未纳入免全量挂载隔离；同时 `#1790` 实证显示默认零交付叠加整串检索与空分类过滤陷阱会导致历史资产实际 0 复用。
+- **`#1774` / `#1776`（`eba68dbac`，随 `v0.8.14` `0420f436a` 发布）**：为全部 Agent 控制面接口补充了下一步 `note`，但其中 [`buildKnowledgeSearchNote`](../apps/scheduler/src/domains/platform-api/agent-note.ts#L45-L51) 文案写错请求字段名（`version_id`/`content_hash` vs. 契约 `item_ref`/`version`/`expected_hash`），已由 `#1790` 核实确认。
 - **`#1771` / `#1772` / `#1773` / `#1783`（`#1786`）与 `0c4b62a58`**：已修复单点死锁与 `goal_dispatcher` 空转，但**产生同类缺陷的结构性温床**（裸 SQL、无类型锁序、手写三轨契约、多容器长链）仍原样存在。
+- **目标 B 首批落地进展（PR `#1791`）**：已基于 `origin/main` `0420f436a` 提交首批目标 B 实现 PR `#1791`（消除 MITM CA 15s 死等、工作区批量物化与无凭据纯净预热池基础设施等），其余 Phase 0–2 项按第 4 节路线图分 PR 并行推进。
 
 > [!CAUTION]
-> **当前在单机实测环境与 `main d82252036` 上仍持续存在的 3 处 P0 级活隐患**
+> **当前在单机实测环境与 `main d82252036` / `0420f436a` 上仍持续存在的 4 处 P0 级活隐患**
 > 1. **表膨胀活故障（`#1124` 重演）**：实测实例中仅有 **18 条 Finding、0 条身份映射**，但 `project_finding_relation_sources` 已堆积 **`81,062` 行（31 MB）**，且在 4 分钟只读观测窗口内持续暴涨（`81,008 → 81,026 → 81,062`，每 30~60 秒空转写新代，产出 `0` 条强关系）。根因是 [`relation-computation.ts`](../apps/scheduler/src/domains/project-finding-research/relation-computation.ts#L198-L216) 在 `main d82252036` 上仍保持 `next_run_at = now() + 30s` 无条件换代重算，漏同步了 `#1122` 对 `candidate-store.ts` 的修复。
-> 2. **每容器白睡 15 秒并压缩健康检查窗口**：实测容器日志显示 `/opt/opensandbox/bootstrap.sh` 打印 `mitm CA ready at /opt/opensandbox/mitmproxy-ca-cert.pem after 15s` 后才启动 `execd`（而 `execd` 自身启动仅需 **8 ms**）。因为一次性新容器启动时，前置启动的 `egress` 容器已写好全新 CA 文件，脚本为防“旧容器重用旧文件”硬睡满 `MITM_CA_STABILIZE_WINDOW=15` 秒，不仅白耗 **65% 启动时间**，还直接诱发 4 次 `Sandbox health check timed out after 30s` 线上失败；`main d82252036` 尚未透传 `MITM_CA_STABILIZE_WINDOW=0`。
+> 2. **每容器白睡 15 秒并压缩健康检查窗口**：实测容器日志显示 `/opt/opensandbox/bootstrap.sh` 打印 `mitm CA ready at /opt/opensandbox/mitmproxy-ca-cert.pem after 15s` 后才启动 `execd`（而 `execd` 自身启动仅需 **8 ms**）。因为一次性新容器启动时，前置启动的 `egress` 容器已写好全新 CA 文件，脚本为防“旧容器重用旧文件”硬睡满 `MITM_CA_STABILIZE_WINDOW=15` 秒，不仅白耗 **65% 启动时间**，还直接诱发 4 次 `Sandbox health check timed out after 30s` 线上失败；`main d82252036` 尚未透传 `MITM_CA_STABILIZE_WINDOW=0`（目标 B 首批修复已提交 PR `#1791`）。
 > 3. **现行锁序与崩溃不一致漏洞**：[`core.ts`](../apps/scheduler/src/core.ts#L1741-L1782) 的 `drainNonGateVerifies` 在 `main d82252036` 中仍未先锁 `canvases` 即更新 `jobs`，且在**事务提交后**用裸 `db` 连续修改 `canvas_nodes` 与 `findings`（触发 `canvas_nodes_revision_change` 重入锁 `canvases`），留出崩溃永久卡在 `verifying` 的窗口；实测库中 `jobs`（353 行，单行平均 `agent_snapshot_json` 达 161 KB）累计 **`157,179` 次顺序扫描（4,044 万行）**，且控制升级残留的 `deepsonar_rebuild_src` 占用 163 MB（近半库体积）。
+> 4. **新建标准任务跨任务历史复用失效（`#1790`，已对照 `origin/main` `0420f436a` 核实）**：实测活跃项目（6 历史任务 / 18 Finding / 27 活跃 Memory / 218 共享资产）新建未手工粘贴历史摘要的标准任务时，5 个 Job 发起 13 次 `search_project_knowledge` 中 **12 次返回 `items: []`**，218 个共享资产与 18 条历史 Finding 被 **0 次**复用，Hub 与 Worker 全部从零重跑基础测绘。四重根因：① [`project-knowledge/application.ts:142,164-166`](../apps/scheduler/src/domains/project-knowledge/application.ts#L142) 与 [`shared-assets/selection-policy.ts:899-903`](../apps/scheduler/src/domains/shared-assets/selection-policy.ts#L899) 对 `query` 做整串 `.includes(query)` 连续匹配且未分词，冻结知识目录（[`catalog-snapshot.ts:122-154`](../apps/scheduler/src/domains/project-knowledge/catalog-snapshot.ts#L122)）不含正文摘要；② [`task-knowledge-ingest.ts:148-150,184-210`](../apps/scheduler/src/domains/project-knowledge/task-knowledge-ingest.ts#L148) 将整句 `item.scope`（最多 80 字符）作为单个字符串塞入 `keywords_json`，且 `origin="agent"` 共享资产几乎无结构化分类却被默认提示按 facet 精确过滤；③ [`agent-note.ts:45-51`](../apps/scheduler/src/domains/platform-api/agent-note.ts#L45) `buildKnowledgeSearchNote` 误导复制 `version_id` 与 `content_hash` 调用 `read_project_knowledge`，与 [`packages/shared-types/src/project-knowledge.ts:93`](../packages/shared-types/src/project-knowledge.ts#L93) `ReadProjectKnowledgePayload`（`item_ref` / `version` / `expected_hash`）字段错配，直接触发 422 拒绝；④ [`executor-real.ts:900-1015`](../apps/scheduler/src/executor-real.ts#L900) 在 `user_task` 首轮仅注入空白画布 YAML，缺少项目已有历史基线计数与「先查后派」指引。
 
 ---
 
@@ -139,6 +142,7 @@ flowchart LR
 - **A-T1（砍掉 85%+ 启动税 + 消除 4 次协议重复 + 全角色前缀缓存对齐）**：按角色收敛默认 `platform_tools`；`GET /capabilities` 仅返回轻量索引（去掉动态 `job_id`/`expires_at` 使其跨 Job 可缓存），完整 JSON Schema 走既有 `/operations/:id` 按需获取；消除 `PLATFORM_CONTROL_HTTP_BOOTSTRAP` 在 4 处的重复注入；将 [`composeStablePrompt`](../apps/scheduler/src/prompt-prefix-stability.ts#L44) 推广至全部角色，严格做到静态段全置顶、动态 `graph.yaml`/续跑段全置底。
 - **A-T2（接通“只写无读”的 `workspace_snapshots` 与“后端悬空”的 `coverage_frontier`）**：补齐 `list_workspace_snapshots` 控制操作与 [`graph.ts`](../apps/scheduler/src/graph.ts) / [`graph-query.ts`](../apps/scheduler/src/graph-query.ts) 快照及覆盖前沿投影，增加平台级 `claim_coverage_item` 互斥认领，彻底消除多 Worker 重复 `git clone` 与重复审计；将 [`canvas-updates.ts`](../apps/scheduler/src/canvas-updates.ts#L110) 的 6,000 字符全量 JSON 实时 `steer` 广播改为回合间隙投递的 1 行结构化摘要，消除 $O(N(N-1)M)$ 上下文膨胀。
 - **A-T3（常规 Hub 自动 Session 复用 + Pi 主动压缩）**：扩展 [`prepareHubResumeContext`](../apps/scheduler/src/domains/hub-orchestration/hub-session-resume.ts#L345) 使同画布自动 Hub 轮次默认续接脱敏会话并透传上次 `canvas_revision` 走 [`graph-query-delta.ts`](../apps/scheduler/src/graph-query-delta.ts)；为 Pi 补齐默认工具输出压缩并落地 [`planSameSessionContextCompactionResume`](../apps/scheduler/src/context-window-exceeded.ts#L209)（终结超窗整 Job 重跑），同时允许 Pi Observational Memory 后台摘要使用策略白名单内低价小模型；设置合理的修复预算默认护栏，前置消除 35.9% 控制面拒绝返工。
+- **A-T4（`#1790` 跨任务历史知识、共享资产与历史 Finding 复用闭环）**：将 [`project-knowledge/application.ts`](../apps/scheduler/src/domains/project-knowledge/application.ts#L142) 的 `search_project_knowledge` 与 [`shared-assets/selection-policy.ts`](../apps/scheduler/src/domains/shared-assets/selection-policy.ts#L899) 的 `list_shared_assets` 统一升级为中英文分词检索 + 多词相关性排序（保留原有游标签名与权限/版本适用性过滤）；在冻结知识目录（[`catalog-snapshot.ts`](../apps/scheduler/src/domains/project-knowledge/catalog-snapshot.ts#L122)）纳入有界正文摘要，并在 [`task-knowledge-ingest.ts`](../apps/scheduler/src/domains/project-knowledge/task-knowledge-ingest.ts#L148) 分离结构化短标签与适用边界描述；更新 [`platform-skills.ts`](../apps/scheduler/src/domains/project-knowledge/platform-skills.ts#L137) 与 [`job-selection.ts`](../apps/scheduler/src/domains/shared-assets/job-selection.ts#L825) 引导（支持省略 `query` 分页浏览知识目录，未分类 `origin="agent"` 共享资产优先无过滤分页或按关键词检索）；修正 [`agent-note.ts`](../apps/scheduler/src/domains/platform-api/agent-note.ts#L45) `buildKnowledgeSearchNote` 字段指引与 [`ReadProjectKnowledgePayload`](../packages/shared-types/src/project-knowledge.ts#L93)（`item_id → item_ref`、`version`、`hash → expected_hash`）完全对齐；在 `hub_reason` 首轮（`trigger.kind === "user_task"`）且项目存在历史数据时，通过独立模块注入有界项目历史计数与「先查后派」指引（引导先查项目知识、调用 `graph_query({kind:"findings", scope:"project"})` 与按需查 `list_shared_assets`，并在派发 Worker prompt 中传递既有边界与可复用线索）。
 
 ---
 
@@ -193,7 +197,7 @@ flowchart TD
 ```
 
 核心病灶在于**防线停留在“事后补丁 + 人工记忆”**，同一类缺陷在多处重复爆发：
-- **三轨契约漂移**：[`openapi.ts`](../apps/scheduler/src/openapi.ts)（4,961L，仅 5 处 `z.toJSONSchema()`）、[`apps/web/src/api.ts`](../apps/web/src/api.ts)（3,449L，73 处 `res.json() as Promise<T>` 零校验）与后端 301 条路由各自手写。
+- **四轨契约漂移（含控制面提示文案脱节）**：[`openapi.ts`](../apps/scheduler/src/openapi.ts)（4,961L，仅 5 处 `z.toJSONSchema()`）、[`apps/web/src/api.ts`](../apps/web/src/api.ts)（3,449L，73 处 `res.json() as Promise<T>` 零校验）、后端 301 条路由与面向 Agent 的控制面提示文案/`note` 各自手写——`#1790` 实证显示 `v0.8.14` 新增的 [`buildKnowledgeSearchNote`](../apps/scheduler/src/domains/platform-api/agent-note.ts#L45) 将 `item_ref`/`expected_hash` 误写成 `version_id`/`content_hash`，直接导致 Agent 严格照指示调用时必发 422 拒绝。
 - **裸 SQL 与碎片 JSONB**：2,556 条手写 SQL 零编译期列名校验；405 处 `as unknown as`（214 处因 `postgres.js` 事务类型不兼容导致脱敏）；104 个 JSONB 列散落 19 份手写 `asRecord`，引发 `#1624`（7 连修）与 `#1753` 同类漏改。
 - **单表状态机漂移 + 手工锁序**：49 个 `*status*` 列仅 `jobs` 有守卫，且 [`transition-policy.ts`](../apps/scheduler/src/domains/job-lifecycle/transition-policy.ts#L39-L50) 已被 23 条手写 SQL 绕过；292 处 `FOR UPDATE` 无类型级锁序约束，直接产生 [`core.ts:1741-1782`](../apps/scheduler/src/core.ts#L1741-L1782) 现行违规与高频 `40P01` 死锁。
 - **擦线 2000L 上帝文件与逃逸门禁**：`executor-real.ts`（1,999L）、`report.ts`（1,999L）、`gateway.ts`（1,977L）、`runtime-agent.ts`（2,000L）全部卡线；[`file-size-gate.ts:48`](../apps/scheduler/src/file-size-gate.ts#L48) 漏管 `.py`/`.css`，[`traffic_audit_addon.py`](../deploy/opensandbox/mitmproxy/traffic_audit_addon.py) 膨胀至 **3,357L**（近 500 提交 10 连修）。
@@ -203,7 +207,7 @@ flowchart TD
 
 | 底座 | 核心工程改造 | 整类消灭的故障源 | 硬门禁验收标准 |
 | --- | --- | --- | --- |
-| **C1. 单源契约代码生成** | 以 `packages/shared-types` Zod Schema 为唯一真相，自动生成 `openapi.ts`、强类型 Web SDK 与接口文档；开发/测试态对前端响应强制 Zod 校验 | 三轨契约漂移、字段丢失、错误码错配（`#1782`, `#1659`, `#1754`） | 手写契约行数归 **0**；CI 校验生成产物无漂移 |
+| **C1. 单源契约代码生成与文案对齐守卫** | 以 `packages/shared-types` Zod Schema 为唯一真相，自动生成 `openapi.ts`、强类型 Web SDK 与接口文档；开发/测试态对前端响应强制 Zod 校验；为面向 Agent 的控制面提示文案、`agent-note.ts` 与 Skill 建立对比 Zod 运行时 Schema 字段名的自动化契约守卫（彻底拦截 `#1790` 类 `buildKnowledgeSearchNote` 字段错配） | 三轨契约漂移、提示文案 vs. 运行时 Schema 脱节、字段丢失与错误码错配（`#1790`, `#1782`, `#1659`, `#1754`） | 手写契约行数归 **0**；控制面 `note`/提示字段名守卫 100% 过检；CI 校验生成产物无漂移 |
 | **C2. 类型化 SQL + 统一 JSONB Codec** | 引入轻量类型化 SQL（如 Kysely 结合 `schema.sql` 生成 `DB` 类型）替换 2,556 条裸 SQL 与 214 处事务强转；为高频 15 个 JSONB 列建单一权威 Zod Codec，删除 19 份 `asRecord`；核心业务谓词（如未决效果豁免）收口为单一纯函数 | 裸 SQL 列错、JSONB 解析分叉、谓词漏改（`#1598`, `#1624`, `#1753`, `#1677`） | `as unknown as` 压至 **<20**；重复 `asRecord` 归 **0** |
 | **C3. 单一状态机 + 能力类型锁令牌** | 6 大核心状态表（`jobs` / `job_attempts` / `job_attempt_effects` / `findings` / `human_requests` / `canvas_nodes`）全建纯状态机与唯一 SQL 入口；引入 TypeScript 品牌锁令牌 `withCanvasLock(db, id, (tx: CanvasLockedTx) => ...)`，DAO 写函数签名强制要求 `CanvasLockedTx`，让违反 Canvas-first 锁序与事务外裸改**直接编译失败** | `40P01` 死锁、崩溃半写、状态机互锁（`#1771`, `#1772`, `#1664`, `#1671`, `core.ts:1741`） | 6 大表 `write-inventory` 100% 覆盖；违规锁序 `tsc --noEmit` 必败 |
 | **C4. 并发模型检验 + 属性测试 + 真 PG 隔离** | 引入 `fast-check` + 轻量状态空间并发模型检验，对 `dispatcher` / `job-lifecycle` / `completion_recovery` / `waiting_evidence` / `gateway_settlement` 执行 ≥10,000 步随机交错不变量探索；以 per-test PG schema/template 隔离替换 64 份假 SQL 替身并解除 14 个集成套串行限制 | 深层并发竞态、尾段竞态与假测试漏网 | 每次状态机改动必过 ≥10,000 步交错不变量校验（零死锁/零非法终态） |
@@ -218,7 +222,7 @@ flowchart TD
 
 | 阶段 | 建议周期 | 交付清单 | 阶段预期（待实测验收） |
 | --- | --- | --- | --- |
-| **Phase 0：止血与零风险速赢** | 1–3 天 | ① 一次性新沙箱注入 `MITM_CA_STABILIZE_WINDOW=0` + `hub_reason`/`report` 纳入 `system_asset_free` 且免挂 MITM Egress；② 修复 `relation-computation.ts` 与 `store.ts` 30s 无限换代空转；③ 修复 `core.ts:1741-1782` 锁序/事务外裸写、`hasActiveRunnableJobs` 排除 `report` 与 `ci-test-hook-gate.ts` 幽灵测试漏洞；④ 落地毫秒级分阶段启动直方图 | • 沙箱启动 **`23.5s → ~6.5s`（3.6×）**<br>• 100% 止住关系表活膨胀<br>• 消除 30s 健康检查超时主因 |
+| **Phase 0：止血与零风险速赢** | 1–3 天 | ① **[目标 B 首批，已提交 PR `#1791`]** 一次性新沙箱注入 `MITM_CA_STABILIZE_WINDOW=0`、工作区批量物化、纯净预热池基础设施与毫秒级启动阶段观测，及后续 `hub_reason`/`report` 免挂不必要共享资产与 MITM Egress；② **[独立 PR `Closes #1790`]** 修复 `search_project_knowledge` / `list_shared_assets` 中英文分词检索、目录摘要与未分类资产可发现性、分离 `keywords_json` 短标签、对齐 `buildKnowledgeSearchNote` 字段契约并补齐 `hub_reason` 首轮跨任务复用基线；③ 修复 `relation-computation.ts` 与 `store.ts` 30s 无限换代空转；④ 修复 `core.ts:1741-1782` 锁序/事务外裸写、`hasActiveRunnableJobs` 排除 `report` 与 `ci-test-hook-gate.ts` 幽灵测试漏洞 | • 沙箱启动 **`23.5s → ~6.5s`（3.6×）**并开启热池通道<br>• 消除新建标准任务首轮 0 跨任务复用与 `buildKnowledgeSearchNote` 422 返工<br>• 100% 止住关系表活膨胀<br>• 消除 30s 健康检查超时主因 |
 | **Phase 1：数据面与控制面去瓶颈** | 1–2 周 | ① `finding-research` 倒排索引 + 迁出长事务 + 补全缺失索引；`candidate-store` 批量 SQL + `worker.ts` 连续 drain；② 按角色最小工具集 + `GET /capabilities` 精简按需拉取 + 全角色 `composeStablePrompt` + 接通 `workspace_snapshots` & `coverage_frontier` + 轻量画布摘要替代 6K `steer`；③ 共享资产 CAS 只读卷复用 + 平台脚本预烘焙 + 单次 tar 上传 + 单次 bootstrap stdin；④ 接入 Biome + TS 严格选项 + 清零 45 allowlist + 统一 JSONB Codec 与单一谓词 | • Finding 数据面 **`50× ~ 335×`**<br>• 沙箱启动 **`6.5s → ~1.8s`（13×）**<br>• 静态控制面 Token 税 **-85%**<br>• 测试盲区清零 |
 | **Phase 2：范式切换跨过 100×** | 3–6 周 | ① 确定性批量补证调度器 + Batch Review/Test + **平台托管确定性 PoC Verifier** + `finding_report` 确定性直出 + Hub 自动 Session 复用 + Pi 主动压缩/小模型 OM；② `restricted` 直连 `--internal` 网桥免 sidecar + **无凭据纯净热池（`SandboxPool`，借出即焚）** + 批量 Claim + 恢复 4 层镜像共享；③ 单源契约生成 + Kysely 类型化 SQL + 6 大状态机与 **Capability-Typed 锁令牌** + `fast-check` 并发模型检验 + Web TanStack Query 化 + 拆分上帝文件与 `.py` 门禁 | • 沙箱启动 **`23.5s → 0.12s~0.22s`（105×~195×）**<br>• Finding 计算与控制面收敛 **`>100×`**<br>• 单位 Token 确认产出 **`20×~100×+`**<br>• 结构性 Bug 逃逸率下降 **`20×~100×`** |
 
@@ -232,6 +236,7 @@ flowchart TD
    - **数据面微基准与 PG 压测**：复用既有 `pnpm ci:probe:project-finding-features`、`pnpm ci:probe:project-finding-candidates`、`pnpm ci:probe:project-finding-lexical`、`pnpm ci:probe:project-finding-queue`，并补齐 `runFindingResearch`、`processStrongRelationBatch`、`readCanvasStrongRelations`、`GET /findings/:id/duplicates` 在 `1k / 10k / 100k` 规模的 `EXPLAIN (ANALYZE, BUFFERS)` 对比，硬断言 **100% 聚类与排序逐位等价（`exactDiffs = 0`）**。
    - **收敛闭环仿真压测**：在隔离 PG + `AGENT_MODE=fake` 上回放「单画布 15 条安全 Finding（含 5 条重复）」夹具，验收总沙箱启动数（`62 → ≤6`）、关键路径串行波次（`32 → ≤3`）、总墙钟时间与 PG 顺序扫描增量。
    - **Token 与独立模型质量**：离线脚本验证各角色静态字节与跨轮最长公共前缀占比（LCP ≥ 90%）；真实模型确认率与单位 Token 产出必须按 [`agent-harness/knowledge-live/STUDY.md`](../agent-harness/knowledge-live/STUDY.md) 冻结留出集协议独立评测，不得以工程单测替代质量证明。
+   - **跨任务项目历史复用验收（`#1790` / A-T4）**：① `search_project_knowledge` 传入空格分隔的中英文多词 `query`（如 `"project-a web pre-auth 敏感信息"`）能按词项召回匹配项目 Memory，并保持游标与权限/版本适用性过滤不退化；② `buildKnowledgeSearchNote` 返回字段指引与 `ReadProjectKnowledgePayload`（`item_ref` / `version` / `expected_hash`）单测强对齐防回归；③ `list_shared_assets` 支持多词 `query` 词项召回且未分类 `origin="agent"` 资产不被默认提示误导漏检；④ 项目存在历史 Finding / Memory / Shared Assets 时，`hub_reason` 首轮（`user_task`）显式感知有界历史计数并引导「先查后派」，不突破既有权限隔离、盲审隔离与可信内核边界。
 2. **目标 B（镜像与沙箱启动速度）**：
    - 在同构资源限制环境（6 vCPU / 8 GiB RAM）连续 50 次冷/热启动 `deepsonar-base` 与 `deepsonar-audit`（带 50 MB 共享资产与 5 个 Skill），记录全分段毫秒直方图，目标端到端 `Claim → CLI Ready` **p50 < 250 ms、p99 < 500 ms**。
    - 安全隔离必过项：热池借出前零凭据/零业务文件、借出后 100% 销毁无残留、`cap_drop=ALL`、`no_new_privileges=true`、只读 `/proc/mounts`、`restricted` 出网物理阻断、`effect=unknown` 严禁自动重放。
@@ -248,4 +253,5 @@ flowchart TD
 | **Batch Review / Test 合并验证** | 单批过多 Finding 上下文过长可能引入确认偏误或互相干扰 | 单批硬限 $K \le 5$ 且严格盲审（只传冻结主题与事实证据，不传 maker 自述）；`review` 与 `test` 仍为两个独立 Job 满足 `r.job_id !== t.job_id` |
 | **托管确定性 PoC Verifier** | 恶意或失控 PoC 消耗宿主机资源或越过目标授权范围 | 仅在目标授权 grant 有效且受冻结 `cpu/memory/pids/timeout` 约束的纯净沙箱运行；执行器归属可信内核，只采信真实退出码、观测响应与 CAS 留存字节 |
 | **同步 `finding-research` 降维** | 若彻底异步，紧随 `emit_finding` 的查询可能短暂读不到去重簇 | 同步路径执行亚毫秒倒排查重只写本条归属（实测 `0.025 ms`），全局优先级重排异步批处理，兼顾即时可见性与零全表写锁 |
+| **跨任务项目历史复用注入（`#1790` / A-T4）** | 若首轮直接灌注全量历史 Finding/Memory/共享资产正文，会撑爆 Hub 上下文与前缀缓存，或向盲审角色泄露 maker 自述 | 首轮仅向 `hub_reason`（`user_task` 入口）注入**有界项目历史计数与「先查后派」指引**，绝不内联历史全文；具体条目仍由 Agent 经受治理控制面按需分页检索；Verify 与独立复核/测试盲审角色严格保持冻结主题与事实证据隔离，不突破项目隔离与可信内核边界 |
 | **强类型 SQL 与状态机迁移** | 一次性重写造成长期大分支合并阻塞与大面积回归 | 遵循 [AGENTS.md](../AGENTS.md) 不向后兼容与删除优先原则，按热点领域分波替换并同 PR 清理旧路径，严禁留双写 shim |
