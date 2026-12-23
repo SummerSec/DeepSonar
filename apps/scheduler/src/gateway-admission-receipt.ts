@@ -50,13 +50,13 @@ export async function persistNoEffectReceipt(db: Database, input: GatewayNoEffec
   try {
     return await db.begin(async (transaction) => {
       const tx = transaction as unknown as Database;
-      const [job] = await tx`SELECT status FROM jobs WHERE id=${input.jobId} FOR UPDATE`;
+      const [job] = await tx`SELECT status FROM jobs WHERE id=${input.jobId} FOR NO KEY UPDATE`;
       if (!job || !["pending", "claimed", "provisioning", "running", "waiting_human"].includes(String(job.status))) return false;
       const [token] = await tx`SELECT id FROM job_tokens WHERE id=${input.tokenId} AND job_id=${input.jobId}
-        AND workload=${input.workload} AND status='active' AND expires_at>clock_timestamp() FOR UPDATE`;
+        AND workload=${input.workload} AND status='active' AND expires_at>clock_timestamp() FOR NO KEY UPDATE`;
       if (!token) return false;
       const [attempt] = await tx`SELECT id FROM job_attempts WHERE id=${input.attemptId} AND job_id=${input.jobId}
-        AND status='active' AND NOT cancel_requested FOR UPDATE`;
+        AND status='active' AND NOT cancel_requested FOR NO KEY UPDATE`;
       if (!attempt) return false;
       const [effect] = await tx`SELECT effect_id FROM job_attempt_effects WHERE job_id=${input.jobId}
         AND attempt_id=${input.attemptId} AND resource_identity_json->>'job_token_id'=${input.tokenId}
