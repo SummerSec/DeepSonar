@@ -197,6 +197,7 @@ assert.deepEqual(restrictedTools, [
   "list_coverage_frontier",
   "upsert_coverage_items",
   "publish_shared_asset",
+  "list_workspace_snapshots",
   "publish_workspace_snapshot",
   "emit_fact",
   "emit_finding",

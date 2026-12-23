@@ -91,6 +91,19 @@ export const PublishWorkspaceSnapshotPayload = z
   .strict();
 export type PublishWorkspaceSnapshotPayload = z.infer<typeof PublishWorkspaceSnapshotPayload>;
 
+/**
+ * Control API `list_workspace_snapshots` 只读查询负载。
+ * 作用域固定绑定当前 Job 所属 `(project_id, canvas_id)`，禁止传入 `canvas_id` 或 `project_id`。
+ */
+export const ListWorkspaceSnapshotsPayload = z
+  .object({
+    kind: WorkspaceSnapshotKindSchema.optional(),
+    limit: z.number().int().min(1).max(50).optional(),
+    offset: z.number().int().min(0).max(10_000).optional(),
+  })
+  .strict();
+export type ListWorkspaceSnapshotsPayload = z.infer<typeof ListWorkspaceSnapshotsPayload>;
+
 /** 受控基准清单（仅记录隔离冷启动量测，不替代真实模型漏洞召回实测）。 */
 export const WorkspaceSnapshotBenchmarkEntry = z
   .object({

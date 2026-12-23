@@ -28,6 +28,10 @@ import {
   type GraphQueryStore,
 } from "./graph-query.js";
 import { PlatformRuntimeHandlerError } from "./domains/platform-api/registry.js";
+import {
+  projectCoverageFrontierForScope,
+  projectWorkspaceSnapshotsForScope,
+} from "./graph-context-projections.js";
 import { PLATFORM_OPERATION_IDS } from "./domains/platform-api/operations.js";
 import { controlRuntimeRejection } from "./domains/platform-api/repair.js";
 import { PersistedPlanObjective } from "./domains/plan-protocol/objective.js";
@@ -1295,4 +1299,96 @@ test("#1725 graph_query(kind=findings, scope=canvas) 支持按 query 与归一�
   });
   assert.equal(byLocation.items.length, 1);
   assert.equal((byLocation.items[0] as { finding_id: string }).finding_id, id(910));
+});
+
+test("A-T2: workspace_snapshots and coverage_frontier project into hub/agent overview and stay isolated from verify/report", async () => {
+  const snapshots = projectWorkspaceSnapshotsForScope(
+    [
+      {
+        id: id(920),
+        kind: "source_baseline",
+        snapshot_version: 2,
+        content_sha256: "a".repeat(64),
+        origin: "agent",
+        status: "active",
+        file_count: 140,
+        archive_bytes: 20480,
+        source_meta_json: { source_revision: "main@abc1234" },
+      },
+      {
+        id: id(921),
+        kind: "analysis_context",
+        snapshot_version: 1,
+        content_sha256: "b".repeat(64),
+        origin: "agent",
+        status: "revoked",
+        file_count: 3,
+        archive_bytes: 512,
+      },
+    ],
+    "hub",
+  );
+  assert.equal(snapshots.length, 1, "only active snapshots should be projected");
+  assert.equal(snapshots[0]?.snapshot_id, id(920));
+  assert.equal(snapshots[0]?.source_revision, "main@abc1234");
+  assert.equal("blob_uri" in (snapshots[0] as unknown as Record<string, unknown>), false);
+  assert.deepEqual(projectWorkspaceSnapshotsForScope([{ id: id(920), kind: "source_baseline", snapshot_version: 1, content_sha256: "a".repeat(64), status: "active" }], "verify"), []);
+  assert.deepEqual(projectWorkspaceSnapshotsForScope([{ id: id(920), kind: "source_baseline", snapshot_version: 1, content_sha256: "a".repeat(64), status: "active" }], "report"), []);
+
+  const coverage = projectCoverageFrontierForScope(
+    {
+      counts: { total: 4, untested: 1, in_progress: 1, tested: 1, blocked: 1, ruled_out: 0 },
+      openRows: [
+        { item_key: "POST /pay", surface_kind: "endpoint", status: "blocked", title: "缺少支付沙箱" },
+        { item_key: "GET /me", surface_kind: "endpoint", status: "untested", title: "个人信息接口" },
+        { item_key: "POST /login", surface_kind: "endpoint", status: "in_progress", title: "登录接口" },
+      ],
+    },
+    "hub",
+    2,
+  );
+  assert.ok(coverage);
+  assert.deepEqual(coverage.open_items.map((i) => i.status), ["in_progress", "untested"]);
+  assert.equal(coverage.omitted_open_items, 1);
+  assert.equal(
+    projectCoverageFrontierForScope(
+      { counts: { total: 2, untested: 2, in_progress: 0, tested: 0, blocked: 0, ruled_out: 0 }, openRows: [] },
+      "verify",
+    ),
+    null,
+  );
+  assert.equal(
+    projectCoverageFrontierForScope(
+      { counts: { total: 0, untested: 0, in_progress: 0, tested: 0, blocked: 0, ruled_out: 0 }, openRows: [] },
+      "hub",
+    ),
+    null,
+  );
+
+  // graph_query overview: hub/agent sees both projections; verify strictly omits both
+  const graph = fixtureGraph();
+  graph.workspaceSnapshots = snapshots;
+  graph.coverageFrontier = coverage;
+
+  const hubOverview = projectOverview(graph, "hub");
+  const hubItem = hubOverview.items[0] as Record<string, unknown>;
+  assert.equal((hubItem.workspace_snapshots as unknown[]).length, 1);
+  assert.ok(hubItem.coverage_frontier);
+
+  const verifyOverview = projectOverview(graph, "verify");
+  const verifyItem = verifyOverview.items[0] as Record<string, unknown>;
+  assert.equal("workspace_snapshots" in verifyItem, false);
+  assert.equal("coverage_frontier" in verifyItem, false);
+
+  const store = memoryStore(graph);
+  const executedVerify = await executeGraphQuery({
+    jobId: JOB,
+    canvasId: CANVAS,
+    payload: { kind: "overview" },
+    scope: "verify",
+    store,
+  });
+  const executedVerifyItem = executedVerify.items[0] as Record<string, unknown>;
+  assert.equal("workspace_snapshots" in executedVerifyItem, false);
+  assert.equal("coverage_frontier" in executedVerifyItem, false);
 });

@@ -2,10 +2,13 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
+  ListWorkspaceSnapshotsPayload,
   PublishWorkspaceSnapshotPayload,
   WORKSPACE_SNAPSHOT_CATALOG_PATH,
   WorkspaceSnapshotFrozenRef,
   type WorkspaceSnapshotFrozenRef as FrozenRef,
+  type WorkspaceSnapshotKind,
+  type WorkspaceSnapshotOrigin,
 } from "@deepsonar/shared-types";
 import type {
   RuntimeHost,
@@ -18,6 +21,7 @@ import { inspectAndNormalizeWorkspaceSnapshotArchive, packFilesToWorkspaceSnapsh
 import {
   authorizeCanvasWorkspaceSnapshotAccess,
   buildJobWorkspaceSnapshotCatalog,
+  listCanvasWorkspaceSnapshots,
   materializeWorkspaceSnapshotArchiveLocal,
   publicWorkspaceSnapshotView,
   publishWorkspaceSnapshot,
@@ -28,7 +32,7 @@ import {
   reapInactiveWorkspaceSnapshotsAndBlobs,
   withWorkspaceSnapshotMountLock,
 } from "./lifecycle.js";
-import { mountPathForWorkspaceSnapshot, WorkspaceSnapshotError } from "./policy.js";
+import { assertWorkspaceSnapshotAllowedForRole, mountPathForWorkspaceSnapshot, WorkspaceSnapshotError } from "./policy.js";
 
 /** 从冻结 Job 快照解析只读 source_baseline 引用（不读取可变数据库最新列表）。 */
 export function frozenWorkspaceSnapshotsFromSnapshot(snapshot: unknown): FrozenRef[] {
@@ -289,6 +293,130 @@ export async function executeAgentPublishWorkspaceSnapshot(input: {
       limits,
     });
     return { snapshot: publicWorkspaceSnapshotView(saved) };
+  } catch (error) {
+    throw workspaceSnapshotControlError(error);
+  }
+}
+
+export interface AgentWorkspaceSnapshotListItem {
+  snapshot_id: string;
+  kind: WorkspaceSnapshotKind;
+  snapshot_version: number;
+  content_sha256: string;
+  mount_path: string;
+  origin: WorkspaceSnapshotOrigin;
+  file_count: number;
+  archive_bytes: number;
+  unpacked_bytes: number;
+  source_revision?: string;
+  tool_version?: string;
+  labels: Record<string, string>;
+  created_at: string;
+  authoritative_truth: false;
+  is_finding: false;
+}
+
+/** 按角色独立复核边界过滤工作区快照列表，并剥离存储内部字段（不含 blob_uri）。 */
+export function filterWorkspaceSnapshotsForRole(
+  items: ReadonlyArray<{
+    id: string;
+    kind: WorkspaceSnapshotKind;
+    snapshot_version: number;
+    content_sha256: string;
+    mount_path: string;
+    origin: WorkspaceSnapshotOrigin;
+    status?: string;
+    file_count: number;
+    archive_bytes: number;
+    unpacked_bytes: number;
+    source_meta_json?: Record<string, unknown>;
+    labels_json?: Record<string, string>;
+    created_at: string;
+  }>,
+  role: { roleKind: string; roleName: string },
+): { items: AgentWorkspaceSnapshotListItem[]; omittedByRoleBoundary: number } {
+  const allowed: AgentWorkspaceSnapshotListItem[] = [];
+  let omittedByRoleBoundary = 0;
+  for (const item of items) {
+    if (item.status && item.status !== "active") continue;
+    try {
+      assertWorkspaceSnapshotAllowedForRole(role.roleKind, role.roleName, item.kind, item.origin);
+    } catch {
+      omittedByRoleBoundary += 1;
+      continue;
+    }
+    const meta = item.source_meta_json ?? {};
+    allowed.push({
+      snapshot_id: item.id,
+      kind: item.kind,
+      snapshot_version: item.snapshot_version,
+      content_sha256: item.content_sha256,
+      mount_path: item.mount_path,
+      origin: item.origin,
+      file_count: item.file_count,
+      archive_bytes: item.archive_bytes,
+      unpacked_bytes: item.unpacked_bytes,
+      ...(typeof meta.source_revision === "string" && meta.source_revision.trim()
+        ? { source_revision: meta.source_revision.trim().slice(0, 120) }
+        : {}),
+      ...(typeof meta.tool_version === "string" && meta.tool_version.trim()
+        ? { tool_version: meta.tool_version.trim().slice(0, 120) }
+        : {}),
+      labels: item.labels_json ?? {},
+      created_at: item.created_at,
+      authoritative_truth: false,
+      is_finding: false,
+    });
+  }
+  return { items: allowed, omittedByRoleBoundary };
+}
+
+/** 受控 Agent Control API `list_workspace_snapshots`（有界只读，严格绑定当前 Job 画布与角色边界）。 */
+export async function executeAgentListWorkspaceSnapshots(input: {
+  projectId: string;
+  canvasId: string | null;
+  roleKind: string;
+  roleName: string;
+  rawPayload: unknown;
+}): Promise<Record<string, unknown>> {
+  if (!input.canvasId) {
+    throw workspaceSnapshotControlError(
+      new WorkspaceSnapshotError("workspace_snapshot_canvas_required", "当前 Job 未绑定 Canvas，无法查询工作区快照。"),
+    );
+  }
+  const parsed = ListWorkspaceSnapshotsPayload.safeParse(input.rawPayload ?? {});
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    throw new ControlInputError(
+      "invalid_payload",
+      `list_workspace_snapshots 参数不合法：${issue?.message ?? "invalid payload"}`,
+      issue?.path.join(".") || "payload",
+    );
+  }
+  const limit = parsed.data.limit ?? 20;
+  const offset = parsed.data.offset ?? 0;
+  try {
+    const fetched = await listCanvasWorkspaceSnapshots(sql, {
+      projectId: input.projectId,
+      canvasId: input.canvasId,
+      kind: parsed.data.kind,
+      includeInactive: false,
+      limit: Math.min(100, offset + limit + 1),
+      offset: 0,
+    });
+    const { items: filtered, omittedByRoleBoundary } = filterWorkspaceSnapshotsForRole(fetched.items, {
+      roleKind: input.roleKind,
+      roleName: input.roleName,
+    });
+    const page = filtered.slice(offset, offset + limit);
+    return {
+      items: page,
+      total_returned: page.length,
+      limit,
+      offset,
+      has_more: filtered.length > offset + limit || fetched.items.length >= 100,
+      ...(omittedByRoleBoundary > 0 ? { omitted_by_role_boundary: omittedByRoleBoundary } : {}),
+    };
   } catch (error) {
     throw workspaceSnapshotControlError(error);
   }

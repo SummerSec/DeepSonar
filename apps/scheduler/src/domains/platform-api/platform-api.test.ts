@@ -1002,3 +1002,26 @@ test("A-T1: capabilities projection supports compact index view while preserving
   );
   assert.match(compact.note, /input_schema_url/);
 });
+
+test("A-T2: list_workspace_snapshots is registered as a read-only strict Job control operation", () => {
+  const document = buildPlatformOpenApiDocument({
+    jobId: "00000000-0000-4000-8000-000000000001",
+    operationIds: ["list_workspace_snapshots"],
+  });
+  const paths = document.paths as Record<string, Record<string, any>>;
+  const operation = paths["/control/v1/jobs/{jobId}/operations/list_workspace_snapshots"]?.post;
+  assert.ok(operation, "list_workspace_snapshots must be projectable into OpenAPI");
+  assert.equal(operation.operationId, "list_workspace_snapshots");
+  const schema = ControlToolInputSchemasJson.list_workspace_snapshots as Record<string, unknown>;
+  assert.equal(schema.type, "object");
+  assert.equal(schema.additionalProperties, false);
+  const projection = buildCapabilitiesProjection({
+    jobId: "00000000-0000-4000-8000-000000000001",
+    projectId: "00000000-0000-4000-8000-000000000002",
+    canvasId: "00000000-0000-4000-8000-000000000003",
+    expiresAt: new Date("2030-01-01T00:00:00.000Z"),
+    operationIds: ["list_workspace_snapshots"],
+  });
+  assert.equal(projection.operations[0]?.read_only, true);
+  assert.equal(projection.operations[0]?.event_type, null);
+});

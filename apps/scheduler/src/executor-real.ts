@@ -102,7 +102,7 @@ import {
 } from "./provider-settings.js";
 import { snapshotUpstreamModel } from "./provider-effective-model.js";
 import { buildSharedAssetsRuntimeArtifacts, executeListSharedAssetsForJob, SHARED_ASSETS_WORKSPACE_CATALOG } from "./domains/shared-assets/index.js";
-import { buildWorkspaceSnapshotSandboxExtras, executeAgentPublishWorkspaceSnapshot } from "./domains/workspace-snapshots/index.js";
+import { buildWorkspaceSnapshotSandboxExtras, executeAgentListWorkspaceSnapshots, executeAgentPublishWorkspaceSnapshot } from "./domains/workspace-snapshots/index.js";
 import { assertChromeRuntimeEgressAllowed, requireFrozenSnapshotAllowEgress } from "./domains/role-runtime-snapshot/index.js";
 import { createToolCallActivityRecorder } from "./domains/job-lifecycle/tool-call-activity.js";
 import { resolveJobShellCommandTimeoutSec } from "./domains/job-lifecycle/stall-policy.js";
@@ -1600,6 +1600,11 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
         projectId: job.project_id as string,
         db: sql,
       }));
+    }
+    if (operation === "list_workspace_snapshots") {
+      try {
+        return { accepted: true, operation, ...await executeAgentListWorkspaceSnapshots({ projectId: job.project_id as string, canvasId: context.canvasId ?? canvasId, roleKind: snapshot.role_kind, roleName: snapshot.name, rawPayload: context.input }) };
+      } catch (error) { if (error instanceof ControlInputError) throw controlInputRuntimeRejection(error); throw error; }
     }
     if (operation === "publish_workspace_snapshot") {
       const activeSandboxId = (job.sandbox_id as string | null) ?? "";

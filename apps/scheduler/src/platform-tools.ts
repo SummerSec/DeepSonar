@@ -214,6 +214,12 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
     '- 示例：`{"scope":"project","source_path":"/workspace/dist/repro.sh","key":"scripts/repro.sh","content_type":"text/x-shellscript","summary":"最小复现脚本（含阴性对照）"}`',
     '- 二进制/PoC 示例：`{"scope":"finding","source_path":"/workspace/poc/harness","key":"openharmony/poc/harness.bin","content_type":"application/octet-stream"}`',
   ].join("\n"),
+  list_workspace_snapshots: [
+    "### `list_workspace_snapshots` — 只读查询当前 Canvas 活跃工作区快照摘要",
+    "- 参数（均可选）：`kind`（source_baseline|build_and_index_cache|analysis_context）、`limit`（1..50）、`offset`（0..10000）；禁止传 `canvas_id` / `project_id`。",
+    "- 边界：仅返回当前 Job 画布的活跃快照元数据（snapshot_id、kind、snapshot_version、content_sha256、mount_path、origin、文件数与大小），自动按角色独立复核边界过滤（review/verify 不可见 analysis_context 与 agent 来源缓存），不暴露对象存储 URI；快照不构成 Fact/Finding。",
+    '- 示例：`{}` 或 `{"kind":"source_baseline","limit":10}`',
+  ].join("\n"),
   publish_workspace_snapshot: [
     "### `publish_workspace_snapshot` — 发布 Canvas 级不可变只读工作区基线（source_baseline）",
     "- 参数：`source_dir`（必填，`/workspace/` 下的相对目录，不含 `..`、符号链接、硬链接、`.deepsonar` 或凭据文件）、`kind`（当前仅允许 `source_baseline`）、可选 `source_revision`、`repo_ref`、`labels`。",
@@ -270,6 +276,7 @@ const PLATFORM_TOOL_CAUTIONS: Record<string, string> = {
   list_shared_assets: "注意：仅对已确认交付条目返回 read_path，未交付候选不含可读路径；筛选或游标冲突按 RepairFeedback 修正，确需原件时由 request_shared_asset 按需交付；不得修改共享挂载，也不得通过 HTTP、curl 或 S3 另行获取。",
   request_shared_asset: "注意：只从本轮 list_shared_assets 成对复制 version_id 与 content_sha256；可修正拒绝按 RepairFeedback 修正后换新 Idempotency-Key 重提，结果未知（effect_pending/unknown）只读查询 GET ?receipt_key=<key> 对账，严禁自动重放。",
   publish_shared_asset: "注意：只发布普通 /workspace 工作文件；不得发布平台运行目录或 CLI 用户/配置目录中的内容，拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。",
+  list_workspace_snapshots: "注意：按需只读查询当前画布活跃工作区快照摘要；Hub 可将返回的 snapshot_id/content_sha256 显式冻结到后续 intent，独立复核角色自动隔离 maker 主观笔记与缓存。",
   publish_workspace_snapshot: "注意：仅发布 /workspace 下不含符号链接、硬链接与凭据文件的普通目录为只读 source_baseline；快照仅作输入基线，不构成 Fact/Finding。",
   ack_human_message: "注意：只有显式 ACK 才算已确认；message_id 必须来自注入文本，不得用自然语言替代；拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。",
   propose_next_tasks: "注意：tasks 长度不得超过本轮 allowed_dispatch_count，不得与已有活跃/等待/暂停/定时任务重复；收到可修正拒绝按 RepairFeedback 调整后重提，随后调用 mark_job_done 结束。",

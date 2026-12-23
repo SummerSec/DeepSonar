@@ -142,6 +142,12 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
     readOnly: false,
     eventType: "shared_asset_publish",
   },
+  list_workspace_snapshots: {
+    summary: "List active read-only Canvas workspace snapshots visible to this Job",
+    description: "Return bounded read-only summaries (snapshot_id, kind, snapshot_version, content_sha256, mount_path, origin, file_count, sizes) of active workspace snapshots in this Job's frozen canvas. Automatically enforces independent-reviewer blind boundaries (omitting analysis_context and agent-origin build_and_index_cache for review/verify/system roles) and never exposes storage blob URIs or credentials. canvas_id and project_id are not accepted.",
+    readOnly: true,
+    eventType: null,
+  },
   publish_workspace_snapshot: {
     summary: "Publish a read-only Canvas workspace snapshot (source_baseline / build_and_index_cache / analysis_context)",
     description: "Propose a /workspace relative directory for Scheduler-hosted validation, credential exclusion, deterministic tar.gz packaging, and immutable Canvas-scoped persistence.",

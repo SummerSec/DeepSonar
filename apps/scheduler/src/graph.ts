@@ -22,6 +22,10 @@ import {
 import { REPORT_QUANTITY_VERBATIM_NOTE } from "./report-numeric-fidelity.js";
 import { readPersistedPlanObjective } from "./domains/plan-protocol/objective.js";
 import { stableJsonStringify } from "./prompt-prefix-stability.js";
+import {
+  loadCanvasCoverageFrontierForGraph,
+  loadCanvasWorkspaceSnapshotsForGraph,
+} from "./graph-context-projections.js";
 
 /** Server-side bounded graph projections for Hub/Worker prompt inputs. */
 export type GraphScope = "hub" | "agent" | "verify" | "report";
@@ -55,6 +59,7 @@ export function shouldUseHubOverview(
 
 export interface GraphSnapshot {
   scope: GraphScope;
+  canvasRevision?: string | null;
   goal: string;
   target: Record<string, unknown>;
   yaml: string;
@@ -413,6 +418,13 @@ export async function buildGraphSnapshot(
     scope === "hub" || scope === "verify"
       ? await findingVerificationSummaries(sql, findingIds)
       : new Map<string, Record<string, unknown>>();
+  const [workspaceSnapshots, coverageFrontier] =
+    scope === "hub" || scope === "agent"
+      ? await Promise.all([
+          loadCanvasWorkspaceSnapshotsForGraph(sql, canvasId, scope),
+          loadCanvasCoverageFrontierForGraph(sql, canvasId, scope),
+        ])
+      : [[], null];
 
   const nodeCounts = nodes.reduce<Record<string, number>>((acc, node) => {
     const type = String(node.node_type ?? "unknown");
@@ -495,6 +507,15 @@ export async function buildGraphSnapshot(
       kv("verify_distribution", verifyCounts),
       kv("open_intent_count", openIntents.length),
       kv("frontier_roles", unique(openIntents.map((intent) => String(((intent.body_json ?? {}) as Record<string, unknown>).role ?? "explore"))).slice(0, 12)),
+      ...(workspaceSnapshots.length > 0
+        ? [kv("workspace_snapshots_summary", {
+            count: workspaceSnapshots.length,
+            kinds: unique(workspaceSnapshots.map((s) => s.kind)),
+          })]
+        : []),
+      ...(coverageFrontier
+        ? [kv("coverage_frontier_counts", coverageFrontier.counts)]
+        : []),
       kv("query_hint", "use graph_query kind=overview first, then index|findings|intents|node|edges|evidence; do not pull the whole graph"),
     );
     truncated = true;
@@ -626,6 +647,16 @@ export async function buildGraphSnapshot(
       "hints",
       hints.slice(-16).map((hint) => row(humanHintProjection(hint))),
     );
+    if (workspaceSnapshots.length > 0) {
+      addSection("workspace_snapshots", workspaceSnapshots.map((snap) => row(snap as unknown as Record<string, unknown>)));
+    }
+    if (coverageFrontier) {
+      addSection("coverage_frontier", [
+        "  " + kv("counts", coverageFrontier.counts),
+        ...(coverageFrontier.omitted_open_items > 0 ? ["  " + kv("omitted_open_items", coverageFrontier.omitted_open_items)] : []),
+        ...coverageFrontier.open_items.map((item) => row(item as unknown as Record<string, unknown>)),
+      ]);
+    }
   } else if (scope === "agent") {
     const intentNode = options.intentNodeId
       ? nodes.find((node) => String(node.id) === options.intentNodeId)
@@ -697,6 +728,16 @@ export async function buildGraphSnapshot(
         .slice(-8)
         .map((hint) => row(humanHintProjection(hint))),
     );
+    if (workspaceSnapshots.length > 0) {
+      addSection("workspace_snapshots", workspaceSnapshots.map((snap) => row(snap as unknown as Record<string, unknown>)));
+    }
+    if (coverageFrontier) {
+      addSection("coverage_frontier", [
+        "  " + kv("counts", coverageFrontier.counts),
+        ...(coverageFrontier.omitted_open_items > 0 ? ["  " + kv("omitted_open_items", coverageFrontier.omitted_open_items)] : []),
+        ...coverageFrontier.open_items.map((item) => row(item as unknown as Record<string, unknown>)),
+      ]);
+    }
   } else if (scope === "verify") {
     const finding = options.findingId ? findingById.get(options.findingId) : undefined;
     const findingNode = finding?.node_id
@@ -800,6 +841,10 @@ export async function buildGraphSnapshot(
   ]);
   return {
     scope,
+    canvasRevision:
+      canvas?.change_revision !== undefined && canvas?.change_revision !== null
+        ? String(canvas.change_revision)
+        : null,
     goal,
     target,
     yaml,

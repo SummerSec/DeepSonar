@@ -8,10 +8,12 @@ import { gzipSync } from "node:zlib";
 import {
   ANALYSIS_CONTEXT_MOUNT_PATH,
   BUILD_AND_INDEX_CACHE_MOUNT_PATH,
+  ListWorkspaceSnapshotsPayload,
   SOURCE_BASELINE_MOUNT_PATH,
   WorkspaceSnapshotBenchmarkManifest,
   WorkspaceSnapshotFrozenRef,
 } from "@deepsonar/shared-types";
+import { filterWorkspaceSnapshotsForRole } from "./runtime-bridge.js";
 import {
   assertWorkspaceSnapshotBlobUri,
   LocalBlobStore,
@@ -425,4 +427,91 @@ test("LocalBlobStore supports workspace-snapshots CAS keys and synthetic benchma
   const parsed = WorkspaceSnapshotBenchmarkManifest.parse(manifest);
   assert.equal(parsed.entries.length, 2);
   assert.ok(parsed.entries.every((entry) => entry.recall_effect === "unknown"));
+});
+
+test("A-T2: list_workspace_snapshots schema rejects foreign scope fields and enforces blind-reviewer role boundary", () => {
+  assert.deepEqual(ListWorkspaceSnapshotsPayload.parse({}), {});
+  assert.deepEqual(ListWorkspaceSnapshotsPayload.parse({ kind: "source_baseline", limit: 10, offset: 0 }), {
+    kind: "source_baseline",
+    limit: 10,
+    offset: 0,
+  });
+  assert.equal(ListWorkspaceSnapshotsPayload.safeParse({ canvas_id: "c-1" }).success, false);
+  assert.equal(ListWorkspaceSnapshotsPayload.safeParse({ project_id: "p-1" }).success, false);
+  assert.equal(ListWorkspaceSnapshotsPayload.safeParse({ limit: 51 }).success, false);
+
+  const sampleItems = [
+    {
+      id: randomUUID(),
+      kind: "source_baseline" as const,
+      snapshot_version: 1,
+      content_sha256: "1".repeat(64),
+      mount_path: SOURCE_BASELINE_MOUNT_PATH,
+      origin: "agent" as const,
+      status: "active",
+      file_count: 10,
+      archive_bytes: 1024,
+      unpacked_bytes: 4096,
+      source_meta_json: { source_revision: "abc123" },
+      labels_json: { repo: "main" },
+      created_at: "2026-12-23T00:00:00.000Z",
+    },
+    {
+      id: randomUUID(),
+      kind: "build_and_index_cache" as const,
+      snapshot_version: 1,
+      content_sha256: "2".repeat(64),
+      mount_path: BUILD_AND_INDEX_CACHE_MOUNT_PATH,
+      origin: "agent" as const,
+      status: "active",
+      file_count: 20,
+      archive_bytes: 2048,
+      unpacked_bytes: 8192,
+      created_at: "2026-12-23T00:01:00.000Z",
+    },
+    {
+      id: randomUUID(),
+      kind: "build_and_index_cache" as const,
+      snapshot_version: 2,
+      content_sha256: "3".repeat(64),
+      mount_path: BUILD_AND_INDEX_CACHE_MOUNT_PATH,
+      origin: "system" as const,
+      status: "active",
+      file_count: 25,
+      archive_bytes: 3072,
+      unpacked_bytes: 9000,
+      created_at: "2026-12-23T00:02:00.000Z",
+    },
+    {
+      id: randomUUID(),
+      kind: "analysis_context" as const,
+      snapshot_version: 1,
+      content_sha256: "4".repeat(64),
+      mount_path: ANALYSIS_CONTEXT_MOUNT_PATH,
+      origin: "agent" as const,
+      status: "active",
+      file_count: 3,
+      archive_bytes: 512,
+      unpacked_bytes: 1024,
+      created_at: "2026-12-23T00:03:00.000Z",
+    },
+  ];
+
+  // 普通审计 / Hub 可见全部活跃快照
+  const auditView = filterWorkspaceSnapshotsForRole(sampleItems, { roleKind: "role", roleName: "audit" });
+  assert.equal(auditView.items.length, 4);
+  assert.equal(auditView.omittedByRoleBoundary, 0);
+  assert.equal("blob_uri" in (auditView.items[0] as unknown as Record<string, unknown>), false);
+
+  // 独立复核角色（review / verify）严禁看到 analysis_context 与 agent 来源的 build_and_index_cache
+  for (const reviewer of [
+    { roleKind: "role", roleName: "review" },
+    { roleKind: "system", roleName: "verify" },
+  ]) {
+    const view = filterWorkspaceSnapshotsForRole(sampleItems, reviewer);
+    assert.equal(view.omittedByRoleBoundary, 2);
+    assert.equal(view.items.length, 2);
+    assert.ok(view.items.every((item) => item.kind !== "analysis_context"));
+    assert.ok(view.items.every((item) => !(item.kind === "build_and_index_cache" && item.origin === "agent")));
+  }
 });

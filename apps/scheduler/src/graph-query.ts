@@ -45,6 +45,13 @@ import {
   matchUpstreamAnchors,
   queryProjectFindingsForAgent,
 } from "./domains/finding-research/index.js";
+import {
+  allowsContextProjectionForScope,
+  loadCanvasCoverageFrontierForGraph,
+  loadCanvasWorkspaceSnapshotsForGraph,
+  type GraphCoverageFrontierProjection,
+  type GraphWorkspaceSnapshotProjection,
+} from "./graph-context-projections.js";
 
 /** Immutable transport/projection boundary, independent of opt-in cumulative quotas. */
 export const GRAPH_QUERY_MAX_RESPONSE_BYTES = 512_000;
@@ -145,6 +152,8 @@ export interface CanvasGraph {
   edges: CanvasEdge[];
   findings: VisibleFinding[];
   verificationSummaries: Map<string, Record<string, unknown>>;
+  workspaceSnapshots?: GraphWorkspaceSnapshotProjection[];
+  coverageFrontier?: GraphCoverageFrontierProjection | null;
 }
 
 export interface GraphQueryStore {
@@ -286,6 +295,10 @@ export async function loadCanvasGraph(canvasId: string, excludeJobId?: string | 
     const findingIds = findings.flatMap((finding) => (finding.imported ? [] : [finding.id]));
     const verificationSummaries = await findingVerificationSummaries(tx, findingIds);
     const hubDecisionRevision = await computeHubDecisionRevision(tx, canvasId, excludeJobId);
+    const [workspaceSnapshots, coverageFrontier] = await Promise.all([
+      loadCanvasWorkspaceSnapshotsForGraph(tx, canvasId, "hub"),
+      loadCanvasCoverageFrontierForGraph(tx, canvasId, "hub"),
+    ]);
     const target = asRecord(canvas?.target_json);
     const currentObjective = readPersistedPlanObjective(target);
     return {
@@ -315,6 +328,8 @@ export async function loadCanvasGraph(canvasId: string, excludeJobId?: string | 
       })),
       findings,
       verificationSummaries,
+      workspaceSnapshots,
+      coverageFrontier,
     };
   });
 }
@@ -682,7 +697,7 @@ export function projectIntentFrontier(
   };
 }
 
-export function projectOverview(graph: CanvasGraph): {
+export function projectOverview(graph: CanvasGraph, scope: GraphScope = "hub"): {
   items: Record<string, unknown>[];
   truncated: boolean;
   omitted: Record<string, number>;
@@ -722,6 +737,12 @@ export function projectOverview(graph: CanvasGraph): {
       open_intent_roles: unique(openIntents.map((intent) => String(intent.body_json.role ?? "explore"))).slice(0, 12),
       recent_human_hints: hints.length,
     },
+    ...(allowsContextProjectionForScope(scope) && Array.isArray(graph.workspaceSnapshots) && graph.workspaceSnapshots.length > 0
+      ? { workspace_snapshots: graph.workspaceSnapshots }
+      : {}),
+    ...(allowsContextProjectionForScope(scope) && graph.coverageFrontier
+      ? { coverage_frontier: graph.coverageFrontier }
+      : {}),
     query_hint: "use graph_query kind=delta(since_revision)|index|node|findings|intents after overview; do not pull the whole graph",
   };
   const encoded = JSON.stringify(item);
@@ -794,14 +815,14 @@ function remainingOf(state: GraphQueryState, maxCalls: number, maxBytes: number)
   };
 }
 
-function projectKind(graph: CanvasGraph, input: GraphQueryInput): {
+function projectKind(graph: CanvasGraph, input: GraphQueryInput, scope: GraphScope = "hub"): {
   items: unknown[];
   truncated: boolean;
   omitted: Record<string, number>;
   referable_ids: string[];
   next_cursor?: string;
 } {
-  if (input.kind === "overview") return projectOverview(graph);
+  if (input.kind === "overview") return projectOverview(graph, scope);
   if (input.kind === "index") {
     return projectNodeIndex(graph.nodes, {
       node_type: input.node_type,
@@ -933,7 +954,7 @@ export async function executeGraphQuery(input: {
           ).catch(mapReaderError)
         : isProjectFindings
           ? await store.loadProjectFindings!(input.jobId, input.canvasId, parsed.data).catch(mapReaderError)
-          : projectKind(graph!, parsed.data);
+          : projectKind(graph!, parsed.data, scope);
   const membership = new Set(
     (graph?.nodes ?? [])
       .filter((node) => node.node_type === "root" || node.node_type === "fact" || node.node_type === "finding")

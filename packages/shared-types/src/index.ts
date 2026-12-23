@@ -6,7 +6,7 @@ import { DerivedFromFindingIds } from "./finding-derivation.js";
 export * from "./finding-derivation.js";
 export * from "./task-goal-review.js";
 export * from "./runtime-image-retirement.js";
-import { PublishWorkspaceSnapshotPayload } from "./workspace-snapshots.js";
+import { ListWorkspaceSnapshotsPayload, PublishWorkspaceSnapshotPayload } from "./workspace-snapshots.js";
 export * from "./workspace-snapshots.js";
 import { TaskResultProposal } from "./task-result.js";
 export * from "./task-result.js";
@@ -1571,6 +1571,7 @@ export const ControlToolPayloadSchemas = {
   list_coverage_frontier: ListCoverageFrontierPayload,
   upsert_coverage_items: UpsertCoverageItemsPayload,
   publish_shared_asset: PublishSharedAssetPayload,
+  list_workspace_snapshots: ListWorkspaceSnapshotsPayload,
   publish_workspace_snapshot: PublishWorkspaceSnapshotPayload,
   emit_progress: ProgressPayload,
   emit_fact: EmitFactPayload,
@@ -1705,6 +1706,7 @@ export const PlatformToolName = z.enum([
   "list_coverage_frontier",
   "upsert_coverage_items",
   "publish_shared_asset",
+  "list_workspace_snapshots",
   "publish_workspace_snapshot",
   "ack_human_message",
 ]);
@@ -1845,6 +1847,7 @@ export const ALL_PLATFORM_TOOLS: PlatformToolName[] = [
   "list_coverage_frontier",
   "upsert_coverage_items",
   "publish_shared_asset",
+  "list_workspace_snapshots",
   "publish_workspace_snapshot",
   "emit_progress",
   "emit_fact",

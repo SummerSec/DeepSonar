@@ -1,0 +1,232 @@
+/**
+ * 只读画布上下文投影模块（Target A-T2）：
+ * - 将 Canvas 活跃 `workspace_snapshots` 摘要与 `coverage_frontier` 五态/开放项接入 `graph.ts` 与 `graph-query.ts`；
+ * - 严格隔离 `verify` / `report` 作用域（不查询也不投影任何工作区快照或覆盖前沿，守护盲审边界）；
+ * - 严禁暴露对象存储 `blob_uri`、宿主机路径或凭据字段。
+ */
+import type {
+  CoverageSurfaceKind,
+  WorkspaceSnapshotKind,
+  WorkspaceSnapshotOrigin,
+} from "@deepsonar/shared-types";
+import type { sql } from "./db.js";
+import type { GraphScope } from "./graph.js";
+import { loadCoverageFrontierCounts } from "./domains/coverage-frontier/store.js";
+import type { CoverageFrontierCounts } from "./domains/coverage-frontier/model.js";
+import { mountPathForWorkspaceSnapshot } from "./domains/workspace-snapshots/policy.js";
+
+export interface GraphWorkspaceSnapshotProjection {
+  snapshot_id: string;
+  kind: WorkspaceSnapshotKind;
+  snapshot_version: number;
+  content_sha256: string;
+  mount_path: string;
+  origin: WorkspaceSnapshotOrigin;
+  file_count: number;
+  archive_bytes: number;
+  source_revision?: string;
+  tool_version?: string;
+}
+
+export interface GraphCoverageFrontierItemProjection {
+  item_key: string;
+  surface_kind: CoverageSurfaceKind;
+  status: "in_progress" | "untested" | "blocked";
+  title?: string;
+}
+
+export interface GraphCoverageFrontierProjection {
+  counts: CoverageFrontierCounts;
+  open_items: GraphCoverageFrontierItemProjection[];
+  omitted_open_items: number;
+}
+
+const MAX_PROJECTED_SNAPSHOTS = 8;
+const MAX_PROJECTED_COVERAGE_OPEN_ITEMS = 12;
+
+function truncate(value: unknown, max: number): string {
+  const text = String(value ?? "").replace(/[\u0000-\u001f\u007f]+/gu, " ").trim();
+  return text.length > max ? `${text.slice(0, Math.max(0, max - 1))}…` : text;
+}
+
+/** 仅允许 hub / agent 作用域投影工作区快照与覆盖前沿；verify 与 report 始终为空。 */
+export function allowsContextProjectionForScope(scope: GraphScope): boolean {
+  return scope === "hub" || scope === "agent";
+}
+
+/** 纯函数投影：将活跃工作区快照行裁剪为有界摘要，严格剥离 blob_uri 并按 scope 隔离。 */
+export function projectWorkspaceSnapshotsForScope(
+  rows: ReadonlyArray<{
+    id: string;
+    kind: string;
+    snapshot_version: number | string;
+    content_sha256: string;
+    origin?: string | null;
+    status?: string | null;
+    file_count?: number | string | null;
+    archive_bytes?: number | string | null;
+    source_meta_json?: Record<string, unknown> | null;
+  }>,
+  scope: GraphScope,
+  limit = MAX_PROJECTED_SNAPSHOTS,
+): GraphWorkspaceSnapshotProjection[] {
+  if (!allowsContextProjectionForScope(scope)) return [];
+  const cap = Math.max(1, Math.min(limit, MAX_PROJECTED_SNAPSHOTS));
+  const projected: GraphWorkspaceSnapshotProjection[] = [];
+  for (const row of rows) {
+    if (row.status && row.status !== "active") continue;
+    const kind = String(row.kind) as WorkspaceSnapshotKind;
+    let mountPath: string;
+    try {
+      mountPath = mountPathForWorkspaceSnapshot(kind);
+    } catch {
+      continue;
+    }
+    const meta = row.source_meta_json && typeof row.source_meta_json === "object" && !Array.isArray(row.source_meta_json)
+      ? row.source_meta_json
+      : {};
+    const sourceRevision = typeof meta.source_revision === "string" && meta.source_revision.trim()
+      ? truncate(meta.source_revision, 80)
+      : undefined;
+    const toolVersion = typeof meta.tool_version === "string" && meta.tool_version.trim()
+      ? truncate(meta.tool_version, 80)
+      : undefined;
+    projected.push({
+      snapshot_id: String(row.id),
+      kind,
+      snapshot_version: Math.max(1, Math.trunc(Number(row.snapshot_version ?? 1))),
+      content_sha256: String(row.content_sha256),
+      mount_path: mountPath,
+      origin: (row.origin === "human" || row.origin === "system" ? row.origin : "agent") as WorkspaceSnapshotOrigin,
+      file_count: Math.max(0, Math.trunc(Number(row.file_count ?? 0))),
+      archive_bytes: Math.max(0, Math.trunc(Number(row.archive_bytes ?? 0))),
+      ...(sourceRevision ? { source_revision: sourceRevision } : {}),
+      ...(toolVersion ? { tool_version: toolVersion } : {}),
+    });
+    if (projected.length >= cap) break;
+  }
+  return projected;
+}
+
+const OPEN_STATUS_ORDER: Record<string, number> = {
+  in_progress: 0,
+  untested: 1,
+  blocked: 2,
+};
+
+/** 纯函数投影：将覆盖前沿计数与开放项裁剪为有界摘要；空前沿或非 hub/agent 作用域返回 null。 */
+export function projectCoverageFrontierForScope(
+  input: {
+    counts: CoverageFrontierCounts;
+    openRows: ReadonlyArray<{
+      item_key: string;
+      surface_kind: string;
+      status: string;
+      title?: string | null;
+    }>;
+  },
+  scope: GraphScope,
+  limit = MAX_PROJECTED_COVERAGE_OPEN_ITEMS,
+): GraphCoverageFrontierProjection | null {
+  if (!allowsContextProjectionForScope(scope)) return null;
+  if (!input.counts || input.counts.total <= 0) return null;
+  const cap = Math.max(1, Math.min(limit, MAX_PROJECTED_COVERAGE_OPEN_ITEMS));
+  const openOnly = input.openRows
+    .filter((row) => row.status === "in_progress" || row.status === "untested" || row.status === "blocked")
+    .sort((a, b) => (OPEN_STATUS_ORDER[a.status] ?? 9) - (OPEN_STATUS_ORDER[b.status] ?? 9));
+  const openTotal = input.counts.in_progress + input.counts.untested + input.counts.blocked;
+  const page = openOnly.slice(0, cap).map((row) => {
+    const title = truncate(row.title, 96);
+    return {
+      item_key: truncate(row.item_key, 120),
+      surface_kind: String(row.surface_kind) as CoverageSurfaceKind,
+      status: row.status as "in_progress" | "untested" | "blocked",
+      ...(title ? { title } : {}),
+    };
+  });
+  return {
+    counts: input.counts,
+    open_items: page,
+    omitted_open_items: Math.max(0, openTotal - page.length),
+  };
+}
+
+/** 只读加载 Canvas 活跃工作区快照摘要（verify/report 零查询短路）。 */
+export async function loadCanvasWorkspaceSnapshotsForGraph(
+  db: typeof sql,
+  canvasId: string,
+  scope: GraphScope,
+  limit = MAX_PROJECTED_SNAPSHOTS,
+): Promise<GraphWorkspaceSnapshotProjection[]> {
+  if (!allowsContextProjectionForScope(scope)) return [];
+  const cap = Math.max(1, Math.min(limit, MAX_PROJECTED_SNAPSHOTS));
+  const rows = await db<Array<Record<string, unknown>>>`
+    SELECT s.id::text AS id,
+           s.kind,
+           s.snapshot_version,
+           s.content_sha256,
+           s.origin,
+           s.status,
+           s.source_meta_json,
+           b.file_count,
+           b.archive_bytes
+      FROM canvas_workspace_snapshots s
+      JOIN workspace_snapshot_blobs b ON b.content_sha256 = s.content_sha256
+     WHERE s.canvas_id = ${canvasId}
+       AND s.status = 'active'
+     ORDER BY s.created_at DESC, s.snapshot_version DESC
+     LIMIT ${cap}`;
+  return projectWorkspaceSnapshotsForScope(
+    rows.map((r) => ({
+      id: String(r.id),
+      kind: String(r.kind),
+      snapshot_version: Number(r.snapshot_version ?? 1),
+      content_sha256: String(r.content_sha256),
+      origin: r.origin == null ? null : String(r.origin),
+      status: r.status == null ? null : String(r.status),
+      file_count: Number(r.file_count ?? 0),
+      archive_bytes: Number(r.archive_bytes ?? 0),
+      source_meta_json: (r.source_meta_json ?? null) as Record<string, unknown> | null,
+    })),
+    scope,
+    cap,
+  );
+}
+
+/** 只读加载 Canvas 覆盖前沿五态与开放项摘要（verify/report 与空表零额外查询短路）。 */
+export async function loadCanvasCoverageFrontierForGraph(
+  db: typeof sql,
+  canvasId: string,
+  scope: GraphScope,
+  limit = MAX_PROJECTED_COVERAGE_OPEN_ITEMS,
+): Promise<GraphCoverageFrontierProjection | null> {
+  if (!allowsContextProjectionForScope(scope)) return null;
+  const counts = await loadCoverageFrontierCounts(db, canvasId);
+  if (counts.total <= 0) return null;
+  const cap = Math.max(1, Math.min(limit, MAX_PROJECTED_COVERAGE_OPEN_ITEMS));
+  const openTotal = counts.in_progress + counts.untested + counts.blocked;
+  const openRows = openTotal > 0
+    ? await db<Array<Record<string, unknown>>>`
+        SELECT item_key, surface_kind, status, title
+          FROM canvas_coverage_items
+         WHERE canvas_id = ${canvasId}
+           AND status IN ('in_progress', 'untested', 'blocked')
+         ORDER BY CASE status WHEN 'in_progress' THEN 0 WHEN 'untested' THEN 1 ELSE 2 END,
+                  updated_at DESC,
+                  id ASC
+         LIMIT ${cap}`
+    : [];
+  return projectCoverageFrontierForScope(
+    {
+      counts,
+      openRows: openRows.map((r) => ({
+        item_key: String(r.item_key),
+        surface_kind: String(r.surface_kind),
+        status: String(r.status),
+        title: r.title == null ? null : String(r.title),
+      })),
+    },
+    scope,
+    cap,
+  );
+}
