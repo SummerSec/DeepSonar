@@ -538,7 +538,7 @@ export async function admitGatewayRepair(db: typeof sql, jobId: string, attemptI
     : await db`SELECT status,lease_expires_at>clock_timestamp() AS leased,
         COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second')>clock_timestamp() AS within_time,
         agent_snapshot_json
-        FROM jobs WHERE id=${jobId} FOR UPDATE`;
+        FROM jobs WHERE id=${jobId} FOR NO KEY UPDATE`;
   const snapshotDigest = job ? controlInputDigest(job.agent_snapshot_json) : null;
   const assessment = await readRepairTokenBudgetAssessment(db, jobId);
   const budget = assessment?.budget ?? null;
@@ -554,7 +554,7 @@ export async function admitGatewayRepair(db: typeof sql, jobId: string, attemptI
     ? await db`SELECT id FROM job_attempts WHERE id=${attemptId} AND job_id=${jobId}
         AND status='active' AND NOT cancel_requested`
     : await db`SELECT id FROM job_attempts WHERE id=${attemptId} AND job_id=${jobId}
-        AND status='active' AND NOT cancel_requested FOR UPDATE`;
+        AND status='active' AND NOT cancel_requested FOR NO KEY UPDATE`;
   if (!job || job.status !== "running" || !job.leased || !job.within_time || !attempt) {
     throw new RepairTokenBudgetError("REPAIR_JOB_INACTIVE", "Repair requires an active Job, Attempt, lease and time budget", budget);
   }

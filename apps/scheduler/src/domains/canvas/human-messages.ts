@@ -590,31 +590,48 @@ export async function createHumanMessage(input: {
 }
 
 export async function acknowledgeHumanMessage(jobId: string, messageId: string, summary?: string): Promise<Record<string, unknown>> {
-  return sql.begin(async (tx) => {
-    const [job] = await tx`SELECT id, status FROM jobs WHERE id=${jobId} FOR UPDATE`;
-    const [message] = await tx`SELECT * FROM human_messages WHERE id=${messageId} FOR UPDATE`;
-    if (!message || message.import_origin || String(message.target_job_id) !== jobId) throw Object.assign(new Error("消息不属于当前 Job"), { code: "HUMAN_MESSAGE_NOT_TARGET" });
-    if (message.delivery_status === "acknowledged") return message;
-    if (!job || !["running", "waiting_human"].includes(String(job.status))) {
-      throw Object.assign(new Error("目标 Job 已非可确认状态"), { code: "HUMAN_MESSAGE_JOB_NOT_ACTIVE" });
-    }
-    const [attempt] = await tx`SELECT id FROM job_attempts WHERE job_id=${jobId} AND status='active' FOR UPDATE`;
-    if (!attempt) throw Object.assign(new Error("目标 Job 没有活动 Attempt"), { code: "HUMAN_MESSAGE_ATTEMPT_NOT_ACTIVE" });
-    if (message.delivery_status !== "injected") throw Object.assign(new Error("消息尚未注入，不能确认"), { code: "HUMAN_MESSAGE_NOT_INJECTED" });
-    const [eventSeq] = await tx`SELECT COALESCE(MAX(job_seq),0)+1 AS next FROM events WHERE job_id=${jobId}`;
-    await tx`INSERT INTO events ${tx({
-      job_id: jobId,
-      event_id: randomUUID(),
-      job_seq: Number(eventSeq.next),
-      type: "human_message_acknowledged",
-      payload_json: { message_id: messageId, summary: summary ?? null } as never,
-    })}`;
-    const [updated] = await tx`
-      UPDATE human_messages SET delivery_status='acknowledged', acknowledged_at=now(), ack_summary=${summary ?? null}, updated_at=now()
-      WHERE id=${messageId} RETURNING *`;
-    await tx`UPDATE canvas_nodes SET status='acknowledged', updated_at=now() WHERE id=${message.human_node_id}`;
-    return updated;
-  });
+  // 严格遵守 Canvas -> Job -> Attempt 锁序（#1772）：先只读查 canvas_id，事务内先锁 canvases 再锁 jobs/job_attempts，
+  // 避免先锁 jobs FOR UPDATE 再 UPDATE canvas_nodes 触发 canvases FOR UPDATE，与并发 traffic_evidence_records 外键 FOR KEY SHARE 形成 40P01 死锁环。
+  for (let pass = 0; pass < 3; pass += 1) {
+    const [hint] = await sql<{ canvas_id: string | null }[]>`SELECT canvas_id FROM jobs WHERE id=${jobId}`;
+    const hintCanvasId = hint?.canvas_id ? String(hint.canvas_id) : null;
+    let canvasChanged = false;
+    const result = await sql.begin(async (tx) => {
+      if (hintCanvasId) {
+        await tx`SELECT id FROM canvases WHERE id=${hintCanvasId} FOR NO KEY UPDATE`;
+      }
+      const [job] = await tx`SELECT id, status, canvas_id FROM jobs WHERE id=${jobId} FOR NO KEY UPDATE`;
+      const actualCanvasId = job?.canvas_id ? String(job.canvas_id) : null;
+      if (job && actualCanvasId !== hintCanvasId) {
+        canvasChanged = true;
+        return null;
+      }
+      const [message] = await tx`SELECT * FROM human_messages WHERE id=${messageId} FOR NO KEY UPDATE`;
+      if (!message || message.import_origin || String(message.target_job_id) !== jobId) throw Object.assign(new Error("消息不属于当前 Job"), { code: "HUMAN_MESSAGE_NOT_TARGET" });
+      if (message.delivery_status === "acknowledged") return message;
+      if (!job || !["running", "waiting_human"].includes(String(job.status))) {
+        throw Object.assign(new Error("目标 Job 已非可确认状态"), { code: "HUMAN_MESSAGE_JOB_NOT_ACTIVE" });
+      }
+      const [attempt] = await tx`SELECT id FROM job_attempts WHERE job_id=${jobId} AND status='active' FOR NO KEY UPDATE`;
+      if (!attempt) throw Object.assign(new Error("目标 Job 没有活动 Attempt"), { code: "HUMAN_MESSAGE_ATTEMPT_NOT_ACTIVE" });
+      if (message.delivery_status !== "injected") throw Object.assign(new Error("消息尚未注入，不能确认"), { code: "HUMAN_MESSAGE_NOT_INJECTED" });
+      const [eventSeq] = await tx`SELECT COALESCE(MAX(job_seq),0)+1 AS next FROM events WHERE job_id=${jobId}`;
+      await tx`INSERT INTO events ${tx({
+        job_id: jobId,
+        event_id: randomUUID(),
+        job_seq: Number(eventSeq.next),
+        type: "human_message_acknowledged",
+        payload_json: { message_id: messageId, summary: summary ?? null } as never,
+      })}`;
+      const [updated] = await tx`
+        UPDATE human_messages SET delivery_status='acknowledged', acknowledged_at=now(), ack_summary=${summary ?? null}, updated_at=now()
+        WHERE id=${messageId} RETURNING *`;
+      await tx`UPDATE canvas_nodes SET status='acknowledged', updated_at=now() WHERE id=${message.human_node_id}`;
+      return updated;
+    });
+    if (!canvasChanged && result) return result;
+  }
+  throw Object.assign(new Error("目标 Job 画布归属在确认期间发生变化，请重试"), { code: "HUMAN_MESSAGE_CANVAS_CHANGED" });
 }
 
 export const HUMAN_IGNORE_CONTINUE_HINT =
