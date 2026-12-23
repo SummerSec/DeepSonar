@@ -199,7 +199,7 @@ test("#1775 仅有分析、已有实测、证据冲突三类记录生成明确�
   const testedAssessment = assessFindingHandoffEvidence(runtimeTested);
   assert.equal(testedAssessment.posture, "runtime_tested");
   const testedMd = formatFindingHandoffSummary(runtimeTested);
-  assert.match(testedMd, /已有运行实测（已记录平台运行测试证据/);
+  assert.match(testedMd, /已有运行实测（验证追踪已记录运行测试证据/);
   assert.match(testedMd, /\[运行实测\] 支持结论 · 沙箱内使用租户 B 会话成功导出租户 A 数据/);
   assert.match(testedMd, /Verify Job `job-verify-1`/);
   assert.match(testedMd, /\*\*记录的目标修订版\*\*：`git:deadbeef1234`/);
@@ -298,4 +298,84 @@ test("#1775 详情链接与正文脱敏：剔除临时授权参数、凭据、�
     origin: "http://127.0.0.1:5173/projects/proj-alpha/findings?finding=151fc2c7&token=leakme",
   });
   assert.doesNotMatch(md, /secretTokenValue9999|temp999|leakme|RAW_TRANSCRIPT_DO_NOT_LEAK|PRIVATE_COMMENT_RAW_LOG_DO_NOT_LEAK|supersecret/);
+});
+
+test("#1775 区分未纳入验证追踪的测试来源 Fact，并排除不可读 Fact 避免前后矛盾", () => {
+  // 1) 不可读 test Fact 不得计入运行实测，且在缺口区明确提示不可读
+  const unreadableOnly = makeBaseDetail({
+    fact_evidence_trace: {
+      finding_id: "151fc2c7-5823-44d0-bb8b-3e2d059aa4ac",
+      subject_revision: "git:rev-unreadable",
+      used_fact_ids: ["fact-unreadable-1"],
+      facts: [
+        {
+          ref_id: "fact-unreadable-1",
+          ref_kind: "fact",
+          exists: true,
+          source: { job_id: "job-test-x", job_status: "succeeded", role: "test" },
+          subject_revision: "git:rev-unreadable",
+          readable: false,
+          error_code: "OBJECT_MISSING",
+          error_message: "artifact unreadable",
+          execution_assurance: "not_attested",
+          runtime_claim_structured: true,
+          retained_bytes_verified: false,
+        },
+      ],
+      replay: { kind: "evidence_integrity_check", ok: false, steps: [], blockers: ["artifact_missing"] },
+    },
+    trace: {
+      ...makeBaseDetail().trace,
+      evidence: { review: [], test: [] },
+      gaps: ["missing_test"],
+    },
+  });
+  const unreadableAssessment = assessFindingHandoffEvidence(unreadableOnly);
+  assert.equal(unreadableAssessment.posture, "analysis_only");
+  assert.equal(unreadableAssessment.hasQualifiedTraceTest, false);
+  assert.equal(unreadableAssessment.hasTestSourcedFact, false);
+  const unreadableMd = formatFindingHandoffSummary(unreadableOnly);
+  assert.match(unreadableMd, /仅有源码\/静态分析/);
+  assert.match(unreadableMd, /存在 1 条引用证据不可读或缺失/);
+  assert.doesNotMatch(unreadableMd, /已有运行实测/);
+
+  // 2) 存在且可读的 test Fact，但 trace.evidence.test 为空且 gaps 含 missing_test：
+  //    明确区分「测试来源 Fact」与「验证追踪尚无合格运行实测记录」，绝不同时写出「已有运行实测」与「缺少运行实测证据」
+  const factWithoutTraceTest = makeBaseDetail({
+    fact_evidence_trace: {
+      finding_id: "151fc2c7-5823-44d0-bb8b-3e2d059aa4ac",
+      subject_revision: "git:rev-fact-1",
+      used_fact_ids: ["fact-test-readable-1"],
+      facts: [
+        {
+          ref_id: "fact-test-readable-1",
+          ref_kind: "fact",
+          exists: true,
+          source: { job_id: "job-test-1", job_status: "succeeded", role: "test" },
+          subject_revision: "git:rev-fact-1",
+          readable: true,
+          error_code: null,
+          error_message: null,
+          execution_assurance: "not_attested",
+          runtime_claim_structured: true,
+          retained_bytes_verified: true,
+        },
+      ],
+      replay: { kind: "evidence_integrity_check", ok: true, steps: [], blockers: [] },
+    },
+    trace: {
+      ...makeBaseDetail().trace,
+      evidence: { review: [], test: [] },
+      gaps: ["missing_test"],
+    },
+  });
+  const factOnlyAssessment = assessFindingHandoffEvidence(factWithoutTraceTest);
+  assert.equal(factOnlyAssessment.posture, "test_fact_unqualified");
+  assert.equal(factOnlyAssessment.hasQualifiedTraceTest, false);
+  assert.equal(factOnlyAssessment.hasTestSourcedFact, true);
+  const factOnlyMd = formatFindingHandoffSummary(factWithoutTraceTest);
+  assert.match(factOnlyMd, /仅见测试来源 Fact（验证追踪尚无合格运行实测记录/);
+  assert.match(factOnlyMd, /\[测试来源 Fact（未纳入验证追踪）\] `fact-test-readable-1`/);
+  assert.match(factOnlyMd, /验证追踪尚无合格运行实测记录（仅见测试来源 Fact，尚未纳入验证追踪）/);
+  assert.doesNotMatch(factOnlyMd, /已有运行实测（/);
 });

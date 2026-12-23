@@ -188,6 +188,32 @@ test("#1775 FindingDetailPanel 一键复制交接摘要、保留原复制 ID，�
     // 4) 切换 Finding 后自动收起旧降级区，防止误复制旧记录
     await render(findingIdB);
     assert.equal(dom.window.document.querySelector('[data-testid="finding-handoff-fallback"]'), null);
+
+    // 5) 异步剪贴板写入在途期间切换 Finding：旧 Promise 失败或成功均不得把旧 Finding 降级文本写回当前面板
+    let rejectPendingWrite!: (reason?: unknown) => void;
+    Object.defineProperty(dom.window.navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: () => new Promise<void>((_resolve, reject) => {
+          rejectPendingWrite = reject;
+        }),
+      },
+    });
+    const handoffBtnB = dom.window.document.querySelector('button[aria-label="复制交接摘要"]') as HTMLButtonElement | null;
+    assert.ok(handoffBtnB);
+    await act(async () => {
+      handoffBtnB.click();
+    });
+    await render(findingIdA);
+    await act(async () => {
+      rejectPendingWrite(new Error("late rejection from previous finding"));
+      await Promise.resolve();
+    });
+    assert.equal(
+      dom.window.document.querySelector('[data-testid="finding-handoff-fallback"]'),
+      null,
+      "切换 Finding 后旧剪贴板 Promise 拒绝不得污染当前面板",
+    );
   } finally {
     await act(async () => root.unmount());
     dom.window.close();

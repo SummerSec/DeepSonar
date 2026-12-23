@@ -61,11 +61,13 @@ const MAX_EVIDENCE_ITEMS = 5;
 const MAX_REF_IDS = 6;
 const MAX_ENV_FIELD_CHARS = 120;
 
-export type FindingHandoffEvidencePosture = "analysis_only" | "runtime_tested" | "conflicting";
+export type FindingHandoffEvidencePosture = "analysis_only" | "test_fact_unqualified" | "runtime_tested" | "conflicting";
 
 export interface FindingHandoffAssessment {
   posture: FindingHandoffEvidencePosture;
   postureLabel: string;
+  hasQualifiedTraceTest: boolean;
+  hasTestSourcedFact: boolean;
   hasRuntimeTest: boolean;
   hasAnalysisEvidence: boolean;
   conflictReasons: string[];
@@ -187,7 +189,7 @@ function pickLatestRound(rounds: FindingTraceRound[]): FindingTraceRound | null 
 function collectRuntimeFacts(detail: FindingDetail): FindingFactEvidenceTraceItem[] {
   const facts = detail.fact_evidence_trace?.facts ?? [];
   return facts.filter(
-    (fact) => fact.exists && (fact.runtime_claim_structured || fact.source?.role === "test"),
+    (fact) => fact.exists && fact.readable !== false && (fact.runtime_claim_structured || fact.source?.role === "test"),
   );
 }
 
@@ -266,7 +268,9 @@ export function assessFindingHandoffEvidence(detail: FindingDetail): FindingHand
   const controlChecks = extractFindingControlCheckEntries(detail);
   const vulnology = projectFindingVulnology(detail);
 
-  const hasRuntimeTest = testItems.length > 0 || runtimeFacts.length > 0;
+  const hasQualifiedTraceTest = testItems.length > 0;
+  const hasTestSourcedFact = runtimeFacts.length > 0;
+  const hasRuntimeTest = hasQualifiedTraceTest;
   const hasAnalysisEvidence =
     reviewItems.length > 0
     || Boolean(trace?.source?.job_id)
@@ -316,15 +320,30 @@ export function assessFindingHandoffEvidence(detail: FindingDetail): FindingHand
     return {
       posture: "conflicting",
       postureLabel: "证据冲突（存在矛盾或分歧记录，需先核对再定论）",
+      hasQualifiedTraceTest,
+      hasTestSourcedFact,
       hasRuntimeTest,
       hasAnalysisEvidence,
       conflictReasons,
     };
   }
-  if (hasRuntimeTest) {
+  if (hasQualifiedTraceTest) {
     return {
       posture: "runtime_tested",
-      postureLabel: "已有运行实测（已记录平台运行测试证据；不代表目标本地设备已复现）",
+      postureLabel: "已有运行实测（验证追踪已记录运行测试证据；不代表目标本地设备已复现）",
+      hasQualifiedTraceTest,
+      hasTestSourcedFact,
+      hasRuntimeTest,
+      hasAnalysisEvidence,
+      conflictReasons,
+    };
+  }
+  if (hasTestSourcedFact) {
+    return {
+      posture: "test_fact_unqualified",
+      postureLabel: "仅见测试来源 Fact（验证追踪尚无合格运行实测记录，需核对或补测；不代表目标本地设备已复现）",
+      hasQualifiedTraceTest,
+      hasTestSourcedFact,
       hasRuntimeTest,
       hasAnalysisEvidence,
       conflictReasons,
@@ -333,6 +352,8 @@ export function assessFindingHandoffEvidence(detail: FindingDetail): FindingHand
   return {
     posture: "analysis_only",
     postureLabel: "仅有源码/静态分析（无平台运行实测记录，勿当作目标环境实测结果）",
+    hasQualifiedTraceTest,
+    hasTestSourcedFact,
     hasRuntimeTest,
     hasAnalysisEvidence,
     conflictReasons,
@@ -434,18 +455,26 @@ export function formatFindingHandoffSummary(
     lines.push("- **源码/静态分析与复核证据**：仅见来源分析记录，尚无独立复核证据");
   }
 
-  if (testItems.length > 0 || runtimeFacts.length > 0) {
-    const totalRuntime = testItems.length + runtimeFacts.filter(
-      (fact) => !testItems.some((item) => item.node_id === fact.ref_id),
-    ).length;
-    lines.push(`- **运行实测证据**（已记录 ${totalRuntime} 条）：`);
+  const unlinkedRuntimeFacts = runtimeFacts.filter(
+    (fact) => !testItems.some((item) => item.node_id === fact.ref_id),
+  );
+  if (testItems.length > 0) {
+    lines.push(`- **验证追踪运行实测证据**（已纳入验证追踪 ${testItems.length} 条${unlinkedRuntimeFacts.length > 0 ? `，另见可读测试来源 Fact ${unlinkedRuntimeFacts.length} 条` : ""}）：`);
     lines.push(...formatEvidenceList("运行实测", testItems));
-    for (const fact of runtimeFacts.slice(0, MAX_EVIDENCE_ITEMS)) {
-      if (testItems.some((item) => item.node_id === fact.ref_id)) continue;
+    for (const fact of unlinkedRuntimeFacts.slice(0, MAX_EVIDENCE_ITEMS)) {
       const jobPart = fact.source.job_id ? `Job \`${fact.source.job_id}\`` : "Job 未记录";
       const revPart = fact.subject_revision ? `，修订版 \`${sanitizeHandoffText(fact.subject_revision, 64)}\`` : "";
       lines.push(
-        `  - [运行实测 Fact] \`${fact.ref_id}\`（${jobPart}${revPart}；执行未经宿主认证 not_attested）`,
+        `  - [测试来源 Fact] \`${fact.ref_id}\`（${jobPart}${revPart}；执行未经宿主认证 not_attested）`,
+      );
+    }
+  } else if (unlinkedRuntimeFacts.length > 0) {
+    lines.push(`- **运行实测证据**：验证追踪尚无合格运行实测记录；另见 ${unlinkedRuntimeFacts.length} 条可读测试来源 Fact（未纳入验证追踪）：`);
+    for (const fact of unlinkedRuntimeFacts.slice(0, MAX_EVIDENCE_ITEMS)) {
+      const jobPart = fact.source.job_id ? `Job \`${fact.source.job_id}\`` : "Job 未记录";
+      const revPart = fact.subject_revision ? `，修订版 \`${sanitizeHandoffText(fact.subject_revision, 64)}\`` : "";
+      lines.push(
+        `  - [测试来源 Fact（未纳入验证追踪）] \`${fact.ref_id}\`（${jobPart}${revPart}；执行未经宿主认证 not_attested）`,
       );
     }
   } else {
@@ -479,6 +508,10 @@ export function formatFindingHandoffSummary(
   const gapSet = new Set<string>();
   for (const gap of trace?.gaps ?? []) {
     if (gap === "unresolved_conflict") continue;
+    if (gap === "missing_test" && !assessment.hasQualifiedTraceTest && assessment.hasTestSourcedFact) {
+      gapSet.add("验证追踪尚无合格运行实测记录（仅见测试来源 Fact，尚未纳入验证追踪）");
+      continue;
+    }
     gapSet.add(FINDING_TRACE_GAP_LABELS[gap] ?? sanitizeHandoffText(gap, 120));
   }
   if (latestRound?.missing?.length) {
@@ -497,8 +530,16 @@ export function formatFindingHandoffSummary(
   if (unreadableFacts.length > 0) {
     gapSet.add(`存在 ${unreadableFacts.length} 条引用证据不可读或缺失，需回原记录核实`);
   }
-  if (!assessment.hasRuntimeTest && !gapSet.has(FINDING_TRACE_GAP_LABELS.missing_test)) {
-    gapSet.add("缺少目标环境运行实测证据");
+  if (
+    !assessment.hasQualifiedTraceTest
+    && !gapSet.has(FINDING_TRACE_GAP_LABELS.missing_test)
+    && !gapSet.has("验证追踪尚无合格运行实测记录（仅见测试来源 Fact，尚未纳入验证追踪）")
+  ) {
+    gapSet.add(
+      assessment.hasTestSourcedFact
+        ? "验证追踪尚无合格运行实测记录（仅见测试来源 Fact，尚未纳入验证追踪）"
+        : "缺少目标环境运行实测证据",
+    );
   }
 
   const gapList = [...gapSet];

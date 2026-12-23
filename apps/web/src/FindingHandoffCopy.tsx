@@ -16,8 +16,12 @@ export function FindingHandoffCopy({
 }) {
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeFindingIdRef = useRef(detail.finding.id);
+  const copySeqRef = useRef(0);
+  activeFindingIdRef.current = detail.finding.id;
 
   useEffect(() => {
+    copySeqRef.current += 1;
     setCopied(false);
     if (timer.current !== null) {
       clearTimeout(timer.current);
@@ -26,20 +30,25 @@ export function FindingHandoffCopy({
   }, [detail.finding.id]);
 
   useEffect(() => () => {
+    copySeqRef.current += 1;
     if (timer.current !== null) clearTimeout(timer.current);
   }, []);
 
   const copy = async () => {
+    const targetFindingId = detail.finding.id;
+    const seq = ++copySeqRef.current;
     const origin = typeof window !== "undefined" ? window.location.origin : null;
     const markdown = formatFindingHandoffSummary(detail, { origin });
     try {
       await writeClipboard(markdown);
+      if (seq !== copySeqRef.current || activeFindingIdRef.current !== targetFindingId) return;
       setCopied(true);
       onFallbackText(null);
       onResult("已复制交接摘要");
       if (timer.current !== null) clearTimeout(timer.current);
       timer.current = setTimeout(() => setCopied(false), 1600);
     } catch {
+      if (seq !== copySeqRef.current || activeFindingIdRef.current !== targetFindingId) return;
       setCopied(false);
       onFallbackText(markdown);
       onResult("无法自动写入剪贴板，请在下方手动选择并复制交接摘要");
