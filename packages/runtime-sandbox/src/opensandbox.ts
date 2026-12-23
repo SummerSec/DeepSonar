@@ -872,8 +872,6 @@ export interface OpenSandboxRunnerOptions {
   }) => Promise<SidecarTrafficAuditInjectResult>;
   /** 可选洁净预热沙箱池（严格一次性消费，绝不复用脏容器）。 */
   warmPool?: CleanSandboxPool;
-  /** 预热孤儿清理失败回调（无活池实例时同样上报，绝不吞错）。 */
-  onWarmPoolCleanupFailure?: (sandboxId: string, error: unknown) => void;
 }
 
 export async function inspectPreparedSharedAssetsVolume(
@@ -969,8 +967,9 @@ export class OpenSandboxRunner implements SandboxRunner {
             attemptId: input.attemptId,
           });
         }
-        this.options.warmPool?.completeHandoff(warmSession.id);
-        warmSessionIdForHandoff = undefined;
+        // 不在此处提前调用 completeHandoff：rebindLease 后仍需执行 tool-manifest / 手册校验与网关绑定，
+        // 在 provision() 返回给 dispatcher 落库 jobs.sandbox_id 前统一由 finally 块释放移交保护，
+        // 避免 Reaper 泳道 5 在途扫描误杀正在准备的真实任务沙箱。
       } else {
         const createCold = async (): Promise<OpenSandboxSession> => {
           const pending = this.client.create(mapOpenSandboxCreateInput(resolvedInput));

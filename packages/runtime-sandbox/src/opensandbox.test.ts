@@ -1871,3 +1871,72 @@ test("OpenSandboxRunner 命中洁净预热池时跳过 create、改绑租约并�
   }
   assert.ok(destroyed.length >= 0);
 });
+
+test("OpenSandboxRunner 在 rebindLease 后至 provision 返回前的窗口内保留移交保护，防止 cleanupWarmPoolOrphans 误杀", async () => {
+  const manifestBody = JSON.stringify({ contract: "deepsonar.runtime/v1" });
+  const warmSession = fakeSession("sbx-warm-handoff");
+  const origWarmRun = warmSession.run.bind(warmSession);
+  let releaseManifest!: () => void;
+  const manifestGate = new Promise<void>((resolve) => { releaseManifest = resolve; });
+  let enteredManifest!: () => void;
+  const manifestEntered = new Promise<void>((resolve) => { enteredManifest = resolve; });
+  warmSession.run = async (cmd, opts) => {
+    if (cmd.includes("tool-manifest.json") && cmd.includes("cat ")) {
+      warmSession.commands.push(cmd);
+      enteredManifest();
+      await manifestGate;
+      return { exitCode: 0, stdout: manifestBody, stderr: "" };
+    }
+    return origWarmRun(cmd, opts);
+  };
+  let createCount = 0;
+  const destroyed: string[] = [];
+  const client: OpenSandboxClient = {
+    async create() {
+      createCount += 1;
+      return createCount === 1 ? warmSession : fakeSession(`sbx-warm-refill-${createCount}`);
+    },
+    async connect() { return undefined; },
+    async list() {
+      return [{
+        resourceId: warmSession.id,
+        jobId: "warm-pool",
+        attemptId: "warm-test-1",
+        state: "running",
+      }];
+    },
+    async destroy(id) { destroyed.push(id); },
+    async rebindLease() {},
+  };
+  const pool = new CleanSandboxPool(client, { maxSizePerBucket: 1, sweepIntervalMs: 0 });
+  const runner = new OpenSandboxRunner(client, undefined, { warmPool: pool });
+  try {
+    const req = {
+      jobId: "11111111-1111-4111-8111-111111111111",
+      attemptId: "22222222-2222-4222-8222-222222222222",
+      image: "img@sha256:" + "a".repeat(64),
+      network: "egress" as const,
+      limits,
+      expectedContract: "deepsonar.runtime/v1",
+      env: { DEEPSONAR_ALLOW_EGRESS: "1", DEEPSONAR_JOB_ID: "11111111-1111-4111-8111-111111111111" },
+    };
+    await pool.warm(req, 1);
+    assert.equal(createCount, 1);
+
+    const provisionPromise = runner.provision(req);
+    await manifestEntered;
+    // rebindLease 已结束，但 provision 仍在做 tool-manifest 校验、jobs.sandbox_id 尚未落库：
+    // 此时 Reaper 即使传入空 activeSandboxIds，也必须因移交保护跳过该在途沙箱。
+    assert.ok(pool.listProtectedLeaseHandles().sandboxIds.includes("sbx-warm-handoff"));
+    const sweepDuringHandoff = await runner.cleanupWarmPoolOrphans(new Set());
+    assert.deepEqual(sweepDuringHandoff, { removed: 0, failed: 0 });
+    assert.deepEqual(destroyed, []);
+
+    releaseManifest();
+    const handle = await provisionPromise;
+    assert.equal(handle.sandboxId, "sbx-warm-handoff");
+    assert.equal(pool.listProtectedLeaseHandles().sandboxIds.includes("sbx-warm-handoff"), false);
+  } finally {
+    await runner.close();
+  }
+});
