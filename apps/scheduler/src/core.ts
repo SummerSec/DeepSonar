@@ -32,6 +32,7 @@ import {
 } from "./runtime-knobs.js";
 import { isProviderKnown, providerConcurrencyLimits } from "./credentials.js";
 import { sql } from "./db.js";
+import { withCanvasLock } from "./db-locks.js";
 import { scrubPostgresText } from "./domains/event-ingestion/pg-text-safety.js";
 import { inc } from "./metrics.js";
 import { withOperationConflictRetry } from "./db-conflict-retry.js";
@@ -1744,8 +1745,9 @@ export async function drainNonGateVerifies(
   waitSeverities: string[],
 ): Promise<{ cancelled: number }> {
   const gate = waitSeverities.map((s) => s.toLowerCase());
-  // 取消也是终态：状态更新与终态归档同事务，避免出现「已取消但没有归档」。
-  const rows = await db.begin(async (tx) => {
+  // Canvas-first 锁序 + 原子事务：先锁 canvases，再在同事务内完成 jobs 取消、
+  // 终态归档、令牌撤销以及 canvas_nodes / findings 状态回退，避免锁序倒置死锁与崩溃半写。
+  const cancelledCount = await withCanvasLock(db, canvasId, async (tx) => {
     const cancelled = await tx`
       UPDATE jobs j SET status = 'cancelled', finished_at = now(),
         error = 'drain-priority: 非门控 severity，人工清理'
@@ -1757,28 +1759,27 @@ export async function drainNonGateVerifies(
         AND NOT (lower(f.severity) = ANY(${gate}))
       RETURNING j.id, j.finding_id`;
     for (const row of cancelled) {
-      const owner = tx as unknown as typeof sql;
-      await archiveTerminalSnapshot(owner, String(row.id));
-      await revokeJobTokensInTransaction(owner, String(row.id), "drain-priority");
-      await revokeJobCapabilityTokens(String(row.id), "drain-priority", owner);
+      const jobId = String(row.id);
+      await archiveTerminalSnapshot(tx, jobId);
+      await revokeJobTokensInTransaction(tx, jobId, "drain-priority");
+      await revokeJobCapabilityTokens(jobId, "drain-priority", tx);
+      await tx`
+        UPDATE canvas_nodes SET status = 'cancelled', updated_at = now()
+        WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent"]})`;
+      if (row.finding_id) {
+        const findingId = String(row.finding_id);
+        await tx`
+          UPDATE findings SET verify_status = 'pending' WHERE id = ${findingId}
+            AND verify_status = 'verifying'`;
+        await tx`
+          UPDATE canvas_nodes n SET status = 'open', updated_at = now()
+          FROM findings f
+          WHERE f.id = ${findingId} AND n.id = f.node_id AND n.status = 'verifying'`;
+      }
     }
-    return cancelled;
+    return cancelled.length;
   });
-  for (const row of rows) {
-    await db`
-      UPDATE canvas_nodes SET status = 'cancelled', updated_at = now()
-      WHERE job_id = ${row.id as string} AND node_type = ANY(${["job", "intent"]})`;
-    if (row.finding_id) {
-      await db`
-        UPDATE findings SET verify_status = 'pending' WHERE id = ${row.finding_id as string}
-          AND verify_status = 'verifying'`;
-      await db`
-        UPDATE canvas_nodes n SET status = 'open', updated_at = now()
-        FROM findings f
-        WHERE f.id = ${row.finding_id as string} AND n.id = f.node_id AND n.status = 'verifying'`;
-    }
-  }
-  return { cancelled: rows.length };
+  return { cancelled: cancelledCount ?? 0 };
 }
 
 // ---------- RoleConfig 安全校验（§7.2/§7.3） ----------
