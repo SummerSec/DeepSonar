@@ -11,13 +11,18 @@ import {
   bindGatewayProxyToOpenSandboxNetwork,
   createSdkOpenSandboxClient,
   readOpenSandboxPin,
+  resolveWarmPoolMaxTotalSize,
   type OpenSandboxClient,
   type SandboxRunner,
   type SharedAssetsVolumeManager,
   type WorkspaceSnapshotVolumeManager,
 } from "@deepsonar/runtime-sandbox";
 import { config } from "./config.js";
-import { createWorkerPlaneOpenSandboxClient, registerWarmPoolSandboxIdsProvider } from "./domains/worker-nodes/index.js";
+import {
+  createWorkerPlaneOpenSandboxClient,
+  registerWarmPoolImageInvalidator,
+  registerWarmPoolLeaseProtectionProvider,
+} from "./domains/worker-nodes/index.js";
 import { inc } from "./metrics.js";
 import { registerSharedAssetDeliveryRuntime } from "./domains/platform-api/registry.js";
 import { createVolumeManagerDeliveryRuntime } from "./shared-asset-request-control.js";
@@ -59,24 +64,39 @@ async function createRealRunner(): Promise<SandboxRunner> {
         pin,
       }),
     });
-  const warmPool = config.runtime.openSandbox.warmPoolSize > 0
+  const maxTotalWarm = config.runtime.openSandbox.kubernetes
+    ? config.runtime.openSandbox.warmPoolSize * 2
+    : resolveWarmPoolMaxTotalSize({
+      requestedPerBucket: config.runtime.openSandbox.warmPoolSize,
+      workerMaxSandboxes: config.runtime.workerNodes.maxSandboxes,
+    });
+  const onWarmPoolCleanupFailure = (sandboxId: string, error: unknown) => {
+    inc("deepsonar_sandbox_cleanup_failed_total");
+    console.warn(`[runtime] warm-pool 沙箱清理失败 sandbox=${sandboxId}:`, error instanceof Error ? error.message : error);
+  };
+  const warmPool = config.runtime.openSandbox.warmPoolSize > 0 && maxTotalWarm > 0
     ? new CleanSandboxPool(client, {
-      maxSizePerBucket: config.runtime.openSandbox.warmPoolSize,
+      maxSizePerBucket: Math.min(config.runtime.openSandbox.warmPoolSize, maxTotalWarm),
+      maxTotalSize: maxTotalWarm,
       idleTtlMs: config.runtime.openSandbox.warmPoolIdleTtlSec * 1000,
       onEvent: (result) => inc("deepsonar_sandbox_warm_pool_events_total", { result }),
+      onCleanupFailure: onWarmPoolCleanupFailure,
     })
     : undefined;
   if (warmPool) {
-    registerWarmPoolSandboxIdsProvider(() => warmPool.listIdleSandboxIds());
+    registerWarmPoolLeaseProtectionProvider(() => warmPool.listProtectedLeaseHandles());
   }
-  return new OpenSandboxRunner(client, {
+  const realRunner = new OpenSandboxRunner(client, {
     bind: config.runtime.openSandbox.kubernetes
       ? bindGatewayProxyToKubernetesService
       : bindGatewayProxyToOpenSandboxNetwork,
   }, {
     kubernetesResources: config.runtime.openSandbox.kubernetes,
+    onWarmPoolCleanupFailure,
     ...(warmPool ? { warmPool } : {}),
   });
+  registerWarmPoolImageInvalidator((imageRef) => realRunner.invalidateWarmPoolImage(imageRef));
+  return realRunner;
 }
 
 /**

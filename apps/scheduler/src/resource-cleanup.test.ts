@@ -280,3 +280,26 @@ test("#1489 orphan volume metrics separate DB-verified reclaimable, untracked, a
   assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_untracked_age_seconds"), 172_800);
   assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_conflict_age_seconds"), 86_400);
 });
+
+test("desired-state cleanup integrates warm-pool orphan sweep and surfaces failures without swallowing", async () => {
+  resetResourceCleanupStateForTests();
+  const okResult = await cleanupManagedResourcesOnce(dependencies({
+    loadActiveResources: async () => [],
+    listContainers: async () => [],
+    listVolumes: async () => [],
+    cleanupWarmPoolOrphans: async () => ({ removed: 2, failed: 1 }),
+  }));
+  assert.equal(okResult.removedContainers, 2);
+  assert.equal(okResult.residualContainers, 1);
+  assert.equal(okResult.failures, 1);
+
+  const errResult = await cleanupManagedResourcesOnce(dependencies({
+    loadActiveResources: async () => [],
+    listContainers: async () => [],
+    listVolumes: async () => [],
+    cleanupWarmPoolOrphans: async () => { throw new Error("warm-pool list failed"); },
+  }));
+  assert.equal(errResult.removedContainers, 0);
+  assert.equal(errResult.residualContainers, 1);
+  assert.equal(errResult.failures, 1);
+});

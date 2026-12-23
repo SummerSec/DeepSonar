@@ -8,6 +8,7 @@ import { projectCredentialMetadata } from "../../credentials.js";
 import { sql } from "../../db.js";
 import { createSqlJobLifecycleApplication } from "../job-lifecycle/index.js";
 import { runner } from "../../runtime.js";
+import { invalidateWarmPoolImageRef } from "../worker-nodes/index.js";
 import { activateRuntimeImageConfiguration } from "../../runtime-image-config-activation.js";
 import {
   applyUploadedRuntimeCatalog,
@@ -936,6 +937,21 @@ export function registerRuntimeImageRoutes(app: FastifyInstance): void {
         revoked_at = ${body.status === "revoked" ? now : before.revoked_at}
       WHERE id = ${id} RETURNING *`;
 
+    if (body.status !== "trusted") {
+      const targetRef = typeof before.resolved_ref === "string" && before.resolved_ref.trim()
+        ? before.resolved_ref.trim()
+        : typeof before.digest === "string" && before.digest.trim()
+          ? before.digest.trim()
+          : "";
+      if (targetRef) {
+        await invalidateWarmPoolImageRef(targetRef).catch((error) => {
+          console.warn(
+            `[runtime-image] 失效预热池旧镜像失败 ref=${targetRef}:`,
+            error instanceof Error ? error.message : error,
+          );
+        });
+      }
+    }
     if (body.status === "revoked") {
       const affected = await createSqlJobLifecycleApplication().cancelJobsForRuntimeImageVersion(
         id,

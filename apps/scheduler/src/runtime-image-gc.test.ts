@@ -8,6 +8,7 @@ import {
   runtimeImageGcSummaryLevel,
   type RuntimeImageGcVersion,
 } from "./runtime-image-gc.js";
+import { registerWarmPoolImageInvalidator } from "./domains/worker-nodes/index.js";
 
 const digest = (character: string) => `sha256:${character.repeat(64)}`;
 const version = (
@@ -327,4 +328,28 @@ test("#725 summary: 仅 alreadyAbsent 降为 debug，真实失败为 warn", () =
     formatRuntimeImageGcSummary({ ...base, deleted: 1, alreadyAbsent: 2 }),
     "candidates=3 deleted=1 alreadyAbsent=2 retainedInUse=0 failed=0 unsafeRef=0",
   );
+});
+
+test("runtime image GC invalidates candidate refs in warm pool before checking ancestor containers", async () => {
+  const candidate = version("c-warm", "base", "2026-08-01T00:00:00Z");
+  const events: string[] = [];
+  registerWarmPoolImageInvalidator(async (ref) => {
+    events.push(`invalidate:${ref}`);
+    return 1;
+  });
+  try {
+    const result = await executeRuntimeImageGcPlan(
+      { protectedVersionIds: new Set(), candidates: [candidate] },
+      async (...args) => {
+        events.push(`docker:${args[0]}`);
+        return "";
+      },
+    );
+    assert.equal(result.deleted, 1);
+    assert.equal(events[0], `invalidate:${candidate.refs[0]}`);
+    assert.equal(events[1], "docker:ps");
+    assert.equal(events[2], "docker:image");
+  } finally {
+    registerWarmPoolImageInvalidator(null);
+  }
 });

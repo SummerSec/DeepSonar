@@ -524,11 +524,48 @@ export async function rebindSandboxLease(input: {
   }
 }
 
-let warmPoolSandboxIdsProvider: () => readonly string[] = () => [];
+export interface WarmPoolProtectedLeaseState {
+  readonly sandboxIds: readonly string[];
+  readonly inflightAttemptIds: readonly string[];
+}
 
-/** 注册当前进程预热池空闲容器 ID 提供者，避免运行期孤儿租约清理误删活池租约。 */
-export function registerWarmPoolSandboxIdsProvider(provider: () => readonly string[]): void {
-  warmPoolSandboxIdsProvider = provider;
+let warmPoolLeaseProtectionProvider: () => WarmPoolProtectedLeaseState = () => ({
+  sandboxIds: [],
+  inflightAttemptIds: [],
+});
+
+/** 注册当前进程预热池受保护租约句柄提供者（空闲容器 + 移交在途 + 补池在途 attempt_id）。 */
+export function registerWarmPoolLeaseProtectionProvider(
+  provider: () => WarmPoolProtectedLeaseState,
+): void {
+  warmPoolLeaseProtectionProvider = provider;
+}
+
+let warmPoolImageInvalidator: ((imageRefOrDigest: string) => Promise<number>) | null = null;
+
+/** 注册预热池镜像失效回调，供镜像刷新、降级、撤销与 GC 路径即时清退旧镜像桶。 */
+export function registerWarmPoolImageInvalidator(
+  invalidator: ((imageRefOrDigest: string) => Promise<number>) | null,
+): void {
+  warmPoolImageInvalidator = invalidator;
+}
+
+/** 触发已注册的预热池镜像失效逻辑（未启用预热池时返回 0）。 */
+export async function invalidateWarmPoolImageRef(imageRefOrDigest: string): Promise<number> {
+  const target = imageRefOrDigest.trim();
+  if (!target || !warmPoolImageInvalidator) return 0;
+  return warmPoolImageInvalidator(target);
+}
+
+/** 纯逻辑判定一条 warm-pool 租约行是否处于当前活池保护范围内（供单测与巡检对齐）。 */
+export function isWarmPoolLeaseProtected(
+  lease: { jobId: string | null; sandboxId: string; attemptId: string | null },
+  protectedState: WarmPoolProtectedLeaseState = warmPoolLeaseProtectionProvider(),
+): boolean {
+  if (lease.jobId !== "warm-pool") return false;
+  if (protectedState.sandboxIds.includes(lease.sandboxId)) return true;
+  if (lease.attemptId && protectedState.inflightAttemptIds.includes(lease.attemptId)) return true;
+  return false;
 }
 
 export async function releaseSandboxLease(sandboxId: string): Promise<void> {
@@ -780,7 +817,9 @@ export async function releaseWorkerHealthProbe(workerId: string, round: WorkerHe
  * (or a pre-#431 leak) permanently pin worker capacity.
  */
 export async function releaseOrphanSandboxLeases(): Promise<number> {
-  const liveWarmIds = [...warmPoolSandboxIdsProvider()];
+  const protectedWarm = warmPoolLeaseProtectionProvider();
+  const liveWarmIds = [...protectedWarm.sandboxIds];
+  const inflightWarmAttemptIds = [...protectedWarm.inflightAttemptIds];
   const rows = await sql<{ sandbox_id: string; worker_id: string }[]>`
     DELETE FROM worker_sandbox_leases l
      WHERE NOT EXISTS (SELECT 1 FROM job_attempt_effects e
@@ -788,7 +827,13 @@ export async function releaseOrphanSandboxLeases(): Promise<number> {
          AND e.attempt_id::text=l.attempt_id AND e.job_id::text=l.job_id
          AND jsonb_array_length(COALESCE(e.intent_json->'host_process_audits','[]'::jsonb))>0
          AND COALESCE(e.intent_json->'host_cleanup'->>'state','pending')='pending')
-     AND NOT (l.job_id = 'warm-pool' AND l.sandbox_id = ANY(${liveWarmIds}))
+     AND NOT (
+       l.job_id = 'warm-pool'
+       AND (
+         l.sandbox_id = ANY(${liveWarmIds})
+         OR (l.attempt_id IS NOT NULL AND l.attempt_id = ANY(${inflightWarmAttemptIds}))
+       )
+     )
      AND NOT EXISTS (
        SELECT 1 FROM jobs j
         WHERE j.status = ANY(${SANDBOX_LEASE_HOLDING_JOB_STATUSES as unknown as string[]})
