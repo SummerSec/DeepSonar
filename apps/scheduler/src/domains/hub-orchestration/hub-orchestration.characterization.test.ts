@@ -716,3 +716,84 @@ test("#1771 maybeTriggerHub 在 completionRecovery 唤醒时不被被动 waiting
   assert.equal(patchedConvergence, 0);
   assert.equal(reachedSnapshotResolution, true);
 });
+
+test("hasActiveRunnableJobs 在 idleWake 路径排除在飞 report Job，避免报告阻塞画布收敛唤醒", async () => {
+  for (const jobId of ["worker-job-1", undefined] as const) {
+    const runnableQueries: string[] = [];
+    const continued = new Error("idleWake passed hasActiveRunnableJobs");
+    let hasNonReportRunnable = false;
+
+    const run = async (activeJobs: Array<{ id: string; type: string; status: string }>) => {
+      runnableQueries.length = 0;
+      const query = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join("?").replace(/\s+/gu, " ").trim();
+        if (text.startsWith("SELECT status FROM canvas_nodes")) return [{ status: "running" }];
+        if (text.startsWith("SELECT target_json FROM canvases")) return [{ target_json: {} }];
+        if (text.startsWith("SELECT 1 FROM jobs WHERE canvas_id = ? AND type = 'hub_reason'")) {
+          return [];
+        }
+        if (text.startsWith("SELECT 1 FROM jobs WHERE canvas_id = ?")) {
+          runnableQueries.push(text);
+          const excludeId = text.includes("AND id <> ?") ? String(values[1]) : null;
+          const excludesReport = text.includes("AND type <> 'report'");
+          const matched = activeJobs.filter(
+            (item) =>
+              (!excludeId || item.id !== excludeId) &&
+              (!excludesReport || item.type !== "report") &&
+              ["pending", "claimed", "provisioning", "running", "waiting_human"].includes(item.status),
+          );
+          hasNonReportRunnable = matched.length > 0;
+          return matched.length > 0 ? [{ "?column?": 1 }] : [];
+        }
+        throw continued;
+      };
+      const tx = Object.assign(query, { json: (value: unknown) => value }) as unknown as HubOrchestrationTransaction;
+      const app = createHubOrchestrationApplication(tx, {
+        rulesForProject: async () => ({
+          minVerifySeverity: "high",
+          auditTimeoutSec: 60,
+          hubEnabled: true,
+          maxHubRounds: 3,
+        }),
+        lockCanvasForConvergence: async () => true,
+        readCanvasConvergence: async () => ({ hub_paused: false, auto_stopped: false }),
+        patchCanvasConvergence: async () => ({ hub_paused: false, auto_stopped: false }),
+        careSeverities: () => ["critical", "high"],
+        resolveAgentSnapshotForJob: async () => {
+          throw continued;
+        },
+        recordJobSharedAssets: async () => {},
+        fixedPriorityForJob: () => 500,
+        insertEdgeIfAbsent: async () => undefined,
+        settleCanvasFindingsAtGuardrail: async () => undefined,
+        evaluateAnalysisCompleteGate: async () => ({ ok: false, blockers: [] }),
+        hasSucceededRoleWork: async () => false,
+        maybeDispatchReport: async () => undefined,
+        settleStalledFinding: async () => true,
+      });
+
+      return app.maybeTriggerHub(
+        tx,
+        { id: jobId, project_id: "project-1", canvas_id: "canvas-1", type: "audit" },
+        { idleWake: true },
+      );
+    };
+
+    // 仅存在在飞的 report Job 时不得阻断 idleWake，应继续进入后续 Hub 判定。
+    await assert.rejects(
+      run([{ id: "report-job-1", type: "report", status: "running" }]),
+      (err) => err === continued,
+    );
+    assert.equal(runnableQueries.length, 1);
+    assert.match(runnableQueries[0]!, /AND type <> 'report'/);
+    assert.equal(hasNonReportRunnable, false);
+
+    // 存在在飞的非 report Job（例如 audit）时仍正常阻断 idleWake（直接返回而不触发 Hub）。
+    await run([
+      { id: "report-job-1", type: "report", status: "running" },
+      { id: "audit-job-2", type: "audit", status: "running" },
+    ]);
+    assert.equal(runnableQueries.length, 1);
+    assert.equal(hasNonReportRunnable, true);
+  }
+});

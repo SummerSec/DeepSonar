@@ -5,7 +5,8 @@ import { maintenanceIdentityMatches } from "../../platform-maintenance.js";
 
 export const FEATURE_BATCH_SIZE = 20;
 export const FEATURE_PROJECT_SCAN_SIZE = 25;
-export const FEATURE_RESCAN_SECONDS = 30;
+/** 与强关系/候选计算保持一致：一轮发布后默认休眠 7 天，仅在计数偏离或显式重建时唤醒。 */
+export const FEATURE_RESCAN_SECONDS = 604_800;
 type Db = typeof sql;
 
 /** Evidence metadata participates in freshness, but is never exposed as proof. */
@@ -48,6 +49,13 @@ export async function scanFeatureProjects(tx: TransactionSql): Promise<number> {
       ON CONFLICT (project_id) DO UPDATE SET generation = gen_random_uuid(), extractor_version = EXCLUDED.extractor_version,
         cursor_id = NULL, status = 'pending', attempts = 0, error_code = NULL, next_run_at = now(), updated_at = now()
       WHERE project_finding_feature_work.extractor_version IS DISTINCT FROM EXCLUDED.extractor_version`;
+    // 仅在 findings 计数与当前活跃 generation 的特征行数偏离时唤醒已发布项目，
+    // 避免无来源变化时每 30 秒空转重扫全表。
+    await tx`UPDATE project_finding_feature_work w SET next_run_at = now(), updated_at = now()
+      WHERE w.project_id = ${project.id}::uuid AND w.status = 'succeeded'
+        AND (SELECT count(*) FROM findings f WHERE f.project_id = w.project_id)
+          IS DISTINCT FROM (SELECT count(*) FROM project_finding_features p
+            WHERE p.project_id = w.project_id AND p.generation = w.active_generation)`;
   }
   await tx`UPDATE project_finding_feature_scan
     SET cursor_id = ${projects.length < FEATURE_PROJECT_SCAN_SIZE ? null : projects.at(-1)?.id}::uuid WHERE id = 'global'`;

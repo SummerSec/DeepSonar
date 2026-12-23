@@ -27,9 +27,13 @@ export {
 export { requestStrongRelationRebuild } from "./relation-work.js";
 export {
   processStrongRelationBatch,
+  scanRelationProjects,
+  pruneInactiveRelationBatch,
   loadFindingEnvelope,
   RELATION_BATCH_SIZE,
   RELATION_PROJECT_SCAN_SIZE,
+  RELATION_IDLE_REFRESH_SECONDS,
+  RELATION_PRUNE_BATCH_LIMIT,
   RELATION_PAIR_LIMIT,
 } from "./relation-computation.js";
 export {

@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   MANIFEST_RELATIVE,
   MANIFEST_SCHEMA,
+  buildReferenceCorpus,
   classifyTestHooks,
   evaluateGate,
   isTestReferenced,
@@ -108,6 +109,12 @@ test("T4: --update shrinks allowlist for hooked/missing and rejects growth", () 
       }),
       "utf8",
     );
+    mkdirSync(path.join(temp, ".github", "workflows"), { recursive: true });
+    writeFileSync(
+      path.join(temp, ".github", "workflows", "ci.yml"),
+      "jobs:\n  gate:\n    steps:\n      - run: pnpm ci:unit:demo\n",
+      "utf8",
+    );
     // git ls-files needs an index — seed via git init + add
     execFileSync("git", ["init"], { cwd: temp, stdio: "ignore" });
     execFileSync("git", ["add", "-A"], { cwd: temp, stdio: "ignore" });
@@ -156,4 +163,109 @@ test("T5: reference forms cover package-relative and cross-package paths", () =>
   });
   assert.deepEqual(classified.hooked, ["apps/scheduler/src/a.test.ts"]);
   assert.deepEqual(classified.unhooked, ["apps/scheduler/src/b.test.ts"]);
+  const compiledForms = referenceFormsForTest("apps/image-admission/src/cosign-verify.test.ts");
+  assert.ok(compiledForms.includes("dist/cosign-verify.test.js"));
+});
+
+test("T6: orphan package.json scripts cannot hide ghost tests when unreferenced by workflows or harness drivers", () => {
+  const temp = mkdtempSync(path.join(os.tmpdir(), "deepsonar-ci-ghost-"));
+  try {
+    const ghostRootRel = "apps/scheduler/src/ghost-orphan.test.ts";
+    const ghostSubRel = "apps/web/src/ghost-subpkg.test.ts";
+    const realWorkflowRel = "apps/scheduler/src/real-workflow.test.ts";
+    const realShardRel = "apps/scheduler/src/real-shard.test.ts";
+    const realFastRel = "apps/scheduler/src/real-fast.test.ts";
+    const realCompiledRel = "apps/image-admission/src/compiled-real.test.ts";
+    const allTests = [
+      ghostRootRel,
+      ghostSubRel,
+      realWorkflowRel,
+      realShardRel,
+      realFastRel,
+      realCompiledRel,
+    ];
+
+    writeFileSync(
+      path.join(temp, "package.json"),
+      JSON.stringify({
+        scripts: {
+          "ci:unit:orphan": `pnpm --filter @deepsonar/scheduler exec tsx --test src/ghost-orphan.test.ts`,
+          "ci:unit:orphan-sub": "pnpm --filter @deepsonar/web test:orphan",
+          "ci:unit:real-workflow": `pnpm --filter @deepsonar/scheduler exec tsx --test src/real-workflow.test.ts`,
+          "ci:unit:real-shard": `pnpm --filter @deepsonar/scheduler exec tsx --test src/real-shard.test.ts`,
+          "ci:unit:real-fast": `pnpm --filter @deepsonar/scheduler exec tsx --test src/real-fast.test.ts`,
+          "ci:unit:real-compiled": "pnpm --filter @deepsonar/image-admission test:compiled",
+        },
+      }),
+      "utf8",
+    );
+    mkdirSync(path.join(temp, "apps", "web"), { recursive: true });
+    writeFileSync(
+      path.join(temp, "apps", "web", "package.json"),
+      JSON.stringify({
+        name: "@deepsonar/web",
+        scripts: {
+          "test:orphan": "tsx --test src/ghost-subpkg.test.ts",
+        },
+      }),
+      "utf8",
+    );
+    mkdirSync(path.join(temp, "apps", "image-admission"), { recursive: true });
+    writeFileSync(
+      path.join(temp, "apps", "image-admission", "package.json"),
+      JSON.stringify({
+        name: "@deepsonar/image-admission",
+        scripts: {
+          "test:compiled": "node --test dist/compiled-real.test.js",
+        },
+      }),
+      "utf8",
+    );
+    mkdirSync(path.join(temp, ".github", "workflows"), { recursive: true });
+    writeFileSync(
+      path.join(temp, ".github", "workflows", "ci.yml"),
+      [
+        "jobs:",
+        "  gate:",
+        "    steps:",
+        "      # - run: pnpm ci:unit:orphan",
+        "      - run: pnpm ci:unit:real-workflow # pnpm ci:unit:orphan-sub",
+        "      - run: pnpm ci:unit:real-compiled",
+      ].join("\n"),
+      "utf8",
+    );
+    mkdirSync(path.join(temp, "agent-harness"), { recursive: true });
+    writeFileSync(
+      path.join(temp, "agent-harness", "gate-shards.mjs"),
+      'export const GATE_SUITE_INVENTORY = [{ suite: "pnpm ci:unit:real-shard", shard: "gate-contract" }];\n',
+      "utf8",
+    );
+    writeFileSync(
+      path.join(temp, "agent-harness", "ci-run-plan.mjs"),
+      'export const FAST_SUITE_ROUTES = [{ paths: ["apps/**"], script: "ci:unit:real-fast" }];\n',
+      "utf8",
+    );
+
+    const corpus = buildReferenceCorpus(temp);
+    const result = evaluateGate({
+      manifest: manifest({ allowlist: [] }),
+      previous: null,
+      tests: allTests,
+      corpus,
+    });
+
+    assert.deepEqual(
+      result.unhooked.sort(),
+      [ghostRootRel, ghostSubRel].sort(),
+      "孤立根脚本、注释掉的 workflow 调用和孤立子包脚本均不得隐藏幽灵测试",
+    );
+    assert.deepEqual(
+      result.hooked.sort(),
+      [realWorkflowRel, realShardRel, realFastRel, realCompiledRel].sort(),
+      "仅被 workflows / gate-shards / ci-run-plan 实际调度的脚本（含子包编译运行链）才算已接入",
+    );
+    assert.equal(result.findings.filter((f) => f.kind === "error").length, 2);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
 });
