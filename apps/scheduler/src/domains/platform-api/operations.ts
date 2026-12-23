@@ -1,4 +1,5 @@
 import { ControlToolInputSchemasJson, RepairFeedbackJsonSchema } from "@deepsonar/shared-types";
+import { buildCapabilitiesNote, buildOpenApiNote } from "./agent-note.js";
 
 /** JSON Schema shape used by the dynamic Job-scoped OpenAPI projection. */
 export type ControlJsonSchema = Record<string, unknown>;
@@ -360,6 +361,7 @@ export interface PlatformCapabilitiesProjection {
     invoke_url: string;
   }>;
   openapi_url: string;
+  note: string;
 }
 
 const JOB_PATH = "/control/v1/jobs/{jobId}";
@@ -376,9 +378,10 @@ function errorSchema() {
       error_code: { type: "string" },
       retryable: { type: "boolean" },
       path: { type: "string" },
+      note: { type: "string" },
       repair: RepairFeedbackJsonSchema,
     },
-    required: ["error"],
+    required: ["error", "note"],
   };
 }
 
@@ -422,14 +425,16 @@ export function buildCapabilitiesProjection(input: {
       input_schema_url: `${base}/operations/${encodeURIComponent(definition.operationId)}`,
       invoke_url: `${base}/operations/${encodeURIComponent(definition.operationId)}`,
     }));
+  const operationIds = operations.map((operation) => operation.operation_id);
   return {
     job_id: input.jobId,
     project_id: input.projectId,
     canvas_id: input.canvasId,
     expires_at: new Date(input.expiresAt).toISOString(),
-    operation_ids: operations.map((operation) => operation.operation_id),
+    operation_ids: operationIds,
     operations,
     openapi_url: `${base}/openapi.json`,
+    note: buildCapabilitiesNote(operationIds, input.jobType),
   };
 }
 
@@ -457,7 +462,7 @@ export function buildPlatformOpenApiDocument(input: {
               "application/json": {
                 schema: {
                   type: "object",
-                  required: ["job_id", "project_id", "expires_at", "operation_ids", "operations", "openapi_url"],
+                  required: ["job_id", "project_id", "expires_at", "operation_ids", "operations", "openapi_url", "note"],
                   properties: {
                     job_id: { type: "string", format: "uuid" },
                     project_id: { type: "string", format: "uuid" },
@@ -466,6 +471,7 @@ export function buildPlatformOpenApiDocument(input: {
                     operation_ids: { type: "array", items: { type: "string" } },
                     operations: { type: "array", items: operationSummarySchema() },
                     openapi_url: { type: "string" },
+                    note: { type: "string" },
                   },
                 },
               },
@@ -507,7 +513,7 @@ export function buildPlatformOpenApiDocument(input: {
               "application/json": {
                 schema: ["mark_job_done", "submit_hub_decision", "request_human", "request_shared_asset"].includes(definition.operationId) ? { type: "object", additionalProperties: true } : {
                   type: "object",
-                  required: ["operation_id", "summary", "description", "input_schema", "read_only"],
+                  required: ["operation_id", "summary", "description", "input_schema", "read_only", "note"],
                   properties: {
                     operation_id: { type: "string", const: definition.operationId },
                     summary: { type: "string" },
@@ -515,6 +521,7 @@ export function buildPlatformOpenApiDocument(input: {
                     read_only: { type: "boolean" },
                     event_type: { type: "string", nullable: true },
                     input_schema: definition.inputSchema,
+                    note: { type: "string" },
                   },
                 },
               },
@@ -545,7 +552,7 @@ export function buildPlatformOpenApiDocument(input: {
           },
         },
         responses: {
-          "200": { description: definition.operationId === "mark_job_done" ? "Durable completion receipt: accepted, operation, receipt_ref, receipt_status=persisted_deferred, proposal_revision. This is not effect settlement." : "Handler result", content: { "application/json": { schema: { type: "object", additionalProperties: true } } } },
+          "200": { description: definition.operationId === "mark_job_done" ? "Durable completion receipt: accepted, operation, receipt_ref, receipt_status=persisted_deferred, proposal_revision, note. This is not effect settlement." : "Handler result with next-action note", content: { "application/json": { schema: { type: "object", additionalProperties: true, properties: { note: { type: "string" } } } } } },
           "400": { description: "Input or idempotency key is invalid", content: { "application/json": { schema: errorSchema() } } },
           "403": { description: "Operation is not in the token allowlist", content: { "application/json": { schema: errorSchema() } } },
           "409": { description: "Idempotency key conflicts or Job is no longer active", content: { "application/json": { schema: errorSchema() } } },
@@ -561,9 +568,11 @@ export function buildPlatformOpenApiDocument(input: {
   // The operation schema is only reachable through the allowlisted operation
   // path. Keep a compact vendor extension for clients that want to inspect all
   // schemas without exposing a management API.
+  const allowedOperationIds = [...input.operationIds].filter((operationId) => Boolean(PLATFORM_OPERATION_REGISTRY[operationId]));
+  const openApiNote = buildOpenApiNote(allowedOperationIds);
   return {
     openapi: "3.0.3",
-    info: { title: "DeepSonar Job Control API", version: "1" },
+    info: { title: "DeepSonar Job Control API", version: "1", description: openApiNote },
     paths,
     components: {
       securitySchemes: {
@@ -572,7 +581,8 @@ export function buildPlatformOpenApiDocument(input: {
       schemas: operationSchemas,
     },
     "x-deepsonar-job-id": input.jobId,
-    "x-deepsonar-allowed-operation-ids": [...input.operationIds].filter((operationId) => Boolean(PLATFORM_OPERATION_REGISTRY[operationId])),
+    "x-deepsonar-allowed-operation-ids": allowedOperationIds,
+    "x-deepsonar-note": openApiNote,
   };
 }
 

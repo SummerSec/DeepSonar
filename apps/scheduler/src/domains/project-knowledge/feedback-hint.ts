@@ -13,9 +13,6 @@ export interface KnowledgeFeedbackHint {
   note: string;
 }
 
-export const KNOWLEDGE_SEARCH_FEEDBACK_NOTICE =
-  "Searching does not create a usage_ref. After read_project_knowledge or pull_skill returns a usage_ref, if you actually apply the knowledge or skill with checkable evidence, rate that usage_ref via record_knowledge_feedback (non-blocking; skip when unused or without evidence).";
-
 export function canRecordKnowledgeFeedback(platformTools: unknown): boolean {
   return Array.isArray(platformTools) && platformTools.includes("record_knowledge_feedback");
 }

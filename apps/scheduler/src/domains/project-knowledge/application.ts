@@ -19,7 +19,8 @@ import { proposeKnowledge, type PreparedCandidate } from "./proposals.js";
 import { evaluateKnowledge, prepareTrialEvidence } from "./evaluation.js";
 import { reviewKnowledge } from "./settlement.js";
 import { recordKnowledgeFeedback, prepareKnowledgeFeedback, type PreparedKnowledgeFeedback } from "./feedback.js";
-import { buildKnowledgeFeedbackHint, canRecordKnowledgeFeedback, KNOWLEDGE_SEARCH_FEEDBACK_NOTICE } from "./feedback-hint.js";
+import { buildKnowledgeFeedbackHint } from "./feedback-hint.js";
+import { buildKnowledgeReadNote, buildKnowledgeSearchNote } from "../platform-api/agent-note.js";
 import { frozenGovernorRecipe } from "./recipe.js";
 import { approvedKnowledgeVersion } from "./grant-policy.js";
 import { recordKnowledgeUsage } from "./usage.js";
@@ -122,7 +123,10 @@ async function readOnly(db: KnowledgeDb, actor: KnowledgeActor, operation: Knowl
     const usageRef = await recordKnowledgeUsage(db, { projectId: actor.projectId, jobId: actor.jobId, attemptId: actor.attemptId,
       selector: `project-memory:${entry.item_id}@${entry.version}`, contentHash: entry.hash,
       ownerProjectId: entry.owner_project_id, versionId: entry.version_id });
-    const feedbackHint = buildKnowledgeFeedbackHint(usageRef, actor.snapshot.platform_tools);
+    const allowedTools = Array.isArray(actor.snapshot.platform_tools)
+      ? actor.snapshot.platform_tools.filter((tool): tool is string => typeof tool === "string")
+      : [];
+    const feedbackHint = buildKnowledgeFeedbackHint(usageRef, allowedTools);
     return {
       item_ref: entry.item_id,
       version: entry.version,
@@ -131,6 +135,7 @@ async function readOnly(db: KnowledgeDb, actor: KnowledgeActor, operation: Knowl
       title: entry.title ?? candidate.title,
       usage_ref: usageRef,
       ...(feedbackHint ? { feedback_hint: feedbackHint } : {}),
+      note: buildKnowledgeReadNote(allowedTools, true),
     };
   }
   if (operation === "search_project_knowledge") {
@@ -187,11 +192,14 @@ async function readOnly(db: KnowledgeDb, actor: KnowledgeActor, operation: Knowl
       }, page).catch(() => 0);
     }
     const next = start + page.length;
+    const allowedTools = Array.isArray(actor.snapshot.platform_tools)
+      ? actor.snapshot.platform_tools.filter((tool): tool is string => typeof tool === "string")
+      : [];
     return {
       items: page,
       next_cursor: next < filtered.length ? Buffer.from(JSON.stringify([next, sign(next)])).toString("base64url") : null,
       catalog_hash: catalog.hash,
-      ...(canRecordKnowledgeFeedback(actor.snapshot.platform_tools) ? { notice: KNOWLEDGE_SEARCH_FEEDBACK_NOTICE } : {}),
+      note: buildKnowledgeSearchNote(allowedTools),
     };
   }
   return reject("KNOWLEDGE_OPERATION_INVALID", "Unsupported read operation");

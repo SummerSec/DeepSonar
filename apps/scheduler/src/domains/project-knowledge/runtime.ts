@@ -4,7 +4,8 @@ import { PlatformRuntimeHandlerError } from "../platform-api/registry.js";
 import { availableSkillEntries } from "../../skill-sources.js";
 import { loadJobSkillCatalog, pullFrozenJobSkill, JobSkillCatalogError, type FrozenJobSkillCatalog } from "../../job-skill-catalog.js";
 import { createProjectKnowledgeApplication, recordKnowledgeUsage, KnowledgeOperationError } from "./application.js";
-import { buildKnowledgeFeedbackHint, canRecordKnowledgeFeedback, KNOWLEDGE_SEARCH_FEEDBACK_NOTICE } from "./feedback-hint.js";
+import { buildKnowledgeFeedbackHint } from "./feedback-hint.js";
+import { buildPullSkillNote, buildSkillCatalogNote } from "../platform-api/agent-note.js";
 import { submitTaskKnowledgeSuggestion } from "./closeout-intake.js";
 import { projectSkillMetadata, pullProjectSkill, visibleKnowledgeEntries, type FrozenKnowledgeCatalog } from "./catalog-snapshot.js";
 import type { KnowledgeDb } from "./types.js";
@@ -73,8 +74,16 @@ export function createKnowledgeRuntime(input: {
           selector: skill.selector, contentHash: skill.content_hash,
           ...(entry ? { ownerProjectId: entry.owner_project_id, versionId: entry.version_id } : {}),
         });
-        const feedback_hint = buildKnowledgeFeedbackHint(usage_ref, snapshot.platform_tools);
-        return { accepted: true, operation, skill, usage_ref, ...(feedback_hint ? { feedback_hint } : {}) };
+        const allowedTools = snapshot.platform_tools ?? [];
+        const feedback_hint = buildKnowledgeFeedbackHint(usage_ref, allowedTools);
+        return {
+          accepted: true,
+          operation,
+          skill,
+          usage_ref,
+          ...(feedback_hint ? { feedback_hint } : {}),
+          note: buildPullSkillNote(allowedTools, true),
+        };
       }
       const payload = operation === "search_skills" ? SearchSkillsPayload.parse(context.input) : ListAvailableSkillsPayload.parse(context.input);
       const sources = await loadJobSkillCatalog(input.db as never, context.projectId, snapshot.job_skill_catalog);
@@ -85,7 +94,7 @@ export function createKnowledgeRuntime(input: {
         .filter((skill) => !query || [skill.selector, skill.name, skill.plugin, skill.description].join(" ").toLowerCase().includes(query))
         .sort((a, b) => a.selector.localeCompare(b.selector));
       const offset = "offset" in payload ? payload.offset ?? 0 : 0, limit = payload.limit ?? 20;
-      const includeSearchNotice = operation === "search_skills" && canRecordKnowledgeFeedback(snapshot.platform_tools);
+      const allowedTools = snapshot.platform_tools ?? [];
       return {
         accepted: true,
         operation,
@@ -94,7 +103,7 @@ export function createKnowledgeRuntime(input: {
         offset,
         limit,
         next_offset: offset + limit < all.length ? offset + limit : null,
-        ...(includeSearchNotice ? { notice: KNOWLEDGE_SEARCH_FEEDBACK_NOTICE } : {}),
+        note: buildSkillCatalogNote(allowedTools),
       };
     } catch (error) {
       if (operation === TASK_KNOWLEDGE_SUGGESTION_OPERATION && error instanceof EventRateLimitError) {
