@@ -341,9 +341,12 @@ export function filterWorkspaceSnapshotsForRole(
     if (item.status && item.status !== "active") continue;
     try {
       assertWorkspaceSnapshotAllowedForRole(role.roleKind, role.roleName, item.kind, item.origin);
-    } catch {
-      omittedByRoleBoundary += 1;
-      continue;
+    } catch (error) {
+      if (error instanceof WorkspaceSnapshotError) {
+        omittedByRoleBoundary += 1;
+        continue;
+      }
+      throw error;
     }
     const meta = item.source_meta_json ?? {};
     allowed.push({

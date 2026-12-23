@@ -13,7 +13,10 @@ import type { sql } from "./db.js";
 import type { GraphScope } from "./graph.js";
 import { loadCoverageFrontierCounts } from "./domains/coverage-frontier/store.js";
 import type { CoverageFrontierCounts } from "./domains/coverage-frontier/model.js";
-import { mountPathForWorkspaceSnapshot } from "./domains/workspace-snapshots/policy.js";
+import {
+  isSupportedWorkspaceSnapshotKind,
+  mountPathForWorkspaceSnapshot,
+} from "./domains/workspace-snapshots/policy.js";
 
 export interface GraphWorkspaceSnapshotProjection {
   snapshot_id: string;
@@ -75,13 +78,10 @@ export function projectWorkspaceSnapshotsForScope(
   const projected: GraphWorkspaceSnapshotProjection[] = [];
   for (const row of rows) {
     if (row.status && row.status !== "active") continue;
-    const kind = String(row.kind) as WorkspaceSnapshotKind;
-    let mountPath: string;
-    try {
-      mountPath = mountPathForWorkspaceSnapshot(kind);
-    } catch {
-      continue;
-    }
+    const rawKind = String(row.kind ?? "");
+    if (!isSupportedWorkspaceSnapshotKind(rawKind)) continue;
+    const kind = rawKind;
+    const mountPath = mountPathForWorkspaceSnapshot(kind);
     const meta = row.source_meta_json && typeof row.source_meta_json === "object" && !Array.isArray(row.source_meta_json)
       ? row.source_meta_json
       : {};
