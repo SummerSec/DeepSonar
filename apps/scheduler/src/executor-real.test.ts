@@ -681,8 +681,27 @@ test("#1782 deferred Hub terminal events preserve expected_revision across recov
       findingCount: 0,
     });
     assert.deepEqual(events.map((e) => e.type), ["hub_decision", "done"], item.label);
-    const hubPayload = events[0]!.payload as Record<string, unknown>;
+    const hubEnvelope = events[0]!;
+    const parsedEnvelope = EventEnvelope.safeParse(hubEnvelope);
+    assert.equal(parsedEnvelope.success, true, `${item.label} hub_decision envelope with expected_revision must pass strict EventEnvelope parsing`);
+    const hubPayload = hubEnvelope.payload as Record<string, unknown>;
     assert.equal(hubPayload.expected_revision, rev, `${item.label} must retain expected_revision`);
+    assert.equal(
+      EventEnvelope.safeParse({
+        ...hubEnvelope,
+        payload: { ...hubPayload, expected_revision: "not-a-valid-hrev" },
+      }).success,
+      false,
+      `${item.label} malformed expected_revision must still be rejected by EventEnvelope`,
+    );
+    assert.equal(
+      EventEnvelope.safeParse({
+        ...hubEnvelope,
+        payload: { ...hubPayload, unknown_extra_key: true },
+      }).success,
+      false,
+      `${item.label} unknown top-level key must still be rejected by strict EventEnvelope`,
+    );
     assert.equal(
       planSettlementDigest("submit_hub_decision", hubPayload),
       planSettlementDigest("submit_hub_decision", item.raw),
@@ -695,6 +714,11 @@ test("#1782 deferred Hub terminal events preserve expected_revision across recov
     );
     const withoutRev = { ...hubPayload };
     delete withoutRev.expected_revision;
+    assert.equal(
+      EventEnvelope.safeParse({ ...hubEnvelope, payload: withoutRev }).success,
+      true,
+      `${item.label} hub_decision envelope without expected_revision must remain valid`,
+    );
     assert.notEqual(
       planSettlementDigest("submit_hub_decision", withoutRev),
       planSettlementDigest("submit_hub_decision", item.raw),
