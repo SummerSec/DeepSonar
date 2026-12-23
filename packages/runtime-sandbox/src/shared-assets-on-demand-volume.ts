@@ -32,6 +32,10 @@ import {
   assertSharedAssetsVolumeOwnership,
 } from "./runtime-shared.js";
 import { SHARED_ASSETS_GENERATION_LABEL } from "./shared-assets-volume.js";
+import {
+  evaluateReconcileObservedSnapshot,
+  type ReconcileObservedSnapshot,
+} from "./shared-assets-reconcile-snapshot.js";
 
 /** 唯一挂载给来宾只读的发布子树目录名。 */
 export const SHARED_ASSETS_PUBLISHED_SUBDIR = "published";
@@ -384,7 +388,7 @@ export type ReconcilePendingPublishResult =
     };
 
 /** 卷代际内路径版本归属记录（写于 `link()` 前，原子创建且永不删除）。 */
-interface PublishedClaimRecord {
+export interface PublishedClaimRecord {
   schema: number;
   jobId: string;
   volumeGeneration: string;
@@ -395,9 +399,15 @@ interface PublishedClaimRecord {
 }
 
 /** 首次硬链接曝光后的 Attempt 级交付归属记录（仅在 `link()` 确认生效后原子创建且永不删除）。 */
-interface DeliveredAttemptRecord extends PublishedClaimRecord {
+export interface DeliveredAttemptRecord extends PublishedClaimRecord {
   attemptId: string;
 }
+
+export const SHARED_ASSETS_VOLUME_META_SCHEMA = VOLUME_META_SCHEMA;
+export const SHARED_ASSETS_CLAIMS_DIR_NAME = SHARED_ASSETS_CLAIMS_SUBDIR;
+export const SHARED_ASSETS_ATTEMPTS_DIR_NAME = SHARED_ASSETS_ATTEMPTS_SUBDIR;
+export const SHARED_ASSETS_DELIVERED_DIR_NAME = SHARED_ASSETS_DELIVERED_SUBDIR;
+export const SHARED_ASSETS_FORBIDDEN_HIDDEN_STAGING_DIR = FORBIDDEN_HIDDEN_STAGING_DIR;
 
 function errnoCode(error: unknown): string | undefined {
   return error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
@@ -1090,7 +1100,7 @@ async function writeExclusiveJsonViaHardLink(
   }
 }
 
-function parseVolumeMetadata(raw: unknown): OnDemandVolumeMetadata {
+export function parseVolumeMetadata(raw: unknown): OnDemandVolumeMetadata {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     failPublish("VOLUME_LAYOUT_INVALID", "卷归属元数据格式非法");
   }
@@ -1430,21 +1440,33 @@ async function stageAndVerifyBytes(input: {
   }
 }
 
-function targetKeyHash(relativePath: string): string {
+export function targetKeyHash(relativePath: string): string {
   return createHash("sha256").update(relativePath, "utf8").digest("hex");
 }
 
+export function claimFileNameFor(relativePath: string): string {
+  return `${targetKeyHash(relativePath)}.json`;
+}
+
+export function attemptIntentFileNameFor(relativePath: string, attemptId: string): string {
+  const attemptHash = createHash("sha256").update(attemptId, "utf8").digest("hex");
+  return `${targetKeyHash(relativePath)}--${attemptHash}.json`;
+}
+
+export function deliveredFileNameFor(relativePath: string): string {
+  return `${targetKeyHash(relativePath)}.json`;
+}
+
 function claimPathFor(layout: OnDemandVolumeLayout, relativePath: string): string {
-  return path.join(layout.claimsDir, `${targetKeyHash(relativePath)}.json`);
+  return path.join(layout.claimsDir, claimFileNameFor(relativePath));
 }
 
 function attemptIntentPathFor(layout: OnDemandVolumeLayout, relativePath: string, attemptId: string): string {
-  const attemptHash = createHash("sha256").update(attemptId, "utf8").digest("hex");
-  return path.join(layout.attemptsDir, `${targetKeyHash(relativePath)}--${attemptHash}.json`);
+  return path.join(layout.attemptsDir, attemptIntentFileNameFor(relativePath, attemptId));
 }
 
 function deliveredPathFor(layout: OnDemandVolumeLayout, relativePath: string): string {
-  return path.join(layout.deliveredDir, `${targetKeyHash(relativePath)}.json`);
+  return path.join(layout.deliveredDir, deliveredFileNameFor(relativePath));
 }
 
 async function listAttemptIntentsForPath(
@@ -1475,12 +1497,12 @@ const inProcessTargetQueues = new Map<string, Promise<void>>();
  * 绝不落盘持久锁文件（进程 `SIGKILL` 或断电后天然无残留锁，不存在永久锁死风险）；
  * 跨进程一致性完全由原子 `link()`、`claims/` 与 `delivered/` 不可变归属记录保障。
  */
-async function withInProcessTargetQueue<T>(
-  layout: OnDemandVolumeLayout,
+export async function withInProcessTargetQueueKey<T>(
+  scopeKey: string,
   relativePath: string,
   run: () => Promise<T>,
 ): Promise<T> {
-  const memKey = `${layout.volumeRoot}\0${relativePath}`;
+  const memKey = `${scopeKey}\0${relativePath}`;
   const previous = inProcessTargetQueues.get(memKey) ?? Promise.resolve();
   let release!: () => void;
   const current = new Promise<void>((resolve) => { release = resolve; });
@@ -1497,6 +1519,14 @@ async function withInProcessTargetQueue<T>(
   }
 }
 
+async function withInProcessTargetQueue<T>(
+  layout: OnDemandVolumeLayout,
+  relativePath: string,
+  run: () => Promise<T>,
+): Promise<T> {
+  return withInProcessTargetQueueKey(layout.volumeRoot, relativePath, run);
+}
+
 /** 仅限本包单元测试使用的故障注入钩子；不从包顶层 `index.ts` 导出。 */
 export interface PublishFrozenAssetTestHooks {
   /** 替换底层硬链接调用以确定性复现 `link` 前/中/后故障或子进程 `SIGKILL`。 */
@@ -1505,7 +1535,7 @@ export interface PublishFrozenAssetTestHooks {
   bypassInProcessQueueForTest?: boolean;
 }
 
-function parseClaimRecord(raw: unknown): PublishedClaimRecord | null {
+export function parseClaimRecord(raw: unknown): PublishedClaimRecord | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   if (
@@ -1530,7 +1560,7 @@ function parseClaimRecord(raw: unknown): PublishedClaimRecord | null {
   };
 }
 
-function parseDeliveredRecord(raw: unknown): DeliveredAttemptRecord | null {
+export function parseDeliveredRecord(raw: unknown): DeliveredAttemptRecord | null {
   const base = parseClaimRecord(raw);
   if (!base) return null;
   const attemptId = (raw as Record<string, unknown>).attemptId;
@@ -1538,7 +1568,7 @@ function parseDeliveredRecord(raw: unknown): DeliveredAttemptRecord | null {
   return { ...base, attemptId };
 }
 
-function assertClaimMatchesOrThrow(existing: PublishedClaimRecord, expected: PublishedClaimRecord): void {
+export function assertClaimMatchesOrThrow(existing: PublishedClaimRecord, expected: PublishedClaimRecord): void {
   if (existing.volumeGeneration !== expected.volumeGeneration) {
     failPublish("VOLUME_GENERATION_MISMATCH", "目标路径已绑定其他卷代际，拒绝覆盖");
   }
@@ -1553,11 +1583,56 @@ function assertClaimMatchesOrThrow(existing: PublishedClaimRecord, expected: Pub
   }
 }
 
-function assertDeliveredMatchesOrThrow(existing: DeliveredAttemptRecord, expected: DeliveredAttemptRecord): void {
+export function assertDeliveredMatchesOrThrow(existing: DeliveredAttemptRecord, expected: DeliveredAttemptRecord): void {
   assertClaimMatchesOrThrow(existing, expected);
   if (existing.attemptId !== expected.attemptId) {
     failPublish("TARGET_ATTEMPT_CONFLICT", "目标路径已由其他 Attempt 发布并占用，禁止跨 Attempt 复用路径");
   }
+}
+
+export function validateOnDemandFileParams(input: {
+  jobId: string;
+  attemptId: string;
+  volumeGeneration: string;
+  versionId: string;
+  relativePath: string;
+  expectedSha256: string;
+  expectedByteLength: number;
+  mountPath?: string;
+}): {
+  canonicalJobId: string;
+  attemptId: string;
+  canonicalGeneration: string;
+  versionId: string;
+  relativePath: string;
+  expectedSha256: string;
+  expectedByteLength: number;
+  mountPath: string;
+} {
+  return {
+    canonicalJobId: assertUuid(input.jobId, "jobId"),
+    attemptId: assertSafeIdentifier(input.attemptId, "attemptId"),
+    canonicalGeneration: assertUuid(input.volumeGeneration, "volumeGeneration"),
+    versionId: assertSafeIdentifier(input.versionId, "versionId"),
+    relativePath: assertSafeOnDemandAssetRelativePath(input.relativePath),
+    expectedSha256: assertSha256(input.expectedSha256),
+    expectedByteLength: assertByteLength(input.expectedByteLength),
+    mountPath: normalizeMountPath(input.mountPath, false),
+  };
+}
+
+export async function stageSourceFileLocallyAndVerify(input: {
+  stagingDir: string;
+  sourcePath: string;
+  expectedByteLength: number;
+  expectedSha256: string;
+}): Promise<string> {
+  return stageAndVerifyBytes({
+    stagingDir: input.stagingDir,
+    source: { kind: "file", sourcePath: input.sourcePath },
+    expectedByteLength: input.expectedByteLength,
+    expectedSha256: input.expectedSha256,
+  });
 }
 
 /**
@@ -1826,36 +1901,30 @@ export async function publishFrozenAssetOnceWithHooksForTests(
 export async function reconcilePendingPublish(
   input: ReconcilePendingPublishInput,
 ): Promise<ReconcilePendingPublishResult> {
-  const canonicalJobId = assertUuid(input.jobId, "jobId");
-  const attemptId = assertSafeIdentifier(input.attemptId, "attemptId");
-  const canonicalGeneration = assertUuid(input.expectedVolumeGeneration, "expectedVolumeGeneration");
-  const versionId = assertSafeIdentifier(input.versionId, "versionId");
-  const relativePath = assertSafeOnDemandAssetRelativePath(input.relativePath);
-  const expectedSha256 = assertSha256(input.expectedSha256);
-  const expectedByteLength = assertByteLength(input.expectedByteLength);
-  const mountPath = normalizeMountPath(input.mountPath, false);
-
-  const notVisible = (reason: "target_absent" | "volume_absent"): ReconcilePendingPublishResult => ({
-    status: "not_visible", canSettleDelivered: false, autoReplayAllowed: false,
-    reason, volumeGeneration: canonicalGeneration, relativePath,
+  const { canonicalGeneration, relativePath } = validateOnDemandFileParams({
+    jobId: input.jobId,
+    attemptId: input.attemptId,
+    volumeGeneration: input.expectedVolumeGeneration,
+    versionId: input.versionId,
+    relativePath: input.relativePath,
+    expectedSha256: input.expectedSha256,
+    expectedByteLength: input.expectedByteLength,
+    mountPath: input.mountPath,
   });
+
   const unknown = (
     reason: Extract<ReconcilePendingPublishResult, { status: "unknown" }>["reason"],
-    observedVolumeGeneration?: string,
   ): ReconcilePendingPublishResult => ({
     status: "unknown", canSettleDelivered: false, autoReplayAllowed: false,
     reason, volumeGeneration: canonicalGeneration, relativePath,
-    ...(observedVolumeGeneration !== undefined ? { observedVolumeGeneration } : {}),
-  });
-  const mismatch = (
-    reason: Extract<ReconcilePendingPublishResult, { status: "mismatch" }>["reason"],
-    details?: { observedByteLength?: number; observedSha256?: string; observedVersionId?: string },
-  ): ReconcilePendingPublishResult => ({
-    status: "mismatch", canSettleDelivered: false, autoReplayAllowed: false,
-    reason, volumeGeneration: canonicalGeneration, relativePath, ...details,
   });
 
-  if (input.volumeConfirmedAbsent === true) return notVisible("volume_absent");
+  if (input.volumeConfirmedAbsent === true) {
+    return {
+      status: "not_visible", canSettleDelivered: false, autoReplayAllowed: false,
+      reason: "volume_absent", volumeGeneration: canonicalGeneration, relativePath,
+    };
+  }
   if (!input.volumeRoot || CONTROL_CHAR_RE.test(input.volumeRoot) || !path.isAbsolute(input.volumeRoot)) {
     return unknown("volume_unaccessible");
   }
@@ -1871,120 +1940,54 @@ export async function reconcilePendingPublish(
   const { layout, metadata } = verifiedLayout;
   if (!metadata) return unknown("volume_metadata_missing");
 
-  const observedExternalGeneration = typeof input.observedVolumeGeneration === "string"
-    && UUID_RE.test(input.observedVolumeGeneration)
-    ? input.observedVolumeGeneration.toLowerCase()
-    : null;
-
-  if (input.observedVolumeGeneration !== undefined && input.observedVolumeGeneration !== null && !observedExternalGeneration) {
-    return unknown("volume_generation_unverified");
-  }
-  if (observedExternalGeneration && metadata.volumeGeneration !== observedExternalGeneration) {
-    return unknown("volume_generation_mismatch", metadata.volumeGeneration);
-  }
-  if (metadata.volumeGeneration !== canonicalGeneration) {
-    return unknown("volume_generation_mismatch", metadata.volumeGeneration);
-  }
-  if (metadata.jobId !== canonicalJobId || (metadata.attemptId !== undefined && metadata.attemptId !== attemptId)) {
-    return unknown("volume_ownership_mismatch");
-  }
-
   try {
     const segments = relativePath.split("/");
     let current = layout.publishedDir;
+    let targetState: ReconcileObservedSnapshot["targetState"] | null = null;
     for (let index = 0; index < segments.length - 1; index += 1) {
       current = path.join(current, segments[index]!);
       const stats = await lstatOrNull(current);
-      if (!stats) return notVisible("target_absent");
-      if (stats.isSymbolicLink()) return unknown("volume_layout_invalid");
-      if (!stats.isDirectory()) return mismatch("path_type_mismatch");
+      if (!stats) { targetState = { kind: "absent" }; break; }
+      if (stats.isSymbolicLink()) { targetState = { kind: "symlink_or_layout_invalid" }; break; }
+      if (!stats.isDirectory()) { targetState = { kind: "path_type_mismatch" }; break; }
     }
 
-    if (!isPathEqualOrInside(await realpath(current), layout.publishedDir)) {
-      return unknown("volume_layout_invalid");
+    if (!targetState) {
+      if (!isPathEqualOrInside(await realpath(current), layout.publishedDir)) {
+        targetState = { kind: "symlink_or_layout_invalid" };
+      } else {
+        const targetPath = path.join(current, segments.at(-1)!);
+        const targetStats = await lstatOrNull(targetPath);
+        if (!targetStats) targetState = { kind: "absent" };
+        else if (targetStats.isSymbolicLink()) targetState = { kind: "symlink_or_layout_invalid" };
+        else if (!targetStats.isFile()) targetState = { kind: "path_type_mismatch" };
+        else {
+          const observed = await hashRegularFileNoFollow(targetPath);
+          targetState = { kind: "file", publishedPath: targetPath, byteLength: observed.byteLength, sha256: observed.sha256 };
+        }
+      }
     }
 
-    const targetPath = path.join(current, segments.at(-1)!);
-    const targetStats = await lstatOrNull(targetPath);
-    if (!targetStats) return notVisible("target_absent");
-    if (targetStats.isSymbolicLink()) return unknown("volume_layout_invalid");
-    if (!targetStats.isFile()) return mismatch("path_type_mismatch");
-
-    const observed = await hashRegularFileNoFollow(targetPath);
-    if (observed.byteLength !== expectedByteLength) {
-      return mismatch("byte_length_mismatch", { observedByteLength: observed.byteLength, observedSha256: observed.sha256 });
-    }
-    if (observed.sha256 !== expectedSha256) {
-      return mismatch("sha256_mismatch", { observedByteLength: observed.byteLength, observedSha256: observed.sha256 });
-    }
-
-    // 严禁仅凭字节一致放行结算：必须存在原始可信 claims/，且存在匹配 delivered/ 或唯一匹配的 attempts/ 意向记录。
-    const rawClaim = await readJsonWithoutSymlink<unknown>(claimPathFor(layout, relativePath));
-    if (rawClaim === null) return unknown("provenance_missing");
-    const claim = parseClaimRecord(rawClaim);
-    if (!claim) return unknown("volume_layout_invalid");
-    if (claim.volumeGeneration !== canonicalGeneration) return unknown("volume_generation_mismatch", claim.volumeGeneration);
-    if (claim.jobId !== canonicalJobId) return unknown("volume_ownership_mismatch");
-    if (claim.versionId !== versionId) {
-      return mismatch("version_mismatch", {
-        observedByteLength: observed.byteLength, observedSha256: observed.sha256, observedVersionId: claim.versionId,
+    if (targetState.kind !== "file") {
+      return evaluateReconcileObservedSnapshot(input, {
+        metadata,
+        targetState,
+        rawClaim: null,
+        rawDelivered: null,
+        rawAttempts: [],
       });
     }
-    if (claim.byteLength !== expectedByteLength) {
-      return mismatch("byte_length_mismatch", { observedByteLength: observed.byteLength, observedSha256: observed.sha256 });
-    }
-    if (claim.sha256 !== expectedSha256) {
-      return mismatch("sha256_mismatch", { observedByteLength: observed.byteLength, observedSha256: observed.sha256 });
-    }
 
-    const checkAttemptRecord = (record: DeliveredAttemptRecord): ReconcilePendingPublishResult | null => {
-      if (record.volumeGeneration !== canonicalGeneration) return unknown("volume_generation_mismatch", record.volumeGeneration);
-      if (record.jobId !== canonicalJobId) return unknown("volume_ownership_mismatch");
-      if (record.attemptId !== attemptId) {
-        return mismatch("attempt_mismatch", {
-          observedByteLength: observed.byteLength, observedSha256: observed.sha256, observedVersionId: record.versionId,
-        });
-      }
-      if (record.versionId !== versionId) {
-        return mismatch("version_mismatch", {
-          observedByteLength: observed.byteLength, observedSha256: observed.sha256, observedVersionId: record.versionId,
-        });
-      }
-      if (record.byteLength !== expectedByteLength) {
-        return mismatch("byte_length_mismatch", { observedByteLength: observed.byteLength, observedSha256: observed.sha256 });
-      }
-      if (record.sha256 !== expectedSha256) {
-        return mismatch("sha256_mismatch", { observedByteLength: observed.byteLength, observedSha256: observed.sha256 });
-      }
-      return null;
-    };
-
+    const rawClaim = await readJsonWithoutSymlink<unknown>(claimPathFor(layout, relativePath));
     const rawDelivered = await readJsonWithoutSymlink<unknown>(deliveredPathFor(layout, relativePath));
-    if (rawDelivered !== null) {
-      const delivered = parseDeliveredRecord(rawDelivered);
-      if (!delivered) return unknown("volume_layout_invalid");
-      const problem = checkAttemptRecord(delivered);
-      if (problem) return problem;
-    } else {
-      const intents = await listAttemptIntentsForPath(layout, relativePath);
-      if (intents.length === 0) return unknown("provenance_missing");
-      if (intents.length > 1) return unknown("provenance_ambiguous");
-      const problem = checkAttemptRecord(intents[0]!);
-      if (problem) return problem;
-    }
-
-    return {
-      status: "visible_verified",
-      canSettleDelivered: true,
-      autoReplayAllowed: false,
-      volumeGeneration: canonicalGeneration,
-      relativePath,
-      guestReadPath: `${mountPath}/${relativePath}`,
-      publishedPath: targetPath,
-      versionId,
-      observedByteLength: observed.byteLength,
-      observedSha256: observed.sha256,
-    };
+    const rawAttempts = rawDelivered === null ? await listAttemptIntentsForPath(layout, relativePath) : [];
+    return evaluateReconcileObservedSnapshot(input, {
+      metadata,
+      targetState,
+      rawClaim,
+      rawDelivered,
+      rawAttempts,
+    });
   } catch (error) {
     if (
       error instanceof OnDemandPublishError

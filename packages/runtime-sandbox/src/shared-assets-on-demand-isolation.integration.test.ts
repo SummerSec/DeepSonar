@@ -24,7 +24,10 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { DEFAULT_SHARED_ASSETS_HELPER_IMAGE } from "./shared-assets-volume.js";
+import {
+  DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
+  DockerSharedAssetsVolumeManager,
+} from "./shared-assets-volume.js";
 import { SHARED_ASSETS_MOUNT_PATH } from "./runtime-shared.js";
 import {
   OnDemandPublishError,
@@ -32,9 +35,11 @@ import {
   SHARED_ASSETS_HOST_META_SUBDIR,
   SHARED_ASSETS_PUBLISHED_SUBDIR,
   SHARED_ASSETS_STAGING_SUBDIR,
+  SHARED_ASSETS_VOLUME_META_SCHEMA,
   assertDockerOnDemandContainerMount,
   assertDockerOnDemandVolumeOwnership,
   buildDockerOnDemandMountSpec,
+  claimFileNameFor,
   initializeOnDemandVolumeLayout,
   onDemandSharedAssetsVolumeName,
   publishFrozenAssetOnce,
@@ -508,6 +513,226 @@ test(
       if (guestId) await execFileP("docker", ["rm", "-f", guestId]).catch(() => undefined);
       await execFileP("docker", ["volume", "rm", vol1]).catch(() => undefined);
       await execFileP("docker", ["volume", "rm", vol2]).catch(() => undefined);
+    }
+  },
+);
+
+test(
+  "#1773 真实 Docker（无 volumeRootResolver）经单卷隔离 busybox helper 执行 publishOnDemand、实时只读可见与 reconcileOnDemand",
+  { skip: enabled ? false : "set RUN_DOCKER_SHARED_ASSETS_TEST=1" },
+  async () => {
+    await execFileP("docker", ["pull", DEFAULT_SHARED_ASSETS_HELPER_IMAGE]);
+    const manager = new DockerSharedAssetsVolumeManager(DEFAULT_SHARED_ASSETS_HELPER_IMAGE);
+    const jobId = randomUUID();
+    const attemptId = `attempt-${randomUUID()}`;
+    const generation = randomUUID();
+    const allocationReceipt = "1773001";
+    const versionId = randomUUID();
+    const temp = await mkdtemp(path.join(os.tmpdir(), "deepsonar-docker-1773-"));
+    const payload = Buffer.from("real-docker-helper-publish-on-demand-1773\n", "utf8");
+    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const sourcePath = path.join(temp, "report-asset.txt");
+    await writeFile(sourcePath, payload);
+
+    let guestId = "";
+    let preparedVolume: string | null = null;
+    try {
+      preparedVolume = await manager.prepare({
+        jobId,
+        attemptId,
+        generation,
+        allocationReceipt,
+        candidateCount: 2,
+        onDemandEnabled: true,
+        files: [],
+        catalog: { version: 2, readonly: true, candidate_count: 2, initial_delivered_count: 0, assets: [] },
+      });
+      assert.equal(preparedVolume, onDemandSharedAssetsVolumeName(generation));
+
+      const spec = buildDockerOnDemandMountSpec({
+        jobId,
+        volumeGeneration: generation,
+        candidateCount: 2,
+        initialFileCount: 0,
+        onDemandEnabled: true,
+        strategy: { kind: "volume_subpath", volumeName: preparedVolume!, daemonSupportsVolumeSubpath: true },
+      });
+      assert.ok(spec && spec.kind === "volume_subpath");
+
+      const { stdout: cid } = await execFileP("docker", [
+        "run", "--pull=never", "-d", "--network", "none",
+        "--mount", spec.mountArg,
+        "--entrypoint", "/bin/sh",
+        DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
+        "-c", "sleep 180",
+      ]);
+      guestId = cid.trim();
+
+      // 1. 通过真实 DockerSharedAssetsVolumeManager.publishOnDemand（不依赖宿主机 Mountpoint）原子发布
+      const published = await manager.publishOnDemand({
+        jobId,
+        attemptId,
+        generation,
+        allocationReceipt,
+        versionId,
+        relativePath: "project/nested/report-asset.txt",
+        expectedSha256: sha256,
+        expectedByteLength: payload.byteLength,
+        sourcePath,
+        verifyBeforePublish: () => ({ ok: true }),
+      });
+      assert.equal(published.status, "published");
+      assert.equal(published.newlyPublished, true);
+      assert.equal(published.countedBytes, payload.byteLength);
+
+      // 2. 来宾容器无需重启即刻可读，且仍隔离 staging/host-meta 与只读边界
+      const guestCheck = await execGuest(
+        guestId,
+        [
+          `cat ${SHARED_ASSETS_MOUNT_PATH}/project/nested/report-asset.txt`,
+          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/${SHARED_ASSETS_STAGING_SUBDIR}`,
+          `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/${SHARED_ASSETS_HOST_META_SUBDIR}`,
+          `if echo mutate > ${SHARED_ASSETS_MOUNT_PATH}/project/nested/report-asset.txt 2>/dev/null; then exit 91; fi`,
+        ].join(" && "),
+      );
+      assert.equal(guestCheck, payload.toString("utf8"));
+
+      // 3. 同 Attempt 幂等重放
+      const replay = await manager.publishOnDemand({
+        jobId,
+        attemptId,
+        generation,
+        allocationReceipt,
+        versionId,
+        relativePath: "project/nested/report-asset.txt",
+        expectedSha256: sha256,
+        expectedByteLength: payload.byteLength,
+        sourcePath,
+        verifyBeforePublish: () => ({ ok: true }),
+      });
+      assert.equal(replay.status, "already_published");
+      assert.equal(replay.newlyPublished, false);
+      assert.equal(replay.countedBytes, 0);
+
+      // 4. 临界区复核拒绝：published/ 零残留
+      await assert.rejects(
+        manager.publishOnDemand({
+          jobId,
+          attemptId,
+          generation,
+          allocationReceipt,
+          versionId: randomUUID(),
+          relativePath: "project/blocked/denied.txt",
+          expectedSha256: sha256,
+          expectedByteLength: payload.byteLength,
+          sourcePath,
+          verifyBeforePublish: () => ({ ok: false, reason: "revoked" }),
+        }),
+        (err: unknown) => err instanceof OnDemandPublishError && err.code === "PRE_PUBLISH_CHECK_REJECTED",
+      );
+      const absentCheck = await execGuest(
+        guestId,
+        `test ! -e ${SHARED_ASSETS_MOUNT_PATH}/project/blocked && echo CLEAN_REJECT`,
+      );
+      assert.equal(absentCheck.trim(), "CLEAN_REJECT");
+
+      // 5. 只读对账（-v <vol>:/assets:ro）验证已交付与未交付
+      const reconciled = await manager.reconcileOnDemand({
+        jobId,
+        attemptId,
+        generation,
+        allocationReceipt,
+        versionId,
+        relativePath: "project/nested/report-asset.txt",
+        expectedSha256: sha256,
+        expectedByteLength: payload.byteLength,
+      });
+      assert.equal(reconciled.status, "visible_verified");
+      assert.equal(reconciled.canSettleDelivered, true);
+      assert.equal(reconciled.autoReplayAllowed, false);
+
+      const reconciledAbsent = await manager.reconcileOnDemand({
+        jobId,
+        attemptId,
+        generation,
+        allocationReceipt,
+        versionId: randomUUID(),
+        relativePath: "project/blocked/denied.txt",
+        expectedSha256: sha256,
+        expectedByteLength: payload.byteLength,
+      });
+      assert.equal(reconciledAbsent.status, "not_visible");
+      assert.equal(reconciledAbsent.reason, "target_absent");
+      assert.equal(reconciledAbsent.autoReplayAllowed, false);
+
+      // 6. 真实 Docker 崩溃恢复顺序：卷里仅存在版本 A 的 claim -> 拒绝版本 B 且不留新 attempt -> A 可恢复发布
+      const crashRelPath = "project/crash-recovery/item.txt";
+      const crashVersionA = randomUUID();
+      const crashVersionB = randomUUID();
+      const crashClaimFile = claimFileNameFor(crashRelPath);
+      const crashClaimJson = JSON.stringify({
+        schema: SHARED_ASSETS_VOLUME_META_SCHEMA,
+        jobId,
+        volumeGeneration: generation,
+        versionId: crashVersionA,
+        relativePath: crashRelPath,
+        sha256,
+        byteLength: payload.byteLength,
+      });
+      await execFileP("docker", [
+        "run", "--pull=never", "--rm", "--network", "none",
+        "-v", `${preparedVolume!}:/assets`,
+        "--entrypoint", "/bin/sh",
+        DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
+        "-eu", "-c",
+        `mkdir -p /assets/${SHARED_ASSETS_HOST_META_SUBDIR}/claims && printf '%s\\n' "$1" > "/assets/${SHARED_ASSETS_HOST_META_SUBDIR}/claims/$2"`,
+        "seed",
+        crashClaimJson,
+        crashClaimFile,
+      ]);
+      await assert.rejects(
+        manager.publishOnDemand({
+          jobId,
+          attemptId,
+          generation,
+          allocationReceipt,
+          versionId: crashVersionB,
+          relativePath: crashRelPath,
+          expectedSha256: sha256,
+          expectedByteLength: payload.byteLength,
+          sourcePath,
+          verifyBeforePublish: () => ({ ok: true }),
+        }),
+        (err: unknown) => err instanceof OnDemandPublishError && err.code === "TARGET_VERSION_CONFLICT",
+      );
+      const recoveredReal = await manager.publishOnDemand({
+        jobId,
+        attemptId,
+        generation,
+        allocationReceipt,
+        versionId: crashVersionA,
+        relativePath: crashRelPath,
+        expectedSha256: sha256,
+        expectedByteLength: payload.byteLength,
+        sourcePath,
+        verifyBeforePublish: () => ({ ok: true }),
+      });
+      assert.equal(recoveredReal.status, "published");
+      assert.equal(recoveredReal.newlyPublished, true);
+      assert.equal(
+        await execGuest(guestId, `cat ${SHARED_ASSETS_MOUNT_PATH}/${crashRelPath}`),
+        payload.toString("utf8"),
+      );
+
+      await execFileP("docker", ["rm", "-f", guestId]);
+      guestId = "";
+      await manager.removeForJob(jobId, generation, undefined, allocationReceipt);
+      preparedVolume = null;
+      await assert.rejects(execFileP("docker", ["volume", "inspect", onDemandSharedAssetsVolumeName(generation)]));
+    } finally {
+      if (guestId) await execFileP("docker", ["rm", "-f", guestId]).catch(() => undefined);
+      if (preparedVolume) await manager.removeForJob(jobId, generation, undefined, allocationReceipt).catch(() => undefined);
+      await rm(temp, { recursive: true, force: true });
     }
   },
 );

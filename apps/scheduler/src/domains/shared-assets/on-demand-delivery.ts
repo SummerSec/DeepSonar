@@ -1613,7 +1613,14 @@ export async function executeRequestSharedAsset(deps: {
       }
 
       // 发布中/发布后异常无法证明外部效果未发生：标记 unknown 并保留额度，严禁自动重放。
-      await markDeliveryEffectUnknown(db, effectRow.id, error instanceof OnDemandPublishError ? error.code : "publish_error");
+      const unknownReason = error instanceof OnDemandPublishError ? error.code : "publish_error";
+      console.warn("[shared-assets] on-demand delivery marked unknown", {
+        job_id: deps.jobId,
+        attempt_id: deps.attemptId,
+        effect_id: effectRow.effect_id,
+        reason: unknownReason,
+      });
+      await markDeliveryEffectUnknown(db, effectRow.id, unknownReason);
       rejectDelivery({
         statusCode: 409,
         errorCode: CONTROL_INPUT_ERROR_CODES.sharedAssetDeliveryUnknown,

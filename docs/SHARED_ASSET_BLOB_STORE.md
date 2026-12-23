@@ -1,7 +1,7 @@
 # Shared Asset BlobStore
 
 > 状态：**as-built（#41/#158/#871/#1039/#1144/#1489/#1512/#1649）**；索引见 [`README.md`](README.md)。
-> 同步日期 2026-12-22。FR-ASSET-003 / FR-ASSET-004 覆盖目录分类与更新、阶段 B 作业选择接线与阶段 C 运行中 `request_shared_asset` 及双运行时 `published/` 按需只读子树交付。
+> 同步日期 2026-12-23。FR-ASSET-003 / FR-ASSET-004 覆盖目录分类与更新、阶段 B 作业选择接线与阶段 C 运行中 `request_shared_asset` 及双运行时 `published/` 按需只读子树交付。
 
 共享资产采用**元数据存 PostgreSQL、字节存可插拔 BlobStore** 的分层存储方案：
 
@@ -236,6 +236,7 @@ Agent 不会获得任何 S3 凭据，也不得直接访问对象存储。平台�
 
 - **镜像钉死规则**：local-docker 卷写入器的运行时默认回退镜像为 `docker.io/library/busybox@sha256:d08c8fa1bd2ff48a2e28bab531d5076edf66eed42730a526557206210ebe529c`。`DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE` 仅允许覆盖为另一个以小写 64 位 `sha256` digest 结尾的不可变 OCI 引用。
 - **部署与拉取策略**：real 模式下，`deploy.sh` 与 `deploy.ps1` 优先拉取同 registry/tag 的官方 `deepsonar-assets-helper`，并将其 RepoDigest 写入该环境变量；官方标签尚未发布时回退到 busybox pin；拉取失败即中止部署。运行时以 `--pull=never` 创建写入器，禁止 Job 触发隐式 registry 拉取。
+- **按需发布与只读对账单卷隔离执行（#1773）**：容器化 Scheduler 仅持 Docker/Podman socket 而不挂载宿主机卷根目录，因此 `DockerSharedAssetsVolumeManager.publishOnDemand()` 与 `reconcileOnDemand()` 在未注入 `volumeRootResolver` 时统一经同一不可变 helper 镜像创建单卷隔离操作容器（`deepsonar-assets-op-g<gen>-<hex>`，`--pull=never --network none --cap-drop ALL --security-opt no-new-privileges --read-only`，并在其上仅附加单卷遍历/硬链接最小能力：`publish` 附 `DAC_OVERRIDE` 与 `FOWNER`，只读对账附 `DAC_READ_SEARCH`；存活上限自动覆盖 `DEEPSONAR_ASSET_COPY_TIMEOUT_MS` 与控制命令预算并在 `finally` 立即销毁；发布挂载 `-v <vol>:/assets` 经 `docker cp` 写入 `/assets/staging/`，先核验 `claims/` 再写 `attempts/` 并通过同文件系统不可覆盖硬链接 `ln` 首次曝光至 `/assets/published/`，对账以只读 `-v <vol>:/assets:ro` 校验，绝不直拷 `published/` 或调用 `mv`），`removeForJob` 同步按归属标签清理遗留 writer 与 op helper；Kubernetes 运行时若未注入 `volumeRootResolver` 仍保持 fail closed。
 - **范围边界**：fake 模式不使用也不预拉该 helper。官方 helper 由 Release 流程随 scheduler/web 一并发布；仓库不内置容器 tar，也不手写尚未发布的官方 digest。
 
 ## 跨 Attempt 共享卷生命周期（#871）
