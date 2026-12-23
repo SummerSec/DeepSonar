@@ -615,7 +615,8 @@ test("#1771 maybeTriggerHub 在 completionRecovery 唤醒时不被被动 waiting
     id: jobId, project_id: projectId, canvas_id: "canvas-1", type: "test", status: "waiting_human",
     agent_snapshot_json: snapshot, started_at: new Date(), timeout_sec: 3600, lease_expires_at: null,
   };
-  let recoveryState: Parameters<typeof app.maybeTriggerHub>[2] extends { completionRecovery?: infer S } ? NonNullable<S> : never;
+  type HubTriggerOptions = NonNullable<Parameters<ReturnType<typeof createHubOrchestrationApplication>["maybeTriggerHub"]>[2]>;
+  let recoveryState: NonNullable<HubTriggerOptions["completionRecovery"]>;
 
   const fakeTx = Object.assign(
     async (strings: TemplateStringsArray) => {
