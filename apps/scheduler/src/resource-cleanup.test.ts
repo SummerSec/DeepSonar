@@ -3,6 +3,7 @@ import test from "node:test";
 import { getProcessGauge } from "./metrics.js";
 import {
   cleanupManagedResourcesOnce,
+  loadProtectedWarmPoolSandboxIds,
   resetResourceCleanupStateForTests,
   shouldCleanupManagedResources,
   type DesiredStateCleanupDependencies,
@@ -302,4 +303,28 @@ test("desired-state cleanup integrates warm-pool orphan sweep and surfaces failu
   assert.equal(errResult.removedContainers, 0);
   assert.equal(errResult.residualContainers, 1);
   assert.equal(errResult.failures, 1);
+});
+
+test("loadProtectedWarmPoolSandboxIds includes active worker_sandbox_leases during rebindLease-to-DB window", async () => {
+  const queries: string[] = [];
+  const fakeDb = (async (strings: TemplateStringsArray) => {
+    const queryText = strings.join("?");
+    queries.push(queryText);
+    if (queryText.includes("FROM worker_sandbox_leases")) {
+      return [{ sandbox_id: "sbx-lease-provisioning" }];
+    }
+    if (queryText.includes("FROM job_attempt_effects")) {
+      return [{ sandbox_id: "sbx-pending-host-cleanup" }];
+    }
+    return [{ sandbox_id: "sbx-running-job" }];
+  }) as unknown as Parameters<typeof loadProtectedWarmPoolSandboxIds>[0];
+
+  const protectedIds = await loadProtectedWarmPoolSandboxIds(fakeDb);
+  assert.equal(queries.length, 3);
+  assert.ok(queries.some((q) => q.includes("FROM worker_sandbox_leases l") && q.includes("JOIN jobs j ON j.id::text = l.job_id")));
+  assert.deepEqual([...protectedIds].sort(), [
+    "sbx-lease-provisioning",
+    "sbx-pending-host-cleanup",
+    "sbx-running-job",
+  ]);
 });

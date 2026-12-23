@@ -92,7 +92,6 @@ async function createRealRunner(): Promise<SandboxRunner> {
       : bindGatewayProxyToOpenSandboxNetwork,
   }, {
     kubernetesResources: config.runtime.openSandbox.kubernetes,
-    onWarmPoolCleanupFailure,
     ...(warmPool ? { warmPool } : {}),
   });
   registerWarmPoolImageInvalidator((imageRef) => realRunner.invalidateWarmPoolImage(imageRef));

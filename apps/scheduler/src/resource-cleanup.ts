@@ -20,17 +20,18 @@ const ACTIVE_JOB_STATUSES = ["claimed", "provisioning", "running", "waiting_huma
 /**
  * 加载所有不可被 warm-pool 孤儿清理回收的受保护沙箱 ID：
  * - 处于 claimed / provisioning / running / waiting_human 的 Job 当前绑定的 sandbox_id；
- * - 仍存在未结清 host_cleanup 效果的 agent_run 沙箱（避免绕过宿主机进程清理栅栏）。
+ * - 仍存在未结清 host_cleanup 效果的 agent_run 沙箱（避免绕过宿主机进程清理栅栏）；
+ * - worker_sandbox_leases 中已改绑到活跃 Job 的在途租约（覆盖 rebindLease 后、jobs.sandbox_id 落库前窗口）。
  */
-export async function loadProtectedWarmPoolSandboxIds(): Promise<Set<string>> {
-  const [jobRows, effectRows] = await Promise.all([
-    sql<Array<{ sandbox_id: string }>>`
+export async function loadProtectedWarmPoolSandboxIds(db: typeof sql = sql): Promise<Set<string>> {
+  const [jobRows, effectRows, leaseRows] = await Promise.all([
+    db<Array<{ sandbox_id: string }>>`
       SELECT DISTINCT sandbox_id
         FROM jobs
        WHERE status = ANY(${[...ACTIVE_JOB_STATUSES]})
          AND sandbox_id IS NOT NULL
          AND sandbox_id <> ''`,
-    sql<Array<{ sandbox_id: string }>>`
+    db<Array<{ sandbox_id: string }>>`
       SELECT DISTINCT e.resource_identity_json->>'sandbox_id' AS sandbox_id
         FROM job_attempt_effects e
        WHERE e.effect_kind = 'agent_run'
@@ -42,10 +43,18 @@ export async function loadProtectedWarmPoolSandboxIds(): Promise<Set<string>> {
            OR (jsonb_array_length(COALESCE(e.intent_json->'host_process_audits', '[]'::jsonb)) > 0
              AND COALESCE(e.intent_json->'host_cleanup'->>'state', 'pending') = 'pending')
          )`,
+    db<Array<{ sandbox_id: string }>>`
+      SELECT DISTINCT l.sandbox_id
+        FROM worker_sandbox_leases l
+        JOIN jobs j ON j.id::text = l.job_id
+       WHERE j.status = ANY(${[...ACTIVE_JOB_STATUSES]})
+         AND l.sandbox_id IS NOT NULL
+         AND l.sandbox_id <> ''`,
   ]);
   const ids = new Set<string>();
   for (const row of jobRows) if (row.sandbox_id) ids.add(String(row.sandbox_id));
   for (const row of effectRows) if (row.sandbox_id) ids.add(String(row.sandbox_id));
+  for (const row of leaseRows) if (row.sandbox_id) ids.add(String(row.sandbox_id));
   return ids;
 }
 
