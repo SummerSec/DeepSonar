@@ -185,6 +185,7 @@ test("defaultSharedAssetIsolationModeForJob maps all job types and isolation ove
   assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "review", isVerificationReview: true }), "independent_review");
   assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "review", isGoalReview: true }), "independent_review");
   assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "report" }), "report");
+  assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "goal_dispatcher" }), "system_asset_free");
   assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "native_platform_status_summary" }), "system_asset_free");
   assert.equal(defaultSharedAssetIsolationModeForJob({ jobType: "platform_status_summary" }), "system_asset_free");
   assert.equal(
