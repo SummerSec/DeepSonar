@@ -227,6 +227,72 @@ test("isolation modes and initial delivery selection enforce zero initial bytes 
     selectInitialDeliveredSharedAssets(reportSnapshot, reportJob).map((item) => item.version_id),
     [reportAsset.version_id],
   );
+  const reportWithSourcePlan = planAttemptSharedAssetsPreparation(reportSnapshot, reportJob);
+  assert.equal(reportWithSourcePlan.createVolume, true);
+  assert.equal(reportWithSourcePlan.isolationMode, "report");
+  assert.equal(reportWithSourcePlan.skipReason, "none");
+  assert.equal(reportWithSourcePlan.onDemandEnabled, false);
+});
+
+test("Target B: hub_reason、system_asset_free 与未显式声明输入资产的 report 严格跳过建卷（零冗余挂载）", () => {
+  const candidate = sampleCandidate({ initial_delivery: true });
+
+  // 1. hub_reason 即使快照缺失 role_kind=hub 且携带 request_shared_asset / initial_delivery，仍 fail-closed 为 catalog_readonly 零建卷。
+  const degradedHubSnapshot = baseSnapshot({
+    name: "hub_reason",
+    role_kind: "role",
+    platform_tools: ["list_shared_assets", "request_shared_asset"],
+    shared_assets: [candidate],
+    shared_assets_isolation_mode: "standard",
+  });
+  assert.equal(resolveSnapshotSharedAssetIsolationMode(degradedHubSnapshot, "hub_reason"), "catalog_readonly");
+  assert.equal(resolveSnapshotSharedAssetIsolationMode({ ...degradedHubSnapshot, name: "custom" }, "hub_reason"), "catalog_readonly");
+  const hubPlan = planAttemptSharedAssetsPreparation(degradedHubSnapshot, { type: "hub_reason" });
+  assert.equal(hubPlan.createVolume, false);
+  assert.equal(hubPlan.isolationMode, "catalog_readonly");
+  assert.equal(hubPlan.skipReason, "catalog_readonly_no_mount");
+  assert.equal(hubPlan.onDemandEnabled, false);
+  assert.deepEqual(hubPlan.initialAssets, []);
+
+  // 2. goal_dispatcher / platform_status_summary / native_platform_status_summary 即使缺失 role_kind=system 也强制 system_asset_free 零建卷。
+  for (const sysType of ["goal_dispatcher", "platform_status_summary", "native_platform_status_summary"] as const) {
+    const sysSnap = baseSnapshot({
+      name: sysType,
+      role_kind: "role",
+      shared_assets: [candidate],
+      platform_tools: ["list_shared_assets", "request_shared_asset"],
+    });
+    const sysPlan = planAttemptSharedAssetsPreparation(sysSnap, { type: sysType });
+    assert.equal(sysPlan.createVolume, false, `${sysType} must never create a shared-assets volume`);
+    assert.equal(sysPlan.isolationMode, "system_asset_free");
+    assert.equal(sysPlan.skipReason, "asset_free_isolation");
+    assert.equal(sysPlan.candidateCount, 0);
+    assert.equal(sysPlan.onDemandEnabled, false);
+    assert.deepEqual(sysPlan.initialAssets, []);
+  }
+
+  // 3. report 未显式声明 shared_asset_sources（缺失、空数组、摘要非法或不匹配）时跳过建卷与 busybox 拷贝。
+  const reportSnap = baseSnapshot({
+    name: "report",
+    role_kind: "system",
+    platform_tools: ["list_shared_assets", "request_shared_asset", "mark_job_done"],
+    shared_assets: [candidate],
+  });
+  for (const jobPayload of [
+    undefined,
+    {},
+    { report_input_json: JSON.stringify({ summary_only: true }) },
+    { report_input_json: JSON.stringify({ shared_asset_sources: [] }) },
+    { report_input_json: JSON.stringify({ shared_asset_sources: [{ version_id: candidate.version_id, content_sha256: "not-a-sha" }] }) },
+    { report_input_json: JSON.stringify({ shared_asset_sources: [{ version_id: candidate.version_id, content_sha256: "f".repeat(64) }] }) },
+  ]) {
+    const plan = planAttemptSharedAssetsPreparation(reportSnap, { type: "report", payload_json: jobPayload });
+    assert.equal(plan.createVolume, false, `report without matching explicit sources must skip volume: ${JSON.stringify(jobPayload)}`);
+    assert.equal(plan.isolationMode, "report");
+    assert.equal(plan.skipReason, "report_without_explicit_sources");
+    assert.equal(plan.onDemandEnabled, false);
+    assert.deepEqual(plan.initialAssets, []);
+  }
 });
 
 test("executor runtime artifacts distinguish candidate_count from initial_delivered_count honestly", () => {

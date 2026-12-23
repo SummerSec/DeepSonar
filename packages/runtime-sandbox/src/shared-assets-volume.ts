@@ -24,6 +24,7 @@ import {
   reconcileOnDemandViaHelper,
   type IsolatedHelperRunner,
 } from "./shared-assets-docker-helper.js";
+import type { SharedAssetsCasFileInput, SharedAssetsCasVolumeManager } from "./shared-assets-cas-volume.js";
 
 const JOB_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MANAGED_VOLUME_NAME_RE = /^deepsonar-assets-g([0-9a-f]{32})$/;
@@ -292,6 +293,12 @@ export interface PreparationInput {
   catalog: unknown;
   generation?: string;
   allocationReceipt?: string;
+  /**
+   * 可选项目/租户级 CAS 作用域键（如 `project:<uuid>`）。
+   * 仅当 `onDemandEnabled !== true`、配置了 `casManager`、`files` 非空且全部携带合法 `sha256` 与 `byteLength` 时，
+   * 允许复用不可变内容寻址只读卷（0 busybox 容器、0 拷贝）；按需动态交付严禁走 CAS。
+   */
+  casScopeKey?: string;
   assertCurrent?: AssertCurrent;
   /**
    * #1333：真实复制进度。只有实际搬运字节的那一次 docker cp 前后各回调一次，
@@ -439,6 +446,7 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
     // 批量拷贝单独超时：沿用控制类的 60 秒窗口会把大资产拷成一次 SIGTERM，错误只剩退出码 143。
     private readonly executeCopy: DockerCommand = dockerCopy,
     private readonly volumeRootResolver?: SharedAssetVolumeRootResolver,
+    private readonly casManager?: SharedAssetsCasVolumeManager,
   ) {
     if (!IMMUTABLE_OCI_REF_RE.test(helperImage)) {
       throw new Error("共享资产 helper 镜像必须是带小写 sha256 digest 的不可变 OCI 引用");
@@ -452,9 +460,39 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
       onDemandEnabled: input.onDemandEnabled ?? false,
     });
     if (!decision.createVolume) return null;
+    managedSharedAssetsVolumeName(input.jobId); // Validate Job identity without using it as a Docker resource name.
+    if (
+      this.casManager
+      && input.onDemandEnabled !== true
+      && typeof input.casScopeKey === "string"
+      && input.casScopeKey.trim().length > 0
+      && input.files.length > 0
+      && input.files.every((file) =>
+        typeof file.sha256 === "string"
+        && /^[0-9a-f]{64}$/.test(file.sha256.trim().toLowerCase())
+        && typeof file.byteLength === "number"
+        && Number.isSafeInteger(file.byteLength)
+        && file.byteLength >= 0,
+      )
+    ) {
+      const casFiles: SharedAssetsCasFileInput[] = input.files.map((file) => ({
+        sourcePath: file.sourcePath,
+        relativePath: file.relativePath,
+        sha256: file.sha256!.trim().toLowerCase(),
+        byteLength: file.byteLength!,
+        ...(file.versionId ? { versionId: file.versionId } : {}),
+      }));
+      const ensured = await this.casManager.ensure({
+        scopeKey: input.casScopeKey,
+        files: casFiles,
+        catalog: input.catalog,
+        assertCurrent: input.assertCurrent,
+        onProgress: input.onProgress,
+      });
+      return ensured.volumeName;
+    }
     const generation = (input.generation ?? randomUUID()).toLowerCase();
     const name = onDemandSharedAssetsVolumeName(generation);
-    managedSharedAssetsVolumeName(input.jobId); // Validate Job identity without using it as a Docker resource name.
     const canonicalJobId = input.jobId.toLowerCase();
     const attemptId = input.attemptId?.trim() || undefined;
     const receipt = input.allocationReceipt;

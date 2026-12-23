@@ -13,11 +13,13 @@ import {
   executeRequestSharedAsset,
   materializeSharedAssetBlob,
   readAttemptSharedAssetsVolumeBinding,
+  resolveSnapshotSharedAssetIsolationMode,
   selectInitialDeliveredSharedAssets,
   settleInitialSharedAssetDeliveries,
   SharedAssetDeliveryRejectionError,
   type SharedAssetDeliveryRuntime,
   type SharedAssetDeliverySuccess,
+  type SharedAssetIsolationMode,
   type SharedAssetSelection,
 } from "./domains/shared-assets/index.js";
 
@@ -31,8 +33,18 @@ export function createVolumeManagerDeliveryRuntime(
   };
 }
 
+export type SharedAssetVolumeSkipReason =
+  | "none"
+  | "asset_free_isolation"
+  | "catalog_readonly_no_mount"
+  | "report_without_explicit_sources"
+  | "no_candidates"
+  | "no_initial_and_on_demand_disabled";
+
 export interface AttemptSharedAssetsPreparationPlan {
   createVolume: boolean;
+  isolationMode: SharedAssetIsolationMode;
+  skipReason: SharedAssetVolumeSkipReason;
   candidateCount: number;
   onDemandEnabled: boolean;
   initialAssets: SharedAssetSelection[];
@@ -40,25 +52,89 @@ export interface AttemptSharedAssetsPreparationPlan {
 }
 
 /**
- * 计算单次 Attempt 的共享资产卷准备计划（ADR-0033 阶段 C）：
+ * 计算单次 Attempt 的共享资产卷准备计划（ADR-0033 阶段 C + Target B 零冗余挂载）：
  * - 已删除旧全量预挂载分支，仅初始必需交付项进入 `initialAssets`；
- * - 无候选且无初始文件时 `createVolume = false`（不建空卷）；
- * - 有候选且允许运行期按需补取时 `createVolume = true`，允许初始 0 文件建隔离发布子树卷。
+ * - `system_asset_free` / `knowledge_isolated` / `trial_arm_asset_free` 与 `catalog_readonly`（含 `hub_reason`）
+ *   一律短路返回 `createVolume = false`（零卷、零 busybox 拷贝）；
+ * - `report` 未显式声明匹配冻结 `shared_asset_sources` 时短路返回 `createVolume = false`（零空卷、零 busybox 拷贝）；
+ * - 无候选且无初始文件时 `createVolume = false`；有候选且允许运行期按需补取时 `createVolume = true`。
  */
 export function planAttemptSharedAssetsPreparation(
   snapshot: AgentRuntimeSnapshot,
   job?: { type?: string | null; payload_json?: unknown },
 ): AttemptSharedAssetsPreparationPlan {
   const candidates = snapshot.shared_assets ?? [];
+  const isolationMode = resolveSnapshotSharedAssetIsolationMode(snapshot, job?.type);
+  if (
+    isolationMode === "knowledge_isolated"
+    || isolationMode === "trial_arm_asset_free"
+    || isolationMode === "system_asset_free"
+  ) {
+    return {
+      createVolume: false,
+      isolationMode,
+      skipReason: "asset_free_isolation",
+      candidateCount: 0,
+      onDemandEnabled: false,
+      initialAssets: [],
+      catalog: buildJobSharedAssetCatalog({
+        revision: snapshot.shared_assets_revision,
+        assets: [],
+        candidateCount: 0,
+        onDemandEnabled: false,
+      }),
+    };
+  }
+  if (isolationMode === "catalog_readonly") {
+    return {
+      createVolume: false,
+      isolationMode,
+      skipReason: "catalog_readonly_no_mount",
+      candidateCount: candidates.length,
+      onDemandEnabled: false,
+      initialAssets: [],
+      catalog: buildJobSharedAssetCatalog({
+        revision: snapshot.shared_assets_revision,
+        assets: [],
+        candidateCount: candidates.length,
+        onDemandEnabled: false,
+      }),
+    };
+  }
+
   const onDemandEnabled = canSnapshotRequestSharedAssets(snapshot, job?.type);
   const initialAssets = selectInitialDeliveredSharedAssets(snapshot, job ?? {});
+  if (isolationMode === "report" && initialAssets.length === 0) {
+    return {
+      createVolume: false,
+      isolationMode,
+      skipReason: "report_without_explicit_sources",
+      candidateCount: candidates.length,
+      onDemandEnabled: false,
+      initialAssets: [],
+      catalog: buildJobSharedAssetCatalog({
+        revision: snapshot.shared_assets_revision,
+        assets: [],
+        candidateCount: candidates.length,
+        onDemandEnabled: false,
+      }),
+    };
+  }
+
   const decision = evaluateOnDemandVolumeNeed({
     candidateCount: candidates.length,
     initialFileCount: initialAssets.length,
     onDemandEnabled,
   });
+  const skipReason: SharedAssetVolumeSkipReason = decision.createVolume
+    ? "none"
+    : candidates.length === 0 && initialAssets.length === 0
+      ? "no_candidates"
+      : "no_initial_and_on_demand_disabled";
   return {
     createVolume: decision.createVolume,
+    isolationMode,
+    skipReason,
     candidateCount: candidates.length,
     onDemandEnabled,
     initialAssets,

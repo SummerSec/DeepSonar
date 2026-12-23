@@ -1,8 +1,9 @@
 # DeepSonar official Agent runtime. Build with TOOLSET=base or TOOLSET=audit.
+# 保留稳定多阶段/分层结构（不经 FROM scratch 单层压扁），使 deepsonar-base、deepsonar-audit
+# 及衍生运行时镜像在宿主机 OverlayFS lowerdir 与内核 Page Cache 间共享重型基础层与 CLI 层。
 ARG BASE_IMAGE=node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
 FROM ${BASE_IMAGE} AS runtime-rootfs
 
-ARG TOOLSET=base
 ARG GIT_VERSION=1:2.39.5-0+deb12u3
 ARG PYTHON_VERSION=3.11.2-1+b1
 ARG CA_CERTIFICATES_VERSION=20230311+deb12u1
@@ -26,14 +27,13 @@ ARG PI_WEB_ACCESS_INTEGRITY=sha512-MiE3NO5Rx/b9waOtHjKyutQH39aPVHnS6i5aR1qx38mKu
 ARG PI_OBSERVATIONAL_MEMORY_VERSION=3.1.4
 ARG PI_OBSERVATIONAL_MEMORY_INTEGRITY=sha512-jgQbFyLMs4wWhkf6F0voOgzMwtIXsb8+ks0MsPKpPxkdpyMX5E/el6Mk/vJ40m8GlKwBIsCKjL1r7Z2U8dCtmA==
 
+# 公共底层 1：base 与 audit 100% 共享的基础 APT 工具链（不引用 TOOLSET，避免过早分叉缓存层）
 COPY agent-harness/base-apt-runtime.json agent-harness/base-apt-inputs.mjs /opt/deepsonar/
 COPY agent-harness/base-cli-lifecycle.json agent-harness/base-cli-install.mjs /opt/deepsonar/
 COPY agent-harness/fetch-verified.sh /opt/deepsonar/fetch-verified.sh
 RUN set -eu; \
   node /opt/deepsonar/base-apt-inputs.mjs /opt/deepsonar/base-apt-runtime.json; \
-  test "$TOOLSET" = base -o "$TOOLSET" = audit; \
   packages="git=${GIT_VERSION} python3=${PYTHON_VERSION} ca-certificates=${CA_CERTIFICATES_VERSION} curl=${CURL_VERSION} ripgrep=${RIPGREP_VERSION} jq=${JQ_VERSION} libjq1=${JQ_VERSION} file=${FILE_VERSION} unzip=${UNZIP_VERSION} xz-utils=${XZ_VERSION}"; \
-  if [ "$TOOLSET" = audit ]; then packages="$packages binutils=${BINUTILS_VERSION}"; fi; \
   for attempt in 1 2 3; do \
     if apt-get -o Acquire::Retries=3 update; then \
       node /opt/deepsonar/base-apt-inputs.mjs /opt/deepsonar/base-apt-runtime.json verify-lists; \
@@ -45,8 +45,7 @@ RUN set -eu; \
   rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* \
     /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/locale/*
 
-# Pi's find tool needs --no-require-git (fd >= 8.7); bookworm fd-find is older.
-# A PATH binary also avoids Pi's unverified releases/latest download at runtime.
+# 公共底层 2：fd 二进制（Pi find 需要 --no-require-git，fd >= 8.7）
 RUN set -eu; \
   case "$TARGETARCH" in \
     amd64) target=x86_64; sha="$FD_AMD64_SHA256" ;; \
@@ -63,6 +62,7 @@ RUN set -eu; \
   fd --no-require-git --glob --max-results 1 '*' /tmp >/dev/null; \
   rm -rf "/tmp/$name" /tmp/fd.tar.gz
 
+# 公共底层 3：dsh 与 pi-coding-agent 运行时（base 与 audit 100% 共享层与 Page Cache）
 COPY agent-harness/base-cli-runtime/package.json /opt/deepsonar/base-cli/package.json
 COPY agent-harness/base-cli-runtime/package-lock.json /opt/deepsonar/base-cli/package-lock.json
 COPY agent-harness/pi-extensions-base-runtime/package.json /opt/deepsonar/pi-extensions/package.json
@@ -92,20 +92,37 @@ RUN set -eu; \
 # 只能证明 Node 自带的副本，所以另读 DSH vendor 实际安装的 package.json。
 RUN node -p '(() => { const { createRequire } = require("node:module"); const { readFileSync } = require("node:fs"); const piDir = "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent"; const pi = createRequire(piDir + "/package.json"); const u = pi.resolve("undici/package.json"); return JSON.stringify({ node: process.version, undici_bundled: process.versions.undici, undici_dsh: require("/opt/deepsonar/dsh/node_modules/undici/package.json").version, undici_pi: require(u).version, pi: JSON.parse(readFileSync(piDir + "/package.json", "utf8")).version }); })()'
 
+# 公共底层 4：pi-observational-memory 及其受控包装层（base 与 audit 100% 共享）
 RUN set -eu; \
-  test "$TOOLSET" = base -o "$TOOLSET" = audit; \
   test "$(node -e 'const p=require("/opt/deepsonar/pi-extensions/package-lock.json").packages["node_modules/pi-observational-memory"]; process.stdout.write(p?.version ?? "")')" = "$PI_OBSERVATIONAL_MEMORY_VERSION"; \
   test "$(node -e 'const p=require("/opt/deepsonar/pi-extensions/package-lock.json").packages["node_modules/pi-observational-memory"]; process.stdout.write(p?.integrity ?? "")')" = "$PI_OBSERVATIONAL_MEMORY_INTEGRITY"; \
   npm ci --omit=dev --ignore-scripts --no-audit --no-fund --prefix /opt/deepsonar/pi-extensions; \
   node -e 'const fs=require("node:fs"),root=process.argv[3]||"/opt/deepsonar/pi-extensions",p=JSON.parse(fs.readFileSync(root+"/package-lock.json")).packages["node_modules/pi-observational-memory"],installed=JSON.parse(fs.readFileSync(root+"/node_modules/pi-observational-memory/package.json")); if(p?.version!==process.argv[1]||p?.integrity!==process.argv[2]||p?.resolved!=="https://registry.npmjs.org/pi-observational-memory/-/pi-observational-memory-"+process.argv[1]+".tgz"||installed.name!=="pi-observational-memory"||installed.version!==process.argv[1]||installed.license!=="MIT"||!fs.existsSync(root+"/node_modules/pi-observational-memory/src/index.ts")) throw new Error("PI_OM_INSTALL_IDENTITY_MISMATCH");' "$PI_OBSERVATIONAL_MEMORY_VERSION" "$PI_OBSERVATIONAL_MEMORY_INTEGRITY"; \
-  if [ "$TOOLSET" != audit ]; then npm cache clean --force; exit 0; fi; \
-  test "$(npm view pi-web-access@${PI_WEB_ACCESS_VERSION} dist.integrity)" = "$PI_WEB_ACCESS_INTEGRITY"; \
-  npm install --omit=dev --no-audit --no-fund --prefix /opt/deepsonar/pi-extensions \
-    pi-web-access@${PI_WEB_ACCESS_VERSION}; \
   npm cache clean --force
 
 COPY agent-harness/pi-observational-memory-governed.ts /opt/deepsonar/pi-extensions/deepsonar-observational-memory.ts
 RUN test -s /opt/deepsonar/pi-extensions/deepsonar-observational-memory.ts
+
+# 仅在此处引入 TOOLSET，使 base 与 audit 共享上述全部重型只读层；
+# audit 在顶部薄增量层追加 binutils（仍走固定 APT 快照与 verify-lists）与 pi-web-access。
+ARG TOOLSET=base
+RUN set -eu; \
+  test "$TOOLSET" = base -o "$TOOLSET" = audit; \
+  if [ "$TOOLSET" != audit ]; then npm cache clean --force; exit 0; fi; \
+  for attempt in 1 2 3; do \
+    if apt-get -o Acquire::Retries=3 update; then \
+      node /opt/deepsonar/base-apt-inputs.mjs /opt/deepsonar/base-apt-runtime.json verify-lists; \
+      if apt-get -o Acquire::Retries=3 install -y --no-install-recommends "binutils=${BINUTILS_VERSION}"; then break; fi; \
+    fi; \
+    if [ "$attempt" = 3 ]; then exit 1; fi; \
+    rm -rf /var/lib/apt/lists/*; sleep 2; \
+  done; \
+  rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* \
+    /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/locale/*; \
+  test "$(npm view pi-web-access@${PI_WEB_ACCESS_VERSION} dist.integrity)" = "$PI_WEB_ACCESS_INTEGRITY"; \
+  npm install --omit=dev --no-audit --no-fund --prefix /opt/deepsonar/pi-extensions \
+    pi-web-access@${PI_WEB_ACCESS_VERSION}; \
+  npm cache clean --force
 
 COPY agent-harness/runtime-images.json /opt/deepsonar/runtime-images.json
 COPY agent-harness/write-tool-manifest.mjs /opt/deepsonar/write-tool-manifest.mjs
@@ -122,13 +139,6 @@ RUN node /opt/deepsonar/materialize-runtime-manuals.mjs \
   --image-key "deepsonar-$TOOLSET" \
   && rm -rf /opt/deepsonar/runtime-manuals /opt/deepsonar/materialize-runtime-manuals.mjs
 
-WORKDIR /workspace
-
-# Collapse the finished rootfs into one runtime layer. This removes bytes hidden
-# behind package upgrades/deletions in earlier layers, so the enforced size
-# budget reflects what users actually pull and store.
-FROM scratch
-ARG TOOLSET=base
 ARG OCI_TITLE="DeepSonar Runtime"
 ARG OCI_DESCRIPTION="DeepSonar official governed Agent sandbox runtime."
 LABEL io.deepsonar.contract="deepsonar.runtime.contract/v1" \
@@ -142,6 +152,7 @@ LABEL io.deepsonar.contract="deepsonar.runtime.contract/v1" \
       org.opencontainers.image.documentation="https://github.com/SummerSec/DeepSonar/blob/main/docs/RELEASE_RUNTIME_IMAGES.md" \
       org.opencontainers.image.licenses="LicenseRef-DeepSonar-Proprietary"
 ENV IS_SANDBOX=1
-COPY --from=runtime-rootfs / /
+# 显式清空上游 node:24-bookworm-slim 的 docker-entrypoint.sh，保持与原先一致的纯命令行入口语义。
+ENTRYPOINT []
 WORKDIR /workspace
 CMD ["sleep", "infinity"]
