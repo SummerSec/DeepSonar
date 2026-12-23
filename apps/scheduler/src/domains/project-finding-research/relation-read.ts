@@ -128,6 +128,29 @@ function emptyPage(findingId: string, projectId: string): StrongRelationPage {
   };
 }
 
+/** 双索引有界扫描（PK + project_finding_relations_right），替代 OR + ORDER BY CASE 全扫排序。 */
+export function relationWindowQuery(
+  tx: Db,
+  projectId: string,
+  generation: string,
+  findingId: string,
+  after: string | null,
+) {
+  return tx`SELECT * FROM (
+    (SELECT *, right_id AS peer_id FROM project_finding_relations
+      WHERE project_id = ${projectId}::uuid AND generation = ${generation}::uuid AND left_id = ${findingId}::uuid
+        ${after ? tx`AND right_id > ${after}::uuid` : tx``}
+      ORDER BY right_id LIMIT ${RELATION_RESULT_LIMIT + 1})
+    UNION ALL
+    (SELECT *, left_id AS peer_id FROM project_finding_relations
+      WHERE project_id = ${projectId}::uuid AND generation = ${generation}::uuid AND right_id = ${findingId}::uuid
+        ${after ? tx`AND left_id > ${after}::uuid` : tx``}
+      ORDER BY left_id LIMIT ${RELATION_RESULT_LIMIT + 1})
+  ) relations
+  ORDER BY peer_id
+  LIMIT ${RELATION_RESULT_LIMIT + 1}`;
+}
+
 async function readStrongRelationPageInTransaction(
   findingId: string,
   cursor: RelationCursor | null,
@@ -189,12 +212,17 @@ async function readStrongRelationPageInTransaction(
     items: [],
   };
   if (readStatus === "blocked" || !work?.active_generation) return result;
-  const rows = await tx`SELECT * FROM project_finding_relations
-    WHERE project_id = ${envelope.project_id}::uuid AND generation = ${work.active_generation}::uuid
-      AND ((left_id = ${findingId}::uuid ${cursor ? tx`AND right_id > ${cursor.after}::uuid` : tx``})
-        OR (right_id = ${findingId}::uuid ${cursor ? tx`AND left_id > ${cursor.after}::uuid` : tx``}))
-    ORDER BY CASE WHEN left_id = ${findingId}::uuid THEN right_id ELSE left_id END
-    LIMIT ${RELATION_RESULT_LIMIT + 1}`;
+  // 强关系未发布且未显式请求抑制项时，直接短路返回空列表，跳过关系扫描与逐 peer 复验 SQL。
+  if (!STRONG_RELATIONS_PUBLISHED && !includeSuppressed) {
+    if (result.pair_truncated) {
+      result.read_status = "truncated";
+      result.read_reason = result.read_reason ?? "DERIVATION_PAIR_LIMIT";
+    }
+    return result;
+  }
+  const rows = await relationWindowQuery(
+    tx, envelope.project_id, String(work.active_generation), findingId, cursor?.after ?? null,
+  );
   const pageRows = rows.slice(0, RELATION_RESULT_LIMIT);
   for (const row of pageRows) {
     const leftId = String(row.left_id);
@@ -325,6 +353,31 @@ export async function readCanvasStrongRelations(
       WHERE j.canvas_id = ${canvasId}::text AND f.project_id = ${canvas.project_id}::uuid
       ORDER BY f.id LIMIT ${CANVAS_FINDING_LIMIT + 1}`;
     const findingTruncated = findings.length > CANVAS_FINDING_LIMIT;
+    const findingCount = Math.min(findings.length, CANVAS_FINDING_LIMIT);
+    // 未发布态画布级查询直接短路返回空列表，避免最坏 500×105 = 52,500 次无意义 SQL。
+    if (!STRONG_RELATIONS_PUBLISHED && !includeSuppressed) {
+      return {
+        authority_basis: IDENTITY_SOURCE_AUTHORITY_BASIS,
+        independent_external_verification: false,
+        canvas_id: String(canvas.id),
+        project_id: String(canvas.project_id),
+        quality_gate_status: STRONG_RELATION_QUALITY_GATE_STATUS,
+        published: STRONG_RELATIONS_PUBLISHED,
+        read_status: findingTruncated ? "truncated" : "complete",
+        read_reason: findingTruncated ? "CANVAS_FINDING_LIMIT" : null,
+        truncated: findingTruncated,
+        finding_count: findingCount,
+        query_budget: {
+          max_findings: CANVAS_FINDING_LIMIT,
+          max_relations: CANVAS_RELATION_LIMIT,
+          max_response_bytes: CANVAS_RESPONSE_BYTES,
+          used_findings: 0,
+          used_relations: 0,
+          used_response_bytes: 0,
+        },
+        items: [],
+      };
+    }
     const budget: ReadBudget = { usedRelations: 0, usedBytes: 0 };
     const items: CanvasStrongRelationPage["items"] = [];
     const seen = new Set<string>();
