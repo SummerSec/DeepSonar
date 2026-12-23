@@ -129,3 +129,13 @@ test("base CLI and OM locks cover the full npm graph and retain declared root/SD
   const [major, minor] = arg("FD_VERSION").split(".").map(Number);
   assert.ok(major > 8 || (major === 8 && minor >= 7), "Pi find requires --no-require-git");
 });
+
+test("Dockerfile.agent preserves shared base layers for Page Cache and clears upstream Node entrypoint", () => {
+  const docker = readFileSync(new URL("../deploy/Dockerfile.agent", import.meta.url), "utf8");
+  assert.doesNotMatch(docker, /^\s*FROM\s+scratch\b/m, "Dockerfile.agent must not flatten layers via FROM scratch");
+  assert.match(docker, /^\s*ENTRYPOINT\s+\[\]\s*$/m, "Dockerfile.agent must clear upstream node docker-entrypoint.sh");
+  const toolsetArgIdx = docker.search(/^\s*ARG\s+TOOLSET=base\b/m);
+  const omCopyIdx = docker.indexOf("COPY agent-harness/pi-observational-memory-governed.ts");
+  assert.ok(toolsetArgIdx > 0 && omCopyIdx > 0 && toolsetArgIdx > omCopyIdx,
+    "ARG TOOLSET must be introduced after shared APT/fd/CLI/OM layers so base and audit share lowerdirs");
+});
