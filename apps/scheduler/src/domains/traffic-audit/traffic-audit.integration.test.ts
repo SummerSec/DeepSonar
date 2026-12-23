@@ -1946,12 +1946,15 @@ for key, path, body in [("retry", "/p15-retry-only", b"retry-ok"), ("unknown", "
       await openTrafficCaptureSession({ projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: interruptedAtt, agentInstanceId: "audit:tls-reset", agentRole: "explore", captureMode: "mitmproxy_transparent", decryptionAuthorized: true }, sql);
       const { token: interruptedToken } = issueTrafficAuditIngestToken({ projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: interruptedAtt, agentInstanceId: "audit:tls-reset", agentRole: "explore" });
       const largeBundleB64 = Buffer.alloc(7 * 1024 * 1024, 0x42).toString("base64");
+      const recentObservedBaseMs = Date.now() - 60_000;
+      const interruptedObservedAt = new Date(recentObservedBaseMs).toISOString();
+      const completeObservedAt = new Date(recentObservedBaseMs + 5_000).toISOString();
       const interruptedIngestRes = await app.inject({
         method: "POST", url: `/internal/traffic-audit/v1/attempts/${interruptedAtt}/ingest`, headers: { authorization: `Bearer ${interruptedToken}` },
         payload: {
           records: [
-            { seq: 0, agent_instance_id: "audit:tls-reset", agent_role: "explore", traffic_class: "target", protocol: "https", capture_status: "interrupted", visibility_reason: "tls_handshake_failed:curl: (35) SSL_ERROR_SYSCALL", method: "GET", scheme: "https", target_host: "reset.lab.internal", target_port: 443, path_query: "/config.json", status_code: null, observed_at: "2026-12-16T12:03:00.000Z", raw_payload: { kind: "https", request: { method: "GET", url: "https://reset.lab.internal/config.json", headers: [], body_base64: "" }, response: null } },
-            { seq: 1, agent_instance_id: "audit:tls-reset", agent_role: "explore", traffic_class: "target", protocol: "https", capture_status: "complete", visibility_reason: null, method: "GET", scheme: "https", target_host: "bundle.lab.internal", target_port: 443, path_query: "/vendors.js.map", status_code: 200, observed_at: "2026-12-16T12:03:05.000Z", raw_payload: { kind: "https", request: { method: "GET", url: "https://bundle.lab.internal/vendors.js.map", headers: [], body_base64: "" }, response: { status_code: 200, headers: [["Content-Type", "application/json"]], body_base64: largeBundleB64 } } },
+            { seq: 0, agent_instance_id: "audit:tls-reset", agent_role: "explore", traffic_class: "target", protocol: "https", capture_status: "interrupted", visibility_reason: "tls_handshake_failed:curl: (35) SSL_ERROR_SYSCALL", method: "GET", scheme: "https", target_host: "reset.lab.internal", target_port: 443, path_query: "/config.json", status_code: null, observed_at: interruptedObservedAt, raw_payload: { kind: "https", request: { method: "GET", url: "https://reset.lab.internal/config.json", headers: [], body_base64: "" }, response: null } },
+            { seq: 1, agent_instance_id: "audit:tls-reset", agent_role: "explore", traffic_class: "target", protocol: "https", capture_status: "complete", visibility_reason: null, method: "GET", scheme: "https", target_host: "bundle.lab.internal", target_port: 443, path_query: "/vendors.js.map", status_code: 200, observed_at: completeObservedAt, raw_payload: { kind: "https", request: { method: "GET", url: "https://bundle.lab.internal/vendors.js.map", headers: [], body_base64: "" }, response: { status_code: 200, headers: [["Content-Type", "application/json"]], body_base64: largeBundleB64 } } },
           ],
         },
       });

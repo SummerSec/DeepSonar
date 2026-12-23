@@ -109,8 +109,8 @@ if (!testDatabaseUrl) {
         const msgId = randomUUID();
         await sql`INSERT INTO canvas_nodes (id, canvas_id, job_id, node_type, title, status, body_json)
           VALUES (${nodeId}, ${canvasId}, ${jobId}, 'human', ${`msg-${i}`}, 'injected', '{}'::jsonb)`;
-        await sql`INSERT INTO human_messages (id, project_id, canvas_id, target_job_id, target_attempt_id, human_node_id, content, delivery_status, delivered_at)
-          VALUES (${msgId}, ${projectId}, ${canvasId}, ${jobId}, ${attemptId}, ${nodeId}, ${`content-${i}`}, 'injected', now())`;
+        await sql`INSERT INTO human_messages (id, canvas_id, human_node_id, target_kind, target_job_id, body, delivery_status, attempt_id, delivered_at)
+          VALUES (${msgId}, ${canvasId}, ${nodeId}, 'job', ${jobId}, ${`content-${i}`}, 'injected', ${attemptId}, now())`;
         messageIds.push(msgId);
       }
 
@@ -150,27 +150,29 @@ if (!testDatabaseUrl) {
       assert.equal(Number(sessionRow?.records_captured), 60);
       assert.equal(Number(sessionRow?.bytes_captured), exactBytes);
 
-      // 用例 2（部分批次已提交 + 第二条遇 40P01 整批重试）：核对发送端序号集合、落库序号、会话条数与字节数完全一致
+      // 用例 2（部分批次已提交 + 事务 SQL 执行完但在提交前遇 40P01 强制 PG 回滚再重试）：
+      // 先验证部分已提交去重（rec60 已落库，rec61 新增），再验证全新两笔（rec62/rec63）在真实 SQL 写入后回滚、重试前零新增、重试后精确计一次。
       const rec60 = makeRecord(60, "/partial-retry/60", scope);
       const rec61 = makeRecord(61, "/partial-retry/61", scope);
       await ingestTrafficRecord(rec60, { db: sql, blobStore });
 
-      let injectedDeadlock = false;
-      const proxiedDb = new Proxy(sql, {
+      let injectedAfterSql = false;
+      const rollbackVerifyProxy = new Proxy(sql, {
         get(target, prop, receiver) {
           if (prop !== "begin") return Reflect.get(target, prop, receiver);
           return (cb: (tx: unknown) => Promise<unknown>) => target.begin(async (rawTx) => {
-            if (!injectedDeadlock) {
-              injectedDeadlock = true;
+            const res = await cb(rawTx);
+            if (!injectedAfterSql) {
+              injectedAfterSql = true;
               throw Object.assign(new Error("deadlock detected"), { code: "40P01" });
             }
-            return cb(rawTx);
+            return res;
           });
         },
       }) as unknown as typeof sql;
 
-      const retryRes = await ingestTrafficRecordsBatch([rec60, rec61], { db: proxiedDb, blobStore });
-      assert.equal(injectedDeadlock, true);
+      const retryRes = await ingestTrafficRecordsBatch([rec60, rec61], { db: rollbackVerifyProxy, blobStore });
+      assert.equal(injectedAfterSql, true);
       assert.deepEqual(retryRes, { ingested: 1, duplicates: 1, degradedDuplicates: 0 });
 
       const afterRetryRows = await sql<{ seq: number; blob_bytes: number }[]>`
@@ -187,6 +189,61 @@ if (!testDatabaseUrl) {
         WHERE job_id = ${jobId} AND attempt_id = ${attemptId}`;
       assert.equal(Number(sessionAfter?.records_captured), 62);
       assert.equal(Number(sessionAfter?.bytes_captured), exactBytesAfter);
+
+      // 用例 3：全新两笔（rec62/rec63）在事务内完成 INSERT 与 session UPSERT 后提交前抛 40P01，
+      // 在下一次重试开始前单独观测真实 PostgreSQL 已回滚（行与会话增量均为 0），重试提交后精确计入 2 条。
+      const rec62 = makeRecord(62, "/rollback-check/62", scope);
+      const rec63 = makeRecord(63, "/rollback-check/63", scope);
+      let rollbackAttempts = 0;
+      let observedCleanRollback = false;
+      const rollbackProbeProxy = new Proxy(sql, {
+        get(target, prop, receiver) {
+          if (prop !== "begin") return Reflect.get(target, prop, receiver);
+          return (cb: (tx: unknown) => Promise<unknown>) => {
+            rollbackAttempts += 1;
+            const currentAttempt = rollbackAttempts;
+            if (currentAttempt === 2) {
+              // 重试开始前先用外层连接核实第一次事务已完全回滚
+              return (async () => {
+                const [midCount] = await target<{ cnt: number }[]>`
+                  SELECT COUNT(*)::int AS cnt FROM traffic_evidence_records
+                  WHERE job_id = ${jobId} AND attempt_id = ${attemptId}`;
+                const [midSession] = await target<{ records_captured: number }[]>`
+                  SELECT records_captured FROM traffic_capture_sessions
+                  WHERE job_id = ${jobId} AND attempt_id = ${attemptId}`;
+                assert.equal(Number(midCount?.cnt), 62, "第一次 40P01 回滚后新增行必须为 0");
+                assert.equal(Number(midSession?.records_captured), 62, "第一次 40P01 回滚后会话计数增量必须为 0");
+                observedCleanRollback = true;
+                return target.begin(cb as never);
+              })();
+            }
+            return target.begin(async (rawTx) => {
+              const res = await cb(rawTx);
+              if (currentAttempt === 1) {
+                throw Object.assign(new Error("deadlock detected after batch SQL"), { code: "40P01" });
+              }
+              return res;
+            });
+          };
+        },
+      }) as unknown as typeof sql;
+
+      const rollbackRes = await ingestTrafficRecordsBatch([rec62, rec63], { db: rollbackProbeProxy, blobStore });
+      assert.equal(observedCleanRollback, true);
+      assert.equal(rollbackAttempts, 2);
+      assert.deepEqual(rollbackRes, { ingested: 2, duplicates: 0, degradedDuplicates: 0 });
+
+      const finalRows = await sql<{ seq: number; blob_bytes: number }[]>`
+        SELECT seq, blob_bytes FROM traffic_evidence_records
+        WHERE job_id = ${jobId} AND attempt_id = ${attemptId}
+        ORDER BY seq ASC`;
+      assert.deepEqual(finalRows.map((r) => Number(r.seq)), Array.from({ length: 64 }, (_, i) => i));
+      const finalBytes = finalRows.reduce((sum, r) => sum + Number(r.blob_bytes), 0);
+      const [finalSession] = await sql<{ records_captured: number; bytes_captured: number }[]>`
+        SELECT records_captured, bytes_captured FROM traffic_capture_sessions
+        WHERE job_id = ${jobId} AND attempt_id = ${attemptId}`;
+      assert.equal(Number(finalSession?.records_captured), 64);
+      assert.equal(Number(finalSession?.bytes_captured), finalBytes);
     } finally {
       if (endSql) await endSql();
       if (dbCreated) await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`);
