@@ -83,6 +83,9 @@ if (!testDatabaseUrl) {
         sharedAssets,
         { pausePlatformClaims, resumePlatformClaims },
         goalAutopilot,
+        jobAttempts,
+        jobLifecycle,
+        jobControlRecovery,
       ] = await Promise.all([
         import("fastify"),
         import("@fastify/websocket"),
@@ -94,6 +97,9 @@ if (!testDatabaseUrl) {
         import("../shared-assets/application.js"),
         import("../platform-claims/store.js"),
         import("../project-goal-autopilot/index.js"),
+        import("../job-attempt/index.js"),
+        import("../job-lifecycle/index.js"),
+        import("../job-control/recovery.js"),
       ]);
 
       endSql = () => sql.end({ timeout: 5 });
@@ -563,7 +569,111 @@ if (!testDatabaseUrl) {
       assert.deepEqual(page2.scannedProjectIds, [projectB], "第 2 页必须跨过微秒时间戳命中后排项目 B");
       assert.equal(page2.spawned, 1, "第 2 页必须扫描并唤醒靠后项目");
       assert.equal(page2.nextCursor, null, "到达末尾后游标归零以供下轮循环");
-      await sql`UPDATE jobs SET status = 'succeeded' WHERE project_id = ${projectB}::uuid AND type = 'goal_dispatcher'`;
+
+      // 8c. goal_dispatcher 快照零共享资产隔离 + 非 finalize 失败/取消闭环（无 unknown 泄漏 + 3 次熔断停机）
+      const [spawnedBJob] = await sql<{
+        id: string;
+        agent_snapshot_json: {
+          shared_assets?: unknown[];
+          shared_assets_isolation_mode?: string;
+          shared_assets_policy?: { allow_initial_delivery?: boolean; can_list_catalog?: boolean; can_request_assets?: boolean };
+        };
+        payload_json: unknown;
+      }[]>`
+        SELECT id::text AS id, agent_snapshot_json, payload_json
+        FROM jobs
+        WHERE project_id = ${projectB}::uuid AND type = 'goal_dispatcher'
+        ORDER BY created_at DESC
+        LIMIT 1`;
+      assert.ok(spawnedBJob);
+      assert.deepEqual(spawnedBJob.agent_snapshot_json.shared_assets, [], "goal_dispatcher 快照不得冻结无用项目共享资产");
+      assert.equal(spawnedBJob.agent_snapshot_json.shared_assets_isolation_mode, "system_asset_free");
+      assert.equal(spawnedBJob.agent_snapshot_json.shared_assets_policy?.allow_initial_delivery, false);
+
+      // 模拟第 1 次失败：pre-launch 异常前先结算未启动 agent_run，再 failExecution + onGoalDispatcherJobTerminal
+      const attB1 = await jobAttempts.createOrGetActiveAttempt(sql, spawnedBJob.id, { agent_cli: "pi" }, {});
+      const attB1Id = String(attB1.id);
+      await sql`UPDATE jobs SET status = 'running' WHERE id = ${spawnedBJob.id}::uuid`;
+      await jobAttempts.beginEffect(sql, attB1Id, {
+        effectId: `agent_run:${String(attB1.attempt_no)}`,
+        kind: "agent_run",
+        intent: { runner: "real", job_type: "goal_dispatcher" },
+      });
+      await sql.begin(async (txRaw) => {
+        const tx = txRaw as unknown as typeof sql;
+        assert.equal(await jobLifecycle.lockActiveExecution(tx, spawnedBJob.id, attB1Id), true);
+        await jobAttempts.settleUnstartedAgentRunEffect(tx, attB1Id, `agent_run:${String(attB1.attempt_no)}`, "SIMULATED_PRELAUNCH_ERROR");
+        const failedRow = await jobLifecycle.createSqlJobLifecycleApplication(tx).failExecution(
+          spawnedBJob.id,
+          attB1Id,
+          "SIMULATED_PRELAUNCH_ERROR",
+          { reason: "exception" },
+        );
+        assert.ok(failedRow);
+        await goalAutopilot.onGoalDispatcherJobTerminal(
+          tx,
+          { id: spawnedBJob.id, project_id: projectB, payload_json: spawnedBJob.payload_json },
+          "failed",
+          "SIMULATED_PRELAUNCH_ERROR",
+        );
+      });
+      const [effB1] = await sql<{ status: string; settlement_json: { result?: string; external_effect?: boolean } }[]>`
+        SELECT status, settlement_json FROM job_attempt_effects
+        WHERE attempt_id = ${attB1Id}::uuid AND effect_kind = 'agent_run'`;
+      assert.equal(effB1?.status, "settled", "pre-launch 失败不得遗留 unknown agent_run");
+      assert.equal(effB1?.settlement_json?.result, "never_started");
+      assert.equal(effB1?.settlement_json?.external_effect, false);
+      assert.equal((await goalAutopilot.readProjectGoalAutopilotView(sql, projectB))?.current_round?.consecutive_no_progress, 1);
+
+      // 模拟第 2 次失败：通过 cancelJob（返回行不含 payload_json）+ recoverCancelledDerivedJob 收口
+      const evalB2 = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectB, "manual_recheck", null);
+      assert.equal(evalB2.action, "spawned");
+      const cancelledB2 = await jobLifecycle.createSqlJobLifecycleApplication().cancelJob(evalB2.jobId!, "operator_cancel");
+      assert.ok(cancelledB2);
+      await jobControlRecovery.recoverCancelledDerivedJob(cancelledB2, "operator_cancel");
+      assert.equal((await goalAutopilot.readProjectGoalAutopilotView(sql, projectB))?.current_round?.consecutive_no_progress, 2);
+
+      // 模拟第 3 次失败后，下一次评估必须熔断为 halted_no_progress，停止无限派发
+      const evalB3 = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectB, "manual_recheck", null);
+      assert.equal(evalB3.action, "spawned");
+      await sql.begin(async (txRaw) => {
+        const tx = txRaw as unknown as typeof sql;
+        await tx`UPDATE jobs SET status = 'timeout', finished_at = now(), error = 'reaper_timeout' WHERE id = ${evalB3.jobId!}::uuid`;
+        await goalAutopilot.onGoalDispatcherJobTerminal(tx, { id: evalB3.jobId! }, "timeout", "reaper_timeout");
+      });
+      const haltedB = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectB, "project_idle", null);
+      assert.equal(haltedB.action, "halted_no_progress", "连续 3 次非 finalize 终态失败后必须触发无进展停机熔断");
+      const viewAfterHaltB = await goalAutopilot.readProjectGoalAutopilotView(sql, projectB);
+      assert.equal(viewAfterHaltB?.current_round?.sleep_reason_code, "no_progress_halted");
+      assert.equal(viewAfterHaltB?.decisions.filter((d) => d.outcome === "failed").length, 3);
+
+      // 8c. 同轮修改目标递增 revision 后，旧版在途 goal_dispatcher 超时不得污染新版 consecutive_no_progress，且重复回调幂等
+      await goalAutopilot.upsertProjectGoal(sql, projectB, {
+        goal_text: "修订目标 v2：验证旧版调度任务超时不计入新版无进展次数",
+        max_dispatch_per_wake: 1,
+      }, "operator");
+      const evalBRev2 = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectB, "goal_updated", null);
+      assert.equal(evalBRev2.action, "spawned");
+      await goalAutopilot.upsertProjectGoal(sql, projectB, {
+        goal_text: "修订目标 v3：旧版任务仍在途时再次修改同轮目标",
+        max_dispatch_per_wake: 1,
+      }, "operator");
+      await sql.begin(async (txRaw) => {
+        const tx = txRaw as unknown as typeof sql;
+        await tx`UPDATE jobs SET status = 'timeout', finished_at = now(), error = 'stale_reaper_timeout' WHERE id = ${evalBRev2.jobId!}::uuid`;
+        await goalAutopilot.onGoalDispatcherJobTerminal(tx, { id: evalBRev2.jobId! }, "timeout", "stale_reaper_timeout");
+        await goalAutopilot.onGoalDispatcherJobTerminal(tx, { id: evalBRev2.jobId! }, "timeout", "stale_reaper_timeout");
+      });
+      const viewAfterStaleTimeout = await goalAutopilot.readProjectGoalAutopilotView(sql, projectB);
+      assert.equal(viewAfterStaleTimeout?.current_round?.revision, 3);
+      assert.equal(viewAfterStaleTimeout?.current_round?.consecutive_no_progress, 0, "旧版超时不得递增新版无进展计数");
+      const staleDecisions = (viewAfterStaleTimeout?.decisions ?? []).filter(
+        (d) => d.decision_job_id === evalBRev2.jobId,
+      );
+      assert.equal(staleDecisions.length, 1, "重复终态回调不得重复记账");
+      assert.equal(staleDecisions[0]?.goal_revision, 2);
+      assert.equal(staleDecisions[0]?.outcome, "skipped_no_change");
+      assert.equal(staleDecisions[0]?.reason_code, "stale_goal_revision");
 
       // 9. Phase 2 只读交付摘要（绑定验收报告达标 vs 同画布旧报告/错契约/仅挂载材料不达标、零写入不变量、automation_origin 与最小权限隔离）
       const assetA = await sharedAssets.createSharedAsset({

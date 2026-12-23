@@ -130,14 +130,44 @@ async function setupDom() {
     Object.defineProperty(globalThis, k, { configurable: true, writable: true, value: v });
   }
   const polls = new Map<number, () => void>();
+  const pollDelays = new Map<number, number>();
   let nextTimer = 0;
+  const realSetTimeout = globalThis.setTimeout.bind(globalThis);
+  const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
   const timerMocks = [
     mock.method(globalThis, "setInterval", (cb: () => void, delay: number) => {
       const id = ++nextTimer;
-      if (delay === 6000) polls.set(id, cb);
+      if (delay === 6000 || delay === 2500) {
+        polls.set(id, cb);
+        pollDelays.set(id, delay);
+      }
       return id;
     }),
-    mock.method(globalThis, "clearInterval", (id: number) => { polls.delete(id); }),
+    mock.method(globalThis, "clearInterval", (id: number) => {
+      polls.delete(id);
+      pollDelays.delete(id);
+    }),
+    mock.method(globalThis, "setTimeout", (cb: () => void, delay?: number, ...args: unknown[]) => {
+      if (delay === 6000 || delay === 2500) {
+        const id = ++nextTimer;
+        pollDelays.set(id, delay);
+        polls.set(id, () => {
+          polls.delete(id);
+          pollDelays.delete(id);
+          cb();
+        });
+        return id as unknown as ReturnType<typeof setTimeout>;
+      }
+      return realSetTimeout(cb, delay, ...args);
+    }),
+    mock.method(globalThis, "clearTimeout", (id: ReturnType<typeof setTimeout>) => {
+      if (typeof id === "number" && polls.has(id)) {
+        polls.delete(id);
+        pollDelays.delete(id);
+        return;
+      }
+      realClearTimeout(id);
+    }),
   ];
 
   const { createRoot } = await import("react-dom/client");
@@ -165,7 +195,7 @@ async function setupDom() {
     }
   };
 
-  return { dom, container, root, polls, setInputValue, cleanup };
+  return { dom, container, root, polls, pollDelays, setInputValue, cleanup };
 }
 
 test("项目目标条：未设目标填目标默认开启、任务数量默认 1、修改不改数量不覆写、后台轮询不打断编辑", async () => {
@@ -500,7 +530,9 @@ test("项目目标条：展示评估补位实时阶段、运行成功结果、�
       );
     });
 
-    // 1. 评估中：可见具体阶段、触发原因、最新动态与「查看实时过程」按钮
+    // 1. 评估中：可见具体阶段、触发原因、最新动态与「查看实时过程」按钮，且只安装单个 2.5s 轮询
+    assert.equal(env.polls.size, 1, "同一项目只应保留一个轮询定时器");
+    assert.deepEqual([...env.pollDelays.values()], [2500]);
     assert.match(env.container.textContent ?? "", /评估补位中/);
     assert.match(env.container.textContent ?? "", /评估补位 · 正在评估并规划任务/);
     assert.match(env.container.textContent ?? "", /触发：目标更新/);
@@ -548,10 +580,11 @@ test("项目目标条：展示评估补位实时阶段、运行成功结果、�
       decisions: [dispatchedDecision],
     });
     await act(async () => {
-      for (const cb of env.polls.values()) cb();
+      for (const cb of [...env.polls.values()]) cb();
     });
 
     assert.equal(dispatchedNotices.length, 1, "首次派发成功必须触发 onTaskDispatched 刷新任务列表");
+    assert.deepEqual([...env.pollDelays.values()], [6000], "退出评估态后应切回 6 秒常规轮询");
     assert.match(env.container.textContent ?? "", /最近评估 · 运行成功 · 已派发 1 项任务/);
     assert.match(env.container.textContent ?? "", /用时 18 秒/);
     assert.match(env.container.textContent ?? "", /优先补齐支付回调验签与重放保护动态审计/);
@@ -580,7 +613,7 @@ test("项目目标条：展示评估补位实时阶段、运行成功结果、�
       },
     });
     await act(async () => {
-      for (const cb of env.polls.values()) cb();
+      for (const cb of [...env.polls.values()]) cb();
     });
     assert.match(env.container.textContent ?? "", /最近评估运行失败/);
     assert.match(env.container.textContent ?? "", /FROZEN_FINDING_PROTOCOL_MISSING/);
@@ -593,5 +626,216 @@ test("项目目标条：展示评估补位实时阶段、运行成功结果、�
     for (const m of mocks.reverse()) m.mock.restore();
     await env.cleanup();
     moduleHooks.deregister();
+  }
+});
+
+test("项目目标条：首次从空调度记录收到 dispatched 决策时触发任务列表刷新，重复轮询不重触，后续新派发再触发", async () => {
+  const env = await setupDom();
+  let currentData = makeResponse({
+    ui_mode: "active",
+    current_round: makeRound(),
+    decisions: [],
+  });
+  let dispatchedCalls = 0;
+
+  const mocks = [
+    mock.method(goalAutopilotApi, "get", async () => currentData),
+  ];
+
+  const makeDispatched = (id: string, canvasId: string) => makeDecision({
+    id,
+    trigger_signal: "project_idle",
+    reason_detail: "自动补位新任务",
+    dispatched_canvas_ids: [canvasId],
+    created_at: "2026-12-23T12:00:00.000Z",
+  });
+
+  try {
+    await act(async () => {
+      env.root.render(
+        createElement(
+          MemoryRouter,
+          null,
+          createElement(ProjectGoalBar, {
+            projectId: PROJECT_ID,
+            projectActive: true,
+            onTaskDispatched: () => { dispatchedCalls += 1; },
+          }),
+        ),
+      );
+    });
+    assert.equal(dispatchedCalls, 0, "首屏加载不得误触发刷新");
+
+    // 1. 首次从空列表变为第 1 条 dispatched -> 必须触发一次刷新
+    currentData = makeResponse({
+      ui_mode: "active",
+      current_round: makeRound(),
+      decisions: [makeDispatched("55555555-5555-4555-8555-555555555551", "66666666-6666-4666-8666-666666666661")],
+    });
+    await act(async () => {
+      for (const cb of [...env.polls.values()]) cb();
+    });
+    assert.equal(dispatchedCalls, 1, "首次自动派发必须触发 onTaskDispatched");
+
+    // 2. 相同决策 ID 再次轮询 -> 不得重复触发
+    await act(async () => {
+      for (const cb of [...env.polls.values()]) cb();
+    });
+    assert.equal(dispatchedCalls, 1);
+
+    // 3. 出现第 2 条新 dispatched -> 再次触发
+    currentData = makeResponse({
+      ui_mode: "active",
+      current_round: makeRound(),
+      decisions: [
+        makeDispatched("55555555-5555-4555-8555-555555555552", "66666666-6666-4666-8666-666666666662"),
+        makeDispatched("55555555-5555-4555-8555-555555555551", "66666666-6666-4666-8666-666666666661"),
+      ],
+    });
+    await act(async () => {
+      for (const cb of [...env.polls.values()]) cb();
+    });
+    assert.equal(dispatchedCalls, 2);
+  } finally {
+    for (const m of mocks.reverse()) m.mock.restore();
+    await env.cleanup();
+  }
+});
+
+test("项目目标条：单轮询串行调度使慢响应（>2.5s）不被自取消，返回已派发结果退出评估态且只刷新列表一次；切换项目仍取消旧请求", async () => {
+  const env = await setupDom();
+  const PROJECT_B_ID = "99999999-9999-4999-8999-999999999999";
+  const JOB_RUNNING_ID = "55555555-5555-4555-8555-555555555555";
+  const TASK_CANVAS_ID = "77777777-7777-4777-8777-777777777777";
+  let dispatchedCalls = 0;
+
+  const evaluatingResp = makeResponse({
+    ui_mode: "active",
+    current_round: makeRound({ revision: 2 }),
+    in_flight_decision_job: {
+      id: JOB_RUNNING_ID,
+      status: "running",
+      goal_round_id: "22222222-2222-4222-8222-222222222222",
+      goal_revision: 2,
+      trigger_signal: "goal_updated",
+      agent_cli: "pi",
+      model: "gpt-5.4",
+      created_at: "2026-12-23T12:00:00.000Z",
+      claimed_at: "2026-12-23T12:00:01.000Z",
+      started_at: "2026-12-23T12:00:02.000Z",
+      heartbeat_at: "2026-12-23T12:00:05.000Z",
+      latest_event_type: "progress",
+      latest_event_message: "正在评估接口覆盖率",
+      latest_event_at: "2026-12-23T12:00:04.000Z",
+    },
+  });
+  const dispatchedDecision = makeDecision({
+    id: "88888888-8888-4888-8888-888888888889",
+    goal_revision: 2,
+    decision_job_id: JOB_RUNNING_ID,
+    decision_job_status: "succeeded",
+    decision_job_started_at: "2026-12-23T12:00:02.000Z",
+    decision_job_finished_at: "2026-12-23T12:00:15.000Z",
+    outcome: "dispatched",
+    reason_detail: "补位高危认证接口审计",
+    dispatched_canvas_ids: [TASK_CANVAS_ID],
+    dispatched_tasks: [{ canvas_id: TASK_CANVAS_ID, title: "审计认证令牌刷新接口" }],
+  });
+  const dispatchedResp = makeResponse({
+    ui_mode: "active",
+    current_round: makeRound({ revision: 2 }),
+    in_flight_decision_job: null,
+    latest_decision: dispatchedDecision,
+    decisions: [dispatchedDecision],
+  });
+
+  type PendingCall = {
+    projectId: string;
+    signal?: AbortSignal;
+    resolve: (v: ProjectGoalAutopilotResponse) => void;
+  };
+  const pendingCalls: PendingCall[] = [];
+  let callIndex = 0;
+
+  const mocks = [
+    mock.method(goalAutopilotApi, "get", (pid: string, signal?: AbortSignal) => {
+      callIndex += 1;
+      if (callIndex === 1) return Promise.resolve(evaluatingResp);
+      return new Promise<ProjectGoalAutopilotResponse>((resolve) => {
+        pendingCalls.push({ projectId: pid, signal, resolve });
+      });
+    }),
+  ];
+
+  try {
+    await act(async () => {
+      env.root.render(
+        createElement(
+          MemoryRouter,
+          null,
+          createElement(ProjectGoalBar, {
+            projectId: PROJECT_ID,
+            projectActive: true,
+            onTaskDispatched: () => { dispatchedCalls += 1; },
+          }),
+        ),
+      );
+    });
+    assert.match(env.container.textContent ?? "", /评估补位中/);
+    assert.equal(env.polls.size, 1, "评估态只应挂接单一轮询定时器");
+    assert.deepEqual([...env.pollDelays.values()], [2500]);
+
+    // 触发下一次评估轮询：模拟接口耗时 3 秒才返回（在途期间不得再挂接任何新定时器或取消当前请求）
+    await act(async () => {
+      for (const cb of [...env.polls.values()]) cb();
+    });
+    assert.equal(pendingCalls.length, 1);
+    const slowPoll = pendingCalls[0]!;
+    assert.equal(slowPoll.signal?.aborted, false, "慢响应在途期间不得被前序或并发轮询取消");
+    assert.equal(env.polls.size, 0, "请求在途期间不得提前安排下一次轮询，避免 3s 响应被 2.5s 轮询打断");
+
+    // 慢响应（3s）最终返回已派发结果：应顺利退出评估态、展示结果、且仅触发一次列表刷新
+    await act(async () => {
+      slowPoll.resolve(dispatchedResp);
+    });
+    assert.equal(dispatchedCalls, 1, "慢响应返回已派发结果后必须精确刷新任务列表一次");
+    assert.doesNotMatch(env.container.textContent ?? "", /评估补位中/);
+    assert.match(env.container.textContent ?? "", /最近评估 · 运行成功 · 已派发 1 项任务/);
+    assert.equal(env.polls.size, 1);
+    assert.deepEqual([...env.pollDelays.values()], [6000], "退出评估态后应恢复 6 秒单轮询");
+
+    // 再次发起一次在途慢请求后立即切换项目：旧项目请求必须被取消，且其延迟返回不得覆盖新项目状态
+    await act(async () => {
+      for (const cb of [...env.polls.values()]) cb();
+    });
+    assert.equal(pendingCalls.length, 2);
+    const staleProjectACall = pendingCalls[1]!;
+    assert.equal(staleProjectACall.signal?.aborted, false);
+
+    await act(async () => {
+      env.root.render(
+        createElement(
+          MemoryRouter,
+          null,
+          createElement(ProjectGoalBar, {
+            projectId: PROJECT_B_ID,
+            projectActive: true,
+            onTaskDispatched: () => { dispatchedCalls += 1; },
+          }),
+        ),
+      );
+    });
+    assert.equal(staleProjectACall.signal?.aborted, true, "切换项目必须立即中止旧项目在途请求");
+    assert.equal(pendingCalls.length, 3);
+    assert.equal(pendingCalls[2]!.projectId, PROJECT_B_ID);
+
+    await act(async () => {
+      pendingCalls[2]!.resolve(makeResponse({ project_id: PROJECT_B_ID, ui_mode: "unset", current_round: null }));
+    });
+    assert.match(env.container.textContent ?? "", /设定目标并开启/);
+    assert.equal(dispatchedCalls, 1);
+  } finally {
+    for (const m of mocks.reverse()) m.mock.restore();
+    await env.cleanup();
   }
 });

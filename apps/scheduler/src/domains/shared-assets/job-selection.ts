@@ -163,6 +163,7 @@ export class SharedAssetInputValidationError extends Error {
 }
 
 const SYSTEM_ASSET_FREE_JOB_TYPES = new Set([
+  "goal_dispatcher",
   "native_platform_status_summary",
   "platform_status_summary",
 ]);

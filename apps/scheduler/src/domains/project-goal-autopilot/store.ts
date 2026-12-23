@@ -40,7 +40,16 @@ import {
   type CanvasSlotInput,
 } from "./slot-model.js";
 
-export const GOAL_AUTOPILOT_NOTIFY_CHANNEL = "deepsonar_goal_autopilot";
+import {
+  GOAL_AUTOPILOT_NOTIFY_CHANNEL,
+  notifyProjectGoalAutopilot,
+  notifyProjectGoalAutopilotInTx,
+} from "./terminal.js";
+export {
+  GOAL_AUTOPILOT_NOTIFY_CHANNEL,
+  notifyProjectGoalAutopilot,
+  notifyProjectGoalAutopilotInTx,
+};
 
 export interface GoalRoundRow {
   id: string;
@@ -259,59 +268,6 @@ export function serializeDecision(
     dispatched_tasks: dispatchedTasks,
     created_at: new Date(row.created_at).toISOString(),
   };
-}
-
-/**
- * Emits a lightweight Postgres NOTIFY inside an existing transaction without
- * ever aborting the outer transaction on failure (guarded by SAVEPOINT).
- */
-export async function notifyProjectGoalAutopilotInTx(
-  tx: typeof sql,
-  input: {
-    projectId: string | null | undefined;
-    signal: AutodispatchTriggerSignal;
-    canvasId?: string | null;
-  },
-): Promise<void> {
-  if (!input.projectId) return;
-  const payload = JSON.stringify({
-    project_id: input.projectId,
-    signal: input.signal,
-    canvas_id: input.canvasId ?? null,
-  });
-  try {
-    await tx`SAVEPOINT goal_autopilot_notify`;
-    await tx`SELECT pg_notify(${GOAL_AUTOPILOT_NOTIFY_CHANNEL}, ${payload})`;
-    await tx`RELEASE SAVEPOINT goal_autopilot_notify`;
-  } catch {
-    try {
-      await tx`ROLLBACK TO SAVEPOINT goal_autopilot_notify`;
-      await tx`RELEASE SAVEPOINT goal_autopilot_notify`;
-    } catch {
-      // Best-effort notification: background periodic sweep also catches up.
-    }
-  }
-}
-
-export async function notifyProjectGoalAutopilot(
-  db: typeof sql,
-  input: {
-    projectId: string | null | undefined;
-    signal: AutodispatchTriggerSignal;
-    canvasId?: string | null;
-  },
-): Promise<void> {
-  if (!input.projectId) return;
-  const payload = JSON.stringify({
-    project_id: input.projectId,
-    signal: input.signal,
-    canvas_id: input.canvasId ?? null,
-  });
-  try {
-    await db`SELECT pg_notify(${GOAL_AUTOPILOT_NOTIFY_CHANNEL}, ${payload})`;
-  } catch {
-    // Non-fatal; periodic fallback sweep guarantees eventual evaluation.
-  }
 }
 
 export async function notifyAllActiveAutopilotProjects(

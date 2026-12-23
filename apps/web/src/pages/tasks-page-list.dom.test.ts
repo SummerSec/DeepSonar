@@ -46,6 +46,8 @@ async function mountTasksPage(options: {
   const polls = new Map<number, () => void>();
   const goalPolls = new Map<number, () => void>();
   let nextTimer = 0;
+  const realSetTimeout = globalThis.setTimeout.bind(globalThis);
+  const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
   const mocks = [
     mock.method(api, "projects", async () => options.projects ?? []),
     mock.method(goalAutopilotApi, "get", options.goalAutopilotGet ?? (async (projectId: string) => ({
@@ -92,16 +94,34 @@ async function mountTasksPage(options: {
     mock.method(globalThis, "setInterval", (callback: () => void, delay: number) => {
       const id = ++nextTimer;
       if (delay === 5000) polls.set(id, callback);
-      if (delay === 6000) goalPolls.set(id, callback);
+      if (delay === 6000 || delay === 2500) goalPolls.set(id, callback);
       return id;
     }),
     mock.method(globalThis, "clearInterval", (id: number) => {
       polls.delete(id);
       goalPolls.delete(id);
     }),
+    mock.method(globalThis, "setTimeout", (callback: () => void, delay?: number, ...args: unknown[]) => {
+      if (delay === 6000 || delay === 2500) {
+        const id = ++nextTimer;
+        goalPolls.set(id, () => {
+          goalPolls.delete(id);
+          callback();
+        });
+        return id as unknown as ReturnType<typeof setTimeout>;
+      }
+      return realSetTimeout(callback, delay, ...args);
+    }),
+    mock.method(globalThis, "clearTimeout", (id: ReturnType<typeof setTimeout>) => {
+      if (typeof id === "number" && goalPolls.has(id)) {
+        goalPolls.delete(id);
+        return;
+      }
+      realClearTimeout(id);
+    }),
     mock.method(dom.window, "setInterval", (callback: () => void, delay: number) => {
       const id = ++nextTimer;
-      if (delay === 6000) goalPolls.set(id, callback);
+      if (delay === 6000 || delay === 2500) goalPolls.set(id, callback);
       return id;
     }),
     mock.method(dom.window, "clearInterval", (id: number) => {
@@ -158,7 +178,7 @@ async function mountTasksPage(options: {
     return button;
   };
   const pollGoalBar = () => act(async () => {
-    for (const callback of goalPolls.values()) callback();
+    for (const callback of [...goalPolls.values()]) callback();
     await Promise.resolve();
     await Promise.resolve();
   });
@@ -644,10 +664,15 @@ test("#1747 旧书签 /tasks?view=automation 选定日期后触发项目目标�
     trigger_signal: "project_idle" as const,
     trigger_canvas_id: null,
     decision_job_id: null,
+    decision_job_status: null,
+    decision_job_started_at: null,
+    decision_job_finished_at: null,
+    decision_job_error: null,
     outcome: "dispatched" as const,
     reason_code: "slot_free",
     reason_detail: "自动补位新任务",
     dispatched_canvas_ids: [canvasId],
+    dispatched_tasks: [{ canvas_id: canvasId, title: `任务 ${canvasId.slice(0, 8)}` }],
     created_at: "2026-12-23T08:00:00Z",
   });
   const env = await mountTasksPage({
@@ -690,7 +715,8 @@ test("#1747 旧书签 /tasks?view=automation 选定日期后触发项目目标�
           paused_count: 0,
           scheduled_count: 0,
         },
-        in_flight_decision_job_id: null,
+        in_flight_decision_job: null,
+        latest_decision_job: null,
         platform_blocker: { active: false, cause_code: null, cause_label: null, detail: null },
         waiting_human_tasks: [],
         latest_decision: decision,

@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { cp, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { SHARED_ASSETS_JOB_LABEL, SHARED_ASSETS_VOLUME_LABEL } from "./runtime-shared.js";
 import {
   OnDemandPublishError,
+  SHARED_ASSETS_VOLUME_META_SCHEMA,
+  claimFileNameFor,
   initializeOnDemandVolumeLayout,
 } from "./shared-assets-on-demand-volume.js";
+import { computeOpHelperKeepaliveSeconds } from "./shared-assets-docker-helper.js";
 import {
   isMissingResourceError,
   DockerCommandOutputLimitError,
@@ -102,6 +105,17 @@ function daemon(volume: Record<string, unknown> | null = null): Daemon {
         return JSON.stringify(state.helper);
       }
       if (args[0] === "volume" && args[1] === "ls") return [...volumes.keys()].join("\n");
+      if (args[0] === "ps") {
+        const genFilter = args.find((arg) => arg.startsWith(`label=${SHARED_ASSETS_GENERATION_LABEL}=`));
+        const expectedGen = genFilter?.split("=")[2];
+        return [...helpers.entries()]
+          .filter(([, value]) => {
+            const labels = (value.Config as { Labels?: Record<string, unknown> } | undefined)?.Labels;
+            return !expectedGen || labels?.[SHARED_ASSETS_GENERATION_LABEL] === expectedGen;
+          })
+          .map(([name]) => name)
+          .join("\n");
+      }
       if (args[0] === "volume" && args[1] === "create") {
         const labels: Record<string, string> = {};
         args.forEach((arg, index) => {
@@ -1123,6 +1137,476 @@ test("ADR-0033 无候选作业不建空卷；有候选零初始文件时建立 p
     assert.equal(mismatch.status, "unknown");
     assert.equal(mismatch.canSettleDelivered, false);
     assert.equal(mismatch.autoReplayAllowed, false);
+  } finally {
+    await rm(volumeRoot, { recursive: true, force: true });
+    await rm(sourceDir, { recursive: true, force: true });
+  }
+});
+
+test("#1773 无 volumeRootResolver 时经单卷隔离 helper 容器执行按需硬链接发布、复核拒绝零残留、只读对账与残留 helper 清理", async () => {
+  const attemptId = "attempt-helper-1773";
+  const versionId = "123e4567-e89b-12d3-a456-426614174773";
+  const volumeRoot = await mkdtemp(path.join(os.tmpdir(), "deepsonar-helper-vol-"));
+  const sourceDir = await mkdtemp(path.join(os.tmpdir(), "deepsonar-helper-src-"));
+  try {
+    await initializeOnDemandVolumeLayout({ volumeRoot, jobId, attemptId, volumeGeneration: generation });
+    const payload = Buffer.from("containerized-scheduler-on-demand-payload\n", "utf8");
+    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const sourcePath = path.join(sourceDir, "spec.md");
+    await writeFile(sourcePath, payload);
+
+    const containers = new Map<string, {
+      id: string;
+      name: string;
+      labels: Record<string, string>;
+      readOnly: boolean;
+      started: boolean;
+      keepaliveSeconds: number;
+      createdAtSec: number;
+    }>();
+    const byId = new Map<string, string>();
+    let seq = 1;
+    let volumePresent = true;
+    let simulatedClockSec = 0;
+    let simulatedCopyAdvanceSec = 0;
+    const calls: string[][] = [];
+
+    const resolveContainerPath = (containerPath: string) => {
+      assert.ok(containerPath === "/assets" || containerPath.startsWith("/assets/"), `helper 只允许操作 /assets: ${containerPath}`);
+      const rel = containerPath.slice("/assets".length).replace(/^\/+/, "");
+      return rel ? path.join(volumeRoot, ...rel.split("/")) : volumeRoot;
+    };
+
+    const runMockHelperExec = async (readOnly: boolean, script: string, scriptArgs: string[]): Promise<string> => {
+      // 使用宿主文件系统模拟 busybox sh 在单卷 /assets 下的精确行为（校验只读挂载、硬链接、元数据和布局）
+      const hashFile = async (p: string) => {
+        const buf = await readFile(p);
+        return { size: buf.byteLength, sha: createHash("sha256").update(buf).digest("hex") };
+      };
+      const b64File = async (p: string) => {
+        try {
+          const st = await lstat(p);
+          if (st.isSymbolicLink() || !st.isFile()) return { err: "VOLUME_LAYOUT_INVALID" as const };
+          return { b64: (await readFile(p)).toString("base64") };
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") return { b64: "" };
+          throw err;
+        }
+      };
+      const collectProvenance = async (th: string, cf: string, df: string): Promise<string[]> => {
+        const out: string[] = [];
+        const c = await b64File(path.join(volumeRoot, "host-meta", "claims", cf));
+        if (c.b64) out.push(`CLAIM_B64=${c.b64}`);
+        const d = await b64File(path.join(volumeRoot, "host-meta", "delivered", df));
+        if (d.b64) out.push(`DELIVERED_B64=${d.b64}`);
+        const attemptsDir = path.join(volumeRoot, "host-meta", "attempts");
+        try {
+          const names = (await readdir(attemptsDir)).filter((n) => n.startsWith(`${th}--`) && n.endsWith(".json")).sort();
+          for (const n of names) {
+            const a = await b64File(path.join(attemptsDir, n));
+            if (a.b64) out.push(`ATTEMPT_B64=${a.b64}`);
+          }
+        } catch { /* absent */ }
+        return out;
+      };
+
+      if (script.startsWith("rm -f ")) {
+        assert.equal(readOnly, false);
+        for (const name of scriptArgs) {
+          await rm(path.join(volumeRoot, "staging", name), { force: true });
+        }
+        return "";
+      }
+      if (script.includes("STAGED_SIZE=")) {
+        assert.equal(readOnly, false);
+        const [rel, part] = scriptArgs;
+        const meta = await b64File(path.join(volumeRoot, "host-meta", "volume-meta.json"));
+        const staged = path.join(volumeRoot, "staging", part!);
+        const { size, sha } = await hashFile(staged);
+        return [
+          ...(meta.b64 ? [`META_B64=${meta.b64}`] : []),
+          "STATUS=OK",
+          `STAGED_SIZE=${size}`,
+          `STAGED_SHA=${sha}`,
+        ].join("\n");
+      }
+      if (script.includes("STATUS=CLAIM_RESERVED")) {
+        assert.equal(readOnly, false);
+        const [rel, th, cf, df, ctmp] = scriptArgs;
+        const dst = path.join(volumeRoot, "published", ...rel!.split("/"));
+        try {
+          const st = await lstat(dst);
+          if (st.isFile()) {
+            const { size, sha } = await hashFile(dst);
+            return [
+              "STATUS=TARGET_EXISTS",
+              `TARGET_SIZE=${size}`,
+              `TARGET_SHA=${sha}`,
+              ...(await collectProvenance(th!, cf!, df!)),
+            ].join("\n");
+          }
+        } catch { /* absent */ }
+        const { link } = await import("node:fs/promises");
+        const lines: string[] = [];
+        try {
+          await link(path.join(volumeRoot, "staging", ctmp!), path.join(volumeRoot, "host-meta", "claims", cf!));
+          lines.push("CLAIM_STATUS=created");
+        } catch {
+          lines.push("CLAIM_STATUS=exists");
+          const c = await b64File(path.join(volumeRoot, "host-meta", "claims", cf!));
+          if (c.b64) lines.push(`CLAIM_B64=${c.b64}`);
+        }
+        lines.push("STATUS=CLAIM_RESERVED");
+        return lines.join("\n");
+      }
+      if (script.includes("STATUS=ATTEMPT_RESERVED")) {
+        assert.equal(readOnly, false);
+        const [af, atmp] = scriptArgs;
+        const { link } = await import("node:fs/promises");
+        const lines: string[] = [];
+        try {
+          await link(path.join(volumeRoot, "staging", atmp!), path.join(volumeRoot, "host-meta", "attempts", af!));
+          lines.push("ATTEMPT_STATUS=created");
+        } catch {
+          lines.push("ATTEMPT_STATUS=exists");
+          const a = await b64File(path.join(volumeRoot, "host-meta", "attempts", af!));
+          if (a.b64) lines.push(`ATTEMPT_B64=${a.b64}`);
+        }
+        lines.push("STATUS=ATTEMPT_RESERVED");
+        return lines.join("\n");
+      }
+      if (script.includes("STATUS=PUBLISHED")) {
+        assert.equal(readOnly, false);
+        const [rel, _th, part, _cf, df, dtmp] = scriptArgs;
+        const dst = path.join(volumeRoot, "published", ...rel!.split("/"));
+        await mkdir(path.dirname(dst), { recursive: true });
+        const { link } = await import("node:fs/promises");
+        await link(path.join(volumeRoot, "staging", part!), dst);
+        const lines: string[] = [];
+        try {
+          await link(path.join(volumeRoot, "staging", dtmp!), path.join(volumeRoot, "host-meta", "delivered", df!));
+          lines.push("DELIVERED_STATUS=created");
+        } catch {
+          lines.push("DELIVERED_STATUS=exists");
+          const d = await b64File(path.join(volumeRoot, "host-meta", "delivered", df!));
+          if (d.b64) lines.push(`DELIVERED_B64=${d.b64}`);
+        }
+        lines.push("STATUS=PUBLISHED");
+        return lines.join("\n");
+      }
+      if (script.includes("TARGET_STATE=")) {
+        assert.equal(readOnly, true, "reconcileOnDemand 必须使用只读挂载 :ro");
+        const [rel, th, cf, df] = scriptArgs;
+        const meta = await b64File(path.join(volumeRoot, "host-meta", "volume-meta.json"));
+        const lines = meta.b64 ? [`META_B64=${meta.b64}`] : [];
+        const dst = path.join(volumeRoot, "published", ...rel!.split("/"));
+        try {
+          const st = await lstat(dst);
+          if (st.isSymbolicLink()) return [...lines, "TARGET_STATE=LAYOUT_INVALID"].join("\n");
+          if (!st.isFile()) return [...lines, "TARGET_STATE=PATH_TYPE_MISMATCH"].join("\n");
+          const { size, sha } = await hashFile(dst);
+          return [
+            ...lines,
+            "TARGET_STATE=FILE",
+            `TARGET_SIZE=${size}`,
+            `TARGET_SHA=${sha}`,
+            ...(await collectProvenance(th!, cf!, df!)),
+          ].join("\n");
+        } catch {
+          return [...lines, "TARGET_STATE=ABSENT"].join("\n");
+        }
+      }
+      throw new Error(`unexpected helper script: ${script.slice(0, 80)}`);
+    };
+
+    const fakeDocker = async (...args: string[]): Promise<string> => {
+      calls.push(args);
+      if (args[0] === "image" && args[1] === "inspect") return "{}";
+      if (args[0] === "volume" && args[1] === "inspect") {
+        if (!volumePresent) throw new Error(`Error response from daemon: get ${args[2]}: no such volume`);
+        // 故意返回容器内绝不存在的宿主机 Podman Mountpoint，证明新路径不再 lstat Mountpoint
+        return JSON.stringify({
+          ...volumeInspection({ ...ownedLabels(), "deepsonar.shared_assets.allocation_receipt": "77" }),
+          Mountpoint: "/nonexistent-host-podman-root/volumes/deepsonar-assets/_data",
+        });
+      }
+      if (args[0] === "create") {
+        assert.ok(args.includes("--pull=never"));
+        assert.ok(args.includes("--network") && args[args.indexOf("--network") + 1] === "none");
+        assert.ok(args.includes("--cap-drop") && args[args.indexOf("--cap-drop") + 1] === "ALL");
+        assert.ok(args.includes("--read-only"));
+        const name = args[args.indexOf("--name") + 1]!;
+        const volArg = args[args.indexOf("-v") + 1]!;
+        assert.ok(volArg === `${volumeName}:/assets` || volArg === `${volumeName}:/assets:ro`);
+        const isRo = volArg.endsWith(":ro");
+        const capAdds: string[] = [];
+        args.forEach((arg, idx) => {
+          if (arg === "--cap-add") capAdds.push(args[idx + 1]!);
+        });
+        assert.deepEqual(
+          capAdds,
+          isRo ? ["DAC_READ_SEARCH"] : ["DAC_OVERRIDE", "FOWNER"],
+          "helper 容器仅授予最小单卷 DAC/硬链接能力",
+        );
+        const keepaliveCmd = args[args.indexOf("-c") + 1]!;
+        const sleepMatch = /sleep (\d+)/.exec(keepaliveCmd);
+        assert.ok(sleepMatch, `keepalive 命令必须包含显式 sleep 秒数: ${keepaliveCmd}`);
+        const keepaliveSeconds = Number(sleepMatch![1]);
+        const labels: Record<string, string> = {};
+        args.forEach((arg, idx) => {
+          if (arg === "--label") {
+            const [k, v] = args[idx + 1]!.split("=");
+            labels[k!] = v!;
+          }
+        });
+        const id = (seq++).toString(16).padStart(64, "b");
+        containers.set(name, {
+          id,
+          name,
+          labels,
+          readOnly: isRo,
+          started: false,
+          keepaliveSeconds,
+          createdAtSec: simulatedClockSec,
+        });
+        byId.set(id, name);
+        return id;
+      }
+      if (args[0] === "container" && args[1] === "inspect") {
+        const target = args[2]!;
+        const c = containers.get(target) ?? (byId.get(target) ? containers.get(byId.get(target)!) : undefined);
+        if (!c) throw new Error(`Error response from daemon: No such container: ${target}`);
+        return JSON.stringify({ Id: c.id, Name: `/${c.name}`, Config: { Labels: c.labels } });
+      }
+      if (args[0] === "start") {
+        const name = byId.get(args[1]!)!;
+        containers.get(name)!.started = true;
+        return args[1]!;
+      }
+      if (args[0] === "cp") {
+        const [src, dstSpec] = [args[1]!, args[2]!];
+        const [cid, cpath] = dstSpec.split(":");
+        const c = containers.get(byId.get(cid!)!)!;
+        assert.equal(c.readOnly, false);
+        assert.ok(cpath!.startsWith("/assets/staging"), `docker cp 绝不得直写 published/: ${cpath}`);
+        if (simulatedCopyAdvanceSec > 0) {
+          simulatedClockSec += simulatedCopyAdvanceSec;
+        }
+        const destFs = resolveContainerPath(cpath!);
+        if (src.endsWith(`${path.sep}.`)) {
+          const dir = src.slice(0, -2);
+          for (const entry of await readdir(dir)) {
+            await cp(path.join(dir, entry), path.join(destFs, entry));
+          }
+        } else {
+          await cp(src, destFs);
+        }
+        return "";
+      }
+      if (args[0] === "exec") {
+        const cid = args[1]!;
+        const c = containers.get(byId.get(cid)!)!;
+        assert.equal(c.started, true);
+        if (simulatedClockSec - c.createdAtSec >= c.keepaliveSeconds) {
+          throw new Error(`Error response from daemon: Container ${cid} is not running`);
+        }
+        const cIdx = args.indexOf("-c");
+        const script = args[cIdx + 1]!;
+        assert.equal(args[cIdx + 2], "helper", "sh -c 的 $0 必须使用非连字符标识，避免 -- 解析歧义");
+        const scriptArgs = args.slice(cIdx + 3);
+        return runMockHelperExec(c.readOnly, script, scriptArgs);
+      }
+      if (args[0] === "ps") {
+        return [...containers.keys()].join("\n");
+      }
+      if (args[0] === "rm") {
+        const cid = args[2]!;
+        const name = byId.get(cid);
+        if (!name) throw new Error(`Error response from daemon: No such container: ${cid}`);
+        byId.delete(cid);
+        containers.delete(name);
+        return "";
+      }
+      if (args[0] === "volume" && args[1] === "rm") {
+        assert.equal(containers.size, 0, "删除卷前必须先清理所有 writer 与 op helper 容器");
+        volumePresent = false;
+        return "";
+      }
+      throw new Error(`unexpected docker command: ${args.join(" ")}`);
+    };
+
+    // 关键：不传 volumeRootResolver，与生产 apps/scheduler/src/runtime.ts 完全一致！
+    const managerNoResolver = new DockerSharedAssetsVolumeManager(helperImage, fakeDocker, async () => {}, fakeDocker);
+
+    // 1. 首次按需发布成功，staging 零残留，helper 自动清理
+    const first = await managerNoResolver.publishOnDemand({
+      jobId, attemptId, generation, allocationReceipt: "77",
+      versionId, relativePath: "project/spec.md",
+      expectedSha256: sha256, expectedByteLength: payload.byteLength, sourcePath,
+      verifyBeforePublish: () => ({ ok: true }),
+    });
+    assert.equal(first.status, "published");
+    assert.equal(first.newlyPublished, true);
+    assert.equal(first.countedBytes, payload.byteLength);
+    assert.equal(await readFile(path.join(volumeRoot, "published", "project", "spec.md"), "utf8"), payload.toString("utf8"));
+    assert.deepEqual(await readdir(path.join(volumeRoot, "staging")), []);
+    assert.equal(containers.size, 0);
+
+    // 2. 同 Attempt 幂等重放：不计费且不覆盖
+    const second = await managerNoResolver.publishOnDemand({
+      jobId, attemptId, generation, allocationReceipt: "77",
+      versionId, relativePath: "project/spec.md",
+      expectedSha256: sha256, expectedByteLength: payload.byteLength, sourcePath,
+      verifyBeforePublish: () => ({ ok: true }),
+    });
+    assert.equal(second.status, "already_published");
+    assert.equal(second.newlyPublished, false);
+    assert.equal(second.countedBytes, 0);
+    assert.equal(containers.size, 0);
+
+    // 3. 临界区复核拒绝：published/ 与 staging/ 零残留
+    await assert.rejects(
+      managerNoResolver.publishOnDemand({
+        jobId, attemptId, generation, allocationReceipt: "77",
+        versionId: randomUUID(), relativePath: "project/rejected/file.txt",
+        expectedSha256: sha256, expectedByteLength: payload.byteLength, sourcePath,
+        verifyBeforePublish: () => ({ ok: false, reason: "revoked" }),
+      }),
+      (err: unknown) => err instanceof OnDemandPublishError && err.code === "PRE_PUBLISH_CHECK_REJECTED",
+    );
+    await assert.rejects(stat(path.join(volumeRoot, "published", "project", "rejected")));
+    assert.deepEqual(await readdir(path.join(volumeRoot, "staging")), []);
+    assert.equal(containers.size, 0);
+
+    // 4. 异版本冲突拒绝且不覆盖原文件
+    await assert.rejects(
+      managerNoResolver.publishOnDemand({
+        jobId, attemptId, generation, allocationReceipt: "77",
+        versionId: randomUUID(), relativePath: "project/spec.md",
+        expectedSha256: sha256, expectedByteLength: payload.byteLength, sourcePath,
+        verifyBeforePublish: () => ({ ok: true }),
+      }),
+      (err: unknown) => err instanceof OnDemandPublishError && err.code === "TARGET_VERSION_CONFLICT",
+    );
+
+    // 5. 只读对账（-v <vol>:/assets:ro）：已发布返回 visible_verified，未发布返回 target_absent，无归属返回 provenance_missing
+    const verified = await managerNoResolver.reconcileOnDemand({
+      jobId, attemptId, generation, allocationReceipt: "77",
+      versionId, relativePath: "project/spec.md",
+      expectedSha256: sha256, expectedByteLength: payload.byteLength,
+    });
+    assert.equal(verified.status, "visible_verified");
+    assert.equal(verified.canSettleDelivered, true);
+    assert.equal(verified.autoReplayAllowed, false);
+
+    const absent = await managerNoResolver.reconcileOnDemand({
+      jobId, attemptId, generation, allocationReceipt: "77",
+      versionId, relativePath: "project/missing.md",
+      expectedSha256: sha256, expectedByteLength: payload.byteLength,
+    });
+    assert.equal(absent.status, "not_visible");
+    assert.equal(absent.reason, "target_absent");
+    assert.equal(absent.autoReplayAllowed, false);
+
+    await writeFile(path.join(volumeRoot, "published", "project", "unverified.md"), payload);
+    const unverified = await managerNoResolver.reconcileOnDemand({
+      jobId, attemptId, generation, allocationReceipt: "77",
+      versionId, relativePath: "project/unverified.md",
+      expectedSha256: sha256, expectedByteLength: payload.byteLength,
+    });
+    assert.equal(unverified.status, "unknown");
+    assert.equal(unverified.reason, "provenance_missing");
+    assert.equal(unverified.autoReplayAllowed, false);
+
+    // 6. 崩溃恢复顺序（先核验 claims/ 再写 attempts/）：卷里仅有版本 A 的 claim 且未发布目标时，
+    //    同路径同 Attempt 请求版本 B 必须直接拒绝且不留任何 B 的 attempt 意向，随后重试 A 可正常恢复发布。
+    const recoverRelPath = "project/recover-order.md";
+    const versionA = randomUUID();
+    const versionB = randomUUID();
+    const claimAFile = claimFileNameFor(recoverRelPath);
+    await writeFile(
+      path.join(volumeRoot, "host-meta", "claims", claimAFile),
+      `${JSON.stringify({
+        schema: SHARED_ASSETS_VOLUME_META_SCHEMA,
+        jobId,
+        volumeGeneration: generation,
+        versionId: versionA,
+        relativePath: recoverRelPath,
+        sha256,
+        byteLength: payload.byteLength,
+      })}\n`,
+      { mode: 0o600 },
+    );
+    const attemptsBeforeConflict = await readdir(path.join(volumeRoot, "host-meta", "attempts"));
+    await assert.rejects(
+      managerNoResolver.publishOnDemand({
+        jobId, attemptId, generation, allocationReceipt: "77",
+        versionId: versionB, relativePath: recoverRelPath,
+        expectedSha256: sha256, expectedByteLength: payload.byteLength, sourcePath,
+        verifyBeforePublish: () => ({ ok: true }),
+      }),
+      (err: unknown) => err instanceof OnDemandPublishError && err.code === "TARGET_VERSION_CONFLICT",
+    );
+    assert.deepEqual(
+      await readdir(path.join(volumeRoot, "host-meta", "attempts")),
+      attemptsBeforeConflict,
+      "claim 不匹配时不得抢先写入新 attempt 意向污染后续恢复",
+    );
+    const recoveredA = await managerNoResolver.publishOnDemand({
+      jobId, attemptId, generation, allocationReceipt: "77",
+      versionId: versionA, relativePath: recoverRelPath,
+      expectedSha256: sha256, expectedByteLength: payload.byteLength, sourcePath,
+      verifyBeforePublish: () => ({ ok: true }),
+    });
+    assert.equal(recoveredA.status, "published");
+    assert.equal(recoveredA.newlyPublished, true);
+    assert.equal(recoveredA.versionId, versionA);
+    assert.equal(containers.size, 0);
+
+    // 7. 慢拷贝模拟时钟：配置 DEEPSONAR_ASSET_COPY_TIMEOUT_MS=600000 且两次拷贝累计耗时 620 秒（超过旧 300 秒上限）时，
+    //    辅助容器存活时间覆盖整次操作预算，交付成功且 finally 仍立即清理容器。
+    const prevCopyTimeout = process.env.DEEPSONAR_ASSET_COPY_TIMEOUT_MS;
+    process.env.DEEPSONAR_ASSET_COPY_TIMEOUT_MS = "600000";
+    simulatedCopyAdvanceSec = 310;
+    try {
+      assert.ok(
+        computeOpHelperKeepaliveSeconds({
+          copyTimeoutMs: 600_000,
+          commandTimeoutMs: SHARED_ASSETS_DOCKER_COMMAND_TIMEOUT_MS,
+          readOnly: false,
+        }) >= 1560,
+      );
+      const slowPublished = await managerNoResolver.publishOnDemand({
+        jobId, attemptId, generation, allocationReceipt: "77",
+        versionId: randomUUID(), relativePath: "project/slow-copy.md",
+        expectedSha256: sha256, expectedByteLength: payload.byteLength, sourcePath,
+        verifyBeforePublish: () => ({ ok: true }),
+      });
+      assert.equal(slowPublished.status, "published");
+      assert.equal(slowPublished.newlyPublished, true);
+      assert.equal(containers.size, 0, "慢拷贝完成后 finally 仍立即删除 helper 容器");
+    } finally {
+      simulatedCopyAdvanceSec = 0;
+      if (prevCopyTimeout === undefined) delete process.env.DEEPSONAR_ASSET_COPY_TIMEOUT_MS;
+      else process.env.DEEPSONAR_ASSET_COPY_TIMEOUT_MS = prevCopyTimeout;
+    }
+
+    // 8. 模拟上次崩溃遗留的 op helper 容器，验证 removeForJob 先按归属清理 op helper 再删除卷
+    const leakedName = `deepsonar-assets-op-g${generation.replaceAll("-", "")}-deadbeef0001`;
+    const leakedId = "c".repeat(64);
+    containers.set(leakedName, {
+      id: leakedId,
+      name: leakedName,
+      labels: { ...ownedLabels(), "deepsonar.shared_assets.allocation_receipt": "77" },
+      readOnly: false,
+      started: true,
+      keepaliveSeconds: 600,
+      createdAtSec: simulatedClockSec,
+    });
+    byId.set(leakedId, leakedName);
+    await managerNoResolver.removeForJob(jobId, generation, undefined, "77");
+    assert.equal(containers.size, 0);
+    assert.equal(volumePresent, false);
   } finally {
     await rm(volumeRoot, { recursive: true, force: true });
     await rm(sourceDir, { recursive: true, force: true });

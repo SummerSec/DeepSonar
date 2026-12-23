@@ -29,6 +29,12 @@ import {
 } from "./registry.js";
 import { controlInputCodeForOperation } from "../../control-input.js";
 import { controlPlatformFailure, controlRuntimeRejection, controlSchemaRejection, withScopedReferenceRefresh } from "./repair.js";
+import {
+  attachAgentResponseNote,
+  buildAgentOperationNote,
+  buildControlErrorNote,
+  buildOperationContractNote,
+} from "./agent-note.js";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -70,7 +76,31 @@ function headerValue(req: FastifyRequest, name: string): string | undefined {
 }
 
 function sendError(reply: FastifyReply, statusCode: number, errorCode: string, error: string) {
-  return reply.code(statusCode).send({ error, error_code: errorCode });
+  return reply.code(statusCode).send({
+    error,
+    error_code: errorCode,
+    note: buildControlErrorNote(errorCode, statusCode),
+  });
+}
+
+function withOperationNote(
+  operationId: string,
+  statusCode: number,
+  body: unknown,
+  principal: Pick<CapabilityPrincipal, "operationIds" | "jobType">,
+  input?: unknown,
+): unknown {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return body;
+  const record = body as Record<string, unknown>;
+  const note = buildAgentOperationNote({
+    operationId,
+    statusCode,
+    body: record,
+    allowedOperationIds: principal.operationIds,
+    jobType: principal.jobType,
+    input,
+  });
+  return attachAgentResponseNote(record, note);
 }
 
 function genericCapabilityError(error: CapabilityTokenError): { statusCode: number; errorCode: string; message: string } {
@@ -341,7 +371,7 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
     });
     body.repair.current_state_ref = `/control/v1/jobs/${jobId}/operations/${definition.operationId}`;
     body.repair.remaining_budget = {};
-    return reply.code(statusCode).send(body);
+    return reply.code(statusCode).send(withOperationNote(definition.operationId, statusCode, body, principal));
   };
   if (!isAllowed(principal, definition.operationId)) {
     return sendInputError(403, "OPERATION_NOT_ALLOWED", "Operation is not allowed for this Job");
@@ -369,7 +399,7 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
     idempotencyCache.set(idempotencyCacheKey(jobId, key), { operationId: "mark_job_done", inputHash: inputHash(parsed.input),
       result: invocation.then(result => ({ ...result, cacheable: true })) });
     const result = await invocation;
-    return reply.code(result.statusCode).send(result.body);
+    return reply.code(result.statusCode).send(withOperationNote("mark_job_done", result.statusCode, result.body, principal));
   }
   const owned = await readControlReceiptByKey(sql, jobId, key);
   const planRequest = PLAN_RECEIPT_OPERATIONS.includes(definition.operationId as PlanReceiptOperation)
@@ -379,13 +409,14 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
   }
   if (parsed.error) {
     if (parsed.error.retryable) {
-      return reply.code(parsed.error.statusCode).send(parsed.error.body ?? {
+      const errorBody = parsed.error.body ?? {
         accepted: false,
         error: parsed.error.message,
         error_code: parsed.error.errorCode,
         retryable: true,
         ...(parsed.error.path ? { path: parsed.error.path } : {}),
-      });
+      };
+      return reply.code(parsed.error.statusCode).send(withOperationNote(definition.operationId, parsed.error.statusCode, errorBody, principal));
     }
     return sendInputError(parsed.error.statusCode, parsed.error.errorCode, parsed.error.message);
   }
@@ -397,7 +428,7 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
       return sendInputError(409,"IDEMPOTENCY_KEY_CONFLICT","Key belongs to another input or operation");
     }
     const result=await executeInvocation(principal,jobId,definition.operationId,parsed.input,parsed.eventId,key);
-    return reply.code(result.statusCode).send(result.body);
+    return reply.code(result.statusCode).send(withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input));
   }
   if (planRequest) {
     if (parsed.eventId !== key) return sendInputError(400,"PLAN_EVENT_ID_CONFLICT","Plan event id must equal Idempotency-Key");
@@ -405,7 +436,7 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
     // below, before a duplicate can resolve a workspace file or execute a decision.
     if (owned) {
       const result = await executeInvocation(principal, jobId, definition.operationId, parsed.input, parsed.eventId, key);
-      return reply.code(result.statusCode).send(result.body);
+      return reply.code(result.statusCode).send(withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input));
     }
   }
 
@@ -417,7 +448,7 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
     || definition.operationId === REQUEST_SHARED_ASSET_OPERATION
   ) {
     const result = await executeInvocation(principal, jobId, definition.operationId, parsed.input, parsed.eventId, key);
-    return reply.code(result.statusCode).send(result.body);
+    return reply.code(result.statusCode).send(withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input));
   }
   const cacheKey = idempotencyCacheKey(jobId, key);
   const requestHash = inputHash(parsed.input);
@@ -430,14 +461,14 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
       return sendInputError(409, "IDEMPOTENCY_KEY_CONFLICT", "Idempotency-Key was already used with different input");
     }
     const result = await previous.result;
-    return reply.code(result.statusCode).send(result.body);
+    return reply.code(result.statusCode).send(withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input));
   }
   const resultPromise = executeInvocation(principal, jobId, definition.operationId, parsed.input, parsed.eventId, key);
   const stored: StoredInvocation = { operationId: definition.operationId, inputHash: requestHash, result: resultPromise };
   idempotencyCache.set(cacheKey, stored);
   const result = await resultPromise;
   if (!result.cacheable && idempotencyCache.get(cacheKey) === stored) idempotencyCache.delete(cacheKey);
-  return reply.code(result.statusCode).send(result.body);
+  return reply.code(result.statusCode).send(withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input));
 }
 
 export function registerPlatformControlRoutes(
@@ -491,18 +522,18 @@ export function registerPlatformControlRoutes(
           next_action: "未查到该 receipt_key 的持久回执不代表未产生外部效果，不要因 404 换新 Idempotency-Key 重放或假设预算已重置。仅查看画布或后续输入被拒都不能证明先前请求未执行。结果未知时停止自动重试，保留原 key 并对账。",
         });
         body.repair.remaining_budget = {};
-        return reply.header("cache-control", "no-store").code(404).send(body);
+        return reply.header("cache-control", "no-store").code(404).send(withOperationNote(definition.operationId, 404, body, principal));
       };
       if (definition.operationId === "submit_plan" && isUuid(receiptKey)) {
         const receipt=await planRevisionReceipt(principal.jobId,receiptKey);
         if (!receipt) return sendPlanReceiptNotFound("Committed route revision not found; 404 does not prove the operation had no side effects");
-        return reply.header("cache-control","no-store").code(receipt.statusCode).send(receipt.body);
+        return reply.header("cache-control","no-store").code(receipt.statusCode).send(withOperationNote("submit_plan", receipt.statusCode, receipt.body, principal));
       }
       if (PLAN_RECEIPT_OPERATIONS.includes(definition.operationId as PlanReceiptOperation) && isUuid(receiptKey)) {
         const receipt=await readPlanReceipt(sql,principal.jobId,receiptKey);
         if(!receipt || receipt.operation!==definition.operationId) return sendPlanReceiptNotFound("Plan receipt not found; 404 does not prove the operation had no side effects");
         if(receipt.snapshot_digest!==principal.snapshotSha256) return sendError(reply,409,"PLAN_RECEIPT_SCOPE_INVALID","Plan snapshot changed");
-        return reply.header("cache-control","no-store").send(receipt.result.body);
+        return reply.header("cache-control","no-store").send(withOperationNote(definition.operationId, receipt.result.statusCode, receipt.result.body, principal));
       }
       if (definition.operationId === REQUEST_SHARED_ASSET_OPERATION && isUuid(receiptKey)) {
         const deliveryRuntime = options?.sharedAssetDeliveryRuntime !== undefined
@@ -526,18 +557,26 @@ export function registerPlatformControlRoutes(
             next_action: "未查到该 receipt_key 的共享资产交付回执不代表未产生外部效果，严禁因 404 换新 Idempotency-Key 自动重放；请核对当前目录状态或等待宿主对账。",
           });
           body.repair.remaining_budget = {};
-          return reply.header("cache-control", "no-store").code(404).send(body);
+          return reply.header("cache-control", "no-store").code(404).send(withOperationNote(definition.operationId, 404, body, principal));
         }
-        return reply.header("cache-control", "no-store").code(200).send(lookup.body);
+        return reply.header("cache-control", "no-store").code(200).send(withOperationNote(definition.operationId, 200, lookup.body, principal));
       }
       if (definition.operationId !== "mark_job_done" || !isUuid(receiptKey)) return sendError(reply, 400, "INVALID_RECEIPT_KEY", "Receipt lookup requires mark_job_done, request_shared_asset, or a Plan operation with a UUID receipt_key");
       const receipt = await readCompletionReceipt(sql, principal.jobId, receiptKey);
       if (!receipt) return sendError(reply, 404, "COMPLETION_RECEIPT_NOT_FOUND", "Completion receipt not found");
       const recoveryCurrent = await readCompletionRecoveryProjection(sql, principal.jobId, receipt.attempt_id);
-      return reply.header("cache-control", "no-store").send({ ...receipt.result.body, ...(recoveryCurrent ? { recovery_current: recoveryCurrent } : {}) });
+      const receiptBody = { ...receipt.result.body, ...(recoveryCurrent ? { recovery_current: recoveryCurrent } : {}) };
+      return reply.header("cache-control", "no-store").send(withOperationNote("mark_job_done", receipt.result.statusCode, receiptBody, principal));
     }
-    return reply.header("cache-control", "no-store").send({ ...operationDescription(definition),
-      ...(definition.operationId === "mark_job_done" ? { execution_state: await readCompletionExecutionState(sql, principal.jobId) } : {}),
+    const executionState = definition.operationId === "mark_job_done"
+      ? await readCompletionExecutionState(sql, principal.jobId)
+      : undefined;
+    return reply.header("cache-control", "no-store").send({
+      ...operationDescription(definition),
+      ...(executionState !== undefined ? { execution_state: executionState } : {}),
+      note: buildOperationContractNote(definition, {
+        executionState: executionState && typeof executionState === "object" ? (executionState as unknown as Record<string, unknown>) : null,
+      }),
     });
   });
 

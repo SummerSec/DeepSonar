@@ -8,8 +8,6 @@
  */
 
 import {
-  Activity,
-  ArrowRight,
   ChevronDown,
   CircleCheck,
   History,
@@ -23,26 +21,22 @@ import {
   TriangleAlert,
 } from "kubai-icons-react";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
-import type {
-  AutodispatchDecisionOutcome,
-  AutodispatchTriggerSignal,
-  InFlightDecisionJobStatus,
-  ProjectAutodispatchDecisionItem,
-  ProjectGoalAutopilotResponse,
-  ProjectGoalDispatchedTaskRef,
-  ProjectGoalInFlightDecisionJob,
-  ProjectGoalRecentDecisionJob,
-  ProjectGoalUiMode,
-} from "@deepsonar/shared-types";
-import {
-  DEFAULT_MAX_DISPATCH_PER_WAKE,
-  MAX_MAX_DISPATCH_PER_WAKE,
-  MIN_MAX_DISPATCH_PER_WAKE,
-} from "@deepsonar/shared-types";
-import { ApiRequestError } from "../../login-error";
-import { formatTime } from "../../ui";
+import type { ProjectGoalAutopilotResponse } from "@deepsonar/shared-types";
+import { DEFAULT_MAX_DISPATCH_PER_WAKE } from "@deepsonar/shared-types";
 import { goalAutopilotApi } from "./goal-autopilot-api";
+import {
+  errorMessage,
+  findUnrecordedTerminalJob,
+  formatInFlightElapsed,
+  isAccessDeniedError,
+  MODE_BADGE,
+  SIGNAL_LABELS,
+} from "./goal-autopilot-view-model";
+import {
+  GoalDecisionHistoryPanel,
+  GoalStatusStrips,
+  TaskCountStepper,
+} from "./ProjectGoalBarPanels";
 
 const JobDetailPanel = lazy(() =>
   import("../../JobDetailPanel").then((module) => ({ default: module.JobDetailPanel })),
@@ -59,280 +53,6 @@ type EditorMode = "closed" | "edit" | "new_round";
 const POLL_INTERVAL_MS = 6000;
 const EVAL_POLL_INTERVAL_MS = 2500;
 const CLOCK_TICK_INTERVAL_MS = 1000;
-
-const SIGNAL_LABELS: Record<AutodispatchTriggerSignal, string> = {
-  task_completed: "任务完成",
-  task_failed: "任务失败",
-  task_idle: "任务空闲",
-  task_blocked: "任务待人工",
-  project_idle: "槽位空闲",
-  goal_updated: "目标更新",
-  goal_round_started: "新一轮开始",
-  human_replied: "人工已回复",
-  asset_published: "资产更新",
-  platform_recovered: "平台恢复",
-  manual_recheck: "手动重评",
-};
-
-const OUTCOME_META: Record<AutodispatchDecisionOutcome, { label: string; tone: "ok" | "info" | "warn" | "danger" | "muted" }> = {
-  dispatched: { label: "已派发", tone: "ok" },
-  slept: { label: "已休眠", tone: "info" },
-  suspended_platform: { label: "平台挂起", tone: "danger" },
-  skipped_no_change: { label: "无变化", tone: "muted" },
-  rejected_preflight: { label: "预检未通过", tone: "warn" },
-  failed: { label: "调度异常", tone: "danger" },
-};
-
-const JOB_STATUS_LABELS: Record<string, string> = {
-  pending: "排队中",
-  claimed: "已认领",
-  provisioning: "启动沙箱中",
-  running: "运行中",
-  waiting_human: "等待人工",
-  succeeded: "运行成功",
-  failed: "运行失败",
-  timeout: "运行超时",
-  cancelled: "已取消",
-  orphan: "运行中断",
-};
-
-const IN_FLIGHT_PHASE_META: Record<
-  InFlightDecisionJobStatus,
-  { label: string; elapsedPrefix: string; hint: string }
-> = {
-  pending: {
-    label: "评估补位 · 排队等待调度",
-    elapsedPrefix: "已等待",
-    hint: "调度任务已入队，等待 Worker 认领执行。",
-  },
-  claimed: {
-    label: "评估补位 · 已认领，准备启动",
-    elapsedPrefix: "已运行",
-    hint: "Worker 已认领调度任务，正在准备运行环境。",
-  },
-  provisioning: {
-    label: "评估补位 · 正在启动沙箱",
-    elapsedPrefix: "已运行",
-    hint: "正在拉起隔离沙箱并注入项目只读状态摘要。",
-  },
-  running: {
-    label: "评估补位 · 正在评估并规划任务",
-    elapsedPrefix: "已运行",
-    hint: "正在分析项目目标与当前任务状态，尚未提交最终决策。",
-  },
-};
-
-const TERMINAL_JOB_STATUSES = new Set(["succeeded", "failed", "timeout", "cancelled", "orphan"]);
-
-const MODE_BADGE: Record<ProjectGoalUiMode, { label: string; tone: "accent" | "muted" | "ok" | "warn" | "danger" }> = {
-  unset: { label: "未设目标", tone: "muted" },
-  active: { label: "自动推进中", tone: "accent" },
-  paused: { label: "已暂停", tone: "muted" },
-  achieved: { label: "本轮已达成", tone: "ok" },
-  waiting_human: { label: "等待人工处理", tone: "warn" },
-  platform_blocked: { label: "平台暂不可用", tone: "danger" },
-};
-
-function formatDurationMs(ms: number): string {
-  const safe = Math.max(0, Math.floor(ms));
-  if (safe < 1000) return "< 1 秒";
-  const totalSec = Math.floor(safe / 1000);
-  if (totalSec < 60) return `${totalSec} 秒`;
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  if (mins < 60) return secs > 0 ? `${mins} 分 ${secs} 秒` : `${mins} 分`;
-  const hours = Math.floor(mins / 60);
-  const remMins = mins % 60;
-  return remMins > 0 ? `${hours} 小时 ${remMins} 分` : `${hours} 小时`;
-}
-
-function parseTimestampMs(value: string | null | undefined): number | null {
-  if (!value) return null;
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
-function formatRunDuration(startedAt: string | null | undefined, finishedAt: string | null | undefined): string | null {
-  const startMs = parseTimestampMs(startedAt);
-  const endMs = parseTimestampMs(finishedAt);
-  if (startMs === null || endMs === null || endMs < startMs) return null;
-  return `用时 ${formatDurationMs(endMs - startMs)}`;
-}
-
-function formatInFlightElapsed(job: ProjectGoalInFlightDecisionJob, nowMs: number): string | null {
-  const anchor = job.status === "pending"
-    ? parseTimestampMs(job.created_at)
-    : (parseTimestampMs(job.started_at) ?? parseTimestampMs(job.claimed_at) ?? parseTimestampMs(job.created_at));
-  if (anchor === null) return null;
-  const phase = IN_FLIGHT_PHASE_META[job.status] ?? IN_FLIGHT_PHASE_META.running;
-  return `${phase.elapsedPrefix} ${formatDurationMs(nowMs - anchor)}`;
-}
-
-function resolveDispatchedTasks(item: ProjectAutodispatchDecisionItem): ProjectGoalDispatchedTaskRef[] {
-  if (Array.isArray(item.dispatched_tasks) && item.dispatched_tasks.length > 0) {
-    return item.dispatched_tasks;
-  }
-  return item.dispatched_canvas_ids.map((canvasId) => ({
-    canvas_id: canvasId,
-    title: `任务 ${canvasId.slice(0, 8)}`,
-  }));
-}
-
-function formatDecisionResultLabel(item: ProjectAutodispatchDecisionItem): string {
-  const tasks = resolveDispatchedTasks(item);
-  if (item.outcome === "dispatched") {
-    return tasks.length > 0 ? `运行成功 · 已派发 ${tasks.length} 项任务` : "运行成功 · 已派发";
-  }
-  if (item.outcome === "slept") {
-    return item.reason_code === "goal_achieved" ? "运行成功 · 本轮已达成" : "运行成功 · 已休眠";
-  }
-  if (item.outcome === "skipped_no_change") {
-    return item.decision_job_status === "succeeded" ? "运行成功 · 无变化" : "无变化";
-  }
-  if (item.outcome === "failed") {
-    const jobLabel = item.decision_job_status ? JOB_STATUS_LABELS[item.decision_job_status] : null;
-    return jobLabel && item.decision_job_status !== "succeeded" ? `评估${jobLabel}` : "评估运行失败";
-  }
-  return OUTCOME_META[item.outcome]?.label ?? item.outcome;
-}
-
-function decisionStripClass(outcome: AutodispatchDecisionOutcome): string {
-  if (outcome === "dispatched") return "is-ok";
-  if (outcome === "failed" || outcome === "suspended_platform") return "is-danger";
-  if (outcome === "rejected_preflight") return "is-warn";
-  return "is-neutral";
-}
-
-function findUnrecordedTerminalJob(
-  job: ProjectGoalRecentDecisionJob | null | undefined,
-  currentRoundId: string | null,
-  currentRoundLatestDecision: ProjectAutodispatchDecisionItem | null,
-): ProjectGoalRecentDecisionJob | null {
-  if (!job || !TERMINAL_JOB_STATUSES.has(job.status)) return null;
-  if (currentRoundId && job.goal_round_id && job.goal_round_id !== currentRoundId) return null;
-  if (currentRoundLatestDecision?.decision_job_id === job.id) return null;
-  if (currentRoundLatestDecision) {
-    const jobCreatedMs = parseTimestampMs(job.created_at) ?? 0;
-    const decisionCreatedMs = parseTimestampMs(currentRoundLatestDecision.created_at) ?? 0;
-    if (jobCreatedMs < decisionCreatedMs) return null;
-  }
-  return job;
-}
-
-function isAccessDeniedError(err: unknown): boolean {
-  if (err instanceof ApiRequestError) return err.status === 401 || err.status === 403;
-  if (typeof err === "object" && err !== null && "status" in err) {
-    const status = (err as { status?: unknown }).status;
-    return status === 401 || status === 403;
-  }
-  return false;
-}
-
-function errorMessage(err: unknown, fallback: string): string {
-  return err instanceof Error && err.message.trim() ? err.message : fallback;
-}
-
-function clampTaskCount(value: number): number {
-  return Math.max(MIN_MAX_DISPATCH_PER_WAKE, Math.min(MAX_MAX_DISPATCH_PER_WAKE, Math.trunc(value)));
-}
-
-function TaskCountStepper({
-  value,
-  disabled,
-  onChange,
-}: {
-  value: number;
-  disabled?: boolean;
-  onChange: (next: number) => void;
-}) {
-  return (
-    <div className="ds-goal-stepper" role="group" aria-label="任务数量">
-      <span className="ds-goal-stepper-label">任务数量</span>
-      <div className="ds-goal-stepper-controls">
-        <button
-          type="button"
-          className="ds-goal-step-btn"
-          aria-label="减少任务数量"
-          disabled={disabled || value <= MIN_MAX_DISPATCH_PER_WAKE}
-          onClick={() => onChange(clampTaskCount(value - 1))}
-        >
-          −
-        </button>
-        <output className="ds-goal-step-val" aria-live="polite">{value}</output>
-        <button
-          type="button"
-          className="ds-goal-step-btn"
-          aria-label="增加任务数量"
-          disabled={disabled || value >= MAX_MAX_DISPATCH_PER_WAKE}
-          onClick={() => onChange(clampTaskCount(value + 1))}
-        >
-          +
-        </button>
-      </div>
-    </div>
-  );
-}
-
-function DecisionRow({
-  projectId,
-  item,
-  onInspectJob,
-}: {
-  projectId: string;
-  item: ProjectAutodispatchDecisionItem;
-  onInspectJob: (jobId: string) => void;
-}) {
-  const meta = OUTCOME_META[item.outcome] ?? { label: item.outcome, tone: "muted" as const };
-  const signalLabel = SIGNAL_LABELS[item.trigger_signal] ?? item.trigger_signal;
-  const tasks = resolveDispatchedTasks(item);
-  const jobStatusLabel = item.decision_job_status ? (JOB_STATUS_LABELS[item.decision_job_status] ?? item.decision_job_status) : null;
-  const durationLabel = formatRunDuration(item.decision_job_started_at, item.decision_job_finished_at);
-  const detailText = item.reason_detail || item.decision_job_error;
-  return (
-    <li className="ds-goal-history-item">
-      <div className="ds-goal-history-head">
-        <span className="ds-goal-pill" data-tone={meta.tone}>{meta.label}</span>
-        <span className="ds-goal-history-signal">{signalLabel}</span>
-        <span className="ds-goal-history-meta">v{item.goal_revision}</span>
-        {jobStatusLabel && (
-          <span className="ds-goal-history-meta">
-            {jobStatusLabel}{durationLabel ? ` · ${durationLabel}` : ""}
-          </span>
-        )}
-        <time className="ds-goal-history-time" dateTime={item.created_at}>
-          {formatTime(item.created_at)}
-        </time>
-      </div>
-      {detailText && (
-        <p className="ds-goal-history-detail">{detailText}</p>
-      )}
-      {(tasks.length > 0 || item.decision_job_id) && (
-        <div className="ds-goal-history-links">
-          {tasks.map((task) => (
-            <Link
-              key={task.canvas_id}
-              to={`/projects/${projectId}/tasks/${task.canvas_id}`}
-              className="ds-goal-inline-link"
-            >
-              {task.title}
-              <ArrowRight size={12} trigger="auto" />
-            </Link>
-          ))}
-          {item.decision_job_id && (
-            <button
-              type="button"
-              className="ds-goal-inline-action"
-              onClick={() => onInspectJob(item.decision_job_id!)}
-            >
-              <Activity size={12} trigger="auto" />
-              查看执行详情
-            </button>
-          )}
-        </div>
-      )}
-    </li>
-  );
-}
 
 export function ProjectGoalBar({
   projectId,
@@ -363,9 +83,21 @@ export function ProjectGoalBar({
 
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+  const inFlightLoadRef = useRef(false);
+  const isEvaluatingRef = useRef(false);
+  const accessDeniedRef = useRef(false);
   const lastDispatchedDecisionIdRef = useRef<string | null | undefined>(undefined);
   const onTaskDispatchedRef = useRef(onTaskDispatched);
   onTaskDispatchedRef.current = onTaskDispatched;
+
+  const clearPollTimer = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      globalThis.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
 
   const syncDispatchedNotice = useCallback((next: ProjectGoalAutopilotResponse, isInitial: boolean) => {
     const latestDispatched = next.decisions.find((d) => d.outcome === "dispatched");
@@ -376,28 +108,50 @@ export function ProjectGoalBar({
     lastDispatchedDecisionIdRef.current = nextId;
   }, []);
 
+  const loadRef = useRef<(isInitial: boolean) => Promise<void>>(async () => {});
+
+  const scheduleNextPoll = useCallback((evaluating: boolean) => {
+    clearPollTimer();
+    if (!mountedRef.current || accessDeniedRef.current) return;
+    const delayMs = evaluating ? EVAL_POLL_INTERVAL_MS : POLL_INTERVAL_MS;
+    pollTimerRef.current = globalThis.setTimeout(() => {
+      pollTimerRef.current = null;
+      void loadRef.current(false);
+    }, delayMs);
+  }, [clearPollTimer]);
+
   const load = useCallback(async (isInitial: boolean) => {
+    clearPollTimer();
     const seq = ++requestSeqRef.current;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    inFlightLoadRef.current = true;
 
     if (isInitial) {
       setLoading(true);
       setError(null);
     }
 
+    let nextEvaluating = isEvaluatingRef.current;
+    let denied = false;
     try {
       const next = await goalAutopilotApi.get(projectId, controller.signal);
       if (seq !== requestSeqRef.current) return;
+      accessDeniedRef.current = false;
       setAccessDenied(false);
       setError(null);
       setData(next);
+      nextEvaluating = Boolean(next.in_flight_decision_job);
+      isEvaluatingRef.current = nextEvaluating;
       syncDispatchedNotice(next, isInitial);
     } catch (err) {
       if (seq !== requestSeqRef.current) return;
       if (err instanceof DOMException && err.name === "AbortError") return;
       if (isAccessDeniedError(err)) {
+        denied = true;
+        accessDeniedRef.current = true;
+        isEvaluatingRef.current = false;
         setData(null);
         setAccessDenied(true);
         setError("无权查看当前项目的目标推进状态，已停止展示历史数据。");
@@ -406,12 +160,28 @@ export function ProjectGoalBar({
       }
     } finally {
       if (seq === requestSeqRef.current) {
+        inFlightLoadRef.current = false;
         setLoading(false);
+        if (mountedRef.current && !denied && !accessDeniedRef.current) {
+          scheduleNextPoll(nextEvaluating);
+        }
       }
     }
-  }, [projectId, syncDispatchedNotice]);
+  }, [clearPollTimer, projectId, scheduleNextPoll, syncDispatchedNotice]);
+  loadRef.current = load;
+
+  const applyUpdatedResponse = useCallback((updated: ProjectGoalAutopilotResponse) => {
+    setData(updated);
+    const nextEvaluating = Boolean(updated.in_flight_decision_job);
+    isEvaluatingRef.current = nextEvaluating;
+    syncDispatchedNotice(updated, false);
+    if (!inFlightLoadRef.current && mountedRef.current && !accessDeniedRef.current) {
+      scheduleNextPoll(nextEvaluating);
+    }
+  }, [scheduleNextPoll, syncDispatchedNotice]);
 
   useEffect(() => {
+    mountedRef.current = true;
     // Reset local state cleanly on project switch
     setData(null);
     setError(null);
@@ -423,30 +193,22 @@ export function ProjectGoalBar({
     setUnsetTaskCount(DEFAULT_MAX_DISPATCH_PER_WAKE);
     setActionError(null);
     setFeedback(null);
+    accessDeniedRef.current = false;
+    isEvaluatingRef.current = false;
     lastDispatchedDecisionIdRef.current = undefined;
 
     void load(true);
-    const timer = globalThis.setInterval(() => {
-      void load(false);
-    }, POLL_INTERVAL_MS);
     return () => {
-      globalThis.clearInterval(timer);
+      mountedRef.current = false;
+      requestSeqRef.current += 1;
+      clearPollTimer();
       abortRef.current?.abort();
+      inFlightLoadRef.current = false;
     };
-  }, [load, projectId]);
+  }, [clearPollTimer, load, projectId]);
 
   const inFlightJob = data?.in_flight_decision_job ?? null;
   const isEvaluating = Boolean(inFlightJob);
-
-  useEffect(() => {
-    if (!isEvaluating || accessDenied) return;
-    const fastPoll = globalThis.setInterval(() => {
-      void load(false);
-    }, EVAL_POLL_INTERVAL_MS);
-    return () => {
-      globalThis.clearInterval(fastPoll);
-    };
-  }, [accessDenied, isEvaluating, load]);
 
   useEffect(() => {
     if (!isEvaluating) return;
@@ -490,11 +252,10 @@ export function ProjectGoalBar({
         goal_text: goalText,
         ...(unsetTaskCount !== DEFAULT_MAX_DISPATCH_PER_WAKE ? { max_dispatch_per_wake: unsetTaskCount } : {}),
       });
-      setData(updated);
+      applyUpdatedResponse(updated);
       setUnsetDraft("");
       setUnsetTaskCount(DEFAULT_MAX_DISPATCH_PER_WAKE);
       setFeedback("已设定项目目标并开启自动推进。");
-      syncDispatchedNotice(updated, false);
     } catch (err) {
       setActionError(errorMessage(err, "保存项目目标失败"));
     } finally {
@@ -525,9 +286,8 @@ export function ProjectGoalBar({
         });
         setFeedback("目标已更新并按最新内容继续推进。");
       }
-      setData(updated);
+      applyUpdatedResponse(updated);
       setEditorMode("closed");
-      syncDispatchedNotice(updated, false);
     } catch (err) {
       setActionError(errorMessage(err, "保存目标失败"));
     } finally {
@@ -542,7 +302,7 @@ export function ProjectGoalBar({
     setFeedback(null);
     try {
       const updated = await goalAutopilotApi.updateState(projectId, action);
-      setData(updated);
+      applyUpdatedResponse(updated);
       setFeedback(
         action === "pause"
           ? "已暂停自动补位，在途任务继续运行。"
@@ -550,7 +310,6 @@ export function ProjectGoalBar({
             ? "已恢复自动推进。"
             : "已触发重新评估。",
       );
-      syncDispatchedNotice(updated, false);
     } catch (err) {
       setActionError(errorMessage(err, "更新自动推进状态失败"));
     } finally {
@@ -608,9 +367,6 @@ export function ProjectGoalBar({
     round?.id ?? null,
     currentRoundLatestDecision,
   );
-  const inFlightPhase = inFlightJob
-    ? (IN_FLIGHT_PHASE_META[inFlightJob.status] ?? IN_FLIGHT_PHASE_META.running)
-    : null;
   const inFlightElapsed = inFlightJob ? formatInFlightElapsed(inFlightJob, nowMs) : null;
   const inFlightSignalLabel = inFlightJob?.trigger_signal
     ? (SIGNAL_LABELS[inFlightJob.trigger_signal] ?? inFlightJob.trigger_signal)
@@ -872,305 +628,24 @@ export function ProjectGoalBar({
               )}
             </div>
 
-            {inFlightJob && inFlightPhase && (
-              <div className="ds-goal-strip is-running" role="status" aria-live="polite">
-                <div className="ds-goal-strip-top">
-                  <div className="ds-goal-strip-head">
-                    <span className="ds-goal-live-dot is-pulsing" aria-hidden="true" />
-                    <strong>{inFlightPhase.label}</strong>
-                    {inFlightElapsed && (
-                      <>
-                        <span className="ds-goal-strip-sep" aria-hidden="true">·</span>
-                        <span className="ds-goal-strip-mono">{inFlightElapsed}</span>
-                      </>
-                    )}
-                    {inFlightSignalLabel && (
-                      <>
-                        <span className="ds-goal-strip-sep" aria-hidden="true">·</span>
-                        <span className="ds-goal-strip-meta">触发：{inFlightSignalLabel}</span>
-                      </>
-                    )}
-                    {(inFlightJob.agent_cli || inFlightJob.model) && (
-                      <>
-                        <span className="ds-goal-strip-sep" aria-hidden="true">·</span>
-                        <span className="ds-goal-strip-mono">
-                          {[inFlightJob.agent_cli, inFlightJob.model].filter(Boolean).join(" / ")}
-                        </span>
-                      </>
-                    )}
-                  </div>
-                  <div className="ds-goal-strip-actions">
-                    <button
-                      type="button"
-                      className="ds-goal-btn ds-goal-btn-sm"
-                      onClick={() => setInspectJobId(inFlightJob.id)}
-                    >
-                      <Activity size={13} trigger="auto" />
-                      查看实时过程
-                    </button>
-                  </div>
-                </div>
-                <p className="ds-goal-strip-detail">
-                  {inFlightJob.latest_event_message
-                    ? `最新动态：${inFlightJob.latest_event_message}`
-                    : inFlightPhase.hint}
-                </p>
-              </div>
-            )}
-
-            {unrecordedTerminalJob && (
-              <div
-                className={`ds-goal-strip ${unrecordedTerminalJob.status === "succeeded" ? "is-neutral" : "is-danger"}`}
-                role="status"
-              >
-                <div className="ds-goal-strip-top">
-                  <div className="ds-goal-strip-head">
-                    {unrecordedTerminalJob.status === "succeeded"
-                      ? <CircleCheck size={14} trigger="none" />
-                      : <TriangleAlert size={14} trigger="none" />}
-                    <strong>
-                      {unrecordedTerminalJob.status === "succeeded"
-                        ? "最近评估运行已结束（未写入补位决策）"
-                        : `最近评估${JOB_STATUS_LABELS[unrecordedTerminalJob.status] ?? unrecordedTerminalJob.status}`}
-                    </strong>
-                    {formatRunDuration(unrecordedTerminalJob.started_at, unrecordedTerminalJob.finished_at) && (
-                      <>
-                        <span className="ds-goal-strip-sep" aria-hidden="true">·</span>
-                        <span className="ds-goal-strip-mono">
-                          {formatRunDuration(unrecordedTerminalJob.started_at, unrecordedTerminalJob.finished_at)}
-                        </span>
-                      </>
-                    )}
-                    <span className="ds-goal-strip-sep" aria-hidden="true">·</span>
-                    <time
-                      className="ds-goal-strip-mono"
-                      dateTime={unrecordedTerminalJob.finished_at ?? unrecordedTerminalJob.created_at}
-                    >
-                      {formatTime(unrecordedTerminalJob.finished_at ?? unrecordedTerminalJob.created_at)}
-                    </time>
-                  </div>
-                  <div className="ds-goal-strip-actions">
-                    <button
-                      type="button"
-                      className="ds-goal-btn ds-goal-btn-sm"
-                      onClick={() => setInspectJobId(unrecordedTerminalJob.id)}
-                    >
-                      <Activity size={13} trigger="auto" />
-                      {unrecordedTerminalJob.status === "succeeded" ? "查看执行详情" : "查看失败日志"}
-                    </button>
-                    {canRecheckNow && (
-                      <button
-                        type="button"
-                        className="ds-goal-btn ds-goal-btn-sm"
-                        disabled={submitting}
-                        onClick={() => void handleStateAction("recheck")}
-                      >
-                        <RotateCw size={13} trigger="auto" />
-                        立即重评
-                      </button>
-                    )}
-                  </div>
-                </div>
-                <p className="ds-goal-strip-detail">
-                  {unrecordedTerminalJob.error ?? "该次调度运行未产生决策记录，可打开详情排查运行日志。"}
-                </p>
-              </div>
-            )}
-
-            {showAchievedResultStrip && (
-              <div className="ds-goal-strip is-ok" role="status">
-                <div className="ds-goal-strip-top">
-                  <div className="ds-goal-strip-head">
-                    <CircleCheck size={14} trigger="none" />
-                    <strong>最近评估 · 本轮已达成</strong>
-                    {currentRoundLatestDecision && formatRunDuration(
-                      currentRoundLatestDecision.decision_job_started_at,
-                      currentRoundLatestDecision.decision_job_finished_at,
-                    ) && (
-                      <span className="ds-goal-strip-mono">
-                        {formatRunDuration(
-                          currentRoundLatestDecision.decision_job_started_at,
-                          currentRoundLatestDecision.decision_job_finished_at,
-                        )}
-                      </span>
-                    )}
-                    {currentRoundLatestDecision && (
-                      <time className="ds-goal-strip-mono" dateTime={currentRoundLatestDecision.created_at}>
-                        {formatTime(currentRoundLatestDecision.created_at)}
-                      </time>
-                    )}
-                  </div>
-                  {currentRoundLatestDecision?.decision_job_id && (
-                    <div className="ds-goal-strip-actions">
-                      <button
-                        type="button"
-                        className="ds-goal-btn ds-goal-btn-sm"
-                        onClick={() => setInspectJobId(currentRoundLatestDecision.decision_job_id!)}
-                      >
-                        <Activity size={13} trigger="auto" />
-                        查看执行详情
-                      </button>
-                    </div>
-                  )}
-                </div>
-                {(round?.sleep_reason_detail || currentRoundLatestDecision?.reason_detail) && (
-                  <p className="ds-goal-strip-detail">
-                    {round?.sleep_reason_detail ?? currentRoundLatestDecision?.reason_detail}
-                  </p>
-                )}
-              </div>
-            )}
-
-            {showLatestDecisionStrip && currentRoundLatestDecision && (() => {
-              const latest = currentRoundLatestDecision;
-              const latestTasks = resolveDispatchedTasks(latest);
-              const latestDuration = formatRunDuration(latest.decision_job_started_at, latest.decision_job_finished_at);
-              const latestSignal = SIGNAL_LABELS[latest.trigger_signal] ?? latest.trigger_signal;
-              const latestDetail = latest.reason_detail || latest.decision_job_error;
-              const isFailedOutcome = latest.outcome === "failed";
-              const showRecheckBtn = canRecheckNow && (
-                latest.outcome === "failed"
-                || latest.outcome === "rejected_preflight"
-                || latest.outcome === "skipped_no_change"
-              );
-              return (
-                <div className={`ds-goal-strip ${decisionStripClass(latest.outcome)}`} role="status">
-                  <div className="ds-goal-strip-top">
-                    <div className="ds-goal-strip-head">
-                      {latest.outcome === "dispatched" && <CircleCheck size={14} trigger="none" />}
-                      {isFailedOutcome && <TriangleAlert size={14} trigger="none" />}
-                      <strong>最近评估 · {formatDecisionResultLabel(latest)}</strong>
-                      <span className="ds-goal-strip-sep" aria-hidden="true">·</span>
-                      <span className="ds-goal-strip-meta">触发：{latestSignal}</span>
-                      {latestDuration && (
-                        <>
-                          <span className="ds-goal-strip-sep" aria-hidden="true">·</span>
-                          <span className="ds-goal-strip-mono">{latestDuration}</span>
-                        </>
-                      )}
-                      <span className="ds-goal-strip-sep" aria-hidden="true">·</span>
-                      <time className="ds-goal-strip-mono" dateTime={latest.created_at}>
-                        {formatTime(latest.created_at)}
-                      </time>
-                    </div>
-                    <div className="ds-goal-strip-actions">
-                      {latest.decision_job_id && (
-                        <button
-                          type="button"
-                          className="ds-goal-btn ds-goal-btn-sm"
-                          onClick={() => setInspectJobId(latest.decision_job_id!)}
-                        >
-                          <Activity size={13} trigger="auto" />
-                          {isFailedOutcome ? "查看失败日志" : "查看执行详情"}
-                        </button>
-                      )}
-                      {showRecheckBtn && (
-                        <button
-                          type="button"
-                          className="ds-goal-btn ds-goal-btn-sm"
-                          disabled={submitting}
-                          onClick={() => void handleStateAction("recheck")}
-                        >
-                          <RotateCw size={13} trigger="auto" />
-                          立即重评
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  {latestDetail && (
-                    <p className="ds-goal-strip-detail">{latestDetail}</p>
-                  )}
-                  {latestTasks.length > 0 && (
-                    <div className="ds-goal-strip-links">
-                      {latestTasks.map((task) => (
-                        <Link
-                          key={task.canvas_id}
-                          to={`/projects/${projectId}/tasks/${task.canvas_id}`}
-                          className="ds-goal-inline-link"
-                        >
-                          {task.title}
-                          <ArrowRight size={12} trigger="auto" />
-                        </Link>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
-
-            {showIdleWaitingHint && (
-              <div className="ds-goal-strip is-neutral" role="status">
-                <div className="ds-goal-strip-top">
-                  <div className="ds-goal-strip-head">
-                    <span>当前空余 {data.slots.free_slots} 个并发槽位，尚未产生补位评估结果。</span>
-                  </div>
-                  {projectActive && (
-                    <div className="ds-goal-strip-actions">
-                      <button
-                        type="button"
-                        className="ds-goal-btn ds-goal-btn-sm"
-                        disabled={submitting}
-                        onClick={() => void handleStateAction("recheck")}
-                      >
-                        <RotateCw size={13} trigger="auto" />
-                        立即评估
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {mode === "waiting_human" && (
-              <div className="ds-goal-strip is-warn" role="status">
-                <div className="ds-goal-strip-top">
-                  <div className="ds-goal-strip-head">
-                    <TriangleAlert size={14} trigger="none" />
-                    <span>
-                      {data.waiting_human_tasks.length > 0
-                        ? `有 ${data.waiting_human_tasks.length} 项任务等待人工回复`
-                        : round?.sleep_reason_detail ?? "当前需要补充输入后才能继续自动推进"}
-                    </span>
-                  </div>
-                  {showWaitingHumanDecisionButton && currentRoundLatestDecision?.decision_job_id && (
-                    <div className="ds-goal-strip-actions">
-                      <button
-                        type="button"
-                        className="ds-goal-btn ds-goal-btn-sm"
-                        onClick={() => setInspectJobId(currentRoundLatestDecision.decision_job_id!)}
-                      >
-                        <Activity size={13} trigger="auto" />
-                        查看评估详情
-                      </button>
-                    </div>
-                  )}
-                </div>
-                {data.waiting_human_tasks.length > 0 && (
-                  <div className="ds-goal-strip-links">
-                    {data.waiting_human_tasks.map((task) => (
-                      <Link
-                        key={task.canvas_id}
-                        to={`/projects/${projectId}/tasks/${task.canvas_id}`}
-                        className="ds-goal-inline-link"
-                      >
-                        {task.title}：去处理
-                        <ArrowRight size={12} trigger="auto" />
-                      </Link>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {mode === "platform_blocked" && (
-              <div className="ds-goal-strip is-danger" role="status">
-                <div className="ds-goal-strip-head">
-                  <ShieldAlert size={14} trigger="none" />
-                  <strong>{data.platform_blocker.cause_label ?? "平台暂不可用"}</strong>
-                  <span>{data.platform_blocker.detail ?? "平台恢复后自动继续推进。"}</span>
-                </div>
-              </div>
-            )}
+            <GoalStatusStrips
+              projectId={projectId}
+              projectActive={projectActive}
+              data={data}
+              inFlightJob={inFlightJob}
+              inFlightElapsed={inFlightElapsed}
+              inFlightSignalLabel={inFlightSignalLabel}
+              unrecordedTerminalJob={unrecordedTerminalJob}
+              currentRoundLatestDecision={currentRoundLatestDecision}
+              showAchievedResultStrip={showAchievedResultStrip}
+              showLatestDecisionStrip={showLatestDecisionStrip}
+              showIdleWaitingHint={showIdleWaitingHint}
+              showWaitingHumanDecisionButton={showWaitingHumanDecisionButton}
+              canRecheckNow={canRecheckNow}
+              submitting={submitting}
+              onInspectJob={setInspectJobId}
+              onRecheck={() => void handleStateAction("recheck")}
+            />
           </>
         )}
 
@@ -1197,48 +672,11 @@ export function ProjectGoalBar({
       </div>
 
       {historyOpen && mode !== "unset" && (
-        <div className="ds-goal-history" aria-label="目标推进记录">
-          <div className="ds-goal-history-section">
-            <h3 className="ds-goal-history-title">近期调度记录</h3>
-            {data.decisions.length === 0 ? (
-              <p className="ds-goal-history-empty">暂无调度记录。</p>
-            ) : (
-              <ul className="ds-goal-history-list">
-                {data.decisions.slice(0, 8).map((item) => (
-                  <DecisionRow
-                    key={item.id}
-                    projectId={projectId}
-                    item={item}
-                    onInspectJob={setInspectJobId}
-                  />
-                ))}
-              </ul>
-            )}
-          </div>
-
-          {data.past_rounds.length > 0 && (
-            <div className="ds-goal-history-section">
-              <h3 className="ds-goal-history-title">往期目标轮次</h3>
-              <ul className="ds-goal-history-list">
-                {data.past_rounds.map((past) => (
-                  <li key={past.id} className="ds-goal-history-item">
-                    <div className="ds-goal-history-head">
-                      <span className="ds-goal-round-tag">第 {past.round_number} 轮</span>
-                      <span
-                        className="ds-goal-pill"
-                        data-tone={past.status === "achieved" ? "ok" : "muted"}
-                      >
-                        {past.status === "achieved" ? "已达成" : "已切换"}
-                      </span>
-                      <span className="ds-goal-history-meta">任务数量 {past.max_dispatch_per_wake}</span>
-                    </div>
-                    <p className="ds-goal-history-detail">{past.goal_text}</p>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-        </div>
+        <GoalDecisionHistoryPanel
+          projectId={projectId}
+          data={data}
+          onInspectJob={setInspectJobId}
+        />
       )}
     </section>
     {inspectJobId && (

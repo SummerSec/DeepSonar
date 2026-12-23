@@ -277,3 +277,31 @@ export function normalizeFindingProposal(
     ...(proposal.scoring ? { scoring: normalizeFindingScoring(profile, proposal.scoring) } : {}),
   };
 }
+
+/**
+ * Only canvasless `goal_dispatcher` system Jobs without `emit_finding` may omit
+ * a Canvas-frozen Finding protocol. Every Canvas-bound or finding-capable Job
+ * must still fail closed with `FROZEN_FINDING_PROTOCOL_MISSING`.
+ */
+export function canOmitFrozenFindingProtocol(input: {
+  readonly roleName: string | null | undefined;
+  readonly canvasId: string | null | undefined;
+  readonly controlToolNames: readonly string[];
+}): boolean {
+  return input.roleName === "goal_dispatcher"
+    && !input.canvasId
+    && !input.controlToolNames.includes("emit_finding");
+}
+
+export function formatFindingProtocolGuide(protocol: EffectiveFindingProtocol | null | undefined): string {
+  if (!protocol) return "";
+  return `## 当前生效 Finding 协议（Scheduler 冻结）
+名称：${protocol.display_name}
+来源：${protocol.source}
+模式：${protocol.mode}
+默认 profile：${protocol.default_profile}
+允许 profiles：${protocol.allowed_profiles.join(", ")}
+评分：${protocol.scoring.default_standard} ${protocol.scoring.default_version}；接受 ${protocol.scoring.accepted_versions.join(", ")}
+必须评分的 profiles：${protocol.scoring.require_scoring_for_profiles.join(", ") || "无"}
+emit_finding 必须遵守以上范围；Scheduler 会校验 profile、重算受支持 CVSS 分数并拒绝冲突输入。`;
+}

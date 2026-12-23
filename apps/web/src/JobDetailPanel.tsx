@@ -938,17 +938,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
                 {pending ? "排队等待调度 · 开始执行后自动接入实时流" : "运行已结束 · 显示归档过程"}
               </div>
               <div className="min-h-0 flex-1">
-                <StreamView
-                  blocks={archivedBlocks}
-                  runEnded={!active && !pending}
-                  hasMore={streamHasMore}
-                  agentLabel={agentLabel}
-                  modelLabel={model !== "—" ? model : undefined}
-                  dispatchedPrompt={dispatchPrompt}
-                  humanMessages={mergedMessages}
-                  composer={inlineComposer}
-                  emptyHint={pending ? "任务正在排队等待调度，尚无过程输出" : "此运行没有归档过程记录"}
-                />
+                <StreamView blocks={archivedBlocks} runEnded={!active && !pending} hasMore={streamHasMore} agentLabel={agentLabel} modelLabel={model !== "—" ? model : undefined} dispatchedPrompt={dispatchPrompt} humanMessages={mergedMessages} composer={inlineComposer} emptyHint={pending ? "任务正在排队等待调度，尚无过程输出" : "此运行没有归档过程记录"} />
               </div>
               <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-white/[.06] px-3 py-2">
                 {streamHasMore && (

@@ -4,7 +4,9 @@ import test from "node:test";
 import { FindingProtocolConfig } from "@deepsonar/shared-types";
 import {
   CVSS_CALCULATOR,
+  canOmitFrozenFindingProtocol,
   canonicalizeFindingProtocolMode,
+  formatFindingProtocolGuide,
   normalizeFindingProposal,
   normalizeFindingScoring,
   parseFrozenFindingProtocol,
@@ -213,5 +215,48 @@ test("Job finding protocol only reads the frozen canvas snapshot", () => {
   assert.match(fn, /FROZEN_FINDING_PROTOCOL_MISSING/);
   assert.doesNotMatch(fn, /resolveFindingProtocol\(/);
   assert.match(executor, /parseFrozenFindingProtocol/);
+  assert.match(executor, /canOmitFrozenFindingProtocol/);
   assert.doesNotMatch(executor, /effective_finding_protocol: effectiveFindingProtocol/);
+
+  // 仅无画布且不含 emit_finding 的 goal_dispatcher 系统 Job 可省略画布 Finding 协议；其余一律 fail-closed。
+  assert.equal(
+    canOmitFrozenFindingProtocol({
+      roleName: "goal_dispatcher",
+      canvasId: null,
+      controlToolNames: ["propose_next_tasks", "enter_idle_sleep", "mark_job_done"],
+    }),
+    true,
+  );
+  assert.equal(
+    canOmitFrozenFindingProtocol({
+      roleName: "goal_dispatcher",
+      canvasId: "canvas-1",
+      controlToolNames: ["propose_next_tasks", "enter_idle_sleep", "mark_job_done"],
+    }),
+    false,
+  );
+  assert.equal(
+    canOmitFrozenFindingProtocol({
+      roleName: "goal_dispatcher",
+      canvasId: null,
+      controlToolNames: ["propose_next_tasks", "emit_finding", "mark_job_done"],
+    }),
+    false,
+  );
+  for (const roleName of ["hub_reason", "audit", "explore", "verify", "report", null]) {
+    assert.equal(
+      canOmitFrozenFindingProtocol({
+        roleName,
+        canvasId: null,
+        controlToolNames: ["mark_job_done"],
+      }),
+      false,
+      `${String(roleName)} 不得跳过冻结 Finding 协议校验`,
+    );
+  }
+  assert.equal(formatFindingProtocolGuide(null), "");
+  assert.match(
+    formatFindingProtocolGuide(resolveFindingProtocol(undefined, undefined, { mode: "fixed", default_profile: "general", allowed_profiles: ["general"] })),
+    /当前生效 Finding 协议（Scheduler 冻结）/,
+  );
 });

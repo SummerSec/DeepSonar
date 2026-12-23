@@ -98,9 +98,11 @@ function assertCompleteObjectiveEnvelope(body: JsonObject, wireBytes: number): P
   assert.equal(body.plan_read, undefined);
   assert.equal(body.refs, undefined);
   assert.equal(body.counters, undefined);
+  assert.equal(typeof body.note, "string");
+  assert.ok((body.note as string).length > 0);
   assert.deepEqual(
     Object.keys(body).sort(),
-    ["accepted", "budget", "items", "kind", "omitted", "operation", "referable_ids", "truncated"].sort(),
+    ["accepted", "budget", "items", "kind", "note", "omitted", "operation", "referable_ids", "truncated"].sort(),
   );
   assert.ok(Array.isArray(body.items) && body.items.length === 1);
   const item = body.items[0] as PlanObjective;

@@ -10,6 +10,7 @@ import { consumeEventRateLimit } from "./rate-limit.js";
 import { configuredRepairTokenLimit, readCompletionRepairTokenBudget, assertRepairTokenBudget, RepairTokenBudgetError } from "./repair-token-budget.js";
 import { readCompletionRecovery, readCompletionRecoveryEvidence, recordCompletionRecovery, recordCompletionRecoveryAccepted, completionRecoveryFeedback } from "../job-attempt/recovery.js";
 import { controlRuntimeRejection } from "../platform-api/repair.js";
+import { attachAgentResponseNote, buildAgentOperationNote } from "../platform-api/agent-note.js";
 
 export const COMPLETION_REPAIR_LIMIT = 8;
 export type CompletionResult = { statusCode: number; body: Record<string, unknown> };
@@ -234,6 +235,22 @@ export async function recordCompletionProposal(input: {
         next_action: nextAction,
       } } };
     }
+    const allowedTools = Array.isArray((job.agent_snapshot_json as { platform_tools?: unknown } | undefined)?.platform_tools)
+      ? (job.agent_snapshot_json as { platform_tools: unknown[] }).platform_tools.filter((tool): tool is string => typeof tool === "string")
+      : [];
+    result = {
+      ...result,
+      body: attachAgentResponseNote(
+        result.body,
+        buildAgentOperationNote({
+          operationId: "mark_job_done",
+          statusCode: result.statusCode,
+          body: result.body,
+          allowedOperationIds: allowedTools,
+          input: input.rawInput,
+        }),
+      ),
+    };
     const receipt: CompletionReceipt = { v: 1, operation: "mark_job_done", idempotency_key: input.key,
       input_digest: digest, proposal_revision: input.revision, attempt_id: String(attempt.id),
       ...(accepted ? { settlement_digest: completionSettlementDigest(input.rawInput) } : {}),

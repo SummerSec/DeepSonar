@@ -15,6 +15,7 @@ import {
   buildAttemptState,
   compactAttemptOutcome,
   provisionNeverStartedSettlement,
+  agentRunNeverStartedSettlement,
   sanitizeError,
   validateEffectDescriptor,
   type AttemptPhase,
@@ -243,6 +244,16 @@ export async function settleUnstartedProvisionEffect(
   error: unknown,
 ): Promise<AttemptRow | null> {
   return settleEffect(db, attemptId, effectId, provisionNeverStartedSettlement(error));
+}
+
+/** Explicit host pre-launch proof only; once sandbox host execution starts, failures stay unknown until cleanup/reconcile. */
+export async function settleUnstartedAgentRunEffect(
+  db: AttemptDatabase,
+  attemptId: string,
+  effectId: string,
+  error: unknown,
+): Promise<AttemptRow | null> {
+  return settleEffect(db, attemptId, effectId, agentRunNeverStartedSettlement(error));
 }
 
 export async function updateAttemptResource(
