@@ -620,6 +620,34 @@ if (!testDatabaseUrl) {
       assert.equal(viewAfterHaltB?.current_round?.sleep_reason_code, "no_progress_halted");
       assert.equal(viewAfterHaltB?.decisions.filter((d) => d.outcome === "failed").length, 3);
 
+      // 8c. 同轮修改目标递增 revision 后，旧版在途 goal_dispatcher 超时不得污染新版 consecutive_no_progress，且重复回调幂等
+      await goalAutopilot.upsertProjectGoal(sql, projectB, {
+        goal_text: "修订目标 v2：验证旧版调度任务超时不计入新版无进展次数",
+        max_dispatch_per_wake: 1,
+      }, "operator");
+      const evalBRev2 = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectB, "goal_updated", null);
+      assert.equal(evalBRev2.action, "spawned");
+      await goalAutopilot.upsertProjectGoal(sql, projectB, {
+        goal_text: "修订目标 v3：旧版任务仍在途时再次修改同轮目标",
+        max_dispatch_per_wake: 1,
+      }, "operator");
+      await sql.begin(async (txRaw) => {
+        const tx = txRaw as unknown as typeof sql;
+        await tx`UPDATE jobs SET status = 'timeout', finished_at = now(), error = 'stale_reaper_timeout' WHERE id = ${evalBRev2.jobId!}::uuid`;
+        await goalAutopilot.onGoalDispatcherJobTerminal(tx, { id: evalBRev2.jobId! }, "timeout", "stale_reaper_timeout");
+        await goalAutopilot.onGoalDispatcherJobTerminal(tx, { id: evalBRev2.jobId! }, "timeout", "stale_reaper_timeout");
+      });
+      const viewAfterStaleTimeout = await goalAutopilot.readProjectGoalAutopilotView(sql, projectB);
+      assert.equal(viewAfterStaleTimeout?.current_round?.revision, 3);
+      assert.equal(viewAfterStaleTimeout?.current_round?.consecutive_no_progress, 0, "旧版超时不得递增新版无进展计数");
+      const staleDecisions = (viewAfterStaleTimeout?.decisions ?? []).filter(
+        (d) => d.decision_job_id === evalBRev2.jobId,
+      );
+      assert.equal(staleDecisions.length, 1, "重复终态回调不得重复记账");
+      assert.equal(staleDecisions[0]?.goal_revision, 2);
+      assert.equal(staleDecisions[0]?.outcome, "skipped_no_change");
+      assert.equal(staleDecisions[0]?.reason_code, "stale_goal_revision");
+
       // 9. Phase 2 只读交付摘要（绑定验收报告达标 vs 同画布旧报告/错契约/仅挂载材料不达标、零写入不变量、automation_origin 与最小权限隔离）
       const assetA = await sharedAssets.createSharedAsset({
         scope: "project",
