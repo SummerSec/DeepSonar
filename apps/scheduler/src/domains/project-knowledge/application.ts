@@ -1,4 +1,5 @@
 import { evaluateApplicability, type ApplicabilityContext } from "./software-version.js";
+import { matchParsedSearchQuery, normalizeSearchText, parseSearchQuery, prepareSearchField } from "../../text-search.js";
 import { recordSearchHits } from "./search-hits.js";
 import { CLOSEOUT_EVALUATION_PREFIX } from "./closeout-evaluation-key.js";
 import { actorMayReadGovernanceSources, resolveSourceOwners } from "./source-scope.js";
@@ -47,7 +48,96 @@ export function snapshotEnvironment(snapshot: Record<string, unknown>): Applicab
   return {};
 }
 
-type CatalogEntry = { item_id: string; owner_project_id: string; version_id: string; version: number; kind: "memory" | "skill"; hash: string; grant_id?: string; title?: string; logical_key?: string; keywords?: string[] };
+export type KnowledgeSearchCatalogEntry = {
+  item_id: string; owner_project_id: string; version_id: string; version: number;
+  kind: "memory" | "skill"; hash: string; grant_id?: string;
+  title?: string; logical_key?: string; keywords?: string[]; summary?: string;
+};
+type CatalogEntry = KnowledgeSearchCatalogEntry;
+
+/**
+ * #1790：按 kind、可信环境适用性、结构化 keywords 过滤，并对非空 query 做中英文分词检索与确定性相关性排序。
+ * - 空 query：保留冻结目录原序（生产目录按 `item_id, version_id` 确定性排序），支持翻页浏览。
+ * - 非空 query：优先更多词项命中 > 完整短语命中 > 中文长词二元组次级命中 > 标题/关键词优于仅摘要 > 标题命中数 > 冻结目录原序。
+ */
+export function filterAndRankKnowledgeCatalogEntries<T extends KnowledgeSearchCatalogEntry>(
+  entries: readonly T[],
+  options: {
+    readonly kind?: "memory" | "skill";
+    readonly query?: string;
+    readonly keywords?: readonly string[];
+    readonly context?: ApplicabilityContext;
+  } = {},
+): T[] {
+  const parsedQuery = parseSearchQuery(options.query);
+  const requiredKeywords = (options.keywords ?? [])
+    .map((term) => term.trim().toLocaleLowerCase())
+    .filter((term) => term.length > 0);
+  const context: ApplicabilityContext = options.context ?? {};
+
+  const scored: Array<{
+    entry: T;
+    catalogIndex: number;
+    matchedTerms: number;
+    fullPhraseHit: 0 | 1;
+    partialTerms: number;
+    primaryFieldHits: number;
+    titleHits: number;
+  }> = [];
+
+  for (let catalogIndex = 0; catalogIndex < entries.length; catalogIndex += 1) {
+    const entry = entries[catalogIndex]!;
+    if (options.kind && entry.kind !== options.kind) continue;
+    if (evaluateApplicability(entry.keywords, context) === "inapplicable") continue;
+    if (requiredKeywords.length > 0) {
+      const entryKeywordsLower = (entry.keywords ?? []).map((kw) => kw.trim().toLocaleLowerCase());
+      if (!requiredKeywords.every((term) => entryKeywordsLower.includes(term))) continue;
+    }
+
+    if (!parsedQuery.normalized) {
+      scored.push({
+        entry,
+        catalogIndex,
+        matchedTerms: 0,
+        fullPhraseHit: 0,
+        partialTerms: 0,
+        primaryFieldHits: 0,
+        titleHits: 0,
+      });
+      continue;
+    }
+
+    const titleField = prepareSearchField(entry.title ?? "");
+    const primaryField = prepareSearchField([entry.title ?? "", entry.logical_key ?? "", ...(entry.keywords ?? [])].join(" "));
+    const fullField = prepareSearchField([entry.title ?? "", entry.logical_key ?? "", ...(entry.keywords ?? []), entry.summary ?? ""].join(" "));
+    const fullMatch = matchParsedSearchQuery(fullField, parsedQuery);
+    if (!fullMatch.matched) continue;
+    const primaryMatch = matchParsedSearchQuery(primaryField, parsedQuery);
+    const titleMatch = matchParsedSearchQuery(titleField, parsedQuery);
+
+    scored.push({
+      entry,
+      catalogIndex,
+      matchedTerms: fullMatch.matchedTerms,
+      fullPhraseHit: fullMatch.fullPhraseHit,
+      partialTerms: fullMatch.partialTerms,
+      primaryFieldHits: primaryMatch.matchedTerms,
+      titleHits: titleMatch.matchedTerms,
+    });
+  }
+
+  if (parsedQuery.normalized) {
+    scored.sort((a, b) =>
+      (b.matchedTerms - a.matchedTerms)
+      || (b.fullPhraseHit - a.fullPhraseHit)
+      || (b.partialTerms - a.partialTerms)
+      || (b.primaryFieldHits - a.primaryFieldHits)
+      || (b.titleHits - a.titleHits)
+      || (a.catalogIndex - b.catalogIndex));
+  }
+
+  return scored.map((item) => item.entry);
+}
 
 async function actorFor(db: KnowledgeDb, context: PlatformRuntimeHandlerContext, mutation: boolean): Promise<KnowledgeActor> {
   const [row] = await db`SELECT j.project_id,j.canvas_id,j.status,j.lease_expires_at,j.agent_snapshot_json,
@@ -139,7 +229,7 @@ async function readOnly(db: KnowledgeDb, actor: KnowledgeActor, operation: Knowl
     };
   }
   if (operation === "search_project_knowledge") {
-    const query = String(input.query ?? "").toLocaleLowerCase();
+    const query = normalizeSearchText(String(input.query ?? ""));
     const keywords = (input.keywords ?? []) as string[];
     // #1219：按适用软件版本过滤。条目用 `sw:<software>:<version>`（或历史 `sw:<version>`）
     // 声明适用范围；未声明的对所有版本通用。
@@ -148,7 +238,6 @@ async function readOnly(db: KnowledgeDb, actor: KnowledgeActor, operation: Knowl
     // 调用方参数不参与判定，也不做隐式历史过滤：只有冻结快照能决定适用性。
     const context: ApplicabilityContext = snapshotEnvironment(actor.snapshot);
     const applicabilityOf = (entry: CatalogEntry) => evaluateApplicability(entry.keywords, context);
-    const appliesTo = (entry: CatalogEntry): boolean => applicabilityOf(entry) !== "inapplicable";
     const binding = sha256(canonical({ job: actor.jobId, catalog: catalog.hash, query, kind: input.kind ?? null, keywords, context }));
     const sign = (offset: number) => createHmac("sha256", cursorSecret).update(`${binding}:${offset}`).digest("hex");
     let start = 0;
@@ -160,10 +249,13 @@ async function readOnly(db: KnowledgeDb, actor: KnowledgeActor, operation: Knowl
       } catch { return reject("KNOWLEDGE_CURSOR_INVALID", "Invalid knowledge cursor"); }
     }
     if (!Number.isSafeInteger(start) || start < 0) return reject("KNOWLEDGE_CURSOR_INVALID", "Invalid knowledge cursor");
-    // 先在内存中按 kind/适用版本/关键词剪枝，再按需分批校验实时可见性并在凑足本页+1 条后立即停止，避免 1000 次串行 DB 往返。
-    const candidates = catalog.entries.filter((entry) => (!input.kind || entry.kind === input.kind) && appliesTo(entry)
-      && (!query || `${entry.title ?? ""} ${entry.logical_key ?? ""} ${(entry.keywords ?? []).join(" ")}`.toLocaleLowerCase().includes(query))
-      && keywords.every((term) => (entry.keywords ?? []).includes(term)));
+    // 先在内存中按 kind/适用版本/分词检索剪枝并确定性排序，再按需分批校验实时可见性并在凑足本页+1 条后立即停止，避免 1000 次串行 DB 往返。
+    const candidates = filterAndRankKnowledgeCatalogEntries(catalog.entries, {
+      kind: input.kind as "memory" | "skill" | undefined,
+      query,
+      keywords,
+      context,
+    });
     const limit = Number(input.limit ?? 10);
     const needed = start + limit + 1;
     const filtered: CatalogEntry[] = [];

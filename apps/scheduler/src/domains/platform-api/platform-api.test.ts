@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
-import { ControlToolInputSchemasJson } from "@deepsonar/shared-types";
+import { ControlToolInputSchemasJson, ReadProjectKnowledgePayload } from "@deepsonar/shared-types";
 import type { sql } from "../../db.js";
 import { isActiveInflightPendingEffect } from "../job-attempt/active-inflight-effect.js";
 import { completionInputDigest, completionReceiptId } from "../event-ingestion/completion-receipt.js";
@@ -11,6 +11,7 @@ import {
   buildAgentOperationNote,
   buildCapabilitiesNote,
   buildControlErrorNote,
+  buildKnowledgeSearchNote,
   buildOpenApiNote,
   buildOperationContractNote,
 } from "./agent-note.js";
@@ -934,4 +935,54 @@ test("#1774 全部 44 个 Agent 控制面 operation 与发现/错误接口都返
   assert.equal("note" in original, false);
   assert.equal((attached as Record<string, unknown>).note, "继续任务");
   assert.equal(attachAgentResponseNote({ accepted: true, note: "已有说明" }, "不应覆盖").note, "已有说明");
+});
+
+test("#1790 buildKnowledgeSearchNote 字段指引与 ReadProjectKnowledgePayload 严格契约完全对齐", () => {
+  const schemaFields = Object.keys(ReadProjectKnowledgePayload.shape).sort();
+  assert.deepEqual(schemaFields, ["expected_hash", "item_ref", "version"]);
+
+  for (const op of ["read_project_knowledge", "read_project_memory"] as const) {
+    const note = buildKnowledgeSearchNote(["search_project_knowledge", op]);
+    assert.match(note, new RegExp(op));
+    for (const field of schemaFields) {
+      assert.ok(note.includes(field), `${op} note 必须包含 ReadProjectKnowledgePayload 字段 ${field}`);
+    }
+    assert.match(note, /item_id→item_ref/);
+    assert.match(note, /hash→expected_hash/);
+    assert.match(note, /省略 query 分页浏览/);
+    assert.doesNotMatch(note, /\bversion_id\b|\bcontent_hash\b/, `${op} note 严禁再出现触发 422 的旧错配字段`);
+  }
+
+  // 按指引映射后的载荷必须通过 strict schema；旧错配字段必须被拒绝
+  const item = {
+    item_id: "11111111-1111-4111-8111-111111111111",
+    version_id: "22222222-2222-4222-8222-222222222222",
+    version: 2,
+    hash: "a".repeat(64),
+  };
+  assert.equal(
+    ReadProjectKnowledgePayload.safeParse({
+      item_ref: item.item_id,
+      version: item.version,
+      expected_hash: item.hash,
+    }).success,
+    true,
+  );
+  assert.equal(
+    ReadProjectKnowledgePayload.safeParse({
+      version_id: item.version_id,
+      content_hash: item.hash,
+    }).success,
+    false,
+  );
+
+  // list_shared_assets note 在存在未分类历史资产时提示无过滤分页或关键词检索
+  const emptyWithUnclassified = buildAgentOperationNote({
+    operationId: "list_shared_assets",
+    statusCode: 200,
+    body: { accepted: true, can_request_assets: true, total: 0, unclassified_candidate_count: 217 },
+    allowedOperationIds: ["list_shared_assets", "request_shared_asset"],
+  });
+  assert.match(emptyWithUnclassified, /未分类历史资产/);
+  assert.match(emptyWithUnclassified, /list_shared_assets\(\{\}\)/);
 });

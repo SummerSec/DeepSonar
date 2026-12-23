@@ -106,4 +106,9 @@ test("#1774 feedback_hint 仅在授权 record_knowledge_feedback 时返回，且
   assert.match(withFeedback, /feedback_hint/);
   assert.match(withFeedback, /record_knowledge_feedback/);
   assert.match(withFeedback, /adopted=true/);
+  assert.match(withFeedback, /省略 query 分页浏览/);
+  assert.match(withFeedback, /item_id→item_ref、version、hash→expected_hash/);
+  const discoverySkill = injectKnowledgePlatformSkills([]).find((s) => s.name === "deepsonar-skill-discovery")!.files!["SKILL.md"]!;
+  assert.match(discoverySkill, /省略 query/);
+  assert.match(discoverySkill, /item_id→item_ref、version、hash→expected_hash/);
 });

@@ -783,3 +783,66 @@ test("harmony（HarmonyOS）动态词表筛选与别名排序: 与共享词表�
     assert.equal(ranked.items.some((item) => item.version_id === "ver-blocked-harmony"), false);
   }
 });
+
+test("#1790 filter.query 支持中英文多词分词召回、相关性排序与中文别名一致且不扩权", () => {
+  const frozen = freezeJobSelection({
+    scope: { project_id: "proj-1", platform_enabled: false },
+    catalog_assets: [
+      makeAsset({
+        version_id: "ver-best-unclassified",
+        key: "recon/project-a/pre-auth-gateway.json",
+        origin: "agent",
+        summary: "project-a 网关登录前敏感信息测绘结果",
+        classification: { domains: [], kinds: [], platforms: [] },
+      }),
+      makeAsset({
+        version_id: "ver-partial-one",
+        key: "recon/project-a/sitemap.txt",
+        origin: "agent",
+        summary: "主站静态路径列表",
+        classification: { domains: [], kinds: [], platforms: [] },
+      }),
+      makeAsset({
+        version_id: "ver-android-alias",
+        key: "mobile/payment-openapi.yaml",
+        origin: "human",
+        summary: "支付接口定义",
+        classification: { domains: ["mobile"], kinds: ["api"], platforms: ["android"] },
+      }),
+      makeAsset({
+        version_id: "ver-unrelated",
+        key: "ops/backup-schedule.txt",
+        origin: "agent",
+        summary: "数据库归档计划",
+        classification: { domains: [], kinds: [], platforms: [] },
+      }),
+      makeAsset({
+        version_id: "ver-blocked-platform",
+        scope: "platform",
+        project_id: null,
+        key: "recon/project-a/pre-auth-secret.json",
+        summary: "越权平台资产不得因多词检索泄露",
+      }),
+    ],
+  });
+
+  // 1. 多词空格中英文 query 召回未分类历史 Agent 资产并按命中词数排序
+  const multi = queryFrozenSelection(frozen, {
+    filter: { query: "project-a pre-auth 网关 敏感信息" },
+  });
+  assert.equal(multi.ok, true);
+  assert.deepEqual(
+    multi.items.map((item) => item.version_id),
+    ["ver-best-unclassified", "ver-partial-one"],
+  );
+  assert.ok(multi.items[0]!.reasons.includes("path_keyword_matched"));
+  assert.ok(multi.items[0]!.reasons.includes("summary_keyword_matched"));
+  assert.equal(multi.items.some((item) => item.version_id === "ver-blocked-platform"), false);
+
+  // 2. 与 prefer.keywords 一致的中文别名（"安卓" -> android）+ 多词匹配
+  const aliasQuery = queryFrozenSelection(frozen, {
+    filter: { query: "安卓 payment openapi" },
+  });
+  assert.equal(aliasQuery.ok, true);
+  assert.deepEqual(aliasQuery.items.map((item) => item.version_id), ["ver-android-alias"]);
+});

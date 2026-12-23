@@ -18,6 +18,14 @@ import {
   type AssetKind,
   type AssetPlatform,
 } from "@deepsonar/shared-types";
+import {
+  matchesSearchTermCjkPartial,
+  matchesSearchTermDirect,
+  parseSearchQuery,
+  prepareSearchField,
+  type ParsedSearchQuery,
+  type SearchQueryTerm,
+} from "../../text-search.js";
 
 export const SELECTION_POLICY_VERSION = "phase-b.selection-policy/v1" as const;
 export const ASSET_DOMAINS = assetDomains;
@@ -886,7 +894,92 @@ function hasIntersection(values: readonly string[], targets: readonly string[]):
   return targets.some((t) => set.has(t));
 }
 
-function matchesBaseConditions(candidate: FrozenCandidateAsset, filter: NormalizedSharedAssetQueryFilter): boolean {
+function queryTermAliasTokens(term: SearchQueryTerm): readonly string[] {
+  const aliases: string[] = [];
+  const d = DOMAIN_ALIASES[term.raw];
+  if (d && d !== term.raw) aliases.push(d);
+  const k = KIND_ALIASES[term.raw];
+  if (k && k !== term.raw && !aliases.includes(k)) aliases.push(k);
+  const p = PLATFORM_ALIASES[term.raw];
+  if (p && p !== term.raw && !aliases.includes(p)) aliases.push(p);
+  return aliases;
+}
+
+interface CandidateQueryMatch {
+  readonly matched: boolean;
+  readonly matchedTerms: number;
+  readonly fullPhraseHit: 0 | 1;
+  readonly partialTerms: number;
+  readonly pathHit: boolean;
+  readonly summaryHit: boolean;
+  readonly labelHit: boolean;
+}
+
+/**
+ * #1790：`filter.query` 中英文分词匹配与相关性指标，与 `prefer.keywords` 的中文别名与字段范围保持一致。
+ */
+function evaluateCandidateQueryMatch(
+  candidate: FrozenCandidateAsset,
+  parsedQuery: ParsedSearchQuery,
+): CandidateQueryMatch {
+  if (!parsedQuery.normalized) {
+    return { matched: true, matchedTerms: 0, fullPhraseHit: 0, partialTerms: 0, pathHit: false, summaryHit: false, labelHit: false };
+  }
+  const normKey = normalizeLogicalPath(candidate.key);
+  const pathField = prepareSearchField(normKey);
+  const summaryField = prepareSearchField(candidate.summary ?? "");
+  const labelsRaw = candidate.labels
+    ? Object.entries(candidate.labels).map(([k, v]) => `${k} ${v}`).join(" ")
+    : "";
+  const labelsField = prepareSearchField(labelsRaw);
+  const combinedField = prepareSearchField([normKey, candidate.summary ?? "", labelsRaw].join(" "));
+  const cls = normalizeClassification(candidate.classification);
+  const classificationValues = new Set<string>([...cls.domains, ...cls.kinds, ...cls.platforms]);
+
+  let matchedTerms = 0;
+  let partialTerms = 0;
+  let pathHit = false;
+  let summaryHit = false;
+  let labelHit = false;
+
+  for (const term of parsedQuery.terms) {
+    const aliases = queryTermAliasTokens(term);
+    const hitPath = matchesSearchTermDirect(pathField, term, aliases);
+    const hitSummary = matchesSearchTermDirect(summaryField, term, aliases);
+    const hitLabels = matchesSearchTermDirect(labelsField, term, aliases);
+    const hitCls = aliases.some((alias) => classificationValues.has(alias)) || classificationValues.has(term.raw);
+    if (hitPath || hitSummary || hitLabels || hitCls) {
+      matchedTerms += 1;
+      if (hitPath) pathHit = true;
+      if (hitSummary) summaryHit = true;
+      if (hitLabels) labelHit = true;
+      continue;
+    }
+    const partialPath = matchesSearchTermCjkPartial(pathField, term);
+    const partialSummary = matchesSearchTermCjkPartial(summaryField, term);
+    const partialLabels = matchesSearchTermCjkPartial(labelsField, term);
+    if (partialPath || partialSummary || partialLabels) {
+      partialTerms += 1;
+      if (partialPath) pathHit = true;
+      if (partialSummary) summaryHit = true;
+      if (partialLabels) labelHit = true;
+    }
+  }
+
+  const fullPhraseHit: 0 | 1 =
+    combinedField.normalized.includes(parsedQuery.normalized)
+    || (parsedQuery.relaxed.length > 0 && combinedField.relaxed.includes(parsedQuery.relaxed))
+      ? 1
+      : 0;
+  const matched = matchedTerms > 0 || partialTerms > 0 || fullPhraseHit === 1;
+  return { matched, matchedTerms, fullPhraseHit, partialTerms, pathHit, summaryHit, labelHit };
+}
+
+function matchesBaseConditions(
+  candidate: FrozenCandidateAsset,
+  filter: NormalizedSharedAssetQueryFilter,
+  parsedQuery?: ParsedSearchQuery,
+): boolean {
   if (filter.scope && candidate.scope !== filter.scope) return false;
   const normKey = normalizeLogicalPath(candidate.key);
   if (filter.prefix && !normKey.startsWith(filter.prefix)) return false;
@@ -897,9 +990,8 @@ function matchesBaseConditions(candidate: FrozenCandidateAsset, filter: Normaliz
   }
 
   if (filter.query) {
-    const parts: string[] = [normKey, ...(candidate.summary ? [candidate.summary] : [])];
-    for (const [k, v] of Object.entries(candidate.labels ?? {})) parts.push(k, v);
-    if (!parts.join(" ").toLowerCase().includes(filter.query)) return false;
+    const query = parsedQuery ?? parseSearchQuery(filter.query);
+    if (!evaluateCandidateQueryMatch(candidate, query).matched) return false;
   }
 
   const cls = normalizeClassification(candidate.classification);
@@ -975,6 +1067,7 @@ function evaluateCandidateForRanking(
   preferences: NormalizedPreferences,
   requiredVersionIds: ReadonlySet<string>,
   explicitlyAssociatedVersionIds: ReadonlySet<string>,
+  parsedQuery?: ParsedSearchQuery,
 ) {
   const cls = normalizeClassification(candidate.classification);
   const reasons: RankingReasonCode[] = [];
@@ -996,7 +1089,7 @@ function evaluateCandidateForRanking(
   const tier3Domain = triStateFacetRank(cls.domains, preferences.domains);
   if (preferences.domains.length > 0 && tier3Domain === 0) reasons.push("domain_matched");
 
-  // ④ 路径 / 摘要 / 普通标签命中 + 低可靠建议（绝不挤掉 ①–③ 级）
+  // ④ 路径 / 摘要 / 普通标签关键词与 filter.query 分词命中 + 低可靠建议（绝不挤掉 ①–③ 级）
   const normalizedPath = normalizeLogicalPath(candidate.key);
   const normalizedPathLower = normalizedPath.toLowerCase();
   const summaryLower = (candidate.summary ?? "").toLowerCase();
@@ -1017,6 +1110,15 @@ function evaluateCandidateForRanking(
       if (hitLabels) labelHit = true;
     }
   }
+  const queryMatch = parsedQuery?.normalized
+    ? evaluateCandidateQueryMatch(candidate, parsedQuery)
+    : null;
+  if (queryMatch) {
+    keywordTermHits += queryMatch.matchedTerms;
+    if (queryMatch.pathHit) pathHit = true;
+    if (queryMatch.summaryHit) summaryHit = true;
+    if (queryMatch.labelHit) labelHit = true;
+  }
   if (pathHit) reasons.push("path_keyword_matched");
   if (summaryHit) reasons.push("summary_keyword_matched");
   if (labelHit) reasons.push("label_keyword_matched");
@@ -1035,6 +1137,8 @@ function evaluateCandidateForRanking(
     candidate, normalizedPath, normalizedPathLower, versionCreatedMs, reasons,
     tier1Binding, tier2Kind, tier3Platform, tier3Domain,
     tier4KeywordTermHits: keywordTermHits,
+    tier4FullPhraseHit: queryMatch?.fullPhraseHit ?? 0,
+    tier4PartialTermHits: queryMatch?.partialTerms ?? 0,
     tier4Flags: [
       pathHit ? 0 : 1,
       summaryHit ? 0 : 1,
@@ -1051,19 +1155,21 @@ function evaluateCandidateForRanking(
  * ① 必需输入 > 明确业务关联 > 普通候选
  * ② 资料类型相符 > 类型未确定 > 类型不匹配
  * ③ 平台匹配 > 平台未确定 > 平台不匹配，其次领域交集 > 领域未确定 > 领域不匹配（多领域不重复加分）
- * ④ 路径 / 摘要 / 普通标签关键词命中，其次低可靠建议命中
+ * ④ 路径 / 摘要 / 普通标签关键词与分词 query 命中，其次低可靠建议命中
  * ⑤ 显式要求最新时按冻结版本创建时间降序（绝不换版），最终用规范化逻辑路径与 version_id 稳定破平
  */
 export function rankFrozenCandidates(input: {
   readonly candidates: readonly FrozenCandidateAsset[];
   readonly preferences: NormalizedPreferences;
+  readonly query?: string;
   readonly required_version_ids?: readonly string[];
   readonly explicitly_associated_version_ids?: readonly string[];
 }): readonly RankedCandidateResult[] {
   const requiredSet = new Set(input.required_version_ids ?? []);
   const explicitSet = new Set(input.explicitly_associated_version_ids ?? []);
+  const parsedQuery = input.query ? parseSearchQuery(input.query) : undefined;
   const evaluated = deduplicateByVersionId(input.candidates).map((candidate) =>
-    evaluateCandidateForRanking(candidate, input.preferences, requiredSet, explicitSet),
+    evaluateCandidateForRanking(candidate, input.preferences, requiredSet, explicitSet, parsedQuery),
   );
 
   evaluated.sort((a, b) => {
@@ -1072,6 +1178,8 @@ export function rankFrozenCandidates(input: {
     if (a.tier3Platform !== b.tier3Platform) return a.tier3Platform - b.tier3Platform;
     if (a.tier3Domain !== b.tier3Domain) return a.tier3Domain - b.tier3Domain;
     if (a.tier4KeywordTermHits !== b.tier4KeywordTermHits) return b.tier4KeywordTermHits - a.tier4KeywordTermHits;
+    if (a.tier4FullPhraseHit !== b.tier4FullPhraseHit) return b.tier4FullPhraseHit - a.tier4FullPhraseHit;
+    if (a.tier4PartialTermHits !== b.tier4PartialTermHits) return b.tier4PartialTermHits - a.tier4PartialTermHits;
     for (let i = 0; i < a.tier4Flags.length; i++) {
       if (a.tier4Flags[i] !== b.tier4Flags[i]) return a.tier4Flags[i] - b.tier4Flags[i];
     }
@@ -1290,7 +1398,8 @@ export function queryFrozenSelection(
   }
 
   const filter = filterValidation.filter;
-  const baseMatched = deduplicateByVersionId(frozen.candidates).filter((c) => matchesBaseConditions(c, filter));
+  const parsedQuery = filter.query ? parseSearchQuery(filter.query) : undefined;
+  const baseMatched = deduplicateByVersionId(frozen.candidates).filter((c) => matchesBaseConditions(c, filter, parsedQuery));
   const exactMatched = baseMatched.filter((c) => matchesExactFacets(c, filter));
   const suggestedMatched = baseMatched.filter((c) => matchesSuggestedOnly(c, filter));
   const selected = filter.match === "suggested" ? suggestedMatched : exactMatched;
@@ -1298,6 +1407,7 @@ export function queryFrozenSelection(
   const ranked = rankFrozenCandidates({
     candidates: selected,
     preferences: prefValidation.preferences,
+    query: filter.query,
     required_version_ids: frozen.initial_delivery_version_ids,
     explicitly_associated_version_ids: frozen.explicitly_associated_version_ids,
   });

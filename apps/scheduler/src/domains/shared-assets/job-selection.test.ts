@@ -569,3 +569,67 @@ test("Phase B static wiring audit: all 20 job creation/rewrite paths route throu
   assert.match(read("dispatcher.ts"), /reserveInitialSharedAssetDeliveries/);
   assert.match(read("dispatcher.ts"), /materializeReservedInitialAssets/);
 });
+
+test("#1790 未分类历史 Agent 资产：提示词与 list_shared_assets 返回摘要明确引导无过滤分页或关键词检索且隔离态零泄露", () => {
+  const base = makePhaseBSnapshot();
+  const agentAssetA = {
+    ...base.shared_assets[1]!,
+    asset_id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+    version_id: V4,
+    key: "recon/project-a/gateway-routes.json",
+    origin: "agent" as const,
+    summary: "project-a 网关接口鉴权与敏感信息测绘清单",
+    classification: {
+      domains: [] as const,
+      kinds: [] as const,
+      platforms: [] as const,
+      suggestions: { domains: [] as const, kinds: [] as const, platforms: [] as const },
+      revision: 0,
+    },
+    initial_delivery: false,
+    delivery_mode: "candidate" as const,
+  };
+  const snapshotWithAgentAssets = makePhaseBSnapshot({
+    shared_assets: [base.shared_assets[0]!, base.shared_assets[1]!, agentAssetA],
+  });
+
+  // 1. Executor promptSuffix 指出未分类历史 Agent 资产数量并引导无过滤分页/多词 query，不泄露文件名
+  const artifacts = buildSharedAssetsRuntimeArtifacts(
+    snapshotWithAgentAssets,
+    ["list_shared_assets", "request_shared_asset"],
+  );
+  assert.ok(artifacts.promptSuffix);
+  assert.match(artifacts.promptSuffix!, /其中 2 个候选暂无结构化分类，含 1 个历史 Agent 产出资产/);
+  assert.match(artifacts.promptSuffix!, /list_shared_assets\(\{\}\)/);
+  assert.match(artifacts.promptSuffix!, /切勿先用 domains\/kinds\/platforms 精确过滤/);
+  assert.equal(artifacts.promptSuffix!.includes("gateway-routes.json"), false);
+
+  // 2. 精确 facet 过滤筛出 0 条时，返回摘要明确提示未分类候选计数与补救建议
+  const emptyExact = queryJobSharedAssetsCatalog({
+    snapshot: snapshotWithAgentAssets,
+    rawInput: { domains: ["web"] },
+  });
+  assert.equal(emptyExact.total, 0);
+  assert.equal(emptyExact.unclassified_candidate_count, 2);
+  assert.equal(emptyExact.unclassified_agent_candidate_count, 1);
+  assert.match(emptyExact.discovery_hint ?? "", /命中 0 条/);
+  assert.match(emptyExact.discovery_hint ?? "", /list_shared_assets\(\{\}\)/);
+
+  // 3. 多词 query 召回未分类历史 Agent 资产且支持游标翻页
+  const multiHit = queryJobSharedAssetsCatalog({
+    snapshot: snapshotWithAgentAssets,
+    rawInput: { query: "project-a 网关 敏感信息", limit: 1 },
+  });
+  assert.equal(multiHit.total, 1);
+  assert.equal(multiHit.assets[0]?.version_id, V4);
+  assert.equal(multiHit.next_cursor, null);
+
+  // 4. 隔离作业绝不泄露未分类资产计数或 discovery_hint
+  const isolated = queryJobSharedAssetsCatalog({
+    snapshot: emptyIsolatedSharedAssetsSnapshot("knowledge_isolated"),
+    rawInput: {},
+  });
+  assert.equal(isolated.unclassified_candidate_count, 0);
+  assert.equal(isolated.unclassified_agent_candidate_count, 0);
+  assert.equal(isolated.discovery_hint, undefined);
+});

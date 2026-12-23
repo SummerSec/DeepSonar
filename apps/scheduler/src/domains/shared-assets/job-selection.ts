@@ -901,33 +901,38 @@ export function buildSharedAssetsRuntimeArtifacts(
 
   const candidateCount = isAssetFree ? 0 : allCandidates.length;
   const initialDeliveredCount = isAssetFree ? 0 : deliveredAssets.length;
+  const unclassifiedCandidateCount = isAssetFree ? 0 : countUnclassifiedSharedAssetEntries(allCandidates).total;
+  const unclassifiedAgentCandidateCount = isAssetFree ? 0 : countUnclassifiedSharedAssetEntries(allCandidates).agent;
 
   // 严禁将候选全集灌入初始提示词；隔离/零候选作业不注入任何共享资产提示。
   let promptSuffix: string | null = null;
   if (exposePromptHint && candidateCount > 0) {
+    const unclassifiedNote = unclassifiedCandidateCount > 0
+      ? `（其中 ${unclassifiedCandidateCount} 个候选暂无结构化分类${unclassifiedAgentCandidateCount > 0 ? `，含 ${unclassifiedAgentCandidateCount} 个历史 Agent 产出资产` : ""}；请优先调用 list_shared_assets({}) 无过滤分页浏览，或传多词 query / prefer.keywords 按关键词检索，切勿先用 domains/kinds/platforms 精确过滤以免筛掉未分类历史资产）`
+      : "（支持无过滤分页浏览，或按多词 query、领域/类型/平台与 prefer 偏好筛选）";
     if (canRequestAssets && initialDeliveredCount > 0) {
       promptSuffix =
         `本 Job 初始已交付 ${initialDeliveredCount} 个只读共享资产到 ${SHARED_ASSETS_READONLY_ROOT}`
         + `（授权候选目录共 ${candidateCount} 个共享资产候选；未交付候选不含 read_path）。`
-        + `先调用 list_shared_assets 按领域/类型/平台或偏好查询；仅对已交付项返回 read_path，可用普通文件工具读取或 cp 到 /workspace；`
+        + `先调用 list_shared_assets 查阅目录${unclassifiedNote}；仅对已交付项返回 read_path，可用普通文件工具读取或 cp 到 /workspace；`
         + `确需未交付候选原件时，成对使用 list_shared_assets 返回的 (version_id, content_sha256) 调用 request_shared_asset 按需交付。`
         + `禁止修改共享目录，禁止从共享目录 publish，禁止用 HTTP/S3/curl 拉取。`;
     } else if (canRequestAssets) {
       promptSuffix =
         `本 Job 初始已交付 0 个共享资产（授权候选目录共 ${candidateCount} 个共享资产候选，未预挂载候选原件）。`
-        + `先调用 list_shared_assets 按领域/类型/平台或偏好筛选元数据（未交付候选不含 read_path），`
+        + `先调用 list_shared_assets 查阅元数据${unclassifiedNote}（未交付候选不含 read_path），`
         + `确需原件时成对使用返回的 (version_id, content_sha256) 调用 request_shared_asset 按需交付到 ${SHARED_ASSETS_READONLY_ROOT} 后再读取；`
         + `禁止修改共享目录，禁止从共享目录 publish，禁止用 HTTP/S3/curl 拉取。`;
     } else if (initialDeliveredCount > 0) {
       promptSuffix =
         `本 Job 初始已交付 ${initialDeliveredCount} 个只读共享资产到 ${SHARED_ASSETS_READONLY_ROOT}`
         + `（授权候选目录共 ${candidateCount} 个；只读模式，不可调用 request_shared_asset）。`
-        + `先调用 list_shared_assets 按领域/类型/平台或偏好核对已交付项的 read_path 再读取或 cp 到 /workspace；`
+        + `先调用 list_shared_assets 核对已交付项的 read_path${unclassifiedNote}再读取或 cp 到 /workspace；`
         + `禁止修改共享目录，禁止从共享目录 publish，禁止用 HTTP/S3/curl 拉取。`;
     } else {
       promptSuffix =
         `本 Job 初始已交付 0 个共享资产（授权候选目录共 ${candidateCount} 个，仅目录元数据只读可见，未挂载候选原件，不可调用 request_shared_asset）。`
-        + `需要查阅授权资料元信息时调用 list_shared_assets 按领域/类型/平台或偏好筛选；`
+        + `需要查阅授权资料元信息时调用 list_shared_assets${unclassifiedNote}；`
         + `未交付候选不含 read_path，禁止用 HTTP/S3/curl 拉取。`;
     }
   }
@@ -1170,6 +1175,9 @@ export interface ListSharedAssetsOperationResult {
   readonly can_request_assets: boolean;
   readonly candidate_count: number;
   readonly delivered_count: number;
+  readonly unclassified_candidate_count: number;
+  readonly unclassified_agent_candidate_count: number;
+  readonly discovery_hint?: string;
   readonly assets: readonly ListSharedAssetsResultItem[];
   readonly total: number;
   readonly counts: {
@@ -1183,6 +1191,27 @@ export interface ListSharedAssetsOperationResult {
   readonly offset: number;
   readonly next_offset: number | null;
   readonly next_cursor: string | null;
+}
+
+/** 统计未填充任何有效结构化分类（domains/kinds/platforms 全空）的候选条目数量与其中 origin="agent" 数量。 */
+export function countUnclassifiedSharedAssetEntries(
+  entries: readonly { readonly origin?: unknown; readonly classification?: unknown }[],
+): { readonly total: number; readonly agent: number } {
+  let total = 0;
+  let agent = 0;
+  for (const entry of entries) {
+    const cls = entry.classification && typeof entry.classification === "object" && !Array.isArray(entry.classification)
+      ? (entry.classification as { domains?: unknown; kinds?: unknown; platforms?: unknown })
+      : null;
+    const hasDomains = Array.isArray(cls?.domains) && cls.domains.length > 0;
+    const hasKinds = Array.isArray(cls?.kinds) && cls.kinds.length > 0;
+    const hasPlatforms = Array.isArray(cls?.platforms) && cls.platforms.length > 0;
+    if (!hasDomains && !hasKinds && !hasPlatforms) {
+      total += 1;
+      if (entry.origin === "agent") agent += 1;
+    }
+  }
+  return { total, agent };
 }
 
 function snapshotEntryToFrozenCandidate(raw: Record<string, unknown>, index: number): FrozenCandidateAsset {
@@ -1480,6 +1509,21 @@ export function queryJobSharedAssetsCatalog(input: {
     ? encodeSharedAssetsCursor({ v: 1, rev: revision, fp, offset: nextOffset })
     : null;
 
+  const catalogAccessible = queried.can_list_catalog && !isolation.clear_candidates;
+  const unclassifiedStats = catalogAccessible
+    ? countUnclassifiedSharedAssetEntries(liveCandidates)
+    : { total: 0, agent: 0 };
+  const usedExactFacetFilter =
+    filterCheck.filter.match === "exact"
+    && (filterCheck.filter.domains.length > 0
+      || filterCheck.filter.kinds.length > 0
+      || filterCheck.filter.platforms.length > 0);
+  const discoveryHint = unclassifiedStats.total > 0
+    ? (usedExactFacetFilter && orderedItems.length === 0
+      ? `当前精确分类筛选（domains/kinds/platforms）命中 0 条，但授权目录仍有 ${unclassifiedStats.total} 个未分类候选资产${unclassifiedStats.agent > 0 ? `（含 ${unclassifiedStats.agent} 个历史 Agent 产出资产）` : ""}；请改用无过滤分页 list_shared_assets({}) 或按多词 query / prefer.keywords 检索。`
+      : `当前授权目录含 ${unclassifiedStats.total} 个暂无结构化分类的候选资产${unclassifiedStats.agent > 0 ? `（含 ${unclassifiedStats.agent} 个历史 Agent 产出资产）` : ""}；建议优先无过滤分页浏览或按多词 query / prefer.keywords 检索，避免精确 domains/kinds/platforms 过滤漏检历史资产。`)
+    : undefined;
+
   return {
     readonly: true,
     revision: snapshot.shared_assets_revision ?? null,
@@ -1487,8 +1531,11 @@ export function queryJobSharedAssetsCatalog(input: {
     isolation_mode: isolation.mode,
     can_list_catalog: queried.can_list_catalog,
     can_request_assets: queried.can_request_assets,
-    candidate_count: liveCandidates.length,
+    candidate_count: catalogAccessible ? liveCandidates.length : 0,
     delivered_count: deliveredCount,
+    unclassified_candidate_count: unclassifiedStats.total,
+    unclassified_agent_candidate_count: unclassifiedStats.agent,
+    ...(discoveryHint ? { discovery_hint: discoveryHint } : {}),
     assets: pageItems,
     total: orderedItems.length,
     counts: {
