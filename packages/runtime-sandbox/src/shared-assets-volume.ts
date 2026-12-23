@@ -17,6 +17,13 @@ import {
   type PublishFrozenAssetOnceResult,
   type ReconcilePendingPublishResult,
 } from "./shared-assets-on-demand-volume.js";
+import {
+  buildOpHelperName,
+  opHelperKeepaliveCommand,
+  publishOnDemandViaHelper,
+  reconcileOnDemandViaHelper,
+  type IsolatedHelperRunner,
+} from "./shared-assets-docker-helper.js";
 
 const JOB_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MANAGED_VOLUME_NAME_RE = /^deepsonar-assets-g([0-9a-f]{32})$/;
@@ -323,6 +330,10 @@ function helperName(generation: string): string {
   return `deepsonar-assets-writer-g${generation.toLowerCase().replaceAll("-", "")}`;
 }
 
+function opHelperPrefix(generation: string): string {
+  return `deepsonar-assets-op-g${generation.toLowerCase().replaceAll("-", "")}-`;
+}
+
 interface SharedAssetsVolumeInspection {
   Name?: unknown;
   Driver?: unknown;
@@ -522,7 +533,7 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
     }
     if (helperCleanupRequired) {
       try {
-        await this.removeHelper(canonicalJobId, generation, permit, receipt);
+        await this.removeWriterHelper(canonicalJobId, generation, permit, receipt);
       } catch (error) {
         cleanupFailed = true;
         cleanupError = error;
@@ -567,8 +578,10 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
 
   /**
    * 按需单文件首次原子发布到已存在的受管卷 `published/` 子树：
-   * 先验 Docker daemon 卷归属与代际，再通过宿主机卷根委托 `publishFrozenAssetOnce` 执行
-   * `staging/` 校验 + 短临界区复核 + 硬链接不可覆盖发布；无法证实宿主机卷根时 fail closed。
+   * - 显式注入 `volumeRootResolver` 时经宿主机卷根委托 `publishFrozenAssetOnce`；
+   * - 未注入时（含容器化 Scheduler + Docker/Podman socket 部署）通过单卷隔离 busybox helper 容器
+   *   在 `/assets/staging/` 落盘复核并经同文件系统硬链接 `ln` 不可覆盖发布到 `/assets/published/`，
+   *   不依赖容器内访问宿主机 Docker/Podman `Mountpoint`。
    */
   async publishOnDemand(input: SharedAssetOnDemandPublishInput): Promise<PublishFrozenAssetOnceResult> {
     const canonicalJobId = input.jobId.toLowerCase();
@@ -586,25 +599,28 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
     if (!inspected) {
       throw new OnDemandPublishError("VOLUME_OWNERSHIP_MISMATCH", `共享资产卷 ${name} 不存在，拒绝按需发布`);
     }
-    const resolvedRoot = await this.resolveHostVolumeRoot(name, canonicalJobId, canonicalGeneration, inspected);
-    if (!resolvedRoot) {
-      throw new OnDemandPublishError(
-        "VOLUME_LAYOUT_INVALID",
-        `Docker 共享资产卷 ${name} 缺少宿主机可访问卷根，无法证明同文件系统 ${SHARED_ASSETS_PUBLISHED_SUBDIR}/ 原子发布边界（拒绝回退全量预挂载或可写工作区）`,
-      );
+    if (this.volumeRootResolver) {
+      const resolvedRoot = await this.resolveExplicitVolumeRoot(name, canonicalJobId, canonicalGeneration);
+      if (!resolvedRoot) {
+        throw new OnDemandPublishError(
+          "VOLUME_LAYOUT_INVALID",
+          `Docker 共享资产卷 ${name} 缺少宿主机可访问卷根，无法证明同文件系统 ${SHARED_ASSETS_PUBLISHED_SUBDIR}/ 原子发布边界（拒绝回退全量预挂载或可写工作区）`,
+        );
+      }
+      return publishFrozenAssetOnce({
+        volumeRoot: resolvedRoot,
+        jobId: canonicalJobId,
+        attemptId: input.attemptId,
+        volumeGeneration: canonicalGeneration,
+        versionId: input.versionId,
+        relativePath: input.relativePath,
+        expectedSha256: input.expectedSha256,
+        expectedByteLength: input.expectedByteLength,
+        source: { kind: "file", sourcePath: input.sourcePath },
+        verifyBeforePublish: input.verifyBeforePublish,
+      });
     }
-    return publishFrozenAssetOnce({
-      volumeRoot: resolvedRoot,
-      jobId: canonicalJobId,
-      attemptId: input.attemptId,
-      volumeGeneration: canonicalGeneration,
-      versionId: input.versionId,
-      relativePath: input.relativePath,
-      expectedSha256: input.expectedSha256,
-      expectedByteLength: input.expectedByteLength,
-      source: { kind: "file", sourcePath: input.sourcePath },
-      verifyBeforePublish: input.verifyBeforePublish,
-    });
+    return publishOnDemandViaHelper(this.isolatedHelperRunner(), name, input);
   }
 
   /** 对未确认的 `effect_pending` / `unknown` 交付执行只读对账（绝不自动重放）。 */
@@ -639,33 +655,68 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
       });
     }
     const observedGeneration = generationOf(inspected.Labels);
-    const resolvedRoot = await this.resolveHostVolumeRoot(name, canonicalJobId, canonicalGeneration, inspected);
-    return reconcilePendingPublish({
-      volumeRoot: resolvedRoot ?? undefined,
-      jobId: canonicalJobId,
-      attemptId: input.attemptId,
-      expectedVolumeGeneration: canonicalGeneration,
-      observedVolumeGeneration: observedGeneration,
-      versionId: input.versionId,
-      relativePath: input.relativePath,
-      expectedSha256: input.expectedSha256,
-      expectedByteLength: input.expectedByteLength,
-    });
+    if (this.volumeRootResolver) {
+      const resolvedRoot = await this.resolveExplicitVolumeRoot(name, canonicalJobId, canonicalGeneration);
+      return reconcilePendingPublish({
+        volumeRoot: resolvedRoot ?? undefined,
+        jobId: canonicalJobId,
+        attemptId: input.attemptId,
+        expectedVolumeGeneration: canonicalGeneration,
+        observedVolumeGeneration: observedGeneration,
+        versionId: input.versionId,
+        relativePath: input.relativePath,
+        expectedSha256: input.expectedSha256,
+        expectedByteLength: input.expectedByteLength,
+      });
+    }
+    return reconcileOnDemandViaHelper(this.isolatedHelperRunner(), name, observedGeneration, input);
   }
 
-  private async resolveHostVolumeRoot(
+  private async resolveExplicitVolumeRoot(
     name: string,
     jobId: string,
     generation: string,
-    inspected: Record<string, unknown>,
   ): Promise<string | null> {
-    if (this.volumeRootResolver) {
-      const resolved = await this.volumeRootResolver({ volumeName: name, jobId, generation });
-      if (typeof resolved === "string" && path.isAbsolute(resolved)) return resolved;
-      return null;
-    }
-    const mountpoint = inspected.Mountpoint;
-    return typeof mountpoint === "string" && path.isAbsolute(mountpoint) ? mountpoint : null;
+    if (!this.volumeRootResolver) return null;
+    const resolved = await this.volumeRootResolver({ volumeName: name, jobId, generation });
+    return typeof resolved === "string" && path.isAbsolute(resolved) ? resolved : null;
+  }
+
+  private isolatedHelperRunner(): IsolatedHelperRunner {
+    return {
+      executeDocker: this.executeDocker,
+      executeCopy: this.executeCopy,
+      helperImage: this.helperImage,
+      createOpHelper: async ({ volumeName: targetVolume, jobId, generation, allocationReceipt, readOnly }) => {
+        const opName = buildOpHelperName(generation);
+        const labels = [
+          "--label", `${SHARED_ASSETS_VOLUME_LABEL}=true`,
+          "--label", `${SHARED_ASSETS_JOB_LABEL}=${jobId}`,
+          "--label", `${SHARED_ASSETS_GENERATION_LABEL}=${generation}`,
+        ];
+        if (allocationReceipt !== undefined) labels.push("--label", `${ALLOCATION_RECEIPT_LABEL}=${allocationReceipt}`);
+        await this.executeDocker("image", "inspect", this.helperImage);
+        await this.requireVolume(targetVolume, jobId, generation, allocationReceipt);
+        await this.executeDocker(
+          "create", "--pull=never", "--name", opName, ...labels, "--network", "none", "--cap-drop", "ALL",
+          "--security-opt", "no-new-privileges", "--read-only",
+          "-v", `${targetVolume}:/assets${readOnly ? ":ro" : ""}`,
+          "--entrypoint", "/bin/sh",
+          this.helperImage, "-c", opHelperKeepaliveCommand(),
+        );
+        const created = await this.inspectHelperByName(opName, jobId, generation, allocationReceipt);
+        if (!created) throw new Error("shared assets op helper disappeared after create");
+        await this.requireVolume(targetVolume, jobId, generation, allocationReceipt);
+        return { id: created.id, name: opName };
+      },
+      removeOpHelperById: async (containerId: string) => {
+        try {
+          await this.executeDocker("rm", "-f", containerId);
+        } catch (error) {
+          if (!isMissingResourceError(error, "container", containerId)) throw error;
+        }
+      },
+    };
   }
 
   /** Scheduler callers must hold the Job lifecycle lock and re-check the Attempt first. */
@@ -683,7 +734,8 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
     for (const resource of resources) {
       const generation = resource.generation!;
       const inspected = await this.inspectOwnedVolume(resource.volumeName, canonicalJobId, generation, resource.allocationReceipt);
-      await this.removeHelper(canonicalJobId, generation, assertCurrent, resource.allocationReceipt);
+      await this.removeWriterHelper(canonicalJobId, generation, assertCurrent, resource.allocationReceipt);
+      await this.removeOpHelpers(canonicalJobId, generation, assertCurrent, resource.allocationReceipt);
       if (inspected) await this.removeVolumeWithRetry(resource.volumeName, canonicalJobId, generation, assertCurrent, resource.allocationReceipt);
     }
   }
@@ -710,13 +762,21 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
   }
 
   private async inspectHelper(jobId: string, generation: string, receipt?: string): Promise<{ id: string } | null> {
-    const helper = helperName(generation);
-    const inspected = await this.inspectResourceWithRetry("container", helper);
+    return this.inspectHelperByName(helperName(generation), jobId, generation, receipt);
+  }
+
+  private async inspectHelperByName(
+    containerName: string,
+    jobId: string,
+    generation: string,
+    receipt?: string,
+  ): Promise<{ id: string } | null> {
+    const inspected = await this.inspectResourceWithRetry("container", containerName);
     if (!inspected) return null;
     const labels = (inspected.Config as { Labels?: Record<string, unknown> } | undefined)?.Labels;
     const observedGeneration = generationOf(labels);
     if (typeof inspected.Id !== "string" || !/^[0-9a-f]{64}$/i.test(inspected.Id)
-      || (inspected.Name !== helper && inspected.Name !== `/${helper}`)
+      || (inspected.Name !== containerName && inspected.Name !== `/${containerName}`)
       || labels?.[SHARED_ASSETS_VOLUME_LABEL] !== "true" || labels?.[SHARED_ASSETS_JOB_LABEL] !== jobId
       || (receipt !== undefined && labels[ALLOCATION_RECEIPT_LABEL] !== receipt)
       || !observedGeneration || (generation !== undefined && generation !== observedGeneration)) {
@@ -725,7 +785,7 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
     return { id: inspected.Id };
   }
 
-  private async removeHelper(jobId: string, generation: string, assertCurrent?: AssertCurrent, receipt?: string): Promise<void> {
+  private async removeWriterHelper(jobId: string, generation: string, assertCurrent?: AssertCurrent, receipt?: string): Promise<void> {
     const helper = await this.inspectHelper(jobId, generation, receipt);
     // Delete by daemon identity, never a name that could now identify a replacement.
     if (!helper) return;
@@ -734,6 +794,27 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
       await this.executeDocker("rm", "-f", helper.id);
     } catch (error) {
       if (!isMissingResourceError(error, "container", helper.id)) throw error;
+    }
+  }
+
+  private async removeOpHelpers(jobId: string, generation: string, assertCurrent?: AssertCurrent, receipt?: string): Promise<void> {
+    const prefix = opHelperPrefix(generation);
+    const listed = await this.executeDocker(
+      "ps", "-a",
+      "--filter", `label=${SHARED_ASSETS_VOLUME_LABEL}=true`,
+      "--filter", `label=${SHARED_ASSETS_GENERATION_LABEL}=${generation}`,
+      "--format", "{{.Names}}",
+    );
+    const names = listed.split(/\r?\n/).map((line) => line.trim()).filter((name) => name.startsWith(prefix));
+    for (const opName of names) {
+      const helper = await this.inspectHelperByName(opName, jobId, generation, receipt);
+      if (!helper) continue;
+      await assertCurrent?.();
+      try {
+        await this.executeDocker("rm", "-f", helper.id);
+      } catch (error) {
+        if (!isMissingResourceError(error, "container", helper.id)) throw error;
+      }
     }
   }
 
