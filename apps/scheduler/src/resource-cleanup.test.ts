@@ -3,6 +3,7 @@ import test from "node:test";
 import { getProcessGauge } from "./metrics.js";
 import {
   cleanupManagedResourcesOnce,
+  loadProtectedWarmPoolSandboxIds,
   resetResourceCleanupStateForTests,
   shouldCleanupManagedResources,
   type DesiredStateCleanupDependencies,
@@ -279,4 +280,51 @@ test("#1489 orphan volume metrics separate DB-verified reclaimable, untracked, a
   assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_volume_age_seconds"), 120);
   assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_untracked_age_seconds"), 172_800);
   assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_conflict_age_seconds"), 86_400);
+});
+
+test("desired-state cleanup integrates warm-pool orphan sweep and surfaces failures without swallowing", async () => {
+  resetResourceCleanupStateForTests();
+  const okResult = await cleanupManagedResourcesOnce(dependencies({
+    loadActiveResources: async () => [],
+    listContainers: async () => [],
+    listVolumes: async () => [],
+    cleanupWarmPoolOrphans: async () => ({ removed: 2, failed: 1 }),
+  }));
+  assert.equal(okResult.removedContainers, 2);
+  assert.equal(okResult.residualContainers, 1);
+  assert.equal(okResult.failures, 1);
+
+  const errResult = await cleanupManagedResourcesOnce(dependencies({
+    loadActiveResources: async () => [],
+    listContainers: async () => [],
+    listVolumes: async () => [],
+    cleanupWarmPoolOrphans: async () => { throw new Error("warm-pool list failed"); },
+  }));
+  assert.equal(errResult.removedContainers, 0);
+  assert.equal(errResult.residualContainers, 1);
+  assert.equal(errResult.failures, 1);
+});
+
+test("loadProtectedWarmPoolSandboxIds includes active worker_sandbox_leases during rebindLease-to-DB window", async () => {
+  const queries: string[] = [];
+  const fakeDb = (async (strings: TemplateStringsArray) => {
+    const queryText = strings.join("?");
+    queries.push(queryText);
+    if (queryText.includes("FROM worker_sandbox_leases")) {
+      return [{ sandbox_id: "sbx-lease-provisioning" }];
+    }
+    if (queryText.includes("FROM job_attempt_effects")) {
+      return [{ sandbox_id: "sbx-pending-host-cleanup" }];
+    }
+    return [{ sandbox_id: "sbx-running-job" }];
+  }) as unknown as Parameters<typeof loadProtectedWarmPoolSandboxIds>[0];
+
+  const protectedIds = await loadProtectedWarmPoolSandboxIds(fakeDb);
+  assert.equal(queries.length, 3);
+  assert.ok(queries.some((q) => q.includes("FROM worker_sandbox_leases l") && q.includes("JOIN jobs j ON j.id::text = l.job_id")));
+  assert.deepEqual([...protectedIds].sort(), [
+    "sbx-lease-provisioning",
+    "sbx-pending-host-cleanup",
+    "sbx-running-job",
+  ]);
 });

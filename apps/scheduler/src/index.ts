@@ -18,6 +18,7 @@ import { reconcileHumanWaitRuns } from "./dispatcher-human-wait.js";
 import { reconcileObservedRuntimeCleanup } from "./runtime-process-cleanup.js";
 import { pumpHumanContinuations } from "./domains/job-control/human-continuation-pump.js";
 import { runner } from "./runtime.js";
+import { inc } from "./metrics.js";
 import { registerRoutes } from "./routes.js";
 import { startTransferWorker } from "./transfer/worker.js";
 import {
@@ -218,8 +219,12 @@ async function main() {
     maintenance.close();
     await stopGatewayUpstreamSocket().catch(() => {});
     stopRuntimeImageWarmup();
-    // 优雅退出（§12.2）：先等在执行的 job 收尾，再关 HTTP 与 DB
+    // 优雅退出（§12.2）：先等在执行的 job 收尾，再回收预热池并关 HTTP 与 DB
     await drainInFlight(15_000);
+    await (runner as { close?: () => Promise<void> }).close?.().catch((error) => {
+      inc("deepsonar_sandbox_cleanup_failed_total");
+      console.error("[shutdown] 关闭预热沙箱池失败:", error instanceof Error ? error.message : error);
+    });
     await app.close();
     await Promise.all(qualityDrains);
     await sql.end();

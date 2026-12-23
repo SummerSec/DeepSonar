@@ -5,6 +5,7 @@ import {
   finalizeSandboxLease,
   listWorkerNodes,
   lookupSandboxLease,
+  rebindSandboxLease,
   recordSandboxLease,
   releaseSandboxLease,
   workerApiKey,
@@ -28,6 +29,7 @@ export type WorkerPlaneDeps = {
   }) => Promise<void>;
   recordLease?: (input: { sandboxId: string; workerId: string; jobId?: string; attemptId?: string }) => Promise<void>;
   lookupLease?: (sandboxId: string) => Promise<string | null>;
+  rebindLease?: (input: { sandboxId: string; jobId: string; attemptId: string }) => Promise<void>;
   releaseLease?: (sandboxId: string) => Promise<void>;
   apiKeyOf?: (workerId: string) => string | undefined;
 };
@@ -61,6 +63,7 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
   const finalizeLease = options.finalizeLease ?? finalizeSandboxLease;
   const recordLease = options.recordLease ?? recordSandboxLease;
   const lookupLease = options.lookupLease ?? lookupSandboxLease;
+  const rebindLease = options.rebindLease ?? rebindSandboxLease;
   const releaseLease = options.releaseLease ?? releaseSandboxLease;
   const apiKeyOf = options.apiKeyOf ?? workerApiKey;
 
@@ -145,6 +148,9 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
       // Failed/unconfirmed destroys keep ownership and capacity. The registry
       // also retains a waiting_human run's lease until its SQL settlement commits.
       await releaseLease(id);
+    },
+    async rebindLease(input) {
+      await rebindLease(input);
     },
     async list(filter) {
       const items = [];

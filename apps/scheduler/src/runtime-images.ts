@@ -13,6 +13,7 @@ import { config } from "./config.js";
 import { runtimeImageRegistryNextSyncDelayMs } from "./runtime-image-registry-timing.js";
 export { runtimeImageRegistryNextSyncDelayMs };
 import { sql } from "./db.js";
+import { invalidateWarmPoolImageRef } from "./domains/worker-nodes/index.js";
 import {
   interruptInFlightRuntimeImagePullTasks,
   loadLatestRuntimeImagePullTask,
@@ -1344,28 +1345,46 @@ export async function applyOfficialRuntimeCatalog(
       appliedDigests.add(digest);
     }
     const digests = [...appliedDigests];
+    const invalidatedRefs = new Set<string>();
+    const collectDemoted = (rows: Array<{ resolved_ref?: unknown; digest?: unknown }>) => {
+      for (const row of rows) {
+        if (typeof row.resolved_ref === "string" && row.resolved_ref.trim()) invalidatedRefs.add(row.resolved_ref.trim());
+        else if (typeof row.digest === "string" && row.digest.trim()) invalidatedRefs.add(row.digest.trim());
+      }
+    };
     // 同一发布可有多平台版本：凡本次清单中的 digest 均标记 promoted（解析 Job 时再按宿主 arch 优选）
     if ((reconcilePromotions || envOnlyKeys.has(item.image_key)) && digests.length > 0) {
-      await sql`
+      const demoted = await sql<Array<{ resolved_ref: string | null; digest: string | null; promoted_at: Date | string | null }>>`
         UPDATE runtime_image_versions
         SET promoted_at = CASE WHEN digest = ANY(${digests}) THEN COALESCE(promoted_at, now()) ELSE NULL END,
             updated_at = now()
-        WHERE runtime_image_id = ${image.id} AND trust_status = 'trusted'`;
+        WHERE runtime_image_id = ${image.id} AND trust_status = 'trusted'
+        RETURNING resolved_ref, digest, promoted_at`;
+      collectDemoted(demoted.filter((row) => !row.promoted_at));
     }
     // A trusted remote catalog with no refs for this product must fail closed;
     // selected-channel resolution below will never fall back to another host.
     if (reconcilePromotions && digests.length === 0 && !envOnlyKeys.has(item.image_key)) {
-      await sql`
+      const demoted = await sql<Array<{ resolved_ref: string | null; digest: string | null }>>`
         UPDATE runtime_image_versions
         SET promoted_at = NULL, updated_at = now()
-        WHERE runtime_image_id = ${image.id}`;
+        WHERE runtime_image_id = ${image.id} AND promoted_at IS NOT NULL
+        RETURNING resolved_ref, digest`;
+      collectDemoted(demoted);
     }
     // A disabled version (including an env override) remains a diagnostic
     // candidate only; clear any stale promotion marker so it cannot look like
     // the market's latest item.
-    await sql`
+    const disabledDemoted = await sql<Array<{ resolved_ref: string | null; digest: string | null }>>`
       UPDATE runtime_image_versions SET promoted_at = NULL, updated_at = now()
-      WHERE runtime_image_id = ${image.id} AND trust_status = 'disabled'`;
+      WHERE runtime_image_id = ${image.id} AND trust_status = 'disabled'
+      RETURNING resolved_ref, digest`;
+    collectDemoted(disabledDemoted);
+    for (const ref of invalidatedRefs) {
+      await invalidateWarmPoolImageRef(ref).catch((error) => {
+        console.warn(`[runtime-images] 失效预热池旧镜像失败 ref=${ref}:`, error instanceof Error ? error.message : error);
+      });
+    }
   }
   await writeOfficialDefaultImageTrustWarnings(sql).catch((error) => {
     console.warn("[runtime-images] official trust warning query failed:", error instanceof Error ? error.message : error);

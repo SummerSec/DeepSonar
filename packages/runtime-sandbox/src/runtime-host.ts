@@ -66,6 +66,8 @@ export interface RuntimeProcess extends AsyncIterable<RuntimeProcessChunk> {
 export interface RuntimeHost {
   run(command: string, options?: RuntimeRunOptions): Promise<RuntimeCommandResult>;
   runAsync(command: string, options?: RuntimeAsyncRunOptions): Promise<RuntimeProcess>;
+  /** 可选：批量创建 /workspace 下的父目录并缓存，避免逐文件重复执行 mkdir -p。 */
+  ensureDirectories?(dirs: readonly string[]): Promise<void>;
   uploadFile(content: string | Buffer, destPath: string): Promise<void>;
   readWorkspaceFile(filePath: string, maxBytes: number): Promise<Buffer>;
   writeHumanInboxFile(filePath: string, bytes: Buffer): Promise<void>;

@@ -32,7 +32,7 @@ import { reserveInitialSharedAssetDeliveries, settleInitialSharedAssetDeliveries
 import { materializeReservedInitialAssets, planAttemptSharedAssetsPreparation, settleFailedInitialSharedAssetsPreparation } from "./shared-asset-request-control.js";
 import { prepareWorkspaceSnapshotMountsForJob } from "./domains/workspace-snapshots/index.js";
 import { executeReal, preparePlatformCapability, type PreparedPlatformCapability } from "./executor-real.js";
-import { inc } from "./metrics.js";
+import { inc, observe } from "./metrics.js";
 import { runner, sharedAssetsVolumeManager, workspaceSnapshotVolumeManager } from "./runtime.js";
 import {
   acquireSharedAssetPreparation, cleanupSharedAssetsForJob, recordDockerVolumeAllocation, SharedAssetLifecycleConflictError,
@@ -819,8 +819,10 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       return createSqlJobLifecycleApplication(tx).transitionJob(jobId, "provisioning");
     });
     if (!provisioning) return;
+    const startupProvider = config.runtime.agentMode !== "real" ? "noop" : "opensandbox";
     const assetPlan = useReal ? planAttemptSharedAssetsPreparation(snapshot, { type: job.type as string, payload_json: job.payload_json }) : null;
     if (assetPlan?.createVolume) {
+      const assetsStageStarted = Date.now();
       // 拷贝可能远超 provision 预算：只认专用进度标记（#1315）；仅物化初始必需交付项，已删除旧全量预挂载。
       const noteCopyMarker = async (phase: "started" | "finished" | "failed"): Promise<void> => {
         await noteCopyMarkerForJob(sql, { jobId, attemptId: attemptId ?? null, phase });
@@ -845,7 +847,17 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
           }),
         });
         await settleInitialSharedAssetDeliveries({ db: sql, jobId, attemptId: attemptId!, volumeGeneration: sharedAssetsGeneration, items: reservedInitial, outcome: "delivered" });
+        observe("deepsonar_sandbox_startup_stage_duration_seconds", (Date.now() - assetsStageStarted) / 1000, {
+          stage: "assets_prepare",
+          provider: startupProvider,
+          result: "ok",
+        });
       } catch (prepareError) {
+        observe("deepsonar_sandbox_startup_stage_duration_seconds", (Date.now() - assetsStageStarted) / 1000, {
+          stage: "assets_prepare",
+          provider: startupProvider,
+          result: "error",
+        });
         await settleFailedInitialSharedAssetsPreparation({
           db: sql, jobId, attemptId: attemptId!, volumeGeneration: sharedAssetsGeneration,
           allocationReceipt, items: reservedInitial, copyStarted, prepareError, volumeManager: sharedAssetsVolumeManager,
@@ -854,9 +866,32 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       }
     }
     await sharedAssetsPreparation?.assertCurrent();
-    const workspaceSnapshotMounts = useReal
-      ? await prepareWorkspaceSnapshotMountsForJob({ projectId: job.project_id as string, canvasId: (job.canvas_id as string | null) ?? null, snapshot, volumeManager: workspaceSnapshotVolumeManager })
-      : [];
+    let workspaceSnapshotMounts: Awaited<ReturnType<typeof prepareWorkspaceSnapshotMountsForJob>> = [];
+    if (useReal) {
+      const snapshotStageStarted = Date.now();
+      try {
+        workspaceSnapshotMounts = await prepareWorkspaceSnapshotMountsForJob({
+          projectId: job.project_id as string,
+          canvasId: (job.canvas_id as string | null) ?? null,
+          snapshot,
+          volumeManager: workspaceSnapshotVolumeManager,
+        });
+        if (workspaceSnapshotMounts.length > 0) {
+          observe("deepsonar_sandbox_startup_stage_duration_seconds", (Date.now() - snapshotStageStarted) / 1000, {
+            stage: "workspace_snapshots",
+            provider: startupProvider,
+            result: "ok",
+          });
+        }
+      } catch (snapshotError) {
+        observe("deepsonar_sandbox_startup_stage_duration_seconds", (Date.now() - snapshotStageStarted) / 1000, {
+          stage: "workspace_snapshots",
+          provider: startupProvider,
+          result: "error",
+        });
+        throw snapshotError;
+      }
+    }
     if (useReal && !nativeStatus) {
       // For asset-bearing Jobs the old cleanup must finish before minting new
       // credentials. Authentication stays disabled until running; plaintext is
@@ -989,10 +1024,21 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
               }
             },
           );
-          inc("deepsonar_sandbox_provision_seconds_sum", { provider }, Math.max(1, Math.round((Date.now() - provisionStarted) / 1000)));
+          const provisionDurationSec = (Date.now() - provisionStarted) / 1000;
+          observe("deepsonar_sandbox_startup_stage_duration_seconds", provisionDurationSec, {
+            stage: "provision_total",
+            provider,
+            result: "ok",
+          });
+          inc("deepsonar_sandbox_provision_seconds_sum", { provider }, Math.max(1, Math.round(provisionDurationSec)));
           inc("deepsonar_sandbox_provision_seconds_count", { provider });
           if (provider === "opensandbox") recordOpenSandboxProvisionSuccess(createProbe);
         } catch (error) {
+          observe("deepsonar_sandbox_startup_stage_duration_seconds", (Date.now() - provisionStarted) / 1000, {
+            stage: "provision_total",
+            provider,
+            result: "error",
+          });
           inc("deepsonar_sandbox_provision_failed_total", { provider });
           if (provider === "opensandbox") {
             recordOpenSandboxProvisionError(formatDispatcherFailureMessage(error), provisionDiagnostic, createProbe);

@@ -8,6 +8,12 @@ import {
   type OpenSandboxSession,
 } from "@deepsonar/runtime-sandbox";
 import { createNeedsLocalWorker, createWorkerPlaneOpenSandboxClient } from "./multiplex-client.js";
+import {
+  invalidateWarmPoolImageRef,
+  isWarmPoolLeaseProtected,
+  registerWarmPoolImageInvalidator,
+  registerWarmPoolLeaseProtectionProvider,
+} from "./registry.js";
 import type { DispatchableWorker } from "./model.js";
 
 function worker(id: string, extra: Partial<DispatchableWorker> = {}): DispatchableWorker {
@@ -371,4 +377,50 @@ test("#1309 worker-plane verifyAbsent queries ONLY the exact attempted worker an
   await assert.rejects(() => plane.create(emptyCreate()), /Egress sidecar/);
   w1Key = undefined;
   assert.equal(await plane.verifyAbsent!({ jobId, attemptId }), false);
+});
+
+test("createWorkerPlaneOpenSandboxClient forwards rebindLease for warm-pool handoff", async () => {
+  const rebound: Array<{ sandboxId: string; jobId: string; attemptId: string }> = [];
+  const plane = createWorkerPlaneOpenSandboxClient({
+    createClient: () => { throw new Error("unexpected createClient"); },
+    rebindLease: async (input) => { rebound.push(input); },
+  });
+  await plane.rebindLease!({
+    sandboxId: "sbx-warm-1",
+    jobId: "11111111-1111-4111-8111-111111111111",
+    attemptId: "22222222-2222-4222-8222-222222222222",
+  });
+  assert.deepEqual(rebound, [{
+    sandboxId: "sbx-warm-1",
+    jobId: "11111111-1111-4111-8111-111111111111",
+    attemptId: "22222222-2222-4222-8222-222222222222",
+  }]);
+});
+
+test("warm-pool 租约保护覆盖补池在途 attempt_id 与移交在途 sandbox_id，镜像失效回调可穿透调用", async () => {
+  registerWarmPoolLeaseProtectionProvider(() => ({
+    sandboxIds: ["sbx-idle-1", "sbx-handoff-1"],
+    inflightAttemptIds: ["warm-12345678-1"],
+  }));
+  try {
+    assert.equal(isWarmPoolLeaseProtected({ jobId: "warm-pool", sandboxId: "reserve:uuid-1", attemptId: "warm-12345678-1" }), true);
+    assert.equal(isWarmPoolLeaseProtected({ jobId: "warm-pool", sandboxId: "sbx-handoff-1", attemptId: "warm-12345678-0" }), true);
+    assert.equal(isWarmPoolLeaseProtected({ jobId: "warm-pool", sandboxId: "sbx-orphan-9", attemptId: "warm-dead-1" }), false);
+    assert.equal(isWarmPoolLeaseProtected({ jobId: "11111111-1111-4111-8111-111111111111", sandboxId: "sbx-idle-1", attemptId: "warm-12345678-1" }), false);
+  } finally {
+    registerWarmPoolLeaseProtectionProvider(() => ({ sandboxIds: [], inflightAttemptIds: [] }));
+  }
+
+  const seen: string[] = [];
+  registerWarmPoolImageInvalidator(async (ref) => {
+    seen.push(ref);
+    return 2;
+  });
+  try {
+    assert.equal(await invalidateWarmPoolImageRef("ghcr.io/summersec/deepsonar-base@sha256:" + "a".repeat(64)), 2);
+    assert.equal(seen.length, 1);
+  } finally {
+    registerWarmPoolImageInvalidator(null);
+  }
+  assert.equal(await invalidateWarmPoolImageRef("sha256:" + "a".repeat(64)), 0);
 });

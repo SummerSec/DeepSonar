@@ -4,6 +4,7 @@ import { config, managesHostDockerRuntime } from "./config.js";
 import { sql } from "./db.js";
 import { inc, setGauge } from "./metrics.js";
 import { parseOciDigestRef } from "./runtime-images.js";
+import { invalidateWarmPoolImageRef } from "./domains/worker-nodes/index.js";
 
 const execFileP = promisify(execFile);
 const PROTECTED_JOB_STATUSES = [
@@ -241,6 +242,11 @@ export async function executeRuntimeImageGcPlan(
       continue;
     }
     try {
+      for (const ref of refs) {
+        await invalidateWarmPoolImageRef(ref).catch((error) => {
+          console.warn(`[runtime-image-gc] 失效预热池候选镜像失败 ref=${ref}:`, error instanceof Error ? error.message : error);
+        });
+      }
       let inUse = false;
       for (const ref of refs) {
         let containers: string;
