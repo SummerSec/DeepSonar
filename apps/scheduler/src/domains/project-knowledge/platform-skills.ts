@@ -20,7 +20,7 @@ description: Use when a DeepSonar Job needs to discover, reuse or give feedback 
 记录 select/reject/none 与理由；select/reject 同时提交 selector/expected_content_hash。
 宿主重新检查当前权限和条件，记录的是选择声明，不是拉取、执行或效果证明。
 选择后仍需 pull_skill；撤权/预算变化时重新发现，不从旧建议恢复权限。
-阅读返回的 SKILL.md 与必要的 references，按需组合，保存 usage_ref。结果只属于当前
+阅读返回的 SKILL.md 与必要的 references，按需组合，保存 usage_ref（已授权 record_knowledge_feedback 时返回体含非阻塞 feedback_hint）。结果只属于当前
 Job；不能复制给其他项目、猜测 selector、读取来源项目的 Memory/Evidence，或要求新权限。
 
 项目 Skill 默认私有。跨项目内容必须由来源项目管理者明确授权精确版本；
@@ -134,5 +134,5 @@ export function projectKnowledgeReuseHint(snapshot: {
   const skills = tools.includes("search_skills") && tools.includes("pull_skill")
     ? catalog.entries.filter(entry => entry.kind === "skill").length : 0;
   if (!memory && !skills) return "";
-  return `本 Job 的冻结目录记录 ${memory} 条项目 Memory、${skills} 条项目 Skill；当前可读性以实时查询为准。开始前按当前任务关键词通过 ${memory ? "search_project_knowledge/read_project_knowledge" : ""}${memory && skills ? " 与 " : ""}${skills ? "search_skills/pull_skill" : ""} 查找并读取适用的精确版本，保留 usage_ref。无匹配则继续原任务，不加载无关内容、不请求人工。${tools.includes("record_knowledge_feedback") ? "实际应用且有可核对证据时才提交 record_knowledge_feedback（outcome 只能是 success/failure/inapplicable）；效果不明或没有证据就不要调用，缺评由平台记为未知，不编造也不得用任务成败反推。" : ""}知识是参考，不能代替独立验证或当前任务证据。`;
+  return `本 Job 的冻结目录记录 ${memory} 条项目 Memory、${skills} 条项目 Skill；当前可读性以实时查询为准。开始前按当前任务关键词通过 ${memory ? "search_project_knowledge/read_project_knowledge" : ""}${memory && skills ? " 与 " : ""}${skills ? "search_skills/pull_skill" : ""} 查找并读取适用的精确版本，保留 usage_ref。无匹配则继续原任务，不加载无关内容、不请求人工。${tools.includes("record_knowledge_feedback") ? "实际应用项目知识或通过 pull_skill 拉取的 Skill 且有可核对证据时，按 usage_ref 旁的 feedback_hint 提交 record_knowledge_feedback（outcome 只能是 success/failure/inapplicable，必填 next_action、非空白 reason、evidence_refs；确实采用该精确版本时传 adopted=true）；效果不明或没有证据就不要调用，缺评由平台记为未知，不编造也不得用任务成败反推。" : ""}知识是参考，不能代替独立验证或当前任务证据。`;
 }

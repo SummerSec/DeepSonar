@@ -38,10 +38,28 @@ test("runtime discovery filters grants, pull creates stable usage, and repeat af
       const context = { jobId: consumer.jobId, projectId: consumer.projectId, canvasId: consumer.canvasId, eventId: randomUUID(), tokenId: randomUUID(), idempotencyKey: randomUUID() };
       const list = await runtime({ ...context, operationId: "search_skills", input: { query: "authorized" } });
       assert.equal(list!.total, 1);
+      assert.equal("notice" in list!, false, "已统一改用 note，不再输出冗余 notice 字段");
+      assert.equal(typeof list!.note, "string");
+      assert.match(String(list!.note), /pull_skill/);
       const input = { selector: projectSkillSelector(catalog.entries[0]!), expected_content_hash: blob.hash };
       const first = await runtime({ ...context, operationId: "pull_skill", input });
       const second = await runtime({ ...context, operationId: "pull_skill", input });
       assert.equal(first!.usage_ref, second!.usage_ref);
+      assert.equal("feedback_hint" in first!, false, "未授权 record_knowledge_feedback 时不返回 feedback_hint");
+      assert.equal(typeof first!.note, "string");
+      // 授权 record_knowledge_feedback 时，pull_skill 附带 feedback_hint 与评价下一步 note，search_skills 仍返回 note
+      await db`UPDATE jobs SET agent_snapshot_json=${db.json({ platform_tools: ["search_skills", "pull_skill", "record_knowledge_feedback"], project_knowledge_catalog: catalog, job_skill_catalog: frozen } as never)} WHERE id=${consumer.jobId}`;
+      const listWithNote = await runtime({ ...context, operationId: "search_skills", input: { query: "authorized" } });
+      assert.equal(typeof listWithNote!.note, "string");
+      assert.match(String(listWithNote!.note), /pull_skill/);
+      const withHint = await runtime({ ...context, operationId: "pull_skill", input });
+      assert.equal(withHint!.usage_ref, first!.usage_ref);
+      assert.match(String(withHint!.note), /record_knowledge_feedback/);
+      const hint = withHint!.feedback_hint as { operation?: string; usage_ref?: string; outcome?: string[]; required_fields?: string[] } | undefined;
+      assert.equal(hint?.operation, "record_knowledge_feedback");
+      assert.equal(hint?.usage_ref, first!.usage_ref);
+      assert.deepEqual(hint?.outcome, ["success", "failure", "inapplicable"]);
+      assert.ok(hint?.required_fields?.includes("next_action"));
       assert.equal((await db`SELECT COUNT(*)::int AS n FROM project_knowledge_usages WHERE job_id=${consumer.jobId}`)[0].n, 1);
       await db`UPDATE project_knowledge_grants SET revoked_at=now() WHERE id=${grant.id}`;
       assert.equal((await runtime({ ...context, operationId: "search_skills", input: { query: "authorized" } }))!.total, 0);
@@ -79,12 +97,23 @@ test("real runtime rejects an unfrozen REA fixture and accepts its persisted sou
         job_skill_catalog: await freezeJobSkillCatalog(db as never, job.projectId),
         project_knowledge_catalog: await freezeProjectKnowledgeCatalog(db, job.projectId) } as never)} WHERE id=${job.jobId}`;
       const result = await runtime(search);
+      assert.equal(typeof result!.note, "string");
+      assert.match(String(result!.note), /pull_skill/);
       const entry = (result!.skills as Array<{ selector: string; content_hash: string; name: string }>).find((item) => item.name === "deepsonar-rea-cli");
       assert.ok(entry);
       const pulled = await runtime({ ...context, operationId: "pull_skill",
         input: { selector: entry.selector, expected_content_hash: entry.content_hash } });
       assert.equal(pulled!.accepted, true);
       assert.equal(typeof pulled!.usage_ref, "string");
+      assert.equal("feedback_hint" in pulled!, false);
+      assert.equal(typeof pulled!.note, "string");
+      await db`UPDATE jobs SET agent_snapshot_json=${db.json({ platform_tools: ["search_skills", "pull_skill", "record_knowledge_feedback"],
+        job_skill_catalog: await freezeJobSkillCatalog(db as never, job.projectId),
+        project_knowledge_catalog: await freezeProjectKnowledgeCatalog(db, job.projectId) } as never)} WHERE id=${job.jobId}`;
+      const pulledWithHint = await runtime({ ...context, operationId: "pull_skill",
+        input: { selector: entry.selector, expected_content_hash: entry.content_hash } });
+      assert.equal((pulledWithHint!.feedback_hint as { usage_ref?: string } | undefined)?.usage_ref, pulled!.usage_ref);
+      assert.match(String(pulledWithHint!.note), /record_knowledge_feedback/);
     });
   } finally { setSharedAssetBlobStoreForTests(null); }
 });

@@ -49,9 +49,9 @@ const failOnLegacyControlText = (text: string, label: string): void => {
 const skillContent = DEEPSONAR_CONTROL_SKILL.files["SKILL.md"];
 assert.equal(DEEPSONAR_CONTROL_SKILL_NAME, "deepsonar-control");
 // Reviewed Plan v2, complete-objective bootstrap, governed completion-recovery guidance,
-// including #903 stale-grant exit, actionable human-request guidance and the #1032 P2-5
-// env-dump guard and #1094 HTTP-operation bootstrap.
-const expectedSkillSha256 = "80afd0dd6ad2535d685f161671ed166f062a5d72cdbc0a1c1e075a9bbf29256a";
+// including #903 stale-grant exit, actionable human-request guidance, the #1032 P2-5
+// env-dump guard, #1094 HTTP-operation bootstrap and #1774 unified control-API next-action note.
+const expectedSkillSha256 = "5d152c3e98a214a4a6bf9e5cc7fde345c89fe1806ed40bb16f1581f17de7355d";
 const canonicalSkillBytes = Buffer.from(
   `{"name":"deepsonar-control","files":{"SKILL.md":${JSON.stringify(skillContent)}}}`,
   "utf8",
@@ -92,6 +92,7 @@ assert.match(skillContent, /旧 Hub 正常结算、无阻塞未知效果、原�
 assert.match(skillContent, /不要用\s*`env` \/ `printenv` 批量导出/);
 assert.match(skillContent, /其它 CLI 与出口不得假定自动脱敏/);
 assert.match(skillContent, /credential_in_business_data/);
+assert.match(skillContent, /note/);
 failOnLegacyControlText(skillContent, "静态控制 Skill");
 
 const overriddenSkills = injectPlatformControlSkill([

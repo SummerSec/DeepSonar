@@ -86,7 +86,10 @@ test("executeReal: publish HTTP response exposes the actual asset version, inclu
         payload: { event_id: eventId, input: assetProposal } };
       const first = await app.inject(request);
       assert.equal(first.statusCode, 200);
-      assert.deepEqual(first.json(), { accepted: true, operation: "publish_shared_asset", completion_ready: false, ...assetIdentity });
+      const { note: firstNote, ...firstRest } = first.json();
+      assert.equal(typeof firstNote, "string");
+      assert.ok((firstNote as string).length > 0);
+      assert.deepEqual(firstRest, { accepted: true, operation: "publish_shared_asset", completion_ready: false, ...assetIdentity });
       assert.notEqual(first.json().version.id, eventId);
       assert.notEqual(first.json().version.id, key);
       assert.notEqual(first.json().asset.id, eventId);

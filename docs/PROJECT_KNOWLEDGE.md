@@ -1,7 +1,7 @@
 # 项目 Memory 与 Skill
 
 > 状态：#752 生命周期与 #1321 按版本评价及自动下架已落地当前代码；项目采集/自动来源登记已于 #1219 第四阶段第 3 步退役。代码、[schema 基线](../database/schema.sql)、OpenAPI 与隔离测试是事实入口；模型效果不能由状态机夹具推定。
-> 同步日期：2026-12-22
+> 同步日期：2026-12-23
 
 项目知识分为 Memory（有来源的简短事实）和 Skill（触发条件、步骤、输入输出、不适用边界）。两者有稳定身份、不可变版本和 active 指针。草稿、候选和评测资料不进入普通 Job 目录。
 
@@ -28,7 +28,7 @@ Job 创建时冻结两类目录：
 
 ## Agent 操作
 
-既有 `list_available_skills` / `search_skills` / `pull_skill` 返回当前 Job 可读 Skill；拉取返回稳定 `usage_ref`，不安装代码或扩大权限。项目 selector 为 `project:<item UUID>@<version>`。
+既有 `list_available_skills` / `search_skills` / `pull_skill` 返回当前 Job 可读 Skill；拉取返回稳定 `usage_ref`，并在当前 Job 已授权 `record_knowledge_feedback` 时于 `usage_ref` 旁附带非阻塞 `feedback_hint`（全部 Agent 控制面接口统一通过 `note` 返回下一步操作提示，不再单独输出 `notice`），不安装代码或扩大权限。项目 selector 为 `project:<item UUID>@<version>`。
 
 | 操作 | 用途 |
 | --- | --- |
@@ -86,8 +86,8 @@ project、Job、Attempt、actor 和 assignment 均由平台推导，不接受请
 
 Agent 实际使用 Memory 或 Skill 后必须评价所用版本。即使已修订条目，也要评价修订前实际使用的版本。仅检索、读取或拉取而未采用，不算使用。评价是工具契约要求，不是主任务的完成条件：
 
-- `search_project_knowledge`：搜索不是使用，本身不产生反馈；
-- `read_project_knowledge`：只有**实际应用且能给出可核对证据**时才调用反馈工具，带上该次读取返回的 `usage_ref` 与真实 `evidence_refs`；效果不明或没有证据就**不要调用**（旧名 `read_project_memory` 只作为迁移窗口内的只读别名存在，仅对快照已列出该名的在途任务可用，反馈口径相同）；
+- `search_project_knowledge` / `search_skills`：搜索不是使用，本身不产生 `usage_ref` 或反馈，响应返回统一 `note` 指引下一步读取正文；
+- `read_project_knowledge` / `pull_skill`：读取 Memory 或拉取 Skill 返回 `usage_ref` 与下一步 `note`；当前 Job 已授权 `record_knowledge_feedback` 时，在 `usage_ref` 旁同时附带非阻塞结构化 `feedback_hint`（列明允许 `outcome`、必填字段、证据格式与 `adopted=true` 边界；未授权 Job 省略）。只有**实际应用且能给出可核对证据**时才调用反馈工具，带上该次返回的 `usage_ref` 与真实 `evidence_refs`；效果不明或没有证据就**不要调用**（旧名 `read_project_memory` 只作为迁移窗口内的只读别名存在，仅对快照已列出该名的在途任务可用，反馈口径相同）；
 - `record_knowledge_feedback`：`outcome` 只有 `success` / `failure` / `inapplicable` 三选一，**没有 `unknown` 可提交**——缺评就是平台记录的「未知」，不得用任务成败反推知识有效性。
 
 因此「缺评＝无样本」与「提交 unknown」是两件事：前者是统计口径，后者不存在。评价失败只登记，不阻塞主任务；覆盖率不得自动用于候选、评分或退役判定。旧后台整理链曾按既有条件接收合格来源，现已退役。仅凭工具指引不能推断反馈率提高。

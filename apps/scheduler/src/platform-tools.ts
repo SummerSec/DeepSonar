@@ -50,8 +50,8 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
   ].join("\n"),
   pull_skill: [
     "### pull_skill - let the Agent pull one business Skill",
-    "- Pass a selector and content_hash returned by list_available_skills or search_skills; success returns bounded files.",
-    "- Read SKILL.md and referenced files. Hash changes, missing modules and invalid selectors are rejected; do not use package installers.",
+    "- Pass a selector and content_hash returned by list_available_skills or search_skills; success returns bounded files, usage_ref, and (when authorized) a non-blocking feedback_hint.",
+    "- Read SKILL.md and referenced files. If authorized for record_knowledge_feedback and you actually apply the Skill with checkable evidence, rate its usage_ref before completion (skip when unused or without evidence). Hash changes, missing modules and invalid selectors are rejected; do not use package installers.",
   ].join("\n"),
   list_available_runtime_images: [
     "### `list_available_runtime_images` — 查询 Hub 当前可提案的运行镜像",
@@ -250,7 +250,7 @@ const PLATFORM_TOOL_CAUTIONS: Record<string, string> = {
   list_available_skill_sources: "Only trusted and enabled Skill source summaries are returned; use list_available_skills/search_skills plus pull_skill to let the Agent pull a business Skill.",
   list_available_skills: "Use only selector/content_hash returned by this operation; empty RoleConfig.modules_json does not preload business Skills.",
   search_skills: "The query must be non-empty; select only a selector returned in this response.",
-  pull_skill: "The selector/content_hash must come from the current list/search response; read the returned SKILL.md and references after a successful pull.",
+  pull_skill: "The selector/content_hash must come from the current list/search response; read the returned SKILL.md and references after a successful pull, keep usage_ref, and when authorized for record_knowledge_feedback rate it if actually applied with checkable evidence (non-blocking).",
   list_capabilities: "注意：只使用返回的 id/digest；需要完整契约时再 describe_capability，不要注入或猜测 SKILL.md 全文。",
   search_capabilities: "注意：query 必须非空；只从本轮结果选择 Pack，不得使用记忆中的 RoleConfig selector。",
   describe_capability: "注意：id 必须来自本轮 list/search；version/digest 不匹配会返回 RepairFeedback。",
@@ -291,9 +291,11 @@ export function platformControlPrompt(operationIds: readonly string[], contract:
 export function platformControlNudge(operationIds: readonly string[], role: "hub" | "verify" | "worker"): string {
   const decision = role === "hub" && operationIds.includes("submit_hub_decision")
     ? "仅决策尚未接受时创建 submit_hub_decision 提案（complete、intents 或 payload_file 三选一）；已接受决策不得用新 key 或修改 payload/revision 新建提案，契约支持时按原回执原样恢复。" : "";
+  const knowledgeFeedback = operationIds.includes("record_knowledge_feedback")
+    ? "若本轮实际应用过读过的项目知识或通过 pull_skill 拉取的 Skill 且有可核对证据，可在 mark_job_done 前对对应 usage_ref 提交 record_knowledge_feedback（未应用、效果不明或无证据跳过，缺评记未知，不阻塞完成）。" : "";
   const completion = role === "verify" ? "summary 和 verdict（confirmed/rework/needs_human/refuted）" : "summary";
   return platformControlPrompt(operationIds,
-    `先核对本轮结果、执行状态与原回执，按原结果契约补交尚未接受且已授权的 operation。${decision}仅首次提案尚未提交时通过 HTTP 提交 mark_job_done，带上 ${completion}；明确可修正拒绝按 repair 用新 key/下一 revision 修正。已接受提案按原回执处理；persisted_deferred 只按 Skill 恢复原活动执行器的本地门。已接受人工请求则停止业务执行；原样传输恢复不授权继续业务；结果未知按该 operation 契约查询回执或状态，不换 key 或重复已接受效果。`);
+    `先核对本轮结果、执行状态与原回执，按原结果契约补交尚未接受且已授权的 operation。${decision}${knowledgeFeedback}仅首次提案尚未提交时通过 HTTP 提交 mark_job_done，带上 ${completion}；明确可修正拒绝按 repair 用新 key/下一 revision 修正。已接受提案按原回执处理；persisted_deferred 只按 Skill 恢复原活动执行器的本地门。已接受人工请求则停止业务执行；原样传输恢复不授权继续业务；结果未知按该 operation 契约查询回执或状态，不换 key 或重复已接受效果。`);
 }
 
 export function platformToolGuide(toolNames: string[]): string {

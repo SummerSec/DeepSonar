@@ -19,6 +19,8 @@ import { proposeKnowledge, type PreparedCandidate } from "./proposals.js";
 import { evaluateKnowledge, prepareTrialEvidence } from "./evaluation.js";
 import { reviewKnowledge } from "./settlement.js";
 import { recordKnowledgeFeedback, prepareKnowledgeFeedback, type PreparedKnowledgeFeedback } from "./feedback.js";
+import { buildKnowledgeFeedbackHint } from "./feedback-hint.js";
+import { attachAgentResponseNote, buildAgentOperationNote, buildKnowledgeReadNote, buildKnowledgeSearchNote } from "../platform-api/agent-note.js";
 import { frozenGovernorRecipe } from "./recipe.js";
 import { approvedKnowledgeVersion } from "./grant-policy.js";
 import { recordKnowledgeUsage } from "./usage.js";
@@ -121,7 +123,20 @@ async function readOnly(db: KnowledgeDb, actor: KnowledgeActor, operation: Knowl
     const usageRef = await recordKnowledgeUsage(db, { projectId: actor.projectId, jobId: actor.jobId, attemptId: actor.attemptId,
       selector: `project-memory:${entry.item_id}@${entry.version}`, contentHash: entry.hash,
       ownerProjectId: entry.owner_project_id, versionId: entry.version_id });
-    return { item_ref: entry.item_id, version: entry.version, content_hash: entry.hash, content: candidate.content ?? "", title: entry.title ?? candidate.title, usage_ref: usageRef };
+    const allowedTools = Array.isArray(actor.snapshot.platform_tools)
+      ? actor.snapshot.platform_tools.filter((tool): tool is string => typeof tool === "string")
+      : [];
+    const feedbackHint = buildKnowledgeFeedbackHint(usageRef, allowedTools);
+    return {
+      item_ref: entry.item_id,
+      version: entry.version,
+      content_hash: entry.hash,
+      content: candidate.content ?? "",
+      title: entry.title ?? candidate.title,
+      usage_ref: usageRef,
+      ...(feedbackHint ? { feedback_hint: feedbackHint } : {}),
+      note: buildKnowledgeReadNote(allowedTools, true),
+    };
   }
   if (operation === "search_project_knowledge") {
     const query = String(input.query ?? "").toLocaleLowerCase();
@@ -177,7 +192,15 @@ async function readOnly(db: KnowledgeDb, actor: KnowledgeActor, operation: Knowl
       }, page).catch(() => 0);
     }
     const next = start + page.length;
-    return { items: page, next_cursor: next < filtered.length ? Buffer.from(JSON.stringify([next, sign(next)])).toString("base64url") : null, catalog_hash: catalog.hash };
+    const allowedTools = Array.isArray(actor.snapshot.platform_tools)
+      ? actor.snapshot.platform_tools.filter((tool): tool is string => typeof tool === "string")
+      : [];
+    return {
+      items: page,
+      next_cursor: next < filtered.length ? Buffer.from(JSON.stringify([next, sign(next)])).toString("base64url") : null,
+      catalog_hash: catalog.hash,
+      note: buildKnowledgeSearchNote(allowedTools),
+    };
   }
   return reject("KNOWLEDGE_OPERATION_INVALID", "Unsupported read operation");
 }
@@ -194,7 +217,20 @@ export function createProjectKnowledgeApplication({ db, governanceHash }: Knowle
       const input = parsed.data as Record<string, unknown>;
       const mutation = (KNOWLEDGE_MUTATION_IDS as readonly string[]).includes(operation);
       const actor = await actorFor(db, context, mutation);
-      if (!mutation) return { accepted: true, ...await readOnly(db, actor, operation, input, cursorSecret), operation };
+      if (!mutation) {
+        const readResult = await readOnly(db, actor, operation, input, cursorSecret);
+        const allowedTools = Array.isArray(actor.snapshot.platform_tools)
+          ? actor.snapshot.platform_tools.filter((tool): tool is string => typeof tool === "string")
+          : [];
+        const base = { accepted: true, ...readResult, operation };
+        return attachAgentResponseNote(base, buildAgentOperationNote({
+          operationId: operation,
+          statusCode: 200,
+          body: base,
+          allowedOperationIds: allowedTools,
+          input,
+        }));
+      }
       const key = context.idempotencyKey!;
       const eventId = knowledgeEventId(actor.jobId, key);
       const receiptId = randomUUID();
@@ -265,6 +301,14 @@ export function createProjectKnowledgeApplication({ db, governanceHash }: Knowle
           result = await recordKnowledgeFeedback(tx, actor, input as never, feedbackInput);
         } else return reject("KNOWLEDGE_OPERATION_INVALID", "Knowledge mutation is not implemented");
         result = { accepted: true, operation, receipt_ref: receiptId, ...result };
+        const allowedTools = tools.filter((tool): tool is string => typeof tool === "string");
+        result = attachAgentResponseNote(result, buildAgentOperationNote({
+          operationId: operation,
+          statusCode: 200,
+          body: result,
+          allowedOperationIds: allowedTools,
+          input,
+        }));
         await tx`INSERT INTO project_knowledge_receipts(id,project_id,job_id,attempt_id,operation,idempotency_key,input_digest,event_id,result_json)
           VALUES(${receiptId},${actor.projectId},${actor.jobId},${actor.attemptId},${operation},${key},${inputDigest},${eventId},${tx.json(result as never)})`;
       }, { maxPayloadBytes: 180 * 1024 });
