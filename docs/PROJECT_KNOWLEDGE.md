@@ -28,7 +28,7 @@ Job 创建时冻结两类目录：
 
 ## Agent 操作
 
-既有 `list_available_skills` / `search_skills` / `pull_skill` 返回当前 Job 可读 Skill；拉取返回稳定 `usage_ref`，并在当前 Job 已授权 `record_knowledge_feedback` 时于 `usage_ref` 旁附带非阻塞 `feedback_hint`（`search_skills` 附固定 `notice`），不安装代码或扩大权限。项目 selector 为 `project:<item UUID>@<version>`。
+既有 `list_available_skills` / `search_skills` / `pull_skill` 返回当前 Job 可读 Skill；拉取返回稳定 `usage_ref`，并在当前 Job 已授权 `record_knowledge_feedback` 时于 `usage_ref` 旁附带非阻塞 `feedback_hint`（全部 Agent 控制面接口统一通过 `note` 返回下一步操作提示，不再单独输出 `notice`），不安装代码或扩大权限。项目 selector 为 `project:<item UUID>@<version>`。
 
 | 操作 | 用途 |
 | --- | --- |
