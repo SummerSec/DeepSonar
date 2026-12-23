@@ -291,8 +291,11 @@ test("A-V1: executeDeterministicFindingReportJob forwards attemptId on done and 
   );
   assert.equal(invalidDoneCalled, false);
 
-  // Source-level guarantee: default ingestEvent path passes attemptId as 3rd argument
+  // Source-level guarantee: default path writes lease_expires_at, updates attempt phase, and passes attemptId on done
   const implSource = readFileSync(new URL("./deterministic-finding-report.ts", import.meta.url), "utf8");
+  assert.match(implSource, /config\.timeouts\.leaseTtlSec \* 1000/);
+  assert.match(implSource, /updateAttemptResource\(tx,\s*attemptId,\s*\{\s*sandboxId:\s*null,\s*phase:\s*"provisioned",\s*\}\)/);
+  assert.match(implSource, /lifecycle\.transitionJob\(jobId,\s*"running",\s*\{\s*started_at:\s*now,\s*lease_expires_at:\s*leaseExpiresAt,\s*\}\)/);
   assert.match(implSource, /await ingestEvent\(\s*jobId,\s*\{[\s\S]*?type: "done"[\s\S]*?\},\s*attemptId,\s*\)/);
 });
 

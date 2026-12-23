@@ -7,8 +7,10 @@
  *   并在 `finalizeReportJob` 中无损还原（兼容历史已冻结快照）。
  */
 import { randomUUID } from "node:crypto";
+import { config } from "./config.js";
 import { sql } from "./db.js";
 import { ingestEvent } from "./core.js";
+import { updateAttemptResource } from "./domains/job-attempt/index.js";
 import { createSqlJobLifecycleApplication } from "./domains/job-lifecycle/application.js";
 import { readFrozenReportInput } from "./report-input.js";
 import { formatQuantityLine } from "./report-numeric-fidelity.js";
@@ -191,6 +193,8 @@ async function enterDeterministicFindingReportRunning(
   jobId: string,
   attemptId: string,
 ): Promise<boolean> {
+  const now = new Date();
+  const leaseExpiresAt = new Date(now.getTime() + config.timeouts.leaseTtlSec * 1000);
   return sql.begin(async (txRaw) => {
     const tx = txRaw as unknown as typeof sql;
     const [active] = await tx`
@@ -207,7 +211,15 @@ async function enterDeterministicFindingReportRunning(
     const lifecycle = createSqlJobLifecycleApplication(tx);
     const provisioned = await lifecycle.transitionJob(jobId, "provisioning");
     if (!provisioned) return false;
-    const running = await lifecycle.transitionJob(jobId, "running", { started_at: new Date() });
+    const updatedAttempt = await updateAttemptResource(tx, attemptId, {
+      sandboxId: null,
+      phase: "provisioned",
+    });
+    if (!updatedAttempt) return false;
+    const running = await lifecycle.transitionJob(jobId, "running", {
+      started_at: now,
+      lease_expires_at: leaseExpiresAt,
+    });
     return Boolean(running);
   });
 }
