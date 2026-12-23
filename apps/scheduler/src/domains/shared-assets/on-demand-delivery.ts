@@ -170,6 +170,12 @@ export type SharedAssetReceiptLookupResult =
       };
     };
 
+const SYSTEM_ASSET_FREE_JOB_TYPES = new Set([
+  "goal_dispatcher",
+  "native_platform_status_summary",
+  "platform_status_summary",
+]);
+
 /** 根据冻结快照与作业类型推导不可放宽的隔离模式（fail-closed）。 */
 export function resolveSnapshotSharedAssetIsolationMode(
   snapshot: Pick<
@@ -180,11 +186,20 @@ export function resolveSnapshotSharedAssetIsolationMode(
 ): SharedAssetIsolationMode {
   if (snapshot.knowledge_assignment?.stage === "trial") return "trial_arm_asset_free";
   if (snapshot.knowledge_assignment?.source_mode === "project_collection") return "knowledge_isolated";
-  if (jobType === "report" || snapshot.name === "report") return "report";
-  if (jobType === "verify_finding" || jobType === "verify" || snapshot.name === "verify") return "independent_review";
-  // 阶段 C 正式收口口径：role_kind === "hub" 严格保持 catalog_readonly（仅读目录元数据，不向 hub 沙箱挂载或按需补取原件；
-  // 显式 shared_asset_inputs 透传交付给实际执行 worker role_kind === "role"，结束阶段 B #1738 的过渡期放行）。
-  if (snapshot.role_kind === "hub") return "catalog_readonly";
+  const normalizedJobType = typeof jobType === "string" ? jobType.trim().toLowerCase() : "";
+  const normalizedRoleName = typeof snapshot.name === "string" ? snapshot.name.trim().toLowerCase() : "";
+  if (SYSTEM_ASSET_FREE_JOB_TYPES.has(normalizedJobType) || SYSTEM_ASSET_FREE_JOB_TYPES.has(normalizedRoleName)) {
+    return "system_asset_free";
+  }
+  if (normalizedJobType === "report" || normalizedRoleName === "report") return "report";
+  if (normalizedJobType === "verify_finding" || normalizedJobType === "verify" || normalizedRoleName === "verify") {
+    return "independent_review";
+  }
+  // 阶段 C 正式收口口径：hub_reason 与 role_kind === "hub" 严格保持 catalog_readonly（仅读目录元数据，
+  // 绝不向 hub 沙箱创建共享资产卷、挂载或按需补取原件；显式 shared_asset_inputs 透传交付给执行 worker）。
+  if (normalizedJobType === "hub_reason" || normalizedRoleName === "hub_reason" || snapshot.role_kind === "hub") {
+    return "catalog_readonly";
+  }
   if (snapshot.role_kind === "system") return "system_asset_free";
   return snapshot.shared_assets_isolation_mode ?? snapshot.shared_assets_policy?.isolation_mode ?? "standard";
 }
@@ -249,8 +264,11 @@ function parseReportSourceVersionIds(payloadJson: unknown): Map<string, { conten
     if (!Array.isArray(parsed.shared_asset_sources)) return out;
     for (const item of parsed.shared_asset_sources) {
       if (typeof item?.version_id === "string" && typeof item?.content_sha256 === "string") {
-        out.set(item.version_id, {
-          content_sha256: item.content_sha256,
+        const versionId = item.version_id.trim();
+        const sha = item.content_sha256.trim().toLowerCase();
+        if (!versionId || !SHA256_RE.test(sha)) continue;
+        out.set(versionId, {
+          content_sha256: sha,
           ...(typeof item.mount_path === "string" ? { mount_path: item.mount_path } : {}),
         });
       }
@@ -292,10 +310,11 @@ export function selectInitialDeliveredSharedAssets(
   const deduped = new Map<string, SharedAssetSelection>();
   if (mode === "report") {
     const reportSources = parseReportSourceVersionIds(job.payload_json);
+    if (reportSources.size === 0) return [];
     for (const candidate of candidates) {
       const source = reportSources.get(candidate.version_id);
       if (!source) continue;
-      if (source.content_sha256 !== candidate.sha256) continue;
+      if (source.content_sha256 !== candidate.sha256.toLowerCase()) continue;
       if (source.mount_path !== undefined && source.mount_path !== candidate.mount_path) continue;
       deduped.set(candidate.version_id, candidate);
     }
