@@ -840,7 +840,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **决策来源**：不同状态机的责任方不同，用户需要知道执行完成、证据成立和业务处置是否分别完成；一次明确的人工请求应减少用户判断下一步和反复追问所需的注意力。
 - **实现状态**：已有工作台、消息账本、恢复入口和 Scheduler execution-state 投影。Finding 详情头部提供「复制交接摘要」（保留原复制 ID），按已授权加载数据生成脱敏可追溯 Markdown，明确区分已纳入验证追踪的合格运行实测（`trace.evidence.test`）、仅见测试来源 Fact（`fact_evidence_trace.facts` 未纳入验证追踪且保留缺口）与仅有源码/静态分析，并排除不可读 Fact；剪贴板失败时就地提供同文本只读降级区。
 - **代码入口**：[Fact panel](../../apps/web/src/FactDetailPanel.tsx)、[Finding detail](../../apps/web/src/FindingDetailPanel.tsx)、[Finding handoff](../../apps/web/src/finding-handoff.ts)、[Job panel](../../apps/web/src/JobDetailPanel.tsx)、[human message helpers](../../apps/web/src/human-messages.ts)、[Job list projection](../../apps/scheduler/src/domains/job-control/routes.ts)、[execution state](../../apps/scheduler/src/domains/platform-api/completion-state.ts)。
-- **验证证据**：`pnpm ci:unit:web-facts`、`pnpm ci:unit:canvas-facts`、`pnpm ci:unit:verify-eligibility`、`pnpm ci:integration:canvas-facts`、`pnpm ci:integration:platform-api`；最终 SHA Actions 尚未执行。人工核对缺指导提示、节点 L1 读取、切换任务、等待项去重及 unknown effect 保留。
+- **验证证据**：`pnpm ci:unit:web-facts`、`pnpm ci:unit:canvas-facts`、`pnpm ci:unit:verify-eligibility`、`pnpm ci:integration:canvas-facts`、`pnpm ci:integration:platform-api`；人工核对缺指导提示、节点 L1 读取、切换任务、等待项去重、Finding 交接摘要复制/降级及 unknown effect 保留。
 
 ### FR-WEB-004 报告版本与交付状态
 
