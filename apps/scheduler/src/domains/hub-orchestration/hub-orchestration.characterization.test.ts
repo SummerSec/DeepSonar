@@ -21,6 +21,8 @@ import { hubDecisionRevisionFromState } from "./decision-revision.js";
 import { evaluateAttemptAndEffectCloseBlockers, readCanvasEffectCloseSummary } from "./close-gate.js";
 import { describeMissingEffectEvidence, isGatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 import { parseHubDecisionPayload } from "../../graph.js";
+import { controlInputDigest } from "../event-ingestion/control-receipt.js";
+import { completionRecoveryIdentity, readCompletionRecoveryEvidence } from "../job-attempt/recovery.js";
 import { controlRuntimeRejection, withScopedReferenceRefresh } from "../platform-api/repair.js";
 
 test("Hub evidence wakeups and round budgets remain edge-triggered", () => {
@@ -590,4 +592,126 @@ test("#1753 triggerCompletionRecovery foreignEffect reuses activeInflightPending
   const applicationSource = readFileSync(new URL("./application.ts", import.meta.url), "utf8");
   assert.match(applicationSource, /activeInflightPendingEffectForOwnerSql/);
   assert.doesNotMatch(applicationSource, /effect_kind IN \('agent_run','agent_resume'\)/);
+});
+
+test("#1771 maybeTriggerHub 在 completionRecovery 唤醒时不被被动 waiting_evidence 阻断，也绝不误调 stopHubForUnclosedVerify", async () => {
+  const applicationSource = readFileSync(new URL("./application.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(applicationSource, /if\s*\(\s*options\.completionRecovery\s*&&\s*await\s+hasWaitingEvidenceRound/);
+  assert.match(applicationSource, /!waiting\s*&&\s*!options\.manual\s*&&\s*!options\.completionRecovery\s*&&\s*\(await\s+hasWaitingEvidenceRound/);
+
+  let patchedConvergence = 0;
+  let reachedSnapshotResolution = false;
+  const continued = new Error("reached Hub snapshot creation past verify gates");
+  const snapshot = { name: "test", agent_cli: "pi", network_policy: { allow_egress: false } };
+  const snapSha = controlInputDigest(snapshot);
+  const jobId = "11111111-1111-4111-8111-111111111111";
+  const attemptId = "22222222-2222-4222-8222-222222222222";
+  const projectId = "33333333-3333-4333-8333-333333333333";
+  const receiptRef = "44444444-4444-4444-8444-444444444444";
+  const recoveryRef = completionRecoveryIdentity(jobId, attemptId);
+  const effectsSha = "b".repeat(64);
+  const futureDeadline = new Date(Date.now() + 3600_000).toISOString();
+  const baseJobRow = {
+    id: jobId, project_id: projectId, canvas_id: "canvas-1", type: "test", status: "waiting_human",
+    agent_snapshot_json: snapshot, started_at: new Date(), timeout_sec: 3600, lease_expires_at: null,
+  };
+  let recoveryState: Parameters<typeof app.maybeTriggerHub>[2] extends { completionRecovery?: infer S } ? NonNullable<S> : never;
+
+  const fakeTx = Object.assign(
+    async (strings: TemplateStringsArray) => {
+      const q = strings.join("?").replace(/\s+/g, " ").trim();
+      if (q.includes("FROM canvases")) {
+        return [{ status: "active", project_id: projectId, target_json: { network_policy: { allow_egress: false } } }];
+      }
+      if (q.startsWith("SELECT * FROM jobs WHERE id=")) return [baseJobRow];
+      if (q.startsWith("SELECT id FROM job_attempts WHERE job_id=")) return [{ id: attemptId }];
+      if (q.startsWith("SELECT payload_json,job_seq FROM events")) return [{ job_seq: 1, payload_json: recoveryState }];
+      if (q.startsWith("SELECT count(*)::int AS count FROM events")) return [{ count: 0 }];
+      if (q.includes("kind'='handoff'")) return [{ job_seq: 5 }];
+      if (q.startsWith("SELECT id FROM jobs WHERE id=") && q.includes("execution_deadline_at")) return [{ id: jobId }];
+      if (q.startsWith("SELECT event_id FROM events WHERE job_id=")) return [];
+      if (q.startsWith("SELECT status,cancel_requested FROM job_attempts")) return [{ status: "active", cancel_requested: false }];
+      if (q.includes("AS completion_blocking_unknown")) {
+        return [{ unknown: 1, completion_blocking_unknown: 1, pending: 0, inflight_gateway_pending: 0, accepted: 0, effects_sha256: effectsSha }];
+      }
+      if (q.includes("budget_owner_job_id")) return [{ id: jobId, budget_owner_job_id: null }];
+      if (q.includes("clock_timestamp() AS observed_at")) return [{ observed_at: new Date(), deadline: new Date(futureDeadline) }];
+      if (q.includes("FROM finding_verification_rounds") && q.includes("verify_job_id IS NULL")) {
+        // 模拟画布上存在 pending、verify_job_id IS NULL、eligibility='waiting_evidence' 的被动轮次
+        return [{ "?column?": 1 }];
+      }
+      if (q.includes("COUNT(*)::int AS count FROM jobs")) return [{ count: 0 }];
+      return [];
+    },
+    { json: (v: unknown) => v },
+  ) as unknown as HubOrchestrationTransaction;
+
+  const evidence = await readCompletionRecoveryEvidence(fakeTx as never, baseJobRow as never, attemptId);
+  recoveryState = {
+    v: 1,
+    authority: "scheduler",
+    subtype: "completion_recovery",
+    kind: "state",
+    recovery_ref: recoveryRef,
+    target_job_id: jobId,
+    target_attempt_id: attemptId,
+    project_id: projectId,
+    canvas_id: "canvas-1",
+    snapshot_sha256: snapSha,
+    recovery_revision: 1,
+    evidence_sha256: evidence.sha256,
+    status: "needed",
+    code: "COMPLETION_EFFECT_UNKNOWN",
+    receipt_ref: receiptRef,
+    first_observed_at: "2026-12-23T00:00:00.000Z",
+    deadline: futureDeadline,
+    wake_limit: 3,
+    wakes_used: 0,
+    blocking: { unknown: 1, pending: 0 },
+    effects: [],
+    truncated: false,
+    remaining: 0,
+  };
+
+  const app = createHubOrchestrationApplication(fakeTx, {
+    rulesForProject: async () => ({
+      minVerifySeverity: "high",
+      auditTimeoutSec: 60,
+      hubEnabled: true,
+      maxHubRounds: 3,
+    }),
+    lockCanvasForConvergence: async () => true,
+    readCanvasConvergence: async () => ({ hub_paused: false, auto_stopped: false }),
+    patchCanvasConvergence: async () => {
+      patchedConvergence += 1;
+      throw new Error("completionRecovery 唤醒绝不得调用 stopHubForUnclosedVerify / patchCanvasConvergence");
+    },
+    careSeverities: () => ["critical", "high"],
+    resolveAgentSnapshotForJob: async () => {
+      reachedSnapshotResolution = true;
+      throw continued;
+    },
+    recordJobSharedAssets: async () => {},
+    fixedPriorityForJob: () => 500,
+    insertEdgeIfAbsent: async () => undefined,
+    settleCanvasFindingsAtGuardrail: async () => undefined,
+    evaluateAnalysisCompleteGate: async () => ({ ok: false, blockers: [] }),
+    hasSucceededRoleWork: async () => false,
+    maybeDispatchReport: async () => undefined,
+    settleStalledFinding: async () => true,
+  });
+
+  await assert.rejects(
+    app.maybeTriggerHub(
+      fakeTx,
+      { id: jobId, project_id: projectId, canvas_id: "canvas-1", type: "test" },
+      {
+        completionRecovery: recoveryState,
+        trigger: { kind: "completion_recovery", recovery_refs: [] },
+      },
+    ),
+    (err) => err === continued,
+  );
+  assert.equal(patchedConvergence, 0);
+  assert.equal(reachedSnapshotResolution, true);
 });

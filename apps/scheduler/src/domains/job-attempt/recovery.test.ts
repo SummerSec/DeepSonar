@@ -251,7 +251,14 @@ test("#1749 pumpCompletionRecoveries 对平台移交等待态可唤醒且到达 
   const snapshot = { name: "audit", agent_cli: "pi" };
   const snapSha = controlInputDigest(snapshot);
   const recoveryRef = completionRecoveryIdentity(job, attempt);
-  const runPumpCase = async (opts: { handoff: boolean; deadline: string; wakesUsed?: number; humanSubjectType?: string }) => {
+  const runPumpCase = async (opts: {
+    handoff: boolean;
+    deadline: string;
+    wakesUsed?: number;
+    humanSubjectType?: string;
+    status?: "needed" | "stop_requested";
+    hubRows?: Array<{ id: string; status: string; trigger_kind: string | null }>;
+  }) => {
     let woken = 0;
     let stoppedReasons: string[] = [];
     let closedAppended = false;
@@ -259,11 +266,12 @@ test("#1749 pumpCompletionRecoveries 对平台移交等待态可唤醒且到达 
       v: 1, authority: "scheduler", subtype: "completion_recovery", kind: "state",
       recovery_ref: recoveryRef, target_job_id: job, target_attempt_id: attempt,
       project_id: project, canvas_id: "canvas-1749", snapshot_sha256: snapSha,
-      recovery_revision: 4, evidence_sha256: sha, status: "needed",
+      recovery_revision: 4, evidence_sha256: sha, status: opts.status ?? "needed",
       code: "COMPLETION_EFFECT_UNKNOWN", receipt_ref: project,
       first_observed_at: "2026-12-22T09:00:00.000Z", deadline: opts.deadline,
       wake_limit: 3, wakes_used: opts.wakesUsed ?? 0, blocking: { unknown: 1, pending: 0 },
       effects: [], truncated: false, remaining: 0,
+      ...(opts.status === "stop_requested" ? { stop_reason: "platform_recovery_stop" } : {}),
     };
     const tx = Object.assign(
       async (strings: TemplateStringsArray, ...values: unknown[]) => {
@@ -273,6 +281,15 @@ test("#1749 pumpCompletionRecoveries 对平台移交等待态可唤醒且到达 
         }
         if (q.startsWith("SELECT id FROM canvases")) return [{ id: "canvas-1749" }];
         if (q.startsWith("SELECT * FROM jobs")) {
+          const requestedId = String(values[0] ?? "");
+          const matchingHub = opts.hubRows?.find((h) => h.id === requestedId);
+          if (matchingHub) {
+            return [{
+              id: matchingHub.id, project_id: project, canvas_id: "canvas-1749",
+              type: "hub_reason", status: matchingHub.status,
+              payload_json: matchingHub.trigger_kind ? { trigger: { kind: matchingHub.trigger_kind } } : {},
+            }];
+          }
           return [{
             id: job, project_id: project, canvas_id: "canvas-1749", status: "waiting_human",
             agent_snapshot_json: snapshot, started_at: new Date(), timeout_sec: 3600, lease_expires_at: null,
@@ -302,7 +319,7 @@ test("#1749 pumpCompletionRecoveries 对平台移交等待态可唤醒且到达 
           return [{ status: "active", target_json: {}, convergence_json: {} }];
         }
         if (q.includes("AS blocked")) return [{ blocked: false }];
-        if (q.includes("type='hub_reason'")) return [];
+        if (q.includes("type='hub_reason'")) return opts.hubRows ?? [];
         if (q.includes("kind'='handoff'")) return opts.handoff ? [{ job_seq: 5 }] : [];
         if (q.includes("AND type='human'")) {
           return opts.humanSubjectType ? [{ payload_json: { subject: { type: opts.humanSubjectType } } }] : [];
@@ -351,6 +368,53 @@ test("#1749 pumpCompletionRecoveries 对平台移交等待态可唤醒且到达 
   const realHuman = await runPumpCase({ handoff: false, deadline: "2020-01-01T00:00:00.000Z", humanSubjectType: "finding" });
   assert.equal(realHuman.woken, 0);
   assert.deepEqual(realHuman.stoppedReasons, []);
+
+  // 5. #1771 移交等待态 + 同画布普通 pending Hub 排队：期限内不重复插第二个 Hub，到期/耗尽/stop_requested 必须按期止损
+  const ordinaryPendingHub = [{ id: "hub-ordinary-pending", status: "pending", trigger_kind: "manual_run_hub_now" }];
+  const liveWithOrdinaryHub = await runPumpCase({
+    handoff: true, deadline: new Date(Date.now() + 3600_000).toISOString(), wakesUsed: 0, hubRows: ordinaryPendingHub,
+  });
+  assert.equal(liveWithOrdinaryHub.woken, 0);
+  assert.deepEqual(liveWithOrdinaryHub.stoppedReasons, []);
+
+  const expiredWithOrdinaryHub = await runPumpCase({
+    handoff: true, deadline: "2020-01-01T00:00:00.000Z", wakesUsed: 0, hubRows: ordinaryPendingHub,
+  });
+  assert.equal(expiredWithOrdinaryHub.woken, 0);
+  assert.deepEqual(expiredWithOrdinaryHub.stoppedReasons, ["platform_recovery_deadline"]);
+  assert.equal(expiredWithOrdinaryHub.closedAppended, true);
+
+  const stopReqWithOrdinaryHub = await runPumpCase({
+    handoff: true, deadline: new Date(Date.now() + 3600_000).toISOString(), status: "stop_requested", hubRows: ordinaryPendingHub,
+  });
+  assert.deepEqual(stopReqWithOrdinaryHub.stoppedReasons, ["platform_recovery_stop"]);
+
+  // 6. #1771 有效未过期 pending 定向恢复 Hub（wakes_used=3）与已启动 running/waiting_human Hub 必须保留所有权，不提前止损
+  const activeDirectedPending = await runPumpCase({
+    handoff: true, deadline: new Date(Date.now() + 3600_000).toISOString(), wakesUsed: 3,
+    hubRows: [{ id: "hub-directed-pending", status: "pending", trigger_kind: "completion_recovery" }],
+  });
+  assert.equal(activeDirectedPending.woken, 0);
+  assert.deepEqual(activeDirectedPending.stoppedReasons, []);
+
+  for (const startedStatus of ["running", "waiting_human"] as const) {
+    const startedHubCase = await runPumpCase({
+      handoff: true, deadline: "2020-01-01T00:00:00.000Z", wakesUsed: 3,
+      hubRows: [
+        ...ordinaryPendingHub,
+        { id: `hub-${startedStatus}`, status: startedStatus, trigger_kind: "manual_run_hub_now" },
+      ],
+    });
+    assert.equal(startedHubCase.woken, 0);
+    assert.deepEqual(startedHubCase.stoppedReasons, [], `${startedStatus} Hub 必须继续保留所有权`);
+  }
+
+  // 7. #1771 真实人工等待 + 普通 pending Hub + 过期：绝不触发自动停止
+  const realHumanWithOrdinaryHub = await runPumpCase({
+    handoff: false, deadline: "2020-01-01T00:00:00.000Z", humanSubjectType: "finding", hubRows: ordinaryPendingHub,
+  });
+  assert.equal(realHumanWithOrdinaryHub.woken, 0);
+  assert.deepEqual(realHumanWithOrdinaryHub.stoppedReasons, []);
 });
 
 test("#1749 updateAttemptResource 与 beginEffect 保持 job_attempts.sandbox_id 与 state_json.sandbox_id 一致，未同步列会被 state_json 覆盖", async () => {

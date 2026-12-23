@@ -813,10 +813,13 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
         VALUES(${finding},${expired.projectId},${expired.jobId},${finding},'Verify waiting evidence','high','Missing independent evidence','{}')`;
       await sql`INSERT INTO finding_verification_rounds(finding_id,attempt,status,requirements_json)
         VALUES(${finding},1,'pending','{"eligibility":"waiting_evidence"}')`;
-      await pump(expired, stop); assert.equal(stops, 0, "Verify waiting_evidence without a Job retains its gate");
-      await sql`UPDATE finding_verification_rounds SET status='confirmed',final_outcome='confirmed' WHERE finding_id=${finding}`;
-      await pump(expired, stop); assert.equal(stops, 1);
+      // #1771: 无验证作业（verify_job_id IS NULL）的被动 waiting_evidence 轮次等待普通 Hub 补证，
+      // 不得阻断 completion_recovery 的有界到期止损，且该验证轮记录保持原样。
+      await pump(expired, stop); assert.equal(stops, 1, "passive waiting_evidence round without a verify_finding Job must not deadlock deadline stop");
       assert.equal((await recovery.readCompletionRecovery(sql, expired.jobId, expired.attemptId))?.status, "stop_requested");
+      const [roundAfterStop] = await sql`SELECT status,requirements_json->>'eligibility' AS eligibility FROM finding_verification_rounds WHERE finding_id=${finding}`;
+      assert.equal(roundAfterStop?.status, "pending");
+      assert.equal(roundAfterStop?.eligibility, "waiting_evidence");
       const bad = await setup(); await effect(bad); await observe(bad);
       const good = await setup(); await effect(good); await observe(good);
       await sql`UPDATE jobs SET agent_snapshot_json=agent_snapshot_json || '{"changed":true}' WHERE id=${bad.jobId}`;
@@ -1498,6 +1501,138 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
       }));
       await sql`UPDATE jobs SET status='failed' WHERE id=${exitedPeer}`;
       assert.equal(await queue(f2), false, "exited sibling Job pending gateway_model_request must block triggerCompletionRecovery");
+    });
+
+    await t.test("#1771 completion_recovery handoff breaks waiting_evidence and ordinary pending Hub deadlocks while keeping real human-wait and started-Hub gates", async () => {
+      const { handoffJobToCompletionRecoveryWait } = await import("./completion-recovery-handoff.js");
+      const { reapOnce } = await import("../../reaper.js");
+
+      // 1) 主死锁解除：画布存在多个 pending + verify_job_id IS NULL + eligibility='waiting_evidence' 验证轮，
+      // 目标 test job 因未知 shared_asset_deliver 移交到 handoff waiting_human 后：
+      // 恢复泵必须能唤醒定向恢复 Hub（且不误设 auto_stopped、不改写验证轮），Dispatcher 认领校验放行该定向恢复 Hub，
+      // 并在到达 deadline 时有界停止目标、未知效果保持 unknown。
+      const f1 = await setup();
+      await effect(f1, "shared_asset_deliver:1", "shared_asset_deliver", "unknown");
+      const state1 = await observe(f1);
+      const handed1 = await handoffJobToCompletionRecoveryWait(sql, {
+        jobId: f1.jobId,
+        attemptId: f1.attemptId,
+        errorMessage: "PLATFORM_COMPLETION_BLOCKED: shared_asset_deliver unknown",
+      });
+      assert.equal(handed1.handedOff, true);
+      await sql`UPDATE jobs SET lease_expires_at=NULL WHERE id=${f1.jobId}`;
+      const finding1 = randomUUID();
+      await sql`INSERT INTO findings(id,project_id,job_id,fingerprint,title,severity,summary,raw_json)
+        VALUES(${finding1},${f1.projectId},${f1.jobId},${finding1},'Waiting evidence finding','high','Needs verify rework','{}')`;
+      await sql`INSERT INTO finding_verification_rounds(finding_id,attempt,status,requirements_json)
+        VALUES(${finding1},1,'pending','{"eligibility":"waiting_evidence"}')`;
+
+      const pumped1 = await pump(f1);
+      assert.equal(pumped1.woken, 1, "handoff target with passive waiting_evidence rounds must wake directed recovery Hub");
+      const [canvasAfterWake] = await sql`SELECT target_json->'convergence' AS c FROM canvases WHERE id=${f1.canvasId}`;
+      assert.notEqual(canvasAfterWake?.c?.auto_stopped, true, "directed recovery wake must not trigger stopHubForUnclosedVerify");
+      const [roundStillPending] = await sql`SELECT status,verify_job_id FROM finding_verification_rounds WHERE finding_id=${finding1}`;
+      assert.equal(roundStillPending?.status, "pending");
+      assert.equal(roundStillPending?.verify_job_id, null);
+
+      const directedHub1 = await hubFor(f1);
+      assert.equal(
+        await recovery.pendingCompletionRecoveryClaimTarget(sql, directedHub1),
+        f1.jobId,
+        "directed recovery Hub must remain claimable despite passive waiting_evidence rounds",
+      );
+
+      // 到期后，reapOnce 必须退休过期的 pending 定向恢复 Hub 并将移交等待态有界停止为 failed（未知效果保持 unknown）。
+      await sql`UPDATE projects SET config_json='{"rules":{"hubEnabled":false}}' WHERE id=${f1.projectId}`;
+      const [root1] = await sql`SELECT id::text AS id FROM events WHERE job_id=${f1.jobId}
+        AND event_id=${recovery.completionRecoveryIdentity(f1.jobId, f1.attemptId)}`;
+      const clock1 = t.mock.method(Date, "now", () => Date.parse(state1.deadline) + 1);
+      try {
+        const reaped1 = await reapOnce(String(BigInt(root1.id) - 1n));
+        assert.equal(reaped1.recoveryStops, 1, "expired handoff target with waiting_evidence rounds must stop boundedly");
+      } finally {
+        clock1.mock.restore();
+      }
+      assert.equal((await readJob(f1.jobId)).status, "failed");
+      assert.equal((await readJob(f1.jobId)).error, "platform_recovery_deadline");
+      assert.equal((await readJob(String(directedHub1.id))).status, "cancelled");
+      assert.equal((await sql`SELECT status FROM job_attempt_effects WHERE attempt_id=${f1.attemptId} AND effect_id='shared_asset_deliver:1'`)[0].status, "unknown");
+      assert.equal((await recovery.readCompletionRecovery(sql, f1.jobId, f1.attemptId))?.status, "closed");
+
+      // 2) 叠加死锁解除：移交等待态 + 普通 pending Hub（如 manual_run_hub_now）排队。
+      // 期限内不重复插第二个 Hub、不取消普通 Hub；到期后目标有界停止、普通 Hub 仍保持 pending 可被调度。
+      const f2 = await setup();
+      await effect(f2, "shared_asset_deliver:2", "shared_asset_deliver", "unknown");
+      const state2 = await observe(f2);
+      assert.equal((await handoffJobToCompletionRecoveryWait(sql, {
+        jobId: f2.jobId,
+        attemptId: f2.attemptId,
+        errorMessage: "PLATFORM_COMPLETION_BLOCKED: ordinary pending hub fixture",
+      })).handedOff, true);
+      await sql`UPDATE jobs SET lease_expires_at=NULL WHERE id=${f2.jobId}`;
+      const ordinaryHubId = randomUUID();
+      await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,payload_json,agent_snapshot_json)
+        VALUES(${ordinaryHubId},${f2.projectId},${f2.canvasId},'hub_reason','pending',
+          '{"trigger":{"kind":"manual_run_hub_now"}}',${sql.json(hubSnapshot as never)})`;
+
+      // 期限内：既不重复唤醒第二个 Hub，也不取消普通 Hub
+      const livePump2 = await pump(f2);
+      assert.equal(livePump2.woken, 0);
+      assert.equal((await readJob(ordinaryHubId)).status, "pending");
+
+      // 对照：若该普通 Hub 已开始运行，即使过 deadline 也保留其所有权不停止目标
+      await sql`UPDATE jobs SET status='running' WHERE id=${ordinaryHubId}`;
+      let startedHubStops = 0;
+      const clockStarted = t.mock.method(Date, "now", () => Date.parse(state2.deadline) + 1);
+      try {
+        await pump(f2, async () => { startedHubStops += 1; return null; });
+        assert.equal(startedHubStops, 0, "started Hub must retain ownership even after deadline");
+      } finally {
+        clockStarted.mock.restore();
+      }
+      await sql`UPDATE jobs SET status='pending' WHERE id=${ordinaryHubId}`;
+
+      // 普通 Hub 仍处于未启动 pending 且目标过 deadline：reapOnce 按期停止目标，普通 Hub 保持 pending 不被取消
+      await sql`UPDATE projects SET config_json='{"rules":{"hubEnabled":false}}' WHERE id=${f2.projectId}`;
+      const [root2] = await sql`SELECT id::text AS id FROM events WHERE job_id=${f2.jobId}
+        AND event_id=${recovery.completionRecoveryIdentity(f2.jobId, f2.attemptId)}`;
+      const clock2 = t.mock.method(Date, "now", () => Date.parse(state2.deadline) + 1);
+      try {
+        const reaped2 = await reapOnce(String(BigInt(root2.id) - 1n));
+        assert.equal(reaped2.recoveryStops, 1, "expired handoff target with ordinary pending Hub must stop boundedly");
+      } finally {
+        clock2.mock.restore();
+      }
+      assert.equal((await readJob(f2.jobId)).status, "failed");
+      assert.equal((await readJob(f2.jobId)).error, "platform_recovery_deadline");
+      assert.equal((await readJob(ordinaryHubId)).status, "pending", "ordinary pending Hub must stay pending and unblock after target stops");
+      assert.equal((await sql`SELECT status FROM job_attempt_effects WHERE attempt_id=${f2.attemptId} AND effect_id='shared_asset_deliver:2'`)[0].status, "unknown");
+
+      // 3) 安全红线反例：同画布另有真实人工等待 Job B 时，不得唤醒定向恢复 Hub，也不得放行定向恢复 Hub 认领
+      const f3 = await setup();
+      await effect(f3, "shared_asset_deliver:3", "shared_asset_deliver", "unknown");
+      await observe(f3);
+      assert.equal((await handoffJobToCompletionRecoveryWait(sql, {
+        jobId: f3.jobId,
+        attemptId: f3.attemptId,
+        errorMessage: "PLATFORM_COMPLETION_BLOCKED: sibling human wait redline",
+      })).handedOff, true);
+      await sql`UPDATE jobs SET lease_expires_at=NULL WHERE id=${f3.jobId}`;
+      const humanSiblingId = randomUUID();
+      await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json)
+        VALUES(${humanSiblingId},${f3.projectId},${f3.canvasId},'audit','waiting_human','{}')`;
+      assert.equal(await queue(f3), false, "real waiting_human sibling must block directed recovery Hub wake");
+      // 即使提前已有 pending 定向恢复 Hub，在出现真实人工等待兄弟后认领校验也必须拒绝
+      await sql`UPDATE jobs SET status='succeeded' WHERE id=${humanSiblingId}`;
+      assert.equal(await queue(f3), true);
+      const pendingDirected3 = await hubFor(f3);
+      assert.equal(await recovery.pendingCompletionRecoveryClaimTarget(sql, pendingDirected3), f3.jobId);
+      await sql`UPDATE jobs SET status='waiting_human' WHERE id=${humanSiblingId}`;
+      assert.equal(
+        await recovery.pendingCompletionRecoveryClaimTarget(sql, pendingDirected3),
+        null,
+        "real waiting_human sibling must block directed recovery Hub claim",
+      );
     });
   } finally {
     // Every failure path (including CREATE/import/migrate/assertion failures) releases all acquired handles.
