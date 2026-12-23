@@ -19,6 +19,7 @@ import {
   buildCapabilitiesProjection,
   buildPlatformOpenApiDocument,
   getPlatformOperation,
+  parseCapabilitiesView,
   type PlatformOperationDefinition,
 } from "./operations.js";
 import {
@@ -478,6 +479,10 @@ export function registerPlatformControlRoutes(
   const sendCapabilities = async (req: FastifyRequest, reply: FastifyReply) => {
     const principal = await authenticateRequest(req as CapabilityRequest, reply);
     if (!principal) return;
+    const view = parseCapabilitiesView(req.query);
+    if (!view) {
+      return sendError(reply, 400, "INVALID_CAPABILITIES_VIEW", "Capabilities view must be 'full' or 'compact'");
+    }
     return reply.header("cache-control", "no-store").send(buildCapabilitiesProjection({
       jobId: principal.jobId,
       jobType: principal.jobType,
@@ -485,6 +490,7 @@ export function registerPlatformControlRoutes(
       canvasId: principal.canvasId,
       expiresAt: principal.expiresAt,
       operationIds: principal.operationIds,
+      view,
     }));
   };
 

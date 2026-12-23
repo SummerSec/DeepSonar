@@ -18,6 +18,7 @@ import {
   buildCapabilitiesProjection,
   buildPlatformOpenApiDocument,
   getPlatformOperation,
+  parseCapabilitiesView,
   PLATFORM_CONTROL_ROUTE_PATHS,
   PLATFORM_OPERATION_IDS,
 } from "./operations.js";
@@ -934,4 +935,70 @@ test("#1774 全部 44 个 Agent 控制面 operation 与发现/错误接口都返
   assert.equal("note" in original, false);
   assert.equal((attached as Record<string, unknown>).note, "继续任务");
   assert.equal(attachAgentResponseNote({ accepted: true, note: "已有说明" }, "不应覆盖").note, "已有说明");
+});
+
+test("A-T1: capabilities projection supports compact index view while preserving full default contract", () => {
+  assert.equal(parseCapabilitiesView(undefined), "full");
+  assert.equal(parseCapabilitiesView({}), "full");
+  assert.equal(parseCapabilitiesView({ view: "full" }), "full");
+  assert.equal(parseCapabilitiesView({ view: "compact" }), "compact");
+  assert.equal(parseCapabilitiesView({ compact: "true" }), "compact");
+  assert.equal(parseCapabilitiesView({ compact: "1" }), "compact");
+  assert.equal(parseCapabilitiesView({ compact: "false" }), "full");
+  assert.equal(parseCapabilitiesView({ view: "invalid" }), null);
+  assert.equal(parseCapabilitiesView({ compact: "maybe" }), null);
+
+  const opIds = ["graph_query", "emit_fact", "emit_finding", "submit_hub_decision", "mark_job_done"];
+  const full = buildCapabilitiesProjection({
+    jobId: "00000000-0000-4000-8000-000000000001",
+    jobType: "hub_reason",
+    projectId: "00000000-0000-4000-8000-000000000002",
+    canvasId: "00000000-0000-4000-8000-000000000003",
+    expiresAt: new Date("2030-01-01T00:00:00.000Z"),
+    operationIds: opIds,
+  });
+  const compact = buildCapabilitiesProjection({
+    jobId: "00000000-0000-4000-8000-000000000001",
+    jobType: "hub_reason",
+    projectId: "00000000-0000-4000-8000-000000000002",
+    canvasId: "00000000-0000-4000-8000-000000000003",
+    expiresAt: new Date("2030-01-01T00:00:00.000Z"),
+    operationIds: opIds,
+    view: "compact",
+  });
+
+  assert.equal(full.view, "full");
+  assert.equal(compact.view, "compact");
+  assert.deepEqual(compact.operation_ids, full.operation_ids);
+  assert.equal(compact.operations.length, full.operations.length);
+  for (const op of compact.operations) {
+    assert.equal("input_schema" in op, false, "compact view must omit inline input_schema");
+    assert.equal("description" in op, false, "compact view must omit long description");
+    assert.ok(Array.isArray(op.required_fields));
+    assert.ok(op.input_schema_url.includes(`/operations/${op.operation_id}`));
+    assert.ok(op.invoke_url.includes(`/operations/${op.operation_id}`));
+  }
+  const doneCompact = compact.operations.find((op) => op.operation_id === "mark_job_done");
+  assert.ok(doneCompact?.required_fields.includes("summary"));
+
+  // verify 角色的 compact 视图同样反映 verdict 必填字段
+  const verifyCompact = buildCapabilitiesProjection({
+    jobId: "00000000-0000-4000-8000-000000000009",
+    jobType: "verify_finding",
+    projectId: "00000000-0000-4000-8000-000000000002",
+    canvasId: "00000000-0000-4000-8000-000000000003",
+    expiresAt: new Date("2030-01-01T00:00:00.000Z"),
+    operationIds: ["mark_job_done"],
+    view: "compact",
+  });
+  assert.ok(verifyCompact.operations[0]?.required_fields.includes("verdict"));
+
+  // 体积显著下降（精简索引应至少压缩 60%）
+  const fullBytes = Buffer.byteLength(JSON.stringify(full), "utf8");
+  const compactBytes = Buffer.byteLength(JSON.stringify(compact), "utf8");
+  assert.ok(
+    compactBytes < fullBytes * 0.4,
+    `compact capabilities (${compactBytes}B) should be <40% of full (${fullBytes}B)`,
+  );
+  assert.match(compact.note, /input_schema_url/);
 });

@@ -34,6 +34,7 @@ import {
   SharedAssetInputValidationError,
 } from "../shared-assets/job-selection.js";
 import { taskContractPreflight } from "../../task-contract-preflight.js";
+import { composeStablePrompt, stableJsonStringify } from "../../prompt-prefix-stability.js";
 import {
   computeAllowedDispatchCount,
   detectDuplicateProposedTasks,
@@ -90,31 +91,37 @@ function readFrozenDispatcherContext(
 export const GOAL_DISPATCHER_RESULT_CONTRACT =
   "先通读项目目标与确定性项目状态摘要，严格二选一：若存在尚未覆盖、互不重复且可独立推进的工作，调用一次 propose_next_tasks（任务数不超过 allowed_dispatch_count，不得重复已有活跃/等待/暂停/定时任务，不得重启暂停或定时任务）；若本轮目标已达成、全部剩余工作都在等待人工或缺少必要前置输入，调用一次 enter_idle_sleep。决策被接受后再调用 mark_job_done 提交简短摘要。遇到可修正拒绝按 RepairFeedback 修正后重提；只在文本里写建议不等于提交。";
 
-export function buildGoalDispatcherInitialInput(payload: Record<string, unknown>): string {
+export function buildGoalDispatcherPromptParts(payload: Record<string, unknown>): {
+  staticPrefix: string[];
+  dynamicSuffix: string[];
+} {
   const goalText = typeof payload.goal_text === "string" ? payload.goal_text : "（未提供项目目标）";
   const allowedDispatchCount = Math.max(1, Math.trunc(Number(payload.allowed_dispatch_count ?? 1)));
-  const summaryJson = JSON.stringify(payload.project_summary ?? {}, null, 2);
-  return `你是当前项目的只读目标自动补位调度角色（goal_dispatcher）。
-
-## 当前项目目标（第 ${payload.goal_round_number ?? 1} 轮 · 修订 v${payload.goal_revision ?? 1}）
-${goalText}
-
-## 本次唤醒上下文
-- 触发信号：${String(payload.trigger_signal ?? "project_idle")}
-- 本次最多可派发任务数量（allowed_dispatch_count）：${allowedDispatchCount}
-
-## 确定性项目只读状态摘要
-以下 JSON 由 Scheduler 从数据库实时组装，是项目现状的唯一权威输入：
-\`\`\`json
-${summaryJson}
-\`\`\`
-
-## 决策纪律
-1. 只能从「当前项目目标」和以上只读状态摘要出发做判断；禁止重启 \`paused\`、\`pausing\`、\`scheduled\` 或 \`archived\` 的画布，也禁止重复已有 \`running\` / \`reporting\` / \`waiting_human\` / \`paused\` / \`scheduled\` 任务的工作。
-2. 若存在明确未覆盖且可独立推进的新任务：调用一次 \`propose_next_tasks\`，任务数量必须在 \`1..${allowedDispatchCount}\` 之间，每项提供清晰的 \`title\`、自包含的 \`content\` 和非重复依据 \`dedupe_rationale\`。
+  const summaryJson = JSON.stringify(
+    JSON.parse(stableJsonStringify(payload.project_summary ?? {})),
+    null,
+    2,
+  );
+  return {
+    staticPrefix: [
+      "你是当前项目的只读目标自动补位调度角色（goal_dispatcher）。",
+      `## 决策纪律
+1. 只能从「当前项目目标」和下方只读状态摘要出发做判断；禁止重启 \`paused\`、\`pausing\`、\`scheduled\` 或 \`archived\` 的画布，也禁止重复已有 \`running\` / \`reporting\` / \`waiting_human\` / \`paused\` / \`scheduled\` 任务的工作。
+2. 若存在明确未覆盖且可独立推进的新任务：调用一次 \`propose_next_tasks\`，任务数量不得超过本轮 \`allowed_dispatch_count\`，每项提供清晰的 \`title\`、自包含的 \`content\` 和非重复依据 \`dedupe_rationale\`。
 3. 若本轮目标已被已完成任务与已确认发现充分达成：调用 \`enter_idle_sleep\`，\`reason_code="goal_achieved"\`。
 4. 若当前全部剩余推进都依赖未回复的人工请求或缺少前置输入：调用 \`enter_idle_sleep\`，\`reason_code="waiting_human"\` 或 \`"insufficient_inputs"\`。
-5. 完成上述二选一调用后，再调用 \`mark_job_done\` 结束本轮。`;
+5. 完成上述二选一调用后，再调用 \`mark_job_done\` 结束本轮。`,
+      `## 当前项目目标（第 ${payload.goal_round_number ?? 1} 轮 · 修订 v${payload.goal_revision ?? 1}）\n${goalText}`,
+    ],
+    dynamicSuffix: [
+      `## 本次唤醒上下文\n- 触发信号：${String(payload.trigger_signal ?? "project_idle")}\n- 本次最多可派发任务数量（allowed_dispatch_count）：${allowedDispatchCount}`,
+      `## 确定性项目只读状态摘要\n以下 JSON 由 Scheduler 从数据库实时组装，是项目现状的唯一权威输入：\n\`\`\`json\n${summaryJson}\n\`\`\``,
+    ],
+  };
+}
+
+export function buildGoalDispatcherInitialInput(payload: Record<string, unknown>): string {
+  return composeStablePrompt(buildGoalDispatcherPromptParts(payload)).prompt;
 }
 
 export async function executeAgentGoalAutopilotOp(input: {
