@@ -6,7 +6,7 @@ import {
 import { lockQuota, registerPreparedBlob, withPreparedBlob, type QuotaScope } from "./upload-storage.js";
 import { config } from "../../config.js";
 import { sql } from "../../db.js";
-import { emitSharedAssetVersionPublishedInTx } from "../delivery-automation/events.js";
+import { notifyProjectGoalAutopilotInTx } from "../project-goal-autopilot/store.js";
 import { SHARED_ASSETS_READONLY_ROOT } from "./catalog.js";
 import type {
   AssetFacet,
@@ -269,10 +269,9 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
         content_type: contentType, origin: input.origin, created_by: input.actor,
         created_by_job_id: input.jobId ?? null,
       })} RETURNING *`;
-      await emitSharedAssetVersionPublishedInTx(tx as unknown as typeof sql, {
+      await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {
         projectId: (asset.project_id as string | null) ?? input.projectId ?? null,
-        assetId: String(asset.id), logicalKey: key, version,
-        origin: input.origin, actor: input.actor, jobId: input.jobId ?? null,
+        signal: "asset_published",
       });
       const classification = await saveClassification(tx, createdVersion.id, { observed }, classificationDetail(undefined));
       deferred = classification.pending;
@@ -360,6 +359,9 @@ export async function listSharedAssets(input: AssetListQuery & {
   ) AS parts),'{}'::jsonb)`;
   const unknown = input.unclassified
     ? sql`AND COALESCE(jsonb_array_length(c.effective_json -> ${input.unclassified}::text),0)=0` : sql``;
+  const searchCond = pattern
+    ? sql`AND (a.logical_key ILIKE ${pattern} OR a.labels_json::text ILIKE ${pattern})`
+    : sql``;
   // 一次查询固定授权范围、计数和本页。每份文件只落入一个组，分页为空也返回计数。
   const rows = await sql`
     WITH scoped AS (
@@ -374,7 +376,7 @@ export async function listSharedAssets(input: AssetListQuery & {
       JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version
       LEFT JOIN shared_asset_version_classifications c ON c.version_id=v.id
       WHERE ${owner} AND a.status='active'
-        AND (${pattern}::text IS NULL OR a.logical_key ILIKE ${pattern} OR a.labels_json::text ILIKE ${pattern})
+        ${searchCond}
         ${unknown}
     ), grouped AS (
       -- 总数与三个维度分别分组。每个维度的相同数组只展开一次，按文件数累加。
@@ -391,25 +393,25 @@ export async function listSharedAssets(input: AssetListQuery & {
       SELECT id, version_id, created_at, row_number() OVER (ORDER BY created_at DESC,id DESC) AS ordinal
       FROM scoped WHERE bucket=${input.match ?? "exact"}
     ), page AS (
-      -- 修订覆盖整组有序版本。用同一顺序选出本页，避免深页再排序一次。
-      SELECT encode(sha256(coalesce(string_agg(uuid_send(version_id), ''::bytea ORDER BY created_at DESC,id DESC),
+      -- 修订覆盖整组有序版本。复用 ranked 排序序位避免二次全集排序。
+      SELECT encode(sha256(coalesce(string_agg(uuid_send(version_id), ''::bytea ORDER BY ordinal),
           ''::bytea)), 'hex') AS result_revision,
-        array_agg(version_id) FILTER (WHERE ordinal BETWEEN ${offset + 1} AND ${offset + limit}) AS ids
+        array_agg(version_id ORDER BY ordinal) FILTER (WHERE ordinal BETWEEN ${offset + 1} AND ${offset + limit}) AS ids
       FROM ranked
     )
     -- 计数与修订只在首行返回。空页由左连接保留这一行。
-    SELECT CASE WHEN row_number() OVER (ORDER BY v.created_at DESC,a.id DESC)=1
+    SELECT CASE WHEN COALESCE(entry.pos, 1) = 1
       THEN to_jsonb(counts) || jsonb_build_object('result_revision',page.result_revision) END AS counts,
       a.*, v.id AS version_id, v.version, v.content_sha256, v.bytes, v.content_type,
       v.created_by_job_id, v.origin AS version_origin, v.created_at AS updated_at, c.revision AS classification_revision,
       c.effective_json, coalesce(c.rule_revision,0)<${ASSET_RULE_REVISION} AS pending,
       coalesce(c.corrections_json <> '{}'::jsonb,false) AS corrected
     FROM counts CROSS JOIN page
-    LEFT JOIN LATERAL unnest(page.ids) AS entry(version_id) ON true
+    LEFT JOIN LATERAL unnest(page.ids) WITH ORDINALITY AS entry(version_id, pos) ON true
     LEFT JOIN shared_asset_versions v ON v.id=entry.version_id
     LEFT JOIN shared_assets a ON a.id=v.asset_id
     LEFT JOIN shared_asset_version_classifications c ON c.version_id=v.id
-    ORDER BY v.created_at DESC,a.id DESC`;
+    ORDER BY entry.pos ASC NULLS FIRST`;
   const empty = effectiveSelection(unknownAsset(), {});
   // 修订只标识当前结果组内的有序版本，不含其他筛选的文件，也不参与写入校验。
   const { result_revision, ...counts } = rows[0]!.counts;
@@ -552,13 +554,9 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
         UPDATE shared_assets SET current_version=${nextVersion}, labels_json=${tx.json(nextLabels)}
         WHERE id=${existing.id}
         RETURNING *`;
-      await emitSharedAssetVersionPublishedInTx(tx as unknown as typeof sql, {
+      await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {
         projectId: (existing.project_id as string | null) ?? null,
-        assetId: String(existing.id),
-        logicalKey: String(existing.logical_key),
-        version: nextVersion,
-        origin: "human",
-        actor: input.actor,
+        signal: "asset_published",
       });
       const classification = await saveClassification(tx, createdVersion.id, { observed }, classificationDetail(undefined));
       deferred = classification.pending;

@@ -69,6 +69,7 @@ export function TaskListCard({
   const executionPausing = executionState === "pausing";
   const executionPaused = executionState === "paused";
   const isCompose = canvas.target_json?.kind === "compose";
+  const isGoalAutodispatch = canvas.trigger_source === "goal_autodispatch";
   const waitingHuman = canvas.last_job_status === "waiting_human";
   const hasCancellableJob = Boolean(
     !isArchived && canvas.last_job_id && canvas.last_job_status && ACTIVE_TASK_JOB_STATUSES.has(canvas.last_job_status),
@@ -128,6 +129,9 @@ export function TaskListCard({
               </span>
               {waitingHuman && (
                 <SemanticChip tone="warn" dot live compact value="待人工" />
+              )}
+              {isGoalAutodispatch && (
+                <SemanticChip tone="running" compact value="自动补位" />
               )}
               {isCompose && (
                 <SemanticChip

@@ -80,13 +80,13 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 非 Finding 交付与执行观察的实现边界见[任务执行结果评审](../TASK_RESULT_REVIEW.md)：通过既有 Fact Artifact 表达 delivery/negative_result/blocked/not_executed，声明种类与判据满足分离；工程任务不得被迫生成漏洞 Finding，阻塞和未执行不计成果。该扩展已接严格声明、恰好一个 Finding/Fact subject 的评审请求、宿主来源绑定和报告投影；失败 Job 的声明仍可显示缺口，不贡献正向成果。来源/评审/报告共享[证据预算](../../apps/scheduler/src/domains/plan-protocol/criterion-evidence.ts)，超限 fail closed；实际验收见 PR，不自动改变 #775 的完成 authority。
 
-### FR-TASK-009 服务端交付自动化触发规则与只读基线交付摘要
+### FR-TASK-009 单项目目标驱动自动补位与只读基线交付摘要
 
-- **规范要求**：系统必须在服务端支持周期（Cron + IANA 时区 + misfire 宽限窗口不补发历史槽位）与事件（共享资产版本发布、任务收敛/阻塞）两类确定性触发规则，经 PostgreSQL 持久事件盒、`pg_notify('deepsonar_automation')` 与低频补扫驱动。外部前置探测与模板实时重验（目标授权、角色快照、已准入镜像摘要、项目配额）必须在数据库事务外完成；触发回执、去重占位、画布与入口 `hub_reason` Job 必须在同一 PostgreSQL 事务内原子提交，任一失败全事务回滚且不留孤立画布。规则必须默认阻止自动任务级联触发并阻断循环与预算超限；缺材料跳过不得占用后续就绪建单资格；人工显式放行重跑必须保留历史回执不可变。只读交付摘要必须将材料版本核对（区分符合基线、版本不符、对象不符、历史无版本未核实与基线未声明未核实，不以目录最新版代填）与独立交付判据（区分已验收、证据不足、不满足、待人工决定、进行中）正交分离，聚合共同平台阻塞并在平台恢复后区分已恢复推进与仍受阻任务，严格遵守 `project-scope.ts` 权限隔离且零写操作。
-- **决策来源**：#1689 事件与周期驱动的项目交付自动化（Phase 1 与 Phase 2 收敛共识）；不新增大模型管家、跨项目调度器、Project Hub 或独立 RBAC。
-- **实现状态**：as-built（Phase 1 与 Phase 2 已接线）；Phase 3 跨任务语义对照实验与 Phase 4 独立 RBAC 跨项目撤权留作后续。
-- **代码入口**：[交付契约](../../packages/shared-types/src/task-contract.ts)、[自动化契约](../../packages/shared-types/src/delivery-automation.ts)、[交付自动化域](../../apps/scheduler/src/domains/delivery-automation/)、[专题文档](../DELIVERY_AUTOMATION.md)、[前端核对与规则面板](../../apps/web/src/components/delivery-automation/)。
-- **验证证据**：`pnpm ci:unit:delivery-automation`、`pnpm ci:integration:delivery-automation`、`pnpm ci:unit:web-facts`、`pnpm ci:unit:scheduler-characterization`、`pnpm ci:unit:docs-freshness`。
+- **规范要求**：系统必须在单项目边界内支持目标驱动的自动任务补位（零手工 Cron/事件规则表单）：用户设定或修改项目目标后默认开启自动推进并可在目标编辑交互内联配置任务数量（运行时受项目剩余空闲并发槽位封顶）；任务完成、失败、空闲、单任务 `waiting_human`、人工回复、共享资产发布、目标更新及平台恢复经 `pg_notify('deepsonar_goal_autopilot')` 与低频补扫唤醒内核评估器。`waiting_human` 与 `#1759` 无开放 `human_requests` 的单任务恢复等待均不占并发槽位，且后者不向用户展示虚假人工处理入口；`paused`、`pausing`、`scheduled`、`archived` 画布绝不自动重启。平台阻塞熔断、状态指纹休眠去重与连续无进展停机必须零 LLM 执行；需规划下一步任务时仅通过只读受治理系统 Job（`goal_dispatcher`）与 Job-scoped Control API（`propose_next_tasks` / `enter_idle_sleep`）提案，并在 `project_goal_rounds` 行锁事务内复核轮次状态、开关与精确目标修订号，旧修订提案新增 `0` 个画布且不覆写新目标状态。保留的只读交付摘要（#1689 Phase 2）必须将材料版本核对与独立交付判据正交分离，聚合共同平台阻塞并严格遵守 `project-scope.ts` 权限隔离且零写操作。
+- **决策来源**：[ADR-0034](adr/0034-project-goal-autodispatch.md)（优化人的注意力，替代 `#1689` Phase 1 手工规则并保留 Phase 2 只读基线摘要）；不引入跨项目大模型调度器或独立 RBAC。
+- **实现状态**：as-built（单项目目标自动补位、前端项目目标条与 Phase 2 只读交付摘要已接线，schema v99）；独立 RBAC 跨项目撤权留作后续。
+- **代码入口**：[项目目标契约](../../packages/shared-types/src/project-goal-autopilot.ts)、[交付契约](../../packages/shared-types/src/delivery-automation.ts)、[目标自动补位域](../../apps/scheduler/src/domains/project-goal-autopilot/)、[交付摘要域](../../apps/scheduler/src/domains/delivery-automation/)、[专题文档](../DELIVERY_AUTOMATION.md)、[前端项目目标条](../../apps/web/src/components/goal-autopilot/)、[前端只读交付摘要](../../apps/web/src/components/delivery-automation/)。
+- **验证证据**：`pnpm ci:unit:delivery-automation`、`pnpm ci:integration:delivery-automation`、`pnpm ci:unit:authz`、`pnpm ci:unit:web-facts`、`pnpm ci:unit:docs-freshness`。
 
 ### FR-HUB-001 Scheduler 派生 Hub Job
 
@@ -214,7 +214,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 - **决策来源**：未知效果是事实状态，不是普通 transient error；猜测重放可能重复创建资源或修改目标。
 - **实现状态**：as-built；`effect_pending`/`unknown` 与 `replay_policy=never` 被单独处理并进入清理/对账路径。#899 允许对非 active 历史效果提供受审计单条人工证据，CLI 单条成功与全局残留分开，未核验计数不报零；#1002 P1-9 在同一结清内核新增 admin/项目归属限定 Management 单条入口，精确重试与活动/排队/覆盖拒绝；不扩大重放、恢复预算或维护权限。
 
-  #1036 A/D 新增两条 admin-only 只读投影（[等待分类](../../apps/scheduler/src/domains/job-control/recovery-diagnostics.ts)与[恢复诊断路由](../../apps/scheduler/src/domains/job-control/recovery-diagnostics-routes.ts)）：把历史等待按内核事实分类（未知效果／平台死路／业务决定／授权等待／无信号），并列出单 Job 未结清效果与既有动作入口；
+  #1036 A/D 新增两条 admin-only 只读投影（[等待分类](../../apps/scheduler/src/domains/job-control/recovery-diagnostics.ts)与[恢复诊断路由](../../apps/scheduler/src/domains/job-control/recovery-diagnostics-routes.ts)）：把历史等待按内核事实分类（未知效果／已确认平台死路／模型修正耗尽／原因未确认的修正耗尽／业务决定／授权等待／无信号；#1752 明确回执身份核对不等于平台死路归因已确认，按受控 `error_code` 白名单与最新 Attempt 平台恢复失败事实区分平台阻塞、模型可修正与历史缺码/混合耗尽），并列出单 Job 未结清效果与既有动作入口；
 
   投影不改变结清/恢复 gate，不以无信号等待启动恢复。#1012 正常人工等待的 pending agent_run 仅在宿主已确认原 sandbox 消失且同一活动 Attempt/持久 human 事件仍匹配时，先原子撤销旧运行 grants 再结清；等待标签或中断状态不是退出证明，unknown/清理失败/取消与其他效果仍闭锁。
 - **代码入口**：[Attempt 应用](../../apps/scheduler/src/domains/job-attempt/application.ts)、[reconcile](../../apps/scheduler/src/reconcile.ts)、[Effect schema](../../database/schema.sql)、[工作台重试投影](../../apps/web/src)。

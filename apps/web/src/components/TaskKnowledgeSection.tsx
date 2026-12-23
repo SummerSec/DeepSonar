@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "../auth";
+import { useInfiniteScrollTrigger } from "../hooks/useInfiniteScrollTrigger";
 import { canAccessAnyScope } from "../permissions";
 import { SearchableSelect } from "../SearchableSelect";
 import { UndoBar } from "./interactions/UndoBar";
@@ -21,6 +22,27 @@ const RELATION_LABEL: Record<string, string> = {
   used: "本轮使用",
 };
 
+function isAbortError(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && (error as { name?: string }).name === "AbortError");
+}
+
+function mergeTaskKnowledgeItems(
+  current: readonly TaskKnowledgeItem[],
+  incoming: readonly TaskKnowledgeItem[],
+): TaskKnowledgeItem[] {
+  const keyOf = (row: TaskKnowledgeItem) => `${row.id}:${row.pinned_version_id}`;
+  const seen = new Set(current.map(keyOf));
+  const merged = [...current];
+  for (const row of incoming) {
+    const key = keyOf(row);
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(row);
+    }
+  }
+  return merged;
+}
+
 /**
  * #1609 P2-8 / #1257：任务视角关联知识分区（嵌入任务报告页，不增加第 9 个顶层 Tab）。
  *
@@ -34,11 +56,26 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
   const canWrite = canAccessAnyScope(me, ["projects:write"]) && me?.actor?.role !== "viewer";
 
   const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [kind, setKind] = useState("");
   const [items, setItems] = useState<TaskKnowledgeItem[]>([]);
+  const [nextOffset, setNextOffset] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
+  const listEpochRef = useRef(0);
+  const loadMoreControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (query === "") {
+      setDebouncedQuery("");
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedQuery(query), 220);
+    return () => window.clearTimeout(timer);
+  }, [query]);
 
   const [selected, setSelected] = useState<TaskKnowledgeItem | null>(null);
   const [pinnedVersion, setPinnedVersion] = useState<KnowledgeVersionDetail | null>(null);
@@ -76,13 +113,25 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
 
   useEffect(() => {
     if (!canRead || !canvasId) return;
+    const controller = new AbortController();
     let active = true;
+    loadMoreControllerRef.current?.abort();
+    loadMoreControllerRef.current = null;
+    const epoch = listEpochRef.current + 1;
+    listEpochRef.current = epoch;
     setLoading(true);
+    setLoadingMore(false);
     setError(null);
-    projectKnowledgeApi.listCanvas(canvasId, { query: query || undefined, kind: kind || undefined, limit: 20, offset: 0 })
+    setLoadMoreError(null);
+    projectKnowledgeApi.listCanvas(
+      canvasId,
+      { query: debouncedQuery || undefined, kind: kind || undefined, limit: 20, offset: 0 },
+      controller.signal,
+    )
       .then((res) => {
-        if (!active) return;
+        if (!active || controller.signal.aborted || listEpochRef.current !== epoch) return;
         setItems(res.items);
+        setNextOffset(res.next_offset);
         setLoading(false);
         setSelected((current) => {
           if (!current) return null;
@@ -90,12 +139,48 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
         });
       })
       .catch((err) => {
-        if (!active) return;
+        if (!active || controller.signal.aborted || isAbortError(err) || listEpochRef.current !== epoch) return;
         setError(formatKnowledgeError(err));
         setLoading(false);
       });
-    return () => { active = false; };
-  }, [canRead, canvasId, query, kind, refresh]);
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [canRead, canvasId, debouncedQuery, kind, refresh]);
+
+  const loadMore = useCallback(() => {
+    if (!canRead || !canvasId || nextOffset === null || loading || loadingMore) return;
+    const epoch = listEpochRef.current;
+    loadMoreControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadMoreControllerRef.current = controller;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    projectKnowledgeApi.listCanvas(
+      canvasId,
+      { query: debouncedQuery || undefined, kind: kind || undefined, limit: 20, offset: nextOffset },
+      controller.signal,
+    )
+      .then((res) => {
+        if (controller.signal.aborted || listEpochRef.current !== epoch) return;
+        setItems((current) => mergeTaskKnowledgeItems(current, res.items));
+        setNextOffset(res.items.length > 0 ? res.next_offset : null);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err) || listEpochRef.current !== epoch) return;
+        setLoadMoreError(formatKnowledgeError(err));
+      })
+      .finally(() => {
+        if (loadMoreControllerRef.current === controller) loadMoreControllerRef.current = null;
+        if (!controller.signal.aborted && listEpochRef.current === epoch) setLoadingMore(false);
+      });
+  }, [canRead, canvasId, debouncedQuery, kind, loading, loadingMore, nextOffset]);
+
+  const loadMoreSentinelRef = useInfiniteScrollTrigger({
+    enabled: Boolean(nextOffset !== null && !loading && !loadingMore && !loadMoreError),
+    onLoadMore: loadMore,
+  });
 
   useEffect(() => {
     if (!canRead || !selected) {
@@ -104,23 +189,29 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
       setActiveVersion(null);
       return;
     }
+    const controller = new AbortController();
     let active = true;
     setDetailLoading(true);
     setDetailError(null);
     Promise.all([
-      projectKnowledgeApi.version(selected.project_id, selected.id, selected.pinned_version_id),
-      projectKnowledgeApi.detail(selected.project_id, selected.id),
+      projectKnowledgeApi.version(selected.project_id, selected.id, selected.pinned_version_id, controller.signal),
+      projectKnowledgeApi.detail(selected.project_id, selected.id, controller.signal),
     ])
       .then(async ([pinned, itemDetail]) => {
-        if (!active) return;
+        if (!active || controller.signal.aborted) return;
         setPinnedVersion(pinned);
         setDetail(itemDetail);
         if (itemDetail.active_version_id && itemDetail.active_version_id !== selected.pinned_version_id) {
           try {
-            const currentVer = await projectKnowledgeApi.version(selected.project_id, selected.id, itemDetail.active_version_id);
-            if (active) setActiveVersion(currentVer);
+            const currentVer = await projectKnowledgeApi.version(
+              selected.project_id,
+              selected.id,
+              itemDetail.active_version_id,
+              controller.signal,
+            );
+            if (active && !controller.signal.aborted) setActiveVersion(currentVer);
           } catch {
-            if (active) setActiveVersion(null);
+            if (active && !controller.signal.aborted) setActiveVersion(null);
           }
         } else {
           setActiveVersion(pinned);
@@ -128,11 +219,14 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
         setDetailLoading(false);
       })
       .catch((err) => {
-        if (!active) return;
+        if (!active || controller.signal.aborted || isAbortError(err)) return;
         setDetailError(formatKnowledgeError(err));
         setDetailLoading(false);
       });
-    return () => { active = false; };
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, [canRead, selected, refresh]);
 
   if (!canRead) return null;
@@ -365,6 +459,19 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
               </button>
             );
           })}
+        </div>
+      )}
+      {loadMoreError && (
+        <div role="alert" className="ds-inline-alert flex items-center justify-between gap-2">
+          <span>加载更多关联知识失败：{loadMoreError}</span>
+          <button type="button" className={button} onClick={loadMore}>重试</button>
+        </div>
+      )}
+      {nextOffset !== null && items.length > 0 && (
+        <div ref={loadMoreSentinelRef} data-infinite-sentinel="task-knowledge" className="flex justify-center">
+          <button type="button" className={button} disabled={loadingMore} onClick={loadMore}>
+            {loadingMore ? "加载中…" : `加载更多（已载 ${items.length} 条）`}
+          </button>
         </div>
       )}
 

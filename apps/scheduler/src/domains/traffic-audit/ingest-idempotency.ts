@@ -90,13 +90,6 @@ function parseMaybeJson(value: unknown): unknown {
   }
 }
 
-function readUnpersistedPayloadSha256(summaryJson: unknown): string | null {
-  const parsed = parseMaybeJson(summaryJson);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const raw = (parsed as Record<string, unknown>).unpersisted_payload_sha256;
-  return typeof raw === "string" && raw.length > 0 ? raw : null;
-}
-
 export function canonicalJson(value: unknown): string {
   if (value === null || value === undefined) return "null";
   if (Array.isArray(value)) {
@@ -161,31 +154,20 @@ export function compareExistingTrafficRecord(
   const existingStatus = String(existing.capture_status ?? "");
   const existingReason = normalizeNullableString(existing.visibility_reason);
   const existingSha = normalizeNullableString(existing.blob_sha256);
-  const existingUnpersistedSha = readUnpersistedPayloadSha256(existing.summary_json);
   const incomingSha = incoming.blobSha256;
 
   const exactPayloadMatch = existingSha === incomingSha
     && existingStatus === incoming.captureStatus
     && existingReason === incoming.visibilityReason;
 
-  // Retry resending the full record after the server truncated it on storage quota:
-  // only provable when the original payload digest persisted in summary_json matches exactly.
-  const isQuotaTruncatedRow = existingStatus === "truncated"
-    && (existingReason === "attempt_storage_quota_exceeded" || existingReason === "project_storage_quota_exceeded")
-    && existingSha === null;
-  const quotaTruncatedExactMatch = isQuotaTruncatedRow
-    && incomingSha !== null
-    && existingUnpersistedSha !== null
-    && existingUnpersistedSha === incomingSha;
-
   // Shipper fell back to a stripped metadata-only probe after the intact record already committed.
   // Body equality cannot be proven without the stripped payload, so report degraded_duplicate distinctly.
   const degradedFallbackProbe = incoming.captureStatus === "truncated"
     && incoming.visibilityReason === "ingest_payload_too_large"
     && incomingSha === null
-    && (existingStatus === "complete" || existingSha !== null || existingUnpersistedSha !== null);
+    && (existingStatus === "complete" || existingSha !== null);
 
-  if (exactPayloadMatch || quotaTruncatedExactMatch) {
+  if (exactPayloadMatch) {
     return mismatchedFields.length === 0
       ? { kind: "exact_duplicate" }
       : { kind: "conflict", mismatchedFields };
@@ -197,13 +179,9 @@ export function compareExistingTrafficRecord(
       : { kind: "conflict", mismatchedFields };
   }
 
-  if (isQuotaTruncatedRow && incomingSha !== null) {
-    mismatchedFields.push("payload_sha256");
-  } else {
-    if (existingSha !== incomingSha) mismatchedFields.push("blob_sha256");
-    if (existingStatus !== incoming.captureStatus) mismatchedFields.push("capture_status");
-    if (existingReason !== incoming.visibilityReason) mismatchedFields.push("visibility_reason");
-  }
+  if (existingSha !== incomingSha) mismatchedFields.push("blob_sha256");
+  if (existingStatus !== incoming.captureStatus) mismatchedFields.push("capture_status");
+  if (existingReason !== incoming.visibilityReason) mismatchedFields.push("visibility_reason");
 
   return { kind: "conflict", mismatchedFields };
 }

@@ -585,3 +585,9 @@ test("#1624 readCanvasEffectCloseSummary queries blocking and awaiting-usage set
     "/jobs/d390407b-b7b4-4cf1-a301-046ae4098dbe/effects/72dc74f4-cd7f-4681-bba2-55dab682d652/settlement",
   );
 });
+
+test("#1753 triggerCompletionRecovery foreignEffect reuses activeInflightPendingEffectForOwnerSql alongside gatewayUsageAwaitingVerification", () => {
+  const applicationSource = readFileSync(new URL("./application.ts", import.meta.url), "utf8");
+  assert.match(applicationSource, /activeInflightPendingEffectForOwnerSql/);
+  assert.doesNotMatch(applicationSource, /effect_kind IN \('agent_run','agent_resume'\)/);
+});

@@ -17,6 +17,13 @@ import {
   ListCoverageFrontierPayload,
   UpsertCoverageItemsPayload,
 } from "./coverage.js";
+import {
+  ENTER_IDLE_SLEEP_OPERATION,
+  EnterIdleSleepPayload,
+  GOAL_DISPATCHER_ROLE_NAME,
+  PROPOSE_NEXT_TASKS_OPERATION,
+  ProposeNextTasksPayload,
+} from "./project-goal-autopilot.js";
 export * from "./vulnology.js";
 import { VulnologyEvidenceRequest } from "./vulnology.js";
 export * from "./verification-control-check.js";
@@ -1571,6 +1578,8 @@ export const ControlToolPayloadSchemas = {
   submit_hub_decision: HubDecisionPayload,
   submit_plan: SubmitPlanPayload,
   submit_plan_result: SubmitPlanResultPayload,
+  propose_next_tasks: ProposeNextTasksPayload,
+  enter_idle_sleep: EnterIdleSleepPayload,
   mark_job_done: DonePayload,
   request_human: HumanPayload,
   ack_human_message: AckHumanMessagePayload,
@@ -1685,6 +1694,8 @@ export const PlatformToolName = z.enum([
   "submit_hub_decision",
   "submit_plan",
   "submit_plan_result",
+  "propose_next_tasks",
+  "enter_idle_sleep",
   "mark_job_done",
   "request_human",
   "list_shared_assets",
@@ -1694,6 +1705,8 @@ export const PlatformToolName = z.enum([
   "upsert_coverage_items",
   "publish_shared_asset",
   "publish_workspace_snapshot",
+  "propose_next_tasks",
+  "enter_idle_sleep",
   "ack_human_message",
 ]);
 export type PlatformToolName = z.infer<typeof PlatformToolName>;
@@ -1840,6 +1853,8 @@ export const ALL_PLATFORM_TOOLS: PlatformToolName[] = [
   "submit_hub_decision",
   "submit_plan",
   "submit_plan_result",
+  "propose_next_tasks",
+  "enter_idle_sleep",
   "mark_job_done",
   "request_human",
   "ack_human_message",
@@ -1859,9 +1874,22 @@ export const VERIFY_REPORT_PLATFORM_TOOLS: PlatformToolName[] = [
 ];
 
 /**
+ * goal_dispatcher 系统角色的严格平台工具白名单（ADR-0034）。
+ * 只允许提案新任务或进入休眠，不得直接写 Fact/Finding 或发起人工请求。
+ */
+export const GOAL_DISPATCHER_PLATFORM_TOOLS: PlatformToolName[] = [
+  PROPOSE_NEXT_TASKS_OPERATION,
+  ENTER_IDLE_SLEEP_OPERATION,
+  "emit_progress",
+  "mark_job_done",
+  "ack_human_message",
+];
+
+/**
  * 一个角色有资格启用的工具。
- * 普通 / Hub 角色：平台工具 list 全开放；未列出的名字仍拒绝。
+ * 普通 / Hub 角色：平台工具 list 全开放（不含 goal_dispatcher 专属操作）；未列出的名字仍拒绝。
  * verify / report 系统角色：仅 VERIFY_REPORT_PLATFORM_TOOLS（代码硬限制）。
+ * goal_dispatcher 系统角色：仅 GOAL_DISPATCHER_PLATFORM_TOOLS（代码硬限制）。
  */
 export function allowedPlatformTools(
   roleName: string,
@@ -1870,9 +1898,14 @@ export function allowedPlatformTools(
   if (roleName === "verify" || roleName === "report") {
     return VERIFY_REPORT_PLATFORM_TOOLS.slice();
   }
+  if (roleName === GOAL_DISPATCHER_ROLE_NAME) {
+    return GOAL_DISPATCHER_PLATFORM_TOOLS.slice();
+  }
   return ALL_PLATFORM_TOOLS.filter((name) =>
     (name !== TASK_KNOWLEDGE_SUGGESTION_OPERATION || roleKind === "role")
-    && (name !== REQUEST_SHARED_ASSET_OPERATION || roleKind === "role"),
+    && (name !== REQUEST_SHARED_ASSET_OPERATION || roleKind === "role")
+    && name !== PROPOSE_NEXT_TASKS_OPERATION
+    && name !== ENTER_IDLE_SLEEP_OPERATION,
   );
 }
 
@@ -2051,3 +2084,4 @@ export async function computeFingerprint(
 export * from "./task-contract.js";
 export * from "./program-eligibility.js";
 export * from "./delivery-automation.js";
+export * from "./project-goal-autopilot.js";

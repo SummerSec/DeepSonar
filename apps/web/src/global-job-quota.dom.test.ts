@@ -153,6 +153,20 @@ test("global quota DOM preserves stored drafts, validates input and saves explic
     assert.equal(mainWrite.allowEgress, false);
     assert.deepEqual(mainWrite.maxConcurrentByAgentCli, { pi: 2 });
     assert.equal(Object.hasOwn(writes.at(-1)!, "maxGlobalJobs"), false, "main save does not persist quota effective values");
+    assert.equal(Object.hasOwn(writes.at(-1)!, "traffic_audit_retention_days"), false, "untouched retention days is omitted from unrelated rule saves");
+
+    // Configure global traffic audit default retention days -> sends integer; clear -> sends null to restore default 30.
+    const retentionInput = container.querySelector<HTMLInputElement>("#global-traffic-retention-days")!;
+    assert.ok(retentionInput, "global traffic retention days input mounts in platform settings");
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(retentionInput, "45");
+      retentionInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      Array.from(container.querySelectorAll("button")).find(button => /保存规则|已保存/.test(button.textContent?.trim() ?? ""))!.click();
+    });
+    const retentionWrite: Record<string, unknown> = writes.at(-1)!;
+    assert.equal(retentionWrite.traffic_audit_retention_days, 45);
   } finally {
     await act(async () => root.unmount());
     api.patchGlobalSettings = original;

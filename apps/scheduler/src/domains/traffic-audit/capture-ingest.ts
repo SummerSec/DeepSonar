@@ -1,8 +1,14 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
+import { getTrafficEvidenceBlobStore } from "../../blob-store/index.js";
 import { sql } from "../../db.js";
 import { DnsEvidenceSchema, type CaptureStatus, type IngestTrafficRecordInput, type RawTrafficPayload, type TrafficClass, type TrafficProtocol } from "./contract.js";
-import { isTrafficAuditAttemptAttached, revokeTrafficAuditIngestToken } from "./ingest-auth.js";
+import {
+  isTrafficAuditAttemptAttached,
+  listUncommittedTrafficAuditUploadedBlobs,
+  revokeTrafficAuditIngestToken,
+  waitForTrafficAuditIngestQuiescence,
+} from "./ingest-auth.js";
 import { finalizeTrafficCaptureSession, ingestTrafficRecordIdempotent } from "./store.js";
 
 const CLASSES = new Set(["target", "platform_control", "model_gateway", "dns", "other"]);
@@ -146,9 +152,33 @@ export async function captureAttemptAttached(root: string, attemptId: string): P
   }
 }
 
+function parseDrainGraceMs(): number {
+  const raw = process.env.DEEPSONAR_TRAFFIC_AUDIT_DRAIN_MS;
+  if (raw === undefined || raw.trim() === "") return 15_000;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return 15_000;
+  return Math.min(60_000, Math.trunc(parsed));
+}
+
+/**
+ * Give an attached egress sidecar a bounded quiescence window to finish streaming
+ * in-flight large blobs or tail batches before the sandbox container is destroyed.
+ * Returns immediately when no sidecar attached or no recent upload activity is running.
+ */
+export async function drainTrafficAuditAttemptBeforeDestroy(attemptId: string): Promise<void> {
+  const maxWaitMs = parseDrainGraceMs();
+  if (maxWaitMs <= 0) return;
+  await waitForTrafficAuditIngestQuiescence(attemptId, {
+    quietMs: 500,
+    maxWaitMs,
+  });
+}
+
 /** Ingest any shared capture directory, close the Attempt session, and revoke the short-lived sidecar token. */
 export async function closeTrafficAuditAttempt(jobId: string, attemptId: string): Promise<void> {
   try {
+    // Wait for any already-accepted HTTP request on this Attempt lease to finish before revoking its token.
+    await waitForTrafficAuditIngestQuiescence(attemptId, { quietMs: 0, maxWaitMs: 5_000 });
     const captureDir = process.env.DEEPSONAR_TRAFFIC_AUDIT_CAPTURE_DIR;
     const dirAttached = captureDir ? await captureAttemptAttached(captureDir, attemptId) : false;
     const pushAttached = isTrafficAuditAttemptAttached(attemptId);
@@ -161,6 +191,27 @@ export async function closeTrafficAuditAttempt(jobId: string, attemptId: string)
     await finalizeTrafficCaptureSession(jobId, attemptId, undefined, attached).catch((error) => {
       console.error(`[traffic-audit] session close failed ${jobId}:`, error);
     });
+    const orphanKeys = listUncommittedTrafficAuditUploadedBlobs(attemptId);
+    if (orphanKeys.length > 0) {
+      const store = getTrafficEvidenceBlobStore();
+      if (store.delete) {
+        const referenced = await sql<Array<{ ref_key: string }>>`
+          SELECT DISTINCT ref_key FROM (
+            SELECT blob_key AS ref_key FROM traffic_evidence_records
+            WHERE blob_key = ANY(${orphanKeys}::text[])
+            UNION ALL
+            SELECT unnest(auxiliary_blob_keys) AS ref_key FROM traffic_evidence_records
+            WHERE auxiliary_blob_keys && ${orphanKeys}::text[]
+          ) refs
+          WHERE ref_key = ANY(${orphanKeys}::text[])`.catch(() => [] as Array<{ ref_key: string }>);
+        const refSet = new Set(referenced.map((r) => String(r.ref_key)));
+        for (const key of orphanKeys) {
+          if (!refSet.has(key)) {
+            await store.delete(key).catch(() => undefined);
+          }
+        }
+      }
+    }
   } finally {
     revokeTrafficAuditIngestToken(attemptId);
   }

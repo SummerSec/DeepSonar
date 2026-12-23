@@ -117,7 +117,12 @@ export function testSharedAssetRebuild(version: number, commit: string) {
       assert.equal(preview.plan.currentVersion, version);
       assert.equal(preview.plan.targetVersion, SCHEMA_VERSION);
       assert.equal(preview.plan.alreadyCurrent, false);
-      assert.deepEqual(preview.plan.droppedTables, []);
+      // ADR-0034 (v99) 退役旧手工交付自动化三表，仅允许移除该三张已退役表（原库完整备份由 pg_dump 保留）。
+      assert.deepEqual(preview.plan.droppedTables, [
+        "project_automation_events",
+        "project_automation_receipts",
+        "project_automation_rules",
+      ]);
       assert.ok(preview.plan.newTables.includes("shared_asset_uploads"));
       assert.ok(preview.plan.newTables.includes("shared_asset_version_classifications"));
       assert.deepEqual(await captureHistory(db), history, "预览不得改写历史");

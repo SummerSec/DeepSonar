@@ -7,7 +7,24 @@ import { setSharedAssetBlobStoreForTests, type BlobStore } from "../../blob-stor
 import { hashJobSnapshot } from "../platform-api/tokens.js";
 import { registerProjectKnowledgeRoutes } from "./routes.js";
 import { submitTaskKnowledgeSuggestion } from "./closeout-intake.js";
+import { KnowledgeOperationError } from "./types.js";
 import { seedKnowledgeJob, withKnowledgeDatabase } from "./test-support.js";
+
+const expectDomainRejection = (expected: {
+  code: string;
+  category: "permanent_failure" | "model_correctable";
+  path?: string;
+  actionMatch: RegExp;
+  actionReject?: RegExp;
+}) => (error: unknown) => {
+  assert.ok(error instanceof KnowledgeOperationError, String(error));
+  assert.equal(error.error_code, expected.code);
+  assert.equal(error.category, expected.category);
+  assert.equal(error.path, expected.path);
+  assert.match(error.next_action, expected.actionMatch);
+  if (expected.actionReject) assert.doesNotMatch(error.next_action, expected.actionReject);
+  return true;
+};
 
 test("task suggestions are private, attributable, idempotent and readable without dispatch", async () => {
   await withKnowledgeDatabase(async db => {
@@ -48,16 +65,83 @@ test("task suggestions are private, attributable, idempotent and readable withou
     const secondItem = { ...item, kind: "skill", title: "Independent result", content: "Another observation", evidence_refs: [{ kind: "fact", ref: secondFactId }] };
     const context = { ...owner, tokenId, operationId: operation, eventId: randomUUID(), idempotencyKey: randomUUID(), input: { result: "suggestions", items: [item, secondItem] } };
     const runtime = { attemptId: owner.attemptId, secrets: ["fixture-secret-value"] };
-    const submit = (request = context, origin = runtime) => submitTaskKnowledgeSuggestion(request, db, origin);
+    const submit = (request: {
+      jobId: string; projectId: string; canvasId: string | null; operationId: string;
+      input: unknown; eventId: string; tokenId: string; idempotencyKey: string | null;
+    } = context, origin: { attemptId: string | null | undefined; secrets: readonly string[] } = runtime) =>
+      submitTaskKnowledgeSuggestion(request, db, origin);
     try {
-      await assert.rejects(submit({ ...context, input: { ...context.input, items: [{ ...item, content: runtime.secrets[0]! }] } }), { error_code: "KNOWLEDGE_SUGGESTION_SECRET" });
-      await assert.rejects(submit({ ...context, input: { ...context.input, items: [{ ...item, evidence_refs: [{ kind: "fact", ref: other.jobId }] }] } }), { error_code: "KNOWLEDGE_SCOPE_DENIED" });
-      await assert.rejects(submit(context, { ...runtime, attemptId: other.attemptId }), { error_code: "KNOWLEDGE_SCOPE_DENIED" });
+      await assert.rejects(submit({ ...context, input: { ...context.input, items: [{ ...item, content: runtime.secrets[0]! }] } }), expectDomainRejection({
+        code: "KNOWLEDGE_SUGGESTION_SECRET", category: "model_correctable", path: "items.0.content",
+        actionMatch: /Remove credential.*new Idempotency-Key.*continue normal task completion/i,
+      }));
+      await assert.rejects(submit(context, { ...runtime, attemptId: null }), expectDomainRejection({
+        code: "KNOWLEDGE_JOB_INACTIVE", category: "permanent_failure", actionMatch: /^Stop.*runtime is unavailable/i,
+      }));
+      await assert.rejects(submit(context, { ...runtime, secrets: [] }), expectDomainRejection({
+        code: "KNOWLEDGE_JOB_INACTIVE", category: "permanent_failure", actionMatch: /^Stop.*runtime is unavailable/i,
+      }));
+      await assert.rejects(submit({ ...context, canvasId: null }), expectDomainRejection({
+        code: "KNOWLEDGE_JOB_INACTIVE", category: "permanent_failure", actionMatch: /^Stop.*no active Canvas/i,
+      }));
+      await assert.rejects(submit({ ...context, jobId: randomUUID() }), expectDomainRejection({
+        code: "KNOWLEDGE_JOB_INACTIVE", category: "permanent_failure", actionMatch: /^Stop.*Job, lease, or Canvas is inactive/i,
+      }));
+      await assert.rejects(submit({ ...context, canvasId: randomUUID() }), expectDomainRejection({
+        code: "KNOWLEDGE_JOB_INACTIVE", category: "permanent_failure", actionMatch: /^Stop.*Job, lease, or Canvas is inactive/i,
+      }));
+      await assert.rejects(submit({ ...context, idempotencyKey: null }), expectDomainRejection({
+        code: "KNOWLEDGE_IDEMPOTENCY_REQUIRED", category: "model_correctable", path: "idempotency_key",
+        actionMatch: /Idempotency-Key.*continue normal task completion/i,
+      }));
+      await assert.rejects(submit({ ...context, input: { ...context.input, items: [{ ...item, evidence_refs: [{ kind: "fact", ref: other.jobId }] }] } }), expectDomainRejection({
+        code: "KNOWLEDGE_SUGGESTION_EVIDENCE_UNAVAILABLE", category: "model_correctable", path: "items.0.evidence_refs.0",
+        actionMatch: /emit_fact knowledge_source_refs.*new Idempotency-Key.*continue normal task completion/i,
+      }));
+      await assert.rejects(submit(context, { ...runtime, attemptId: other.attemptId }), expectDomainRejection({
+        code: "KNOWLEDGE_JOB_INACTIVE", category: "permanent_failure", actionMatch: /^Stop.*Attempt is inactive/i,
+      }));
+      await db`UPDATE job_attempts SET cancel_requested=true,cancel_requested_at=now() WHERE id=${owner.attemptId}`;
+      await assert.rejects(submit(), expectDomainRejection({
+        code: "KNOWLEDGE_JOB_INACTIVE", category: "permanent_failure", actionMatch: /^Stop.*Attempt is inactive/i,
+      }));
+      await db`UPDATE job_attempts SET cancel_requested=false,cancel_requested_at=NULL WHERE id=${owner.attemptId}`;
+      const expiredTokenId = randomUUID(), revokedTokenId = randomUUID();
+      await db`INSERT INTO job_capability_tokens(id,job_id,project_id,canvas_id,role_name,snapshot_sha256,token_prefix,token_hash,operation_ids,issued_at,expires_at)
+        VALUES(${expiredTokenId},${owner.jobId},${owner.projectId},${owner.canvasId},'fixture',${hashJobSnapshot(snapshot)},${expiredTokenId},'test',${[operation]},now()-interval '2 hours',now()-interval '1 hour')`;
+      await assert.rejects(submit({ ...context, tokenId: expiredTokenId }), expectDomainRejection({
+        code: "KNOWLEDGE_JOB_INACTIVE", category: "permanent_failure", actionMatch: /^Stop.*capability token is no longer active/i,
+      }));
+      await db`INSERT INTO job_capability_tokens(id,job_id,project_id,canvas_id,role_name,snapshot_sha256,token_prefix,token_hash,operation_ids,expires_at,revoked_at)
+        VALUES(${revokedTokenId},${owner.jobId},${owner.projectId},${owner.canvasId},'fixture',${hashJobSnapshot(snapshot)},${revokedTokenId},'test',${[operation]},now()+interval '1 hour',now())`;
+      await assert.rejects(submit({ ...context, tokenId: revokedTokenId }), expectDomainRejection({
+        code: "KNOWLEDGE_JOB_INACTIVE", category: "permanent_failure", actionMatch: /^Stop.*capability token is no longer active/i,
+      }));
+      const otherTokenId = randomUUID();
+      const [{ agent_snapshot_json: otherSnapshot }] = await db`SELECT agent_snapshot_json FROM jobs WHERE id=${other.jobId}`;
+      await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,status) VALUES(${randomUUID()},${other.canvasId},'root','Other task','running')`;
+      await db`INSERT INTO job_capability_tokens(id,job_id,project_id,canvas_id,role_name,snapshot_sha256,token_prefix,token_hash,operation_ids,expires_at)
+        VALUES(${otherTokenId},${other.jobId},${other.projectId},${other.canvasId},'fixture',${hashJobSnapshot(otherSnapshot)},${otherTokenId},'test',${["emit_fact"]},now()+interval '1 hour')`;
+      await assert.rejects(submit({
+        ...other, tokenId: otherTokenId, operationId: operation, eventId: randomUUID(), idempotencyKey: randomUUID(),
+        input: { result: "no_new", items: [] },
+      }, { attemptId: other.attemptId, secrets: ["fixture-secret-value"] }), expectDomainRejection({
+        code: "KNOWLEDGE_SCOPE_DENIED", category: "permanent_failure",
+        actionMatch: /^Stop this optional suggestion.*continue normal task completion/i,
+        actionReject: /Report the scope blocker/i,
+      }));
       assert.equal(blobs.size, 0);
       const receipt = await submit();
       assert.deepEqual(await submit(), receipt);
-      await assert.rejects(submit({ ...context, input: { result: "no_new", items: [] } }), { error_code: "KNOWLEDGE_IDEMPOTENCY_CONFLICT" });
-      await assert.rejects(submit({ ...context, idempotencyKey: randomUUID() }), { error_code: "KNOWLEDGE_SUGGESTION_ALREADY_ACCEPTED" });
+      await assert.rejects(submit({ ...context, input: { result: "no_new", items: [] } }), expectDomainRejection({
+        code: "KNOWLEDGE_IDEMPOTENCY_CONFLICT", category: "permanent_failure", path: "idempotency_key",
+        actionMatch: /^Stop this conflicting suggestion.*does not block normal task completion/i,
+      }));
+      await assert.rejects(submit({ ...context, idempotencyKey: randomUUID() }), expectDomainRejection({
+        code: "KNOWLEDGE_SUGGESTION_ALREADY_ACCEPTED", category: "permanent_failure",
+        actionMatch: /^Stop duplicate.*accepted suggestion receipt.*Preserve the original receipt.*continue normal task completion/i,
+        actionReject: /submit with a new Idempotency-Key/i,
+      }));
       const [metadata] = await db`SELECT payload_json FROM events WHERE job_id=${owner.jobId} AND type='control_receipt'`;
       assert.ok(!JSON.stringify(metadata).includes(item.content));
       await db`UPDATE jobs SET status='succeeded' WHERE id=${owner.jobId}`;
@@ -223,6 +307,102 @@ test("task suggestions are private, attributable, idempotent and readable withou
       assert.equal((await send(memory.candidate_ref)).statusCode, 409);
     } finally {
       await app.close();
+      setSharedAssetBlobStoreForTests(null);
+    }
+  });
+});
+
+test("#1754 task suggestion separates lease/role/snapshot errors and cross-attempt key or evidence ownership", async () => {
+  await withKnowledgeDatabase(async db => {
+    const owner = await seedKnowledgeJob(db, undefined, [operation]);
+    const rootId = randomUUID(), tokenId = randomUUID(), fact1Id = randomUUID(), event1Id = randomUUID();
+    const [{ agent_snapshot_json: snapshot }] = await db`SELECT agent_snapshot_json FROM jobs WHERE id=${owner.jobId}`;
+    await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,status) VALUES(${rootId},${owner.canvasId},'root','Task','running')`;
+    await db`INSERT INTO job_capability_tokens(id,job_id,project_id,canvas_id,role_name,snapshot_sha256,token_prefix,token_hash,operation_ids,expires_at)
+      VALUES(${tokenId},${owner.jobId},${owner.projectId},${owner.canvasId},'fixture',${hashJobSnapshot(snapshot)},${tokenId},'test',${[operation]},now()+interval '1 hour')`;
+    await db`INSERT INTO canvas_nodes(id,canvas_id,job_id,node_type,title,verification_status)
+      VALUES(${fact1Id},${owner.canvasId},${owner.jobId},'fact','Attempt 1 fact','unverified')`;
+    await db`INSERT INTO events(job_id,event_id,job_seq,attempt_id,type) VALUES(${owner.jobId},${event1Id},1,${owner.attemptId},'fact')`;
+    await db`INSERT INTO artifacts(project_id,canvas_id,job_id,node_id,artifact_key,kind,source_event_id,source_operation)
+      VALUES(${owner.projectId},${owner.canvasId},${owner.jobId},${fact1Id},'attempt1-fact','fact',${event1Id},'emit_fact')`;
+    const blobs = new Map<string, Buffer>();
+    setSharedAssetBlobStoreForTests({
+      kind: "fs", put: async (key, value) => { blobs.set(key, Buffer.from(value)); },
+      get: async key => { const value = blobs.get(key); if (!value) throw new Error("missing"); return value; },
+      exists: async key => blobs.has(key), materializeLocal: async () => { throw new Error("unused"); },
+    });
+    const key1 = randomUUID();
+    const suggestionFor = (factRef: string) => ({
+      result: "suggestions" as const,
+      items: [{ kind: "skill" as const, title: "Reusable step", scope: "Known scope", content: "Checked procedure",
+        evidence_refs: [{ kind: "fact" as const, ref: factRef }] }],
+    });
+    const call = (overrides: {
+      tokenId?: string; idempotencyKey?: string; attemptId?: string; input?: unknown;
+    } = {}) => submitTaskKnowledgeSuggestion({
+      jobId: owner.jobId, projectId: owner.projectId, canvasId: owner.canvasId,
+      operationId: operation, eventId: randomUUID(),
+      tokenId: overrides.tokenId ?? tokenId,
+      idempotencyKey: overrides.idempotencyKey ?? key1,
+      input: overrides.input ?? suggestionFor(fact1Id),
+    }, db, { attemptId: overrides.attemptId ?? owner.attemptId, secrets: ["fixture-secret-value"] });
+
+    try {
+      // 租约过期 -> KNOWLEDGE_JOB_INACTIVE
+      await db`UPDATE jobs SET lease_expires_at=now()-interval '1 second' WHERE id=${owner.jobId}`;
+      await assert.rejects(call(), expectDomainRejection({
+        code: "KNOWLEDGE_JOB_INACTIVE", category: "permanent_failure", actionMatch: /^Stop.*Job, lease, or Canvas is inactive/i,
+      }));
+      await db`UPDATE jobs SET lease_expires_at=now()+interval '1 hour' WHERE id=${owner.jobId}`;
+
+      // 非业务角色（hub_reason）-> KNOWLEDGE_SCOPE_DENIED（不报成任务完成阻塞）
+      await db`UPDATE jobs SET type='hub_reason' WHERE id=${owner.jobId}`;
+      await assert.rejects(call(), expectDomainRejection({
+        code: "KNOWLEDGE_SCOPE_DENIED", category: "permanent_failure",
+        actionMatch: /^Stop this optional suggestion.*continue normal task completion/i,
+        actionReject: /Report the scope blocker/i,
+      }));
+      await db`UPDATE jobs SET type='explore' WHERE id=${owner.jobId}`;
+
+      // 快照摘要与 token 失配（仍含 operation）-> KNOWLEDGE_SNAPSHOT_INVALID
+      const driftedTokenId = randomUUID();
+      await db`INSERT INTO job_capability_tokens(id,job_id,project_id,canvas_id,role_name,snapshot_sha256,token_prefix,token_hash,operation_ids,expires_at)
+        VALUES(${driftedTokenId},${owner.jobId},${owner.projectId},${owner.canvasId},'fixture',${"0".repeat(64)},${driftedTokenId},'test',${[operation]},now()+interval '1 hour')`;
+      await assert.rejects(call({ tokenId: driftedTokenId }), expectDomainRejection({
+        code: "KNOWLEDGE_SNAPSHOT_INVALID", category: "permanent_failure", actionMatch: /^Stop.*frozen snapshot/i,
+      }));
+
+      // Attempt 1 接受建议，随后 Attempt 2 成为最新活跃 Attempt
+      const firstAccepted = await call();
+      assert.equal(firstAccepted.accepted, true);
+      const attempt2Id = randomUUID(), fact2Id = randomUUID(), event2Id = randomUUID();
+      await db`UPDATE job_attempts SET status='interrupted',phase='interrupted',finished_at=now() WHERE id=${owner.attemptId}`;
+      await db`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase,session_id)
+        VALUES(${attempt2Id},${owner.jobId},2,'active','agent.ready',${`session-${owner.jobId}-2`})`;
+      await db`INSERT INTO canvas_nodes(id,canvas_id,job_id,node_type,title,verification_status)
+        VALUES(${fact2Id},${owner.canvasId},${owner.jobId},'fact','Attempt 2 fact','unverified')`;
+      await db`INSERT INTO events(job_id,event_id,job_seq,attempt_id,type) VALUES(${owner.jobId},${event2Id},99,${attempt2Id},'fact')`;
+      await db`INSERT INTO artifacts(project_id,canvas_id,job_id,node_id,artifact_key,kind,source_event_id,source_operation)
+        VALUES(${owner.projectId},${owner.canvasId},${owner.jobId},${fact2Id},'attempt2-fact','fact',${event2Id},'emit_fact')`;
+
+      // 旧 Attempt 1 再提交 -> KNOWLEDGE_JOB_INACTIVE
+      await assert.rejects(call({ idempotencyKey: randomUUID(), attemptId: owner.attemptId }), expectDomainRejection({
+        code: "KNOWLEDGE_JOB_INACTIVE", category: "permanent_failure", actionMatch: /^Stop.*Attempt is inactive/i,
+      }));
+      // 新 Attempt 2 复用 Attempt 1 的旧 key -> KNOWLEDGE_IDEMPOTENCY_CONFLICT (permanent_failure)
+      await assert.rejects(call({ idempotencyKey: key1, attemptId: attempt2Id, input: suggestionFor(fact2Id) }), expectDomainRejection({
+        code: "KNOWLEDGE_IDEMPOTENCY_CONFLICT", category: "permanent_failure", path: "idempotency_key",
+        actionMatch: /^Stop.*prior Attempt.*does not block normal task completion/i,
+      }));
+      // 新 Attempt 2 引用 Attempt 1 的 Fact -> KNOWLEDGE_SUGGESTION_EVIDENCE_UNAVAILABLE (model_correctable)
+      await assert.rejects(call({ idempotencyKey: randomUUID(), attemptId: attempt2Id, input: suggestionFor(fact1Id) }), expectDomainRejection({
+        code: "KNOWLEDGE_SUGGESTION_EVIDENCE_UNAVAILABLE", category: "model_correctable", path: "items.0.evidence_refs.0",
+        actionMatch: /emit_fact knowledge_source_refs.*new Idempotency-Key.*continue normal task completion/i,
+      }));
+      // 新 Attempt 2 按反馈修正为本 Attempt 合法 Fact 并换新 key -> 成功接受
+      const secondAccepted = await call({ idempotencyKey: randomUUID(), attemptId: attempt2Id, input: suggestionFor(fact2Id) });
+      assert.equal(secondAccepted.accepted, true);
+    } finally {
       setSharedAssetBlobStoreForTests(null);
     }
   });

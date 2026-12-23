@@ -15,6 +15,7 @@ import {
   projectReportDeliverables,
   projectReportsWorkbenchKind,
   projectTaskContexts,
+  sortHistoricalReportDeliverables,
   sortReportDeliverables,
   type ReportDeliverable,
   type ReportDeliverableNextAction,
@@ -134,7 +135,9 @@ function ReportResults({ projectId, range }: { projectId: string; range?: ListTi
   const deliverables = useMemo(
     () => {
       const rows = projectReportDeliverables(projectId, data?.tasks ?? []);
-      return sortReportDeliverables(range ? rows.filter(row => row.reportId) : rows);
+      return range
+        ? sortHistoricalReportDeliverables(rows.filter((row) => row.reportId))
+        : sortReportDeliverables(rows);
     },
     [data, projectId, range],
   );

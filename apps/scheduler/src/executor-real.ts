@@ -5,6 +5,7 @@ import { checkpointManagedSecrets, prepareHumanCheckpointContext, persistHumanWa
 import { taskContractPrompt } from "./task-contract-preflight.js";
 import { prepareCompletionPayload } from "./completion-payload.js";
 import { createCompletionFailureDiagnostics } from "./completion-failure-diagnostic.js";
+import { createCompletionNudgeDecision } from "./completion-nudge-guard.js";
 import { createPiRuntimeRecoveryGuard } from "./pi-runtime-recovery-guard.js";
 import { createSharedAssetPublisher } from "./shared-asset-publish-control.js";
 import { createSharedAssetRequester, createVolumeManagerDeliveryRuntime } from "./shared-asset-request-control.js";
@@ -33,6 +34,7 @@ import { buildGraphSnapshot, parseHubDecisionPayload, type GraphScope, type HubD
 import { composeStablePrompt } from "./prompt-prefix-stability.js";
 import { executeGraphQuery, seedGraphQueryProjectedIds } from "./graph-query.js";
 import { executeAgentListCoverageFrontier, executeAgentUpsertCoverageItems } from "./domains/coverage-frontier/runtime-bridge.js";
+import { buildGoalDispatcherInitialInput, executeAgentGoalAutopilotOp, GOAL_DISPATCHER_RESULT_CONTRACT } from "./domains/project-goal-autopilot/runtime-bridge.js";
 import { readPersistedPlanObjective } from "./domains/plan-protocol/objective.js";
 import { parseFrozenFindingProtocol } from "./finding-protocol.js";
 import { listHubRuntimeImageCatalog } from "./runtime-images.js";
@@ -529,6 +531,7 @@ export function resultContract(
       ? `每确认一个有证据的安全问题先用 graph_query(kind=findings, scope=project) 查重（同上游 Bug/同位置且含已 refuted/rejected_fp 记录），确认非重复再调用 emit_finding，可调用多次；直接提交时 title≥8、summary≥32，长内容先 Write 完整 JSON 到 /workspace，再只传 payload_file；收到明确的大小/截断拒绝时按 repair 修正，结果未知按 operation 契约查询回执或状态，禁止用故意缩短的 Finding 重试。执行结束后调用 mark_job_done。不要等到最后才批量上报 Finding；只在文本里列出 Finding 或摘要不等于提交，平台只认 Job-scoped HTTP Control API 接纳的 operation。`
       : `本 Job 已关闭 emit_finding；不要尝试提交 Finding。执行结束后调用 mark_job_done，在 summary 中概括完成范围与限制。只在文本里写摘要不等于提交，平台只认 Job-scoped HTTP Control API 接纳的 operation。`;
   }
+  if (enabled.has("propose_next_tasks") || enabled.has("enter_idle_sleep")) return GOAL_DISPATCHER_RESULT_CONTRACT;
   return `执行结束后调用 mark_job_done 提交最终摘要。只在文本里写摘要不等于提交，平台只认 Job-scoped HTTP Control API 接纳的 operation。`;
 }
 
@@ -1097,6 +1100,7 @@ ${inputBlock}
 \`\`\`
 ${graph ? `\n任务画布（YAML）：\n${graph.yaml}\n` : ""}
 在 mark_job_done.summary 的 8192 UTF-8 字节上限内提交 Markdown：可容纳完整报告时，使用「已确认问题」「已排除」「未证实」「待人工确认」与「未自动验证（严重度策略）」二级章节，每个 Finding ID 必须在正确状态章节中精确且唯一出现，标题或状态词不能代替 ID；不能容纳时只提交有界摘要，Scheduler 从冻结 report-input.json 生成保留全部 Finding ID 与数值口径的完整确定性模板。策略排除项不等于误报或待人工，未证实不等于已排除。即使没有 confirmed 也要明确「本次未形成已确认漏洞」。SARIF 仅含 confirmed。`);
+  } else if (snapshot.name === "goal_dispatcher") { initialInput = buildGoalDispatcherInitialInput(payload);
   } else {
     initialInput = `执行 Hub 下发的安全审计任务：
 ${workerPrompt}
@@ -1671,10 +1675,11 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
           ? await executeAgentListCoverageFrontier({ canvasId: context.canvasId ?? canvasId, rawPayload: context.input })
           : await executeAgentUpsertCoverageItems({ jobId, attemptId, projectId: job.project_id as string, canvasId: context.canvasId ?? canvasId, eventId: context.eventId || randomUUID(), rawPayload: context.input });
         return { accepted: true, operation, ...res };
-      } catch (error) {
-        if (error instanceof ControlInputError) throw controlInputRuntimeRejection(error);
-        throw error;
-      }
+      } catch (error) { if (error instanceof ControlInputError) throw controlInputRuntimeRejection(error); throw error; }
+    }
+    if (operation === "propose_next_tasks" || operation === "enter_idle_sleep") {
+      try { return { accepted: true, operation, ...await executeAgentGoalAutopilotOp({ operation, jobId, attemptId, projectId: job.project_id as string, eventId: context.eventId || randomUUID(), rawPayload: context.input }) }; }
+      catch (error) { if (error instanceof ControlInputError) throw controlInputRuntimeRejection(error); throw error; }
     }
     const eventType = CONTROL_SEMANTIC_EVENT_TYPES[operation as keyof typeof CONTROL_SEMANTIC_EVENT_TYPES];
     if (!eventType) throw new Error("unknown platform operation");
@@ -1792,6 +1797,11 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       publishStream(jobId, safeDiag as { type: string } & Record<string, unknown>, evidenceAttemptId, sequence);
       initialInput = `${hubResume.continuationInput}\n\n${initialInput}`;
     }
+    const localTerminal = () => ({
+      done: semanticState.done,
+      human: semanticState.human,
+      prepared: Boolean(completionReservation || planReservation),
+    });
     result = await runRealAgent(
     host,
     {
@@ -1803,9 +1813,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       model: runtimeModel,
       ...(piLaunch ? { modelProvider: piLaunch.provider } : {}),
       ...(provider === "pi" ? { modelBudget: snapshot.model_budget,
-        recoveryGuard: createPiRuntimeRecoveryGuard(sql, jobId, attemptId ?? "", () => ({
-          done: semanticState.done, human: semanticState.human, prepared: Boolean(completionReservation || planReservation),
-        })) } : {}),
+        recoveryGuard: createPiRuntimeRecoveryGuard(sql, jobId, attemptId ?? "", localTerminal) } : {}),
       reasoning,
       dshProvider,
       dshTaskMode: snapshot.dsh_task_mode,
@@ -1888,8 +1896,10 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
           },
         };
       },
-      // 协议完成门禁：mark_job_done 未到时由驱动层催促同一会话补齐（最多 3 次）
+      // 协议完成门禁：mark_job_done 未到时由驱动层催促同一会话补齐（最多 3 次）；
+      // Pi 与 DSH 共用同源催促决策，平台未决外部效果阻塞时停止催促。
       completionGate: () => Boolean(semanticState.done),
+      completionNudgeDecision: createCompletionNudgeDecision(sql, jobId, attemptId ?? "", localTerminal),
       nudgeMessage: platformControlNudge(controlToolNames, isHub ? "hub" : isVerify ? "verify" : "worker"),
       onProgress: (message) => {
         void emit("progress", { message }).catch(() => {});
@@ -1946,7 +1956,10 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
   } else if (isFinalAgentRunnerError(result)) {
     throw reconstructAgentRunError(result.error!, result.errorDetails, result.runnerErrorSource);
   }
-  if (!semanticState.done) throw completionDiagnostics.missingCompletionError();
+  if (!semanticState.done) {
+    if (await completionDiagnostics.tryHandoffPlatformBlocker(attemptId)) return;
+    throw completionDiagnostics.missingCompletionError();
+  }
 
   // Hub 决策在 Agent 结束后落地：避免工具调用后 Agent 尚未收尾时提前派生下一轮。
   const decision = isHub && semanticState.hub

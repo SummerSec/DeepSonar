@@ -5,6 +5,7 @@ import "@xterm/xterm/css/xterm.css";
 import { useEffect, useRef, useState } from "react";
 import { writeClipboard } from "./clipboard";
 import { api } from "./api";
+import { reverifyActiveUserSession } from "./auth-session";
 
 type TerminalState = "idle" | "connecting" | "connected" | "closed" | "error";
 
@@ -150,6 +151,9 @@ export function TerminalPanel({ jobId, active, allowed }: { jobId: string; activ
             4414: "终端达到流量或帧限制",
           };
           setStatus(labels[event.code] ?? (event.code === 1000 ? "终端已关闭" : "终端连接中断"));
+          if (event.code === 4401) {
+            void reverifyActiveUserSession();
+          }
         };
         socket.onerror = () => {
           if (!disposed) {

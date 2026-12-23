@@ -851,3 +851,136 @@ for (const scenario of ["missing", "accepted", "tool", "tool_partial",
     assert.equal(result.terminalOutcome, "failure");
   });
 }
+
+for (const reason of ["unknown_external_effect", "completion_recovery_stopped"] as const) {
+  test(`#1750 Pi 平台未决阻塞 (${reason}) 时停止完成门催促：不发消息、不恢复会话、不扣次数`, { timeout: 5_000 }, async () => {
+    const { runtime, processes } = fakeRuntime({
+      turnFrames: [[
+        { type: "message_end", message: successMessage },
+        { type: "agent_end", willRetry: false },
+        { type: "agent_settled", aborted: false },
+      ]],
+    });
+    const events: Record<string, unknown>[] = [];
+    let checks = 0;
+    const result = await runRealAgent(runtime, {
+      provider: "pi",
+      env: {},
+      input: "initial",
+      nudgeMessage: "MUST NOT NUDGE",
+      completionGate: () => false,
+      completionNudgeDecision: async () => {
+        checks++;
+        return { allowed: false, reason };
+      },
+      onEvent: (event) => events.push(event),
+    });
+    assert.equal(checks, 1);
+    assert.equal(processes.length, 1, "不得重启或恢复会话");
+    assert.deepEqual(processes[0]!.commands.map((command) => command.type), ["get_state", "prompt"]);
+    assert.equal(processes[0]!.stdinClosed, true);
+    const skipped = events.filter((event) => event.type === "runtime.diagnostic" && event.code === "COMPLETION_NUDGE_SKIPPED");
+    assert.equal(skipped.length, 1);
+    assert.equal(skipped[0]?.reason, reason);
+    assert.equal(skipped[0]?.completion_nudges_used, 0);
+    assert.equal(skipped[0]?.nudges_left, 3);
+    assert.equal(result.terminalOutcome, "success");
+    assert.equal(result.text, "recovered");
+    assert.equal(result.error, undefined);
+  });
+}
+
+test("#1750 Pi 真正未提交完成且催促决策放行时照常发送完成催促直至通过", { timeout: 5_000 }, async () => {
+  const { runtime, processes } = fakeRuntime({ requireNudge: true });
+  const events: Record<string, unknown>[] = [];
+  let checks = 0;
+  const result = await runRealAgent(runtime, {
+    provider: "pi",
+    env: {},
+    input: "initial",
+    nudgeMessage: "host completion required",
+    completionGate: () => processes[0]!.commands.filter((command) => command.type === "prompt").length >= 2,
+    completionNudgeDecision: async () => {
+      checks++;
+      return { allowed: true };
+    },
+    onEvent: (event) => events.push(event),
+  });
+  assert.equal(checks, 1);
+  assert.equal(processes.length, 1);
+  assert.deepEqual(processes[0]!.commands.map((command) => command.type), ["get_state", "prompt", "prompt"]);
+  assert.equal(processes[0]!.commands[2]?.message, "host completion required");
+  assert.equal(events.some((event) => event.code === "COMPLETION_NUDGE_SKIPPED"), false);
+  assert.equal(result.terminalOutcome, "success");
+  assert.equal(result.text, "host-completed");
+  assert.equal(result.error, undefined);
+});
+
+test("#1750 Pi 异步等待 completionNudgeDecision 期间完成门变为已接纳时不再催促也不记跳过", { timeout: 5_000 }, async () => {
+  let completed = false;
+  const { runtime, processes } = fakeRuntime({
+    turnFrames: [[
+      { type: "message_end", message: successMessage },
+      { type: "agent_end", willRetry: false },
+      { type: "agent_settled", aborted: false },
+    ]],
+  });
+  const events: Record<string, unknown>[] = [];
+  const result = await runRealAgent(runtime, {
+    provider: "pi",
+    env: {},
+    input: "initial",
+    nudgeMessage: "MUST NOT NUDGE AFTER ACCEPTED",
+    completionGate: () => completed,
+    completionNudgeDecision: async () => {
+      await Promise.resolve();
+      completed = true;
+      return { allowed: true };
+    },
+    onEvent: (event) => events.push(event),
+  });
+  assert.equal(processes.length, 1);
+  assert.deepEqual(processes[0]!.commands.map((command) => command.type), ["get_state", "prompt"]);
+  assert.equal(processes[0]!.stdinClosed, true);
+  assert.equal(events.some((event) => event.code === "COMPLETION_NUDGE_SKIPPED"), false);
+  assert.equal(result.terminalOutcome, "success");
+  assert.equal(result.text, "recovered");
+  assert.equal(result.error, undefined);
+});
+
+test("#1750 Pi 首轮催促后进入平台未决阻塞时停止后续催促且保留剩余 nudge 次数，非白名单 reason 脱敏", { timeout: 5_000 }, async () => {
+  const textTurn = (text: string) => [
+    { type: "message_end", message: { ...successMessage, content: [{ type: "text", text }] } },
+    { type: "agent_end", willRetry: false },
+    { type: "agent_settled", aborted: false },
+  ];
+  const { runtime, processes } = fakeRuntime({
+    turnFrames: [textTurn("first-draft"), textTurn("waiting-platform-reconcile")],
+  });
+  const events: Record<string, unknown>[] = [];
+  let checks = 0;
+  const result = await runRealAgent(runtime, {
+    provider: "pi",
+    env: {},
+    input: "initial",
+    nudgeMessage: "please submit mark_job_done",
+    completionGate: () => false,
+    completionNudgeDecision: async () => {
+      checks++;
+      return checks === 1 ? { allowed: true } : { allowed: false, reason: "raw-untrusted-detail" };
+    },
+    onEvent: (event) => events.push(event),
+  });
+  assert.equal(checks, 2);
+  assert.equal(processes.length, 1);
+  assert.deepEqual(processes[0]!.commands.map((command) => command.type), ["get_state", "prompt", "prompt"]);
+  assert.equal(processes[0]!.commands[2]?.message, "please submit mark_job_done");
+  const skipped = events.filter((event) => event.code === "COMPLETION_NUDGE_SKIPPED");
+  assert.equal(skipped.length, 1);
+  assert.equal(skipped[0]?.reason, "unknown");
+  assert.equal(skipped[0]?.completion_nudges_used, 1);
+  assert.equal(skipped[0]?.nudges_left, 2);
+  assert.doesNotMatch(JSON.stringify(events), /raw-untrusted-detail/u);
+  assert.equal(result.terminalOutcome, "success");
+  assert.equal(result.text, "waiting-platform-reconcile");
+});

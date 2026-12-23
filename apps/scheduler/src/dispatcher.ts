@@ -1,4 +1,4 @@
-import { withProvisionTimeout } from "./dispatcher-provision-timeout.js"; import { prepareAttemptTrafficAudit } from "./domains/traffic-audit/provision-hook.js"; import { closeTrafficAuditAttempt } from "./domains/traffic-audit/capture-ingest.js";
+import { withProvisionTimeout } from "./dispatcher-provision-timeout.js"; import { prepareAttemptTrafficAudit } from "./domains/traffic-audit/provision-hook.js"; import { closeTrafficAuditAttempt, drainTrafficAuditAttemptBeforeDestroy } from "./domains/traffic-audit/capture-ingest.js";
 import { adoptUnknownProvisionSandbox } from "./provision-adoption.js";
 import { runPendingWorkerHealthChecks, startWorkerHealthCheckLoop } from "./domains/worker-nodes/health.js";
 import { lockContinuationBudget } from "./domains/job-control/continuation-budget.js";
@@ -456,7 +456,7 @@ export async function drainInFlight(timeoutMs = 15_000): Promise<void> {
 }
 
 /** 内置 real 类型；其余 job.type 若在角色注册表（agent_roles）中也为 real（Phase ② 自定义角色） */
-const REAL_BASE_TYPES = new Set(["verify_finding", "hub_reason", "report"]);
+const REAL_BASE_TYPES = new Set(["verify_finding", "hub_reason", "report", "goal_dispatcher"]);
 
 async function isRealType(type: string): Promise<boolean> {
   if (REAL_BASE_TYPES.has(type)) return true;
@@ -1584,6 +1584,9 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     }
   } finally {
     stopLease?.();
+    if (attemptId && handle && !sandboxCleanupHandled) {
+      await drainTrafficAuditAttemptBeforeDestroy(attemptId).catch(() => {});
+    }
     if (handle && !sandboxCleanupHandled) {
       const h = handle;
       await cleanupDispatcherSandbox(sql, runner, { jobId, attemptId, sandboxId: h.sandboxId }).catch((e) => {

@@ -1,7 +1,7 @@
 # Agent 错误反馈与执行恢复（#903）
 
-> 状态：as-built；#930/#928 的历史 main 616d7a36 工程证据见下文；#1012 人工等待修正链交接与可行动请求投影已接入现有流程
-> 同步日期：2026-11-11
+> 状态：as-built；#930/#928 的历史 main 616d7a36 工程证据见下文；#1012 人工等待修正链交接与可行动请求投影已接入现有流程；#1749/#1751 完成失败诊断分列与平台未决效果阻塞移交已接入现有流程
+> 同步日期：2026-12-22
 
 本文说明[完成回执](REPAIR_FEEDBACK_DONE_REPAIR.md)如何贯穿 Job 的创建、执行、人工等待、恢复与完成诊断。设计取舍见 [ADR 0016](architecture/adr/0016-repair-execution-generations.md)。#911 已合入 Knowledge/Skill 分类透传；#919（#913）已合入仅在宿主接受完成后识别结构化 Gateway 拒绝的运行器处理。这两项沿用已有实现。工程证据不代表真实模型试验结果。
 
@@ -143,9 +143,9 @@ Worker-plane 清理只向 SQL lease 记录的 owner 发起 destroy，然后使�
 
 ## 完成失败诊断候选（#951）
 
-完成失败诊断已随 #963 合入并工程收口（2026-11-07 核对）。诊断不改变完成门或已有 Job 状态。`executeReal` 在运行器异常、最终语义/runner 失败及本地未观察到 done 时，先向现有受权限保护的 normalized evidence stream 写一条版本化 `run.completion_diagnostic`，再完成归档和保留原失败；正常接纳完成不生成缺失完成诊断。缺 done 使用 `AGENT_COMPLETION_UNOBSERVED`，不把“未观察到”命名为 Agent 故意跳过，也不凭同现的预算/HTTP 错误推定平台责任。
+完成失败诊断已随 #963 合入并工程收口（2026-11-07 核对；2026-12-22 同步 #1749 / #1751）。诊断不改变完成门或已有 Job 状态。`executeReal` 在运行器异常、最终语义/runner 失败及本地未观察到 done 时，先向现有受权限保护的 normalized evidence stream 写一条版本化 `run.completion_diagnostic`，再完成归档；正常接纳完成不生成缺失完成诊断。若核验到 `completion_state=rejected` 且存在平台未决外部效果/账本阻塞（`COMPLETION_EFFECT_UNKNOWN` / `REPAIR_USAGE_UNKNOWN` / `REPAIR_USAGE_PENDING` 或核验通过的 `completion_recovery`），对外归因为 `PLATFORM_COMPLETION_BLOCKED`（透出脱敏 `recovery_ref`、恢复状态与 `effects[].effect_kind/status`），并在存在 `status='needed'` 恢复根且满足画布绑定、冻结期限与活动 Attempt 守卫时移交至受治理平台阻塞等待态（写不可变 `completion_recovery` `kind='handoff'` 宿主回执、复用 `waiting_human` 且不建人工待办），供恢复泵唤醒定向恢复 Hub 并在到期/耗尽/收到合法 `stop` 时有界收口，对账完成后须经既有显式恢复准入（新执行代际）重新过完成门；其余缺 done 情形使用 `AGENT_COMPLETION_UNOBSERVED`，不把“未观察到”命名为 Agent 故意跳过，也不凭同现的预算/HTTP 错误推定平台责任。
 
-诊断只含 Job/Attempt 身份、最后已持久化工具名称/结果类别/证据游标、宿主拒绝码，以及 Job/evidence/原 completion 回执引用。工具参数、返回正文、summary 和 transcript 尾部不复制进诊断或公开日志。`last_persisted_tool` 的时间为宿主看到持久化完成的时间，不是模型读取或执行 ACK。真实控制错误和运行器异常仍保留原抛出对象/错误分类。
+诊断只含 Job/Attempt 身份、最后已持久化工具名称/结果类别/证据游标、脱敏完成恢复投影（如适用）、按真实次序带 `sequence` 与 `observed_at` 记录的核心工具 handler 拒绝（`last_host_rejection`，不再被更早的 `analysis_complete_gate` 覆盖）、独立历史收口门阻塞项（`analysis_gate_rejection`，含白名单 `gateBlockers`）、独立隔离的可选收尾/辅助工具拒绝（`optional_tool_rejection`，如 `submit_task_knowledge_suggestion` 的 `KNOWLEDGE_SCOPE_DENIED`，不混入完成失败主因或完成拒绝消息），以及 Job/evidence/原 completion 回执引用。工具参数、返回正文、summary 和 transcript 尾部不复制进诊断或公开日志。`last_persisted_tool` 的时间为宿主看到持久化完成的时间，不是模型读取或执行 ACK。真实控制错误和运行器异常仍保留原抛出对象/错误分类。
 
 只读统计通过 `artifacts.source_event_id` 与同 Job、同 Attempt 的事件关联 Artifact 版本记录和当前 Finding 投影；历史 Attempt 不能充作本轮产出。没有事件归属的 Job Artifact 独立记为未归属；报告表没有 Attempt 身份，`reports=null` 并说明不可归属，不假造本轮零报告。产出数量不是完成、Verify、效果结清或可重放的证明。
 

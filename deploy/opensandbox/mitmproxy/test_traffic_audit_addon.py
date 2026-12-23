@@ -462,14 +462,18 @@ class TrafficAuditAddonTests(unittest.TestCase):
             self.assertEqual(base64.b64decode(blob["request"]["body_base64"]), b"secret-prompt-and-token")
             self.assertIn("secret=xyz", blob["request"]["url"])
 
-    def test_quota_exceeded_marks_truncated_instead_of_complete(self) -> None:
+    def test_large_payload_saved_without_byte_quota_truncation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            addon = DeepSonarTrafficAuditAddon(output_dir=tmp, max_bytes=1024)
-            flow = _make_flow(resp_body=b"A" * 4096)
+            addon = DeepSonarTrafficAuditAddon(output_dir=tmp)
+            body = b"A" * (128 * 1024)
+            flow = _make_flow(resp_body=body)
             rec = addon.record_http_flow(flow)
-            self.assertEqual(rec["capture_status"], "truncated")
-            self.assertEqual(rec["visibility_reason"], "storage_quota_exceeded")
-            self.assertIsNone(rec["blob_sha256"])
+            assert rec is not None
+            self.assertEqual(rec["capture_status"], "complete")
+            self.assertIsNone(rec["visibility_reason"])
+            self.assertIsNotNone(rec["blob_sha256"])
+            blob = json.loads(Path(rec["blob_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(base64.b64decode(blob["response"]["body_base64"]), body)
 
     def test_sse_sets_streaming_and_tls_failure_records_gap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -859,7 +863,7 @@ class StreamingBridgeTests(unittest.TestCase):
                 calls["count"] += 1
 
         with tempfile.TemporaryDirectory() as tmp:
-            addon = DeepSonarTrafficAuditAddon(output_dir=tmp, max_bytes=1024, async_session_factory=_NeverCalledSession)
+            addon = DeepSonarTrafficAuditAddon(output_dir=tmp, async_session_factory=_NeverCalledSession)
             flow = _make_flow(
                 req_headers={"Accept": "text/event-stream"},
                 resp_headers={"Content-Type": "text/event-stream"},
@@ -877,15 +881,16 @@ class StreamingBridgeTests(unittest.TestCase):
             addon.responseheaders(flow)
             self.assertTrue(callable(flow.response.stream))
             big_chunk = b"data: " + (b"x" * 1500) + b"\n\n"
-            # Stream tap MUST pass chunk through unmodified even when capture ceiling is exceeded.
             self.assertEqual(flow.response.stream(big_chunk), big_chunk)
             self.assertEqual(flow.response.stream(b""), b"")
             addon.response(flow)
             lines = (Path(tmp) / "records.ndjson").read_text(encoding="utf-8").strip().splitlines()
             rec = json.loads(lines[-1])
             self.assertEqual(rec["protocol"], "sse")
-            self.assertEqual(rec["capture_status"], "truncated")
-            self.assertEqual(rec["visibility_reason"], "stream_capture_limit_exceeded")
+            self.assertEqual(rec["capture_status"], "complete")
+            self.assertIsNone(rec["visibility_reason"])
+            blob = json.loads(Path(rec["blob_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(base64.b64decode(blob["response"]["body_base64"]), big_chunk)
 
 
 class Phase2ShipperAndProtocolsTests(unittest.TestCase):
@@ -991,7 +996,6 @@ class Phase2ShipperAndProtocolsTests(unittest.TestCase):
                             "attempt_id": "22222222-2222-4222-8222-222222222222",
                             "agent_instance_id": "audit:11111111:22222222",
                             "agent_role": "audit",
-                            "max_bytes": 1048576,
                             "platform_hosts": ["scheduler.internal"],
                         }),
                         encoding="utf-8",
@@ -1641,8 +1645,8 @@ class Phase2ShipperAndProtocolsTests(unittest.TestCase):
                 [b"frame-0", b"\xde\xad\xbe\xef", b"frame-2-tail"],
             )
 
-            # 3) Bounded WS capture: websocket_message must inspect only newly arrived frames (never copy full history)
-            #    and mark capture_status="truncated" + dropped_frames when max_bytes is exceeded.
+            # 3) Incremental WS capture: websocket_message must inspect only newly arrived frames (never copy full history)
+            #    and segment losslessly without arbitrary byte caps.
             class _TrackedMessages:
                 def __init__(self) -> None:
                     self._items: list[SimpleNamespace] = []
@@ -1669,7 +1673,6 @@ class Phase2ShipperAndProtocolsTests(unittest.TestCase):
             bounded_dir = Path(tmp) / "bounded_ws"
             bounded_addon = DeepSonarTrafficAuditAddon(
                 output_dir=str(bounded_dir),
-                max_bytes=1024,
                 ws_segment_frames=2,
             )
             tracked = _TrackedMessages()
@@ -1685,14 +1688,16 @@ class Phase2ShipperAndProtocolsTests(unittest.TestCase):
             bounded_flow.websocket.close_reason = "normal"
             bounded_addon.websocket_end(bounded_flow)
 
-            # Each accepted frame is read at most twice (once for ceiling check, once on segment slice); dropped frames never sliced.
+            # Each frame is read at most twice (once on delta scan, once on segment slice).
             self.assertLessEqual(max(tracked.index_reads.values()), 2)
             bounded_lines = [json.loads(line) for line in (bounded_dir / "records.ndjson").read_text(encoding="utf-8").strip().splitlines()]
-            self.assertGreaterEqual(len(bounded_lines), 2)
-            self.assertEqual(bounded_lines[-1]["capture_status"], "truncated")
-            self.assertEqual(bounded_lines[-1]["visibility_reason"], "ws_capture_limit_exceeded")
-            self.assertIs(bounded_lines[-1]["summary"]["truncated"], True)
-            self.assertGreater(bounded_lines[-1]["summary"]["dropped_frames"], 0)
+            self.assertEqual(len(bounded_lines), 3)
+            self.assertEqual(bounded_lines[-1]["capture_status"], "complete")
+            all_frames = []
+            for rec_line in bounded_lines:
+                ws_blob = json.loads(Path(rec_line["blob_path"]).read_text(encoding="utf-8"))
+                all_frames.extend(base64.b64decode(f["payload_base64"]) for f in ws_blob["ws_frames"])
+            self.assertEqual(len(all_frames), 4)
 
 
 class TlsFailureRequestRetentionSecurityTests(unittest.TestCase):
@@ -1788,11 +1793,10 @@ class TlsFailureRequestRetentionSecurityTests(unittest.TestCase):
         self.assertTrue(observed_verify_flags)
         self.assertTrue(all(flag is True for flag in observed_verify_flags), "upstream TLS verify must stay True")
 
-        # Byte quota ceiling must still degrade to truncated/storage_quota_exceeded on authorized TLS failure.
+        # Large decrypted request payloads on authorized TLS failure are preserved in full without byte quota truncation.
         with tempfile.TemporaryDirectory() as tmp:
             addon = DeepSonarTrafficAuditAddon(
                 output_dir=tmp,
-                max_bytes=1024,
                 allow_tls_decryption=True,
                 async_session_factory=_make_failing_session(
                     "curl: (60) SSL certificate problem: self-signed certificate"
@@ -1818,10 +1822,10 @@ class TlsFailureRequestRetentionSecurityTests(unittest.TestCase):
             )
             asyncio.run(addon.request(flow))
             rec = json.loads((Path(tmp) / "records.ndjson").read_text(encoding="utf-8").strip().splitlines()[0])
-            self.assertEqual(rec["capture_status"], "truncated")
-            self.assertEqual(rec["visibility_reason"], "storage_quota_exceeded")
-            self.assertIsNone(rec["blob_sha256"])
-            self.assertEqual(list((Path(tmp) / "blobs").glob("*")), [])
+            self.assertEqual(rec["capture_status"], "plaintext_unavailable")
+            self.assertIsNotNone(rec["blob_sha256"])
+            blob = json.loads(Path(rec["blob_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(base64.b64decode(blob["request"]["body_base64"]), b"Z" * 4096)
 
     def test_tls_failure_retention_fails_closed_when_capture_or_decryption_denied_or_non_target_class(self) -> None:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -2284,51 +2288,120 @@ class MemoryCapAndQueueBoundsTests(unittest.TestCase):
         self.assertEqual(opts.stream_large_bodies, "8m")
         self.assertIsNone(_MOD.apply_stream_large_bodies_option(SimpleNamespace(), "8m"))
 
-    def test_responseheaders_streams_large_content_length_without_buffering_past_cap(self) -> None:
+    def test_responseheaders_streams_large_content_length_and_spills_without_truncation(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import hashlib
+        import threading
+
+        uploaded_blobs: list[bytes] = []
+        ingested_records: list[dict[str, object]] = []
+        lock = threading.Lock()
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args: object) -> None:
+                return None
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b""
+                if self.path.endswith("/blobs"):
+                    digest = hashlib.sha256(raw).hexdigest()
+                    blob_key = f"traffic-evidence/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222/{digest[:2]}/{digest}"
+                    with lock:
+                        uploaded_blobs.append(raw)
+                    resp_body = json.dumps({
+                        "ok": True,
+                        "blob_key": blob_key,
+                        "sha256": digest,
+                        "bytes": len(raw),
+                        "content_type": self.headers.get("X-Traffic-Content-Type", "application/octet-stream"),
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(resp_body)
+                    return
+                if self.path.endswith("/ingest"):
+                    body = json.loads(raw.decode("utf-8"))
+                    with lock:
+                        ingested_records.extend(body.get("records", []))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
         old_env = os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_STREAM_LARGE_BODIES")
         os.environ["DEEPSONAR_TRAFFIC_AUDIT_STREAM_LARGE_BODIES"] = "4k"
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                addon = DeepSonarTrafficAuditAddon(output_dir=tmp, max_bytes=8 * 1024, stream_segment_bytes=0)
-                flow = SimpleNamespace(
-                    request=SimpleNamespace(
-                        host="large.local",
-                        pretty_host="large.local",
-                        port=80,
-                        scheme="http",
-                        method="GET",
-                        path="/huge.bin",
-                        pretty_url="http://large.local/huge.bin",
-                        headers=_Headers({}),
-                        raw_content=b"",
-                    ),
-                    response=SimpleNamespace(
-                        status_code=200,
-                        headers=_Headers({
-                            "Content-Type": "application/octet-stream",
-                            "Content-Length": str(32 * 1024),
-                        }),
-                        raw_content=b"",
-                        stream=False,
-                    ),
-                    server_conn=SimpleNamespace(peername=("127.0.0.1", 80), sockname=("127.0.0.1", 50000)),
-                    error=None,
-                    metadata={},
+                addon = DeepSonarTrafficAuditAddon(
+                    output_dir=tmp,
+                    stream_segment_bytes=0,
+                    blob_spill_threshold_bytes=4 * 1024,
+                    ingest_url=f"http://127.0.0.1:{port}/internal/traffic-audit/v1/attempts/22222222-2222-4222-8222-222222222222",
+                    ingest_token="ds_ta_stream_spill_token_0001",
+                    shipper_poll_interval_s=0.02,
+                    shipper_retry_delays_s=(),
                 )
-                addon.responseheaders(flow)
-                self.assertTrue(callable(flow.response.stream))
-                for _ in range(16):
-                    chunk = b"X" * 2048
-                    self.assertEqual(flow.response.stream(chunk), chunk)
-                self.assertEqual(flow.response.stream(b""), b"")
-                rec = addon.record_http_flow(flow)
-                self.assertIsNotNone(rec)
-                assert rec is not None
-                self.assertIs(flow.metadata.get("deepsonar_stream_truncated"), True)
-                self.assertEqual(rec["capture_status"], "truncated")
-                self.assertIn(rec["visibility_reason"], ("stream_capture_limit_exceeded", "storage_quota_exceeded"))
-                self.assertLessEqual(rec["summary"]["response_bytes"], 8 * 1024)
+                try:
+                    flow = SimpleNamespace(
+                        request=SimpleNamespace(
+                            host="large.local",
+                            pretty_host="large.local",
+                            port=80,
+                            scheme="http",
+                            method="GET",
+                            path="/huge.bin",
+                            pretty_url="http://large.local/huge.bin",
+                            headers=_Headers({}),
+                            raw_content=b"",
+                        ),
+                        response=SimpleNamespace(
+                            status_code=200,
+                            headers=_Headers({
+                                "Content-Type": "application/octet-stream",
+                                "Content-Length": str(32 * 1024),
+                            }),
+                            raw_content=b"",
+                            stream=False,
+                        ),
+                        server_conn=SimpleNamespace(peername=("127.0.0.1", 80), sockname=("127.0.0.1", 50000)),
+                        error=None,
+                        metadata={},
+                    )
+                    addon.responseheaders(flow)
+                    self.assertTrue(callable(flow.response.stream))
+                    expected_body = bytearray()
+                    for idx in range(16):
+                        chunk = bytes([65 + (idx % 26)]) * 2048
+                        expected_body.extend(chunk)
+                        self.assertEqual(flow.response.stream(chunk), chunk)
+                    self.assertEqual(flow.response.stream(b""), b"")
+                    rec = addon.record_http_flow(flow)
+                    self.assertIsNotNone(rec)
+                    assert rec is not None
+                    self.assertEqual(rec["capture_status"], "complete")
+                    self.assertEqual(rec["summary"]["response_bytes"], 32 * 1024)
+                    assert addon._shipper is not None
+                    self.assertTrue(addon._shipper.flush(timeout_s=5.0))
+                finally:
+                    addon.done()
+
+                self.assertEqual(len(uploaded_blobs), 1)
+                self.assertEqual(uploaded_blobs[0], bytes(expected_body))
+                self.assertEqual(len(ingested_records), 1)
+                raw_payload = ingested_records[0]["raw_payload"]  # type: ignore[index]
+                body_blob = raw_payload["response"]["body_blob"]  # type: ignore[index]
+                self.assertEqual(body_blob["bytes"], 32 * 1024)
+                self.assertEqual(body_blob["sha256"], hashlib.sha256(bytes(expected_body)).hexdigest())
+                self.assertNotIn("body_base64", raw_payload["response"])  # type: ignore[index]
         finally:
+            server.shutdown()
+            server.server_close()
             if old_env is None:
                 os.environ.pop("DEEPSONAR_TRAFFIC_AUDIT_STREAM_LARGE_BODIES", None)
             else:
@@ -2407,7 +2480,6 @@ class MemoryCapAndQueueBoundsTests(unittest.TestCase):
                     "attempt_id": "att-preexisting",
                     "agent_instance_id": "audit:preexisting",
                     "agent_role": "audit",
-                    "max_bytes": 2 * 1024 * 1024,
                     "allow_tls_decryption": True,
                     "platform_hosts": ["scheduler.internal"],
                     "gateway_hosts": ["custom-gw.internal"],
@@ -2422,7 +2494,6 @@ class MemoryCapAndQueueBoundsTests(unittest.TestCase):
                 self.assertEqual(addon.attempt_id, "att-preexisting")
                 self.assertEqual(addon.agent_instance_id, "audit:preexisting")
                 self.assertEqual(addon.agent_role, "audit")
-                self.assertEqual(addon.max_bytes, 2 * 1024 * 1024)
                 self.assertTrue(addon._tls_decryption_authorized)
             finally:
                 addon.done()

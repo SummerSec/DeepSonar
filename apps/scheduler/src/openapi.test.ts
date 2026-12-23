@@ -328,3 +328,63 @@ test("#1725 finding-research recluster OpenAPI defaults to dry_run and requires 
   assert.ok(resSchema?.required?.includes("duplicate_clusters"));
   assert.ok(resSchema?.required?.includes("conflicts"));
 });
+
+test("#1752 waiting-classification 与 recovery-diagnostics OpenAPI 区分身份核对与拒绝归因", () => {
+  const document = buildOpenApiDocument();
+  const paths = document.paths as Record<string, Record<string, any>>;
+  const waiting = paths["/jobs/waiting-classification"]?.get;
+  const diag = paths["/jobs/{id}/recovery-diagnostics"]?.get;
+  assert.ok(waiting && diag, "两个管理诊断只读接口必须在 OpenAPI 中登记");
+  assert.equal(waiting["x-deepsonar-scope"], "admin");
+  assert.equal(diag["x-deepsonar-scope"], "admin");
+  assert.match(String(waiting.description), /回执身份核对不等于归因已确认/);
+  assert.match(String(waiting.description), /model_repair_exhausted/);
+  assert.match(String(waiting.description), /unconfirmed_repair_exhausted/);
+  assert.match(String(diag.description), /回执身份核对不等于平台死路归因已确认/);
+
+  const expectedCategories = [
+    "unknown_effects",
+    "confirmed_platform_dead_end",
+    "model_repair_exhausted",
+    "unconfirmed_repair_exhausted",
+    "human_decision",
+    "authorized_operator",
+    "no_signal",
+  ];
+  const expectedCauses = ["platform_blocker", "model_correctable", "mixed", "unconfirmed", null];
+
+  const waitingSchema = waiting.responses["200"].content["application/json"].schema;
+  assert.equal(waitingSchema.additionalProperties, false);
+  const itemSchema = waitingSchema.properties.items.items;
+  assert.deepEqual(itemSchema.properties.category.enum, expectedCategories);
+  const waitingSignals = itemSchema.properties.signals;
+  assert.equal(waitingSignals.additionalProperties, false);
+  assert.deepEqual(waitingSignals.properties.rejected_completion_cause.enum, expectedCauses);
+  assert.ok(waitingSignals.required.includes("rejected_completion_cause"));
+  assert.ok(waitingSignals.required.includes("rejected_completion_error_codes"));
+  assert.ok(waitingSignals.required.includes("platform_recovery_failed"));
+
+  const diagSchema = diag.responses["200"].content["application/json"].schema;
+  assert.equal(diagSchema.additionalProperties, false);
+  assert.deepEqual(diagSchema.properties.classification.properties.category.enum, expectedCategories);
+  assert.deepEqual(
+    diagSchema.properties.classification.properties.signals.properties.rejected_completion_cause.enum,
+    expectedCauses,
+  );
+});
+
+test("#1761 画布列表 OpenAPI 声明只读布尔字段 has_running_job 且沿用 tasks:read", () => {
+  const document = buildOpenApiDocument();
+  const paths = document.paths as Record<string, Record<string, any>>;
+  const listOp = paths["/projects/{id}/canvases"]?.get;
+  assert.ok(listOp, "GET /projects/{id}/canvases 必须在 OpenAPI 中登记");
+  assert.equal(listOp["x-deepsonar-scope"], "tasks:read");
+  assert.match(String(listOp.description), /has_running_job/);
+  const listSchema = listOp.responses["200"].content["application/json"].schema;
+  assert.equal(listSchema.type, "array");
+  assert.ok(listSchema.items.required.includes("has_running_job"));
+  assert.equal(listSchema.items.properties.has_running_job.type, "boolean");
+  assert.match(String(paths["/canvases/{id}"]?.get?.description), /has_running_job/);
+  assert.match(String(paths["/canvases/{id}/summary"]?.get?.description), /has_running_job/);
+  assert.match(String(paths["/canvases/{id}/delta"]?.get?.description), /has_running_job/);
+});

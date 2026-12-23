@@ -175,7 +175,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
     // to inspect the governed Verify snapshot. It is still scheduler-owned
     // for priority/purpose, but unlike `verify_finding` it has no Finding
     // lifecycle and cannot confirm anything on its own.
-    const systemJobTypes = new Set(["hub_reason", "verify_finding", "report", NATIVE_PLATFORM_STATUS_SUMMARY]);
+    const systemJobTypes = new Set(["hub_reason", "verify_finding", "report", "goal_dispatcher", NATIVE_PLATFORM_STATUS_SUMMARY]);
     if (systemJobTypes.has(body.type.trim().toLowerCase()) || (reviewRequest && body.type.trim().toLowerCase() === "verify")) {
       return reply.code(409).send({ error: "scheduler-owned system Job types cannot be created through the public endpoint" });
     }

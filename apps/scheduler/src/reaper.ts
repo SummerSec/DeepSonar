@@ -484,8 +484,13 @@ function defaultCompletionRecoveryPumpArgs(recoveryCursor: string | null) {
     cursor: recoveryCursor,
     wake: triggerCompletionRecovery,
     stop: async (tx: typeof sql, job: Record<string, unknown>, request: { jobId: string; attemptId: string; reason: string; recoveryRef: string }) => {
-      const stopped = await createSqlJobLifecycleApplication(tx).failExecution(request.jobId, request.attemptId, request.reason,
-        { reason: request.reason, recovery_ref: request.recoveryRef });
+      const stopped = await createSqlJobLifecycleApplication(tx).failExecution(
+        request.jobId,
+        request.attemptId,
+        request.reason,
+        { reason: request.reason, recovery_ref: request.recoveryRef },
+        { allowWaitingHuman: job.status === "waiting_human" },
+      );
       if (!stopped) return null;
       await recordPendingTerminalCloseout(tx, {
         jobId: request.jobId,

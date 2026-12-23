@@ -7,12 +7,16 @@ import { persistPreparedJob } from "./job-creation.js";
 import { freezeJobRuntimeConfiguration } from "./job-runtime-freeze.js";
 import { freezeProjectKnowledgeCatalog } from "./domains/project-knowledge/catalog-snapshot.js";
 import { onKnowledgeJobTerminal } from "./domains/project-knowledge/recovery.js";
-import { emitProjectTaskStateEventInTx } from "./domains/delivery-automation/events.js";
+import {
+  notifyProjectGoalAutopilotInTx,
+  onGoalDispatcherJobTerminal,
+} from "./domains/project-goal-autopilot/index.js";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import {
   FindingProtocolConfig as FindingProtocolConfigSchema,
   CANONICAL_UUID_PATTERN,
+  GOAL_DISPATCHER_ROLE_NAME,
   SEMANTIC_EVENT_PAYLOAD_MAX_BYTES,
   isCurrentAgentCli,
   type EventEnvelopeInput,
@@ -453,7 +457,7 @@ export function priorityMatchesJob(input: SchedulingPriorityInput, priority: num
   return Number.isInteger(priority) && priority === fixedPriorityForJob(input);
 }
 
-const SCHEDULER_SYSTEM_JOB_TYPES = new Set(["hub_reason", "verify_finding", "verify", "report"]);
+const SCHEDULER_SYSTEM_JOB_TYPES = new Set(["hub_reason", "verify_finding", "verify", "report", "goal_dispatcher"]);
 
 export function isSchedulerOwnedVerificationFollowup(payload: Record<string, unknown>, parentJobType?: unknown): boolean {
   const followup = payload.verification_followup;
@@ -1031,7 +1035,10 @@ export async function createJobInTransaction(tx: Tx, input: CreateJobInput, assi
           knowledgeAssignment: assignment ?? null,
         },
       ),
-      { trustedTargetAuthorization: input.targetAuthorization },
+      {
+        trustedTargetAuthorization: input.targetAuthorization,
+        allowCanvaslessNoEgress: !input.canvasId && input.type === GOAL_DISPATCHER_ROLE_NAME,
+      },
     ),
   );
   snapshot = await freezeSnapshotEnvironment(tx as unknown as typeof sql, input.canvasId, snapshot);
@@ -1517,6 +1524,12 @@ export async function finalizeJob(
 
   if (job && await onKnowledgeJobTerminal(tx as unknown as typeof sql, job as { id: unknown }, status)) return true;
 
+  // ADR-0034：goal_dispatcher 系统 Job 终态不进入画布收敛，也不自触发循环唤醒
+  if (job?.type === "goal_dispatcher") {
+    await onGoalDispatcherJobTerminal(tx as unknown as typeof sql, job as { id: unknown; project_id?: unknown; payload_json?: unknown }, status, result?.error ?? null);
+    return true;
+  }
+
   // Report Job：成功写产物并把 Root 置 succeeded；失败走有界再派或 Root report_failed
   if (job?.type === "report") {
     if (status === "succeeded") {
@@ -1524,14 +1537,10 @@ export async function finalizeJob(
         summary: result?.summary ?? null, reportCitations: result?.reportCitations,
       });
       if (job.canvas_id) {
-        const [canvasRow] = await tx`SELECT target_json FROM canvases WHERE id = ${String(job.canvas_id)}`;
-        await emitProjectTaskStateEventInTx(tx as unknown as typeof sql, {
+        await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {
           projectId: String(job.project_id),
+          signal: "task_completed",
           canvasId: String(job.canvas_id),
-          jobId,
-          eventType: "project_task.converged",
-          reason: "report_succeeded",
-          targetJson: canvasRow?.target_json,
         });
       }
     } else {
@@ -1540,14 +1549,10 @@ export async function finalizeJob(
         error: result?.error ?? "report_failed",
       });
       if (job.canvas_id) {
-        const [canvasRow] = await tx`SELECT target_json FROM canvases WHERE id = ${String(job.canvas_id)}`;
-        await emitProjectTaskStateEventInTx(tx as unknown as typeof sql, {
+        await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {
           projectId: String(job.project_id),
+          signal: "task_failed",
           canvasId: String(job.canvas_id),
-          jobId,
-          eventType: "project_task.blocked",
-          reason: result?.error ?? "report_failed",
-          targetJson: canvasRow?.target_json,
         });
       }
     }
@@ -1612,28 +1617,27 @@ export async function finalizeJob(
       FROM canvases c WHERE c.id = ${canvasId}`;
     const targetObj = (canvasState?.target_json ?? {}) as Record<string, unknown>;
     const convergence = (targetObj.convergence ?? {}) as Record<string, unknown>;
-    if (canvasState?.root_status === "succeeded") {
-      await emitProjectTaskStateEventInTx(tx as unknown as typeof sql, {
+    const activeJobs = Number(canvasState?.active_jobs ?? 0);
+    if (canvasState?.root_status === "succeeded" || canvasState?.root_status === "analysis_complete") {
+      await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {
         projectId: String(job.project_id),
+        signal: "task_completed",
         canvasId,
-        jobId,
-        eventType: "project_task.converged",
-        reason: "root_succeeded",
-        targetJson: targetObj,
       });
     } else if (
       convergence.hub_paused === true
-      || (status === "failed" && Number(canvasState?.active_jobs ?? 0) === 0)
+      || (status === "failed" && activeJobs === 0)
     ) {
-      await emitProjectTaskStateEventInTx(tx as unknown as typeof sql, {
+      await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {
         projectId: String(job.project_id),
+        signal: "task_failed",
         canvasId,
-        jobId,
-        eventType: "project_task.blocked",
-        reason: typeof convergence.paused_reason === "string"
-          ? convergence.paused_reason
-          : (result?.error ?? status),
-        targetJson: targetObj,
+      });
+    } else if (activeJobs === 0) {
+      await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {
+        projectId: String(job.project_id),
+        signal: "task_idle",
+        canvasId,
       });
     }
   }

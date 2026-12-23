@@ -295,6 +295,18 @@ export function sortReportDeliverables(items: readonly ReportDeliverable[]): Rep
   });
 }
 
+/** 历史日期视图不评估当前是否过时，仅按生成时间倒序，同一时刻按报告 ID 稳定排序。 */
+export function sortHistoricalReportDeliverables(items: readonly ReportDeliverable[]): ReportDeliverable[] {
+  return [...items].sort((left, right) => {
+    const leftTs = Date.parse(left.generatedAt ?? left.updatedAt ?? left.evidenceSnapshotAt ?? "") || 0;
+    const rightTs = Date.parse(right.generatedAt ?? right.updatedAt ?? right.evidenceSnapshotAt ?? "") || 0;
+    if (rightTs !== leftTs) return rightTs - leftTs;
+    const leftKey = left.reportId ?? left.id;
+    const rightKey = right.reportId ?? right.id;
+    return leftKey.localeCompare(rightKey) || left.id.localeCompare(right.id);
+  });
+}
+
 export function countReportDeliverables(items: readonly Pick<ReportDeliverable, "status">[]): ReportDeliverableCounts {
   const counts: ReportDeliverableCounts = {
     readable: 0,

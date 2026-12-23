@@ -9,7 +9,7 @@ import { consumeEventRateLimit } from "../event-ingestion/rate-limit.js";
 import type { PlatformRuntimeHandlerContext } from "../platform-api/registry.js";
 import { hashJobSnapshot } from "../platform-api/tokens.js";
 import { registerKnowledgeBlob, writeKnowledgeBlob } from "./blobs.js";
-import { canonical, knowledgeEventId, reject, sha256, type KnowledgeDb } from "./types.js";
+import { canonical, KnowledgeOperationError, knowledgeEventId, reject, sha256, type KnowledgeDb } from "./types.js";
 import { ingestTaskKnowledgeSuggestions } from "./task-knowledge-ingest.js";
 
 export type SuggestionOwner = { projectId: string; canvasId: string; jobId: string; attemptId: string };
@@ -17,6 +17,12 @@ type SuggestionItem = Suggestion["items"][number];
 type Source = SuggestionItem["evidence_refs"][number];
 const operation = TASK_KNOWLEDGE_SUGGESTION_OPERATION;
 const credentialPattern = /-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:Bearer|Basic)\s+[A-Za-z0-9+/=_\-.]{12,}|\b(?:gh[opsur]_|github_pat_|sk-|xox[baprs]-)[\w-]{12,}|\bAKIA[A-Z0-9]{16}\b|[a-z][a-z0-9+.-]*:\/\/[^\s:/]+:[^\s/@]+@/iu;
+
+const rejectSuggestionStop = (code: string, message: string, nextAction: string, path?: string): never => {
+  throw new KnowledgeOperationError(code, message, "permanent_failure", nextAction, path);
+};
+const stringList = (value: unknown): string[] =>
+  Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 
 export function checkSuggestionSecrets(input: Suggestion, secrets: readonly string[]): void {
   for (const [i, item] of input.items.entries()) {
@@ -72,40 +78,127 @@ export async function submitTaskKnowledgeSuggestion(context: PlatformRuntimeHand
   runtime: { attemptId: string | null | undefined; secrets: readonly string[] }): Promise<Record<string, unknown>> {
   const input = SubmitTaskKnowledgeSuggestionPayload.parse(context.input);
   const { jobId, projectId, canvasId, idempotencyKey: key, tokenId } = context;
-  if (!key || !canvasId || !runtime.attemptId || runtime.secrets.length === 0)
-    return reject("KNOWLEDGE_SCOPE_DENIED", "Suggestion requires an active authorized runtime");
+  if (!runtime.attemptId || runtime.secrets.length === 0) {
+    return rejectSuggestionStop(
+      "KNOWLEDGE_JOB_INACTIVE",
+      "Suggestion requires an active runtime session",
+      "Stop this optional suggestion; the active Job or Attempt runtime is unavailable. Do not retry with a new Idempotency-Key; Scheduler must determine whether a governed recovery is permitted.",
+    );
+  }
+  if (!canvasId) {
+    return rejectSuggestionStop(
+      "KNOWLEDGE_JOB_INACTIVE",
+      "Suggestion Job or Canvas is unavailable",
+      "Stop this optional suggestion; the Job has no active Canvas binding. Do not retry with a new Idempotency-Key or treat this optional suggestion as a task completion blocker; continue normal task completion.",
+    );
+  }
+  if (!key) {
+    throw new KnowledgeOperationError(
+      "KNOWLEDGE_IDEMPOTENCY_REQUIRED",
+      "Suggestion requires an idempotency key",
+      "model_correctable",
+      "Provide a UUID Idempotency-Key, correct the request, and submit with a new Idempotency-Key while this Job and Attempt remain active; or omit this optional suggestion and continue normal task completion.",
+      "idempotency_key",
+    );
+  }
   checkSuggestionSecrets(input, runtime.secrets);
   const digest = controlInputDigest(input);
   const owner = { jobId, projectId, canvasId, attemptId: runtime.attemptId };
   return await db.begin(async raw => {
     const tx = raw as unknown as KnowledgeDb;
+    // 严格保持既有锁序：canvases -> jobs -> job_capability_tokens -> job_attempts
     const [canvas] = await tx`SELECT id FROM canvases WHERE id=${canvasId} AND project_id=${projectId} AND status='active' FOR UPDATE`;
-    const [job] = await tx`SELECT j.id,j.agent_snapshot_json FROM jobs j WHERE j.id=${jobId} AND j.project_id=${projectId}
-      AND j.canvas_id=${canvasId} AND j.status='running' AND j.lease_expires_at>statement_timestamp()
-      AND j.type NOT IN ('hub_reason','report') AND NOT EXISTS(SELECT 1 FROM project_knowledge_job_assignments a WHERE a.job_id=j.id)
+    const [job] = await tx`SELECT j.id,j.type,j.status,(j.lease_expires_at>statement_timestamp()) AS lease_active,
+      j.agent_snapshot_json,
+      EXISTS(SELECT 1 FROM project_knowledge_job_assignments a WHERE a.job_id=j.id) AS is_governance
+      FROM jobs j WHERE j.id=${jobId} AND j.project_id=${projectId} AND j.canvas_id=${canvasId}
       FOR UPDATE`;
-    if (!canvas || !job) return reject("KNOWLEDGE_JOB_INACTIVE", "Suggestion Job or Canvas is unavailable");
-    const [token] = await tx`SELECT id FROM job_capability_tokens WHERE id=${tokenId} AND job_id=${jobId}
-      AND project_id=${projectId} AND canvas_id=${canvasId} AND revoked_at IS NULL AND expires_at>statement_timestamp()
-      AND ${operation}=ANY(operation_ids) AND snapshot_sha256=${hashJobSnapshot(job.agent_snapshot_json)} FOR UPDATE`;
+    if (!canvas || !job || job.status !== "running" || !job.lease_active) {
+      return rejectSuggestionStop(
+        "KNOWLEDGE_JOB_INACTIVE",
+        "Suggestion Job or Canvas is unavailable",
+        "Stop this optional suggestion; the Job, lease, or Canvas is inactive. Do not retry with a new Idempotency-Key; Scheduler must determine whether a governed recovery is permitted.",
+      );
+    }
+    const [token] = await tx`SELECT id,revoked_at,(expires_at>statement_timestamp()) AS not_expired,
+      operation_ids,snapshot_sha256
+      FROM job_capability_tokens
+      WHERE id=${tokenId} AND job_id=${jobId} AND project_id=${projectId} AND canvas_id=${canvasId}
+      FOR UPDATE`;
     const [attempt] = await tx`SELECT id,session_id,status,cancel_requested FROM job_attempts
       WHERE job_id=${jobId} ORDER BY attempt_no DESC LIMIT 1 FOR UPDATE`;
     const [root] = await tx`SELECT id FROM canvas_nodes WHERE canvas_id=${canvasId} AND node_type='root'`;
     const [project] = await tx`SELECT id FROM projects WHERE id=${projectId} AND status='active'`;
-    const snapshot = job.agent_snapshot_json as { platform_tools?: string[] };
-    if (!attempt || attempt.id !== owner.attemptId || attempt.status !== "active" || attempt.cancel_requested || !root || !project
-      || !token || !snapshot?.platform_tools?.includes(operation))
-      return reject("KNOWLEDGE_SCOPE_DENIED", "Suggestion authorization or Attempt changed");
+    if (!project || !root) {
+      return rejectSuggestionStop(
+        "KNOWLEDGE_JOB_INACTIVE",
+        "Suggestion Project or Canvas root is unavailable",
+        "Stop this optional suggestion; the Project or task Canvas root is inactive. Do not retry with a new Idempotency-Key; Scheduler must determine whether a governed recovery is permitted.",
+      );
+    }
+    if (!attempt || attempt.id !== owner.attemptId || attempt.status !== "active" || attempt.cancel_requested) {
+      return rejectSuggestionStop(
+        "KNOWLEDGE_JOB_INACTIVE",
+        "Suggestion Attempt is no longer active",
+        "Stop this optional suggestion; this Attempt is inactive, superseded, or cancelling. Do not retry with a new Idempotency-Key; Scheduler must determine whether a governed recovery is permitted.",
+      );
+    }
+    if (!token || token.revoked_at || !token.not_expired) {
+      return rejectSuggestionStop(
+        "KNOWLEDGE_JOB_INACTIVE",
+        "Suggestion capability token is expired, revoked, or unavailable",
+        "Stop this optional suggestion; the Job capability token is no longer active. Do not retry with a new Idempotency-Key; Scheduler must determine whether a governed recovery is permitted.",
+      );
+    }
+    const snapshot = job.agent_snapshot_json as { platform_tools?: unknown } | null | undefined;
+    const snapshotTools = stringList(snapshot?.platform_tools);
+    const tokenOperations = stringList(token.operation_ids);
+    if (job.type === "hub_reason" || job.type === "report" || Boolean(job.is_governance)
+      || !snapshotTools.includes(operation) || !tokenOperations.includes(operation)) {
+      return rejectSuggestionStop(
+        "KNOWLEDGE_SCOPE_DENIED",
+        "Operation is not authorized for this Job",
+        "Stop this optional suggestion; the current Job grant does not authorize submit_task_knowledge_suggestion. Do not change permissions, retry the request, or treat this optional suggestion as a task completion blocker; continue normal task completion.",
+      );
+    }
+    if (String(token.snapshot_sha256) !== hashJobSnapshot(job.agent_snapshot_json)) {
+      return rejectSuggestionStop(
+        "KNOWLEDGE_SNAPSHOT_INVALID",
+        "Job snapshot no longer matches the capability token",
+        "Stop this optional suggestion and report the invalid frozen snapshot to Scheduler; the Agent cannot repair or replace the Job snapshot.",
+      );
+    }
     const [prior] = await tx`SELECT operation,input_digest,attempt_id,result_json FROM project_knowledge_receipts
       WHERE job_id=${jobId} AND idempotency_key=${key}`;
     if (prior) {
-      if (prior.operation !== operation || prior.input_digest !== digest || prior.attempt_id !== owner.attemptId)
-        return reject("KNOWLEDGE_IDEMPOTENCY_CONFLICT", "Idempotency key belongs to another submission");
+      if (prior.attempt_id !== owner.attemptId) {
+        return rejectSuggestionStop(
+          "KNOWLEDGE_IDEMPOTENCY_CONFLICT",
+          "Idempotency key belongs to another Attempt submission",
+          "Stop this conflicting suggestion; this Idempotency-Key already belongs to a prior Attempt of this Job. Preserve the prior receipt and do not assume this request was accepted or overwrite it; this optional suggestion does not block normal task completion.",
+          "idempotency_key",
+        );
+      }
+      if (prior.operation !== operation || prior.input_digest !== digest) {
+        return rejectSuggestionStop(
+          "KNOWLEDGE_IDEMPOTENCY_CONFLICT",
+          "Idempotency key belongs to another submission",
+          "Stop this conflicting suggestion; this Idempotency-Key already owns a different knowledge submission. Preserve the original receipt (reconcile via get_knowledge_receipt if authorized) and do not overwrite or replay an accepted or unknown effect; this optional suggestion does not block normal task completion.",
+          "idempotency_key",
+        );
+      }
       const { receipt_ref, receipt_status } = prior.result_json as Record<string, unknown>;
       return { accepted: true, operation, receipt_ref, receipt_status };
     }
     const [used] = await tx`SELECT event_id FROM event_dedup WHERE event_id=${key}`;
-    if (used || await readControlReceiptByKey(tx, jobId, key)) return reject("KNOWLEDGE_IDEMPOTENCY_CONFLICT", "Idempotency key belongs to another operation");
+    if (used || await readControlReceiptByKey(tx, jobId, key)) {
+      return rejectSuggestionStop(
+        "KNOWLEDGE_IDEMPOTENCY_CONFLICT",
+        "Idempotency key belongs to another operation",
+        "Stop this conflicting suggestion; this Idempotency-Key already belongs to another control operation. Preserve the original operation and do not assume this suggestion has a receipt; this optional suggestion does not block normal task completion.",
+        "idempotency_key",
+      );
+    }
     const [existing] = await tx`SELECT id FROM project_knowledge_receipts WHERE job_id=${jobId}
       AND attempt_id=${owner.attemptId} AND operation=${operation} LIMIT 1`;
     if (existing) return reject("KNOWLEDGE_SUGGESTION_ALREADY_ACCEPTED", "This Attempt has accepted a suggestion submission");
@@ -116,16 +209,27 @@ export async function submitTaskKnowledgeSuggestion(context: PlatformRuntimeHand
     for (const [i, item] of input.items.entries()) {
       const hashes: string[] = [];
       const contentHashes: string[] = [];
-      for (const ref of item.evidence_refs) {
+      for (const [j, ref] of item.evidence_refs.entries()) {
         const hash = await suggestionSourceHashes(tx, owner, ref);
-        if (!hash)
-          return reject("KNOWLEDGE_SCOPE_DENIED", "Suggestion source is unavailable in this Attempt", `items.${i}.evidence_refs`);
+        if (!hash) {
+          return reject(
+            "KNOWLEDGE_SUGGESTION_EVIDENCE_UNAVAILABLE",
+            "Suggestion source is unavailable in this Attempt",
+            `items.${i}.evidence_refs.${j}`,
+          );
+        }
         hashes.push(hash.integrity);
         contentHashes.push(hash.content);
       }
       const target = await resolveSuggestionTarget(tx, owner, item);
-      if (item.target && !target)
-        return reject("KNOWLEDGE_REVOKED", "Suggestion target version is unavailable", `items.${i}.target`);
+      if (item.target && !target) {
+        return rejectSuggestionStop(
+          "KNOWLEDGE_REVOKED",
+          "Suggestion target version is unavailable",
+          "Stop targeting this version for the optional suggestion; its usage or active baseline is unavailable or revoked in this Attempt. Do not bypass the frozen Job scope; omit target or skip this optional suggestion and continue normal task completion.",
+          `items.${i}.target`,
+        );
+      }
       ingestTargets.push(target ? { item_ref: target.item_ref, version_ref: target.version_ref } : null);
       sourceHashes.push(hashes);
       fingerprints.push(sha256(canonical({ ...item, target: target ? { item_ref: target.item_ref, version_ref: target.version_ref } : null, evidence_refs: [...new Set(contentHashes)].sort() })));

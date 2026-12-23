@@ -14,33 +14,46 @@ import {
 } from "../../project-knowledge-card.js";
 import {
   projectKnowledgeApi,
-  type KnowledgeDetail,
-  type KnowledgeFeedbackOutcome,
-  type KnowledgeGrant,
   type KnowledgeHumanReviewSummary,
   type KnowledgeListOrder,
   type KnowledgeListSort,
-  type KnowledgeUsage,
-  type KnowledgeVersion,
-  type KnowledgeVersionDetail,
 } from "../../ProjectKnowledgeApi";
 import { KnowledgeCatalogList, type KnowledgeCatalogItem } from "./KnowledgeCatalogList";
-import { KnowledgeDetailPane, type VersionFeedbackState } from "./KnowledgeDetailPane";
+import { KnowledgeDetailPane } from "./KnowledgeDetailPane";
 import { KnowledgeFilterBar } from "./KnowledgeFilterBar";
 import { KnowledgeCreateForm } from "./KnowledgeForms";
 import { useKnowledgeHumanReviews } from "./useKnowledgeHumanReviews";
+import { useKnowledgeWorkbenchDetail } from "./useKnowledgeWorkbenchDetail";
 
 export interface KnowledgeWorkbenchProps {
   scope: "project" | "global";
   projectId?: string;
 }
 
-function emptyFeedbackState(versionId = ""): VersionFeedbackState {
-  return { versionId, status: "loading", counts: null, items: [], nextOffset: null };
-}
-
 function shortRef(value: string | null | undefined): string {
   return value ? `${value.slice(0, 8)}…` : "—";
+}
+
+function isAbortError(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && (error as { name?: string }).name === "AbortError");
+}
+
+function mergeCatalogItems(
+  scope: "project" | "global",
+  current: readonly KnowledgeCatalogItem[],
+  incoming: readonly KnowledgeCatalogItem[],
+): KnowledgeCatalogItem[] {
+  const keyOf = (row: KnowledgeCatalogItem) => (scope === "global" ? `${row.project_id}:${row.id}` : row.id);
+  const seen = new Set(current.map(keyOf));
+  const merged = [...current];
+  for (const row of incoming) {
+    const key = keyOf(row);
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(row);
+    }
+  }
+  return merged;
 }
 
 export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps) {
@@ -82,30 +95,27 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
   const [kind, setKind] = useState("");
   const [status, setStatus] = useState("");
   const [query, setQuery] = useState("");
-  const [offset, setOffset] = useState(0);
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [pageSize, setPageSize] = useState(20);
 
   const [items, setItems] = useState<KnowledgeCatalogItem[]>([]);
   const [nextOffset, setNextOffset] = useState<number | null>(null);
   const [listLoading, setListLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const listEpochRef = useRef(0);
+  const loadMoreControllerRef = useRef<AbortController | null>(null);
 
-  const [detail, setDetail] = useState<KnowledgeDetail | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
-  const [detailError, setDetailError] = useState<string | null>(null);
-  const [versions, setVersions] = useState<KnowledgeVersion[]>([]);
-  const [nextVersionOffset, setNextVersionOffset] = useState<number | null>(null);
-  const [versionId, setVersionId] = useState<string | null>(null);
-  const versionIdRef = useRef<string | null>(null);
-  versionIdRef.current = versionId;
-  const loadedSelectionRef = useRef<string | null>(null);
-  const [version, setVersion] = useState<KnowledgeVersionDetail | null>(null);
+  useEffect(() => {
+    if (query === "") {
+      setDebouncedQuery("");
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedQuery(query), 220);
+    return () => window.clearTimeout(timer);
+  }, [query]);
 
-  const [versionFeedbackState, setVersionFeedbackState] = useState<VersionFeedbackState>(() => emptyFeedbackState());
-  const [feedbackOutcome, setFeedbackOutcome] = useState<KnowledgeFeedbackOutcome | "">("");
-  const [usageIndex, setUsageIndex] = useState<Record<string, KnowledgeUsage>>({});
-
-  const [grants, setGrants] = useState<KnowledgeGrant[]>([]);
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
@@ -117,19 +127,29 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
   const catalogScroll = useRef(0);
   const returnIntent = useRef(false);
 
-  const rememberUsage = (rows: readonly KnowledgeVersion[]) => {
-    setUsageIndex((current) => {
-      const next = { ...current };
-      let changed = false;
-      for (const row of rows) {
-        if (row.usage) {
-          next[row.id] = row.usage;
-          changed = true;
-        }
-      }
-      return changed ? next : current;
-    });
-  };
+  const {
+    detail,
+    setDetail,
+    detailLoading,
+    detailError,
+    versions,
+    nextVersionOffset,
+    versionId,
+    setVersionId,
+    version,
+    selectedVersionUsage,
+    currentFeedbackState,
+    feedbackOutcome,
+    setFeedbackOutcome,
+    grants,
+    loadMoreVersions,
+    loadMoreFeedback,
+  } = useKnowledgeWorkbenchDetail({
+    selectedProjectId,
+    selectedItemId,
+    canRead,
+    refresh,
+  });
 
   useEffect(() => {
     if (scope === "global" && actorProjectId) {
@@ -146,165 +166,98 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
   useEffect(() => {
     if (!canRead) return;
     if (scope === "project" && !projectId) return;
+    const controller = new AbortController();
     let active = true;
+    loadMoreControllerRef.current?.abort();
+    loadMoreControllerRef.current = null;
+    const epoch = listEpochRef.current + 1;
+    listEpochRef.current = epoch;
     setListLoading(true);
+    setLoadingMore(false);
     setListError(null);
+    setLoadMoreError(null);
     const req = scope === "global"
       ? projectKnowledgeApi.listGlobal({
           project_id: projectFilter || undefined,
           kind: kind || undefined,
           status: status || undefined,
-          query: query || undefined,
+          query: debouncedQuery || undefined,
           sort,
           order,
-          offset,
+          offset: 0,
           limit: pageSize,
-        })
+        }, controller.signal)
       : projectKnowledgeApi.list(projectId!, {
           kind: kind || undefined,
           status: status || undefined,
-          query: query || undefined,
+          query: debouncedQuery || undefined,
           sort,
           order,
-          offset,
+          offset: 0,
           limit: pageSize,
-        });
+        }, controller.signal);
     req
       .then((result) => {
-        if (!active) return;
+        if (!active || controller.signal.aborted || listEpochRef.current !== epoch) return;
         setItems(result.items);
         setNextOffset(result.next_offset);
         setListLoading(false);
       })
       .catch((error) => {
-        if (!active) return;
+        if (!active || controller.signal.aborted || isAbortError(error) || listEpochRef.current !== epoch) return;
         setListError(formatKnowledgeError(error));
         setListLoading(false);
       });
-    return () => { active = false; };
-  }, [scope, projectId, canRead, projectFilter, kind, status, query, sort, order, offset, pageSize, refresh, listRefresh]);
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [scope, projectId, canRead, projectFilter, kind, status, debouncedQuery, sort, order, pageSize, refresh, listRefresh]);
 
-  useEffect(() => {
-    if (!canRead || !selectedProjectId || !selectedItemId) {
-      loadedSelectionRef.current = null;
-      setDetail(null);
-      setVersions([]);
-      setNextVersionOffset(null);
-      setVersion(null);
-      setVersionId(null);
-      return;
-    }
-    const selectionToken = `${selectedProjectId}:${selectedItemId}`;
-    const sameItemRefresh = loadedSelectionRef.current === selectionToken;
-    loadedSelectionRef.current = selectionToken;
-    if (!sameItemRefresh) {
-      setVersionId(null);
-      versionIdRef.current = null;
-    }
-    let active = true;
-    setDetailError(null);
-    setDetailLoading(true);
-    setVersion(null);
-    setVersions([]);
-    projectKnowledgeApi.detail(selectedProjectId, selectedItemId)
-      .then(async (result) => {
-        if (!active) return;
-        setDetail(result);
-        setVersions(result.versions);
-        rememberUsage(result.versions);
-        setNextVersionOffset(result.versions_next_offset);
-        setDetailLoading(false);
-        const fallback = result.active_version_id ?? result.versions[0]?.id ?? null;
-        const wanted = sameItemRefresh ? versionIdRef.current : null;
-        if (!wanted) {
-          setVersionId(fallback);
-          return;
-        }
-        try {
-          await projectKnowledgeApi.version(selectedProjectId, selectedItemId, wanted);
-          setVersionId(wanted);
-        } catch {
-          setVersionId(fallback);
-        }
-      })
-      .catch((error) => {
-        if (!active) return;
-        setDetail(null);
-        setDetailError(formatKnowledgeError(error));
-        setDetailLoading(false);
-      });
-    return () => { active = false; };
-  }, [selectedProjectId, selectedItemId, canRead, refresh]);
-
-  useEffect(() => {
-    setFeedbackOutcome("");
-  }, [selectedProjectId, selectedItemId, versionId]);
-
-  useEffect(() => {
-    if (!canRead || !selectedProjectId || !selectedItemId || !versionId) {
-      setVersion(null);
-      setGrants([]);
-      return;
-    }
-    let active = true;
-    setDetailError(null);
-    projectKnowledgeApi.version(selectedProjectId, selectedItemId, versionId)
-      .then((detailVersion) => {
-        if (!active) return;
-        setVersion(detailVersion);
-        if (detailVersion.item.kind === "skill" && typeof projectKnowledgeApi.grants === "function") {
-          projectKnowledgeApi.grants(selectedProjectId, selectedItemId, versionId)
-            .then((versionGrants) => { if (active) setGrants(versionGrants); })
-            .catch(() => { if (active) setGrants([]); });
-        } else {
-          setGrants([]);
-        }
-      })
-      .catch((error) => {
-        if (active) setDetailError(formatKnowledgeError(error));
-      });
-    return () => { active = false; };
-  }, [selectedProjectId, selectedItemId, versionId, canRead, refresh]);
-
-  useEffect(() => {
-    if (!canRead || !selectedProjectId || !selectedItemId || !versionId) {
-      setVersionFeedbackState(emptyFeedbackState());
-      return;
-    }
-    if (typeof projectKnowledgeApi.versionFeedback !== "function") {
-      setVersionFeedbackState({
-        versionId,
-        status: "ready",
-        counts: { total: 0, success: 0, failure: 0, inapplicable: 0, unrated: 0 },
-        items: [],
-        nextOffset: null,
-      });
-      return;
-    }
-    const wanted = versionId;
-    let active = true;
-    setVersionFeedbackState(emptyFeedbackState(wanted));
-    projectKnowledgeApi.versionFeedback(selectedProjectId, selectedItemId, wanted, {
-      outcome: feedbackOutcome || undefined,
-      limit: 10,
-      offset: 0,
-    })
+  const loadMoreItems = useCallback(() => {
+    if (!canRead || nextOffset === null || listLoading || loadingMore) return;
+    if (scope === "project" && !projectId) return;
+    const epoch = listEpochRef.current;
+    loadMoreControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadMoreControllerRef.current = controller;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    const req = scope === "global"
+      ? projectKnowledgeApi.listGlobal({
+          project_id: projectFilter || undefined,
+          kind: kind || undefined,
+          status: status || undefined,
+          query: debouncedQuery || undefined,
+          sort,
+          order,
+          offset: nextOffset,
+          limit: pageSize,
+        }, controller.signal)
+      : projectKnowledgeApi.list(projectId!, {
+          kind: kind || undefined,
+          status: status || undefined,
+          query: debouncedQuery || undefined,
+          sort,
+          order,
+          offset: nextOffset,
+          limit: pageSize,
+        }, controller.signal);
+    req
       .then((result) => {
-        if (!active) return;
-        setVersionFeedbackState({
-          versionId: wanted,
-          status: "ready",
-          counts: result.counts,
-          items: Array.isArray(result.items) ? result.items : [],
-          nextOffset: result.next_offset ?? null,
-        });
+        if (controller.signal.aborted || listEpochRef.current !== epoch) return;
+        setItems((current) => mergeCatalogItems(scope, current, result.items));
+        setNextOffset(result.items.length > 0 ? result.next_offset : null);
       })
-      .catch(() => {
-        if (!active) return;
-        setVersionFeedbackState({ versionId: wanted, status: "error", counts: null, items: [], nextOffset: null });
+      .catch((error) => {
+        if (controller.signal.aborted || isAbortError(error) || listEpochRef.current !== epoch) return;
+        setLoadMoreError(formatKnowledgeError(error));
+      })
+      .finally(() => {
+        if (loadMoreControllerRef.current === controller) loadMoreControllerRef.current = null;
+        if (!controller.signal.aborted && listEpochRef.current === epoch) setLoadingMore(false);
       });
-    return () => { active = false; };
-  }, [selectedProjectId, selectedItemId, versionId, feedbackOutcome, canRead, refresh]);
+  }, [canRead, debouncedQuery, kind, listLoading, loadingMore, nextOffset, order, pageSize, projectFilter, projectId, scope, sort, status]);
 
   const syncHumanReviewSummary = useCallback((pid: string, iid: string, summary: KnowledgeHumanReviewSummary) => {
     setItems((current) => current.map((row) => (
@@ -436,7 +389,6 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
   }
 
   const setSort = (nextSort: KnowledgeListSort) => {
-    setOffset(0);
     setParams((current) => {
       const next = new URLSearchParams(current);
       if (nextSort === "updated") next.delete("sort");
@@ -447,7 +399,6 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
 
   const toggleOrder = () => {
     const nextOrder: KnowledgeListOrder = order === "desc" ? "asc" : "desc";
-    setOffset(0);
     setParams((current) => {
       const next = new URLSearchParams(current);
       if (nextOrder === "desc") next.delete("order");
@@ -467,10 +418,10 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
 
   const clearFilters = () => {
     setQuery("");
+    setDebouncedQuery("");
     setKind("");
     setStatus("");
     if (scope === "global" && !actorProjectId) setProjectFilter("");
-    setOffset(0);
     setParams((current) => {
       const next = new URLSearchParams(current);
       next.delete("sort");
@@ -522,57 +473,14 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
     }
   }
 
-  async function loadMoreVersions() {
-    if (!selectedProjectId || !selectedItemId || nextVersionOffset === null) return;
-    try {
-      const page = await projectKnowledgeApi.versions(selectedProjectId, selectedItemId, nextVersionOffset);
-      rememberUsage(page.items);
-      setVersions((current) => [...current, ...page.items.filter((item) => !current.some((prior) => prior.id === item.id))]);
-      setNextVersionOffset(page.next_offset);
-    } catch (error) {
-      setDetailError(formatKnowledgeError(error));
-    }
-  }
-
-  async function loadMoreFeedback() {
-    if (!selectedProjectId || !selectedItemId || !versionId || versionFeedbackState.nextOffset === null) return;
-    const wanted = versionId;
-    try {
-      const page = await projectKnowledgeApi.versionFeedback(selectedProjectId, selectedItemId, wanted, {
-        outcome: feedbackOutcome || undefined,
-        limit: 10,
-        offset: versionFeedbackState.nextOffset,
-      });
-      setVersionFeedbackState((current) => {
-        if (current.versionId !== wanted) return current;
-        const incoming = Array.isArray(page.items) ? page.items : [];
-        return {
-          ...current,
-          counts: page.counts,
-          items: [...current.items, ...incoming.filter((entry) => !current.items.some((prior) => prior.id === entry.id))],
-          nextOffset: page.next_offset ?? null,
-        };
-      });
-    } catch {
-      // 保留已有明细
-    }
-  }
-
-  const selectedVersionUsage = version
-    ? versions.find((entry) => entry.id === version.id)?.usage ?? usageIndex[version.id] ?? null
-    : null;
-  const currentFeedbackState = version && versionFeedbackState.versionId === version.id
-    ? versionFeedbackState
-    : null;
-
   const filterSummary = (() => {
     if (listLoading && items.length === 0) return "正在加载…";
     if (listError) return "读取失败";
     if (items.length === 0) return "当前显示 0 条";
-    if (offset > 0 || nextOffset !== null) {
-      return `第 ${offset + 1}–${offset + items.length} 条${nextOffset !== null ? "（有更多）" : ""}`;
+    if (nextOffset !== null) {
+      return `已载 ${items.length} 条（滚动加载更多）`;
     }
-    return `当前显示 ${items.length} 条`;
+    return `共 ${items.length} 条`;
   })();
 
   const catalogSection = (
@@ -587,14 +495,13 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
       order={order}
       onToggleOrder={toggleOrder}
       loading={listLoading}
+      loadingMore={loadingMore}
       error={listError}
-      offset={offset}
-      pageSize={pageSize}
+      loadMoreError={loadMoreError}
       nextOffset={nextOffset}
       hasActiveFilters={hasActiveFilters}
       onOpenItem={openItem}
-      onPrevPage={() => setOffset(Math.max(0, offset - pageSize))}
-      onNextPage={() => setOffset(nextOffset ?? offset)}
+      onLoadMore={loadMoreItems}
       onRetry={() => setRefresh((value) => value + 1)}
       onClearFilters={hasActiveFilters ? clearFilters : undefined}
     />
@@ -714,19 +621,19 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
           showProjectFilter={scope === "global" && !actorProjectId}
           projectOptions={projectOptions}
           projectFilter={projectFilter}
-          onChangeProjectFilter={(value) => { setProjectFilter(value); setOffset(0); }}
+          onChangeProjectFilter={(value) => setProjectFilter(value)}
           query={query}
-          onChangeQuery={(value) => { setQuery(value); setOffset(0); }}
+          onChangeQuery={(value) => setQuery(value)}
           kind={kind}
-          onChangeKind={(value) => { setKind(value); setOffset(0); }}
+          onChangeKind={(value) => setKind(value)}
           status={status}
-          onChangeStatus={(value) => { setStatus(value); setOffset(0); }}
+          onChangeStatus={(value) => setStatus(value)}
           sort={sort}
           onChangeSort={setSort}
           order={order}
           onToggleOrder={toggleOrder}
           pageSize={pageSize}
-          onChangePageSize={(value) => { setPageSize(value); setOffset(0); }}
+          onChangePageSize={(value) => setPageSize(value)}
           summary={filterSummary}
           onClear={hasActiveFilters ? clearFilters : undefined}
         />

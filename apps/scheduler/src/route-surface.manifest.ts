@@ -55,12 +55,10 @@ PUT /projects/:id/knowledge/:itemId/human-review
 DELETE /projects/:id/knowledge/:itemId/human-review
 POST /projects/:id/knowledge/grants/:grantId/revoke
 POST /projects/:id/knowledge/:itemId/versions/:versionId/revoke
-GET /projects/:id/automation-rules
-POST /projects/:id/automation-rules
-PATCH /projects/:id/automation-rules/:ruleId
-DELETE /projects/:id/automation-rules/:ruleId
-POST /projects/:id/automation-rules/:ruleId/trigger
-GET /projects/:id/automation-receipts
+GET /projects/:id/goal-autopilot
+PUT /projects/:id/goal-autopilot/goal
+POST /projects/:id/goal-autopilot/rounds
+PATCH /projects/:id/goal-autopilot/state
 GET /projects/:id/delivery-summary
 GET /delivery-summary
 DELETE /agent-roles/:id
@@ -98,6 +96,7 @@ GET /canvases/:id/facts/:nodeId
 GET /canvases/:id/facts/summary
 GET /canvases/:id/surface-traffic
 GET /canvases/:id/traffic
+GET /canvases/:id/traffic/facets
 GET /canvases/:id/finding-research
 GET /canvases/:id/nodes/:nodeId
 GET /canvases/:id/quality
@@ -167,6 +166,7 @@ GET /projects/:id/role-configs
 GET /projects/:id/roles
 GET /projects/:id/settings
 GET /projects/:id/traffic
+GET /projects/:id/traffic/facets
 GET /projects/:id/traffic-audit-policy
 GET /projects/:id/shared-assets
 GET /projects/:id/shared-assets/policy
@@ -199,7 +199,9 @@ GET /tasks/:canvasId/retry-availability
 GET /terminal-ws
 GET /tokens
 GET /traffic-audit
+GET /traffic-audit/facets
 GET /traffic-audit/:id
+GET /traffic-audit/:id/download
 GET /traffic-audit/:id/raw
 GET /users
 GET /workers
@@ -265,6 +267,7 @@ POST /imports/:id/apply
 POST /imports/:id/cancel
 POST /imports/:id/preview
 POST /internal/traffic-audit/v1/attempts/:attemptId/attach
+POST /internal/traffic-audit/v1/attempts/:attemptId/blobs
 POST /internal/traffic-audit/v1/attempts/:attemptId/ingest
 POST /jobs
 POST /jobs/:id/cancel
@@ -375,12 +378,10 @@ PUT /projects/{id}/knowledge/{itemId}/human-review
 DELETE /projects/{id}/knowledge/{itemId}/human-review
 POST /projects/{id}/knowledge/grants/{grantId}/revoke
 POST /projects/{id}/knowledge/{itemId}/versions/{versionId}/revoke
-GET /projects/{id}/automation-rules
-POST /projects/{id}/automation-rules
-PATCH /projects/{id}/automation-rules/{ruleId}
-DELETE /projects/{id}/automation-rules/{ruleId}
-POST /projects/{id}/automation-rules/{ruleId}/trigger
-GET /projects/{id}/automation-receipts
+GET /projects/{id}/goal-autopilot
+PUT /projects/{id}/goal-autopilot/goal
+POST /projects/{id}/goal-autopilot/rounds
+PATCH /projects/{id}/goal-autopilot/state
 GET /projects/{id}/delivery-summary
 GET /delivery-summary
 DELETE /agent-roles/{id}
@@ -410,6 +411,7 @@ GET /canvases/{id}/facts/summary
 GET /canvases/{id}/facts/{nodeId}
 GET /canvases/{id}/surface-traffic
 GET /canvases/{id}/traffic
+GET /canvases/{id}/traffic/facets
 GET /canvases/{id}/finding-research
 GET /canvases/{id}/messages
 GET /canvases/{id}/messages/{messageId}/attachments/{versionId}/content
@@ -478,6 +480,7 @@ GET /projects/{id}/role-configs
 GET /projects/{id}/roles
 GET /projects/{id}/settings
 GET /projects/{id}/traffic
+GET /projects/{id}/traffic/facets
 GET /projects/{id}/traffic-audit-policy
 GET /projects/{id}/shared-assets
 GET /projects/{id}/shared-assets/policy
@@ -509,7 +512,9 @@ GET /skill-sources
 GET /skill-sources/{id}
 GET /tokens
 GET /traffic-audit
+GET /traffic-audit/facets
 GET /traffic-audit/{id}
+GET /traffic-audit/{id}/download
 GET /traffic-audit/{id}/raw
 GET /users
 GET /workers

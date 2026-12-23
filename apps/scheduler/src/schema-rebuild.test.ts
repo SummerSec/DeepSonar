@@ -79,9 +79,10 @@ test("official catalog backfill overwrites builtin prompts and keeps project rol
   assert.doesNotMatch(overwrite ?? "", /SELECT r\.id/);
   assert.match(insertMissing ?? "", /rc\.project_id IS NULL/);
   const roleDesc = agentRoleDescriptionOverwriteSql(body);
-  assert.equal(roleDesc.length, 2);
+  assert.equal(roleDesc.length, 3);
   assert.match(roleDesc[0] ?? "", /WHERE name = 'verify'/);
   assert.match(roleDesc[1] ?? "", /WHERE name = 'report'/);
+  assert.match(roleDesc[2] ?? "", /WHERE name = 'goal_dispatcher'/);
   const moduleUpdate = roleConfigModuleBackfillSql(body);
   assert.match(moduleUpdate, /modules_json = '\[\]'::jsonb/);
   assert.match(moduleUpdate, /vuln-definitions/);
@@ -97,7 +98,7 @@ test("rebuild plan treats catalog tables as baseline-owned when source is empty"
      CREATE TABLE role_configs (id uuid);`,
   );
   assert.equal(manifest.has("schema_meta"), true);
-  assert.equal(SCHEMA_VERSION, 98);
+  assert.equal(SCHEMA_VERSION, 100);
   const dataLayerBackfill = legacyRuntimeDataLayersBackfillSql();
   assert.match(dataLayerBackfill, /UPDATE runtime_data_layers/);
   assert.match(dataLayerBackfill, /SET enabled = true/);

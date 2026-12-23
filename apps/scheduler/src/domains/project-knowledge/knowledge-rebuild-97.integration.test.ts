@@ -264,7 +264,7 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
 
     const history = await captureHistory(db);
 
-    // 3. 只读 plan：确认 v97 → v98 仅新增 project_knowledge_human_reviews，无丢表，不改历史。
+    // 3. 只读 plan：确认 v97 → v99 新增知识人工评审与目标自动补位表、精确退役旧手工自动化三表，不改历史。
     process.env.DATABASE_URL = target.url.toString();
     const reserve = () => db.reserve() as unknown as Promise<MigrationConnection & { release: () => void }>;
     const preview = await rebuildSchemaOnReservedSession(reserve, { mode: "plan", terminateScheduler: false });
@@ -272,8 +272,17 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
     assert.equal(preview.plan.currentVersion, 97);
     assert.equal(preview.plan.targetVersion, SCHEMA_VERSION);
     assert.equal(preview.plan.alreadyCurrent, false);
-    assert.deepEqual(preview.plan.droppedTables, []);
-    assert.deepEqual(preview.plan.newTables, ["project_knowledge_human_reviews"]);
+    assert.deepEqual(preview.plan.droppedTables, [
+      "project_automation_events",
+      "project_automation_receipts",
+      "project_automation_rules",
+    ]);
+    assert.deepEqual(preview.plan.newTables, [
+      "project_knowledge_human_reviews",
+      "project_goal_rounds",
+      "project_goal_revisions",
+      "project_autodispatch_decisions",
+    ]);
     assert.deepEqual(await captureHistory(db), history, "plan 预览不得改写 v97 历史记录");
     const [afterPlan] = await db`SELECT to_regclass('public.project_knowledge_human_reviews')::text AS human_reviews`;
     assert.equal(afterPlan?.human_reviews, null);

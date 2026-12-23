@@ -40,7 +40,6 @@ export interface SidecarTrafficAuditConfigPayload {
   agent_instance_id: string | null;
   agent_role: string;
   allow_tls_decryption: boolean;
-  max_bytes: number;
   platform_hosts: string[];
 }
 
@@ -65,7 +64,6 @@ export function buildSidecarTrafficAuditConfigPayload(input: {
     agent_instance_id: cfg.agentInstanceId ?? null,
     agent_role: cfg.agentRole || "unknown",
     allow_tls_decryption: cfg.allowTlsDecryption === true,
-    max_bytes: Math.max(1024, Math.floor(cfg.maxBytes)),
     platform_hosts: [...new Set((cfg.platformHosts ?? []).filter(Boolean))],
   };
 }

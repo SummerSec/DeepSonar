@@ -745,3 +745,168 @@ test("viewer role renders read-only human review counts without interactive vote
     env.restore();
   }
 });
+
+test("KnowledgeWorkbench incrementally appends pages on scroll intersection and TaskKnowledgeSection lazy-loads next_offset", async () => {
+  const env = installDom();
+  const observerCallbacks: Array<IntersectionObserverCallback> = [];
+  class FakeIntersectionObserver {
+    constructor(cb: IntersectionObserverCallback) {
+      observerCallbacks.push(cb);
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+    takeRecords() { return []; }
+    root = null;
+    rootMargin = "";
+    thresholds = [];
+  }
+  const prevIO = Object.getOwnPropertyDescriptor(globalThis, "IntersectionObserver");
+  Object.defineProperty(globalThis, "IntersectionObserver", { value: FakeIntersectionObserver, writable: true, configurable: true });
+
+  const { createRoot } = await import("react-dom/client");
+  const { MemoryRouter, Route, Routes } = await import("react-router-dom");
+  const { AuthProvider } = await import("../auth");
+  const { ProjectKnowledgePage } = await import("./ProjectKnowledgePage");
+  const { TaskKnowledgeSection } = await import("../components/TaskKnowledgeSection");
+
+  const origApi = { ...api };
+  const origKnowledge = { ...projectKnowledgeApi };
+
+  const makeKnowledgeItem = (idx: number): KnowledgeItem => ({
+    id: `kb-${idx}`,
+    project_id: "project-lazy",
+    kind: "memory",
+    logical_key: `key-${idx}`,
+    title: `懒加载条目 ${idx}`,
+    keywords_json: [],
+    status: "active",
+    active_version_id: `ver-${idx}`,
+    version: 1,
+    content_sha256: "a".repeat(64),
+    generation: 1,
+    updated_at: "2026-12-20T00:00:00.000Z",
+  });
+
+  const offsets: number[] = [];
+  const canvasOffsets: number[] = [];
+  Object.assign(api, {
+    authStatus: async () => ({ auth_required: true }),
+    authMe: async () => ({
+      authenticated: true,
+      auth_required: true,
+      actor: { type: "api_token", id: "reader", name: "reader", role: "operator", scopes: ["projects:read"] },
+    }),
+    projects: async () => [],
+    credentials: async () => [],
+  });
+  Object.assign(projectKnowledgeApi, {
+    list: async (_pid: string, params: { offset?: number } = {}) => {
+      const off = params.offset ?? 0;
+      offsets.push(off);
+      if (off === 0) return { items: [makeKnowledgeItem(1), makeKnowledgeItem(2)], next_offset: 2 };
+      return { items: [makeKnowledgeItem(3)], next_offset: null };
+    },
+    listCanvas: async (_cid: string, params: { offset?: number } = {}) => {
+      const off = params.offset ?? 0;
+      canvasOffsets.push(off);
+      const makeTaskItem = (n: number) => ({
+        id: `tk-${n}`,
+        project_id: "project-lazy",
+        project_name: "Lazy Project",
+        canvas_id: "canvas-lazy",
+        kind: "memory" as const,
+        logical_key: `tk-key-${n}`,
+        title: `任务知识 ${n}`,
+        pinned_title: `任务知识 ${n}`,
+        pinned_summary: null,
+        pinned_version_id: `tv-${n}`,
+        pinned_version: 1,
+        pinned_content_sha256: "a".repeat(64),
+        pinned_created_at: "2026-12-20T00:00:00.000Z",
+        pinned_revoked_at: null,
+        current_title: `任务知识 ${n}`,
+        current_status: "active",
+        current_active_version_id: `tv-${n}`,
+        current_version: 1,
+        generation: 1,
+        updated_at: "2026-12-20T00:00:00.000Z",
+        relations: ["used" as const],
+        adopted: true,
+        linked_at: "2026-12-20T00:00:00.000Z",
+      });
+      if (off === 0) return { items: [makeTaskItem(1), makeTaskItem(2)], next_offset: 2 };
+      return { items: [makeTaskItem(3)], next_offset: null };
+    },
+  });
+
+  const doc = env.dom.window.document;
+  const root = createRoot(doc.getElementById("root")!);
+  const flush = async (ms = 0) => { await act(async () => { await new Promise((r) => setTimeout(r, ms)); }); };
+
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          MemoryRouter,
+          { initialEntries: ["/projects/project-lazy/knowledge"] },
+          createElement(
+            AuthProvider,
+            null,
+            createElement(
+              Routes,
+              null,
+              createElement(Route, { path: "/projects/:projectId/knowledge", element: createElement(ProjectKnowledgePage) }),
+            ),
+          ),
+        ),
+      );
+    });
+    await flush();
+    assert.deepEqual(offsets, [0]);
+    assert.match(doc.body.textContent ?? "", /懒加载条目 1/);
+    assert.match(doc.body.textContent ?? "", /懒加载条目 2/);
+    assert.doesNotMatch(doc.body.textContent ?? "", /懒加载条目 3/);
+    assert.ok(observerCallbacks.length >= 1, "knowledge catalog mounts infinite scroll observer");
+
+    await act(async () => {
+      observerCallbacks.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+    });
+    await flush();
+    assert.deepEqual(offsets, [0, 2]);
+    assert.match(doc.body.textContent ?? "", /懒加载条目 1/);
+    assert.match(doc.body.textContent ?? "", /懒加载条目 3/);
+
+    observerCallbacks.length = 0;
+    await act(async () => {
+      root.render(
+        createElement(
+          MemoryRouter,
+          null,
+          createElement(
+            AuthProvider,
+            null,
+            createElement(TaskKnowledgeSection, { projectId: "project-lazy", canvasId: "canvas-lazy" }),
+          ),
+        ),
+      );
+    });
+    await flush();
+    assert.deepEqual(canvasOffsets, [0]);
+    assert.match(doc.body.textContent ?? "", /任务知识 1/);
+    assert.doesNotMatch(doc.body.textContent ?? "", /任务知识 3/);
+    await act(async () => {
+      observerCallbacks.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+    });
+    await flush();
+    assert.deepEqual(canvasOffsets, [0, 2]);
+    assert.match(doc.body.textContent ?? "", /任务知识 3/);
+  } finally {
+    Object.assign(api, origApi);
+    Object.assign(projectKnowledgeApi, origKnowledge);
+    await act(async () => root.unmount());
+    if (prevIO) Object.defineProperty(globalThis, "IntersectionObserver", prevIO);
+    else Reflect.deleteProperty(globalThis, "IntersectionObserver");
+    env.restore();
+  }
+});

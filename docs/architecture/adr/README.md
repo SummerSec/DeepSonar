@@ -84,6 +84,7 @@ ADR 记录**已定案**的架构决策及其理由，让「为什么这样建」
 | [0031](0031-project-surface-ledger.md) | 项目级目标对象台账采用对象观测分离、版本固定证据与读时基线比对 | 提议（2026-12-15 修订）；已采纳 #1631/#1635 评审并同步 #1632 前端基线，待首版静态双样本实现验收后转已采纳 | #1631 / FR-CANVAS-005 / FR-CTRL-001 / FR-ASSET-001 / NFR-UX-001 |
 | [0032](0032-shared-asset-version-references.md) | 消息与报告各自固定共享资产版本，跨实例保留来源 | 已采纳，工程验收以最终提交为准 | #1649 / FR-ASSET-001 / FR-RPT-001 / FR-RPT-002 / FR-XFER-001 |
 | [0033](0033-shared-asset-on-demand-delivery.md) | 共享资产按 Job 冻结候选上限与按 Attempt 受控按需只读交付 | 已采纳（2026-12-22）；阶段 A–D 工程实现与隔离 CI 实证（PostgreSQL、Docker 26+、单节点 kind Kubernetes）已落地，自动分类保持建议层；独立人工标注留出集、生产 S3、多节点生产 Kubernetes 与真实模型收益未实测 | [#1668](https://github.com/SummerSec/DeepSonar/pull/1668) / #1723 / #1727–#1734 / #1736–#1739 / FR-ASSET-003 / FR-ASSET-004 / FR-JOB-004 / FR-JOB-005 / FR-JOB-009 / FR-CTRL-001 / FR-CTRL-007 / FR-CTRL-009 / FR-RPT-001 / FR-RPT-002 / NFR-SEC-001 / NFR-UX-001 |
+| [0034](0034-project-goal-autodispatch.md) | 项目目标驱动的单项目自动补位与旧手工规则后端退役 | 已采纳（2026-12-22；Slice 1–3 工程实现落地，schema v99，工程验收以最终提交 Actions 全绿为准；真实模型收益保持 `unknown`） | #1688 / #1689 / #1764 / #1766 / FR-TASK-001 / FR-TASK-002 / FR-TASK-004 / FR-TASK-006 / FR-TASK-008 / FR-TASK-009 / FR-CTRL-001 / FR-CTRL-007 / FR-CTRL-008 / FR-CTRL-009 / NFR-UX-001 / NFR-SEC-001 / NFR-REL-001 / NFR-REL-009 / CON-001 / CON-002 / CON-003 / CON-004 / CON-005 / CON-009 |
 
 ---
 

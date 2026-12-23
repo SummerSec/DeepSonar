@@ -26,7 +26,13 @@ export interface JobLifecycleOperations {
   retryProvisioning: (jobId: string, error: string, snapshotIdentity: Record<string, string>, resourceLabels: Record<string, string>, reason?: "provision_retry" | "provision_admission_deferred") => Promise<JobLifecycleRow | null>;
   retryTruncatedExecution: (jobId: string, error: string, snapshotIdentity: Record<string, string>, resourceLabels: Record<string, string>) => Promise<JobLifecycleRow | null>;
   retryContextWindowExceeded: (jobId: string, error: string, snapshotIdentity: Record<string, string>, resourceLabels: Record<string, string>) => Promise<JobLifecycleRow | null>;
-  failExecution: (jobId: string, attemptId: string, error: string, outcome: { reason: string; [key: string]: unknown }) => Promise<JobLifecycleRow | null>;
+  failExecution: (
+    jobId: string,
+    attemptId: string,
+    error: string,
+    outcome: { reason: string; [key: string]: unknown },
+    options?: { allowWaitingHuman?: boolean },
+  ) => Promise<JobLifecycleRow | null>;
   reapExecutionTimeout: () => Promise<JobLifecycleRow[]>;
   reapProvisionTimeout: (provisionSec: number) => Promise<JobLifecycleRow[]>;
   reapLeaseOrphans: () => Promise<JobLifecycleRow[]>;

@@ -227,6 +227,18 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
     "- 边界：只能确认当前 Job 收件箱中的消息；不得猜测 message_id 或确认其他 Job 的消息。每个 message_id 成功 ACK 一次即可。",
     '- 示例：`{"message_id":"<uuid>","summary":"已按补充范围调整探索重点"}`',
   ].join("\n"),
+  propose_next_tasks: [
+    "### `propose_next_tasks` — 提案下一批推进项目目标的独立任务",
+    "- 仅 `goal_dispatcher` 系统角色可用。参数：`tasks`（1..allowed_dispatch_count 项，每项必填 `title`、`content`、`dedupe_rationale`，可选 `allow_egress`、`task_contract`、`environment`、`shared_asset_inputs`）与 `summary`。",
+    "- 边界：不得重复已有活跃/等待人工/暂停/定时的任务标题，也不得重启用户暂停、定时或归档的任务；所有任务在 Scheduler 单事务内复核目标修订、空闲槽位与契约预检，可修正错误返回 RepairFeedback。",
+    '- 示例：`{"tasks":[{"title":"审计支付回调签名校验","content":"核查支付回调接口验签与重放保护，提交可复现事实或安全发现。","dedupe_rationale":"既有任务仅覆盖登录认证，尚未覆盖支付回调模块"}],"summary":"补位 1 项支付回调验签审计任务"}`',
+  ].join("\n"),
+  enter_idle_sleep: [
+    "### `enter_idle_sleep` — 标记项目目标已达成或进入事件驱动休眠",
+    "- 仅 `goal_dispatcher` 系统角色可用。参数：`reason_code`（`goal_achieved|waiting_human|insufficient_inputs`）与 `reason_detail`（1..1000 字符）。",
+    "- 边界：当现有证据已覆盖当前轮次目标时使用 `goal_achieved`；当剩余工作全部依赖阻塞的人工输入或缺少必要前置输入时使用 `waiting_human` 或 `insufficient_inputs`。相同项目状态指纹下平台不会再次消耗 LLM。",
+    '- 示例：`{"reason_code":"goal_achieved","reason_detail":"登录认证与支付回调两项核心目标均已完成交付并收敛。"}`',
+  ].join("\n"),
 };
 
 /** 生成本 Job 实际授权的平台工具说明；不会向 Worker 展示未授权工具。 */
@@ -260,6 +272,8 @@ const PLATFORM_TOOL_CAUTIONS: Record<string, string> = {
   publish_shared_asset: "注意：只发布普通 /workspace 工作文件；不得发布平台运行目录或 CLI 用户/配置目录中的内容，拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。",
   publish_workspace_snapshot: "注意：仅发布 /workspace 下不含符号链接、硬链接与凭据文件的普通目录为只读 source_baseline；快照仅作输入基线，不构成 Fact/Finding。",
   ack_human_message: "注意：只有显式 ACK 才算已确认；message_id 必须来自注入文本，不得用自然语言替代；拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。",
+  propose_next_tasks: "注意：tasks 长度不得超过本轮 allowed_dispatch_count，不得与已有活跃/等待/暂停/定时任务重复；收到可修正拒绝按 RepairFeedback 调整后重提，随后调用 mark_job_done 结束。",
+  enter_idle_sleep: "注意：确认无需派发新任务时调用一次 enter_idle_sleep，随后调用 mark_job_done 结束；不要同时调用 propose_next_tasks 与 enter_idle_sleep。",
 };
 
 /**

@@ -9,8 +9,6 @@ import {
 } from "./burp-filter.js";
 import {
   CreateProjectTrafficAuditSchema,
-  DEFAULT_MAX_BYTES_PER_ATTEMPT,
-  DEFAULT_MAX_BYTES_PER_PROJECT,
   DEFAULT_RETENTION_DAYS,
   TRAFFIC_AUDIT_INGEST_BODY_LIMIT_BYTES,
   TRAFFIC_POST_FILTER_SCAN_LIMIT,
@@ -19,8 +17,16 @@ import {
   normalizePathEvidence,
   parseTrafficSortDir,
   resolveAttribution,
+  resolveGlobalTrafficAuditRetentionDays,
 } from "./contract.js";
-import { ingestTrafficRecordIdempotent, purgeExpiredTrafficEvidence, queryTrafficEvidence } from "./store.js";
+import {
+  ingestTrafficRecordIdempotent,
+  purgeExpiredTrafficEvidence,
+  putTrafficBodyBlobStream,
+  queryTrafficEvidence,
+  readBlobPrefix,
+} from "./store.js";
+import { LocalBlobStore } from "../../blob-store/local.js";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
 import os from "node:os";
@@ -151,10 +157,17 @@ test("missing agent instance resolves to unknown attribution without guessing", 
   });
 });
 
-test("policy patch schema validates bounded retention and rejects unknown fields", () => {
+test("policy patch schema validates bounded retention, nullable inheritance, and rejects unknown fields", () => {
   assert.equal(TrafficAuditPolicyPatchSchema.safeParse({ enabled: true, retention_days: 14 }).success, true);
+  assert.equal(TrafficAuditPolicyPatchSchema.safeParse({ retention_days: null }).success, true);
   assert.equal(TrafficAuditPolicyPatchSchema.safeParse({ retention_days: 0 }).success, false);
+  assert.equal(TrafficAuditPolicyPatchSchema.safeParse({ retention_days: 3651 }).success, false);
+  assert.equal(TrafficAuditPolicyPatchSchema.safeParse({ max_bytes_per_attempt: 1024 }).success, false);
   assert.equal(TrafficAuditPolicyPatchSchema.safeParse({ unexpected_flag: true }).success, false);
+  assert.equal(resolveGlobalTrafficAuditRetentionDays({}), DEFAULT_RETENTION_DAYS);
+  assert.equal(resolveGlobalTrafficAuditRetentionDays({ traffic_audit_retention_days: 45 }), 45);
+  assert.equal(resolveGlobalTrafficAuditRetentionDays({ traffic_audit_retention_days: 0 }), DEFAULT_RETENTION_DAYS);
+  assert.equal(resolveGlobalTrafficAuditRetentionDays({ traffic_audit_retention_days: null }), DEFAULT_RETENTION_DAYS);
 });
 
 test("Burp filter & search supports methods, status classes, MIME, extensions, regex, case, negative search, and body/header locations", () => {
@@ -255,7 +268,6 @@ test("#1546 Phase 2 ingest token lease enforces per-attempt binding, attach trac
     attemptId: attemptA,
     agentInstanceId: "audit:44444444:22222222",
     agentRole: "audit",
-    maxBytes: 1024 * 1024,
   });
 
   assert.ok(issued.token.startsWith("ds_ta_"));
@@ -329,51 +341,63 @@ test("#1567 missing project traffic audit policy defaults enabled+TLS, preserves
   assert.equal(missingWithoutEgress.enabled, false);
   assert.equal(missingWithoutEgress.allow_tls_decryption, false);
 
-  const explicitlyDisabledDb = (async () => [{
-    project_id: projectId,
-    enabled: false,
-    allow_tls_decryption: false,
-    authorized_scope_json: {},
-    retention_days: DEFAULT_RETENTION_DAYS,
-    max_bytes_per_attempt: DEFAULT_MAX_BYTES_PER_ATTEMPT,
-    max_bytes_per_project: DEFAULT_MAX_BYTES_PER_PROJECT,
-    updated_by: "operator",
-    updated_at: "2026-12-13T00:00:00.000Z",
-  }]) as unknown as Parameters<typeof freezeTrafficAuditPolicyForProject>[2];
+  const explicitlyDisabledDb = ((strings: TemplateStringsArray) => {
+    const q = strings.join("?");
+    if (q.includes("FROM global_settings")) return Promise.resolve([{ rules_json: { traffic_audit_retention_days: 45 } }]);
+    return Promise.resolve([{
+      project_id: projectId,
+      enabled: false,
+      allow_tls_decryption: false,
+      authorized_scope_json: {},
+      retention_days: null,
+      updated_by: "operator",
+      updated_at: "2026-12-13T00:00:00.000Z",
+    }]);
+  }) as unknown as Parameters<typeof freezeTrafficAuditPolicyForProject>[2];
   const disabledWithEgress = await freezeTrafficAuditPolicyForProject(projectId, true, explicitlyDisabledDb);
   assert.equal(disabledWithEgress.enabled, false);
   assert.equal(disabledWithEgress.allow_tls_decryption, false);
+  assert.equal(disabledWithEgress.retention_days, 45);
+  assert.equal(disabledWithEgress.retention_days_source, "global");
 
-  const metadataOnlyDb = (async () => [{
-    project_id: projectId,
-    enabled: true,
-    allow_tls_decryption: false,
-    authorized_scope_json: {},
-    retention_days: DEFAULT_RETENTION_DAYS,
-    max_bytes_per_attempt: DEFAULT_MAX_BYTES_PER_ATTEMPT,
-    max_bytes_per_project: DEFAULT_MAX_BYTES_PER_PROJECT,
-    updated_by: "operator",
-    updated_at: "2026-12-13T00:00:00.000Z",
-  }]) as unknown as Parameters<typeof freezeTrafficAuditPolicyForProject>[2];
+  const metadataOnlyDb = ((strings: TemplateStringsArray) => {
+    const q = strings.join("?");
+    if (q.includes("FROM global_settings")) return Promise.resolve([{ rules_json: { traffic_audit_retention_days: 45 } }]);
+    return Promise.resolve([{
+      project_id: projectId,
+      enabled: true,
+      allow_tls_decryption: false,
+      authorized_scope_json: {},
+      retention_days: 14,
+      updated_by: "operator",
+      updated_at: "2026-12-13T00:00:00.000Z",
+    }]);
+  }) as unknown as Parameters<typeof freezeTrafficAuditPolicyForProject>[2];
   const metadataOnlyWithEgress = await freezeTrafficAuditPolicyForProject(projectId, true, metadataOnlyDb);
   assert.equal(metadataOnlyWithEgress.enabled, true);
   assert.equal(metadataOnlyWithEgress.allow_tls_decryption, false);
+  assert.equal(metadataOnlyWithEgress.retention_days, 14);
+  assert.equal(metadataOnlyWithEgress.retention_days_source, "project");
 
-  const authorizedDb = (async () => [{
-    project_id: projectId,
-    enabled: true,
-    allow_tls_decryption: true,
-    authorized_scope_json: {},
-    retention_days: DEFAULT_RETENTION_DAYS,
-    max_bytes_per_attempt: DEFAULT_MAX_BYTES_PER_ATTEMPT,
-    max_bytes_per_project: DEFAULT_MAX_BYTES_PER_PROJECT,
-    updated_by: "operator",
-    updated_at: "2026-12-13T00:00:00.000Z",
-  }]) as unknown as Parameters<typeof freezeTrafficAuditPolicyForProject>[2];
+  const authorizedDb = ((strings: TemplateStringsArray) => {
+    const q = strings.join("?");
+    if (q.includes("FROM global_settings")) return Promise.resolve([{ rules_json: {} }]);
+    return Promise.resolve([{
+      project_id: projectId,
+      enabled: true,
+      allow_tls_decryption: true,
+      authorized_scope_json: {},
+      retention_days: null,
+      updated_by: "operator",
+      updated_at: "2026-12-13T00:00:00.000Z",
+    }]);
+  }) as unknown as Parameters<typeof freezeTrafficAuditPolicyForProject>[2];
 
   const authorizedWithEgress = await freezeTrafficAuditPolicyForProject(projectId, true, authorizedDb);
   assert.equal(authorizedWithEgress.enabled, true);
   assert.equal(authorizedWithEgress.allow_tls_decryption, true);
+  assert.equal(authorizedWithEgress.retention_days, DEFAULT_RETENTION_DAYS);
+  assert.equal(authorizedWithEgress.retention_days_source, "global");
 
   const authorizedWithoutEgress = await freezeTrafficAuditPolicyForProject(projectId, false, authorizedDb);
   assert.equal(authorizedWithoutEgress.enabled, false);
@@ -517,43 +541,6 @@ test("ingest idempotency distinguishes exact/fallback retries from conflicting s
     { kind: "degraded_duplicate" },
   );
 
-  // Server-quota-truncated existing row proves identical input ONLY when unpersisted_payload_sha256 matches.
-  assert.deepEqual(
-    compareExistingTrafficRecord(
-      {
-        ...existing,
-        capture_status: "truncated",
-        visibility_reason: "attempt_storage_quota_exceeded",
-        summary_json: { unpersisted_payload_sha256: "a".repeat(64) },
-        blob_sha256: null,
-      },
-      sameIncoming,
-    ),
-    { kind: "exact_duplicate" },
-  );
-  const diffQuotaBody = compareExistingTrafficRecord(
-    {
-      ...existing,
-      capture_status: "truncated",
-      visibility_reason: "attempt_storage_quota_exceeded",
-      summary_json: { unpersisted_payload_sha256: "a".repeat(64) },
-      blob_sha256: null,
-    },
-    { ...sameIncoming, blobSha256: "b".repeat(64) },
-  );
-  assert.deepEqual(diffQuotaBody, { kind: "conflict", mismatchedFields: ["payload_sha256"] });
-  const unprovableQuotaRow = compareExistingTrafficRecord(
-    {
-      ...existing,
-      capture_status: "truncated",
-      visibility_reason: "attempt_storage_quota_exceeded",
-      summary_json: {},
-      blob_sha256: null,
-    },
-    sameIncoming,
-  );
-  assert.deepEqual(unprovableQuotaRow, { kind: "conflict", mismatchedFields: ["payload_sha256"] });
-
   // Differing attribution, explicit observed_at, path, or payload hash on the same seq is explicit conflict.
   assert.deepEqual(
     compareExistingTrafficRecord(existing, { ...sameIncoming, agentInstanceId: "audit:other" }),
@@ -584,7 +571,6 @@ test("ingest idempotency distinguishes exact/fallback retries from conflicting s
     canvasId: "22222222-2222-4222-8222-222222222222",
     jobId: "33333333-3333-4333-8333-333333333333",
     attemptId,
-    maxBytes: 1024 * 1024,
   });
   let totalPersisted = 0;
 
@@ -994,11 +980,16 @@ test("ingestTrafficRecordIdempotent keeps zero-drop sessions active on target in
     const tx = Object.assign((strings: TemplateStringsArray, ...values: unknown[]) => {
       const q = strings.join("?");
       if (q.includes("FROM project_traffic_audit_policies")) {
-        return Promise.resolve([{ project_id: projectId, enabled: true, allow_tls_decryption: true, retention_days: 30, max_bytes_per_attempt: 64 * 1024 * 1024, max_bytes_per_project: 1024 * 1024 * 1024 }]);
+        return Promise.resolve([{ project_id: projectId, enabled: true, allow_tls_decryption: true, retention_days: 30 }]);
+      }
+      if (q.includes("FROM global_settings")) {
+        return Promise.resolve([{ rules_json: {} }]);
+      }
+      if (q.includes("FROM projects")) {
+        return Promise.resolve([{ id: projectId }]);
       }
       if (q.includes("pg_advisory_xact_lock")) return Promise.resolve([]);
       if (q.includes("FROM traffic_evidence_records") && q.includes("SELECT *")) return Promise.resolve([]);
-      if (q.includes("SELECT COALESCE(SUM(blob_bytes)")) return Promise.resolve([{ total: "0" }]);
       if (q.includes("INSERT INTO traffic_evidence_records")) {
         return Promise.resolve([{
           id: `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}`,
@@ -1008,7 +999,7 @@ test("ingestTrafficRecordIdempotent keeps zero-drop sessions active on target in
           method: "GET", scheme: "https", target_host: "target.internal", target_port: 443, path_query: "/test",
           status_code: null, observed_proxy_entry: null, observed_target_ip: null, observed_egress_ip: null,
           path_evidence_json: { target_host: "target.internal", target_port: 443, dns_candidates: [], configured_proxy_hops: [], observed_proxy_entry: null, observed_target_ip: null, observed_egress_ip: null, evidence_sources: { dns: "unavailable", proxy_config: "unavailable", proxy_entry: "unavailable", target_ip: "unavailable", egress_ip: "unavailable" } },
-          dns_evidence_json: null, summary_json: {}, blob_key: null, blob_sha256: null, blob_bytes: 0,
+          dns_evidence_json: null, summary_json: {}, blob_key: null, auxiliary_blob_keys: [], blob_sha256: null, blob_bytes: 0,
           retention_until: new Date("2027-01-15T00:00:00.000Z"), expires_at: new Date("2027-01-15T00:00:00.000Z"), deleted_at: null, deleted_by: null, deletion_reason: null,
           observed_at: new Date("2026-12-16T12:00:00.000Z"), created_at: new Date("2026-12-16T12:00:00.000Z"),
         }]);
@@ -1031,9 +1022,9 @@ test("ingestTrafficRecordIdempotent keeps zero-drop sessions active on target in
       observedAt: "2026-12-16T12:00:00.000Z",
     }, { db: mockDb });
     // Values layout in INSERT INTO traffic_capture_sessions:
-    // [0..6]=ids/mode, [7]=insertStatus, [8..13]=flags/counters/alerts,
-    // [14]=quotaHit(update), [15]=blobBytes(update), [16]=Boolean(quotaHit), [17]=isCaptureFailed, [18]=isTruncated
-    return { insertStatus: sessionSqlValues[7], isCaptureFailed: sessionSqlValues[17], isTruncated: sessionSqlValues[18] };
+    // [0..6]=ids/mode, [7]=insertStatus, [8]=decryptionAuthorized, [9]=blobBytes,
+    // [10..11]=null alerts, [12]=blobBytes(update), [13]=isCaptureFailed, [14]=isTruncated
+    return { insertStatus: sessionSqlValues[7], isCaptureFailed: sessionSqlValues[13], isTruncated: sessionSqlValues[14] };
   }
 
   assert.deepEqual(await runCase("interrupted", 1), { insertStatus: "active", isCaptureFailed: false, isTruncated: false });
@@ -1129,7 +1120,7 @@ test("startTrafficAuditRetentionCleanup respects intervalSec=0, prevents overlap
   assert.equal(runs, runsAfterStop, "stop() must prevent subsequent ticks");
 });
 
-test("purgeExpiredTrafficEvidence claims expired rows inside a transaction before deleting unreferenced blobs", async () => {
+test("purgeExpiredTrafficEvidence physically deletes expired rows inside a transaction before deleting unreferenced envelope and auxiliary blobs", async () => {
   const events: string[] = [];
   const deletedKeys: string[] = [];
 
@@ -1146,21 +1137,21 @@ test("purgeExpiredTrafficEvidence claims expired rows inside a transaction befor
     },
   };
 
-  // 1. Commits FOR UPDATE SKIP LOCKED update + audit first, skips blobs still referenced by active rows,
-  //    and deletes unreferenced blobs only after commit.
+  // 1. Commits FOR UPDATE SKIP LOCKED physical DELETE + audit first, skips blobs still referenced by active rows,
+  //    and deletes unreferenced envelope + auxiliary body blobs only after commit.
   const makeDb = (opts: {
-    claimedRows: Array<{ id: string; blob_key: string | null }>;
+    claimedRows: Array<{ id: string; blob_key: string | null; auxiliary_blob_keys?: string[] }>;
     stillReferenced?: string[];
     failOnAudit?: boolean;
   }) => {
     const tx = Object.assign((strings: TemplateStringsArray | Record<string, unknown>) => {
       if (!Array.isArray(strings)) return strings;
       const q = strings.join("?");
-      if (q.includes("FOR UPDATE SKIP LOCKED") && q.includes("UPDATE traffic_evidence_records")) {
-        events.push("tx:claim_update");
+      if (q.includes("FOR UPDATE SKIP LOCKED") && q.includes("DELETE FROM traffic_evidence_records")) {
+        events.push("tx:claim_delete");
         return Promise.resolve(opts.claimedRows);
       }
-      if (q.includes("SELECT DISTINCT blob_key")) {
+      if (q.includes("SELECT DISTINCT ref_key AS blob_key")) {
         events.push("tx:check_refs");
         return Promise.resolve((opts.stillReferenced ?? []).map((blob_key) => ({ blob_key })));
       }
@@ -1189,22 +1180,30 @@ test("purgeExpiredTrafficEvidence claims expired rows inside a transaction befor
   const res = await purgeExpiredTrafficEvidence({
     db: makeDb({
       claimedRows: [
-        { id: "id-1", blob_key: "traffic-evidence/p/a/01/unreferenced" },
-        { id: "id-2", blob_key: "traffic-evidence/p/a/02/shared-live" },
+        {
+          id: "id-1",
+          blob_key: "traffic-evidence/p/a/01/unreferenced",
+          auxiliary_blob_keys: ["traffic-evidence/p/a/03/large-body"],
+        },
+        { id: "id-2", blob_key: "traffic-evidence/p/a/02/shared-live", auxiliary_blob_keys: [] },
       ],
       stillReferenced: ["traffic-evidence/p/a/02/shared-live"],
     }),
     blobStore: mockStore,
   });
-  assert.deepEqual(res, { expiredCount: 2, blobsDeleted: 1 });
-  assert.deepEqual(deletedKeys, ["traffic-evidence/p/a/01/unreferenced"]);
+  assert.deepEqual(res, { expiredCount: 2, blobsDeleted: 2 });
+  assert.deepEqual(deletedKeys, [
+    "traffic-evidence/p/a/01/unreferenced",
+    "traffic-evidence/p/a/03/large-body",
+  ]);
   assert.deepEqual(events, [
     "tx:begin",
-    "tx:claim_update",
+    "tx:claim_delete",
     "tx:check_refs",
     "tx:audit",
     "tx:commit",
     "delete:traffic-evidence/p/a/01/unreferenced",
+    "delete:traffic-evidence/p/a/03/large-body",
   ]);
 
   // 2. Concurrent restore/write leaving 0 claimable rows must never touch BlobStore or write audit.
@@ -1216,7 +1215,7 @@ test("purgeExpiredTrafficEvidence claims expired rows inside a transaction befor
   });
   assert.deepEqual(zeroRes, { expiredCount: 0, blobsDeleted: 0 });
   assert.deepEqual(deletedKeys, []);
-  assert.deepEqual(events, ["tx:begin", "tx:claim_update", "tx:commit"]);
+  assert.deepEqual(events, ["tx:begin", "tx:claim_delete", "tx:commit"]);
 
   // 3. Transaction rollback before commit must never delete any blob.
   events.length = 0;
@@ -1232,5 +1231,52 @@ test("purgeExpiredTrafficEvidence claims expired rows inside a transaction befor
     /audit_write_failed/,
   );
   assert.deepEqual(deletedKeys, []);
-  assert.deepEqual(events, ["tx:begin", "tx:claim_update", "tx:check_refs", "tx:audit", "tx:rollback"]);
+  assert.deepEqual(events, ["tx:begin", "tx:claim_delete", "tx:check_refs", "tx:audit", "tx:rollback"]);
+});
+
+test("putTrafficBodyBlobStream + readBlobPrefix stream large bodies and bound preview bytes", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "traffic-stream-blob-"));
+  try {
+    const store = new LocalBlobStore(dir);
+    const projectId = "11111111-1111-4111-8111-111111111111";
+    const attemptId = "22222222-2222-4222-8222-222222222222";
+    const chunks = [Buffer.alloc(128 * 1024, 0x41), Buffer.alloc(256 * 1024, 0x42)];
+    async function* gen() {
+      for (const c of chunks) yield c;
+    }
+    const stored = await putTrafficBodyBlobStream(projectId, attemptId, gen(), { blobStore: store });
+    assert.equal(stored.bytes, 384 * 1024);
+    assert.match(stored.blobKey, /^traffic-evidence\/11111111-1111-4111-8111-111111111111\/22222222-2222-4222-8222-222222222222\//);
+    const preview = await readBlobPrefix(store, stored.blobKey, 1024);
+    assert.equal(preview.truncated, true);
+    assert.equal(preview.buffer.byteLength, 1024);
+    assert.ok(preview.buffer.equals(Buffer.alloc(1024, 0x41)));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("queryTrafficEvidence skips COUNT(*) OVER() and facet queries when includeFacets=false and includeTotal=false", async () => {
+  const executedQueries: string[] = [];
+  const fakeDb = ((strings: TemplateStringsArray) => {
+    const text = strings.join(" ");
+    if (text.startsWith("ORDER BY ")) return { __sqlFragment: text };
+    executedQueries.push(text);
+    return Promise.resolve([]);
+  }) as unknown as Parameters<typeof queryTrafficEvidence>[1];
+
+  const res = await queryTrafficEvidence(
+    {
+      projectId: "11111111-1111-4111-8111-111111111111",
+      limit: 50,
+      includeFacets: false,
+      includeTotal: false,
+    },
+    fakeDb,
+  );
+  assert.equal(res.total, null);
+  assert.equal(res.facets, undefined);
+  assert.ok(!executedQueries.some((q) => q.includes("COUNT(*) OVER()")), "must skip window COUNT(*)");
+  assert.ok(!executedQueries.some((q) => q.includes("SELECT DISTINCT")), "must skip facet DISTINCT scan");
+  assert.ok(!executedQueries.some((q) => q.includes("record_counts")), "must skip scope facet GROUP BY scans");
 });

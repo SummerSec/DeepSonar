@@ -120,9 +120,17 @@ export function createJobLifecycleApplication(
 }
 
 /** 事务先锁 Job，再锁活动 Attempt。换代或收到取消后，旧执行不能推进状态。 */
-export async function lockActiveExecution(tx: JobLifecycleDatabase, jobId: string, attemptId: string): Promise<boolean> {
-  const [job] = await tx`SELECT id FROM jobs WHERE id=${jobId}
-    AND status IN ('claimed','provisioning','running') FOR UPDATE`;
+export async function lockActiveExecution(
+  tx: JobLifecycleDatabase,
+  jobId: string,
+  attemptId: string,
+  options?: { allowWaitingHuman?: boolean },
+): Promise<boolean> {
+  const [job] = options?.allowWaitingHuman
+    ? await tx`SELECT id FROM jobs WHERE id=${jobId}
+        AND status IN ('claimed','provisioning','running','waiting_human') FOR UPDATE`
+    : await tx`SELECT id FROM jobs WHERE id=${jobId}
+        AND status IN ('claimed','provisioning','running') FOR UPDATE`;
   if (!job) return false;
   const attempt = await getActiveAttempt(tx, jobId, true);
   return attempt?.id === attemptId && attempt.cancel_requested === false;
@@ -451,11 +459,11 @@ export function createSqlJobLifecycleApplication(
     },
 
     /** 持有当前执行的失败才能结算 Job、Attempt 与效果，三者共享提交边界。 */
-    async failExecution(jobId, attemptId, error, outcome) {
+    async failExecution(jobId, attemptId, error, outcome, options) {
       const persistedError = error.trim() || "exception";
       // 与 transitionJob 同一契约：状态更新与终态归档同事务，归档失败要连带回滚状态。
       return atomically(async (tx) => {
-        if (!await lockActiveExecution(tx, jobId, attemptId)) return null;
+        if (!await lockActiveExecution(tx, jobId, attemptId, options)) return null;
         const [row] = await tx`UPDATE jobs SET status='failed', finished_at=now(), error=${persistedError}
           WHERE id=${jobId} RETURNING id,type,EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
         await settleStoppedJob(tx, jobId, "failed", outcome, persistedError, outcome.reason);

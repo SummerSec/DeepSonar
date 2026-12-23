@@ -1,4 +1,4 @@
-import { getLocalToken } from "./api";
+import { authFetch } from "./auth-session";
 
 export type KnowledgeListSort =
   | "updated"
@@ -253,10 +253,9 @@ export interface KnowledgeActivity extends Page<KnowledgeActivityWork> {
 }
 
 async function request<T>(path: string, method = "GET", body?: unknown, readOptions?: Pick<RequestInit, "cache" | "signal">): Promise<T> {
-  const token = getLocalToken();
-  const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+  const headers: Record<string, string> = {};
   if (body !== undefined) headers["content-type"] = "application/json";
-  const response = await fetch(`/api${path}`, { ...readOptions, method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const response = await authFetch(path, { ...readOptions, method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   if (!response.ok) {
     const detail = await response.json().catch(() => ({})) as { error?: string; error_code?: string };
     throw new Error(detail.error_code ?? detail.error ?? `HTTP ${response.status}`);
@@ -334,11 +333,12 @@ export const projectKnowledgeApi = {
     params.set("limit", String(input.limit ?? 20));
     return request<Page<KnowledgeItem>>(`${base(projectId)}?${params}`, "GET", undefined, { signal });
   },
-  detail: (projectId: string, itemId: string) => request<KnowledgeDetail>(`${base(projectId)}/${encodeURIComponent(itemId)}`),
-  versions: (projectId: string, itemId: string, offset: number) =>
-    request<Page<KnowledgeVersion>>(`${base(projectId)}/${encodeURIComponent(itemId)}/versions?offset=${offset}&limit=50`),
-  version: (projectId: string, itemId: string, versionId: string) =>
-    request<KnowledgeVersionDetail>(`${base(projectId)}/${encodeURIComponent(itemId)}/versions/${encodeURIComponent(versionId)}`),
+  detail: (projectId: string, itemId: string, signal?: AbortSignal) =>
+    request<KnowledgeDetail>(`${base(projectId)}/${encodeURIComponent(itemId)}`, "GET", undefined, { signal }),
+  versions: (projectId: string, itemId: string, offset: number, signal?: AbortSignal) =>
+    request<Page<KnowledgeVersion>>(`${base(projectId)}/${encodeURIComponent(itemId)}/versions?offset=${offset}&limit=50`, "GET", undefined, { signal }),
+  version: (projectId: string, itemId: string, versionId: string, signal?: AbortSignal) =>
+    request<KnowledgeVersionDetail>(`${base(projectId)}/${encodeURIComponent(itemId)}/versions/${encodeURIComponent(versionId)}`, "GET", undefined, { signal }),
   versionFeedback: (
     projectId: string,
     itemId: string,

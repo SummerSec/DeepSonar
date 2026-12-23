@@ -26,7 +26,7 @@ if (!testDatabaseUrl) {
 
     const projectId = randomUUID();
     const canvasId = randomUUID();
-    const fields = ["active_count", "job_count", "started_at", "ended_at", "root_status", "report_status"] as const;
+    const fields = ["active_count", "job_count", "has_running_job", "started_at", "ended_at", "root_status", "report_status"] as const;
     const read = async (path: string): Promise<Record<string, any>> => {
       const response = await app.inject({ method: "GET", url: path });
       assert.equal(response.statusCode, 200, `${path}: ${response.payload}`);
@@ -63,6 +63,7 @@ if (!testDatabaseUrl) {
         assert.deepEqual(lifecycle(response), {
           active_count: 1,
           job_count: 1,
+          has_running_job: true,
           started_at: "2026-08-05T01:00:00.000Z",
           ended_at: null,
           root_status: "running",
@@ -99,6 +100,7 @@ if (!testDatabaseUrl) {
         assert.deepEqual(lifecycle(response), {
           active_count: 0,
           job_count: 1,
+          has_running_job: false,
           started_at: "2026-08-05T01:00:00.000Z",
           ended_at: "2026-08-05T01:05:00.000Z",
           root_status: "succeeded",
@@ -116,6 +118,7 @@ if (!testDatabaseUrl) {
       assert.deepEqual(lifecycle(deltaNull), {
         active_count: 1,
         job_count: 2,
+        has_running_job: false,
         started_at: "2026-08-05T01:00:00.000Z",
         ended_at: null,
         root_status: "running",
