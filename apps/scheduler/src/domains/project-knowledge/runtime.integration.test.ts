@@ -38,18 +38,23 @@ test("runtime discovery filters grants, pull creates stable usage, and repeat af
       const context = { jobId: consumer.jobId, projectId: consumer.projectId, canvasId: consumer.canvasId, eventId: randomUUID(), tokenId: randomUUID(), idempotencyKey: randomUUID() };
       const list = await runtime({ ...context, operationId: "search_skills", input: { query: "authorized" } });
       assert.equal(list!.total, 1);
-      assert.equal("notice" in list!, false, "未授权 record_knowledge_feedback 时不附带评价 notice");
+      assert.equal("notice" in list!, false, "已统一改用 note，不再输出冗余 notice 字段");
+      assert.equal(typeof list!.note, "string");
+      assert.match(String(list!.note), /pull_skill/);
       const input = { selector: projectSkillSelector(catalog.entries[0]!), expected_content_hash: blob.hash };
       const first = await runtime({ ...context, operationId: "pull_skill", input });
       const second = await runtime({ ...context, operationId: "pull_skill", input });
       assert.equal(first!.usage_ref, second!.usage_ref);
       assert.equal("feedback_hint" in first!, false, "未授权 record_knowledge_feedback 时不返回 feedback_hint");
-      // 授权 record_knowledge_feedback 时，pull_skill 附带 feedback_hint 且 search_skills 附带固定 notice
+      assert.equal(typeof first!.note, "string");
+      // 授权 record_knowledge_feedback 时，pull_skill 附带 feedback_hint 与评价下一步 note，search_skills 仍返回 note
       await db`UPDATE jobs SET agent_snapshot_json=${db.json({ platform_tools: ["search_skills", "pull_skill", "record_knowledge_feedback"], project_knowledge_catalog: catalog, job_skill_catalog: frozen } as never)} WHERE id=${consumer.jobId}`;
-      const listWithNotice = await runtime({ ...context, operationId: "search_skills", input: { query: "authorized" } });
-      assert.equal(typeof listWithNotice!.notice, "string");
+      const listWithNote = await runtime({ ...context, operationId: "search_skills", input: { query: "authorized" } });
+      assert.equal(typeof listWithNote!.note, "string");
+      assert.match(String(listWithNote!.note), /pull_skill/);
       const withHint = await runtime({ ...context, operationId: "pull_skill", input });
       assert.equal(withHint!.usage_ref, first!.usage_ref);
+      assert.match(String(withHint!.note), /record_knowledge_feedback/);
       const hint = withHint!.feedback_hint as { operation?: string; usage_ref?: string; outcome?: string[]; required_fields?: string[] } | undefined;
       assert.equal(hint?.operation, "record_knowledge_feedback");
       assert.equal(hint?.usage_ref, first!.usage_ref);

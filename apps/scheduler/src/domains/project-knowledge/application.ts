@@ -20,7 +20,7 @@ import { evaluateKnowledge, prepareTrialEvidence } from "./evaluation.js";
 import { reviewKnowledge } from "./settlement.js";
 import { recordKnowledgeFeedback, prepareKnowledgeFeedback, type PreparedKnowledgeFeedback } from "./feedback.js";
 import { buildKnowledgeFeedbackHint } from "./feedback-hint.js";
-import { buildKnowledgeReadNote, buildKnowledgeSearchNote } from "../platform-api/agent-note.js";
+import { attachAgentResponseNote, buildAgentOperationNote, buildKnowledgeReadNote, buildKnowledgeSearchNote } from "../platform-api/agent-note.js";
 import { frozenGovernorRecipe } from "./recipe.js";
 import { approvedKnowledgeVersion } from "./grant-policy.js";
 import { recordKnowledgeUsage } from "./usage.js";
@@ -217,7 +217,20 @@ export function createProjectKnowledgeApplication({ db, governanceHash }: Knowle
       const input = parsed.data as Record<string, unknown>;
       const mutation = (KNOWLEDGE_MUTATION_IDS as readonly string[]).includes(operation);
       const actor = await actorFor(db, context, mutation);
-      if (!mutation) return { accepted: true, ...await readOnly(db, actor, operation, input, cursorSecret), operation };
+      if (!mutation) {
+        const readResult = await readOnly(db, actor, operation, input, cursorSecret);
+        const allowedTools = Array.isArray(actor.snapshot.platform_tools)
+          ? actor.snapshot.platform_tools.filter((tool): tool is string => typeof tool === "string")
+          : [];
+        const base = { accepted: true, ...readResult, operation };
+        return attachAgentResponseNote(base, buildAgentOperationNote({
+          operationId: operation,
+          statusCode: 200,
+          body: base,
+          allowedOperationIds: allowedTools,
+          input,
+        }));
+      }
       const key = context.idempotencyKey!;
       const eventId = knowledgeEventId(actor.jobId, key);
       const receiptId = randomUUID();
@@ -288,6 +301,14 @@ export function createProjectKnowledgeApplication({ db, governanceHash }: Knowle
           result = await recordKnowledgeFeedback(tx, actor, input as never, feedbackInput);
         } else return reject("KNOWLEDGE_OPERATION_INVALID", "Knowledge mutation is not implemented");
         result = { accepted: true, operation, receipt_ref: receiptId, ...result };
+        const allowedTools = tools.filter((tool): tool is string => typeof tool === "string");
+        result = attachAgentResponseNote(result, buildAgentOperationNote({
+          operationId: operation,
+          statusCode: 200,
+          body: result,
+          allowedOperationIds: allowedTools,
+          input,
+        }));
         await tx`INSERT INTO project_knowledge_receipts(id,project_id,job_id,attempt_id,operation,idempotency_key,input_digest,event_id,result_json)
           VALUES(${receiptId},${actor.projectId},${actor.jobId},${actor.attemptId},${operation},${key},${inputDigest},${eventId},${tx.json(result as never)})`;
       }, { maxPayloadBytes: 180 * 1024 });
