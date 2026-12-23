@@ -123,34 +123,87 @@ test("unpublished strong relation reads short-circuit before scanning project_fi
   const finding = "33333333-3333-4333-8333-333333333333";
   const generation = "44444444-4444-4444-8444-444444444444";
 
-  // 1. Canvas 读路径：501 条 Finding 下未发布态直接短路，仅查 canvases 与 findings 窗口（2 次业务 SQL）
-  const canvasQueries: string[] = [];
-  const canvasTx = (strings: TemplateStringsArray) => {
-    const query = strings.join("?");
-    canvasQueries.push(query);
-    if (query.startsWith("SET LOCAL")) return Promise.resolve([]);
-    if (query.includes("FROM canvases")) return Promise.resolve([{ id: canvas, project_id: project }]);
-    if (query.includes("FROM findings f JOIN jobs j")) {
-      return Promise.resolve(
-        Array.from({ length: 501 }, (_, idx) => ({ id: `55000000-0000-4000-8000-${String(idx).padStart(12, "0")}` })),
-      );
-    }
-    assert.fail(`unexpected SQL after unpublished canvas short-circuit: ${query}`);
+  // 1. Canvas 读路径：501 条 Finding 下未发布态用 O(1) 聚合 SQL 保留截断/阻断语义并短路（≤ 4 次业务 SQL，不扫 project_finding_relations）
+  const runCanvasFixture = async (options: {
+    findingCount: number;
+    historyExceeded?: boolean;
+    sourceState?: { read_status: string; read_reason: string | null; pair_truncated: boolean } | null;
+  }) => {
+    const queries: string[] = [];
+    const tx = (strings: TemplateStringsArray) => {
+      const query = strings.join("?");
+      queries.push(query);
+      if (query.startsWith("SET LOCAL")) return Promise.resolve([]);
+      if (query.includes("FROM canvases")) return Promise.resolve([{ id: canvas, project_id: project }]);
+      if (query.includes("FROM findings f JOIN jobs j")) {
+        return Promise.resolve(
+          Array.from({ length: options.findingCount }, (_, idx) => ({ id: `55000000-0000-4000-8000-${String(idx).padStart(12, "0")}` })),
+        );
+      }
+      if (query.includes("FROM project_finding_identity_mappings")) {
+        return Promise.resolve(options.historyExceeded ? [{ exceeded: 1 }] : []);
+      }
+      if (query.includes("FROM project_finding_relation_work w") && query.includes("project_finding_relation_sources s")) {
+        return Promise.resolve(options.sourceState ? [options.sourceState] : []);
+      }
+      if (query.includes("FROM project_finding_relations")) {
+        assert.fail("unpublished readCanvasStrongRelations must never query project_finding_relations");
+      }
+      assert.fail(`unexpected SQL in unpublished canvas short-circuit: ${query}`);
+    };
+    const db = { begin: async (_mode: string, fn: (t: typeof tx) => Promise<unknown>) => fn(tx) };
+    const page = await readCanvasStrongRelations(canvas, db as never, project);
+    return { page, businessQueries: queries.filter((q) => !q.startsWith("SET LOCAL")) };
   };
-  const canvasDb = { begin: async (_mode: string, fn: (tx: typeof canvasTx) => Promise<unknown>) => fn(canvasTx) };
-  const canvasPage = await readCanvasStrongRelations(canvas, canvasDb as never, project);
-  assert.ok(canvasPage);
-  assert.equal(canvasPage.published, false);
-  assert.equal(canvasPage.finding_count, 500);
-  assert.equal(canvasPage.truncated, true);
-  assert.equal(canvasPage.read_reason, "CANVAS_FINDING_LIMIT");
-  assert.equal(canvasPage.query_budget.used_findings, 0);
-  assert.deepEqual(canvasPage.items, []);
-  assert.equal(
-    canvasQueries.filter((q) => !q.startsWith("SET LOCAL")).length,
-    2,
-    "未发布态画布读只发 2 条 SQL，绝不展开 500×105 循环",
-  );
+
+  // 1a) 501 条正常无阻断：保留 CANVAS_FINDING_LIMIT 与 used_findings=500，总计 4 条业务 SQL
+  const overLimit = await runCanvasFixture({ findingCount: 501 });
+  assert.ok(overLimit.page);
+  assert.equal(overLimit.page.published, false);
+  assert.equal(overLimit.page.finding_count, 500);
+  assert.equal(overLimit.page.read_status, "truncated");
+  assert.equal(overLimit.page.truncated, true);
+  assert.equal(overLimit.page.read_reason, "CANVAS_FINDING_LIMIT");
+  assert.equal(overLimit.page.query_budget.used_findings, 500);
+  assert.deepEqual(overLimit.page.items, []);
+  assert.equal(overLimit.businessQueries.length, 4, "未发布态画布读最多发 4 条有界 SQL，绝不展开 500×105 循环");
+
+  // 1b) 身份映射历史超限：必须透出 blocked / IDENTITY_MAPPING_HISTORY_LIMIT（即使同时存在 >500 截断）
+  const historyBlocked = await runCanvasFixture({ findingCount: 501, historyExceeded: true });
+  assert.equal(historyBlocked.page?.read_status, "blocked");
+  assert.equal(historyBlocked.page?.read_reason, "IDENTITY_MAPPING_HISTORY_LIMIT");
+  assert.equal(historyBlocked.page?.truncated, false);
+  assert.equal(historyBlocked.page?.query_budget.used_findings, 500);
+  assert.deepEqual(historyBlocked.page?.items, []);
+  assert.equal(historyBlocked.businessQueries.length, 3, "命中历史超限后即短路返回 blocked");
+
+  // 1c) relation_sources 存在 blocked：必须透出 blocked 与原始 read_reason
+  const sourceBlocked = await runCanvasFixture({
+    findingCount: 3,
+    sourceState: { read_status: "blocked", read_reason: "SOURCE_HISTORY_BLOCKED", pair_truncated: false },
+  });
+  assert.equal(sourceBlocked.page?.read_status, "blocked");
+  assert.equal(sourceBlocked.page?.read_reason, "SOURCE_HISTORY_BLOCKED");
+  assert.equal(sourceBlocked.page?.truncated, false);
+  assert.equal(sourceBlocked.page?.query_budget.used_findings, 3);
+  assert.deepEqual(sourceBlocked.page?.items, []);
+
+  // 1d) relation_sources 存在 pair_truncated：未超 500 条时透出 DERIVATION_PAIR_LIMIT；已超 500 条时保留 CANVAS_FINDING_LIMIT
+  const pairTruncated = await runCanvasFixture({
+    findingCount: 3,
+    sourceState: { read_status: "complete", read_reason: null, pair_truncated: true },
+  });
+  assert.equal(pairTruncated.page?.read_status, "truncated");
+  assert.equal(pairTruncated.page?.read_reason, "DERIVATION_PAIR_LIMIT");
+  assert.equal(pairTruncated.page?.truncated, true);
+  assert.deepEqual(pairTruncated.page?.items, []);
+
+  const bothTruncated = await runCanvasFixture({
+    findingCount: 501,
+    sourceState: { read_status: "truncated", read_reason: "DERIVATION_PAIR_LIMIT", pair_truncated: true },
+  });
+  assert.equal(bothTruncated.page?.read_status, "truncated");
+  assert.equal(bothTruncated.page?.read_reason, "CANVAS_FINDING_LIMIT");
 
   // 2. 单 Finding 读路径：未发布态保留状态元数据，绝不扫描 project_finding_relations
   const findingQueries: string[] = [];
