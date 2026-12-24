@@ -526,10 +526,12 @@ export async function buildGraphSnapshot(
         : []),
       ...(projectCoverageFrontier
         ? [kv("project_coverage_frontier_summary", {
+            historical_reference_only: true,
+            boundary_notice: projectCoverageFrontier.boundary_notice,
             source_canvases: projectCoverageFrontier.source_canvases,
             counts: projectCoverageFrontier.counts,
             by_surface_kind: projectCoverageFrontier.by_surface_kind,
-            query_hint: 'use list_coverage_frontier({scope:"project"}) to inspect cross-canvas tested/ruled_out preconditions and blocked reasons',
+            query_hint: 'use list_coverage_frontier({scope:"project"}) to inspect cross-canvas historical reference',
           })]
         : []),
       kv("query_hint", "use graph_query kind=overview first, then index|findings|intents|node|edges|evidence; do not pull the whole graph"),
@@ -675,6 +677,8 @@ export async function buildGraphSnapshot(
     }
     if (projectCoverageFrontier) {
       addSection("project_coverage_frontier", [
+        "  " + kv("historical_reference_only", true),
+        "  " + kv("boundary_notice", projectCoverageFrontier.boundary_notice),
         "  " + kv("source_canvases", projectCoverageFrontier.source_canvases),
         "  " + kv("counts", projectCoverageFrontier.counts),
         "  " + kv("by_surface_kind", projectCoverageFrontier.by_surface_kind),

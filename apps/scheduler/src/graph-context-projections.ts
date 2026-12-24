@@ -18,9 +18,12 @@ import {
 } from "./domains/coverage-frontier/store.js";
 import {
   buildProjectCoverageFrontierSummary,
+  PROJECT_COVERAGE_HISTORICAL_REFERENCE_NOTICE,
   PROJECT_COVERAGE_SUMMARY_DEFAULT_MAX_BLOCKED,
   PROJECT_COVERAGE_SUMMARY_DEFAULT_MAX_BYTES,
   PROJECT_COVERAGE_SUMMARY_DEFAULT_MAX_COVERED,
+  sanitizeHistoricalCoverageText,
+  sanitizeHistoricalPreconditions,
   type CoverageFrontierCounts,
   type ProjectCoverageFrontierRawRow,
   type ProjectCoverageFrontierSummary,
@@ -261,8 +264,11 @@ export function compactProjectCoverageFrontierForOverview(
   maxBytes = HUB_OVERVIEW_PROJECT_COVERAGE_MAX_BYTES,
 ): Record<string, unknown> | null {
   if (!summary || !allowsProjectCoverageProjectionForScope(scope, role)) return null;
+  const boundaryNotice = summary.boundary_notice || PROJECT_COVERAGE_HISTORICAL_REFERENCE_NOTICE;
   const compactBase = {
     scope: "project" as const,
+    historical_reference_only: true as const,
+    boundary_notice: boundaryNotice,
     source_canvases: summary.source_canvases,
     counts: summary.counts,
     by_surface_kind: summary.by_surface_kind,
@@ -275,14 +281,16 @@ export function compactProjectCoverageFrontierForOverview(
     ...(blocked.length > 0 ? { blocked_items: blocked } : {}),
     omitted_covered_items: Math.max(0, summary.covered_items.length + summary.omitted_covered_items - covered.length),
     omitted_blocked_items: Math.max(0, summary.blocked_items.length + summary.omitted_blocked_items - blocked.length),
-    query_hint: 'use list_coverage_frontier({scope:"project"}) for full cross-canvas preconditions',
+    query_hint: 'use list_coverage_frontier({scope:"project"}) for full cross-canvas historical reference',
   });
   for (const item of summary.covered_items.slice(0, 4)) {
+    const safeKey = sanitizeHistoricalCoverageText(item.item_key, 120) ?? item.item_key.slice(0, 120);
+    const safePreconditions = sanitizeHistoricalPreconditions(item.preconditions);
     const next = {
-      item_key: item.item_key,
+      item_key: safeKey,
       surface_kind: item.surface_kind,
       status: item.status,
-      ...(item.preconditions ? { preconditions: item.preconditions } : {}),
+      ...(safePreconditions ? { preconditions: safePreconditions } : {}),
     };
     covered.push(next);
     if (Buffer.byteLength(JSON.stringify(build()), "utf8") > maxBytes) {
@@ -291,10 +299,12 @@ export function compactProjectCoverageFrontierForOverview(
     }
   }
   for (const item of summary.blocked_items.slice(0, 3)) {
+    const safeKey = sanitizeHistoricalCoverageText(item.item_key, 120) ?? item.item_key.slice(0, 120);
+    const safeReason = sanitizeHistoricalCoverageText(item.blocking_reason, 160);
     const next = {
-      item_key: item.item_key,
+      item_key: safeKey,
       surface_kind: item.surface_kind,
-      ...(item.blocking_reason ? { blocking_reason: item.blocking_reason } : {}),
+      ...(safeReason ? { blocking_reason: safeReason } : {}),
     };
     blocked.push(next);
     if (Buffer.byteLength(JSON.stringify(build()), "utf8") > maxBytes) {
@@ -307,6 +317,8 @@ export function compactProjectCoverageFrontierForOverview(
   if (Buffer.byteLength(JSON.stringify(compactBase), "utf8") <= maxBytes) return compactBase;
   const minimalBase = {
     scope: "project" as const,
+    historical_reference_only: true as const,
+    boundary_notice: boundaryNotice,
     source_canvases: summary.source_canvases,
     counts: summary.counts,
   };

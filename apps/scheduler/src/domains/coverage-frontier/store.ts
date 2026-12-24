@@ -18,9 +18,12 @@ import {
   extractCoverageItemPreconditions,
   isValidCoverageStatusTransition,
   normalizeCoverageItemKey,
+  PROJECT_COVERAGE_HISTORICAL_REFERENCE_NOTICE,
   PROJECT_COVERAGE_SUMMARY_DEFAULT_MAX_BLOCKED,
   PROJECT_COVERAGE_SUMMARY_DEFAULT_MAX_BYTES,
   PROJECT_COVERAGE_SUMMARY_DEFAULT_MAX_COVERED,
+  sanitizeHistoricalCoverageText,
+  sanitizeHistoricalCoverageValue,
   summarizeCoverageStatusRows,
   type CoverageCloseGateEvaluation,
   type CoverageFrontierCounts,
@@ -278,10 +281,11 @@ export interface ProjectCoverageFrontierItemView extends CoverageFrontierItemVie
 const DEFAULT_PROJECT_COVERAGE_LOOKBACK_CANVASES = 20;
 
 /**
- * 聚合同一项目近期其他 Canvas 的覆盖前沿摘要（纯只读、带字节上限、100% 域无关）：
+ * 聚合同一项目近期其他未归档 Canvas 的覆盖前沿摘要（纯只读、带字节上限、100% 域无关）：
+ * - 仅纳入 `c.archived_at IS NULL` 且 `c.status = 'active'` 的未归档历史画布；
  * - 按 `surface_kind × status` 统计；
- * - 列出近期已测/已排除项及其结构化 `preconditions`（来自关联 Fact 或条目 details_json）；
- * - 列出近期 `blocked` 项及阻塞原因；
+ * - 列出近期已测/已排除项及其脱敏清洗后的结构化 `preconditions`（来自关联 Fact 或条目 details_json）；
+ * - 列出近期 `blocked` 项及脱敏清洗后的阻塞原因；
  * - 严格按 `project_id` 隔离，并排除当前 `canvas_id`（避免与本画布自身前沿重复）。
  */
 export async function loadProjectCoverageFrontierSummary(
@@ -299,12 +303,17 @@ export async function loadProjectCoverageFrontierSummary(
   const excludeCanvasId = input.excludeCanvasId?.trim() || null;
 
   const recentCanvasRows = await db<Array<{ canvas_id: string }>>`
-    SELECT canvas_id
-    FROM canvas_coverage_items
-    WHERE project_id = ${input.projectId}::uuid
-      AND (${excludeCanvasId}::text IS NULL OR canvas_id <> ${excludeCanvasId})
-    GROUP BY canvas_id
-    ORDER BY MAX(updated_at) DESC, canvas_id ASC
+    SELECT i.canvas_id
+    FROM canvas_coverage_items i
+    JOIN canvases c
+      ON c.id = i.canvas_id
+     AND c.project_id = i.project_id
+    WHERE i.project_id = ${input.projectId}::uuid
+      AND c.archived_at IS NULL
+      AND c.status = 'active'
+      AND (${excludeCanvasId}::text IS NULL OR i.canvas_id <> ${excludeCanvasId})
+    GROUP BY i.canvas_id
+    ORDER BY MAX(i.updated_at) DESC, i.canvas_id ASC
     LIMIT ${maxCanvases}`;
 
   if (recentCanvasRows.length === 0) return null;
@@ -312,11 +321,16 @@ export async function loadProjectCoverageFrontierSummary(
 
   const [bySurfaceKindRows, detailRows] = await Promise.all([
     db<Array<{ surface_kind: string; status: string; count: number | string }>>`
-      SELECT surface_kind, status, COUNT(*)::int AS count
-      FROM canvas_coverage_items
-      WHERE project_id = ${input.projectId}::uuid
-        AND canvas_id = ANY(${recentCanvasIds}::text[])
-      GROUP BY surface_kind, status`,
+      SELECT i.surface_kind, i.status, COUNT(*)::int AS count
+      FROM canvas_coverage_items i
+      JOIN canvases c
+        ON c.id = i.canvas_id
+       AND c.project_id = i.project_id
+      WHERE i.project_id = ${input.projectId}::uuid
+        AND c.archived_at IS NULL
+        AND c.status = 'active'
+        AND i.canvas_id = ANY(${recentCanvasIds}::text[])
+      GROUP BY i.surface_kind, i.status`,
     db<Array<{
       canvas_id: string;
       item_key: string;
@@ -327,23 +341,28 @@ export async function loadProjectCoverageFrontierSummary(
       details_json: unknown;
       fact_body_json: unknown;
     }>>`
-      SELECT c.canvas_id,
-             c.item_key,
-             c.surface_kind,
-             c.title,
-             c.status,
-             c.updated_at,
-             c.details_json,
+      SELECT i.canvas_id,
+             i.item_key,
+             i.surface_kind,
+             i.title,
+             i.status,
+             i.updated_at,
+             i.details_json,
              n.body_json AS fact_body_json
-      FROM canvas_coverage_items c
+      FROM canvas_coverage_items i
+      JOIN canvases c
+        ON c.id = i.canvas_id
+       AND c.project_id = i.project_id
       LEFT JOIN canvas_nodes n
-        ON n.id = c.evidence_fact_id
-       AND n.canvas_id = c.canvas_id
+        ON n.id = i.evidence_fact_id
+       AND n.canvas_id = i.canvas_id
        AND n.node_type = 'fact'
-      WHERE c.project_id = ${input.projectId}::uuid
-        AND c.canvas_id = ANY(${recentCanvasIds}::text[])
-        AND c.status IN ('tested', 'ruled_out', 'blocked')
-      ORDER BY c.updated_at DESC, c.id ASC
+      WHERE i.project_id = ${input.projectId}::uuid
+        AND c.archived_at IS NULL
+        AND c.status = 'active'
+        AND i.canvas_id = ANY(${recentCanvasIds}::text[])
+        AND i.status IN ('tested', 'ruled_out', 'blocked')
+      ORDER BY i.updated_at DESC, i.id ASC
       LIMIT 120`,
   ]);
 
@@ -359,9 +378,9 @@ export async function loadProjectCoverageFrontierSummary(
 
 /**
  * 项目级跨画布只读分页查询（供 `list_coverage_frontier({ scope: "project" })` 使用）：
- * - 严格按 `project_id` 边界过滤；
- * - 透出关联 Fact / details 中的结构化 `preconditions` 与 `blocking_reason`，方便跳过前提未变的已测项；
- * - 不修改任何覆盖条目，不返回跨项目数据。
+ * - 严格按 `project_id` 边界过滤，并仅读取未归档画布（`c.archived_at IS NULL` 且 `c.status = 'active'`）；
+ * - 对历史自由文本（`item_key`、`title`、`details`、`preconditions`、`blocking_reason`）执行凭据脱敏与控制字符清洗；
+ * - 显式携带 `historical_reference_only: true` 与边界声明，不修改任何覆盖条目，不返回跨项目数据。
  */
 export async function listProjectCoverageFrontier(
   db: CoverageDb,
@@ -375,6 +394,8 @@ export async function listProjectCoverageFrontier(
   },
 ): Promise<{
   scope: "project";
+  historical_reference_only: true;
+  boundary_notice: string;
   items: ProjectCoverageFrontierItemView[];
   summary: CoverageFrontierCounts;
   by_surface_kind: Readonly<Record<string, CoverageFrontierCounts>>;
@@ -393,43 +414,63 @@ export async function listProjectCoverageFrontier(
   const [countRows, canvasCountRows, byKindRows, rows] = await Promise.all([
     db<Array<{ total: number }>>`
       SELECT COUNT(*)::int AS total
-      FROM canvas_coverage_items
-      WHERE project_id = ${input.projectId}::uuid
-        AND (${excludeCanvasId}::text IS NULL OR canvas_id <> ${excludeCanvasId})
-        AND (${statusFilter}::text IS NULL OR status = ${statusFilter})
-        AND (${kindFilter}::text IS NULL OR surface_kind = ${kindFilter})`,
+      FROM canvas_coverage_items i
+      JOIN canvases c
+        ON c.id = i.canvas_id
+       AND c.project_id = i.project_id
+      WHERE i.project_id = ${input.projectId}::uuid
+        AND c.archived_at IS NULL
+        AND c.status = 'active'
+        AND (${excludeCanvasId}::text IS NULL OR i.canvas_id <> ${excludeCanvasId})
+        AND (${statusFilter}::text IS NULL OR i.status = ${statusFilter})
+        AND (${kindFilter}::text IS NULL OR i.surface_kind = ${kindFilter})`,
     db<Array<{ source_canvases: number }>>`
-      SELECT COUNT(DISTINCT canvas_id)::int AS source_canvases
-      FROM canvas_coverage_items
-      WHERE project_id = ${input.projectId}::uuid
-        AND (${excludeCanvasId}::text IS NULL OR canvas_id <> ${excludeCanvasId})`,
+      SELECT COUNT(DISTINCT i.canvas_id)::int AS source_canvases
+      FROM canvas_coverage_items i
+      JOIN canvases c
+        ON c.id = i.canvas_id
+       AND c.project_id = i.project_id
+      WHERE i.project_id = ${input.projectId}::uuid
+        AND c.archived_at IS NULL
+        AND c.status = 'active'
+        AND (${excludeCanvasId}::text IS NULL OR i.canvas_id <> ${excludeCanvasId})`,
     db<Array<{ surface_kind: string; status: string; count: number | string }>>`
-      SELECT surface_kind, status, COUNT(*)::int AS count
-      FROM canvas_coverage_items
-      WHERE project_id = ${input.projectId}::uuid
-        AND (${excludeCanvasId}::text IS NULL OR canvas_id <> ${excludeCanvasId})
-      GROUP BY surface_kind, status`,
+      SELECT i.surface_kind, i.status, COUNT(*)::int AS count
+      FROM canvas_coverage_items i
+      JOIN canvases c
+        ON c.id = i.canvas_id
+       AND c.project_id = i.project_id
+      WHERE i.project_id = ${input.projectId}::uuid
+        AND c.archived_at IS NULL
+        AND c.status = 'active'
+        AND (${excludeCanvasId}::text IS NULL OR i.canvas_id <> ${excludeCanvasId})
+      GROUP BY i.surface_kind, i.status`,
     db<Array<Record<string, unknown>>>`
-      SELECT c.*, n.body_json AS fact_body_json
-      FROM canvas_coverage_items c
+      SELECT i.*, n.body_json AS fact_body_json
+      FROM canvas_coverage_items i
+      JOIN canvases c
+        ON c.id = i.canvas_id
+       AND c.project_id = i.project_id
       LEFT JOIN canvas_nodes n
-        ON n.id = c.evidence_fact_id
-       AND n.canvas_id = c.canvas_id
+        ON n.id = i.evidence_fact_id
+       AND n.canvas_id = i.canvas_id
        AND n.node_type = 'fact'
-      WHERE c.project_id = ${input.projectId}::uuid
-        AND (${excludeCanvasId}::text IS NULL OR c.canvas_id <> ${excludeCanvasId})
-        AND (${statusFilter}::text IS NULL OR c.status = ${statusFilter})
-        AND (${kindFilter}::text IS NULL OR c.surface_kind = ${kindFilter})
+      WHERE i.project_id = ${input.projectId}::uuid
+        AND c.archived_at IS NULL
+        AND c.status = 'active'
+        AND (${excludeCanvasId}::text IS NULL OR i.canvas_id <> ${excludeCanvasId})
+        AND (${statusFilter}::text IS NULL OR i.status = ${statusFilter})
+        AND (${kindFilter}::text IS NULL OR i.surface_kind = ${kindFilter})
       ORDER BY
-        CASE c.status
+        CASE i.status
           WHEN 'tested' THEN 0
           WHEN 'ruled_out' THEN 1
           WHEN 'blocked' THEN 2
           WHEN 'in_progress' THEN 3
           ELSE 4
         END ASC,
-        c.updated_at DESC,
-        c.id ASC
+        i.updated_at DESC,
+        i.id ASC
       LIMIT ${limit}
       OFFSET ${offset}`,
   ]);
@@ -459,8 +500,12 @@ export async function listProjectCoverageFrontier(
     const blockingReason = base.status === "blocked"
       ? extractCoverageBlockingReason(row.details_json, preconditions)
       : undefined;
+    const sanitizedDetails = asJsonRecord(sanitizeHistoricalCoverageValue(base.details));
     return {
       ...base,
+      item_key: sanitizeHistoricalCoverageText(base.item_key, 256) ?? base.item_key,
+      title: sanitizeHistoricalCoverageText(base.title, 200) ?? "",
+      details: sanitizedDetails,
       ...(preconditions ? { preconditions } : {}),
       ...(blockingReason ? { blocking_reason: blockingReason } : {}),
     };
@@ -468,6 +513,8 @@ export async function listProjectCoverageFrontier(
 
   return {
     scope: "project",
+    historical_reference_only: true,
+    boundary_notice: PROJECT_COVERAGE_HISTORICAL_REFERENCE_NOTICE,
     items,
     summary,
     by_surface_kind: Object.fromEntries(Object.entries(bySurfaceKind).sort(([a], [b]) => a.localeCompare(b))),

@@ -59,9 +59,11 @@ if (!testDatabaseUrl) {
     const projectA = randomUUID();
     const projectB = randomUUID();
     const canvasOld = randomUUID();
+    const canvasArchived = randomUUID();
     const canvasCur = randomUUID();
     const canvasForeign = randomUUID();
     const oldWorkerJobId = randomUUID();
+    const archivedWorkerJobId = randomUUID();
     const foreignWorkerJobId = randomUUID();
     const oldFactId = randomUUID();
 
@@ -69,11 +71,14 @@ if (!testDatabaseUrl) {
     await sql`
       INSERT INTO canvases (id, project_id, title, target_json) VALUES
         (${canvasOld}, ${projectA}::uuid, '旧画布 A1', ${sql.json({ kind: "web", network_policy: { allow_egress: false } } as never)}),
+        (${canvasArchived}, ${projectA}::uuid, '已归档历史画布 A_ARCHIVED', ${sql.json({ kind: "web", network_policy: { allow_egress: false } } as never)}),
         (${canvasCur}, ${projectA}::uuid, '当前画布 A2', ${sql.json({ kind: "web", network_policy: { allow_egress: false } } as never)}),
         (${canvasForeign}, ${projectB}::uuid, '跨项目画布 B1', ${sql.json({ kind: "web", network_policy: { allow_egress: false } } as never)})`;
+    await sql`UPDATE canvases SET status = 'archived', archived_at = now() WHERE id = ${canvasArchived}`;
     await sql`
       INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json) VALUES
         (${oldWorkerJobId}::uuid, ${projectA}::uuid, ${canvasOld}, 'explore', 'succeeded', '{}'::jsonb),
+        (${archivedWorkerJobId}::uuid, ${projectA}::uuid, ${canvasArchived}, 'explore', 'succeeded', '{}'::jsonb),
         (${foreignWorkerJobId}::uuid, ${projectB}::uuid, ${canvasForeign}, 'explore', 'succeeded', '{}'::jsonb)`;
     await sql`
       INSERT INTO canvas_nodes (id, canvas_id, job_id, node_type, title, body_json, status, verification_status) VALUES
@@ -115,7 +120,22 @@ if (!testDatabaseUrl) {
             surface_kind: "boundary",
             title: "Binder 跨进程边界",
             status: "blocked",
-            details: { reason: "缺少真机调试授权" },
+            details: { reason: "缺少真机调试授权 Authorization: Bearer pg_secret_tok_999" },
+          },
+        ],
+      }),
+    );
+    await sql.begin(async (tx) =>
+      coverageStoreModule.upsertCoverageItemsTx(tx as unknown as typeof sql, {
+        projectId: projectA,
+        canvasId: canvasArchived,
+        jobId: archivedWorkerJobId,
+        items: [
+          {
+            item_key: "POST /api/v1/archived-canvas-item",
+            surface_kind: "endpoint",
+            title: "已归档画布记录",
+            status: "tested",
           },
         ],
       }),
@@ -136,13 +156,16 @@ if (!testDatabaseUrl) {
       }),
     );
 
-    // 2. Hub 图投影包含 project_coverage_frontier（含前提与阻塞原因），严禁泄露项目 B，且 Verify/Agent 严格隔离
+    // 2. Hub 图投影包含 project_coverage_frontier（含前提与阻塞原因），严禁泄露项目 B、已归档画布或历史凭据，且 Verify/Agent 严格隔离
     const hubSnap = await graphModule.buildGraphSnapshot(canvasCur, "hub");
     assert.match(hubSnap.yaml, /project_coverage_frontier:/);
+    assert.match(hubSnap.yaml, /historical_reference_only: true/);
     assert.match(hubSnap.yaml, /POST \/api\/v1\/export/);
     assert.match(hubSnap.yaml, /tenant_admin/);
     assert.match(hubSnap.yaml, /native\/parser-elf/);
     assert.match(hubSnap.yaml, /缺少真机调试授权/);
+    assert.equal(hubSnap.yaml.includes("pg_secret_tok_999"), false, "严禁在 Hub 图投影中泄露历史凭据");
+    assert.equal(hubSnap.yaml.includes("archived-canvas-item"), false, "严禁将已归档画布聚合进 Hub 图投影");
     assert.equal(hubSnap.yaml.includes("project-b-only"), false, "严禁跨项目泄露覆盖前沿");
 
     const verifySnap = await graphModule.buildGraphSnapshot(canvasCur, "verify");
@@ -177,10 +200,13 @@ if (!testDatabaseUrl) {
       db: sql,
     });
     assert.equal(projectList.scope, "project");
+    assert.equal(projectList.historical_reference_only, true);
     assert.equal(projectList.source_canvases, 1);
     assert.equal(projectList.filtered_total, 3);
     const listedItems = projectList.items as Array<Record<string, unknown>>;
     assert.equal(listedItems.some((item) => item.item_key === "SECRET /foreign/project-b-only"), false);
+    assert.equal(listedItems.some((item) => item.item_key === "POST /api/v1/archived-canvas-item"), false);
+    assert.equal(JSON.stringify(projectList).includes("pg_secret_tok_999"), false);
     const exportRow = listedItems.find((item) => item.item_key === "POST /api/v1/export");
     assert.equal((exportRow?.preconditions as Record<string, unknown>)?.identity, "anonymous");
 
