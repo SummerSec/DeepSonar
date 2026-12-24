@@ -38,6 +38,7 @@ import { createRuntimeStreamCheckpoint } from "./runtime-stream-fairness.js";
 import { MODEL_REQUEST_POLICY_PATH, MODEL_REQUEST_POLICY_SOURCE } from "./model-request-policy.js";
 import { PI_MAIN_REQUEST_BUDGET_PATH, PI_MAIN_REQUEST_BUDGET_SOURCE } from "./pi-main-request-budget.js";
 import { DEFAULT_SHELL_COMMAND_TIMEOUT_SEC, PI_SHELL_COMMAND_TIMEOUT_ENV, PI_SHELL_COMMAND_TIMEOUT_PATH, PI_SHELL_COMMAND_TIMEOUT_SOURCE } from "./pi-shell-timeout.js";
+import { DEEPSONAR_CONTROL_CLI_ENV, DEEPSONAR_CONTROL_CLI_PATH, DEEPSONAR_CONTROL_CLI_SCRIPT_PATH, DEEPSONAR_CONTROL_CLI_SHIM_SOURCE, DEEPSONAR_CONTROL_CLI_SOURCE } from "./control-cli.js";
 import { createRuntimeWarningReporter, type RuntimeWarning } from "./runtime-warnings.js";
 import { classifyCliSessionResumeError, runtimeErrorText } from "./runtime-error-classification.js";
 import {
@@ -1139,6 +1140,9 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     ...runtimeCliEnv(spec.env),
     ...(piShellTimeoutEnabled ? { [PI_SHELL_COMMAND_TIMEOUT_ENV]: String(resolvedShellCommandTimeoutSec) } : {}),
   };
+  const controlCliEnabled = !spec.readOnlyConversation
+    && Boolean(cliEnv.DEEPSONAR_API_BASE_URL && cliEnv.DEEPSONAR_CONTROL_TOKEN_FILE);
+  if (controlCliEnabled) cliEnv[DEEPSONAR_CONTROL_CLI_ENV] = DEEPSONAR_CONTROL_CLI_PATH;
   const piMainBudgetEnabled = spec.provider === "pi" && Boolean(cliEnv.DEEPSONAR_REQUEST_POLICY_UPSTREAM);
   const runtimeSupportFiles: Array<[string, string]> = [];
   if (cliEnv.DEEPSONAR_REQUEST_POLICY_UPSTREAM) {
@@ -1146,6 +1150,10 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     runtimeSupportFiles.push([MODEL_REQUEST_POLICY_PATH, MODEL_REQUEST_POLICY_SOURCE]);
   }
   await ensureRuntimeHomeOnce(host, ensureRuntimeHome);
+  if (controlCliEnabled) {
+    runtimeSupportFiles.push([DEEPSONAR_CONTROL_CLI_SCRIPT_PATH, DEEPSONAR_CONTROL_CLI_SOURCE]);
+    runtimeSupportFiles.push([DEEPSONAR_CONTROL_CLI_PATH, DEEPSONAR_CONTROL_CLI_SHIM_SOURCE]);
+  }
   if (piMainBudgetEnabled) {
     runtimeSupportFiles.push([PI_MAIN_REQUEST_BUDGET_PATH, PI_MAIN_REQUEST_BUDGET_SOURCE]);
   }
@@ -1162,6 +1170,9 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     runtimeSupportFiles.push([systemPromptPath, spec.systemPrompt]);
   }
   await uploadWorkspaceFilesBatched(host, runtimeSupportFiles);
+  if (controlCliEnabled) {
+    await host.run(`chmod 0755 -- ${shellQuote(DEEPSONAR_CONTROL_CLI_PATH)} ${shellQuote(DEEPSONAR_CONTROL_CLI_SCRIPT_PATH)}`);
+  }
   await materializeAgentFiles(host, spec, cliEnv);
   await adapter.materialize?.({
     host,

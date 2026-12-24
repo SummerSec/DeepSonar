@@ -88,9 +88,13 @@ test("平台 Skill 记录 Job 级 API 的发现和调用路径", () => {
   assert.match(content, /request_shared_asset/);
   assert.match(content, /GET \$DEEPSONAR_API_BASE_URL\/operations\/request_shared_asset\?receipt_key=/);
   assert.match(content, /所有控制面响应都携带顶层 note（OpenAPI 为 x-deepsonar-note）提示下一步动作/);
+  assert.match(content, /deepsonar-ctl capabilities/);
+  assert.match(content, /deepsonar-ctl op <operationId>/);
+  assert.match(content, /deepsonar-ctl receipt <operationId> <uuid>/);
+  assert.match(content, /不构成第二通道/);
   assert.equal(
     DEEPSONAR_CONTROL_SKILL_SHA256,
-    "5d152c3e98a214a4a6bf9e5cc7fde345c89fe1806ed40bb16f1581f17de7355d",
+    "8b39deebab367691d07c83748fa7dc76b6268d8a042e0351065f4ad8d0fcbaa7",
   );
 });
 
