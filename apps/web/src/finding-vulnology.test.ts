@@ -258,7 +258,7 @@ test("#1809 FindingVulnologyPanel renders not_applicable, shadow would_block, hu
       status: "rejected",
       mode: "enforce",
       formal_verified: false,
-      blocking: false,
+      blocking: true,
       would_block: true,
       rule: "CWE-125",
       override: {
@@ -270,9 +270,9 @@ test("#1809 FindingVulnologyPanel renders not_applicable, shadow would_block, hu
       },
     }),
   );
-  assert.match(overriddenHtml, /已人工覆盖.*operator-alice.*人工复核确认真实漏洞.*formal_verified 仍保持 false/s);
+  assert.match(overriddenHtml, /已阻断确认.*已记管理员复核备注.*operator-alice.*人工复核确认真实漏洞.*不绕过自动形式化\/完整性门禁.*formal_verified 仍保持 false/s);
 
-  // Interactive override form: cancel preserves input, confirm submits reason & subject_revision
+  // Interactive admin review note form: hidden when subject_revision missing, preserves input on cancel, submits required revision
   const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>");
   const replacements = {
     window: dom.window,
@@ -288,8 +288,16 @@ test("#1809 FindingVulnologyPanel renders not_applicable, shadow would_block, hu
   const { createRoot } = await import("react-dom/client");
   const container = dom.window.document.getElementById("root")!;
   const root = createRoot(container);
-  const calls: Array<{ reason: string; subjectRevision?: string }> = [];
+  const calls: Array<{ reason: string; subjectRevision: string }> = [];
   let allowCommit = false;
+  const blockedWithoutRev = makeDetail({
+    status: "rejected",
+    mode: "enforce",
+    formal_verified: false,
+    blocking: true,
+    would_block: true,
+    rule: "CWE-125",
+  });
   const blockedDetail = makeDetail({
     status: "rejected",
     mode: "enforce",
@@ -303,8 +311,24 @@ test("#1809 FindingVulnologyPanel renders not_applicable, shadow would_block, hu
     act(() => {
       root.render(
         createElement(FindingVulnologyPanel, {
+          detail: blockedWithoutRev,
+          onOverride: async (reason: string, subjectRevision: string) => {
+            calls.push({ reason, subjectRevision });
+            return allowCommit;
+          },
+        }),
+      );
+    });
+    assert.equal(
+      Array.from(container.querySelectorAll("button")).some((b) => b.textContent?.includes("记录管理员复核备注")),
+      false,
+    );
+
+    act(() => {
+      root.render(
+        createElement(FindingVulnologyPanel, {
           detail: blockedDetail,
-          onOverride: async (reason: string, subjectRevision?: string) => {
+          onOverride: async (reason: string, subjectRevision: string) => {
             calls.push({ reason, subjectRevision });
             return allowCommit;
           },
@@ -312,7 +336,7 @@ test("#1809 FindingVulnologyPanel renders not_applicable, shadow would_block, hu
       );
     });
     const openBtn = Array.from(container.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("人工覆盖形式化硬门"),
+      b.textContent?.includes("记录管理员复核备注"),
     );
     assert.ok(openBtn);
     act(() => {
@@ -321,14 +345,14 @@ test("#1809 FindingVulnologyPanel renders not_applicable, shadow would_block, hu
     const textarea = container.querySelector("textarea") as HTMLTextAreaElement | null;
     assert.ok(textarea);
     const submitBtn = () =>
-      Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.includes("确认覆盖"));
+      Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.includes("确认记录备注"));
 
     // Empty submit shows inline validation error without calling handler
     await act(async () => {
       submitBtn()?.click();
     });
     assert.equal(calls.length, 0);
-    assert.match(container.textContent ?? "", /请填写具体的人工覆盖原因/);
+    assert.match(container.textContent ?? "", /请填写具体的管理员复核备注/);
 
     // Fill reason, click submit while confirm returns false -> preserves draft
     const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value")?.set;

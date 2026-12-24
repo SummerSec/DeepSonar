@@ -264,22 +264,6 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
     }
   };
 
-  const overrideVulnology = async (reason: string, subjectRevision?: string): Promise<boolean> => {
-    if (!await confirm({
-      title: "人工覆盖形式化硬门阻塞？",
-      description: "本次仅解除 Vulnology 形式化硬门阻塞并写入不可变审计；formal_verified 保持 false，不改写历史验证轮次与当前技术状态。",
-      confirmLabel: "确认覆盖",
-    })) return false;
-    setError(null);
-    await api.overrideFindingVulnology(findingId, {
-      reason,
-      ...(subjectRevision ? { subject_revision: subjectRevision } : {}),
-    });
-    flash("已记录形式化硬门人工覆盖");
-    await reload();
-    return true;
-  };
-
   const dispatchEvidenceJob = async (role: "review" | "test") => {
     const label = role === "review" ? "独立复核" : "运行测试";
     if (!await confirm({
@@ -593,7 +577,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                   </section>
                 )}
 
-                <FindingVulnologyPanel detail={detail} onOverride={overrideVulnology} />
+                <FindingVulnologyPanel detail={detail} confirm={confirm} onNoteRecorded={() => { flash("已记录形式化验证管理员复核备注"); void reload(); }} />
                 <FindingControlCheckPanel detail={detail} />
                 <section className="mt-6" aria-label="验证追踪">
                   <div className="mb-4 flex flex-wrap items-center gap-2">

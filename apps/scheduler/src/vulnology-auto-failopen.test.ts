@@ -3,6 +3,7 @@ import test from "node:test";
 import { VulnologyOverrideBody } from "@deepsonar/shared-types";
 import { requiredScopeForRoute } from "./auth.js";
 import { config } from "./config.js";
+import { overrideFindingVulnologyGate } from "./domains/finding-verification/operator-verification.js";
 import { renderMetrics } from "./metrics.js";
 import type { FactFirstGateResult, VerificationStrategyDecision } from "./verify-fact-gate.js";
 import { projectVerifyEvidenceForPrompt } from "./verify-evidence-projection.js";
@@ -15,6 +16,12 @@ import {
   resolveVulnologyEnforceMode,
   shouldVulnologyStatusBlock,
 } from "./vulnology-gate.js";
+import {
+  enqueuePostCommitVulnologyObservation,
+  mergeObservationOverrideForSameRevision,
+  withPrecomputedVulnologyScope,
+  type PendingObservationTarget,
+} from "./verify-vulnology-orchestration.js";
 import {
   extractVulnologyReportSummary,
   renderVulnologyReportLines,
@@ -465,18 +472,36 @@ test("#1809 graded fail-open, profile whitelist, unavailable/backpressure isolat
   );
 });
 
-test("#1809 human override, out-of-tx pre-evaluation, report/prompt projection, auth scope, and metrics", async () => {
+test("#1809 audited admin review note (non-bypassing), report/prompt privacy, out-of-tx pre-evaluation, auth scope, and metrics", async () => {
   const findingId = "00000000-0000-4000-8000-000000001811";
   const sha = "c".repeat(64);
 
-  assert.equal(requiredScopeForRoute("POST", "/findings/:id/vulnology/override"), "findings:write");
-  assert.equal(VulnologyOverrideBody.safeParse({ reason: "   " }).success, false);
+  assert.equal(requiredScopeForRoute("POST", "/findings/:id/vulnology/override"), "admin");
+  assert.equal(VulnologyOverrideBody.safeParse({ reason: "   ", subject_revision: "rev-1" }).success, false);
+  assert.equal(VulnologyOverrideBody.safeParse({ reason: "缺少修订版应拒绝" }).success, false);
   assert.equal(VulnologyOverrideBody.safeParse({ reason: "经人工静态复核确认成立", subject_revision: "rev-1" }).success, true);
+
+  // Synthetic non-admin actor holding only ordinary findings:write MUST be rejected with 403
+  const denied = await overrideFindingVulnologyGate(
+    {
+      actor: {
+        type: "api_token",
+        id: "synthetic-operator-token",
+        name: "synthetic-operator",
+        projectId: null,
+        scopes: ["findings:read", "findings:write"],
+      },
+    } as never,
+    findingId,
+    { reason: "普通写权限不得写入复核备注或绕过门禁", subject_revision: "rev-1" },
+  );
+  assert.equal(denied.status, 403);
+  assert.equal((denied.body as { error_code?: string }).error_code, "FORBIDDEN");
 
   const overrideRecord = {
     actor_id: "operator-alice",
     actor_type: "user",
-    reason: "经人工复核确认真实可达，解除形式化硬门阻塞",
+    reason: "内部敏感备注：经管理员复核记录，但不解除自动形式化门禁",
     overridden_at: "2026-12-24T12:00:00.000Z",
     subject_revision: "rev-1",
     prior_status: "rejected",
@@ -495,7 +520,7 @@ test("#1809 human override, out-of-tx pre-evaluation, report/prompt projection, 
     },
   };
 
-  // Matching override clears blocking while strictly keeping formal_verified=false and would_block=true
+  // Matching admin review note stays strictly auditable and NEVER bypasses enforce blocking or formal_verified
   {
     const { gate, strategy } = makePassingGate();
     const audit = await applyVulnologyGateToConfirm(
@@ -533,17 +558,32 @@ test("#1809 human override, out-of-tx pre-evaluation, report/prompt projection, 
     assert.equal(audit.status, "rejected");
     assert.equal(audit.formal_verified, false);
     assert.equal(audit.would_block, true);
-    assert.equal(audit.blocking, false);
+    assert.equal(audit.blocking, true);
     assert.deepEqual(audit.override, overrideRecord);
-    assert.equal(strategy.ok, true);
+    assert.equal(strategy.ok, false);
 
+    // Exported report projection MUST NOT disclose internal actor_id or free-text reason
     const reportSummary = extractVulnologyReportSummary({ vulnology: audit });
     assert.ok(reportSummary);
     assert.equal(reportSummary.would_block, true);
-    assert.equal(reportSummary.override?.actor_id, "operator-alice");
+    assert.equal(reportSummary.blocking, true);
+    assert.deepEqual(reportSummary.override, {
+      recorded: true,
+      overridden_at: overrideRecord.overridden_at,
+      subject_revision: "rev-1",
+      prior_status: "rejected",
+    });
+    assert.equal(JSON.stringify(reportSummary).includes("operator-alice"), false);
+    assert.equal(JSON.stringify(reportSummary).includes("内部敏感备注"), false);
     const lines = renderVulnologyReportLines(reportSummary);
-    assert.ok(lines.some((line) => line.includes("Human override") && line.includes("formal_verified remains false")));
+    const joinedLines = lines.join("\n");
+    assert.ok(joinedLines.includes("Human review note: recorded"));
+    assert.ok(joinedLines.includes("formal_verified remains false"));
+    assert.ok(joinedLines.includes("does not bypass formal/integrity gates"));
+    assert.equal(joinedLines.includes("operator-alice"), false);
+    assert.equal(joinedLines.includes("内部敏感备注"), false);
 
+    // Verify prompt projection also omits internal actor_id and free-text reason
     const promptProj = projectVerifyEvidenceForPrompt({
       review: [],
       test: [],
@@ -555,10 +595,18 @@ test("#1809 human override, out-of-tx pre-evaluation, report/prompt projection, 
     });
     const pv = promptProj.vulnology as Record<string, unknown>;
     assert.equal(pv.would_block, true);
-    assert.equal((pv.override as { actor_id?: string })?.actor_id, "operator-alice");
+    assert.equal(pv.blocking, true);
+    assert.deepEqual(pv.override, {
+      recorded: true,
+      overridden_at: overrideRecord.overridden_at,
+      subject_revision: "rev-1",
+      prior_status: "rejected",
+    });
+    assert.equal(JSON.stringify(promptProj).includes("operator-alice"), false);
+    assert.equal(JSON.stringify(promptProj).includes("内部敏感备注"), false);
   }
 
-  // Stale override with mismatched subject_revision MUST NOT bypass enforce
+  // Stale review note with mismatched or missing subject_revision MUST NOT attach
   {
     const { gate, strategy } = makePassingGate();
     const audit = await applyVulnologyGateToConfirm(
@@ -596,6 +644,133 @@ test("#1809 human override, out-of-tx pre-evaluation, report/prompt projection, 
     assert.equal(audit.override, null);
     assert.equal(audit.blocking, true);
     assert.equal(strategy.ok, false);
+  }
+
+  // Review note missing subject_revision MUST NOT match when expectedRevision is present
+  {
+    const { gate, strategy } = makePassingGate();
+    const audit = await applyVulnologyGateToConfirm(
+      {
+        id: findingId,
+        job_id: "job-maker",
+        profile: "security.vulnerability",
+        raw_json: {
+          verification_state: {
+            vulnology_override: { ...overrideRecord, subject_revision: null },
+          },
+        },
+      },
+      { review: [anchoredRow], test: [] },
+      gate,
+      strategy,
+      {
+        enabled: true,
+        enforce: true,
+        subjectRevision: "rev-1",
+        originJobId: "job-maker",
+        authoritativeFrozenDigests: [sha],
+        client: {
+          async verify() {
+            return {
+              verdict: "rejected",
+              rule: "CWE-125",
+              reportable: false,
+              lifted_parents: [],
+              failed_gates: ["CWE-125.offset_lt_extent"],
+              axioms: [],
+              verified_sources: [{ path: "src/buf.c", sha256: sha, start_byte: 0, end_byte: 16, byte_count: 16 }],
+              elapsed_ms: 1.0,
+            };
+          },
+        },
+      },
+    );
+    assert.equal(audit.override, null);
+    assert.equal(audit.blocking, true);
+    assert.equal(strategy.ok, false);
+  }
+
+  // Post-commit observation scope: rollback NEVER flushes deferred targets; commit flushes once
+  {
+    const flushed: PendingObservationTarget[] = [];
+    await assert.rejects(
+      withPrecomputedVulnologyScope(
+        null,
+        async () => {
+          assert.equal(
+            enqueuePostCommitVulnologyObservation({
+              findingId,
+              evidenceSignature: "sig-1",
+              subjectRevision: "rev-1",
+            }),
+            true,
+          );
+          throw new Error("simulated_tx_rollback");
+        },
+        (target) => flushed.push(target),
+      ),
+      /simulated_tx_rollback/,
+    );
+    assert.equal(flushed.length, 0);
+
+    await withPrecomputedVulnologyScope(
+      null,
+      async () => {
+        enqueuePostCommitVulnologyObservation({
+          findingId,
+          evidenceSignature: "sig-2",
+          subjectRevision: "rev-2",
+        });
+        return "committed";
+      },
+      (target) => flushed.push(target),
+    );
+    assert.deepEqual(flushed, [
+      { findingId, evidenceSignature: "sig-2", subjectRevision: "rev-2" },
+    ]);
+  }
+
+  // Async writeback override merge: only same non-null revision attaches, and blocking is NEVER cleared
+  {
+    const baseAudit = {
+      status: "rejected" as const,
+      mode: "enforce" as const,
+      deduction_proved: false,
+      independent_evidence_bound: true,
+      sources_anchored: true,
+      artifact_anchored: true,
+      formal_verified: false,
+      enforced: true,
+      would_block: true,
+      blocking: true,
+      override: null,
+      request_source: "independent_fact" as const,
+      source_fact_id: "fact-1",
+      subject_revision: "rev-2",
+      rule: "CWE-125",
+      verdict: "rejected",
+      reportable: false,
+      claim_state: null,
+      lifted_parents: [],
+      failed_gates: ["CWE-125.offset_lt_extent"],
+      axioms: [],
+      verified_sources: [],
+      elapsed_ms: 1,
+      error: null,
+      reason: null,
+      correction_hint: null,
+    };
+    const crossRev = mergeObservationOverrideForSameRevision(baseAudit, overrideRecord, "rev-2");
+    assert.equal(crossRev.override, null);
+    assert.equal(crossRev.blocking, true);
+
+    const sameRev = mergeObservationOverrideForSameRevision(
+      { ...baseAudit, subject_revision: "rev-1" },
+      overrideRecord,
+      "rev-1",
+    );
+    assert.equal(sameRev.override?.actor_id, "operator-alice");
+    assert.equal(sameRev.blocking, true);
   }
 
   // Out-of-tx pre-evaluation applies cleanly with zero IPC inside tx

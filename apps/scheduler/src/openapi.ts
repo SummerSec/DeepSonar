@@ -2504,23 +2504,27 @@ const OPS: Op[] = [
   {
     method: "post",
     path: "/findings/{id}/vulnology/override",
-    summary: "人工覆盖 Finding 的 Vulnology 形式化硬门阻塞",
-    description: "仅解除 Vulnology enforce 门禁阻塞并记录不可变审计（finding.vulnology.override），绝不伪造 formal_verified=true，也不改写历史验证轮次或 verify_status。",
-    scope: "findings:write",
+    summary: "管理员记录 Finding 的 Vulnology 形式化验证复核备注",
+    description: "仅限 admin 权限，必填原因与当前 subject_revision（不匹配返回 409）。同事务写入不可变审计（finding.vulnology.override）与内部复核备注，绝不解除或绕过自动形式化/完整性门禁，不伪造 formal_verified=true，不改写历史验证轮次或 verify_status，且导出报告不披露内部操作人标识与备注正文。",
+    scope: "admin",
     tags: ["Findings"],
     body: z.toJSONSchema(VulnologyOverrideBody, { target: "openapi-3.0", io: "input" }) as Record<string, unknown>,
     responses: {
       "200": {
         type: "object",
         additionalProperties: false,
-        required: ["finding_id", "override", "vulnology"],
+        required: ["finding_id", "verify_status", "formal_verified", "blocking", "override", "vulnology"],
         properties: {
           finding_id: { type: "string", format: "uuid" },
+          verify_status: { type: "string" },
+          formal_verified: { type: "boolean" },
+          blocking: { type: "boolean" },
           override: {
             type: "object",
-            required: ["actor_id", "reason", "overridden_at", "subject_revision", "prior_status"],
+            required: ["actor_id", "actor_type", "reason", "overridden_at", "subject_revision", "prior_status"],
             properties: {
               actor_id: { type: "string" },
+              actor_type: { type: "string" },
               reason: { type: "string" },
               overridden_at: { type: "string" },
               subject_revision: { type: "string", nullable: true },
@@ -2530,9 +2534,10 @@ const OPS: Op[] = [
           vulnology: { type: "object", additionalProperties: true, nullable: true },
         },
       },
-      "400": { description: "覆盖原因为空或请求体非法", content: { "application/json": { schema: ErrorSchema } } },
+      "400": { description: "复核原因或 subject_revision 缺失/非法", content: { "application/json": { schema: ErrorSchema } } },
+      "403": { description: "非平台管理员（缺少 admin 权限）", content: { "application/json": { schema: ErrorSchema } } },
       "404": { description: "Finding 不存在", content: { "application/json": { schema: ErrorSchema } } },
-      "409": { description: "subject_revision 与当前对象不一致", content: { "application/json": { schema: ErrorSchema } } },
+      "409": { description: "subject_revision 缺失或与当前对象不一致", content: { "application/json": { schema: ErrorSchema } } },
     },
   },
   {

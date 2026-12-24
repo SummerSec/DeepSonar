@@ -93,12 +93,11 @@ export function projectVulnologyAuditForPrompt(raw: unknown): Record<string, unk
   const rawOverride = asJsonRecordOrNull(rec.override);
   const override =
     rawOverride &&
-    typeof rawOverride.actor_id === "string" &&
-    typeof rawOverride.reason === "string" &&
-    typeof rawOverride.overridden_at === "string"
+    typeof rawOverride.overridden_at === "string" &&
+    (rawOverride.recorded === true ||
+      (typeof rawOverride.actor_id === "string" && typeof rawOverride.reason === "string"))
       ? {
-          actor_id: boundedText(rawOverride.actor_id, 128),
-          reason: boundedText(rawOverride.reason, PROMPT_MAX_TEXT_CHARS),
+          recorded: true,
           overridden_at: boundedText(rawOverride.overridden_at, 64),
           subject_revision: boundedText(rawOverride.subject_revision, 200),
           prior_status: boundedText(rawOverride.prior_status, 64),

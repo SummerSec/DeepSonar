@@ -209,11 +209,11 @@ export const VulnologyEvidenceRequest = z
   });
 export type VulnologyEvidenceRequest = z.infer<typeof VulnologyEvidenceRequest>;
 
-/** 授权操作员覆盖 Vulnology 阻断门禁时的显式请求体（#1809）。必须填写具体原因，严禁自动覆盖或改写 formal_verified。 */
+/** 管理员记录 Vulnology 形式化验证复核备注的显式请求体（#1809）。必填具体原因与当前对象修订版，仅写不可变审计与复核备注，绝不解除或绕过自动形式化/完整性门禁，也不改写 formal_verified。 */
 export const VulnologyOverrideBody = z
   .object({
     reason: nonEmptyText(2000),
-    subject_revision: nonEmptyText(128).optional(),
+    subject_revision: nonEmptyText(128),
   })
   .strict();
 export type VulnologyOverrideBody = z.infer<typeof VulnologyOverrideBody>;

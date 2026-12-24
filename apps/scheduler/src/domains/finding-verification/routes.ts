@@ -282,7 +282,7 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
     const parsed = VulnologyOverrideBody.safeParse(req.body);
     if (!parsed.success) {
       return reply.code(400).send({
-        error: "形式化门禁覆盖请求无效，必须填写具体覆盖原因",
+        error: "形式化复核备注请求无效，必须填写具体原因和当前 subject_revision",
         error_code: "VULNOLOGY_OVERRIDE_INVALID",
       });
     }

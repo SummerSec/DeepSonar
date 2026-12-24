@@ -89,7 +89,7 @@ export type VulnologyGateOptions = {
   subjectRevision?: string | null;
   originJobId?: string | null;
   qualifiedFactIds?: readonly string[];
-  /** 已核验的当前 Finding/修订版的人类覆盖记录（仅清除阻断，绝不伪造 formal_verified=true）。 */
+  /** 已核验的当前 Finding/修订版管理员复核备注（仅只读审计标注，绝不绕过自动形式化/完整性门禁，绝不伪造 formal_verified=true）。 */
   humanOverride?: VulnologyOverrideRecord | null;
   /** 仅由平台基于同项目/同 Finding CAS 冻结记录解析的权威 SHA-256 清单，严禁混入提交方自报 JSON。 */
   authoritativeFrozenDigests?: readonly string[];
@@ -401,7 +401,7 @@ function extractFindingOverride(
   const overriddenAt = nonEmptyText(candidate.overridden_at);
   if (!actorId || !reason || !overriddenAt) return null;
   const overrideRev = nonEmptyText(candidate.subject_revision) || null;
-  if (expectedRevision && overrideRev && overrideRev !== expectedRevision) return null;
+  if (!expectedRevision || !overrideRev || overrideRev !== expectedRevision) return null;
   return {
     actor_id: actorId,
     actor_type: nonEmptyText(candidate.actor_type) || "user",
@@ -993,7 +993,7 @@ export async function evaluateVulnologyGate(
     const rej = candidate.provenance_rejection;
     const failedGates = [rej.gate];
     const wouldBlock = true;
-    const blocking = enforced && !humanOverride;
+    const blocking = enforced;
     return recordVulnologyMetric(
       emptyAudit(
         "rejected",
@@ -1050,7 +1050,7 @@ export async function evaluateVulnologyGate(
       );
     }
     const wouldBlock = mustHaveRequest;
-    const missingBlocks = enforced && mustHaveRequest && !humanOverride;
+    const missingBlocks = enforced && mustHaveRequest;
     const reason = formatVulnologyFailureReason("skipped_no_request", ["Vulnology.request_missing"], null, null);
     return recordVulnologyMetric(
       emptyAudit(
@@ -1149,7 +1149,7 @@ export async function evaluateVulnologyGate(
       artifactAnchored,
       mustHaveRequest,
     });
-    const blocking = enforced && wouldBlock && !humanOverride;
+    const blocking = enforced && wouldBlock;
     return recordVulnologyMetric({
       status,
       mode: enforced ? "enforce" : "advisory",

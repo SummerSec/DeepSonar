@@ -274,7 +274,7 @@ const HELP: Record<string, string> = {
   deepsonar_vulnology_verifications_total: "DeepSonar-Vulnology Lean 4 formal verification evaluations by mode (advisory/enforce), status, and blocking (#1581/#1809)",
   deepsonar_vulnology_platform_unavailable_total: "DeepSonar-Vulnology platform verifier unavailable failures separated from model evidence rejections (#1581)",
   deepsonar_vulnology_would_block_total: "DeepSonar-Vulnology shadow/enforce evaluations whose verdict meets graded blocking criteria (#1809)",
-  deepsonar_vulnology_override_total: "Authorized human overrides of Vulnology formal-gate blocks with durable audit (#1809)",
+  deepsonar_vulnology_override_total: "Audited admin review notes recorded for Vulnology formal-gate findings without bypassing automated gates (#1809)",
   deepsonar_vulnology_auto_request_total: "Host auto-assembled Vulnology verification requests by rule family (#1809)",
   deepsonar_completion_commit_deferred_total: "Durable mark_job_done commit deliveries deferred by gate or runtime handler failure, by low-cardinality reason (#1753)",
 };

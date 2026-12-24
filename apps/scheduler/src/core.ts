@@ -1288,7 +1288,6 @@ async function precomputeVulnologyForDoneEnvelopes(
 
 export async function ingestEvent(jobId: string, envelope: EventEnvelopeInput, expectedAttemptId?: string): Promise<IngestResult> {
   const precomputed = await precomputeVulnologyForDoneEnvelopes(jobId, [envelope]);
-  if (!precomputed) return eventIngestionApplication.ingestEvent(jobId, envelope, expectedAttemptId);
   return withPrecomputedVulnologyScope(precomputed, () =>
     eventIngestionApplication.ingestEvent(jobId, envelope, expectedAttemptId),
   );
@@ -1304,7 +1303,6 @@ export async function ingestEventBundle(
   envelopes: readonly EventEnvelopeInput[],
 ): Promise<IngestResult[]> {
   const precomputed = await precomputeVulnologyForDoneEnvelopes(jobId, envelopes);
-  if (!precomputed) return eventIngestionApplication.ingestEventBundle(jobId, envelopes);
   return withPrecomputedVulnologyScope(precomputed, () =>
     eventIngestionApplication.ingestEventBundle(jobId, envelopes),
   );

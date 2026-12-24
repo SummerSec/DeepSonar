@@ -56,7 +56,7 @@ import {
   type VerifySettleTerminal,
 } from "./verify-terminal.js";
 import { hubVulnologySummary } from "./vulnology-gate.js";
-import { applyVulnologyInVerifyTx, precomputeVulnologyAuditOutsideTx, type PrecomputedVulnologySnapshot } from "./verify-vulnology-orchestration.js";
+import { applyVulnologyInVerifyTx, precomputeVulnologyAuditOutsideTx, withPrecomputedVulnologyScope, type PrecomputedVulnologySnapshot } from "./verify-vulnology-orchestration.js";
 import {
   evidenceSignature,
   verificationState,
@@ -790,7 +790,7 @@ export async function normalizePendingVerificationRounds(
   let missingJobReclassified = 0;
   for (const candidate of missingJobRounds) {
     const precomputedVulnology = await precomputeVulnologyAuditOutsideTx(db, candidate.finding_id as string).catch((err) => { console.warn("[vulnology] 启动补算预评估跳过:", err instanceof Error ? err.message : String(err)); return null; });
-    const outcome = await db.begin(async (txRaw) => {
+    const outcome = await withPrecomputedVulnologyScope(precomputedVulnology, () => db.begin(async (txRaw) => {
       const tx = txRaw as unknown as Tx;
       if (!(await lockCanvasForConvergence(tx, (candidate.origin_canvas_id as string | null) ?? null))) return "gone" as const;
       const [round] = await tx`
@@ -829,7 +829,7 @@ export async function normalizePendingVerificationRounds(
         precomputedVulnology, scheduleObservationOnMiss: true,
       });
       return created ? "eligible" as const : "classified" as const;
-    });
+    }));
     if (outcome !== "gone") missingJobReclassified += 1;
   }
 

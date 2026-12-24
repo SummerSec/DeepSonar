@@ -13,9 +13,9 @@ export type VulnologyReportSource = {
   byte_count: number;
 };
 
+/** 导出报告专用脱敏复核备注摘要：不披露内部操作人标识（actor_id）或自由文本原因（reason），仅展示已审计记录状态。 */
 export type VulnologyReportOverride = {
-  actor_id: string;
-  reason: string;
+  recorded: true;
   overridden_at: string;
   subject_revision: string | null;
   prior_status: string | null;
@@ -95,12 +95,11 @@ export function extractVulnologyReportSummary(
   const rawOverride = asRecord(raw.override);
   const override: VulnologyReportOverride | null =
     rawOverride &&
-    typeof rawOverride.actor_id === "string" &&
-    typeof rawOverride.reason === "string" &&
-    typeof rawOverride.overridden_at === "string"
+    typeof rawOverride.overridden_at === "string" &&
+    (rawOverride.recorded === true ||
+      (typeof rawOverride.actor_id === "string" && typeof rawOverride.reason === "string"))
       ? {
-          actor_id: rawOverride.actor_id,
-          reason: rawOverride.reason,
+          recorded: true,
           overridden_at: rawOverride.overridden_at,
           subject_revision:
             typeof rawOverride.subject_revision === "string" && rawOverride.subject_revision.trim()
@@ -171,7 +170,7 @@ export function renderVulnologyReportLines(summary: VulnologyReportSummary | nul
   ];
   if (summary.override) {
     lines.push(
-      `- Human override: actor=\`${summary.override.actor_id}\` · at=${summary.override.overridden_at} · reason=${summary.override.reason} (formal_verified remains false)`,
+      `- Human review note: recorded (at=${summary.override.overridden_at}; formal_verified remains false; does not bypass formal/integrity gates)`,
     );
   }
   if (summary.rule) lines.push(`- Rule: \`${summary.rule}\``);

@@ -1,5 +1,7 @@
 import { useState } from "react";
-import type { FindingDetail } from "./api";
+import { api, type FindingDetail } from "./api";
+import { useOptionalAuth } from "./auth";
+import type { ConfirmDialogOptions } from "./components/ConfirmDialog";
 import { projectFindingVulnology, type VulnologyStatus } from "./finding-vulnology";
 
 const BADGE_CLASS: Record<VulnologyStatus, string> = {
@@ -16,10 +18,21 @@ const BADGE_CLASS: Record<VulnologyStatus, string> = {
 export function FindingVulnologyPanel({
   detail,
   onOverride,
+  confirm,
+  onNoteRecorded,
 }: {
   detail: FindingDetail;
-  onOverride?: (reason: string, subjectRevision?: string) => Promise<boolean | void>;
+  onOverride?: (reason: string, subjectRevision: string) => Promise<boolean | void>;
+  confirm?: (options: ConfirmDialogOptions) => Promise<boolean>;
+  onNoteRecorded?: () => void;
 }) {
+  const auth = useOptionalAuth();
+  const isAdmin = Boolean(
+    auth?.me &&
+      (!auth.me.auth_required ||
+        auth.me.actor?.role === "admin" ||
+        auth.me.actor?.scopes.includes("admin") === true),
+  );
   const [overrideOpen, setOverrideOpen] = useState(false);
   const [overrideReason, setOverrideReason] = useState("");
   const [overrideBusy, setOverrideBusy] = useState(false);
@@ -27,18 +40,42 @@ export function FindingVulnologyPanel({
   const view = projectFindingVulnology(detail);
   if (!view) return null;
 
-  const canShowOverride = Boolean(onOverride) && !view.override && (view.blocking || view.would_block);
+  const effectiveRevision = view.subject_revision ?? detail.verification_control?.subject_revision ?? null;
+  const effectiveHandler =
+    onOverride ??
+    (isAdmin && confirm
+      ? async (reason: string, subjectRevision: string) => {
+          if (
+            !(await confirm({
+              title: "记录形式化验证管理员复核备注？",
+              description:
+                "本次仅写入内部不可变审计与详情复核备注，绝不解除自动形式化/完整性门禁，formal_verified 保持 false，不改写历史验证轮次或 verify_status，且不向导出报告披露内部标识或备注正文。",
+              confirmLabel: "确认记录备注",
+            }))
+          ) {
+            return false;
+          }
+          await api.overrideFindingVulnology(detail.finding.id, {
+            reason,
+            subject_revision: subjectRevision,
+          });
+          onNoteRecorded?.();
+          return true;
+        }
+      : undefined);
+  const canShowOverride =
+    Boolean(effectiveHandler) && Boolean(effectiveRevision) && !view.override && (view.blocking || view.would_block);
 
   const submitOverride = async () => {
     const trimmed = overrideReason.trim();
-    if (!trimmed || !onOverride) {
-      setOverrideError("请填写具体的人工覆盖原因。");
+    if (!trimmed || !effectiveHandler || !effectiveRevision) {
+      setOverrideError("请填写具体的管理员复核备注。");
       return;
     }
     setOverrideBusy(true);
     setOverrideError(null);
     try {
-      const committed = await onOverride(trimmed, view.subject_revision ?? undefined);
+      const committed = await effectiveHandler(trimmed, effectiveRevision);
       if (committed !== false) {
         setOverrideReason("");
         setOverrideOpen(false);
@@ -82,14 +119,14 @@ export function FindingVulnologyPanel({
             已阻断确认
           </span>
         )}
-        {!view.blocking && view.would_block && !view.override && (
+        {!view.blocking && view.would_block && (
           <span className="rounded-full bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] text-amber-200 ring-1 ring-amber-400/30">
             shadow 预拦
           </span>
         )}
         {view.override && (
           <span className="rounded-full bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] text-sky-200 ring-1 ring-sky-400/30">
-            已人工覆盖
+            已记管理员复核备注
           </span>
         )}
         {view.rule && (
@@ -124,10 +161,10 @@ export function FindingVulnologyPanel({
       {view.override && (
         <div className="mt-2 rounded-lg bg-sky-500/10 px-3 py-2 text-[12px] text-sky-100 ring-1 ring-sky-400/25">
           <div>
-            人工覆盖记录：操作人 <span className="font-mono">{view.override.actor_id}</span> · 原因：{view.override.reason}
+            管理员复核备注：记录人 <span className="font-mono">{view.override.actor_id}</span> · 说明：{view.override.reason}
           </div>
           <div className="mt-0.5 text-[11px] text-sky-200/80">
-            覆盖仅解除形式化硬门阻塞，formal_verified 仍保持 false，且不修改历史验证轮次。
+            备注仅留存内部审计与详情视图，不绕过自动形式化/完整性门禁，formal_verified 仍保持 false，且导出报告不披露内部标识或备注正文。
           </div>
         </div>
       )}
@@ -142,19 +179,19 @@ export function FindingVulnologyPanel({
               }}
               className="rounded-lg bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200 ring-1 ring-amber-400/30 hover:bg-amber-500/20"
             >
-              人工覆盖形式化硬门
+              记录管理员复核备注
             </button>
           ) : (
             <div className="theme-surface rounded-lg p-3 ring-1 ring-amber-400/25">
               <label className="block text-[11px] font-medium text-zinc-300" htmlFor="vulnology-override-reason">
-                覆盖原因（必填，写入不可变审计，不伪造 formal_verified=true）
+                管理员复核备注（必填，绑定当前修订版并写入不可变审计，不解除自动门禁、不伪造 formal_verified=true）
               </label>
               <textarea
                 id="vulnology-override-reason"
                 rows={2}
                 value={overrideReason}
                 onChange={(e) => setOverrideReason(e.target.value)}
-                placeholder="说明人工复核依据与解除形式化硬门的原因"
+                placeholder="说明人工复核依据（仅内部审计可见，不向导出报告披露）"
                 className="theme-input-surface mt-1.5 w-full rounded-md px-2.5 py-1.5 text-[12px] text-zinc-100 ring-1 ring-white/10 focus:outline-none focus:ring-amber-400/50"
               />
               {overrideError && <p className="mt-1 text-[11px] text-red-300">{overrideError}</p>}
@@ -165,7 +202,7 @@ export function FindingVulnologyPanel({
                   onClick={() => void submitOverride()}
                   className="rounded-md bg-amber-500/20 px-2.5 py-1 text-[11px] font-medium text-amber-100 ring-1 ring-amber-400/40 hover:bg-amber-500/30 disabled:opacity-50"
                 >
-                  {overrideBusy ? "提交中…" : "确认覆盖"}
+                  {overrideBusy ? "提交中…" : "确认记录备注"}
                 </button>
                 <button
                   type="button"

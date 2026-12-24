@@ -3017,11 +3017,15 @@ export const api = {
     send<FindingSummary>("PATCH", `/findings/${id}/verify-status`, body ?? { verify_status: "needs_human" }),
   closeFindingInconclusive: (id: string, body: FindingInconclusiveBody) =>
     send<{ finding_id: string; verify_status: string; round_id: string; mutation_id: string }>("PATCH", `/findings/${id}/verify-status`, body),
-  overrideFindingVulnology: (id: string, body: { reason: string; subject_revision?: string }) =>
+  overrideFindingVulnology: (id: string, body: { reason: string; subject_revision: string }) =>
     send<{
       finding_id: string;
+      verify_status: string;
+      formal_verified: boolean;
+      blocking: boolean;
       override: {
         actor_id: string;
+        actor_type: string;
         reason: string;
         overridden_at: string;
         subject_revision: string | null;
