@@ -4,13 +4,16 @@ import path from "node:path";
 import test from "node:test";
 
 const source = readFileSync(path.join(import.meta.dirname, "TerminalPanel.tsx"), "utf8");
+const clipboardSource = readFileSync(path.join(import.meta.dirname, "clipboard.ts"), "utf8");
 
 test("terminal copy actions guard empty text and expose feedback", () => {
   assert.match(source, /if \(text\.length === 0\)/);
   assert.match(source, /没有可复制的\$\{label\}/);
   assert.match(source, /已复制\$\{label\}/);
   assert.match(source, /浏览器未授予剪贴板权限/);
-  assert.match(source, /navigator\.clipboard\.writeText\(text\)/);
+  assert.match(source, /import \{ writeClipboard \} from "\.\/clipboard"/);
+  assert.match(source, /await writeClipboard\(text\)/);
+  assert.match(clipboardSource, /navigator\.clipboard\.writeText\(text\)/);
   assert.match(source, /terminal\.buffer\.active/);
   assert.match(source, /aria-label="复制全部终端内容"/);
   assert.match(source, /role="status" aria-live="polite"/);
