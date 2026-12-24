@@ -8,6 +8,11 @@ import type {
   JobSummary,
 } from "./api";
 import { newProjectIntentSearch } from "./dashboard-quick-start";
+import {
+  FINDING_DISPOSITION_LABELS,
+  FINDING_SEVERITY_LABELS,
+  FINDING_VERIFY_LABELS,
+} from "./finding-verification";
 import { SEVERITY_COLOR, STATUS_COLOR } from "./semantics";
 import { TASK_LIFECYCLE_META } from "./task-lifecycle";
 
@@ -21,21 +26,6 @@ export interface DashboardSlice {
 }
 
 const PROJECT_LABELS: Record<string, string> = { active: "活跃", archived: "已归档" };
-const SEVERITY_LABELS: Record<string, string> = {
-  critical: "严重",
-  high: "高危",
-  medium: "中危",
-  low: "低危",
-  info: "信息",
-  unclassified: "未分级",
-};
-const FINDING_LABELS: Record<string, string> = {
-  pending: "待验证",
-  verifying: "验证中",
-  confirmed: "已确认",
-  needs_human: "待人工",
-  false_positive: "已排除",
-};
 const JOB_LABELS: Record<string, string> = {
   pending: "排队中",
   claimed: "已领取",
@@ -74,26 +64,52 @@ export function activityKindLabel(kind: DashboardActivityItem["kind"]): string {
   return ACTIVITY_KIND_LABELS[kind];
 }
 
-export type DashboardDistributionGroup = "projects" | "tasks" | "jobs" | "findings" | "severity";
+export type DashboardDistributionGroup = "projects" | "tasks" | "jobs" | "findings" | "severity" | "disposition";
+
+const SEVERITY_DISTRIBUTION_COLOR: Record<string, string> = {
+  ...SEVERITY_COLOR,
+  info: STATUS_COLOR.verifying,
+  unset: "#5b6678",
+};
+
+const FINDING_DISTRIBUTION_COLOR: Record<string, string> = {
+  confirmed: STATUS_COLOR.confirmed,
+  verifying: STATUS_COLOR.verifying,
+  needs_human: STATUS_COLOR.needs_human,
+  inconclusive: "#a78bfa",
+  refuted: STATUS_COLOR.rejected,
+  false_positive: "#c479a5",
+  pending: STATUS_COLOR.pending,
+};
+
+const DISPOSITION_DISTRIBUTION_COLOR: Record<string, string> = {
+  open: STATUS_COLOR.open,
+  accepted: STATUS_COLOR.verifying,
+  human_reproducing: "#22d3ee",
+  confirmed_vuln: STATUS_COLOR.rejected,
+  rejected_fp: "#c479a5",
+  resolved: STATUS_COLOR.confirmed,
+  duplicate: "#a78bfa",
+  archived: "#71717a",
+  expired: STATUS_COLOR.pending,
+};
 
 export function distributionLabel(group: DashboardDistributionGroup, key: string): string {
-  if (group === "projects") return PROJECT_LABELS[key] ?? key;
-  if (group === "severity") return SEVERITY_LABELS[key.toLowerCase()] ?? key;
+  const normalized = key.trim().toLowerCase();
+  if (group === "projects") return PROJECT_LABELS[normalized] ?? key;
+  if (group === "severity") return FINDING_SEVERITY_LABELS[normalized] ?? key;
   if (group === "tasks") return TASK_LIFECYCLE_META[key as keyof typeof TASK_LIFECYCLE_META]?.label ?? JOB_LABELS[key] ?? key;
-  if (group === "findings") return FINDING_LABELS[key] ?? key;
+  if (group === "findings") return FINDING_VERIFY_LABELS[normalized] ?? key;
+  if (group === "disposition") return FINDING_DISPOSITION_LABELS[normalized] ?? key;
   return JOB_LABELS[key] ?? key;
 }
 
 export function distributionColor(group: DashboardDistributionGroup, key: string): string {
-  if (group === "severity") return SEVERITY_COLOR[key.toLowerCase()] ?? "#7f8796";
+  const normalized = key.trim().toLowerCase();
+  if (group === "severity") return SEVERITY_DISTRIBUTION_COLOR[normalized] ?? "#7f8796";
   if (group === "tasks") return TASK_LIFECYCLE_META[key as keyof typeof TASK_LIFECYCLE_META]?.color ?? "#7f8796";
-  if (group === "findings") {
-    if (key === "confirmed") return STATUS_COLOR.confirmed;
-    if (key === "needs_human") return STATUS_COLOR.needs_human;
-    if (key === "false_positive") return STATUS_COLOR.false_positive;
-    if (key === "verifying") return STATUS_COLOR.verifying;
-    return STATUS_COLOR.pending;
-  }
+  if (group === "findings") return FINDING_DISTRIBUTION_COLOR[normalized] ?? STATUS_COLOR.pending;
+  if (group === "disposition") return DISPOSITION_DISTRIBUTION_COLOR[normalized] ?? STATUS_COLOR.pending;
   return STATUS_COLOR[key] ?? (key === "archived" ? "#71717a" : "#6fbbe8");
 }
 

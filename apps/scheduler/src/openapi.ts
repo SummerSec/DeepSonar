@@ -6,7 +6,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
 import { assetCorrection, assetDelete, assetDetails, assetDirectory, assetPolicyResponses, assetReclassifyResponses, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
-import { HumanRequestGuidance, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody } from "@deepsonar/shared-types";
+import { HumanRequestGuidance, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody, VulnologyOverrideBody } from "@deepsonar/shared-types";
 import { PlanGoalReviewBinding } from "./domains/plan-protocol/criterion-model.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -2516,6 +2516,45 @@ const OPS: Op[] = [
     scope: "findings:write",
     tags: ["Findings"],
     body: z.toJSONSchema(FindingVerifyStatusBody, { target: "openapi-3.0", io: "input" }) as Record<string, unknown>,
+  },
+  {
+    method: "post",
+    path: "/findings/{id}/vulnology/override",
+    summary: "管理员记录 Finding 的 Vulnology 形式化验证复核备注",
+    description: "仅限 admin 权限，必填原因与当前 subject_revision（不匹配返回 409）。同事务写入不可变审计（finding.vulnology.override）与内部复核备注，绝不解除或绕过自动形式化/完整性门禁，不伪造 formal_verified=true，不改写历史验证轮次或 verify_status，且导出报告不披露内部操作人标识与备注正文。",
+    scope: "admin",
+    tags: ["Findings"],
+    body: z.toJSONSchema(VulnologyOverrideBody, { target: "openapi-3.0", io: "input" }) as Record<string, unknown>,
+    responses: {
+      "200": {
+        type: "object",
+        additionalProperties: false,
+        required: ["finding_id", "verify_status", "formal_verified", "blocking", "override", "vulnology"],
+        properties: {
+          finding_id: { type: "string", format: "uuid" },
+          verify_status: { type: "string" },
+          formal_verified: { type: "boolean" },
+          blocking: { type: "boolean" },
+          override: {
+            type: "object",
+            required: ["actor_id", "actor_type", "reason", "overridden_at", "subject_revision", "prior_status"],
+            properties: {
+              actor_id: { type: "string" },
+              actor_type: { type: "string" },
+              reason: { type: "string" },
+              overridden_at: { type: "string" },
+              subject_revision: { type: "string", nullable: true },
+              prior_status: { type: "string", nullable: true },
+            },
+          },
+          vulnology: { type: "object", additionalProperties: true, nullable: true },
+        },
+      },
+      "400": { description: "复核原因或 subject_revision 缺失/非法", content: { "application/json": { schema: ErrorSchema } } },
+      "403": { description: "非平台管理员（缺少 admin 权限）", content: { "application/json": { schema: ErrorSchema } } },
+      "404": { description: "Finding 不存在", content: { "application/json": { schema: ErrorSchema } } },
+      "409": { description: "subject_revision 缺失或与当前对象不一致", content: { "application/json": { schema: ErrorSchema } } },
+    },
   },
   {
     method: "post",

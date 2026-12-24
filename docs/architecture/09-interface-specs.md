@@ -221,6 +221,10 @@ Web 将选中的首日零点和末日次日零点分别按浏览器本地时区�
 
 界面仅对 `findings:write` 展示「以无定论结束」，原因必填并二次确认，409 刷新后由人重决；Finding 或版本变化清除旧草稿、待确认请求与幂等号。收口不重排 Hub 或重置时钟，后续执行沿受治理人工/修复准入路径。回归接入 `ci:integration:verify-eligibility` 与 `ci:unit:web-facts`。
 
+### 管理员记录形式化验证复核备注（#1809）
+
+`POST /findings/:id/vulnology/override` 要求 `admin` 权限与项目隔离（普通 `findings:write` 返回 `403`），请求体复用严格共享契约 [VulnologyOverrideBody](../../packages/shared-types/src/vulnology.ts)（`reason` 与 `subject_revision` 均为必填非空字段；修订版缺失或不匹配返回 `409 FINDING_VERIFICATION_STALE`）。服务端在 Canvas → Finding 锁序内写入 `verification_state.vulnology_override` 与当前 `verification_state.vulnology.override`，同事务写入不可变审计 `finding.vulnology.override`（包含操作人、原因、时间、修订版与原状态）；该操作仅作为内部可审计人工复核备注，绝不清除 `blocking` 或绕过自动形式化/完整性门禁，绝不将 `formal_verified` 改为 `true`，不改写 `verify_status`，不修改历史 `finding_verification_rounds`，也不派生额外任务或对外操作。面向共享/导出的报告投影（[vulnology-report-projection.ts](../../apps/scheduler/src/vulnology-report-projection.ts)）仅展示已记录状态与「不等于 formal_verified / 不绕过门禁」边界声明，绝不披露内部 `actor_id` 或自由文本 `reason`。Web 详情仅对平台管理员且已知 `subject_revision` 时在 `blocking` 或 `would_block` 状态下提供带原因必填与二次确认的复核备注入口，并在取消确认时保留用户输入。
+
 ### Finding 重复候选与重复处置（#1206）
 
 Finding 记录保持不可变历史真相：重复仅体现在查询与计数口径，不合并记录、不改写 `emit_finding` 冲突语义，也不把 `fingerprint` 升为跨任务问题身份。
