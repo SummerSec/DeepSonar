@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 import {
   DeterministicPocSpec,
+  DeterministicRunObservation,
   EmitFindingDirectPayload,
   FindingImpact,
   PLATFORM_VERIFIER_SOURCE_ROLE,
@@ -64,6 +65,7 @@ function makeObservation(input: {
   trace_output?: string;
   oast_receipts?: Array<{ channel: "dns" | "http" | "callback_ipc" | "custom_managed"; token: string; received_at: string }>;
   tamperObservedSha?: string;
+  authorization_verified?: boolean;
 }) {
   const digest = sha256Hex(`${input.label}:${input.body}:${input.stderr ?? ""}:${input.logcat ?? ""}`);
   return {
@@ -77,6 +79,7 @@ function makeObservation(input: {
     artifact_uri: `jobs/${VERIFIER_JOB_ID}/attempts/1/${input.label}.log`,
     artifact_sha256: digest,
     observed_sha256: input.tamperObservedSha ?? digest,
+    authorization_verified: input.authorization_verified ?? true,
     runtime_digest: `sha256:${"c".repeat(64)}`,
     duration_ms: 42,
   };
@@ -501,7 +504,9 @@ test("域无关预言机 1：exit_code_crash（C/C++ ASan / 二进制崩溃 Seed
   assert.equal(result.evaluation.outcome, "supports");
   assert.ok(result.fact);
   assert.equal(result.fact.source_role, PLATFORM_VERIFIER_SOURCE_ROLE);
-  assert.equal(isQualifiedPlatformVerifierFact(result.fact), true);
+  assert.equal(result.fact.deterministic_verification.authorization_verified, true);
+  assert.equal(isQualifiedPlatformVerifierFact(result.fact, { originJobId: ORIGIN_JOB_ID }), true);
+  assert.equal(isQualifiedPlatformVerifierFact(result.fact), false, "缺失 originJobId 时必须 fail closed");
   assert.equal(result.fact.deterministic_verification.attack_exit_code, 134);
   assert.equal(result.fact.deterministic_verification.control_exit_code, 0);
   assert.ok(result.fact.attempted_refutation.length > 0);
@@ -889,6 +894,7 @@ test("verify 流水线集成：中危确定性复现走快车道收口，高危�
   const projectedTest = (projected.test as Array<Record<string, unknown>>)[0];
   assert.equal(projectedTest.source_role, PLATFORM_VERIFIER_SOURCE_ROLE);
   assert.equal((projectedTest.deterministic_verification as Record<string, unknown>).verifier, PLATFORM_VERIFIER_SOURCE_ROLE);
+  assert.equal((projectedTest.deterministic_verification as Record<string, unknown>).authorization_verified, true);
   assert.equal((projectedTest.deterministic_verification as Record<string, unknown>).passed, true);
 
   // 确认持久化辅助函数复用现存 canvas_nodes / canvas_edges，不改 schema
@@ -911,6 +917,11 @@ test("verify 流水线集成：中危确定性复现走快车道收口，高危�
   assert.equal(persisted.nodeId, verifierFact.node_id);
   assert.ok(persistedQueries.some((q) => q.startsWith("INSERT INTO canvas_nodes")));
   assert.ok(persistedQueries.some((q) => q.startsWith("INSERT INTO canvas_edges")));
+  assert.equal(
+    persistedQueries.some((q) => /^\s*(?:UPDATE|DELETE)\b/iu.test(q)),
+    false,
+    "persistPlatformVerifierFact 仅追加新 Fact，严禁改写或删除既有不可变历史记录",
+  );
 
   // 伪造：普通 Worker（job_type="test"）即便在 body 中伪造完整 deterministic_verification 与 source_role="platform_verifier"，
   // 因为权威 jobs.type !== "platform_verifier"，也绝不能冒充平台托管验证器触发中危快车道
@@ -947,6 +958,7 @@ test("verify 流水线集成：中危确定性复现走快车道收口，高危�
               control_sha256: "b".repeat(64),
               differential_digest: "c".repeat(32),
               control_baseline_verified: true,
+              authorization_verified: true,
               passed: true,
               error_codes: [],
             },
@@ -1037,6 +1049,7 @@ test("verify 流水线集成：中危确定性复现走快车道收口，高危�
       artifact_uri: `jobs/${VERIFIER_JOB_ID}/attempts/1/blind-attack.log`,
       artifact_sha256: identicalBodySha,
       observed_sha256: identicalBodySha,
+      authorization_verified: true,
       runtime_digest: `sha256:${"e".repeat(64)}`,
     },
     control: {
@@ -1047,6 +1060,7 @@ test("verify 流水线集成：中危确定性复现走快车道收口，高危�
       artifact_uri: `jobs/${VERIFIER_JOB_ID}/attempts/1/blind-control.log`,
       artifact_sha256: identicalBodySha,
       observed_sha256: identicalBodySha,
+      authorization_verified: true,
       runtime_digest: `sha256:${"e".repeat(64)}`,
     },
   };
@@ -1060,7 +1074,7 @@ test("verify 流水线集成：中危确定性复现走快车道收口，高危�
     observations: blindObs,
     evaluation: blindEval,
   });
-  assert.equal(isQualifiedPlatformVerifierFact(blindFact), true, "盲 OAST 同响应字节时仍应通过平台验证资格");
+  assert.equal(isQualifiedPlatformVerifierFact(blindFact, { originJobId: ORIGIN_JOB_ID }), true, "盲 OAST 同响应字节时仍应通过平台验证资格");
   const blindConfirm = evaluateFindingFactGate(
     mediumFinding,
     buildEvidenceSnapshot([toDeterministicEvidenceCanvasNodeRow(blindFact)], ORIGIN_JOB_ID),
@@ -1087,6 +1101,7 @@ test("verify 流水线集成：中危确定性复现走快车道收口，高危�
       artifact_uri: `jobs/${VERIFIER_JOB_ID}/attempts/1/crash-empty.log`,
       artifact_sha256: emptyOutSha,
       observed_sha256: emptyOutSha,
+      authorization_verified: true,
       runtime_digest: `sha256:${"e".repeat(64)}`,
     },
     control: {
@@ -1096,6 +1111,7 @@ test("verify 流水线集成：中危确定性复现走快车道收口，高危�
       artifact_uri: `jobs/${VERIFIER_JOB_ID}/attempts/1/ok-empty.log`,
       artifact_sha256: emptyOutSha,
       observed_sha256: emptyOutSha,
+      authorization_verified: true,
       runtime_digest: `sha256:${"e".repeat(64)}`,
     },
   };
@@ -1109,5 +1125,454 @@ test("verify 流水线集成：中危确定性复现走快车道收口，高危�
     observations: silentCrashObs,
     evaluation: silentCrashEval,
   });
-  assert.equal(isQualifiedPlatformVerifierFact(silentCrashFact), true, "无输出但退出码明确差分的崩溃应通过平台验证资格");
+  assert.equal(isQualifiedPlatformVerifierFact(silentCrashFact, { originJobId: ORIGIN_JOB_ID }), true, "无输出但退出码明确差分的崩溃应通过平台验证资格");
+});
+
+// ---------------------------------------------------------------------------
+// 6. 信任边界加固回归：authorization_verified、Maker 独立性、快车道不豁免约束、不可变历史证据与禁止重放
+// ---------------------------------------------------------------------------
+
+test("信任边界负向测试：authorization_verified 为 false 或缺失时一律 fail closed 拒绝通过与快车道", async () => {
+  const spec = DeterministicPocSpec.parse({
+    runtime_image_key: "deepsonar-audit",
+    subject_revision: SUBJECT_REV,
+    target_scope: "http://127.0.0.1:8080",
+    replay_command: { argv: ["replay-http", "--attack"] },
+    expected_oracle: {
+      kind: "differential_response",
+      attack_status_code: 200,
+      control_status_code: 403,
+      attack_must_contain: "TENANT_B_ORDER_9001",
+    },
+    control_baseline: {
+      description: "无权会话对照返回 403",
+      replay_command: { argv: ["replay-http", "--control"] },
+    },
+  });
+
+  const validAttack = makeObservation({ label: "att-ok", exit_code: 0, status_code: 200, body: "TENANT_B_ORDER_9001", authorization_verified: true });
+  const validControl = makeObservation({ label: "ctl-ok", exit_code: 0, status_code: 403, body: "forbidden", authorization_verified: true });
+
+  // 1) DeterministicRunObservation 契约层面强制要求 authorization_verified（缺失即拒绝解析）
+  const { authorization_verified: _omitAttack, ...attackMissingAuth } = validAttack;
+  const { authorization_verified: _omitControl, ...controlMissingAuth } = validControl;
+  assert.equal(DeterministicRunObservation.safeParse(attackMissingAuth).success, false, "缺失 authorization_verified 不得通过观测契约解析");
+  assert.equal(DeterministicRunObservation.safeParse(validAttack).success, true);
+
+  // 2) attack 或 control 的 authorization_verified 为 false / 缺失 → evaluateDeterministicOracle 一律 fail closed
+  const cases: Array<{ name: string; attack: unknown; control: unknown }> = [
+    { name: "attack authorization_verified=false", attack: { ...validAttack, authorization_verified: false }, control: validControl },
+    { name: "control authorization_verified=false", attack: validAttack, control: { ...validControl, authorization_verified: false } },
+    { name: "attack 缺失 authorization_verified", attack: attackMissingAuth, control: validControl },
+    { name: "control 缺失 authorization_verified", attack: validAttack, control: controlMissingAuth },
+  ];
+  for (const tc of cases) {
+    const res = evaluateDeterministicOracle(spec, { attack: tc.attack, control: tc.control }, basePolicy());
+    assert.equal(res.ok, false, `${tc.name} 必须 fail closed`);
+    assert.equal(res.outcome, "inconclusive", `${tc.name} 不得标为 supports`);
+    assert.ok(res.error_codes.includes("authorization_not_verified"), `${tc.name} 应返回 authorization_not_verified，实际: ${JSON.stringify(res.error_codes)}`);
+    assert.equal(res.verified_attack_sha256, null);
+    assert.equal(res.verified_control_sha256, null);
+  }
+
+  // 3) runManagedDeterministicVerification 面对未授权核验观测产出 inconclusive Fact，且绝不具备快车道资格
+  const unauthRun = await runManagedDeterministicVerification({
+    nodeId: "unauth-node-1",
+    verifierJobId: VERIFIER_JOB_ID,
+    rawSpec: spec,
+    policy: basePolicy(),
+    executor: {
+      async execute(): Promise<DeterministicRunPair> {
+        return {
+          attack: { ...validAttack, authorization_verified: false },
+          control: validControl,
+        };
+      },
+    },
+  });
+  assert.equal(unauthRun.ok, false);
+  assert.equal(unauthRun.evaluation.outcome, "inconclusive");
+  assert.ok(unauthRun.fact);
+  assert.equal(unauthRun.fact.deterministic_verification.authorization_verified, false);
+  assert.equal(unauthRun.fact.deterministic_verification.passed, false);
+  assert.equal(isQualifiedPlatformVerifierFact(unauthRun.fact, { originJobId: ORIGIN_JOB_ID }), false);
+
+  // 4) 即使已持久化行中 passed=true 且 control_baseline_verified=true，只要 authorization_verified 为 false 或缺失，
+  // isQualifiedPlatformVerifierFact 与 evaluateConfirmGate 均必须拒绝快车道
+  const goodEval = evaluateDeterministicOracle(spec, { attack: validAttack, control: validControl }, basePolicy());
+  assert.equal(goodEval.ok, true);
+  const goodFact = buildPlatformVerifierFact({
+    nodeId: "auth-gate-node-1",
+    findingId: FINDING_ID,
+    verifierJobId: VERIFIER_JOB_ID,
+    spec,
+    observations: { attack: validAttack, control: validControl },
+    evaluation: goodEval,
+  });
+
+  const mediumFinding = {
+    id: FINDING_ID,
+    job_id: ORIGIN_JOB_ID,
+    profile: "security.vulnerability",
+    severity: "medium",
+    raw_json: {
+      impact: {
+        observed_impact: "租户 A 会话可直接读取租户 B 订单 9001",
+        severity_rationale: "基于本轮实测读取他租户订单 9001 定级为中危",
+      },
+      verification_state: { subject_revision: SUBJECT_REV },
+    },
+  };
+
+  for (const mutatedDet of [
+    { ...goodFact.deterministic_verification, authorization_verified: false },
+    (() => {
+      const { authorization_verified: _dropped, ...withoutAuth } = goodFact.deterministic_verification;
+      return withoutAuth;
+    })(),
+  ]) {
+    const mutatedFact = { ...goodFact, deterministic_verification: mutatedDet };
+    assert.equal(
+      isQualifiedPlatformVerifierFact(mutatedFact, { originJobId: ORIGIN_JOB_ID }),
+      false,
+      "authorization_verified 为 false 或缺失时 isQualifiedPlatformVerifierFact 必须返回 false",
+    );
+    const mutatedRow = toDeterministicEvidenceCanvasNodeRow(goodFact);
+    ((mutatedRow.body_json as Record<string, unknown>).verification as Record<string, unknown>).deterministic_verification = mutatedDet;
+    const snap = buildEvidenceSnapshot([mutatedRow], ORIGIN_JOB_ID);
+    const decision = evaluateFindingFactGate(mediumFinding, snap, ORIGIN_JOB_ID);
+    assert.equal(decision.strategy.ok, false, "authorization_verified 不成立时必须拒绝中危快车道");
+    assert.ok(decision.strategy.required_missing.includes("independent_review"));
+    assert.equal(decision.strategy.confirm_reason, null);
+  }
+});
+
+test("信任边界负向测试：与 maker 同 job_id（即使 source_role=platform_verifier）或缺少 originJobId 时严禁授予快车道资格", () => {
+  const spec = DeterministicPocSpec.parse({
+    runtime_image_key: "deepsonar-audit",
+    subject_revision: SUBJECT_REV,
+    target_scope: "http://127.0.0.1:8080",
+    replay_command: { argv: ["replay-http", "--attack"] },
+    expected_oracle: {
+      kind: "differential_response",
+      attack_status_code: 200,
+      control_status_code: 403,
+      attack_must_contain: "TENANT_B_ORDER_9001",
+    },
+    control_baseline: {
+      description: "无权会话对照返回 403",
+      replay_command: { argv: ["replay-http", "--control"] },
+    },
+  });
+  const obs: DeterministicRunPair = {
+    attack: makeObservation({ label: "att-maker", exit_code: 0, status_code: 200, body: "TENANT_B_ORDER_9001" }),
+    control: makeObservation({ label: "ctl-maker", exit_code: 0, status_code: 403, body: "forbidden" }),
+  };
+  const evaluation = evaluateDeterministicOracle(spec, obs, basePolicy());
+  assert.equal(evaluation.ok, true);
+
+  // 1) Maker 自证：source_job_id 与 job_id 均等于 ORIGIN_JOB_ID，即使 source_role/job_type 全部声称 platform_verifier 且 authorization_verified=true
+  const selfAttestedFact = buildPlatformVerifierFact({
+    nodeId: "self-attested-node-1",
+    findingId: FINDING_ID,
+    verifierJobId: ORIGIN_JOB_ID,
+    spec,
+    observations: obs,
+    evaluation,
+  });
+  assert.equal(selfAttestedFact.source_role, PLATFORM_VERIFIER_SOURCE_ROLE);
+  assert.equal(selfAttestedFact.job_type, PLATFORM_VERIFIER_SOURCE_ROLE);
+  assert.equal(selfAttestedFact.deterministic_verification.authorization_verified, true);
+
+  assert.equal(
+    isQualifiedPlatformVerifierFact(selfAttestedFact, { originJobId: ORIGIN_JOB_ID }),
+    false,
+    "source_job_id === originJobId 时即使 source_role=platform_verifier 也必须拒绝",
+  );
+  assert.equal(
+    isDeterministicMediumFastTrackEligible({
+      findingProfile: "security.vulnerability",
+      findingSeverity: "medium",
+      facts: [selfAttestedFact],
+      originJobId: ORIGIN_JOB_ID,
+      findingId: FINDING_ID,
+      subjectRevision: SUBJECT_REV,
+    }),
+    false,
+  );
+
+  // 即使绕过 buildEvidenceSnapshot 直接构造 ConfirmGateEvidence 喂给 evaluateConfirmGate，也必须拒绝快车道
+  const directSelfConfirm = evaluateConfirmGate(
+    {
+      missing: [],
+      conflicting_node_ids: [],
+      review: [],
+      test: [selfAttestedFact as unknown as Record<string, unknown>],
+      facts: [selfAttestedFact],
+    },
+    {
+      findingId: FINDING_ID,
+      subjectRevision: SUBJECT_REV,
+      originJobId: ORIGIN_JOB_ID,
+      findingProfile: "security.vulnerability",
+      findingSeverity: "medium",
+      impact: { observed_impact: "租户 A 读取租户 B 订单 9001" },
+    },
+  );
+  assert.equal(directSelfConfirm.ok, false, "与 maker 同 job_id 时 evaluateConfirmGate 必须拒绝确认");
+  assert.equal(directSelfConfirm.strategy.confirm_reason, null);
+  assert.ok(directSelfConfirm.strategy.required_missing.includes("independent_review"));
+
+  // 2) 伪造 source_job_id 与 job_id 不一致（job_id 仍为 ORIGIN_JOB_ID 或反之）→ 必须拒绝
+  const spoofedSourceFact = { ...selfAttestedFact, source_job_id: VERIFIER_JOB_ID, job_id: ORIGIN_JOB_ID };
+  const spoofedJobFact = { ...selfAttestedFact, source_job_id: ORIGIN_JOB_ID, job_id: VERIFIER_JOB_ID };
+  assert.equal(isQualifiedPlatformVerifierFact(spoofedSourceFact, { originJobId: ORIGIN_JOB_ID }), false);
+  assert.equal(isQualifiedPlatformVerifierFact(spoofedJobFact, { originJobId: ORIGIN_JOB_ID }), false);
+
+  // 3) 合法独立 Fact 在缺失 originJobId 时也必须 fail closed（不能在未知 maker 身份时放行快车道）
+  const independentFact = buildPlatformVerifierFact({
+    nodeId: "independent-node-1",
+    findingId: FINDING_ID,
+    verifierJobId: VERIFIER_JOB_ID,
+    spec,
+    observations: obs,
+    evaluation,
+  });
+  assert.equal(isQualifiedPlatformVerifierFact(independentFact, { originJobId: ORIGIN_JOB_ID }), true);
+  assert.equal(isQualifiedPlatformVerifierFact(independentFact), false);
+  assert.equal(isQualifiedPlatformVerifierFact(independentFact, { originJobId: "" }), false);
+  assert.equal(isQualifiedPlatformVerifierFact(independentFact, { originJobId: null }), false);
+  assert.equal(
+    isDeterministicMediumFastTrackEligible({
+      findingProfile: "security.vulnerability",
+      findingSeverity: "medium",
+      facts: [independentFact],
+      originJobId: null,
+      findingId: FINDING_ID,
+      subjectRevision: SUBJECT_REV,
+    }),
+    false,
+  );
+  const missingOriginConfirm = evaluateConfirmGate(
+    buildEvidenceSnapshot([toDeterministicEvidenceCanvasNodeRow(independentFact)], null),
+    {
+      findingId: FINDING_ID,
+      subjectRevision: SUBJECT_REV,
+      originJobId: null,
+      findingProfile: "security.vulnerability",
+      findingSeverity: "medium",
+      impact: { observed_impact: "租户 A 读取租户 B 订单 9001" },
+    },
+  );
+  assert.equal(missingOriginConfirm.ok, false, "缺失 originJobId 时不得触发中危快车道");
+  assert.ok(missingOriginConfirm.strategy.required_missing.includes("independent_review"));
+});
+
+test("信任边界负向测试：中低危快车道绝不豁免 observed_impact、subject_revision、control_baseline_verified、不可变历史证据与高危双证", () => {
+  const spec = DeterministicPocSpec.parse({
+    runtime_image_key: "deepsonar-audit",
+    subject_revision: SUBJECT_REV,
+    target_scope: "http://127.0.0.1:8080",
+    replay_command: { argv: ["replay-http", "--attack"] },
+    expected_oracle: {
+      kind: "differential_response",
+      attack_status_code: 200,
+      control_status_code: 403,
+      attack_must_contain: "TENANT_B_ORDER_9001",
+    },
+    control_baseline: {
+      description: "无权会话对照返回 403",
+      replay_command: { argv: ["replay-http", "--control"] },
+    },
+  });
+  const obs: DeterministicRunPair = {
+    attack: makeObservation({ label: "att-inv", exit_code: 0, status_code: 200, body: "TENANT_B_ORDER_9001" }),
+    control: makeObservation({ label: "ctl-inv", exit_code: 0, status_code: 403, body: "forbidden" }),
+  };
+  const evaluation = evaluateDeterministicOracle(spec, obs, basePolicy());
+  assert.equal(evaluation.ok, true);
+  const baseFact = buildPlatformVerifierFact({
+    nodeId: "invariant-node-1",
+    findingId: FINDING_ID,
+    verifierJobId: VERIFIER_JOB_ID,
+    spec,
+    observations: obs,
+    evaluation,
+  });
+  const baseRow = toDeterministicEvidenceCanvasNodeRow(baseFact);
+  const baseSnapshot = buildEvidenceSnapshot([baseRow], ORIGIN_JOB_ID);
+  const validImpact = {
+    observed_impact: "租户 A 会话实测读取租户 B 订单 9001 明细",
+    potential_impact: "若遍历更多订单号可能泄露更多记录",
+    severity_rationale: "基于本轮实测读取租户 B 订单 9001 明细定级",
+  };
+
+  // 低危在全部约束满足时支持快车道；高危与严重即使全部满足也强制要求独立 review+test 双证
+  const lowOk = evaluateConfirmGate(baseSnapshot, {
+    findingId: FINDING_ID,
+    subjectRevision: SUBJECT_REV,
+    originJobId: ORIGIN_JOB_ID,
+    findingProfile: "security.vulnerability",
+    findingSeverity: "low",
+    impact: validImpact,
+  });
+  assert.equal(lowOk.ok, true);
+  assert.equal(lowOk.strategy.confirm_reason, "deterministic_platform_verifier_fast_track_passed");
+
+  for (const severe of ["high", "critical"] as const) {
+    const blocked = evaluateConfirmGate(baseSnapshot, {
+      findingId: FINDING_ID,
+      subjectRevision: SUBJECT_REV,
+      originJobId: ORIGIN_JOB_ID,
+      findingProfile: "security.vulnerability",
+      findingSeverity: severe,
+      impact: validImpact,
+    });
+    assert.equal(blocked.ok, false, `${severe} 必须坚持独立 review + test 双证边界`);
+    assert.ok(blocked.strategy.required_missing.includes("independent_review"));
+  }
+
+  // 1) 不豁免 subject_revision 一致性（修订号不匹配或缺失均 fail closed）
+  const mismatchRev = evaluateConfirmGate(baseSnapshot, {
+    findingId: FINDING_ID,
+    subjectRevision: "app@rev-other-2027",
+    originJobId: ORIGIN_JOB_ID,
+    findingProfile: "security.vulnerability",
+    findingSeverity: "medium",
+    impact: validImpact,
+  });
+  assert.equal(mismatchRev.ok, false, "subject_revision 不一致时绝不得放行快车道");
+  assert.equal(
+    isDeterministicMediumFastTrackEligible({
+      findingProfile: "security.vulnerability",
+      findingSeverity: "medium",
+      facts: baseSnapshot.test,
+      originJobId: ORIGIN_JOB_ID,
+      findingId: FINDING_ID,
+      subjectRevision: null,
+    }),
+    false,
+    "缺少冻结 subjectRevision 时绝不得放行快车道",
+  );
+
+  // 2) 不豁免 observed_impact 与 grounded severity_rationale
+  const potentialOnly = evaluateConfirmGate(baseSnapshot, {
+    findingId: FINDING_ID,
+    subjectRevision: SUBJECT_REV,
+    originJobId: ORIGIN_JOB_ID,
+    findingProfile: "security.vulnerability",
+    findingSeverity: "medium",
+    impact: {
+      potential_impact: "理论上可能进一步接管后台",
+      severity_rationale: "理论上可能进一步接管后台",
+    },
+  });
+  assert.equal(potentialOnly.ok, false);
+  assert.ok(potentialOnly.strategy.required_missing.includes("observed_impact"));
+  assert.ok(potentialOnly.strategy.required_missing.includes("severity_rationale_grounded"));
+
+  // 3) 不豁免 control_baseline_verified 阴性对照
+  const noControlRow = structuredClone(baseRow);
+  (((noControlRow.body_json as Record<string, unknown>).verification as Record<string, unknown>).deterministic_verification as Record<string, unknown>).control_baseline_verified = false;
+  const noControlDecision = evaluateConfirmGate(buildEvidenceSnapshot([noControlRow], ORIGIN_JOB_ID), {
+    findingId: FINDING_ID,
+    subjectRevision: SUBJECT_REV,
+    originJobId: ORIGIN_JOB_ID,
+    findingProfile: "security.vulnerability",
+    findingSeverity: "medium",
+    impact: validImpact,
+  });
+  assert.equal(noControlDecision.ok, false, "control_baseline_verified=false 时绝不得放行快车道");
+  assert.ok(noControlDecision.strategy.required_missing.includes("independent_review"));
+
+  // 4) 不豁免不可变历史证据完整性：篡改 observed_content_digests、删除观测摘要、或产物不可读均 fail closed
+  const tamperedDigestRow = structuredClone(baseRow);
+  const tamperedVerification = (tamperedDigestRow.body_json as Record<string, unknown>).verification as Record<string, unknown>;
+  tamperedVerification.observed_content_digests = {
+    [obs.attack.artifact_uri]: "0".repeat(64),
+    [obs.control!.artifact_uri]: obs.control!.artifact_sha256,
+  };
+  const tamperedDecision = evaluateConfirmGate(buildEvidenceSnapshot([tamperedDigestRow], ORIGIN_JOB_ID), {
+    findingId: FINDING_ID,
+    subjectRevision: SUBJECT_REV,
+    originJobId: ORIGIN_JOB_ID,
+    findingProfile: "security.vulnerability",
+    findingSeverity: "medium",
+    impact: validImpact,
+  });
+  assert.equal(tamperedDecision.ok, false, "历史证据摘要被篡改时绝不得通过确认门");
+  assert.equal(tamperedDecision.strategy.result, "insufficient");
+  assert.ok(tamperedDecision.strategy.required_missing.includes("content_digest_mismatch"));
+
+  const strippedDigestRow = structuredClone(baseRow);
+  const strippedVerification = (strippedDigestRow.body_json as Record<string, unknown>).verification as Record<string, unknown>;
+  strippedVerification.observed_content_digests = {};
+  const strippedDecision = evaluateConfirmGate(buildEvidenceSnapshot([strippedDigestRow], ORIGIN_JOB_ID), {
+    findingId: FINDING_ID,
+    subjectRevision: SUBJECT_REV,
+    originJobId: ORIGIN_JOB_ID,
+    findingProfile: "security.vulnerability",
+    findingSeverity: "medium",
+    impact: validImpact,
+  });
+  assert.equal(strippedDecision.ok, false, "缺少平台实测观测摘要时绝不得放行快车道");
+  assert.ok(strippedDecision.strategy.required_missing.includes("content_digest_unverified"));
+  assert.ok(strippedDecision.strategy.required_missing.includes("independent_review"));
+
+  const unreadableRow = structuredClone(baseRow);
+  const unreadableVerification = (unreadableRow.body_json as Record<string, unknown>).verification as Record<string, unknown>;
+  unreadableVerification.content_readable = false;
+  unreadableVerification.content_unreadable_reason = "historical_artifact_revoked";
+  const unreadableDecision = evaluateConfirmGate(buildEvidenceSnapshot([unreadableRow], ORIGIN_JOB_ID), {
+    findingId: FINDING_ID,
+    subjectRevision: SUBJECT_REV,
+    originJobId: ORIGIN_JOB_ID,
+    findingProfile: "security.vulnerability",
+    findingSeverity: "medium",
+    impact: validImpact,
+  });
+  assert.equal(unreadableDecision.ok, false, "历史证据不可读时绝不得放行快车道");
+  assert.ok(unreadableDecision.strategy.required_missing.includes("runtime_artifact_unreadable"));
+});
+
+test("信任边界负向测试：effect=unknown / effect_pending / replay_policy=never 严禁调用托管执行器自动重放", async () => {
+  let executeCalls = 0;
+  const spyExecutor: ManagedDeterministicExecutor = {
+    async execute(): Promise<DeterministicRunPair> {
+      executeCalls += 1;
+      throw new Error("forbidden replay must never reach executor.execute");
+    },
+  };
+
+  for (const tc of [
+    { label: "effect_state=unknown", patch: { effect_state: "unknown" as const }, expectedCode: "replay_forbidden_effect_unknown" },
+    { label: "effect_state=effect_pending", patch: { effect_state: "effect_pending" as const }, expectedCode: "replay_forbidden_effect_unknown" },
+    { label: "replay_policy=never", patch: { replay_policy: "never" as const }, expectedCode: "replay_policy_never" },
+  ]) {
+    const res = await runManagedDeterministicVerification({
+      nodeId: `no-replay-${tc.label}`,
+      verifierJobId: VERIFIER_JOB_ID,
+      rawSpec: {
+        runtime_image_key: "deepsonar-audit",
+        subject_revision: SUBJECT_REV,
+        target_scope: "http://127.0.0.1:8080",
+        replay_command: { argv: ["replay-http", "--attack"] },
+        expected_oracle: {
+          kind: "differential_response",
+          attack_must_contain: "SENSITIVE_CANARY_DATA_42",
+        },
+        control_baseline: {
+          description: "benign control",
+          replay_command: { argv: ["replay-http", "--benign"] },
+        },
+        ...tc.patch,
+      },
+      policy: basePolicy(),
+      executor: spyExecutor,
+    });
+    assert.equal(res.ok, false, `${tc.label} 不得通过`);
+    assert.equal(res.fact, null, `${tc.label} 不得生成复现 Fact`);
+    assert.ok(res.evaluation.error_codes.includes(tc.expectedCode as never), `${tc.label} 应返回 ${tc.expectedCode}`);
+  }
+  assert.equal(executeCalls, 0, "effect=unknown / effect_pending / replay_policy=never 严禁触发任何托管执行器重放调用");
 });

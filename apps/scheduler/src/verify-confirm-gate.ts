@@ -123,7 +123,7 @@ export function evaluateConfirmGate(
     (!opts?.subjectRevision || row.subject_revision === opts.subjectRevision) &&
     row.job_status === "succeeded" &&
     isStructuredVerificationFact(row as FactFirstRecord) &&
-    (!opts?.originJobId || (row.source_job_id ?? row.job_id) !== opts.originJobId);
+    (!opts?.originJobId || ((row.source_job_id ?? row.job_id) !== opts.originJobId && row.job_id !== opts.originJobId));
   const review = evidence.review.filter(eligible);
   const test = evidence.test.filter(eligible);
   const requirePair = opts?.requireEvidencePair ?? profileRequiresEvidencePair(opts?.findingProfile);
@@ -168,14 +168,15 @@ export function evaluateConfirmGate(
   const usedFactIds = new Set(strategy.used_fact_ids);
   const usedRows = evidenceRows(evidence).filter((row) => usedFactIds.has(String(row.node_id ?? row.id ?? "")));
   const usedQualifiedPlatformVerifierRows = usedRows.filter(
-    (row) => eligible(row) && isQualifiedPlatformVerifierFact(row),
+    (row) => eligible(row) && isQualifiedPlatformVerifierFact(row, { originJobId: opts?.originJobId }),
   );
   const fastTrackEffective = deterministicFastTrack && usedQualifiedPlatformVerifierRows.length > 0;
+  const hasPlatformVerifierUsedRow = usedRows.some((row) => row.source_role === "platform_verifier");
   const integrity = evaluateEvidenceIntegrityForConfirm(
     factNodeSnapshotsFromEvidenceRows(usedRows),
     {
-      requireRuntimeProof: opts?.requireRuntimeProof === true || deterministicFastTrack,
-      requireObservedDigests: opts?.requireObservedDigests === true || deterministicFastTrack,
+      requireRuntimeProof: opts?.requireRuntimeProof === true || deterministicFastTrack || hasPlatformVerifierUsedRow,
+      requireObservedDigests: opts?.requireObservedDigests === true || deterministicFastTrack || hasPlatformVerifierUsedRow,
     },
   );
   let merged = mergeStrategyWithEvidenceIntegrity(strategy, integrity);

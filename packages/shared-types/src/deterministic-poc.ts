@@ -152,6 +152,8 @@ export const DeterministicRunObservation = z
     artifact_sha256: z.string().regex(/^[a-f0-9]{64}$/u),
     /** 平台校验实测字节后写入的观测摘要（缺省或与声明不符即 fail closed）。 */
     observed_sha256: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+    /** 显式证明本次托管执行已通过冻结目标授权核验；缺失或非 true 一律 fail closed，不授予快车道或通过资格。 */
+    authorization_verified: z.boolean(),
     runtime_digest: nonEmptyText(128),
     /** 托管沙箱执行实际耗时（毫秒）。 */
     duration_ms: z.number().int().min(0).max(3600000).optional(),

@@ -45,6 +45,7 @@ export type DeterministicVerifierErrorCode =
   | "tautological_oracle"
   | "oracle_regex_unsafe"
   | "observation_invalid"
+  | "authorization_not_verified"
   | "digest_missing_or_mismatch"
   | "control_observation_missing"
   | "control_artifact_identical"
@@ -133,6 +134,8 @@ export interface PlatformVerifierFactProjection {
     control_sha256: string | null;
     differential_digest: string | null;
     control_baseline_verified: boolean;
+    /** 显式记录触发组与对照组均已通过冻结目标授权核验（false 或缺失一律 fail closed）。 */
+    authorization_verified: boolean;
     passed: boolean;
     error_codes: DeterministicVerifierErrorCode[];
   };
@@ -391,6 +394,14 @@ function verifyObservationIntegrity(obs: DeterministicRunObservationType, label:
   return { ok: true, sha256: observed };
 }
 
+function isMissingAuthorizationIssueOnly(
+  rawValue: unknown,
+  issues: ReadonlyArray<{ path: PropertyKey[] }>,
+): boolean {
+  if (!rawValue || typeof rawValue !== "object" || Array.isArray(rawValue)) return false;
+  return issues.length > 0 && issues.every((issue) => issue.path.length === 1 && issue.path[0] === "authorization_verified");
+}
+
 /**
  * 客观预言机评估器：仅消费平台可信内核采集到的真实退出码、日志流、OAST 回执与实测 SHA-256。
  */
@@ -418,6 +429,7 @@ export function evaluateDeterministicOracle(
   const spec = validated.spec;
   const parsedAttack = DeterministicRunObservation.safeParse(rawObservations.attack);
   if (!parsedAttack.success) {
+    const authOnly = isMissingAuthorizationIssueOnly(rawObservations.attack, parsedAttack.error.issues);
     return {
       ok: false,
       outcome: "inconclusive",
@@ -425,15 +437,22 @@ export function evaluateDeterministicOracle(
       verified_attack_sha256: null,
       verified_control_sha256: null,
       differential_digest: null,
-      error_codes: ["observation_invalid"],
-      reasons: ["触发组执行观测对象不合法，已 fail closed"],
-      expected_summary: `oracle=${spec.expected_oracle.kind}`,
-      actual_summary: "attack observation invalid",
+      error_codes: [authOnly ? "authorization_not_verified" : "observation_invalid"],
+      reasons: [
+        authOnly
+          ? "触发组执行观测缺少显式 authorization_verified=true 冻结目标授权核验证明，已 fail closed"
+          : "触发组执行观测对象不合法，已 fail closed",
+      ],
+      expected_summary: authOnly
+        ? "触发组与对照组均须通过冻结目标授权核验（authorization_verified=true）"
+        : `oracle=${spec.expected_oracle.kind}`,
+      actual_summary: authOnly ? "attack authorization_verified missing" : "attack observation invalid",
       attempted_refutation: [],
     };
   }
   const parsedControl = DeterministicRunObservation.safeParse(rawObservations.control);
   if (!parsedControl.success) {
+    const authOnly = isMissingAuthorizationIssueOnly(rawObservations.control, parsedControl.error.issues);
     return {
       ok: false,
       outcome: "inconclusive",
@@ -441,16 +460,44 @@ export function evaluateDeterministicOracle(
       verified_attack_sha256: null,
       verified_control_sha256: null,
       differential_digest: null,
-      error_codes: ["control_observation_missing"],
-      reasons: ["缺少阴性对照组执行观测，无法排除恒真假阳性"],
-      expected_summary: `oracle=${spec.expected_oracle.kind} 且存在阴性对照`,
-      actual_summary: "control observation missing or invalid",
+      error_codes: [authOnly ? "authorization_not_verified" : "control_observation_missing"],
+      reasons: [
+        authOnly
+          ? "阴性对照组执行观测缺少显式 authorization_verified=true 冻结目标授权核验证明，已 fail closed"
+          : "缺少阴性对照组执行观测，无法排除恒真假阳性",
+      ],
+      expected_summary: authOnly
+        ? "触发组与对照组均须通过冻结目标授权核验（authorization_verified=true）"
+        : `oracle=${spec.expected_oracle.kind} 且存在阴性对照`,
+      actual_summary: authOnly ? "control authorization_verified missing" : "control observation missing or invalid",
       attempted_refutation: [],
     };
   }
 
   const attack = parsedAttack.data;
   const control = parsedControl.data;
+  if (attack.authorization_verified !== true || control.authorization_verified !== true) {
+    const authReasons: string[] = [];
+    if (attack.authorization_verified !== true) {
+      authReasons.push("触发组未通过冻结目标授权核验（authorization_verified !== true）");
+    }
+    if (control.authorization_verified !== true) {
+      authReasons.push("阴性对照组未通过冻结目标授权核验（authorization_verified !== true）");
+    }
+    return {
+      ok: false,
+      outcome: "inconclusive",
+      oracle_kind: spec.expected_oracle.kind,
+      verified_attack_sha256: null,
+      verified_control_sha256: null,
+      differential_digest: null,
+      error_codes: ["authorization_not_verified"],
+      reasons: authReasons,
+      expected_summary: "触发组与对照组均须通过冻结目标授权核验（authorization_verified=true）",
+      actual_summary: `attack_auth=${String(attack.authorization_verified)}, control_auth=${String(control.authorization_verified)}`,
+      attempted_refutation: [],
+    };
+  }
   const attackIntegrity = verifyObservationIntegrity(attack, "触发组");
   const controlIntegrity = verifyObservationIntegrity(control, "阴性对照组");
   if (!attackIntegrity.ok || !controlIntegrity.ok || !attackIntegrity.sha256 || !controlIntegrity.sha256) {
@@ -680,6 +727,7 @@ export function buildPlatformVerifierFact(input: {
       control_sha256: control?.artifact_sha256 ?? null,
       differential_digest: evaluation.differential_digest,
       control_baseline_verified: evaluation.ok,
+      authorization_verified: evaluation.ok && attack.authorization_verified === true && control?.authorization_verified === true,
       passed: evaluation.ok,
       error_codes: evaluation.error_codes,
     },
@@ -833,18 +881,36 @@ export async function persistPlatformVerifierFact(
   return { nodeId };
 }
 
-/** 判断某条 Fact / 证据行是否属于平台托管确定性复现器产出的合格强证据（`source_role === "platform_verifier"`）。 */
-export function isQualifiedPlatformVerifierFact(row: Record<string, unknown> | FactFirstRecord | FactNodeSnapshot): boolean {
+/**
+ * 判断某条 Fact / 证据行是否属于平台托管确定性复现器产出的合格强证据（`source_role === "platform_verifier"`）。
+ * 信任边界（缺失或为 false 一律 fail closed）：
+ * 1. `authorization_verified === true` 且 `control_baseline_verified === true` 且 `passed === true`；
+ * 2. 必须显式提供非空 `originJobId`，且 `source_job_id`（及若存在的 `job_id`）严格不等于 `originJobId`；
+ * 3. 历史证据摘要不可变完整性成立（`content_readable !== false`、`artifact_refs` 覆盖触发组与对照组并经 `observed_content_digests` 核验一致）。
+ */
+export function isQualifiedPlatformVerifierFact(
+  row: Record<string, unknown> | FactFirstRecord | FactNodeSnapshot,
+  opts?: { originJobId?: string | null },
+): boolean {
   const rec = row as Record<string, unknown>;
   if (textField(rec.source_role) !== PLATFORM_VERIFIER_SOURCE_ROLE) return false;
+  const jobType = textField(rec.job_type);
+  if (jobType && jobType !== PLATFORM_VERIFIER_SOURCE_ROLE) return false;
   if (textField(rec.job_status) !== "succeeded") return false;
   if (textField(rec.outcome) !== "supports") return false;
+  const sourceJobId = textField(rec.source_job_id);
+  const jobId = textField(rec.job_id);
+  const originJobId = textField(opts?.originJobId);
+  if (!sourceJobId || !originJobId) return false;
+  if (jobId && jobId !== sourceJobId) return false;
+  if (sourceJobId === originJobId || jobId === originJobId) return false;
+  if (rec.content_readable === false) return false;
   if (!textField(rec.subject_revision) || !textField(rec.expected) || !textField(rec.actual)) return false;
   const det = rec.deterministic_verification;
   if (!det || typeof det !== "object" || Array.isArray(det)) return false;
   const d = det as Record<string, unknown>;
   if (d.verifier !== PLATFORM_VERIFIER_SOURCE_ROLE) return false;
-  if (d.passed !== true || d.control_baseline_verified !== true) return false;
+  if (d.passed !== true || d.control_baseline_verified !== true || d.authorization_verified !== true) return false;
   const attackSha = normalizedSha256(d.attack_sha256);
   const controlSha = normalizedSha256(d.control_sha256);
   if (!attackSha || !controlSha) return false;
@@ -855,6 +921,7 @@ export function isQualifiedPlatformVerifierFact(row: Record<string, unknown> | F
     if (
       typeof d.attack_exit_code !== "number"
       || typeof d.control_exit_code !== "number"
+      || d.attack_exit_code === 0
       || d.attack_exit_code === d.control_exit_code
     ) {
       return false;
@@ -865,19 +932,33 @@ export function isQualifiedPlatformVerifierFact(row: Record<string, unknown> | F
     return false;
   }
   const refs = Array.isArray(rec.artifact_refs) ? rec.artifact_refs : [];
-  const hasDigestedRef = refs.some((item) => {
+  const observedRaw = rec.observed_content_digests;
+  if (!observedRaw || typeof observedRaw !== "object" || Array.isArray(observedRaw)) return false;
+  const observed = observedRaw as Record<string, unknown>;
+  let verifiedAttackRef = false;
+  let verifiedControlRef = false;
+  let validRefCount = 0;
+  for (const item of refs) {
     if (!item || typeof item !== "object") return false;
     const r = item as Record<string, unknown>;
-    return textField(r.uri).length > 0 && normalizedSha256(r.sha256) !== null;
-  });
-  return hasDigestedRef;
+    const uri = textField(r.uri);
+    const declaredSha = normalizedSha256(r.sha256);
+    if (!uri || !declaredSha) return false;
+    const observedSha = normalizedSha256(observed[uri]);
+    if (!observedSha || evaluateDeclaredDigest(declaredSha, observedSha) !== "match") return false;
+    validRefCount += 1;
+    if (declaredSha === attackSha) verifiedAttackRef = true;
+    if (declaredSha === controlSha) verifiedControlRef = true;
+  }
+  return validRefCount > 0 && verifiedAttackRef && verifiedControlRef;
 }
 
 /**
  * 中危可确定性复现洞快车道判定：
  * - 高危 / 严重（`high` / `critical`）及未知严重度一律保持完整独立 `review + test` 核验边界，绝不走快车道；
- * - 中危 / 低危（`medium` / `low`）若具备平台托管确定性复现器（`platform_verifier`）产出的通过且带阴性对照与实测 SHA-256 的独立 Fact，
- *   可跳过额外 LLM `independent_review` 轮次直接进入统一确认硬门（仍受修订号、内容摘要完整性、observed_impact 与反证记录硬门约束，绝不全局写死 L3 门槛）。
+ * - 中危 / 低危（`medium` / `low`）必须提供非空 `originJobId` 与冻结 `subjectRevision`，且具备平台托管确定性复现器（`platform_verifier`）
+ *   产出的通过、已授权核验（`authorization_verified === true`）、独立于 Maker Job（`source_job_id !== originJobId`）、带阴性对照与实测 SHA-256 的独立 Fact，
+ *   才可跳过额外 LLM `independent_review` 轮次直接进入统一确认硬门（绝不豁免修订号、不可变历史证据摘要、observed_impact 与阴性对照硬门，绝不全局写死 L3 门槛）。
  */
 export function isDeterministicMediumFastTrackEligible(input: {
   findingProfile?: string | null;
@@ -892,15 +973,14 @@ export function isDeterministicMediumFastTrackEligible(input: {
   const origin = textField(input.originJobId);
   const findingId = textField(input.findingId);
   const revision = textField(input.subjectRevision);
+  if (!origin || !revision) return false;
   return input.facts.some((fact) => {
     const rec = fact as Record<string, unknown>;
-    if (!isQualifiedPlatformVerifierFact(rec)) return false;
-    const srcJob = textField(rec.source_job_id) || textField(rec.job_id);
-    if (!srcJob || (origin && srcJob === origin)) return false;
+    if (!isQualifiedPlatformVerifierFact(rec, { originJobId: origin })) return false;
     const factFinding = textField(rec.finding_id);
-    if (findingId && factFinding && factFinding !== findingId) return false;
+    if (findingId && factFinding !== findingId) return false;
     const factRev = textField(rec.subject_revision);
-    if (revision && factRev !== revision) return false;
+    if (!factRev || factRev !== revision) return false;
     return true;
   });
 }

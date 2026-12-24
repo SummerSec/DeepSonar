@@ -127,6 +127,7 @@ export function projectDeterministicVerificationForPrompt(raw: unknown): Record<
     control_sha256: boundedText(rec.control_sha256, 64),
     differential_digest: boundedText(rec.differential_digest, 64),
     control_baseline_verified: rec.control_baseline_verified === true,
+    authorization_verified: rec.authorization_verified === true,
     passed: rec.passed === true,
     error_codes: Array.isArray(rec.error_codes)
       ? rec.error_codes.map((c) => boundedText(c, 64)).filter((c): c is string => c !== null).slice(0, 16)
