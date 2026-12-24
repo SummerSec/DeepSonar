@@ -225,4 +225,12 @@ test("scoping handles CTEs, WITH AS MATERIALIZED, LATERAL subqueries, and alias 
     \`;
   `;
   assert.deepEqual(checkSourceSql(benignSql, SAMPLE_SCHEMA), []);
+
+  // 兼容 asSqlExecutor(tx) 包装的跨文件 SQL 片段构造器调用（避免后续 PR rebase 误判为值参数）
+  const wrappedFragmentTemplates = extractSqlTemplatesFromSource(
+    "virtual.ts",
+    "const rows = await tx`SELECT j.id FROM jobs j WHERE ${gatewayUsageAwaitingVerification(asSqlExecutor(tx))}`;",
+  );
+  assert.equal(wrappedFragmentTemplates.length, 1);
+  assert.equal(wrappedFragmentTemplates[0]?.expressions[0]?.kind, "sql_fragment");
 });

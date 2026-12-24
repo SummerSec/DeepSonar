@@ -602,7 +602,17 @@ function collectFileSqlFragmentSymbols(sf: ts.SourceFile): {
 }
 
 function isSqlDbTagIdentifier(expr: ts.Expression, tagName: string, sf: ts.SourceFile): boolean {
-  const text = normalizeTagName(expr as ts.LeftHandSideExpression, sf);
+  const unwrapped = unwrapParensAndCasts(expr);
+  if (
+    ts.isCallExpression(unwrapped) &&
+    ts.isIdentifier(unwrapped.expression) &&
+    unwrapped.expression.text === "asSqlExecutor" &&
+    unwrapped.arguments.length >= 1 &&
+    ts.isExpression(unwrapped.arguments[0]!)
+  ) {
+    return isSqlDbTagIdentifier(unwrapped.arguments[0]!, tagName, sf);
+  }
+  const text = normalizeTagName(unwrapped as ts.LeftHandSideExpression, sf);
   return (
     text === tagName ||
     /^(?:sql|tx|db|conn|client|database|query|batch|batchTx|rowTx|spSql|nested|executor)$/.test(text) ||
