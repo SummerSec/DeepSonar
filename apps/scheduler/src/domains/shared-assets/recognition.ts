@@ -1,12 +1,13 @@
 import { once } from "node:events";
 import { Worker } from "node:worker_threads";
 import type { AssetObservations } from "@deepsonar/shared-types";
-import { SHARED_ASSET_PREVIEW_MAX_BYTES } from "./preview.js";
 import { ruleModule, unknownAsset } from "./recognition-rules.js";
 
 export { unknownAsset };
-export const ASSET_RULE_REVISION = 10;
+export const ASSET_RULE_REVISION = 11;
 export const ASSET_INSPECTION_MAX_BYTES = 256 * 1024;
+// 超出 256 KiB 的文件只向解析线程传递前 256 KiB 头部做有界采样；超过 32 MiB 的大文件保持超限语义。
+export const ASSET_HEAD_SAMPLE_MAX_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_PENDING = 8;
 const BOOT_DEADLINE_MS = 5000;
 const DEADLINE_MS = 3000;
@@ -25,7 +26,7 @@ function isReadySignal(value: unknown): value is { type: "ready" } {
 function startWorker(): WorkerHandle {
   const thread = new Worker(ruleModule, {
     execArgv: [], env: {}, resourceLimits: { maxOldGenerationSizeMb: 48, maxYoungGenerationSizeMb: 8 },
-    workerData: { role: "shared-file-classification", maxTextBytes: SHARED_ASSET_PREVIEW_MAX_BYTES },
+    workerData: { role: "shared-file-classification", maxTextBytes: ASSET_INSPECTION_MAX_BYTES },
   });
   let resolveReady!: () => void;
   let rejectReady!: (err: Error) => void;
@@ -75,7 +76,7 @@ async function waitForResult(thread: Worker, signal: AbortSignal): Promise<Asset
 }
 
 async function parse(
-  input: Uint8Array<ArrayBuffer>, queueDeadline?: AbortSignal, signal?: AbortSignal,
+  input: Uint8Array<ArrayBuffer>, truncated: boolean, queueDeadline?: AbortSignal, signal?: AbortSignal,
 ): Promise<AssetObservations | undefined> {
   // 线程可以不发 error 就退出。此时立即结束本次等待，不能把平台中断记成文件超限。
   const exited = new AbortController();
@@ -101,7 +102,7 @@ async function parse(
     if (parseTimeout.aborted || signal?.aborted) return;
     const stop = AbortSignal.any(signal ? [parseTimeout, signal, exited.signal] : [parseTimeout, exited.signal]);
     parsingStarted = true;
-    parser.postMessage(input, [input.buffer]);
+    parser.postMessage({ bytes: input, truncated }, [input.buffer]);
     return await waitForResult(parser, stop);
   } catch (error) {
     const timedOut = parsingStarted && !queueDeadline && Boolean(parseTimeout?.aborted) && !exited.signal.aborted;
@@ -119,14 +120,17 @@ async function parse(
 }
 
 // 字节或单次解析超限有确定结论。排队饱和、取消、线程故障则留待维护补算，不影响原件入库。
-export async function inspectAsset(bytes: Buffer, signal?: AbortSignal) {
+export async function inspectAsset(bytes: Buffer, signal?: AbortSignal, totalBytes?: number) {
   if (signal?.aborted) return;
-  if (bytes.length > ASSET_INSPECTION_MAX_BYTES) return limited();
+  const effectiveTotal = Math.max(bytes.length, totalBytes ?? bytes.length);
+  if (effectiveTotal > ASSET_HEAD_SAMPLE_MAX_FILE_BYTES) return limited();
   if (pending >= MAX_PENDING) return;
   const queueDeadline = pending ? AbortSignal.timeout(DEADLINE_MS) : undefined;
   pending++;
-  const input = new Uint8Array(bytes);
-  const result = idle.then(() => parse(input, queueDeadline, signal)).catch(() => undefined);
+  const truncated = effectiveTotal > ASSET_INSPECTION_MAX_BYTES;
+  const sample = bytes.length > ASSET_INSPECTION_MAX_BYTES ? bytes.subarray(0, ASSET_INSPECTION_MAX_BYTES) : bytes;
+  const input = new Uint8Array(sample);
+  const result = idle.then(() => parse(input, truncated, queueDeadline, signal)).catch(() => undefined);
   idle = result.then(() => { pending--; });
   return result;
 }

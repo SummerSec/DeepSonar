@@ -1,19 +1,40 @@
 import { sql } from "../../db.js";
 import { readClassification, saveClassification } from "./classification.js";
-import { ASSET_INSPECTION_MAX_BYTES, ASSET_RULE_REVISION, inspectAsset, unknownAsset } from "./recognition.js";
+import {
+  ASSET_HEAD_SAMPLE_MAX_FILE_BYTES,
+  ASSET_RULE_REVISION,
+  inspectAsset,
+  unknownAsset,
+} from "./recognition.js";
 import { withVerifiedAssetRead } from "./verified-read.js";
 import type { AssetObservations } from "@deepsonar/shared-types";
 
 async function observe(row: Record<string, unknown>, signal: AbortSignal): Promise<AssetObservations | undefined> {
   const size = Number(row.bytes);
-  if (size > ASSET_INSPECTION_MAX_BYTES) return { ...unknownAsset(), evidence: "limit" };
+  if (size > ASSET_HEAD_SAMPLE_MAX_FILE_BYTES) return { ...unknownAsset(), evidence: "limit" };
   let observed: AssetObservations | undefined;
   await withVerifiedAssetRead({
     uri: String(row.blob_uri), size, sha256: String(row.content_sha256), operation: "backfill", signal,
   }, async (result) => {
-    if ("prefix" in result) observed = await inspectAsset(result.prefix, signal);
+    if ("prefix" in result) observed = await inspectAsset(result.prefix, signal, size);
   });
   return observed;
+}
+
+export async function countPendingAssetClassifications(scope: {
+  type: "project" | "platform";
+  projectId?: string;
+}): Promise<number> {
+  const owner = scope.type === "platform"
+    ? sql`a.scope_type='platform'`
+    : sql`a.scope_type='project' AND a.project_id=${scope.projectId!}`;
+  const [row] = await sql`
+    SELECT count(*)::int AS pending
+      FROM shared_assets a
+      JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version
+      LEFT JOIN shared_asset_version_classifications c ON c.version_id=v.id
+     WHERE ${owner} AND a.status='active' AND COALESCE(c.rule_revision,0)<${ASSET_RULE_REVISION}`;
+  return Number(row?.pending ?? 0);
 }
 
 // 只补算活跃资产的当前版本。用数据库原精度的时间游标，缺件不占住整批的队首。

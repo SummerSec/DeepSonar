@@ -6,15 +6,32 @@ import { facetNames, facetText, facetValues } from "../shared-asset-display";
 import { SearchableMultiSelect, SearchableSelect } from "../SearchableSelect";
 import { FilterBar } from "./FilterBar";
 
-export function AssetDirectoryFilters({ value, onChange, counts, result }: {
-  value: SharedAssetFilter; counts: SharedAssetCounts | null; onChange: (next: SharedAssetFilter) => void; result: string;
+const BUSINESS_LABEL_TITLES: Record<string, string> = {
+  round: "轮次",
+  evidence_kind: "用途",
+  outcome: "结果",
+  finding_id: "Finding",
+};
+
+export const BUSINESS_LABEL_KEYS = ["round", "evidence_kind", "outcome", "finding_id"] as const;
+
+export function AssetDirectoryFilters({ value, onChange, counts, result, labelOptions }: {
+  value: SharedAssetFilter;
+  counts: SharedAssetCounts | null;
+  onChange: (next: SharedAssetFilter) => void;
+  result: string;
+  labelOptions?: Partial<Record<typeof BUSINESS_LABEL_KEYS[number], string[]>>;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [keyword, setKeyword] = useState(value.query ?? "");
   const [composing, setComposing] = useState(false);
   const search = useRef<HTMLInputElement>(null);
-  const applied = assetFacets.map((key) => value.unclassified === key
-    ? `${facetNames[key]}未确定` : facetText(value[key] ?? [], true)).filter(Boolean);
+  const activeLabels = Object.entries(value.labels ?? {}).filter(([k, v]) => k && v);
+  const applied = [
+    ...assetFacets.map((key) => value.unclassified === key
+      ? `${facetNames[key]}未确定` : facetText(value[key] ?? [], true)).filter(Boolean),
+    ...activeLabels.map(([key, val]) => `${BUSINESS_LABEL_TITLES[key] ?? key}: ${val}`),
+  ];
   const active = Boolean(applied.length || keyword || value.query);
 
   useEffect(() => {
@@ -32,6 +49,17 @@ export function AssetDirectoryFilters({ value, onChange, counts, result }: {
     if (selected.length && key === value.unclassified) delete next.unclassified;
     apply(next);
   }
+  function selectLabel(key: string, selected: string) {
+    const nextLabels = { ...(value.labels ?? {}) };
+    if (selected) nextLabels[key] = selected;
+    else delete nextLabels[key];
+    const next = { ...value, labels: Object.keys(nextLabels).length ? nextLabels : undefined };
+    apply(next);
+  }
+
+  const visibleLabelKeys = BUSINESS_LABEL_KEYS.filter(
+    (key) => (labelOptions?.[key]?.length ?? 0) > 0 || Boolean(value.labels?.[key]),
+  );
 
   return (
     <FilterBar label="文件筛选" summary={result}
@@ -83,6 +111,19 @@ export function AssetDirectoryFilters({ value, onChange, counts, result }: {
           if (key) delete next[key];
           apply(next);
         }} />}
+      {expanded && visibleLabelKeys.map((key) => {
+        const values = Array.from(new Set([...(labelOptions?.[key] ?? []), ...(value.labels?.[key] ? [value.labels[key]] : [])])).sort();
+        return (
+          <SearchableSelect
+            key={key}
+            label={`标签 · ${BUSINESS_LABEL_TITLES[key] ?? key}`}
+            placeholder="全部"
+            options={values.map((item) => ({ value: item, label: item }))}
+            value={value.labels?.[key] ?? ""}
+            onChange={(selected) => selectLabel(key, selected)}
+          />
+        );
+      })}
     </FilterBar>
   );
 }
