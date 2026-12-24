@@ -23,6 +23,7 @@ CREATE TABLE jobs (
   canvas_id text,
   status text NOT NULL DEFAULT 'pending',
   payload_json jsonb NOT NULL DEFAULT '{}',
+  agent_snapshot_json jsonb NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT jobs_status_check CHECK (status IN ('pending', 'running', 'succeeded', 'failed'))
 );
@@ -95,9 +96,9 @@ test("negative gate cases reject non-existent columns in SELECT alias.col, INSER
     JSON.stringify(vSelect),
   );
 
-  // 2. INSERT INTO jobs (bad_col)
+  // 2. INSERT 目标列含不存在列 bad_col（保留合法的 agent_snapshot_json 列）
   const vInsert = checkSourceSql(
-    "await sql`INSERT INTO jobs (id, bad_col) VALUES (${id}, ${val})`;",
+    "await sql`INSERT INTO jobs (id, agent_snapshot_json, bad_col) VALUES (${id}, ${snap}, ${val})`;",
     SAMPLE_SCHEMA,
   );
   assert.ok(
@@ -128,8 +129,8 @@ test("negative gate cases reject non-existent columns in SELECT alias.col, INSER
   // 5. ON CONFLICT (bad_conflict) DO UPDATE SET bad_set = EXCLUDED.bad_excl
   const vConflict = checkSourceSql(
     `await tx\`
-      INSERT INTO jobs (id, status)
-      VALUES (\${id}, 'pending')
+      INSERT INTO jobs (id, status, agent_snapshot_json)
+      VALUES (\${id}, 'pending', \${snap})
       ON CONFLICT (bad_conflict) DO UPDATE
       SET bad_set = EXCLUDED.bad_excl\`;`,
     SAMPLE_SCHEMA,
