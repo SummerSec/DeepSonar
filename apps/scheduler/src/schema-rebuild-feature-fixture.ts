@@ -38,6 +38,7 @@ const DERIVED_TABLES = [
   "canvas_coverage_items",
   "report_asset_citations",
   "shared_asset_uploads",
+  "shared_asset_usages",
   "shared_asset_version_classifications",
   "project_goal_rounds",
   "project_goal_revisions",
