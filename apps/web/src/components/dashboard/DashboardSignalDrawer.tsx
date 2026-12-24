@@ -4,7 +4,15 @@ import { useEffect } from "react";
 import { Link } from "react-router-dom";
 import type { DashboardOpsHighRiskItem, FindingSummary, JobSummary } from "../../api";
 import { formatDurationMs } from "../../dashboard-overview";
-import { SeverityBadge, StatusBadge, relativeTime } from "../../ui";
+import {
+  FINDING_DISPOSITION_LABELS,
+  FINDING_SEVERITY_LABELS,
+  FINDING_VERIFY_LABELS,
+  normalizeFindingDispositionKey,
+  normalizeFindingSeverityKey,
+  normalizeFindingVerifyKey,
+} from "../../finding-verification";
+import { StatusBadge, relativeTime } from "../../ui";
 import { ActionButton, MotionDrawerShell, SemanticChip, type SemanticTone } from "../interactions/ActionPrimitives";
 
 export type InspectedFinding = {
@@ -27,21 +35,23 @@ export type DashboardInspectedItem =
   | { kind: "finding"; item: InspectedFinding }
   | { kind: "job"; item: JobSummary };
 
-const VERIFY_LABELS: Record<string, { label: string; tone: SemanticTone }> = {
-  confirmed: { label: "已确认", tone: "success" },
-  verifying: { label: "验证中", tone: "running" },
-  pending: { label: "待验证", tone: "neutral" },
-  needs_human: { label: "待人工", tone: "warn" },
-  false_positive: { label: "已排除", tone: "neutral" },
+const SEVERITY_TONE: Record<string, SemanticTone> = {
+  critical: "danger",
+  high: "danger",
+  medium: "warn",
+  low: "neutral",
+  info: "neutral",
+  unset: "neutral",
 };
 
-const DISPOSITION_LABELS: Record<string, string> = {
-  open: "待处置",
-  accepted: "已接收",
-  mitigated: "已缓解",
-  false_positive: "误报",
-  duplicate: "重复",
-  wont_fix: "暂不修复",
+const VERIFY_TONE: Record<string, SemanticTone> = {
+  confirmed: "success",
+  verifying: "running",
+  pending: "neutral",
+  needs_human: "warn",
+  inconclusive: "warn",
+  refuted: "danger",
+  false_positive: "neutral",
 };
 
 export function toInspectedFinding(
@@ -94,7 +104,17 @@ export function DashboardSignalDrawer({
 
   if (inspected.kind === "finding") {
     const f = inspected.item;
-    const verifyMeta = VERIFY_LABELS[f.verify_status] ?? { label: f.verify_status, tone: "neutral" as SemanticTone };
+    const severityKey = normalizeFindingSeverityKey(f.severity);
+    const severityMeta = {
+      label: FINDING_SEVERITY_LABELS[severityKey] ?? (f.severity || FINDING_SEVERITY_LABELS.unset),
+      tone: SEVERITY_TONE[severityKey] ?? ("neutral" as SemanticTone),
+    };
+    const verifyKey = normalizeFindingVerifyKey(f.verify_status);
+    const verifyMeta = {
+      label: FINDING_VERIFY_LABELS[verifyKey] ?? f.verify_status,
+      tone: VERIFY_TONE[verifyKey] ?? ("neutral" as SemanticTone),
+    };
+    const dispositionKey = f.disposition ? normalizeFindingDispositionKey(f.disposition) : null;
     const taskHref = f.canvas_id ? `/projects/${f.project_id}/tasks/${f.canvas_id}` : null;
     const findingsHref = `/projects/${f.project_id}/findings`;
     return (
@@ -102,13 +122,13 @@ export function DashboardSignalDrawer({
         <header className="flex items-start justify-between gap-3 border-b border-[var(--line)] px-5 py-4">
           <div className="min-w-0 space-y-2">
             <div className="flex flex-wrap items-center gap-1.5">
-              <SeverityBadge severity={f.severity} />
+              <SemanticChip tone={severityMeta.tone} compact value={severityMeta.label} />
               <SemanticChip tone={verifyMeta.tone} compact value={verifyMeta.label} />
-              {f.disposition && (
+              {dispositionKey && (
                 <SemanticChip
-                  tone={f.disposition === "open" ? "warn" : "neutral"}
+                  tone={dispositionKey === "open" ? "warn" : "neutral"}
                   compact
-                  value={DISPOSITION_LABELS[f.disposition] ?? f.disposition}
+                  value={FINDING_DISPOSITION_LABELS[dispositionKey] ?? f.disposition ?? dispositionKey}
                 />
               )}
             </div>
