@@ -6,7 +6,6 @@ import path from "node:path";
 import { isOfficialRuntimeImageKey, runtimeManualFromScanSummary, type RuntimeManualMetadata } from "./runtime-image-manual.js";
 import { inspectLocalRuntimeImage, probeLocalRuntimeImageTools } from "./runtime-image-local-inspection.js";
 import {
-  coalesceRuntimeImageTools,
   enrichRegistryVersionsWithBundledTools,
   normalizeRuntimeImageTools,
   type RuntimeImageToolEntry,
@@ -785,7 +784,6 @@ export function selectRuntimeImageRef(
 
 export { inspectLocalRuntimeImage, probeLocalRuntimeImageTools };
 export {
-  coalesceRuntimeImageTools,
   enrichRegistryVersionsWithBundledTools,
   normalizeRuntimeImageTools,
 };

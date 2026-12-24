@@ -213,16 +213,6 @@ export function parseRegistryVersionTools(
   return normalized;
 }
 
-/** 同步入库合并规则：新清单非空时覆盖，空清单时保留数据库中已有非空清单。 */
-export function coalesceRuntimeImageTools(
-  incoming: readonly RuntimeImageToolEntry[] | null | undefined,
-  existing: readonly RuntimeImageToolEntry[] | null | undefined,
-): RuntimeImageToolEntry[] {
-  const next = normalizeRuntimeImageTools(incoming ?? []);
-  if (next.length > 0) return next;
-  return normalizeRuntimeImageTools(existing ?? []);
-}
-
 const RUNTIME_SCAFFOLD_TOOL_NAMES = new Set([
   "ca-certificates",
   "pi-observational-memory",

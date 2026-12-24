@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import {
-  coalesceRuntimeImageTools,
   enrichRegistryVersionsWithBundledTools,
   formatRuntimeImageToolNames,
   normalizeRuntimeImageTools,
@@ -96,14 +95,7 @@ test("deploy/runtime-image-registry.json 全部 11 个官方镜像均声明有�
   assert.ok(mobile.versions[0]!.tools!.some((tool) => tool.name === "jadx"));
 });
 
-test("coalesceRuntimeImageTools 与 enrichRegistryVersionsWithBundledTools 保护非空工具清单不被空载荷覆盖", () => {
-  const existing = [{ name: "chromium", version: "151.0" }];
-  assert.deepEqual(coalesceRuntimeImageTools([], existing), existing);
-  assert.deepEqual(
-    coalesceRuntimeImageTools([{ name: "chromium", version: "152.0" }], existing),
-    [{ name: "chromium", version: "152.0" }],
-  );
-
+test("enrichRegistryVersionsWithBundledTools 为缺少 tools 的远端同 digest/sha256 版本补齐随包工具清单", () => {
   const digest = `sha256:${"a".repeat(64)}`;
   const remote: Array<{
     image_key: string;
