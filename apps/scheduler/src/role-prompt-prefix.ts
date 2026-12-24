@@ -224,6 +224,8 @@ ${lines || String(trigger?.summary ?? "") || "（见画布 root.report_gate_reje
 }
 
 export {
+  HUB_RUNTIME_IMAGE_DATA_BEGIN,
+  HUB_RUNTIME_IMAGE_DATA_END,
   HUB_RUNTIME_IMAGE_SUMMARY_MAX_BYTES,
   HUB_RUNTIME_IMAGE_SUMMARY_MAX_ENTRIES,
   formatHubReadyRuntimeImageSummary,
@@ -231,6 +233,8 @@ export {
   loadHubReadyRuntimeImageSummaryPrompt,
 } from "./hub-runtime-image-summary.js";
 export {
+  SKILL_INDEX_DATA_BEGIN,
+  SKILL_INDEX_DATA_END,
   SKILL_INDEX_DEFAULT_MAX_BYTES,
   SKILL_INDEX_DEFAULT_MAX_ITEMS,
   extractDomainAgnosticTerms,
