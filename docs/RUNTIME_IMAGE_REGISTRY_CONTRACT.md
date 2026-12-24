@@ -2,8 +2,8 @@
 
 # 官方运行时镜像目录契约（Issue #70，切片 A+B+C）
 
-> 状态：已实现（as-built）。#964 已实现当前产品目录投影和已退役产品拒绝规则。
-> 同步日期：2026-12-06
+> 状态：已实现（as-built）。#964 已实现当前产品目录投影和已退役产品拒绝规则；已补齐官方目录 `versions[].tools` 声明与 `runtime_image_versions.tools_json` 同步入库。
+> 同步日期：2026-12-24
 >
 > 发布记录（2026-10-15）：v0.5.5 已发布，Reverse `0.5.5` 及三个渠道的 inspect 证据已回写内置目录。当时 v0.5.6 处于发布准备阶段（#736 / #730 / #734），发布仍须以标签触发的 Release 工作流证据为准。
 >
@@ -188,3 +188,9 @@ Web 界面在镜像市场页提供平台全局的 `selected_channel` 选择器�
 不要将手动执行 `UPDATE runtime_image_versions.tools_manifest_sha256` 作为长期缓解措施。远端目录提供非空值时，目录同步逻辑中的 `COALESCE(EXCLUDED, existing)` 会覆盖手动写入的值。
 
 部署后使用 `GET /runtime-images/contract-selftest` 核对，详见 [`RUNTIME_IMAGE_CONTRACT_DEPLOY.md`](RUNTIME_IMAGE_CONTRACT_DEPLOY.md)。可选的显式字段 `tools_manifest_sha256_scope` 留待后续发布管线统一处理，现有 schema 保持不变。
+
+## `versions[].tools` 与 `runtime_image_versions.tools_json` 同步
+
+- 官方目录版本条目支持可选字段 `tools`（由发布流水线从镜像内 `/opt/deepsonar/tool-manifest.json` 规范化提取，格式为 `{ name, version, capabilities?, source? }[]`，解析与严格校验见 `apps/scheduler/src/runtime-image-tools.ts` 与 `agent-harness/generate-runtime-image-registry.mjs`）。
+- 同步入库（`applyOfficialRuntimeCatalog`）、本地采纳（`adopt-local` / `official-digest` 本地探测）与 `apps/image-admission` 准入扫描均将规范化后的工具列表写入 `runtime_image_versions.tools_json`；若后续同步输入缺少 `tools`（空数组），保留数据库中已有非空 `tools_json` 不覆盖清空。
+- 远端发布清单某官方版本缺少 `tools` 时，若随包内置目录存在同 `(image_key, digest)` 或 `(image_key, tools_manifest_sha256)` 声明，Scheduler 合并补齐该工具清单；`list_available_runtime_images` 透出规范化工具名列表 `tools`。

@@ -54,9 +54,11 @@ if (!testDatabaseUrl) {
       // has no trusted version yet, so it must be absent from the Hub catalog
       // (official specialty is default-on once a trusted version exists).
       const [kaliVersion] = await sql<{ id: string }[]>`
-        INSERT INTO runtime_image_versions (runtime_image_id, version, image_ref, resolved_ref, digest, platforms_json, trust_status, promoted_at)
+        INSERT INTO runtime_image_versions (runtime_image_id, version, image_ref, resolved_ref, digest, platforms_json, tools_json, trust_status, promoted_at)
         SELECT id, ${`0.1.0-${randomUUID().slice(0, 8)}`}, ${kaliRef}, ${kaliRef}, ${kaliDigest},
-               ${sql.json(["linux/amd64", "linux/arm64"] as never)}, 'trusted', now()
+               ${sql.json(["linux/amd64", "linux/arm64"] as never)},
+               ${sql.json([{ name: "python3", version: "3.14" }, { name: "netcat-openbsd", version: "bundled" }] as never)},
+               'trusted', now()
         FROM runtime_images WHERE image_key = 'deepsonar-kali-minimal'
         RETURNING id`;
       assert.ok(kaliVersion, "baseline deepsonar-kali-minimal row must exist");
@@ -110,6 +112,7 @@ if (!testDatabaseUrl) {
       const kaliEntry = catalog.find((entry) => entry.image_key === "deepsonar-kali-minimal");
       assert.ok(kaliEntry?.compatible_agent_clis.includes("dsh"));
       assert.equal(kaliEntry?.readiness, "ready");
+      assert.deepEqual(kaliEntry?.tools, ["python3", "nc"]);
       assert.equal("image_ref" in (kaliEntry ?? {}), false);
       assert.equal("digest" in (kaliEntry ?? {}), false);
       assert.equal(catalog.some((entry) => entry.image_key === "deepsonar-chrome-fuzz"), false);

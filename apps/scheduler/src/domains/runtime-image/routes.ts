@@ -19,6 +19,7 @@ import {
   isRuntimeImageBelowPlatformMin,
   platformMinRuntimeImage,
   inspectLocalRuntimeImage,
+  probeLocalRuntimeImageTools,
   localImageDigest,
   requestRuntimeImagePreparation,
   resolveConfiguredRuntimeImagesForChannel,
@@ -513,6 +514,10 @@ export function registerRuntimeImageRoutes(app: FastifyInstance): void {
     }
     const digest = immutableDigest(inspection.immutable_ref) ?? localImageDigest(inspection.immutable_ref);
     if (!digest) return reply.code(409).send({ error: "本地镜像没有可用的不可变引用", inspection: localInspectionResponse(inspection) });
+    const toolsProbe = await probeLocalRuntimeImageTools(inspection.immutable_ref);
+    if (toolsProbe.error) {
+      console.warn(`[runtime-images] adopt-local tool-manifest probe degraded (${result.image.image_key}): ${toolsProbe.error}`);
+    }
     const now = new Date();
     const actor = req.actor?.name ?? "internal";
     let version: Record<string, unknown>;
@@ -538,6 +543,8 @@ export function registerRuntimeImageRoutes(app: FastifyInstance): void {
             digest,
             contract_version: "deepsonar.runtime.contract/v1",
             platforms_json: (inspection.os && inspection.arch ? [`${inspection.os}/${inspection.arch}`] : []) as never,
+            tools_json: toolsProbe.tools as never,
+            tools_manifest_sha256: toolsProbe.tools_manifest_sha256,
             scan_summary_json: {
               source: "local-adopt",
               risk: "local-only",
@@ -559,6 +566,9 @@ export function registerRuntimeImageRoutes(app: FastifyInstance): void {
             trust_status = 'trusted',
             contract_version = EXCLUDED.contract_version,
             platforms_json = EXCLUDED.platforms_json,
+            tools_json = CASE WHEN jsonb_array_length(EXCLUDED.tools_json) > 0
+              THEN EXCLUDED.tools_json ELSE runtime_image_versions.tools_json END,
+            tools_manifest_sha256 = COALESCE(EXCLUDED.tools_manifest_sha256, runtime_image_versions.tools_manifest_sha256),
             scan_summary_json = EXCLUDED.scan_summary_json,
             imported_by = EXCLUDED.imported_by,
             approved_by = EXCLUDED.approved_by,
@@ -686,6 +696,12 @@ export function registerRuntimeImageRoutes(app: FastifyInstance): void {
       ? (localInspection?.os && localInspection.arch ? [`${localInspection.os}/${localInspection.arch}`]
         : process.arch === "x64" ? ["linux/amd64"] : process.arch === "arm64" ? ["linux/arm64"] : [])
       : ["linux/amd64", "linux/arm64"];
+    const localToolsProbe = local && localImmutableRef
+      ? await probeLocalRuntimeImageTools(localImmutableRef)
+      : { tools: [], tools_manifest_sha256: null, error: null };
+    if (localToolsProbe.error) {
+      console.warn(`[runtime-images] official-digest local tool-manifest probe degraded (${image.image_key}): ${localToolsProbe.error}`);
+    }
     const now = new Date();
     const [version] = await sql`
       INSERT INTO runtime_image_versions ${sql({
@@ -696,6 +712,8 @@ export function registerRuntimeImageRoutes(app: FastifyInstance): void {
         digest,
         contract_version: "deepsonar.runtime.contract/v1",
         platforms_json: platforms as never,
+        tools_json: localToolsProbe.tools as never,
+        tools_manifest_sha256: localToolsProbe.tools_manifest_sha256,
         scan_summary_json: {
           source: local ? "operator-registered-official-local" : "operator-registered-official",
           risk: local ? "local-only" : undefined,
@@ -713,6 +731,9 @@ export function registerRuntimeImageRoutes(app: FastifyInstance): void {
       ON CONFLICT (runtime_image_id, digest) WHERE digest IS NOT NULL DO UPDATE SET
         image_ref = EXCLUDED.image_ref,
         resolved_ref = EXCLUDED.resolved_ref,
+        tools_json = CASE WHEN jsonb_array_length(EXCLUDED.tools_json) > 0
+          THEN EXCLUDED.tools_json ELSE runtime_image_versions.tools_json END,
+        tools_manifest_sha256 = COALESCE(EXCLUDED.tools_manifest_sha256, runtime_image_versions.tools_manifest_sha256),
         trust_status = 'trusted',
         approved_by = EXCLUDED.approved_by,
         approved_at = EXCLUDED.approved_at,

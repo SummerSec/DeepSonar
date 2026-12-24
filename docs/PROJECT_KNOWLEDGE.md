@@ -7,7 +7,7 @@
 
 ## 发现与权限
 
-平台注入保留名称 `deepsonar-skill-discovery`，指导 Agent 搜索、拉取、使用和反馈；保留名称不能被角色配置覆盖。Skill 不持有授权能力，Scheduler 在每个操作中执行权限判断。
+平台注入保留名称 `deepsonar-skill-discovery`，指导 Agent 搜索、拉取、使用和反馈；保留名称不能被角色配置覆盖。普通 Hub 与 Worker 在获准 `pull_skill` 且冻结目录非空时，首轮动态尾段还会收到有界的 1 行式已启用 Skill 索引（`selector | name | 简短触发条件`，按当前任务目标做域无关词项相关性排序，绝不注入 `SKILL.md` 正文，严格受条目与 UTF-8 字节上限保护，且严守 `verify_finding` / `independent_review` / `report` / `goal_dispatcher` / 知识治理隔离；实现见 `apps/scheduler/src/job-skill-index.ts`）。Skill 与索引均不持有授权能力，Scheduler 在每个操作中执行冻结快照与实时撤销权限判断。
 
 项目 Skill 默认私有。来源项目具有 `projects:write` 权限的管理者可授予另一个项目使用**精确版本**，不包含未来版本、不允许接收方转授权，也不包含来源项目的 Memory、Evidence、凭据、网络、工具或镜像权限。授权和安全撤销是管理动作，知识内容晋升由独立评测及审查自动完成，页面没有人工激活入口。
 

@@ -32,7 +32,15 @@ import { sql } from "./db.js";
 import { validateCompletionRecoveryDecision } from "./domains/job-attempt/recovery.js";
 import { buildGraphSnapshot, parseHubDecisionPayload, type GraphScope, type HubDecision } from "./graph.js";
 import { composeStablePrompt, stableJsonStringify } from "./prompt-prefix-stability.js";
-import { appendDynamicPromptSuffix, buildHubTriggerPromptSuffix, buildReportPromptParts, buildWorkerRolePromptParts, composeRolePrompt } from "./role-prompt-prefix.js";
+import {
+  appendDynamicPromptSuffix,
+  buildHubTriggerPromptSuffix,
+  buildReportPromptParts,
+  buildWorkerRolePromptParts,
+  composeRolePrompt,
+} from "./role-prompt-prefix.js";
+import { loadHubReadyRuntimeImageSummaryPrompt } from "./hub-runtime-image-summary.js";
+import { loadJobProgressiveSkillIndexPrompt } from "./job-skill-index.js";
 import { executeGraphQuery, seedGraphQueryProjectedIds } from "./graph-query.js";
 import { executeAgentListCoverageFrontier, executeAgentUpsertCoverageItems } from "./domains/coverage-frontier/runtime-bridge.js";
 import { buildGoalDispatcherPromptParts, executeAgentGoalAutopilotOp, GOAL_DISPATCHER_RESULT_CONTRACT } from "./domains/project-goal-autopilot/runtime-bridge.js";
@@ -928,10 +936,19 @@ export async function executeReal(
   ];
   const workspaceSnapshotExtras = buildWorkspaceSnapshotSandboxExtras(snapshot);
   const sharedAssetsRuntime = buildSharedAssetsRuntimeArtifacts(snapshot, controlToolNames, { type, payload_json: payload });
+  const progressiveSkillIndexPrompt = await loadJobProgressiveSkillIndexPrompt(sql as never, {
+    projectId: String(job.project_id ?? ""),
+    jobType: type,
+    roleName: snapshot.name,
+    contextText: [taskGoal, workerPrompt, snapshot.role_description ?? ""].filter(Boolean).join("\n"),
+    controlToolNames,
+    snapshot,
+  });
   const commonDynamicSuffix = [
     ...(snapshot.knowledge_assignment
       ? [`Scheduler 分配的知识工作（只读冻结引用）：${stableJsonStringify(snapshot.knowledge_assignment)}`]
       : []),
+    ...(progressiveSkillIndexPrompt ? [progressiveSkillIndexPrompt] : []),
     ...(workspaceSnapshotExtras.promptSuffix ? [workspaceSnapshotExtras.promptSuffix] : []),
     ...(sharedAssetsRuntime.promptSuffix ? [sharedAssetsRuntime.promptSuffix] : []),
   ];
@@ -970,6 +987,14 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
       const reuseBaseline = await loadHubProjectReuseBaselinePrompt(sql, { jobType: type, roleKind: snapshot.role_kind, triggerKind: String(hubTrigger.kind), projectId: String(job.project_id ?? ""), canvasId, snapshot, controlToolNames });
       if (reuseBaseline.trim()) hubDynamicSuffix.push(reuseBaseline.trim());
     }
+    const readyRuntimeImageSummary = await loadHubReadyRuntimeImageSummaryPrompt(sql, {
+      jobType: type,
+      roleKind: snapshot.role_kind,
+      projectId: String(job.project_id ?? ""),
+      hasKnowledgeAssignment: Boolean(snapshot.knowledge_assignment),
+      controlToolNames,
+    });
+    if (readyRuntimeImageSummary) hubDynamicSuffix.push(readyRuntimeImageSummary);
     const humanHubSuffix = await humanMessageHubPromptSuffix(sql, canvasId, jobId, job.payload_json);
     if (humanHubSuffix.trim()) hubDynamicSuffix.push(humanHubSuffix);
     initialInput = composeStablePrompt({

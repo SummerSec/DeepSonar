@@ -4,7 +4,13 @@ import { currentRuntimeImageRegistry } from "./runtime-image-retirement.js";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { isOfficialRuntimeImageKey, runtimeManualFromScanSummary, type RuntimeManualMetadata } from "./runtime-image-manual.js";
-import { inspectLocalRuntimeImage } from "./runtime-image-local-inspection.js";
+import { inspectLocalRuntimeImage, probeLocalRuntimeImageTools } from "./runtime-image-local-inspection.js";
+import {
+  coalesceRuntimeImageTools,
+  enrichRegistryVersionsWithBundledTools,
+  normalizeRuntimeImageTools,
+  type RuntimeImageToolEntry,
+} from "./runtime-image-tools.js";
 import {
   toolsManifestSha256SyncChange,
   warnToolsManifestSha256Overwrite,
@@ -777,7 +783,13 @@ export function selectRuntimeImageRef(
 }
 
 
-export { inspectLocalRuntimeImage };
+export { inspectLocalRuntimeImage, probeLocalRuntimeImageTools };
+export {
+  coalesceRuntimeImageTools,
+  enrichRegistryVersionsWithBundledTools,
+  normalizeRuntimeImageTools,
+};
+export type { RuntimeImageToolEntry };
 export {
   coalesceToolsManifestSha256,
   catalogMatchesDualHash,
@@ -915,10 +927,13 @@ export async function loadRuntimeImageRegistry(options: { refreshRemote?: boolea
     // Release assets contain only products that have a published version. Keep
     // the bundled product skeleton so not-yet-published products remain visible
     // and build/adoptable, while every remote version stays authoritative.
-    const images = [
-      ...bundled.images.map((image) => remoteByKey.get(image.image_key) ?? image),
-      ...remote.images.filter((image) => !bundledKeys.has(image.image_key)),
-    ];
+    const images = enrichRegistryVersionsWithBundledTools(
+      [
+        ...bundled.images.map((image) => remoteByKey.get(image.image_key) ?? image),
+        ...remote.images.filter((image) => !bundledKeys.has(image.image_key)),
+      ],
+      bundled.images,
+    );
     const merged = {
       ...remote,
       min_runtime_image: resolveMinRuntimeImage(remote, bundled) ?? undefined,
@@ -974,7 +989,7 @@ export async function runtimeImageRegistryWithOverrides(): Promise<RuntimeImageR
   }
   const trustedVersions = await sql`
     SELECT ri.image_key, ri.name, ri.description, ri.publisher, ri.source_url, ri.project_opt_in,
-           v.version, v.image_ref, v.resolved_ref, v.digest, v.tools_manifest_sha256, v.platforms_json, v.size_bytes, v.scan_summary_json,
+           v.version, v.image_ref, v.resolved_ref, v.digest, v.tools_manifest_sha256, v.tools_json, v.platforms_json, v.size_bytes, v.scan_summary_json,
            COALESCE((
              SELECT jsonb_object_agg(r.channel, jsonb_build_object(
                'image_ref', r.image_ref,
@@ -1045,6 +1060,7 @@ export async function runtimeImageRegistryWithOverrides(): Promise<RuntimeImageR
       // Trusted DB rows without manuals cannot enter the registry view; Job resolve already fail-closes.
       continue;
     }
+    const rowTools = normalizeRuntimeImageTools(row.tools_json);
     const existingVersion = image.versions.find((version) => (version.digest ?? immutableDigest(version.image_ref ?? "")) === digest);
     if (!existingVersion) {
       image.versions.push({
@@ -1054,6 +1070,7 @@ export async function runtimeImageRegistryWithOverrides(): Promise<RuntimeImageR
         ...(Object.keys(refs).length > 0 ? { registry_refs: refs } : {}),
         ...(Object.keys(evidence).length > 0 ? { registry_evidence: evidence as never } : {}),
         ...(typeof row.tools_manifest_sha256 === "string" ? { tools_manifest_sha256: row.tools_manifest_sha256 } : {}),
+        ...(rowTools.length > 0 ? { tools: rowTools } : {}),
         manual,
         ...(Array.isArray(row.platforms_json) ? { platforms: row.platforms_json as string[] } : {}),
         ...(sizeBytes !== null && Number.isSafeInteger(sizeBytes) && sizeBytes >= 0 ? { size_bytes: sizeBytes } : {}),
@@ -1064,6 +1081,9 @@ export async function runtimeImageRegistryWithOverrides(): Promise<RuntimeImageR
       if (Object.keys(evidence).length > 0) existingVersion.registry_evidence = { ...(existingVersion.registry_evidence ?? {}), ...evidence } as never;
       if (!existingVersion.tools_manifest_sha256 && typeof row.tools_manifest_sha256 === "string") {
         existingVersion.tools_manifest_sha256 = row.tools_manifest_sha256;
+      }
+      if ((!existingVersion.tools || existingVersion.tools.length === 0) && rowTools.length > 0) {
+        existingVersion.tools = rowTools;
       }
       existingVersion.manual = manual;
       if ((!existingVersion.platforms || existingVersion.platforms.length === 0) && Array.isArray(row.platforms_json)) {
@@ -1194,10 +1214,12 @@ export async function applyOfficialRuntimeCatalog(
       if (!selectedRef) continue;
       const envOnly = envOnlyKeys.has(item.image_key);
       const source = envOnly ? "env-configured" : "static-registry";
+      const versionTools = normalizeRuntimeImageTools(version.tools);
       const values = {
         runtime_image_id: image.id, version: version.version, image_ref: selectedRef,
         resolved_ref: selectedRef, digest, contract_version: RUNTIME_IMAGE_CONTRACT,
-        platforms_json: (version.platforms ?? []) as never, tools_manifest_sha256: version.tools_manifest_sha256 ?? null,
+        platforms_json: (version.platforms ?? []) as never, tools_json: versionTools as never,
+        tools_manifest_sha256: version.tools_manifest_sha256 ?? null,
         size_bytes: version.size_bytes ?? null, scan_summary_json: { source, contract: "declared", ...(version.manual ? { manual: version.manual } : {}) } as never,
         trust_status: "trusted", approved_by: "bootstrap", scanned_at: new Date(), approved_at: new Date(),
         promoted_at: reconcilePromotions || envOnly ? new Date() : null,
@@ -1228,6 +1250,8 @@ export async function applyOfficialRuntimeCatalog(
             version = CASE WHEN ${insertOnly} THEN runtime_image_versions.version ELSE EXCLUDED.version END,
             platforms_json = CASE WHEN jsonb_array_length(EXCLUDED.platforms_json) > 0
               THEN EXCLUDED.platforms_json ELSE runtime_image_versions.platforms_json END,
+            tools_json = CASE WHEN jsonb_array_length(EXCLUDED.tools_json) > 0
+              THEN EXCLUDED.tools_json ELSE runtime_image_versions.tools_json END,
             tools_manifest_sha256 = COALESCE(EXCLUDED.tools_manifest_sha256, runtime_image_versions.tools_manifest_sha256),
             size_bytes = COALESCE(EXCLUDED.size_bytes, runtime_image_versions.size_bytes),
             scan_summary_json = CASE WHEN EXCLUDED.scan_summary_json ? 'manual' THEN COALESCE(runtime_image_versions.scan_summary_json, '{}'::jsonb) || jsonb_build_object('manual', EXCLUDED.scan_summary_json->'manual') ELSE runtime_image_versions.scan_summary_json END,
@@ -1271,6 +1295,8 @@ export async function applyOfficialRuntimeCatalog(
             version = EXCLUDED.version,
             platforms_json = CASE WHEN jsonb_array_length(EXCLUDED.platforms_json) > 0
               THEN EXCLUDED.platforms_json ELSE runtime_image_versions.platforms_json END,
+            tools_json = CASE WHEN jsonb_array_length(EXCLUDED.tools_json) > 0
+              THEN EXCLUDED.tools_json ELSE runtime_image_versions.tools_json END,
             tools_manifest_sha256 = COALESCE(EXCLUDED.tools_manifest_sha256, runtime_image_versions.tools_manifest_sha256),
             size_bytes = COALESCE(EXCLUDED.size_bytes, runtime_image_versions.size_bytes),
             scan_summary_json = CASE WHEN EXCLUDED.scan_summary_json ? 'manual' THEN COALESCE(runtime_image_versions.scan_summary_json, '{}'::jsonb) || jsonb_build_object('manual', EXCLUDED.scan_summary_json->'manual') ELSE runtime_image_versions.scan_summary_json END,
@@ -2069,7 +2095,19 @@ export async function listHubRuntimeImageCatalog(
           AND (NOT ri.official OR channel_ref.id IS NOT NULL)
         ORDER BY v.promoted_at DESC NULLS LAST, v.created_at DESC
         LIMIT 1
-      ) AS version
+      ) AS version,
+      (
+        SELECT v.tools_json
+        FROM runtime_image_versions v
+        LEFT JOIN runtime_image_version_refs channel_ref
+          ON channel_ref.version_id = v.id AND channel_ref.channel = ${selectedChannel}
+        WHERE v.runtime_image_id = ri.id
+          AND v.trust_status = 'trusted'
+          AND v.platforms_json @> ${db.json([hostRuntimePlatform()])}
+          AND (NOT ri.official OR channel_ref.id IS NOT NULL)
+        ORDER BY v.promoted_at DESC NULLS LAST, v.created_at DESC
+        LIMIT 1
+      ) AS tools_json
     FROM runtime_images ri
     LEFT JOIN project_runtime_images pri
       ON pri.runtime_image_id = ri.id AND pri.project_id = ${projectId}

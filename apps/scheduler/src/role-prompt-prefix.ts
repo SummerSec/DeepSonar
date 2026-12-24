@@ -223,6 +223,22 @@ ${lines || String(trigger?.summary ?? "") || "（见画布 root.report_gate_reje
   return null;
 }
 
+export {
+  HUB_RUNTIME_IMAGE_SUMMARY_MAX_BYTES,
+  HUB_RUNTIME_IMAGE_SUMMARY_MAX_ENTRIES,
+  formatHubReadyRuntimeImageSummary,
+  isEligibleForHubRuntimeImageSummary,
+  loadHubReadyRuntimeImageSummaryPrompt,
+} from "./hub-runtime-image-summary.js";
+export {
+  SKILL_INDEX_DEFAULT_MAX_BYTES,
+  SKILL_INDEX_DEFAULT_MAX_ITEMS,
+  extractDomainAgnosticTerms,
+  formatProgressiveSkillIndex,
+  isEligibleForProgressiveSkillIndex,
+  loadJobProgressiveSkillIndexPrompt,
+} from "./job-skill-index.js";
+
 /** 计算两轮提示词的最长公共前缀（LCP）长度、比例以及静态前缀是否逐字节一致。 */
 export function measurePromptPrefixLcp(
   a: string,

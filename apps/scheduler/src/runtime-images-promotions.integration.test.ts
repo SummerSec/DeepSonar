@@ -125,6 +125,7 @@ if (!testDatabaseUrl) {
             image_ref: githubRef,
             digest,
             platforms: ["linux/amd64"],
+            tools: [{ name: "git", version: "2.39.5", capabilities: ["source-control"] }],
             manual: FIXTURE_MANUAL,
             registry_refs: { github: githubRef, "aliyun-acr": acrRef },
           }],
@@ -132,12 +133,42 @@ if (!testDatabaseUrl) {
       });
 
       const [row] = await sql`
-        SELECT v.image_ref, v.resolved_ref
+        SELECT v.image_ref, v.resolved_ref, v.tools_json
         FROM runtime_image_versions v
         JOIN runtime_images i ON i.id = v.runtime_image_id
         WHERE i.image_key = ${imageKey} AND v.digest = ${digest}`;
       assert.equal(row?.image_ref, acrRef);
       assert.equal(row?.resolved_ref, acrRef);
+      assert.deepEqual(row?.tools_json, [{ name: "git", version: "2.39.5", capabilities: ["source-control"] }]);
+
+      // 再次同步不含 tools 的同 digest 清单时，不得把已有非空 tools_json 清空为 []
+      await applyOfficialRuntimeCatalog({
+        schema: "deepsonar.registry/v2",
+        schema_version: 2,
+        source: "remote",
+        images: [{
+          image_key: imageKey,
+          name: "Admission fixture",
+          description: "fixture",
+          publisher: "SummerSec",
+          source_kind: "official",
+          project_opt_in: false,
+          versions: [{
+            version: "0.1.0",
+            image_ref: githubRef,
+            digest,
+            platforms: ["linux/amd64"],
+            manual: FIXTURE_MANUAL,
+            registry_refs: { github: githubRef, "aliyun-acr": acrRef },
+          }],
+        }],
+      });
+      const [preserved] = await sql`
+        SELECT v.tools_json
+        FROM runtime_image_versions v
+        JOIN runtime_images i ON i.id = v.runtime_image_id
+        WHERE i.image_key = ${imageKey} AND v.digest = ${digest}`;
+      assert.deepEqual(preserved?.tools_json, [{ name: "git", version: "2.39.5", capabilities: ["source-control"] }]);
     } finally {
       await sql`DELETE FROM runtime_images WHERE image_key = ${imageKey}`;
     }

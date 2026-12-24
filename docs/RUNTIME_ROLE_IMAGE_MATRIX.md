@@ -2,7 +2,7 @@
 
 > **状态：as-built**（#565 / #611 CLI 能力标签）。索引：[`README.md`](README.md)。语言工具链细节见 [`RUNTIME_TEST_TOOLCHAINS.md`](RUNTIME_TEST_TOOLCHAINS.md)；镜像 OCI/catalog 契约见 [`RUNTIME_IMAGE_REGISTRY_CONTRACT.md`](RUNTIME_IMAGE_REGISTRY_CONTRACT.md)。
 
-**主目标（#565）**：让运行时 AI（尤其 Hub）能决定给 Worker 提案哪张运行镜像。权威机器目录是 `list_available_runtime_images` 返回字段（`purpose` / `tool_summary` / `not_included` / `suited_*` / `selection_hints` / `capabilities`），实现于 `apps/scheduler/src/hub-runtime-image-capability.ts`。本文是同源中文矩阵，便于人读；与 harness / Role 默认 / Worker AGENTS 边界漂移时以代码为准并回写本文。
+**主目标（#565）**：让运行时 AI（尤其 Hub）能决定给 Worker 提案哪张运行镜像。权威机器目录是 `list_available_runtime_images` 返回字段（`purpose` / `tool_summary` / `tools` / `not_included` / `suited_*` / `selection_hints` / `capabilities`），实现于 `apps/scheduler/src/hub-runtime-image-capability.ts` 与 `apps/scheduler/src/runtime-image-tools.ts`。同时，Scheduler 在 Hub 首轮动态尾段通过 `apps/scheduler/src/hub-runtime-image-summary.ts` 注入当前项目已就绪（`readiness=ready`）镜像的紧凑 1 行/镜像能力索引（`image_key | 适用场景 | 核心工具`，严格受条目与字节上限保护且不暴露 OCI/digest）。本文是同源中文矩阵，便于人读；与 harness / Role 默认 / Worker AGENTS 边界漂移时以代码为准并回写本文。
 
 ## 注入规则（Scheduler）
 
@@ -58,7 +58,7 @@ Harness 出处：`agent-harness/chrome-*-runtime.json`、`mobile-runtime.json`�
 
 ## Hub 目录与操作者 UI
 
-- **Hub 必读**：`list_available_runtime_images`（见上）；按 `selection_hints` / `capabilities` 匹配，禁止猜 key。
+- **Hub 必读**：首轮动态尾段已附当前项目 `readiness=ready` 的紧凑 1 行镜像能力索引（`image_key | 适用场景 | 核心工具`）；需要完整 `not_included` / `compatible_agent_clis` 或实时状态时再调用 `list_available_runtime_images`（见上）；按 `selection_hints` / `capabilities` / `tools` 匹配，禁止猜 key。
 - 市场页仍主要展示 `description` / `tools_json`；RoleConfig 选择器 hint 对已知 key 附「不包含」一句话（`apps/web/src/runtime-image-boundary.ts`，与 Hub 目录同 key）。
 - 镜像详情页更重的结构化展示可 follow-up，不以 UI 为 #565 验收主路径。
 

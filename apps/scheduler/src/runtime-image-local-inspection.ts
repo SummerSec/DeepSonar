@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { isOfficialRuntimeImageKey } from "./runtime-image-manual.js";
+import { normalizeRuntimeImageTools, type RuntimeImageToolEntry } from "./runtime-image-tools.js";
 
 const execFileP = promisify(execFile);
 const INSPECT_MAX_BYTES = 512 * 1024;
@@ -177,5 +179,54 @@ export async function inspectLocalRuntimeImage(
     const detail = sanitizeRuntimeImageError(rawError.stderr || error);
     const notFound = /no such (image|object)|unable to find image|not found/i.test(detail);
     return localInspectionSkeleton(normalizedRef, [notFound ? "image_not_found" : "docker_inspect_failed"], detail || "docker image inspect failed");
+  }
+}
+
+export interface LocalRuntimeImageToolsManifestProbe {
+  tools: RuntimeImageToolEntry[];
+  tools_manifest_sha256: string | null;
+  error: string | null;
+}
+
+/** 从已存在的本地镜像无网降权只读提取 `/opt/deepsonar/tool-manifest.json` 的工具列表与摘要。 */
+export async function probeLocalRuntimeImageTools(imageRef: string): Promise<LocalRuntimeImageToolsManifestProbe> {
+  const normalizedRef = imageRef.trim();
+  if (!normalizedRef) return { tools: [], tools_manifest_sha256: null, error: "missing image ref" };
+  try {
+    const result = await execFileP(
+      "docker",
+      [
+        "run", "--rm", "--network", "none", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges", "--pids-limit", "64",
+        "--entrypoint", "cat", normalizedRef, "/opt/deepsonar/tool-manifest.json",
+      ],
+      {
+        shell: false,
+        windowsHide: true,
+        timeout: 20_000,
+        maxBuffer: INSPECT_MAX_BYTES,
+        encoding: "buffer",
+      },
+    );
+    const bytes = Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(String(result.stdout ?? ""), "utf8");
+    if (bytes.length === 0) return { tools: [], tools_manifest_sha256: null, error: "empty tool-manifest.json" };
+    const parsed = JSON.parse(bytes.toString("utf8")) as { tools?: unknown; sha256?: unknown };
+    const embeddedSha = typeof parsed.sha256 === "string" && /^[0-9a-f]{64}$/i.test(parsed.sha256.trim())
+      ? parsed.sha256.trim().toLowerCase()
+      : null;
+    const fileSha = createHash("sha256").update(bytes).digest("hex");
+    return {
+      tools: normalizeRuntimeImageTools(parsed.tools),
+      tools_manifest_sha256: embeddedSha ?? fileSha,
+      error: null,
+    };
+  } catch (error) {
+    const rawError = error as { stderr?: unknown };
+    const detail = sanitizeRuntimeImageError(rawError.stderr || error);
+    return {
+      tools: [],
+      tools_manifest_sha256: null,
+      error: detail || "local tool-manifest probe failed",
+    };
   }
 }

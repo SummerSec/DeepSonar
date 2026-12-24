@@ -12,8 +12,10 @@ description: Use when a DeepSonar Job needs to discover, reuse or give feedback 
 ---
 # 按需发现与使用知识
 
-先读 deepsonar-control 获取本 Job 实际获准的操作。按任务关键词调用 search_skills；
-需要浏览才用 list_available_skills，使用返回的 selector 和 content_hash 调用 pull_skill。
+先读 deepsonar-control 获取本 Job 实际获准的操作。若首轮提示词已附「本 Job 已启用 Skill 目录索引」，
+先对照索引中的 selector/name/触发条件定位与当前任务直接相关的条目，再调用 search_skills(query=<name>) 获取精确 content_hash，
+并用返回的 selector 和 expected_content_hash 调用 pull_skill 拉取正文；索引折叠或未列全时直接按任务关键词调用 search_skills，
+需要浏览才用 list_available_skills。
 若本 Job 获准 suggest_project_skills，可提交明确声明的 task_type/input_kind/target_version
 查看本项目条件匹配建议。建议仅比较作者 applicability 声明与宿主观测，效果仍未知。
 使用返回的 policy_version/context_hash/catalog_hash 与原 target/limit/offset 调用 record_skill_choice
