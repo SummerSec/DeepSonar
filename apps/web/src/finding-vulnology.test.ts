@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { JSDOM } from "jsdom";
 import { act, createElement } from "react";
-import { createRoot } from "react-dom/client";
 import type { FindingDetail } from "./api";
 import { projectFindingVulnology } from "./finding-vulnology";
 import { FindingVulnologyPanel } from "./FindingVulnologyPanel";
@@ -49,13 +48,20 @@ function makeDetail(vulnology?: Record<string, unknown>, verifyStatus = "confirm
   };
 }
 
-function renderPanel(detail: FindingDetail): string {
+async function renderPanel(detail: FindingDetail): Promise<string> {
   const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>");
-  const prevWindow = globalThis.window;
-  const prevDocument = globalThis.document;
-  (globalThis as unknown as { window: unknown }).window = dom.window;
-  (globalThis as unknown as { document: unknown }).document = dom.window.document;
-  (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const replacements = {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    Node: dom.window.Node,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const saved = new Map(Object.keys(replacements).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(replacements)) {
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  }
+  const { createRoot } = await import("react-dom/client");
   const container = dom.window.document.getElementById("root")!;
   const root = createRoot(container);
   try {
@@ -67,8 +73,10 @@ function renderPanel(detail: FindingDetail): string {
     act(() => {
       root.unmount();
     });
-    (globalThis as unknown as { window: unknown }).window = prevWindow;
-    (globalThis as unknown as { document: unknown }).document = prevDocument;
+    for (const [key, desc] of saved.entries()) {
+      if (desc) Object.defineProperty(globalThis, key, desc);
+      else delete (globalThis as Record<string, unknown>)[key];
+    }
   }
 }
 
@@ -100,7 +108,7 @@ test("projectFindingVulnology returns null when absent or disabled and falls bac
   assert.equal(view.rule, "CWE-125");
 });
 
-test("FindingVulnologyPanel renders proved, rejected, skipped_no_request, and unavailable without mutating verify_status", () => {
+test("FindingVulnologyPanel renders proved, rejected, skipped_no_request, and unavailable without mutating verify_status", async () => {
   const cases: Array<{
     status: string;
     extra: Record<string, unknown>;
@@ -164,7 +172,7 @@ test("FindingVulnologyPanel renders proved, rejected, skipped_no_request, and un
 
   for (const item of cases) {
     const detail = makeDetail({ status: item.status, ...item.extra }, item.verifyStatus);
-    const html = renderPanel(detail);
+    const html = await renderPanel(detail);
     assert.match(html, new RegExp(`data-vulnology-status="${item.status}"`));
     assert.match(html, item.expectText);
     assert.match(html, /条件可靠性边界/);
@@ -184,10 +192,10 @@ test("FindingVulnologyPanel renders proved, rejected, skipped_no_request, and un
   assert.equal(legacyProjection.deduction_proved, null);
   assert.equal(legacyProjection.sources_anchored, null);
   assert.equal(legacyProjection.artifact_anchored, null);
-  assert.match(renderPanel(legacyDetail), /历史记录（未经独立绑定与锚定校验）/);
+  assert.match(await renderPanel(legacyDetail), /历史记录（未经独立绑定与锚定校验）/);
 
   // Explicitly distinguish unanchored deduction_only vs maker-only candidate deduction
-  const unanchoredHtml = renderPanel(
+  const unanchoredHtml = await renderPanel(
     makeDetail({
       status: "deduction_only",
       mode: "advisory",
@@ -202,7 +210,7 @@ test("FindingVulnologyPanel renders proved, rejected, skipped_no_request, and un
   );
   assert.match(unanchoredHtml, /仅推导通过.*仅纯逻辑推导通过（未锚定源码）/s);
 
-  const candidateHtml = renderPanel(
+  const candidateHtml = await renderPanel(
     makeDetail({
       status: "rejected",
       mode: "advisory",
@@ -217,4 +225,138 @@ test("FindingVulnologyPanel renders proved, rejected, skipped_no_request, and un
     }),
   );
   assert.match(candidateHtml, /仅创建方候选推导（非独立核验）/);
+});
+
+test("#1809 FindingVulnologyPanel renders not_applicable, shadow would_block, human override, and interactive override form", async () => {
+  const notAppHtml = await renderPanel(
+    makeDetail({
+      status: "not_applicable",
+      mode: "enforce",
+      formal_verified: false,
+      blocking: false,
+      would_block: false,
+      rule: "CWE-999",
+    }),
+  );
+  assert.match(notAppHtml, /data-vulnology-status="not_applicable"/);
+  assert.match(notAppHtml, /规则暂不适用.*规则暂不适用（已分级放行）/s);
+
+  const shadowHtml = await renderPanel(
+    makeDetail({
+      status: "rejected",
+      mode: "advisory",
+      formal_verified: false,
+      blocking: false,
+      would_block: true,
+      rule: "CWE-125",
+    }),
+  );
+  assert.match(shadowHtml, /shadow 预拦/);
+
+  const overriddenHtml = await renderPanel(
+    makeDetail({
+      status: "rejected",
+      mode: "enforce",
+      formal_verified: false,
+      blocking: false,
+      would_block: true,
+      rule: "CWE-125",
+      override: {
+        actor_id: "operator-alice",
+        reason: "人工复核确认真实漏洞",
+        overridden_at: "2026-12-24T12:00:00.000Z",
+        subject_revision: "rev-1",
+        prior_status: "rejected",
+      },
+    }),
+  );
+  assert.match(overriddenHtml, /已人工覆盖.*operator-alice.*人工复核确认真实漏洞.*formal_verified 仍保持 false/s);
+
+  // Interactive override form: cancel preserves input, confirm submits reason & subject_revision
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>");
+  const replacements = {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    Node: dom.window.Node,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const saved = new Map(Object.keys(replacements).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(replacements)) {
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  }
+  const { createRoot } = await import("react-dom/client");
+  const container = dom.window.document.getElementById("root")!;
+  const root = createRoot(container);
+  const calls: Array<{ reason: string; subjectRevision?: string }> = [];
+  let allowCommit = false;
+  const blockedDetail = makeDetail({
+    status: "rejected",
+    mode: "enforce",
+    formal_verified: false,
+    blocking: true,
+    would_block: true,
+    rule: "CWE-125",
+    subject_revision: "rev-42",
+  });
+  try {
+    act(() => {
+      root.render(
+        createElement(FindingVulnologyPanel, {
+          detail: blockedDetail,
+          onOverride: async (reason: string, subjectRevision?: string) => {
+            calls.push({ reason, subjectRevision });
+            return allowCommit;
+          },
+        }),
+      );
+    });
+    const openBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("人工覆盖形式化硬门"),
+    );
+    assert.ok(openBtn);
+    act(() => {
+      openBtn.click();
+    });
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement | null;
+    assert.ok(textarea);
+    const submitBtn = () =>
+      Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.includes("确认覆盖"));
+
+    // Empty submit shows inline validation error without calling handler
+    await act(async () => {
+      submitBtn()?.click();
+    });
+    assert.equal(calls.length, 0);
+    assert.match(container.textContent ?? "", /请填写具体的人工覆盖原因/);
+
+    // Fill reason, click submit while confirm returns false -> preserves draft
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(textarea, "人工动态复现确认成立");
+      textarea.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      textarea.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      submitBtn()?.click();
+    });
+    assert.deepEqual(calls, [{ reason: "人工动态复现确认成立", subjectRevision: "rev-42" }]);
+    assert.equal((container.querySelector("textarea") as HTMLTextAreaElement | null)?.value, "人工动态复现确认成立");
+
+    // Confirm returns true -> closes form
+    allowCommit = true;
+    await act(async () => {
+      submitBtn()?.click();
+    });
+    assert.equal(calls.length, 2);
+    assert.equal(container.querySelector("textarea"), null);
+  } finally {
+    act(() => {
+      root.unmount();
+    });
+    for (const [key, desc] of saved.entries()) {
+      if (desc) Object.defineProperty(globalThis, key, desc);
+      else delete (globalThis as Record<string, unknown>)[key];
+    }
+  }
 });

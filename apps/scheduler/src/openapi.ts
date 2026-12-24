@@ -6,7 +6,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
 import { assetCorrection, assetDelete, assetDetails, assetDirectory, assetPolicyResponses, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
-import { HumanRequestGuidance, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody } from "@deepsonar/shared-types";
+import { HumanRequestGuidance, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody, VulnologyOverrideBody } from "@deepsonar/shared-types";
 import { PlanGoalReviewBinding } from "./domains/plan-protocol/criterion-model.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -2500,6 +2500,40 @@ const OPS: Op[] = [
     scope: "findings:write",
     tags: ["Findings"],
     body: z.toJSONSchema(FindingVerifyStatusBody, { target: "openapi-3.0", io: "input" }) as Record<string, unknown>,
+  },
+  {
+    method: "post",
+    path: "/findings/{id}/vulnology/override",
+    summary: "人工覆盖 Finding 的 Vulnology 形式化硬门阻塞",
+    description: "仅解除 Vulnology enforce 门禁阻塞并记录不可变审计（finding.vulnology.override），绝不伪造 formal_verified=true，也不改写历史验证轮次或 verify_status。",
+    scope: "findings:write",
+    tags: ["Findings"],
+    body: z.toJSONSchema(VulnologyOverrideBody, { target: "openapi-3.0", io: "input" }) as Record<string, unknown>,
+    responses: {
+      "200": {
+        type: "object",
+        additionalProperties: false,
+        required: ["finding_id", "override", "vulnology"],
+        properties: {
+          finding_id: { type: "string", format: "uuid" },
+          override: {
+            type: "object",
+            required: ["actor_id", "reason", "overridden_at", "subject_revision", "prior_status"],
+            properties: {
+              actor_id: { type: "string" },
+              reason: { type: "string" },
+              overridden_at: { type: "string" },
+              subject_revision: { type: "string", nullable: true },
+              prior_status: { type: "string", nullable: true },
+            },
+          },
+          vulnology: { type: "object", additionalProperties: true, nullable: true },
+        },
+      },
+      "400": { description: "覆盖原因为空或请求体非法", content: { "application/json": { schema: ErrorSchema } } },
+      "404": { description: "Finding 不存在", content: { "application/json": { schema: ErrorSchema } } },
+      "409": { description: "subject_revision 与当前对象不一致", content: { "application/json": { schema: ErrorSchema } } },
+    },
   },
   {
     method: "post",

@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { FindingDetail } from "./api";
 import { projectFindingVulnology, type VulnologyStatus } from "./finding-vulnology";
 
@@ -6,14 +7,48 @@ const BADGE_CLASS: Record<VulnologyStatus, string> = {
   deduction_only: "bg-indigo-500/15 text-indigo-200 ring-indigo-400/30",
   safe: "bg-sky-500/15 text-sky-300 ring-sky-400/30",
   rejected: "bg-amber-500/15 text-amber-200 ring-amber-400/30",
+  not_applicable: "bg-slate-500/15 text-slate-300 ring-slate-400/30",
   skipped_no_request: "bg-zinc-500/15 text-zinc-300 ring-zinc-400/25",
   unavailable: "bg-red-500/15 text-red-300 ring-red-400/30",
   unknown: "bg-zinc-500/15 text-zinc-300 ring-zinc-400/25",
 };
 
-export function FindingVulnologyPanel({ detail }: { detail: FindingDetail }) {
+export function FindingVulnologyPanel({
+  detail,
+  onOverride,
+}: {
+  detail: FindingDetail;
+  onOverride?: (reason: string, subjectRevision?: string) => Promise<boolean | void>;
+}) {
+  const [overrideOpen, setOverrideOpen] = useState(false);
+  const [overrideReason, setOverrideReason] = useState("");
+  const [overrideBusy, setOverrideBusy] = useState(false);
+  const [overrideError, setOverrideError] = useState<string | null>(null);
   const view = projectFindingVulnology(detail);
   if (!view) return null;
+
+  const canShowOverride = Boolean(onOverride) && !view.override && (view.blocking || view.would_block);
+
+  const submitOverride = async () => {
+    const trimmed = overrideReason.trim();
+    if (!trimmed || !onOverride) {
+      setOverrideError("请填写具体的人工覆盖原因。");
+      return;
+    }
+    setOverrideBusy(true);
+    setOverrideError(null);
+    try {
+      const committed = await onOverride(trimmed, view.subject_revision ?? undefined);
+      if (committed !== false) {
+        setOverrideReason("");
+        setOverrideOpen(false);
+      }
+    } catch (cause) {
+      setOverrideError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setOverrideBusy(false);
+    }
+  };
 
   const hasDetails =
     view.axioms.length > 0 ||
@@ -47,6 +82,16 @@ export function FindingVulnologyPanel({ detail }: { detail: FindingDetail }) {
             已阻断确认
           </span>
         )}
+        {!view.blocking && view.would_block && !view.override && (
+          <span className="rounded-full bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] text-amber-200 ring-1 ring-amber-400/30">
+            shadow 预拦
+          </span>
+        )}
+        {view.override && (
+          <span className="rounded-full bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] text-sky-200 ring-1 ring-sky-400/30">
+            已人工覆盖
+          </span>
+        )}
         {view.rule && (
           <span className="font-mono text-[11px] text-zinc-400">规则 {view.rule}</span>
         )}
@@ -75,6 +120,68 @@ export function FindingVulnologyPanel({ detail }: { detail: FindingDetail }) {
           {view.is_platform_fault ? "平台提示：" : "修正建议："}
           {view.correction_hint}
         </p>
+      )}
+      {view.override && (
+        <div className="mt-2 rounded-lg bg-sky-500/10 px-3 py-2 text-[12px] text-sky-100 ring-1 ring-sky-400/25">
+          <div>
+            人工覆盖记录：操作人 <span className="font-mono">{view.override.actor_id}</span> · 原因：{view.override.reason}
+          </div>
+          <div className="mt-0.5 text-[11px] text-sky-200/80">
+            覆盖仅解除形式化硬门阻塞，formal_verified 仍保持 false，且不修改历史验证轮次。
+          </div>
+        </div>
+      )}
+      {canShowOverride && (
+        <div className="mt-2.5">
+          {!overrideOpen ? (
+            <button
+              type="button"
+              onClick={() => {
+                setOverrideError(null);
+                setOverrideOpen(true);
+              }}
+              className="rounded-lg bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200 ring-1 ring-amber-400/30 hover:bg-amber-500/20"
+            >
+              人工覆盖形式化硬门
+            </button>
+          ) : (
+            <div className="theme-surface rounded-lg p-3 ring-1 ring-amber-400/25">
+              <label className="block text-[11px] font-medium text-zinc-300" htmlFor="vulnology-override-reason">
+                覆盖原因（必填，写入不可变审计，不伪造 formal_verified=true）
+              </label>
+              <textarea
+                id="vulnology-override-reason"
+                rows={2}
+                value={overrideReason}
+                onChange={(e) => setOverrideReason(e.target.value)}
+                placeholder="说明人工复核依据与解除形式化硬门的原因"
+                className="theme-input-surface mt-1.5 w-full rounded-md px-2.5 py-1.5 text-[12px] text-zinc-100 ring-1 ring-white/10 focus:outline-none focus:ring-amber-400/50"
+              />
+              {overrideError && <p className="mt-1 text-[11px] text-red-300">{overrideError}</p>}
+              <div className="mt-2 flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={overrideBusy}
+                  onClick={() => void submitOverride()}
+                  className="rounded-md bg-amber-500/20 px-2.5 py-1 text-[11px] font-medium text-amber-100 ring-1 ring-amber-400/40 hover:bg-amber-500/30 disabled:opacity-50"
+                >
+                  {overrideBusy ? "提交中…" : "确认覆盖"}
+                </button>
+                <button
+                  type="button"
+                  disabled={overrideBusy}
+                  onClick={() => {
+                    setOverrideOpen(false);
+                    setOverrideError(null);
+                  }}
+                  className="rounded-md px-2.5 py-1 text-[11px] text-zinc-400 hover:text-zinc-200"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
       )}
       <p className="mt-2 text-[11px] leading-4 text-zinc-500">{view.boundary_note}</p>
 

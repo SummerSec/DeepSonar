@@ -208,3 +208,12 @@ export const VulnologyEvidenceRequest = z
     }
   });
 export type VulnologyEvidenceRequest = z.infer<typeof VulnologyEvidenceRequest>;
+
+/** 授权操作员覆盖 Vulnology 阻断门禁时的显式请求体（#1809）。必须填写具体原因，严禁自动覆盖或改写 formal_verified。 */
+export const VulnologyOverrideBody = z
+  .object({
+    reason: nonEmptyText(2000),
+    subject_revision: nonEmptyText(128).optional(),
+  })
+  .strict();
+export type VulnologyOverrideBody = z.infer<typeof VulnologyOverrideBody>;

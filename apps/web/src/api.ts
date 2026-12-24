@@ -3017,6 +3017,18 @@ export const api = {
     send<FindingSummary>("PATCH", `/findings/${id}/verify-status`, body ?? { verify_status: "needs_human" }),
   closeFindingInconclusive: (id: string, body: FindingInconclusiveBody) =>
     send<{ finding_id: string; verify_status: string; round_id: string; mutation_id: string }>("PATCH", `/findings/${id}/verify-status`, body),
+  overrideFindingVulnology: (id: string, body: { reason: string; subject_revision?: string }) =>
+    send<{
+      finding_id: string;
+      override: {
+        actor_id: string;
+        reason: string;
+        overridden_at: string;
+        subject_revision: string | null;
+        prior_status: string | null;
+      };
+      vulnology: Record<string, unknown> | null;
+    }>("POST", `/findings/${encodeURIComponent(id)}/vulnology/override`, body),
   forceFindingVerify: (id: string, body?: { reason?: string }) =>
     send<{
       finding_id: string;

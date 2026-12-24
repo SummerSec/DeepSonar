@@ -55,11 +55,8 @@ import {
   shouldCreateHumanBlocker,
   type VerifySettleTerminal,
 } from "./verify-terminal.js";
-import {
-  applyVulnologyGateToConfirm,
-  createAuthoritativeVulnologyDigestResolver,
-  hubVulnologySummary,
-} from "./vulnology-gate.js";
+import { hubVulnologySummary } from "./vulnology-gate.js";
+import { applyVulnologyInVerifyTx, precomputeVulnologyAuditOutsideTx, type PrecomputedVulnologySnapshot } from "./verify-vulnology-orchestration.js";
 import {
   evidenceSignature,
   verificationState,
@@ -484,6 +481,7 @@ export async function createVerifyRound(
     priorityBase: number;
     reason?: string;
     manualOverride?: boolean;
+    precomputedVulnology?: PrecomputedVulnologySnapshot | null; scheduleObservationOnMiss?: boolean;
   },
 ): Promise<{ jobId: string; roundId: string; attempt: number } | null> {
   const findingId = opts.finding.id as string;
@@ -530,10 +528,9 @@ export async function createVerifyRound(
   const originJobId = (opts.finding.job_id as string) ?? null;
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(opts.finding, evidence, originJobId);
   if (strategy.ok && !opts.manualOverride) {
-    await applyVulnologyGateToConfirm(opts.finding, evidence, gate, strategy, {
-      subjectRevision,
-      originJobId,
-      resolveAuthoritativeDigests: createAuthoritativeVulnologyDigestResolver(tx, opts.projectId),
+    await applyVulnologyInVerifyTx(tx, {
+      projectId: opts.projectId, finding: opts.finding, evidence, gate, strategy, subjectRevision, originJobId,
+      precomputedVulnology: opts.precomputedVulnology, scheduleObservationOnMiss: opts.scheduleObservationOnMiss,
     });
   }
   await recordVerifyGateAudit(tx, {
@@ -792,6 +789,7 @@ export async function normalizePendingVerificationRounds(
     ORDER BY r.created_at ASC, r.id ASC`;
   let missingJobReclassified = 0;
   for (const candidate of missingJobRounds) {
+    const precomputedVulnology = await precomputeVulnologyAuditOutsideTx(db, candidate.finding_id as string).catch((err) => { console.warn("[vulnology] 启动补算预评估跳过:", err instanceof Error ? err.message : String(err)); return null; });
     const outcome = await db.begin(async (txRaw) => {
       const tx = txRaw as unknown as Tx;
       if (!(await lockCanvasForConvergence(tx, (candidate.origin_canvas_id as string | null) ?? null))) return "gone" as const;
@@ -828,6 +826,7 @@ export async function normalizePendingVerificationRounds(
         followupDepth: Number(finding.origin_followup_depth ?? 0),
         priorityBase: 0,
         reason: "boot_reconcile",
+        precomputedVulnology, scheduleObservationOnMiss: true,
       });
       return created ? "eligible" as const : "classified" as const;
     });
@@ -937,6 +936,7 @@ export async function evaluateFollowup(
     followupDepth: (job.followup_depth as number) + 1,
     priorityBase: (job.priority as number) ?? 0,
     reason: "finding_created",
+    scheduleObservationOnMiss: true,
   });
 }
 
@@ -991,6 +991,7 @@ export async function closeVerifyRound(
     proposedVerdict?: string | null;
     summary?: string | null;
     error?: string | null;
+    precomputedVulnology?: PrecomputedVulnologySnapshot | null; scheduleObservationOnMiss?: boolean;
   },
 ): Promise<CloseVerifyResult> {
   const [job] = await tx`SELECT * FROM jobs WHERE id = ${jobId}`;
@@ -1038,10 +1039,9 @@ export async function closeVerifyRound(
   const evidence = await collectEvidenceSnapshot(tx, findingId, originJobId);
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(finding as Record<string, unknown>, evidence, originJobId);
   if (opts.jobStatus === "succeeded" && strategy.ok && String(opts.proposedVerdict ?? "").toLowerCase() === "confirmed") {
-    await applyVulnologyGateToConfirm(finding as Record<string, unknown>, evidence, gate, strategy, {
-      subjectRevision,
-      originJobId,
-      resolveAuthoritativeDigests: createAuthoritativeVulnologyDigestResolver(tx, String(job.project_id ?? "")),
+    await applyVulnologyInVerifyTx(tx, {
+      projectId: String(job.project_id ?? ""), finding: finding as Record<string, unknown>, evidence, gate, strategy,
+      subjectRevision, originJobId, precomputedVulnology: opts.precomputedVulnology, scheduleObservationOnMiss: opts.scheduleObservationOnMiss,
     });
   }
   await recordVerifyGateAudit(tx, {
@@ -1248,6 +1248,7 @@ export async function closeVerifyRound(
 export async function maybeReverifyAfterFollowup(
   tx: Tx,
   job: Record<string, unknown>,
+  opts: { precomputedVulnology?: PrecomputedVulnologySnapshot | null; scheduleObservationOnMiss?: boolean } = {},
 ): Promise<void> {
   const payload = (job.payload_json ?? {}) as Record<string, unknown>;
   const vf = payload.verification_followup as
@@ -1290,10 +1291,9 @@ export async function maybeReverifyAfterFollowup(
   const evidence = await collectEvidenceSnapshot(tx, findingId, originJobId);
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(finding as Record<string, unknown>, evidence, originJobId);
   if (strategy.ok) {
-    await applyVulnologyGateToConfirm(finding as Record<string, unknown>, evidence, gate, strategy, {
-      subjectRevision,
-      originJobId,
-      resolveAuthoritativeDigests: createAuthoritativeVulnologyDigestResolver(tx, String(job.project_id ?? "")),
+    await applyVulnologyInVerifyTx(tx, {
+      projectId: String(job.project_id ?? ""), finding: finding as Record<string, unknown>, evidence, gate, strategy,
+      subjectRevision, originJobId, precomputedVulnology: opts.precomputedVulnology, scheduleObservationOnMiss: opts.scheduleObservationOnMiss,
     });
   }
   await recordVerifyGateAudit(tx, {

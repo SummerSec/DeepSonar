@@ -90,6 +90,20 @@ export function projectVulnologyAuditForPrompt(raw: unknown): Record<string, unk
         .slice(0, PROMPT_MAX_FAILED_GATES)
     : [];
   const optBool = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
+  const rawOverride = asJsonRecordOrNull(rec.override);
+  const override =
+    rawOverride &&
+    typeof rawOverride.actor_id === "string" &&
+    typeof rawOverride.reason === "string" &&
+    typeof rawOverride.overridden_at === "string"
+      ? {
+          actor_id: boundedText(rawOverride.actor_id, 128),
+          reason: boundedText(rawOverride.reason, PROMPT_MAX_TEXT_CHARS),
+          overridden_at: boundedText(rawOverride.overridden_at, 64),
+          subject_revision: boundedText(rawOverride.subject_revision, 200),
+          prior_status: boundedText(rawOverride.prior_status, 64),
+        }
+      : null;
   return {
     status,
     mode: rec.mode === "enforce" ? "enforce" : "advisory",
@@ -99,6 +113,7 @@ export function projectVulnologyAuditForPrompt(raw: unknown): Record<string, unk
     artifact_anchored: optBool(rec.artifact_anchored),
     formal_verified: rec.formal_verified === true,
     blocking: rec.blocking === true,
+    would_block: rec.would_block === true,
     rule: boundedText(rec.rule, 200),
     verdict: boundedText(rec.verdict, 64),
     request_source: boundedText(rec.request_source, 64),
@@ -108,6 +123,7 @@ export function projectVulnologyAuditForPrompt(raw: unknown): Record<string, unk
     verified_sources: verifiedSources,
     reason: boundedText(rec.reason, PROMPT_MAX_TEXT_CHARS),
     correction_hint: boundedText(rec.correction_hint, PROMPT_MAX_TEXT_CHARS),
+    ...(override ? { override } : {}),
   };
 }
 

@@ -13,6 +13,14 @@ export type VulnologyReportSource = {
   byte_count: number;
 };
 
+export type VulnologyReportOverride = {
+  actor_id: string;
+  reason: string;
+  overridden_at: string;
+  subject_revision: string | null;
+  prior_status: string | null;
+};
+
 export type VulnologyReportSummary = {
   status: string;
   mode: "advisory" | "enforce";
@@ -23,6 +31,7 @@ export type VulnologyReportSummary = {
   artifact_anchored: boolean | null;
   formal_verified: boolean;
   blocking: boolean;
+  would_block: boolean;
   request_source: string | null;
   source_fact_id: string | null;
   subject_revision: string | null;
@@ -35,6 +44,7 @@ export type VulnologyReportSummary = {
   elapsed_ms: number | null;
   reason: string | null;
   correction_hint: string | null;
+  override: VulnologyReportOverride | null;
 };
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -82,6 +92,26 @@ export function extractVulnologyReportSummary(
   if (status === "disabled") return null;
   const verifiedSources = normalizeSources(raw.verified_sources);
   const optBool = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
+  const rawOverride = asRecord(raw.override);
+  const override: VulnologyReportOverride | null =
+    rawOverride &&
+    typeof rawOverride.actor_id === "string" &&
+    typeof rawOverride.reason === "string" &&
+    typeof rawOverride.overridden_at === "string"
+      ? {
+          actor_id: rawOverride.actor_id,
+          reason: rawOverride.reason,
+          overridden_at: rawOverride.overridden_at,
+          subject_revision:
+            typeof rawOverride.subject_revision === "string" && rawOverride.subject_revision.trim()
+              ? rawOverride.subject_revision.trim()
+              : null,
+          prior_status:
+            typeof rawOverride.prior_status === "string" && rawOverride.prior_status.trim()
+              ? rawOverride.prior_status.trim()
+              : null,
+        }
+      : null;
   return {
     status,
     mode: raw.mode === "enforce" ? "enforce" : "advisory",
@@ -91,6 +121,7 @@ export function extractVulnologyReportSummary(
     artifact_anchored: optBool(raw.artifact_anchored),
     formal_verified: raw.formal_verified === true,
     blocking: raw.blocking === true,
+    would_block: raw.would_block === true,
     request_source: typeof raw.request_source === "string" && raw.request_source.trim() ? raw.request_source.trim() : null,
     source_fact_id: typeof raw.source_fact_id === "string" && raw.source_fact_id.trim() ? raw.source_fact_id.trim() : null,
     subject_revision:
@@ -107,6 +138,7 @@ export function extractVulnologyReportSummary(
       typeof raw.correction_hint === "string" && raw.correction_hint.trim()
         ? raw.correction_hint.trim()
         : null,
+    override,
   };
 }
 
@@ -115,6 +147,7 @@ const STATUS_LABEL: Record<string, string> = {
   deduction_only: "仅推导成立（未锚定源码，deduction_only）",
   safe: "规则判定安全（safe）",
   rejected: "前提或门禁未通过（rejected）",
+  not_applicable: "规则暂不适用（not_applicable）",
   skipped_no_request: "未提交结构化证明请求（skipped_no_request）",
   unavailable: "平台形式化验证器暂不可用（unavailable）",
 };
@@ -134,8 +167,13 @@ export function renderVulnologyReportLines(summary: VulnologyReportSummary | nul
     "## Formal verification (DeepSonar-Vulnology / Lean 4)",
     "",
     `- Status: ${label}`,
-    `- Mode: ${modeLabel}${summary.blocking ? " · blocking" : ""}`,
+    `- Mode: ${modeLabel}${summary.blocking ? " · blocking" : summary.would_block ? " · would_block (shadow)" : ""}`,
   ];
+  if (summary.override) {
+    lines.push(
+      `- Human override: actor=\`${summary.override.actor_id}\` · at=${summary.override.overridden_at} · reason=${summary.override.reason} (formal_verified remains false)`,
+    );
+  }
   if (summary.rule) lines.push(`- Rule: \`${summary.rule}\``);
   lines.push(
     `- Proof split: deduction=${triLabel(summary.deduction_proved, "proved", "not_proved")} · independent_fact=${triLabel(summary.independent_evidence_bound, "bound", "unbound")} · sources_anchored=${triLabel(summary.sources_anchored, "yes", "no")} · artifact_anchored=${triLabel(summary.artifact_anchored, "yes", "no")}`,

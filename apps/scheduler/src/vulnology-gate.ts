@@ -23,13 +23,28 @@ import {
 export type VulnologyGateStatus =
   | "disabled"
   | "skipped_no_request"
+  | "not_applicable"
   | "proved"
   | "deduction_only"
   | "safe"
   | "rejected"
   | "unavailable";
 
-export type VulnologyRequestSource = "independent_fact" | "maker_finding_candidate" | "none";
+export type VulnologyRequestSource =
+  | "independent_fact"
+  | "host_auto_policy"
+  | "host_auto_mechanism"
+  | "maker_finding_candidate"
+  | "none";
+
+export type VulnologyOverrideRecord = {
+  actor_id: string;
+  actor_type: string;
+  reason: string;
+  overridden_at: string;
+  subject_revision: string | null;
+  prior_status: VulnologyGateStatus | null;
+};
 
 export type VulnologyGateAudit = {
   status: VulnologyGateStatus;
@@ -40,7 +55,10 @@ export type VulnologyGateAudit = {
   artifact_anchored: boolean;
   formal_verified: boolean;
   enforced: boolean;
+  /** 仅标记当前结论是否命中分级阻断条件（shadow/advisory 下供灰度审计，enforce 下用于实际阻断）。 */
+  would_block: boolean;
   blocking: boolean;
+  override: VulnologyOverrideRecord | null;
   request_source: VulnologyRequestSource;
   source_fact_id: string | null;
   subject_revision: string | null;
@@ -60,13 +78,19 @@ export type VulnologyGateAudit = {
 
 export type VulnologyGateOptions = {
   enabled?: boolean;
+  /** 默认按 config.vulnology.autoRequest 启用平台自动构造（仅基于 Finding/规则快照与独立 Fact 结构化字段）。 */
+  autoRequest?: boolean;
   enforce?: boolean;
+  /** Profile 白名单；传入且非空时，仅命中白名单的 Finding 启用 enforce（覆盖或补充全局 enforce）。 */
+  enforceProfiles?: readonly string[];
   requireRequest?: boolean;
   requireForProfiles?: readonly string[];
   findingProfile?: string | null;
   subjectRevision?: string | null;
   originJobId?: string | null;
   qualifiedFactIds?: readonly string[];
+  /** 已核验的当前 Finding/修订版的人类覆盖记录（仅清除阻断，绝不伪造 formal_verified=true）。 */
+  humanOverride?: VulnologyOverrideRecord | null;
   /** 仅由平台基于同项目/同 Finding CAS 冻结记录解析的权威 SHA-256 清单，严禁混入提交方自报 JSON。 */
   authoritativeFrozenDigests?: readonly string[];
   /** 按最终选定的唯一独立 Fact（factId、sourceJobId、findingId、subjectRevision）延迟解析平台权威冻结附件 SHA-256。 */
@@ -80,6 +104,7 @@ export type VulnologyGateOptions = {
   baseDir?: string;
   oleanDir?: string;
   timeoutMs?: number;
+  maxPending?: number;
   client?: Pick<VulnologyServeClient, "verify">;
 };
 
@@ -111,10 +136,11 @@ function getSharedClient(opts: VulnologyGateOptions): Pick<VulnologyServeClient,
   const baseDir = (opts.baseDir ?? config.vulnology.baseDir).trim();
   const oleanDir = (opts.oleanDir ?? config.vulnology.oleanDir).trim();
   const timeoutMs = opts.timeoutMs ?? config.vulnology.timeoutMs;
-  const key = `${bin}|${baseDir}|${oleanDir}|${timeoutMs}`;
+  const maxPending = opts.maxPending ?? config.vulnology.maxPending;
+  const key = `${bin}|${baseDir}|${oleanDir}|${timeoutMs}|${maxPending}`;
   if (!sharedClient || sharedClientKey !== key) {
     sharedClient?.dispose();
-    sharedClient = new VulnologyServeClient({ bin, baseDir, oleanDir, timeoutMs });
+    sharedClient = new VulnologyServeClient({ bin, baseDir, oleanDir, timeoutMs, maxPending });
     sharedClientKey = key;
   }
   return sharedClient;
@@ -358,6 +384,373 @@ export function extractVulnologyRequest(
   return resolveVulnologyCandidate(finding, rows, opts).request;
 }
 
+function extractFindingOverride(
+  finding: Record<string, unknown>,
+  expectedRevision: string | null,
+): VulnologyOverrideRecord | null {
+  const rawJson = isObject(finding.raw_json) ? finding.raw_json : null;
+  const state = isObject(rawJson?.verification_state) ? rawJson.verification_state : null;
+  const candidate = isObject(state?.vulnology_override)
+    ? state.vulnology_override
+    : isObject(rawJson?.vulnology_override)
+      ? rawJson.vulnology_override
+      : null;
+  if (!candidate) return null;
+  const actorId = nonEmptyText(candidate.actor_id);
+  const reason = nonEmptyText(candidate.reason);
+  const overriddenAt = nonEmptyText(candidate.overridden_at);
+  if (!actorId || !reason || !overriddenAt) return null;
+  const overrideRev = nonEmptyText(candidate.subject_revision) || null;
+  if (expectedRevision && overrideRev && overrideRev !== expectedRevision) return null;
+  return {
+    actor_id: actorId,
+    actor_type: nonEmptyText(candidate.actor_type) || "user",
+    reason,
+    overridden_at: overriddenAt,
+    subject_revision: overrideRev,
+    prior_status: (nonEmptyText(candidate.prior_status) as VulnologyGateStatus) || null,
+  };
+}
+
+const SUPPORTED_AUTO_MECHANISM_CWES = new Set([
+  "CWE-78",
+  "CWE-89",
+  "CWE-125",
+  "CWE-362",
+  "CWE-416",
+  "CWE-787",
+]);
+
+function normalizeCweId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const m = /\bCWE-(\d+)\b/i.exec(raw.trim());
+  return m ? `CWE-${m[1]}` : null;
+}
+
+function extractCweFromFinding(finding: Record<string, unknown>): string | null {
+  const rawJson = isObject(finding.raw_json) ? finding.raw_json : null;
+  for (const cand of [
+    finding.cwe,
+    finding.category,
+    rawJson?.cwe,
+    rawJson?.cwe_id,
+    finding.title,
+  ]) {
+    const cwe = normalizeCweId(cand);
+    if (cwe) return cwe;
+  }
+  const tags = Array.isArray(finding.tags_json) ? finding.tags_json : [];
+  for (const tag of tags) {
+    const cwe = normalizeCweId(tag);
+    if (cwe) return cwe;
+  }
+  return null;
+}
+
+function readStructuredMechanismFields(row: Record<string, unknown>): Record<string, unknown> | null {
+  const body = isObject(row.body_json) ? row.body_json : isObject(row.body) ? row.body : null;
+  const ver = isObject(row.verification)
+    ? row.verification
+    : isObject(body?.verification)
+      ? body.verification
+      : null;
+  const direct = isObject(ver?.mechanism_evidence)
+    ? ver.mechanism_evidence
+    : isObject(body?.mechanism_evidence)
+      ? body.mechanism_evidence
+      : isObject(row.mechanism_evidence)
+        ? row.mechanism_evidence
+        : null;
+  return direct && Object.keys(direct).length > 0 ? direct : null;
+}
+
+function readSourceBindingsFromRow(row: Record<string, unknown>): VulnologyRequest["sources"] | undefined {
+  const body = isObject(row.body_json) ? row.body_json : isObject(row.body) ? row.body : null;
+  const ver = isObject(row.verification)
+    ? row.verification
+    : isObject(body?.verification)
+      ? body.verification
+      : null;
+  const rawSources = ver?.sources ?? body?.sources ?? row.sources;
+  if (!Array.isArray(rawSources) || rawSources.length === 0) return undefined;
+  const parsed = VulnologyEvidenceRequest.safeParse({
+    rule: "CWE-125",
+    sources: rawSources,
+    evidence: { in_scope: true },
+  });
+  return parsed.success ? parsed.data.sources : undefined;
+}
+
+function hasCompleteMechanismEvidence(cwe: string, evidence: Record<string, unknown>): boolean {
+  if (evidence.in_scope !== true) return false;
+  if (cwe === "CWE-125" || cwe === "CWE-787") {
+    return (
+      typeof evidence.extent === "number" &&
+      Number.isFinite(evidence.extent) &&
+      typeof evidence.offset === "number" &&
+      Number.isFinite(evidence.offset) &&
+      typeof evidence.op === "string" &&
+      evidence.op.trim().length > 0
+    );
+  }
+  if (cwe === "CWE-416") {
+    return Array.isArray(evidence.events) && evidence.events.length >= 2;
+  }
+  if (cwe === "CWE-362") {
+    return (
+      typeof evidence.shared_resource === "boolean" &&
+      typeof evidence.requires_exclusive_window === "boolean" &&
+      Array.isArray(evidence.events)
+    );
+  }
+  if (cwe === "CWE-78") {
+    return (
+      typeof evidence.attacker_controlled === "boolean" &&
+      typeof evidence.is_os_shell_command === "boolean" &&
+      typeof evidence.reaches_command_sink === "boolean"
+    );
+  }
+  if (cwe === "CWE-89") {
+    return (
+      typeof evidence.attacker_controlled === "boolean" &&
+      typeof evidence.reaches_sql_sink === "boolean" &&
+      typeof evidence.breaks_query_structure === "boolean"
+    );
+  }
+  return false;
+}
+
+function isQualifiedIndependentRow(
+  row: Record<string, unknown>,
+  findingId: string,
+  originJobId: string,
+  expectedRevision: string,
+  qualifiedIds: Set<string> | null,
+): { ok: boolean; factId: string | null; sourceJobId: string; revision: string } {
+  const factId = nonEmptyText(row.node_id) || null;
+  const rowJobId = nonEmptyText(row.source_job_id) || nonEmptyText(row.job_id);
+  const rowFindingId = nonEmptyText(row.finding_id);
+  const rowJobStatus = nonEmptyText(row.job_status);
+  const rowOutcome = nonEmptyText(row.outcome);
+  const rowRevision = nonEmptyText(row.subject_revision);
+  if (originJobId && (!rowJobId || rowJobId === originJobId)) return { ok: false, factId, sourceJobId: rowJobId, revision: rowRevision };
+  if (findingId && rowFindingId && rowFindingId !== findingId) return { ok: false, factId, sourceJobId: rowJobId, revision: rowRevision };
+  if (rowJobStatus && rowJobStatus !== "succeeded") return { ok: false, factId, sourceJobId: rowJobId, revision: rowRevision };
+  if (rowOutcome && rowOutcome !== "supports") return { ok: false, factId, sourceJobId: rowJobId, revision: rowRevision };
+  if (qualifiedIds && factId && !qualifiedIds.has(factId)) return { ok: false, factId, sourceJobId: rowJobId, revision: rowRevision };
+  if (expectedRevision && rowRevision !== expectedRevision) return { ok: false, factId, sourceJobId: rowJobId, revision: rowRevision };
+  return { ok: true, factId, sourceJobId: rowJobId, revision: rowRevision };
+}
+
+/**
+ * 平台自动组装 Vulnology 请求（#1809）：
+ * - 机理规则（CWE-*）：仅当独立已采纳 Fact 附带完整结构化 `mechanism_evidence` 字段且属于受支持 CWE 时组装；
+ *   绝不从 maker 自由文本猜测字段，不支持的 CWE 或字段不全返回 `not_applicable`。
+ * - 纯策略规则（`finding.gate`）：当 Finding 已有独立采纳支持 Fact 且无更具体的机理规则覆盖时，
+ *   由 host 从 Finding 与独立验证门禁事实组装只读策略请求（仍须经 Lean 4 核验；无源码锚定时诚实落 `deduction_only`）。
+ */
+export function buildHostAutoVulnologyCandidate(
+  finding: Record<string, unknown>,
+  rows: readonly Record<string, unknown>[],
+  opts: Pick<VulnologyGateOptions, "subjectRevision" | "originJobId" | "qualifiedFactIds"> = {},
+): {
+  candidate: ResolvedVulnologyCandidate | null;
+  notApplicableReason: string | null;
+} {
+  const findingId = nonEmptyText(finding.id);
+  const expectedRevision = nonEmptyText(opts.subjectRevision) || nonEmptyText(finding.subject_revision);
+  const originJobId = nonEmptyText(opts.originJobId) || nonEmptyText(finding.job_id);
+  const qualifiedIds =
+    opts.qualifiedFactIds && opts.qualifiedFactIds.length > 0
+      ? new Set(opts.qualifiedFactIds.map((id) => id.trim()).filter(Boolean))
+      : null;
+
+  const qualifiedRows: Array<{
+    row: Record<string, unknown>;
+    factId: string | null;
+    sourceJobId: string;
+    revision: string;
+  }> = [];
+  for (const row of rows) {
+    const check = isQualifiedIndependentRow(row, findingId, originJobId, expectedRevision, qualifiedIds);
+    if (check.ok) qualifiedRows.push({ row, ...check });
+  }
+
+  const cwe = extractCweFromFinding(finding);
+  // 1. 优先尝试基于独立 Fact 完整结构化字段的机理规则自动组装
+  if (cwe) {
+    if (!SUPPORTED_AUTO_MECHANISM_CWES.has(cwe)) {
+      // 未覆盖的机理 CWE：若无独立 Fact 支撑策略组装，直接记 not_applicable；若有完整结构化字段也不强行套用不支持规则
+      for (const item of qualifiedRows) {
+        if (readStructuredMechanismFields(item.row)) {
+          return {
+            candidate: null,
+            notApplicableReason: `当前自动机理组装未覆盖 ${cwe}，按 not_applicable 跳过（不阻断确认）`,
+          };
+        }
+      }
+    } else {
+      for (const item of qualifiedRows) {
+        const mechEvidence = readStructuredMechanismFields(item.row);
+        if (!mechEvidence) continue;
+        if (!hasCompleteMechanismEvidence(cwe, mechEvidence)) {
+          return {
+            candidate: null,
+            notApplicableReason: `${cwe} 独立 Fact 缺少完整结构化机理前提字段，按 not_applicable 跳过（不猜测补全）`,
+          };
+        }
+        const sources = readSourceBindingsFromRow(item.row);
+        const parsed = parseVulnologyRequest({
+          cwe,
+          ...(sources ? { sources } : {}),
+          evidence: mechEvidence,
+        });
+        if (parsed) {
+          return {
+            candidate: {
+              request: parsed,
+              request_source: "host_auto_mechanism",
+              independent_evidence_bound: true,
+              source_fact_id: item.factId,
+              source_job_id: item.sourceJobId || null,
+              subject_revision: item.revision || expectedRevision || null,
+              provenance_rejection: null,
+            },
+            notApplicableReason: null,
+          };
+        }
+      }
+    }
+  }
+
+  // 2. 纯策略规则（finding.gate）：仅从 Finding 快照与已采纳独立 Fact 组装事实快照，不依赖 Agent 手填
+  const firstQualified = qualifiedRows[0];
+  if (!firstQualified) {
+    return {
+      candidate: null,
+      notApplicableReason: cwe && !SUPPORTED_AUTO_MECHANISM_CWES.has(cwe)
+        ? `规则未覆盖 ${cwe} 且缺少可自动组装的独立验证 Fact，按 not_applicable 跳过`
+        : null,
+    };
+  }
+  const hasReview = qualifiedRows.some((item) => {
+    const kind = nonEmptyText(item.row.evidence_kind) || nonEmptyText(item.row.job_type);
+    return kind === "review";
+  });
+  const hasTest = qualifiedRows.some((item) => {
+    const kind = nonEmptyText(item.row.evidence_kind) || nonEmptyText(item.row.job_type);
+    return kind === "test";
+  });
+  const severity = nonEmptyText(finding.severity).toLowerCase() || "unset";
+  const profile = nonEmptyText(finding.profile) || "general";
+  const rawJson = isObject(finding.raw_json) ? finding.raw_json : null;
+  const impactObj = isObject(rawJson?.impact) ? rawJson.impact : null;
+  const hasImpact = Boolean(
+    nonEmptyText(impactObj?.impact_flow) ||
+    nonEmptyText(finding.summary),
+  );
+  const sources = readSourceBindingsFromRow(firstQualified.row);
+  const policyReq = parseVulnologyRequest({
+    rule: "finding.gate",
+    ...(sources ? { sources } : {}),
+    evidence: {
+      in_scope: true,
+      independent_evidence_count: qualifiedRows.length,
+      has_independent_review: hasReview,
+      has_independent_test: hasTest,
+      has_impact_statement: hasImpact,
+      severity,
+      profile,
+      ...(cwe ? { cwe } : {}),
+    },
+  });
+  if (!policyReq) {
+    return { candidate: null, notApplicableReason: "无法从当前 Finding 构造合法的策略请求，按 not_applicable 跳过" };
+  }
+  return {
+    candidate: {
+      request: policyReq,
+      request_source: "host_auto_policy",
+      independent_evidence_bound: true,
+      source_fact_id: firstQualified.factId,
+      source_job_id: firstQualified.sourceJobId || null,
+      subject_revision: firstQualified.revision || expectedRevision || null,
+      provenance_rejection: null,
+    },
+    notApplicableReason: null,
+  };
+}
+
+/**
+ * 解析当前 Finding 是否落入强制阻断模式（#1809）：
+ * - 若显式配置 `enforceProfiles` 非空，则仅白名单内 profile 启用 enforce；
+ * - 否则回退到布尔开关 `enforce`（默认 false）。
+ */
+export function resolveVulnologyEnforceMode(
+  findingProfile: string | null | undefined,
+  enforce: boolean,
+  enforceProfiles: readonly string[],
+): boolean {
+  const normalized = (findingProfile ?? "").trim();
+  if (enforceProfiles.length > 0) {
+    return Boolean(normalized && enforceProfiles.includes(normalized));
+  }
+  return enforce;
+}
+
+/**
+ * 分级 fail-open 阻断判定（#1809）：
+ * - 永不阻断：disabled、skipped_no_request（除非显式 requireRequest）、not_applicable、deduction_only、unavailable、proved。
+ * - 可阻断（并在 advisory/shadow 下置 would_block=true）：
+ *   1) 完整性冲突 / 来源绑定伪造（rejected 且命中 unfrozen_source_digest、self_attestation_rejected、finding_id_mismatch、
+ *      subject_revision_mismatch、source_job_not_succeeded、non_supporting_fact、unqualified_fact、independent_evidence_required）；
+ *   2) 源码与权威清单均锚定前提下的 Lean 4 显式 rejected（independent_evidence_bound && sources_anchored && artifact_anchored）；
+ *   3) 源码与权威清单均锚定或独立策略规则显式判定为 safe（明确反证）。
+ * - 人类授权 override 在不伪造 formal_verified=true 的前提下消除 blocking，保留 would_block 审计事实。
+ */
+export function shouldVulnologyStatusBlock(input: {
+  status: VulnologyGateStatus;
+  failedGates: readonly string[];
+  independentEvidenceBound: boolean;
+  sourcesAnchored: boolean;
+  artifactAnchored: boolean;
+  mustHaveRequest: boolean;
+}): boolean {
+  if (
+    input.status === "disabled" ||
+    input.status === "proved" ||
+    input.status === "deduction_only" ||
+    input.status === "not_applicable" ||
+    input.status === "unavailable"
+  ) {
+    return false;
+  }
+  if (input.status === "skipped_no_request") {
+    return input.mustHaveRequest;
+  }
+  const integrityGates = new Set([
+    "Vulnology.unfrozen_source_digest",
+    "Vulnology.independent_evidence_required",
+    "Vulnology.self_attestation_rejected",
+    "Vulnology.finding_id_mismatch",
+    "Vulnology.subject_revision_mismatch",
+    "Vulnology.source_job_not_succeeded",
+    "Vulnology.non_supporting_fact",
+    "Vulnology.unqualified_fact",
+    "SourceBinding.verification_failed",
+  ]);
+  if (input.failedGates.some((gate) => integrityGates.has(gate))) {
+    return true;
+  }
+  if (input.status === "safe") {
+    return input.independentEvidenceBound && input.sourcesAnchored && input.artifactAnchored;
+  }
+  if (input.status === "rejected") {
+    return input.independentEvidenceBound && input.sourcesAnchored && input.artifactAnchored;
+  }
+  return false;
+}
+
 function emptyAudit(
   status: VulnologyGateStatus,
   enforced: boolean,
@@ -371,6 +764,8 @@ function emptyAudit(
     source_fact_id?: string | null;
     subject_revision?: string | null;
     rule?: string | null;
+    would_block?: boolean;
+    override?: VulnologyOverrideRecord | null;
   } = {},
 ): VulnologyGateAudit {
   return {
@@ -382,7 +777,9 @@ function emptyAudit(
     artifact_anchored: false,
     formal_verified: false,
     enforced,
+    would_block: meta.would_block ?? blocking,
     blocking,
+    override: meta.override ?? null,
     request_source: meta.request_source ?? "none",
     source_fact_id: meta.source_fact_id ?? null,
     subject_revision: meta.subject_revision ?? null,
@@ -418,6 +815,9 @@ export function formatVulnologyFailureReason(
   if (status === "skipped_no_request") {
     return "未提交结构化 vulnology 证据块，未执行 Lean 4 形式化验证";
   }
+  if (status === "not_applicable") {
+    return error || "当前 Finding 的规则或结构化前提字段不在形式化自动组装范围内，已跳过（不阻断）";
+  }
   if (status === "unavailable") {
     return `Lean 4 形式化验证器暂不可用：${error ?? "进程异常"}`;
   }
@@ -447,7 +847,9 @@ export function hubVulnologySummary(
     formal_verified: vulnology.formal_verified === true,
     mode: vulnology.mode ?? "advisory",
     status: vulnology.status ?? "unknown",
+    would_block: vulnology.would_block === true,
     blocking: vulnology.blocking === true,
+    override: vulnology.override ?? null,
     request_source: vulnology.request_source ?? "none",
     source_fact_id: vulnology.source_fact_id ?? null,
     subject_revision: vulnology.subject_revision ?? null,
@@ -472,6 +874,12 @@ export function formatVulnologyCorrectionHint(
   }
   if (status === "deduction_only" || failedGates.includes("Vulnology.unanchored_deduction")) {
     return "当前仅证实纯逻辑推导；如需源码锚定形式化证成，请在独立 Fact 的 emit_fact.verification.vulnology.sources 附带源码 SHA-256 区间，并与平台权威冻结附件摘要一致。";
+  }
+  if (status === "not_applicable") {
+    return (
+      `规则 ${rule ?? "auto"} 当前不适用自动形式化验证（${error ?? "未覆盖的 CWE 或缺少完整结构化字段"}）；` +
+      '若需显式形式化证成，请在独立 Fact 的 emit_fact.verification.vulnology 提交完整结构，示例：{"rule":"CWE-125","sources":[{"path":"src/foo.c","sha256":"<64-hex>","start_byte":0,"end_byte":64}],"evidence":{"in_scope":true,"extent":16,"offset":16,"op":"read"}}。'
+    );
   }
   if (status === "skipped_no_request") {
     return (
@@ -509,10 +917,16 @@ export function formatVulnologyCorrectionHint(
   if (failedGates.includes("AiAgent.A7_reaches_server_exec_sink_must_route_to_rce")) {
     return "命中 DeepSonar-Skills A7 边界（到达服务端执行 sink）：请将主类型改为 mech.rce 并补充执行通路证据后重新提交。";
   }
+  const exampleRule = rule || "CWE-125";
+  const exampleJson = JSON.stringify({
+    rule: exampleRule,
+    sources: [{ path: "src/target.c", sha256: "<64位小写hex>", start_byte: 0, end_byte: 128 }],
+    evidence: { in_scope: true },
+  });
   if (failedGates.length > 0) {
-    return `Lean 4 内核拒绝规则 ${rule ?? "unknown"}，未通过门禁：${failedGates.join(", ")}。请核实对应前提并补充真实证据（或按门禁降档/改分类），严禁伪造布尔值，修正后重新提交。`;
+    return `Lean 4 内核拒绝规则 ${rule ?? "unknown"}，未通过门禁：${failedGates.join(", ")}。请核实对应前提并补充真实证据（或按门禁降档/改分类），严禁伪造布尔值，修正后重新提交。参考请求格式：${exampleJson}`;
   }
-  return `Lean 4 内核拒绝规则 ${rule ?? "unknown"}（${error ?? status}）；请按规则结构补齐或修正 evidence 字段后重新提交。`;
+  return `Lean 4 内核拒绝规则 ${rule ?? "unknown"}（${error ?? status}）；请按规则结构补齐或修正 evidence 字段后重新提交。参考请求格式：${exampleJson}`;
 }
 
 export function profileRequiresVulnology(
@@ -532,6 +946,18 @@ function recordVulnologyMetric(audit: VulnologyGateAudit): VulnologyGateAudit {
     status: audit.status,
     blocking: audit.blocking ? "true" : "false",
   });
+  if (audit.would_block) {
+    inc("deepsonar_vulnology_would_block_total", {
+      mode: audit.mode,
+      status: audit.status,
+    });
+  }
+  if (audit.request_source === "host_auto_policy" || audit.request_source === "host_auto_mechanism") {
+    inc("deepsonar_vulnology_auto_request_total", {
+      source: audit.request_source,
+      status: audit.status,
+    });
+  }
   if (audit.status === "unavailable") {
     inc("deepsonar_vulnology_platform_unavailable_total");
   }
@@ -541,15 +967,17 @@ function recordVulnologyMetric(audit: VulnologyGateAudit): VulnologyGateAudit {
   return audit;
 }
 
-/** 调用常驻 Lean 4 内核执行形式化核验并生成结构化审计记录。 */
+/** 调用常驻 Lean 4 内核执行形式化核验并生成结构化审计记录（支持自动组装与分级 fail-open）。 */
 export async function evaluateVulnologyGate(
   finding: Record<string, unknown>,
   rows: readonly Record<string, unknown>[],
   opts: VulnologyGateOptions = {},
 ): Promise<VulnologyGateAudit> {
   const enabled = opts.enabled ?? config.vulnology.enabled;
-  const enforced = opts.enforce ?? config.vulnology.enforce;
+  const autoRequestEnabled = opts.autoRequest ?? config.vulnology.autoRequest;
   const profile = opts.findingProfile ?? (typeof finding.profile === "string" ? finding.profile : null);
+  const enforceProfiles = opts.enforceProfiles ?? config.vulnology.enforceProfiles;
+  const enforced = resolveVulnologyEnforceMode(profile, opts.enforce ?? config.vulnology.enforce, enforceProfiles);
   const mustHaveRequest = profileRequiresVulnology(
     profile,
     opts.requireRequest ?? config.vulnology.requireRequest,
@@ -557,26 +985,72 @@ export async function evaluateVulnologyGate(
   );
   if (!enabled) return emptyAudit("disabled", enforced, false);
 
-  const candidate = resolveVulnologyCandidate(finding, rows, opts);
+  const expectedRevision = nonEmptyText(opts.subjectRevision) || nonEmptyText(finding.subject_revision) || null;
+  const humanOverride = opts.humanOverride ?? extractFindingOverride(finding, expectedRevision);
+
+  let candidate = resolveVulnologyCandidate(finding, rows, opts);
   if (candidate.provenance_rejection) {
     const rej = candidate.provenance_rejection;
     const failedGates = [rej.gate];
+    const wouldBlock = true;
+    const blocking = enforced && !humanOverride;
     return recordVulnologyMetric(
       emptyAudit(
         "rejected",
         enforced,
-        enforced,
+        blocking,
         rej.error,
         failedGates,
         formatVulnologyFailureReason("rejected", failedGates, rej.rule, rej.error),
         formatVulnologyCorrectionHint("rejected", failedGates, rej.rule, rej.error),
-        { request_source: "none", source_fact_id: rej.source_fact_id, subject_revision: candidate.subject_revision, rule: rej.rule },
+        {
+          request_source: "none",
+          source_fact_id: rej.source_fact_id,
+          subject_revision: candidate.subject_revision,
+          rule: rej.rule,
+          would_block: wouldBlock,
+          override: humanOverride,
+        },
       ),
     );
   }
+
+  let notApplicableReason: string | null = null;
+  if (!candidate.request && autoRequestEnabled) {
+    const autoBuilt = buildHostAutoVulnologyCandidate(finding, rows, opts);
+    if (autoBuilt.candidate) {
+      candidate = autoBuilt.candidate;
+    } else if (autoBuilt.notApplicableReason) {
+      notApplicableReason = autoBuilt.notApplicableReason;
+    }
+  }
+
   const request = candidate.request;
   if (!request) {
-    const missingBlocks = enforced && mustHaveRequest;
+    if (notApplicableReason) {
+      const rule = extractCweFromFinding(finding);
+      return recordVulnologyMetric(
+        emptyAudit(
+          "not_applicable",
+          enforced,
+          false,
+          notApplicableReason,
+          ["Vulnology.not_applicable"],
+          formatVulnologyFailureReason("not_applicable", ["Vulnology.not_applicable"], rule, notApplicableReason),
+          formatVulnologyCorrectionHint("not_applicable", ["Vulnology.not_applicable"], rule, notApplicableReason),
+          {
+            request_source: "none",
+            source_fact_id: null,
+            subject_revision: candidate.subject_revision,
+            rule,
+            would_block: false,
+            override: humanOverride,
+          },
+        ),
+      );
+    }
+    const wouldBlock = mustHaveRequest;
+    const missingBlocks = enforced && mustHaveRequest && !humanOverride;
     const reason = formatVulnologyFailureReason("skipped_no_request", ["Vulnology.request_missing"], null, null);
     return recordVulnologyMetric(
       emptyAudit(
@@ -587,10 +1061,34 @@ export async function evaluateVulnologyGate(
         missingBlocks ? ["Vulnology.request_missing"] : [],
         reason,
         formatVulnologyCorrectionHint("skipped_no_request", ["Vulnology.request_missing"], null, null),
-        { request_source: "none", source_fact_id: null, subject_revision: candidate.subject_revision },
+        {
+          request_source: "none",
+          source_fact_id: null,
+          subject_revision: candidate.subject_revision,
+          would_block: wouldBlock,
+          override: humanOverride,
+        },
       ),
     );
   }
+
+  // 在调用外部 Lean 4 验证器之前，先完成平台权威冻结摘要解析（避免长 I/O 期间持有数据库事务）。
+  let resolvedAuthoritative: readonly string[] | undefined = opts.authoritativeFrozenDigests;
+  if (opts.resolveAuthoritativeDigests) {
+    const findingIdStr = nonEmptyText(finding.id);
+    if (candidate.independent_evidence_bound && findingIdStr && candidate.source_fact_id && candidate.source_job_id) {
+      resolvedAuthoritative = await opts.resolveAuthoritativeDigests({
+        findingId: findingIdStr,
+        factId: candidate.source_fact_id,
+        sourceJobId: candidate.source_job_id,
+        subjectRevision: candidate.subject_revision,
+      });
+    } else {
+      resolvedAuthoritative = [];
+    }
+  }
+  const authoritativeDigests = normalizeAuthoritativeDigests(resolvedAuthoritative);
+  const hasAuthoritativeList = authoritativeDigests.size > 0;
 
   const startedAt = Date.now();
   try {
@@ -600,22 +1098,6 @@ export async function evaluateVulnologyGate(
     const independentBound = candidate.independent_evidence_bound;
     const verifiedSources = Array.isArray(resp.verified_sources) ? resp.verified_sources : [];
     const sourcesAnchored = verifiedSources.length > 0;
-    let resolvedAuthoritative: readonly string[] | undefined = opts.authoritativeFrozenDigests;
-    if (opts.resolveAuthoritativeDigests) {
-      const findingIdStr = nonEmptyText(finding.id);
-      if (independentBound && findingIdStr && candidate.source_fact_id && candidate.source_job_id) {
-        resolvedAuthoritative = await opts.resolveAuthoritativeDigests({
-          findingId: findingIdStr,
-          factId: candidate.source_fact_id,
-          sourceJobId: candidate.source_job_id,
-          subjectRevision: candidate.subject_revision,
-        });
-      } else {
-        resolvedAuthoritative = [];
-      }
-    }
-    const authoritativeDigests = normalizeAuthoritativeDigests(resolvedAuthoritative);
-    const hasAuthoritativeList = authoritativeDigests.size > 0;
     const artifactAnchored =
       sourcesAnchored &&
       hasAuthoritativeList &&
@@ -644,6 +1126,14 @@ export async function evaluateVulnologyGate(
       status = "rejected";
       extraGates.push("Vulnology.unfrozen_source_digest");
       errMsg = "核验源码 SHA-256 与平台权威冻结附件清单不一致";
+    } else if (
+      resp.verdict === "rejected" &&
+      (candidate.request_source === "host_auto_policy" || candidate.request_source === "host_auto_mechanism") &&
+      (rawFailedGates.some((g) => /unknown_rule|unsupported|not_found/i.test(g)) ||
+        /unknown rule|unsupported rule|not found/i.test(errMsg ?? ""))
+    ) {
+      status = "not_applicable";
+      extraGates.push("Vulnology.not_applicable");
     } else {
       status = resp.verdict === "safe" ? "safe" : "rejected";
     }
@@ -651,6 +1141,15 @@ export async function evaluateVulnologyGate(
     const failedGates = Array.from(new Set([...rawFailedGates, ...extraGates]));
     const rule = resp.rule ?? request.rule ?? request.cwe ?? null;
     const elapsedMs = typeof resp.elapsed_ms === "number" ? resp.elapsed_ms : Math.max(0, Date.now() - startedAt);
+    const wouldBlock = shouldVulnologyStatusBlock({
+      status,
+      failedGates,
+      independentEvidenceBound: independentBound,
+      sourcesAnchored,
+      artifactAnchored,
+      mustHaveRequest,
+    });
+    const blocking = enforced && wouldBlock && !humanOverride;
     return recordVulnologyMetric({
       status,
       mode: enforced ? "enforce" : "advisory",
@@ -660,7 +1159,9 @@ export async function evaluateVulnologyGate(
       artifact_anchored: artifactAnchored,
       formal_verified: formalVerified,
       enforced,
-      blocking: enforced && !formalVerified,
+      would_block: wouldBlock,
+      blocking,
+      override: humanOverride,
       request_source: candidate.request_source,
       source_fact_id: candidate.source_fact_id,
       subject_revision: candidate.subject_revision,
@@ -678,52 +1179,75 @@ export async function evaluateVulnologyGate(
       correction_hint: formalVerified ? null : formatVulnologyCorrectionHint(status, failedGates, rule, errMsg),
     });
   } catch (err) {
+    // 平台故障/超时/背压统一降级为 unavailable 且永不阻断（formal_verified 保持 false）。
     const msg = err instanceof Error ? err.message : String(err);
     const rule = request.rule ?? request.cwe ?? null;
     const audit = emptyAudit(
       "unavailable",
       enforced,
-      enforced,
+      false,
       msg,
       ["Vulnology.verifier_unavailable"],
       formatVulnologyFailureReason("unavailable", ["Vulnology.verifier_unavailable"], rule, msg),
       formatVulnologyCorrectionHint("unavailable", ["Vulnology.verifier_unavailable"], rule, msg),
-      { request_source: candidate.request_source, source_fact_id: candidate.source_fact_id, subject_revision: candidate.subject_revision, rule },
+      {
+        request_source: candidate.request_source,
+        source_fact_id: candidate.source_fact_id,
+        subject_revision: candidate.subject_revision,
+        rule,
+        would_block: false,
+        override: humanOverride,
+      },
     );
     audit.elapsed_ms = Math.max(0, Date.now() - startedAt);
     return recordVulnologyMetric(audit);
   }
 }
 
+export type PreparedVulnologyEval = {
+  finding: Record<string, unknown>;
+  rows: readonly Record<string, unknown>[];
+  opts: VulnologyGateOptions;
+};
+
 /**
- * 在 Verify 确认主路径（`strategy.ok === true`）挂载形式化验证结果。
- * `enforce=false` 时仅记录审计产物；`enforce=true` 且核验未通过时阻断确认并回传精确失败门禁。
+ * 在数据库事务外执行 Lean 4 核验（#1809），严禁持有 Postgres 行锁等待外部子进程 IPC。
  */
-export async function applyVulnologyGateToConfirm(
-  finding: Record<string, unknown>,
+export async function preEvaluateVulnologyOutsideTx(
+  db: unknown,
+  input: {
+    projectId: string | null | undefined;
+    finding: Record<string, unknown>;
+    rows: readonly Record<string, unknown>[];
+    subjectRevision?: string | null;
+    originJobId?: string | null;
+    qualifiedFactIds?: readonly string[];
+    opts?: VulnologyGateOptions;
+  },
+): Promise<VulnologyGateAudit> {
+  return evaluateVulnologyGate(input.finding, input.rows, {
+    ...(input.opts ?? {}),
+    subjectRevision: input.subjectRevision ?? input.opts?.subjectRevision,
+    originJobId: input.originJobId ?? input.opts?.originJobId,
+    qualifiedFactIds: input.qualifiedFactIds ?? input.opts?.qualifiedFactIds,
+    resolveAuthoritativeDigests:
+      input.opts?.resolveAuthoritativeDigests ??
+      createAuthoritativeVulnologyDigestResolver(db, input.projectId),
+  });
+}
+
+/**
+ * 将已完成的 Vulnology 审计结果纯同步应用到确认策略对象（不执行任何外部 IPC）。
+ */
+export function applyPrecomputedVulnologyAuditToConfirm(
+  audit: VulnologyGateAudit,
   evidence: {
-    review: Array<Record<string, unknown>>;
-    test: Array<Record<string, unknown>>;
-    facts?: unknown[];
     vulnology?: Record<string, unknown>;
   },
   gate: FactFirstGateResult,
   strategy: VerificationStrategyDecision,
-  opts: VulnologyGateOptions = {},
-): Promise<VulnologyGateAudit> {
-  if (!strategy.ok) {
-    return emptyAudit("disabled", opts.enforce ?? config.vulnology.enforce, false);
-  }
-  const rows = [
-    ...(Array.isArray(evidence.facts) ? (evidence.facts as Record<string, unknown>[]) : []),
-    ...evidence.review,
-    ...evidence.test,
-  ];
-  const audit = await evaluateVulnologyGate(finding, rows, {
-    ...opts,
-    qualifiedFactIds: opts.qualifiedFactIds ?? gate.used_fact_ids,
-  });
-  if (audit.status === "disabled") return audit;
+): VulnologyGateAudit {
+  if (!strategy.ok || audit.status === "disabled") return audit;
 
   evidence.vulnology = audit as unknown as Record<string, unknown>;
   const markers =
@@ -761,4 +1285,44 @@ export async function applyVulnologyGateToConfirm(
     );
   }
   return audit;
+}
+
+/**
+ * 在 Verify 确认主路径（`strategy.ok === true`）挂载形式化验证结果。
+ * 若调用方已通过 `precomputedAudit` 在数据库事务外完成外部 Lean 4 IPC，则直接同步套用，零事务内阻塞。
+ */
+export async function applyVulnologyGateToConfirm(
+  finding: Record<string, unknown>,
+  evidence: {
+    review: Array<Record<string, unknown>>;
+    test: Array<Record<string, unknown>>;
+    facts?: unknown[];
+    vulnology?: Record<string, unknown>;
+  },
+  gate: FactFirstGateResult,
+  strategy: VerificationStrategyDecision,
+  opts: VulnologyGateOptions & { precomputedAudit?: VulnologyGateAudit | null } = {},
+): Promise<VulnologyGateAudit> {
+  if (!strategy.ok) {
+    const profile = opts.findingProfile ?? (typeof finding.profile === "string" ? finding.profile : null);
+    const enforced = resolveVulnologyEnforceMode(
+      profile,
+      opts.enforce ?? config.vulnology.enforce,
+      opts.enforceProfiles ?? config.vulnology.enforceProfiles,
+    );
+    return emptyAudit("disabled", enforced, false);
+  }
+  if (opts.precomputedAudit) {
+    return applyPrecomputedVulnologyAuditToConfirm(opts.precomputedAudit, evidence, gate, strategy);
+  }
+  const rows = [
+    ...(Array.isArray(evidence.facts) ? (evidence.facts as Record<string, unknown>[]) : []),
+    ...evidence.review,
+    ...evidence.test,
+  ];
+  const audit = await evaluateVulnologyGate(finding, rows, {
+    ...opts,
+    qualifiedFactIds: opts.qualifiedFactIds ?? gate.used_fact_ids,
+  });
+  return applyPrecomputedVulnologyAuditToConfirm(audit, evidence, gate, strategy);
 }

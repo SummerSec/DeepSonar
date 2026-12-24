@@ -221,6 +221,10 @@ Web 将选中的首日零点和末日次日零点分别按浏览器本地时区�
 
 界面仅对 `findings:write` 展示「以无定论结束」，原因必填并二次确认，409 刷新后由人重决；Finding 或版本变化清除旧草稿、待确认请求与幂等号。收口不重排 Hub 或重置时钟，后续执行沿受治理人工/修复准入路径。回归接入 `ci:integration:verify-eligibility` 与 `ci:unit:web-facts`。
 
+### 人工覆盖形式化验证硬门（#1809）
+
+`POST /findings/:id/vulnology/override` 要求 `findings:write` 与项目隔离，请求体复用严格共享契约 [VulnologyOverrideBody](../../packages/shared-types/src/vulnology.ts)（`reason` 必填且非空，可选 `subject_revision` 做乐观修订核对，不匹配返回 `409 VULNOLOGY_OVERRIDE_REVISION_MISMATCH`）。服务端在 Canvas → Finding 锁序内写入 `verification_state.vulnology_override` 与当前 `verification_state.vulnology.override` 并清零 `blocking`，同事务写入不可变审计 `finding.vulnology.override`（包含操作人、原因、时间、修订版与原状态）；该操作绝不将 `formal_verified` 改为 `true`，不改写 `verify_status`，也不修改历史 `finding_verification_rounds`。Web 详情在 `blocking` 或 `would_block` 状态下提供带原因必填与二次确认的覆盖入口，并在取消确认时保留用户输入。
+
 ### Finding 重复候选与重复处置（#1206）
 
 Finding 记录保持不可变历史真相：重复仅体现在查询与计数口径，不合并记录、不改写 `emit_finding` 冲突语义，也不把 `fingerprint` 升为跨任务问题身份。
