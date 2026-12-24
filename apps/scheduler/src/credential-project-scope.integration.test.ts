@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
+import { defaultDshPiAiSettings } from "@deepsonar/runtime-sandbox";
 
 type ScopeHttpMethod = "GET" | "POST" | "PATCH";
 type InjectResponse = { statusCode: number; payload: string };
@@ -273,7 +274,15 @@ if (!testDatabaseUrl) {
             credential_provider: 'anthropic',
           } as never)})`;
 
-        const patch = await inject("PATCH", `/credentials/${credId}`, { agent_cli: "dsh" }, adminHeaders);
+        const patch = await inject("PATCH", `/credentials/${credId}`, {
+          agent_cli: "dsh",
+          settings_config: defaultDshPiAiSettings({
+            route: "anthropic",
+            protocol: "anthropic-messages",
+            baseURL: "http://127.0.0.1/v1",
+            model: "claude-sonnet-4-5",
+          }),
+        }, adminHeaders);
         assert.equal(patch.statusCode, 409, patch.payload);
         const body = JSON.parse(patch.payload) as Record<string, unknown>;
         assert.equal(body.error_code, "CREDENTIAL_IN_USE_BY_RUNNING_JOBS");
