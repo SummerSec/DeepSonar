@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -24,9 +24,10 @@ if (!testDatabaseUrl) {
     const blobDir = await mkdtemp(path.join(os.tmpdir(), "deepsonar-canvas-convergence-120-"));
     process.env.BLOB_DIR = blobDir;
 
-    const [{ migrate, sql }, { ingestEvent, ingestEventBundle, finalizeJob }, executor, dispatcher] = await Promise.all([
+    const [{ migrate, sql }, { ingestEvent, ingestEventBundle, finalizeJob }, { buildReportInput }, executor, dispatcher] = await Promise.all([
       import("./db.js"),
       import("./core.js"),
+      import("./report.js"),
       import("./executor-real.js"),
       import("./dispatcher.js"),
     ]);
@@ -133,15 +134,26 @@ if (!testDatabaseUrl) {
       // This is a real pending Task Report, not a test-only lifecycle row. It
       // remains gated while Hub is still running, then becomes dispatchable
       // after Hub done persists and the root is analysis_complete.
+      const frozenReportInput = await buildReportInput(canvasId, sql);
+      const reportInputJson = JSON.stringify(frozenReportInput, null, 2);
+      const reportInputSha = createHash("sha256").update(reportInputJson, "utf8").digest("hex");
+      const reportInputUri = path.posix.join("reports", canvasId, "v1", "report-input.json");
       await sql`
         INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, payload_json)
         VALUES (
           ${reportJobId}, ${projectId}, ${canvasId}, 'report', 'pending',
-          ${sql.json(reportSnapshot)}, ${sql.json({ kind: 'task_report', scheduling_purpose: 'report' })}
+          ${sql.json(reportSnapshot)}, ${sql.json({
+            kind: "task_report",
+            scheduling_purpose: "report",
+            report_version: 1,
+            report_input_uri: reportInputUri,
+            report_input_sha256: reportInputSha,
+            report_input_json: reportInputJson,
+          })}
         )`;
       await sql`
         INSERT INTO task_reports (canvas_id, project_id, version, report_job_id, status, input_uri, input_sha256)
-        VALUES (${canvasId}, ${projectId}, 1, ${reportJobId}, 'pending', 'reports/test/v1/report-input.json', ${"0".repeat(64)})`;
+        VALUES (${canvasId}, ${projectId}, 1, ${reportJobId}, 'pending', ${reportInputUri}, ${reportInputSha})`;
       await sql`
         INSERT INTO canvas_nodes (canvas_id, job_id, node_type, title, status, body_json)
         VALUES (${canvasId}, ${reportJobId}, 'report', 'Task Report', 'pending', ${sql.json({ type: 'report' })})`;

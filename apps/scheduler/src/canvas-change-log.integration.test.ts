@@ -118,15 +118,19 @@ if (!testDatabaseUrl) {
       // Reader upper-bound and node projection share one canvas lock.  The
       // writer waits for the reader, then its revision is visible only through
       // a subsequent delta range.
+      let releaseReaderLock: () => void = () => {};
+      const readerLocked = new Promise<void>((resolve) => { releaseReaderLock = resolve; });
       const reader = sql.begin(async (txRaw) => {
         const tx = txRaw as unknown as typeof sql;
         const [upper] = await tx`SELECT change_revision FROM canvases WHERE id = ${canvasId} FOR SHARE`;
+        releaseReaderLock();
         await tx`SELECT pg_sleep(0.1)`;
         const rows = await tx`SELECT id FROM canvas_nodes WHERE canvas_id = ${canvasId}`;
         return { upper: BigInt(String(upper.change_revision)), rows };
-      });
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      const writer = sql`UPDATE canvas_nodes SET title = 'writer update' WHERE id = ${nodeIds[2]}`;
+      }).finally(() => releaseReaderLock());
+      await readerLocked;
+      // nodeIds[2] 可能已在上方竞态中被 moveFromPrimary 迁至 otherCanvasId；使用未迁移的 nodeIds[3]。
+      const writer = sql`UPDATE canvas_nodes SET title = 'writer update' WHERE id = ${nodeIds[3]}`;
       const [{ upper, rows }] = await Promise.all([reader, writer]);
       const [afterWrite] = await sql`SELECT change_revision FROM canvases WHERE id = ${canvasId}`;
       assert.ok(BigInt(String(afterWrite.change_revision)) >= upper);
