@@ -193,8 +193,13 @@ if (!testDatabaseUrl) {
       const [roleAfterDeniedMutation] = await sql`SELECT description FROM agent_roles WHERE id = ${roleId}`;
       assert.equal(roleAfterDeniedMutation.description, "before");
 
-      const rejectedImagePut = await inject("PUT", `/projects/${ownProjectId}/role-configs/${roleId}`, {
+      // #757：项目 RoleConfig 不再接受 agent_cli / model，必须被 schema 严格拒绝。
+      const rejectedCliPut = await inject("PUT", `/projects/${ownProjectId}/role-configs/${roleId}`, {
         agent_cli: "pi",
+      });
+      assert.equal(rejectedCliPut.statusCode, 400, rejectedCliPut.payload);
+
+      const rejectedImagePut = await inject("PUT", `/projects/${ownProjectId}/role-configs/${roleId}`, {
         runtime_image_key: "deepsonar-chrome-audit",
       });
       assert.equal(rejectedImagePut.statusCode, 400, rejectedImagePut.payload);
@@ -210,7 +215,7 @@ if (!testDatabaseUrl) {
       assert.match(JSON.parse(rejectedImagePatch.payload).error, /不接受 runtime_image_key/);
 
       const ownPut = await inject("PUT", `/projects/${ownProjectId}/role-configs/${roleId}`, {
-        agent_cli: "pi",
+        instructions_markdown: "project scoped instructions",
       });
       assert.equal(ownPut.statusCode, 200, ownPut.payload);
       const ownPutView = JSON.parse(ownPut.payload);

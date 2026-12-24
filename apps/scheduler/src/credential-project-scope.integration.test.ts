@@ -140,8 +140,9 @@ if (!testDatabaseUrl) {
       const fixtureRoleConfigIds = new Set<string>([globalRoleConfigId, ownRoleConfigId, otherRoleConfigId]);
       const fixtureBindable = bindable.filter((row) => fixtureRoleConfigIds.has(row.id));
       assert.equal(fixtureBindable.length, 2, "global and own RoleConfigs are visible; other project is hidden");
+      // #690 已移除 RoleConfig 直接绑定 Credential，can_bind 恒为 false；仍校验项目作用域可见性。
       assert.equal(fixtureBindable.find((row) => row.id === globalRoleConfigId)?.can_bind, false);
-      assert.equal(fixtureBindable.find((row) => row.id === ownRoleConfigId)?.can_bind, true);
+      assert.equal(fixtureBindable.find((row) => row.id === ownRoleConfigId)?.can_bind, false);
       assert.equal(bindable.some((row) => row.id === otherRoleConfigId), false);
 
       for (const pathAndPayload of [
@@ -297,9 +298,10 @@ if (!testDatabaseUrl) {
           ${enc.ciphertext}, ${enc.nonce}, ${enc.auth_tag}, 'fp-inuse', 'cret',
           'active', 'pi'
         )`;
+      const runningJobId = randomUUID();
       await sql`
         INSERT INTO jobs (id, project_id, type, status, agent_snapshot_json)
-        VALUES (${randomUUID()}, ${projectId}, 'inuse', 'running', ${sql.json({
+        VALUES (${runningJobId}, ${projectId}, 'inuse', 'running', ${sql.json({
           credential_id: credId,
           agent_cli: 'pi',
           credential_provider: 'anthropic',
@@ -315,30 +317,56 @@ if (!testDatabaseUrl) {
       const body = JSON.parse(patch.payload) as Record<string, unknown>;
       assert.equal(body.error_code, "CREDENTIAL_IN_USE_BY_RUNNING_JOBS");
 
-      const nullPatch = await (app.inject({
+      // #707 + #1554：在跑任务期间解除 agent_cli 绑定同样必须被 409 拦截；任务终态后可切换为共享凭据（agent_cli=null）。
+      const blockedNullPatch = await (app.inject({
         method: "PATCH",
         url: `/credentials/${credId}`,
         payload: { agent_cli: null },
       }) as unknown as Promise<InjectResponse>);
-      assert.equal(nullPatch.statusCode, 400, nullPatch.payload);
-      assert.equal(JSON.parse(nullPatch.payload).error_code, "CREDENTIAL_CLI_REQUIRED");
+      assert.equal(blockedNullPatch.statusCode, 409, blockedNullPatch.payload);
+      assert.equal(JSON.parse(blockedNullPatch.payload).error_code, "CREDENTIAL_IN_USE_BY_RUNNING_JOBS");
 
-      const createMissing = await (app.inject({
+      await sql`UPDATE jobs SET status = 'succeeded', finished_at = now() WHERE id = ${runningJobId}`;
+      const allowedNullPatch = await (app.inject({
+        method: "PATCH",
+        url: `/credentials/${credId}`,
+        payload: { agent_cli: null },
+      }) as unknown as Promise<InjectResponse>);
+      assert.equal(allowedNullPatch.statusCode, 200, allowedNullPatch.payload);
+      assert.equal(JSON.parse(allowedNullPatch.payload).agent_cli, null);
+
+      // #1554：未指定 agent_cli 时默认创建 CLI 无关共享凭据（agent_cli=null）；统一网关显式限定单一 CLI 则拒绝。
+      const createShared = await (app.inject({
         method: "POST",
         url: "/credentials",
         payload: {
-          name: "missing-cli",
+          name: "shared-default-cli",
           kind: "llm_provider",
           provider: "anthropic",
-          secret: "secret-missing-cli",
+          secret: "secret-shared-cli",
         },
       }) as unknown as Promise<InjectResponse>);
-      assert.equal(createMissing.statusCode, 400, createMissing.payload);
-      assert.equal(JSON.parse(createMissing.payload).error_code, "CREDENTIAL_CLI_REQUIRED");
+      assert.equal(createShared.statusCode, 201, createShared.payload);
+      assert.equal(JSON.parse(createShared.payload).agent_cli, null);
+
+      const gatewayPinned = await (app.inject({
+        method: "POST",
+        url: "/credentials",
+        payload: {
+          name: "gateway-pinned-rejected",
+          kind: "llm_provider",
+          provider: "gateway",
+          agent_cli: "pi",
+          secret: "secret-gateway-pinned",
+          metadata: { base_url: "http://127.0.0.1/v1" },
+        },
+      }) as unknown as Promise<InjectResponse>);
+      assert.equal(gatewayPinned.statusCode, 400, gatewayPinned.payload);
+      assert.equal(JSON.parse(gatewayPinned.payload).error_code, "CREDENTIAL_CLI_INCOMPATIBLE");
     } finally {
       if (closeApp) await closeApp().catch(() => undefined);
       if (endSql) await endSql().catch(() => undefined);
-      if (databaseCreated) await admin.unsafe(`DROP DATABASE IF EXISTS "${databaseName}"`).catch(() => undefined);
+      if (databaseCreated) await admin.unsafe(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`).catch(() => undefined);
       await admin.end({ timeout: 5 }).catch(() => undefined);
     }
   });
