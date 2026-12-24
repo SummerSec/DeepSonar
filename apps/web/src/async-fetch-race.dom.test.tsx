@@ -3,7 +3,7 @@ import { registerHooks } from "node:module";
 import test from "node:test";
 import { act, createElement } from "react";
 import { JSDOM } from "jsdom";
-import { api, type CanvasNode, type FactDetail, type JobDetail, type JobSummary, type Project } from "./api";
+import { api, type CanvasNode, type FactDetail, type JobDetail, type JobSummary, type Project, type RuntimeImagePullTask } from "./api";
 
 function installDom(url = "http://127.0.0.1/projects/proj-a/tasks") {
   const dom = new JSDOM("<!doctype html><div id='root'></div>", {
@@ -448,6 +448,164 @@ test("ProjectLayout aborts stale api.projects request when switching projectId",
     await act(async () => {
       root.unmount();
     });
+    Object.assign(api, origApi);
+    env.restore();
+  }
+});
+
+test("RuntimeImagesPage interval cleanup does not abort project-switch pullStatus request and ignores stale poll", async () => {
+  const env = installDom("http://127.0.0.1/projects/proj-a/images");
+  const { createRoot } = await import("react-dom/client");
+  const { MemoryRouter, Route, Routes, useNavigate } = await import("react-router-dom");
+  const { AuthProvider } = await import("./auth");
+  const { ConfirmDialogProvider } = await import("./components/ConfirmDialog");
+  const { RuntimeImagesPage } = await import("./pages/RuntimeImagesPage");
+
+  const origApi = { ...api };
+  const origWinSetInterval = env.dom.window.setInterval;
+  const origWinClearInterval = env.dom.window.clearInterval;
+  const origGlobalSetInterval = globalThis.setInterval;
+  const origGlobalClearInterval = globalThis.clearInterval;
+
+  const intervals = new Map<number, { fn: () => void; ms: number }>();
+  let nextTimerId = 1;
+  const fakeSetInterval = ((fn: () => void, ms?: number) => {
+    const id = nextTimerId++;
+    intervals.set(id, { fn, ms: ms ?? 0 });
+    return id as unknown as ReturnType<typeof setInterval>;
+  }) as typeof setInterval;
+  const fakeClearInterval = ((id: ReturnType<typeof setInterval>) => {
+    intervals.delete(id as unknown as number);
+  }) as typeof clearInterval;
+
+  env.dom.window.setInterval = fakeSetInterval as unknown as typeof env.dom.window.setInterval;
+  env.dom.window.clearInterval = fakeClearInterval as unknown as typeof env.dom.window.clearInterval;
+  globalThis.setInterval = fakeSetInterval;
+  globalThis.clearInterval = fakeClearInterval;
+
+  const pullCalls: Array<{ signal?: AbortSignal; d: ReturnType<typeof deferred<RuntimeImagePullTask>> }> = [];
+  const makePullTask = (taskId: string, status: RuntimeImagePullTask["status"], completed: number, total: number): RuntimeImagePullTask => ({
+    task_id: taskId,
+    purpose: "admin_bulk",
+    status,
+    started_at: "2026-12-24T00:00:00.000Z",
+    finished_at: status === "succeeded" ? "2026-12-24T00:01:00.000Z" : null,
+    total,
+    completed,
+    succeeded: completed,
+    failed: 0,
+    items: [],
+  });
+
+  Object.assign(api, {
+    authStatus: async () => ({
+      auth_required: false,
+      has_users: true,
+      bootstrap_available: false,
+      default_admin_credentials_active: false,
+      session_ttl_days: 7,
+    }),
+    authMe: async () => ({
+      auth_required: false,
+      authenticated: true,
+      user: null,
+      actor: { type: "internal", name: "admin", role: "admin", scopes: ["admin"] },
+    }),
+    credentials: async () => [],
+    runtimeImages: async () => [],
+    runtimeImagesPullStatus: (signal?: AbortSignal) => {
+      const d = deferred<RuntimeImagePullTask>();
+      pullCalls.push({ signal, d });
+      return d.promise;
+    },
+  });
+
+  let navigateTo!: (to: string) => void;
+  function NavHarness() {
+    navigateTo = useNavigate();
+    return createElement(RuntimeImagesPage, { embedded: true });
+  }
+
+  const root = createRoot(env.dom.window.document.getElementById("root")!);
+  const flush = async () => { await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); };
+  const fire2sPoll = async () => {
+    await act(async () => {
+      for (const entry of [...intervals.values()]) {
+        if (entry.ms === 2000) entry.fn();
+      }
+    });
+  };
+
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          MemoryRouter,
+          { initialEntries: ["/projects/proj-a/images"] },
+          createElement(
+            AuthProvider,
+            null,
+            createElement(
+              ConfirmDialogProvider,
+              null,
+              createElement(Routes, null, createElement(Route, { path: "/projects/:projectId/images", element: createElement(NavHarness) })),
+            ),
+          ),
+        ),
+      );
+    });
+    await flush();
+    assert.equal(pullCalls.length, 1);
+
+    // 首次返回 running，激活 2s 轮询定时器
+    await act(async () => {
+      pullCalls[0]!.d.resolve(makePullTask("task-a", "running", 1, 3));
+      await Promise.resolve();
+    });
+    await flush();
+
+    // 触发第 1 次 2s 轮询（保持在途），再触发第 2 次 2s 轮询
+    await fire2sPoll();
+    assert.equal(pullCalls.length, 2);
+    assert.equal(pullCalls[1]!.signal?.aborted, false);
+
+    await fire2sPoll();
+    assert.equal(pullCalls.length, 3);
+    assert.equal(pullCalls[1]!.signal?.aborted, true, "新轮询开始时必须中止旧 2s 轮询请求");
+
+    // 切换到 proj-b：L432 发起 proj-b 新请求，同时中止 proj-a 轮询请求；
+    // 即使 proj-a 的轮询 effect 随后因状态变化清理，也绝不得误中止 proj-b 的新请求。
+    await act(async () => {
+      navigateTo("/projects/proj-b/images");
+    });
+    await flush();
+    assert.equal(pullCalls.length, 4);
+    assert.equal(pullCalls[2]!.signal?.aborted, true, "切换项目时必须中止旧项目的轮询请求");
+    assert.equal(pullCalls[3]!.signal?.aborted, false, "轮询 effect 清理绝不得误中止新项目的首屏 pullStatus 请求");
+
+    // proj-b 请求完成后返回 idle，旧 proj-a 迟到响应绝不能回写 running
+    await act(async () => {
+      pullCalls[3]!.d.resolve(makePullTask("task-b", "idle", 0, 0));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      pullCalls[1]!.d.resolve(makePullTask("task-a-stale", "running", 1, 3));
+      await Promise.resolve();
+    });
+    await flush();
+    assert.equal(
+      [...intervals.values()].some((entry) => entry.ms === 2000),
+      false,
+      "迟到的 running 轮询不得重新把 idle 状态回写为 running",
+    );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    env.dom.window.setInterval = origWinSetInterval;
+    env.dom.window.clearInterval = origWinClearInterval;
+    globalThis.setInterval = origGlobalSetInterval;
+    globalThis.clearInterval = origGlobalClearInterval;
     Object.assign(api, origApi);
     env.restore();
   }

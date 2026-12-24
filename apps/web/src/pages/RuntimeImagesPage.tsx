@@ -416,7 +416,7 @@ export function RuntimeImagesPage() {
     retryingProjectBinds.current.clear();
     setPendingBindEpoch(0);
   }, [projectId]);
-  const pollPullStatus = (prefixError: boolean) => {
+  const pollPullStatus = (prefixError: boolean): AbortController => {
     pullStatusController.current?.abort();
     const controller = new AbortController();
     pullStatusController.current = controller;
@@ -428,12 +428,14 @@ export function RuntimeImagesPage() {
       const msg = cause instanceof Error ? cause.message : String(cause);
       setError(prefixError ? (cause instanceof Error ? `获取拉取状态失败：${msg}` : "获取拉取状态失败") : msg);
     });
+    return controller;
   };
   useEffect(() => { pollPullStatus(true); return () => { ++pullStatusRequestGeneration.current; pullStatusController.current?.abort(); }; }, [projectId]);
   useEffect(() => {
     if (!shouldKeepPollingPullStatus(pullStatus?.status, pendingProjectBinds.current.size)) return;
-    const timer = window.setInterval(() => pollPullStatus(false), 2_000);
-    return () => { window.clearInterval(timer); ++pullStatusRequestGeneration.current; pullStatusController.current?.abort(); };
+    let intervalController: AbortController | null = null;
+    const timer = window.setInterval(() => { intervalController = pollPullStatus(false); }, 2_000);
+    return () => { window.clearInterval(timer); if (intervalController && pullStatusController.current === intervalController) { ++pullStatusRequestGeneration.current; intervalController.abort(); } };
   }, [pullStatus?.status, pendingBindEpoch]);
   useEffect(() => {
     const prev = previousPullRef.current;
