@@ -167,11 +167,13 @@ test("prepareHubResumeContext imports clean Pi evidence session natively and deg
 
     const workerBId = "99999999-9999-4999-8999-999999999999";
     const otherHubId = "88888888-8888-4888-8888-888888888888";
+    const observedJobSql: string[] = [];
     const observedMessageSql: Array<{ sqlText: string; values: unknown[] }> = [];
     const makeFakeDb = (targetSourceId: string, cli: "pi" | "dsh", summary: string | null) =>
       ((strings: TemplateStringsArray, ...values: unknown[]) => {
         const text = strings.join("?");
         if (text.includes("FROM jobs j")) {
+          observedJobSql.push(text);
           return Promise.resolve([{
             id: targetSourceId,
             status: "succeeded",
@@ -265,6 +267,17 @@ test("prepareHubResumeContext imports clean Pi evidence session natively and deg
     assert.match(omDegraded.continuationInput, /OM 轮次摘要/);
     assert.doesNotMatch(omDegraded.continuationInput, /LEAK_WORKER_B/);
     assert.doesNotMatch(omDegraded.continuationInput, /LEAK_OTHER_HUB/);
+
+    // 回归 #1800：显式续接查询绝不得引用不存在的 jobs.summary，必须经 canvas_nodes 读取 body_json->>'summary'
+    assert.ok(observedJobSql.length >= 3);
+    for (const query of observedJobSql) {
+      assert.doesNotMatch(query, /\bj\.summary\b/i, "不得查询不存在的 j.summary 列");
+    }
+    const prepareJobQueries = observedJobSql.slice(1);
+    for (const query of prepareJobQueries) {
+      assert.match(query, /LEFT JOIN LATERAL[\s\S]*SELECT body_json FROM canvas_nodes/i);
+      assert.match(query, /COALESCE\(n\.body_json->>'summary',\s*''\)\s+AS\s+summary/i);
+    }
   } finally {
     await wipe(sourceHubId);
     await wipe(omHubId);
@@ -327,10 +340,12 @@ test("A-T3: auto Hub session reuse covers regular same-canvas rounds with canvas
     });
     await writer.finalize();
 
+    const observedAutoJobSql: string[] = [];
     const makeAutoDb = (sourceModel: string | null) =>
       ((strings: TemplateStringsArray) => {
         const text = strings.join("?");
         if (text.includes("FROM jobs j")) {
+          observedAutoJobSql.push(text);
           return Promise.resolve([
             {
               id: prevHubId,
@@ -386,6 +401,14 @@ test("A-T3: auto Hub session reuse covers regular same-canvas rounds with canvas
       managedSecrets: [],
     });
     assert.equal(firstRound, null);
+
+    // 回归 #1800：same_canvas_auto 查询绝不得引用 j.summary，必须经 canvas_nodes 读取摘要
+    assert.ok(observedAutoJobSql.length >= 2);
+    for (const query of observedAutoJobSql) {
+      assert.doesNotMatch(query, /\bj\.summary\b/i, "自动续接查询不得引用不存在的 j.summary 列");
+      assert.match(query, /LEFT JOIN LATERAL[\s\S]*SELECT body_json FROM canvas_nodes/i);
+      assert.match(query, /COALESCE\(n\.body_json->>'summary',\s*''\)\s+AS\s+summary/i);
+    }
   } finally {
     await wipe(prevHubId);
   }
