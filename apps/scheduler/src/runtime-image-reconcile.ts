@@ -33,7 +33,7 @@ const PROTECTED_JOB_STATUSES = [
   "orphan",
 ] as const;
 
-export type RuntimeImageReconcileNeedReason = "latest" | "job_frozen" | "project_pin";
+export type RuntimeImageReconcileNeedReason = "latest" | "job_frozen";
 
 export interface RuntimeImageReconcileNeed {
   image_key: string;
@@ -72,9 +72,10 @@ export interface RuntimeImageReconcileResult {
   repair_task: RuntimeImagePullTask | null;
 }
 
-async function loadNeededRuntimeImageRefs(): Promise<RuntimeImageReconcileNeed[]> {
-  const [latestRows, jobRows, pinRows] = await Promise.all([
-    sql<Array<{
+export async function loadNeededRuntimeImageRefs(db: typeof sql = sql): Promise<RuntimeImageReconcileNeed[]> {
+  // #691（Schema v55）已删除 project_runtime_images.selected_version_id，仅对账最新受信任镜像与受保护 Job 冻结快照。
+  const [latestRows, jobRows] = await Promise.all([
+    db<Array<{
       image_key: string;
       version_id: string;
       image_ref: string | null;
@@ -89,7 +90,7 @@ async function loadNeededRuntimeImageRefs(): Promise<RuntimeImageReconcileNeed[]
         AND v.trust_status = 'trusted'
         AND v.digest IS NOT NULL
       ORDER BY i.image_key, v.promoted_at DESC NULLS LAST, v.created_at DESC`,
-    sql<Array<{
+    db<Array<{
       image_key: string | null;
       version_id: string | null;
       image_ref: string | null;
@@ -103,18 +104,6 @@ async function loadNeededRuntimeImageRefs(): Promise<RuntimeImageReconcileNeed[]
       FROM jobs
       WHERE status = ANY(${[...PROTECTED_JOB_STATUSES]})
         AND agent_snapshot_json #>> '{runtime_image,image_ref}' IS NOT NULL`,
-    sql<Array<{
-      image_key: string;
-      version_id: string;
-      image_ref: string | null;
-      resolved_ref: string | null;
-      digest: string | null;
-    }>>`
-      SELECT i.image_key, v.id AS version_id, v.image_ref, v.resolved_ref, v.digest
-      FROM project_runtime_images p
-      JOIN runtime_images i ON i.id = p.runtime_image_id
-      JOIN runtime_image_versions v ON v.id = p.selected_version_id
-      WHERE p.selected_version_id IS NOT NULL AND v.digest IS NOT NULL`,
   ]);
 
   const byDigest = new Map<string, RuntimeImageReconcileNeed>();
@@ -145,12 +134,6 @@ async function loadNeededRuntimeImageRefs(): Promise<RuntimeImageReconcileNeed[]
     const digest = (row.digest || immutableDigest(ref) || "").trim();
     if (!row.image_key || !ref || !digest) continue;
     upsert(row.image_key, ref, digest.startsWith("sha256:") ? digest : `sha256:${digest}`, row.version_id, "latest");
-  }
-  for (const row of pinRows) {
-    const ref = (row.resolved_ref || row.image_ref || "").trim();
-    const digest = (row.digest || immutableDigest(ref) || "").trim();
-    if (!row.image_key || !ref || !digest) continue;
-    upsert(row.image_key, ref, digest.startsWith("sha256:") ? digest : `sha256:${digest}`, row.version_id, "project_pin");
   }
   for (const row of jobRows) {
     const ref = (row.image_ref || "").trim();
