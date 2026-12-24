@@ -168,7 +168,7 @@ export function observeRuntimeProcesses(
         async write(data) {
           try { await exec.write(data); }
           catch (error) {
-            if (runtimeProcessFailure(error)) await exec.kill("transport_cleanup").catch(() => {});
+            if (runtimeProcessFailure(error)) await exec.kill("transport_cleanup").catch(() => { /* best-effort: process may already be terminated during write failure cleanup */ });
             await terminal();
             throw error;
           }
@@ -178,9 +178,9 @@ export function observeRuntimeProcesses(
         ...(exec.resize ? { resize: (cols: number, rows: number) => exec.resize!(cols, rows) } : {}),
         async *[Symbol.asyncIterator]() {
           try { yield* exec; }
-          catch (error) { await exec.kill("transport_cleanup").catch(() => {}); throw error; }
+          catch (error) { await exec.kill("transport_cleanup").catch(() => { /* best-effort: process may already be terminated during iterator error cleanup */ }); throw error; }
           finally {
-            if (exec.getTerminationDiagnostic) await exec.kill("transport_cleanup").catch(() => {});
+            if (exec.getTerminationDiagnostic) await exec.kill("transport_cleanup").catch(() => { /* best-effort: process may already be terminated on stream finalize */ });
             await terminal();
           }
         },

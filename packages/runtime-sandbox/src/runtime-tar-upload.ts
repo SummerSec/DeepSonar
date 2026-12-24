@@ -528,7 +528,7 @@ async function runTarViaRuntimeHostBase64(
   try {
     await consumeOutput;
   } catch (consumeError) {
-    await proc.kill().catch(() => {});
+    await proc.kill().catch(() => { /* best-effort: upload process may already have exited before cleanup kill */ });
     throw writeError ?? consumeError;
   }
 
@@ -536,7 +536,7 @@ async function runTarViaRuntimeHostBase64(
     if (exitReceived && exitCode !== 0) {
       return { exitCode, stdout, stderr };
     }
-    await proc.kill().catch(() => {});
+    await proc.kill().catch(() => { /* best-effort: upload process may already have exited after write failure */ });
     throw writeError;
   }
   return { exitCode, stdout, stderr };
