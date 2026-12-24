@@ -84,7 +84,7 @@
 | 文档 | 已有能力和缺口 |
 | --- | --- |
 | [三大 100× 性能与可靠性优化提案](PERFORMANCE_AND_RELIABILITY_100X_PROPOSAL.md) | **部分落地（`v0.9.0` 已合入首轮 6 项工程 PR，`v0.9.1` 续落 4 项目标 C 扫雷与门禁清库 PR，线上与真实模型收益待独立实测）**。已完成目标 B 启动加速与纯净预热池（`#1791`）、CAS 只读卷/内存 tar 原语/镜像分层（`#1797`）、目标 A 数据面批处理与 Schema 101 索引（`#1795`）、控制面收敛与稳定前缀（`#1796`）、目标 C 结构性守卫（`#1794`）、`#1790` 跨任务复用闭环（`#1793`），以及 `v0.9.1` 的 `#1800` 热修与双层全仓 SQL 门禁（`#1803`）、高风险 SQL 路径真 PG 覆盖与强类型/JSONB 工具收敛（`#1802`）、生产空 `catch` 清理/AST 守卫与前端零 `.json() as`/竞态防护（`#1804`）及 `ci-test-hook` 豁免清零（`#1801`）；其余 Phase 2 演进项（托管 PoC Verifier、CAS 卷运行期 GC 接线、单源契约生成、全量类型化 SQL、前端 TanStack Query 化等）与生产/真实模型收益均保持 `unknown` 待实测。 |
-| [意图·契约·前沿通用审计内核提案](INTENT_CONTRACT_FRONTIER_PROPOSAL.md) | **待架构评审（提案，未实现）**。建议把宽泛的人类意图编译为可确认的 Task Contract，用域无关的内核（Entity/Scope/Frontier/Evidence/Gate）驱动各类 Domain Pack（web-bounty、source-audit 等），并以机器闸门约束 confirmed 与可提交性；现状观测与分阶段验收见正文。 |
+| [从任务原文到可验收的任务契约](INTENT_CONTRACT_FRONTIER_PROPOSAL.md) | **待架构评审（提案，未实现）**。快速启动和完整创建页共用可编辑的契约摘要，只补缺项。沿用现有授权与冻结快照，分开说明停止原因、验收结果和独立审批。 |
 | [共享资产分类与按需获取提案](SHARED_ASSET_CLASSIFICATION_PROPOSAL.md) | **工程主路径已拆段落地，独立质量与生产边界未实测**。阶段 A–D 工程实现与隔离 CI 实证已随 `#1723` / `#1727–#1734` / `#1736–#1739` 落地（原总稿 `#1675` 已关闭），现行行为见[共享资产专题](SHARED_ASSET_BLOB_STORE.md)与 [ADR 0033](architecture/adr/0033-shared-asset-on-demand-delivery.md)；独立人工标注留出集、生产 `BLOB_STORE=s3`、多节点生产 Kubernetes 与真实模型收益仍未实测。 |
 | [Canvas 过程真相](TODO_CANVAS_PROCESS_TRUTH.md) | 广播与可见投影已落地；全图服务端权威布局（#148）暂缓。 |
 | [设备接入](DEVICE_ACCESS.md) | Broker 租约、多 rig 与任务级冻结已落地；真机及 Phase 2 设备范围按专题分别验收。 |
