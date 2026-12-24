@@ -67,7 +67,7 @@
 | 项目列表日期筛选 | FR-WEB-005，[时间口径](09-interface-specs.md#项目列表日期筛选1747) | 任务按创建、报告按生成、风险按首次发现时间查询。 |
 | 任务报告 | FR-RPT-001；08 / 09；[报告读者口径](09-interface-specs.md#任务总报告的读者口径125012512026-11-24) | 报告基于冻结输入（单项 `finding_report` 默认走免 LLM 沙箱确定性直出快速路径，#1796）；可信结果与审计投影全部在不可信正文之前。 |
 | 项目目标自动补位与交付摘要 | FR-TASK-009；08 / 09；[ADR 0034](adr/0034-project-goal-autodispatch.md)、[专题文档](../DELIVERY_AUTOMATION.md) | 零手工规则的单项目目标驱动自动补位（10 态槽位、`goal_dispatcher` 受治理控制面、项目目标条与内联任务数量）及 Phase 2 只读基线核对摘要；旧手工规则整套退役。 |
-| 工程验收、风险与发布 | 11 / 12；[仓库规则](../../AGENTS.md)、[发布证据](../RELEASE_RUNTIME_IMAGES.md)、[CI 成本](../CI_COST_ACCEPTANCE_992.md) | 最终 SHA 的工程检查、独立质量、实机和发行分别留证。 |
+| 工程验收、风险与发布 | 11 / 12；[仓库规则](../../AGENTS.md)、[发布证据](../RELEASE_RUNTIME_IMAGES.md)、[CI 成本](../CI_COST_ACCEPTANCE_992.md) | 最终 SHA 的工程检查（含双层全仓 SQL 门禁、生产空 `catch` 守卫、前端响应校验与清零后的 `ci-test-hook` 棘轮，#1801–#1804）、独立质量、实机和发行分别留证。 |
 
 ## 3. 状态与编号
 
