@@ -168,7 +168,7 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
   },
   emit_finding: {
     summary: "Emit a finding proposal",
-    description: "Submit a finding proposal to the current Job canvas. Before emitting, check project-scoped existing findings (including prior canvases and refuted/rejected_fp records) via graph_query(kind='findings', scope='project', query=..., location=...). On acceptance, the response includes finding_id and non-blocking duplicate_candidates hints from the current project. Composite findings may optionally pass derived_from_finding_ids (1-8 unique UUIDs within the current canvas or frozen compose seeds); source findings stay immutable and the new composite finding enters independent Fact-first Verify.",
+    description: "Submit a finding proposal to the current Job canvas. Before emitting, check project-scoped existing findings (including prior canvases and refuted/rejected_fp records) via graph_query(kind='findings', scope='project', query=..., location=...). security.vulnerability candidates must include at least one locatable empirical evidence reference (evidence_refs, linked handles, or deterministic_poc) and ground severity_rationale/confirm impact in observed_impact rather than unverified potential_impact; correctable rejections return RepairFeedback without ending the Job. On acceptance, the response includes finding_id and non-blocking duplicate_candidates hints from the current project. Composite findings may optionally pass derived_from_finding_ids (1-8 unique UUIDs within the current canvas or frozen compose seeds); source findings stay immutable and the new composite finding enters independent Fact-first Verify.",
     readOnly: false,
     eventType: "finding",
   },

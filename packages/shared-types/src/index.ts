@@ -28,6 +28,8 @@ export * from "./vulnology.js";
 import { VulnologyEvidenceRequest } from "./vulnology.js";
 export * from "./verification-control-check.js";
 import { VerificationControlCheck } from "./verification-control-check.js";
+export * from "./deterministic-poc.js";
+import { DeterministicPocSpec } from "./deterministic-poc.js";
 import { CandidateOutcomeClaim } from "./task-outcome.js";
 export * from "./task-outcome.js";
 import { ACTIVE_KNOWLEDGE_OPERATION_IDS, KnowledgeControlPayloadSchemas, KNOWLEDGE_OPERATION_IDS, KnowledgeMutationPayload, TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "./project-knowledge.js";
@@ -509,12 +511,19 @@ export function parseDeclaredQuantities(value: unknown): QuantityAnchor[] {
 
 const optionalQuantities = QuantityAnchors.optional();
 
-/** Impact semantics for security findings (#590). */
+/** Impact semantics for security findings (#590 + P4 observed/potential split). */
 export const FindingImpact = z
   .object({
     attacker_entry: z.string().max(2000).regex(/\S/).optional(),
     victim_resource: z.string().max(2000).regex(/\S/).optional(),
+    /** 兼容承重描述字段；若同时提供 observed_impact，确认门与定级仅采信已实证影响。 */
     impact_flow: z.string().max(8000).regex(/\S/).optional(),
+    /** 本轮实证已观测到的真实影响（唯一可用于定级与确认门的影响依据）。 */
+    observed_impact: z.string().max(8000).regex(/\S/).optional(),
+    /** 潜在或需额外前置条件才成立的未验证影响（仅供补充上下文，绝不冒充已实证结果或抬高定级）。 */
+    potential_impact: z.string().max(8000).regex(/\S/).optional(),
+    /** 定级依据说明：必须基于 observed_impact / 已核实证据，不得把未验证 potential_impact 冒充为已发生结果。 */
+    severity_rationale: z.string().max(4000).regex(/\S/).optional(),
     preconditions: z.array(nonEmptyText(500)).max(32).optional(),
     known_issue_refs: z.array(nonEmptyText(300)).max(32).optional(),
     impact_waiver: z.string().max(2000).regex(/\S/).optional(),
@@ -536,6 +545,7 @@ export const FindingPayload = z
     rule_id: z.string().max(200).regex(/\S/).optional(), // SARIF ruleId
     quantities: optionalQuantities,
     impact: FindingImpact.optional(),
+    deterministic_poc: DeterministicPocSpec.optional(),
     outcome_claim: CandidateOutcomeClaim.optional(),
     vulnology: VulnologyEvidenceRequest.optional(),
     derived_from_finding_ids: DerivedFromFindingIds.optional(),
@@ -565,6 +575,7 @@ export const EmitFindingDirectPayload = z
     rule_id: z.string().max(200).regex(/\S/).optional(),
     quantities: optionalQuantities,
     impact: FindingImpact.optional(),
+    deterministic_poc: DeterministicPocSpec.optional(),
     outcome_claim: CandidateOutcomeClaim.optional(),
     vulnology: VulnologyEvidenceRequest.optional(),
     derived_from_finding_ids: DerivedFromFindingIds.optional(),
@@ -586,6 +597,7 @@ export const EmitFindingPayload = z
     rule_id: z.string().max(200).regex(/\S/).optional(),
     quantities: optionalQuantities,
     impact: FindingImpact.optional(),
+    deterministic_poc: DeterministicPocSpec.optional(),
     outcome_claim: CandidateOutcomeClaim.optional(),
     vulnology: VulnologyEvidenceRequest.optional(),
     derived_from_finding_ids: DerivedFromFindingIds.optional(),

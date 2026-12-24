@@ -11,10 +11,13 @@ export function fakeFindingPayload(overrides?: {
     summary: overrides?.summary ?? "用户输入未经参数化处理直接拼入 SQL 查询语句，攻击者可构造恶意参数改变查询语义并读取未授权数据。",
     profile: "security.vulnerability",
     rule_id: "fake-sqli-001",
+    evidence_refs: ["fake://evidence/origin/sqli-demo.http"],
     impact: {
       attacker_entry: "演示请求中的未受信任查询参数",
       victim_resource: "演示数据库中的其他租户记录",
       impact_flow: "演示输入经未参数化查询改变 SQL 语义，返回其他租户记录；仅用于 fake 状态机联调。",
+      observed_impact: "演示输入经未参数化查询改变 SQL 语义，返回其他租户记录；仅用于 fake 状态机联调。",
+      severity_rationale: "基于本轮演示观测到的跨租户记录读取结果定级，不计入未验证的潜在假设。",
     },
     raw: { source: "fake-agent", v: 1 },
   };
