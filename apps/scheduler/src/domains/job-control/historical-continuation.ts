@@ -2,6 +2,8 @@ import { recordDurableSystemAudit } from "../../audit.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { sql } from "../../db.js";
+import { asSqlExecutor } from "../../db-types.js";
+import { asJsonRecord, asJsonRecordOrNull } from "../../json-record.js";
 import { DISPATCH_CLAIM_ADVISORY_KEY } from "../../core.js";
 import { lockContinuationBudget } from "./continuation-budget.js";
 import { HumanCheckpointManifest, readCheckpointFile } from "./human-checkpoint-files.js";
@@ -32,7 +34,7 @@ const deny = (code: string): never => { throw new HistoricalContinuationBlocked(
 /** Explicit management admission. Every rejection rolls back before a new Job becomes visible. */
 export async function createHistoricalContinuation(sourceId: string, input: z.infer<typeof HistoricalContinuationInput>, actorId = "scheduler") {
   return sql.begin(async raw => {
-    const db = raw as unknown as typeof sql;
+    const db = asSqlExecutor(raw);
     await db`SELECT pg_advisory_xact_lock(hashtext(${DISPATCH_CLAIM_ADVISORY_KEY}))`;
     const [locator] = await db`SELECT canvas_id FROM jobs WHERE id=${sourceId}`;
     if (!locator?.canvas_id) return deny("CONTINUATION_SOURCE_NOT_FOUND");
@@ -48,8 +50,8 @@ export async function createHistoricalContinuation(sourceId: string, input: z.in
     const { rootId, jobIds } = await lockContinuationBudget(db, sourceId);
     const [source] = await db`SELECT * FROM jobs WHERE id=${sourceId} FOR UPDATE`;
     if (source.status !== "failed") return deny("CONTINUATION_SOURCE_NOT_FAILED");
-    const payload = source.payload_json as Record<string, unknown>;
-    const snapshot = source.agent_snapshot_json as Record<string, unknown>;
+    const payload = asJsonRecord(source.payload_json);
+    const snapshot = asJsonRecord(source.agent_snapshot_json);
     // These assignments have their own immutable Job owner and settlement protocol.
     // Reusing their payload under another identity would replay or misattribute downstream work.
     if (["hub_reason", "verify", "verify_finding", "report", "goal_dispatcher"].includes(String(source.type)) || payload.verification_followup
@@ -90,7 +92,7 @@ export async function createHistoricalContinuation(sourceId: string, input: z.in
       WHERE t.job_id=ANY(${jobIds}::uuid[]) AND (t.used_requests<>ledger.count OR t.used_tokens<>ledger.tokens) LIMIT 1`;
     if (missingUsage) return deny("CONTINUATION_BUDGET_EVIDENCE_MISSING");
     const [clock] = await db`SELECT * FROM job_execution_clocks WHERE job_id=${rootId} FOR UPDATE`;
-    const knobs = snapshot.runtime_knobs as Record<string, unknown> | undefined;
+    const knobs = asJsonRecordOrNull(snapshot.runtime_knobs);
     if (!knobs || Number(knobs.timeout_sec) !== Number(source.timeout_sec)
       || Number(clock?.budget_ms) !== Number(source.timeout_sec) * 1000) return deny("CONTINUATION_CLOCK_EVIDENCE_MISSING");
     if (!clock || clock.attempt_id !== latest.id) return deny("CONTINUATION_CLOCK_EVIDENCE_MISSING");
@@ -127,8 +129,8 @@ export async function createHistoricalContinuation(sourceId: string, input: z.in
       delivery_status,acknowledged_at,ack_summary)
       VALUES(${replyId},${source.canvas_id},${humanNode},'job',${nodeId},${targetId},${message.body},
         ${message.delivery_status},${message.acknowledged_at},${message.ack_summary})`;
-    await db`INSERT INTO human_message_attachments(message_id,version_id,filename,workspace_path,content_sha256,bytes)
-      SELECT ${replyId},version_id,filename,replace(workspace_path,${`/inbox/${String(message.id)}/`},${`/inbox/${replyId}/`}),content_sha256,bytes
+    await db`INSERT INTO human_message_attachments(message_id,version_id,source_instance_id,source_project_id,source_version_id,source_version,filename,workspace_path,content_sha256,bytes)
+      SELECT ${replyId},version_id,source_instance_id,source_project_id,source_version_id,source_version,filename,replace(workspace_path,${`/inbox/${String(message.id)}/`},${`/inbox/${replyId}/`}),content_sha256,bytes
       FROM human_message_attachments WHERE message_id=${message.id}`;
     const checkpointDigest = humanSnapshotDigest(manifest.data);
     // execution_deadline_at is an active-time projection. Repair receipts hold absolute hard deadlines.

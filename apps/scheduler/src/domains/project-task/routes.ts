@@ -22,6 +22,7 @@ import {
   resolveAgentSnapshotForJob,
 } from "../../core.js";
 import { sql } from "../../db.js";
+import { asSqlExecutor } from "../../db-types.js";
 import { ControlInputError } from "../../control-input.js";
 import { runner } from "../../runtime.js";
 import { recoverCancelledDerivedJob } from "../job-control/recovery.js";
@@ -334,7 +335,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       const enabled = body.traffic_audit.enabled;
       const allowTlsDecryption = enabled ? (body.traffic_audit.allow_tls_decryption ?? true) : false;
       const project = await sql.begin(async (txRaw) => {
-        const tx = txRaw as unknown as typeof sql;
+        const tx = asSqlExecutor(txRaw);
         const [created] = await tx`
           INSERT INTO projects ${tx({
             name: body.name,
@@ -734,7 +735,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
           if (!interruptedWorker) {
             await maybeTriggerHub(
               // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
-              tx as unknown as typeof sql,
+              asSqlExecutor(tx),
               {
                 id: null,
                 project_id: canvas.project_id as string,
@@ -851,13 +852,13 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       let targetAuthorization: TargetAuthorizationSnapshot | undefined;
       if (objectiveTarget.task_contract !== undefined) {
         const taskContract = normalizeTaskContract(objectiveTarget.task_contract);
-        const rules = await rulesForProject(tx as unknown as typeof sql, String(canvas.project_id));
+        const rules = await rulesForProject(asSqlExecutor(tx), String(canvas.project_id));
         const networkPolicy = objectiveTarget.network_policy && typeof objectiveTarget.network_policy === "object"
           && !Array.isArray(objectiveTarget.network_policy)
           ? objectiveTarget.network_policy as Record<string, unknown>
           : {};
         const preflight = await taskContractPreflight(
-          tx as unknown as typeof sql,
+          asSqlExecutor(tx),
           String(canvas.project_id),
           taskContract,
           rules.allowEgress && networkPolicy.allow_egress === true,
@@ -886,7 +887,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
         RETURNING id, project_id, title, status, archived_at, target_json`;
       if (targetAuthorization) {
         await recordTargetAuthorizationGrant(
-          tx as unknown as typeof sql,
+          asSqlExecutor(tx),
           String(canvas.project_id),
           canvasId,
           targetAuthorization,
@@ -1036,7 +1037,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
     // 整批 fail closed，禁止部分入队后静默使用旧模型。
     const interruptedBatch = await sql.begin(async (rawTx) => {
       // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
-      const tx = rawTx as unknown as typeof sql;
+      const tx = asSqlExecutor(rawTx);
       await tx`SELECT pg_advisory_xact_lock(hashtext(${DISPATCH_CLAIM_ADVISORY_KEY}))`;
       await tx`SELECT id FROM canvases WHERE id = ${canvasId} FOR UPDATE`;
       const concurrentActive = await tx`
@@ -1278,7 +1279,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
     try {
       convergence = await sql.begin(async (tx) => {
         // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
-        const resumedConvergence = await patchCanvasConvergence(tx as unknown as typeof sql, canvasId, {
+        const resumedConvergence = await patchCanvasConvergence(asSqlExecutor(tx), canvasId, {
           hub_paused: false,
           auto_stopped: false,
           paused_reason: undefined,
@@ -1286,7 +1287,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
         });
         await maybeTriggerHub(
           // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
-          tx as unknown as typeof sql,
+          asSqlExecutor(tx),
           {
             id: null,
             project_id: projectId,
@@ -1416,7 +1417,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       const retryTarget = (lockedCanvas.target_json ?? {}) as Record<string, unknown>;
       const seedFindings = await validateFrozenTaskSeedsForRetry(
         // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
-        tx as unknown as typeof sql,
+        asSqlExecutor(tx),
         projectId,
         retryTarget,
       );
@@ -1431,16 +1432,16 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
         : undefined;
       let snapshot = await freezeSnapshotDeviceRequirement(
         // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
-        tx as unknown as typeof sql,
+        asSqlExecutor(tx),
         projectId,
         canvasId,
         await freezeAgentSnapshotNetworkPolicy(
           // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
-          tx as unknown as typeof sql,
+          asSqlExecutor(tx),
           canvasId,
           await resolveAgentSnapshotForJob(
             // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
-            tx as unknown as typeof sql,
+            asSqlExecutor(tx),
             projectId,
             "hub_reason",
             seedFindings.map((seed) => seed.id),
@@ -1452,11 +1453,11 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
         ),
       );
   // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
-      snapshot = await freezeSnapshotEnvironment(tx as unknown as typeof sql, canvasId, snapshot);
+      snapshot = await freezeSnapshotEnvironment(asSqlExecutor(tx), canvasId, snapshot);
       // Freeze before the destructive reset; invalid configuration preserves the old canvas.
       const { snapshotWithKnobs: runtimeSnapshot, knobs } = await freezeJobRuntimeConfiguration(
         // SAFETY: postgres.js transaction handles have the same tagged-template interface.
-        tx as unknown as typeof sql, { projectId, type: "hub_reason" }, snapshot);
+        asSqlExecutor(tx), { projectId, type: "hub_reason" }, snapshot);
       await wipeCanvasRuntimeData(tx, canvasId);
 
       // 重置意图上的收敛态与定时门，保留用户任务内容
@@ -1478,7 +1479,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
         RETURNING id`;
       await insertTaskSeedProjections(
         // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
-        tx as unknown as typeof sql,
+        asSqlExecutor(tx),
         canvasId,
         rootNode.id as string,
         retryTarget,
@@ -1502,7 +1503,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
         })}
         RETURNING *`;
       // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
-      await recordJobSharedAssets(tx as unknown as typeof sql, hubJob.id as string, runtimeSnapshot.shared_assets ?? []);
+      await recordJobSharedAssets(asSqlExecutor(tx), hubJob.id as string, runtimeSnapshot.shared_assets ?? []);
 
       const [{ next_x }] = await tx<[{ next_x: number }]>`
         SELECT COALESCE(MAX(x + w), 60) + 40 AS next_x FROM canvas_nodes
@@ -1664,7 +1665,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
         await tx`SELECT pg_advisory_xact_lock(hashtext(${DISPATCH_CLAIM_ADVISORY_KEY}))`;
         const [locked] = await tx`SELECT id FROM canvases WHERE id = ${canvasId} FOR UPDATE`;
         if (!locked) throw new TaskDeleteRefused("canvas_not_found", {});
-        await lockCanvasContinuationBudgets(tx as unknown as typeof sql, canvasId);
+        await lockCanvasContinuationBudgets(asSqlExecutor(tx), canvasId);
         retained = await canvasKnowledgeRetention(tx, canvasId);
         if (Object.keys(retained).length > 0) throw new TaskDeleteRefused("retained", retained);
         cancelled = await cancelCanvasJobsInTransaction(tx, canvasId);

@@ -15,6 +15,7 @@ import {
   type DeliverySummaryItem,
   type DeliverySummaryResponse,
 } from "@deepsonar/shared-types";
+import { asJsonRecord, readTrimmedString } from "../../json-record.js";
 import { sql } from "../../db.js";
 import { PROJECT_MISMATCH, resolveActorProjectId } from "../../project-scope.js";
 import { loadTaskGoalReviews } from "../../task-goal-review.js";
@@ -62,14 +63,6 @@ export interface DeliverySummaryQueryOptions {
 const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 200;
 
-function asObj(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
-}
-
-function asTrimmed(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
-}
-
 function extractExpectedBaseline(targetJson: unknown): {
   expected: ExpectedBaselineInput;
   deliveryBatch: string | null;
@@ -78,7 +71,7 @@ function extractExpectedBaseline(targetJson: unknown): {
   contractSha256: string | null;
   contractInvalid: boolean;
 } {
-  const target = asObj(targetJson);
+  const target = asJsonRecord(targetJson);
   const rawContract = target.task_contract;
   let expectedCriteriaIds: string[] = [];
   let contractSha256: string | null = null;
@@ -94,12 +87,12 @@ function extractExpectedBaseline(targetJson: unknown): {
       contractInvalid = true;
     }
     const c = rawContract as Record<string, unknown>;
-    const delivery = asObj(c.delivery);
-    const deliveryBatch = asTrimmed(delivery.delivery_batch);
-    const objectKey = asTrimmed(delivery.object_key);
-    const targetAssetId = asTrimmed(delivery.target_asset_id)?.toLowerCase() ?? null;
-    const targetVersion = asTrimmed(delivery.target_version);
-    const checkItemKey = asTrimmed(delivery.check_item_key);
+    const delivery = asJsonRecord(c.delivery);
+    const deliveryBatch = readTrimmedString(delivery.delivery_batch);
+    const objectKey = readTrimmedString(delivery.object_key);
+    const targetAssetId = readTrimmedString(delivery.target_asset_id)?.toLowerCase() ?? null;
+    const targetVersion = readTrimmedString(delivery.target_version);
+    const checkItemKey = readTrimmedString(delivery.check_item_key);
     if (targetVersion || targetAssetId || objectKey) {
       return {
         expected: {
@@ -116,7 +109,7 @@ function extractExpectedBaseline(targetJson: unknown): {
         contractInvalid,
       };
     }
-    const legacyBaseline = asTrimmed(c.baseline);
+    const legacyBaseline = readTrimmedString(c.baseline);
     if (legacyBaseline) {
       return {
         expected: {
@@ -172,7 +165,7 @@ export async function readDeliverySummary(
   const scopedProjectId = scope.projectId;
   const perms = options.actorPermissions;
   const limit = Math.min(Math.max(1, options.limit ?? DEFAULT_LIMIT), MAX_LIMIT);
-  const requestedBatch = asTrimmed(options.deliveryBatch);
+  const requestedBatch = readTrimmedString(options.deliveryBatch);
 
   // 1. Load authorized canvases (pushing delivery_batch filter into SQL before LIMIT) & distinct batches.
   // Only expose projects.name when caller holds projects:read; otherwise project_name falls back to project_id.
@@ -301,7 +294,7 @@ export async function readDeliverySummary(
       }[]>`
         SELECT j.id::text AS id, j.canvas_id, j.type, j.status, j.error,
                j.created_at, j.claimed_at, j.started_at, j.finished_at,
-               COALESCE(a.outcome_json->>'code', a.outcome_json->>'error_code') AS attempt_error_code
+               COALESCE(a.outcome_json->>'code', a.outcome_json->>'error_code', a.outcome_json->>'reason') AS attempt_error_code
         FROM jobs j
         LEFT JOIN LATERAL (
           SELECT outcome_json FROM job_attempts WHERE job_id = j.id ORDER BY attempt_no DESC LIMIT 1
@@ -316,7 +309,7 @@ export async function readDeliverySummary(
             canvas_id: string;
             fingerprint: string;
             verify_status: string;
-            severity: string;
+            severity: string | null;
             created_at: string | Date;
             updated_at: string | Date;
             confirmed_at: string | Date | null;
@@ -483,13 +476,13 @@ export async function readDeliverySummary(
         job_id: row.job_id,
         fingerprint: row.fingerprint,
         verify_status: row.verify_status,
-        severity: row.severity,
+        severity: readTrimmedString(row.severity) ?? "unscored",
         created_at: new Date(row.created_at).toISOString(),
         updated_at: new Date(row.updated_at).toISOString(),
         confirmed_at: row.confirmed_at ? new Date(row.confirmed_at).toISOString() : null,
         source_contract_sha256: sourceContract.sha256,
         source_contract_invalid: sourceContract.invalid,
-        admission_contract_sha256: asTrimmed(row.admission_contract_sha256),
+        admission_contract_sha256: readTrimmedString(row.admission_contract_sha256),
       });
       findingsByCanvas.set(row.canvas_id, list);
     }
@@ -513,7 +506,7 @@ export async function readDeliverySummary(
       latestTaskReportByCanvas.set(row.canvas_id, {
         id: row.id,
         status: row.status,
-        summary_json: asObj(row.summary_json),
+        summary_json: asJsonRecord(row.summary_json),
         created_at: new Date(row.created_at).toISOString(),
         citations: taskCitationsByReportId.get(row.id) ?? [],
       });
@@ -540,7 +533,7 @@ export async function readDeliverySummary(
         id: row.id,
         finding_id: row.finding_id,
         status: row.status,
-        summary_json: asObj(row.summary_json),
+        summary_json: asJsonRecord(row.summary_json),
         created_at: new Date(row.created_at).toISOString(),
         citations: findingCitationsByReportId.get(row.id) ?? [],
       });
@@ -572,23 +565,23 @@ export async function readDeliverySummary(
     }
 
     for (const row of taskResultRows) {
-      const tr = asObj(asObj(row.extensions_json).task_result);
-      const proposal = asObj(tr.proposal);
-      const kind = asTrimmed(proposal.kind);
+      const tr = asJsonRecord(asJsonRecord(row.extensions_json).task_result);
+      const proposal = asJsonRecord(tr.proposal);
+      const kind = readTrimmedString(proposal.kind);
       if (kind === "delivery" || kind === "negative_result" || kind === "blocked" || kind === "not_executed") {
         const list = taskResultsByCanvas.get(row.canvas_id) ?? [];
         list.push({
           artifactId: row.id,
           jobId: row.job_id,
           kind,
-          target: asTrimmed(proposal.target) ?? "",
-          baseline: asTrimmed(proposal.baseline),
+          target: readTrimmedString(proposal.target) ?? "",
+          baseline: readTrimmedString(proposal.baseline),
         });
         taskResultsByCanvas.set(row.canvas_id, list);
 
         // Keep self-declared proposal.baseline strictly separated from verifiable citations;
         // it is informational only and NEVER enters baseline_status='matched' evaluation.
-        const declaredBaseline = asTrimmed(proposal.baseline);
+        const declaredBaseline = readTrimmedString(proposal.baseline);
         if (declaredBaseline && !declaredBaselineByCanvas.has(row.canvas_id)) {
           declaredBaselineByCanvas.set(row.canvas_id, declaredBaseline);
         }
@@ -602,7 +595,7 @@ export async function readDeliverySummary(
   const batchesSet = new Set<string>(batchRows.map((b) => b.batch).filter((b): b is string => Boolean(b)));
 
   for (const canvas of canvases) {
-    const targetObj = asObj(canvas.target_json);
+    const targetObj = asJsonRecord(canvas.target_json);
     const { expected, deliveryBatch, checkItemKey, expectedCriteriaIds, contractSha256, contractInvalid } = extractExpectedBaseline(targetObj);
     if (deliveryBatch) batchesSet.add(deliveryBatch);
 
@@ -620,9 +613,9 @@ export async function readDeliverySummary(
     const jobs = jobsByCanvas.get(canvas.id) ?? [];
     const findings = findingsByCanvas.get(canvas.id) ?? [];
     const taskResults = taskResultsByCanvas.get(canvas.id) ?? [];
-    const convergence = asObj(targetObj.convergence);
+    const convergence = asJsonRecord(targetObj.convergence);
     const hubPaused = convergence.hub_paused === true;
-    const hubPausedReason = asTrimmed(convergence.paused_reason);
+    const hubPausedReason = readTrimmedString(convergence.paused_reason);
     const execControl = readTaskExecutionControl(targetObj);
     const persistedObjective = readPersistedPlanObjective(targetObj);
     const planAttestationPending = Boolean(
@@ -725,18 +718,18 @@ export async function readDeliverySummary(
     });
 
     const latestJob = jobs[jobs.length - 1] ?? null;
-    const triggerPayload = asObj(canvas.trigger_payload_json);
+    const triggerPayload = asJsonRecord(canvas.trigger_payload_json);
     const automationOrigin = canvas.trigger_source === "goal_autodispatch"
       ? {
-          rule_id: asTrimmed(triggerPayload.goal_round_id),
-          receipt_id: asTrimmed(triggerPayload.decision_id),
-          trigger_kind: asTrimmed(triggerPayload.trigger_signal) ?? "goal_autodispatch",
+          rule_id: readTrimmedString(triggerPayload.goal_round_id),
+          receipt_id: readTrimmedString(triggerPayload.decision_id),
+          trigger_kind: readTrimmedString(triggerPayload.trigger_signal) ?? "goal_autodispatch",
         }
       : canvas.trigger_source === "automation_rule"
         ? {
-            rule_id: asTrimmed(triggerPayload.rule_id),
-            receipt_id: asTrimmed(triggerPayload.receipt_id),
-            trigger_kind: asTrimmed(triggerPayload.trigger_kind),
+            rule_id: readTrimmedString(triggerPayload.rule_id),
+            receipt_id: readTrimmedString(triggerPayload.receipt_id),
+            trigger_kind: readTrimmedString(triggerPayload.trigger_kind),
           }
         : null;
 
@@ -790,7 +783,7 @@ export async function readDeliverySummary(
         ? db<{ action: string; at: string | Date }[]>`
             SELECT action, at
             FROM audit_logs
-            WHERE action IN ('platform.claims.paused', 'platform.claims.resumed')
+            WHERE action IN ('platform.claims_pause', 'platform.claims_resume')
               AND at >= now() - interval '7 days'
             ORDER BY at DESC
             LIMIT 10`
@@ -804,11 +797,11 @@ export async function readDeliverySummary(
     let lastPauseWindowStart: string | null = null;
     let lastPauseWindowEnd: string | null = null;
     if (!claimsControl.paused && recentClaimsAudits.length > 0) {
-      const latestResume = recentClaimsAudits.find((row) => row.action === "platform.claims.resumed");
+      const latestResume = recentClaimsAudits.find((row) => row.action === "platform.claims_resume");
       if (latestResume) {
         const resumeMs = new Date(latestResume.at).getTime();
         const priorPause = recentClaimsAudits.find(
-          (row) => row.action === "platform.claims.paused" && new Date(row.at).getTime() <= resumeMs,
+          (row) => row.action === "platform.claims_pause" && new Date(row.at).getTime() <= resumeMs,
         );
         if (priorPause) {
           lastPauseWindowStart = new Date(priorPause.at).toISOString();
@@ -837,11 +830,11 @@ export async function readDeliverySummary(
       hostDiskLevel: diskStatus.level,
     };
 
-    const preFilteredForBlockers = options.deliveryBatch || options.search
+    const preFilteredForBlockers = requestedBatch || options.search
       ? taskBlockerInputs.filter((t) => {
           const item = allItems.find((i) => i.canvas_id === t.canvas_id);
           if (!item) return false;
-          if (options.deliveryBatch && item.delivery_batch !== options.deliveryBatch) return false;
+          if (requestedBatch && item.delivery_batch !== requestedBatch) return false;
           if (options.search?.trim()) {
             const q = options.search.trim().toLowerCase();
             const hay = [
@@ -865,7 +858,7 @@ export async function readDeliverySummary(
   // 6. Apply read-only query filters consistently to items and counts (never probing unauthorized sources).
   const searchLower = options.search?.trim().toLowerCase() ?? "";
   const filteredItems = allItems.filter((item) => {
-    if (options.deliveryBatch && item.delivery_batch !== options.deliveryBatch) return false;
+    if (requestedBatch && item.delivery_batch !== requestedBatch) return false;
     if (options.baselineStatus && item.baseline_status !== options.baselineStatus) return false;
     if (options.deliveryVerdict && item.delivery_verdict !== options.deliveryVerdict) return false;
     if (searchLower) {
@@ -911,7 +904,7 @@ export async function readDeliverySummary(
       scope: {
         mode: scopedProjectId ? "project" : "global",
         project_id: scopedProjectId,
-        delivery_batch: options.deliveryBatch ?? null,
+        delivery_batch: requestedBatch,
       },
       source_access: {
         assets_readable: perms.canReadAssets,

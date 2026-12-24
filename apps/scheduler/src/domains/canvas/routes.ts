@@ -13,6 +13,7 @@ import {
   rulesForProject,
 } from "../../core.js";
 import { sql } from "../../db.js";
+import { asSqlExecutor } from "../../db-types.js";
 import { parseListTimeRange } from "../../list-time-range.js";
 import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 import { page, pageLimit, parseBoundedLimit } from "../../pagination.js";
@@ -171,7 +172,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
   app.get("/canvases/:id/summary", async (req, reply) => {
     const { id } = req.params as { id: string };
     const result = await sql.begin(async (txRaw) => {
-      const tx = txRaw as unknown as typeof sql;
+      const tx = asSqlExecutor(txRaw);
       // Lock the canvas row before reading the projection.  Writers acquire
       // this same row lock before advancing change_revision, so the returned
       // upper revision and nodes/edges are one consistent snapshot.
@@ -270,7 +271,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
     const query = req.query as { limit?: unknown };
     const limit = parseCanvasBroadcastLimit(query.limit);
     const result = await sql.begin(async (txRaw) => {
-      const tx = txRaw as unknown as typeof sql;
+      const tx = asSqlExecutor(txRaw);
       const [canvas] = await tx`SELECT id FROM canvases WHERE id = ${id} FOR SHARE`;
       if (!canvas) return null;
       const [count] = await tx`
@@ -464,7 +465,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
 
     try {
       const result = await sql.begin(async (txRaw) => {
-        const tx = txRaw as unknown as typeof sql;
+        const tx = asSqlExecutor(txRaw);
         const [canvas] = await tx`
           SELECT id, target_json, change_revision, change_floor_revision,
             (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = canvases.id) AS job_count,
@@ -614,7 +615,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
     if (body.force_hub) {
       await sql.begin(async (tx) => {
         await maybeTriggerHub(
-          tx as unknown as typeof sql,
+          asSqlExecutor(tx),
           {
             id: null,
             project_id: canvas.project_id,
@@ -689,7 +690,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
     if (!canvas) return reply.code(404).send({ error: "canvas not found" });
     await sql.begin(async (tx) => {
       await maybeTriggerHub(
-        tx as unknown as typeof sql,
+        asSqlExecutor(tx),
         {
           id: null,
           project_id: canvas.project_id,

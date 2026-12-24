@@ -9,6 +9,8 @@
 import { randomUUID } from "node:crypto";
 import { config } from "./config.js";
 import { sql } from "./db.js";
+import { asSqlExecutor } from "./db-types.js";
+import { asJsonRecord, asJsonRecordOrNull } from "./json-record.js";
 import { ingestEvent } from "./core.js";
 import { updateAttemptResource } from "./domains/job-attempt/index.js";
 import { createSqlJobLifecycleApplication } from "./domains/job-lifecycle/application.js";
@@ -38,15 +40,9 @@ export type CompactFrozenTaskReportInput = Omit<
   finding_buckets: TaskReportFindingBuckets;
 };
 
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
 /** 解析 Finding 报告执行模式：显式 llm_polish 才走模型，其余一律走确定性快速路径。 */
 export function resolveFindingReportMode(payload: unknown): FindingReportMode {
-  const record = asRecord(payload);
+  const record = asJsonRecord(payload);
   return record.report_mode === "llm_polish" || record.llm_polish === true
     ? "llm_polish"
     : "deterministic";
@@ -58,7 +54,7 @@ export function isDeterministicFindingReportJob(job: {
   payload_json?: unknown;
 }): boolean {
   if (String(job.type ?? "") !== "report") return false;
-  const payload = asRecord(job.payload_json);
+  const payload = asJsonRecord(job.payload_json);
   if (payload.kind !== "finding_report") return false;
   return resolveFindingReportMode(payload) === "deterministic";
 }
@@ -160,9 +156,7 @@ export function compactTaskReportInputForFreeze(input: ReportInput): CompactFroz
  */
 export function hydrateTaskReportInput(raw: Record<string, unknown>): ReportInput {
   const findings = Array.isArray(raw.findings) ? (raw.findings as ReportInputFinding[]) : [];
-  const buckets = raw.finding_buckets && typeof raw.finding_buckets === "object" && !Array.isArray(raw.finding_buckets)
-    ? (raw.finding_buckets as Partial<TaskReportFindingBuckets>)
-    : null;
+  const buckets = asJsonRecordOrNull(raw.finding_buckets) as Partial<TaskReportFindingBuckets> | null;
   if (!buckets) {
     return raw as unknown as ReportInput;
   }
@@ -196,7 +190,7 @@ async function enterDeterministicFindingReportRunning(
   const now = new Date();
   const leaseExpiresAt = new Date(now.getTime() + config.timeouts.leaseTtlSec * 1000);
   return sql.begin(async (txRaw) => {
-    const tx = txRaw as unknown as typeof sql;
+    const tx = asSqlExecutor(txRaw);
     const [active] = await tx`
       SELECT j.id
       FROM jobs j

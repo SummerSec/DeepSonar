@@ -8,6 +8,8 @@
  */
 import { GRAPH_QUERY_LIMITS } from "@deepsonar/shared-types";
 import { sql } from "./db.js";
+import { asSqlExecutor } from "./db-types.js";
+import { asJsonRecordOrNull } from "./json-record.js";
 import {
   parseCanvasRevision,
   projectCanvasEdge,
@@ -52,12 +54,6 @@ export interface ScopedGraphDeltaProjection {
   hub_decision_revision?: string;
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
 function stripSecrets(value: unknown, depth = 0): unknown {
   if (depth > 4 || value == null) return value;
   if (Array.isArray(value)) return value.slice(0, 32).map((item) => stripSecrets(item, depth + 1));
@@ -89,7 +85,7 @@ function projectScopedNode(
   const nodeType = String(node.node_type ?? "");
   // 与 buildGraphSnapshot 保持一致：内部 job 节点不进入模型图投影。
   if (!nodeType || nodeType === "job") return null;
-  const body = asRecord(node.body_json) ?? {};
+  const body = asJsonRecordOrNull(node.body_json) ?? {};
   const jobId = typeof node.job_id === "string" ? node.job_id : null;
   const sourceRole = jobId && sourceRoles?.get(jobId) ? sourceRoles.get(jobId) : undefined;
 
@@ -142,7 +138,7 @@ function projectScopedFinding(finding: ScopedDeltaFindingRow, scope: GraphScope)
 
 function extractMetaFindingId(row: CanvasDeltaRow): string | null {
   if (row.entity_type !== "meta") return null;
-  const proj = asRecord(row.projection_json);
+  const proj = asJsonRecordOrNull(row.projection_json);
   if (!proj || proj.kind !== "finding_disposition") return null;
   return typeof proj.finding_id === "string" && proj.finding_id.trim()
     ? proj.finding_id.trim()
@@ -411,7 +407,7 @@ export async function loadCanvasDeltaForGraphQuery(
 ): Promise<ScopedGraphDeltaSource> {
   const since = parseCanvasRevision(sinceRevision);
   return db.begin(async (txRaw) => {
-    const tx = txRaw as unknown as typeof sql;
+    const tx = asSqlExecutor(txRaw);
     await tx`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`;
     const [canvas] = await tx`
       SELECT id, change_revision, change_floor_revision

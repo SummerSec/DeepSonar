@@ -2,6 +2,7 @@ import {
   contextIdentity, MODEL_REQUEST_POLICY_BASE_URL, runRealAgent,
 } from "@deepsonar/runtime-sandbox";
 import { sql } from "./db.js";
+import { asSqlExecutor } from "./db-types.js";
 import { config } from "./config.js";
 import { registerJobEvidenceSecrets } from "./evidence.js";
 import { mintJobToken } from "./gateway.js";
@@ -33,7 +34,7 @@ export async function executeNativeStatusSummary(job: Record<string, unknown>, a
   }
 
   const counts = await sql.begin(async raw => {
-    const tx = raw as unknown as typeof sql;
+    const tx = asSqlExecutor(raw);
     await lockContinuationBudget(tx, jobId);
     if (!await canStartNativeStatusSummary(tx, jobId, attemptId, resume, true)) throw new Error("PTY_RECOVERY_EXECUTION_UNAUTHORIZED");
     if (resume) {
@@ -90,7 +91,7 @@ export async function executeNativeStatusSummary(job: Record<string, unknown>, a
     privateCredentials: { gatewayToken: token.plaintext }, secretValues: [token.plaintext],
     ...(resume ? { nativeCheckpointSession: resume.session } : {}),
     beforeNativeConversationStart: () => sql.begin(async raw => {
-      const tx = raw as unknown as typeof sql;
+      const tx = asSqlExecutor(raw);
       await lockContinuationBudget(tx, jobId);
       if (!await canStartNativeStatusSummary(tx, jobId, attemptId, resume, true)) throw new Error("PTY_RECOVERY_EXECUTION_UNAUTHORIZED");
     }),
@@ -105,7 +106,7 @@ export async function executeNativeStatusSummary(job: Record<string, unknown>, a
   if (result.terminalOutcome !== "success" || result.text.trim() !== expected) throw new Error("NATIVE_STATUS_SUMMARY_RESULT_INVALID");
 
   await sql.begin(async raw => {
-    const tx = raw as unknown as typeof sql;
+    const tx = asSqlExecutor(raw);
     await lockContinuationBudget(tx, jobId);
     if (!await canStartNativeStatusSummary(tx, jobId, attemptId, resume, true) || (await remainingHumanExecutionMs(tx, jobId) ?? 0) <= 0) {
       throw new Error("NATIVE_STATUS_SUMMARY_COMPLETION_DENIED");

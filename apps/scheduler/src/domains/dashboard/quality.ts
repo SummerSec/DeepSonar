@@ -1,4 +1,5 @@
 import { sql } from "../../db.js";
+import { asJsonRecord } from "../../json-record.js";
 import { FINDING_DISPOSITIONS } from "../../finding-disposition.js";
 import { FINDING_VERIFY_KEYS, fillCountBuckets, type CountBucket } from "../finding-verification/project-findings-summary.js";
 import { DASHBOARD_CALENDAR_TIMEZONE } from "./overview.js";
@@ -174,11 +175,7 @@ export function durationMs(startedAt: string | null | undefined, finishedAt: str
   return Math.trunc(end - start);
 }
 
-export function asRecord(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
+export const asRecord = asJsonRecord;
 
 export function snapshotStrategy(snapshot: unknown): {
   model: string | null;

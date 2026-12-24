@@ -1,5 +1,6 @@
 import type { DispatchCandidate } from "./dispatch-active-concurrency.js";
 import type { sql } from "./db.js";
+import type { SqlExecutor } from "./db-types.js";
 import { isParallelDispatchAuthorizedHub, parseJobPayloadObject } from "./domains/hub-orchestration/human-message-hub.js";
 import { pendingCompletionRecoveryClaimTarget } from "./domains/job-attempt/recovery.js";
 
@@ -27,7 +28,7 @@ export interface GraphEligibilityBatch {
  * advisory/row-lock fanout.
  */
 export async function loadGraphEligibilityBatch(
-  tx: typeof sql,
+  tx: SqlExecutor,
   pending: readonly DispatchCandidate[],
 ): Promise<GraphEligibilityBatch> {
   const verifyIds = pending

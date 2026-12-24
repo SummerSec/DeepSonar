@@ -4,6 +4,8 @@ import type { FindingInconclusiveBody, FindingVerificationControl } from "@deeps
 import { recordDurableAudit } from "../../audit.js";
 import { lockCanvasForConvergence } from "../../core.js";
 import { sql } from "../../db.js";
+import { asSqlExecutor } from "../../db-types.js";
+import { asJsonRecord } from "../../json-record.js";
 import { collectEvidenceSnapshot, factFirstRecordsFromSnapshot, resolveFindingSubjectRevision } from "../../verify.js";
 import { redactJobHumanRequestText } from "../job-control/job-human-request.js";
 
@@ -22,7 +24,7 @@ async function readVerificationControl(db: typeof sql, finding: Record<string, u
 
 export async function readFindingVerificationSnapshot(id: string) {
   return sql.begin(async (transaction) => {
-    const tx = transaction as unknown as typeof sql;
+    const tx = asSqlExecutor(transaction);
     const [origin] = await tx`
       SELECT j.canvas_id FROM findings f JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
       WHERE f.id = ${id}`;
@@ -50,7 +52,7 @@ function conflict(error_code: string, error: string) {
 /** Canvas 锁串行化管理动作与验证收敛，轮次保存幂等结果，审计失败回滚整笔。 */
 export async function closeFindingInconclusive(req: FastifyRequest, id: string, input: FindingInconclusiveBody) {
   return sql.begin(async (transaction) => {
-    const tx = transaction as unknown as typeof sql;
+    const tx = asSqlExecutor(transaction);
     const [origin] = await tx`
       SELECT j.canvas_id FROM findings f JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
       WHERE f.id = ${id}`;
@@ -72,12 +74,14 @@ export async function closeFindingInconclusive(req: FastifyRequest, id: string, 
       WHERE finding_id = ${id} AND requirements_json->'operator_decision'->>'mutation_id' = ${input.mutation_id}
       LIMIT 1`;
     if (previous) {
-      const decision = previous.requirements_json.operator_decision;
+      const decision = asJsonRecord(asJsonRecord(previous.requirements_json).operator_decision);
+      const decisionActor = asJsonRecord(decision.actor);
+      const decisionExpected = asJsonRecord(decision.expected);
       // 比较明确字段，避免 JSON 对象键顺序影响重试。
-      if (decision.reason_sha256 !== reasonDigest || decision.actor.type !== actor.type || decision.actor.id !== actor.id
-        || decision.expected.verify_status !== input.expected.verify_status
-        || decision.expected.subject_revision !== input.expected.subject_revision
-        || decision.expected.latest_round_id !== input.expected.latest_round_id) {
+      if (decision.reason_sha256 !== reasonDigest || decisionActor.type !== actor.type || decisionActor.id !== actor.id
+        || decisionExpected.verify_status !== input.expected.verify_status
+        || decisionExpected.subject_revision !== input.expected.subject_revision
+        || decisionExpected.latest_round_id !== input.expected.latest_round_id) {
         return conflict("FINDING_MUTATION_CONFLICT", "同一个操作编号已用于另一项决定");
       }
       return { status: 200, body: decision.result };
@@ -125,7 +129,10 @@ export async function closeFindingInconclusive(req: FastifyRequest, id: string, 
     await tx`
       UPDATE findings SET verify_status = 'inconclusive', updated_at = now(),
         raw_json = jsonb_set(COALESCE(raw_json, '{}'::jsonb), '{verification_state}',
-          COALESCE(raw_json->'verification_state', '{}'::jsonb) || ${tx.json({
+          (CASE WHEN jsonb_typeof(raw_json->'verification_state') = 'object'
+            THEN raw_json->'verification_state'
+            ELSE '{}'::jsonb
+          END) || ${tx.json({
             eligibility: "inconclusive", reason: "operator_inconclusive", subject_revision: current.subject_revision,
             operator_round_id: String(round.id), updated_at: new Date().toISOString(),
           })}) WHERE id = ${id}`;

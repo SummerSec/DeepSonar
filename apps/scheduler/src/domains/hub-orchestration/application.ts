@@ -1,4 +1,6 @@
 import { sql } from "../../db.js";
+import { asSqlExecutor } from "../../db-types.js";
+import { asJsonRecord } from "../../json-record.js";
 import { frozenRuntimeKnobsFromSnapshot } from "../../runtime-knobs.js";
 import { ControlInputError } from "../../control-input.js";
 import { planContext, readPersistedPlanObjective } from "../plan-protocol/objective.js";
@@ -96,12 +98,6 @@ export interface HubOrchestrationApplication {
   ): Promise<void>;
   triggerHubFromHumanComment(input: HubHumanCommentInput): Promise<HubHumanCommentResult>;
   triggerCompletionRecovery(tx: HubOrchestrationTransaction, job: HubJobRecord, state: CompletionRecoveryState): Promise<boolean>;
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
 }
 
 /**
@@ -224,8 +220,8 @@ export function createHubOrchestrationApplication(
 
     for (const row of rows) {
       const status = String(row.verify_status ?? "");
-      const req = asRecord(row.requirements_json);
-      const snap = asRecord(row.evidence_snapshot_json);
+      const req = asJsonRecord(row.requirements_json);
+      const snap = asJsonRecord(row.evidence_snapshot_json);
       const reviewLen = Array.isArray(snap.review) ? snap.review.length : 0;
       const testLen = Array.isArray(snap.test) ? snap.test.length : 0;
       const neverVerified = reviewLen === 0 && testLen === 0;
@@ -504,7 +500,7 @@ export function createHubOrchestrationApplication(
     const [canvas] = await tx`SELECT target_json FROM canvases WHERE id = ${canvasId}`;
     // SAFETY: planContext uses tagged reads on this same PostgreSQL handle;
     // it does not open another connection or transaction.
-    const plan = options.completionRecovery ? null : await planContext(tx as unknown as typeof sql, canvasId, projectId);
+    const plan = options.completionRecovery ? null : await planContext(asSqlExecutor(tx), canvasId, projectId);
     const hubPayload = { trigger, scheduling_purpose: "hub", ...(plan?{plan_context:{plan_job_id:plan.plan_job_id,plan_sha256:plan.plan_sha256,scheduler_owned:true}}:{}) };
     const [hubJob] = await tx`
       INSERT INTO jobs ${tx({
@@ -759,8 +755,8 @@ export function createHubOrchestrationApplication(
         AND l.job_id=e.job_id AND l.project_id=owner.project_id
       WHERE owner.canvas_id=${canvasId} AND owner.project_id=${state.project_id}
       AND NOT (e.job_id=${state.target_job_id} AND e.attempt_id=${state.target_attempt_id})
-      AND ((e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(tx as unknown as typeof sql)})
-        OR (e.status='effect_pending' AND NOT ${activeInflightPendingEffectForOwnerSql(tx as unknown as typeof sql)})) LIMIT 1`;
+      AND ((e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(asSqlExecutor(tx))})
+        OR (e.status='effect_pending' AND NOT ${activeInflightPendingEffectForOwnerSql(asSqlExecutor(tx))})) LIMIT 1`;
     if (foreignEffect) return false;
     const grant = CompletionRecoveryGrant.parse({ recovery_ref: state.recovery_ref, target_job_id: state.target_job_id,
       target_attempt_id: state.target_attempt_id, project_id: state.project_id, canvas_id: canvasId,

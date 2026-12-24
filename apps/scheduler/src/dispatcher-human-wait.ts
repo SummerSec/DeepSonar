@@ -1,6 +1,7 @@
 import type { SandboxRunner } from "@deepsonar/runtime-sandbox";
 import { lockCanvasForConvergence } from "./core.js";
 import { sql } from "./db.js";
+import { asSqlExecutor } from "./db-types.js";
 import { markAttemptInterrupted, settleEffect } from "./domains/job-attempt/application.js";
 import { hasActiveCompletionRecoveryHandoff } from "./domains/job-attempt/recovery.js";
 import { revokeOldRuntimeGrants } from "./domains/job-control/rerun.js";
@@ -47,7 +48,7 @@ export async function destroyAndSettleHumanWaitRun(
   input: { jobId: string; attemptId: string; sandboxId: string },
 ): Promise<boolean> {
   return db.begin(async txRaw => {
-    const tx = txRaw as unknown as typeof sql;
+    const tx = asSqlExecutor(txRaw);
     const [locator] = await tx`SELECT canvas_id FROM jobs WHERE id=${input.jobId}`;
     if (!locator || !await lockCanvasForConvergence(tx, locator.canvas_id)) return false;
     const [job] = await tx`SELECT status,canvas_id,sandbox_id FROM jobs WHERE id=${input.jobId} FOR UPDATE`;
@@ -115,7 +116,7 @@ export async function destroyAndSettleCompletionRecoveryHandoffRun(
   input: { jobId: string; attemptId: string; sandboxId: string },
 ): Promise<boolean> {
   return db.begin(async txRaw => {
-    const tx = txRaw as unknown as typeof sql;
+    const tx = asSqlExecutor(txRaw);
     const [locator] = await tx`SELECT canvas_id FROM jobs WHERE id=${input.jobId}`;
     if (!locator || !await lockCanvasForConvergence(tx, locator.canvas_id)) return false;
     const [job] = await tx`SELECT status,canvas_id,sandbox_id FROM jobs WHERE id=${input.jobId} FOR UPDATE`;
