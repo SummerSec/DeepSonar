@@ -29,16 +29,38 @@ import {
   sweepProjectSharedAssetRetention,
 } from "./usage-retention.js";
 import { withVerifiedAssetRead } from "./verified-read.js";
+import { countPendingAssetClassifications, requestAssetClassificationBackfill } from "./classification-backfill.js";
+import { ASSET_RULE_REVISION } from "./recognition.js";
 
 const Id = z.string().uuid();
 const repeated = <T extends string>(values: readonly T[]) => z.preprocess(
   (value) => typeof value === "string" ? [value] : value, z.array(z.enum(values)).min(1).max(values.length),
 ).optional();
 
+const LABEL_PAIR_RE = /^([^=\x00-\x1f]{1,60})=([^\x00-\x1f]{1,200})$/;
+const repeatedLabelPairs = z.preprocess(
+  (value) => typeof value === "string" ? [value] : value,
+  z.array(z.string().regex(LABEL_PAIR_RE, "业务标签筛选须为 key=value 格式")).min(1).max(10),
+).optional();
+
+function parseLabelQuery(pairs: string[] | undefined): Record<string, string> | undefined {
+  if (!pairs?.length) return undefined;
+  const labels: Record<string, string> = {};
+  for (const pair of pairs) {
+    const split = pair.indexOf("=");
+    const key = pair.slice(0, split);
+    const value = pair.slice(split + 1);
+    if (Object.hasOwn(labels, key)) throw new Error("invalid_asset_label_filter");
+    labels[key] = value;
+  }
+  return labels;
+}
+
 const ListQuery = z.object({
   domains: repeated(assetDomains),
   kinds: repeated(assetKinds),
   platforms: repeated(assetPlatforms),
+  label: repeatedLabelPairs,
   unclassified: z.enum(assetFacets).optional(),
   match: z.literal("suggested").optional(),
   query: z.string().trim().min(1).max(120).optional(),
@@ -342,10 +364,17 @@ async function serveAsset(
 }
 
 export function registerSharedAssetRoutes(app: FastifyInstance): void {
+  const parseListQuery = (raw: unknown) => {
+    const { label, ...rest } = ListQuery.parse(raw);
+    return { ...rest, labels: parseLabelQuery(label) };
+  };
+
   app.get("/projects/:id/shared-assets", async (req, reply) => {
     const projectId = Id.parse((req.params as { id: string }).id);
     if (!requireProject(req, reply, projectId)) return;
-    return listSharedAssets({ scope: "project", projectId, ...ListQuery.parse(req.query) });
+    try {
+      return await listSharedAssets({ scope: "project", projectId, ...parseListQuery(req.query) });
+    } catch (error) { return errorReply(reply, error); }
   });
   app.post("/projects/:id/shared-assets", { bodyLimit: config.sharedAssets.maxFileBytes }, async (req, reply) => {
     const projectId = Id.parse((req.params as { id: string }).id);
@@ -467,7 +496,9 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
     if (!finding) return reply.code(404).send({ error: "finding_not_found" });
     const projectId = finding.project_id as string;
     if (!requireProject(req, reply, projectId)) return;
-    return listSharedAssets({ scope: "finding", projectId, findingId, ...ListQuery.parse(req.query) });
+    try {
+      return await listSharedAssets({ scope: "finding", projectId, findingId, ...parseListQuery(req.query) });
+    } catch (error) { return errorReply(reply, error); }
   });
   app.post("/findings/:id/shared-assets", { bodyLimit: config.sharedAssets.maxFileBytes }, async (req, reply) => {
     const findingId = Id.parse((req.params as { id: string }).id);
@@ -480,11 +511,30 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
 
   app.get("/platform/shared-assets", async (req, reply) => {
     if (!requireWriter(req, reply, true)) return;
-    return listSharedAssets({ scope: "platform", ...ListQuery.parse(req.query) });
+    try {
+      return await listSharedAssets({ scope: "platform", ...parseListQuery(req.query) });
+    } catch (error) { return errorReply(reply, error); }
   });
   app.post("/platform/shared-assets", { bodyLimit: config.sharedAssets.maxFileBytes }, async (req, reply) => {
     if (!requireWriter(req, reply, true)) return;
     return upload(req, reply, { scope: "platform" });
+  });
+  app.post("/platform/shared-assets/reclassify", async (req, reply) => {
+    if (!requireWriter(req, reply, true)) return;
+    const body = z.object({ dry_run: z.boolean().optional() }).strict().parse(req.body ?? {});
+    const dryRun = body.dry_run === true;
+    const pending = await countPendingAssetClassifications({ type: "all" });
+    if (!dryRun) {
+      requestAssetClassificationBackfill();
+      await audit(req, {
+        action: "shared_asset.reclassify",
+        projectId: null,
+        resourceType: "shared_asset_classification",
+        resourceId: "global",
+        after: { scope: "global", rule_revision: ASSET_RULE_REVISION, pending },
+      });
+    }
+    return { scheduled: !dryRun, dry_run: dryRun, scope: "global", rule_revision: ASSET_RULE_REVISION, pending };
   });
 
   app.post("/shared-assets/:id/archive", async (req, reply) => {

@@ -221,6 +221,10 @@ Web 将选中的首日零点和末日次日零点分别按浏览器本地时区�
 
 界面仅对 `findings:write` 展示「以无定论结束」，原因必填并二次确认，409 刷新后由人重决；Finding 或版本变化清除旧草稿、待确认请求与幂等号。收口不重排 Hub 或重置时钟，后续执行沿受治理人工/修复准入路径。回归接入 `ci:integration:verify-eligibility` 与 `ci:unit:web-facts`。
 
+### 管理员记录形式化验证复核备注（#1809）
+
+`POST /findings/:id/vulnology/override` 要求 `admin` 权限与项目隔离（普通 `findings:write` 返回 `403`），请求体复用严格共享契约 [VulnologyOverrideBody](../../packages/shared-types/src/vulnology.ts)（`reason` 与 `subject_revision` 均为必填非空字段；修订版缺失或不匹配返回 `409 FINDING_VERIFICATION_STALE`）。服务端在 Canvas → Finding 锁序内写入 `verification_state.vulnology_override` 与当前 `verification_state.vulnology.override`，同事务写入不可变审计 `finding.vulnology.override`（包含操作人、原因、时间、修订版与原状态）；该操作仅作为内部可审计人工复核备注，绝不清除 `blocking` 或绕过自动形式化/完整性门禁，绝不将 `formal_verified` 改为 `true`，不改写 `verify_status`，不修改历史 `finding_verification_rounds`，也不派生额外任务或对外操作。面向共享/导出的报告投影（[vulnology-report-projection.ts](../../apps/scheduler/src/vulnology-report-projection.ts)）仅展示已记录状态与「不等于 formal_verified / 不绕过门禁」边界声明，绝不披露内部 `actor_id` 或自由文本 `reason`。Web 详情仅对平台管理员且已知 `subject_revision` 时在 `blocking` 或 `would_block` 状态下提供带原因必填与二次确认的复核备注入口，并在取消确认时保留用户输入。
+
 ### Finding 重复候选与重复处置（#1206）
 
 Finding 记录保持不可变历史真相：重复仅体现在查询与计数口径，不合并记录、不改写 `emit_finding` 冲突语义，也不把 `fingerprint` 升为跨任务问题身份。
@@ -350,7 +354,7 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 - **项目策略与保留期（#1807）**。`GET /projects/:id/shared-assets/policy` 和同路径的 `PATCH` 分别要求 `assets:read` 和 `assets:write`。两者均返回 `project_id`、`platform_enabled`、整数 `revision` 及可选项目保留策略字段 `retention_enabled`（默认 `false`）、`retention_days`、`retention_action`（仅 `archive`）。未设置时修订号为 `0`，首次保存为 `1`，此后每次保存递增。开启 `retention_enabled=true` 时必须提供 `retention_days`；`POST /projects/:id/shared-assets/retention/sweep`（要求 `assets:write`，默认 `dry_run=true`）用于先预览影响再执行可恢复归档，策略未开启时拒绝非干跑执行（`409 asset_retention_disabled`）；`POST /shared-assets/:id/restore`（要求 `assets:write`，平台资产另须管理员）支持将已归档资产恢复至活跃目录（拒绝隔离资产与同路径冲突，并写 durable 审计）。
 
 - **目录**。项目、平台和 Finding 的普通目录只列出 `active` 资产，支持按逻辑键和标签搜索，返回 `metadata_etag`。通用 `GET /shared-assets/:id/preview` 和 `/content` 只读活跃资产的当前版本，要求 `assets:read`。
-- **人用筛选（FR-ASSET-004）**。三个目录均接受 `domains`、`kinds`、`platforms` 重复枚举参数，以及指定单个维度的 `unclassified`。同维度取并集、不同维度和关键词取交集。未确定和同一维度具体值不能同时传。先按范围筛选，再分页。列表返回 `counts`（含 `exact`、`suggested`、`pending` 与三维度分项）、有效集合、`classification.suggestions` 和修订，当前详情另给依据和人工更正。旧规则待补算期间读路径停用旧建议并保留人工值。历史预览没有这些字段。
+- **人用筛选（FR-ASSET-004 / #1806）**。三个目录均接受 `domains`、`kinds`、`platforms` 重复枚举参数、指定单个维度的 `unclassified`，以及可选重复业务标签参数 `label=key=value`（仅对已授权作用域内 `labels_json` 精确匹配，与内容分类严格分离，不作为内容真实性或安全类别依据）。同维度取并集、不同维度、业务标签和关键词取交集。未确定和同一维度具体值不能同时传。先按范围筛选，再分页。列表返回 `counts`（含 `exact`、`suggested`、`pending` 与三维度分项）、有效集合、`classification.suggestions` 和修订，当前详情另给依据和人工更正。旧规则待补算期间读路径停用旧建议并保留人工值。历史预览没有这些字段。`POST /platform/shared-assets/reclassify`（仅限具备 `assets:manage` 的管理员，不开放项目级写权限代触全局维护）支持 `{dry_run?}` 只读统计全局待补算数量或显式唤醒全局存量活跃当前版的补算任务，返回 `{scheduled, dry_run, scope: "global", rule_revision, pending}` 并记入全局范围审计，不改写历史版本、已归档资产与人工更正。
 - **分页修订**。三个目录都返回 `result_revision`。对授权范围内当前筛选和匹配组的全部结果，按版本创建时间降序、资产 ID 降序排列，将每个版本 UUID 的原始字节依次连接，取 SHA-256 小写十六进制摘要。空集合取空字节串的摘要。修订、计数和本页共用一次数据库查询，超出末页仍返回该组修订和计数。修订只用于核对结果成员和顺序，不授予权限，也不能校验文件内容或替代修改时的并发检查。
 - **文件详情与使用统计（#1807）**。`GET /shared-assets/:id` 要求 `assets:read`，只查当前活跃版元数据、分类依据、整项资产 `usage` / `retention` 与按版本拆分的 `versions_usage`，不读取原件。列表接口同批次投影每项的只读 `usage` 与 `retention`。使用记录严格区分交付/引用、服务端预览/下载成功与拒绝/失败/不可预览，无记录以 `no_recorded_usage` 呈现且不等价于无价值。保留判断按整项资产全版本聚合，旧版无使用不会触发包含活跃/已交付新版的整项归档，且报告引用、人工消息附件与活跃作业候选始终受保护。`origin` 是资产创建来源，`version_origin` 是当前版本来源。平台文件受原有项目策略限制。
 - **匹配方式**。默认只查有效集合，集合为空即未确定。`match=suggested` 至少要选一个具体分类。在范围、关键词及未确定条件不变的前提下，每个已选维度可由有效值或建议满足，但剔除所有维度均精确命中的文件。

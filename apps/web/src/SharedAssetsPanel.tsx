@@ -4,7 +4,7 @@ import { Target } from "kubai-icons-react";
 import { memo, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, AssetReadError, AssetUnavailableError, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPolicy, type SharedAssetFilter } from "./api";
-import { AssetDirectoryFilters } from "./components/AssetDirectoryFilters";
+import { AssetDirectoryFilters, BUSINESS_LABEL_KEYS } from "./components/AssetDirectoryFilters";
 import { SharedAssetUpload } from "./components/SharedAssetUpload";
 import { PAGE_SIZE, readAssetWindow, type AssetWindow, type PageAction } from "./shared-asset-directory";
 import { AssetWriteError, facetText, formatBytes, retentionHoldReasonLabels, usageStatusLabel } from "./shared-asset-display";
@@ -509,7 +509,12 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
     } finally { setBusy(false); }
   }
 
-  const filtered = !!(filter.query || filter.unclassified || assetFacets.some((key) => filter[key]?.length));
+  const filtered = !!(filter.query || filter.unclassified || assetFacets.some((key) => filter[key]?.length) || Object.keys(filter.labels ?? {}).length);
+  const labelOptions: Partial<Record<typeof BUSINESS_LABEL_KEYS[number], string[]>> = {};
+  for (const key of BUSINESS_LABEL_KEYS) {
+    const values = Array.from(new Set(assets.map(item => item.labels_json?.[key]).filter((v): v is string => Boolean(v)))).sort();
+    if (values.length) labelOptions[key] = values;
+  }
   const hasFacet = assetFacets.some((key) => filter[key]?.length);
   // 有筛选时，待识别文件尚未进入建议结果，即使空页也要检查。长列表不在后台反复重读多页。
   // 翻页时后端可能已完成补算。新页的待识别数归零也不能遗留首屏旧行。
@@ -707,7 +712,7 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
         {notice && <div role="status" className="flex items-center justify-between gap-2 break-all text-[13px]">
           {notice}<button type="button" aria-label="关闭提示" className="ds-chip-btn" onClick={() => setNotice(null)}><X size={14} /></button>
         </div>}
-        <AssetDirectoryFilters value={filter} onChange={setFilter} counts={counts} result={result} />
+        <AssetDirectoryFilters value={filter} onChange={setFilter} counts={counts} result={result} labelOptions={labelOptions} />
         {!retryAt && !errorAt && failure}
         {!loading && !loadError && !assets.length && <p className="py-6 text-center text-[13px] text-[var(--muted)]">
           {hasFacet && counts?.pending && (filter.match || !counts.suggested) ? "清空筛选后可按名称查找。"

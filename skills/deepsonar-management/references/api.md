@@ -135,11 +135,12 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
-| GET / POST | /projects/:id/shared-assets | assets:read / assets:write | 项目目录；GET 支持 `query/limit/offset`，POST 为原始字节并要求 `x-asset-key` |
+| GET / POST | /projects/:id/shared-assets | assets:read / assets:write | 项目目录；GET 支持 `query/limit/offset/label`（可重复 `key=value` 业务标签过滤），POST 为原始字节并要求 `x-asset-key` |
 | GET / PATCH | /projects/:id/shared-assets/policy | assets:read / assets:write | 读取或设置 `{platform_enabled, retention_enabled?, retention_days?}`（默认关闭保留清理；响应另含只读 `retention_action: "archive"`），读写结果的 `revision` 均为整数，未设置时为 `0` |
 | POST | /projects/:id/shared-assets/retention/sweep | assets:write | 项目级保留策略扫描（按整项资产全部版本统一判定，新版仍活跃/使用时不归档，且保护引用/附件/5 种活跃状态 Job 资产）；默认 `{dry_run: true}` 只读预演，`dry_run: false` 仅执行可恢复归档并记审计，不执行物理 Blob 删除 |
-| GET / POST | /findings/:id/shared-assets | assets:read / assets:write | Finding 工作包；GET 支持 `query/limit/offset`，服务端校验 Finding 归属项目 |
-| GET / POST | /platform/shared-assets | assets:manage + admin actor | 平台管理员目录与上传；GET 支持 `query/limit/offset` |
+| GET / POST | /findings/:id/shared-assets | assets:read / assets:write | Finding 工作包；GET 支持 `query/limit/offset/label`，服务端校验 Finding 归属项目 |
+| GET / POST | /platform/shared-assets | assets:manage + admin actor | 平台管理员目录与上传；GET 支持 `query/limit/offset/label` |
+| POST | /platform/shared-assets/reclassify | assets:manage + admin actor | 管理员显式预览或唤醒全局共享资产规则补算；请求体支持 `{dry_run?}`（`dry_run: true` 只读返回全局 `pending` 且不触发调度；默认 `false` 唤醒后台全局补算并记入全局范围审计，保留人工更正与历史版本） |
 | GET | /shared-assets/:id/content | assets:read | 只下载活跃资产当前版，先核对长度与 SHA-256。项目限定主体读取平台资产需要启用平台策略。响应头 `X-Shared-Asset-Version-Id` 标明版本 |
 | GET | /shared-assets/:id/preview | assets:read | 同下载资格与完整性校验。按 UTF-8 字符边界截断，二进制或非法文本不作文本预览 |
 | GET | /shared-assets/:id | assets:read | 读取当前版文件信息和分类依据，不加载正文。`classification.pending` 表示待补算，期间保留此前的观察与人工值且建议列表为空；`observations.format` 与 `observations.evidence` 采用共享枚举（含 `yaml`、`macos_app_plist`、`conflict` 等），建议不等于人工确认 |
@@ -223,6 +224,7 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 | GET | /findings/:id | findings:read | Finding 详情、验证 Jobs、来源事件、评论、链接、验证轮次和 trace |
 | GET | /findings/:id/duplicates | findings:read | 同项目跨 canvas 重复候选（fingerprint 精确 / location 双向前缀 / 同 canvas cluster），逐条 `match_reason`；`limit` 1–200；显式跨项目 `project_id` 返回 403 `CROSS_PROJECT_DUPLICATE_QUERY` |
 | POST | /findings/:id/verify | jobs:control | 人工强制创建下一轮 Scheduler Verify；可选 `{reason?}`，仍受活动任务、轮次和深度护栏约束 |
+| POST | /findings/:id/vulnology/override | admin | 平台管理员记录 Finding 的 Vulnology 形式化验证复核备注（普通 `findings:write` 返 403）；必填 `{reason, subject_revision}`（修订版缺失或不匹配返 409）。仅同事务写内部复核备注与 `finding.vulnology.override` 审计，绝不清除 `blocking` 或绕过自动形式化/完整性门禁，不伪造 `formal_verified=true`，不改写历史轮次或 `verify_status`，且导出报告不披露内部操作人标识或备注正文 |
 | POST | /findings/:id/evidence-jobs | jobs:control | 新建绑定当前 Finding 的补证 Job，body 为 `{role: review\|test}` |
 | PATCH | /findings/:id/disposition | findings:write | `{disposition, note?, duplicate_of?}`；`duplicate` 必须带同项目、存在、非自身的 `duplicate_of`，其他处置携带则 400 `DUPLICATE_TARGET_NOT_ALLOWED` |
 | POST | /findings/:id/comments | findings:write | `{body, request_hub?}`；评论可请求 Hub 继续分析 |

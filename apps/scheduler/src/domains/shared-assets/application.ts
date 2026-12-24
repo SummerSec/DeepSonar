@@ -329,7 +329,7 @@ export function sharedAssetMetadataEtag(currentVersion: number, labels: unknown)
 }
 
 export type AssetListQuery = Partial<AssetSelections> & {
-  query?: string; limit?: number; offset?: number; unclassified?: AssetFacet; match?: "suggested";
+  query?: string; labels?: Record<string, string>; limit?: number; offset?: number; unclassified?: AssetFacet; match?: "suggested";
 };
 
 export async function listSharedAssets(input: AssetListQuery & {
@@ -339,6 +339,8 @@ export async function listSharedAssets(input: AssetListQuery & {
   const offset = Math.max(input.offset ?? 0, 0);
   const query = input.query?.trim();
   const pattern = query ? `%${query.replace(/[\\%_]/g, "\\$&")}%` : null;
+  const labelEntries = Object.entries(input.labels ?? {}).filter(([k, v]) => k.length > 0 && v.length > 0);
+  const labelFilter = labelEntries.length ? Object.fromEntries(labelEntries) : null;
   const owner = input.scope === "platform" ? sql`a.scope_type='platform'`
     : input.scope === "finding"
       ? sql`a.scope_type='finding' AND a.project_id=${input.projectId!} AND a.finding_id=${input.findingId!}`
@@ -363,6 +365,9 @@ export async function listSharedAssets(input: AssetListQuery & {
   const searchCond = pattern
     ? sql`AND (a.logical_key ILIKE ${pattern} OR a.labels_json::text ILIKE ${pattern})`
     : sql``;
+  const labelCond = labelFilter
+    ? sql`AND a.labels_json @> ${sql.json(labelFilter)}::jsonb`
+    : sql``;
   // 一次查询固定授权范围、计数和本页。每份文件只落入一个组，分页为空也返回计数。
   const rows = await sql`
     WITH scoped AS (
@@ -378,6 +383,7 @@ export async function listSharedAssets(input: AssetListQuery & {
       LEFT JOIN shared_asset_version_classifications c ON c.version_id=v.id
       WHERE ${owner} AND a.status='active'
         ${searchCond}
+        ${labelCond}
         ${unknown}
     ), grouped AS (
       -- 总数与三个维度分别分组。每个维度的相同数组只展开一次，按文件数累加。

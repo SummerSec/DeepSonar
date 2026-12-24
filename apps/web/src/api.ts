@@ -385,7 +385,12 @@ export function attachmentPath(owner: AttachmentOwner, versionId: string) {
     : `/canvases/${encodeURIComponent(owner.canvasId)}/messages/${encodeURIComponent(owner.messageId)}/attachments/${version}`;
 }
 
-export type SharedAssetFilter = Partial<AssetSelections> & { query?: string; unclassified?: AssetFacet; match?: "suggested" };
+export type SharedAssetFilter = Partial<AssetSelections> & {
+  query?: string;
+  labels?: Record<string, string>;
+  unclassified?: AssetFacet;
+  match?: "suggested";
+};
 type SharedAssetQuery = SharedAssetFilter & { limit?: number; offset?: number };
 export type AssetVersionGuard = Pick<SharedAsset, "id" | "version" | "metadata_etag">;
 
@@ -2349,6 +2354,9 @@ function directoryQuery(page: SharedAssetQuery) {
     if (page[key] != null && page[key] !== "") params.set(key, String(page[key]));
   }
   for (const key of assetFacets) for (const value of page[key] ?? []) params.append(key, value);
+  for (const [key, value] of Object.entries(page.labels ?? {})) {
+    if (key && value) params.append("label", `${key}=${value}`);
+  }
   return params.size ? `?${params}` : "";
 }
 
@@ -2972,6 +2980,12 @@ export const api = {
   sweepSharedAssetRetention: (projectId: string, body: { dry_run?: boolean; limit?: number } = { dry_run: true }) =>
     send<SharedAssetRetentionSweepResult>("POST", `/projects/${projectId}/shared-assets/retention/sweep`, body),
   restoreSharedAsset: (id: string) => send<SharedAsset>("POST", `/shared-assets/${id}/restore`),
+  reclassifyPlatformSharedAssets: (body?: { dry_run?: boolean }) =>
+    send<{ scheduled: boolean; dry_run: boolean; scope: "global"; rule_revision: number; pending: number }>(
+      "POST",
+      "/platform/shared-assets/reclassify",
+      body ?? {},
+    ),
   uploadProjectSharedAsset: (projectId: string, file: File, key: string, labels?: Record<string, string>) =>
     uploadSharedAsset(`/projects/${projectId}/shared-assets`, file, key, labels),
   uploadFindingSharedAsset: (findingId: string, file: File, key: string, labels?: Record<string, string>) =>
@@ -3041,6 +3055,22 @@ export const api = {
     send<FindingSummary>("PATCH", `/findings/${id}/verify-status`, body ?? { verify_status: "needs_human" }),
   closeFindingInconclusive: (id: string, body: FindingInconclusiveBody) =>
     send<{ finding_id: string; verify_status: string; round_id: string; mutation_id: string }>("PATCH", `/findings/${id}/verify-status`, body),
+  overrideFindingVulnology: (id: string, body: { reason: string; subject_revision: string }) =>
+    send<{
+      finding_id: string;
+      verify_status: string;
+      formal_verified: boolean;
+      blocking: boolean;
+      override: {
+        actor_id: string;
+        actor_type: string;
+        reason: string;
+        overridden_at: string;
+        subject_revision: string | null;
+        prior_status: string | null;
+      };
+      vulnology: Record<string, unknown> | null;
+    }>("POST", `/findings/${encodeURIComponent(id)}/vulnology/override`, body),
   forceFindingVerify: (id: string, body?: { reason?: string }) =>
     send<{
       finding_id: string;

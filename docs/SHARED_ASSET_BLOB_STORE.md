@@ -1,7 +1,7 @@
 # Shared Asset BlobStore
 
-> 状态：**as-built（#41/#158/#871/#1039/#1144/#1489/#1512/#1649/#1807）**；索引见 [`README.md`](README.md)。
-> 同步日期 2026-12-24。FR-ASSET-003 / FR-ASSET-004 覆盖目录分类与更新、按版本使用账本与显式保留期归档、阶段 B 作业选择接线与阶段 C 运行中 `request_shared_asset` 及双运行时 `published/` 按需只读子树交付。
+> 状态：**as-built（#41/#158/#871/#1039/#1144/#1489/#1512/#1649/#1806/#1807）**；索引见 [`README.md`](README.md)。
+> 同步日期 2026-12-24。FR-ASSET-003 / FR-ASSET-004 覆盖目录分类与更新、审计证据类规则与有界头部采样、业务标签筛选、按版本使用账本与显式保留期归档、阶段 B 作业选择接线与阶段 C 运行中 `request_shared_asset` 及双运行时 `published/` 按需只读子树交付。
 
 共享资产采用**元数据存 PostgreSQL、字节存可插拔 BlobStore** 的分层存储方案：
 
@@ -143,9 +143,10 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 文件创建和正文更新时，Scheduler 用本次提交的字节做本地判断。已通过原发布校验的文件走同一版本写入逻辑。列表接口返回结果，详情接口返回判断依据。数据库只保存结构代码、建议值和规则修订，不收录内部文件名、原文片段或模型判断。
 
-- [识别规则](../apps/scheduler/src/domains/shared-assets/recognition-rules.ts)在[独立解析线程](../apps/scheduler/src/domains/shared-assets/recognition.ts)中串行处理限定字节数内的完整输入，受独立内存、单次超时和队列上限约束。规则核对 JSON/YAML 清单、Expo/Tauri/macOS 应用属性列表、OpenTelemetry 日志、结构化表格与时间日志、完整 HTML、源码、Markdown、PDF 标志和小型 ZIP 目录，不读取压缩条目正文，不执行或外发文件。具体上限见识别实现及[文本预览上限](../apps/scheduler/src/domains/shared-assets/preview.ts)。
-- 接口定义本身不能证明产品领域。多种清单特征冲突、仅有文件后缀、超限或依据不足时，对应维度保留为空。大安装包、固件和通用二进制不保证自动识别。独立标注质量尚未验收，所有自动值仅作为建议。
-- [存量补算](../apps/scheduler/src/domains/shared-assets/classification-backfill.ts)随平台维护门启动，按版本创建时间从新到旧分批处理活跃资产的当前版。后台串行使用独立读取名额，交互读取满载时让行。超限文件仅记录超限。其余版本先复核字节数与摘要，再在资产行锁内核对活跃状态、版本、摘要和规则修订。缺件或读取失败保留待识别，有限重试后仍可按名称找到。补算不覆盖人工值，不修改内容时间和分类之外的记录。
+- [识别规则](../apps/scheduler/src/domains/shared-assets/recognition-rules.ts)在[独立解析线程](../apps/scheduler/src/domains/shared-assets/recognition.ts)中串行处理受控输入，受独立内存、单次超时和队列上限约束。规则只读文件字节内容，不读取文件名后缀或用户可控标签，不展开压缩条目，不执行或外发文件、不跟随数据内路径或地址。规则覆盖 JSON/YAML 清单、Expo/Tauri/macOS 应用属性列表、SARIF 与结构化 JSON 记录集/测试结果、NDJSON/JSONL 结构化日志与记录集、OpenTelemetry 日志、结构化分隔表格与时间戳日志（含方括号与 Python 日志格式）、完整 HTML、多语句源码（Shebang/JS/TS/Python/C/C++/Go/Rust）、Markdown、PDF 标志、小型 ZIP 目录及 GZIP/POSIX TAR 归档头。超出 [ASSET_INSPECTION_MAX_BYTES](../apps/scheduler/src/domains/shared-assets/recognition.ts) 且不超过 [ASSET_HEAD_SAMPLE_MAX_FILE_BYTES](../apps/scheduler/src/domains/shared-assets/recognition.ts) 的文件仅将有界头部前缀传入解析线程做头部采样，仅对可由前缀确定验证的结构给出格式或建议，其余大文件保持独立 `limit` 语义。
+- 接口定义本身不能证明产品领域。多种清单特征冲突、仅有文件后缀、超限、归档本身或依据不足时，对应维度保留为空。大安装包、固件和通用二进制不保证自动识别。独立标注质量尚未验收，所有自动值仅作为建议。
+- [存量补算](../apps/scheduler/src/domains/shared-assets/classification-backfill.ts)随平台维护门启动，按版本创建时间从新到旧分批处理活跃资产的当前版；递增 [ASSET_RULE_REVISION](../apps/scheduler/src/domains/shared-assets/recognition.ts) 后自动触发重算，也可由具备 `assets:manage` 的管理员经 `POST /platform/shared-assets/reclassify` 只读预览（`dry_run: true`）或显式唤醒全局补算任务（审计如实记录 `scope: "global"`，不开放项目级写权限代触全局维护）。后台串行使用独立读取名额，交互读取满载时让行。超出头部采样上限的文件仅记录 `limit`；其余版本在流式核对完整字节数与摘要时仅保留有界前缀，再在资产行锁内核对活跃状态、版本、摘要和规则修订。缺件或读取失败保留待识别，有限重试后仍可按名称找到。补算不覆盖人工值，不修改旧版本、已归档资产、内容时间和分类之外的记录。
+- **业务标签精确筛选（#1806）**：三个目录接口均支持可选重复参数 `label=key=value`（仅对已授权作用域内的 `labels_json` 做精确包含匹配，如 `round`、`finding_id`、`outcome`、`evidence_kind`），与文件内容分类严格分离，不反向参与或修改自动分类观察结果。
 
 **如何更正**
 

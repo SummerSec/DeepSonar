@@ -128,15 +128,22 @@ test("vulnology client: resolves explicit bin or auto-discovers fallback", () =>
   assert.ok(auto.bin.length > 0);
 });
 
-test("vulnology gate: rejected verdict propagates exact failed_gates when enforce=true", async () => {
+test("vulnology gate: anchored rejected verdict blocks with failed_gates under enforce=true; unanchored rejected fails open", async () => {
+  const sha = "a".repeat(64);
   const { gate, strategy } = makePassingGate();
   const evidence = {
     review: [
       {
         node_id: "fact-1",
+        finding_id: "f-2",
+        source_job_id: "job-review",
+        job_status: "succeeded",
+        outcome: "supports",
+        subject_revision: "rev-1",
         body_json: {
           vulnology: {
             rule: "finding.gate",
+            sources: [{ path: "src/gate.cc", sha256: sha, start_byte: 0, end_byte: 32 }],
             evidence: { dummy: true },
           },
         },
@@ -145,13 +152,16 @@ test("vulnology gate: rejected verdict propagates exact failed_gates when enforc
     test: [],
   };
   const audit = await applyVulnologyGateToConfirm(
-    { id: "f-2" },
+    { id: "f-2", job_id: "job-maker" },
     evidence,
     gate,
     strategy,
     {
       enabled: true,
       enforce: true,
+      subjectRevision: "rev-1",
+      originJobId: "job-maker",
+      authoritativeFrozenDigests: [sha],
       client: {
         async verify() {
           return {
@@ -162,7 +172,7 @@ test("vulnology gate: rejected verdict propagates exact failed_gates when enforc
             lifted_parents: [],
             failed_gates: ["Chrome.GateC.MiraclePtr_PROTECTED"],
             axioms: [],
-            verified_sources: [],
+            verified_sources: [{ path: "src/gate.cc", sha256: sha, start_byte: 0, end_byte: 32, byte_count: 32 }],
             elapsed_ms: 1.2,
             error: "Lean 4 内核拒绝证明项",
           };
@@ -171,11 +181,59 @@ test("vulnology gate: rejected verdict propagates exact failed_gates when enforc
     },
   );
   assert.equal(audit.status, "rejected");
+  assert.equal(audit.would_block, true);
   assert.equal(audit.blocking, true);
   assert.equal(strategy.ok, false);
   assert.ok(strategy.required_missing.includes("vulnology:Chrome.GateC.MiraclePtr_PROTECTED"));
   assert.ok(audit.correction_hint && audit.correction_hint.includes("Chrome.GateC.MiraclePtr_PROTECTED"));
   assert.ok(strategy.reasons.some((r) => r.startsWith("vulnology_hint:")));
+
+  // Unanchored rejected (e.g. black-box / missing frozen source anchor) fails open under #1809 graded policy
+  const unanchored = makePassingGate();
+  const unanchoredAudit = await applyVulnologyGateToConfirm(
+    { id: "f-2", job_id: "job-maker" },
+    {
+      review: [
+        {
+          node_id: "fact-1",
+          finding_id: "f-2",
+          source_job_id: "job-review",
+          job_status: "succeeded",
+          outcome: "supports",
+          subject_revision: "rev-1",
+          body_json: { vulnology: { rule: "finding.gate", evidence: { dummy: true } } },
+        },
+      ],
+      test: [],
+    },
+    unanchored.gate,
+    unanchored.strategy,
+    {
+      enabled: true,
+      enforce: true,
+      subjectRevision: "rev-1",
+      originJobId: "job-maker",
+      client: {
+        async verify() {
+          return {
+            verdict: "rejected",
+            rule: "finding.gate",
+            reportable: false,
+            lifted_parents: [],
+            failed_gates: ["Chrome.GateC.MiraclePtr_PROTECTED"],
+            axioms: [],
+            verified_sources: [],
+            elapsed_ms: 1.0,
+            error: "未锚定源码前提不满足",
+          };
+        },
+      },
+    },
+  );
+  assert.equal(unanchoredAudit.status, "rejected");
+  assert.equal(unanchoredAudit.would_block, false);
+  assert.equal(unanchoredAudit.blocking, false);
+  assert.equal(unanchored.strategy.ok, true);
 });
 
 test("vulnology gate: profile governance requires request only for listed profiles", async () => {
@@ -811,9 +869,11 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
     assert.equal(audit.sources_anchored, false);
     assert.equal(audit.artifact_anchored, false);
     assert.equal(audit.formal_verified, false);
-    assert.equal(audit.blocking, true);
+    // #1809 分级 fail-open：无源码锚定的 deduction_only 诚实保留 formal_verified=false，但不误拦有效黑盒/无源码 Finding
+    assert.equal(audit.would_block, false);
+    assert.equal(audit.blocking, false);
     assert.ok(audit.failed_gates.includes("Vulnology.unanchored_deduction"));
-    assert.equal(strategy.ok, false);
+    assert.equal(strategy.ok, true);
   }
 
   // 1c. Submitter self-declared artifact_refs & observed_content_digests WITHOUT authoritative platform manifest -> stays deduction_only (never formal_verified)
@@ -866,9 +926,11 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
     assert.equal(audit.sources_anchored, true);
     assert.equal(audit.artifact_anchored, false);
     assert.equal(audit.formal_verified, false);
-    assert.equal(audit.blocking, true);
+    // #1809 分级 fail-open：缺少平台权威冻结清单时诚实记 deduction_only，不误拦确认
+    assert.equal(audit.would_block, false);
+    assert.equal(audit.blocking, false);
     assert.ok(audit.failed_gates.includes("Vulnology.authoritative_anchor_unavailable"));
-    assert.equal(strategy.ok, false);
+    assert.equal(strategy.ok, true);
   }
 
   // 1d. Submitter self-declared artifact_refs match sources, BUT contradict platform authoritativeFrozenDigests -> rejected (unfrozen_source_digest)
@@ -996,8 +1058,9 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
     assert.equal(audit.sources_anchored, true);
     assert.equal(audit.artifact_anchored, false);
     assert.equal(audit.formal_verified, false);
+    assert.equal(audit.blocking, false);
     assert.ok(audit.failed_gates.includes("Vulnology.authoritative_anchor_unavailable"));
-    assert.equal(strategy.ok, false);
+    assert.equal(strategy.ok, true);
   }
 
   // 1f. Platform CAS resolver binds strictly to exact factId, sourceJobId, findingId, subjectRevision, and non-null sa.finding_id
