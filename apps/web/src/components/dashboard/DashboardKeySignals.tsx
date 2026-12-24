@@ -28,21 +28,19 @@ import {
   type DashboardSignalTab,
   type DashboardWindowSummary,
 } from "../../dashboard-overview";
-import {
-  FINDING_SEVERITY_LABELS,
-  FINDING_VERIFY_LABELS,
-  normalizeFindingSeverityKey,
-  normalizeFindingVerifyKey,
-} from "../../finding-verification";
 import type { TaskAction } from "../../task-workbench/types";
 import { EmptyState, STATUS_LABEL, relativeTime } from "../../ui";
-import { toInspectedFinding, type DashboardInspectedItem, type InspectedFinding } from "./DashboardSignalDrawer";
+import { toInspectedFinding, type DashboardInspectedItem } from "./DashboardSignalDrawer";
+import {
+  buildRankedFindings,
+  filterFindingsBySlice,
+  resolveFindingSeverityBadge,
+  resolveFindingVerifyBadge,
+  resolveSelectedFindingSliceTotal,
+  type DashboardSliceFilter,
+} from "./dashboard-finding-slice";
 
-export interface DashboardSliceFilter {
-  group: "severity" | "findings" | "jobs" | "role";
-  key: string;
-  label: string;
-}
+export type { DashboardSliceFilter };
 
 export interface UnifiedProjectRow {
   id: string;
@@ -57,26 +55,6 @@ export interface UnifiedProjectRow {
 const DEFAULT_FOCUS_VISIBLE = 6;
 const FAILURE_STATUSES = new Set(["failed", "timeout", "orphan"]);
 const ACTIVE_STATUSES = new Set(["pending", "claimed", "provisioning", "running", "waiting_human"]);
-const SEVERITY_RANK: Record<string, number> = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
-
-const SEVERITY_TONE: Record<string, "down" | "high" | "warn" | "neutral"> = {
-  critical: "down",
-  high: "high",
-  medium: "warn",
-  low: "neutral",
-  info: "neutral",
-  unset: "neutral",
-};
-
-const VERIFY_TONE: Record<string, "live" | "accent" | "warn" | "down" | "neutral"> = {
-  confirmed: "live",
-  verifying: "accent",
-  pending: "neutral",
-  needs_human: "warn",
-  inconclusive: "warn",
-  refuted: "down",
-  false_positive: "neutral",
-};
 
 const ACTION_KIND_META: Record<
   TaskAction["kind"],
@@ -229,53 +207,18 @@ export function DashboardKeySignals({
   );
 
   // 合并服务端 open_high_risk 与当前发现列表，保证高危/待人工/已确认关键发现全部可下钻检视。
-  const rankedFindings = useMemo<InspectedFinding[]>(() => {
-    const map = new Map<string, InspectedFinding>();
-    for (const item of ops?.findings.open_high_risk.items ?? []) {
-      map.set(item.id, toInspectedFinding(item, findingById.get(item.id)));
-    }
-    for (const item of findings) {
-      if (!map.has(item.id)) map.set(item.id, toInspectedFinding(item, item));
-    }
-    const list = Array.from(map.values());
-    list.sort((a, b) => {
-      const sevDiff = (SEVERITY_RANK[(b.severity ?? "").toLowerCase()] ?? -1) - (SEVERITY_RANK[(a.severity ?? "").toLowerCase()] ?? -1);
-      if (sevDiff !== 0) return sevDiff;
-      const aNeeds = a.verify_status === "needs_human" ? 2 : a.verify_status === "confirmed" ? 1 : 0;
-      const bNeeds = b.verify_status === "needs_human" ? 2 : b.verify_status === "confirmed" ? 1 : 0;
-      if (bNeeds !== aNeeds) return bNeeds - aNeeds;
-      return b.created_at.localeCompare(a.created_at);
-    });
-    return list;
-  }, [findingById, findings, ops?.findings.open_high_risk.items]);
-
-  const visibleFindings = useMemo(() => {
-    if (sliceFilter?.group === "severity") {
-      const target = sliceFilter.key.trim().toLowerCase();
-      return rankedFindings.filter((item) => normalizeFindingSeverityKey(item.severity) === target);
-    }
-    if (sliceFilter?.group === "findings") {
-      const target = sliceFilter.key.trim().toLowerCase();
-      return rankedFindings.filter((item) => normalizeFindingVerifyKey(item.verify_status) === target);
-    }
-    return rankedFindings;
-  }, [rankedFindings, sliceFilter]);
-
-  const selectedFindingSliceTotal = useMemo(() => {
-    if (!sliceFilter) return null;
-    const target = sliceFilter.key.trim().toLowerCase();
-    if (sliceFilter.group === "severity") {
-      return (ops?.findings.severity ?? [])
-        .filter((item) => normalizeFindingSeverityKey(item.key) === target)
-        .reduce((sum, item) => sum + item.count, 0);
-    }
-    if (sliceFilter.group === "findings") {
-      return (ops?.findings.verify_status ?? [])
-        .filter((item) => normalizeFindingVerifyKey(item.key) === target)
-        .reduce((sum, item) => sum + item.count, 0);
-    }
-    return null;
-  }, [ops?.findings.severity, ops?.findings.verify_status, sliceFilter]);
+  const rankedFindings = useMemo(
+    () => buildRankedFindings(ops?.findings.open_high_risk.items ?? [], findings, findingById),
+    [findingById, findings, ops?.findings.open_high_risk.items],
+  );
+  const visibleFindings = useMemo(
+    () => filterFindingsBySlice(rankedFindings, sliceFilter),
+    [rankedFindings, sliceFilter],
+  );
+  const selectedFindingSliceTotal = useMemo(
+    () => resolveSelectedFindingSliceTotal(ops, sliceFilter),
+    [ops, sliceFilter],
+  );
   const hasOutsideWindowFindings =
     selectedFindingSliceTotal !== null && selectedFindingSliceTotal > visibleFindings.length;
 
@@ -586,16 +529,8 @@ export function DashboardKeySignals({
               onPointerLeave={stableFindings.onLeave}
             >
               {stableFindings.ordered.slice(0, 12).map((finding) => {
-                const sevKey = normalizeFindingSeverityKey(finding.severity);
-                const sev = {
-                  label: FINDING_SEVERITY_LABELS[sevKey] ?? finding.severity?.trim() ?? "未分级",
-                  tone: SEVERITY_TONE[sevKey] ?? ("neutral" as const),
-                };
-                const verKey = normalizeFindingVerifyKey(finding.verify_status);
-                const ver = {
-                  label: FINDING_VERIFY_LABELS[verKey] ?? finding.verify_status,
-                  tone: VERIFY_TONE[verKey] ?? ("neutral" as const),
-                };
+                const sev = resolveFindingSeverityBadge(finding.severity);
+                const ver = resolveFindingVerifyBadge(finding.verify_status);
                 const directHref = finding.canvas_id
                   ? `/projects/${finding.project_id}/tasks/${finding.canvas_id}`
                   : `/projects/${finding.project_id}/findings`;

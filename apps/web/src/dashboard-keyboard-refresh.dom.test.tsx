@@ -782,7 +782,8 @@ test("#1805 超过默认 500 条加载窗口时，点击图例显示已加载 0 
         ],
         disposition: [{ key: "open", count: 501 }],
         verify_status: [
-          { key: "pending", count: 500 },
+          { key: "pending", count: 499 },
+          { key: "confirmed", count: 2 },
           { key: "refuted", count: 1 },
         ],
         open_high_risk: { total: 0, truncated: false, items: [] },
@@ -816,7 +817,7 @@ test("#1805 超过默认 500 条加载窗口时，点击图例显示已加载 0 
     projects: async () => [project],
     jobs: async () => [job],
     findings: async () => [
-      makeFinding({ id: "f-in-window", title: "Window medium finding", severity: "medium", verify_status: "pending", disposition: "open" }),
+      makeFinding({ id: "f-in-window", title: "Window medium finding", severity: "medium", verify_status: "confirmed", disposition: "open" }),
     ],
   });
 
@@ -844,6 +845,9 @@ test("#1805 超过默认 500 条加载窗口时，点击图例显示已加载 0 
 
     await act(async () => { pillByLabel("已反驳")!.click(); });
     assert.match(doc.body.textContent ?? "", /已加载 0 \/ 1 条发现/);
+
+    await act(async () => { pillByLabel("已确认")!.click(); });
+    assert.match(doc.body.textContent ?? "", /已加载 1 \/ 2 条（仅筛选最近已加载窗口）/);
   } finally {
     await act(async () => root.unmount());
     Object.assign(api, origApi);
