@@ -10,7 +10,7 @@ const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 if (!testDatabaseUrl) {
   test("credential project scope integration requires TEST_DATABASE_URL (skipped)", { skip: "TEST_DATABASE_URL is not set" }, () => {});
 } else {
-  test("project-scoped credential actors see global+own data and mutate only own project", async () => {
+  test("credential project scope and active-job agent_cli guards", async (t) => {
     const adminUrl = new URL(testDatabaseUrl);
     adminUrl.pathname = "/postgres";
     const admin = (await import("postgres")).default(adminUrl.toString(), { max: 1 });
@@ -109,11 +109,18 @@ if (!testDatabaseUrl) {
         INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
         VALUES ('scope-read-token', ${ownProjectId}, ${readOnlyToken.prefix}, ${readOnlyToken.hash}, ${["projects:read", "agents:read"]})`;
       const readOnlyHeaders = { authorization: `Bearer ${readOnlyToken.plaintext}` };
+      const adminToken = generateToken();
+      await sql`
+        INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
+        VALUES ('scope-admin-token', NULL, ${adminToken.prefix}, ${adminToken.hash}, ${["admin"]})`;
+      const adminHeaders = { authorization: `Bearer ${adminToken.plaintext}` };
       const inject = async (method: ScopeHttpMethod, url: string, payload?: unknown, requestHeaders = headers): Promise<InjectResponse> => {
         const options: Record<string, unknown> = { method, url, headers: requestHeaders };
         if (payload !== undefined) options.payload = payload;
         return app.inject(options as never) as unknown as Promise<InjectResponse>;
       };
+
+      await t.test("project-scoped credential actors see global+own data and mutate only own project", async () => {
 
       const projectsResponse = await inject("GET", "/projects");
       assert.equal(projectsResponse.statusCode, 200, projectsResponse.payload);
@@ -229,140 +236,79 @@ if (!testDatabaseUrl) {
         assert.equal(readOnlyResponse.statusCode, 403, `read-only token ${suffix}: ${readOnlyResponse.payload}`);
       }
 
-      // #690: batch-bind removed.
-      const removed = await inject("POST", "/credentials/batch-bind", {
+      // #690: batch-bind removed; non-admin hits fail-closed default admin scope (403) and admin sees 404.
+      const batchBindPayload = {
         credential_id: globalCredentialId,
         role_config_ids: [ownRoleConfigId],
         mode: "bind",
         idempotency_key: "scope-removed-1",
+      };
+      const removedScoped = await inject("POST", "/credentials/batch-bind", batchBindPayload);
+      assert.equal(removedScoped.statusCode, 403, removedScoped.payload);
+      const removedAdmin = await inject("POST", "/credentials/batch-bind", batchBindPayload, adminHeaders);
+      assert.equal(removedAdmin.statusCode, 404, removedAdmin.payload);
       });
-      assert.equal(removed.statusCode, 404, removed.payload);
 
-    } finally {
-      if (closeApp) await closeApp().catch(() => undefined);
-      if (endSql) await endSql().catch(() => undefined);
-      if (databaseCreated) await admin.unsafe(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`).catch(() => undefined);
-      await admin.end().catch(() => undefined);
-    }
-  });
+      // Reuse the process-scoped isolated DB and Fastify app because ESM caches ./db.js and ./config.js.
+      await t.test("#707 Phase 1: PATCH agent_cli refused while credential held by running job", async () => {
+        const projectId = randomUUID();
+        await sql`INSERT INTO projects (id, name) VALUES (${projectId}, 'inuse')`;
+        const credId = randomUUID();
+        const enc = encryptSecret("inuse-secret");
+        await sql`
+          INSERT INTO credentials (
+            id, name, kind, provider, project_id, ciphertext, nonce, auth_tag, fingerprint, last4,
+            status, agent_cli
+          ) VALUES (
+            ${credId}, 'inuse-account', 'llm_provider', 'anthropic', ${projectId},
+            ${enc.ciphertext}, ${enc.nonce}, ${enc.auth_tag}, 'fp-inuse', 'cret',
+            'active', 'pi'
+          )`;
+        const runningJobId = randomUUID();
+        await sql`
+          INSERT INTO jobs (id, project_id, type, status, agent_snapshot_json)
+          VALUES (${runningJobId}, ${projectId}, 'inuse', 'running', ${sql.json({
+            credential_id: credId,
+            agent_cli: 'pi',
+            credential_provider: 'anthropic',
+          } as never)})`;
 
-  test("#707 Phase 1: PATCH agent_cli refused while credential held by running job", async () => {
-    const adminUrl = new URL(testDatabaseUrl);
-    adminUrl.pathname = "/postgres";
-    const admin = (await import("postgres")).default(adminUrl.toString(), { max: 1 });
-    const databaseName = `deepsonar_cred_inuse_${process.pid}_${Date.now()}_${randomUUID().slice(0, 8)}`;
-    const targetUrl = new URL(testDatabaseUrl);
-    targetUrl.pathname = `/${databaseName}`;
-    targetUrl.search = "";
-    let databaseCreated = false;
-    let closeApp: (() => Promise<unknown>) | null = null;
-    let endSql: (() => Promise<unknown>) | null = null;
-    try {
-      await admin.unsafe(`CREATE DATABASE "${databaseName}"`);
-      databaseCreated = true;
-      process.env.DATABASE_URL = targetUrl.toString();
-      process.env.DEEPSONAR_AUTH_REQUIRED = "false";
-      process.env.DEEPSONAR_MASTER_KEY = "00".repeat(32);
-      process.env.AGENT_MODE = "fake";
+        const patch = await inject("PATCH", `/credentials/${credId}`, { agent_cli: "dsh" }, adminHeaders);
+        assert.equal(patch.statusCode, 409, patch.payload);
+        const body = JSON.parse(patch.payload) as Record<string, unknown>;
+        assert.equal(body.error_code, "CREDENTIAL_IN_USE_BY_RUNNING_JOBS");
 
-      const [fastifyModule, websocketModule, dbModule, routesModule, credentialsModule] = await Promise.all([
-        import("fastify"),
-        import("@fastify/websocket"),
-        import("./db.js"),
-        import("./routes.js"),
-        import("./credentials.js"),
-      ]);
-      const { default: Fastify } = fastifyModule;
-      const { default: websocket } = websocketModule;
-      const { migrate, sql } = dbModule;
-      const { registerRoutes } = routesModule;
-      const { encryptSecret } = credentialsModule;
-      endSql = () => sql.end({ timeout: 5 });
-      await migrate();
-      const app = Fastify({ logger: false });
-      await app.register(websocket);
-      registerRoutes(app);
-      await app.ready();
-      closeApp = () => app.close();
+        // #707 + #1554：在跑任务期间解除 agent_cli 绑定同样必须被 409 拦截；任务终态后可切换为共享凭据（agent_cli=null）。
+        const blockedNullPatch = await inject("PATCH", `/credentials/${credId}`, { agent_cli: null }, adminHeaders);
+        assert.equal(blockedNullPatch.statusCode, 409, blockedNullPatch.payload);
+        assert.equal(JSON.parse(blockedNullPatch.payload).error_code, "CREDENTIAL_IN_USE_BY_RUNNING_JOBS");
 
-      const projectId = randomUUID();
-      await sql`INSERT INTO projects (id, name) VALUES (${projectId}, 'inuse')`;
-      const credId = randomUUID();
-      const enc = encryptSecret("inuse-secret");
-      await sql`
-        INSERT INTO credentials (
-          id, name, kind, provider, project_id, ciphertext, nonce, auth_tag, fingerprint, last4,
-          status, agent_cli
-        ) VALUES (
-          ${credId}, 'inuse-account', 'llm_provider', 'anthropic', ${projectId},
-          ${enc.ciphertext}, ${enc.nonce}, ${enc.auth_tag}, 'fp-inuse', 'cret',
-          'active', 'pi'
-        )`;
-      const runningJobId = randomUUID();
-      await sql`
-        INSERT INTO jobs (id, project_id, type, status, agent_snapshot_json)
-        VALUES (${runningJobId}, ${projectId}, 'inuse', 'running', ${sql.json({
-          credential_id: credId,
-          agent_cli: 'pi',
-          credential_provider: 'anthropic',
-        } as never)})`;
+        await sql`UPDATE jobs SET status = 'succeeded', finished_at = now() WHERE id = ${runningJobId}`;
+        const allowedNullPatch = await inject("PATCH", `/credentials/${credId}`, { agent_cli: null }, adminHeaders);
+        assert.equal(allowedNullPatch.statusCode, 200, allowedNullPatch.payload);
+        assert.equal(JSON.parse(allowedNullPatch.payload).agent_cli, null);
 
-      type InjectResponse = { statusCode: number; payload: string };
-      const patch = await (app.inject({
-        method: "PATCH",
-        url: `/credentials/${credId}`,
-        payload: { agent_cli: "dsh" },
-      }) as unknown as Promise<InjectResponse>);
-      assert.equal(patch.statusCode, 409, patch.payload);
-      const body = JSON.parse(patch.payload) as Record<string, unknown>;
-      assert.equal(body.error_code, "CREDENTIAL_IN_USE_BY_RUNNING_JOBS");
-
-      // #707 + #1554：在跑任务期间解除 agent_cli 绑定同样必须被 409 拦截；任务终态后可切换为共享凭据（agent_cli=null）。
-      const blockedNullPatch = await (app.inject({
-        method: "PATCH",
-        url: `/credentials/${credId}`,
-        payload: { agent_cli: null },
-      }) as unknown as Promise<InjectResponse>);
-      assert.equal(blockedNullPatch.statusCode, 409, blockedNullPatch.payload);
-      assert.equal(JSON.parse(blockedNullPatch.payload).error_code, "CREDENTIAL_IN_USE_BY_RUNNING_JOBS");
-
-      await sql`UPDATE jobs SET status = 'succeeded', finished_at = now() WHERE id = ${runningJobId}`;
-      const allowedNullPatch = await (app.inject({
-        method: "PATCH",
-        url: `/credentials/${credId}`,
-        payload: { agent_cli: null },
-      }) as unknown as Promise<InjectResponse>);
-      assert.equal(allowedNullPatch.statusCode, 200, allowedNullPatch.payload);
-      assert.equal(JSON.parse(allowedNullPatch.payload).agent_cli, null);
-
-      // #1554：未指定 agent_cli 时默认创建 CLI 无关共享凭据（agent_cli=null）；统一网关显式限定单一 CLI 则拒绝。
-      const createShared = await (app.inject({
-        method: "POST",
-        url: "/credentials",
-        payload: {
+        // #1554：未指定 agent_cli 时默认创建 CLI 无关共享凭据（agent_cli=null）；统一网关显式限定单一 CLI 则拒绝。
+        const createShared = await inject("POST", "/credentials", {
           name: "shared-default-cli",
           kind: "llm_provider",
           provider: "anthropic",
           secret: "secret-shared-cli",
-        },
-      }) as unknown as Promise<InjectResponse>);
-      assert.equal(createShared.statusCode, 201, createShared.payload);
-      assert.equal(JSON.parse(createShared.payload).agent_cli, null);
+        }, adminHeaders);
+        assert.equal(createShared.statusCode, 201, createShared.payload);
+        assert.equal(JSON.parse(createShared.payload).agent_cli, null);
 
-      const gatewayPinned = await (app.inject({
-        method: "POST",
-        url: "/credentials",
-        payload: {
+        const gatewayPinned = await inject("POST", "/credentials", {
           name: "gateway-pinned-rejected",
           kind: "llm_provider",
           provider: "gateway",
           agent_cli: "pi",
           secret: "secret-gateway-pinned",
           metadata: { base_url: "http://127.0.0.1/v1" },
-        },
-      }) as unknown as Promise<InjectResponse>);
-      assert.equal(gatewayPinned.statusCode, 400, gatewayPinned.payload);
-      assert.equal(JSON.parse(gatewayPinned.payload).error_code, "CREDENTIAL_CLI_INCOMPATIBLE");
+        }, adminHeaders);
+        assert.equal(gatewayPinned.statusCode, 400, gatewayPinned.payload);
+        assert.equal(JSON.parse(gatewayPinned.payload).error_code, "CREDENTIAL_CLI_INCOMPATIBLE");
+      });
     } finally {
       if (closeApp) await closeApp().catch(() => undefined);
       if (endSql) await endSql().catch(() => undefined);
