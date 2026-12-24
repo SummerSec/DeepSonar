@@ -9,7 +9,8 @@
  * 4. 历史 Finding 计数严格按当前 Job 的 `project_id` 查询并排除当前 `canvas_id`；查询异常记录告警后安全降级为 0，不阻断 Hub 启动。
  */
 
-import type { sql } from "./db.js";
+import type { SqlExecutor } from "./db-types.js";
+import { readNonNegativeInt } from "./json-record.js";
 import { canonical, sha256 } from "./domains/project-knowledge/types.js";
 import { countUnclassifiedSharedAssetEntries } from "./domains/shared-assets/job-selection.js";
 
@@ -29,7 +30,7 @@ const ASSET_FREE_ISOLATION_MODES = new Set([
   "independent_review",
 ]);
 
-export type HubProjectReuseBaselineDb = typeof sql;
+export type HubProjectReuseBaselineDb = SqlExecutor;
 
 export interface HubProjectReuseCounts {
   readonly priorFindingsTotal: number;
@@ -75,11 +76,6 @@ export interface LoadHubProjectReuseBaselineInput {
   readonly canvasId: string | null;
   readonly snapshot: HubProjectReuseSnapshotLike;
   readonly controlToolNames: readonly string[];
-}
-
-function nonNegativeInt(value: unknown): number {
-  const num = Number(value);
-  return Number.isFinite(num) ? Math.max(0, Math.trunc(num)) : 0;
 }
 
 /** 判断当前 Job 是否允许注入 Hub 首轮跨任务复用基线（严格排除盲审、报告、治理与非首轮触发）。 */
@@ -164,18 +160,18 @@ export function buildHubProjectReuseBaselinePrompt(
   const hasSearchSkills = controlToolNames.includes("search_skills");
   const hasListSharedAssets = controlToolNames.includes("list_shared_assets");
 
-  const priorFindingsTotal = hasGraphQuery ? nonNegativeInt(counts.priorFindingsTotal) : 0;
-  const priorConfirmedFindings = hasGraphQuery ? Math.min(priorFindingsTotal, nonNegativeInt(counts.priorConfirmedFindings)) : 0;
-  const priorRefutedOrFpFindings = hasGraphQuery ? Math.min(priorFindingsTotal, nonNegativeInt(counts.priorRefutedOrFpFindings)) : 0;
-  const priorFindingCanvases = hasGraphQuery ? nonNegativeInt(counts.priorFindingCanvases) : 0;
-  const projectMemoryCount = hasSearchKnowledge ? nonNegativeInt(counts.projectMemoryCount) : 0;
-  const projectSkillCount = hasSearchSkills ? nonNegativeInt(counts.projectSkillCount) : 0;
-  const sharedAssetCandidateCount = hasListSharedAssets ? nonNegativeInt(counts.sharedAssetCandidateCount) : 0;
+  const priorFindingsTotal = hasGraphQuery ? readNonNegativeInt(counts.priorFindingsTotal) : 0;
+  const priorConfirmedFindings = hasGraphQuery ? Math.min(priorFindingsTotal, readNonNegativeInt(counts.priorConfirmedFindings)) : 0;
+  const priorRefutedOrFpFindings = hasGraphQuery ? Math.min(priorFindingsTotal, readNonNegativeInt(counts.priorRefutedOrFpFindings)) : 0;
+  const priorFindingCanvases = hasGraphQuery ? readNonNegativeInt(counts.priorFindingCanvases) : 0;
+  const projectMemoryCount = hasSearchKnowledge ? readNonNegativeInt(counts.projectMemoryCount) : 0;
+  const projectSkillCount = hasSearchSkills ? readNonNegativeInt(counts.projectSkillCount) : 0;
+  const sharedAssetCandidateCount = hasListSharedAssets ? readNonNegativeInt(counts.sharedAssetCandidateCount) : 0;
   const unclassifiedSharedAssetCount = hasListSharedAssets
-    ? Math.min(sharedAssetCandidateCount, nonNegativeInt(counts.unclassifiedSharedAssetCount))
+    ? Math.min(sharedAssetCandidateCount, readNonNegativeInt(counts.unclassifiedSharedAssetCount))
     : 0;
   const unclassifiedAgentSharedAssetCount = hasListSharedAssets
-    ? Math.min(unclassifiedSharedAssetCount, nonNegativeInt(counts.unclassifiedAgentSharedAssetCount))
+    ? Math.min(unclassifiedSharedAssetCount, readNonNegativeInt(counts.unclassifiedAgentSharedAssetCount))
     : 0;
 
   if (
@@ -282,10 +278,10 @@ export async function loadHubProjectReuseBaselinePrompt(
         JOIN canvases c ON c.id = j.canvas_id AND c.project_id = f.project_id
         WHERE f.project_id = ${input.projectId}::uuid
           AND j.canvas_id IS DISTINCT FROM ${input.canvasId}`;
-      priorFindingsTotal = nonNegativeInt(row?.total);
-      priorConfirmedFindings = nonNegativeInt(row?.confirmed);
-      priorRefutedOrFpFindings = nonNegativeInt(row?.refuted_or_fp);
-      priorFindingCanvases = nonNegativeInt(row?.prior_canvases);
+      priorFindingsTotal = readNonNegativeInt(row?.total);
+      priorConfirmedFindings = readNonNegativeInt(row?.confirmed);
+      priorRefutedOrFpFindings = readNonNegativeInt(row?.refuted_or_fp);
+      priorFindingCanvases = readNonNegativeInt(row?.prior_canvases);
     } catch (error) {
       console.warn("[hub-project-reuse-baseline] failed to count prior project findings", {
         projectId: input.projectId,

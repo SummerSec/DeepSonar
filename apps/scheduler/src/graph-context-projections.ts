@@ -9,7 +9,8 @@ import type {
   WorkspaceSnapshotKind,
   WorkspaceSnapshotOrigin,
 } from "@deepsonar/shared-types";
-import type { sql } from "./db.js";
+import type { SqlExecutor } from "./db-types.js";
+import { asJsonRecord, readNonNegativeInt, readStringField } from "./json-record.js";
 import type { GraphScope } from "./graph.js";
 import { loadCoverageFrontierCounts } from "./domains/coverage-frontier/store.js";
 import type { CoverageFrontierCounts } from "./domains/coverage-frontier/model.js";
@@ -134,24 +135,20 @@ export function projectWorkspaceSnapshotsForScope(
       }
     }
     const mountPath = mountPathForWorkspaceSnapshot(kind);
-    const meta = row.source_meta_json && typeof row.source_meta_json === "object" && !Array.isArray(row.source_meta_json)
-      ? row.source_meta_json
-      : {};
-    const sourceRevision = typeof meta.source_revision === "string" && meta.source_revision.trim()
-      ? truncate(meta.source_revision, 80)
-      : undefined;
-    const toolVersion = typeof meta.tool_version === "string" && meta.tool_version.trim()
-      ? truncate(meta.tool_version, 80)
-      : undefined;
+    const meta = asJsonRecord(row.source_meta_json);
+    const rawSourceRevision = readStringField(meta, "source_revision");
+    const sourceRevision = rawSourceRevision ? truncate(rawSourceRevision, 80) : undefined;
+    const rawToolVersion = readStringField(meta, "tool_version");
+    const toolVersion = rawToolVersion ? truncate(rawToolVersion, 80) : undefined;
     projected.push({
       snapshot_id: String(row.id),
       kind,
-      snapshot_version: Math.max(1, Math.trunc(Number(row.snapshot_version ?? 1))),
+      snapshot_version: Math.max(1, readNonNegativeInt(row.snapshot_version, 1)),
       content_sha256: String(row.content_sha256),
       mount_path: mountPath,
       origin,
-      file_count: Math.max(0, Math.trunc(Number(row.file_count ?? 0))),
-      archive_bytes: Math.max(0, Math.trunc(Number(row.archive_bytes ?? 0))),
+      file_count: readNonNegativeInt(row.file_count, 0),
+      archive_bytes: readNonNegativeInt(row.archive_bytes, 0),
       ...(sourceRevision ? { source_revision: sourceRevision } : {}),
       ...(toolVersion ? { tool_version: toolVersion } : {}),
     });
@@ -205,7 +202,7 @@ export function projectCoverageFrontierForScope(
 
 /** 只读加载 Canvas 活跃工作区快照摘要（verify/report 零查询短路，review/system 严格按角色边界过滤）。 */
 export async function loadCanvasWorkspaceSnapshotsForGraph(
-  db: typeof sql,
+  db: SqlExecutor,
   canvasId: string,
   scope: GraphScope,
   limit = MAX_PROJECTED_SNAPSHOTS,
@@ -240,7 +237,7 @@ export async function loadCanvasWorkspaceSnapshotsForGraph(
       status: r.status == null ? null : String(r.status),
       file_count: Number(r.file_count ?? 0),
       archive_bytes: Number(r.archive_bytes ?? 0),
-      source_meta_json: (r.source_meta_json ?? null) as Record<string, unknown> | null,
+      source_meta_json: asJsonRecord(r.source_meta_json),
     })),
     scope,
     cap,
@@ -250,7 +247,7 @@ export async function loadCanvasWorkspaceSnapshotsForGraph(
 
 /** 只读加载 Canvas 覆盖前沿五态与开放项摘要（verify/report 与空表零额外查询短路）。 */
 export async function loadCanvasCoverageFrontierForGraph(
-  db: typeof sql,
+  db: SqlExecutor,
   canvasId: string,
   scope: GraphScope,
   limit = MAX_PROJECTED_COVERAGE_OPEN_ITEMS,

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isStdinClosedBeforeWriteError } from "@deepsonar/runtime-sandbox";
 import { sql } from "./db.js";
+import { asSqlExecutor } from "./db-types.js";
 import { databaseConflictSummary, withOperationConflictRetry } from "./db-conflict-retry.js";
 import { beginEffect, markEffectUnknown, settleEffect } from "./domains/job-attempt/index.js";
 
@@ -326,7 +327,7 @@ export async function forwardCanvasEvent(raw: string): Promise<void> {
           ON CONFLICT DO NOTHING
           RETURNING id`;
         if (!row) return null;
-        const started = await beginEffect(tx as unknown as typeof sql, attemptId, {
+        const started = await beginEffect(asSqlExecutor(tx), attemptId, {
           effectId,
           kind: "canvas_delivery",
           inputDigest: payloadSha256,
@@ -364,7 +365,7 @@ export async function forwardCanvasEvent(raw: string): Promise<void> {
           UPDATE canvas_broadcasts
              SET delivery_status = 'injected', delivered_at = now(), updated_at = now()
            WHERE id = ${plannedId} AND delivery_status = 'planned'`;
-        await settleEffect(tx as unknown as typeof sql, attemptId, effectId, {
+        await settleEffect(asSqlExecutor(tx), attemptId, effectId, {
           status: "settled",
           outcome: { delivery_status: "injected" },
         });
@@ -376,7 +377,7 @@ export async function forwardCanvasEvent(raw: string): Promise<void> {
             UPDATE canvas_broadcasts
                SET delivery_status = 'failed', error = ${safeError}, updated_at = now()
              WHERE id = ${plannedId} AND delivery_status = 'planned'`;
-          await settleEffect(tx as unknown as typeof sql, attemptId, effectId, {
+          await settleEffect(asSqlExecutor(tx), attemptId, effectId, {
             status: "settled",
             error: safeError,
             outcome: { delivery_status: "not_sent", external_effect: false, reason },
@@ -391,7 +392,7 @@ export async function forwardCanvasEvent(raw: string): Promise<void> {
             UPDATE canvas_broadcasts
                SET delivery_status = 'unknown', error = ${safeError}, updated_at = now()
              WHERE id = ${plannedId} AND delivery_status = 'planned'`;
-          await markEffectUnknown(tx as unknown as typeof sql, attemptId, effectId, safeError);
+          await markEffectUnknown(asSqlExecutor(tx), attemptId, effectId, safeError);
         }).catch(() => {
           console.error("[canvas-update] 投递结果无法结算", { ...delivery, stage: "unknown_settlement" });
         });

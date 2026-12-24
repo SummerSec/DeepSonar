@@ -1,4 +1,5 @@
 import { ROLE_UI_COLOR_PATTERN } from "@deepsonar/shared-types";
+import { asJsonRecordOrNull } from "./json-record.js";
 
 /** The bounded body fields shared by the L0 summary and durable deltas. */
 export function boundedCanvasBody(value: unknown, nodeType?: unknown): Record<string, unknown> {
@@ -36,7 +37,7 @@ export function boundedCanvasBody(value: unknown, nodeType?: unknown): Record<st
   };
   if (nodeType === "human") {
     if (typeof body.reason === "string") bounded.reason = body.reason.slice(0, 500);
-    const rawSubject = asRecord(body.subject);
+    const rawSubject = asJsonRecordOrNull(body.subject);
     if (rawSubject?.type === "finding") {
       bounded.subject = {
         type: "finding",
@@ -62,17 +63,11 @@ export function boundedCanvasBody(value: unknown, nodeType?: unknown): Record<st
 
 type ProjectionRecord = Record<string, unknown>;
 
-function asRecord(value: unknown): ProjectionRecord | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as ProjectionRecord
-    : null;
-}
-
 /** Convert an event-time node projection into the bounded L0 wire shape. */
 export function projectCanvasNode(value: unknown): Record<string, unknown> | null {
-  const node = asRecord(value);
+  const node = asJsonRecordOrNull(value);
   if (!node || typeof node.id !== "string" || typeof node.node_type !== "string") return null;
-  const body = asRecord(node.body_json) ?? {};
+  const body = asJsonRecordOrNull(node.body_json) ?? {};
   return {
     id: node.id,
     node_type: node.node_type,
@@ -91,7 +86,7 @@ export function projectCanvasNode(value: unknown): Record<string, unknown> | nul
 
 /** Convert an event-time edge projection into the compact L0 edge shape. */
 export function projectCanvasEdge(value: unknown): Record<string, unknown> | null {
-  const edge = asRecord(value);
+  const edge = asJsonRecordOrNull(value);
   if (!edge || typeof edge.id !== "string" || typeof edge.from_node_id !== "string" || typeof edge.to_node_id !== "string") {
     return null;
   }
@@ -105,7 +100,7 @@ export function projectCanvasEdge(value: unknown): Record<string, unknown> | nul
 
 /** Metadata projections expose only the same lifecycle fields as L0. */
 export function projectCanvasMeta(value: unknown): Record<string, unknown> | null {
-  const canvas = asRecord(value);
+  const canvas = asJsonRecordOrNull(value);
   if (!canvas || typeof canvas.id !== "string") return null;
   return {
     id: canvas.id,

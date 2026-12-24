@@ -1,4 +1,6 @@
 import { sql } from "../../db.js";
+import { asSqlExecutor } from "../../db-types.js";
+import { asJsonRecord } from "../../json-record.js";
 import { patchCanvasConvergence } from "../../core.js";
 import { COMPLETION_REPAIR_LIMIT, completionReceiptId } from "../event-ingestion/completion-receipt.js";
 import { readRepairTokenBudget } from "../event-ingestion/repair-token-budget.js";
@@ -58,7 +60,7 @@ export async function stopPlatformBlockedHubs(input: {
   for (const candidate of candidates) {
     try {
       const stopped = await db.begin(async raw => {
-        const tx = raw as unknown as typeof sql;
+        const tx = asSqlExecutor(raw);
         const [canvas] = await tx`SELECT project_id,target_json FROM canvases WHERE id=${candidate.canvas_id} FOR UPDATE`;
         const [job] = await tx`SELECT * FROM jobs WHERE id=${candidate.id} FOR UPDATE`;
         if (!canvas || !job || job.canvas_id !== candidate.canvas_id || job.project_id !== canvas.project_id
@@ -68,7 +70,8 @@ export async function stopPlatformBlockedHubs(input: {
         const active = attempts.filter(attempt => attempt.status === "active");
         if (active.length !== 1 || active[0].cancel_requested || attempts.at(-1)?.id !== active[0].id) return null;
         const attemptId = String(active[0].id);
-        if (job.sandbox_id && (active[0].sandbox_id !== job.sandbox_id || active[0].state_json?.sandbox_id !== job.sandbox_id)) return null;
+        const attemptState = asJsonRecord(active[0].state_json);
+        if (job.sandbox_id && (active[0].sandbox_id !== job.sandbox_id || attemptState.sandbox_id !== job.sandbox_id)) return null;
         if (job.sandbox_id) {
           const [lease] = await tx`SELECT job_id,attempt_id FROM worker_sandbox_leases WHERE sandbox_id=${String(job.sandbox_id)} FOR UPDATE`;
           if (lease && ((lease.job_id && lease.job_id !== job.id) || (lease.attempt_id && lease.attempt_id !== attemptId))) return null;
@@ -81,7 +84,7 @@ export async function stopPlatformBlockedHubs(input: {
             payload_json->>'operation'='mark_job_done' OR
             (payload_json->>'operation'='request_human' AND attempt_id=${attemptId})))) LIMIT 1`;
         if (accepted.length) return null;
-        const code = await readStopCode(tx, String(candidate.id), attemptId, canvas.target_json ?? {});
+        const code = await readStopCode(tx, String(candidate.id), attemptId, asJsonRecord(canvas.target_json));
         if (!code) return null;
         const stopped = await createSqlJobLifecycleApplication(tx).failExecution(String(candidate.id), attemptId, code,
           { reason: code, authority: "scheduler" });
@@ -95,7 +98,9 @@ export async function stopPlatformBlockedHubs(input: {
           AND status IN ('pending','claimed','provisioning','running','waiting_human') LIMIT 1`;
         // A directed Hub owns only its execution, not the target's shared
         // Canvas. A peer or reporting root also prevents whole-task projection.
-        if (job.payload_json?.trigger?.kind !== "completion_recovery" && !others.length
+        const jobPayload = asJsonRecord(job.payload_json);
+        const jobTrigger = asJsonRecord(jobPayload.trigger);
+        if (jobTrigger.kind !== "completion_recovery" && !others.length
           && root && ["open", "pending", "running", "active"].includes(String(root.status))) {
           await patchCanvasConvergence(tx, String(candidate.canvas_id), {
             hub_paused: true, auto_stopped: true, paused_reason: code, paused_at: new Date().toISOString(),

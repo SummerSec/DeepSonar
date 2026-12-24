@@ -6,7 +6,8 @@ import type {
   CoverageItemUpsertInput,
   CoverageSurfaceKind,
 } from "@deepsonar/shared-types";
-import type { sql } from "../../db.js";
+import type { SqlExecutor } from "../../db-types.js";
+import { asJsonRecord } from "../../json-record.js";
 import { ControlInputError } from "../../control-input.js";
 import { readPersistedPlanObjective, readPlanExecutionState } from "../plan-protocol/objective.js";
 import {
@@ -20,17 +21,11 @@ import {
   type CoverageFrontierItemView,
 } from "./model.js";
 
-export type CoverageDb = typeof sql;
+export type CoverageDb = SqlExecutor;
 
 function iso(value: Date | string | null | undefined): string {
   if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.toISOString() : "";
   return value ? String(value) : "";
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
 }
 
 function mapRow(row: Record<string, unknown>): CoverageFrontierItemView {
@@ -45,7 +40,7 @@ function mapRow(row: Record<string, unknown>): CoverageFrontierItemView {
     source_job_id: row.source_job_id ? String(row.source_job_id) : null,
     last_job_id: row.last_job_id ? String(row.last_job_id) : null,
     evidence_fact_id: row.evidence_fact_id ? String(row.evidence_fact_id) : null,
-    details: asRecord(row.details_json),
+    details: asJsonRecord(row.details_json),
     created_at: iso(row.created_at as Date | string | null),
     updated_at: iso(row.updated_at as Date | string | null),
   };
@@ -145,8 +140,8 @@ export async function upsertCoverageItemsTx(
           : (existing.evidence_fact_id ? String(existing.evidence_fact_id) : null);
       const nextDetails =
         item.details !== undefined
-          ? { ...asRecord(existing.details_json), ...item.details }
-          : asRecord(existing.details_json);
+          ? { ...asJsonRecord(existing.details_json), ...item.details }
+          : asJsonRecord(existing.details_json);
 
       const [updated] = await tx<Array<Record<string, unknown>>>`
         UPDATE canvas_coverage_items

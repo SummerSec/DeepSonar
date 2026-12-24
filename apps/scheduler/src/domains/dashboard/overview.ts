@@ -1,5 +1,6 @@
 import { taskExecutionState } from "../../task-execution-control.js";
 import { sql } from "../../db.js";
+import { asJsonRecord } from "../../json-record.js";
 
 export const DASHBOARD_CALENDAR_TIMEZONE = "Asia/Shanghai";
 export const DASHBOARD_TOP_PROJECTS = 5;
@@ -133,12 +134,6 @@ export interface DashboardWindow {
   days: string[];
 }
 
-function asRecord(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
 function normalized(value: string | null | undefined): string {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
 }
@@ -205,7 +200,7 @@ export function classifyDashboardTask(row: DashboardTaskRow, now: Date = new Dat
   const jobCount = Math.max(0, Math.floor(row.job_count || 0));
   const activeCount = Math.max(0, Math.floor(row.active_count || 0));
   const executionState = taskExecutionState(row.target_json, activeCount);
-  const schedule = asRecord(asRecord(row.target_json).schedule).start_at;
+  const schedule = asJsonRecord(asJsonRecord(row.target_json).schedule).start_at;
   const scheduledMs = typeof schedule === "string" ? Date.parse(schedule) : Number.NaN;
   const waitingOnSchedule =
     Number.isFinite(scheduledMs)

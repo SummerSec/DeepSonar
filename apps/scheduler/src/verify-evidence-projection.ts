@@ -1,4 +1,5 @@
 import type { EvidenceSnapshot } from "./verify.js";
+import { asJsonRecordOrNull } from "./json-record.js";
 import { factFirstAuditAfter } from "./verify-fact-gate.js";
 
 const PROMPT_MAX_SOURCES = 16;
@@ -6,12 +7,6 @@ const PROMPT_MAX_EVIDENCE_KEYS = 32;
 const PROMPT_MAX_KEY_CHARS = 64;
 const PROMPT_MAX_FAILED_GATES = 16;
 const PROMPT_MAX_TEXT_CHARS = 500;
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
 
 function boundedText(value: unknown, maxChars: number): string | null {
   if (typeof value !== "string") return null;
@@ -21,7 +16,7 @@ function boundedText(value: unknown, maxChars: number): string | null {
 }
 
 function projectSourceRef(item: unknown): Record<string, unknown> | null {
-  const rec = asRecord(item);
+  const rec = asJsonRecordOrNull(item);
   if (!rec) return null;
   const path = boundedText(rec.path, 240);
   const sha256 = typeof rec.sha256 === "string" && /^[0-9a-f]{64}$/iu.test(rec.sha256)
@@ -48,7 +43,7 @@ function projectSourceRef(item: unknown): Record<string, unknown> | null {
  * 绝不向 Verify 模型 Prompt 暴露提交者原始 `evidence` 值，防止大对象膨胀与提示词注入。
  */
 export function projectSubmittedVulnologyForPrompt(raw: unknown): Record<string, unknown> | undefined {
-  const rec = asRecord(raw);
+  const rec = asJsonRecordOrNull(raw);
   if (!rec) return undefined;
   const rule = boundedText(rec.rule, 200);
   const cwe = boundedText(rec.cwe, 64);
@@ -59,7 +54,7 @@ export function projectSubmittedVulnologyForPrompt(raw: unknown): Record<string,
     .map(projectSourceRef)
     .filter((item): item is Record<string, unknown> => item !== null)
     .slice(0, PROMPT_MAX_SOURCES);
-  const evidenceRec = asRecord(rec.evidence);
+  const evidenceRec = asJsonRecordOrNull(rec.evidence);
   const rawKeys = evidenceRec ? Object.keys(evidenceRec) : [];
   const evidenceKeys = rawKeys
     .filter((key) => key.trim().length > 0)
@@ -78,7 +73,7 @@ export function projectSubmittedVulnologyForPrompt(raw: unknown): Record<string,
 
 /** 仅向 Verify 模型 Prompt 投影受内核计算的 vulnology 审计白名单字段。 */
 export function projectVulnologyAuditForPrompt(raw: unknown): Record<string, unknown> | undefined {
-  const rec = asRecord(raw);
+  const rec = asJsonRecordOrNull(raw);
   if (!rec) return undefined;
   const status = boundedText(rec.status, 64);
   if (!status || status === "disabled") return undefined;

@@ -17,6 +17,7 @@ import {
 } from "../../core.js";
 import { projectCredentialProviderError, projectJobEventPayload, projectJobPayload } from "../../credentials.js";
 import { sql } from "../../db.js";
+import { asSqlExecutor } from "../../db-types.js";
 import { actorHasScope, type Actor } from "../../auth.js";
 import { loadFindingTrace } from "../../finding-trace.js";
 import { loadFactEvidenceTrace } from "../../fact-evidence-trace.js";
@@ -162,7 +163,7 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
     let result;
     try {
       result = await sql.begin(async (txRaw) => {
-        const tx = txRaw as unknown as typeof sql;
+        const tx = asSqlExecutor(txRaw);
         const [initialFinding] = await tx`
           SELECT f.id, f.project_id, f.verify_status, f.node_id, origin.canvas_id
           FROM findings f
@@ -224,7 +225,7 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
           },
         );
         if (!resumed) throw new FindingHumanResumeConflict();
-        await normalizePendingJobPriority(waitingHub.id as string, tx as unknown as typeof sql);
+        await normalizePendingJobPriority(waitingHub.id as string, asSqlExecutor(tx));
         await tx`
           UPDATE canvas_nodes SET status = 'pending', updated_at = now()
           WHERE job_id = ${waitingHub.id as string} AND node_type IN ('job', 'intent')`;
@@ -284,7 +285,7 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
     }
     const reason = parsed.data.reason ?? "operator_force_verify";
     const result = await sql.begin(async (txRaw) => {
-      const tx = txRaw as unknown as typeof sql;
+      const tx = asSqlExecutor(txRaw);
       const [initial] = await tx`
         SELECT f.id, origin.canvas_id
         FROM findings f
@@ -382,7 +383,7 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
     }
     const role = parsed.data.role;
     const result = await sql.begin(async (txRaw) => {
-      const tx = txRaw as unknown as typeof sql;
+      const tx = asSqlExecutor(txRaw);
       const [initial] = await tx`
         SELECT f.id, origin.canvas_id
         FROM findings f

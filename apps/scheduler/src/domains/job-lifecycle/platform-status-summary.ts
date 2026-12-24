@@ -1,5 +1,6 @@
 import { recordDurableSystemAudit } from "../../audit.js";
 import { sql } from "../../db.js";
+import { asSqlExecutor } from "../../db-types.js";
 import { markAttemptInterrupted, settleAttemptTerminal } from "../job-attempt/index.js";
 import { createSqlJobLifecycleApplication } from "./application.js";
 
@@ -17,7 +18,7 @@ type Checkpoint = { id: string; attempt_id: string; used_ms: string; pending: nu
 /** 内核入口只接收项目身份。任务不会获取模型、沙箱、工具或外部数据。 */
 export async function enqueuePlatformStatusSummary(projectId: string): Promise<string> {
   return sql.begin(async raw => {
-    const tx = raw as unknown as typeof sql;
+    const tx = asSqlExecutor(raw);
     const [job] = await tx<{ id: string; deadline: Date }[]>`
       INSERT INTO jobs(project_id,type,timeout_sec,execution_deadline_at,agent_snapshot_json)
       SELECT id,${PLATFORM_STATUS_SUMMARY},60,clock_timestamp()+interval '60 seconds','{}'::jsonb
@@ -82,7 +83,7 @@ async function enterRunning(tx: typeof sql, jobId: string) {
 /** 事务提交时封存第一阶段的只读结果。恢复只消费该结果。 */
 export async function capturePlatformStatusSummary(jobId: string, attemptId: string): Promise<void> {
   await sql.begin(async raw => {
-    const tx = raw as unknown as typeof sql;
+    const tx = asSqlExecutor(raw);
     const owner = await lockOwner(tx, jobId, "claimed");
     if (!owner || owner.attempt_id !== attemptId || owner.attempt_no !== 1
       || owner.clock_attempt_id !== null || owner.used_ms !== "0") throw new Error(REJECTED);
@@ -112,7 +113,7 @@ export async function recoverPlatformStatusSummaries(): Promise<void> {
   let candidates: { id: string }[];
   try {
     candidates = await sql.begin(async raw => {
-      const tx = raw as unknown as typeof sql;
+      const tx = asSqlExecutor(raw);
       await tx`SET LOCAL statement_timeout = '1000ms'`;
       return await tx<{ id: string }[]>`
         SELECT id FROM jobs WHERE type=${PLATFORM_STATUS_SUMMARY} AND status='running'
@@ -126,7 +127,7 @@ export async function recoverPlatformStatusSummaries(): Promise<void> {
     if (performance.now() >= stopAt) break;
     try {
       await sql.begin(async raw => {
-        const tx = raw as unknown as typeof sql;
+        const tx = asSqlExecutor(raw);
         await tx`SET LOCAL lock_timeout = '250ms'`;
         await tx`SET LOCAL statement_timeout = '1000ms'`;
         const owner = await lockOwner(tx, id, "running");
@@ -152,7 +153,7 @@ export async function runPlatformStatusSummary(job: Record<string, unknown>, att
   const jobId = String(job.id), attemptId = String(attempt.id), attemptNo = Number(attempt.attempt_no);
   if (attemptNo === 1) await capturePlatformStatusSummary(jobId, attemptId);
   await sql.begin(async raw => {
-    const tx = raw as unknown as typeof sql;
+    const tx = asSqlExecutor(raw);
     const owner = await lockOwner(tx, jobId, attemptNo === 1 ? "running" : "claimed");
     if (!owner || owner.attempt_id !== attemptId || owner.attempt_no !== attemptNo) throw new Error(REJECTED);
     const checkpoint = await readCheckpoint(tx, owner);

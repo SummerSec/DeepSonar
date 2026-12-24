@@ -1,5 +1,6 @@
 import { recordDurableSystemAudit } from "../../audit.js";
 import type { sql } from "../../db.js";
+import { asSqlExecutor } from "../../db-types.js";
 import { persistPreparedJob } from "../../job-creation.js";
 import { controlInputDigest } from "../event-ingestion/control-receipt.js";
 import { lockContinuationBudget } from "../job-control/continuation-budget.js";
@@ -63,7 +64,7 @@ async function registerNativeStatusSummary(tx: typeof sql, job: Record<string, u
 export async function enqueueNativeStatusSummary(db: typeof sql, input: {
   projectId: string; canvasId: string; actorId: string; snapshot: AgentRuntimeSnapshot; timeoutSec: number;
 }) {
-  return db.begin(async raw => String((await persistNativeStatusSummary(raw as unknown as typeof sql, input)).id));
+  return db.begin(async raw => String((await persistNativeStatusSummary(asSqlExecutor(raw), input)).id));
 }
 
 /** 调用方在同一事务内冻结画布和运行配置。 */
@@ -145,7 +146,7 @@ export async function prepareNativeStatusSummaryRecovery(db: typeof sql, jobId: 
   if (!material || material.manifest.files.length !== 0) return false;
   const digest = controlInputDigest(material.manifest);
   return db.begin(async raw => {
-    const tx = raw as unknown as typeof sql;
+    const tx = asSqlExecutor(raw);
     await tx`SET LOCAL lock_timeout='250ms'`;
     await tx`SET LOCAL statement_timeout='1000ms'`;
     const scope = await lockRecoveryScope(tx, jobId);
@@ -168,7 +169,7 @@ export async function prepareNativeStatusSummaryRecovery(db: typeof sql, jobId: 
 export async function recoverNativeStatusSummaries(db: typeof sql): Promise<void> {
   const stopAt = performance.now() + 5000;
   const candidates = await db.begin(async raw => {
-    const tx = raw as unknown as typeof sql;
+    const tx = asSqlExecutor(raw);
     await tx`SET LOCAL statement_timeout='1000ms'`;
     return tx`SELECT j.id::text FROM jobs j WHERE j.type=${NATIVE_PLATFORM_STATUS_SUMMARY} AND j.status='failed'
       AND j.sandbox_id IS NULL AND j.execution_deadline_at>clock_timestamp()
@@ -187,7 +188,7 @@ export async function consumeNativeStatusSummaryRecovery(db: typeof sql, jobId: 
   if (!material) return null;
   const digest = controlInputDigest(material.manifest);
   const resume = await db.begin(async raw => {
-    const tx = raw as unknown as typeof sql;
+    const tx = asSqlExecutor(raw);
     const scope = await lockRecoveryScope(tx, jobId);
     if (!scope || scope.job.status !== "claimed" || scope.target?.id !== attemptId) return null;
     if (!await readPtyContinuationConsent(tx, jobId, attemptId, true)) return null;
