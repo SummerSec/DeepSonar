@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { toolsManifestSha256SyncChange } from "./runtime-image-manifest-hash.js";
 import {
   extractSingleRegularFileFromTar,
   probeLocalRuntimeImageTools,
@@ -81,7 +82,7 @@ function sha256Hex(data: Buffer | string): string {
   return createHash("sha256").update(data).digest("hex");
 }
 
-test("probeLocalRuntimeImageTools 走零进程 docker create + docker cp + rm 路径并以实际文件字节 fileSha 为唯一权威摘要", async () => {
+test("本地采纳不执行镜像内进程，官方同步仅在清单正文变化时报告覆盖", async () => {
   const calls: string[] = [];
   const manifestWithoutSha = {
     contract: "deepsonar.runtime.contract/v1",
@@ -123,8 +124,10 @@ test("probeLocalRuntimeImageTools 走零进程 docker create + docker cp + rm �
   const result = await probeLocalRuntimeImageTools("ghcr.io/example/mobile@sha256:" + "1".repeat(64), runner);
   assert.equal(result.error, null);
   assert.deepEqual(result.tools.map((t) => t.name), ["jadx", "apktool", "adb"]);
-  assert.equal(result.tools_manifest_sha256, fileSha, "tools_manifest_sha256 必须严格等于实际读取字节的 fileSha");
-  assert.notEqual(result.tools_manifest_sha256, embeddedBodySha, "不得直接写入 JSON 内自声明的 sha256");
+  assert.equal(result.tools_manifest_sha256, embeddedBodySha, "本地采纳与官方目录必须使用相同的正文摘要");
+  assert.equal(toolsManifestSha256SyncChange(result.tools_manifest_sha256, embeddedBodySha), "noop");
+  const changedBodySha = sha256Hex(JSON.stringify({ ...manifestWithoutSha, tools: ["git"] }));
+  assert.equal(toolsManifestSha256SyncChange(result.tools_manifest_sha256, changedBodySha), "overwrite");
   assert.deepEqual(calls, [
     "create:ghcr.io/example/mobile@sha256:" + "1".repeat(64),
     "cp:abcdef1234567890abcdef1234567890:589824",

@@ -185,6 +185,8 @@ Web 界面在镜像市场页提供平台全局的 `selected_channel` 选择器�
 
 官方目录当前登记的是镜像内嵌的 `manifest.sha256`，其值可能与 `sha256sum` 按文件字节计算的哈希值不同。Scheduler 和 OpenSandbox 在准备运行环境时**接受任一口径的匹配结果**。
 
+本地采纳和本地官方镜像登记时，Scheduler 移除清单中的 `sha256` 字段，用 `JSON.stringify` 序列化正文并重算摘要。只有声明值与重算值一致才登记正文摘要。声明值无效或不匹配时，探测不返回摘要或工具列表。清单未声明摘要时，登记完整文件的字节摘要。随后同步同一份官方清单不会触发覆盖告警，正文摘要变化仍会触发告警。
+
 不要将手动执行 `UPDATE runtime_image_versions.tools_manifest_sha256` 作为长期缓解措施。远端目录提供非空值时，目录同步逻辑中的 `COALESCE(EXCLUDED, existing)` 会覆盖手动写入的值。
 
 部署后使用 `GET /runtime-images/contract-selftest` 核对，详见 [`RUNTIME_IMAGE_CONTRACT_DEPLOY.md`](RUNTIME_IMAGE_CONTRACT_DEPLOY.md)。可选的显式字段 `tools_manifest_sha256_scope` 留待后续发布管线统一处理，现有 schema 保持不变。

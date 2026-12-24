@@ -462,8 +462,8 @@ function defaultLocalToolManifestDockerRunner(): LocalToolManifestDockerRunner {
  * 1. `docker create --pull=never --entrypoint / -- <imageRef>` 创建未启动容器（绝不执行镜像内任何二进制）；
  * 2. `docker cp <container>:/opt/deepsonar/tool-manifest.json -` 有界读取 tar 流并仅提取常规文件，拒绝符号链接/超大文件；
  * 3. `finally` 必执行 `docker rm -f <container>` 清理临时容器；
- * 4. 以实际读取字节的 `fileSha` 为唯一权威 `tools_manifest_sha256`；若 JSON 存在自声明 `sha256`，
- *    必须与移除 `sha256` 字段后的规范主体摘要严格一致（否则 fail closed 拒绝，绝不采信未经核验的自声明摘要）。
+ * 4. 清单声明 `sha256` 时，严格校验并登记重算的正文摘要，与官方目录保持一致。
+ *    未声明时，登记完整文件的字节摘要。
  */
 export async function probeLocalRuntimeImageTools(
   imageRef: string,
@@ -482,12 +482,12 @@ export async function probeLocalRuntimeImageTools(
     const bytes = extractSingleRegularFileFromTar(tarBytes, TOOL_MANIFEST_ENTRY_NAME, TOOL_MANIFEST_MAX_BYTES);
     if (bytes.length === 0) return { tools: [], tools_manifest_sha256: null, error: "empty tool-manifest.json" };
 
-    const fileSha = createHash("sha256").update(bytes).digest("hex");
     const parsedUnknown: unknown = JSON.parse(bytes.toString("utf8"));
     if (!parsedUnknown || typeof parsedUnknown !== "object" || Array.isArray(parsedUnknown)) {
       return { tools: [], tools_manifest_sha256: null, error: "invalid tool-manifest.json structure" };
     }
     const parsed = parsedUnknown as Record<string, unknown>;
+    let manifestSha: string;
     if (parsed.sha256 !== undefined) {
       const embeddedSha = typeof parsed.sha256 === "string" ? normalizeToolsManifestSha256(parsed.sha256) : null;
       if (!embeddedSha) {
@@ -495,14 +495,16 @@ export async function probeLocalRuntimeImageTools(
       }
       const bodyWithoutSha = { ...parsed };
       delete bodyWithoutSha.sha256;
-      const expectedBodySha = createHash("sha256").update(JSON.stringify(bodyWithoutSha)).digest("hex");
-      if (embeddedSha !== expectedBodySha) {
+      manifestSha = createHash("sha256").update(JSON.stringify(bodyWithoutSha)).digest("hex");
+      if (embeddedSha !== manifestSha) {
         return { tools: [], tools_manifest_sha256: null, error: "tool-manifest embedded sha256 mismatch" };
       }
+    } else {
+      manifestSha = createHash("sha256").update(bytes).digest("hex");
     }
     return {
       tools: normalizeRuntimeImageTools(parsed.tools),
-      tools_manifest_sha256: fileSha,
+      tools_manifest_sha256: manifestSha,
       error: null,
     };
   } catch (error) {
