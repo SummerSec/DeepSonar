@@ -263,6 +263,15 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
       )`;
 
     const history = await captureHistory(db);
+    const expectedPostRebuildHistory = {
+      ...history,
+      shared_asset_project_policies: history.shared_asset_project_policies.map((row) => ({
+        ...(row as Record<string, unknown>),
+        retention_enabled: false,
+        retention_days: null,
+        retention_action: "archive",
+      })),
+    };
 
     // 3. 只读 plan：确认 v97 → v99 新增知识人工评审与目标自动补位表、精确退役旧手工自动化三表，不改历史。
     process.env.DATABASE_URL = target.url.toString();
@@ -314,7 +323,11 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
     assert.equal(Number(v98Meta?.version), SCHEMA_VERSION);
     const [afterApply] = await db`SELECT to_regclass('public.project_knowledge_human_reviews')::text AS human_reviews`;
     assert.equal(afterApply?.human_reviews, "project_knowledge_human_reviews");
-    assert.deepEqual(await captureHistory(db), history, "v97→v98 重建必须逐行保留共享资产分类、原件引用与知识记录");
+    assert.deepEqual(
+      await captureHistory(db),
+      expectedPostRebuildHistory,
+      "v97→v102 重建必须逐行保留共享资产分类、原件引用与知识记录，并为项目策略补齐默认保留列",
+    );
     assert.deepEqual(await store.get(assetBlobUri), assetBytes);
 
     const preservedClassification = await readClassification(db as never, assetVersionId);
@@ -425,7 +438,11 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
     assert.equal(removedBody.summary.up, 0);
     assert.equal(removedBody.summary.my_vote, null);
 
-    assert.deepEqual(await captureHistory(db), history, "人工评价读写与删除不得改写历史资产分类、原件引用或知识记录");
+    assert.deepEqual(
+      await captureHistory(db),
+      expectedPostRebuildHistory,
+      "人工评价读写与删除不得改写历史资产分类、原件引用或知识记录",
+    );
   } finally {
     await app.close().catch(() => {});
     setSharedAssetBlobStoreForTests(null);

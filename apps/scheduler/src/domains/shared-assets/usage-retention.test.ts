@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { buildOpenApiDocument } from "../../openapi.js";
 import {
+  ACTIVE_JOB_STATUSES_FOR_RETENTION,
   buildSharedAssetUsageSummary,
   evaluateSharedAssetRetention,
   startSharedAssetRetentionCleanup,
@@ -164,22 +166,31 @@ test("#1807 报告引用、消息附件、活跃作业候选、隔离与近期�
   assert.equal(eligible.expires_at, new Date(old.getTime() + 30 * DAY).toISOString());
 });
 
-test("#1807 后台保留巡检支持 intervalSec=0 关闭，且 OpenAPI 声明使用统计、保留策略、干跑巡检与恢复接口", () => {
+test("#1807 后台保留巡检支持 intervalSec=0 关闭、仅含可恢复归档且覆盖全部 5 种活跃作业状态", () => {
   let runs = 0;
   const stopDisabled = startSharedAssetRetentionCleanup({
     intervalSec: 0,
     runPass: async () => {
       runs += 1;
-      return { projectsScanned: 0, archivedCount: 0, blobsReclaimed: 0 };
+      return { projectsScanned: 0, archivedCount: 0 };
     },
   });
   stopDisabled();
   assert.equal(runs, 0);
 
+  // 校验活跃作业状态保护严格匹配 schema.sql 的 5 种活跃状态，不含无效状态，且不存在物理 Blob 删除路径
+  assert.deepEqual([...ACTIVE_JOB_STATUSES_FOR_RETENTION], ["pending", "claimed", "provisioning", "running", "waiting_human"]);
+  const source = readFileSync(new URL("./usage-retention.ts", import.meta.url), "utf8");
+  assert.match(source, /j\.status IN \('pending', 'claimed', 'provisioning', 'running', 'waiting_human'\)/);
+  assert.doesNotMatch(source, /j\.status IN \([^)]*(?:'queued'|'paused')/);
+  assert.doesNotMatch(source, /DELETE FROM shared_asset_blobs/);
+  assert.doesNotMatch(source, /store\.delete/);
+
   const paths = buildOpenApiDocument().paths as Record<string, Record<string, any>>;
   const policy = paths["/projects/{id}/shared-assets/policy"];
   assert.equal(policy.get.responses["200"].content["application/json"].schema.properties.retention_enabled.type, "boolean");
   assert.equal(policy.patch.requestBody.content["application/json"].schema.properties.retention_days.type, "integer");
+  assert.equal(policy.patch.requestBody.content["application/json"].schema.properties.retention_action, undefined);
   const sweep = paths["/projects/{id}/shared-assets/retention/sweep"].post;
   assert.equal(sweep["x-deepsonar-scope"], "assets:write");
   assert.equal(sweep.requestBody.content["application/json"].schema.properties.dry_run.default, true);

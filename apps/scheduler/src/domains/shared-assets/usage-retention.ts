@@ -10,14 +10,21 @@ import type {
   SharedAssetUsageSummary,
   SharedAssetVersionUsageSummary,
 } from "@deepsonar/shared-types";
-import { assertSharedAssetBlobUri, getSharedAssetBlobStore } from "../../blob-store/index.js";
 import { config } from "../../config.js";
 import { sql } from "../../db.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
 
 const DAY_MS = 86_400_000;
 const RETENTION_SWEEP_BATCH_LIMIT = 100;
-const ORPHAN_BLOB_RECLAIM_BATCH_LIMIT = 64;
+
+/** 与 database/schema.sql jobs.status 保持一致的 5 种活跃作业状态（被任一活跃作业引用时禁止归档）。 */
+export const ACTIVE_JOB_STATUSES_FOR_RETENTION = [
+  "pending",
+  "claimed",
+  "provisioning",
+  "running",
+  "waiting_human",
+] as const;
 
 export interface SharedAssetProjectRetentionPolicy {
   project_id: string;
@@ -248,7 +255,7 @@ async function queryAssetVersionsUsage(
     candidate_agg AS (
       SELECT jv.version_id,
              count(*)::int AS candidate_count,
-             count(*) FILTER (WHERE j.status IN ('queued', 'running', 'waiting_human', 'paused'))::int AS active_job_candidate_count
+             count(*) FILTER (WHERE j.status IN ('pending', 'claimed', 'provisioning', 'running', 'waiting_human'))::int AS active_job_candidate_count
         FROM job_shared_asset_versions jv
         JOIN target_versions tv ON tv.version_id = jv.version_id
         JOIN jobs j ON j.id = jv.job_id
@@ -646,66 +653,14 @@ export async function sweepProjectSharedAssetRetention(input: {
 }
 
 /**
- * 回收完全无人引用的孤儿共享资产 CAS Blob。
- * 归档资产仍保留 shared_asset_versions 行与原件（可恢复、可复查历史报告），不会被本函数删除。
- */
-export async function reclaimOrphanSharedAssetBlobs(options: {
-  signal?: AbortSignal;
-  limit?: number;
-} = {}): Promise<{ reclaimed: number; skipped: number }> {
-  const limit = Math.min(Math.max(options.limit ?? ORPHAN_BLOB_RECLAIM_BATCH_LIMIT, 1), 200);
-  const store = getSharedAssetBlobStore();
-  if (!store.delete) return { reclaimed: 0, skipped: 0 };
-
-  const orphans = await sql`
-    SELECT b.content_sha256, b.blob_uri
-      FROM shared_asset_blobs b
-     WHERE NOT EXISTS (SELECT 1 FROM shared_asset_versions v WHERE v.content_sha256 = b.content_sha256)
-       AND NOT EXISTS (SELECT 1 FROM shared_asset_uploads u WHERE u.content_sha256 = b.content_sha256)
-       AND NOT EXISTS (SELECT 1 FROM report_asset_citations r WHERE r.content_sha256 = b.content_sha256)
-     ORDER BY b.created_at ASC
-     LIMIT ${limit}`;
-
-  let reclaimed = 0;
-  let skipped = 0;
-  for (const row of orphans) {
-    if (options.signal?.aborted) break;
-    const sha256 = String(row.content_sha256);
-    try {
-      const done = await sql.begin(async (tx) => {
-        const [locked] = await tx`
-          SELECT b.content_sha256, b.blob_uri
-            FROM shared_asset_blobs b
-           WHERE b.content_sha256 = ${sha256}
-             AND NOT EXISTS (SELECT 1 FROM shared_asset_versions v WHERE v.content_sha256 = b.content_sha256)
-             AND NOT EXISTS (SELECT 1 FROM shared_asset_uploads u WHERE u.content_sha256 = b.content_sha256)
-             AND NOT EXISTS (SELECT 1 FROM report_asset_citations r WHERE r.content_sha256 = b.content_sha256)
-             FOR UPDATE SKIP LOCKED`;
-        if (!locked) return false;
-        const uri = assertSharedAssetBlobUri(String(locked.blob_uri), sha256);
-        await store.delete!(uri);
-        await tx`DELETE FROM shared_asset_blobs WHERE content_sha256 = ${sha256}`;
-        await tx`
-          INSERT INTO audit_logs (actor_type, actor_id, action, resource_type, resource_id, after_json, result)
-          VALUES ('internal', 'retention_sweeper', 'shared_asset.blob.reclaim', 'shared_asset_blob', ${sha256}, ${tx.json({ blob_uri: uri } as never)}, 'ok')`;
-        return true;
-      });
-      if (done) reclaimed += 1;
-    } catch {
-      skipped += 1;
-    }
-  }
-  return { reclaimed, skipped };
-}
-
-/**
  * 后台按项目策略巡检共享资产保留期。
- * 仅扫描显式启用 retention_enabled=true 的项目；默认所有项目为关闭状态，不执行任何自动归档。
+ * 仅扫描显式启用 retention_enabled=true 的项目；默认所有项目为关闭状态，不执行任何自动归档，
+ * 且绝不在此巡检中执行物理 CAS Blob 删除（保护项目知识、技能目录与可恢复归档的共享对象）。
  */
 export async function runSharedAssetRetentionCleanupPass(options: {
   signal?: AbortSignal;
   now?: Date;
-} = {}): Promise<{ projectsScanned: number; archivedCount: number; blobsReclaimed: number }> {
+} = {}): Promise<{ projectsScanned: number; archivedCount: number }> {
   const optedIn = await sql`
     SELECT p.project_id
       FROM shared_asset_project_policies p
@@ -727,17 +682,15 @@ export async function runSharedAssetRetentionCleanupPass(options: {
     archivedCount += result.archived_count;
   }
 
-  const blobResult = await reclaimOrphanSharedAssetBlobs({ signal: options.signal });
   return {
     projectsScanned: optedIn.length,
     archivedCount,
-    blobsReclaimed: blobResult.reclaimed,
   };
 }
 
 export function startSharedAssetRetentionCleanup(options: {
   intervalSec?: number;
-  runPass?: (signal: AbortSignal) => Promise<{ projectsScanned: number; archivedCount: number; blobsReclaimed: number }>;
+  runPass?: (signal: AbortSignal) => Promise<{ projectsScanned: number; archivedCount: number }>;
   onError?: (error: unknown) => void;
 } = {}): () => void {
   const intervalSec = options.intervalSec ?? config.sharedAssets.retentionCleanupIntervalSec;
@@ -753,9 +706,9 @@ export function startSharedAssetRetentionCleanup(options: {
     running = true;
     void runPass(controller.signal)
       .then((res) => {
-        if (res.archivedCount > 0 || res.blobsReclaimed > 0) {
+        if (res.archivedCount > 0) {
           console.log(
-            `[shared-asset-retention] projects=${res.projectsScanned} archived=${res.archivedCount} blobs_reclaimed=${res.blobsReclaimed}`,
+            `[shared-asset-retention] projects=${res.projectsScanned} archived=${res.archivedCount}`,
           );
         }
       })
