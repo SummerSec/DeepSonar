@@ -31,7 +31,7 @@ import { loadProjectFindingsSummary } from "./project-findings-summary.js";
 import { projectFindingResearch } from "../finding-research/index.js";
 import { createSqlJobLifecycleApplication } from "../job-lifecycle/index.js";
 import { freezeAgentSnapshotNetworkPolicy } from "../role-runtime-snapshot/index.js";
-import { recordJobSharedAssets } from "../shared-assets/index.js";
+import { recordSnapshotSharedAssets } from "../shared-assets/index.js";
 
 const ManualVerifyBody = z
   .object({ reason: z.string().trim().min(1).max(2000).optional() })
@@ -475,7 +475,7 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
           followup_depth: followupDepth,
         })}
         RETURNING id`;
-      await recordJobSharedAssets(tx, job.id as string, runtimeSnapshot.shared_assets ?? []);
+      await recordSnapshotSharedAssets(tx, job.id as string, runtimeSnapshot);
       const [{ next_y }] = await tx<[{ next_y: number }]>`
         SELECT COALESCE(MAX(y), 60) + 140 AS next_y
         FROM canvas_nodes WHERE canvas_id = ${canvasId} AND node_type = 'intent'`;

@@ -1620,6 +1620,110 @@ export async function executeListSharedAssetsForJob(
   });
 }
 
+/**
+ * 默认 `job_shared_asset_versions` 写放大治理上限：
+ * - 非显式引用/未挂载的普通 `scope_candidate` 不再全量复制进 `job_shared_asset_versions`；
+ * - 显式输入（`explicit_user_input` / `contract_required`）、Finding 关联（`finding_association`）、
+ *   报告绑定（`report_bound_source`）与初始交付（`initial_delivery === true`）条目始终写入；
+ * - `catalog_readonly` / `system_asset_free` / `knowledge_isolated` / `trial_arm_asset_free` 仅写入显式引用条目（无显式引用则为 0 行），
+ *   保留 `agent_snapshot_json.shared_assets` 与 `list_shared_assets` 完整目录查询能力；
+ * - 对业务 Worker 未显式指定时，仅将有限的高相关/近期候选（上限 `DEFAULT_WORKER_JOB_ASSET_VERSION_BIND_LIMIT`）写入
+ *   `job_shared_asset_versions`，其余候选仍可按需通过 `list_shared_assets` + `request_shared_asset` 访问（并在实际交付结算时补写绑定行）。
+ */
+export const DEFAULT_WORKER_JOB_ASSET_VERSION_BIND_LIMIT = 32;
+
+const EXPLICIT_RECORD_BASES: ReadonlySet<string> = new Set([
+  "explicit_user_input",
+  "contract_required",
+  "finding_association",
+  "report_bound_source",
+]);
+
+const NON_CONSUMING_ISOLATION_MODES: ReadonlySet<SharedAssetIsolationMode> = new Set([
+  "catalog_readonly",
+  "independent_review",
+  "system_asset_free",
+  "knowledge_isolated",
+  "trial_arm_asset_free",
+]);
+
+function isExplicitlyBoundSharedAsset(asset: SharedAssetSelection): boolean {
+  if (asset.initial_delivery === true) return true;
+  if (asset.scope === "finding" && Boolean(asset.finding_id)) return true;
+  if (EXPLICIT_RECORD_BASES.has(asset.selection_reason)) return true;
+  if (Array.isArray(asset.selection_basis) && asset.selection_basis.some((basis) => EXPLICIT_RECORD_BASES.has(basis))) {
+    return true;
+  }
+  return false;
+}
+
+function assetUpdatedAtMs(asset: SharedAssetSelection): number {
+  const raw = asset.version_created_at ?? asset.updated_at;
+  if (typeof raw !== "string" || !raw.trim()) return Number.NEGATIVE_INFINITY;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+}
+
+/**
+ * 筛选需要持久化到 `job_shared_asset_versions` 的共享资产版本集合，消除全项目盲挂写放大：
+ * 1. 所有显式绑定/初始交付/Finding 关联/报告绑定条目无条件保留；
+ * 2. 控制/编排/盲审/零资产隔离模式（`catalog_readonly`、`independent_review`、`system_asset_free`、`knowledge_isolated`、`trial_arm_asset_free`）
+ *    不盲挂全项目 `scope_candidate`，仅持久化显式绑定条目（例如 Hub 显式 `shared_asset_inputs`、Verify 经独立性核准的初始交付归档）；
+ * 3. `standard` 业务 Worker 对其余 `scope_candidate` 执行确定性优先级裁剪（human/system 来源优先于 agent，近期版本优先，按逻辑路径与 version_id 稳定破平），
+ *    上限 `maxScopeCandidates`（默认 32）；未写入绑定表的候选仍在 `agent_snapshot_json.shared_assets` 中受冻结上限约束，
+ *    可通过 `list_shared_assets` 检索并在 `request_shared_asset` 实际交付结算时按需落库。
+ */
+export function selectSharedAssetsForJobVersionBinding(
+  assets: readonly SharedAssetSelection[],
+  options?: {
+    readonly isolationMode?: SharedAssetIsolationMode | null;
+    readonly maxScopeCandidates?: number;
+  },
+): SharedAssetSelection[] {
+  if (assets.length === 0) return [];
+  const seen = new Set<string>();
+  const explicit: SharedAssetSelection[] = [];
+  const scopeCandidates: SharedAssetSelection[] = [];
+
+  for (const asset of assets) {
+    if (!asset?.version_id || seen.has(asset.version_id)) continue;
+    seen.add(asset.version_id);
+    if (isExplicitlyBoundSharedAsset(asset)) {
+      explicit.push(asset);
+    } else {
+      scopeCandidates.push(asset);
+    }
+  }
+
+  const mode = options?.isolationMode ?? null;
+  if (mode && NON_CONSUMING_ISOLATION_MODES.has(mode)) {
+    return explicit;
+  }
+
+  const cap = options?.maxScopeCandidates === undefined
+    ? DEFAULT_WORKER_JOB_ASSET_VERSION_BIND_LIMIT
+    : Math.max(0, Math.trunc(options.maxScopeCandidates));
+  if (scopeCandidates.length <= cap) {
+    return [...explicit, ...scopeCandidates];
+  }
+
+  // 确定性有界筛选：人工/系统维护资产优先于 Agent 产出，再按最近更新时间降序，最后按规范化路径与 version_id 稳定破平。
+  const rankedScope = [...scopeCandidates].sort((a, b) => {
+    const aOriginRank = a.origin === "agent" ? 1 : 0;
+    const bOriginRank = b.origin === "agent" ? 1 : 0;
+    if (aOriginRank !== bOriginRank) return aOriginRank - bOriginRank;
+    const aScopeRank = a.scope === "project" ? 0 : a.scope === "platform" ? 1 : 2;
+    const bScopeRank = b.scope === "project" ? 0 : b.scope === "platform" ? 1 : 2;
+    if (aScopeRank !== bScopeRank) return aScopeRank - bScopeRank;
+    const timeDiff = assetUpdatedAtMs(b) - assetUpdatedAtMs(a);
+    if (timeDiff !== 0) return timeDiff;
+    return normalizeLogicalPath(a.key).localeCompare(normalizeLogicalPath(b.key))
+      || a.version_id.localeCompare(b.version_id);
+  });
+
+  return [...explicit, ...rankedScope.slice(0, cap)];
+}
+
 /** 从原冻结快照解析 `rerun-current` 需要保留的隔离模式与当前有效显式输入（按当前版本重算）。 */
 export async function resolveRerunCurrentSharedAssetOptions(
   db: typeof sql,

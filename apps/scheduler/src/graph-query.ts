@@ -47,10 +47,13 @@ import {
 } from "./domains/finding-research/index.js";
 import {
   allowsContextProjectionForScope,
+  compactProjectCoverageFrontierForOverview,
   filterWorkspaceSnapshotsForGraphRole,
   loadCanvasCoverageFrontierForGraph,
   loadCanvasWorkspaceSnapshotsForGraph,
+  loadProjectCoverageFrontierForGraph,
   type GraphCoverageFrontierProjection,
+  type GraphProjectCoverageFrontierProjection,
   type GraphRoleBoundary,
   type GraphWorkspaceSnapshotProjection,
 } from "./graph-context-projections.js";
@@ -156,6 +159,7 @@ export interface CanvasGraph {
   verificationSummaries: Map<string, Record<string, unknown>>;
   workspaceSnapshots?: GraphWorkspaceSnapshotProjection[];
   coverageFrontier?: GraphCoverageFrontierProjection | null;
+  projectCoverageFrontier?: GraphProjectCoverageFrontierProjection | null;
 }
 
 export interface GraphQueryStore {
@@ -253,7 +257,7 @@ export async function loadCanvasGraph(
     const tx = txRaw as unknown as typeof sql;
     await tx`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`;
     const [canvas] = await tx`
-      SELECT title, target_json, change_revision FROM canvases WHERE id = ${canvasId}`;
+      SELECT project_id, title, target_json, change_revision FROM canvases WHERE id = ${canvasId}`;
     const nodes = (await tx`
       SELECT n.id, n.node_type, n.title, n.body_json, n.status, n.verification_status, n.job_id, n.created_at,
              COALESCE(NULLIF(BTRIM(j.agent_snapshot_json->>'name'), ''), NULLIF(BTRIM(j.type), '')) AS source_role
@@ -310,12 +314,14 @@ export async function loadCanvasGraph(
       options?.roleKind || options?.roleName
         ? { roleKind: options.roleKind, roleName: options.roleName }
         : undefined;
-    const [workspaceSnapshots, coverageFrontier] = allowsContextProjectionForScope(projectionScope)
+    const canvasProjectId = canvas?.project_id ? String(canvas.project_id) : null;
+    const [workspaceSnapshots, coverageFrontier, projectCoverageFrontier] = allowsContextProjectionForScope(projectionScope)
       ? await Promise.all([
           loadCanvasWorkspaceSnapshotsForGraph(tx, canvasId, projectionScope, undefined, roleBoundary),
           loadCanvasCoverageFrontierForGraph(tx, canvasId, projectionScope),
+          loadProjectCoverageFrontierForGraph(tx, canvasProjectId, canvasId, projectionScope, { role: roleBoundary }),
         ])
-      : [[], null];
+      : [[], null, null];
     const target = asRecord(canvas?.target_json);
     const currentObjective = readPersistedPlanObjective(target);
     return {
@@ -347,6 +353,7 @@ export async function loadCanvasGraph(
       verificationSummaries,
       workspaceSnapshots,
       coverageFrontier,
+      projectCoverageFrontier,
     };
   });
 }
@@ -743,7 +750,7 @@ export function projectOverview(
   const visibleWorkspaceSnapshots = allowsContextProjectionForScope(scope) && Array.isArray(graph.workspaceSnapshots)
     ? filterWorkspaceSnapshotsForGraphRole(graph.workspaceSnapshots, role)
     : [];
-  const item = {
+  const baseOverviewItem = {
     goal: short(graph.goal, 240),
     plan_objective: planObjectiveReadHandle(graph.target),
     target: stripSecrets({
@@ -768,6 +775,24 @@ export function projectOverview(
       ? { coverage_frontier: graph.coverageFrontier }
       : {}),
     query_hint: "use graph_query kind=delta(since_revision)|index|node|findings|intents after overview; do not pull the whole graph",
+  };
+  const remainingOverviewBytes = Math.max(
+    0,
+    GRAPH_QUERY_LIMITS.overviewChars - Buffer.byteLength(JSON.stringify(baseOverviewItem), "utf8") - 48,
+  );
+  const visibleProjectCoverage = remainingOverviewBytes >= 160
+    ? compactProjectCoverageFrontierForOverview(
+        graph.projectCoverageFrontier,
+        scope,
+        role,
+        Math.min(1_024, remainingOverviewBytes),
+      )
+    : null;
+  const item = {
+    ...baseOverviewItem,
+    ...(visibleProjectCoverage
+      ? { project_coverage_frontier: visibleProjectCoverage }
+      : {}),
   };
   const encoded = JSON.stringify(item);
   const truncated = encoded.length > GRAPH_QUERY_LIMITS.overviewChars;

@@ -12,8 +12,19 @@ import type {
 import type { SqlExecutor } from "./db-types.js";
 import { asJsonRecord, readNonNegativeInt, readStringField } from "./json-record.js";
 import type { GraphScope } from "./graph.js";
-import { loadCoverageFrontierCounts } from "./domains/coverage-frontier/store.js";
-import type { CoverageFrontierCounts } from "./domains/coverage-frontier/model.js";
+import {
+  loadCoverageFrontierCounts,
+  loadProjectCoverageFrontierSummary,
+} from "./domains/coverage-frontier/store.js";
+import {
+  buildProjectCoverageFrontierSummary,
+  PROJECT_COVERAGE_SUMMARY_DEFAULT_MAX_BLOCKED,
+  PROJECT_COVERAGE_SUMMARY_DEFAULT_MAX_BYTES,
+  PROJECT_COVERAGE_SUMMARY_DEFAULT_MAX_COVERED,
+  type CoverageFrontierCounts,
+  type ProjectCoverageFrontierRawRow,
+  type ProjectCoverageFrontierSummary,
+} from "./domains/coverage-frontier/model.js";
 import {
   assertWorkspaceSnapshotAllowedForRole,
   isSupportedWorkspaceSnapshotKind,
@@ -52,8 +63,12 @@ export interface GraphCoverageFrontierProjection {
   omitted_open_items: number;
 }
 
+export type GraphProjectCoverageFrontierProjection = ProjectCoverageFrontierSummary;
+
 const MAX_PROJECTED_SNAPSHOTS = 8;
 const MAX_PROJECTED_COVERAGE_OPEN_ITEMS = 12;
+const HUB_PROJECT_COVERAGE_SUMMARY_MAX_BYTES = PROJECT_COVERAGE_SUMMARY_DEFAULT_MAX_BYTES;
+const HUB_OVERVIEW_PROJECT_COVERAGE_MAX_BYTES = 1_024;
 
 function truncate(value: unknown, max: number): string {
   const text = String(value ?? "").replace(/[\u0000-\u001f\u007f]+/gu, " ").trim();
@@ -63,6 +78,16 @@ function truncate(value: unknown, max: number): string {
 /** 仅允许 hub / agent 作用域投影工作区快照与覆盖前沿；verify 与 report 始终为空。 */
 export function allowsContextProjectionForScope(scope: GraphScope): boolean {
   return scope === "hub" || scope === "agent";
+}
+
+/** 项目级跨画布覆盖前沿摘要仅注入 `hub` 作用域（严格隔离 `verify` / `report` 盲审与单 Worker 局部作用域）。 */
+export function allowsProjectCoverageProjectionForScope(
+  scope: GraphScope,
+  role?: GraphRoleBoundary,
+): boolean {
+  if (scope !== "hub") return false;
+  if (isIndependentReviewerGraphRole(role)) return false;
+  return true;
 }
 
 /** 判断角色是否受独立盲审工作区快照过滤约束（与 policy.ts 保持同源判定）。 */
@@ -200,6 +225,118 @@ export function projectCoverageFrontierForScope(
   };
 }
 
+/** 纯函数投影：将项目级跨画布覆盖前沿裁剪为严格有字节上限的只读摘要；非 `hub` 或盲审角色一律返回 null。 */
+export function projectProjectCoverageFrontierForScope(
+  input: {
+    readonly rows: readonly ProjectCoverageFrontierRawRow[];
+    readonly totalCounts?: CoverageFrontierCounts;
+    readonly bySurfaceKindRows?: ReadonlyArray<{ surface_kind: string; status: string; count: number | string }>;
+    readonly sourceCanvases?: number;
+  },
+  scope: GraphScope,
+  options?: {
+    readonly role?: GraphRoleBoundary;
+    readonly maxBytes?: number;
+    readonly maxCoveredItems?: number;
+    readonly maxBlockedItems?: number;
+  },
+): GraphProjectCoverageFrontierProjection | null {
+  if (!allowsProjectCoverageProjectionForScope(scope, options?.role)) return null;
+  return buildProjectCoverageFrontierSummary({
+    rows: input.rows,
+    totalCounts: input.totalCounts,
+    bySurfaceKindRows: input.bySurfaceKindRows,
+    sourceCanvases: input.sourceCanvases,
+    maxBytes: options?.maxBytes ?? HUB_PROJECT_COVERAGE_SUMMARY_MAX_BYTES,
+    maxCoveredItems: options?.maxCoveredItems ?? PROJECT_COVERAGE_SUMMARY_DEFAULT_MAX_COVERED,
+    maxBlockedItems: options?.maxBlockedItems ?? PROJECT_COVERAGE_SUMMARY_DEFAULT_MAX_BLOCKED,
+  });
+}
+
+/** 将项目级跨画布覆盖摘要进一步压缩为适合 `graph_query(kind="overview")` 的紧凑字节预算视图。 */
+export function compactProjectCoverageFrontierForOverview(
+  summary: GraphProjectCoverageFrontierProjection | null | undefined,
+  scope: GraphScope,
+  role?: GraphRoleBoundary,
+  maxBytes = HUB_OVERVIEW_PROJECT_COVERAGE_MAX_BYTES,
+): Record<string, unknown> | null {
+  if (!summary || !allowsProjectCoverageProjectionForScope(scope, role)) return null;
+  const compactBase = {
+    scope: "project" as const,
+    source_canvases: summary.source_canvases,
+    counts: summary.counts,
+    by_surface_kind: summary.by_surface_kind,
+  };
+  const covered: Array<Record<string, unknown>> = [];
+  const blocked: Array<Record<string, unknown>> = [];
+  const build = () => ({
+    ...compactBase,
+    ...(covered.length > 0 ? { covered_items: covered } : {}),
+    ...(blocked.length > 0 ? { blocked_items: blocked } : {}),
+    omitted_covered_items: Math.max(0, summary.covered_items.length + summary.omitted_covered_items - covered.length),
+    omitted_blocked_items: Math.max(0, summary.blocked_items.length + summary.omitted_blocked_items - blocked.length),
+    query_hint: 'use list_coverage_frontier({scope:"project"}) for full cross-canvas preconditions',
+  });
+  for (const item of summary.covered_items.slice(0, 4)) {
+    const next = {
+      item_key: item.item_key,
+      surface_kind: item.surface_kind,
+      status: item.status,
+      ...(item.preconditions ? { preconditions: item.preconditions } : {}),
+    };
+    covered.push(next);
+    if (Buffer.byteLength(JSON.stringify(build()), "utf8") > maxBytes) {
+      covered.pop();
+      break;
+    }
+  }
+  for (const item of summary.blocked_items.slice(0, 3)) {
+    const next = {
+      item_key: item.item_key,
+      surface_kind: item.surface_kind,
+      ...(item.blocking_reason ? { blocking_reason: item.blocking_reason } : {}),
+    };
+    blocked.push(next);
+    if (Buffer.byteLength(JSON.stringify(build()), "utf8") > maxBytes) {
+      blocked.pop();
+      break;
+    }
+  }
+  const result = build();
+  if (Buffer.byteLength(JSON.stringify(result), "utf8") <= maxBytes) return result;
+  if (Buffer.byteLength(JSON.stringify(compactBase), "utf8") <= maxBytes) return compactBase;
+  const minimalBase = {
+    scope: "project" as const,
+    source_canvases: summary.source_canvases,
+    counts: summary.counts,
+  };
+  return Buffer.byteLength(JSON.stringify(minimalBase), "utf8") <= maxBytes ? minimalBase : null;
+}
+
+/** 只读加载同项目近期其他 Canvas 的跨画布覆盖前沿摘要（verify/report/agent 零额外查询短路）。 */
+export async function loadProjectCoverageFrontierForGraph(
+  db: SqlExecutor,
+  projectId: string | null | undefined,
+  canvasId: string,
+  scope: GraphScope,
+  options?: {
+    readonly role?: GraphRoleBoundary;
+    readonly maxCanvases?: number;
+    readonly maxBytes?: number;
+    readonly maxCoveredItems?: number;
+    readonly maxBlockedItems?: number;
+  },
+): Promise<GraphProjectCoverageFrontierProjection | null> {
+  if (!projectId || !allowsProjectCoverageProjectionForScope(scope, options?.role)) return null;
+  return loadProjectCoverageFrontierSummary(db, {
+    projectId,
+    excludeCanvasId: canvasId,
+    maxCanvases: options?.maxCanvases,
+    maxBytes: options?.maxBytes ?? HUB_PROJECT_COVERAGE_SUMMARY_MAX_BYTES,
+    maxCoveredItems: options?.maxCoveredItems ?? PROJECT_COVERAGE_SUMMARY_DEFAULT_MAX_COVERED,
+    maxBlockedItems: options?.maxBlockedItems ?? PROJECT_COVERAGE_SUMMARY_DEFAULT_MAX_BLOCKED,
+  });
+}
 /** 只读加载 Canvas 活跃工作区快照摘要（verify/report 零查询短路，review/system 严格按角色边界过滤）。 */
 export async function loadCanvasWorkspaceSnapshotsForGraph(
   db: SqlExecutor,

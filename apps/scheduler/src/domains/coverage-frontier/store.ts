@@ -12,13 +12,21 @@ import { ControlInputError } from "../../control-input.js";
 import { readPersistedPlanObjective, readPlanExecutionState } from "../plan-protocol/objective.js";
 import {
   allowedNextCoverageStatuses,
+  buildProjectCoverageFrontierSummary,
   evaluateCoverageCloseGateFromState,
+  extractCoverageBlockingReason,
+  extractCoverageItemPreconditions,
   isValidCoverageStatusTransition,
   normalizeCoverageItemKey,
+  PROJECT_COVERAGE_SUMMARY_DEFAULT_MAX_BLOCKED,
+  PROJECT_COVERAGE_SUMMARY_DEFAULT_MAX_BYTES,
+  PROJECT_COVERAGE_SUMMARY_DEFAULT_MAX_COVERED,
   summarizeCoverageStatusRows,
   type CoverageCloseGateEvaluation,
   type CoverageFrontierCounts,
   type CoverageFrontierItemView,
+  type CoverageFrontierPreconditionsSummary,
+  type ProjectCoverageFrontierSummary,
 } from "./model.js";
 
 export type CoverageDb = SqlExecutor;
@@ -259,6 +267,215 @@ export async function listCoverageFrontier(
     limit,
     offset,
     has_more: offset + rows.length < filteredTotal,
+  };
+}
+
+export interface ProjectCoverageFrontierItemView extends CoverageFrontierItemView {
+  preconditions?: CoverageFrontierPreconditionsSummary;
+  blocking_reason?: string;
+}
+
+const DEFAULT_PROJECT_COVERAGE_LOOKBACK_CANVASES = 20;
+
+/**
+ * 聚合同一项目近期其他 Canvas 的覆盖前沿摘要（纯只读、带字节上限、100% 域无关）：
+ * - 按 `surface_kind × status` 统计；
+ * - 列出近期已测/已排除项及其结构化 `preconditions`（来自关联 Fact 或条目 details_json）；
+ * - 列出近期 `blocked` 项及阻塞原因；
+ * - 严格按 `project_id` 隔离，并排除当前 `canvas_id`（避免与本画布自身前沿重复）。
+ */
+export async function loadProjectCoverageFrontierSummary(
+  db: CoverageDb,
+  input: {
+    readonly projectId: string;
+    readonly excludeCanvasId?: string | null;
+    readonly maxCanvases?: number;
+    readonly maxBytes?: number;
+    readonly maxCoveredItems?: number;
+    readonly maxBlockedItems?: number;
+  },
+): Promise<ProjectCoverageFrontierSummary | null> {
+  const maxCanvases = Math.min(Math.max(1, Math.trunc(input.maxCanvases ?? DEFAULT_PROJECT_COVERAGE_LOOKBACK_CANVASES)), 50);
+  const excludeCanvasId = input.excludeCanvasId?.trim() || null;
+
+  const recentCanvasRows = await db<Array<{ canvas_id: string }>>`
+    SELECT canvas_id
+    FROM canvas_coverage_items
+    WHERE project_id = ${input.projectId}::uuid
+      AND (${excludeCanvasId}::text IS NULL OR canvas_id <> ${excludeCanvasId})
+    GROUP BY canvas_id
+    ORDER BY MAX(updated_at) DESC, canvas_id ASC
+    LIMIT ${maxCanvases}`;
+
+  if (recentCanvasRows.length === 0) return null;
+  const recentCanvasIds = recentCanvasRows.map((row) => String(row.canvas_id));
+
+  const [bySurfaceKindRows, detailRows] = await Promise.all([
+    db<Array<{ surface_kind: string; status: string; count: number | string }>>`
+      SELECT surface_kind, status, COUNT(*)::int AS count
+      FROM canvas_coverage_items
+      WHERE project_id = ${input.projectId}::uuid
+        AND canvas_id = ANY(${recentCanvasIds}::text[])
+      GROUP BY surface_kind, status`,
+    db<Array<{
+      canvas_id: string;
+      item_key: string;
+      surface_kind: string;
+      title: string | null;
+      status: string;
+      updated_at: Date | string;
+      details_json: unknown;
+      fact_body_json: unknown;
+    }>>`
+      SELECT c.canvas_id,
+             c.item_key,
+             c.surface_kind,
+             c.title,
+             c.status,
+             c.updated_at,
+             c.details_json,
+             n.body_json AS fact_body_json
+      FROM canvas_coverage_items c
+      LEFT JOIN canvas_nodes n
+        ON n.id = c.evidence_fact_id
+       AND n.canvas_id = c.canvas_id
+       AND n.node_type = 'fact'
+      WHERE c.project_id = ${input.projectId}::uuid
+        AND c.canvas_id = ANY(${recentCanvasIds}::text[])
+        AND c.status IN ('tested', 'ruled_out', 'blocked')
+      ORDER BY c.updated_at DESC, c.id ASC
+      LIMIT 120`,
+  ]);
+
+  return buildProjectCoverageFrontierSummary({
+    rows: detailRows,
+    bySurfaceKindRows,
+    sourceCanvases: recentCanvasIds.length,
+    maxBytes: input.maxBytes ?? PROJECT_COVERAGE_SUMMARY_DEFAULT_MAX_BYTES,
+    maxCoveredItems: input.maxCoveredItems ?? PROJECT_COVERAGE_SUMMARY_DEFAULT_MAX_COVERED,
+    maxBlockedItems: input.maxBlockedItems ?? PROJECT_COVERAGE_SUMMARY_DEFAULT_MAX_BLOCKED,
+  });
+}
+
+/**
+ * 项目级跨画布只读分页查询（供 `list_coverage_frontier({ scope: "project" })` 使用）：
+ * - 严格按 `project_id` 边界过滤；
+ * - 透出关联 Fact / details 中的结构化 `preconditions` 与 `blocking_reason`，方便跳过前提未变的已测项；
+ * - 不修改任何覆盖条目，不返回跨项目数据。
+ */
+export async function listProjectCoverageFrontier(
+  db: CoverageDb,
+  input: {
+    readonly projectId: string;
+    readonly excludeCanvasId?: string | null;
+    readonly status?: CoverageItemStatus;
+    readonly surfaceKind?: CoverageSurfaceKind;
+    readonly limit?: number;
+    readonly offset?: number;
+  },
+): Promise<{
+  scope: "project";
+  items: ProjectCoverageFrontierItemView[];
+  summary: CoverageFrontierCounts;
+  by_surface_kind: Readonly<Record<string, CoverageFrontierCounts>>;
+  source_canvases: number;
+  filtered_total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}> {
+  const limit = Math.min(Math.max(1, Math.trunc(input.limit ?? 50)), 100);
+  const offset = Math.max(0, Math.trunc(input.offset ?? 0));
+  const statusFilter = input.status ?? null;
+  const kindFilter = input.surfaceKind ?? null;
+  const excludeCanvasId = input.excludeCanvasId?.trim() || null;
+
+  const [countRows, canvasCountRows, byKindRows, rows] = await Promise.all([
+    db<Array<{ total: number }>>`
+      SELECT COUNT(*)::int AS total
+      FROM canvas_coverage_items
+      WHERE project_id = ${input.projectId}::uuid
+        AND (${excludeCanvasId}::text IS NULL OR canvas_id <> ${excludeCanvasId})
+        AND (${statusFilter}::text IS NULL OR status = ${statusFilter})
+        AND (${kindFilter}::text IS NULL OR surface_kind = ${kindFilter})`,
+    db<Array<{ source_canvases: number }>>`
+      SELECT COUNT(DISTINCT canvas_id)::int AS source_canvases
+      FROM canvas_coverage_items
+      WHERE project_id = ${input.projectId}::uuid
+        AND (${excludeCanvasId}::text IS NULL OR canvas_id <> ${excludeCanvasId})`,
+    db<Array<{ surface_kind: string; status: string; count: number | string }>>`
+      SELECT surface_kind, status, COUNT(*)::int AS count
+      FROM canvas_coverage_items
+      WHERE project_id = ${input.projectId}::uuid
+        AND (${excludeCanvasId}::text IS NULL OR canvas_id <> ${excludeCanvasId})
+      GROUP BY surface_kind, status`,
+    db<Array<Record<string, unknown>>>`
+      SELECT c.*, n.body_json AS fact_body_json
+      FROM canvas_coverage_items c
+      LEFT JOIN canvas_nodes n
+        ON n.id = c.evidence_fact_id
+       AND n.canvas_id = c.canvas_id
+       AND n.node_type = 'fact'
+      WHERE c.project_id = ${input.projectId}::uuid
+        AND (${excludeCanvasId}::text IS NULL OR c.canvas_id <> ${excludeCanvasId})
+        AND (${statusFilter}::text IS NULL OR c.status = ${statusFilter})
+        AND (${kindFilter}::text IS NULL OR c.surface_kind = ${kindFilter})
+      ORDER BY
+        CASE c.status
+          WHEN 'tested' THEN 0
+          WHEN 'ruled_out' THEN 1
+          WHEN 'blocked' THEN 2
+          WHEN 'in_progress' THEN 3
+          ELSE 4
+        END ASC,
+        c.updated_at DESC,
+        c.id ASC
+      LIMIT ${limit}
+      OFFSET ${offset}`,
+  ]);
+
+  const bySurfaceKind: Record<string, CoverageFrontierCounts> = {};
+  for (const row of byKindRows) {
+    const kind = String(row.surface_kind || "other");
+    if (!bySurfaceKind[kind]) {
+      bySurfaceKind[kind] = { untested: 0, in_progress: 0, tested: 0, blocked: 0, ruled_out: 0, total: 0 };
+    }
+    const bucket = bySurfaceKind[kind]!;
+    const n = Number(row.count ?? 0);
+    if (!Number.isFinite(n) || n <= 0) continue;
+    if (row.status === "untested") bucket.untested += n;
+    else if (row.status === "in_progress") bucket.in_progress += n;
+    else if (row.status === "tested") bucket.tested += n;
+    else if (row.status === "blocked") bucket.blocked += n;
+    else if (row.status === "ruled_out") bucket.ruled_out += n;
+    bucket.total = bucket.untested + bucket.in_progress + bucket.tested + bucket.blocked + bucket.ruled_out;
+  }
+
+  const summary = summarizeCoverageStatusRows(byKindRows);
+  const filteredTotal = Number(countRows[0]?.total ?? 0);
+  const items: ProjectCoverageFrontierItemView[] = rows.map((row) => {
+    const base = mapRow(row);
+    const preconditions = extractCoverageItemPreconditions(row.fact_body_json, row.details_json);
+    const blockingReason = base.status === "blocked"
+      ? extractCoverageBlockingReason(row.details_json, preconditions)
+      : undefined;
+    return {
+      ...base,
+      ...(preconditions ? { preconditions } : {}),
+      ...(blockingReason ? { blocking_reason: blockingReason } : {}),
+    };
+  });
+
+  return {
+    scope: "project",
+    items,
+    summary,
+    by_surface_kind: Object.fromEntries(Object.entries(bySurfaceKind).sort(([a], [b]) => a.localeCompare(b))),
+    source_canvases: Number(canvasCountRows[0]?.source_canvases ?? 0),
+    filtered_total: filteredTotal,
+    limit,
+    offset,
+    has_more: offset + items.length < filteredTotal,
   };
 }
 

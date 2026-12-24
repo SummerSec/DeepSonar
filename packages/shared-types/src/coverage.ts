@@ -103,9 +103,14 @@ export const UpsertCoverageItemsPayload = z
   });
 export type UpsertCoverageItemsPayload = z.infer<typeof UpsertCoverageItemsPayload>;
 
+/** 覆盖前沿只读查询作用域：`canvas`（默认，仅当前画布）或 `project`（跨画布只读项目覆盖记录，严格绑定当前 Job 项目）。 */
+export const CoverageFrontierQueryScope = z.enum(["canvas", "project"]);
+export type CoverageFrontierQueryScope = z.infer<typeof CoverageFrontierQueryScope>;
+
 /** Control API `list_coverage_frontier` 只读查询负载。 */
 export const ListCoverageFrontierPayload = z
   .object({
+    scope: CoverageFrontierQueryScope.optional(),
     status: CoverageItemStatus.optional(),
     surface_kind: CoverageSurfaceKind.optional(),
     limit: z.number().int().min(1).max(COVERAGE_LIST_MAX_LIMIT).optional(),

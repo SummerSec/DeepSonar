@@ -49,7 +49,7 @@ import {
   releaseDeviceLeasesForJobQuietly,
 } from "../device/index.js";
 import { freezeSnapshotEnvironment } from "../../snapshot-environment.js";
-import { recordJobSharedAssets, SharedAssetInputValidationError } from "../shared-assets/index.js";
+import { recordSnapshotSharedAssets, SharedAssetInputValidationError } from "../shared-assets/index.js";
 import { runtimeImageHttpError } from "../../runtime-images.js";
 import { projectJobProviderFields, projectJobSnapshot } from "../credential/projection.js";
 import {
@@ -1504,7 +1504,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
         })}
         RETURNING *`;
       // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
-      await recordJobSharedAssets(asSqlExecutor(tx), hubJob.id as string, runtimeSnapshot.shared_assets ?? []);
+      await recordSnapshotSharedAssets(asSqlExecutor(tx), hubJob.id as string, runtimeSnapshot);
 
       const [{ next_x }] = await tx<[{ next_x: number }]>`
         SELECT COALESCE(MAX(x + w), 60) + 40 AS next_x FROM canvas_nodes
