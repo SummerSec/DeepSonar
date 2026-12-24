@@ -221,6 +221,7 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 | GET | /findings/:id | findings:read | Finding 详情、验证 Jobs、来源事件、评论、链接、验证轮次和 trace |
 | GET | /findings/:id/duplicates | findings:read | 同项目跨 canvas 重复候选（fingerprint 精确 / location 双向前缀 / 同 canvas cluster），逐条 `match_reason`；`limit` 1–200；显式跨项目 `project_id` 返回 403 `CROSS_PROJECT_DUPLICATE_QUERY` |
 | POST | /findings/:id/verify | jobs:control | 人工强制创建下一轮 Scheduler Verify；可选 `{reason?}`，仍受活动任务、轮次和深度护栏约束 |
+| POST | /findings/:id/vulnology/override | admin | 平台管理员记录 Finding 的 Vulnology 形式化验证复核备注（普通 `findings:write` 返 403）；必填 `{reason, subject_revision}`（修订版缺失或不匹配返 409）。仅同事务写内部复核备注与 `finding.vulnology.override` 审计，绝不清除 `blocking` 或绕过自动形式化/完整性门禁，不伪造 `formal_verified=true`，不改写历史轮次或 `verify_status`，且导出报告不披露内部操作人标识或备注正文 |
 | POST | /findings/:id/evidence-jobs | jobs:control | 新建绑定当前 Finding 的补证 Job，body 为 `{role: review\|test}` |
 | PATCH | /findings/:id/disposition | findings:write | `{disposition, note?, duplicate_of?}`；`duplicate` 必须带同项目、存在、非自身的 `duplicate_of`，其他处置携带则 400 `DUPLICATE_TARGET_NOT_ALLOWED` |
 | POST | /findings/:id/comments | findings:write | `{body, request_hub?}`；评论可请求 Hub 继续分析 |

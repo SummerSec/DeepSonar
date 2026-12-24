@@ -74,14 +74,14 @@ P1 的暂停领取、版本发现、digest 部署、官方平台 manifest inspec
 
 离线配置 preflight 已检查声明字段的 URL/枚举语义、主密钥只读文件身份与内容格式、全部已存凭据（含 disabled）的 AES-GCM 认证，并复用 credential-first resolver 检查当前持久默认组合；明确未检凭据及外部服务真实认证、模型可用性、未来 Job provider/model 约束、registry 可拉取性、历史 Job 快照语义、未知环境扩展、原生 Provider 扩展字段和 Skill 源内容。跨 schema 计划需要明确审批删除数据与角色身份重置风险；当前集成 schema 编号不能当成已发布编号或同编号 DDL 等价证明。决策见 [ADR 0008](adr/0008-maintenance-candidate-upgrade.md)，既有演练边界见 [升级演练](../../deploy/UPGRADE_REHEARSAL.md)。
 
-### 3.3 可冻结的安全漏洞证明契约与形式化验证边界（#578 / #1553 / #1581）
+### 3.3 可冻结的安全漏洞证明契约与形式化验证边界（#578 / #1553 / #1581 / #1809）
 
 通用 Fact-first v1 已是当前 Verify 主路径；`security.vulnerability.proof` 的静态/动态证明契约（[`vuln-proof-contract.ts`](../../apps/scheduler/src/vuln-proof-contract.ts)）默认不启用，缺少工具、目标或设备时返回 `inconclusive` 或进入人工路径。
 
-PR #1553 与 #1581 已接入常驻 Lean 4 内核 `deepsonar-vulnology serve`（[`vulnology-client.ts`](../../apps/scheduler/src/vulnology-client.ts)、[`vulnology-gate.ts`](../../apps/scheduler/src/vulnology-gate.ts)），并随 [`Dockerfile.scheduler`](../../deploy/Dockerfile.scheduler) 的 `node:24-bookworm-slim` 内置构建与 Web/Report 只读投影落地，默认运行在观察兼容模式（`DEEPSONAR_VULNOLOGY_ENFORCE=false`，见 [`config.ts`](../../apps/scheduler/src/config.ts)）。现存明确边界：
+PR #1553、#1581 与 #1809 已接入常驻 Lean 4 内核 `deepsonar-vulnology serve`（[`vulnology-client.ts`](../../apps/scheduler/src/vulnology-client.ts)、[`vulnology-gate.ts`](../../apps/scheduler/src/vulnology-gate.ts)）、默认平台自动组装（`autoRequest`）、分级 fail-open（`unavailable`/`not_applicable`/`deduction_only` 不阻断）、按 profile 白名单渐进切硬门（`enforceProfiles`）、事务外预评估与队列背压、管理员复核备注接口 `POST /findings/:id/vulnology/override`（`admin` 权限、必填 `subject_revision`、不绕过自动门禁、导出报告脱敏）及 Web/Report 投影，并随 [`Dockerfile.scheduler`](../../deploy/Dockerfile.scheduler) 内置构建落地；默认仍运行在观察兼容模式（配置见 [`config.ts`](../../apps/scheduler/src/config.ts) `config.vulnology`）。现存明确边界：
 
-- **条件可靠性边界**：Lean 4 仅验证在给定结构化前提与源码 SHA-256 锚定下推导成立，不证明前提本身符合真实业务语义，也不替代动态复现、独立 Verify 或人工处置。
-- **硬门切换暂缓**：在积累真实任务观察期指标（`deepsonar_vulnology_verifications_total` / `deepsonar_vulnology_platform_unavailable_total`）前，默认保持观察模式，不宣称误报率或召回率改善（`unknown`）。
+- **条件可靠性边界**：Lean 4 仅验证在给定结构化前提与源码 SHA-256 锚定下推导成立，不证明前提本身符合真实业务语义，也不替代动态复现、独立 Verify 或人工处置；人类覆盖仅解除硬门阻塞，绝不伪造 `formal_verified=true`。
+- **全局硬门切换暂缓**：在积累真实任务观察期指标（`deepsonar_vulnology_verifications_total` / `deepsonar_vulnology_would_block_total` / `deepsonar_vulnology_auto_request_total` / `deepsonar_vulnology_override_total` / `deepsonar_vulnology_platform_unavailable_total`）前，全局默认保持观察模式（可先通过 `DEEPSONAR_VULNOLOGY_ENFORCE_PROFILES` 对单个高价值 profile 小范围灰度），不宣称误报率或召回率改善（`unknown`）。
 - **独立双内核复核（如 `nanoda`）暂缓**：本期不捆绑额外第三方复核二进制，待后续评估交付需求与镜像体积预算后再单独立项。
 
 ### 3.4 任务级 / 会话级能力生命周期

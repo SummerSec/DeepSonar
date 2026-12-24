@@ -709,7 +709,11 @@ export const config = {
   /** Lean 4 形式化漏洞与门禁验证内核（DeepSonar-Vulnology serve；试用阶段默认观察兼容模式）。 */
   vulnology: {
     enabled: bool("DEEPSONAR_VULNOLOGY_ENABLED", true),
+    /** 默认自动为可适配的策略/结构化独立 Fact 组装 Vulnology 核验请求（#1809）。 */
+    autoRequest: bool("DEEPSONAR_VULNOLOGY_AUTO_REQUEST", true),
     enforce: bool("DEEPSONAR_VULNOLOGY_ENFORCE", false),
+    /** 逗号分隔的 Profile 白名单；命中时对明确矛盾/完整性冲突启用 enforce 阻断，其余 profile 保持 advisory。 */
+    enforceProfiles: csv("DEEPSONAR_VULNOLOGY_ENFORCE_PROFILES").values,
     requireRequest: bool("DEEPSONAR_VULNOLOGY_REQUIRE_REQUEST", false),
     /** 逗号分隔的 Profile 列表（如 security.vulnerability），在 enforce=true 时命中即要求提交 vulnology 块。 */
     requireForProfiles: csv("DEEPSONAR_VULNOLOGY_REQUIRE_FOR_PROFILES").values,
@@ -717,6 +721,8 @@ export const config = {
     oleanDir: str("DEEPSONAR_VULNOLOGY_OLEAN_DIR", ""),
     baseDir: str("DEEPSONAR_VULNOLOGY_BASE_DIR", ""),
     timeoutMs: boundedInt("DEEPSONAR_VULNOLOGY_TIMEOUT_MS", 5000, 60_000),
+    /** 常驻 serve 客户端最大排队长度（超出即背压失败并降级为 unavailable，绝不无限堆积）。 */
+    maxPending: boundedInt("DEEPSONAR_VULNOLOGY_MAX_PENDING", 16, 256),
   },
 
   /** 网络流量审计过期证据后台自动清理配置；默认每小时执行一次，0 关闭。 */

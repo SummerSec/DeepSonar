@@ -260,6 +260,7 @@ POST /findings/:id/evidence-jobs
 POST /findings/:id/links
 POST /findings/:id/report
 POST /findings/:id/verify
+POST /findings/:id/vulnology/override
 POST /findings/:id/shared-assets
 POST /gateway/*
 POST /imports
@@ -572,6 +573,7 @@ POST /findings/{id}/links
 POST /findings/{id}/report
 POST /findings/{id}/shared-assets
 POST /findings/{id}/verify
+POST /findings/{id}/vulnology/override
 POST /imports
 POST /imports/{id}/apply
 POST /imports/{id}/cancel

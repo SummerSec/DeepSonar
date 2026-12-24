@@ -1,12 +1,14 @@
 import type { FastifyRequest } from "fastify";
 import { createHash } from "node:crypto";
-import type { FindingInconclusiveBody, FindingVerificationControl } from "@deepsonar/shared-types";
+import type { FindingInconclusiveBody, FindingVerificationControl, VulnologyOverrideBody } from "@deepsonar/shared-types";
 import { recordDurableAudit } from "../../audit.js";
 import { lockCanvasForConvergence } from "../../core.js";
 import { sql } from "../../db.js";
 import { asSqlExecutor } from "../../db-types.js";
 import { asJsonRecord } from "../../json-record.js";
+import { inc } from "../../metrics.js";
 import { collectEvidenceSnapshot, factFirstRecordsFromSnapshot, resolveFindingSubjectRevision } from "../../verify.js";
+import type { VulnologyGateStatus, VulnologyOverrideRecord } from "../../vulnology-gate.js";
 import { redactJobHumanRequestText } from "../job-control/job-human-request.js";
 
 /** 调用方已持有同 scope Canvas/Finding 锁，状态和轮次必须一起读取。 */
@@ -147,5 +149,156 @@ export async function closeFindingInconclusive(req: FastifyRequest, id: string, 
       before: current, after: { ...result, actor_id: actor.id, subject_revision: current.subject_revision, reason },
     }, tx);
     return { status: 200, body: result };
+  });
+}
+
+/**
+ * 平台管理员记录 Vulnology 形式化验证复核备注（#1809）：
+ * - 仅限持有 admin 权限的主体（普通 findings:write 不得调用），且必须提供与当前 Finding 一致的 subject_revision；
+ * - 独立记录复核人、原因、时间与绑定修订版，并同事务写入 durable audit；
+ * - 仅作只读可审计人工复核备注，绝不清除 blocking、绝不放宽自动形式化/完整性门禁、绝不把 formal_verified 伪造为 true，
+ *   也不改写历史验证轮次或 verify_status，更不派生额外任务或对外操作。
+ */
+export async function overrideFindingVulnologyGate(
+  req: FastifyRequest,
+  id: string,
+  input: VulnologyOverrideBody,
+) {
+  const actorScopes = req.actor?.scopes ?? [];
+  const isAdminActor = req.actor?.role === "admin" || actorScopes.includes("admin");
+  if (!isAdminActor) {
+    return {
+      status: 403,
+      body: {
+        error_code: "FORBIDDEN",
+        error: "记录 Vulnology 人工复核备注仅限平台管理员（admin 权限），普通 findings:write 不可调用",
+      },
+    };
+  }
+  return sql.begin(async (transaction) => {
+    const tx = asSqlExecutor(transaction);
+    const [origin] = await tx`
+      SELECT j.canvas_id FROM findings f JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
+      WHERE f.id = ${id}`;
+    if (!origin) return { status: 404, body: { error_code: "FINDING_NOT_FOUND", error: "Finding 不存在" } };
+    const canvasId = String(origin.canvas_id ?? "");
+    if (!canvasId || !(await lockCanvasForConvergence(tx, canvasId))) {
+      return conflict("FINDING_CANVAS_INVALID", "Finding 缺少有效画布");
+    }
+    const [finding] = await tx`
+      SELECT f.* FROM findings f JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
+      WHERE f.id = ${id} AND j.canvas_id = ${canvasId} FOR UPDATE OF f`;
+    if (!finding) return { status: 404, body: { error_code: "FINDING_NOT_FOUND", error: "Finding 不存在" } };
+
+    const current = await readVerificationControl(tx, finding);
+    if (!current.subject_revision || input.subject_revision !== current.subject_revision) {
+      return conflict("FINDING_VERIFICATION_STALE", "Finding 对象修订版缺失或已变化，请刷新后重试");
+    }
+    const rawJson = asJsonRecord(finding.raw_json);
+    const prevState = asJsonRecord(rawJson.verification_state);
+    const prevVuln = asJsonRecord(prevState.vulnology);
+    const priorStatus = typeof prevVuln.status === "string" && prevVuln.status.trim()
+      ? (prevVuln.status.trim() as VulnologyGateStatus)
+      : null;
+    const prevBlocking = prevVuln.blocking === true;
+    const prevFormalVerified = prevVuln.formal_verified === true;
+
+    const actorType = req.actor?.type ?? "anonymous";
+    const actorId = req.actor?.id ?? req.actor?.name ?? "anonymous";
+    const reason = String(redactJobHumanRequestText(input.reason));
+    const override: VulnologyOverrideRecord = {
+      actor_id: actorId,
+      actor_type: actorType,
+      reason,
+      overridden_at: new Date().toISOString(),
+      subject_revision: current.subject_revision,
+      prior_status: priorStatus,
+    };
+
+    const nextVuln = Object.keys(prevVuln).length > 0
+      ? {
+          ...prevVuln,
+          formal_verified: prevFormalVerified,
+          blocking: prevBlocking,
+          override,
+        }
+      : {
+          status: "skipped_no_request",
+          mode: "advisory",
+          deduction_proved: false,
+          independent_evidence_bound: false,
+          sources_anchored: false,
+          artifact_anchored: false,
+          formal_verified: false,
+          enforced: false,
+          would_block: false,
+          blocking: false,
+          override,
+          request_source: "none",
+          source_fact_id: null,
+          subject_revision: current.subject_revision,
+          rule: null,
+          verdict: null,
+          reportable: null,
+          claim_state: null,
+          lifted_parents: [],
+          failed_gates: [],
+          axioms: [],
+          verified_sources: [],
+          elapsed_ms: null,
+          error: null,
+          reason: null,
+          correction_hint: null,
+        };
+
+    const nextState = {
+      ...prevState,
+      vulnology: nextVuln,
+      vulnology_override: override,
+      updated_at: override.overridden_at,
+    };
+
+    await tx`
+      UPDATE findings
+         SET raw_json = jsonb_set(COALESCE(raw_json, '{}'::jsonb), '{verification_state}', ${tx.json(nextState)}),
+             updated_at = now()
+       WHERE id = ${id}`;
+
+    await recordDurableAudit(req, {
+      action: "finding.vulnology.override",
+      projectId: String(finding.project_id),
+      resourceType: "finding",
+      resourceId: id,
+      before: {
+        verify_status: current.verify_status,
+        subject_revision: current.subject_revision,
+        vulnology_status: priorStatus,
+        blocking: prevBlocking,
+        formal_verified: prevFormalVerified,
+      },
+      after: {
+        verify_status: current.verify_status,
+        subject_revision: current.subject_revision,
+        formal_verified: nextVuln.formal_verified,
+        blocking: nextVuln.blocking,
+        override,
+      },
+    }, tx);
+
+    inc("deepsonar_vulnology_override_total", {
+      prior_status: priorStatus ?? "none",
+    });
+
+    return {
+      status: 200,
+      body: {
+        finding_id: id,
+        verify_status: current.verify_status,
+        formal_verified: nextVuln.formal_verified,
+        blocking: nextVuln.blocking,
+        override,
+        vulnology: nextVuln,
+      },
+    };
   });
 }

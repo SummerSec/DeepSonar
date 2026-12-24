@@ -1,7 +1,7 @@
 import { readCandidatePage } from "../project-finding-research/candidate-read.js";
-import { FindingVerifyStatusBody } from "@deepsonar/shared-types";
+import { FindingVerifyStatusBody, VulnologyOverrideBody } from "@deepsonar/shared-types";
 import { DeviceNotAuthorizedError, freezeSnapshotDeviceRequirement } from "../device/index.js";
-import { closeFindingInconclusive, readFindingVerificationSnapshot } from "./operator-verification.js";
+import { closeFindingInconclusive, overrideFindingVulnologyGate, readFindingVerificationSnapshot } from "./operator-verification.js";
 import { searchFindingLexical } from "../project-finding-research/lexical-search.js";
 import { readFeatureStatus } from "../project-finding-research/store.js";
 import type { FastifyInstance } from "fastify";
@@ -275,6 +275,19 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
       after: { verify_status: "needs_human" },
     });
     return { ...result.finding, resumed_job_id: result.resumed_job_id };
+  });
+
+  app.post("/findings/:id/vulnology/override", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const parsed = VulnologyOverrideBody.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: "形式化复核备注请求无效，必须填写具体原因和当前 subject_revision",
+        error_code: "VULNOLOGY_OVERRIDE_INVALID",
+      });
+    }
+    const result = await overrideFindingVulnologyGate(req, id, parsed.data);
+    return reply.code(result.status).send(result.body);
   });
 
   app.post("/findings/:id/verify", async (req, reply) => {

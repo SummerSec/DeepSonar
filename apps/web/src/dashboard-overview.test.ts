@@ -5,6 +5,7 @@ import {
   activityHref,
   dashboardEmptyKind,
   defaultDashboardSignalTab,
+  distributionColor,
   distributionLabel,
   formatDurationMs,
   formatFreshClock,
@@ -180,4 +181,89 @@ test("older pending/failed items outside the 200-job window are never reported a
   assert.equal(summary.throughput.succeeded, 240);
   assert.equal(summary.throughput.failed, 3);
   assert.equal(summary.throughput.belowTarget, false);
+});
+
+test("#1805 发现结构对全部 7 种 verify_status、6 种 severity（含 unset）与 disposition 给出唯一中文标签与独立配色，并保留原始键、计数与未知枚举兜底", () => {
+  const verifyBuckets = [
+    { key: "pending", count: 93 },
+    { key: "verifying", count: 2 },
+    { key: "confirmed", count: 77 },
+    { key: "false_positive", count: 4 },
+    { key: "needs_human", count: 3 },
+    { key: "refuted", count: 9 },
+    { key: "inconclusive", count: 26 },
+  ];
+  const verifySlices = toSlices("findings", verifyBuckets);
+  assert.deepEqual(
+    verifySlices.map((slice) => ({ key: slice.key, label: slice.label, count: slice.count })),
+    [
+      { key: "pending", label: "待验证", count: 93 },
+      { key: "verifying", label: "验证中", count: 2 },
+      { key: "confirmed", label: "已确认", count: 77 },
+      { key: "false_positive", label: "已排除", count: 4 },
+      { key: "needs_human", label: "待人工", count: 3 },
+      { key: "refuted", label: "已反驳", count: 9 },
+      { key: "inconclusive", label: "无定论", count: 26 },
+    ],
+  );
+  assert.equal(new Set(verifySlices.map((slice) => slice.label)).size, 7, "false_positive 与 refuted 不得重名");
+  assert.equal(new Set(verifySlices.map((slice) => slice.color)).size, 7, "7 种验证状态在分布图内必须各自区分颜色");
+
+  const severityBuckets = [
+    { key: "critical", count: 1 },
+    { key: "high", count: 20 },
+    { key: "medium", count: 125 },
+    { key: "low", count: 60 },
+    { key: "info", count: 5 },
+    { key: "unset", count: 2 },
+  ];
+  const severitySlices = toSlices("severity", severityBuckets);
+  assert.deepEqual(
+    severitySlices.map((slice) => ({ key: slice.key, label: slice.label, count: slice.count })),
+    [
+      { key: "critical", label: "严重", count: 1 },
+      { key: "high", label: "高危", count: 20 },
+      { key: "medium", label: "中危", count: 125 },
+      { key: "low", label: "低危", count: 60 },
+      { key: "info", label: "信息", count: 5 },
+      { key: "unset", label: "未分级", count: 2 },
+    ],
+  );
+  assert.equal(new Set(severitySlices.map((slice) => slice.color)).size, 6, "6 种严重度（含 unset）必须各自区分颜色");
+
+  const dispositionBuckets = [
+    { key: "open", count: 10 },
+    { key: "accepted", count: 2 },
+    { key: "human_reproducing", count: 3 },
+    { key: "confirmed_vuln", count: 4 },
+    { key: "rejected_fp", count: 5 },
+    { key: "resolved", count: 6 },
+    { key: "duplicate", count: 1 },
+    { key: "archived", count: 7 },
+  ];
+  const dispositionSlices = toSlices("disposition", dispositionBuckets);
+  assert.deepEqual(
+    dispositionSlices.map((slice) => ({ key: slice.key, label: slice.label, count: slice.count })),
+    [
+      { key: "open", label: "待处置", count: 10 },
+      { key: "accepted", label: "已接受", count: 2 },
+      { key: "human_reproducing", label: "人工复现中", count: 3 },
+      { key: "confirmed_vuln", label: "漏洞存在", count: 4 },
+      { key: "rejected_fp", label: "拒绝误报", count: 5 },
+      { key: "resolved", label: "处理完成", count: 6 },
+      { key: "duplicate", label: "重复（已提交）", count: 1 },
+      { key: "archived", label: "已归档", count: 7 },
+    ],
+  );
+
+  // 未知新枚举保留原始键、计数与兜底色，不静默丢弃
+  const unknownVerify = toSlices("findings", [{ key: "future_state", count: 3 }]);
+  assert.deepEqual(unknownVerify, [{
+    key: "future_state",
+    label: "future_state",
+    count: 3,
+    color: distributionColor("findings", "pending"),
+  }]);
+  assert.equal(distributionLabel("severity", "future_sev"), "future_sev");
+  assert.equal(distributionLabel("disposition", "future_disp"), "future_disp");
 });
