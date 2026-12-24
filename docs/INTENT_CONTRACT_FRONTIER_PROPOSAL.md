@@ -91,7 +91,7 @@
 | **Target / Baseline** | 被测对象与不可变基线 | 由 pack 定义（仓库 commit、URL、APK sha、固件版本、云资源快照…） |
 | **Entity / Relation** | 通用实体图 | `pack_id, entity_type, natural_key, attrs_json`；由 pack 声明类型与去重键；程序维护父子关系与去重 |
 | **Scope / Policy** | 声明范围与边界 | 引用 Entity 或范围表达式；include/exclude；审批记录；不是「仅供统计的分母」而是**执行门禁的输入** |
-| **Frontier Cell** | 最小可判定工作单元 | `(entity surface, risk_class, baseline)` + 状态机 `untested / running / needs_dynamic / reproduced / verified_clean / refuted / waived` |
+| **Frontier Cell** | 最小可判定工作单元 | `(entity surface, risk_class, baseline)` + 状态机 `untested / running / needs_dynamic / reproduced / verified_clean / refuted / waived` + 带类型的 `evidence_refs`（存在性校验）+ `retire/supersede` |
 | **Hypothesis / Finding** | 待验假设与结论 | 锚定 entity；severity、impact、dedupe_cluster、各 gate 结果 |
 | **Evidence** | 不可变证据 | `kind`、`strength`（L1–L4）、`verifier`、`reproduce_cmd`、`controls`、`output_sha256`、`artifact_ref` |
 | **Gate Decision** | 机器判定 | `contract_conformance / novelty / baseline_still_affected / severity_policy / evidence_strength / dedupe / submission_readiness`，附结果与理由 |
@@ -107,6 +107,8 @@
 | L4 | 影响闭环：默认配置、攻击者可达、越界/泄露/崩溃现场、修复建议 | submit-ready 要求 |
 
 平台只认「能被 verifier 独立通过」的证据为 confirmed；**具体怎么验（栈 / 重放 / 设备实测 / 观测）由 pack 定义**，内核不感知。
+
+每条 Verdict 同时带 **`assurance`**（`platform_verified` / `locally_verified` / `recorded` / `none`）：只有 `platform_verified`（平台侧独立回执或 verifier 通过）可作硬结论，`recorded`（Agent 自述）只作线索，不得进 confirmed / submit-ready。
 
 ### 4.3 Domain Pack 接口（manifest 草案）
 
@@ -182,7 +184,10 @@
 
 - **注入预算**：每个 Step 的投影有明确字节上限（由 pack / contract 配置）；超限部分只给 `ref` / `cursor`，由 Agent 按需查询。
 - **不变量**：同一步骤的投影内容与顺序确定（前缀稳定、缓存友好）；未交付内容必须显式标记 `truncated` / `not_delivered` 并给出读取方式。
-- **可选旁路观察者（Observer）**：只读**原始证据 / 日志**（不读某个 worker 的摘要），定时产出**有界** DAG / 攻击面摘要（已验证事实、未探索边界、矛盾证据、建议方向），作为下一轮投影的一部分注入。它不参与执行、不修改契约，频率与字节上限由 contract 约束；**非必需组件**，可在长程/多 worker 场景按需开启。
+- **可选旁路观察者（Observer）**：只读**原始证据 / 日志**（不读某个 worker 的摘要），按**增量游标 / 水位线**（如事件字节位置 + 流量字节位置）只读窗口内的新证据，定时产出**有界** DAG / 攻击面摘要（已验证事实、未探索边界、矛盾证据、建议方向），作为下一轮投影的一部分注入。它不参与执行、不修改契约，频率与字节上限由 contract 约束；**非必需组件**，可在长程/多 worker 场景按需开启。
+- **台账 schema 硬约束**：前沿/观察台账的状态集合固定；节点与边有硬上限（超限必须 `retire`/`supersede` 旧条目）；宣称「已试」的条目必须带 attempt 记录与**类型化证据引用**（如 `turn:N` / `receipt:<sha256>` / `input:task`），且引用必须真实存在；台账由确定性编译生成，**禁止模型自造因果边**。
+- **脱敏**：进入摘要/注入前对凭证、令牌、flag 等做统一脱敏；平台回执（`receipt`）由 host 记录并拥有，Agent 不能伪造。
+- **Steer 可执行**：观察者摘要在必要时产出确定性 steer（`now` / `later` / `forbid` 列表）交平台门禁执行（例如阻断某类命令直到前沿收敛），而非只把摘要给模型看；steer 只是策略输入，实际拦截由平台工具网关执行。
 - **为什么不强制黑板**：主 Agent 的注意力应集中在审计/解题上，不应分心维护共享图谱；共享状态由平台根据证据自动落库，再由投影层注入下一轮。
 
 ### 5.6 运行环境与工具面（环境问题不得消耗 Agent Context）
@@ -191,6 +196,8 @@
 - 预检由平台负责：readiness、工具可用性、网络/代理、沙箱入口在派发前自检；**工具与环境故障不应让 Agent 在 Context 里反复修环境**。
 - 并发隔离由平台负责：多 worker 的端口、代理配置、会话与凭据按任务隔离，不靠 prompt 约束。
 - 运行底座为「可复现」服务：每步产出可复核命令、产物 sha 与明确的失败分类。
+- 会话续跑：检测会话失效（解析失败/进程中断/会话不存在）并重建；跨段交接物（handoff、前序摘要）有硬字节上限，超限丢弃低价值细节而不是无限增长。
+- 防无效循环：连续「短回合 / 无产出」达到阈值触发退避（或暂停待人工/预算），避免 Agent 在死胡同里持续烧 token。
 
 ---
 
@@ -344,6 +351,7 @@ shared_asset_retention_policies(project_id uuid primary key, retention_days int,
 9. 评测集放哪（例如 `evals/` 或 `agent-harness/`）、由谁维护、改动后的回归频率如何定？
 10. 工具面基线（最小发行版镜像 + 同类工具 1–2 个 CLI 化）由谁牵头，是否纳入 P0/P1？
 11. Context 投影字节上限、Observer 频率与观察者摘要字节上限的默认口径放契约还是平台全局默认？
+12. Steer（now/later/forbid 列表）是否纳入平台工具网关强制拦截，还是仅作为提示内容（首期最小代价方案）？
 
 ---
 
