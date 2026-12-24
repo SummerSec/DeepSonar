@@ -1,5 +1,6 @@
 import type { CapabilityPrincipal } from "./tokens.js";
 import { sql } from "../../db.js";
+import { warnSwallowedError } from "../../safe-error-log.js";
 import { inc } from "../../metrics.js";
 import { EventRateLimitError } from "../event-ingestion/rate-limit.js";
 import { activeInflightPendingEffectForJoinedAttemptSql } from "../job-attempt/active-inflight-effect.js";
@@ -94,7 +95,7 @@ export async function invokeDurableCompletion(input: {
         // lets a same-key retry prepare a new reservation that this old abort
         // would incorrectly clear. Abort is a pure local registry operation.
         if (!stored && preparedAttempt) {
-          await invokeRuntimeHandler({ ...context, completionPhase: "abort", completionAttemptId: preparedAttempt }).catch(() => {});
+          await invokeRuntimeHandler({ ...context, completionPhase: "abort", completionAttemptId: preparedAttempt }).catch((err) => warnSwallowedError("platform-api-completion", "abort_runtime_handler", err, { jobId: principal.jobId }));
         }
         return stored;
       });

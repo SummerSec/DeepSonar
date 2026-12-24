@@ -1,3 +1,5 @@
+import { warnSwallowedError } from "./safe-error-log.js";
+
 export async function withProvisionTimeout<T>(
   promise: Promise<T>,
   ms: number,
@@ -19,11 +21,11 @@ export async function withProvisionTimeout<T>(
   if (outcome.kind === "resolved") return outcome.value;
   if (outcome.kind === "rejected") throw outcome.error;
 
-  await onTimeout().catch(() => {});
+  await onTimeout().catch((err) => warnSwallowedError("dispatcher-provision-timeout", "on_timeout", err));
   const settled = await promise.then(
     (value) => ({ kind: "resolved" as const, value }),
     () => ({ kind: "rejected" as const }),
   );
-  if (settled.kind === "resolved") await onLateResolve(settled.value).catch(() => {});
+  if (settled.kind === "resolved") await onLateResolve(settled.value).catch((err) => warnSwallowedError("dispatcher-provision-timeout", "on_late_resolve", err));
   throw new Error(message);
 }

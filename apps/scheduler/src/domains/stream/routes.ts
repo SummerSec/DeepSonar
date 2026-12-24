@@ -89,7 +89,7 @@ export function registerStreamRoutes(app: FastifyInstance): void {
     const closeStream = (code: number, reason: string) => {
       if (cleaned) return;
       cleanup();
-      try { socket.close(code, reason); } catch { /* ignore */ }
+      try { socket.close(code, reason); } catch { /* best-effort: WebSocket may already be closed or closing */ }
     };
     queue = new WsSendQueue(socket, {
       maxItems: STREAM_SUBSCRIBER_QUEUE_MAX,

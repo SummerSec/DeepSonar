@@ -12,6 +12,7 @@ import { readCanvasEffectCloseSummary, type CanvasEffectVisibilityItem } from ".
 import { readSharedAssetBlob } from "../shared-assets/index.js";
 import { pumpHumanContinuations } from "../job-control/human-continuation-pump.js";
 import { notifyProjectGoalAutopilotInTx } from "../project-goal-autopilot/store.js";
+import { warnSwallowedError } from "../../safe-error-log.js";
 
 const HUB_WAKE_FINISHED_ROOT_STATUSES = new Set(["analysis_complete", "reporting", "succeeded"]);
 
@@ -573,7 +574,7 @@ export async function createHumanMessage(input: {
     return { message, created: true, canvasPaused, hubResume, parallelDispatch };
   });
   if (result.created) {
-    if(result.message.request_id) void pumpHumanContinuations(1,String(result.message.request_id)).catch(()=>{});
+    if(result.message.request_id) void pumpHumanContinuations(1,String(result.message.request_id)).catch((err) => warnSwallowedError("human-messages", "pump_human_continuations", err, { requestId: String(result.message.request_id) }));
     void deliverHumanMessage(input.id).catch((error) => {
       console.error(`[human-message] unexpected delivery rejection message=${input.id}:`, boundedError(error));
     });

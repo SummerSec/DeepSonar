@@ -13,6 +13,7 @@ import {
 } from "../credentials.js";
 import { DISPATCH_CLAIM_ADVISORY_KEY, scrubLeftoverRulesJson, stripFindingProtocolFromRules } from "../core.js";
 import { sql } from "../db.js";
+import { isErrnoCode, warnSwallowedError } from "../safe-error-log.js";
 import { freezeAgentSnapshotNetworkPolicy } from "../domains/role-runtime-snapshot/index.js";
 import {
   scrubStoredProjectImagePolicy,
@@ -359,7 +360,7 @@ async function createNewProject(
     if (receipt?.status === "succeeded") {
       return { project_id: String(receipt.target_project_id), id_map: receipt.id_map_json as Record<string, unknown>, warnings: [] };
     }
-    await Promise.all(createdFiles.map(file => unlink(file).catch(() => {})));
+    await Promise.all(createdFiles.map(file => unlink(file).catch((err) => { if (!isErrnoCode(err, "ENOENT")) warnSwallowedError("transfer-import", "rollback_unlink_file", err); })));
     throw error;
   });
 }
@@ -757,8 +758,8 @@ async function importTasks(
             payload_json: ((ev.payload_json as object) ?? {}) as never,
           })}
           ON CONFLICT DO NOTHING`;
-      } catch {
-        /* skip */
+      } catch (err) {
+        warnSwallowedError("transfer-import", "insert_imported_event", err, { jobId });
       }
     }
   }

@@ -9,6 +9,7 @@ import { readJobHumanRequest, redactJobHumanRequestText } from "./job-human-requ
 import { SharedAssetInputsList, TaskGoalReviewRequest, normalizeTaskContract } from "@deepsonar/shared-types";
 import { SharedAssetInputValidationError } from "../shared-assets/index.js";
 import { ControlInputError } from "../../control-input.js";
+import { warnSwallowedError } from "../../safe-error-log.js";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { registerRuntimeEvidenceRoutes } from "./runtime-evidence-routes.js";
 import { registerEffectSettlementRoutes } from "./effect-settlement-routes.js";
@@ -993,10 +994,10 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
       const jobId = job.id as string;
       cancelled += 1;
       if (job.sandbox_id) {
-        await runner.destroy({ sandboxId: job.sandbox_id as string }).catch(() => {});
+        await runner.destroy({ sandboxId: job.sandbox_id as string }).catch((err) => warnSwallowedError("job-control", "force_cancel_destroy_sandbox", err, { jobId }));
       }
       await releaseDeviceLeasesForJobQuietly(jobId, "cancelled");
-      await recoverCancelledDerivedJob(job, reason).catch(() => {});
+      await recoverCancelledDerivedJob(job, reason).catch((err) => warnSwallowedError("job-control", "force_cancel_recover_derived_job", err, { jobId }));
     }
     await audit(req, {
       action: "canvas.force_cancel_active",

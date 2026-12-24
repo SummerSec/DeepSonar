@@ -6,6 +6,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { DeviceRequirement, FindingProtocolConfig, RuntimeProfileOverridePayload, SharedAssetInputsList, TaskContract, normalizeTaskContract, taskContractWarnings } from "@deepsonar/shared-types";
 import { z } from "zod";
 import { audit, recordDurableAudit } from "../../audit.js";
+import { warnSwallowedError } from "../../safe-error-log.js";
 import { freezeJobRuntimeConfiguration } from "../../job-runtime-freeze.js";
 import {
   DISPATCH_CLAIM_ADVISORY_KEY,
@@ -277,10 +278,10 @@ async function settleCancelledCanvasJobs(cancelled: JobLifecycleRow[]): Promise<
     const id = String(job.id);
     await interruptProvision(id);
     if (job.sandbox_id) {
-      await runner.destroy({ sandboxId: job.sandbox_id as string }).catch(() => {});
+      await runner.destroy({ sandboxId: job.sandbox_id as string }).catch((err) => warnSwallowedError("project-task", "cancel_destroy_sandbox", err, { jobId: id }));
     }
     await releaseDeviceLeasesForJobQuietly(id, "cancelled");
-    await recoverCancelledDerivedJob(job, "task archived/deleted").catch(() => {});
+    await recoverCancelledDerivedJob(job, "task archived/deleted").catch((err) => warnSwallowedError("project-task", "cancel_recover_derived_job", err, { jobId: id }));
   }
 }
 
@@ -1604,7 +1605,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
     await patchCanvasConvergence(sql, canvasId, {
       hub_paused: true,
       paused_reason: "task_archived",
-    }).catch(() => {});
+    }).catch((err) => warnSwallowedError("project-task", "archive_patch_convergence", err, { canvasId }));
     const [row] = await sql`
       UPDATE canvases
       SET status = 'archived', archived_at = now()

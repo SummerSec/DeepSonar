@@ -18,6 +18,7 @@ import { reconcileHumanWaitRuns } from "./dispatcher-human-wait.js";
 import { reconcileObservedRuntimeCleanup } from "./runtime-process-cleanup.js";
 import { pumpHumanContinuations } from "./domains/job-control/human-continuation-pump.js";
 import { runner } from "./runtime.js";
+import { warnSwallowedError } from "./safe-error-log.js";
 import { inc } from "./metrics.js";
 import { registerRoutes } from "./routes.js";
 import { startTransferWorker } from "./transfer/worker.js";
@@ -217,7 +218,7 @@ async function main() {
     effectReconcile.stop();
     clearInterval(maintenanceTimer);
     maintenance.close();
-    await stopGatewayUpstreamSocket().catch(() => {});
+    await stopGatewayUpstreamSocket().catch((err) => warnSwallowedError("shutdown", "stop_gateway_upstream_socket", err));
     stopRuntimeImageWarmup();
     // 优雅退出（§12.2）：先等在执行的 job 收尾，再回收预热池并关 HTTP 与 DB
     await drainInFlight(15_000);

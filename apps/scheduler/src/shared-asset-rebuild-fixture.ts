@@ -167,7 +167,7 @@ export function testSharedAssetRebuild(version: number, commit: string) {
       assert.deepEqual(await captureHistory(db), history, "分类补算不得改写原记录");
     } finally {
       blobStoreModule?.setSharedAssetBlobStoreForTests(null);
-      await endSql?.().catch(() => {});
+      await endSql?.().catch(() => { /* best-effort: test fixture sql close */ });
       restoreEnv("DATABASE_URL", previousDatabaseUrl);
       restoreEnv("BLOB_DIR", previousBlobDir);
       restoreEnv("BLOB_STORE", previousBlobStore);

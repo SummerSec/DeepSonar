@@ -13,6 +13,7 @@ import { controlInputDigest } from "../event-ingestion/control-receipt.js";
 import { lockContinuationBudget } from "../job-control/continuation-budget.js";
 import { captureCheckpointFiles, CheckpointFiles, checkpointHash, HUMAN_CHECKPOINT_FILE_BYTES } from "../job-control/human-checkpoint-files.js";
 import { ptyCheckpointAdapter, readPtyContinuationConsent } from "./pty-continuation-consent.js";
+import { warnSwallowedError } from "../../safe-error-log.js";
 import { NATIVE_PLATFORM_STATUS_SUMMARY } from "./replay-licence.js";
 
 export const PTY_CHECKPOINT_ACTION = "job.pty_checkpoint_sealed";
@@ -336,7 +337,7 @@ export async function sealPtyCheckpoint(db:typeof sql,input:Capture):Promise<boo
       expired=true;
       // A timed-out IO may still settle; never publish a late receipt or delete
       // the directory while the capture writer can still be using it.
-      void work.catch(()=>{}).finally(()=>rm(dir,{recursive:true,force:true}).catch(()=>{}));
+      void work.catch(() => { /* best-effort: timed-out capture rejection handled by outer timeout path */ }).finally(() => rm(dir, { recursive: true, force: true }).catch((err) => warnSwallowedError("pty-checkpoint", "cleanup_timed_out_dir", err)));
     }
   }
 }

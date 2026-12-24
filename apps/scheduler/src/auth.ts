@@ -6,6 +6,7 @@ import { sql } from "./db.js";
 import { inc } from "./metrics.js";
 import { PROJECT_MISMATCH } from "./project-scope.js";
 import { resolveSessionToken } from "./users.js";
+import { warnSwallowedError } from "./safe-error-log.js";
 
 /**
  * 平台 API Token 鉴权（§6.1/SEC-01）
@@ -523,7 +524,8 @@ export async function authHook(req: FastifyRequest, reply: FastifyReply): Promis
       scopes: (row.scopes as string[]) ?? [],
     };
     // 最近使用记录（失败不影响请求）
-    void sql`UPDATE api_tokens SET last_used_at = now(), last_ip = ${req.ip} WHERE id = ${actor.id}`.catch(() => {});
+    const actorId = actor.id;
+    void sql`UPDATE api_tokens SET last_used_at = now(), last_ip = ${req.ip} WHERE id = ${actorId}`.catch((err) => warnSwallowedError("auth", "update_api_token_last_used", err, { actorId }));
   }
 
   let scope = requiredScope(req.method, routeUrl);

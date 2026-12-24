@@ -18,6 +18,7 @@ import { frozenTaskContract, taskContractPreflight, TaskContractBlockedError } f
 import {requestKnowledgeAdvance} from "./dispatcher-knowledge-gate.js";
 import { assertFrozenCliCapabilities } from "./domains/cli-capability/frozen.js";
 import { materializeReportInput } from "./report-input.js";
+import { warnSwallowedError } from "./safe-error-log.js";
 import { allowedVerifyTriggerFindingIds } from "./domains/hub-orchestration/waiting-evidence-batch.js";
 import { executeDeterministicFindingReportJob, isDeterministicFindingReportJob } from "./deterministic-finding-report.js";
 import { assertCurrentRuntimeImageKey } from "@deepsonar/shared-types";
@@ -868,7 +869,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         await settleFailedInitialSharedAssetsPreparation({
           db: sql, jobId, attemptId: attemptId!, volumeGeneration: sharedAssetsGeneration,
           allocationReceipt, items: reservedInitial, copyStarted, prepareError, volumeManager: sharedAssetsVolumeManager,
-        }).catch(() => {});
+        }).catch((err) => warnSwallowedError("dispatcher", "settle_failed_initial_shared_assets", err, { jobId, attemptId }));
         throw prepareError;
       }
     }
@@ -1402,12 +1403,12 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       await sql.begin(async (tx) => {
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         await finalizeReportJob(tx as unknown as typeof sql, jobId, { failed: true, error: msg });
-      }).catch(() => {});
+      }).catch((err) => warnSwallowedError("dispatcher", "finalize_failed_report_job", err, { jobId }));
     }
   } finally {
     stopLease?.();
     if (attemptId && handle && !sandboxCleanupHandled) {
-      await drainTrafficAuditAttemptBeforeDestroy(attemptId).catch(() => {});
+      await drainTrafficAuditAttemptBeforeDestroy(attemptId).catch((err) => warnSwallowedError("dispatcher", "drain_traffic_audit_before_destroy", err, { jobId, attemptId }));
     }
     if (handle && !sandboxCleanupHandled) {
       const h = handle;
@@ -1428,9 +1429,9 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     // Asset-bearing retries mint credentials only after this lock; also skip
     // Job-wide credentials/device cleanup when the latest owner already changed.
     await cleanupSharedAssetsForJob({ jobId, attemptId }, async (assertCurrent) => {
-      if (deviceLease) await releaseDeviceLeasesForJobQuietly(jobId, "attempt_terminal").catch(() => {});
-      await revokeJobTokens(jobId, "dispatcher_cleanup").catch(() => {});
-      if (platformCapability) await revokeJobCapabilityTokens(jobId).catch(() => {});
+      if (deviceLease) await releaseDeviceLeasesForJobQuietly(jobId, "attempt_terminal").catch((err) => warnSwallowedError("dispatcher", "release_device_leases", err, { jobId }));
+      await revokeJobTokens(jobId, "dispatcher_cleanup").catch((err) => warnSwallowedError("dispatcher", "revoke_job_tokens", err, { jobId }));
+      if (platformCapability) await revokeJobCapabilityTokens(jobId).catch((err) => warnSwallowedError("dispatcher", "revoke_job_capability_tokens", err, { jobId }));
       if (sharedAssetsVolumeName) await sharedAssetsVolumeManager.removeForJob(jobId, sharedAssetsGeneration, assertCurrent, allocationReceipt);
     }).catch((e) => {
       inc("deepsonar_shared_assets_cleanup_failed_total");

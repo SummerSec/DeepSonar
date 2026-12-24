@@ -1,5 +1,6 @@
 import type { sql } from "../../db.js";
 import { toolCallActivityPatch, toolCallProgressMessage, type ToolCallPhase } from "./stall-policy.js";
+import { warnSwallowedError } from "../../safe-error-log.js";
 
 const PROGRESS_THROTTLE_MS = 20_000;
 
@@ -51,7 +52,7 @@ export function createToolCallActivityRecorder(options: ToolCallActivityOptions)
               CASE WHEN payload_json #>> '{runtime_activity,seq}' ~ '^[0-9]{1,12}$'
                    THEN (payload_json #>> '{runtime_activity,seq}')::bigint END, 0) <= ${seq}
           )
-        )`.catch(() => {});
+        )`.catch((err) => warnSwallowedError("tool-call-activity", "persist_runtime_activity", err, { jobId: options.jobId, phase }));
     const key = callId && callId.trim() ? callId : toolName;
     const now = Date.now();
     // 同一 callId 的重复 started 只投递一次；没有 callId 时退回工具名，不能据此去重
@@ -61,6 +62,6 @@ export function createToolCallActivityRecorder(options: ToolCallActivityOptions)
     lastEmit = now;
     if (phase === "started") started.add(key); else started.delete(key);
     void Promise.resolve(options.emit("progress", { message: toolCallProgressMessage(phase, toolName) }))
-      .catch(() => {});
+      .catch((err) => warnSwallowedError("tool-call-activity", "emit_tool_progress", err, { jobId: options.jobId, phase }));
   };
 }

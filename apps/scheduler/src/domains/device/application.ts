@@ -7,6 +7,7 @@ import {
 import { config } from "../../config.js";
 import { rigForId } from "../../device-rigs.js";
 import { sql } from "../../db.js";
+import { warnSwallowedError } from "../../safe-error-log.js";
 import { frozenSnapshotAllowEgress } from "../role-runtime-snapshot/index.js";
 import {
   DeviceNotAuthorizedError,
@@ -189,7 +190,7 @@ export async function acquireDeviceLeaseForJob(input: {
       deviceKey: grant.device_key,
       reason: "transport_mismatch",
       rig,
-    }).catch(() => {});
+    }).catch((err) => warnSwallowedError("device", "release_broker_transport_mismatch", err, { leaseId, rigId: rig.id }));
     throw new DeviceNotAvailableError(
       `device broker 返回的 transport(${grant.transport}) 与需求(${requirement.transport}) 不一致`,
     );
@@ -244,7 +245,7 @@ export async function acquireDeviceLeaseForJob(input: {
       deviceKey: grant.device_key,
       reason: "db_rollback",
       rig,
-    }).catch(() => {});
+    }).catch((err) => warnSwallowedError("device", "release_broker_db_rollback", err, { leaseId, rigId: rig.id }));
     if (
       error instanceof DeviceNotAvailableError ||
       error instanceof DeviceNotAuthorizedError
@@ -377,7 +378,7 @@ export async function reapExpiredDeviceLeases(
       deviceKey: lease.key,
       reason: "expired",
       rig: leaseRig,
-    }).catch(() => {});
+    }).catch((err) => warnSwallowedError("device", "release_broker_expired", err, { leaseId: lease.id, rigId: leaseRig.id }));
   }
   return expired.length;
 }

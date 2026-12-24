@@ -192,7 +192,7 @@ export class VulnologyServeClient {
   /** 向常驻 Lean 4 内核发送单条 JSONL 请求并等待结果。 */
   verify(request: VulnologyRequest, timeoutMs = this.timeoutMs): Promise<VulnologyResponse> {
     const run = this.tail.then(() => this.sendOnce(request, timeoutMs));
-    this.tail = run.catch(() => {});
+    this.tail = run.catch(() => { /* best-effort: keep serialized request queue advancing; caller observes run rejection */ });
     return run;
   }
 

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ControlInputError } from '../../control-input.js';
 import { sql } from '../../db.js';
+import { warnSwallowedError } from '../../safe-error-log.js';
 import { completionInputDigest } from '../event-ingestion/completion-receipt.js';
 import { readControlReceiptByKey, planSettlementDigest } from '../event-ingestion/control-receipt.js';
 import { controlRuntimeRejection } from './repair.js';
@@ -116,7 +117,7 @@ export async function invokeDurablePlanDecision(input: {
         const tx=raw as unknown as typeof sql;
         await tx`SELECT id FROM jobs WHERE id=${principal.jobId} FOR UPDATE`;
         const prior=await readPlanReceipt(tx,principal.jobId,key);
-        if(!prior && preparedAttempt) await invokeRuntimeHandler({...context,planPhase:'abort',planAttemptId:preparedAttempt}).catch(()=>{});
+        if(!prior && preparedAttempt) await invokeRuntimeHandler({...context,planPhase:'abort',planAttemptId:preparedAttempt}).catch((err)=>warnSwallowedError('platform-api-plan-receipt','abort_runtime_handler_after_rollback',err,{jobId:principal.jobId}));
         return prior;
       });
       if(saved) return matches(saved) ? saved.result : reject('IDEMPOTENCY_KEY_CONFLICT','Stored receipt does not match this request');
@@ -137,9 +138,9 @@ export async function invokeDurablePlanDecision(input: {
   }
   if(receipt && restore && await canRestore(db,principal.jobId,receipt.attempt_id,operation!=='request_human',recoveryGrant)) {
     const [settled]=await db`SELECT event_id FROM events WHERE job_id=${principal.jobId} AND event_id=${receipt.event_id}`;
-    if(!settled) await invokeRuntimeHandler({...context,planPhase:'commit',planAttemptId:receipt.attempt_id}).catch(()=>{});
+    if(!settled) await invokeRuntimeHandler({...context,planPhase:'commit',planAttemptId:receipt.attempt_id}).catch((err)=>warnSwallowedError('platform-api-plan-receipt','commit_runtime_handler',err,{jobId:principal.jobId}));
   } else if(preparedAttempt) {
-    await invokeRuntimeHandler({...context,planPhase:'abort',planAttemptId:preparedAttempt}).catch(()=>{});
+    await invokeRuntimeHandler({...context,planPhase:'abort',planAttemptId:preparedAttempt}).catch((err)=>warnSwallowedError('platform-api-plan-receipt','abort_runtime_handler',err,{jobId:principal.jobId}));
   }
   return result;
 }

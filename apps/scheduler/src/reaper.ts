@@ -138,7 +138,7 @@ export function classifyReaperError(error: unknown): ReaperErrorReason {
 
 async function withReaperTimeout<T>(work: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return work;
-  void work.catch(() => {});
+  void work.catch(() => { /* best-effort: avoid unhandledRejection if work settles after timeout; pre-timeout rejections propagate via Promise.race */ });
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([

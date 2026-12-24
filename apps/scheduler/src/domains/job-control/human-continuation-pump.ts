@@ -6,6 +6,7 @@ import { readAcknowledgedHumanAttachments } from "./human-continuation-inbox.js"
 import { readAcknowledgedHumanHistory } from "./human-continuation-history.js";
 import { reconcileCanvasEffects } from "../job-attempt/reconcile-effects-runner.js";
 import type { MigrationConnection } from "../../migration-runner.js";
+import { warnSwallowedError } from "../../safe-error-log.js";
 
 export async function pumpHumanContinuations(limit=16,requestId?:string) {
   await reconcileReleasedHumanClocks(sql);
@@ -17,7 +18,10 @@ export async function pumpHumanContinuations(limit=16,requestId?:string) {
   for(const request of expired) {
     try { await deleteCheckpointFiles(String(request.id));
       await sql`UPDATE human_requests SET checkpoint_deleted_at=clock_timestamp() WHERE id=${request.id}`;
-    } catch { /* State is already blocked; retry physical reclamation next tick. */ }
+    } catch (err) {
+      // State is already blocked; retry physical reclamation next tick.
+      warnSwallowedError("human-continuation-pump", "reclaim_expired_checkpoint", err, { requestId: String(request.id) });
+    }
   }
   const requests=await sql`SELECT r.id,r.job_id,r.attempt_id,r.manifest_json,r.checkpoint_status,r.resources_released_at,j.type AS job_type,j.canvas_id FROM human_requests r
     JOIN jobs j ON j.id=r.job_id WHERE r.status='answered' AND r.resumed_at IS NULL AND j.status='waiting_human'
@@ -39,7 +43,7 @@ export async function pumpHumanContinuations(limit=16,requestId?:string) {
           String(request.canvas_id),
           String(request.job_id),
           `human-continuation:${String(request.id)}`,
-        ).catch(() => undefined);
+        ).catch((err) => warnSwallowedError("human-continuation-pump", "reconcile_canvas_effects", err, { requestId: String(request.id), jobId: String(request.job_id) }));
       }
       const result=await requeueJob(String(request.job_id),"resume-frozen",String(request.id));
       const code=result.kind==='ok'?null:result.kind==='not_resumable'?result.error_code??'HUMAN_CONTINUATION_BLOCKED':

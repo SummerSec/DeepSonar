@@ -9,6 +9,7 @@
 import { sql } from "./db.js";
 import { readScheduleStartAt } from "./task-schedule.js";
 import { readNextKnowledgeWake, shouldProbeKnowledgeWake, type KnowledgeWakeProbeState } from "./knowledge-wake.js";
+import { warnSwallowedError } from "./safe-error-log.js";
 
 /** Node timers saturate around 2^31-1 ms; clamp and re-arm from DB. */
 const MAX_TIMER_MS = 2_147_483_647;
@@ -75,7 +76,9 @@ export function listenForJobSchedules(db: typeof sql, onWake: () => void) {
   void subscription.catch(error => console.error("[dispatcher] 无法订阅任务通知", error));
   return () => {
     stopped = true;
-    return subscription.then(listener => listener.unlisten()).catch(() => {});
+    return subscription
+      .then(listener => listener.unlisten(), () => { /* best-effort: subscription failure already logged above */ })
+      .catch((err) => warnSwallowedError("schedule-wake", "unlisten", err));
   };
 }
 

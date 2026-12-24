@@ -8,6 +8,7 @@ import { projectCredentialMetadata } from "../../credentials.js";
 import { sql } from "../../db.js";
 import { createSqlJobLifecycleApplication } from "../job-lifecycle/index.js";
 import { runner } from "../../runtime.js";
+import { warnSwallowedError } from "../../safe-error-log.js";
 import { invalidateWarmPoolImageRef } from "../worker-nodes/index.js";
 import { activateRuntimeImageConfiguration } from "../../runtime-image-config-activation.js";
 import {
@@ -967,7 +968,7 @@ export function registerRuntimeImageRoutes(app: FastifyInstance): void {
             WHERE job_id = ${job.id as string} AND node_type = ANY(${["job", "intent", "report"]})`;
           await advancePlanTaskAfterTerminalJob(tx, job.id as string);
         });
-        if (job.sandbox_id) await runner.destroy({ sandboxId: job.sandbox_id as string }).catch(() => {});
+        if (job.sandbox_id) await runner.destroy({ sandboxId: job.sandbox_id as string }).catch((err) => warnSwallowedError("runtime-image", "revoke_destroy_sandbox", err, { jobId: String(job.id) }));
       }
     }
     await audit(req, {

@@ -13,6 +13,7 @@ import { selectStrongRelationCandidates, RELATION_PAIR_LIMIT } from "./strong-ca
 import { assertQualityBudget, qualityDigest, QualityContractError, QualityDigestSchema,
   QualityUuidSchema, QUALITY_TRACE_LIMIT } from "./quality-contract.js";
 import { qualityVersion } from "./quality-store.js";
+import { warnSwallowedError } from "../../safe-error-log.js";
 
 export const QUALITY_WORKER_MODULE_URL = import.meta.url;
 type Db = typeof sql;
@@ -344,8 +345,9 @@ export function startFindingQualityWorker(db: Db = qualitySql): () => Promise<vo
   const tick = () => {
     if (stopped)
       return;
-    pending = processFindingQualityWork(db).then(() => undefined).catch(() => {
+    pending = processFindingQualityWork(db).then(() => undefined).catch((err) => {
       // SQL unavailability leaves the existing checkpoint intact.
+      warnSwallowedError("finding-quality-worker", "process_finding_quality_work", err);
     }).then(() => {
       if (!stopped) {
         timer = setTimeout(tick, 2000);

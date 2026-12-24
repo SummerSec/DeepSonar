@@ -77,6 +77,6 @@ export async function guardCheckpointMutations(host:RuntimeHost) {
       if(!await deadline(sealed)) throw new Error('HUMAN_CHECKPOINT_WORKSPACE_CHANGED');
       await deadline(collector);
       if(!exitedCleanly) throw new Error('HUMAN_CHECKPOINT_GUARD_UNAVAILABLE');
-    },close:async()=>{await process.kill().catch(()=>{});await deadline(collector).catch(()=>{});}};
-  } catch(error) {await process.kill().catch(()=>{});throw error;}
+    },close:async()=>{await process.kill().catch(()=>{/* best-effort: checkpoint guard process may already have exited */});await deadline(collector).catch(()=>{/* best-effort: collector drain bounded during close */});}};
+  } catch(error) {await process.kill().catch(()=>{/* best-effort: terminate guard process before rethrowing setup error */});throw error;}
 }
