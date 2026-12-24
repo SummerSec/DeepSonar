@@ -13,7 +13,12 @@ import {
   isEligibleForProgressiveSkillIndex,
   loadJobProgressiveSkillIndexPrompt,
 } from "./job-skill-index.js";
-import { composeRolePrompt, buildWorkerRolePromptParts, measurePromptPrefixLcp } from "./role-prompt-prefix.js";
+import {
+  composeRolePrompt,
+  buildWorkerRolePromptParts,
+  loadCapabilityActivationPromptSuffixes,
+  measurePromptPrefixLcp,
+} from "./role-prompt-prefix.js";
 
 const PROJECT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const SOURCE_A = "11111111-1111-4111-8111-111111111111";
@@ -348,6 +353,31 @@ test("loadJobProgressiveSkillIndexPrompt 遵循冻结目录、实时撤销、日
     }).prompt;
     const lcp = measurePromptPrefixLcp(r1, r2);
     assert.equal(lcp.staticPrefixIdentical, true);
+
+    // 统一收口助手：非 Hub 作业不触发镜像摘要，仅返回冻结 Skill 索引；隔离作业双双为空
+    const workerCombined = await loadCapabilityActivationPromptSuffixes(db as never, {
+      projectId: PROJECT,
+      jobType: "audit",
+      includeHubReadyImages: false,
+      taskGoal: "白盒源码鉴权审计",
+      workerPrompt: "排查登录鉴权缺陷",
+      controlToolNames: ["search_skills", "pull_skill", "list_available_runtime_images"],
+      snapshot: { name: "audit", role_kind: "role", job_skill_catalog: frozen },
+    });
+    assert.equal(workerCombined.hubReadyImages, "");
+    assert.equal(parseSkillDataLines(workerCombined.skillIndex).some((row) => row.name === "wb-source-audit"), true);
+
+    const isolatedCombined = await loadCapabilityActivationPromptSuffixes(db as never, {
+      projectId: PROJECT,
+      jobType: "verify_finding",
+      includeHubReadyImages: true,
+      taskGoal: "盲审验证",
+      workerPrompt: "独立复核",
+      controlToolNames: ["search_skills", "pull_skill", "list_available_runtime_images"],
+      snapshot: { name: "verify", role_kind: "system", job_skill_catalog: frozen },
+    });
+    assert.equal(isolatedCombined.skillIndex, "");
+    assert.equal(isolatedCombined.hubReadyImages, "");
   } finally {
     setSharedAssetBlobStoreForTests(null);
   }
