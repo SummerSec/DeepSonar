@@ -1420,3 +1420,70 @@ test("项目共享文件列表行与详情抽屉均保留「用于任务」入�
   assert.match(fromDrawer.search, new RegExp(`asset_sha256=${"2".repeat(64)}`));
   assert.equal((fromDrawer.state as { sharedAssetInputs: Array<{ version_id: string }> }).sharedAssetInputs[0]?.version_id, "ver-2");
 });
+
+test("#1806 分类显示词表覆盖全部新增格式与审计证据代码，业务标签筛选与内容分类独立传递", async t => {
+  const { assetEvidenceCodes, assetFormats } = await import("@deepsonar/shared-types");
+  const { evidenceText, formatNames } = await import("./shared-asset-display");
+  for (const format of assetFormats) {
+    assert.ok(formatNames[format], `formatNames 缺少 ${format}`);
+  }
+  for (const evidence of assetEvidenceCodes) {
+    const text = evidenceText({ domains: ["web"], kinds: ["dataset"], platforms: ["linux"], format: "json", evidence });
+    assert.ok(text && text.length > 0, `evidenceText 缺少 ${evidence}`);
+  }
+
+  const { root, document, click } = await setup(t);
+  const { AuthProvider } = await import("./auth");
+  const { SharedAssetsPanel } = await import("./SharedAssetsPanel");
+  const queries: Array<Record<string, unknown>> = [];
+  const sampleRow: SavedAsset = {
+    ...asAsset(preview(1)),
+    id: "asset-round-2",
+    version_id: "ver-round-2",
+    logical_key: "audit/round-2/harness.js",
+    labels_json: { summary: "V8 复现脚本", round: "2", evidence_kind: "poc", outcome: "confirmed" },
+    classification: {
+      domains: [], kinds: [], platforms: [],
+      suggestions: { domains: [], kinds: ["source"], platforms: [] },
+      revision: 1, pending: false, corrected: false, rule_revision: 11,
+      observations: { domains: [], kinds: ["source"], platforms: [], format: "text", evidence: "source" },
+      corrections: {},
+    },
+  };
+  t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
+  t.mock.method(api, "sharedAssetPolicy", async () => ({ platform_enabled: false, revision: 1 }));
+  t.mock.method(api, "projectSharedAssets", async (_projectId: string, query?: Record<string, unknown>) => {
+    queries.push({ ...(query ?? {}) });
+    return {
+      items: [sampleRow], offset: 0, limit: 50, result_revision: "c".repeat(64),
+      counts: { exact: 1, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
+    };
+  });
+  await act(async () => root.render(<MemoryRouter><AuthProvider><SharedAssetsPanel projectId="proj-audit" /></AuthProvider></MemoryRouter>));
+  await click("筛选");
+  assert.match(document.body.textContent!, /标签 · 轮次/);
+  assert.match(document.body.textContent!, /标签 · 用途/);
+  const roundTrigger = [...document.querySelectorAll("button")].find((b) =>
+    b.closest(".filter-control")?.textContent?.includes("标签 · 轮次"),
+  );
+  assert.ok(roundTrigger, "展开筛选后应显示轮次业务标签筛选");
+  await act(async () => { roundTrigger.click(); });
+  const option2 = [...document.querySelectorAll("[role=option]")].find((el) => el.textContent?.trim() === "2") as HTMLElement | undefined;
+  assert.ok(option2, "应列出当前资产中的轮次值 2");
+  await act(async () => { option2.click(); });
+  assert.deepEqual(queries.at(-1)?.labels, { round: "2" });
+
+  // 即使目标轮次值不在当前已加载页中，仍可通过精确标签筛选输入任意值并下发查询
+  const valueInput = document.querySelector<HTMLInputElement>('input[aria-label="精确标签值"]');
+  assert.ok(valueInput, "展开筛选后应提供跨页精确标签值输入框");
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(valueInput, "99");
+    valueInput.dispatchEvent(new window.Event("input", { bubbles: true }));
+    valueInput.dispatchEvent(new window.Event("change", { bubbles: true }));
+  });
+  await click("应用标签");
+  assert.deepEqual(queries.at(-1)?.labels, { round: "99" });
+
+  await click("清空筛选");
+  assert.equal(queries.at(-1)?.labels, undefined);
+});

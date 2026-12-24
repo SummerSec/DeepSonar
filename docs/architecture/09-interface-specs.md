@@ -354,7 +354,7 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 - **项目策略**。`GET /projects/:id/shared-assets/policy` 和同路径的 `PATCH` 分别要求 `assets:read` 和 `assets:write`。两者均返回 `project_id`、`platform_enabled` 和整数 `revision`。未设置时修订号为 `0`，首次保存为 `1`，此后每次保存递增。开关只控制该项目对平台共享文件的访问。
 
 - **目录**。项目、平台和 Finding 的普通目录只列出 `active` 资产，支持按逻辑键和标签搜索，返回 `metadata_etag`。通用 `GET /shared-assets/:id/preview` 和 `/content` 只读活跃资产的当前版本，要求 `assets:read`。
-- **人用筛选（FR-ASSET-004）**。三个目录均接受 `domains`、`kinds`、`platforms` 重复枚举参数，以及指定单个维度的 `unclassified`。同维度取并集、不同维度和关键词取交集。未确定和同一维度具体值不能同时传。先按范围筛选，再分页。列表返回 `counts`（含 `exact`、`suggested`、`pending` 与三维度分项）、有效集合、`classification.suggestions` 和修订，当前详情另给依据和人工更正。旧规则待补算期间读路径停用旧建议并保留人工值。历史预览没有这些字段。
+- **人用筛选（FR-ASSET-004 / #1806）**。三个目录均接受 `domains`、`kinds`、`platforms` 重复枚举参数、指定单个维度的 `unclassified`，以及可选重复业务标签参数 `label=key=value`（仅对已授权作用域内 `labels_json` 精确匹配，与内容分类严格分离，不作为内容真实性或安全类别依据）。同维度取并集、不同维度、业务标签和关键词取交集。未确定和同一维度具体值不能同时传。先按范围筛选，再分页。列表返回 `counts`（含 `exact`、`suggested`、`pending` 与三维度分项）、有效集合、`classification.suggestions` 和修订，当前详情另给依据和人工更正。旧规则待补算期间读路径停用旧建议并保留人工值。历史预览没有这些字段。`POST /platform/shared-assets/reclassify`（仅限具备 `assets:manage` 的管理员，不开放项目级写权限代触全局维护）支持 `{dry_run?}` 只读统计全局待补算数量或显式唤醒全局存量活跃当前版的补算任务，返回 `{scheduled, dry_run, scope: "global", rule_revision, pending}` 并记入全局范围审计，不改写历史版本、已归档资产与人工更正。
 - **分页修订**。三个目录都返回 `result_revision`。对授权范围内当前筛选和匹配组的全部结果，按版本创建时间降序、资产 ID 降序排列，将每个版本 UUID 的原始字节依次连接，取 SHA-256 小写十六进制摘要。空集合取空字节串的摘要。修订、计数和本页共用一次数据库查询，超出末页仍返回该组修订和计数。修订只用于核对结果成员和顺序，不授予权限，也不能校验文件内容或替代修改时的并发检查。
 - **文件详情**。`GET /shared-assets/:id` 要求 `assets:read`，只查当前活跃版元数据和分类依据，不读取原件。`origin` 是资产创建来源，`version_origin` 是当前版本来源。平台文件受原有项目策略限制。
 - **匹配方式**。默认只查有效集合，集合为空即未确定。`match=suggested` 至少要选一个具体分类。在范围、关键词及未确定条件不变的前提下，每个已选维度可由有效值或建议满足，但剔除所有维度均精确命中的文件。

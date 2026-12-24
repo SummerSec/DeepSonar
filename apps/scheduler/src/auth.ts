@@ -244,6 +244,7 @@ const ROUTE_SCOPES: Record<string, string> = {
   "POST /findings/:id/shared-assets": "assets:write",
   "GET /platform/shared-assets": "assets:manage",
   "POST /platform/shared-assets": "assets:manage",
+  "POST /platform/shared-assets/reclassify": "assets:manage",
   "POST /shared-assets/:id/archive": "assets:write",
   "GET /shared-assets/:id": "assets:read",
   "GET /shared-assets/:id/content": "assets:read",

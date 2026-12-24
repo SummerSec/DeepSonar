@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assertSharedAssetBlobUri, getSharedAssetBlobStore } from "../../blob-store/index.js";
 import { SHARED_ASSET_PREVIEW_MAX_BYTES } from "./preview.js";
+import { ASSET_INSPECTION_MAX_BYTES } from "./recognition.js";
 
 // 每个调度进程共享上限，包含慢客户端下载期间。满载时不排队。
 export const MAX_CONCURRENT_ASSET_READS = 4;
@@ -27,8 +28,10 @@ async function verify(input: ReadInput, file: FileHandle | undefined): Promise<R
   const store = getSharedAssetBlobStore();
   if (!store.readStream) return { error: "asset_unavailable" };
   // 多保留一个字节用于判断截断处的 UTF-8 字符边界，复制后不持有来源分块。
+  // 后台补算流式核对完整摘要，但内存中只保留有界前缀供头部采样识别。
   const keep = input.operation === "preview" ? Math.min(input.size, SHARED_ASSET_PREVIEW_MAX_BYTES + 1)
-    : input.operation === "pack" || input.operation === "backfill" ? input.size : 0;
+    : input.operation === "backfill" ? Math.min(input.size, ASSET_INSPECTION_MAX_BYTES)
+    : input.operation === "pack" ? input.size : 0;
   const prefix = Buffer.alloc(keep);
   const hash = createHash("sha256");
   let offset = 0;
