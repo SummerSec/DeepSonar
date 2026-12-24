@@ -1032,7 +1032,7 @@ async function syncDirectoryBestEffort(dirPath: string): Promise<void> {
       throw error;
     }
   } finally {
-    await handle?.close().catch(() => {});
+    await handle?.close().catch(() => { /* best-effort: fd may already be closed */ });
   }
 }
 
@@ -1064,7 +1064,7 @@ async function readJsonWithoutSymlink<T>(filePath: string): Promise<T | null> {
     const raw = await handle.readFile("utf8");
     return JSON.parse(raw) as T;
   } finally {
-    await handle?.close().catch(() => {});
+    await handle?.close().catch(() => { /* best-effort: fd may already be closed */ });
   }
 }
 
@@ -1095,8 +1095,8 @@ async function writeExclusiveJsonViaHardLink(
       throw error;
     }
   } finally {
-    if (handle) await handle.close().catch(() => {});
-    await unlink(tempPath).catch(() => {});
+    if (handle) await handle.close().catch(() => { /* best-effort: fd may already be closed */ });
+    await unlink(tempPath).catch(() => { /* best-effort: temp file may already be unlinked or not created */ });
   }
 }
 
@@ -1288,7 +1288,7 @@ async function ensurePublishedParentDirectories(
 
 async function rollbackEmptyDirectories(createdDirs: readonly string[]): Promise<void> {
   for (let index = createdDirs.length - 1; index >= 0; index -= 1) {
-    await rmdir(createdDirs[index]!).catch(() => {});
+    await rmdir(createdDirs[index]!).catch(() => { /* best-effort: parent dir may be non-empty or concurrently shared */ });
   }
 }
 
@@ -1319,7 +1319,7 @@ async function hashRegularFileNoFollow(filePath: string): Promise<{ byteLength: 
     }
     return { byteLength: totalBytes, sha256: hash.digest("hex") };
   } finally {
-    await handle?.close().catch(() => {});
+    await handle?.close().catch(() => { /* best-effort: fd may already be closed */ });
   }
 }
 
@@ -1432,11 +1432,11 @@ async function stageAndVerifyBytes(input: {
 
     return stagingPath;
   } catch (error) {
-    if (outHandle) await outHandle.close().catch(() => {});
-    await unlink(stagingPath).catch(() => {});
+    if (outHandle) await outHandle.close().catch(() => { /* best-effort: fd may already be closed */ });
+    await unlink(stagingPath).catch(() => { /* best-effort: staging file may already be unlinked */ });
     throw error;
   } finally {
-    if (sourceHandle) await sourceHandle.close().catch(() => {});
+    if (sourceHandle) await sourceHandle.close().catch(() => { /* best-effort: fd may already be closed */ });
   }
 }
 
@@ -1506,9 +1506,9 @@ export async function withInProcessTargetQueueKey<T>(
   const previous = inProcessTargetQueues.get(memKey) ?? Promise.resolve();
   let release!: () => void;
   const current = new Promise<void>((resolve) => { release = resolve; });
-  const tail = previous.catch(() => {}).then(() => current);
+  const tail = previous.catch(() => { /* best-effort: isolate queue chain from prior caller failure */ }).then(() => current);
   inProcessTargetQueues.set(memKey, tail);
-  await previous.catch(() => {});
+  await previous.catch(() => { /* best-effort: wait for prior turn to settle regardless of its error */ });
   try {
     return await run();
   } finally {
@@ -1888,7 +1888,7 @@ export async function publishFrozenAssetOnceWithHooksForTests(
     return await withInProcessTargetQueue(layout, relativePath, runPublishSection);
   } finally {
     // 无论成功、幂等命中或失败，本次独占暂存文件必须清理完毕。
-    await unlink(stagingPath).catch(() => {});
+    await unlink(stagingPath).catch(() => { /* best-effort: staging file may already be unlinked */ });
   }
 }
 

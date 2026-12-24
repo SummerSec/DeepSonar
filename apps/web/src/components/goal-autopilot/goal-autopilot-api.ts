@@ -11,6 +11,7 @@ import type {
 } from "@deepsonar/shared-types";
 import { authFetch } from "../../auth-session";
 import { ApiRequestError } from "../../login-error";
+import { extractJsonErrorDetail, parseValidatedJson, readOptionalJsonRecord } from "../../api-response-guard";
 
 async function requestGoalApi<T>(
   path: string,
@@ -29,24 +30,16 @@ async function requestGoalApi<T>(
   });
 
   if (!response.ok) {
-    let payload: Record<string, unknown> = {};
-    try {
-      payload = (await response.json()) as Record<string, unknown>;
-    } catch {
-      payload = {};
-    }
-    const message = typeof payload.error === "string" && payload.error.trim()
-      ? payload.error
-      : `请求失败（HTTP ${response.status}）`;
+    const { errorCode, message } = extractJsonErrorDetail(await readOptionalJsonRecord(response));
     throw new ApiRequestError({
       method,
       path,
       status: response.status,
-      errorCode: typeof payload.error_code === "string" ? payload.error_code : null,
-      serverMessage: message,
+      errorCode,
+      serverMessage: message ?? `请求失败（HTTP ${response.status}）`,
     });
   }
-  return (await response.json()) as T;
+  return parseValidatedJson<T>(response, path);
 }
 
 export const goalAutopilotApi = {

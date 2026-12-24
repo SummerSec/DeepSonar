@@ -4,6 +4,7 @@
  */
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { warnSwallowedError } from "./safe-error-log.js";
 import {
   DEEPSONAR_GATEWAY_PROXY_HOST,
   HUMAN_INBOX_WRITER_SCRIPT,
@@ -1179,15 +1180,15 @@ export class OpenSandboxRunner implements SandboxRunner {
         console.error("[opensandbox] provision failure diagnostic persistence failed");
       }
       if (session) {
-        await this.destroyResource({ resourceId: session.id, jobId: input.jobId, attemptId: input.attemptId }).catch(() => {});
+        await this.destroyResource({ resourceId: session.id, jobId: input.jobId, attemptId: input.attemptId }).catch((err) => warnSwallowedError("opensandbox", "cleanup_failed_provision_session", err, { jobId: input.jobId, attemptId: input.attemptId }));
       }
       const cleanedLeftovers = await this.destroyByLabels(input.jobId, input.attemptId).catch(() => -1);
       // 先把迟到句柄的清理接上，保证它不依赖下面那条纯诊断查询（评审 r3）。
       if (created) {
         void created.then(async (late) => {
           if (late.id === session?.id) return;
-          await this.destroyResource({ resourceId: late.id, jobId: input.jobId, attemptId: input.attemptId }).catch(() => {});
-        }).catch(() => {});
+          await this.destroyResource({ resourceId: late.id, jobId: input.jobId, attemptId: input.attemptId }).catch((err) => warnSwallowedError("opensandbox", "cleanup_late_provision_session", err, { jobId: input.jobId, attemptId: input.attemptId }));
+        }).catch(() => { /* best-effort: primary create rejection is already handled above */ });
       }
       // #1309：只有在 create 阶段明确收到 5xx、未观察到 session、未被取消、无传输中断/超时信号，
       // 且通过宿主侧权威 verifyAbsent 实查确认零残留沙箱时，才向宿主上报 host_verified_absent。
@@ -1217,7 +1218,7 @@ export class OpenSandboxRunner implements SandboxRunner {
           .then((absent) => {
             if (absent === true) input.onHostVerifiedAbsent?.(proof);
           })
-          .catch(() => {});
+          .catch((err) => warnSwallowedError("opensandbox", "verify_absent_diagnostic", err, { jobId: input.jobId, attemptId: input.attemptId }));
       }
       throw error;
     } finally {
@@ -1233,7 +1234,7 @@ export class OpenSandboxRunner implements SandboxRunner {
     if (pending) {
       const session = await pending.catch(() => undefined);
       if (session) {
-        await this.destroyResource({ resourceId: session.id, jobId: input.jobId, attemptId: input.attemptId }).catch(() => {});
+        await this.destroyResource({ resourceId: session.id, jobId: input.jobId, attemptId: input.attemptId }).catch((err) => warnSwallowedError("opensandbox", "cancel_provision_destroy_session", err, { jobId: input.jobId, attemptId: input.attemptId }));
       }
     }
     await this.destroyByLabels(input.jobId, input.attemptId);
@@ -1333,8 +1334,8 @@ export class OpenSandboxRunner implements SandboxRunner {
     const cached = this.sessions.get(resource.resourceId);
     this.sessions.delete(resource.resourceId);
     if (cached) {
-      await cached.kill().catch(() => {});
-      await cached.close().catch(() => {});
+      await cached.kill().catch((err) => warnSwallowedError("opensandbox", "destroy_cached_session_kill", err));
+      await cached.close().catch(() => { /* best-effort: cached session transport may already be closed after kill */ });
     }
     // Always invoke client.destroy when present. Worker-plane leases are
     // released only there; returning after a sessions-cache hit leaked them.
@@ -1405,7 +1406,7 @@ export class OpenSandboxRunner implements SandboxRunner {
     while (Date.now() < deadline) {
       const items = await this.client.list();
       if (!items.some((item) => item.resourceId === resourceId)) return;
-      await this.destroyResource({ resourceId, jobId: "", attemptId: "" }).catch(() => {});
+      await this.destroyResource({ resourceId, jobId: "", attemptId: "" }).catch((err) => warnSwallowedError("opensandbox", "wait_until_gone_destroy_retry", err));
       await new Promise((resolve) => setTimeout(resolve, 400));
     }
     throw new Error(`OPENSANDBOX_DESTROY_LEFTOVER: ${resourceId}`);

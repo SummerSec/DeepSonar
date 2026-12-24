@@ -10,6 +10,7 @@ import { assertOwnedSequencesAligned, preparePublicSearchPath, reconcileOwnedSeq
 import { SCHEMA_VERSION } from "./schema-version.js";
 import { capturePublicAcl, restorePublicSchemaAcl, restorePublicObjectAcl } from "./schema-rebuild-acl.js";
 import { DEEPSONAR_SKILLS_SOURCE_ID, OFFICIAL_SKILL_SOURCE_ID } from "./domains/skill-source/official-catalog.js";
+import { warnSwallowedError } from "./safe-error-log.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -808,7 +809,7 @@ export async function rebuildSchemaOnReservedSession(
     return await rebuildSchemaToLatest(db, options);
   } finally {
     if (lockAcquired) {
-      await db`SELECT pg_advisory_unlock(${MIGRATE_LOCK_ID})`.catch(() => {});
+      await db`SELECT pg_advisory_unlock(${MIGRATE_LOCK_ID})`.catch((err) => warnSwallowedError("schema-rebuild", "rebuild_advisory_unlock", err));
     }
     await db.release();
   }

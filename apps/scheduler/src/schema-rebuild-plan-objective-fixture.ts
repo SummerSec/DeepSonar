@@ -314,7 +314,7 @@ async function runSingleBaselineDrill(
     try {
       await assert.rejects(runMigrations(preBoot as unknown as MigrationConnection));
     } finally {
-      await preBoot`SELECT pg_advisory_unlock(${MIGRATE_LOCK_ID})`.catch(() => {});
+      await preBoot`SELECT pg_advisory_unlock(${MIGRATE_LOCK_ID})`.catch(() => { /* best-effort: test fixture unlock */ });
       preBoot.release();
     }
 
@@ -331,7 +331,7 @@ async function runSingleBaselineDrill(
     try {
       await runMigrations(postBoot as unknown as MigrationConnection);
     } finally {
-      await postBoot`SELECT pg_advisory_unlock(${MIGRATE_LOCK_ID})`.catch(() => {});
+      await postBoot`SELECT pg_advisory_unlock(${MIGRATE_LOCK_ID})`.catch(() => { /* best-effort: test fixture unlock */ });
       postBoot.release();
     }
 
@@ -446,10 +446,10 @@ async function runSingleBaselineDrill(
     assert.deepEqual(readPersistedPlanObjective(rowAuto.target_json), autoObj);
   } finally {
     Reflect.set(config.storage, "blobDir", previousBlobDir);
-    await db.end().catch(() => {});
-    await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`).catch(() => {});
-    await admin.end().catch(() => {});
-    await rm(blobDir, { recursive: true, force: true }).catch(() => {});
+    await db.end().catch(() => { /* best-effort: test fixture db close */ });
+    await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`).catch(() => { /* best-effort: test fixture db cleanup */ });
+    await admin.end().catch(() => { /* best-effort: test fixture admin close */ });
+    await rm(blobDir, { recursive: true, force: true }).catch(() => { /* best-effort: test fixture tmp cleanup */ });
   }
 }
 

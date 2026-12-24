@@ -8,6 +8,7 @@ import { pauseHumanExecutionClock } from "./domains/job-control/human-continuati
 import { readRuntimeProcessEvidence } from "./runtime-process-evidence.js";
 import { inc } from "./metrics.js";
 import { lockContinuationBudget } from "./domains/job-control/continuation-budget.js";
+import { warnSwallowedError } from "./safe-error-log.js";
 
 type Owner = { jobId: string; attemptId: string; sandboxId: string };
 const TERMINAL = ["succeeded", "failed", "timeout", "cancelled", "orphan"];
@@ -241,6 +242,9 @@ export async function reconcileObservedRuntimeCleanup(db: typeof sql, runner: Pi
     ORDER BY e.updated_at,e.id LIMIT ${limit}`;
   for (const row of rows) {
     try { await destroyObservedRuntime(db, runner, { jobId: row.job_id, attemptId: row.attempt_id, sandboxId: row.sandbox_id }); }
-    catch { /* durable fence survives unavailable DB/owner; next existing tick retries */ }
+    catch (err) {
+      // durable fence survives unavailable DB/owner; next existing tick retries
+      warnSwallowedError("runtime-process-cleanup", "destroy_observed_runtime", err, { jobId: row.job_id, attemptId: row.attempt_id });
+    }
   }
 }

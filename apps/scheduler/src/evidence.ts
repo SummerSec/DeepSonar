@@ -282,7 +282,7 @@ export class JobEvidenceWriter {
       } finally { this.pending -= 1; }
     });
     // Reject this capture without poisoning diagnostic writes and finalization.
-    this.queue = operation.catch(() => {});
+    this.queue = operation.catch(() => { /* best-effort: isolate queue chain from single capture failure; caller awaits operation directly */ });
     await operation;
     return meta.path;
   }
@@ -378,7 +378,7 @@ export function appendOtlpEnvelope(
     await mkdir(path.dirname(target), { recursive: true });
     await appendFile(target, line, "utf8");
   });
-  otlpQueues.set(jobId, next.catch(() => {}));
+  otlpQueues.set(jobId, next.catch(() => { /* best-effort: keep per-job OTLP queue advancing; caller observes next rejection */ }));
   return next;
 }
 
@@ -451,7 +451,7 @@ export async function readEvidenceManifestOrInflight(
       }
     }
   } finally {
-    await directory.close().catch(() => {});
+    await directory.close().catch(() => { /* best-effort: opendir handle may already be closed after async iteration finishes */ });
   }
   if (files.length === 0) return partial;
   files.sort((left, right) => left.path.localeCompare(right.path));

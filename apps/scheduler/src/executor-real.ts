@@ -1,4 +1,5 @@
 import { readEmitFindingDuplicateReceipt } from "./domains/finding-research/index.js";
+import { warnSwallowedError } from "./safe-error-log.js";
 import { recordRuntimeProcessEvidence } from "./runtime-process-evidence.js";
 import { sealPtyCheckpoint } from "./domains/job-lifecycle/pty-checkpoint.js";
 import { checkpointManagedSecrets, prepareHumanCheckpointContext, persistHumanWaitCheckpoint } from "./domains/job-control/human-checkpoint.js";
@@ -862,7 +863,7 @@ export async function executeReal(
       if (mapping.baseUrlKey) delete env[mapping.baseUrlKey];
       runtimeGatewayRouted = true;
     }
-    void sql`UPDATE credentials SET last_used_at = now() WHERE id = ${cred.id as string}`.catch(() => {});
+    void sql`UPDATE credentials SET last_used_at = now() WHERE id = ${cred.id as string}`.catch((err) => warnSwallowedError("executor-real", "update_credential_last_used_at", err, { jobId, credentialId: String(cred.id) }));
   }
   if (materializedProviderConfig && !runtimeGatewayRouted) {
     throw new Error("冻结的 Provider 配置无法绑定 Job Gateway");
@@ -1738,14 +1739,14 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
           const action = projected.action ?? toolName;
           if (now - lastActionPush > 1500) {
             lastActionPush = now;
-            void persistJobToolProgress(sql, { canvasId, jobId, action }).catch(() => {});
+            void persistJobToolProgress(sql, { canvasId, jobId, action }).catch((err) => warnSwallowedError("executor-real", "persist_job_tool_progress", err, { jobId }));
           }
         } else if (type === "tool.call.completed") {
           const toolName = projected.toolName ?? "tool";
           recordToolCallActivity("completed", toolName, typeof safeEvent.callId === "string" ? safeEvent.callId : null);
         }
       })
-      .catch(() => {});
+      .catch((err) => warnSwallowedError("executor-real", "publish_evidence_stream", err, { jobId }));
   };
 
   let result: Awaited<ReturnType<typeof runRealAgent>>;
@@ -1875,7 +1876,7 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
       completionNudgeDecision: createCompletionNudgeDecision(sql, jobId, attemptId ?? "", localTerminal),
       nudgeMessage: platformControlNudge(controlToolNames, isHub ? "hub" : isVerify ? "verify" : "worker"),
       onProgress: (message) => {
-        void emit("progress", { message }).catch(() => {});
+        void emit("progress", { message }).catch((err) => warnSwallowedError("executor-real", "emit_progress_event", err, { jobId }));
       },
       onWarning: (warning) => {
         inc("deepsonar_control_input_warnings_total", { reason: warning.code }, warning.occurrences ?? 1);

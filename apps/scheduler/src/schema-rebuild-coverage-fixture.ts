@@ -87,7 +87,7 @@ export async function runCoverageSchema89To90RebuildFixture(databaseUrl: string)
     try {
       await runMigrations(reserved as unknown as MigrationConnection);
     } finally {
-      await reserved`SELECT pg_advisory_unlock(${MIGRATE_LOCK_ID})`.catch(() => {});
+      await reserved`SELECT pg_advisory_unlock(${MIGRATE_LOCK_ID})`.catch(() => { /* best-effort: test fixture unlock */ });
       reserved.release();
     }
 
@@ -158,8 +158,8 @@ export async function runCoverageSchema89To90RebuildFixture(databaseUrl: string)
       assert.ok(indexSet.has(expectedIndex), `missing index ${expectedIndex}`);
     }
   } finally {
-    await db.end({ timeout: 5 }).catch(() => {});
-    await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`).catch(() => {});
-    await admin.end({ timeout: 5 }).catch(() => {});
+    await db.end({ timeout: 5 }).catch(() => { /* best-effort: test fixture db close */ });
+    await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`).catch(() => { /* best-effort: test fixture db cleanup */ });
+    await admin.end({ timeout: 5 }).catch(() => { /* best-effort: test fixture admin close */ });
   }
 }

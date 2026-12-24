@@ -5,6 +5,7 @@
 import { PI_RPC_INLINE_BYTES, PiRpcOutputCapture, type RuntimeArtifactWriter } from "./pi-rpc-output.js";
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { warnSwallowedError } from "./safe-error-log.js";
 import { CLI_SESSION_ADAPTERS, type SessionBundle } from "./cli-session-adapters.js";
 import { assertContextResume, type ContextIdentity } from "./context-contract.js";
 import type {
@@ -1273,7 +1274,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     if (messageIntakeClosed) return;
     messageIntakeClosed = true;
     if (disposeMessageSource && typeof disposeMessageSource === "object" && typeof disposeMessageSource.closeMessageIntake === "function") {
-      void Promise.resolve(disposeMessageSource.closeMessageIntake()).catch(() => {});
+      void Promise.resolve(disposeMessageSource.closeMessageIntake()).catch((err) => warnSwallowedError("runtime-agent", "close_message_intake", err));
     }
   };
   const disposeSource = async () => {
@@ -1365,13 +1366,13 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   // result 到达后 CLI 在 stream-json 输入模式下驻留等 stdin：门禁未过则催促，否则关 stdin；
   // execd 没有 EOF 控制帧，terminal_result 后有界等待再 kill，避免成功路径挂到 Reaper。
   const stdinCloseKiller = createStdinCloseKiller({
-    kill: () => { void exec.kill("terminal_result").catch(() => {}); },
+    kill: () => { void exec.kill("terminal_result").catch(() => { /* best-effort: process may already have exited before grace kill */ }); },
     graceMs: spec.stdinCloseKillMs,
   });
   const closeStdin = (reason?: TerminalAttemptCloseReason) => {
     if (reason) attemptCloseReason = reason;
     if (reason === "terminal_result") closeMessageIntake();
-    void exec.closeStdin().catch(() => {});
+    void exec.closeStdin().catch(() => { /* best-effort: stdin pipe may already be closed */ });
     stdinCloseKiller.afterClose(reason);
   };
   const recoveryEvent = (code: string, extra: Record<string, unknown> = {}) => spec.onEvent?.(
@@ -1414,7 +1415,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
         ? new PiRpcChunkAssembler({ onExpire: () => {
             processError ??= new Error("PI_RPC_CHUNK_INCOMPLETE");
             fatalOutputError ??= "PI_RPC_CHUNK_INCOMPLETE";
-            void exec.kill("output_capture_failure").catch(() => {});
+            void exec.kill("output_capture_failure").catch((err) => warnSwallowedError("runtime-agent", "kill_on_chunk_timeout", err));
           } })
         : undefined;
       try {
@@ -1500,7 +1501,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
               piRecoveryStopped = true;
               closeMessageIntake();
               const summary = rawParsed.type === "compaction_end";
-              if (summary) void exec.kill("terminal_result").catch(() => {});
+              if (summary) void exec.kill("terminal_result").catch(() => { /* best-effort: process may already have exited on stream interruption */ });
               spec.onEvent?.({ type: "runtime.diagnostic", code: summary ? "PI_AUTO_COMPACTION_STREAM_INTERRUPTED" : "PI_RESPONSE_STREAM_INTERRUPTED",
                 execution: "unknown", usage: "unknown", host_action: "stop" });
             }
@@ -1703,7 +1704,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
       } catch (error) {
         processError = error;
         if (error instanceof Error && error.message.startsWith("PI_RPC_")) fatalOutputError = error.message;
-        await exec.kill("runtime_exception").catch(() => {});
+        await exec.kill("runtime_exception").catch((err) => warnSwallowedError("runtime-agent", "kill_on_runtime_exception", err));
       } finally {
         processError ??= piDriver?.finishError();
         piDriver?.dispose();
@@ -1907,13 +1908,13 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   const session = rawSession
     ? redactRuntimeSecrets(rawSession, secretValues) as SessionBundle
     : undefined;
-  await host.run(`rm -rf -- ${shellQuote(RUNTIME_HOME)}`).catch(() => {});
+  await host.run(`rm -rf -- ${shellQuote(RUNTIME_HOME)}`).catch((err) => warnSwallowedError("runtime-agent", "cleanup_runtime_home", err));
   // 结果已经进入调度器内存后立即从 Worker 工作区删除；即使后续解析失败也不遗留。
   // 每个 Job 随后还会由 dispatcher 销毁独立沙箱，这是显式清理之外的第二道保障。
   const cleanupPaths = [...(spec.resultFiles ?? [])]
     .filter((p) => p.startsWith("/workspace/"));
   if (cleanupPaths.length > 0) {
-    await host.run(`rm -f -- ${cleanupPaths.map((p) => shellQuote(p)).join(" ")}`).catch(() => {});
+    await host.run(`rm -f -- ${cleanupPaths.map((p) => shellQuote(p)).join(" ")}`).catch((err) => warnSwallowedError("runtime-agent", "cleanup_result_files", err));
   }
 
   // 诊断单独记录，保留完成拒绝码与 PTY 错误码的精确匹配（#1715）。

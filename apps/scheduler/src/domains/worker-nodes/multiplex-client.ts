@@ -1,5 +1,6 @@
 import type { OpenSandboxClient, OpenSandboxConnection, OpenSandboxCreateInput } from "@deepsonar/runtime-sandbox";
 import type { DispatchableWorker } from "./model.js";
+import { warnSwallowedError } from "../../safe-error-log.js";
 import {
   claimWorkerForDispatch,
   finalizeSandboxLease,
@@ -107,13 +108,13 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
           });
           reserved = undefined;
         } catch (error) {
-          await session.kill().catch(() => {});
-          await session.close().catch(() => {});
+          await session.kill().catch((err) => warnSwallowedError("worker-nodes-multiplex", "rollback_session_kill", err, { workerId: claimed.id }));
+          await session.close().catch((err) => warnSwallowedError("worker-nodes-multiplex", "rollback_session_close", err, { workerId: claimed.id }));
           throw error;
         }
         return session;
       } finally {
-        if (reserved) await releaseLease(reserved).catch(() => {});
+        if (reserved) await releaseLease(reserved).catch((err) => warnSwallowedError("worker-nodes-multiplex", "release_lease", err, { workerId: claimed.id }));
       }
     },
     async connect(id) {
@@ -125,7 +126,7 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
         if (!client) continue;
         const session = await client.connect(id);
         if (session) {
-          if (!workerId) await recordLease({ sandboxId: id, workerId: node.id }).catch(() => {});
+          if (!workerId) await recordLease({ sandboxId: id, workerId: node.id }).catch((err) => warnSwallowedError("worker-nodes-multiplex", "record_discovered_lease", err, { workerId: node.id }));
           return session;
         }
       }

@@ -81,9 +81,15 @@ export function Sidebar({
   useEffect(() => {
     setJob(null);
     setTab(node.job_id && node.status === "running" ? "stream" : "overview");
-    if (node.job_id) {
-      api.job(node.job_id).then(setJob).catch(() => {});
-    }
+    if (!node.job_id) return;
+    const controller = new AbortController();
+    api
+      .job(node.job_id, controller.signal)
+      .then((detail) => {
+        if (!controller.signal.aborted) setJob(detail);
+      })
+      .catch(() => { /* best-effort: keep node summary visible when job fetch fails or aborts */ });
+    return () => controller.abort();
   }, [node.id, node.job_id, node.status]);
 
   // 正文优先字段（fact.description / finding.summary 等）置顶；其余 body 字段跟后

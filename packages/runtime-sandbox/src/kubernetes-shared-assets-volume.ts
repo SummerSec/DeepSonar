@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { SHARED_ASSETS_JOB_LABEL, SHARED_ASSETS_VOLUME_LABEL } from "./runtime-shared.js";
+import { warnSwallowedError } from "./safe-error-log.js";
 import {
   OnDemandPublishError,
   SHARED_ASSETS_PUBLISHED_SUBDIR,
@@ -236,11 +237,11 @@ export class KubernetesSharedAssetsVolumeManager implements SharedAssetsVolumeMa
           throw primaryError;
         }
       } finally {
-        await rm(pvcPath, { force: true }).catch(() => {});
-        await rm(seederPath, { force: true }).catch(() => {});
+        await rm(pvcPath, { force: true }).catch((err) => warnSwallowedError("k8s-shared-assets", "cleanup_pvc_manifest_tmp", err));
+        await rm(seederPath, { force: true }).catch((err) => warnSwallowedError("k8s-shared-assets", "cleanup_seeder_manifest_tmp", err));
       }
     } finally {
-      await rm(staging, { recursive: true, force: true }).catch(() => {});
+      await rm(staging, { recursive: true, force: true }).catch((err) => warnSwallowedError("k8s-shared-assets", "cleanup_staging_dir", err));
     }
   }
 

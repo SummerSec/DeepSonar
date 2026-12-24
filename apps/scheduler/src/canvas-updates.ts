@@ -4,6 +4,7 @@ import { sql } from "./db.js";
 import { asSqlExecutor } from "./db-types.js";
 import { databaseConflictSummary, withOperationConflictRetry } from "./db-conflict-retry.js";
 import { beginEffect, markEffectUnknown, settleEffect } from "./domains/job-attempt/index.js";
+import { warnSwallowedError } from "./safe-error-log.js";
 
 type Sender = (message: string) => Promise<void>;
 
@@ -40,8 +41,9 @@ export async function deliverCanvasMessage(input: {
       try {
         await input.settleNotSent(notSentReason, error);
         return "failed";
-      } catch {
+      } catch (settleError) {
         // 写前未发送结算未能落库时回退至 unknown，绝不把未收口效果当作已清理。
+        warnSwallowedError("canvas-updates", "settle_not_sent_fallback_unknown", settleError);
       }
     }
     await input.settleUnknown(error);

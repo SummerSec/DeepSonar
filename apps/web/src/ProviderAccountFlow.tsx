@@ -222,12 +222,15 @@ export function ProviderAccountFlow({
   const { flash, clear, message, kind } = useOperationFeedback(actorProjectId ?? "global-providers");
 
   useEffect(() => {
-    api.authMe().then((me) => {
+    const controller = new AbortController();
+    api.authMe(controller.signal).then((me) => {
+      if (controller.signal.aborted) return;
       const pid = me.actor?.project_id ?? null;
       setActorProjectId(pid);
       setCreateDraft((prev) => ({ ...prev, projectId: pid ?? prev.projectId }));
-    }).catch(() => setActorProjectId(null));
-    api.credentialProviders().then(setCatalog).catch(() => {});
+    }).catch(() => { if (!controller.signal.aborted) setActorProjectId(null); });
+    api.credentialProviders(controller.signal).then((list) => { if (!controller.signal.aborted) setCatalog(list); }).catch(() => { /* best-effort: fallback catalog still usable */ });
+    return () => controller.abort();
   }, []);
 
   const probeCreateDraft = async () => {

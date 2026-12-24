@@ -10,6 +10,7 @@ import { open } from "node:fs/promises";
 import { config } from "./config.js";
 import { sql } from "./db.js";
 import { consumeLoginAttempt, LoginRateLimitError } from "./login-rate-limit.js";
+import { warnSwallowedError } from "./safe-error-log.js";
 
 export type UserRole = "admin" | "operator" | "viewer";
 
@@ -296,7 +297,7 @@ export async function resolveSessionToken(token: string): Promise<{
   const b = Buffer.from(hashSessionToken(token), "utf8");
   if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
 
-  void sql`UPDATE user_sessions SET last_used_at = now() WHERE id = ${sess.session_id as string}`.catch(() => {});
+  void sql`UPDATE user_sessions SET last_used_at = now() WHERE id = ${sess.session_id as string}`.catch((err) => warnSwallowedError("users", "update_session_last_used", err, { sessionId: String(sess.session_id) }));
 
   const user = toPublicUser(sess as Record<string, unknown>);
   return {

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { link, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { config } from "./config.js";
+import { isErrnoCode, warnSwallowedError } from "./safe-error-log.js";
 
 const digest = (bytes: string | Buffer): string => createHash("sha256").update(bytes).digest("hex");
 const record = (value: unknown): Record<string, unknown> =>
@@ -68,6 +69,6 @@ export async function materializeReportInput(job: Record<string, unknown>): Prom
       }
     }
   } finally {
-    await unlink(temporary).catch(() => {});
+    await unlink(temporary).catch((err) => { if (!isErrnoCode(err, "ENOENT")) warnSwallowedError("report-input", "unlink_temp", err); });
   }
 }

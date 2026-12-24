@@ -306,7 +306,7 @@ async function launch() {
     killGroup(signal ?? 'SIGTERM');
     const force = setTimeout(() => { killGroup('SIGKILL'); process.exit(code); }, 2000);
     await policy.close();
-    if (child.exitCode === null && child.signalCode === null) await once(child,'exit').catch(() => {});
+    if (child.exitCode === null && child.signalCode === null) await once(child,'exit').catch(() => { /* best-effort: child may already have exited or errored during shutdown */ });
     killGroup('SIGKILL'); clearTimeout(force); process.exit(code);
   };
   process.once('SIGTERM',() => { void finish(143,'SIGTERM'); });

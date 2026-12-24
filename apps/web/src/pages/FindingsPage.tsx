@@ -134,7 +134,14 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
 
   useEffect(() => {
     if (scope !== "global") return;
-    api.projects().then(setProjects).catch(() => {});
+    const controller = new AbortController();
+    api
+      .projects(controller.signal)
+      .then((list) => {
+        if (!controller.signal.aborted) setProjects(list);
+      })
+      .catch(() => { /* best-effort: fallback project options derive from loaded rows */ });
+    return () => controller.abort();
   }, [scope]);
 
   const setParam = (key: "q", value: string) => {

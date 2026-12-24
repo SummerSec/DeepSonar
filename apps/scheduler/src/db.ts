@@ -2,6 +2,7 @@ import postgres from "postgres";
 import { config } from "./config.js";
 import { MIGRATE_LOCK_ID, runMigrations, type MigrationConnection } from "./migration-runner.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
+import { warnSwallowedError } from "./safe-error-log.js";
 
 export { SCHEMA_VERSION } from "./schema-version.js";
 
@@ -49,7 +50,7 @@ export async function migrateOnReservedSession(
     return await migrateRunner(db);
   } finally {
     if (lockAcquired) {
-      await db`SELECT pg_advisory_unlock(${MIGRATE_LOCK_ID})`.catch(() => {});
+      await db`SELECT pg_advisory_unlock(${MIGRATE_LOCK_ID})`.catch((err) => warnSwallowedError("db", "migrate_advisory_unlock", err));
     }
     await db.release();
   }

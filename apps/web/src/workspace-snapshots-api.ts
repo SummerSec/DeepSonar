@@ -1,5 +1,11 @@
 import type { WorkspaceSnapshotKind, WorkspaceSnapshotOrigin, WorkspaceSnapshotStatus } from "@deepsonar/shared-types";
 import { authFetch } from "./auth-session";
+import {
+  extractJsonErrorDetail,
+  isWorkspaceSnapshotListShape,
+  parseValidatedJsonRecord,
+  readOptionalJsonRecord,
+} from "./api-response-guard";
 
 export interface WorkspaceSnapshotItem {
   id: string;
@@ -74,12 +80,8 @@ export function formatSnapshotBytes(bytes: number): string {
 }
 
 async function parseErrorMessage(response: Response, fallback: string): Promise<string> {
-  try {
-    const body = (await response.json()) as { message?: string; error?: string };
-    return body.message || body.error || fallback;
-  } catch {
-    return fallback;
-  }
+  const { message } = extractJsonErrorDetail(await readOptionalJsonRecord(response));
+  return message || fallback;
 }
 
 export const workspaceSnapshotsApi = {
@@ -100,7 +102,7 @@ export const workspaceSnapshotsApi = {
     if (!response.ok) {
       throw new Error(await parseErrorMessage(response, "工作区快照列表读取失败"));
     }
-    return response.json() as Promise<WorkspaceSnapshotListResponse>;
+    return parseValidatedJsonRecord<WorkspaceSnapshotListResponse>(response, url, isWorkspaceSnapshotListShape, "工作区快照列表");
   },
 
   async archive(projectId: string, canvasId: string, snapshotId: string): Promise<WorkspaceSnapshotArchiveResult> {
@@ -109,7 +111,7 @@ export const workspaceSnapshotsApi = {
     if (!response.ok) {
       throw new Error(await parseErrorMessage(response, "工作区快照归档失败"));
     }
-    return response.json() as Promise<WorkspaceSnapshotArchiveResult>;
+    return parseValidatedJsonRecord<WorkspaceSnapshotArchiveResult>(response, url, undefined, "工作区快照归档结果");
   },
 
   async revoke(
@@ -127,7 +129,7 @@ export const workspaceSnapshotsApi = {
     if (!response.ok) {
       throw new Error(await parseErrorMessage(response, "工作区快照撤销失败"));
     }
-    return response.json() as Promise<WorkspaceSnapshotRevokeResult>;
+    return parseValidatedJsonRecord<WorkspaceSnapshotRevokeResult>(response, url, undefined, "工作区快照撤销结果");
   },
 
   async downloadArchive(projectId: string, canvasId: string, item: WorkspaceSnapshotItem): Promise<void> {

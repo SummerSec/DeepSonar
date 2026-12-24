@@ -4,6 +4,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { DEEPSONAR_GATEWAY_PROXY_HOST } from "./runtime-shared.js";
+import { warnSwallowedError } from "./safe-error-log.js";
 import {
   docker as defaultDocker,
   dockerApiJson as defaultDockerApiJson,
@@ -610,7 +611,7 @@ export async function ensureGatewayProxy(
     const inspect = JSON.parse(await docker("inspect", "--format", "{{json .NetworkSettings.Networks}}", containerId)) as Record<string, unknown>;
     if (!(GATEWAY_NETWORK in inspect)) {
       await docker("network", "connect", "--alias", GATEWAY_PROXY, GATEWAY_NETWORK, containerId).catch(async () => {
-        await docker("network", "connect", GATEWAY_NETWORK, containerId).catch(() => {});
+        await docker("network", "connect", GATEWAY_NETWORK, containerId).catch((err) => warnSwallowedError("runtime-gateway", "fallback_network_connect", err));
         const refreshed = JSON.parse(await docker("inspect", "--format", "{{json .NetworkSettings.Networks}}", containerId)) as Record<string, unknown>;
         if (!(GATEWAY_NETWORK in refreshed)) throw new Error(`${GATEWAY_PROXY} could not join ${GATEWAY_NETWORK}`);
       });

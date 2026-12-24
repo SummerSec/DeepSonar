@@ -1,4 +1,5 @@
 import { authFetch } from "./auth-session";
+import { extractJsonErrorDetail, parseValidatedJson, readOptionalJsonRecord } from "./api-response-guard";
 
 export type KnowledgeListSort =
   | "updated"
@@ -257,10 +258,10 @@ async function request<T>(path: string, method = "GET", body?: unknown, readOpti
   if (body !== undefined) headers["content-type"] = "application/json";
   const response = await authFetch(path, { ...readOptions, method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   if (!response.ok) {
-    const detail = await response.json().catch(() => ({})) as { error?: string; error_code?: string };
-    throw new Error(detail.error_code ?? detail.error ?? `HTTP ${response.status}`);
+    const { errorCode, message } = extractJsonErrorDetail(await readOptionalJsonRecord(response));
+    throw new Error(errorCode ?? message ?? `HTTP ${response.status}`);
   }
-  return response.json() as Promise<T>;
+  return parseValidatedJson<T>(response, path);
 }
 
 const base = (projectId: string) => `/projects/${encodeURIComponent(projectId)}/knowledge`;

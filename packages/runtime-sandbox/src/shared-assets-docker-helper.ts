@@ -15,6 +15,7 @@ import { randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { warnSwallowedError } from "./safe-error-log.js";
 import {
   OnDemandPublishError,
   SHARED_ASSETS_PUBLISHED_SUBDIR,
@@ -734,10 +735,10 @@ export async function publishOnDemandViaHelper(
         "exec", helperId, "/bin/sh", "-c",
         `rm -f "/assets/${SHARED_ASSETS_STAGING_SUBDIR}/$1" "/assets/${SHARED_ASSETS_STAGING_SUBDIR}/$2" "/assets/${SHARED_ASSETS_STAGING_SUBDIR}/$3" "/assets/${SHARED_ASSETS_STAGING_SUBDIR}/$4"`,
         "helper", partName, claimTmp, attemptTmp, deliveredTmp,
-      ).catch(() => {});
-      await runner.removeOpHelperById(helperId).catch(() => {});
+      ).catch(() => { /* best-effort: helper container may already be stopped before staging cleanup */ });
+      await runner.removeOpHelperById(helperId).catch((err) => warnSwallowedError("shared-assets-docker-helper", "remove_publish_helper", err));
     }
-    await rm(localTmp, { recursive: true, force: true }).catch(() => {});
+    await rm(localTmp, { recursive: true, force: true }).catch((err) => warnSwallowedError("shared-assets-docker-helper", "remove_local_tmp", err));
   }
 }
 
@@ -852,7 +853,7 @@ export async function reconcileOnDemandViaHelper(
     return unknown("io_error");
   } finally {
     if (helperId) {
-      await runner.removeOpHelperById(helperId).catch(() => {});
+      await runner.removeOpHelperById(helperId).catch((err) => warnSwallowedError("shared-assets-docker-helper", "remove_reconcile_helper", err));
     }
   }
 }

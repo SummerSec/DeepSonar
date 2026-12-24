@@ -11,6 +11,7 @@ import type { AutodispatchTriggerSignal } from "@deepsonar/shared-types";
 import { sql } from "../../db.js";
 import { evaluateProjectGoalAutopilot } from "./evaluator.js";
 import { GOAL_AUTOPILOT_NOTIFY_CHANNEL } from "./store.js";
+import { warnSwallowedError } from "../../safe-error-log.js";
 
 const DEFAULT_FALLBACK_SWEEP_MS = 60_000;
 const DEBOUNCE_DELAY_MS = 150;
@@ -184,7 +185,7 @@ export function startProjectGoalAutopilotWorker(options: {
     .listen(GOAL_AUTOPILOT_NOTIFY_CHANNEL, (payload) => enqueueWake(payload))
     .then((handle) => {
       if (stopped) {
-        void handle.unlisten().catch(() => {});
+        void handle.unlisten().catch((err) => warnSwallowedError("goal-autopilot-worker", "unlisten_stopped", err));
         return;
       }
       unlisten = () => handle.unlisten();
@@ -226,7 +227,7 @@ export function startProjectGoalAutopilotWorker(options: {
     if (unlisten) {
       const fn = unlisten;
       unlisten = null;
-      void fn().catch(() => {});
+      void fn().catch((err) => warnSwallowedError("goal-autopilot-worker", "unlisten_dispose", err));
     }
   };
 }

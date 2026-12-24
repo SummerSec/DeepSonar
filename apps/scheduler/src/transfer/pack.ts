@@ -9,6 +9,7 @@ import path from "node:path";
 import JSZip from "jszip";
 import { SCHEMA_VERSION } from "../schema-version.js";
 import { FORMAT, FORMAT_VERSION, type ModuleKey, type Preset } from "./modules.js";
+import { isErrnoCode, warnSwallowedError } from "../safe-error-log.js";
 
 export interface PackFile {
   path: string;
@@ -251,7 +252,7 @@ export async function removeFileSafe(uri: string | null | undefined): Promise<vo
   if (!uri) return;
   try {
     await unlink(uri);
-  } catch {
-    /* ignore */
+  } catch (err) {
+    if (!isErrnoCode(err, "ENOENT")) warnSwallowedError("transfer-pack", "remove_file_safe", err);
   }
 }

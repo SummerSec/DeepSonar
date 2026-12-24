@@ -74,7 +74,7 @@ export class PiRpcDriver {
     this.attempts.set(id, attempt + 1);
     const backoff = Math.min(this.timeoutMs * 2 ** attempt, this.timeoutMs * 4);
     const next = this.writes.then(() => this.process.write(payload));
-    this.writes = next.catch(() => {});
+    this.writes = next.catch(() => { /* best-effort: keep write queue advancing; ACK timeout owns retry/failure */ });
     this.timers.set(id, this.captureDepth ? undefined : setTimeout(() => this.onAckTimeout(id, code), backoff));
   }
 
@@ -111,7 +111,7 @@ export class PiRpcDriver {
   private fail(code: string): void {
     this.error ??= new Error(code);
     this.dispose();
-    void this.process.kill("pi_rpc_failure").catch(() => {});
+    void this.process.kill("pi_rpc_failure").catch(() => { /* best-effort: process may already be dead on RPC failure */ });
   }
 
   private command(command: Record<string, unknown>, timeoutMs = this.timeoutMs): Promise<void> {
@@ -123,7 +123,7 @@ export class PiRpcDriver {
     const payload = `${JSON.stringify({ ...command, id })}\n`;
     this.payloads.set(id, payload);
     const next = this.writes.then(() => this.process.write(payload));
-    this.writes = next.catch(() => {});
+    this.writes = next.catch(() => { /* best-effort: keep write queue advancing; caller observes next rejection */ });
     return next;
   }
 
