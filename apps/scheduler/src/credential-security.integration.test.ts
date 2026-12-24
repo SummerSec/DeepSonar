@@ -222,13 +222,14 @@ if (!testDatabaseUrl) {
       assertNoSecretMaterial(compatibilityRejected.payload);
 
       globalThis.fetch = (async (input) => {
-        // #748：凭据已有模型目录（model-a）时，连接测试优先探测推理路径。
-        assert.equal(String(input), "http://127.0.0.1/v1/chat/completions");
-        return new Response(JSON.stringify({ id: "cmpl-test", choices: [] }), { status: 200 });
+        // #748：凭据已有模型目录（model-a）时，连接测试优先探测推理路径；
+        // provider=openai 且未指定 wire_api 时默认走 openai-responses（/v1/responses）。
+        assert.equal(String(input), "http://127.0.0.1/v1/responses");
+        return new Response(JSON.stringify({ id: "resp-test", output: [] }), { status: 200 });
       }) as typeof fetch;
       const testSuccess = await request("POST", `/credentials/${credentialId}/test`, {});
       assert.equal(testSuccess.statusCode, 200, testSuccess.payload);
-      assert.equal(json(testSuccess).ok, true);
+      assert.equal(json(testSuccess).ok, true, testSuccess.payload);
       assertNoSecretMaterial(testSuccess.payload);
       const [healthy] = await sql<{ health_status: string; model_catalog_json: unknown }[]>`
         SELECT health_status, model_catalog_json FROM credentials WHERE id = ${credentialId}`;
