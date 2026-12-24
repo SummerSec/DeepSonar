@@ -12,8 +12,11 @@ import {
   formatRecentHumanMessagesSection,
   inspectHubResumeArchiveEligibility,
   isAutoHubResumeEligibleTrigger,
+  normalizeHubResumeModel,
+  persistHubResumeEvidence,
   prepareHubResumeContext,
   previewHubResumeForTarget,
+  redactPiSessionRecord,
 } from "./hub-session-resume.js";
 
 test("extractHubResumeSourceJobId only accepts canonical UUID on trigger.resume_from_job_id", () => {
@@ -411,5 +414,191 @@ test("A-T3: auto Hub session reuse covers regular same-canvas rounds with canvas
     }
   } finally {
     await wipe(prevHubId);
+  }
+});
+
+test("Hub 自动续接覆盖 verify_failed / human_comment / manual / human_message(auto)，且严格拒绝 fresh 与 compact retry", () => {
+  for (const kind of [
+    "verify_failed",
+    "human_comment",
+    "hub_finding",
+    "manual_resume",
+    "manual_run_hub_now",
+    "resume_session",
+  ]) {
+    assert.equal(isAutoHubResumeEligibleTrigger({ trigger: { kind } }), true, `trigger ${kind} 应允许自动续接`);
+  }
+  assert.equal(isAutoHubResumeEligibleTrigger({ trigger: { kind: "human_message" } }), true);
+  assert.equal(isAutoHubResumeEligibleTrigger({ trigger: { kind: "human_message", hub_mode: "auto" } }), true);
+  assert.equal(isAutoHubResumeEligibleTrigger({ trigger: { kind: "human_message", hub_mode: "fresh" } }), false);
+  assert.equal(isAutoHubResumeEligibleTrigger({ trigger: { kind: "human_message", disable_auto_resume: true } }), false);
+  assert.equal(isAutoHubResumeEligibleTrigger({ trigger: { kind: "task_start" } }), false);
+
+  assert.equal(normalizeHubResumeModel({ model: "anthropic/claude-sonnet-4-5" }), "claude-sonnet-4-5");
+  assert.equal(normalizeHubResumeModel({ model: "claude-sonnet-4-5" }), "claude-sonnet-4-5");
+  assert.equal(normalizeHubResumeModel({ model: null, upstream_model: "openai/gpt-5" }), "gpt-5");
+  assert.equal(normalizeHubResumeModel({}), null);
+});
+
+test("Pi 1.10.0 真实会话含 CRLF/空行/reasoning/toolCall/敏感赋值与多轮链式续接均稳定命中 restricted_native", async () => {
+  const canvasId = "12121212-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const hubR1 = "23232323-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const hubR2 = "34343434-cccc-4ccc-8ccc-cccccccccccc";
+  const hubR3 = "45454545-dddd-4ddd-8ddd-dddddddddddd";
+  const attemptR1 = "56565656-eeee-4eee-8eee-eeeeeeeeeeee";
+  const attemptR2 = "67676767-ffff-4fff-8fff-ffffffffffff";
+  const sessionId = "78787878-1111-4111-8111-111111111111";
+  const managedSecret = "live-managed-secret-xyz987";
+
+  // 确认 redactPiSessionRecord 保留结构字段且不误伤短字面量（例如正文中的 token: 1 不会把所有 "1" 替换为占位符）
+  const redactedSample = redactPiSessionRecord({
+    type: "message",
+    id: "m_1",
+    parentId: null,
+    timestamp: "2026-12-24T00:00:01.000Z",
+    message: {
+      role: "assistant",
+      content: [
+        { type: "text", text: `检查结果：页面 1 返回 token: 1，授权头 api_key="secret_inline_999"，托管值 ${managedSecret}` },
+      ],
+      usage: { input: 100, output: 20, totalTokens: 120 },
+    },
+  }, [managedSecret]) as { id: string; message: { content: Array<{ text: string }>; usage: { totalTokens: number } } };
+  assert.equal(redactedSample.id, "m_1");
+  assert.equal(redactedSample.message.usage.totalTokens, 120);
+  assert.match(redactedSample.message.content[0]!.text, /页面 1 返回/);
+  assert.doesNotMatch(redactedSample.message.content[0]!.text, /secret_inline_999/);
+  assert.doesNotMatch(redactedSample.message.content[0]!.text, new RegExp(managedSecret));
+
+  const wipe = async (jobId: string) => {
+    clearJobEvidenceWritersForTests();
+    await rm(path.join(config.storage.blobDir, "jobs", jobId), { recursive: true, force: true });
+  };
+  await wipe(hubR1);
+  await wipe(hubR2);
+  try {
+    // 模拟真实 Pi 1.10.0 会话（CRLF、空行、model_change、thinking_level_change、reasoning、toolCall、toolResult）
+    const r1SessionContent = [
+      JSON.stringify({ type: "session", version: 3, id: sessionId, cwd: "/workspace", timestamp: "2026-12-24T10:00:00.000Z" }),
+      JSON.stringify({ type: "model_change", id: "mc_01", parentId: null, timestamp: "2026-12-24T10:00:00.100Z", provider: "anthropic", modelId: "claude-sonnet" }),
+      "",
+      JSON.stringify({ type: "thinking_level_change", id: "th_02", parentId: "mc_01", timestamp: "2026-12-24T10:00:00.200Z", thinkingLevel: "medium" }),
+      JSON.stringify({ type: "message", id: "u_03", parentId: "th_02", timestamp: "2026-12-24T10:00:01.000Z", message: { role: "user", content: [{ type: "text", text: "第一轮分析：排查 /api/v1/orders" }] } }),
+      JSON.stringify({
+        type: "message",
+        id: "a_04",
+        parentId: "u_03",
+        timestamp: "2026-12-24T10:00:02.000Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "reasoning", text: "internal reasoning should be stripped cleanly" },
+            { type: "toolCall", id: "call_1", name: "bash", arguments: { command: "deepsonar-ctl op graph_query --json '{\"kind\":\"overview\"}'" } },
+            { type: "text", text: `已完成第 1 轮梳理，发现 /api/v1/orders 鉴权边界，清理 ${managedSecret}` },
+          ],
+          usage: { input: 1000, output: 120, totalTokens: 1120 },
+          stopReason: "stop",
+        },
+      }),
+      JSON.stringify({ type: "message", id: "tr_05", parentId: "a_04", timestamp: "2026-12-24T10:00:03.000Z", message: { role: "toolResult", toolCallId: "call_1", toolName: "bash", content: [{ type: "text", text: "overview ok token: 1" }], isError: false } }),
+    ].join("\r\n") + "\r\n\r\n";
+
+    const w1 = new JobEvidenceWriter(hubR1, "pi", attemptR1);
+    w1.setSession({
+      cli: "pi",
+      sessionId,
+      artifacts: [{ name: `${sessionId}.jsonl`, sourcePath: "/unused", kind: "main", content: r1SessionContent }],
+    });
+    await w1.finalize();
+
+    const makeDbFor = (sourceId: string, sourceAttempt: string, sourceRev: string, sourceModel: string) =>
+      ((strings: TemplateStringsArray) => {
+        const text = strings.join("?");
+        if (text.includes("FROM jobs j")) {
+          return Promise.resolve([{
+            id: sourceId,
+            status: "succeeded",
+            summary: "已完成上轮派发",
+            payload_json: { runtime_evidence: { canvas_revision: sourceRev } },
+            agent_snapshot_json: { agent_cli: "pi", model: sourceModel },
+            attempt_id: sourceAttempt,
+            session_id: sessionId,
+          }]);
+        }
+        return Promise.resolve([]);
+      }) as never;
+
+    // Round 2（带 provider 前缀模型 + verify_failed 触发）必须命中 restricted_native
+    const r2Ctx = await prepareHubResumeContext(makeDbFor(hubR1, attemptR1, "10", "anthropic/claude-sonnet"), {
+      jobId: hubR2,
+      canvasId,
+      payloadJson: { trigger: { kind: "verify_failed" } },
+      snapshot: { agent_cli: "pi", model: "claude-sonnet", agent_runtime: { adapter_version: "1.10.0" } },
+      currentCanvasRevision: "14",
+      managedSecrets: [managedSecret],
+    });
+    assert.ok(r2Ctx);
+    assert.equal(r2Ctx.mode, "restricted_native");
+    assert.equal(r2Ctx.status, "supported");
+    assert.ok(r2Ctx.nativeSession);
+    assert.equal(r2Ctx.nativeSession.sessionId, sessionId);
+    assert.match(r2Ctx.nativeSession.content, /\[Historical tool proposal: bash\]/);
+    assert.match(r2Ctx.nativeSession.content, /已完成第 1 轮梳理/);
+    assert.doesNotMatch(r2Ctx.nativeSession.content, new RegExp(managedSecret));
+    assert.doesNotMatch(r2Ctx.nativeSession.content, /internal reasoning should be stripped cleanly/);
+
+    // 模拟 Round 2 导入 R1 会话后继续追加记录并归档，再验证 Round 3 链式续接依然命中 restricted_native
+    const r2Records = r2Ctx.nativeSession.content.trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    const lastId = String(r2Records.at(-1)!.id);
+    const r2SessionContent = [
+      ...r2Records.map((r) => JSON.stringify(r)),
+      JSON.stringify({ type: "message", id: "u_r2", parentId: lastId, timestamp: "2026-12-24T10:05:00.000Z", message: { role: "user", content: "第 2 轮增量触发" } }),
+      JSON.stringify({ type: "message", id: "a_r2", parentId: "u_r2", timestamp: "2026-12-24T10:05:05.000Z", message: { role: "assistant", content: [{ type: "text", text: "第 2 轮已派发 review 核验订单越权。" }] } }),
+    ].join("\n") + "\n";
+
+    const w2 = new JobEvidenceWriter(hubR2, "pi", attemptR2);
+    w2.setSession({
+      cli: "pi",
+      sessionId,
+      artifacts: [{ name: `${sessionId}.jsonl`, sourcePath: "/unused", kind: "main", content: r2SessionContent }],
+    });
+    await w2.finalize();
+
+    const r3Ctx = await prepareHubResumeContext(makeDbFor(hubR2, attemptR2, "14", "claude-sonnet"), {
+      jobId: hubR3,
+      canvasId,
+      payloadJson: { trigger: { kind: "human_message", hub_mode: "auto" } },
+      snapshot: { agent_cli: "pi", model: "claude-sonnet", agent_runtime: { adapter_version: "1.10.0" } },
+      currentCanvasRevision: "19",
+      managedSecrets: [],
+    });
+    assert.ok(r3Ctx);
+    assert.equal(r3Ctx.mode, "restricted_native");
+    assert.equal(r3Ctx.scope, "same_canvas_auto");
+    assert.equal(r3Ctx.sinceCanvasRevision, "14");
+    assert.match(r3Ctx.nativeSession!.content, /第 2 轮已派发 review/);
+
+    // 验证 persistHubResumeEvidence 同时写回 runtime_evidence.hub_resume 与 dispatched_prompt 续接段
+    let capturedSql = "";
+    const fakePersistDb = Object.assign(
+      ((strings: TemplateStringsArray) => {
+        capturedSql = strings.join("?");
+        return Promise.resolve([]);
+      }) as unknown as Record<string, unknown>,
+      { json: (v: unknown) => v },
+    );
+    await persistHubResumeEvidence(fakePersistDb as never, hubR3, r3Ctx);
+    assert.match(capturedSql, /UPDATE jobs/i);
+    assert.match(capturedSql, /'hub_resume'/);
+    assert.match(capturedSql, /'dispatched_prompt'/);
+
+    // 验证 extractAssistantTextExcerpt 在无 text.delta 时可回退读取 run.settled.result
+    assert.equal(
+      extractAssistantTextExcerpt([{ type: "run.settled", result: "最终落盘答复：确认订单越权线索。" }], 200),
+      "最终落盘答复：确认订单越权线索。",
+    );
+  } finally {
+    await wipe(hubR1);
+    await wipe(hubR2);
   }
 });

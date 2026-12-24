@@ -58,6 +58,29 @@ test("#1228 1.6.0 会话投影保留人类文本、剔除运行元数据并拒�
     const pi = source + "\n" + JSON.stringify({type:"message",id:"next",parentId:"user",message:{role:"user",content}});
     assert.equal(projectNativeHumanSession("pi","1.6.0",id,pi).reason,"unverified_session_content_block");
   }
+  // reasoning 块、CRLF/空行、下划线 id 与首条省略 parentId 均应正常投影，工具提案保留工具名
+  const extendedSource = [
+    JSON.stringify({ type: "session", version: 3, id, cwd: "/workspace", timestamp: "2026-12-24T00:00:00Z" }),
+    "",
+    JSON.stringify({
+      type: "message",
+      id: "msg_1",
+      timestamp: "2026-12-24T00:00:01Z",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "reasoning", text: "hidden chain" },
+          { type: "toolCall", name: "bash", arguments: { command: "echo ok" } },
+          { type: "text", text: "retained visible output" },
+        ],
+      },
+    }),
+  ].join("\r\n") + "\r\n";
+  const extended = projectNativeHumanSession("pi", "1.10.0", id, extendedSource);
+  assert.equal(extended.status, "supported");
+  assert.match(extended.content ?? "", /\[Historical tool proposal: bash\]/);
+  assert.match(extended.content ?? "", /retained visible output/);
+  assert.doesNotMatch(extended.content ?? "", /hidden chain/);
 });
 import { readFileSync } from "node:fs";
 import { spawn } from "node:child_process";

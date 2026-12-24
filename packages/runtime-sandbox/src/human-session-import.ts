@@ -32,9 +32,12 @@ function textContent(content: unknown): string {
       if (typeof value.text !== "string") throw new Error("invalid_text_content");
       return value.text;
     }
-    if (value.type === "tool_use" || value.type === "toolCall") return `[Historical tool proposal] ${JSON.stringify(value.input ?? value.arguments ?? {})}`;
+    if (value.type === "tool_use" || value.type === "toolCall") {
+      const toolName = typeof value.name === "string" && value.name.trim() ? `: ${value.name.trim()}` : "";
+      return `[Historical tool proposal${toolName}] ${JSON.stringify(value.input ?? value.arguments ?? {})}`;
+    }
     if (value.type === "tool_result") return `[Historical tool result] ${textContent(value.content ?? "")}`;
-    if (value.type === "thinking" || value.type === "redacted_thinking") return "";
+    if (value.type === "thinking" || value.type === "redacted_thinking" || value.type === "reasoning") return "";
     throw new Error("unverified_session_content_block");
   }).filter(Boolean).join("\n");
 }
@@ -50,8 +53,8 @@ export function projectNativeHumanSession(cli: string, version: string, sessionI
   if (capability.status !== "supported") return capability;
   try {
     if (!UUID.test(sessionId) || Buffer.byteLength(source) > HUMAN_SESSION_MAX_BYTES) throw new Error("identity_or_size");
-    const lines = source.trim().split("\n");
-    if (lines.length > 20_000) throw new Error("record_limit");
+    const lines = source.trim().split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
+    if (lines.length === 0 || lines.length > 20_000) throw new Error("record_limit");
     const rows = lines.map(line => record(JSON.parse(line)));
     if (rows.some(row => row.isCompactSummary || row.subtype === "compact_boundary"
       || typeof row.customType === "string" && row.customType.startsWith("om."))) return {status:"unsupported",reason:"transformed_context_requires_structured"};
@@ -68,9 +71,10 @@ export function projectNativeHumanSession(cli: string, version: string, sessionI
     let sourceParent: string | null = null;
     for (const row of rows) {
       const id = row.id;
-      if (typeof id !== "string" || !/^[a-zA-Z0-9-]{1,128}$/u.test(id) || seen.has(id)) throw new Error("entry_identity");
+      if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/u.test(id) || seen.has(id)) throw new Error("entry_identity");
       seen.add(id);
-      if (row.parentId !== sourceParent) throw new Error("branched_history");
+      const rowParent = row.parentId === undefined ? null : row.parentId;
+      if (rowParent !== sourceParent) throw new Error("branched_history");
       sourceParent = id;
       if (row.type !== "message") continue;
       const message = row.message;
