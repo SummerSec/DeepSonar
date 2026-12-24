@@ -230,8 +230,8 @@ if (!testDatabaseUrl) {
     // 4. 制造 60 个项目共享资产，核对 hub_reason / goal_dispatcher 0 行盲挂，Worker 有界 <= 32 行，但 list_shared_assets 仍完整可见 60 个
     const sampleSha = "a".repeat(64);
     await sql`
-      INSERT INTO shared_asset_blobs (content_sha256, bytes, blob_uri)
-      VALUES (${sampleSha}, 12, ${`shared-assets/sha256/aa/${sampleSha}`})
+      INSERT INTO shared_asset_blobs (content_sha256, bytes, content_type, blob_uri)
+      VALUES (${sampleSha}, 12, 'text/plain', ${`shared-assets/sha256/aa/${sampleSha}`})
       ON CONFLICT DO NOTHING`;
     await sql`
       WITH inserted AS (
