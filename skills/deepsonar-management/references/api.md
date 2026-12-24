@@ -135,10 +135,12 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
-| GET / POST | /projects/:id/shared-assets | assets:read / assets:write | 项目目录；GET 支持 `query/limit/offset`，POST 为原始字节并要求 `x-asset-key` |
+| GET / POST | /projects/:id/shared-assets | assets:read / assets:write | 项目目录；GET 支持 `query/limit/offset/label`（可重复 `key=value` 业务标签过滤），POST 为原始字节并要求 `x-asset-key` |
+| POST | /projects/:id/shared-assets/reclassify | assets:write | 显式重算本项目活跃共享资产分类（规则版本落后项）；支持 `{dry_run?, limit?}`，默认有界批处理且保留人工更正 |
 | GET / PATCH | /projects/:id/shared-assets/policy | assets:read / assets:write | 读取或设置 `{platform_enabled}`，读写结果的 `revision` 均为整数，未设置时为 `0` |
-| GET / POST | /findings/:id/shared-assets | assets:read / assets:write | Finding 工作包；GET 支持 `query/limit/offset`，服务端校验 Finding 归属项目 |
-| GET / POST | /platform/shared-assets | assets:manage + admin actor | 平台管理员目录与上传；GET 支持 `query/limit/offset` |
+| GET / POST | /findings/:id/shared-assets | assets:read / assets:write | Finding 工作包；GET 支持 `query/limit/offset/label`，服务端校验 Finding 归属项目 |
+| GET / POST | /platform/shared-assets | assets:manage + admin actor | 平台管理员目录与上传；GET 支持 `query/limit/offset/label` |
+| POST | /platform/shared-assets/reclassify | assets:manage + admin actor | 显式重算平台共享资产分类（规则版本落后项）；支持 `{dry_run?, limit?}`，保留人工更正 |
 | GET | /shared-assets/:id/content | assets:read | 只下载活跃资产当前版，先核对长度与 SHA-256。项目限定主体读取平台资产需要启用平台策略。响应头 `X-Shared-Asset-Version-Id` 标明版本 |
 | GET | /shared-assets/:id/preview | assets:read | 同下载资格与完整性校验。按 UTF-8 字符边界截断，二进制或非法文本不作文本预览 |
 | GET | /shared-assets/:id | assets:read | 读取当前版文件信息和分类依据，不加载正文。`classification.pending` 表示待补算，期间保留此前的观察与人工值且建议列表为空；`observations.format` 与 `observations.evidence` 采用共享枚举（含 `yaml`、`macos_app_plist`、`conflict` 等），建议不等于人工确认 |
