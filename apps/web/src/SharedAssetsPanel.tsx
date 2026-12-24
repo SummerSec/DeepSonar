@@ -447,6 +447,26 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
   }
 
   function refresh() { setReload({}); }
+  async function sweepRetention(action: "preview" | "archive", trigger: HTMLButtonElement) {
+    if (!projectId || busy || sweepBusy) return;
+    setSweepAction(action); setError(null); setNotice(null);
+    let preview: SharedAssetRetentionSweepResult | null = null;
+    try {
+      if (action === "preview") {
+        preview = await api.sweepSharedAssetRetention(projectId, { dry_run: true });
+        return;
+      }
+      const applied = await api.sweepSharedAssetRetention(projectId, { dry_run: false, limit: batchSize });
+      setNotice(`本次归档 ${applied.archived_count} 项资产，可恢复。`);
+      refresh();
+    } catch {
+      setError({ message: action === "preview" ? "预览归档影响失败，请稍后重试。" : "无法确认归档结果，请重新预览归档影响。" });
+    } finally {
+      if (action === "archive" && document.activeElement === trigger) previewButton.current?.focus({ preventScroll: true });
+      setSweepPreview(preview);
+      setSweepAction(null);
+    }
+  }
   function refreshFile(unavailable?: AssetReadError, assetId?: string) {
     if (!canUpdate()) return;
     if (!unavailable) return refresh();
@@ -653,51 +673,23 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
                   >
                     保存保留策略
                   </button>
-                  <button
-                    ref={previewButton}
-                    type="button"
-                    aria-disabled={busy || sweepBusy}
+                  <button ref={previewButton} type="button" aria-disabled={busy || sweepBusy}
                     className="ds-chip-btn min-h-9 text-[12px]"
-                    onClick={async () => {
-                      if (busy || sweepBusy) return;
-                      setSweepAction("preview"); setSweepPreview(null); setError(null); setNotice(null);
-                      try {
-                        setSweepPreview(await api.sweepSharedAssetRetention(projectId, { dry_run: true }));
-                      } catch {
-                        setError({ message: "预览归档影响失败，请稍后重试。" });
-                      } finally { setSweepAction(null); }
-                    }}
+                    onClick={event => sweepRetention("preview", event.currentTarget)}
                   >
                     {sweepAction === "preview" ? "评估中…" : "预览归档影响"}
                   </button>
                   {policy.retention_enabled && batchSize > 0 && (
-                    <button
-                      type="button"
-                      aria-disabled={busy || sweepBusy}
+                    <button type="button" aria-disabled={busy || sweepBusy}
                       className="ds-primary-btn min-h-9 text-[12px]"
-                      onClick={async (event) => {
-                        if (busy || sweepBusy) return;
-                        const trigger = event.currentTarget;
-                        setSweepAction("archive"); setError(null); setNotice(null);
-                        try {
-                          const applied = await api.sweepSharedAssetRetention(projectId, { dry_run: false, limit: batchSize });
-                          setNotice(`本次归档 ${applied.archived_count} 项资产，可恢复。`);
-                          refresh();
-                        } catch {
-                          setError({ message: "无法确认归档结果，请重新预览归档影响。" });
-                        } finally {
-                          if (document.activeElement === trigger) previewButton.current?.focus({ preventScroll: true });
-                          setSweepPreview(null);
-                          setSweepAction(null);
-                        }
-                      }}
+                      onClick={event => sweepRetention("archive", event.currentTarget)}
                     >
                       {sweepAction === "archive" ? "归档中…" : `本次最多归档 ${batchSize} 项`}
                     </button>
                   )}
                 </div>
               )}
-              {sweepPreview && sweepAction !== "archive" && (
+              {sweepPreview && !sweepBusy && (
                 <div role="status" className="rounded-lg border border-[var(--line)] bg-[var(--surface)] p-2.5 text-[12px] space-y-1">
                   <p className="text-[var(--text)]">
                     扫描活跃项目资产 {sweepPreview.scanned} 项，符合可恢复归档条件 {sweepPreview.eligible_count} 项（仅预览，未改动资产）。
