@@ -184,6 +184,23 @@ if (!testDatabaseUrl) {
     const exportRow = listedItems.find((item) => item.item_key === "POST /api/v1/export");
     assert.equal((exportRow?.preconditions as Record<string, unknown>)?.identity, "anonymous");
 
+    // 独立盲审角色（review 或 independent_review）禁止跨画布查询项目级覆盖前沿
+    for (const blindCaller of [
+      { roleKind: "role", roleName: "review", graphScope: "agent" },
+      { roleKind: "role", roleName: "audit", graphScope: "agent", sharedAssetsIsolationMode: "independent_review" },
+    ]) {
+      await assert.rejects(
+        () => coverageBridgeModule.executeAgentListCoverageFrontier({
+          projectId: projectA,
+          canvasId: canvasCur,
+          ...blindCaller,
+          rawPayload: { scope: "project", limit: 10 },
+          db: sql,
+        }),
+        /禁止跨画布查询项目级覆盖前沿/,
+      );
+    }
+
     // 4. 制造 60 个项目共享资产，核对 hub_reason / goal_dispatcher 0 行盲挂，Worker 有界 <= 32 行，但 list_shared_assets 仍完整可见 60 个
     const sampleSha = "a".repeat(64);
     await sql`

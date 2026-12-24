@@ -19,18 +19,28 @@ import {
 const BLIND_PROJECT_COVERAGE_ROLES = new Set([
   "verify",
   "verify_finding",
+  "review",
   "independent_review",
   "report",
   "goal_dispatcher",
+]);
+
+const BLIND_PROJECT_COVERAGE_ISOLATION_MODES = new Set([
+  "independent_review",
+  "report",
+  "system_asset_free",
 ]);
 
 function isBlindProjectCoverageCaller(input: {
   roleKind?: string | null;
   roleName?: string | null;
   graphScope?: string | null;
+  sharedAssetsIsolationMode?: string | null;
 }): boolean {
   if (input.graphScope === "verify" || input.graphScope === "report") return true;
   if (input.roleKind === "system") return true;
+  const isolationMode = input.sharedAssetsIsolationMode?.trim().toLowerCase() ?? "";
+  if (BLIND_PROJECT_COVERAGE_ISOLATION_MODES.has(isolationMode)) return true;
   const roleName = input.roleName?.trim().toLowerCase() ?? "";
   return BLIND_PROJECT_COVERAGE_ROLES.has(roleName);
 }
@@ -78,6 +88,7 @@ export async function executeAgentListCoverageFrontier(input: {
   roleKind?: string | null;
   roleName?: string | null;
   graphScope?: string | null;
+  sharedAssetsIsolationMode?: string | null;
   rawPayload: unknown;
   db?: CoverageDb;
 }): Promise<Record<string, unknown>> {

@@ -410,11 +410,15 @@ test("P5: list_coverage_frontier 支持 scope=project 跨画布只读查询并�
   assert.equal(ListCoverageFrontierPayload.safeParse({ scope: "global" }).success, false);
   assert.equal(ListCoverageFrontierPayload.safeParse({ scope: "project", project_id: PROJECT_A }).success, false);
 
-  // 盲审角色调用 scope=project 必须被拒绝
+  // 盲审角色（含 review 角色与 independent_review 隔离模式）调用 scope=project 必须被拒绝
   for (const caller of [
     { graphScope: "verify", roleKind: "system", roleName: "verify_finding" },
     { graphScope: "report", roleKind: "system", roleName: "report" },
+    { graphScope: "agent", roleKind: "role", roleName: "review" },
     { graphScope: "agent", roleKind: "role", roleName: "independent_review" },
+    { graphScope: "agent", roleKind: "role", roleName: "audit", sharedAssetsIsolationMode: "independent_review" },
+    { graphScope: "agent", roleKind: "role", roleName: "explore", sharedAssetsIsolationMode: "report" },
+    { graphScope: "agent", roleKind: "role", roleName: "explore", sharedAssetsIsolationMode: "system_asset_free" },
     { graphScope: "hub", roleKind: "system", roleName: "goal_dispatcher" },
   ]) {
     await assert.rejects(
@@ -462,6 +466,7 @@ test("P5: list_coverage_frontier 支持 scope=project 跨画布只读查询并�
     roleKind: "role",
     roleName: "explore",
     graphScope: "agent",
+    sharedAssetsIsolationMode: "standard",
     rawPayload: { scope: "project", status: "ruled_out", limit: 10 },
     db: mockCoverageDb,
   });
@@ -477,6 +482,20 @@ test("P5: list_coverage_frontier 支持 scope=project 跨画布只读查询并�
   );
   // 验证每条 SQL 均严格绑定冻结 projectId 并排除当前 canvasId
   assert.ok(seenParams.every((params) => params[0] === PROJECT_A && params[1] === CANVAS_CUR));
+
+  // Hub（catalog_readonly）同样允许查询项目级跨画布覆盖前沿
+  const hubProjectPage = await executeAgentListCoverageFrontier({
+    projectId: PROJECT_A,
+    canvasId: CANVAS_CUR,
+    roleKind: "hub",
+    roleName: "hub_reason",
+    graphScope: "hub",
+    sharedAssetsIsolationMode: "catalog_readonly",
+    rawPayload: { scope: "project", limit: 10 },
+    db: mockCoverageDb,
+  });
+  assert.equal(hubProjectPage.scope, "project");
+  assert.equal(hubProjectPage.filtered_total, 1);
 
   // extractCoverageItemPreconditions 优先采信 Fact preconditions，其次回退 details_json
   const extracted = extractCoverageItemPreconditions(

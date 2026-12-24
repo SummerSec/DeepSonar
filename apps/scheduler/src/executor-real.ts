@@ -1649,6 +1649,7 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
               roleKind: snapshot.role_kind,
               roleName: snapshot.name,
               graphScope: graphScope ?? "agent",
+              sharedAssetsIsolationMode: snapshot.shared_assets_policy?.isolation_mode ?? snapshot.shared_assets_isolation_mode ?? null,
               rawPayload: context.input,
             })
           : await executeAgentUpsertCoverageItems({ jobId, attemptId, projectId: job.project_id as string, canvasId: context.canvasId ?? canvasId, eventId: context.eventId || randomUUID(), rawPayload: context.input });
