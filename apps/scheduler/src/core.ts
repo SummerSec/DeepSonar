@@ -72,6 +72,11 @@ import {
 } from "./domains/target-authorization/index.js";
 import type { TargetAuthorizationSnapshot } from "./domains/target-authorization/contract.js";
 import * as findingVerification from "./verify.js";
+import {
+  precomputeVulnologyAuditOutsideTx,
+  withPrecomputedVulnologyScope,
+  type PrecomputedVulnologySnapshot,
+} from "./verify-vulnology-orchestration.js";
 import * as reportConvergence from "./report.js";
 import { revokeJobTokensInTransaction } from "./gateway-token-revocation.js";
 import { revokeJobCapabilityTokens } from "./domains/platform-api/tokens.js";
@@ -1249,8 +1254,44 @@ async function findingProtocolForJob(tx: Tx, job: Record<string, unknown>): Prom
 
 // ---------- 事件摄入（幂等 + job_seq + 按类型落地副作用） ----------
 
+async function precomputeVulnologyForDoneEnvelopes(
+  jobId: string,
+  envelopes: readonly EventEnvelopeInput[],
+): Promise<PrecomputedVulnologySnapshot | null> {
+  if (!config.vulnology.enabled) return null;
+  const doneEnvelope = envelopes.find((envelope) => envelope.type === "done");
+  if (!doneEnvelope || envelopes.some((envelope) => envelope.type === "fact")) return null;
+  try {
+    const [job] = await sql<{ type: string; finding_id: string | null; payload_json: Record<string, unknown> | null }[]>`
+      SELECT type, finding_id, payload_json FROM jobs WHERE id = ${jobId}`;
+    if (!job) return null;
+    if (job.type === "verify_finding" && job.finding_id) {
+      const donePayload =
+        doneEnvelope.payload && typeof doneEnvelope.payload === "object" && !Array.isArray(doneEnvelope.payload)
+          ? (doneEnvelope.payload as Record<string, unknown>)
+          : null;
+      const verdict = typeof donePayload?.verdict === "string" ? donePayload.verdict : null;
+      return await precomputeVulnologyAuditOutsideTx(sql, job.finding_id, {
+        proposedVerdict: verdict,
+        requireProposedConfirmed: true,
+      });
+    }
+    const vf = job.payload_json?.verification_followup as { finding_id?: unknown } | undefined;
+    if (typeof vf?.finding_id === "string" && vf.finding_id.trim()) {
+      return await precomputeVulnologyAuditOutsideTx(sql, vf.finding_id.trim());
+    }
+  } catch (err) {
+    console.warn("[vulnology] 事务外预评估跳过:", err instanceof Error ? err.message : String(err));
+    return null;
+  }
+  return null;
+}
+
 export async function ingestEvent(jobId: string, envelope: EventEnvelopeInput, expectedAttemptId?: string): Promise<IngestResult> {
-  return eventIngestionApplication.ingestEvent(jobId, envelope, expectedAttemptId);
+  const precomputed = await precomputeVulnologyForDoneEnvelopes(jobId, [envelope]);
+  return withPrecomputedVulnologyScope(precomputed, () =>
+    eventIngestionApplication.ingestEvent(jobId, envelope, expectedAttemptId),
+  );
 }
 
 /**
@@ -1262,7 +1303,10 @@ export async function ingestEventBundle(
   jobId: string,
   envelopes: readonly EventEnvelopeInput[],
 ): Promise<IngestResult[]> {
-  return eventIngestionApplication.ingestEventBundle(jobId, envelopes);
+  const precomputed = await precomputeVulnologyForDoneEnvelopes(jobId, envelopes);
+  return withPrecomputedVulnologyScope(precomputed, () =>
+    eventIngestionApplication.ingestEventBundle(jobId, envelopes),
+  );
 }
 
 /** Composition root wiring for semantic event application; ownership lives in event-ingestion. */
@@ -1577,6 +1621,7 @@ export async function finalizeJob(
       proposedVerdict: result?.verdict,
       summary: result?.summary,
       error: result?.error,
+      scheduleObservationOnMiss: true,
     });
     if (closed.forceHub) {
       forceHubReview = true;
@@ -1585,7 +1630,7 @@ export async function finalizeJob(
     }
   } else if (job && isVerificationFollowup) {
     // 补证成功或失败：等同组全部终态后再验 / 再回弹（不 force Hub）
-    await findingVerification.maybeReverifyAfterFollowup(tx, job);
+    await findingVerification.maybeReverifyAfterFollowup(tx, job, { scheduleObservationOnMiss: true });
   }
 
   // hub 循环（§8.3）：

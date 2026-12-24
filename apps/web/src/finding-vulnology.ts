@@ -11,9 +11,18 @@ export type VulnologyStatus =
   | "deduction_only"
   | "safe"
   | "rejected"
+  | "not_applicable"
   | "skipped_no_request"
   | "unavailable"
   | "unknown";
+
+export type VulnologyOverrideView = {
+  actor_id: string;
+  reason: string;
+  overridden_at: string;
+  subject_revision: string | null;
+  prior_status: string | null;
+};
 
 export type VulnologyVerifiedSourceView = {
   path: string;
@@ -32,7 +41,9 @@ export type VulnologyProjection = {
   artifact_anchored: boolean | null;
   formal_verified: boolean;
   blocking: boolean;
+  would_block: boolean;
   is_platform_fault: boolean;
+  override: VulnologyOverrideView | null;
   status_label: string;
   mode_label: string;
   grounding_label: string;
@@ -87,6 +98,7 @@ function normalizeStatus(raw: unknown): VulnologyStatus | "disabled" {
     raw === "deduction_only" ||
     raw === "safe" ||
     raw === "rejected" ||
+    raw === "not_applicable" ||
     raw === "skipped_no_request" ||
     raw === "unavailable"
   ) {
@@ -111,6 +123,10 @@ const STATUS_META: Record<VulnologyStatus, { label: string; summary: string }> =
   rejected: {
     label: "门禁未通过",
     summary: "提交的证据前提或门禁不满足规则要求，需要核实真实前提或补证。",
+  },
+  not_applicable: {
+    label: "规则暂不适用",
+    summary: "当前 Finding 暂未命中支持的形式化规则，或缺少该机制规则所需的结构化字段，不阻断正常技术确认。",
   },
   skipped_no_request: {
     label: "未提交证明块",
@@ -161,22 +177,52 @@ export function projectFindingVulnology(
   const artifactAnchored = optBool(raw.artifact_anchored);
   const requestSource =
     typeof raw.request_source === "string" && raw.request_source.trim() ? raw.request_source.trim() : null;
+  const rawOverride = asRecord(raw.override);
+  const override: VulnologyOverrideView | null =
+    rawOverride &&
+    typeof rawOverride.actor_id === "string" &&
+    typeof rawOverride.reason === "string" &&
+    typeof rawOverride.overridden_at === "string"
+      ? {
+          actor_id: rawOverride.actor_id,
+          reason: rawOverride.reason,
+          overridden_at: rawOverride.overridden_at,
+          subject_revision:
+            typeof rawOverride.subject_revision === "string" && rawOverride.subject_revision.trim()
+              ? rawOverride.subject_revision.trim()
+              : null,
+          prior_status:
+            typeof rawOverride.prior_status === "string" && rawOverride.prior_status.trim()
+              ? rawOverride.prior_status.trim()
+              : null,
+        }
+      : null;
   const groundingLabel =
-    independentBound === null
-      ? "历史记录（未经独立绑定与锚定校验）"
-      : formalVerified && independentBound && sourcesAnchored === true && artifactAnchored === true
-        ? "推导成立 · 独立证据与冻结源码锚定"
-        : status === "deduction_only"
-          ? sourcesAnchored === true && artifactAnchored === false
-            ? "仅推导通过（缺少平台权威冻结附件锚定）"
-            : "仅纯逻辑推导通过（未锚定源码）"
-          : deductionProved === true && !independentBound
-            ? "仅创建方候选推导（非独立核验）"
-            : deductionProved === true && sourcesAnchored === true && artifactAnchored === false
-              ? "源码摘要与平台权威清单不一致"
-              : requestSource === "maker_finding_candidate"
-                ? "来源：创建方只读候选"
-                : "未正式证成";
+    status === "not_applicable"
+      ? "规则暂不适用（已分级放行）"
+      : independentBound === null
+        ? "历史记录（未经独立绑定与锚定校验）"
+        : formalVerified && independentBound && sourcesAnchored === true && artifactAnchored === true
+          ? "推导成立 · 独立证据与冻结源码锚定"
+          : status === "deduction_only"
+            ? sourcesAnchored === true && artifactAnchored === false
+              ? "仅推导通过（缺少平台权威冻结附件锚定）"
+              : requestSource === "host_auto_policy"
+                ? "宿主自动策略推导（非源码级证成）"
+                : requestSource === "host_auto_mechanism"
+                  ? "宿主自动机制推导（未锚定源码）"
+                  : "仅纯逻辑推导通过（未锚定源码）"
+            : deductionProved === true && !independentBound
+              ? "仅创建方候选推导（非独立核验）"
+              : deductionProved === true && sourcesAnchored === true && artifactAnchored === false
+                ? "源码摘要与平台权威清单不一致"
+                : requestSource === "maker_finding_candidate"
+                  ? "来源：创建方只读候选"
+                  : requestSource === "host_auto_policy"
+                    ? "来源：宿主自动策略核验"
+                    : requestSource === "host_auto_mechanism"
+                      ? "来源：宿主自动机制核验"
+                      : "未正式证成";
   return {
     status,
     mode,
@@ -186,7 +232,9 @@ export function projectFindingVulnology(
     artifact_anchored: artifactAnchored,
     formal_verified: formalVerified,
     blocking: raw.blocking === true,
+    would_block: raw.would_block === true,
     is_platform_fault: status === "unavailable",
+    override,
     status_label: meta.label,
     mode_label: mode === "enforce" ? "强制硬门" : "观察兼容模式",
     grounding_label: groundingLabel,

@@ -50,6 +50,8 @@ export type VulnologyClientOptions = {
   baseDir?: string;
   oleanDir?: string;
   timeoutMs?: number;
+  /** 允许排队等待发送的最大请求数（含正在执行的一条）；超限立即背压拒绝，由调用方降级为 unavailable。 */
+  maxPending?: number;
 };
 
 /**
@@ -101,9 +103,11 @@ export class VulnologyServeClient {
   private readonly baseDir: string;
   private readonly oleanDir: string;
   private readonly timeoutMs: number;
+  private readonly maxPending: number;
   private child: ChildProcessWithoutNullStreams | null = null;
   private rl: readline.Interface | null = null;
   private inFlight: PendingCall | null = null;
+  private pendingCount = 0;
   private tail: Promise<unknown> = Promise.resolve();
   private disposed = false;
 
@@ -113,6 +117,11 @@ export class VulnologyServeClient {
     this.baseDir = (opts.baseDir ?? "").trim();
     this.oleanDir = resolved.oleanDir;
     this.timeoutMs = opts.timeoutMs ?? 5000;
+    this.maxPending = Math.max(1, Math.trunc(opts.maxPending ?? 16));
+  }
+
+  get pending(): number {
+    return this.pendingCount;
   }
 
   private ensureProcess(): ChildProcessWithoutNullStreams {
@@ -189,9 +198,29 @@ export class VulnologyServeClient {
     return proc;
   }
 
-  /** 向常驻 Lean 4 内核发送单条 JSONL 请求并等待结果。 */
+  /** 向常驻 Lean 4 内核发送单条 JSONL 请求并等待结果；强制有界队列背压与排队+执行总硬超时。 */
   verify(request: VulnologyRequest, timeoutMs = this.timeoutMs): Promise<VulnologyResponse> {
-    const run = this.tail.then(() => this.sendOnce(request, timeoutMs));
+    if (this.disposed) {
+      return Promise.reject(new Error("VulnologyServeClient 已销毁"));
+    }
+    if (this.pendingCount >= this.maxPending) {
+      return Promise.reject(
+        new Error(`deepsonar-vulnology 并发队列已满 (${this.pendingCount}/${this.maxPending})，触发背压降级`),
+      );
+    }
+    const deadlineAt = Date.now() + Math.max(1, timeoutMs);
+    this.pendingCount += 1;
+    const run = this.tail
+      .then(() => {
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 0) {
+          throw new Error(`deepsonar-vulnology 排队等待超时 (${timeoutMs} ms)`);
+        }
+        return this.sendOnce(request, remainingMs);
+      })
+      .finally(() => {
+        this.pendingCount = Math.max(0, this.pendingCount - 1);
+      });
     this.tail = run.catch(() => { /* best-effort: keep serialized request queue advancing; caller observes run rejection */ });
     return run;
   }
