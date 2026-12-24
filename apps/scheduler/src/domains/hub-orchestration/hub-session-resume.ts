@@ -434,7 +434,7 @@ export async function prepareHubResumeContext(
 
   const [source] = explicitSourceJobId
     ? await db`
-        SELECT j.id, j.status, j.summary, j.payload_json, j.agent_snapshot_json,
+        SELECT j.id, j.status, COALESCE(n.body_json->>'summary', '') AS summary, j.payload_json, j.agent_snapshot_json,
                a.id AS attempt_id, a.session_id
         FROM jobs j
         LEFT JOIN LATERAL (
@@ -442,10 +442,17 @@ export async function prepareHubResumeContext(
           WHERE job_id = j.id
           ORDER BY attempt_no DESC LIMIT 1
         ) a ON true
+        LEFT JOIN LATERAL (
+          SELECT body_json FROM canvas_nodes
+          WHERE canvas_id = j.canvas_id
+            AND job_id = j.id
+            AND node_type IN ('job', 'intent', 'report')
+          ORDER BY created_at DESC, id DESC LIMIT 1
+        ) n ON true
         WHERE j.id = ${explicitSourceJobId} AND j.canvas_id = ${input.canvasId} AND j.type = 'hub_reason'
         LIMIT 1`
     : await db`
-        SELECT j.id, j.status, j.summary, j.payload_json, j.agent_snapshot_json,
+        SELECT j.id, j.status, COALESCE(n.body_json->>'summary', '') AS summary, j.payload_json, j.agent_snapshot_json,
                a.id AS attempt_id, a.session_id
         FROM jobs j
         LEFT JOIN LATERAL (
@@ -453,6 +460,13 @@ export async function prepareHubResumeContext(
           WHERE job_id = j.id
           ORDER BY attempt_no DESC LIMIT 1
         ) a ON true
+        LEFT JOIN LATERAL (
+          SELECT body_json FROM canvas_nodes
+          WHERE canvas_id = j.canvas_id
+            AND job_id = j.id
+            AND node_type IN ('job', 'intent', 'report')
+          ORDER BY created_at DESC, id DESC LIMIT 1
+        ) n ON true
         WHERE j.canvas_id = ${input.canvasId}
           AND j.type = 'hub_reason'
           AND j.status = 'succeeded'

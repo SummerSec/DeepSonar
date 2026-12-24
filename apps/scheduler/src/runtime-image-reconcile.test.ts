@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { reconcileRuntimeImagesOnNodes } from "./runtime-image-reconcile.js";
+import { loadNeededRuntimeImageRefs, reconcileRuntimeImagesOnNodes } from "./runtime-image-reconcile.js";
 import { resetRuntimeImagePullTask } from "./runtime-images.js";
 
 const DIGEST = `sha256:${"a".repeat(64)}`;
@@ -114,4 +114,42 @@ test("production reconcile defaults to the worker registry used by dispatch", as
   const source = await readFile(new URL("./runtime-image-reconcile.ts", import.meta.url), "utf8");
   assert.match(source, /import \{ listWorkerNodes \} from "\.\/domains\/worker-nodes\/registry\.js"/);
   assert.match(source, /\(input\.listWorkers \?\? listWorkerNodes\)\(\)/);
+});
+
+test("loadNeededRuntimeImageRefs never queries deleted selected_version_id and merges latest + job_frozen needs", async () => {
+  const observedSql: string[] = [];
+  const fakeDb = ((strings: TemplateStringsArray) => {
+    const query = strings.join("?");
+    observedSql.push(query);
+    if (query.includes("FROM runtime_images i")) {
+      return Promise.resolve([
+        {
+          image_key: "deepsonar-base",
+          version_id: "ver-latest",
+          image_ref: IMAGE_REF,
+          resolved_ref: IMAGE_REF,
+          digest: DIGEST,
+        },
+      ]);
+    }
+    if (query.includes("FROM jobs")) {
+      return Promise.resolve([
+        {
+          image_key: "deepsonar-base",
+          version_id: "ver-latest",
+          image_ref: IMAGE_REF,
+          digest: DIGEST,
+        },
+      ]);
+    }
+    return Promise.resolve([]);
+  }) as never;
+
+  const needs = await loadNeededRuntimeImageRefs(fakeDb);
+  assert.equal(observedSql.length, 2);
+  for (const query of observedSql) {
+    assert.doesNotMatch(query, /selected_version_id/i, "不得引用已删除的 project_runtime_images.selected_version_id 列");
+  }
+  assert.equal(needs.length, 1);
+  assert.deepEqual(needs[0]?.reasons, ["latest", "job_frozen"]);
 });
