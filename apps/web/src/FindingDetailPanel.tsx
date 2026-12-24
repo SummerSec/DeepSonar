@@ -577,7 +577,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                   </section>
                 )}
 
-                <FindingVulnologyPanel detail={detail} />
+                <FindingVulnologyPanel detail={detail} confirm={confirm} onNoteRecorded={() => { flash("已记录形式化验证管理员复核备注"); void reload(); }} />
                 <FindingControlCheckPanel detail={detail} />
                 <section className="mt-6" aria-label="验证追踪">
                   <div className="mb-4 flex flex-wrap items-center gap-2">
