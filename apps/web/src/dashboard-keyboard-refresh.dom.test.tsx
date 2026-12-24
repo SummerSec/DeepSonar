@@ -678,9 +678,10 @@ test("#1805 DashboardPage 发现结构展示 refuted/inconclusive/false_positive
     await act(async () => { inspectBtn.click(); });
     const drawer = doc.querySelector<HTMLElement>('[aria-label="风险发现速览"]');
     assert.ok(drawer, "点击速览必须打开风险发现速览抽屉");
+    assert.match(drawer.textContent ?? "", /中危/);
     assert.match(drawer.textContent ?? "", /已反驳/);
     assert.match(drawer.textContent ?? "", /拒绝误报/);
-    assert.doesNotMatch(drawer.textContent ?? "", /\b(refuted|rejected_fp)\b/);
+    assert.doesNotMatch(drawer.textContent ?? "", /\b(medium|refuted|rejected_fp)\b/);
     await act(async () => { drawer.querySelector<HTMLButtonElement>('[aria-label="关闭速览"]')?.click(); });
 
     // 点击「已排除」仅筛出 false_positive
@@ -697,15 +698,152 @@ test("#1805 DashboardPage 发现结构展示 refuted/inconclusive/false_positive
     assert.match(rowsAfterInc[0]!.textContent ?? "", /Inconclusive race candidate/);
     assert.match(rowsAfterInc[0]!.textContent ?? "", /无定论/);
 
-    // 点击「未分级」(severity=unset) 必须匹配 severity=null 的发现，并在再次点击时取消筛选
+    // 点击「未分级」(severity=unset) 必须匹配 severity=null 的发现，打开速览显示「未分级」而非「未评分」
     await act(async () => { pillByLabel("未分级")!.click(); });
     const rowsAfterUnset = [...doc.querySelectorAll<HTMLLIElement>(".ds-sb-qrow")];
     assert.equal(rowsAfterUnset.length, 1, "点击未分级必须匹配 severity=null 的发现");
     assert.match(rowsAfterUnset[0]!.textContent ?? "", /Unrated pending candidate/);
     assert.match(rowsAfterUnset[0]!.textContent ?? "", /未分级/);
+    await act(async () => { rowsAfterUnset[0]!.querySelector<HTMLButtonElement>(".ds-sb-qact")?.click(); });
+    const unsetDrawer = doc.querySelector<HTMLElement>('[aria-label="风险发现速览"]');
+    assert.ok(unsetDrawer);
+    assert.match(unsetDrawer.textContent ?? "", /未分级/);
+    assert.doesNotMatch(unsetDrawer.textContent ?? "", /未评分/);
+    await act(async () => { unsetDrawer.querySelector<HTMLButtonElement>('[aria-label="关闭速览"]')?.click(); });
 
     await act(async () => { pillByLabel("未分级")!.click(); });
     assert.equal(doc.querySelectorAll<HTMLLIElement>(".ds-sb-qrow").length, findingsList.length, "再次点击激活图例必须收回筛选");
+  } finally {
+    await act(async () => root.unmount());
+    Object.assign(api, origApi);
+    env.restore();
+  }
+});
+
+test("#1805 超过默认 500 条加载窗口时，点击图例显示已加载 0 / N 条提示而非全局无记录", async () => {
+  const env = installDom();
+  const origApi = { ...api };
+  const doc = env.dom.window.document;
+  const host = doc.createElement("div");
+  doc.body.appendChild(host);
+  const { createRoot } = await import("react-dom/client");
+  const { MemoryRouter } = await import("react-router-dom");
+  const { AuthProvider } = await import("./auth");
+  const { DashboardPage } = await import("./pages/DashboardPage");
+
+  // 模拟服务端共 501 条记录：最早 1 条为未分级+已反驳（落在最近 500 条加载窗口之外），窗口内均为中危待验证
+  const overview501: DashboardOverview = {
+    generated_at: "2026-12-24T06:38:00.000Z",
+    calendar_timezone: "Asia/Shanghai",
+    totals: { projects: 1, tasks: 1, jobs: 1, findings: 501 },
+    distributions: {
+      projects: [{ key: "active", count: 1 }],
+      tasks: [{ key: "completed", count: 1 }],
+      jobs: [{ key: "succeeded", count: 1 }],
+      findings: [
+        { key: "pending", count: 500 },
+        { key: "refuted", count: 1 },
+      ],
+    },
+    periods: {
+      today: { new_tasks: 0, completed_tasks: 0, new_findings: 0 },
+      last_7d: { new_tasks: 1, completed_tasks: 1, new_findings: 501 },
+    },
+    trend_7d: [{ date: "2026-12-24", new_tasks: 1, completed_tasks: 1, new_findings: 501 }],
+    active_projects: [],
+    recent_activity: [],
+  };
+  const project: Project = { id: "proj-1", name: "pay-gateway", description: "支付网关", status: "active", created_at: "2026-12-24T06:00:00.000Z" };
+  const job = makeJob(1, { status: "succeeded" });
+  Object.assign(api, {
+    authStatus: async () => ({
+      auth_required: false,
+      has_users: true,
+      bootstrap_available: false,
+      default_admin_credentials_active: false,
+      session_ttl_days: 7,
+    }),
+    authMe: async () => ({
+      auth_required: false,
+      authenticated: true,
+      user: null,
+      actor: { type: "internal", name: "tester", role: "admin", scopes: ["admin"] },
+    }),
+    dashboardOverview: async () => overview501,
+    dashboardOps: async () => ({
+      generated_at: "2026-12-24T06:38:00.000Z",
+      calendar_timezone: "Asia/Shanghai",
+      query_planes: { snapshot: "current", throughput: "history" },
+      totals: overview501.totals,
+      findings: {
+        severity: [
+          { key: "medium", count: 500 },
+          { key: "unset", count: 1 },
+        ],
+        disposition: [{ key: "open", count: 501 }],
+        verify_status: [
+          { key: "pending", count: 500 },
+          { key: "refuted", count: 1 },
+        ],
+        open_high_risk: { total: 0, truncated: false, items: [] },
+        coverage: { projects_with_findings: 1, projects: 1, tasks_with_findings: 1, tasks: 1 },
+      },
+      jobs: {
+        statuses: [{ key: "succeeded", count: 1 }],
+        throughput: { window: "last_7d", timezone: "Asia/Shanghai", finished: 1, succeeded: 1, failed: 0, cancelled: 0, success_rate: 1 },
+        duration: { count: 1, avg_ms: 1200, p50_ms: 1200, p95_ms: 1200 },
+        by_role: [],
+        concurrency: { active: 0, waiting_human: 0, global_cap: 8, utilization: 0 },
+        failure_reasons: [],
+      },
+    }),
+    dashboardUsage: async () => ({
+      generated_at: "2026-12-24T06:38:00.000Z",
+      calendar_timezone: "Asia/Shanghai",
+      period: "week" as const,
+      range: { start: "2026-12-18", end: "2026-12-24", days: ["2026-12-24"] },
+      totals: { requests: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, settled: 0, unknown: 0, not_reported: 0 },
+      workloads: {
+        main: { requests: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, settled: 0, unknown: 0, not_reported: 0 },
+        observational_memory: { requests: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, settled: 0, unknown: 0, not_reported: 0 },
+      },
+      series: [],
+      projects: [],
+      tasks: [],
+      models: [],
+      unconfirmed_models: [],
+    }),
+    projects: async () => [project],
+    jobs: async () => [job],
+    findings: async () => [
+      makeFinding({ id: "f-in-window", title: "Window medium finding", severity: "medium", verify_status: "pending", disposition: "open" }),
+    ],
+  });
+
+  const root = createRoot(host);
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          MemoryRouter,
+          { initialEntries: ["/"] },
+          createElement(AuthProvider, null, createElement(DashboardPage)),
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 80));
+    });
+    const card = doc.querySelector<HTMLElement>('article[aria-label="发现结构"]');
+    assert.ok(card);
+    const pillByLabel = (label: string) =>
+      [...card.querySelectorAll<HTMLButtonElement>(".ds-sb-sbar-pill")].find(
+        (btn) => btn.querySelector("span")?.textContent === label,
+      );
+    assert.ok(pillByLabel("未分级"));
+    await act(async () => { pillByLabel("未分级")!.click(); });
+    assert.match(doc.body.textContent ?? "", /已加载 0 \/ 1 条发现/);
+
+    await act(async () => { pillByLabel("已反驳")!.click(); });
+    assert.match(doc.body.textContent ?? "", /已加载 0 \/ 1 条发现/);
   } finally {
     await act(async () => root.unmount());
     Object.assign(api, origApi);

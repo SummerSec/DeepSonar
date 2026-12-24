@@ -6,11 +6,13 @@ import type { DashboardOpsHighRiskItem, FindingSummary, JobSummary } from "../..
 import { formatDurationMs } from "../../dashboard-overview";
 import {
   FINDING_DISPOSITION_LABELS,
+  FINDING_SEVERITY_LABELS,
   FINDING_VERIFY_LABELS,
   normalizeFindingDispositionKey,
+  normalizeFindingSeverityKey,
   normalizeFindingVerifyKey,
 } from "../../finding-verification";
-import { SeverityBadge, StatusBadge, relativeTime } from "../../ui";
+import { StatusBadge, relativeTime } from "../../ui";
 import { ActionButton, MotionDrawerShell, SemanticChip, type SemanticTone } from "../interactions/ActionPrimitives";
 
 export type InspectedFinding = {
@@ -32,6 +34,15 @@ export type InspectedFinding = {
 export type DashboardInspectedItem =
   | { kind: "finding"; item: InspectedFinding }
   | { kind: "job"; item: JobSummary };
+
+const SEVERITY_TONE: Record<string, SemanticTone> = {
+  critical: "danger",
+  high: "danger",
+  medium: "warn",
+  low: "neutral",
+  info: "neutral",
+  unset: "neutral",
+};
 
 const VERIFY_TONE: Record<string, SemanticTone> = {
   confirmed: "success",
@@ -93,6 +104,11 @@ export function DashboardSignalDrawer({
 
   if (inspected.kind === "finding") {
     const f = inspected.item;
+    const severityKey = normalizeFindingSeverityKey(f.severity);
+    const severityMeta = {
+      label: FINDING_SEVERITY_LABELS[severityKey] ?? (f.severity || FINDING_SEVERITY_LABELS.unset),
+      tone: SEVERITY_TONE[severityKey] ?? ("neutral" as SemanticTone),
+    };
     const verifyKey = normalizeFindingVerifyKey(f.verify_status);
     const verifyMeta = {
       label: FINDING_VERIFY_LABELS[verifyKey] ?? f.verify_status,
@@ -106,7 +122,7 @@ export function DashboardSignalDrawer({
         <header className="flex items-start justify-between gap-3 border-b border-[var(--line)] px-5 py-4">
           <div className="min-w-0 space-y-2">
             <div className="flex flex-wrap items-center gap-1.5">
-              <SeverityBadge severity={f.severity} />
+              <SemanticChip tone={severityMeta.tone} compact value={severityMeta.label} />
               <SemanticChip tone={verifyMeta.tone} compact value={verifyMeta.label} />
               {dispositionKey && (
                 <SemanticChip

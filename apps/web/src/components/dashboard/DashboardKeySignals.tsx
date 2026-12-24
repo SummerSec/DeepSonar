@@ -261,6 +261,24 @@ export function DashboardKeySignals({
     return rankedFindings;
   }, [rankedFindings, sliceFilter]);
 
+  const selectedFindingSliceTotal = useMemo(() => {
+    if (!sliceFilter) return null;
+    const target = sliceFilter.key.trim().toLowerCase();
+    if (sliceFilter.group === "severity") {
+      return (ops?.findings.severity ?? [])
+        .filter((item) => normalizeFindingSeverityKey(item.key) === target)
+        .reduce((sum, item) => sum + item.count, 0);
+    }
+    if (sliceFilter.group === "findings") {
+      return (ops?.findings.verify_status ?? [])
+        .filter((item) => normalizeFindingVerifyKey(item.key) === target)
+        .reduce((sum, item) => sum + item.count, 0);
+    }
+    return null;
+  }, [ops?.findings.severity, ops?.findings.verify_status, sliceFilter]);
+  const hasOutsideWindowFindings =
+    selectedFindingSliceTotal !== null && selectedFindingSliceTotal > visibleFindings.length;
+
   const notableJobs = useMemo(() => {
     const filtered = sliceFilter?.group === "jobs"
       ? sliceFilter.key === "failed"
@@ -553,6 +571,14 @@ export function DashboardKeySignals({
               <PanelLink to="/findings">全部发现</PanelLink>
             </div>
           )}
+          {hasOutsideWindowFindings && visibleFindings.length > 0 && (
+            <div className="ds-sb-alert-bar is-warn" role="status">
+              <span className="font-mono text-[12px]">
+                已加载 {visibleFindings.length} / {selectedFindingSliceTotal} 条（仅筛选最近已加载窗口）
+              </span>
+              <PanelLink to="/findings">全部发现</PanelLink>
+            </div>
+          )}
           {stableFindings.ordered.length > 0 ? (
             <ul
               className="ds-sb-qlist"
@@ -622,8 +648,20 @@ export function DashboardKeySignals({
             </ul>
           ) : (
             <EmptyState
-              title={sliceFilter ? "当前筛选下 0 条发现" : "暂无高危未闭环发现"}
-              hint={sliceFilter ? "清除筛选后显示全部发现。" : "任务产出高危发现后会按严重度排在此处。"}
+              title={
+                hasOutsideWindowFindings
+                  ? `已加载 0 / ${selectedFindingSliceTotal} 条发现`
+                  : sliceFilter
+                    ? "当前筛选下 0 条发现"
+                    : "暂无高危未闭环发现"
+              }
+              hint={
+                hasOutsideWindowFindings
+                  ? "仪表盘仅加载最近 500 条发现，该分类记录位于当前窗口外；可前往「发现」页查看全部，或清除筛选。"
+                  : sliceFilter
+                    ? "清除筛选后显示全部发现。"
+                    : "任务产出高危发现后会按严重度排在此处。"
+              }
             />
           )}
       </SignalTabPanel>
