@@ -732,7 +732,7 @@ if (!testDatabaseUrl) {
           patch: {
             expected_revision: null,
             goal: "验证平台停机闭环",
-            completion: { mode: "all_tasks", description: "验证收口", required_outputs: [] },
+            completion: { mode: "all_tasks", description: "验证平台停机闭环收口条件", required_outputs: [] },
             budget: { max_tasks: 1, max_rounds: 1, max_no_progress_rounds: 1, max_parallel_tasks: 1 },
           },
         });
