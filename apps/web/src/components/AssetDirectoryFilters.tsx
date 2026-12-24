@@ -130,16 +130,17 @@ export function AssetDirectoryFilters({ value, onChange, counts, result, labelOp
         <div className="filter-control">
           <span>精确标签筛选</span>
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-            <select
-              aria-label="标签键"
+            <SearchableSelect
+              label="标签键"
+              placeholder="选择标签键"
+              searchable={false}
+              options={BUSINESS_LABEL_KEYS.map((key) => ({ value: key, label: BUSINESS_LABEL_TITLES[key] ?? key }))}
               value={customLabelKey}
-              onChange={(event) => setCustomLabelKey(event.target.value as typeof BUSINESS_LABEL_KEYS[number])}
-              className="min-h-10 rounded-lg px-2 text-[13px]"
-            >
-              {BUSINESS_LABEL_KEYS.map((key) => (
-                <option key={key} value={key}>{BUSINESS_LABEL_TITLES[key] ?? key}</option>
-              ))}
-            </select>
+              onChange={(selected) => {
+                const matched = BUSINESS_LABEL_KEYS.find((k) => k === selected);
+                if (matched) setCustomLabelKey(matched);
+              }}
+            />
             <input
               aria-label="精确标签值"
               maxLength={200}
