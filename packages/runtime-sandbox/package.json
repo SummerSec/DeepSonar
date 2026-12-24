@@ -25,6 +25,10 @@
     ".": {
       "types": "./src/index.ts",
       "default": "./dist/index.js"
+    },
+    "./safe-error-log": {
+      "types": "./src/safe-error-log.ts",
+      "default": "./dist/safe-error-log.js"
     }
   }
 }

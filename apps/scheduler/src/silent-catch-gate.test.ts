@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import ts from "typescript";
 import { repoRootFromModuleUrl } from "./file-size-gate.js";
 import {
@@ -210,4 +212,19 @@ test("safe-error-log redacts credentials, tokens, headers, URL auth, query secre
   assert.match(captured[0]!, /\[test-scope\] cleanup failed:/);
   assert.ok(!captured[0]!.includes("sk-secret12345678"));
   assert.ok(!captured[0]!.includes("172.18.0.5"));
+});
+
+test("safe-error-log 子路径导入不触发 runtime-sandbox 主入口副作用（零 stderr 警告）", async () => {
+  const { stdout, stderr } = await promisify(execFile)(
+    process.execPath,
+    [
+      "--import",
+      "tsx",
+      "-e",
+      "import('./src/safe-error-log.js').then((m) => process.stdout.write(typeof m.warnSwallowedError));",
+    ],
+    { cwd: path.join(ROOT, "apps/scheduler") },
+  );
+  assert.equal(stdout, "function");
+  assert.equal(stderr.trim(), "", `importing safe-error-log must not emit stderr warnings: ${stderr}`);
 });

@@ -10,13 +10,6 @@ export {
   isStdinClosedBeforeWriteError,
 } from "./runtime-host.js";
 export type { RuntimeProcessObservation, RuntimeProcessDiagnostic, RuntimeCleanupDiagnostic, RuntimeKillCaller } from "./runtime-process-diagnostic.js";
-export {
-  isErrnoCode,
-  redactErrorMessageForLog,
-  summarizeErrorForLog,
-  warnSwallowedError,
-  type RedactedErrorSummary,
-} from "./safe-error-log.js";
 
 export interface TrafficAuditProvisionConfig {
   enabled: boolean;
