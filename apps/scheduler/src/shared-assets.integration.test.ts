@@ -99,7 +99,14 @@ if (!testDatabaseUrl) {
           assert.equal(page.json().items[0].version_id, parentTarget.json().version_id);
           return page.json().items[0].classification;
         };
-        assert.deepEqual(await read(), { project_id: projectId, platform_enabled: false, revision: 0 });
+        assert.deepEqual(await read(), {
+          project_id: projectId,
+          platform_enabled: false,
+          retention_enabled: false,
+          retention_days: null,
+          retention_action: "archive",
+          revision: 0,
+        });
         const original = await projectFile();
         assert.equal(original.pending, false);
         for (const [index, enabled] of [true, false, true].entries()) {

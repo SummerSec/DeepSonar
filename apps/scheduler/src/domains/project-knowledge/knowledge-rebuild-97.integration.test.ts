@@ -278,6 +278,7 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
       "project_automation_rules",
     ]);
     assert.deepEqual(preview.plan.newTables, [
+      "shared_asset_usages",
       "project_knowledge_human_reviews",
       "project_goal_rounds",
       "project_goal_revisions",
