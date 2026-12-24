@@ -12,6 +12,7 @@ if (!testDatabaseUrl) {
 } else {
   test("GET /dashboard/ops returns P1/P2 server aggregates from live tables", async () => {
     process.env.DATABASE_URL = testDatabaseUrl;
+    process.env.DEEPSONAR_AUTH_REQUIRED = "false";
     const [{ default: Fastify }, { default: websocket }, { migrate, sql }, { registerRoutes }] = await Promise.all([
       import("fastify"),
       import("@fastify/websocket"),
@@ -28,21 +29,27 @@ if (!testDatabaseUrl) {
     const canvasId = randomUUID();
     const jobId = randomUUID();
     const findingId = randomUUID();
+    const nowMs = Date.now();
+    const canvasAt = new Date(nowMs - 15 * 60_000).toISOString();
+    const jobCreatedAt = new Date(nowMs - 10 * 60_000).toISOString();
+    const jobStartedAt = new Date(nowMs - 9 * 60_000).toISOString();
+    const jobFinishedAt = new Date(nowMs - 5 * 60_000).toISOString();
+    const findingAt = new Date(nowMs - 4 * 60_000).toISOString();
     try {
       await sql`INSERT INTO projects (id, name, status) VALUES (${projectId}, 'ops project', 'active')`;
       await sql`INSERT INTO canvases (id, project_id, title, target_json, created_at)
-        VALUES (${canvasId}, ${projectId}, 'ops task', ${sql.json({})}, ${"2026-08-19T01:00:00.000Z"})`;
+        VALUES (${canvasId}, ${projectId}, 'ops task', ${sql.json({})}, ${canvasAt})`;
       await sql`
         INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, created_at, started_at, finished_at)
         VALUES (
           ${jobId}, ${projectId}, ${canvasId}, 'audit', 'succeeded', ${sql.json({})},
-          ${"2026-08-19T01:05:00.000Z"}, ${"2026-08-19T01:06:00.000Z"}, ${"2026-08-19T01:16:00.000Z"}
+          ${jobCreatedAt}, ${jobStartedAt}, ${jobFinishedAt}
         )`;
       await sql`
         INSERT INTO findings (id, project_id, job_id, fingerprint, title, severity, disposition, verify_status, created_at)
         VALUES (
           ${findingId}, ${projectId}, ${jobId}, ${`fp-${canvasId}`}, 'ops finding',
-          'critical', 'open', 'pending', ${"2026-08-19T01:10:00.000Z"}
+          'critical', 'open', 'pending', ${findingAt}
         )`;
 
       const response = await app.inject({ method: "GET", url: "/dashboard/ops" });
@@ -63,6 +70,7 @@ if (!testDatabaseUrl) {
       await sql`DELETE FROM canvases WHERE project_id = ${projectId}`;
       await deleteProjectsLeavingAuditShells(sql, [projectId]);
       await app.close();
+      await sql.end({ timeout: 5 });
     }
   });
 }

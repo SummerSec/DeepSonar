@@ -1,6 +1,6 @@
 # DeepSonar 三大 100× 性能与可靠性架构优化提案
 
-> 状态：**部分落地（`v0.9.0` 已合入首轮 6 项工程 PR，其余 Phase 2 项与生产/模型验证待续）**。本提案已在 `v0.9.0` 落地 Phase 0 止血及核心 Phase 1/2 工程切片（PR `#1791` 目标 B 首批、`#1795` 目标 A 数据面与 Schema 101、`#1794` 目标 C 结构守卫、`#1793` `Closes #1790` 跨任务复用、`#1796` 目标 A 控制面、`#1797` 目标 B Phase 2 原语与镜像分层）；现行实现与权威边界见 [DESIGN.md](../DESIGN.md) 与 [架构总索引](architecture/README.md)。
+> 状态：**部分落地（`v0.9.0` 已合入首轮 6 项工程 PR，`v0.9.1` 续落 4 项目标 C 扫雷与门禁清库 PR，其余 Phase 2 项与生产/模型验证待续）**。本提案已在 `v0.9.0` 落地 Phase 0 止血及核心 Phase 1/2 工程切片（PR `#1791` 目标 B 首批、`#1795` 目标 A 数据面与 Schema 101、`#1794` 目标 C 结构守卫、`#1793` `Closes #1790` 跨任务复用、`#1796` 目标 A 控制面、`#1797` 目标 B Phase 2 原语与镜像分层），并在 `v0.9.1` 续落目标 C 质量防线清库（PR `#1803` `#1800` 热修与双层全仓 SQL 门禁、`#1802` 高风险 SQL 路径真 PG 覆盖与 `db-types`/`json-record` 收敛、`#1804` 生产空 `catch` 清理/AST 守卫与前端零 `.json() as` 响应校验及异步竞态防护、`#1801` `ci-test-hook` 豁免清单清零）；现行实现与权威边界见 [DESIGN.md](../DESIGN.md) 与 [架构总索引](architecture/README.md)。
 > 同步日期：2026-12-24
 >
 > **核对基线**：初版代码与本地微基准核对于 `origin/main` `d82252036`（2026-12-23 核对，数据库基线见 [`schema-version.ts`](../apps/scheduler/src/schema-version.ts)，当时 `SCHEMA_VERSION = 100`）；Issue `#1790`（新建标准任务跨任务历史复用失效）根因已逐条对照 `origin/main` `0420f436a`（`v0.8.14`）核实确认；目标 B 首批实现已提交 PR `#1791`（`perf/sandbox-startup-acceleration`）；线上运行采样来自一套受限单机部署的只读观测（Windows 11 + Docker Desktop WSL2，6 vCPU / 7.76 GiB RAM 限额，运行 `v0.8.13`）；历史缺陷来自本仓全部 **598 条 GitHub Issue** 与 **4,120 条 Git 提交**（3,288 条非 merge 提交）。

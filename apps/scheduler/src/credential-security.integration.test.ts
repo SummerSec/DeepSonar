@@ -206,7 +206,8 @@ if (!testDatabaseUrl) {
       assert.equal(detail.statusCode, 200, detail.payload);
       assertNoSecretMaterial(detail.payload);
       const detailBody = json(detail);
-      assert.equal(detailBody.impact.role_configs.count, 1);
+      // #690 已移除 RoleConfig-Credential 绑定，impact.role_configs.count 恒为 0。
+      assert.equal(detailBody.impact.role_configs.count, 0);
       assert.equal(detailBody.impact.jobs.pending_unclaimed.count, 1);
       assert.equal(detailBody.impact.jobs.active_frozen.count, 1);
       assert.equal(detailBody.impact.jobs.terminal_historical.count, 1);
@@ -214,19 +215,21 @@ if (!testDatabaseUrl) {
       const impact = await request("GET", `/credentials/${credentialId}/impact`);
       assert.equal(impact.statusCode, 200, impact.payload);
       assertNoSecretMaterial(impact.payload);
-      assert.equal(json(impact).role_configs.count, 1);
+      assert.equal(json(impact).role_configs.count, 0);
 
       const compatibilityRejected = await request("GET", `/credentials/${credentialId}/compatibility?agent_cli=unknown-cli`);
       assert.equal(compatibilityRejected.statusCode, 400, compatibilityRejected.payload);
       assertNoSecretMaterial(compatibilityRejected.payload);
 
       globalThis.fetch = (async (input) => {
-        assert.equal(String(input), "http://127.0.0.1/v1/models");
-        return new Response(JSON.stringify({ data: [{ id: "model-a" }] }), { status: 200 });
+        // #748：凭据已有模型目录（model-a）时，连接测试优先探测推理路径；
+        // provider=openai 且未指定 wire_api 时默认走 openai-responses（/v1/responses）。
+        assert.equal(String(input), "http://127.0.0.1/v1/responses");
+        return new Response(JSON.stringify({ id: "resp-test", output: [] }), { status: 200 });
       }) as typeof fetch;
       const testSuccess = await request("POST", `/credentials/${credentialId}/test`, {});
       assert.equal(testSuccess.statusCode, 200, testSuccess.payload);
-      assert.equal(json(testSuccess).ok, true);
+      assert.equal(json(testSuccess).ok, true, testSuccess.payload);
       assertNoSecretMaterial(testSuccess.payload);
       const [healthy] = await sql<{ health_status: string; model_catalog_json: unknown }[]>`
         SELECT health_status, model_catalog_json FROM credentials WHERE id = ${credentialId}`;
@@ -554,7 +557,7 @@ if (!testDatabaseUrl) {
         WHERE c.id = ${legacyId}
         GROUP BY c.provider`;
       assert.equal(legacyAfter?.provider, "openai");
-      assert.equal(legacyAfter?.binding_count, 1);
+      assert.equal(legacyAfter?.binding_count, 0);
       const auditAfterRepair = await request("GET", "/audit-logs");
       assertNoLegacyProvider(auditAfterRepair.payload);
 

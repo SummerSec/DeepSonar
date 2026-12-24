@@ -80,9 +80,10 @@ if (!testDatabaseUrl) {
                (${ownRoleConfigId}, ${roleId}, ${ownProjectId}, 'claude-code', 'claude-sonnet-4-5'),
                (${otherRoleConfigId}, ${roleId}, ${otherProjectId}, 'claude-code', 'claude-sonnet-4-5')`;
       // 策略迁移后列中可能残留旧项目镜像/模型；清扫必须物理清空，而不是只在投影层隐藏。
+      // runtime_image_key 受 runtime_images(image_key) 外键约束，使用种子官方镜像键模拟历史残留。
       await sql`
         UPDATE role_configs
-        SET runtime_image_key = 'legacy-project-image', model = 'legacy-project-model'
+        SET runtime_image_key = 'deepsonar-chrome-audit', model = 'legacy-project-model'
         WHERE id = ${ownRoleConfigId}`;
       const { scrubIgnoredProjectRoleConfigIdentity } = await import("./domains/role-runtime-snapshot/application.js");
       const scrubbed = await scrubIgnoredProjectRoleConfigIdentity(sql, ownProjectId);
@@ -193,8 +194,13 @@ if (!testDatabaseUrl) {
       const [roleAfterDeniedMutation] = await sql`SELECT description FROM agent_roles WHERE id = ${roleId}`;
       assert.equal(roleAfterDeniedMutation.description, "before");
 
-      const rejectedImagePut = await inject("PUT", `/projects/${ownProjectId}/role-configs/${roleId}`, {
+      // #757：项目 RoleConfig 不再接受 agent_cli / model，必须被 schema 严格拒绝。
+      const rejectedCliPut = await inject("PUT", `/projects/${ownProjectId}/role-configs/${roleId}`, {
         agent_cli: "pi",
+      });
+      assert.equal(rejectedCliPut.statusCode, 400, rejectedCliPut.payload);
+
+      const rejectedImagePut = await inject("PUT", `/projects/${ownProjectId}/role-configs/${roleId}`, {
         runtime_image_key: "deepsonar-chrome-audit",
       });
       assert.equal(rejectedImagePut.statusCode, 400, rejectedImagePut.payload);
@@ -210,7 +216,7 @@ if (!testDatabaseUrl) {
       assert.match(JSON.parse(rejectedImagePatch.payload).error, /不接受 runtime_image_key/);
 
       const ownPut = await inject("PUT", `/projects/${ownProjectId}/role-configs/${roleId}`, {
-        agent_cli: "pi",
+        instructions_markdown: "project scoped instructions",
       });
       assert.equal(ownPut.statusCode, 200, ownPut.payload);
       const ownPutView = JSON.parse(ownPut.payload);
