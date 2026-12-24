@@ -518,6 +518,91 @@ if (!testDatabaseUrl) {
           [[1, null, undefined], [2, 1, "openapi"]]);
       });
 
+      await t.test("#1807 关闭策略和预览均不归档，归档恢复保留各版本原件及报告、知识和技能目录引用", async () => {
+        const auth = { authorization: headers.authorization };
+        const directory = `/projects/${projectId}/shared-assets`;
+        const original = Buffer.from("共享的第一版\n");
+        const current = Buffer.from([0, 13, 10, 255]);
+        const uploadFile = async (key: string) => {
+          const response = await app.inject({ method: "POST", url: directory, headers: { ...headers, "x-asset-key": key }, payload: original });
+          assert.equal(response.statusCode, 201, response.payload);
+          return response.json();
+        };
+        const asset = await uploadFile("retention/history.txt");
+        const cited = await uploadFile("retention/cited.txt");
+        assert.equal(asset.content_sha256, cited.content_sha256);
+        const updated = await app.inject({ method: "POST", url: `/shared-assets/${asset.id}/versions`,
+          headers: { ...auth, "content-type": "application/octet-stream", "x-expected-version": "1" }, payload: current });
+        assert.equal(updated.statusCode, 200, updated.payload);
+        await sql`UPDATE shared_asset_versions SET created_at = now() - interval '90 days' WHERE asset_id IN (${asset.id}, ${cited.id})`;
+        const reportId = randomUUID();
+        await sql`INSERT INTO task_reports (id, canvas_id, project_id, version, status, input_uri, input_sha256)
+          VALUES (${reportId}, ${canvasId}, ${projectId}, 1, 'succeeded', 'retention.json', ${cited.content_sha256})`;
+        await sql`INSERT INTO report_asset_citations (task_report_id, section, version_id, scope_type, version, filename, content_sha256, bytes, position)
+          VALUES (${reportId}, 'summary', ${cited.version_id}, 'project', 1, 'cited.txt', ${cited.content_sha256}, ${original.length}, 0)`;
+
+        // 这两个对象没有资产版本。仅按共享资产版本判断孤立对象会误删它们。
+        const { writeKnowledgeBlob, registerKnowledgeBlob, readKnowledgeBlob } = await import("./domains/project-knowledge/blobs.js");
+        const memory = { title: "保留的记录" };
+        const catalog = [{ name: "retained" }];
+        const knowledgeBlob = await writeKnowledgeBlob(sql, memory);
+        const catalogBlob = await writeKnowledgeBlob(sql, catalog);
+        for (const object of [knowledgeBlob, catalogBlob]) await registerKnowledgeBlob(sql, object.hash, object.bytes);
+        const itemId = randomUUID();
+        await sql`INSERT INTO project_knowledge_items (id, project_id, kind, logical_key, title)
+          VALUES (${itemId}, ${projectId}, 'memory', 'retention', ${memory.title})`;
+        await sql`INSERT INTO project_knowledge_versions (project_id, item_id, version, content_sha256, created_by_type, created_by, sources_json, governance_hash)
+          VALUES (${projectId}, ${itemId}, 1, ${knowledgeBlob.hash}, 'human', 'fixture', '[]', ${knowledgeBlob.hash})`;
+        await sql`INSERT INTO skill_sources (name, repo_url, catalog_snapshot_hash) VALUES ('retention', 'http://127.0.0.1/catalog', ${catalogBlob.hash})`;
+        await sql`UPDATE shared_asset_blobs SET created_at = now() - interval '90 days'
+          WHERE content_sha256 IN (${knowledgeBlob.hash}, ${catalogBlob.hash})`;
+        const assertStatus = async (expected: "active" | "archived") => {
+          const rows = await sql`SELECT id, status, archived_at FROM shared_assets WHERE id IN (${asset.id}, ${cited.id})`;
+          assert.deepEqual(Object.fromEntries(rows.map(row => [row.id, row.status])), { [asset.id]: expected, [cited.id]: "active" });
+          for (const row of rows) assert.equal(row.archived_at !== null, row.status === "archived");
+        };
+        const sweep = (dry_run?: boolean) => app.inject({ method: "POST", url: `${directory}/retention/sweep`, headers: auth, payload: { dry_run } });
+        assert.deepEqual(await sharedModule.runSharedAssetRetentionCleanupPass(), { projectsScanned: 0, archivedCount: 0 });
+        const disabled = await sweep(false);
+        assert.equal(disabled.statusCode, 409);
+        assert.equal(disabled.json().error, "asset_retention_disabled");
+        await assertStatus("active");
+        const policy = await app.inject({ method: "PATCH", url: `${directory}/policy`, headers: auth,
+          payload: { retention_enabled: true, retention_days: 30 } });
+        assert.equal(policy.statusCode, 200, policy.payload);
+        const preview = await sweep();
+        assert.equal(preview.statusCode, 200, preview.payload);
+        assert.equal(preview.json().dry_run, true);
+        assert.equal(preview.json().archived_count, 0);
+        assert.equal(preview.json().protected_counts.cited_by_report, 1);
+        assert.deepEqual(preview.json().candidates.map((item: { asset_id: string }) => item.asset_id), [asset.id]);
+        await assertStatus("active");
+
+        const applied = await sweep(false);
+        assert.equal(applied.statusCode, 200, applied.payload);
+        assert.equal(applied.json().archived_count, 1);
+        assert.deepEqual(await sharedModule.runSharedAssetRetentionCleanupPass(), { projectsScanned: 1, archivedCount: 0 });
+        await assertStatus("archived");
+        const restored = await app.inject({ method: "POST", url: `/shared-assets/${asset.id}/restore`, headers: auth });
+        assert.equal(restored.statusCode, 200, restored.payload);
+        await assertStatus("active");
+        const download = await app.inject({ method: "GET", url: `/shared-assets/${asset.id}/content`, headers: auth });
+        assert.equal(download.statusCode, 200, download.payload);
+        assert.equal(download.headers["x-shared-asset-version-id"], updated.json().version_id);
+        assert.deepEqual(download.rawPayload, current);
+        const [old] = await sql`SELECT b.blob_uri FROM shared_asset_versions v JOIN shared_asset_blobs b USING (content_sha256)
+          JOIN report_asset_citations c USING (content_sha256)
+          WHERE v.id=${asset.version_id} AND c.task_report_id=${reportId} AND c.version_id=${cited.version_id}`;
+        assert.deepEqual(await sharedModule.readSharedAssetBlob(String(old.blob_uri)), original);
+        const [refs] = await sql`SELECT k.content_sha256, s.catalog_snapshot_hash FROM project_knowledge_versions k, skill_sources s
+          WHERE k.item_id=${itemId} AND s.name='retention'`;
+        assert.deepEqual(await readKnowledgeBlob(sql, String(refs.content_sha256)), memory);
+        assert.deepEqual(await readKnowledgeBlob(sql, String(refs.catalog_snapshot_hash)), catalog);
+        const actions = await sql`SELECT action FROM audit_logs WHERE resource_id=${asset.id}
+          AND action IN ('shared_asset.retention.archive','shared_asset.restore') ORDER BY id`;
+        assert.deepEqual(actions.map(row => row.action), ["shared_asset.retention.archive", "shared_asset.restore"]);
+      });
+
       await sql`DELETE FROM findings WHERE id=${findingId}`;
       assert.equal((await sql`SELECT count(*)::int AS count FROM shared_assets WHERE finding_id=${findingId}`)[0].count, 0);
       assert.equal((await sql`SELECT count(*)::int AS count FROM shared_asset_versions WHERE id=${findingVersionId}`)[0].count, 0);
