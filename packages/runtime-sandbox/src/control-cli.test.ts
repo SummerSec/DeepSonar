@@ -279,7 +279,121 @@ test("deepsonar-ctl 对 5xx/传输超时严禁自动重放 POST，并永不泄�
       env: { DEEPSONAR_API_BASE_URL: server.baseUrl, DEEPSONAR_CONTROL_TOKEN_FILE: "/tmp/forged-token" },
     });
     assert.equal(badCred.exitCode, 1);
+    assert.match(badCred.stderr, /error=token_read_failed/);
     assert.match(badCred.stderr, /PRIVATE_CREDENTIAL_REJECTED/);
+  } finally {
+    await server.close();
+  }
+});
+
+test("deepsonar-ctl 最小化固定错误诊断与通用凭据模式脱敏：绝不回显原始异常自由文本或第三方凭据", async () => {
+  const { runControlCli } = await loadControlCliModule();
+  const token = "active-control-token-xyz-123";
+  const tokenFile = "/workspace/.deepsonar-credentials-11111111-1111-4111-8111-111111111111/control-token";
+  const server = await startMockControlServer((_req, _body, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({
+      ok: true,
+      idempotency_key: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      max_tokens: 4096,
+      type: "object",
+      leaked_header: "Authorization: Bearer foreign_bearer_12345",
+      leaked_basic: "Authorization: Basic dXNlcjpwYXNz",
+      leaked_cookie: "Cookie: sid=foreign_cookie_678; csrf=foreign_csrf_901",
+      leaked_kv: 'api_key=foreign_key_999 password="foreign_pass_111" secret=foreign_sec_222',
+      leaked_pem: "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSi\n-----END PRIVATE KEY-----",
+      leaked_active: token,
+    }));
+  });
+
+  try {
+    const baseDeps = {
+      env: { DEEPSONAR_API_BASE_URL: server.baseUrl, DEEPSONAR_CONTROL_TOKEN_FILE: tokenFile },
+      readToken: () => token,
+    };
+
+    // 1. 响应体脱敏：除当前控制 token 外，第三方 Bearer/Basic/Cookie/密钥键值/PEM 私钥均被脱敏且保持合法 JSON
+    const res = await runControlCli(["capabilities"], baseDeps);
+    assert.equal(res.exitCode, 0);
+    const parsedOut = JSON.parse(res.stdout) as Record<string, unknown>;
+    assert.equal(parsedOut.ok, true);
+    assert.equal(parsedOut.max_tokens, 4096);
+    assert.equal(parsedOut.type, "object");
+    for (const secretText of [
+      token,
+      "foreign_bearer_12345",
+      "dXNlcjpwYXNz",
+      "foreign_cookie_678",
+      "foreign_csrf_901",
+      "foreign_key_999",
+      "foreign_pass_111",
+      "foreign_sec_222",
+      "MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSi",
+    ]) {
+      assert.ok(!res.stdout.includes(secretText), `响应输出未脱敏: ${secretText}`);
+    }
+
+    // 2. 合成异常自由文本严禁进入 stdout/stderr，统一映射为固定可信诊断码
+    const tokenErr = await runControlCli(["capabilities"], {
+      env: baseDeps.env,
+      readToken: () => { throw new Error("EACCES /root/vault raw_token_read_free_text_leak_1"); },
+    });
+    assert.equal(tokenErr.exitCode, 1);
+    assert.match(tokenErr.stderr, /error=token_read_failed/);
+    assert.doesNotMatch(tokenErr.stdout + tokenErr.stderr, /raw_token_read_free_text_leak_1|EACCES|\/root\/vault/);
+
+    const urlErr = await runControlCli(["capabilities"], {
+      env: { DEEPSONAR_API_BASE_URL: "not-a-url://raw_url_free_text_leak_2", DEEPSONAR_CONTROL_TOKEN_FILE: tokenFile },
+      readToken: () => token,
+    });
+    assert.equal(urlErr.exitCode, 1);
+    assert.match(urlErr.stderr, /error=invalid_base_url/);
+    assert.doesNotMatch(urlErr.stdout + urlErr.stderr, /raw_url_free_text_leak_2/);
+
+    const fileErr = await runControlCli(["op", "emit_fact", "--file", "/secret/path/raw_path_leak_3.json"], {
+      ...baseDeps,
+      readFile: () => { throw new Error("ENOENT: /secret/path/raw_path_leak_3.json raw_fs_err_leak_3"); },
+    });
+    assert.equal(fileErr.exitCode, 1);
+    assert.match(fileErr.stderr, /error=payload_read_failed/);
+    assert.doesNotMatch(fileErr.stdout + fileErr.stderr, /raw_path_leak_3|raw_fs_err_leak_3|ENOENT/);
+
+    const jsonErr = await runControlCli(["op", "emit_fact", "--json", '{"secret":"raw_json_snippet_leak_4"'], baseDeps);
+    assert.equal(jsonErr.exitCode, 1);
+    assert.match(jsonErr.stderr, /error=invalid_json_input/);
+    assert.doesNotMatch(jsonErr.stdout + jsonErr.stderr, /raw_json_snippet_leak_4/);
+
+    const argErr = await runControlCli(["op", "emit_fact", "--unknown-flag-raw_arg_leak_5"], baseDeps);
+    assert.equal(argErr.exitCode, 1);
+    assert.match(argErr.stderr, /error=invalid_arguments/);
+    assert.doesNotMatch(argErr.stdout + argErr.stderr, /raw_arg_leak_5/);
+
+    const transportErr = await runControlCli(["op", "emit_fact", "--json", '{"title":"ok"}'], {
+      ...baseDeps,
+      fetch: async () => { throw new Error("ECONNRESET internal-host.local raw_transport_free_text_leak_6"); },
+    });
+    assert.equal(transportErr.exitCode, 3);
+    const transportJson = JSON.parse(transportErr.stderr) as { error: string; diagnostic_code: string; detail?: string };
+    assert.equal(transportJson.error, "control_api_transport_error");
+    assert.equal(transportJson.diagnostic_code, "transport_error");
+    assert.equal(transportJson.detail, undefined);
+    assert.doesNotMatch(transportErr.stdout + transportErr.stderr, /raw_transport_free_text_leak_6|internal-host\.local/);
+
+    const timeoutErr = await runControlCli(["op", "emit_fact", "--json", '{"title":"ok"}'], {
+      ...baseDeps,
+      fetch: async () => {
+        const err = new Error("aborted raw_timeout_leak_7");
+        err.name = "TimeoutError";
+        throw err;
+      },
+    });
+    assert.equal(timeoutErr.exitCode, 3);
+    const timeoutJson = JSON.parse(timeoutErr.stderr) as { diagnostic_code: string };
+    assert.equal(timeoutJson.diagnostic_code, "transport_timeout");
+    assert.doesNotMatch(timeoutErr.stdout + timeoutErr.stderr, /raw_timeout_leak_7/);
+
+    assert.doesNotMatch(DEEPSONAR_CONTROL_CLI_SOURCE, /unexpected_failure:\s*\$\{/);
+    assert.match(DEEPSONAR_CONTROL_CLI_SOURCE, /error=unexpected_cli_error/);
   } finally {
     await server.close();
   }

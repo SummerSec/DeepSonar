@@ -23,7 +23,7 @@ export function prependControlCliPath(command: string, env: Record<string, strin
 /**
  * 平台注入的零摩擦受治理控制面客户端（deepsonar-ctl）：
  * - 仅调用当前 Job 冻结注入的 HTTP Control API（DEEPSONAR_API_BASE_URL），绝不绕过或增加第二通道；
- * - 在本进程内存中通过受审计的 readPrivateCredential 读取 DEEPSONAR_CONTROL_TOKEN_FILE，永不打印或传参泄露 token；
+ * - 在本进程内存中通过受审计的 readPrivateCredential 读取 DEEPSONAR_CONTROL_TOKEN_FILE，采用最小化固定错误码输出并对当前令牌与常见凭据模式脱敏（不直接回显原始异常文本或堆栈）；
  * - 自动生成规范 UUID Idempotency-Key，支持显式 --idempotency-key 用于原样传输恢复；
  * - 仅对 mark_job_done 设置 X-DeepSonar-Proposal-Revision（默认 0，支持 --revision <n>）；
  * - 严禁对 5xx/超时/未知效果自动重放 POST，失败时输出原 idempotency_key 与只读 receipt 查询命令。
@@ -41,6 +41,28 @@ const MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MIN_TIMEOUT_MS = 1_000;
 const MAX_TIMEOUT_MS = 120_000;
+const REDACTED = '[REDACTED]';
+
+const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu;
+const QUOTED_JSON_CRED_RE =
+  /((?:\\\\?["'])([A-Za-z0-9_-]*(?:api[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|id[-_]?token|session[-_]?token|csrf[-_]?token|client[-_]?secret|private[-_]?key|secret[-_]?key|password|passwd|secret|credential|authorization|cookie))(?:\\\\?["'])\\s*:\\s*(?:\\\\?["']))([^"'\\\\]*)(?=\\\\?["'])/giu;
+const QUOTED_ASSIGN_CRED_RE =
+  /((?:api[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|id[-_]?token|session[-_]?token|csrf[-_]?token|client[-_]?secret|private[-_]?key|secret[-_]?key|password|passwd|secret|credential|authorization|cookie)\\s*(?:=|:)\\s*\\\\?["'])([^"'\\\\]*)(?=\\\\?["'])/giu;
+const AUTH_HEADER_CRED_RE =
+  /((?:^|[^A-Za-z0-9_-])authorization\\s*[:=]\\s*(?:(?:Bearer|Basic|Token|Digest|ApiKey)\\s+)?)([^\\s"'\\\\,;}\\])<>\`&]+)/giu;
+const COOKIE_HEADER_CRED_RE =
+  /((?:^|[^A-Za-z0-9_-])(?:set-)?cookie\\s*[:=]\\s*)([^\\r\\n"'\\\\}\\])<>]+)/giu;
+const UNQUOTED_ASSIGN_CRED_RE =
+  /((?:^|[^A-Za-z0-9_-])(?:[A-Za-z0-9_-]*(?:api[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|id[-_]?token|session[-_]?token|csrf[-_]?token|client[-_]?secret|private[-_]?key|secret[-_]?key|password|passwd|secret|credential))\\s*[:=]\\s*(?:(?:Bearer|Basic)\\s+)?)([^\\s"'\\\\,;}\\])<>\`&]+)/giu;
+const STANDALONE_BEARER_RE = /(\\bBearer\\s+)([A-Za-z0-9._~+/=-]{8,})/giu;
+const TRIVIAL_VALUE_RE = /^(?:true|false|null|undefined|none|n\\/a|ok|yes|no|string|object|boolean|number|integer|array)$/iu;
+
+class ControlCliError extends Error {
+  constructor(code) {
+    super(code);
+    this.code = code;
+  }
+}
 
 const USAGE = [
   'Usage: deepsonar-ctl <command> [options]',
@@ -49,78 +71,131 @@ const USAGE = [
   '  op <operationId> [--json <json>|--file <path>|--stdin] [--idempotency-key <uuid>] [--revision <n>] [--timeout-ms <ms>]',
   '                                                  POST /operations/<operationId> (default payload: {})',
   '  receipt <operationId> <receiptKey>              GET /operations/<operationId>?receipt_key=<uuid>',
-  'Notes: Reads token in-process from DEEPSONAR_CONTROL_TOKEN_FILE; never prints token; never auto-replays POST.',
+  'Notes: Reads token in-process from DEEPSONAR_CONTROL_TOKEN_FILE; emits minimal error codes and redacts known token/common credential patterns; never auto-replays POST.',
 ].join('\\n') + '\\n';
 
-function redactSecret(text, secret) {
-  if (!secret || typeof text !== 'string') return String(text ?? '');
-  return text.split(secret).join('[REDACTED]');
+function isRedactedOrTrivial(value) {
+  const trimmed = String(value ?? '').trim();
+  return !trimmed
+    || trimmed === REDACTED
+    || trimmed.startsWith('[REDACTED')
+    || trimmed.startsWith('[已保存密钥')
+    || trimmed.startsWith('[Excluded')
+    || TRIVIAL_VALUE_RE.test(trimmed);
+}
+
+/** 对已知当前令牌与常见凭据模式执行就地脱敏，不回显底层异常原文。 */
+function redactOutputText(text, secret) {
+  let out = typeof text === 'string' ? text : String(text ?? '');
+  if (secret) {
+    out = out.split(secret).join(REDACTED);
+  }
+  out = out.replace(PEM_PRIVATE_KEY_RE, REDACTED);
+  out = out.replace(QUOTED_JSON_CRED_RE, (full, prefix, _key, rawVal) => {
+    if (isRedactedOrTrivial(rawVal)) return full;
+    return \`\${prefix}\${REDACTED}\`;
+  });
+  out = out.replace(QUOTED_ASSIGN_CRED_RE, (full, prefix, rawVal) => {
+    if (isRedactedOrTrivial(rawVal)) return full;
+    return \`\${prefix}\${REDACTED}\`;
+  });
+  out = out.replace(AUTH_HEADER_CRED_RE, (full, prefix, rawVal) => {
+    if (isRedactedOrTrivial(rawVal)) return full;
+    return \`\${prefix}\${REDACTED}\`;
+  });
+  out = out.replace(COOKIE_HEADER_CRED_RE, (full, prefix, rawVal) => {
+    const trimmed = rawVal.trim();
+    if (isRedactedOrTrivial(trimmed) || /^\\d{1,4}$/u.test(trimmed)) return full;
+    return \`\${prefix}\${REDACTED}\`;
+  });
+  out = out.replace(UNQUOTED_ASSIGN_CRED_RE, (full, prefix, rawVal) => {
+    if (isRedactedOrTrivial(rawVal)) return full;
+    return \`\${prefix}\${REDACTED}\`;
+  });
+  out = out.replace(STANDALONE_BEARER_RE, (full, prefix, rawVal) => {
+    if (isRedactedOrTrivial(rawVal)) return full;
+    if (!/[0-9._~+/=-]|[A-Z].*[a-z]|[a-z].*[A-Z]/u.test(rawVal)) return full;
+    return \`\${prefix}\${REDACTED}\`;
+  });
+  return out;
+}
+
+function sanitizeDiagnosticField(value, secret) {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = redactOutputText(value, secret).replace(/[\\u0000-\\u001f\\u007f\\s]+/gu, '_').slice(0, 120);
+  return cleaned || undefined;
 }
 
 function validateBaseUrl(raw) {
   const trimmed = String(raw ?? '').trim().replace(/\\/+$/u, '');
-  if (!trimmed) throw new Error('DEEPSONAR_API_BASE_URL is missing');
+  if (!trimmed) throw new ControlCliError('invalid_base_url');
   let parsed;
   try {
     parsed = new URL(trimmed);
-  } catch (error) {
-    throw new Error(\`DEEPSONAR_API_BASE_URL is invalid: \${error instanceof Error ? error.message : 'parse_error'}\`);
+  } catch {
+    throw new ControlCliError('invalid_base_url');
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('DEEPSONAR_API_BASE_URL must use http or https');
+    throw new ControlCliError('invalid_base_url');
   }
   if (parsed.username || parsed.password || parsed.search || parsed.hash) {
-    throw new Error('DEEPSONAR_API_BASE_URL must not contain credentials, query, or hash');
+    throw new ControlCliError('invalid_base_url');
   }
   if (!/\\/control\\/v1\\/jobs\\/[^/]+$/u.test(parsed.pathname)) {
-    throw new Error('DEEPSONAR_API_BASE_URL must point to /control/v1/jobs/:jobId');
+    throw new ControlCliError('invalid_base_url');
   }
   return trimmed;
 }
 
 function validateOperationId(value) {
   const op = String(value ?? '').trim();
-  if (!OP_ID_RE.test(op)) throw new Error(\`invalid operationId: \${op || '(empty)'}\`);
+  if (!OP_ID_RE.test(op)) throw new ControlCliError('invalid_operation_id');
   return op;
 }
 
-function validateUuid(value, label) {
+function validateUuid(value) {
   const id = String(value ?? '').trim();
-  if (!UUID_RE.test(id)) throw new Error(\`invalid \${label}: must be a canonical UUID\`);
+  if (!UUID_RE.test(id)) throw new ControlCliError('invalid_uuid');
   return id;
 }
 
 function parseTimeoutMs(raw) {
   if (raw === undefined) return DEFAULT_TIMEOUT_MS;
   const text = String(raw).trim();
-  if (!NON_NEG_INT_RE.test(text)) throw new Error('invalid --timeout-ms: must be a positive integer');
+  if (!NON_NEG_INT_RE.test(text)) throw new ControlCliError('invalid_timeout_ms');
   const num = Number(text);
   if (!Number.isSafeInteger(num) || num < MIN_TIMEOUT_MS || num > MAX_TIMEOUT_MS) {
-    throw new Error(\`invalid --timeout-ms: must be between \${MIN_TIMEOUT_MS} and \${MAX_TIMEOUT_MS}\`);
+    throw new ControlCliError('invalid_timeout_ms');
   }
   return num;
 }
 
-function readBoundedStdin(readStdinFn) {
-  const raw = readStdinFn ? readStdinFn() : readFileSync(0, 'utf8');
+function readBoundedInput(reader) {
+  let raw;
+  try {
+    raw = reader();
+  } catch {
+    throw new ControlCliError('payload_read_failed');
+  }
+  if (typeof raw !== 'string') throw new ControlCliError('payload_read_failed');
   if (Buffer.byteLength(raw, 'utf8') > MAX_PAYLOAD_BYTES) {
-    throw new Error('payload exceeds 4 MiB limit');
+    throw new ControlCliError('payload_too_large');
   }
   return raw;
 }
 
-function parseJsonObject(raw, sourceLabel) {
+function parseJsonObject(raw) {
   if (Buffer.byteLength(raw, 'utf8') > MAX_PAYLOAD_BYTES) {
-    throw new Error(\`\${sourceLabel} exceeds 4 MiB limit\`);
+    throw new ControlCliError('payload_too_large');
   }
   let parsed;
   try {
     parsed = JSON.parse(raw);
-  } catch (error) {
-    throw new Error(\`invalid JSON in \${sourceLabel}: \${error instanceof Error ? error.message : 'parse_error'}\`);
+  } catch {
+    throw new ControlCliError('invalid_json_input');
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(\`\${sourceLabel} must be a JSON object\`);
+    throw new ControlCliError('invalid_json_object');
   }
   return parsed;
 }
@@ -138,10 +213,10 @@ function parseArgs(argv) {
       if (arg === '--compact') view = 'compact';
       else if (arg === '--full') view = 'full';
       else if (arg === '--timeout-ms') {
-        if (i + 1 >= rest.length) throw new Error('--timeout-ms requires a value');
+        if (i + 1 >= rest.length) throw new ControlCliError('invalid_timeout_ms');
         timeoutMs = parseTimeoutMs(rest[++i]);
       } else {
-        throw new Error(\`unknown argument for capabilities: \${arg}\`);
+        throw new ControlCliError('invalid_arguments');
       }
     }
     return { kind: 'capabilities', view, timeoutMs };
@@ -152,17 +227,17 @@ function parseArgs(argv) {
     for (let i = 0; i < rest.length; i += 1) {
       const arg = rest[i];
       if (arg === '--timeout-ms') {
-        if (i + 1 >= rest.length) throw new Error('--timeout-ms requires a value');
+        if (i + 1 >= rest.length) throw new ControlCliError('invalid_timeout_ms');
         timeoutMs = parseTimeoutMs(rest[++i]);
       } else if (arg.startsWith('-')) {
-        throw new Error(\`unknown argument for schema: \${arg}\`);
+        throw new ControlCliError('invalid_arguments');
       } else if (!opId) {
         opId = validateOperationId(arg);
       } else {
-        throw new Error(\`unexpected extra argument for schema: \${arg}\`);
+        throw new ControlCliError('invalid_arguments');
       }
     }
-    if (!opId) throw new Error('schema requires <operationId>');
+    if (!opId) throw new ControlCliError('invalid_operation_id');
     return { kind: 'schema', operationId: opId, timeoutMs };
   }
   if (subcommand === 'receipt') {
@@ -171,19 +246,19 @@ function parseArgs(argv) {
     for (let i = 0; i < rest.length; i += 1) {
       const arg = rest[i];
       if (arg === '--timeout-ms') {
-        if (i + 1 >= rest.length) throw new Error('--timeout-ms requires a value');
+        if (i + 1 >= rest.length) throw new ControlCliError('invalid_timeout_ms');
         timeoutMs = parseTimeoutMs(rest[++i]);
       } else if (arg.startsWith('-')) {
-        throw new Error(\`unknown argument for receipt: \${arg}\`);
+        throw new ControlCliError('invalid_arguments');
       } else {
         positionals.push(arg);
       }
     }
-    if (positionals.length !== 2) throw new Error('receipt requires <operationId> <receiptKey>');
+    if (positionals.length !== 2) throw new ControlCliError('invalid_arguments');
     return {
       kind: 'receipt',
       operationId: validateOperationId(positionals[0]),
-      receiptKey: validateUuid(positionals[1], 'receiptKey'),
+      receiptKey: validateUuid(positionals[1]),
       timeoutMs,
     };
   }
@@ -198,39 +273,39 @@ function parseArgs(argv) {
     for (let i = 0; i < rest.length; i += 1) {
       const arg = rest[i];
       if (arg === '--json' || arg === '-d') {
-        if (i + 1 >= rest.length) throw new Error(\`\${arg} requires a JSON string\`);
+        if (i + 1 >= rest.length) throw new ControlCliError('invalid_arguments');
         jsonArg = rest[++i];
       } else if (arg === '--file' || arg === '-f') {
-        if (i + 1 >= rest.length) throw new Error(\`\${arg} requires a file path\`);
+        if (i + 1 >= rest.length) throw new ControlCliError('invalid_arguments');
         fileArg = rest[++i];
       } else if (arg === '--stdin') {
         useStdin = true;
       } else if (arg === '--idempotency-key' || arg === '-k') {
-        if (i + 1 >= rest.length) throw new Error(\`\${arg} requires a UUID\`);
-        idempotencyKey = validateUuid(rest[++i], '--idempotency-key');
+        if (i + 1 >= rest.length) throw new ControlCliError('invalid_uuid');
+        idempotencyKey = validateUuid(rest[++i]);
       } else if (arg === '--revision' || arg === '-r') {
-        if (i + 1 >= rest.length) throw new Error(\`\${arg} requires a non-negative integer\`);
+        if (i + 1 >= rest.length) throw new ControlCliError('invalid_revision');
         const rawRev = String(rest[++i]).trim();
         if (!NON_NEG_INT_RE.test(rawRev) || !Number.isSafeInteger(Number(rawRev))) {
-          throw new Error('invalid --revision: must be a non-negative integer');
+          throw new ControlCliError('invalid_revision');
         }
         revision = rawRev;
       } else if (arg === '--timeout-ms') {
-        if (i + 1 >= rest.length) throw new Error('--timeout-ms requires a value');
+        if (i + 1 >= rest.length) throw new ControlCliError('invalid_timeout_ms');
         timeoutMs = parseTimeoutMs(rest[++i]);
       } else if (arg.startsWith('-')) {
-        throw new Error(\`unknown argument for op: \${arg}\`);
+        throw new ControlCliError('invalid_arguments');
       } else if (!operationId) {
         operationId = validateOperationId(arg);
       } else {
-        throw new Error(\`unexpected extra argument for op: \${arg}\`);
+        throw new ControlCliError('invalid_arguments');
       }
     }
-    if (!operationId) throw new Error('op requires <operationId>');
+    if (!operationId) throw new ControlCliError('invalid_operation_id');
     const inputSources = [jsonArg !== undefined, fileArg !== undefined, useStdin].filter(Boolean).length;
-    if (inputSources > 1) throw new Error('specify at most one of --json, --file, or --stdin');
+    if (inputSources > 1) throw new ControlCliError('conflicting_payload_sources');
     if (revision !== undefined && operationId !== 'mark_job_done') {
-      throw new Error('--revision is only allowed for mark_job_done');
+      throw new ControlCliError('revision_not_allowed');
     }
     return {
       kind: 'op',
@@ -243,22 +318,22 @@ function parseArgs(argv) {
       timeoutMs,
     };
   }
-  throw new Error(\`unknown subcommand: \${subcommand}\`);
+  throw new ControlCliError('invalid_subcommand');
 }
 
-function summarizeRepair(bodyText) {
+function summarizeRepair(bodyText, secret) {
   try {
     const parsed = JSON.parse(bodyText);
     const repair = parsed && typeof parsed === 'object' ? parsed.repair : undefined;
     if (repair && typeof repair === 'object') {
       return {
-        category: typeof repair.category === 'string' ? repair.category : undefined,
-        code: typeof repair.code === 'string' ? repair.code : undefined,
-        nextAction: typeof repair.next_action === 'string' ? repair.next_action : undefined,
+        category: sanitizeDiagnosticField(repair.category, secret),
+        code: sanitizeDiagnosticField(repair.code, secret),
+        nextAction: sanitizeDiagnosticField(repair.next_action, secret),
       };
     }
   } catch {
-    // Non-JSON error bodies still surface verbatim on stdout.
+    // Non-JSON error bodies still surface redacted on stdout.
   }
   return null;
 }
@@ -285,7 +360,8 @@ export async function runControlCli(argv, deps = {}) {
   try {
     parsed = parseArgs(argv);
   } catch (error) {
-    err(\`[deepsonar-ctl] \${error instanceof Error ? error.message : String(error)}\\n\${USAGE}\`);
+    const code = error instanceof ControlCliError ? error.code : 'invalid_arguments';
+    err(\`[deepsonar-ctl] error=\${code}\\n\${USAGE}\`);
     return { exitCode: 1, stdout: stdout.join(''), stderr: stderr.join('') };
   }
 
@@ -295,14 +371,23 @@ export async function runControlCli(argv, deps = {}) {
   }
 
   let baseUrl;
-  let token;
   try {
     baseUrl = validateBaseUrl(env.DEEPSONAR_API_BASE_URL);
+  } catch (error) {
+    const code = error instanceof ControlCliError ? error.code : 'invalid_base_url';
+    err(\`[deepsonar-ctl] error=\${code}\\n\`);
+    return { exitCode: 1, stdout: stdout.join(''), stderr: stderr.join('') };
+  }
+
+  let token;
+  try {
     token = String(readToken(env.DEEPSONAR_CONTROL_TOKEN_FILE) ?? '').trim();
     if (!token) throw new Error('PRIVATE_CREDENTIAL_REJECTED');
   } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    err(\`[deepsonar-ctl] \${redactSecret(msg, token)}\\n\`);
+    const suffix = error instanceof Error && error.message === 'PRIVATE_CREDENTIAL_REJECTED'
+      ? ' reason=PRIVATE_CREDENTIAL_REJECTED'
+      : '';
+    err(\`[deepsonar-ctl] error=token_read_failed\${suffix}\\n\`);
     return { exitCode: 1, stdout: stdout.join(''), stderr: stderr.join('') };
   }
 
@@ -327,15 +412,15 @@ export async function runControlCli(argv, deps = {}) {
       url = \`\${baseUrl}/operations/\${encodeURIComponent(parsed.operationId)}\`;
       let payloadObj = {};
       if (parsed.jsonArg !== undefined) {
-        payloadObj = parseJsonObject(parsed.jsonArg, '--json');
+        payloadObj = parseJsonObject(parsed.jsonArg);
       } else if (parsed.fileArg !== undefined) {
-        payloadObj = parseJsonObject(readFile(parsed.fileArg), \`--file (\${parsed.fileArg})\`);
+        payloadObj = parseJsonObject(readBoundedInput(() => readFile(parsed.fileArg)));
       } else if (parsed.useStdin) {
-        payloadObj = parseJsonObject(readBoundedStdin(readStdin), '--stdin');
+        payloadObj = parseJsonObject(readBoundedInput(() => (readStdin ? readStdin() : readFileSync(0, 'utf8'))));
       }
       body = JSON.stringify(payloadObj);
       if (Buffer.byteLength(body, 'utf8') > MAX_PAYLOAD_BYTES) {
-        throw new Error('serialized JSON payload exceeds 4 MiB limit');
+        throw new ControlCliError('payload_too_large');
       }
       idempotencyKey = parsed.idempotencyKey ?? makeUuid();
       headers['content-type'] = 'application/json';
@@ -345,8 +430,8 @@ export async function runControlCli(argv, deps = {}) {
       }
     }
   } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    err(\`[deepsonar-ctl] \${redactSecret(msg, token)}\\n\`);
+    const code = error instanceof ControlCliError ? error.code : 'invalid_payload_input';
+    err(\`[deepsonar-ctl] error=\${code}\\n\`);
     return { exitCode: 1, stdout: stdout.join(''), stderr: stderr.join('') };
   }
 
@@ -359,13 +444,15 @@ export async function runControlCli(argv, deps = {}) {
       ...(body !== undefined ? { body } : {}),
       signal: AbortSignal.timeout(parsed.timeoutMs),
     });
-    responseText = redactSecret(await response.text(), token);
+    responseText = redactOutputText(await response.text(), token);
   } catch (error) {
-    const safeError = redactSecret(error instanceof Error ? error.message : String(error), token);
+    const diagnosticCode = error && typeof error === 'object' && (error.name === 'TimeoutError' || error.name === 'AbortError')
+      ? 'transport_timeout'
+      : 'transport_error';
     const transportInfo = {
       ok: false,
       error: 'control_api_transport_error',
-      detail: safeError,
+      diagnostic_code: diagnosticCode,
       ...(parsed.kind === 'op'
         ? {
             operation: parsed.operationId,
@@ -389,7 +476,7 @@ export async function runControlCli(argv, deps = {}) {
   }
 
   if (response.status >= 400 && response.status < 500) {
-    const repair = summarizeRepair(responseText);
+    const repair = summarizeRepair(responseText, token);
     const metaParts = [
       \`status=\${response.status}\`,
       ...(parsed.kind === 'op' ? [\`operation=\${parsed.operationId}\`, \`idempotency_key=\${idempotencyKey}\`] : []),
@@ -428,8 +515,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     (result) => {
       process.exitCode = result.exitCode;
     },
-    (error) => {
-      process.stderr.write(\`[deepsonar-ctl] unexpected_failure: \${error instanceof Error ? error.message : String(error)}\\n\`);
+    () => {
+      process.stderr.write('[deepsonar-ctl] error=unexpected_cli_error\\n');
       process.exitCode = 1;
     },
   );

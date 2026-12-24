@@ -5,6 +5,7 @@ import test from "node:test";
 import { config } from "../../config.js";
 import { clearJobEvidenceWritersForTests, JobEvidenceWriter, type JobEvidenceManifest } from "../../evidence.js";
 import {
+  evaluateHubResumeSourceSafety,
   extractAssistantTextExcerpt,
   extractCanvasRevisionFromJobPayload,
   extractHubResumeSourceJobId,
@@ -657,5 +658,148 @@ test("Pi 1.10.0 真实会话含 CRLF/空行/reasoning/toolCall/敏感赋值与�
   } finally {
     await wipe(hubR1);
     await wipe(hubR2);
+  }
+});
+
+test("Hub 自动续接与显式续接严格阻断未决外部效果、已取消/强停与权限撤回来源", async () => {
+  // 1. 纯安全门禁核验
+  assert.deepEqual(
+    evaluateHubResumeSourceSafety({ scope: "same_canvas_auto", sourceStatus: "succeeded" }),
+    { allowed: true },
+  );
+  assert.deepEqual(
+    evaluateHubResumeSourceSafety({ scope: "same_canvas_auto", sourceStatus: "succeeded", hasUnsettledEffects: true }),
+    { allowed: false, reason: "source_unsettled_effects" },
+  );
+  assert.deepEqual(
+    evaluateHubResumeSourceSafety({ scope: "same_canvas_auto", sourceStatus: "cancelled" }),
+    { allowed: false, reason: "source_hub_stopped_or_cancelled" },
+  );
+  assert.deepEqual(
+    evaluateHubResumeSourceSafety({ scope: "same_canvas_auto", sourceStatus: "succeeded", hasStoppedAttempt: true }),
+    { allowed: false, reason: "source_hub_stopped_or_cancelled" },
+  );
+  assert.deepEqual(
+    evaluateHubResumeSourceSafety({ scope: "same_canvas_auto", sourceStatus: "failed" }),
+    { allowed: false, reason: "source_hub_not_succeeded" },
+  );
+  assert.deepEqual(
+    evaluateHubResumeSourceSafety({ scope: "same_canvas_auto", sourceStatus: "succeeded", hasRevokedGrants: true }),
+    { allowed: false, reason: "source_permissions_revoked" },
+  );
+  assert.deepEqual(
+    evaluateHubResumeSourceSafety({
+      scope: "same_canvas_auto",
+      sourceStatus: "succeeded",
+      sourceSnapshot: { platform_tools: ["graph_query", "dispatch_task", "mark_job_done"] },
+      targetSnapshot: { platform_tools: ["graph_query", "mark_job_done"] },
+    }),
+    { allowed: false, reason: "source_permissions_revoked" },
+  );
+  assert.deepEqual(
+    evaluateHubResumeSourceSafety({
+      scope: "same_canvas_auto",
+      sourceStatus: "succeeded",
+      sourceSnapshot: { network_policy: { allow_egress: true } },
+      targetSnapshot: { network_policy: { allow_egress: false } },
+    }),
+    { allowed: false, reason: "source_permissions_revoked" },
+  );
+  assert.deepEqual(
+    evaluateHubResumeSourceSafety({ scope: "same_canvas_auto", sourceStatus: "succeeded", scopeInactive: true }),
+    { allowed: false, reason: "source_scope_inactive" },
+  );
+
+  // 2. prepareHubResumeContext 与 previewHubResumeForTarget 端到端阻断（确认 SQL 包含 job_attempt_effects / cancel_requested / revoke_reason 守卫）
+  const canvasId = "abababab-1111-4111-8111-111111111111";
+  const sourceHubId = "cdcdcdcd-1111-4111-8111-111111111111";
+  const nextHubId = "efefefef-1111-4111-8111-111111111111";
+  const capturedQueries: string[] = [];
+
+  const makeGuardedDb = (overrides: Record<string, unknown>) =>
+    ((strings: TemplateStringsArray) => {
+      const text = strings.join("?");
+      if (text.includes("FROM jobs j")) {
+        capturedQueries.push(text);
+        return Promise.resolve([{
+          id: sourceHubId,
+          status: "succeeded",
+          summary: "旧轮摘要",
+          payload_json: { runtime_evidence: { canvas_revision: "10" } },
+          agent_snapshot_json: { agent_cli: "pi", model: "claude-sonnet", platform_tools: ["graph_query", "dispatch_task"] },
+          attempt_id: "11111111-2222-4333-8444-555555555555",
+          session_id: "66666666-7777-4888-8999-000000000000",
+          has_unsettled_effects: false,
+          has_stopped_attempt: false,
+          has_revoked_grants: false,
+          scope_inactive: false,
+          ...overrides,
+        }]);
+      }
+      return Promise.resolve([]);
+    }) as never;
+
+  const targetSnapshot = {
+    agent_cli: "pi",
+    model: "claude-sonnet",
+    platform_tools: ["graph_query", "dispatch_task"],
+    agent_runtime: { adapter_version: "1.10.0" },
+  };
+
+  // 自动续接遇到 effect_pending/unknown、cancelled、cancel_requested、权限撤回、归档作用域时一律返回 null
+  for (const blockedCase of [
+    { name: "unsettled_effects", overrides: { has_unsettled_effects: true } },
+    { name: "cancelled_status", overrides: { status: "cancelled" } },
+    { name: "stopped_attempt", overrides: { has_stopped_attempt: true } },
+    { name: "revoked_grants", overrides: { has_revoked_grants: true } },
+    { name: "scope_inactive", overrides: { scope_inactive: true } },
+  ]) {
+    const autoResult = await prepareHubResumeContext(makeGuardedDb(blockedCase.overrides), {
+      jobId: nextHubId,
+      canvasId,
+      payloadJson: { trigger: { kind: "graph_progress" } },
+      snapshot: targetSnapshot,
+      managedSecrets: [],
+    });
+    assert.equal(autoResult, null, `${blockedCase.name} 下自动续接必须 fail closed 返回 null`);
+  }
+
+  // 权限收窄（目标快照移除 dispatch_task）同样阻断自动续接
+  const narrowedResult = await prepareHubResumeContext(makeGuardedDb({}), {
+    jobId: nextHubId,
+    canvasId,
+    payloadJson: { trigger: { kind: "graph_progress" } },
+    snapshot: { ...targetSnapshot, platform_tools: ["graph_query"] },
+    managedSecrets: [],
+  });
+  assert.equal(narrowedResult, null);
+
+  // 显式续接与预检对未决外部效果/撤权同样拒绝原生会话导入
+  const explicitBlocked = await prepareHubResumeContext(makeGuardedDb({ has_unsettled_effects: true }), {
+    jobId: nextHubId,
+    canvasId,
+    payloadJson: { trigger: { kind: "human_message", resume_from_job_id: sourceHubId } },
+    snapshot: targetSnapshot,
+    managedSecrets: [],
+  });
+  assert.ok(explicitBlocked);
+  assert.equal(explicitBlocked.status, "rejected");
+  assert.equal(explicitBlocked.reason, "source_unsettled_effects");
+  assert.equal(explicitBlocked.nativeSession, undefined);
+
+  const previewBlocked = await previewHubResumeForTarget(makeGuardedDb({ has_revoked_grants: true }), {
+    canvasId,
+    sourceJobId: sourceHubId,
+    targetSnapshot,
+  });
+  assert.equal(previewBlocked.status, "rejected");
+  assert.equal(previewBlocked.reason, "source_permissions_revoked");
+
+  assert.ok(capturedQueries.length > 0);
+  for (const sqlText of capturedQueries) {
+    assert.match(sqlText, /FROM job_attempt_effects/i);
+    assert.match(sqlText, /'effect_pending',\s*'unknown'/i);
+    assert.match(sqlText, /cancel_requested = true/i);
+    assert.match(sqlText, /revoke_reason/i);
   }
 });

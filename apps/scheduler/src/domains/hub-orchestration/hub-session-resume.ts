@@ -536,6 +536,54 @@ async function resolveNativeSessionFromSourceHub(input: {
   }
 }
 
+/** 判定目标快照相对来源快照是否发生权限收窄/撤回（例如平台工具被移除或出网权限被收回）。 */
+function hasRevokedSnapshotPermissions(sourceSnapshot: unknown, targetSnapshot: unknown): boolean {
+  const src = parsePayloadObject(sourceSnapshot);
+  const dst = parsePayloadObject(targetSnapshot);
+  if (Array.isArray(src.platform_tools) && Array.isArray(dst.platform_tools)) {
+    const dstTools = new Set(dst.platform_tools.map((tool) => String(tool)));
+    for (const tool of src.platform_tools) {
+      if (!dstTools.has(String(tool))) return true;
+    }
+  }
+  const srcNet = parsePayloadObject(src.network_policy);
+  const dstNet = parsePayloadObject(dst.network_policy);
+  if (srcNet.allow_egress === true && dstNet.allow_egress === false) {
+    return true;
+  }
+  return false;
+}
+
+/** 核验来源 Hub Job 是否满足停机、未决外部效果与权限撤回硬边界（fail closed）。 */
+export function evaluateHubResumeSourceSafety(input: {
+  scope: HubResumeScope;
+  sourceStatus: string;
+  hasUnsettledEffects?: boolean;
+  hasStoppedAttempt?: boolean;
+  hasRevokedGrants?: boolean;
+  scopeInactive?: boolean;
+  sourceSnapshot?: unknown;
+  targetSnapshot?: unknown;
+}): { allowed: true } | { allowed: false; reason: string } {
+  if (input.scopeInactive === true) {
+    return { allowed: false, reason: "source_scope_inactive" };
+  }
+  if (input.hasUnsettledEffects === true) {
+    return { allowed: false, reason: "source_unsettled_effects" };
+  }
+  if (input.hasRevokedGrants === true || hasRevokedSnapshotPermissions(input.sourceSnapshot, input.targetSnapshot)) {
+    return { allowed: false, reason: "source_permissions_revoked" };
+  }
+  const stoppedStatus = input.sourceStatus === "cancelled" || input.sourceStatus === "orphan";
+  if (stoppedStatus || input.hasStoppedAttempt === true) {
+    return { allowed: false, reason: "source_hub_stopped_or_cancelled" };
+  }
+  if (input.scope === "same_canvas_auto" && input.sourceStatus !== "succeeded") {
+    return { allowed: false, reason: "source_hub_not_succeeded" };
+  }
+  return { allowed: true };
+}
+
 /** Read-only preview of Hub resume mode at message creation time (used for 202 response & audit). */
 export async function previewHubResumeForTarget(
   db: typeof sql,
@@ -547,7 +595,38 @@ export async function previewHubResumeForTarget(
 ): Promise<HubResumePreview> {
   const [source] = await db`
     SELECT j.id, j.status, j.agent_snapshot_json,
-           a.id AS attempt_id, a.session_id
+           a.id AS attempt_id, a.session_id,
+           EXISTS (
+             SELECT 1 FROM job_attempt_effects e
+             WHERE e.job_id = j.id AND e.status IN ('effect_pending', 'unknown')
+           ) AS has_unsettled_effects,
+           EXISTS (
+             SELECT 1 FROM job_attempts a_stop
+             WHERE a_stop.job_id = j.id
+               AND (a_stop.cancel_requested = true OR a_stop.status IN ('cancelled', 'orphan', 'interrupted', 'unknown'))
+           ) AS has_stopped_attempt,
+           (
+             EXISTS (
+               SELECT 1 FROM job_tokens jt
+               WHERE jt.job_id = j.id
+                 AND jt.status = 'revoked'
+                 AND jt.revoke_reason IS NOT NULL
+                 AND jt.revoke_reason NOT IN ('job_succeeded', 'job_terminal', 'dispatcher_cleanup', 'dispatcher-human-wait-cleanup')
+             )
+             OR EXISTS (
+               SELECT 1 FROM job_capability_tokens jct
+               WHERE jct.job_id = j.id
+                 AND jct.revoked_at IS NOT NULL
+                 AND jct.revoke_reason IS NOT NULL
+                 AND jct.revoke_reason NOT IN ('job_succeeded', 'job_terminal', 'dispatcher_cleanup', 'dispatcher-human-wait-cleanup')
+             )
+           ) AS has_revoked_grants,
+           EXISTS (
+             SELECT 1 FROM canvases c
+             JOIN projects p ON p.id = c.project_id
+             WHERE c.id = j.canvas_id
+               AND (c.status <> 'active' OR c.archived_at IS NOT NULL OR p.status <> 'active' OR p.archived_at IS NOT NULL)
+           ) AS scope_inactive
     FROM jobs j
     LEFT JOIN LATERAL (
       SELECT id, session_id FROM job_attempts
@@ -562,6 +641,25 @@ export async function previewHubResumeForTarget(
       mode: "structured_excerpt",
       status: "rejected",
       reason: "source_hub_not_terminal",
+      scope: "selected_hub_only",
+    };
+  }
+  const safety = evaluateHubResumeSourceSafety({
+    scope: "selected_hub_only",
+    sourceStatus: String(source.status ?? ""),
+    hasUnsettledEffects: source.has_unsettled_effects === true,
+    hasStoppedAttempt: source.has_stopped_attempt === true,
+    hasRevokedGrants: source.has_revoked_grants === true,
+    scopeInactive: source.scope_inactive === true,
+    sourceSnapshot: source.agent_snapshot_json,
+    targetSnapshot: input.targetSnapshot,
+  });
+  if (!safety.allowed) {
+    return {
+      source_job_id: input.sourceJobId,
+      mode: "structured_excerpt",
+      status: "rejected",
+      reason: safety.reason,
       scope: "selected_hub_only",
     };
   }
@@ -596,7 +694,8 @@ export async function previewHubResumeForTarget(
  * Prepare Hub continuation context for a newly started hub_reason Job:
  * - Explicit `trigger.resume_from_job_id` → `scope="selected_hub_only"`
  * - Regular automatic same-canvas Hub rounds (`canvas_idle`/`graph_progress`/`verify_rework`/etc.)
- *   → `scope="same_canvas_auto"`, reusing the latest succeeded same-canvas Hub with matching CLI/model
+ *   → `scope="same_canvas_auto"`, reusing the latest terminal same-canvas Hub only when it succeeded
+ *   cleanly (no unsettled effects, no cancel/stop, no revoked permissions/grants) with matching CLI/model
  *   and injecting `sinceCanvasRevision` delta-query guidance.
  * Never mutates the historical Hub Job, Attempt, or Evidence; always creates a fresh execution identity.
  */
@@ -632,7 +731,38 @@ export async function prepareHubResumeContext(
   const [source] = explicitSourceJobId
     ? await db`
         SELECT j.id, j.status, COALESCE(n.body_json->>'summary', '') AS summary, j.payload_json, j.agent_snapshot_json,
-               a.id AS attempt_id, a.session_id
+               a.id AS attempt_id, a.session_id,
+               EXISTS (
+                 SELECT 1 FROM job_attempt_effects e
+                 WHERE e.job_id = j.id AND e.status IN ('effect_pending', 'unknown')
+               ) AS has_unsettled_effects,
+               EXISTS (
+                 SELECT 1 FROM job_attempts a_stop
+                 WHERE a_stop.job_id = j.id
+                   AND (a_stop.cancel_requested = true OR a_stop.status IN ('cancelled', 'orphan', 'interrupted', 'unknown'))
+               ) AS has_stopped_attempt,
+               (
+                 EXISTS (
+                   SELECT 1 FROM job_tokens jt
+                   WHERE jt.job_id = j.id
+                     AND jt.status = 'revoked'
+                     AND jt.revoke_reason IS NOT NULL
+                     AND jt.revoke_reason NOT IN ('job_succeeded', 'job_terminal', 'dispatcher_cleanup', 'dispatcher-human-wait-cleanup')
+                 )
+                 OR EXISTS (
+                   SELECT 1 FROM job_capability_tokens jct
+                   WHERE jct.job_id = j.id
+                     AND jct.revoked_at IS NOT NULL
+                     AND jct.revoke_reason IS NOT NULL
+                     AND jct.revoke_reason NOT IN ('job_succeeded', 'job_terminal', 'dispatcher_cleanup', 'dispatcher-human-wait-cleanup')
+                 )
+               ) AS has_revoked_grants,
+               EXISTS (
+                 SELECT 1 FROM canvases c
+                 JOIN projects p ON p.id = c.project_id
+                 WHERE c.id = j.canvas_id
+                   AND (c.status <> 'active' OR c.archived_at IS NOT NULL OR p.status <> 'active' OR p.archived_at IS NOT NULL)
+               ) AS scope_inactive
         FROM jobs j
         LEFT JOIN LATERAL (
           SELECT id, session_id FROM job_attempts
@@ -650,7 +780,38 @@ export async function prepareHubResumeContext(
         LIMIT 1`
     : await db`
         SELECT j.id, j.status, COALESCE(n.body_json->>'summary', '') AS summary, j.payload_json, j.agent_snapshot_json,
-               a.id AS attempt_id, a.session_id
+               a.id AS attempt_id, a.session_id,
+               EXISTS (
+                 SELECT 1 FROM job_attempt_effects e
+                 WHERE e.job_id = j.id AND e.status IN ('effect_pending', 'unknown')
+               ) AS has_unsettled_effects,
+               EXISTS (
+                 SELECT 1 FROM job_attempts a_stop
+                 WHERE a_stop.job_id = j.id
+                   AND (a_stop.cancel_requested = true OR a_stop.status IN ('cancelled', 'orphan', 'interrupted', 'unknown'))
+               ) AS has_stopped_attempt,
+               (
+                 EXISTS (
+                   SELECT 1 FROM job_tokens jt
+                   WHERE jt.job_id = j.id
+                     AND jt.status = 'revoked'
+                     AND jt.revoke_reason IS NOT NULL
+                     AND jt.revoke_reason NOT IN ('job_succeeded', 'job_terminal', 'dispatcher_cleanup', 'dispatcher-human-wait-cleanup')
+                 )
+                 OR EXISTS (
+                   SELECT 1 FROM job_capability_tokens jct
+                   WHERE jct.job_id = j.id
+                     AND jct.revoked_at IS NOT NULL
+                     AND jct.revoke_reason IS NOT NULL
+                     AND jct.revoke_reason NOT IN ('job_succeeded', 'job_terminal', 'dispatcher_cleanup', 'dispatcher-human-wait-cleanup')
+                 )
+               ) AS has_revoked_grants,
+               EXISTS (
+                 SELECT 1 FROM canvases c
+                 JOIN projects p ON p.id = c.project_id
+                 WHERE c.id = j.canvas_id
+                   AND (c.status <> 'active' OR c.archived_at IS NOT NULL OR p.status <> 'active' OR p.archived_at IS NOT NULL)
+               ) AS scope_inactive
         FROM jobs j
         LEFT JOIN LATERAL (
           SELECT id, session_id FROM job_attempts
@@ -666,7 +827,7 @@ export async function prepareHubResumeContext(
         ) n ON true
         WHERE j.canvas_id = ${input.canvasId}
           AND j.type = 'hub_reason'
-          AND j.status = 'succeeded'
+          AND j.status IN ('succeeded', 'failed', 'timeout', 'cancelled', 'orphan')
           AND j.id <> ${input.jobId}
         ORDER BY j.finished_at DESC NULLS LAST, j.created_at DESC, j.id DESC
         LIMIT 1`;
@@ -685,6 +846,29 @@ export async function prepareHubResumeContext(
   }
 
   const sourceJobId = String(source.id);
+  const safety = evaluateHubResumeSourceSafety({
+    scope,
+    sourceStatus: String(source.status ?? ""),
+    hasUnsettledEffects: source.has_unsettled_effects === true,
+    hasStoppedAttempt: source.has_stopped_attempt === true,
+    hasRevokedGrants: source.has_revoked_grants === true,
+    scopeInactive: source.scope_inactive === true,
+    sourceSnapshot: source.agent_snapshot_json,
+    targetSnapshot: input.snapshot,
+  });
+  if (!safety.allowed) {
+    inc("deepsonar_hub_resume_total", { scope, mode: "skipped", status: "rejected", reason: safety.reason });
+    if (autoResume) return null;
+    return {
+      sourceJobId,
+      mode: "structured_excerpt",
+      status: "rejected",
+      reason: safety.reason,
+      scope,
+      sinceCanvasRevision: null,
+      continuationInput: `[Scheduler Hub continuation: source Hub ${sourceJobId.slice(0, 8)} blocked by safety boundary (${safety.reason}); running with current canvas state only]`,
+    };
+  }
   const sourceSnap = parsePayloadObject(source.agent_snapshot_json) as {
     agent_cli?: string;
     model?: string | null;
