@@ -5,6 +5,7 @@
  *   `review` 与 `test` 各自生成独立 `job_id` 且满足 `source_job_id !== originJobId`；
  * - 对单条 Finding 场景 100% 向后兼容原 `trigger.finding_id` / `trigger.missing_evidence` 字段结构。
  */
+import { asJsonRecord, readNonNegativeInt, readStringField } from "../../json-record.js";
 import { shouldEscalateUnclosedVerify, shouldWakeEvidenceHub } from "./policy.js";
 
 /** 单次 Hub 补证唤醒最多并发携带的待证 Finding 数量硬上限。 */
@@ -41,12 +42,6 @@ export interface WaitingEvidenceBatchEntry {
   summary: string;
 }
 
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
 /**
  * 从 FIFO 排序的 `waiting_evidence` 轮次中筛选最多 `K <= 5` 条可唤醒 Finding（按 finding_id 去重），
  * 完整复用既有 `shouldWakeEvidenceHub` 与 `shouldEscalateUnclosedVerify` 门禁。
@@ -63,12 +58,12 @@ export function selectWaitingEvidenceBatch(
     const findingId = String(row.finding_id ?? "").trim();
     if (!findingId || seenFindingIds.has(findingId)) continue;
 
-    const req = asRecord(row.requirements_json);
-    const snap = asRecord(row.evidence_snapshot_json);
+    const req = asJsonRecord(row.requirements_json);
+    const snap = asJsonRecord(row.evidence_snapshot_json);
     const ids = (key: string) =>
       Array.isArray(snap[key])
-        ? (snap[key] as Array<Record<string, unknown>>)
-            .map((item) => String(item.node_id ?? ""))
+        ? (snap[key] as unknown[])
+            .map((item) => String(asJsonRecord(item).node_id ?? ""))
             .filter(Boolean)
             .sort()
         : [];
@@ -78,20 +73,11 @@ export function selectWaitingEvidenceBatch(
     const reviewIds = ids("review");
     const testIds = ids("test");
     const never_verified = reviewIds.length === 0 && testIds.length === 0;
-    const hub_wake_attempts = Math.max(0, Number(req.hub_wake_attempts ?? 0) || 0);
+    const hub_wake_attempts = readNonNegativeInt(req.hub_wake_attempts, 0);
     const evidence_signature = JSON.stringify({ review: reviewIds, test: testIds, missing });
-    const hub_evidence_signature =
-      typeof req.hub_evidence_signature === "string" && req.hub_evidence_signature.length > 0
-        ? req.hub_evidence_signature
-        : null;
-    const gate_fingerprint =
-      typeof req.gate_fingerprint === "string" && req.gate_fingerprint.trim().length > 0
-        ? req.gate_fingerprint
-        : null;
-    const hub_gate_fingerprint =
-      typeof req.hub_gate_fingerprint === "string" && req.hub_gate_fingerprint.trim().length > 0
-        ? req.hub_gate_fingerprint
-        : null;
+    const hub_evidence_signature = readStringField(req, "hub_evidence_signature", { trim: false });
+    const gate_fingerprint = readStringField(req, "gate_fingerprint");
+    const hub_gate_fingerprint = readStringField(req, "hub_gate_fingerprint");
 
     const allowNeverVerifiedWake =
       never_verified && !shouldEscalateUnclosedVerify(hub_wake_attempts);
@@ -177,8 +163,9 @@ export function allowedVerifyTriggerFindingIds(
   }
   if (Array.isArray(trigger.batch_findings)) {
     for (const entry of trigger.batch_findings) {
-      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
-        add((entry as Record<string, unknown>).finding_id);
+      const record = asJsonRecord(entry);
+      if (record.finding_id !== undefined) {
+        add(record.finding_id);
       }
     }
   }
@@ -192,12 +179,10 @@ export function resolveVerifyFollowupMissingEvidence(
 ): string[] {
   if (trigger && Array.isArray(trigger.batch_findings)) {
     for (const entry of trigger.batch_findings) {
-      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
-        const record = entry as Record<string, unknown>;
-        if (record.finding_id === findingId && Array.isArray(record.missing_evidence)) {
-          const items = record.missing_evidence.map(String).filter(Boolean);
-          if (items.length > 0) return items;
-        }
+      const record = asJsonRecord(entry);
+      if (record.finding_id === findingId && Array.isArray(record.missing_evidence)) {
+        const items = record.missing_evidence.map(String).filter(Boolean);
+        if (items.length > 0) return items;
       }
     }
   }

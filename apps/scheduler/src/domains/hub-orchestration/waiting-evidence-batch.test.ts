@@ -187,3 +187,29 @@ test("A-V4: trigger preserves single-finding backward compatibility, caps allowe
   assert.match(sideEffects, /allowedVerifyTriggerFindingIds\(decisionTrigger\)\.has\(finding\.id\)/);
   assert.match(sideEffects, /if \(intent\.role !== "review" && intent\.role !== "test"\)/);
 });
+
+test("A-V4: selectWaitingEvidenceBatch safely ignores null or non-object evidence entries and non-finite wake counts", () => {
+  const malformed: WaitingEvidenceRawRow = {
+    id: "round-malformed",
+    finding_id: "00000000-0000-4000-8000-000000000099",
+    origin_job_id: "origin-99",
+    node_id: null,
+    requirements_json: {
+      eligibility: "waiting_evidence",
+      missing: ["independent_review"],
+      hub_wake_attempts: "not-a-number",
+    },
+    evidence_snapshot_json: {
+      review: [null, "bad-entry", { node_id: "rev-valid" }],
+      test: [undefined, 42],
+    },
+  };
+  const selected = selectWaitingEvidenceBatch([malformed]);
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0]!.hub_wake_attempts, 0);
+  assert.equal(selected[0]!.never_verified, false);
+  assert.equal(
+    selected[0]!.evidence_signature,
+    JSON.stringify({ review: ["rev-valid"], test: [], missing: ["independent_review"] }),
+  );
+});
