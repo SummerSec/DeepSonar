@@ -168,15 +168,14 @@ export function factFirstRecordsFromNodes(rows: readonly EvidenceNodeRow[]): Fac
   return rows.map((row) => {
     const body = (row.body_json ?? {}) as Record<string, unknown>;
     const verification = (body.verification ?? {}) as Record<string, unknown>;
+    const { deterministic_verification: rawDet, ...safeVerification } = verification;
+    const isPlatformVerifier = row.job_type === "platform_verifier" && verification.source_role === "platform_verifier";
     return {
-      ...verification,
-      node_id: String(row.id ?? ""),
-      finding_id: typeof verification.finding_id === "string" ? verification.finding_id : null,
-      job_id: (row.job_id as string | null) ?? null,
-      job_type: (row.job_type as string | null) ?? null,
-      job_status: String(row.job_status ?? ""),
-      source_job_id: (row.job_id as string | null) ?? null,
-      source_role: verification.source_role === "platform_verifier" && row.job_type === "platform_verifier" ? "platform_verifier" : ((row.job_type as string | null) ?? null),
+      ...safeVerification, ...(isPlatformVerifier && rawDet !== undefined ? { deterministic_verification: rawDet } : {}),
+      node_id: String(row.id ?? ""), finding_id: typeof verification.finding_id === "string" ? verification.finding_id : null,
+      job_id: (row.job_id as string | null) ?? null, job_type: (row.job_type as string | null) ?? null,
+      job_status: String(row.job_status ?? ""), source_job_id: (row.job_id as string | null) ?? null,
+      source_role: isPlatformVerifier ? "platform_verifier" : ((row.job_type as string | null) ?? null),
       outcome: typeof verification.outcome === "string" ? verification.outcome : null,
       subject_revision: typeof verification.subject_revision === "string" ? verification.subject_revision : null,
       expected: typeof verification.expected === "string" ? verification.expected : null,
@@ -238,7 +237,7 @@ export function buildEvidenceSnapshot(
       attempted_refutation: verification.attempted_refutation ?? [],
       environment: verification.environment ?? null,
       ...(verification.vulnology !== undefined ? { vulnology: verification.vulnology } : {}),
-      ...(verification.deterministic_verification !== undefined ? { deterministic_verification: verification.deterministic_verification } : {}),
+      ...(verification.deterministic_verification !== undefined && row.job_type === "platform_verifier" && verification.source_role === "platform_verifier" ? { deterministic_verification: verification.deterministic_verification } : {}),
       observed_content_digests: verification.observed_content_digests ?? null,
       content_readable: verification.content_readable !== false,
       content_unreadable_reason: verification.content_unreadable_reason ?? null,

@@ -845,8 +845,25 @@ export function isQualifiedPlatformVerifierFact(row: Record<string, unknown> | F
   const d = det as Record<string, unknown>;
   if (d.verifier !== PLATFORM_VERIFIER_SOURCE_ROLE) return false;
   if (d.passed !== true || d.control_baseline_verified !== true) return false;
-  if (!normalizedSha256(d.attack_sha256) || !normalizedSha256(d.control_sha256)) return false;
-  if (normalizedSha256(d.attack_sha256) === normalizedSha256(d.control_sha256)) return false;
+  const attackSha = normalizedSha256(d.attack_sha256);
+  const controlSha = normalizedSha256(d.control_sha256);
+  if (!attackSha || !controlSha) return false;
+  const oracleKind = textField(d.oracle_kind);
+  if (oracleKind === "differential_response" || oracleKind === "log_pattern") {
+    if (attackSha === controlSha) return false;
+  } else if (oracleKind === "exit_code_crash") {
+    if (
+      typeof d.attack_exit_code !== "number"
+      || typeof d.control_exit_code !== "number"
+      || d.attack_exit_code === d.control_exit_code
+    ) {
+      return false;
+    }
+  } else if (oracleKind === "oast_receipt") {
+    if (!textField(d.differential_digest)) return false;
+  } else {
+    return false;
+  }
   const refs = Array.isArray(rec.artifact_refs) ? rec.artifact_refs : [];
   const hasDigestedRef = refs.some((item) => {
     if (!item || typeof item !== "object") return false;

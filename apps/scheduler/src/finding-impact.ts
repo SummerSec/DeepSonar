@@ -8,6 +8,7 @@
  */
 import type { FindingImpact as SharedFindingImpact } from "@deepsonar/shared-types";
 import { CONTROL_INPUT_ERROR_CODES, ControlInputError } from "./control-input.js";
+import { validateDeterministicPocSpec } from "./deterministic-poc-verifier.js";
 import { profileRequiresEvidencePair, textField } from "./verify-fact-gate.js";
 
 export type FindingImpact = SharedFindingImpact;
@@ -30,7 +31,9 @@ export type FindingEvidenceAdmissionInput = {
   impact?: FindingImpact | null;
   /** 外部来源/历史迁移或绑定已有 Artifact 句柄时的已解析实证句柄（如 outcome_claim / vulnology.sources / derived_from_finding_ids）。 */
   linked_evidence_handles?: readonly string[] | null;
-  /** 是否附带可验证的确定性复现规范。 */
+  /** 可选确定性复现规范原文；若非空，必须通过 validateDeterministicPocSpec 校验后才视作有效证据。 */
+  deterministic_poc?: unknown;
+  /** 是否已附带经预检通过的确定性复现规范（仅在直接调用方已预检时使用，不跳过 deterministic_poc 校验）。 */
   has_deterministic_poc?: boolean;
 };
 
@@ -279,6 +282,39 @@ export function extractLocatableEvidenceRefs(refs: readonly string[] | null | un
 export function evaluateFindingCandidateEvidenceGate(
   input: FindingEvidenceAdmissionInput,
 ): FindingEvidenceAdmissionResult {
+  // 若携带 deterministic_poc，无论哪个 profile 均先执行结构、防恒真、阴性对照、effect_state 与 replay_policy 校验，
+  // 防止恒真/非法/不可重放规范绕过门禁或落盘污染验证队列。
+  let hasValidDeterministicPoc = input.has_deterministic_poc === true;
+  if (input.deterministic_poc !== undefined && input.deterministic_poc !== null) {
+    const pocValidation = validateDeterministicPocSpec(input.deterministic_poc, {
+      findingId: "",
+      subjectRevision: "",
+    });
+    if (!pocValidation.ok) {
+      return {
+        ok: false,
+        code: "finding_evidence_insufficient",
+        path: "deterministic_poc",
+        message: `deterministic_poc 未通过防伪造与托管安全校验（${pocValidation.error_codes.join(", ")}）：${pocValidation.reasons.join("；")}。请修正复现规范（补齐独立阴性 control_baseline、具体可判定预言机，且不得提交 effect_pending/unknown 或 replay_policy=never）后使用新 Idempotency-Key 重试。`,
+        expected: {
+          kind: "valid_deterministic_poc_spec",
+          error_codes: pocValidation.error_codes,
+          reasons: pocValidation.reasons,
+          required: [
+            "非空且独立于触发命令的 control_baseline",
+            "非恒真 expected_oracle（拒绝 exit 0、.*、过短或与对照重叠的断言）",
+            "effect_state 不得为 effect_pending/unknown，replay_policy 不得为 never",
+          ],
+        },
+        observed_shape: {
+          deterministic_poc_valid: false,
+          error_codes: pocValidation.error_codes,
+        },
+      };
+    }
+    hasValidDeterministicPoc = true;
+  }
+
   if (textField(input.profile) !== "security.vulnerability") {
     return {
       ok: true,
@@ -293,7 +329,7 @@ export function evaluateFindingCandidateEvidenceGate(
     ? input.linked_evidence_handles.map((h) => textField(h)).filter(Boolean)
     : [];
   const hasLocatableEvidence =
-    locatableRefs.length > 0 || linkedHandles.length > 0 || input.has_deterministic_poc === true;
+    locatableRefs.length > 0 || linkedHandles.length > 0 || hasValidDeterministicPoc;
 
   if (!hasLocatableEvidence) {
     const weakOnly = rawRefs.length > 0 && rawRefs.every((ref) => WEAK_SIGNAL_ONLY_REF_RE.test(ref));
@@ -331,7 +367,7 @@ export function evaluateFindingCandidateEvidenceGate(
 
   const prose = `${textField(input.title)} ${textField(input.summary)}`;
   const hasStructuredImpact = Boolean(resolveGroundedObservedImpact(input.impact) || textField(input.impact?.impact_waiver));
-  if (WEAK_SIGNAL_PROSE_RE.test(prose) && !hasStructuredImpact && input.has_deterministic_poc !== true) {
+  if (WEAK_SIGNAL_PROSE_RE.test(prose) && !hasStructuredImpact && !hasValidDeterministicPoc) {
     return {
       ok: false,
       code: "finding_evidence_insufficient",
@@ -456,6 +492,6 @@ export function assertNormalizedFindingCandidateGate(
     evidence_refs: normalized.evidence_refs,
     impact: normalized.impact,
     linked_evidence_handles: linkedHandles,
-    has_deterministic_poc: Boolean(normalized.deterministic_poc),
+    ...(normalized.deterministic_poc !== undefined ? { deterministic_poc: normalized.deterministic_poc } : {}),
   });
 }

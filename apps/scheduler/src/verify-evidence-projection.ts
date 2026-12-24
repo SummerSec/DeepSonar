@@ -158,7 +158,7 @@ export function projectVerifyEvidenceForPrompt(evidence: EvidenceSnapshot): Reco
       attempted_refutation: row.attempted_refutation,
       environment: row.environment,
       ...(submittedVulnology ? { vulnology: submittedVulnology } : {}),
-      ...(row.deterministic_verification && typeof row.deterministic_verification === "object" && !Array.isArray(row.deterministic_verification)
+      ...(row.source_role === "platform_verifier" && row.deterministic_verification && typeof row.deterministic_verification === "object" && !Array.isArray(row.deterministic_verification)
         ? { deterministic_verification: projectDeterministicVerificationForPrompt(row.deterministic_verification) }
         : {}),
     };

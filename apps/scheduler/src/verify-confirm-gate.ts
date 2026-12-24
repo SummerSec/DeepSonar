@@ -127,12 +127,22 @@ export function evaluateConfirmGate(
   const review = evidence.review.filter(eligible);
   const test = evidence.test.filter(eligible);
   const requirePair = opts?.requireEvidencePair ?? profileRequiresEvidencePair(opts?.findingProfile);
+  const declaredUsedSet =
+    Array.isArray(opts?.declaredUsedFactIds) && opts.declaredUsedFactIds.length > 0
+      ? new Set(opts.declaredUsedFactIds.map((id) => String(id).trim()).filter(Boolean))
+      : null;
+  const fastTrackCandidateFacts = [...test, ...facts].filter((row) => {
+    if (!declaredUsedSet) return true;
+    const rec = row as Record<string, unknown>;
+    const id = String(rec.node_id ?? rec.id ?? "").trim();
+    return id.length > 0 && declaredUsedSet.has(id);
+  });
   const deterministicFastTrack =
     requirePair &&
     isDeterministicMediumFastTrackEligible({
       findingProfile: opts?.findingProfile,
       findingSeverity: opts?.findingSeverity,
-      facts: [...test, ...facts],
+      facts: fastTrackCandidateFacts,
       originJobId: opts?.originJobId,
       findingId: opts?.findingId,
       subjectRevision: opts?.subjectRevision,
@@ -157,6 +167,10 @@ export function evaluateConfirmGate(
   });
   const usedFactIds = new Set(strategy.used_fact_ids);
   const usedRows = evidenceRows(evidence).filter((row) => usedFactIds.has(String(row.node_id ?? row.id ?? "")));
+  const usedQualifiedPlatformVerifierRows = usedRows.filter(
+    (row) => eligible(row) && isQualifiedPlatformVerifierFact(row),
+  );
+  const fastTrackEffective = deterministicFastTrack && usedQualifiedPlatformVerifierRows.length > 0;
   const integrity = evaluateEvidenceIntegrityForConfirm(
     factNodeSnapshotsFromEvidenceRows(usedRows),
     {
@@ -165,9 +179,21 @@ export function evaluateConfirmGate(
     },
   );
   let merged = mergeStrategyWithEvidenceIntegrity(strategy, integrity);
+  // 若 review 为空但最终采纳的 usedRows 未真正命中合格 platform_verifier Fact（如被 declaredUsedFactIds 排除或失效），
+  // 必须补回 independent_review 缺失并置 ok: false，绝不允许快车道悬空放行。
+  if (requirePair && review.length === 0 && deterministicFastTrack && !fastTrackEffective) {
+    merged = {
+      ...merged,
+      ok: false,
+      result: merged.result === "passed" ? "insufficient" : merged.result,
+      required_missing: [...new Set([...merged.required_missing, "independent_review"])],
+      reasons: [...merged.reasons, "中危快车道要求实际采纳的 usedRows 命中合格 platform_verifier Fact，否则仍需 independent_review"],
+      confirm_reason: null,
+    };
+  }
   // Corrupted evidence cannot justify a semantic terminal (including refuted).
   if (!integrity.ok) merged = { ...merged, result: "insufficient" };
-  if (deterministicFastTrack && merged.ok && usedRows.some((row) => isQualifiedPlatformVerifierFact(row))) {
+  if (fastTrackEffective && merged.ok) {
     merged = {
       ...merged,
       confirm_reason: "deterministic_platform_verifier_fast_track_passed",

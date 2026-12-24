@@ -353,6 +353,99 @@ test("emit_finding 拒绝→RepairFeedback→修正→接受完整同会话闭�
       }),
     (error: unknown) => error instanceof ControlInputError && error.code === "finding_evidence_insufficient",
   );
+
+  // 步骤 D（审查回归）：空 evidence_refs + 恒真/缺对照组/effect=unknown 的伪造 deterministic_poc 必须被拒并返回可修正 RepairFeedback，
+  // 修正为合法 deterministic_poc 后才被接受，绝不绕过证据与弱信号门禁
+  for (const badPoc of [
+    {
+      // 缺少 control_baseline + 恒真正则 .*
+      runtime_image_key: "deepsonar-audit",
+      subject_revision: SUBJECT_REV,
+      replay_command: { argv: ["echo", "ok"] },
+      expected_oracle: { kind: "log_pattern" as const, pattern: ".*", match_mode: "regex" as const, stream: "stdout" as const, must_not_match_control: true },
+    },
+    {
+      // effect_state = unknown 严禁自动重放
+      runtime_image_key: "deepsonar-audit",
+      subject_revision: SUBJECT_REV,
+      replay_command: { argv: ["replay-http", "--attack"] },
+      expected_oracle: { kind: "differential_response" as const, attack_must_contain: "SECRET_ORDER_9001" },
+      control_baseline: { description: "benign", replay_command: { argv: ["replay-http", "--benign"] } },
+      effect_state: "unknown" as const,
+    },
+    {
+      // replay_policy = never 严禁自动重放
+      runtime_image_key: "deepsonar-audit",
+      subject_revision: SUBJECT_REV,
+      replay_command: { argv: ["replay-http", "--attack"] },
+      expected_oracle: { kind: "differential_response" as const, attack_must_contain: "SECRET_ORDER_9001" },
+      control_baseline: { description: "benign", replay_command: { argv: ["replay-http", "--benign"] } },
+      replay_policy: "never" as const,
+    },
+  ]) {
+    const badPocPayload = EmitFindingDirectPayload.parse({
+      title: "尝试用伪造 deterministic_poc 绕过证据门禁",
+      profile: "security.vulnerability",
+      severity: "medium",
+      summary: "仅发现 TODO 注释与危险函数存在，企图用缺少对照组或恒真的 deterministic_poc 绕过门禁。",
+      deterministic_poc: badPoc,
+    });
+    let pocErr: unknown;
+    try {
+      await sideEffects.applySideEffects(fakeTx as never, ORIGIN_JOB_ID, "finding", badPocPayload, {
+        jobStatusAtLock: "running",
+        eventId: "00000000-0000-4000-8000-000000004414",
+      });
+    } catch (err) {
+      pocErr = err;
+    }
+    assert.ok(pocErr instanceof ControlInputError, "伪造/恒真 deterministic_poc 必须被拒绝");
+    assert.equal(pocErr.code, "finding_evidence_insufficient");
+    assert.equal(pocErr.path, "deterministic_poc");
+    assert.equal(pocErr.retryable, true);
+    assert.equal(jobState.status, "running", "拒绝伪造 deterministic_poc 不得中止当前 Job");
+    const pocRepair = repairFeedbackFromControlRejection({
+      operation: "emit_finding",
+      code: pocErr.code,
+      message: pocErr.message,
+      retryable: pocErr.retryable,
+      path: pocErr.path,
+      details: pocErr.details,
+    });
+    assert.equal(pocRepair.category, "model_correctable");
+    assert.equal(pocRepair.path, "deterministic_poc");
+    const expectedObj = pocRepair.expected as Record<string, unknown> | undefined;
+    assert.ok(Array.isArray(expectedObj?.error_codes) && expectedObj.error_codes.length > 0);
+    assert.ok(Array.isArray(expectedObj?.reasons) && expectedObj.reasons.length > 0);
+  }
+
+  // 修正为完整合法且含独立阴性对照的 deterministic_poc 后被同会话接受
+  const repairedPocPayload = EmitFindingDirectPayload.parse({
+    title: "合法 deterministic_poc 修正后同会话接受",
+    profile: "security.vulnerability",
+    severity: "medium",
+    summary: "通过受控差分复现规范并携带独立阴性对照验证跨租户订单泄露问题，满足托管复现契约。",
+    deterministic_poc: {
+      runtime_image_key: "deepsonar-audit",
+      subject_revision: SUBJECT_REV,
+      replay_command: { argv: ["replay-http", "--case", "tenant-a-order-9001.req"] },
+      expected_oracle: {
+        kind: "differential_response",
+        attack_status_code: 200,
+        control_status_code: 403,
+        attack_must_contain: "TENANT_B_SECRET_ORDER_9001",
+      },
+      control_baseline: {
+        description: "匿名会话对照返回 403",
+        replay_command: { argv: ["replay-http", "--case", "anon-order-9001.req"] },
+      },
+    },
+  });
+  await sideEffects.applySideEffects(fakeTx as never, ORIGIN_JOB_ID, "finding", repairedPocPayload, {
+    jobStatusAtLock: "running",
+    eventId: "00000000-0000-4000-8000-000000004415",
+  });
+  assert.equal(insertedFindings.length, 2);
 });
 
 // ---------------------------------------------------------------------------
@@ -864,6 +957,11 @@ test("verify 流水线集成：中危确定性复现走快车道收口，高危�
     ORIGIN_JOB_ID,
   );
   assert.equal(forgedWorkerSnapshot.test[0].source_role, "test", "权威 job_type 非 platform_verifier 时严禁信任 body 自报 source_role");
+  assert.equal("deterministic_verification" in forgedWorkerSnapshot.test[0], false, "非 platform_verifier Job 的 deterministic_verification 不得进入证据快照");
+  assert.equal("deterministic_verification" in (forgedWorkerSnapshot.facts[0] as Record<string, unknown>), false, "非 platform_verifier Job 的 deterministic_verification 不得进入 facts 快照");
+  const forgedPrompt = projectVerifyEvidenceForPrompt(forgedWorkerSnapshot);
+  assert.equal("deterministic_verification" in ((forgedPrompt.test as Array<Record<string, unknown>>)[0] ?? {}), false, "Verify Prompt 不得泄露普通 Worker 伪造的 deterministic_verification");
+  assert.equal("deterministic_verification" in ((forgedPrompt.facts as Array<Record<string, unknown>>)[0] ?? {}), false, "Verify Prompt facts 不得泄露普通 Worker 伪造的 deterministic_verification");
   const forgedDecision = evaluateConfirmGate(forgedWorkerSnapshot, {
     findingId: FINDING_ID,
     subjectRevision: SUBJECT_REV,
@@ -874,4 +972,142 @@ test("verify 流水线集成：中危确定性复现走快车道收口，高危�
   });
   assert.equal(forgedDecision.ok, false);
   assert.ok(forgedDecision.strategy.required_missing.includes("independent_review"));
+
+  // 审查回归 3A：declaredUsedFactIds 排除 platform_verifier Fact、仅选中普通 test Fact 时，中危快车道不得放行
+  const plainTestRow = {
+    id: "plain-test-node-1",
+    job_id: "plain-test-job-1",
+    job_type: "test",
+    job_status: "succeeded",
+    title: "plain test",
+    body_json: {
+      verification: {
+        finding_id: FINDING_ID,
+        evidence_kind: "test",
+        outcome: "supports",
+        subject_revision: SUBJECT_REV,
+        steps: ["run check"],
+        expected: "403",
+        actual: "200",
+        artifact_refs: [{ uri: "shared://plain/out.log", sha256: "d".repeat(64) }],
+        observed_content_digests: { "shared://plain/out.log": "d".repeat(64) },
+        attempted_refutation: ["tested benign control"],
+      },
+    },
+  };
+  const mixedSnapshot = buildEvidenceSnapshot([nodeRow, plainTestRow], ORIGIN_JOB_ID);
+  const excludedFastTrack = evaluateConfirmGate(mixedSnapshot, {
+    findingId: FINDING_ID,
+    subjectRevision: SUBJECT_REV,
+    originJobId: ORIGIN_JOB_ID,
+    findingProfile: "security.vulnerability",
+    findingSeverity: "medium",
+    impact: { observed_impact: "实测读取租户 B 订单 9001" },
+    declaredUsedFactIds: ["plain-test-node-1"],
+  });
+  assert.equal(excludedFastTrack.ok, false, "declaredUsedFactIds 排除 platform_verifier Fact 时不得跳过 independent_review");
+  assert.ok(excludedFastTrack.strategy.required_missing.includes("independent_review"));
+
+  // 审查回归 3B：盲 SSRF（oast_receipt）与同输出字节的崩溃（exit_code_crash）均应通过 isQualifiedPlatformVerifierFact 与中危快车道
+  const blindToken = "ds-oast-blind-canary-7788";
+  const blindSpec = DeterministicPocSpec.parse({
+    runtime_image_key: "deepsonar-kali-minimal",
+    subject_revision: SUBJECT_REV,
+    target_scope: "http://127.0.0.1:8080/webhook",
+    replay_command: { argv: ["trigger-blind-ssrf", "--token", blindToken] },
+    expected_oracle: {
+      kind: "oast_receipt",
+      channel: "dns",
+      correlation_token: blindToken,
+      min_receipts: 1,
+      require_zero_control_receipts: true,
+    },
+    control_baseline: {
+      description: "良性域名不触发带外 DNS 回执，HTTP 响应体与触发组完全相同",
+      replay_command: { argv: ["trigger-blind-ssrf", "--benign"] },
+    },
+  });
+  const identicalBodySha = sha256Hex("identical-blind-response");
+  const blindObs: DeterministicRunPair = {
+    attack: {
+      exit_code: 0,
+      stdout: "accepted",
+      stderr: "",
+      oast_receipts: [{ channel: "dns", token: blindToken, received_at: "2026-12-24T12:30:00Z" }],
+      artifact_uri: `jobs/${VERIFIER_JOB_ID}/attempts/1/blind-attack.log`,
+      artifact_sha256: identicalBodySha,
+      observed_sha256: identicalBodySha,
+      runtime_digest: `sha256:${"e".repeat(64)}`,
+    },
+    control: {
+      exit_code: 0,
+      stdout: "accepted",
+      stderr: "",
+      oast_receipts: [],
+      artifact_uri: `jobs/${VERIFIER_JOB_ID}/attempts/1/blind-control.log`,
+      artifact_sha256: identicalBodySha,
+      observed_sha256: identicalBodySha,
+      runtime_digest: `sha256:${"e".repeat(64)}`,
+    },
+  };
+  const blindEval = evaluateDeterministicOracle(blindSpec, blindObs, basePolicy({ managedOastTokens: [blindToken] }));
+  assert.equal(blindEval.ok, true);
+  const blindFact = buildPlatformVerifierFact({
+    nodeId: "blind-oast-node-1",
+    findingId: FINDING_ID,
+    verifierJobId: VERIFIER_JOB_ID,
+    spec: blindSpec,
+    observations: blindObs,
+    evaluation: blindEval,
+  });
+  assert.equal(isQualifiedPlatformVerifierFact(blindFact), true, "盲 OAST 同响应字节时仍应通过平台验证资格");
+  const blindConfirm = evaluateFindingFactGate(
+    mediumFinding,
+    buildEvidenceSnapshot([toDeterministicEvidenceCanvasNodeRow(blindFact)], ORIGIN_JOB_ID),
+    ORIGIN_JOB_ID,
+  );
+  assert.equal(blindConfirm.strategy.ok, true, "盲 OAST 中危洞应支持确定性快车道确认");
+  assert.equal(blindConfirm.strategy.confirm_reason, "deterministic_platform_verifier_fast_track_passed");
+
+  // exit_code_crash 即使 stdout/stderr 字节哈希相同，但退出码明确差分（139 vs 0），也应视为合格平台验证 Fact
+  const silentCrashSpec = DeterministicPocSpec.parse({
+    runtime_image_key: "deepsonar-reverse",
+    subject_revision: SUBJECT_REV,
+    target_scope: "bin://target-parser",
+    replay_command: { argv: ["./silent_bin", "crash.seed"] },
+    expected_oracle: { kind: "exit_code_crash", expected_exit_codes: [139], control_expected_exit_code: 0 },
+    control_baseline: { description: "良性种子退出 0", replay_command: { argv: ["./silent_bin", "ok.seed"] } },
+  });
+  const emptyOutSha = sha256Hex("");
+  const silentCrashObs: DeterministicRunPair = {
+    attack: {
+      exit_code: 139,
+      stdout: "",
+      stderr: "",
+      artifact_uri: `jobs/${VERIFIER_JOB_ID}/attempts/1/crash-empty.log`,
+      artifact_sha256: emptyOutSha,
+      observed_sha256: emptyOutSha,
+      runtime_digest: `sha256:${"e".repeat(64)}`,
+    },
+    control: {
+      exit_code: 0,
+      stdout: "",
+      stderr: "",
+      artifact_uri: `jobs/${VERIFIER_JOB_ID}/attempts/1/ok-empty.log`,
+      artifact_sha256: emptyOutSha,
+      observed_sha256: emptyOutSha,
+      runtime_digest: `sha256:${"e".repeat(64)}`,
+    },
+  };
+  const silentCrashEval = evaluateDeterministicOracle(silentCrashSpec, silentCrashObs, basePolicy());
+  assert.equal(silentCrashEval.ok, true);
+  const silentCrashFact = buildPlatformVerifierFact({
+    nodeId: "silent-crash-node-1",
+    findingId: FINDING_ID,
+    verifierJobId: VERIFIER_JOB_ID,
+    spec: silentCrashSpec,
+    observations: silentCrashObs,
+    evaluation: silentCrashEval,
+  });
+  assert.equal(isQualifiedPlatformVerifierFact(silentCrashFact), true, "无输出但退出码明确差分的崩溃应通过平台验证资格");
 });
