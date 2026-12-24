@@ -13,6 +13,7 @@ import type {
   PageEnvelope,
 } from "../api";
 import { authFetch } from "../auth-session";
+import { parseValidatedJson, readOptionalJsonRecord } from "../api-response-guard";
 import type { TrafficQueryResponse } from "../traffic-audit-api";
 import { ApiRequestError, parseRetryAfterSec, type ApiErrorBody } from "../login-error";
 
@@ -176,12 +177,7 @@ async function requestJson<T>(path: string, signal?: AbortSignal): Promise<T> {
     signal,
   });
   if (!response.ok) {
-    let errorBody: ApiErrorBody | null = null;
-    try {
-      errorBody = (await response.json()) as ApiErrorBody;
-    } catch {
-      /* 忽略非 JSON 错误体 */
-    }
+    const errorBody = (await readOptionalJsonRecord(response)) as ApiErrorBody | null;
     throw new ApiRequestError({
       method: "GET",
       path,
@@ -191,7 +187,7 @@ async function requestJson<T>(path: string, signal?: AbortSignal): Promise<T> {
       retryAfterSec: parseRetryAfterSec(errorBody, response.headers.get("retry-after")),
     });
   }
-  return response.json() as Promise<T>;
+  return parseValidatedJson<T>(response, path);
 }
 
 const MAX_FINDING_PAGES = 4;

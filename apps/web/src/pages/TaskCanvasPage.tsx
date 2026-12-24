@@ -317,19 +317,29 @@ export function TaskCanvasPage() {
   useEffect(() => {
     if (!projectId || !canvasId) return;
     let stop = false;
+    let seq = 0;
+    let controller: AbortController | null = null;
     const tick = () => {
-      api.projectReports(projectId, { canvas_id: canvasId })
+      controller?.abort();
+      const nextController = new AbortController();
+      controller = nextController;
+      const currentSeq = ++seq;
+      api.projectReports(projectId, { canvas_id: canvasId }, nextController.signal)
         .then((aggregation) => {
-          if (!stop) setTaskReport(aggregation.tasks[0]?.task_reports[0] ?? null);
+          if (!stop && currentSeq === seq && !nextController.signal.aborted) {
+            setTaskReport(aggregation.tasks[0]?.task_reports[0] ?? null);
+          }
         })
         .catch(() => {
-          if (!stop) setTaskReport(null);
+          if (!stop && currentSeq === seq && !nextController.signal.aborted) setTaskReport(null);
         });
     };
     tick();
     const timer = window.setInterval(tick, 5000);
     return () => {
       stop = true;
+      seq += 1;
+      controller?.abort();
       window.clearInterval(timer);
     };
   }, [projectId, canvasId]);
@@ -337,6 +347,8 @@ export function TaskCanvasPage() {
   useEffect(() => {
     if (!canvasId) return;
     let stop = false;
+    let seq = 0;
+    let controller: AbortController | null = null;
     factsGenRef.current += 1;
     setFacts([]);
     setFactsCursor(null);
@@ -346,6 +358,10 @@ export function TaskCanvasPage() {
     setFactsError(null);
     paginationRef.current.facts = null;
     const tick = async () => {
+      controller?.abort();
+      const nextController = new AbortController();
+      controller = nextController;
+      const currentSeq = ++seq;
       try {
         const page = await api.factsPage(canvasId, {
           verification_status: factFilters.verification_status || undefined,
@@ -353,8 +369,8 @@ export function TaskCanvasPage() {
           finding_id: factFilters.finding_id || undefined,
           job_id: factFilters.job_id || undefined,
           limit: 50,
-        });
-        if (stop) return;
+        }, nextController.signal);
+        if (stop || currentSeq !== seq || nextController.signal.aborted) return;
         setFacts((before) => mergeRefreshedPage(page.items, before));
         setFactsLoading(false);
         setFactsError(null);
@@ -364,7 +380,7 @@ export function TaskCanvasPage() {
           setFactsHasMore(paginationRef.current.facts.hasMore);
         }
       } catch (cause) {
-        if (!stop) {
+        if (!stop && currentSeq === seq && !nextController.signal.aborted) {
           setFactsLoading(false);
           setFactsError(cause instanceof Error ? cause.message : String(cause));
         }
@@ -374,6 +390,8 @@ export function TaskCanvasPage() {
     const timer = window.setInterval(() => void tick(), 5000);
     return () => {
       stop = true;
+      seq += 1;
+      controller?.abort();
       factsGenRef.current += 1;
       window.clearInterval(timer);
     };

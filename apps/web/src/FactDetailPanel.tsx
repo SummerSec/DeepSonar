@@ -1,5 +1,5 @@
 import { ArrowSquareOut, Briefcase, FileText, Link as LinkIcon, Prohibit, SealCheck, Warning, X } from "@phosphor-icons/react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, type FactDetail } from "./api";
 import { factHumanActions, type HumanFactVerificationStatus } from "./fact-verification";
@@ -43,14 +43,23 @@ export function FactDetailPanel({
   const [actionError, setActionError] = useState<string | null>(null);
   const [verificationAction, setVerificationAction] = useState<HumanFactVerificationStatus | null>(null);
   const [notFound, setNotFound] = useState(false);
+  const loadSeqRef = useRef(0);
+  const controllerRef = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
+    controllerRef.current?.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    const seq = ++loadSeqRef.current;
     setError(null);
     setActionError(null);
     setNotFound(false);
     try {
-      setDetail(await api.fact(canvasId, factId));
+      const next = await api.fact(canvasId, factId, controller.signal);
+      if (controller.signal.aborted || seq !== loadSeqRef.current) return;
+      setDetail(next);
     } catch (cause) {
+      if (controller.signal.aborted || seq !== loadSeqRef.current) return;
       const message = cause instanceof Error ? cause.message : String(cause);
       if (/-> 404(?:\D|$)/.test(message)) setNotFound(true);
       else setError(message);
@@ -61,6 +70,10 @@ export function FactDetailPanel({
   useEffect(() => {
     setDetail(null);
     void load();
+    return () => {
+      loadSeqRef.current += 1;
+      controllerRef.current?.abort();
+    };
   }, [load]);
 
   useEffect(() => {

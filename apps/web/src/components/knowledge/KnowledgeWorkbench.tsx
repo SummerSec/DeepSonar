@@ -160,7 +160,16 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
 
   useEffect(() => {
     if (scope === "global" ? !canRead : !canWrite) return;
-    api.projects().then(setProjects).catch(() => setProjects([]));
+    const controller = new AbortController();
+    api
+      .projects(controller.signal)
+      .then((list) => {
+        if (!controller.signal.aborted) setProjects(list);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setProjects([]);
+      });
+    return () => controller.abort();
   }, [scope, canRead, canWrite]);
 
   useEffect(() => {

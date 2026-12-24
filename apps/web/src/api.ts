@@ -29,6 +29,24 @@ import type {
 
 import { ApiRequestError, parseRetryAfterSec, type ApiErrorBody } from "./login-error";
 import {
+  ApiResponseFormatError,
+  extractJsonErrorDetail,
+  isDataImportRowShape,
+  isFindingCandidatePageShape,
+  isFindingLexicalSearchShape,
+  isMessageAttachmentPreviewShape,
+  isReportCitationsShape,
+  isSavedAssetShape,
+  isSharedAssetPageShape,
+  isSharedAssetPreviewShape,
+  isTaskReportShape,
+  parseValidatedJson,
+  parseValidatedJsonRecord,
+  readOptionalJsonRecord,
+  unwrapPageItems,
+} from "./api-response-guard";
+export { ApiResponseFormatError } from "./api-response-guard";
+import {
   authFetch,
   getApiAccessToken,
   getLocalToken,
@@ -340,9 +358,10 @@ async function readReportPart(reportId: string, part: "citations" | "markdown", 
 async function readAsset(path: string, signal?: AbortSignal): Promise<Response> {
   const res = await authFetch(path, { cache: "no-store", signal });
   if (res.ok) return res;
-  const body = [401, 403, 404, 410].includes(res.status) ? null : await res.json().catch(() => null);
-  checkAssetVisibility("read", res.status, body?.error);
-  switch (body?.error) {
+  const body = [401, 403, 404, 410].includes(res.status) ? null : await readOptionalJsonRecord(res);
+  const errorCode = typeof body?.error === "string" ? body.error : undefined;
+  checkAssetVisibility("read", res.status, errorCode);
+  switch (errorCode) {
     case "asset_read_busy": throw new AssetReadError("文件读取繁忙，请稍后重试。", "retry");
     case "asset_version_conflict": throw new AssetReadError("文件已更新，请刷新目录后重新选择。", "refresh");
     case "asset_integrity_mismatch": throw new AssetReadError("内容校验不一致，已停止读取。请联系项目管理员。");
@@ -2251,32 +2270,19 @@ async function get<T>(
     ...(opts?.cache ? { cache: opts.cache } : {}),
   });
   if (!res.ok) {
-    let detail = "";
-    let errorCode: string | null = null;
-    try {
-      const err = (await res.json()) as { error?: string; message?: string; error_code?: string };
-      errorCode = typeof err.error_code === "string" ? err.error_code : null;
-      detail = [err.error_code, err.error ?? err.message].filter(Boolean).join(": ");
-    } catch {
-      /* ignore non-JSON error body */
-    }
+    const { detail, errorCode } = extractJsonErrorDetail(await readOptionalJsonRecord(res));
     throw Object.assign(
       new Error(detail ? `${path} -> ${res.status}: ${detail}` : `${path} -> ${res.status}`),
       { status: res.status, errorCode },
     );
   }
-  return res.json() as Promise<T>;
+  return parseValidatedJson<T>(res, path);
 }
 
 async function getTaskReport(path: string): Promise<TaskReport> {
   const res = await authFetch(path);
   if (!res.ok) {
-    let body: unknown;
-    try {
-      body = await res.json();
-    } catch {
-      /* 忽略非 JSON 错误响应 */
-    }
+    const body = await readOptionalJsonRecord(res);
     if (res.status === 404) {
       try {
         const availability = await get<TaskReportAvailability>(`${path}/availability`);
@@ -2285,20 +2291,18 @@ async function getTaskReport(path: string): Promise<TaskReport> {
         if (availabilityError instanceof TaskReportUnavailableError) throw availabilityError;
         if (
           body &&
-          typeof body === "object" &&
           "reason" in body &&
           "blocking_findings" in body &&
-          Array.isArray((body as { blocking_findings?: unknown }).blocking_findings)
+          Array.isArray(body.blocking_findings)
         ) {
-          throw new TaskReportUnavailableError(body as TaskReportAvailability);
+          throw new TaskReportUnavailableError(body as unknown as TaskReportAvailability);
         }
       }
     }
-    const err = body as { error?: string; message?: string; error_code?: string } | undefined;
-    const detail = [err?.error_code, err?.error ?? err?.message].filter(Boolean).join(": ");
+    const { detail } = extractJsonErrorDetail(body);
     throw new Error(detail ? `${path} -> ${res.status}: ${detail}` : `${path} -> ${res.status}`);
   }
-  return res.json() as Promise<TaskReport>;
+  return parseValidatedJsonRecord<TaskReport>(res, path, isTaskReportShape, "任务报告对象");
 }
 
 async function readDirectory(path: string, signal?: AbortSignal) {
@@ -2309,8 +2313,14 @@ async function readDirectory(path: string, signal?: AbortSignal) {
     const temporary = res.status === 408 || res.status === 429 || res.status >= 500;
     throw new AssetReadError(temporary ? "目录暂时无法加载。" : "无法读取当前目录，请检查筛选条件。", temporary ? "retry" : undefined);
   }
-  const page = await res.json() as SharedAssetPage;
-  if (typeof page.result_revision !== "string" || !/^[0-9a-f]{64}$/.test(page.result_revision)) {
+  let page: SharedAssetPage;
+  try {
+    page = await parseValidatedJsonRecord<SharedAssetPage>(res, path, isSharedAssetPageShape, "共享资产目录分页");
+  } catch (error) {
+    if (error instanceof ApiResponseFormatError) throw new AssetReadError("无法核对目录版本，请刷新页面。");
+    throw error;
+  }
+  if (!/^[0-9a-f]{64}$/.test(page.result_revision)) {
     throw new AssetReadError("无法核对目录版本，请刷新页面。");
   }
   return page;
@@ -2328,11 +2338,11 @@ function directoryQuery(page: SharedAssetQuery) {
 async function writeAsset<T = SavedAsset>(path: string, method: "POST" | "PATCH" | "DELETE", headers: Record<string, string>, body?: File | string) {
   const res = await authFetch(path, { method, headers, body });
   if (!res.ok) {
-    const problem = await res.json().catch(() => null);
-    checkAssetVisibility("write", res.status, problem?.error);
+    const problem = await readOptionalJsonRecord(res);
+    checkAssetVisibility("write", res.status, typeof problem?.error === "string" ? problem.error : undefined);
     throw new AssetWriteError(res.status, problem);
   }
-  return res.json() as Promise<T>;
+  return parseValidatedJson<T>(res, path);
 }
 
 async function uploadSharedAsset(path: string, file: File, key: string, labels: Record<string, string> = {}): Promise<SharedAsset> {
@@ -2386,8 +2396,7 @@ async function responseErrorDetail(res: Response): Promise<string> {
   try {
     const contentType = res.headers.get("content-type") ?? "";
     if (contentType.toLowerCase().includes("json")) {
-      const body = (await res.json()) as { error?: string; message?: string; error_code?: string };
-      detail = [body.error_code, body.error ?? body.message].filter(Boolean).join(": ");
+      detail = extractJsonErrorDetail(await readOptionalJsonRecord(res)).detail;
     } else {
       detail = (await res.text()).trim();
     }
@@ -2478,12 +2487,7 @@ async function send<T>(method: string, path: string, body?: unknown, signal?: Ab
   }
   const res = await authFetch(path, { method, headers, body: payload, signal });
   if (!res.ok) {
-    let errorBody: ApiErrorBody | null = null;
-    try {
-      errorBody = (await res.json()) as ApiErrorBody;
-    } catch {
-      /* ignore non-JSON error body */
-    }
+    const errorBody = (await readOptionalJsonRecord(res)) as ApiErrorBody | null;
     throw new ApiRequestError({
       method,
       path,
@@ -2497,7 +2501,7 @@ async function send<T>(method: string, path: string, body?: unknown, signal?: Ab
       sharedAssetInputFeedback: errorBody ?? undefined,
     });
   }
-  return res.json() as Promise<T>;
+  return parseValidatedJson<T>(res, path);
 }
 
 function qs(params: Record<string, string | undefined | null>): string {
@@ -2509,8 +2513,8 @@ function qs(params: Record<string, string | undefined | null>): string {
   return s ? `?${s}` : "";
 }
 
-function unwrapPage<T>(payload: T[] | PageEnvelope<T>): T[] {
-  return Array.isArray(payload) ? payload : payload.items;
+function unwrapPage<T>(payload: T[] | PageEnvelope<T>, path = "list"): T[] {
+  return unwrapPageItems<T>(payload, path);
 }
 
 export interface DeviceSummary {
@@ -2600,8 +2604,8 @@ export type DeviceStatusAction = "enable" | "maintenance" | "revoke";
 
 export const api = {
   /** 设备准入与管理面（#505）：平台是权威，写操作后会把期望集合整集重推给 rig。 */
-  deviceRegistry: () => get<DeviceRegistry>("/devices"),
-  deviceLeases: () => get<{ leases: DeviceLease[] }>("/device-leases"),
+  deviceRegistry: (signal?: AbortSignal) => get<DeviceRegistry>("/devices", signal),
+  deviceLeases: (signal?: AbortSignal) => get<{ leases: DeviceLease[] }>("/device-leases", signal),
   deviceEvents: (id: string) =>
     get<{ device: { id: string; key: string }; events: DeviceEvent[] }>(`/devices/${id}/events`),
   registerDevice: (body: DeviceRegistrationBody) =>
@@ -2637,7 +2641,7 @@ export const api = {
     project_id: query.project_id,
     canvas_id: query.canvas_id,
   })}`),
-  projects: () => get<Project[]>("/projects"),
+  projects: (signal?: AbortSignal) => get<Project[]>("/projects", signal),
   project: (id: string) => get<Project>(`/projects/${id}`),
   createProject: (p: {
     name: string;
@@ -2776,7 +2780,7 @@ export const api = {
   },
   previewAttachment: async (path: string, signal: AbortSignal) => {
     const res = await readAsset(`${path}/preview`, signal);
-    return res.json() as Promise<MessageAttachmentPreview>;
+    return parseValidatedJsonRecord<MessageAttachmentPreview>(res, `${path}/preview`, isMessageAttachmentPreviewShape, "附件预览对象");
   },
   downloadAttachment: async (path: string, signal: AbortSignal) => {
     const res = await readAsset(`${path}/content`, signal);
@@ -2816,6 +2820,7 @@ export const api = {
       after?: string | null;
       limit?: number;
     },
+    signal?: AbortSignal,
   ) => get<PageEnvelope<FactSummary>>(
     `/canvases/${canvasId}/facts${qs({
       verification_status: opts?.verification_status?.join(","),
@@ -2825,11 +2830,12 @@ export const api = {
       after: opts?.after,
       limit: opts?.limit ? String(opts.limit) : undefined,
     })}`,
+    signal,
   ),
   factsSummary: (canvasId: string) =>
     get<CanvasFactsSummary>(`/canvases/${canvasId}/facts/summary`),
-  fact: (canvasId: string, nodeId: string) =>
-    get<FactDetail>(`/canvases/${canvasId}/facts/${nodeId}`),
+  fact: (canvasId: string, nodeId: string, signal?: AbortSignal) =>
+    get<FactDetail>(`/canvases/${canvasId}/facts/${nodeId}`, signal),
   setFactVerification: (
     canvasId: string,
     nodeId: string,
@@ -2874,7 +2880,7 @@ export const api = {
       "POST",
       `/canvases/${canvasId}/convergence/run-hub-now`,
     ),
-  job: (jobId: string) => get<JobDetail>(`/jobs/${jobId}`),
+  job: (jobId: string, signal?: AbortSignal) => get<JobDetail>(`/jobs/${jobId}`, signal),
   jobEvidence: (jobId: string) => get<JobEvidence>(`/jobs/${jobId}/evidence`),
   jobStreamPage: (jobId: string, opts?: { after?: string | null; limit?: number; tail?: boolean }) =>
     get<StreamPage>(`/jobs/${jobId}/evidence/stream${qs({ after: opts?.after, limit: opts?.limit ? String(opts.limit) : undefined, tail: opts?.tail ? "1" : undefined })}`),
@@ -2890,8 +2896,8 @@ export const api = {
   },
   jobsPage: (opts?: { project_id?: string; canvas_id?: string; status?: string; after?: string | null; limit?: number }) =>
     get<PageEnvelope<JobSummary>>(`/jobs${qs({ project_id: opts?.project_id, canvas_id: opts?.canvas_id, status: opts?.status, after: opts?.after, limit: opts?.limit ? String(opts.limit) : undefined })}`),
-  jobs: async (opts?: { project_id?: string; canvas_id?: string; status?: string }) =>
-    unwrapPage(await get<JobSummary[] | PageEnvelope<JobSummary>>(`/jobs${qs({ project_id: opts?.project_id, canvas_id: opts?.canvas_id, status: opts?.status })}`)),
+  jobs: async (opts?: { project_id?: string; canvas_id?: string; status?: string }, signal?: AbortSignal) =>
+    unwrapPage(await get<JobSummary[] | PageEnvelope<JobSummary>>(`/jobs${qs({ project_id: opts?.project_id, canvas_id: opts?.canvas_id, status: opts?.status })}`, signal), "/jobs"),
   findingsPage: (opts?: FindingQueryFilters & {
     after?: string | null;
     limit?: number;
@@ -2922,14 +2928,16 @@ export const api = {
     get<ProjectFindingsSummary>(`/projects/${projectId}/findings/summary${qs({ ...opts })}`),
   finding: (id: string) => get<FindingDetail>(`/findings/${id}`),
   findingCandidates: async (id: string, cursor?: string | null, signal?: AbortSignal): Promise<FindingCandidatePage> => {
-    const response = await authFetch(`/findings/${encodeURIComponent(id)}/candidates${qs({ cursor })}`, { signal });
+    const path = `/findings/${encodeURIComponent(id)}/candidates${qs({ cursor })}`;
+    const response = await authFetch(path, { signal });
     if (!response.ok) throw Object.assign(new Error("候选读取失败"), { status: response.status });
-    return response.json() as Promise<FindingCandidatePage>;
+    return parseValidatedJsonRecord<FindingCandidatePage>(response, path, isFindingCandidatePageShape, "候选检索分页");
   },
   findingLexicalSearch: async (id: string, cursor?: string | null, signal?: AbortSignal): Promise<FindingLexicalSearchResult> => {
-    const response = await authFetch(`/findings/${encodeURIComponent(id)}/lexical-search${qs({ cursor })}`, { signal });
+    const path = `/findings/${encodeURIComponent(id)}/lexical-search${qs({ cursor })}`;
+    const response = await authFetch(path, { signal });
     if (!response.ok) throw Object.assign(new Error("词法检索读取失败"), { status: response.status });
-    return response.json() as Promise<FindingLexicalSearchResult>;
+    return parseValidatedJsonRecord<FindingLexicalSearchResult>(response, path, isFindingLexicalSearchShape, "词法检索结果");
   },
   projectSharedAssets: (projectId: string, page: SharedAssetQuery = {}, signal?: AbortSignal) =>
     readDirectory(`/projects/${projectId}/shared-assets${directoryQuery(page)}`, signal),
@@ -2946,11 +2954,20 @@ export const api = {
     uploadSharedAsset(`/findings/${findingId}/shared-assets`, file, key, labels),
   uploadPlatformSharedAsset: (file: File, key: string, labels?: Record<string, string>) =>
     uploadSharedAsset("/platform/shared-assets", file, key, labels),
-  sharedAssetDetails: async (id: string, signal?: AbortSignal) =>
-    (await readAsset(`/shared-assets/${id}`, signal)).json() as Promise<SavedAsset>,
+  sharedAssetDetails: async (id: string, signal?: AbortSignal) => {
+    const path = `/shared-assets/${id}`;
+    return parseValidatedJsonRecord<SavedAsset>(await readAsset(path, signal), path, isSavedAssetShape, "共享资产详情");
+  },
   previewSharedAsset: async (asset: SharedAsset, signal?: AbortSignal) => {
-    const res = await readAsset(`/shared-assets/${asset.id}/preview`, signal);
-    const preview = await res.json() as SharedAssetPreview;
+    const path = `/shared-assets/${asset.id}/preview`;
+    const res = await readAsset(path, signal);
+    let preview: SharedAssetPreview;
+    try {
+      preview = await parseValidatedJsonRecord<SharedAssetPreview>(res, path, isSharedAssetPreviewShape, "共享资产预览");
+    } catch (error) {
+      if (error instanceof ApiResponseFormatError) throw new AssetReadError("无法核对文件预览内容，请刷新页面。", "refresh");
+      throw error;
+    }
     if (preview.version_id !== asset.version_id || preview.version !== asset.version ||
         preview.content_sha256 !== asset.content_sha256 || preview.metadata_etag !== asset.metadata_etag) {
       throw new AssetReadError("文件或说明已更新，请刷新目录后重新选择。", "refresh");
@@ -3087,8 +3104,8 @@ export const api = {
   /** 任务报告（§8）：404 返回服务端完成门阻塞原因 */
   canvasReport: (canvasId: string) => getTaskReport(`/canvases/${canvasId}/report`),
   canvasReports: (canvasId: string) => get<TaskReport[]>(`/canvases/${canvasId}/reports`),
-  projectReports: (projectId: string, opts?: { canvas_id?: string; range?: ListTimeRange }) =>
-    get<ProjectReportAggregation>(`/projects/${projectId}/reports${qs({ canvas_id: opts?.canvas_id, ...opts?.range })}`),
+  projectReports: (projectId: string, opts?: { canvas_id?: string; range?: ListTimeRange }, signal?: AbortSignal) =>
+    get<ProjectReportAggregation>(`/projects/${projectId}/reports${qs({ canvas_id: opts?.canvas_id, ...opts?.range })}`, signal),
   canvasReportAvailability: (canvasId: string) =>
     get<TaskReportAvailability>(`/canvases/${canvasId}/report/availability`),
   settleJobEffect: (
@@ -3109,7 +3126,12 @@ export const api = {
   refreshReport: (canvasId: string) =>
     send<{ ok: boolean; report_id?: string; reason?: string }>("POST", `/canvases/${canvasId}/report/refresh`),
   reportCitations: async (id: string, signal: AbortSignal) =>
-    (await readReportPart(id, "citations", signal)).json() as Promise<{ recorded: boolean; items: HistoricalFile[] }>,
+    parseValidatedJsonRecord<{ recorded: boolean; items: HistoricalFile[] }>(
+      await readReportPart(id, "citations", signal),
+      `/reports/${id}/citations`,
+      isReportCitationsShape,
+      "报告引用清单",
+    ),
   reportMarkdown: async (id: string, signal: AbortSignal) => (await readReportPart(id, "markdown", signal)).text(),
   /** 报告二进制下载（Bearer 不进 URL，成功后才触发 Blob 下载）。 */
   downloadReport: (reportId: string, format: "markdown" | "sarif"): Promise<void> =>
@@ -3137,8 +3159,10 @@ export const api = {
     if (res.status === 403) throw new Error("当前账号无权下载该数据包。");
     if (res.status === 410) throw new Error("数据包已过期，请重新导出。");
     if (res.status === 409) {
-      const data = await res.json().catch(() => null);
-      throw new Error(data?.error_code === "ASSET_HISTORY_INVALID" ? data.error : "数据包暂时不可下载，请检查状态或重新导出。");
+      const data = await readOptionalJsonRecord(res);
+      throw new Error(data?.error_code === "ASSET_HISTORY_INVALID" && typeof data.error === "string"
+        ? data.error
+        : "数据包暂时不可下载，请检查状态或重新导出。");
     }
     if (!res.ok) throw new Error(await responseErrorDetail(res));
     return saveFileResponse(res, `export-${id}.deepsonarpack`);
@@ -3155,16 +3179,10 @@ export const api = {
       body: file,
     });
     if (!res.ok) {
-      let detail = "";
-      try {
-        const err = (await res.json()) as { error?: string };
-        detail = err.error ?? "";
-      } catch {
-        /* ignore */
-      }
-      throw new Error(detail || `upload -> ${res.status}`);
+      const { message } = extractJsonErrorDetail(await readOptionalJsonRecord(res));
+      throw new Error(message || `upload -> ${res.status}`);
     }
-    return res.json() as Promise<DataImportRow>;
+    return parseValidatedJsonRecord<DataImportRow>(res, "/imports", isDataImportRowShape, "导入任务记录");
   },
   getImport: (id: string) => get<DataImportRow>(`/imports/${id}`),
   previewImport: (id: string) => send<ImportPreview>("POST", `/imports/${id}/preview`),
@@ -3272,7 +3290,7 @@ export const api = {
     image_keys?: string[];
     items?: Array<{ image_key: string; image_ref: string }>;
   }) => send<{ task: RuntimeImagePullTask }>("POST", "/runtime-images/registry/pull", body ?? {}),
-  runtimeImagesPullStatus: () => get<RuntimeImagePullTask>("/runtime-images/registry/pull-status"),
+  runtimeImagesPullStatus: (signal?: AbortSignal) => get<RuntimeImagePullTask>("/runtime-images/registry/pull-status", signal),
   reconcileRuntimeImagesRegistry: (body?: { repair?: boolean }) =>
     send<{
       checked_at: string;
@@ -3343,9 +3361,9 @@ export const api = {
   revokeToken: (id: string) => send<ApiToken>("POST", `/tokens/${id}/revoke`),
   rotateToken: (id: string) => send<ApiTokenCreated>("POST", `/tokens/${id}/rotate`),
   /** Provider Credential（§6.4，与 API Token 分离） */
-  credentials: () => get<ProviderCredential[]>("/credentials"),
+  credentials: (signal?: AbortSignal) => get<ProviderCredential[]>("/credentials", signal),
   credentialImpact: (id: string) => get<CredentialImpact>(`/credentials/${id}/impact`),
-  credentialProviders: () => get<ProviderAccountCatalogItemView[]>("/credentials/providers"),
+  credentialProviders: (signal?: AbortSignal) => get<ProviderAccountCatalogItemView[]>("/credentials/providers", signal),
   bindableRoleConfigs: () => get<BindableRoleConfig[]>("/role-configs/bindable"),
   /** Provider 绑定列表：仅改 RoleConfig.agent_cli，不整表替换 */
   updateRoleConfigAgentCli: (roleConfigId: string, agent_cli: CurrentAgentCli | null) =>

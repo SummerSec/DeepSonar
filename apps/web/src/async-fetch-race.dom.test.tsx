@@ -1,0 +1,454 @@
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import test from "node:test";
+import { act, createElement } from "react";
+import { JSDOM } from "jsdom";
+import { api, type CanvasNode, type FactDetail, type JobDetail, type JobSummary, type Project } from "./api";
+
+function installDom(url = "http://127.0.0.1/projects/proj-a/tasks") {
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", {
+    url,
+    pretendToBeVisual: true,
+  });
+  dom.window.HTMLElement.prototype.scrollIntoView = () => undefined;
+  const globals: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    Event: dom.window.Event,
+    MouseEvent: dom.window.MouseEvent,
+    localStorage: dom.window.localStorage,
+    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = new Map(Object.keys(globals).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+  for (const [k, v] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, k, { value: v, writable: true, configurable: true });
+  }
+  return {
+    dom,
+    restore() {
+      dom.window.close();
+      for (const [k, desc] of previous) {
+        if (desc) Object.defineProperty(globalThis, k, desc);
+        else Reflect.deleteProperty(globalThis, k);
+      }
+    },
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeFactDetail(id: string, title: string): FactDetail {
+  const usage = {
+    kind: "observation" as const,
+    finding_usage: "none" as const,
+    used_by_finding_ids: [],
+    used_by_findings_truncated: false,
+    attention_required: false,
+    reasons: [],
+    next_action: "none" as const,
+    report_quantity_gate: false,
+    integrity: { status: "ok" as const, blockers: [] },
+  };
+  return {
+    fact: {
+      id,
+      canvas_id: "canvas-1",
+      title,
+      description: `Description for ${title}`,
+      verification_status: "unverified",
+      evidence_kind: "code",
+      evidence_ref: `${id}.ts:1`,
+      job_id: null,
+      finding_id: null,
+      updated_at: "2026-12-24T00:00:00.000Z",
+      usage,
+    },
+    finding: null,
+    job: null,
+    usage,
+    control_check_diagnosis: null,
+    trace: { nodes: [], edges: [] },
+  } as unknown as FactDetail;
+}
+
+function makeJobDetail(id: string, status: string, prompt: string): JobDetail {
+  return {
+    job: {
+      id,
+      project_id: "proj-a",
+      canvas_id: "canvas-1",
+      type: "worker",
+      status,
+      prompt,
+      agent_cli: "pi",
+      agent_snapshot_json: {},
+      payload_json: {},
+      created_at: "2026-12-24T00:00:00.000Z",
+      updated_at: "2026-12-24T00:00:00.000Z",
+    },
+    events: [],
+    human_request: null,
+    human_continuation: null,
+  } as unknown as JobDetail;
+}
+
+test("FactDetailPanel aborts stale fact request and ignores out-of-order resolution or 404 rejection", async () => {
+  const env = installDom();
+  const { createRoot } = await import("react-dom/client");
+  const { ConfirmDialogProvider } = await import("./components/ConfirmDialog");
+  const { FactDetailPanel } = await import("./FactDetailPanel");
+
+  const origApi = { ...api };
+  const signals = new Map<string, AbortSignal | undefined>();
+  const reqA = deferred<FactDetail>();
+  const reqB = deferred<FactDetail>();
+
+  Object.assign(api, {
+    fact: (_canvasId: string, factId: string, signal?: AbortSignal) => {
+      signals.set(factId, signal);
+      return factId === "fact-a" ? reqA.promise : reqB.promise;
+    },
+  });
+
+  const root = createRoot(env.dom.window.document.getElementById("root")!);
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          ConfirmDialogProvider,
+          null,
+          createElement(FactDetailPanel, {
+            canvasId: "canvas-1",
+            factId: "fact-a",
+            onClose: () => undefined,
+            onOpenFinding: () => undefined,
+            onOpenJob: () => undefined,
+          }),
+        ),
+      );
+    });
+
+    assert.equal(signals.get("fact-a")?.aborted, false);
+
+    // 迅速切换到 fact-b
+    await act(async () => {
+      root.render(
+        createElement(
+          ConfirmDialogProvider,
+          null,
+          createElement(FactDetailPanel, {
+            canvasId: "canvas-1",
+            factId: "fact-b",
+            onClose: () => undefined,
+            onOpenFinding: () => undefined,
+            onOpenJob: () => undefined,
+          }),
+        ),
+      );
+    });
+
+    assert.equal(signals.get("fact-a")?.aborted, true, "切换 factId 时必须中止旧请求");
+    assert.equal(signals.get("fact-b")?.aborted, false);
+
+    // 新请求 fact-b 先返回
+    await act(async () => {
+      reqB.resolve(makeFactDetail("fact-b", "FACT_TITLE_B"));
+      await Promise.resolve();
+    });
+    assert.ok(env.dom.window.document.body.textContent?.includes("FACT_TITLE_B"));
+
+    // 即使旧请求 fact-a 延迟返回，也绝不能覆盖 fact-b
+    await act(async () => {
+      reqA.resolve(makeFactDetail("fact-a", "FACT_TITLE_A_STALE"));
+      await Promise.resolve();
+    });
+    const text = env.dom.window.document.body.textContent ?? "";
+    assert.ok(text.includes("FACT_TITLE_B"));
+    assert.ok(!text.includes("FACT_TITLE_A_STALE"));
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    Object.assign(api, origApi);
+    env.restore();
+  }
+});
+
+test("Sidebar aborts stale api.job request when switching canvas nodes", async () => {
+  const env = installDom();
+  const { createRoot } = await import("react-dom/client");
+  const { ConfirmDialogProvider } = await import("./components/ConfirmDialog");
+  const { Sidebar } = await import("./Sidebar");
+
+  const origApi = { ...api };
+  const signals = new Map<string, AbortSignal | undefined>();
+  const jobA = deferred<JobDetail>();
+  const jobB = deferred<JobDetail>();
+
+  Object.assign(api, {
+    job: (jobId: string, signal?: AbortSignal) => {
+      signals.set(jobId, signal);
+      return jobId === "job-a" ? jobA.promise : jobB.promise;
+    },
+  });
+
+  const nodeA: CanvasNode = {
+    id: "node-a",
+    node_type: "job",
+    title: "Node A",
+    body_json: {},
+    x: 0,
+    y: 0,
+    w: 200,
+    h: 100,
+    status: "succeeded",
+    verification_status: null,
+    job_id: "job-a",
+    updated_at: "2026-12-24T00:00:00.000Z",
+  };
+  const nodeB: CanvasNode = {
+    ...nodeA,
+    id: "node-b",
+    title: "Node B",
+    job_id: "job-b",
+  };
+
+  const root = createRoot(env.dom.window.document.getElementById("root")!);
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          ConfirmDialogProvider,
+          null,
+          createElement(Sidebar, {
+            node: nodeA,
+            canvasId: "canvas-1",
+            onClose: () => undefined,
+          }),
+        ),
+      );
+    });
+    assert.equal(signals.get("job-a")?.aborted, false);
+
+    await act(async () => {
+      root.render(
+        createElement(
+          ConfirmDialogProvider,
+          null,
+          createElement(Sidebar, {
+            node: nodeB,
+            canvasId: "canvas-1",
+            onClose: () => undefined,
+          }),
+        ),
+      );
+    });
+    assert.equal(signals.get("job-a")?.aborted, true, "切换节点时必须中止旧 job 请求");
+
+    await act(async () => {
+      jobB.resolve(makeJobDetail("job-b", "succeeded", "PROMPT_B_FRESH"));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      jobA.resolve(makeJobDetail("job-a", "failed", "PROMPT_A_STALE"));
+      await Promise.resolve();
+    });
+
+    const text = env.dom.window.document.body.textContent ?? "";
+    assert.ok(text.includes("Node B"));
+    assert.ok(!text.includes("PROMPT_A_STALE"));
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    Object.assign(api, origApi);
+    env.restore();
+  }
+});
+
+test("JobsPage polling guards against out-of-order stale poll overwriting newer job status", async (context) => {
+  const hooks = registerHooks({
+    load(url, options, nextLoad) {
+      if (url.endsWith("/TerminalPanel.tsx")) {
+        return { format: "module", source: "export function TerminalPanel() { return null; }", shortCircuit: true };
+      }
+      if (url.endsWith(".css")) {
+        return { format: "module", source: "export {};", shortCircuit: true };
+      }
+      return nextLoad(url, options);
+    },
+  });
+  context.after(() => hooks.deregister());
+  const env = installDom("http://127.0.0.1/jobs");
+  const { createRoot } = await import("react-dom/client");
+  const { MemoryRouter } = await import("react-router-dom");
+  const { ConfirmDialogProvider } = await import("./components/ConfirmDialog");
+  const { JobsPage } = await import("./pages/JobsPage");
+
+  const origApi = { ...api };
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+  const intervals: Array<() => void> = [];
+  globalThis.setInterval = ((fn: () => void) => {
+    intervals.push(fn);
+    return intervals.length as unknown as ReturnType<typeof setInterval>;
+  }) as typeof setInterval;
+  globalThis.clearInterval = (() => undefined) as typeof clearInterval;
+
+  const jobCalls: Array<{ signal?: AbortSignal; d: ReturnType<typeof deferred<JobSummary[]>> }> = [];
+  Object.assign(api, {
+    projects: async () => [] as Project[],
+    jobs: (_opts?: unknown, signal?: AbortSignal) => {
+      const d = deferred<JobSummary[]>();
+      jobCalls.push({ signal, d });
+      return d.promise;
+    },
+  });
+
+  const makeRow = (id: string, prompt: string, status: string): JobSummary => ({
+    id,
+    project_id: "proj-a",
+    project_name: "Demo",
+    canvas_id: "canvas-1",
+    canvas_title: prompt,
+    type: "worker",
+    status,
+    agent_cli: "pi",
+    model: "model-1",
+    created_at: "2026-12-24T00:00:00.000Z",
+    updated_at: "2026-12-24T00:00:00.000Z",
+  } as unknown as JobSummary);
+
+  const root = createRoot(env.dom.window.document.getElementById("root")!);
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          MemoryRouter,
+          { initialEntries: ["/jobs"] },
+          createElement(ConfirmDialogProvider, null, createElement(JobsPage)),
+        ),
+      );
+    });
+    assert.equal(jobCalls.length, 1);
+    assert.equal(jobCalls[0]!.signal?.aborted, false);
+
+    // 触发下一次轮询，此时第一次请求仍在途
+    await act(async () => {
+      intervals[0]?.();
+    });
+    assert.equal(jobCalls.length, 2);
+    assert.equal(jobCalls[0]!.signal?.aborted, true, "新轮询开始时必须中止旧在途请求");
+
+    // 新轮询先完成
+    await act(async () => {
+      jobCalls[1]!.d.resolve([makeRow("job-fresh", "FRESH_CANVAS_STATUS", "succeeded")]);
+      await Promise.resolve();
+    });
+    assert.ok(env.dom.window.document.body.textContent?.includes("FRESH_CANVAS_STATUS"));
+
+    // 旧轮询迟到返回，绝不能把列表回写成旧状态
+    await act(async () => {
+      jobCalls[0]!.d.resolve([makeRow("job-stale", "STALE_CANVAS_STATUS", "running")]);
+      await Promise.resolve();
+    });
+    const text = env.dom.window.document.body.textContent ?? "";
+    assert.ok(text.includes("FRESH_CANVAS_STATUS"));
+    assert.ok(!text.includes("STALE_CANVAS_STATUS"));
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    globalThis.setInterval = origSetInterval;
+    globalThis.clearInterval = origClearInterval;
+    Object.assign(api, origApi);
+    env.restore();
+  }
+});
+
+test("ProjectLayout aborts stale api.projects request when switching projectId", async () => {
+  const env = installDom("http://127.0.0.1/projects/proj-a/tasks");
+  const { createRoot } = await import("react-dom/client");
+  const { MemoryRouter, Route, Routes, useNavigate } = await import("react-router-dom");
+  const { ProjectLayout } = await import("./pages/ProjectLayout");
+
+  const origApi = { ...api };
+  const calls: Array<{ signal?: AbortSignal; d: ReturnType<typeof deferred<Project[]>> }> = [];
+  Object.assign(api, {
+    projects: (signal?: AbortSignal) => {
+      const d = deferred<Project[]>();
+      calls.push({ signal, d });
+      return d.promise;
+    },
+  });
+
+  let navigateTo!: (to: string) => void;
+  function NavHarness() {
+    navigateTo = useNavigate();
+    return createElement(ProjectLayout);
+  }
+
+  const root = createRoot(env.dom.window.document.getElementById("root")!);
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          MemoryRouter,
+          { initialEntries: ["/projects/proj-a/tasks"] },
+          createElement(
+            Routes,
+            null,
+            createElement(
+              Route,
+              { path: "/projects/:projectId/*", element: createElement(NavHarness) },
+            ),
+          ),
+        ),
+      );
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.signal?.aborted, false);
+
+    await act(async () => {
+      navigateTo("/projects/proj-b/tasks");
+    });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0]!.signal?.aborted, true, "切换项目路由时必须中止旧项目列表请求");
+
+    await act(async () => {
+      calls[1]!.d.resolve([
+        { id: "proj-a", name: "PROJECT_A_STALE" } as Project,
+        { id: "proj-b", name: "PROJECT_B_FRESH" } as Project,
+      ]);
+      await Promise.resolve();
+    });
+    assert.ok(env.dom.window.document.body.textContent?.includes("PROJECT_B_FRESH"));
+
+    // 旧请求迟到返回，不得覆盖当前项目标题
+    await act(async () => {
+      calls[0]!.d.resolve([{ id: "proj-a", name: "PROJECT_A_STALE" } as Project]);
+      await Promise.resolve();
+    });
+    const text = env.dom.window.document.body.textContent ?? "";
+    assert.ok(text.includes("PROJECT_B_FRESH"));
+    assert.ok(!text.includes("PROJECT_A_STALE"));
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    Object.assign(api, origApi);
+    env.restore();
+  }
+});

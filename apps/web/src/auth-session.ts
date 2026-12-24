@@ -7,6 +7,7 @@
  *   按当前活跃用户会话单飞复核 GET /api/auth/me，防止并发重复复核与旧会话迟到误清。
  */
 import { ApiRequestError } from "./login-error";
+import { readOptionalJsonRecord } from "./api-response-guard";
 
 const SESSION_TOKEN_KEY = "deepsonar_session";
 const API_TOKEN_KEY = "deepsonar_api_token";
@@ -322,14 +323,13 @@ function verifyUserSessionWithMe(snapshot: AuthRequestSnapshot): Promise<void> {
     if (res.status === 401) {
       sessionInvalid = true;
     } else if (res.ok) {
-      try {
-        const body = (await res.json()) as { auth_required?: boolean; authenticated?: boolean } | null;
-        if (body && body.auth_required === true && body.authenticated === false) {
-          sessionInvalid = true;
-        }
-      } catch {
-        // 响应损坏时保守保留现状
+      const body = await readOptionalJsonRecord(res);
+      if (!body) {
+        // 响应损坏或非对象时保守保留现状
         return;
+      }
+      if (body.auth_required === true && body.authenticated === false) {
+        sessionInvalid = true;
       }
     } else {
       // 5xx / 429 / 403 等非 401 响应不作为会话过期依据

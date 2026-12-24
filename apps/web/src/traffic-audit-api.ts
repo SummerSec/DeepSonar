@@ -1,4 +1,5 @@
 import { authFetch } from "./auth-session";
+import { extractJsonErrorDetail, parseValidatedJson, readOptionalJsonRecord } from "./api-response-guard";
 
 export interface TrafficPathEvidence {
   target_host: string | null;
@@ -484,16 +485,10 @@ async function trafficFetch<T>(path: string, init?: RequestInit): Promise<T> {
   };
   const res = await authFetch(path, { ...init, headers });
   if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
-    try {
-      const err = (await res.json()) as { error?: string; error_code?: string };
-      detail = [err.error_code, err.error].filter(Boolean).join(": ") || detail;
-    } catch {
-      // ignore non-json error body
-    }
-    throw new Error(detail);
+    const { detail } = extractJsonErrorDetail(await readOptionalJsonRecord(res));
+    throw new Error(detail || `HTTP ${res.status}`);
   }
-  return res.json() as Promise<T>;
+  return parseValidatedJson<T>(res, path);
 }
 
 export function decodeBase64Payload(base64: string | null | undefined): { text: string; isBinary: boolean; byteLength: number } {
@@ -560,14 +555,8 @@ export const trafficAuditApi = {
     const path = buildTrafficDownloadEndpoint(evidenceId, part);
     const res = await authFetch(path);
     if (!res.ok) {
-      let detail = `HTTP ${res.status}`;
-      try {
-        const err = (await res.json()) as { error?: string; error_code?: string };
-        detail = [err.error_code, err.error].filter(Boolean).join(": ") || detail;
-      } catch {
-        // ignore non-json error body
-      }
-      throw new Error(detail);
+      const { detail } = extractJsonErrorDetail(await readOptionalJsonRecord(res));
+      throw new Error(detail || `HTTP ${res.status}`);
     }
     const blob = await res.blob();
     const ext = part === "envelope" ? "json" : "bin";

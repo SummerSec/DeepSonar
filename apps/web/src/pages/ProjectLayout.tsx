@@ -39,10 +39,16 @@ export function ProjectLayout() {
 
   useEffect(() => {
     if (!projectId) return;
+    const controller = new AbortController();
     api
-      .projects()
-      .then((ps) => setProject(ps.find((p) => p.id === projectId) ?? null))
-      .catch(() => setProject(null));
+      .projects(controller.signal)
+      .then((ps) => {
+        if (!controller.signal.aborted) setProject(ps.find((p) => p.id === projectId) ?? null);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setProject(null);
+      });
+    return () => controller.abort();
   }, [projectId]);
 
   const syncEdges = useCallback(() => {

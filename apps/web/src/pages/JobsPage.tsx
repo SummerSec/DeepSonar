@@ -1,5 +1,5 @@
 import { useJobRerun, CredentialRepairNotice } from "../useJobRerun";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, type JobSummary, type Project } from "../api";
 import { JobDetailPanel } from "../JobDetailPanel";
@@ -60,51 +60,50 @@ export function JobsPage() {
   const [busy, setBusy] = useState<string | null>(null);
   const rerunAction = useJobRerun(searchParams.toString());
   const [loading, setLoading] = useState(true);
+  const jobsRequestSeqRef = useRef(0);
+  const jobsControllerRef = useRef<AbortController | null>(null);
 
-  // 拉全量队列，筛选在前端做，才能同时展示「筛选后 / 全量」
-  const reload = () =>
-    api
-      .jobs({})
+  // 拉全量队列，筛选在前端做，才能同时展示「筛选后 / 全量」；单调序号 + AbortController 防止慢轮询回写旧状态
+  const reload = useCallback(() => {
+    jobsControllerRef.current?.abort();
+    const controller = new AbortController();
+    jobsControllerRef.current = controller;
+    const seq = ++jobsRequestSeqRef.current;
+    return api
+      .jobs({}, controller.signal)
       .then((list) => {
+        if (controller.signal.aborted || seq !== jobsRequestSeqRef.current) return;
         setRows(list);
         setError(null);
         setLoading(false);
       })
       .catch((e) => {
+        if (controller.signal.aborted || seq !== jobsRequestSeqRef.current) return;
         setError(String(e));
         setLoading(false);
       });
-
-  useEffect(() => {
-    api.projects().then(setProjects).catch(() => {});
   }, []);
 
   useEffect(() => {
-    let stop = false;
-    const tick = () => {
-      api
-        .jobs({})
-        .then((list) => {
-          if (!stop) {
-            setRows(list);
-            setError(null);
-            setLoading(false);
-          }
-        })
-        .catch((e) => {
-          if (!stop) {
-            setError(String(e));
-            setLoading(false);
-          }
-        });
-    };
-    tick();
-    const t = setInterval(tick, 5000);
+    const controller = new AbortController();
+    api
+      .projects(controller.signal)
+      .then((list) => {
+        if (!controller.signal.aborted) setProjects(list);
+      })
+      .catch(() => { /* best-effort: fallback project labels come from job rows */ });
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    void reload();
+    const t = setInterval(() => void reload(), 5000);
     return () => {
-      stop = true;
+      jobsRequestSeqRef.current += 1;
+      jobsControllerRef.current?.abort();
       clearInterval(t);
     };
-  }, []);
+  }, [reload]);
 
   const setParam = (key: "status" | "type" | "project" | "canvas" | "cli" | "model", values: string[]) => {
     const next = new URLSearchParams(searchParams);

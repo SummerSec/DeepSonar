@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import type { DeviceEvent, DeviceLease, DeviceRegistry, DeviceRigPush, DeviceSummary } from "../api";
 import { useAuth } from "../auth";
@@ -76,22 +76,38 @@ export function DevicesPage() {
   const canRead = canAccessAnyScope(me, ["tasks:read"]);
   const canManage = deviceCanManage(me);
 
+  const loadSeqRef = useRef(0);
+  const loadControllerRef = useRef<AbortController | null>(null);
+
   const load = useCallback(async () => {
+    loadControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadControllerRef.current = controller;
+    const seq = ++loadSeqRef.current;
     setError(null);
     try {
-      const [nextRegistry, nextLeases] = await Promise.all([api.deviceRegistry(), api.deviceLeases()]);
+      const [nextRegistry, nextLeases] = await Promise.all([
+        api.deviceRegistry(controller.signal),
+        api.deviceLeases(controller.signal),
+      ]);
+      if (controller.signal.aborted || seq !== loadSeqRef.current) return;
       setRegistry(nextRegistry);
       setLeases(nextLeases.leases);
     } catch (cause) {
+      if (controller.signal.aborted || seq !== loadSeqRef.current) return;
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted && seq === loadSeqRef.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     if (canRead) void load();
     else setLoading(false);
+    return () => {
+      loadSeqRef.current += 1;
+      loadControllerRef.current?.abort();
+    };
   }, [canRead, load]);
 
   const runAction = useCallback(

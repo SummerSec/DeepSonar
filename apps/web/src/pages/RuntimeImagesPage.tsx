@@ -298,6 +298,8 @@ export function RuntimeImagesPage() {
   const [platformFilter, setPlatformFilter] = useState<string | null>(null);
   const marketplaceRequestGeneration = useRef(0);
   const registryRequestGeneration = useRef(0);
+  const pullStatusRequestGeneration = useRef(0);
+  const pullStatusController = useRef<AbortController | null>(null);
   const autoPersistedPullTaskId = useRef<string | null>(null);
   const previousPullRef = useRef<{ taskId: string | null; status: RuntimeImagePullTask["status"] | undefined; completed: number }>({
     taskId: null,
@@ -386,10 +388,9 @@ export function RuntimeImagesPage() {
     };
   }, [projectId, search]);
   useEffect(() => {
-    api
-      .credentials()
-      .then((items) => setCredentials(items.filter((item) => item.kind === "oci_registry")))
-      .catch(() => {});
+    const controller = new AbortController();
+    api.credentials(controller.signal).then((items) => { if (!controller.signal.aborted) setCredentials(items.filter((item) => item.kind === "oci_registry")); }).catch(() => { /* best-effort: oci credential list optional */ });
+    return () => controller.abort();
   }, []);
   useEffect(() => {
     if (projectId) {
@@ -415,15 +416,24 @@ export function RuntimeImagesPage() {
     retryingProjectBinds.current.clear();
     setPendingBindEpoch(0);
   }, [projectId]);
-  useEffect(() => {
-    void api.runtimeImagesPullStatus().then(setPullStatus).catch((cause) => setError(cause instanceof Error ? `获取拉取状态失败：${cause.message}` : "获取拉取状态失败"));
-  }, [projectId]);
+  const pollPullStatus = (prefixError: boolean) => {
+    pullStatusController.current?.abort();
+    const controller = new AbortController();
+    pullStatusController.current = controller;
+    const gen = ++pullStatusRequestGeneration.current;
+    void api.runtimeImagesPullStatus(controller.signal).then((next) => {
+      if (!controller.signal.aborted && gen === pullStatusRequestGeneration.current) setPullStatus(next);
+    }).catch((cause) => {
+      if (controller.signal.aborted || gen !== pullStatusRequestGeneration.current) return;
+      const msg = cause instanceof Error ? cause.message : String(cause);
+      setError(prefixError ? (cause instanceof Error ? `获取拉取状态失败：${msg}` : "获取拉取状态失败") : msg);
+    });
+  };
+  useEffect(() => { pollPullStatus(true); return () => { ++pullStatusRequestGeneration.current; pullStatusController.current?.abort(); }; }, [projectId]);
   useEffect(() => {
     if (!shouldKeepPollingPullStatus(pullStatus?.status, pendingProjectBinds.current.size)) return;
-    const timer = window.setInterval(() => {
-      void api.runtimeImagesPullStatus().then(setPullStatus).catch((cause) => setError(cause instanceof Error ? cause.message : String(cause)));
-    }, 2_000);
-    return () => window.clearInterval(timer);
+    const timer = window.setInterval(() => pollPullStatus(false), 2_000);
+    return () => { window.clearInterval(timer); ++pullStatusRequestGeneration.current; pullStatusController.current?.abort(); };
   }, [pullStatus?.status, pendingBindEpoch]);
   useEffect(() => {
     const prev = previousPullRef.current;
