@@ -8,6 +8,12 @@
 
 import type { AutodispatchTriggerSignal } from "@deepsonar/shared-types";
 import type { sql } from "../../db.js";
+import {
+  evaluateConsecutiveSameErrorCircuit,
+  formatGoalDispatcherFailureDetail,
+  GOAL_DISPATCHER_SAME_ERROR_CIRCUIT_THRESHOLD,
+  normalizeGoalDispatcherErrorCode,
+} from "./circuit-breaker.js";
 
 export const GOAL_AUTOPILOT_NOTIFY_CHANNEL = "deepsonar_goal_autopilot";
 
@@ -161,12 +167,15 @@ export async function onGoalDispatcherJobTerminal(
     : isFailed
       ? "dispatcher_job_failed"
       : "no_decision_submitted";
+  const normalizedErrorCode = isFailed && !isStaleRevision
+    ? normalizeGoalDispatcherErrorCode(error, status)
+    : null;
   const reasonDetail = isStaleRevision
     ? (isFailed
       ? `目标修订 v${goalRevision} 的调度 Job 异常结束（${status}${error ? `: ${error.slice(0, 200)}` : ""}），当前目标已更新至 v${currentRevision}，已忽略旧版结果并唤醒新目标。`
       : `目标修订 v${goalRevision} 的调度 Job 正常结束但未提交决策，当前目标已更新至 v${currentRevision}，已忽略旧版结果并唤醒新目标。`)
     : isFailed
-      ? `目标调度 Job 异常结束（${status}${error ? `: ${error.slice(0, 200)}` : ""}）。`
+      ? formatGoalDispatcherFailureDetail({ status, error, errorCode: normalizedErrorCode })
       : "目标调度 Job 正常结束但未提交派发或休眠决策。";
 
   await tx`
@@ -187,6 +196,49 @@ export async function onGoalDispatcherJobTerminal(
       });
     }
     return;
+  }
+
+  if (isFailed && round.status === "active") {
+    const recentDecisions = await tx<Array<{
+      goal_round_id: string;
+      goal_revision: number;
+      outcome: string;
+      reason_code: string | null;
+      reason_detail: string | null;
+    }>>`
+      SELECT
+        goal_round_id::text AS goal_round_id,
+        goal_revision,
+        outcome,
+        reason_code,
+        reason_detail
+      FROM project_autodispatch_decisions
+      WHERE project_id = ${projectId}::uuid
+        AND goal_round_id = ${goalRoundId}::uuid
+        AND goal_revision = ${goalRevision}
+      ORDER BY created_at DESC, id DESC
+      LIMIT ${GOAL_DISPATCHER_SAME_ERROR_CIRCUIT_THRESHOLD}`;
+
+    const circuit = evaluateConsecutiveSameErrorCircuit(recentDecisions, {
+      goalRoundId,
+      goalRevision,
+      threshold: GOAL_DISPATCHER_SAME_ERROR_CIRCUIT_THRESHOLD,
+    });
+    if (circuit.tripped && circuit.detail) {
+      await tx`
+        UPDATE project_goal_rounds
+        SET status = 'paused',
+            autopilot_enabled = false,
+            sleep_reason_code = 'no_progress_halted',
+            sleep_reason_detail = ${circuit.detail},
+            consecutive_no_progress = consecutive_no_progress + 1,
+            updated_at = now()
+        WHERE id = ${goalRoundId}::uuid AND status = 'active' AND revision = ${goalRevision}`;
+      console.warn(
+        `[goal-autopilot] 同错连续熔断触发 project=${projectId} round=${goalRoundId} rev=${goalRevision} error_code=${circuit.errorCode} count=${circuit.consecutiveFailures}`,
+      );
+      return;
+    }
   }
 
   await tx`

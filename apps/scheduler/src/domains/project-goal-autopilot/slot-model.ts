@@ -327,9 +327,15 @@ export function computeProjectStateFingerprint(input: ProjectStateFingerprintInp
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
 }
 
+import {
+  evaluateConsecutiveSameErrorCircuit,
+  type GoalDispatcherCircuitDecisionSample,
+} from "./circuit-breaker.js";
+
 export type AutopilotGateDecision =
   | { action: "skip"; reason: "project_inactive" | "no_round" | "round_not_active" | "autopilot_paused" | "in_flight_decision" | "no_free_slots" | "sleep_fingerprint_unchanged" | "cooldown" }
   | { action: "suspend_platform"; cause_code: string; detail: string }
+  | { action: "trip_error_circuit"; error_code: string; consecutive_failures: number; detail: string }
   | { action: "halt_no_progress"; consecutive_no_progress: number }
   | { action: "spawn_dispatcher"; allowed_dispatch_count: number };
 
@@ -342,6 +348,8 @@ const BYPASS_COOLDOWN_AND_SLEEP_SIGNALS = new Set<AutodispatchTriggerSignal>([
 export function evaluateAutopilotGate(input: {
   projectActive: boolean;
   round: {
+    id?: string;
+    revision?: number;
     status: GoalRoundStatus;
     autopilot_enabled: boolean;
     max_dispatch_per_wake: number;
@@ -354,6 +362,7 @@ export function evaluateAutopilotGate(input: {
   stateFingerprint: string;
   triggerSignal: AutodispatchTriggerSignal;
   lastDecisionAtMs: number | null;
+  recentDecisions?: readonly GoalDispatcherCircuitDecisionSample[];
   nowMs?: number;
   cooldownMs?: number;
 }): AutopilotGateDecision {
@@ -368,6 +377,21 @@ export function evaluateAutopilotGate(input: {
       cause_code: input.platformBlocker.cause_code ?? "platform_blocked",
       detail: input.platformBlocker.detail ?? "平台处于阻塞或维护状态，已熔断自动补位。",
     };
+  }
+
+  if (input.recentDecisions && input.recentDecisions.length > 0) {
+    const circuit = evaluateConsecutiveSameErrorCircuit(input.recentDecisions, {
+      goalRoundId: input.round.id ?? null,
+      goalRevision: typeof input.round.revision === "number" ? input.round.revision : null,
+    });
+    if (circuit.tripped && circuit.errorCode && circuit.detail) {
+      return {
+        action: "trip_error_circuit",
+        error_code: circuit.errorCode,
+        consecutive_failures: circuit.consecutiveFailures,
+        detail: circuit.detail,
+      };
+    }
   }
 
   if (input.round.consecutive_no_progress >= MAX_CONSECUTIVE_NO_PROGRESS) {

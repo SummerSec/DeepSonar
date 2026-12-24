@@ -16,6 +16,14 @@ import {
   allowedPlatformTools,
 } from "@deepsonar/shared-types";
 import { onGoalDispatcherJobTerminal } from "./terminal.js";
+import { updateProjectGoalState } from "./store.js";
+import {
+  evaluateConsecutiveSameErrorCircuit,
+  GOAL_DISPATCHER_CIRCUIT_RESET_REASON_CODE,
+  GOAL_DISPATCHER_SAME_ERROR_CIRCUIT_THRESHOLD,
+  isAutoRecoverableGoalDispatcherError,
+  normalizeGoalDispatcherErrorCode,
+} from "./circuit-breaker.js";
 import {
   MAX_CONSECUTIVE_NO_PROGRESS,
   clampMaxDispatchPerWake,
@@ -545,6 +553,15 @@ test("ADR-0034 异常终态闭环：onGoalDispatcherJobTerminal 补读 payload�
       const found = insertedDecisions.find((d) => String(d.decision_job_id) === jobId);
       return found ? [{ id: "dec-1", reason_code: String(found.reason_code) }] : [];
     }
+    if (query.startsWith("SELECT goal_round_id::text AS goal_round_id, goal_revision, outcome, reason_code, reason_detail FROM project_autodispatch_decisions")) {
+      const targetRoundId = String(values[1]);
+      const targetRevision = Number(values[2]);
+      const limit = Number(values[3] ?? 3);
+      return [...insertedDecisions]
+        .reverse()
+        .filter((d) => String(d.goal_round_id) === targetRoundId && Number(d.goal_revision) === targetRevision)
+        .slice(0, limit);
+    }
     if (query.startsWith("SELECT id::text AS id, revision, status, autopilot_enabled FROM project_goal_rounds")) {
       if (query.includes("FOR UPDATE")) lockedRoundForUpdate = true;
       return [{
@@ -651,4 +668,230 @@ test("ADR-0034 异常终态闭环：onGoalDispatcherJobTerminal 补读 payload�
   // 3. PlatformToolName 枚举不得存在重复工具名
   const uniqueTools = new Set(PlatformToolName.options);
   assert.equal(uniqueTools.size, PlatformToolName.options.length, "PlatformToolName 枚举不得包含重复工具名");
+});
+
+test("goal_dispatcher 连续同错熔断：同错 3 次自动暂停本轮 autopilot，异错/瞬时错不误熔断，人工恢复后重置计数", async () => {
+  // 1. 错误码归一化与可自动恢复分类
+  assert.equal(normalizeGoalDispatcherErrorCode("FROZEN_FINDING_PROTOCOL_MISSING", "failed"), "FROZEN_FINDING_PROTOCOL_MISSING");
+  assert.equal(
+    normalizeGoalDispatcherErrorCode("job 11111111-1111-4111-8111-111111111111 缺少冻结的 Agent 运行快照", "failed"),
+    "FROZEN_SNAPSHOT_MISSING",
+  );
+  assert.equal(
+    normalizeGoalDispatcherErrorCode("RoleConfig 绑定的凭据不可用（status=disabled）", "failed"),
+    "CREDENTIAL_UNAVAILABLE",
+  );
+  assert.equal(normalizeGoalDispatcherErrorCode("HTTP 429 rate limit exceeded", "failed"), "TRANSIENT_RATE_LIMIT");
+  assert.equal(normalizeGoalDispatcherErrorCode("reaper_timeout", "timeout"), "REAPER_TIMEOUT");
+  assert.equal(isAutoRecoverableGoalDispatcherError("FROZEN_FINDING_PROTOCOL_MISSING"), false);
+  assert.equal(isAutoRecoverableGoalDispatcherError("TRANSIENT_RATE_LIMIT"), true);
+  assert.equal(isAutoRecoverableGoalDispatcherError("REAPER_TIMEOUT"), true);
+
+  // 2. 纯函数评估：异错穿插与瞬时错误不触发同错熔断；相同不可恢复错误连续 3 次精确熔断
+  const roundId = "22222222-2222-4222-8222-222222222222";
+  const mixed = evaluateConsecutiveSameErrorCircuit([
+    { goal_round_id: roundId, goal_revision: 1, outcome: "failed", reason_detail: "[error_code=FROZEN_FINDING_PROTOCOL_MISSING]" },
+    { goal_round_id: roundId, goal_revision: 1, outcome: "failed", reason_detail: "[error_code=CREDENTIAL_UNAVAILABLE]" },
+    { goal_round_id: roundId, goal_revision: 1, outcome: "failed", reason_detail: "[error_code=FROZEN_FINDING_PROTOCOL_MISSING]" },
+  ], { goalRoundId: roundId, goalRevision: 1 });
+  assert.equal(mixed.tripped, false);
+  assert.equal(mixed.consecutiveFailures, 1);
+
+  const transient = evaluateConsecutiveSameErrorCircuit([
+    { goal_round_id: roundId, goal_revision: 1, outcome: "failed", reason_detail: "[error_code=TRANSIENT_RATE_LIMIT]" },
+    { goal_round_id: roundId, goal_revision: 1, outcome: "failed", reason_detail: "[error_code=TRANSIENT_RATE_LIMIT]" },
+    { goal_round_id: roundId, goal_revision: 1, outcome: "failed", reason_detail: "[error_code=TRANSIENT_RATE_LIMIT]" },
+  ], { goalRoundId: roundId, goalRevision: 1 });
+  assert.equal(transient.tripped, false);
+  assert.equal(transient.autoRecoverable, true);
+
+  // 3. 端到端状态流转：失败 1 → 失败 2 → 失败 3（自动暂停熔断）→ 后续评估拦截 → 人工 resume 重置 → 可重新调度且需重新满 3 次才再次熔断
+  const projectId = "11111111-1111-4111-8111-111111111111";
+  const roundState = {
+    id: roundId,
+    project_id: projectId,
+    round_number: 1,
+    revision: 1,
+    goal_text: "持续审计项目暴露面",
+    status: "active" as "active" | "paused",
+    autopilot_enabled: true,
+    max_dispatch_per_wake: 2,
+    sleep_reason_code: null as string | null,
+    sleep_reason_detail: null as string | null,
+    sleep_state_fingerprint: null as string | null,
+    consecutive_no_progress: 0,
+  };
+  const decisions: Array<{
+    project_id: string;
+    goal_round_id: string;
+    goal_revision: number;
+    decision_job_id: string | null;
+    outcome: string;
+    reason_code: string | null;
+    reason_detail: string | null;
+  }> = [];
+
+  const execSql = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+    const query = strings.join("?").replace(/\s+/g, " ").trim();
+    if (query.startsWith("SELECT id::text AS id, status FROM projects")) {
+      return [{ id: projectId, status: "active" }];
+    }
+    if (query.startsWith("SELECT * FROM project_goal_rounds")) {
+      return [{ ...roundState }];
+    }
+    if (query.startsWith("SELECT id::text AS id, reason_code FROM project_autodispatch_decisions")) {
+      const jobId = String(values[0]);
+      const found = decisions.find((d) => d.decision_job_id === jobId);
+      return found ? [{ id: "existing", reason_code: found.reason_code }] : [];
+    }
+    if (query.startsWith("SELECT id::text AS id, revision, status, autopilot_enabled FROM project_goal_rounds")) {
+      return [{
+        id: roundState.id,
+        revision: roundState.revision,
+        status: roundState.status,
+        autopilot_enabled: roundState.autopilot_enabled,
+      }];
+    }
+    if (query.startsWith("INSERT INTO project_autodispatch_decisions")) {
+      if (query.includes("decision_job_id")) {
+        decisions.push({
+          project_id: String(values[0]),
+          goal_round_id: String(values[1]),
+          goal_revision: Number(values[2]),
+          decision_job_id: String(values[5]),
+          outcome: String(values[6]),
+          reason_code: values[7] ? String(values[7]) : null,
+          reason_detail: values[8] ? String(values[8]) : null,
+        });
+      } else {
+        decisions.push({
+          project_id: String(values[0]),
+          goal_round_id: String(values[1]),
+          goal_revision: Number(values[2]),
+          decision_job_id: null,
+          outcome: "skipped_no_change",
+          reason_code: String(values[3]),
+          reason_detail: "人工恢复自动推进，已重置同错连续熔断计数。",
+        });
+      }
+      return [];
+    }
+    if (query.startsWith("SELECT goal_round_id::text AS goal_round_id, goal_revision, outcome, reason_code, reason_detail FROM project_autodispatch_decisions")) {
+      const targetRoundId = String(values[1]);
+      const targetRevision = Number(values[2]);
+      const limit = Number(values[3] ?? GOAL_DISPATCHER_SAME_ERROR_CIRCUIT_THRESHOLD);
+      return [...decisions]
+        .reverse()
+        .filter((d) => d.goal_round_id === targetRoundId && d.goal_revision === targetRevision)
+        .slice(0, limit);
+    }
+    if (query.startsWith("UPDATE project_goal_rounds SET status = 'paused', autopilot_enabled = false, sleep_reason_code = 'no_progress_halted'")) {
+      roundState.status = "paused";
+      roundState.autopilot_enabled = false;
+      roundState.sleep_reason_code = "no_progress_halted";
+      roundState.sleep_reason_detail = String(values[0]);
+      roundState.consecutive_no_progress += 1;
+      return [];
+    }
+    if (query.startsWith("UPDATE project_goal_rounds SET consecutive_no_progress = consecutive_no_progress + 1")) {
+      roundState.consecutive_no_progress += 1;
+      return [];
+    }
+    if (query.startsWith("UPDATE project_goal_rounds SET status = 'active', autopilot_enabled = true")) {
+      roundState.status = "active";
+      roundState.autopilot_enabled = true;
+      roundState.sleep_reason_code = null;
+      roundState.sleep_reason_detail = null;
+      roundState.sleep_state_fingerprint = null;
+      roundState.consecutive_no_progress = 0;
+      return [{ ...roundState }];
+    }
+    if (query === "SAVEPOINT goal_autopilot_notify" || query === "RELEASE SAVEPOINT goal_autopilot_notify" || query.startsWith("SELECT pg_notify(")) {
+      return [];
+    }
+    throw new Error(`unexpected query in circuit breaker test: ${query}`);
+  };
+  const fakeDb = Object.assign(execSql, {
+    begin: async <T>(fn: (tx: typeof execSql) => Promise<T>) => fn(execSql),
+  }) as never;
+
+  const jobPayload = {
+    goal_round_id: roundId,
+    goal_revision: 1,
+    trigger_signal: "project_idle",
+    state_fingerprint: "fp-1",
+  };
+
+  // 第 1、2 次同错失败：保持 active，尚未触发熔断
+  await onGoalDispatcherJobTerminal(fakeDb, { id: "aaaaaaaa-0001-4000-8000-000000000001", project_id: projectId, payload_json: jobPayload }, "failed", "FROZEN_FINDING_PROTOCOL_MISSING");
+  assert.equal(roundState.status, "active");
+  assert.equal(roundState.autopilot_enabled, true);
+
+  await onGoalDispatcherJobTerminal(fakeDb, { id: "aaaaaaaa-0002-4000-8000-000000000002", project_id: projectId, payload_json: jobPayload }, "failed", "FROZEN_FINDING_PROTOCOL_MISSING");
+  assert.equal(roundState.status, "active");
+  assert.equal(roundState.autopilot_enabled, true);
+
+  // 第 3 次同错失败：立即熔断并自动暂停本轮 autopilot
+  await onGoalDispatcherJobTerminal(fakeDb, { id: "aaaaaaaa-0003-4000-8000-000000000003", project_id: projectId, payload_json: jobPayload }, "failed", "FROZEN_FINDING_PROTOCOL_MISSING");
+  assert.equal(roundState.status, "paused", "连续 3 次不可自动恢复同错后必须自动暂停该轮 autopilot");
+  assert.equal(roundState.autopilot_enabled, false);
+  assert.equal(roundState.sleep_reason_code, "no_progress_halted");
+  assert.match(roundState.sleep_reason_detail ?? "", /FROZEN_FINDING_PROTOCOL_MISSING/);
+  assert.match(roundState.sleep_reason_detail ?? "", /连续失败 3 次/);
+
+  // 熔断后评估门禁直接跳过（0 LLM / 0 沙箱）
+  const skippedWhilePaused = evaluateAutopilotGate({
+    projectActive: true,
+    round: roundState,
+    platformBlocker: { active: false, cause_code: null, detail: null },
+    inFlightDecisionJobId: null,
+    freeSlots: 2,
+    stateFingerprint: "fp-new",
+    triggerSignal: "project_idle",
+    lastDecisionAtMs: null,
+    recentDecisions: [...decisions].reverse(),
+  });
+  assert.deepEqual(skippedWhilePaused, { action: "skip", reason: "round_not_active" });
+
+  // 防御纵深：即便 round 仍为 active，evaluator 门禁也会在派发前直接识别连续 3 次同错并阻断
+  const defenseGate = evaluateAutopilotGate({
+    projectActive: true,
+    round: { ...roundState, status: "active", autopilot_enabled: true, consecutive_no_progress: 0 },
+    platformBlocker: { active: false, cause_code: null, detail: null },
+    inFlightDecisionJobId: null,
+    freeSlots: 2,
+    stateFingerprint: "fp-new",
+    triggerSignal: "project_idle",
+    lastDecisionAtMs: null,
+    recentDecisions: [...decisions].reverse(),
+  });
+  assert.equal(defenseGate.action, "trip_error_circuit");
+  if (defenseGate.action === "trip_error_circuit") {
+    assert.equal(defenseGate.error_code, "FROZEN_FINDING_PROTOCOL_MISSING");
+    assert.equal(defenseGate.consecutive_failures, 3);
+  }
+
+  // 人工修复问题后执行 resume：恢复 active 并写入 circuit_breaker_reset 重置连续计数
+  const resumed = await updateProjectGoalState(fakeDb, projectId, "resume", "operator");
+  assert.equal(resumed.status, "active");
+  assert.equal(resumed.autopilot_enabled, true);
+  assert.equal(decisions.at(-1)?.reason_code, GOAL_DISPATCHER_CIRCUIT_RESET_REASON_CODE);
+
+  // 恢复后评估门禁放行派发
+  const afterResumeGate = evaluateAutopilotGate({
+    projectActive: true,
+    round: roundState,
+    platformBlocker: { active: false, cause_code: null, detail: null },
+    inFlightDecisionJobId: null,
+    freeSlots: 2,
+    stateFingerprint: "fp-after-fix",
+    triggerSignal: "manual_recheck",
+    lastDecisionAtMs: null,
+    recentDecisions: [...decisions].reverse(),
+  });
+  assert.deepEqual(afterResumeGate, { action: "spawn_dispatcher", allowed_dispatch_count: 2 });
+
+  // 恢复后即使再发生 1 次失败也不会立刻复发熔断（需重新连续失败 3 次）
+  await onGoalDispatcherJobTerminal(fakeDb, { id: "aaaaaaaa-0004-4000-8000-000000000004", project_id: projectId, payload_json: jobPayload }, "failed", "FROZEN_FINDING_PROTOCOL_MISSING");
+  assert.equal(roundState.status, "active", "重置后第 1 次失败不得提前熔断");
 });
