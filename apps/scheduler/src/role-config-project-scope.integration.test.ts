@@ -80,9 +80,10 @@ if (!testDatabaseUrl) {
                (${ownRoleConfigId}, ${roleId}, ${ownProjectId}, 'claude-code', 'claude-sonnet-4-5'),
                (${otherRoleConfigId}, ${roleId}, ${otherProjectId}, 'claude-code', 'claude-sonnet-4-5')`;
       // 策略迁移后列中可能残留旧项目镜像/模型；清扫必须物理清空，而不是只在投影层隐藏。
+      // runtime_image_key 受 runtime_images(image_key) 外键约束，使用种子官方镜像键模拟历史残留。
       await sql`
         UPDATE role_configs
-        SET runtime_image_key = 'legacy-project-image', model = 'legacy-project-model'
+        SET runtime_image_key = 'deepsonar-chrome-audit', model = 'legacy-project-model'
         WHERE id = ${ownRoleConfigId}`;
       const { scrubIgnoredProjectRoleConfigIdentity } = await import("./domains/role-runtime-snapshot/application.js");
       const scrubbed = await scrubIgnoredProjectRoleConfigIdentity(sql, ownProjectId);
