@@ -28,6 +28,12 @@ import {
   type DashboardSignalTab,
   type DashboardWindowSummary,
 } from "../../dashboard-overview";
+import {
+  FINDING_SEVERITY_LABELS,
+  FINDING_VERIFY_LABELS,
+  normalizeFindingSeverityKey,
+  normalizeFindingVerifyKey,
+} from "../../finding-verification";
 import type { TaskAction } from "../../task-workbench/types";
 import { EmptyState, STATUS_LABEL, relativeTime } from "../../ui";
 import { toInspectedFinding, type DashboardInspectedItem, type InspectedFinding } from "./DashboardSignalDrawer";
@@ -53,20 +59,23 @@ const FAILURE_STATUSES = new Set(["failed", "timeout", "orphan"]);
 const ACTIVE_STATUSES = new Set(["pending", "claimed", "provisioning", "running", "waiting_human"]);
 const SEVERITY_RANK: Record<string, number> = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
 
-const SEVERITY_META: Record<string, { label: string; tone: "down" | "high" | "warn" | "neutral" }> = {
-  critical: { label: "严重", tone: "down" },
-  high: { label: "高危", tone: "high" },
-  medium: { label: "中危", tone: "warn" },
-  low: { label: "低危", tone: "neutral" },
-  info: { label: "信息", tone: "neutral" },
+const SEVERITY_TONE: Record<string, "down" | "high" | "warn" | "neutral"> = {
+  critical: "down",
+  high: "high",
+  medium: "warn",
+  low: "neutral",
+  info: "neutral",
+  unset: "neutral",
 };
 
-const VERIFY_META: Record<string, { label: string; tone: "live" | "accent" | "warn" | "neutral" }> = {
-  confirmed: { label: "已确认", tone: "live" },
-  verifying: { label: "验证中", tone: "accent" },
-  pending: { label: "待验证", tone: "neutral" },
-  needs_human: { label: "待人工", tone: "warn" },
-  false_positive: { label: "已排除", tone: "neutral" },
+const VERIFY_TONE: Record<string, "live" | "accent" | "warn" | "down" | "neutral"> = {
+  confirmed: "live",
+  verifying: "accent",
+  pending: "neutral",
+  needs_human: "warn",
+  inconclusive: "warn",
+  refuted: "down",
+  false_positive: "neutral",
 };
 
 const ACTION_KIND_META: Record<
@@ -242,10 +251,12 @@ export function DashboardKeySignals({
 
   const visibleFindings = useMemo(() => {
     if (sliceFilter?.group === "severity") {
-      return rankedFindings.filter((item) => (item.severity ?? "unclassified").toLowerCase() === sliceFilter.key.toLowerCase());
+      const target = sliceFilter.key.trim().toLowerCase();
+      return rankedFindings.filter((item) => normalizeFindingSeverityKey(item.severity) === target);
     }
     if (sliceFilter?.group === "findings") {
-      return rankedFindings.filter((item) => item.verify_status === sliceFilter.key);
+      const target = sliceFilter.key.trim().toLowerCase();
+      return rankedFindings.filter((item) => normalizeFindingVerifyKey(item.verify_status) === target);
     }
     return rankedFindings;
   }, [rankedFindings, sliceFilter]);
@@ -549,8 +560,16 @@ export function DashboardKeySignals({
               onPointerLeave={stableFindings.onLeave}
             >
               {stableFindings.ordered.slice(0, 12).map((finding) => {
-                const sev = SEVERITY_META[(finding.severity ?? "").toLowerCase()] ?? { label: finding.severity ?? "未分级", tone: "neutral" as const };
-                const ver = VERIFY_META[finding.verify_status] ?? { label: finding.verify_status, tone: "neutral" as const };
+                const sevKey = normalizeFindingSeverityKey(finding.severity);
+                const sev = {
+                  label: FINDING_SEVERITY_LABELS[sevKey] ?? finding.severity?.trim() ?? "未分级",
+                  tone: SEVERITY_TONE[sevKey] ?? ("neutral" as const),
+                };
+                const verKey = normalizeFindingVerifyKey(finding.verify_status);
+                const ver = {
+                  label: FINDING_VERIFY_LABELS[verKey] ?? finding.verify_status,
+                  tone: VERIFY_TONE[verKey] ?? ("neutral" as const),
+                };
                 const directHref = finding.canvas_id
                   ? `/projects/${finding.project_id}/tasks/${finding.canvas_id}`
                   : `/projects/${finding.project_id}/findings`;
