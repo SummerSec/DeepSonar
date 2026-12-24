@@ -450,8 +450,8 @@ test("Pi 1.10.0 真实会话含 CRLF/空行/reasoning/toolCall/敏感赋值与�
   const sessionId = "78787878-1111-4111-8111-111111111111";
   const managedSecret = "live-managed-secret-xyz987";
 
-  // 确认 redactPiSessionRecord 保留结构字段且不误伤短字面量（例如正文中的 token: 1 不会把所有 "1" 替换为占位符）
-  const redactedSample = redactPiSessionRecord({
+  // 确认 redactPiSessionRecord 保留结构字段且不误伤短字面量（如 token: 1），同时脱敏未加引号的 Bearer/Basic/api_key/password/Cookie 与 JSON 内凭据
+  const sampleRecord = {
     type: "message",
     id: "m_1",
     parentId: null,
@@ -459,16 +459,68 @@ test("Pi 1.10.0 真实会话含 CRLF/空行/reasoning/toolCall/敏感赋值与�
     message: {
       role: "assistant",
       content: [
-        { type: "text", text: `检查结果：页面 1 返回 token: 1，授权头 api_key="secret_inline_999"，托管值 ${managedSecret}` },
+        {
+          type: "text",
+          text: [
+            `检查结果：页面 1 返回 token: 1，授权头 Authorization: Bearer secret_token_12345，`,
+            `基础认证 Authorization: Basic dXNlcjpwYXNz，`,
+            `未加引号 api_key=sk_unquoted_98765，password=MyRawPass!2026，secret=top_secret_xyz，`,
+            `请求链接 https://target.local/api?api_key=sk_query_555&page=1，`,
+            `Cookie: session_id=cookie_secret_777; csrf=csrf_secret_888，`,
+            `引号赋值 api_key="secret_inline_999"，JSON 输出 {"api_key":"sk_json_333","token":"1"}，`,
+            `托管值 ${managedSecret}`,
+          ].join(""),
+        },
+        {
+          type: "toolCall",
+          id: "call_9",
+          name: "bash",
+          arguments: {
+            command: "curl -H 'Authorization: Bearer arg_bearer_444' https://target.local/v1?access_token=arg_tok_555",
+          },
+        },
       ],
       usage: { input: 100, output: 20, totalTokens: 120 },
     },
-  }, [managedSecret]) as { id: string; message: { content: Array<{ text: string }>; usage: { totalTokens: number } } };
+  };
+  const redactedSample = redactPiSessionRecord(sampleRecord, [managedSecret]) as {
+    id: string;
+    timestamp: string;
+    message: {
+      content: [
+        { text: string },
+        { arguments: { command: string } },
+      ];
+      usage: { totalTokens: number };
+    };
+  };
   assert.equal(redactedSample.id, "m_1");
+  assert.equal(redactedSample.timestamp, "2026-12-24T00:00:01.000Z");
   assert.equal(redactedSample.message.usage.totalTokens, 120);
-  assert.match(redactedSample.message.content[0]!.text, /页面 1 返回/);
-  assert.doesNotMatch(redactedSample.message.content[0]!.text, /secret_inline_999/);
-  assert.doesNotMatch(redactedSample.message.content[0]!.text, new RegExp(managedSecret));
+  const redactedText = redactedSample.message.content[0].text;
+  assert.match(redactedText, /页面 1 返回 token: 1/);
+  assert.match(redactedText, /&page=1/);
+  assert.match(redactedText, /"token":"1"/);
+  for (const leaked of [
+    "secret_token_12345",
+    "dXNlcjpwYXNz",
+    "sk_unquoted_98765",
+    "MyRawPass!2026",
+    "top_secret_xyz",
+    "sk_query_555",
+    "cookie_secret_777",
+    "csrf_secret_888",
+    "secret_inline_999",
+    "sk_json_333",
+    managedSecret,
+  ]) {
+    assert.ok(!redactedText.includes(leaked), `未脱敏凭据泄露: ${leaked}`);
+  }
+  const redactedCmd = redactedSample.message.content[1].arguments.command;
+  assert.doesNotMatch(redactedCmd, /arg_bearer_444/);
+  assert.doesNotMatch(redactedCmd, /arg_tok_555/);
+  // 二次脱敏保持幂等
+  assert.deepEqual(redactPiSessionRecord(redactedSample, [managedSecret]), redactedSample);
 
   const wipe = async (jobId: string) => {
     clearJobEvidenceWritersForTests();
@@ -500,7 +552,7 @@ test("Pi 1.10.0 真实会话含 CRLF/空行/reasoning/toolCall/敏感赋值与�
           stopReason: "stop",
         },
       }),
-      JSON.stringify({ type: "message", id: "tr_05", parentId: "a_04", timestamp: "2026-12-24T10:00:03.000Z", message: { role: "toolResult", toolCallId: "call_1", toolName: "bash", content: [{ type: "text", text: "overview ok token: 1" }], isError: false } }),
+      JSON.stringify({ type: "message", id: "tr_05", parentId: "a_04", timestamp: "2026-12-24T10:00:03.000Z", message: { role: "toolResult", toolCallId: "call_1", toolName: "bash", content: [{ type: "text", text: "overview ok token: 1\ntoken=live_unquoted_tok_777\nAuthorization: Bearer live_unquoted_bearer_999 api_key=live_unquoted_key_888" }], isError: false } }),
     ].join("\r\n") + "\r\n\r\n";
 
     const w1 = new JobEvidenceWriter(hubR1, "pi", attemptR1);
@@ -545,6 +597,11 @@ test("Pi 1.10.0 真实会话含 CRLF/空行/reasoning/toolCall/敏感赋值与�
     assert.match(r2Ctx.nativeSession.content, /\[Historical tool proposal: bash\]/);
     assert.match(r2Ctx.nativeSession.content, /已完成第 1 轮梳理/);
     assert.doesNotMatch(r2Ctx.nativeSession.content, new RegExp(managedSecret));
+    assert.doesNotMatch(r2Ctx.nativeSession.content, /live_unquoted_tok_777/);
+    assert.doesNotMatch(r2Ctx.nativeSession.content, /live_unquoted_bearer_999/);
+    assert.doesNotMatch(r2Ctx.nativeSession.content, /live_unquoted_key_888/);
+    assert.match(r2Ctx.nativeSession.content, /overview ok token: 1/);
+    assert.match(r2Ctx.nativeSession.content, /token=\[已保存密钥\]/);
     assert.doesNotMatch(r2Ctx.nativeSession.content, /internal reasoning should be stripped cleanly/);
 
     // 模拟 Round 2 导入 R1 会话后继续追加记录并归档，再验证 Round 3 链式续接依然命中 restricted_native

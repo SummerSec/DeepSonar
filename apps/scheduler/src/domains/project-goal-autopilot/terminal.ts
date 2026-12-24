@@ -2,12 +2,13 @@
  * ADR-0034: Lightweight, zero-core-dependency notification and terminal-closeout
  * helpers for `goal_dispatcher` system Jobs.
  *
- * Kept free of `core.ts` / `db.ts` runtime imports so terminal hooks and unit
+ * Kept free of `core.ts` runtime imports so terminal hooks and unit
  * tests can execute against any transaction handle without circular bootstrap.
  */
 
 import type { AutodispatchTriggerSignal } from "@deepsonar/shared-types";
 import type { sql } from "../../db.js";
+import { inc } from "../../metrics.js";
 import {
   evaluateConsecutiveSameErrorCircuit,
   formatGoalDispatcherFailureDetail,
@@ -234,6 +235,9 @@ export async function onGoalDispatcherJobTerminal(
             consecutive_no_progress = consecutive_no_progress + 1,
             updated_at = now()
         WHERE id = ${goalRoundId}::uuid AND status = 'active' AND revision = ${goalRevision}`;
+      inc("deepsonar_goal_autopilot_circuit_trips_total", {
+        error_code: circuit.errorCode ?? "UNKNOWN",
+      });
       console.warn(
         `[goal-autopilot] 同错连续熔断触发 project=${projectId} round=${goalRoundId} rev=${goalRevision} error_code=${circuit.errorCode} count=${circuit.consecutiveFailures}`,
       );

@@ -12,7 +12,11 @@ import {
   type JobEvidenceManifest,
 } from "../../evidence.js";
 import { redactJobHumanRequestText } from "../job-control/job-human-request.js";
-import { redactSecretAssignments, redactSecretProjection } from "../../credential-secret-projection.js";
+import {
+  MASKED_SECRET_PLACEHOLDER,
+  redactSecretAssignments,
+  redactSecretProjection,
+} from "../../credential-secret-projection.js";
 import { readContextWindowCompactRetryMarker } from "../../context-window-exceeded.js";
 import { inc } from "../../metrics.js";
 
@@ -113,10 +117,87 @@ export function extractCanvasRevisionFromJobPayload(payloadJson: unknown): strin
   return null;
 }
 
+const PI_AUTHORIZATION_HEADER_PATTERN =
+  /((?:^|[^A-Za-z0-9_-])authorization\s*[:=]\s*(?:(?:Bearer|Basic|Token|Digest|ApiKey)\s+)?)([^\s"',;}\])<>`&，。；！？、]+)/giu;
+const PI_COOKIE_HEADER_PATTERN =
+  /((?:^|[^A-Za-z0-9_-])(?:set-)?cookie\s*[:=]\s*)([^\r\n"'}\])<>，。！？]+)/giu;
+const PI_QUOTED_JSON_SECRET_PATTERN =
+  /((?:\\?["'])([A-Za-z0-9_-]*(?:api[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|id[-_]?token|session[-_]?token|csrf[-_]?token|client[-_]?secret|private[-_]?key|secret[-_]?key|password|passwd|secret|token|credential|authorization|cookie))(?:\\?["'])\s*:\s*(?:\\?["']))([^"'\\]*)(?=\\?["'])/giu;
+const PI_UNQUOTED_SECRET_ASSIGNMENT_PATTERN =
+  /((?:^|[^A-Za-z0-9_-])([A-Za-z0-9_-]*(?:api[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|id[-_]?token|session[-_]?token|csrf[-_]?token|client[-_]?secret|private[-_]?key|secret[-_]?key|password|passwd|secret|token|credential))\s*[:=]\s*(?:(?:Bearer|Basic)\s+)?)([^\s"',;}\])<>`&，。；！？、]+)/giu;
+const PI_STANDALONE_BEARER_PATTERN = /(\bBearer\s+)([A-Za-z0-9._~+/=-]{8,})/giu;
+const PI_TRIVIAL_SECRET_LITERAL_RE = /^(?:true|false|null|undefined|none|n\/a|ok|yes|no)$/iu;
+const PI_TOKEN_COUNT_KEY_RE = /^(?:(?:total|input|output|prompt|completion|max|min|used|remaining|context)[-_]?)?token$/iu;
+
+function isAlreadyRedactedValue(value: string): boolean {
+  const trimmed = value.trim();
+  return !trimmed
+    || trimmed === MASKED_SECRET_PLACEHOLDER
+    || trimmed.startsWith("[已保存密钥")
+    || trimmed === "[Excluded secret]"
+    || trimmed.startsWith("[Excluded");
+}
+
+/** 对 Pi 会话消息正文与工具参数执行就地分组脱敏（不执行短值全局替换，避免误伤正文数字与外层结构）。 */
+function redactPiSessionText(value: string): string {
+  let out = redactSecretAssignments(value);
+  out = out.replace(
+    PI_QUOTED_JSON_SECRET_PATTERN,
+    (full, prefix: string, matchedKey: string, rawVal: string) => {
+      const trimmed = rawVal.trim();
+      if (
+        isAlreadyRedactedValue(trimmed)
+        || PI_TRIVIAL_SECRET_LITERAL_RE.test(trimmed)
+        || (PI_TOKEN_COUNT_KEY_RE.test(matchedKey) && /^\d{1,7}$/u.test(trimmed))
+      ) {
+        return full;
+      }
+      return `${prefix}${MASKED_SECRET_PLACEHOLDER}`;
+    },
+  );
+  out = out.replace(PI_AUTHORIZATION_HEADER_PATTERN, (full, prefix: string, rawVal: string) => {
+    const trimmed = rawVal.trim();
+    if (isAlreadyRedactedValue(trimmed) || PI_TRIVIAL_SECRET_LITERAL_RE.test(trimmed)) return full;
+    return `${prefix}${MASKED_SECRET_PLACEHOLDER}`;
+  });
+  out = out.replace(PI_COOKIE_HEADER_PATTERN, (full, prefix: string, rawVal: string) => {
+    const trimmed = rawVal.trim();
+    if (
+      isAlreadyRedactedValue(trimmed)
+      || PI_TRIVIAL_SECRET_LITERAL_RE.test(trimmed)
+      || /^\d{1,4}$/u.test(trimmed)
+    ) {
+      return full;
+    }
+    return `${prefix}${MASKED_SECRET_PLACEHOLDER}`;
+  });
+  out = out.replace(
+    PI_UNQUOTED_SECRET_ASSIGNMENT_PATTERN,
+    (full, prefix: string, matchedKey: string, rawVal: string) => {
+      const trimmed = rawVal.trim();
+      if (
+        isAlreadyRedactedValue(trimmed)
+        || PI_TRIVIAL_SECRET_LITERAL_RE.test(trimmed)
+        || (PI_TOKEN_COUNT_KEY_RE.test(matchedKey) && /^\d{1,7}$/u.test(trimmed))
+      ) {
+        return full;
+      }
+      return `${prefix}${MASKED_SECRET_PLACEHOLDER}`;
+    },
+  );
+  out = out.replace(PI_STANDALONE_BEARER_PATTERN, (full, prefix: string, rawVal: string) => {
+    if (isAlreadyRedactedValue(rawVal)) return full;
+    if (!/[0-9._~+/=-]|[A-Z].*[a-z]|[a-z].*[A-Z]/u.test(rawVal)) return full;
+    return `${prefix}${MASKED_SECRET_PLACEHOLDER}`;
+  });
+  return out;
+}
+
 /** 仅脱敏 Pi 会话消息载荷文本与工具参数，不破坏外层 JSONL 结构字段且不误伤短字面量。 */
 function redactPiSessionContentValue(value: unknown, key?: string): unknown {
   if (typeof value === "string") {
-    return redactSecretProjection(value, key);
+    const projected = redactSecretProjection(value, key);
+    return typeof projected === "string" ? redactPiSessionText(projected) : projected;
   }
   if (Array.isArray(value)) {
     return value.map((entry) => redactPiSessionContentValue(entry));
@@ -140,8 +221,6 @@ const PI_SESSION_STRUCTURAL_KEYS = new Set([
   "provider",
   "modelId",
   "thinkingLevel",
-  "name",
-  "title",
 ]);
 
 const PI_MESSAGE_STRUCTURAL_KEYS = new Set([

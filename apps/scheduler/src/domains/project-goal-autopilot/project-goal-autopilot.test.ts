@@ -17,6 +17,7 @@ import {
 } from "@deepsonar/shared-types";
 import { onGoalDispatcherJobTerminal } from "./terminal.js";
 import { updateProjectGoalState } from "./store.js";
+import { renderMetrics } from "../../metrics.js";
 import {
   evaluateConsecutiveSameErrorCircuit,
   GOAL_DISPATCHER_CIRCUIT_RESET_REASON_CODE,
@@ -822,22 +823,37 @@ test("goal_dispatcher 连续同错熔断：同错 3 次自动暂停本轮 autopi
     state_fingerprint: "fp-1",
   };
 
-  // 第 1、2 次同错失败：保持 active，尚未触发熔断
+  const readCircuitTripCount = async (errorCode: string): Promise<number> => {
+    const text = await renderMetrics();
+    const escaped = errorCode.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+    const match = new RegExp(`^deepsonar_goal_autopilot_circuit_trips_total\\{error_code="${escaped}"\\}\\s+(\\d+)$`, "mu").exec(text);
+    return match ? Number(match[1]) : 0;
+  };
+  const metricBeforeTrips = await readCircuitTripCount("FROZEN_FINDING_PROTOCOL_MISSING");
+
+  // 第 1、2 次同错失败：保持 active，尚未触发熔断且不递增熔断指标
   await onGoalDispatcherJobTerminal(fakeDb, { id: "aaaaaaaa-0001-4000-8000-000000000001", project_id: projectId, payload_json: jobPayload }, "failed", "FROZEN_FINDING_PROTOCOL_MISSING");
   assert.equal(roundState.status, "active");
   assert.equal(roundState.autopilot_enabled, true);
+  assert.equal(await readCircuitTripCount("FROZEN_FINDING_PROTOCOL_MISSING"), metricBeforeTrips);
 
   await onGoalDispatcherJobTerminal(fakeDb, { id: "aaaaaaaa-0002-4000-8000-000000000002", project_id: projectId, payload_json: jobPayload }, "failed", "FROZEN_FINDING_PROTOCOL_MISSING");
   assert.equal(roundState.status, "active");
   assert.equal(roundState.autopilot_enabled, true);
+  assert.equal(await readCircuitTripCount("FROZEN_FINDING_PROTOCOL_MISSING"), metricBeforeTrips);
 
-  // 第 3 次同错失败：立即熔断并自动暂停本轮 autopilot
+  // 第 3 次同错失败：立即熔断、自动暂停本轮 autopilot 并递增 Prometheus 熔断指标
   await onGoalDispatcherJobTerminal(fakeDb, { id: "aaaaaaaa-0003-4000-8000-000000000003", project_id: projectId, payload_json: jobPayload }, "failed", "FROZEN_FINDING_PROTOCOL_MISSING");
   assert.equal(roundState.status, "paused", "连续 3 次不可自动恢复同错后必须自动暂停该轮 autopilot");
   assert.equal(roundState.autopilot_enabled, false);
   assert.equal(roundState.sleep_reason_code, "no_progress_halted");
   assert.match(roundState.sleep_reason_detail ?? "", /FROZEN_FINDING_PROTOCOL_MISSING/);
   assert.match(roundState.sleep_reason_detail ?? "", /连续失败 3 次/);
+  assert.equal(
+    await readCircuitTripCount("FROZEN_FINDING_PROTOCOL_MISSING"),
+    metricBeforeTrips + 1,
+    "主路径触发同错熔断时必须递增 deepsonar_goal_autopilot_circuit_trips_total",
+  );
 
   // 熔断后评估门禁直接跳过（0 LLM / 0 沙箱）
   const skippedWhilePaused = evaluateAutopilotGate({
