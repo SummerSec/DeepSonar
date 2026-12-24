@@ -2956,10 +2956,12 @@ export const api = {
   sharedAssetPolicy: (projectId: string) => get<SharedAssetPolicy>(`/projects/${projectId}/shared-assets/policy`),
   updateSharedAssetPolicy: (projectId: string, platform_enabled: boolean) =>
     send<SharedAssetPolicy>("PATCH", `/projects/${projectId}/shared-assets/policy`, { platform_enabled }),
-  reclassifyProjectSharedAssets: (projectId: string) =>
-    send<{ scheduled: boolean; rule_revision: number; pending: number }>("POST", `/projects/${projectId}/shared-assets/reclassify`),
-  reclassifyPlatformSharedAssets: () =>
-    send<{ scheduled: boolean; rule_revision: number; pending: number }>("POST", "/platform/shared-assets/reclassify"),
+  reclassifyPlatformSharedAssets: (body?: { dry_run?: boolean }) =>
+    send<{ scheduled: boolean; dry_run: boolean; scope: "global"; rule_revision: number; pending: number }>(
+      "POST",
+      "/platform/shared-assets/reclassify",
+      body ?? {},
+    ),
   uploadProjectSharedAsset: (projectId: string, file: File, key: string, labels?: Record<string, string>) =>
     uploadSharedAsset(`/projects/${projectId}/shared-assets`, file, key, labels),
   uploadFindingSharedAsset: (findingId: string, file: File, key: string, labels?: Record<string, string>) =>

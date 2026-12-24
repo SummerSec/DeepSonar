@@ -470,8 +470,14 @@ test("三类目录声明相同的多值筛选，编辑请求明确区分文件�
   for (const path of ["/projects/{id}/shared-assets", "/findings/{id}/shared-assets", "/platform/shared-assets"]) {
     assert.ok(paths[path].get.parameters.some((p) => p.name === "label"), `${path} 应声明业务标签筛选参数`);
   }
-  assert.ok(paths["/projects/{id}/shared-assets/reclassify"]?.post);
-  assert.ok(paths["/platform/shared-assets/reclassify"]?.post);
+  assert.equal(paths["/projects/{id}/shared-assets/reclassify"], undefined, "项目级写权限不得直接暴露全局维护补算入口");
+  const platformReclassify = paths["/platform/shared-assets/reclassify"]?.post as Record<string, any> | undefined;
+  assert.ok(platformReclassify, "管理员全局补算端点应出现在 OpenAPI 中");
+  assert.ok(platformReclassify.requestBody?.content?.["application/json"]?.schema?.properties?.dry_run);
+  assert.deepEqual(
+    platformReclassify.responses["200"].content["application/json"].schema.required,
+    ["scheduled", "dry_run", "scope", "rule_revision", "pending"],
+  );
 });
 
 function buildUstarArchive(filename: string, body: string): Buffer {
@@ -609,4 +615,33 @@ test("#1806 规则修订递增后旧版记录标记待补算，补算保留人�
   );
   assert.deepEqual(updated.kinds, ["document"]);
   assert.deepEqual(updated.suggestions.kinds, ["source"]);
+});
+
+test("#1806 评审回归：头部采样 2/3/4 字节完整与截断 UTF-8 均正常识别，# 注释开头 Python 与 Markdown 互不误判", async () => {
+  // 1. 256 KiB 采样边界：末尾为完整或截断的 2/3/4 字节 UTF-8 字符均不得误落 limit
+  const jsHeader = "const a = 1;\nconst b = 2;\nexport function run() { return a + b; }\n// ";
+  const utf8Samples: Array<{ name: string; tail: Buffer }> = [
+    { name: "2-byte complete (é)", tail: Buffer.from("é", "utf8") },
+    { name: "2-byte truncated", tail: Buffer.from("é", "utf8").subarray(0, 1) },
+    { name: "3-byte complete (中)", tail: Buffer.from("中", "utf8") },
+    { name: "3-byte truncated (2/3)", tail: Buffer.from("中", "utf8").subarray(0, 2) },
+    { name: "3-byte truncated (1/3)", tail: Buffer.from("中", "utf8").subarray(0, 1) },
+    { name: "4-byte complete (😀)", tail: Buffer.from("😀", "utf8") },
+    { name: "4-byte truncated (3/4)", tail: Buffer.from("😀", "utf8").subarray(0, 3) },
+    { name: "4-byte truncated (1/4)", tail: Buffer.from("😀", "utf8").subarray(0, 1) },
+  ];
+  for (const sample of utf8Samples) {
+    const padBytes = ASSET_INSPECTION_MAX_BYTES - Buffer.byteLength(jsHeader, "utf8") - sample.tail.length;
+    const prefix = Buffer.concat([Buffer.from(jsHeader, "utf8"), Buffer.alloc(padBytes, 0x78), sample.tail]);
+    assert.equal(prefix.length, ASSET_INSPECTION_MAX_BYTES);
+    const observed = await inspect(prefix, undefined, ASSET_INSPECTION_MAX_BYTES + 1024);
+    assert.deepEqual(observed, { ...unknownAsset(), format: "text", evidence: "source", kinds: ["source"] }, `UTF-8 采样边界失败: ${sample.name}`);
+  }
+
+  // 2. # 注释开头、无 shebang 的 Python 脚本应识别为 source，含围栏代码块的 Markdown 仍保持 document
+  const commentedPy = Buffer.from("# sample script\nimport json\n\ndef render():\n    return json.dumps(42)\n");
+  assert.deepEqual(await inspectAsset(commentedPy), { ...unknownAsset(), format: "text", evidence: "source", kinds: ["source"] });
+
+  const markdownWithPy = Buffer.from("# Sample Guide\n\nUse the following snippet to serialize values:\n\n```python\nimport json\n\ndef render():\n    return json.dumps(42)\n```\n");
+  assert.deepEqual(await inspectAsset(markdownWithPy), { ...unknownAsset(), format: "text", evidence: "markdown", kinds: ["document"] });
 });

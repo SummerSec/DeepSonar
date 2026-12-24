@@ -25,6 +25,8 @@ export function AssetDirectoryFilters({ value, onChange, counts, result, labelOp
   const [expanded, setExpanded] = useState(false);
   const [keyword, setKeyword] = useState(value.query ?? "");
   const [composing, setComposing] = useState(false);
+  const [customLabelKey, setCustomLabelKey] = useState<typeof BUSINESS_LABEL_KEYS[number]>("round");
+  const [customLabelVal, setCustomLabelVal] = useState("");
   const search = useRef<HTMLInputElement>(null);
   const activeLabels = Object.entries(value.labels ?? {}).filter(([k, v]) => k && v);
   const applied = [
@@ -124,6 +126,50 @@ export function AssetDirectoryFilters({ value, onChange, counts, result, labelOp
           />
         );
       })}
+      {expanded && (
+        <div className="filter-control">
+          <span>精确标签筛选</span>
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <select
+              aria-label="标签键"
+              value={customLabelKey}
+              onChange={(event) => setCustomLabelKey(event.target.value as typeof BUSINESS_LABEL_KEYS[number])}
+              className="min-h-10 rounded-lg px-2 text-[13px]"
+            >
+              {BUSINESS_LABEL_KEYS.map((key) => (
+                <option key={key} value={key}>{BUSINESS_LABEL_TITLES[key] ?? key}</option>
+              ))}
+            </select>
+            <input
+              aria-label="精确标签值"
+              maxLength={200}
+              placeholder="输入任意精确值（可跨页匹配）"
+              value={customLabelVal}
+              onChange={(event) => setCustomLabelVal(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.nativeEvent.isComposing && customLabelVal.trim()) {
+                  selectLabel(customLabelKey, customLabelVal.trim());
+                  setCustomLabelVal("");
+                }
+              }}
+              className="min-h-10 min-w-[140px] flex-1"
+            />
+            <button
+              type="button"
+              className="ds-chip-btn min-h-10 shrink-0"
+              disabled={!customLabelVal.trim()}
+              onClick={() => {
+                const trimmed = customLabelVal.trim();
+                if (!trimmed) return;
+                selectLabel(customLabelKey, trimmed);
+                setCustomLabelVal("");
+              }}
+            >
+              应用标签
+            </button>
+          </div>
+        </div>
+      )}
     </FilterBar>
   );
 }

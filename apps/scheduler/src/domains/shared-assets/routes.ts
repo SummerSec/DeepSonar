@@ -349,20 +349,6 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
     if (!requireProject(req, reply, projectId) || !requireWriter(req, reply)) return;
     return upload(req, reply, { scope: "project", projectId });
   });
-  app.post("/projects/:id/shared-assets/reclassify", async (req, reply) => {
-    const projectId = Id.parse((req.params as { id: string }).id);
-    if (!requireProject(req, reply, projectId) || !requireWriter(req, reply)) return;
-    const pending = await countPendingAssetClassifications({ type: "project", projectId });
-    requestAssetClassificationBackfill();
-    await audit(req, {
-      action: "shared_asset.reclassify",
-      projectId,
-      resourceType: "shared_asset_classification",
-      resourceId: projectId,
-      after: { scope: "project", rule_revision: ASSET_RULE_REVISION, pending },
-    });
-    return { scheduled: true, rule_revision: ASSET_RULE_REVISION, pending };
-  });
 
   app.get("/projects/:id/shared-assets/policy", async (req, reply) => {
     const projectId = Id.parse((req.params as { id: string }).id);
@@ -411,16 +397,20 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
   });
   app.post("/platform/shared-assets/reclassify", async (req, reply) => {
     if (!requireWriter(req, reply, true)) return;
-    const pending = await countPendingAssetClassifications({ type: "platform" });
-    requestAssetClassificationBackfill();
-    await audit(req, {
-      action: "shared_asset.reclassify",
-      projectId: null,
-      resourceType: "shared_asset_classification",
-      resourceId: "platform",
-      after: { scope: "platform", rule_revision: ASSET_RULE_REVISION, pending },
-    });
-    return { scheduled: true, rule_revision: ASSET_RULE_REVISION, pending };
+    const body = z.object({ dry_run: z.boolean().optional() }).strict().parse(req.body ?? {});
+    const dryRun = body.dry_run === true;
+    const pending = await countPendingAssetClassifications({ type: "all" });
+    if (!dryRun) {
+      requestAssetClassificationBackfill();
+      await audit(req, {
+        action: "shared_asset.reclassify",
+        projectId: null,
+        resourceType: "shared_asset_classification",
+        resourceId: "global",
+        after: { scope: "global", rule_revision: ASSET_RULE_REVISION, pending },
+      });
+    }
+    return { scheduled: !dryRun, dry_run: dryRun, scope: "global", rule_revision: ASSET_RULE_REVISION, pending };
   });
 
   app.post("/shared-assets/:id/archive", async (req, reply) => {

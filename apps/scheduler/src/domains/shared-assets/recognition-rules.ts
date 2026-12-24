@@ -581,19 +581,26 @@ function looksLikeSource(text: string, minLines = 1): boolean {
 
 function decodeUtf8Prefix(bytes: Buffer): string | undefined {
   if (bytes.includes(0)) return;
-  let end = bytes.length;
+  let leadPos = bytes.length;
   let walked = 0;
-  while (end > 0 && walked < 3 && (bytes[end - 1]! & 0xc0) === 0x80) {
-    end--;
+  while (leadPos > 0 && walked < 3 && (bytes[leadPos - 1]! & 0xc0) === 0x80) {
+    leadPos--;
     walked++;
   }
-  if (end > 0) {
-    const lead = bytes[end - 1]!;
+  let validEnd = bytes.length;
+  if (leadPos > 0) {
+    const lead = bytes[leadPos - 1]!;
     const expected = (lead & 0x80) === 0 ? 1 : (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
-    if (expected > 1 && end - 1 + expected > bytes.length) end--;
+    if (expected > 1 && leadPos - 1 + expected > bytes.length) {
+      validEnd = leadPos - 1;
+    } else if (expected === 1 && walked > 0) {
+      validEnd = leadPos;
+    }
+  } else if (walked > 0) {
+    validEnd = 0;
   }
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, Math.max(0, end)));
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, Math.max(0, validEnd)));
   } catch {
     return;
   }
@@ -721,14 +728,11 @@ async function inspectTruncatedPrefix(bytes: Buffer): Promise<AssetObservations>
   if (/^\[?\d{4}-/.test(text) && timestampedLog(text, 3)) {
     return { ...bare, evidence: "timestamped_log", kinds: ["log"] };
   }
-  if (looksLikeShebangScript(text, 2) || looksLikeCSource(text, 3)) {
+  if (looksLikeShebangScript(text, 2) || looksLikeCSource(text, 3) || looksLikeSource(text, 3)) {
     return { ...bare, evidence: "source", kinds: ["source"] };
   }
   if (/^#{1,3} +\S/m.test(text) && /\n[ \t\r]*\n\S/.test(text)) {
     return { ...bare, evidence: "markdown", kinds: ["document"] };
-  }
-  if (looksLikeSource(text, 3)) {
-    return { ...bare, evidence: "source", kinds: ["source"] };
   }
   if (await delimitedTable(completePrefix, 3)) {
     return { ...bare, evidence: "delimited_table", kinds: ["dataset"] };
@@ -786,15 +790,12 @@ async function inspectContents(bytes: Buffer, maxTextBytes: number, truncated = 
       ? { ...bare, evidence, domains: ["desktop"], platforms: ["macos"], kinds: ["config"] }
       : { ...bare, evidence };
   }
-  if (looksLikeShebangScript(text) || looksLikeCSource(text)) {
+  // 说明书和教程常在正文中引用函数。仅当整份文本满足源码头部声明且无顶层散文行时判定为 source，避免 `# 注释` 开头的 Python 被误判为 Markdown。
+  if (looksLikeShebangScript(text) || looksLikeCSource(text) || looksLikeSource(text)) {
     return { ...bare, evidence: "source", kinds: ["source"] };
   }
   if (/^#{1,3} +\S/m.test(text) && /\n[ \t\r]*\n\S/.test(text)) {
     return { ...bare, evidence: "markdown", kinds: ["document"] };
-  }
-  // 说明书和教程常在正文中引用函数。只用文件开头的声明和整份结构给出建议，不用中间的一行判定整份文件。
-  if (looksLikeSource(text)) {
-    return { ...bare, evidence: "source", kinds: ["source"] };
   }
   if (/^\[?\d{4}-/.test(text) && timestampedLog(text)) return { ...bare, evidence: "timestamped_log", kinds: ["log"] };
   if (await delimitedTable(input)) return { ...bare, evidence: "delimited_table", kinds: ["dataset"] };

@@ -22,12 +22,14 @@ async function observe(row: Record<string, unknown>, signal: AbortSignal): Promi
 }
 
 export async function countPendingAssetClassifications(scope: {
-  type: "project" | "platform";
+  type: "all" | "project" | "platform";
   projectId?: string;
 }): Promise<number> {
-  const owner = scope.type === "platform"
-    ? sql`a.scope_type='platform'`
-    : sql`a.scope_type='project' AND a.project_id=${scope.projectId!}`;
+  const owner = scope.type === "all"
+    ? sql`TRUE`
+    : scope.type === "platform"
+      ? sql`a.scope_type='platform'`
+      : sql`a.scope_type='project' AND a.project_id=${scope.projectId!}`;
   const [row] = await sql`
     SELECT count(*)::int AS pending
       FROM shared_assets a

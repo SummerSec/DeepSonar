@@ -237,7 +237,6 @@ const ROUTE_SCOPES: Record<string, string> = {
   "DELETE /findings/:id/links/:linkId": "findings:write",
   "GET /projects/:id/shared-assets": "assets:read",
   "POST /projects/:id/shared-assets": "assets:write",
-  "POST /projects/:id/shared-assets/reclassify": "assets:write",
   "GET /projects/:id/shared-assets/policy": "assets:read",
   "PATCH /projects/:id/shared-assets/policy": "assets:write",
   "GET /findings/:id/shared-assets": "assets:read",

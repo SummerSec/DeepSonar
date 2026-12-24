@@ -290,7 +290,6 @@ POST /projects/:id/exports
 POST /projects/:id/exports/preview
 POST /projects/:id/finding-research/recluster
 POST /projects/:id/shared-assets
-POST /projects/:id/shared-assets/reclassify
 POST /projects/:id/tasks
 POST /runtime-images/:id([0-9a-fA-F-]{36})/adopt-local
 POST /runtime-images/:id([0-9a-fA-F-]{36})/detect-local
@@ -599,7 +598,6 @@ POST /projects/{id}/exports
 POST /projects/{id}/exports/preview
 POST /projects/{id}/finding-research/recluster
 POST /projects/{id}/shared-assets
-POST /projects/{id}/shared-assets/reclassify
 POST /projects/{id}/tasks
 POST /runtime-image-versions/{id}/rescan
 POST /runtime-image-versions/{id}/status

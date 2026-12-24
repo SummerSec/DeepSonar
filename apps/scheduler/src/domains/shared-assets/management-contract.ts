@@ -74,9 +74,11 @@ export const assetPolicyResponses = {
 
 export const assetReclassifyResponses = {
   "200": {
-    type: "object", required: ["scheduled", "rule_revision", "pending"],
+    type: "object", required: ["scheduled", "dry_run", "scope", "rule_revision", "pending"],
     properties: {
-      scheduled: { type: "boolean", enum: [true] },
+      scheduled: { type: "boolean" },
+      dry_run: { type: "boolean" },
+      scope: { type: "string", enum: ["global"] },
       rule_revision: { type: "integer", minimum: 1 },
       pending: { type: "integer", minimum: 0 },
     },

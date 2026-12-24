@@ -1472,6 +1472,18 @@ test("#1806 分类显示词表覆盖全部新增格式与审计证据代码，�
   assert.ok(option2, "应列出当前资产中的轮次值 2");
   await act(async () => { option2.click(); });
   assert.deepEqual(queries.at(-1)?.labels, { round: "2" });
+
+  // 即使目标轮次值不在当前已加载页中，仍可通过精确标签筛选输入任意值并下发查询
+  const valueInput = document.querySelector<HTMLInputElement>('input[aria-label="精确标签值"]');
+  assert.ok(valueInput, "展开筛选后应提供跨页精确标签值输入框");
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(valueInput, "99");
+    valueInput.dispatchEvent(new window.Event("input", { bubbles: true }));
+    valueInput.dispatchEvent(new window.Event("change", { bubbles: true }));
+  });
+  await click("应用标签");
+  assert.deepEqual(queries.at(-1)?.labels, { round: "99" });
+
   await click("清空筛选");
   assert.equal(queries.at(-1)?.labels, undefined);
 });
