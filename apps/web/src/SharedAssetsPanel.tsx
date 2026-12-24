@@ -252,8 +252,14 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
   const counts = directory?.awaitingCounts ? null : directory?.counts ?? null;
   const [policy, setPolicy] = useState<SharedAssetPolicy | null>(null);
   const [policyError, setPolicyError] = useState(false);
-  const [retentionEnabledDraft, setRetentionEnabledDraft] = useState(false);
-  const [retentionDaysDraft, setRetentionDaysDraft] = useState("90");
+  const [retentionDraft, setRetentionDraft] = useState<{ enabled: boolean; days: string } | null>(null);
+  const savedEnabled = Boolean(policy?.retention_enabled);
+  const savedDays = policy?.retention_days ?? 90;
+  const retention = retentionDraft ?? { enabled: savedEnabled, days: String(savedDays) };
+  const days = Number(retention.days);
+  const validDays = Number.isInteger(days) && days >= 1 && days <= 3650;
+  const retentionChanged = retention.enabled !== savedEnabled || days !== savedDays;
+  const retentionInput = useRef<HTMLInputElement>(null);
   const [sweepPreview, setSweepPreview] = useState<SharedAssetRetentionSweepResult | null>(null);
   const [sweepAction, setSweepAction] = useState<"preview" | "archive" | null>(null);
   const sweepBusy = sweepAction !== null;
@@ -261,6 +267,7 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
   const previewButton = useRef<HTMLButtonElement>(null);
   const [filter, setFilter] = useState<SharedAssetFilter>({});
   const [busy, setBusy] = useState(false);
+  const canSaveRetention = retentionChanged && validDays && !busy && !sweepBusy;
   const [loading, setLoading] = useState(true);
   const [retryPage, setRetryPage] = useState<PageAction | null>(null);
   const section = useRef<HTMLElement>(null);
@@ -329,8 +336,7 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
       .then((value) => {
         if (!active) return;
         setPolicy(value);
-        setRetentionEnabledDraft(Boolean(value.retention_enabled));
-        setRetentionDaysDraft(String(value.retention_days ?? 90));
+        setSweepPreview(null);
         setPolicyError(false);
       })
       .catch(() => { if (active) setPolicyError(true); });
@@ -448,7 +454,7 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
 
   function refresh() { setReload({}); }
   async function sweepRetention(action: "preview" | "archive", trigger: HTMLButtonElement) {
-    if (!projectId || busy || sweepBusy) return;
+    if (!projectId || busy || sweepBusy || retentionChanged) return;
     setSweepAction(action); setError(null); setNotice(null);
     let preview: SharedAssetRetentionSweepResult | null = null;
     try {
@@ -618,49 +624,34 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
               {writable && (
                 <div className="flex flex-wrap items-center gap-3">
                   <label className="ds-check-label text-[12px] text-[var(--text)]">
-                    <input
-                      type="checkbox"
-                      checked={retentionEnabledDraft}
-                      disabled={busy || sweepBusy}
-                      onChange={(event) => {
-                        setRetentionEnabledDraft(event.target.checked);
+                    <input type="checkbox" checked={retention.enabled} disabled={busy || sweepBusy}
+                      onChange={event => {
+                        setRetentionDraft({ ...retention, enabled: event.target.checked });
                         setSweepPreview(null);
-                      }}
-                    />
+                      }} />
                     启用自动归档
                   </label>
                   <label className="inline-flex items-center gap-1.5 text-[12px] text-[var(--text)]">
-                    <span>保留天数</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={3650}
-                      value={retentionDaysDraft}
+                    <span className="whitespace-nowrap">保留天数</span>
+                    <input ref={retentionInput} type="number" min={1} max={3650} value={retention.days} aria-invalid={!validDays}
                       disabled={busy || sweepBusy}
-                      onChange={(event) => {
-                        setRetentionDaysDraft(event.target.value);
+                      onChange={event => {
+                        setRetentionDraft({ ...retention, days: event.target.value });
                         setSweepPreview(null);
                       }}
-                      className="theme-input-surface ds-input w-24 py-1 text-[12px]"
-                    />
+                      className="theme-input-surface ds-input w-24 py-1 text-[12px]" />
                   </label>
-                  <button
-                    type="button"
-                    disabled={busy || sweepBusy}
-                    className="ds-chip-btn min-h-9 text-[12px]"
+                  <button type="button" disabled={!validDays} aria-disabled={!canSaveRetention}
+                    className="ds-chip-btn min-h-9 text-[12px] aria-disabled:opacity-50"
                     onClick={async () => {
-                      const days = Number.parseInt(retentionDaysDraft, 10);
-                      if (retentionEnabledDraft && (!Number.isInteger(days) || days < 1 || days > 3650)) {
-                        setError({ message: "保留天数须为 1 至 3650 的整数。" });
-                        return;
-                      }
+                      if (!canSaveRetention) return;
                       setBusy(true); setError(null); setNotice(null);
                       try {
                         const savedPolicy = await api.updateSharedAssetPolicy(projectId, {
-                          retention_enabled: retentionEnabledDraft,
-                          retention_days: retentionEnabledDraft ? days : (Number.isInteger(days) && days >= 1 && days <= 3650 ? days : null),
+                          retention_enabled: retention.enabled, retention_days: days,
                         });
                         setPolicy(savedPolicy);
+                        setRetentionDraft(null);
                         setSweepPreview(null);
                         setNotice(savedPolicy.retention_enabled
                           ? `已开启自动归档策略（保留 ${savedPolicy.retention_days} 天）。`
@@ -673,13 +664,21 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
                   >
                     保存保留策略
                   </button>
-                  <button ref={previewButton} type="button" aria-disabled={busy || sweepBusy}
+                  {retentionChanged && <>
+                    <button type="button" className="ds-chip-btn min-h-9 text-[12px]" disabled={busy || sweepBusy}
+                      onClick={() => {
+                        setRetentionDraft(null);
+                        retentionInput.current?.focus({ preventScroll: true });
+                      }}>撤销修改</button>
+                    <span role="status">{validDays ? "请先保存或撤销修改，再预览归档影响。" : "保留天数须为 1 至 3650 的整数。"}</span>
+                  </>}
+                  <button ref={previewButton} type="button" disabled={retentionChanged} aria-disabled={retentionChanged || busy || sweepBusy}
                     className="ds-chip-btn min-h-9 text-[12px]"
                     onClick={event => sweepRetention("preview", event.currentTarget)}
                   >
                     {sweepAction === "preview" ? "评估中…" : "预览归档影响"}
                   </button>
-                  {policy.retention_enabled && batchSize > 0 && (
+                  {!retentionChanged && savedEnabled && batchSize > 0 && (
                     <button type="button" aria-disabled={busy || sweepBusy}
                       className="ds-primary-btn min-h-9 text-[12px]"
                       onClick={event => sweepRetention("archive", event.currentTarget)}

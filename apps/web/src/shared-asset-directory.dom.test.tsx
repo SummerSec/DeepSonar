@@ -1434,7 +1434,7 @@ test("项目共享文件列表行与详情抽屉均保留「用于任务」入�
 });
 
 test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保护原因与显式开启的保留归档预览", async t => {
-  const { root, document, button, click } = await setup(t);
+  const { root, dom, document, button, click } = await setup(t);
   const { AuthProvider } = await import("./auth");
   const { SharedAssetsPanel } = await import("./SharedAssetsPanel");
   const sweepCalls: Array<{ dry_run?: boolean; limit?: number }> = [];
@@ -1511,16 +1511,9 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
   };
   t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
   t.mock.method(api, "sharedAssetPolicy", async () => ({ ...currentPolicy }));
-  t.mock.method(api, "updateSharedAssetPolicy", async (_projectId: string, patch: unknown) => {
+  t.mock.method(api, "updateSharedAssetPolicy", async (_projectId: string, patch: { retention_enabled: boolean; retention_days: number }) => {
     policyUpdates.push(patch);
-    currentPolicy = {
-      project_id: "proj-usage",
-      platform_enabled: false,
-      retention_enabled: true,
-      retention_days: 90,
-      retention_action: "archive" as const,
-      revision: 1,
-    };
+    currentPolicy = { ...currentPolicy, ...patch, revision: currentPolicy.revision + 1 };
     return { ...currentPolicy };
   });
   t.mock.method(api, "sweepSharedAssetRetention", async (_projectId: string, body: { dry_run?: boolean; limit?: number }) => {
@@ -1533,7 +1526,7 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
       project_id: "proj-usage",
       dry_run: body?.dry_run !== false,
       retention_enabled: true,
-      retention_days: 90,
+      retention_days: currentPolicy.retention_days,
       action: "archive" as const,
       scanned: total,
       eligible_count: total,
@@ -1574,6 +1567,46 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
   await act(async () => { retentionCheckbox.click(); });
   await click("保存保留策略");
   assert.deepEqual(policyUpdates, [{ retention_enabled: true, retention_days: 90 }]);
+
+  const days = document.querySelector<HTMLInputElement>("input[type=number]")!;
+  const enterDays = (value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(days, value);
+    days.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  for (const [value, expected] of [["1e2", 100], ["1", 1], ["3650", 3650], ["100", 100]] as const) {
+    await enterDays(value);
+    await click("保存保留策略");
+    assert.equal(document.activeElement, button("保存保留策略"));
+    assert.deepEqual(policyUpdates.at(-1), { retention_enabled: true, retention_days: expected });
+  }
+  const savedCount = policyUpdates.length;
+  for (const value of ["90.5", "0", "", "3651"]) {
+    await enterDays(value);
+    const save = button("保存保留策略")!;
+    assert.equal(save.disabled, true, `不能保存“${value}”天`);
+    await act(async () => { save.click(); });
+  }
+  assert.equal(policyUpdates.length, savedCount);
+  await click("撤销修改");
+
+  eligible = 1;
+  for (const edit of [() => enterDays("30"), () => act(async () => { retentionCheckbox.click(); })]) {
+    await click("预览归档影响");
+    assert.ok(button("本次最多归档 1 项"));
+    const calls = sweepCalls.length;
+    await edit();
+    assert.equal(button("本次最多归档 1 项"), undefined);
+    const previewButton = button("预览归档影响")!;
+    assert.equal(previewButton.disabled, true);
+    await act(async () => { previewButton.click(); });
+    assert.equal(sweepCalls.length, calls);
+    await click("撤销修改");
+    assert.equal(document.activeElement, days);
+    assert.equal(days.value, "100");
+    assert.equal(retentionCheckbox.checked, true);
+    assert.equal(button("本次最多归档 1 项"), undefined);
+  }
+  assert.equal(policyUpdates.length, savedCount);
 
   for (const total of [100, 101]) {
     eligible = total;
