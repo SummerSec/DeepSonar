@@ -3,4 +3,5 @@ export * from "./catalog.js";
 export * from "./job-selection.js";
 export * from "./on-demand-delivery.js";
 export * from "./preview.js";
+export * from "./usage-retention.js";
 export { withVerifiedAssetRead } from "./verified-read.js";

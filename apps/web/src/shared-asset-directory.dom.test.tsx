@@ -1420,3 +1420,149 @@ test("项目共享文件列表行与详情抽屉均保留「用于任务」入�
   assert.match(fromDrawer.search, new RegExp(`asset_sha256=${"2".repeat(64)}`));
   assert.equal((fromDrawer.state as { sharedAssetInputs: Array<{ version_id: string }> }).sharedAssetInputs[0]?.version_id, "ver-2");
 });
+
+test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保护原因与显式开启的保留归档预览", async t => {
+  const { root, document, click } = await setup(t);
+  const { AuthProvider } = await import("./auth");
+  const { SharedAssetsPanel } = await import("./SharedAssetsPanel");
+  const sweepCalls: Array<{ dry_run?: boolean }> = [];
+  const policyUpdates: unknown[] = [];
+
+  const rowAsset: SavedAsset = {
+    ...asAsset(preview(2)),
+    id: "asset-usage-1",
+    version_id: "ver-usage-2",
+    version: 2,
+    current_version: 2,
+    logical_key: "audit/poc.tar.gz",
+    usage: {
+      observation_state: "no_recorded_usage",
+      candidate_count: 4,
+      delivered_count: 0,
+      cited_count: 0,
+      preview_ok_count: 0,
+      download_ok_count: 0,
+      access_failed_count: 1,
+      last_used_at: null,
+      last_accessed_at: null,
+    },
+    versions_usage: [
+      {
+        version_id: "ver-usage-2",
+        version: 2,
+        bytes: 2048,
+        created_at: "2026-12-10T00:00:00Z",
+        observation_state: "no_recorded_usage",
+        candidate_count: 2,
+        delivered_count: 0,
+        cited_count: 0,
+        preview_ok_count: 0,
+        download_ok_count: 0,
+        access_failed_count: 1,
+        last_used_at: null,
+        last_accessed_at: null,
+      },
+      {
+        version_id: "ver-usage-1",
+        version: 1,
+        bytes: 1024,
+        created_at: "2026-09-01T00:00:00Z",
+        observation_state: "no_recorded_usage",
+        candidate_count: 2,
+        delivered_count: 0,
+        cited_count: 0,
+        preview_ok_count: 0,
+        download_ok_count: 0,
+        access_failed_count: 0,
+        last_used_at: null,
+        last_accessed_at: null,
+      },
+    ],
+    retention: {
+      enabled: false,
+      retention_days: null,
+      action: "archive",
+      eligible: false,
+      expires_at: null,
+      hold_reasons: ["retention_disabled"],
+    },
+  };
+
+  let currentPolicy = {
+    project_id: "proj-usage",
+    platform_enabled: false,
+    retention_enabled: false,
+    retention_days: null as number | null,
+    retention_action: "archive" as const,
+    revision: 0,
+  };
+  t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
+  t.mock.method(api, "sharedAssetPolicy", async () => ({ ...currentPolicy }));
+  t.mock.method(api, "updateSharedAssetPolicy", async (_projectId: string, patch: unknown) => {
+    policyUpdates.push(patch);
+    currentPolicy = {
+      project_id: "proj-usage",
+      platform_enabled: false,
+      retention_enabled: true,
+      retention_days: 90,
+      retention_action: "archive" as const,
+      revision: 1,
+    };
+    return { ...currentPolicy };
+  });
+  t.mock.method(api, "sweepSharedAssetRetention", async (_projectId: string, body?: { dry_run?: boolean }) => {
+    sweepCalls.push({ ...(body ?? {}) });
+    return {
+      project_id: "proj-usage",
+      dry_run: body?.dry_run !== false,
+      retention_enabled: true,
+      retention_days: 90,
+      action: "archive" as const,
+      scanned: 1,
+      eligible_count: 1,
+      archived_count: body?.dry_run === false ? 1 : 0,
+      protected_counts: {},
+      candidates: [{
+        asset_id: "asset-usage-1",
+        logical_key: "audit/poc.tar.gz",
+        current_version: 2,
+        latest_version_created_at: "2026-12-10T00:00:00Z",
+        expires_at: "2027-03-10T00:00:00Z",
+      }],
+    };
+  });
+  t.mock.method(api, "projectSharedAssets", async () => ({
+    items: [rowAsset], offset: 0, limit: 50, result_revision: "d".repeat(64),
+    counts: { exact: 1, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
+  }));
+  t.mock.method(api, "sharedAssetDetails", async () => rowAsset);
+
+  await act(async () => root.render(<MemoryRouter><AuthProvider><SharedAssetsPanel projectId="proj-usage" /></AuthProvider></MemoryRouter>));
+  assert.match(document.body.textContent!, /未观察到交付或引用（候选 4）/);
+  assert.match(document.body.textContent!, /默认关闭（不自动归档或删除）/);
+
+  const rowBtn = [...document.querySelectorAll("button")].find((b) => b.textContent?.includes("audit/poc.tar.gz"));
+  assert.ok(rowBtn);
+  await act(async () => { rowBtn.click(); });
+  assert.match(document.body.textContent!, /使用记录与保留状态/);
+  assert.match(document.body.textContent!, /访问失败或不可预览 1/);
+  assert.match(document.body.textContent!, /项目未开启自动归档/);
+  assert.match(document.body.textContent!, /按版本查看使用情况（共 2 个版本）/);
+  await click("关闭抽屉");
+
+  const retentionCheckbox = [...document.querySelectorAll<HTMLInputElement>("input[type=checkbox]")].find((el) =>
+    el.parentElement?.textContent?.includes("启用自动归档"),
+  );
+  assert.ok(retentionCheckbox);
+  await act(async () => { retentionCheckbox.click(); });
+  await click("保存保留策略");
+  assert.deepEqual(policyUpdates, [{ retention_enabled: true, retention_days: 90 }]);
+
+  await click("预览归档影响");
+  assert.equal(sweepCalls[0]?.dry_run, true);
+  assert.match(document.body.textContent!, /仅预览，未改动资产/);
+
+  await click("执行可恢复归档（1 项）");
+  assert.equal(sweepCalls[1]?.dry_run, false);
+  assert.match(document.body.textContent!, /已完成可恢复归档：共归档 1 项资产/);
+});

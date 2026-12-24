@@ -25,6 +25,7 @@ import {
   type ResolvedSharedAssetSelection,
 } from "./job-selection.js";
 import { requestAssetClassificationBackfill } from "./classification-backfill.js";
+import { emptySharedAssetUsageSummary, loadSharedAssetUsageProjections } from "./usage-retention.js";
 
 export type SharedAssetScope = "platform" | "project" | "finding";
 /**
@@ -415,16 +416,38 @@ export async function listSharedAssets(input: AssetListQuery & {
   const empty = effectiveSelection(unknownAsset(), {});
   // 修订只标识当前结果组内的有序版本，不含其他筛选的文件，也不参与写入校验。
   const { result_revision, ...counts } = rows[0]!.counts;
+  const pageRows = rows.filter(row => row.id);
+  const usageMap = await loadSharedAssetUsageProjections(
+    sql,
+    pageRows.map((row) => ({
+      id: String(row.id),
+      scope_type: row.scope_type as SharedAssetScope,
+      project_id: (row.project_id as string | null) ?? null,
+      status: row.status as "active" | "archived" | "quarantined",
+    })),
+  );
   return {
     result_revision,
     counts,
-    items: rows.filter(row => row.id).map(({ counts, classification_revision, effective_json, pending, corrected, ...row }) => ({
-      ...row,
-      // 补算前保留人工确认值，列表和筛选均不再提供旧规则的建议。
-      classification: { ...(effective_json ?? empty), ...(pending ? { suggestions: empty.suggestions } : {}),
-        revision: Number(classification_revision ?? 0), pending, corrected },
-      metadata_etag: sharedAssetMetadataEtag(Number(row.current_version), row.labels_json),
-    })),
+    items: pageRows.map(({ counts, classification_revision, effective_json, pending, corrected, ...row }) => {
+      const projection = usageMap.get(String(row.id));
+      return {
+        ...row,
+        // 补算前保留人工确认值，列表和筛选均不再提供旧规则的建议。
+        classification: { ...(effective_json ?? empty), ...(pending ? { suggestions: empty.suggestions } : {}),
+          revision: Number(classification_revision ?? 0), pending, corrected },
+        usage: projection?.usage ?? emptySharedAssetUsageSummary(),
+        retention: projection?.retention ?? {
+          enabled: false,
+          retention_days: null,
+          action: "archive" as const,
+          eligible: false,
+          expires_at: null,
+          hold_reasons: ["retention_disabled"],
+        },
+        metadata_etag: sharedAssetMetadataEtag(Number(row.current_version), row.labels_json),
+      };
+    }),
     limit,
     offset,
   };

@@ -598,6 +598,12 @@ export const config = {
       2,
       16,
     ),
+    /** 共享资产保留期后台巡检周期（秒，0 表示关闭；仅对显式启用 retention_enabled=true 的项目生效）。 */
+    retentionCleanupIntervalSec: boundedNonNegativeInt(
+      "DEEPSONAR_SHARED_ASSET_RETENTION_INTERVAL_SEC",
+      3600,
+      7 * 24 * 3600,
+    ),
   },
 
   workspaceSnapshots: {

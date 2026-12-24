@@ -347,12 +347,12 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 
 ### 共享资产预览、编辑、删除与发现增强
 
-- **项目策略**。`GET /projects/:id/shared-assets/policy` 和同路径的 `PATCH` 分别要求 `assets:read` 和 `assets:write`。两者均返回 `project_id`、`platform_enabled` 和整数 `revision`。未设置时修订号为 `0`，首次保存为 `1`，此后每次保存递增。开关只控制该项目对平台共享文件的访问。
+- **项目策略与保留期（#1807）**。`GET /projects/:id/shared-assets/policy` 和同路径的 `PATCH` 分别要求 `assets:read` 和 `assets:write`。两者均返回 `project_id`、`platform_enabled`、整数 `revision` 及可选项目保留策略字段 `retention_enabled`（默认 `false`）、`retention_days`、`retention_action`（仅 `archive`）。未设置时修订号为 `0`，首次保存为 `1`，此后每次保存递增。开启 `retention_enabled=true` 时必须提供 `retention_days`；`POST /projects/:id/shared-assets/retention/sweep`（要求 `assets:write`，默认 `dry_run=true`）用于先预览影响再执行可恢复归档，策略未开启时拒绝非干跑执行（`409 asset_retention_disabled`）；`POST /shared-assets/:id/restore`（要求 `assets:write`，平台资产另须管理员）支持将已归档资产恢复至活跃目录（拒绝隔离资产与同路径冲突，并写 durable 审计）。
 
 - **目录**。项目、平台和 Finding 的普通目录只列出 `active` 资产，支持按逻辑键和标签搜索，返回 `metadata_etag`。通用 `GET /shared-assets/:id/preview` 和 `/content` 只读活跃资产的当前版本，要求 `assets:read`。
 - **人用筛选（FR-ASSET-004）**。三个目录均接受 `domains`、`kinds`、`platforms` 重复枚举参数，以及指定单个维度的 `unclassified`。同维度取并集、不同维度和关键词取交集。未确定和同一维度具体值不能同时传。先按范围筛选，再分页。列表返回 `counts`（含 `exact`、`suggested`、`pending` 与三维度分项）、有效集合、`classification.suggestions` 和修订，当前详情另给依据和人工更正。旧规则待补算期间读路径停用旧建议并保留人工值。历史预览没有这些字段。
 - **分页修订**。三个目录都返回 `result_revision`。对授权范围内当前筛选和匹配组的全部结果，按版本创建时间降序、资产 ID 降序排列，将每个版本 UUID 的原始字节依次连接，取 SHA-256 小写十六进制摘要。空集合取空字节串的摘要。修订、计数和本页共用一次数据库查询，超出末页仍返回该组修订和计数。修订只用于核对结果成员和顺序，不授予权限，也不能校验文件内容或替代修改时的并发检查。
-- **文件详情**。`GET /shared-assets/:id` 要求 `assets:read`，只查当前活跃版元数据和分类依据，不读取原件。`origin` 是资产创建来源，`version_origin` 是当前版本来源。平台文件受原有项目策略限制。
+- **文件详情与使用统计（#1807）**。`GET /shared-assets/:id` 要求 `assets:read`，只查当前活跃版元数据、分类依据、整项资产 `usage` / `retention` 与按版本拆分的 `versions_usage`，不读取原件。列表接口同批次投影每项的只读 `usage` 与 `retention`。使用记录严格区分交付/引用、服务端预览/下载成功与拒绝/失败/不可预览，无记录以 `no_recorded_usage` 呈现且不等价于无价值。保留判断按整项资产全版本聚合，旧版无使用不会触发包含活跃/已交付新版的整项归档，且报告引用、人工消息附件与活跃作业候选始终受保护。`origin` 是资产创建来源，`version_origin` 是当前版本来源。平台文件受原有项目策略限制。
 - **匹配方式**。默认只查有效集合，集合为空即未确定。`match=suggested` 至少要选一个具体分类。在范围、关键词及未确定条件不变的前提下，每个已选维度可由有效值或建议满足，但剔除所有维度均精确命中的文件。
 - **新建文件**。三个目录的上传请求以 `X-Asset-Key` 传相对路径，层级用正斜杠分隔。中文路径须采用 UTF-8 百分号编码并提供 `X-Asset-Key-Encoding: percent`。
 - **历史附件（#1649）**。`GET /canvases/:id/messages/:messageId/attachments/:versionId/preview` 和同路径的 `/content` 同时要求 `tasks:read` 与 `assets:read`。校验原消息、项目文件版本及完整原件后，允许从已有引用复查归档版。预览返回消息保存的文件名、版本、SHA-256 和有界文本或二进制提示。下载响应头 `X-Shared-Asset-Version-Id` 标明本次版本。提交响应前复核状态。读取名额已满时返回 `503 asset_read_busy` 和 `Retry-After`。详见[响应与失败语义](../SHARED_ASSET_BLOB_STORE.md#按原消息查阅附件1649)。

@@ -1,12 +1,12 @@
 # Shared Asset BlobStore
 
-> 状态：**as-built（#41/#158/#871/#1039/#1144/#1489/#1512/#1649）**；索引见 [`README.md`](README.md)。
-> 同步日期 2026-12-23。FR-ASSET-003 / FR-ASSET-004 覆盖目录分类与更新、阶段 B 作业选择接线与阶段 C 运行中 `request_shared_asset` 及双运行时 `published/` 按需只读子树交付。
+> 状态：**as-built（#41/#158/#871/#1039/#1144/#1489/#1512/#1649/#1807）**；索引见 [`README.md`](README.md)。
+> 同步日期 2026-12-24。FR-ASSET-003 / FR-ASSET-004 覆盖目录分类与更新、按版本使用账本与显式保留期归档、阶段 B 作业选择接线与阶段 C 运行中 `request_shared_asset` 及双运行时 `published/` 按需只读子树交付。
 
 共享资产采用**元数据存 PostgreSQL、字节存可插拔 BlobStore** 的分层存储方案：
 
 - **数据库**：`shared_assets`、`shared_asset_versions`、`shared_asset_blobs`（记录 `content_sha256` 与逻辑路径 `blob_uri`）。
-- `shared_asset_version_classifications` 按版本保存结构建议和人工更正。`shared_asset_uploads` 记录本次写入的预留、字节数和到期时间。
+- `shared_asset_version_classifications` 按版本保存结构建议和人工更正。`shared_asset_usages` 按版本记录交付、报告引用与服务端预览/下载事实（区分 `ok` 与 `denied`/`error`/`unpreviewable`）。`shared_asset_uploads` 记录本次写入的预留、字节数和到期时间。`shared_asset_project_policies` 保存平台开关及默认关闭的项目级保留期策略（`retention_enabled=false`、`retention_days`、`retention_action='archive'`）。
 - **字节数据**：不写入 Postgres JSONB、Canvas 或 Graph YAML。
 - **逻辑键（与后端无关）**：
 
@@ -164,6 +164,8 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 | 预期版本或元数据校验值过期 | 返回冲突。连接中断后应先读取目录或详情核对结果，不能据此推断写入失败 |
 
 管理接口见[接口规格](architecture/09-interface-specs.md#共享资产预览编辑删除与发现增强)和[契约](../apps/scheduler/src/domains/shared-assets/management-contract.ts)。复核时分别测试跨项目同名文件、同一版本多领域命中、更正与补算并发、更新后查阅旧版引用、审计失败回滚、只读和平台权限。后续网页交付须另测小屏筛选、输入法、取消、撤销、冲突时保留输入和空结果。
+
+- **使用记录与保留期策略（#1807）**：目录列表与详情接口只读投影每项资产的 `usage`（`observation_state`、`candidate_count`、`delivered_count`、`cited_count`、`preview_ok_count`、`download_ok_count`、`access_failed_count`、`last_used_at`、`last_accessed_at`）与 `retention`（`enabled`、`retention_days`、`action`、`eligible`、`expires_at`、`hold_reasons`），详情另按版本拆分 `versions_usage`。无使用记录如实标示为 `no_recorded_usage`，不得将其等同于无价值或可删除。自动归档默认关闭，仅在项目显式启用 `retention_enabled=true` 与 `retention_days` 后由[保留巡检](../apps/scheduler/src/domains/shared-assets/usage-retention.ts)按整项资产全版本评估：任一版本存在交付、报告引用、人工消息附件、活跃作业候选或保留期内服务端访问时均受保护不归档；到期项仅执行可恢复归档（`status='archived'`，支持 `POST /shared-assets/:id/restore` 恢复），不改写冻结报告引用；孤儿 CAS Blob 仅在所有 `shared_asset_versions`、`shared_asset_uploads` 与 `report_asset_citations` 均无引用时才允许回收。巡检周期见 [config.ts](../apps/scheduler/src/config.ts) `DEEPSONAR_SHARED_ASSET_RETENTION_INTERVAL_SEC`。
 
 ### 按原消息查阅附件（#1649）
 
