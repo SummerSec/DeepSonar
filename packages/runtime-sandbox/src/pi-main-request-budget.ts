@@ -30,7 +30,7 @@ function diagnosticField(value, key) {
       if (descriptor) return 'value' in descriptor ? descriptor.value : undefined;
       value = Object.getPrototypeOf(value);
     }
-  } catch { /* best-effort: untrusted accessor or proxy inspection failed */ }
+  } catch {}
 }
 function permanentRequestDiagnostic(detail, signal) {
   if (signal?.aborted) return true;
@@ -278,7 +278,7 @@ export function piAiCandidateRoots(cliEntry = process.argv[1] ?? '') {
   // 全局安装把 pi 暴露为符号链接（Kali 为 /usr/local/bin/pi），argv[1] 保留链接路径；
   // 先解析 realpath 才能看到真实的 bundle 位置。
   let entry = cliEntry;
-  try { entry = realpathSync(cliEntry); } catch { /* best-effort: cliEntry path may not exist or be a symlink */ }
+  try { entry = realpathSync(cliEntry); } catch {}
   const cut = entry.indexOf(marker);
   if (cut > 0) roots.push(entry.slice(0, cut + marker.length - 1) + '/node_modules/@earendil-works/pi-ai');
   roots.push('/usr/local/lib/node_modules/@earendil-works/pi-ai');
@@ -401,7 +401,7 @@ async function readMainAllowance(baseUrl, token, requestSignal, pendingTimeoutMs
         const chunks = []; let size = 0;
         if (response.body) for await (const chunk of response.body) {
           size += chunk.length;
-          if (size > 65536) { await response.body.cancel().catch(() => { /* best-effort: abort oversized allowance stream */ }); fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID'); }
+          if (size > 65536) { await response.body.cancel().catch(() => {}); fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID'); }
           chunks.push(chunk);
         }
         let value;
@@ -563,7 +563,7 @@ export async function readGatewayNoStart(baseUrl, token, requestId, requestSigna
     const chunks = []; let size = 0;
     if (response.body) for await (const chunk of response.body) {
       size += chunk.length;
-      if (size > 65536) { await response.body.cancel().catch(() => { /* best-effort: abort oversized settlement stream */ }); throw new RangeError(); }
+      if (size > 65536) { await response.body.cancel().catch(() => {}); throw new RangeError(); }
       chunks.push(chunk);
     }
     let value;
