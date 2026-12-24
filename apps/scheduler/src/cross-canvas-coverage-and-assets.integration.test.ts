@@ -227,8 +227,15 @@ if (!testDatabaseUrl) {
       );
     }
 
-    // 4. 制造 60 个项目共享资产，核对 hub_reason / goal_dispatcher 0 行盲挂，Worker 有界 <= 32 行，但 list_shared_assets 仍完整可见 60 个
+    // 4. 制造 60 个项目共享资产（10 个 human + 50 个具备有效活跃租约的 agent），核对 hub_reason / goal_dispatcher 0 行盲挂，Worker 有界 <= 32 行且优先保留 human，同时 list_shared_assets 仍完整可见 60 个
     const sampleSha = "a".repeat(64);
+    const publisherJobId = randomUUID();
+    await sql`
+      INSERT INTO jobs (id, project_id, canvas_id, type, status, sandbox_id, lease_expires_at, agent_snapshot_json)
+      VALUES (
+        ${publisherJobId}::uuid, ${projectA}::uuid, ${canvasOld}, 'explore',
+        'running', 'p5-publisher-sb', now() + interval '10 minutes', '{}'::jsonb
+      )`;
     await sql`
       INSERT INTO shared_asset_blobs (content_sha256, bytes, content_type, blob_uri)
       VALUES (${sampleSha}, 12, 'text/plain', ${`shared-assets/sha256/aa/${sampleSha}`})
@@ -236,12 +243,22 @@ if (!testDatabaseUrl) {
     await sql`
       WITH inserted AS (
         INSERT INTO shared_assets (scope_type, project_id, logical_key, origin, current_version)
-        SELECT 'project', ${projectA}::uuid, 'bulk/asset-' || lpad(n::text, 3, '0') || '.txt', 'agent', 1
-        FROM generate_series(1, 60) n
+        SELECT 'project', ${projectA}::uuid, 'bulk/human-' || lpad(n::text, 3, '0') || '.txt', 'human', 1
+        FROM generate_series(1, 10) n
         RETURNING id
       )
       INSERT INTO shared_asset_versions (asset_id, version, content_sha256, bytes, content_type, origin)
-      SELECT id, 1, ${sampleSha}, 12, 'text/plain', 'agent' FROM inserted`;
+      SELECT id, 1, ${sampleSha}, 12, 'text/plain', 'human' FROM inserted`;
+    await sql`
+      WITH inserted AS (
+        INSERT INTO shared_assets (scope_type, project_id, logical_key, origin, created_by_job_id, current_version)
+        SELECT 'project', ${projectA}::uuid, 'bulk/agent-' || lpad(n::text, 3, '0') || '.txt', 'agent', ${publisherJobId}::uuid, 1
+        FROM generate_series(1, 50) n
+        RETURNING id
+      )
+      INSERT INTO shared_asset_versions (asset_id, version, content_sha256, bytes, content_type, origin, created_by_job_id)
+      SELECT id, 1, ${sampleSha}, 12, 'text/plain', 'agent', ${publisherJobId}::uuid FROM inserted`;
+    await sql`UPDATE jobs SET status = 'succeeded', lease_expires_at = NULL WHERE id = ${publisherJobId}::uuid`;
 
     const hubJob = await coreModule.createJob({
       projectId: projectA,
@@ -283,11 +300,16 @@ if (!testDatabaseUrl) {
       payload: {},
     });
     assert.ok(workerJob.job);
-    const workerBound = await sql`SELECT version_id FROM job_shared_asset_versions WHERE job_id = ${String(workerJob.job.id)}::uuid`;
+    const workerBound = await sql<Array<{ version_id: string; mount_path: string }>>`
+      SELECT version_id::text AS version_id, mount_path
+      FROM job_shared_asset_versions
+      WHERE job_id = ${String(workerJob.job.id)}::uuid`;
     assert.equal(
       workerBound.length,
       sharedAssetsModule.DEFAULT_WORKER_JOB_ASSET_VERSION_BIND_LIMIT,
       "普通 Worker 未显式指定时应受有界上限控制，不得全量盲写 60 行",
     );
+    const boundHumanCount = workerBound.filter((row) => row.mount_path.includes("/bulk/human-")).length;
+    assert.equal(boundHumanCount, 10, "裁剪至 32 行时应优先保留全部 10 条 human 来源资产");
   });
 }
