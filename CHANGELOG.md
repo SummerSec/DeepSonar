@@ -1,5 +1,51 @@
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-24
+
+### 新增
+
+- **双层全仓 SQL 硬门禁（#1803）**。
+  - **Layer 1 全仓静态 SQL Schema 列名门禁**：新增 `apps/scheduler/src/sql-template-extract-gate.ts`、`apps/scheduler/src/sql-schema-gate.ts` 与 `apps/scheduler/src/sql-schema-gate.test.ts`（接入 `ci:unit:scheduler-characterization`），解析 `database/schema.sql` 全部表与 `ALTER TABLE ADD COLUMN` 定义，扫描 `apps/scheduler/src/`、`apps/image-admission/src/` 与 `packages/` 生产代码 SQL 模板，校验 `INSERT` 列、`UPDATE SET`、`ON CONFLICT`、单表 `RETURNING`、限定 `alias.col`（支持 CTE、`WITH ... AS MATERIALIZED`、`LATERAL`、同查询子查询别名复用及 `asSqlExecutor(...)` 包装）、单表 `WHERE` 比较列与 helper 对象键名，并附正反例单测。
+  - **Layer 2 全仓真实 PostgreSQL 16 `PREPARE` 扫雷集成门禁**：新增 `apps/scheduler/src/sql-prepare-audit.integration.test.ts`（接入 `ci:integration:job-lifecycle`，运行于 `ci/gate-db-core` 真实 PostgreSQL 16），在单连接回滚事务内经 `SAVEPOINT` 对全部可参数化生产 SQL 模板执行真实 `PREPARE` / `DEALLOCATE`，任何 `42703`/`42P01`/`42601`/`42883`/`42702` 均直接失败，并对显式动态 SQL 片段实行可审计分类跳过、最低覆盖断言与负例自检。
+- **高风险未测 SQL 路径真 PostgreSQL 16 集成覆盖与强类型/JSONB 工具收敛（#1802）**。
+  - 新增 `apps/scheduler/src/high-risk-sql-paths.integration.test.ts`（接入 `ci:integration:recovery`，运行于 `ci/gate-db-core` 真 PG 16），以 7 组端到端真库测试覆盖 `hub-project-reuse-baseline`、`deterministic-finding-report`、`graph-context-projections`、`waiting-evidence-batch`、`dispatcher-graph-eligibility`、`hub-platform-stop`、`operator-verification` 与 `delivery-automation/summary-store` 等冷路径与 `v0.9.0` 新增 SQL 路径。
+  - 新增单一权威工具模块 `apps/scheduler/src/db-types.ts`（`SqlExecutor` / `asSqlExecutor`）与 `apps/scheduler/src/json-record.ts`（`isJsonRecord` / `asJsonRecord` / `asJsonRecordOrNull` / `readTrimmedString` / `readStringField` / `readNonNegativeInt`），附单测 `apps/scheduler/src/db-types-and-json-record.test.ts`（接入 `ci:unit:scheduler-characterization`），在审计触及与高频重复模块中净削减 52 处 `as unknown as typeof sql` 事务强转与 10 处重复 `asRecord`/`asObj`。
+- **生产代码空 `catch` AST 静态守卫与零副作用脱敏告警模块（#1804）**。
+  - 新增独立零副作用导出子路径 `@deepsonar/runtime-sandbox/safe-error-log`（`packages/runtime-sandbox/src/safe-error-log.ts`，由 `apps/scheduler/src/safe-error-log.ts` 复用），自动擦除 URL 认证段、敏感查询参数、Bearer/Basic/Cookie/API Key、常见 Token 前缀/JWT/长 base64 与私有 IP/内网主机名，且不触发主入口副作用或 `ExperimentalWarning` stderr 输出。
+  - 新增 AST 静态守卫 `apps/scheduler/src/silent-catch-gate.test.ts`（接入 `ci:unit:scheduler-characterization`），扫描 `apps/scheduler/src/` 与 `packages/runtime-sandbox/src/` 生产代码，拦截裸空 `catch {}`、`catch (e) {}`、占位符注释空 `catch` 与裸空 `.catch(() => {})`，含正反例、脱敏及子进程零 stderr 回归测试。
+- **前端 API 响应运行时校验守卫与异步竞态 JSDOM 回归（#1804）**。
+  - 新增 `apps/web/src/api-response-guard.ts`（`ApiResponseFormatError`、安全 JSON 解析与形状校验器）、`apps/web/src/api-response-guard.test.ts`（含 `apps/web/src/` 生产代码零 `.json() as` 静态断言）及 `apps/web/src/async-fetch-race.dom.test.tsx`，接入 `ci:unit:web-facts`。
+
+### 变更
+
+- **清零 `ci-test-hook` 测试豁免清单（40 → 0，#1801）**。
+  - 将 `apps/scheduler/src/ci-test-hook.manifest.json` 积压的全部 40 项未入 CI 测试（10 项 PostgreSQL 集成测试、15 项 Scheduler 纯单测、13 项 Web 纯单测、2 项 `packages/runtime-sandbox` 纯单测）全量接入 `agent-harness/gate-shards.mjs` 与 `.github/workflows/ci.yml` 实际执行的活跃 CI 脚本，多文件集成套件补齐 `--test-concurrency=1`，并将豁免清单清零为 `[]`。
+  - 修复清库过程中暴露的 9 份历史测试过期夹具、连接池清理与 50/50 竞态缺陷（`canvas-change-log.integration.test.ts`、`canvas-convergence-120.test.ts`、`credential-project-scope.integration.test.ts`、`credential-security.integration.test.ts`、`domains/dashboard/ops.integration.test.ts`、`import-resume.integration.test.ts`、`role-config-project-scope.integration.test.ts`、`canvas-projection-order.test.ts`、`terminal-panel.test.ts`），零断言弱化。
+- **同步 `v0.9.0` 随附的运行镜像清单与平台镜像摘要（#1799）**。
+- **同步 `v0.9.1` 发版前架构与工程文档保鲜**：更新 `DESIGN.md`、`docs/README.md`、`docs/architecture/README.md`、`docs/architecture/11-engineering-specs.md` 与 `docs/PERFORMANCE_AND_RELIABILITY_100X_PROPOSAL.md`。
+
+### 修复
+
+- **修复新建任务与 Hub 续接查询不存在列 `jobs.summary` 导致 PostgreSQL `42703`（Closes #1800，#1803）**。
+  - 修复 `apps/scheduler/src/domains/hub-orchestration/hub-session-resume.ts` 显式 `hub_mode=resume` 与 `same_canvas_auto` 两条查询，移除不存在的 `j.summary`，改为经 `LEFT JOIN LATERAL` 从同画布最新 `canvas_nodes`（`node_type IN ('job','intent','report')`）读取 `COALESCE(n.body_json->>'summary', '') AS summary`（与 `core.ts:finalizeJob()` 一致），更新单测断言并新增真实 PostgreSQL 16 集成测试 `apps/scheduler/src/domains/hub-orchestration/hub-session-resume.integration.test.ts`（接入 `ci:integration:canvas-facts`）。
+- **修复 `runtime-image-reconcile.ts` 残留查询已删除列 `project_runtime_images.selected_version_id`（#1803）**。
+  - 由 Layer 1 静态 SQL 门禁首次全仓扫描发现并同 PR 修复，彻底移除 `#691`（Schema v55）删列后残留的 `pinRows`/`project_pin` 查询并补齐 `runtime-image-reconcile.test.ts` 回归单测。
+- **修复 11 项高风险 SQL/JSONB 模块深度审计检出的多处真实缺陷与边界隐患（#1802）**。
+  - `apps/scheduler/src/domains/delivery-automation/summary-store.ts`：修正 `audit_logs` 动作名漂移（`platform.claims.paused`/`resumed` → `platform.claims_pause`/`platform.claims_resume`）；`job_attempts.outcome_json` `COALESCE` 补读 `reason`；统一 `deliveryBatch` 去首尾空白过滤与响应口径；规范可空 `findings.severity` 为 `unscored`。
+  - `apps/scheduler/src/domains/finding-verification/operator-verification.ts`：`closeFindingInconclusive` 遇 JSONB `null` 改用 `CASE WHEN jsonb_typeof(...) = 'object'` 防护并安全读取 `operator_decision`。
+  - `apps/scheduler/src/domains/job-control/historical-continuation.ts`：复制 `human_message_attachments` 补齐 `source_instance_id`/`source_project_id`/`source_version_id`/`source_version`，避免导入附件（`version_id IS NULL`）违反 CHECK 约束。
+  - `apps/scheduler/src/domains/project-knowledge/settlement.ts` 与 `apps/scheduler/src/domains/hub-orchestration/waiting-evidence-batch.ts`：治理链显式清空 `retired_reason=NULL` 并防护 `bases[0]`、JSONB 非对象元素及非有限 `hub_wake_attempts` 边界。
+- **清理生产代码空 `catch` 并修复前端 API 响应断言与 10 处高频异步拉取竞态（#1804）**。
+  - 逐一清理 `packages/runtime-sandbox/src/`（10 个生产文件）与 `apps/scheduler/src/`（37 个生产文件）全部生产空 `catch`（关键资源回收、撤权、租约释放、状态更新与队列吞错改为 `warnSwallowedError` 脱敏告警，确属无害的句柄关闭/暂存清理保留显式 `/* best-effort: ... */` 注释）。
+  - 清理 `apps/web/src/api.ts` 及全部子 API 模块（`ProjectKnowledgeApi.ts`、`workspace-snapshots-api.ts`、`delivery-automation-api.ts`、`goal-autopilot-api.ts`、`traffic-audit-api.ts`、`canvas/surface-tree-api.ts`、`auth-session.ts`）无校验 `.json() as`，实现 `apps/web/src/` 生产代码零 `.json() as`。
+  - 为高频读取接口透传可选 `AbortSignal`，修复 `FactDetailPanel.tsx`、`Sidebar.tsx`、`ProjectLayout.tsx`、`JobsPage.tsx`、`RuntimeImagesPage.tsx`、`TaskCanvasPage.tsx`、`DevicesPage.tsx`、`FindingsPage.tsx`、`KnowledgeWorkbench.tsx` 与 `ProviderAccountFlow.tsx` 缺失 `AbortController` / 请求序号守卫导致的旧响应覆盖新状态竞态（未改动既有界面视觉布局）。
+
+### 升级注意事项
+
+- **数据库基线与 `v0.9.0` 保持一致（Schema 101）**：本版本未修改 `database/schema.sql` 与 `SCHEMA_VERSION`（当前值见 `apps/scheduler/src/schema-version.ts`，2026-12-24 核对为 `101`）。已处于 `v0.9.0`（Schema 101）的实例可直接按同基线不可变平台镜像升级，无需重建表结构；仍处于 Schema 100（`v0.8.14`）及更早版本的非空库升级前须先备份并验证可恢复，再通过受控维护升级路径执行基线重建。
+- **运行时镜像与平台镜像摘要口径**：首次安装、升级与核对同版本不可变平台镜像与运行时镜像 digest 时，须以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，勿依赖 tag 快照内的 `deploy/.env.example`。
+- **工程实证与未实测边界（诚实声明）**：本版 4 项工程清理 PR（#1803、#1802、#1804、#1801）及发版前文档保鲜 PR 均在最终 head SHA 通过独立对抗代码评审及 GitHub Actions 隔离 Linux 全套工程门禁（含 PostgreSQL 16 真库 `PREPARE` 全仓扫雷、`hub-session-resume`、`high-risk-sql-paths` 及原 10 项清库集成测试全绿、`ci/gate-*`、`ci/runtime-images` 及双架构 OpenSandbox/Reverse 套件全绿）。**生产宿主机部署、生产真实数据库与高并发压测及真实 LLM 模型质量/Token 收益均未实测，保持 `unknown`**。
+
 ## [0.9.0] - 2026-12-24
 
 ### 新增
@@ -2551,3 +2597,4 @@
 [0.8.13]: https://github.com/SummerSec/DeepSonar/compare/v0.8.12...v0.8.13
 [0.8.14]: https://github.com/SummerSec/DeepSonar/compare/v0.8.13...v0.8.14
 [0.9.0]: https://github.com/SummerSec/DeepSonar/compare/v0.8.14...v0.9.0
+[0.9.1]: https://github.com/SummerSec/DeepSonar/compare/v0.9.0...v0.9.1
