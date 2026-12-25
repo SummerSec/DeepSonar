@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { JobUsageLedgerView, UnconfirmedModelUsage } from "./UsageLedgerBoard";
+import { MemoryRouter } from "react-router-dom";
+import { JobUsageLedgerView, UnconfirmedModelUsage, UsageReconciliation } from "./UsageLedgerBoard";
 import type { DashboardUsage, JobUsageSummary } from "./api";
 import {
   defaultCustomRange,
@@ -16,6 +17,36 @@ import {
   usagePeriodLabel,
   writeUsageLedgerCollapsed,
 } from "./usage-ledger.js";
+
+test("#1825 本期占比只用本期请求作分母，历史存量、零用量和未绑定记录单列", () => {
+  const entry = {
+    project_id: "project", project_name: "示例项目", canvas_id: "task", title: "示例任务",
+    jobs: 1, unknown: 1, not_reported: 0, last_observed_at: "2026-08-18T16:00:00.000Z",
+  };
+  const reconciliation = {
+    prior: { unknown: 8, not_reported: 2 }, settled_zero: 1, unconfirmed_jobs: 308,
+    unconfirmed_tasks: 136, affected_tasks: [entry, { ...entry, canvas_id: null, title: "未绑定任务" }],
+  };
+  const html = renderToStaticMarkup(createElement(MemoryRouter, {}, createElement(UsageReconciliation, {
+    totals: { requests: 103_492, settled: 102_253, unknown: 211, not_reported: 1028 }, reconciliation, taskDetailsVisible: true,
+  })));
+  assert.match(html, /本期未确认 1239 笔（1.20%）/);
+  assert.match(html, /已确认零用量 1 笔/);
+  assert.match(html, /期前仍未确认 10 笔/);
+  assert.match(html, /期前只计笔数，调整时间范围可查看对应任务/);
+  assert.match(html, /308 个 Job/);
+  assert.match(html, /136 个任务/);
+  assert.match(html, /2026-08-19/);
+  assert.match(html, /href="\/projects\/project\/tasks\/task"/);
+  assert.match(html, /未绑定任务/);
+  assert.doesNotMatch(html, /tasks\/null/);
+  const summary = renderToStaticMarkup(createElement(UsageReconciliation, {
+    totals: { requests: 1, settled: 0, unknown: 1, not_reported: 0 }, reconciliation, taskDetailsVisible: false,
+  }));
+  assert.match(summary, /仅可查看汇总/);
+  assert.match(summary, /本期未确认 1 笔/);
+  assert.doesNotMatch(summary, /<details|href=|示例任务|查看对应任务/);
+});
 
 test("Job ledger renders memory cost and unknown usage separately from main cost", () => {
   const main: JobUsageSummary = {
@@ -41,6 +72,20 @@ test("Job ledger renders memory cost and unknown usage separately from main cost
 
 test("Job ledger has no invented cost in the empty state", () => {
   assert.equal(renderToStaticMarkup(createElement(JobUsageLedgerView, { usage: [] })), "");
+});
+
+test("#1825 未确认的零值不显示为零消耗，已结算的零值保留", () => {
+  const entry: JobUsageSummary = {
+    id: "sample", effect_id: "sample.1", request_no: 1, provider: "sample", model: "sample",
+    input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 0, adjustment_tokens: 0, settlement_status: "settled", observed_at: "2026-08-19T01:00:00Z",
+  };
+  const markup = renderToStaticMarkup(createElement(JobUsageLedgerView, {
+    usage: [entry, { ...entry, id: "missing", settlement_status: "not_reported" }],
+  }));
+  const details = markup.slice(markup.indexOf("<ol"));
+  assert.equal(details.match(/0 tokens/g)?.length, 1);
+  assert.match(details, /数量待确认/);
 });
 
 test("unconfirmed model table renders zero-token requests and separates memory attribution", () => {

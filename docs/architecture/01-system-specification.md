@@ -778,6 +778,8 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 议题 #1082 的模型用量看板按 Provider、模型与 workload 独立呈现已结算、未上报、待对账请求数，单列未确认请求最多的 8 项以覆盖零 Token 模型。现有账本权限和时间过滤沿用，聚合/Web 回归接 `pnpm ci:unit:dashboard-overview`。
 
+#1825 复用同一账本按观测时间区分本期与期前仍未确认的请求，期前只计笔数。项目读取权限只允许查看授权范围的汇总，任务明细与按画布查询还须具备任务读取权限。已结算的零用量单列，未确认部分不估算。统计不得触发重放、改写结算或改变任务完成条件。
+
 议题 #1082 的[保守最终用量确认](../MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)继续要求 Anthropic 有效累计 usage delta 和 stop，任何 Provider 的 start-only 均不确认为 settled。缺省 usage delta 不产生新证据，真实 HTTP/PG main/OM 回归接 `pnpm ci:integration:platform-api`，scanner 单测接 `pnpm ci:unit:executor-real`。
 
 - **规范要求**：真实模型请求必须经 Scheduler-owned Model Gateway/受控 proxy，Job 只持短期 token；Gateway 必须按 Job deadline、allowed_models、请求/Token 额度和脱敏规则准入，不得把长期 Provider key 注入 Sandbox。放行后保持业务请求/响应原始字节与端到端头；仅处理认证、绑定目标和必要 HTTP 边界，不隐式重试/重定向或静默改写模型/输出参数。
@@ -1100,6 +1102,8 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **验证证据**：`pnpm ci:unit:executor-real`、`pnpm ci:unit:recovery`、`pnpm ci:unit:runtime-sandbox`。
 
 ### NFR-OBS-001 审计、指标和状态可查询
+
+#1825 的[用量看板](../MODEL_GATEWAY_TRANSPARENCY.md#模型用量待确认看板1082)按授权项目和任务提供每日状态计数、未确认占比和受影响任务入口。项目隔离和相邻账期边界由 `pnpm ci:integration:dashboard-overview` 核对。
 
 上游 4xx/5xx 使用独立审计动作 `gateway.upstream_error`：仅平台稳定码、HTTP 状态、字节数与字节语义（`observed`/`not_counted`/`incomplete`），调用方请求 ID 只保留 UUID 形状且不作为可信归因，上游正文与字段值一律不落库。详见[网关透明专题](../MODEL_GATEWAY_TRANSPARENCY.md#上游-4xx5xx-的平台稳定码审计)。
 议题 #1082 的 `gateway.usage_unconfirmed` 系统审计关联原 Job/Attempt/effect，只保存总计不超过 2048 字节的固定非秘密形态与其 SHA-256。未知键、event/type 值及业务原文不进入摘要或哈希。复用原审计权限，尽力写入与账本独立，字段及证据见[专题](../MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)。

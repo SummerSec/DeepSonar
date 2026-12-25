@@ -145,6 +145,10 @@ readiness 与严格 resolver 在全部候选满额时返回稳定 `provider_cred
 
 FR-CRED-003 / NFR-OBS-001 复用 `GET /dashboard/usage` 的项目权限、画布过滤与时间窗口：`models` 增加 `settled`、`unknown`、`not_reported` 计数，`unconfirmed_models` 按未确认请求数降序返回最多 8 个 Provider/model/workload 项。原 Token 排名与总计独立返回，零 Token 项亦可入表；无数据库或写 API 变更，详见[模型用量待确认看板](../MODEL_GATEWAY_TRANSPARENCY.md#模型用量待确认看板1082)。
 
+#1825 的 `series` 按观测日返回三种结算状态的笔数。`reconciliation` 包含本期已结算零用量笔数、未确认涉及的去重 Job 和任务数、按项目与任务归组的 `affected_tasks` 及期前仍未确认的 `prior`。两组使用同一项目和画布范围，取同一只读快照。期前数量不计入本期占比。
+
+仅有 `projects:read` 时，`task_details_visible=false`，`tasks` 和 `reconciliation.affected_tasks` 均为空数组。另有 `tasks:read` 才提供本期任务明细，并允许传 `canvas_id` 查询单个任务及其 `task_context_trend`。期前只返回笔数，调整时间窗后可按同一授权查询对应账期。
+
 ### 人工等待恢复、效果结清与运维接口
 
 #### 历史 failed 新 Job 与预算归属

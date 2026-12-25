@@ -1,7 +1,7 @@
 # 10 安全与信任边界
 
 > 状态：**as-built**（#741；#767/#775/#1768 同步）。标出用户、模型、执行环境、镜像、导入包和设备之间的信任边界及跨界校验点。
-> 同步日期：2026-12-23
+> 同步日期：2026-12-25
 
 DeepSonar 把用户输入、模型输出、第三方镜像、导入包、设备和外部 Provider 都当作不可信或可能失效的边界对象。Scheduler 是可信执行内核，持有最小必要的控制权；PostgreSQL、Canvas、Evidence 和 Sandbox 各自保存不同真相。安全设计事实见 [DESIGN.md](../../DESIGN.md)、[DEVICE_ACCESS.md](../DEVICE_ACCESS.md) 和 [AI_NATIVE_TRUSTED_KERNEL.md](../AI_NATIVE_TRUSTED_KERNEL.md)。
 
@@ -33,6 +33,7 @@ flowchart LR
 | 跨界 | 校验和隔离 | 失败处理 |
 | --- | --- | --- |
 | 用户/Web → Management | token hash/prefix、scope、项目 path、请求 schema、审计；Web 不挂载 DB/Blob | 认证/授权拒绝，不产生领域副作用 |
+| 用量账本 → Web | 按项目限制汇总，任务排行、受影响任务与画布筛选另验 `tasks:read` | 仅有 `projects:read` 时只返回汇总。指定画布时先验权限，不披露画布是否存在。切换项目或撤权后清除旧结果 |
 | Agent/模型 → Control | capability token、Job/Canvas/project 绑定、snapshot hash、operation allowlist、严格 shared schema、引用可见性、预算、幂等 | 401/403/409/422/429 或 RepairFeedback；不接受普通文本伪造事件 |
 | Scheduler → Trusted target authority | 仅使用 Scheduler 宿主配置的 URL、authority ID、secret 引用和动作链；请求绑定项目/目标/认证主体/tenant/role/resource、必需前置条件、内容与契约 SHA、派生 revision 和 freshness；response 严格复核作用域、精确动作、前置条件、authority revision 与 expiry | deny、撤权、过期、配置漂移、binding/前置条件不匹配、超时、重定向、secret 缺失或响应越界均 fail closed；secret 不进 Job snapshot、audit、feedback 或 Evidence，authority 不执行目标动作 |
 | 第三方 Git Skill 源 → 已批准全局目录 | 全局管理授权；sync 只stage，审批精确绑定候选 hash、epoch、调用者期望实例及 source instance/repo/branch，并校验原 CAS bytes、来源、commit、模块数量与内容 hash；发布/heal/审计同事务 | SHA 未变但缺损不能报健康；旧审批、配置漂移、取消、disabled 或跨来源候选 fail closed；全局 enabled 不得由项目受限主体修改 |

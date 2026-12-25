@@ -244,8 +244,25 @@ export interface DashboardUsage {
   range: { start: string; end: string; days: string[] };
   totals: UsageTokenTotals;
   workloads: Record<UsageWorkload, UsageTokenTotals>;
-  series: Array<UsageTokenCounts & { date: string }>;
+  series: Array<UsageTokenCounts & Pick<UsageTokenTotals, "settled" | "unknown" | "not_reported"> & { date: string }>;
+  reconciliation: {
+    settled_zero: number;
+    prior: { unknown: number; not_reported: number };
+    unconfirmed_jobs: number;
+    unconfirmed_tasks: number;
+    affected_tasks: Array<{
+      project_id: string;
+      project_name: string;
+      canvas_id: string | null;
+      title: string;
+      jobs: number;
+      unknown: number;
+      not_reported: number;
+      last_observed_at: string;
+    }>;
+  };
   projects: Array<UsageTokenCounts & { id: string; name: string; jobs: number; tasks: number }>;
+  task_details_visible: boolean;
   tasks: Array<UsageTokenCounts & {
     canvas_id: string | null;
     title: string;
