@@ -388,26 +388,3 @@ test("#1761 画布列表 OpenAPI 声明只读布尔字段 has_running_job 且沿
   assert.match(String(paths["/canvases/{id}/summary"]?.get?.description), /has_running_job/);
   assert.match(String(paths["/canvases/{id}/delta"]?.get?.description), /has_running_job/);
 });
-
-test("#1821 四个画布只读接口声明同一对可空的最近结束字段", () => {
-  const paths = buildOpenApiDocument().paths as Record<string, Record<string, any>>;
-  const schema = (path: string) => {
-    const op = paths[path]?.get;
-    assert.equal(op["x-deepsonar-scope"], "tasks:read");
-    return op.responses["200"].content["application/json"].schema;
-  };
-  for (const item of [
-    schema("/projects/{id}/canvases").items,
-    schema("/canvases/{id}").properties.canvas,
-    schema("/canvases/{id}/summary").properties.canvas,
-    schema("/canvases/{id}/delta"),
-  ]) {
-    for (const key of ["latest_finished_job_id", "latest_finished_job_status"]) {
-      assert.ok(item.required.includes(key));
-      assert.equal(item.properties[key].nullable, true);
-      assert.equal(item.properties[key].readOnly, true);
-    }
-    assert.equal(item.properties.latest_finished_job_id.format, "uuid");
-    assert.deepEqual(item.properties.latest_finished_job_status.enum, ["succeeded", "failed", "timeout", "cancelled", "orphan", null]);
-  }
-});

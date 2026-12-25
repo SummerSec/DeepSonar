@@ -1,4 +1,4 @@
-import type { TaskLifecycleProjection } from "../task-lifecycle";
+import { TASK_LIFECYCLE_META, type TaskLifecycleProjection, type TaskLifecycleStatus } from "../task-lifecycle";
 import type {
   TaskCognitionStatus,
   TaskDeliveryStatus,
@@ -238,12 +238,12 @@ export function projectDeliveryStatus(report: OutcomeReport | null | undefined, 
 }
 
 export function projectTaskStatusLines(
-  lifecycle: Pick<TaskLifecycleProjection, "status" | "label">,
+  lifecycle: TaskLifecycleStatus,
   cognition: TaskCognitionStatus,
   delivery: TaskDeliveryStatus,
 ): TaskStatusLines {
   return {
-    execution: { status: lifecycle.status, label: lifecycle.label },
+    execution: { status: lifecycle, label: TASK_LIFECYCLE_META[lifecycle].label },
     cognition: { status: cognition, label: COGNITION_LABEL[cognition] },
     delivery: { status: delivery, label: DELIVERY_LABEL[delivery] },
   };

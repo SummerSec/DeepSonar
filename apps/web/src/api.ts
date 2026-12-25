@@ -490,8 +490,6 @@ export interface CanvasDelta {
   ended_at: CanvasLifecycleRollup["ended_at"];
   root_status: CanvasLifecycleRollup["root_status"];
   report_status: CanvasLifecycleRollup["report_status"];
-  latest_finished_job_id: CanvasLifecycleRollup["latest_finished_job_id"];
-  latest_finished_job_status: CanvasLifecycleRollup["latest_finished_job_status"];
   projection?: "L0_DELTA";
   live?: boolean;
 }

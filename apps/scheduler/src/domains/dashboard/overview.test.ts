@@ -27,7 +27,6 @@ function task(overrides: Partial<DashboardTaskRow> = {}): DashboardTaskRow {
     active_count: 1,
     root_status: "running",
     report_status: null,
-    latest_finished_job_status: null,
     ...overrides,
   };
 }
@@ -103,29 +102,6 @@ test("task classification follows active_count and does not treat last job succe
     active_count: 0,
     target_json: { execution_control: { paused: true } },
   }), NOW), "paused");
-});
-
-test("#1821 已启动任务只在没有后续工作和收尾结果时按最近结束的异常归入失败", () => {
-  const stopped = task({
-    active_count: 0,
-    ended_at: "2026-08-19T03:00:00.000Z",
-    root_status: "active",
-    latest_finished_job_status: "failed",
-  });
-  const classify = (changes: Partial<DashboardTaskRow>) => classifyDashboardTask({ ...stopped, ...changes }, NOW);
-  for (const latest_finished_job_status of ["failed", "timeout", "orphan"]) {
-    assert.equal(classify({ latest_finished_job_status }), "failed");
-  }
-  for (const latest_finished_job_status of ["succeeded", "cancelled", null]) {
-    assert.equal(classify({ latest_finished_job_status }), "idle");
-  }
-  assert.equal(classify({ active_count: 1, ended_at: null }), "running");
-  assert.equal(classify({ target_json: { execution_control: { paused: true } } }), "paused");
-  assert.equal(classify({ status: "archived" }), "archived");
-  assert.equal(classify({ report_status: "generating" }), "reporting");
-  assert.equal(classify({ root_status: "analysis_complete" }), "analysis_complete");
-  assert.equal(classify({ root_status: "succeeded" }), "completed");
-  assert.equal(classify({ report_status: "succeeded" }), "completed");
 });
 
 test("overview aggregates totals, 7-day trend, top projects, and recent activity", () => {

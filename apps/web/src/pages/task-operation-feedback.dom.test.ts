@@ -23,7 +23,6 @@ const canvas: CanvasSummary = {
   status: "active", archived_at: null, started_at: null, ended_at: null,
   job_count: 1, active_count: 1, execution_active_count: 1, pending_count: 0,
   execution_state: "running", root_status: null, report_status: null,
-  latest_finished_job_id: null, latest_finished_job_status: null,
   finding_count: 0, confirmed_count: 0, last_job_id: null,
   last_job_status: null, last_job_priority: null, last_job_at: null,
 };

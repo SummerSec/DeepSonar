@@ -26,8 +26,7 @@ if (!testDatabaseUrl) {
 
     const projectId = randomUUID();
     const canvasId = randomUUID();
-    const fields = ["active_count", "job_count", "has_running_job", "started_at", "ended_at", "root_status", "report_status",
-      "latest_finished_job_id", "latest_finished_job_status"] as const;
+    const fields = ["active_count", "job_count", "has_running_job", "started_at", "ended_at", "root_status", "report_status"] as const;
     const read = async (path: string): Promise<Record<string, any>> => {
       const response = await app.inject({ method: "GET", url: path });
       assert.equal(response.statusCode, 200, `${path}: ${response.payload}`);
@@ -40,60 +39,6 @@ if (!testDatabaseUrl) {
       await sql`INSERT INTO projects (id, name) VALUES (${projectId}, 'lifecycle projection integration')`;
       await sql`INSERT INTO canvases (id, project_id, title, target_json, created_at)
         VALUES (${canvasId}, ${projectId}, 'lifecycle', ${sql.json({})}, '2026-08-05T00:00:00Z')`;
-      await t.test("#1821 任务跨页按结束时间聚合，并发同刻结束时按创建时间和 ID 稳定选取同一项", async (t) => {
-        t.after(async () => { await sql`DELETE FROM jobs WHERE canvas_id = ${canvasId}`; });
-        const { loadDashboardOverview } = await import("./domains/dashboard/overview.js");
-        const assertBucket = async (expected: string) => {
-          const { distributions } = await loadDashboardOverview(projectId);
-          assert.deepEqual(distributions.tasks.filter(({ count }) => count), [{ key: expected, count: 1 }]);
-        };
-        const [lowerId, winnerId, earlierId] = [randomUUID(), randomUUID(), randomUUID()].sort();
-        const newestId = randomUUID();
-        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, created_at, started_at, finished_at)
-          VALUES
-            (${earlierId}, ${projectId}, ${canvasId}, 'review', 'succeeded', '{}', '2026-08-05 01:01Z', '2026-08-05 01:01Z', '2026-08-05 01:06Z'),
-            (${lowerId}, ${projectId}, ${canvasId}, 'review', 'succeeded', '{}', '2026-08-05 01:02Z', '2026-08-05 01:02Z', '2026-08-05 01:06Z'),
-            (${winnerId}, ${projectId}, ${canvasId}, 'review', 'orphan', '{}', '2026-08-05 01:02Z', '2026-08-05 01:02Z', '2026-08-05 01:06Z'),
-            (${newestId}, ${projectId}, ${canvasId}, 'review', 'succeeded', '{}', '2026-08-05 01:04Z', '2026-08-05 01:04Z', '2026-08-05 01:05Z')`;
-        const jobsPath = `/jobs?canvas_id=${canvasId}&limit=1`;
-        const first = await read(jobsPath);
-        assert.equal(first.items[0].id, newestId);
-        assert.equal((await read(`${jobsPath}&cursor=${first.next_cursor}`)).items[0].id, winnerId);
-        const listPath = `/projects/${projectId}/canvases`;
-        const item = (await read(listPath))[0];
-        assert.equal(item.last_job_id, newestId);
-        assert.equal(item.last_job_status, "succeeded");
-        for (const row of [
-          item, (await read(`/canvases/${canvasId}`)).canvas,
-          (await read(`/canvases/${canvasId}/summary`)).canvas,
-          await read(`/canvases/${canvasId}/delta?since=0`), (await read(listPath))[0],
-        ]) {
-          assert.equal(row.latest_finished_job_id, winnerId);
-          assert.equal(row.latest_finished_job_status, "orphan");
-        }
-        await assertBucket("failed");
-        const [next] = await sql`INSERT INTO jobs (project_id, canvas_id, type, status, agent_snapshot_json, created_at, started_at)
-          VALUES (${projectId}, ${canvasId}, 'review', 'waiting_human', '{}', '2026-08-05 01:07Z', '2026-08-05 01:07Z') RETURNING id`;
-        await assertBucket("running");
-        const waiting = (await read(listPath))[0];
-        assert.equal(waiting.latest_finished_job_status, "orphan");
-        assert.equal(waiting.active_count, 1);
-        assert.equal(waiting.ended_at, null);
-        await sql`UPDATE jobs SET status = 'failed', finished_at = '2026-08-05 01:08Z' WHERE id = ${next.id}`;
-        await assertBucket("failed");
-        const [retry] = await sql`INSERT INTO jobs (project_id, canvas_id, type, status, agent_snapshot_json, created_at, started_at)
-          VALUES (${projectId}, ${canvasId}, 'review', 'running', '{}', '2026-08-05 01:09Z', '2026-08-05 01:09Z') RETURNING id`;
-        await assertBucket("running");
-        const running = (await read(listPath))[0];
-        assert.equal(running.latest_finished_job_status, "failed");
-        assert.equal(running.has_running_job, true);
-        assert.equal(running.ended_at, null);
-        await sql`UPDATE jobs SET status = 'succeeded', finished_at = '2026-08-05 01:10Z' WHERE id = ${retry.id}`;
-        await assertBucket("idle");
-        const delta = await read(`/canvases/${canvasId}/delta?since=0`);
-        assert.equal(delta.latest_finished_job_id, retry.id);
-        assert.equal(delta.latest_finished_job_status, "succeeded");
-      });
       const [job] = await sql`
         INSERT INTO jobs (project_id, canvas_id, type, status, agent_snapshot_json, started_at)
         VALUES (${projectId}, ${canvasId}, 'audit', 'running', ${sql.json({})}, '2026-08-05T01:00:00.000Z')
@@ -136,8 +81,6 @@ if (!testDatabaseUrl) {
           ended_at: null,
           root_status: "running",
           report_status: "pending",
-          latest_finished_job_id: null,
-          latest_finished_job_status: null,
         });
       }
       const summaryRoleJob = summaryResponse.nodes.find((node: Record<string, any>) => node.node_type === "job");
@@ -175,8 +118,6 @@ if (!testDatabaseUrl) {
           ended_at: "2026-08-05T01:05:00.000Z",
           root_status: "succeeded",
           report_status: "succeeded",
-          latest_finished_job_id: job.id,
-          latest_finished_job_status: "succeeded",
         });
       }
       const terminalRevision = deltaTerminal.upper_revision;
@@ -195,8 +136,6 @@ if (!testDatabaseUrl) {
         ended_at: null,
         root_status: "running",
         report_status: "generating",
-        latest_finished_job_id: job.id,
-        latest_finished_job_status: "succeeded",
       });
       await t.test("task lists separate only settled project knowledge history without writing Canvas state", async () => {
         const historyProjectId = randomUUID();

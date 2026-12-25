@@ -77,7 +77,7 @@ test("status lines keep execution, cognition and delivery independent", () => {
   assert.equal(projectDeliveryStatus({ version: 1, status: "succeeded" }, false), "delivered");
   assert.equal(projectDeliveryStatus({ version: 1, status: "generating" }, false), "draft");
 
-  const lines = projectTaskStatusLines({ status: "completed", label: "已完成" }, "conflict", "stale");
+  const lines = projectTaskStatusLines("completed", "conflict", "stale");
   assert.equal(lines.execution.label, "已完成");
   assert.equal(lines.cognition.label, "冲突");
   assert.equal(lines.delivery.label, "报告过时");

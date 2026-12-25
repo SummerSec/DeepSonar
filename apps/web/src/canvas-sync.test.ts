@@ -47,7 +47,6 @@ test("a closeout connected to the root appears in the default graph after a Canv
     delete_node_ids: [], delete_edge_ids: [], upsert_meta: [],
     active_count: 0, job_count: 1, started_at: null, ended_at: null,
     root_status: "succeeded", report_status: "succeeded",
-    latest_finished_job_id: null, latest_finished_job_status: null,
   };
   const visible = (data: CanvasData) => {
     const depths = computeNodeDepths(data.nodes, data.edges);
@@ -131,7 +130,6 @@ test("selected hydrated body survives an unrelated delta", () => {
     ended_at: null,
     root_status: "running",
     report_status: null,
-    latest_finished_job_id: null, latest_finished_job_status: null,
   }, hydrated);
   const synced = syncSelectedNode(next, selected, hydrated);
   assert.deepEqual(synced?.body_json, { description: "full body", secret: "kept" });
@@ -169,7 +167,6 @@ test("durable delta applies upserts and tombstones while retaining hydrated bodi
     ended_at: "2026-08-04T00:01:00.000Z",
     root_status: "succeeded",
     report_status: null,
-    latest_finished_job_id: null, latest_finished_job_status: null,
   }, hydrated);
   assert.equal(next.revision, "5");
   assert.deepEqual(next.nodes.map((item) => item.id), ["n1", "n3"]);
@@ -203,7 +200,6 @@ test("tombstones win if a delta envelope contains both operations", () => {
     ended_at: "2026-08-04T00:01:00.000Z",
     root_status: "succeeded",
     report_status: null,
-    latest_finished_job_id: null, latest_finished_job_status: null,
   });
   assert.deepEqual(next.nodes, []);
   assert.deepEqual(next.edges, []);
@@ -226,7 +222,6 @@ test("terminal delta overwrites active lifecycle rollup without a summary refres
       ended_at: null,
       root_status: "running",
       report_status: null,
-      latest_finished_job_id: null, latest_finished_job_status: null,
     },
     revision: "1",
     nodes: [],
@@ -251,7 +246,6 @@ test("terminal delta overwrites active lifecycle rollup without a summary refres
     ended_at: "2026-08-04T00:01:00.000Z",
     root_status: "succeeded",
     report_status: "succeeded",
-    latest_finished_job_id: null, latest_finished_job_status: null,
   });
   assert.equal(next.canvas?.active_count, 0);
   assert.equal(next.canvas?.ended_at, "2026-08-04T00:01:00.000Z");
@@ -279,7 +273,6 @@ test("delta lifecycle rollup explicitly clears stale nullable fields", () => {
       ended_at: "2026-08-04T00:01:00.000Z",
       root_status: "succeeded",
       report_status: "succeeded",
-      latest_finished_job_id: null, latest_finished_job_status: null,
     },
     nodes: [],
     edges: [],
@@ -300,7 +293,6 @@ test("delta lifecycle rollup explicitly clears stale nullable fields", () => {
     ended_at: null,
     root_status: null,
     report_status: null,
-    latest_finished_job_id: null, latest_finished_job_status: null,
   });
   assert.equal(next.canvas?.active_count, 0);
   assert.equal(next.canvas?.job_count, 0);
@@ -327,7 +319,6 @@ test("legacy delta without lifecycle fields preserves the current rollup", () =>
       ended_at: null,
       root_status: "running",
       report_status: "pending",
-      latest_finished_job_id: null, latest_finished_job_status: null,
     },
     revision: "1",
     nodes: [],
@@ -366,7 +357,6 @@ test("partial or invalid lifecycle rollups are rejected without clearing active 
       ended_at: null,
       root_status: "running",
       report_status: null,
-      latest_finished_job_id: null, latest_finished_job_status: null,
     },
     revision: "1",
     nodes: [],
@@ -394,7 +384,6 @@ test("partial or invalid lifecycle rollups are rejected without clearing active 
   const invalidDelta = {
     ...partialDelta,
     report_status: null,
-    latest_finished_job_id: null, latest_finished_job_status: null,
     active_count: -1,
   } satisfies Record<string, unknown>;
   assert.equal(hasCompleteCanvasLifecycleRollup(invalidDelta), false);
@@ -418,7 +407,6 @@ test("no-op delta preserves CanvasData reference and rollup-only delta preserves
       ended_at: null,
       root_status: "running",
       report_status: null,
-      latest_finished_job_id: null, latest_finished_job_status: null,
     },
     revision: "5",
     floor_revision: "0",
@@ -444,25 +432,8 @@ test("no-op delta preserves CanvasData reference and rollup-only delta preserves
     ended_at: null,
     root_status: "running",
     report_status: null,
-    latest_finished_job_id: null, latest_finished_job_status: null,
   };
   assert.equal(applyCanvasDelta(current, noopDelta), current);
-
-  const stopped = applyCanvasDelta(current, {
-    ...noopDelta,
-    latest_finished_job_id: "31111111-1111-4111-8111-111111111111",
-    latest_finished_job_status: "orphan",
-  });
-  assert.equal(stopped.canvas?.latest_finished_job_status, "orphan");
-  const cleared = applyCanvasDelta(stopped, noopDelta);
-  assert.equal(cleared.canvas?.latest_finished_job_status, null);
-  assert.equal(cleared.canvas?.latest_finished_job_id, null);
-  assert.equal(hasCompleteCanvasLifecycleRollup({ ...noopDelta, latest_finished_job_status: "failed" }), false);
-  assert.equal(hasCompleteCanvasLifecycleRollup({
-    ...noopDelta,
-    latest_finished_job_id: "31111111-1111-4111-8111-111111111111",
-    latest_finished_job_status: ["failed"],
-  }), false);
 
   const rollupOnly = applyCanvasDelta(current, {
     ...noopDelta,

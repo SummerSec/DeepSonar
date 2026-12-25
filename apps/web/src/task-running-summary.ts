@@ -1,7 +1,7 @@
 import type { CanvasSummary } from "./api";
 
 export type TaskListStatus = "active" | "archived" | "knowledge_history";
-export type TaskListFilter = "" | "active" | "running" | "interrupted" | "findings" | "archived" | "knowledge_history";
+export type TaskListFilter = "" | "active" | "running" | "findings" | "archived" | "knowledge_history";
 export type CanvasRunningState = "running" | "not_running" | "unknown";
 
 export const RUNNING_METRIC_HELP_TEXT =

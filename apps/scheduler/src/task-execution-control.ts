@@ -3,7 +3,6 @@ import type {
   TaskExecutionControlResult,
   TaskExecutionState,
 } from "@deepsonar/shared-types";
-import type { SqlExecutor } from "./db-types.js";
 
 export const TASK_EXECUTION_ACTIVE_STATUSES = [
   "claimed",
@@ -14,18 +13,6 @@ export const TASK_EXECUTION_ACTIVE_STATUSES = [
 
 /** 仅处于 `running` 状态的 Job 计入画布「实际运行中」只读投影，排除排队、领取、准备与等待人工。 */
 export const TASK_RUNNING_JOB_STATUS = "running" as const;
-
-/** 画布 c 最近结束的一项工作。并发结束时仍从同一行取编号和状态，不依赖工作列表的分页。 */
-export function latestFinishedJobJoin(db: SqlExecutor) {
-  return db`LEFT JOIN LATERAL (
-    SELECT j.id AS latest_finished_job_id, j.status AS latest_finished_job_status
-    FROM jobs j
-    WHERE j.canvas_id = c.id AND j.project_id = c.project_id AND j.finished_at IS NOT NULL
-      AND j.status IN ('succeeded','failed','timeout','cancelled','orphan')
-    ORDER BY j.finished_at DESC, j.created_at DESC, j.id DESC
-    LIMIT 1
-  ) finished ON true`;
-}
 
 /** 仅透传已确认的布尔值；字段缺失或为 null 时保持未知，绝不伪造为 false。 */
 export function projectHasRunningJob(value: unknown): boolean | undefined {

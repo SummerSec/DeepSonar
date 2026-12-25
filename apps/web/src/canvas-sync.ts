@@ -7,8 +7,6 @@ const CANVAS_LIFECYCLE_FIELDS = [
   "ended_at",
   "root_status",
   "report_status",
-  "latest_finished_job_id",
-  "latest_finished_job_status",
 ] as const;
 
 type CanvasLifecycleRollup = Pick<CanvasDelta, (typeof CANVAS_LIFECYCLE_FIELDS)[number]>;
@@ -30,11 +28,7 @@ export function hasCompleteCanvasLifecycleRollup(value: unknown): value is Canva
     && (record.started_at === null || typeof record.started_at === "string")
     && (record.ended_at === null || typeof record.ended_at === "string")
     && (record.root_status === null || typeof record.root_status === "string")
-    && (record.report_status === null || typeof record.report_status === "string")
-    && ((record.latest_finished_job_id === null && record.latest_finished_job_status === null)
-      || (typeof record.latest_finished_job_id === "string" && record.latest_finished_job_id.length > 0
-        && typeof record.latest_finished_job_status === "string"
-        && ["succeeded", "failed", "timeout", "cancelled", "orphan"].includes(record.latest_finished_job_status)));
+    && (record.report_status === null || typeof record.report_status === "string");
 }
 
 /** Slow consistency fallback; normal active updates use durable revision deltas. */
@@ -127,8 +121,6 @@ export function applyCanvasDelta(
     current.canvas.ended_at !== delta.ended_at ||
     current.canvas.root_status !== delta.root_status ||
     current.canvas.report_status !== delta.report_status ||
-    current.canvas.latest_finished_job_id !== delta.latest_finished_job_id ||
-    current.canvas.latest_finished_job_status !== delta.latest_finished_job_status ||
     (typeof delta.execution_active_count === "number" &&
       typeof delta.pending_count === "number" &&
       ["pausing", "paused", "running"].includes(String(delta.execution_state)) &&
@@ -197,8 +189,6 @@ export function applyCanvasDelta(
       ended_at: delta.ended_at,
       root_status: delta.root_status,
       report_status: delta.report_status,
-      latest_finished_job_id: delta.latest_finished_job_id,
-      latest_finished_job_status: delta.latest_finished_job_status,
       ...(typeof delta.execution_active_count === "number"
         && typeof delta.pending_count === "number"
         && ["pausing", "paused", "running"].includes(String(delta.execution_state))
