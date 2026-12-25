@@ -38,7 +38,7 @@ import {
   freezeAgentSnapshotNetworkPolicy,
   SnapshotUnresolvableError,
 } from "../role-runtime-snapshot/index.js";
-import { emptyIsolatedSharedAssetsSnapshot, recordJobSharedAssets, resolveRerunCurrentSharedAssetOptions } from "../shared-assets/index.js";
+import { emptyIsolatedSharedAssetsSnapshot, recordSnapshotSharedAssets, resolveRerunCurrentSharedAssetOptions } from "../shared-assets/index.js";
 import { isolateKnowledgeJob } from "../project-knowledge/job-isolation.js";
 import type { KnowledgeJobAssignment } from "@deepsonar/shared-types";
 import { runtimeImageKeyFromSnapshot } from "../job-lifecycle/stall-policy.js";
@@ -675,7 +675,7 @@ async function requeueJobInternal(
 
     if (mode === "rerun-current") {
       await tx`DELETE FROM job_shared_asset_versions WHERE job_id = ${jobId}`;
-      await recordJobSharedAssets(tx, jobId, currentSnapshot.shared_assets ?? []);
+      await recordSnapshotSharedAssets(tx, jobId, currentSnapshot);
     }
 
     if(abandonRequestId) await closeAbandonedCheckpoint(tx,abandonRequestId);

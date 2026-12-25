@@ -105,6 +105,7 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 2. **人工查阅与修改**。项目「数据」页位于 `/projects/:projectId/data`。普通目录只列出活跃资产，`query` 可匹配逻辑键和标签。消息中可以直接打开原附件。
    - `PATCH /shared-assets/:id` 要求内容版本和元数据校验值同时匹配。只改说明和标签时原地更新，改正文时创建不可变新版本并复查配额。
    - `DELETE /shared-assets/:id` 现要求必传请求头 `X-Expected-Version-Id`（已确认的 `version_id`）。旧页面、独立客户端及滚动更新期间缺头或格式非法请求统一返回 `400`，不修改资产也不写删除审计；服务端严禁自动重取最新版代删，调用方须刷新页面或升级客户端后再携带已确认的 `version_id` 提交。事务在行锁内复核写权限与当前版本，正文换版导致旧确认过期时返回 `409 asset_version_conflict` 且不删除或归档。无引用时删除资产元数据并保留内容供后续回收，有作业或消息引用时转为归档。隔离资产拒绝归档和删除，无论是否存在历史引用。
+   - [删除时](../apps/scheduler/src/domains/shared-assets/application.ts)还要检查作业快照中的候选目录。即使候选版本没有单独写入绑定表，快照引用的资产也只归档，保留原版本和内容摘要。
    - 项目包导入导出仍在 `/projects/:projectId/transfer`。本次未扩大原件导出范围。
 3. **Job 准备与按需只读交付（ADR-0033 阶段 C）**：取消启动期全量预挂载。Job 仅对必需初始交付项（或显式绑定的报告来源）经 BlobStore `materializeLocal` 写入受管卷 `published/` 子树；无候选且无初始文件的作业不建空卷；有候选且获准按需交付的普通 Worker 仅挂载受管卷 `published/` 只读子树至 `/workspace/.deepsonar/shared`（同卷根兄弟目录 `staging/` 与 `host-meta/` 绝不暴露给来宾），运行中按需经 `request_shared_asset` 实时复核权限/完整性/租约/额度后硬链接原子发布并记入 `job_attempt_effects`（`effect_kind = 'shared_asset_deliver'`，`replay_policy = 'never'`）。`mark_job_done.report_citations` 仅接纳本 Attempt 在 `job_attempt_effects` 中已确认结算为 `delivered` 的共享资产来源。
 

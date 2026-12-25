@@ -21,6 +21,7 @@ import { AssetConflict, classificationDetail, effectiveSelection, readClassifica
 import { ASSET_RULE_REVISION, inspectAsset, unknownAsset } from "./recognition.js";
 import {
   resolvePhaseBSharedAssetSelection,
+  selectSharedAssetsForJobVersionBinding,
   type ResolveSharedAssetSelectionOptions,
   type ResolvedSharedAssetSelection,
 } from "./job-selection.js";
@@ -660,6 +661,10 @@ export async function deleteSharedAsset(id: string, options: DeleteSharedAssetOp
           OR EXISTS (SELECT 1 FROM human_message_attachments ha WHERE ha.version_id=v.id)
           OR EXISTS (SELECT 1 FROM report_asset_citations r WHERE r.version_id=v.id)
         )
+      UNION ALL
+      SELECT 1 FROM jobs j
+      WHERE (${scopeRow.project_id}::uuid IS NULL OR j.project_id = ${scopeRow.project_id}::uuid)
+        AND j.agent_snapshot_json->'shared_assets' @> jsonb_build_array(jsonb_build_object('asset_id', ${existing.id}::uuid))
       LIMIT 1`;
     if (ref) {
       await tx`UPDATE shared_assets SET status='archived', archived_at=COALESCE(archived_at, now()) WHERE id=${id}`;
@@ -684,10 +689,80 @@ export async function resolveSharedAssetSelection(
   return resolvePhaseBSharedAssetSelection(db, projectId, findingIds, options);
 }
 
-export async function recordJobSharedAssets(db: typeof sql, jobId: string, assets: SharedAssetSelection[]): Promise<void> {
-  for (const asset of assets) {
-    await db`INSERT INTO job_shared_asset_versions (job_id,version_id,mount_path,content_sha256) VALUES (${jobId},${asset.version_id},${asset.mount_path},${asset.sha256}) ON CONFLICT DO NOTHING`;
+export interface RecordJobSharedAssetsOptions {
+  readonly isolationMode?: SharedAssetIsolationMode | null;
+  readonly maxScopeCandidates?: number;
+}
+
+export async function recordJobSharedAssets(
+  db: typeof sql,
+  jobId: string,
+  assets: SharedAssetSelection[],
+  options?: RecordJobSharedAssetsOptions,
+): Promise<void> {
+  if (assets.length === 0) return;
+  let isolationMode: SharedAssetIsolationMode | null = options?.isolationMode ?? null;
+  if (!isolationMode) {
+    // 兼容 verify.ts 等直接传入 runtimeSnapshot.shared_assets 的调用点：从同一事务 jobs 行读取隔离模式。
+    const [jobRow] = await db<Array<{
+      type: string | null;
+      isolation_mode: string | null;
+    }>>`
+      SELECT type,
+             COALESCE(
+               agent_snapshot_json->'shared_assets_policy'->>'isolation_mode',
+               agent_snapshot_json->>'shared_assets_isolation_mode'
+             ) AS isolation_mode
+      FROM jobs
+      WHERE id = ${jobId}::uuid`;
+    const rawMode = jobRow?.isolation_mode;
+    if (
+      rawMode === "standard"
+      || rawMode === "catalog_readonly"
+      || rawMode === "independent_review"
+      || rawMode === "report"
+      || rawMode === "knowledge_isolated"
+      || rawMode === "trial_arm_asset_free"
+      || rawMode === "system_asset_free"
+    ) {
+      isolationMode = rawMode;
+    } else if (jobRow?.type === "verify_finding" || jobRow?.type === "verify") {
+      isolationMode = "independent_review";
+    } else if (jobRow?.type === "hub_reason") {
+      isolationMode = "catalog_readonly";
+    } else if (jobRow?.type === "goal_dispatcher") {
+      isolationMode = "system_asset_free";
+    }
   }
+  const selected = selectSharedAssetsForJobVersionBinding(assets, {
+    ...options,
+    isolationMode,
+  });
+  if (selected.length === 0) return;
+  const rows = selected.map((asset) => ({
+    job_id: jobId,
+    version_id: asset.version_id,
+    mount_path: asset.mount_path,
+    content_sha256: asset.sha256,
+  }));
+  await db`INSERT INTO job_shared_asset_versions ${db(rows, "job_id", "version_id", "mount_path", "content_sha256")} ON CONFLICT DO NOTHING`;
+}
+
+/** 按冻结快照的隔离策略持久化 `job_shared_asset_versions` 绑定行，自动避免非消费角色盲挂全项目资产。 */
+export async function recordSnapshotSharedAssets(
+  db: typeof sql,
+  jobId: string,
+  snapshot: {
+    readonly shared_assets?: SharedAssetSelection[];
+    readonly shared_assets_isolation_mode?: SharedAssetIsolationMode | null;
+    readonly shared_assets_policy?: FrozenSharedAssetsPolicy | null;
+  } | null | undefined,
+  options?: Omit<RecordJobSharedAssetsOptions, "isolationMode">,
+): Promise<void> {
+  const assets = Array.isArray(snapshot?.shared_assets) ? snapshot.shared_assets : [];
+  if (assets.length === 0) return;
+  const isolationMode = snapshot?.shared_assets_policy?.isolation_mode ?? snapshot?.shared_assets_isolation_mode ?? null;
+  await recordJobSharedAssets(db, jobId, assets, { ...options, isolationMode });
 }
 
 export async function readSharedAssetBlob(blobUri: string): Promise<Buffer> {

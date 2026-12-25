@@ -1171,6 +1171,12 @@ export async function reconcileSharedAssetDeliveryEffect(input: {
        WHERE id = ${effectRow.id}
          AND status IN ('effect_pending', 'unknown')
        RETURNING *`;
+    if (UUID_RE.test(effectRow.job_id) && UUID_RE.test(reconciled.versionId) && SHA256_RE.test(reconciled.observedSha256)) {
+      await db`
+        INSERT INTO job_shared_asset_versions (job_id, version_id, mount_path, content_sha256)
+        VALUES (${effectRow.job_id}, ${reconciled.versionId}, ${reconciled.guestReadPath}, ${reconciled.observedSha256})
+        ON CONFLICT DO NOTHING`;
+    }
     return {
       outcome: "delivered",
       row: updated ? normalizeEffectRow(updated as Record<string, unknown>) : { ...effectRow, status: "settled", settlement_json: settlement },
@@ -1690,6 +1696,13 @@ export async function executeRequestSharedAsset(deps: {
                updated_at = now()
          WHERE id = ${effectRow.id}
            AND status = 'effect_pending'`;
+      // 按需实际交付结算时补齐 job_shared_asset_versions 绑定，确保归档保护、知识引用与溯源仅记录真实消费版本。
+      if (UUID_RE.test(deps.jobId) && UUID_RE.test(publishResult.versionId) && SHA256_RE.test(publishResult.sha256)) {
+        await tx`
+          INSERT INTO job_shared_asset_versions (job_id, version_id, mount_path, content_sha256)
+          VALUES (${deps.jobId}, ${publishResult.versionId}, ${publishResult.guestReadPath}, ${publishResult.sha256})
+          ON CONFLICT DO NOTHING`;
+      }
       await tx`
         INSERT INTO audit_logs (actor_type, actor_id, action, project_id, resource_type, resource_id, after_json)
         VALUES (

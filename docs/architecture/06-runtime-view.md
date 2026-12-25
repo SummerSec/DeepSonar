@@ -407,6 +407,10 @@ Gateway `503` 仅在内核明确证明请求尚未启动时可降级；`unknown`
 - **受治理完成恢复（#874 / #903）**：完成被未知效果或未知修正用量阻断时，负回执与宿主恢复事实同事务落库，原 key 重放保持原结果。Reaper tick 按有界 keyset 扫描恢复根、冻结原 deadline 与有限 wake，不自动对账；仅带冻结引用的去重 Hub 可提出 `reconcile_effects` 或 `stop`，经原 Control/语义事务复验权限、scope、快照与证据 CAS（中断、缺句柄或零 unknown 不证明资源停止）。
 - **完成恢复引用与验收基线**：原会话仍活动时重新完成仍过全部既有门，新执行代际与 stale Hub 退出见 [#903 生命周期](../AGENT_REPAIR_LIFECYCLE.md)；pause、auto-stop、人工与 Verify 等待保持权威。详见 [FR-CTRL-010](01-system-specification.md#fr-ctrl-010-完成未知效果的受治理恢复)、[ADR 0015](adr/0015-governed-completion-recovery.md) 与[专题](../REPAIR_FEEDBACK_DONE_REPAIR.md#completion-recovery-v1)；main `616d7a36` 基线工程验收见[发布基线](../RELEASE_RUNTIME_IMAGES.md#v0615-集成证据与升级边界)。
 
+### 共享资产目录与版本绑定
+
+作业快照保留获准查看的完整候选目录。[创建作业时](../../apps/scheduler/src/domains/shared-assets/job-selection.ts)始终绑定显式输入、初始交付和关联来源。只读目录和独立复核等隔离模式不额外绑定普通候选。普通 Worker 只预先绑定一部分候选，上限见 `DEFAULT_WORKER_JOB_ASSET_VERSION_BIND_LIMIT`。[按需交付](../../apps/scheduler/src/domains/shared-assets/on-demand-delivery.ts)确认成功后补记版本绑定。目录中可见的候选仍须通过交付时的权限复核。
+
 ### 自动清理归属与共享资产只读探针（#307 评审补齐）
 
 - **沙箱与 Docker 卷归属核验**：双 canonical UUID 标签仅用于定位资源，不能证明资源属于当前部署。扫描沙箱清理须以本库 Job/Attempt 及已记录 sandbox 绑定核验归属，缺失、冲突或查询失败时不删除。Docker 卷创建前由 Scheduler 记录含 `jobId` 与 `generation` 的分配回执（`shared_assets.allocate_docker_volume`），扫描时按卷标签回执编号查本库 `audit_logs` 主键核对写入方、操作、`jobId` 与 `generation`：
