@@ -172,6 +172,11 @@ export function hubRuntimeImageCapability(imageKey: string): HubRuntimeImageCapa
   return OFFICIAL_HUB_IMAGE_CAPABILITIES[imageKey] ?? UNKNOWN_CAPABILITY;
 }
 
+/** 启动环境只保留原有目录字段与内置摘要。清单工具名通过显式查询返回。 */
+export function toHubStartupImage({ tools: _tools, ...image }: HubRuntimeImageCatalogEntry) {
+  return { ...image, tool_summary: hubRuntimeImageCapability(image.image_key).tool_summary };
+}
+
 export function officialHubRuntimeImageCapabilityKeys(): string[] {
   return Object.keys(OFFICIAL_HUB_IMAGE_CAPABILITIES);
 }

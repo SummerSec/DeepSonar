@@ -5,11 +5,6 @@
  * - 提供最长公共前缀（LCP）度量供单测验证跨轮前缀稳定性。
  */
 import { completionRecoveryInstruction } from "./completion-recovery-instruction.js";
-import type { SqlExecutor } from "./db-types.js";
-import type { FrozenKnowledgeCatalog } from "./domains/project-knowledge/catalog-snapshot.js";
-import { loadHubReadyRuntimeImageSummaryPrompt } from "./hub-runtime-image-summary.js";
-import type { FrozenJobSkillCatalog } from "./job-skill-catalog.js";
-import { loadJobProgressiveSkillIndexPrompt } from "./job-skill-index.js";
 import {
   PROMPT_DYNAMIC_BOUNDARY,
   composeStablePrompt,
@@ -227,68 +222,6 @@ ${lines || String(trigger?.summary ?? "") || "（见画布 root.report_gate_reje
   }
   return null;
 }
-
-export interface LoadCapabilityActivationPromptSuffixesInput {
-  readonly projectId: string;
-  readonly jobType: string;
-  readonly includeHubReadyImages: boolean;
-  readonly taskGoal: string;
-  readonly workerPrompt: string;
-  readonly controlToolNames: readonly string[];
-  readonly snapshot: {
-    readonly name?: string | null;
-    readonly role_kind?: string | null;
-    readonly role_description?: string | null;
-    readonly knowledge_assignment?: unknown;
-    readonly job_skill_catalog?: FrozenJobSkillCatalog;
-    readonly project_knowledge_catalog?: FrozenKnowledgeCatalog;
-  };
-}
-
-/** 统一加载首轮渐进式 Skill 目录索引与 Hub 就绪运行镜像能力摘要（均置于动态尾段，保持静态前缀缓存不变）。 */
-export async function loadCapabilityActivationPromptSuffixes(
-  db: SqlExecutor,
-  input: LoadCapabilityActivationPromptSuffixesInput,
-): Promise<{ skillIndex: string; hubReadyImages: string }> {
-  const skillIndex = await loadJobProgressiveSkillIndexPrompt(db as never, {
-    projectId: input.projectId,
-    jobType: input.jobType,
-    roleName: input.snapshot.name,
-    contextText: [input.taskGoal, input.workerPrompt, input.snapshot.role_description ?? ""].filter(Boolean).join("\n"),
-    controlToolNames: input.controlToolNames,
-    snapshot: input.snapshot,
-  });
-  const hubReadyImages = input.includeHubReadyImages
-    ? await loadHubReadyRuntimeImageSummaryPrompt(db, {
-        jobType: input.jobType,
-        roleKind: input.snapshot.role_kind,
-        projectId: input.projectId,
-        hasKnowledgeAssignment: Boolean(input.snapshot.knowledge_assignment),
-        controlToolNames: input.controlToolNames,
-      })
-    : "";
-  return { skillIndex, hubReadyImages };
-}
-
-export {
-  HUB_RUNTIME_IMAGE_DATA_BEGIN,
-  HUB_RUNTIME_IMAGE_DATA_END,
-  HUB_RUNTIME_IMAGE_SUMMARY_MAX_BYTES,
-  HUB_RUNTIME_IMAGE_SUMMARY_MAX_ENTRIES,
-  formatHubReadyRuntimeImageSummary,
-  isEligibleForHubRuntimeImageSummary,
-  loadHubReadyRuntimeImageSummaryPrompt,
-} from "./hub-runtime-image-summary.js";
-export {
-  SKILL_INDEX_DATA_BEGIN,
-  SKILL_INDEX_DATA_END,
-  SKILL_INDEX_DEFAULT_MAX_BYTES,
-  SKILL_INDEX_DEFAULT_MAX_ITEMS,
-  extractDomainAgnosticTerms,
-  formatProgressiveSkillIndex,
-  isEligibleForProgressiveSkillIndex,
-  loadJobProgressiveSkillIndexPrompt,
-} from "./job-skill-index.js";
 
 /** 计算两轮提示词的最长公共前缀（LCP）长度、比例以及静态前缀是否逐字节一致。 */
 export function measurePromptPrefixLcp(

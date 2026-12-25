@@ -32,13 +32,14 @@ import { sql } from "./db.js";
 import { validateCompletionRecoveryDecision } from "./domains/job-attempt/recovery.js";
 import { buildGraphSnapshot, parseHubDecisionPayload, type GraphScope, type HubDecision } from "./graph.js";
 import { composeStablePrompt, stableJsonStringify } from "./prompt-prefix-stability.js";
-import { appendDynamicPromptSuffix, buildHubTriggerPromptSuffix, buildReportPromptParts, buildWorkerRolePromptParts, composeRolePrompt, loadCapabilityActivationPromptSuffixes } from "./role-prompt-prefix.js";
+import { appendDynamicPromptSuffix, buildHubTriggerPromptSuffix, buildReportPromptParts, buildWorkerRolePromptParts, composeRolePrompt } from "./role-prompt-prefix.js";
 import { executeGraphQuery, seedGraphQueryProjectedIds } from "./graph-query.js";
 import { executeAgentListCoverageFrontier, executeAgentUpsertCoverageItems } from "./domains/coverage-frontier/runtime-bridge.js";
 import { buildGoalDispatcherPromptParts, executeAgentGoalAutopilotOp, GOAL_DISPATCHER_RESULT_CONTRACT } from "./domains/project-goal-autopilot/runtime-bridge.js";
 import { readPersistedPlanObjective } from "./domains/plan-protocol/objective.js";
 import { canOmitFrozenFindingProtocol, formatFindingProtocolGuide, parseFrozenFindingProtocol } from "./finding-protocol.js";
 import { listHubRuntimeImageCatalog } from "./runtime-images.js";
+import { toHubStartupImage } from "./hub-runtime-image-capability.js";
 import { listHubAgentCliCatalog, listHubProviderCatalog } from "./domains/project-agent-allowlist/index.js";
 import { listHubSkillSourceCatalog } from "./domains/project-skill-allowlist/index.js";
 import { JobSkillCatalogError } from "./job-skill-catalog.js";
@@ -508,7 +509,7 @@ export function resultContract(
 ): string {
   const enabled = new Set(toolNames);
   if (isHub) {
-    return `需要派发时先调用 list_available_roles 获取本轮数据库角色；调用 submit_hub_decision 时只允许 complete、intents 或 payload_file 三选一。from 必须填写当前 YAML root_id/fact/finding 的 UUID 值（不要写字段名 root_id、别名或占位符），role 必须原样命中工具结果（英文 name，禁止缩写），每个 intent 的 description≥8、prompt≥32 且完整自包含。可选 role_prompt 是该 Worker Job 的业务提示词覆盖，只冻结到新 Job，不修改持久化 RoleConfig；省略时继承选中角色的 RoleConfig。需要临时业务身份时，在 intent 添加 role_definition（仅 scope=job，随本 Job 快照冻结，不写 agent_roles）：name/title/description/instructions_markdown 只能定义业务身份和提示词，role 仍是平台权限与工具边界，不能借此增加凭据、工具、镜像或出网权限；跨任务复用写成受治理 Skill 源里的 SKILL.md，由 Agent search_skills → pull_skill 取用；role_definition 与 role_prompt 不能同时使用。intent 可选 runtime_image_key 必须原样来自本轮已注入的就绪运行镜像能力索引或 list_available_runtime_images（按 purpose/capabilities/tools/selection_hints 匹配任务后复制 image_key），且须与该角色 CLI 兼容、readiness=ready；省略时按角色缺省镜像解析，目录之外或 CLI 不兼容的值会被整单拒绝（invalid_runtime_image），未就绪镜像拒绝（runtime_image_not_ready）且不创建 Worker。findings_index 中 verify_required=false 的 Finding 已被 minVerifySeverity 策略豁免，不得为它派 review/test 或 request_human。多意图/长 prompt 时必须先 Write 完整 JSON 到 /workspace（如 hub_decision_payload.json），再 submit_hub_decision({"payload_file":"hub_decision_payload.json"})（外层仅允许 payload_file，expected_revision / plan_basis 须写入文件内），禁止在 HTTP JSON payload 中直接塞超大内容导致截断。submit_hub_decision 每个 Job 只接受一个决策；已接受决策不得用新 key 或改内容新建提案；契约明确支持时才可原样恢复。仅明确可修正拒绝才按 repair 修正；结果未知按 operation 契约查询回执或状态，不换 key 猜测重放。随后在尚未提交完成提案时调用 mark_job_done 提交本轮摘要。只在文本里写出决策内容不等于提交，平台只认 Job-scoped HTTP Control API 接纳的 operation。`;
+    return `需要派发时先调用 list_available_roles 获取本轮数据库角色；调用 submit_hub_decision 时只允许 complete、intents 或 payload_file 三选一。from 必须填写当前 YAML root_id/fact/finding 的 UUID 值（不要写字段名 root_id、别名或占位符），role 必须原样命中工具结果（英文 name，禁止缩写），每个 intent 的 description≥8、prompt≥32 且完整自包含。可选 role_prompt 是该 Worker Job 的业务提示词覆盖，只冻结到新 Job，不修改持久化 RoleConfig；省略时继承选中角色的 RoleConfig。需要临时业务身份时，在 intent 添加 role_definition（仅 scope=job，随本 Job 快照冻结，不写 agent_roles）：name/title/description/instructions_markdown 只能定义业务身份和提示词，role 仍是平台权限与工具边界，不能借此增加凭据、工具、镜像或出网权限；跨任务复用写成受治理 Skill 源里的 SKILL.md，由 Agent search_skills → pull_skill 取用；role_definition 与 role_prompt 不能同时使用。intent 可选 runtime_image_key 必须原样来自本轮 list_available_runtime_images（按 purpose/capabilities/selection_hints 匹配任务后复制 image_key），且须与该角色 CLI 兼容、readiness=ready；省略时按角色缺省镜像解析，目录之外或 CLI 不兼容的值会被整单拒绝（invalid_runtime_image），未就绪镜像拒绝（runtime_image_not_ready）且不创建 Worker。findings_index 中 verify_required=false 的 Finding 已被 minVerifySeverity 策略豁免，不得为它派 review/test 或 request_human。多意图/长 prompt 时必须先 Write 完整 JSON 到 /workspace（如 hub_decision_payload.json），再 submit_hub_decision({"payload_file":"hub_decision_payload.json"})（外层仅允许 payload_file，expected_revision / plan_basis 须写入文件内），禁止在 HTTP JSON payload 中直接塞超大内容导致截断。submit_hub_decision 每个 Job 只接受一个决策；已接受决策不得用新 key 或改内容新建提案；契约明确支持时才可原样恢复。仅明确可修正拒绝才按 repair 修正；结果未知按 operation 契约查询回执或状态，不换 key 猜测重放。随后在尚未提交完成提案时调用 mark_job_done 提交本轮摘要。只在文本里写出决策内容不等于提交，平台只认 Job-scoped HTTP Control API 接纳的 operation。`;
   }
   if (isVerify) {
     return `验证结束后调用 mark_job_done，必须同时提交 summary 与 verdict；verdict 只能是 confirmed、rework、needs_human、refuted。confirmed 必须通过冻结策略的完整组合硬门且 required_missing 为空，只认当前修订、成功来源 Job、独立结构化 Fact（finding_id / subject_revision / ownership / expected / actual / outcome）；安全 profile 还要求独立 review/test 配对、显式 attempted_refutation 与 Finding impact 或有依据的 impact_waiver。不要重读源码、制品或 maker 结论做第二次复核；门禁失败时调度器会记为 rework 并回弹 Hub，提案 rework 必须带非空 missing_evidence 数组。全量匹配修订的 refutes 可提案 refuted，终态仍由 Scheduler 硬门写入。只在文本里给出结论不等于提交，平台只认 Job-scoped HTTP Control API 接纳的 operation。`;
@@ -881,7 +882,7 @@ export async function executeReal(
   // CLI 在宿主软失败循环前拒绝缺少 verdict 的请求。
   if (isVerify) env.DEEPSONAR_CONTROL_REQUIRE_DONE_VERDICT = "1";
   if (isHub) env.DEEPSONAR_AVAILABLE_ROLES_JSON = JSON.stringify(availableHubRoleCatalog);
-  if (isHub) env.DEEPSONAR_AVAILABLE_RUNTIME_IMAGES_JSON = JSON.stringify(availableRuntimeImageCatalog);
+  if (isHub) env.DEEPSONAR_AVAILABLE_RUNTIME_IMAGES_JSON = JSON.stringify(availableRuntimeImageCatalog.map(toHubStartupImage));
 
   const intent = (payload.intent ?? {}) as { description?: string; prompt?: string };
   const taskGoal = String(persistedPlanObjective?.goal ?? taskTarget.goal ?? taskTarget.content ?? taskTarget.title ?? payload.goal ?? payload.content ?? "").trim();
@@ -928,12 +929,10 @@ export async function executeReal(
   ];
   const workspaceSnapshotExtras = buildWorkspaceSnapshotSandboxExtras(snapshot);
   const sharedAssetsRuntime = buildSharedAssetsRuntimeArtifacts(snapshot, controlToolNames, { type, payload_json: payload });
-  const capabilitySuffixes = await loadCapabilityActivationPromptSuffixes(sql, { projectId: String(job.project_id ?? ""), jobType: type, includeHubReadyImages: isHub && Boolean(graph), taskGoal, workerPrompt, controlToolNames, snapshot });
   const commonDynamicSuffix = [
     ...(snapshot.knowledge_assignment
       ? [`Scheduler 分配的知识工作（只读冻结引用）：${stableJsonStringify(snapshot.knowledge_assignment)}`]
       : []),
-    ...(capabilitySuffixes.skillIndex ? [capabilitySuffixes.skillIndex] : []),
     ...(workspaceSnapshotExtras.promptSuffix ? [workspaceSnapshotExtras.promptSuffix] : []),
     ...(sharedAssetsRuntime.promptSuffix ? [sharedAssetsRuntime.promptSuffix] : []),
   ];
@@ -946,10 +945,10 @@ export async function executeReal(
 读取任务画布并判断目标是否达成；未达成时先调用 list_available_roles 查询本 Job 可派发角色，再自行选择角色并为每个 Worker 编写完整、自包含的 prompt。每个 prompt 还必须明确该 Worker 对目标材料是只读还是允许修改；允许修改时写明文件范围、修改目的、验证命令和边界，未明确授权不得修改目标。若需要为某个 Worker 临时调整角色业务提示词，可在该 intent 添加 role_prompt；它只冻结到新 Job，不会修改持久化 RoleConfig。
 每个 intent 可按本轮目标需要附加可选字段 agent_cli / provider / model_ref / pi_extension_ids 选择 Agent CLI、Provider 插件、模型与已注册 Pi 扩展：先分别调用 list_available_agent_clis 与 list_available_providers，原样使用返回的 agent_cli / provider / models.model_id（禁止提交 credential/account UUID）；需要能力约束时附加 model_requirements（如 min_context_window、require_tools、reasoning_effort），Scheduler 在项目授权目录内解析凭据并在冻结前再次校验。与 runtime_image_key 在项目已启用集合内可自由组合；省略时平台用项目软缺省解析。并发以 Provider 配额为准。不得提案未启用目录外的值。
 Skill/模块源：业务 Skill 不会因 RoleConfig modules_json 为空而自动注入。Agent/Worker 需要能力时自行调用 list_available_skills/search_skills，再用返回的 selector/content_hash 调用 pull_skill；Hub 不需要预先把 Skill 写进 Intent。list_available_skill_sources 只用于查看平台 trusted+enabled 源摘要。
-每个 intent 可按本轮目标需要附加可选字段 runtime_image_key 选择运行镜像：需要非缺省工具链时，优先直接对照下方「当前项目就绪运行镜像能力索引」（readiness=ready）原样复制 image_key；若索引未列全、需确认 not_included/compatible_agent_clis 或需查询最新准备状态，再调用 list_available_runtime_images，按返回条目的 purpose、capabilities、tools、selection_hints、tool_summary、not_included 匹配任务（APK/移动端→mobile，Chromium/CDP→chrome-test，hdc/OpenHarmony 设备→openharmony-test，多语言动态 PoC→kali-minimal 等），再原样复制 image_key；同时核对 compatible_agent_clis 覆盖本轮角色 CLI 且 readiness=ready。禁止凭记忆猜测 image_key。省略该字段时平台按角色缺省镜像解析。不得填写目录之外的 key、OCI 地址或 digest，也不得提案 preparing/unavailable/error 的条目。`,
+每个 intent 可按本轮目标需要附加可选字段 runtime_image_key 选择运行镜像：需要非缺省工具链时必须先调用 list_available_runtime_images，按返回条目的 purpose、capabilities、selection_hints、tool_summary、not_included 匹配任务（APK/移动端→mobile，Chromium/CDP→chrome-test，hdc/OpenHarmony 设备→openharmony-test，多语言动态 PoC→kali-minimal 等），再原样复制 image_key；同时核对 compatible_agent_clis 覆盖本轮角色 CLI 且 readiness=ready。禁止凭记忆猜测 image_key。省略该字段时平台按角色缺省镜像解析。不得填写目录之外的 key、OCI 地址或 digest，也不得提案 preparing/unavailable/error 的条目。`,
       `约束：最多 ${rules.maxIntentsPerDecision} 个意图；不要重复开放或已完成意图；from 只能引用当前 YAML 中 root_id/fact/finding 对应的 UUID 值（不要填写字段名 root_id、别名或占位符）。
 role 只能原样使用 list_available_roles 本轮返回的 name；不得使用记忆、固定清单或猜测的角色，不得派发 system/hub 角色。
-runtime_image_key 只能原样使用本轮已注入的就绪运行镜像能力索引或 list_available_runtime_images 本轮返回且 readiness=ready 的 image_key，且须与该角色 CLI 兼容；目录之外或 CLI 不兼容会 invalid_runtime_image，未就绪会 runtime_image_not_ready。
+runtime_image_key 只能原样使用 list_available_runtime_images 本轮返回且 readiness=ready 的 image_key，且须与该角色 CLI 兼容；目录之外或 CLI 不兼容会 invalid_runtime_image，未就绪会 runtime_image_not_ready。
 任务出网策略：${allowEgress ? "本任务允许访问外部网络（Hub 与 Worker 相同）" : "本任务禁止访问模型网关之外的网络（Hub 与 Worker 相同）"}。
 Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace 内自行决定是否以及如何获取代码、网页、制品或其他证据。
 人工提问必须可行动：request_human 除 reason 和 subject 外必须提交 guidance.question、guidance.required_action、guidance.reply_instructions、guidance.after_reply。先说明问题、影响及具体决定，再逐项说明用户要准备什么、在哪里操作、怎样回复、拒绝或暂不提供时的选择，以及回复后的业务计划。只引用已核实的安全配置位置，未知时明确说明；凭据不得贴入聊天或附件，不得捏造配置入口。回复不扩权、不等于 ACK 或完成，恢复仍受原权限、预算、期限和效果准入；平台可对账故障不能伪装成业务决策。`,
@@ -972,7 +971,6 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
       const reuseBaseline = await loadHubProjectReuseBaselinePrompt(sql, { jobType: type, roleKind: snapshot.role_kind, triggerKind: String(hubTrigger.kind), projectId: String(job.project_id ?? ""), canvasId, snapshot, controlToolNames });
       if (reuseBaseline.trim()) hubDynamicSuffix.push(reuseBaseline.trim());
     }
-    if (capabilitySuffixes.hubReadyImages) hubDynamicSuffix.push(capabilitySuffixes.hubReadyImages);
     const humanHubSuffix = await humanMessageHubPromptSuffix(sql, canvasId, jobId, job.payload_json);
     if (humanHubSuffix.trim()) hubDynamicSuffix.push(humanHubSuffix);
     initialInput = composeStablePrompt({

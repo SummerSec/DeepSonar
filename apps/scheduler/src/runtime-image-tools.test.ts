@@ -9,7 +9,7 @@ import {
   summarizeRuntimeImageTools,
 } from "./runtime-image-tools.js";
 import { parseRuntimeImageRegistry } from "./runtime-image-registry-contract.js";
-import { toHubRuntimeImageCatalogEntry } from "./hub-runtime-image-capability.js";
+import { toHubRuntimeImageCatalogEntry, toHubStartupImage } from "./hub-runtime-image-capability.js";
 
 test("normalizeRuntimeImageTools 统一对象与字符串清单并剔除内部 dsh 子包噪音", () => {
   const normalized = normalizeRuntimeImageTools([
@@ -129,4 +129,20 @@ test("toHubRuntimeImageCatalogEntry 暴露来自 tools_json 的非空 tools 列�
   assert.ok(entry);
   assert.deepEqual(entry.tools, ["chromium", "playwright-core", "rg"]);
   assert.equal(summarizeRuntimeImageTools([{ name: "netcat-openbsd", version: "1.0" }, { name: "golang-go", version: "1.24" }]), "nc, go");
+});
+
+test("Hub 启动目录保留镜像状态，清单工具名与动态摘要只在显式查询时返回", () => {
+  const entry = toHubRuntimeImageCatalogEntry({
+    image_key: "deepsonar-base",
+    name: "基础镜像",
+    tools_json: [{ name: "catalog-marker", version: "1.0" }],
+  });
+  assert.ok(entry);
+  const catalog = { ...entry, tool_summary: "catalog-marker" };
+  const startup = toHubStartupImage(catalog);
+  assert.ok(!("tools" in startup));
+  assert.equal(startup.tool_summary, entry.tool_summary);
+  assert.equal(startup.readiness, entry.readiness);
+  assert.equal(catalog.tool_summary, "catalog-marker");
+  assert.deepEqual(catalog.tools, ["catalog-marker"]);
 });
