@@ -1,6 +1,37 @@
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-25
+
+`v0.10.0` 标签（`7e643db7a`）在 `release` 流水线 `prepare-release` 阶段（Run `#51765538730`）因 `deepsonar-kali-minimal` 随包工具清单存在 `"bundled"` 版本占位符冲突而失败，未创建 GitHub Release；`v0.10.1` 为接续 `v0.9.1` 的首个正式发布版本，包含原 `v0.10.0` 全部改动（`#1811`、`#1812`、`#1813`、`#1814`、`#1815`、`#1816`、`#1817`、`#1818`、`#1819`、`#1832`）及 `#1834` 修复。
+
+### 变更
+
+- **完整承接 `v0.10.0`（未发布标签）相对 `v0.9.1` 的全部功能与修复**：涵盖 DeepSonar-Vulnology 默认自动组装、分级 fail-open、事务外预评估与管理员只读复核备注（`#1809` / `#1816`）；域无关托管确定性复现验证原语、`emit_finding` 实证影响/证据质量门禁与中/低危 `platform_verifier` 确认快车道（`#1818`）；共享资产按版本使用账本与默认关闭的可恢复保留策略（`#1807` / `#1814`，Schema `102`）；共享资产审计证据识别规则、有界头部采样、业务标签精确筛选与管理员全局重算（`#1806` / `#1813`）；沙箱受治理控制面 CLI `deepsonar-ctl`、`goal_dispatcher` 同错连续熔断、默认开启无凭据纯净预热沙箱池、Pi 单命令截止保护与 Hub 跨轮自动续接安全硬门（`#1819`）；共享资产版本绑定写放大消减与快照删除保护（`#1817`）；官方目录 `versions[].tools` 入库与零进程本地探测（`#1815`）；态势仪表盘发现结构标签、配色与点击筛选修复（`#1805` / `#1812`）；以及 `v0.9.1` 运行镜像清单与平台镜像摘要同步（`#1811`）。逐项明细见下方 `## [0.10.0] - 2026-12-25`（未发布）章节。
+- **同步 `v0.10.1` 发版前文档保鲜**：更新 `CHANGELOG.md`、`docs/README.md` 与 `docs/PERFORMANCE_AND_RELIABILITY_100X_PROPOSAL.md`，明确标注 `v0.10.0` 未完成发布并由 `v0.10.1` 接续发布。
+
+### 修复
+
+- **修复 `deepsonar-kali-minimal` 随包工具清单占位版本冲突并加固未变摘要校验（#1834）**。
+  - 将 `deploy/runtime-image-registry.json` 中 `deepsonar-kali-minimal`（`0.8.12`，摘要 `sha256:33f8a0e3f3482b20cc8d4e85e860ad73cb86f2267401abab26eb5981ff4df01e`）的 23 项 `dpkg` apt 包 `version` 字段由 `#1815` 遗留的 `"bundled"` 占位符对齐为镜像实测 `dpkg-query` 真实版本号，与镜像内 `/opt/deepsonar/tool-manifest.json` 及其 `tools_manifest_sha256: f4039e693e1f83d95ccbde0856422e801e8754c52150b22bc29a3b44ca03895f` 保持一致；其余 10 项固定版本工具及其他 10 个官方镜像条目均保持不变。
+  - 在 `agent-harness/generate-runtime-image-registry.mjs` 的 `versionsForUnchangedDigest` 中补齐 `tools_manifest_sha256` 同摘要冲突 fail-closed 校验与缺省回填逻辑（与 `manual` / `tools` 治理语义保持一致）。
+  - 补齐 2 项回归测试：`apps/scheduler/src/runtime-image-tools.test.ts`（校验 `agent-harness/kali-minimal-runtime.json` 全部 `version === "dpkg"` 的 apt 包在发布清单内均存在且声明非占位真实版本号）与 `agent-harness/test-runtime-registry-generator.mjs`（覆盖未变摘要下 `tools` 与 `tools_manifest_sha256` 的缺省回填、同值复用及冲突 fail-closed 拒绝）。
+
+### 升级注意事项
+
+- **数据库基线由 `v0.9.1`（Schema `101`）升级至 `v0.10.1`（Schema `102`，2026-12-25 核对，常量见 `apps/scheduler/src/schema-version.ts`）**：本版本新增 `shared_asset_usages` 表及索引并在 `shared_asset_project_policies` 扩展默认关闭保留期列（`#1814`）。非空旧库无启动期自动增量迁移，升级前**必须先备份并验证可恢复**，先执行 `pnpm db:rebuild -- --plan` 核对计划，再通过受控维护升级路径重建数据库；既有项目策略自动回填 `retention_enabled=false`，不会自动归档或物理删除任何资产与 Blob。
+- **默认行为变更（#1819 / #1816）**：
+  - 无凭据纯净预热沙箱池默认启用（`DEEPSONAR_SANDBOX_WARM_POOL_SIZE=2`，2026-12-25 核对，配置见 `apps/scheduler/src/config.ts`）；宿主机内存受限或需要关闭时，可在 `.env` 显式设为 `0`。
+  - `DEEPSONAR_VULNOLOGY_AUTO_REQUEST=true` 默认启用、全局仍维持观察兼容模式 `DEEPSONAR_VULNOLOGY_ENFORCE=false`（均于 2026-12-25 核对，配置见 `apps/scheduler/src/config.ts`）；需对高价值 profile 灰度硬门时配置 `DEEPSONAR_VULNOLOGY_ENFORCE_PROFILES`。
+- **不向后兼容与严格契约边界（#1818 / #1816 / #1813）**：
+  - `emit_finding` 对 `security.vulnerability` 候选开始强制可定位实证引用与 `observed_impact` 实证影响门禁（缺少实证引用或仅提交 `potential_impact` 返回 `model_correctable` `RepairFeedback` 同会话修正，不中止 Job）。
+  - `POST /findings/:id/vulnology/override` 严格限定 `admin` 权限且必填 `reason` 与 `subject_revision`，仅作内部可审计复核备注，不解除 `blocking` 或绕过自动门禁。
+  - `POST /platform/shared-assets/reclassify` 仅向具备 `assets:manage` 的平台管理员开放（不开放项目级全局重算入口）。
+- **分阶段原语与未实测边界（诚实声明）**：`#1818` 托管确定性复现验证器本期交付域无关契约、四类预言机评估、宿主编排原语（`ManagedDeterministicExecutor`）及 `evaluateConfirmGate` 中/低危 `platform_verifier` 快车道与 `emit_finding` 实证门禁，**在线 OpenSandbox 自动重放执行调度器接线待后续切片落地**；CAS 卷运行期 `casManager` 默认实例化与定时 GC 待后续接入，`STRONG_RELATIONS_PUBLISHED=false` 保持不变。本版合入主线的核心改动（`#1811`–`#1819`、`#1832` 与 `#1834`）在各自 PR 最终 head SHA 均通过 GitHub Actions 隔离 Linux 工程门禁（各 PR 的自动检查与评审意见记录详见对应 PR）；`#1814` 与 `#1817` 的快照保护及归档恢复回归仅基于隔离合成样本，不代表生产历史附件、真实对象存储或非空库升级恢复验收；`#1818` 的独立证据审核边界不因合入或 CI 通过而替代；发版前文档保鲜 PR 须在最终 head SHA 全绿后方可打 `v0.10.1` 标签发布。**生产宿主机部署、预热池真实冷/热启动延迟、生产高并发真实数据库压测、生产 `BLOB_STORE=s3`、多节点生产 Kubernetes 及真实 LLM 模型的漏洞收敛率/误报拦截/Token 节省收益均未实测，保持 `unknown`**。
+- **运行时镜像与平台镜像摘要口径**：首次安装、升级与核对同版本不可变平台镜像及运行时镜像 digest 时，必须以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，勿以 tag 快照内的 `deploy/.env.example` 替代。
+
 ## [0.10.0] - 2026-12-25
+
+> 说明：标签 `v0.10.0`（`7e643db7a`）在 `release` 流水线 `prepare-release` 阶段（Run `#51765538730`）失败且未创建 GitHub Release，已由上方 `v0.10.1` 替代发布。
 
 ### 新增
 
@@ -2660,3 +2691,4 @@
 [0.9.0]: https://github.com/SummerSec/DeepSonar/compare/v0.8.14...v0.9.0
 [0.9.1]: https://github.com/SummerSec/DeepSonar/compare/v0.9.0...v0.9.1
 [0.10.0]: https://github.com/SummerSec/DeepSonar/compare/v0.9.1...v0.10.0
+[0.10.1]: https://github.com/SummerSec/DeepSonar/compare/v0.10.0...v0.10.1
