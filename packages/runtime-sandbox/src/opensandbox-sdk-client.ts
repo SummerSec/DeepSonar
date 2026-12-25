@@ -61,6 +61,65 @@ function ptyHeaders(connection: OpenSandboxConnection, extra?: Record<string, st
   return headers;
 }
 
+export type OpenSandboxSdkOperation =
+  | "create"
+  | "connect"
+  | "destroy"
+  | "list"
+  | "run"
+  | "writeFile"
+  | "readFile"
+  | "getState"
+  | "kill";
+
+const SDK_REDIRECT_CHAIN_TIMEOUT_RE = /Redirect chain timed out\s*\(\s*overallTimeoutMs\s*=\s*(\d+)\s*\)/i;
+
+function findSdkRedirectChainTimeoutMs(error: unknown): number | null {
+  let current: unknown = error;
+  const seen = new Set<unknown>();
+  for (let depth = 0; depth < 4 && current != null && !seen.has(current); depth += 1) {
+    seen.add(current);
+    const message = typeof current === "string"
+      ? current
+      : typeof current === "object" && "message" in current
+        ? String((current as { message?: unknown }).message ?? "")
+        : "";
+    const match = SDK_REDIRECT_CHAIN_TIMEOUT_RE.exec(message);
+    if (match) {
+      const parsed = Number(match[1]);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    if (typeof current === "object" && "cause" in current) {
+      current = (current as { cause?: unknown }).cause;
+    } else {
+      break;
+    }
+  }
+  return null;
+}
+
+/**
+ * Upstream `@alibaba-group/opensandbox` wraps every fetch (even hop 0 with zero redirects)
+ * in `redirectFetch.ts` with a single `overallTimeoutMs` timer whose abort message is
+ * hardcoded as `Redirect chain timed out (overallTimeoutMs=...)`. Rewrite it into a
+ * truthful operation-level timeout message while preserving the raw error as `cause`.
+ */
+export function normalizeOpenSandboxSdkError(
+  error: unknown,
+  operation: OpenSandboxSdkOperation,
+): unknown {
+  const timeoutMs = findSdkRedirectChainTimeoutMs(error);
+  if (timeoutMs == null) return error;
+  const timeoutSec = timeoutMs % 1000 === 0 ? String(timeoutMs / 1000) : (timeoutMs / 1000).toFixed(1);
+  const hint = operation === "create"
+    ? " — OpenSandbox server may be synchronously pulling an uncached sandbox/execd/egress image or blocked on Docker"
+    : "";
+  return new Error(
+    `OpenSandbox ${operation} request timed out after ${timeoutSec}s (SDK overallTimeoutMs=${timeoutMs}; not an HTTP redirect${hint})`,
+    { cause: error },
+  );
+}
+
 export function isOpenSandboxGoneError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const status = "statusCode" in error ? Number((error as { statusCode?: number }).statusCode) : 0;
@@ -215,28 +274,41 @@ function wrapSandbox(sandbox: Sandbox, connection: OpenSandboxConnection): OpenS
       let cmd = command;
       if (options?.stdin) {
         const tmp = `/tmp/deepsonar-stdin-${randomUUID()}`;
-        await writeFilesWithRetry(
-          (files) => current.sandbox.files.writeFiles(files),
-          [{ path: tmp, data: options.stdin }],
-          { onTransientRetry: onTransientUploadRetry },
-        );
+        try {
+          await writeFilesWithRetry(
+            (files) => current.sandbox.files.writeFiles(files),
+            [{ path: tmp, data: options.stdin }],
+            { onTransientRetry: onTransientUploadRetry },
+          );
+        } catch (error) {
+          throw normalizeOpenSandboxSdkError(error, "writeFile");
+        }
         cmd = `sh -c ${shellQuote(command)} < ${shellQuote(tmp)}`;
       }
-      const execution = await current.sandbox.commands.run(cmd, {
-        workingDirectory: options?.cwd,
-        timeoutSeconds: options?.timeoutMs != null ? Math.max(1, Math.ceil(options.timeoutMs / 1000)) : undefined,
-        envs: options?.env,
-        ...(options?.uid != null ? { uid: options.uid, gid: options.gid ?? 0 } : {}),
-      });
-      return {
-        exitCode: execution.exitCode ?? (execution.error ? 1 : 0),
-        stdout: joinCommandLogText(execution.logs.stdout),
-        stderr: joinCommandLogText(execution.logs.stderr),
-      };
+      try {
+        const execution = await current.sandbox.commands.run(cmd, {
+          workingDirectory: options?.cwd,
+          timeoutSeconds: options?.timeoutMs != null ? Math.max(1, Math.ceil(options.timeoutMs / 1000)) : undefined,
+          envs: options?.env,
+          ...(options?.uid != null ? { uid: options.uid, gid: options.gid ?? 0 } : {}),
+        });
+        return {
+          exitCode: execution.exitCode ?? (execution.error ? 1 : 0),
+          stdout: joinCommandLogText(execution.logs.stdout),
+          stderr: joinCommandLogText(execution.logs.stderr),
+        };
+      } catch (error) {
+        throw normalizeOpenSandboxSdkError(error, "run");
+      }
     },
     async runAsync(command, options) {
       const live = current.sandbox;
-      const endpoint = await live.getEndpoint(DEFAULT_EXECD_PORT);
+      let endpoint;
+      try {
+        endpoint = await live.getEndpoint(DEFAULT_EXECD_PORT);
+      } catch (error) {
+        throw normalizeOpenSandboxSdkError(error, "connect");
+      }
       const headers = ptyHeaders(connection, endpoint.headers);
       return openOpenSandboxPtyWithConnectRetry({
         httpUrl: `${live.connectionConfig.protocol}://${endpoint.endpoint}`,
@@ -253,19 +325,37 @@ function wrapSandbox(sandbox: Sandbox, connection: OpenSandboxConnection): OpenS
       });
     },
     async writeFile(destPath, content) {
-      await writeFilesWithRetry(
-        (files) => current.sandbox.files.writeFiles(files),
-        [{ path: destPath, data: content }],
-        { onTransientRetry: onTransientUploadRetry },
-      );
+      try {
+        await writeFilesWithRetry(
+          (files) => current.sandbox.files.writeFiles(files),
+          [{ path: destPath, data: content }],
+          { onTransientRetry: onTransientUploadRetry },
+        );
+      } catch (error) {
+        throw normalizeOpenSandboxSdkError(error, "writeFile");
+      }
     },
     async readFile(filePath) {
-      return Buffer.from(await current.sandbox.files.readBytes(filePath));
+      try {
+        return Buffer.from(await current.sandbox.files.readBytes(filePath));
+      } catch (error) {
+        throw normalizeOpenSandboxSdkError(error, "readFile");
+      }
     },
     async getState() {
-      return (await current.sandbox.getInfo()).status.state;
+      try {
+        return (await current.sandbox.getInfo()).status.state;
+      } catch (error) {
+        throw normalizeOpenSandboxSdkError(error, "getState");
+      }
     },
-    kill: () => current.sandbox.kill(),
+    kill: async () => {
+      try {
+        await current.sandbox.kill();
+      } catch (error) {
+        throw normalizeOpenSandboxSdkError(error, "kill");
+      }
+    },
     close: () => current.sandbox.close(),
   };
 }
@@ -278,22 +368,27 @@ export function createSdkOpenSandboxClient(connection: OpenSandboxConnection): O
   const config = connectionConfig(connection);
   return {
     async create(input: OpenSandboxCreateInput) {
-      const sandbox = await Sandbox.create({
-        connectionConfig: config,
-        image: input.image,
-        env: input.env,
-        metadata: input.metadata,
-        resource: input.resource,
-        timeoutSeconds: input.timeoutSeconds ?? null,
-        networkPolicy: input.networkPolicy,
-        volumes: input.volumes,
-        ...(input.platform ? { platform: input.platform } : {}),
-        // Forward caller extensions only. Isolation is a Kubernetes create
-        // request; forcing it here would grant CAP_SYS_ADMIN on Docker too.
-        ...(input.extensions ? { extensions: input.extensions } : {}),
-        skipHealthCheck: false,
-        readyTimeoutSeconds: input.readyTimeoutSeconds ?? DEFAULT_OPENSANDBOX_READY_TIMEOUT_SECONDS,
-      });
+      let sandbox: Sandbox;
+      try {
+        sandbox = await Sandbox.create({
+          connectionConfig: config,
+          image: input.image,
+          env: input.env,
+          metadata: input.metadata,
+          resource: input.resource,
+          timeoutSeconds: input.timeoutSeconds ?? null,
+          networkPolicy: input.networkPolicy,
+          volumes: input.volumes,
+          ...(input.platform ? { platform: input.platform } : {}),
+          // Forward caller extensions only. Isolation is a Kubernetes create
+          // request; forcing it here would grant CAP_SYS_ADMIN on Docker too.
+          ...(input.extensions ? { extensions: input.extensions } : {}),
+          skipHealthCheck: false,
+          readyTimeoutSeconds: input.readyTimeoutSeconds ?? DEFAULT_OPENSANDBOX_READY_TIMEOUT_SECONDS,
+        });
+      } catch (error) {
+        throw normalizeOpenSandboxSdkError(error, "create");
+      }
       if (input.signal?.aborted) {
         await sandbox.kill().catch(() => undefined);
         await sandbox.close().catch(() => undefined);
@@ -313,7 +408,7 @@ export function createSdkOpenSandboxClient(connection: OpenSandboxConnection): O
       try {
         await manager.killSandbox(id);
       } catch (error) {
-        if (!isOpenSandboxGoneError(error)) throw error;
+        if (!isOpenSandboxGoneError(error)) throw normalizeOpenSandboxSdkError(error, "destroy");
       } finally {
         await manager.close().catch(() => undefined);
       }
@@ -342,9 +437,17 @@ export function createSdkOpenSandboxClient(connection: OpenSandboxConnection): O
           attemptId: item.metadata?.[OPENSANDBOX_ATTEMPT_META] ?? "",
           state: item.status.state,
         }));
+      } catch (error) {
+        throw normalizeOpenSandboxSdkError(error, "list");
       } finally {
         await manager.close().catch(() => undefined);
       }
+    },
+    async listOnCreateHost(filter) {
+      return this.list(filter);
+    },
+    async recordAdoptedLease() {
+      return true;
     },
     async verifyAbsent(filter) {
       const items = await this.list(filter);

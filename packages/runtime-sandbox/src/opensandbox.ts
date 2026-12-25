@@ -179,6 +179,8 @@ export interface OpenSandboxClient {
    * match observed on another host; an empty array means that host itself reports none.
    */
   listOnCreateHost?(filter: { jobId: string; attemptId: string }): Promise<RuntimeResource[] | null>;
+  /** 可选：为经单宿主核验采纳的沙箱补齐 worker 平面租约；原创建宿主未知时返回 false。 */
+  recordAdoptedLease?(input: { sandboxId: string; jobId: string; attemptId: string }): Promise<boolean>;
 }
 
 export const OPENSANDBOX_ALIVE_PROBE_ATTEMPTS = 3;
@@ -1328,6 +1330,13 @@ export class OpenSandboxRunner implements SandboxRunner {
     if (!list) return null;
     const resources = await list.call(this.client, filter);
     return resources === null ? null : resources.filter(isManagedRuntimeResource);
+  }
+
+  /** 为经单宿主核验采纳的沙箱补齐 worker 平面租约；底层未实现或原创建宿主未知时返回 false。 */
+  async recordAdoptedLease(input: { sandboxId: string; jobId: string; attemptId: string }): Promise<boolean> {
+    const record = this.client.recordAdoptedLease;
+    if (!record) return false;
+    return record.call(this.client, input);
   }
 
   async destroyResource(resource: RuntimeResource): Promise<void> {
