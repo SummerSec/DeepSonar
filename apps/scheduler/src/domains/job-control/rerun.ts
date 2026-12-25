@@ -547,10 +547,17 @@ async function requeueJobInternal(
           return { kind: "not_resumable" as const, status, provenance, error_code: "HUMAN_CONTINUATION_BLOCKED",
             reason: "调度器上次尝试续做时受阻。请查看当前人工请求记录和下一次检查结果。" };
         }
+        const checkpointBlocked = "无法从原现场继续。请有权限的操作员核对执行状态和资源回收记录，必要时确认取消任务。";
         const reasons: Record<string, string> = {
           HUMAN_REPLY_REQUIRED: "请回复当前人工请求。",
           HUMAN_CHECKPOINT_SECRET_DETECTED: "保存现场时命中凭据保护规则，无法从此处继续。请取消该任务或新建任务。",
           HUMAN_CHECKPOINT_EXPIRED: "保存的现场已过期，请取消该任务或新建任务。",
+          HUMAN_CHECKPOINT_FILE_COUNT_LIMIT: `现场文件数量超过保存上限。${checkpointBlocked}`,
+          HUMAN_CHECKPOINT_SIZE_LIMIT: `现场文件大小超过保存上限。${checkpointBlocked}`,
+          HUMAN_CHECKPOINT_UNSAFE_FILE: `工作区包含不支持保存的文件类型或链接。${checkpointBlocked}`,
+          HUMAN_CHECKPOINT_PROCESS_CHANGED: `保存现场前进程状态发生变化。${checkpointBlocked}`,
+          HUMAN_CHECKPOINT_PROCESS_NOT_QUIESCENT: `保存现场前工作区进程未能静止。${checkpointBlocked}`,
+          HUMAN_CHECKPOINT_SCAN_FAILED: `现场文件检查未完成，具体原因不明。${checkpointBlocked}`,
           HUMAN_CHECKPOINT_NOT_READY: "现场仍未就绪，请查看人工请求中的断点状态。",
           HUMAN_CONTINUATION_USAGE_UNKNOWN: "模型用量仍待核对，结清后可继续。",
           HUMAN_CONTINUATION_RESOURCES_PENDING: "任务仍占用设备，等待租约释放后可继续。",
