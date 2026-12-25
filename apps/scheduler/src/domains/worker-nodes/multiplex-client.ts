@@ -106,6 +106,7 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
             jobId,
             attemptId,
           });
+          if (jobId && attemptId) attemptedCreateWorkers.delete(`${jobId}:${attemptId}`);
           reserved = undefined;
         } catch (error) {
           await session.kill().catch((err) => warnSwallowedError("worker-nodes-multiplex", "rollback_session_kill", err, { workerId: claimed.id }));
@@ -175,10 +176,30 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
       if (!client) return null;
       return client.list(filter);
     },
+    /**
+     * #1838：为经原创建宿主单宿主核验采纳的沙箱补齐 worker_sandbox_leases 租约，
+     * 使受管清理可通过权威租约定向销毁。原创建宿主未知或已下线时一律 fail closed 返回 false。
+     */
+    async recordAdoptedLease(input) {
+      const workerId = attemptedCreateWorkers.get(`${input.jobId}:${input.attemptId}`);
+      if (!workerId) return false;
+      const node = (await listWorkers()).find((item) => item.id === workerId);
+      if (!node) return false;
+      const existingWorkerId = await lookupLease(input.sandboxId);
+      if (existingWorkerId) return existingWorkerId === node.id;
+      await recordLease({
+        sandboxId: input.sandboxId,
+        workerId: node.id,
+        jobId: input.jobId,
+        attemptId: input.attemptId,
+      });
+      return true;
+    },
     async verifyAbsent(filter) {
       const key = `${filter.jobId}:${filter.attemptId}`;
       const workerId = attemptedCreateWorkers.get(key);
-      attemptedCreateWorkers.delete(key);
+      // #1838：保留 attemptedCreateWorkers（由 1024 上限与成功 finalizeLease 回收），
+      // 避免 create 超时后服务端晚到启动孤儿容器时丢失原创建宿主证明。
       if (!workerId) return false;
       const node = (await listWorkers()).find((item) => item.id === workerId);
       if (!node) return false;

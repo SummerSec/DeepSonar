@@ -9,10 +9,22 @@ import type { RuntimeResource, SandboxRunner } from "@deepsonar/runtime-sandbox"
 import { recordDurableSystemAudit } from "./audit.js";
 import { sql } from "./db.js";
 import { inc } from "./metrics.js";
+import { isCanonicalSharedAssetId } from "./shared-asset-lifecycle.js";
 
 export const PROVISION_ADOPTION_SCHEMA = "deepsonar.provision-adoption/v1";
 
 export type ProvisionAdoptionOutcome = "adopted" | "duplicate" | "absent" | "not_recorded" | "unconfirmed";
+
+export type LateOrphanAdoptionOutcome =
+  | "adopted"
+  | "already_bound"
+  | "not_applicable"
+  | "absent"
+  | "duplicate"
+  | "unconfirmed"
+  | "not_recorded";
+
+const TERMINAL_ADOPTION_ATTEMPT_STATUSES = ["failed", "timeout", "orphan", "cancelled"] as const;
 
 export type ProvisionAdoptionVerdict =
   | { outcome: "absent"; resourceId: null; matched: 0 }
@@ -33,7 +45,7 @@ export function classifyProvisionAdoption(
 
 export async function adoptUnknownProvisionSandbox(input: {
   /** #1309：必须能只查本次 create 命中的宿主；缺这项能力时不得采纳。 */
-  runner: Pick<SandboxRunner, "listOnCreateHost">;
+  runner: Pick<SandboxRunner, "listOnCreateHost" | "recordAdoptedLease">;
   jobId: string;
   attemptId: string;
   projectId: string;
@@ -111,8 +123,193 @@ export async function adoptUnknownProvisionSandbox(input: {
     await auditDecision(tx, "adopted", "recorded");
     return { recorded: true as const, reason: "recorded" };
   });
-  if (recorded.recorded) return "adopted";
+  if (recorded.recorded) {
+    if (input.runner.recordAdoptedLease) {
+      await input.runner.recordAdoptedLease({
+        sandboxId: verdict.resourceId,
+        jobId: input.jobId,
+        attemptId: input.attemptId,
+      }).catch((error) => console.error(`[provision-adoption] lease record failed ${input.jobId}:`, error));
+    }
+    return "adopted";
+  }
   await auditDecision(db, "not_recorded", recorded.reason)
     .catch((error) => console.error(`[provision-adoption] audit failed ${input.jobId}:`, error));
   return "not_recorded";
+}
+
+/**
+ * #1838：create 超时后，OpenSandbox 服务端可能仍在后台完成镜像拉取并晚到启动沙箱。
+ *
+ * 仅在同时满足以下全部证据条件时才将晚到孤儿沙箱 ID 绑定回原终态 Attempt 并补齐租约，
+ * 随后仍交由既有 `cleanupSandboxResourceForJob` 校验归属并销毁（绝不凭标签盲删，不弱化 #1309 单宿主证明）：
+ * 1. Attempt 处于终态（failed / timeout / orphan / cancelled）且 `sandbox_id IS NULL`；
+ * 2. 该 Attempt 存在真实出站 `provision` 效果记录（`unknown` / `effect_pending` / 已由对账结算但
+ *    `settlement_json->>'result' = 'unknown_effect'`，且非 `never_started`、非 `external_effect=false`、无已记录 `sandbox_id`）；
+ * 3. 原创建宿主 `runner.listOnCreateHost` 返回唯一匹配且 `resourceId === input.resourceId`。
+ */
+export async function adoptLateOrphanProvisionSandbox(input: {
+  runner: Pick<SandboxRunner, "listOnCreateHost" | "recordAdoptedLease">;
+  resourceId: string;
+  jobId: string;
+  attemptId: string;
+  db?: typeof sql;
+}): Promise<LateOrphanAdoptionOutcome> {
+  const resourceId = input.resourceId;
+  if (!resourceId || !resourceId.trim() || resourceId.length > 255) return "not_applicable";
+  if (!isCanonicalSharedAssetId(input.jobId) || !isCanonicalSharedAssetId(input.attemptId)) {
+    return "not_applicable";
+  }
+  const jobId = input.jobId.toLowerCase();
+  const attemptId = input.attemptId.toLowerCase();
+  const db = input.db ?? sql;
+
+  const [candidate] = await db<Array<{
+    project_id: string;
+    job_sandbox_id: string | null;
+    attempt_status: string;
+    attempt_sandbox_id: string | null;
+    has_unknown_provision: boolean;
+  }>>`
+    SELECT j.project_id,
+           j.sandbox_id AS job_sandbox_id,
+           a.status AS attempt_status,
+           a.sandbox_id AS attempt_sandbox_id,
+           EXISTS (
+             SELECT 1
+               FROM job_attempt_effects e
+              WHERE e.job_id = j.id
+                AND e.attempt_id = a.id
+                AND e.effect_kind = 'provision'
+                AND e.settlement_json->>'sandbox_id' IS NULL
+                AND e.settlement_json->>'result' IS DISTINCT FROM 'never_started'
+                AND e.settlement_json->'external_effect' IS DISTINCT FROM 'false'::jsonb
+                AND (
+                  e.status IN ('unknown', 'effect_pending')
+                  OR (e.status = 'settled' AND e.settlement_json->>'result' = 'unknown_effect')
+                )
+           ) AS has_unknown_provision
+      FROM jobs j
+      JOIN job_attempts a ON a.job_id = j.id
+     WHERE j.id = ${jobId}
+       AND a.id = ${attemptId}`;
+
+  if (!candidate) return "not_applicable";
+  if (!TERMINAL_ADOPTION_ATTEMPT_STATUSES.includes(candidate.attempt_status as typeof TERMINAL_ADOPTION_ATTEMPT_STATUSES[number])) {
+    return "not_applicable";
+  }
+  if (!candidate.has_unknown_provision) return "not_applicable";
+  if (candidate.attempt_sandbox_id === resourceId) {
+    if (input.runner.recordAdoptedLease) {
+      await input.runner.recordAdoptedLease({
+        sandboxId: resourceId,
+        jobId,
+        attemptId,
+      }).catch((error) => console.error(`[provision-adoption] late lease refresh failed ${jobId}:`, error));
+    }
+    return "already_bound";
+  }
+  if (candidate.attempt_sandbox_id !== null) return "not_applicable";
+  if (candidate.job_sandbox_id === resourceId) return "not_applicable";
+
+  const scoped = await input.runner.listOnCreateHost?.({ jobId, attemptId });
+  if (scoped === null || scoped === undefined) return "unconfirmed";
+
+  const verdict = classifyProvisionAdoption(scoped, jobId, attemptId);
+  if (verdict.outcome === "duplicate") {
+    inc("deepsonar_provision_duplicate_sandboxes_total");
+    console.warn(`[provision-adoption] late duplicate job=${jobId} attempt=${attemptId} count=${verdict.matched}`);
+    await recordDurableSystemAudit({
+      action: "job.provision_adopted",
+      projectId: String(candidate.project_id),
+      resourceType: "job",
+      resourceId: jobId,
+      after: {
+        schema: PROVISION_ADOPTION_SCHEMA,
+        job_id: jobId,
+        attempt_id: attemptId,
+        outcome: "duplicate",
+        matched: verdict.matched,
+        reason: "late_orphan_cleanup",
+      },
+    }, db).catch((error) => console.error(`[provision-adoption] late duplicate audit failed ${jobId}:`, error));
+    return "duplicate";
+  }
+  if (verdict.outcome === "absent" || verdict.resourceId !== resourceId) return "absent";
+
+  const recorded = await db.begin(async (txRaw) => {
+    // SAFETY: the transaction handle exposes the same tagged-template interface as sql.
+    const tx = txRaw as unknown as typeof sql;
+    const [job] = await tx<Array<{ id: string; project_id: string; sandbox_id: string | null }>>`
+      SELECT id, project_id, sandbox_id FROM jobs WHERE id = ${jobId} FOR UPDATE`;
+    if (!job) return { recorded: false as const, reason: "job_missing" };
+    if (job.sandbox_id === resourceId) return { recorded: false as const, reason: "job_already_bound" };
+    const [attempt] = await tx<Array<{ id: string; status: string; sandbox_id: string | null }>>`
+      SELECT id, status, sandbox_id FROM job_attempts
+       WHERE id = ${attemptId} AND job_id = ${jobId} FOR UPDATE`;
+    if (!attempt) return { recorded: false as const, reason: "attempt_missing" };
+    if (!TERMINAL_ADOPTION_ATTEMPT_STATUSES.includes(attempt.status as typeof TERMINAL_ADOPTION_ATTEMPT_STATUSES[number])) {
+      return { recorded: false as const, reason: "attempt_not_terminal" };
+    }
+    if (attempt.sandbox_id !== null) return { recorded: false as const, reason: "attempt_already_bound" };
+    const [effectCheck] = await tx<Array<{ qualified: boolean; resource_taken: boolean }>>`
+      SELECT EXISTS (
+               SELECT 1
+                 FROM job_attempt_effects e
+                WHERE e.job_id = ${jobId}
+                  AND e.attempt_id = ${attemptId}
+                  AND e.effect_kind = 'provision'
+                  AND e.settlement_json->>'sandbox_id' IS NULL
+                  AND e.settlement_json->>'result' IS DISTINCT FROM 'never_started'
+                  AND e.settlement_json->'external_effect' IS DISTINCT FROM 'false'::jsonb
+                  AND (
+                    e.status IN ('unknown', 'effect_pending')
+                    OR (e.status = 'settled' AND e.settlement_json->>'result' = 'unknown_effect')
+                  )
+             ) AS qualified,
+             (
+               EXISTS (SELECT 1 FROM job_attempts WHERE sandbox_id = ${resourceId})
+               OR EXISTS (SELECT 1 FROM jobs WHERE sandbox_id = ${resourceId})
+             ) AS resource_taken`;
+    if (!effectCheck?.qualified) return { recorded: false as const, reason: "provision_effect_unqualified" };
+    if (effectCheck.resource_taken) return { recorded: false as const, reason: "sandbox_already_owned" };
+
+    const [boundAttempt] = await tx`
+      UPDATE job_attempts
+         SET sandbox_id = ${resourceId}, updated_at = clock_timestamp()
+       WHERE id = ${attemptId}
+         AND job_id = ${jobId}
+         AND status = ANY(${[...TERMINAL_ADOPTION_ATTEMPT_STATUSES]})
+         AND sandbox_id IS NULL
+       RETURNING id`;
+    if (!boundAttempt) return { recorded: false as const, reason: "attempt_changed" };
+
+    await recordDurableSystemAudit({
+      action: "job.provision_adopted",
+      projectId: String(job.project_id),
+      resourceType: "job",
+      resourceId: jobId,
+      after: {
+        schema: PROVISION_ADOPTION_SCHEMA,
+        job_id: jobId,
+        attempt_id: attemptId,
+        sandbox_id: resourceId,
+        outcome: "adopted_late_orphan",
+        reason: "late_orphan_cleanup",
+      },
+    }, tx);
+    return { recorded: true as const, reason: "late_orphan_cleanup" };
+  });
+
+  if (!recorded.recorded) return "not_recorded";
+
+  if (input.runner.recordAdoptedLease) {
+    await input.runner.recordAdoptedLease({
+      sandboxId: resourceId,
+      jobId,
+      attemptId,
+    }).catch((error) => console.error(`[provision-adoption] late lease record failed ${jobId}:`, error));
+  }
+  console.warn(`[provision-adoption] adopted_late_orphan job=${jobId} attempt=${attemptId} sandbox=${resourceId}`);
+  return "adopted";
 }

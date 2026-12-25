@@ -335,6 +335,166 @@ test("provision diagnostics commit before cleanup and read back only through the
     assert.equal((await sql`SELECT id FROM audit_logs
       WHERE resource_id = ${mismatchedJob.jobId} AND action = 'job.provision_adopted'`).length, 0);
 
+    // #1838：create 超时后服务端晚到启动的孤儿沙箱安全采纳与清理（不弱化 #1309 单宿主证明与反伪造边界）。
+    const { cleanupSandboxResourceForJob } = await import("./shared-asset-lifecycle.js");
+    const createTerminalAttemptWithEffect = async (input: {
+      attemptStatus: "failed" | "timeout" | "orphan" | "cancelled" | "active";
+      attemptSandboxId?: string | null;
+      effectStatus?: "unknown" | "effect_pending" | "settled" | null;
+      settlementJson?: Record<string, unknown>;
+    }) => {
+      const lateJobId = randomUUID();
+      const jobStatus = input.attemptStatus === "active" ? "provisioning" : "failed";
+      await sql`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json,started_at,finished_at)
+        VALUES(${lateJobId},${adoptionProject},'audit',${jobStatus},${sql.json({ agent_cli: "pi" })},now(),${jobStatus === "failed" ? sql`now()` : null})`;
+      const createdAttempt = await sql.begin(tx => attempts.createAttempt(tx as unknown as typeof sql, lateJobId));
+      const lateAttemptId = String(createdAttempt.id);
+      if (input.attemptStatus !== "active") {
+        await sql`UPDATE job_attempts SET status = ${input.attemptStatus}, sandbox_id = ${input.attemptSandboxId ?? null}, finished_at = now() WHERE id = ${lateAttemptId}`;
+      } else if (input.attemptSandboxId) {
+        await sql`UPDATE job_attempts SET sandbox_id = ${input.attemptSandboxId} WHERE id = ${lateAttemptId}`;
+      }
+      if (input.effectStatus) {
+        await sql.begin(txRaw => attempts.beginEffect(txRaw as unknown as typeof sql, lateAttemptId, {
+          effectId: "provision:1",
+          kind: "provision",
+          step: 1,
+          replayPolicy: "never",
+          resourceIdentity: { job_id: lateJobId, attempt_id: lateAttemptId },
+        }));
+        await sql`
+          UPDATE job_attempt_effects
+             SET status = ${input.effectStatus},
+                 settlement_json = ${sql.json((input.settlementJson ?? {}) as never)}
+           WHERE attempt_id = ${lateAttemptId} AND effect_kind = 'provision'`;
+      }
+      return { jobId: lateJobId, attemptId: lateAttemptId };
+    };
+
+    // Case 1: provision effect settled by reconcile-effects as not_applied with result='unknown_effect' (exact sumwin scenario)
+    const reconciledUnknown = await createTerminalAttemptWithEffect({
+      attemptStatus: "failed",
+      effectStatus: "settled",
+      settlementJson: { result: "unknown_effect", outcome: "not_applied", reconciled_by: "reconcile-effects" },
+    });
+    const recordedLeases: Array<{ sandboxId: string; jobId: string; attemptId: string }> = [];
+    const lateRunner = (items: Array<{ resourceId: string; jobId: string; attemptId: string }> | null) => ({
+      listOnCreateHost: async (filter: { jobId: string; attemptId: string }) =>
+        items === null ? null : items.filter((r) => r.jobId === filter.jobId && r.attemptId === filter.attemptId),
+      recordAdoptedLease: async (lease: { sandboxId: string; jobId: string; attemptId: string }) => {
+        recordedLeases.push(lease);
+        return true;
+      },
+    });
+
+    assert.equal(await adoption.adoptLateOrphanProvisionSandbox({
+      runner: lateRunner([{ resourceId: "sbx-late-1", ...reconciledUnknown }]),
+      resourceId: "sbx-late-1",
+      ...reconciledUnknown,
+    }), "adopted");
+    const [lateAttemptRow] = await sql`SELECT sandbox_id FROM job_attempts WHERE id = ${reconciledUnknown.attemptId}`;
+    assert.equal(lateAttemptRow.sandbox_id, "sbx-late-1");
+    assert.deepEqual(recordedLeases, [{ sandboxId: "sbx-late-1", ...reconciledUnknown }]);
+    const [lateAudit] = await sql`SELECT after_json FROM audit_logs
+      WHERE resource_id = ${reconciledUnknown.jobId} AND action = 'job.provision_adopted'`;
+    assert.equal(lateAudit.after_json.outcome, "adopted_late_orphan");
+    assert.equal(lateAudit.after_json.sandbox_id, "sbx-late-1");
+
+    // Once adopted, standard DB-bound cleanupSandboxResourceForJob legally destroys the late orphan
+    let destroyedLate = false;
+    assert.equal(await cleanupSandboxResourceForJob({
+      jobId: reconciledUnknown.jobId,
+      attemptId: reconciledUnknown.attemptId,
+      resourceId: "sbx-late-1",
+    }, async (assertCurrent) => {
+      await assertCurrent();
+      destroyedLate = true;
+    }), true);
+    assert.equal(destroyedLate, true);
+
+    // Idempotent second pass refreshes lease without failing
+    assert.equal(await adoption.adoptLateOrphanProvisionSandbox({
+      runner: lateRunner([]),
+      resourceId: "sbx-late-1",
+      ...reconciledUnknown,
+    }), "already_bound");
+
+    // Case 2: provision effect still status='unknown'
+    const stillUnknownLate = await createTerminalAttemptWithEffect({
+      attemptStatus: "failed",
+      effectStatus: "unknown",
+      settlementJson: { result: "unknown_effect" },
+    });
+    assert.equal(await adoption.adoptLateOrphanProvisionSandbox({
+      runner: lateRunner([{ resourceId: "sbx-late-2", ...stillUnknownLate }]),
+      resourceId: "sbx-late-2",
+      ...stillUnknownLate,
+    }), "adopted");
+
+    // Case 3: forged labels pointing to never_started provision -> MUST refuse
+    const neverStarted = await createTerminalAttemptWithEffect({
+      attemptStatus: "failed",
+      effectStatus: "settled",
+      settlementJson: { result: "never_started", external_effect: false },
+    });
+    assert.equal(await adoption.adoptLateOrphanProvisionSandbox({
+      runner: lateRunner([{ resourceId: "sbx-forged-ns", ...neverStarted }]),
+      resourceId: "sbx-forged-ns",
+      ...neverStarted,
+    }), "not_applicable");
+    assert.equal((await sql`SELECT sandbox_id FROM job_attempts WHERE id = ${neverStarted.attemptId}`)[0].sandbox_id, null);
+
+    // Case 4: forged labels pointing to an attempt already bound to another sandbox -> MUST refuse
+    const alreadyOwned = await createTerminalAttemptWithEffect({
+      attemptStatus: "failed",
+      attemptSandboxId: "sbx-real-owner",
+      effectStatus: "unknown",
+    });
+    assert.equal(await adoption.adoptLateOrphanProvisionSandbox({
+      runner: lateRunner([{ resourceId: "sbx-forged-dup", ...alreadyOwned }]),
+      resourceId: "sbx-forged-dup",
+      ...alreadyOwned,
+    }), "not_applicable");
+    assert.equal((await sql`SELECT sandbox_id FROM job_attempts WHERE id = ${alreadyOwned.attemptId}`)[0].sandbox_id, "sbx-real-owner");
+
+    // Case 5: active attempt -> MUST refuse
+    const activeAttemptCase = await createTerminalAttemptWithEffect({
+      attemptStatus: "active",
+      effectStatus: "unknown",
+    });
+    assert.equal(await adoption.adoptLateOrphanProvisionSandbox({
+      runner: lateRunner([{ resourceId: "sbx-active-forged", ...activeAttemptCase }]),
+      resourceId: "sbx-active-forged",
+      ...activeAttemptCase,
+    }), "not_applicable");
+
+    // Case 6: duplicate sandboxes on create host -> MUST refuse and audit duplicate
+    const dupLate = await createTerminalAttemptWithEffect({
+      attemptStatus: "failed",
+      effectStatus: "unknown",
+    });
+    assert.equal(await adoption.adoptLateOrphanProvisionSandbox({
+      runner: lateRunner([
+        { resourceId: "sbx-dup-1", ...dupLate },
+        { resourceId: "sbx-dup-2", ...dupLate },
+      ]),
+      resourceId: "sbx-dup-1",
+      ...dupLate,
+    }), "duplicate");
+    assert.equal((await sql`SELECT sandbox_id FROM job_attempts WHERE id = ${dupLate.attemptId}`)[0].sandbox_id, null);
+
+    // Case 7: unknown create host (listOnCreateHost === null) -> fail closed unconfirmed
+    const unconfirmedLate = await createTerminalAttemptWithEffect({
+      attemptStatus: "failed",
+      effectStatus: "unknown",
+    });
+    assert.equal(await adoption.adoptLateOrphanProvisionSandbox({
+      runner: lateRunner(null),
+      resourceId: "sbx-unknown-host",
+      ...unconfirmedLate,
+    }), "unconfirmed");
+    assert.equal((await sql`SELECT sandbox_id FROM job_attempts WHERE id = ${unconfirmedLate.attemptId}`)[0].sandbox_id, null);
+
     // 采纳写的是持续审计，项目只能留壳，不能硬删（gate-contract 棘轮）。
     const { deleteProjectsLeavingAuditShells } = await import("./test-project-teardown.js");
     await sql`DELETE FROM jobs WHERE project_id = ${adoptionProject}`;
