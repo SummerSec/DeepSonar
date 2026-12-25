@@ -58,7 +58,7 @@
   - `emit_finding` 对 `security.vulnerability` 候选开始强制可定位实证引用与 `observed_impact` 实证影响门禁（缺少实证引用或仅提交 `potential_impact` 返回 `model_correctable` `RepairFeedback` 同会话修正，不中止 Job）。
   - `POST /findings/:id/vulnology/override` 严格限定 `admin` 权限且必填 `reason` 与 `subject_revision`，仅作内部可审计复核备注，不解除 `blocking` 或绕过自动门禁。
   - `POST /platform/shared-assets/reclassify` 仅向具备 `assets:manage` 的平台管理员开放（不开放项目级全局重算入口）。
-- **分阶段原语与未实测边界（诚实声明）**：`#1818` 托管确定性复现验证器本期交付域无关契约、四类预言机评估、宿主编排原语（`ManagedDeterministicExecutor`）及 `evaluateConfirmGate` 中/低危 `platform_verifier` 快车道与 `emit_finding` 实证门禁，**在线 OpenSandbox 自动重放执行调度器接线待后续切片落地**；CAS 卷运行期 `casManager` 默认实例化与定时 GC 待后续接入，`STRONG_RELATIONS_PUBLISHED=false` 保持不变。本版 8 项核心 PR 均已在最终 head SHA 通过独立对抗代码评审及 GitHub Actions 隔离 Linux 全套适用工程门禁，发版前文档保鲜 PR 须在最终 head SHA 全绿后方可打 tag 发布。**生产宿主机部署、预热池真实冷/热启动延迟、生产高并发真实数据库压测、生产 `BLOB_STORE=s3`、多节点生产 Kubernetes 及真实 LLM 模型的漏洞收敛率/误报拦截/Token 节省收益均未实测，保持 `unknown`**。
+- **分阶段原语与未实测边界（诚实声明）**：`#1818` 托管确定性复现验证器本期交付域无关契约、四类预言机评估、宿主编排原语（`ManagedDeterministicExecutor`）及 `evaluateConfirmGate` 中/低危 `platform_verifier` 快车道与 `emit_finding` 实证门禁，**在线 OpenSandbox 自动重放执行调度器接线待后续切片落地**；CAS 卷运行期 `casManager` 默认实例化与定时 GC 待后续接入，`STRONG_RELATIONS_PUBLISHED=false` 保持不变。本版 8 项核心改动已合入主线，各 PR 最终 head SHA 均通过 GitHub Actions 隔离 Linux 工程门禁（各 PR 的自动检查与评审意见记录详见对应 PR）；`#1814` 与 `#1817` 的快照保护及归档恢复回归仅基于隔离合成样本，不代表生产历史附件、真实对象存储或非空库升级恢复验收；`#1818` 的独立证据审核边界不因合入或 CI 通过而替代；发版前文档保鲜 PR 须在最终 head SHA 全绿后方可打 tag 发布。**生产宿主机部署、预热池真实冷/热启动延迟、生产高并发真实数据库压测、生产 `BLOB_STORE=s3`、多节点生产 Kubernetes 及真实 LLM 模型的漏洞收敛率/误报拦截/Token 节省收益均未实测，保持 `unknown`**。
 - **运行时镜像与平台镜像摘要口径**：首次安装、升级与核对同版本不可变平台镜像及运行时镜像 digest 时，必须以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，勿以 tag 快照内的 `deploy/.env.example` 替代。
 
 ## [0.9.1] - 2026-12-24
