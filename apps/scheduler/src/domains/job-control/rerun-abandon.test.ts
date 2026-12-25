@@ -23,8 +23,18 @@ function fakeSql(request: Row | null, latestAttemptNo = 1) {
 test("#1223 只有 blocked 且属于当前 Attempt 的请求才允许放弃", async () => {
   const blocked = { id: "req-1", status: "answered", checkpoint_status: "blocked",
     checkpoint_error_code: "HUMAN_CHECKPOINT_SECRET_DETECTED", resumed_at: null, attempt_no: 1 };
-  const ok = await validateAbandonableCheckpoint(fakeSql(blocked).tag as never, "job-1");
-  assert.deepEqual(ok, { ok: true, requestId: "req-1" });
+  for (const code of [
+    "HUMAN_CHECKPOINT_SECRET_DETECTED",
+    "HUMAN_CHECKPOINT_FILE_COUNT_LIMIT",
+    "HUMAN_CHECKPOINT_SIZE_LIMIT",
+    "HUMAN_CHECKPOINT_UNSAFE_FILE",
+    "HUMAN_CHECKPOINT_PROCESS_CHANGED",
+    "HUMAN_CHECKPOINT_PROCESS_NOT_QUIESCENT",
+    "HUMAN_CHECKPOINT_SCAN_FAILED",
+  ]) {
+    const ok = await validateAbandonableCheckpoint(fakeSql({ ...blocked, checkpoint_error_code: code }).tag as never, "job-1");
+    assert.deepEqual(ok, { ok: true, requestId: "req-1" }, code);
+  }
 
   for (const [label, request, latest] of [
     ["ready", { ...blocked, checkpoint_status: "ready", checkpoint_error_code: null }, 1],

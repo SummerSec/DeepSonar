@@ -58,7 +58,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：系统必须支持任务启动、暂停、继续执行、重试、取消、归档和取消归档，并保留归档任务的 Canvas、Job、Evidence 与 Report 引用；`resume-session` 只能恢复仍可识别的 Job/Attempt 账本或创建受治理的新执行，不得宣称跨进程恢复 CLI/模型会话；归档不得默默物理删除历史真相。
 - **决策来源**：运维操作和审计需要可恢复的历史，取消必须传播到在途执行；跨进程 Session resume 没有当前实现证据，必须与任务级继续执行语义分开。
-- **实现状态**：部分达标；任务归档/取消归档和受限 `resume-session` 入口已实现并保留历史引用，但跨进程 CLI/模型会话恢复不是当前能力；显式硬删除端点仍需按本规范人工区分。#1002 P1-6 只为现有任务 retry 的节点引用与 Finding 候选级联外键增加完整前缀索引，不修改删除事务、外键或项目范围。#1192 的知识整理历史是任务列表的只读筛选，待处理的工作继续显示在常用列表。
+- **实现状态**：部分达标；任务归档/取消归档和受限 `resume-session` 入口已实现并保留历史引用，但跨进程 CLI/模型会话恢复不是当前能力；显式硬删除端点仍需按本规范人工区分。#1002 P1-6 只为现有任务 retry 的节点引用与 Finding 候选级联外键增加完整前缀索引，不修改删除事务、外键或项目范围。#1192 的知识整理历史是任务列表的只读筛选，待处理的工作继续显示在常用列表。#1822 的恢复说明仅显示本次执行最近可见的进展时间、调度器记录和当前权限允许的下一步。事件正文留在原视图。记录不足时标明未知，错误文本不能授权重跑。
 - **代码入口**：[项目任务路由](../../apps/scheduler/src/domains/project-task/routes.ts)、[Job 重跑集成测试](../../apps/scheduler/src/job-rerun.integration.test.ts)、[恢复集成测试](../../apps/scheduler/src/recovery-issue186.integration.test.ts)、[schema](../../database/schema.sql)。
 - **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:job-lifecycle`、`pnpm ci:integration:recovery`；人工分别验证 archive/unarchive 与 `resume-session`，并核对没有把 Session archive 当作跨进程 resume（入口，未在本任务执行）；#1002 P1-6 的节点引用/多 generation 候选级联索引前后计划与 buffer 对照、HTTP retry 回滚/成功/跨项目完整行隔离回归复用 recovery，基线重建复用 `pnpm ci:unit:migrations`，不证明现场延迟。
 
@@ -778,6 +778,8 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 议题 #1082 的模型用量看板按 Provider、模型与 workload 独立呈现已结算、未上报、待对账请求数，单列未确认请求最多的 8 项以覆盖零 Token 模型。现有账本权限和时间过滤沿用，聚合/Web 回归接 `pnpm ci:unit:dashboard-overview`。
 
+#1825 复用同一账本按观测时间区分本期与期前仍未确认的请求，期前只计笔数。项目读取权限只允许查看授权范围的汇总，任务明细与按画布查询还须具备任务读取权限。已结算的零用量单列，未确认部分不估算。统计不得触发重放、改写结算或改变任务完成条件。
+
 议题 #1082 的[保守最终用量确认](../MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)继续要求 Anthropic 有效累计 usage delta 和 stop，任何 Provider 的 start-only 均不确认为 settled。缺省 usage delta 不产生新证据，真实 HTTP/PG main/OM 回归接 `pnpm ci:integration:platform-api`，scanner 单测接 `pnpm ci:unit:executor-real`。
 
 - **规范要求**：真实模型请求必须经 Scheduler-owned Model Gateway/受控 proxy，Job 只持短期 token；Gateway 必须按 Job deadline、allowed_models、请求/Token 额度和脱敏规则准入，不得把长期 Provider key 注入 Sandbox。放行后保持业务请求/响应原始字节与端到端头；仅处理认证、绑定目标和必要 HTTP 边界，不隐式重试/重定向或静默改写模型/输出参数。
@@ -838,7 +840,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：Web 必须分别展示 Fact 证据信任态、Finding verify/disposition/证据链、Job Attempt/Session/工具流/人工消息/用量，并为需要权限的动作显示稳定错误；不得用一个“成功”标签合并这些状态。人工待办和回复界面须显示完整的具体动作、回复方式/选项及回复后的业务计划。L0 维持有界摘要，详细面板按需读取完整 L1 人工节点；任何节点缺少 guidance（包括历史请求和自动生成的平台等待项）时明确显示未提供，不从 reason 猜测或自动回填。Job 列表对 `waiting_human` 投影 Scheduler 当前 `execution_state`；同 Job 的人工节点与等待投影合并为一个人工待办，独立的 unknown effect 对账项仍保持优先并单独可见。凭据说明必须指向已有的安全处理方式，不能要求贴入聊天或虚构配置入口。
 - **决策来源**：不同状态机的责任方不同，用户需要知道执行完成、证据成立和业务处置是否分别完成；一次明确的人工请求应减少用户判断下一步和反复追问所需的注意力。
-- **实现状态**：已有工作台、消息账本、恢复入口和 Scheduler execution-state 投影。Finding 详情头部提供「复制交接摘要」（保留原复制 ID），按已授权加载数据生成脱敏可追溯 Markdown，明确区分已纳入验证追踪的合格运行实测（`trace.evidence.test`）、仅见测试来源 Fact（`fact_evidence_trace.facts` 未纳入验证追踪且保留缺口）与仅有源码/静态分析，并排除不可读 Fact；剪贴板失败时就地提供同文本只读降级区。
+- **实现状态**：已有工作台、消息账本、恢复入口和 Scheduler execution-state 投影。Finding 详情头部提供「复制交接摘要」（保留原复制 ID），按已授权加载数据生成脱敏可追溯 Markdown。按基本信息、已确认事实、待确认结论、证据与定位、交接说明分段，来源分析与平台判定分列，优先提示冲突并归并证据缺口。保留契约范围内的脱敏定位，仅将定位中括号明确标注的组件版本作为来源信息，不由此推断目标版本或实测环境。明确区分已纳入验证追踪的合格运行实测（`trace.evidence.test`）、仅见测试来源 Fact（`fact_evidence_trace.facts` 未纳入验证追踪且保留缺口）与仅有源码/静态分析，并排除不可读 Fact；剪贴板失败时就地提供同文本只读降级区。
 - **代码入口**：[Fact panel](../../apps/web/src/FactDetailPanel.tsx)、[Finding detail](../../apps/web/src/FindingDetailPanel.tsx)、[Finding handoff](../../apps/web/src/finding-handoff.ts)、[Job panel](../../apps/web/src/JobDetailPanel.tsx)、[human message helpers](../../apps/web/src/human-messages.ts)、[Job list projection](../../apps/scheduler/src/domains/job-control/routes.ts)、[execution state](../../apps/scheduler/src/domains/platform-api/completion-state.ts)。
 - **验证证据**：`pnpm ci:unit:web-facts`、`pnpm ci:unit:canvas-facts`、`pnpm ci:unit:verify-eligibility`、`pnpm ci:integration:canvas-facts`、`pnpm ci:integration:platform-api`；人工核对缺指导提示、节点 L1 读取、切换任务、等待项去重、Finding 交接摘要复制/降级及 unknown effect 保留。
 
@@ -1100,6 +1102,8 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **验证证据**：`pnpm ci:unit:executor-real`、`pnpm ci:unit:recovery`、`pnpm ci:unit:runtime-sandbox`。
 
 ### NFR-OBS-001 审计、指标和状态可查询
+
+#1825 的[用量看板](../MODEL_GATEWAY_TRANSPARENCY.md#模型用量待确认看板1082)按授权项目和任务提供每日状态计数、未确认占比和受影响任务入口。项目隔离和相邻账期边界由 `pnpm ci:integration:dashboard-overview` 核对。
 
 上游 4xx/5xx 使用独立审计动作 `gateway.upstream_error`：仅平台稳定码、HTTP 状态、字节数与字节语义（`observed`/`not_counted`/`incomplete`），调用方请求 ID 只保留 UUID 形状且不作为可信归因，上游正文与字段值一律不落库。详见[网关透明专题](../MODEL_GATEWAY_TRANSPARENCY.md#上游-4xx5xx-的平台稳定码审计)。
 议题 #1082 的 `gateway.usage_unconfirmed` 系统审计关联原 Job/Attempt/effect，只保存总计不超过 2048 字节的固定非秘密形态与其 SHA-256。未知键、event/type 值及业务原文不进入摘要或哈希。复用原审计权限，尽力写入与账本独立，字段及证据见[专题](../MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)。

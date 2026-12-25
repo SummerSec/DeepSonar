@@ -62,7 +62,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | --- | --- | --- | --- |
 | GET | /dashboard/overview | projects:read | 态势 P0 运营总览聚合：项目/任务/Job/Finding 总量与状态分布、今日与近 7 日（Asia/Shanghai）新建/完成任务与新增 Finding、活跃项目 Top N 与最近活动；项目级 token 只看到本项目 |
 | GET | /dashboard/ops | projects:read | 态势 P1/P2 服务端运营指标：Finding severity/disposition/verify 分布、高风险未闭环、项目/任务覆盖、近 7 日成功率/耗时/角色对比、并发水位与失败原因；`query_planes.snapshot=current`、`throughput=history` |
-| GET | /dashboard/usage | projects:read | 用量账本：聚合 `job_usage_ledger`（含缓存读/写）。`period=day\|week\|month` 为上海日历滚动窗口；`period=custom` 时 `from`/`to` 为含首尾的 `YYYY-MM-DD` 或 ISO 时刻，最长 366 天。可选 `project_id`/`canvas_id`；不定价；项目级 token 只看到本项目 |
+| GET | /dashboard/usage | projects:read | 按观测时间聚合用量。`period=day\|week\|month` 为北京时间日历窗口，`period=custom` 的 `from` 和 `to` 按日期含首尾，按 ISO 时刻含起点不含终点。跨度上限见[查询实现](../../../apps/scheduler/src/domains/dashboard/usage.ts)。可选 `project_id`，项目级 token 只看到本项目。仅 `projects:read` 时只提供汇总。另有 `tasks:read` 才能查看本期任务排行、受影响任务及按 `canvas_id` 查询。`series` 含每日状态笔数，`reconciliation` 分列已确认零用量、本期未确认和期前仍未确认笔数。期前只计笔数，可调整时间窗查询。不定价。 |
 | GET | /dashboard/quality | projects:read | 只读质量指标（#445 Phase 1）：确认率、误报率、Verify 分歧率、人工介入率、单 Finding token/时间成本。从 Job / Finding / Verify / Usage Ledger 派生，不改变 Hub 决策。可选 `project_id`/`canvas_id` |
 | GET | /dashboard/quality/replay | projects:read | Hub 回放基线：固定 `hub_replay` schema_version=1。可选 `project_id`/`canvas_id`/`limit`（默认 50，最大 200）。`recalled_experiences` Phase 1 恒为空 |
 | GET | /projects/:id/quality | projects:read | 项目级质量指标，语义同 `/dashboard/quality?project_id=`。项目级 token 的 `:id` 必须匹配，否则 `PROJECT_MISMATCH` |
@@ -95,7 +95,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | GET | /tasks/:canvasId/retry-availability | jobs:control | 只读查询归档、活动执行与历史保留引用，返回 allowed 及结构化保留原因和下一步。查询通过后实际重试仍按事务内最新事实重新校验 |
 | POST | /projects/:id/events | tasks:write | 外部事件 `{source, event_id, event_type, title?, content?, data?}`，`source+event_id` 幂等 |
 | GET | /projects/:id/canvases | tasks:read | 画布列表（一次任务 = 一个画布）。默认及 `status=active` 跳过已收口的知识整理，`status=knowledge_history` 单独查看这批历史，`archived` 和 `all` 沿用画布状态。投影 `execution_state=pausing\|paused\|running`、`execution_active_count`、`pending_count` 与只读布尔 `has_running_job`（仅当存在 `jobs.status='running'` 时为 `true`） |
-| GET | /canvases/:id | tasks:read | 画布节点/边；`canvas` 含任务执行控制投影与 `has_running_job` |
+| GET | /canvases/:id | tasks:read | 画布节点/边。`canvas` 含任务执行控制投影与 `has_running_job`。列表、详情、摘要和增量均返回最近结束的 `last_terminal_job_id` 与 `last_terminal_job_status`，无记录时均为空。勿用最近创建的 Job 推断中断或授权重试 |
 | GET | /canvases/:id/summary | tasks:read | 画布摘要 |
 | GET | /canvases/:id/delta | tasks:read | `?since=` 增量图数据 |
 | GET | /canvases/:id/coverage | tasks:read | 分页查询画布覆盖前沿定列条目与五态统计（`status`/`surface_kind`/`limit`/`offset`）；仅作覆盖视图，不替代 Verify 与 goal_review |
@@ -125,10 +125,10 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
 | GET | /projects/:id/goal-autopilot | tasks:read | 查询项目目标自动补位状态：当前目标轮次、10 态槽位统计、在途评估运行态与最新动态、最近评估执行结果、平台阻塞摘要、真实待人工任务列表、调度决策流水、本轮人工补充回复与往期目标轮次 |
-| PUT | /projects/:id/goal-autopilot/goal | tasks:write | 首次设定目标（默认开启自动推进与默认任务数量 1）或修改当前轮次目标 `{goal_text, max_dispatch_per_wake?}`（递增修订、刷新指纹、保留在途任务；未传 `max_dispatch_per_wake` 时保持当前值） |
-| POST | /projects/:id/goal-autopilot/rounds | tasks:write | 开启下一轮目标 `{goal_text, max_dispatch_per_wake?}`；保留上一轮为只读历史并默认开启新一轮自动推进 |
-| PATCH | /projects/:id/goal-autopilot/state | tasks:write | 控制当前轮次状态 `{action: "pause" | "resume" | "recheck"}`；暂停不影响在途任务继续运行 |
-| POST | /projects/:id/goal-autopilot/messages | tasks:write | 向当前目标轮次发送人工补充回复或指引 `{body, message_id?, goal_round_id?}`；自动推进开启时刷新状态指纹并经 `human_replied` 立即唤醒新 `goal_dispatcher` 评估，暂停态下仅持久保存不自动恢复 |
+| PUT | /projects/:id/goal-autopilot/goal | tasks:write | 首次设定目标（默认开启自动推进与默认任务数量 1）或修改当前轮次目标 `{goal_text, max_dispatch_per_wake?}`（递增修订、刷新指纹、保留在途任务；未传 `max_dispatch_per_wake` 时保持当前值；缺 `tasks:read` 仅返回 `view_omitted: true` 最小回执） |
+| POST | /projects/:id/goal-autopilot/rounds | tasks:write | 开启下一轮目标 `{goal_text, max_dispatch_per_wake?}`；保留上一轮为只读历史并默认开启新一轮自动推进（缺 `tasks:read` 仅返回 `view_omitted: true` 最小回执） |
+| PATCH | /projects/:id/goal-autopilot/state | tasks:write | 控制当前轮次状态 `{action: "pause" | "resume" | "recheck"}`；暂停不影响在途任务继续运行（缺 `tasks:read` 仅返回 `view_omitted: true` 最小回执） |
+| POST | /projects/:id/goal-autopilot/messages | tasks:write | 向当前目标轮次发送人工补充回复或指引 `{body, message_id?, goal_round_id?}`；自动推进开启时刷新状态指纹并经 `human_replied` 立即唤醒新 `goal_dispatcher` 评估，暂停态下仅持久保存不自动恢复（缺 `tasks:read` 仅返回 `view_omitted: true` 最小回执） |
 | GET | /projects/:id/delivery-summary | tasks:read | 项目级严格只读交付基线核对摘要；按源前置校验 `projects:read`/`assets:read`/`findings:read`/平台运维权限并回传 `source_access`（缺权限跳过读取且不暗示不存在），仅凭同时绑定冻结契约摘要（`task_contract_sha256`）与本次交付/验收结果身份（含 `finding_id`/`fingerprint` 与来源作业冻结契约）的成功报告引用（`report_asset_citations` 且 `asset_citations_recorded=true`）判定基线；缺/错契约摘要报告、全部 `job_shared_asset_versions` 挂载与任务自述均隔离在 `context_asset_bindings`/`declared_baseline` 仅作背景展示；支持 `delivery_batch`/`baseline_status`/`delivery_verdict`/`search`/`limit` |
 | GET | /delivery-summary | tasks:read | 全局/当前授权范围只读交付摘要；沿用按源权限核对与 `project-scope.ts` 隔离，项目级 token 自动收窄到所属项目且不读取平台运维来源，传跨项目 `project_id` 返回 `403 PROJECT_MISMATCH` |
 

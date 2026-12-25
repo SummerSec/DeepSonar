@@ -145,6 +145,10 @@ readiness 与严格 resolver 在全部候选满额时返回稳定 `provider_cred
 
 FR-CRED-003 / NFR-OBS-001 复用 `GET /dashboard/usage` 的项目权限、画布过滤与时间窗口：`models` 增加 `settled`、`unknown`、`not_reported` 计数，`unconfirmed_models` 按未确认请求数降序返回最多 8 个 Provider/model/workload 项。原 Token 排名与总计独立返回，零 Token 项亦可入表；无数据库或写 API 变更，详见[模型用量待确认看板](../MODEL_GATEWAY_TRANSPARENCY.md#模型用量待确认看板1082)。
 
+#1825 的 `series` 按观测日返回三种结算状态的笔数。`reconciliation` 包含本期已结算零用量笔数、未确认涉及的去重 Job 和任务数、按项目与任务归组的 `affected_tasks` 及期前仍未确认的 `prior`。两组使用同一项目和画布范围，取同一只读快照。期前数量不计入本期占比。
+
+仅有 `projects:read` 时，`task_details_visible=false`，`tasks` 和 `reconciliation.affected_tasks` 均为空数组。另有 `tasks:read` 才提供本期任务明细，并允许传 `canvas_id` 查询单个任务及其 `task_context_trend`。期前只返回笔数，调整时间窗后可按同一授权查询对应账期。
+
 ### 人工等待恢复、效果结清与运维接口
 
 #### 历史 failed 新 Job 与预算归属
@@ -347,6 +351,10 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 
 为准确区分画布内「实际执行中」与仅排队/等待/准备状态（#1761），`GET /projects/:id/canvases`、`GET /canvases/:id`、`GET /canvases/:id/summary` 与 `GET /canvases/:id/delta` 统一在原只读查询内按画布投影布尔字段 `has_running_job`（仅在该画布存在至少 1 项 `jobs.status = 'running'` 的工作时为 `true`；仅 `pending`、`claimed`、`provisioning`、`waiting_human` 时为 `false`；已请求暂停但仍有 `running` 工作时保持 `true`；字段缺失或非布尔时保留未知，严禁回退 `execution_active_count`、`execution_state` 或 `last_job_status` 推断）。原有 `execution_state`、`execution_active_count`、`pending_count` 及「正在推进」口径不变，不新增写操作或逐画布详情请求。
 
+同一组只读接口还返回 `last_terminal_job_id` 和 `last_terminal_job_status`（#1821）。两者取自同一项目、同一画布中有结束时间的同一条终态 Job。取最近结束的工作。同刻按失联、失败、超时、取消、成功的顺序选取，仍相同再按创建时间和编号降序取首条。没有记录时两者都为 `null`。`last_job_status` 仍按创建时间取值。工作台分页、列表筛选和增量刷新都不从当前页推测最近结束的运行。
+
+对已启动、当前无活动工作且没有有效收尾的任务，若原状态为空闲，最近结束的运行是 `failed`、`timeout` 或 `orphan`，列表和工作台分别显示运行失败、超时或失联，仪表盘归入失败。中断详情链接指向对应的运行。最近运行成功但任务缺少根节点或报告成功记录、又无后续工作时，仪表盘和卡片单列为「未收尾」（`unfinished`）。列表的「未收尾」筛选同时包含这两组任务。暂停、归档、取消、定时等待、从未启动的失败和已有报告均保留各自判据。状态展示不触发调度。
+
 任务工作台按项目与列表状态绑定结果、计数、上次成功时间与错误：切换项目或视图后立即清除旧数据并丢弃迟到响应，首次加载显示占位、首次失败提供重试且不显示 `0`，成功取得完整数据且确认为零时才显示 `0`；同列表后续普通刷新失败保留上次成功结果并提示「刷新失败，显示上次结果」与上次成功时间，恢复后移除提示；遇到 `401`/`403` 鉴权失效或权限撤回时立即清空曾经可见的统计与明细。
 
 ### 共享资产预览、编辑、删除与发现增强
@@ -522,10 +530,10 @@ transfer 域校验格式、hash、版本/计数、项目 scope、路径与 prove
 
 - **项目目标自动补位管理 API（单项目隔离）**：
   - `GET /projects/{id}/goal-autopilot`（`tasks:read`）：返回当前目标轮次、10 态槽位统计（`waiting_human` 与无开放 `human_requests` 的单任务恢复等待均不占并发槽位；仅真实开放 `human_requests` 进入 `waiting_human_tasks`）、在途 `goal_dispatcher` 运行态与最新进度事件（`in_flight_decision_job`）、最近调度运行摘要（`latest_decision_job`）、平台阻塞摘要、带真实任务标题与 Job 执行结果的调度决策流水、本轮人工补充回复（`messages`）及往期目标轮次。
-  - `PUT /projects/{id}/goal-autopilot/goal`（`tasks:write`）：首次设定目标默认开启自动推进与默认任务数量（常量见 [`project-goal-autopilot.ts`](../../packages/shared-types/src/project-goal-autopilot.ts)）；修改当前轮次目标递增 `revision`、刷新状态指纹、保留在途任务且不覆写未修改的任务数量。
-  - `POST /projects/{id}/goal-autopilot/rounds`（`tasks:write`）：开启第 `N+1` 轮目标，将上一轮保留为只读历史并默认开启新一轮推进。
-  - `PATCH /projects/{id}/goal-autopilot/state`（`tasks:write`）：执行 `pause`、`resume` 或 `recheck`，不影响已在途任务；当 `goal_dispatcher` 在同一 `(goal_round_id, goal_revision)` 下因同一不可自动恢复错误连续失败达到阈值（常量见 [`GOAL_DISPATCHER_SAME_ERROR_CIRCUIT_THRESHOLD`](../../apps/scheduler/src/domains/project-goal-autopilot/circuit-breaker.ts)）时，内核在终态落库与评估门禁两层确定性触发同错连续熔断并自动暂停本轮 autopilot（写入清晰可行动的 `sleep_reason_detail` 禁止无限空转），人工执行 `resume` / `recheck` 或修订目标递增 `revision` 后写入 `circuit_breaker_reset` 边界重置连续计数。
-  - `POST /projects/{id}/goal-autopilot/messages`（`tasks:write`）：向当前项目目标轮次追加人工补充回复或指引（支持可选 `message_id` 幂等重放与 `goal_round_id` 轮次防错校验，不改写原目标文本，不引入 `request_human` 检查点）；自动推进处于开启态时清空旧休眠状态与指纹、重置无进展计数并经 `human_replied`（绕过冷却）立即唤醒新 `goal_dispatcher` 携带最新只读项目摘要与 `goal_messages` 评估；暂停态下仅持久保存回复并清除休眠指纹，不擅自解除人工暂停。
+  - `PUT /projects/{id}/goal-autopilot/goal`（`tasks:write`）：首次设定目标默认开启自动推进与默认任务数量（常量见 [`project-goal-autopilot.ts`](../../packages/shared-types/src/project-goal-autopilot.ts)）；修改当前轮次目标递增 `revision`、刷新状态指纹、保留在途任务且不覆写未修改的任务数量。调用方不具备 `tasks:read` 时仅返回最小回执（`view_omitted: true`），不返回消息、目标正文、历史轮次、决策或槽位视图。
+  - `POST /projects/{id}/goal-autopilot/rounds`（`tasks:write`）：开启第 `N+1` 轮目标，将上一轮保留为只读历史并默认开启新一轮推进；调用方不具备 `tasks:read` 时仅返回最小回执（`view_omitted: true`）。
+  - `PATCH /projects/{id}/goal-autopilot/state`（`tasks:write`）：执行 `pause`、`resume` 或 `recheck`，不影响已在途任务；当 `goal_dispatcher` 在同一 `(goal_round_id, goal_revision)` 下因同一不可自动恢复错误连续失败达到阈值（常量见 [`GOAL_DISPATCHER_SAME_ERROR_CIRCUIT_THRESHOLD`](../../apps/scheduler/src/domains/project-goal-autopilot/circuit-breaker.ts)）时，内核在终态落库与评估门禁两层确定性触发同错连续熔断并自动暂停本轮 autopilot（写入清晰可行动的 `sleep_reason_detail` 禁止无限空转），人工执行 `resume` / `recheck` 或修订目标递增 `revision` 后写入 `circuit_breaker_reset` 边界重置连续计数；调用方不具备 `tasks:read` 时仅返回最小回执（`view_omitted: true`）。
+  - `POST /projects/{id}/goal-autopilot/messages`（`tasks:write`）：向当前项目目标轮次追加人工补充回复或指引（支持可选 `message_id` 幂等重放与 `goal_round_id` 轮次防错校验，不改写原目标文本，不引入 `request_human` 检查点）；自动推进处于开启态时清空旧休眠状态与指纹、重置无进展计数并经 `human_replied`（绕过冷却）立即唤醒新 `goal_dispatcher` 携带最新只读项目摘要与 `goal_messages` 评估；暂停态下仅持久保存回复并清除休眠指纹，不擅自解除人工暂停。调用方不具备 `tasks:read` 时仅返回最小回执（`view_omitted: true`，含 `message_id`/`created`/`woke`），不回传消息正文、发送者或历史记录。审计日志不记录消息正文。
 - **受治理 Control API（仅 `goal_dispatcher` 系统角色）**：
   - `propose_next_tasks`：按 `allowed_dispatch_count` 提案下一批互不重复的独立任务；在事务外完成 `taskContractPreflight`，在 `project_goal_rounds` 行锁事务内复核轮次活跃态、自动推进开关、目标修订号 `revision` 与实时空闲槽位，随后在 `SAVEPOINT` 内原子创建画布（`trigger_source='goal_autodispatch'`）、入口 `hub_reason` Job 与决策记录；旧修订或暂停后的迟到提案新增 `0` 个画布。
   - `enter_idle_sleep`：记录 `goal_achieved`、`waiting_human` 或 `insufficient_inputs` 休眠与状态指纹；旧修订或暂停后的迟到休眠不得覆写当前目标状态。

@@ -4,15 +4,20 @@ import type { FindingDetail } from "./api";
 import { writeClipboard } from "./clipboard";
 import { formatFindingHandoffSummary } from "./finding-handoff";
 
+export interface HandoffFallbackState {
+  markdown: string;
+  trigger: HTMLButtonElement;
+}
+
 /** 放在 FindingIdCopy 旁的一键复制交接摘要入口；保留原有复制 ID 行为不变。 */
 export function FindingHandoffCopy({
   detail,
   onResult,
-  onFallbackText,
+  onFallback,
 }: {
   detail: FindingDetail;
   onResult: (message: string) => void;
-  onFallbackText: (markdown: string | null) => void;
+  onFallback: (fallback: HandoffFallbackState | null) => void;
 }) {
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -34,7 +39,7 @@ export function FindingHandoffCopy({
     if (timer.current !== null) clearTimeout(timer.current);
   }, []);
 
-  const copy = async () => {
+  const copy = async (trigger: HTMLButtonElement) => {
     const targetFindingId = detail.finding.id;
     const seq = ++copySeqRef.current;
     const origin = typeof window !== "undefined" ? window.location.origin : null;
@@ -43,15 +48,14 @@ export function FindingHandoffCopy({
       await writeClipboard(markdown);
       if (seq !== copySeqRef.current || activeFindingIdRef.current !== targetFindingId) return;
       setCopied(true);
-      onFallbackText(null);
+      onFallback(null);
       onResult("已复制交接摘要");
       if (timer.current !== null) clearTimeout(timer.current);
       timer.current = setTimeout(() => setCopied(false), 1600);
     } catch {
       if (seq !== copySeqRef.current || activeFindingIdRef.current !== targetFindingId) return;
       setCopied(false);
-      onFallbackText(markdown);
-      onResult("无法自动写入剪贴板，请在下方手动选择并复制交接摘要");
+      onFallback({ markdown, trigger });
     }
   };
 
@@ -60,7 +64,7 @@ export function FindingHandoffCopy({
       type="button"
       title="复制 Finding 交接摘要（Markdown）"
       aria-label="复制交接摘要"
-      onClick={() => void copy()}
+      onClick={event => void copy(event.currentTarget)}
       className={`ds-copy-morph${copied ? " is-copied" : ""}`}
     >
       {copied && <span className="ds-copy-morph-ripple" aria-hidden="true" />}
@@ -89,20 +93,24 @@ export function FindingHandoffCopy({
 
 /** 剪贴板写入失败时的就地手动选择降级面板，呈现与剪贴板尝试写入完全一致的文本。 */
 export function FindingHandoffFallback({
-  markdown,
+  fallback,
   onClose,
 }: {
-  markdown: string;
+  fallback: HandoffFallbackState;
   onClose: () => void;
 }) {
+  const panelRef = useRef<HTMLElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.focus();
-    el.select();
-  }, [markdown]);
+    // 剪贴板可能延迟拒绝，用户已移到其他控件时保持其当前焦点。
+    if (document.activeElement === fallback.trigger) textareaRef.current?.focus({ preventScroll: true });
+  }, [fallback]);
+
+  const close = () => {
+    if (panelRef.current?.contains(document.activeElement)) fallback.trigger.focus({ preventScroll: true });
+    onClose();
+  };
 
   const selectAll = () => {
     const el = textareaRef.current;
@@ -113,6 +121,7 @@ export function FindingHandoffFallback({
 
   return (
     <section
+      ref={panelRef}
       aria-label="手动复制交接摘要"
       data-testid="finding-handoff-fallback"
       className="theme-surface mt-3 rounded-xl px-3.5 py-3 ring-1"
@@ -132,7 +141,7 @@ export function FindingHandoffFallback({
           </button>
           <button
             type="button"
-            onClick={onClose}
+            onClick={close}
             className="theme-input-surface rounded-md border px-2.5 py-1 text-[11px] hover:opacity-90"
             style={{ color: "var(--muted)", borderColor: "var(--line)" }}
           >
@@ -143,7 +152,7 @@ export function FindingHandoffFallback({
       <textarea
         ref={textareaRef}
         readOnly
-        value={markdown}
+        value={fallback.markdown}
         rows={8}
         aria-label="交接摘要 Markdown 文本"
         onFocus={(event) => event.currentTarget.select()}

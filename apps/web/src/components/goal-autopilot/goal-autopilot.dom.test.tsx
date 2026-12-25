@@ -1035,3 +1035,109 @@ test("goal_dispatcher 请求人工输入时可在项目目标条直接回复、�
     await env.cleanup();
   }
 });
+
+test("项目目标条：写操作返回 403 时立即清空所有旧状态与草稿并停止轮询", async () => {
+  const ROUND_ID = "22222222-2222-4222-8222-222222222222";
+  const env = await setupDom();
+  const mocks: Array<{ mock: { restore: () => void } }> = [];
+  try {
+    mocks.push(mock.method(goalAutopilotApi, "get", async () => makeResponse({
+      ui_mode: "active",
+      current_round: makeRound({ id: ROUND_ID }),
+      messages: [{
+        id: "77777777-7777-4777-8777-777777777777",
+        project_id: PROJECT_ID,
+        goal_round_id: ROUND_ID,
+        goal_revision: 1,
+        body: "机密补充消息内容",
+        sent_by: "operator",
+        created_at: "2026-12-22T10:20:00.000Z",
+      }],
+    })));
+    mocks.push(mock.method(goalAutopilotApi, "sendMessage", async () => {
+      throw new ApiRequestError({
+        method: "POST",
+        path: `/projects/${PROJECT_ID}/goal-autopilot/messages`,
+        status: 403,
+        errorCode: "FORBIDDEN",
+        serverMessage: "forbidden",
+      });
+    }));
+
+    await act(async () => {
+      env.root.render(
+        createElement(MemoryRouter, null, createElement(ProjectGoalBar, { projectId: PROJECT_ID, projectActive: true })),
+      );
+    });
+    const historyBtn = [...env.container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((b) => b.textContent?.includes("记录"));
+    assert.ok(historyBtn);
+    await act(async () => { historyBtn.click(); });
+    assert.match(env.container.textContent ?? "", /机密补充消息内容/);
+
+    const openMsgBtn = [...env.container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((b) => b.textContent?.includes("发消息"));
+    assert.ok(openMsgBtn);
+    await act(async () => { openMsgBtn.click(); });
+    const textarea = env.container.querySelector<HTMLTextAreaElement>('textarea[aria-label="向目标调度器发送补充回复"]');
+    assert.ok(textarea);
+    await act(async () => { env.setInputValue(textarea, "撤权前未发草稿"); });
+
+    const submitBtn = [...env.container.querySelectorAll<HTMLButtonElement>("button[type='submit']")]
+      .find((b) => b.textContent?.includes("发送"));
+    assert.ok(submitBtn);
+    await act(async () => { submitBtn.click(); });
+
+    assert.match(env.container.textContent ?? "", /无权向当前项目目标发送回复，已停止展示历史数据/);
+    assert.equal(env.container.textContent?.includes("机密补充消息内容"), false, "403 必须清空已展开历史消息");
+    assert.equal(env.container.querySelector('textarea[aria-label="向目标调度器发送补充回复"]'), null, "403 必须收起回复框并清空草稿");
+    assert.equal(env.polls.size, 0, "403 必须停止后续轮询");
+  } finally {
+    for (const m of mocks.reverse()) m.mock.restore();
+    await env.cleanup();
+  }
+});
+
+test("项目目标条：写操作返回 write-only 最小回执时立即清屏并停止轮询", async () => {
+  const ROUND_ID = "22222222-2222-4222-8222-222222222222";
+  const env = await setupDom();
+  const mocks: Array<{ mock: { restore: () => void } }> = [];
+  try {
+    mocks.push(mock.method(goalAutopilotApi, "get", async () => makeResponse({
+      ui_mode: "active",
+      current_round: makeRound({ id: ROUND_ID }),
+    })));
+    mocks.push(mock.method(goalAutopilotApi, "saveGoal", async () => ({
+      view_omitted: true as const,
+      project_id: PROJECT_ID,
+      goal_round_id: ROUND_ID,
+      round_number: 1,
+      revision: 2,
+      status: "active" as const,
+      autopilot_enabled: true,
+    })));
+
+    await act(async () => {
+      env.root.render(
+        createElement(MemoryRouter, null, createElement(ProjectGoalBar, { projectId: PROJECT_ID, projectActive: true })),
+      );
+    });
+    const editBtn = [...env.container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((b) => b.textContent?.includes("修改目标"));
+    assert.ok(editBtn);
+    await act(async () => { editBtn.click(); });
+    const editor = env.container.querySelector<HTMLTextAreaElement>('textarea[aria-label="编辑项目目标"]');
+    assert.ok(editor);
+    await act(async () => { env.setInputValue(editor, "新目标正文"); });
+    const saveBtn = [...env.container.querySelectorAll<HTMLButtonElement>("button[type='submit']")]
+      .find((b) => b.textContent?.includes("保存并推进"));
+    assert.ok(saveBtn);
+    await act(async () => { saveBtn.click(); });
+    assert.match(env.container.textContent ?? "", /操作已保存，但当前账号无权查看项目目标推进状态/);
+    assert.equal(env.container.textContent?.includes("完成认证与支付模块"), false, "write-only 回执不得残留旧目标正文");
+    assert.equal(env.polls.size, 0, "write-only 回执必须停止轮询");
+  } finally {
+    for (const m of mocks.reverse()) m.mock.restore();
+    await env.cleanup();
+  }
+});

@@ -8,6 +8,7 @@ import type {
   CreateProjectGoalRoundBody,
   PatchProjectGoalStateBody,
   ProjectGoalAutopilotResponse,
+  ProjectGoalWriteResponse,
   PutProjectGoalBody,
 } from "@deepsonar/shared-types";
 import { authFetch } from "../../auth-session";
@@ -48,14 +49,14 @@ export const goalAutopilotApi = {
     return requestGoalApi(`/projects/${encodeURIComponent(projectId)}/goal-autopilot`, { signal });
   },
 
-  saveGoal(projectId: string, body: PutProjectGoalBody): Promise<ProjectGoalAutopilotResponse> {
+  saveGoal(projectId: string, body: PutProjectGoalBody): Promise<ProjectGoalWriteResponse> {
     return requestGoalApi(`/projects/${encodeURIComponent(projectId)}/goal-autopilot/goal`, {
       method: "PUT",
       body,
     });
   },
 
-  startRound(projectId: string, body: CreateProjectGoalRoundBody): Promise<ProjectGoalAutopilotResponse> {
+  startRound(projectId: string, body: CreateProjectGoalRoundBody): Promise<ProjectGoalWriteResponse> {
     return requestGoalApi(`/projects/${encodeURIComponent(projectId)}/goal-autopilot/rounds`, {
       method: "POST",
       body,
@@ -65,7 +66,7 @@ export const goalAutopilotApi = {
   updateState(
     projectId: string,
     action: PatchProjectGoalStateBody["action"],
-  ): Promise<ProjectGoalAutopilotResponse> {
+  ): Promise<ProjectGoalWriteResponse> {
     return requestGoalApi(`/projects/${encodeURIComponent(projectId)}/goal-autopilot/state`, {
       method: "PATCH",
       body: { action },
@@ -75,7 +76,7 @@ export const goalAutopilotApi = {
   sendMessage(
     projectId: string,
     body: CreateProjectGoalMessageBody,
-  ): Promise<ProjectGoalAutopilotResponse> {
+  ): Promise<ProjectGoalWriteResponse> {
     return requestGoalApi(`/projects/${encodeURIComponent(projectId)}/goal-autopilot/messages`, {
       method: "POST",
       body,

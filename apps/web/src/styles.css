@@ -2610,6 +2610,21 @@ input[type="password"]::-webkit-textfield-decoration-container {
   line-height: 1.5;
 }
 .usage-ledger__error { color: #f0a0a8; }
+.usage-ledger__affected { margin-top: 6px; }
+.usage-ledger__affected summary { cursor: pointer; color: var(--text); }
+.usage-ledger__affected summary,
+.usage-ledger__affected li > span:last-child { text-wrap: balance; }
+.usage-ledger__affected ol { max-height: 22rem; overflow: auto; }
+.usage-ledger__affected li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 3px 16px;
+  padding: 8px 10px 8px 0;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.usage-ledger__affected a { color: var(--accent); text-decoration: underline; }
 .usage-ledger__series-box {
   margin-top: 14px;
   border: 1px solid var(--line);

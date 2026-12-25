@@ -23,6 +23,7 @@ import { HumanEventSummary } from "./HumanEventSummary";
 import { SearchableMultiSelect } from "./SearchableSelect";
 import { HumanMessageList } from "./HumanMessageList";
 import { JobHumanRequestSection } from "./JobHumanRequestPanel";
+import { JobRecoverySummary } from "./JobRecoverySummary";
 import { SEVERITY_COLOR, STATUS_COLOR } from "./semantics";
 import { SessionViewer } from "./session-viewer/SessionViewer";
 import { extractDispatchPrompt } from "./job-dispatch-prompt";
@@ -760,6 +761,8 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
           {/* 结果：下发 prompt + 已运行输出摘要 + 产出发现 */}
           {detail && tab === "result" && (
             <div className="min-h-full min-w-0 space-y-4 p-4">
+              {!error && detail.job.id === jobId && <JobRecoverySummary detail={detail}
+                events={jobEvents.length ? jobEvents : detail.events} allowJobRetry={allowJobRetry} />}
               {(jobProjection.actions.length > 0 || jobProjection.repair || detail.job.error || detail.gateway_stream_diagnostic) && (
                 <div className="space-y-2">
                   {jobProjection.actions.length > 0 && <details>

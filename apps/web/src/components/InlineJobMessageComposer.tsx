@@ -1,11 +1,11 @@
 import { File, UploadSimple, X } from "@phosphor-icons/react";
 import { Send } from "kubai-icons-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import type { ProjectGoalAutopilotResponse } from "@deepsonar/shared-types";
+import type { ProjectGoalWriteResponse } from "@deepsonar/shared-types";
 import { api, type CanvasHumanMessage, type CreateCanvasHumanMessage } from "../api";
 import { createClientUuid } from "../client-uuid";
 import { goalAutopilotApi } from "./goal-autopilot/goal-autopilot-api";
-import { formatGoalReplyFeedback } from "./goal-autopilot/goal-autopilot-view-model";
+import { formatGoalReplyFeedback, isAccessDeniedError } from "./goal-autopilot/goal-autopilot-view-model";
 import {
   ACTIVE_ATTEMPT_JOB_STATUSES,
   formatHumanMessageSubmitFeedback,
@@ -42,7 +42,7 @@ export interface InlineJobMessageComposerProps {
   /** 终态普通 Worker 无法直接注入时，提供带上下文一键转交 Hub 的快捷入口。 */
   onHandoffToHub?: () => void;
   onSent?: (message: CanvasHumanMessage) => void;
-  onGoalMessageSent?: (updated: ProjectGoalAutopilotResponse) => void;
+  onGoalMessageSent?: (updated: ProjectGoalWriteResponse) => void;
 }
 
 const GOAL_MESSAGE_MAX_LENGTH = 4_000;
@@ -54,7 +54,7 @@ function GoalDispatcherInlineComposer({
 }: {
   projectId: string;
   goalRoundId?: string | null;
-  onGoalMessageSent?: (updated: ProjectGoalAutopilotResponse) => void;
+  onGoalMessageSent?: (updated: ProjectGoalWriteResponse) => void;
 }) {
   const inputId = useId();
   const mountedRef = useRef(true);
@@ -91,6 +91,14 @@ function GoalDispatcherInlineComposer({
       onGoalMessageSent?.(updated);
     } catch (cause) {
       if (!mountedRef.current) return;
+      if (isAccessDeniedError(cause)) {
+        submissionRef.current = null;
+        setFeedback({
+          tone: "error",
+          text: "权限受限：无权向当前项目目标调度器发送补充回复，请重新登录或核对项目权限。",
+        });
+        return;
+      }
       setFeedback({
         tone: "error",
         text: `发送失败：${cause instanceof Error ? cause.message : String(cause)}。不会自动重发，请核对状态后重试。`,

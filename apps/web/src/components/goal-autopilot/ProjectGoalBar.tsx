@@ -22,8 +22,8 @@ import {
   TriangleAlert,
 } from "kubai-icons-react";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import type { ProjectGoalAutopilotResponse } from "@deepsonar/shared-types";
-import { DEFAULT_MAX_DISPATCH_PER_WAKE } from "@deepsonar/shared-types";
+import type { ProjectGoalAutopilotResponse, ProjectGoalWriteResponse } from "@deepsonar/shared-types";
+import { DEFAULT_MAX_DISPATCH_PER_WAKE, isProjectGoalWriteReceipt } from "@deepsonar/shared-types";
 import { createClientUuid } from "../../client-uuid";
 import { goalAutopilotApi } from "./goal-autopilot-api";
 import {
@@ -129,6 +129,14 @@ export function ProjectGoalBar({
     }, delayMs);
   }, [clearPollTimer]);
 
+  const handleAccessDenied = useCallback((message: string) => {
+    accessDeniedRef.current = true; isEvaluatingRef.current = false; requestSeqRef.current += 1;
+    clearPollTimer(); abortRef.current?.abort(); inFlightLoadRef.current = false;
+    setData(null); setEditorMode("closed"); setEditorText(""); setReplyOpen(false); setReplyDraft("");
+    replySubmissionRef.current = null; setHistoryOpen(false); setInspectJobId(null);
+    setActionError(null); setFeedback(null); setAccessDenied(true); setError(message);
+  }, [clearPollTimer]);
+
   const load = useCallback(async (isInitial: boolean) => {
     clearPollTimer();
     const seq = ++requestSeqRef.current;
@@ -159,11 +167,7 @@ export function ProjectGoalBar({
       if (err instanceof DOMException && err.name === "AbortError") return;
       if (isAccessDeniedError(err)) {
         denied = true;
-        accessDeniedRef.current = true;
-        isEvaluatingRef.current = false;
-        setData(null);
-        setAccessDenied(true);
-        setError("无权查看当前项目的目标推进状态，已停止展示历史数据。");
+        handleAccessDenied("无权查看当前项目的目标推进状态，已停止展示历史数据。");
       } else {
         setError(errorMessage(err, "加载项目目标状态失败"));
       }
@@ -176,10 +180,14 @@ export function ProjectGoalBar({
         }
       }
     }
-  }, [clearPollTimer, projectId, scheduleNextPoll, syncDispatchedNotice]);
+  }, [clearPollTimer, handleAccessDenied, projectId, scheduleNextPoll, syncDispatchedNotice]);
   loadRef.current = load;
 
-  const applyUpdatedResponse = useCallback((updated: ProjectGoalAutopilotResponse) => {
+  const applyUpdatedResponse = useCallback((updated: ProjectGoalWriteResponse) => {
+    if (isProjectGoalWriteReceipt(updated)) {
+      handleAccessDenied("操作已保存，但当前账号无权查看项目目标推进状态，已停止展示历史数据。");
+      return;
+    }
     setData(updated);
     const nextEvaluating = Boolean(updated.in_flight_decision_job);
     isEvaluatingRef.current = nextEvaluating;
@@ -187,7 +195,7 @@ export function ProjectGoalBar({
     if (!inFlightLoadRef.current && mountedRef.current && !accessDeniedRef.current) {
       scheduleNextPoll(nextEvaluating);
     }
-  }, [scheduleNextPoll, syncDispatchedNotice]);
+  }, [handleAccessDenied, scheduleNextPoll, syncDispatchedNotice]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -275,9 +283,10 @@ export function ProjectGoalBar({
       applyUpdatedResponse(updated);
       setUnsetDraft("");
       setUnsetTaskCount(DEFAULT_MAX_DISPATCH_PER_WAKE);
-      setFeedback("已设定项目目标并开启自动推进。");
+      if (!isProjectGoalWriteReceipt(updated)) setFeedback("已设定项目目标并开启自动推进。");
     } catch (err) {
-      setActionError(errorMessage(err, "保存项目目标失败"));
+      if (isAccessDeniedError(err)) handleAccessDenied("无权修改当前项目的目标推进状态，已停止展示历史数据。");
+      else setActionError(errorMessage(err, "保存项目目标失败"));
     } finally {
       setSubmitting(false);
     }
@@ -291,25 +300,27 @@ export function ProjectGoalBar({
     setActionError(null);
     setFeedback(null);
     try {
-      let updated: ProjectGoalAutopilotResponse;
+      let updated: ProjectGoalWriteResponse;
+      let nextFeedback: string;
       if (editorMode === "new_round") {
         updated = await goalAutopilotApi.startRound(projectId, {
           goal_text: goalText,
           ...(editorTaskCount !== DEFAULT_MAX_DISPATCH_PER_WAKE ? { max_dispatch_per_wake: editorTaskCount } : {}),
         });
-        setFeedback(`已开启第 ${updated.current_round?.round_number ?? ""} 轮目标并自动推进。`);
+        nextFeedback = `已开启第 ${isProjectGoalWriteReceipt(updated) ? updated.round_number : (updated.current_round?.round_number ?? "")} 轮目标并自动推进。`;
       } else {
         const capChanged = editorTaskCount !== editorInitialTaskCount;
         updated = await goalAutopilotApi.saveGoal(projectId, {
           goal_text: goalText,
           ...(capChanged ? { max_dispatch_per_wake: editorTaskCount } : {}),
         });
-        setFeedback("目标已更新并按最新内容继续推进。");
+        nextFeedback = "目标已更新并按最新内容继续推进。";
       }
       applyUpdatedResponse(updated);
-      setEditorMode("closed");
+      if (!isProjectGoalWriteReceipt(updated)) { setFeedback(nextFeedback); setEditorMode("closed"); }
     } catch (err) {
-      setActionError(errorMessage(err, "保存目标失败"));
+      if (isAccessDeniedError(err)) handleAccessDenied("无权修改当前项目的目标推进状态，已停止展示历史数据。");
+      else setActionError(errorMessage(err, "保存目标失败"));
     } finally {
       setSubmitting(false);
     }
@@ -323,15 +334,10 @@ export function ProjectGoalBar({
     try {
       const updated = await goalAutopilotApi.updateState(projectId, action);
       applyUpdatedResponse(updated);
-      setFeedback(
-        action === "pause"
-          ? "已暂停自动补位，在途任务继续运行。"
-          : action === "resume"
-            ? "已恢复自动推进。"
-            : "已触发重新评估。",
-      );
+      if (!isProjectGoalWriteReceipt(updated)) setFeedback(action === "pause" ? "已暂停自动补位，在途任务继续运行。" : action === "resume" ? "已恢复自动推进。" : "已触发重新评估。");
     } catch (err) {
-      setActionError(errorMessage(err, "更新自动推进状态失败"));
+      if (isAccessDeniedError(err)) handleAccessDenied("无权操作当前项目的目标推进状态，已停止展示历史数据。");
+      else setActionError(errorMessage(err, "更新自动推进状态失败"));
     } finally {
       setSubmitting(false);
     }
@@ -357,9 +363,10 @@ export function ProjectGoalBar({
       setReplyDraft("");
       replySubmissionRef.current = null;
       setReplyOpen(false);
-      setFeedback(formatGoalReplyFeedback(updated));
+      if (!isProjectGoalWriteReceipt(updated)) setFeedback(formatGoalReplyFeedback(updated));
     } catch (err) {
-      setActionError(errorMessage(err, "发送补充回复失败"));
+      if (isAccessDeniedError(err)) handleAccessDenied("无权向当前项目目标发送回复，已停止展示历史数据。");
+      else setActionError(errorMessage(err, "发送补充回复失败"));
     } finally {
       setSubmitting(false);
     }

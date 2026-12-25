@@ -277,3 +277,25 @@ export interface ProjectGoalAutopilotResponse {
   messages: ProjectGoalMessageItem[];
   past_rounds: ProjectGoalRoundItem[];
 }
+
+export interface ProjectGoalWriteReceipt {
+  view_omitted: true;
+  project_id: string;
+  goal_round_id: string;
+  round_number: number;
+  revision: number;
+  status: GoalRoundStatus;
+  autopilot_enabled: boolean;
+  action?: "pause" | "resume" | "recheck";
+  message_id?: string;
+  created?: boolean;
+  woke?: boolean;
+}
+
+export type ProjectGoalWriteResponse = ProjectGoalAutopilotResponse | ProjectGoalWriteReceipt;
+
+export function isProjectGoalWriteReceipt(value: unknown): value is ProjectGoalWriteReceipt {
+  return typeof value === "object"
+    && value !== null
+    && (value as { view_omitted?: unknown }).view_omitted === true;
+}
