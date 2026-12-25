@@ -549,6 +549,7 @@ export function TaskCanvasPage() {
     jobCount: meta?.job_count,
     rootStatus,
     reportStatus,
+    lastTerminalJobStatus: meta?.last_terminal_job_status,
     endedAt: meta?.ended_at,
     startedAt: meta?.started_at,
     scheduledStartAt,
@@ -742,7 +743,7 @@ export function TaskCanvasPage() {
         .reduce((sum, bucket) => sum + bucket.count, 0)
       : findingsForProjection.filter((finding) => refutedSet.has((finding.verify_status ?? "").trim().toLowerCase())).length;
     return projectTaskStatusLines(
-      outcome.lifecycle,
+      taskLifecycle,
       projectCognitionStatus({
         confirmed_count: outcome.confirmed_count,
         pending_verification_count: outcome.pending_verification_count,
@@ -752,7 +753,7 @@ export function TaskCanvasPage() {
       }),
       projectDeliveryStatus(taskReport, outcome.report_stale),
     );
-  }, [findingsForProjection, findingsSummary, outcome, taskReport]);
+  }, [findingsForProjection, findingsSummary, outcome, taskLifecycle, taskReport]);
   const pendingActions = useMemo(() => projectTaskActions({
     findings: findingsForProjection,
     facts: factsForProjection,

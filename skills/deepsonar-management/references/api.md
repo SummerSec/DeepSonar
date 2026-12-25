@@ -95,7 +95,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | GET | /tasks/:canvasId/retry-availability | jobs:control | 只读查询归档、活动执行与历史保留引用，返回 allowed 及结构化保留原因和下一步。查询通过后实际重试仍按事务内最新事实重新校验 |
 | POST | /projects/:id/events | tasks:write | 外部事件 `{source, event_id, event_type, title?, content?, data?}`，`source+event_id` 幂等 |
 | GET | /projects/:id/canvases | tasks:read | 画布列表（一次任务 = 一个画布）。默认及 `status=active` 跳过已收口的知识整理，`status=knowledge_history` 单独查看这批历史，`archived` 和 `all` 沿用画布状态。投影 `execution_state=pausing\|paused\|running`、`execution_active_count`、`pending_count` 与只读布尔 `has_running_job`（仅当存在 `jobs.status='running'` 时为 `true`） |
-| GET | /canvases/:id | tasks:read | 画布节点/边；`canvas` 含任务执行控制投影与 `has_running_job` |
+| GET | /canvases/:id | tasks:read | 画布节点/边。`canvas` 含任务执行控制投影与 `has_running_job`。列表、详情、摘要和增量均返回最近结束的 `last_terminal_job_id` 与 `last_terminal_job_status`，无记录时均为空。勿用最近创建的 Job 推断中断或授权重试 |
 | GET | /canvases/:id/summary | tasks:read | 画布摘要 |
 | GET | /canvases/:id/delta | tasks:read | `?since=` 增量图数据 |
 | GET | /canvases/:id/coverage | tasks:read | 分页查询画布覆盖前沿定列条目与五态统计（`status`/`surface_kind`/`limit`/`offset`）；仅作覆盖视图，不替代 Verify 与 goal_review |

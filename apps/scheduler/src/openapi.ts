@@ -14,6 +14,7 @@ import { ALL_SCOPES } from "./auth.js";
 import { config } from "./config.js";
 import { FINDING_DISPOSITIONS } from "./finding-disposition.js";
 import { RUNTIME_IMAGE_REGISTRY_CHANNELS } from "./runtime-image-registry-contract.js";
+import { CanvasDetailResponseSchema, LatestFinishedJobSchema } from "./domains/canvas/openapi.js";
 import { KNOWLEDGE_MANAGEMENT_OPERATIONS } from "./domains/project-knowledge/openapi.js";
 import { PROGRAM_ELIGIBILITY_OPERATIONS, PROGRAM_ELIGIBILITY_OPENAPI_SCHEMAS } from "./domains/program-eligibility/openapi.js";
 import { FINDING_RELATION_OPERATIONS, FINDING_RELATION_SCHEMAS } from "./domains/project-finding-research/relation-openapi.js";
@@ -1478,7 +1479,7 @@ const OPS: Op[] = [
         type: "array",
         items: {
           type: "object",
-          required: ["id", "title", "status", "job_count", "active_count", "execution_active_count", "pending_count", "has_running_job", "execution_state"],
+          required: ["id", "title", "status", "job_count", "active_count", "execution_active_count", "pending_count", "has_running_job", "execution_state", ...LatestFinishedJobSchema.required],
           properties: {
             id: { type: "string" },
             title: { type: "string" },
@@ -1501,7 +1502,8 @@ const OPS: Op[] = [
             report_status: { type: "string", nullable: true },
             finding_count: { type: "integer", minimum: 0 },
             confirmed_count: { type: "integer", minimum: 0 },
-            last_job_id: { type: "string", format: "uuid", nullable: true },
+            ...LatestFinishedJobSchema.properties,
+            last_job_id: { type: "string", format: "uuid", nullable: true, description: "最近创建的工作编号，按 created_at、id 依次降序选取。" },
             last_job_status: { type: "string", nullable: true },
             last_job_priority: { type: "integer", nullable: true },
             last_job_at: { type: "string", format: "date-time", nullable: true },
@@ -1510,7 +1512,7 @@ const OPS: Op[] = [
       },
     },
   },
-  { method: "get", path: "/canvases/{id}", summary: "画布节点与边", description: "canvas 投影 execution_state、execution_active_count、pending_count 与 has_running_job。", scope: "tasks:read", tags: ["Tasks"] },
+  { method: "get", path: "/canvases/{id}", summary: "画布节点与边", description: "canvas 投影 execution_state、execution_active_count、pending_count 与 has_running_job。", scope: "tasks:read", tags: ["Tasks"], responses: { "200": CanvasDetailResponseSchema } },
   {
     method: "get",
     path: "/canvases/{id}/broadcasts",
@@ -1617,7 +1619,7 @@ const OPS: Op[] = [
     scope: "jobs:control",
     tags: ["Tasks"],
   },
-  { method: "get", path: "/canvases/{id}/summary", summary: "画布 L0 骨架（带 durable revision）", description: "canvas 投影 execution_state、execution_active_count、pending_count 与 has_running_job。", scope: "tasks:read", tags: ["Tasks"] },
+  { method: "get", path: "/canvases/{id}/summary", summary: "画布 L0 骨架（带 durable revision）", description: "canvas 投影 execution_state、execution_active_count、pending_count 与 has_running_job。", scope: "tasks:read", tags: ["Tasks"], responses: { "200": CanvasDetailResponseSchema } },
   {
     method: "get",
     path: "/canvases/{id}/delta",
@@ -1627,6 +1629,7 @@ const OPS: Op[] = [
     tags: ["Tasks"],
     query: { since: { type: "string", pattern: "^[0-9]+$" } },
     requiredQuery: ["since"],
+    responses: { "200": LatestFinishedJobSchema },
   },
   {
     method: "get",

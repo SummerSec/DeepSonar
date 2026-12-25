@@ -507,6 +507,8 @@ export interface CanvasDelta {
   ended_at: CanvasLifecycleRollup["ended_at"];
   root_status: CanvasLifecycleRollup["root_status"];
   report_status: CanvasLifecycleRollup["report_status"];
+  last_terminal_job_id: CanvasLifecycleRollup["last_terminal_job_id"];
+  last_terminal_job_status: CanvasLifecycleRollup["last_terminal_job_status"];
   projection?: "L0_DELTA";
   live?: boolean;
 }
