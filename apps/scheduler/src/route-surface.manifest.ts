@@ -291,6 +291,7 @@ POST /projects/:id/exports
 POST /projects/:id/exports/preview
 POST /projects/:id/finding-research/recluster
 POST /projects/:id/shared-assets
+POST /projects/:id/shared-assets/retention/sweep
 POST /projects/:id/tasks
 POST /runtime-images/:id([0-9a-fA-F-]{36})/adopt-local
 POST /runtime-images/:id([0-9a-fA-F-]{36})/detect-local
@@ -304,6 +305,7 @@ POST /runtime-images/registry/sync
 POST /runtime-image-versions/:id/rescan
 POST /runtime-image-versions/:id/status
 POST /shared-assets/:id/archive
+POST /shared-assets/:id/restore
 POST /shared-assets/:id/versions
 POST /skill-sources
 POST /skill-sources/:id/sync
@@ -600,6 +602,7 @@ POST /projects/{id}/exports
 POST /projects/{id}/exports/preview
 POST /projects/{id}/finding-research/recluster
 POST /projects/{id}/shared-assets
+POST /projects/{id}/shared-assets/retention/sweep
 POST /projects/{id}/tasks
 POST /runtime-image-versions/{id}/rescan
 POST /runtime-image-versions/{id}/status
@@ -613,6 +616,7 @@ POST /runtime-images/{id}/adopt-local
 POST /runtime-images/{id}/detect-local
 POST /runtime-images/{id}/official-digest
 POST /shared-assets/{id}/archive
+POST /shared-assets/{id}/restore
 POST /shared-assets/{id}/versions
 POST /skill-sources
 POST /skill-sources/{id}/sync

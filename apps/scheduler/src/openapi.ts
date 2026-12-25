@@ -5,7 +5,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
-import { assetCorrection, assetDelete, assetDetails, assetDirectory, assetPolicyResponses, assetReclassifyResponses, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
+import { assetCorrection, assetDelete, assetDetails, assetDirectory, assetPolicyResponses, assetReclassifyResponses, assetRetentionSweep, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
 import { HumanRequestGuidance, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody, VulnologyOverrideBody } from "@deepsonar/shared-types";
 import { PlanGoalReviewBinding } from "./domains/plan-protocol/criterion-model.js";
 import path from "node:path";
@@ -1267,8 +1267,9 @@ const OPS: Op[] = [
   // shared assets
   { method: "get", path: "/projects/{id}/shared-assets", summary: "项目共享资产目录", scope: "assets:read", tags: ["Shared Assets"], ...assetDirectory },
   { method: "post", path: "/projects/{id}/shared-assets", summary: "上传项目共享资产（x-asset-key 指定逻辑路径）", scope: "assets:write", tags: ["Shared Assets"], ...assetUpload },
-  { method: "get", path: "/projects/{id}/shared-assets/policy", summary: "项目共享资产策略", scope: "assets:read", tags: ["Shared Assets"], responses: assetPolicyResponses },
-  { method: "patch", path: "/projects/{id}/shared-assets/policy", summary: "更新项目对平台共享资产的访问设置", scope: "assets:write", tags: ["Shared Assets"], responses: assetPolicyResponses, body: { type: "object", required: ["platform_enabled"], additionalProperties: false, properties: { platform_enabled: { type: "boolean" } } } },
+  { method: "get", path: "/projects/{id}/shared-assets/policy", summary: "项目共享资产策略（含平台开关与保留期设置）", scope: "assets:read", tags: ["Shared Assets"], responses: assetPolicyResponses },
+  { method: "patch", path: "/projects/{id}/shared-assets/policy", summary: "更新项目对平台共享资产的访问设置及可选保留期策略（默认关闭自动归档）", scope: "assets:write", tags: ["Shared Assets"], responses: assetPolicyResponses, body: { type: "object", additionalProperties: false, properties: { platform_enabled: { type: "boolean" }, retention_enabled: { type: "boolean" }, retention_days: { type: "integer", minimum: 1, maximum: 3650, nullable: true } } } },
+  { method: "post", path: "/projects/{id}/shared-assets/retention/sweep", summary: "项目共享资产保留期影响预览（默认 dry_run=true）或按显式开启策略执行可恢复归档", scope: "assets:write", tags: ["Shared Assets"], ...assetRetentionSweep },
   { method: "get", path: "/findings/{id}/shared-assets", summary: "Finding 只读工作包目录", scope: "assets:read", tags: ["Shared Assets"], ...assetDirectory },
   { method: "post", path: "/findings/{id}/shared-assets", summary: "上传 Finding 共享资产", scope: "assets:write", tags: ["Shared Assets"], ...assetUpload },
   { method: "get", path: "/platform/shared-assets", summary: "平台共享资产目录（管理员）", scope: "assets:manage", tags: ["Shared Assets"], ...assetDirectory },
@@ -1290,6 +1291,7 @@ const OPS: Op[] = [
     responses: assetReclassifyResponses,
   },
   { method: "post", path: "/shared-assets/{id}/archive", summary: "归档共享资产（保留历史版本，拒绝隔离资产）", scope: "assets:write", tags: ["Shared Assets"] },
+  { method: "post", path: "/shared-assets/{id}/restore", summary: "恢复已归档的共享资产至活跃目录（拒绝隔离资产或同路径冲突）", scope: "assets:write", tags: ["Shared Assets"] },
   { method: "get", path: "/shared-assets/{id}/content", summary: "下载活跃资产当前版本，校验完整文件后返回", scope: "assets:read", tags: ["Shared Assets"], responses: AssetContentResponses },
   { method: "get", path: "/shared-assets/{id}/preview", summary: "预览活跃资产当前版本，校验完整文件后截断文本（上限 128 KiB）", scope: "assets:read", tags: ["Shared Assets"], responses: AssetReadErrors },
   { method: "get", path: "/shared-assets/{id}", summary: "只读当前文件信息和分类依据，不读取正文", scope: "assets:read", tags: ["Shared Assets"], responses: { "200": assetDetails } },

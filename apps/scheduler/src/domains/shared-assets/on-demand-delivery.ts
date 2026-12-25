@@ -34,6 +34,7 @@ import type {
 } from "./application.js";
 import { SHARED_ASSETS_READONLY_ROOT } from "./catalog.js";
 import { SELECTION_POLICY_VERSION } from "./selection-policy.js";
+import { recordSharedAssetUsage } from "./usage-retention.js";
 
 export const SHARED_ASSET_DELIVER_EFFECT_KIND = "shared_asset_deliver" as const;
 
@@ -1063,6 +1064,17 @@ export async function settleInitialSharedAssetDeliveries(input: {
            WHERE attempt_id = ${input.attemptId}
              AND effect_id = ${item.effectId}
              AND status = 'effect_pending'`;
+        await recordSharedAssetUsage(tx, {
+          assetId: item.asset.asset_id,
+          versionId: item.asset.version_id,
+          projectId: item.asset.project_id,
+          jobId: input.jobId,
+          attemptId: input.attemptId,
+          kind: "delivered",
+          result: "ok",
+          actorId: "scheduler",
+          detail: { initial_delivery: true, effect_id: item.effectId },
+        });
       } else if (input.outcome === "not_delivered") {
         const settlement = {
           outcome: "not_delivered",
@@ -1697,6 +1709,17 @@ export async function executeRequestSharedAsset(deps: {
             newly_published: publishResult.newlyPublished,
           } as never)}
         )`;
+      await recordSharedAssetUsage(tx, {
+        assetId: candidate.asset_id,
+        versionId: publishResult.versionId,
+        projectId: deps.projectId,
+        jobId: deps.jobId,
+        attemptId: deps.attemptId,
+        kind: "delivered",
+        result: "ok",
+        actorId: "scheduler",
+        detail: { initial_delivery: false, effect_id: effectRow.effect_id },
+      });
     });
 
     return {

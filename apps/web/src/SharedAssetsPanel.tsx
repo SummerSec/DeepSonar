@@ -1,5 +1,5 @@
 import { DownloadSimple, Eye, File, PencilSimple, Trash, X } from "@phosphor-icons/react";
-import { assetFacets } from "@deepsonar/shared-types";
+import { assetFacets, type SharedAssetRetentionSweepResult } from "@deepsonar/shared-types";
 import { Target } from "kubai-icons-react";
 import { memo, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
@@ -7,7 +7,8 @@ import { api, AssetReadError, AssetUnavailableError, type SharedAsset, type Shar
 import { AssetDirectoryFilters, BUSINESS_LABEL_KEYS } from "./components/AssetDirectoryFilters";
 import { SharedAssetUpload } from "./components/SharedAssetUpload";
 import { PAGE_SIZE, readAssetWindow, type AssetWindow, type PageAction } from "./shared-asset-directory";
-import { AssetWriteError, facetText, formatBytes } from "./shared-asset-display";
+import { AssetWriteError, facetText, formatBytes, retentionHoldReasonLabels, usageStatusLabel } from "./shared-asset-display";
+import { formatDate } from "./ui";
 import { useAuth } from "./auth";
 import { SharedAssetDetailDrawer } from "./components/SharedAssetDetailDrawer";
 import { usePendingClassification } from "./usePendingClassification";
@@ -31,6 +32,19 @@ const FileSummary = memo(function FileSummary({ asset }: { asset: SharedAsset })
   const suggestions = assetFacets.map(key => facetText(c.suggestions[key], c.suggestions[key].length > 2)).filter(Boolean);
   const status = c.pending ? "待识别" : !c.domains.length && !c.suggestions.domains.length ? "领域未确定" : "";
   const labels = [...confirmed, ...(suggestions.length ? ["建议", ...suggestions] : []), status].filter(Boolean).join(" · ");
+  const usage = asset.usage;
+  const retention = asset.retention;
+  const usageLine = usage
+    ? [
+        usageStatusLabel(usage),
+        usage.last_used_at
+          ? `最后使用 ${formatDate(usage.last_used_at)}`
+          : usage.last_accessed_at
+            ? `最后访问 ${formatDate(usage.last_accessed_at)}`
+            : "",
+        retention?.enabled && retention.expires_at ? `预计归档 ${formatDate(retention.expires_at)}` : "",
+      ].filter(Boolean).join(" · ")
+    : "";
   return <>
     {summary && (
       <p className="mt-1 truncate text-[12px] text-[var(--text-secondary,var(--muted))]" title={summary}>
@@ -42,6 +56,11 @@ const FileSummary = memo(function FileSummary({ asset }: { asset: SharedAsset })
       <span className="shrink-0">{formatBytes(Number(asset.bytes))}</span>
       <span className="truncate" title={labels}>{labels}</span>
     </div>
+    {usageLine && (
+      <div className="mt-0.5 truncate text-[11px] text-[var(--muted)]" title={usageLine}>
+        {usageLine}
+      </div>
+    )}
   </>;
 });
 
@@ -233,8 +252,22 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
   const counts = directory?.awaitingCounts ? null : directory?.counts ?? null;
   const [policy, setPolicy] = useState<SharedAssetPolicy | null>(null);
   const [policyError, setPolicyError] = useState(false);
+  const [retentionDraft, setRetentionDraft] = useState<{ enabled: boolean; days: string } | null>(null);
+  const savedEnabled = Boolean(policy?.retention_enabled);
+  const savedDays = policy?.retention_days ?? 90;
+  const retention = retentionDraft ?? { enabled: savedEnabled, days: String(savedDays) };
+  const days = Number(retention.days);
+  const validDays = Number.isInteger(days) && days >= 1 && days <= 3650;
+  const retentionChanged = retention.enabled !== savedEnabled || days !== savedDays;
+  const retentionInput = useRef<HTMLInputElement>(null);
+  const [sweepPreview, setSweepPreview] = useState<SharedAssetRetentionSweepResult | null>(null);
+  const [sweepAction, setSweepAction] = useState<"preview" | "archive" | null>(null);
+  const sweepBusy = sweepAction !== null;
+  const batchSize = sweepPreview?.candidates.length ?? 0;
+  const previewButton = useRef<HTMLButtonElement>(null);
   const [filter, setFilter] = useState<SharedAssetFilter>({});
   const [busy, setBusy] = useState(false);
+  const canSaveRetention = retentionChanged && validDays && !busy && !sweepBusy;
   const [loading, setLoading] = useState(true);
   const [retryPage, setRetryPage] = useState<PageAction | null>(null);
   const section = useRef<HTMLElement>(null);
@@ -300,7 +333,12 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
     if (!projectId) return;
     let active = true;
     api.sharedAssetPolicy(projectId)
-      .then((value) => { if (active) { setPolicy(value); setPolicyError(false); } })
+      .then((value) => {
+        if (!active) return;
+        setPolicy(value);
+        setSweepPreview(null);
+        setPolicyError(false);
+      })
       .catch(() => { if (active) setPolicyError(true); });
     return () => { active = false; };
   }, [projectId, reload]);
@@ -415,6 +453,26 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
   }
 
   function refresh() { setReload({}); }
+  async function sweepRetention(action: "preview" | "archive", trigger: HTMLButtonElement) {
+    if (!projectId || busy || sweepBusy || retentionChanged) return;
+    setSweepAction(action); setError(null); setNotice(null);
+    let preview: SharedAssetRetentionSweepResult | null = null;
+    try {
+      if (action === "preview") {
+        preview = await api.sweepSharedAssetRetention(projectId, { dry_run: true });
+        return;
+      }
+      const applied = await api.sweepSharedAssetRetention(projectId, { dry_run: false, limit: batchSize });
+      setNotice(`本次归档 ${applied.archived_count} 项资产，可恢复。`);
+      refresh();
+    } catch {
+      setError({ message: action === "preview" ? "预览归档影响失败，请稍后重试。" : "无法确认归档结果，请重新预览归档影响。" });
+    } finally {
+      if (action === "archive" && document.activeElement === trigger) previewButton.current?.focus({ preventScroll: true });
+      setSweepPreview(preview);
+      setSweepAction(null);
+    }
+  }
   function refreshFile(unavailable?: AssetReadError, assetId?: string) {
     if (!canUpdate()) return;
     if (!unavailable) return refresh();
@@ -552,6 +610,102 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
         {policyError && <div role="alert" className="ds-inline-alert">
           暂时无法确认平台共享数据是否启用。<button type="button" className="ds-chip-btn" onClick={refresh}>重新加载</button>
         </div>}
+        {projectId && policy && !policyError && (
+          <details className="mb-3 rounded-xl border border-[var(--line)] bg-[var(--surface-tint)] px-3.5 py-2.5 text-[12px]">
+            <summary className="cursor-pointer select-none font-medium text-[var(--text)]">
+              保留与自动归档策略 · {policy.retention_enabled && policy.retention_days
+                ? `已开启（${policy.retention_days} 天未观察到使用后可恢复归档）`
+                : "默认关闭（不自动归档或删除）"}
+            </summary>
+            <div className="mt-3 space-y-2.5 text-[var(--muted)]">
+              <p>
+                仅在显式开启后，才对超过保留天数且全部版本均未被交付、引用、附带或近期访问的项目资产执行可恢复归档。已被报告引用或存在已交付新版的资产始终受保护。
+              </p>
+              {writable && (
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="ds-check-label text-[12px] text-[var(--text)]">
+                    <input type="checkbox" checked={retention.enabled} disabled={busy || sweepBusy}
+                      onChange={event => {
+                        setRetentionDraft({ ...retention, enabled: event.target.checked });
+                        setSweepPreview(null);
+                      }} />
+                    启用自动归档
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 text-[12px] text-[var(--text)]">
+                    <span className="whitespace-nowrap">保留天数</span>
+                    <input ref={retentionInput} type="number" min={1} max={3650} value={retention.days} aria-invalid={!validDays}
+                      disabled={busy || sweepBusy}
+                      onChange={event => {
+                        setRetentionDraft({ ...retention, days: event.target.value });
+                        setSweepPreview(null);
+                      }}
+                      className="theme-input-surface ds-input w-24 py-1 text-[12px]" />
+                  </label>
+                  <button type="button" disabled={!validDays} aria-disabled={!canSaveRetention}
+                    className="ds-chip-btn min-h-9 text-[12px] aria-disabled:opacity-50"
+                    onClick={async () => {
+                      if (!canSaveRetention) return;
+                      setBusy(true); setError(null); setNotice(null);
+                      try {
+                        const savedPolicy = await api.updateSharedAssetPolicy(projectId, {
+                          retention_enabled: retention.enabled, retention_days: days,
+                        });
+                        setPolicy(savedPolicy);
+                        setRetentionDraft(null);
+                        setSweepPreview(null);
+                        setNotice(savedPolicy.retention_enabled
+                          ? `已开启自动归档策略（保留 ${savedPolicy.retention_days} 天）。`
+                          : "已关闭自动归档策略。");
+                        refresh();
+                      } catch {
+                        setError({ message: "保存保留策略失败，请检查输入后重试。" });
+                      } finally { setBusy(false); }
+                    }}
+                  >
+                    保存保留策略
+                  </button>
+                  {retentionChanged && <>
+                    <button type="button" className="ds-chip-btn min-h-9 text-[12px]" disabled={busy || sweepBusy}
+                      onClick={() => {
+                        setRetentionDraft(null);
+                        retentionInput.current?.focus({ preventScroll: true });
+                      }}>撤销修改</button>
+                    <span role="status">{validDays ? "请先保存或撤销修改，再预览归档影响。" : "保留天数须为 1 至 3650 的整数。"}</span>
+                  </>}
+                  <button ref={previewButton} type="button" disabled={retentionChanged} aria-disabled={retentionChanged || busy || sweepBusy}
+                    className="ds-chip-btn min-h-9 text-[12px]"
+                    onClick={event => sweepRetention("preview", event.currentTarget)}
+                  >
+                    {sweepAction === "preview" ? "评估中…" : "预览归档影响"}
+                  </button>
+                  {!retentionChanged && savedEnabled && batchSize > 0 && (
+                    <button type="button" aria-disabled={busy || sweepBusy}
+                      className="ds-primary-btn min-h-9 text-[12px]"
+                      onClick={event => sweepRetention("archive", event.currentTarget)}
+                    >
+                      {sweepAction === "archive" ? "归档中…" : `本次最多归档 ${batchSize} 项`}
+                    </button>
+                  )}
+                </div>
+              )}
+              {sweepPreview && !sweepBusy && (
+                <div role="status" className="rounded-lg border border-[var(--line)] bg-[var(--surface)] p-2.5 text-[12px] space-y-1">
+                  <p className="text-[var(--text)]">
+                    扫描活跃项目资产 {sweepPreview.scanned} 项，符合可恢复归档条件 {sweepPreview.eligible_count} 项（仅预览，未改动资产）。
+                  </p>
+                  {Object.keys(sweepPreview.protected_counts).length > 0 && (
+                    <p>
+                      受保护原因：
+                      {Object.entries(sweepPreview.protected_counts)
+                        .map(([reason, count]) => `${retentionHoldReasonLabels[reason as keyof typeof retentionHoldReasonLabels] ?? reason} ${count}`)
+                        .join(" · ")}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          </details>
+        )}
         {writable && access && <SharedAssetUpload ref={forgetUploadTarget} projectId={projectId} busy={busy} setBusy={setBusy} onSaved={saved}
           onReviewed={refreshFile} onStart={() => { setNotice(null); setError(null); }} />}
         {!errorAt && message}

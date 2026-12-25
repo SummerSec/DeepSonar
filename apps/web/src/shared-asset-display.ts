@@ -1,6 +1,7 @@
 import {
   assetCategoryNames, assetDomains, assetKinds, assetPlatforms, type AssetFacet,
-  type AssetObservations, type AssetSelections,
+  type AssetObservations, type AssetSelections, type SharedAssetRetentionHoldReason,
+  type SharedAssetUsageSummary,
 } from "@deepsonar/shared-types";
 import type { AssetVersionGuard } from "./api";
 
@@ -116,4 +117,29 @@ export function writeFailure(error: unknown) {
 
 export function versionResult(previous: number, next: number) {
   return previous === next ? `内容没有变化，仍为第 ${next} 版。` : `已保存第 ${next} 版，旧版本已保留。`;
+}
+
+export const retentionHoldReasonLabels: Record<SharedAssetRetentionHoldReason, string> = {
+  retention_disabled: "项目未开启自动归档",
+  policy_not_configured: "未设置保留天数",
+  within_retention_window: "最新版本仍在保留期内",
+  cited_by_report: "已被定稿报告引用",
+  attached_to_message: "已被人工消息附带",
+  active_job_candidate: "进行中的任务仍将此资产的某个版本列为候选",
+  version_delivered: "存在已交付到作业的版本",
+  recent_access_observed: "保留期内存在服务端访问记录",
+  non_project_scope: "非项目作用域资产不参与自动归档",
+  quarantined: "资产已隔离",
+};
+
+export function usageStatusLabel(usage: SharedAssetUsageSummary): string {
+  const parts: string[] = [];
+  if (usage.cited_count > 0) parts.push(`被引用 ${usage.cited_count}`);
+  if (usage.delivered_count > 0) parts.push(`已交付 ${usage.delivered_count}`);
+  const accessOk = usage.preview_ok_count + usage.download_ok_count;
+  if (accessOk > 0) parts.push(`服务端访问 ${accessOk}`);
+  if (parts.length > 0) return parts.join(" · ");
+  return usage.candidate_count > 0
+    ? `未观察到交付或引用（候选绑定记录 ${usage.candidate_count}）`
+    : "未观察到使用记录";
 }

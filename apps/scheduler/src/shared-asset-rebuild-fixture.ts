@@ -125,6 +125,7 @@ export function testSharedAssetRebuild(version: number, commit: string) {
       ]);
       assert.ok(preview.plan.newTables.includes("shared_asset_uploads"));
       assert.ok(preview.plan.newTables.includes("shared_asset_version_classifications"));
+      assert.ok(preview.plan.newTables.includes("shared_asset_usages"));
       assert.deepEqual(await captureHistory(db), history, "预览不得改写历史");
       const result = await rebuildSchemaOnReservedSession(reserve, {
         mode: "apply", dumpDir: blobDir, keepStaging: true, terminateScheduler: false,
@@ -137,7 +138,16 @@ export function testSharedAssetRebuild(version: number, commit: string) {
 
       const [meta] = await db`SELECT version FROM schema_meta WHERE id = 'global'`;
       assert.equal(Number(meta?.version), SCHEMA_VERSION);
-      assert.deepEqual(await captureHistory(db), history, "重建须保留文件、策略和引用");
+      const expectedAfterRebuild = {
+        ...history,
+        shared_asset_project_policies: {
+          ...(history.shared_asset_project_policies as Record<string, unknown>),
+          retention_enabled: false,
+          retention_days: null,
+          retention_action: "archive",
+        },
+      };
+      assert.deepEqual(await captureHistory(db), expectedAfterRebuild, "重建须保留文件、策略和引用");
       assert.deepEqual(await store.get(blobUri), bytes);
       assert.ok(result.dumpPath, "重建须生成可恢复的备份");
       backup = await createDatabase(admin);
@@ -164,7 +174,7 @@ export function testSharedAssetRebuild(version: number, commit: string) {
       assert.equal(Number(classification?.revision), 1);
       assert.deepEqual(classification?.effective_json.kinds, []);
       assert.deepEqual(classification?.effective_json.suggestions.kinds, ["api"]);
-      assert.deepEqual(await captureHistory(db), history, "分类补算不得改写原记录");
+      assert.deepEqual(await captureHistory(db), expectedAfterRebuild, "分类补算不得改写原记录");
     } finally {
       blobStoreModule?.setSharedAssetBlobStoreForTests(null);
       await endSql?.().catch(() => { /* best-effort: test fixture sql close */ });

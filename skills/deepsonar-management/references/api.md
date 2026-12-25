@@ -136,7 +136,8 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
 | GET / POST | /projects/:id/shared-assets | assets:read / assets:write | 项目目录；GET 支持 `query/limit/offset/label`（可重复 `key=value` 业务标签过滤），POST 为原始字节并要求 `x-asset-key` |
-| GET / PATCH | /projects/:id/shared-assets/policy | assets:read / assets:write | 读取或设置 `{platform_enabled}`，读写结果的 `revision` 均为整数，未设置时为 `0` |
+| GET / PATCH | /projects/:id/shared-assets/policy | assets:read / assets:write | 读取或设置 `{platform_enabled, retention_enabled?, retention_days?}`（默认关闭保留清理；响应另含只读 `retention_action: "archive"`），读写结果的 `revision` 均为整数，未设置时为 `0` |
+| POST | /projects/:id/shared-assets/retention/sweep | assets:write | 项目级保留策略扫描（按整项资产全部版本统一判定，新版仍活跃/使用时不归档，且保护引用/附件/5 种活跃状态 Job 资产）；默认 `{dry_run: true}` 只读预演，`dry_run: false` 仅执行可恢复归档并记审计，不执行物理 Blob 删除 |
 | GET / POST | /findings/:id/shared-assets | assets:read / assets:write | Finding 工作包；GET 支持 `query/limit/offset/label`，服务端校验 Finding 归属项目 |
 | GET / POST | /platform/shared-assets | assets:manage + admin actor | 平台管理员目录与上传；GET 支持 `query/limit/offset/label` |
 | POST | /platform/shared-assets/reclassify | assets:manage + admin actor | 管理员显式预览或唤醒全局共享资产规则补算；请求体支持 `{dry_run?}`（`dry_run: true` 只读返回全局 `pending` 且不触发调度；默认 `false` 唤醒后台全局补算并记入全局范围审计，保留人工更正与历史版本） |
@@ -148,6 +149,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | POST | /shared-assets/:id/versions | assets:read + assets:write | 上传新版本，保留当前路径和提交时的最新说明 |
 | DELETE | /shared-assets/:id | assets:write | 现要求必传 `X-Expected-Version-Id`（已确认的 `version_id`）。旧页面、独立客户端或滚动更新期间缺头及格式错误返回 `400` 且不修改资产、不写删除审计；服务端严禁自动重取最新版代删，调用方须刷新或升级后再带确认的 `version_id` 提交。正文换版后旧确认返回 `409 asset_version_conflict`，须重新核对并确认。隔离时拒绝。无历史引用时删除元数据，有引用时归档。平台资产另需管理员权限 |
 | POST | /shared-assets/:id/archive | assets:write | 保留原引用和版本，拒绝归档隔离资产。平台资产另需管理员权限 |
+| POST | /shared-assets/:id/restore | assets:write | 恢复处于 `archived` 状态的共享资产为 `active`（核对数据库资产元数据、归档状态与同作用域活动逻辑键冲突，同事务写审计；不读取或哈希对象正文，原件完整性在 preview/content 读取时校验）。平台资产另需管理员权限 |
 
 人用目录中，`domains`、`kinds`、`platforms` 可重复传入[枚举值](../../../packages/shared-types/src/asset-classification.ts)。同一维度任一命中即可，不同维度和关键词同时约束结果。`unclassified` 取一个维度名，不能同时指定该维度值。列表返回 `counts`（含 `exact`、`suggested`、`pending` 与分项）、有效分类、`classification.suggestions` 和修订，当前版详情另给判断依据和更正集合。旧规则待补算期间停用旧建议并保留人工值。默认精确匹配不计建议。指定具体分类后可传 `match=suggested`，只列需要建议才能命中的文件。仅有建议的维度仍属未确定。
 
