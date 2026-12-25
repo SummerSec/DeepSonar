@@ -95,6 +95,36 @@ test("deploy/runtime-image-registry.json 全部 11 个官方镜像均声明有�
   assert.ok(mobile.versions[0]!.tools!.some((tool) => tool.name === "jadx"));
 });
 
+test("deepsonar-kali-minimal 的 dpkg apt 工具在发布清单中均声明真实版本号而非占位值", () => {
+  const contract = JSON.parse(
+    readFileSync(new URL("../../../agent-harness/kali-minimal-runtime.json", import.meta.url), "utf8"),
+  ) as { apt?: Record<string, { version?: string }> };
+  const dpkgAptNames = Object.entries(contract.apt ?? {})
+    .filter(([, meta]) => meta.version === "dpkg")
+    .map(([name]) => name);
+  assert.ok(dpkgAptNames.length > 0, "kali-minimal-runtime.json must declare dpkg apt packages");
+
+  const raw = JSON.parse(
+    readFileSync(new URL("../../../deploy/runtime-image-registry.json", import.meta.url), "utf8"),
+  ) as unknown;
+  const parsed = parseRuntimeImageRegistry(raw);
+  const kaliMinimal = parsed.images.find((item) => item.image_key === "deepsonar-kali-minimal");
+  assert.ok(kaliMinimal, "deepsonar-kali-minimal must exist in runtime-image-registry.json");
+  assert.ok(kaliMinimal.versions.length >= 1, "deepsonar-kali-minimal must have at least one version");
+
+  for (const version of kaliMinimal.versions) {
+    const toolsByName = new Map((version.tools ?? []).map((tool) => [tool.name, tool]));
+    for (const pkgName of dpkgAptNames) {
+      const tool = toolsByName.get(pkgName);
+      assert.ok(tool, `deepsonar-kali-minimal@${version.version} missing dpkg apt tool: ${pkgName}`);
+      assert.ok(
+        tool.version.trim().length > 0 && tool.version !== "bundled" && tool.version !== "dpkg",
+        `deepsonar-kali-minimal@${version.version} tool ${pkgName} must declare a real dpkg version, got: ${tool.version}`,
+      );
+    }
+  }
+});
+
 test("enrichRegistryVersionsWithBundledTools 为缺少 tools 的远端同 digest/sha256 版本补齐随包工具清单", () => {
   const digest = `sha256:${"a".repeat(64)}`;
   const remote: Array<{

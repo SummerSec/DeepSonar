@@ -494,98 +494,98 @@
           "tools": [
             {
               "name": "ca-certificates",
-              "version": "bundled",
+              "version": "20261130",
               "capabilities": [
                 "tls"
               ]
             },
             {
               "name": "curl",
-              "version": "bundled",
+              "version": "8.23.0-2",
               "capabilities": [
                 "http-client"
               ]
             },
             {
               "name": "git",
-              "version": "bundled",
+              "version": "1:2.53.0-1",
               "capabilities": [
                 "source-control"
               ]
             },
             {
               "name": "ripgrep",
-              "version": "bundled",
+              "version": "15.2.0-1",
               "capabilities": [
                 "search"
               ]
             },
             {
               "name": "jq",
-              "version": "bundled",
+              "version": "1.8.2-1",
               "capabilities": [
                 "json"
               ]
             },
             {
               "name": "file",
-              "version": "bundled",
+              "version": "1:5.47-4",
               "capabilities": [
                 "file-identification"
               ]
             },
             {
               "name": "unzip",
-              "version": "bundled",
+              "version": "6.0-32",
               "capabilities": [
                 "archive"
               ]
             },
             {
               "name": "xz-utils",
-              "version": "bundled",
+              "version": "5.8.4-1",
               "capabilities": [
                 "archive"
               ]
             },
             {
               "name": "python3",
-              "version": "bundled",
+              "version": "3.14.8-1",
               "capabilities": [
                 "python-runtime"
               ]
             },
             {
               "name": "python3-venv",
-              "version": "bundled",
+              "version": "3.14.8-1",
               "capabilities": [
                 "python-runtime"
               ]
             },
             {
               "name": "binutils",
-              "version": "bundled",
+              "version": "2.47.50.20261120-1",
               "capabilities": [
                 "binary-analysis"
               ]
             },
             {
               "name": "build-essential",
-              "version": "bundled",
+              "version": "12.12",
               "capabilities": [
                 "native-build"
               ]
             },
             {
               "name": "pkg-config",
-              "version": "bundled",
+              "version": "2.5.1-4",
               "capabilities": [
                 "native-build"
               ]
             },
             {
               "name": "golang-go",
-              "version": "bundled",
+              "version": "2:1.27~1",
               "capabilities": [
                 "go-runtime",
                 "go-compiler"
@@ -593,21 +593,21 @@
             },
             {
               "name": "rustc",
-              "version": "bundled",
+              "version": "1.99.1+dfsg1-1",
               "capabilities": [
                 "rust-compiler"
               ]
             },
             {
               "name": "cargo",
-              "version": "bundled",
+              "version": "1.99.1+dfsg1-1",
               "capabilities": [
                 "rust-package-manager"
               ]
             },
             {
               "name": "netcat-openbsd",
-              "version": "bundled",
+              "version": "1.239-1",
               "capabilities": [
                 "network-probe",
                 "tcp-udp-client"
@@ -615,7 +615,7 @@
             },
             {
               "name": "socat",
-              "version": "bundled",
+              "version": "1.8.1.3-2",
               "capabilities": [
                 "socket-relay",
                 "protocol-debug"
@@ -623,7 +623,7 @@
             },
             {
               "name": "openssl",
-              "version": "bundled",
+              "version": "3.6.5-2",
               "capabilities": [
                 "tls-debug",
                 "crypto-cli"
@@ -631,14 +631,14 @@
             },
             {
               "name": "bind9-dnsutils",
-              "version": "bundled",
+              "version": "1:9.20.31-1",
               "capabilities": [
                 "dns-query"
               ]
             },
             {
               "name": "iproute2",
-              "version": "bundled",
+              "version": "7.3.0-1",
               "capabilities": [
                 "network-inspection",
                 "socket-inspection"
@@ -646,14 +646,14 @@
             },
             {
               "name": "procps",
-              "version": "bundled",
+              "version": "2:4.0.7-1.1",
               "capabilities": [
                 "process-inspection"
               ]
             },
             {
               "name": "sqlite3",
-              "version": "bundled",
+              "version": "3.54.1-2",
               "capabilities": [
                 "sqlite-cli",
                 "local-db-verification"
