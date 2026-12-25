@@ -18,7 +18,7 @@ import { FINDING_VERIFY_LABELS } from "./finding-verification";
 import { useFlashMessage } from "./use-flash-message";
 import { FindingCandidates } from "./FindingCandidates";
 import { FindingIdCopy } from "./FindingIdCopy";
-import { FindingHandoffCopy, FindingHandoffFallback } from "./FindingHandoffCopy";
+import { FindingHandoffCopy, FindingHandoffFallback, type HandoffFallbackState } from "./FindingHandoffCopy";
 import { FINDING_TRACE_GAP_LABELS } from "./finding-handoff";
 import { FindingLexicalSearch } from "./FindingLexicalSearch";
 import { SearchableSelect } from "./SearchableSelect";
@@ -114,7 +114,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [verificationAction, setVerificationAction] = useState<"needs_human" | "verify" | "review" | "test" | null>(null);
-  const { message: msg, flash } = useFlashMessage(2800);
+  const { message, flash, clear } = useFlashMessage(2800);
   const [note, setNote] = useState("");
   const [verifyReason, setVerifyReason] = useState("");
   const [comment, setComment] = useState("");
@@ -129,7 +129,8 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
   const findingReport = reportVersions?.find(r => r.id === selectedReportId) ?? latestReport;
   const [reportBusy, setReportBusy] = useState(false);
   const [reportError, setReportError] = useState<string | null>(null);
-  const [handoffFallback, setHandoffFallback] = useState<string | null>(null);
+  const [handoffFallback, setHandoffFallback] = useState<HandoffFallbackState | null>(null);
+  const msg = message ?? (handoffFallback && "无法自动写入剪贴板，请在下方手动选择并复制交接摘要");
 
   const reload = useCallback(() => {
     setError(null);
@@ -364,7 +365,10 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                   <FindingHandoffCopy
                     detail={detail}
                     onResult={flash}
-                    onFallbackText={setHandoffFallback}
+                    onFallback={fallback => {
+                      if (fallback?.trigger === document.activeElement) clear();
+                      setHandoffFallback(fallback);
+                    }}
                   />
                 )}
                 {f && (
@@ -402,7 +406,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
           </div>
           {handoffFallback && (
             <FindingHandoffFallback
-              markdown={handoffFallback}
+              fallback={handoffFallback}
               onClose={() => setHandoffFallback(null)}
             />
           )}
