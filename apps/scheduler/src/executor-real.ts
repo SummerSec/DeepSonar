@@ -39,6 +39,7 @@ import { buildGoalDispatcherPromptParts, executeAgentGoalAutopilotOp, GOAL_DISPA
 import { readPersistedPlanObjective } from "./domains/plan-protocol/objective.js";
 import { canOmitFrozenFindingProtocol, formatFindingProtocolGuide, parseFrozenFindingProtocol } from "./finding-protocol.js";
 import { listHubRuntimeImageCatalog } from "./runtime-images.js";
+import { toHubStartupImage } from "./hub-runtime-image-capability.js";
 import { listHubAgentCliCatalog, listHubProviderCatalog } from "./domains/project-agent-allowlist/index.js";
 import { listHubSkillSourceCatalog } from "./domains/project-skill-allowlist/index.js";
 import { JobSkillCatalogError } from "./job-skill-catalog.js";
@@ -881,7 +882,7 @@ export async function executeReal(
   // CLI 在宿主软失败循环前拒绝缺少 verdict 的请求。
   if (isVerify) env.DEEPSONAR_CONTROL_REQUIRE_DONE_VERDICT = "1";
   if (isHub) env.DEEPSONAR_AVAILABLE_ROLES_JSON = JSON.stringify(availableHubRoleCatalog);
-  if (isHub) env.DEEPSONAR_AVAILABLE_RUNTIME_IMAGES_JSON = JSON.stringify(availableRuntimeImageCatalog);
+  if (isHub) env.DEEPSONAR_AVAILABLE_RUNTIME_IMAGES_JSON = JSON.stringify(availableRuntimeImageCatalog.map(toHubStartupImage));
 
   const intent = (payload.intent ?? {}) as { description?: string; prompt?: string };
   const taskGoal = String(persistedPlanObjective?.goal ?? taskTarget.goal ?? taskTarget.content ?? taskTarget.title ?? payload.goal ?? payload.content ?? "").trim();

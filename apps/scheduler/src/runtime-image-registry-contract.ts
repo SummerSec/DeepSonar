@@ -4,6 +4,8 @@
  * callers can validate release, bundled, and uploaded catalog payloads in the
  * same way.
  */
+import { parseRegistryVersionTools, type RuntimeImageToolEntry } from "./runtime-image-tools.js";
+export type { RuntimeImageToolEntry };
 
 export const RUNTIME_IMAGE_REGISTRY_SCHEMA_V1 = "deepsonar.registry/v1" as const;
 export const RUNTIME_IMAGE_REGISTRY_SCHEMA_V2 = "deepsonar.registry/v2" as const;
@@ -84,6 +86,8 @@ export interface RuntimeImageRegistryVersion {
   /** Optional release evidence for every emitted channel reference. */
   registry_evidence?: Partial<Record<RuntimeImageRegistryChannel, RuntimeImageRegistryChannelEvidence>>;
   tools_manifest_sha256?: string;
+  /** Declared tool entries from the image's /opt/deepsonar/tool-manifest.json. */
+  tools?: RuntimeImageToolEntry[];
   /** Offline Worker manual metadata bound to the image version (required for official catalog). */
   manual: {
     contract: "deepsonar.runtime.manuals/v1";
@@ -549,7 +553,7 @@ function parseRegistryEvidence(
 }
 
 function parseV1Version(item: Record<string, unknown>, imageKey: string, index: number, policy: RuntimeImageRegistryPolicy): RuntimeImageRegistryVersion {
-  assertKnownKeys(item, ["version", "image_ref", "platforms", "size_bytes", "tools_manifest_sha256", "manual"], `${imageKey} versions[${index}]`);
+  assertKnownKeys(item, ["version", "image_ref", "platforms", "size_bytes", "tools_manifest_sha256", "tools", "manual"], `${imageKey} versions[${index}]`);
   const version = typeof item.version === "string" && item.version.length > 0 ? item.version : "";
   if (!version) invalid(`${imageKey} versions[${index}] version is invalid`);
   // The v1 loader historically trimmed image_ref before checking the digest;
@@ -560,6 +564,7 @@ function parseV1Version(item: Record<string, unknown>, imageKey: string, index: 
   const platforms = parsePlatforms(item.platforms, false, imageKey, version);
   const sizeBytes = parseSize(item.size_bytes, false, imageKey, version);
   const toolsManifest = parseToolsManifest(item.tools_manifest_sha256, imageKey, version);
+  const tools = parseRegistryVersionTools(item.tools, imageKey, version, invalid);
   const manual = parseManual(item.manual, imageKey, version);
   return {
     version,
@@ -569,12 +574,13 @@ function parseV1Version(item: Record<string, unknown>, imageKey: string, index: 
     ...(platforms ? { platforms } : {}),
     ...(sizeBytes !== undefined ? { size_bytes: sizeBytes } : {}),
     ...(toolsManifest ? { tools_manifest_sha256: toolsManifest } : {}),
+    ...(tools ? { tools } : {}),
     manual,
   };
 }
 
 function parseV2Version(item: Record<string, unknown>, imageKey: string, index: number, policy: RuntimeImageRegistryPolicy): RuntimeImageRegistryVersion {
-  assertKnownKeys(item, ["version", "digest", "platforms", "size_bytes", "registry_refs", "image_ref", "registry_evidence", "tools_manifest_sha256", "manual"], `${imageKey} versions[${index}]`);
+  assertKnownKeys(item, ["version", "digest", "platforms", "size_bytes", "registry_refs", "image_ref", "registry_evidence", "tools_manifest_sha256", "tools", "manual"], `${imageKey} versions[${index}]`);
   const version = typeof item.version === "string" && item.version.length > 0 ? item.version : "";
   if (!version) invalid(`${imageKey} versions[${index}] version is invalid`);
   const digest = typeof item.digest === "string" && DIGEST_RE.test(item.digest) ? item.digest : "";
@@ -616,6 +622,7 @@ function parseV2Version(item: Record<string, unknown>, imageKey: string, index: 
     invalid(`${imageKey} ${version} github registry_evidence must be available and inspected`);
   }
   const toolsManifest = parseToolsManifest(item.tools_manifest_sha256, imageKey, version);
+  const tools = parseRegistryVersionTools(item.tools, imageKey, version, invalid);
   const manual = parseManual(item.manual, imageKey, version);
   return {
     version,
@@ -626,6 +633,7 @@ function parseV2Version(item: Record<string, unknown>, imageKey: string, index: 
     registry_refs: refs,
     ...(registryEvidence ? { registry_evidence: registryEvidence } : {}),
     ...(toolsManifest ? { tools_manifest_sha256: toolsManifest } : {}),
+    ...(tools ? { tools } : {}),
     manual,
   };
 }

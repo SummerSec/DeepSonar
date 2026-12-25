@@ -79,6 +79,44 @@ function assertSize(value, label, required = true) {
   return value;
 }
 
+function assertTools(value, label, required = false) {
+  if (value === undefined && !required) return undefined;
+  if (!Array.isArray(value) || value.length === 0 || value.length > 128) fail(`${label} tools 无效`);
+  const seen = new Set();
+  return value.map((entry, index) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) fail(`${label} tools[${index}] 无效`);
+    assertKnownKeys(entry, ["name", "version", "capabilities", "source"], `${label} tools[${index}]`);
+    if (typeof entry.name !== "string" || entry.name.trim() === "" || entry.name.trim() !== entry.name || entry.name.length > 128) {
+      fail(`${label} tools[${index}].name 无效`);
+    }
+    if (typeof entry.version !== "string" || entry.version.trim() === "" || entry.version.trim() !== entry.version || entry.version.length > 128) {
+      fail(`${label} tools[${index}].version 无效`);
+    }
+    const dedup = entry.name.toLowerCase();
+    if (seen.has(dedup)) fail(`${label} tools 重复工具名 ${entry.name}`);
+    seen.add(dedup);
+    let capabilities;
+    if (entry.capabilities !== undefined) {
+      if (!Array.isArray(entry.capabilities) || entry.capabilities.length > 24) fail(`${label} tools[${index}].capabilities 无效`);
+      capabilities = entry.capabilities.map((cap) => {
+        if (typeof cap !== "string" || cap.trim() === "" || cap.trim() !== cap || cap.length > 96) {
+          fail(`${label} tools[${index}].capabilities 无效`);
+        }
+        return cap;
+      });
+    }
+    if (entry.source !== undefined && (typeof entry.source !== "string" || entry.source.trim() === "" || entry.source.trim() !== entry.source || entry.source.length > 96)) {
+      fail(`${label} tools[${index}].source 无效`);
+    }
+    return {
+      name: entry.name,
+      version: entry.version,
+      ...(capabilities && capabilities.length > 0 ? { capabilities } : {}),
+      ...(entry.source !== undefined ? { source: entry.source } : {}),
+    };
+  });
+}
+
 function assertManual(value, label, required = false) {
   if (value === undefined && !required) return undefined;
   if (!value || typeof value !== "object" || Array.isArray(value)) fail(`${label} manual is invalid`);
@@ -187,7 +225,7 @@ function assertDescriptor(descriptor, expectedKey) {
   if (!descriptor || typeof descriptor !== "object" || Array.isArray(descriptor)) fail(`${expectedKey} descriptor 无效`);
   assertKnownKeys(descriptor, [
     "image_key", "version", "digest", "platforms", "size_bytes", "platform_size_bytes", "platform_digests",
-    "registry_records", "registry_evidence", "registry_refs", "ghcr_ref", "acr_ref", "tools_manifest_sha256", "manual",
+    "registry_records", "registry_evidence", "registry_refs", "ghcr_ref", "acr_ref", "tools_manifest_sha256", "tools", "manual",
   ], `${expectedKey} descriptor`);
   if (descriptor.image_key !== expectedKey) fail(`${expectedKey} descriptor image_key 不匹配`);
   assertDigest(descriptor.digest, `${expectedKey}`);
@@ -211,6 +249,7 @@ function assertDescriptor(descriptor, expectedKey) {
   }
   if (descriptor.version !== undefined) assertVersion(descriptor.version, expectedKey);
   if (descriptor.tools_manifest_sha256 !== undefined && !/^[0-9a-f]{64}$/.test(descriptor.tools_manifest_sha256)) fail(`${expectedKey} tools_manifest_sha256 无效`);
+  if (descriptor.tools !== undefined) descriptor.tools = assertTools(descriptor.tools, expectedKey, false);
   descriptor.manual = assertManual(descriptor.manual, expectedKey, true);
   const records = recordsForDescriptor(descriptor);
   return { descriptor, records };
@@ -288,6 +327,7 @@ function buildV2Version(descriptor, records, releaseVersion) {
     ...(githubRef ? { image_ref: githubRef } : {}),
     registry_evidence: registryEvidence,
     ...(descriptor.tools_manifest_sha256 ? { tools_manifest_sha256: descriptor.tools_manifest_sha256 } : {}),
+    ...(descriptor.tools ? { tools: descriptor.tools } : {}),
     manual: descriptor.manual,
   };
 }
@@ -315,7 +355,7 @@ function assertV1Registry(registry) {
     seenImages.add(image.image_key);
     const seenVersions = new Set();
     for (const [versionIndex, version] of image.versions.entries()) {
-      assertKnownKeys(version, ["version", "image_ref", "platforms", "size_bytes", "tools_manifest_sha256", "manual"], `${image.image_key}.versions[${versionIndex}]`);
+      assertKnownKeys(version, ["version", "image_ref", "platforms", "size_bytes", "tools_manifest_sha256", "tools", "manual"], `${image.image_key}.versions[${versionIndex}]`);
       assertVersion(version.version, `${image.image_key}.versions[${versionIndex}]`);
       if (seenVersions.has(version.version)) fail(`${image.image_key} 重复 version ${version.version}`);
       seenVersions.add(version.version);
@@ -324,6 +364,7 @@ function assertV1Registry(registry) {
       const platforms = assertPlatforms(version.platforms, `${image.image_key}.${version.version}`, false);
       if (platforms && platforms.length !== 1) fail(`${image.image_key} v1 每个 version 只能有一个 platform`);
       assertSize(version.size_bytes, `${image.image_key}.${version.version}`, false);
+      assertTools(version.tools, `${image.image_key}.${version.version}`, false);
       assertManual(version.manual, `${image.image_key}.${version.version}`, true);
       const existing = seenRefs.get(parsed.normalized);
       if (!existing) {
@@ -350,13 +391,14 @@ function assertV2Registry(registry) {
     const seenVersions = new Set();
     for (const [versionIndex, version] of image.versions.entries()) {
       const label = `${image.image_key}.versions[${versionIndex}]`;
-      assertKnownKeys(version, ["version", "digest", "platforms", "size_bytes", "registry_refs", "image_ref", "registry_evidence", "tools_manifest_sha256", "manual"], label);
+      assertKnownKeys(version, ["version", "digest", "platforms", "size_bytes", "registry_refs", "image_ref", "registry_evidence", "tools_manifest_sha256", "tools", "manual"], label);
       assertVersion(version.version, label);
       if (seenVersions.has(version.version)) fail(`${image.image_key} 重复 version ${version.version}`);
       seenVersions.add(version.version);
       assertDigest(version.digest, label);
       assertPlatforms(version.platforms, label, true);
       assertSize(version.size_bytes, label, true);
+      assertTools(version.tools, label, false);
       assertManual(version.manual, label, true);
       if (!version.registry_refs || typeof version.registry_refs !== "object" || Array.isArray(version.registry_refs)) fail(`${label} registry_refs 无效`);
       const channels = Object.keys(version.registry_refs);
@@ -430,9 +472,18 @@ export function versionsForUnchangedDigest(previousVersions, nextVersion) {
       if (matching.manual && JSON.stringify(matching.manual) !== JSON.stringify(nextVersion.manual)) {
         fail(`unchanged digest ${nextVersion.digest} has conflicting runtime manual metadata`);
       }
-      if (!matching.manual && nextVersion.manual) {
+      if (matching.tools && nextVersion.tools && JSON.stringify(matching.tools) !== JSON.stringify(nextVersion.tools)) {
+        fail(`unchanged digest ${nextVersion.digest} has conflicting runtime tools metadata`);
+      }
+      const needsManualBackfill = !matching.manual && nextVersion.manual;
+      const needsToolsBackfill = !matching.tools && nextVersion.tools;
+      if (needsManualBackfill || needsToolsBackfill) {
         return previous.map((version, index) => index === matchingIndex
-          ? { ...version, manual: nextVersion.manual }
+          ? {
+              ...version,
+              ...(needsManualBackfill ? { manual: nextVersion.manual } : {}),
+              ...(needsToolsBackfill ? { tools: nextVersion.tools } : {}),
+            }
           : version);
       }
       return previous;

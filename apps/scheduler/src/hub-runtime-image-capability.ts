@@ -9,6 +9,7 @@
 
 import { agentCliIdsCompatibleWithImage } from "@deepsonar/runtime-sandbox";
 import type { RuntimeImageReadiness, RuntimeImageReadinessView } from "./runtime-image-readiness.js";
+import { formatRuntimeImageToolNames, summarizeRuntimeImageTools } from "./runtime-image-tools.js";
 
 export type HubRuntimeImageCapability = {
   /** What this image is for (Hub matching). */
@@ -36,6 +37,8 @@ export interface HubRuntimeImageCatalogEntry extends HubRuntimeImageCapability {
   project_opt_in: boolean;
   source_kind: string;
   compatible_agent_clis: string[];
+  /** 从 `runtime_image_versions.tools_json` 提取的真实可用工具列表（不含内部依赖噪音）。 */
+  tools: string[];
   readiness: RuntimeImageReadiness;
   preparing: boolean;
   error_code: string | null;
@@ -169,6 +172,11 @@ export function hubRuntimeImageCapability(imageKey: string): HubRuntimeImageCapa
   return OFFICIAL_HUB_IMAGE_CAPABILITIES[imageKey] ?? UNKNOWN_CAPABILITY;
 }
 
+/** 启动环境只保留原有目录字段与内置摘要。清单工具名通过显式查询返回。 */
+export function toHubStartupImage({ tools: _tools, ...image }: HubRuntimeImageCatalogEntry) {
+  return { ...image, tool_summary: hubRuntimeImageCapability(image.image_key).tool_summary };
+}
+
 export function officialHubRuntimeImageCapabilityKeys(): string[] {
   return Object.keys(OFFICIAL_HUB_IMAGE_CAPABILITIES);
 }
@@ -190,6 +198,12 @@ export function toHubRuntimeImageCatalogEntry(row: Record<string, unknown>): Hub
   const compatible_agent_clis = agentCliIdsCompatibleWithImage(image_key);
   if (compatible_agent_clis.length === 0) return null;
   const capability = hubRuntimeImageCapability(image_key);
+  const tools = formatRuntimeImageToolNames(row.tools_json);
+  const dynamicSummary = summarizeRuntimeImageTools(row.tools_json);
+  const isOfficialCapability = Object.hasOwn(OFFICIAL_HUB_IMAGE_CAPABILITIES, image_key);
+  const tool_summary = isOfficialCapability
+    ? capability.tool_summary
+    : (dynamicSummary || capability.tool_summary);
   return {
     image_key,
     name: String(row.name),
@@ -199,6 +213,8 @@ export function toHubRuntimeImageCatalogEntry(row: Record<string, unknown>): Hub
     source_kind: String(row.source_kind),
     compatible_agent_clis,
     ...capability,
+    tool_summary,
+    tools,
     ...defaultHubRuntimeImageReadiness(),
   };
 }
