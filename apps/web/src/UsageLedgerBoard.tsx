@@ -3,6 +3,8 @@ import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, type DashboardUsage, type JobUsageSummary, type UsagePeriod } from "./api";
 import { useAuth } from "./auth";
+import { getAuthGeneration } from "./auth-session";
+import { canAccessAnyScope } from "./permissions";
 import { formatTrendDay } from "./dashboard-overview";
 import { humanInterventionUiPrefUserKey } from "./human-messages";
 import { formatTokenCount } from "./session-viewer/parseAgentSession";
@@ -85,24 +87,27 @@ export function JobUsageLedgerView({ usage }: { usage: readonly JobUsageSummary[
   );
 }
 
-export function UsageReconciliation({ totals, reconciliation }: {
+export function UsageReconciliation({ totals, reconciliation, taskDetailsVisible }: {
   totals: Pick<DashboardUsage["totals"], "requests" | "settled" | "unknown" | "not_reported">;
   reconciliation: DashboardUsage["reconciliation"];
+  taskDetailsVisible: boolean;
 }) {
   const pending = totals.unknown + totals.not_reported;
   const prior = reconciliation.prior;
   const earlier = prior.unknown + prior.not_reported;
   const ratio = totals.requests ? `（${(pending / totals.requests * 100).toFixed(2)}%）` : "";
+  const summary = `本期涉及 ${reconciliation.unconfirmed_tasks} 个任务、${reconciliation.unconfirmed_jobs} 个 Job · 用量未知 ${totals.unknown} · 未上报 ${totals.not_reported}`;
   return (
     <div className="usage-ledger__note">
       <p>已结算 {totals.settled} 笔 · 已确认零用量 {reconciliation.settled_zero} 笔 · 本期未确认 {pending} 笔{ratio}</p>
-      {earlier > 0 && <p>期前仍未确认 {earlier} 笔 · 用量未知 {prior.unknown} · 未上报 {prior.not_reported}</p>}
-      {pending > 0 && (
+      {earlier > 0 && <p>期前仍未确认 {earlier} 笔 · 用量未知 {prior.unknown} · 未上报 {prior.not_reported}
+        {taskDetailsVisible ? "。期前只计笔数，调整时间范围可查看对应任务。" : "。期前只计笔数。"}
+      </p>}
+      {pending > 0 && !taskDetailsVisible && <p>{summary}</p>}
+      {!taskDetailsVisible && <p>仅可查看汇总，任务明细需要任务读取权限。</p>}
+      {pending > 0 && taskDetailsVisible && (
         <details className="usage-ledger__affected">
-          <summary>
-            本期涉及 {reconciliation.unconfirmed_tasks} 个任务、{reconciliation.unconfirmed_jobs} 个 Job
-            {" · "}用量未知 {totals.unknown} · 未上报 {totals.not_reported}
-          </summary>
+          <summary>{summary}</summary>
           <p>未确认请求的实际消耗未知，账面为零也不能认定为零用量。</p>
           <ol>
             {reconciliation.affected_tasks.map(item => (
@@ -120,17 +125,29 @@ export function UsageReconciliation({ totals, reconciliation }: {
   );
 }
 
-export function UsageLedgerBoard({
-  scope = "global",
-  projectId,
-  canvasId,
-}: {
+type UsageBoardProps = {
   scope?: Scope;
   projectId?: string;
   canvasId?: string;
-}) {
+};
+
+export function UsageLedgerBoard(props: UsageBoardProps) {
   const { me } = useAuth();
+  const canReadTasks = canAccessAnyScope(me, ["tasks:read"]);
+  const actorProject = me?.actor?.project_id;
+  if (!canAccessAnyScope(me, ["projects:read"])
+    || (actorProject && props.projectId && actorProject !== props.projectId)
+    || ((props.scope === "task" || props.canvasId !== undefined) && !canReadTasks)) {
+    return <p className="usage-ledger__note">无权查看该范围的用量账本。</p>;
+  }
   const userKey = humanInterventionUiPrefUserKey(me);
+  // 身份、权限或查询对象变化时直接卸载旧账本，迟到的响应也不会进入新页面。
+  const key = JSON.stringify([getAuthGeneration(), userKey, actorProject, canReadTasks, props.scope, props.projectId, props.canvasId]);
+  return <UsageBoardContent key={key} {...props} userKey={userKey} canReadTasks={canReadTasks} />;
+}
+
+function UsageBoardContent({ scope = "global", projectId, canvasId, userKey, canReadTasks }:
+  UsageBoardProps & { userKey: string; canReadTasks: boolean }) {
   const pageKey = usageLedgerPageKey(scope, projectId, canvasId);
   const initialCustom = useMemo(() => defaultCustomRange(), []);
   const [period, setPeriod] = useState<UsagePeriod>("week");
@@ -143,10 +160,6 @@ export function UsageLedgerBoard({
   const [breakdownTab, setBreakdownTab] = useState<"projects" | "tasks" | "models" | "unconfirmed">(
     scope === "global" ? "projects" : scope === "project" ? "tasks" : "models",
   );
-
-  useEffect(() => {
-    setCollapsed(readUsageLedgerCollapsed(userKey, pageKey));
-  }, [userKey, pageKey]);
 
   function toggleCollapsed() {
     const next = !collapsed;
@@ -184,6 +197,7 @@ export function UsageLedgerBoard({
   }, [period, customFrom, customTo, projectId, canvasId]);
 
   const peak = Math.max(1, ...(usage?.series.map((day) => day.total_tokens) ?? [0]));
+  const taskDetailsVisible = canReadTasks && usage?.task_details_visible === true;
   const mainWorkload = usage?.workloads.main;
   const memoryWorkload = usage?.workloads.observational_memory;
   const title = scope === "task" ? "本任务用量账本" : scope === "project" ? "项目账本" : "用量账本";
@@ -274,7 +288,7 @@ export function UsageLedgerBoard({
                 <p className="usage-ledger__note">
                   {usage.range.days[0]} → {usage.range.days.at(-1)} · 北京时间
                 </p>
-                <UsageReconciliation totals={usage.totals} reconciliation={usage.reconciliation} />
+                <UsageReconciliation totals={usage.totals} reconciliation={usage.reconciliation} taskDetailsVisible={taskDetailsVisible} />
                 <div className="my-3">
                   <SegmentedBar
                     title="Token 构成占比"
@@ -336,7 +350,7 @@ export function UsageLedgerBoard({
                         count: number;
                       }> = [
                         ...(scope === "global" ? [{ key: "projects" as const, label: "项目（主任务）", count: usage.projects.length }] : []),
-                        ...(scope !== "task" ? [{ key: "tasks" as const, label: "任务（主任务）", count: usage.tasks.length }] : []),
+                        ...(scope !== "task" && taskDetailsVisible ? [{ key: "tasks" as const, label: "任务（主任务）", count: usage.tasks.length }] : []),
                         { key: "models" as const, label: "模型", count: usage.models.length },
                         ...(usage.unconfirmed_models.length > 0
                           ? [{ key: "unconfirmed" as const, label: "待确认模型", count: usage.unconfirmed_models.length }]
@@ -384,7 +398,7 @@ export function UsageLedgerBoard({
                               }))}
                             />
                           )}
-                          {activeBreakdown === "tasks" && scope !== "task" && (
+                          {activeBreakdown === "tasks" && taskDetailsVisible && scope !== "task" && (
                             <UsageTable
                               title="任务（主任务）"
                               empty="该窗口没有任务主任务消耗"

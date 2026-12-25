@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   USAGE_MAX_DAYS,
+  USAGE_TOP_N,
   buildDashboardUsage,
   resolveUsageWindow,
   type UsageLedgerRow,
@@ -47,7 +48,7 @@ test("#1825 全量、每日和受影响任务的请求数一致，未确认不�
     input_tokens: 0, output_tokens: 0, total_tokens: i <= 1_240 ? 0 : 10,
     adjustment_tokens: i === 1_240 ? -1 : 0,
   }));
-  const { totals, series, reconciliation } = buildDashboardUsage({ window, rows });
+  const { totals, series, reconciliation } = buildDashboardUsage({ window, rows, canReadTasks: true });
   assert.deepEqual([totals.requests, totals.settled, totals.unknown, totals.not_reported], [103_492, 102_253, 211, 1_028]);
   assert.equal(reconciliation.settled_zero, 1);
   assert.equal(reconciliation.unconfirmed_jobs, 308);
@@ -64,11 +65,39 @@ test("#1825 全量、每日和受影响任务的请求数一致，未确认不�
 test("#1825 未绑定画布的请求按项目归组，只计入受影响工作数", () => {
   const window = resolveUsageWindow({ period: "week", now: NOW }) as UsageWindow;
   const missing = row({ canvas_id: null, canvas_title: null, settlement_status: "unknown" });
-  const { reconciliation } = buildDashboardUsage({ window, rows: [missing, { ...missing, project_id: "other", job_id: "other" }] });
+  const { reconciliation } = buildDashboardUsage({ window, canReadTasks: true, rows: [missing, { ...missing, project_id: "other", job_id: "other" }] });
   assert.equal(reconciliation.unconfirmed_tasks, 0);
   assert.equal(reconciliation.unconfirmed_jobs, 2);
   assert.equal(reconciliation.affected_tasks.length, 2);
   assert.equal(reconciliation.affected_tasks[0]?.canvas_id, null);
+});
+
+test("#1825 排行以外的主任务和记忆后台未确认请求都能按授权找到对应任务", () => {
+  const window = resolveUsageWindow({ period: "week", now: NOW }) as UsageWindow;
+  const rows = [
+    ...Array.from({ length: USAGE_TOP_N }, (_, i) => row({ job_id: `j${i}`, canvas_id: `t${i}` })),
+    row({ job_id: "late", canvas_id: "outside", settlement_status: "not_reported", input_tokens: 0, output_tokens: 0, total_tokens: 0 }),
+    row({ job_id: "mem", canvas_id: "memory", workload: "observational_memory", settlement_status: "unknown",
+      input_tokens: 0, output_tokens: 0, total_tokens: 0 }),
+  ];
+  const { tasks, reconciliation } = buildDashboardUsage({ window, rows, canReadTasks: true });
+  assert.equal(tasks.length, USAGE_TOP_N);
+  assert.ok(tasks.every(task => task.canvas_id !== "outside" && task.canvas_id !== "memory"));
+  assert.deepEqual(reconciliation.affected_tasks.map(t => [t.canvas_id, t.unknown, t.not_reported]), [
+    ["memory", 1, 0], ["outside", 0, 1],
+  ]);
+});
+
+test("#1825 没有明确任务授权时只保留汇总，不投影任务名称、编号或趋势", () => {
+  const window = resolveUsageWindow({ period: "week", now: NOW }) as UsageWindow;
+  const usage = buildDashboardUsage({ window, rows: [row({ settlement_status: "unknown" })], canvasId: "canvas-1" });
+  assert.equal(usage.task_details_visible, false);
+  assert.equal(usage.reconciliation.unconfirmed_tasks, 1);
+  assert.equal(usage.reconciliation.unconfirmed_jobs, 1);
+  assert.deepEqual(usage.reconciliation.affected_tasks, []);
+  assert.deepEqual(usage.tasks, []);
+  assert.equal(usage.task_context_trend, undefined);
+  assert.doesNotMatch(JSON.stringify(usage), /canvas-1|job-1|canvas_id|last_observed_at/);
 });
 
 test("preset windows use Asia/Shanghai calendar days through now", () => {
@@ -153,6 +182,7 @@ test("usage board aggregates tokens by day, project, task, and model", () => {
   if ("error_code" in window) return;
   const usage = buildDashboardUsage({
     window,
+    canReadTasks: true,
     rows: [
       row(),
       row({
@@ -224,7 +254,7 @@ test("the same frozen model has distinct main and memory totals, including unset
   assert.ok(!("error_code" in window));
   const main = row({ workload: "main", total_tokens: 10 });
   const memory = row({ workload: "observational_memory", total_tokens: 900, settlement_status: "unknown" });
-  const usage = buildDashboardUsage({ window, rows: [main, memory] });
+  const usage = buildDashboardUsage({ window, canReadTasks: true, rows: [main, memory] });
   assert.equal(usage.models.length, 2);
   assert.equal(usage.workloads.main.total_tokens, 10);
   assert.equal(usage.workloads.observational_memory.total_tokens, 900);
@@ -262,6 +292,7 @@ test("#1580 task_context_trend tracks per-job prompt context growth and cache hi
   assert.ok(!("error_code" in window));
   const usage = buildDashboardUsage({
     window,
+    canReadTasks: true,
     canvasId: "canvas-1",
     rows: [
       row({

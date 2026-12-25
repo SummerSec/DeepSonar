@@ -85,6 +85,7 @@ export interface DashboardUsage {
   workloads: Record<UsageWorkload, UsageTokenTotals>;
   series: UsageSeriesDay[];
   projects: UsageProjectRow[];
+  task_details_visible: boolean;
   tasks: UsageTaskRow[];
   models: UsageModelRow[];
   unconfirmed_models: UsageModelRow[];
@@ -272,10 +273,12 @@ function rankByTotal<T extends { total_tokens: number; requests: number }>(rows:
 export function buildDashboardUsage(input: {
   window: UsageWindow;
   rows: readonly UsageLedgerRow[];
+  canReadTasks?: boolean;
   canvasId?: string | null;
   prior?: DashboardUsage["reconciliation"]["prior"];
 }): DashboardUsage {
   const { window } = input;
+  const canReadTasks = input.canReadTasks === true;
   const totals = emptyTotals();
   const workloads: Record<UsageWorkload, UsageTokenTotals> = {
     main: emptyTotals(),
@@ -343,34 +346,35 @@ export function buildDashboardUsage(input: {
     }
 
     if (workload === "main") {
+      const project = projects.get(row.project_id) ?? {
+        id: row.project_id,
+        name: row.project_name || "未命名项目",
+        ...emptyTokenCounts(),
+        jobs: 0,
+        tasks: 0,
+        jobIds: new Set<string>(),
+        taskIds: new Set<string>(),
+      };
+      addTokens(project, row);
+      project.jobIds.add(row.job_id);
+      if (row.canvas_id) project.taskIds.add(row.canvas_id);
+      projects.set(row.project_id, project);
 
-    const project = projects.get(row.project_id) ?? {
-      id: row.project_id,
-      name: row.project_name || "未命名项目",
-      ...emptyTokenCounts(),
-      jobs: 0,
-      tasks: 0,
-      jobIds: new Set<string>(),
-      taskIds: new Set<string>(),
-    };
-    addTokens(project, row);
-    project.jobIds.add(row.job_id);
-    if (row.canvas_id) project.taskIds.add(row.canvas_id);
-    projects.set(row.project_id, project);
-
-    const taskKey = row.canvas_id ?? `job:${row.job_id}`;
-    const task = tasks.get(taskKey) ?? {
-      canvas_id: row.canvas_id,
-      title: row.canvas_title?.trim() || (row.canvas_id ? "未命名任务" : "未绑定画布"),
-      project_id: row.project_id,
-      project_name: row.project_name || "未命名项目",
-      ...emptyTokenCounts(),
-      jobs: 0,
-      jobIds: new Set<string>(),
-    };
-    addTokens(task, row);
-    task.jobIds.add(row.job_id);
-    tasks.set(taskKey, task);
+      if (canReadTasks) {
+        const taskKey = row.canvas_id ?? `job:${row.job_id}`;
+        const task = tasks.get(taskKey) ?? {
+          canvas_id: row.canvas_id,
+          title: row.canvas_title?.trim() || (row.canvas_id ? "未命名任务" : "未绑定画布"),
+          project_id: row.project_id,
+          project_name: row.project_name || "未命名项目",
+          ...emptyTokenCounts(),
+          jobs: 0,
+          jobIds: new Set<string>(),
+        };
+        addTokens(task, row);
+        task.jobIds.add(row.job_id);
+        tasks.set(taskKey, task);
+      }
     }
 
     const modelKey = JSON.stringify([workload, row.provider, row.model]);
@@ -424,10 +428,11 @@ export function buildDashboardUsage(input: {
       prior: input.prior ?? { unknown: 0, not_reported: 0 },
       unconfirmed_jobs: affectedTasks.reduce((sum, task) => sum + task.jobs, 0),
       unconfirmed_tasks: affectedTasks.filter(task => task.canvas_id !== null).length,
-      affected_tasks: affectedTasks,
+      affected_tasks: canReadTasks ? affectedTasks : [],
     },
     series: window.days.map((date) => series.get(date)!),
     projects: rankByTotal([...projects.values()]).slice(0, USAGE_TOP_N).map(({ jobIds: _jobs, taskIds: _tasks, ...row }) => row),
+    task_details_visible: canReadTasks,
     tasks: rankByTotal([...tasks.values()]).slice(0, USAGE_TOP_N).map(({ jobIds: _jobs, ...row }) => row),
     models: rankByTotal([...models.values()]).slice(0, USAGE_TOP_N),
     unconfirmed_models: [...models.values()]
@@ -439,7 +444,7 @@ export function buildDashboardUsage(input: {
           || right.requests - left.requests || leftKey.localeCompare(rightKey);
       })
       .slice(0, USAGE_TOP_N),
-    ...(input.canvasId ? { task_context_trend: buildTaskContextCacheTrend(input.canvasId, input.rows) } : {}),
+    ...(canReadTasks && input.canvasId ? { task_context_trend: buildTaskContextCacheTrend(input.canvasId, input.rows) } : {}),
   };
 }
 
@@ -460,9 +465,12 @@ export async function loadDashboardUsage(input: {
   window: UsageWindow;
   projectId?: string | null;
   canvasId?: string | null;
+  canReadTasks?: boolean;
 }): Promise<DashboardUsage> {
   const projectId = input.projectId ?? null;
   const canvasId = input.canvasId ?? null;
+  const canReadTasks = input.canReadTasks === true;
+  if (canvasId !== null && !canReadTasks) throw new Error("任务账本需要 tasks:read 权限");
   // 期前只取仍未确认的计数，与本期明细共用权限和只读快照。
   const { rows, prior } = await sql.begin("isolation level repeatable read read only", async (tx) => {
     const scope = tx`FROM job_usage_ledger u
@@ -479,13 +487,14 @@ export async function loadDashboardUsage(input: {
       SELECT u.observed_at, u.input_tokens, u.output_tokens, u.total_tokens,
              u.cache_read_input_tokens, u.cache_creation_input_tokens, u.adjustment_tokens,
              u.settlement_status, u.provider, u.model, u.workload, u.job_id, u.project_id,
-             p.name AS project_name, c.id AS canvas_id, c.title AS canvas_title
+             p.name AS project_name, c.id AS canvas_id, CASE WHEN ${canReadTasks} THEN c.title END AS canvas_title
       ${scope} AND u.observed_at >= ${input.window.start} AND u.observed_at < ${input.window.endExclusive}`;
     return { rows, prior: { unknown: asCount(prior.unknown), not_reported: asCount(prior.not_reported) } };
   });
 
   return buildDashboardUsage({
     window: input.window,
+    canReadTasks,
     canvasId,
     prior,
     rows: rows.map((row) => ({

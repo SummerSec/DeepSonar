@@ -55,10 +55,13 @@ if (!testDatabaseUrl) {
       assert.ok(body.active_projects.some((project) => project.id === projectId && project.active_jobs >= 1));
       await t.test("#1825 相邻账期按观测时间只计一次，期前未确认遵守项目与任务范围", async (t) => {
         const { registerDashboardRoutes } = await import("./routes.js");
+        const { projectScopeHook } = await import("../../project-scope-hook.js");
         const scoped = Fastify({ logger: false });
+        let scopes = ["projects:read", "tasks:read"];
         scoped.addHook("onRequest", async (req) => {
-          req.actor = { type: "api_token", id: null, name: "测试", projectId, scopes: ["projects:read"] };
+          req.actor = { type: "api_token", id: null, name: "测试", projectId, scopes };
         });
+        scoped.addHook("preHandler", projectScopeHook);
         registerDashboardRoutes(scoped);
         const otherProject = randomUUID(), otherCanvas = randomUUID(), otherJob = randomUUID();
         t.after(async () => {
@@ -93,12 +96,32 @@ if (!testDatabaseUrl) {
         assert.equal(second.totals.not_reported, 1);
         assert.equal(second.reconciliation.settled_zero, 1);
         assert.deepEqual(second.reconciliation.prior, { unknown: 1, not_reported: 0 });
+        assert.deepEqual(second.tasks.map(item => item.canvas_id), [canvasId]);
         assert.deepEqual(second.reconciliation.affected_tasks.map(item => item.canvas_id), [canvasId]);
         assert.deepEqual((await query("2026-08-19")).reconciliation, second.reconciliation);
-        const other = await query("2026-08-19", `&canvas_id=${otherCanvas}`);
-        assert.equal(other.totals.requests, 0);
-        assert.deepEqual(other.reconciliation.prior, { unknown: 0, not_reported: 0 });
-        assert.equal((await scoped.inject({ method: "GET", url: `/dashboard/usage?project_id=${otherProject}` })).statusCode, 403);
+        assert.ok((await query("2026-08-19", `&canvas_id=${canvasId}`)).task_context_trend);
+        const get = (query: string) => scoped.inject({ method: "GET", url: `/dashboard/usage?${query}` });
+        assert.equal((await get(`canvas_id=${otherCanvas}`)).statusCode, 403);
+        assert.equal((await get(`project_id=${otherProject}`)).statusCode, 403);
+        scopes = ["projects:read"];
+        const summary = await query("2026-08-19");
+        assert.deepEqual(summary.totals, second.totals);
+        assert.deepEqual(summary.reconciliation, { ...second.reconciliation, affected_tasks: [] });
+        assert.equal(second.task_details_visible, true);
+        assert.equal(summary.task_details_visible, false);
+        assert.deepEqual(summary.tasks, []);
+        assert.doesNotMatch(JSON.stringify(summary), /canvas_id|overview task|task_context_trend|last_observed_at/);
+        for (const id of [canvasId, otherCanvas, randomUUID()]) {
+          const denied = await get(`canvas_id=${id}`);
+          assert.equal(denied.statusCode, 403);
+          assert.equal(denied.json().error_code, "USAGE_SCOPE_DENIED");
+        }
+        scopes = ["tasks:read"];
+        assert.equal((await get("period=day")).statusCode, 403);
+        scopes = ["admin"];
+        const history = await query("2026-08-18");
+        assert.deepEqual(history.reconciliation.affected_tasks.map(item => item.canvas_id), [canvasId]);
+        assert.deepEqual(history.reconciliation.prior, { unknown: 0, not_reported: 0 });
       });
     } finally {
       await sql`DELETE FROM findings WHERE project_id = ${projectId}`;

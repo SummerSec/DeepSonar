@@ -147,6 +147,8 @@ FR-CRED-003 / NFR-OBS-001 复用 `GET /dashboard/usage` 的项目权限、画布
 
 #1825 的 `series` 按观测日返回三种结算状态的笔数。`reconciliation` 包含本期已结算零用量笔数、未确认涉及的去重 Job 和任务数、按项目与任务归组的 `affected_tasks` 及期前仍未确认的 `prior`。两组使用同一项目和画布范围，取同一只读快照。期前数量不计入本期占比。
 
+仅有 `projects:read` 时，`task_details_visible=false`，`tasks` 和 `reconciliation.affected_tasks` 均为空数组。另有 `tasks:read` 才提供本期任务明细，并允许传 `canvas_id` 查询单个任务及其 `task_context_trend`。期前只返回笔数，调整时间窗后可按同一授权查询对应账期。
+
 ### 人工等待恢复、效果结清与运维接口
 
 #### 历史 failed 新 Job 与预算归属

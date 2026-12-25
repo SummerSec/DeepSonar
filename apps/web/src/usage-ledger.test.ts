@@ -28,17 +28,24 @@ test("#1825 本期占比只用本期请求作分母，历史存量、零用量�
     unconfirmed_tasks: 136, affected_tasks: [entry, { ...entry, canvas_id: null, title: "未绑定任务" }],
   };
   const html = renderToStaticMarkup(createElement(MemoryRouter, {}, createElement(UsageReconciliation, {
-    totals: { requests: 103_492, settled: 102_253, unknown: 211, not_reported: 1028 }, reconciliation,
+    totals: { requests: 103_492, settled: 102_253, unknown: 211, not_reported: 1028 }, reconciliation, taskDetailsVisible: true,
   })));
   assert.match(html, /本期未确认 1239 笔（1.20%）/);
   assert.match(html, /已确认零用量 1 笔/);
   assert.match(html, /期前仍未确认 10 笔/);
+  assert.match(html, /期前只计笔数，调整时间范围可查看对应任务/);
   assert.match(html, /308 个 Job/);
   assert.match(html, /136 个任务/);
   assert.match(html, /2026-08-19/);
   assert.match(html, /href="\/projects\/project\/tasks\/task"/);
   assert.match(html, /未绑定任务/);
   assert.doesNotMatch(html, /tasks\/null/);
+  const summary = renderToStaticMarkup(createElement(UsageReconciliation, {
+    totals: { requests: 1, settled: 0, unknown: 1, not_reported: 0 }, reconciliation, taskDetailsVisible: false,
+  }));
+  assert.match(summary, /仅可查看汇总/);
+  assert.match(summary, /本期未确认 1 笔/);
+  assert.doesNotMatch(summary, /<details|href=|示例任务|查看对应任务/);
 });
 
 test("Job ledger renders memory cost and unknown usage separately from main cost", () => {

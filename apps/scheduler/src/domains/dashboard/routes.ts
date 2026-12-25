@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
+import { actorHasScope } from "../../auth.js";
 import { sql } from "../../db.js";
 import { projectScopeAllows } from "../../project-scope.js";
 import { loadDashboardOps } from "./ops.js";
@@ -44,7 +45,16 @@ export function registerDashboardRoutes(app: FastifyInstance): void {
   app.get("/dashboard/ops", async (req) =>
     loadDashboardOps(req.actor?.projectId ?? null));
 
-  app.get("/dashboard/usage", async (req, reply) => {
+  app.get("/dashboard/usage", {
+    // 在项目归属检查查询画布之前拒绝无权读取任务的请求。
+    preValidation: async (req, reply) => {
+      const { canvas_id } = req.query as { canvas_id?: string };
+      if (!req.actor || !actorHasScope(req.actor, "projects:read")
+        || (canvas_id !== undefined && !actorHasScope(req.actor, "tasks:read"))) {
+        return reply.code(403).send({ error: "无权查看该范围的用量账本", error_code: "USAGE_SCOPE_DENIED" });
+      }
+    },
+  }, async (req, reply) => {
     const query = (req.query ?? {}) as {
       period?: string;
       from?: string;
@@ -62,6 +72,7 @@ export function registerDashboardRoutes(app: FastifyInstance): void {
     }
     return loadDashboardUsage({
       window,
+      canReadTasks: !!req.actor && actorHasScope(req.actor, "tasks:read"),
       projectId: actorProjectId ?? query.project_id ?? null,
       canvasId: query.canvas_id ?? null,
     });

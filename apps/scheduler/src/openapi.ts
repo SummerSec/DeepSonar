@@ -1086,7 +1086,7 @@ const OPS: Op[] = [
     path: "/dashboard/usage",
     summary: "用量账本看板",
     description:
-      "按 observed_at 汇总 job_usage_ledger。series 和 models 含 settled、unknown、not_reported 计数。unconfirmed_models 列出未确认请求数最多的 8 项，保留零 token 项并区分 main 和 observational_memory。reconciliation 含本期已确认零用量 settled_zero、未确认涉及的去重 unconfirmed_jobs 和 unconfirmed_tasks、按项目和任务归组的 affected_tasks，以及期前至今仍未确认的 prior（unknown 和 not_reported）。period=day|week|month 按北京时间。自定义 from/to 日历日含首尾，ISO 时刻含起点不含终点，跨度最长 366 天。可选 project_id 和 canvas_id，指定画布时附加 task_context_trend。项目级 token 只看到本项目。不定价。",
+      "按 observed_at 汇总 job_usage_ledger。series 和 models 含 settled、unknown、not_reported 计数。unconfirmed_models 列出未确认请求数最多的 8 项，保留零 token 项并区分 main 和 observational_memory。reconciliation 含本期已确认零用量 settled_zero、未确认涉及的去重 unconfirmed_jobs 和 unconfirmed_tasks、按项目和任务归组的 affected_tasks。期前仍未确认的 prior 只列 unknown 和 not_reported 笔数。period=day|week|month 按北京时间。自定义 from/to 日历日含首尾，ISO 时刻含起点不含终点，跨度最长 366 天。可选 project_id，项目级 token 只看到本项目。仅 projects:read 时 task_details_visible=false，tasks 与 reconciliation.affected_tasks 为空数组。另有 tasks:read 才返回本期任务明细并允许按 canvas_id 查询，指定画布时附加 task_context_trend。不定价。",
     scope: "projects:read",
     tags: ["Dashboard"],
     query: {
@@ -1099,6 +1099,7 @@ const OPS: Op[] = [
     responses: {
       "200": { description: "用量账本聚合" },
       "400": { description: "period 不是 day/week/month/custom，或自定义时间非法、倒序、超长或缺失" },
+      "403": { description: "项目范围不匹配、缺少项目读取权限或指定画布时缺少 tasks:read" },
     },
   },
   {

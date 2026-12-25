@@ -260,6 +260,7 @@ export interface DashboardUsage {
     }>;
   };
   projects: Array<UsageTokenCounts & { id: string; name: string; jobs: number; tasks: number }>;
+  task_details_visible: boolean;
   tasks: Array<UsageTokenCounts & {
     canvas_id: string | null;
     title: string;

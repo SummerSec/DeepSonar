@@ -307,9 +307,11 @@ scanner 单测接 `pnpm ci:unit:executor-real`（gate-runtime），真实普通 
 
 账本以 `observed_at` 归期，含起点、不含结束时刻。日期筛选按北京时间包含所选首尾日。未确认占比用本期未知和未上报的请求数之和除以本期总请求数，本期无请求时不显示比例。期前仍未确认的笔数单列。查询只反映当前账本记录，不推断过去某一时刻的结算状态或版本故障率。
 
-展开受影响任务可查看项目、任务、最近观测日期、去重 Job 数和两类未确认笔数，不受模型排名上限影响。主任务和记忆后台共同统计。未绑定画布的 Job 按项目单列，不增加任务数。只有已结算且总量、输入、输出、缓存读写和调整量均为零时才计入已确认零用量。查询不定价、不重放请求、不更新账本。
+只有 `projects:read` 时可看授权项目的汇总。另有 `tasks:read` 才能查看本期任务排行、展开本期受影响任务或按画布查询。期前只提供笔数，要定位更早的任务须把时间范围调整到对应账期。切换项目或撤回可见权限后，页面清除原范围的账本并忽略旧请求的结果。
 
-[聚合单测](../apps/scheduler/src/domains/dashboard/usage.test.ts)核对合成分布与每日合计，[隔离数据库回归](../apps/scheduler/src/domains/dashboard/overview.integration.test.ts)核对相邻窗口及项目和画布范围，[界面回归](../apps/web/src/usage-ledger.test.ts)核对占比、任务链接和未绑定条目。
+本期受影响任务列出项目、任务、最近观测日期、去重 Job 数和两类未确认笔数，不受任务或模型排名上限影响。主任务和记忆后台共同统计。未绑定画布的 Job 按项目单列，不增加任务数。只有已结算且总量、输入、输出、缓存读写和调整量均为零时才计入已确认零用量。查询不定价、不重放请求、不更新账本。
+
+[聚合单测](../apps/scheduler/src/domains/dashboard/usage.test.ts)核对合成分布、每日合计和排行外任务，[隔离数据库回归](../apps/scheduler/src/domains/dashboard/overview.integration.test.ts)核对相邻窗口、项目和任务读取权限，[界面回归](../apps/web/src/usage-ledger.test.ts)核对占比、任务链接和未绑定条目，[异步回归](../apps/web/src/async-fetch-race.dom.test.tsx)核对撤权与项目切换。
 
 ## 验收范围
 
