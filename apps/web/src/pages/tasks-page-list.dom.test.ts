@@ -72,6 +72,7 @@ async function mountTasksPage(options: {
       waiting_human_tasks: [],
       latest_decision: null,
       decisions: [],
+      messages: [],
       past_rounds: [],
     }))),
     mock.method(api, "authStatus", async () => ({
@@ -721,6 +722,7 @@ test("#1747 旧书签 /tasks?view=automation 选定日期后触发项目目标�
         waiting_human_tasks: [],
         latest_decision: decision,
         decisions: [decision],
+        messages: [],
         past_rounds: [],
       };
     },

@@ -1,8 +1,11 @@
 import { File, UploadSimple, X } from "@phosphor-icons/react";
 import { Send } from "kubai-icons-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import type { ProjectGoalAutopilotResponse } from "@deepsonar/shared-types";
 import { api, type CanvasHumanMessage, type CreateCanvasHumanMessage } from "../api";
 import { createClientUuid } from "../client-uuid";
+import { goalAutopilotApi } from "./goal-autopilot/goal-autopilot-api";
+import { formatGoalReplyFeedback } from "./goal-autopilot/goal-autopilot-view-model";
 import {
   ACTIVE_ATTEMPT_JOB_STATUSES,
   formatHumanMessageSubmitFeedback,
@@ -34,9 +37,126 @@ export interface InlineJobMessageComposerProps {
   allowWakeHub?: boolean;
   /** 画布是否存在活跃 Worker 且无活跃 Hub，用于决定是否提供显式并行增派开关（默认关闭）。 */
   offerParallelDispatch?: boolean;
+  /** 无画布 goal_dispatcher 所属的目标轮次 ID，用于校验回复目标轮次。 */
+  goalRoundId?: string | null;
   /** 终态普通 Worker 无法直接注入时，提供带上下文一键转交 Hub 的快捷入口。 */
   onHandoffToHub?: () => void;
   onSent?: (message: CanvasHumanMessage) => void;
+  onGoalMessageSent?: (updated: ProjectGoalAutopilotResponse) => void;
+}
+
+const GOAL_MESSAGE_MAX_LENGTH = 4_000;
+
+function GoalDispatcherInlineComposer({
+  projectId,
+  goalRoundId,
+  onGoalMessageSent,
+}: {
+  projectId: string;
+  goalRoundId?: string | null;
+  onGoalMessageSent?: (updated: ProjectGoalAutopilotResponse) => void;
+}) {
+  const inputId = useId();
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  const [body, setBody] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{ tone: "info" | "ok" | "error"; text: string } | null>(null);
+  const submissionRef = useRef<{ id: string; body: string } | null>(null);
+
+  const trimmed = body.trim();
+  const canSubmit = Boolean(trimmed.length >= 1 && trimmed.length <= GOAL_MESSAGE_MAX_LENGTH && !busy);
+
+  const submit = async () => {
+    if (!canSubmit) return;
+    setBusy(true);
+    setFeedback({ tone: "info", text: "正在写入项目目标补充回复…" });
+    try {
+      if (!submissionRef.current || submissionRef.current.body !== trimmed) {
+        submissionRef.current = { id: createClientUuid(), body: trimmed };
+      }
+      const updated = await goalAutopilotApi.sendMessage(projectId, {
+        body: trimmed,
+        message_id: submissionRef.current.id,
+        ...(goalRoundId ? { goal_round_id: goalRoundId } : {}),
+      });
+      if (!mountedRef.current) return;
+      setBody("");
+      submissionRef.current = null;
+      setFeedback({ tone: "ok", text: formatGoalReplyFeedback(updated) });
+      onGoalMessageSent?.(updated);
+    } catch (cause) {
+      if (!mountedRef.current) return;
+      setFeedback({
+        tone: "error",
+        text: `发送失败：${cause instanceof Error ? cause.message : String(cause)}。不会自动重发，请核对状态后重试。`,
+      });
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  return (
+    <div className="ds-pi-composer" aria-label="向项目目标调度器发送补充回复">
+      <div className="ds-pi-composer-row">
+        <span className="ds-pi-prompt-sigil" aria-hidden="true">›</span>
+        <textarea
+          id={inputId}
+          aria-label="发消息给 goal_dispatcher"
+          value={body}
+          disabled={busy}
+          maxLength={GOAL_MESSAGE_MAX_LENGTH}
+          rows={2}
+          onChange={(event) => {
+            setBody(event.target.value);
+            if (feedback?.tone === "ok") setFeedback(null);
+          }}
+          onKeyDown={(event) => {
+            if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+              event.preventDefault();
+              void submit();
+            }
+          }}
+          placeholder="向项目目标调度器补充说明或下一步指引（⌘/Ctrl + Enter 发送，将触发新一轮评估）…"
+          className="ds-pi-composer-input"
+        />
+        <div className="ds-pi-composer-actions">
+          <ActionButton
+            variant="primary"
+            size="xs"
+            busy={busy}
+            busyLabel="发送中…"
+            disabled={!canSubmit}
+            onClick={() => void submit()}
+            icon={<Send size={13} trigger="auto" />}
+            className="ds-pi-composer-send"
+          >
+            发送
+          </ActionButton>
+        </div>
+      </div>
+
+      <div className="ds-pi-composer-meta">
+        <span>目标：项目目标调度器（goal_dispatcher）· 写入当前目标轮次并唤醒新评估</span>
+        <span className={trimmed.length > GOAL_MESSAGE_MAX_LENGTH ? "text-red-400" : ""}>
+          {body.length}/{GOAL_MESSAGE_MAX_LENGTH}
+        </span>
+      </div>
+
+      {feedback && (
+        <div
+          role={feedback.tone === "error" ? "alert" : "status"}
+          className={`ds-pi-composer-feedback is-${feedback.tone}`}
+        >
+          {feedback.text}
+        </div>
+      )}
+    </div>
+  );
 }
 
 /**
@@ -56,8 +176,10 @@ export function InlineJobMessageComposer({
   targetLabel,
   allowWakeHub = false,
   offerParallelDispatch = false,
+  goalRoundId,
   onHandoffToHub,
   onSent,
+  onGoalMessageSent,
 }: InlineJobMessageComposerProps) {
   const inputId = useId();
   const fileRef = useRef<HTMLInputElement>(null);
@@ -210,6 +332,16 @@ export function InlineJobMessageComposer({
       if (mountedRef.current) setBusy(false);
     }
   };
+
+  if (!canvasId && jobType === "goal_dispatcher" && projectId) {
+    return (
+      <GoalDispatcherInlineComposer
+        projectId={projectId}
+        goalRoundId={goalRoundId}
+        onGoalMessageSent={onGoalMessageSent}
+      />
+    );
+  }
 
   if (!canvasId || !projectId) return null;
 

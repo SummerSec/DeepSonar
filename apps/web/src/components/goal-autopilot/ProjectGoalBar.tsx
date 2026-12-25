@@ -11,6 +11,7 @@ import {
   ChevronDown,
   CircleCheck,
   History,
+  MessagesSquare,
   Pause,
   Pencil,
   Play,
@@ -23,10 +24,12 @@ import {
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import type { ProjectGoalAutopilotResponse } from "@deepsonar/shared-types";
 import { DEFAULT_MAX_DISPATCH_PER_WAKE } from "@deepsonar/shared-types";
+import { createClientUuid } from "../../client-uuid";
 import { goalAutopilotApi } from "./goal-autopilot-api";
 import {
   errorMessage,
   findUnrecordedTerminalJob,
+  formatGoalReplyFeedback,
   formatInFlightElapsed,
   isAccessDeniedError,
   MODE_BADGE,
@@ -34,6 +37,7 @@ import {
 } from "./goal-autopilot-view-model";
 import {
   GoalDecisionHistoryPanel,
+  GoalReplyComposer,
   GoalStatusStrips,
   TaskCountStepper,
 } from "./ProjectGoalBarPanels";
@@ -73,6 +77,11 @@ export function ProjectGoalBar({
   const [editorText, setEditorText] = useState("");
   const [editorTaskCount, setEditorTaskCount] = useState<number>(DEFAULT_MAX_DISPATCH_PER_WAKE);
   const [editorInitialTaskCount, setEditorInitialTaskCount] = useState<number>(DEFAULT_MAX_DISPATCH_PER_WAKE);
+
+  // Inline reply state for goal_dispatcher (isolated from background polling)
+  const [replyOpen, setReplyOpen] = useState(false);
+  const [replyDraft, setReplyDraft] = useState("");
+  const replySubmissionRef = useRef<{ id: string; body: string } | null>(null);
 
   const [historyOpen, setHistoryOpen] = useState(false);
   const [inspectJobId, setInspectJobId] = useState<string | null>(null);
@@ -187,6 +196,9 @@ export function ProjectGoalBar({
     setError(null);
     setAccessDenied(false);
     setEditorMode("closed");
+    setReplyOpen(false);
+    setReplyDraft("");
+    replySubmissionRef.current = null;
     setHistoryOpen(false);
     setInspectJobId(null);
     setUnsetDraft("");
@@ -224,6 +236,7 @@ export function ProjectGoalBar({
   const openEditGoal = () => {
     if (!data?.current_round) return;
     setEditorMode("edit");
+    setReplyOpen(false);
     setEditorText(data.current_round.goal_text);
     setEditorTaskCount(data.current_round.max_dispatch_per_wake);
     setEditorInitialTaskCount(data.current_round.max_dispatch_per_wake);
@@ -233,11 +246,18 @@ export function ProjectGoalBar({
 
   const openNewRound = () => {
     setEditorMode("new_round");
+    setReplyOpen(false);
     setEditorText("");
     setEditorTaskCount(DEFAULT_MAX_DISPATCH_PER_WAKE);
     setEditorInitialTaskCount(DEFAULT_MAX_DISPATCH_PER_WAKE);
     setActionError(null);
     setFeedback(null);
+  };
+
+  const toggleReplyPanel = () => {
+    setEditorMode("closed");
+    setReplyOpen((open) => !open);
+    setActionError(null);
   };
 
   const handleSubmitUnset = async (event?: React.FormEvent) => {
@@ -317,6 +337,34 @@ export function ProjectGoalBar({
     }
   };
 
+  const handleSubmitReply = async (event?: React.FormEvent) => {
+    event?.preventDefault();
+    const text = replyDraft.trim();
+    if (!text || submitting || !projectActive || !data?.current_round) return;
+    setSubmitting(true);
+    setActionError(null);
+    setFeedback(null);
+    try {
+      if (!replySubmissionRef.current || replySubmissionRef.current.body !== text) {
+        replySubmissionRef.current = { id: createClientUuid(), body: text };
+      }
+      const updated = await goalAutopilotApi.sendMessage(projectId, {
+        body: text,
+        message_id: replySubmissionRef.current.id,
+        goal_round_id: data.current_round.id,
+      });
+      applyUpdatedResponse(updated);
+      setReplyDraft("");
+      replySubmissionRef.current = null;
+      setReplyOpen(false);
+      setFeedback(formatGoalReplyFeedback(updated));
+    } catch (err) {
+      setActionError(errorMessage(err, "发送补充回复失败"));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   if (loading && !data) {
     return (
       <section className="ds-goal-surface ds-goal-skeleton" aria-label="正在加载项目目标">
@@ -358,7 +406,13 @@ export function ProjectGoalBar({
   const round = data.current_round;
   const badge = MODE_BADGE[mode];
   const badgeLabel = mode === "active" && isEvaluating ? "评估补位中" : badge.label;
-  const historyCount = data.decisions.length + data.past_rounds.length;
+  const historyCount = data.decisions.length + data.past_rounds.length + (data.messages?.length ?? 0);
+  const showInlineWaitingReply = Boolean(
+    mode === "waiting_human"
+    && data.waiting_human_tasks.length === 0
+    && projectActive
+    && editorMode === "closed",
+  );
   const currentRoundLatestDecision = data.latest_decision && (!round || data.latest_decision.goal_round_id === round.id)
     ? data.latest_decision
     : null;
@@ -477,6 +531,18 @@ export function ProjectGoalBar({
                   )
                 ) : (
                   <>
+                    {projectActive && !showInlineWaitingReply && (
+                      <button
+                        type="button"
+                        className="ds-goal-btn"
+                        aria-expanded={replyOpen}
+                        disabled={submitting}
+                        onClick={toggleReplyPanel}
+                      >
+                        <MessagesSquare size={13} trigger="auto" />
+                        发消息
+                      </button>
+                    )}
                     {projectActive && (
                       <button
                         type="button"
@@ -602,6 +668,22 @@ export function ProjectGoalBar({
               </form>
             )}
 
+            {replyOpen && !showInlineWaitingReply && editorMode === "closed" && projectActive && mode !== "achieved" && (
+              <GoalReplyComposer
+                value={replyDraft}
+                submitting={submitting}
+                inline={false}
+                paused={mode === "paused"}
+                inFlight={isEvaluating}
+                onChange={setReplyDraft}
+                onSubmit={(event) => void handleSubmitReply(event)}
+                onCancel={() => {
+                  setReplyOpen(false);
+                  setActionError(null);
+                }}
+              />
+            )}
+
             <div className="ds-goal-meta-row">
               <span>槽位 {data.slots.occupied_slots}/{data.slots.project_limit}</span>
               <span aria-hidden="true">·</span>
@@ -641,10 +723,20 @@ export function ProjectGoalBar({
               showLatestDecisionStrip={showLatestDecisionStrip}
               showIdleWaitingHint={showIdleWaitingHint}
               showWaitingHumanDecisionButton={showWaitingHumanDecisionButton}
+              showInlineWaitingReply={showInlineWaitingReply}
+              replyOpen={replyOpen}
+              replyDraft={replyDraft}
               canRecheckNow={canRecheckNow}
               submitting={submitting}
               onInspectJob={setInspectJobId}
               onRecheck={() => void handleStateAction("recheck")}
+              onOpenReply={() => {
+                setEditorMode("closed");
+                setReplyOpen(true);
+                setActionError(null);
+              }}
+              onReplyDraftChange={setReplyDraft}
+              onReplySubmit={(event) => void handleSubmitReply(event)}
             />
           </>
         )}

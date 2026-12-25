@@ -58,6 +58,7 @@ async function setup(context: TestContext, projects: Project[] = [], task: Canva
     waiting_human_tasks: [],
     latest_decision: null,
     decisions: [],
+    messages: [],
     past_rounds: [],
   }));
   context.mock.method(api, "authStatus", async () => ({ auth_required: true, has_users: true, bootstrap_available: false, default_admin_credentials_active: false, session_ttl_days: 1 }));

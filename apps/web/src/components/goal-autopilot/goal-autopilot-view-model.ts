@@ -3,6 +3,7 @@ import type {
   AutodispatchTriggerSignal,
   InFlightDecisionJobStatus,
   ProjectAutodispatchDecisionItem,
+  ProjectGoalAutopilotResponse,
   ProjectGoalDispatchedTaskRef,
   ProjectGoalInFlightDecisionJob,
   ProjectGoalRecentDecisionJob,
@@ -188,4 +189,17 @@ export function errorMessage(err: unknown, fallback: string): string {
 
 export function clampTaskCount(value: number): number {
   return Math.max(MIN_MAX_DISPATCH_PER_WAKE, Math.min(MAX_MAX_DISPATCH_PER_WAKE, Math.trunc(value)));
+}
+
+export function formatGoalReplyFeedback(updated: ProjectGoalAutopilotResponse): string {
+  if (updated.ui_mode === "paused") {
+    return "已保存补充回复；自动推进当前已暂停，恢复后将纳入评估。";
+  }
+  if (updated.in_flight_decision_job) {
+    return "已保存补充回复；当前评估结束后将按最新内容重新评估。";
+  }
+  if (updated.slots.free_slots <= 0) {
+    return "已保存补充回复；并发槽位空出后将自动纳入评估。";
+  }
+  return "已发送补充回复，已触发新一轮评估。";
 }

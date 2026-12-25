@@ -4,6 +4,7 @@
  */
 
 import type {
+  CreateProjectGoalMessageBody,
   CreateProjectGoalRoundBody,
   PatchProjectGoalStateBody,
   ProjectGoalAutopilotResponse,
@@ -68,6 +69,16 @@ export const goalAutopilotApi = {
     return requestGoalApi(`/projects/${encodeURIComponent(projectId)}/goal-autopilot/state`, {
       method: "PATCH",
       body: { action },
+    });
+  },
+
+  sendMessage(
+    projectId: string,
+    body: CreateProjectGoalMessageBody,
+  ): Promise<ProjectGoalAutopilotResponse> {
+    return requestGoalApi(`/projects/${encodeURIComponent(projectId)}/goal-autopilot/messages`, {
+      method: "POST",
+      body,
     });
   },
 };

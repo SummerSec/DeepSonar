@@ -63,6 +63,7 @@ function makeResponse(overrides: Partial<ProjectGoalAutopilotResponse> = {}): Pr
     waiting_human_tasks: [],
     latest_decision: null,
     decisions: [],
+    messages: [],
     past_rounds: [],
     ...overrides,
   };
@@ -834,6 +835,201 @@ test("项目目标条：单轮询串行调度使慢响应（>2.5s）不被自取
     });
     assert.match(env.container.textContent ?? "", /设定目标并开启/);
     assert.equal(dispatchedCalls, 1);
+  } finally {
+    for (const m of mocks.reverse()) m.mock.restore();
+    await env.cleanup();
+  }
+});
+
+test("goal_dispatcher 请求人工输入时可在项目目标条直接回复、重评并保留失败草稿与幂等重提，且 JobDetailPanel 展示目标回复框", async () => {
+  const env = await setupDom();
+  const ROUND_ID = "22222222-2222-4222-8222-222222222222";
+  const JOB_SLEPT_ID = "77777777-7777-4777-8777-777777777709";
+  const sleptDecision = makeDecision({
+    id: "88888888-8888-4888-8888-888888888809",
+    outcome: "slept",
+    reason_code: "insufficient_inputs",
+    reason_detail: "缺少测试账号凭据引用，请补充后再继续。",
+    decision_job_id: JOB_SLEPT_ID,
+    decision_job_status: "succeeded",
+  });
+  let currentData = makeResponse({
+    ui_mode: "waiting_human",
+    current_round: makeRound({
+      id: ROUND_ID,
+      sleep_reason_code: "insufficient_inputs",
+      sleep_reason_detail: "缺少测试账号凭据引用，请补充后再继续。",
+    }),
+    waiting_human_tasks: [],
+    latest_decision: sleptDecision,
+    decisions: [sleptDecision],
+    messages: [],
+  });
+
+  const sentPayloads: Array<{ projectId: string; body: Record<string, unknown> }> = [];
+  const stateActions: string[] = [];
+  let failNextSend = true;
+
+  const mocks = [
+    mock.method(goalAutopilotApi, "get", async () => currentData),
+    mock.method(goalAutopilotApi, "updateState", async (_pid: string, action: "pause" | "resume" | "recheck") => {
+      stateActions.push(action);
+      return currentData;
+    }),
+    mock.method(goalAutopilotApi, "sendMessage", async (pid: string, body: Record<string, unknown>) => {
+      sentPayloads.push({ projectId: pid, body });
+      if (failNextSend) {
+        failNextSend = false;
+        throw new Error("网络暂时不可用");
+      }
+      const nextMsg = {
+        id: String(body.message_id ?? "99999999-9999-4999-8999-999999999999"),
+        project_id: pid,
+        goal_round_id: ROUND_ID,
+        goal_revision: 1,
+        body: String(body.body ?? ""),
+        sent_by: "tester",
+        created_at: "2026-12-25T12:00:00.000Z",
+      };
+      currentData = makeResponse({
+        ui_mode: "active",
+        current_round: makeRound({ id: ROUND_ID, sleep_reason_code: null, sleep_reason_detail: null }),
+        waiting_human_tasks: [],
+        latest_decision: sleptDecision,
+        decisions: [sleptDecision],
+        messages: [nextMsg, ...currentData.messages],
+      });
+      return currentData;
+    }),
+    mock.method(api, "credentials", async () => []),
+    mock.method(api, "authMe", async () => ({ scopes: ["tasks:read", "tasks:write"], role: "member", username: "tester" }) as never),
+    mock.method(api, "job", async (id: string) => ({
+      job: {
+        id,
+        project_id: PROJECT_ID,
+        canvas_id: null,
+        type: "goal_dispatcher",
+        status: "succeeded",
+        error: null,
+        payload_json: {
+          goal_round_id: ROUND_ID,
+          goal_round_number: 1,
+          goal_revision: 1,
+          goal_text: "完成认证与支付模块静态和动态安全审计",
+          trigger_signal: "project_idle",
+          allowed_dispatch_count: 1,
+        },
+        agent_snapshot_json: { agent_cli: "pi", model: "gpt-5.4", name: "goal_dispatcher" },
+        started_at: "2026-12-25T11:59:00.000Z",
+        finished_at: "2026-12-25T11:59:20.000Z",
+        created_at: "2026-12-25T11:58:58.000Z",
+      },
+      events: [],
+      findings: [],
+      attempts: [],
+      effects: [],
+      broadcasts: [],
+      usage: [],
+      dispatched_prompt: null,
+      context_diagnostics: null,
+      human_request: null,
+      human_continuation: null,
+      device_binding: null,
+      process_diagnostics: [],
+      gateway_stream_diagnostic: null,
+      missing_modules: [],
+    }) as never),
+    mock.method(api, "jobEvidence", async () => ({ manifest: { synthetic: false, files: [] } }) as never),
+    mock.method(api, "jobStreamPage", async () => ({ items: [], next_cursor: null, has_more: false }) as never),
+    mock.method(api, "jobEventsPage", async () => ({ items: [], next_cursor: null, has_more: false }) as never),
+    mock.method(api, "jobSession", async () => { throw new Error("404 not found"); }),
+  ];
+
+  try {
+    await act(async () => {
+      env.root.render(
+        createElement(
+          MemoryRouter,
+          null,
+          createElement(
+            ConfirmDialogProvider,
+            null,
+            createElement(ProjectGoalBar, { projectId: PROJECT_ID, projectActive: true }),
+          ),
+        ),
+      );
+    });
+
+    // 1. waiting_human 且 0 个待人工画布时：首屏直接展示补充回复框与「立即重评」按钮
+    const recheckBtn = [...env.container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((b) => b.textContent?.includes("立即重评"));
+    assert.ok(recheckBtn, "waiting_human 态必须提供立即重评按钮");
+    await act(async () => { recheckBtn.click(); });
+    assert.deepEqual(stateActions, ["recheck"]);
+
+    const replyTextarea = env.container.querySelector<HTMLTextAreaElement>('textarea[aria-label="向目标调度器发送补充回复"]');
+    assert.ok(replyTextarea, "waiting_human 无任务阻塞时应直接展示内联回复框");
+    await act(async () => {
+      env.setInputValue(replyTextarea, "已配置测试凭据 ref-staging-01，请继续。");
+    });
+
+    // 后台轮询刷新不得清空正在输入的回复草稿
+    await act(async () => {
+      for (const cb of [...env.polls.values()]) cb();
+    });
+    assert.equal(replyTextarea.value, "已配置测试凭据 ref-staging-01，请继续。");
+
+    // 2. 首次发送失败保留草稿并展示错误；立即重试复用相同 message_id 保证幂等
+    const submitBtn = [...env.container.querySelectorAll<HTMLButtonElement>("button[type='submit']")]
+      .find((b) => b.textContent?.includes("发送并重评"));
+    assert.ok(submitBtn);
+    await act(async () => { submitBtn.click(); });
+    assert.match(env.container.textContent ?? "", /网络暂时不可用/);
+    assert.equal(replyTextarea.value, "已配置测试凭据 ref-staging-01，请继续。", "发送失败必须保留用户输入");
+
+    await act(async () => { submitBtn.click(); });
+    assert.equal(sentPayloads.length, 2);
+    assert.equal(
+      sentPayloads[0]!.body.message_id,
+      sentPayloads[1]!.body.message_id,
+      "失败后重试相同正文必须复用同一 message_id",
+    );
+    assert.equal(sentPayloads[1]!.body.goal_round_id, ROUND_ID);
+    assert.match(env.container.textContent ?? "", /已发送补充回复，已触发新一轮评估/);
+
+    // 3. 展开记录抽屉可见「本轮补充回复」历史，且在 active 态点击「发消息」可随时打开回复框
+    const historyBtn = [...env.container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((b) => b.textContent?.includes("记录"));
+    assert.ok(historyBtn);
+    await act(async () => { historyBtn.click(); });
+    assert.match(env.container.textContent ?? "", /本轮补充回复/);
+    assert.match(env.container.textContent ?? "", /ref-staging-01/);
+
+    const openMsgBtn = [...env.container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((b) => b.textContent?.includes("发消息"));
+    assert.ok(openMsgBtn, "active 态应提供发消息入口");
+    await act(async () => { openMsgBtn.click(); });
+    assert.ok(env.container.querySelector('textarea[aria-label="向目标调度器发送补充回复"]'));
+
+    // 4. 打开无画布 goal_dispatcher 的运行详情抽屉：结果页内同样展示目标调度器回复框并提交
+    const inspectBtn = [...env.container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((b) => b.textContent?.includes("查看执行详情"));
+    assert.ok(inspectBtn);
+    await act(async () => { inspectBtn.click(); await Promise.resolve(); });
+    for (let i = 0; i < 8; i += 1) {
+      if (env.dom.window.document.querySelector('textarea[aria-label="发消息给 goal_dispatcher"]')) break;
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 15)); });
+    }
+    const detailComposer = env.dom.window.document.querySelector<HTMLTextAreaElement>('textarea[aria-label="发消息给 goal_dispatcher"]');
+    assert.ok(detailComposer, "无画布 goal_dispatcher 运行详情必须展示目标补充回复框");
+    await act(async () => { env.setInputValue(detailComposer, "优先审计支付回调接口。"); });
+    const detailSendBtn = [...env.dom.window.document.querySelectorAll<HTMLButtonElement>('[aria-label="向项目目标调度器发送补充回复"] button')]
+      .find((b) => b.textContent?.includes("发送"));
+    assert.ok(detailSendBtn);
+    await act(async () => { detailSendBtn.click(); });
+    assert.equal(sentPayloads.length, 3);
+    assert.equal(sentPayloads[2]!.body.body, "优先审计支付回调接口。");
+    assert.equal(sentPayloads[2]!.body.goal_round_id, ROUND_ID);
   } finally {
     for (const m of mocks.reverse()) m.mock.restore();
     await env.cleanup();
