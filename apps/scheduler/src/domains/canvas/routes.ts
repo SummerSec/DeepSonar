@@ -22,7 +22,7 @@ import { parseCanvasBroadcastLimit } from "./broadcast-contract.js";
 import { createHumanMessage, HumanInterventionError, ignoreHumanIntervention, listHumanMessages } from "./human-messages.js";
 import { registerCanvasFactRoutes } from "./facts.js";
 import { registerCanvasCoverageRoutes } from "../coverage-frontier/routes.js";
-import { projectHasRunningJob, projectTaskExecution } from "../../task-execution-control.js";
+import { latestFinishedJobJoin, projectHasRunningJob, projectTaskExecution } from "../../task-execution-control.js";
 
 const ACTIVE_JOB_STATUSES = new Set(["pending", "claimed", "provisioning", "running", "waiting_human"]);
 
@@ -100,29 +100,22 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         (SELECT n.status FROM canvas_nodes n
          WHERE n.canvas_id = c.id AND n.node_type = 'report'
          ORDER BY n.updated_at DESC LIMIT 1) AS report_status,
-        (SELECT j.status FROM jobs j
-         WHERE j.canvas_id = c.id
-           AND j.status NOT IN ('pending','claimed','provisioning','running','waiting_human')
-         ORDER BY
-           COALESCE(j.finished_at, j.created_at) DESC,
-           CASE j.status WHEN 'orphan' THEN 0 WHEN 'failed' THEN 1 WHEN 'timeout' THEN 2 WHEN 'cancelled' THEN 3 ELSE 4 END ASC,
-           j.created_at DESC,
-           j.id DESC
-         LIMIT 1) AS last_terminal_job_status,
         (SELECT COUNT(*)::int FROM canvas_nodes n WHERE n.canvas_id = c.id AND n.node_type = 'finding') AS finding_count,
         (SELECT COUNT(*)::int FROM canvas_nodes n WHERE n.canvas_id = c.id AND n.node_type = 'finding' AND n.status = 'confirmed') AS confirmed_count,
-        lj.last_job_id, lj.last_job_status, lj.last_job_priority, lj.last_job_at
+        lj.last_job_id, lj.last_job_status, lj.last_job_priority, lj.last_job_at,
+        finished.last_terminal_job_id, finished.last_terminal_job_status
       FROM canvases c
+      ${latestFinishedJobJoin(sql)}
       LEFT JOIN LATERAL (
         SELECT j.id AS last_job_id, j.status AS last_job_status,
                j.priority AS last_job_priority, j.created_at AS last_job_at
-        FROM jobs j WHERE j.canvas_id = c.id ORDER BY j.created_at DESC LIMIT 1
+        FROM jobs j WHERE j.canvas_id = c.id ORDER BY j.created_at DESC, j.id DESC LIMIT 1
       ) lj ON true
       WHERE c.project_id = ${id}
         AND (${statusFilter}::text IS NULL OR c.status = ${statusFilter})
         ${range ? sql`AND c.created_at >= ${range.from}::timestamptz AND c.created_at < ${range.before}::timestamptz` : sql``}
         ${historyFilter}
-      ORDER BY c.created_at DESC`;
+      ORDER BY c.created_at DESC, c.id DESC`;
     return rows.map((row) => projectTaskExecution(row as Record<string, unknown>));
   });
 
@@ -135,6 +128,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
     // pending and waiting_human Jobs) is gone.
     const [canvas] = await sql`
       SELECT c.*,
+        finished.last_terminal_job_id, finished.last_terminal_job_status,
         (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id) AS job_count,
         (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
            AND j.status IN ('pending','claimed','provisioning','running','waiting_human')) AS active_count,
@@ -157,17 +151,8 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
          ORDER BY n.updated_at DESC LIMIT 1) AS root_status,
         (SELECT n.status FROM canvas_nodes n
          WHERE n.canvas_id = c.id AND n.node_type = 'report'
-         ORDER BY n.updated_at DESC LIMIT 1) AS report_status,
-        (SELECT j.status FROM jobs j
-         WHERE j.canvas_id = c.id
-           AND j.status NOT IN ('pending','claimed','provisioning','running','waiting_human')
-         ORDER BY
-           COALESCE(j.finished_at, j.created_at) DESC,
-           CASE j.status WHEN 'orphan' THEN 0 WHEN 'failed' THEN 1 WHEN 'timeout' THEN 2 WHEN 'cancelled' THEN 3 ELSE 4 END ASC,
-           j.created_at DESC,
-           j.id DESC
-         LIMIT 1) AS last_terminal_job_status
-      FROM canvases c WHERE c.id = ${id}`;
+         ORDER BY n.updated_at DESC LIMIT 1) AS report_status
+      FROM canvases c ${latestFinishedJobJoin(sql)} WHERE c.id = ${id}`;
     if (!canvas) return reply.code(404).send({ error: "canvas not found" });
     const [nodes, edges] = await Promise.all([
       sql`
@@ -198,6 +183,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         SELECT c.id, c.title, c.target_json,
         c.project_id, c.created_at, c.status, c.archived_at,
           c.change_revision, c.change_floor_revision,
+          finished.last_terminal_job_id, finished.last_terminal_job_status,
           (SELECT n.status FROM canvas_nodes n
            WHERE n.canvas_id = c.id AND n.node_type = 'root'
            ORDER BY n.updated_at DESC LIMIT 1) AS root_status,
@@ -218,17 +204,8 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
           (SELECT MIN(j.started_at) FROM jobs j WHERE j.canvas_id = c.id) AS started_at,
           (SELECT CASE
              WHEN COUNT(*) FILTER (WHERE j.status IN ('pending','claimed','provisioning','running','waiting_human')) = 0
-             THEN MAX(j.finished_at) ELSE NULL END FROM jobs j WHERE j.canvas_id = c.id) AS ended_at,
-          (SELECT j.status FROM jobs j
-           WHERE j.canvas_id = c.id
-             AND j.status NOT IN ('pending','claimed','provisioning','running','waiting_human')
-           ORDER BY
-             COALESCE(j.finished_at, j.created_at) DESC,
-             CASE j.status WHEN 'orphan' THEN 0 WHEN 'failed' THEN 1 WHEN 'timeout' THEN 2 WHEN 'cancelled' THEN 3 ELSE 4 END ASC,
-             j.created_at DESC,
-             j.id DESC
-           LIMIT 1) AS last_terminal_job_status
-        FROM canvases c WHERE c.id = ${id} FOR SHARE`;
+             THEN MAX(j.finished_at) ELSE NULL END FROM jobs j WHERE j.canvas_id = c.id) AS ended_at
+        FROM canvases c ${latestFinishedJobJoin(tx)} WHERE c.id = ${id} FOR SHARE OF c`;
       if (!canvas) return null;
       const [nodes, edges] = await Promise.all([
         tx`
@@ -494,43 +471,35 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
       const result = await sql.begin(async (txRaw) => {
         const tx = asSqlExecutor(txRaw);
         const [canvas] = await tx`
-          SELECT id, target_json, change_revision, change_floor_revision,
-            (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = canvases.id) AS job_count,
-            (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = canvases.id
+          SELECT c.id, c.target_json, c.change_revision, c.change_floor_revision,
+            finished.last_terminal_job_id, finished.last_terminal_job_status,
+            (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id) AS job_count,
+            (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
                AND j.status IN ('pending','claimed','provisioning','running','waiting_human')) AS active_count,
-            (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = canvases.id
+            (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
                AND j.status IN ('claimed','provisioning','running','waiting_human')) AS execution_active_count,
-            (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = canvases.id
+            (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
                AND j.status = 'pending') AS pending_count,
             EXISTS (
               SELECT 1 FROM jobs j
-              WHERE j.canvas_id = canvases.id AND j.status = 'running'
+              WHERE j.canvas_id = c.id AND j.status = 'running'
             ) AS has_running_job,
-            (SELECT MIN(j.started_at) FROM jobs j WHERE j.canvas_id = canvases.id) AS started_at,
+            (SELECT MIN(j.started_at) FROM jobs j WHERE j.canvas_id = c.id) AS started_at,
             (SELECT CASE
                WHEN COUNT(*) FILTER (WHERE j.status IN ('pending','claimed','provisioning','running','waiting_human')) = 0
-               THEN MAX(j.finished_at) ELSE NULL END FROM jobs j WHERE j.canvas_id = canvases.id) AS ended_at,
+               THEN MAX(j.finished_at) ELSE NULL END FROM jobs j WHERE j.canvas_id = c.id) AS ended_at,
             (SELECT n.status FROM canvas_nodes n
-             WHERE n.canvas_id = canvases.id AND n.node_type = 'root'
+             WHERE n.canvas_id = c.id AND n.node_type = 'root'
              ORDER BY n.updated_at DESC LIMIT 1) AS root_status,
             (SELECT n.status FROM canvas_nodes n
-             WHERE n.canvas_id = canvases.id AND n.node_type = 'report'
+             WHERE n.canvas_id = c.id AND n.node_type = 'report'
              ORDER BY n.updated_at DESC LIMIT 1) AS report_status,
-            (SELECT j.status FROM jobs j
-             WHERE j.canvas_id = canvases.id
-               AND j.status NOT IN ('pending','claimed','provisioning','running','waiting_human')
-             ORDER BY
-               COALESCE(j.finished_at, j.created_at) DESC,
-               CASE j.status WHEN 'orphan' THEN 0 WHEN 'failed' THEN 1 WHEN 'timeout' THEN 2 WHEN 'cancelled' THEN 3 ELSE 4 END ASC,
-               j.created_at DESC,
-               j.id DESC
-             LIMIT 1) AS last_terminal_job_status,
             EXISTS (
               SELECT 1 FROM jobs j
-              WHERE j.canvas_id = canvases.id
+              WHERE j.canvas_id = c.id
                 AND j.status IN ('pending','claimed','provisioning','running','waiting_human')
             ) AS live
-          FROM canvases WHERE id = ${id} FOR SHARE`;
+          FROM canvases c ${latestFinishedJobJoin(tx)} WHERE c.id = ${id} FOR SHARE OF c`;
         if (!canvas) return null;
         const upper = BigInt(String(canvas.change_revision ?? 0));
         const floor = BigInt(String(canvas.change_floor_revision ?? 0));
@@ -564,7 +533,8 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
           ended_at: canvas.ended_at,
           root_status: canvas.root_status,
           report_status: canvas.report_status,
-          last_terminal_job_status: (canvas.last_terminal_job_status as string | null) ?? null,
+          last_terminal_job_id: canvas.last_terminal_job_id,
+          last_terminal_job_status: canvas.last_terminal_job_status,
           delta: buildCanvasDelta(id, since, upper, floor, rows as never),
         };
       });
@@ -593,6 +563,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         ended_at: result.ended_at,
         root_status: result.root_status,
         report_status: result.report_status,
+        last_terminal_job_id: result.last_terminal_job_id,
         last_terminal_job_status: result.last_terminal_job_status,
       };
     } catch (error) {

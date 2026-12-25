@@ -192,18 +192,3 @@ test("#1761 canvas list/detail/summary/delta SQL projections compute has_running
   );
   assert.equal(matches?.length, 4, "list/detail/summary/delta 四处画布只读查询均须严格按 status='running' 投影 has_running_job");
 });
-
-test("#1821 canvas list/detail/summary/delta and dashboard SQL projections compute last_terminal_job_status deterministically", () => {
-  const pattern =
-    /\(SELECT j\.status FROM jobs j\s+WHERE j\.canvas_id = (?:c|canvases)\.id\s+AND j\.status NOT IN \('pending','claimed','provisioning','running','waiting_human'\)\s+ORDER BY\s+COALESCE\(j\.finished_at, j\.created_at\) DESC,\s+CASE j\.status WHEN 'orphan' THEN 0 WHEN 'failed' THEN 1 WHEN 'timeout' THEN 2 WHEN 'cancelled' THEN 3 ELSE 4 END ASC,\s+j\.created_at DESC,\s+j\.id DESC\s+LIMIT 1\) AS last_terminal_job_status/gu;
-  const routesSource = readFileSync(
-    path.resolve(import.meta.dirname, "./domains/canvas/routes.ts"),
-    "utf8",
-  );
-  const dashboardSource = readFileSync(
-    path.resolve(import.meta.dirname, "./domains/dashboard/overview.ts"),
-    "utf8",
-  );
-  assert.equal(routesSource.match(pattern)?.length, 4, "list/detail/summary/delta 四处画布只读查询均须投影 last_terminal_job_status");
-  assert.equal(dashboardSource.match(pattern)?.length, 1, "仪表盘任务概览查询须使用一致的 last_terminal_job_status 投影");
-});

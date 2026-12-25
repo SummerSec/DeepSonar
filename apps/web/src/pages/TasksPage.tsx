@@ -7,7 +7,7 @@ import { parseTaskContractDraft, taskFeedbackItems, type TaskContractFeedback } 
 import { ApiRequestError } from "../login-error";
 import { CaretRight, Plus, WarningCircle, X } from "@phosphor-icons/react";
 import { GitMerge } from "kubai-icons-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type { SharedAssetInputErrorDetail } from "@deepsonar/shared-types";
 import { TaskSharedAssetInputsEditor } from "../components/TaskSharedAssetInputsEditor";
@@ -28,7 +28,7 @@ import { DatetimeLocalPicker } from "../DatetimeLocalPicker";
 import { FindingProtocolEditor } from "../FindingProtocolEditor";
 import { SearchableMultiSelect } from "../SearchableSelect";
 import { useConfirmDialog } from "../components/ConfirmDialog";
-import { deriveTaskLifecycle, readScheduledStartAt } from "../task-lifecycle";
+import { deriveCanvasLifecycle } from "../task-lifecycle";
 import { formatBeijingTime, nextBeijing8amLocalValue, parseDatetimeLocalToIso, scheduleTimeIssue } from "../task-schedule";
 import { SEED_SEVERITY_OPTIONS, composeRetryErrorMessage, COMPOSE_SEED_VERIFY_OPTIONS, defaultComposeTaskTemplate, filterComposeSeedCandidates, isComposeChainMode, MAX_COMPOSE_SEEDS, parseComposeSeedQuery } from "../composeTaskModel";
 import { useTaskRetry } from "../use-task-retry";
@@ -539,6 +539,12 @@ export function TasksPage() {
   );
   const [project, setProject] = useState<Project | undefined>();
   const [filter, setFilter] = useState<TaskListFilter>("");
+  const filterControl = useRef<HTMLDivElement>(null);
+  const focusFilter = () => filterControl.current?.querySelector<HTMLButtonElement>('[role="combobox"]')?.focus();
+  const clearFilter = () => {
+    setFilter("");
+    focusFilter();
+  };
   const { message, kind, flash, clear } = useOperationFeedback(projectId);
   const [creating, setCreating] = useState(initialSeedIds.length > 0 || initialAssetInputs.length > 0);
   const [clock, setClock] = useState(() => Date.now());
@@ -566,41 +572,17 @@ export function TasksPage() {
   const runningSummary = useMemo(() => summarizeRunningCanvases(canvases), [canvases]);
 
   const filtered = useMemo(() => {
-    if (filter === "active") return canvases.filter((c) => deriveTaskLifecycle({
-      status: c.status,
-      activeCount: c.active_count,
-      jobCount: c.job_count,
-      rootStatus: c.root_status,
-      reportStatus: c.report_status,
-      lastTerminalJobStatus: c.last_terminal_job_status,
-      endedAt: c.ended_at,
-      startedAt: c.started_at,
-      scheduledStartAt: readScheduledStartAt(c.target_json),
-      executionState: c.execution_state,
-      executionActiveCount: c.execution_active_count,
-      pendingCount: c.pending_count,
-      nowMs: clock,
-    }).isActive);
+    if (filter === "active") return canvases.filter(c => deriveCanvasLifecycle(c, clock).isActive);
+    if (filter === "unfinished") return canvases.filter(c => {
+      const state = deriveCanvasLifecycle(c, clock);
+      return state.interrupted || state.status === "unfinished";
+    });
     if (filter === "running") return filterActualRunningCanvases(canvases);
     if (filter === "findings") return canvases.filter((c) => c.finding_count > 0);
     return canvases;
   }, [canvases, filter, clock]);
   if (!projectId) return null;
-  const activeCount = canvases.filter((canvas) => deriveTaskLifecycle({
-    status: canvas.status,
-    activeCount: canvas.active_count,
-    jobCount: canvas.job_count,
-    rootStatus: canvas.root_status,
-    reportStatus: canvas.report_status,
-    lastTerminalJobStatus: canvas.last_terminal_job_status,
-    endedAt: canvas.ended_at,
-    startedAt: canvas.started_at,
-    scheduledStartAt: readScheduledStartAt(canvas.target_json),
-    executionState: canvas.execution_state,
-    executionActiveCount: canvas.execution_active_count,
-    pendingCount: canvas.pending_count,
-    nowMs: clock,
-  }).isActive).length;
+  const activeCount = canvases.filter(c => deriveCanvasLifecycle(c, clock).isActive).length;
   const findingCount = canvases.reduce((total, canvas) => total + canvas.finding_count, 0);
   const visibleCount = canvases.length;
 
@@ -735,20 +717,23 @@ export function TasksPage() {
         title="任务工作台"
         actions={
           <>
-            <FilterSelect
-              value={filter}
-              onChange={(value) => setFilter(value as TaskListFilter)}
-              placeholder="全部任务"
-              options={[
-                { value: "active", label: "正在推进" },
-                { value: "running", label: "实际运行中" },
-                { value: "findings", label: "已有发现" },
-                { value: "knowledge_history", label: "知识整理历史" },
-                { value: "archived", label: "已归档" },
-              ]}
-            />
+            <div ref={filterControl} className="flex min-h-10 items-center">
+              <FilterSelect
+                value={filter}
+                onChange={(value) => setFilter(value as TaskListFilter)}
+                placeholder="全部任务"
+                options={[
+                  { value: "active", label: "正在推进" },
+                  { value: "running", label: "实际运行中" },
+                  { value: "unfinished", label: "未收尾" },
+                  { value: "findings", label: "已有发现" },
+                  { value: "knowledge_history", label: "知识整理历史" },
+                  { value: "archived", label: "已归档" },
+                ]}
+              />
+            </div>
             {filter !== "" && (
-              <SecondaryButton type="button" onClick={() => setFilter("")}>
+              <SecondaryButton type="button" onClick={clearFilter}>
                 清除筛选
               </SecondaryButton>
             )}
@@ -798,7 +783,7 @@ export function TasksPage() {
             )}
             <span className="ds-task-list-alert-detail">{error}</span>
           </div>
-          <SecondaryButton type="button" onClick={reload}>重试</SecondaryButton>
+          <SecondaryButton type="button" onClick={() => { focusFilter(); reload(); }}>重试</SecondaryButton>
         </div>
       )}
           <FeedbackNotice message={message} kind={kind} onDismiss={clear} />
@@ -812,37 +797,42 @@ export function TasksPage() {
                 title="当前时间范围内没有匹配的任务"
                 hint="选择「全部时间」可取消日期限制。"
               />
+            ) : filter === "unfinished" ? (
+              <EmptyState
+                title="当前没有未收尾的任务"
+                action={<SecondaryButton type="button" onClick={clearFilter}>查看全部任务</SecondaryButton>}
+              />
             ) : filter === "running" ? (
               runningSummary.status === "unknown" ? (
                 <EmptyState
                   title="当前无法确认实际运行中的画布"
                   hint="列表数据缺少实际执行状态，暂不能确认是否为 0；请刷新重试或查看全部任务。"
-                  action={<SecondaryButton type="button" onClick={() => setFilter("")}>查看全部任务</SecondaryButton>}
+                  action={<SecondaryButton type="button" onClick={clearFilter}>查看全部任务</SecondaryButton>}
                 />
               ) : (
                 <EmptyState
                   title="当前没有实际运行中的画布"
                   hint="正在排队、等待人工回复或准备环境的画布不计入实际运行中。"
-                  action={<SecondaryButton type="button" onClick={() => setFilter("")}>查看全部任务</SecondaryButton>}
+                  action={<SecondaryButton type="button" onClick={clearFilter}>查看全部任务</SecondaryButton>}
                 />
               )
             ) : listStatus === "knowledge_history" ? (
               <EmptyState
                 title="暂无知识整理历史"
                 hint="切换筛选条件查看其它任务。"
-                action={<SecondaryButton type="button" onClick={() => setFilter("")}>查看全部任务</SecondaryButton>}
+                action={<SecondaryButton type="button" onClick={clearFilter}>查看全部任务</SecondaryButton>}
               />
             ) : listStatus === "archived" ? (
               <EmptyState
                 title="暂无已归档任务"
                 hint="切换筛选条件查看其它任务。"
-                action={<SecondaryButton type="button" onClick={() => setFilter("")}>查看全部任务</SecondaryButton>}
+                action={<SecondaryButton type="button" onClick={clearFilter}>查看全部任务</SecondaryButton>}
               />
             ) : canvases.length > 0 ? (
               <EmptyState
                 title="没有匹配当前筛选的任务"
                 hint="切换筛选条件查看其它任务。"
-                action={<SecondaryButton type="button" onClick={() => setFilter("")}>查看全部任务</SecondaryButton>}
+                action={<SecondaryButton type="button" onClick={clearFilter}>查看全部任务</SecondaryButton>}
               />
             ) : (
               <EmptyState

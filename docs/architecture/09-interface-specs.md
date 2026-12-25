@@ -347,6 +347,10 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 
 为准确区分画布内「实际执行中」与仅排队/等待/准备状态（#1761），`GET /projects/:id/canvases`、`GET /canvases/:id`、`GET /canvases/:id/summary` 与 `GET /canvases/:id/delta` 统一在原只读查询内按画布投影布尔字段 `has_running_job`（仅在该画布存在至少 1 项 `jobs.status = 'running'` 的工作时为 `true`；仅 `pending`、`claimed`、`provisioning`、`waiting_human` 时为 `false`；已请求暂停但仍有 `running` 工作时保持 `true`；字段缺失或非布尔时保留未知，严禁回退 `execution_active_count`、`execution_state` 或 `last_job_status` 推断）。原有 `execution_state`、`execution_active_count`、`pending_count` 及「正在推进」口径不变，不新增写操作或逐画布详情请求。
 
+同一组只读接口还返回 `last_terminal_job_id` 和 `last_terminal_job_status`（#1821）。两者取自同一项目、同一画布中有结束时间的同一条终态 Job。取最近结束的工作。同刻按失联、失败、超时、取消、成功的顺序选取，仍相同再按创建时间和编号降序取首条。没有记录时两者都为 `null`。`last_job_status` 仍按创建时间取值。工作台分页、列表筛选和增量刷新都不从当前页推测最近结束的运行。
+
+对已启动、当前无活动工作且没有有效收尾的任务，若原状态为空闲，最近结束的运行是 `failed`、`timeout` 或 `orphan`，列表和工作台分别显示运行失败、超时或失联，仪表盘归入失败。中断详情链接指向对应的运行。最近运行成功但任务缺少根节点或报告成功记录、又无后续工作时，仪表盘和卡片单列为「未收尾」（`unfinished`）。列表的「未收尾」筛选同时包含这两组任务。暂停、归档、取消、定时等待、从未启动的失败和已有报告均保留各自判据。状态展示不触发调度。
+
 任务工作台按项目与列表状态绑定结果、计数、上次成功时间与错误：切换项目或视图后立即清除旧数据并丢弃迟到响应，首次加载显示占位、首次失败提供重试且不显示 `0`，成功取得完整数据且确认为零时才显示 `0`；同列表后续普通刷新失败保留上次成功结果并提示「刷新失败，显示上次结果」与上次成功时间，恢复后移除提示；遇到 `401`/`403` 鉴权失效或权限撤回时立即清空曾经可见的统计与明细。
 
 ### 共享资产预览、编辑、删除与发现增强

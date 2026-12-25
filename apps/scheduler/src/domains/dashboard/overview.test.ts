@@ -27,6 +27,7 @@ function task(overrides: Partial<DashboardTaskRow> = {}): DashboardTaskRow {
     active_count: 1,
     root_status: "running",
     report_status: null,
+    last_terminal_job_status: null,
     ...overrides,
   };
 }
@@ -182,7 +183,7 @@ test("#1821 dashboard task classification matches web lifecycle for started abno
 
   // Negative cases: cancelled, rerun succeeded, valid report, paused, active concurrent job.
   assert.equal(classifyDashboardTask(task({ ...startedTerminal, last_terminal_job_status: "cancelled" }), NOW), "idle");
-  assert.equal(classifyDashboardTask(task({ ...startedTerminal, last_terminal_job_status: "succeeded" }), NOW), "idle");
+  assert.equal(classifyDashboardTask(task({ ...startedTerminal, job_count: 2, last_terminal_job_status: "succeeded" }), NOW), "unfinished");
   assert.equal(classifyDashboardTask(task({ ...startedTerminal, report_status: "succeeded", last_terminal_job_status: "failed" }), NOW), "completed");
   assert.equal(classifyDashboardTask(task({ ...startedTerminal, root_status: "succeeded", last_terminal_job_status: "orphan" }), NOW), "completed");
   assert.equal(classifyDashboardTask(task({ ...startedTerminal, target_json: { execution_control: { paused: true } }, last_terminal_job_status: "failed" }), NOW), "paused");

@@ -22,6 +22,7 @@ function canvas(id: string, findings: number, overrides: Partial<CanvasSummary> 
     job_count: 0, active_count: 0, execution_active_count: 0, pending_count: 0,
     has_running_job: false,
     execution_state: "running", root_status: null, report_status: null,
+    last_terminal_job_id: null, last_terminal_job_status: null,
     finding_count: findings, confirmed_count: 0, last_job_id: null,
     last_job_status: null, last_job_priority: null, last_job_at: null,
     ...overrides,
@@ -174,6 +175,7 @@ async function mountTasksPage(options: {
       return typeof matcher === "string" ? label === matcher : matcher.test(label);
     });
     assert.ok(button, `button matching ${String(matcher)} exists`);
+    button.focus();
     await act(async () => button.click());
     return button;
   };
@@ -273,6 +275,57 @@ test("task lists and counters belong to the selected project and status through 
     await act(async () => env.request().resolve([canvas("已归档的任务", 3)]));
     assert.deepEqual(env.counters(), ["1", "0", "3"]);
     assert.equal(env.detailCalls(), 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("#1821 未收尾按最近结束的运行筛选，刷新后移除已恢复或已交付的任务", async () => {
+  const env = await mountTasksPage();
+  const stopped = {
+    job_count: 2, root_status: "active", started_at: "2026-12-01T01:00:00Z", ended_at: "2026-12-01T01:12:00Z",
+    last_terminal_job_id: "31111111-1111-4111-8111-111111111111", last_terminal_job_status: "orphan" as const,
+    last_job_id: "last-created", last_job_status: "succeeded",
+  };
+  try {
+    await act(async () => env.request().resolve([
+      canvas("失联记录", 0, stopped),
+      canvas("失败记录", 0, { ...stopped, last_terminal_job_status: "failed" }),
+      canvas("已有报告", 0, { ...stopped, report_status: "succeeded" }),
+      canvas("暂停任务", 0, { ...stopped, execution_state: "paused" }),
+      canvas("正在等待", 0, { ...stopped, active_count: 1, last_job_status: "waiting_human" }),
+      canvas("正常空画布", 0),
+    ]));
+    assert.match(env.text(), /运行失联/);
+    const delivered = [...env.container.querySelectorAll("article")].find(card => card.textContent.includes("已有报告"));
+    assert.ok(delivered);
+    assert.doesNotMatch(delivered.textContent, /等待范围解析/);
+    await env.select("未收尾");
+    assert.deepEqual(env.cardTitles(), ["失联记录", "失败记录"]);
+    assert.match(env.text(), /运行失败/);
+    assert.doesNotMatch(env.text(), /正在等待范围解析/);
+    assert.doesNotMatch(env.text(), /最近运行 · 成功/);
+    assert.ok(env.container.querySelector('a[href$="?job=31111111-1111-4111-8111-111111111111"]'));
+    assert.equal(env.detailCalls(), 0);
+    await env.poll();
+    await act(async () => env.request().resolve([
+      canvas("失联记录", 0, { ...stopped, last_terminal_job_status: "succeeded" }),
+      canvas("失败记录", 0, { ...stopped, report_status: "succeeded" }),
+    ]));
+    assert.deepEqual(env.cardTitles(), ["失联记录"]);
+    assert.match(env.container.querySelector("article")?.textContent ?? "", /未收尾/);
+    assert.doesNotMatch(env.text(), /查看中断详情/);
+    await env.poll();
+    await act(async () => env.request().resolve([
+      canvas("失联记录", 0, { ...stopped, last_terminal_job_status: "succeeded", root_status: "succeeded" }),
+    ]));
+    assert.deepEqual(env.cardTitles(), []);
+    assert.match(env.text(), /没有未收尾/);
+    await env.clickButton("查看全部任务");
+    assert.equal(env.dom.window.document.activeElement?.getAttribute('role'), 'combobox');
+    await env.select("未收尾");
+    await env.clickButton("清除筛选");
+    assert.equal(env.dom.window.document.activeElement?.getAttribute('role'), 'combobox');
   } finally {
     env.cleanup();
   }
@@ -405,6 +458,7 @@ test("#1761 首次失败可重试、合法零值与空项目引导、未知状�
 
     // 点击「重试」重新请求，返回仅有 claimed/provisioning 的画布 -> 合法零值
     await env.clickButton("重试");
+    assert.equal(env.dom.window.document.activeElement?.getAttribute("role"), "combobox");
     assert.equal(env.requests.length, 2);
     await act(async () => env.request().resolve([
       canvas("仅准备环境画布", 0, {
@@ -758,7 +812,7 @@ test("#1747 旧书签 /tasks?view=automation 选定日期后触发项目目标�
   }
 });
 
-test("#1821 已启动后失败/失联/超时且无后续工作的任务卡片主状态显示「失败」而非「空闲」，并保留全部反例", async () => {
+test("#1821 已启动后失败/失联/超时且无后续工作的任务卡片主状态显示具体原因而非「空闲」，并保留全部反例", async () => {
   const env = await mountTasksPage();
   try {
     const startedAt = "2026-12-20T01:00:00.000Z";
@@ -806,7 +860,7 @@ test("#1821 已启动后失败/失联/超时且无后续工作的任务卡片主
         started_at: startedAt, ended_at: endedAt, root_status: "active", report_status: null,
         last_job_status: "cancelled", last_terminal_job_status: "cancelled",
       }),
-      // 8) 反例：失败后重跑成功 -> 空闲（未出报告但最新终态已成功）
+      // 8) 单项运行成功还不能证明整个任务已收尾。
       canvas("反例-重跑成功", 0, {
         job_count: 2, active_count: 0, execution_active_count: 0, has_running_job: false,
         started_at: startedAt, ended_at: endedAt, root_status: "active", report_status: null,
@@ -832,18 +886,18 @@ test("#1821 已启动后失败/失联/超时且无后续工作的任务卡片主
       });
     }
 
-    assert.equal(badgeByTitle.get("正例-失败")?.text, "失败");
+    assert.equal(badgeByTitle.get("正例-失败")?.text, "运行失败");
     assert.match(badgeByTitle.get("正例-失败")?.title ?? "", /失败/);
-    assert.equal(badgeByTitle.get("正例-失联")?.text, "失败");
+    assert.equal(badgeByTitle.get("正例-失联")?.text, "运行失联");
     assert.match(badgeByTitle.get("正例-失联")?.title ?? "", /失联/);
-    assert.equal(badgeByTitle.get("正例-超时")?.text, "失败");
+    assert.equal(badgeByTitle.get("正例-超时")?.text, "运行超时");
     assert.match(badgeByTitle.get("正例-超时")?.title ?? "", /超时/);
 
     assert.equal(badgeByTitle.get("反例-空画布")?.text, "空闲");
     assert.equal(badgeByTitle.get("反例-已暂停")?.text, "已暂停");
     assert.equal(badgeByTitle.get("反例-并发运行")?.text, "进行中");
     assert.equal(badgeByTitle.get("反例-已取消")?.text, "空闲");
-    assert.equal(badgeByTitle.get("反例-重跑成功")?.text, "空闲");
+    assert.equal(badgeByTitle.get("反例-重跑成功")?.text, "未收尾");
     assert.equal(badgeByTitle.get("反例-有效报告")?.text, "已完成");
   } finally {
     env.cleanup();

@@ -305,18 +305,18 @@ test("#1821 started task with no active work and failed/orphan/timeout terminal 
 
   const failed = deriveTaskLifecycle({ ...base, lastTerminalJobStatus: "failed" });
   assert.equal(failed.status, "failed");
-  assert.equal(failed.label, "失败");
+  assert.equal(failed.label, "运行失败");
   assert.equal(failed.isActive, false);
   assert.match(failed.reason, /失败/);
 
   const orphan = deriveTaskLifecycle({ ...base, lastTerminalJobStatus: "orphan" });
   assert.equal(orphan.status, "failed");
-  assert.equal(orphan.label, "失败");
+  assert.equal(orphan.label, "运行失联");
   assert.match(orphan.reason, /失联/);
 
   const timeout = deriveTaskLifecycle({ ...base, lastTerminalJobStatus: "timeout" });
   assert.equal(timeout.status, "failed");
-  assert.equal(timeout.label, "失败");
+  assert.equal(timeout.label, "运行超时");
   assert.match(timeout.reason, /超时/);
 
   // Never-started failure (#292) preserves its specific never-started reason even with lastTerminalJobStatus.
@@ -372,7 +372,7 @@ test("#1821 negative cases: empty, paused, active concurrent, cancelled, rerun s
   // Failed then rerun succeeded has latest terminal job succeeded -> not failed.
   assert.equal(
     deriveTaskLifecycle({ ...startedBase, lastTerminalJobStatus: "succeeded" }).status,
-    "idle",
+    "unfinished",
   );
   // Valid report / governed completion is NEVER overridden by historical or auxiliary failed/orphan/timeout jobs.
   assert.equal(
@@ -396,4 +396,22 @@ test("#1821 negative cases: empty, paused, active concurrent, cancelled, rerun s
     deriveTaskLifecycle({ ...startedBase, rootStatus: "analysis_complete", lastTerminalJobStatus: "timeout" }).status,
     "analysis_complete",
   );
+});
+
+
+test("#1828 并发运行中一项成功不能证明整个任务已收尾", () => {
+  const input = {
+    activeCount: 0, jobCount: 2, rootStatus: "active", reportStatus: null,
+    startedAt: "2026-12-01T00:00:00Z", endedAt: "2026-12-01T00:15:00Z",
+    jobs: [{ status: "failed" }, { status: "succeeded" }], lastTerminalJobStatus: "succeeded",
+  };
+  for (const jobs of [input.jobs, [input.jobs[1]], []]) {
+    const value = deriveTaskLifecycle({ ...input, jobs });
+    assert.equal(value.status, "unfinished");
+    assert.equal(value.label, "未收尾");
+    assert.equal(value.interrupted, false);
+  }
+  assert.equal(deriveTaskLifecycle({ ...input, rootStatus: "succeeded" }).status, "completed");
+  assert.equal(deriveTaskLifecycle({ ...input, reportStatus: "succeeded" }).status, "completed");
+  assert.equal(deriveTaskLifecycle({ ...input, activeCount: 1 }).status, "running");
 });

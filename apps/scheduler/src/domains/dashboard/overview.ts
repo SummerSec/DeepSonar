@@ -1,4 +1,4 @@
-import { taskExecutionState } from "../../task-execution-control.js";
+import { latestFinishedJobJoin, taskExecutionState } from "../../task-execution-control.js";
 import { sql } from "../../db.js";
 import { asJsonRecord } from "../../json-record.js";
 
@@ -46,6 +46,7 @@ export const TASK_STATUS_KEYS = [
   "analysis_complete",
   "completed",
   "failed",
+  "unfinished",
   "idle",
   "archived",
 ] as const;
@@ -124,7 +125,7 @@ export interface DashboardTaskRow {
   active_count: number;
   root_status: string | null;
   report_status: string | null;
-  last_terminal_job_status?: string | null;
+  last_terminal_job_status: string | null;
   target_json?: unknown;
 }
 
@@ -141,10 +142,6 @@ function normalized(value: string | null | undefined): string {
 
 function isFailure(value: string): boolean {
   return ["failed", "failure", "error", "timeout", "cancelled", "orphan"].includes(value) || value.endsWith("_failed");
-}
-
-function isAbnormalTerminalJob(value: string): boolean {
-  return value === "failed" || value === "orphan" || value === "timeout";
 }
 
 function isSuccess(value: string): boolean {
@@ -191,12 +188,8 @@ export function dayKey(iso: string | null | undefined): string | null {
 }
 
 /**
- * Task buckets follow the same precedence as the web task lifecycle:
- * archived > active work (incl. pause) > failure > report phase >
- * analysis complete > governed completion > idle. Scheduled wait stays in
- * running because those canvases still occupy the active Job queue.
- * ended_at without started_at is a never-started terminal failure, not
- * completed — claim/provision can finish a Job before it enters running.
+ * 与任务页一致，归档、暂停、活动工作及已有收尾结果优先于最近结束的异常。
+ * 定时等待仍有排队工作，计入进行中。仅有结束时间时沿用未启动即失败的判定。
  */
 export function classifyDashboardTask(row: DashboardTaskRow, now: Date = new Date()): DashboardTaskStatus {
   const archived = normalized(row.status) === "archived";
@@ -224,11 +217,10 @@ export function classifyDashboardTask(row: DashboardTaskRow, now: Date = new Dat
   if (isFailure(rootStatus) || isFailure(reportStatus) || neverStartedTerminal) return "failed";
   if (rootStatus === "reporting" || isReportGeneration(reportStatus)) return "reporting";
   if (rootStatus === "analysis_complete") return "analysis_complete";
-  if (jobCount > 0 && hasStarted && row.ended_at && (isSuccess(rootStatus) || isSuccess(reportStatus))) {
-    return "completed";
-  }
-  if (jobCount > 0 && hasStarted && isAbnormalTerminalJob(normalized(row.last_terminal_job_status))) {
-    return "failed";
+  if (jobCount > 0 && hasStarted && row.ended_at) {
+    if (isSuccess(rootStatus) || isSuccess(reportStatus)) return "completed";
+    if (["failed", "timeout", "orphan"].includes(normalized(row.last_terminal_job_status))) return "failed";
+    if (row.last_terminal_job_status === "succeeded") return "unfinished";
   }
   return "idle";
 }
@@ -380,6 +372,7 @@ export async function loadDashboardOverview(
       GROUP BY verify_status`,
     sql<Record<string, unknown>[]>`
       SELECT c.id, c.project_id, c.title, c.status, c.created_at, c.target_json,
+        finished.last_terminal_job_status,
         (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id) AS job_count,
         (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
            AND j.status IN ('pending','claimed','provisioning','running','waiting_human')) AS active_count,
@@ -394,17 +387,9 @@ export async function loadDashboardOverview(
          ORDER BY n.updated_at DESC LIMIT 1) AS root_status,
         (SELECT n.status FROM canvas_nodes n
          WHERE n.canvas_id = c.id AND n.node_type = 'report'
-         ORDER BY n.updated_at DESC LIMIT 1) AS report_status,
-        (SELECT j.status FROM jobs j
-         WHERE j.canvas_id = c.id
-           AND j.status NOT IN ('pending','claimed','provisioning','running','waiting_human')
-         ORDER BY
-           COALESCE(j.finished_at, j.created_at) DESC,
-           CASE j.status WHEN 'orphan' THEN 0 WHEN 'failed' THEN 1 WHEN 'timeout' THEN 2 WHEN 'cancelled' THEN 3 ELSE 4 END ASC,
-           j.created_at DESC,
-           j.id DESC
-         LIMIT 1) AS last_terminal_job_status
+         ORDER BY n.updated_at DESC LIMIT 1) AS report_status
       FROM canvases c
+      ${latestFinishedJobJoin(sql)}
       WHERE (${projectId}::uuid IS NULL OR c.project_id = ${projectId}::uuid)`,
     sql<{ created_at: Date | string }[]>`
       SELECT created_at

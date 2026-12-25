@@ -490,8 +490,8 @@ export interface CanvasDelta {
   ended_at: CanvasLifecycleRollup["ended_at"];
   root_status: CanvasLifecycleRollup["root_status"];
   report_status: CanvasLifecycleRollup["report_status"];
-  /** 按终态结束时间排序的最近终态 Job 状态（同刻并发结束按 orphan > failed > timeout > cancelled 决胜）。 */
-  last_terminal_job_status?: string | null;
+  last_terminal_job_id: CanvasLifecycleRollup["last_terminal_job_id"];
+  last_terminal_job_status: CanvasLifecycleRollup["last_terminal_job_status"];
   projection?: "L0_DELTA";
   live?: boolean;
 }
@@ -698,8 +698,6 @@ export type CanvasLifecycle = CanvasLifecycleRollup & {
   root_status: string | null;
   /** 当前报告节点阶段（由 Scheduler 从画布投影中治理）。 */
   report_status: string | null;
-  /** 按终态结束时间排序的最近终态 Job 状态（同刻并发结束按 orphan > failed > timeout > cancelled 决胜）。 */
-  last_terminal_job_status?: string | null;
 };
 
 /** 任务画布列表项（一任务一画布；聚合最近一次 job 得任务状态） */
@@ -724,8 +722,6 @@ export type CanvasSummary = CanvasLifecycleRollup & {
   /** 当前根节点/报告阶段，避免列表从 last_job_status 推断任务终态。 */
   root_status: string | null;
   report_status: string | null;
-  /** 按终态结束时间排序的最近终态 Job 状态（同刻并发结束按 orphan > failed > timeout > cancelled 决胜）。 */
-  last_terminal_job_status?: string | null;
   finding_count: number;
   confirmed_count: number;
   last_job_id: string | null;
