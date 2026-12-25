@@ -419,3 +419,18 @@ test("OpenSandbox egress Dockerfile FROM base and config fixtures stay aligned w
     }
   }
 });
+
+test("Clean sandbox warm pool defaults to 2 across config, .env.example, and real/opensandbox compose overlays while allowing 0 opt-out", () => {
+  const envExample = readFileSync(join(root, "deploy/.env.example"), "utf8");
+  assert.match(envExample, /^DEEPSONAR_SANDBOX_WARM_POOL_SIZE=2$/m);
+  assert.match(envExample, /^DEEPSONAR_SANDBOX_WARM_POOL_IDLE_TTL_SEC=300$/m);
+
+  for (const file of ["deploy/docker-compose.opensandbox.prod.yml", "deploy/docker-compose.real.yml"]) {
+    const compose = readFileSync(join(root, file), "utf8");
+    assert.match(compose, /DEEPSONAR_SANDBOX_WARM_POOL_SIZE:\s*\$\{DEEPSONAR_SANDBOX_WARM_POOL_SIZE:-2\}/, file);
+    assert.match(compose, /DEEPSONAR_SANDBOX_WARM_POOL_IDLE_TTL_SEC:\s*\$\{DEEPSONAR_SANDBOX_WARM_POOL_IDLE_TTL_SEC:-300\}/, file);
+  }
+
+  const schedulerConfig = readFileSync(join(root, "apps/scheduler/src/config.ts"), "utf8");
+  assert.match(schedulerConfig, /warmPoolSize:\s*boundedNonNegativeInt\("DEEPSONAR_SANDBOX_WARM_POOL_SIZE",\s*2,\s*8\)/);
+});

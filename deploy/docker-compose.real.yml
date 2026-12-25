@@ -13,6 +13,8 @@ services:
       DEEPSONAR_GATEWAY_PROXY_UPSTREAM_URL: ${DEEPSONAR_GATEWAY_PROXY_UPSTREAM_URL:-http://scheduler:3100/gateway}
       # Read-only bind of the host Docker data filesystem; statfs only, never file traversal/deletion.
       DEEPSONAR_HOST_DISK_PATH: /host-disk
+      DEEPSONAR_SANDBOX_WARM_POOL_SIZE: ${DEEPSONAR_SANDBOX_WARM_POOL_SIZE:-2}
+      DEEPSONAR_SANDBOX_WARM_POOL_IDLE_TTL_SEC: ${DEEPSONAR_SANDBOX_WARM_POOL_IDLE_TTL_SEC:-300}
     volumes:
       - blob_data:/app/data
       - ./master.key:/run/secrets/deepsonar_master_key:ro

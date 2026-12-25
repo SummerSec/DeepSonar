@@ -39,6 +39,7 @@ import { buildGoalDispatcherPromptParts, executeAgentGoalAutopilotOp, GOAL_DISPA
 import { readPersistedPlanObjective } from "./domains/plan-protocol/objective.js";
 import { canOmitFrozenFindingProtocol, formatFindingProtocolGuide, parseFrozenFindingProtocol } from "./finding-protocol.js";
 import { listHubRuntimeImageCatalog } from "./runtime-images.js";
+import { toHubStartupImage } from "./hub-runtime-image-capability.js";
 import { listHubAgentCliCatalog, listHubProviderCatalog } from "./domains/project-agent-allowlist/index.js";
 import { listHubSkillSourceCatalog } from "./domains/project-skill-allowlist/index.js";
 import { JobSkillCatalogError } from "./job-skill-catalog.js";
@@ -85,7 +86,7 @@ import {
 import { mintJobCapabilityToken } from "./domains/platform-api/tokens.js";
 import { inc } from "./metrics.js";
 import { acknowledgeHumanMessage, registerHumanMessageRuntime } from "./domains/canvas/human-messages.js";
-import { evaluateHumanMessageHubDoneWithoutDecision, humanMessageHubPromptSuffix, prepareHubResumeContext } from "./domains/hub-orchestration/index.js";
+import { evaluateHumanMessageHubDoneWithoutDecision, humanMessageHubPromptSuffix, persistHubResumeEvidence, prepareHubResumeContext } from "./domains/hub-orchestration/index.js";
 import { loadHubProjectReuseBaselinePrompt } from "./hub-project-reuse-baseline.js";
 import { composeHubInstruction, composeScopeForPrompt, composeWorkerInstruction } from "./compose-scope.js";
 import { frozenTaskSeeds } from "./task-compose.js";
@@ -881,7 +882,7 @@ export async function executeReal(
   // CLI 在宿主软失败循环前拒绝缺少 verdict 的请求。
   if (isVerify) env.DEEPSONAR_CONTROL_REQUIRE_DONE_VERDICT = "1";
   if (isHub) env.DEEPSONAR_AVAILABLE_ROLES_JSON = JSON.stringify(availableHubRoleCatalog);
-  if (isHub) env.DEEPSONAR_AVAILABLE_RUNTIME_IMAGES_JSON = JSON.stringify(availableRuntimeImageCatalog);
+  if (isHub) env.DEEPSONAR_AVAILABLE_RUNTIME_IMAGES_JSON = JSON.stringify(availableRuntimeImageCatalog.map(toHubStartupImage));
 
   const intent = (payload.intent ?? {}) as { description?: string; prompt?: string };
   const taskGoal = String(persistedPlanObjective?.goal ?? taskTarget.goal ?? taskTarget.content ?? taskTarget.title ?? payload.goal ?? payload.content ?? "").trim();
@@ -1767,6 +1768,7 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
     if (checkpointContext.continuationInput) initialInput = appendDynamicPromptSuffix(initialInput, checkpointContext.continuationInput);
     const hubResume = isHub && !checkpointContext.nativeSession ? await prepareHubResumeContext(sql, { jobId, canvasId, payloadJson: job.payload_json, snapshot, currentCanvasRevision: graph?.canvasRevision ?? null, managedSecrets: [platformToken, gatewayToken, observationalMemoryGatewayToken].filter((v): v is string => Boolean(v)) }) : null;
     if (hubResume) {
+      await persistHubResumeEvidence(sql, jobId, hubResume);
       const { seq: sequence, event: safeDiag } = await evidenceWriter.appendNormalizedPersisted({ type: "runtime.diagnostic", code: "HUB_RESUME_SESSION_MODE", source_job_id: hubResume.sourceJobId, mode: hubResume.mode, status: hubResume.status, reason: hubResume.reason, scope: hubResume.scope, since_canvas_revision: hubResume.sinceCanvasRevision });
       publishStream(jobId, safeDiag as { type: string } & Record<string, unknown>, evidenceAttemptId, sequence);
       initialInput = appendDynamicPromptSuffix(initialInput, hubResume.continuationInput);

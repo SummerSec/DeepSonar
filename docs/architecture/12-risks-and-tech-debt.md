@@ -1,7 +1,7 @@
 # 12. 风险与技术债
 
 > 状态：**as-built（风险登记，#741 PR 5 回填）**。本文只登记当前实现仍有证据支持的缺口、风险和有意暂缓项；已完成的历史决策不重复列为待办。
-> 同步日期：2026-12-13
+> 同步日期：2026-12-25
 > **历史验收范围（v0.6.3，2026-11-01）**：当时暂缓的独立人工标注、隔离调参与留出验证、宿主外部证据认证、当前证书、CAS 晋升和强关系发布，不构成后续版本的豁免。质量保持 `unknown` / `not_evaluated`，强关系保持 `published=false`。工程检查不能代替独立质量验收。见[验收边界](../../AGENTS.md#豁免范围)。
 
 风险登记以当前代码、schema、OpenAPI、测试和已维护专题为证据。issue 只作为来源或后续协调入口；本次回填没有核实历史讨论的原始日期，也不把计划文本写成已实现能力。
@@ -80,7 +80,7 @@ P1 的暂停领取、版本发现、digest 部署、官方平台 manifest inspec
 
 PR #1553、#1581 与 #1809 已接入常驻 Lean 4 内核 `deepsonar-vulnology serve`（[`vulnology-client.ts`](../../apps/scheduler/src/vulnology-client.ts)、[`vulnology-gate.ts`](../../apps/scheduler/src/vulnology-gate.ts)）、默认平台自动组装（`autoRequest`）、分级 fail-open（`unavailable`/`not_applicable`/`deduction_only` 不阻断）、按 profile 白名单渐进切硬门（`enforceProfiles`）、事务外预评估与队列背压、管理员复核备注接口 `POST /findings/:id/vulnology/override`（`admin` 权限、必填 `subject_revision`、不绕过自动门禁、导出报告脱敏）及 Web/Report 投影，并随 [`Dockerfile.scheduler`](../../deploy/Dockerfile.scheduler) 内置构建落地；默认仍运行在观察兼容模式（配置见 [`config.ts`](../../apps/scheduler/src/config.ts) `config.vulnology`）。现存明确边界：
 
-- **条件可靠性边界**：Lean 4 仅验证在给定结构化前提与源码 SHA-256 锚定下推导成立，不证明前提本身符合真实业务语义，也不替代动态复现、独立 Verify 或人工处置；人类覆盖仅解除硬门阻塞，绝不伪造 `formal_verified=true`。
+- **条件可靠性边界**：Lean 4 仅验证在给定结构化前提与源码 SHA-256 锚定下推导成立，不证明前提本身符合真实业务语义，也不替代动态复现、独立 Verify 或人工处置；管理员复核备注（`POST /findings/:id/vulnology/override`）仅作内部可审计记录，绝不清除 `blocking` 或绕过自动形式化/完整性门禁，绝不伪造 `formal_verified=true`。
 - **全局硬门切换暂缓**：在积累真实任务观察期指标（`deepsonar_vulnology_verifications_total` / `deepsonar_vulnology_would_block_total` / `deepsonar_vulnology_auto_request_total` / `deepsonar_vulnology_override_total` / `deepsonar_vulnology_platform_unavailable_total`）前，全局默认保持观察模式（可先通过 `DEEPSONAR_VULNOLOGY_ENFORCE_PROFILES` 对单个高价值 profile 小范围灰度），不宣称误报率或召回率改善（`unknown`）。
 - **独立双内核复核（如 `nanoda`）暂缓**：本期不捆绑额外第三方复核二进制，待后续评估交付需求与镜像体积预算后再单独立项。
 

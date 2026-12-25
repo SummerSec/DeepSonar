@@ -1378,9 +1378,79 @@ test("Pi shell-command timeout extension injects default timeout and clamps over
   handlers[0]!(tighter);
   assert.equal(tighter.input.timeout, 30, "更短的显式 timeout 保持不变");
 
+  const tighterString = { toolName: "bash", input: { command: "curl https://example.com", timeout: "45" } as Record<string, unknown> };
+  handlers[0]!(tighterString);
+  assert.equal(tighterString.input.timeout, 45, "合法字符串短超时按数值保留，不被拉长");
+
+  const oversizedString = { toolName: "bash", input: { command: "sleep 999", timeout: "9999" } as Record<string, unknown> };
+  handlers[0]!(oversizedString);
+  assert.equal(oversizedString.input.timeout, 180, "超限字符串超时封顶到平台上限");
+
   const nonShell = { toolName: "read", input: { path: "/workspace/a.txt" } as Record<string, unknown> };
   handlers[0]!(nonShell);
   assert.equal("timeout" in nonShell.input, false, "非 shell 工具不被篡改");
+
+  // 结合 DEEPSONAR_JOB_DEADLINE_AT 动态收紧单命令超时，预留 15s 完成收口余量（保底 5s），且在超时 tool_result 上给出不伪造 RepairFeedback 的提示
+  const nowMs = Date.parse("2026-12-24T12:00:00.000Z");
+  const deadlineIso = new Date(nowMs + 55_000).toISOString();
+  assert.equal(
+    mod.resolveEffectivePiShellCommandTimeoutSec(
+      { DEEPSONAR_SHELL_COMMAND_TIMEOUT_SEC: "180", DEEPSONAR_JOB_DEADLINE_AT: deadlineIso },
+      nowMs,
+    ),
+    40,
+  );
+  assert.equal(
+    mod.resolveEffectivePiShellCommandTimeoutSec(
+      { DEEPSONAR_SHELL_COMMAND_TIMEOUT_SEC: "180", DEEPSONAR_JOB_DEADLINE_AT: new Date(nowMs + 5_000).toISOString() },
+      nowMs,
+    ),
+    5,
+    "临近截止时间仍保持 5s 下限避免非正超时",
+  );
+
+  const callHandlers: Array<(event: any) => any> = [];
+  const resultHandlers: Array<(event: any) => any> = [];
+  const installWithDeadline = mod.createPiShellCommandTimeoutExtension(
+    { DEEPSONAR_SHELL_COMMAND_TIMEOUT_SEC: "180", DEEPSONAR_JOB_DEADLINE_AT: deadlineIso },
+    () => nowMs,
+  );
+  installWithDeadline({
+    on: (name: string, fn: (event: any) => any) => {
+      if (name === "tool_call") callHandlers.push(fn);
+      if (name === "tool_result") resultHandlers.push(fn);
+    },
+  });
+  const deadlineCmd = { toolName: "bash", input: { command: "nmap -p- 10.0.0.1", timeout: 120 } as Record<string, unknown> };
+  callHandlers[0]!(deadlineCmd);
+  assert.equal(deadlineCmd.input.timeout, 40, "单命令超时不得超过剩余 Job 截止时间余量");
+
+  const timedOutResult = resultHandlers[0]!({
+    toolName: "bash",
+    isError: true,
+    content: [{ type: "text", text: "Command timed out after 40 seconds" }],
+  });
+  assert.ok(timedOutResult && Array.isArray(timedOutResult.content));
+  assert.match(timedOutResult.content.at(-1).text, /DeepSonar shell timeout guard/);
+  assert.doesNotMatch(timedOutResult.content.at(-1).text, /RepairFeedback|model_correctable/);
+
+  // 普通非超时错误与非 shell 工具结果不被改动
+  assert.equal(
+    resultHandlers[0]!({
+      toolName: "bash",
+      isError: true,
+      content: [{ type: "text", text: "exit code 1: file not found" }],
+    }),
+    undefined,
+  );
+  assert.equal(
+    resultHandlers[0]!({
+      toolName: "read",
+      isError: true,
+      content: [{ type: "text", text: "Command timed out" }],
+    }),
+    undefined,
+  );
 });
 
 test("every governed Agent CLI adapter consumes frozen shellCommandTimeoutSec (DSH bash-local + Pi extension)", async () => {

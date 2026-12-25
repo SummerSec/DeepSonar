@@ -44,6 +44,7 @@ import {
   factNodeSnapshotsFromEvidenceRows,
 } from "./verify-evidence-chain.js";
 export { attachVerificationEvidence } from "./verify-attach-evidence.js";
+export { buildPlatformVerifierFact, evaluateDeterministicOracle, runManagedDeterministicVerification, validateDeterministicPocSpec } from "./deterministic-poc-verifier.js";
 import { normalizeFindingImpact } from "./finding-impact.js";
 import { evaluateConfirmGate } from "./verify-confirm-gate.js";
 import { VERIFY_NO_PROGRESS_REASON, shouldStopForNoProgress } from "./verify-no-progress.js";
@@ -164,15 +165,14 @@ export function factFirstRecordsFromNodes(rows: readonly EvidenceNodeRow[]): Fac
   return rows.map((row) => {
     const body = (row.body_json ?? {}) as Record<string, unknown>;
     const verification = (body.verification ?? {}) as Record<string, unknown>;
+    const { deterministic_verification: rawDet, ...safeVerification } = verification;
+    const isPlatformVerifier = row.job_type === "platform_verifier" && verification.source_role === "platform_verifier";
     return {
-      ...verification,
-      node_id: String(row.id ?? ""),
-      finding_id: typeof verification.finding_id === "string" ? verification.finding_id : null,
-      job_id: (row.job_id as string | null) ?? null,
-      job_type: (row.job_type as string | null) ?? null,
-      job_status: String(row.job_status ?? ""),
-      source_job_id: (row.job_id as string | null) ?? null,
-      source_role: (row.job_type as string | null) ?? null,
+      ...safeVerification, ...(isPlatformVerifier && rawDet !== undefined ? { deterministic_verification: rawDet } : {}),
+      node_id: String(row.id ?? ""), finding_id: typeof verification.finding_id === "string" ? verification.finding_id : null,
+      job_id: (row.job_id as string | null) ?? null, job_type: (row.job_type as string | null) ?? null,
+      job_status: String(row.job_status ?? ""), source_job_id: (row.job_id as string | null) ?? null,
+      source_role: isPlatformVerifier ? "platform_verifier" : ((row.job_type as string | null) ?? null),
       outcome: typeof verification.outcome === "string" ? verification.outcome : null,
       subject_revision: typeof verification.subject_revision === "string" ? verification.subject_revision : null,
       expected: typeof verification.expected === "string" ? verification.expected : null,
@@ -221,7 +221,7 @@ export function buildEvidenceSnapshot(
       job_type: row.job_type as string | null,
       job_status: row.job_status as string,
       source_job_id: jobId,
-      source_role: row.job_type as string | null,
+      source_role: verification.source_role === "platform_verifier" && row.job_type === "platform_verifier" ? "platform_verifier" : (row.job_type as string | null),
       outcome,
       subject_revision: verification.subject_revision ?? null,
       steps: verification.steps ?? null,
@@ -234,6 +234,7 @@ export function buildEvidenceSnapshot(
       attempted_refutation: verification.attempted_refutation ?? [],
       environment: verification.environment ?? null,
       ...(verification.vulnology !== undefined ? { vulnology: verification.vulnology } : {}),
+      ...(verification.deterministic_verification !== undefined && row.job_type === "platform_verifier" && verification.source_role === "platform_verifier" ? { deterministic_verification: verification.deterministic_verification } : {}),
       observed_content_digests: verification.observed_content_digests ?? null,
       content_readable: verification.content_readable !== false,
       content_unreadable_reason: verification.content_unreadable_reason ?? null,
@@ -353,6 +354,7 @@ export function evaluateFindingFactGate(
     subjectRevision,
     originJobId,
     findingProfile: typeof finding.profile === "string" ? finding.profile : null,
+    findingSeverity: typeof finding.severity === "string" ? finding.severity : null,
     impact: normalizeFindingImpact(raw.impact),
   });
   // Lifecycle decisions, persisted audit and wake fingerprints use the complete

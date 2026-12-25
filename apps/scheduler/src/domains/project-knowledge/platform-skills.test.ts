@@ -11,6 +11,7 @@ test("platform discovery cannot be overridden and ordinary Jobs do not receive g
   assert.equal(skills.filter((skill) => skill.name === "deepsonar-skill-discovery").length, 1);
   const content = skills.find((skill) => skill.name === "deepsonar-skill-discovery")!.files!["SKILL.md"];
   assert.match(content, /search_skills/); assert.match(content, /pull_skill/); assert.match(content, /usage_ref/);
+  assert.doesNotMatch(content, /首轮提示词|已启用 Skill 目录索引/);
   assert.ok(!skills.some((skill) => skill.name === "deepsonar-project-knowledge"));
 });
 

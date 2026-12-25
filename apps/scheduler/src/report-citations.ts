@@ -138,4 +138,26 @@ export async function storeReportCitations(
   await tx`INSERT INTO report_asset_citations ${tx(refs.map((ref, position) => ({
     ...ref, position, task_report_id: kind === "task" ? reportId : null, finding_report_id: kind === "finding" ? reportId : null,
   })))}`;
+  const versionIds = [...new Set(refs.map((ref) => ref.version_id))];
+  const versions = await tx`
+    SELECT v.id AS version_id, v.asset_id, a.project_id
+      FROM shared_asset_versions v
+      JOIN shared_assets a ON a.id = v.asset_id
+     WHERE v.id = ANY(${versionIds}::uuid[])`;
+  const byVersion = new Map(versions.map((row) => [String(row.version_id), { assetId: String(row.asset_id), projectId: (row.project_id as string | null) ?? null }]));
+  for (const ref of refs) {
+    const meta = byVersion.get(ref.version_id);
+    if (!meta) continue;
+    await tx`
+      INSERT INTO shared_asset_usages (asset_id, version_id, project_id, kind, result, actor_id, detail_json)
+      VALUES (
+        ${meta.assetId},
+        ${ref.version_id},
+        ${meta.projectId},
+        'cited',
+        'ok',
+        'scheduler',
+        ${tx.json({ report_kind: kind, report_id: reportId, section: ref.section } as never)}
+      )`;
+  }
 }

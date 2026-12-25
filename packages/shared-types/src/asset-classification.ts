@@ -142,3 +142,81 @@ export interface SharedAssetInputErrorDetail {
   preserve_draft: boolean;
   superseded_detail?: SharedAssetSupersededDetail;
 }
+
+// ---------- 共享资产使用记录与保留期策略（#1807） ----------
+
+export const sharedAssetUsageKinds = ["candidate", "delivered", "cited", "preview", "download"] as const;
+export type SharedAssetUsageKind = typeof sharedAssetUsageKinds[number];
+
+export const sharedAssetUsageResults = ["ok", "denied", "error", "unpreviewable"] as const;
+export type SharedAssetUsageResult = typeof sharedAssetUsageResults[number];
+
+export const sharedAssetUsageObservationStates = ["observed", "no_recorded_usage"] as const;
+export type SharedAssetUsageObservationState = typeof sharedAssetUsageObservationStates[number];
+
+export const sharedAssetRetentionActions = ["archive"] as const;
+export type SharedAssetRetentionAction = typeof sharedAssetRetentionActions[number];
+
+export const sharedAssetRetentionHoldReasons = [
+  "retention_disabled",
+  "policy_not_configured",
+  "within_retention_window",
+  "cited_by_report",
+  "attached_to_message",
+  "active_job_candidate",
+  "version_delivered",
+  "recent_access_observed",
+  "non_project_scope",
+  "quarantined",
+] as const;
+export type SharedAssetRetentionHoldReason = typeof sharedAssetRetentionHoldReasons[number];
+
+/** 单版本或整项资产的只读使用统计；区分交付/引用/服务端读取成功与拒绝/失败，未观察到记录不等于无价值。 */
+export interface SharedAssetUsageSummary {
+  observation_state: SharedAssetUsageObservationState;
+  candidate_count: number;
+  delivered_count: number;
+  cited_count: number;
+  preview_ok_count: number;
+  download_ok_count: number;
+  access_failed_count: number;
+  last_used_at: string | null;
+  last_accessed_at: string | null;
+}
+
+export interface SharedAssetVersionUsageSummary extends SharedAssetUsageSummary {
+  version_id: string;
+  version: number;
+  bytes: number;
+  created_at: string;
+}
+
+export interface SharedAssetRetentionProjection {
+  enabled: boolean;
+  retention_days: number | null;
+  action: SharedAssetRetentionAction;
+  eligible: boolean;
+  expires_at: string | null;
+  hold_reasons: SharedAssetRetentionHoldReason[];
+}
+
+export interface SharedAssetRetentionSweepItem {
+  asset_id: string;
+  logical_key: string;
+  current_version: number;
+  latest_version_created_at: string;
+  expires_at: string;
+}
+
+export interface SharedAssetRetentionSweepResult {
+  project_id: string;
+  dry_run: boolean;
+  retention_enabled: boolean;
+  retention_days: number | null;
+  action: SharedAssetRetentionAction;
+  scanned: number;
+  eligible_count: number;
+  archived_count: number;
+  protected_counts: Partial<Record<SharedAssetRetentionHoldReason, number>>;
+  candidates: SharedAssetRetentionSweepItem[];
+}

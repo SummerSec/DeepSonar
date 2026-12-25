@@ -1,12 +1,12 @@
 # Shared Asset BlobStore
 
-> 状态：**as-built（#41/#158/#871/#1039/#1144/#1489/#1512/#1649/#1806）**；索引见 [`README.md`](README.md)。
-> 同步日期 2026-12-24。FR-ASSET-003 / FR-ASSET-004 覆盖目录分类与更新、审计证据类规则与有界头部采样、业务标签筛选、阶段 B 作业选择接线与阶段 C 运行中 `request_shared_asset` 及双运行时 `published/` 按需只读子树交付。
+> 状态：**as-built（#41/#158/#871/#1039/#1144/#1489/#1512/#1649/#1806/#1807）**；索引见 [`README.md`](README.md)。
+> 同步日期 2026-12-24。FR-ASSET-003 / FR-ASSET-004 覆盖目录分类与更新、审计证据类规则与有界头部采样、业务标签筛选、按版本使用账本与显式保留期归档、阶段 B 作业选择接线与阶段 C 运行中 `request_shared_asset` 及双运行时 `published/` 按需只读子树交付。
 
 共享资产采用**元数据存 PostgreSQL、字节存可插拔 BlobStore** 的分层存储方案：
 
 - **数据库**：`shared_assets`、`shared_asset_versions`、`shared_asset_blobs`（记录 `content_sha256` 与逻辑路径 `blob_uri`）。
-- `shared_asset_version_classifications` 按版本保存结构建议和人工更正。`shared_asset_uploads` 记录本次写入的预留、字节数和到期时间。
+- `shared_asset_version_classifications` 按版本保存结构建议和人工更正。`shared_asset_usages` 按版本记录交付、报告引用与服务端预览/下载事实（区分 `ok` 与 `denied`/`error`/`unpreviewable`）。`shared_asset_uploads` 记录本次写入的预留、字节数和到期时间。`shared_asset_project_policies` 保存平台开关及默认关闭的项目级保留期策略（`retention_enabled=false`、`retention_days`、`retention_action='archive'`）。
 - **字节数据**：不写入 Postgres JSONB、Canvas 或 Graph YAML。
 - **逻辑键（与后端无关）**：
 
@@ -105,6 +105,7 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 2. **人工查阅与修改**。项目「数据」页位于 `/projects/:projectId/data`。普通目录只列出活跃资产，`query` 可匹配逻辑键和标签。消息中可以直接打开原附件。
    - `PATCH /shared-assets/:id` 要求内容版本和元数据校验值同时匹配。只改说明和标签时原地更新，改正文时创建不可变新版本并复查配额。
    - `DELETE /shared-assets/:id` 现要求必传请求头 `X-Expected-Version-Id`（已确认的 `version_id`）。旧页面、独立客户端及滚动更新期间缺头或格式非法请求统一返回 `400`，不修改资产也不写删除审计；服务端严禁自动重取最新版代删，调用方须刷新页面或升级客户端后再携带已确认的 `version_id` 提交。事务在行锁内复核写权限与当前版本，正文换版导致旧确认过期时返回 `409 asset_version_conflict` 且不删除或归档。无引用时删除资产元数据并保留内容供后续回收，有作业或消息引用时转为归档。隔离资产拒绝归档和删除，无论是否存在历史引用。
+   - [删除时](../apps/scheduler/src/domains/shared-assets/application.ts)还要检查作业快照中的候选目录。即使候选版本没有单独写入绑定表，快照引用的资产也只归档，保留原版本和内容摘要。
    - 项目包导入导出仍在 `/projects/:projectId/transfer`。本次未扩大原件导出范围。
 3. **Job 准备与按需只读交付（ADR-0033 阶段 C）**：取消启动期全量预挂载。Job 仅对必需初始交付项（或显式绑定的报告来源）经 BlobStore `materializeLocal` 写入受管卷 `published/` 子树；无候选且无初始文件的作业不建空卷；有候选且获准按需交付的普通 Worker 仅挂载受管卷 `published/` 只读子树至 `/workspace/.deepsonar/shared`（同卷根兄弟目录 `staging/` 与 `host-meta/` 绝不暴露给来宾），运行中按需经 `request_shared_asset` 实时复核权限/完整性/租约/额度后硬链接原子发布并记入 `job_attempt_effects`（`effect_kind = 'shared_asset_deliver'`，`replay_policy = 'never'`）。`mark_job_done.report_citations` 仅接纳本 Attempt 在 `job_attempt_effects` 中已确认结算为 `delivered` 的共享资产来源。
 
@@ -165,6 +166,10 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 | 预期版本或元数据校验值过期 | 返回冲突。连接中断后应先读取目录或详情核对结果，不能据此推断写入失败 |
 
 管理接口见[接口规格](architecture/09-interface-specs.md#共享资产预览编辑删除与发现增强)和[契约](../apps/scheduler/src/domains/shared-assets/management-contract.ts)。复核时分别测试跨项目同名文件、同一版本多领域命中、更正与补算并发、更新后查阅旧版引用、审计失败回滚、只读和平台权限。后续网页交付须另测小屏筛选、输入法、取消、撤销、冲突时保留输入和空结果。
+
+- **使用记录与保留期策略（#1807）**：目录列表与详情接口只读投影每项资产的 `usage`（`observation_state`、`candidate_count`、`delivered_count`、`cited_count`、`preview_ok_count`、`download_ok_count`、`access_failed_count`、`last_used_at`、`last_accessed_at`）与 `retention`（`enabled`、`retention_days`、`action`、`eligible`、`expires_at`、`hold_reasons`），详情另按版本拆分 `versions_usage`。无使用记录如实标示为 `no_recorded_usage`，不得将其等同于无价值或可删除。自动归档默认关闭，仅在项目显式启用 `retention_enabled=true` 与 `retention_days` 后由[保留巡检](../apps/scheduler/src/domains/shared-assets/usage-retention.ts)按整项资产全版本评估：任一版本存在交付、报告引用、人工消息附件、任一活跃作业候选（`pending`/`claimed`/`provisioning`/`running`/`waiting_human`）或保留期内服务端访问时均受保护不归档；到期项仅执行可恢复归档（`status='archived'`，支持 `POST /shared-assets/:id/restore` 恢复），不改写冻结报告引用，且保留巡检不执行任何物理 CAS Blob 删除（保护项目知识与技能目录等共享 Blob 引用）。巡检周期见 [config.ts](../apps/scheduler/src/config.ts) `DEEPSONAR_SHARED_ASSET_RETENTION_INTERVAL_SEC`。
+
+活跃作业的候选保护同时检查版本绑定表和同项目的冻结目录 `agent_snapshot_json.shared_assets`。只要任一版本仍在活跃作业的冻结目录中，即使没有绑定行，也保留整项项目资产。两处引用按作业和版本去重。冻结目录只用于判断保留资格，不增加历史候选次数，也不算实际使用。
 
 ### 按原消息查阅附件（#1649）
 

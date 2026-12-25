@@ -21,7 +21,7 @@ import {
   patchCanvasConvergence,
   resolveAgentSnapshotForJob,
 } from "./core.js";
-import { recordJobSharedAssets, resolveExplicitReportSourceContext } from "./domains/shared-assets/index.js";
+import { recordSnapshotSharedAssets, resolveExplicitReportSourceContext } from "./domains/shared-assets/index.js";
 import { freezeAgentSnapshotNetworkPolicy } from "./domains/role-runtime-snapshot/index.js";
 import { runFindingResearchBestEffort } from "./domains/finding-research/index.js";
 import { careSeverityMeta, evaluateAnalysisCompleteGate, type FindingStatusProblem } from "./verify.js";
@@ -1080,7 +1080,7 @@ export async function maybeDispatchFindingReport(
       followup_depth: 0,
     })}
     RETURNING id`;
-  await recordJobSharedAssets(tx as unknown as typeof sql, job.id as string, runtimeSnapshot.shared_assets ?? []);
+  await recordSnapshotSharedAssets(tx as unknown as typeof sql, job.id as string, runtimeSnapshot);
   if (!job?.id) return { dispatched: false, reason: "insert_failed" };
   await tx`
     INSERT INTO finding_reports ${tx({
@@ -1351,7 +1351,7 @@ export async function maybeDispatchReport(
       followup_depth: 0,
     })}
     RETURNING id`;
-  await recordJobSharedAssets(tx as unknown as typeof sql, job.id as string, runtimeSnapshot.shared_assets ?? []);
+  await recordSnapshotSharedAssets(tx as unknown as typeof sql, job.id as string, runtimeSnapshot);
   const reportJobId = job?.id as string | undefined;
   if (!reportJobId) return { dispatched: false, reason: "insert_failed" };
 

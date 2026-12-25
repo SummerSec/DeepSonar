@@ -21,6 +21,13 @@ import {
 } from "./application.js";
 import { CorrectAssetBody, UpdateAssetBody } from "./management-contract.js";
 import { buildSharedAssetPreview } from "./preview.js";
+import {
+  emptySharedAssetUsageSummary,
+  loadSharedAssetUsageProjections,
+  readSharedAssetProjectPolicy,
+  recordSharedAssetUsageBestEffort,
+  sweepProjectSharedAssetRetention,
+} from "./usage-retention.js";
 import { withVerifiedAssetRead } from "./verified-read.js";
 import { countPendingAssetClassifications, requestAssetClassificationBackfill } from "./classification-backfill.js";
 import { ASSET_RULE_REVISION } from "./recognition.js";
@@ -266,7 +273,18 @@ async function serveAsset(
       resourceType: "shared_asset", resourceId: String(asset.id) };
     const reference = { version_id: asset.version_id, message_id: asset.message_id, report_id: asset.report_id };
     const reject = async (code: string, result: "denied" | "error") => {
-      await audit(req, { ...entry, result, errorCode: code, after: reference });
+      await Promise.all([
+        audit(req, { ...entry, result, errorCode: code, after: reference }),
+        recordSharedAssetUsageBestEffort({
+          assetId: String(asset.id),
+          versionId: String(asset.version_id),
+          projectId: (asset.project_id as string | null) ?? null,
+          kind: operation,
+          result,
+          actorId: req.actor?.name ?? null,
+          detail: { source, error_code: code },
+        }),
+      ]);
       if (code === "asset_read_busy") reply.header("retry-after", "1");
       return reply.code(code === "asset_unavailable" || code === "asset_read_busy" ? 503 : 409).send({ error: code });
     };
@@ -319,8 +337,22 @@ async function serveAsset(
           reply.send(source === "current" ? { ...preview, version_id: live.version_id,
             metadata_etag: sharedAssetMetadataEtag(meta.version, live.labels_json) } : preview);
         }
-        await Promise.all([reply, audit(req, { ...entry, after: preview
-          ? { ...after, previewable: preview.previewable, truncated: preview.truncated } : after })]);
+        await Promise.all([
+          reply,
+          audit(req, { ...entry, after: preview
+            ? { ...after, previewable: preview.previewable, truncated: preview.truncated } : after }),
+          recordSharedAssetUsageBestEffort({
+            assetId: String(asset.id),
+            versionId: String(asset.version_id),
+            projectId: (asset.project_id as string | null) ?? null,
+            kind: operation,
+            result: preview && !preview.previewable ? "unpreviewable" : "ok",
+            actorId: req.actor?.name ?? null,
+            detail: preview
+              ? { source, previewable: preview.previewable, truncated: preview.truncated }
+              : { source },
+          }),
+        ]);
       });
     } finally {
       reply.raw.off("close", abort);
@@ -353,17 +385,109 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
   app.get("/projects/:id/shared-assets/policy", async (req, reply) => {
     const projectId = Id.parse((req.params as { id: string }).id);
     if (!requireProject(req, reply, projectId)) return;
-    const [policy] = await sql`SELECT * FROM shared_asset_project_policies WHERE project_id=${projectId}`;
-    return policy ? { ...policy, revision: Number(policy.revision) }
-      : { project_id: projectId, platform_enabled: false, revision: 0 };
+    return readSharedAssetProjectPolicy(sql, projectId);
   });
   app.patch("/projects/:id/shared-assets/policy", async (req, reply) => {
     const projectId = Id.parse((req.params as { id: string }).id);
     if (!requireProject(req, reply, projectId) || !requireWriter(req, reply)) return;
-    const body = z.object({ platform_enabled: z.boolean() }).strict().parse(req.body);
-    const [policy] = await sql`INSERT INTO shared_asset_project_policies (project_id,platform_enabled,updated_by) VALUES (${projectId},${body.platform_enabled},${req.actor?.name ?? "anonymous"}) ON CONFLICT (project_id) DO UPDATE SET platform_enabled=EXCLUDED.platform_enabled,revision=shared_asset_project_policies.revision+1,updated_by=EXCLUDED.updated_by,updated_at=now() RETURNING *`;
-    await audit(req, { action: "shared_asset.policy.update", projectId, resourceType: "shared_asset_policy", resourceId: projectId, after: { platform_enabled: body.platform_enabled, revision: policy.revision } });
-    return { ...policy, revision: Number(policy.revision) };
+    try {
+      const body = z.object({
+        platform_enabled: z.boolean().optional(),
+        retention_enabled: z.boolean().optional(),
+        retention_days: z.number().int().min(1).max(3650).nullable().optional(),
+      }).strict().refine(
+        (input) => input.platform_enabled !== undefined || input.retention_enabled !== undefined || input.retention_days !== undefined,
+        { message: "至少指定 platform_enabled、retention_enabled 或 retention_days 之一" },
+      ).parse(req.body);
+      const updated = await sql.begin(async (tx) => {
+        const before = await readSharedAssetProjectPolicy(tx, projectId);
+        const nextPlatformEnabled = body.platform_enabled ?? before.platform_enabled;
+        const nextRetentionEnabled = body.retention_enabled ?? before.retention_enabled;
+        const nextRetentionDays = body.retention_days === undefined ? before.retention_days : body.retention_days;
+        if (nextRetentionEnabled && nextRetentionDays == null) {
+          throw new Error("asset_retention_days_required");
+        }
+        const [saved] = await tx`
+          INSERT INTO shared_asset_project_policies (
+            project_id, platform_enabled, retention_enabled, retention_days, retention_action, updated_by
+          ) VALUES (
+            ${projectId}, ${nextPlatformEnabled}, ${nextRetentionEnabled}, ${nextRetentionDays}, 'archive', ${req.actor?.name ?? "anonymous"}
+          )
+          ON CONFLICT (project_id) DO UPDATE SET
+            platform_enabled = EXCLUDED.platform_enabled,
+            retention_enabled = EXCLUDED.retention_enabled,
+            retention_days = EXCLUDED.retention_days,
+            retention_action = 'archive',
+            revision = shared_asset_project_policies.revision + 1,
+            updated_by = EXCLUDED.updated_by,
+            updated_at = now()
+          RETURNING *`;
+        await recordDurableAudit(req, {
+          action: "shared_asset.policy.update",
+          projectId,
+          resourceType: "shared_asset_policy",
+          resourceId: projectId,
+          before: {
+            platform_enabled: before.platform_enabled,
+            retention_enabled: before.retention_enabled,
+            retention_days: before.retention_days,
+            revision: before.revision,
+          },
+          after: {
+            platform_enabled: Boolean(saved.platform_enabled),
+            retention_enabled: Boolean(saved.retention_enabled),
+            retention_days: saved.retention_days == null ? null : Number(saved.retention_days),
+            retention_action: "archive",
+            revision: Number(saved.revision),
+          },
+        }, tx as unknown as typeof sql);
+        return {
+          ...saved,
+          platform_enabled: Boolean(saved.platform_enabled),
+          retention_enabled: Boolean(saved.retention_enabled),
+          retention_days: saved.retention_days == null ? null : Number(saved.retention_days),
+          retention_action: "archive" as const,
+          revision: Number(saved.revision),
+        };
+      });
+      return updated;
+    } catch (error) { return errorReply(reply, error); }
+  });
+  app.post("/projects/:id/shared-assets/retention/sweep", async (req, reply) => {
+    const projectId = Id.parse((req.params as { id: string }).id);
+    if (!requireProject(req, reply, projectId) || !requireWriter(req, reply)) return;
+    try {
+      const body = z.object({
+        dry_run: z.boolean().default(true),
+        limit: z.number().int().min(1).max(200).optional(),
+      }).strict().parse(req.body ?? {});
+      if (!body.dry_run) {
+        const policy = await readSharedAssetProjectPolicy(sql, projectId);
+        if (!policy.retention_enabled || !policy.retention_days) {
+          return reply.code(409).send({ error: "asset_retention_disabled" });
+        }
+      }
+      const result = await sweepProjectSharedAssetRetention({
+        projectId,
+        dryRun: body.dry_run,
+        limit: body.limit,
+        actorType: "user",
+        actorId: req.actor?.name ?? "anonymous",
+      });
+      await audit(req, {
+        action: "shared_asset.retention.sweep",
+        projectId,
+        resourceType: "shared_asset_policy",
+        resourceId: projectId,
+        after: {
+          dry_run: result.dry_run,
+          scanned: result.scanned,
+          eligible_count: result.eligible_count,
+          archived_count: result.archived_count,
+        },
+      });
+      return result;
+    } catch (error) { return errorReply(reply, error); }
   });
 
   app.get("/findings/:id/shared-assets", async (req, reply) => {
@@ -433,6 +557,44 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
     } catch (error) { return errorReply(reply, error); }
   });
 
+  app.post("/shared-assets/:id/restore", async (req, reply) => {
+    try {
+      const id = Id.parse((req.params as { id: string }).id);
+      const asset = await resolveAsset(req, id);
+      if (!requireWriter(req, reply, asset.scope_type === "platform")) return;
+      return await sql.begin(async (tx) => {
+        const [current] = await tx`
+          SELECT id, status, scope_type, project_id, finding_id, logical_key
+            FROM shared_assets
+           WHERE id = ${id}
+           FOR UPDATE`;
+        if (!current) throw new Error("asset_not_found");
+        if (current.status === "quarantined") throw new Error("asset_quarantined");
+        if (current.status !== "archived") throw new Error("asset_not_archived_conflict");
+        const [collision] = current.scope_type === "platform"
+          ? await tx`SELECT id FROM shared_assets WHERE scope_type='platform' AND logical_key=${String(current.logical_key)} AND status='active' AND id<>${id} LIMIT 1`
+          : current.scope_type === "finding"
+            ? await tx`SELECT id FROM shared_assets WHERE scope_type='finding' AND finding_id=${String(current.finding_id)} AND logical_key=${String(current.logical_key)} AND status='active' AND id<>${id} LIMIT 1`
+            : await tx`SELECT id FROM shared_assets WHERE scope_type='project' AND project_id=${String(current.project_id)} AND logical_key=${String(current.logical_key)} AND status='active' AND id<>${id} LIMIT 1`;
+        if (collision) throw new Error("asset_restore_key_conflict");
+        const [restored] = await tx`
+          UPDATE shared_assets
+             SET status = 'active', archived_at = NULL
+           WHERE id = ${id}
+           RETURNING *`;
+        await recordDurableAudit(req, {
+          action: "shared_asset.restore",
+          projectId: asset.project_id as string | null,
+          resourceType: "shared_asset",
+          resourceId: id,
+          before: { status: "archived" },
+          after: { status: "active", logical_key: String(current.logical_key) },
+        }, tx as unknown as typeof sql);
+        return restored;
+      });
+    } catch (error) { return errorReply(reply, error); }
+  });
+
   app.get("/reports/:id/citations/:versionId/content", (req, reply) => serveAsset(req, reply, "citation", "download"));
   app.get("/reports/:id/citations/:versionId/preview", (req, reply) => serveAsset(req, reply, "citation", "preview"));
   app.get("/shared-assets/:id", async (req, reply) => {
@@ -442,6 +604,13 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
       if (row.status !== "active") return reply.code(409).send({
         error: row.status === "quarantined" ? "asset_quarantined" : "asset_archived",
       });
+      const projections = await loadSharedAssetUsageProjections(sql, [{
+        id: String(row.id),
+        scope_type: row.scope_type as SharedAssetScope,
+        project_id: (row.project_id as string | null) ?? null,
+        status: row.status as "active" | "archived" | "quarantined",
+      }]);
+      const projection = projections.get(String(row.id));
       // 显式选择人用字段。查阅分类、说明和当前版号不读取原件。
       return {
         id: row.id, scope_type: row.scope_type, project_id: row.project_id, finding_id: row.finding_id,
@@ -452,6 +621,12 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
         content_sha256: row.content_sha256, content_type: row.content_type, bytes: Number(row.bytes),
         metadata_etag: sharedAssetMetadataEtag(Number(row.version), row.labels_json),
         classification: classificationDetail(row.version_classification ?? undefined),
+        usage: projection?.usage ?? emptySharedAssetUsageSummary(),
+        versions_usage: projection?.versions_usage ?? [],
+        retention: projection?.retention ?? {
+          enabled: false, retention_days: null, action: "archive" as const,
+          eligible: false, expires_at: null, hold_reasons: ["retention_disabled"],
+        },
       };
     } catch (error) { return errorReply(reply, error); }
   });

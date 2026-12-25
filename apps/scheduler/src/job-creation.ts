@@ -3,7 +3,7 @@ import type { sql } from "./db.js";
 import type { CreateJobInput } from "./core.js";
 import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index.js";
 import { freezeJobRuntimeConfiguration } from "./job-runtime-freeze.js";
-import { emptyIsolatedSharedAssetsSnapshot, recordJobSharedAssets } from "./domains/shared-assets/index.js";
+import { emptyIsolatedSharedAssetsSnapshot, recordSnapshotSharedAssets } from "./domains/shared-assets/index.js";
 import { sha256 } from "./domains/project-knowledge/types.js";
 import { isolateKnowledgeJob } from "./domains/project-knowledge/job-isolation.js";
 import { recordPtyContinuationConsent } from "./domains/job-lifecycle/pty-continuation-consent.js";
@@ -39,6 +39,6 @@ export async function persistPreparedJob(
   if (input.ptyContinuationConsentActorId !== undefined) {
     await recordPtyContinuationConsent(tx, created, input.ptyContinuationConsentActorId);
   }
-  await recordJobSharedAssets(tx, String(created.id), snapshotWithKnobs.shared_assets ?? []);
+  await recordSnapshotSharedAssets(tx, String(created.id), snapshotWithKnobs);
   return { created, snapshotWithKnobs };
 }

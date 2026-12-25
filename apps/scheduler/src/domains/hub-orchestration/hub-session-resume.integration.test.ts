@@ -345,6 +345,40 @@ if (!testDatabaseUrl) {
       assert.equal(crossCanvasRejected.status, "rejected");
       assert.equal(crossCanvasRejected.reason, "source_hub_not_terminal");
 
+      // 7. 真实 PG 停机/未决效果/撤权边界：来源存在 effect_pending、或最新终态 Hub 已 cancelled 时，严禁自动续接或原生导入
+      await sql`
+        INSERT INTO job_attempt_effects (attempt_id, job_id, effect_id, effect_kind, status)
+        VALUES (${explicitAttemptId}, ${explicitHubId}, 'eff-pending-guard', 'agent_run', 'effect_pending')`;
+      const pendingBlocked = await prepareHubResumeContext(sql, {
+        jobId: newHubJobId,
+        canvasId,
+        payloadJson: { trigger: { kind: "human_message", resume_from_job_id: explicitHubId } },
+        snapshot: piSnapshot,
+        managedSecrets: [],
+      });
+      assert.ok(pendingBlocked);
+      assert.equal(pendingBlocked.status, "rejected");
+      assert.equal(pendingBlocked.reason, "source_unsettled_effects");
+      assert.equal(pendingBlocked.nativeSession, undefined);
+
+      const cancelledHubId = randomUUID();
+      await sql`
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json, finished_at, created_at)
+        VALUES (
+          ${cancelledHubId}, ${projectId}, ${canvasId}, 'hub_reason', 'cancelled',
+          ${sql.json({ runtime_evidence: { canvas_revision: "22" } })},
+          ${sql.json(dshSnapshot)},
+          '2026-12-20T12:00:00.000Z', '2026-12-20T11:55:00.000Z'
+        )`;
+      const autoBlockedByCancelled = await prepareHubResumeContext(sql, {
+        jobId: newHubJobId,
+        canvasId,
+        payloadJson: { trigger: { kind: "graph_progress" } },
+        snapshot: dshSnapshot,
+        managedSecrets: [],
+      });
+      assert.equal(autoBlockedByCancelled, null, "最新终态 Hub 被取消时不得静默回退续接更早的成功轮次");
+
     } finally {
       try {
         if (cleanupEvidence) await cleanupEvidence();

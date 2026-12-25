@@ -301,6 +301,9 @@ function nextActionFor(input: {
   if (input.code === "graph_query_budget_exceeded") {
     return "收窄查询或改用 overview；不要试图一次拉全图。预算耗尽后停止 graph_query。";
   }
+  if (input.code === "finding_evidence_insufficient" || input.code === "finding_impact_ungrounded") {
+    return "按 expected 补齐可定位的实证证据引用（evidence_refs / artifact 句柄）或实证 observed_impact，勿将潜在假设冒充已发生结果；本次拒绝不终止当前 Job，修正后使用新的 Idempotency-Key 重新调用 emit_finding。";
+  }
   if (input.expected && typeof input.expected === "object" && input.expected !== null && "kind" in input.expected
     && (input.expected as { kind?: string }).kind === "payload_file_exclusive") {
     return `外层仅保留 {"payload_file":"<relative-path>"}，将 ${input.path ?? "其他字段"} 写入该 JSON 文件顶层。若先前提交的结果仍未知，停止并对账，不得自动重试或换 key 重放。`;

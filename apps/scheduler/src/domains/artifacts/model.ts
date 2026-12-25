@@ -204,6 +204,7 @@ export function findingProposalToArtifact(
         rule_id: finding.rule_id,
         quantities: finding.quantities,
         impact: finding.impact,
+        deterministic_poc: finding.deterministic_poc,
         vulnology: finding.vulnology,
         derived_from_finding_ids: finding.derived_from_finding_ids,
       }),

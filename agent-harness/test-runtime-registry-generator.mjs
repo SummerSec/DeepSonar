@@ -64,6 +64,7 @@ function writeDescriptors({ optional = "all", mutate } = {}) {
       platforms: ["linux/amd64", "linux/arm64"],
       size_bytes: 100 + index,
       platform_size_bytes: { "linux/amd64": 100 + index, "linux/arm64": 120 + index },
+      tools: [{ name: "git", version: "2.39.5", capabilities: ["source-control"] }],
       manual: { ...manual },
       registry_records: records,
     };
@@ -106,6 +107,7 @@ try {
     assert.match(version.registry_refs["aliyun-acr"], /^crpi-6s5wwv0nhl6dq1l0\.cn-hangzhou\.personal\.cr\.aliyuncs\.com\/summersec\//);
     assert.equal(version.image_ref, version.registry_refs.github);
     assert.equal(version.registry_evidence.github.inspect_digest, digest);
+    assert.deepEqual(version.tools, [{ name: "git", version: "2.39.5", capabilities: ["source-control"] }]);
     assert.deepEqual(version.manual, manual);
   }
   execFileSync(process.execPath, [generator, "--check", outputPath], { stdio: "pipe" });
@@ -175,6 +177,12 @@ try {
   });
   assertGenerationFails(/manual sha256/i, (descriptor, imageKey) => {
     if (imageKey === "deepsonar-base") descriptor.manual.sha256 = "invalid";
+  });
+  assertGenerationFails(/tools/i, (descriptor, imageKey) => {
+    if (imageKey === "deepsonar-base") descriptor.tools = [];
+  });
+  assertGenerationFails(/tools/i, (descriptor, imageKey) => {
+    if (imageKey === "deepsonar-base") descriptor.tools = [{ name: "git", version: "2.39.5", extra: true }];
   });
 
   const assertRegistryCheckFails = (message, mutate) => {
@@ -353,6 +361,44 @@ try {
   assert.equal(replaced.length, 1);
   assert.equal(replaced[0].digest, freshDigest);
   assert.equal(replaced[0].version, "0.6.6", "a fresh digest carries the new release version");
+
+  // 未变摘要自动补齐缺失的 tools 与 tools_manifest_sha256，遇到冲突时按 fail closed 拒绝。
+  const toolsShaA = "1".repeat(64);
+  const toolsShaB = "2".repeat(64);
+  const toolsA = [{ name: "curl", version: "8.18.0-2", capabilities: ["http-client"] }];
+  const toolsB = [{ name: "curl", version: "bundled", capabilities: ["http-client"] }];
+  const backfilled = versionsForUnchangedDigest(previous, {
+    ...next,
+    tools_manifest_sha256: toolsShaA,
+    tools: toolsA,
+  });
+  assert.equal(backfilled.length, 1);
+  assert.equal(backfilled[0].version, "0.6.4", "backfill keeps the original version for an unchanged digest");
+  assert.equal(backfilled[0].tools_manifest_sha256, toolsShaA);
+  assert.deepEqual(backfilled[0].tools, toolsA);
+
+  const unchanged = versionsForUnchangedDigest(backfilled, {
+    ...next,
+    tools_manifest_sha256: toolsShaA,
+    tools: structuredClone(toolsA),
+  });
+  assert.equal(unchanged, backfilled, "matching tools and tools_manifest_sha256 keep previous versions array intact");
+
+  const shaOnlyBackfilled = versionsForUnchangedDigest(
+    [{ ...previous[0], tools: toolsA }],
+    { ...next, tools_manifest_sha256: toolsShaA, tools: structuredClone(toolsA) },
+  );
+  assert.equal(shaOnlyBackfilled[0].tools_manifest_sha256, toolsShaA);
+  assert.deepEqual(shaOnlyBackfilled[0].tools, toolsA);
+
+  assert.throws(
+    () => versionsForUnchangedDigest(backfilled, { ...next, tools_manifest_sha256: toolsShaA, tools: toolsB }),
+    /conflicting runtime tools metadata/,
+  );
+  assert.throws(
+    () => versionsForUnchangedDigest(backfilled, { ...next, tools_manifest_sha256: toolsShaB, tools: toolsA }),
+    /conflicting tools_manifest_sha256 metadata/,
+  );
 }
 
 console.log("runtime registry generator v2 descriptors, optional channels, strict evidence and v1 check passed");

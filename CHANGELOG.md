@@ -1,5 +1,66 @@
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-25
+
+### 新增
+
+- **DeepSonar-Vulnology 默认自动组装、分级 fail-open、事务外预评估与管理员复核备注（#1809 / #1816）**。
+  - 在 `apps/scheduler/src/config.ts` 新增 `DEEPSONAR_VULNOLOGY_AUTO_REQUEST`（默认 `true`，2026-12-25 核对）、`DEEPSONAR_VULNOLOGY_ENFORCE_PROFILES`（按 profile 白名单渐进切硬门）与 `DEEPSONAR_VULNOLOGY_MAX_PENDING`（默认 `16`、上限 `256`，2026-12-25 核对）；无显式请求且开启 `autoRequest` 时，宿主仅从已采纳独立 Fact 的完整结构化机理字段组装受支持 `CWE-*` 规则或 `finding.gate` 策略快照，不支持或字段不全落 `not_applicable`，绝不从 maker 文本猜测补全。
+  - 实现分级 fail-open（`unavailable` / `not_applicable` / `deduction_only` 与未强制要求的 `skipped_no_request` 永不阻断，仅完整性/来源绑定冲突或锚定可信前提下的 `rejected`/`safe` 置 `would_block=true`）；通过 `apps/scheduler/src/verify-vulnology-orchestration.ts` 将 Lean 4 IPC 与权威摘要查询移至 DB 事务外预评估或观察期事务外异步补齐，并在 `vulnology-client.ts` 接入队列背压与超时降级。
+  - 新增 `POST /findings/:id/vulnology/override`（仅限 `admin` 权限，普通 `findings:write` 返 `403`；请求体复用严格契约 `VulnologyOverrideBody`，必填 `reason` 与 `subject_revision`，失配返 `409`），同事务写不可变审计 `finding.vulnology.override`；该操作仅作内部可审计人工复核备注，绝不清除 `blocking` 或绕过自动形式化/完整性门禁，绝不伪造 `formal_verified=true`，不改写历史轮次或 `verify_status`，且导出报告脱敏不披露内部 `actor_id` 或备注正文；同步补齐 `deepsonar_vulnology_would_block_total` / `auto_request_total` / `override_total` 指标与回归单测 `vulnology-auto-failopen.test.ts`。
+- **域无关托管确定性复现验证原语与 Finding 实证影响/证据质量门禁（#1818）**。
+  - 新增 `packages/shared-types/src/deterministic-poc.ts` 与 `apps/scheduler/src/deterministic-poc-verifier.ts`，复用既有 `canvas_nodes` / `findings` / `finding_verification_rounds`（无 Schema 变更、仅追加新 Fact 不改写历史记录），支持 `exit_code_crash`、`differential_response`、`oast_receipt`、`log_pattern` 四类域无关客观预言机；对恒真弱断言、缺失独立阴性对照组、SHA-256 摘要不符、未通过冻结目标授权核验（`authorization_verified !== true`）、越权镜像/目标及 `effect_pending`/`unknown`/`replay_policy=never` 全部 fail closed 且禁止自动重放。
+  - 在 `apps/scheduler/src/finding-impact.ts`、`control-input.ts` 与 `side-effects.ts` 为 `emit_finding` 落地 `security.vulnerability` 可修正实证证据质量门禁：要求至少 1 条可定位实证引用（`evidence_refs` / 关联实证句柄 / `deterministic_poc`），拆分 `observed_impact`（本轮实证影响）与 `potential_impact`（潜在未验证影响，不得单独过门或作为定级依据），可修正拒绝返回 `model_correctable` `RepairFeedback` 同会话闭环而不终止当前 Job。
+  - 在 `verify.ts`、`verify-confirm-gate.ts`、`verify-evidence-chain.ts` 与 `verify-evidence-projection.ts` 接入 `job_type === "platform_verifier"` 独立身份校验与 Verify Prompt 白名单投影（剥离非平台伪造声明）；`evaluateConfirmGate` 对高危/严重继续强制独立 `review + test` 双证，对中危/低危具备合格 `platform_verifier` 确定性复现 Fact 时提供免额外 LLM review 快车道收口（绝不豁免 `observed_impact`、`subject_revision`、阴性对照与不可变历史证据完整门）；附对抗单测 `deterministic-poc-verifier.test.ts`。
+- **共享资产按版本使用账本与默认关闭的可恢复保留策略（#1807 / #1814，Schema 102）**。
+  - 新增 `shared_asset_usages` 表及两项索引（按版本记录交付、报告引用与服务端预览/下载的 `ok` / `denied` / `error` / `unpreviewable` 事实，无记录以 `no_recorded_usage` 呈现，绝不等同于无价值），并在 `shared_asset_project_policies` 扩展默认关闭的可选项目保留期列（`retention_enabled=false`、`retention_days`、`retention_action='archive'`），将 `SCHEMA_VERSION` 由 `101` 递增至 `102`。
+  - 新增 `apps/scheduler/src/domains/shared-assets/usage-retention.ts`、`POST /projects/:id/shared-assets/retention/sweep`（默认 `dry_run=true`，未开启保留策略拒绝非干跑返 `409 asset_retention_disabled`）、`POST /shared-assets/:id/restore` 及后台巡检循环（周期见 `apps/scheduler/src/config.ts` `DEEPSONAR_SHARED_ASSET_RETENTION_INTERVAL_SEC`）；保留评估按整项资产全版本聚合，严格保护报告引用、人工消息附件、5 种活跃状态 Job（`pending`/`claimed`/`provisioning`/`running`/`waiting_human`）及近期访问，仅执行可恢复归档，绝不物理删除 CAS Blob。
+- **共享资产审计证据类识别规则、有界头部采样与业务标签筛选（#1806 / #1813）**。
+  - 扩展 `packages/shared-types/src/asset-classification.ts` 与 `apps/scheduler/src/domains/shared-assets/recognition-rules.ts`，将 `ASSET_RULE_REVISION` 递增至 `11`（2026-12-25 核对，常量见 `recognition.ts`），新增 POSIX TAR/GZIP 归档头、SARIF、结构化 JSON 记录集/测试结果、NDJSON/JSONL、多语句源码（Shebang/JS/TS/Python/C/C++/Go/Rust）与扩展时间戳日志识别；对超出 `ASSET_INSPECTION_MAX_BYTES` 且不超过 `ASSET_HEAD_SAMPLE_MAX_FILE_BYTES`（常量见 `recognition.ts`）的大文件实施有界头部采样并保留 `limit` 语义，修复 UTF-8 采样边界截断与无 shebang Python 注释误判。
+  - 三类目录接口新增可选业务标签精确筛选 `label=key=value`（与内容分类严格分离）；新增管理员全局重算入口 `POST /platform/shared-assets/reclassify`（仅限 `assets:manage` 管理员，支持 `{dry_run: true}` 只读统计全局待补算并写 `scope: "global"` 审计，保留人工更正与历史版本）。
+- **沙箱受治理控制面 CLI `deepsonar-ctl` 与 `goal_dispatcher` 同错连续熔断（#1819）**。
+  - 新增 `packages/runtime-sandbox/src/control-cli.ts` 及行为回归 `control-cli.test.ts`：在非只读且授权控制 API 的真实 Job 启动时自动物化 `/workspace/.deepsonar/bin/deepsonar-ctl` 并前置 `PATH`（只读会话严禁物化），经同一 Job-scoped HTTP Control API 提供 `capabilities` / `schema` / `op` / `receipt` 子命令；仅在进程内经 `readPrivateCredential` 读取 `DEEPSONAR_CONTROL_TOKEN_FILE`，自动附带 UUID `Idempotency-Key` 与 `mark_job_done` 修订头，采用最小化固定错误码并对令牌与常见凭据模式脱敏，对 5xx/超时严禁自动重放 `POST`，不构成第二通道。
+  - 新增 `apps/scheduler/src/domains/project-goal-autopilot/circuit-breaker.ts` 并接入终态落库与评估门禁两层：当 `goal_dispatcher` 在同一 `(goal_round_id, goal_revision)` 下因同一不可自动恢复错误连续失败达到阈值（常量见 `GOAL_DISPATCHER_SAME_ERROR_CIRCUIT_THRESHOLD`，2026-12-25 核对为 `3`）时自动暂停本轮 autopilot 并输出可行动排查指引与 `deepsonar_goal_autopilot_circuit_trips_total` 指标，人工 `resume`/`recheck` 或修订目标后写入 `circuit_breaker_reset` 边界重置计数。
+
+### 变更
+
+- **默认启用无凭据纯净预热沙箱池与 Pi 单命令截止时间保护（#1819）**。
+  - 在 `apps/scheduler/src/config.ts`、`deploy/.env.example`、`deploy/docker-compose.opensandbox.prod.yml` 与 `deploy/docker-compose.real.yml` 将 `DEEPSONAR_SANDBOX_WARM_POOL_SIZE` 默认值由 `0` 提升为 `2`（2026-12-25 核对，范围 `0..8`，设 `0` 可显式关闭）并透传 `DEEPSONAR_SANDBOX_WARM_POOL_IDLE_TTL_SEC`（默认 `300`，2026-12-25 核对），仍受 worker 槽位余量上限与借出即焚零凭据约束。
+  - 升级 `packages/runtime-sandbox/src/pi-shell-timeout.ts`：保留字符串型合法短超时，结合 `DEEPSONAR_JOB_DEADLINE_AT` 动态收紧单条 `bash`/`powershell` 超时（预留收口余量与最小下限见 `pi-shell-timeout.ts`），并在超时失败的 `tool_result` 上附加非控制面自愈提示而不干预 Control API `RepairFeedback`。
+- **消减共享资产版本绑定表写放大并保持画布历史隔离（#1817）**。
+  - 优化 `apps/scheduler/src/domains/shared-assets/job-selection.ts`、`on-demand-delivery.ts` 及全路径作业创建入口：保持作业快照中完整授权候选目录，非消费隔离角色零盲挂普通候选，普通 Worker 按 `DEFAULT_WORKER_JOB_ASSET_VERSION_BIND_LIMIT`（常量见 `job-selection.ts`）有界预绑定并在按需交付成功后补记；删除路径（`application.ts`）补查作业冻结快照，命中快照引用时只归档以防误删历史资产；新增 `shared-asset-binding.test.ts` 与 `shared-asset-binding.integration.test.ts`，同步验证覆盖前沿明细严格限定于当前画布。
+- **同步 `v0.9.1` 随附的运行镜像清单与平台镜像摘要（#1811）**。
+- **同步 `v0.10.0` 发版前架构视图、规格、专题与提案保鲜**：更新 `DESIGN.md`、`docs/README.md`、`docs/PERFORMANCE_AND_RELIABILITY_100X_PROPOSAL.md`、`docs/DELIVERY_AUTOMATION.md`、`docs/AGENT_CLI_RUNTIME_ADAPTERS.md`、`docs/architecture/README.md`、`docs/architecture/01-system-specification.md`、`docs/architecture/08-data-architecture.md`、`docs/architecture/09-interface-specs.md`、`docs/architecture/12-risks-and-tech-debt.md` 与 `docs/architecture/traceability.md`。
+
+### 修复
+
+- **修复运行时镜像工具清单入库、零进程本地探测与按需目录边界（#1815）**。
+  - 在 `apps/scheduler/src/runtime-image-tools.ts`、`runtime-image-registry-contract.ts`、`apps/image-admission/src/tool-manifest.ts`、`.github/workflows/release.yml` 与 `agent-harness/generate-runtime-image-registry.mjs` 落地受校验的官方目录 `versions[].tools` 声明，补齐 `deploy/runtime-image-registry.json` 全部官方镜像工具清单并在同步/准入时写入 `runtime_image_versions.tools_json`（空输入不覆盖已有非空清单）。
+  - 重构 `apps/scheduler/src/runtime-image-local-inspection.ts` 彻底移除 `docker run`，改用零进程 `docker create --pull=never --entrypoint /` + 有界 `docker cp` 纯 POSIX/ustar/PAX 单常规文件 tar 提取（拒绝软硬链、目录、越界、多文件与超限，`finally` 必执行 `docker rm -f`），统一以严格校验后的规范主体/字节摘要为权威 `tools_manifest_sha256`（篡改/伪造 fail closed），并将 `adopt-local`/`official-digest` 探测告警收口为固定诊断类别；`list_available_runtime_images` 透出规范化 `tools` 且保持目录按需查询，不提前写入模型首轮提示词。
+- **修复 Hub 跨轮自动续接触发覆盖、Pi 会话脱敏投影与安全硬门（#1819）**。
+  - 修复 `apps/scheduler/src/domains/hub-orchestration/hub-session-resume.ts` 与 `packages/runtime-sandbox/src/human-session-import.ts`：覆盖默认 `human_message`（`hub_mode=auto`）及 `verify_failed`、`human_comment`、`hub_finding`、`manual_resume`、`manual_run_hub_now`、`resume_session`（仍排除 `user_task` / `task_start` / `completion_recovery` / `hub_mode=fresh` / `compact_retry`）；新增规范化模型匹配、Pi 会话 CRLF/空行/`reasoning` 剥离与未加引号凭据就地脱敏；新增来源安全硬门（存在 `effect_pending`/`unknown`、已取消/强停、令牌撤权或工具/出网权限收窄时严格阻断），并将无密钥续接观测落入 `runtime_evidence.hub_resume`、`dispatched_prompt` 与 `deepsonar_hub_resume_total` 指标。
+- **修复仪表盘发现结构 `verify_status` 与 `severity=unset` 分类标签、配色及点击筛选（#1805 / #1812）**。
+  - 统一 `apps/web/src/finding-verification.ts` 中文字典（7 态 `verify_status` 区分「已排除」与「已反驳」、6 态 `severity` 含 `unset`「未分级」、全部后端处置态）与独立语义配色，拆分 `dashboard-finding-slice.ts` 满足 Web 文件行数门禁；修复点击「未分级」切片因键名错配恒为 0 条的缺陷，并在聚合总数超过默认已加载窗口（2026-12-25 核对 `DashboardKeySignals.tsx` 窗口上限 `500` 条）时明确给出已加载窗口命中提示。
+
+### 界面
+
+- **态势仪表盘发现结构与速览抽屉口径统一（#1805 / #1812）**：统一图例、队列与速览抽屉的验证态/严重度/处置态中文文案与独立色块，支持点击筛选与再次点击收回，并补充超默认窗口时的部分/零命中说明。
+- **项目数据页接入业务标签筛选、按版本使用统计与可恢复保留策略管理（#1806 / #1807 / #1813 / #1814）**：筛选栏支持精确业务标签（含跨页手动键/值输入）与新增审计证据格式/依据文案；列表与详情抽屉展示使用状态（严格区分「未观察到历史记录」与无价值）、按版本使用明细、受保护原因及折叠式保留策略配置/干跑预览/可恢复归档与恢复操作。
+- **Finding 详情 Vulnology 面板新增管理员复核备注入口（#1809 / #1816）**：仅对平台管理员且已知 `subject_revision` 时在 `blocking`/`would_block` 状态下呈现必填原因与二次确认入口，取消确认保留用户输入，并明确标注复核备注不等于 `formal_verified` 且不绕过自动门禁。
+
+### 升级注意事项
+
+- **数据库基线由 Schema 101 升级至 Schema 102（#1814）**：本版本新增 `shared_asset_usages` 表及索引并在 `shared_asset_project_policies` 扩展默认关闭保留期列，`SCHEMA_VERSION` 由 `101` 递增至 `102`（当前值见 `apps/scheduler/src/schema-version.ts`，2026-12-25 核对为 `102`）。非空旧库无启动期自动增量迁移，升级前**必须先备份并验证可恢复**，先执行 `pnpm db:rebuild -- --plan` 核对计划，再通过受控维护升级路径重建数据库；既有项目策略自动回填 `retention_enabled=false`，不会自动归档或物理删除任何资产与 Blob。
+- **默认行为变更（#1819 / #1816）**：
+  - 无凭据纯净预热沙箱池默认启用（`DEEPSONAR_SANDBOX_WARM_POOL_SIZE=2`，配置见 `apps/scheduler/src/config.ts`，2026-12-25 核对）；宿主机内存受限或需要关闭时，可在 `.env` 显式设为 `0`。
+  - `DEEPSONAR_VULNOLOGY_AUTO_REQUEST` 默认启用（`true`，2026-12-25 核对），全局仍维持观察兼容模式（`DEEPSONAR_VULNOLOGY_ENFORCE=false`，2026-12-25 核对）；需对高价值 profile 灰度硬门时配置 `DEEPSONAR_VULNOLOGY_ENFORCE_PROFILES`。
+- **不向后兼容与严格契约边界（#1818 / #1816 / #1813）**：
+  - `emit_finding` 对 `security.vulnerability` 候选开始强制可定位实证引用与 `observed_impact` 实证影响门禁（缺少实证引用或仅提交 `potential_impact` 返回 `model_correctable` `RepairFeedback` 同会话修正，不中止 Job）。
+  - `POST /findings/:id/vulnology/override` 严格限定 `admin` 权限且必填 `reason` 与 `subject_revision`，仅作内部可审计复核备注，不解除 `blocking` 或绕过自动门禁。
+  - `POST /platform/shared-assets/reclassify` 仅向具备 `assets:manage` 的平台管理员开放（不开放项目级全局重算入口）。
+- **分阶段原语与未实测边界（诚实声明）**：`#1818` 托管确定性复现验证器本期交付域无关契约、四类预言机评估、宿主编排原语（`ManagedDeterministicExecutor`）及 `evaluateConfirmGate` 中/低危 `platform_verifier` 快车道与 `emit_finding` 实证门禁，**在线 OpenSandbox 自动重放执行调度器接线待后续切片落地**；CAS 卷运行期 `casManager` 默认实例化与定时 GC 待后续接入，`STRONG_RELATIONS_PUBLISHED=false` 保持不变。本版 8 项核心改动已合入主线，各 PR 最终 head SHA 均通过 GitHub Actions 隔离 Linux 工程门禁（各 PR 的自动检查与评审意见记录详见对应 PR）；`#1814` 与 `#1817` 的快照保护及归档恢复回归仅基于隔离合成样本，不代表生产历史附件、真实对象存储或非空库升级恢复验收；`#1818` 的独立证据审核边界不因合入或 CI 通过而替代；发版前文档保鲜 PR 须在最终 head SHA 全绿后方可打 tag 发布。**生产宿主机部署、预热池真实冷/热启动延迟、生产高并发真实数据库压测、生产 `BLOB_STORE=s3`、多节点生产 Kubernetes 及真实 LLM 模型的漏洞收敛率/误报拦截/Token 节省收益均未实测，保持 `unknown`**。
+- **运行时镜像与平台镜像摘要口径**：首次安装、升级与核对同版本不可变平台镜像及运行时镜像 digest 时，必须以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，勿以 tag 快照内的 `deploy/.env.example` 替代。
+
 ## [0.9.1] - 2026-12-24
 
 ### 新增
@@ -2598,3 +2659,4 @@
 [0.8.14]: https://github.com/SummerSec/DeepSonar/compare/v0.8.13...v0.8.14
 [0.9.0]: https://github.com/SummerSec/DeepSonar/compare/v0.8.14...v0.9.0
 [0.9.1]: https://github.com/SummerSec/DeepSonar/compare/v0.9.0...v0.9.1
+[0.10.0]: https://github.com/SummerSec/DeepSonar/compare/v0.9.1...v0.10.0

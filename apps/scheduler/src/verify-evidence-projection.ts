@@ -126,6 +126,30 @@ export function projectVulnologyAuditForPrompt(raw: unknown): Record<string, unk
   };
 }
 
+/** 仅向 Verify 模型 Prompt 投影平台确定性复现器（platform_verifier）产出的客观白名单字段，绝不透传 Maker 自述。 */
+export function projectDeterministicVerificationForPrompt(raw: unknown): Record<string, unknown> | undefined {
+  const rec = asJsonRecordOrNull(raw);
+  if (!rec || rec.verifier !== "platform_verifier") return undefined;
+  return {
+    v: typeof rec.v === "number" ? rec.v : 1,
+    verifier: "platform_verifier",
+    oracle_kind: boundedText(rec.oracle_kind, 64),
+    runtime_image_key: boundedText(rec.runtime_image_key, 120),
+    spec_sha256: boundedText(rec.spec_sha256, 64),
+    attack_exit_code: typeof rec.attack_exit_code === "number" ? rec.attack_exit_code : null,
+    control_exit_code: typeof rec.control_exit_code === "number" ? rec.control_exit_code : null,
+    attack_sha256: boundedText(rec.attack_sha256, 64),
+    control_sha256: boundedText(rec.control_sha256, 64),
+    differential_digest: boundedText(rec.differential_digest, 64),
+    control_baseline_verified: rec.control_baseline_verified === true,
+    authorization_verified: rec.authorization_verified === true,
+    passed: rec.passed === true,
+    error_codes: Array.isArray(rec.error_codes)
+      ? rec.error_codes.map((c) => boundedText(c, 64)).filter((c): c is string => c !== null).slice(0, 16)
+      : [],
+  };
+}
+
 /** Bounded Fact-only model view; retain authoritative status and composed gate. */
 export function projectVerifyEvidenceForPrompt(evidence: EvidenceSnapshot): Record<string, unknown> {
   const slim = (row: Record<string, unknown>) => {
@@ -150,6 +174,9 @@ export function projectVerifyEvidenceForPrompt(evidence: EvidenceSnapshot): Reco
       attempted_refutation: row.attempted_refutation,
       environment: row.environment,
       ...(submittedVulnology ? { vulnology: submittedVulnology } : {}),
+      ...(row.source_role === "platform_verifier" && row.deterministic_verification && typeof row.deterministic_verification === "object" && !Array.isArray(row.deterministic_verification)
+        ? { deterministic_verification: projectDeterministicVerificationForPrompt(row.deterministic_verification) }
+        : {}),
     };
   };
   const auditProjection = projectVulnologyAuditForPrompt(evidence.vulnology);

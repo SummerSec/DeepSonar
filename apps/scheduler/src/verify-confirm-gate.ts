@@ -29,6 +29,10 @@ import {
   normalizeFindingImpact,
   type FindingImpact,
 } from "./finding-impact.js";
+import {
+  isDeterministicMediumFastTrackEligible,
+  isQualifiedPlatformVerifierFact,
+} from "./deterministic-poc-verifier.js";
 
 /** Minimal evidence shape needed by the confirm gate (mirrors verify.EvidenceSnapshot). */
 export type ConfirmGateEvidence = {
@@ -56,6 +60,8 @@ export type ConfirmGateOptions = {
   vulnProof?: VulnProofClaim | null;
   /** When set and not security.vulnerability, requireVulnProof is ignored. */
   findingProfile?: string | null;
+  /** Finding 严重度（高危/严重保持独立 review+test 双证边界；中危具备平台确定性复现 Fact 可走快车道收口）。 */
+  findingSeverity?: string | null;
   /** #590: force review/test pair as required (defaults from profileRequiresEvidencePair). */
   requireEvidencePair?: boolean;
   impact?: FindingImpact | null;
@@ -117,12 +123,32 @@ export function evaluateConfirmGate(
     (!opts?.subjectRevision || row.subject_revision === opts.subjectRevision) &&
     row.job_status === "succeeded" &&
     isStructuredVerificationFact(row as FactFirstRecord) &&
-    (!opts?.originJobId || (row.source_job_id ?? row.job_id) !== opts.originJobId);
+    (!opts?.originJobId || ((row.source_job_id ?? row.job_id) !== opts.originJobId && row.job_id !== opts.originJobId));
   const review = evidence.review.filter(eligible);
   const test = evidence.test.filter(eligible);
   const requirePair = opts?.requireEvidencePair ?? profileRequiresEvidencePair(opts?.findingProfile);
+  const declaredUsedSet =
+    Array.isArray(opts?.declaredUsedFactIds) && opts.declaredUsedFactIds.length > 0
+      ? new Set(opts.declaredUsedFactIds.map((id) => String(id).trim()).filter(Boolean))
+      : null;
+  const fastTrackCandidateFacts = [...test, ...facts].filter((row) => {
+    if (!declaredUsedSet) return true;
+    const rec = row as Record<string, unknown>;
+    const id = String(rec.node_id ?? rec.id ?? "").trim();
+    return id.length > 0 && declaredUsedSet.has(id);
+  });
+  const deterministicFastTrack =
+    requirePair &&
+    isDeterministicMediumFastTrackEligible({
+      findingProfile: opts?.findingProfile,
+      findingSeverity: opts?.findingSeverity,
+      facts: fastTrackCandidateFacts,
+      originJobId: opts?.originJobId,
+      findingId: opts?.findingId,
+      subjectRevision: opts?.subjectRevision,
+    });
   const pairMissing = requirePair ? [
-    ...(review.length ? [] : ["independent_review"]),
+    ...(review.length || deterministicFastTrack ? [] : ["independent_review"]),
     ...(test.length ? [] : ["runtime_test"]),
     ...(review.length && test.length && !review.some((r) => test.some((t) => r.job_id !== t.job_id)) ? ["independent_jobs"] : []),
     ...(test.length && !test.some((row) => row.outcome === "supports") ? ["supporting_test"] : []),
@@ -141,16 +167,39 @@ export function evaluateConfirmGate(
   });
   const usedFactIds = new Set(strategy.used_fact_ids);
   const usedRows = evidenceRows(evidence).filter((row) => usedFactIds.has(String(row.node_id ?? row.id ?? "")));
+  const usedQualifiedPlatformVerifierRows = usedRows.filter(
+    (row) => eligible(row) && isQualifiedPlatformVerifierFact(row, { originJobId: opts?.originJobId }),
+  );
+  const fastTrackEffective = deterministicFastTrack && usedQualifiedPlatformVerifierRows.length > 0;
+  const hasPlatformVerifierUsedRow = usedRows.some((row) => row.source_role === "platform_verifier");
   const integrity = evaluateEvidenceIntegrityForConfirm(
     factNodeSnapshotsFromEvidenceRows(usedRows),
     {
-      requireRuntimeProof: opts?.requireRuntimeProof === true,
-      requireObservedDigests: opts?.requireObservedDigests === true,
+      requireRuntimeProof: opts?.requireRuntimeProof === true || deterministicFastTrack || hasPlatformVerifierUsedRow,
+      requireObservedDigests: opts?.requireObservedDigests === true || deterministicFastTrack || hasPlatformVerifierUsedRow,
     },
   );
   let merged = mergeStrategyWithEvidenceIntegrity(strategy, integrity);
+  // 若 review 为空但最终采纳的 usedRows 未真正命中合格 platform_verifier Fact（如被 declaredUsedFactIds 排除或失效），
+  // 必须补回 independent_review 缺失并置 ok: false，绝不允许快车道悬空放行。
+  if (requirePair && review.length === 0 && deterministicFastTrack && !fastTrackEffective) {
+    merged = {
+      ...merged,
+      ok: false,
+      result: merged.result === "passed" ? "insufficient" : merged.result,
+      required_missing: [...new Set([...merged.required_missing, "independent_review"])],
+      reasons: [...merged.reasons, "中危快车道要求实际采纳的 usedRows 命中合格 platform_verifier Fact，否则仍需 independent_review"],
+      confirm_reason: null,
+    };
+  }
   // Corrupted evidence cannot justify a semantic terminal (including refuted).
   if (!integrity.ok) merged = { ...merged, result: "insufficient" };
+  if (fastTrackEffective && merged.ok) {
+    merged = {
+      ...merged,
+      confirm_reason: "deterministic_platform_verifier_fast_track_passed",
+    };
+  }
 
   let vulnAudit: ReturnType<typeof vulnProofAuditFields> | null = null;
   const profile = (opts?.findingProfile ?? "").trim();
