@@ -22,7 +22,7 @@ test("schema baseline declares SCHEMA_VERSION and has no migration ledger", asyn
   );
   assert.ok(match, "schema.sql must declare schema_meta version");
   assert.equal(Number(match[1]), SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 102);
+  assert.equal(SCHEMA_VERSION, 103);
   for (const definition of [
     "CREATE INDEX jobs_finding_idx ON jobs (finding_id) WHERE finding_id IS NOT NULL;",
     "CREATE INDEX findings_project_created_idx ON findings (project_id, created_at DESC, id DESC);",
@@ -34,6 +34,7 @@ test("schema baseline declares SCHEMA_VERSION and has no migration ledger", asyn
   assert.match(body, /CREATE TABLE project_goal_rounds/);
   assert.match(body, /CREATE TABLE project_goal_revisions/);
   assert.match(body, /CREATE TABLE project_autodispatch_decisions/);
+  assert.match(body, /CREATE TABLE project_goal_messages/);
   assert.doesNotMatch(body, /CREATE TABLE project_automation_(?:rules|events|receipts)/);
   assert.match(body, /auxiliary_blob_keys text\[\] NOT NULL DEFAULT '\{\}'/);
   assert.doesNotMatch(body, /max_bytes_per_attempt|max_bytes_per_project|bytes_limit/);

@@ -91,6 +91,16 @@ async function buildBoundedProjectSummary(
     slots: snapshot.slots,
     canvases,
     waiting_human_tasks: snapshot.waitingHumanTasks.slice(0, 10),
+    goal_messages: snapshot.currentRoundMessages
+      .slice(0, 10)
+      .reverse()
+      .map((m) => ({
+        id: m.id,
+        goal_revision: Number(m.goal_revision),
+        sent_by: m.sent_by,
+        body: m.body.slice(0, 1200),
+        created_at: new Date(m.created_at).toISOString(),
+      })),
     recent_findings: recentFindings.map((f) => ({
       id: f.id,
       title: f.title.slice(0, 140),

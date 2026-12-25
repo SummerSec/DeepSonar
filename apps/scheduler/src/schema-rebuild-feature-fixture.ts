@@ -43,6 +43,7 @@ const DERIVED_TABLES = [
   "project_goal_rounds",
   "project_goal_revisions",
   "project_autodispatch_decisions",
+  "project_goal_messages",
 ];
 const FEATURE_INDEXES = ["project_finding_feature_work_due", "project_finding_features_project", "findings_project_scan_idx"];
 

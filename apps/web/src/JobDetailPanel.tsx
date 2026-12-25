@@ -573,6 +573,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
       jobId={jobId}
       jobType={detail.job.type}
       jobStatus={detail.job.status}
+      goalRoundId={typeof (detail.job.payload_json as Record<string, unknown> | null)?.goal_round_id === "string" ? String((detail.job.payload_json as Record<string, unknown>).goal_round_id) : null}
       targetNodeId={targetNodeId}
       targetLabel={roleName !== "—" ? roleName : detail.job.type}
       onSent={(msg) => { setLocalMessages((prev) => [...prev, msg]); onMessageSent?.(msg); }}
@@ -788,6 +789,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
                 expandedIds={expandedMessageIds}
                 onExpandedIdsChange={setExpandedMessageIds}
               />
+              {!active && detail.job.type === "goal_dispatcher" && !detail.job.canvas_id && inlineComposer}
               <section className="theme-surface rounded-2xl p-4 ring-1">
                 <div className="mb-2 font-mono text-[10px] uppercase tracking-[0.16em] text-acc-400/90">
                   下发 Prompt

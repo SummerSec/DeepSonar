@@ -11,6 +11,7 @@ import {
   ChevronDown,
   CircleCheck,
   History,
+  MessagesSquare,
   Pause,
   Pencil,
   Play,
@@ -21,12 +22,14 @@ import {
   TriangleAlert,
 } from "kubai-icons-react";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import type { ProjectGoalAutopilotResponse } from "@deepsonar/shared-types";
-import { DEFAULT_MAX_DISPATCH_PER_WAKE } from "@deepsonar/shared-types";
+import type { ProjectGoalAutopilotResponse, ProjectGoalWriteResponse } from "@deepsonar/shared-types";
+import { DEFAULT_MAX_DISPATCH_PER_WAKE, isProjectGoalWriteReceipt } from "@deepsonar/shared-types";
+import { createClientUuid } from "../../client-uuid";
 import { goalAutopilotApi } from "./goal-autopilot-api";
 import {
   errorMessage,
   findUnrecordedTerminalJob,
+  formatGoalReplyFeedback,
   formatInFlightElapsed,
   isAccessDeniedError,
   MODE_BADGE,
@@ -34,6 +37,7 @@ import {
 } from "./goal-autopilot-view-model";
 import {
   GoalDecisionHistoryPanel,
+  GoalReplyComposer,
   GoalStatusStrips,
   TaskCountStepper,
 } from "./ProjectGoalBarPanels";
@@ -73,6 +77,11 @@ export function ProjectGoalBar({
   const [editorText, setEditorText] = useState("");
   const [editorTaskCount, setEditorTaskCount] = useState<number>(DEFAULT_MAX_DISPATCH_PER_WAKE);
   const [editorInitialTaskCount, setEditorInitialTaskCount] = useState<number>(DEFAULT_MAX_DISPATCH_PER_WAKE);
+
+  // Inline reply state for goal_dispatcher (isolated from background polling)
+  const [replyOpen, setReplyOpen] = useState(false);
+  const [replyDraft, setReplyDraft] = useState("");
+  const replySubmissionRef = useRef<{ id: string; body: string } | null>(null);
 
   const [historyOpen, setHistoryOpen] = useState(false);
   const [inspectJobId, setInspectJobId] = useState<string | null>(null);
@@ -120,6 +129,14 @@ export function ProjectGoalBar({
     }, delayMs);
   }, [clearPollTimer]);
 
+  const handleAccessDenied = useCallback((message: string) => {
+    accessDeniedRef.current = true; isEvaluatingRef.current = false; requestSeqRef.current += 1;
+    clearPollTimer(); abortRef.current?.abort(); inFlightLoadRef.current = false;
+    setData(null); setEditorMode("closed"); setEditorText(""); setReplyOpen(false); setReplyDraft("");
+    replySubmissionRef.current = null; setHistoryOpen(false); setInspectJobId(null);
+    setActionError(null); setFeedback(null); setAccessDenied(true); setError(message);
+  }, [clearPollTimer]);
+
   const load = useCallback(async (isInitial: boolean) => {
     clearPollTimer();
     const seq = ++requestSeqRef.current;
@@ -150,11 +167,7 @@ export function ProjectGoalBar({
       if (err instanceof DOMException && err.name === "AbortError") return;
       if (isAccessDeniedError(err)) {
         denied = true;
-        accessDeniedRef.current = true;
-        isEvaluatingRef.current = false;
-        setData(null);
-        setAccessDenied(true);
-        setError("无权查看当前项目的目标推进状态，已停止展示历史数据。");
+        handleAccessDenied("无权查看当前项目的目标推进状态，已停止展示历史数据。");
       } else {
         setError(errorMessage(err, "加载项目目标状态失败"));
       }
@@ -167,10 +180,14 @@ export function ProjectGoalBar({
         }
       }
     }
-  }, [clearPollTimer, projectId, scheduleNextPoll, syncDispatchedNotice]);
+  }, [clearPollTimer, handleAccessDenied, projectId, scheduleNextPoll, syncDispatchedNotice]);
   loadRef.current = load;
 
-  const applyUpdatedResponse = useCallback((updated: ProjectGoalAutopilotResponse) => {
+  const applyUpdatedResponse = useCallback((updated: ProjectGoalWriteResponse) => {
+    if (isProjectGoalWriteReceipt(updated)) {
+      handleAccessDenied("操作已保存，但当前账号无权查看项目目标推进状态，已停止展示历史数据。");
+      return;
+    }
     setData(updated);
     const nextEvaluating = Boolean(updated.in_flight_decision_job);
     isEvaluatingRef.current = nextEvaluating;
@@ -178,7 +195,7 @@ export function ProjectGoalBar({
     if (!inFlightLoadRef.current && mountedRef.current && !accessDeniedRef.current) {
       scheduleNextPoll(nextEvaluating);
     }
-  }, [scheduleNextPoll, syncDispatchedNotice]);
+  }, [handleAccessDenied, scheduleNextPoll, syncDispatchedNotice]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -187,6 +204,9 @@ export function ProjectGoalBar({
     setError(null);
     setAccessDenied(false);
     setEditorMode("closed");
+    setReplyOpen(false);
+    setReplyDraft("");
+    replySubmissionRef.current = null;
     setHistoryOpen(false);
     setInspectJobId(null);
     setUnsetDraft("");
@@ -224,6 +244,7 @@ export function ProjectGoalBar({
   const openEditGoal = () => {
     if (!data?.current_round) return;
     setEditorMode("edit");
+    setReplyOpen(false);
     setEditorText(data.current_round.goal_text);
     setEditorTaskCount(data.current_round.max_dispatch_per_wake);
     setEditorInitialTaskCount(data.current_round.max_dispatch_per_wake);
@@ -233,11 +254,18 @@ export function ProjectGoalBar({
 
   const openNewRound = () => {
     setEditorMode("new_round");
+    setReplyOpen(false);
     setEditorText("");
     setEditorTaskCount(DEFAULT_MAX_DISPATCH_PER_WAKE);
     setEditorInitialTaskCount(DEFAULT_MAX_DISPATCH_PER_WAKE);
     setActionError(null);
     setFeedback(null);
+  };
+
+  const toggleReplyPanel = () => {
+    setEditorMode("closed");
+    setReplyOpen((open) => !open);
+    setActionError(null);
   };
 
   const handleSubmitUnset = async (event?: React.FormEvent) => {
@@ -255,9 +283,10 @@ export function ProjectGoalBar({
       applyUpdatedResponse(updated);
       setUnsetDraft("");
       setUnsetTaskCount(DEFAULT_MAX_DISPATCH_PER_WAKE);
-      setFeedback("已设定项目目标并开启自动推进。");
+      if (!isProjectGoalWriteReceipt(updated)) setFeedback("已设定项目目标并开启自动推进。");
     } catch (err) {
-      setActionError(errorMessage(err, "保存项目目标失败"));
+      if (isAccessDeniedError(err)) handleAccessDenied("无权修改当前项目的目标推进状态，已停止展示历史数据。");
+      else setActionError(errorMessage(err, "保存项目目标失败"));
     } finally {
       setSubmitting(false);
     }
@@ -271,25 +300,27 @@ export function ProjectGoalBar({
     setActionError(null);
     setFeedback(null);
     try {
-      let updated: ProjectGoalAutopilotResponse;
+      let updated: ProjectGoalWriteResponse;
+      let nextFeedback: string;
       if (editorMode === "new_round") {
         updated = await goalAutopilotApi.startRound(projectId, {
           goal_text: goalText,
           ...(editorTaskCount !== DEFAULT_MAX_DISPATCH_PER_WAKE ? { max_dispatch_per_wake: editorTaskCount } : {}),
         });
-        setFeedback(`已开启第 ${updated.current_round?.round_number ?? ""} 轮目标并自动推进。`);
+        nextFeedback = `已开启第 ${isProjectGoalWriteReceipt(updated) ? updated.round_number : (updated.current_round?.round_number ?? "")} 轮目标并自动推进。`;
       } else {
         const capChanged = editorTaskCount !== editorInitialTaskCount;
         updated = await goalAutopilotApi.saveGoal(projectId, {
           goal_text: goalText,
           ...(capChanged ? { max_dispatch_per_wake: editorTaskCount } : {}),
         });
-        setFeedback("目标已更新并按最新内容继续推进。");
+        nextFeedback = "目标已更新并按最新内容继续推进。";
       }
       applyUpdatedResponse(updated);
-      setEditorMode("closed");
+      if (!isProjectGoalWriteReceipt(updated)) { setFeedback(nextFeedback); setEditorMode("closed"); }
     } catch (err) {
-      setActionError(errorMessage(err, "保存目标失败"));
+      if (isAccessDeniedError(err)) handleAccessDenied("无权修改当前项目的目标推进状态，已停止展示历史数据。");
+      else setActionError(errorMessage(err, "保存目标失败"));
     } finally {
       setSubmitting(false);
     }
@@ -303,15 +334,39 @@ export function ProjectGoalBar({
     try {
       const updated = await goalAutopilotApi.updateState(projectId, action);
       applyUpdatedResponse(updated);
-      setFeedback(
-        action === "pause"
-          ? "已暂停自动补位，在途任务继续运行。"
-          : action === "resume"
-            ? "已恢复自动推进。"
-            : "已触发重新评估。",
-      );
+      if (!isProjectGoalWriteReceipt(updated)) setFeedback(action === "pause" ? "已暂停自动补位，在途任务继续运行。" : action === "resume" ? "已恢复自动推进。" : "已触发重新评估。");
     } catch (err) {
-      setActionError(errorMessage(err, "更新自动推进状态失败"));
+      if (isAccessDeniedError(err)) handleAccessDenied("无权操作当前项目的目标推进状态，已停止展示历史数据。");
+      else setActionError(errorMessage(err, "更新自动推进状态失败"));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSubmitReply = async (event?: React.FormEvent) => {
+    event?.preventDefault();
+    const text = replyDraft.trim();
+    if (!text || submitting || !projectActive || !data?.current_round) return;
+    setSubmitting(true);
+    setActionError(null);
+    setFeedback(null);
+    try {
+      if (!replySubmissionRef.current || replySubmissionRef.current.body !== text) {
+        replySubmissionRef.current = { id: createClientUuid(), body: text };
+      }
+      const updated = await goalAutopilotApi.sendMessage(projectId, {
+        body: text,
+        message_id: replySubmissionRef.current.id,
+        goal_round_id: data.current_round.id,
+      });
+      applyUpdatedResponse(updated);
+      setReplyDraft("");
+      replySubmissionRef.current = null;
+      setReplyOpen(false);
+      if (!isProjectGoalWriteReceipt(updated)) setFeedback(formatGoalReplyFeedback(updated));
+    } catch (err) {
+      if (isAccessDeniedError(err)) handleAccessDenied("无权向当前项目目标发送回复，已停止展示历史数据。");
+      else setActionError(errorMessage(err, "发送补充回复失败"));
     } finally {
       setSubmitting(false);
     }
@@ -358,7 +413,13 @@ export function ProjectGoalBar({
   const round = data.current_round;
   const badge = MODE_BADGE[mode];
   const badgeLabel = mode === "active" && isEvaluating ? "评估补位中" : badge.label;
-  const historyCount = data.decisions.length + data.past_rounds.length;
+  const historyCount = data.decisions.length + data.past_rounds.length + (data.messages?.length ?? 0);
+  const showInlineWaitingReply = Boolean(
+    mode === "waiting_human"
+    && data.waiting_human_tasks.length === 0
+    && projectActive
+    && editorMode === "closed",
+  );
   const currentRoundLatestDecision = data.latest_decision && (!round || data.latest_decision.goal_round_id === round.id)
     ? data.latest_decision
     : null;
@@ -477,6 +538,18 @@ export function ProjectGoalBar({
                   )
                 ) : (
                   <>
+                    {projectActive && !showInlineWaitingReply && (
+                      <button
+                        type="button"
+                        className="ds-goal-btn"
+                        aria-expanded={replyOpen}
+                        disabled={submitting}
+                        onClick={toggleReplyPanel}
+                      >
+                        <MessagesSquare size={13} trigger="auto" />
+                        发消息
+                      </button>
+                    )}
                     {projectActive && (
                       <button
                         type="button"
@@ -602,6 +675,22 @@ export function ProjectGoalBar({
               </form>
             )}
 
+            {replyOpen && !showInlineWaitingReply && editorMode === "closed" && projectActive && mode !== "achieved" && (
+              <GoalReplyComposer
+                value={replyDraft}
+                submitting={submitting}
+                inline={false}
+                paused={mode === "paused"}
+                inFlight={isEvaluating}
+                onChange={setReplyDraft}
+                onSubmit={(event) => void handleSubmitReply(event)}
+                onCancel={() => {
+                  setReplyOpen(false);
+                  setActionError(null);
+                }}
+              />
+            )}
+
             <div className="ds-goal-meta-row">
               <span>槽位 {data.slots.occupied_slots}/{data.slots.project_limit}</span>
               <span aria-hidden="true">·</span>
@@ -641,10 +730,20 @@ export function ProjectGoalBar({
               showLatestDecisionStrip={showLatestDecisionStrip}
               showIdleWaitingHint={showIdleWaitingHint}
               showWaitingHumanDecisionButton={showWaitingHumanDecisionButton}
+              showInlineWaitingReply={showInlineWaitingReply}
+              replyOpen={replyOpen}
+              replyDraft={replyDraft}
               canRecheckNow={canRecheckNow}
               submitting={submitting}
               onInspectJob={setInspectJobId}
               onRecheck={() => void handleStateAction("recheck")}
+              onOpenReply={() => {
+                setEditorMode("closed");
+                setReplyOpen(true);
+                setActionError(null);
+              }}
+              onReplyDraftChange={setReplyDraft}
+              onReplySubmit={(event) => void handleSubmitReply(event)}
             />
           </>
         )}

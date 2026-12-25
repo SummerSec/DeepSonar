@@ -25,7 +25,7 @@ function has(body: string, value: string): void { assert.ok(body.includes(value)
 const history = ["protocols", "records", "observations"];
 
 test("quality foundation has exactly six stable tables and synchronized current schema", () => {
-  assert.equal(SCHEMA_VERSION, 102);
+  assert.equal(SCHEMA_VERSION, 103);
   has(schema, `VALUES ('global', ${SCHEMA_VERSION})`);
   has(schema, "CREATE INDEX project_finding_quality_work_pending_idx");
   has(schema, "WHERE status IN ('pending', 'running') AND processed_generation < generation;");

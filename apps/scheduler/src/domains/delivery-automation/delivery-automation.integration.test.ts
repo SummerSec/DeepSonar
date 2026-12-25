@@ -316,6 +316,10 @@ if (!testDatabaseUrl) {
       assert.equal(realWaitView?.waiting_human_tasks.length, 1);
       assert.equal(realWaitView?.waiting_human_tasks[0]?.canvas_id, dispatchedCanvasId);
 
+      // 结清 step 6 插入的模拟人工请求与作业状态，避免残留 waiting_human 污染后续 7a–7d 目标态断言
+      await sql`UPDATE human_requests SET status = 'answered' WHERE id = ${reqId}::uuid`;
+      await sql`UPDATE jobs SET status = 'succeeded', finished_at = now() WHERE id = ${dispatchedHubJob.id}::uuid`;
+
       // 7. 旧修订防覆写：goal_dispatcher 读取 v3 后，用户修改目标到 v4，旧提案不得建单、旧休眠不得让 v4 休眠
       const eval2 = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectA, "manual_recheck", null);
       assert.equal(eval2.action, "spawned");
@@ -505,6 +509,179 @@ if (!testDatabaseUrl) {
         await locker`SELECT pg_advisory_unlock_all()`.catch(() => {});
         await locker.end({ timeout: 5 }).catch(() => {});
       }
+
+      // 7d. goal_dispatcher 因缺少输入休眠进入 waiting_human 后，人工经 POST /goal-autopilot/messages 补充回复：
+      //     清空休眠指纹、绕过冷却立即唤醒新 goal_dispatcher 且将本轮 goal_messages 注入其只读摘要；同时验证幂等与跨项目隔离。
+      const evalNeedHuman = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectA, "manual_recheck", null);
+      assert.equal(evalNeedHuman.action, "spawned");
+      await sql`UPDATE jobs SET status = 'running' WHERE id = ${evalNeedHuman.jobId!}::uuid`;
+      await goalAutopilot.executeAgentEnterIdleSleep({
+        jobId: evalNeedHuman.jobId!,
+        projectId: projectA,
+        rawPayload: {
+          reason_code: "insufficient_inputs",
+          reason_detail: "缺少测试账号凭据引用，请补充后再继续自动派发。",
+        },
+      });
+      await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${evalNeedHuman.jobId!}::uuid`;
+
+      const beforeReplyView = (await app.inject({
+        method: "GET",
+        url: `/projects/${projectA}/goal-autopilot`,
+        headers: globalHeaders,
+      })).json() as ProjectGoalAutopilotResponse;
+      assert.equal(beforeReplyView.ui_mode, "waiting_human");
+      assert.equal(beforeReplyView.current_round?.sleep_reason_code, "insufficient_inputs");
+
+      const replyMessageId = randomUUID();
+      const replyRes = await app.inject({
+        method: "POST",
+        url: `/projects/${projectA}/goal-autopilot/messages`,
+        headers: globalHeaders,
+        payload: {
+          message_id: replyMessageId,
+          goal_round_id: beforeReplyView.current_round!.id,
+          body: "已使用测试凭据 ref-staging-01，优先核查支付回调验签。",
+        },
+      });
+      assert.equal(replyRes.statusCode, 201, replyRes.payload);
+      const afterReplyView = replyRes.json() as ProjectGoalAutopilotResponse;
+      assert.equal(afterReplyView.ui_mode, "active");
+      assert.equal(afterReplyView.current_round?.sleep_reason_code, null);
+      assert.equal(afterReplyView.messages.length, 1);
+      assert.equal(afterReplyView.messages[0]?.id, replyMessageId);
+      assert.match(afterReplyView.messages[0]?.body ?? "", /ref-staging-01/);
+
+      // 幂等重放返回 200 且不重复插表；跨项目 token 被 403 拒绝
+      const replayReplyRes = await app.inject({
+        method: "POST",
+        url: `/projects/${projectA}/goal-autopilot/messages`,
+        headers: globalHeaders,
+        payload: {
+          message_id: replyMessageId,
+          goal_round_id: beforeReplyView.current_round!.id,
+          body: "已使用测试凭据 ref-staging-01，优先核查支付回调验签。",
+        },
+      });
+      assert.equal(replayReplyRes.statusCode, 200);
+      assert.equal((replayReplyRes.json() as ProjectGoalAutopilotResponse).messages.length, 1);
+
+      const crossProjectReply = await app.inject({
+        method: "POST",
+        url: `/projects/${projectA}/goal-autopilot/messages`,
+        headers: projBHeaders,
+        payload: { body: "越权回复" },
+      });
+      assert.equal(crossProjectReply.statusCode, 403);
+
+      // 只读 token（仅 tasks:read）不得发送补充回复
+      const readOnlyTok = generateToken();
+      await sql`
+        INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
+        VALUES ('proj-a-readonly', ${projectA}, ${readOnlyTok.prefix}, ${readOnlyTok.hash}, ${["tasks:read"]})`;
+      const readOnlyReply = await app.inject({
+        method: "POST",
+        url: `/projects/${projectA}/goal-autopilot/messages`,
+        headers: { authorization: `Bearer ${readOnlyTok.plaintext}` },
+        payload: { body: "只读 token 不应写入" },
+      });
+      assert.equal(readOnlyReply.statusCode, 403);
+
+      // write-only token（仅 tasks:write，无 tasks:read）在独立项目 C 上调用 4 个写路由仅返回最小回执（view_omitted: true），不得泄露正文/历史/槽位
+      const projectC = randomUUID();
+      await sql`
+        INSERT INTO projects (id, name, config_json)
+        VALUES (${projectC}, 'Project Gamma WriteOnly', ${sql.json({ rules: { maxConcurrentJobs: 1 } } as never)})`;
+      const writeOnlyTok = generateToken();
+      await sql`
+        INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
+        VALUES ('proj-c-writeonly', ${projectC}, ${writeOnlyTok.prefix}, ${writeOnlyTok.hash}, ${["tasks:write"]})`;
+      const writeOnlyHeaders = { authorization: `Bearer ${writeOnlyTok.plaintext}` };
+
+      const writeOnlyGet = await app.inject({
+        method: "GET",
+        url: `/projects/${projectC}/goal-autopilot`,
+        headers: writeOnlyHeaders,
+      });
+      assert.equal(writeOnlyGet.statusCode, 403);
+
+      const assertMinimalReceipt = (payload: Record<string, unknown>, label: string) => {
+        assert.equal(payload.view_omitted, true, `${label} 必须返回最小回执`);
+        for (const forbidden of ["messages", "sent_by", "goal_text", "decisions", "past_rounds", "slots", "waiting_human_tasks"]) {
+          assert.equal(forbidden in payload, false, `${label} 不得包含 ${forbidden}`);
+        }
+      };
+
+      const woGoal = await app.inject({
+        method: "PUT",
+        url: `/projects/${projectC}/goal-autopilot/goal`,
+        headers: writeOnlyHeaders,
+        payload: { goal_text: "write-only 初始目标" },
+      });
+      assert.equal(woGoal.statusCode, 201, woGoal.payload);
+      assertMinimalReceipt(woGoal.json() as Record<string, unknown>, "PUT /goal");
+
+      const woMsg = await app.inject({
+        method: "POST",
+        url: `/projects/${projectC}/goal-autopilot/messages`,
+        headers: writeOnlyHeaders,
+        payload: { body: "write-only 补充消息" },
+      });
+      assert.equal(woMsg.statusCode, 201, woMsg.payload);
+      assertMinimalReceipt(woMsg.json() as Record<string, unknown>, "POST /messages");
+
+      const woState = await app.inject({
+        method: "PATCH",
+        url: `/projects/${projectC}/goal-autopilot/state`,
+        headers: writeOnlyHeaders,
+        payload: { action: "pause" },
+      });
+      assert.equal(woState.statusCode, 200, woState.payload);
+      assertMinimalReceipt(woState.json() as Record<string, unknown>, "PATCH /state");
+
+      const woRound = await app.inject({
+        method: "POST",
+        url: `/projects/${projectC}/goal-autopilot/rounds`,
+        headers: writeOnlyHeaders,
+        payload: { goal_text: "write-only 新轮次目标" },
+      });
+      assert.equal(woRound.statusCode, 201, woRound.payload);
+      assertMinimalReceipt(woRound.json() as Record<string, unknown>, "POST /rounds");
+
+      // 审计日志不得写入消息正文
+      const auditRows = await sql<{ after_json: unknown }[]>`
+        SELECT after_json FROM audit_logs
+        WHERE project_id IN (${projectA}::uuid, ${projectC}::uuid) AND action = 'project_goal.reply'`;
+      assert.ok(auditRows.length >= 2);
+      for (const row of auditRows) {
+        const serialized = JSON.stringify(row.after_json ?? {});
+        assert.equal(serialized.includes("ref-staging-01"), false, "审计日志不得包含消息正文");
+        assert.equal(serialized.includes("write-only 补充消息"), false, "审计日志不得包含消息正文");
+      }
+
+      // 清理独立项目 C 的任务、目标轮次与令牌（保留仅追加审计与项目壳，避免影响 step 8b 定时补扫轮转断言）
+      await sql`DELETE FROM jobs WHERE project_id = ${projectC}::uuid`;
+      await sql`DELETE FROM project_goal_rounds WHERE project_id = ${projectC}::uuid`;
+      await sql`DELETE FROM api_tokens WHERE project_id = ${projectC}::uuid`;
+      const { deleteProjectsLeavingAuditShells } = await import("../../test-project-teardown.js");
+      await deleteProjectsLeavingAuditShells(sql, [projectC]);
+
+      // 立即以 human_replied 触发评估（即便距上次休眠不足 15s 冷却）：必须立即派生新 goal_dispatcher 并带上 goal_messages
+      const wakeAfterReply = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectA, "human_replied", null);
+      assert.equal(wakeAfterReply.action, "spawned");
+      const [replyAwakeJob] = await sql<{
+        payload_json: {
+          project_summary?: { goal_messages?: Array<{ id: string; body: string }> };
+        };
+      }[]>`SELECT payload_json FROM jobs WHERE id = ${wakeAfterReply.jobId!}::uuid`;
+      assert.equal(
+        replyAwakeJob?.payload_json?.project_summary?.goal_messages?.some(
+          (m) => m.id === replyMessageId && m.body.includes("ref-staging-01"),
+        ),
+        true,
+        "新唤醒的 goal_dispatcher 摘要必须包含本轮人工补充回复",
+      );
+      await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${wakeAfterReply.jobId!}::uuid`;
 
       // 8. 正常 goal_achieved + 开启第 2 轮目标保留第 1 轮历史
       const eval4 = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectA, "manual_recheck", null);

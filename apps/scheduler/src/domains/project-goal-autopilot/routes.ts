@@ -4,14 +4,18 @@
 
 import type { FastifyInstance } from "fastify";
 import {
+  CreateProjectGoalMessageBodySchema,
   CreateProjectGoalRoundBodySchema,
   PatchProjectGoalStateBodySchema,
   PutProjectGoalBodySchema,
+  type ProjectGoalWriteReceipt,
 } from "@deepsonar/shared-types";
 import { audit } from "../../audit.js";
+import { actorHasScope, type Actor } from "../../auth.js";
 import { sql } from "../../db.js";
 import { isUuid } from "../../project-scope.js";
 import {
+  createProjectGoalMessage,
   GoalAutopilotConflictError,
   readProjectGoalAutopilotView,
   startNextGoalRound,
@@ -21,6 +25,33 @@ import {
 
 function actorIdentity(req: { actor?: { id?: string | null; name?: string | null } }): string {
   return req.actor?.name ?? req.actor?.id ?? "operator";
+}
+
+function canReadGoalView(req: { actor?: Actor }): boolean {
+  return Boolean(req.actor && actorHasScope(req.actor, "tasks:read"));
+}
+
+function writeReceipt(
+  projectId: string,
+  round: {
+    id: string;
+    round_number: number;
+    revision: number;
+    status: ProjectGoalWriteReceipt["status"];
+    autopilot_enabled: boolean;
+  },
+  extra?: Pick<ProjectGoalWriteReceipt, "action" | "message_id" | "created" | "woke">,
+): ProjectGoalWriteReceipt {
+  return {
+    view_omitted: true,
+    project_id: projectId,
+    goal_round_id: round.id,
+    round_number: round.round_number,
+    revision: round.revision,
+    status: round.status,
+    autopilot_enabled: round.autopilot_enabled,
+    ...extra,
+  };
 }
 
 export function registerProjectGoalAutopilotRoutes(app: FastifyInstance): void {
@@ -55,6 +86,9 @@ export function registerProjectGoalAutopilotRoutes(app: FastifyInstance): void {
           autopilot_enabled: round.autopilot_enabled,
         },
       });
+      if (!canReadGoalView(req)) {
+        return reply.code(created ? 201 : 200).send(writeReceipt(id, round, { created }));
+      }
       const view = await readProjectGoalAutopilotView(sql, id);
       return reply.code(created ? 201 : 200).send(view);
     } catch (error) {
@@ -86,6 +120,9 @@ export function registerProjectGoalAutopilotRoutes(app: FastifyInstance): void {
           autopilot_enabled: round.autopilot_enabled,
         },
       });
+      if (!canReadGoalView(req)) {
+        return reply.code(201).send(writeReceipt(id, round, { created: true }));
+      }
       const view = await readProjectGoalAutopilotView(sql, id);
       return reply.code(201).send(view);
     } catch (error) {
@@ -116,8 +153,55 @@ export function registerProjectGoalAutopilotRoutes(app: FastifyInstance): void {
           autopilot_enabled: round.autopilot_enabled,
         },
       });
+      if (!canReadGoalView(req)) {
+        return reply.code(200).send(writeReceipt(id, round, { action: body.action }));
+      }
       const view = await readProjectGoalAutopilotView(sql, id);
       return reply.code(200).send(view);
+    } catch (error) {
+      if (error instanceof GoalAutopilotConflictError) {
+        return reply.code(error.statusCode).send({ error: error.message, error_code: error.errorCode });
+      }
+      throw error;
+    }
+  });
+
+  app.post("/projects/:id/goal-autopilot/messages", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!isUuid(id)) {
+      return reply.code(400).send({ error: "invalid project_id", error_code: "INVALID_ID" });
+    }
+    const body = CreateProjectGoalMessageBodySchema.parse(req.body);
+    try {
+      const { message, round, created, woke } = await createProjectGoalMessage(
+        sql,
+        id,
+        body,
+        actorIdentity(req),
+      );
+      if (created) {
+        await audit(req, {
+          action: "project_goal.reply",
+          resourceType: "project_goal_message",
+          resourceId: message.id,
+          projectId: id,
+          after: {
+            goal_round_id: round.id,
+            round_number: round.round_number,
+            goal_revision: round.revision,
+            woke,
+          },
+        });
+      }
+      if (!canReadGoalView(req)) {
+        return reply.code(created ? 201 : 200).send(writeReceipt(id, round, {
+          message_id: message.id,
+          created,
+          woke,
+        }));
+      }
+      const view = await readProjectGoalAutopilotView(sql, id);
+      return reply.code(created ? 201 : 200).send(view);
     } catch (error) {
       if (error instanceof GoalAutopilotConflictError) {
         return reply.code(error.statusCode).send({ error: error.message, error_code: error.errorCode });

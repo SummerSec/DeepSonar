@@ -307,6 +307,8 @@ export interface ProjectStateFingerprintInput {
   }>;
   waitingHumanJobIds: readonly string[];
   latestHumanReplyAt: string | null;
+  latestGoalMessageId?: string | null;
+  latestGoalMessageAt?: string | null;
   latestAssetVersionAt: string | null;
   platformBlockerCode: string | null;
 }
@@ -321,6 +323,8 @@ export function computeProjectStateFingerprint(input: ProjectStateFingerprintInp
       .map((c) => `${c.id}:${c.lifecycle}:${c.root_status ?? ""}:${c.updated_at}`),
     waiting_human_job_ids: [...input.waitingHumanJobIds].sort(),
     latest_human_reply_at: input.latestHumanReplyAt ?? null,
+    latest_goal_message_id: input.latestGoalMessageId ?? null,
+    latest_goal_message_at: input.latestGoalMessageAt ?? null,
     latest_asset_version_at: input.latestAssetVersionAt ?? null,
     platform_blocker_code: input.platformBlockerCode ?? null,
   };
@@ -342,6 +346,7 @@ export type AutopilotGateDecision =
 const BYPASS_COOLDOWN_AND_SLEEP_SIGNALS = new Set<AutodispatchTriggerSignal>([
   "goal_updated",
   "goal_round_started",
+  "human_replied",
   "manual_recheck",
 ]);
 
