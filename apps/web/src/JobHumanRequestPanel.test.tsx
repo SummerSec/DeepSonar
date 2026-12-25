@@ -108,7 +108,7 @@ test("#1826 distinguishes scan failure categories without guessing sub-categorie
     assert.match(html, /仅保存回复/, code);
     assert.match(html, /强制退出/, code);
     assert.match(html, /下达任务/, code);
-    assert.doesNotMatch(html, /回复并继续/, code);
+    assert.doesNotMatch(html, /回复并继续|放弃现场|重跑|重新运行|重新执行/, code);
     assert.doesNotMatch(html, forbidden, code);
   }
 });

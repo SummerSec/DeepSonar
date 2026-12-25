@@ -68,7 +68,7 @@ export function HumanContinuationReply({ continuation, canvasId, canReply }: {
       <p>回复时间已超过提醒阈值。{showReplyForm && "仍可回复此请求。"}</p>
     )}
     {answered && <p role="status">回复已保存，无需再次回复。</p>}
-    {blocked ? <div role="status" className="text-amber-300">
+    {blocked ? <div role="status" className="text-amber-300 [overflow-wrap:anywhere]">
       <p>断点不可用。{reason ?? "当前运行无法从这个现场继续。"}
         {reason && <>（{blocker}）</>}</p>
       <p>要结束本次运行，有操作权限的人可在运行详情选择「强制退出」并确认。要从头开始，可到项目的「任务工作台」选择「下达任务」，新任务不会继承这个现场。</p>
