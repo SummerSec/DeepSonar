@@ -330,6 +330,11 @@ test("#1775 区分未纳入验证追踪的测试来源 Fact，并排除不可读
       gaps: ["missing_test"],
     },
   });
+  unreadableOnly.finding.evidence_refs_json = ["fact-unreadable-1", "sample-readable"];
+  unreadableOnly.trace.evidence.test.push({
+    job_id: "sample-hidden-job", node_id: "fact-unreadable-1", job_type: "test", job_status: "succeeded",
+    outcome: "supports", title: "不可读记录的标题", at: "2026-12-20T10:00:00Z",
+  });
   const unreadableAssessment = assessFindingHandoffEvidence(unreadableOnly);
   assert.equal(unreadableAssessment.posture, "analysis_only");
   assert.equal(unreadableAssessment.hasQualifiedTraceTest, false);
@@ -337,7 +342,8 @@ test("#1775 区分未纳入验证追踪的测试来源 Fact，并排除不可读
   const unreadableMd = formatFindingHandoffSummary(unreadableOnly);
   assert.match(unreadableMd, /仅有源码\/静态分析/);
   assert.match(unreadableMd, /存在 1 条引用证据不可读或缺失/);
-  assert.doesNotMatch(unreadableMd, /已有运行实测|不可见的修订版|artifact_missing/);
+  assert.match(unreadableMd, /sample-readable/);
+  assert.doesNotMatch(unreadableMd, /已有运行实测|不可见的修订版|artifact_missing|不可读记录的标题|sample-hidden-job|fact-unreadable-1/);
 
   // 2) 存在且可读的 test Fact，但 trace.evidence.test 为空且 gaps 含 missing_test：
   //    明确区分「测试来源 Fact」与「验证追踪尚无合格运行实测记录」，绝不同时写出「已有运行实测」与「缺少运行实测证据」
@@ -448,4 +454,74 @@ test("#1820 实测记录和未采纳的建议不能替代平台判定，跨来�
   assert.doesNotMatch(formatFindingHandoffSummary(detail), /证据冲突/);
   detail.trace.rounds[0].missing.push("unresolved_conflict");
   assert.match(formatFindingHandoffSummary(detail), /证据冲突/);
+});
+
+test("#1823 未采纳建议、轮次摘录和人工备注不列为已确认事实", () => {
+  const detail = makeBaseDetail();
+  Object.assign(detail.finding, {
+    title: "标题换行", summary: "标题会换行。", disposition_note: "我认为标题不会换行。",
+  });
+  detail.verification_rounds.push({
+    attempt: 2, status: "running", outcome: null, proposed_verdict: "confirmed",
+    verify_job_id: "sample-round", summary: "标题必然换行。", missing: [],
+    at: "2026-12-20T10:00:00Z", finished_at: null,
+  });
+  const md = formatFindingHandoffSummary(detail);
+  const [facts, pending] = md.split("## 待确认结论");
+  assert.match(facts, /平台验证：待验证/);
+  assert.match(facts, /第 2 轮验证：尚无最终结果（任务 `sample-round`）/);
+  assert.doesNotMatch(facts, /建议判定|必然换行|不会换行/);
+  assert.match(pending.split("## 证据与定位")[0], /第 2 轮建议判定为「已确认」，尚无最终结果/);
+  const notes = md.split("## 交接说明")[1];
+  assert.match(notes, /第 2 轮摘要摘录：标题必然换行/);
+  assert.match(notes, /人工处置备注：我认为标题不会换行/);
+  detail.verification_rounds[0].outcome = "refuted";
+  detail.finding.verify_status = "refuted";
+  const settled = formatFindingHandoffSummary(detail);
+  assert.match(settled, /第 2 轮验证：已反驳/);
+  assert.doesNotMatch(settled.split("## 待确认结论")[0], /建议判定|必然换行|不会换行/);
+  assert.match(settled, /第 2 轮摘要摘录：标题必然换行/);
+});
+
+test("#1823 没有可读记录时不推定做过静态分析", () => {
+  const detail = makeBaseDetail();
+  Object.assign(detail.finding, { title: "标题换行", summary: "", job_id: "", evidence_refs_json: [] });
+  detail.trace.source.job_id = "";
+  assert.equal(assessFindingHandoffEvidence(detail).posture, "unrecorded");
+  const md = formatFindingHandoffSummary(detail);
+  assert.match(md, /暂无可读的分析或运行记录/);
+  assert.doesNotMatch(md, /仅有源码|来源判断尚未得到平台确认/);
+});
+
+test("#1823 长定位只延展普通代码位置和组件标注，省略附带的其他文字", () => {
+  const detail = makeBaseDetail();
+  const path = "modules/sample/".repeat(16) + "src/`demo`/example.cpp:1284 FormatTitle (demo_component 4.0.2)";
+  Object.assign(detail.finding, { title: "标题换行", summary: "标题可能换行。", location: path + " 内部备注仅供小组查看 (extra 9.5.2)" });
+  const md = formatFindingHandoffSummary(detail);
+  assert.ok(md.includes("`` " + path + " ``"));
+  assert.match(md, /组件版本（来自定位）：demo_component 4\.0\.2/);
+  assert.doesNotMatch(md, /内部备注|extra 9\.5\.2/);
+  detail.finding.location = "演示备注".repeat(50) + "超出原上限的自由文本";
+  assert.doesNotMatch(formatFindingHandoffSummary(detail), /超出原上限的自由文本/);
+});
+
+test("#1823 定位中的连续空格属于文件名，短路径和长路径都保留", () => {
+  const detail = makeBaseDetail();
+  detail.finding.title = "月报排版";
+  detail.finding.summary = "两个  空格";
+  for (const prefix of ["src/", "modules/sample/".repeat(16)]) {
+    const path = prefix + "May  Sales/report.ts:44 (demo 1.2.3)";
+    detail.finding.location = path;
+    const double = formatFindingHandoffSummary(detail);
+    detail.finding.location = path.replace("  ", " ");
+    const single = formatFindingHandoffSummary(detail);
+    assert.notEqual(double, single);
+    assert.ok(double.includes(path));
+    assert.ok(single.includes(detail.finding.location));
+    assert.match(double, /原始分析摘录：两个 空格/);
+  }
+  detail.finding.location = "src/May  Sales/report.ts:44\r\n## 注释 ?ticket=sample-private-value";
+  const md = formatFindingHandoffSummary(detail);
+  assert.match(md, /May  Sales\/report\.ts:44 注释 \?ticket=\[已脱敏\]/);
+  assert.doesNotMatch(md, /sample-private-value|## 注释/);
 });
