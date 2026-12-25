@@ -168,6 +168,8 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 - **使用记录与保留期策略（#1807）**：目录列表与详情接口只读投影每项资产的 `usage`（`observation_state`、`candidate_count`、`delivered_count`、`cited_count`、`preview_ok_count`、`download_ok_count`、`access_failed_count`、`last_used_at`、`last_accessed_at`）与 `retention`（`enabled`、`retention_days`、`action`、`eligible`、`expires_at`、`hold_reasons`），详情另按版本拆分 `versions_usage`。无使用记录如实标示为 `no_recorded_usage`，不得将其等同于无价值或可删除。自动归档默认关闭，仅在项目显式启用 `retention_enabled=true` 与 `retention_days` 后由[保留巡检](../apps/scheduler/src/domains/shared-assets/usage-retention.ts)按整项资产全版本评估：任一版本存在交付、报告引用、人工消息附件、任一活跃作业候选（`pending`/`claimed`/`provisioning`/`running`/`waiting_human`）或保留期内服务端访问时均受保护不归档；到期项仅执行可恢复归档（`status='archived'`，支持 `POST /shared-assets/:id/restore` 恢复），不改写冻结报告引用，且保留巡检不执行任何物理 CAS Blob 删除（保护项目知识与技能目录等共享 Blob 引用）。巡检周期见 [config.ts](../apps/scheduler/src/config.ts) `DEEPSONAR_SHARED_ASSET_RETENTION_INTERVAL_SEC`。
 
+活跃作业的候选保护同时检查版本绑定表和同项目的冻结目录 `agent_snapshot_json.shared_assets`。只要任一版本仍在活跃作业的冻结目录中，即使没有绑定行，也保留整项项目资产。两处引用按作业和版本去重。冻结目录只用于判断保留资格，不增加历史候选次数，也不算实际使用。
+
 ### 按原消息查阅附件（#1649）
 
 消息附上第 1 版后，目录更新到第 2 版。点开原消息仍然看到第 1 版。用户不需要选版，查阅不改变投递、确认或业务状态。目录说明和标签可以修改，历史视图只展示消息保存的安全文件名、大小及版本事实。文件名经过发送流程规范化。

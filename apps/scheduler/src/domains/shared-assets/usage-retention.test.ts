@@ -181,8 +181,7 @@ test("#1807 后台保留巡检支持 intervalSec=0 关闭、仅含可恢复归�
   // 校验活跃作业状态保护严格匹配 schema.sql 的 5 种活跃状态，不含无效状态，且不存在物理 Blob 删除路径
   assert.deepEqual([...ACTIVE_JOB_STATUSES_FOR_RETENTION], ["pending", "claimed", "provisioning", "running", "waiting_human"]);
   const source = readFileSync(new URL("./usage-retention.ts", import.meta.url), "utf8");
-  assert.match(source, /j\.status IN \('pending', 'claimed', 'provisioning', 'running', 'waiting_human'\)/);
-  assert.doesNotMatch(source, /j\.status IN \([^)]*(?:'queued'|'paused')/);
+  // 绑定和冻结快照的状态筛选由 shared-assets.integration.test.ts 在 PostgreSQL 中逐项验证。
   assert.doesNotMatch(source, /DELETE FROM shared_asset_blobs/);
   assert.doesNotMatch(source, /store\.delete/);
 

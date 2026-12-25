@@ -246,20 +246,42 @@ async function queryAssetVersionsUsage(
 ): Promise<AssetVersionUsageRaw[]> {
   if (!assetIds.length) return [];
   const exec = db as typeof sql;
+  const activeStatuses = [...ACTIVE_JOB_STATUSES_FOR_RETENTION];
+  // 只展开目标项目的活跃快照。快照与绑定按作业、版本去重，快照本身不追加历史候选次数。
   const rows = await exec`
     WITH target_versions AS (
-      SELECT v.id AS version_id, v.asset_id, v.version, v.bytes, v.created_at
+      SELECT v.id AS version_id, v.asset_id, v.version, v.bytes, v.created_at,
+             CASE WHEN a.scope_type = 'project' THEN a.project_id END AS project_id
         FROM shared_asset_versions v
+        JOIN shared_assets a ON a.id = v.asset_id
        WHERE v.asset_id = ANY(${assetIds}::uuid[])
     ),
-    candidate_agg AS (
-      SELECT jv.version_id,
-             count(*)::int AS candidate_count,
-             count(*) FILTER (WHERE j.status IN ('pending', 'claimed', 'provisioning', 'running', 'waiting_human'))::int AS active_job_candidate_count
+    active_frozen AS MATERIALIZED (
+      SELECT j.id AS job_id, j.project_id, item->>'version_id' AS version_id
+        FROM jobs j
+        CROSS JOIN LATERAL jsonb_array_elements(
+          CASE WHEN jsonb_typeof(j.agent_snapshot_json->'shared_assets') = 'array'
+               THEN j.agent_snapshot_json->'shared_assets' ELSE '[]'::jsonb END
+        ) AS item
+       WHERE j.project_id IN (SELECT project_id FROM target_versions WHERE project_id IS NOT NULL)
+         AND j.status = ANY(${activeStatuses}::text[])
+    ),
+    candidates AS (
+      SELECT jv.version_id, jv.job_id, true AS bound, j.status = ANY(${activeStatuses}::text[]) AS active
         FROM job_shared_asset_versions jv
         JOIN target_versions tv ON tv.version_id = jv.version_id
         JOIN jobs j ON j.id = jv.job_id
-       GROUP BY jv.version_id
+      UNION ALL
+      SELECT tv.version_id, f.job_id, false, true
+        FROM active_frozen f
+        JOIN target_versions tv ON tv.project_id = f.project_id AND tv.version_id::text = f.version_id
+    ),
+    candidate_agg AS (
+      SELECT version_id,
+             count(*) FILTER (WHERE bound)::int AS candidate_count,
+             count(DISTINCT job_id) FILTER (WHERE active)::int AS active_job_candidate_count
+        FROM candidates
+       GROUP BY version_id
     ),
     effect_delivery_agg AS (
       SELECT (e.settlement_json->>'version_id')::uuid AS version_id,

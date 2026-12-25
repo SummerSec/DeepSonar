@@ -570,6 +570,49 @@ if (!testDatabaseUrl) {
         const policy = await app.inject({ method: "PATCH", url: `${directory}/policy`, headers: auth,
           payload: { retention_enabled: true, retention_days: 30 } });
         assert.equal(policy.statusCode, 200, policy.payload);
+
+        // 即使旧版本只在活跃任务的冻结目录中，整项资产也不能归档。
+        const holder = randomUUID();
+        const snapshot = sql.json({ shared_assets: [{ version_id: asset.version_id }] });
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json) VALUES
+          (${holder}, ${projectId}, ${canvasId}, 'hub_reason', 'pending', ${snapshot}),
+          (${randomUUID()}, ${otherProjectId}, ${otherCanvasId}, 'hub_reason', 'pending', ${snapshot})`;
+        const detail = async () => {
+          const response = await app.inject({ method: "GET", url: `/shared-assets/${asset.id}`, headers: auth });
+          assert.equal(response.statusCode, 200, response.payload);
+          return response.json();
+        };
+        const assertHeld = async (job: string, candidateCount: number) => {
+          for (const status of ["pending", "claimed", "provisioning", "running", "waiting_human"]) {
+            await sql`UPDATE jobs SET status=${status} WHERE id=${job}`;
+            const item = await detail();
+            assert.deepEqual(item.retention.hold_reasons, ["active_job_candidate"], status);
+            assert.equal(item.usage.candidate_count, candidateCount);
+            assert.equal(item.usage.observation_state, "no_recorded_usage");
+          }
+        };
+        await assertHeld(holder, 0);
+        const held = await sweep(false);
+        assert.equal(held.statusCode, 200, held.payload);
+        assert.equal(held.json().archived_count, 0);
+        await assertStatus("active");
+
+        // 同一任务补写绑定只计一次。只有绑定、没有冻结目录的活跃任务同样受保护。
+        const bind = (job: string) => sql`INSERT INTO job_shared_asset_versions (job_id, version_id, mount_path, content_sha256)
+          VALUES (${job}, ${asset.version_id}, '/workspace/.deepsonar/shared/project/retention/history.txt', ${asset.content_sha256})`;
+        await bind(holder);
+        const bound = await detail();
+        assert.equal(bound.usage.candidate_count, 1);
+        assert.deepEqual(bound.retention.hold_reasons, ["active_job_candidate"]);
+        await sql`UPDATE jobs SET status='succeeded' WHERE id=${holder}`;
+        const boundOnly = randomUUID();
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+          VALUES (${boundOnly}, ${projectId}, ${canvasId}, 'audit', 'pending', '{}'::jsonb)`;
+        await bind(boundOnly);
+        await assertHeld(boundOnly, 2);
+        await sql`UPDATE jobs SET status='succeeded' WHERE id=${boundOnly}`;
+
+        // 本项目任务结束后，其他项目的快照不能继续保护本项目的版本。
         const preview = await sweep();
         assert.equal(preview.statusCode, 200, preview.payload);
         assert.equal(preview.json().dry_run, true);
