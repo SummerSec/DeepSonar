@@ -659,10 +659,12 @@ if (!testDatabaseUrl) {
         assert.equal(serialized.includes("write-only 补充消息"), false, "审计日志不得包含消息正文");
       }
 
-      // 清理独立项目 C，避免影响 step 8b 定时补扫轮转断言
-      await sql`DELETE FROM audit_logs WHERE project_id = ${projectC}::uuid`;
+      // 清理独立项目 C 的任务、目标轮次与令牌（保留仅追加审计与项目壳，避免影响 step 8b 定时补扫轮转断言）
+      await sql`DELETE FROM jobs WHERE project_id = ${projectC}::uuid`;
+      await sql`DELETE FROM project_goal_rounds WHERE project_id = ${projectC}::uuid`;
       await sql`DELETE FROM api_tokens WHERE project_id = ${projectC}::uuid`;
-      await sql`DELETE FROM projects WHERE id = ${projectC}::uuid`;
+      const { deleteProjectsLeavingAuditShells } = await import("../../test-project-teardown.js");
+      await deleteProjectsLeavingAuditShells(sql, [projectC]);
 
       // 立即以 human_replied 触发评估（即便距上次休眠不足 15s 冷却）：必须立即派生新 goal_dispatcher 并带上 goal_messages
       const wakeAfterReply = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectA, "human_replied", null);
