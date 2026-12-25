@@ -90,25 +90,28 @@ if (!testDatabaseUrl) {
 
     try {
       await sql`INSERT INTO projects (id, name) VALUES (${orders}, 'web-orders'), (${stock}, 'web-stock')`;
+      const fixtures = [];
       for (const projectId of [stock, orders]) {
         const token = generateToken();
         await sql`INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
           VALUES ('只读样本', ${projectId}, ${token.prefix}, ${token.hash}, ${["projects:read", "tasks:read"]})`;
-        const read = async (url: string) => {
+        const read = async (url: string, expectedStatus = 200) => {
           const response = await app.inject({ method: "GET", url, headers: { authorization: `Bearer ${token.plaintext}` } });
-          assert.equal(response.statusCode, 200, response.payload);
+          assert.equal(response.statusCode, expectedStatus, url);
           return response.json();
         };
         const name = projectId === orders ? "web-orders" : "web-stock";
         const samples = projectId === orders ? orderSamples : [orderSamples[0]];
         const environment = { software: name, version: sampleVersion };
         const ids: string[] = [];
+        const jobIds: string[] = [];
         let passed = 0;
         for (const [key, status, reportCount] of samples) {
           const title = `${name} ${sampleVersion} · ${key}`;
           await t.test(title, async () => {
             const id = randomUUID(), jobId = randomUUID();
             ids.push(id);
+            jobIds.push(jobId);
             const contract = key === "no-contract" ? {} : { task_contract: normalizeTaskContract({
               schema_version: 1, template_id: "engineering", template_version: 1, objective: "汇总本地示例页",
               targets: [name], scope: [name], acceptance: ["保留原始数量"], evidence: ["页面正文"],
@@ -174,6 +177,7 @@ if (!testDatabaseUrl) {
             if (key === "service-recovered") {
               await check(jobId, "failed", false, 0);
               lastId = randomUUID();
+              jobIds.push(lastId);
               await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, created_at, started_at, finished_at)
                 VALUES (${lastId}, ${projectId}, ${id}, 'analyze', 'succeeded', ${sql.json(contract)},
                   '2026-12-20T10:06:00Z', '2026-12-20T10:06:00Z', '2026-12-20T10:07:00Z')`;
@@ -191,16 +195,48 @@ if (!testDatabaseUrl) {
           });
         }
         t.diagnostic(`${name} ${sampleVersion} 样本 ${samples.length}，通过 ${passed}，失败 ${samples.length - passed}，跳过 0。真实运行质量未评估。`);
+        fixtures.push({ projectId, name, samples, ids, jobIds, read });
+      }
+
+      // 双方各有成功任务和报告后，再用同一对只读身份核对访问边界及汇总。
+      const [inventory, ordersView] = fixtures;
+      for (const [own, other] of [[inventory, ordersView], [ordersView, inventory]]) {
+        const { projectId, name, samples, ids, jobIds, read } = own;
+        await t.test(`${name} ${sampleVersion} 只读身份不能查看 ${other.name} 的详情和报告`, async () => {
+          assert.equal((await read(`/projects/${projectId}`)).name, name);
+          for (const url of [`/projects/${other.projectId}`, `/projects/${other.projectId}/reports`,
+            `/jobs/${other.jobIds[0]}`, `/canvases/${other.ids[0]}/summary`, `/canvases/${other.ids[0]}/reports`]) {
+            assert.equal((await read(url, 403)).error_code, "PROJECT_MISMATCH", url);
+          }
+        });
         const overview: import("./overview.js").DashboardOverview = await read("/dashboard/overview");
         const jobs = projectId === orders ? 7 : 1;
         assert.deepEqual(overview.totals, { projects: 1, tasks: samples.length, jobs, findings: 0 });
-        assert.deepEqual(overview.active_projects.map(row => row.id), [projectId]);
+        assert.deepEqual(overview.active_projects.map(row => [row.id, row.name, row.task_count]), [[projectId, name, samples.length]]);
+        assert.ok(overview.recent_activity.length > 0);
+        for (const row of overview.recent_activity) {
+          assert.equal(row.project_id, projectId);
+          assert.equal(row.project_name, name);
+          assert.ok(row.canvas_id && ids.includes(row.canvas_id));
+          assert.ok((row.kind === "task" ? ids : jobIds).includes(row.id));
+          assert.ok(!row.title.includes(other.name));
+        }
         assert.deepEqual(Object.fromEntries(overview.distributions.jobs.filter(row => row.count).map(row => [row.key, row.count])),
           projectId === orders ? { succeeded: 3, pending: 1, waiting_human: 1, cancelled: 1, failed: 1 } : { succeeded: 1 });
         const list = await read(`/projects/${projectId}/canvases`);
-        assert.deepEqual(list.map((row: { id: string }) => row.id).sort(), ids.sort());
+        const ownIds = [...ids].sort();
+        assert.deepEqual(list.map((row: { id: string }) => row.id).sort(), ownIds);
+        assert.deepEqual(list.map((row: { title: string }) => row.title).sort(),
+          samples.map(([key]) => `${name} ${sampleVersion} · ${key}`).sort());
         const reports = await read(`/projects/${projectId}/reports`);
-        assert.deepEqual(reports.tasks.map((row: { canvas_id: string }) => row.canvas_id).sort(), ids);
+        assert.deepEqual(reports.tasks.map((row: { canvas_id: string }) => row.canvas_id).sort(), ownIds);
+        assert.equal(reports.project_id, projectId);
+        for (const task of reports.tasks) {
+          const [key, , count] = samples[ids.indexOf(task.canvas_id)];
+          assert.equal(task.title, `${name} ${sampleVersion} · ${key}`);
+          assert.equal(task.task_reports.length, count);
+          for (const report of task.task_reports) assert.deepEqual([report.project_id, report.canvas_id], [projectId, task.canvas_id]);
+        }
         const [total] = await sql`SELECT count(*)::int AS n FROM task_reports WHERE project_id=${projectId}`;
         assert.equal(total.n, projectId === orders ? 3 : 1);
       }
