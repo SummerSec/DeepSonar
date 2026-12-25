@@ -2,7 +2,7 @@
 
 > **实现状态：已落地（Issue #100、Pi #140、DSH 0.2.1-rc.2 迁移）。**
 > CLI 版本固定在 `agent-harness/runtime-images.json` 和 `packages/runtime-sandbox/src/runtime-adapters.ts`。接入新 CLI 时，还必须实现 Session 归档和 Web 会话查看器（见下文）。索引：[`README.md`](README.md)。
-> 同步日期：2026-12-21；#1740 将完成拒绝码收敛到 `packages/runtime-sandbox/src/completion-refusal.ts` 单一真相源，并为 `RealAgentResult` 增加结构化 `runnerErrorCode` 覆盖 Pi 自动压缩包装。2026-12-19 #1695 收紧 Pi 主回复和自动压缩断流处理。2026-12-14 停用 `claude-code` 运行时，默认 CLI 收敛为 `pi`（仅保留 `pi` / `dsh`），新增跨 CLI 平台统一单条 Shell 命令超时契约（`shellCommandTimeoutSec`）。
+> 同步日期：2026-12-25；#1819 落地沙箱受治理控制面 HTTP 包装命令 `deepsonar-ctl`（只读会话禁止物化，不构成第二通道），并为 Pi 单条 Shell 超时接入 `DEEPSONAR_JOB_DEADLINE_AT` 动态封顶与超时自愈提示。2026-12-21 #1740 将完成拒绝码收敛到 `packages/runtime-sandbox/src/completion-refusal.ts` 单一真相源，并为 `RealAgentResult` 增加结构化 `runnerErrorCode` 覆盖 Pi 自动压缩包装。2026-12-19 #1695 收紧 Pi 主回复和自动压缩断流处理。2026-12-14 停用 `claude-code` 运行时，默认 CLI 收敛为 `pi`（仅保留 `pi` / `dsh`），新增跨 CLI 平台统一单条 Shell 命令超时契约（`shellCommandTimeoutSec`）。
 
 Issue #100 划分了 Scheduler 执行策略与各 Provider 的 CLI 协议之间的职责。
 
