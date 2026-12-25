@@ -68,12 +68,8 @@ function progressText(events: JobEvent[], attemptId?: string) {
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
     if (event.type !== "progress" || !("attempt_id" in event) || event.attempt_id !== attemptId) continue;
-    // 与事件时间轴的展示顺序一致，不展开其它字段或原始对象。
-    const { message, title, summary } = event.payload_json;
-    const text = message ?? title ?? summary;
-    if (typeof text === "string" && text.slice(0, 160).trim()) {
-      return `最近可见进展 · ${formatTime(event.created_at)} · ${text.length > 160 ? text.slice(0, 160) + "…" : text}`;
-    }
+    // 只指向已有事件，避免把原始日志或自由文本复制到摘要。
+    return `最近可见进展 · ${formatTime(event.created_at)}，详情见本次运行的事件记录。`;
   }
   return "已加载的事件中未见本次执行的进展记录。";
 }

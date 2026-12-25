@@ -95,7 +95,8 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
       t.mock.method(api, "job", async () => record);
       await mount();
       assert.match(recoverySummary(), /失联/);
-      assert.match(recoverySummary(), /已整理两份文档/);
+      assert.match(recoverySummary(), /最近可见进展/);
+      assert.doesNotMatch(recoverySummary(), /已整理两份文档/);
       assert.match(recoverySummary(), /缺少.*调度器/);
       assert.doesNotMatch(recoverySummary(), /上次进展|非展示字段|503|可申请恢复/);
       record.job.status = "failed";
