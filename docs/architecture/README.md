@@ -43,7 +43,7 @@
 | --- | --- | --- |
 | 系统范围、角色与构件 | 02 / 03 / 05；[Scheduler 领域与锁序](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md) | 领域拥有规则，Scheduler 内核拥有调度与外部效果。 |
 | 注意力与界面反馈 | NFR-UX-001；04；[工程评审](11-engineering-specs.md#11-注意力成本评审830) | 统一使用 [DESIGN 的注意力原则](../../DESIGN.md#核心理念优化人的注意力)。 |
-| 数据真相、重建与保留 | CON-003；08；[schema](../../database/schema.sql)、[数据库操作](../../database/README.md)、[审计与证据留存](../AUDIT_EVIDENCE_RETENTION.md) | 基线、证据、事件与流分责；流量审计保留期内无大小上限流式落盘与两级保留期（#1768，schema 100）、Finding 数据面 6 项高频索引（#1795，schema 101）及共享资产按版本使用账本与显式保留期策略（#1807，schema 102）；历史事实不因当前契约变化而改写。 |
+| 数据真相、重建与保留 | CON-003；08；[schema](../../database/schema.sql)、[数据库操作](../../database/README.md)、[审计与证据留存](../AUDIT_EVIDENCE_RETENTION.md) | 基线、证据、事件与流分责；流量审计保留期内无大小上限流式落盘与两级保留期（#1768，schema 100）、Finding 数据面 6 项高频索引（#1795，schema 101）及共享资产按版本使用账本与显式保留期策略（#1807，schema 102）及项目目标自动补位人工补充回复表 `project_goal_messages`（#1839，schema 103）；历史事实不因当前契约变化而改写。 |
 | 生命周期与效果结清 | FR-JOB-005 / FR-JOB-006；06 / 08 / 10；[生命周期](../AGENT_REPAIR_LIFECYCLE.md)、[单条效果结清](../../deploy/README.md#管理-api-的单条效果结清1002-p1-9) | Job/Attempt、精确清理、恢复与见证分离；未知效果不得自动重放。 |
 | 调度与任务队列退役 | FR-TASK-008 / NFR-REL-001；06；[删除专题](../PROJECT_TASK_QUEUE.md)、[ADR 0026](adr/0026-remove-project-task-queue.md) | 持久公平领取，有界唤醒；普通调度和任务执行门替代项目等待队列。 |
 | 任务环境与终态快照 | FR-TASK-001 / FR-JOB-009；[环境读取](../../apps/scheduler/src/domains/project-task/project-environment.ts)、[快照归档](../../apps/scheduler/src/domains/job-lifecycle/terminal-snapshot.ts) | 显式软件环境优先，未声明时读项目默认并冻结（#1320）；终态快照第一阶段双写，不切读、不补全历史（#1313）。 |
@@ -66,7 +66,7 @@
 | 技术验证、形式化门禁与人工处置 | FR-VERIFY-002 / FR-VERIFY-005 / FR-VERIFY-007 / FR-WEB-003 / FR-FACT-003；[人工确认漏洞](09-interface-specs.md#人工确认漏洞存在1264)、[Vulnology 运行基线](07-deployment-view.md#scheduler-内置-vulnology-运行基线1581)、[证据追踪](../EVIDENCE_TRACE.md) | 人工 `confirmed_vuln` 不改 Verify；Vulnology 默认启用平台自动组装与分级 fail-open（全局维持观察模式，管理员复核备注不绕过门禁，#1809 / #1816）；安全候选实施实证证据与 `observed_impact` 门禁，具备域无关托管确定性复现原语与中/低危 `platform_verifier` 快车道（高/严重维持双证，在线沙箱自动重放调度待接线，#1818）；按权限读取逐次处置和对应证据。 |
 | 项目列表日期筛选 | FR-WEB-005，[时间口径](09-interface-specs.md#项目列表日期筛选1747) | 任务按创建、报告按生成、风险按首次发现时间查询。 |
 | 任务报告 | FR-RPT-001；08 / 09；[报告读者口径](09-interface-specs.md#任务总报告的读者口径125012512026-11-24) | 报告基于冻结输入（单项 `finding_report` 默认走免 LLM 沙箱确定性直出快速路径，#1796）；可信结果与审计投影全部在不可信正文之前。 |
-| 项目目标自动补位与交付摘要 | FR-TASK-009；08 / 09；[ADR 0034](adr/0034-project-goal-autodispatch.md)、[专题文档](../DELIVERY_AUTOMATION.md) | 零手工规则的单项目目标驱动自动补位（10 态槽位、`goal_dispatcher` 受治理控制面、同错连续熔断自动暂停与人工恢复重置 #1819、项目目标条与内联任务数量）及 Phase 2 只读基线核对摘要；旧手工规则整套退役。 |
+| 项目目标自动补位与交付摘要 | FR-TASK-009；08 / 09；[ADR 0034](adr/0034-project-goal-autodispatch.md)、[专题文档](../DELIVERY_AUTOMATION.md) | 零手工规则的单项目目标驱动自动补位（10 态槽位、`goal_dispatcher` 受治理控制面、同错连续熔断自动暂停与人工恢复重置 #1819、目标轮次人工补充回复与立即重评（#1839，schema 103）、项目目标条与无画布运行详情目标回复框及内联任务数量）及 Phase 2 只读基线核对摘要；旧手工规则整套退役。 |
 | 工程验收、风险与发布 | 11 / 12；[仓库规则](../../AGENTS.md)、[发布证据](../RELEASE_RUNTIME_IMAGES.md)、[CI 成本](../CI_COST_ACCEPTANCE_992.md) | 最终 SHA 的工程检查（含双层全仓 SQL 门禁、生产空 `catch` 守卫、前端响应校验与清零后的 `ci-test-hook` 棘轮，#1801–#1804）、独立质量、实机和发行分别留证。 |
 
 ## 3. 状态与编号
