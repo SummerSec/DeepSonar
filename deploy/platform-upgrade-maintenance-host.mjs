@@ -337,10 +337,19 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
         await durablePrivateWrite(secretPath(state), JSON.stringify(saved));
       }
       await secrets(state);
-      // 暂停领取前预拉不可变 OpenSandbox Server、Execd 与 Egress 摘要，仓库拉取失败时不打扰现网任务。
-      if (saved.opensandbox?.serverChanged) ensureOpenSandboxImagePulled({run, commandEnv, targetImage: saved.opensandbox.targetImage});
-      if (saved.opensandbox?.execdChanged) ensureOpenSandboxExecdImagePulled({run, commandEnv, targetExecdImage: saved.opensandbox.targetExecdImage});
-      if (saved.opensandbox?.egressChanged) ensureOpenSandboxEgressImagePulled({run, commandEnv, targetEgressImage: saved.opensandbox.targetEgressImage});
+      // 暂停领取前核验并预拉不可变 OpenSandbox Server、Execd 与 Egress 摘要；
+      // 即使宿主机 bind-mount 的 config.toml 已先被同步导致 *Changed=false 或本地缓存缺失，也提前确保 execd/egress 镜像落盘，避免首个沙箱同步拉取触发 180s 超时。
+      if (saved.opensandbox?.managed) {
+        if (saved.opensandbox.serverChanged && saved.opensandbox.targetImage) {
+          ensureOpenSandboxImagePulled({run, commandEnv, targetImage: saved.opensandbox.targetImage});
+        }
+        if (saved.opensandbox.targetExecdImage) {
+          ensureOpenSandboxExecdImagePulled({run, commandEnv, targetExecdImage: saved.opensandbox.targetExecdImage});
+        }
+        if (saved.opensandbox.targetEgressImage) {
+          ensureOpenSandboxEgressImagePulled({run, commandEnv, targetEgressImage: saved.opensandbox.targetEgressImage});
+        }
+      }
       const receipt = await (await fenceFor(state)).bootstrap();
       const clusterId = await adminScalar(state, {database: 'postgres', sql: 'SELECT system_identifier::text FROM pg_control_system()'});
       const cluster = await readPrivateJson(resolve(recovery, 'cluster-admin.json'));

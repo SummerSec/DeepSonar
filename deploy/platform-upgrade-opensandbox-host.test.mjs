@@ -646,6 +646,9 @@ test('unchanged OpenSandbox server and egress digests skip stop/backup/recreate 
         if (rest.includes('web')) return Buffer.from('');
       }
     }
+    if (args[0] === 'image' && args[1] === 'inspect') {
+      return allowed.length > 1 ? {stdout: Buffer.from(''), status: 0} : Buffer.from('');
+    }
     if (args[0] === 'pull') {events.push(`pull:${args[1]}`); return Buffer.from('');}
     if (args[0] === 'inspect') {
       const id = args.at(-1);
@@ -756,7 +759,7 @@ test('egress-only OpenSandbox update skips SQLite backup, syncs config.toml, rec
   await writeFile(envPath, initialEnv);
 
   const events = [];
-  const cachedImages = new Set();
+  const cachedImages = new Set([TARGET_EXECD_IMAGE]);
   const osState = {image: TARGET_OS_IMAGE, running: true, liveEgressImage: SOURCE_EGRESS_IMAGE, liveConfigText: initialConfig};
   let envCache = initialEnv;
   const mockFence = createMockFenceSql();
@@ -941,7 +944,7 @@ test('execd-only OpenSandbox update skips SQLite backup, pre-pulls execd digest,
   await writeFile(envPath, initialEnv);
 
   const events = [];
-  const cachedImages = new Set();
+  const cachedImages = new Set([TARGET_EGRESS_IMAGE]);
   const osState = {image: TARGET_OS_IMAGE, running: true, liveExecdImage: SOURCE_EXECD_IMAGE, liveConfigText: initialConfig};
   let envCache = initialEnv;
   const mockFence = createMockFenceSql();
@@ -1149,4 +1152,116 @@ test('rollbackPreparing leaves original volume untouched and services stopped wh
   assert.equal(osRunning, false, 'opensandbox must remain stopped in maintenance mode');
   assert.equal(upCalled, false, 'failed restore must never recreate or start old opensandbox');
   assert.equal(await readFile(envPath, 'utf8'), initialEnv, '.env must not be mutated before restore succeeds');
+});
+
+test('#1838 unchanged OpenSandbox config.toml digests still pre-pull missing local execd and egress images before pausing claims', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'maint-os-unchanged-missing-cache-'));
+  t.after(() => rm(directory, {recursive: true, force: true}));
+  const envPath = join(directory, '.env');
+  const configPath = join(directory, 'config.toml');
+  await writeFile(configPath, sampleConfigToml(TARGET_EGRESS_IMAGE, {execdImage: TARGET_EXECD_IMAGE}));
+  const sourceValues = {
+    DEEPSONAR_VERSION: '0.9.0',
+    DEEPSONAR_SCHEDULER_IMAGE: SOURCE_SCHEDULER_IMAGE,
+    DEEPSONAR_WEB_IMAGE: SOURCE_WEB_IMAGE,
+    DEEPSONAR_IMAGE_ADMISSION_IMAGE: SOURCE_ADMISSION_IMAGE,
+  };
+  const targetValues = {
+    DEEPSONAR_VERSION: '0.9.1',
+    DEEPSONAR_SCHEDULER_IMAGE: TARGET_SCHEDULER_IMAGE,
+    DEEPSONAR_WEB_IMAGE: TARGET_WEB_IMAGE,
+    DEEPSONAR_IMAGE_ADMISSION_IMAGE: TARGET_ADMISSION_IMAGE,
+  };
+  const initialEnv = [
+    ...Object.entries(sourceValues).map(([key, value]) => `${key}=${value}`),
+    `${OPENSANDBOX_ENV_KEY}=${TARGET_OS_IMAGE}`,
+    'DEEPSONAR_DATABASE_USER=deepsonar',
+    'DEEPSONAR_DATABASE_PASSWORD=source_pw',
+    'DEEPSONAR_DATABASE_NAME=deepsonar',
+  ].join('\n') + '\n';
+  await writeFile(envPath, initialEnv);
+
+  const events = [];
+  // Simulate host git pull overwriting bind-mounted config.toml on Windows/WSL2 before upgrade:
+  // live container config already shows TARGET digests (changed=false), yet local Docker cache lacks egress/execd.
+  const cachedImages = new Set([TARGET_OS_IMAGE]);
+  const mockFence = createMockFenceSql();
+  const run = (args, input, _env = {}, allowed = [0]) => {
+    if (args[0] === 'compose') {
+      const subIdx = args.findIndex(token => ['config', 'ps', 'stop', 'up', 'exec'].includes(token));
+      const sub = args[subIdx];
+      const rest = args.slice(subIdx + 1);
+      if (sub === 'config') {
+        return Buffer.from(JSON.stringify({
+          services: {
+            postgres: {},
+            scheduler: {environment: {DATABASE_URL: 'postgres://deepsonar:source_pw@postgres:5432/deepsonar', AGENT_MODE: 'real', SANDBOX_PROVIDER: 'opensandbox'}},
+            opensandbox: {image: TARGET_OS_IMAGE},
+            'opensandbox-resource-preflight': {image: TARGET_OS_IMAGE},
+          },
+        }));
+      }
+      if (sub === 'ps') {
+        const map = {postgres: PG_CONTAINER_ID, opensandbox: OS_CONTAINER_ID, scheduler: SCHED_CONTAINER_ID, web: WEB_CONTAINER_ID, 'image-admission': ADMISSION_CONTAINER_ID};
+        return Buffer.from(map[rest.at(-1)]);
+      }
+      if (sub === 'exec' && rest.includes('opensandbox') && rest.includes(EGRESS_CONFIG_CHECK_PY)) {
+        return liveConfigPayload(sampleConfigToml(TARGET_EGRESS_IMAGE, {execdImage: TARGET_EXECD_IMAGE}));
+      }
+    }
+    if (args[0] === 'image' && args[1] === 'inspect') {
+      const status = cachedImages.has(args[2]) ? 0 : 1;
+      events.push(`inspect:${args[2]}:${status}`);
+      return allowed.length > 1 ? {stdout: Buffer.from(''), status} : Buffer.from('');
+    }
+    if (args[0] === 'pull') {
+      events.push(`pull:${args[1]}`);
+      cachedImages.add(args[1]);
+      return Buffer.from('');
+    }
+    if (args[0] === 'inspect') {
+      if (args.includes('{{.HostConfig.NetworkMode}}')) return Buffer.from('bridge');
+      if (args.at(-1) === OS_CONTAINER_ID) return inspectPayload({image: TARGET_OS_IMAGE, running: true, configPath});
+    }
+    if (args[0] === 'run') {
+      if (args.includes('/app/apps/scheduler/dist/platform-upgrade-schema-cli.js')) {
+        const result = {schema: 'deepsonar.schema-upgrade-result/v1', ok: true, plan: {plan_hash: '3'.repeat(64), source_schema_version: 101, target_schema_version: 101, target_sql_sha256: '4'.repeat(64), risks: [], blocking_errors: []}};
+        return allowed.length > 1 ? {stdout: Buffer.from(JSON.stringify(result)), status: 0} : Buffer.from(JSON.stringify(result));
+      }
+      if (args.includes('/app/apps/scheduler/dist/platform-upgrade-preflight-cli.js')) {
+        const result = {schema: PREFLIGHT_RESULT_SCHEMA, ok: true, blocking_errors: [], coverage: [], not_checked: []};
+        return allowed.length > 1 ? {stdout: Buffer.from(JSON.stringify(result)), status: 0} : Buffer.from(JSON.stringify(result));
+      }
+      if (args.includes('-e') && String(args.at(-1)).includes('opensandbox-version.js')) return pinsJson(TARGET_OS_IMAGE, TARGET_EGRESS_IMAGE);
+      if (args.includes('-e') && String(args.at(-1)).includes('schema.sql')) return Buffer.from('4'.repeat(64));
+      if (input) {
+        const {connection, sql} = JSON.parse(input);
+        const fenceResponse = mockFence.handle(connection, sql);
+        if (fenceResponse) return fenceResponse;
+        if (sql.includes("'claims_paused'")) return Buffer.from(JSON.stringify([{value: {claims_paused: true, reason: 'platform_upgrade', drained: true, in_flight: {total: 0}, effect_pending_attempts: 0, unknown_effect_attempts: 0}}]));
+        if (sql.includes('FROM runtime_image_scans')) return Buffer.from(JSON.stringify([{value: JSON.stringify({active: 0, stale: 0})}]));
+        if (sql.includes('FROM worker_nodes')) return Buffer.from(JSON.stringify([{value: []}]));
+        if (sql.includes('pg_control_system')) return Buffer.from(JSON.stringify([{value: '741234567890'}]));
+        return Buffer.from(JSON.stringify([{value: true}]));
+      }
+    }
+    throw new Error(`unhandled docker command: ${args.join(' ')}`);
+  };
+
+  const io = maintenanceHostAdapter({directory, run, readyTimeoutMs: 5000, readyIntervalMs: 10});
+  const target = {version: '0.9.1', schema_version: 101, values: targetValues};
+  const plan = await io.plan(target, {recovery: true});
+  assert.deepEqual(plan.blocking_errors, []);
+  assert.equal(plan.opensandbox_upgrade.changed, false);
+  assert.equal(plan.opensandbox_upgrade.execd_changed, false);
+  assert.equal(plan.opensandbox_upgrade.egress_changed, false);
+
+  const state = {schema: 'deepsonar.maintenance-upgrade/v1', generation: GENERATION, binding: {fixture: true}, target, plan, status: 'preparing', intent: null, receipts: {}};
+  await io.prepareIdentity(state);
+  assert.deepEqual(events.filter(e => e.startsWith('pull:')), [
+    `pull:${TARGET_EXECD_IMAGE}`,
+    `pull:${TARGET_EGRESS_IMAGE}`,
+  ]);
+  assert.equal(cachedImages.has(TARGET_EXECD_IMAGE), true);
+  assert.equal(cachedImages.has(TARGET_EGRESS_IMAGE), true);
 });
