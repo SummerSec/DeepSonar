@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-23
+> 同步日期：2026-12-25
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -838,7 +838,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：Web 必须分别展示 Fact 证据信任态、Finding verify/disposition/证据链、Job Attempt/Session/工具流/人工消息/用量，并为需要权限的动作显示稳定错误；不得用一个“成功”标签合并这些状态。人工待办和回复界面须显示完整的具体动作、回复方式/选项及回复后的业务计划。L0 维持有界摘要，详细面板按需读取完整 L1 人工节点；任何节点缺少 guidance（包括历史请求和自动生成的平台等待项）时明确显示未提供，不从 reason 猜测或自动回填。Job 列表对 `waiting_human` 投影 Scheduler 当前 `execution_state`；同 Job 的人工节点与等待投影合并为一个人工待办，独立的 unknown effect 对账项仍保持优先并单独可见。凭据说明必须指向已有的安全处理方式，不能要求贴入聊天或虚构配置入口。
 - **决策来源**：不同状态机的责任方不同，用户需要知道执行完成、证据成立和业务处置是否分别完成；一次明确的人工请求应减少用户判断下一步和反复追问所需的注意力。
-- **实现状态**：已有工作台、消息账本、恢复入口和 Scheduler execution-state 投影。Finding 详情头部提供「复制交接摘要」（保留原复制 ID），按已授权加载数据生成脱敏可追溯 Markdown，明确区分已纳入验证追踪的合格运行实测（`trace.evidence.test`）、仅见测试来源 Fact（`fact_evidence_trace.facts` 未纳入验证追踪且保留缺口）与仅有源码/静态分析，并排除不可读 Fact；剪贴板失败时就地提供同文本只读降级区。
+- **实现状态**：已有工作台、消息账本、恢复入口和 Scheduler execution-state 投影。Finding 详情头部提供「复制交接摘要」（保留原复制 ID），按已授权加载数据生成脱敏可追溯 Markdown。按基本信息、已确认事实、待确认结论、证据与定位、交接说明分段，来源分析与平台判定分列，优先提示冲突并归并证据缺口。保留契约范围内的脱敏定位，仅将定位中括号明确标注的组件版本作为来源信息，不由此推断目标版本或实测环境。明确区分已纳入验证追踪的合格运行实测（`trace.evidence.test`）、仅见测试来源 Fact（`fact_evidence_trace.facts` 未纳入验证追踪且保留缺口）与仅有源码/静态分析，并排除不可读 Fact；剪贴板失败时就地提供同文本只读降级区。
 - **代码入口**：[Fact panel](../../apps/web/src/FactDetailPanel.tsx)、[Finding detail](../../apps/web/src/FindingDetailPanel.tsx)、[Finding handoff](../../apps/web/src/finding-handoff.ts)、[Job panel](../../apps/web/src/JobDetailPanel.tsx)、[human message helpers](../../apps/web/src/human-messages.ts)、[Job list projection](../../apps/scheduler/src/domains/job-control/routes.ts)、[execution state](../../apps/scheduler/src/domains/platform-api/completion-state.ts)。
 - **验证证据**：`pnpm ci:unit:web-facts`、`pnpm ci:unit:canvas-facts`、`pnpm ci:unit:verify-eligibility`、`pnpm ci:integration:canvas-facts`、`pnpm ci:integration:platform-api`；人工核对缺指导提示、节点 L1 读取、切换任务、等待项去重、Finding 交接摘要复制/降级及 unknown effect 保留。
 

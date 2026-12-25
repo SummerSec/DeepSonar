@@ -5,9 +5,8 @@ import type {
   FindingTraceRound,
 } from "./api";
 import { CONTROL_CHECK_STATUS_META, extractFindingControlCheckEntries } from "./control-check-diagnosis";
-import { FINDING_VERIFY_LABELS } from "./finding-verification";
+import { FINDING_DISPOSITION_LABELS, FINDING_SEVERITY_LABELS, FINDING_VERIFY_LABELS } from "./finding-verification";
 import { projectFindingVulnology } from "./finding-vulnology";
-import { DISPOSITION_OPTIONS } from "./ui";
 
 export const FINDING_TRACE_GAP_LABELS: Record<string, string> = {
   missing_review: "缺少独立复核证据",
@@ -21,19 +20,6 @@ export const FINDING_TRACE_GAP_LABELS: Record<string, string> = {
   trace_node_missing: "冻结链路中的节点已不在当前画布",
   trace_truncated: "链路超过安全展示上限，当前为截断视图",
   unqualified_evidence: "存在未通过 Verify 门禁的证据尝试，已保留在流向图中",
-};
-
-const DISPOSITION_LABELS: Record<string, string> = {
-  ...Object.fromEntries(DISPOSITION_OPTIONS.map((option) => [option.value, option.label])),
-  duplicate: "重复",
-};
-
-const SEVERITY_LABELS: Record<string, string> = {
-  critical: "严重（critical）",
-  high: "高危（high）",
-  medium: "中危（medium）",
-  low: "低危（low）",
-  info: "信息（info）",
 };
 
 const EVIDENCE_OUTCOME_LABELS: Record<string, string> = {
@@ -50,6 +36,8 @@ const EVIDENCE_OUTCOME_LABELS: Record<string, string> = {
   not_reproduced: "未复现",
   inconclusive: "无定论",
   needs_human: "待人工",
+  rework: "需补充证据",
+  unknown: "未明确",
 };
 
 const SUPPORTING_OUTCOMES = new Set(["supports", "supported", "confirmed", "reproduced", "pass", "passed"]);
@@ -57,6 +45,8 @@ const REFUTING_OUTCOMES = new Set(["refutes", "refuted", "false_positive", "reje
 
 const MAX_SUMMARY_CHARS = 420;
 const MAX_LINE_CHARS = 180;
+// 与 shared-types 中 Finding 的 location 上限一致，避免丢失末尾的函数、行号和版本。
+const MAX_LOCATION_CHARS = 1000;
 const MAX_EVIDENCE_ITEMS = 5;
 const MAX_REF_IDS = 6;
 const MAX_ENV_FIELD_CHARS = 120;
@@ -155,30 +145,17 @@ export function sanitizeHandoffText(raw: string | null | undefined, maxChars = M
 function outcomeLabel(outcome: string | null | undefined): string {
   if (!outcome) return "未记录";
   const key = outcome.trim().toLowerCase();
-  return EVIDENCE_OUTCOME_LABELS[key] ?? outcome;
+  return EVIDENCE_OUTCOME_LABELS[key] ?? "其他结果（见详情）";
 }
 
-function formatSeverity(severity: string | null | undefined): string {
-  if (!severity || !severity.trim()) return "未记录";
-  const key = severity.trim().toLowerCase();
-  return SEVERITY_LABELS[key] ?? severity.trim();
-}
-
-function formatVerifyStatus(status: string | null | undefined): string {
-  if (!status || !status.trim()) return "未记录";
-  const key = status.trim();
-  const label = FINDING_VERIFY_LABELS[key];
-  return label ? `${label}（\`${key}\`）` : `\`${key}\``;
-}
-
-function formatDisposition(
-  disposition: string | null | undefined,
-  by: string | null | undefined,
-): string {
-  const key = (disposition && disposition.trim()) || "open";
-  const label = DISPOSITION_LABELS[key] ?? key;
-  const actor = sanitizeHandoffText(by, 48);
-  return actor ? `${label}（\`${key}\`，记录人：${actor}）` : `${label}（\`${key}\`）`;
+// 只认定位中显式标注的「(组件名 x.y.z)」，不扫描摘要、路径或提交号。
+function recordedComponents(location: string): string[] {
+  const pattern = /[（(]\s*([A-Za-z][\w.-]{0,79})\s+(v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?)\s*[）)]/g;
+  const components = new Set<string>();
+  for (const [, name, version] of location.matchAll(pattern)) {
+    components.add(`${name} ${version}`);
+  }
+  return [...components];
 }
 
 function pickLatestRound(rounds: FindingTraceRound[]): FindingTraceRound | null {
@@ -189,7 +166,7 @@ function pickLatestRound(rounds: FindingTraceRound[]): FindingTraceRound | null 
 function collectRuntimeFacts(detail: FindingDetail): FindingFactEvidenceTraceItem[] {
   const facts = detail.fact_evidence_trace?.facts ?? [];
   return facts.filter(
-    (fact) => fact.exists && fact.readable !== false && (fact.runtime_claim_structured || fact.source?.role === "test"),
+    (fact) => fact.exists && fact.readable && (fact.runtime_claim_structured || fact.source?.role === "test"),
   );
 }
 
@@ -209,7 +186,7 @@ function extractRecordedEnvironment(detail: FindingDetail): {
   addRevision(detail.verification_control?.subject_revision);
   addRevision(detail.fact_evidence_trace?.subject_revision);
   for (const fact of detail.fact_evidence_trace?.facts ?? []) {
-    addRevision(fact.subject_revision);
+    if (fact.exists && fact.readable) addRevision(fact.subject_revision);
   }
   const vulnology = projectFindingVulnology(detail);
   addRevision(vulnology?.subject_revision);
@@ -265,7 +242,13 @@ export function assessFindingHandoffEvidence(detail: FindingDetail): FindingHand
   const runtimeFacts = collectRuntimeFacts(detail);
   const rounds = detail.verification_rounds?.length ? detail.verification_rounds : (trace?.rounds ?? []);
   const gaps = trace?.gaps ?? [];
-  const controlChecks = extractFindingControlCheckEntries(detail);
+  const evidenceTrace = detail.fact_evidence_trace;
+  const controlChecks = extractFindingControlCheckEntries({
+    fact_evidence_trace: evidenceTrace && {
+      ...evidenceTrace,
+      facts: evidenceTrace.facts.filter((item) => item.exists && item.readable),
+    },
+  });
   const vulnology = projectFindingVulnology(detail);
 
   const hasQualifiedTraceTest = testItems.length > 0;
@@ -278,10 +261,6 @@ export function assessFindingHandoffEvidence(detail: FindingDetail): FindingHand
 
   const conflictReasons: string[] = [];
 
-  if (gaps.includes("unresolved_conflict")) {
-    conflictReasons.push("验证追踪存在未解决的冲突证据（unresolved_conflict）");
-  }
-
   const allEvidence: FindingTraceEvidence[] = [...reviewItems, ...testItems];
   const hasSupportingEvidence = allEvidence.some((item) => SUPPORTING_OUTCOMES.has(item.outcome.trim().toLowerCase()));
   const hasRefutingEvidence = allEvidence.some((item) => REFUTING_OUTCOMES.has(item.outcome.trim().toLowerCase()));
@@ -289,8 +268,9 @@ export function assessFindingHandoffEvidence(detail: FindingDetail): FindingHand
     conflictReasons.push("独立复核/运行实测中同时存在支持与反驳结论");
   }
 
+  // 未采纳的建议不参与最终结果之间的冲突判断。
   const roundOutcomes = rounds
-    .map((round) => (round.outcome || round.proposed_verdict || "").trim().toLowerCase())
+    .map((round) => (round.outcome || "").trim().toLowerCase())
     .filter(Boolean);
   const hasSupportingRound = roundOutcomes.some((value) => SUPPORTING_OUTCOMES.has(value));
   const hasRefutingRound = roundOutcomes.some((value) => REFUTING_OUTCOMES.has(value));
@@ -300,9 +280,9 @@ export function assessFindingHandoffEvidence(detail: FindingDetail): FindingHand
 
   for (const entry of controlChecks) {
     if (entry.diagnosis.status === "control_refutes") {
-      conflictReasons.push(`对照检查（Fact #${shortId(entry.fact_id)}）判定为「${CONTROL_CHECK_STATUS_META.control_refutes.label}」`);
+      conflictReasons.push(`对照检查（证据 #${shortId(entry.fact_id)}）判定为「${CONTROL_CHECK_STATUS_META.control_refutes.label}」`);
     } else if (entry.diagnosis.retained_integrity.claim_consistent === false) {
-      conflictReasons.push(`对照检查（Fact #${shortId(entry.fact_id)}）存在声明自洽性矛盾`);
+      conflictReasons.push(`对照检查（证据 #${shortId(entry.fact_id)}）存在声明自洽性矛盾`);
     }
   }
 
@@ -316,10 +296,14 @@ export function assessFindingHandoffEvidence(detail: FindingDetail): FindingHand
     conflictReasons.push("平台技术验证结论（已确认）与人工处置（拒绝误报）不一致");
   }
 
+  if (!conflictReasons.length && (gaps.includes("unresolved_conflict")
+    || pickLatestRound(rounds)?.missing?.includes("unresolved_conflict"))) {
+    conflictReasons.push("验证记录中仍有分歧");
+  }
   if (conflictReasons.length > 0) {
     return {
       posture: "conflicting",
-      postureLabel: "证据冲突（存在矛盾或分歧记录，需先核对再定论）",
+      postureLabel: "证据冲突",
       hasQualifiedTraceTest,
       hasTestSourcedFact,
       hasRuntimeTest,
@@ -330,7 +314,7 @@ export function assessFindingHandoffEvidence(detail: FindingDetail): FindingHand
   if (hasQualifiedTraceTest) {
     return {
       posture: "runtime_tested",
-      postureLabel: "已有运行实测（验证追踪已记录运行测试证据；不代表目标本地设备已复现）",
+      postureLabel: "已有运行实测（仅限记录中的条件）",
       hasQualifiedTraceTest,
       hasTestSourcedFact,
       hasRuntimeTest,
@@ -341,7 +325,7 @@ export function assessFindingHandoffEvidence(detail: FindingDetail): FindingHand
   if (hasTestSourcedFact) {
     return {
       posture: "test_fact_unqualified",
-      postureLabel: "仅见测试来源 Fact（验证追踪尚无合格运行实测记录，需核对或补测；不代表目标本地设备已复现）",
+      postureLabel: "仅有未经验证的测试来源记录",
       hasQualifiedTraceTest,
       hasTestSourcedFact,
       hasRuntimeTest,
@@ -351,7 +335,7 @@ export function assessFindingHandoffEvidence(detail: FindingDetail): FindingHand
   }
   return {
     posture: "analysis_only",
-    postureLabel: "仅有源码/静态分析（无平台运行实测记录，勿当作目标环境实测结果）",
+    postureLabel: "仅有源码/静态分析",
     hasQualifiedTraceTest,
     hasTestSourcedFact,
     hasRuntimeTest,
@@ -363,7 +347,7 @@ export function assessFindingHandoffEvidence(detail: FindingDetail): FindingHand
 function formatEvidenceList(kindLabel: string, items: FindingTraceEvidence[]): string[] {
   const shown = items.slice(0, MAX_EVIDENCE_ITEMS).map((item) => {
     const title = sanitizeHandoffText(item.title, MAX_LINE_CHARS) || "未命名证据";
-    return `  - [${kindLabel}] ${outcomeLabel(item.outcome)} · ${title}（${item.job_type} Job \`${item.job_id}\`，Node \`${item.node_id}\`）`;
+    return `  - [${kindLabel}] ${outcomeLabel(item.outcome)} · ${title}（任务 \`${item.job_id}\`，证据 \`${item.node_id}\`）`;
   });
   if (items.length > MAX_EVIDENCE_ITEMS) {
     shown.push(`  - 其余 ${items.length - MAX_EVIDENCE_ITEMS} 条${kindLabel}记录请见原 Finding 详情`);
@@ -371,193 +355,155 @@ function formatEvidenceList(kindLabel: string, items: FindingTraceEvidence[]): s
   return shown;
 }
 
-/**
- * 基于当前用户已授权加载的 FindingDetail 生成可追溯、已脱敏的交接 Markdown 摘要。
- * 不发起网络请求、不依赖独立报告、不推断未记录的环境/版本或接手人本地状态。
- */
-export function formatFindingHandoffSummary(
-  detail: FindingDetail,
-  options?: FindingHandoffOptions,
-): string {
-  const f = detail.finding;
-  const trace = detail.trace;
-  const assessment = assessFindingHandoffEvidence(detail);
-  const title = sanitizeHandoffText(f.title, MAX_LINE_CHARS) || "未命名 Finding";
-  const detailUrl = buildSanitizedFindingDetailUrl(f, options?.origin);
-  const summaryText = sanitizeHandoffText(f.summary, MAX_SUMMARY_CHARS);
-  const locationText = sanitizeHandoffText(f.location, MAX_LINE_CHARS);
+// 详情页仍使用原有字典。交接时把不同来源的同一缺口合并为一条。
+const HANDOFF_GAPS: Record<string, string> = {
+  ...FINDING_TRACE_GAP_LABELS,
+  independent_review: FINDING_TRACE_GAP_LABELS.missing_review,
+  independent_jobs: FINDING_TRACE_GAP_LABELS.non_independent_evidence,
+  supporting_test: FINDING_TRACE_GAP_LABELS.missing_supporting_test,
+  hub_unlinked: "未找到与本条发现关联的决策记录",
+  source_node_missing: "缺少原始发现记录",
+  evidence_edge_missing: "证据与发现的关联不完整",
+  trace_node_missing: "部分历史记录已无法定位",
+  trace_truncated: "仅展示部分验证记录",
+  unqualified_evidence: "部分证据未满足验证要求",
+  no_used_fact_ids: "来源分析未列出所用证据",
+  fact_evidence_trace_truncated: "仅展示部分证据引用",
+  invalid_used_fact_id: "部分证据引用格式有误",
+  digest_mismatch: "证据内容与记录不一致",
+  wrong_type: "引用类型与预期不符",
+};
 
-  const rounds = detail.verification_rounds?.length ? detail.verification_rounds : (trace?.rounds ?? []);
-  const latestRound = pickLatestRound(rounds);
-  const vulnology = projectFindingVulnology(detail);
-  const env = extractRecordedEnvironment(detail);
+function describeGaps(detail: FindingDetail, latest: FindingTraceRound | null): string[] {
+  const gaps = new Set<string>();
+  const hasTest = Boolean(detail.trace?.evidence?.test?.length);
+  const unavailable = (detail.fact_evidence_trace?.facts ?? []).filter((item) => !item.exists || !item.readable);
+  if (unavailable.length) gaps.add(`存在 ${unavailable.length} 条引用证据不可读或缺失`);
+  function addGap(value: string, allowText = false) {
+    const key = value.trim().split(":", 1)[0];
+    // 实测状态和冲突已在上文单独说明。
+    if (["missing_test", "runtime_test", "unresolved_conflict"].includes(key)) return;
+    if (!hasTest && ["missing_supporting_test", "supporting_test"].includes(key)) return;
+    if (unavailable.length && ["not_found", "artifact_missing"].includes(key)) return;
+    if (Object.hasOwn(HANDOFF_GAPS, key)) {
+      gaps.add(HANDOFF_GAPS[key]);
+    } else if (allowText && /[\s\u4e00-\u9fff]/.test(value.trim())) {
+      gaps.add(sanitizeHandoffText(value, 140));
+    } else if (key) {
+      gaps.add("另有证据缺口，请查看详情");
+    }
+  }
+  for (const gap of detail.trace?.gaps ?? []) addGap(gap);
+  for (const item of latest?.missing ?? []) addGap(item, true);
+  for (const blocker of detail.fact_evidence_trace?.replay?.blockers ?? []) addGap(blocker);
+  return [...gaps];
+}
 
+function evidenceLines(detail: FindingDetail): string[] {
+  const { finding, trace, fact_evidence_trace: facts } = detail;
   const lines: string[] = [];
-  lines.push(`# Finding 交接摘要：${title}`);
-  lines.push("");
+  const source = trace?.source?.job_id || finding.job_id;
+  if (source) lines.push(`- 来源任务：\`${source}\``);
+  const review = trace?.evidence?.review ?? [];
+  const tests = trace?.evidence?.test ?? [];
+  lines.push(...formatEvidenceList("独立复核", review), ...formatEvidenceList("运行实测", tests));
+  const formal = projectFindingVulnology(detail);
+  if (formal) {
+    const rule = formal.rule ? `，规则 \`${sanitizeHandoffText(formal.rule)}\`` : "";
+    lines.push(`  - [形式化验证] ${formal.status_label}（${formal.grounding_label}${rule}，关联源码 ${formal.verified_sources.length} 处）`);
+  }
 
-  // ── 1. 已知什么 ──
-  lines.push("## 已知什么");
-  lines.push(`- **Finding ID**：\`${f.id}\``);
-  lines.push(`- **详情链接**：${detailUrl}`);
-  lines.push(`- **严重级别**：${formatSeverity(f.severity)}`);
-  lines.push(`- **平台验证状态**：${formatVerifyStatus(f.verify_status)}`);
-  lines.push(`- **人工处置状态**：${formatDisposition(f.disposition, f.disposition_by)}`);
-  lines.push(`- **证据态势**：${assessment.postureLabel}`);
-  lines.push(`- **代码/目标定位**：${locationText ? `\`${locationText}\`` : "未记录"}`);
-  lines.push(`- **已有结论**：${summaryText || "未记录"}`);
+  const shown = new Set([review, tests].flatMap((items) =>
+    items.slice(0, MAX_EVIDENCE_ITEMS).map((item) => item.node_id),
+  ));
+  const extra = collectRuntimeFacts(detail).filter((fact) => !tests.some((test) => test.node_id === fact.ref_id));
+  if (extra.length) {
+    lines.push(`- 测试来源记录（${extra.length} 条，未纳入验证追踪，执行情况未经平台认证）`);
+    for (const fact of extra.slice(0, MAX_EVIDENCE_ITEMS)) {
+      shown.add(fact.ref_id);
+      const job = fact.source.job_id ? `，任务 \`${fact.source.job_id}\`` : "";
+      lines.push(`  - 证据 \`${fact.ref_id}\`${job}`);
+    }
+    if (extra.length > MAX_EVIDENCE_ITEMS) lines.push("  - 其余记录见详情");
+  }
 
-  if (latestRound) {
-    const roundVerdict = outcomeLabel(latestRound.outcome || latestRound.proposed_verdict || latestRound.status);
-    const roundSummary = sanitizeHandoffText(latestRound.summary, 200);
-    const verifyJobRef = latestRound.verify_job_id ? `，Verify Job \`${latestRound.verify_job_id}\`` : "";
-    lines.push(
-      `- **最新验证轮次（第 ${latestRound.attempt} 轮）**：${roundVerdict}${verifyJobRef}${roundSummary ? `；${roundSummary}` : ""}`,
-    );
+  const ids = new Set<string>();
+  for (const id of [...(facts?.used_fact_ids ?? []), ...(finding.evidence_refs_json ?? [])]) {
+    if (typeof id === "string" && id.trim() && !shown.has(id.trim())) ids.add(id.trim());
+  }
+  if (ids.size) {
+    const refs = [...ids].slice(0, MAX_REF_IDS).map((id) => `\`${sanitizeHandoffText(id, 64)}\``);
+    const overflow = ids.size > refs.length ? ` 等共 ${ids.size} 条` : "";
+    lines.push(`- 证据引用：${refs.join("、")}${overflow}`);
+  }
+  return lines;
+}
+
+/** 只使用当前已加载的详情，保留来源判断与平台验证结果各自的归属。 */
+export function formatFindingHandoffSummary(detail: FindingDetail, options?: FindingHandoffOptions): string {
+  const f = detail.finding;
+  const assessment = assessFindingHandoffEvidence(detail);
+  const env = extractRecordedEnvironment(detail);
+  const location = sanitizeHandoffText(f.location, MAX_LOCATION_CHARS);
+  const components = recordedComponents(location);
+  const latest = pickLatestRound(detail.verification_rounds?.length ? detail.verification_rounds : detail.trace?.rounds ?? []);
+  const severity = FINDING_SEVERITY_LABELS[f.severity?.toLowerCase() || "unset"] ?? "未分级";
+  const verification = FINDING_VERIFY_LABELS[f.verify_status] ?? "未记录";
+  const disposition = FINDING_DISPOSITION_LABELS[f.disposition || "open"] ?? "未记录";
+  const lines = [
+    `# Finding 交接摘要：${sanitizeHandoffText(f.title) || "未命名 Finding"}`,
+    "",
+    "## 基本信息",
+    `- Finding ID：\`${f.id}\`（${severity}）`,
+    `- 详情链接：${buildSanitizedFindingDetailUrl(f, options?.origin)}`,
+  ];
+  if (components.length) lines.push(`- 组件版本（来自定位）：${components.join("、")}`);
+  if (env.version) lines.push(`- 目标版本：\`${env.version}\``);
+  if (env.revisions.length) lines.push(`- 修订版：${env.revisions.map((rev) => `\`${rev}\``).join("、")}`);
+  if (env.environment) lines.push(`- 记录环境：${env.environment}`);
+
+  lines.push("", "## 已确认事实",
+    `- 平台验证：${verification}。人工处置：${disposition}。`,
+    `- 证据情况：${assessment.postureLabel}`);
+  if (latest) {
+    const result = latest.outcome ? outcomeLabel(latest.outcome)
+      : latest.proposed_verdict ? `建议判定为「${outcomeLabel(latest.proposed_verdict)}」，尚无最终结果` : "尚无最终结果";
+    const summary = sanitizeHandoffText(latest.summary, 200);
+    const job = latest.verify_job_id ? `（任务 \`${latest.verify_job_id}\`）` : "";
+    lines.push(`- 第 ${latest.attempt} 轮验证：${result}${job}${summary ? `。${summary}` : ""}`);
+  }
+  const note = sanitizeHandoffText(f.disposition_note);
+  if (note) lines.push(`- 人工备注：${note}`);
+
+  const settled = ["confirmed", "refuted", "false_positive"].includes(f.verify_status);
+  const conflict = assessment.posture === "conflicting";
+  const summary = sanitizeHandoffText(f.summary, MAX_SUMMARY_CHARS);
+  lines.push("", "## 待确认结论");
+  if (conflict) {
+    lines.push(`- 分歧：${assessment.conflictReasons.join("；")}。`);
+  } else if (settled) {
+    lines.push("- 平台已有判定，原始分析仅供对照。");
   } else {
-    lines.push("- **最新验证轮次**：未记录");
+    lines.push("- 来源判断尚未得到平台确认。");
   }
+  if (summary) lines.push(`- 原始分析摘录：${summary}`);
 
-  if (f.disposition_note && sanitizeHandoffText(f.disposition_note, 180)) {
-    lines.push(`- **人工处置备注**：${sanitizeHandoffText(f.disposition_note, 180)}（独立于平台技术验证）`);
-  }
+  lines.push("", "## 证据与定位");
+  if (location) lines.push(`- 代码/目标定位：\`${location}\``);
+  lines.push(...evidenceLines(detail));
 
-  // ── 2. 依据是什么 ──
-  lines.push("");
-  lines.push("## 依据是什么");
-
-  if (trace?.source?.job_id) {
-    const nodeRef = trace.source.node_id ? `，Node \`${trace.source.node_id}\`` : "";
-    lines.push(
-      `- **来源发现**：\`${trace.source.job_type}\`（Job \`${trace.source.job_id}\`，状态 \`${trace.source.job_status}\`${nodeRef}）`,
-    );
-  } else if (f.job_id) {
-    lines.push(`- **来源发现**：\`${f.source_job_type || "unknown"}\`（Job \`${f.job_id}\`）`);
-  } else {
-    lines.push("- **来源发现**：未记录");
-  }
-
-  const reviewItems = trace?.evidence?.review ?? [];
-  const testItems = trace?.evidence?.test ?? [];
-  const runtimeFacts = collectRuntimeFacts(detail);
-
-  if (reviewItems.length > 0 || vulnology) {
-    lines.push(`- **源码/静态分析与复核证据**（独立复核 ${reviewItems.length} 条${vulnology ? "，含形式化验证" : ""}）：`);
-    lines.push(...formatEvidenceList("独立复核", reviewItems));
-    if (vulnology) {
-      const rulePart = vulnology.rule ? `，规则 \`${vulnology.rule}\`` : "";
-      const sourcePart = vulnology.verified_sources.length > 0
-        ? `，锚定源码 ${vulnology.verified_sources.length} 处`
-        : "";
-      lines.push(`  - [形式化验证] ${vulnology.status_label}（${vulnology.grounding_label}${rulePart}${sourcePart}）`);
-    }
-  } else {
-    lines.push("- **源码/静态分析与复核证据**：仅见来源分析记录，尚无独立复核证据");
-  }
-
-  const unlinkedRuntimeFacts = runtimeFacts.filter(
-    (fact) => !testItems.some((item) => item.node_id === fact.ref_id),
-  );
-  if (testItems.length > 0) {
-    lines.push(`- **验证追踪运行实测证据**（已纳入验证追踪 ${testItems.length} 条${unlinkedRuntimeFacts.length > 0 ? `，另见可读测试来源 Fact ${unlinkedRuntimeFacts.length} 条` : ""}）：`);
-    lines.push(...formatEvidenceList("运行实测", testItems));
-    for (const fact of unlinkedRuntimeFacts.slice(0, MAX_EVIDENCE_ITEMS)) {
-      const jobPart = fact.source.job_id ? `Job \`${fact.source.job_id}\`` : "Job 未记录";
-      const revPart = fact.subject_revision ? `，修订版 \`${sanitizeHandoffText(fact.subject_revision, 64)}\`` : "";
-      lines.push(
-        `  - [测试来源 Fact] \`${fact.ref_id}\`（${jobPart}${revPart}；执行未经宿主认证 not_attested）`,
-      );
-    }
-  } else if (unlinkedRuntimeFacts.length > 0) {
-    lines.push(`- **运行实测证据**：验证追踪尚无合格运行实测记录；另见 ${unlinkedRuntimeFacts.length} 条可读测试来源 Fact（未纳入验证追踪）：`);
-    for (const fact of unlinkedRuntimeFacts.slice(0, MAX_EVIDENCE_ITEMS)) {
-      const jobPart = fact.source.job_id ? `Job \`${fact.source.job_id}\`` : "Job 未记录";
-      const revPart = fact.subject_revision ? `，修订版 \`${sanitizeHandoffText(fact.subject_revision, 64)}\`` : "";
-      lines.push(
-        `  - [测试来源 Fact（未纳入验证追踪）] \`${fact.ref_id}\`（${jobPart}${revPart}；执行未经宿主认证 not_attested）`,
-      );
-    }
-  } else {
-    lines.push("- **运行实测证据**：未记录（当前无平台运行实测，切勿当作目标环境实测结论）");
-  }
-
-  const refIds = new Set<string>();
-  for (const id of detail.fact_evidence_trace?.used_fact_ids ?? []) {
-    if (typeof id === "string" && id.trim()) refIds.add(id.trim());
-  }
-  for (const id of f.evidence_refs_json ?? []) {
-    if (typeof id === "string" && id.trim()) refIds.add(id.trim());
-  }
-  const refList = [...refIds];
-  if (refList.length > 0) {
-    const shownRefs = refList.slice(0, MAX_REF_IDS).map((id) => `\`${sanitizeHandoffText(id, 64)}\``).join("、");
-    const overflow = refList.length > MAX_REF_IDS ? ` 等共 ${refList.length} 条` : "";
-    lines.push(`- **可追溯证据引用**：${shownRefs}${overflow}`);
-  } else {
-    lines.push("- **可追溯证据引用**：未记录");
-  }
-
-  lines.push(`- **记录的目标修订版**：${env.revisions.length > 0 ? env.revisions.map((r) => `\`${r}\``).join("、") : "未记录"}`);
-  lines.push(`- **记录的目标/软件版本**：${env.version ? `\`${env.version}\`` : "未记录"}`);
-  lines.push(`- **记录的测试环境**：${env.environment ?? "未记录"}`);
-
-  // ── 3. 还有什么未确认 ──
-  lines.push("");
-  lines.push("## 还有什么未确认");
-
-  const gapSet = new Set<string>();
-  for (const gap of trace?.gaps ?? []) {
-    if (gap === "unresolved_conflict") continue;
-    if (gap === "missing_test" && !assessment.hasQualifiedTraceTest && assessment.hasTestSourcedFact) {
-      gapSet.add("验证追踪尚无合格运行实测记录（仅见测试来源 Fact，尚未纳入验证追踪）");
-      continue;
-    }
-    gapSet.add(FINDING_TRACE_GAP_LABELS[gap] ?? sanitizeHandoffText(gap, 120));
-  }
-  if (latestRound?.missing?.length) {
-    for (const item of latestRound.missing) {
-      const cleaned = sanitizeHandoffText(item, 140);
-      if (cleaned) gapSet.add(`验证轮次缺失项：${cleaned}`);
-    }
-  }
-  if (detail.fact_evidence_trace?.replay?.blockers?.length) {
-    for (const blocker of detail.fact_evidence_trace.replay.blockers) {
-      const cleaned = sanitizeHandoffText(blocker, 140);
-      if (cleaned) gapSet.add(`证据完整性阻塞：${cleaned}`);
-    }
-  }
-  const unreadableFacts = (detail.fact_evidence_trace?.facts ?? []).filter((item) => !item.exists || !item.readable);
-  if (unreadableFacts.length > 0) {
-    gapSet.add(`存在 ${unreadableFacts.length} 条引用证据不可读或缺失，需回原记录核实`);
-  }
-  if (
-    !assessment.hasQualifiedTraceTest
-    && !gapSet.has(FINDING_TRACE_GAP_LABELS.missing_test)
-    && !gapSet.has("验证追踪尚无合格运行实测记录（仅见测试来源 Fact，尚未纳入验证追踪）")
-  ) {
-    gapSet.add(
-      assessment.hasTestSourcedFact
-        ? "验证追踪尚无合格运行实测记录（仅见测试来源 Fact，尚未纳入验证追踪）"
-        : "缺少目标环境运行实测证据",
-    );
-  }
-
-  const gapList = [...gapSet];
-  lines.push(`- **证据缺口**：${gapList.length > 0 ? gapList.join("；") : "无已记录的平台证据缺口"}`);
-  lines.push(
-    `- **证据冲突**：${assessment.conflictReasons.length > 0 ? assessment.conflictReasons.join("；") : "未记录明确冲突"}`,
-  );
-
-  const unrecordedItems: string[] = [];
-  if (env.revisions.length === 0) unrecordedItems.push("目标修订版");
-  if (!env.version) unrecordedItems.push("目标/软件版本");
-  if (!env.environment) unrecordedItems.push("测试环境");
-  if (!assessment.hasRuntimeTest) unrecordedItems.push("目标设备运行实测结果");
-  lines.push(
-    `- **未记录与交接边界**：${
-      unrecordedItems.length > 0 ? `${unrecordedItems.join("、")}均未记录，未作推断或补全；` : ""
-    }不代表接手人本地环境状态，完整上下文请打开上方详情链接核对。`,
-  );
-
+  const missing: string[] = [];
+  if (!location) missing.push("代码定位");
+  if (!env.revisions.length) missing.push("目标修订版");
+  if (!env.version) missing.push("目标版本");
+  if (!env.environment) missing.push("测试环境");
+  if (!assessment.hasQualifiedTraceTest) missing.push("合格的运行实测结果");
+  const gaps = describeGaps(detail, latest);
+  lines.push("", "## 交接说明");
+  if (missing.length) lines.push(`- 未记录：${missing.join("、")}。`);
+  if (gaps.length) lines.push(`- 证据缺口：${gaps.join("；")}。`);
+  if (conflict) lines.push("- 请先核对冲突记录的来源和适用条件，再判断结论。");
+  else if (assessment.hasQualifiedTraceTest) lines.push("- 请核对实测条件与目标环境是否一致，不能据此认定本地已复现。");
+  else lines.push("- 请先核对目标版本和环境，勿将原始分析当作本地实测结果。");
   return lines.join("\n");
 }
