@@ -177,6 +177,7 @@ test("#1775 FindingDetailPanel 一键复制交接摘要、保留原复制 ID，�
 
     // 3) 剪贴板失败时就地展开可手动选择的降级面板，且展示同一份 Markdown 文本
     shouldFailClipboard = true;
+    handoffButton.focus();
     await act(async () => handoffButton.click());
     const fallback = dom.window.document.querySelector('[data-testid="finding-handoff-fallback"]');
     assert.ok(fallback, "剪贴板失败后必须呈现手动复制降级区");
@@ -185,30 +186,70 @@ test("#1775 FindingDetailPanel 一键复制交接摘要、保留原复制 ID，�
     assert.equal(textarea.readOnly, true);
     assert.equal(textarea.value, expectedMarkdown, "降级区文本必须与剪贴板尝试写入的内容完全一致");
 
-    // 4) 切换 Finding 后自动收起旧降级区，防止误复制旧记录
+    const doc = dom.window.document;
+    const status = () => doc.querySelector('[role="status"]')?.textContent ?? "";
+    assert.match(status(), /无法自动写入剪贴板/);
+    assert.equal(doc.activeElement, textarea);
+    assert.equal(textarea.selectionStart, 0);
+    assert.equal(textarea.selectionEnd, expectedMarkdown.length);
+
+    // #1820 仅在用户主动收起时回到原按钮，清除已经失效的手动复制提示。
+    const closeFallback = () => {
+      const close = [...doc.querySelectorAll<HTMLButtonElement>('[data-testid="finding-handoff-fallback"] button')]
+        .find(button => button.textContent === "收起");
+      assert.ok(close);
+      return close;
+    };
+    const close = closeFallback();
+    await act(async () => { close.focus(); close.click(); });
+    assert.equal(doc.querySelector('[data-testid="finding-handoff-fallback"]'), null);
+    assert.equal(status(), "");
+    assert.equal(doc.activeElement, handoffButton);
+
+    // 如果用户已经移开焦点并复制 ID，收起旧面板不得覆盖新提示或抢回焦点。
+    await act(async () => handoffButton.click());
+    shouldFailClipboard = false;
+    await act(async () => { idButton.focus(); idButton.click(); });
+    await act(async () => closeFallback().click());
+    assert.equal(doc.activeElement, idButton);
+    assert.match(status(), /已复制 Finding ID/);
+
+    // 4) 切换 Finding 后自动收起旧降级区，防止误复制旧记录。
+    shouldFailClipboard = true;
+    await act(async () => { handoffButton.focus(); handoffButton.click(); });
+    idButton.focus();
     await render(findingIdB);
-    assert.equal(dom.window.document.querySelector('[data-testid="finding-handoff-fallback"]'), null);
+    assert.equal(doc.querySelector('[data-testid="finding-handoff-fallback"]'), null);
+    assert.doesNotMatch(status(), /无法自动写入剪贴板/);
+    assert.equal(doc.activeElement, idButton);
 
     // 5) 异步剪贴板写入在途期间切换 Finding：旧 Promise 失败或成功均不得把旧 Finding 降级文本写回当前面板
     let rejectPendingWrite!: (reason?: unknown) => void;
     Object.defineProperty(dom.window.navigator, "clipboard", {
       configurable: true,
       value: {
-        writeText: () => new Promise<void>((_resolve, reject) => {
+        writeText: (text: string) => text === findingIdB ? Promise.resolve() : new Promise<void>((_resolve, reject) => {
           rejectPendingWrite = reject;
         }),
       },
     });
     const handoffBtnB = dom.window.document.querySelector('button[aria-label="复制交接摘要"]') as HTMLButtonElement | null;
     assert.ok(handoffBtnB);
-    await act(async () => {
-      handoffBtnB.click();
-    });
+    // 剪贴板延迟拒绝时，用户已选择别的控件，仍保留手动复制区但不移动焦点。
+    await act(async () => { handoffBtnB.focus(); handoffBtnB.click(); });
+    await act(async () => { idButton.focus(); idButton.click(); });
+    await act(async () => rejectPendingWrite(new Error("模拟延迟拒绝")));
+    assert.match(status(), /已复制 Finding ID/);
+    assert.ok(doc.querySelector('[data-testid="finding-handoff-fallback"]'));
+    assert.equal(doc.activeElement, idButton);
+    await act(async () => { handoffBtnB.focus(); handoffBtnB.click(); });
+    idButton.focus();
     await render(findingIdA);
     await act(async () => {
       rejectPendingWrite(new Error("late rejection from previous finding"));
       await Promise.resolve();
     });
+    assert.equal(doc.activeElement, idButton);
     assert.equal(
       dom.window.document.querySelector('[data-testid="finding-handoff-fallback"]'),
       null,
