@@ -472,16 +472,21 @@ export function versionsForUnchangedDigest(previousVersions, nextVersion) {
       if (matching.manual && JSON.stringify(matching.manual) !== JSON.stringify(nextVersion.manual)) {
         fail(`unchanged digest ${nextVersion.digest} has conflicting runtime manual metadata`);
       }
+      if (matching.tools_manifest_sha256 && nextVersion.tools_manifest_sha256 && matching.tools_manifest_sha256 !== nextVersion.tools_manifest_sha256) {
+        fail(`unchanged digest ${nextVersion.digest} has conflicting tools_manifest_sha256 metadata`);
+      }
       if (matching.tools && nextVersion.tools && JSON.stringify(matching.tools) !== JSON.stringify(nextVersion.tools)) {
         fail(`unchanged digest ${nextVersion.digest} has conflicting runtime tools metadata`);
       }
       const needsManualBackfill = !matching.manual && nextVersion.manual;
+      const needsToolsManifestShaBackfill = !matching.tools_manifest_sha256 && nextVersion.tools_manifest_sha256;
       const needsToolsBackfill = !matching.tools && nextVersion.tools;
-      if (needsManualBackfill || needsToolsBackfill) {
+      if (needsManualBackfill || needsToolsManifestShaBackfill || needsToolsBackfill) {
         return previous.map((version, index) => index === matchingIndex
           ? {
               ...version,
               ...(needsManualBackfill ? { manual: nextVersion.manual } : {}),
+              ...(needsToolsManifestShaBackfill ? { tools_manifest_sha256: nextVersion.tools_manifest_sha256 } : {}),
               ...(needsToolsBackfill ? { tools: nextVersion.tools } : {}),
             }
           : version);
