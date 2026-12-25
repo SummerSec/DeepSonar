@@ -549,6 +549,7 @@ export function TaskCanvasPage() {
     jobCount: meta?.job_count,
     rootStatus,
     reportStatus,
+    lastTerminalJobStatus: meta?.last_terminal_job_status,
     endedAt: meta?.ended_at,
     startedAt: meta?.started_at,
     scheduledStartAt,

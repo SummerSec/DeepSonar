@@ -459,6 +459,21 @@ test("no-op delta preserves CanvasData reference and rollup-only delta preserves
     has_running_job: true,
     ended_at: null,
     root_status: "running",
+    last_terminal_job_status: "orphan",
   });
   assert.equal(runningFlip.canvas?.has_running_job, true);
+  assert.equal(runningFlip.canvas?.last_terminal_job_status, "orphan");
+
+  const clearedTerminal = applyCanvasDelta(runningFlip, {
+    ...noopDelta,
+    since: "7",
+    upper_revision: "8",
+    active_count: 0,
+    execution_active_count: 0,
+    has_running_job: false,
+    ended_at: "2026-08-04T00:05:00.000Z",
+    root_status: "active",
+    last_terminal_job_status: null,
+  });
+  assert.equal(clearedTerminal.canvas?.last_terminal_job_status, null);
 });

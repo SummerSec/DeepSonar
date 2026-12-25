@@ -114,6 +114,9 @@ export function applyCanvasDelta(
     delta.delete_edge_ids.length > 0;
   const hasMetaChange = delta.upsert_meta.length > 0;
   const hasRollup = Boolean(current.canvas && hasCompleteCanvasLifecycleRollup(delta));
+  const hasLastTerminalJobStatus =
+    Object.prototype.hasOwnProperty.call(delta, "last_terminal_job_status") &&
+    (delta.last_terminal_job_status === null || typeof delta.last_terminal_job_status === "string");
   const rollupChanged = hasRollup && current.canvas != null && (
     current.canvas.active_count !== delta.active_count ||
     current.canvas.job_count !== delta.job_count ||
@@ -121,6 +124,8 @@ export function applyCanvasDelta(
     current.canvas.ended_at !== delta.ended_at ||
     current.canvas.root_status !== delta.root_status ||
     current.canvas.report_status !== delta.report_status ||
+    (hasLastTerminalJobStatus &&
+      (current.canvas.last_terminal_job_status ?? null) !== (delta.last_terminal_job_status ?? null)) ||
     (typeof delta.execution_active_count === "number" &&
       typeof delta.pending_count === "number" &&
       ["pausing", "paused", "running"].includes(String(delta.execution_state)) &&
@@ -189,6 +194,9 @@ export function applyCanvasDelta(
       ended_at: delta.ended_at,
       root_status: delta.root_status,
       report_status: delta.report_status,
+      ...(hasLastTerminalJobStatus
+        ? { last_terminal_job_status: delta.last_terminal_job_status ?? null }
+        : {}),
       ...(typeof delta.execution_active_count === "number"
         && typeof delta.pending_count === "number"
         && ["pausing", "paused", "running"].includes(String(delta.execution_state))

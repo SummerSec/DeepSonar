@@ -1497,6 +1497,11 @@ const OPS: Op[] = [
             ended_at: { type: "string", format: "date-time", nullable: true },
             root_status: { type: "string", nullable: true },
             report_status: { type: "string", nullable: true },
+            last_terminal_job_status: {
+              type: "string",
+              nullable: true,
+              description: "画布按终态结束时间排序的最近终态 Job 状态（同刻并发结束按 orphan > failed > timeout > cancelled 稳定决胜）",
+            },
             finding_count: { type: "integer", minimum: 0 },
             confirmed_count: { type: "integer", minimum: 0 },
             last_job_id: { type: "string", format: "uuid", nullable: true },
@@ -1508,7 +1513,7 @@ const OPS: Op[] = [
       },
     },
   },
-  { method: "get", path: "/canvases/{id}", summary: "画布节点与边", description: "canvas 投影 execution_state、execution_active_count、pending_count 与 has_running_job。", scope: "tasks:read", tags: ["Tasks"] },
+  { method: "get", path: "/canvases/{id}", summary: "画布节点与边", description: "canvas 投影 execution_state、execution_active_count、pending_count、has_running_job 与 last_terminal_job_status。", scope: "tasks:read", tags: ["Tasks"] },
   {
     method: "get",
     path: "/canvases/{id}/broadcasts",

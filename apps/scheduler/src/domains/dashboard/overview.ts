@@ -124,6 +124,7 @@ export interface DashboardTaskRow {
   active_count: number;
   root_status: string | null;
   report_status: string | null;
+  last_terminal_job_status?: string | null;
   target_json?: unknown;
 }
 
@@ -140,6 +141,10 @@ function normalized(value: string | null | undefined): string {
 
 function isFailure(value: string): boolean {
   return ["failed", "failure", "error", "timeout", "cancelled", "orphan"].includes(value) || value.endsWith("_failed");
+}
+
+function isAbnormalTerminalJob(value: string): boolean {
+  return value === "failed" || value === "orphan" || value === "timeout";
 }
 
 function isSuccess(value: string): boolean {
@@ -221,6 +226,9 @@ export function classifyDashboardTask(row: DashboardTaskRow, now: Date = new Dat
   if (rootStatus === "analysis_complete") return "analysis_complete";
   if (jobCount > 0 && hasStarted && row.ended_at && (isSuccess(rootStatus) || isSuccess(reportStatus))) {
     return "completed";
+  }
+  if (jobCount > 0 && hasStarted && isAbnormalTerminalJob(normalized(row.last_terminal_job_status))) {
+    return "failed";
   }
   return "idle";
 }
@@ -386,7 +394,16 @@ export async function loadDashboardOverview(
          ORDER BY n.updated_at DESC LIMIT 1) AS root_status,
         (SELECT n.status FROM canvas_nodes n
          WHERE n.canvas_id = c.id AND n.node_type = 'report'
-         ORDER BY n.updated_at DESC LIMIT 1) AS report_status
+         ORDER BY n.updated_at DESC LIMIT 1) AS report_status,
+        (SELECT j.status FROM jobs j
+         WHERE j.canvas_id = c.id
+           AND j.status NOT IN ('pending','claimed','provisioning','running','waiting_human')
+         ORDER BY
+           COALESCE(j.finished_at, j.created_at) DESC,
+           CASE j.status WHEN 'orphan' THEN 0 WHEN 'failed' THEN 1 WHEN 'timeout' THEN 2 WHEN 'cancelled' THEN 3 ELSE 4 END ASC,
+           j.created_at DESC,
+           j.id DESC
+         LIMIT 1) AS last_terminal_job_status
       FROM canvases c
       WHERE (${projectId}::uuid IS NULL OR c.project_id = ${projectId}::uuid)`,
     sql<{ created_at: Date | string }[]>`
@@ -450,6 +467,7 @@ export async function loadDashboardOverview(
     active_count: asCount(row.active_count),
     root_status: typeof row.root_status === "string" ? row.root_status : null,
     report_status: typeof row.report_status === "string" ? row.report_status : null,
+    last_terminal_job_status: typeof row.last_terminal_job_status === "string" ? row.last_terminal_job_status : null,
     target_json: row.target_json,
   }));
 

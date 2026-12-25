@@ -290,3 +290,110 @@ test("schedule gate opens after start_at even without started_at", () => {
     "running",
   );
 });
+
+test("#1821 started task with no active work and failed/orphan/timeout terminal job is failed, not idle", () => {
+  const base = {
+    status: "active",
+    activeCount: 0,
+    jobCount: 1,
+    executionState: "running" as const,
+    rootStatus: "active",
+    reportStatus: null,
+    startedAt: "2026-12-20T01:00:00.000Z",
+    endedAt: "2026-12-20T01:05:00.000Z",
+  };
+
+  const failed = deriveTaskLifecycle({ ...base, lastTerminalJobStatus: "failed" });
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.label, "失败");
+  assert.equal(failed.isActive, false);
+  assert.match(failed.reason, /失败/);
+
+  const orphan = deriveTaskLifecycle({ ...base, lastTerminalJobStatus: "orphan" });
+  assert.equal(orphan.status, "failed");
+  assert.equal(orphan.label, "失败");
+  assert.match(orphan.reason, /失联/);
+
+  const timeout = deriveTaskLifecycle({ ...base, lastTerminalJobStatus: "timeout" });
+  assert.equal(timeout.status, "failed");
+  assert.equal(timeout.label, "失败");
+  assert.match(timeout.reason, /超时/);
+
+  // Never-started failure (#292) preserves its specific never-started reason even with lastTerminalJobStatus.
+  const neverStarted = deriveTaskLifecycle({
+    ...base,
+    startedAt: null,
+    lastTerminalJobStatus: "failed",
+  });
+  assert.equal(neverStarted.status, "failed");
+  assert.match(neverStarted.reason, /真正开始前/);
+});
+
+test("#1821 negative cases: empty, paused, active concurrent, cancelled, rerun succeeded, and valid report are not overridden", () => {
+  const startedBase = {
+    status: "active",
+    activeCount: 0,
+    jobCount: 2,
+    executionState: "running" as const,
+    rootStatus: "active",
+    reportStatus: null,
+    startedAt: "2026-12-20T01:00:00.000Z",
+    endedAt: "2026-12-20T01:10:00.000Z",
+  };
+
+  // Normal empty canvas stays idle.
+  assert.equal(
+    deriveTaskLifecycle({ status: "active", activeCount: 0, jobCount: 0, rootStatus: "active", lastTerminalJobStatus: null }).status,
+    "idle",
+  );
+  // Paused / pausing stay paused / pausing even if latest terminal job failed.
+  assert.equal(
+    deriveTaskLifecycle({ ...startedBase, executionState: "paused", lastTerminalJobStatus: "failed" }).status,
+    "paused",
+  );
+  assert.equal(
+    deriveTaskLifecycle({ ...startedBase, executionState: "pausing", executionActiveCount: 1, lastTerminalJobStatus: "failed" }).status,
+    "pausing",
+  );
+  // Active concurrent job or waiting_human stays running.
+  assert.equal(
+    deriveTaskLifecycle({ ...startedBase, activeCount: 1, endedAt: null, lastTerminalJobStatus: "failed" }).status,
+    "running",
+  );
+  assert.equal(
+    deriveTaskLifecycle({ ...startedBase, activeCount: 1, jobs: [{ status: "waiting_human" }], endedAt: null, lastTerminalJobStatus: "orphan" }).status,
+    "running",
+  );
+  // Started then manually cancelled is not misclassified as abnormal failure.
+  assert.equal(
+    deriveTaskLifecycle({ ...startedBase, lastTerminalJobStatus: "cancelled" }).status,
+    "idle",
+  );
+  // Failed then rerun succeeded has latest terminal job succeeded -> not failed.
+  assert.equal(
+    deriveTaskLifecycle({ ...startedBase, lastTerminalJobStatus: "succeeded" }).status,
+    "idle",
+  );
+  // Valid report / governed completion is NEVER overridden by historical or auxiliary failed/orphan/timeout jobs.
+  assert.equal(
+    deriveTaskLifecycle({ ...startedBase, rootStatus: "succeeded", lastTerminalJobStatus: "failed" }).status,
+    "completed",
+  );
+  assert.equal(
+    deriveTaskLifecycle({ ...startedBase, reportStatus: "succeeded", lastTerminalJobStatus: "orphan" }).status,
+    "completed",
+  );
+  assert.equal(
+    deriveTaskLifecycle({ ...startedBase, rootStatus: "succeeded", reportStatus: "succeeded", lastTerminalJobStatus: "timeout" }).status,
+    "completed",
+  );
+  // Reporting and analysis_complete are also preserved.
+  assert.equal(
+    deriveTaskLifecycle({ ...startedBase, rootStatus: "reporting", lastTerminalJobStatus: "failed" }).status,
+    "reporting",
+  );
+  assert.equal(
+    deriveTaskLifecycle({ ...startedBase, rootStatus: "analysis_complete", lastTerminalJobStatus: "timeout" }).status,
+    "analysis_complete",
+  );
+});

@@ -42,6 +42,8 @@ export interface TaskLifecycleInput {
   rootStatus?: string | null;
   /** Report node/API lifecycle status, when available. */
   reportStatus?: string | null;
+  /** Authoritative latest terminal Job status from the scheduler rollup. */
+  lastTerminalJobStatus?: string | null;
   /** Scheduler lifecycle end timestamp. */
   endedAt?: string | null;
   /** First actual job start; null means no Job has started running. */
@@ -108,6 +110,10 @@ function isFailure(value: string): boolean {
   return ["failed", "failure", "error", "timeout", "cancelled", "orphan"].includes(value) || value.endsWith("_failed");
 }
 
+function isAbnormalTerminalJob(value: string): boolean {
+  return value === "failed" || value === "orphan" || value === "timeout";
+}
+
 function isSuccess(value: string): boolean {
   return ["succeeded", "success", "completed", "complete"].includes(value);
 }
@@ -119,9 +125,9 @@ function isReportGeneration(value: string): boolean {
 /**
  * Derive the one task lifecycle used by cards, filters, and the workbench.
  * Precedence is intentional: archived > scheduled wait > active work > failure >
- * report phase > analysis complete > governed completion > idle.
+ * report phase > analysis complete > governed completion > abnormal terminal job > idle.
  * In particular, a stale root or last Job terminal status can never hide
- * active work, a report that is still being generated, or a failure.
+ * active work, a report that is still being generated, or a governed completion.
  */
 export function deriveTaskLifecycle(input: TaskLifecycleInput): TaskLifecycleProjection {
   const jobs = input.jobs ?? [];
@@ -140,6 +146,7 @@ export function deriveTaskLifecycle(input: TaskLifecycleInput): TaskLifecyclePro
   const archived = input.archived === true || normalized(input.status) === "archived";
   const rootStatus = normalized(input.rootStatus);
   const reportStatus = normalized(input.reportStatus);
+  const lastTerminalJobStatus = normalized(input.lastTerminalJobStatus);
   const hasStarted = Boolean(input.startedAt);
   const hasEnded = Boolean(input.endedAt);
   // Claim/provision can write finished_at without ever entering running, so
@@ -161,6 +168,8 @@ export function deriveTaskLifecycle(input: TaskLifecycleInput): TaskLifecyclePro
   // is not enough — it is also set when provision fails before running.
   const hasCompletion =
     hasJobs && hasStarted && hasEnded && (isSuccess(rootStatus) || isSuccess(reportStatus));
+  const hasTerminalJobFailure =
+    hasJobs && hasStarted && isAbnormalTerminalJob(lastTerminalJobStatus);
   const nowMs = typeof input.nowMs === "number" && Number.isFinite(input.nowMs) ? input.nowMs : Date.now();
   const scheduledMs =
     typeof input.scheduledStartAt === "string" && input.scheduledStartAt.trim()
@@ -184,6 +193,7 @@ export function deriveTaskLifecycle(input: TaskLifecycleInput): TaskLifecyclePro
   else if (hasReportPhase) status = "reporting";
   else if (hasAnalysisComplete) status = "analysis_complete";
   else if (hasCompletion) status = "completed";
+  else if (hasTerminalJobFailure) status = "failed";
   else status = "idle";
 
   return {
@@ -196,6 +206,7 @@ export function deriveTaskLifecycle(input: TaskLifecycleInput): TaskLifecyclePro
       executionActiveCount: count(input.executionActiveCount),
       scheduledStartAt: input.scheduledStartAt ?? null,
       neverStartedTerminal,
+      lastTerminalJobStatus: lastTerminalJobStatus || null,
     }),
     // Scheduled tasks still have active work (pending Jobs) so list filters
     // that look at isActive continue to surface them.
@@ -213,6 +224,7 @@ export function taskLifecycleReason(input: {
   executionActiveCount?: number;
   scheduledStartAt?: string | null;
   neverStartedTerminal?: boolean;
+  lastTerminalJobStatus?: string | null;
 }): string {
   switch (input.status) {
     case "archived":
@@ -233,9 +245,19 @@ export function taskLifecycleReason(input: {
         ? `当前有 ${input.activeCount} 个活动运行。`
         : "任务仍有活动工作。";
     case "failed":
-      return input.neverStartedTerminal
-        ? "运行在真正开始前就已终态失败，不能当成任务完成。"
-        : "存在失败、超时或失联的运行，任务未收口。";
+      if (input.neverStartedTerminal) {
+        return "运行在真正开始前就已终态失败，不能当成任务完成。";
+      }
+      if (input.lastTerminalJobStatus === "orphan") {
+        return "最近终态运行已失联，任务未收口。";
+      }
+      if (input.lastTerminalJobStatus === "timeout") {
+        return "最近终态运行已超时，任务未收口。";
+      }
+      if (input.lastTerminalJobStatus === "failed") {
+        return "最近终态运行失败，任务未收口。";
+      }
+      return "存在失败、超时或失联的运行，任务未收口。";
     case "reporting":
       return "分析已完成，正在生成报告。";
     case "analysis_complete":

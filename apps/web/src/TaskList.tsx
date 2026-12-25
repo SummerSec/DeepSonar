@@ -42,6 +42,7 @@ export function TaskList({
               jobCount: c.job_count,
               rootStatus: c.root_status,
               reportStatus: c.report_status,
+              lastTerminalJobStatus: c.last_terminal_job_status,
               endedAt: c.ended_at,
               startedAt: c.started_at,
               scheduledStartAt: readScheduledStartAt(c.target_json),

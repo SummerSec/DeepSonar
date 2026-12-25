@@ -54,6 +54,7 @@ export function TaskListCard({
     jobCount: canvas.job_count,
     rootStatus: canvas.root_status,
     reportStatus: canvas.report_status,
+    lastTerminalJobStatus: canvas.last_terminal_job_status,
     endedAt: canvas.ended_at,
     startedAt: canvas.started_at,
     scheduledStartAt,
@@ -156,6 +157,7 @@ export function TaskListCard({
             <span
               className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[10px] font-medium ring-1"
               style={{ color: lifecycle.color, background: `${lifecycle.color}18`, borderColor: `${lifecycle.color}38` }}
+              title={lifecycle.reason}
             >
               {lifecycle.label}
             </span>

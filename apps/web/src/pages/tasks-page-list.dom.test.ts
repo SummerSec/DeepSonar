@@ -757,3 +757,95 @@ test("#1747 旧书签 /tasks?view=automation 选定日期后触发项目目标�
     env.cleanup();
   }
 });
+
+test("#1821 已启动后失败/失联/超时且无后续工作的任务卡片主状态显示「失败」而非「空闲」，并保留全部反例", async () => {
+  const env = await mountTasksPage();
+  try {
+    const startedAt = "2026-12-20T01:00:00.000Z";
+    const endedAt = "2026-12-20T01:05:00.000Z";
+    const samples: CanvasSummary[] = [
+      // 1) 正例：已启动后 failed，无活动工作、无报告、root_status=active
+      canvas("正例-失败", 0, {
+        job_count: 1, active_count: 0, execution_active_count: 0, has_running_job: false,
+        started_at: startedAt, ended_at: endedAt, root_status: "active", report_status: null,
+        last_job_status: "failed", last_terminal_job_status: "failed",
+      }),
+      // 2) 正例：已启动后 orphan
+      canvas("正例-失联", 0, {
+        job_count: 1, active_count: 0, execution_active_count: 0, has_running_job: false,
+        started_at: startedAt, ended_at: endedAt, root_status: "active", report_status: null,
+        last_job_status: "orphan", last_terminal_job_status: "orphan",
+      }),
+      // 3) 正例：已启动后 timeout（并发下 last_job_status 可能为 succeeded，但 last_terminal_job_status 为 timeout）
+      canvas("正例-超时", 0, {
+        job_count: 2, active_count: 0, execution_active_count: 0, has_running_job: false,
+        started_at: startedAt, ended_at: endedAt, root_status: "active", report_status: null,
+        last_job_status: "succeeded", last_terminal_job_status: "timeout",
+      }),
+      // 4) 反例：正常空画布 -> 空闲
+      canvas("反例-空画布", 0, {
+        job_count: 0, active_count: 0, execution_active_count: 0, has_running_job: false,
+        started_at: null, ended_at: null, root_status: "active", report_status: null,
+        last_job_status: null, last_terminal_job_status: null,
+      }),
+      // 5) 反例：已暂停 -> 已暂停
+      canvas("反例-已暂停", 0, {
+        job_count: 1, active_count: 0, execution_active_count: 0, has_running_job: false,
+        execution_state: "paused", started_at: startedAt, ended_at: endedAt, root_status: "active",
+        last_job_status: "failed", last_terminal_job_status: "failed",
+      }),
+      // 6) 反例：仍有并发运行 -> 进行中
+      canvas("反例-并发运行", 0, {
+        job_count: 2, active_count: 1, execution_active_count: 1, has_running_job: true,
+        started_at: startedAt, ended_at: null, root_status: "active",
+        last_job_status: "running", last_terminal_job_status: "failed",
+      }),
+      // 7) 反例：已启动后取消 -> 空闲
+      canvas("反例-已取消", 0, {
+        job_count: 1, active_count: 0, execution_active_count: 0, has_running_job: false,
+        started_at: startedAt, ended_at: endedAt, root_status: "active", report_status: null,
+        last_job_status: "cancelled", last_terminal_job_status: "cancelled",
+      }),
+      // 8) 反例：失败后重跑成功 -> 空闲（未出报告但最新终态已成功）
+      canvas("反例-重跑成功", 0, {
+        job_count: 2, active_count: 0, execution_active_count: 0, has_running_job: false,
+        started_at: startedAt, ended_at: endedAt, root_status: "active", report_status: null,
+        last_job_status: "succeeded", last_terminal_job_status: "succeeded",
+      }),
+      // 9) 反例：已有有效报告，尽管存在失败终态 Job -> 已完成
+      canvas("反例-有效报告", 0, {
+        job_count: 3, active_count: 0, execution_active_count: 0, has_running_job: false,
+        started_at: startedAt, ended_at: endedAt, root_status: "succeeded", report_status: "succeeded",
+        last_job_status: "failed", last_terminal_job_status: "failed",
+      }),
+    ];
+
+    await act(async () => env.request().resolve(samples));
+
+    const badgeByTitle = new Map<string, { text: string; title: string }>();
+    for (const article of env.container.querySelectorAll("article")) {
+      const linkText = article.querySelector("a")?.textContent?.trim() ?? "";
+      const pill = article.querySelector("span.inline-flex.rounded-full");
+      badgeByTitle.set(linkText, {
+        text: pill?.textContent?.trim() ?? "",
+        title: pill?.getAttribute("title") ?? "",
+      });
+    }
+
+    assert.equal(badgeByTitle.get("正例-失败")?.text, "失败");
+    assert.match(badgeByTitle.get("正例-失败")?.title ?? "", /失败/);
+    assert.equal(badgeByTitle.get("正例-失联")?.text, "失败");
+    assert.match(badgeByTitle.get("正例-失联")?.title ?? "", /失联/);
+    assert.equal(badgeByTitle.get("正例-超时")?.text, "失败");
+    assert.match(badgeByTitle.get("正例-超时")?.title ?? "", /超时/);
+
+    assert.equal(badgeByTitle.get("反例-空画布")?.text, "空闲");
+    assert.equal(badgeByTitle.get("反例-已暂停")?.text, "已暂停");
+    assert.equal(badgeByTitle.get("反例-并发运行")?.text, "进行中");
+    assert.equal(badgeByTitle.get("反例-已取消")?.text, "空闲");
+    assert.equal(badgeByTitle.get("反例-重跑成功")?.text, "空闲");
+    assert.equal(badgeByTitle.get("反例-有效报告")?.text, "已完成");
+  } finally {
+    env.cleanup();
+  }
+});
