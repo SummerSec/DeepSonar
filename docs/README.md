@@ -1,7 +1,7 @@
 # DeepSonar 文档索引
 
 > 状态：**现行文档与历史资料索引**。代码实现、工程验收、独立质量验收与正式发行分别记录。
-> 同步日期：2026-12-24
+> 同步日期：2026-12-25
 
 | 你要解决的问题 | 阅读顺序 |
 | --- | --- |
@@ -49,7 +49,7 @@
 | [Finding 查询与研究](PROJECT_FINDING_RESEARCH.md)、[去重实现](../apps/scheduler/src/domains/finding-research/policy.ts)、[离线评估](PROJECT_FINDING_EVALUATION.md) | 项目级聚类与 CJK 分词护栏；来源、独立技术验证与人工处置不合并。独立质量与公开强关系不由工程验收证明。 |
 | [人工确认漏洞](architecture/09-interface-specs.md#人工确认漏洞存在1264)、[证据追踪](EVIDENCE_TRACE.md)、[程序资格](PROGRAM_ELIGIBILITY.md) | 人工 `confirmed_vuln`、逐次处置证据、Fact 用途和 Artifact 字节来源；三者不代替平台技术验证。 |
 | [任务总报告](architecture/09-interface-specs.md#任务总报告的读者口径125012512026-11-24)、[任务结果声明](TASK_OUTCOME_REPORT.md) | 先给平台结论，再给审计和原始投影；可信区块全部置于不可信正文之前。 |
-| [项目目标自动补位与交付摘要](DELIVERY_AUTOMATION.md) | 零手工规则的单项目目标驱动自动补位（[ADR-0034](architecture/adr/0034-project-goal-autodispatch.md)）、10 态槽位、受治理 `goal_dispatcher` 控制面，以及 Phase 2 只读基线核对与共同平台阻塞归并。 |
+| [项目目标自动补位与交付摘要](DELIVERY_AUTOMATION.md) | 零手工规则的单项目目标驱动自动补位（[ADR-0034](architecture/adr/0034-project-goal-autodispatch.md)）、10 态槽位、受治理 `goal_dispatcher` 控制面与同错连续熔断（#1819），以及 Phase 2 只读基线核对与共同平台阻塞归并。 |
 
 ### 运行、恢复和接口
 
@@ -75,7 +75,7 @@
 | [数据库操作](../database/README.md)、[候选库回收](../deploy/GENERATION_GC.md) | 基线重建、验证与安全回收；当前 schema 编号查[代码](../apps/scheduler/src/schema-version.ts)。 |
 | [发布与运行镜像](RELEASE_RUNTIME_IMAGES.md)、[失败发布恢复](runbooks/failed-release-tag-recovery.md)、[镜像目录](RUNTIME_IMAGE_REGISTRY_CONTRACT.md)、[退役](DEPRECATIONS.md) | 发布硬门、不可变产物、失败 tag 应急恢复、签名、镜像准入与退休边界。独立核对正式发行与生产部署。 |
 | [运行镜像治理](RUNTIME_IMAGE_GOVERNANCE_979.md)、[契约部署与自检](RUNTIME_IMAGE_CONTRACT_DEPLOY.md)、[角色镜像矩阵](RUNTIME_ROLE_IMAGE_MATRIX.md)、[工具链](RUNTIME_TEST_TOOLCHAINS.md)、[工具手册](RUNTIME_TOOL_MANUALS.md) | 镜像角色、构建前置、部署生效与启动校验、验证工具及离线说明书。 |
-| [共享文件分类和更新](SHARED_ASSET_BLOB_STORE.md#目录分类和更新) | 独立解析线程、目录多维筛选与有序分页、`DELETE X-Expected-Version-Id`、Web 分类更正/原地换版/三页深页窗口与「用于任务」入口、阶段 B 作业选择与阶段 C 按需只读交付；自动识别维持建议层。 |
+| [共享文件分类和更新](SHARED_ASSET_BLOB_STORE.md#目录分类和更新) | 独立解析线程、审计证据类规则与有界头部采样、业务标签精确筛选与管理员全局重算（#1806 / #1813）、按版本使用账本与默认关闭的可恢复保留归档（#1807 / #1814，schema 102）、`DELETE X-Expected-Version-Id` 与快照删除保护（#1817）、Web 分类更正/原地换版/三页深页窗口与「用于任务」入口、阶段 B 有界作业选择与阶段 C 按需只读交付；自动识别维持建议层。 |
 | [OpenSandbox](OPENSANDBOX_1_2_UPGRADE.md)、[共享资产](SHARED_ASSET_BLOB_STORE.md)、[消息附件](SHARED_ASSET_BLOB_STORE.md#按原消息查阅附件1649)、[报告引用](SHARED_ASSET_BLOB_STORE.md#按报告版本复查)、[跨实例迁移](SHARED_ASSET_BLOB_STORE.md#跨实例带走引用或原件)、[历史卷归属核对](SHARED_ASSET_BLOB_STORE.md#历史-docker-卷只读归属核对1489)、[镜像部分拉取失败](runbooks/runtime-image-pull-partial-failure.md) | SDK、鉴权与创建熔断；[1.3.1 Server 升级与恢复边界](OPENSANDBOX_1_2_UPGRADE.md#server-131-升级与-linux-宿主端口冲突验收1645)及 [1.3.0 验收](OPENSANDBOX_1_2_UPGRADE.md#正式版-130-兼容性验收1485)；资源准入、共享卷归属和恢复操作。 |
 | [CI 成本验收](CI_COST_ACCEPTANCE_992.md)、[运行镜像构建量测](RUNTIME_BUILD_TIMING.md)、[集成测试池收尾](INTEGRATION_POOL_TEARDOWN.md) | 测试分片和构建样本的观测范围；不以少量样本推导提速或替代验收。 |
 
@@ -83,7 +83,7 @@
 
 | 文档 | 已有能力和缺口 |
 | --- | --- |
-| [三大 100× 性能与可靠性优化提案](PERFORMANCE_AND_RELIABILITY_100X_PROPOSAL.md) | **部分落地（`v0.9.0` 已合入首轮 6 项工程 PR，`v0.9.1` 续落 4 项目标 C 扫雷与门禁清库 PR，线上与真实模型收益待独立实测）**。已完成目标 B 启动加速与纯净预热池（`#1791`）、CAS 只读卷/内存 tar 原语/镜像分层（`#1797`）、目标 A 数据面批处理与 Schema 101 索引（`#1795`）、控制面收敛与稳定前缀（`#1796`）、目标 C 结构性守卫（`#1794`）、`#1790` 跨任务复用闭环（`#1793`），以及 `v0.9.1` 的 `#1800` 热修与双层全仓 SQL 门禁（`#1803`）、高风险 SQL 路径真 PG 覆盖与强类型/JSONB 工具收敛（`#1802`）、生产空 `catch` 清理/AST 守卫与前端零 `.json() as`/竞态防护（`#1804`）及 `ci-test-hook` 豁免清零（`#1801`）；其余 Phase 2 演进项（托管 PoC Verifier、CAS 卷运行期 GC 接线、单源契约生成、全量类型化 SQL、前端 TanStack Query 化等）与生产/真实模型收益均保持 `unknown` 待实测。 |
+| [三大 100× 性能与可靠性优化提案](PERFORMANCE_AND_RELIABILITY_100X_PROPOSAL.md) | **部分落地（`v0.9.0` 已合入首轮 6 项工程 PR，`v0.9.1` 续落 4 项目标 C 扫雷与门禁清库 PR，`v0.10.0` 续落控制面加速、预热池默认启用、镜像工具清单入库、共享资产绑定收敛与托管确定性复现原语/实证门禁，线上与真实模型收益待独立实测）**。已完成 `v0.9.0` 的目标 B 启动加速与纯净预热池（`#1791`）、CAS 只读卷/内存 tar 原语/镜像分层（`#1797`）、目标 A 数据面批处理与 Schema 101 索引（`#1795`）、控制面收敛与稳定前缀（`#1796`）、目标 C 结构性守卫（`#1794`）、`#1790` 跨任务复用闭环（`#1793`）；`v0.9.1` 的 `#1800` 热修与双层全仓 SQL 门禁（`#1803`）、高风险 SQL 路径真 PG 覆盖与强类型/JSONB 工具收敛（`#1802`）、生产空 `catch` 清理/AST 守卫与前端零 `.json() as`/竞态防护（`#1804`）及 `ci-test-hook` 豁免清零（`#1801`）；以及 `v0.10.0` 的 `deepsonar-ctl`/Hub 续接修复/目标同错熔断/预热池默认启用/Pi 单命令截止保护（`#1819`）、镜像 `versions[].tools` 入库与零进程探测（`#1815`）、共享资产版本绑定消减写放大与快照删除保护（`#1817`）和域无关确定性复现规范/预言机/确认门 `platform_verifier` 快车道与 `emit_finding` 实证影响门禁（`#1818`）；其余演进项（在线 OpenSandbox 确定性 PoC 自动重放调度接线、CAS 卷运行期 GC 接线、单源契约生成、全量类型化 SQL、前端 TanStack Query 化）与生产/真实模型收益均保持 `unknown` 待实测。 |
 | [共享资产分类与按需获取提案](SHARED_ASSET_CLASSIFICATION_PROPOSAL.md) | **工程主路径已拆段落地，独立质量与生产边界未实测**。阶段 A–D 工程实现与隔离 CI 实证已随 `#1723` / `#1727–#1734` / `#1736–#1739` 落地（原总稿 `#1675` 已关闭），现行行为见[共享资产专题](SHARED_ASSET_BLOB_STORE.md)与 [ADR 0033](architecture/adr/0033-shared-asset-on-demand-delivery.md)；独立人工标注留出集、生产 `BLOB_STORE=s3`、多节点生产 Kubernetes 与真实模型收益仍未实测。 |
 | [Canvas 过程真相](TODO_CANVAS_PROCESS_TRUTH.md) | 广播与可见投影已落地；全图服务端权威布局（#148）暂缓。 |
 | [设备接入](DEVICE_ACCESS.md) | Broker 租约、多 rig 与任务级冻结已落地；真机及 Phase 2 设备范围按专题分别验收。 |

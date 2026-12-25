@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-23
+> 同步日期：2026-12-25
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -607,10 +607,10 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 ### FR-VERIFY-002 高风险 Finding 的证据配对
 
-- **规范要求**：`security.vulnerability`、`security.misconfig`、`security.secret` 的 confirmed 必须具备至少一个独立 review、一个合格 test 和空的 required missing；CTF/general 等未强制 profile 的配对缺口可作为 advisory，不得伪造为空。
-- **决策来源**：安全 profile 需要独立复核与测试，其他场景保留事实契约的灵活性。
-- **实现状态**：as-built；pair requirement 按 profile 计算，非安全 profile 保留 advisory。
-- **代码入口**：[Verify gate](../../apps/scheduler/src/verify-fact-gate.ts)、[evidence chain](../../apps/scheduler/src/verify-evidence-chain.ts)、[gate tests](../../apps/scheduler/src/verify-gate-590.test.ts)。
+- **规范要求**：`security.vulnerability`、`security.misconfig`、`security.secret` 的 confirmed 必须具备至少一个独立 review、一个合格 test、非空已实证影响（`observed_impact` / `impact_flow` 或显式 `impact_waiver`，`potential_impact` 不得单独过门）和空的 required missing；`emit_finding` 对 `security.vulnerability` 候选必须校验可定位实证引用与影响结构并在可修正错误时返回 `RepairFeedback` 同会话闭环；中危/低危具备独立合格 `job_type="platform_verifier"` 确定性复现 Fact（通过授权核验、阴性对照与观测摘要一致性且非原制作者 Job）时可免额外 LLM review 走快车道收口，高危/严重继续强制独立 `review + test` 双证；CTF/general 等未强制 profile 的配对缺口可作为 advisory，不得伪造为空。
+- **决策来源**：安全 profile 需要独立复核与实证证据防弱信号误报，中低危合格平台确定性复现可减少机械复核成本，高危/严重仍严守双证边界，其他场景保留事实契约灵活性。
+- **实现状态**：as-built；pair requirement 按 profile 计算，非安全 profile 保留 advisory；#1818 已落地 `emit_finding` 实证质量门禁、域无关 `deterministic_poc` 契约与四类预言机评估/宿主原语、`evaluateConfirmGate` `platform_verifier` 快车道及 Verify Prompt 白名单隔离（在线 OpenSandbox 自动重放调度接线待后续切片，真实模型收敛收益保持 `unknown`）。
+- **代码入口**：[Verify gate](../../apps/scheduler/src/verify-fact-gate.ts)、[Confirm gate](../../apps/scheduler/src/verify-confirm-gate.ts)、[Finding impact gate](../../apps/scheduler/src/finding-impact.ts)、[Deterministic PoC contract](../../packages/shared-types/src/deterministic-poc.ts)、[Deterministic PoC verifier](../../apps/scheduler/src/deterministic-poc-verifier.ts)、[evidence chain](../../apps/scheduler/src/verify-evidence-chain.ts)、[gate tests](../../apps/scheduler/src/verify-gate-590.test.ts)。
 - **验证证据**：`pnpm ci:unit:verify-eligibility`、`pnpm ci:integration:finding-protocol`。
 
 ### FR-VERIFY-003 used_fact_ids 解析与禁止自证
@@ -906,7 +906,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：Job 必须按 project/Finding scope 解析当前 asset versions，计算 selection revision，记录 `job_shared_asset_versions` 并将候选边界、有效分类与隔离策略冻结到快照（严格剥离 `blob_uri`）；进行中 Job 不得因后续资产版本或分类变化而漂移。默认不再全量预挂载原件，仅对必需初始交付项物化，其余候选经受控 `request_shared_asset` 实时复核权限、完整性、租约与额度后原子硬链接发布至受管卷 `published/` 只读子树（同卷根兄弟目录 `staging/` / `host-meta/` 绝不对来宾可见），交付状态记入 `job_attempt_effects`（`effect_kind='shared_asset_deliver'`，`replay_policy='never'`）；`effect_pending`/`unknown` 严禁自动重放。`role_kind === "hub"` 严格保持 `catalog_readonly`（仅查目录元数据、不向 hub 沙箱挂载或补取原件，显式 `shared_asset_inputs` 冻结于画布并透传交付给实际执行 worker `role_kind === "role"`）；`verify_finding`（`independent_review`）继续严禁 `request_shared_asset` 与全量预挂载，隔离 maker 创建及无法证明独立性的 Agent 来源，仅对经独立性核准的客观复核归档显式标记 `initial_delivery: true` 并经 `published/` 子树只读挂载；`knowledge_isolated` / `trial_arm_asset_free` / `system_asset_free` 严格清空候选、提示词与共享资产工具权限；报告作业仅纳入本画布/Finding 显式关联来源且无运行中补取权。`mark_job_done.report_citations` 仅接纳本 Attempt 已确认交付的原件；作业清单随后变化不得改写消息或报告已固定的引用。
 - **决策来源**：执行需要稳定材料，资产更新应影响下一次 Job 而不是当前快照；按需只读发布避免全量预挂载放大 I/O 与暴露面（[ADR-0033](adr/0033-shared-asset-on-demand-delivery.md)）。
-- **实现状态**：mount path 固定在 `/workspace/.deepsonar/shared/` 且 Docker 与 Kubernetes 双运行时均强制仅挂载 `published/` 只读子树并删除旧全量预挂载分支；全部作业创建与重跑路径已统一接入 [job-selection.ts](../../apps/scheduler/src/domains/shared-assets/job-selection.ts) 与 [on-demand-delivery.ts](../../apps/scheduler/src/domains/shared-assets/on-demand-delivery.ts)，冻结 `classification`、`classification_revision`、`initial_delivery`、`delivery_mode`、`shared_assets_isolation_mode`、`shared_assets_policy` 与升级后的 `shared_assets_revision` 并严格剥离 `blob_uri`；仅 `initial_delivery=true` 条目进入启动期只读卷与工作区静态目录副本，候选全集不灌入提示词；历史旧快照保持不可变只读事实；#871 生命周期锁与代际隔离已扩展至 Kubernetes PVC。
+- **实现状态**：mount path 固定在 `/workspace/.deepsonar/shared/` 且 Docker 与 Kubernetes 双运行时均强制仅挂载 `published/` 只读子树并删除旧全量预挂载分支；全部作业创建与重跑路径已统一接入 [job-selection.ts](../../apps/scheduler/src/domains/shared-assets/job-selection.ts) 与 [on-demand-delivery.ts](../../apps/scheduler/src/domains/shared-assets/on-demand-delivery.ts)，冻结 `classification`、`classification_revision`、`initial_delivery`、`delivery_mode`、`shared_assets_isolation_mode`、`shared_assets_policy` 与升级后的 `shared_assets_revision` 并严格剥离 `blob_uri`；仅 `initial_delivery=true` 条目进入启动期只读卷与工作区静态目录副本，候选全集不灌入提示词；#1817 已落地非消费隔离角色零盲挂与普通 Worker 有界预绑定（上限见 `DEFAULT_WORKER_JOB_ASSET_VERSION_BIND_LIMIT`），按需交付确认后再补记绑定，且删除路径补查作业冻结快照防误删历史资产；历史旧快照保持不可变只读事实；#871 生命周期锁与代际隔离已扩展至 Kubernetes PVC。
 - **代码入口**：[Asset selection](../../apps/scheduler/src/domains/shared-assets/application.ts)、[Job selection & isolation](../../apps/scheduler/src/domains/shared-assets/job-selection.ts)、[Selection policy](../../apps/scheduler/src/domains/shared-assets/selection-policy.ts)、[按需交付与对账](../../apps/scheduler/src/domains/shared-assets/on-demand-delivery.ts)、[按需卷原语](../../packages/runtime-sandbox/src/shared-assets-on-demand-volume.ts)、[Docker 卷管理器](../../packages/runtime-sandbox/src/shared-assets-volume.ts)、[Kubernetes 卷管理器](../../packages/runtime-sandbox/src/kubernetes-shared-assets-volume.ts)、[生命周期锁](../../apps/scheduler/src/shared-asset-lifecycle.ts)、[资产专题](../SHARED_ASSET_BLOB_STORE.md#跨-attempt-共享卷生命周期871)。
 - **验证证据**：`pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets`、`pnpm ci:integration:shared-assets-volume`、`pnpm ci:integration:shared-assets-k8s`、`pnpm ci:unit:runtime-sandbox`、`pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:dispatch-limits`；覆盖全部作业创建/重跑入口隔离与剥离 `blob_uri`、按需交付幂等与额度、RepairFeedback 修正闭环、撤权/隔离拒绝、`effect_pending`/`unknown` 只读对账与禁重放、`report_citations` 已确认交付核对，以及双运行时 `published/` 子树挂载与代际清理。
 
@@ -917,7 +917,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - 分类仅供查找。每版分别保存基于内容结构的建议和人工更正。精确结果只计入已确定值，有建议且无确定值的维度仍属未确定。建议结果单独查询，排除精确命中，标明判断依据。更正、撤销和恢复自动判断只核对资产、版本标识和分类修订。摘要变化不阻止分类更正或单独上传新版。拒绝过期修改并保留用户输入。
 - 文件详情不读取原件。预览失败不妨碍查阅元数据或上传新版。修改已有文件要求同时具备读写权限。无读取资格时在比较内容前统一拒绝，不提示版号。上传新版本保留归属与路径。与当前内容相同不升版，与历史版本相同不自动恢复。正文变化时独立识别，只改说明或分类不升版。当前标签、分类、补算结果不能改写冻结清单或历史引用。
 - **决策来源**。同一文件可以服务多个产品。减少重复上传、重命名和固定分类的人工操作，复用现有读写权限和版本身份。参见[分类提案第 9 节 A](https://github.com/SummerSec/DeepSonar/pull/1668)。
-- **实现状态**。项目「共享文件」、平台共享数据与 Finding 只读工作包已接入默认开启的结构化筛选、精确/建议切换、详情依据查看、分类更正/撤销/恢复、原资产上传新版本、待识别轮询、三页有界深页翻页窗口及项目文件「用于任务」跳转入口；同步包含创建任务可选 `shared_asset_inputs[]`、全部作业创建与 `rerun.ts` 路径的阶段 B 选择排序与隔离接线，以及扩展后的 `list_shared_assets`（结构化筛选、`prefer` 五级排序、游标绑定、实时重验与仅已交付含 `read_path`）。自动识别在无独立人工标注前仍保持建议层，不作为确定值排除必需输入；运行中 `request_shared_asset` 按需交付由阶段 C 交付。
+- **实现状态**。项目「共享文件」、平台共享数据与 Finding 只读工作包已接入默认开启的结构化筛选、精确/建议切换、详情依据查看、分类更正/撤销/恢复、原资产上传新版本、待识别轮询、三页有界深页翻页窗口及项目文件「用于任务」跳转入口；#1806 / #1813 扩展审计证据类识别规则（版本号与头部采样上限见 [recognition.ts](../../apps/scheduler/src/domains/shared-assets/recognition.ts)）、三目录 `label=key=value` 精确业务标签筛选与管理员 `POST /platform/shared-assets/reclassify` 全局重算入口；#1807 / #1814（schema 102）落地按版本使用账本 `shared_asset_usages` 与默认关闭的项目级可恢复保留归档/恢复接口；同步包含创建任务可选 `shared_asset_inputs[]`、全部作业创建与 `rerun.ts` 路径的阶段 B 选择排序与隔离接线，以及扩展后的 `list_shared_assets`（结构化筛选、`prefer` 五级排序、游标绑定、实时重验与仅已交付含 `read_path`）。自动识别在无独立人工标注前仍保持建议层，不作为确定值排除必需输入；运行中 `request_shared_asset` 按需交付由阶段 C 交付。
 - **代码入口**。[分类契约](../../packages/shared-types/src/asset-classification.ts)、[共享资产域](../../apps/scheduler/src/domains/shared-assets)、[阶段 B 作业选择接线](../../apps/scheduler/src/domains/shared-assets/job-selection.ts)、[管理路由](../../apps/scheduler/src/domains/shared-assets/routes.ts)、[共享文件面板](../../apps/web/src/SharedAssetsPanel.tsx)、[分页窗口](../../apps/web/src/shared-asset-directory.ts)、[任务表单资产入口](../../apps/web/src/components/TaskSharedAssetInputsEditor.tsx)。
 - **验证证据**。`pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets`、`pnpm ci:unit:migrations`、`pnpm ci:unit:web-facts`。真实浏览器直连数据库与窄屏/明暗/减少动态视觉验收另行记录。
 

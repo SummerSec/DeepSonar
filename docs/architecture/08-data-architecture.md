@@ -1,7 +1,7 @@
 # 08 数据架构与真相流
 
 > 状态：**as-built**（#741）。说明 schema 基线、核心实体、三类真相流和状态机；列定义以 `database/schema.sql` 与代码为准。
-> 同步日期：2026-12-24
+> 同步日期：2026-12-25
 
 先查数据库基线和实体关系，再按状态机定位写入方。运行过程、审计记录和原始证据的用途见[三类真相流](#三类真相流)。
 
@@ -43,7 +43,7 @@
 | `task_reports`、`finding_reports` | 冻结输入后的版本化 Projection | 一条 scope 只有一个 active 版本；输入/输出 hash 使变化追加版本 |
 | `shared_asset_uploads` | 每次写入独立预留，`id` 唯一标识待发布对象。按 `quota_scope` 计算并发占用 | 保存内容摘要、字节数和到期时间。发布或清理后移除预留 |
 | `shared_asset_version_classifications` | `version_id` 为主键及版本外键，随版本删除。`rule_revision` 表示规则版本，`revision` 保护并发更新 | `observations_json` 只存结构依据代码和建议，`corrections_json` 按维度存增减集合。两者在资产行锁下更新，由同一事务派生 `effective_json`，其中有效集合和 `suggestions` 分开保存，供分页前筛选。缺行视为待识别，仍可按修订零更正。详见[共享文件目录](../SHARED_ASSET_BLOB_STORE.md#目录分类和更新) |
-| `shared_assets*` | 内容寻址共享资产和 Job 版本绑定 | scope、配额、版本和 Blob hash 分离；不把文件内容直接当语义事件 |
+| `shared_assets*`、`shared_asset_usages`、`shared_asset_project_policies` | 内容寻址共享资产、Job 版本绑定、按版本使用/服务端访问事实账本与项目策略/保留期配置（#1807，schema 102） | scope、配额、版本和 Blob hash 分离；`shared_asset_usages` 区分交付/引用/预览/下载成功与拒绝/失败/不可预览；`shared_asset_project_policies` 保留期默认关闭（`retention_enabled=false`、`retention_action='archive'`），仅执行可恢复归档且不物理删 Blob；不把文件内容直接当语义事件 |
 | `workspace_snapshot_blobs`、`canvas_workspace_snapshots`、`job_workspace_snapshots` | Canvas 级三类只读工作区快照（`source_baseline`/`build_and_index_cache`/`analysis_context`）、冻结引用与活跃引用护栏（#1512） | 复合外键绑定 `(project_id, canvas_id)`；`(kind, mount_path)` 一致性检查；`job_workspace_snapshots.snapshot_id` 为 `ON DELETE RESTRICT`；撤销阻断新交付，Reaper 按宽限期与零引用回收孤儿 blob |
 | `project_knowledge_*` | 项目 Memory/Skill、不可变版本、work/assignment、proposal/evaluation/receipt、精确 grant、usage 与 `project_knowledge_human_reviews` 人工点赞评价 | 草稿/候选不进普通目录；复合项目/Job/Attempt 外键校验 provenance；版本正文留在 CAS，历史版本含 revoked 保留，不自动 GC；`project_knowledge_human_reviews` 按 `(project_id, item_id, actor_key)` 唯一约束，与 `project_knowledge_usages` 及自动淘汰完全隔离 |
 | `credentials`、`api_tokens`、`audit_logs` | 凭据、管理身份和 append-only 审计 | 密文/nonce/tag 与安全 projection 分离；审计触发器防止更新/删除 |
