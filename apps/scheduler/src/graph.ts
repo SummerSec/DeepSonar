@@ -25,7 +25,6 @@ import { stableJsonStringify } from "./prompt-prefix-stability.js";
 import {
   loadCanvasCoverageFrontierForGraph,
   loadCanvasWorkspaceSnapshotsForGraph,
-  loadProjectCoverageFrontierForGraph,
 } from "./graph-context-projections.js";
 
 /** Server-side bounded graph projections for Hub/Worker prompt inputs. */
@@ -328,7 +327,7 @@ export async function buildGraphSnapshot(
   options: GraphSnapshotOptions = {},
 ): Promise<GraphSnapshot> {
   const [canvas] = await sql`
-    SELECT project_id, title, target_json, change_revision FROM canvases WHERE id = ${canvasId}`;
+    SELECT title, target_json, change_revision FROM canvases WHERE id = ${canvasId}`;
   const nodes = await sql`
     SELECT n.id, n.node_type, n.title, n.body_json, n.status, n.verification_status, n.job_id, n.created_at,
            COALESCE(NULLIF(BTRIM(j.agent_snapshot_json->>'name'), ''), NULLIF(BTRIM(j.type), '')) AS source_role
@@ -424,15 +423,13 @@ export async function buildGraphSnapshot(
   const roleBoundary = options.roleKind || options.roleName
     ? { roleKind: options.roleKind, roleName: options.roleName }
     : undefined;
-  const canvasProjectId = canvas?.project_id ? String(canvas.project_id) : null;
-  const [workspaceSnapshots, coverageFrontier, projectCoverageFrontier] =
+  const [workspaceSnapshots, coverageFrontier] =
     scope === "hub" || scope === "agent"
       ? await Promise.all([
           loadCanvasWorkspaceSnapshotsForGraph(sql, canvasId, scope, undefined, roleBoundary),
           loadCanvasCoverageFrontierForGraph(sql, canvasId, scope),
-          loadProjectCoverageFrontierForGraph(sql, canvasProjectId, canvasId, scope, { role: roleBoundary }),
         ])
-      : [[], null, null];
+      : [[], null];
 
   const nodeCounts = nodes.reduce<Record<string, number>>((acc, node) => {
     const type = String(node.node_type ?? "unknown");
@@ -523,16 +520,6 @@ export async function buildGraphSnapshot(
         : []),
       ...(coverageFrontier
         ? [kv("coverage_frontier_counts", coverageFrontier.counts)]
-        : []),
-      ...(projectCoverageFrontier
-        ? [kv("project_coverage_frontier_summary", {
-            historical_reference_only: true,
-            boundary_notice: projectCoverageFrontier.boundary_notice,
-            source_canvases: projectCoverageFrontier.source_canvases,
-            counts: projectCoverageFrontier.counts,
-            by_surface_kind: projectCoverageFrontier.by_surface_kind,
-            query_hint: 'use list_coverage_frontier({scope:"project"}) to inspect cross-canvas historical reference',
-          })]
         : []),
       kv("query_hint", "use graph_query kind=overview first, then index|findings|intents|node|edges|evidence; do not pull the whole graph"),
     );
@@ -673,23 +660,6 @@ export async function buildGraphSnapshot(
         "  " + kv("counts", coverageFrontier.counts),
         ...(coverageFrontier.omitted_open_items > 0 ? ["  " + kv("omitted_open_items", coverageFrontier.omitted_open_items)] : []),
         ...coverageFrontier.open_items.map((item) => row(item as unknown as Record<string, unknown>)),
-      ]);
-    }
-    if (projectCoverageFrontier) {
-      addSection("project_coverage_frontier", [
-        "  " + kv("historical_reference_only", true),
-        "  " + kv("boundary_notice", projectCoverageFrontier.boundary_notice),
-        "  " + kv("source_canvases", projectCoverageFrontier.source_canvases),
-        "  " + kv("counts", projectCoverageFrontier.counts),
-        "  " + kv("by_surface_kind", projectCoverageFrontier.by_surface_kind),
-        ...(projectCoverageFrontier.omitted_covered_items > 0
-          ? ["  " + kv("omitted_covered_items", projectCoverageFrontier.omitted_covered_items)]
-          : []),
-        ...(projectCoverageFrontier.omitted_blocked_items > 0
-          ? ["  " + kv("omitted_blocked_items", projectCoverageFrontier.omitted_blocked_items)]
-          : []),
-        ...projectCoverageFrontier.covered_items.map((item) => row({ ...item })),
-        ...projectCoverageFrontier.blocked_items.map((item) => row({ ...item, status: "blocked" })),
       ]);
     }
   } else if (scope === "agent") {

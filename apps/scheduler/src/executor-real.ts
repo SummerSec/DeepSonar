@@ -1643,15 +1643,7 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
     if (operation === "list_coverage_frontier" || operation === "upsert_coverage_items") {
       try {
         const res = operation === "list_coverage_frontier"
-          ? await executeAgentListCoverageFrontier({
-              projectId: job.project_id as string,
-              canvasId: context.canvasId ?? canvasId,
-              roleKind: snapshot.role_kind,
-              roleName: snapshot.name,
-              graphScope: graphScope ?? "agent",
-              sharedAssetsIsolationMode: snapshot.shared_assets_policy?.isolation_mode ?? snapshot.shared_assets_isolation_mode ?? null,
-              rawPayload: context.input,
-            })
+          ? await executeAgentListCoverageFrontier({ canvasId: context.canvasId ?? canvasId, rawPayload: context.input })
           : await executeAgentUpsertCoverageItems({ jobId, attemptId, projectId: job.project_id as string, canvasId: context.canvasId ?? canvasId, eventId: context.eventId || randomUUID(), rawPayload: context.input });
         return { accepted: true, operation, ...res };
       } catch (error) { if (error instanceof ControlInputError) throw controlInputRuntimeRejection(error); throw error; }

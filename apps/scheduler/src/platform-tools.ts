@@ -180,10 +180,10 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
     '- 示例：`{"kind":"overview"}` 或 `{"kind":"delta","since_revision":"12","limit":50}` 或 `{"kind":"findings","scope":"project","query":"crbug 40068234","location":"src/foo.cc","limit":10}` 或 `{"kind":"index","node_type":"fact","limit":50}` 或 `{"kind":"node","ids":["<uuid>"]}`',
   ].join("\n"),
   list_coverage_frontier: [
-    "### `list_coverage_frontier` — 分页查询当前画布或同项目跨画布的显式覆盖前沿与五态统计",
-    "- 参数（均可选）：`scope`（`canvas` 默认 | `project` 只读查询同项目其他画布的历史覆盖记录与前提条件，盲审/验证/报告角色禁用）、`status`（untested|in_progress|tested|blocked|ruled_out）、`surface_kind`（endpoint|module|boundary|role_matrix|asset|other）、`limit`（1..100）、`offset`。",
-    "- 范围固定到当前 Job 所属画布或项目；不得传 `canvas_id` / `project_id`。覆盖前沿用于规划、前提未变去重与收口检查，不替代 `goal_review` 与 `Verify`。",
-    '- 示例：`{"status":"untested","limit":50}` 或 `{"scope":"project","status":"tested","limit":30}`',
+    "### `list_coverage_frontier` — 分页查询当前画布的显式覆盖前沿与五态统计",
+    "- 参数（均可选）：`status`（untested|in_progress|tested|blocked|ruled_out）、`surface_kind`（endpoint|module|boundary|role_matrix|asset|other）、`limit`（1..100）、`offset`。",
+    "- 范围固定到当前 Job 画布；不得传 `canvas_id` / `project_id`。覆盖前沿用于规划与收口检查，不替代 `goal_review` 与 `Verify`。",
+    '- 示例：`{"status":"untested","limit":50}`',
   ].join("\n"),
   upsert_coverage_items: [
     "### `upsert_coverage_items` — 登记暴露面分母并按行锁迁移覆盖状态",
@@ -271,7 +271,7 @@ const PLATFORM_TOOL_CAUTIONS: Record<string, string> = {
   mark_job_done: "注意：仅主协调 Agent 在所有子代理结束后调用，子代理不得调用；完成提案按持久回执处理；响应丢失先用原 key 查询，persisted_deferred 仅在原 Job/执行器仍活动时按 Skill 用原 key、revision、payload 恢复本地门；明确可修正拒绝才用新 key/下一 revision。",
   request_human: "注意：这是终态人工阻塞请求；reason、subject 和四字段 guidance 均必填。先说明缺失输入、影响和具体决定，再写逐项操作、回复格式/可选决定与回复后的业务计划。凭据只引用已知治理配置，不回显秘密或捏造入口；回复不扩权、不代表 ACK 或完成，平台问题不能伪装为业务决定。接纳后停止；拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。",
   graph_query: "注意：先 overview 再收窄；不要用多次查询拼回全图。from 只能引用返回的 referable_ids。超限后收窄查询或改用 overview，不要换 canvas。",
-  list_coverage_frontier: "注意：默认查询当前画布覆盖前沿，可选 scope=project 只读查询同项目其他画布已测/排除/受阻记录及前提条件（盲审角色禁用）；只作规划、去重与收口视图，不替代 Verify 与 goal_review。",
+  list_coverage_frontier: "注意：按状态与表面类型分页读取当前画布覆盖前沿；只作规划与收口视图，不替代 Verify 与 goal_review。",
   upsert_coverage_items: "注意：仅在当前画布登记与推进暴露面状态；tested/ruled_out 回开须先迁入 in_progress，evidence_fact_id 必须属于当前画布 Fact。",
   list_shared_assets: "注意：仅对已确认交付条目返回 read_path，未交付候选不含可读路径；筛选或游标冲突按 RepairFeedback 修正，确需原件时由 request_shared_asset 按需交付；不得修改共享挂载，也不得通过 HTTP、curl 或 S3 另行获取。",
   request_shared_asset: "注意：只从本轮 list_shared_assets 成对复制 version_id 与 content_sha256；可修正拒绝按 RepairFeedback 修正后换新 Idempotency-Key 重提，结果未知（effect_pending/unknown）只读查询 GET ?receipt_key=<key> 对账，严禁自动重放。",

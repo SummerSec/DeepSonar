@@ -199,16 +199,10 @@ export const AGENT_OPERATION_NEXT_ACTION_NOTES: Readonly<Record<string, Operatio
     }
     return "已获取只读画布投影；后续决策或提交仅使用本次返回的 referable_ids 与最新 hub_decision_revision。";
   },
-  list_coverage_frontier: (ctx) => {
-    const inputObj = asObject(ctx.input);
-    const scope = inputObj?.scope === "project" ? "project" : "canvas";
-    if (scope === "project") {
-      return "已获取同项目跨画布只读覆盖记录（含前提条件与阻塞原因）；前提未变的已测/已排除项可直接跳过，仅对新维度、未测暴露面或前提变化项推进。";
-    }
-    return hasOp(ctx, "upsert_coverage_items")
+  list_coverage_frontier: (ctx) =>
+    hasOp(ctx, "upsert_coverage_items")
       ? "已获取覆盖前沿状态；优先推进 untested/in_progress 项，取得新证据 Fact 后调用 upsert_coverage_items 更新状态。"
-      : "已获取覆盖前沿状态；优先推进尚未覆盖的分析范围并收集可核查证据。";
-  },
+      : "已获取覆盖前沿状态；优先推进尚未覆盖的分析范围并收集可核查证据。",
   upsert_coverage_items: (ctx) =>
     `覆盖前沿已更新（不替代独立 Verify 与完成门）；继续推进剩余范围并按需提交 emit_fact / emit_finding，${doneHint(ctx)}`,
   publish_shared_asset: (ctx) =>
