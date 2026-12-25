@@ -158,6 +158,8 @@ export interface SandboxRunner {
   listResources(filter?: { jobId?: string; attemptId?: string }): Promise<RuntimeResource[]>;
   /** #1309: host-scoped lookup for one create attempt; `null` when the create host is unknown. */
   listOnCreateHost?(filter: { jobId: string; attemptId: string }): Promise<RuntimeResource[] | null>;
+  /** 为经单宿主核验采纳的沙箱补齐 worker 平面租约，使后续受管清理可定向销毁。 */
+  recordAdoptedLease?(input: { sandboxId: string; jobId: string; attemptId: string }): Promise<boolean>;
   destroyResource(resource: RuntimeResource): Promise<void>;
 }
 
@@ -247,9 +249,10 @@ export {
   classifyOpenSandboxUploadFault,
   isOpenSandboxUploadFailureMessage,
   isTransientOpenSandboxUploadError,
+  normalizeOpenSandboxSdkError,
   writeFilesWithRetry,
 } from "./opensandbox-sdk-client.js";
-export type { OpenSandboxUploadFaultKind } from "./opensandbox-sdk-client.js";
+export type { OpenSandboxSdkOperation, OpenSandboxUploadFaultKind } from "./opensandbox-sdk-client.js";
 
 export type {
   GatewayHostsInjectResult,

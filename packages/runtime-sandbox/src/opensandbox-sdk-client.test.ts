@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { ConnectionConfig, Sandbox, SandboxManager } from "@alibaba-group/opensandbox";
-import { createSdkOpenSandboxClient, assertOpenSandboxSdkPin, commandWithEnv, installedOpenSandboxSdkVersion, isOpenSandboxGoneError, classifyOpenSandboxUploadFault, isOpenSandboxUploadFailureMessage, isTransientOpenSandboxUploadError, joinCommandLogText, writeFilesWithRetry } from "./opensandbox-sdk-client.js";
+import { createSdkOpenSandboxClient, assertOpenSandboxSdkPin, commandWithEnv, installedOpenSandboxSdkVersion, isOpenSandboxGoneError, classifyOpenSandboxUploadFault, isOpenSandboxUploadFailureMessage, isTransientOpenSandboxUploadError, joinCommandLogText, normalizeOpenSandboxSdkError, writeFilesWithRetry } from "./opensandbox-sdk-client.js";
 import { OPENSANDBOX_SDK_VERSION } from "./opensandbox-version.js";
 import { AGENT_CLI_RUNTIME_ADAPTERS } from "./runtime-adapters.js";
 
@@ -299,4 +299,44 @@ test("OpenSandbox SDK create forwards bounded readyTimeoutSeconds instead of SDK
     timeoutSeconds: null, readyTimeoutSeconds: 45, networkPolicy: { defaultAction: "deny", egress: [] }, volumes: [],
   }), /stop before network/);
   assert.deepEqual(seenTimeouts, [90, 45]);
+});
+
+test("#1838 OpenSandbox SDK normalizes misleading Redirect chain timed out errors while preserving cause", async (t) => {
+  const raw = new Error("Redirect chain timed out (overallTimeoutMs=180000)");
+  const createErr = normalizeOpenSandboxSdkError(raw, "create") as Error;
+  assert.ok(createErr instanceof Error);
+  assert.match(createErr.message, /OpenSandbox create request timed out after 180s/);
+  assert.match(createErr.message, /SDK overallTimeoutMs=180000; not an HTTP redirect/);
+  assert.match(createErr.message, /synchronously pulling an uncached sandbox\/execd\/egress image/);
+  assert.equal(createErr.cause, raw);
+
+  const wrapped = new Error("fetch failed", { cause: raw });
+  const listErr = normalizeOpenSandboxSdkError(wrapped, "list") as Error;
+  assert.match(listErr.message, /OpenSandbox list request timed out after 180s/);
+  assert.doesNotMatch(listErr.message, /synchronously pulling/);
+  assert.equal(listErr.cause, wrapped);
+
+  const unrelated = new Error("connection refused");
+  assert.equal(normalizeOpenSandboxSdkError(unrelated, "create"), unrelated);
+
+  t.mock.method(Sandbox, "create", async () => { throw raw; });
+  const client = createSdkOpenSandboxClient({ domain: "127.0.0.1:1", apiKey: "" });
+  await assert.rejects(client.create({
+    image: `registry.invalid/unit@sha256:${"a".repeat(64)}`,
+    env: {}, metadata: {}, resource: { cpu: "1", memory: "128Mi" },
+    timeoutSeconds: null, networkPolicy: { defaultAction: "deny", egress: [] }, volumes: [],
+  }), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.match(error.message, /OpenSandbox create request timed out after 180s/);
+    assert.equal(error.cause, raw);
+    return true;
+  });
+
+  t.mock.method(SandboxManager, "create", () => ({
+    listSandboxInfos: async () => { throw raw; },
+    killSandbox: async () => { throw raw; },
+    close: async () => {},
+  }) as unknown as SandboxManager);
+  await assert.rejects(client.list(), /OpenSandbox list request timed out after 180s/);
+  await assert.rejects(client.destroy!("sbx-1"), /OpenSandbox destroy request timed out after 180s/);
 });

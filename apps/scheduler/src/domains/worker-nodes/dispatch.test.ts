@@ -424,3 +424,75 @@ test("warm-pool 租约保护覆盖补池在途 attempt_id 与移交在途 sandbo
   }
   assert.equal(await invalidateWarmPoolImageRef("sha256:" + "a".repeat(64)), 0);
 });
+
+test("#1838 worker-plane verifyAbsent preserves create-host mapping for late orphan adoption and recordAdoptedLease enables destroy", async () => {
+  const jobId = "11111111-1111-4111-8111-111111111111";
+  const attemptId = "22222222-2222-4222-8222-222222222222";
+  const w1 = worker("w1");
+  const w2 = worker("w2");
+  const leases = new Map<string, string>();
+  const w1Sandboxes: Array<{ resourceId: string; jobId: string; attemptId: string; state: string }> = [];
+  let destroyedIds: string[] = [];
+  let w2Queried = 0;
+
+  const plane = createWorkerPlaneOpenSandboxClient({
+    createClient(connection) {
+      if (connection.domain === w1.endpoint) {
+        return {
+          create: async () => { throw new Error("OpenSandbox create request timed out after 180s"); },
+          connect: async () => undefined,
+          list: async () => [...w1Sandboxes],
+          verifyAbsent: async () => w1Sandboxes.length === 0,
+          destroy: async (id) => {
+            destroyedIds.push(id);
+            const idx = w1Sandboxes.findIndex((item) => item.resourceId === id);
+            if (idx >= 0) w1Sandboxes.splice(idx, 1);
+          },
+        };
+      }
+      return {
+        create: async () => fakeSession("w2-sb"),
+        connect: async () => undefined,
+        list: async () => { w2Queried += 1; return []; },
+      };
+    },
+    listWorkers: async () => [w1, w2],
+    claimWorker: async () => ({ ...w1, reservationId: "reserve-w1" }),
+    finalizeLease: async () => {},
+    recordLease: async ({ sandboxId, workerId }) => { leases.set(sandboxId, workerId); },
+    lookupLease: async (sandboxId) => leases.get(sandboxId) ?? null,
+    releaseLease: async (sandboxId) => { leases.delete(sandboxId); },
+    apiKeyOf: (id) => `${id}-key`,
+  });
+
+  // Unknown (never attempted) -> recordAdoptedLease fails closed
+  assert.equal(await plane.recordAdoptedLease!({ sandboxId: "sbx-forged", jobId, attemptId }), false);
+  assert.equal(leases.size, 0);
+
+  // Create times out on w1, immediate verifyAbsent sees empty host (pull still in progress)
+  await assert.rejects(() => plane.create(emptyCreate()), /timed out after 180s/);
+  assert.equal(await plane.verifyAbsent!({ jobId, attemptId }), true);
+  assert.equal(w2Queried, 0);
+
+  // Two minutes later, w1 finishes pulling and starts the orphan sandbox
+  w1Sandboxes.push({ resourceId: "sbx-late-orphan", jobId, attemptId, state: "Running" });
+  const scoped = await plane.listOnCreateHost!({ jobId, attemptId });
+  assert.equal(w2Queried, 0, "late host-scoped lookup must still query ONLY w1");
+  assert.deepEqual(scoped?.map((item) => item.resourceId), ["sbx-late-orphan"]);
+
+  // Recording adopted lease must never hijack an existing lease on another worker
+  leases.set("sbx-owned-by-w2", "w2");
+  assert.equal(await plane.recordAdoptedLease!({ sandboxId: "sbx-owned-by-w2", jobId, attemptId }), false);
+  assert.equal(leases.get("sbx-owned-by-w2"), "w2");
+  leases.delete("sbx-owned-by-w2");
+
+  // Recording adopted lease binds w1 so destroy() succeeds instead of throwing WORKER_PLANE_SANDBOX_OWNER_UNKNOWN
+  assert.equal(await plane.recordAdoptedLease!({ sandboxId: "sbx-late-orphan", jobId, attemptId }), true);
+  assert.equal(leases.get("sbx-late-orphan"), "w1");
+  // Idempotent refresh for same worker succeeds without altering ownership
+  assert.equal(await plane.recordAdoptedLease!({ sandboxId: "sbx-late-orphan", jobId, attemptId }), true);
+  assert.equal(leases.get("sbx-late-orphan"), "w1");
+  await plane.destroy!("sbx-late-orphan");
+  assert.deepEqual(destroyedIds, ["sbx-late-orphan"]);
+  assert.equal(leases.size, 0);
+});

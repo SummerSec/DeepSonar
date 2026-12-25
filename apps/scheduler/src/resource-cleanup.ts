@@ -9,6 +9,7 @@ import { sql } from "./db.js";
 import { inc, setGauge } from "./metrics.js";
 import { runner, sharedAssetsVolumeManager, workspaceSnapshotVolumeManager } from "./runtime.js";
 import { reapOrphanWorkspaceSnapshotVolumes } from "./domains/workspace-snapshots/index.js";
+import { adoptLateOrphanProvisionSandbox } from "./provision-adoption.js";
 import {
   cleanupSandboxResourceForJob,
   cleanupScannedSharedAssetsForJobOutcome,
@@ -108,11 +109,22 @@ function defaultDependencies(volumeManager: SharedAssetsVolumeManager): DesiredS
     })),
     // Initial scans are only hints. Hold the same Job lifecycle boundary as
     // prepare/mount and re-read active ownership before destructive cleanup.
-    removeContainer: (containerId, jobId, attemptId) => cleanupSandboxResourceForJob({ jobId, attemptId, resourceId: containerId },
-      async (assertCurrent) => {
-        await assertCurrent();
-        await runner.destroyResource({ resourceId: containerId, jobId, attemptId });
-      }),
+    // For late-arriving sandboxes created after a provision timeout (#1838),
+    // verify single-host ownership + unknown_effect DB evidence first so the
+    // standard DB-bound cleanup fence can safely destroy them.
+    removeContainer: async (containerId, jobId, attemptId) => {
+      await adoptLateOrphanProvisionSandbox({
+        runner,
+        resourceId: containerId,
+        jobId,
+        attemptId,
+      });
+      return cleanupSandboxResourceForJob({ jobId, attemptId, resourceId: containerId },
+        async (assertCurrent) => {
+          await assertCurrent();
+          await runner.destroyResource({ resourceId: containerId, jobId, attemptId });
+        });
+    },
     listVolumes: () => volumeManager.listManaged(),
     removeVolumeForJob: (jobId, generation, allocationReceipt) => cleanupScannedSharedAssetsForJobOutcome({ jobId, generation, allocationReceipt },
       (assertCurrent) => volumeManager.removeForJob(jobId, generation, assertCurrent, allocationReceipt)),
