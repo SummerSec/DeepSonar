@@ -1,14 +1,24 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import test from "node:test";
+import test, { after } from "node:test";
 import { deleteProjectsLeavingAuditShells } from "../../test-project-teardown.js";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
+const sampleVersion = "1.0.0";
+const orderSamples = [
+  ["report", "succeeded", 1], ["pause-resume", "pending", 0], ["waiting-human", "waiting_human", 0],
+  ["cancelled", "cancelled", 0], ["service-recovered", "failed", 1], ["no-contract", "succeeded", 1],
+] as const;
 
 if (!testDatabaseUrl) {
   test("dashboard overview (set TEST_DATABASE_URL to run)", {
     skip: "TEST_DATABASE_URL is not set; refusing to use the scheduler default database",
   }, () => {});
+  for (const [project, count] of [["web-orders", orderSamples.length], ["web-stock", 1]]) {
+    test(`#1824 ${project} ${sampleVersion} 样本 ${count}，通过 0，失败 0，跳过 ${count}`, {
+      skip: "未指定 TEST_DATABASE_URL，拒绝使用默认数据库",
+    }, () => {});
+  }
 } else {
   test("GET /dashboard/overview returns P0 totals from the live tables", async (t) => {
     process.env.DATABASE_URL = testDatabaseUrl;
@@ -129,7 +139,190 @@ if (!testDatabaseUrl) {
       await sql`DELETE FROM canvases WHERE project_id = ${projectId}`;
       await deleteProjectsLeavingAuditShells(sql, [projectId]);
       await app.close();
-      await sql.end({ timeout: 5 });
     }
+  });
+
+  test("#1824 合成 Web 预置记录仅经只读接口核对，不执行任务或恢复", async (t) => {
+    process.env.DATABASE_URL = testDatabaseUrl;
+    const [{ default: Fastify }, { default: websocket }, { migrate, sql }, { registerRoutes },
+      { normalizeTaskContract }, { loadTaskOutcomeReport }, { outcomeSarifProperties }, { generateToken }] = await Promise.all([
+      import("fastify"), import("@fastify/websocket"), import("../../db.js"), import("../../routes.js"),
+      import("@deepsonar/shared-types"), import("../../task-outcome-report.js"), import("../../report-outcome-projection.js"),
+      import("../../auth.js"),
+    ]);
+    await migrate();
+    const app = Fastify({ logger: false });
+    const orders = randomUUID(), stock = randomUUID();
+    const projects = [orders, stock];
+    await app.register(websocket);
+    registerRoutes(app);
+    await app.ready();
+
+    try {
+      await sql`INSERT INTO projects (id, name) VALUES (${orders}, 'web-orders'), (${stock}, 'web-stock')`;
+      const fixtures = [];
+      for (const projectId of [stock, orders]) {
+        const token = generateToken();
+        await sql`INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
+          VALUES ('只读样本', ${projectId}, ${token.prefix}, ${token.hash}, ${["projects:read", "tasks:read"]})`;
+        const read = async (url: string, expectedStatus = 200) => {
+          const response = await app.inject({ method: "GET", url, headers: { authorization: `Bearer ${token.plaintext}` } });
+          assert.equal(response.statusCode, expectedStatus, url);
+          return response.json();
+        };
+        const name = projectId === orders ? "web-orders" : "web-stock";
+        const samples = projectId === orders ? orderSamples : [orderSamples[0]];
+        const environment = { software: name, version: sampleVersion };
+        const ids: string[] = [];
+        const jobIds: string[] = [];
+        let passed = 0;
+        for (const [key, status, reportCount] of samples) {
+          const title = `${name} ${sampleVersion} · ${key}`;
+          await t.test(title, async () => {
+            const id = randomUUID(), jobId = randomUUID();
+            ids.push(id);
+            jobIds.push(jobId);
+            const contract = key === "no-contract" ? {} : { task_contract: normalizeTaskContract({
+              schema_version: 1, template_id: "engineering", template_version: 1, objective: "汇总本地示例页",
+              targets: [name], scope: [name], acceptance: ["保留原始数量"], evidence: ["页面正文"],
+              stop_conditions: ["完成汇总"], required_actions: ["read"], allowed_actions: ["read"],
+            }) };
+            const target = { content: title, target_environment: environment, ...contract,
+              execution_control: { paused: status === "pending" } };
+            const active = status === "pending" || status === "waiting_human";
+            await sql`INSERT INTO canvases (id, project_id, title, target_json)
+              VALUES (${id}, ${projectId}, ${title}, ${sql.json(target)})`;
+            await sql`INSERT INTO canvas_nodes (canvas_id, node_type, title, status)
+              VALUES (${id}, 'root', ${title}, ${status === "succeeded" ? "succeeded" : "active"})`;
+            await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, created_at, started_at, finished_at, error)
+              VALUES (${jobId}, ${projectId}, ${id}, 'analyze', ${status}, ${sql.json(contract)}, '2026-12-20T10:00:00Z',
+                ${status === "pending" ? null : "2026-12-20T10:00:00Z"}, ${active ? null : "2026-12-20T10:05:00Z"},
+                ${status === "failed" ? "示例服务暂不可用" : null})`;
+
+            const check = async (lastId: string, lastStatus: string, paused: boolean, count: number) => {
+              const job = (await read(`/jobs/${lastId}`)).job;
+              assert.deepEqual([job.project_id, job.canvas_id, job.status], [projectId, id, lastStatus]);
+              if (lastStatus === "failed") assert.equal(job.error, "示例服务暂不可用");
+              const history = await read(`/jobs?project_id=${projectId}&canvas_id=${id}`);
+              assert.deepEqual(history.items.map((row: { id: string; status: string }) => [row.id, row.status]),
+                lastId === jobId ? [[jobId, lastStatus]] : [[lastId, lastStatus], [jobId, "failed"]]);
+              const list = await read(`/projects/${projectId}/canvases`);
+              const item = list.find((row: { id: string }) => row.id === id);
+              assert.deepEqual([item.last_job_id, item.last_job_status], [lastId, lastStatus]);
+              const summary = (await read(`/canvases/${id}/summary`)).canvas;
+              assert.equal(summary.project_id, projectId);
+              for (const row of [item, summary]) {
+                assert.equal(row.title, title);
+                assert.deepEqual(row.target_json.target_environment, environment);
+                assert.equal(row.target_json.execution_control.paused, paused);
+                assert.equal(row.execution_state, paused ? "paused" : "running");
+                assert.equal(row.root_status, lastStatus === "succeeded" ? "succeeded" : "active");
+                assert.equal(row.report_status, count ? "succeeded" : null);
+                assert.equal(row.job_count, lastId === jobId ? 1 : 2);
+                assert.equal(row.active_count, Number(active));
+                assert.equal(row.execution_active_count, Number(lastStatus === "waiting_human"));
+                assert.equal(row.pending_count, Number(lastStatus === "pending"));
+                assert.equal(row.has_running_job, false);
+              }
+              const reports = await read(`/canvases/${id}/reports`);
+              assert.equal(reports.length, count);
+              const project = await read(`/projects/${projectId}/reports?canvas_id=${id}`);
+              assert.deepEqual(project.tasks.map((row: { canvas_id: string }) => row.canvas_id), [id]);
+              assert.deepEqual(project.tasks[0].task_reports, reports);
+              assert.deepEqual(await read(`/canvases/${id}/reports`), reports);
+              if (count) {
+                const report = reports[0];
+                assert.deepEqual([report.project_id, report.canvas_id, report.version, report.status], [projectId, id, 1, "succeeded"]);
+                const outcome = report.summary_json.task_outcome;
+                assert.equal(outcome.task_contract_sha256 === null, key === "no-contract");
+                if (key === "no-contract") assert.equal(outcome.task_assessment, "not_assessed");
+              }
+            };
+            // 同一任务的前后记录由夹具写入。没有调用继续、恢复、生成报告等操作。
+            let lastId = jobId;
+            if (key === "pause-resume") {
+              await check(jobId, "pending", true, 0);
+              await sql`UPDATE canvases SET target_json=jsonb_set(target_json, '{execution_control,paused}', 'false') WHERE id=${id}`;
+            }
+            if (key === "service-recovered") {
+              await check(jobId, "failed", false, 0);
+              lastId = randomUUID();
+              jobIds.push(lastId);
+              await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, created_at, started_at, finished_at)
+                VALUES (${lastId}, ${projectId}, ${id}, 'analyze', 'succeeded', ${sql.json(contract)},
+                  '2026-12-20T10:06:00Z', '2026-12-20T10:06:00Z', '2026-12-20T10:07:00Z')`;
+              await sql`UPDATE canvas_nodes SET status='succeeded' WHERE canvas_id=${id} AND node_type='root'`;
+            }
+            if (reportCount) {
+              const task_outcome = outcomeSarifProperties(await loadTaskOutcomeReport(sql, id, projectId));
+              await sql`INSERT INTO task_reports (canvas_id, project_id, version, status, input_uri, input_sha256, summary_json)
+                VALUES (${id}, ${projectId}, 1, 'succeeded', ${`sample/${id}/input`}, ${"a".repeat(64)}, ${sql.json({ task_outcome })})`;
+              await sql`INSERT INTO canvas_nodes (canvas_id, node_type, title, status)
+                VALUES (${id}, 'report', ${title}, 'succeeded')`;
+            }
+            await check(lastId, reportCount ? "succeeded" : status, false, reportCount);
+            passed++;
+          });
+        }
+        t.diagnostic(`${name} ${sampleVersion} 样本 ${samples.length}，通过 ${passed}，失败 ${samples.length - passed}，跳过 0。真实运行质量未评估。`);
+        fixtures.push({ projectId, name, samples, ids, jobIds, read });
+      }
+
+      // 双方各有成功任务和报告后，再用同一对只读身份核对访问边界及汇总。
+      const [inventory, ordersView] = fixtures;
+      for (const [own, other] of [[inventory, ordersView], [ordersView, inventory]]) {
+        const { projectId, name, samples, ids, jobIds, read } = own;
+        await t.test(`${name} ${sampleVersion} 只读身份不能查看 ${other.name} 的详情和报告`, async () => {
+          assert.equal((await read(`/projects/${projectId}`)).name, name);
+          for (const url of [`/projects/${other.projectId}`, `/projects/${other.projectId}/reports`,
+            `/jobs/${other.jobIds[0]}`, `/canvases/${other.ids[0]}/summary`, `/canvases/${other.ids[0]}/reports`]) {
+            assert.equal((await read(url, 403)).error_code, "PROJECT_MISMATCH", url);
+          }
+        });
+        const overview: import("./overview.js").DashboardOverview = await read("/dashboard/overview");
+        const jobs = projectId === orders ? 7 : 1;
+        assert.deepEqual(overview.totals, { projects: 1, tasks: samples.length, jobs, findings: 0 });
+        assert.deepEqual(overview.active_projects.map(row => [row.id, row.name, row.task_count]), [[projectId, name, samples.length]]);
+        assert.ok(overview.recent_activity.length > 0);
+        for (const row of overview.recent_activity) {
+          assert.equal(row.project_id, projectId);
+          assert.equal(row.project_name, name);
+          assert.ok(row.canvas_id && ids.includes(row.canvas_id));
+          assert.ok((row.kind === "task" ? ids : jobIds).includes(row.id));
+          assert.ok(!row.title.includes(other.name));
+        }
+        assert.deepEqual(Object.fromEntries(overview.distributions.jobs.filter(row => row.count).map(row => [row.key, row.count])),
+          projectId === orders ? { succeeded: 3, pending: 1, waiting_human: 1, cancelled: 1, failed: 1 } : { succeeded: 1 });
+        const list = await read(`/projects/${projectId}/canvases`);
+        const ownIds = [...ids].sort();
+        assert.deepEqual(list.map((row: { id: string }) => row.id).sort(), ownIds);
+        assert.deepEqual(list.map((row: { title: string }) => row.title).sort(),
+          samples.map(([key]) => `${name} ${sampleVersion} · ${key}`).sort());
+        const reports = await read(`/projects/${projectId}/reports`);
+        assert.deepEqual(reports.tasks.map((row: { canvas_id: string }) => row.canvas_id).sort(), ownIds);
+        assert.equal(reports.project_id, projectId);
+        for (const task of reports.tasks) {
+          const [key, , count] = samples[ids.indexOf(task.canvas_id)];
+          assert.equal(task.title, `${name} ${sampleVersion} · ${key}`);
+          assert.equal(task.task_reports.length, count);
+          for (const report of task.task_reports) assert.deepEqual([report.project_id, report.canvas_id], [projectId, task.canvas_id]);
+        }
+        const [total] = await sql`SELECT count(*)::int AS n FROM task_reports WHERE project_id=${projectId}`;
+        assert.equal(total.n, projectId === orders ? 3 : 1);
+      }
+    } finally {
+      await sql`DELETE FROM api_tokens WHERE project_id=ANY(${projects}::uuid[])`;
+      await sql`DELETE FROM task_reports WHERE project_id=ANY(${projects}::uuid[])`;
+      await sql`DELETE FROM canvas_nodes WHERE canvas_id IN (SELECT id FROM canvases WHERE project_id=ANY(${projects}::uuid[]))`;
+      await sql`DELETE FROM jobs WHERE project_id=ANY(${projects}::uuid[])`;
+      await sql`DELETE FROM canvases WHERE project_id=ANY(${projects}::uuid[])`;
+      await deleteProjectsLeavingAuditShells(sql, projects);
+      await app.close();
+    }
+  });
+
+  after(async () => {
+    const { sql } = await import("../../db.js");
+    await sql.end({ timeout: 5 });
   });
 }
