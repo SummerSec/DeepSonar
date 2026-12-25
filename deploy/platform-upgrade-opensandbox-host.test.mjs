@@ -759,7 +759,7 @@ test('egress-only OpenSandbox update skips SQLite backup, syncs config.toml, rec
   await writeFile(envPath, initialEnv);
 
   const events = [];
-  const cachedImages = new Set([TARGET_EXECD_IMAGE]);
+  const cachedImages = new Set([TARGET_OS_IMAGE, TARGET_EXECD_IMAGE]);
   const osState = {image: TARGET_OS_IMAGE, running: true, liveEgressImage: SOURCE_EGRESS_IMAGE, liveConfigText: initialConfig};
   let envCache = initialEnv;
   const mockFence = createMockFenceSql();
@@ -944,7 +944,7 @@ test('execd-only OpenSandbox update skips SQLite backup, pre-pulls execd digest,
   await writeFile(envPath, initialEnv);
 
   const events = [];
-  const cachedImages = new Set([TARGET_EGRESS_IMAGE]);
+  const cachedImages = new Set([TARGET_OS_IMAGE, TARGET_EGRESS_IMAGE]);
   const osState = {image: TARGET_OS_IMAGE, running: true, liveExecdImage: SOURCE_EXECD_IMAGE, liveConfigText: initialConfig};
   let envCache = initialEnv;
   const mockFence = createMockFenceSql();
@@ -1183,8 +1183,8 @@ test('#1838 unchanged OpenSandbox config.toml digests still pre-pull missing loc
 
   const events = [];
   // Simulate host git pull overwriting bind-mounted config.toml on Windows/WSL2 before upgrade:
-  // live container config already shows TARGET digests (changed=false), yet local Docker cache lacks egress/execd.
-  const cachedImages = new Set([TARGET_OS_IMAGE]);
+  // live container config already shows TARGET digests (changed=false), yet local Docker cache lacks server/execd/egress.
+  const cachedImages = new Set();
   const mockFence = createMockFenceSql();
   const run = (args, input, _env = {}, allowed = [0]) => {
     if (args[0] === 'compose') {
@@ -1259,9 +1259,11 @@ test('#1838 unchanged OpenSandbox config.toml digests still pre-pull missing loc
   const state = {schema: 'deepsonar.maintenance-upgrade/v1', generation: GENERATION, binding: {fixture: true}, target, plan, status: 'preparing', intent: null, receipts: {}};
   await io.prepareIdentity(state);
   assert.deepEqual(events.filter(e => e.startsWith('pull:')), [
+    `pull:${TARGET_OS_IMAGE}`,
     `pull:${TARGET_EXECD_IMAGE}`,
     `pull:${TARGET_EGRESS_IMAGE}`,
   ]);
+  assert.equal(cachedImages.has(TARGET_OS_IMAGE), true);
   assert.equal(cachedImages.has(TARGET_EXECD_IMAGE), true);
   assert.equal(cachedImages.has(TARGET_EGRESS_IMAGE), true);
 });

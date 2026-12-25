@@ -349,24 +349,27 @@ test("provision diagnostics commit before cleanup and read back only through the
         VALUES(${lateJobId},${adoptionProject},'audit',${jobStatus},${sql.json({ agent_cli: "pi" })},now(),${jobStatus === "failed" ? sql`now()` : null})`;
       const createdAttempt = await sql.begin(tx => attempts.createAttempt(tx as unknown as typeof sql, lateJobId));
       const lateAttemptId = String(createdAttempt.id);
-      if (input.attemptStatus !== "active") {
-        await sql`UPDATE job_attempts SET status = ${input.attemptStatus}, sandbox_id = ${input.attemptSandboxId ?? null}, finished_at = now() WHERE id = ${lateAttemptId}`;
-      } else if (input.attemptSandboxId) {
-        await sql`UPDATE job_attempts SET sandbox_id = ${input.attemptSandboxId} WHERE id = ${lateAttemptId}`;
-      }
       if (input.effectStatus) {
-        await sql.begin(txRaw => attempts.beginEffect(txRaw as unknown as typeof sql, lateAttemptId, {
+        const started = await sql.begin(txRaw => attempts.beginEffect(txRaw as unknown as typeof sql, lateAttemptId, {
           effectId: "provision:1",
           kind: "provision",
           step: 1,
           replayPolicy: "never",
           resourceIdentity: { job_id: lateJobId, attempt_id: lateAttemptId },
         }));
-        await sql`
+        assert.ok(started, "beginEffect must insert provision effect while attempt is active");
+        const updatedEffects = await sql`
           UPDATE job_attempt_effects
              SET status = ${input.effectStatus},
                  settlement_json = ${sql.json((input.settlementJson ?? {}) as never)}
-           WHERE attempt_id = ${lateAttemptId} AND effect_kind = 'provision'`;
+           WHERE attempt_id = ${lateAttemptId} AND effect_kind = 'provision'
+           RETURNING id`;
+        assert.equal(updatedEffects.length, 1);
+      }
+      if (input.attemptStatus !== "active") {
+        await sql`UPDATE job_attempts SET status = ${input.attemptStatus}, sandbox_id = ${input.attemptSandboxId ?? null}, finished_at = now() WHERE id = ${lateAttemptId}`;
+      } else if (input.attemptSandboxId) {
+        await sql`UPDATE job_attempts SET sandbox_id = ${input.attemptSandboxId} WHERE id = ${lateAttemptId}`;
       }
       return { jobId: lateJobId, attemptId: lateAttemptId };
     };
@@ -494,6 +497,26 @@ test("provision diagnostics commit before cleanup and read back only through the
       ...unconfirmedLate,
     }), "unconfirmed");
     assert.equal((await sql`SELECT sandbox_id FROM job_attempts WHERE id = ${unconfirmedLate.attemptId}`)[0].sandbox_id, null);
+
+    // Case 8: recordAdoptedLease returns false -> fail closed unconfirmed, never bind sandbox_id or write audit
+    const leaseRefusedLate = await createTerminalAttemptWithEffect({
+      attemptStatus: "failed",
+      effectStatus: "unknown",
+    });
+    assert.equal(await adoption.adoptLateOrphanProvisionSandbox({
+      runner: {
+        listOnCreateHost: async (filter: { jobId: string; attemptId: string }) =>
+          filter.jobId === leaseRefusedLate.jobId && filter.attemptId === leaseRefusedLate.attemptId
+            ? [{ resourceId: "sbx-lease-refused", ...leaseRefusedLate }]
+            : [],
+        recordAdoptedLease: async () => false,
+      },
+      resourceId: "sbx-lease-refused",
+      ...leaseRefusedLate,
+    }), "unconfirmed");
+    assert.equal((await sql`SELECT sandbox_id FROM job_attempts WHERE id = ${leaseRefusedLate.attemptId}`)[0].sandbox_id, null);
+    assert.equal((await sql`SELECT id FROM audit_logs
+      WHERE resource_id = ${leaseRefusedLate.jobId} AND action = 'job.provision_adopted'`).length, 0);
 
     // 采纳写的是持续审计，项目只能留壳，不能硬删（gate-contract 棘轮）。
     const { deleteProjectsLeavingAuditShells } = await import("./test-project-teardown.js");

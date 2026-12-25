@@ -338,9 +338,9 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
       }
       await secrets(state);
       // 暂停领取前核验并预拉不可变 OpenSandbox Server、Execd 与 Egress 摘要；
-      // 即使宿主机 bind-mount 的 config.toml 已先被同步导致 *Changed=false 或本地缓存缺失，也提前确保 execd/egress 镜像落盘，避免首个沙箱同步拉取触发 180s 超时。
+      // 即使宿主机 bind-mount 的 config.toml 已先被同步导致 *Changed=false 或本地缓存缺失，也提前确保三项镜像落盘，避免首个沙箱同步拉取触发 180s 超时。
       if (saved.opensandbox?.managed) {
-        if (saved.opensandbox.serverChanged && saved.opensandbox.targetImage) {
+        if (saved.opensandbox.targetImage) {
           ensureOpenSandboxImagePulled({run, commandEnv, targetImage: saved.opensandbox.targetImage});
         }
         if (saved.opensandbox.targetExecdImage) {

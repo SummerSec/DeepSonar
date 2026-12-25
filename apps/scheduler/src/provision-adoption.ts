@@ -237,6 +237,25 @@ export async function adoptLateOrphanProvisionSandbox(input: {
   }
   if (verdict.outcome === "absent" || verdict.resourceId !== resourceId) return "absent";
 
+  // 先在原创建宿主补齐 worker 平面租约；租约失败或原创建宿主未知时 fail closed，绝不先写库再悬空。
+  if (input.runner.recordAdoptedLease) {
+    let leased = false;
+    try {
+      leased = await input.runner.recordAdoptedLease({
+        sandboxId: resourceId,
+        jobId,
+        attemptId,
+      });
+    } catch (error) {
+      console.error(`[provision-adoption] late lease record failed ${jobId}:`, error);
+      return "unconfirmed";
+    }
+    if (!leased) {
+      console.warn(`[provision-adoption] late lease refused job=${jobId} attempt=${attemptId} sandbox=${resourceId}`);
+      return "unconfirmed";
+    }
+  }
+
   const recorded = await db.begin(async (txRaw) => {
     // SAFETY: the transaction handle exposes the same tagged-template interface as sql.
     const tx = txRaw as unknown as typeof sql;
@@ -303,13 +322,6 @@ export async function adoptLateOrphanProvisionSandbox(input: {
 
   if (!recorded.recorded) return "not_recorded";
 
-  if (input.runner.recordAdoptedLease) {
-    await input.runner.recordAdoptedLease({
-      sandboxId: resourceId,
-      jobId,
-      attemptId,
-    }).catch((error) => console.error(`[provision-adoption] late lease record failed ${jobId}:`, error));
-  }
   console.warn(`[provision-adoption] adopted_late_orphan job=${jobId} attempt=${attemptId} sandbox=${resourceId}`);
   return "adopted";
 }
