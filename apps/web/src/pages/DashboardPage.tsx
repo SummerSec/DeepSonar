@@ -39,11 +39,21 @@ import {
 } from "../dashboard-overview";
 import { projectDashboardActions } from "../task-workbench/task-actions";
 import { startSequentialPolling } from "../polling";
+import { ApiRequestError } from "../login-error";
 import { UsageLedgerBoard } from "../UsageLedgerBoard";
 import { EmptyState, PageSkeleton, PrimaryButton } from "../ui";
 
 const ACTIVE = new Set(["pending", "claimed", "provisioning", "running", "waiting_human"]);
 const FAILURE = new Set(["failed", "timeout", "orphan"]);
+
+function isAccessDeniedError(err: unknown): boolean {
+  if (err instanceof ApiRequestError) return err.status === 401 || err.status === 403;
+  if (typeof err === "object" && err !== null && "status" in err) {
+    const status = (err as { status?: unknown }).status;
+    return status === 401 || status === 403;
+  }
+  return false;
+}
 
 function SectionLink({ to, children }: { to: string; children: React.ReactNode }) {
   return (
@@ -68,28 +78,58 @@ export function DashboardPage() {
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [findings, setFindings] = useState<FindingSummary[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [accessDenied, setAccessDenied] = useState(false);
   const [loading, setLoading] = useState(true);
   const [userTab, setUserTab] = useState<DashboardSignalTab | null>(null);
   const [selectedKpi, setSelectedKpi] = useState<DashboardKpiSelection | null>(null);
   const [sliceFilter, setSliceFilter] = useState<DashboardSliceFilter | null>(null);
   const [inspected, setInspected] = useState<DashboardInspectedItem | null>(null);
   const seqRef = useRef(0);
+  const stopPollingRef = useRef<(() => void) | null>(null);
   const signalsRef = useRef<HTMLDivElement>(null);
+
+  const handleAccessDenied = useCallback(() => {
+    stopPollingRef.current?.();
+    stopPollingRef.current = null;
+    seqRef.current += 1;
+    setOverview(null);
+    setOps(null);
+    setProjects([]);
+    setJobs([]);
+    setFindings([]);
+    setInspected(null);
+    setSliceFilter(null);
+    setAccessDenied(true);
+    setError("当前会话无权查看运行态势，已清除缓存数据并停止自动刷新。");
+    setLoading(false);
+  }, []);
 
   const loadSnapshot = useCallback(() => {
     const seq = ++seqRef.current;
+    const guardAccessDenied = <T,>(promise: Promise<T>): Promise<T> =>
+      promise.catch((reason: unknown) => {
+        if (seq === seqRef.current && isAccessDeniedError(reason)) {
+          handleAccessDenied();
+        }
+        throw reason;
+      });
     return Promise.allSettled([
-      api.dashboardOverview(),
+      guardAccessDenied(api.dashboardOverview()),
       api.dashboardOps().catch(() => null),
-      api.projects(),
-      api.jobs(),
-      api.findings(),
+      guardAccessDenied(api.projects()),
+      guardAccessDenied(api.jobs()),
+      guardAccessDenied(api.findings()),
     ]).then(([boardResult, opsResult, projectsResult, jobsResult, findingsResult]) => {
       if (seq !== seqRef.current) return;
       const firstRejection = [boardResult, projectsResult, jobsResult, findingsResult].find(
         (result): result is PromiseRejectedResult => result.status === "rejected",
       );
       if (firstRejection) {
+        if (isAccessDeniedError(firstRejection.reason)) {
+          handleAccessDenied();
+          return;
+        }
+        setAccessDenied(false);
         setError(String(firstRejection.reason));
         setLoading(false);
         return;
@@ -102,6 +142,7 @@ export function DashboardPage() {
       ) {
         return;
       }
+      setAccessDenied(false);
       setOverview(boardResult.value);
       setOps(opsResult.status === "fulfilled" ? opsResult.value : null);
       setProjects(projectsResult.value);
@@ -110,12 +151,14 @@ export function DashboardPage() {
       setError(null);
       setLoading(false);
     });
-  }, []);
+  }, [handleAccessDenied]);
 
   useEffect(() => {
     const stopPolling = startSequentialPolling(loadSnapshot, 5000);
+    stopPollingRef.current = stopPolling;
     return () => {
-      stopPolling();
+      stopPollingRef.current?.();
+      stopPollingRef.current = null;
       seqRef.current += 1;
     };
   }, [loadSnapshot]);
@@ -253,8 +296,12 @@ export function DashboardPage() {
     <div className="page-scroll flex items-center justify-center">
       <div className="surface-shell max-w-xl">
         <div className="surface-core p-7">
-          <h1 className="mt-5 text-2xl font-medium text-[var(--text-strong)]">调度器暂时不可达</h1>
-          <p className="mt-2 text-[13px] leading-6 text-[var(--text-muted)]">请检查调度器服务和网络连接。连接恢复后会自动刷新。</p>
+          <h1 className="mt-5 text-2xl font-medium text-[var(--text-strong)]">{accessDenied ? "无权查看运行态势" : "调度器暂时不可达"}</h1>
+          <p className="mt-2 text-[13px] leading-6 text-[var(--text-muted)]">
+            {accessDenied
+              ? "当前账号或会话已失去查看权限，已清除历史数据并停止自动刷新。"
+              : "请检查调度器服务和网络连接。连接恢复后会自动刷新。"}
+          </p>
           <code className="theme-input-surface mt-5 block rounded-xl px-4 py-3 text-[11px] text-[var(--badge-failed)]">{error}</code>
         </div>
       </div>
