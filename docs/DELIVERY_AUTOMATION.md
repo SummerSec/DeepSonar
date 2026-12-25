@@ -10,10 +10,11 @@
 - **已落地（ADR-0034 目标自动补位）**：
   - 用户仅需在任务工作台顶部「项目目标条」填写一句话项目目标（支持编辑递增修订与达成后开启下一轮），保存后自动开启推进；
   - 每次唤醒派发的任务数量（`max_dispatch_per_wake`，常量定义见 [`project-goal-autopilot.ts`](../packages/shared-types/src/project-goal-autopilot.ts)）在目标编辑交互内联配置，不进入项目设置页，运行时始终受项目剩余空闲并发槽位封顶；
-  - 复用 PostgreSQL 持久状态表（`project_goal_rounds`、`project_goal_revisions`、`project_autodispatch_decisions`）+ `pg_notify('deepsonar_goal_autopilot')` 唤醒门铃 + 低频补扫兜底，不引入外部消息队列；
+  - 复用 PostgreSQL 持久状态表（`project_goal_rounds`、`project_goal_revisions`、`project_autodispatch_decisions`、`project_goal_messages`）+ `pg_notify('deepsonar_goal_autopilot')` 唤醒门铃 + 低频补扫兜底，不引入外部消息队列；
   - 10 态任务槽位映射：`waiting_human`（含 `#1759` 无开放 `human_requests` 的单任务平台恢复等待）不占项目并发槽位；`paused`、`pausing`、`scheduled`、`archived` 绝不被自动重启；
   - 平台阻塞零 LLM 熔断、状态指纹休眠零 LLM 去重、连续无进展停机、同错连续熔断自动暂停（当 `goal_dispatcher` 在同一 `(goal_round_id, goal_revision)` 下因同一不可自动恢复错误连续失败达到阈值时确定性暂停本轮 autopilot，人工 `resume`/`recheck` 或修订目标后写入 `circuit_breaker_reset` 重置计数，阈值常量与错误归一化见 [`circuit-breaker.ts`](../apps/scheduler/src/domains/project-goal-autopilot/circuit-breaker.ts)，#1819）与串行在途锁全部由 Scheduler 内核确定性执行；需要规划下一步任务时派生只读受治理系统 Job（`goal_dispatcher`，`canvas_id = NULL`），通过短期 Job Token 调用 `propose_next_tasks` 或 `enter_idle_sleep`；
-  - `GET /projects/:id/goal-autopilot` 同步投影在途 `goal_dispatcher` 的实时运行阶段、耗时锚点与最新进度事件（`in_flight_decision_job`）、最近一次调度运行记录（`latest_decision_job`）以及决策关联的真实任务标题与执行结果（`dispatched_tasks`、`decision_job_status`），前端「项目目标条」首屏直显评估运行态与最近执行结果并支持就地打开 `JobDetailPanel` 查看实时流与日志；
+  - `GET /projects/:id/goal-autopilot` 同步投影在途 `goal_dispatcher` 的实时运行阶段、耗时锚点与最新进度事件（`in_flight_decision_job`）、最近一次调度运行记录（`latest_decision_job`）、决策关联的真实任务标题与执行结果（`dispatched_tasks`、`decision_job_status`）以及本轮人工补充回复（`messages`），前端「项目目标条」首屏直显评估运行态与最近执行结果并支持就地打开 `JobDetailPanel` 查看实时流与日志；
+  - `POST /projects/:id/goal-autopilot/messages` 支持人工面向当前目标轮次发送补充回复或指引（可选 `message_id` 幂等重放与 `goal_round_id` 轮次核对）；`goal_dispatcher` 保持无画布短周期规划边界（不接入 `request_human` 检查点），在 `waiting_human` / `insufficient_inputs` 休眠态下「项目目标条」直接展示内联回复框与「立即重评」按钮，非终态随时可通过顶部「发消息」入口或无画布 `goal_dispatcher` 的 `JobDetailPanel` 回复框追加回复，自动推进开启时清空旧休眠指纹并经 `human_replied`（绕过冷却）唤醒新 `goal_dispatcher` 携带最新只读项目摘要与 `goal_messages` 重新评估；
   - 建单与休眠写入均在 `project_goal_rounds` 行锁事务内复核轮次状态、自动推进开关与精确 `goal_revision`，旧修订或暂停后的迟到提案新增画布为 `0` 且不覆写新目标状态。
 - **已落地（#1689 Phase 2 只读交付基线摘要）**：
   - `TaskContract.delivery` 冻结 `delivery_batch`、`object_key`、`target_asset_id`、`target_version`、`check_item_key`，并自动纳入 `task_contract_sha256` 与 `target_authorization` 绑定；

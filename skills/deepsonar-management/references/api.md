@@ -124,10 +124,11 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
-| GET | /projects/:id/goal-autopilot | tasks:read | 查询项目目标自动补位状态：当前目标轮次、10 态槽位统计、在途评估运行态与最新动态、最近评估执行结果、平台阻塞摘要、真实待人工任务列表、调度决策流水与往期目标轮次 |
+| GET | /projects/:id/goal-autopilot | tasks:read | 查询项目目标自动补位状态：当前目标轮次、10 态槽位统计、在途评估运行态与最新动态、最近评估执行结果、平台阻塞摘要、真实待人工任务列表、调度决策流水、本轮人工补充回复与往期目标轮次 |
 | PUT | /projects/:id/goal-autopilot/goal | tasks:write | 首次设定目标（默认开启自动推进与默认任务数量 1）或修改当前轮次目标 `{goal_text, max_dispatch_per_wake?}`（递增修订、刷新指纹、保留在途任务；未传 `max_dispatch_per_wake` 时保持当前值） |
 | POST | /projects/:id/goal-autopilot/rounds | tasks:write | 开启下一轮目标 `{goal_text, max_dispatch_per_wake?}`；保留上一轮为只读历史并默认开启新一轮自动推进 |
 | PATCH | /projects/:id/goal-autopilot/state | tasks:write | 控制当前轮次状态 `{action: "pause" | "resume" | "recheck"}`；暂停不影响在途任务继续运行 |
+| POST | /projects/:id/goal-autopilot/messages | tasks:write | 向当前目标轮次发送人工补充回复或指引 `{body, message_id?, goal_round_id?}`；自动推进开启时刷新状态指纹并经 `human_replied` 立即唤醒新 `goal_dispatcher` 评估，暂停态下仅持久保存不自动恢复 |
 | GET | /projects/:id/delivery-summary | tasks:read | 项目级严格只读交付基线核对摘要；按源前置校验 `projects:read`/`assets:read`/`findings:read`/平台运维权限并回传 `source_access`（缺权限跳过读取且不暗示不存在），仅凭同时绑定冻结契约摘要（`task_contract_sha256`）与本次交付/验收结果身份（含 `finding_id`/`fingerprint` 与来源作业冻结契约）的成功报告引用（`report_asset_citations` 且 `asset_citations_recorded=true`）判定基线；缺/错契约摘要报告、全部 `job_shared_asset_versions` 挂载与任务自述均隔离在 `context_asset_bindings`/`declared_baseline` 仅作背景展示；支持 `delivery_batch`/`baseline_status`/`delivery_verdict`/`search`/`limit` |
 | GET | /delivery-summary | tasks:read | 全局/当前授权范围只读交付摘要；沿用按源权限核对与 `project-scope.ts` 隔离，项目级 token 自动收窄到所属项目且不读取平台运维来源，传跨项目 `project_id` 返回 `403 PROJECT_MISMATCH` |
 

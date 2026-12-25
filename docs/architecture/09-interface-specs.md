@@ -521,10 +521,11 @@ transfer 域校验格式、hash、版本/计数、项目 scope、路径与 prove
 ### 项目目标自动补位与只读交付摘要接口（ADR-0034 / #1689 Phase 2）
 
 - **项目目标自动补位管理 API（单项目隔离）**：
-  - `GET /projects/{id}/goal-autopilot`（`tasks:read`）：返回当前目标轮次、10 态槽位统计（`waiting_human` 与无开放 `human_requests` 的单任务恢复等待均不占并发槽位；仅真实开放 `human_requests` 进入 `waiting_human_tasks`）、在途 `goal_dispatcher` 运行态与最新进度事件（`in_flight_decision_job`）、最近调度运行摘要（`latest_decision_job`）、平台阻塞摘要、带真实任务标题与 Job 执行结果的调度决策流水及往期目标轮次。
+  - `GET /projects/{id}/goal-autopilot`（`tasks:read`）：返回当前目标轮次、10 态槽位统计（`waiting_human` 与无开放 `human_requests` 的单任务恢复等待均不占并发槽位；仅真实开放 `human_requests` 进入 `waiting_human_tasks`）、在途 `goal_dispatcher` 运行态与最新进度事件（`in_flight_decision_job`）、最近调度运行摘要（`latest_decision_job`）、平台阻塞摘要、带真实任务标题与 Job 执行结果的调度决策流水、本轮人工补充回复（`messages`）及往期目标轮次。
   - `PUT /projects/{id}/goal-autopilot/goal`（`tasks:write`）：首次设定目标默认开启自动推进与默认任务数量（常量见 [`project-goal-autopilot.ts`](../../packages/shared-types/src/project-goal-autopilot.ts)）；修改当前轮次目标递增 `revision`、刷新状态指纹、保留在途任务且不覆写未修改的任务数量。
   - `POST /projects/{id}/goal-autopilot/rounds`（`tasks:write`）：开启第 `N+1` 轮目标，将上一轮保留为只读历史并默认开启新一轮推进。
   - `PATCH /projects/{id}/goal-autopilot/state`（`tasks:write`）：执行 `pause`、`resume` 或 `recheck`，不影响已在途任务；当 `goal_dispatcher` 在同一 `(goal_round_id, goal_revision)` 下因同一不可自动恢复错误连续失败达到阈值（常量见 [`GOAL_DISPATCHER_SAME_ERROR_CIRCUIT_THRESHOLD`](../../apps/scheduler/src/domains/project-goal-autopilot/circuit-breaker.ts)）时，内核在终态落库与评估门禁两层确定性触发同错连续熔断并自动暂停本轮 autopilot（写入清晰可行动的 `sleep_reason_detail` 禁止无限空转），人工执行 `resume` / `recheck` 或修订目标递增 `revision` 后写入 `circuit_breaker_reset` 边界重置连续计数。
+  - `POST /projects/{id}/goal-autopilot/messages`（`tasks:write`）：向当前项目目标轮次追加人工补充回复或指引（支持可选 `message_id` 幂等重放与 `goal_round_id` 轮次防错校验，不改写原目标文本，不引入 `request_human` 检查点）；自动推进处于开启态时清空旧休眠状态与指纹、重置无进展计数并经 `human_replied`（绕过冷却）立即唤醒新 `goal_dispatcher` 携带最新只读项目摘要与 `goal_messages` 评估；暂停态下仅持久保存回复并清除休眠指纹，不擅自解除人工暂停。
 - **受治理 Control API（仅 `goal_dispatcher` 系统角色）**：
   - `propose_next_tasks`：按 `allowed_dispatch_count` 提案下一批互不重复的独立任务；在事务外完成 `taskContractPreflight`，在 `project_goal_rounds` 行锁事务内复核轮次活跃态、自动推进开关、目标修订号 `revision` 与实时空闲槽位，随后在 `SAVEPOINT` 内原子创建画布（`trigger_source='goal_autodispatch'`）、入口 `hub_reason` Job 与决策记录；旧修订或暂停后的迟到提案新增 `0` 个画布。
   - `enter_idle_sleep`：记录 `goal_achieved`、`waiting_human` 或 `insufficient_inputs` 休眠与状态指纹；旧修订或暂停后的迟到休眠不得覆写当前目标状态。
