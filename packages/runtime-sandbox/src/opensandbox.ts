@@ -179,6 +179,12 @@ export interface OpenSandboxClient {
    * match observed on another host; an empty array means that host itself reports none.
    */
   listOnCreateHost?(filter: { jobId: string; attemptId: string }): Promise<RuntimeResource[] | null>;
+  /**
+   * #1838: persist the lease of a verified late-orphan sandbox back to the exact create host.
+   * Return `true` only after the lease row is durably recorded; return `false` when the create
+   * host is unknown/unavailable so cleanup stays fail-closed.
+   */
+  recordAdoptedLease?(input: { sandboxId: string; jobId: string; attemptId: string }): Promise<boolean>;
 }
 
 export const OPENSANDBOX_ALIVE_PROBE_ATTEMPTS = 3;
@@ -1330,6 +1336,13 @@ export class OpenSandboxRunner implements SandboxRunner {
     return resources === null ? null : resources.filter(isManagedRuntimeResource);
   }
 
+  /** #1838：将已核实的晚到孤儿沙箱租约记录回原创建宿主；无法确认宿主时返回 false。 */
+  async recordAdoptedLease(input: { sandboxId: string; jobId: string; attemptId: string }): Promise<boolean> {
+    const record = this.client.recordAdoptedLease;
+    if (!record) return false;
+    return record.call(this.client, input);
+  }
+
   async destroyResource(resource: RuntimeResource): Promise<void> {
     const cached = this.sessions.get(resource.resourceId);
     this.sessions.delete(resource.resourceId);
@@ -1419,6 +1432,7 @@ export {
   createSdkOpenSandboxClient,
   isOpenSandboxUploadFailureMessage,
   isTransientOpenSandboxUploadError,
+  normalizeOpenSandboxSdkError,
   writeFilesWithRetry,
 } from "./opensandbox-sdk-client.js";
-export type { OpenSandboxUploadFaultKind } from "./opensandbox-sdk-client.js";
+export type { OpenSandboxSdkErrorContext, OpenSandboxUploadFaultKind } from "./opensandbox-sdk-client.js";

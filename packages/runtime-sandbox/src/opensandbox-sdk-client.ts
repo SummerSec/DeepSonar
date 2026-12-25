@@ -61,6 +61,47 @@ function ptyHeaders(connection: OpenSandboxConnection, extra?: Record<string, st
   return headers;
 }
 
+export type OpenSandboxSdkErrorContext = "create" | "connect" | "destroy" | "list";
+
+const REDIRECT_TIMEOUT_RE = /Redirect chain timed out(?:\s*\(overallTimeoutMs=([^)\s]+)\))?/i;
+const OVERALL_TIMEOUT_MS_RE = /\boverallTimeoutMs=(\d+)\b/i;
+
+/**
+ * 上游 @alibaba-group/opensandbox 把所有 fetch 请求包在 overallTimeoutMs 定时器里，
+ * 即使 0 次重定向，超时仍固定抛出 "Redirect chain timed out (overallTimeoutMs=...)"。
+ * 这里仅改写为明确「结果未确认」的超时提示，不推断未创建、可重试或可删除；
+ * 保留 timed out、overallTimeoutMs=... 与原始 cause，且不泄露请求 URL 或凭据头。
+ */
+export function normalizeOpenSandboxSdkError(
+  error: unknown,
+  context: OpenSandboxSdkErrorContext = "create",
+): unknown {
+  const rawMessage = error instanceof Error
+    ? error.message
+    : typeof error === "string"
+      ? error
+      : error && typeof error === "object" && "message" in error
+        ? String((error as { message?: unknown }).message ?? "")
+        : "";
+  const match = REDIRECT_TIMEOUT_RE.exec(rawMessage);
+  const overallMatch = OVERALL_TIMEOUT_MS_RE.exec(rawMessage);
+  if (!match && !overallMatch) return error;
+  const rawMs = match?.[1] ?? overallMatch?.[1] ?? "";
+  const timeoutMs = /^\d+$/.test(rawMs) ? rawMs : "unknown";
+  const message = context === "create"
+    ? `OpenSandbox create request timed out (overallTimeoutMs=${timeoutMs}); outcome is unconfirmed (do not assume sandbox was not created or is safe to retry/delete). Check whether OpenSandbox is synchronously pulling an uncached image (server/execd/egress), blocked on Docker, or experiencing a redirect timeout.`
+    : `OpenSandbox ${context} request timed out (overallTimeoutMs=${timeoutMs}); outcome is unconfirmed. Check OpenSandbox server responsiveness or redirect timeout.`;
+  const normalized = new Error(message, { cause: error });
+  if (error && typeof error === "object") {
+    const source = error as { name?: unknown; code?: unknown; statusCode?: unknown; error?: unknown };
+    if (typeof source.name === "string" && source.name) normalized.name = source.name;
+    if ("code" in source) Object.assign(normalized, { code: source.code });
+    if ("statusCode" in source) Object.assign(normalized, { statusCode: source.statusCode });
+    if ("error" in source) Object.assign(normalized, { error: source.error });
+  }
+  return normalized;
+}
+
 export function isOpenSandboxGoneError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const status = "statusCode" in error ? Number((error as { statusCode?: number }).statusCode) : 0;
@@ -278,22 +319,27 @@ export function createSdkOpenSandboxClient(connection: OpenSandboxConnection): O
   const config = connectionConfig(connection);
   return {
     async create(input: OpenSandboxCreateInput) {
-      const sandbox = await Sandbox.create({
-        connectionConfig: config,
-        image: input.image,
-        env: input.env,
-        metadata: input.metadata,
-        resource: input.resource,
-        timeoutSeconds: input.timeoutSeconds ?? null,
-        networkPolicy: input.networkPolicy,
-        volumes: input.volumes,
-        ...(input.platform ? { platform: input.platform } : {}),
-        // Forward caller extensions only. Isolation is a Kubernetes create
-        // request; forcing it here would grant CAP_SYS_ADMIN on Docker too.
-        ...(input.extensions ? { extensions: input.extensions } : {}),
-        skipHealthCheck: false,
-        readyTimeoutSeconds: input.readyTimeoutSeconds ?? DEFAULT_OPENSANDBOX_READY_TIMEOUT_SECONDS,
-      });
+      let sandbox: Sandbox;
+      try {
+        sandbox = await Sandbox.create({
+          connectionConfig: config,
+          image: input.image,
+          env: input.env,
+          metadata: input.metadata,
+          resource: input.resource,
+          timeoutSeconds: input.timeoutSeconds ?? null,
+          networkPolicy: input.networkPolicy,
+          volumes: input.volumes,
+          ...(input.platform ? { platform: input.platform } : {}),
+          // Forward caller extensions only. Isolation is a Kubernetes create
+          // request; forcing it here would grant CAP_SYS_ADMIN on Docker too.
+          ...(input.extensions ? { extensions: input.extensions } : {}),
+          skipHealthCheck: false,
+          readyTimeoutSeconds: input.readyTimeoutSeconds ?? DEFAULT_OPENSANDBOX_READY_TIMEOUT_SECONDS,
+        });
+      } catch (error) {
+        throw normalizeOpenSandboxSdkError(error, "create");
+      }
       if (input.signal?.aborted) {
         await sandbox.kill().catch(() => undefined);
         await sandbox.close().catch(() => undefined);
@@ -313,7 +359,7 @@ export function createSdkOpenSandboxClient(connection: OpenSandboxConnection): O
       try {
         await manager.killSandbox(id);
       } catch (error) {
-        if (!isOpenSandboxGoneError(error)) throw error;
+        if (!isOpenSandboxGoneError(error)) throw normalizeOpenSandboxSdkError(error, "destroy");
       } finally {
         await manager.close().catch(() => undefined);
       }
@@ -342,6 +388,8 @@ export function createSdkOpenSandboxClient(connection: OpenSandboxConnection): O
           attemptId: item.metadata?.[OPENSANDBOX_ATTEMPT_META] ?? "",
           state: item.status.state,
         }));
+      } catch (error) {
+        throw normalizeOpenSandboxSdkError(error, "list");
       } finally {
         await manager.close().catch(() => undefined);
       }

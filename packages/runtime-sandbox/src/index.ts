@@ -158,6 +158,8 @@ export interface SandboxRunner {
   listResources(filter?: { jobId?: string; attemptId?: string }): Promise<RuntimeResource[]>;
   /** #1309: host-scoped lookup for one create attempt; `null` when the create host is unknown. */
   listOnCreateHost?(filter: { jobId: string; attemptId: string }): Promise<RuntimeResource[] | null>;
+  /** #1838: persist a verified late-orphan sandbox lease back to the original create host. */
+  recordAdoptedLease?(input: { sandboxId: string; jobId: string; attemptId: string }): Promise<boolean>;
   destroyResource(resource: RuntimeResource): Promise<void>;
 }
 
@@ -247,9 +249,10 @@ export {
   classifyOpenSandboxUploadFault,
   isOpenSandboxUploadFailureMessage,
   isTransientOpenSandboxUploadError,
+  normalizeOpenSandboxSdkError,
   writeFilesWithRetry,
 } from "./opensandbox-sdk-client.js";
-export type { OpenSandboxUploadFaultKind } from "./opensandbox-sdk-client.js";
+export type { OpenSandboxSdkErrorContext, OpenSandboxUploadFaultKind } from "./opensandbox-sdk-client.js";
 
 export type {
   GatewayHostsInjectResult,
