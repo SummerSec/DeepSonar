@@ -541,7 +541,8 @@ export function SharedAssetDetailDrawer({
             </div>
           ) : !details ? (
             readError?.action === "refresh" ? <button type="button" className="ds-chip-btn" onClick={() => { onClose(); onRefresh(); }}>刷新目录</button>
-              : readError?.action === "retry" && <button type="button" className="ds-chip-btn" onClick={() => setRetry(n => n + 1)}>重新查阅</button>
+              : readError?.action === "retry" && <button type="button" className="ds-chip-btn"
+                onClick={() => { heading.current?.focus({ preventScroll: true }); setRetry(n => n + 1); }}>重新查阅</button>
           ) : mode === "file" || deleting || mode === "classification" ? null : editing ? (
             <div className="space-y-3">
               <label className="ds-field">

@@ -345,6 +345,25 @@ function directoryPage(ids: string[], offset: number, revision: string) {
   };
 }
 
+test("详情加载失败后重新查阅，焦点留在抽屉内，按 Esc 回到原文件", async t => {
+  const { root, dom, document, click } = await setup(t);
+  const page = directoryPage(["插画"], 0, "a");
+  t.mock.method(api, "findingSharedAssets", async () => page);
+  const read = t.mock.method(api, "sharedAssetDetails", async () => page.items[0]);
+  read.mock.mockImplementationOnce(async () => { throw new AssetReadError("暂时无法复查。", "retry"); });
+  await showCatalog(root);
+  const row = document.querySelector<HTMLButtonElement>("[data-asset-id]")!;
+  await act(async () => { row.focus(); row.click(); });
+  await click("重新查阅");
+  assert.match(document.querySelector('[role="dialog"]')!.textContent!, /文件分类/);
+  assert.ok(document.activeElement === document.querySelector('[role="dialog"] h3'));
+  await act(async () => {
+    document.activeElement!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  });
+  assert.ok(!document.querySelector('[role="dialog"]'));
+  assert.equal(document.activeElement, row);
+});
+
 for (const [action, status] of [["详情", 401], ["预览", 403], ["行内下载", 403], ["抽屉下载", 403], ["刷新正文", 403]] as const) {
   test(`${action}确认不能读取时清空旧目录，不再显示文件名、摘要、正文或数量`, async t => {
     const { root, document, click } = await setup(t);
