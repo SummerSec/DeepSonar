@@ -90,6 +90,19 @@ export function projectVulnologyAuditForPrompt(raw: unknown): Record<string, unk
         .slice(0, PROMPT_MAX_FAILED_GATES)
     : [];
   const optBool = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
+  const rawOverride = asJsonRecordOrNull(rec.override);
+  const override =
+    rawOverride &&
+    typeof rawOverride.overridden_at === "string" &&
+    (rawOverride.recorded === true ||
+      (typeof rawOverride.actor_id === "string" && typeof rawOverride.reason === "string"))
+      ? {
+          recorded: true,
+          overridden_at: boundedText(rawOverride.overridden_at, 64),
+          subject_revision: boundedText(rawOverride.subject_revision, 200),
+          prior_status: boundedText(rawOverride.prior_status, 64),
+        }
+      : null;
   return {
     status,
     mode: rec.mode === "enforce" ? "enforce" : "advisory",
@@ -99,6 +112,7 @@ export function projectVulnologyAuditForPrompt(raw: unknown): Record<string, unk
     artifact_anchored: optBool(rec.artifact_anchored),
     formal_verified: rec.formal_verified === true,
     blocking: rec.blocking === true,
+    would_block: rec.would_block === true,
     rule: boundedText(rec.rule, 200),
     verdict: boundedText(rec.verdict, 64),
     request_source: boundedText(rec.request_source, 64),
@@ -108,6 +122,31 @@ export function projectVulnologyAuditForPrompt(raw: unknown): Record<string, unk
     verified_sources: verifiedSources,
     reason: boundedText(rec.reason, PROMPT_MAX_TEXT_CHARS),
     correction_hint: boundedText(rec.correction_hint, PROMPT_MAX_TEXT_CHARS),
+    ...(override ? { override } : {}),
+  };
+}
+
+/** 仅向 Verify 模型 Prompt 投影平台确定性复现器（platform_verifier）产出的客观白名单字段，绝不透传 Maker 自述。 */
+export function projectDeterministicVerificationForPrompt(raw: unknown): Record<string, unknown> | undefined {
+  const rec = asJsonRecordOrNull(raw);
+  if (!rec || rec.verifier !== "platform_verifier") return undefined;
+  return {
+    v: typeof rec.v === "number" ? rec.v : 1,
+    verifier: "platform_verifier",
+    oracle_kind: boundedText(rec.oracle_kind, 64),
+    runtime_image_key: boundedText(rec.runtime_image_key, 120),
+    spec_sha256: boundedText(rec.spec_sha256, 64),
+    attack_exit_code: typeof rec.attack_exit_code === "number" ? rec.attack_exit_code : null,
+    control_exit_code: typeof rec.control_exit_code === "number" ? rec.control_exit_code : null,
+    attack_sha256: boundedText(rec.attack_sha256, 64),
+    control_sha256: boundedText(rec.control_sha256, 64),
+    differential_digest: boundedText(rec.differential_digest, 64),
+    control_baseline_verified: rec.control_baseline_verified === true,
+    authorization_verified: rec.authorization_verified === true,
+    passed: rec.passed === true,
+    error_codes: Array.isArray(rec.error_codes)
+      ? rec.error_codes.map((c) => boundedText(c, 64)).filter((c): c is string => c !== null).slice(0, 16)
+      : [],
   };
 }
 
@@ -135,6 +174,9 @@ export function projectVerifyEvidenceForPrompt(evidence: EvidenceSnapshot): Reco
       attempted_refutation: row.attempted_refutation,
       environment: row.environment,
       ...(submittedVulnology ? { vulnology: submittedVulnology } : {}),
+      ...(row.source_role === "platform_verifier" && row.deterministic_verification && typeof row.deterministic_verification === "object" && !Array.isArray(row.deterministic_verification)
+        ? { deterministic_verification: projectDeterministicVerificationForPrompt(row.deterministic_verification) }
+        : {}),
     };
   };
   const auditProjection = projectVulnologyAuditForPrompt(evidence.vulnology);

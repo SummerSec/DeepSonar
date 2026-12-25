@@ -15,7 +15,7 @@ import { inspectGatewayRequestBudget } from "../../gateway-request-policy.js";
 import { readHistoricalRequestBudget } from "../../gateway-request-budget.js";
 import { readAcknowledgedHumanAttachments } from "./human-continuation-inbox.js";
 import { reserveHistoricalPlanContinuation } from "../plan-protocol/historical-continuation.js";
-import { recordJobSharedAssets } from "../shared-assets/index.js";
+import { recordSnapshotSharedAssets } from "../shared-assets/index.js";
 import type { AgentRuntimeSnapshot } from "../role-runtime-snapshot/index.js";
 import { canvasExecutionIsPaused } from "../../task-execution-control.js";
 
@@ -118,7 +118,7 @@ export async function createHistoricalContinuation(sourceId: string, input: z.in
       VALUES(${targetId},${source.project_id},${source.canvas_id},${source.parent_job_id},${source.finding_id},${source.type},
         'pending',${source.priority},${db.json(source.payload_json)},${db.json(source.agent_snapshot_json)},
         ${source.timeout_sec},${source.followup_depth},${rootId})`;
-    await recordJobSharedAssets(db, targetId, (source.agent_snapshot_json as AgentRuntimeSnapshot).shared_assets ?? []);
+    await recordSnapshotSharedAssets(db, targetId, source.agent_snapshot_json as AgentRuntimeSnapshot);
     await db`INSERT INTO canvas_nodes(id,canvas_id,job_id,node_type,title,status,body_json)
       VALUES(${nodeId},${source.canvas_id},${targetId},'job','历史断点续做','pending',${db.json({ source_job_id: sourceId })})`;
     // The historical message keeps its target and delivery record. The new inbox gets an explicit receiver.

@@ -30,13 +30,17 @@ import {
 } from "../../dashboard-overview";
 import type { TaskAction } from "../../task-workbench/types";
 import { EmptyState, STATUS_LABEL, relativeTime } from "../../ui";
-import { toInspectedFinding, type DashboardInspectedItem, type InspectedFinding } from "./DashboardSignalDrawer";
+import { toInspectedFinding, type DashboardInspectedItem } from "./DashboardSignalDrawer";
+import {
+  buildRankedFindings,
+  filterFindingsBySlice,
+  resolveFindingSeverityBadge,
+  resolveFindingVerifyBadge,
+  resolveSelectedFindingSliceTotal,
+  type DashboardSliceFilter,
+} from "./dashboard-finding-slice";
 
-export interface DashboardSliceFilter {
-  group: "severity" | "findings" | "jobs" | "role";
-  key: string;
-  label: string;
-}
+export type { DashboardSliceFilter };
 
 export interface UnifiedProjectRow {
   id: string;
@@ -51,23 +55,6 @@ export interface UnifiedProjectRow {
 const DEFAULT_FOCUS_VISIBLE = 6;
 const FAILURE_STATUSES = new Set(["failed", "timeout", "orphan"]);
 const ACTIVE_STATUSES = new Set(["pending", "claimed", "provisioning", "running", "waiting_human"]);
-const SEVERITY_RANK: Record<string, number> = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
-
-const SEVERITY_META: Record<string, { label: string; tone: "down" | "high" | "warn" | "neutral" }> = {
-  critical: { label: "严重", tone: "down" },
-  high: { label: "高危", tone: "high" },
-  medium: { label: "中危", tone: "warn" },
-  low: { label: "低危", tone: "neutral" },
-  info: { label: "信息", tone: "neutral" },
-};
-
-const VERIFY_META: Record<string, { label: string; tone: "live" | "accent" | "warn" | "neutral" }> = {
-  confirmed: { label: "已确认", tone: "live" },
-  verifying: { label: "验证中", tone: "accent" },
-  pending: { label: "待验证", tone: "neutral" },
-  needs_human: { label: "待人工", tone: "warn" },
-  false_positive: { label: "已排除", tone: "neutral" },
-};
 
 const ACTION_KIND_META: Record<
   TaskAction["kind"],
@@ -220,35 +207,20 @@ export function DashboardKeySignals({
   );
 
   // 合并服务端 open_high_risk 与当前发现列表，保证高危/待人工/已确认关键发现全部可下钻检视。
-  const rankedFindings = useMemo<InspectedFinding[]>(() => {
-    const map = new Map<string, InspectedFinding>();
-    for (const item of ops?.findings.open_high_risk.items ?? []) {
-      map.set(item.id, toInspectedFinding(item, findingById.get(item.id)));
-    }
-    for (const item of findings) {
-      if (!map.has(item.id)) map.set(item.id, toInspectedFinding(item, item));
-    }
-    const list = Array.from(map.values());
-    list.sort((a, b) => {
-      const sevDiff = (SEVERITY_RANK[(b.severity ?? "").toLowerCase()] ?? -1) - (SEVERITY_RANK[(a.severity ?? "").toLowerCase()] ?? -1);
-      if (sevDiff !== 0) return sevDiff;
-      const aNeeds = a.verify_status === "needs_human" ? 2 : a.verify_status === "confirmed" ? 1 : 0;
-      const bNeeds = b.verify_status === "needs_human" ? 2 : b.verify_status === "confirmed" ? 1 : 0;
-      if (bNeeds !== aNeeds) return bNeeds - aNeeds;
-      return b.created_at.localeCompare(a.created_at);
-    });
-    return list;
-  }, [findingById, findings, ops?.findings.open_high_risk.items]);
-
-  const visibleFindings = useMemo(() => {
-    if (sliceFilter?.group === "severity") {
-      return rankedFindings.filter((item) => (item.severity ?? "unclassified").toLowerCase() === sliceFilter.key.toLowerCase());
-    }
-    if (sliceFilter?.group === "findings") {
-      return rankedFindings.filter((item) => item.verify_status === sliceFilter.key);
-    }
-    return rankedFindings;
-  }, [rankedFindings, sliceFilter]);
+  const rankedFindings = useMemo(
+    () => buildRankedFindings(ops?.findings.open_high_risk.items ?? [], findings, findingById),
+    [findingById, findings, ops?.findings.open_high_risk.items],
+  );
+  const visibleFindings = useMemo(
+    () => filterFindingsBySlice(rankedFindings, sliceFilter),
+    [rankedFindings, sliceFilter],
+  );
+  const selectedFindingSliceTotal = useMemo(
+    () => resolveSelectedFindingSliceTotal(ops, sliceFilter),
+    [ops, sliceFilter],
+  );
+  const hasOutsideWindowFindings =
+    selectedFindingSliceTotal !== null && selectedFindingSliceTotal > visibleFindings.length;
 
   const notableJobs = useMemo(() => {
     const filtered = sliceFilter?.group === "jobs"
@@ -542,6 +514,14 @@ export function DashboardKeySignals({
               <PanelLink to="/findings">全部发现</PanelLink>
             </div>
           )}
+          {hasOutsideWindowFindings && visibleFindings.length > 0 && (
+            <div className="ds-sb-alert-bar is-warn" role="status">
+              <span className="font-mono text-[12px]">
+                已加载 {visibleFindings.length} / {selectedFindingSliceTotal} 条（仅筛选最近已加载窗口）
+              </span>
+              <PanelLink to="/findings">全部发现</PanelLink>
+            </div>
+          )}
           {stableFindings.ordered.length > 0 ? (
             <ul
               className="ds-sb-qlist"
@@ -549,8 +529,8 @@ export function DashboardKeySignals({
               onPointerLeave={stableFindings.onLeave}
             >
               {stableFindings.ordered.slice(0, 12).map((finding) => {
-                const sev = SEVERITY_META[(finding.severity ?? "").toLowerCase()] ?? { label: finding.severity ?? "未分级", tone: "neutral" as const };
-                const ver = VERIFY_META[finding.verify_status] ?? { label: finding.verify_status, tone: "neutral" as const };
+                const sev = resolveFindingSeverityBadge(finding.severity);
+                const ver = resolveFindingVerifyBadge(finding.verify_status);
                 const directHref = finding.canvas_id
                   ? `/projects/${finding.project_id}/tasks/${finding.canvas_id}`
                   : `/projects/${finding.project_id}/findings`;
@@ -603,8 +583,20 @@ export function DashboardKeySignals({
             </ul>
           ) : (
             <EmptyState
-              title={sliceFilter ? "当前筛选下 0 条发现" : "暂无高危未闭环发现"}
-              hint={sliceFilter ? "清除筛选后显示全部发现。" : "任务产出高危发现后会按严重度排在此处。"}
+              title={
+                hasOutsideWindowFindings
+                  ? `已加载 0 / ${selectedFindingSliceTotal} 条发现`
+                  : sliceFilter
+                    ? "当前筛选下 0 条发现"
+                    : "暂无高危未闭环发现"
+              }
+              hint={
+                hasOutsideWindowFindings
+                  ? "仪表盘仅加载最近 500 条发现，该分类记录位于当前窗口外；可前往「发现」页查看全部，或清除筛选。"
+                  : sliceFilter
+                    ? "清除筛选后显示全部发现。"
+                    : "任务产出高危发现后会按严重度排在此处。"
+              }
             />
           )}
       </SignalTabPanel>

@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { registerHooks } from "node:module";
 import { act, createElement } from "react";
+import { normalizeTaskContract } from "@deepsonar/shared-types";
 import { JSDOM } from "jsdom";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import {
   api,
+  TaskReportUnavailableError,
+  type CanvasSummary,
   type CanvasFactsSummary,
   type FactSummary,
   type FindingSummary,
@@ -14,6 +17,8 @@ import {
   type TaskReport,
 } from "../api";
 import { AuthProvider, RequireAuth } from "../auth";
+import { goalAutopilotApi } from "../components/goal-autopilot/goal-autopilot-api";
+import { projectKnowledgeApi } from "../ProjectKnowledgeApi";
 import { ConfirmDialogProvider } from "../components/ConfirmDialog";
 
 interface PageFixture {
@@ -22,6 +27,8 @@ interface PageFixture {
   targetJson?: Record<string, unknown>;
   report?: TaskReport | null;
   initialUrl?: string;
+  canvasById?: (id: string) => CanvasSummary & { project_id: string };
+  responses?: Partial<Record<keyof typeof api, (...args: never[]) => Promise<unknown>>>;
   factsSummaryError?: string | null;
   findingsSummaryError?: string | null;
   onFactsSummary?: (canvasId: string) => Promise<CanvasFactsSummary>;
@@ -152,13 +159,13 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
           format: "module",
           source: `
             import { useEffect } from "react";
-            export function CanvasView({ onData }) {
+            export function CanvasView({ canvasId, onData }) {
               useEffect(() => {
                 let alive = true;
                 Promise.resolve().then(() => {
                   if (!alive) return;
                   onData?.({
-                    canvas: {
+                    canvas: globalThis.__TEST_OVERVIEW_CANVAS__?.(canvasId) ?? {
                       id: "task-a",
                       title: "总览回归测试任务",
                       project_id: "project-a",
@@ -166,13 +173,13 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
                       created_at: "2026-01-01T00:00:00Z",
                       target_json: globalThis.__TEST_CANVAS_TARGET_JSON__(),
                     },
-                    canvas_id: "task-a",
+                    canvas_id: canvasId,
                     nodes: [],
                     edges: [],
                   });
                 });
                 return () => { alive = false; };
-              }, [onData]);
+              }, [canvasId, onData]);
               return null;
             }
           `,
@@ -193,6 +200,7 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
   });
   dom.window.Element.prototype.scrollIntoView = () => {};
   const replacements = {
+    __TEST_OVERVIEW_CANVAS__: fixture.canvasById,
     window: dom.window,
     document: dom.window.document,
     HTMLElement: dom.window.HTMLElement,
@@ -213,6 +221,7 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
 
   const { createRoot } = await import("react-dom/client");
   const { TaskCanvasPage } = await import("../pages/TaskCanvasPage");
+  const { TasksPage } = await import("../pages/TasksPage");
   const original = { ...api };
 
   Object.assign(api, {
@@ -310,11 +319,16 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
     projectReports: async () => ({
       tasks: fixture.report ? [{ canvas_id: "task-a", task_reports: [fixture.report] }] : [],
     }),
+    ...fixture.responses,
   });
 
   const root = createRoot(dom.window.document.getElementById("root")!);
   const router = createMemoryRouter(
     [
+      {
+        path: "/projects/:projectId/tasks",
+        element: createElement(AuthProvider, null, createElement(ConfirmDialogProvider, null, createElement(TasksPage))),
+      },
       {
         path: "/projects/:projectId/tasks/:canvasId",
         element: createElement(
@@ -457,6 +471,224 @@ test("#1359 51 条事实（第 51 条待人工 + 前页有冲突）：总览初�
     assert.equal(statValue(findStatCard(doc, "待人工")), "0", "第 51 条变为 verified 后，下一轮聚合刷新必须更新卡片为 0");
     assert.equal(statValue(findStatCard(doc, "冲突")), "1", "冲突统计仍保持任务级准确值");
   } finally {
+    await env.cleanup();
+  }
+});
+
+// #1824 只读取预置快照。订单页是样本，/projects/... 是查看该样本的控制台入口。
+test("#1824 web-orders 1.0.0 的列表、工作台和报告按项目呈现同一批任务", async (context) => {
+  const orders = "18240000-0000-4000-8000-000000000001";
+  const stock = "18240000-0000-4000-8000-000000000002";
+  const version = "1.0.0";
+  const created = "2026-12-20T10:00:00Z";
+  const ended = "2026-12-20T10:05:00Z";
+  const projects = [{ id: orders, name: "web-orders" }, { id: stock, name: "web-stock" }];
+  const page = new JSDOM('<main><h1>月度订单</h1><p>待发货 2 单</p></main>');
+  const businessText = page.window.document.querySelector("p")!.textContent;
+  page.window.close();
+  const scenarios = [
+    { key: "report", status: "succeeded" },
+    { key: "pause-resume", status: "pending" },
+    { key: "waiting-human", status: "waiting_human" },
+    { key: "cancelled", status: "cancelled" },
+    { key: "service-recovered", status: "failed" },
+    { key: "no-contract", status: "succeeded" },
+  ] as const;
+  type Scenario = typeof scenarios[number];
+  function record(key: Scenario["key"], index: number, status: Scenario["status"], project = projects[0]) {
+    const id = `18241000-0000-4000-8000-00000000000${index}`;
+    const done = status === "succeeded";
+    const recovered = key === "service-recovered" && done;
+    const finished = recovered ? "2026-12-20T10:07:00Z" : ended;
+    const active = status === "waiting_human" || status === "pending";
+    const title = `${project.name} ${version} · ${key}`;
+    const jobId = `18242000-0000-4000-8000-0000000000${recovered ? 1 : 0}${index}`;
+    const terminal = {
+      last_terminal_job_id: active ? null : jobId,
+      last_terminal_job_status: active ? null : status,
+    };
+    const canvas: CanvasSummary & { project_id: string } = {
+      ...terminal,
+      id, title, project_id: project.id, status: "active", archived_at: null, created_at: created,
+      target_json: {
+        content: title, target_environment: { software: project.name, version },
+        execution_control: { paused: status === "pending" },
+        ...(key === "no-contract" ? {} : { task_contract: normalizeTaskContract({
+          schema_version: 1, template_id: "engineering", template_version: 1, objective: "汇总本地示例页",
+          targets: [project.name], scope: [project.name], acceptance: ["保留原始数量"], evidence: ["页面正文"],
+          stop_conditions: ["完成汇总"], required_actions: ["read"], allowed_actions: ["read"],
+        }) }),
+      },
+      started_at: status === "pending" ? null : created, ended_at: active ? null : finished,
+      active_count: Number(active), job_count: recovered ? 2 : 1,
+      execution_state: status === "pending" ? "paused" : "running", execution_active_count: Number(status === "waiting_human"),
+      pending_count: Number(status === "pending"), has_running_job: false,
+      root_status: done ? "succeeded" : "active", report_status: done ? "succeeded" : null,
+      last_job_id: jobId, last_job_status: status, last_job_priority: 1, last_job_at: recovered ? "2026-12-20T10:06:00Z" : created,
+      finding_count: 0, confirmed_count: 0,
+    };
+    const report: TaskReport | null = done ? {
+      id: `report-${index}`, project_id: project.id, canvas_id: id, status: "succeeded", version: 1,
+      report_job_id: null, input_uri: "sample/input", input_sha256: "a".repeat(64), summary_json: { generated_at: finished },
+      markdown_uri: "sample/report", markdown_sha256: "b".repeat(64), sarif_uri: null, sarif_sha256: null,
+      error: null, created_at: finished, updated_at: finished,
+    } : null;
+    const markdown = project.id === stock ? "# 对照库存\n\n库存 18 件"
+      : `# 月度订单\n\n${businessText}\n\n${key === "no-contract" ? "未提供验收契约，目标未评估。" : "订单数据已汇总。"}`;
+    return { canvas, report, markdown };
+  }
+  const rows = scenarios.map(({ key, status }, i) => record(key, i + 1, status));
+  rows.push(record("report", 7, "succeeded", projects[1]));
+  const byId = (id: string) => {
+    const row = rows.find(item => item.canvas.id === id);
+    assert.ok(row, `样本中没有任务 ${id}`);
+    return row;
+  };
+  const network = context.mock.method(globalThis, "fetch", async () => { throw new Error("只允许预置的本地响应"); });
+  context.mock.method(projectKnowledgeApi, "listCanvas", async () => ({ items: [], next_offset: null }));
+  context.mock.method(goalAutopilotApi, "get", async (project_id: string) => ({
+    project_id, ui_mode: "unset", current_round: null, in_flight_decision_job: null,
+    waiting_human_tasks: [], latest_decision: null, decisions: [], past_rounds: [],
+    slots: { project_limit: 2, occupied_slots: 0, free_slots: 2 },
+    platform_blocker: { active: false, cause_code: null, cause_label: null, detail: null },
+  }));
+  const list = (projectId: string) => `/projects/${projectId}/tasks`;
+  const reads: string[] = [];
+  const env = await mountTaskCanvasPage(context, {
+    initialUrl: list(stock), findings: [], facts: [], canvasById: id => byId(id).canvas,
+    responses: {
+      projects: async () => projects.map(p => ({ ...p, description: "本地只读样本", status: "active" })),
+      dashboardUsage: async () => null,
+      canvases: async (projectId: string) => rows.map(row => row.canvas).filter(c => c.project_id === projectId),
+      authMe: async () => ({ auth_required: false, authenticated: true, actor: null, user: null }),
+      jobsPage: async ({ canvas_id }: { canvas_id: string }) => {
+        const c = byId(canvas_id).canvas;
+        const job = {
+          id: c.last_job_id, project_id: c.project_id, canvas_id, type: "analyze", status: c.last_job_status,
+          created_at: c.last_job_at, payload_json: {}, agent_snapshot_json: {},
+          error: c.last_job_status === "failed" ? "示例服务暂不可用" : null,
+        };
+        const items = c.job_count === 2
+          ? [job, { ...job, id: "18242000-0000-4000-8000-000000000005", status: "failed", created_at: created, error: "示例服务暂不可用" }]
+          : [job];
+        return { items, after: null, has_more: false, next_cursor: null };
+      },
+      projectReports: async (projectId: string, { canvas_id }: { canvas_id: string }) => {
+        const { report } = byId(canvas_id);
+        return { tasks: report?.project_id === projectId ? [{ canvas_id, task_reports: [report], finding_reports: [] }] : [] };
+      },
+      canvasReport: async () => { throw new TaskReportUnavailableError({
+        reason: "root_not_ready", root_status: "active", min_verify_severity: null, blockers: [], blocking_findings: [],
+      }); },
+      reportCitations: async () => ({ recorded: true, items: [] }),
+      reportMarkdown: async (id: string) => {
+        reads.push(id);
+        return rows.find(row => row.report?.id === id)!.markdown;
+      },
+    },
+  });
+  const doc = env.dom.window.document;
+  const visit = async (url: string) => {
+    await act(async () => { await env.router.navigate(url); });
+    await env.flush();
+  };
+  const stats = () => [...doc.querySelectorAll('[aria-label="任务列表统计"] strong')].map(node => node.textContent);
+  const hasButton = (root: Element, text: string) => [...root.querySelectorAll("button")]
+    .some(button => !button.disabled && button.textContent?.trim() === text);
+  const check = async (index: number, execution: string | null, recent: string, delivered: boolean) => {
+    const { canvas } = rows[index];
+    const url = `${list(orders)}/${canvas.id}`;
+    await visit(list(orders));
+    const card = doc.querySelector(`article a[href="${url}"]`)?.closest("article");
+    assert.ok(card, canvas.title);
+    assert.ok(card.textContent.includes(canvas.title), canvas.title);
+    // 最近一次失败可直接显示在任务主状态，也可由最近运行标识。
+    if (recent === "失败") assert.match(card.textContent, /运行失败|最近运行 · 失败/);
+    else assert.ok(card.textContent.includes(`最近运行 · ${recent}`), card.textContent);
+    assert.equal(hasButton(card, "取消"), canvas.active_count > 0);
+    const action = canvas.execution_state === "paused" ? "开始" : "暂停";
+    assert.ok(hasButton(card, action));
+    await visit(url);
+    const header = doc.querySelector(".task-workbench-header");
+    assert.ok(header);
+    assert.ok(header.textContent?.includes(canvas.title));
+    const chips = [...header.querySelectorAll('[aria-label="任务核心状态"] .ds-sem-chip')].map(node => node.textContent);
+    const status = chips[0]?.replace(/^执行/, "").trim();
+    assert.ok(status && [...card.querySelectorAll("span")].some(node => node.textContent === status), status);
+    if (execution) assert.equal(status, execution);
+    else assert.notEqual(status, "已完成", "取消或中断不得当成交付，主状态文案另见 #1821");
+    assert.ok(chips.includes(delivered ? "交付已交付" : "交付未生成"), String(chips));
+    assert.ok(hasButton(header, action));
+    if (recent === "待人工") assert.doesNotMatch(doc.body.textContent ?? "", /已受理人工请求/, "仅有等待状态不能推定已受理");
+    await visit(url + "?tab=jobs");
+    const runs = [...doc.querySelectorAll("table tbody tr td:first-child .status-badge")].map(badge => badge.textContent.trim());
+    const recovery = scenarios[index].key === "service-recovered";
+    assert.deepEqual(runs, recovery && delivered ? [recent, "失败"] : [recent]);
+    if (recovery) assert.match(doc.querySelector("table tbody")?.textContent ?? "", /示例服务暂不可用/);
+    const previous = reads.length;
+    await visit(url + "?tab=report");
+    const text = doc.body.textContent ?? "";
+    assert.doesNotMatch(text, /库存 18 件|web-stock/);
+    assert.deepEqual(reads.slice(previous), delivered ? [`report-${index + 1}`] : []);
+    if (!delivered) {
+      assert.match(text, /任务报告尚未生成/);
+      assert.doesNotMatch(text, /待发货 2 单/);
+    } else {
+      assert.match(text, /任务报告 v1/);
+      assert.equal(text.match(/待发货 2 单/g)?.length, 1);
+      if (scenarios[index].key === "no-contract") {
+        assert.match(text, /未提供验收契约，目标未评估/);
+        assert.doesNotMatch(text, /目标已达成|验收通过/);
+      } else {
+        assert.match(text, /订单数据已汇总/);
+      }
+    }
+  };
+  let passed = 0;
+  let stockPassed = 0;
+  try {
+    await context.test("web-stock 1.0.0 · 对照项目单独计数，切回订单项目不保留库存记录", async () => {
+      assert.deepEqual(stats(), ["1", "0", "0", "0"]);
+      assert.match(doc.body.textContent ?? "", /web-stock/);
+      await visit(`${list(stock)}/${rows[6].canvas.id}?tab=report`);
+      assert.match(doc.body.textContent ?? "", /库存 18 件/);
+      await visit(list(orders));
+      assert.deepEqual(stats(), ["6", "1", "0", "0"]);
+      assert.doesNotMatch(doc.body.textContent ?? "", /web-stock|库存 18 件/);
+      stockPassed++;
+    });
+    for (const [i, { key }] of scenarios.entries()) {
+      await context.test(`web-orders ${version} · ${key}`, async () => {
+        if (key === "pause-resume") {
+          await check(i, "已暂停", "等待中", false);
+          rows[i].canvas.execution_state = "running";
+          rows[i].canvas.target_json.execution_control = { paused: false };
+          await check(i, "进行中", "等待中", false);
+        } else if (key === "waiting-human") {
+          await check(i, "进行中", "待人工", false);
+        } else if (key === "cancelled") {
+          await check(i, null, "已取消", false);
+        } else if (key === "service-recovered") {
+          await check(i, null, "失败", false);
+          rows[i] = record(key, i + 1, "succeeded");
+          await check(i, "已完成", "已完成", true);
+          await check(i, "已完成", "已完成", true);
+          assert.deepEqual(reads.slice(-2), ["report-5", "report-5"]);
+        } else {
+          await check(i, "已完成", "已完成", true);
+        }
+        passed++;
+      });
+    }
+    await visit(list(orders));
+    assert.deepEqual(stats(), ["6", "2", "0", "0"], "继续排队后仍没有实际运行，重读报告不增加任务");
+    await visit(list(stock));
+    assert.deepEqual(stats(), ["1", "0", "0", "0"]);
+    assert.doesNotMatch(doc.body.textContent ?? "", /web-orders|待发货 2 单/);
+    assert.equal(network.mock.callCount(), 0, "不应向外部或未预置接口发送请求");
+  } finally {
+    context.diagnostic(`web-stock ${version} 样本 1，通过 ${stockPassed}，失败 ${1 - stockPassed}，跳过 0（无）。仅作项目隔离对照。`);
+    context.diagnostic(`web-orders ${version} 样本 ${scenarios.length}，通过 ${passed}，失败 ${scenarios.length - passed}，跳过 0（无）。真实运行质量未评估。`);
     await env.cleanup();
   }
 });

@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-23
+> 同步日期：2026-12-25
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -58,7 +58,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：系统必须支持任务启动、暂停、继续执行、重试、取消、归档和取消归档，并保留归档任务的 Canvas、Job、Evidence 与 Report 引用；`resume-session` 只能恢复仍可识别的 Job/Attempt 账本或创建受治理的新执行，不得宣称跨进程恢复 CLI/模型会话；归档不得默默物理删除历史真相。
 - **决策来源**：运维操作和审计需要可恢复的历史，取消必须传播到在途执行；跨进程 Session resume 没有当前实现证据，必须与任务级继续执行语义分开。
-- **实现状态**：部分达标；任务归档/取消归档和受限 `resume-session` 入口已实现并保留历史引用，但跨进程 CLI/模型会话恢复不是当前能力；显式硬删除端点仍需按本规范人工区分。#1002 P1-6 只为现有任务 retry 的节点引用与 Finding 候选级联外键增加完整前缀索引，不修改删除事务、外键或项目范围。#1192 的知识整理历史是任务列表的只读筛选，待处理的工作继续显示在常用列表。
+- **实现状态**：部分达标；任务归档/取消归档和受限 `resume-session` 入口已实现并保留历史引用，但跨进程 CLI/模型会话恢复不是当前能力；显式硬删除端点仍需按本规范人工区分。#1002 P1-6 只为现有任务 retry 的节点引用与 Finding 候选级联外键增加完整前缀索引，不修改删除事务、外键或项目范围。#1192 的知识整理历史是任务列表的只读筛选，待处理的工作继续显示在常用列表。#1822 的恢复说明仅显示本次执行最近可见的进展时间、调度器记录和当前权限允许的下一步。事件正文留在原视图。记录不足时标明未知，错误文本不能授权重跑。
 - **代码入口**：[项目任务路由](../../apps/scheduler/src/domains/project-task/routes.ts)、[Job 重跑集成测试](../../apps/scheduler/src/job-rerun.integration.test.ts)、[恢复集成测试](../../apps/scheduler/src/recovery-issue186.integration.test.ts)、[schema](../../database/schema.sql)。
 - **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:job-lifecycle`、`pnpm ci:integration:recovery`；人工分别验证 archive/unarchive 与 `resume-session`，并核对没有把 Session archive 当作跨进程 resume（入口，未在本任务执行）；#1002 P1-6 的节点引用/多 generation 候选级联索引前后计划与 buffer 对照、HTTP retry 回滚/成功/跨项目完整行隔离回归复用 recovery，基线重建复用 `pnpm ci:unit:migrations`，不证明现场延迟。
 
@@ -607,10 +607,10 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 ### FR-VERIFY-002 高风险 Finding 的证据配对
 
-- **规范要求**：`security.vulnerability`、`security.misconfig`、`security.secret` 的 confirmed 必须具备至少一个独立 review、一个合格 test 和空的 required missing；CTF/general 等未强制 profile 的配对缺口可作为 advisory，不得伪造为空。
-- **决策来源**：安全 profile 需要独立复核与测试，其他场景保留事实契约的灵活性。
-- **实现状态**：as-built；pair requirement 按 profile 计算，非安全 profile 保留 advisory。
-- **代码入口**：[Verify gate](../../apps/scheduler/src/verify-fact-gate.ts)、[evidence chain](../../apps/scheduler/src/verify-evidence-chain.ts)、[gate tests](../../apps/scheduler/src/verify-gate-590.test.ts)。
+- **规范要求**：`security.vulnerability`、`security.misconfig`、`security.secret` 的 confirmed 必须具备至少一个独立 review、一个合格 test、非空已实证影响（`observed_impact` / `impact_flow` 或显式 `impact_waiver`，`potential_impact` 不得单独过门）和空的 required missing；`emit_finding` 对 `security.vulnerability` 候选必须校验可定位实证引用与影响结构并在可修正错误时返回 `RepairFeedback` 同会话闭环；中危/低危具备独立合格 `job_type="platform_verifier"` 确定性复现 Fact（通过授权核验、阴性对照与观测摘要一致性且非原制作者 Job）时可免额外 LLM review 走快车道收口，高危/严重继续强制独立 `review + test` 双证；CTF/general 等未强制 profile 的配对缺口可作为 advisory，不得伪造为空。
+- **决策来源**：安全 profile 需要独立复核与实证证据防弱信号误报，中低危合格平台确定性复现可减少机械复核成本，高危/严重仍严守双证边界，其他场景保留事实契约灵活性。
+- **实现状态**：as-built；pair requirement 按 profile 计算，非安全 profile 保留 advisory；#1818 已落地 `emit_finding` 实证质量门禁、域无关 `deterministic_poc` 契约与四类预言机评估/宿主原语、`evaluateConfirmGate` `platform_verifier` 快车道及 Verify Prompt 白名单隔离（在线 OpenSandbox 自动重放调度接线待后续切片，真实模型收敛收益保持 `unknown`）。
+- **代码入口**：[Verify gate](../../apps/scheduler/src/verify-fact-gate.ts)、[Confirm gate](../../apps/scheduler/src/verify-confirm-gate.ts)、[Finding impact gate](../../apps/scheduler/src/finding-impact.ts)、[Deterministic PoC contract](../../packages/shared-types/src/deterministic-poc.ts)、[Deterministic PoC verifier](../../apps/scheduler/src/deterministic-poc-verifier.ts)、[evidence chain](../../apps/scheduler/src/verify-evidence-chain.ts)、[gate tests](../../apps/scheduler/src/verify-gate-590.test.ts)。
 - **验证证据**：`pnpm ci:unit:verify-eligibility`、`pnpm ci:integration:finding-protocol`。
 
 ### FR-VERIFY-003 used_fact_ids 解析与禁止自证
@@ -639,13 +639,13 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 - **代码入口**：[Fact-first follow-up](../../apps/scheduler/src/verify-fact-gate.ts)、[Finding state matrix](../../apps/scheduler/src/finding-state-matrix.ts)、[Verify terminal](../../apps/scheduler/src/verify-terminal.ts)。
 - **验证证据**：`pnpm ci:unit:verify-eligibility`、`pnpm ci:integration:convergence-recovery`。
 
-### FR-VERIFY-007 DeepSonar-Vulnology 形式化验证门禁与只读投影（#1553 / #1581）
+### FR-VERIFY-007 DeepSonar-Vulnology 形式化验证门禁与只读投影（#1553 / #1581 / #1809）
 
-- **规范要求**：Verify 确认主路径必须支持可选的 Lean 4 形式化验证桥接（`deepsonar-vulnology serve`），Control API `emit_fact.verification.vulnology` 与 `emit_finding.vulnology` 必须以严格有界契约校验结构化 `vulnology` 证据块（限制键数、深度、字符串与序列化字节）与安全相对路径 + SHA-256 源码锚定，非法输入返回可修正 `RepairFeedback`，不得替模型伪造布尔前提；Verify Prompt 投影不得暴露提交者原始 `evidence` 值；门禁必须拆分推导成立（`deduction_proved`）、独立 Fact 与当前修订版绑定（`independent_evidence_bound`）、源码核验（`sources_anchored`）与平台 CAS 权威冻结附件摘要匹配（`artifact_anchored`，仅按最终选定独立 Fact 的 `fact_id`、`source_job_id`、当前 `finding_id` 与当前 `subject_revision` 解析 `job_shared_asset_versions`，不跨其它复核 Job 合并，不采信提交方自报摘要 JSON），仅四项同时成立才可计为 `proved` / `formal_verified=true`，无源码锚定或缺少平台权威清单的独立推导仅记为 `deduction_only`（`formal_verified=false`），创建方自报候选、与权威清单不符的摘要或修订版失配请求不得计为 `formal_verified`；历史记录缺新字段时投影必须保留 `null` / 未知而不做推断升级；拒因必须区分可修正证据前提失败与平台验证器 `unavailable` 故障，并通过只读视图在 Web Finding 详情与报告中投影，不得改写 `verify_status` 或 `disposition`。
-- **决策来源**：以条件可靠性辅助拦截过度断言与前提缺失，同时遵守平台故障隔离原则与观察期渐进演进边界（见 #1578 / #1581 维护者裁决）。
-- **实现状态**：as-built；Control API 有界严格契约、拒绝修正反馈、Prompt 只读元数据投影与独立来源/修订版绑定门禁已落地，默认启用观察兼容模式（配置见[配置](../../apps/scheduler/src/config.ts) `config.vulnology`），`Dockerfile.scheduler` 内置多架构 glibc 二进制与最小 `LEAN_SYSROOT`；观察期真实任务拦截率与成本收益保持 `unknown`。
-- **代码入口**：[Vulnology contract](../../packages/shared-types/src/vulnology.ts)、[Verify attach evidence](../../apps/scheduler/src/verify-attach-evidence.ts)、[Vulnology client](../../apps/scheduler/src/vulnology-client.ts)、[Vulnology gate](../../apps/scheduler/src/vulnology-gate.ts)、[Vulnology report projection](../../apps/scheduler/src/vulnology-report-projection.ts)、[FindingVulnologyPanel](../../apps/web/src/FindingVulnologyPanel.tsx)、[Dockerfile.scheduler](../../deploy/Dockerfile.scheduler)。
-- **验证证据**：`pnpm ci:unit:verify-eligibility`、`pnpm ci:unit:web-facts`、`pnpm ci:unit:control-plane-platforms`、`pnpm ci:unit:docs-freshness`。
+- **规范要求**：Verify 确认主路径必须支持常驻 Lean 4 形式化验证桥接（`deepsonar-vulnology serve`）与平台侧默认自动组装（`autoRequest`），同时确保 Lean 4 外部 IPC 不在数据库行锁事务内同步阻塞且具备队列背压与超时降级；Control API `emit_fact.verification.vulnology` 与 `emit_finding.vulnology` 必须以严格有界契约校验结构化 `vulnology` 证据块（限制键数、深度、字符串与序列化字节）与安全相对路径 + SHA-256 源码锚定，非法输入返回可修正 `RepairFeedback`，不得替模型伪造布尔前提；自动组装仅可从已采纳独立 Fact 的完整结构化机理字段构造受支持 `CWE-*` 规则或构造 `finding.gate` 策略快照，不支持或字段不全必须显式落 `not_applicable` 而不得猜测补全；Verify Prompt 投影不得暴露提交者原始 `evidence` 值；门禁必须拆分推导成立（`deduction_proved`）、独立 Fact 与当前修订版绑定（`independent_evidence_bound`）、源码核验（`sources_anchored`）与平台 CAS 权威冻结附件摘要匹配（`artifact_anchored`，仅按最终选定独立 Fact 的 `fact_id`、`source_job_id`、当前 `finding_id` 与当前 `subject_revision` 解析 `job_shared_asset_versions`，不跨其它复核 Job 合并，不采信提交方自报摘要 JSON），仅四项同时成立才可计为 `proved` / `formal_verified=true`，无源码锚定或缺少平台权威清单的独立推导仅记为 `deduction_only`（`formal_verified=false`），创建方自报候选、与权威清单不符的摘要或修订版失配请求不得计为 `formal_verified`；历史记录缺新字段时投影必须保留 `null` / 未知而不做推断升级；阻断判定必须执行分级 fail-open（`unavailable`、`not_applicable`、`deduction_only` 与未显式要求请求的 `skipped_no_request` 永不阻断，仅完整性/来源冲突与锚定可信前提下的 `rejected`/`safe` 计 `would_block=true` 并在 `enforce` 或命中 `enforceProfiles` 白名单时阻断）；持 `admin` 权限的平台管理员可通过 `POST /findings/:id/vulnology/override` 填因并绑定必填 `subject_revision` 记录可审计人工复核备注并写不可变审计（普通 `findings:write` 不可调用），备注绝不清除 `blocking` 或自动绕过形式化/完整性门禁、绝不伪造 `formal_verified=true` 且不改写历史验证轮次或 `verify_status`，导出报告仅展示脱敏记录状态而不披露内部操作人标识或自由文本；拒因必须区分可修正证据前提失败与平台验证器 `unavailable` 故障，并通过只读视图在 Web Finding 详情与报告中投影，不得改写 `verify_status` 或 `disposition`。
+- **决策来源**：以条件可靠性辅助拦截过度断言与前提缺失，同时遵守平台故障隔离原则、黑盒/无源码场景不误杀与观察期渐进切硬门边界（见 #1578 / #1581 / #1809 维护者裁决）。
+- **实现状态**：as-built；Control API 有界严格契约、默认 `autoRequest` 自动组装、分级 fail-open、`enforceProfiles` 白名单、事务外预评估与观察期异步补齐、排队背压、`POST /findings/:id/vulnology/override` 管理员复核备注与审计（`admin` 权限、必填 `subject_revision`、不绕过自动门禁、导出脱敏）、`would_block`/`auto_request`/`override` 指标及 Web/Report 投影已落地，默认启用观察兼容模式（配置见[配置](../../apps/scheduler/src/config.ts) `config.vulnology`），`Dockerfile.scheduler` 内置多架构 glibc 二进制与最小 `LEAN_SYSROOT`；观察期真实任务拦截率与成本收益保持 `unknown`。
+- **代码入口**：[Vulnology contract](../../packages/shared-types/src/vulnology.ts)、[Verify attach evidence](../../apps/scheduler/src/verify-attach-evidence.ts)、[Vulnology client](../../apps/scheduler/src/vulnology-client.ts)、[Vulnology gate](../../apps/scheduler/src/vulnology-gate.ts)、[Operator verification](../../apps/scheduler/src/domains/finding-verification/operator-verification.ts)、[Vulnology report projection](../../apps/scheduler/src/vulnology-report-projection.ts)、[FindingVulnologyPanel](../../apps/web/src/FindingVulnologyPanel.tsx)、[Dockerfile.scheduler](../../deploy/Dockerfile.scheduler)。
+- **验证证据**：`pnpm ci:unit:verify-eligibility`、`pnpm ci:unit:authz`、`pnpm ci:unit:scheduler-characterization`、`pnpm ci:unit:web-facts`、`pnpm ci:unit:control-plane-platforms`、`pnpm ci:unit:docs-freshness`。
 
 ### FR-RSCH-001 Finding 语义去重
 
@@ -778,6 +778,8 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 议题 #1082 的模型用量看板按 Provider、模型与 workload 独立呈现已结算、未上报、待对账请求数，单列未确认请求最多的 8 项以覆盖零 Token 模型。现有账本权限和时间过滤沿用，聚合/Web 回归接 `pnpm ci:unit:dashboard-overview`。
 
+#1825 复用同一账本按观测时间区分本期与期前仍未确认的请求，期前只计笔数。项目读取权限只允许查看授权范围的汇总，任务明细与按画布查询还须具备任务读取权限。已结算的零用量单列，未确认部分不估算。统计不得触发重放、改写结算或改变任务完成条件。
+
 议题 #1082 的[保守最终用量确认](../MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)继续要求 Anthropic 有效累计 usage delta 和 stop，任何 Provider 的 start-only 均不确认为 settled。缺省 usage delta 不产生新证据，真实 HTTP/PG main/OM 回归接 `pnpm ci:integration:platform-api`，scanner 单测接 `pnpm ci:unit:executor-real`。
 
 - **规范要求**：真实模型请求必须经 Scheduler-owned Model Gateway/受控 proxy，Job 只持短期 token；Gateway 必须按 Job deadline、allowed_models、请求/Token 额度和脱敏规则准入，不得把长期 Provider key 注入 Sandbox。放行后保持业务请求/响应原始字节与端到端头；仅处理认证、绑定目标和必要 HTTP 边界，不隐式重试/重定向或静默改写模型/输出参数。
@@ -838,7 +840,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：Web 必须分别展示 Fact 证据信任态、Finding verify/disposition/证据链、Job Attempt/Session/工具流/人工消息/用量，并为需要权限的动作显示稳定错误；不得用一个“成功”标签合并这些状态。人工待办和回复界面须显示完整的具体动作、回复方式/选项及回复后的业务计划。L0 维持有界摘要，详细面板按需读取完整 L1 人工节点；任何节点缺少 guidance（包括历史请求和自动生成的平台等待项）时明确显示未提供，不从 reason 猜测或自动回填。Job 列表对 `waiting_human` 投影 Scheduler 当前 `execution_state`；同 Job 的人工节点与等待投影合并为一个人工待办，独立的 unknown effect 对账项仍保持优先并单独可见。凭据说明必须指向已有的安全处理方式，不能要求贴入聊天或虚构配置入口。
 - **决策来源**：不同状态机的责任方不同，用户需要知道执行完成、证据成立和业务处置是否分别完成；一次明确的人工请求应减少用户判断下一步和反复追问所需的注意力。
-- **实现状态**：已有工作台、消息账本、恢复入口和 Scheduler execution-state 投影。Finding 详情头部提供「复制交接摘要」（保留原复制 ID），按已授权加载数据生成脱敏可追溯 Markdown，明确区分已纳入验证追踪的合格运行实测（`trace.evidence.test`）、仅见测试来源 Fact（`fact_evidence_trace.facts` 未纳入验证追踪且保留缺口）与仅有源码/静态分析，并排除不可读 Fact；剪贴板失败时就地提供同文本只读降级区。
+- **实现状态**：已有工作台、消息账本、恢复入口和 Scheduler execution-state 投影。Finding 详情头部提供「复制交接摘要」（保留原复制 ID），按已授权加载数据生成脱敏可追溯 Markdown。按基本信息、已确认事实、待确认结论、证据与定位、交接说明分段，来源分析与平台判定分列，优先提示冲突并归并证据缺口。保留契约范围内的脱敏定位，仅将定位中括号明确标注的组件版本作为来源信息，不由此推断目标版本或实测环境。明确区分已纳入验证追踪的合格运行实测（`trace.evidence.test`）、仅见测试来源 Fact（`fact_evidence_trace.facts` 未纳入验证追踪且保留缺口）与仅有源码/静态分析，并排除不可读 Fact；剪贴板失败时就地提供同文本只读降级区。
 - **代码入口**：[Fact panel](../../apps/web/src/FactDetailPanel.tsx)、[Finding detail](../../apps/web/src/FindingDetailPanel.tsx)、[Finding handoff](../../apps/web/src/finding-handoff.ts)、[Job panel](../../apps/web/src/JobDetailPanel.tsx)、[human message helpers](../../apps/web/src/human-messages.ts)、[Job list projection](../../apps/scheduler/src/domains/job-control/routes.ts)、[execution state](../../apps/scheduler/src/domains/platform-api/completion-state.ts)。
 - **验证证据**：`pnpm ci:unit:web-facts`、`pnpm ci:unit:canvas-facts`、`pnpm ci:unit:verify-eligibility`、`pnpm ci:integration:canvas-facts`、`pnpm ci:integration:platform-api`；人工核对缺指导提示、节点 L1 读取、切换任务、等待项去重、Finding 交接摘要复制/降级及 unknown effect 保留。
 
@@ -906,7 +908,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：Job 必须按 project/Finding scope 解析当前 asset versions，计算 selection revision，记录 `job_shared_asset_versions` 并将候选边界、有效分类与隔离策略冻结到快照（严格剥离 `blob_uri`）；进行中 Job 不得因后续资产版本或分类变化而漂移。默认不再全量预挂载原件，仅对必需初始交付项物化，其余候选经受控 `request_shared_asset` 实时复核权限、完整性、租约与额度后原子硬链接发布至受管卷 `published/` 只读子树（同卷根兄弟目录 `staging/` / `host-meta/` 绝不对来宾可见），交付状态记入 `job_attempt_effects`（`effect_kind='shared_asset_deliver'`，`replay_policy='never'`）；`effect_pending`/`unknown` 严禁自动重放。`role_kind === "hub"` 严格保持 `catalog_readonly`（仅查目录元数据、不向 hub 沙箱挂载或补取原件，显式 `shared_asset_inputs` 冻结于画布并透传交付给实际执行 worker `role_kind === "role"`）；`verify_finding`（`independent_review`）继续严禁 `request_shared_asset` 与全量预挂载，隔离 maker 创建及无法证明独立性的 Agent 来源，仅对经独立性核准的客观复核归档显式标记 `initial_delivery: true` 并经 `published/` 子树只读挂载；`knowledge_isolated` / `trial_arm_asset_free` / `system_asset_free` 严格清空候选、提示词与共享资产工具权限；报告作业仅纳入本画布/Finding 显式关联来源且无运行中补取权。`mark_job_done.report_citations` 仅接纳本 Attempt 已确认交付的原件；作业清单随后变化不得改写消息或报告已固定的引用。
 - **决策来源**：执行需要稳定材料，资产更新应影响下一次 Job 而不是当前快照；按需只读发布避免全量预挂载放大 I/O 与暴露面（[ADR-0033](adr/0033-shared-asset-on-demand-delivery.md)）。
-- **实现状态**：mount path 固定在 `/workspace/.deepsonar/shared/` 且 Docker 与 Kubernetes 双运行时均强制仅挂载 `published/` 只读子树并删除旧全量预挂载分支；全部作业创建与重跑路径已统一接入 [job-selection.ts](../../apps/scheduler/src/domains/shared-assets/job-selection.ts) 与 [on-demand-delivery.ts](../../apps/scheduler/src/domains/shared-assets/on-demand-delivery.ts)，冻结 `classification`、`classification_revision`、`initial_delivery`、`delivery_mode`、`shared_assets_isolation_mode`、`shared_assets_policy` 与升级后的 `shared_assets_revision` 并严格剥离 `blob_uri`；仅 `initial_delivery=true` 条目进入启动期只读卷与工作区静态目录副本，候选全集不灌入提示词；历史旧快照保持不可变只读事实；#871 生命周期锁与代际隔离已扩展至 Kubernetes PVC。
+- **实现状态**：mount path 固定在 `/workspace/.deepsonar/shared/` 且 Docker 与 Kubernetes 双运行时均强制仅挂载 `published/` 只读子树并删除旧全量预挂载分支；全部作业创建与重跑路径已统一接入 [job-selection.ts](../../apps/scheduler/src/domains/shared-assets/job-selection.ts) 与 [on-demand-delivery.ts](../../apps/scheduler/src/domains/shared-assets/on-demand-delivery.ts)，冻结 `classification`、`classification_revision`、`initial_delivery`、`delivery_mode`、`shared_assets_isolation_mode`、`shared_assets_policy` 与升级后的 `shared_assets_revision` 并严格剥离 `blob_uri`；仅 `initial_delivery=true` 条目进入启动期只读卷与工作区静态目录副本，候选全集不灌入提示词；#1817 已落地非消费隔离角色零盲挂与普通 Worker 有界预绑定（上限见 `DEFAULT_WORKER_JOB_ASSET_VERSION_BIND_LIMIT`），按需交付确认后再补记绑定，且删除路径补查作业冻结快照防误删历史资产；历史旧快照保持不可变只读事实；#871 生命周期锁与代际隔离已扩展至 Kubernetes PVC。
 - **代码入口**：[Asset selection](../../apps/scheduler/src/domains/shared-assets/application.ts)、[Job selection & isolation](../../apps/scheduler/src/domains/shared-assets/job-selection.ts)、[Selection policy](../../apps/scheduler/src/domains/shared-assets/selection-policy.ts)、[按需交付与对账](../../apps/scheduler/src/domains/shared-assets/on-demand-delivery.ts)、[按需卷原语](../../packages/runtime-sandbox/src/shared-assets-on-demand-volume.ts)、[Docker 卷管理器](../../packages/runtime-sandbox/src/shared-assets-volume.ts)、[Kubernetes 卷管理器](../../packages/runtime-sandbox/src/kubernetes-shared-assets-volume.ts)、[生命周期锁](../../apps/scheduler/src/shared-asset-lifecycle.ts)、[资产专题](../SHARED_ASSET_BLOB_STORE.md#跨-attempt-共享卷生命周期871)。
 - **验证证据**：`pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets`、`pnpm ci:integration:shared-assets-volume`、`pnpm ci:integration:shared-assets-k8s`、`pnpm ci:unit:runtime-sandbox`、`pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:dispatch-limits`；覆盖全部作业创建/重跑入口隔离与剥离 `blob_uri`、按需交付幂等与额度、RepairFeedback 修正闭环、撤权/隔离拒绝、`effect_pending`/`unknown` 只读对账与禁重放、`report_citations` 已确认交付核对，以及双运行时 `published/` 子树挂载与代际清理。
 
@@ -917,7 +919,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - 分类仅供查找。每版分别保存基于内容结构的建议和人工更正。精确结果只计入已确定值，有建议且无确定值的维度仍属未确定。建议结果单独查询，排除精确命中，标明判断依据。更正、撤销和恢复自动判断只核对资产、版本标识和分类修订。摘要变化不阻止分类更正或单独上传新版。拒绝过期修改并保留用户输入。
 - 文件详情不读取原件。预览失败不妨碍查阅元数据或上传新版。修改已有文件要求同时具备读写权限。无读取资格时在比较内容前统一拒绝，不提示版号。上传新版本保留归属与路径。与当前内容相同不升版，与历史版本相同不自动恢复。正文变化时独立识别，只改说明或分类不升版。当前标签、分类、补算结果不能改写冻结清单或历史引用。
 - **决策来源**。同一文件可以服务多个产品。减少重复上传、重命名和固定分类的人工操作，复用现有读写权限和版本身份。参见[分类提案第 9 节 A](https://github.com/SummerSec/DeepSonar/pull/1668)。
-- **实现状态**。项目「共享文件」、平台共享数据与 Finding 只读工作包已接入默认开启的结构化筛选、精确/建议切换、详情依据查看、分类更正/撤销/恢复、原资产上传新版本、待识别轮询、三页有界深页翻页窗口及项目文件「用于任务」跳转入口；同步包含创建任务可选 `shared_asset_inputs[]`、全部作业创建与 `rerun.ts` 路径的阶段 B 选择排序与隔离接线，以及扩展后的 `list_shared_assets`（结构化筛选、`prefer` 五级排序、游标绑定、实时重验与仅已交付含 `read_path`）。自动识别在无独立人工标注前仍保持建议层，不作为确定值排除必需输入；运行中 `request_shared_asset` 按需交付由阶段 C 交付。
+- **实现状态**。项目「共享文件」、平台共享数据与 Finding 只读工作包已接入默认开启的结构化筛选、精确/建议切换、详情依据查看、分类更正/撤销/恢复、原资产上传新版本、待识别轮询、三页有界深页翻页窗口及项目文件「用于任务」跳转入口；#1806 / #1813 扩展审计证据类识别规则（版本号与头部采样上限见 [recognition.ts](../../apps/scheduler/src/domains/shared-assets/recognition.ts)）、三目录 `label=key=value` 精确业务标签筛选与管理员 `POST /platform/shared-assets/reclassify` 全局重算入口；#1807 / #1814（schema 102）落地按版本使用账本 `shared_asset_usages` 与默认关闭的项目级可恢复保留归档/恢复接口；同步包含创建任务可选 `shared_asset_inputs[]`、全部作业创建与 `rerun.ts` 路径的阶段 B 选择排序与隔离接线，以及扩展后的 `list_shared_assets`（结构化筛选、`prefer` 五级排序、游标绑定、实时重验与仅已交付含 `read_path`）。自动识别在无独立人工标注前仍保持建议层，不作为确定值排除必需输入；运行中 `request_shared_asset` 按需交付由阶段 C 交付。
 - **代码入口**。[分类契约](../../packages/shared-types/src/asset-classification.ts)、[共享资产域](../../apps/scheduler/src/domains/shared-assets)、[阶段 B 作业选择接线](../../apps/scheduler/src/domains/shared-assets/job-selection.ts)、[管理路由](../../apps/scheduler/src/domains/shared-assets/routes.ts)、[共享文件面板](../../apps/web/src/SharedAssetsPanel.tsx)、[分页窗口](../../apps/web/src/shared-asset-directory.ts)、[任务表单资产入口](../../apps/web/src/components/TaskSharedAssetInputsEditor.tsx)。
 - **验证证据**。`pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets`、`pnpm ci:unit:migrations`、`pnpm ci:unit:web-facts`。真实浏览器直连数据库与窄屏/明暗/减少动态视觉验收另行记录。
 
@@ -1100,6 +1102,8 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **验证证据**：`pnpm ci:unit:executor-real`、`pnpm ci:unit:recovery`、`pnpm ci:unit:runtime-sandbox`。
 
 ### NFR-OBS-001 审计、指标和状态可查询
+
+#1825 的[用量看板](../MODEL_GATEWAY_TRANSPARENCY.md#模型用量待确认看板1082)按授权项目和任务提供每日状态计数、未确认占比和受影响任务入口。项目隔离和相邻账期边界由 `pnpm ci:integration:dashboard-overview` 核对。
 
 上游 4xx/5xx 使用独立审计动作 `gateway.upstream_error`：仅平台稳定码、HTTP 状态、字节数与字节语义（`observed`/`not_counted`/`incomplete`），调用方请求 ID 只保留 UUID 形状且不作为可信归因，上游正文与字段值一律不落库。详见[网关透明专题](../MODEL_GATEWAY_TRANSPARENCY.md#上游-4xx5xx-的平台稳定码审计)。
 议题 #1082 的 `gateway.usage_unconfirmed` 系统审计关联原 Job/Attempt/effect，只保存总计不超过 2048 字节的固定非秘密形态与其 SHA-256。未知键、event/type 值及业务原文不进入摘要或哈希。复用原审计权限，尽力写入与账本独立，字段及证据见[专题](../MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)。

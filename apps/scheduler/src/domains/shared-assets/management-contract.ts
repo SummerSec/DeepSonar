@@ -1,5 +1,8 @@
 import { z } from "zod";
-import { AssetClassificationChanges, assetDomains, assetEvidenceCodes, assetFacets, assetFormats, assetKinds, assetPlatforms } from "@deepsonar/shared-types";
+import {
+  AssetClassificationChanges, assetDomains, assetEvidenceCodes, assetFacets, assetFormats, assetKinds, assetPlatforms,
+  sharedAssetRetentionActions, sharedAssetRetentionHoldReasons, sharedAssetUsageObservationStates,
+} from "@deepsonar/shared-types";
 
 const VersionGuard = z.object({
   expected_version: z.number().int().min(1),
@@ -61,22 +64,104 @@ const conflicts = {
   },
 };
 
+const usageSummarySchema = {
+  type: "object",
+  required: [
+    "observation_state", "candidate_count", "delivered_count", "cited_count",
+    "preview_ok_count", "download_ok_count", "access_failed_count", "last_used_at", "last_accessed_at",
+  ],
+  properties: {
+    observation_state: { type: "string", enum: sharedAssetUsageObservationStates },
+    candidate_count: { type: "integer", minimum: 0 },
+    delivered_count: { type: "integer", minimum: 0 },
+    cited_count: { type: "integer", minimum: 0 },
+    preview_ok_count: { type: "integer", minimum: 0 },
+    download_ok_count: { type: "integer", minimum: 0 },
+    access_failed_count: { type: "integer", minimum: 0 },
+    last_used_at: { type: "string", format: "date-time", nullable: true },
+    last_accessed_at: { type: "string", format: "date-time", nullable: true },
+  },
+};
+const retentionProjectionSchema = {
+  type: "object",
+  required: ["enabled", "retention_days", "action", "eligible", "expires_at", "hold_reasons"],
+  properties: {
+    enabled: { type: "boolean" },
+    retention_days: { type: "integer", minimum: 1, maximum: 3650, nullable: true },
+    action: { type: "string", enum: sharedAssetRetentionActions },
+    eligible: { type: "boolean" },
+    expires_at: { type: "string", format: "date-time", nullable: true },
+    hold_reasons: { type: "array", items: { type: "string", enum: sharedAssetRetentionHoldReasons } },
+  },
+};
 export const assetPolicyResponses = {
   "200": {
     type: "object", required: ["project_id", "platform_enabled", "revision"],
     properties: {
       project_id: { type: "string", format: "uuid" }, platform_enabled: { type: "boolean" },
+      retention_enabled: { type: "boolean", description: "默认 false；显式开启后才参与自动归档未使用的项目共享资产。" },
+      retention_days: { type: "integer", minimum: 1, maximum: 3650, nullable: true },
+      retention_action: { type: "string", enum: sharedAssetRetentionActions },
       revision: { type: "integer", minimum: 0, description: "未设置时为 0，首次保存后为 1，每次保存递增。" },
       updated_by: { type: "string", nullable: true }, updated_at: { type: "string", format: "date-time" },
+    },
+  },
+};
+export const assetRetentionSweep = {
+  body: {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      dry_run: { type: "boolean", default: true },
+      limit: { type: "integer", minimum: 1, maximum: 200 },
+    },
+  },
+  responses: {
+    "200": {
+      type: "object",
+      required: ["project_id", "dry_run", "retention_enabled", "retention_days", "action", "scanned", "eligible_count", "archived_count", "protected_counts", "candidates"],
+      properties: {
+        project_id: { type: "string", format: "uuid" },
+        dry_run: { type: "boolean" },
+        retention_enabled: { type: "boolean" },
+        retention_days: { type: "integer", minimum: 1, maximum: 3650, nullable: true },
+        action: { type: "string", enum: sharedAssetRetentionActions },
+        scanned: { type: "integer", minimum: 0 },
+        eligible_count: { type: "integer", minimum: 0 },
+        archived_count: { type: "integer", minimum: 0 },
+        protected_counts: { type: "object", additionalProperties: { type: "integer", minimum: 0 } },
+        candidates: { type: "array", items: { type: "object", properties: {
+          asset_id: { type: "string", format: "uuid" },
+          logical_key: { type: "string" },
+          current_version: { type: "integer", minimum: 1 },
+          latest_version_created_at: { type: "string", format: "date-time" },
+          expires_at: { type: "string", format: "date-time" },
+        } } },
+      },
+    },
+  },
+};
+
+export const assetReclassifyResponses = {
+  "200": {
+    type: "object", required: ["scheduled", "dry_run", "scope", "rule_revision", "pending"],
+    properties: {
+      scheduled: { type: "boolean" },
+      dry_run: { type: "boolean" },
+      scope: { type: "string", enum: ["global"] },
+      rule_revision: { type: "integer", minimum: 1 },
+      pending: { type: "integer", minimum: 0 },
     },
   },
 };
 
 const optionCounts = { type: "object", additionalProperties: { type: "integer", minimum: 1 } };
 export const assetDirectory = {
-  description: "同一维度重复参数取并集，跨维度和关键词取交集。未确定与同维度的具体值互斥。先按授权范围筛选，再分页。counts.exact 与 counts.suggested 分别统计分页前的精确命中和仅凭建议命中，两组互斥。counts.pending 统计授权范围内符合关键词和未确定条件的待识别文件，忽略具体分类值，不能与匹配数相加。旧规则的观察只保留作记录，补算前停用其建议。counts.domains、counts.kinds 和 counts.platforms 只计确定值，忽略本维度的具体多选，保留其余条件，未列出的选项为零，分项可重叠。match=suggested 至少指定一个具体分类，只返回需要建议才可匹配的文件。",
+  description: "同一维度重复参数取并集，跨维度、业务标签（label=键=值，仅匹配已授权作用域内 labels_json，不参与内容分类推断）和关键词取交集。未确定与同维度的具体值互斥。先按授权范围筛选，再分页。counts.exact 与 counts.suggested 分别统计分页前的精确命中和仅凭建议命中，两组互斥。counts.pending 统计授权范围内符合关键词、业务标签和未确定条件的待识别文件，忽略具体分类值，不能与匹配数相加。旧规则的观察只保留作记录，补算前停用其建议。counts.domains、counts.kinds 和 counts.platforms 只计确定值，忽略本维度的具体多选，保留其余条件，未列出的选项为零，分项可重叠。match=suggested 至少指定一个具体分类，只返回需要建议才可匹配的文件。",
   query: {
-    ...facets, match: { type: "string", enum: ["suggested"] }, unclassified: { type: "string", enum: assetFacets }, query: { type: "string", maxLength: 120 },
+    ...facets,
+    label: { type: "array", items: { type: "string", maxLength: 261 }, maxItems: 10, description: "业务标签精确筛选（格式 key=value，如 round=1、outcome=confirmed、evidence_kind=poc），与文件内容分类严格分离。" },
+    match: { type: "string", enum: ["suggested"] }, unclassified: { type: "string", enum: assetFacets }, query: { type: "string", maxLength: 120 },
     limit: { type: "integer", minimum: 1, maximum: 100 }, offset: { type: "integer", minimum: 0 },
   },
   responses: { "200": { type: "object", required: ["items", "result_revision", "counts", "limit", "offset"], properties: {
@@ -88,7 +173,7 @@ export const assetDirectory = {
       exact: { type: "integer", minimum: 0 }, suggested: { type: "integer", minimum: 0 }, pending: { type: "integer", minimum: 0 },
       domains: optionCounts, kinds: optionCounts, platforms: optionCounts,
     } },
-    items: { type: "array", items: { type: "object", properties: { ...versionFields, classification } } },
+    items: { type: "array", items: { type: "object", properties: { ...versionFields, classification, usage: usageSummarySchema, retention: retentionProjectionSchema } } },
     limit: { type: "integer" }, offset: { type: "integer" },
   } } },
 };
@@ -103,7 +188,20 @@ export const assetUpload = {
   responses: { "201": file, ...conflicts },
 };
 export const assetDetails = {
-  ...file, properties: { ...file.properties, labels_json: { type: "object", additionalProperties: { type: "string" } } },
+  ...file,
+  properties: {
+    ...file.properties,
+    labels_json: { type: "object", additionalProperties: { type: "string" } },
+    usage: usageSummarySchema,
+    versions_usage: { type: "array", items: { type: "object", properties: {
+      version_id: versionFields.version_id,
+      version: versionFields.version,
+      bytes: { type: "integer", minimum: 0 },
+      created_at: { type: "string", format: "date-time" },
+      ...usageSummarySchema.properties,
+    } } },
+    retention: retentionProjectionSchema,
+  },
 };
 const writer = "要求 assets:read 和 assets:write，平台文件另需管理员身份。";
 const saved = { "200": file, ...conflicts };

@@ -58,6 +58,7 @@ export function descriptorFromCatalogVersion(imageKey, version, releaseVersion) 
     registry_refs: version.registry_refs,
     ghcr_ref: version.image_ref ?? version.registry_refs?.github,
     ...(version.tools_manifest_sha256 ? { tools_manifest_sha256: version.tools_manifest_sha256 } : {}),
+    ...(Array.isArray(version.tools) && version.tools.length > 0 ? { tools: version.tools } : {}),
   };
 }
 

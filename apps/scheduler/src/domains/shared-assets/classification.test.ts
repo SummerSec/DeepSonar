@@ -4,10 +4,11 @@ import { existsSync } from "node:fs";
 import test from "node:test";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
+import { gzipSync } from "node:zlib";
 import JSZip from "jszip";
 import { AssetClassificationChanges, assetCategoryNames, assetEvidenceCodes, assetFormats, assetPlatforms } from "@deepsonar/shared-types";
 import { classificationDetail, effectiveSelection } from "./classification.js";
-import { ASSET_INSPECTION_MAX_BYTES, inspectAsset as inspect, unknownAsset } from "./recognition.js";
+import { ASSET_HEAD_SAMPLE_MAX_FILE_BYTES, ASSET_INSPECTION_MAX_BYTES, ASSET_RULE_REVISION, inspectAsset as inspect, unknownAsset } from "./recognition.js";
 import { buildOpenApiDocument } from "../../openapi.js";
 
 async function inspectAsset(bytes: Buffer) {
@@ -466,4 +467,181 @@ test("三类目录声明相同的多值筛选，编辑请求明确区分文件�
   const upload = paths["/shared-assets/{id}/versions"].post;
   assert.deepEqual(Object.keys(upload.requestBody.content), ["application/octet-stream"]);
   assert.deepEqual(upload.parameters.filter((p) => p.in === "header" && p.required).map((p) => p.name), ["X-Expected-Version"]);
+  for (const path of ["/projects/{id}/shared-assets", "/findings/{id}/shared-assets", "/platform/shared-assets"]) {
+    assert.ok(paths[path].get.parameters.some((p) => p.name === "label"), `${path} 应声明业务标签筛选参数`);
+  }
+  assert.equal(paths["/projects/{id}/shared-assets/reclassify"], undefined, "项目级写权限不得直接暴露全局维护补算入口");
+  const platformReclassify = paths["/platform/shared-assets/reclassify"]?.post as Record<string, any> | undefined;
+  assert.ok(platformReclassify, "管理员全局补算端点应出现在 OpenAPI 中");
+  assert.ok(platformReclassify.requestBody?.content?.["application/json"]?.schema?.properties?.dry_run);
+  assert.deepEqual(
+    platformReclassify.responses["200"].content["application/json"].schema.required,
+    ["scheduled", "dry_run", "scope", "rule_revision", "pending"],
+  );
+});
+
+function buildUstarArchive(filename: string, body: string): Buffer {
+  const header = Buffer.alloc(512, 0);
+  const content = Buffer.from(body, "utf8");
+  header.write(filename, 0, Math.min(filename.length, 100), "utf8");
+  header.write("0000644\0", 100, 8, "latin1");
+  header.write("0000000\0", 108, 8, "latin1");
+  header.write("0000000\0", 116, 8, "latin1");
+  header.write(`${content.length.toString(8).padStart(11, "0")}\0`, 124, 12, "latin1");
+  header.write("14700000000\0", 136, 12, "latin1");
+  header.fill(0x20, 148, 156);
+  header[156] = "0".charCodeAt(0);
+  header.write("ustar\0", 257, 6, "latin1");
+  header.write("00", 263, 2, "latin1");
+  let checksum = 0;
+  for (let i = 0; i < 512; i++) checksum += header[i]!;
+  header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "latin1");
+  const padLen = (512 - (content.length % 512)) % 512;
+  return Buffer.concat([header, content, Buffer.alloc(padLen, 0), Buffer.alloc(1024, 0)]);
+}
+
+test("#1806 审计证据源码（多语句 JS/TS/Python/Shell/C/Go/Rust）只进入 source 建议，不误判文档片段", async () => {
+  const samples = [
+    "// harness\n'use strict';\nimport fs from 'node:fs';\nconst buf = fs.readFileSync('in.bin');\nfunction trigger(x) { return x.length; }\nconsole.log(trigger(buf));\n",
+    "#!/usr/bin/env python3\n# repro script\n\nimport struct\ndef build(n):\n    return struct.pack('<I', n)\n\nif __name__ == '__main__':\n    print(build(1))\n",
+    "#!/usr/bin/env bash\n# run harness\n\nset -euo pipefail\necho ok\n",
+    "/* poc */\n#include <stdio.h>\nint main(void) {\n  return 0;\n}\n",
+    "package main\nimport \"fmt\"\nfunc main() { fmt.Println(\"ok\") }\n",
+    "use std::fs;\nfn main() { let _ = fs::read(\"a\"); }\n",
+  ];
+  for (const sample of samples) {
+    const observed = await textSample(sample);
+    assert.deepEqual(observed, { ...unknownAsset(), format: "text", evidence: "source", kinds: ["source"] }, sample);
+    assert.deepEqual(effectiveSelection(observed, {}).kinds, []);
+    assert.deepEqual(effectiveSelection(observed, {}).suggestions.kinds, ["source"]);
+  }
+  assert.equal((await textSample("# 审计说明\n\n这里记录了一个复现步骤。")).evidence, "markdown");
+});
+
+test("#1806 GZIP 与 POSIX TAR 归档只核验有界头部，不依赖文件名且不误判随机二进制", async () => {
+  const tar = buildUstarArchive("evidence/poc.js", "console.log(1);\n");
+  assert.deepEqual(await inspectAsset(tar), { ...unknownAsset(), format: "tar", evidence: "tar_archive" });
+  const tgz = gzipSync(tar);
+  assert.deepEqual(await inspectAsset(tgz), { ...unknownAsset(), format: "gzip", evidence: "tar_archive" });
+  const plainGz = gzipSync(Buffer.from("plain compressed output\n", "utf8"));
+  assert.deepEqual(await inspectAsset(plainGz), { ...unknownAsset(), format: "gzip", evidence: "archive" });
+  const fakeGz = Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef, 0x00, 0x03, 0xff, 0xff]);
+  assert.deepEqual(await inspectAsset(fakeGz), { ...unknownAsset(), format: "binary", evidence: "unknown" });
+});
+
+test("#1806 结构化 JSON 结果、SARIF、JSONL 与扩展时间戳日志按内容结构识别并保持重复键冲突语义", async () => {
+  const arr = [{ case: "c1", status: "pass", ms: 12 }, { case: "c2", status: "fail", ms: 34 }];
+  assert.deepEqual(await inspectAsset(Buffer.from(JSON.stringify(arr))), {
+    ...unknownAsset(), format: "json", evidence: "json_records", kinds: ["dataset"],
+  });
+  assert.equal((await inspectAsset(Buffer.from('[{"a":1,"a":2},{"a":3,"b":4}]'))).evidence, "conflict");
+
+  const report = { target: "v8", total: 2, passed: 1, failed: 1, results: arr };
+  assert.deepEqual(await json(report), {
+    ...unknownAsset(), format: "json", evidence: "json_records", kinds: ["dataset"],
+  });
+  const sarif = { version: "2.1.0", runs: [{ tool: { driver: { name: "CodeQL" } }, results: [] }] };
+  assert.deepEqual(await json(sarif), {
+    ...unknownAsset(), format: "json", evidence: "sarif_report", kinds: ["dataset"],
+  });
+  // 带外链 path 的数组元素不得按数据集采信
+  assert.equal((await inspectAsset(Buffer.from(JSON.stringify([
+    { id: 1, path: "file:///etc/passwd" }, { id: 2, path: "file:///etc/hosts" },
+  ])))).evidence, "unknown");
+
+  const jsonl = '{"id":1,"case":"a"}\n{"id":2,"case":"b"}\n';
+  assert.deepEqual(await textSample(jsonl), {
+    ...unknownAsset(), format: "text", evidence: "json_lines", kinds: ["dataset"],
+  });
+  const structuredLog = '{"timestamp":"2026-12-24T10:00:00Z","level":"INFO","message":"start"}\n{"timestamp":"2026-12-24T10:00:01Z","level":"ERROR","message":"crash"}\n';
+  assert.deepEqual(await textSample(structuredLog), {
+    ...unknownAsset(), format: "text", evidence: "structured_log", kinds: ["log"],
+  });
+  assert.equal((await textSample('{"a":1,"a":2}\n{"a":1,"b":2}\n')).evidence, "conflict");
+
+  for (const logBody of [
+    "[2026-12-24 10:00:00] [INFO] harness started\n[2026-12-24 10:00:01] [WARNING] retry=1",
+    "2026-12-24 10:00:00,123 CRITICAL: assertion failed",
+  ]) {
+    assert.deepEqual(await textSample(logBody), { ...unknownAsset(), format: "text", evidence: "timestamped_log", kinds: ["log"] });
+  }
+  assert.equal((await textSample("[2023-02-29 10:00:00] INFO invalid-leap-day")).evidence, "unknown");
+});
+
+test("#1806 128–256 KiB 文本直接识别，>256 KiB 做有界头部采样并保持 limit 独立语义", async () => {
+  // 160 KiB（介于 128 KiB 与 256 KiB 之间）的源码不再误报 limit
+  const mediumJs = "import fs from 'node:fs';\nconst rows = [\n" + "  'item',\n".repeat(16_000) + "];\nexport function count() { return rows.length; }\n";
+  assert.ok(Buffer.byteLength(mediumJs) > 131_072 && Buffer.byteLength(mediumJs) < ASSET_INSPECTION_MAX_BYTES);
+  assert.deepEqual((await textSample(mediumJs)).kinds, ["source"]);
+
+  // > 256 KiB 的 .tar.gz 归档通过有界头部采样识别为 tar_archive
+  const largeTar = buildUstarArchive("evidence/dump.txt", "A".repeat(320 * 1024));
+  const largeTgz = gzipSync(largeTar, { level: 0 });
+  assert.ok(largeTgz.length > ASSET_INSPECTION_MAX_BYTES);
+  assert.deepEqual(await inspectAsset(largeTgz), { ...unknownAsset(), format: "gzip", evidence: "tar_archive" });
+
+  // > 256 KiB 且在 256 KiB 边界跨多字节中文字符的时间戳日志可安全采样
+  const logLine = "2026-12-24T10:00:00Z INFO 中文审计日志条目 payload=ok\n";
+  const largeLog = Buffer.from(logLine.repeat(Math.ceil((ASSET_INSPECTION_MAX_BYTES + 4096) / Buffer.byteLength(logLine))));
+  assert.ok(largeLog.length > ASSET_INSPECTION_MAX_BYTES);
+  assert.deepEqual(await inspectAsset(largeLog), { ...unknownAsset(), format: "text", evidence: "timestamped_log", kinds: ["log"] });
+
+  // > 256 KiB 未闭合的大型单个 JSON 对象保持独立 limit 语义（不猜测不完整文档）
+  const hugeJson = Buffer.from(`{"records":[${'"x",'.repeat(70_000)}"end"]}`);
+  assert.ok(hugeJson.length > ASSET_INSPECTION_MAX_BYTES);
+  assert.deepEqual(await inspectAsset(hugeJson), { ...unknownAsset(), evidence: "limit" });
+
+  // 超出最大头部采样上限（totalBytes > 32 MiB）保持独立 limit 语义
+  const capped = await inspect(largeLog.subarray(0, ASSET_INSPECTION_MAX_BYTES), undefined, ASSET_HEAD_SAMPLE_MAX_FILE_BYTES + 1);
+  assert.deepEqual(capped, { ...unknownAsset(), evidence: "limit" });
+});
+
+test("#1806 规则修订递增后旧版记录标记待补算，补算保留人工更正且新结果仅入建议", () => {
+  assert.ok(ASSET_RULE_REVISION >= 11);
+  const oldRow = classificationDetail({
+    rule_revision: 10,
+    revision: 2,
+    observations_json: { ...unknownAsset(), format: "text", evidence: "unknown" },
+    corrections_json: { kinds: { add: ["document"], remove: [] } },
+  });
+  assert.equal(oldRow.pending, true);
+  assert.deepEqual(oldRow.kinds, ["document"]);
+  assert.deepEqual(oldRow.suggestions.kinds, []);
+
+  const updated = effectiveSelection(
+    { ...unknownAsset(), format: "text", evidence: "source", kinds: ["source"] },
+    { kinds: { add: ["document"], remove: [] } },
+    ASSET_RULE_REVISION,
+  );
+  assert.deepEqual(updated.kinds, ["document"]);
+  assert.deepEqual(updated.suggestions.kinds, ["source"]);
+});
+
+test("#1806 评审回归：头部采样 2/3/4 字节完整与截断 UTF-8 均正常识别，# 注释开头 Python 与 Markdown 互不误判", async () => {
+  // 1. 256 KiB 采样边界：末尾为完整或截断的 2/3/4 字节 UTF-8 字符均不得误落 limit
+  const jsHeader = "const a = 1;\nconst b = 2;\nexport function run() { return a + b; }\n// ";
+  const utf8Samples: Array<{ name: string; tail: Buffer }> = [
+    { name: "2-byte complete (é)", tail: Buffer.from("é", "utf8") },
+    { name: "2-byte truncated", tail: Buffer.from("é", "utf8").subarray(0, 1) },
+    { name: "3-byte complete (中)", tail: Buffer.from("中", "utf8") },
+    { name: "3-byte truncated (2/3)", tail: Buffer.from("中", "utf8").subarray(0, 2) },
+    { name: "3-byte truncated (1/3)", tail: Buffer.from("中", "utf8").subarray(0, 1) },
+    { name: "4-byte complete (😀)", tail: Buffer.from("😀", "utf8") },
+    { name: "4-byte truncated (3/4)", tail: Buffer.from("😀", "utf8").subarray(0, 3) },
+    { name: "4-byte truncated (1/4)", tail: Buffer.from("😀", "utf8").subarray(0, 1) },
+  ];
+  for (const sample of utf8Samples) {
+    const padBytes = ASSET_INSPECTION_MAX_BYTES - Buffer.byteLength(jsHeader, "utf8") - sample.tail.length;
+    const prefix = Buffer.concat([Buffer.from(jsHeader, "utf8"), Buffer.alloc(padBytes, 0x78), sample.tail]);
+    assert.equal(prefix.length, ASSET_INSPECTION_MAX_BYTES);
+    const observed = await inspect(prefix, undefined, ASSET_INSPECTION_MAX_BYTES + 1024);
+    assert.deepEqual(observed, { ...unknownAsset(), format: "text", evidence: "source", kinds: ["source"] }, `UTF-8 采样边界失败: ${sample.name}`);
+  }
+
+  // 2. # 注释开头、无 shebang 的 Python 脚本应识别为 source，含围栏代码块的 Markdown 仍保持 document
+  const commentedPy = Buffer.from("# sample script\nimport json\n\ndef render():\n    return json.dumps(42)\n");
+  assert.deepEqual(await inspectAsset(commentedPy), { ...unknownAsset(), format: "text", evidence: "source", kinds: ["source"] });
+
+  const markdownWithPy = Buffer.from("# Sample Guide\n\nUse the following snippet to serialize values:\n\n```python\nimport json\n\ndef render():\n    return json.dumps(42)\n```\n");
+  assert.deepEqual(await inspectAsset(markdownWithPy), { ...unknownAsset(), format: "text", evidence: "markdown", kinds: ["document"] });
 });

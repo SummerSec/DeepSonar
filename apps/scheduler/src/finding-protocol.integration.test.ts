@@ -130,6 +130,7 @@ if (!testDatabaseUrl) {
           title: "recomputed score",
           profile: "security.vulnerability",
           category: "security.vuln",
+          evidence_refs: ["shared://protocol/recomputed-score.log"],
           summary: "The finding carries a supported CVSS vector whose score is recomputed by the Scheduler.",
           severity: "low",
           scoring: {
@@ -156,6 +157,7 @@ if (!testDatabaseUrl) {
         type: "finding",
         payload: {
           title: "future score",
+          evidence_refs: ["shared://protocol/future-score.log"],
           summary: "The finding carries an unsupported future CVSS version and preserves the reported score.",
           severity: "medium",
           scoring: {

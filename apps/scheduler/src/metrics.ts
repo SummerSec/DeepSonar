@@ -228,6 +228,8 @@ const HELP: Record<string, string> = {
   deepsonar_sandbox_provision_failed_total: "Sandbox provision failures by provider",
   deepsonar_sandbox_provision_retry_total: "Automatic sandbox provision retries",
   deepsonar_sandbox_warm_pool_events_total: "Clean sandbox warm pool acquire outcomes by result (hit/miss/bypass/evict)",
+  deepsonar_hub_resume_total: "Hub session continuation outcomes by scope, mode, status and reason",
+  deepsonar_goal_autopilot_circuit_trips_total: "Project goal autopilot consecutive same-error circuit breaker trips by normalized error code",
   deepsonar_pi_stream_truncation_retry_total: "Automatic Job retries after Pi Anthropic stream truncation",
   deepsonar_agent_context_window_exceeded_total: "Agent runs that hit provider context window limits (Prompt is too long)",
   deepsonar_context_window_exceeded_retry_total: "Automatic Job retries after context_window_exceeded with prompt compaction",
@@ -271,8 +273,11 @@ const HELP: Record<string, string> = {
   deepsonar_reaper_ticks_total: "Reaper ticks completed, by result (ok/partial_error/error) (#1508)",
   deepsonar_reaper_step_failures_total: "Reaper step failures by step and classified reason (lock_timeout/statement_timeout/deadlock/pool_or_connection/error) (#1508)",
   deepsonar_reaper_skipped_ticks_total: "Reaper scheduled ticks skipped because a previous tick was still in flight (#1508)",
-  deepsonar_vulnology_verifications_total: "DeepSonar-Vulnology Lean 4 formal verification evaluations by mode (advisory/enforce), status, and blocking (#1581)",
+  deepsonar_vulnology_verifications_total: "DeepSonar-Vulnology Lean 4 formal verification evaluations by mode (advisory/enforce), status, and blocking (#1581/#1809)",
   deepsonar_vulnology_platform_unavailable_total: "DeepSonar-Vulnology platform verifier unavailable failures separated from model evidence rejections (#1581)",
+  deepsonar_vulnology_would_block_total: "DeepSonar-Vulnology shadow/enforce evaluations whose verdict meets graded blocking criteria (#1809)",
+  deepsonar_vulnology_override_total: "Audited admin review notes recorded for Vulnology formal-gate findings without bypassing automated gates (#1809)",
+  deepsonar_vulnology_auto_request_total: "Host auto-assembled Vulnology verification requests by rule family (#1809)",
   deepsonar_completion_commit_deferred_total: "Durable mark_job_done commit deliveries deferred by gate or runtime handler failure, by low-cardinality reason (#1753)",
 };
 

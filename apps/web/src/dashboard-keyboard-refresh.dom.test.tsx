@@ -500,3 +500,357 @@ test("DashboardPage keyboard activation from KPI jumps into queue tablist and sw
     env.restore();
   }
 });
+
+test("#1805 DashboardPage 发现结构展示 refuted/inconclusive/false_positive/unset 独立中文标签与配色，并支持精确点击筛选与速览展示", async () => {
+  const env = installDom();
+  const { createRoot } = await import("react-dom/client");
+  const { MemoryRouter } = await import("react-router-dom");
+  const { AuthProvider } = await import("./auth");
+  const { DashboardPage } = await import("./pages/DashboardPage");
+
+  const origApi = { ...api };
+  const project: Project = { id: "proj-1", name: "chrome-audit", description: "浏览器审计", status: "active", created_at: "2026-12-24T06:00:00.000Z" };
+  const job = makeJob(1, { status: "succeeded" });
+  const findingsList: FindingSummary[] = [
+    makeFinding({ id: "f-confirmed", title: "UAF in renderer", severity: "high", verify_status: "confirmed", disposition: "confirmed_vuln" }),
+    makeFinding({ id: "f-refuted", title: "Refuted OOB claim", severity: "medium", verify_status: "refuted", disposition: "rejected_fp" }),
+    makeFinding({ id: "f-inconclusive", title: "Inconclusive race candidate", severity: "medium", verify_status: "inconclusive", disposition: "human_reproducing" }),
+    makeFinding({ id: "f-fp", title: "Legacy false positive", severity: "low", verify_status: "false_positive", disposition: "archived" }),
+    makeFinding({ id: "f-unset", title: "Unrated pending candidate", severity: null, verify_status: "pending", disposition: "open" }),
+  ];
+  const overview: DashboardOverview = {
+    generated_at: "2026-12-24T06:38:00.000Z",
+    calendar_timezone: "Asia/Shanghai",
+    totals: { projects: 1, tasks: 1, jobs: 1, findings: findingsList.length },
+    distributions: {
+      projects: [{ key: "active", count: 1 }],
+      tasks: [{ key: "completed", count: 1 }],
+      jobs: [{ key: "succeeded", count: 1 }],
+      findings: [
+        { key: "pending", count: 1 },
+        { key: "confirmed", count: 1 },
+        { key: "refuted", count: 1 },
+        { key: "inconclusive", count: 1 },
+        { key: "false_positive", count: 1 },
+      ],
+    },
+    periods: {
+      today: { new_tasks: 1, completed_tasks: 1, new_findings: findingsList.length },
+      last_7d: { new_tasks: 1, completed_tasks: 1, new_findings: findingsList.length },
+    },
+    trend_7d: [{ date: "2026-12-24", new_tasks: 1, completed_tasks: 1, new_findings: findingsList.length }],
+    active_projects: [{ id: "proj-1", name: "chrome-audit", status: "active", active_jobs: 0, task_count: 1, finding_count: findingsList.length, last_activity_at: "2026-12-24T06:30:00.000Z" }],
+    recent_activity: [],
+  };
+  const ops: DashboardOps = {
+    generated_at: "2026-12-24T06:38:00.000Z",
+    calendar_timezone: "Asia/Shanghai",
+    query_planes: { snapshot: "current", throughput: "history" },
+    totals: overview.totals,
+    findings: {
+      severity: [
+        { key: "high", count: 1 },
+        { key: "medium", count: 2 },
+        { key: "low", count: 1 },
+        { key: "unset", count: 1 },
+      ],
+      disposition: [
+        { key: "open", count: 1 },
+        { key: "confirmed_vuln", count: 1 },
+        { key: "rejected_fp", count: 1 },
+        { key: "human_reproducing", count: 1 },
+        { key: "archived", count: 1 },
+      ],
+      verify_status: [
+        { key: "pending", count: 1 },
+        { key: "confirmed", count: 1 },
+        { key: "refuted", count: 1 },
+        { key: "inconclusive", count: 1 },
+        { key: "false_positive", count: 1 },
+      ],
+      open_high_risk: {
+        total: 1,
+        truncated: false,
+        limit: 20,
+        items: [{
+          id: "f-confirmed",
+          title: "UAF in renderer",
+          severity: "high",
+          verify_status: "confirmed",
+          disposition: "confirmed_vuln",
+          project_id: "proj-1",
+          project_name: "chrome-audit",
+          canvas_id: "canvas-01",
+          created_at: findingsList[0]!.created_at,
+        }],
+      },
+      coverage: { projects_with_findings: 1, projects: 1, tasks_with_findings: 1, tasks: 1 },
+    },
+    jobs: {
+      statuses: [{ key: "succeeded", count: 1 }],
+      throughput: { window: "last_7d", timezone: "Asia/Shanghai", finished: 1, succeeded: 1, failed: 0, cancelled: 0, success_rate: 1 },
+      duration: { count: 1, avg_ms: 1200, p50_ms: 1200, p95_ms: 1200 },
+      by_role: [],
+      concurrency: { active: 0, waiting_human: 0, global_cap: 8, utilization: 0 },
+      failure_reasons: [],
+    },
+  };
+
+  Object.assign(api, {
+    authStatus: async () => ({
+      auth_required: false,
+      has_users: true,
+      bootstrap_available: false,
+      default_admin_credentials_active: false,
+      session_ttl_days: 7,
+    }),
+    authMe: async () => ({
+      auth_required: false,
+      authenticated: true,
+      user: null,
+      actor: { type: "internal", name: "tester", role: "admin", scopes: ["admin"] },
+    }),
+    dashboardOverview: async () => overview,
+    dashboardOps: async () => ops,
+    dashboardUsage: async () => ({
+      generated_at: "2026-12-24T06:38:00.000Z",
+      calendar_timezone: "Asia/Shanghai",
+      period: "week" as const,
+      range: { start: "2026-12-18", end: "2026-12-24", days: ["2026-12-24"] },
+      totals: { requests: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, settled: 0, unknown: 0, not_reported: 0 },
+      workloads: {
+        main: { requests: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, settled: 0, unknown: 0, not_reported: 0 },
+        observational_memory: { requests: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, settled: 0, unknown: 0, not_reported: 0 },
+      },
+      series: [],
+      projects: [],
+      tasks: [],
+      models: [],
+      unconfirmed_models: [],
+    }),
+    projects: async () => [project],
+    jobs: async () => [job],
+    findings: async () => findingsList,
+  });
+
+  const doc = env.dom.window.document;
+  const root = createRoot(doc.getElementById("root")!);
+
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          MemoryRouter,
+          { initialEntries: ["/"] },
+          createElement(AuthProvider, null, createElement(DashboardPage)),
+        ),
+      );
+    });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+
+    const card = doc.querySelector<HTMLElement>('article[aria-label="发现结构"]');
+    assert.ok(card, "必须渲染发现结构分布卡");
+
+    const pills = [...card.querySelectorAll<HTMLButtonElement>(".ds-sb-sbar-pill")];
+    const pillByLabel = (label: string) => pills.find((btn) => btn.querySelector("span")?.textContent === label);
+
+    for (const expected of ["高危", "中危", "低危", "未分级", "待验证", "已确认", "已反驳", "无定论", "已排除"]) {
+      assert.ok(pillByLabel(expected), `图例必须展示中文分类：${expected}`);
+    }
+    assert.doesNotMatch(card.textContent ?? "", /\b(refuted|inconclusive|unset|false_positive)\b/, "发现结构图例不得泄露英文原键");
+
+    // 4 个历史同灰状态在图例色块上必须各自区分颜色
+    const swatchColors = ["待验证", "已反驳", "无定论", "已排除"].map((label) => {
+      const swatch = pillByLabel(label)?.querySelector<HTMLElement>(".ds-sb-swatch");
+      return swatch?.style.background ?? "";
+    });
+    assert.equal(new Set(swatchColors.filter(Boolean)).size, 4, `四类验证状态色块必须各不相同，实际：${swatchColors.join(", ")}`);
+
+    // 点击「已反驳」仅筛出 refuted，不与「已排除」混淆，且速览抽屉显示中文验证态与处置态
+    await act(async () => { pillByLabel("已反驳")!.click(); });
+    const rowsAfterRefuted = [...doc.querySelectorAll<HTMLLIElement>(".ds-sb-qrow")];
+    assert.equal(rowsAfterRefuted.length, 1);
+    assert.match(rowsAfterRefuted[0]!.textContent ?? "", /Refuted OOB claim/);
+    assert.match(rowsAfterRefuted[0]!.textContent ?? "", /已反驳/);
+
+    const inspectBtn = rowsAfterRefuted[0]!.querySelector<HTMLButtonElement>(".ds-sb-qact");
+    assert.ok(inspectBtn);
+    await act(async () => { inspectBtn.click(); });
+    const drawer = doc.querySelector<HTMLElement>('[aria-label="风险发现速览"]');
+    assert.ok(drawer, "点击速览必须打开风险发现速览抽屉");
+    assert.match(drawer.textContent ?? "", /中危/);
+    assert.match(drawer.textContent ?? "", /已反驳/);
+    assert.match(drawer.textContent ?? "", /拒绝误报/);
+    assert.doesNotMatch(drawer.textContent ?? "", /\b(medium|refuted|rejected_fp)\b/);
+    await act(async () => { drawer.querySelector<HTMLButtonElement>('[aria-label="关闭速览"]')?.click(); });
+
+    // 点击「已排除」仅筛出 false_positive
+    await act(async () => { pillByLabel("已排除")!.click(); });
+    const rowsAfterFp = [...doc.querySelectorAll<HTMLLIElement>(".ds-sb-qrow")];
+    assert.equal(rowsAfterFp.length, 1);
+    assert.match(rowsAfterFp[0]!.textContent ?? "", /Legacy false positive/);
+    assert.match(rowsAfterFp[0]!.textContent ?? "", /已排除/);
+
+    // 点击「无定论」仅筛出 inconclusive
+    await act(async () => { pillByLabel("无定论")!.click(); });
+    const rowsAfterInc = [...doc.querySelectorAll<HTMLLIElement>(".ds-sb-qrow")];
+    assert.equal(rowsAfterInc.length, 1);
+    assert.match(rowsAfterInc[0]!.textContent ?? "", /Inconclusive race candidate/);
+    assert.match(rowsAfterInc[0]!.textContent ?? "", /无定论/);
+
+    // 点击「未分级」(severity=unset) 必须匹配 severity=null 的发现，打开速览显示「未分级」而非「未评分」
+    await act(async () => { pillByLabel("未分级")!.click(); });
+    const rowsAfterUnset = [...doc.querySelectorAll<HTMLLIElement>(".ds-sb-qrow")];
+    assert.equal(rowsAfterUnset.length, 1, "点击未分级必须匹配 severity=null 的发现");
+    assert.match(rowsAfterUnset[0]!.textContent ?? "", /Unrated pending candidate/);
+    assert.match(rowsAfterUnset[0]!.textContent ?? "", /未分级/);
+    await act(async () => { rowsAfterUnset[0]!.querySelector<HTMLButtonElement>(".ds-sb-qact")?.click(); });
+    const unsetDrawer = doc.querySelector<HTMLElement>('[aria-label="风险发现速览"]');
+    assert.ok(unsetDrawer);
+    assert.match(unsetDrawer.textContent ?? "", /未分级/);
+    assert.doesNotMatch(unsetDrawer.textContent ?? "", /未评分/);
+    await act(async () => { unsetDrawer.querySelector<HTMLButtonElement>('[aria-label="关闭速览"]')?.click(); });
+
+    await act(async () => { pillByLabel("未分级")!.click(); });
+    assert.equal(doc.querySelectorAll<HTMLLIElement>(".ds-sb-qrow").length, findingsList.length, "再次点击激活图例必须收回筛选");
+  } finally {
+    await act(async () => root.unmount());
+    Object.assign(api, origApi);
+    env.restore();
+  }
+});
+
+test("#1805 超过默认 500 条加载窗口时，点击图例显示已加载 0 / N 条提示而非全局无记录", async () => {
+  const env = installDom();
+  const origApi = { ...api };
+  const doc = env.dom.window.document;
+  const host = doc.createElement("div");
+  doc.body.appendChild(host);
+  const { createRoot } = await import("react-dom/client");
+  const { MemoryRouter } = await import("react-router-dom");
+  const { AuthProvider } = await import("./auth");
+  const { DashboardPage } = await import("./pages/DashboardPage");
+
+  // 模拟服务端共 501 条记录：最早 1 条为未分级+已反驳（落在最近 500 条加载窗口之外），窗口内均为中危待验证
+  const overview501: DashboardOverview = {
+    generated_at: "2026-12-24T06:38:00.000Z",
+    calendar_timezone: "Asia/Shanghai",
+    totals: { projects: 1, tasks: 1, jobs: 1, findings: 501 },
+    distributions: {
+      projects: [{ key: "active", count: 1 }],
+      tasks: [{ key: "completed", count: 1 }],
+      jobs: [{ key: "succeeded", count: 1 }],
+      findings: [
+        { key: "pending", count: 500 },
+        { key: "refuted", count: 1 },
+      ],
+    },
+    periods: {
+      today: { new_tasks: 0, completed_tasks: 0, new_findings: 0 },
+      last_7d: { new_tasks: 1, completed_tasks: 1, new_findings: 501 },
+    },
+    trend_7d: [{ date: "2026-12-24", new_tasks: 1, completed_tasks: 1, new_findings: 501 }],
+    active_projects: [],
+    recent_activity: [],
+  };
+  const project: Project = { id: "proj-1", name: "pay-gateway", description: "支付网关", status: "active", created_at: "2026-12-24T06:00:00.000Z" };
+  const job = makeJob(1, { status: "succeeded" });
+  Object.assign(api, {
+    authStatus: async () => ({
+      auth_required: false,
+      has_users: true,
+      bootstrap_available: false,
+      default_admin_credentials_active: false,
+      session_ttl_days: 7,
+    }),
+    authMe: async () => ({
+      auth_required: false,
+      authenticated: true,
+      user: null,
+      actor: { type: "internal", name: "tester", role: "admin", scopes: ["admin"] },
+    }),
+    dashboardOverview: async () => overview501,
+    dashboardOps: async () => ({
+      generated_at: "2026-12-24T06:38:00.000Z",
+      calendar_timezone: "Asia/Shanghai",
+      query_planes: { snapshot: "current", throughput: "history" },
+      totals: overview501.totals,
+      findings: {
+        severity: [
+          { key: "medium", count: 500 },
+          { key: "unset", count: 1 },
+        ],
+        disposition: [{ key: "open", count: 501 }],
+        verify_status: [
+          { key: "pending", count: 499 },
+          { key: "confirmed", count: 2 },
+          { key: "refuted", count: 1 },
+        ],
+        open_high_risk: { total: 0, truncated: false, items: [] },
+        coverage: { projects_with_findings: 1, projects: 1, tasks_with_findings: 1, tasks: 1 },
+      },
+      jobs: {
+        statuses: [{ key: "succeeded", count: 1 }],
+        throughput: { window: "last_7d", timezone: "Asia/Shanghai", finished: 1, succeeded: 1, failed: 0, cancelled: 0, success_rate: 1 },
+        duration: { count: 1, avg_ms: 1200, p50_ms: 1200, p95_ms: 1200 },
+        by_role: [],
+        concurrency: { active: 0, waiting_human: 0, global_cap: 8, utilization: 0 },
+        failure_reasons: [],
+      },
+    }),
+    dashboardUsage: async () => ({
+      generated_at: "2026-12-24T06:38:00.000Z",
+      calendar_timezone: "Asia/Shanghai",
+      period: "week" as const,
+      range: { start: "2026-12-18", end: "2026-12-24", days: ["2026-12-24"] },
+      totals: { requests: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, settled: 0, unknown: 0, not_reported: 0 },
+      workloads: {
+        main: { requests: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, settled: 0, unknown: 0, not_reported: 0 },
+        observational_memory: { requests: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, settled: 0, unknown: 0, not_reported: 0 },
+      },
+      series: [],
+      projects: [],
+      tasks: [],
+      models: [],
+      unconfirmed_models: [],
+    }),
+    projects: async () => [project],
+    jobs: async () => [job],
+    findings: async () => [
+      makeFinding({ id: "f-in-window", title: "Window medium finding", severity: "medium", verify_status: "confirmed", disposition: "open" }),
+    ],
+  });
+
+  const root = createRoot(host);
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          MemoryRouter,
+          { initialEntries: ["/"] },
+          createElement(AuthProvider, null, createElement(DashboardPage)),
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 80));
+    });
+    const card = doc.querySelector<HTMLElement>('article[aria-label="发现结构"]');
+    assert.ok(card);
+    const pillByLabel = (label: string) =>
+      [...card.querySelectorAll<HTMLButtonElement>(".ds-sb-sbar-pill")].find(
+        (btn) => btn.querySelector("span")?.textContent === label,
+      );
+    assert.ok(pillByLabel("未分级"));
+    await act(async () => { pillByLabel("未分级")!.click(); });
+    assert.match(doc.body.textContent ?? "", /已加载 0 \/ 1 条发现/);
+
+    await act(async () => { pillByLabel("已反驳")!.click(); });
+    assert.match(doc.body.textContent ?? "", /已加载 0 \/ 1 条发现/);
+
+    await act(async () => { pillByLabel("已确认")!.click(); });
+    assert.match(doc.body.textContent ?? "", /已加载 1 \/ 2 条（仅筛选最近已加载窗口）/);
+  } finally {
+    await act(async () => root.unmount());
+    Object.assign(api, origApi);
+    env.restore();
+  }
+});

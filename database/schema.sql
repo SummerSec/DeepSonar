@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 101);
+INSERT INTO schema_meta (id, version) VALUES ('global', 102);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1179,6 +1179,28 @@ CREATE TABLE shared_asset_version_classifications (
 CREATE INDEX shared_asset_version_classifications_effective_gin_idx
   ON shared_asset_version_classifications USING gin (effective_json);
 
+-- 共享资产按版本使用与服务端访问事实账本（#1807）。
+-- 区分交付/引用/服务端读取成功与拒绝/失败/不可预览；无记录表示未观察到历史记录，不得直接等价于无价值或可删除。
+CREATE TABLE shared_asset_usages (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  asset_id uuid NOT NULL REFERENCES shared_assets(id) ON DELETE CASCADE,
+  version_id uuid NOT NULL REFERENCES shared_asset_versions(id) ON DELETE CASCADE,
+  project_id uuid REFERENCES projects(id) ON DELETE CASCADE,
+  job_id uuid REFERENCES jobs(id) ON DELETE SET NULL,
+  attempt_id uuid REFERENCES job_attempts(id) ON DELETE SET NULL,
+  kind text NOT NULL,
+  result text NOT NULL DEFAULT 'ok',
+  actor_id text,
+  detail_json jsonb NOT NULL DEFAULT '{}',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT shared_asset_usages_kind_check CHECK (kind IN ('candidate', 'delivered', 'cited', 'preview', 'download')),
+  CONSTRAINT shared_asset_usages_result_check CHECK (result IN ('ok', 'denied', 'error', 'unpreviewable'))
+);
+CREATE INDEX shared_asset_usages_version_kind_created_idx
+  ON shared_asset_usages (version_id, kind, result, created_at DESC);
+CREATE INDEX shared_asset_usages_asset_created_idx
+  ON shared_asset_usages (asset_id, created_at DESC);
+
 -- Agent writes are accepted only while the publishing execution still owns a
 -- live lease. The row lock makes this check linearize with terminal/cancel
 -- transitions, so a late sandbox callback cannot publish after termination.
@@ -1213,10 +1235,15 @@ CREATE TRIGGER shared_asset_agent_publish_guard_trigger
 CREATE TABLE shared_asset_project_policies (
   project_id uuid PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
   platform_enabled boolean NOT NULL DEFAULT false,
+  -- 共享资产保留与过期自动归档策略（#1807）：默认关闭，仅由项目管理员显式开启并指定保留天数，且默认仅可恢复归档。
+  retention_enabled boolean NOT NULL DEFAULT false,
+  retention_days integer CHECK (retention_days IS NULL OR (retention_days >= 1 AND retention_days <= 3650)),
+  retention_action text NOT NULL DEFAULT 'archive' CHECK (retention_action IN ('archive')),
   revision bigint NOT NULL DEFAULT 1,
   updated_by text,
   updated_at timestamptz NOT NULL DEFAULT now(),
-  CONSTRAINT shared_asset_project_policies_revision_check CHECK (revision >= 1)
+  CONSTRAINT shared_asset_project_policies_revision_check CHECK (revision >= 1),
+  CONSTRAINT shared_asset_project_policies_retention_check CHECK (NOT retention_enabled OR retention_days IS NOT NULL)
 );
 
 -- 只保存最终报告列出的引用。报告删除时一并清理，历史引用独立于作业挂载清单。

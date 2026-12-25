@@ -199,6 +199,15 @@ export type {
 export { assertWorkspaceWritePath, shellQuote } from "./runtime-host.js";
 export { MODEL_REQUEST_POLICY_BASE_URL, MODEL_REQUEST_POLICY_PATH, MODEL_REQUEST_POLICY_SOURCE, modelRequestPolicyCommand } from "./model-request-policy.js";
 export { DEFAULT_SHELL_COMMAND_TIMEOUT_SEC, PI_SHELL_COMMAND_TIMEOUT_ENV, PI_SHELL_COMMAND_TIMEOUT_PATH, PI_SHELL_COMMAND_TIMEOUT_SOURCE } from "./pi-shell-timeout.js";
+export {
+  DEEPSONAR_CONTROL_CLI_DIR,
+  DEEPSONAR_CONTROL_CLI_ENV,
+  DEEPSONAR_CONTROL_CLI_PATH,
+  DEEPSONAR_CONTROL_CLI_SCRIPT_PATH,
+  DEEPSONAR_CONTROL_CLI_SHIM_SOURCE,
+  DEEPSONAR_CONTROL_CLI_SOURCE,
+  prependControlCliPath,
+} from "./control-cli.js";
 export type {
   AgentCommandConfig,
   AgentMcpConfig,

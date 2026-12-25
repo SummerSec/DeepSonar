@@ -50,6 +50,7 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
   };
   const recoveryButtons = () => [...dom.window.document.querySelectorAll("button")]
     .filter(button => /重新执行|快照重跑|配置重跑/.test(button.textContent ?? ""));
+  const recoverySummary = () => dom.window.document.querySelector('[aria-label="恢复说明"]')?.textContent ?? "";
   try {
     await context.test("settled timeout has one conclusion and no invented recovery action", async () => {
       await mount();
@@ -64,6 +65,7 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
     await context.test("an allowed recovery remains available even without a diagnostic signal", async () => {
       detail.job.execution_state!.allowed_actions = ["request_recovery"];
       await mount();
+      assert.match(recoverySummary(), /可申请恢复.*重新核对/);
       assert.ok(recoveryButtons().length > 0);
       const button = recoveryButtons().find(item => item.textContent === "使用原配置重新执行")!;
       await act(async () => button.click());
@@ -75,8 +77,47 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
     });
     await context.test("viewer and permission read failures cannot offer recovery", async () => {
       scopes = ["jobs:read"]; await mount(); assert.equal(recoveryButtons().length, 0);
+      assert.match(recoverySummary(), /未确认.*操作权限/);
       authError = true; await mount(); assert.equal(recoveryButtons().length, 0);
+      assert.doesNotMatch(recoverySummary(), /可申请恢复/);
       authError = false;
+    });
+    await context.test("#1822 只读说明限定当前执行的进展，不从历史错误推断恢复资格", async t => {
+      const progress = (attempt_id: string, message: string) => ({
+        id: attempt_id, attempt_id, type: "progress", payload_json: { message, summary: "非展示字段" }, job_seq: 1, created_at: "2026-01-01T00:00:00Z",
+      });
+      const record: JobDetail = {
+        ...detail, job: { ...detail.job, status: "orphan", error: "503 retry", execution_state: null },
+        attempts: [{ id: "new", attempt_no: 2 }, { id: "old", attempt_no: 1 }] as JobDetail["attempts"],
+        events: [progress("new", "已整理两份文档"), progress("old", "上次进展")],
+      };
+      const before = calls;
+      t.mock.method(api, "job", async () => record);
+      await mount();
+      assert.match(recoverySummary(), /失联/);
+      assert.match(recoverySummary(), /最近可见进展/);
+      assert.doesNotMatch(recoverySummary(), /已整理两份文档/);
+      assert.match(recoverySummary(), /缺少.*调度器/);
+      assert.doesNotMatch(recoverySummary(), /上次进展|非展示字段|503|可申请恢复/);
+      record.job.status = "failed";
+      Object.assign(record.attempts[0], { outcome_json: { reason: "provision_timeout" } });
+      record.job.execution_state = { authority: "scheduler", status: "failed", allowed_actions: ["inspect_state"], blocker: "repair_budget_exhausted" };
+      record.events = [progress("old", "上次进展")];
+      await mount();
+      assert.match(recoverySummary(), /准备运行环境超时/);
+      assert.match(recoverySummary(), /预算已耗尽/);
+      assert.match(recoverySummary(), /未见.*进展/);
+      record.job.execution_state.blocker = "REPAIR_PAUSED";
+      await mount();
+      assert.match(recoverySummary(), /任务已暂停/);
+      record.job.status = "cancelled";
+      await mount();
+      assert.match(recoverySummary(), /已取消/);
+      assert.doesNotMatch(recoverySummary(), /任务已暂停|可申请恢复/);
+      record.job.status = "succeeded";
+      await mount();
+      assert.equal(recoverySummary(), "");
+      assert.equal(calls, before);
     });
     await context.test("事件快速重复翻页时保留追加页，旧 Job 的恢复结果不写入当前 Job", async context => {
       type Page = Awaited<ReturnType<typeof api.jobEventsPage>>;
@@ -149,14 +190,22 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
     });
     await context.test("unknown effects and missing or mismatched state do not grant retry", async () => {
       scopes = ["jobs:control"];
-      detail.effects = [{ effect_id: "run", effect_kind: "agent_run", status: "unknown" }] as JobDetail["effects"];
+      detail.effects = [{ id: "effect-1", effect_id: "run", effect_kind: "agent_run", status: "unknown" }] as JobDetail["effects"];
       detail.job.execution_state!.allowed_actions = ["reconcile_effects"];
       detail.job.execution_state!.blocker = "effects_require_reconciliation";
       await mount(); assert.equal(recoveryButtons().length, 0);
+      assert.match(recoverySummary(), /外部操作.*管理员.*核对/);
       assert.match(dom.window.document.querySelector('[aria-label="修复反馈"]')!.firstElementChild!.textContent!, /未核实/);
+      const unresolved = detail.effects;
+      detail.effects = [{ ...unresolved[0], effect_kind: "gateway_model_request", usage_awaiting_verification: true }];
+      await mount();
+      assert.match(recoverySummary(), /模型用量待核实/);
+      assert.doesNotMatch(recoverySummary(), /外部操作/);
+      detail.effects = unresolved;
       detail.job.execution_state!.status = "running";
       detail.job.execution_state!.allowed_actions = ["request_recovery"];
       await mount(); assert.equal(recoveryButtons().length, 0);
+      assert.doesNotMatch(recoverySummary(), /可申请恢复/);
       detail.job.execution_state = null;
       await mount(); assert.equal(recoveryButtons().length, 0);
       jobError = true; await mount(); assert.equal(recoveryButtons().length, 0);

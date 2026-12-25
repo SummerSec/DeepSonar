@@ -6,10 +6,14 @@ const checkpointReasons = new Map<string, string>([
   ["HUMAN_CHECKPOINT_SECRET_DETECTED", "保存现场时命中凭据保护规则，平台已停止保存。"],
   ["HUMAN_CHECKPOINT_UNAVAILABLE", "运行资源已释放，没有可供续做的现场记录。"],
   ["HUMAN_CHECKPOINT_EXPIRED", "保存的现场已过期。"],
-  ["HUMAN_CHECKPOINT_SIZE_LIMIT", "现场文件超过保存上限。"],
+  ["HUMAN_CHECKPOINT_FILE_COUNT_LIMIT", "现场文件数量超过保存上限。"],
+  ["HUMAN_CHECKPOINT_SIZE_LIMIT", "现场文件大小超过保存上限。"],
+  ["HUMAN_CHECKPOINT_UNSAFE_FILE", "工作区包含不支持保存的文件类型或链接，平台已停止保存。"],
+  ["HUMAN_CHECKPOINT_PROCESS_CHANGED", "保存现场前进程状态发生变化，平台已停止保存。"],
+  ["HUMAN_CHECKPOINT_PROCESS_NOT_QUIESCENT", "保存现场前工作区进程未能静止，平台已停止保存。"],
   ["HUMAN_CHECKPOINT_TIMEOUT", "保存现场超时。"],
   ["HUMAN_CHECKPOINT_CAPTURE_FAILED", "平台未能保存现场。"],
-  ["HUMAN_CHECKPOINT_SCAN_FAILED", "平台未能完成现场文件检查。"],
+  ["HUMAN_CHECKPOINT_SCAN_FAILED", "平台未能完成现场文件检查，具体原因无法从该错误码细分。"],
   ["HUMAN_CHECKPOINT_FILE_CHANGED", "现场文件在保存期间发生了变化。"],
   ["HUMAN_CHECKPOINT_WORKSPACE_CHANGED", "工作区在保存期间发生了变化。"],
   ["HUMAN_CHECKPOINT_HASH_MISMATCH", "现场文件未通过完整性校验。"],
@@ -64,7 +68,7 @@ export function HumanContinuationReply({ continuation, canvasId, canReply }: {
       <p>回复时间已超过提醒阈值。{showReplyForm && "仍可回复此请求。"}</p>
     )}
     {answered && <p role="status">回复已保存，无需再次回复。</p>}
-    {blocked ? <div role="status" className="text-amber-300">
+    {blocked ? <div role="status" className="text-amber-300 [overflow-wrap:anywhere]">
       <p>断点不可用。{reason ?? "当前运行无法从这个现场继续。"}
         {reason && <>（{blocker}）</>}</p>
       <p>要结束本次运行，有操作权限的人可在运行详情选择「强制退出」并确认。要从头开始，可到项目的「任务工作台」选择「下达任务」，新任务不会继承这个现场。</p>

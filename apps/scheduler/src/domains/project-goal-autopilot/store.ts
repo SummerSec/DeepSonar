@@ -45,6 +45,7 @@ import {
   notifyProjectGoalAutopilot,
   notifyProjectGoalAutopilotInTx,
 } from "./terminal.js";
+import { GOAL_DISPATCHER_CIRCUIT_RESET_REASON_CODE } from "./circuit-breaker.js";
 export {
   GOAL_AUTOPILOT_NOTIFY_CHANNEL,
   notifyProjectGoalAutopilot,
@@ -873,6 +874,19 @@ export async function updateProjectGoalState(
           updated_at = now()
       WHERE id = ${current.id}::uuid
       RETURNING *`;
+
+    if (current.status === "paused" || current.sleep_reason_code === "no_progress_halted") {
+      // 写入人工恢复重置边界，切断恢复前的连续同错计数，确保修复配置后开启全新熔断窗口。
+      await tx`
+        INSERT INTO project_autodispatch_decisions (
+          project_id, goal_round_id, goal_revision, trigger_signal, trigger_canvas_id,
+          outcome, reason_code, reason_detail, state_fingerprint
+        ) VALUES (
+          ${projectId}::uuid, ${current.id}::uuid, ${Number(current.revision)}, 'manual_recheck',
+          NULL, 'skipped_no_change', ${GOAL_DISPATCHER_CIRCUIT_RESET_REASON_CODE},
+          '人工恢复自动推进，已重置同错连续熔断计数。', 'manual_reset'
+        )`;
+    }
 
     await notifyProjectGoalAutopilotInTx(tx, {
       projectId,

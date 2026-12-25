@@ -1,31 +1,31 @@
 {
   "schema": "deepsonar.registry/v2",
   "schema_version": 2,
-  "platform_version": "0.9.0",
+  "platform_version": "0.10.1",
   "platform": {
-    "version": "0.9.0",
-    "commit_sha": "4d3a5b87253e9d9d7a140b8f8d94641f3ac05166",
-    "schema_version": 101,
+    "version": "0.10.1",
+    "commit_sha": "b9b2921d197ca3928ebef559d6a3380c2ff73fb9",
+    "schema_version": 102,
     "images": {
       "scheduler": {
-        "digest": "sha256:77afa275a6d34032ffea0a2e34a16a522c6566308ceda8b08be377d69f5b7c9e",
+        "digest": "sha256:bd08677abd7983662eb1dc67c9f7407487b5e87690b3c9bdfa8b44ce2150456b",
         "platforms": [
           "linux/amd64",
           "linux/arm64"
         ],
         "child_digests": {
-          "linux/amd64": "sha256:f0dfa4ffa7c681c8c4f8131e79417731ecb9c92ae2b7a03a66a504e3a4512e1c",
-          "linux/arm64": "sha256:fbcd18cb64733e6e844a6b9f8fd6fd72c6091c91aa5646bbc621cb2c1c8b96d5"
+          "linux/amd64": "sha256:5ea69afd37d642ef0456167d63d3aa7bf473f76b874237e28f10411575acd508",
+          "linux/arm64": "sha256:1ff78d083b123d393632f5bbc63699c71f87eecbfbaac58463a49a7e8201c077"
         },
         "registry_refs": {
-          "github": "ghcr.io/summersec/deepsonar-scheduler@sha256:77afa275a6d34032ffea0a2e34a16a522c6566308ceda8b08be377d69f5b7c9e",
-          "aliyun-acr": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-scheduler@sha256:77afa275a6d34032ffea0a2e34a16a522c6566308ceda8b08be377d69f5b7c9e"
+          "github": "ghcr.io/summersec/deepsonar-scheduler@sha256:bd08677abd7983662eb1dc67c9f7407487b5e87690b3c9bdfa8b44ce2150456b",
+          "aliyun-acr": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-scheduler@sha256:bd08677abd7983662eb1dc67c9f7407487b5e87690b3c9bdfa8b44ce2150456b"
         },
         "registry_evidence": {
           "github": {
             "available": true,
-            "ref": "ghcr.io/summersec/deepsonar-scheduler@sha256:77afa275a6d34032ffea0a2e34a16a522c6566308ceda8b08be377d69f5b7c9e",
-            "inspect_digest": "sha256:77afa275a6d34032ffea0a2e34a16a522c6566308ceda8b08be377d69f5b7c9e",
+            "ref": "ghcr.io/summersec/deepsonar-scheduler@sha256:bd08677abd7983662eb1dc67c9f7407487b5e87690b3c9bdfa8b44ce2150456b",
+            "inspect_digest": "sha256:bd08677abd7983662eb1dc67c9f7407487b5e87690b3c9bdfa8b44ce2150456b",
             "provenance": "build-push+inspect"
           },
           "dockerhub": {
@@ -35,31 +35,31 @@
           },
           "aliyun-acr": {
             "available": true,
-            "ref": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-scheduler@sha256:77afa275a6d34032ffea0a2e34a16a522c6566308ceda8b08be377d69f5b7c9e",
-            "inspect_digest": "sha256:77afa275a6d34032ffea0a2e34a16a522c6566308ceda8b08be377d69f5b7c9e",
+            "ref": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-scheduler@sha256:bd08677abd7983662eb1dc67c9f7407487b5e87690b3c9bdfa8b44ce2150456b",
+            "inspect_digest": "sha256:bd08677abd7983662eb1dc67c9f7407487b5e87690b3c9bdfa8b44ce2150456b",
             "provenance": "cross-registry-copy+inspect"
           }
         }
       },
       "web": {
-        "digest": "sha256:c2c7cf1c29af4cb62bfbe477f3df59b44be2a807496615118955596ce3d7bceb",
+        "digest": "sha256:3c5ae51e5de25955f6319881cd5b53c8c86388b97539a8460c0d8942c05d8627",
         "platforms": [
           "linux/amd64",
           "linux/arm64"
         ],
         "child_digests": {
-          "linux/amd64": "sha256:9d0808c68d510c25ce78b83f47c917c79bd1fa96e3be6ff3f5816f928a3ebc25",
-          "linux/arm64": "sha256:ec3002ea1444d6f6159a20afb4edf760f5fc38ba254de807f9e62f2d0f2639c0"
+          "linux/amd64": "sha256:e559b23f83b058b350ab890a489ddfc04d51f2b4d90b2f0f4b69483b10851364",
+          "linux/arm64": "sha256:b951f285e55c969460b663820b15871ad5c6951ced28ac4fec22c46216d39028"
         },
         "registry_refs": {
-          "github": "ghcr.io/summersec/deepsonar-web@sha256:c2c7cf1c29af4cb62bfbe477f3df59b44be2a807496615118955596ce3d7bceb",
-          "aliyun-acr": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-web@sha256:c2c7cf1c29af4cb62bfbe477f3df59b44be2a807496615118955596ce3d7bceb"
+          "github": "ghcr.io/summersec/deepsonar-web@sha256:3c5ae51e5de25955f6319881cd5b53c8c86388b97539a8460c0d8942c05d8627",
+          "aliyun-acr": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-web@sha256:3c5ae51e5de25955f6319881cd5b53c8c86388b97539a8460c0d8942c05d8627"
         },
         "registry_evidence": {
           "github": {
             "available": true,
-            "ref": "ghcr.io/summersec/deepsonar-web@sha256:c2c7cf1c29af4cb62bfbe477f3df59b44be2a807496615118955596ce3d7bceb",
-            "inspect_digest": "sha256:c2c7cf1c29af4cb62bfbe477f3df59b44be2a807496615118955596ce3d7bceb",
+            "ref": "ghcr.io/summersec/deepsonar-web@sha256:3c5ae51e5de25955f6319881cd5b53c8c86388b97539a8460c0d8942c05d8627",
+            "inspect_digest": "sha256:3c5ae51e5de25955f6319881cd5b53c8c86388b97539a8460c0d8942c05d8627",
             "provenance": "build-push+inspect"
           },
           "dockerhub": {
@@ -69,31 +69,31 @@
           },
           "aliyun-acr": {
             "available": true,
-            "ref": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-web@sha256:c2c7cf1c29af4cb62bfbe477f3df59b44be2a807496615118955596ce3d7bceb",
-            "inspect_digest": "sha256:c2c7cf1c29af4cb62bfbe477f3df59b44be2a807496615118955596ce3d7bceb",
+            "ref": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-web@sha256:3c5ae51e5de25955f6319881cd5b53c8c86388b97539a8460c0d8942c05d8627",
+            "inspect_digest": "sha256:3c5ae51e5de25955f6319881cd5b53c8c86388b97539a8460c0d8942c05d8627",
             "provenance": "cross-registry-copy+inspect"
           }
         }
       },
       "image-admission": {
-        "digest": "sha256:2553bc1227048960bcb2019271c8240387d0f7f99de4a3d52ea307e0493b0e4b",
+        "digest": "sha256:3f333a15141a521c4020700283d5e83bbb72b7da8a0f1679582798bc4f50e673",
         "platforms": [
           "linux/amd64",
           "linux/arm64"
         ],
         "child_digests": {
-          "linux/amd64": "sha256:4629da5dc3cf33db8f1a4e9c720c6f0ef12c94926e0f53d0f3a7347c90407249",
-          "linux/arm64": "sha256:a79365e3529485d8521e6f2a7b222c55d518f1b9e3ac0ef75b47bf7279317fb7"
+          "linux/amd64": "sha256:e6b5de4d2e265a12aacec632928e194f31633ae856f101da3a689dbfdbb92ca3",
+          "linux/arm64": "sha256:88b646e6f0361e40b284701eeda99b8eba6d0211510b897701f58591c30db8e5"
         },
         "registry_refs": {
-          "github": "ghcr.io/summersec/deepsonar-image-admission@sha256:2553bc1227048960bcb2019271c8240387d0f7f99de4a3d52ea307e0493b0e4b",
-          "aliyun-acr": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-image-admission@sha256:2553bc1227048960bcb2019271c8240387d0f7f99de4a3d52ea307e0493b0e4b"
+          "github": "ghcr.io/summersec/deepsonar-image-admission@sha256:3f333a15141a521c4020700283d5e83bbb72b7da8a0f1679582798bc4f50e673",
+          "aliyun-acr": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-image-admission@sha256:3f333a15141a521c4020700283d5e83bbb72b7da8a0f1679582798bc4f50e673"
         },
         "registry_evidence": {
           "github": {
             "available": true,
-            "ref": "ghcr.io/summersec/deepsonar-image-admission@sha256:2553bc1227048960bcb2019271c8240387d0f7f99de4a3d52ea307e0493b0e4b",
-            "inspect_digest": "sha256:2553bc1227048960bcb2019271c8240387d0f7f99de4a3d52ea307e0493b0e4b",
+            "ref": "ghcr.io/summersec/deepsonar-image-admission@sha256:3f333a15141a521c4020700283d5e83bbb72b7da8a0f1679582798bc4f50e673",
+            "inspect_digest": "sha256:3f333a15141a521c4020700283d5e83bbb72b7da8a0f1679582798bc4f50e673",
             "provenance": "build-push+inspect"
           },
           "dockerhub": {
@@ -103,8 +103,8 @@
           },
           "aliyun-acr": {
             "available": true,
-            "ref": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-image-admission@sha256:2553bc1227048960bcb2019271c8240387d0f7f99de4a3d52ea307e0493b0e4b",
-            "inspect_digest": "sha256:2553bc1227048960bcb2019271c8240387d0f7f99de4a3d52ea307e0493b0e4b",
+            "ref": "crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec/deepsonar-image-admission@sha256:3f333a15141a521c4020700283d5e83bbb72b7da8a0f1679582798bc4f50e673",
+            "inspect_digest": "sha256:3f333a15141a521c4020700283d5e83bbb72b7da8a0f1679582798bc4f50e673",
             "provenance": "cross-registry-copy+inspect"
           }
         }
@@ -166,7 +166,107 @@
             "version": "2026-10-28",
             "sha256": "3ed8b819dca85b2b098af95910a0930994373f154111f46a82bae215f1ca9d82",
             "count": 57
-          }
+          },
+          "tools": [
+            {
+              "name": "git",
+              "version": "1:2.39.5-0+deb12u3",
+              "capabilities": [
+                "source-control"
+              ]
+            },
+            {
+              "name": "python3",
+              "version": "3.11.2-1+b1",
+              "capabilities": [
+                "python-runtime"
+              ]
+            },
+            {
+              "name": "ca-certificates",
+              "version": "20230311+deb12u1",
+              "capabilities": [
+                "tls"
+              ]
+            },
+            {
+              "name": "curl",
+              "version": "7.88.1-10+deb12u15",
+              "capabilities": [
+                "http-client"
+              ]
+            },
+            {
+              "name": "ripgrep",
+              "version": "13.0.0-4+b2",
+              "capabilities": [
+                "search"
+              ]
+            },
+            {
+              "name": "jq",
+              "version": "1.6-2.1+deb12u3",
+              "capabilities": [
+                "json"
+              ]
+            },
+            {
+              "name": "file",
+              "version": "1:5.44-3",
+              "capabilities": [
+                "file-identification"
+              ]
+            },
+            {
+              "name": "unzip",
+              "version": "6.0-28",
+              "capabilities": [
+                "archive"
+              ]
+            },
+            {
+              "name": "xz-utils",
+              "version": "5.4.1-1+deb12u2",
+              "capabilities": [
+                "archive"
+              ]
+            },
+            {
+              "name": "@earendil-works/pi-coding-agent",
+              "version": "1.10.0",
+              "capabilities": [
+                "agent-runtime",
+                "rpc",
+                "platform-control-api"
+              ]
+            },
+            {
+              "name": "@deepseek-ai/dsh",
+              "version": "0.2.2-rc.1",
+              "capabilities": [
+                "agent-runtime",
+                "json-rpc",
+                "platform-control-api"
+              ]
+            },
+            {
+              "name": "pi-observational-memory",
+              "version": "3.1.4",
+              "capabilities": [
+                "observational-memory",
+                "context-compaction",
+                "recall"
+              ]
+            },
+            {
+              "name": "pi-observational-memory-governed",
+              "version": "source-reviewed",
+              "capabilities": [
+                "governed-observational-memory",
+                "gateway-only-model-routing"
+              ]
+            }
+          ]
         }
       ]
     },
@@ -220,7 +320,123 @@
             "version": "2026-10-28",
             "sha256": "9366804794f32c9383b5fe2f7fedd7b8ce195b9a542dd42f282c1521d856c99e",
             "count": 59
-          }
+          },
+          "tools": [
+            {
+              "name": "git",
+              "version": "1:2.39.5-0+deb12u3",
+              "capabilities": [
+                "source-control"
+              ]
+            },
+            {
+              "name": "python3",
+              "version": "3.11.2-1+b1",
+              "capabilities": [
+                "python-runtime"
+              ]
+            },
+            {
+              "name": "ca-certificates",
+              "version": "20230311+deb12u1",
+              "capabilities": [
+                "tls"
+              ]
+            },
+            {
+              "name": "curl",
+              "version": "7.88.1-10+deb12u15",
+              "capabilities": [
+                "http-client"
+              ]
+            },
+            {
+              "name": "ripgrep",
+              "version": "13.0.0-4+b2",
+              "capabilities": [
+                "search"
+              ]
+            },
+            {
+              "name": "jq",
+              "version": "1.6-2.1+deb12u3",
+              "capabilities": [
+                "json"
+              ]
+            },
+            {
+              "name": "file",
+              "version": "1:5.44-3",
+              "capabilities": [
+                "file-identification"
+              ]
+            },
+            {
+              "name": "unzip",
+              "version": "6.0-28",
+              "capabilities": [
+                "archive"
+              ]
+            },
+            {
+              "name": "xz-utils",
+              "version": "5.4.1-1+deb12u2",
+              "capabilities": [
+                "archive"
+              ]
+            },
+            {
+              "name": "binutils",
+              "version": "2.40-2",
+              "capabilities": [
+                "binary-analysis"
+              ]
+            },
+            {
+              "name": "@earendil-works/pi-coding-agent",
+              "version": "1.10.0",
+              "capabilities": [
+                "agent-runtime",
+                "rpc",
+                "platform-control-api"
+              ]
+            },
+            {
+              "name": "@deepseek-ai/dsh",
+              "version": "0.2.2-rc.1",
+              "capabilities": [
+                "agent-runtime",
+                "json-rpc",
+                "platform-control-api"
+              ]
+            },
+            {
+              "name": "pi-web-access",
+              "version": "0.49.0",
+              "capabilities": [
+                "web-search",
+                "content-extract",
+                "url-fetch"
+              ]
+            },
+            {
+              "name": "pi-observational-memory",
+              "version": "3.1.4",
+              "capabilities": [
+                "observational-memory",
+                "context-compaction",
+                "recall"
+              ]
+            },
+            {
+              "name": "pi-observational-memory-governed",
+              "version": "source-reviewed",
+              "capabilities": [
+                "governed-observational-memory",
+                "gateway-only-model-routing"
+              ]
+            }
+          ]
         }
       ]
     },
@@ -274,7 +490,261 @@
             "version": "2026-10-28",
             "sha256": "6a0e482086c25d24341663c10f7c423974c4738253e7917b2ac1f5c40df71c91",
             "count": 79
-          }
+          },
+          "tools": [
+            {
+              "name": "ca-certificates",
+              "version": "20261130",
+              "capabilities": [
+                "tls"
+              ]
+            },
+            {
+              "name": "curl",
+              "version": "8.23.0-2",
+              "capabilities": [
+                "http-client"
+              ]
+            },
+            {
+              "name": "git",
+              "version": "1:2.53.0-1",
+              "capabilities": [
+                "source-control"
+              ]
+            },
+            {
+              "name": "ripgrep",
+              "version": "15.2.0-1",
+              "capabilities": [
+                "search"
+              ]
+            },
+            {
+              "name": "jq",
+              "version": "1.8.2-1",
+              "capabilities": [
+                "json"
+              ]
+            },
+            {
+              "name": "file",
+              "version": "1:5.47-4",
+              "capabilities": [
+                "file-identification"
+              ]
+            },
+            {
+              "name": "unzip",
+              "version": "6.0-32",
+              "capabilities": [
+                "archive"
+              ]
+            },
+            {
+              "name": "xz-utils",
+              "version": "5.8.4-1",
+              "capabilities": [
+                "archive"
+              ]
+            },
+            {
+              "name": "python3",
+              "version": "3.14.8-1",
+              "capabilities": [
+                "python-runtime"
+              ]
+            },
+            {
+              "name": "python3-venv",
+              "version": "3.14.8-1",
+              "capabilities": [
+                "python-runtime"
+              ]
+            },
+            {
+              "name": "binutils",
+              "version": "2.47.50.20261120-1",
+              "capabilities": [
+                "binary-analysis"
+              ]
+            },
+            {
+              "name": "build-essential",
+              "version": "12.12",
+              "capabilities": [
+                "native-build"
+              ]
+            },
+            {
+              "name": "pkg-config",
+              "version": "2.5.1-4",
+              "capabilities": [
+                "native-build"
+              ]
+            },
+            {
+              "name": "golang-go",
+              "version": "2:1.27~1",
+              "capabilities": [
+                "go-runtime",
+                "go-compiler"
+              ]
+            },
+            {
+              "name": "rustc",
+              "version": "1.99.1+dfsg1-1",
+              "capabilities": [
+                "rust-compiler"
+              ]
+            },
+            {
+              "name": "cargo",
+              "version": "1.99.1+dfsg1-1",
+              "capabilities": [
+                "rust-package-manager"
+              ]
+            },
+            {
+              "name": "netcat-openbsd",
+              "version": "1.239-1",
+              "capabilities": [
+                "network-probe",
+                "tcp-udp-client"
+              ]
+            },
+            {
+              "name": "socat",
+              "version": "1.8.1.3-2",
+              "capabilities": [
+                "socket-relay",
+                "protocol-debug"
+              ]
+            },
+            {
+              "name": "openssl",
+              "version": "3.6.5-2",
+              "capabilities": [
+                "tls-debug",
+                "crypto-cli"
+              ]
+            },
+            {
+              "name": "bind9-dnsutils",
+              "version": "1:9.20.31-1",
+              "capabilities": [
+                "dns-query"
+              ]
+            },
+            {
+              "name": "iproute2",
+              "version": "7.3.0-1",
+              "capabilities": [
+                "network-inspection",
+                "socket-inspection"
+              ]
+            },
+            {
+              "name": "procps",
+              "version": "2:4.0.7-1.1",
+              "capabilities": [
+                "process-inspection"
+              ]
+            },
+            {
+              "name": "sqlite3",
+              "version": "3.54.1-2",
+              "capabilities": [
+                "sqlite-cli",
+                "local-db-verification"
+              ]
+            },
+            {
+              "name": "@earendil-works/pi-coding-agent",
+              "version": "1.10.0",
+              "capabilities": [
+                "agent-runtime",
+                "rpc",
+                "platform-control-api"
+              ]
+            },
+            {
+              "name": "@deepseek-ai/dsh",
+              "version": "0.2.2-rc.1",
+              "capabilities": [
+                "agent-runtime",
+                "json-rpc",
+                "platform-control-api"
+              ]
+            },
+            {
+              "name": "node",
+              "version": "24.24.0",
+              "capabilities": [
+                "node-runtime",
+                "node-package-manager"
+              ]
+            },
+            {
+              "name": "uv",
+              "version": "0.14.0",
+              "capabilities": [
+                "python-version-manager",
+                "python-package-manager"
+              ]
+            },
+            {
+              "name": "maven",
+              "version": "3.10.3",
+              "capabilities": [
+                "java-build",
+                "maven-build"
+              ]
+            },
+            {
+              "name": "python",
+              "version": "3.14.6",
+              "capabilities": [
+                "python-runtime",
+                "python-multi-version"
+              ]
+            },
+            {
+              "name": "jdk",
+              "version": "17",
+              "capabilities": [
+                "java-runtime",
+                "java-compiler",
+                "java-multi-version"
+              ]
+            },
+            {
+              "name": "pi-web-access",
+              "version": "0.49.0",
+              "capabilities": [
+                "web-search",
+                "content-extract",
+                "url-fetch"
+              ]
+            },
+            {
+              "name": "pi-observational-memory",
+              "version": "3.1.4",
+              "capabilities": [
+                "observational-memory",
+                "context-compaction",
+                "recall"
+              ]
+            },
+            {
+              "name": "pi-observational-memory-governed",
+              "version": "source-reviewed",
+              "capabilities": [
+                "governed-observational-memory",
+                "gateway-only-model-routing"
+              ]
+            }
+          ]
         }
       ]
     },
@@ -328,7 +798,57 @@
             "version": "2026-10-28",
             "sha256": "2033b7cadb70f9a0f29b11b397327b912252ad50f8a270b58cebb48657d25488",
             "count": 71
-          }
+          },
+          "tools": [
+            {
+              "name": "git",
+              "version": "bundled"
+            },
+            {
+              "name": "git-lfs",
+              "version": "bundled"
+            },
+            {
+              "name": "repo",
+              "version": "bundled"
+            },
+            {
+              "name": "python3",
+              "version": "bundled"
+            },
+            {
+              "name": "python3-requests",
+              "version": "bundled"
+            },
+            {
+              "name": "build-essential",
+              "version": "bundled"
+            },
+            {
+              "name": "ccache",
+              "version": "bundled"
+            },
+            {
+              "name": "cmake",
+              "version": "bundled"
+            },
+            {
+              "name": "ninja",
+              "version": "bundled"
+            },
+            {
+              "name": "hdc",
+              "version": "bundled"
+            },
+            {
+              "name": "node",
+              "version": "bundled"
+            },
+            {
+              "name": "pi",
+              "version": "bundled"
+            }
+          ]
         }
       ]
     },
@@ -382,7 +902,101 @@
             "version": "2026-10-28",
             "sha256": "70ab3e0f6e74355c1ab4d21e41864d7ef707dc3a47818d17df6f3c8ea32a3ca9",
             "count": 77
-          }
+          },
+          "tools": [
+            {
+              "name": "git",
+              "version": "bundled"
+            },
+            {
+              "name": "git-lfs",
+              "version": "bundled"
+            },
+            {
+              "name": "repo",
+              "version": "bundled"
+            },
+            {
+              "name": "python3",
+              "version": "bundled"
+            },
+            {
+              "name": "build-essential",
+              "version": "bundled"
+            },
+            {
+              "name": "ccache",
+              "version": "bundled"
+            },
+            {
+              "name": "cmake",
+              "version": "bundled"
+            },
+            {
+              "name": "ninja",
+              "version": "bundled"
+            },
+            {
+              "name": "clang",
+              "version": "bundled"
+            },
+            {
+              "name": "clang-tidy",
+              "version": "bundled"
+            },
+            {
+              "name": "scan-build",
+              "version": "bundled"
+            },
+            {
+              "name": "llvm-symbolizer",
+              "version": "bundled"
+            },
+            {
+              "name": "compiler-rt",
+              "version": "bundled"
+            },
+            {
+              "name": "gdb",
+              "version": "bundled"
+            },
+            {
+              "name": "objdump",
+              "version": "bundled"
+            },
+            {
+              "name": "addr2line",
+              "version": "bundled"
+            },
+            {
+              "name": "sparse",
+              "version": "bundled"
+            },
+            {
+              "name": "cppcheck",
+              "version": "bundled"
+            },
+            {
+              "name": "bear",
+              "version": "bundled"
+            },
+            {
+              "name": "libasan",
+              "version": "bundled"
+            },
+            {
+              "name": "libubsan",
+              "version": "bundled"
+            },
+            {
+              "name": "node",
+              "version": "bundled"
+            },
+            {
+              "name": "pi",
+              "version": "bundled"
+            }
+          ]
         }
       ]
     },
@@ -436,7 +1050,93 @@
             "version": "2026-10-28",
             "sha256": "eecf00a7fe5eaaa132df16368901331b8fd8706ad7d5bc4669851613f30d80ef",
             "count": 76
-          }
+          },
+          "tools": [
+            {
+              "name": "git",
+              "version": "bundled"
+            },
+            {
+              "name": "git-lfs",
+              "version": "bundled"
+            },
+            {
+              "name": "repo",
+              "version": "bundled"
+            },
+            {
+              "name": "python3",
+              "version": "bundled"
+            },
+            {
+              "name": "build-essential",
+              "version": "bundled"
+            },
+            {
+              "name": "ccache",
+              "version": "bundled"
+            },
+            {
+              "name": "cmake",
+              "version": "bundled"
+            },
+            {
+              "name": "ninja",
+              "version": "bundled"
+            },
+            {
+              "name": "clang",
+              "version": "bundled"
+            },
+            {
+              "name": "llvm-symbolizer",
+              "version": "bundled"
+            },
+            {
+              "name": "compiler-rt",
+              "version": "bundled"
+            },
+            {
+              "name": "libfuzzer",
+              "version": "bundled"
+            },
+            {
+              "name": "afl-fuzz",
+              "version": "bundled"
+            },
+            {
+              "name": "afl-clang-fast",
+              "version": "bundled"
+            },
+            {
+              "name": "gdb",
+              "version": "bundled"
+            },
+            {
+              "name": "objdump",
+              "version": "bundled"
+            },
+            {
+              "name": "addr2line",
+              "version": "bundled"
+            },
+            {
+              "name": "libasan",
+              "version": "bundled"
+            },
+            {
+              "name": "libubsan",
+              "version": "bundled"
+            },
+            {
+              "name": "node",
+              "version": "bundled"
+            },
+            {
+              "name": "pi",
+              "version": "bundled"
+            }
+          ]
         }
       ]
     },
@@ -490,7 +1190,57 @@
             "version": "2026-10-28",
             "sha256": "750b50e29c57b9ef0688c5c1a3790b746293c38c9ad3a4a7d2e909f2d08348de",
             "count": 63
-          }
+          },
+          "tools": [
+            {
+              "name": "git",
+              "version": "bundled"
+            },
+            {
+              "name": "git-partial-clone",
+              "version": "bundled"
+            },
+            {
+              "name": "clang",
+              "version": "bundled"
+            },
+            {
+              "name": "clang-tidy",
+              "version": "bundled"
+            },
+            {
+              "name": "clangd",
+              "version": "bundled"
+            },
+            {
+              "name": "llvm",
+              "version": "bundled"
+            },
+            {
+              "name": "objdump",
+              "version": "bundled"
+            },
+            {
+              "name": "readelf",
+              "version": "bundled"
+            },
+            {
+              "name": "llvm-nm",
+              "version": "bundled"
+            },
+            {
+              "name": "jq",
+              "version": "bundled"
+            },
+            {
+              "name": "node",
+              "version": "bundled"
+            },
+            {
+              "name": "pi",
+              "version": "bundled"
+            }
+          ]
         }
       ]
     },
@@ -544,7 +1294,37 @@
             "version": "2026-10-28",
             "sha256": "dfb0cb648eb0359a80ac4e2f6ba88e2d4488c0c4b7693fffcf17bf1c421f650c",
             "count": 63
-          }
+          },
+          "tools": [
+            {
+              "name": "chromium",
+              "version": "151.0.7922.71"
+            },
+            {
+              "name": "chromium-common",
+              "version": "151.0.7922.71"
+            },
+            {
+              "name": "chromium-headless",
+              "version": "bundled"
+            },
+            {
+              "name": "remote-debugging-cdp",
+              "version": "bundled"
+            },
+            {
+              "name": "playwright-core",
+              "version": "1.66.1"
+            },
+            {
+              "name": "node",
+              "version": "bundled"
+            },
+            {
+              "name": "pi",
+              "version": "bundled"
+            }
+          ]
         }
       ]
     },
@@ -598,7 +1378,61 @@
             "version": "2026-10-28",
             "sha256": "023934c5ef1411adcaaad3b4dbcf57fddb052a10c8eb9a1d99b1a86ace110b05",
             "count": 70
-          }
+          },
+          "tools": [
+            {
+              "name": "clang-16",
+              "version": "bundled"
+            },
+            {
+              "name": "clang++-16",
+              "version": "bundled"
+            },
+            {
+              "name": "lld-16",
+              "version": "bundled"
+            },
+            {
+              "name": "llvm-16",
+              "version": "bundled"
+            },
+            {
+              "name": "compiler-rt",
+              "version": "bundled"
+            },
+            {
+              "name": "libFuzzer-16",
+              "version": "bundled"
+            },
+            {
+              "name": "AFL++",
+              "version": "bundled"
+            },
+            {
+              "name": "binutils",
+              "version": "bundled"
+            },
+            {
+              "name": "v8-source",
+              "version": "bundled"
+            },
+            {
+              "name": "d8",
+              "version": "bundled"
+            },
+            {
+              "name": "v8_json_libfuzzer",
+              "version": "bundled"
+            },
+            {
+              "name": "node",
+              "version": "bundled"
+            },
+            {
+              "name": "pi",
+              "version": "bundled"
+            }
+          ]
         }
       ]
     },
@@ -653,7 +1487,109 @@
             "version": "2026-10-28",
             "sha256": "045cc0506597d14e4c52ad2bd176223791e74185a9f81f3a2aac3c90845579bb",
             "count": 93
-          }
+          },
+          "tools": [
+            {
+              "name": "java",
+              "version": "bundled"
+            },
+            {
+              "name": "jadx",
+              "version": "bundled"
+            },
+            {
+              "name": "apktool",
+              "version": "bundled"
+            },
+            {
+              "name": "bundletool",
+              "version": "bundled"
+            },
+            {
+              "name": "apkeep",
+              "version": "bundled"
+            },
+            {
+              "name": "androguard",
+              "version": "bundled"
+            },
+            {
+              "name": "rust-asc",
+              "version": "bundled"
+            },
+            {
+              "name": "droidasc",
+              "version": "bundled"
+            },
+            {
+              "name": "droidasc-python",
+              "version": "bundled"
+            },
+            {
+              "name": "apkcheckpack",
+              "version": "bundled"
+            },
+            {
+              "name": "readelf",
+              "version": "bundled"
+            },
+            {
+              "name": "objdump",
+              "version": "bundled"
+            },
+            {
+              "name": "r2",
+              "version": "bundled"
+            },
+            {
+              "name": "adb",
+              "version": "bundled"
+            },
+            {
+              "name": "hdc",
+              "version": "bundled"
+            },
+            {
+              "name": "idevice_id",
+              "version": "bundled"
+            },
+            {
+              "name": "ideviceinstaller",
+              "version": "bundled"
+            },
+            {
+              "name": "plistutil",
+              "version": "bundled"
+            },
+            {
+              "name": "iproxy",
+              "version": "bundled"
+            },
+            {
+              "name": "frida",
+              "version": "bundled"
+            },
+            {
+              "name": "objection",
+              "version": "bundled"
+            },
+            {
+              "name": "jq",
+              "version": "bundled"
+            },
+            {
+              "name": "unzip",
+              "version": "bundled"
+            },
+            {
+              "name": "node",
+              "version": "bundled"
+            },
+            {
+              "name": "pi",
+              "version": "bundled"
+            }
+          ]
         }
       ]
     },
@@ -708,7 +1644,41 @@
             "version": "2026-10-28",
             "sha256": "35b784ea995d05ffa440ba43778a59cd4fb05ffe7a25f7ce0c46fa8628bff1f4",
             "count": 61
-          }
+          },
+          "tools": [
+            {
+              "name": "java",
+              "version": "bundled"
+            },
+            {
+              "name": "javac",
+              "version": "bundled"
+            },
+            {
+              "name": "rea",
+              "version": "bundled"
+            },
+            {
+              "name": "rea-agents",
+              "version": "bundled"
+            },
+            {
+              "name": "analyzeHeadless",
+              "version": "bundled"
+            },
+            {
+              "name": "jq",
+              "version": "bundled"
+            },
+            {
+              "name": "node",
+              "version": "bundled"
+            },
+            {
+              "name": "pi",
+              "version": "bundled"
+            }
+          ]
         }
       ]
     }

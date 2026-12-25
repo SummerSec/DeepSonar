@@ -78,6 +78,8 @@ export type FactNodeSnapshot = {
   content_unreadable_reason?: string | null;
   /** Observed content digests keyed by artifact uri (integrity only). */
   observed_content_digests?: Readonly<Record<string, string>> | null;
+  /** 平台托管确定性复现验证器产出的结构化存证摘要（source_role = "platform_verifier"）。 */
+  deterministic_verification?: Record<string, unknown> | null;
 };
 
 export type ArtifactSnapshot = {
@@ -694,6 +696,10 @@ export function factNodeSnapshotsFromEvidenceRows(rows: readonly Record<string, 
       content_unreadable_reason:
         typeof row.content_unreadable_reason === "string" ? row.content_unreadable_reason : null,
       observed_content_digests,
+      deterministic_verification:
+        row.deterministic_verification && typeof row.deterministic_verification === "object" && !Array.isArray(row.deterministic_verification)
+          ? (row.deterministic_verification as Record<string, unknown>)
+          : null,
     });
   }
   return [...byId.values()];

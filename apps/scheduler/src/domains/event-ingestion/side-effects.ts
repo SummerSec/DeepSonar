@@ -11,6 +11,7 @@ import { analysisCompleteGateExpected, type AnalysisGateEffectReconciliation } f
 import { readCanvasEffectCloseSummary } from "../hub-orchestration/close-gate.js";
 import { allowedVerifyTriggerFindingIds } from "../hub-orchestration/waiting-evidence-batch.js";
 import { createHash } from "node:crypto";
+import { assertNormalizedFindingCandidateGate } from "../../finding-impact.js";
 import { findingSourceDigest } from "../artifacts/model.js";
 import { admitTaskOutcomeCandidate } from "../../task-outcome-admission.js";
 import {
@@ -23,6 +24,7 @@ import {
   SubmitPlanResultPayload,
   allowedPlatformTools,
   type PlatformToolName,
+  type SharedAssetIsolationMode,
   type VerificationEvidence,
   type EffectiveFindingProtocol,
   type HubRoleDefinitionPayload,
@@ -252,6 +254,10 @@ export interface EventIngestionSideEffectPorts {
     tx: EventIngestionTransaction,
     jobId: string,
     assets: SharedAssetSelection[],
+    options?: {
+      readonly isolationMode?: SharedAssetIsolationMode | null;
+      readonly maxScopeCandidates?: number;
+    },
   ) => Promise<void>;
   fixedPriorityForJob: (input: { type: string; purpose?: SchedulingPurpose }) => number;
   insertEdgeIfAbsent: (
@@ -1217,7 +1223,9 @@ export function createEventIngestionSideEffectApplication(
       })}
       RETURNING id`;
     if (!roleJob) throw new Error("Hub Intent materialization did not create a Job");
-    await ports.recordJobSharedAssets(tx, roleJob.id as string, snapshot.shared_assets ?? []);
+    await ports.recordJobSharedAssets(tx, roleJob.id as string, snapshot.shared_assets ?? [], {
+      isolationMode: snapshot.shared_assets_policy?.isolation_mode ?? snapshot.shared_assets_isolation_mode ?? null,
+    });
     if (snapshot.workspace_snapshots?.length) {
       await recordJobWorkspaceSnapshots(tx as unknown as typeof sql, roleJob.id as string, snapshot.workspace_snapshots);
     }
@@ -1631,13 +1639,9 @@ export function createEventIngestionSideEffectApplication(
       }
 
       const derivedFrom = normalized.derived_from_finding_ids
-        ? await resolveDerivedFromFindings(tx, {
-            projectId: job.project_id as string,
-            canvasId,
-            composeSeedFindingIds,
-            rawIds: normalized.derived_from_finding_ids,
-          })
+        ? await resolveDerivedFromFindings(tx, { projectId: job.project_id as string, canvasId, composeSeedFindingIds, rawIds: normalized.derived_from_finding_ids })
         : null;
+      assertNormalizedFindingCandidateGate(normalized, { outcomeEvidenceRefs: outcomeAdmission?.claim?.evidence_refs, derivedFromIds: derivedFrom?.ids });
 
       const artifact = await persistArtifact(tx, {
         projectId: job.project_id as string,
@@ -1673,6 +1677,7 @@ export function createEventIngestionSideEffectApplication(
           ...sourceRaw,
           ...(outcomeAdmission ? { task_outcome_admission: outcomeAdmission } : {}),
           ...(normalized.vulnology ? { vulnology: normalized.vulnology } : {}),
+          ...(normalized.deterministic_poc ? { deterministic_poc: normalized.deterministic_poc } : {}),
           ...(derivedFrom && derivedFrom.ids.length > 0 ? { derived_from_finding_ids: derivedFrom.ids } : {}),
           impact: normalized.impact ?? null,
           ...(normalized.quantities && normalized.quantities.length > 0 ? { quantities: normalized.quantities } : {}),

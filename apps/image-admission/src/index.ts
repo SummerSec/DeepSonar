@@ -26,6 +26,7 @@ import {
   validateRuntimeManualPair,
   type RuntimeManualMetadata,
 } from "./runtime-manual.js";
+import { normalizeAdmissionToolsManifest } from "./tool-manifest.js";
 
 const execFileP = promisify(execFile);
 const databaseUrl = process.env.DATABASE_URL ?? "postgres://deepsonar:deepsonar@localhost:5432/deepsonar";
@@ -235,6 +236,7 @@ async function inspectAndScanAuthorized(row: Record<string, unknown>) {
   if (manifest.contract !== "deepsonar.runtime.contract/v1" || !Array.isArray(manifest.tools)) {
     throw new Error("invalid tool manifest contract");
   }
+  const normalizedTools = normalizeAdmissionToolsManifest(manifest.tools);
   let manual: RuntimeManualMetadata | undefined;
   if (manualRequired || manifest.manual !== undefined || labels["io.deepsonar.manuals"] !== undefined) {
     const manualText = await docker([...hardening, `test -f ${RUNTIME_MANUAL_INDEX_PATH} && test -r ${RUNTIME_MANUAL_INDEX_PATH} && cat ${RUNTIME_MANUAL_INDEX_PATH}`]);
@@ -304,7 +306,7 @@ async function inspectAndScanAuthorized(row: Record<string, unknown>) {
   await sql.begin(async (tx) => {
     await tx`
       UPDATE runtime_image_versions SET resolved_ref = ${resolvedRef}, digest = ${digest},
-        platforms_json = ${tx.json(platforms as never)}, tools_json = ${tx.json(manifest.tools as never)},
+        platforms_json = ${tx.json(platforms as never)}, tools_json = ${tx.json(normalizedTools as never)},
         tools_manifest_sha256 = ${toolsManifestSha256},
         sbom_json = ${tx.json(sbom as never)}, signature_json = ${tx.json(signatureScan.signature as never)},
         scan_summary_json = ${tx.json(scanSummary as never)}, size_bytes = ${Number(inspect.Size ?? 0)},

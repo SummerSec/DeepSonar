@@ -1,6 +1,8 @@
 import {
   assetFacets, type AssetClassification, type AssetClassificationChanges, type AssetClassificationDetail,
   type AssetFacet, type AssetSelections, type FindingInconclusiveBody, type FindingVerificationControl,
+  type SharedAssetRetentionAction, type SharedAssetRetentionProjection, type SharedAssetRetentionSweepResult,
+  type SharedAssetUsageSummary, type SharedAssetVersionUsageSummary,
 } from "@deepsonar/shared-types";
 import { AssetWriteError } from "./shared-asset-display";
 /** 调度器 API 类型与请求（vite proxy /api → :3100） */
@@ -242,8 +244,25 @@ export interface DashboardUsage {
   range: { start: string; end: string; days: string[] };
   totals: UsageTokenTotals;
   workloads: Record<UsageWorkload, UsageTokenTotals>;
-  series: Array<UsageTokenCounts & { date: string }>;
+  series: Array<UsageTokenCounts & Pick<UsageTokenTotals, "settled" | "unknown" | "not_reported"> & { date: string }>;
+  reconciliation: {
+    settled_zero: number;
+    prior: { unknown: number; not_reported: number };
+    unconfirmed_jobs: number;
+    unconfirmed_tasks: number;
+    affected_tasks: Array<{
+      project_id: string;
+      project_name: string;
+      canvas_id: string | null;
+      title: string;
+      jobs: number;
+      unknown: number;
+      not_reported: number;
+      last_observed_at: string;
+    }>;
+  };
   projects: Array<UsageTokenCounts & { id: string; name: string; jobs: number; tasks: number }>;
+  task_details_visible: boolean;
   tasks: Array<UsageTokenCounts & {
     canvas_id: string | null;
     title: string;
@@ -294,9 +313,14 @@ export interface SharedAsset {
   created_by_job_id: string | null;
   created_at: string;
   updated_at?: string;
+  usage?: SharedAssetUsageSummary;
+  retention?: SharedAssetRetentionProjection;
 }
 
-export type SavedAsset = SharedAsset & { classification: AssetClassificationDetail };
+export type SavedAsset = SharedAsset & {
+  classification: AssetClassificationDetail;
+  versions_usage?: SharedAssetVersionUsageSummary[];
+};
 
 export interface SharedAssetPreview {
   version_id: string;
@@ -378,7 +402,12 @@ export function attachmentPath(owner: AttachmentOwner, versionId: string) {
     : `/canvases/${encodeURIComponent(owner.canvasId)}/messages/${encodeURIComponent(owner.messageId)}/attachments/${version}`;
 }
 
-export type SharedAssetFilter = Partial<AssetSelections> & { query?: string; unclassified?: AssetFacet; match?: "suggested" };
+export type SharedAssetFilter = Partial<AssetSelections> & {
+  query?: string;
+  labels?: Record<string, string>;
+  unclassified?: AssetFacet;
+  match?: "suggested";
+};
 type SharedAssetQuery = SharedAssetFilter & { limit?: number; offset?: number };
 export type AssetVersionGuard = Pick<SharedAsset, "id" | "version" | "metadata_etag">;
 
@@ -408,9 +437,19 @@ export interface SharedAssetDeleteResult {
 export interface SharedAssetPolicy {
   project_id: string;
   platform_enabled: boolean;
+  retention_enabled?: boolean;
+  retention_days?: number | null;
+  retention_action?: SharedAssetRetentionAction;
   revision: number;
+  updated_by?: string | null;
   updated_at?: string;
 }
+
+export type SharedAssetPolicyPatch = {
+  platform_enabled?: boolean;
+  retention_enabled?: boolean;
+  retention_days?: number | null;
+};
 
 export type SharedAssetCounts = Record<AssetFacet, Record<string, number>> & { exact: number; suggested: number; pending: number };
 export interface SharedAssetPage { items: SharedAsset[]; limit: number; offset: number; result_revision: string; counts: SharedAssetCounts }
@@ -485,6 +524,8 @@ export interface CanvasDelta {
   ended_at: CanvasLifecycleRollup["ended_at"];
   root_status: CanvasLifecycleRollup["root_status"];
   report_status: CanvasLifecycleRollup["report_status"];
+  last_terminal_job_id: CanvasLifecycleRollup["last_terminal_job_id"];
+  last_terminal_job_status: CanvasLifecycleRollup["last_terminal_job_status"];
   projection?: "L0_DELTA";
   live?: boolean;
 }
@@ -2332,6 +2373,9 @@ function directoryQuery(page: SharedAssetQuery) {
     if (page[key] != null && page[key] !== "") params.set(key, String(page[key]));
   }
   for (const key of assetFacets) for (const value of page[key] ?? []) params.append(key, value);
+  for (const [key, value] of Object.entries(page.labels ?? {})) {
+    if (key && value) params.append("label", `${key}=${value}`);
+  }
   return params.size ? `?${params}` : "";
 }
 
@@ -2946,8 +2990,21 @@ export const api = {
   platformSharedAssets: (page: SharedAssetQuery = {}, signal?: AbortSignal) =>
     readDirectory(`/platform/shared-assets${directoryQuery(page)}`, signal),
   sharedAssetPolicy: (projectId: string) => get<SharedAssetPolicy>(`/projects/${projectId}/shared-assets/policy`),
-  updateSharedAssetPolicy: (projectId: string, platform_enabled: boolean) =>
-    send<SharedAssetPolicy>("PATCH", `/projects/${projectId}/shared-assets/policy`, { platform_enabled }),
+  updateSharedAssetPolicy: (projectId: string, input: boolean | SharedAssetPolicyPatch) =>
+    send<SharedAssetPolicy>(
+      "PATCH",
+      `/projects/${projectId}/shared-assets/policy`,
+      typeof input === "boolean" ? { platform_enabled: input } : input,
+    ),
+  sweepSharedAssetRetention: (projectId: string, body: { dry_run?: boolean; limit?: number } = { dry_run: true }) =>
+    send<SharedAssetRetentionSweepResult>("POST", `/projects/${projectId}/shared-assets/retention/sweep`, body),
+  restoreSharedAsset: (id: string) => send<SharedAsset>("POST", `/shared-assets/${id}/restore`),
+  reclassifyPlatformSharedAssets: (body?: { dry_run?: boolean }) =>
+    send<{ scheduled: boolean; dry_run: boolean; scope: "global"; rule_revision: number; pending: number }>(
+      "POST",
+      "/platform/shared-assets/reclassify",
+      body ?? {},
+    ),
   uploadProjectSharedAsset: (projectId: string, file: File, key: string, labels?: Record<string, string>) =>
     uploadSharedAsset(`/projects/${projectId}/shared-assets`, file, key, labels),
   uploadFindingSharedAsset: (findingId: string, file: File, key: string, labels?: Record<string, string>) =>
@@ -3017,6 +3074,22 @@ export const api = {
     send<FindingSummary>("PATCH", `/findings/${id}/verify-status`, body ?? { verify_status: "needs_human" }),
   closeFindingInconclusive: (id: string, body: FindingInconclusiveBody) =>
     send<{ finding_id: string; verify_status: string; round_id: string; mutation_id: string }>("PATCH", `/findings/${id}/verify-status`, body),
+  overrideFindingVulnology: (id: string, body: { reason: string; subject_revision: string }) =>
+    send<{
+      finding_id: string;
+      verify_status: string;
+      formal_verified: boolean;
+      blocking: boolean;
+      override: {
+        actor_id: string;
+        actor_type: string;
+        reason: string;
+        overridden_at: string;
+        subject_revision: string | null;
+        prior_status: string | null;
+      };
+      vulnology: Record<string, unknown> | null;
+    }>("POST", `/findings/${encodeURIComponent(id)}/vulnology/override`, body),
   forceFindingVerify: (id: string, body?: { reason?: string }) =>
     send<{
       finding_id: string;

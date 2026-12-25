@@ -109,6 +109,31 @@ if (testDatabaseUrl) {
         app.inject({ method: "POST", url: `/jobs/${jobId}/${path}`, headers,
           ...(payload ? { payload } : {}) });
 
+      // 扫描失败只解释阻断原因，不代表已获重跑许可，也不能丢弃已保存的回复。
+      const scan = await insertWaitingJob("answered");
+      for (const code of ["HUMAN_CHECKPOINT_FILE_COUNT_LIMIT", "HUMAN_CHECKPOINT_SIZE_LIMIT",
+        "HUMAN_CHECKPOINT_UNSAFE_FILE", "HUMAN_CHECKPOINT_PROCESS_CHANGED",
+        "HUMAN_CHECKPOINT_PROCESS_NOT_QUIESCENT", "HUMAN_CHECKPOINT_SCAN_FAILED"]) {
+        await sql`UPDATE human_requests SET checkpoint_error_code=${code} WHERE id=${scan.requestId}`;
+        for (const path of ["resume", "rerun-current"]) {
+          const result = await call(scan.jobId, path);
+          assert.equal(result.statusCode, 409, result.body);
+          const { error, error_code } = result.json();
+          assert.equal(error_code, code);
+          assert.doesNotMatch(error, /放弃现场|重跑|重新运行|重新执行/);
+          assert.match(error, /无法从原现场继续.*核对.*取消/);
+          if (code === "HUMAN_CHECKPOINT_SCAN_FAILED") assert.match(error, /具体原因不明/);
+        }
+      }
+      const [preserved] = await sql`SELECT j.status, r.status AS reply, r.reply_message_id, r.resumed_at,
+        (SELECT count(*)::int FROM job_attempts WHERE job_id=j.id) AS attempts
+        FROM jobs j JOIN human_requests r ON r.job_id=j.id WHERE r.id=${scan.requestId}`;
+      assert.equal(preserved.status, "waiting_human");
+      assert.equal(preserved.reply, "answered");
+      assert.ok(preserved.reply_message_id);
+      assert.equal(preserved.resumed_at, null);
+      assert.equal(preserved.attempts, 1);
+
       const ready = await insertWaitingJob("answered");
       const { humanSnapshotDigest } = await import("./domains/job-control/human-continuation-store.js");
       const manifest = { v: 2, mode: "structured", files: [], job_id: ready.jobId,

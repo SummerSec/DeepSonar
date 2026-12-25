@@ -11,6 +11,13 @@ export const HUMAN_CHECKPOINT_MAX_FILES = 256;
 export const HUMAN_CHECKPOINT_MAX_BYTES = 64*1024*1024;
 export const HUMAN_CHECKPOINT_FILE_BYTES = 8*1024*1024;
 export const HUMAN_CHECKPOINT_MANIFEST_VERSION = 2;
+const CHECKPOINT_SCAN_EXIT_ERRORS = new Map<number, string>([
+  [101, "HUMAN_CHECKPOINT_FILE_COUNT_LIMIT"],
+  [102, "HUMAN_CHECKPOINT_SIZE_LIMIT"],
+  [103, "HUMAN_CHECKPOINT_UNSAFE_FILE"],
+  [104, "HUMAN_CHECKPOINT_PROCESS_CHANGED"],
+  [105, "HUMAN_CHECKPOINT_PROCESS_NOT_QUIESCENT"],
+]);
 const SafeFilePath = z.string().min(1).max(512).refine(value => !value.startsWith("/") && !value.includes("\\") && !/[\x00-\x1f\x7f:]/.test(value)
   && !value.split("/").some(part => !part || part === "." || part === ".." || part.startsWith(".deepsonar")
     || [".git",".ssh",".aws",".config",".claude",".pi",".codex",".opencode"].includes(part)
@@ -62,7 +69,12 @@ export async function captureCheckpointFiles(host:RuntimeHost,requestId:string,e
   if(!processBaseline) throw new Error("HUMAN_CHECKPOINT_PROCESS_BASELINE_UNAVAILABLE");
   const guard=await guardCheckpointMutations(host);
   try {
-  const script=`import os,json,stat,hashlib
+  const script=`import os,sys,json,stat,hashlib
+scan_exit_codes={'HUMAN_CHECKPOINT_FILE_COUNT_LIMIT':101,'HUMAN_CHECKPOINT_SIZE_LIMIT':102,'HUMAN_CHECKPOINT_UNSAFE_FILE':103,'HUMAN_CHECKPOINT_PROCESS_CHANGED':104,'HUMAN_CHECKPOINT_PROCESS_NOT_QUIESCENT':105}
+def on_scan_error(kind,value,_tb):
+ code=scan_exit_codes.get(value.args[0]) if kind is RuntimeError and len(value.args)==1 and isinstance(value.args[0],str) else None
+ sys.exit(code if code is not None else 1)
+sys.excepthook=on_scan_error
 ${checkpointQuiescenceScript([...processBaseline,guard.identity])}
 root='/workspace'
 files=[]
@@ -84,10 +96,11 @@ for directory,dirs,names in os.walk(root,followlinks=False):
   with open(full,'rb') as source: digest=hashlib.sha256(source.read(${HUMAN_CHECKPOINT_FILE_BYTES}+1)).hexdigest()
   files.append({'path':relative,'bytes':info.st_size,'sha256':digest,'mode':0o600|(info.st_mode&0o100)})
   total+=info.st_size
-  if len(files)>${HUMAN_CHECKPOINT_MAX_FILES} or total>${HUMAN_CHECKPOINT_MAX_BYTES}: raise RuntimeError('HUMAN_CHECKPOINT_SIZE_LIMIT')
+  if len(files)>${HUMAN_CHECKPOINT_MAX_FILES}: raise RuntimeError('HUMAN_CHECKPOINT_FILE_COUNT_LIMIT')
+  if total>${HUMAN_CHECKPOINT_MAX_BYTES}: raise RuntimeError('HUMAN_CHECKPOINT_SIZE_LIMIT')
 print(json.dumps(files))`;
   const scan=await host.run(`python3 - <<'DEEPSONAR_CHECKPOINT'\n${script}\nDEEPSONAR_CHECKPOINT`,{cwd:"/workspace",timeoutMs:30_000});
-  if(scan.exitCode!==0) throw new Error("HUMAN_CHECKPOINT_SCAN_FAILED");
+  if(scan.exitCode!==0) throw new Error(CHECKPOINT_SCAN_EXIT_ERRORS.get(scan.exitCode)??"HUMAN_CHECKPOINT_SCAN_FAILED");
   const candidates=CheckpointFiles.parse(JSON.parse(scan.stdout));
   const files:z.infer<typeof CheckpointFile>[]=[];
   for(const file of candidates) {

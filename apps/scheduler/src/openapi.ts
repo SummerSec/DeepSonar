@@ -5,8 +5,8 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
-import { assetCorrection, assetDelete, assetDetails, assetDirectory, assetPolicyResponses, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
-import { HumanRequestGuidance, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody } from "@deepsonar/shared-types";
+import { assetCorrection, assetDelete, assetDetails, assetDirectory, assetPolicyResponses, assetReclassifyResponses, assetRetentionSweep, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
+import { HumanRequestGuidance, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody, VulnologyOverrideBody } from "@deepsonar/shared-types";
 import { PlanGoalReviewBinding } from "./domains/plan-protocol/criterion-model.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,6 +14,7 @@ import { ALL_SCOPES } from "./auth.js";
 import { config } from "./config.js";
 import { FINDING_DISPOSITIONS } from "./finding-disposition.js";
 import { RUNTIME_IMAGE_REGISTRY_CHANNELS } from "./runtime-image-registry-contract.js";
+import { CanvasDetailResponseSchema, LatestFinishedJobSchema } from "./domains/canvas/openapi.js";
 import { KNOWLEDGE_MANAGEMENT_OPERATIONS } from "./domains/project-knowledge/openapi.js";
 import { PROGRAM_ELIGIBILITY_OPERATIONS, PROGRAM_ELIGIBILITY_OPENAPI_SCHEMAS } from "./domains/program-eligibility/openapi.js";
 import { FINDING_RELATION_OPERATIONS, FINDING_RELATION_SCHEMAS } from "./domains/project-finding-research/relation-openapi.js";
@@ -1086,7 +1087,7 @@ const OPS: Op[] = [
     path: "/dashboard/usage",
     summary: "用量账本看板",
     description:
-      "聚合 job_usage_ledger（含缓存读/写 token）。models 含 settled/unknown/not_reported 计数；unconfirmed_models 按未确认请求数降序列出最多 8 项，保留零 token 项并区分 main/observational_memory。period=day|week|month 为 Asia/Shanghai 滚动窗口；period=custom 时 from/to 为含首尾的日历日或 ISO 时刻，跨度最长 366 天。可选 project_id / canvas_id（指定 canvas_id 时附加 task_context_trend 轮次上下文与缓存命中率趋势）。不定价。项目级 token 只看到本项目。",
+      "按 observed_at 汇总 job_usage_ledger。series 和 models 含 settled、unknown、not_reported 计数。unconfirmed_models 列出未确认请求数最多的 8 项，保留零 token 项并区分 main 和 observational_memory。reconciliation 含本期已确认零用量 settled_zero、未确认涉及的去重 unconfirmed_jobs 和 unconfirmed_tasks、按项目和任务归组的 affected_tasks。期前仍未确认的 prior 只列 unknown 和 not_reported 笔数。period=day|week|month 按北京时间。自定义 from/to 日历日含首尾，ISO 时刻含起点不含终点，跨度最长 366 天。可选 project_id，项目级 token 只看到本项目。仅 projects:read 时 task_details_visible=false，tasks 与 reconciliation.affected_tasks 为空数组。另有 tasks:read 才返回本期任务明细并允许按 canvas_id 查询，指定画布时附加 task_context_trend。不定价。",
     scope: "projects:read",
     tags: ["Dashboard"],
     query: {
@@ -1099,6 +1100,7 @@ const OPS: Op[] = [
     responses: {
       "200": { description: "用量账本聚合" },
       "400": { description: "period 不是 day/week/month/custom，或自定义时间非法、倒序、超长或缺失" },
+      "403": { description: "项目范围不匹配、缺少项目读取权限或指定画布时缺少 tasks:read" },
     },
   },
   {
@@ -1267,13 +1269,31 @@ const OPS: Op[] = [
   // shared assets
   { method: "get", path: "/projects/{id}/shared-assets", summary: "项目共享资产目录", scope: "assets:read", tags: ["Shared Assets"], ...assetDirectory },
   { method: "post", path: "/projects/{id}/shared-assets", summary: "上传项目共享资产（x-asset-key 指定逻辑路径）", scope: "assets:write", tags: ["Shared Assets"], ...assetUpload },
-  { method: "get", path: "/projects/{id}/shared-assets/policy", summary: "项目共享资产策略", scope: "assets:read", tags: ["Shared Assets"], responses: assetPolicyResponses },
-  { method: "patch", path: "/projects/{id}/shared-assets/policy", summary: "更新项目对平台共享资产的访问设置", scope: "assets:write", tags: ["Shared Assets"], responses: assetPolicyResponses, body: { type: "object", required: ["platform_enabled"], additionalProperties: false, properties: { platform_enabled: { type: "boolean" } } } },
+  { method: "get", path: "/projects/{id}/shared-assets/policy", summary: "项目共享资产策略（含平台开关与保留期设置）", scope: "assets:read", tags: ["Shared Assets"], responses: assetPolicyResponses },
+  { method: "patch", path: "/projects/{id}/shared-assets/policy", summary: "更新项目对平台共享资产的访问设置及可选保留期策略（默认关闭自动归档）", scope: "assets:write", tags: ["Shared Assets"], responses: assetPolicyResponses, body: { type: "object", additionalProperties: false, properties: { platform_enabled: { type: "boolean" }, retention_enabled: { type: "boolean" }, retention_days: { type: "integer", minimum: 1, maximum: 3650, nullable: true } } } },
+  { method: "post", path: "/projects/{id}/shared-assets/retention/sweep", summary: "项目共享资产保留期影响预览（默认 dry_run=true）或按显式开启策略执行可恢复归档", scope: "assets:write", tags: ["Shared Assets"], ...assetRetentionSweep },
   { method: "get", path: "/findings/{id}/shared-assets", summary: "Finding 只读工作包目录", scope: "assets:read", tags: ["Shared Assets"], ...assetDirectory },
   { method: "post", path: "/findings/{id}/shared-assets", summary: "上传 Finding 共享资产", scope: "assets:write", tags: ["Shared Assets"], ...assetUpload },
   { method: "get", path: "/platform/shared-assets", summary: "平台共享资产目录（管理员）", scope: "assets:manage", tags: ["Shared Assets"], ...assetDirectory },
   { method: "post", path: "/platform/shared-assets", summary: "上传平台共享资产（管理员）", scope: "assets:manage", tags: ["Shared Assets"], ...assetUpload },
+  {
+    method: "post",
+    path: "/platform/shared-assets/reclassify",
+    summary: "预览或唤醒全平台活跃共享资产的全局规则补算（管理员）",
+    description: "仅限具备 assets:manage 的管理员调用；传 {dry_run: true} 时仅统计全局待补算数量且不调度后台维护任务，否则唤醒全局补算并记入全局范围审计。",
+    scope: "assets:manage",
+    tags: ["Shared Assets"],
+    body: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        dry_run: { type: "boolean", description: "为 true 时只读预览全局 pending 数量，不唤醒后台补算任务。" },
+      },
+    },
+    responses: assetReclassifyResponses,
+  },
   { method: "post", path: "/shared-assets/{id}/archive", summary: "归档共享资产（保留历史版本，拒绝隔离资产）", scope: "assets:write", tags: ["Shared Assets"] },
+  { method: "post", path: "/shared-assets/{id}/restore", summary: "恢复已归档的共享资产至活跃目录（拒绝隔离资产或同路径冲突）", scope: "assets:write", tags: ["Shared Assets"] },
   { method: "get", path: "/shared-assets/{id}/content", summary: "下载活跃资产当前版本，校验完整文件后返回", scope: "assets:read", tags: ["Shared Assets"], responses: AssetContentResponses },
   { method: "get", path: "/shared-assets/{id}/preview", summary: "预览活跃资产当前版本，校验完整文件后截断文本（上限 128 KiB）", scope: "assets:read", tags: ["Shared Assets"], responses: AssetReadErrors },
   { method: "get", path: "/shared-assets/{id}", summary: "只读当前文件信息和分类依据，不读取正文", scope: "assets:read", tags: ["Shared Assets"], responses: { "200": assetDetails } },
@@ -1460,7 +1480,7 @@ const OPS: Op[] = [
         type: "array",
         items: {
           type: "object",
-          required: ["id", "title", "status", "job_count", "active_count", "execution_active_count", "pending_count", "has_running_job", "execution_state"],
+          required: ["id", "title", "status", "job_count", "active_count", "execution_active_count", "pending_count", "has_running_job", "execution_state", ...LatestFinishedJobSchema.required],
           properties: {
             id: { type: "string" },
             title: { type: "string" },
@@ -1483,7 +1503,8 @@ const OPS: Op[] = [
             report_status: { type: "string", nullable: true },
             finding_count: { type: "integer", minimum: 0 },
             confirmed_count: { type: "integer", minimum: 0 },
-            last_job_id: { type: "string", format: "uuid", nullable: true },
+            ...LatestFinishedJobSchema.properties,
+            last_job_id: { type: "string", format: "uuid", nullable: true, description: "最近创建的工作编号，按 created_at、id 依次降序选取。" },
             last_job_status: { type: "string", nullable: true },
             last_job_priority: { type: "integer", nullable: true },
             last_job_at: { type: "string", format: "date-time", nullable: true },
@@ -1492,7 +1513,7 @@ const OPS: Op[] = [
       },
     },
   },
-  { method: "get", path: "/canvases/{id}", summary: "画布节点与边", description: "canvas 投影 execution_state、execution_active_count、pending_count 与 has_running_job。", scope: "tasks:read", tags: ["Tasks"] },
+  { method: "get", path: "/canvases/{id}", summary: "画布节点与边", description: "canvas 投影 execution_state、execution_active_count、pending_count 与 has_running_job。", scope: "tasks:read", tags: ["Tasks"], responses: { "200": CanvasDetailResponseSchema } },
   {
     method: "get",
     path: "/canvases/{id}/broadcasts",
@@ -1599,7 +1620,7 @@ const OPS: Op[] = [
     scope: "jobs:control",
     tags: ["Tasks"],
   },
-  { method: "get", path: "/canvases/{id}/summary", summary: "画布 L0 骨架（带 durable revision）", description: "canvas 投影 execution_state、execution_active_count、pending_count 与 has_running_job。", scope: "tasks:read", tags: ["Tasks"] },
+  { method: "get", path: "/canvases/{id}/summary", summary: "画布 L0 骨架（带 durable revision）", description: "canvas 投影 execution_state、execution_active_count、pending_count 与 has_running_job。", scope: "tasks:read", tags: ["Tasks"], responses: { "200": CanvasDetailResponseSchema } },
   {
     method: "get",
     path: "/canvases/{id}/delta",
@@ -1609,6 +1630,7 @@ const OPS: Op[] = [
     tags: ["Tasks"],
     query: { since: { type: "string", pattern: "^[0-9]+$" } },
     requiredQuery: ["since"],
+    responses: { "200": LatestFinishedJobSchema },
   },
   {
     method: "get",
@@ -2500,6 +2522,45 @@ const OPS: Op[] = [
     scope: "findings:write",
     tags: ["Findings"],
     body: z.toJSONSchema(FindingVerifyStatusBody, { target: "openapi-3.0", io: "input" }) as Record<string, unknown>,
+  },
+  {
+    method: "post",
+    path: "/findings/{id}/vulnology/override",
+    summary: "管理员记录 Finding 的 Vulnology 形式化验证复核备注",
+    description: "仅限 admin 权限，必填原因与当前 subject_revision（不匹配返回 409）。同事务写入不可变审计（finding.vulnology.override）与内部复核备注，绝不解除或绕过自动形式化/完整性门禁，不伪造 formal_verified=true，不改写历史验证轮次或 verify_status，且导出报告不披露内部操作人标识与备注正文。",
+    scope: "admin",
+    tags: ["Findings"],
+    body: z.toJSONSchema(VulnologyOverrideBody, { target: "openapi-3.0", io: "input" }) as Record<string, unknown>,
+    responses: {
+      "200": {
+        type: "object",
+        additionalProperties: false,
+        required: ["finding_id", "verify_status", "formal_verified", "blocking", "override", "vulnology"],
+        properties: {
+          finding_id: { type: "string", format: "uuid" },
+          verify_status: { type: "string" },
+          formal_verified: { type: "boolean" },
+          blocking: { type: "boolean" },
+          override: {
+            type: "object",
+            required: ["actor_id", "actor_type", "reason", "overridden_at", "subject_revision", "prior_status"],
+            properties: {
+              actor_id: { type: "string" },
+              actor_type: { type: "string" },
+              reason: { type: "string" },
+              overridden_at: { type: "string" },
+              subject_revision: { type: "string", nullable: true },
+              prior_status: { type: "string", nullable: true },
+            },
+          },
+          vulnology: { type: "object", additionalProperties: true, nullable: true },
+        },
+      },
+      "400": { description: "复核原因或 subject_revision 缺失/非法", content: { "application/json": { schema: ErrorSchema } } },
+      "403": { description: "非平台管理员（缺少 admin 权限）", content: { "application/json": { schema: ErrorSchema } } },
+      "404": { description: "Finding 不存在", content: { "application/json": { schema: ErrorSchema } } },
+      "409": { description: "subject_revision 缺失或与当前对象不一致", content: { "application/json": { schema: ErrorSchema } } },
+    },
   },
   {
     method: "post",
