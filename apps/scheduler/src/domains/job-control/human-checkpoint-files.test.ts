@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawnSync, spawn } from "node:child_process";
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type { RuntimeHost } from "@deepsonar/runtime-sandbox";
 import { config } from "../../config.js";
 import { captureCheckpointFiles, checkpointHash, HumanCheckpointManifest, putCheckpointFile, readCheckpointFile, restoreCheckpointFiles,
-  HUMAN_CHECKPOINT_FILE_BYTES } from "./human-checkpoint-files.js";
+  HUMAN_CHECKPOINT_FILE_BYTES, HUMAN_CHECKPOINT_MAX_FILES } from "./human-checkpoint-files.js";
 import { checkpointQuiescenceScript } from "./human-checkpoint-process.js";
 import { CHECKPOINT_MUTATION_GUARD } from "./human-checkpoint-mutation.js";
 import { checkpointGuardFixture } from "./human-checkpoint-fixture.js";
@@ -300,4 +300,117 @@ test("进程基线读取遇到不可解析输出时失败闭合并返回稳定�
   await assert.rejects(readCheckpointProcessBaseline(hostWith({ exitCode: 0, stdout: '{"pid":1}' })));
   await assert.rejects(readCheckpointProcessBaseline(hostWith({ exitCode: 2, stdout: "" })),
     /HUMAN_CHECKPOINT_PROCESS_BASELINE_UNAVAILABLE/u);
+});
+
+test("#1826 断点扫描按可信固定码区分文件数量、字节、类型、进程静止与执行异常且不泄漏原始输出", { skip: process.platform === "win32" }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "checkpoint-scan-diag-"));
+  const previous = config.storage.blobDir;
+  Reflect.set(config.storage, "blobDir", path.join(root, "blobs"));
+  let reads = 0;
+  let puts = 0;
+  function scannerHost(workspace: string, quiescenceReplacement = ""): RuntimeHost {
+    return {
+      run: async (command: string) => {
+        const executable = command
+          .replace(checkpointQuiescenceScript(["90001:12345"]), quiescenceReplacement)
+          .replaceAll("/workspace", workspace);
+        const result = spawnSync("/bin/sh", ["-c", executable], { encoding: "utf8", timeout: 10_000 });
+        return { exitCode: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
+      },
+      runAsync: async () => checkpointGuardFixture(),
+      readWorkspaceFile: async (filename: string) => { reads++; return readFile(filename.replace("/workspace", workspace)); },
+    } as unknown as RuntimeHost;
+  }
+  const captureOpts = { putFile: async (bytes: Buffer) => { puts++; return { bytes: bytes.length, sha256: checkpointHash(bytes) }; } };
+  try {
+    // 1. 文件数量超限
+    const countDir = path.join(root, "count");
+    await mkdir(countDir);
+    for (let i = 0; i <= HUMAN_CHECKPOINT_MAX_FILES; i++) await writeFile(path.join(countDir, `f-${i}.txt`), "x");
+    await assert.rejects(captureCheckpointFiles(scannerHost(countDir), randomUUID(), [], [], [], captureOpts),
+      /^Error: HUMAN_CHECKPOINT_FILE_COUNT_LIMIT$/);
+
+    // 2. 单文件字节超限
+    const singleSizeDir = path.join(root, "single-size");
+    await mkdir(singleSizeDir);
+    const bigFile = path.join(singleSizeDir, "big.bin");
+    await writeFile(bigFile, "");
+    await truncate(bigFile, HUMAN_CHECKPOINT_FILE_BYTES + 1);
+    await assert.rejects(captureCheckpointFiles(scannerHost(singleSizeDir), randomUUID(), [], [], [], captureOpts),
+      /^Error: HUMAN_CHECKPOINT_SIZE_LIMIT$/);
+
+    // 3. 总字节超限（9 * 8 MiB = 72 MiB > 64 MiB）
+    const totalSizeDir = path.join(root, "total-size");
+    await mkdir(totalSizeDir);
+    for (let i = 0; i < 9; i++) {
+      const part = path.join(totalSizeDir, `chunk-${i}.bin`);
+      await writeFile(part, "");
+      await truncate(part, HUMAN_CHECKPOINT_FILE_BYTES);
+    }
+    await assert.rejects(captureCheckpointFiles(scannerHost(totalSizeDir), randomUUID(), [], [], [], captureOpts),
+      /^Error: HUMAN_CHECKPOINT_SIZE_LIMIT$/);
+
+    // 4. 不支持的文件类型或链接（符号链接文件、符号链接目录、硬链接）
+    const symFileDir = path.join(root, "sym-file");
+    await mkdir(symFileDir);
+    await writeFile(path.join(symFileDir, "real.txt"), "ok");
+    await symlink(path.join(symFileDir, "real.txt"), path.join(symFileDir, "link.txt"));
+    await assert.rejects(captureCheckpointFiles(scannerHost(symFileDir), randomUUID(), [], [], [], captureOpts),
+      /^Error: HUMAN_CHECKPOINT_UNSAFE_FILE$/);
+
+    const symDirRoot = path.join(root, "sym-dir");
+    const outsideDir = path.join(root, "outside-dir");
+    await mkdir(symDirRoot);
+    await mkdir(outsideDir);
+    await symlink(outsideDir, path.join(symDirRoot, "linked-sub"));
+    await assert.rejects(captureCheckpointFiles(scannerHost(symDirRoot), randomUUID(), [], [], [], captureOpts),
+      /^Error: HUMAN_CHECKPOINT_UNSAFE_FILE$/);
+
+    const hardLinkDir = path.join(root, "hard-link");
+    await mkdir(hardLinkDir);
+    await writeFile(path.join(hardLinkDir, "a.txt"), "ok");
+    await link(path.join(hardLinkDir, "a.txt"), path.join(hardLinkDir, "b.txt"));
+    await assert.rejects(captureCheckpointFiles(scannerHost(hardLinkDir), randomUUID(), [], [], [], captureOpts),
+      /^Error: HUMAN_CHECKPOINT_UNSAFE_FILE$/);
+
+    // 5. 扫描器运行异常：即使文件名包含 HUMAN_CHECKPOINT_SIZE_LIMIT 也不得误判为文件限制
+    const permDir = path.join(root, "perm-error");
+    await mkdir(permDir);
+    const unreadable = path.join(permDir, "HUMAN_CHECKPOINT_SIZE_LIMIT");
+    await writeFile(unreadable, "synthetic-secret-body");
+    await chmod(unreadable, 0o000);
+    try {
+      await assert.rejects(captureCheckpointFiles(scannerHost(permDir), randomUUID(), [], [], [], captureOpts),
+        /^Error: HUMAN_CHECKPOINT_SCAN_FAILED$/);
+    } finally { await chmod(unreadable, 0o600); }
+
+    // 6. 进程静止阶段失败不得误判为文件限制
+    const emptyDir = path.join(root, "empty");
+    await mkdir(emptyDir);
+    await assert.rejects(
+      captureCheckpointFiles(scannerHost(emptyDir, "raise RuntimeError('HUMAN_CHECKPOINT_PROCESS_CHANGED')\n"), randomUUID(), [], [], [], captureOpts),
+      /^Error: HUMAN_CHECKPOINT_PROCESS_CHANGED$/);
+    await assert.rejects(
+      captureCheckpointFiles(scannerHost(emptyDir, "raise RuntimeError('HUMAN_CHECKPOINT_PROCESS_NOT_QUIESCENT')\n"), randomUUID(), [], [], [], captureOpts),
+      /^Error: HUMAN_CHECKPOINT_PROCESS_NOT_QUIESCENT$/);
+    await assert.rejects(
+      captureCheckpointFiles(scannerHost(emptyDir, "raise OSError('proc unavailable /workspace/secret')\n"), randomUUID(), [], [], [], captureOpts),
+      /^Error: HUMAN_CHECKPOINT_SCAN_FAILED$/);
+
+    // 7. 未知退出码与伪造 stderr 不得覆盖诊断或泄漏原始输出
+    for (const exitCode of [1, 2, 127, 137]) {
+      const host = {
+        run: async () => ({ exitCode, stdout: "HUMAN_CHECKPOINT_SIZE_LIMIT", stderr: "RuntimeError: HUMAN_CHECKPOINT_UNSAFE_FILE /workspace/private-secret" }),
+        runAsync: async () => checkpointGuardFixture(),
+        readWorkspaceFile: async () => { reads++; return Buffer.alloc(0); },
+      } as unknown as RuntimeHost;
+      await assert.rejects(captureCheckpointFiles(host, randomUUID(), [], [], [], captureOpts),
+        /^Error: HUMAN_CHECKPOINT_SCAN_FAILED$/);
+    }
+    assert.equal(reads, 0, "blocked scans must not read workspace files");
+    assert.equal(puts, 0, "blocked scans must not persist checkpoint blobs");
+  } finally {
+    Reflect.set(config.storage, "blobDir", previous);
+    await rm(root, { recursive: true, force: true });
+  }
 });

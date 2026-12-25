@@ -1575,7 +1575,7 @@ test("OM Gateway enforces frozen workload quotas and durable attribution over of
     const endAt = new Date(new Date(observedRange.last_at).getTime() + 1);
     const window = resolveUsageWindow({ period: "custom", from: firstAt, to: endAt.toISOString(), now: endAt });
     assert.ok(!("error_code" in window));
-    const projected = await loadDashboardUsage({ window, projectId });
+    const projected = await loadDashboardUsage({ window, projectId, canReadTasks: true });
     const totals = await sql`SELECT workload, count(*)::int AS requests, sum(total_tokens)::int AS tokens
       FROM job_usage_ledger
       WHERE project_id=${projectId} AND observed_at >= ${window.start} AND observed_at < ${window.endExclusive}
@@ -1590,6 +1590,7 @@ test("OM Gateway enforces frozen workload quotas and durable attribution over of
         projected: projected.models.map(({ provider, model, workload, requests }) => ({ provider, model, workload, requests })),
         ledger: await sql`SELECT provider,model,workload,count(*)::int AS requests
           FROM job_usage_ledger WHERE project_id=${projectId} GROUP BY provider,model,workload` }));
+    assert.ok(projected.tasks.length > 0, "授权账本应包含夹具的主任务用量");
     assert.equal(projected.tasks.reduce((sum, row) => sum + row.total_tokens, 0) <= projected.workloads.main.total_tokens, true);
     const quality = buildQualityReport(await loadQualityContext({ kind: "project", project_id: projectId, canvas_id: null }));
     assert.equal(quality.cost.total_tokens, 0, "no Finding is charged for memory-only usage");

@@ -394,6 +394,69 @@ test("JobsPage uses sequential polling so slow /jobs requests never livelock, an
   }
 });
 
+test("#1825 切换项目及撤回权限后，账本清除旧明细并忽略迟到响应", async (t) => {
+  const env = installDom();
+  const { createRoot } = await import("react-dom/client");
+  const { MemoryRouter } = await import("react-router-dom");
+  const { AuthProvider, useAuth } = await import("./auth");
+  const { setLocalToken } = await import("./auth-session");
+  const { writeUsageLedgerCollapsed } = await import("./usage-ledger");
+  const { UsageLedgerBoard } = await import("./UsageLedgerBoard");
+  const root = createRoot(document.getElementById("root")!);
+  t.after(async () => {
+    await act(async () => root.unmount());
+    setLocalToken("");
+    env.restore();
+  });
+  let scopes = ["projects:read", "tasks:read"];
+  setLocalToken("本地合成身份");
+  t.mock.method(api, "authStatus", async () => ({ auth_required: true }));
+  t.mock.method(api, "authMe", async () => ({ authenticated: true, auth_required: true,
+    actor: { type: "api_token", name: "测试", scopes }, user: null }));
+  const counts = { requests: 1, unknown: 1, not_reported: 0, settled: 0, jobs: 1, tasks: 1, projects: 1,
+    input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+  function board(id: string) {
+    const item = { ...counts, project_id: id, project_name: id, canvas_id: id, title: `任务-${id}`, last_observed_at: "2026-08-19T01:00:00Z" };
+    return { task_details_visible: true, totals: counts, workloads: { main: counts, observational_memory: counts },
+      range: { days: ["2026-08-19"] }, series: [], projects: [], tasks: [item], models: [], unconfirmed_models: [],
+      reconciliation: { prior: { unknown: 1, not_reported: 0 }, unconfirmed_jobs: 1, unconfirmed_tasks: 1,
+        settled_zero: 0, affected_tasks: [item] } };
+  }
+  const pending = deferred<ReturnType<typeof board>>();
+  const read = t.mock.method(api, "dashboardUsage", async ({ project_id }: { project_id: string }) =>
+    project_id === "b" ? pending.promise : board(project_id));
+  let refresh!: () => Promise<void>;
+  function Ledger({ id, task }: { id: string; task: boolean }) {
+    refresh = useAuth().refresh;
+    return <UsageLedgerBoard scope={task ? "task" : "project"} projectId={id} canvasId={task ? id : undefined} />;
+  }
+  const render = async (id: string, task = false) => {
+    writeUsageLedgerCollapsed("测试", `project:${id}`, false);
+    await act(async () => root.render(<MemoryRouter><AuthProvider><Ledger id={id} task={task} /></AuthProvider></MemoryRouter>));
+  };
+  await render("a");
+  assert.match(document.body.textContent!, /任务-a/);
+  await render("b");
+  assert.doesNotMatch(document.body.textContent!, /任务-a/);
+  await render("c");
+  assert.match(document.body.textContent!, /任务-c/);
+  scopes = ["projects:read"];
+  await act(async () => refresh());
+  await act(async () => pending.resolve(board("b")));
+  assert.match(document.body.textContent!, /本期未确认 1 笔/);
+  assert.doesNotMatch(document.body.textContent!, /任务-[abc]|任务（主任务）/);
+  assert.equal(document.querySelector('a[href*="/tasks/"]'), null);
+  const calls = read.mock.callCount();
+  await render("c", true);
+  assert.equal(read.mock.callCount(), calls);
+  assert.match(document.body.textContent!, /无权/);
+  scopes = [];
+  await act(async () => refresh());
+  await render("c");
+  assert.doesNotMatch(document.body.textContent!, /本期未确认/);
+  assert.equal(read.mock.callCount(), calls);
+});
+
 test("ProjectLayout aborts stale api.projects request when switching projectId", async () => {
   const env = installDom("http://127.0.0.1/projects/proj-a/tasks");
   const { createRoot } = await import("react-dom/client");

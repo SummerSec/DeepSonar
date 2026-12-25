@@ -27,6 +27,7 @@ function task(overrides: Partial<DashboardTaskRow> = {}): DashboardTaskRow {
     active_count: 1,
     root_status: "running",
     report_status: null,
+    last_terminal_job_status: null,
     ...overrides,
   };
 }
@@ -165,4 +166,26 @@ test("overview aggregates totals, 7-day trend, top projects, and recent activity
   assert.deepEqual(overview.active_projects.map((project) => project.id), ["p-hot", "p-quiet"]);
   assert.deepEqual(overview.recent_activity.map((item) => item.id), ["a2", "a1"]);
   assert.equal(fillDistribution(["a", "b"], [{ key: "b", count: 2 }, { key: "c", count: 9 }]).find((item) => item.key === "a")?.count, 0);
+});
+
+test("#1821 dashboard task classification matches web lifecycle for started abnormal terminal jobs and negative cases", () => {
+  const startedTerminal = {
+    active_count: 0,
+    job_count: 1,
+    started_at: "2026-08-19T02:10:00.000Z",
+    ended_at: "2026-08-19T03:00:00.000Z",
+    root_status: "active",
+    report_status: null,
+  };
+  assert.equal(classifyDashboardTask(task({ ...startedTerminal, last_terminal_job_status: "failed" }), NOW), "failed");
+  assert.equal(classifyDashboardTask(task({ ...startedTerminal, last_terminal_job_status: "orphan" }), NOW), "failed");
+  assert.equal(classifyDashboardTask(task({ ...startedTerminal, last_terminal_job_status: "timeout" }), NOW), "failed");
+
+  // Negative cases: cancelled, rerun succeeded, valid report, paused, active concurrent job.
+  assert.equal(classifyDashboardTask(task({ ...startedTerminal, last_terminal_job_status: "cancelled" }), NOW), "idle");
+  assert.equal(classifyDashboardTask(task({ ...startedTerminal, job_count: 2, last_terminal_job_status: "succeeded" }), NOW), "unfinished");
+  assert.equal(classifyDashboardTask(task({ ...startedTerminal, report_status: "succeeded", last_terminal_job_status: "failed" }), NOW), "completed");
+  assert.equal(classifyDashboardTask(task({ ...startedTerminal, root_status: "succeeded", last_terminal_job_status: "orphan" }), NOW), "completed");
+  assert.equal(classifyDashboardTask(task({ ...startedTerminal, target_json: { execution_control: { paused: true } }, last_terminal_job_status: "failed" }), NOW), "paused");
+  assert.equal(classifyDashboardTask(task({ ...startedTerminal, active_count: 1, ended_at: null, last_terminal_job_status: "failed" }), NOW), "running");
 });

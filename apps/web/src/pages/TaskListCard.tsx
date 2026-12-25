@@ -14,7 +14,7 @@ import { ActionButton, SemanticChip } from "../components/interactions/ActionPri
 import { targetLine } from "../TaskList";
 import {
   ACTIVE_TASK_JOB_STATUSES,
-  deriveTaskLifecycle,
+  deriveCanvasLifecycle,
   readScheduledStartAt,
 } from "../task-lifecycle";
 import { formatBeijingTime } from "../task-schedule";
@@ -48,20 +48,7 @@ export function TaskListCard({
   onDelete: (canvas: CanvasSummary) => void;
 }) {
   const scheduledStartAt = readScheduledStartAt(canvas.target_json);
-  const lifecycle = deriveTaskLifecycle({
-    status: canvas.status,
-    activeCount: canvas.active_count,
-    jobCount: canvas.job_count,
-    rootStatus: canvas.root_status,
-    reportStatus: canvas.report_status,
-    endedAt: canvas.ended_at,
-    startedAt: canvas.started_at,
-    scheduledStartAt,
-    executionState: canvas.execution_state,
-    executionActiveCount: canvas.execution_active_count,
-    pendingCount: canvas.pending_count,
-    nowMs: clock,
-  });
+  const lifecycle = deriveCanvasLifecycle(canvas, clock);
   const isActive = lifecycle.isActive;
   const isScheduled = lifecycle.status === "scheduled";
   const isArchived = lifecycle.status === "archived";
@@ -149,17 +136,23 @@ export function TaskListCard({
             <p className="mt-1 line-clamp-1 text-[11px] leading-4 text-zinc-500">
               {scheduleLabel
                 ? `计划 ${scheduleLabel} 开始`
-                : targetLine(canvas.target_json) || "任务正在等待范围解析"}
+                : targetLine(canvas.target_json) || (canvas.ended_at ? lifecycle.reason : "任务正在等待范围解析")}
             </p>
           </div>
           <div className="flex shrink-0 flex-col items-end gap-1">
             <span
               className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[10px] font-medium ring-1"
+              title={lifecycle.reason}
               style={{ color: lifecycle.color, background: `${lifecycle.color}18`, borderColor: `${lifecycle.color}38` }}
             >
               {lifecycle.label}
             </span>
-            {canvas.last_job_status && (
+            {lifecycle.interrupted && canvas.last_terminal_job_id ? (
+              <Link className="text-[12px] text-[var(--accent)] hover:underline"
+                to={`/projects/${projectId}/tasks/${canvas.id}?job=${encodeURIComponent(canvas.last_terminal_job_id)}`}>
+                查看中断详情
+              </Link>
+            ) : canvas.last_job_status && (
               <span className="font-mono text-[9px] text-zinc-500">
                 最近运行 · {STATUS_LABEL[canvas.last_job_status] ?? canvas.last_job_status}
               </span>

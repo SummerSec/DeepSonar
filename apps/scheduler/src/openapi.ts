@@ -14,6 +14,7 @@ import { ALL_SCOPES } from "./auth.js";
 import { config } from "./config.js";
 import { FINDING_DISPOSITIONS } from "./finding-disposition.js";
 import { RUNTIME_IMAGE_REGISTRY_CHANNELS } from "./runtime-image-registry-contract.js";
+import { CanvasDetailResponseSchema, LatestFinishedJobSchema } from "./domains/canvas/openapi.js";
 import { KNOWLEDGE_MANAGEMENT_OPERATIONS } from "./domains/project-knowledge/openapi.js";
 import { PROGRAM_ELIGIBILITY_OPERATIONS, PROGRAM_ELIGIBILITY_OPENAPI_SCHEMAS } from "./domains/program-eligibility/openapi.js";
 import { FINDING_RELATION_OPERATIONS, FINDING_RELATION_SCHEMAS } from "./domains/project-finding-research/relation-openapi.js";
@@ -1086,7 +1087,7 @@ const OPS: Op[] = [
     path: "/dashboard/usage",
     summary: "用量账本看板",
     description:
-      "聚合 job_usage_ledger（含缓存读/写 token）。models 含 settled/unknown/not_reported 计数；unconfirmed_models 按未确认请求数降序列出最多 8 项，保留零 token 项并区分 main/observational_memory。period=day|week|month 为 Asia/Shanghai 滚动窗口；period=custom 时 from/to 为含首尾的日历日或 ISO 时刻，跨度最长 366 天。可选 project_id / canvas_id（指定 canvas_id 时附加 task_context_trend 轮次上下文与缓存命中率趋势）。不定价。项目级 token 只看到本项目。",
+      "按 observed_at 汇总 job_usage_ledger。series 和 models 含 settled、unknown、not_reported 计数。unconfirmed_models 列出未确认请求数最多的 8 项，保留零 token 项并区分 main 和 observational_memory。reconciliation 含本期已确认零用量 settled_zero、未确认涉及的去重 unconfirmed_jobs 和 unconfirmed_tasks、按项目和任务归组的 affected_tasks。期前仍未确认的 prior 只列 unknown 和 not_reported 笔数。period=day|week|month 按北京时间。自定义 from/to 日历日含首尾，ISO 时刻含起点不含终点，跨度最长 366 天。可选 project_id，项目级 token 只看到本项目。仅 projects:read 时 task_details_visible=false，tasks 与 reconciliation.affected_tasks 为空数组。另有 tasks:read 才返回本期任务明细并允许按 canvas_id 查询，指定画布时附加 task_context_trend。不定价。",
     scope: "projects:read",
     tags: ["Dashboard"],
     query: {
@@ -1099,6 +1100,7 @@ const OPS: Op[] = [
     responses: {
       "200": { description: "用量账本聚合" },
       "400": { description: "period 不是 day/week/month/custom，或自定义时间非法、倒序、超长或缺失" },
+      "403": { description: "项目范围不匹配、缺少项目读取权限或指定画布时缺少 tasks:read" },
     },
   },
   {
@@ -1478,7 +1480,7 @@ const OPS: Op[] = [
         type: "array",
         items: {
           type: "object",
-          required: ["id", "title", "status", "job_count", "active_count", "execution_active_count", "pending_count", "has_running_job", "execution_state"],
+          required: ["id", "title", "status", "job_count", "active_count", "execution_active_count", "pending_count", "has_running_job", "execution_state", ...LatestFinishedJobSchema.required],
           properties: {
             id: { type: "string" },
             title: { type: "string" },
@@ -1501,7 +1503,8 @@ const OPS: Op[] = [
             report_status: { type: "string", nullable: true },
             finding_count: { type: "integer", minimum: 0 },
             confirmed_count: { type: "integer", minimum: 0 },
-            last_job_id: { type: "string", format: "uuid", nullable: true },
+            ...LatestFinishedJobSchema.properties,
+            last_job_id: { type: "string", format: "uuid", nullable: true, description: "最近创建的工作编号，按 created_at、id 依次降序选取。" },
             last_job_status: { type: "string", nullable: true },
             last_job_priority: { type: "integer", nullable: true },
             last_job_at: { type: "string", format: "date-time", nullable: true },
@@ -1510,7 +1513,7 @@ const OPS: Op[] = [
       },
     },
   },
-  { method: "get", path: "/canvases/{id}", summary: "画布节点与边", description: "canvas 投影 execution_state、execution_active_count、pending_count 与 has_running_job。", scope: "tasks:read", tags: ["Tasks"] },
+  { method: "get", path: "/canvases/{id}", summary: "画布节点与边", description: "canvas 投影 execution_state、execution_active_count、pending_count 与 has_running_job。", scope: "tasks:read", tags: ["Tasks"], responses: { "200": CanvasDetailResponseSchema } },
   {
     method: "get",
     path: "/canvases/{id}/broadcasts",
@@ -1617,7 +1620,7 @@ const OPS: Op[] = [
     scope: "jobs:control",
     tags: ["Tasks"],
   },
-  { method: "get", path: "/canvases/{id}/summary", summary: "画布 L0 骨架（带 durable revision）", description: "canvas 投影 execution_state、execution_active_count、pending_count 与 has_running_job。", scope: "tasks:read", tags: ["Tasks"] },
+  { method: "get", path: "/canvases/{id}/summary", summary: "画布 L0 骨架（带 durable revision）", description: "canvas 投影 execution_state、execution_active_count、pending_count 与 has_running_job。", scope: "tasks:read", tags: ["Tasks"], responses: { "200": CanvasDetailResponseSchema } },
   {
     method: "get",
     path: "/canvases/{id}/delta",
@@ -1627,6 +1630,7 @@ const OPS: Op[] = [
     tags: ["Tasks"],
     query: { since: { type: "string", pattern: "^[0-9]+$" } },
     requiredQuery: ["since"],
+    responses: { "200": LatestFinishedJobSchema },
   },
   {
     method: "get",
