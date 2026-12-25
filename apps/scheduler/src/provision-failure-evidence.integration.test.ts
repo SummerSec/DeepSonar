@@ -335,6 +335,134 @@ test("provision diagnostics commit before cleanup and read back only through the
     assert.equal((await sql`SELECT id FROM audit_logs
       WHERE resource_id = ${mismatchedJob.jobId} AND action = 'job.provision_adopted'`).length, 0);
 
+    // #1838：晚到孤儿容器安全收养（严格终态 + sandbox_id IS NULL + 非 never_started +
+    // 原创建宿主唯一精确匹配 + recordAdoptedLease 返回 true）。
+    const lateOrphanRunner = (
+      items: { resourceId: string; jobId: string; attemptId: string }[] | null,
+      leaseOk = true,
+      recordedLeases: { sandboxId: string; jobId: string; attemptId: string }[] = [],
+    ) => ({
+      listOnCreateHost: async (filter: { jobId: string; attemptId: string }) => (
+        items === null ? null : items.filter((resource) =>
+          resource.jobId === filter.jobId && resource.attemptId === filter.attemptId)
+      ),
+      recordAdoptedLease: async (input: { sandboxId: string; jobId: string; attemptId: string }) => {
+        if (leaseOk) recordedLeases.push(input);
+        return leaseOk;
+      },
+      listResources: async () => { throw new Error("不得回退到跨宿主列表"); },
+    }) as unknown as Parameters<typeof adoption.adoptLateOrphanProvisionSandbox>[0]["runner"];
+
+    const terminalLateJob = async (effect?: { status: "effect_pending" | "unknown" | "settled"; outcome?: Record<string, unknown> }) => {
+      const job = await adoptJob();
+      if (effect) {
+        await sql.begin(tx => attempts.beginEffect(tx as unknown as typeof sql, job.attemptId, {
+          effectId: "provision:1", kind: "provision", step: 1, replayPolicy: "never",
+          resourceIdentity: { job_id: job.jobId, attempt_id: job.attemptId },
+        }));
+        if (effect.status !== "effect_pending") {
+          await sql`UPDATE job_attempt_effects SET status = ${effect.status},
+            settlement_json = ${sql.json((effect.outcome ?? {}) as never)}
+            WHERE attempt_id = ${job.attemptId} AND effect_id = 'provision:1'`;
+        }
+      }
+      await sql`UPDATE jobs SET status = 'failed', finished_at = now(), error = 'timed out' WHERE id = ${job.jobId}`;
+      await sql`UPDATE job_attempts SET status = 'failed', phase = 'terminal', finished_at = now() WHERE id = ${job.attemptId}`;
+      return job;
+    };
+
+    // 成功路径：effect 已被 reconcile 结算为 not_applied，仍可安全收养并仅写回 job_attempts.sandbox_id。
+    const lateOk = await terminalLateJob({ status: "settled", outcome: { outcome: "not_applied" } });
+    const recordedLeases: { sandboxId: string; jobId: string; attemptId: string }[] = [];
+    assert.equal(await adoption.adoptLateOrphanProvisionSandbox({
+      runner: lateOrphanRunner([{ resourceId: "sbx-late-ok", ...lateOk }], true, recordedLeases),
+      jobId: lateOk.jobId, attemptId: lateOk.attemptId, resourceId: "sbx-late-ok",
+    }), "adopted_late_orphan");
+    assert.deepEqual(recordedLeases, [{ sandboxId: "sbx-late-ok", jobId: lateOk.jobId, attemptId: lateOk.attemptId }]);
+    const [lateRow] = await sql`
+      SELECT j.status AS job_status, j.sandbox_id AS job_sandbox, j.agent_snapshot_json,
+             a.status AS attempt_status, a.sandbox_id AS attempt_sandbox
+        FROM jobs j JOIN job_attempts a ON a.job_id = j.id WHERE a.id = ${lateOk.attemptId}`;
+    assert.equal(lateRow.job_status, "failed");
+    assert.equal(lateRow.job_sandbox, null, "晚到孤儿收养只更新 job_attempts.sandbox_id");
+    assert.deepEqual(lateRow.agent_snapshot_json, { agent_cli: "pi" });
+    assert.equal(lateRow.attempt_status, "failed");
+    assert.equal(lateRow.attempt_sandbox, "sbx-late-ok");
+    const [lateAudit] = await sql`SELECT after_json FROM audit_logs
+      WHERE action = 'job.provision_adopted' AND resource_id = ${lateOk.jobId}`;
+    assert.equal(lateAudit.after_json.outcome, "adopted_late_orphan");
+    assert.equal(lateAudit.after_json.sandbox_id, "sbx-late-ok");
+    assert.equal(lateAudit.after_json.create_host_scope, "in_memory_only");
+
+    // 拒绝：never_started / external_effect=false、无 effect、非终态、已有 sandbox_id。
+    const neverStarted = await terminalLateJob({ status: "settled", outcome: { result: "never_started", external_effect: false } });
+    assert.equal(await adoption.adoptLateOrphanProvisionSandbox({
+      runner: lateOrphanRunner([{ resourceId: "sbx-never", ...neverStarted }]),
+      jobId: neverStarted.jobId, attemptId: neverStarted.attemptId, resourceId: "sbx-never",
+    }), "not_recorded");
+    const noEffect = await terminalLateJob();
+    assert.equal(await adoption.adoptLateOrphanProvisionSandbox({
+      runner: lateOrphanRunner([{ resourceId: "sbx-no-effect", ...noEffect }]),
+      jobId: noEffect.jobId, attemptId: noEffect.attemptId, resourceId: "sbx-no-effect",
+    }), "not_recorded");
+    const activeLate = await adoptJob();
+    await sql.begin(tx => attempts.beginEffect(tx as unknown as typeof sql, activeLate.attemptId, {
+      effectId: "provision:1", kind: "provision", step: 1, replayPolicy: "never",
+      resourceIdentity: { job_id: activeLate.jobId, attempt_id: activeLate.attemptId },
+    }));
+    assert.equal(await adoption.adoptLateOrphanProvisionSandbox({
+      runner: lateOrphanRunner([{ resourceId: "sbx-active", ...activeLate }]),
+      jobId: activeLate.jobId, attemptId: activeLate.attemptId, resourceId: "sbx-active",
+    }), "not_recorded");
+    const boundLate = await terminalLateJob({ status: "unknown", outcome: { result: "unknown_effect" } });
+    await sql`UPDATE job_attempts SET sandbox_id = 'sbx-existing' WHERE id = ${boundLate.attemptId}`;
+    assert.equal(await adoption.adoptLateOrphanProvisionSandbox({
+      runner: lateOrphanRunner([{ resourceId: "sbx-other", ...boundLate }]),
+      jobId: boundLate.jobId, attemptId: boundLate.attemptId, resourceId: "sbx-other",
+    }), "not_recorded");
+
+    // 拒绝：原创建宿主未知、不存在、重复匹配、resourceId 不匹配、recordAdoptedLease 返回 false。
+    const leaseFail = await terminalLateJob({ status: "unknown", outcome: { result: "unknown_effect" } });
+    assert.equal(await adoption.adoptLateOrphanProvisionSandbox({
+      runner: lateOrphanRunner(null),
+      jobId: leaseFail.jobId, attemptId: leaseFail.attemptId, resourceId: "sbx-lf",
+    }), "unconfirmed");
+    assert.equal(await adoption.adoptLateOrphanProvisionSandbox({
+      runner: lateOrphanRunner([]),
+      jobId: leaseFail.jobId, attemptId: leaseFail.attemptId, resourceId: "sbx-lf",
+    }), "absent");
+    assert.equal(await adoption.adoptLateOrphanProvisionSandbox({
+      runner: lateOrphanRunner([{ resourceId: "sbx-lf-1", ...leaseFail }, { resourceId: "sbx-lf-2", ...leaseFail }]),
+      jobId: leaseFail.jobId, attemptId: leaseFail.attemptId, resourceId: "sbx-lf-1",
+    }), "duplicate");
+    assert.equal(await adoption.adoptLateOrphanProvisionSandbox({
+      runner: lateOrphanRunner([{ resourceId: "sbx-different", ...leaseFail }]),
+      jobId: leaseFail.jobId, attemptId: leaseFail.attemptId, resourceId: "sbx-lf",
+    }), "not_recorded");
+    assert.equal(await adoption.adoptLateOrphanProvisionSandbox({
+      runner: lateOrphanRunner([{ resourceId: "sbx-lf", ...leaseFail }], false),
+      jobId: leaseFail.jobId, attemptId: leaseFail.attemptId, resourceId: "sbx-lf",
+    }), "unconfirmed");
+    const [leaseFailRow] = await sql`SELECT sandbox_id FROM job_attempts WHERE id = ${leaseFail.attemptId}`;
+    assert.equal(leaseFailRow.sandbox_id, null);
+    assert.equal((await sql`SELECT id FROM audit_logs
+      WHERE resource_id = ${leaseFail.jobId} AND action = 'job.provision_adopted'`).length, 0);
+
+    // 审计失败时原子回滚 job_attempts.sandbox_id。
+    const lateUnaudited = await terminalLateJob({ status: "unknown", outcome: { result: "unknown_effect" } });
+    await sql`ALTER TABLE audit_logs ADD CONSTRAINT test_reject_late_adoption
+      CHECK (action <> 'job.provision_adopted' OR after_json->>'outcome' <> 'adopted_late_orphan') NOT VALID`;
+    try {
+      await assert.rejects(adoption.adoptLateOrphanProvisionSandbox({
+        runner: lateOrphanRunner([{ resourceId: "sbx-late-rb", ...lateUnaudited }]),
+        jobId: lateUnaudited.jobId, attemptId: lateUnaudited.attemptId, resourceId: "sbx-late-rb",
+      }), (error: { code?: string }) => error.code === "23514");
+      const [rbRow] = await sql`SELECT sandbox_id FROM job_attempts WHERE id = ${lateUnaudited.attemptId}`;
+      assert.equal(rbRow.sandbox_id, null);
+    } finally {
+      await sql`ALTER TABLE audit_logs DROP CONSTRAINT test_reject_late_adoption`;
+    }
+
     // 采纳写的是持续审计，项目只能留壳，不能硬删（gate-contract 棘轮）。
     const { deleteProjectsLeavingAuditShells } = await import("./test-project-teardown.js");
     await sql`DELETE FROM jobs WHERE project_id = ${adoptionProject}`;

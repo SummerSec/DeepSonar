@@ -4,10 +4,12 @@ import { getProcessGauge } from "./metrics.js";
 import {
   cleanupManagedResourcesOnce,
   loadProtectedWarmPoolSandboxIds,
+  removeOrAdoptLateOrphanContainer,
   resetResourceCleanupStateForTests,
   shouldCleanupManagedResources,
   type DesiredStateCleanupDependencies,
 } from "./resource-cleanup.js";
+import { canAdoptLateOrphanEffect } from "./provision-adoption.js";
 import { refreshSharedAssetsOrphanMetrics } from "./reconcile.js";
 
 const activeJob = "11111111-1111-4111-8111-111111111111";
@@ -327,4 +329,49 @@ test("loadProtectedWarmPoolSandboxIds includes active worker_sandbox_leases duri
     "sbx-pending-host-cleanup",
     "sbx-running-job",
   ]);
+});
+
+test("#1838 canAdoptLateOrphanEffect accepts unknown/pending/not_applied and rejects never_started/planned", () => {
+  assert.equal(canAdoptLateOrphanEffect(null), false);
+  assert.equal(canAdoptLateOrphanEffect(undefined), false);
+  assert.equal(canAdoptLateOrphanEffect({ status: "planned", settlement_json: {} }), false);
+  assert.equal(canAdoptLateOrphanEffect({ status: "settled", settlement_json: { result: "never_started", external_effect: false } }), false);
+  assert.equal(canAdoptLateOrphanEffect({ status: "settled", settlement_json: { external_effect: false } }), false);
+  assert.equal(canAdoptLateOrphanEffect({ status: "effect_pending", settlement_json: {} }), true);
+  assert.equal(canAdoptLateOrphanEffect({ status: "unknown", settlement_json: { result: "unknown_effect" } }), true);
+  assert.equal(canAdoptLateOrphanEffect({ status: "settled", settlement_json: { outcome: "not_applied" } }), true);
+});
+
+test("#1838 removeOrAdoptLateOrphanContainer retries removal only after adopted_late_orphan", async () => {
+  let removeCalls = 0;
+  let adoptCalls = 0;
+  // Normal removal succeeds immediately without invoking adoption.
+  assert.equal(await removeOrAdoptLateOrphanContainer({
+    removeOnce: async () => { removeCalls += 1; return true; },
+    adoptLateOrphan: async () => { adoptCalls += 1; return "adopted_late_orphan"; },
+  }), true);
+  assert.equal(removeCalls, 1);
+  assert.equal(adoptCalls, 0);
+
+  // Late orphan adopted -> retries removal once and succeeds.
+  removeCalls = 0;
+  adoptCalls = 0;
+  assert.equal(await removeOrAdoptLateOrphanContainer({
+    removeOnce: async () => { removeCalls += 1; return removeCalls === 2; },
+    adoptLateOrphan: async () => { adoptCalls += 1; return "adopted_late_orphan"; },
+  }), true);
+  assert.equal(removeCalls, 2);
+  assert.equal(adoptCalls, 1);
+
+  // Unconfirmed / absent / duplicate / not_recorded -> never retries removal.
+  for (const outcome of ["unconfirmed", "absent", "duplicate", "not_recorded"] as const) {
+    removeCalls = 0;
+    adoptCalls = 0;
+    assert.equal(await removeOrAdoptLateOrphanContainer({
+      removeOnce: async () => { removeCalls += 1; return false; },
+      adoptLateOrphan: async () => { adoptCalls += 1; return outcome; },
+    }), false);
+    assert.equal(removeCalls, 1, outcome);
+    assert.equal(adoptCalls, 1, outcome);
+  }
 });

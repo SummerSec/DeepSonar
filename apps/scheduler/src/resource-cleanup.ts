@@ -7,6 +7,7 @@ import {
 } from "@deepsonar/runtime-sandbox";
 import { sql } from "./db.js";
 import { inc, setGauge } from "./metrics.js";
+import { adoptLateOrphanProvisionSandbox, type LateOrphanAdoptionOutcome } from "./provision-adoption.js";
 import { runner, sharedAssetsVolumeManager, workspaceSnapshotVolumeManager } from "./runtime.js";
 import { reapOrphanWorkspaceSnapshotVolumes } from "./domains/workspace-snapshots/index.js";
 import {
@@ -87,6 +88,17 @@ export function shouldCleanupManagedResources(runtime: { agentMode: string; prov
   return runtime.agentMode === "real";
 }
 
+export async function removeOrAdoptLateOrphanContainer(input: {
+  removeOnce: () => Promise<boolean>;
+  adoptLateOrphan: () => Promise<LateOrphanAdoptionOutcome>;
+}): Promise<boolean> {
+  const removed = await input.removeOnce();
+  if (removed) return true;
+  const adopted = await input.adoptLateOrphan();
+  if (adopted !== "adopted_late_orphan") return false;
+  return input.removeOnce();
+}
+
 function defaultDependencies(volumeManager: SharedAssetsVolumeManager): DesiredStateCleanupDependencies {
   return {
     loadActiveResources: async () => {
@@ -108,11 +120,22 @@ function defaultDependencies(volumeManager: SharedAssetsVolumeManager): DesiredS
     })),
     // Initial scans are only hints. Hold the same Job lifecycle boundary as
     // prepare/mount and re-read active ownership before destructive cleanup.
-    removeContainer: (containerId, jobId, attemptId) => cleanupSandboxResourceForJob({ jobId, attemptId, resourceId: containerId },
-      async (assertCurrent) => {
-        await assertCurrent();
-        await runner.destroyResource({ resourceId: containerId, jobId, attemptId });
-      }),
+    removeContainer: (containerId, jobId, attemptId) => {
+      const removeOnce = () => cleanupSandboxResourceForJob({ jobId, attemptId, resourceId: containerId },
+        async (assertCurrent) => {
+          await assertCurrent();
+          await runner.destroyResource({ resourceId: containerId, jobId, attemptId });
+        });
+      return removeOrAdoptLateOrphanContainer({
+        removeOnce,
+        adoptLateOrphan: () => adoptLateOrphanProvisionSandbox({
+          runner,
+          jobId,
+          attemptId,
+          resourceId: containerId,
+        }),
+      });
+    },
     listVolumes: () => volumeManager.listManaged(),
     removeVolumeForJob: (jobId, generation, allocationReceipt) => cleanupScannedSharedAssetsForJobOutcome({ jobId, generation, allocationReceipt },
       (assertCurrent) => volumeManager.removeForJob(jobId, generation, assertCurrent, allocationReceipt)),
