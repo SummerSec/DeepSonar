@@ -27,10 +27,16 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), self.before)
 
     def check_server(self, dual):
-        with patch.object(support.os, "execv") as execute:
-            support.start_server()
-        execute.assert_called_once()
-        binary, argv = execute.call_args.args
+        from docker.api.container import ContainerApiMixin
+
+        with patch.object(support.runpy, "run_path") as run_path, \
+                patch.object(support.sys, "argv", ["original"]):
+            config = support.prepare_server_config()
+            support.launch_server(config)
+            argv = list(support.sys.argv)
+        self.assertTrue(getattr(ContainerApiMixin.put_archive, support._PUT_ARCHIVE_SHIM_ATTR, False))
+        run_path.assert_called_once_with("/app/.venv/bin/opensandbox-server", run_name="__main__")
+        binary = run_path.call_args.args[0]
         self.assertEqual(binary, "/app/.venv/bin/opensandbox-server")
         self.assertTrue(Path(binary).is_file())
         self.assertEqual(argv[:2], [binary, "--config"])
@@ -60,13 +66,13 @@ class ServerTest(unittest.TestCase):
 
     def test_conflicting_kernel_evidence(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(support, "NET", Path(tmp)), \
-                patch.object(support.os, "execv") as execute:
+                patch.object(support.runpy, "run_path") as run_path:
             (Path(tmp) / "ipv4").mkdir()
             (Path(tmp) / "ipv4/ip_forward").write_bytes(b"1")
             with patch.object(socket, "socket", side_effect=[nullcontext(), nullcontext()]), \
                     self.assertRaises(RuntimeError):
-                support.start_server()
-            execute.assert_not_called()
+                support.prepare_server_config()
+            run_path.assert_not_called()
 
     def test_simulated_ipv4_only(self):
         with patch.object(support, "ipv4_only", return_value=True), \

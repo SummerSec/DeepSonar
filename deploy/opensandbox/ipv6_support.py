@@ -1,15 +1,22 @@
 """Check the running kernel, never the Compose client (#1691)."""
 import errno
+import functools
+import io
 import os
 from pathlib import Path
 import re
+import runpy
 import socket
 import sys
+import tarfile
 import tempfile
 
 NET = Path("/proc/sys/net")
 CONFIG = Path("/etc/opensandbox/config.toml")
 SERVER = "/app/.venv/bin/opensandbox-server"
+_TAR_BLOCK = 512
+_TAR_EOF = _TAR_BLOCK * 2
+_PUT_ARCHIVE_SHIM_ATTR = "_deepsonar_tar_trim_shim"
 
 
 def ipv4_only():
@@ -70,7 +77,72 @@ def runtime_config(original):
     return updated
 
 
-def start_server():
+def trim_tar_padding(data):
+    """Drop excess all-zero tarfile record padding past the standard 2x512 EOF (#1833)."""
+    is_bytesio = isinstance(data, io.BytesIO)
+    try:
+        if is_bytesio:
+            if data.tell() != 0:
+                return data
+            raw = data.getvalue()
+        elif isinstance(data, bytes):
+            raw = data
+        elif isinstance(data, bytearray):
+            raw = bytes(data)
+        elif isinstance(data, memoryview):
+            if data.ndim != 1 or data.itemsize != 1:
+                return data
+            raw = data.tobytes()
+        else:
+            return data
+
+        if len(raw) < _TAR_EOF or len(raw) % _TAR_BLOCK != 0:
+            return data
+
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
+            members = tf.getmembers()
+            if not members:
+                return data
+            last = members[-1]
+            if last.issparse() or last.offset_data < _TAR_BLOCK or last.size < 0:
+                return data
+            end = last.offset_data + ((last.size + _TAR_BLOCK - 1) // _TAR_BLOCK) * _TAR_BLOCK
+            if end <= 0 or end % _TAR_BLOCK != 0:
+                return data
+
+        target = end + _TAR_EOF
+        if len(raw) <= target or raw[end:].strip(b"\x00"):
+            return data
+        trimmed = raw[:target]
+        return io.BytesIO(trimmed) if is_bytesio else trimmed
+    except (tarfile.TarError, EOFError, OSError, ValueError, TypeError, BufferError):
+        return data
+
+
+def install_put_archive_shim():
+    """Wrap docker-py put_archive once in-process without swallowing errors (#1833)."""
+    try:
+        from docker.api.container import ContainerApiMixin
+    except ImportError:
+        return False
+    original = getattr(ContainerApiMixin, "put_archive", None)
+    if original is None or getattr(original, _PUT_ARCHIVE_SHIM_ATTR, False):
+        return False
+
+    @functools.wraps(original)
+    def put_archive(self, *args, **kwargs):
+        if len(args) >= 3:
+            args = (*args[:2], trim_tar_padding(args[2]), *args[3:])
+        elif "data" in kwargs:
+            kwargs = {**kwargs, "data": trim_tar_padding(kwargs["data"])}
+        return original(self, *args, **kwargs)
+
+    setattr(put_archive, _PUT_ARCHIVE_SHIM_ATTR, True)
+    ContainerApiMixin.put_archive = put_archive
+    return True
+
+
+def prepare_server_config():
     config = CONFIG
     if ipv4_only():
         require_local_engine()
@@ -82,12 +154,20 @@ def start_server():
             runtime.write(updated)
             config = Path(runtime.name)
         print("OpenSandbox: IPv4-only kernel confirmed, omitting IPv6 sysctls", flush=True)
-    os.execv(SERVER, [SERVER, "--config", str(config)])
+    return config
+
+
+def launch_server(config):
+    # Run in-process instead of os.execv so the put_archive shim stays active.
+    install_put_archive_shim()
+    sys.argv = [SERVER, "--config", str(config)]
+    runpy.run_path(SERVER, run_name="__main__")
 
 
 if __name__ == "__main__":
     try:
-        start_server()
+        server_config = prepare_server_config()
     except Exception as error:
         sys.exit("OPENSANDBOX_IPV6_PROBE_FAILED: check procfs, Docker socket and egress config "
                  f"({type(error).__name__}); keeping IPv6 protection")
+    launch_server(server_config)
