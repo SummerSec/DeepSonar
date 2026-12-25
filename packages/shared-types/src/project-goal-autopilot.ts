@@ -93,6 +93,13 @@ export const PatchProjectGoalStateBodySchema = z.object({
 }).strict();
 export type PatchProjectGoalStateBody = z.infer<typeof PatchProjectGoalStateBodySchema>;
 
+export const CreateProjectGoalMessageBodySchema = z.object({
+  body: safeMultiLineText(1, 4_000),
+  message_id: z.string().uuid().optional(),
+  goal_round_id: z.string().uuid().optional(),
+}).strict();
+export type CreateProjectGoalMessageBody = z.infer<typeof CreateProjectGoalMessageBodySchema>;
+
 export const ProposedTaskAssetInputSchema = z.object({
   version_id: z.string().uuid(),
   content_sha256: z.string().regex(/^sha256:[a-f0-9]{64}$/),
@@ -162,6 +169,16 @@ export interface ProjectGoalRevisionItem {
   goal_text: string;
   max_dispatch_per_wake: number;
   changed_by: string | null;
+  created_at: string;
+}
+
+export interface ProjectGoalMessageItem {
+  id: string;
+  project_id: string;
+  goal_round_id: string;
+  goal_revision: number;
+  body: string;
+  sent_by: string | null;
   created_at: string;
 }
 
@@ -257,5 +274,6 @@ export interface ProjectGoalAutopilotResponse {
   waiting_human_tasks: ProjectGoalAutopilotBlockerRef[];
   latest_decision: ProjectAutodispatchDecisionItem | null;
   decisions: ProjectAutodispatchDecisionItem[];
+  messages: ProjectGoalMessageItem[];
   past_rounds: ProjectGoalRoundItem[];
 }

@@ -4,6 +4,7 @@
 
 import type { FastifyInstance } from "fastify";
 import {
+  CreateProjectGoalMessageBodySchema,
   CreateProjectGoalRoundBodySchema,
   PatchProjectGoalStateBodySchema,
   PutProjectGoalBodySchema,
@@ -12,6 +13,7 @@ import { audit } from "../../audit.js";
 import { sql } from "../../db.js";
 import { isUuid } from "../../project-scope.js";
 import {
+  createProjectGoalMessage,
   GoalAutopilotConflictError,
   readProjectGoalAutopilotView,
   startNextGoalRound,
@@ -118,6 +120,43 @@ export function registerProjectGoalAutopilotRoutes(app: FastifyInstance): void {
       });
       const view = await readProjectGoalAutopilotView(sql, id);
       return reply.code(200).send(view);
+    } catch (error) {
+      if (error instanceof GoalAutopilotConflictError) {
+        return reply.code(error.statusCode).send({ error: error.message, error_code: error.errorCode });
+      }
+      throw error;
+    }
+  });
+
+  app.post("/projects/:id/goal-autopilot/messages", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!isUuid(id)) {
+      return reply.code(400).send({ error: "invalid project_id", error_code: "INVALID_ID" });
+    }
+    const body = CreateProjectGoalMessageBodySchema.parse(req.body);
+    try {
+      const { message, round, created, woke } = await createProjectGoalMessage(
+        sql,
+        id,
+        body,
+        actorIdentity(req),
+      );
+      if (created) {
+        await audit(req, {
+          action: "project_goal.reply",
+          resourceType: "project_goal_message",
+          resourceId: message.id,
+          projectId: id,
+          after: {
+            goal_round_id: round.id,
+            round_number: round.round_number,
+            goal_revision: round.revision,
+            woke,
+          },
+        });
+      }
+      const view = await readProjectGoalAutopilotView(sql, id);
+      return reply.code(created ? 201 : 200).send(view);
     } catch (error) {
       if (error instanceof GoalAutopilotConflictError) {
         return reply.code(error.statusCode).send({ error: error.message, error_code: error.errorCode });

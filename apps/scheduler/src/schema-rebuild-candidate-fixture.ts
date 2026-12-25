@@ -41,6 +41,7 @@ const NEW_TABLES = [
   "project_goal_rounds",
   "project_goal_revisions",
   "project_autodispatch_decisions",
+  "project_goal_messages",
 ];
 const CANDIDATE_INDEXES = ["project_finding_candidate_work_due", "project_finding_candidate_edges_right"];
 

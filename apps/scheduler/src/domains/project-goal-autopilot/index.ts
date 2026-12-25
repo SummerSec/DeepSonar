@@ -26,11 +26,13 @@ export {
   readProjectGoalAutopilotView,
   readProjectAutopilotSnapshot,
   serializeDecision,
+  serializeGoalMessage,
   serializeInFlightDecisionJob,
   serializeRecentDecisionJob,
   upsertProjectGoal,
   startNextGoalRound,
   updateProjectGoalState,
+  createProjectGoalMessage,
 } from "./store.js";
 export {
   GOAL_DISPATCHER_SAME_ERROR_CIRCUIT_THRESHOLD,

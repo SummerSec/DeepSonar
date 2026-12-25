@@ -355,6 +355,7 @@ const ROUTE_SCOPES: Record<string, string> = {
   "PUT /projects/:id/goal-autopilot/goal": "tasks:write",
   "POST /projects/:id/goal-autopilot/rounds": "tasks:write",
   "PATCH /projects/:id/goal-autopilot/state": "tasks:write",
+  "POST /projects/:id/goal-autopilot/messages": "tasks:write",
   "GET /projects/:id/delivery-summary": "tasks:read",
   "GET /delivery-summary": "tasks:read",
   "POST /credentials": "agents:write",

@@ -39,4 +39,11 @@ export const PROJECT_GOAL_AUTOPILOT_OPERATIONS: ProjectGoalAutopilotOpenApiOp[] 
     scope: "tasks:write",
     tags: ["Project Goal Autopilot"],
   },
+  {
+    method: "post",
+    path: "/projects/{id}/goal-autopilot/messages",
+    summary: "向当前项目目标轮次发送人工补充回复或指引（自动推进开启时刷新状态指纹并唤醒新一轮 goal_dispatcher 评估）",
+    scope: "tasks:write",
+    tags: ["Project Goal Autopilot"],
+  },
 ];

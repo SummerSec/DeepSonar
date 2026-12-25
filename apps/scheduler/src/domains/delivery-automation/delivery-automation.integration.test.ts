@@ -506,6 +506,87 @@ if (!testDatabaseUrl) {
         await locker.end({ timeout: 5 }).catch(() => {});
       }
 
+      // 7d. goal_dispatcher 因缺少输入休眠进入 waiting_human 后，人工经 POST /goal-autopilot/messages 补充回复：
+      //     清空休眠指纹、绕过冷却立即唤醒新 goal_dispatcher 且将本轮 goal_messages 注入其只读摘要；同时验证幂等与跨项目隔离。
+      const evalNeedHuman = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectA, "manual_recheck", null);
+      assert.equal(evalNeedHuman.action, "spawned");
+      await sql`UPDATE jobs SET status = 'running' WHERE id = ${evalNeedHuman.jobId!}::uuid`;
+      await goalAutopilot.executeAgentEnterIdleSleep({
+        jobId: evalNeedHuman.jobId!,
+        projectId: projectA,
+        rawPayload: {
+          reason_code: "insufficient_inputs",
+          reason_detail: "缺少测试账号凭据引用，请补充后再继续自动派发。",
+        },
+      });
+      await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${evalNeedHuman.jobId!}::uuid`;
+
+      const beforeReplyView = (await app.inject({
+        method: "GET",
+        url: `/projects/${projectA}/goal-autopilot`,
+        headers: globalHeaders,
+      })).json() as ProjectGoalAutopilotResponse;
+      assert.equal(beforeReplyView.ui_mode, "waiting_human");
+      assert.equal(beforeReplyView.current_round?.sleep_reason_code, "insufficient_inputs");
+
+      const replyMessageId = randomUUID();
+      const replyRes = await app.inject({
+        method: "POST",
+        url: `/projects/${projectA}/goal-autopilot/messages`,
+        headers: globalHeaders,
+        payload: {
+          message_id: replyMessageId,
+          goal_round_id: beforeReplyView.current_round!.id,
+          body: "已使用测试凭据 ref-staging-01，优先核查支付回调验签。",
+        },
+      });
+      assert.equal(replyRes.statusCode, 201, replyRes.payload);
+      const afterReplyView = replyRes.json() as ProjectGoalAutopilotResponse;
+      assert.equal(afterReplyView.ui_mode, "active");
+      assert.equal(afterReplyView.current_round?.sleep_reason_code, null);
+      assert.equal(afterReplyView.messages.length, 1);
+      assert.equal(afterReplyView.messages[0]?.id, replyMessageId);
+      assert.match(afterReplyView.messages[0]?.body ?? "", /ref-staging-01/);
+
+      // 幂等重放返回 200 且不重复插表；跨项目 token 被 403 拒绝
+      const replayReplyRes = await app.inject({
+        method: "POST",
+        url: `/projects/${projectA}/goal-autopilot/messages`,
+        headers: globalHeaders,
+        payload: {
+          message_id: replyMessageId,
+          goal_round_id: beforeReplyView.current_round!.id,
+          body: "已使用测试凭据 ref-staging-01，优先核查支付回调验签。",
+        },
+      });
+      assert.equal(replayReplyRes.statusCode, 200);
+      assert.equal((replayReplyRes.json() as ProjectGoalAutopilotResponse).messages.length, 1);
+
+      const crossProjectReply = await app.inject({
+        method: "POST",
+        url: `/projects/${projectA}/goal-autopilot/messages`,
+        headers: projBHeaders,
+        payload: { body: "越权回复" },
+      });
+      assert.equal(crossProjectReply.statusCode, 403);
+
+      // 立即以 human_replied 触发评估（即便距上次休眠不足 15s 冷却）：必须立即派生新 goal_dispatcher 并带上 goal_messages
+      const wakeAfterReply = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectA, "human_replied", null);
+      assert.equal(wakeAfterReply.action, "spawned");
+      const [replyAwakeJob] = await sql<{
+        payload_json: {
+          project_summary?: { goal_messages?: Array<{ id: string; body: string }> };
+        };
+      }[]>`SELECT payload_json FROM jobs WHERE id = ${wakeAfterReply.jobId!}::uuid`;
+      assert.equal(
+        replyAwakeJob?.payload_json?.project_summary?.goal_messages?.some(
+          (m) => m.id === replyMessageId && m.body.includes("ref-staging-01"),
+        ),
+        true,
+        "新唤醒的 goal_dispatcher 摘要必须包含本轮人工补充回复",
+      );
+      await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${wakeAfterReply.jobId!}::uuid`;
+
       // 8. 正常 goal_achieved + 开启第 2 轮目标保留第 1 轮历史
       const eval4 = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectA, "manual_recheck", null);
       assert.equal(eval4.action, "spawned");

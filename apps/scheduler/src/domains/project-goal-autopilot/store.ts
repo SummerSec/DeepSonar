@@ -10,6 +10,7 @@ import {
   IN_FLIGHT_DECISION_JOB_STATUSES,
   type AutodispatchDecisionOutcome,
   type AutodispatchTriggerSignal,
+  type CreateProjectGoalMessageBody,
   type CreateProjectGoalRoundBody,
   type GoalRoundStatus,
   type GoalSleepReasonCode,
@@ -19,6 +20,7 @@ import {
   type ProjectGoalAutopilotResponse,
   type ProjectGoalDispatchedTaskRef,
   type ProjectGoalInFlightDecisionJob,
+  type ProjectGoalMessageItem,
   type ProjectGoalRecentDecisionJob,
   type ProjectGoalRoundItem,
   type PutProjectGoalBody,
@@ -120,6 +122,16 @@ export interface RecentDecisionJobRow {
   finished_at: string | Date | null;
 }
 
+export interface GoalMessageRow {
+  id: string;
+  project_id: string;
+  goal_round_id: string;
+  goal_revision: number;
+  body: string;
+  sent_by: string | null;
+  created_at: string | Date;
+}
+
 export interface PlatformBlockerStatus {
   active: boolean;
   cause_code: string | null;
@@ -134,6 +146,7 @@ export interface ProjectAutopilotSnapshot {
   currentRound: GoalRoundRow | null;
   pastRounds: GoalRoundRow[];
   decisions: AutodispatchDecisionRow[];
+  currentRoundMessages: GoalMessageRow[];
   canvasTitleById: Map<string, string>;
   slots: ProjectGoalAutopilotResponse["slots"];
   classifiedCanvases: Array<{ canvas: CanvasSlotInput; classification: CanvasAutopilotClassification }>;
@@ -238,6 +251,18 @@ export function serializeRecentDecisionJob(row: RecentDecisionJobRow): ProjectGo
     created_at: new Date(row.created_at).toISOString(),
     started_at: toIsoOrNull(row.started_at),
     finished_at: toIsoOrNull(row.finished_at),
+  };
+}
+
+export function serializeGoalMessage(row: GoalMessageRow): ProjectGoalMessageItem {
+  return {
+    id: row.id,
+    project_id: row.project_id,
+    goal_round_id: row.goal_round_id,
+    goal_revision: Number(row.goal_revision),
+    body: row.body,
+    sent_by: row.sent_by ?? null,
+    created_at: new Date(row.created_at).toISOString(),
   };
 }
 
@@ -362,6 +387,7 @@ export async function readProjectAutopilotSnapshot(
     rules,
     rounds,
     decisions,
+    currentRoundMessages,
     canvasRows,
     inFlightJobs,
     latestDecisionJobs,
@@ -387,6 +413,26 @@ export async function readProjectAutopilotSnapshot(
       LEFT JOIN jobs j ON j.id = d.decision_job_id
       WHERE d.project_id = ${projectId}::uuid
       ORDER BY d.created_at DESC, d.id DESC
+      LIMIT 20`,
+    db<GoalMessageRow[]>`
+      SELECT
+        m.id::text AS id,
+        m.project_id::text AS project_id,
+        m.goal_round_id::text AS goal_round_id,
+        m.goal_revision,
+        m.body,
+        m.sent_by,
+        m.created_at
+      FROM project_goal_messages m
+      WHERE m.project_id = ${projectId}::uuid
+        AND m.goal_round_id = (
+          SELECT r.id
+          FROM project_goal_rounds r
+          WHERE r.project_id = ${projectId}::uuid
+          ORDER BY r.round_number DESC
+          LIMIT 1
+        )
+      ORDER BY m.created_at DESC, m.id DESC
       LIMIT 20`,
     db<Array<{
       id: string;
@@ -565,6 +611,11 @@ export async function readProjectAutopilotSnapshot(
   const latestHumanReplyAt = latestReplyRow[0]?.latest_at
     ? new Date(latestReplyRow[0].latest_at).toISOString()
     : null;
+  const latestGoalMessage = currentRoundMessages[0] ?? null;
+  const latestGoalMessageId = latestGoalMessage ? latestGoalMessage.id : null;
+  const latestGoalMessageAt = latestGoalMessage
+    ? new Date(latestGoalMessage.created_at).toISOString()
+    : null;
   const latestAssetVersionAt = latestAssetRow[0]?.latest_at
     ? new Date(latestAssetRow[0].latest_at).toISOString()
     : null;
@@ -582,6 +633,8 @@ export async function readProjectAutopilotSnapshot(
         })),
         waitingHumanJobIds,
         latestHumanReplyAt,
+        latestGoalMessageId,
+        latestGoalMessageAt,
         latestAssetVersionAt,
         platformBlockerCode: platformBlocker.active ? platformBlocker.cause_code : null,
       })
@@ -609,6 +662,7 @@ export async function readProjectAutopilotSnapshot(
     currentRound,
     pastRounds,
     decisions,
+    currentRoundMessages,
     canvasTitleById,
     slots,
     classifiedCanvases: classified,
@@ -653,6 +707,7 @@ export async function readProjectGoalAutopilotView(
     waiting_human_tasks: snapshot.waitingHumanTasks,
     latest_decision: serializedDecisions[0] ?? null,
     decisions: serializedDecisions,
+    messages: snapshot.currentRoundMessages.map(serializeGoalMessage),
     past_rounds: snapshot.pastRounds.map(serializeGoalRound),
   };
 }
@@ -893,5 +948,143 @@ export async function updateProjectGoalState(
       signal: "manual_recheck",
     });
     return updated;
+  });
+}
+
+export async function createProjectGoalMessage(
+  db: typeof sql,
+  projectId: string,
+  body: CreateProjectGoalMessageBody,
+  actor: string,
+): Promise<{ message: GoalMessageRow; round: GoalRoundRow; created: boolean; woke: boolean }> {
+  return db.begin(async (txRaw) => {
+    const tx = txRaw as unknown as typeof sql;
+    const [project] = await tx<{ id: string; status: string }[]>`
+      SELECT id::text AS id, status FROM projects WHERE id = ${projectId}::uuid FOR SHARE`;
+    if (!project) {
+      throw new GoalAutopilotConflictError(404, "PROJECT_NOT_FOUND", "project not found");
+    }
+    if (project.status !== "active") {
+      throw new GoalAutopilotConflictError(409, "PROJECT_ARCHIVED", "项目已归档，不得发送补充回复。");
+    }
+
+    const [current] = await tx<GoalRoundRow[]>`
+      SELECT * FROM project_goal_rounds
+      WHERE project_id = ${projectId}::uuid
+      ORDER BY round_number DESC
+      LIMIT 1
+      FOR UPDATE`;
+
+    if (!current) {
+      throw new GoalAutopilotConflictError(404, "GOAL_NOT_SET", "当前项目尚未设定目标。");
+    }
+
+    if (body.message_id) {
+      const [existing] = await tx<GoalMessageRow[]>`
+        SELECT
+          id::text AS id,
+          project_id::text AS project_id,
+          goal_round_id::text AS goal_round_id,
+          goal_revision,
+          body,
+          sent_by,
+          created_at
+        FROM project_goal_messages
+        WHERE id = ${body.message_id}::uuid
+        FOR UPDATE`;
+      if (existing) {
+        const sameRound = existing.goal_round_id === current.id
+          && (!body.goal_round_id || body.goal_round_id === current.id);
+        if (existing.project_id === projectId && sameRound && existing.body === body.body) {
+          return { message: existing, round: current, created: false, woke: false };
+        }
+        throw new GoalAutopilotConflictError(409, "GOAL_MESSAGE_ID_CONFLICT", "message_id 已用于不同补充回复。");
+      }
+    }
+
+    if (body.goal_round_id && body.goal_round_id !== current.id) {
+      throw new GoalAutopilotConflictError(
+        409,
+        "GOAL_ROUND_CHANGED",
+        "该调度运行所属的目标轮次已切换或已结束，请刷新当前目标后再回复。",
+      );
+    }
+
+    if (current.status === "achieved" || current.status === "superseded") {
+      throw new GoalAutopilotConflictError(409, "GOAL_ROUND_CLOSED", "当前轮次已结束，请开启下一轮目标。");
+    }
+
+    const [createdMessage] = body.message_id
+      ? await tx<GoalMessageRow[]>`
+          INSERT INTO project_goal_messages (
+            id, project_id, goal_round_id, goal_revision, body, sent_by
+          ) VALUES (
+            ${body.message_id}::uuid, ${projectId}::uuid, ${current.id}::uuid,
+            ${Number(current.revision)}, ${body.body}, ${actor}
+          )
+          RETURNING
+            id::text AS id,
+            project_id::text AS project_id,
+            goal_round_id::text AS goal_round_id,
+            goal_revision,
+            body,
+            sent_by,
+            created_at`
+      : await tx<GoalMessageRow[]>`
+          INSERT INTO project_goal_messages (
+            project_id, goal_round_id, goal_revision, body, sent_by
+          ) VALUES (
+            ${projectId}::uuid, ${current.id}::uuid,
+            ${Number(current.revision)}, ${body.body}, ${actor}
+          )
+          RETURNING
+            id::text AS id,
+            project_id::text AS project_id,
+            goal_round_id::text AS goal_round_id,
+            goal_revision,
+            body,
+            sent_by,
+            created_at`;
+
+    if (current.status === "active" && current.autopilot_enabled) {
+      const [updatedRound] = await tx<GoalRoundRow[]>`
+        UPDATE project_goal_rounds
+        SET sleep_reason_code = NULL,
+            sleep_reason_detail = NULL,
+            sleep_state_fingerprint = NULL,
+            consecutive_no_progress = 0,
+            updated_by = ${actor},
+            updated_at = now()
+        WHERE id = ${current.id}::uuid
+        RETURNING *`;
+
+      if (current.sleep_reason_code === "no_progress_halted") {
+        await tx`
+          INSERT INTO project_autodispatch_decisions (
+            project_id, goal_round_id, goal_revision, trigger_signal, trigger_canvas_id,
+            outcome, reason_code, reason_detail, state_fingerprint
+          ) VALUES (
+            ${projectId}::uuid, ${current.id}::uuid, ${Number(current.revision)}, 'human_replied',
+            NULL, 'skipped_no_change', ${GOAL_DISPATCHER_CIRCUIT_RESET_REASON_CODE},
+            '人工发送补充回复，已重置连续无进展与同错熔断计数。', 'human_reply_reset'
+          )`;
+      }
+
+      await notifyProjectGoalAutopilotInTx(tx, {
+        projectId,
+        signal: "human_replied",
+      });
+      return { message: createdMessage, round: updatedRound, created: true, woke: true };
+    }
+
+    // 暂停态下保留人工暂停开关不变，仅清除休眠指纹，待人工恢复后纳入评估。
+    const [updatedRound] = await tx<GoalRoundRow[]>`
+      UPDATE project_goal_rounds
+      SET sleep_state_fingerprint = NULL,
+          updated_by = ${actor},
+          updated_at = now()
+      WHERE id = ${current.id}::uuid
+      RETURNING *`;
+    return { message: createdMessage, round: updatedRound, created: true, woke: false };
   });
 }

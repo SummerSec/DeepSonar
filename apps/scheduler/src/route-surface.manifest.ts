@@ -59,6 +59,7 @@ GET /projects/:id/goal-autopilot
 PUT /projects/:id/goal-autopilot/goal
 POST /projects/:id/goal-autopilot/rounds
 PATCH /projects/:id/goal-autopilot/state
+POST /projects/:id/goal-autopilot/messages
 GET /projects/:id/delivery-summary
 GET /delivery-summary
 DELETE /agent-roles/:id
@@ -386,6 +387,7 @@ GET /projects/{id}/goal-autopilot
 PUT /projects/{id}/goal-autopilot/goal
 POST /projects/{id}/goal-autopilot/rounds
 PATCH /projects/{id}/goal-autopilot/state
+POST /projects/{id}/goal-autopilot/messages
 GET /projects/{id}/delivery-summary
 GET /delivery-summary
 DELETE /agent-roles/{id}

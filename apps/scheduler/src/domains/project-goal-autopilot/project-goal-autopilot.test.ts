@@ -5,6 +5,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   ALL_PLATFORM_TOOLS,
+  CreateProjectGoalMessageBodySchema,
   CreateProjectGoalRoundBodySchema,
   DEFAULT_MAX_DISPATCH_PER_WAKE,
   EnterIdleSleepPayload,
@@ -16,7 +17,12 @@ import {
   allowedPlatformTools,
 } from "@deepsonar/shared-types";
 import { onGoalDispatcherJobTerminal } from "./terminal.js";
-import { updateProjectGoalState } from "./store.js";
+import {
+  createProjectGoalMessage,
+  GoalAutopilotConflictError,
+  serializeGoalMessage,
+  updateProjectGoalState,
+} from "./store.js";
 import { renderMetrics } from "../../metrics.js";
 import {
   evaluateConsecutiveSameErrorCircuit,
@@ -910,4 +916,236 @@ test("goal_dispatcher 连续同错熔断：同错 3 次自动暂停本轮 autopi
   // 恢复后即使再发生 1 次失败也不会立刻复发熔断（需重新连续失败 3 次）
   await onGoalDispatcherJobTerminal(fakeDb, { id: "aaaaaaaa-0004-4000-8000-000000000004", project_id: projectId, payload_json: jobPayload }, "failed", "FROZEN_FINDING_PROTOCOL_MISSING");
   assert.equal(roundState.status, "active", "重置后第 1 次失败不得提前熔断");
+});
+
+test("项目目标补充回复：契约校验、状态指纹刷新、绕过冷却与全状态存储闭环", async () => {
+  const projectId = "11111111-1111-4111-8111-111111111111";
+  const roundId = "22222222-2222-4222-8222-222222222222";
+  const otherRoundId = "33333333-3333-4333-8333-333333333333";
+  const msgId = "44444444-4444-4444-8444-444444444444";
+
+  // 1. Zod 契约校验
+  assert.equal(CreateProjectGoalMessageBodySchema.safeParse({ body: "已补齐测试账号，请优先测支付回调" }).success, true);
+  assert.equal(CreateProjectGoalMessageBodySchema.safeParse({ body: "补充说明", message_id: msgId, goal_round_id: roundId }).success, true);
+  assert.equal(CreateProjectGoalMessageBodySchema.safeParse({ body: "   " }).success, false);
+  assert.equal(CreateProjectGoalMessageBodySchema.safeParse({ body: "bad\u0000text" }).success, false);
+  assert.equal(CreateProjectGoalMessageBodySchema.safeParse({ body: "ok", extra: true }).success, false);
+
+  // 2. 状态指纹纳入最新目标补充回复，human_replied 绕过 15s 冷却
+  const fpBase = computeProjectStateFingerprint({
+    goalRoundId: roundId,
+    goalRevision: 1,
+    maxDispatchPerWake: 1,
+    canvases: [],
+    waitingHumanJobIds: [],
+    latestHumanReplyAt: null,
+    latestGoalMessageId: null,
+    latestGoalMessageAt: null,
+    latestAssetVersionAt: null,
+    platformBlockerCode: null,
+  });
+  const fpAfterReply = computeProjectStateFingerprint({
+    goalRoundId: roundId,
+    goalRevision: 1,
+    maxDispatchPerWake: 1,
+    canvases: [],
+    waitingHumanJobIds: [],
+    latestHumanReplyAt: null,
+    latestGoalMessageId: msgId,
+    latestGoalMessageAt: "2026-12-25T10:00:00.000Z",
+    latestAssetVersionAt: null,
+    platformBlockerCode: null,
+  });
+  assert.notEqual(fpBase, fpAfterReply, "新增目标补充回复必须刷新项目状态指纹");
+
+  const nowMs = Date.parse("2026-12-25T10:00:05.000Z");
+  const wakeDuringCooldown = evaluateAutopilotGate({
+    projectActive: true,
+    round: {
+      id: roundId,
+      revision: 1,
+      status: "active",
+      autopilot_enabled: true,
+      max_dispatch_per_wake: 1,
+      sleep_state_fingerprint: fpBase,
+      consecutive_no_progress: 0,
+    },
+    platformBlocker: { active: false, cause_code: null, detail: null },
+    inFlightDecisionJobId: null,
+    freeSlots: 1,
+    stateFingerprint: fpAfterReply,
+    triggerSignal: "human_replied",
+    lastDecisionAtMs: nowMs - 2_000,
+    nowMs,
+  });
+  assert.deepEqual(wakeDuringCooldown, { action: "spawn_dispatcher", allowed_dispatch_count: 1 });
+
+  // 3. createProjectGoalMessage 事务行为（休眠唤醒、幂等重放、冲突拒绝、暂停保留与终态拒绝）
+  let projectStatus: "active" | "archived" = "active";
+  const roundState = {
+    id: roundId,
+    project_id: projectId,
+    round_number: 1,
+    revision: 2,
+    goal_text: "完成全模块安全审计",
+    max_dispatch_per_wake: 1,
+    status: "active" as "active" | "paused" | "achieved" | "superseded",
+    autopilot_enabled: true,
+    sleep_reason_code: "insufficient_inputs" as "insufficient_inputs" | "waiting_human" | "no_progress_halted" | "user_paused" | null,
+    sleep_reason_detail: "缺少测试账号凭据引用" as string | null,
+    sleep_state_fingerprint: fpBase as string | null,
+    consecutive_no_progress: 2,
+    created_by: "admin",
+    updated_by: "admin",
+    created_at: new Date("2026-12-25T09:00:00.000Z"),
+    updated_at: new Date("2026-12-25T09:30:00.000Z"),
+  };
+  const storedMessages = new Map<string, {
+    id: string;
+    project_id: string;
+    goal_round_id: string;
+    goal_revision: number;
+    body: string;
+    sent_by: string | null;
+    created_at: Date;
+  }>();
+  const notifiedPayloads: string[] = [];
+
+  const execSql = async (strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown[]> => {
+    const query = strings.join("?").replace(/\s+/gu, " ").trim();
+    if (query.startsWith("SELECT id::text AS id, status FROM projects WHERE id =")) {
+      return [{ id: projectId, status: projectStatus }];
+    }
+    if (query.startsWith("SELECT * FROM project_goal_rounds WHERE project_id =")) {
+      return [{ ...roundState }];
+    }
+    if (query.includes("FROM project_goal_messages WHERE id =")) {
+      const hit = storedMessages.get(String(values[0]));
+      return hit ? [{ ...hit }] : [];
+    }
+    if (query.startsWith("INSERT INTO project_goal_messages ( id, project_id")) {
+      const row = {
+        id: String(values[0]),
+        project_id: String(values[1]),
+        goal_round_id: String(values[2]),
+        goal_revision: Number(values[3]),
+        body: String(values[4]),
+        sent_by: values[5] == null ? null : String(values[5]),
+        created_at: new Date("2026-12-25T10:00:00.000Z"),
+      };
+      storedMessages.set(row.id, row);
+      return [{ ...row }];
+    }
+    if (query.startsWith("INSERT INTO project_goal_messages ( project_id")) {
+      const row = {
+        id: "55555555-5555-4555-8555-555555555555",
+        project_id: String(values[0]),
+        goal_round_id: String(values[1]),
+        goal_revision: Number(values[2]),
+        body: String(values[3]),
+        sent_by: values[4] == null ? null : String(values[4]),
+        created_at: new Date("2026-12-25T10:01:00.000Z"),
+      };
+      storedMessages.set(row.id, row);
+      return [{ ...row }];
+    }
+    if (query.startsWith("UPDATE project_goal_rounds SET sleep_reason_code = NULL")) {
+      roundState.sleep_reason_code = null;
+      roundState.sleep_reason_detail = null;
+      roundState.sleep_state_fingerprint = null;
+      roundState.consecutive_no_progress = 0;
+      roundState.updated_by = String(values[0]);
+      return [{ ...roundState }];
+    }
+    if (query.startsWith("UPDATE project_goal_rounds SET sleep_state_fingerprint = NULL")) {
+      roundState.sleep_state_fingerprint = null;
+      roundState.updated_by = String(values[0]);
+      return [{ ...roundState }];
+    }
+    if (query === "SAVEPOINT goal_autopilot_notify" || query === "RELEASE SAVEPOINT goal_autopilot_notify") {
+      return [];
+    }
+    if (query.startsWith("SELECT pg_notify(")) {
+      notifiedPayloads.push(String(values[1]));
+      return [];
+    }
+    throw new Error(`unexpected query in goal message test: ${query}`);
+  };
+  const fakeDb = Object.assign(execSql, {
+    begin: async <T>(fn: (tx: typeof execSql) => Promise<T>) => fn(execSql),
+  }) as never;
+
+  const first = await createProjectGoalMessage(
+    fakeDb,
+    projectId,
+    { body: "已上传账号清单至项目共享资产，请继续推进", message_id: msgId, goal_round_id: roundId },
+    "alice",
+  );
+  assert.equal(first.created, true);
+  assert.equal(first.woke, true);
+  assert.equal(roundState.sleep_reason_code, null);
+  assert.equal(roundState.sleep_state_fingerprint, null);
+  assert.equal(roundState.consecutive_no_progress, 0);
+  assert.equal(notifiedPayloads.length, 1);
+  assert.deepEqual(JSON.parse(notifiedPayloads[0]!), {
+    project_id: projectId,
+    signal: "human_replied",
+    canvas_id: null,
+  });
+
+  const serialized = serializeGoalMessage(first.message);
+  assert.equal(serialized.id, msgId);
+  assert.equal(serialized.goal_revision, 2);
+  assert.equal(serialized.sent_by, "alice");
+
+  // 幂等重放：相同 message_id + body 返回 created=false 且不重复触发唤醒
+  const replay = await createProjectGoalMessage(
+    fakeDb,
+    projectId,
+    { body: "已上传账号清单至项目共享资产，请继续推进", message_id: msgId, goal_round_id: roundId },
+    "alice",
+  );
+  assert.equal(replay.created, false);
+  assert.equal(replay.woke, false);
+  assert.equal(notifiedPayloads.length, 1);
+
+  // 同 message_id 不同正文 -> 409 GOAL_MESSAGE_ID_CONFLICT
+  await assert.rejects(
+    createProjectGoalMessage(fakeDb, projectId, { body: "篡改内容", message_id: msgId }, "alice"),
+    (err: unknown) => err instanceof GoalAutopilotConflictError && err.statusCode === 409 && err.errorCode === "GOAL_MESSAGE_ID_CONFLICT",
+  );
+
+  // 过期轮次 ID -> 409 GOAL_ROUND_CHANGED
+  await assert.rejects(
+    createProjectGoalMessage(fakeDb, projectId, { body: "旧轮次回复", goal_round_id: otherRoundId }, "alice"),
+    (err: unknown) => err instanceof GoalAutopilotConflictError && err.statusCode === 409 && err.errorCode === "GOAL_ROUND_CHANGED",
+  );
+
+  // 暂停态下保存消息但保持暂停开关不变
+  roundState.status = "paused";
+  roundState.autopilot_enabled = false;
+  roundState.sleep_reason_code = "user_paused";
+  roundState.sleep_state_fingerprint = fpAfterReply;
+  const pausedReply = await createProjectGoalMessage(fakeDb, projectId, { body: "恢复后优先测导出接口" }, "alice");
+  assert.equal(pausedReply.created, true);
+  assert.equal(pausedReply.woke, false);
+  assert.equal(roundState.status, "paused");
+  assert.equal(roundState.autopilot_enabled, false);
+  assert.equal(roundState.sleep_state_fingerprint, null);
+  assert.equal(notifiedPayloads.length, 1);
+
+  // 已达成轮次拒绝追加消息
+  roundState.status = "achieved";
+  await assert.rejects(
+    createProjectGoalMessage(fakeDb, projectId, { body: "追加说明" }, "alice"),
+    (err: unknown) => err instanceof GoalAutopilotConflictError && err.statusCode === 409 && err.errorCode === "GOAL_ROUND_CLOSED",
+  );
+
+  // 已归档项目拒绝追加消息
+  projectStatus = "archived";
+  roundState.status = "active";
+  await assert.rejects(
+    createProjectGoalMessage(fakeDb, projectId, { body: "归档项目回复" }, "alice"),
+    (err: unknown) => err instanceof GoalAutopilotConflictError && err.statusCode === 409 && err.errorCode === "PROJECT_ARCHIVED",
+  );
 });

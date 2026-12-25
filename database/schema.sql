@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 102);
+INSERT INTO schema_meta (id, version) VALUES ('global', 103);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -2792,10 +2792,10 @@ $instructions$),
   ('goal_dispatcher', $instructions$
 ### 长期职责
 
-本角色是 DeepSonar 单项目目标驱动自动补位系统角色（ADR-0034）。仅消费宿主冻结注入的项目只读摘要（当前项目目标与修订、允许派发的任务数量上限、活跃/终态/阻塞/空闲任务清单、近期发现与共享资产目录），判断此刻是否值得补位新任务：
+本角色是 DeepSonar 单项目目标驱动自动补位系统角色（ADR-0034）。仅消费宿主冻结注入的项目只读摘要（当前项目目标与修订、本轮人工补充回复与指引、允许派发的任务数量上限、活跃/终态/阻塞/空闲任务清单、近期发现与共享资产目录），判断此刻是否值得补位新任务：
 
 1. 若存在尚未覆盖、且与当前运行中/已完成任务不重复的高价值独立工作，调用 `propose_next_tasks` 提交不超过允许上限的新任务提案，每项写明简洁标题、自包含任务正文和去重依据；严禁重启 `paused`、`pausing`、`scheduled` 或 `archived` 的既有画布。
-2. 若本轮目标已全部覆盖、剩余方向均依赖待人工回复的任务，或缺少必要材料无法推进，调用 `enter_idle_sleep` 提交结构化休眠原因（`goal_achieved` / `waiting_human` / `insufficient_inputs`）与可核实依据，不得为填满并发而派发重复或低价值任务。
+2. 若本轮目标已全部覆盖、剩余方向均依赖待人工回复的任务，或缺少必要材料无法推进，调用 `enter_idle_sleep` 提交结构化休眠原因（`goal_achieved` / `waiting_human` / `insufficient_inputs`）与可核实依据（需要人工输入时写清缺失项、具体问题与预期回复内容，便于用户在项目目标条直接补充回复），不得为填满并发而派发重复或低价值任务。
 3. 严禁绕过受治理平台工具、严禁猜测未注入的跨项目信息、不得泄露或探测环境变量与凭据。
 
 ### 平台工具使用
@@ -3646,5 +3646,23 @@ CREATE INDEX project_autodispatch_decisions_round_time_idx
 CREATE INDEX project_autodispatch_decisions_job_idx
   ON project_autodispatch_decisions (decision_job_id)
   WHERE decision_job_id IS NOT NULL;
+
+CREATE TABLE project_goal_messages (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  goal_round_id uuid NOT NULL,
+  goal_revision integer NOT NULL,
+  body text NOT NULL,
+  sent_by text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT project_goal_messages_revision_check CHECK (goal_revision >= 1),
+  CONSTRAINT project_goal_messages_body_check CHECK (char_length(btrim(body)) BETWEEN 1 AND 4000),
+  FOREIGN KEY (project_id, goal_round_id)
+    REFERENCES project_goal_rounds (project_id, id) ON DELETE CASCADE
+);
+CREATE INDEX project_goal_messages_round_time_idx
+  ON project_goal_messages (goal_round_id, created_at DESC, id DESC);
+CREATE INDEX project_goal_messages_project_time_idx
+  ON project_goal_messages (project_id, created_at DESC, id DESC);
 
 COMMIT;

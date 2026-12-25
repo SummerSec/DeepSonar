@@ -292,6 +292,7 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
       "project_goal_rounds",
       "project_goal_revisions",
       "project_autodispatch_decisions",
+      "project_goal_messages",
     ]);
     assert.deepEqual(await captureHistory(db), history, "plan 预览不得改写 v97 历史记录");
     const [afterPlan] = await db`SELECT to_regclass('public.project_knowledge_human_reviews')::text AS human_reviews`;
