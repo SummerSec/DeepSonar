@@ -337,10 +337,13 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
         await durablePrivateWrite(secretPath(state), JSON.stringify(saved));
       }
       await secrets(state);
-      // 暂停领取前预拉不可变 OpenSandbox Server、Execd 与 Egress 摘要，仓库拉取失败时不打扰现网任务。
-      if (saved.opensandbox?.serverChanged) ensureOpenSandboxImagePulled({run, commandEnv, targetImage: saved.opensandbox.targetImage});
-      if (saved.opensandbox?.execdChanged) ensureOpenSandboxExecdImagePulled({run, commandEnv, targetExecdImage: saved.opensandbox.targetExecdImage});
-      if (saved.opensandbox?.egressChanged) ensureOpenSandboxEgressImagePulled({run, commandEnv, targetEgressImage: saved.opensandbox.targetEgressImage});
+      // 暂停领取前预拉不可变 OpenSandbox Server、Execd 与 Egress 摘要；ensure* 内部已按 image inspect 跳过已缓存镜像，
+      // 因此即使 *Changed=false（如 bind mount 已更新或本地缓存被清理），只要托管且有目标摘要就检查并补拉，避免运行时首次 create 同步拉取超时。
+      if (saved.opensandbox?.managed) {
+        if (saved.opensandbox.targetImage) ensureOpenSandboxImagePulled({run, commandEnv, targetImage: saved.opensandbox.targetImage});
+        if (saved.opensandbox.targetExecdImage) ensureOpenSandboxExecdImagePulled({run, commandEnv, targetExecdImage: saved.opensandbox.targetExecdImage});
+        if (saved.opensandbox.targetEgressImage) ensureOpenSandboxEgressImagePulled({run, commandEnv, targetEgressImage: saved.opensandbox.targetEgressImage});
+      }
       const receipt = await (await fenceFor(state)).bootstrap();
       const clusterId = await adminScalar(state, {database: 'postgres', sql: 'SELECT system_identifier::text FROM pg_control_system()'});
       const cluster = await readPrivateJson(resolve(recovery, 'cluster-admin.json'));
