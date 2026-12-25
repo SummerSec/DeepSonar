@@ -632,6 +632,10 @@ export async function deleteSharedAsset(id: string, options: DeleteSharedAssetOp
           OR EXISTS (SELECT 1 FROM human_message_attachments ha WHERE ha.version_id=v.id)
           OR EXISTS (SELECT 1 FROM report_asset_citations r WHERE r.version_id=v.id)
         )
+      UNION ALL
+      SELECT 1 FROM jobs j
+      WHERE (${scopeRow.project_id}::uuid IS NULL OR j.project_id = ${scopeRow.project_id}::uuid)
+        AND j.agent_snapshot_json->'shared_assets' @> jsonb_build_array(jsonb_build_object('asset_id', ${existing.id}::uuid))
       LIMIT 1`;
     if (ref) {
       await tx`UPDATE shared_assets SET status='archived', archived_at=COALESCE(archived_at, now()) WHERE id=${id}`;
