@@ -78,28 +78,38 @@ export function DashboardPage() {
 
   const loadSnapshot = useCallback(() => {
     const seq = ++seqRef.current;
-    return Promise.all([
+    return Promise.allSettled([
       api.dashboardOverview(),
       api.dashboardOps().catch(() => null),
       api.projects(),
       api.jobs(),
       api.findings(),
-    ])
-      .then(([board, opsBoard, ps, js, fs]) => {
-        if (seq !== seqRef.current) return;
-        setOverview(board);
-        setOps(opsBoard);
-        setProjects(ps);
-        setJobs(js);
-        setFindings(fs);
-        setError(null);
+    ]).then(([boardResult, opsResult, projectsResult, jobsResult, findingsResult]) => {
+      if (seq !== seqRef.current) return;
+      const firstRejection = [boardResult, projectsResult, jobsResult, findingsResult].find(
+        (result): result is PromiseRejectedResult => result.status === "rejected",
+      );
+      if (firstRejection) {
+        setError(String(firstRejection.reason));
         setLoading(false);
-      })
-      .catch((err) => {
-        if (seq !== seqRef.current) return;
-        setError(String(err));
-        setLoading(false);
-      });
+        return;
+      }
+      if (
+        boardResult.status !== "fulfilled"
+        || projectsResult.status !== "fulfilled"
+        || jobsResult.status !== "fulfilled"
+        || findingsResult.status !== "fulfilled"
+      ) {
+        return;
+      }
+      setOverview(boardResult.value);
+      setOps(opsResult.status === "fulfilled" ? opsResult.value : null);
+      setProjects(projectsResult.value);
+      setJobs(jobsResult.value);
+      setFindings(findingsResult.value);
+      setError(null);
+      setLoading(false);
+    });
   }, []);
 
   useEffect(() => {

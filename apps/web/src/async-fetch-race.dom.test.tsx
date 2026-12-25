@@ -278,6 +278,41 @@ test("Sidebar aborts stale api.job request when switching canvas nodes", async (
   }
 });
 
+test("startSequentialPolling skips queued initial microtask when stopped immediately", async () => {
+  const { startSequentialPolling } = await import("./polling");
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  let scheduledCount = 0;
+  let calls = 0;
+
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (ms === 5000) {
+      scheduledCount += 1;
+    }
+    return origSetTimeout(fn, ms, ...args);
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+    origClearTimeout(id);
+  }) as typeof clearTimeout;
+
+  try {
+    const stop = startSequentialPolling(async () => {
+      calls += 1;
+    }, 5000);
+    stop();
+
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    assert.equal(calls, 0, "启动后立即调用 stop()，微任务不得再触发 task()");
+    assert.equal(scheduledCount, 0, "启动后立即调用 stop()，不得调度下一轮定时器");
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+});
+
 test("JobsPage uses sequential polling so slow /jobs requests never livelock, and still ignores stale responses", async (context) => {
   const hooks = registerHooks({
     load(url, options, nextLoad) {

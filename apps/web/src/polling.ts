@@ -22,7 +22,10 @@ export function startSequentialPolling(
   const run = () => {
     if (stopped) return;
     Promise.resolve()
-      .then(task)
+      .then(() => {
+        if (stopped) return;
+        return task();
+      })
       .catch(() => {
         /* 由调用方自行处理错误；轮询循环不因单次失败中断 */
       })
