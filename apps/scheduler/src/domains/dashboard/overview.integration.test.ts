@@ -10,7 +10,7 @@ if (!testDatabaseUrl) {
     skip: "TEST_DATABASE_URL is not set; refusing to use the scheduler default database",
   }, () => {});
 } else {
-  test("GET /dashboard/overview returns P0 totals from the live tables", async () => {
+  test("GET /dashboard/overview returns P0 totals from the live tables", async (t) => {
     process.env.DATABASE_URL = testDatabaseUrl;
     const [{ default: Fastify }, { default: websocket }, { migrate, sql }, { registerRoutes }] = await Promise.all([
       import("fastify"),
@@ -53,6 +53,53 @@ if (!testDatabaseUrl) {
       assert.ok(body.totals.findings >= 1);
       assert.ok((body.distributions.jobs.find((item) => item.key === "running")?.count ?? 0) >= 1);
       assert.ok(body.active_projects.some((project) => project.id === projectId && project.active_jobs >= 1));
+      await t.test("#1825 相邻账期按观测时间只计一次，期前未确认遵守项目与任务范围", async (t) => {
+        const { registerDashboardRoutes } = await import("./routes.js");
+        const scoped = Fastify({ logger: false });
+        scoped.addHook("onRequest", async (req) => {
+          req.actor = { type: "api_token", id: null, name: "测试", projectId, scopes: ["projects:read"] };
+        });
+        registerDashboardRoutes(scoped);
+        const otherProject = randomUUID(), otherCanvas = randomUUID(), otherJob = randomUUID();
+        t.after(async () => {
+          await scoped.close();
+          await sql`DELETE FROM jobs WHERE project_id = ${otherProject}`;
+          await sql`DELETE FROM canvases WHERE project_id = ${otherProject}`;
+          await deleteProjectsLeavingAuditShells(sql, [otherProject]);
+        });
+        await sql`INSERT INTO projects (id, name) VALUES (${otherProject}, '其他项目')`;
+        await sql`INSERT INTO canvases (id, project_id, title) VALUES (${otherCanvas}, ${otherProject}, '其他任务')`;
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, agent_snapshot_json)
+          VALUES (${otherJob}, ${otherProject}, ${otherCanvas}, 'review', '{}')`;
+        for (const [project, job] of [[projectId, jobId], [otherProject, otherJob]]) {
+          const attempt = randomUUID();
+          await sql`INSERT INTO job_attempts (id, job_id, attempt_no) VALUES (${attempt}, ${job}, 1)`;
+          await sql`INSERT INTO job_usage_ledger
+            (job_id, project_id, attempt_id, effect_id, request_no, provider, settlement_status, source, observed_at)
+            VALUES
+              (${job}, ${project}, ${attempt}, 'test.1', 1, 'sample', 'unknown', 'gateway_error', '2026-08-18 15:59:59.999999Z'),
+              (${job}, ${project}, ${attempt}, 'test.2', 2, 'sample', 'not_reported', 'gateway_stream', '2026-08-18 16:00:00Z'),
+              (${job}, ${project}, ${attempt}, 'test.3', 3, 'sample', 'settled', 'gateway_response', '2026-08-18 17:00:00Z')`;
+        }
+        const query = async (day: string, extra = "") => {
+          const res = await scoped.inject({ method: "GET", url: `/dashboard/usage?period=custom&from=${day}&to=${day}${extra}` });
+          assert.equal(res.statusCode, 200, res.payload);
+          return res.json<import("./usage.js").DashboardUsage>();
+        };
+        const first = await query("2026-08-18");
+        const second = await query("2026-08-19");
+        assert.deepEqual([first.totals.requests, second.totals.requests], [1, 2]);
+        assert.equal(first.totals.unknown, 1);
+        assert.equal(second.totals.not_reported, 1);
+        assert.equal(second.reconciliation.settled_zero, 1);
+        assert.deepEqual(second.reconciliation.prior, { unknown: 1, not_reported: 0 });
+        assert.deepEqual(second.reconciliation.affected_tasks.map(item => item.canvas_id), [canvasId]);
+        assert.deepEqual((await query("2026-08-19")).reconciliation, second.reconciliation);
+        const other = await query("2026-08-19", `&canvas_id=${otherCanvas}`);
+        assert.equal(other.totals.requests, 0);
+        assert.deepEqual(other.reconciliation.prior, { unknown: 0, not_reported: 0 });
+        assert.equal((await scoped.inject({ method: "GET", url: `/dashboard/usage?project_id=${otherProject}` })).statusCode, 403);
+      });
     } finally {
       await sql`DELETE FROM findings WHERE project_id = ${projectId}`;
       await sql`DELETE FROM jobs WHERE project_id = ${projectId}`;

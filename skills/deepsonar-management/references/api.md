@@ -62,7 +62,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | --- | --- | --- | --- |
 | GET | /dashboard/overview | projects:read | 态势 P0 运营总览聚合：项目/任务/Job/Finding 总量与状态分布、今日与近 7 日（Asia/Shanghai）新建/完成任务与新增 Finding、活跃项目 Top N 与最近活动；项目级 token 只看到本项目 |
 | GET | /dashboard/ops | projects:read | 态势 P1/P2 服务端运营指标：Finding severity/disposition/verify 分布、高风险未闭环、项目/任务覆盖、近 7 日成功率/耗时/角色对比、并发水位与失败原因；`query_planes.snapshot=current`、`throughput=history` |
-| GET | /dashboard/usage | projects:read | 用量账本：聚合 `job_usage_ledger`（含缓存读/写）。`period=day\|week\|month` 为上海日历滚动窗口；`period=custom` 时 `from`/`to` 为含首尾的 `YYYY-MM-DD` 或 ISO 时刻，最长 366 天。可选 `project_id`/`canvas_id`；不定价；项目级 token 只看到本项目 |
+| GET | /dashboard/usage | projects:read | 按观测时间聚合用量。`period=day\|week\|month` 为北京时间日历窗口，`period=custom` 的 `from` 和 `to` 按日期含首尾，按 ISO 时刻含起点不含终点。跨度上限见[查询实现](../../../apps/scheduler/src/domains/dashboard/usage.ts)。可选 `project_id` 和 `canvas_id`，项目级 token 只看到本项目。`series` 含每日状态笔数，`reconciliation` 分列已确认零用量、本期受影响任务和期前仍未确认笔数。不定价。 |
 | GET | /dashboard/quality | projects:read | 只读质量指标（#445 Phase 1）：确认率、误报率、Verify 分歧率、人工介入率、单 Finding token/时间成本。从 Job / Finding / Verify / Usage Ledger 派生，不改变 Hub 决策。可选 `project_id`/`canvas_id` |
 | GET | /dashboard/quality/replay | projects:read | Hub 回放基线：固定 `hub_replay` schema_version=1。可选 `project_id`/`canvas_id`/`limit`（默认 50，最大 200）。`recalled_experiences` Phase 1 恒为空 |
 | GET | /projects/:id/quality | projects:read | 项目级质量指标，语义同 `/dashboard/quality?project_id=`。项目级 token 的 `:id` 必须匹配，否则 `PROJECT_MISMATCH` |

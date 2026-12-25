@@ -40,7 +40,7 @@ type UsageTokenCounts = Pick<
   "requests" | "input_tokens" | "output_tokens" | "total_tokens" | "cache_read_input_tokens" | "cache_creation_input_tokens"
 >;
 
-export interface UsageSeriesDay extends UsageTokenCounts {
+export interface UsageSeriesDay extends UsageTokenCounts, Pick<UsageTokenTotals, "settled" | "unknown" | "not_reported"> {
   date: string;
 }
 
@@ -88,6 +88,22 @@ export interface DashboardUsage {
   tasks: UsageTaskRow[];
   models: UsageModelRow[];
   unconfirmed_models: UsageModelRow[];
+  reconciliation: {
+    settled_zero: number;
+    prior: { unknown: number; not_reported: number };
+    unconfirmed_jobs: number;
+    unconfirmed_tasks: number;
+    affected_tasks: Array<{
+      project_id: string;
+      project_name: string;
+      canvas_id: string | null;
+      title: string;
+      jobs: number;
+      unknown: number;
+      not_reported: number;
+      last_observed_at: string;
+    }>;
+  };
   task_context_trend?: TaskContextCacheTrend;
 }
 
@@ -98,6 +114,7 @@ export interface UsageLedgerRow {
   total_tokens: number;
   cache_read_input_tokens: number;
   cache_creation_input_tokens: number;
+  adjustment_tokens: number;
   settlement_status: string;
   provider: string;
   model: string;
@@ -222,7 +239,7 @@ function emptyTotals(): UsageTokenTotals {
 }
 
 function emptyDay(date: string): UsageSeriesDay {
-  return { date, ...emptyTokenCounts() };
+  return { date, ...emptyTokenCounts(), settled: 0, unknown: 0, not_reported: 0 };
 }
 
 function asCount(value: unknown): number {
@@ -256,6 +273,7 @@ export function buildDashboardUsage(input: {
   window: UsageWindow;
   rows: readonly UsageLedgerRow[];
   canvasId?: string | null;
+  prior?: DashboardUsage["reconciliation"]["prior"];
 }): DashboardUsage {
   const { window } = input;
   const totals = emptyTotals();
@@ -267,6 +285,9 @@ export function buildDashboardUsage(input: {
   const projects = new Map<string, UsageProjectRow & { jobIds: Set<string>; taskIds: Set<string> }>();
   const tasks = new Map<string, UsageTaskRow & { jobIds: Set<string> }>();
   const models = new Map<string, UsageModelRow>();
+  type AffectedTask = DashboardUsage["reconciliation"]["affected_tasks"][number];
+  const affected = new Map<string, AffectedTask & { jobIds: Set<string> }>();
+  let settledZero = 0;
   const jobIds = new Set<string>();
   const projectIds = new Set<string>();
   const taskIds = new Set<string>();
@@ -293,15 +314,33 @@ export function buildDashboardUsage(input: {
     workloadJobIds[workload].add(row.job_id);
     workloadProjectIds[workload].add(row.project_id);
     if (row.canvas_id) workloadTaskIds[workload].add(row.canvas_id);
-    if (row.settlement_status === "unknown") totals.unknown += 1;
-    else if (row.settlement_status === "not_reported") totals.not_reported += 1;
-    else totals.settled += 1;
-    if (row.settlement_status === "unknown") workloads[workload].unknown += 1;
-    else if (row.settlement_status === "not_reported") workloads[workload].not_reported += 1;
-    else workloads[workload].settled += 1;
+    const state = row.settlement_status === "settled" || row.settlement_status === "not_reported"
+      ? row.settlement_status : "unknown";
+    totals[state] += 1;
+    workloads[workload][state] += 1;
+    if (state === "settled") {
+      if (row.total_tokens === 0 && row.input_tokens === 0 && row.output_tokens === 0
+        && row.cache_read_input_tokens === 0 && row.cache_creation_input_tokens === 0
+        && row.adjustment_tokens === 0) settledZero += 1;
+    } else {
+      const key = JSON.stringify([row.project_id, row.canvas_id]);
+      const item = affected.get(key) ?? {
+        project_id: row.project_id, project_name: row.project_name, canvas_id: row.canvas_id,
+        title: row.canvas_title?.trim() || (row.canvas_id ? "未命名任务" : "未绑定任务"),
+        jobs: 0, unknown: 0, not_reported: 0, last_observed_at: row.observed_at, jobIds: new Set<string>(),
+      };
+      item[state] += 1;
+      item.jobIds.add(row.job_id);
+      if (row.observed_at > item.last_observed_at) item.last_observed_at = row.observed_at;
+      affected.set(key, item);
+    }
 
     const date = dayKey(row.observed_at);
-    if (date && series.has(date)) addTokens(series.get(date)!, row);
+    const day = date ? series.get(date) : undefined;
+    if (day) {
+      addTokens(day, row);
+      day[state] += 1;
+    }
 
     if (workload === "main") {
 
@@ -345,9 +384,7 @@ export function buildDashboardUsage(input: {
       not_reported: 0,
     };
     addTokens(model, row);
-    if (row.settlement_status === "unknown") model.unknown += 1;
-    else if (row.settlement_status === "not_reported") model.not_reported += 1;
-    else model.settled += 1;
+    model[state] += 1;
     models.set(modelKey, model);
   }
 
@@ -364,6 +401,12 @@ export function buildDashboardUsage(input: {
     project.tasks = project.taskIds.size;
   }
   for (const task of tasks.values()) task.jobs = task.jobIds.size;
+  const affectedTasks = [...affected.values()]
+    .map(({ jobIds, ...item }) => ({ ...item, jobs: jobIds.size }))
+    .sort((a, b) => b.unknown + b.not_reported - a.unknown - a.not_reported
+      || b.last_observed_at.localeCompare(a.last_observed_at)
+      || a.project_id.localeCompare(b.project_id)
+      || (a.canvas_id ?? "").localeCompare(b.canvas_id ?? ""));
 
   return {
     generated_at: window.now.toISOString(),
@@ -376,6 +419,13 @@ export function buildDashboardUsage(input: {
     },
     totals,
     workloads,
+    reconciliation: {
+      settled_zero: settledZero,
+      prior: input.prior ?? { unknown: 0, not_reported: 0 },
+      unconfirmed_jobs: affectedTasks.reduce((sum, task) => sum + task.jobs, 0),
+      unconfirmed_tasks: affectedTasks.filter(task => task.canvas_id !== null).length,
+      affected_tasks: affectedTasks,
+    },
     series: window.days.map((date) => series.get(date)!),
     projects: rankByTotal([...projects.values()]).slice(0, USAGE_TOP_N).map(({ jobIds: _jobs, taskIds: _tasks, ...row }) => row),
     tasks: rankByTotal([...tasks.values()]).slice(0, USAGE_TOP_N).map(({ jobIds: _jobs, ...row }) => row),
@@ -413,23 +463,31 @@ export async function loadDashboardUsage(input: {
 }): Promise<DashboardUsage> {
   const projectId = input.projectId ?? null;
   const canvasId = input.canvasId ?? null;
-  const rows = await sql<Record<string, unknown>[]>`
-    SELECT u.observed_at, u.input_tokens, u.output_tokens, u.total_tokens,
-           u.cache_read_input_tokens, u.cache_creation_input_tokens,
-           u.settlement_status, u.provider, u.model, u.workload, u.job_id, u.project_id,
-           p.name AS project_name, j.canvas_id, c.title AS canvas_title
-    FROM job_usage_ledger u
-    JOIN jobs j ON j.id = u.job_id
-    JOIN projects p ON p.id = u.project_id
-    LEFT JOIN canvases c ON c.id = j.canvas_id
-    WHERE u.observed_at >= ${input.window.start}
-      AND u.observed_at < ${input.window.endExclusive}
-      AND (${projectId}::uuid IS NULL OR u.project_id = ${projectId}::uuid)
-      AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId}::text)`;
+  // 期前只取仍未确认的计数，与本期明细共用权限和只读快照。
+  const { rows, prior } = await sql.begin("isolation level repeatable read read only", async (tx) => {
+    const scope = tx`FROM job_usage_ledger u
+      JOIN jobs j ON j.id = u.job_id AND j.project_id = u.project_id
+      JOIN projects p ON p.id = u.project_id
+      LEFT JOIN canvases c ON c.id = j.canvas_id AND c.project_id = u.project_id
+      WHERE (${projectId}::uuid IS NULL OR u.project_id = ${projectId}::uuid)
+        AND (${canvasId}::text IS NULL OR c.id = ${canvasId}::text)`;
+    const [prior] = await tx`
+      SELECT COUNT(*) FILTER (WHERE u.settlement_status = 'unknown') AS unknown,
+             COUNT(*) FILTER (WHERE u.settlement_status = 'not_reported') AS not_reported
+      ${scope} AND u.observed_at < ${input.window.start} AND u.settlement_status IN ('unknown','not_reported')`;
+    const rows = await tx<Record<string, unknown>[]>`
+      SELECT u.observed_at, u.input_tokens, u.output_tokens, u.total_tokens,
+             u.cache_read_input_tokens, u.cache_creation_input_tokens, u.adjustment_tokens,
+             u.settlement_status, u.provider, u.model, u.workload, u.job_id, u.project_id,
+             p.name AS project_name, c.id AS canvas_id, c.title AS canvas_title
+      ${scope} AND u.observed_at >= ${input.window.start} AND u.observed_at < ${input.window.endExclusive}`;
+    return { rows, prior: { unknown: asCount(prior.unknown), not_reported: asCount(prior.not_reported) } };
+  });
 
   return buildDashboardUsage({
     window: input.window,
     canvasId,
+    prior,
     rows: rows.map((row) => ({
       observed_at: asIso(row.observed_at) ?? input.window.now.toISOString(),
       input_tokens: asCount(row.input_tokens),
@@ -437,6 +495,7 @@ export async function loadDashboardUsage(input: {
       total_tokens: asCount(row.total_tokens),
       cache_read_input_tokens: asCount(row.cache_read_input_tokens),
       cache_creation_input_tokens: asCount(row.cache_creation_input_tokens),
+      adjustment_tokens: Number(row.adjustment_tokens),
       settlement_status: asText(row.settlement_status),
       provider: asText(row.provider),
       model: asText(row.model),

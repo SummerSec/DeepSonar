@@ -23,6 +23,7 @@ function row(overrides: Partial<UsageLedgerRow> = {}): UsageLedgerRow {
     total_tokens: 14,
     cache_read_input_tokens: 0,
     cache_creation_input_tokens: 0,
+    adjustment_tokens: 0,
     settlement_status: "settled",
     provider: "anthropic",
     model: "claude",
@@ -34,6 +35,41 @@ function row(overrides: Partial<UsageLedgerRow> = {}): UsageLedgerRow {
     ...overrides,
   };
 }
+
+test("#1825 全量、每日和受影响任务的请求数一致，未确认不算零消耗", () => {
+  const window = resolveUsageWindow({ period: "week", now: NOW }) as UsageWindow;
+  const rows = Array.from({ length: 103_492 }, (_, i) => row({
+    job_id: `job-${i % 308}`,
+    canvas_id: `task-${i % 308 % 136}`,
+    observed_at: i % 2 ? "2026-08-18T04:00:00Z" : "2026-08-19T01:00:00Z",
+    settlement_status: i < 211 ? "unknown" : i < 1_239 ? "not_reported" : "settled",
+    workload: i % 2 ? "main" : "observational_memory",
+    input_tokens: 0, output_tokens: 0, total_tokens: i <= 1_240 ? 0 : 10,
+    adjustment_tokens: i === 1_240 ? -1 : 0,
+  }));
+  const { totals, series, reconciliation } = buildDashboardUsage({ window, rows });
+  assert.deepEqual([totals.requests, totals.settled, totals.unknown, totals.not_reported], [103_492, 102_253, 211, 1_028]);
+  assert.equal(reconciliation.settled_zero, 1);
+  assert.equal(reconciliation.unconfirmed_jobs, 308);
+  assert.equal(reconciliation.unconfirmed_tasks, 136);
+  assert.equal(reconciliation.affected_tasks.length, 136);
+  for (const field of ["settled", "unknown", "not_reported"] as const) {
+    assert.equal(series.reduce((sum, day) => sum + day[field], 0), totals[field]);
+  }
+  for (const field of ["unknown", "not_reported"] as const) {
+    assert.equal(reconciliation.affected_tasks.reduce((sum, item) => sum + item[field], 0), totals[field]);
+  }
+});
+
+test("#1825 未绑定画布的请求按项目归组，只计入受影响工作数", () => {
+  const window = resolveUsageWindow({ period: "week", now: NOW }) as UsageWindow;
+  const missing = row({ canvas_id: null, canvas_title: null, settlement_status: "unknown" });
+  const { reconciliation } = buildDashboardUsage({ window, rows: [missing, { ...missing, project_id: "other", job_id: "other" }] });
+  assert.equal(reconciliation.unconfirmed_tasks, 0);
+  assert.equal(reconciliation.unconfirmed_jobs, 2);
+  assert.equal(reconciliation.affected_tasks.length, 2);
+  assert.equal(reconciliation.affected_tasks[0]?.canvas_id, null);
+});
 
 test("preset windows use Asia/Shanghai calendar days through now", () => {
   const week = resolveUsageWindow({ period: "week", now: NOW });

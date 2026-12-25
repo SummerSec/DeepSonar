@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-23
+> 同步日期：2026-12-25
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -144,6 +144,8 @@ readiness 与严格 resolver 在全部候选满额时返回稳定 `provider_cred
 #### 模型用量待确认投影（#1082）
 
 FR-CRED-003 / NFR-OBS-001 复用 `GET /dashboard/usage` 的项目权限、画布过滤与时间窗口：`models` 增加 `settled`、`unknown`、`not_reported` 计数，`unconfirmed_models` 按未确认请求数降序返回最多 8 个 Provider/model/workload 项。原 Token 排名与总计独立返回，零 Token 项亦可入表；无数据库或写 API 变更，详见[模型用量待确认看板](../MODEL_GATEWAY_TRANSPARENCY.md#模型用量待确认看板1082)。
+
+#1825 的 `series` 按观测日返回三种结算状态的笔数。`reconciliation` 包含本期已结算零用量笔数、未确认涉及的去重 Job 和任务数、按项目与任务归组的 `affected_tasks` 及期前仍未确认的 `prior`。两组使用同一项目和画布范围，取同一只读快照。期前数量不计入本期占比。
 
 ### 人工等待恢复、效果结清与运维接口
 

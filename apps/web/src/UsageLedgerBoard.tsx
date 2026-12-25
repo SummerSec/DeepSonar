@@ -74,13 +74,49 @@ export function JobUsageLedgerView({ usage }: { usage: readonly JobUsageSummary[
             <li key={row.id} className="flex flex-wrap gap-x-2 border-l border-white/[.08] pl-3">
               <span>{row.workload === "observational_memory" ? "记忆后台" : "主任务"}</span>
               <span>{row.provider} / {row.model}</span>
-              <span>{formatTokenCount(row.total_tokens)} tokens</span>
+              <span>{row.settlement_status !== "settled" && row.total_tokens === 0
+                ? "数量待确认" : `${formatTokenCount(row.total_tokens)} tokens`}</span>
               <span>{row.settlement_status === "settled" ? "已结算" : row.settlement_status === "unknown" ? "用量未知" : "未报告用量"}</span>
             </li>
           ))}
         </ol>
       </details>
     </section>
+  );
+}
+
+export function UsageReconciliation({ totals, reconciliation }: {
+  totals: Pick<DashboardUsage["totals"], "requests" | "settled" | "unknown" | "not_reported">;
+  reconciliation: DashboardUsage["reconciliation"];
+}) {
+  const pending = totals.unknown + totals.not_reported;
+  const prior = reconciliation.prior;
+  const earlier = prior.unknown + prior.not_reported;
+  const ratio = totals.requests ? `（${(pending / totals.requests * 100).toFixed(2)}%）` : "";
+  return (
+    <div className="usage-ledger__note">
+      <p>已结算 {totals.settled} 笔 · 已确认零用量 {reconciliation.settled_zero} 笔 · 本期未确认 {pending} 笔{ratio}</p>
+      {earlier > 0 && <p>期前仍未确认 {earlier} 笔 · 用量未知 {prior.unknown} · 未上报 {prior.not_reported}</p>}
+      {pending > 0 && (
+        <details className="usage-ledger__affected">
+          <summary>
+            本期涉及 {reconciliation.unconfirmed_tasks} 个任务、{reconciliation.unconfirmed_jobs} 个 Job
+            {" · "}用量未知 {totals.unknown} · 未上报 {totals.not_reported}
+          </summary>
+          <p>未确认请求的实际消耗未知，账面为零也不能认定为零用量。</p>
+          <ol>
+            {reconciliation.affected_tasks.map(item => (
+              <li key={JSON.stringify([item.project_id, item.canvas_id])}>
+                <span>{item.project_name} · {item.canvas_id
+                  ? <Link to={`/projects/${item.project_id}/tasks/${item.canvas_id}`}>{item.title}</Link>
+                  : item.title}</span>
+                <span>最近 {shanghaiYmd(new Date(item.last_observed_at))} · {item.jobs} Job · 未知 {item.unknown} · 未上报 {item.not_reported}</span>
+              </li>
+            ))}
+          </ol>
+        </details>
+      )}
+    </div>
   );
 }
 
@@ -129,6 +165,8 @@ export function UsageLedgerBoard({
     const query = period === "custom"
       ? { period, from: customFrom, to: customTo, project_id: projectId, canvas_id: canvasId }
       : { period, project_id: projectId, canvas_id: canvasId };
+    setUsage(null);
+    setError(null);
     setLoading(true);
     api.dashboardUsage(query)
       .then((board) => {
@@ -139,7 +177,7 @@ export function UsageLedgerBoard({
       })
       .catch((cause) => {
         if (stop) return;
-        setError(String(cause));
+        setError(cause instanceof Error ? cause.message : String(cause));
         setLoading(false);
       });
     return () => { stop = true; };
@@ -190,8 +228,8 @@ export function UsageLedgerBoard({
         {collapsed ? (
           <p className="usage-ledger__note">
             {usage
-              ? `${usage.totals.requests} 请求 · 合计 ${formatTokenCount(usage.totals.total_tokens)} · 主任务 ${formatTokenCount(usage.workloads.main.total_tokens)} · 记忆后台 ${formatTokenCount(usage.workloads.observational_memory.total_tokens)}`
-              : loading ? "正在汇总账本…" : "账本已收起"}
+              ? `${usage.totals.requests} 请求 · 本期未确认 ${usage.totals.unknown + usage.totals.not_reported} 笔 · 已记录 ${formatTokenCount(usage.totals.total_tokens)} tokens · 主任务 ${formatTokenCount(usage.workloads.main.total_tokens)} · 记忆后台 ${formatTokenCount(usage.workloads.observational_memory.total_tokens)}`
+              : loading ? "正在汇总账本…" : error ?? "账本已收起"}
           </p>
         ) : (
           <>
@@ -224,7 +262,7 @@ export function UsageLedgerBoard({
                     label="缓存命中率"
                     value={formatCacheHitRate(usage.totals.cache_read_input_tokens ?? 0, usage.totals.cache_creation_input_tokens ?? 0)}
                   />
-                  <UsageStat label="合计" value={formatTokenCount(usage.totals.total_tokens)} raw={usage.totals.total_tokens} />
+                  <UsageStat label="已记录合计" value={formatTokenCount(usage.totals.total_tokens)} raw={usage.totals.total_tokens} />
                   <UsageStat label="主任务请求" value={String(mainWorkload?.requests ?? 0)} />
                   <UsageStat label="记忆后台请求" value={String(memoryWorkload?.requests ?? 0)} />
                   <UsageStat label="主任务 tokens" value={formatTokenCount(mainWorkload?.total_tokens ?? 0)} raw={mainWorkload?.total_tokens ?? 0} />
@@ -234,18 +272,16 @@ export function UsageLedgerBoard({
                   {scope !== "task" && <UsageStat label="任务" value={String(usage.totals.tasks)} />}
                 </dl>
                 <p className="usage-ledger__note">
-                  {usage.range.days[0]} → {usage.range.days.at(-1)} · {usage.calendar_timezone}
-                  {usage.totals.unknown || usage.totals.not_reported
-                    ? ` · unknown ${usage.totals.unknown} · 未上报 ${usage.totals.not_reported}`
-                    : ""}
+                  {usage.range.days[0]} → {usage.range.days.at(-1)} · 北京时间
                 </p>
+                <UsageReconciliation totals={usage.totals} reconciliation={usage.reconciliation} />
                 <div className="my-3">
                   <SegmentedBar
                     title="Token 构成占比"
                     summary={`合计 ${formatTokenCount(usage.totals.total_tokens)} · 缓存命中率 ${formatCacheHitRate(usage.totals.cache_read_input_tokens ?? 0, usage.totals.cache_creation_input_tokens ?? 0)}`}
                     warningNote={
                       usage.totals.unknown || usage.totals.not_reported
-                        ? `待对账 ${usage.totals.unknown} · 未上报 ${usage.totals.not_reported}`
+                        ? "未确认部分的实际用量未知"
                         : null
                     }
                     segments={[
@@ -263,7 +299,7 @@ export function UsageLedgerBoard({
                   <>
                     <div className="usage-ledger__series-box">
                       <div className="usage-ledger__series-head">
-                        <span>按日 Token 消耗</span>
+                        <span>按日记录的 Token</span>
                         <small>峰值 {formatTokenCount(peak)}</small>
                       </div>
                       <div
@@ -276,11 +312,11 @@ export function UsageLedgerBoard({
                             <div
                               key={day.date}
                               className="usage-ledger__col"
-                              title={`${day.date} · ${day.requests} 次请求 · ${day.total_tokens} tokens`}
+                              title={`${day.date} · ${day.requests} 次请求 · 已结算 ${day.settled} · 用量未知 ${day.unknown} · 未上报 ${day.not_reported} · 已记录 ${day.total_tokens} tokens`}
                             >
                               {usage.series.length <= 14 && (
                                 <span className="usage-ledger__val">
-                                  {day.total_tokens > 0 ? formatTokenCount(day.total_tokens) : "0"}
+                                  {day.total_tokens > 0 ? formatTokenCount(day.total_tokens) : day.unknown || day.not_reported ? "待确认" : "0"}
                                 </span>
                               )}
                               <div className="usage-ledger__bar">

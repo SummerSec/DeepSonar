@@ -1086,7 +1086,7 @@ const OPS: Op[] = [
     path: "/dashboard/usage",
     summary: "用量账本看板",
     description:
-      "聚合 job_usage_ledger（含缓存读/写 token）。models 含 settled/unknown/not_reported 计数；unconfirmed_models 按未确认请求数降序列出最多 8 项，保留零 token 项并区分 main/observational_memory。period=day|week|month 为 Asia/Shanghai 滚动窗口；period=custom 时 from/to 为含首尾的日历日或 ISO 时刻，跨度最长 366 天。可选 project_id / canvas_id（指定 canvas_id 时附加 task_context_trend 轮次上下文与缓存命中率趋势）。不定价。项目级 token 只看到本项目。",
+      "按 observed_at 汇总 job_usage_ledger。series 和 models 含 settled、unknown、not_reported 计数。unconfirmed_models 列出未确认请求数最多的 8 项，保留零 token 项并区分 main 和 observational_memory。reconciliation 含本期已确认零用量 settled_zero、未确认涉及的去重 unconfirmed_jobs 和 unconfirmed_tasks、按项目和任务归组的 affected_tasks，以及期前至今仍未确认的 prior（unknown 和 not_reported）。period=day|week|month 按北京时间。自定义 from/to 日历日含首尾，ISO 时刻含起点不含终点，跨度最长 366 天。可选 project_id 和 canvas_id，指定画布时附加 task_context_trend。项目级 token 只看到本项目。不定价。",
     scope: "projects:read",
     tags: ["Dashboard"],
     query: {
