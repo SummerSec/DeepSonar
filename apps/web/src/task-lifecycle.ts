@@ -1,3 +1,5 @@
+import type { CanvasSummary } from "./api";
+
 /**
  * Task-level lifecycle projection shared by the task list and task workbench.
  *
@@ -42,6 +44,8 @@ export interface TaskLifecycleInput {
   rootStatus?: string | null;
   /** Report node/API lifecycle status, when available. */
   reportStatus?: string | null;
+  /** 按结束时间取值，不能用最近创建的运行或当前分页替代。 */
+  latestFinishedJobStatus?: string | null;
   /** Scheduler lifecycle end timestamp. */
   endedAt?: string | null;
   /** First actual job start; null means no Job has started running. */
@@ -64,6 +68,7 @@ export interface TaskLifecycleProjection {
   /** Why this status won; used by the decision overview, not a second state machine. */
   reason: string;
   isActive: boolean;
+  interrupted: boolean;
   activeCount: number;
   hasJobs: boolean;
   endedAt: string | null;
@@ -94,6 +99,25 @@ export function readScheduledStartAt(targetJson: unknown): string | null {
   if (typeof raw !== "string" || !raw.trim()) return null;
   const ms = Date.parse(raw);
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+/** 列表卡片、筛选和侧栏共用同一份服务端汇总。 */
+export function deriveCanvasLifecycle(canvas: CanvasSummary, nowMs?: number): TaskLifecycleProjection {
+  return deriveTaskLifecycle({
+    status: canvas.status,
+    activeCount: canvas.active_count,
+    jobCount: canvas.job_count,
+    rootStatus: canvas.root_status,
+    reportStatus: canvas.report_status,
+    latestFinishedJobStatus: canvas.latest_finished_job_status,
+    endedAt: canvas.ended_at,
+    startedAt: canvas.started_at,
+    scheduledStartAt: readScheduledStartAt(canvas.target_json),
+    executionState: canvas.execution_state,
+    executionActiveCount: canvas.execution_active_count,
+    pendingCount: canvas.pending_count,
+    nowMs,
+  });
 }
 
 function count(value: number | null | undefined): number {
@@ -174,6 +198,8 @@ export function deriveTaskLifecycle(input: TaskLifecycleInput): TaskLifecyclePro
   const executionState = normalized(input.executionState);
 
   const waitingHuman = jobs.some((job) => normalized(job.status) === "waiting_human");
+  const last = input.latestFinishedJobStatus;
+  const stopped = last === "failed" ? "运行失败" : last === "orphan" ? "运行失联" : last === "timeout" ? "运行超时" : null;
   let status: TaskLifecycleStatus;
   if (archived) status = "archived";
   else if (waitingOnSchedule) status = "scheduled";
@@ -186,10 +212,15 @@ export function deriveTaskLifecycle(input: TaskLifecycleInput): TaskLifecyclePro
   else if (hasCompletion) status = "completed";
   else status = "idle";
 
+  // 只有没有后续工作、报告或有效完成状态的已启动任务才按最后一次中断显示。
+  const interrupted = status === "idle" && hasJobs && hasStarted && hasEnded && stopped !== null;
+  if (interrupted) status = "failed";
   return {
     status,
     ...TASK_LIFECYCLE_META[status],
-    reason: taskLifecycleReason({
+    interrupted,
+    label: interrupted ? stopped : TASK_LIFECYCLE_META[status].label,
+    reason: interrupted ? `最近一次${stopped}，当前没有后续工作。` : taskLifecycleReason({
       status,
       activeCount,
       waitingHuman,

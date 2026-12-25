@@ -6,7 +6,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
 import { assetCorrection, assetDelete, assetDetails, assetDirectory, assetPolicyResponses, assetReclassifyResponses, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
-import { HumanRequestGuidance, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody, VulnologyOverrideBody } from "@deepsonar/shared-types";
+import { CanvasLifecycleRollup, HumanRequestGuidance, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody, VulnologyOverrideBody } from "@deepsonar/shared-types";
 import { PlanGoalReviewBinding } from "./domains/plan-protocol/criterion-model.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -342,6 +342,25 @@ const ExportViewSchema = {
     download_allowed: { type: "boolean", description: "项目包是否具备所需的记录和原件读取权限，实际下载前再次核对。" },
     asset_history: HistorySummarySchema,
   },
+};
+
+const LatestFinishedJobSchema = {
+  type: "object",
+  required: ["latest_finished_job_id", "latest_finished_job_status"],
+  properties: {
+    latest_finished_job_id: {
+      type: "string", format: "uuid", nullable: true, readOnly: true,
+      description: "按 finished_at、created_at、id 依次降序选取有结束时间的终态工作。无此工作时，编号和状态均为空。",
+    },
+    latest_finished_job_status: {
+      type: "string", nullable: true, readOnly: true,
+      enum: [...CanvasLifecycleRollup.shape.latest_finished_job_status.unwrap().options, null],
+      description: "最近结束的工作状态。当前仍有工作或已有有效报告时，历史失败不代表任务失败。",
+    },
+  },
+};
+const CanvasDetailResponseSchema = {
+  type: "object", required: ["canvas"], properties: { canvas: LatestFinishedJobSchema },
 };
 
 const TaskExecutionControlResponseSchema = {
@@ -1476,7 +1495,7 @@ const OPS: Op[] = [
         type: "array",
         items: {
           type: "object",
-          required: ["id", "title", "status", "job_count", "active_count", "execution_active_count", "pending_count", "has_running_job", "execution_state"],
+          required: ["id", "title", "status", "job_count", "active_count", "execution_active_count", "pending_count", "has_running_job", "execution_state", ...LatestFinishedJobSchema.required],
           properties: {
             id: { type: "string" },
             title: { type: "string" },
@@ -1499,7 +1518,8 @@ const OPS: Op[] = [
             report_status: { type: "string", nullable: true },
             finding_count: { type: "integer", minimum: 0 },
             confirmed_count: { type: "integer", minimum: 0 },
-            last_job_id: { type: "string", format: "uuid", nullable: true },
+            ...LatestFinishedJobSchema.properties,
+            last_job_id: { type: "string", format: "uuid", nullable: true, description: "最近创建的工作编号，按 created_at、id 依次降序选取。" },
             last_job_status: { type: "string", nullable: true },
             last_job_priority: { type: "integer", nullable: true },
             last_job_at: { type: "string", format: "date-time", nullable: true },
@@ -1508,7 +1528,7 @@ const OPS: Op[] = [
       },
     },
   },
-  { method: "get", path: "/canvases/{id}", summary: "画布节点与边", description: "canvas 投影 execution_state、execution_active_count、pending_count 与 has_running_job。", scope: "tasks:read", tags: ["Tasks"] },
+  { method: "get", path: "/canvases/{id}", summary: "画布节点与边", description: "canvas 投影 execution_state、execution_active_count、pending_count 与 has_running_job。", scope: "tasks:read", tags: ["Tasks"], responses: { "200": CanvasDetailResponseSchema } },
   {
     method: "get",
     path: "/canvases/{id}/broadcasts",
@@ -1615,7 +1635,7 @@ const OPS: Op[] = [
     scope: "jobs:control",
     tags: ["Tasks"],
   },
-  { method: "get", path: "/canvases/{id}/summary", summary: "画布 L0 骨架（带 durable revision）", description: "canvas 投影 execution_state、execution_active_count、pending_count 与 has_running_job。", scope: "tasks:read", tags: ["Tasks"] },
+  { method: "get", path: "/canvases/{id}/summary", summary: "画布 L0 骨架（带 durable revision）", description: "canvas 投影 execution_state、execution_active_count、pending_count 与 has_running_job。", scope: "tasks:read", tags: ["Tasks"], responses: { "200": CanvasDetailResponseSchema } },
   {
     method: "get",
     path: "/canvases/{id}/delta",
@@ -1625,6 +1645,7 @@ const OPS: Op[] = [
     tags: ["Tasks"],
     query: { since: { type: "string", pattern: "^[0-9]+$" } },
     requiredQuery: ["since"],
+    responses: { "200": LatestFinishedJobSchema },
   },
   {
     method: "get",

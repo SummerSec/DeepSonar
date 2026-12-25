@@ -22,6 +22,7 @@ function canvas(id: string, findings: number, overrides: Partial<CanvasSummary> 
     job_count: 0, active_count: 0, execution_active_count: 0, pending_count: 0,
     has_running_job: false,
     execution_state: "running", root_status: null, report_status: null,
+    latest_finished_job_id: null, latest_finished_job_status: null,
     finding_count: findings, confirmed_count: 0, last_job_id: null,
     last_job_status: null, last_job_priority: null, last_job_at: null,
     ...overrides,
@@ -174,6 +175,7 @@ async function mountTasksPage(options: {
       return typeof matcher === "string" ? label === matcher : matcher.test(label);
     });
     assert.ok(button, `button matching ${String(matcher)} exists`);
+    button.focus();
     await act(async () => button.click());
     return button;
   };
@@ -273,6 +275,47 @@ test("task lists and counters belong to the selected project and status through 
     await act(async () => env.request().resolve([canvas("已归档的任务", 3)]));
     assert.deepEqual(env.counters(), ["1", "0", "3"]);
     assert.equal(env.detailCalls(), 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("#1821 异常中断按最近结束的运行筛选，刷新后移除已恢复或已交付的任务", async () => {
+  const env = await mountTasksPage();
+  const stopped = {
+    job_count: 2, root_status: "active", started_at: "2026-12-01T01:00:00Z", ended_at: "2026-12-01T01:12:00Z",
+    latest_finished_job_id: "31111111-1111-4111-8111-111111111111", latest_finished_job_status: "orphan" as const,
+    last_job_id: "last-created", last_job_status: "succeeded",
+  };
+  try {
+    await act(async () => env.request().resolve([
+      canvas("失联记录", 0, stopped),
+      canvas("失败记录", 0, { ...stopped, latest_finished_job_status: "failed" }),
+      canvas("已有报告", 0, { ...stopped, report_status: "succeeded" }),
+      canvas("暂停任务", 0, { ...stopped, execution_state: "paused" }),
+      canvas("正在等待", 0, { ...stopped, active_count: 1, last_job_status: "waiting_human" }),
+      canvas("正常空画布", 0),
+    ]));
+    assert.match(env.text(), /运行失联/);
+    await env.select("异常中断");
+    assert.deepEqual(env.cardTitles(), ["失联记录", "失败记录"]);
+    assert.match(env.text(), /运行失败/);
+    assert.doesNotMatch(env.text(), /正在等待范围解析/);
+    assert.doesNotMatch(env.text(), /最近运行 · 成功/);
+    assert.ok(env.container.querySelector('a[href$="?job=31111111-1111-4111-8111-111111111111"]'));
+    assert.equal(env.detailCalls(), 0);
+    await env.poll();
+    await act(async () => env.request().resolve([
+      canvas("失联记录", 0, { ...stopped, latest_finished_job_status: "succeeded" }),
+      canvas("失败记录", 0, { ...stopped, report_status: "succeeded" }),
+    ]));
+    assert.deepEqual(env.cardTitles(), []);
+    assert.match(env.text(), /没有异常中断/);
+    await env.clickButton("查看全部任务");
+    assert.equal(env.dom.window.document.activeElement?.getAttribute('role'), 'combobox');
+    await env.select("异常中断");
+    await env.clickButton("清除筛选");
+    assert.equal(env.dom.window.document.activeElement?.getAttribute('role'), 'combobox');
   } finally {
     env.cleanup();
   }

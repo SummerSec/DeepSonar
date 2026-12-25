@@ -2,6 +2,35 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { deriveTaskLifecycle } from "./task-lifecycle.js";
 
+test("#1821 最近结束的运行中断时，任务不再显示空闲，判定与任务分页无关", () => {
+  const stopped = {
+    status: "active", rootStatus: "active", activeCount: 0, jobCount: 2,
+    startedAt: "2026-12-01T01:00:00Z", endedAt: "2026-12-01T01:12:00Z",
+    executionState: "running" as const, latestFinishedJobStatus: "failed",
+  };
+  for (const [state, label] of [["failed", "运行失败"], ["orphan", "运行失联"], ["timeout", "运行超时"]]) {
+    const value = deriveTaskLifecycle({ ...stopped, latestFinishedJobStatus: state, jobs: [{ status: "succeeded" }] });
+    assert.equal(value.status, "failed");
+    assert.equal(value.label, label);
+    assert.equal(value.interrupted, true);
+  }
+  for (const [override, expected] of [
+    [{ startedAt: null }, "failed"], [{ executionState: "paused" }, "paused"],
+    [{ executionState: "pausing" }, "pausing"], [{ activeCount: 1 }, "running"],
+    [{ activeCount: 1, jobs: [{ status: "waiting_human" }] }, "running"],
+    [{ latestFinishedJobStatus: "cancelled" }, "idle"],
+    [{ latestFinishedJobStatus: "succeeded", jobs: [{ status: "failed" }] }, "idle"],
+    [{ latestFinishedJobStatus: null }, "idle"], [{ reportStatus: "pending" }, "reporting"],
+    [{ reportStatus: "succeeded" }, "completed"], [{ rootStatus: "succeeded" }, "completed"],
+    [{ rootStatus: "analysis_complete" }, "analysis_complete"], [{ status: "archived" }, "archived"],
+  ] as const) {
+    const result = deriveTaskLifecycle({ ...stopped, ...override });
+    assert.equal(result.status, expected);
+    assert.equal(result.interrupted, false);
+  }
+  assert.equal(deriveTaskLifecycle({ jobCount: 0 }).status, "idle");
+});
+
 test("active rollup wins over a newer succeeded Job", () => {
   const lifecycle = deriveTaskLifecycle({
     activeCount: 1,

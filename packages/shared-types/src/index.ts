@@ -440,6 +440,8 @@ export const CanvasLifecycleRollup = z.object({
   ended_at: z.string().nullable(),
   root_status: z.string().nullable(),
   report_status: z.string().nullable(),
+  latest_finished_job_id: z.string().uuid().nullable(),
+  latest_finished_job_status: JobStatus.extract(["succeeded", "failed", "timeout", "cancelled", "orphan"]).nullable(),
 });
 export type CanvasLifecycleRollup = z.infer<typeof CanvasLifecycleRollup>;
 

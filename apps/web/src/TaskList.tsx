@@ -1,6 +1,6 @@
 import { Crosshair } from "@phosphor-icons/react";
 import type { CanvasSummary } from "./api";
-import { deriveTaskLifecycle, readScheduledStartAt } from "./task-lifecycle";
+import { deriveCanvasLifecycle } from "./task-lifecycle";
 
 /** 画布目标的自然语言单行展示。 */
 export function targetLine(target: Record<string, unknown> | undefined): string {
@@ -36,19 +36,7 @@ export function TaskList({
         )}
         <div className="flex flex-col gap-1.5">
           {canvases.map((c) => {
-            const lifecycle = deriveTaskLifecycle({
-              status: c.status,
-              activeCount: c.active_count,
-              jobCount: c.job_count,
-              rootStatus: c.root_status,
-              reportStatus: c.report_status,
-              endedAt: c.ended_at,
-              startedAt: c.started_at,
-              scheduledStartAt: readScheduledStartAt(c.target_json),
-              executionState: c.execution_state,
-              executionActiveCount: c.execution_active_count,
-              pendingCount: c.pending_count,
-            });
+            const lifecycle = deriveCanvasLifecycle(c);
             const active = lifecycle.isActive;
             const selected = c.id === selectedId;
             return (
@@ -90,6 +78,7 @@ export function TaskList({
                     </span>
                   )}
                   {active && <span className="ml-auto text-run-400">{lifecycle.activeCount} 活跃</span>}
+                  {lifecycle.interrupted && <span className="ml-auto" style={{ color: lifecycle.color }}>{lifecycle.label}</span>}
                 </div>
               </button>
             );

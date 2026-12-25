@@ -31,6 +31,7 @@ function makeCanvas(
     execution_state: "running",
     root_status: null,
     report_status: null,
+    latest_finished_job_id: null, latest_finished_job_status: null,
     finding_count: 0,
     confirmed_count: 0,
     last_job_id: null,
