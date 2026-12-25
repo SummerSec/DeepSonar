@@ -49,7 +49,7 @@
 | [Finding 查询与研究](PROJECT_FINDING_RESEARCH.md)、[去重实现](../apps/scheduler/src/domains/finding-research/policy.ts)、[离线评估](PROJECT_FINDING_EVALUATION.md) | 项目级聚类与 CJK 分词护栏；来源、独立技术验证与人工处置不合并。独立质量与公开强关系不由工程验收证明。 |
 | [人工确认漏洞](architecture/09-interface-specs.md#人工确认漏洞存在1264)、[证据追踪](EVIDENCE_TRACE.md)、[程序资格](PROGRAM_ELIGIBILITY.md) | 人工 `confirmed_vuln`、逐次处置证据、Fact 用途和 Artifact 字节来源；三者不代替平台技术验证。 |
 | [任务总报告](architecture/09-interface-specs.md#任务总报告的读者口径125012512026-11-24)、[任务结果声明](TASK_OUTCOME_REPORT.md) | 先给平台结论，再给审计和原始投影；可信区块全部置于不可信正文之前。 |
-| [项目目标自动补位与交付摘要](DELIVERY_AUTOMATION.md) | 零手工规则的单项目目标驱动自动补位（[ADR-0034](architecture/adr/0034-project-goal-autodispatch.md)）、10 态槽位、受治理 `goal_dispatcher` 控制面与同错连续熔断（#1819），以及 Phase 2 只读基线核对与共同平台阻塞归并。 |
+| [项目目标自动补位与交付摘要](DELIVERY_AUTOMATION.md) | 零手工规则的单项目目标驱动自动补位（[ADR-0034](architecture/adr/0034-project-goal-autodispatch.md)）、10 态槽位、受治理 `goal_dispatcher` 控制面、同错连续熔断（#1819）与目标轮次人工补充回复/立即重评（#1839，schema 103），以及 Phase 2 只读基线核对与共同平台阻塞归并。 |
 
 ### 运行、恢复和接口
 

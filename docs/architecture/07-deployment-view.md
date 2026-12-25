@@ -1,7 +1,7 @@
 # 07 部署视图
 
 > 状态：**as-built**（#741）。描述生产 Compose、运行时网络、镜像准入、远程 Worker/设备和多副本限制；地址与凭据由部署环境提供。
-> 同步日期：2026-12-20
+> 同步日期：2026-12-25
 
 部署事实来自 `deploy/` 下的 Compose 文件、运行时包和镜像准入代码。下图省略环境变量值、镜像摘要和密钥，仅保留拓扑和连接方向。
 
@@ -103,12 +103,12 @@ OpenHarmony Fuzz 的工具链与发布检查（核对 2026-11-01）见[发布契
 ## OpenSandbox 升级部署基线（IR-001 / IR-003）
 
 - **Server 1.3.1 端口冲突修复升级（#1645）与 1.3.0 基线（#1485）**：SDK、execd、定制 egress 基底与外置 Kubernetes Compose（`docker-compose.opensandbox.k8s.yml`）继续固定在 1.3.0，四处 Docker 默认 Server 引用升级为官方 1.3.1 不可变多架构摘要（含 Docker egress 宿主端口冲突重试）并记录 1.3.0 上一镜像引用（非带现有持久化 SQLite 数据的已验证回退路径；严禁将 1.3.0 直接读取 1.3.1 已迁移持久卷当作回退方案，生产或远程 Worker 采纳前须先用含既有状态的可丢弃副本验收升级与备份恢复）；三份部署配置继续显式保留 `execd_run_as_init = false`，入口、出站模式、健康探针、资源预检与权限不变。双架构端口冲突对照、CI 日志白名单分类输出和持久状态回退边界见 [1.3.1 升级验收](../OPENSANDBOX_1_2_UPGRADE.md#server-131-升级与-linux-宿主端口冲突验收1645) 与 [1.3.0 正式版验收](../OPENSANDBOX_1_2_UPGRADE.md#正式版-130-兼容性验收1485)。
-- **维护升级自动同步 OpenSandbox Server、`execd` 与 Egress**：[维护升级控制器](../../deploy/platform-upgrade-opensandbox.mjs) 在执行 `upgrade apply` / `upgrade auto` 时，从目标 `DEEPSONAR_SCHEDULER_IMAGE` 读取固定官方 `OPENSANDBOX_SERVER_IMAGE`、`OPENSANDBOX_EXECD_IMAGE` 与 `OPENSANDBOX_EGRESS_IMAGE` 摘要并同步本地 Docker Compose（`.env` 与挂载的 `config.toml`）及受管远程 Worker（镜像与只读 `opensandbox-config.toml` overlay）的 `opensandbox` 服务（不改 `deepsonar.registry/v2` 目录结构，跳过 `fake` 模式与 `OPEN_SANDBOX_KUBERNETES=1` 外置 K8s）；维护主机在暂停领取前预拉本机对应摘要、在停服后核验无活动沙箱并按变更面停机打包校验 `/var/lib/opensandbox` 与备份 `config.toml`（仅 `execd` / Egress 变更时跳过 SQLite 打包），切换时执行 `opensandbox-resource-preflight`、`management-health.py` 与容器内实时 `/etc/opensandbox/config.toml` 校验，回滚时恢复已校验备份并将 `.env` 与 `config.toml` 写回原摘要。详见[维护升级自动同步边界](../OPENSANDBOX_1_2_UPGRADE.md#维护升级中的-opensandbox-server-自动同步与回滚)。
+- **维护升级自动同步 OpenSandbox Server、`execd` 与 Egress**：[维护升级控制器](../../deploy/platform-upgrade-opensandbox.mjs) 在执行 `upgrade apply` / `upgrade auto` 时，从目标 `DEEPSONAR_SCHEDULER_IMAGE` 读取固定官方 `OPENSANDBOX_SERVER_IMAGE`、`OPENSANDBOX_EXECD_IMAGE` 与 `OPENSANDBOX_EGRESS_IMAGE` 摘要并同步本地 Docker Compose（`.env` 与挂载的 `config.toml`）及受管远程 Worker（镜像与只读 `opensandbox-config.toml` overlay）的 `opensandbox` 服务（不改 `deepsonar.registry/v2` 目录结构，跳过 `fake` 模式与 `OPEN_SANDBOX_KUBERNETES=1` 外置 K8s）；维护主机在暂停领取前对 Server、`execd` 与 Egress 全部三类受管镜像检查本机缓存并补齐缺失预拉（#1838 / #1841），在创建超时或中断后执行晚到孤儿沙箱受控采纳与清理（租约记录失败时 fail closed 为 `unconfirmed`），在停服后核验无活动沙箱并按变更面停机打包校验 `/var/lib/opensandbox` 与备份 `config.toml`（仅 `execd` / Egress 变更时跳过 SQLite 打包），切换时执行 `opensandbox-resource-preflight`、`management-health.py` 与容器内实时 `/etc/opensandbox/config.toml` 校验，回滚时恢复已校验备份并将 `.env` 与 `config.toml` 写回原摘要。详见[维护升级自动同步边界](../OPENSANDBOX_1_2_UPGRADE.md#维护升级中的-opensandbox-server-自动同步与回滚)。
 - **版本与网络基线**：已安装 SDK 与 server/execd/egress 镜像索引由 [版本定义](../../packages/runtime-sandbox/src/opensandbox-version.ts) 成组锁定，与 [`package.json`](../../packages/runtime-sandbox/package.json)、[`pnpm-lock.yaml`](../../pnpm-lock.yaml)、Compose/配置和夹具同步升级。
 
   所有 Docker、Kubernetes 及外部集群 TOML 均保持直连，版本锁定升级不会自动开启 gateway；未来切换 gateway 须先做嵌套 `ingress.gateway`/`route` 预检与目标后端独立验证。
 
-  既有 capabilities、`no-new-privileges`、资源限制、create TTL null、`renew=false`、DNS/IPv6 与 Kata/PVC 策略保持不变；#1691 在 Docker Server 与 Egress 内共用[内核探测](../../deploy/opensandbox/ipv6_support.py)，只在 IPv6 目录整体缺失且内核明确不支持 IPv6 时按纯 IPv4 运行。Server 先向本机 Engine 核对自身身份，再使用容器内私有副本省略 IPv6 sysctl。双栈同样先执行探测，再按镜像原参数读取挂载配置。显式替代镜像必须通过[资源预检](../../deploy/opensandbox/resource-preflight.py)的固定摘要引用与入口契约检查。升级只按既有流程修改 `execd` 与 Egress 镜像引用，回滚恢复原始配置字节。Egress 只跳过特定 IPv6 重定向，保留 IPv4 与 inet 策略。未知态拒绝，参见[部署说明](../ONE_CLICK_DEPLOYMENT.md)。制品 descriptor 检查与本地单测不代表固定 server 解析、原生/实机 PTY 或精确 SHA CI，详见 [OpenSandbox 升级记录](../OPENSANDBOX_1_2_UPGRADE.md)。
+  既有 capabilities、`no-new-privileges`、资源限制、create TTL null、`renew=false`、DNS/IPv6 与 Kata/PVC 策略保持不变；#1691 在 Docker Server 与 Egress 内共用[内核探测](../../deploy/opensandbox/ipv6_support.py)，只在 IPv6 目录整体缺失且内核明确不支持 IPv6 时按纯 IPv4 运行。Server 先向本机 Engine 核对自身身份，再使用容器内私有副本省略 IPv6 sysctl。双栈同样先执行探测，再按镜像原参数读取挂载配置。显式替代镜像必须通过[资源预检](../../deploy/opensandbox/resource-preflight.py)的固定摘要引用与入口契约检查。升级只按既有流程修改 `execd` 与 Egress 镜像引用，回滚恢复原始配置字节。Egress 只跳过特定 IPv6 重定向，保留 IPv4 与 inet 策略。未知态拒绝，参见[部署说明](../ONE_CLICK_DEPLOYMENT.md)。`#1843`（`#1833`）将 `ipv6_support.py` 改为进程内启动并安装 `put_archive` 归档尾部多余补零裁剪垫片以规避 Podman 4.9.4 tar EOF 校验失败；因脚本经宿主机挂载在容器启动时加载，若升级时 Server/`execd`/Egress 摘要均未变更，须在确认无活动沙箱的维护窗口显式重建 `opensandbox` 容器使脚本改动生效。制品 descriptor 检查与本地单测不代表固定 server 解析、原生/实机 PTY 或精确 SHA CI，详见 [OpenSandbox 升级记录](../OPENSANDBOX_1_2_UPGRADE.md)。
 
 ## 受管 Docker 资源声明预检（#1002 P2-11）
 

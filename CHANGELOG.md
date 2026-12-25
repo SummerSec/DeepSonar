@@ -1,5 +1,45 @@
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-25
+
+### 新增
+
+- **项目目标轮次人工补充回复、立即重评与运行详情目标回复框（#1839，Schema 103）**。
+  - 在 `database/schema.sql` 与 `apps/scheduler/src/schema-version.ts` 将 `SCHEMA_VERSION` 递增至 `103`（2026-12-25 核对），新增 `project_goal_messages` 表与按轮次、项目时间倒序双索引，并更新 `goal_dispatcher` 种子指令以消费本轮 `goal_messages` 并在 `enter_idle_sleep.reason_detail` 写清缺失输入。
+  - 新增 `POST /projects/:id/goal-autopilot/messages`（`tasks:write` 权限与审计记录，同步 OpenAPI 与路由清单）：在行锁事务内执行 `message_id` 幂等重放与 `goal_round_id` 轮次校验；将最新回复纳入状态指纹与只读 `project_summary.goal_messages` 注入；休眠态通过 `human_replied` 绕过冷却窗口立即重评（冷却常量见 `apps/scheduler/src/domains/project-goal-autopilot/slot-model.ts`），暂停态仅保存不擅自恢复，已达成或已归档状态拒绝。
+  - 前端项目目标条（`ProjectGoalBar` / `ProjectGoalBarPanels`）与无画布 `goal_dispatcher` 运行详情（`JobDetailPanel` / `InlineJobMessageComposer`）接入内联回复、立即重评、草稿防轮询清空与同 `message_id` 失败重试，补齐契约、集成与 DOM 回归测试。
+- **按时间窗和任务追踪未确认模型用量，区分期前记录与已确认零用量（#1825 / #1830）**。
+  - 扩展 `apps/scheduler/src/domains/dashboard/usage.ts`、`apps/scheduler/src/openapi.ts` 与 `apps/web/src/UsageLedgerBoard.tsx`，区分期前未确认记录与已确认零用量，支持按授权任务定位，并补齐撤权与异步竞态 JSDOM 回归及架构文档同步。
+
+### 变更
+
+- **同步 `v0.10.1` 随附的运行镜像清单与平台镜像摘要（#1840）**：更新 `deploy/runtime-image-registry.json` 与 `deploy/.env.example`。
+- **新增「从任务原文到可验收的任务契约」前沿架构提案（#1808）**：新增 `docs/INTENT_CONTRACT_FRONTIER_PROPOSAL.md`（待架构评审提案，未实现）并在 `docs/README.md` 登记。
+- **补齐任务列表、工作台与报告展示的独立 Web 样本回归（#1824 / #1831）**：扩展 `overview.integration.test.ts` 与 `task-overview.dom.test.tsx`，同步 `docs/TASK_OUTCOME_REPORT.md`。
+- **同步 `v0.10.2` 发版前文档保鲜**：更新 `CHANGELOG.md`、`docs/README.md`、`docs/OPENSANDBOX_1_2_UPGRADE.md`、`docs/architecture/README.md` 与 `docs/architecture/07-deployment-view.md`。
+
+### 修复
+
+- **修复升级预拉缺失的 OpenSandbox Server/`execd`/Egress 镜像、SDK 创建超时文案与晚到孤儿沙箱自动采纳清理（#1838 / #1841）**。
+  - `deploy/platform-upgrade-maintenance-host.mjs` 在停领前对 Server、`execd` 与 Egress 全部三类受管镜像检查本机缓存并补齐缺失预拉。
+  - `packages/runtime-sandbox/src/opensandbox-sdk-client.ts` 与 `opensandbox.ts` 区分真实创建超时、客户端中止与远端错误。
+  - `apps/scheduler/src/provision-adoption.ts`、`resource-cleanup.ts` 与 `domains/worker-nodes/multiplex-client.ts` 自动发现、先记租约（`recordAdoptedLease` 返回 `false` 或抛错时 fail closed 为 `unconfirmed`）并清理晚到孤儿沙箱，附真实 PG 集成测试 `provision-failure-evidence.integration.test.ts`。
+- **修复 OpenSandbox `put_archive` 归档尾部多余补零并改为进程内启动以兼容 Podman 4.9.4（#1833 / #1843）**。
+  - `deploy/opensandbox/ipv6_support.py` 改为进程内启动并安装归档尾部多余全零块裁剪垫片，补齐 `ipv6_support.test.py` 与 `ipv6-pinned.test.py` 回归。
+- **优化 `GET /jobs` 大 JSONB 查询并将态势轮询改为非重叠串行调度（#1836 / #1837）**。
+  - `GET /jobs` 改用 `WITH page_jobs AS MATERIALIZED` 与 `jsonb_to_record` 延迟解析必要列；新增 `apps/web/src/polling.ts` 非重叠串行轮询器（`stop()` 拦截已排队微任务）；`DashboardPage.tsx` 改用 `Promise.allSettled` 等待并发请求全部落定，并在 401/403 鉴权失效时立即清空陈旧视图、停止轮询并丢弃迟到响应，附 DOM 回归测试。
+- **修复人工断点扫描阻断诊断区分与窄屏长诊断码换行（#1826 / #1827）**：`rerun.ts` 区分六类断点扫描诊断并仅说明阻断原因与人工核对条件；`HumanContinuationReply.tsx` 允许长诊断码换行消除窄屏横向滚动。
+- **修复 Finding 交接摘要定位保留、来源与验证状态区分及焦点恢复（#1820 / #1823）**：`finding-handoff.ts`、`FindingDetailPanel.tsx` 与 `FindingHandoffCopy.tsx` 保留代码定位空格/行号、分离已确认结论/待确认建议/备注，收起手动复制区后恢复焦点并拦截迟到剪贴板拒绝。
+- **修复任务状态区分异常中断与未收尾，统一画布、列表与仪表盘口径（#1821 / #1828）**。
+- **在运行详情说明停止原因与处理条件并隔离事件原文（#1822 部分交付 / #1829）**：`JobRecoverySummary.tsx` 与 `JobDetailPanel.tsx` 展示结构化停止说明并隔离原始事件文本，`#1822` 其余跨重启单次派发与完整预算耗尽恢复范围保持开放。
+
+### 升级注意事项
+
+- **数据库基线由 `v0.10.1`（Schema `102`）升级至 `v0.10.2`（Schema `103`，2026-12-25 核对，常量见 `apps/scheduler/src/schema-version.ts`）**：本版本新增 `project_goal_messages` 表及双索引（`#1839`）；非空旧库无启动期自动增量迁移，升级前必须先备份并验证可恢复，先执行 `pnpm db:rebuild -- --plan` 核对计划，再经受控维护升级路径重建。
+- **宿主机 `deploy/opensandbox/ipv6_support.py` 脚本变更生效前提（`#1843`）**：该文件经宿主机只读挂载于容器启动时加载；若升级时 Server/`execd`/Egress 摘要均未变更，维护升级控制器不会重启仍在运行的 `opensandbox` 容器，需生效 `#1843` 修复的宿主机须在无活动沙箱的维护窗口显式重建 `opensandbox` 容器。
+- **未实测边界与开放 Issue 声明**：12 项主线改动（`#1808`、`#1823`、`#1827`、`#1828`、`#1829`、`#1830`、`#1831`、`#1837`、`#1839`、`#1840`、`#1841`、`#1843`）在各自 PR 最终 head SHA 通过 GitHub Actions 隔离 Linux 工程门禁；本发版文档 PR 须全绿后打 `v0.10.2` tag。生产宿主机部署、真实 Podman 4.9.4 live 复测（`#1843`）、生产大库 `GET /jobs` 延迟复测（`#1837`）、真实模型与在线 OpenSandbox 沙箱下的目标自动补位/晚到孤儿沙箱实机验收（`#1839` / `#1841`）均未执行，保持 `unknown`。仓库其余 2 项开放 Issue 按原范围保留：`#1822` 与 `#1693`。
+- **运行时镜像与平台镜像摘要口径**：首次安装、升级与核对同版本不可变平台镜像及运行时镜像 digest 时，必须以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，勿以 tag 快照内的 `deploy/.env.example` 替代。
+
 ## [0.10.1] - 2026-12-25
 
 `v0.10.0` 标签（`7e643db7a`）在 `release` 流水线 `prepare-release` 阶段（Run `#51765538730`）因 `deepsonar-kali-minimal` 随包工具清单存在 `"bundled"` 版本占位符冲突而失败，未创建 GitHub Release；`v0.10.1` 替代未发布的 `v0.10.0` 标签并接续 `v0.9.1` 发布，包含原 `v0.10.0` 全部改动（`#1811`、`#1812`、`#1813`、`#1814`、`#1815`、`#1816`、`#1817`、`#1818`、`#1819`、`#1832`）及 `#1834` 修复。
@@ -2692,3 +2732,4 @@
 [0.9.1]: https://github.com/SummerSec/DeepSonar/compare/v0.9.0...v0.9.1
 [0.10.0]: https://github.com/SummerSec/DeepSonar/compare/v0.9.1...v0.10.0
 [0.10.1]: https://github.com/SummerSec/DeepSonar/compare/v0.10.0...v0.10.1
+[0.10.2]: https://github.com/SummerSec/DeepSonar/compare/v0.10.1...v0.10.2
