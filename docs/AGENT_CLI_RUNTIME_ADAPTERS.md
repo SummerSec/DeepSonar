@@ -45,7 +45,7 @@ network）。支持持久恢复的适配器在同一沙箱内按已捕获的精�
 
 **跨 CLI 平台统一单条 Shell 命令超时（`shellCommandTimeoutSec` / `shell_command_timeout_sec`）**：单条 bash/shell 命令超时由平台统一解析并冻结进新 Job 快照（默认 `300s`，合法范围 `10–10800s`，优先级 `Job > role > project > platform > env`，role/project 只收紧不放宽；Chrome 长工具镜像按 `CHROME_JOB_STALL_SEC` 兜底；历史冻结快照缺失该字段时按运行时默认兜底而不改写旧快照）。该设置**仅限制受治理 CLI 的 Shell 命令执行，不覆盖文件读写、MCP 或子代理调用**。执行器通过 `AdapterStartContext.shellCommandTimeoutSec` 传给运行时适配层，作为所有受治理 Agent CLI 的统一契约：
 
-- **`pi`**：非只读模式下由 `runtime-agent` 注入 `DEEPSONAR_SHELL_COMMAND_TIMEOUT_SEC` 并上传加载受治理扩展 `/workspace/.deepsonar-home/.pi/agent/extensions/deepsonar-shell-timeout.mjs`，在 `tool_call` 拦截中仅对 `bash`/`powershell` 缺省超时补齐默认值、对超过上限的 `timeout` 向下封顶（命令超时后终止单次命令并返回错误，不中断会话）。
+- **`pi`**：非只读模式下由 `runtime-agent` 注入 `DEEPSONAR_SHELL_COMMAND_TIMEOUT_SEC` 并上传加载受治理扩展 `/workspace/.deepsonar-home/.pi/agent/extensions/deepsonar-shell-timeout.mjs`，在 `tool_call` 拦截中仅对 `bash`/`powershell` 缺省超时补齐默认值、按配置上限与剩余 `DEEPSONAR_JOB_DEADLINE_AT`（预留收口余量与最小下限见 [`pi-shell-timeout.ts`](../packages/runtime-sandbox/src/pi-shell-timeout.ts)）向下封顶，并在超时失败的 `tool_result` 上附加非控制面自愈提示（不中断会话，不伪造或干预 Control API `RepairFeedback`）。
 - **`dsh`**：由 `dsh-profile.ts` 将冻结值折算为毫秒写入 `bash-local` 插件的 `timeoutMs` 与 `maxTimeoutMs`（与 `agent-harness/dsh-cordis-smoke-config.mjs` 保持结构一致）。
 - 契约守卫位于 `packages/runtime-sandbox/src/runtime-adapters.test.ts`（遍历 `AGENT_CLI_RUNTIME_ADAPTERS`），不向 `AgentCliCapabilities` 追加破坏旧冻结快照的必填键。
 
@@ -100,7 +100,7 @@ Pi 已接原生 provider streamSimple 生成前选项；Claude Code 2.1.312 保�
 
 Scheduler 生成的系统提示、工作区指令、启动消息与完成门催促统一区分 CLI 原生工具和 Job-scoped HTTP operation。冻结 `platform_tools` 是 operation allowlist，不注册同名 CLI 工具；角色指令中的 `mark_job_done({...})` 等写法只表达 operation 与 JSON payload，不能作为原生函数或 Shell 命令执行。
 
-首次平台操作先由 Agent 自身的 HTTP 工具读取 `$DEEPSONAR_API_BASE_URL/agent/capabilities_list`，再按返回 schema 向 `/operations/:operationId` POST。启动可见的短 bootstrap 说明认证、幂等 key 与完成 revision；完整反馈、回执和未知效果规则仍由平台固定 `deepsonar-control` Skill 维护。原生工具分派返回 not found 不代表 Control API 拒绝或权限缺失，不能改用另一控制通道，也不能将此错误记作完成。Runtime Adapter 不代发 HTTP，不把 CLI 输出转换成语义提交。
+首次平台操作可优先使用平台注入到 `PATH` 的受治理 HTTP 包装命令 `deepsonar-ctl`（[`control-cli.ts`](../packages/runtime-sandbox/src/control-cli.ts)，物化至 `/workspace/.deepsonar/bin/deepsonar-ctl`，仅在进程内经 `readPrivateCredential` 读取 `DEEPSONAR_CONTROL_TOKEN_FILE`、自动附带 `Idempotency-Key` 与 `mark_job_done` 修订头、采用最小化固定错误码并对已知令牌与常见凭据模式脱敏、严禁自动重放 `POST`，只读会话禁止物化），或由 Agent 自身的 HTTP 工具直接读取 `$DEEPSONAR_API_BASE_URL/agent/capabilities_list`，再按返回 schema 向 `/operations/:operationId` POST。启动可见的短 bootstrap 说明 `deepsonar-ctl`、认证、幂等 key 与完成 revision；完整反馈、回执和未知效果规则仍由平台固定 `deepsonar-control` Skill 维护。原生工具分派返回 not found 不代表 Control API 拒绝或权限缺失，不能改用另一控制通道，也不能将此错误记作完成。Runtime Adapter 不代发 HTTP，不把 CLI 输出转换成语义提交。
 
 提示渲染回归覆盖含函数式业务示例的 Test 指令、各角色结果契约、启动消息和完成门催促，接既有 `pnpm ci:unit:verify-eligibility` / `pnpm ci:unit:executor-real`；固定 Skill 由 `pnpm ci:unit:canvas-facts` 核对。这些回归不能证明模型遵循率有所改善，也不能证明历史 Job 已恢复。验证不改写冻结快照，不要求在生产环境重跑或部署。
 

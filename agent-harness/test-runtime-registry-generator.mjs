@@ -64,6 +64,7 @@ function writeDescriptors({ optional = "all", mutate } = {}) {
       platforms: ["linux/amd64", "linux/arm64"],
       size_bytes: 100 + index,
       platform_size_bytes: { "linux/amd64": 100 + index, "linux/arm64": 120 + index },
+      tools: [{ name: "git", version: "2.39.5", capabilities: ["source-control"] }],
       manual: { ...manual },
       registry_records: records,
     };
@@ -106,6 +107,7 @@ try {
     assert.match(version.registry_refs["aliyun-acr"], /^crpi-6s5wwv0nhl6dq1l0\.cn-hangzhou\.personal\.cr\.aliyuncs\.com\/summersec\//);
     assert.equal(version.image_ref, version.registry_refs.github);
     assert.equal(version.registry_evidence.github.inspect_digest, digest);
+    assert.deepEqual(version.tools, [{ name: "git", version: "2.39.5", capabilities: ["source-control"] }]);
     assert.deepEqual(version.manual, manual);
   }
   execFileSync(process.execPath, [generator, "--check", outputPath], { stdio: "pipe" });
@@ -175,6 +177,12 @@ try {
   });
   assertGenerationFails(/manual sha256/i, (descriptor, imageKey) => {
     if (imageKey === "deepsonar-base") descriptor.manual.sha256 = "invalid";
+  });
+  assertGenerationFails(/tools/i, (descriptor, imageKey) => {
+    if (imageKey === "deepsonar-base") descriptor.tools = [];
+  });
+  assertGenerationFails(/tools/i, (descriptor, imageKey) => {
+    if (imageKey === "deepsonar-base") descriptor.tools = [{ name: "git", version: "2.39.5", extra: true }];
   });
 
   const assertRegistryCheckFails = (message, mutate) => {

@@ -17,6 +17,8 @@ import {
 } from "@deepsonar/shared-types";
 import { createJobInTransaction } from "../../core.js";
 import { sql } from "../../db.js";
+import { inc } from "../../metrics.js";
+import { GOAL_DISPATCHER_SAME_ERROR_CIRCUIT_REASON_CODE } from "./circuit-breaker.js";
 import { evaluateAutopilotGate } from "./slot-model.js";
 import {
   readProjectAutopilotSnapshot,
@@ -25,7 +27,7 @@ import {
 export { onGoalDispatcherJobTerminal } from "./terminal.js";
 
 export interface EvaluateAutopilotResult {
-  action: "skipped" | "suspended_platform" | "halted_no_progress" | "spawned";
+  action: "skipped" | "suspended_platform" | "tripped_error_circuit" | "halted_no_progress" | "spawned";
   reason?: string;
   jobId?: string;
   allowedDispatchCount?: number;
@@ -134,6 +136,7 @@ export async function evaluateProjectGoalAutopilot(
     stateFingerprint: preSnapshot.stateFingerprint,
     triggerSignal,
     lastDecisionAtMs: preSnapshot.lastDecisionAtMs,
+    recentDecisions: preSnapshot.decisions,
   });
 
   if (preGate.action === "skip") {
@@ -159,10 +162,34 @@ export async function evaluateProjectGoalAutopilot(
       stateFingerprint: snapshot.stateFingerprint,
       triggerSignal,
       lastDecisionAtMs: snapshot.lastDecisionAtMs,
+      recentDecisions: snapshot.decisions,
     });
 
     if (gate.action === "skip") {
       return { action: "skipped" as const, reason: gate.reason };
+    }
+
+    if (gate.action === "trip_error_circuit") {
+      await tx`
+        UPDATE project_goal_rounds
+        SET status = 'paused',
+            autopilot_enabled = false,
+            sleep_reason_code = 'no_progress_halted',
+            sleep_reason_detail = ${gate.detail},
+            sleep_state_fingerprint = ${snapshot.stateFingerprint},
+            updated_at = now()
+        WHERE id = ${round.id}::uuid AND status = 'active' AND revision = ${round.revision}`;
+      await tx`
+        INSERT INTO project_autodispatch_decisions (
+          project_id, goal_round_id, goal_revision, trigger_signal, trigger_canvas_id,
+          outcome, reason_code, reason_detail, state_fingerprint
+        ) VALUES (
+          ${projectId}::uuid, ${round.id}::uuid, ${round.revision}, ${triggerSignal},
+          ${triggerCanvasId ?? null}, 'slept', ${GOAL_DISPATCHER_SAME_ERROR_CIRCUIT_REASON_CODE},
+          ${gate.detail}, ${snapshot.stateFingerprint}
+        )`;
+      inc("deepsonar_goal_autopilot_circuit_trips_total", { error_code: gate.error_code });
+      return { action: "tripped_error_circuit" as const, reason: GOAL_DISPATCHER_SAME_ERROR_CIRCUIT_REASON_CODE };
     }
 
     if (gate.action === "suspend_platform") {

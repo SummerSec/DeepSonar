@@ -84,6 +84,7 @@ import { settleAttemptTerminal } from "./domains/job-attempt/index.js";
 import {
   defaultSharedAssetIsolationModeForJob,
   recordJobSharedAssets,
+  recordSnapshotSharedAssets,
   resolveSharedAssetSelection,
 } from "./domains/shared-assets/index.js";
 import { freezeTaskSeedTarget, frozenTaskSeeds, insertTaskSeedProjections } from "./task-compose.js";
@@ -143,7 +144,7 @@ eventIngestionSideEffectApplication = createEventIngestionSideEffectApplication(
   rolesForProject: async (tx, projectId) => rolesForProject(/* SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql. */ tx as unknown as typeof sql, projectId),
   resolveAgentSnapshotForJob: async (tx, projectId, type, findingIds = [], options) =>
     resolveAgentSnapshotForJob(/* SAFETY: postgres.js transaction handle exposes the same tagged-template interface as the target. */ tx as unknown as typeof sql, projectId, type, findingIds, options),
-  recordJobSharedAssets: async (tx, jobId, assets) => recordJobSharedAssets(/* SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql. */ tx as unknown as typeof sql, jobId, assets),
+  recordJobSharedAssets: async (tx, jobId, assets, options) => recordJobSharedAssets(/* SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql. */ tx as unknown as typeof sql, jobId, assets, options),
   fixedPriorityForJob,
   insertEdgeIfAbsent: async (tx, canvasId, fromId, toId, edgeType) =>
     insertEdgeIfAbsent(tx as Tx, canvasId, fromId, toId, edgeType),
@@ -1371,14 +1372,10 @@ const hubOrchestrationApplication = createHubOrchestrationApplication(sql, {
     return (await freezeJobRuntimeConfiguration(tx, { projectId, type }, resolved)).snapshotWithKnobs;
   },
   recordJobSharedAssets: async (tx, jobId, snapshot) =>
-    recordJobSharedAssets(
+    recordSnapshotSharedAssets(
       /* SAFETY: postgres.js transaction handle exposes the same tagged-template interface as the target. */ tx as unknown as typeof sql,
       jobId,
-      (
-        snapshot as {
-          shared_assets?: Parameters<typeof recordJobSharedAssets>[2];
-        }
-      ).shared_assets ?? [],
+      snapshot as Parameters<typeof recordSnapshotSharedAssets>[2],
     ),
   fixedPriorityForJob: (input) => fixedPriorityForJob(input),
   insertEdgeIfAbsent,

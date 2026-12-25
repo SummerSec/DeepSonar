@@ -3115,15 +3115,43 @@ jobs:
               --platform linux/amd64 "$image_ref" node -e '
                 const fs = require("node:fs");
                 const manifest = JSON.parse(fs.readFileSync("/opt/deepsonar/tool-manifest.json", "utf8"));
-                process.stdout.write(JSON.stringify({ manual: manifest.manual, tools_manifest_sha256: manifest.sha256 }));
+                const byName = new Map();
+                for (const raw of Array.isArray(manifest.tools) ? manifest.tools : []) {
+                  let entry = null;
+                  if (typeof raw === "string") {
+                    const text = raw.replace(/\s+/g, " ").trim();
+                    const at = text.lastIndexOf("@");
+                    const name = at > 0 ? text.slice(0, at).trim() : text;
+                    const version = at > 0 ? text.slice(at + 1).trim() || "bundled" : "bundled";
+                    if (name && !name.startsWith("@deepseek-ai/dsh-")) entry = { name, version };
+                  } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+                    const name = typeof raw.name === "string" ? raw.name.trim() : "";
+                    if (name && !name.startsWith("@deepseek-ai/dsh-")) {
+                      const version = typeof raw.version === "string" && raw.version.trim()
+                        ? raw.version.trim()
+                        : typeof raw.default === "string" && raw.default.trim()
+                          ? raw.default.trim()
+                          : "bundled";
+                      const capabilities = Array.isArray(raw.capabilities)
+                        ? [...new Set(raw.capabilities.filter((c) => typeof c === "string" && c.trim()).map((c) => c.trim()))]
+                        : [];
+                      entry = { name, version, ...(capabilities.length > 0 ? { capabilities } : {}) };
+                    }
+                  }
+                  if (entry && !byName.has(entry.name.toLowerCase()) && byName.size < 128) {
+                    byName.set(entry.name.toLowerCase(), entry);
+                  }
+                }
+                process.stdout.write(JSON.stringify({ manual: manifest.manual, tools_manifest_sha256: manifest.sha256, tools: [...byName.values()] }));
               ')"
             DESCRIPTOR="$descriptor" RUNTIME_METADATA="$runtime_metadata" EXPECTED_IMAGE_KEY="$image_key" node -e '
               const fs = require("node:fs");
               const descriptor = JSON.parse(fs.readFileSync(process.env.DESCRIPTOR, "utf8"));
               const metadata = JSON.parse(process.env.RUNTIME_METADATA);
-              if (descriptor.image_key !== process.env.EXPECTED_IMAGE_KEY || !metadata.manual || !metadata.tools_manifest_sha256) process.exit(2);
+              if (descriptor.image_key !== process.env.EXPECTED_IMAGE_KEY || !metadata.manual || !metadata.tools_manifest_sha256 || !Array.isArray(metadata.tools) || metadata.tools.length === 0) process.exit(2);
               descriptor.manual = metadata.manual;
               descriptor.tools_manifest_sha256 = metadata.tools_manifest_sha256;
+              descriptor.tools = metadata.tools;
               fs.writeFileSync(process.env.DESCRIPTOR, `${JSON.stringify(descriptor, null, 2)}\n`);
             '
             docker image rm "$image_ref" >/dev/null 2>&1 || true

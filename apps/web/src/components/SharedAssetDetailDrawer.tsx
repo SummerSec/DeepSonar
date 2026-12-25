@@ -3,7 +3,8 @@ import { Target } from "kubai-icons-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, AssetReadError, AssetUnavailableError, type SavedAsset, type SharedAsset, type SharedAssetPreview } from "../api";
-import { facetText, formatBytes, needsAssetReview, versionResult, writeFailure } from "../shared-asset-display";
+import { facetText, formatBytes, needsAssetReview, retentionHoldReasonLabels, usageStatusLabel, versionResult, writeFailure } from "../shared-asset-display";
+import { formatDate } from "../ui";
 import { AssetClassificationView } from "./AssetClassificationView";
 import { usePendingClassification } from "../usePendingClassification";
 import { MarkdownView } from "../MarkdownView";
@@ -444,6 +445,69 @@ export function SharedAssetDetailDrawer({
             asset={details} writable={writable} editing={mode === "classification"} busy={saving || downloading}
             blocked={conflict} onEdit={(open) => selectMode(open ? "classification" : "view")} onSave={save} />}
 
+          {showInfo && (details.usage || details.retention) && (
+            <section className="rounded-xl border border-[var(--line)] bg-[var(--surface-tint)] p-3.5 text-[12px] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-[var(--text)]">使用记录与保留状态</span>
+                {details.usage && (
+                  <span className="ds-pill">
+                    {details.usage.observation_state === "observed" ? "已观察到记录" : "未观察到使用记录"}
+                  </span>
+                )}
+              </div>
+              {details.usage && (
+                <div className="space-y-1 text-[var(--muted)]">
+                  <p>
+                    候选绑定记录 {details.usage.candidate_count} · 已交付 {details.usage.delivered_count} · 被引用 {details.usage.cited_count} · 预览成功 {details.usage.preview_ok_count} · 下载成功 {details.usage.download_ok_count}
+                    {details.usage.access_failed_count > 0 ? ` · 访问失败或不可预览 ${details.usage.access_failed_count}` : ""}
+                  </p>
+                  <p>
+                    {details.usage.last_used_at ? `最后交付或引用：${formatDate(details.usage.last_used_at)}` : "暂无交付或报告引用记录"}
+                    {details.usage.last_accessed_at ? ` · 最后服务端访问：${formatDate(details.usage.last_accessed_at)}` : ""}
+                  </p>
+                  {details.usage.observation_state === "no_recorded_usage" && (
+                    <p>说明：历史数据可能缺少访问记录，未观察到记录不代表资产无价值或可直接删除。</p>
+                  )}
+                </div>
+              )}
+              {details.versions_usage && details.versions_usage.length > 1 && (
+                <details className="text-[12px] text-[var(--muted)]">
+                  <summary className="cursor-pointer">按版本查看使用情况（共 {details.versions_usage.length} 个版本）</summary>
+                  <ul className="mt-1.5 space-y-1">
+                    {details.versions_usage.map((ver) => (
+                      <li key={ver.version_id} className="font-mono text-[11px]">
+                        v{ver.version} · {usageStatusLabel(ver)} · {formatDate(ver.created_at)}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+              {details.retention && (
+                <div className="space-y-1 border-t border-[var(--line)] pt-2 text-[var(--muted)]">
+                  <p>
+                    保留策略：{details.retention.enabled && details.retention.retention_days
+                      ? `已开启（${details.retention.retention_days} 天，到期可恢复归档）`
+                      : "未开启自动归档"}
+                    {details.retention.expires_at ? ` · 预计归档 ${formatDate(details.retention.expires_at)}` : ""}
+                  </p>
+                  {details.retention.hold_reasons.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {details.retention.hold_reasons.map((reason) =>
+                        reason === "active_job_candidate" && details.usage?.candidate_count === 0 ? (
+                          <p key={reason}>进行中的任务仍在候选目录中保留此资产的某个版本。即使没有绑定记录，也不会自动归档。</p>
+                        ) : (
+                          <span key={reason} className="ds-pill">
+                            {retentionHoldReasonLabels[reason] ?? reason}
+                          </span>
+                        ),
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
           {showInfo && <details className="break-all text-[12px] text-[var(--muted)]">
             <summary className="cursor-pointer">文件信息</summary>
             <p className="mt-2">{asset.content_type} · {{ human: "成员上传", agent: "作业发布", system: "系统生成" }[details.version_origin]}</p>
@@ -477,7 +541,8 @@ export function SharedAssetDetailDrawer({
             </div>
           ) : !details ? (
             readError?.action === "refresh" ? <button type="button" className="ds-chip-btn" onClick={() => { onClose(); onRefresh(); }}>刷新目录</button>
-              : readError?.action === "retry" && <button type="button" className="ds-chip-btn" onClick={() => setRetry(n => n + 1)}>重新查阅</button>
+              : readError?.action === "retry" && <button type="button" className="ds-chip-btn"
+                onClick={() => { heading.current?.focus({ preventScroll: true }); setRetry(n => n + 1); }}>重新查阅</button>
           ) : mode === "file" || deleting || mode === "classification" ? null : editing ? (
             <div className="space-y-3">
               <label className="ds-field">

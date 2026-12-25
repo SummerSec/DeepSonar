@@ -228,6 +228,8 @@ const HELP: Record<string, string> = {
   deepsonar_sandbox_provision_failed_total: "Sandbox provision failures by provider",
   deepsonar_sandbox_provision_retry_total: "Automatic sandbox provision retries",
   deepsonar_sandbox_warm_pool_events_total: "Clean sandbox warm pool acquire outcomes by result (hit/miss/bypass/evict)",
+  deepsonar_hub_resume_total: "Hub session continuation outcomes by scope, mode, status and reason",
+  deepsonar_goal_autopilot_circuit_trips_total: "Project goal autopilot consecutive same-error circuit breaker trips by normalized error code",
   deepsonar_pi_stream_truncation_retry_total: "Automatic Job retries after Pi Anthropic stream truncation",
   deepsonar_agent_context_window_exceeded_total: "Agent runs that hit provider context window limits (Prompt is too long)",
   deepsonar_context_window_exceeded_retry_total: "Automatic Job retries after context_window_exceeded with prompt compaction",

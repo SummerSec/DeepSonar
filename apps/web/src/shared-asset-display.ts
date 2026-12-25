@@ -1,6 +1,7 @@
 import {
   assetCategoryNames, assetDomains, assetKinds, assetPlatforms, type AssetFacet,
-  type AssetObservations, type AssetSelections,
+  type AssetObservations, type AssetSelections, type SharedAssetRetentionHoldReason,
+  type SharedAssetUsageSummary,
 } from "@deepsonar/shared-types";
 import type { AssetVersionGuard } from "./api";
 
@@ -12,7 +13,9 @@ export function formatBytes(value: number): string {
 
 export const facetValues = { domains: assetDomains, kinds: assetKinds, platforms: assetPlatforms };
 export const facetNames: Record<AssetFacet, string> = { domains: "领域", kinds: "资料类型", platforms: "适用平台" };
-export const formatNames = { text: "文本", json: "JSON", yaml: "YAML", zip: "ZIP", binary: "二进制", pdf: "PDF", unknown: "格式未确定" };
+export const formatNames = {
+  text: "文本", json: "JSON", yaml: "YAML", zip: "ZIP", gzip: "GZIP", tar: "TAR", binary: "二进制", pdf: "PDF", unknown: "格式未确定",
+} satisfies Record<AssetObservations["format"], string>;
 const explanations: Record<Exclude<AssetObservations["evidence"], "expo_config" | "tauri_config">, string> = {
   openapi: "符合接口定义的版本、说明和路径结构，无法据此确定产品领域。",
   web_manifest: "网页应用清单包含名称、启动地址和显示方式。",
@@ -21,7 +24,11 @@ const explanations: Record<Exclude<AssetObservations["evidence"], "expo_config" 
   android_manifest: "文件包含 Android 应用清单的命名空间和应用声明。",
   macos_app_plist: "应用属性列表声明了 macOS 的应用主类 NSApplication。",
   tabular_data: "文件包含表格字段定义，各行数据与字段一一对应。",
+  json_records: "JSON 包含结构一致的记录数组或结构化测试与审计结果。",
+  sarif_report: "JSON 符合 SARIF 静态分析与审计结果报告结构。",
+  json_lines: "每行都是结构一致的 JSON 对象记录。",
   otlp_logs: "OpenTelemetry 日志按来源分组，每条记录都有时间、级别和正文。",
+  structured_log: "每行都是包含时间、日志级别和正文的 JSON 日志记录。",
   delimited_table: "表格的列名不重复，各行列数相同，并含数值列。",
   timestamped_log: "每行都包含日期、时间、日志级别和事件内容。",
   html_page: "网页包含完整的 HTML 文档结构、标题和正文。",
@@ -29,10 +36,11 @@ const explanations: Record<Exclude<AssetObservations["evidence"], "expo_config" 
   cloud_template: "文件声明了云资源模板版本与资源类型。",
   thing_description: "设备描述包含物联网标准标识和设备能力。",
   service: "服务清单包含名称和服务端口。",
-  source: "文本中有函数定义。",
+  source: "文本包含明确的程序源码结构（如脚本解释器声明、导入语句或函数定义）。",
   markdown: "文本包含 Markdown 标题和正文。",
   pdf: "文件包含 PDF 开头和结束标记。",
-  archive: "仅凭压缩包的目录无法确定用途。",
+  tar_archive: "文件包含有效的 TAR 归档头结构，仅凭归档本身无法确定用途。",
+  archive: "仅凭压缩包的目录或归档头无法确定用途。",
   conflict: "分类依据不一致，未自动建议分类。仍可按名称查找。",
   limit: "文件超出自动识别范围，仍可按名称查找。",
   unknown: "文件中没有足够的分类依据。",
@@ -109,4 +117,29 @@ export function writeFailure(error: unknown) {
 
 export function versionResult(previous: number, next: number) {
   return previous === next ? `内容没有变化，仍为第 ${next} 版。` : `已保存第 ${next} 版，旧版本已保留。`;
+}
+
+export const retentionHoldReasonLabels: Record<SharedAssetRetentionHoldReason, string> = {
+  retention_disabled: "项目未开启自动归档",
+  policy_not_configured: "未设置保留天数",
+  within_retention_window: "最新版本仍在保留期内",
+  cited_by_report: "已被定稿报告引用",
+  attached_to_message: "已被人工消息附带",
+  active_job_candidate: "进行中的任务仍将此资产的某个版本列为候选",
+  version_delivered: "存在已交付到作业的版本",
+  recent_access_observed: "保留期内存在服务端访问记录",
+  non_project_scope: "非项目作用域资产不参与自动归档",
+  quarantined: "资产已隔离",
+};
+
+export function usageStatusLabel(usage: SharedAssetUsageSummary): string {
+  const parts: string[] = [];
+  if (usage.cited_count > 0) parts.push(`被引用 ${usage.cited_count}`);
+  if (usage.delivered_count > 0) parts.push(`已交付 ${usage.delivered_count}`);
+  const accessOk = usage.preview_ok_count + usage.download_ok_count;
+  if (accessOk > 0) parts.push(`服务端访问 ${accessOk}`);
+  if (parts.length > 0) return parts.join(" · ");
+  return usage.candidate_count > 0
+    ? `未观察到交付或引用（候选绑定记录 ${usage.candidate_count}）`
+    : "未观察到使用记录";
 }

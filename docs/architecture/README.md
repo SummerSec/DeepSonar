@@ -43,7 +43,7 @@
 | --- | --- | --- |
 | 系统范围、角色与构件 | 02 / 03 / 05；[Scheduler 领域与锁序](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md) | 领域拥有规则，Scheduler 内核拥有调度与外部效果。 |
 | 注意力与界面反馈 | NFR-UX-001；04；[工程评审](11-engineering-specs.md#11-注意力成本评审830) | 统一使用 [DESIGN 的注意力原则](../../DESIGN.md#核心理念优化人的注意力)。 |
-| 数据真相、重建与保留 | CON-003；08；[schema](../../database/schema.sql)、[数据库操作](../../database/README.md)、[审计与证据留存](../AUDIT_EVIDENCE_RETENTION.md) | 基线、证据、事件与流分责；流量审计保留期内无大小上限流式落盘与两级保留期（#1768，schema 100）及 Finding 数据面 6 项高频索引（#1795，schema 101）；历史事实不因当前契约变化而改写。 |
+| 数据真相、重建与保留 | CON-003；08；[schema](../../database/schema.sql)、[数据库操作](../../database/README.md)、[审计与证据留存](../AUDIT_EVIDENCE_RETENTION.md) | 基线、证据、事件与流分责；流量审计保留期内无大小上限流式落盘与两级保留期（#1768，schema 100）、Finding 数据面 6 项高频索引（#1795，schema 101）及共享资产按版本使用账本与显式保留期策略（#1807，schema 102）；历史事实不因当前契约变化而改写。 |
 | 生命周期与效果结清 | FR-JOB-005 / FR-JOB-006；06 / 08 / 10；[生命周期](../AGENT_REPAIR_LIFECYCLE.md)、[单条效果结清](../../deploy/README.md#管理-api-的单条效果结清1002-p1-9) | Job/Attempt、精确清理、恢复与见证分离；未知效果不得自动重放。 |
 | 调度与任务队列退役 | FR-TASK-008 / NFR-REL-001；06；[删除专题](../PROJECT_TASK_QUEUE.md)、[ADR 0026](adr/0026-remove-project-task-queue.md) | 持久公平领取，有界唤醒；普通调度和任务执行门替代项目等待队列。 |
 | 任务环境与终态快照 | FR-TASK-001 / FR-JOB-009；[环境读取](../../apps/scheduler/src/domains/project-task/project-environment.ts)、[快照归档](../../apps/scheduler/src/domains/job-lifecycle/terminal-snapshot.ts) | 显式软件环境优先，未声明时读项目默认并冻结（#1320）；终态快照第一阶段双写，不切读、不补全历史（#1313）。 |
