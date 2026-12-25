@@ -55,9 +55,17 @@ export function createNeedsLocalWorker(input: Pick<OpenSandboxCreateInput, "volu
     || input.networkPolicy.egress.length > 0;
 }
 
+const MAX_ATTEMPTED_CREATE_WORKERS = 1024;
+
+function attemptedCreateKey(jobId: string, attemptId: string): string {
+  return `${jobId.toLowerCase()}:${attemptId.toLowerCase()}`;
+}
+
 export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): OpenSandboxClient {
   const clients = new Map<string, { connection: OpenSandboxConnection; client: OpenSandboxClient }>();
-  // #1309：记录单次 create 尝试命中的精确 worker，供 verifyAbsent 直接查询该 worker（绝不跨节点漏查）。
+  // #1309 / #1838：记录单次 create 尝试命中的精确 worker，供 listOnCreateHost / verifyAbsent /
+  // recordAdoptedLease 直接定位原创建宿主（绝不跨节点兜底）。
+  // 该映射仅驻留进程内存（上限 1024 LRU），仅覆盖未重启且未淘汰窗口；重启或淘汰后保守返回 null/false。
   const attemptedCreateWorkers = new Map<string, string>();
   const listWorkers = options.listWorkers ?? listWorkerNodes;
   const claimWorker = options.claimWorker ?? claimWorkerForDispatch;
@@ -87,11 +95,13 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
       const claimed = await claimWorker({ requireLocal, now: options.now?.(), jobId, attemptId });
       if (!claimed) throw new Error("WORKER_PLANE_NO_CAPACITY");
       if (jobId && attemptId) {
-        if (attemptedCreateWorkers.size >= 1024) {
+        const key = attemptedCreateKey(jobId, attemptId);
+        if (attemptedCreateWorkers.has(key)) attemptedCreateWorkers.delete(key);
+        if (attemptedCreateWorkers.size >= MAX_ATTEMPTED_CREATE_WORKERS) {
           const oldest = attemptedCreateWorkers.keys().next().value;
           if (oldest !== undefined) attemptedCreateWorkers.delete(oldest);
         }
-        attemptedCreateWorkers.set(`${jobId}:${attemptId}`, claimed.id);
+        attemptedCreateWorkers.set(key, claimed.id);
       }
       let reserved: string | undefined = claimed.reservationId;
       try {
@@ -107,6 +117,8 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
             attemptId,
           });
           reserved = undefined;
+          // 租约已持久化落库，此时才释放内存中的 create 宿主跟踪。
+          if (jobId && attemptId) attemptedCreateWorkers.delete(attemptedCreateKey(jobId, attemptId));
         } catch (error) {
           await session.kill().catch((err) => warnSwallowedError("worker-nodes-multiplex", "rollback_session_kill", err, { workerId: claimed.id }));
           await session.close().catch((err) => warnSwallowedError("worker-nodes-multiplex", "rollback_session_close", err, { workerId: claimed.id }));
@@ -167,7 +179,7 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
      * 缺 API key）一律返回 null，调用方不得据此在任何其它宿主上采纳匹配。
      */
     async listOnCreateHost(filter) {
-      const workerId = attemptedCreateWorkers.get(`${filter.jobId}:${filter.attemptId}`);
+      const workerId = attemptedCreateWorkers.get(attemptedCreateKey(filter.jobId, filter.attemptId));
       if (!workerId) return null;
       const node = (await listWorkers()).find((item) => item.id === workerId);
       if (!node) return null;
@@ -175,10 +187,29 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
       if (!client) return null;
       return client.list(filter);
     },
-    async verifyAbsent(filter) {
-      const key = `${filter.jobId}:${filter.attemptId}`;
+    /**
+     * #1838：将晚到孤儿沙箱租约补记回原创建宿主；仅当进程内 create 归属仍存在且
+     * 节点可用并完成落库后才删除追踪项并返回 true，否则 fail-closed 返回 false。
+     */
+    async recordAdoptedLease(input) {
+      const key = attemptedCreateKey(input.jobId, input.attemptId);
       const workerId = attemptedCreateWorkers.get(key);
+      if (!workerId) return false;
+      const node = (await listWorkers()).find((item) => item.id === workerId);
+      if (!node) return false;
+      await recordLease({
+        sandboxId: input.sandboxId,
+        workerId: node.id,
+        jobId: input.jobId,
+        attemptId: input.attemptId,
+      });
       attemptedCreateWorkers.delete(key);
+      return true;
+    },
+    async verifyAbsent(filter) {
+      const workerId = attemptedCreateWorkers.get(attemptedCreateKey(filter.jobId, filter.attemptId));
+      // #1838：verifyAbsent 仅代表瞬时观测；create 超时后服务端仍可能晚到创建容器，
+      // 保留 attemptedCreateWorkers 直到 finalizeLease 成功、孤儿收养落库或 LRU 淘汰。
       if (!workerId) return false;
       const node = (await listWorkers()).find((item) => item.id === workerId);
       if (!node) return false;

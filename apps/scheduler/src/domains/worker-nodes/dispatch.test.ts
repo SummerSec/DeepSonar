@@ -362,9 +362,13 @@ test("#1309 worker-plane verifyAbsent queries ONLY the exact attempted worker an
   // Unknown (never attempted) job/attempt -> false
   assert.equal(await plane.verifyAbsent!({ jobId, attemptId }), false);
 
-  // Attempt on w1 fails, w1 confirms absent -> true (w2 never queried)
+  // Attempt on w1 fails, w1 confirms absent -> true (w2 never queried).
+  // #1838: verifyAbsent must NOT drop attemptedCreateWorkers so a late-arriving orphan can still
+  // be inspected and adopted on the exact create host.
   await assert.rejects(() => plane.create(emptyCreate()), /Egress sidecar/);
   assert.equal(await plane.verifyAbsent!({ jobId, attemptId }), true);
+  assert.equal(w2Queried, 0);
+  assert.deepEqual(await plane.listOnCreateHost!({ jobId, attemptId }), []);
   assert.equal(w2Queried, 0);
 
   // Attempt on w1 fails, w1 has a leftover -> false
@@ -372,11 +376,72 @@ test("#1309 worker-plane verifyAbsent queries ONLY the exact attempted worker an
   await assert.rejects(() => plane.create(emptyCreate()), /Egress sidecar/);
   assert.equal(await plane.verifyAbsent!({ jobId, attemptId }), false);
 
-  // Attempt on w1 fails, w1 API key disappears before verifyAbsent -> fail closed false
+  // Attempt on w1 fails, w1 API key disappears before verifyAbsent/listOnCreateHost -> fail closed
   w1HasLeftover = false;
   await assert.rejects(() => plane.create(emptyCreate()), /Egress sidecar/);
   w1Key = undefined;
   assert.equal(await plane.verifyAbsent!({ jobId, attemptId }), false);
+  assert.equal(await plane.listOnCreateHost!({ jobId, attemptId }), null);
+  assert.equal(w2Queried, 0);
+});
+
+test("#1838 worker-plane retains create host until finalizeLease or recordAdoptedLease succeeds", async () => {
+  const jobId = "11111111-1111-4111-8111-111111111111";
+  const attemptId = "22222222-2222-4222-8222-222222222222";
+  const w1 = worker("w1");
+  let failCreate = true;
+  const recorded: Array<{ sandboxId: string; workerId: string; jobId?: string; attemptId?: string }> = [];
+  const plane = createWorkerPlaneOpenSandboxClient({
+    createClient() {
+      return {
+        create: async () => {
+          if (failCreate) throw new Error("OpenSandbox create request timed out (overallTimeoutMs=180000)");
+          return fakeSession("sbx-ok");
+        },
+        connect: async () => undefined,
+        list: async () => [{ resourceId: "sbx-late", jobId, attemptId, state: "running" }],
+      };
+    },
+    listWorkers: async () => [w1],
+    claimWorker: async () => ({ ...w1, reservationId: "reserve-w1" }),
+    finalizeLease: async () => {},
+    recordLease: async (input) => { recorded.push(input); },
+    lookupLease: async () => null,
+    releaseLease: async () => {},
+    apiKeyOf: () => "w1-key",
+  });
+
+  // Unknown attempt cannot record adopted lease
+  assert.equal(await plane.recordAdoptedLease!({ sandboxId: "sbx-unknown", jobId, attemptId }), false);
+
+  // Timed-out create + verifyAbsent keeps mapping so recordAdoptedLease succeeds once and then clears tracking
+  await assert.rejects(() => plane.create(emptyCreate()), /timed out/);
+  assert.equal(await plane.verifyAbsent!({ jobId, attemptId }), false);
+  assert.equal(await plane.recordAdoptedLease!({ sandboxId: "sbx-late", jobId, attemptId }), true);
+  assert.deepEqual(recorded, [{ sandboxId: "sbx-late", workerId: "w1", jobId, attemptId }]);
+  assert.equal(await plane.listOnCreateHost!({ jobId, attemptId }), null);
+  assert.equal(await plane.recordAdoptedLease!({ sandboxId: "sbx-late", jobId, attemptId }), false);
+
+  // Successful create clears mapping after finalizeLease succeeds
+  failCreate = false;
+  await plane.create(emptyCreate());
+  assert.equal(await plane.listOnCreateHost!({ jobId, attemptId }), null);
+  assert.equal(await plane.recordAdoptedLease!({ sandboxId: "sbx-ok", jobId, attemptId }), false);
+
+  // OpenSandboxRunner forwards recordAdoptedLease and returns false when client omits it
+  const runnerWithAdopt = new OpenSandboxRunner({
+    create: async () => fakeSession("s"),
+    connect: async () => undefined,
+    list: async () => [],
+    recordAdoptedLease: async () => true,
+  });
+  assert.equal(await runnerWithAdopt.recordAdoptedLease({ sandboxId: "s", jobId, attemptId }), true);
+  const runnerWithoutAdopt = new OpenSandboxRunner({
+    create: async () => fakeSession("s"),
+    connect: async () => undefined,
+    list: async () => [],
+  });
+  assert.equal(await runnerWithoutAdopt.recordAdoptedLease({ sandboxId: "s", jobId, attemptId }), false);
 });
 
 test("createWorkerPlaneOpenSandboxClient forwards rebindLease for warm-pool handoff", async () => {
