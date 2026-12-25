@@ -2,6 +2,7 @@ import { useJobRerun, CredentialRepairNotice } from "../useJobRerun";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, type JobSummary, type Project } from "../api";
+import { startSequentialPolling } from "../polling";
 import { JobDetailPanel } from "../JobDetailPanel";
 import { FilterBar } from "../components/FilterBar";
 import { SearchableMultiSelect } from "../SearchableSelect";
@@ -96,12 +97,11 @@ export function JobsPage() {
   }, []);
 
   useEffect(() => {
-    void reload();
-    const t = setInterval(() => void reload(), 5000);
+    const stopPolling = startSequentialPolling(reload, 5000);
     return () => {
+      stopPolling();
       jobsRequestSeqRef.current += 1;
       jobsControllerRef.current?.abort();
-      clearInterval(t);
     };
   }, [reload]);
 

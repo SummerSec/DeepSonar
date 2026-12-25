@@ -38,6 +38,7 @@ import {
   type DashboardSlice,
 } from "../dashboard-overview";
 import { projectDashboardActions } from "../task-workbench/task-actions";
+import { startSequentialPolling } from "../polling";
 import { UsageLedgerBoard } from "../UsageLedgerBoard";
 import { EmptyState, PageSkeleton, PrimaryButton } from "../ui";
 
@@ -102,11 +103,10 @@ export function DashboardPage() {
   }, []);
 
   useEffect(() => {
-    loadSnapshot();
-    const timer = setInterval(loadSnapshot, 5000);
+    const stopPolling = startSequentialPolling(loadSnapshot, 5000);
     return () => {
+      stopPolling();
       seqRef.current += 1;
-      clearInterval(timer);
     };
   }, [loadSnapshot]);
 

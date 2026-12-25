@@ -854,3 +854,122 @@ test("#1805 超过默认 500 条加载窗口时，点击图例显示已加载 0 
     env.restore();
   }
 });
+
+test("#1836 DashboardPage waits for slow /jobs response before scheduling next poll instead of livelocking on skeleton", async () => {
+  const env = installDom();
+  const { createRoot } = await import("react-dom/client");
+  const { MemoryRouter } = await import("react-router-dom");
+  const { AuthProvider } = await import("./auth");
+  const { DashboardPage } = await import("./pages/DashboardPage");
+
+  const doc = env.dom.window.document;
+  const host = doc.getElementById("root")!;
+  const origApi = { ...api };
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const scheduledPolls: Array<{ id: number; fn: () => void; cleared: boolean }> = [];
+  let nextTimerId = 20_000;
+
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (ms === 5000) {
+      const entry = { id: ++nextTimerId, fn: () => fn(...args), cleared: false };
+      scheduledPolls.push(entry);
+      return entry.id as unknown as ReturnType<typeof setTimeout>;
+    }
+    return origSetTimeout(fn, ms, ...args);
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+    const entry = scheduledPolls.find((item) => item.id === (id as unknown as number));
+    if (entry) {
+      entry.cleared = true;
+      return;
+    }
+    origClearTimeout(id);
+  }) as typeof clearTimeout;
+
+  let resolveJobs!: (rows: JobSummary[]) => void;
+  let jobsFetchCount = 0;
+  const overview: DashboardOverview = {
+    generated_at: "2026-12-25T12:30:00.000Z",
+    calendar_timezone: "Asia/Shanghai",
+    totals: { projects: 1, tasks: 1, jobs: 1, findings: 0 },
+    distributions: {
+      projects: [{ key: "active", count: 1 }],
+      tasks: [{ key: "completed", count: 1 }],
+      jobs: [{ key: "succeeded", count: 1 }],
+      findings: [],
+    },
+    periods: {
+      today: { new_tasks: 1, completed_tasks: 1, new_findings: 0 },
+      last_7d: { new_tasks: 1, completed_tasks: 1, new_findings: 0 },
+    },
+    trend_7d: [{ date: "2026-12-25", new_tasks: 1, completed_tasks: 1, new_findings: 0 }],
+    active_projects: [
+      { id: "proj-1", name: "pay-gateway", status: "active", active_jobs: 0, task_count: 1, finding_count: 0, last_activity_at: "2026-12-25T12:20:00.000Z" },
+    ],
+    recent_activity: [],
+  };
+
+  Object.assign(api, {
+    authStatus: async () => ({ auth_required: false, has_users: false, bootstrap_available: false, default_admin_credentials_active: false, session_ttl_days: 7 }),
+    dashboardOverview: async () => overview,
+    dashboardOps: async () => null as unknown as DashboardOps,
+    dashboardUsage: async () => ({
+      generated_at: "2026-12-25T12:30:00.000Z",
+      calendar_timezone: "Asia/Shanghai",
+      period: "week",
+      scope: { kind: "global", project_id: null, canvas_id: null },
+      range: { start: "2026-12-19", end: "2026-12-25", days: ["2026-12-25"] },
+      totals: { requests: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, settled: 0, unknown: 0, not_reported: 0 },
+      workloads: {
+        main: { requests: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, settled: 0, unknown: 0, not_reported: 0 },
+        observational_memory: { requests: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, settled: 0, unknown: 0, not_reported: 0 },
+      },
+      series: [],
+      projects: [],
+      tasks: [],
+      models: [],
+      unconfirmed_models: [],
+    }),
+    projects: async () => [{ id: "proj-1", name: "pay-gateway", status: "active", created_at: "2026-12-25T00:00:00.000Z", updated_at: "2026-12-25T12:00:00.000Z" } as Project],
+    jobs: () => {
+      jobsFetchCount += 1;
+      return new Promise<JobSummary[]>((resolve) => {
+        resolveJobs = resolve;
+      });
+    },
+    findings: async () => [],
+  });
+
+  const root = createRoot(host);
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          MemoryRouter,
+          { initialEntries: ["/"] },
+          createElement(AuthProvider, null, createElement(DashboardPage)),
+        ),
+      );
+      await new Promise((r) => origSetTimeout(r, 30));
+    });
+
+    assert.equal(jobsFetchCount, 1);
+    assert.equal(scheduledPolls.length, 0, "首轮慢请求未返回前，不得叠发下一轮 5s 轮询");
+
+    await act(async () => {
+      resolveJobs([makeJob(1)]);
+      await new Promise((r) => origSetTimeout(r, 30));
+    });
+
+    assert.match(doc.body.textContent ?? "", /运行态势/, "慢请求返回后应成功退出骨架屏并渲染态势页");
+    assert.equal(scheduledPolls.length, 1, "首轮完成后应调度下一轮 5s 轮询");
+  } finally {
+    await act(async () => root.unmount());
+    assert.equal(scheduledPolls.at(-1)?.cleared, true, "卸载时必须清理挂起的轮询定时器");
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    Object.assign(api, origApi);
+    env.restore();
+  }
+});
