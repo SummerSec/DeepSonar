@@ -74,8 +74,10 @@ test("#1136 不带 status 的 Job 列表有匹配排序的索引基线", () => {
 
 test("GET /jobs 列表从冻结快照投影 runtime_image_key 并返回 parent_job_id", () => {
   const routes = readFileSync(new URL("./routes.ts", import.meta.url), "utf8");
+  assert.match(routes, /WITH page_jobs AS MATERIALIZED/u);
   assert.match(routes, /SELECT j\.id, j\.project_id, j\.canvas_id, j\.parent_job_id,/u);
-  assert.match(routes, /j\.agent_snapshot_json->'runtime_image'->>'image_key'/u);
-  assert.match(routes, /j\.agent_snapshot_json->>'runtime_image_key'/u);
+  assert.match(routes, /jsonb_to_record/u);
+  assert.match(routes, /snap\.runtime_image->>'image_key'/u);
+  assert.match(routes, /snap\.runtime_image_key/u);
   assert.match(routes, /AS runtime_image_key/u);
 });

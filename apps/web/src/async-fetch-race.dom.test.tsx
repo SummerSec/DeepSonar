@@ -278,7 +278,42 @@ test("Sidebar aborts stale api.job request when switching canvas nodes", async (
   }
 });
 
-test("JobsPage polling guards against out-of-order stale poll overwriting newer job status", async (context) => {
+test("startSequentialPolling skips queued initial microtask when stopped immediately", async () => {
+  const { startSequentialPolling } = await import("./polling");
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  let scheduledCount = 0;
+  let calls = 0;
+
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (ms === 5000) {
+      scheduledCount += 1;
+    }
+    return origSetTimeout(fn, ms, ...args);
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+    origClearTimeout(id);
+  }) as typeof clearTimeout;
+
+  try {
+    const stop = startSequentialPolling(async () => {
+      calls += 1;
+    }, 5000);
+    stop();
+
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    assert.equal(calls, 0, "启动后立即调用 stop()，微任务不得再触发 task()");
+    assert.equal(scheduledCount, 0, "启动后立即调用 stop()，不得调度下一轮定时器");
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+});
+
+test("JobsPage uses sequential polling so slow /jobs requests never livelock, and still ignores stale responses", async (context) => {
   const hooks = registerHooks({
     load(url, options, nextLoad) {
       if (url.endsWith("/TerminalPanel.tsx")) {
@@ -298,14 +333,26 @@ test("JobsPage polling guards against out-of-order stale poll overwriting newer 
   const { JobsPage } = await import("./pages/JobsPage");
 
   const origApi = { ...api };
-  const origSetInterval = globalThis.setInterval;
-  const origClearInterval = globalThis.clearInterval;
-  const intervals: Array<() => void> = [];
-  globalThis.setInterval = ((fn: () => void) => {
-    intervals.push(fn);
-    return intervals.length as unknown as ReturnType<typeof setInterval>;
-  }) as typeof setInterval;
-  globalThis.clearInterval = (() => undefined) as typeof clearInterval;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const scheduledPolls: Array<{ id: number; fn: () => void; ms: number; cleared: boolean }> = [];
+  let nextTimerId = 10_000;
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (ms === 5000) {
+      const entry = { id: ++nextTimerId, fn: () => fn(...args), ms, cleared: false };
+      scheduledPolls.push(entry);
+      return entry.id as unknown as ReturnType<typeof setTimeout>;
+    }
+    return origSetTimeout(fn, ms, ...args);
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+    const entry = scheduledPolls.find((item) => item.id === (id as unknown as number));
+    if (entry) {
+      entry.cleared = true;
+      return;
+    }
+    origClearTimeout(id);
+  }) as typeof clearTimeout;
 
   const jobCalls: Array<{ signal?: AbortSignal; d: ReturnType<typeof deferred<JobSummary[]>> }> = [];
   Object.assign(api, {
@@ -344,35 +391,39 @@ test("JobsPage polling guards against out-of-order stale poll overwriting newer 
     });
     assert.equal(jobCalls.length, 1);
     assert.equal(jobCalls[0]!.signal?.aborted, false);
+    assert.equal(scheduledPolls.length, 0, "首轮请求仍在途时不得调度下一轮 5s 轮询，防止慢请求被自中止活锁");
 
-    // 触发下一次轮询，此时第一次请求仍在途
+    // 首轮慢请求完成后，才渲染首屏并调度下一次 5s 轮询
     await act(async () => {
-      intervals[0]?.();
+      jobCalls[0]!.d.resolve([makeRow("job-first", "FIRST_CANVAS_STATUS", "running")]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.ok(env.dom.window.document.body.textContent?.includes("FIRST_CANVAS_STATUS"));
+    assert.equal(scheduledPolls.length, 1, "首轮完成后应调度下一轮 5s 轮询");
+
+    // 触发第二轮轮询并完成，更新为最新状态
+    await act(async () => {
+      scheduledPolls[0]!.fn();
+      await Promise.resolve();
     });
     assert.equal(jobCalls.length, 2);
-    assert.equal(jobCalls[0]!.signal?.aborted, true, "新轮询开始时必须中止旧在途请求");
-
-    // 新轮询先完成
     await act(async () => {
       jobCalls[1]!.d.resolve([makeRow("job-fresh", "FRESH_CANVAS_STATUS", "succeeded")]);
       await Promise.resolve();
-    });
-    assert.ok(env.dom.window.document.body.textContent?.includes("FRESH_CANVAS_STATUS"));
-
-    // 旧轮询迟到返回，绝不能把列表回写成旧状态
-    await act(async () => {
-      jobCalls[0]!.d.resolve([makeRow("job-stale", "STALE_CANVAS_STATUS", "running")]);
       await Promise.resolve();
     });
     const text = env.dom.window.document.body.textContent ?? "";
     assert.ok(text.includes("FRESH_CANVAS_STATUS"));
-    assert.ok(!text.includes("STALE_CANVAS_STATUS"));
+    assert.ok(!text.includes("FIRST_CANVAS_STATUS"));
+    assert.equal(scheduledPolls.length, 2);
   } finally {
     await act(async () => {
       root.unmount();
     });
-    globalThis.setInterval = origSetInterval;
-    globalThis.clearInterval = origClearInterval;
+    assert.equal(scheduledPolls.at(-1)?.cleared, true, "卸载时必须清理已挂起的下轮轮询定时器");
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
     Object.assign(api, origApi);
     env.restore();
   }

@@ -320,31 +320,49 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
     const queryStartedAt = performance.now();
     let queryResult: "success" | "error" = "success";
     const rows = await (async () => sql<Array<Record<string, unknown> & { id: string; status: string; cursor_created_at: string }>>`
+      WITH page_jobs AS MATERIALIZED (
+        SELECT j.id, j.project_id, j.canvas_id, j.parent_job_id, j.type, j.status, j.priority, j.error,
+               j.started_at, j.finished_at, j.created_at, j.agent_snapshot_json
+        FROM jobs j
+        WHERE (${projectId}::uuid IS NULL OR j.project_id = ${projectId}::uuid)
+          AND (${status}::text IS NULL OR j.status = ${status})
+          AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId})
+          AND (${cursor?.created_at ?? null}::text::timestamptz IS NULL
+            OR j.created_at < ${cursor?.created_at ?? null}::text::timestamptz
+            OR (j.created_at = ${cursor?.created_at ?? null}::text::timestamptz AND j.id < ${cursor?.id ?? null}::uuid))
+        ORDER BY j.created_at DESC, j.id DESC
+        LIMIT ${paginated ? limit + 1 : limit}
+      )
       SELECT j.id, j.project_id, j.canvas_id, j.parent_job_id, j.type, j.status, j.priority, j.error,
              j.started_at, j.finished_at, j.created_at,
              to_char(j.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at,
              p.name AS project_name, c.title AS canvas_title,
-             j.agent_snapshot_json->>'agent_cli' AS agent_cli,
-             j.agent_snapshot_json->>'model' AS model,
-             j.agent_snapshot_json->>'upstream_model' AS upstream_model,
-             j.agent_snapshot_json->>'name' AS role_name,
-             j.agent_snapshot_json->>'credential_provider' AS credential_provider,
-             NULLIF(j.agent_snapshot_json->>'role_config_version', '')::int AS role_config_version,
+             snap.agent_cli,
+             snap.model,
+             snap.upstream_model,
+             snap.name AS role_name,
+             snap.credential_provider,
+             NULLIF(snap.role_config_version, '')::int AS role_config_version,
              COALESCE(
-               NULLIF(j.agent_snapshot_json->'runtime_image'->>'image_key', ''),
-               NULLIF(j.agent_snapshot_json->>'runtime_image_key', '')
+               NULLIF(snap.runtime_image->>'image_key', ''),
+               NULLIF(snap.runtime_image_key, '')
              ) AS runtime_image_key
-      FROM jobs j
+      FROM page_jobs j
       JOIN projects p ON p.id = j.project_id
       LEFT JOIN canvases c ON c.id = j.canvas_id
-      WHERE (${projectId}::uuid IS NULL OR j.project_id = ${projectId}::uuid)
-        AND (${status}::text IS NULL OR j.status = ${status})
-        AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId})
-        AND (${cursor?.created_at ?? null}::text::timestamptz IS NULL
-          OR j.created_at < ${cursor?.created_at ?? null}::text::timestamptz
-          OR (j.created_at = ${cursor?.created_at ?? null}::text::timestamptz AND j.id < ${cursor?.id ?? null}::uuid))
-      ORDER BY j.created_at DESC, j.id DESC
-      LIMIT ${paginated ? limit + 1 : limit}`)()
+      LEFT JOIN LATERAL jsonb_to_record(
+        CASE WHEN jsonb_typeof(j.agent_snapshot_json) = 'object' THEN j.agent_snapshot_json ELSE '{}'::jsonb END
+      ) AS snap(
+        agent_cli text,
+        model text,
+        upstream_model text,
+        name text,
+        credential_provider text,
+        role_config_version text,
+        runtime_image jsonb,
+        runtime_image_key text
+      ) ON true
+      ORDER BY j.created_at DESC, j.id DESC`)()
       .catch((error: unknown) => {
         queryResult = "error";
         throw error;
