@@ -1545,10 +1545,11 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
     items: [rowAsset], offset: 0, limit: 50, result_revision: "d".repeat(64),
     counts: { exact: 1, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
   }));
-  t.mock.method(api, "sharedAssetDetails", async () => rowAsset);
+  let detailAsset = rowAsset;
+  t.mock.method(api, "sharedAssetDetails", async () => detailAsset);
 
   await act(async () => root.render(<MemoryRouter><AuthProvider><SharedAssetsPanel projectId="proj-usage" /></AuthProvider></MemoryRouter>));
-  assert.match(document.body.textContent!, /未观察到交付或引用（候选 4）/);
+  assert.match(document.body.textContent!, /未观察到交付或引用（候选绑定记录 4）/);
   assert.match(document.body.textContent!, /默认关闭（不自动归档或删除）/);
 
   const rowBtn = [...document.querySelectorAll("button")].find((b) => b.textContent?.includes("audit/poc.tar.gz"));
@@ -1559,6 +1560,28 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
   assert.match(document.body.textContent!, /项目未开启自动归档/);
   assert.match(document.body.textContent!, /按版本查看使用情况（共 2 个版本）/);
   await click("关闭抽屉");
+
+  // 活跃任务的候选目录保留旧版本，补写绑定前后整项资产都受保护。
+  for (const count of [0, 1]) {
+    detailAsset = {
+      ...rowAsset,
+      usage: { ...rowAsset.usage!, candidate_count: count },
+      versions_usage: rowAsset.versions_usage!.map(ver => ({ ...ver, candidate_count: ver.version === 1 ? count : 0 })),
+      retention: { ...rowAsset.retention!, enabled: true, retention_days: 30, hold_reasons: ["active_job_candidate"] },
+    };
+    await act(async () => { rowBtn.click(); });
+    const text = document.querySelector('[role="dialog"]')!.textContent!;
+    assert.ok(text.includes(`候选绑定记录 ${count}`), text);
+    assert.match(text, /进行中的任务.*此资产的某个版本/);
+    if (count === 0) {
+      assert.match(text, /候选目录.*没有绑定记录.*不会自动归档/);
+    } else {
+      assert.doesNotMatch(text, /没有绑定记录|尚未绑定/);
+      assert.match(text, /v1 · 未观察到交付或引用（候选绑定记录 1）/);
+      assert.match(text, /v2 · 未观察到使用记录/);
+    }
+    await click("关闭抽屉");
+  }
 
   const retentionCheckbox = [...document.querySelectorAll<HTMLInputElement>("input[type=checkbox]")].find((el) =>
     el.parentElement?.textContent?.includes("启用自动归档"),
