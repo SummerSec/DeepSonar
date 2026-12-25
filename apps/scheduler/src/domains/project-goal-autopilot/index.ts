@@ -33,6 +33,16 @@ export {
   updateProjectGoalState,
 } from "./store.js";
 export {
+  GOAL_DISPATCHER_SAME_ERROR_CIRCUIT_THRESHOLD,
+  GOAL_DISPATCHER_SAME_ERROR_CIRCUIT_REASON_CODE,
+  GOAL_DISPATCHER_CIRCUIT_RESET_REASON_CODE,
+  normalizeGoalDispatcherErrorCode,
+  isAutoRecoverableGoalDispatcherError,
+  evaluateConsecutiveSameErrorCircuit,
+  type GoalDispatcherCircuitDecisionSample,
+  type GoalDispatcherCircuitEvaluation,
+} from "./circuit-breaker.js";
+export {
   MAX_CONSECUTIVE_NO_PROGRESS,
   DEFAULT_WAKE_COOLDOWN_MS,
   classifyCanvasAutopilotSlot,

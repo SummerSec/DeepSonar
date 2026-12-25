@@ -438,8 +438,8 @@ export const config = {
       schedulerContainerName: str("DEEPSONAR_SCHEDULER_CONTAINER_NAME", "deepsonar-scheduler-1"),
       /** Kubernetes 后端省略 Docker 专有 ResourceName=`pids`；仍要求冻结 pidsLimit。 */
       kubernetes: bool("OPEN_SANDBOX_KUBERNETES", false),
-      /** 可选洁净预热沙箱池单桶容量（默认 0 关闭，范围 0..8）；仅服务零挂载、零凭据、不可变摘要请求且严格一次性销毁。 */
-      warmPoolSize: boundedNonNegativeInt("DEEPSONAR_SANDBOX_WARM_POOL_SIZE", 0, 8),
+      /** 可选洁净预热沙箱池单桶容量（默认 2，范围 0..8；设 0 可显式关闭）；仅服务零挂载、零凭据、不可变摘要请求且严格一次性销毁。 */
+      warmPoolSize: boundedNonNegativeInt("DEEPSONAR_SANDBOX_WARM_POOL_SIZE", 2, 8),
       /** 洁净预热沙箱池空闲容器存活上限（秒，默认 300，范围 30..3600）。 */
       warmPoolIdleTtlSec: Math.max(30, boundedInt("DEEPSONAR_SANDBOX_WARM_POOL_IDLE_TTL_SEC", 300, 3600)),
     },

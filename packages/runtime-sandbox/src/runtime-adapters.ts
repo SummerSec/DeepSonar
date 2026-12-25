@@ -17,6 +17,7 @@ import {
 } from "./completion-refusal.js";
 import { PI_MAIN_REQUEST_BUDGET_PATH } from "./pi-main-request-budget.js";
 import { modelRequestPolicyCommand } from "./model-request-policy.js";
+import { prependControlCliPath } from "./control-cli.js";
 import { DSH_REQUEST_BUDGET_IMAGE_GUARD_SOURCE } from "./dsh-runtime-image-guard.js";
 
 export type AgentCliId = "dsh" | "pi";
@@ -740,7 +741,8 @@ async function sandboxPi(host: RuntimeHost, context: AdapterStartContext, sessio
   if (launch.provider) command += ` --provider ${shellQuote(launch.provider)}`;
   if (context.reasoning) command += ` --thinking ${shellQuote(context.reasoning)}`;
   if (context.systemPromptPath) command += ` --append-system-prompt \"$(cat ${shellQuote(context.systemPromptPath)})\"`;
-  return host.runAsync(modelRequestPolicyCommand(command, context.env), { cwd: context.cwd, env: context.env });
+  const launched = prependControlCliPath(command, context.env);
+  return host.runAsync(modelRequestPolicyCommand(launched, context.env), { cwd: context.cwd, env: context.env });
 }
 
 const pi = Object.freeze<RuntimeAdapter>({
@@ -794,7 +796,8 @@ async function sandboxDsh(host: RuntimeHost, context: AdapterStartContext): Prom
     api: profile?.api, baseUrl: profile?.baseURL,
   }) : undefined;
   const command = `${dshSystemPromptAssignment(context.systemPromptPath, context.dshProvider.systemPrompt)}node ${DSH_BIN} --profile ${DSH_PROFILE}`;
-  return host.runAsync(modelRequestPolicyCommand(command, context.env), {
+  const launched = prependControlCliPath(command, context.env);
+  return host.runAsync(modelRequestPolicyCommand(launched, context.env), {
     cwd: context.cwd,
     env: {
       ...context.env,

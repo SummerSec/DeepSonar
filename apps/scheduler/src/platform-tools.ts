@@ -295,7 +295,7 @@ export const PLATFORM_CONTROL_CALLING_RULES =
  * （完整单处权威文案已驻留系统提示词与静态 deepsonar-control Skill）。
  */
 export const PLATFORM_CONTROL_HTTP_BOOTSTRAP_COMPACT =
-  "平台清单中的 HTTP operation 不是 CLI 原生工具；首次调用前先读 deepsonar-control Skill 并调用 GET $DEEPSONAR_API_BASE_URL/agent/capabilities_list（可带 ?view=compact 取精简索引，再按需 GET /operations/:operationId 查完整 Schema），执行用 POST $DEEPSONAR_API_BASE_URL/operations/:operationId。请求进程从 DEEPSONAR_CONTROL_TOKEN_FILE 读取 token 构造 Authorization: Bearer，POST 必带 Content-Type: application/json 与 UUID Idempotency-Key（仅 mark_job_done 必带 X-DeepSonar-Proposal-Revision，首次 0）。详细回执恢复、repair 与未知效果对账规则见系统提示词「调用规则」与 deepsonar-control Skill。";
+  "平台清单中的 HTTP operation 不是 CLI 原生工具；优先直接使用平台注入的 `deepsonar-ctl`（单命令走同一 Job 级 HTTP Control API，自动在进程内读 DEEPSONAR_CONTROL_TOKEN_FILE、生成 UUID Idempotency-Key 并为 mark_job_done 附带 X-DeepSonar-Proposal-Revision，永不自动重放 POST）：`deepsonar-ctl capabilities`（或 `--full`）、`deepsonar-ctl schema <op>`、`deepsonar-ctl op <op> [--json '{...}'|--file <path>] [--revision <n>]`、`deepsonar-ctl receipt <op> <uuid>`；底层等价于 GET $DEEPSONAR_API_BASE_URL/agent/capabilities_list 与 POST $DEEPSONAR_API_BASE_URL/operations/:operationId（Authorization: Bearer）。详细回执恢复、repair 与未知效果对账规则见系统提示词「调用规则」与 deepsonar-control Skill。";
 
 export const PLATFORM_CONTROL_CALLING_RULES_COMPACT =
   `调用规则：按静态 deepsonar-control Skill 通过 HTTP 调用本 Job 已授权控制 API，普通文本不算提交。\n${PLATFORM_CONTROL_HTTP_BOOTSTRAP_COMPACT}`;
