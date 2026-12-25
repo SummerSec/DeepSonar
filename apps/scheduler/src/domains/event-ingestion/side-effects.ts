@@ -11,6 +11,7 @@ import { analysisCompleteGateExpected, type AnalysisGateEffectReconciliation } f
 import { readCanvasEffectCloseSummary } from "../hub-orchestration/close-gate.js";
 import { allowedVerifyTriggerFindingIds } from "../hub-orchestration/waiting-evidence-batch.js";
 import { createHash } from "node:crypto";
+import { assertNormalizedFindingCandidateGate } from "../../finding-impact.js";
 import { findingSourceDigest } from "../artifacts/model.js";
 import { admitTaskOutcomeCandidate } from "../../task-outcome-admission.js";
 import {
@@ -1638,13 +1639,9 @@ export function createEventIngestionSideEffectApplication(
       }
 
       const derivedFrom = normalized.derived_from_finding_ids
-        ? await resolveDerivedFromFindings(tx, {
-            projectId: job.project_id as string,
-            canvasId,
-            composeSeedFindingIds,
-            rawIds: normalized.derived_from_finding_ids,
-          })
+        ? await resolveDerivedFromFindings(tx, { projectId: job.project_id as string, canvasId, composeSeedFindingIds, rawIds: normalized.derived_from_finding_ids })
         : null;
+      assertNormalizedFindingCandidateGate(normalized, { outcomeEvidenceRefs: outcomeAdmission?.claim?.evidence_refs, derivedFromIds: derivedFrom?.ids });
 
       const artifact = await persistArtifact(tx, {
         projectId: job.project_id as string,
@@ -1680,6 +1677,7 @@ export function createEventIngestionSideEffectApplication(
           ...sourceRaw,
           ...(outcomeAdmission ? { task_outcome_admission: outcomeAdmission } : {}),
           ...(normalized.vulnology ? { vulnology: normalized.vulnology } : {}),
+          ...(normalized.deterministic_poc ? { deterministic_poc: normalized.deterministic_poc } : {}),
           ...(derivedFrom && derivedFrom.ids.length > 0 ? { derived_from_finding_ids: derivedFrom.ids } : {}),
           impact: normalized.impact ?? null,
           ...(normalized.quantities && normalized.quantities.length > 0 ? { quantities: normalized.quantities } : {}),

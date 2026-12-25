@@ -199,7 +199,7 @@ if (!testDatabaseUrl) {
       await t.test("legacy contracts remain unassessed and cannot assert goal admission", async () => {
         const context = await createContext(null);
         await ingestEvent(context.jobId, { v: 1, event_id: randomUUID(), type: "finding", payload: {
-          ...finding(), raw: { task_outcome_admission: { status: "admitted_for_research", submission_eligibility: "eligible" }, imported_note: "fixture" },
+          ...finding(), evidence_refs: ["fixture/api.ts:42"], raw: { task_outcome_admission: { status: "admitted_for_research", submission_eligibility: "eligible" }, imported_note: "fixture" },
         } });
         const [row] = await sql`SELECT raw_json FROM findings WHERE job_id = ${context.jobId}`;
         assert.equal(row.raw_json.task_outcome_admission, undefined);

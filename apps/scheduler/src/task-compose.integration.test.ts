@@ -267,6 +267,7 @@ if (!testDatabaseUrl) {
           title: "Same module follow-on",
           summary: "Additional evidence stays inside the frozen hiview module and supports the selected seed.",
           location: "hiview/services/follow.cpp:4",
+          evidence_refs: ["hiview/services/follow.cpp:4"],
           profile: "security.vulnerability",
         },
       });
