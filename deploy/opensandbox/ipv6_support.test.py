@@ -1,11 +1,16 @@
 """Synthetic kernels, no Docker daemon or firewall changes."""
 from contextlib import nullcontext
 import errno
+import gzip
 from io import BytesIO
+import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
+import tarfile
 import tempfile
+import types
 import unittest
 from unittest.mock import Mock, patch
 
@@ -74,9 +79,16 @@ class KernelTests(unittest.TestCase):
             support.runtime_config(expected)
         with self.assertRaises(ValueError):
             support.runtime_config(original + "\n[other]\ndisable_ipv6 = true\n")
-        with patch.object(support, "ipv4_only", return_value=False), patch.object(support.os, "execv") as execute:
-            support.start_server()
-            execute.assert_called_once_with(support.SERVER, [support.SERVER, "--config", str(support.CONFIG)])
+        with patch.object(support, "ipv4_only", return_value=False), \
+                patch.object(support, "install_put_archive_shim") as install_shim, \
+                patch.object(support.runpy, "run_path") as run_path, \
+                patch.object(support.sys, "argv", ["original"]):
+            config = support.prepare_server_config()
+            self.assertEqual(config, support.CONFIG)
+            support.launch_server(config)
+            install_shim.assert_called_once_with()
+            self.assertEqual(support.sys.argv, [support.SERVER, "--config", str(support.CONFIG)])
+            run_path.assert_called_once_with(support.SERVER, run_name="__main__")
 
 
 class RedirectTests(unittest.TestCase):
@@ -120,6 +132,279 @@ class RedirectTests(unittest.TestCase):
                     redirect.run(tool, argv)
                     binary = "/usr/local/libexec/deepsonar-egress/" + tool
                     execute.assert_called_with(binary, [binary, *argv])
+
+
+class TarTrimShimTests(unittest.TestCase):
+    @staticmethod
+    def _build_tar(dirs, files):
+        buf = BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            for name in dirs:
+                info = tarfile.TarInfo(name)
+                info.type = tarfile.DIRTYPE
+                tf.addfile(info)
+            for name, content in files:
+                info = tarfile.TarInfo(name)
+                info.size = len(content)
+                tf.addfile(info, BytesIO(content))
+        return buf.getvalue()
+
+    @staticmethod
+    def _read_tar(raw):
+        entries = []
+        with tarfile.open(fileobj=BytesIO(raw), mode="r:") as tf:
+            for member in tf.getmembers():
+                data = tf.extractfile(member).read() if member.isfile() else None
+                entries.append((member.name, member.type, data))
+        return entries
+
+    @staticmethod
+    def _fake_docker_modules(mixin_cls):
+        docker_mod = types.ModuleType("docker")
+        api_mod = types.ModuleType("docker.api")
+        container_mod = types.ModuleType("docker.api.container")
+        container_mod.ContainerApiMixin = mixin_cls
+        api_mod.container = container_mod
+        docker_mod.api = api_mod
+        return {
+            "docker": docker_mod,
+            "docker.api": api_mod,
+            "docker.api.container": container_mod,
+        }
+
+    def test_layout_sizes_and_content_fidelity(self):
+        # Single directory tar -> 512 header + 1024 EOF = 1536 B
+        dir_tar = self._build_tar(["opt/opensandbox"], [])
+        self.assertEqual(len(dir_tar), 10240)
+        trimmed_dir = support.trim_tar_padding(dir_tar)
+        self.assertEqual(len(trimmed_dir), 1536)
+        self.assertEqual(support.trim_tar_padding(trimmed_dir), trimmed_dir)
+        self.assertEqual(self._read_tar(trimmed_dir), self._read_tar(dir_tar))
+
+        # Two dirs + file sizes matching Barry04's review bounds
+        for size, expected_len in ((1536, 4096), (1537, 4608), (1700, 4608)):
+            payload = (b"k" * (size - 16)) + (b"\x00" * 16)
+            raw = self._build_tar(["opt", "opt/opensandbox"], [("opt/opensandbox/signing.key", payload)])
+            self.assertEqual(len(raw), 10240)
+            trimmed = support.trim_tar_padding(raw)
+            self.assertEqual(len(trimmed), expected_len)
+            self.assertEqual(self._read_tar(trimmed), self._read_tar(raw))
+
+        # Single file 1700 B tar -> 512 header + 2048 aligned data + 1024 EOF = 3584 B
+        single_payload = bytes(range(256)) * 6 + b"\x00" * 164
+        self.assertEqual(len(single_payload), 1700)
+        single_tar = self._build_tar([], [("signing.key", single_payload)])
+        trimmed_single = support.trim_tar_padding(single_tar)
+        self.assertEqual(len(trimmed_single), 3584)
+        self.assertEqual(self._read_tar(trimmed_single), self._read_tar(single_tar))
+
+    def test_trailing_zero_bytes_inside_file_preserved(self):
+        # Entire file content is zero bytes; trimming must not drop any content byte.
+        for size, expected_len in ((1700, 4608), (512, 3072)):
+            payload = b"\x00" * size
+            raw = self._build_tar(["opt", "opt/opensandbox"], [("opt/opensandbox/zero.bin", payload)])
+            trimmed = support.trim_tar_padding(raw)
+            self.assertEqual(len(trimmed), expected_len)
+            entries = self._read_tar(trimmed)
+            self.assertEqual(entries[-1][2], payload)
+
+    def test_input_types_and_cursor_safety(self):
+        raw = self._build_tar(["opt/opensandbox"], [])
+
+        ba_result = support.trim_tar_padding(bytearray(raw))
+        self.assertIsInstance(ba_result, bytes)
+        self.assertEqual(len(ba_result), 1536)
+
+        mv_result = support.trim_tar_padding(memoryview(raw))
+        self.assertIsInstance(mv_result, bytes)
+        self.assertEqual(len(mv_result), 1536)
+
+        # Non-byte memoryview passes through unchanged.
+        int_mv = memoryview(array := bytearray(16)).cast("I")
+        self.assertIs(support.trim_tar_padding(int_mv), int_mv)
+        self.assertEqual(len(array), 16)
+
+        # BytesIO at offset 0 returns a new BytesIO positioned at 0.
+        bio = BytesIO(raw)
+        bio_result = support.trim_tar_padding(bio)
+        self.assertIsInstance(bio_result, BytesIO)
+        self.assertIsNot(bio_result, bio)
+        self.assertEqual(bio_result.tell(), 0)
+        self.assertEqual(len(bio_result.getvalue()), 1536)
+        self.assertEqual(bio.tell(), 0)
+
+        # BytesIO with non-zero cursor is untouched and returned as-is.
+        bio_mid = BytesIO(raw)
+        bio_mid.seek(512)
+        self.assertIs(support.trim_tar_padding(bio_mid), bio_mid)
+        self.assertEqual(bio_mid.tell(), 512)
+
+        # Arbitrary stream object must not be consumed.
+        class UnreadStream:
+            def __init__(self):
+                self.read_called = False
+
+            def read(self, *_args):
+                self.read_called = True
+                return b""
+
+        stream = UnreadStream()
+        self.assertIs(support.trim_tar_padding(stream), stream)
+        self.assertFalse(stream.read_called)
+
+    def test_fail_safe_invalid_or_untrimmable_inputs(self):
+        empty_tar = b"\x00" * 10240
+        self.assertIs(support.trim_tar_padding(empty_tar), empty_tar)
+
+        short_zero = b"\x00" * 512
+        self.assertIs(support.trim_tar_padding(short_zero), short_zero)
+
+        garbage = b"not a tar archive" * 100
+        self.assertIs(support.trim_tar_padding(garbage), garbage)
+
+        valid = self._build_tar(["opt/opensandbox"], [])
+        unaligned = valid + b"\x00"
+        self.assertIs(support.trim_tar_padding(unaligned), unaligned)
+
+        gzipped = gzip.compress(valid)
+        self.assertIs(support.trim_tar_padding(gzipped), gzipped)
+
+        nonzero_tail = valid[:-1] + b"\x01"
+        self.assertIs(support.trim_tar_padding(nonzero_tail), nonzero_tail)
+
+        # Only 1 EOF block (512 B) after member -> must not trim or fail.
+        one_eof = valid[:1024]
+        self.assertIs(support.trim_tar_padding(one_eof), one_eof)
+
+    def test_shim_idempotent_kwargs_and_error_propagation(self):
+        calls = []
+
+        class FakeContainerApiMixin:
+            def put_archive(self, container, path, data):
+                calls.append((container, path, data))
+                return True
+
+        modules = self._fake_docker_modules(FakeContainerApiMixin)
+        with patch.dict(sys.modules, modules):
+            self.assertTrue(support.install_put_archive_shim())
+            wrapped = FakeContainerApiMixin.put_archive
+            self.assertFalse(support.install_put_archive_shim())
+            self.assertIs(FakeContainerApiMixin.put_archive, wrapped)
+
+            raw = self._build_tar(["opt/opensandbox"], [])
+            instance = FakeContainerApiMixin()
+            self.assertTrue(instance.put_archive("cid", "/", raw))
+            self.assertTrue(instance.put_archive("cid", "/", data=raw))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(calls[0][2]), 1536)
+            self.assertEqual(len(calls[1][2]), 1536)
+
+        # 500 error must propagate verbatim with a single call (no swallow / no retry).
+        error_calls = []
+
+        class FailingMixin:
+            def put_archive(self, container, path, data):
+                error_calls.append(len(data))
+                raise RuntimeError("500 Server Error: passing bulk input to subprocess: write |1: broken pipe")
+
+        with patch.dict(sys.modules, self._fake_docker_modules(FailingMixin)):
+            self.assertTrue(support.install_put_archive_shim())
+            raw = self._build_tar(["opt/opensandbox"], [])
+            with self.assertRaisesRegex(RuntimeError, "500 Server Error.*broken pipe"):
+                FailingMixin().put_archive("cid", "/", raw)
+            self.assertEqual(error_calls, [1536])
+
+    def test_launch_server_error_not_masked_as_ipv6_probe_failure(self):
+        script = str(Path(support.__file__).resolve())
+        with tempfile.TemporaryDirectory() as tmp:
+            net = Path(tmp)
+            for name in ("all", "default", "lo"):
+                p = net / "ipv6/conf" / name / "disable_ipv6"
+                p.parent.mkdir(parents=True)
+                p.write_bytes(b"1\n")
+            code = (
+                "import pathlib, runpy, sys\n"
+                f"script = {script!r}\n"
+                "real_run_path = runpy.run_path\n"
+                "real_stat = pathlib.Path.stat\n"
+                "real_read_bytes = pathlib.Path.read_bytes\n"
+                f"net = pathlib.Path({str(net)!r})\n"
+                "def fake_stat(self, *args, **kwargs):\n"
+                "    if str(self).startswith('/proc/sys/net/'):\n"
+                "        return real_stat(net / str(self).removeprefix('/proc/sys/net/'), *args, **kwargs)\n"
+                "    return real_stat(self, *args, **kwargs)\n"
+                "def fake_read_bytes(self):\n"
+                "    if str(self).startswith('/proc/sys/net/'):\n"
+                "        return real_read_bytes(net / str(self).removeprefix('/proc/sys/net/'))\n"
+                "    return real_read_bytes(self)\n"
+                "def fake_run_path(path, *args, **kwargs):\n"
+                "    if path == '/app/.venv/bin/opensandbox-server':\n"
+                "        raise RuntimeError('server boom')\n"
+                "    return real_run_path(path, *args, **kwargs)\n"
+                "pathlib.Path.stat = fake_stat\n"
+                "pathlib.Path.read_bytes = fake_read_bytes\n"
+                "runpy.run_path = fake_run_path\n"
+                "real_run_path(script, run_name='__main__')\n"
+            )
+            proc = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("server boom", proc.stderr)
+            self.assertNotIn("OPENSANDBOX_IPV6_PROBE_FAILED", proc.stderr + proc.stdout)
+
+    def test_pipe_4096_boundary_regression(self):
+        if not hasattr(os, "pipe"):
+            self.skipTest("pipe unavailable on this platform")
+
+        def write_to_4096_pipe(payload):
+            # Simulate a copier reader that reads up to EOF blocks and closes early
+            # while the writer attempts to flush the full payload into a 4096 B pipe.
+            r_fd, w_fd = os.pipe()
+            try:
+                os.set_blocking(w_fd, False)
+                try:
+                    import fcntl
+                    f_setpipe_sz = getattr(fcntl, "F_SETPIPE_SZ", None)
+                    if f_setpipe_sz is not None:
+                        fcntl.fcntl(w_fd, f_setpipe_sz, 4096)
+                except (ImportError, OSError):
+                    pass
+                reader_target = 1536
+                if len(payload) <= 4096:
+                    written = os.write(w_fd, payload)
+                    self.assertEqual(written, len(payload))
+                    received = os.read(r_fd, len(payload))
+                    self.assertEqual(received, payload)
+                    return True
+                # Consume EOF prefix first, then close read end like buildah copier.
+                os.write(w_fd, payload[:4096])
+                os.read(r_fd, reader_target)
+                os.close(r_fd)
+                r_fd = -1
+                try:
+                    os.write(w_fd, payload[4096:])
+                except BrokenPipeError:
+                    return False
+                return True
+            finally:
+                if r_fd != -1:
+                    os.close(r_fd)
+                os.close(w_fd)
+
+        raw = self._build_tar(["opt/opensandbox"], [])
+        trimmed = support.trim_tar_padding(raw)
+        self.assertEqual(len(raw), 10240)
+        self.assertEqual(len(trimmed), 1536)
+        self.assertFalse(write_to_4096_pipe(raw))
+        self.assertTrue(write_to_4096_pipe(trimmed))
+
+        # Two dirs + 1536 B file trims to exactly 4096 B and completes in one pipe write.
+        two_dir_1536 = self._build_tar(
+            ["opt", "opt/opensandbox"],
+            [("opt/opensandbox/signing.key", b"a" * 1536)],
+        )
+        trimmed_4096 = support.trim_tar_padding(two_dir_1536)
+        self.assertEqual(len(trimmed_4096), 4096)
+        self.assertTrue(write_to_4096_pipe(trimmed_4096))
 
 
 if __name__ == "__main__":
