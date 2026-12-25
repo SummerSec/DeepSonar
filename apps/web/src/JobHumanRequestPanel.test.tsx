@@ -90,6 +90,29 @@ test("missing or unrecognized checkpoint errors still give manual next steps wit
   }
 });
 
+test("#1826 distinguishes scan failure categories without guessing sub-categories for historical generic scan failures", () => {
+  const cases: readonly [string, RegExp, RegExp][] = [
+    ["HUMAN_CHECKPOINT_FILE_COUNT_LIMIT", /现场文件数量超过保存上限/, /文件大小|不支持保存的文件类型|进程/],
+    ["HUMAN_CHECKPOINT_SIZE_LIMIT", /现场文件大小超过保存上限/, /文件数量|不支持保存的文件类型|进程/],
+    ["HUMAN_CHECKPOINT_UNSAFE_FILE", /不支持保存的文件类型或链接/, /文件数量|文件大小|进程/],
+    ["HUMAN_CHECKPOINT_PROCESS_CHANGED", /进程状态发生变化/, /文件数量|文件大小|不支持保存的文件类型/],
+    ["HUMAN_CHECKPOINT_PROCESS_NOT_QUIESCENT", /工作区进程未能静止/, /文件数量|文件大小|不支持保存的文件类型/],
+    ["HUMAN_CHECKPOINT_SCAN_FAILED", /平台未能完成现场文件检查，具体原因无法从该错误码细分/, /文件数量|文件大小|不支持保存的文件类型|进程/],
+  ];
+  for (const [code, expected, forbidden] of cases) {
+    const html = renderToStaticMarkup(<JobHumanRequestPanel request={request()} status="waiting_human" canvasId="canvas"
+      onSendMessage={() => {}} continuation={{ ...continuation, status: "open", checkpoint_status: "blocked", checkpoint_error_code: code }} />);
+    assert.match(html, /断点不可用/, code);
+    assert.match(html, expected, code);
+    assert.ok(html.includes(code), code);
+    assert.match(html, /仅保存回复/, code);
+    assert.match(html, /强制退出/, code);
+    assert.match(html, /下达任务/, code);
+    assert.doesNotMatch(html, /回复并继续/, code);
+    assert.doesNotMatch(html, forbidden, code);
+  }
+});
+
 function request(overrides: Partial<JobHumanRequest> = {}): JobHumanRequest {
   return {
     event_id: "human-event-1",
