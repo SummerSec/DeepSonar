@@ -516,7 +516,7 @@ export function registerRuntimeImageRoutes(app: FastifyInstance): void {
     if (!digest) return reply.code(409).send({ error: "本地镜像没有可用的不可变引用", inspection: localInspectionResponse(inspection) });
     const toolsProbe = await probeLocalRuntimeImageTools(inspection.immutable_ref);
     if (toolsProbe.error) {
-      console.warn(`[runtime-images] adopt-local tool-manifest probe degraded (${result.image.image_key}): ${toolsProbe.error}`);
+      console.warn("[runtime-images] adopt-local tool-manifest probe degraded");
     }
     const now = new Date();
     const actor = req.actor?.name ?? "internal";
@@ -700,7 +700,7 @@ export function registerRuntimeImageRoutes(app: FastifyInstance): void {
       ? await probeLocalRuntimeImageTools(localImmutableRef)
       : { tools: [], tools_manifest_sha256: null, error: null };
     if (localToolsProbe.error) {
-      console.warn(`[runtime-images] official-digest local tool-manifest probe degraded (${image.image_key}): ${localToolsProbe.error}`);
+      console.warn("[runtime-images] official-digest local tool-manifest probe degraded");
     }
     const now = new Date();
     const [version] = await sql`

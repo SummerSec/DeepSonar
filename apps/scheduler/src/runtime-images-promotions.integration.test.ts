@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
@@ -98,6 +101,55 @@ if (!testDatabaseUrl) {
       assert.equal(rows[0].promoted_at, null, "stale GitHub projection must be demoted");
     } finally {
       await sql`DELETE FROM runtime_images WHERE id = ${imageId}`;
+    }
+  });
+
+  test("本地清单探测失败时两个登记入口只记录固定诊断，不输出镜像标识或异常文本", {
+    skip: process.platform === "win32" && "合成 Docker 命令使用 POSIX 脚本",
+  }, async (t) => {
+    process.env.DATABASE_URL = testDatabaseUrl;
+    process.env.AGENT_MODE = "fake";
+    const { migrate, sql } = await import("./db.js");
+    const { registerRuntimeImageRoutes } = await import("./domains/runtime-image/routes.js");
+    const { default: Fastify } = await import("fastify");
+    await migrate();
+    const app = Fastify({ logger: false });
+    registerRuntimeImageRoutes(app);
+    const imageKey = `private-fixture-${randomUUID()}`;
+    const digest = `sha256:${"5".repeat(64)}`;
+    const dir = await mkdtemp(join(tmpdir(), "manifest-log-"));
+    const originalPath = process.env.PATH;
+    try {
+      const [image] = await sql`INSERT INTO runtime_images (image_key, name, publisher, source_kind, official)
+        VALUES (${imageKey}, 'fixture', 'fixture', 'official', true) RETURNING id`;
+      const inspection = { Id: digest, Config: { Labels: {
+        "io.deepsonar.contract": "deepsonar.runtime.contract/v1",
+        "io.deepsonar.image-key": imageKey,
+        "io.deepsonar.tool-manifest": "/opt/deepsonar/tool-manifest.json",
+      } } };
+      // 仅使用合成的镜像信息，探测时返回外部错误文本。测试进程无法查找到宿主 Docker。
+      await writeFile(join(dir, "docker"), `#!/bin/sh
+if [ "$1" = image ]; then echo '${JSON.stringify(inspection)}'; exit 0; fi
+echo 'PRIVATE_PROBE_STDERR' >&2
+exit 1
+`, { mode: 0o700 });
+      process.env.PATH = dir;
+      const warn = t.mock.method(console, "warn", () => {});
+      for (const route of ["adopt-local", "official-digest"]) {
+        const payload = route === "adopt-local" ? { image_ref: digest, expected_image_id: digest } : { image_ref: digest, source: "local-build" };
+        const response = await app.inject({ method: "POST", url: `/runtime-images/${image.id}/${route}`, payload });
+        assert.equal(response.statusCode, 201);
+      }
+      assert.deepEqual(warn.mock.calls.map((call) => call.arguments), [
+        ["[runtime-images] adopt-local tool-manifest probe degraded"],
+        ["[runtime-images] official-digest local tool-manifest probe degraded"],
+      ]);
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+      await rm(dir, { recursive: true, force: true });
+      await app.close();
+      await sql`DELETE FROM runtime_images WHERE image_key = ${imageKey}`;
     }
   });
 
