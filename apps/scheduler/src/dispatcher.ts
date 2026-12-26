@@ -809,6 +809,11 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     if (job.type === "verify_finding" && job.finding_id && getManagedDeterministicExecutor()) {
       const detVerify = await executeDeterministicVerifyJob(job, attemptId);
       if (detVerify.settled) return;
+      if (detVerify.status === "blocked") {
+        throw new Error(
+          `DETERMINISTIC_VERIFY_BLOCKED: ${detVerify.error_codes.join(",")}: ${detVerify.reasons.join("；")}`,
+        );
+      }
     }
     if (!snapshot.sandbox_limits) {
       throw new Error(`job ${jobId} 缺少冻结的沙箱资源限制`);

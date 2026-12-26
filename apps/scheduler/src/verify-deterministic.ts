@@ -57,9 +57,22 @@ export interface DeterministicVerifyFindingRow {
   raw_json?: unknown;
 }
 
+export const NON_FALLBACK_DETERMINISTIC_VERIFY_ERROR_CODES = new Set<DeterministicVerifierErrorCode>([
+  "replay_forbidden_effect_unknown",
+  "replay_policy_never",
+  "target_scope_out_of_bounds",
+  "authorization_not_verified",
+]);
+
+function rejectStatusForErrorCodes(errorCodes: readonly DeterministicVerifierErrorCode[]): "blocked" | "fallback" {
+  return errorCodes.some((code) => NON_FALLBACK_DETERMINISTIC_VERIFY_ERROR_CODES.has(code))
+    ? "blocked"
+    : "fallback";
+}
+
 export interface DeterministicVerifyExecutionResult {
   settled: boolean;
-  status: "succeeded" | "fallback" | "skipped";
+  status: "succeeded" | "fallback" | "blocked" | "skipped";
   outcome: "supports" | "refutes" | "inconclusive" | null;
   findingId: string | null;
   verifierJobId: string | null;
@@ -387,7 +400,7 @@ export async function executeDeterministicVerifyJob(
   if (job.project_id && finding.project_id && String(finding.project_id) !== String(job.project_id)) {
     return {
       settled: false,
-      status: "fallback",
+      status: "blocked",
       outcome: "inconclusive",
       findingId,
       verifierJobId: null,
@@ -425,7 +438,7 @@ export async function executeDeterministicVerifyJob(
     const rejectedEval = evaluateDeterministicOracle(extracted.rawSpec, { attack: null, control: null }, policy);
     return {
       settled: false,
-      status: "fallback",
+      status: rejectStatusForErrorCodes(validated.error_codes),
       outcome: "inconclusive",
       findingId,
       verifierJobId: null,
@@ -498,7 +511,7 @@ export async function executeDeterministicVerifyJob(
   ) {
     return {
       settled: false,
-      status: "fallback",
+      status: rejectStatusForErrorCodes(verified.evaluation.error_codes),
       outcome: verified.evaluation.outcome,
       findingId,
       verifierJobId,

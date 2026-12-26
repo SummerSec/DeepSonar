@@ -605,8 +605,9 @@ test("6 真实漏洞 + 4 诱饵事实矩阵：真实样本通过强证据门禁�
         persistAndFinalize: lc.persistAndFinalize,
       },
     );
+    const expectedStatus = tc.expectedCode === "authorization_not_verified" ? "blocked" : "fallback";
     assert.equal(res.settled, false, `${tc.name} 诱饵必须拒收`);
-    assert.equal(res.status, "fallback", `${tc.name} 必须回落`);
+    assert.equal(res.status, expectedStatus, `${tc.name} 状态不符合预期`);
     assert.equal(res.fact, null, `${tc.name} 绝不能产出 Fact`);
     assert.ok(res.error_codes.includes(tc.expectedCode as never), `${tc.name} 期望错误码 ${tc.expectedCode}，实际 ${res.error_codes.join(",")}`);
     assert.equal(lc.persistedCount, 0, `${tc.name} 绝不能落库`);
@@ -649,7 +650,7 @@ test("安全边界：replay_policy=never、effect_pending、source_job_id===orig
     );
     assert.equal(executorCalled, false, `${item.name} 绝不能触发托管执行器`);
     assert.equal(res.settled, false);
-    assert.equal(res.status, "fallback");
+    assert.equal(res.status, "blocked");
     assert.equal(res.outcome, "inconclusive");
     assert.ok(res.error_codes.includes(item.expectedCode as never));
   }
@@ -671,7 +672,7 @@ test("安全边界：replay_policy=never、effect_pending、source_job_id===orig
   assert.equal(selfVerifyRes.status, "fallback");
   assert.ok(selfVerifyRes.error_codes.includes("spec_invalid"));
 
-  // 跨项目 Finding 必须 fail closed
+  // 跨项目 Finding 必须 fail closed 且禁止回落到常规 LLM 沙箱
   const crossProjectRes = await executeDeterministicVerifyJob(
     makeJob({ payload_json: { deterministic_poc: makeBaseSpec({ kind: "differential_response", attack_must_contain: "MARKER_CROSS_PROJECT" }) } }),
     ATTEMPT_ID,
@@ -680,7 +681,7 @@ test("安全边界：replay_policy=never、effect_pending、source_job_id===orig
     },
   );
   assert.equal(crossProjectRes.settled, false);
-  assert.equal(crossProjectRes.status, "fallback");
+  assert.equal(crossProjectRes.status, "blocked");
   assert.ok(crossProjectRes.error_codes.includes("target_scope_out_of_bounds"));
 });
 
@@ -702,4 +703,9 @@ test("静态边界断言：dispatcher.ts 中确定性验证接线位于 taskCont
   assert.ok(wireIdx > imageGateIdx, "确定性验证接线必须位于 assertCurrentRuntimeImageKey 之后");
   assert.ok(wireIdx > egressGateIdx, "确定性验证接线必须位于 assertChromeRuntimeEgressAllowed 之后");
   assert.ok(wireIdx < beginProvisionIdx, "确定性验证接线必须位于 LLM 沙箱 provision 之前");
+  const blockedGuardIdx = source.indexOf('detVerify.status === "blocked"');
+  assert.ok(
+    blockedGuardIdx > wireIdx && blockedGuardIdx < beginProvisionIdx,
+    "dispatcher.ts 必须在 provision 前阻断 blocked 结果，严禁把被拒/不可重放任务回落给 LLM 沙箱",
+  );
 });
