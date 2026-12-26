@@ -1,4 +1,4 @@
-import { CanvasLifecycleRollup } from "@deepsonar/shared-types";
+import { CanvasLifecycleRollup, UnfinishedTaskDiagnosticKind } from "@deepsonar/shared-types";
 
 export const LatestFinishedJobSchema = {
   type: "object",
@@ -15,6 +15,56 @@ export const LatestFinishedJobSchema = {
     },
   },
 };
+
+export const UnfinishedTaskDiagnosticSchema = {
+  type: "object",
+  readOnly: true,
+  description: "任务级只读未收尾/中断诊断（#1822）；不构成自动重试或重放授权。",
+  required: [
+    "kind",
+    "last_progress_source",
+    "stop_reason",
+    "blocker",
+    "available_actions",
+    "owner",
+    "missing_evidence",
+    "created_vs_finished_diverged",
+    "last_terminal_job_id",
+    "last_terminal_job_status",
+    "last_created_job_id",
+    "last_created_job_status",
+    "read_only",
+    "authorizes_retry",
+  ],
+  properties: {
+    kind: { type: "string", enum: [...UnfinishedTaskDiagnosticKind.options] },
+    last_progress_source: { type: "string" },
+    stop_reason: { type: "string" },
+    blocker: { type: "string", nullable: true },
+    available_actions: { type: "array", items: { type: "string" } },
+    owner: { type: "string" },
+    missing_evidence: { type: "string", nullable: true },
+    created_vs_finished_diverged: { type: "boolean" },
+    last_terminal_job_id: { type: "string", format: "uuid", nullable: true },
+    last_terminal_job_status: { type: "string", nullable: true },
+    last_created_job_id: { type: "string", format: "uuid", nullable: true },
+    last_created_job_status: { type: "string", nullable: true },
+    read_only: { type: "boolean", enum: [true] },
+    authorizes_retry: { type: "boolean", enum: [false] },
+  },
+};
+
 export const CanvasDetailResponseSchema = {
-  type: "object", required: ["canvas"], properties: { canvas: LatestFinishedJobSchema },
+  type: "object",
+  required: ["canvas"],
+  properties: {
+    canvas: {
+      type: "object",
+      required: [...LatestFinishedJobSchema.required],
+      properties: {
+        ...LatestFinishedJobSchema.properties,
+        unfinished_diagnostic: UnfinishedTaskDiagnosticSchema,
+      },
+    },
+  },
 };

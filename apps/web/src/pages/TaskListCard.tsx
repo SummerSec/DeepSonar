@@ -86,6 +86,11 @@ export function TaskListCard({
       || canvas.last_job_status !== canvas.last_terminal_job_status
     ),
   );
+  const diagnostic = canvas.unfinished_diagnostic;
+  // 只要服务端给出了非 none 诊断或存在阻塞码（含 stalePhaseNote 兜底与归档未结清风险），就必须展示，不能被旧阶段标签或归档状态隐藏。
+  const showDiagnosticSummary = Boolean(
+    diagnostic && (diagnostic.kind !== "none" || Boolean(diagnostic.blocker)),
+  );
 
   return (
     <article
@@ -168,11 +173,19 @@ export function TaskListCard({
                 查看中断详情
               </Link>
             ) : isUnfinished ? (
-              showLastCreatedRun && canvas.last_job_status ? (
-                <span className="font-mono text-[9px] text-zinc-500">
-                  最后创建的运行 · {STATUS_LABEL[canvas.last_job_status] ?? canvas.last_job_status}
-                </span>
-              ) : null
+              <>
+                {canvas.last_terminal_job_id && (
+                  <Link className="text-[12px] text-[var(--accent)] hover:underline"
+                    to={`/projects/${projectId}/tasks/${canvas.id}?job=${encodeURIComponent(canvas.last_terminal_job_id)}`}>
+                    查看运行详情
+                  </Link>
+                )}
+                {showLastCreatedRun && canvas.last_job_status && (
+                  <span className="font-mono text-[9px] text-zinc-500">
+                    最后创建的运行 · {STATUS_LABEL[canvas.last_job_status] ?? canvas.last_job_status}
+                  </span>
+                )}
+              </>
             ) : canvas.last_job_status && (
               <span className="font-mono text-[9px] text-zinc-500">
                 最近运行 · {STATUS_LABEL[canvas.last_job_status] ?? canvas.last_job_status}
@@ -180,6 +193,16 @@ export function TaskListCard({
             )}
           </div>
         </div>
+
+        {showDiagnosticSummary && diagnostic && (
+          <div aria-label="只读未收尾诊断" className="border-t border-[var(--line)] pt-2 text-[11px] leading-4 text-[var(--muted)]">
+            <p className="text-[var(--text)]">{diagnostic.stop_reason}</p>
+            <p className="mt-0.5">
+              责任方：{diagnostic.owner}
+              {diagnostic.missing_evidence ? ` · 缺失证据：${diagnostic.missing_evidence}` : ""}
+            </p>
+          </div>
+        )}
 
         <div className="grid grid-cols-3 gap-1.5">
           <Metric label="运行" value={canvas.job_count} />

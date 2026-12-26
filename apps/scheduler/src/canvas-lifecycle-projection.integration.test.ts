@@ -100,6 +100,125 @@ if (!testDatabaseUrl) {
         assert.equal((await read(listPath))[0].report_status, "succeeded");
         await sql`DELETE FROM canvas_nodes WHERE id = ${node.id}`;
       });
+      await t.test("#1822 未收尾任务只读诊断覆盖反序、异常态、暂停、等待人工、未结清外部效果与补报告收口", async (t) => {
+        t.after(async () => {
+          await sql`DELETE FROM job_usage_ledger WHERE job_id IN (SELECT id FROM jobs WHERE canvas_id = ${canvasId})`;
+          await sql`DELETE FROM job_tokens WHERE job_id IN (SELECT id FROM jobs WHERE canvas_id = ${canvasId})`;
+          await sql`DELETE FROM job_attempt_effects WHERE job_id IN (SELECT id FROM jobs WHERE canvas_id = ${canvasId})`;
+          await sql`DELETE FROM job_attempts WHERE job_id IN (SELECT id FROM jobs WHERE canvas_id = ${canvasId})`;
+          await sql`DELETE FROM canvas_nodes WHERE canvas_id = ${canvasId}`;
+          await sql`DELETE FROM jobs WHERE canvas_id = ${canvasId}`;
+          await sql`UPDATE canvases SET status = 'active', archived_at = NULL, target_json = ${sql.json({})} WHERE id = ${canvasId}`;
+        });
+        const listOne = async () => (await read(`/projects/${projectId}/canvases?status=all`))[0];
+        const detailOne = async () => (await read(`/canvases/${canvasId}`)).canvas;
+        const assertNoInternalFields = (row: Record<string, any>) => {
+          assert.equal(Object.hasOwn(row, "waiting_human_count"), false, "对外响应不得透传内部字段 waiting_human_count");
+          assert.equal(Object.hasOwn(row, "has_unsettled_effect"), false, "对外响应不得透传内部字段 has_unsettled_effect");
+        };
+
+        // A 先创建后结束成功，B 后创建先结束失败，无完成记录/报告
+        const jobA = randomUUID();
+        const jobB = randomUUID();
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, created_at, started_at, finished_at)
+          VALUES
+            (${jobA}, ${projectId}, ${canvasId}, 'audit', 'succeeded', '{}', '2026-08-06 01:00Z', '2026-08-06 01:00Z', '2026-08-06 01:10Z'),
+            (${jobB}, ${projectId}, ${canvasId}, 'audit', 'failed', '{}', '2026-08-06 01:02Z', '2026-08-06 01:02Z', '2026-08-06 01:05Z')`;
+        for (const row of [await listOne(), await detailOne()]) {
+          assertNoInternalFields(row);
+          const d = row.unfinished_diagnostic;
+          assert.equal(d.kind, "succeeded_unreported");
+          assert.equal(d.created_vs_finished_diverged, true);
+          assert.equal(d.last_terminal_job_id, jobA);
+          assert.equal(d.last_terminal_job_status, "succeeded");
+          assert.equal(d.last_created_job_id, jobB);
+          assert.equal(d.last_created_job_status, "failed");
+          assert.equal(d.read_only, true);
+          assert.equal(d.authorizes_retry, false);
+        }
+
+        // 未结清外部效果优先
+        const [attempt] = await sql`INSERT INTO job_attempts (job_id, attempt_no, status, phase, finished_at)
+          VALUES (${jobA}, 1, 'succeeded', 'terminal', '2026-08-06 01:10Z') RETURNING id`;
+        await sql`INSERT INTO job_attempt_effects (attempt_id, job_id, effect_id, effect_kind, status, replay_policy)
+          VALUES (${attempt.id}, ${jobA}, 'eff-1', 'sandbox_command', 'effect_pending', 'never')`;
+        assert.equal((await listOne()).unfinished_diagnostic.kind, "unsettled_effect");
+        await sql`DELETE FROM job_attempt_effects WHERE attempt_id = ${attempt.id}`;
+
+        // 失败 / 失联 / 超时 / 取消
+        for (const [st, expectedKind] of [
+          ["failed", "interrupted"],
+          ["orphan", "interrupted"],
+          ["timeout", "interrupted"],
+          ["cancelled", "cancelled_unreported"],
+        ] as const) {
+          await sql`UPDATE jobs SET status = ${st} WHERE id = ${jobA}`;
+          const d = (await listOne()).unfinished_diagnostic;
+          assert.equal(d.kind, expectedKind);
+          assert.equal(d.authorizes_retry, false);
+        }
+
+        // 暂停门禁
+        await sql`UPDATE canvases SET target_json = ${sql.json({ execution_control: { paused: true } })} WHERE id = ${canvasId}`;
+        assert.equal((await listOne()).unfinished_diagnostic.kind, "paused");
+        await sql`UPDATE canvases SET target_json = ${sql.json({})} WHERE id = ${canvasId}`;
+
+        // 等待人工
+        const jobC = randomUUID();
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, created_at, started_at)
+          VALUES (${jobC}, ${projectId}, ${canvasId}, 'audit', 'waiting_human', '{}', '2026-08-06 01:12Z', '2026-08-06 01:12Z')`;
+        assert.equal((await listOne()).unfinished_diagnostic.kind, "waiting_human");
+        await sql`DELETE FROM jobs WHERE id = ${jobC}`;
+
+        // active_count=0 + 最后运行终止 + 报告标签仍 generating：列表与详情均不得声称仍在执行或无需处理
+        await sql`INSERT INTO canvas_nodes (canvas_id, node_type, title, status, body_json)
+          VALUES (${canvasId}, 'report', '陈旧生成中标签', 'generating', '{}')`;
+        await sql`UPDATE jobs SET status = 'failed' WHERE id = ${jobA}`;
+        for (const row of [await listOne(), await detailOne()]) {
+          const d = row.unfinished_diagnostic;
+          assert.equal(d.kind, "interrupted");
+          assert.notEqual(d.owner, "无需处理");
+          assert.doesNotMatch(d.stop_reason, /正在生成报告/);
+          assert.match(d.missing_evidence ?? "", /不能证明报告仍在生成/);
+        }
+
+        // 恢复为成功并补入有效报告 -> 收口为 none
+        await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${jobA}`;
+        await sql`DELETE FROM canvas_nodes WHERE canvas_id = ${canvasId} AND node_type = 'report'`;
+        assert.equal((await listOne()).unfinished_diagnostic.kind, "succeeded_unreported");
+        // 仅含待核实网关用量时：列表与详情一致剔除内部字段，不宣称账目已结清
+        const [usageToken] = await sql`INSERT INTO job_tokens(job_id,project_id,token_prefix,token_hash,max_requests,expires_at,status)
+          VALUES(${jobA},${projectId},${"fixture-" + randomUUID()},${"hash-" + randomUUID()},10,now()+interval '1 hour','revoked') RETURNING id`;
+        const usageEffectId = "gateway_model_request:1";
+        await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status,
+            resource_identity_json,intent_json,settlement_json)
+          VALUES(${attempt.id},${jobA},${usageEffectId},'gateway_model_request','unknown',
+            ${sql.json({ job_token_id: String(usageToken.id), request_no: 1 })},${sql.json({ workload: "main" })},
+            ${sql.json({ result: "unknown_effect" })})`;
+        await sql`INSERT INTO job_usage_ledger(job_id,project_id,attempt_id,job_token_id,effect_id,request_no,
+            provider,settlement_status,source,workload)
+          VALUES(${jobA},${projectId},${attempt.id},${usageToken.id},${usageEffectId},1,
+            'openai','unknown','gateway_error','main')`;
+        for (const row of [await listOne(), await detailOne()]) {
+          assertNoInternalFields(row);
+          assert.equal(row.unfinished_diagnostic.kind, "succeeded_unreported");
+          assert.equal(row.unfinished_diagnostic.authorizes_retry, false);
+          assert.doesNotMatch(row.unfinished_diagnostic.stop_reason, /(?<!不代表)所有账目已结清/);
+        }
+        await sql`UPDATE canvases SET status = 'archived', archived_at = now() WHERE id = ${canvasId}`;
+        for (const row of [await listOne(), await detailOne()]) {
+          assertNoInternalFields(row);
+          assert.equal(row.unfinished_diagnostic.kind, "none");
+          assert.match(row.unfinished_diagnostic.stop_reason, /不代表所有账目已结清/);
+        }
+        await sql`UPDATE canvases SET status = 'active', archived_at = NULL WHERE id = ${canvasId}`;
+        await sql`DELETE FROM job_usage_ledger WHERE attempt_id = ${attempt.id}`;
+        await sql`DELETE FROM job_tokens WHERE id = ${usageToken.id}`;
+        await sql`DELETE FROM job_attempt_effects WHERE attempt_id = ${attempt.id}`;
+        await sql`INSERT INTO canvas_nodes (canvas_id, node_type, title, status, body_json)
+          VALUES (${canvasId}, 'report', '报告', 'succeeded', '{}')`;
+        assert.equal((await listOne()).unfinished_diagnostic.kind, "none");
+      });
       const [job] = await sql`
         INSERT INTO jobs (project_id, canvas_id, type, status, agent_snapshot_json, started_at)
         VALUES (${projectId}, ${canvasId}, 'audit', 'running', ${sql.json({})}, '2026-08-05T01:00:00.000Z')

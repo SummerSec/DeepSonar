@@ -556,6 +556,7 @@ export function TaskCanvasPage() {
     executionState: meta?.execution_state,
     executionActiveCount: meta?.execution_active_count,
     pendingCount: meta?.pending_count,
+    unfinishedDiagnostic: meta?.unfinished_diagnostic,
     nowMs: clock,
   });
   const lifecycleActive = taskLifecycle.isActive;
@@ -1533,7 +1534,7 @@ export function TaskCanvasPage() {
         />
       )}
       {!selectedFact && selectedFinding && <FindingDetailPanel findingId={selectedFinding} onClose={() => setQuery("finding", null)} />}
-      {!selectedFact && selectedJob && <JobDetailPanel jobId={selectedJob} targetNodeId={humanMessageTargetNodeForJobId(selectedJob, nodes, jobs)?.id ?? null} onClose={() => setQuery("job", null)} onSendMessage={() => openHumanReply(humanMessageTargetNodeForJobId(selectedJob, nodes, jobs))} onMessageSent={() => flash("消息已写入投递账本")} />}
+      {!selectedFact && selectedJob && <JobDetailPanel jobId={selectedJob} taskCompletionMissing={taskLifecycle.status === "unfinished"} targetNodeId={humanMessageTargetNodeForJobId(selectedJob, nodes, jobs)?.id ?? null} onClose={() => setQuery("job", null)} onSendMessage={() => openHumanReply(humanMessageTargetNodeForJobId(selectedJob, nodes, jobs))} onMessageSent={() => flash("消息已写入投递账本")} />}
       {composerOpen && composerCanvasId === canvasId && (
         <HumanMessageComposer
           key={`${canvasId}:${composerNode?.id ?? "unresolved"}`}

@@ -1,0 +1,301 @@
+/**
+ * 任务级只读未收尾/中断诊断（#1822）。
+ *
+ * 严格遵循以下不变量：
+ * 1. 纯只读派生，不写入数据库，不触发任何重试、派发、会话恢复或外部请求；
+ * 2. 清晰区分按结束时间选取的 `last_terminal_job_*` 与按创建时间选取的 `last_job_*`；
+ * 3. 错误字符串与历史成功记录均绝不构成自动重试或重放授权。
+ */
+import type { UnfinishedTaskDiagnostic } from "@deepsonar/shared-types";
+
+export interface UnfinishedTaskDiagnosticInput {
+  status?: string | null;
+  execution_state?: string | null;
+  execution_active_count?: number | null;
+  active_count?: number | null;
+  job_count?: number | null;
+  started_at?: string | Date | null;
+  ended_at?: string | Date | null;
+  root_status?: string | null;
+  report_status?: string | null;
+  last_terminal_job_id?: string | null;
+  last_terminal_job_status?: string | null;
+  last_job_id?: string | null;
+  last_job_status?: string | null;
+  waiting_human_count?: number | null;
+  has_unsettled_effect?: boolean | null;
+}
+
+const JOB_STATUS_ZH: Record<string, string> = {
+  pending: "排队中",
+  claimed: "已领取",
+  provisioning: "准备中",
+  running: "运行中",
+  waiting_human: "等待人工",
+  succeeded: "成功",
+  failed: "失败",
+  timeout: "超时",
+  cancelled: "已取消",
+  orphan: "失联",
+};
+
+function norm(value: string | null | undefined): string {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+function isSuccess(value: string): boolean {
+  return ["succeeded", "success", "completed", "complete"].includes(value);
+}
+
+function isReportPhase(value: string): boolean {
+  return ["reporting", "pending", "generating"].includes(value);
+}
+
+function count(value: number | null | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+}
+
+function formatStatus(value: string | null | undefined): string {
+  const key = norm(value);
+  return JOB_STATUS_ZH[key] ?? (key || "未知");
+}
+
+function buildProgressSource(input: {
+  lastTerminalJobId: string | null;
+  lastTerminalJobStatus: string | null;
+  lastCreatedJobId: string | null;
+  lastCreatedJobStatus: string | null;
+  diverged: boolean;
+  jobCount: number;
+}): string {
+  if (input.lastTerminalJobId) {
+    const base = `最后结束的运行（${input.lastTerminalJobId.slice(0, 8)}）状态为「${formatStatus(input.lastTerminalJobStatus)}」`;
+    if (input.diverged && input.lastCreatedJobId) {
+      return `${base}；另有一项最后创建的运行（${input.lastCreatedJobId.slice(0, 8)}）状态为「${formatStatus(input.lastCreatedJobStatus)}」，两者顺序不同`;
+    }
+    return base;
+  }
+  if (input.lastCreatedJobId) {
+    return `尚无已结束运行；最后创建的运行（${input.lastCreatedJobId.slice(0, 8)}）状态为「${formatStatus(input.lastCreatedJobStatus)}」`;
+  }
+  return input.jobCount > 0 ? "存在运行记录，但缺少可用的运行编号" : "尚无运行记录";
+}
+
+export function deriveUnfinishedTaskDiagnostic(
+  input: UnfinishedTaskDiagnosticInput,
+): UnfinishedTaskDiagnostic {
+  const canvasStatus = norm(input.status);
+  const executionState = norm(input.execution_state);
+  const activeCount = count(input.active_count);
+  const executionActiveCount = count(input.execution_active_count);
+  const jobCount = count(input.job_count);
+  const waitingHumanCount = count(input.waiting_human_count);
+  const hasStarted = Boolean(input.started_at);
+  const hasEnded = Boolean(input.ended_at);
+  const rootStatus = norm(input.root_status);
+  const reportStatus = norm(input.report_status);
+  const lastTerminalJobId = input.last_terminal_job_id ? String(input.last_terminal_job_id) : null;
+  const lastTerminalJobStatus = input.last_terminal_job_status ? norm(input.last_terminal_job_status) : null;
+  const lastCreatedJobId = input.last_job_id ? String(input.last_job_id) : null;
+  const lastCreatedJobStatus = input.last_job_status ? norm(input.last_job_status) : null;
+  const diverged = Boolean(lastTerminalJobId && lastCreatedJobId && lastTerminalJobId !== lastCreatedJobId);
+
+  const base = {
+    created_vs_finished_diverged: diverged,
+    last_terminal_job_id: lastTerminalJobId,
+    last_terminal_job_status: lastTerminalJobStatus,
+    last_created_job_id: lastCreatedJobId,
+    last_created_job_status: lastCreatedJobStatus,
+    last_progress_source: buildProgressSource({
+      lastTerminalJobId,
+      lastTerminalJobStatus,
+      lastCreatedJobId,
+      lastCreatedJobStatus,
+      diverged,
+      jobCount,
+    }),
+    read_only: true as const,
+    authorizes_retry: false as const,
+  };
+
+  // 外部效果未知/待结算始终优先于归档与终态标签；归档不代表已结清，严禁自动重放。
+  // 注：has_unsettled_effect 仅覆盖非「待核实网关用量」类的 effect_pending/unknown 操作，false 不代表所有账目已结清。
+  if (input.has_unsettled_effect === true) {
+    return {
+      ...base,
+      kind: "unsettled_effect",
+      stop_reason:
+        canvasStatus === "archived"
+          ? "任务已归档，但仍存在尚未结清或结果未知的外部操作，必须保留原状态；归档不代表已结清。"
+          : "存在尚未结清或结果未知的外部操作，必须保留原状态。",
+      blocker: "EXTERNAL_EFFECT_UNSETTLED",
+      available_actions: ["核对外部操作执行回执", "查看运行详情"],
+      owner: "平台管理员",
+      missing_evidence: "缺少外部操作的最终结算回执或人工核对结论（待核实网关用量未计入此检查，不代表所有账目已结清）。",
+    };
+  }
+
+  if (canvasStatus === "archived") {
+    return {
+      ...base,
+      kind: "none",
+      stop_reason: "任务已归档，不再调度新的运行（未发现非用量类未结清外部操作，不代表所有账目已结清）。",
+      blocker: null,
+      available_actions: ["查看历史记录"],
+      owner: "无需处理",
+      missing_evidence: null,
+    };
+  }
+
+  if (waitingHumanCount > 0 || (activeCount > 0 && lastCreatedJobStatus === "waiting_human")) {
+    return {
+      ...base,
+      kind: "waiting_human",
+      stop_reason: "存在运行正在等待人工回复，任务尚未结束。",
+      blocker: "WAITING_HUMAN_RESPONSE",
+      available_actions: ["查看并回复人工请求", "查看运行详情"],
+      owner: "任务负责人",
+      missing_evidence: "缺少待处理人工问题的正式回复记录。",
+    };
+  }
+
+  if (executionState === "pausing" || executionState === "paused") {
+    return {
+      ...base,
+      kind: "paused",
+      stop_reason:
+        executionState === "pausing"
+          ? `已请求暂停，仍有 ${executionActiveCount} 个运行在安全收尾。`
+          : "任务执行门禁已暂停，不会领取新的运行。",
+      blocker: "TASK_EXECUTION_PAUSED",
+      available_actions: ["查看运行详情", "由操作员确认是否解除暂停"],
+      owner: "操作员",
+      missing_evidence: null,
+    };
+  }
+
+  if (activeCount > 0) {
+    return {
+      ...base,
+      kind: "none",
+      stop_reason: `当前仍有 ${activeCount} 个活动运行。`,
+      blocker: null,
+      available_actions: ["查看运行进度"],
+      owner: "无需处理",
+      missing_evidence: null,
+    };
+  }
+
+  const hasCompletion = hasJobsEndedWithCompletion(jobCount, hasStarted, hasEnded, rootStatus, reportStatus);
+  if (hasCompletion) {
+    return {
+      ...base,
+      kind: "none",
+      stop_reason: "已有实际执行且根节点或报告已成功收口。",
+      blocker: null,
+      available_actions: ["查看任务结果或报告"],
+      owner: "无需处理",
+      missing_evidence: null,
+    };
+  }
+
+  // active_count === 0 时，历史 reporting/pending/generating/analysis_complete 标签不能证明此刻仍在执行。
+  const stalePhaseNote =
+    rootStatus === "reporting" || isReportPhase(reportStatus) || rootStatus === "analysis_complete"
+      ? `历史标签仍记录为「${rootStatus === "reporting" || rootStatus === "analysis_complete" ? rootStatus : reportStatus}」，但当前无活动运行，不能证明报告仍在生成。`
+      : null;
+
+  if (jobCount > 0 && hasEnded && !hasStarted) {
+    return {
+      ...base,
+      kind: "never_started_failed",
+      stop_reason: "运行在真正进入执行前就已终态结束，不能视为任务完成。",
+      blocker: "NEVER_STARTED_TERMINAL",
+      available_actions: ["查看最后结束的运行详情", "核对授权、预算与环境准入"],
+      owner: "平台管理员",
+      missing_evidence: stalePhaseNote
+        ? `${stalePhaseNote}缺少实际进入运行（started_at）的执行证据。`
+        : "缺少实际进入运行（started_at）的执行证据。",
+    };
+  }
+
+  if (lastTerminalJobStatus === "failed" || lastTerminalJobStatus === "orphan" || lastTerminalJobStatus === "timeout") {
+    const label = formatStatus(lastTerminalJobStatus);
+    return {
+      ...base,
+      kind: "interrupted",
+      stop_reason: `最后结束的运行${label}，当前没有后续工作。错误文本本身不构成重试授权。`,
+      blocker:
+        lastTerminalJobStatus === "orphan"
+          ? "EXECUTION_ORPHANED"
+          : lastTerminalJobStatus === "timeout"
+            ? "EXECUTION_TIMEOUT"
+            : "EXECUTION_FAILED",
+      available_actions: ["查看中断运行详情", "核对执行回执、权限与预算后再决定是否人工恢复"],
+      owner: lastTerminalJobStatus === "orphan" ? "平台管理员" : "操作员",
+      missing_evidence: stalePhaseNote
+        ? `${stalePhaseNote}仅凭终态无法确认根因或恢复条件；须在运行详情中核对调度器状态、执行回执与权限预算。`
+        : "仅凭终态无法确认根因或恢复条件；须在运行详情中核对调度器状态、执行回执与权限预算。",
+    };
+  }
+
+  if (lastTerminalJobStatus === "cancelled") {
+    return {
+      ...base,
+      kind: "cancelled_unreported",
+      stop_reason: "最后结束的运行已取消，任务尚无完成记录或有效报告。已取消运行不得自动重放。",
+      blocker: "EXECUTION_CANCELLED",
+      available_actions: ["查看运行详情与取消事件"],
+      owner: "任务负责人",
+      missing_evidence: stalePhaseNote
+        ? `${stalePhaseNote}缺少取消后的任务处置决定、完成记录或有效报告。`
+        : "缺少取消后的任务处置决定、完成记录或有效报告。",
+    };
+  }
+
+  if (jobCount > 0 && hasStarted && hasEnded && lastTerminalJobStatus === "succeeded") {
+    return {
+      ...base,
+      kind: "succeeded_unreported",
+      stop_reason: "最后结束的运行成功，任务尚无完成记录或有效报告，不构成自动重试授权。",
+      blocker: "MISSING_COMPLETION_OR_REPORT",
+      available_actions: ["查看最后结束的运行详情", "核对任务总览与既有结果"],
+      owner: "任务负责人",
+      missing_evidence: stalePhaseNote
+        ? `${stalePhaseNote}缺少任务完成记录（root_status=succeeded）或有效报告（report_status=succeeded）。`
+        : "缺少任务完成记录（root_status=succeeded）或有效报告（report_status=succeeded）。",
+    };
+  }
+
+  if (stalePhaseNote) {
+    return {
+      ...base,
+      kind: "none",
+      stop_reason: "历史记录停留在报告/分析阶段，但当前无活动运行，无法确认报告是否仍在生成。",
+      blocker: "MISSING_COMPLETION_OR_REPORT",
+      available_actions: ["查看任务总览与历史运行记录"],
+      owner: "任务负责人",
+      missing_evidence: `${stalePhaseNote}缺少有效报告或任务完成记录。`,
+    };
+  }
+
+  return {
+    ...base,
+    kind: "none",
+    stop_reason: "还没有活动运行，也尚未进入完成或失败。",
+    blocker: null,
+    available_actions: ["查看任务总览"],
+    owner: "无需处理",
+    missing_evidence: null,
+  };
+}
+
+function hasJobsEndedWithCompletion(
+  jobCount: number,
+  hasStarted: boolean,
+  hasEnded: boolean,
+  rootStatus: string,
+  reportStatus: string,
+): boolean {
+  return jobCount > 0 && hasStarted && hasEnded && (isSuccess(rootStatus) || isSuccess(reportStatus));
+}

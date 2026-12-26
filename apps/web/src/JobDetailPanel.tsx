@@ -163,7 +163,7 @@ function ExecutionLedgerView({ detail, canAdminSettle = false, onSettled }: {
   );
 }
 
-export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, onSendMessage, onMessageSent }: { jobId: string; onClose: () => void; messages?: readonly CanvasHumanMessage[]; targetNodeId?: string | null; onSendMessage?: () => void; onMessageSent?: (message: CanvasHumanMessage) => void }) {
+export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, onSendMessage, onMessageSent, taskCompletionMissing = false }: { jobId: string; onClose: () => void; messages?: readonly CanvasHumanMessage[]; targetNodeId?: string | null; onSendMessage?: () => void; onMessageSent?: (message: CanvasHumanMessage) => void; taskCompletionMissing?: boolean }) {
   const [localMessages, setLocalMessages] = useState<CanvasHumanMessage[]>([]);
   const confirm = useConfirmDialog();
   const [detail, setDetail] = useState<JobDetail | null>(null);
@@ -763,7 +763,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
           {detail && tab === "result" && (
             <div className="min-h-full min-w-0 space-y-4 p-4">
               {!error && detail.job.id === jobId && <JobRecoverySummary detail={detail}
-                events={jobEvents.length ? jobEvents : detail.events} allowJobRetry={allowJobRetry} />}
+                events={jobEvents.length ? jobEvents : detail.events} allowJobRetry={allowJobRetry} taskCompletionMissing={taskCompletionMissing} />}
               {(jobProjection.actions.length > 0 || jobProjection.repair || detail.job.error || detail.gateway_stream_diagnostic) && (
                 <div className="space-y-2">
                   {jobProjection.actions.length > 0 && <details>
