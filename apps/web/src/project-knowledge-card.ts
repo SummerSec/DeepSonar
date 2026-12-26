@@ -34,14 +34,16 @@ export const KNOWLEDGE_STATUS_OPTIONS: ReadonlyArray<{ value: string; label: str
   { value: "revoked", label: "已撤销" },
 ];
 
+export { DEFAULT_KNOWLEDGE_LIST_ORDER, DEFAULT_KNOWLEDGE_LIST_SORT } from "./ProjectKnowledgeApi";
+
 export const KNOWLEDGE_SORT_OPTIONS: ReadonlyArray<{ value: KnowledgeListSort; label: string }> = [
+  { value: "helpful", label: "Agent 有用" },
   { value: "updated", label: "更新时间" },
   { value: "human_up", label: "人工点赞" },
   { value: "human_down", label: "人工点踩" },
   { value: "adoptions", label: "确认采纳" },
   { value: "hits", label: "搜索命中" },
   { value: "reads", label: "读取次数" },
-  { value: "helpful", label: "Agent 有用" },
   { value: "inapplicable", label: "不适用" },
   { value: "failure", label: "无用负评" },
   { value: "unrated", label: "未评价" },

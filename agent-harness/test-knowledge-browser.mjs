@@ -274,7 +274,7 @@ function startServer() {
         const kind = (url.searchParams.get("kind") ?? "").trim();
         const status = (url.searchParams.get("status") ?? "").trim();
         const query = (url.searchParams.get("query") ?? "").trim();
-        const sort = (url.searchParams.get("sort") ?? "updated").trim();
+        const sort = (url.searchParams.get("sort") ?? "helpful").trim();
         const order = (url.searchParams.get("order") ?? "desc").trim();
         const offset = Number(url.searchParams.get("offset") ?? 0);
         const limit = Number(url.searchParams.get("limit") ?? 20);
@@ -459,7 +459,7 @@ function startServer() {
           const query = (url.searchParams.get("query") ?? "").trim();
           const kind = (url.searchParams.get("kind") ?? "").trim();
           const status = (url.searchParams.get("status") ?? "").trim();
-          const sort = (url.searchParams.get("sort") ?? "updated").trim();
+          const sort = (url.searchParams.get("sort") ?? "helpful").trim();
           const order = (url.searchParams.get("order") ?? "desc").trim();
           const filtered = sortKnowledgeList(projectItems.filter((entry) => {
             if (kind && entry.kind !== kind) return false;
@@ -876,8 +876,30 @@ async function run() {
     assert.ok(items.some((entry) => entry.project_id === PROJECT_B_ID && entry.title === "全局视角新建项目B知识"), "全局视角新建必须按所选归属项目写入项目 B");
     console.log("[knowledge-browser] 场景 7 通过：全局视角跨项目检索、滚动焦点恢复、就地新建/修订/撤销全部通过");
 
-    // 场景 8：项目视角切换「排序方式」为「人工点赞」→ 降序置顶条目 5，切换升序后低赞条目排前，并在详情页完成人工点赞、写评语与撤回。
+    // 场景 8：项目视角默认按「Agent 有用 · 降序」置顶条目 5，切换「更新时间」置顶最新创建的「任务页新建知识」，再切换「人工点赞」升/降序并在详情页完成人工点赞、写评语与撤回。
     await openUrl(cdp, projectUrl, 1280, "[aria-label='知识目录'] button", "项目知识排序与人工点赞视图");
+    const defaultSortSnap = await cdp.evaluate(`(() => ({
+      firstTitle: document.querySelector("[aria-label='知识目录'] button strong")?.textContent ?? "",
+      pillText: document.querySelector(".kb-sort-pill-btn")?.textContent ?? "",
+      search: window.location.search,
+    }))()`);
+    assert.equal(defaultSortSnap.firstTitle, "条目 5", "默认按 Agent 有用降序后条目 5 必须排在目录首位");
+    assert.match(String(defaultSortSnap.pillText), /按Agent 有用 · 降序/u, "默认排序 pill 必须显示「按Agent 有用 · 降序」");
+    assert.doesNotMatch(String(defaultSortSnap.search), /sort=/u, "默认排序不得向 URL 写入 sort 参数");
+
+    await cdp.evaluate(`(() => { document.querySelector("[aria-label='排序方式']")?.click(); })()`);
+    await sleep(250);
+    await cdp.evaluate(`(() => {
+      [...document.querySelectorAll("[role='listbox'] [role='option']")].find((el) => (el.textContent || "").includes("更新时间"))?.click();
+    })()`);
+    await sleep(400);
+    const updatedSortSnap = await cdp.evaluate(`(() => ({
+      firstTitle: document.querySelector("[aria-label='知识目录'] button strong")?.textContent ?? "",
+      search: window.location.search,
+    }))()`);
+    assert.equal(updatedSortSnap.firstTitle, "任务页新建知识", "切换更新时间后最新创建的条目必须排在首位");
+    assert.match(String(updatedSortSnap.search), /sort=updated/u, "显式切换更新时间必须持久化 sort=updated");
+
     await cdp.evaluate(`(() => { document.querySelector("[aria-label='排序方式']")?.click(); })()`);
     await sleep(250);
     await cdp.evaluate(`(() => {

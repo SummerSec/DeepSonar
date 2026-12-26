@@ -564,15 +564,32 @@ test("knowledge workbench supports all-condition asc/desc sort and human upvote/
     });
     await flush();
 
-    // 默认按更新时间降序，目录呈现关键词标签、淘汰提醒与人工点赞计数。
+    // 默认按「Agent 有用」降序，未激活筛选时不显示「清空筛选」，目录呈现关键词标签、淘汰提醒与人工点赞计数。
     const rowTitles = () => [...doc.querySelectorAll("[aria-label='知识目录'] button strong")].map((el) => el.textContent);
-    assert.deepEqual(rowTitles(), ["最新低赞条目", "高赞鉴权排查手册"]);
+    assert.deepEqual(requestedSorts.at(-1), { sort: "helpful", order: "desc" });
+    assert.deepEqual(rowTitles(), ["高赞鉴权排查手册", "最新低赞条目"]);
+    assert.equal(
+      [...doc.querySelectorAll("button")].find((btn) => (btn.textContent ?? "").trim() === "清空筛选"),
+      undefined,
+      "默认排序下不得显示清空筛选",
+    );
     assert.match(doc.body.textContent ?? "", /sw:nginx:1\.25/u);
     assert.match(doc.body.textContent ?? "", /淘汰提醒/u);
 
-    // 切换排序为「人工点赞」：默认降序置顶高赞条目。
+    // 切换排序为「更新时间」：降序置顶最新低赞条目。
     const sortTrigger = doc.querySelector<HTMLButtonElement>("[aria-label='排序方式']")!;
     assert.ok(sortTrigger, "排序选择器必须渲染");
+    await act(async () => { sortTrigger.click(); });
+    await flush();
+    const updatedOption = [...doc.querySelectorAll<HTMLButtonElement>("[role='listbox'] [role='option']")]
+      .find((btn) => (btn.textContent ?? "").includes("更新时间"));
+    assert.ok(updatedOption, "排序菜单必须包含「更新时间」选项");
+    await act(async () => { updatedOption!.click(); });
+    await flush();
+    assert.deepEqual(requestedSorts.at(-1), { sort: "updated", order: "desc" });
+    assert.deepEqual(rowTitles(), ["最新低赞条目", "高赞鉴权排查手册"]);
+
+    // 切换排序为「人工点赞」：默认降序置顶高赞条目。
     await act(async () => { sortTrigger.click(); });
     await flush();
     const humanUpOption = [...doc.querySelectorAll<HTMLButtonElement>("[role='listbox'] [role='option']")]
@@ -625,14 +642,14 @@ test("knowledge workbench supports all-condition asc/desc sort and human upvote/
     assert.equal(topHumanSummary.my_vote, null);
     assert.equal(topHumanSummary.up, 2);
 
-    // 点击「清空筛选」恢复默认「更新时间 + 降序」。
+    // 点击「清空筛选」恢复默认「Agent 有用 + 降序」。
     const clearBtn = [...doc.querySelectorAll("button")].find((btn) => (btn.textContent ?? "").trim() === "清空筛选");
     assert.ok(clearBtn, "非默认排序激活时必须显示清空筛选");
     await act(async () => { clearBtn!.click(); });
     await flush();
-    assert.equal(requestedSorts.at(-1)?.sort, "updated");
+    assert.equal(requestedSorts.at(-1)?.sort, "helpful");
     assert.equal(requestedSorts.at(-1)?.order, "desc");
-    assert.deepEqual(rowTitles(), ["最新低赞条目", "高赞鉴权排查手册"]);
+    assert.deepEqual(rowTitles(), ["高赞鉴权排查手册", "最新低赞条目"]);
   } finally {
     Object.assign(api, origApi);
     Object.assign(projectKnowledgeApi, origKnowledge);
