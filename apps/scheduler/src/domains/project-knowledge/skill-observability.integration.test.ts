@@ -1,0 +1,162 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test from "node:test";
+import Fastify from "fastify";
+import type { Actor } from "../../auth.js";
+import { readAuthorizedJobSkillObservability, readJobSkillObservability, registerSkillObservabilityRoutes } from "./skill-observability.js";
+import { seedKnowledgeJob, withKnowledgeDatabase } from "./test-support.js";
+
+if (!process.env.TEST_DATABASE_URL) {
+  throw new Error("TEST_DATABASE_URL is required for skill observability integration");
+}
+
+const HASH = "a".repeat(64);
+
+test("GET /projects/:id/skill-observability separates catalog scopes, denominators, memory vs business skill and enforces scope", async () => {
+  await withKnowledgeDatabase(async (db) => {
+    const tools = ["search_skills", "list_available_skills", "pull_skill"];
+    const pulled = await seedKnowledgeJob(db, undefined, tools);
+    const noMatch = await seedKnowledgeJob(db, pulled.projectId, tools);
+    const unauth = await seedKnowledgeJob(db, pulled.projectId, []);
+    const foreign = await seedKnowledgeJob(db, undefined, tools);
+    const secondAttempt = randomUUID();
+
+    // 遵循 job_attempts_one_active_idx：先结束首次 attempt，再插入第二次活跃 attempt。
+    await db`UPDATE job_attempts SET status = 'failed', phase = 'terminal', finished_at = now()
+      WHERE id = ${pulled.attemptId}`;
+    await db`INSERT INTO job_attempts(id, job_id, attempt_no, phase, session_id)
+      VALUES(${secondAttempt}, ${pulled.jobId}, 2, 'agent.ready', ${`session-2-${pulled.jobId}`})`;
+
+    const frozenCatalog = {
+      platform_tools: tools,
+      job_skill_catalog: {
+        catalog_hash: "cat-v1",
+        sources: [{ source_id: "src-1", module_count: 2, source_synced_at: "2026-12-25T00:00:00.000Z" }],
+      },
+      project_knowledge_catalog: { entries: [] },
+    };
+
+    await db`UPDATE jobs SET transcript_uri = 'evidence://pulled', agent_snapshot_json = ${db.json(frozenCatalog as never)} WHERE id = ${pulled.jobId}`;
+    await db`UPDATE jobs SET transcript_uri = NULL, agent_snapshot_json = ${db.json({
+      ...frozenCatalog,
+      job_skill_catalog: { ...frozenCatalog.job_skill_catalog, catalog_hash: "cat-v2" },
+    } as never)} WHERE id = ${noMatch.jobId}`;
+    await db`UPDATE jobs SET type = 'report', transcript_uri = 'evidence://unauth', agent_snapshot_json = ${db.json({ platform_tools: [] } as never)} WHERE id = ${unauth.jobId}`;
+
+    // 插入一个已启用、可信且包含 2 个模块的外部 Skill 源（全局项目 Skill 为 0）。
+    await db`INSERT INTO skill_sources(id, name, repo_url, branch, catalog_json, trust_status, enabled)
+      VALUES(${randomUUID()}, ${`obs-src-${randomUUID()}`}, 'https://127.0.0.1/repo.git', 'main',
+        ${db.json([{ id: "m1" }, { id: "m2" }] as never)}, 'trusted', true)`;
+
+    // 写入 1 条 Memory 使用记录 + 同一业务 Skill 在两次 attempt 的记录（无请求级审计，仅测跨执行去重）。
+    await db`INSERT INTO project_knowledge_usages(project_id, job_id, attempt_id, selector, content_sha256, feedback_json)
+      VALUES
+        (${pulled.projectId}, ${pulled.jobId}, ${pulled.attemptId}, 'project-memory:auth', ${HASH}, NULL),
+        (${pulled.projectId}, ${pulled.jobId}, ${pulled.attemptId}, 'official:sqli', ${HASH}, NULL),
+        (${pulled.projectId}, ${pulled.jobId}, ${secondAttempt}, 'official:sqli', ${HASH}, ${db.json({ outcome: "success", adopted: true } as never)})`;
+
+    // 仅给 noMatch 写入 query_no_match 审计证据；给 pulled 写入内置说明读取 3 次。
+    await db`INSERT INTO audit_logs(actor_type, actor_id, action, project_id, resource_type, resource_id, result, after_json)
+      VALUES
+        ('system', 'scheduler', 'project_knowledge.skill_query_no_match', ${pulled.projectId}, 'job', ${noMatch.jobId}, 'ok', '{}'::jsonb),
+        ('system', 'scheduler', 'project_knowledge.builtin_instruction_read', ${pulled.projectId}, 'job', ${pulled.jobId}, 'ok', '{"request_count": 3}'::jsonb),
+        ('system', 'scheduler', 'project_knowledge.skill_pull_denied', ${foreign.projectId}, 'job', ${foreign.jobId}, 'denied', '{}'::jsonb)`;
+
+    let actor: Actor | undefined = {
+      type: "api_token",
+      id: "obs-reader",
+      name: "obs-reader",
+      projectId: pulled.projectId,
+      scopes: ["projects:read"],
+    };
+    const app = Fastify();
+    app.addHook("onRequest", async (req) => {
+      req.actor = actor;
+    });
+    registerSkillObservabilityRoutes(app, { db: db as never });
+
+    try {
+      const res = await app.inject({ method: "GET", url: `/projects/${pulled.projectId}/skill-observability` });
+      assert.equal(res.statusCode, 200, res.body);
+      const body = res.json();
+      assert.equal(body.catalog_scope.project_skill_count, 0);
+      assert.equal(body.catalog_scope.external_source_count, 1);
+      assert.equal(body.catalog_scope.external_module_count, 2);
+      assert.equal(body.catalog_scope.live_readable, true);
+      assert.equal(body.catalog_scope.global_catalog_empty, false);
+      assert.equal(body.job_counts.total_jobs, 3);
+      assert.equal(body.job_counts.authorized_jobs, 2);
+      assert.equal(body.job_counts.observed_group_jobs, 2);
+      assert.equal(body.job_counts.business_skill_pulled_jobs, 1);
+      assert.equal(body.job_counts.archive_covered_jobs, 2);
+      assert.equal(body.job_counts.archive_missing_jobs, 1);
+      assert.equal(body.usage_counts.business_skill_dedup_records, 2);
+      assert.equal(body.usage_counts.business_skill_request_count, null);
+      assert.equal(body.usage_counts.business_skill_request_count_status, "unknown");
+      assert.equal(body.usage_counts.project_memory_records, 1);
+      assert.equal(body.usage_counts.builtin_instruction_reads, 3);
+      assert.equal(body.usage_counts.business_skill_feedback_recorded, 1);
+      assert.equal(body.usage_counts.business_skill_feedback_unknown, 1);
+      assert.equal(body.usage_counts.business_skill_adopted_confirmed, 1);
+      assert.equal(body.stage_breakdown.query_no_match_jobs, 1);
+      assert.equal(body.stage_breakdown.pull_denied_jobs, "unknown");
+      assert.equal(body.stage_breakdown.evidence_insufficient_jobs, 0);
+
+      // 按 version 与 job_type 筛选
+      const filteredRes = await app.inject({
+        method: "GET",
+        url: `/projects/${pulled.projectId}/skill-observability?version=cat-v2&job_type=explore`,
+      });
+      assert.equal(filteredRes.statusCode, 200);
+      assert.equal(filteredRes.json().job_counts.total_jobs, 1);
+      assert.equal(filteredRes.json().job_counts.archive_missing_jobs, 1);
+
+      // 单 Job 摘要验证
+      const pulledSummary = await readJobSkillObservability(
+        db as never,
+        { id: pulled.jobId, type: "explore", transcript_uri: "evidence://pulled", agent_snapshot_json: frozenCatalog },
+        pulled.projectId,
+      );
+      assert.equal(pulledSummary.pull_status, "server_returned");
+      assert.equal(pulledSummary.business_skill_dedup_records, 2);
+      assert.equal(pulledSummary.project_memory_records, 1);
+      assert.equal(pulledSummary.adoption_label, "已确认采用");
+
+      const noMatchSummary = await readJobSkillObservability(
+        db as never,
+        { id: noMatch.jobId, type: "explore", transcript_uri: null, agent_snapshot_json: frozenCatalog },
+        pulled.projectId,
+      );
+      assert.equal(noMatchSummary.query_status, "no_match");
+      assert.equal(noMatchSummary.evidence_label, "查询无匹配");
+      assert.equal(noMatchSummary.archive_present, false);
+
+      // 仅 tasks:read（无 projects:read）时隐藏项目级观测摘要且不泄露项目目录状态。
+      const tasksOnlyActor: Actor = {
+        type: "api_token",
+        id: "tasks-only",
+        name: "tasks-only",
+        projectId: pulled.projectId,
+        scopes: ["tasks:read"],
+      };
+      assert.equal(
+        await readAuthorizedJobSkillObservability(
+          db as never,
+          tasksOnlyActor,
+          { id: pulled.jobId, type: "explore", transcript_uri: "evidence://pulled", agent_snapshot_json: frozenCatalog },
+          pulled.projectId,
+        ),
+        undefined,
+      );
+
+      // 跨项目隔离与权限撤销
+      assert.equal((await app.inject({ method: "GET", url: `/projects/${foreign.projectId}/skill-observability` })).statusCode, 403);
+      actor = { ...actor!, scopes: ["projects:write"] };
+      assert.equal((await app.inject({ method: "GET", url: `/projects/${pulled.projectId}/skill-observability` })).statusCode, 403);
+      actor = { type: "api_token", id: "global", name: "global", projectId: null, scopes: ["projects:read"] };
+      assert.equal((await app.inject({ method: "GET", url: `/projects/${randomUUID()}/skill-observability` })).statusCode, 404);
+    } finally {
+      await app.close();
+    }
+  });
+});

@@ -37,6 +37,7 @@ import { jobProvenance } from "../../import-provenance.js";
 import { readEvidenceManifestOrInflight, readNormalizedStreamPage, readSessionArtifact, SESSION_VIEW_MAX_BYTES } from "../../evidence.js";
 import { releaseDeviceLeasesForJobQuietly } from "../device/index.js";
 import { readDeviceBindingDiagnostics } from "../device/binding-diagnostics.js";
+import { readAuthorizedJobSkillObservability } from "../project-knowledge/skill-observability.js";
 import { readGatewayUpstreamErrors } from "../../gateway-upstream-job-errors.js";
 import { readGatewayStreamFailureDiagnostic } from "../../gateway-stream-job-diagnostics.js";
 import { CursorError, cursorErrorHttpStatus, decodeCursor, encodeCursor, page, pageLimit } from "../../pagination.js";
@@ -708,6 +709,18 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
       if (awaitingUsage) usageAwaitingVerification.push(item);
       else blockingEffects.push(item);
     }
+    // #1850：与 GET /projects/:id/skill-observability 权限保持一致；无 projects:read 时省略字段且不查询项目目录。
+    const skillObservability = await readAuthorizedJobSkillObservability(
+      sql,
+      req.actor,
+      {
+        id: String(job.id),
+        type: String(job.type ?? ""),
+        transcript_uri: typeof job.transcript_uri === "string" ? job.transcript_uri : null,
+        agent_snapshot_json: snapshot,
+      },
+      String(job.project_id),
+    );
     return {
       query_plane: "current",
       provenance: jobProvenance(String(job.status), job.payload_json),
@@ -759,6 +772,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
             : null,
         })),
       }),
+      ...(skillObservability !== undefined ? { skill_observability: skillObservability } : {}),
     };
   });
 

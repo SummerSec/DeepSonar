@@ -218,6 +218,7 @@ test("OM Gateway enforces frozen workload quotas and durable attribution over of
         settings_config_json: provider === "anthropic" ? anthropicSettingsConfig : settingsConfig,
         config_files: [],
         runtime_knobs: {
+          gateway_model_retries: 29,
           job_token_max_requests: totalRequests,
           stall_sec: 600,
           timeout_sec: 3600,

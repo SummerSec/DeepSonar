@@ -268,7 +268,126 @@ async function request<T>(path: string, method = "GET", body?: unknown, readOpti
 
 const base = (projectId: string) => `/projects/${encodeURIComponent(projectId)}/knowledge`;
 
+export type SkillObservabilityReadability = boolean | "unknown";
+export type SkillObservabilityCountOrUnknown = number | "unknown";
+
+export interface SkillObservabilityQuery {
+  since?: string;
+  until?: string;
+  version?: string;
+  job_type?: string;
+}
+
+export interface SkillObservabilitySummary {
+  project_id: string;
+  sampling_snapshot_at: string;
+  filters: {
+    since: string | null;
+    until: string | null;
+    version: string | null;
+    job_type: string | null;
+  };
+  catalog_scope: {
+    project_skill_count: number;
+    project_memory_count: number;
+    external_source_count: number;
+    external_module_count: number;
+    snapshot_at: string | null;
+    live_readable: SkillObservabilityReadability;
+    global_catalog_empty: SkillObservabilityReadability;
+  };
+  job_counts: {
+    total_jobs: number;
+    authorized_jobs: number;
+    observed_group_jobs: number;
+    business_skill_pulled_jobs: number;
+    observed_group_pull_rate: number | null;
+    archive_covered_jobs: number;
+    archive_missing_jobs: number;
+    archive_coverage_rate: number | null;
+  };
+  usage_counts: {
+    business_skill_dedup_records: number;
+    business_skill_request_count: number | null;
+    business_skill_request_count_status: "exact" | "unknown";
+    project_memory_records: number;
+    builtin_instruction_reads: SkillObservabilityCountOrUnknown;
+    business_skill_feedback_recorded: number;
+    business_skill_feedback_unknown: number;
+    business_skill_adopted_confirmed: number;
+  };
+  stage_breakdown: {
+    server_recorded_jobs: number;
+    authorized_without_usage_jobs: number;
+    evidence_insufficient_jobs: number;
+    query_no_match_jobs: SkillObservabilityCountOrUnknown;
+    pull_denied_jobs: SkillObservabilityCountOrUnknown;
+    pull_failed_jobs: SkillObservabilityCountOrUnknown;
+    client_read_confirmed_jobs: SkillObservabilityCountOrUnknown;
+    client_read_unknown_jobs: number;
+  };
+  data_notes: string[];
+}
+
+export interface JobSkillObservabilitySummary {
+  authorized: boolean;
+  catalog_scope: {
+    project_skill_count: number;
+    project_memory_count: number;
+    external_source_count: number;
+    external_module_count: number;
+    snapshot_at: string | null;
+    live_readable: SkillObservabilityReadability;
+  };
+  query_status: "matched" | "no_match" | "unknown";
+  pull_status: "server_returned" | "denied" | "failed" | "unknown";
+  client_read_evidence: "confirmed" | "unknown";
+  feedback_status: "recorded" | "unknown";
+  archive_present: boolean;
+  business_skill_dedup_records: number;
+  business_skill_request_count: number | null;
+  business_skill_request_count_status: "exact" | "unknown";
+  project_memory_records: number;
+  builtin_instruction_reads: SkillObservabilityCountOrUnknown;
+  evidence_label: string;
+  adoption_label: "已确认采用" | "未知";
+}
+
+export class SkillObservabilityHttpError extends Error {
+  constructor(
+    readonly status: number,
+    readonly errorCode: string | null,
+    message: string,
+  ) {
+    super(message);
+    this.name = "SkillObservabilityHttpError";
+  }
+}
+
 export const projectKnowledgeApi = {
+  skillObservability: async (
+    projectId: string,
+    query: SkillObservabilityQuery = {},
+    signal?: AbortSignal,
+  ): Promise<SkillObservabilitySummary> => {
+    const params = new URLSearchParams();
+    if (query.since) params.set("since", query.since);
+    if (query.until) params.set("until", query.until);
+    if (query.version) params.set("version", query.version);
+    if (query.job_type) params.set("job_type", query.job_type);
+    const qs = params.toString();
+    const path = `/projects/${encodeURIComponent(projectId)}/skill-observability${qs ? `?${qs}` : ""}`;
+    const response = await authFetch(path, { method: "GET", cache: "no-store", signal });
+    if (!response.ok) {
+      const { errorCode, message } = extractJsonErrorDetail(await readOptionalJsonRecord(response));
+      throw new SkillObservabilityHttpError(
+        response.status,
+        errorCode,
+        message ?? errorCode ?? `HTTP ${response.status}`,
+      );
+    }
+    return parseValidatedJson<SkillObservabilitySummary>(response, path);
+  },
   evaluateCloseout: (projectId: string, rootId: string, candidateRef: string) =>
     request<{ work_ref: string }>(`${base(projectId)}/closeout/${encodeURIComponent(rootId)}/evaluate`,
       "POST", { candidate_ref: candidateRef }),

@@ -172,6 +172,7 @@ GET /projects/:id/traffic/facets
 GET /projects/:id/traffic-audit-policy
 GET /projects/:id/shared-assets
 GET /projects/:id/shared-assets/policy
+GET /projects/:id/skill-observability
 GET /projects/:id/skill-sources
 GET /readiness
 GET /reports/:id/citations
@@ -495,6 +496,7 @@ GET /projects/{id}/shared-assets/policy
 GET /projects/{id}/canvases/{canvasId}/workspace-snapshots
 GET /projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}
 GET /projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}/archive
+GET /projects/{id}/skill-observability
 GET /projects/{id}/skill-sources
 GET /readiness
 GET /reports/{id}/citations

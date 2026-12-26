@@ -12,6 +12,7 @@ import { TaskResultProposal } from "./task-result.js";
 export * from "./task-result.js";
 import { z } from "zod";
 export * from "./coverage.js";
+export * from "./skill-observability.js";
 import {
   FactPreconditions,
   ListCoverageFrontierPayload,

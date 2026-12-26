@@ -1,12 +1,74 @@
 import type { sql } from "./db.js";
 import { readNoEffectReceipt } from "./gateway-admission-receipt.js";
-import { GatewayWorkloadPolicyError } from "./gateway-om-budget.js";
+import { GatewayWorkloadPolicyError, type GatewayWorkload } from "./gateway-om-budget.js";
 import { GATEWAY_MODEL_RECOVERY_LIMIT } from "./runtime-knobs.js";
 import { continuationBudgetScope } from "./domains/job-control/continuation-budget.js";
 import { readPtyContinuationConsent } from "./domains/job-lifecycle/pty-continuation-consent.js";
 import { NATIVE_PLATFORM_STATUS_SUMMARY } from "./domains/job-lifecycle/replay-licence.js";
 
 type Database = typeof sql;
+
+export type GatewayRecoveryErrorCode =
+  | "gateway_recovery_budget_missing"
+  | "gateway_recovery_owner_inactive"
+  | "gateway_recovery_history_unproven"
+  | "gateway_recovery_budget_exhausted"
+  | "gateway_recovery_already_consumed"
+  | "gateway_recovery_effect_unresolved"
+  | "gateway_recovery_no_start_unproven";
+
+/** 返回清晰、非敏感的 403 拒绝文案；不改变 error.type，不放宽任何安全检查。 */
+export function gatewayRecoveryDenialMessage(
+  code: GatewayRecoveryErrorCode,
+  detail?: { spent?: number; limit?: number },
+): string {
+  switch (code) {
+    case "gateway_recovery_budget_missing":
+      return "模型恢复被拒绝：任务冻结快照缺少有效的 gateway_model_retries 恢复预算（历史快照不补造重试额度）";
+    case "gateway_recovery_owner_inactive":
+      return "模型恢复被拒绝：原任务或当前 Attempt 已非活动状态、已申请取消、租约过期或已超过截止时间";
+    case "gateway_recovery_history_unproven":
+      return "模型恢复被拒绝：历史模型请求缺少可验证的恢复计数版本（recovery_policy_version），无法确认已消耗预算";
+    case "gateway_recovery_budget_exhausted":
+      return detail?.spent !== undefined && detail?.limit !== undefined
+        ? `模型恢复被拒绝：任务级模型瞬时重试预算已耗尽（已用 ${detail.spent}/${detail.limit} 次）`
+        : "模型恢复被拒绝：任务级模型瞬时重试预算已耗尽";
+    case "gateway_recovery_already_consumed":
+      return "模型恢复被拒绝：原失败请求（gateway_retry_of）已消费过一次恢复机会，禁止重复恢复";
+    case "gateway_recovery_effect_unresolved":
+      return "模型恢复被拒绝：任务存在未结清的 unknown 或 pending 外部效果，禁止自动恢复";
+    case "gateway_recovery_no_start_unproven":
+      return "模型恢复被拒绝：未找到原请求同归属且零用量的未开始证明（never_started / gateway_transient）";
+  }
+}
+
+/**
+ * `/gateway/_settlement/:id` 对 `main` workload 的瞬时失败回执判定（覆盖已结算与 noEffect 两条路径）：
+ * 若冻结预算缺失、存在 unversioned 历史或已达 `spent >= limit`，返回 `recovery_budget_exhausted`
+ * 以通知客户端停止重试并保留原始上游 503；`observational_memory` 不受 `main` 恢复预算影响。
+ */
+export async function resolveGatewayTransientSettlement(
+  db: Database,
+  jobId: string,
+  workload: GatewayWorkload,
+  snapshot: Record<string, unknown> | null | undefined,
+): Promise<{ status: "not_started"; reason: "gateway_transient" | "recovery_budget_exhausted" }> {
+  if (workload !== "main") return { status: "not_started", reason: "gateway_transient" };
+  const knobs = snapshot?.runtime_knobs as Record<string, unknown> | undefined;
+  const limit = knobs?.gateway_model_retries;
+  if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 0 || limit > GATEWAY_MODEL_RECOVERY_LIMIT) {
+    return { status: "not_started", reason: "recovery_budget_exhausted" };
+  }
+  const { jobIds } = await continuationBudgetScope(db, jobId);
+  const [history] = await db`SELECT count(*) FILTER (WHERE intent_json ? 'gateway_retry_of') AS spent,
+    count(*) FILTER (WHERE intent_json->>'recovery_policy_version' IS DISTINCT FROM '1') AS unversioned
+    FROM job_attempt_effects WHERE job_id=ANY(${jobIds}::uuid[]) AND effect_kind='gateway_model_request'`;
+  const spent = Number(history?.spent);
+  if (Number(history?.unversioned) !== 0 || !Number.isSafeInteger(spent) || spent < 0 || spent >= limit) {
+    return { status: "not_started", reason: "recovery_budget_exhausted" };
+  }
+  return { status: "not_started", reason: "gateway_transient" };
+}
 
 /** Model Gateway 持有 Job 锁，在原生摘要的请求入账前核对当前执行和授权。 */
 export async function canAdmitNativeSummaryRequest(db: Database, type: unknown, jobId: string, attemptId: string) {
@@ -23,8 +85,8 @@ export async function assertGatewayRecoveryAllowed(db: Database, input: {
   jobId: string; attemptId: string; tokenId: string; requestId: string;
   retryOf: string; provider: string; model: string; method: string; upstreamPath: string; inputDigest: string;
 }, snapshot: Record<string, unknown>): Promise<void> {
-  const reject: (code: string) => never = (code) => {
-    throw new GatewayWorkloadPolicyError(code, "Model recovery requires a live original owner, durable no-start proof and remaining frozen Job budget");
+  const reject = (code: GatewayRecoveryErrorCode, detail?: { spent?: number; limit?: number }): never => {
+    throw new GatewayWorkloadPolicyError(code, gatewayRecoveryDenialMessage(code, detail));
   };
   const knobs = snapshot.runtime_knobs as Record<string, unknown> | undefined;
   const limit = knobs?.gateway_model_retries;
@@ -47,8 +109,9 @@ export async function assertGatewayRecoveryAllowed(db: Database, input: {
     count(*) FILTER (WHERE intent_json->>'recovery_policy_version' IS DISTINCT FROM '1') AS unversioned
     FROM job_attempt_effects WHERE job_id=ANY(${jobIds}::uuid[]) AND effect_kind='gateway_model_request'`;
   if (Number(history?.unversioned) !== 0) reject("gateway_recovery_history_unproven");
-  if (!Number.isSafeInteger(Number(history?.spent)) || Number(history?.spent) < 0) reject("gateway_recovery_budget_missing");
-  if (Number(history?.spent) >= (limit as number)) reject("gateway_recovery_budget_exhausted");
+  const spent = Number(history?.spent);
+  if (!Number.isSafeInteger(spent) || spent < 0) reject("gateway_recovery_budget_missing");
+  if (spent >= (limit as number)) reject("gateway_recovery_budget_exhausted", { spent, limit: limit as number });
   const [used] = await db`SELECT effect_id FROM job_attempt_effects WHERE job_id=${input.jobId}
     AND intent_json->>'gateway_retry_of'=${input.retryOf}`;
   if (used || input.requestId === input.retryOf) reject("gateway_recovery_already_consumed");

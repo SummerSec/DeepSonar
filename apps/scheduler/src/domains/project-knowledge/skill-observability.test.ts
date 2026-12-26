@@ -1,0 +1,494 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test from "node:test";
+import Fastify from "fastify";
+import type { Actor } from "../../auth.js";
+import {
+  canReadProjectSkillObservability,
+  computeJobSkillObservability,
+  computeProjectSkillObservability,
+  countSnapshotCatalogScope,
+  isBusinessSkillSelector,
+  isSkillCatalogAuthorized,
+  readAuthorizedJobSkillObservability,
+  registerSkillObservabilityRoutes,
+  type ObservabilityJobInput,
+  type ObservabilityUsageInput,
+} from "./skill-observability.js";
+
+const HASH_A = "a".repeat(64);
+const HASH_B = "b".repeat(64);
+const SNAPSHOT_AT = "2026-12-26T08:00:00.000Z";
+
+function makeSnapshot(options: {
+  tools?: string[];
+  projectSkills?: number;
+  projectMemory?: number;
+  externalSources?: Array<{ module_count: number; source_synced_at?: string }>;
+  catalogHash?: string;
+} = {}) {
+  const entries: Array<{ kind: string }> = [];
+  for (let i = 0; i < (options.projectSkills ?? 0); i += 1) entries.push({ kind: "skill" });
+  for (let i = 0; i < (options.projectMemory ?? 0); i += 1) entries.push({ kind: "memory" });
+  return {
+    platform_tools: options.tools ?? ["search_skills", "list_available_skills", "pull_skill"],
+    project_knowledge_catalog: { entries },
+    job_skill_catalog: {
+      catalog_hash: options.catalogHash ?? "catalog-v1",
+      sources: options.externalSources ?? [],
+    },
+  };
+}
+
+test("场景1：项目 Skill 为 0 且可信外部来源非空时，不得判定全局目录为空并区分快照与实时可读性", () => {
+  const job = {
+    id: randomUUID(),
+    type: "explore",
+    transcript_uri: "evidence://job-1",
+    agent_snapshot_json: makeSnapshot({
+      projectSkills: 0,
+      externalSources: [
+        { module_count: 5, source_synced_at: "2026-12-20T00:00:00.000Z" },
+        { module_count: 7, source_synced_at: "2026-12-25T00:00:00.000Z" },
+      ],
+    }),
+  };
+
+  const liveReadable = computeProjectSkillObservability({
+    projectId: randomUUID(),
+    samplingSnapshotAt: SNAPSHOT_AT,
+    filters: {},
+    projectSkillCount: 0,
+    projectMemoryCount: 3,
+    externalSourceCount: 2,
+    externalModuleCount: 12,
+    liveReadable: true,
+    jobs: [job],
+    usages: [],
+  });
+  assert.equal(liveReadable.catalog_scope.project_skill_count, 0);
+  assert.equal(liveReadable.catalog_scope.project_memory_count, 3);
+  assert.equal(liveReadable.catalog_scope.external_source_count, 2);
+  assert.equal(liveReadable.catalog_scope.external_module_count, 12);
+  assert.equal(liveReadable.catalog_scope.live_readable, true);
+  assert.equal(liveReadable.catalog_scope.global_catalog_empty, false);
+
+  const liveUnknown = computeProjectSkillObservability({
+    projectId: randomUUID(),
+    samplingSnapshotAt: SNAPSHOT_AT,
+    filters: {},
+    projectSkillCount: 0,
+    projectMemoryCount: 0,
+    externalSourceCount: 0,
+    externalModuleCount: 0,
+    liveReadable: "unknown",
+    jobs: [],
+    usages: [],
+  });
+  assert.equal(liveUnknown.catalog_scope.global_catalog_empty, "unknown");
+
+  assert.deepEqual(countSnapshotCatalogScope(job.agent_snapshot_json), {
+    project_skill_count: 0,
+    project_memory_count: 0,
+    external_source_count: 2,
+    external_module_count: 12,
+    snapshot_at: "2026-12-25T00:00:00.000Z",
+  });
+});
+
+test("场景2：同一 Job/Attempt/条目/摘要两次请求仅计 1 条去重记录；缺请求证据时请求次数为未知；跨执行仅增记录不增 Job", () => {
+  const projectId = randomUUID();
+  const jobId = randomUUID();
+  const job: ObservabilityJobInput = {
+    id: jobId,
+    type: "explore",
+    transcript_uri: "evidence://job-2",
+    agent_snapshot_json: makeSnapshot({ externalSources: [{ module_count: 4 }] }),
+  };
+  const usages: ObservabilityUsageInput[] = [
+    { job_id: jobId, attempt_id: "att-1", selector: "ext:web-recon", content_sha256: HASH_A, feedback_json: null },
+    { job_id: jobId, attempt_id: "att-1", selector: "ext:web-recon", content_sha256: HASH_A, feedback_json: null },
+  ];
+
+  // 无请求级审计证据：请求次数必须为 null / "unknown"，绝不等同于去重记录数。
+  const withoutEvidence = computeProjectSkillObservability({
+    projectId,
+    samplingSnapshotAt: SNAPSHOT_AT,
+    filters: {},
+    projectSkillCount: 0,
+    projectMemoryCount: 0,
+    externalSourceCount: 1,
+    externalModuleCount: 4,
+    liveReadable: true,
+    jobs: [job],
+    usages,
+    auditEvidence: [],
+  });
+  assert.equal(withoutEvidence.usage_counts.business_skill_dedup_records, 1);
+  assert.equal(withoutEvidence.usage_counts.business_skill_request_count, null);
+  assert.equal(withoutEvidence.usage_counts.business_skill_request_count_status, "unknown");
+  assert.equal(withoutEvidence.job_counts.business_skill_pulled_jobs, 1);
+
+  // 有完整请求级审计证据 + 第二次执行：请求 2 次、去重记录 2 条、去重 Job 仍为 1 个。
+  const withEvidenceAndSecondAttempt = computeProjectSkillObservability({
+    projectId,
+    samplingSnapshotAt: SNAPSHOT_AT,
+    filters: {},
+    projectSkillCount: 0,
+    projectMemoryCount: 0,
+    externalSourceCount: 1,
+    externalModuleCount: 4,
+    liveReadable: true,
+    jobs: [job],
+    usages: [
+      ...usages,
+      { job_id: jobId, attempt_id: "att-2", selector: "ext:web-recon", content_sha256: HASH_A, feedback_json: null },
+    ],
+    auditEvidence: [
+      { job_id: jobId, action: "project_knowledge.skill_pull_requested", request_count: 2 },
+    ],
+  });
+  assert.equal(withEvidenceAndSecondAttempt.usage_counts.business_skill_request_count, 2);
+  assert.equal(withEvidenceAndSecondAttempt.usage_counts.business_skill_request_count_status, "exact");
+  assert.equal(withEvidenceAndSecondAttempt.usage_counts.business_skill_dedup_records, 2);
+  assert.equal(withEvidenceAndSecondAttempt.job_counts.business_skill_pulled_jobs, 1);
+});
+
+test("场景3：获授权但无使用记录时区分无匹配、被拒、失败与证据不足", () => {
+  const projectId = randomUUID();
+  const makeJob = (id: string): ObservabilityJobInput => ({
+    id,
+    type: "explore",
+    transcript_uri: "evidence://present",
+    agent_snapshot_json: makeSnapshot({ externalSources: [{ module_count: 2 }] }),
+  });
+  const noMatchJob = makeJob(randomUUID());
+  const deniedJob = makeJob(randomUUID());
+  const failedJob = makeJob(randomUUID());
+  const onlyAuthJob = makeJob(randomUUID());
+
+  const summary = computeProjectSkillObservability({
+    projectId,
+    samplingSnapshotAt: SNAPSHOT_AT,
+    filters: {},
+    projectSkillCount: 0,
+    projectMemoryCount: 0,
+    externalSourceCount: 1,
+    externalModuleCount: 2,
+    liveReadable: true,
+    jobs: [noMatchJob, deniedJob, failedJob, onlyAuthJob],
+    usages: [],
+    auditEvidence: [
+      { job_id: noMatchJob.id, action: "project_knowledge.skill_query_no_match" },
+      { job_id: deniedJob.id, action: "project_knowledge.skill_pull_denied" },
+      { job_id: failedJob.id, action: "project_knowledge.skill_pull_failed" },
+    ],
+  });
+
+  assert.equal(summary.stage_breakdown.authorized_without_usage_jobs, 4);
+  assert.equal(summary.stage_breakdown.query_no_match_jobs, 1);
+  assert.equal(summary.stage_breakdown.pull_denied_jobs, 1);
+  assert.equal(summary.stage_breakdown.pull_failed_jobs, 1);
+  assert.equal(summary.stage_breakdown.evidence_insufficient_jobs, 1);
+
+  const singleOnlyAuth = computeJobSkillObservability({
+    job: onlyAuthJob,
+    liveReadable: true,
+    usages: [],
+    auditEvidence: [],
+  });
+  assert.equal(singleOnlyAuth.authorized, true);
+  assert.equal(singleOnlyAuth.query_status, "unknown");
+  assert.equal(singleOnlyAuth.pull_status, "unknown");
+  assert.equal(singleOnlyAuth.evidence_label, "证据不足");
+  assert.equal(singleOnlyAuth.adoption_label, "未知");
+
+  const singleNoMatch = computeJobSkillObservability({
+    job: noMatchJob,
+    liveReadable: true,
+    usages: [],
+    auditEvidence: [{ job_id: noMatchJob.id, action: "project_knowledge.skill_query_no_match" }],
+  });
+  assert.equal(singleNoMatch.query_status, "no_match");
+  assert.equal(singleNoMatch.evidence_label, "查询无匹配");
+});
+
+test("场景4：服务端有记录但缺归档或缺反馈时保留未知语义，不将缺反馈记为未采用", () => {
+  const job: ObservabilityJobInput = {
+    id: randomUUID(),
+    type: "explore",
+    transcript_uri: null,
+    agent_snapshot_json: makeSnapshot({ externalSources: [{ module_count: 1 }] }),
+  };
+
+  const missingBoth = computeJobSkillObservability({
+    job,
+    liveReadable: "unknown",
+    usages: [
+      { job_id: job.id, attempt_id: "att-1", selector: "ext:sqli", content_sha256: HASH_A, feedback_json: null },
+    ],
+    auditEvidence: [
+      { job_id: job.id, action: "project_knowledge.skill_client_read_confirmed" },
+    ],
+  });
+  assert.equal(missingBoth.pull_status, "server_returned");
+  assert.equal(missingBoth.archive_present, false);
+  // 缺少可读归档时不得把客户端读取判定为 confirmed。
+  assert.equal(missingBoth.client_read_evidence, "unknown");
+  assert.equal(missingBoth.feedback_status, "unknown");
+  assert.equal(missingBoth.evidence_label, "服务端有记录");
+  assert.equal(missingBoth.adoption_label, "未知");
+
+  const recordedWithoutAdopted = computeJobSkillObservability({
+    job: { ...job, transcript_uri: "evidence://present" },
+    liveReadable: true,
+    usages: [
+      {
+        job_id: job.id,
+        attempt_id: "att-1",
+        selector: "ext:sqli",
+        content_sha256: HASH_A,
+        feedback_json: { outcome: "success" },
+      },
+    ],
+    auditEvidence: [
+      { job_id: job.id, action: "project_knowledge.skill_client_read_confirmed" },
+    ],
+  });
+  assert.equal(recordedWithoutAdopted.client_read_evidence, "confirmed");
+  assert.equal(recordedWithoutAdopted.feedback_status, "recorded");
+  assert.equal(recordedWithoutAdopted.adoption_label, "未知");
+
+  const confirmedAdopted = computeJobSkillObservability({
+    job: { ...job, transcript_uri: "evidence://present" },
+    liveReadable: true,
+    usages: [
+      {
+        job_id: job.id,
+        attempt_id: "att-1",
+        selector: "ext:sqli",
+        content_sha256: HASH_A,
+        feedback_json: { outcome: "success", adopted: true },
+      },
+    ],
+  });
+  assert.equal(confirmedAdopted.adoption_label, "已确认采用");
+});
+
+test("场景5：合成 2,067 Job / 2,056 授权 / 1,867 观察组 / 269 Memory / 1 业务 Skill 精确对账", () => {
+  const projectId = randomUUID();
+  const jobs: ObservabilityJobInput[] = [];
+  const usages: ObservabilityUsageInput[] = [];
+
+  for (let i = 0; i < 2067; i += 1) {
+    const id = `job-${i}`;
+    const hasArchive = i < 2032; // 35 个缺少归档
+    const authorized = i < 2056; // 11 个未获授权
+    const hasCatalog = i < 1867; // 1867 个同时获授权且冻结目录非空
+    jobs.push({
+      id,
+      type: "explore",
+      transcript_uri: hasArchive ? `evidence://${id}` : null,
+      agent_snapshot_json: makeSnapshot({
+        tools: authorized ? ["search_skills", "list_available_skills", "pull_skill"] : [],
+        externalSources: hasCatalog ? [{ module_count: 10 }] : [],
+      }),
+    });
+  }
+
+  for (let i = 0; i < 269; i += 1) {
+    usages.push({
+      job_id: `job-${i}`,
+      attempt_id: "att-1",
+      selector: `project-memory:item-${i}`,
+      content_sha256: HASH_B,
+      feedback_json: null,
+    });
+  }
+  usages.push({
+    job_id: "job-0",
+    attempt_id: "att-1",
+    selector: "official:sqli-check",
+    content_sha256: HASH_A,
+    feedback_json: null,
+  });
+
+  const summary = computeProjectSkillObservability({
+    projectId,
+    samplingSnapshotAt: SNAPSHOT_AT,
+    filters: { job_type: "explore" },
+    projectSkillCount: 0,
+    projectMemoryCount: 269,
+    externalSourceCount: 1,
+    externalModuleCount: 10,
+    liveReadable: true,
+    jobs,
+    usages,
+    auditEvidence: [
+      { job_id: "job-0", action: "project_knowledge.builtin_instruction_read", request_count: 4 },
+    ],
+  });
+
+  assert.equal(summary.job_counts.total_jobs, 2067);
+  assert.equal(summary.job_counts.authorized_jobs, 2056);
+  assert.equal(summary.job_counts.observed_group_jobs, 1867);
+  assert.equal(summary.job_counts.business_skill_pulled_jobs, 1);
+  assert.equal(summary.job_counts.observed_group_pull_rate, 1 / 1867);
+  assert.equal(summary.job_counts.archive_covered_jobs, 2032);
+  assert.equal(summary.job_counts.archive_missing_jobs, 35);
+  assert.equal(summary.job_counts.archive_coverage_rate, 2032 / 2067);
+  assert.equal(summary.usage_counts.business_skill_dedup_records, 1);
+  assert.equal(summary.usage_counts.business_skill_request_count, null);
+  assert.equal(summary.usage_counts.business_skill_request_count_status, "unknown");
+  assert.equal(summary.usage_counts.project_memory_records, 269);
+  assert.equal(summary.usage_counts.builtin_instruction_reads, 4);
+  assert.equal(summary.usage_counts.business_skill_feedback_unknown, 1);
+  assert.equal(summary.stage_breakdown.authorized_without_usage_jobs, 2055);
+  assert.equal(summary.stage_breakdown.evidence_insufficient_jobs, 2055);
+  assert.equal(summary.stage_breakdown.client_read_unknown_jobs, 1);
+  assert.equal(isBusinessSkillSelector("project-memory:foo"), false);
+  assert.equal(isBusinessSkillSelector("official:foo"), true);
+  assert.equal(isSkillCatalogAuthorized({ platform_tools: ["pull_skill"] }), false);
+  assert.equal(isSkillCatalogAuthorized({ platform_tools: ["pull_skill", "list_available_skills"] }), true);
+});
+
+test("场景6：路由严格执行权限隔离（403）、参数校验（400）、项目不存在（404）与服务不可用（503 不回填 0）", async () => {
+  const projectId = randomUUID();
+  const otherProjectId = randomUUID();
+  let actor: Actor | undefined = {
+    type: "api_token",
+    id: "tok-1",
+    name: "reader",
+    projectId,
+    scopes: ["projects:read"],
+  };
+  let mode: "ok" | "missing" | "throw" = "ok";
+
+  const mockDb = async (strings: TemplateStringsArray) => {
+    const query = strings.join("?");
+    if (mode === "throw") throw new Error("db unavailable");
+    if (query.includes("FROM projects")) {
+      return mode === "missing" ? [] : [{ id: projectId }];
+    }
+    if (query.includes("FROM project_knowledge_items")) {
+      return [{ kind: "memory", count: 2 }];
+    }
+    if (query.includes("FROM skill_sources")) {
+      return [{ module_count: 3 }];
+    }
+    if (query.includes("FROM jobs")) {
+      return [];
+    }
+    return [];
+  };
+
+  const app = Fastify();
+  app.addHook("onRequest", async (req) => {
+    req.actor = actor;
+  });
+  registerSkillObservabilityRoutes(app, { db: mockDb as never });
+
+  try {
+    const okRes = await app.inject({ method: "GET", url: `/projects/${projectId}/skill-observability` });
+    assert.equal(okRes.statusCode, 200, okRes.body);
+    assert.equal(okRes.json().catalog_scope.external_module_count, 3);
+    assert.equal(okRes.json().catalog_scope.global_catalog_empty, false);
+
+    // 跨项目越权 -> 403
+    const crossRes = await app.inject({ method: "GET", url: `/projects/${otherProjectId}/skill-observability` });
+    assert.equal(crossRes.statusCode, 403);
+    assert.equal(crossRes.json().error_code, "SKILL_OBSERVABILITY_SCOPE_DENIED");
+
+    // 权限撤销（缺 projects:read 或无 actor）-> 403
+    actor = { ...actor!, scopes: ["projects:write"] };
+    assert.equal((await app.inject({ method: "GET", url: `/projects/${projectId}/skill-observability` })).statusCode, 403);
+    actor = undefined;
+    assert.equal((await app.inject({ method: "GET", url: `/projects/${projectId}/skill-observability` })).statusCode, 403);
+
+    // 参数校验失败 -> 400
+    actor = { type: "api_token", id: "tok-1", name: "reader", projectId, scopes: ["projects:read"] };
+    assert.equal((await app.inject({ method: "GET", url: "/projects/not-a-uuid/skill-observability" })).statusCode, 400);
+    assert.equal((await app.inject({ method: "GET", url: `/projects/${projectId}/skill-observability?extra=1` })).statusCode, 400);
+    assert.equal((await app.inject({ method: "GET", url: `/projects/${projectId}/skill-observability?since=bad` })).statusCode, 400);
+
+    // 项目不存在 -> 404
+    mode = "missing";
+    const notFoundRes = await app.inject({ method: "GET", url: `/projects/${projectId}/skill-observability` });
+    assert.equal(notFoundRes.statusCode, 404);
+    assert.equal(notFoundRes.json().error_code, "SKILL_OBSERVABILITY_PROJECT_NOT_FOUND");
+
+    // 底层统计不可用 -> 503，绝不返回 200 或零值统计对象
+    mode = "throw";
+    const unavailableRes = await app.inject({ method: "GET", url: `/projects/${projectId}/skill-observability` });
+    assert.equal(unavailableRes.statusCode, 503);
+    assert.equal(unavailableRes.json().error_code, "SKILL_OBSERVABILITY_UNAVAILABLE");
+    assert.equal(unavailableRes.json().job_counts, undefined);
+  } finally {
+    await app.close();
+  }
+});
+
+test("任务详情单 Job 观测摘要与项目级入口权限一致：仅 tasks:read 或撤权后零查询且省略字段", async () => {
+  const projectId = randomUUID();
+  const otherProjectId = randomUUID();
+  const job = {
+    id: randomUUID(),
+    type: "explore",
+    transcript_uri: "evidence://job-1",
+    agent_snapshot_json: makeSnapshot({ externalSources: [{ module_count: 2 }] }),
+  };
+
+  let dbCalls = 0;
+  const mockDb = async (strings: TemplateStringsArray) => {
+    dbCalls += 1;
+    const query = strings.join("?");
+    if (query.includes("FROM skill_sources")) return [{ module_count: 2 }];
+    return [];
+  };
+
+  // 仅具备 tasks:read（无 projects:read）-> 返回 undefined 且不得触发任何数据库查询。
+  const tasksOnly: Actor = {
+    type: "api_token",
+    id: "tok-tasks",
+    name: "tasks-reader",
+    projectId,
+    scopes: ["tasks:read"],
+  };
+  assert.equal(canReadProjectSkillObservability(tasksOnly, projectId), false);
+  assert.equal(await readAuthorizedJobSkillObservability(mockDb as never, tasksOnly, job, projectId), undefined);
+  assert.equal(dbCalls, 0);
+
+  // 跨项目 projects:read -> 返回 undefined 且零查询。
+  const crossProject: Actor = {
+    type: "api_token",
+    id: "tok-cross",
+    name: "cross-reader",
+    projectId: otherProjectId,
+    scopes: ["projects:read"],
+  };
+  assert.equal(await readAuthorizedJobSkillObservability(mockDb as never, crossProject, job, projectId), undefined);
+  assert.equal(dbCalls, 0);
+
+  // 撤权（undefined actor）-> 返回 undefined 且零查询。
+  assert.equal(await readAuthorizedJobSkillObservability(mockDb as never, undefined, job, projectId), undefined);
+  assert.equal(dbCalls, 0);
+
+  // 具备匹配项目 projects:read -> 正常查询并返回摘要。
+  const authorized: Actor = {
+    type: "api_token",
+    id: "tok-proj",
+    name: "proj-reader",
+    projectId,
+    scopes: ["tasks:read", "projects:read"],
+  };
+  const summary = await readAuthorizedJobSkillObservability(mockDb as never, authorized, job, projectId);
+  assert.ok(summary && typeof summary === "object");
+  assert.ok(dbCalls > 0);
+  assert.equal(summary.catalog_scope.external_module_count, 2);
+
+  // 有权限但底层 DB 失败 -> 返回 null（调用方明确展示未知，不回填 0）。
+  const failingDb = async () => {
+    throw new Error("db error");
+  };
+  assert.equal(await readAuthorizedJobSkillObservability(failingDb as never, authorized, job, projectId), null);
+});
