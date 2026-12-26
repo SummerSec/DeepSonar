@@ -382,3 +382,39 @@ test("terminal human history keeps unresolved effects ahead of read-only history
   assert.equal(rows[0].recommended_action, "confirm_unknown_effect");
   assert.doesNotMatch(rows[0].title, /等待人工|等待处理/);
 });
+
+test("active job with in-flight effect_pending entries never triggers false-positive diagnostics", () => {
+  const inFlightEffects = [
+    { effect_id: "agent_run:1", effect_kind: "agent_run", status: "effect_pending" },
+    { effect_id: "gateway_model_request:1", effect_kind: "gateway_model_request", status: "effect_pending" },
+  ];
+  const running = projectJobActions({
+    job: { id: "job-running", status: "running", error: null },
+    effects: inFlightEffects,
+  });
+  assert.deepEqual(running, { actions: [], repair: null });
+
+  const waitingHuman = projectJobActions({
+    job: { id: "job-wait", status: "waiting_human", error: null },
+    effects: inFlightEffects,
+  });
+  assert.deepEqual(waitingHuman, { actions: [], repair: null });
+
+  // 终态遗留相同 effect_pending 仍必须报错并拦截自动重试
+  for (const terminalStatus of ["failed", "timeout"] as const) {
+    const ended = projectJobActions({
+      job: { id: `job-${terminalStatus}`, status: terminalStatus, error: null },
+      effects: inFlightEffects,
+    });
+    assert.equal(ended.actions[0]?.kind, "unknown_effect");
+    assert.equal(ended.repair?.category, "unknown_external_effect");
+  }
+
+  // 活跃 Job 中明确为 unknown 的效果仍需警示
+  const runningUnknown = projectJobActions({
+    job: { id: "job-running-unknown", status: "running", error: null },
+    effects: [{ effect_id: "agent_run:1", effect_kind: "agent_run", status: "unknown" }],
+  });
+  assert.equal(runningUnknown.actions[0]?.kind, "unknown_effect");
+  assert.equal(runningUnknown.repair?.category, "unknown_external_effect");
+});

@@ -275,11 +275,11 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
           />,
         );
       });
-      assert.match(dom.window.document.body.textContent!, /阻塞收口的未决外部效果（1）/);
-      assert.match(dom.window.document.body.textContent!, /待核实用量的网关请求（1 · 不阻塞业务收口）/);
-      assert.match(dom.window.document.body.textContent!, /replay=never/);
+      assert.match(dom.window.document.body.textContent!, /未决外部操作（1）/);
+      assert.match(dom.window.document.body.textContent!, /待核实用量（1 条）/);
+      assert.match(dom.window.document.body.innerHTML, /replay=never/);
       assert.equal(
-        [...dom.window.document.querySelectorAll("button")].filter((b) => b.textContent?.includes("管理员单条见证结清")).length,
+        [...dom.window.document.querySelectorAll("button")].filter((b) => b.textContent?.includes("人工核销")).length,
         0,
       );
 
@@ -296,12 +296,12 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
           />,
         );
       });
-      assert.match(dom.window.document.body.textContent!, /已展示前 1 条，已截断/);
-      assert.match(dom.window.document.body.textContent!, /仍有更多阻塞收口的未决外部效果未展示/);
-      assert.match(dom.window.document.body.textContent!, /仍有更多待核实用量的网关请求未展示/);
+      assert.match(dom.window.document.body.textContent!, /未决外部操作（前 1 条）/);
+      assert.match(dom.window.document.body.textContent!, /已按上限截断，请以单 Job 恢复诊断为准/);
+      assert.match(dom.window.document.body.textContent!, /待核实用量（前 1 条）/);
 
       const toggleButtons = [...dom.window.document.querySelectorAll("button")].filter((b) =>
-        b.textContent?.includes("管理员单条见证结清"),
+        b.textContent?.includes("人工核销"),
       );
       assert.equal(toggleButtons.length, 1);
       await act(async () => { toggleButtons[0]!.click(); });
@@ -373,7 +373,7 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
         );
       });
       const retryToggle = [...dom.window.document.querySelectorAll("button")].find((b) =>
-        b.textContent?.includes("管理员单条见证结清"),
+        b.textContent?.includes("人工核销"),
       );
       assert.ok(retryToggle);
       await act(async () => { retryToggle.click(); });

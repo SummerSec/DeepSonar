@@ -53,7 +53,7 @@ const BASE_SUMMARY: SkillObservabilitySummary = {
     client_read_unknown_jobs: 1,
   },
   data_notes: [
-    "缺失会话归档不代表未读，缺失采用反馈不代表未采用。",
+    "示例口径说明条目。",
   ],
 };
 
@@ -112,26 +112,29 @@ test("SkillObservabilityPanel separates scopes/denominators, clears stale data o
   await flush();
 
   const textReady = dom.window.document.body.textContent ?? "";
-  assert.match(textReady, /全局目录：非空/u);
   assert.match(textReady, /2 源 \/ 12 条/u);
-  assert.match(textReady, /当前实时：可读/u);
-  assert.match(textReady, /1 \/ 1867（0\.054%）/u);
-  assert.match(textReady, /2032 \/ 2067/u);
-  assert.match(textReady, /缺失归档：35（非未读）/u);
-  assert.match(textReady, /1 条 \/ 未知/u);
-  assert.match(textReady, /269 \/ 未知/u);
+  assert.match(textReady, /项目 0 · 实时可读/u);
+  assert.match(textReady, /1 \/ 1867/u);
+  assert.match(textReady, /0\.05%/u);
+  assert.match(textReady, /1 条/u);
+  assert.match(textReady, /已记录反馈 0 · 待反馈 1/u);
+  assert.doesNotMatch(textReady, /非未读|非未采用|非失败率|不等同|不影响原任务状态/u);
+  assert.doesNotMatch(textReady, /示例口径说明条目/u, "口径说明默认不得平铺露出");
 
-  const toggleBtn = [...dom.window.document.querySelectorAll("button")].find((btn) =>
-    (btn.textContent ?? "").includes("查看环节明细"),
-  );
-  assert.ok(toggleBtn);
+  const toggleBtn = dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle");
+  assert.ok(toggleBtn && toggleBtn.getAttribute("aria-expanded") === "false", "底层统计与归档覆盖默认折叠");
   await act(async () => {
-    toggleBtn.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    toggleBtn.click();
   });
   const expandedText = dom.window.document.body.textContent ?? "";
-  assert.match(expandedText, /证据不足：2055/u);
-  assert.match(expandedText, /缺反馈记为未知，非未采用/u);
-  assert.doesNotMatch(expandedText, /(?<!非|不代表)未采用/u);
+  assert.match(expandedText, /2032 \/ 2067/u);
+  assert.match(expandedText, /98\.3%/u);
+  assert.match(expandedText, /缺归档 35/u);
+  assert.match(expandedText, /证据不足 2055/u);
+  assert.match(expandedText, /269 \/ 未知/u);
+  assert.doesNotMatch(expandedText, /未采用/u);
+  const notesDetails = dom.window.document.querySelector("details.so-notes-details");
+  assert.ok(notesDetails && !notesDetails.hasAttribute("open"));
 
   // 权限撤销（403）必须立即清空此前展示的统计数据。
   mode = "forbidden";
@@ -146,7 +149,7 @@ test("SkillObservabilityPanel separates scopes/denominators, clears stale data o
 
   const forbiddenText = dom.window.document.body.textContent ?? "";
   assert.ok(callCount >= 2);
-  assert.match(forbiddenText, /无权查看项目技能观测统计/u);
+  assert.match(forbiddenText, /无权查看项目技能统计/u);
   assert.doesNotMatch(forbiddenText, /1867/u);
   assert.doesNotMatch(forbiddenText, /2032/u);
   assert.ok(dom.window.document.querySelector("[role='alert']"));
@@ -159,7 +162,7 @@ test("SkillObservabilityPanel separates scopes/denominators, clears stale data o
   await flush();
 
   const unavailableText = dom.window.document.body.textContent ?? "";
-  assert.match(unavailableText, /统计不可用（未知）/u);
+  assert.match(unavailableText, /统计暂不可用（未知）/u);
   assert.doesNotMatch(unavailableText, /0 \/ 0/u);
   assert.ok(dom.window.document.querySelector("[role='status']"));
 });
@@ -176,7 +179,7 @@ test("JobSkillObservabilitySection distinguishes unavailable, evidence insuffici
   await act(async () => {
     root.render(createElement(JobSkillObservabilitySection, { summary: null }));
   });
-  assert.match(dom.window.document.body.textContent ?? "", /统计不可用（未知）/u);
+  assert.match(dom.window.document.body.textContent ?? "", /统计暂不可用（未知）/u);
 
   const serverRecordedNoArchive: JobSkillObservabilitySummary = {
     authorized: true,
@@ -205,10 +208,10 @@ test("JobSkillObservabilitySection distinguishes unavailable, evidence insuffici
     root.render(createElement(JobSkillObservabilitySection, { summary: serverRecordedNoArchive }));
   });
   const recordedText = dom.window.document.body.textContent ?? "";
-  assert.match(recordedText, /结论：服务端有记录 · 是否采用：未知/u);
-  assert.match(recordedText, /缺少会话归档（非未读）/u);
-  assert.match(recordedText, /缺反馈不计作未采用/u);
-  assert.match(recordedText, /当前实时：未知/u);
+  assert.match(recordedText, /Skill 使用与平台 API 明细/u);
+  assert.match(recordedText, /结论：服务端有记录/u);
+  assert.match(recordedText, /采用：未知/u);
+  assert.doesNotMatch(recordedText, /非未读|未采用/u);
 });
 
 test("SkillObservabilityPanel uses observed_group_pulled_jobs as cohort numerator and discloses out-of-cohort jobs", async (context) => {
@@ -241,15 +244,15 @@ test("SkillObservabilityPanel uses observed_group_pulled_jobs as cohort numerato
   await flush();
 
   const text = dom.window.document.body.textContent ?? "";
-  assert.match(text, /1 \/ 1867（0\.054%）/u);
+  assert.match(text, /1 \/ 1867/u);
+  assert.match(text, /0\.05%/u);
+  assert.match(text, /含组外 2 次/u);
   assert.doesNotMatch(text, /3 \/ 1867/u);
 
-  const toggleBtn = [...dom.window.document.querySelectorAll("button")].find((btn) =>
-    (btn.textContent ?? "").includes("查看环节明细"),
-  );
-  assert.ok(toggleBtn);
+  const toggleBtn = dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle");
+  assert.ok(toggleBtn, "底层统计与归档覆盖默认折叠");
   await act(async () => {
-    toggleBtn.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    toggleBtn.click();
   });
   assert.match(dom.window.document.body.textContent ?? "", /组内 1 \/ 组外 2/u);
 });
@@ -283,18 +286,16 @@ test("SkillObservabilityPanel fails closed to unknown when observed_group_pulled
   });
   await flush();
 
-  const toggleBtn = [...dom.window.document.querySelectorAll("button")].find((btn) =>
-    (btn.textContent ?? "").includes("查看环节明细"),
-  );
-  assert.ok(toggleBtn);
+  const toggleBtn = dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle");
+  assert.ok(toggleBtn, "底层统计与归档覆盖默认折叠");
   await act(async () => {
-    toggleBtn.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    toggleBtn.click();
   });
 
   const text = dom.window.document.body.textContent ?? "";
-  assert.match(text, /观察组有拉取记录占比未知/u);
+  assert.match(text, /Skill 实际使用未知/u);
   assert.match(text, /服务端有记录 Job1/u);
-  assert.doesNotMatch(text, /100\.000%|100%|undefined|NaN|组内\s|组外/u);
+  assert.doesNotMatch(text, /100\.0%|100%|undefined|NaN|组内\s|组外/u);
 });
 
 test("SkillObservabilityPanel hides stale project data on the same frame when switching projects and ignores late responses", async (context) => {
@@ -314,7 +315,6 @@ test("SkillObservabilityPanel hides stale project data on the same frame when sw
       if (projectACalls === 1) {
         return { ...BASE_SUMMARY, project_id: projectA };
       }
-      // 模拟忽略 AbortSignal 的迟到响应。
       return new Promise<SkillObservabilitySummary>((resolve) => {
         resolveLateA = resolve;
       });
@@ -339,10 +339,9 @@ test("SkillObservabilityPanel hides stale project data on the same frame when sw
   await act(async () => {
     root.render(createElement(SkillObservabilityPanel, { projectId: projectB, refreshKey: 1, loadFn }));
   });
-  // 切换当帧与等待期间绝不得闪现项目 A 数据。
   const switchingText = dom.window.document.body.textContent ?? "";
   assert.doesNotMatch(switchingText, /1867/u);
-  assert.match(switchingText, /正在读取只读统计/u);
+  assert.match(switchingText, /正在读取统计/u);
 
   // 项目 A 迟到返回：必须被丢弃，不得污染项目 B。
   await act(async () => {
@@ -350,7 +349,7 @@ test("SkillObservabilityPanel hides stale project data on the same frame when sw
   });
   await flush();
   assert.doesNotMatch(dom.window.document.body.textContent ?? "", /1867/u);
-  assert.match(dom.window.document.body.textContent ?? "", /正在读取只读统计/u);
+  assert.match(dom.window.document.body.textContent ?? "", /正在读取统计/u);
 
   // 项目 B 正常返回：展示项目 B 的统计。
   await act(async () => {
@@ -372,6 +371,170 @@ test("SkillObservabilityPanel hides stale project data on the same frame when sw
     resolveLateA({ ...BASE_SUMMARY, project_id: projectB });
   });
   await flush();
-  assert.match(dom.window.document.body.textContent ?? "", /统计不可用（未知）/u);
+  assert.match(dom.window.document.body.textContent ?? "", /统计暂不可用（未知）/u);
   assert.doesNotMatch(dom.window.document.body.textContent ?? "", /1867/u);
+});
+
+test("SkillObservabilityPanel 展示逐 Skill 优化明细、仅看需优化筛选与平台 API 分布", async (context) => {
+  const { dom, root, flush } = await withDom(context);
+  const { SkillObservabilityPanel, JobSkillObservabilitySection } = await import("./SkillObservabilityPanel");
+
+  const richSummary: SkillObservabilitySummary = {
+    ...BASE_SUMMARY,
+    skill_items: [
+      {
+        selector: "official:idor-check",
+        source_kind: "external",
+        search_hit_count: 5,
+        pull_count: 1,
+        pull_count_source: "exact",
+        pulled_jobs: 1,
+        searched_not_pulled_count: 4,
+        pull_denied_count: 0,
+        pull_failed_count: 0,
+        adopted_count: 0,
+        feedback_recorded_count: 0,
+        feedback_unhelpful_count: 0,
+        last_used_at: "2026-12-26T09:00:00.000Z",
+        optimization_signal: "high_drop_off",
+      },
+      {
+        selector: "project:auth-bypass",
+        source_kind: "project",
+        search_hit_count: 3,
+        pull_count: 3,
+        pull_count_source: "exact",
+        pulled_jobs: 3,
+        searched_not_pulled_count: 0,
+        pull_denied_count: 0,
+        pull_failed_count: 0,
+        adopted_count: 2,
+        feedback_recorded_count: 2,
+        feedback_unhelpful_count: 0,
+        last_used_at: "2026-12-26T09:10:00.000Z",
+        optimization_signal: "healthy",
+      },
+    ],
+    platform_api_summary: [
+      {
+        operation: "emit_progress",
+        total_calls: 12,
+        ok_calls: 12,
+        denied_calls: 0,
+        error_calls: 0,
+        avg_duration_ms: 42,
+        last_called_at: "2026-12-26T09:12:00.000Z",
+      },
+    ],
+  };
+
+  await act(async () => {
+    root.render(
+      createElement(SkillObservabilityPanel, {
+        projectId: BASE_SUMMARY.project_id,
+        loadFn: async () => richSummary,
+      }),
+    );
+  });
+  await flush();
+
+  const text = dom.window.document.body.textContent ?? "";
+  assert.match(text, /official:idor-check/u);
+  assert.match(text, /project:auth-bypass/u);
+  assert.match(text, /高流失/u);
+  assert.match(text, /上报过程进度/u);
+  assert.ok(dom.window.document.querySelector('[title="emit_progress"]'));
+  assert.doesNotMatch(text, /\bemit_progress\b/u);
+  assert.match(text, /搜中未用 4/u);
+
+  const onlyAction = dom.window.document.querySelector<HTMLInputElement>("label.so-filter-check input");
+  assert.ok(onlyAction);
+  await act(async () => {
+    onlyAction.click();
+  });
+  const filteredText = dom.window.document.body.textContent ?? "";
+  assert.match(filteredText, /official:idor-check/u);
+  assert.doesNotMatch(filteredText, /project:auth-bypass/u);
+
+  const jobDetail: JobSkillObservabilitySummary = {
+    authorized: true,
+    catalog_scope: {
+      project_skill_count: 1,
+      project_memory_count: 0,
+      external_source_count: 1,
+      external_module_count: 5,
+      snapshot_at: "2026-12-26T09:00:00.000Z",
+      live_readable: true,
+    },
+    query_status: "matched",
+    pull_status: "server_returned",
+    client_read_evidence: "unknown",
+    feedback_status: "recorded",
+    archive_present: true,
+    business_skill_dedup_records: 1,
+    business_skill_request_count: 1,
+    business_skill_request_count_status: "exact",
+    project_memory_records: 0,
+    builtin_instruction_reads: "unknown",
+    evidence_label: "服务端有记录",
+    adoption_label: "已确认采用",
+    skill_records: [
+      {
+        selector: "project:auth-bypass",
+        source_kind: "project",
+        search_hits: 1,
+        pulled: true,
+        pull_requests: 1,
+        pull_denied: 0,
+        pull_failed: 0,
+        adopted: true,
+        feedback_outcome: "已采用",
+        status: "adopted",
+        last_at: "2026-12-26T09:00:00.000Z",
+      },
+      {
+        selector: "official:idor-check",
+        source_kind: "external",
+        search_hits: 2,
+        pulled: false,
+        pull_requests: 0,
+        pull_denied: 0,
+        pull_failed: 0,
+        adopted: null,
+        feedback_outcome: null,
+        status: "searched_only",
+        last_at: "2026-12-26T09:01:00.000Z",
+      },
+    ],
+    platform_api_summary: [
+      {
+        operation: "emit_finding",
+        total_calls: 2,
+        ok_calls: 1,
+        denied_calls: 1,
+        error_calls: 0,
+        avg_duration_ms: 28,
+        last_called_at: "2026-12-26T09:02:00.000Z",
+      },
+    ],
+    platform_api_calls: [
+      {
+        operation: "emit_finding",
+        status: "denied",
+        status_code: 403,
+        error_code: "OPERATION_NOT_ALLOWED",
+        duration_ms: 12,
+        at: "2026-12-26T09:02:00.000Z",
+      },
+    ],
+  };
+
+  await act(async () => {
+    root.render(createElement(JobSkillObservabilitySection, { summary: jobDetail }));
+  });
+  const jobText = dom.window.document.body.textContent ?? "";
+  assert.match(jobText, /使用 1 个 Skill/u);
+  assert.match(jobText, /搜中未用 1 个/u);
+  assert.match(jobText, /API 调用 2 次/u);
+  assert.match(jobText, /OPERATION_NOT_ALLOWED/u);
 });

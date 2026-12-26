@@ -274,9 +274,9 @@ test("运行详情展示 Attempt、外部效果、投递和用量摘要，并分
   assert.match(ledger, /total_tokens/);
   assert.match(panel, /gatewayUsage=\{detail\.usage\}/);
   const recon = readFileSync(new URL("./components/EffectReconciliationView.tsx", import.meta.url), "utf8");
-  assert.match(recon, /阻塞收口的未决外部效果/);
-  assert.match(recon, /待核实用量的网关请求（.*不阻塞业务收口/);
-  assert.match(recon, /管理员单条见证结清/);
+  assert.match(recon, /未决外部操作/);
+  assert.match(recon, /待核实用量/);
+  assert.match(recon, /人工核销/);
   assert.match(recon, /SearchableSelect/);
   assert.doesNotMatch(recon, /<select[\s>]/);
   const reportPanel = readFileSync(new URL("./ReportPanel.tsx", import.meta.url), "utf8");

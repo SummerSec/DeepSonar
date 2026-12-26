@@ -18,6 +18,7 @@ const KIND_RANK: Record<TaskActionKind, number> = {
   transient_retry: 3,
 };
 
+const ACTIVE_JOB_STATUSES = new Set(["pending", "claimed", "provisioning", "running", "waiting_human"]);
 const TERMINAL_JOB_STATUSES = new Set(["succeeded", "failed", "timeout", "cancelled", "orphan"]);
 
 export type ActionJobEffect = {
@@ -123,12 +124,20 @@ function isUnknownEffect(effect: ActionJobEffect): boolean {
   return effect.status === "unknown" || effect.status === "effect_pending";
 }
 
-function isBlockingUnknownEffect(effect: ActionJobEffect): boolean {
-  return isUnknownEffect(effect) && effect.usage_awaiting_verification !== true;
+function isBlockingUnknownEffect(effect: ActionJobEffect, jobStatus?: string | null): boolean {
+  if (!isUnknownEffect(effect) || effect.usage_awaiting_verification === true) return false;
+  // 活跃运行中的 effect_pending 属正常在途操作，不得误报为未决异常。
+  if (jobStatus && ACTIVE_JOB_STATUSES.has(jobStatus.toLowerCase()) && effect.status === "effect_pending") {
+    return false;
+  }
+  return true;
 }
 
-export function jobUnknownEffects(effects: readonly ActionJobEffect[] | undefined): ActionJobEffect[] {
-  return (effects ?? []).filter(isBlockingUnknownEffect);
+export function jobUnknownEffects(
+  effects: readonly ActionJobEffect[] | undefined,
+  jobStatus?: string | null,
+): ActionJobEffect[] {
+  return (effects ?? []).filter((effect) => isBlockingUnknownEffect(effect, jobStatus));
 }
 
 /** Replay is allowed only when a ledger exists and proves no unknown/pending effects. */
@@ -142,7 +151,7 @@ function interruptedJobLabel(job: ActionJob): string {
 }
 
 function projectInterruptedJobAction(job: ActionJob, status: "timeout" | "orphan"): TaskAction {
-  const unknown = jobUnknownEffects(job.unknown_effects);
+  const unknown = jobUnknownEffects(job.unknown_effects, status);
   if (!isInterruptedJobReplaySafe(job)) {
     return {
       id: `job:${job.id}:${status}`,
@@ -274,10 +283,10 @@ export function projectTaskActions(input: TaskActionInput): TaskAction[] {
       ? job.execution_state : null;
     if (current && (current.blocker || current.allowed_actions.includes("correct_proposal")
       || current.allowed_actions.includes("reconcile_effects") || current.allowed_actions.includes("request_recovery")
-      || jobUnknownEffects(job.unknown_effects).length > 0)) {
+      || jobUnknownEffects(job.unknown_effects, status).length > 0)) {
       const terminal = TERMINAL_JOB_STATUSES.has(status);
       const unknown = current.allowed_actions.includes("reconcile_effects") || current.blocker === "effects_require_reconciliation"
-        || jobUnknownEffects(job.unknown_effects).length > 0;
+        || jobUnknownEffects(job.unknown_effects, status).length > 0;
       const closedHuman = current.blocker === "human_request_closed"
         || (terminal && current.allowed_actions.some((action) => action === "wait_for_human" || action === "wait_for_platform"));
       const human = !terminal && !closedHuman && current.allowed_actions.includes("wait_for_human");
@@ -316,7 +325,7 @@ export function projectTaskActions(input: TaskActionInput): TaskAction[] {
       continue;
     }
     if (status === "failed") {
-      const unknown = jobUnknownEffects(job.unknown_effects);
+      const unknown = jobUnknownEffects(job.unknown_effects, status);
       if (unknown.length > 0) {
         const first = unknown[0];
         actions.push(projectUnknownEffectAction({
@@ -338,6 +347,16 @@ export function projectTaskActions(input: TaskActionInput): TaskAction[] {
         next_state: status,
         priority: "high",
       });
+      continue;
+    }
+    const activeUnknown = jobUnknownEffects(job.unknown_effects, status);
+    if (activeUnknown.length > 0) {
+      const first = activeUnknown[0];
+      actions.push(projectUnknownEffectAction({
+        jobId: job.id,
+        effectId: first?.effect_id || job.id,
+        effectKind: first?.effect_kind,
+      }));
     }
   }
 
@@ -475,16 +494,27 @@ export function projectJobActions(input: {
   effects?: readonly ActionJobEffect[];
   gatewayDiagnostic?: import("../GatewayStreamDiagnosticView").GatewayStreamFailureDiagnostic | null;
 }): { actions: TaskAction[]; repair: RepairFeedback | null } {
+  const status = (input.job.status ?? "").toLowerCase();
+  const isActive = ACTIVE_JOB_STATUSES.has(status);
   const ledger = input.effects;
   const hasLedger = Array.isArray(ledger);
-  const unknown = jobUnknownEffects(ledger ?? input.job.unknown_effects);
+  const unknown = jobUnknownEffects(ledger ?? input.job.unknown_effects, status);
   const settled = (ledger ?? []).filter((effect) => effect.status === "settled");
   const job: ActionJob = {
     ...input.job,
     replay_safe: hasLedger ? unknown.length === 0 : input.job.replay_safe,
     unknown_effects: hasLedger ? unknown : input.job.unknown_effects,
   };
-  const status = (job.status ?? "").toLowerCase();
+  const current = job.execution_state?.authority === "scheduler" && job.execution_state.status === status
+    ? job.execution_state : null;
+  const hasActiveIssue =
+    Boolean(job.error)
+    || unknown.length > 0
+    || Boolean(current?.blocker)
+    || current?.allowed_actions.includes("reconcile_effects") === true;
+  if (isActive && !hasActiveIssue) {
+    return { actions: [], repair: null };
+  }
   const failed = ["failed", "timeout", "orphan"].includes(status) || Boolean(job.error) || unknown.length > 0;
   const repair = failed
     ? projectRepairFeedback({
