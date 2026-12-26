@@ -156,6 +156,65 @@ public static class UpgradeWindows {
       }
     }
   }
+  static int ReadExact(Stream input,byte[] buffer,int offset,int count) {
+    int total=0;
+    while(total<count) {
+      int read=input.Read(buffer,offset+total,count-total);
+      if(read==0) return total;
+      total+=read;
+    }
+    return total;
+  }
+  public static string ReadHeaderLine(Stream input,int maxBytes) {
+    using(var ms=new MemoryStream()) {
+      try {
+        while(ms.Length<maxBytes) {
+          int b=input.ReadByte();
+          if(b==-1) throw Failure();
+          if(b==10) return Encoding.UTF8.GetString(ms.GetBuffer(),0,(int)ms.Length);
+          ms.WriteByte((byte)b);
+        }
+        throw Failure();
+      } finally {Array.Clear(ms.GetBuffer(),0,(int)ms.Length);}
+    }
+  }
+  public static void WritePrivateStream(string path,Stream input) {
+    path=CheckPath(path); string temporary=path+"."+Guid.NewGuid().ToString("N")+".tmp";
+    Directory.CreateDirectory(Path.GetDirectoryName(path));CheckPath(path);
+    byte[] lenBuf=new byte[4]; byte[] buffer=new byte[262144];
+    try {
+      IntPtr handle=Open(temporary,0xC0020000,0,1,0x08000000); // CREATE_NEW + SEQUENTIAL_SCAN
+      using(var safe=new SafeFileHandle(handle,true)) {
+        PrivateHandle(handle);
+        using(var stream=new FileStream(safe,FileAccess.ReadWrite,1048576)) {
+          while(true) {
+            if(ReadExact(input,lenBuf,0,4)!=4) throw Failure();
+            uint chunkLen=((uint)lenBuf[0]<<24)|((uint)lenBuf[1]<<16)|((uint)lenBuf[2]<<8)|(uint)lenBuf[3];
+            if(chunkLen==0) {
+              if(input.ReadByte()!=-1) throw Failure();
+              break;
+            }
+            if(chunkLen>16777216u) throw Failure();
+            int remaining=(int)chunkLen;
+            while(remaining>0) {
+              int want=Math.Min(remaining,buffer.Length);
+              int read=input.Read(buffer,0,want);
+              if(read==0) throw Failure();
+              stream.Write(buffer,0,read);
+              remaining-=read;
+            }
+          }
+          stream.Flush();
+          if(!FlushFileBuffers(handle)) throw Failure();
+        }
+      }
+      Rename(temporary,path);
+    } finally {
+      Array.Clear(lenBuf,0,lenBuf.Length);
+      Array.Clear(buffer,0,buffer.Length);
+      if(File.Exists(temporary))File.Delete(temporary);
+    }
+  }
   public static void WritePrivate(string path,string encoded) {
     path=CheckPath(path); string temporary=path+"."+Guid.NewGuid().ToString("N")+".tmp";
     Directory.CreateDirectory(Path.GetDirectoryName(path));CheckPath(path);

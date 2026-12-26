@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { gzipSync } from 'node:zlib';
-import { upgrade, assertDrained, forwardVersion, verifyBackup } from './platform-upgrade.mjs';
+import { createGzip, gzipSync } from 'node:zlib';
+import { createHash } from 'node:crypto';
+import { createWriteStream } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
+import { Readable, Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { upgrade, assertDrained, forwardVersion, verifyBackup, verifyBackupFile, streamVerifiedBackupFile } from './platform-upgrade.mjs';
 import { hostAdapter, platformValues } from './platform-upgrade-host.mjs';
 
 function fixture(fail) {
@@ -87,6 +92,67 @@ test('backup rejects empty gzip, nonarchive, corrupt compressed data and checksu
   assert.equal(verified.hash.length, 64);
   assert.throws(() => verifyBackup(bytes, '0'.repeat(64)), /checksum/);
   for (const bad of [Buffer.alloc(0), gzipSync(Buffer.alloc(0)), gzipSync(Buffer.from('SQL')), bytes.subarray(0, bytes.length - 1)]) assert.throws(() => verifyBackup(bad));
+});
+
+test('streaming backup verification handles >512 MiB uncompressed archives and rejects corruption', async t => {
+  const temp = mkdtempSync(join(tmpdir(), 'ds-verify-stream-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+
+  // Generate a 520 MiB uncompressed PGDMP archive (all-zero body compresses to ~520 KiB on disk),
+  // which exceeds the legacy 512 MiB gunzipSync cap while verifying quickly in O(1) memory.
+  const largePath = join(temp, 'large.dump.gz');
+  const zeroChunk = Buffer.alloc(1024 * 1024);
+  const chunkCount = 520;
+  async function* generateLargeDump() {
+    yield Buffer.from('PGDMP');
+    for (let i = 0; i < chunkCount; i++) yield zeroChunk;
+  }
+  await pipeline(Readable.from(generateLargeDump()), createGzip({ level: 1 }), createWriteStream(largePath));
+  const expectedLargeHash = createHash('sha256').update(readFileSync(largePath)).digest('hex');
+  const largeVerified = await verifyBackupFile(largePath, expectedLargeHash);
+  assert.equal(largeVerified.hash, expectedLargeHash);
+  assert.equal(largeVerified.uncompressedBytes, chunkCount * zeroChunk.length + 5);
+  await assert.rejects(verifyBackupFile(largePath, '0'.repeat(64)), /checksum/);
+
+  // Invalid inputs must all fail closed.
+  const validBytes = gzipSync(Buffer.from('PGDMP valid archive payload'));
+  const badCases = [
+    ['empty.gz', Buffer.alloc(0), /empty backup/],
+    ['empty-gzip.gz', gzipSync(Buffer.alloc(0)), /nonempty PostgreSQL custom archive/],
+    ['header-only.gz', gzipSync(Buffer.from('PGDMP')), /nonempty PostgreSQL custom archive/],
+    ['non-pgdmp.gz', gzipSync(Buffer.from('SQL plain dump')), /nonempty PostgreSQL custom archive/],
+    ['truncated.gz', validBytes.subarray(0, validBytes.length - 1), /unexpected end of file|Z_BUF_ERROR/],
+    ['trailing-garbage.gz', Buffer.concat([validBytes, Buffer.from('corrupt-tail')]), /.+/],
+  ];
+  for (const [name, payload, pattern] of badCases) {
+    const filePath = join(temp, name);
+    await writeFile(filePath, payload);
+    await assert.rejects(verifyBackupFile(filePath), pattern, name);
+  }
+
+  // Early EPIPE on sink must still verify the full file hash and trailing gzip integrity.
+  const earlyCloseSink = () => {
+    const sink = new Writable({
+      write(_chunk, _enc, callback) {
+        callback(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+      },
+    });
+    return sink;
+  };
+  const validEarlyPath = join(temp, 'valid-early.dump.gz');
+  await writeFile(validEarlyPath, validBytes);
+  const validHash = createHash('sha256').update(validBytes).digest('hex');
+  const earlyOk = await streamVerifiedBackupFile(validEarlyPath, { expectedHash: validHash, sink: earlyCloseSink(), allowSinkEarlyClose: true });
+  assert.equal(earlyOk.hash, validHash);
+  await assert.rejects(
+    streamVerifiedBackupFile(validEarlyPath, { expectedHash: '0'.repeat(64), sink: earlyCloseSink(), allowSinkEarlyClose: true }),
+    /checksum/,
+  );
+  const corruptTailPath = join(temp, 'corrupt-tail.dump.gz');
+  await writeFile(corruptTailPath, Buffer.concat([validBytes, Buffer.from('not-valid-gzip-trailer')]));
+  await assert.rejects(
+    streamVerifiedBackupFile(corruptTailPath, { sink: earlyCloseSink(), allowSinkEarlyClose: true }),
+  );
 });
 
 test('rollback preserves database writes and keeps claims paused while reverting images', async () => {

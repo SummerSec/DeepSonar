@@ -6,7 +6,10 @@ import {join, win32} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawn, spawnSync} from 'node:child_process';
 import {once} from 'node:events';
-import {windowsUpgradeOperation, withWindowsUpgradeLock} from './platform-upgrade-windows.mjs';
+import {EventEmitter} from 'node:events';
+import {PassThrough} from 'node:stream';
+import {createHash, randomBytes} from 'node:crypto';
+import {windowsUpgradeOperation, windowsUpgradeWriteStream, withWindowsUpgradeLock, assertWindowsPrivateFile} from './platform-upgrade-windows.mjs';
 
 test('Windows bridge keeps paths and private bytes on stdin and suppresses native diagnostics', () => {
   let captured;
@@ -41,6 +44,145 @@ test('uncertain release response is not retried', async () => {
   const operation=request=>{if(request.action==='acquire')return {handle:'120',owner_creation:'123456'};if(request.action==='release'){releases++;throw new Error('lost response');}return {ok:true};};
   await assert.rejects(withWindowsUpgradeLock('C:\\deployment\\lock',async()=>{},{operation}),/lost response/);
   assert.equal(releases,1);
+});
+
+function createMockWindowsStreamProcess({reply = '{"ok":true}\n', stderr = '', status = 0} = {}) {
+  const child = new EventEmitter();
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderrStream = new PassThrough();
+  const received = [];
+  let stdinClosed = false;
+  stdin.on('data', chunk => received.push(Buffer.from(chunk)));
+  stdin.on('end', () => {
+    stdinClosed = true;
+    if (stderr) stderrStream.write(stderr);
+    stderrStream.end();
+    if (reply !== null) stdout.write(reply);
+    stdout.end();
+    queueMicrotask(() => child.emit('close', status, null));
+  });
+  stdin.on('close', () => {
+    if (!stdinClosed) {
+      stdinClosed = true;
+      stderrStream.end();
+      stdout.end();
+      queueMicrotask(() => child.emit('close', 1, null));
+    }
+  });
+  child.stdin = stdin;
+  child.stdout = stdout;
+  child.stderr = stderrStream;
+  child.kill = () => {
+    if (!stdinClosed) {
+      stdinClosed = true;
+      child.emit('close', null, 'SIGTERM');
+    }
+  };
+  return {child, getReceived: () => Buffer.concat(received)};
+}
+
+function decodeFramedStream(raw) {
+  const newline = raw.indexOf(0x0a);
+  assert.ok(newline > 0, 'expected newline-delimited UTF-8 JSON header');
+  const header = JSON.parse(raw.subarray(0, newline).toString('utf8'));
+  let offset = newline + 1;
+  const payload = [];
+  let sawCommit = false;
+  while (offset < raw.length) {
+    assert.ok(offset + 4 <= raw.length, 'truncated frame header');
+    const len = raw.readUInt32BE(offset);
+    offset += 4;
+    if (len === 0) {
+      sawCommit = true;
+      assert.equal(offset, raw.length, 'commit sentinel must end the stream');
+      break;
+    }
+    assert.ok(offset + len <= raw.length, 'truncated frame body');
+    payload.push(raw.subarray(offset, offset + len));
+    offset += len;
+  }
+  return {header, payload: Buffer.concat(payload), sawCommit};
+}
+
+test('Windows streaming write frames raw binary chunks without Base64, borrows lock lease, and suppresses diagnostics', async () => {
+  const captured = [];
+  const rawBytes = Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+  const operation = request => request.action === 'acquire' ? {handle: '240', owner_creation: '987654'} : {ok: true};
+
+  let late;
+  await withWindowsUpgradeLock('C:\\deployment\\lock', async () => {
+    const mock = createMockWindowsStreamProcess();
+    const spawnImpl = (exe, args, options) => {
+      captured.push({exe, args, options});
+      return mock.child;
+    };
+    const result = await windowsUpgradeWriteStream('C:\\private\\backup.dump.gz', async sink => {
+      sink.write(rawBytes.subarray(0, 3));
+      sink.write(rawBytes.subarray(3));
+      return 'done';
+    }, {spawnImpl});
+    assert.equal(result, 'done');
+    assert.equal(captured[0].args.includes('-StreamWrite'), true);
+    assert.equal(captured[0].args.includes('C:\\private\\backup.dump.gz'), false);
+    const decoded = decodeFramedStream(mock.getReceived());
+    assert.equal(decoded.header.action, 'write_stream');
+    assert.equal(decoded.header.path, 'C:\\private\\backup.dump.gz');
+    assert.equal(decoded.header.lock_lease.owner_pid, 77);
+    assert.equal(decoded.header.lock_lease.handle, '240');
+    assert.equal(decoded.sawCommit, true);
+    assert.deepEqual(decoded.payload, rawBytes);
+
+    late = new Promise(resolve => setTimeout(async () => {
+      await assert.rejects(windowsUpgradeWriteStream('C:\\private\\late.bin', async () => {}, {spawnImpl}), /scope already closed/);
+      resolve();
+    }, 10));
+  }, {operation, ownerPid: 77});
+  await late;
+
+  // Backend failures suppress private stdout/stderr diagnostics and map lock busy code.
+  await assert.rejects(
+    windowsUpgradeWriteStream('C:\\private\\secret-path.bin', async sink => { sink.write(Buffer.from('data')); }, {
+      spawnImpl: () => createMockWindowsStreamProcess({reply: 'secret-stdout', stderr: 'secret-stderr', status: 1}).child,
+    }),
+    error => /Windows upgrade backend failed/.test(error.message) && !error.message.includes('secret-stdout') && !error.message.includes('secret-stderr'),
+  );
+  await assert.rejects(
+    windowsUpgradeWriteStream('C:\\private\\busy.bin', async sink => { sink.write(Buffer.from('data')); }, {
+      spawnImpl: () => createMockWindowsStreamProcess({reply: '{"ok":false,"code":"WINDOWS_UPGRADE_LOCK_BUSY"}\n', status: 1}).child,
+    }),
+    /another upgrade process holds the deployment lock/,
+  );
+
+  // Mid-stream writer failure must never send the 0x00000000 commit sentinel.
+  const aborted = createMockWindowsStreamProcess();
+  await assert.rejects(
+    windowsUpgradeWriteStream('C:\\private\\aborted.bin', async sink => {
+      sink.write(Buffer.from('partial'));
+      throw new Error('pg_dump crashed');
+    }, {spawnImpl: () => aborted.child, abortGraceMs: 200}),
+    /pg_dump crashed/,
+  );
+  const abortedDecoded = decodeFramedStream(aborted.getReceived());
+  assert.equal(abortedDecoded.sawCommit, false);
+});
+
+test('native Windows streaming private write operates inside borrowed lock lease', {skip:process.platform!=='win32',timeout:120000}, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'upgrade-windows-stream-'));
+  t.after(() => rm(directory, {recursive: true, force: true, maxRetries: 10, retryDelay: 100}));
+  const lockFile = join(directory, 'upgrade.lock');
+  const backupFile = join(directory, 'maintenance-stream.dump.gz');
+  const payload = randomBytes(10 * 1024 * 1024);
+  const expectedHash = createHash('sha256').update(payload).digest('hex');
+  await withWindowsUpgradeLock(lockFile, async () => {
+    await windowsUpgradeWriteStream(backupFile, async sink => {
+      for (let offset = 0; offset < payload.length; offset += 512 * 1024) {
+        sink.write(payload.subarray(offset, Math.min(offset + 512 * 1024, payload.length)));
+      }
+    });
+  });
+  assertWindowsPrivateFile(backupFile);
+  assert.equal(createHash('sha256').update(await readFile(backupFile)).digest('hex'), expectedHash);
 });
 
 test('native Windows orphaned I/O helper retains the kernel lock after owner termination', {skip:process.platform!=='win32',timeout:120000}, async t => {
