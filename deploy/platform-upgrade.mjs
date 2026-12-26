@@ -1,6 +1,8 @@
 // Shared host upgrade state machine. Node >= 22; no Scheduler/Job execution path.
 import { createHash } from 'node:crypto';
-import { gunzipSync } from 'node:zlib';
+import { createReadStream } from 'node:fs';
+import { Transform } from 'node:stream';
+import { createGunzip, gunzipSync } from 'node:zlib';
 import { preflightBlock } from './platform-upgrade-preflight.mjs';
 
 export function forwardVersion(current, target) {
@@ -28,6 +30,158 @@ export function verifyBackup(bytes, expectedHash) {
   const dump = gunzipSync(bytes, { maxOutputLength: 512 * 1024 * 1024 });
   if (dump.length <= 5 || dump.subarray(0, 5).toString() !== 'PGDMP') throw new Error('backup is not a nonempty PostgreSQL custom archive');
   return { hash, dump };
+}
+
+/**
+ * Stream-verify a gzipped PostgreSQL custom archive on disk without buffering
+ * the archive or enforcing a 512 MiB decompression ceiling. When `sink` is given
+ * and `allowSinkEarlyClose` is true (e.g. `pg_restore --list` exiting once the
+ * TOC is parsed), the file stream continues to EOF so SHA-256 and gzip trailer
+ * integrity are still fully checked.
+ */
+export async function streamVerifiedBackupFile(filePath, { expectedHash, sink = null, allowSinkEarlyClose = false, signal } = {}) {
+  const hash = createHash('sha256');
+  const gunzip = createGunzip();
+  const source = createReadStream(filePath);
+  const magic = [];
+  let compressedBytes = 0;
+  let uncompressedBytes = 0;
+  let sinkClosed = !sink;
+  let sinkEnding = false;
+  let waitingForDrain = false;
+  let settled = false;
+
+  const hasher = new Transform({
+    transform(chunk, _encoding, callback) {
+      compressedBytes += chunk.length;
+      hash.update(chunk);
+      callback(null, chunk);
+    },
+  });
+
+  return new Promise((resolve, reject) => {
+    const cleanupSignal = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    const fail = error => {
+      if (settled) return;
+      settled = true;
+      cleanupSignal();
+      source.destroy();
+      hasher.destroy();
+      gunzip.destroy();
+      if (sink && !sinkClosed) {
+        sinkClosed = true;
+        sink.destroy();
+      }
+      reject(error);
+    };
+    const complete = digest => {
+      if (settled) return;
+      settled = true;
+      cleanupSignal();
+      resolve({ hash: digest, bytes: compressedBytes, uncompressedBytes });
+    };
+    const onAbort = () => fail(signal.reason ?? new Error('backup verification aborted'));
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    let pendingDigest = null;
+    const finishEndingSink = () => {
+      if (!sinkEnding || settled) return;
+      sinkEnding = false;
+      sinkClosed = true;
+      complete(pendingDigest);
+    };
+
+    const onSinkCloseOrError = error => {
+      if (settled) return;
+      const code = error?.code;
+      const earlyClose = allowSinkEarlyClose && (!error || code === 'EPIPE' || code === 'EOF' || code === 'ERR_STREAM_DESTROYED' || code === 'ECONNRESET');
+      if (earlyClose) {
+        if (sinkEnding) {
+          finishEndingSink();
+          return;
+        }
+        sinkClosed = true;
+        waitingForDrain = false;
+        gunzip.resume();
+        return;
+      }
+      fail(error ?? new Error('backup consumer stream closed unexpectedly'));
+    };
+
+    if (sink) {
+      sink.on('error', onSinkCloseOrError);
+      sink.on('close', () => {
+        if (!sinkClosed) onSinkCloseOrError(null);
+      });
+    }
+
+    source.on('error', fail);
+    hasher.on('error', fail);
+    gunzip.on('error', error => fail(compressedBytes === 0 ? new Error('empty backup') : error));
+    gunzip.on('data', chunk => {
+      if (settled) return;
+      uncompressedBytes += chunk.length;
+      if (magic.length < 5) {
+        const needed = 5 - magic.length;
+        for (let i = 0; i < Math.min(needed, chunk.length); i++) magic.push(chunk[i]);
+        if (magic.length === 5 && Buffer.from(magic).toString('ascii') !== 'PGDMP') {
+          fail(new Error('backup is not a nonempty PostgreSQL custom archive'));
+          return;
+        }
+      }
+      if (sink && !sinkClosed) {
+        const ok = sink.write(chunk);
+        if (!ok && !waitingForDrain) {
+          waitingForDrain = true;
+          gunzip.pause();
+          sink.once('drain', () => {
+            waitingForDrain = false;
+            if (!settled && !sinkClosed) gunzip.resume();
+          });
+        }
+      }
+    });
+
+    gunzip.on('end', () => {
+      if (settled) return;
+      if (compressedBytes === 0) {
+        fail(new Error('empty backup'));
+        return;
+      }
+      const digest = hash.digest('hex');
+      if (expectedHash && digest !== expectedHash) {
+        fail(new Error('backup checksum mismatch'));
+        return;
+      }
+      if (uncompressedBytes <= 5 || Buffer.from(magic).toString('ascii') !== 'PGDMP') {
+        fail(new Error('backup is not a nonempty PostgreSQL custom archive'));
+        return;
+      }
+      if (sink && !sinkClosed) {
+        pendingDigest = digest;
+        sinkEnding = true;
+        sink.once('finish', finishEndingSink);
+        sink.end();
+      } else {
+        complete(digest);
+      }
+    });
+
+    source.pipe(hasher).pipe(gunzip);
+  });
+}
+
+export function verifyBackupFile(filePath, expectedHash) {
+  return streamVerifiedBackupFile(filePath, { expectedHash });
 }
 
 // Every adapter operation is awaited. Journal writes precede mutating operations;
