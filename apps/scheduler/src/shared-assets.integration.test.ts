@@ -587,7 +587,6 @@ if (!testDatabaseUrl) {
         assert.equal(restoredDetail.json().usage.observation_state, "no_recorded_usage");
         assert.ok(restoredDetail.json().retention.hold_reasons.includes("within_retention_window"));
         await sql`UPDATE shared_assets SET restored_at = NULL WHERE id = ${asset.id}`;
-        await sql`DELETE FROM audit_logs WHERE resource_id = ${asset.id} AND action IN ('shared_asset.retention.archive','shared_asset.restore')`;
 
         // 无策略行时并发提交独立部分 PATCH，不得相互覆盖字段（platform_enabled 与 retention_enabled=false 须同时生效）。
         const [patchPlatform, patchDisable] = await Promise.all([
@@ -626,32 +625,37 @@ if (!testDatabaseUrl) {
         assert.equal(policy.statusCode, 200, policy.payload);
 
         // 模拟归档提交与关闭策略并发：持有父项目 FOR NO KEY UPDATE 锁期间启动 sweep，
-        // 确认 sweep 进入锁等待后写入 retention_enabled=false 并提交，sweep 醒来后必须重读最新策略并跳过归档。
-        const raceResult = await sql.begin(async (tx) => {
-          await tx`SELECT id FROM projects WHERE id = ${projectId} FOR NO KEY UPDATE`;
-          const sweepPromise = sharedModule.sweepProjectSharedAssetRetention({ projectId, dryRun: false });
-          let waiting = false;
-          for (let attempt = 0; attempt < 100; attempt += 1) {
-            const locks = await sql`
-              SELECT 1 FROM pg_stat_activity
-               WHERE datname = current_database()
-                 AND wait_event_type = 'Lock'
-                 AND query LIKE '%FROM projects%FOR SHARE%'
-               LIMIT 1`;
-            if (locks.length > 0) {
-              waiting = true;
-              break;
+        // 确认 sweep 进入锁等待后写入 retention_enabled=false 并提交事务释放锁，再等待 sweep 返回并确认跳过归档。
+        let sweepPromise: ReturnType<typeof sharedModule.sweepProjectSharedAssetRetention> | undefined;
+        try {
+          await sql.begin(async (tx) => {
+            await tx`SELECT id FROM projects WHERE id = ${projectId} FOR NO KEY UPDATE`;
+            sweepPromise = sharedModule.sweepProjectSharedAssetRetention({ projectId, dryRun: false });
+            let waiting = false;
+            for (let attempt = 0; attempt < 100; attempt += 1) {
+              const locks = await sql`
+                SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database()
+                   AND wait_event_type = 'Lock'
+                   AND query LIKE '%FROM projects%FOR SHARE%'
+                 LIMIT 1`;
+              if (locks.length > 0) {
+                waiting = true;
+                break;
+              }
+              await new Promise((resolve) => setTimeout(resolve, 20));
             }
-            await new Promise((resolve) => setTimeout(resolve, 20));
-          }
-          assert.equal(waiting, true, "归档提交事务应等待父项目行锁释放");
-          await tx`
-            UPDATE shared_asset_project_policies
-               SET retention_enabled = false, revision = revision + 1, updated_at = now()
-             WHERE project_id = ${projectId}`;
-          return sweepPromise;
-        });
-        assert.equal(raceResult.archived_count, 0);
+            assert.equal(waiting, true, "归档提交事务应等待父项目行锁释放");
+            await tx`
+              UPDATE shared_asset_project_policies
+                 SET retention_enabled = false, revision = revision + 1, updated_at = now()
+               WHERE project_id = ${projectId}`;
+          });
+          const raceResult = await sweepPromise!;
+          assert.equal(raceResult.archived_count, 0);
+        } finally {
+          await sweepPromise?.catch(() => {});
+        }
         await assertStatus("active");
         const reenable = await app.inject({ method: "PATCH", url: `${directory}/policy`, headers: auth,
           payload: { retention_enabled: true, retention_days: 30 } });
@@ -729,7 +733,12 @@ if (!testDatabaseUrl) {
         assert.deepEqual(await readKnowledgeBlob(sql, String(refs.catalog_snapshot_hash)), catalog);
         const actions = await sql`SELECT action FROM audit_logs WHERE resource_id=${asset.id}
           AND action IN ('shared_asset.retention.archive','shared_asset.restore') ORDER BY id`;
-        assert.deepEqual(actions.map(row => row.action), ["shared_asset.retention.archive", "shared_asset.restore"]);
+        assert.deepEqual(actions.map(row => row.action), [
+          "shared_asset.retention.archive",
+          "shared_asset.restore",
+          "shared_asset.retention.archive",
+          "shared_asset.restore",
+        ]);
       });
 
       await sql`DELETE FROM findings WHERE id=${findingId}`;
