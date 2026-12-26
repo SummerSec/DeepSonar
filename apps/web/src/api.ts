@@ -184,6 +184,15 @@ export interface DashboardOps {
       tasks_with_findings: number;
       tasks: number;
     };
+    vulnology?: {
+      total: number;
+      proved: number;
+      rejected: number;
+      deduction_only: number;
+      unavailable: number;
+      would_block: number;
+      blocking: number;
+    };
   };
   jobs: {
     statuses: DashboardStatusBucket[];

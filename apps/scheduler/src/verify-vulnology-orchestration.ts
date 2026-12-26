@@ -258,6 +258,7 @@ export async function applyVulnologyInVerifyTx(
     return;
   }
   await applyVulnologyGateToConfirm(input.finding, input.evidence, input.gate, input.strategy, {
+    projectId: input.projectId,
     subjectRevision: input.subjectRevision,
     originJobId: input.originJobId,
     resolveAuthoritativeDigests: createAuthoritativeVulnologyDigestResolver(tx, input.projectId),

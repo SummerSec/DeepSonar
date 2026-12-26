@@ -56,6 +56,16 @@ export interface DashboardOpsDuration {
   p95_ms: number | null;
 }
 
+export interface DashboardOpsVulnologySummary {
+  total: number;
+  proved: number;
+  rejected: number;
+  deduction_only: number;
+  unavailable: number;
+  would_block: number;
+  blocking: number;
+}
+
 export interface DashboardOps {
   generated_at: string;
   calendar_timezone: string;
@@ -77,6 +87,8 @@ export interface DashboardOps {
       tasks_with_findings: number;
       tasks: number;
     };
+    /** 只读聚合 findings.raw_json->verification_state->vulnology 判定与拦截计数。 */
+    vulnology?: DashboardOpsVulnologySummary;
   };
   jobs: {
     statuses: DashboardStatusBucket[];
@@ -150,6 +162,7 @@ export function buildDashboardOps(input: {
   findingsSeverity: Iterable<{ key: string; count: number }>;
   findingsDisposition: Iterable<{ key: string; count: number }>;
   findingsVerify: Iterable<{ key: string; count: number }>;
+  vulnology?: DashboardOpsVulnologySummary;
   coverage: { projects_with_findings: number; tasks_with_findings: number };
   highRisk: readonly DashboardOpsHighRiskItem[];
   highRiskTotal: number;
@@ -224,6 +237,7 @@ export function buildDashboardOps(input: {
         tasks_with_findings: input.coverage.tasks_with_findings,
         tasks: input.tasks,
       },
+      ...(input.vulnology ? { vulnology: input.vulnology } : {}),
     },
     jobs: {
       statuses: jobDist,
@@ -287,6 +301,7 @@ export async function loadDashboardOps(
     coverageTasks,
     highRiskRows,
     highRiskTotal,
+    vulnologyRows,
     finishedRows,
     waitingHuman,
     rules,
@@ -340,6 +355,38 @@ export async function loadDashboardOps(
       WHERE severity = ANY(${HIGH_RISK_SEVERITIES as unknown as string[]})
         AND COALESCE(disposition, 'open') IN ('open', 'accepted', 'human_reproducing')
         AND (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)`,
+    sql<{
+      total: number;
+      proved: number;
+      rejected: number;
+      deduction_only: number;
+      unavailable: number;
+      would_block: number;
+      blocking: number;
+    }[]>`
+      SELECT
+        COUNT(*)::int AS total,
+        COUNT(*) FILTER (WHERE raw_json->'verification_state'->'vulnology'->>'status' = 'proved')::int AS proved,
+        COUNT(*) FILTER (WHERE raw_json->'verification_state'->'vulnology'->>'status' = 'rejected')::int AS rejected,
+        COUNT(*) FILTER (WHERE raw_json->'verification_state'->'vulnology'->>'status' = 'deduction_only')::int AS deduction_only,
+        COUNT(*) FILTER (WHERE raw_json->'verification_state'->'vulnology'->>'status' = 'unavailable')::int AS unavailable,
+        COUNT(*) FILTER (
+          WHERE CASE
+            WHEN jsonb_typeof(raw_json->'verification_state'->'vulnology'->'would_block') = 'boolean'
+              THEN (raw_json->'verification_state'->'vulnology'->>'would_block')::boolean
+            ELSE false
+          END
+        )::int AS would_block,
+        COUNT(*) FILTER (
+          WHERE CASE
+            WHEN jsonb_typeof(raw_json->'verification_state'->'vulnology'->'blocking') = 'boolean'
+              THEN (raw_json->'verification_state'->'vulnology'->>'blocking')::boolean
+            ELSE false
+          END
+        )::int AS blocking
+      FROM findings
+      WHERE jsonb_typeof(raw_json->'verification_state'->'vulnology') = 'object'
+        AND (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)`,
     sql<Record<string, unknown>[]>`
       SELECT type, status, started_at, finished_at, error
       FROM jobs
@@ -379,6 +426,15 @@ export async function loadDashboardOps(
       created_at: asIso(row.created_at) ?? window.now.toISOString(),
     })),
     highRiskTotal: asCount(highRiskTotal[0]?.count),
+    vulnology: {
+      total: asCount(vulnologyRows[0]?.total),
+      proved: asCount(vulnologyRows[0]?.proved),
+      rejected: asCount(vulnologyRows[0]?.rejected),
+      deduction_only: asCount(vulnologyRows[0]?.deduction_only),
+      unavailable: asCount(vulnologyRows[0]?.unavailable),
+      would_block: asCount(vulnologyRows[0]?.would_block),
+      blocking: asCount(vulnologyRows[0]?.blocking),
+    },
     finishedJobs: finishedRows.map((row) => ({
       type: asText(row.type),
       status: asText(row.status),
