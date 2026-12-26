@@ -3,6 +3,7 @@ import { resolveProductVersion } from "../../product-version.js";
 import { workerAdmissionMatches, workerGenerationTokenMatches, WORKER_PROTOCOL_VERSION, type WorkerAdmission, type WorkerUpgradeState } from "./admission.js";
 import { config } from "../../config.js";
 import { sql } from "../../db.js";
+import { warnSwallowedError } from "../../safe-error-log.js";
 import { parseRemoteWorkerEndpoint, type WorkerEndpointPolicy } from "./endpoint.js";
 import { workerPtyCircuit } from "./pty-circuit.js";
 import {
@@ -224,8 +225,17 @@ async function upsertLocalNode(input: PersistNodeInput): Promise<DispatchableWor
     return upserted;
   });
   rememberWorkerApiKey(input.id, input.apiKey);
+  await notifyWorkerCapacityAvailable();
   const counts = await leaseCounts();
   return fromRow(row, counts.get(row.id) ?? 0);
+}
+
+async function notifyWorkerCapacityAvailable(): Promise<void> {
+  try {
+    await sql`SELECT pg_notify('deepsonar_jobs', 'worker_capacity_available')`;
+  } catch (error) {
+    warnSwallowedError("worker-nodes-registry", "notify_worker_capacity", error);
+  }
 }
 
 export async function registerRemoteWorker(input: WorkerAdmission & {
@@ -277,6 +287,7 @@ export async function registerRemoteWorker(input: WorkerAdmission & {
       return { row, nodeToken: existing ? input.existingNodeToken! : token.plaintext };
     });
     rememberWorkerApiKey(id, input.apiKey);
+    await notifyWorkerCapacityAvailable();
     const counts = await leaseCounts();
     return { node: fromRow(result.row, counts.get(id) ?? 0), nodeToken: result.nodeToken };
   } catch (error) {
@@ -342,7 +353,10 @@ export async function heartbeatWorker(input: WorkerAdmission & {
     return updated;
   });
   if (!result) return null;
-  if (result.status === "online" && input.apiKey) rememberWorkerApiKey(result.id, input.apiKey);
+  if (result.status === "online") {
+    if (input.apiKey) rememberWorkerApiKey(result.id, input.apiKey);
+    await notifyWorkerCapacityAvailable();
+  }
   const counts = await leaseCounts();
   return fromRow(result, counts.get(result.id) ?? 0);
 }
@@ -397,6 +411,66 @@ export async function forgetWorkerNode(id: string): Promise<DispatchableWorker |
   apiKeys.delete(id);
   workerPtyCircuit.forget(id);
   return node;
+}
+
+export async function countAvailableWorkerPlaneSlots(
+  db: typeof sql = sql,
+  options: { now?: number; requireLocal?: boolean } = {},
+): Promise<number> {
+  const knownIds = [...apiKeys.keys()];
+  if (knownIds.length === 0) return 0;
+
+  const now = options.now ?? Date.now();
+  const staleCutoff = new Date(now - workerStaleAfterMs());
+  const requireLocal = options.requireLocal === true;
+  const serverVersion = resolveProductVersion();
+
+  const [state] = await db<WorkerUpgradeState[]>`SELECT * FROM platform_upgrade_state WHERE id = 'global'`;
+  if (!state || state.phase !== "active" || (state.target_version && state.target_version !== serverVersion)) return 0;
+
+  const evictableWarmIds = [...warmPoolLeaseProtectionProvider().sandboxIds];
+  const rows = await db<{
+    id: string;
+    kind: WorkerKind;
+    protocol_version: number;
+    platform_version: string;
+    deployment_generation: string;
+    capacity_json: { max_sandboxes?: number };
+    occupied_sandboxes: number;
+  }[]>`
+    SELECT w.id, w.kind, w.protocol_version, w.platform_version, w.deployment_generation, w.capacity_json,
+      (
+        SELECT count(*)::int FROM worker_sandbox_leases l
+         WHERE l.worker_id = w.id
+           AND NOT (l.job_id = 'warm-pool' AND l.sandbox_id = ANY(${evictableWarmIds}))
+      ) AS occupied_sandboxes
+      FROM worker_nodes w
+     WHERE w.status <> 'unavailable'
+       AND w.id = ANY(${knownIds})
+       AND (${requireLocal} = false OR w.kind = 'local')
+       AND (w.kind = 'local' OR w.last_heartbeat_at > ${staleCutoff})
+       AND w.dispatch_paused_at IS NULL`;
+
+  let totalFree = 0;
+  for (const row of rows) {
+    if (row.kind === "remote" && !workerAdmissionMatches(state, {
+      protocolVersion: row.protocol_version,
+      platformVersion: row.platform_version,
+      deploymentGeneration: row.deployment_generation,
+    }, serverVersion)) continue;
+    const maxSandboxes = parseWorkerCapacity({ maxSandboxes: row.capacity_json?.max_sandboxes }).maxSandboxes;
+    totalFree += Math.max(0, maxSandboxes - Number(row.occupied_sandboxes ?? 0));
+  }
+  if (totalFree <= 0) return 0;
+
+  const [unleased] = await db<{ n: number }[]>`
+    SELECT count(*)::int AS n
+      FROM jobs j
+     WHERE j.status IN ('claimed', 'provisioning')
+       AND NOT EXISTS (
+         SELECT 1 FROM worker_sandbox_leases l WHERE l.job_id = j.id::text
+       )`;
+  return Math.max(0, totalFree - Number(unleased?.n ?? 0));
 }
 
 export async function claimWorkerForDispatch(
@@ -573,7 +647,7 @@ export async function releaseSandboxLease(sandboxId: string): Promise<void> {
   // restarted Scheduler must never infer disappearance from a missing API key.
   // Boot may destroy before the explicit cleanup intent is prepared. New host
   // observations already require this owner to survive that release attempt.
-  await sql`DELETE FROM worker_sandbox_leases l WHERE l.sandbox_id = ${sandboxId}
+  const rows = await sql<{ worker_id: string }[]>`DELETE FROM worker_sandbox_leases l WHERE l.sandbox_id = ${sandboxId}
     AND NOT EXISTS (SELECT 1 FROM jobs j JOIN job_attempt_effects e ON e.job_id=j.id
       WHERE ((j.status='waiting_human' AND e.status<>'settled')
           OR (e.intent_json->'host_cleanup'->>'schema'='deepsonar.runtime-cleanup/v1'
@@ -585,6 +659,7 @@ export async function releaseSandboxLease(sandboxId: string): Promise<void> {
         AND e.resource_identity_json->>'sandbox_id'=l.sandbox_id
         AND (l.attempt_id IS NULL OR e.attempt_id::text=l.attempt_id))
     RETURNING l.worker_id`;
+  if (rows.length > 0) await notifyWorkerCapacityAvailable();
 }
 
 /** Job statuses that may still hold a live sandbox and therefore a lease. */
@@ -699,6 +774,7 @@ export async function applyWorkerHealthCheck(
      RETURNING dispatch_paused_at IS NULL AS resumed`;
   const row = rows[0];
   if (!row) return "stale";
+  if (row.resumed) await notifyWorkerCapacityAvailable();
   return row.resumed ? "resumed" : "counted";
 }
 
@@ -843,5 +919,6 @@ export async function releaseOrphanSandboxLeases(): Promise<number> {
           )
      )
     RETURNING sandbox_id, worker_id`;
+  if (rows.length > 0) await notifyWorkerCapacityAvailable();
   return rows.length;
 }

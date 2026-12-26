@@ -815,4 +815,94 @@ if (!testDatabaseUrl) {
     }
   });
 
+  test("countAvailableWorkerPlaneSlots excludes live warm-pool leases, counts inflight/unleased jobs, and lease release notifies", async () => {
+    process.env.DATABASE_URL = testDatabaseUrl;
+    process.env.AGENT_MODE = "fake";
+
+    const { migrate, sql } = await import("../../db.js");
+    const { deleteProjectsLeavingAuditShells } = await import("../../test-project-teardown.js");
+    const {
+      clearWorkerApiKeysForTests,
+      countAvailableWorkerPlaneSlots,
+      recordSandboxLease,
+      registerRemoteWorker,
+      registerWarmPoolLeaseProtectionProvider,
+      releaseSandboxLease,
+    } = await import("./registry.js");
+    await migrate();
+
+    const prefix = `wn-cap-${randomUUID().slice(0, 8)}`;
+    const nodeA = `${prefix}-a`;
+    const nodePaused = `${prefix}-paused`;
+    const projectId = randomUUID();
+    const canvasId = `${prefix}-canvas`;
+    const unleasedJobId = randomUUID();
+    const leasedJobId = randomUUID();
+    const receivedNotifications: string[] = [];
+    let unlisten: (() => Promise<void>) | null = null;
+    try {
+      clearWorkerApiKeysForTests();
+      const listener = await sql.listen("deepsonar_jobs", (payload) => {
+        receivedNotifications.push(payload);
+      });
+      unlisten = () => listener.unlisten();
+
+      await registerRemoteWorker({ ...identity,
+        nodeId: nodeA,
+        endpoint: "10.0.0.31:18081",
+        apiKey: "cap-a-key",
+        capacity: { maxSandboxes: 3, memoryMib: 2048, cpu: 2 },
+      });
+      await registerRemoteWorker({ ...identity,
+        nodeId: nodePaused,
+        endpoint: "10.0.0.32:18081",
+        apiKey: "cap-paused-key",
+        capacity: { maxSandboxes: 5, memoryMib: 2048, cpu: 2 },
+      });
+      await sql`UPDATE worker_nodes SET dispatch_paused_at = now() WHERE id = ${nodePaused}`;
+      assert.equal(await countAvailableWorkerPlaneSlots(sql), 3);
+
+      // 真实租约占 1 槽
+      await recordSandboxLease({ sandboxId: `${prefix}-real-1`, workerId: nodeA, jobId: leasedJobId, attemptId: randomUUID() });
+      assert.equal(await countAvailableWorkerPlaneSlots(sql), 2);
+
+      // 活预热池容器可复用/可驱逐，不阻塞认领容量；在途补池 reserve 行仍计为占用
+      await recordSandboxLease({ sandboxId: `${prefix}-warm-live`, workerId: nodeA, jobId: "warm-pool", attemptId: randomUUID() });
+      await recordSandboxLease({ sandboxId: `reserve:${prefix}-warm-inflight`, workerId: nodeA, jobId: "warm-pool", attemptId: randomUUID() });
+      registerWarmPoolLeaseProtectionProvider(() => ({
+        sandboxIds: [`${prefix}-warm-live`],
+        inflightAttemptIds: [],
+      }));
+      assert.equal(await countAvailableWorkerPlaneSlots(sql), 1);
+
+      // 已 claimed 但尚未写入租约行的 Job 扣减 1 槽；一旦写入租约行就不重复扣减
+      const snapshot = { agent_cli: "pi", credential_id: null, credential_provider: null, model: null };
+      await sql`INSERT INTO projects (id, name, config_json) VALUES (${projectId}, ${prefix}, ${sql.json({})})`;
+      await sql`INSERT INTO canvases (id, project_id, title, target_json) VALUES (${canvasId}, ${projectId}, 'cap', ${sql.json({})})`;
+      await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+        VALUES (${unleasedJobId}, ${projectId}, ${canvasId}, 'audit', 'claimed', ${sql.json(snapshot as never)})`;
+      assert.equal(await countAvailableWorkerPlaneSlots(sql), 0);
+
+      await recordSandboxLease({ sandboxId: `reserve:${prefix}-unleased-job`, workerId: nodeA, jobId: unleasedJobId, attemptId: randomUUID() });
+      assert.equal(await countAvailableWorkerPlaneSlots(sql), 0);
+
+      // 释放租约后必须收到 worker_capacity_available 通知
+      receivedNotifications.length = 0;
+      await releaseSandboxLease(`reserve:${prefix}-unleased-job`);
+      const deadline = Date.now() + 2_000;
+      while (!receivedNotifications.includes("worker_capacity_available") && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.ok(receivedNotifications.includes("worker_capacity_available"));
+      assert.equal(await countAvailableWorkerPlaneSlots(sql), 1);
+    } finally {
+      registerWarmPoolLeaseProtectionProvider(() => ({ sandboxIds: [], inflightAttemptIds: [] }));
+      if (unlisten) await unlisten().catch(() => {});
+      await sql`DELETE FROM worker_sandbox_leases WHERE worker_id LIKE ${`${prefix}%`}`;
+      await sql`DELETE FROM worker_nodes WHERE id LIKE ${`${prefix}%`}`;
+      await deleteProjectsLeavingAuditShells(sql, [projectId]).catch(() => {});
+      clearWorkerApiKeysForTests();
+    }
+  });
+
 }

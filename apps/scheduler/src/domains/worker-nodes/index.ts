@@ -3,6 +3,7 @@ export { createWorkerPlaneOpenSandboxClient } from "./multiplex-client.js";
 export {
   claimWorkerForDispatch,
   clearWorkerApiKeysForTests,
+  countAvailableWorkerPlaneSlots,
   finalizeSandboxLease,
   forgetWorkerNode,
   invalidateWarmPoolImageRef,

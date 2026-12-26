@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   OpenSandboxRunner,
+  WorkerPlaneNoCapacityError,
   type OpenSandboxClient,
   type OpenSandboxConnection,
   type OpenSandboxCreateInput,
@@ -495,4 +496,75 @@ test("#1838 worker-plane verifyAbsent preserves create-host mapping for late orp
   await plane.destroy!("sbx-late-orphan");
   assert.deepEqual(destroyedIds, ["sbx-late-orphan"]);
   assert.equal(leases.size, 0);
+});
+
+test("worker plane client manages outbound create fence strictly after claim and API key check", async () => {
+  const local = worker("local");
+
+  // 1) 无容量 -> 抛出 WorkerPlaneNoCapacityError 且不得触发 onBeforeOutboundCreate
+  let noCapFence = 0;
+  const fullClient = createWorkerPlaneOpenSandboxClient({
+    createClient() { throw new Error("must not create"); },
+    listWorkers: async () => [local],
+    claimWorker: async () => null,
+    finalizeLease: async () => {},
+    recordLease: async () => {},
+    lookupLease: async () => null,
+    releaseLease: async () => {},
+    apiKeyOf: () => "local-key",
+  });
+  assert.equal(fullClient.managesOutboundCreateFence, true);
+  await assert.rejects(
+    () => fullClient.create({ ...emptyCreate(), onBeforeOutboundCreate: () => { noCapFence += 1; } }),
+    (error) => error instanceof WorkerPlaneNoCapacityError,
+  );
+  assert.equal(noCapFence, 0);
+
+  // 2) 缺 API key -> 不得触发 onBeforeOutboundCreate，并释放 reservation
+  let missingKeyFence = 0;
+  const released: string[] = [];
+  const missingKeyClient = createWorkerPlaneOpenSandboxClient({
+    createClient() { throw new Error("must not create"); },
+    listWorkers: async () => [local],
+    claimWorker: async () => ({ ...local, reservationId: "reserve-missing-key" }),
+    finalizeLease: async () => {},
+    recordLease: async () => {},
+    lookupLease: async () => null,
+    releaseLease: async (id) => { released.push(id); },
+    apiKeyOf: () => undefined,
+  });
+  await assert.rejects(
+    () => missingKeyClient.create({ ...emptyCreate(), onBeforeOutboundCreate: () => { missingKeyFence += 1; } }),
+    /WORKER_PLANE_API_KEY_MISSING/,
+  );
+  assert.equal(missingKeyFence, 0);
+  assert.deepEqual(released, ["reserve-missing-key"]);
+
+  // 3) 真正发起下游 client.create 前触发围栏，且下游不收到内部回调字段；失败后围栏保持已触发
+  const order: string[] = [];
+  const failingOutbound = createWorkerPlaneOpenSandboxClient({
+    createClient() {
+      return {
+        create: async (outboundInput) => {
+          assert.equal("onBeforeOutboundCreate" in outboundInput, false);
+          order.push("downstream_create");
+          throw new Error("boom");
+        },
+        connect: async () => undefined,
+        list: async () => [],
+      };
+    },
+    listWorkers: async () => [local],
+    claimWorker: async () => ({ ...local, reservationId: "reserve-ok" }),
+    finalizeLease: async () => {},
+    recordLease: async () => {},
+    lookupLease: async () => null,
+    releaseLease: async () => {},
+    apiKeyOf: () => "local-key",
+  });
+  await assert.rejects(
+    () => failingOutbound.create({ ...emptyCreate(), onBeforeOutboundCreate: () => { order.push("fence"); } }),
+    /boom/,
+  );
+  assert.deepEqual(order, ["fence", "downstream_create"]);
 });
