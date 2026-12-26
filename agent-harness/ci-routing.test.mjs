@@ -214,6 +214,43 @@ test("#972/#992 gate 的五个有界分片：if 一致且 contract/runtime 无�
   assert.equal(jobs["gate-runtime"].services, undefined, "gate-runtime 不声明 services.postgres");
 });
 
+const controlPlane = parse(readFileSync(new URL(".github/workflows/control-plane-image-versions.yml", root), "utf8"));
+
+test("控制面镜像仅取消同一 PR 的旧运行，手动运行各自独立", () => {
+  assert.equal(controlPlane.concurrency.group, "control-plane-image-versions-${{ github.event.pull_request.number || github.run_id }}");
+  assert.equal(controlPlane.concurrency["cancel-in-progress"], "${{ github.event_name == 'pull_request' }}");
+});
+
+test("控制面镜像只在双架构矩阵构建 Scheduler，amd64 复用构建日志取证", () => {
+  const matrix = controlPlane.jobs["scheduler-vulnology-serve-smoke"];
+  const builds = Object.values(controlPlane.jobs).flatMap(job => job.steps)
+    .filter(step => step.run?.includes("deploy/Dockerfile.scheduler"));
+  assert.equal(builds.length, 1);
+  assert.ok(matrix.steps.includes(builds[0]));
+  assert.match(builds[0].run, /tee scheduler-build\.log/);
+  const versions = matrix.steps.find(step => step.name === "Scheduler candidate image versions");
+  assert.match(versions.if, /matrix\.arch == 'amd64'/);
+
+  const dir = mkdtempSync(join(tmpdir(), "scheduler-versions-"));
+  try {
+    const summary = join(dir, "summary");
+    const evidence = { node: "v24", undici_bundled: "1", undici_workspace: "2", undici_opensandbox: "3" };
+    for (const missing of [null, ...Object.keys(evidence)]) {
+      const row = { ...evidence };
+      if (missing) delete row[missing];
+      writeFileSync(join(dir, "scheduler-build.log"), `#12 0.1 ${JSON.stringify(row)}\n`);
+      const result = spawnSync("bash", ["-e", "-c", versions.run], {
+        cwd: dir, env: { ...process.env, GITHUB_STEP_SUMMARY: summary }, encoding: "utf8",
+      });
+      if (missing) assert.notEqual(result.status, 0, `缺少 ${missing} 必须拒绝`);
+      else {
+        assert.equal(result.status, 0, result.stderr);
+        assert.ok(readFileSync(summary, "utf8").includes(JSON.stringify(row)));
+      }
+    }
+  } finally { rmSync(dir, { force: true, recursive: true }); }
+});
+
 test("ARM64 guard normalizes scalar/array needs and retains all original safeguards", () => {
   assert.equal(hasChromeArm64Gate(source), true);
   for (const needs of ["chrome-fuzz-arm64-build", ["changes", "chrome-fuzz-arm64-build"]]) {
