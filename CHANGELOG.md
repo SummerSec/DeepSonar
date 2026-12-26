@@ -1,5 +1,29 @@
 ## [Unreleased]
 
+## [0.10.4] - 2026-12-26
+
+### 新增
+
+- **混合 Skill 路由、多词检索与非阻塞过程审计（#1873 / #1875）**：新增 `apps/scheduler/src/domains/project-knowledge/skill-router.ts`（受检 ASCII kebab-case `slug` 白名单、1024 UTF-16 整 slug 截断、YAML 1.2 plain scalar 安全描述），统一覆盖所有非 `trial` 授权 Job（保持项目 Memory 隔离、`PROJECT_KNOWLEDGE_GOVERNANCE_HASH` 不变与零沙箱预物化）；`search_skills` 与 `list_available_skills` 接入跨 `selector` / `name` / `module_id` / `plugin` / `description` 的中英文多词排序与动态下一步 `note`（先读描述再拉取、0 命中禁猜 selector），并在检索与拉取路径尽力写入无原始查询词/正文的 `#1850` 过程审计（写入失败仅告警，不阻塞业务调用）。
+
+### 变更
+
+- **精炼 10 个内置角色提示词并补齐平台知识工具发现说明（#1876，Schema 105）**：按简化技术中文（`ste-zh`）与去机器味规范精炼 `database/schema.sql` 中 10 个全局内置角色长期提示词，并补齐 `agent-harness/test-roles-api.py` 所需的 5 项字面契约锚点（最终总字符数 16,329，较精炼前 22,984 下降 29.0%）；同步递增 `SCHEMA_VERSION` 与 `schema_meta` 至 `105`（`apps/scheduler/src/schema-version.ts`，2026-12-26 核对）；在 `apps/scheduler/src/platform-tools.ts` 的 `platformToolGuide` 补齐 `search_project_knowledge` / `read_project_knowledge` / `record_knowledge_feedback` 用途、参数边界与 Zod 校验示例；同步在 `AGENTS.md`、`.agents/skills/architecture-doc-sync/SKILL.md` 与 `docs/architecture/11-engineering-specs.md` 沉淀后续特性变更复审内置角色提示词的治理规范。
+- **精简仓库 4 项 Skill 并递增官方 Skill 发行目录至 `v6`（#1878）**：重构 `skills/deepsonar-management/SKILL.md`（下沉命令速查至 `references/cli-cheatsheet.md`，修正 `maxGlobalJobs`/`maxJobsPerProject` 默认 `null` 口径并移除失效相对路径）、优化 `skills/deepsonar-hub-orchestration`（拆分 `delta` 长句、补齐 `request_human` `subject`/`guidance` 约束，递增官方目录至 `v6` 并同步 `agent-harness/official-skill-catalog.json`、`official-catalog-release.ts` `BUNDLED_SHA256` 与目录回归测试）、精简 `skills/deepsonar-rea-cli`（下沉归档片段至 `references/archive-snippet.md` 并同步 `agent-harness/reverse-runtime.json` `skill.content_hash`）及更新 `.agents/skills/kubai-icons/SKILL.md`。
+- **均衡 CI 数据库测试分片并消除控制面镜像重复构建（#1874）**：将项目知识集成测试移入 `gate-db-domain` 均衡分片耗时；复用 `amd64` 冒烟构建核验 Scheduler 版本并按 PR 编号取消同 PR 过期控制面镜像检查。
+- **同步 `v0.10.4` 发版前文档保鲜**：替代因 `kali-minimal` 多架构标签聚合超时而未产出正式 Release 的不可变标签 `v0.10.3`，更新 `CHANGELOG.md`、`DESIGN.md`、`docs/README.md` 与 `docs/architecture/README.md`（保持根 `package.json` 版本号 `0.1.11` 不变）。
+
+### 修复
+
+- **复用 Kali 双架构索引并限制跨仓库复制耗时（#1877）**：在 `.github/workflows/release.yml` 去掉 `kali-minimal` 双架构发布的重复 GHA 缓存导出，先将新索引写入 GHCR 发布专用缓存并核对摘要后再按同一摘要同步 ACR 与 Docker Hub；为镜像合并与打标签设置 35 分钟上限、外部复制 28 分钟截止与单通道 25 分钟上限，超时后回读远端标签确认完整再继续；修复 `maybe-skip-runtime-version-tags.sh` 区分清单读取异常与无匹配记录，并补齐 `check-runtime-image-consistency.mjs`、`test-release-stages.mjs` 与 `docs/RELEASE_RUNTIME_IMAGES.md`（实际发布耗时节约待真实发版验证）。
+
+### 升级注意事项
+
+- **数据库基线由 `v0.10.3`（Schema `104`）/ 最近正式 Release `v0.10.2`（Schema `103`）升级至 `v0.10.4`（Schema `105`，2026-12-26 核对，常量见 `apps/scheduler/src/schema-version.ts`）**：本版本无新增表或列 DDL，仅更新 10 个全局内置角色提示词种子；受控重建回填路径（`schema-rebuild.ts`）会按新种子刷新 `project_id IS NULL` 的全局内置角色 `instructions_markdown`（项目级覆盖与历史冻结 Job 快照保持不变；如生产曾直接手工修改全局内置角色提示词，升级前必须先导出备份）。非空旧库无启动期自动增量迁移，升级前必须先备份并验证可还原，先执行 `pnpm db:rebuild -- --plan` 核对计划，再经受控维护升级路径重建。
+- **官方 Skill 发行目录升至 `v6`（#1878）**：随包引导目录 `agent-harness/official-skill-catalog.json` 升至版本 `6`，既有管理员停用状态、项目显式白名单与旧 Job 冻结快照保持不变。
+- **`v0.10.3` 标签状态、未实测边界与开放 Issue 声明**：不可变标签 `v0.10.3`（`bb41e3324`）触发的 `release.yml` Run `51936130772` 在 `kali-minimal` 作业（`160576416672`）`Create multi-arch tags` 步骤因 `imagetools create` 连续 4 次超时取消而失败，未产出正式 GitHub Release（`v0.10.4` 之前最新正式 Release 为 `v0.10.2`，从 `v0.10.2` 升级的管理员须一并参阅下方 `[0.10.3]` 章节；对应发布链路故障已由 `#1877` 纳入本版修复）。`#1874`、`#1875`、`#1876`、`#1877`、`#1878` 均在各自最终 head SHA 通过 GitHub Actions 隔离 Linux 工程门禁。**生产宿主机部署、真实模型与在线沙箱下的混合 Skill 路由命中/Token 节省收益、内置角色提示词线上行为收益、已有非空生产库自定义全局角色保全回滚演练、`#1877` 真实发布耗时节约及 `[0.10.3]` 所列未实测项均未实测，保持 `unknown`**。仓库当前开放 Issue：`#1849` 与 `#1693`（`#1873` 已随 `#1875` 关闭）。
+- **运行时镜像与平台镜像摘要口径**：首次安装、升级与核对同版本不可变平台镜像及运行时镜像 digest 时，必须以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，勿以 tag 快照内的 `deploy/.env.example` 替代。
+
 ## [0.10.3] - 2026-12-26
 
 ### 新增
@@ -2778,3 +2802,4 @@
 [0.10.1]: https://github.com/SummerSec/DeepSonar/compare/v0.10.0...v0.10.1
 [0.10.2]: https://github.com/SummerSec/DeepSonar/compare/v0.10.1...v0.10.2
 [0.10.3]: https://github.com/SummerSec/DeepSonar/compare/v0.10.2...v0.10.3
+[0.10.4]: https://github.com/SummerSec/DeepSonar/compare/v0.10.3...v0.10.4
