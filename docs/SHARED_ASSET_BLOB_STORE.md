@@ -335,6 +335,14 @@ docker compose exec -T scheduler node /app/apps/scheduler/dist/shared-asset-owne
 
 ## Canvas 级只读工作区快照（#1512）
 
+| 维度 | `shared_assets`（共享资产） | `workspace_snapshots`（工作区快照） |
+| --- | --- | --- |
+| 归属与粒度 | 平台/项目/Finding 级受治理单文件证据或业务材料 | Canvas 级三类只读工作区打包快照（`source_baseline` / `build_and_index_cache` / `analysis_context`） |
+| CAS 键前缀 | `shared-assets/sha256/<first-2>/<64-hex>` | `workspace-snapshots/sha256/<first-2>/<64-hex>` |
+| 交付路径 | 按需经 `request_shared_asset` 硬链接至 `/workspace/.deepsonar/shared`（`published/` 子树） | Job 冻结显式版本后只读挂载至 `/workspace/.deepsonar/snapshots/<kind>` |
+| 报告引用与证据定位 | 允许进入报告冻结来源 `shared_asset_sources` 与 `report_citations`（必需来源遗漏必须披露） | 仅作工作区只读基线/缓存/上下文，不构成 Fact / Artifact / Finding，不改变 Verify 硬门 |
+| 复核角色隔离 | 受项目/Finding 授权与活跃状态控制；撤销立即阻断新交付 | `review` / `verify` / `verify_finding` / `system` 禁挂 `analysis_context` 与 `agent` 产出的 `build_and_index_cache` |
+
 与单文件 `shared_assets` 解耦，新增 `workspace_snapshot_blobs`、`canvas_workspace_snapshots`、`job_workspace_snapshots`（schema 88）及独立 CAS 键前缀 `workspace-snapshots/sha256/<first-2>/<64-hex>`（原生支持 `fs` 与 `s3`）：
 
 - **三类只读快照与角色/来源边界**：开放 `source_baseline`（挂载 `/workspace/.deepsonar/snapshots/source_baseline`）、`build_and_index_cache`（挂载 `/workspace/.deepsonar/snapshots/build_and_index_cache`，支持 `toolchain_digest`/`tool_version` 元数据）与 `analysis_context`（挂载 `/workspace/.deepsonar/snapshots/analysis_context`）。固定四元组 `(project_id, canvas_id, snapshot_version, content_sha256)`，按类别分别施加体积/文件数/版本数配额；Job 创建或 Hub Intent 通过 `workspace_snapshot_ids` / `workspace_snapshot_id` 显式冻结（同类最多 1 个，不自动选最新），不构成 Fact / Artifact / Finding，也不改变 Verify 硬门。独立复核角色（`review` / `verify` / `verify_finding` / `system`）永远禁止挂载 `analysis_context`，且禁止挂载 `agent` 产出的 `build_and_index_cache`（仅允许 `source_baseline` 或 `human`/`system` 预置缓存）。
