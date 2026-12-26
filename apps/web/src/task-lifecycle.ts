@@ -277,7 +277,7 @@ export function taskLifecycleReason(input: {
     case "completed":
       return "已有实际执行，且根节点或报告已成功收口。";
     case "unfinished":
-      return "最近一次运行成功，尚无任务完成记录或有效报告。";
+      return "最后结束的运行成功，任务尚无完成记录或有效报告。";
     case "idle":
       return "还没有活动运行，也尚未进入完成或失败。";
   }

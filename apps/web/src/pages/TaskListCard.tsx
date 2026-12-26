@@ -78,6 +78,14 @@ export function TaskListCard({
       ? `计划开始 ${formatBeijingTime(scheduledStartAt) ?? scheduledStartAt}`
       : "尚未有 Job 实际开始";
   const scheduleLabel = isScheduled ? formatBeijingTime(scheduledStartAt) : null;
+  const targetText = targetLine(canvas.target_json).trim();
+  const isUnfinished = lifecycle.status === "unfinished";
+  const showLastCreatedRun = Boolean(
+    canvas.last_job_status && (
+      canvas.last_job_id !== canvas.last_terminal_job_id
+      || canvas.last_job_status !== canvas.last_terminal_job_status
+    ),
+  );
 
   return (
     <article
@@ -133,11 +141,18 @@ export function TaskListCard({
                 />
               )}
             </div>
-            <p className="mt-1 line-clamp-1 text-[11px] leading-4 text-zinc-500">
-              {scheduleLabel
-                ? `计划 ${scheduleLabel} 开始`
-                : targetLine(canvas.target_json) || (canvas.ended_at ? lifecycle.reason : "任务正在等待范围解析")}
-            </p>
+            {(scheduleLabel || targetText || !isUnfinished) && (
+              <p className="mt-1 line-clamp-1 text-[11px] leading-4 text-zinc-500">
+                {scheduleLabel
+                  ? `计划 ${scheduleLabel} 开始`
+                  : targetText || (canvas.ended_at ? lifecycle.reason : "任务正在等待范围解析")}
+              </p>
+            )}
+            {isUnfinished && (
+              <p className="mt-1 text-[11px] leading-4 text-[var(--badge-warn)]">
+                {lifecycle.reason}
+              </p>
+            )}
           </div>
           <div className="flex shrink-0 flex-col items-end gap-1">
             <span
@@ -152,6 +167,12 @@ export function TaskListCard({
                 to={`/projects/${projectId}/tasks/${canvas.id}?job=${encodeURIComponent(canvas.last_terminal_job_id)}`}>
                 查看中断详情
               </Link>
+            ) : isUnfinished ? (
+              showLastCreatedRun && canvas.last_job_status ? (
+                <span className="font-mono text-[9px] text-zinc-500">
+                  最后创建的运行 · {STATUS_LABEL[canvas.last_job_status] ?? canvas.last_job_status}
+                </span>
+              ) : null
             ) : canvas.last_job_status && (
               <span className="font-mono text-[9px] text-zinc-500">
                 最近运行 · {STATUS_LABEL[canvas.last_job_status] ?? canvas.last_job_status}
