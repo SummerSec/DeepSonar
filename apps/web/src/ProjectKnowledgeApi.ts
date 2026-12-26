@@ -300,6 +300,7 @@ export interface SkillObservabilitySummary {
     total_jobs: number;
     authorized_jobs: number;
     observed_group_jobs: number;
+    observed_group_pulled_jobs: number;
     business_skill_pulled_jobs: number;
     observed_group_pull_rate: number | null;
     archive_covered_jobs: number;

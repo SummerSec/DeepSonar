@@ -219,11 +219,11 @@ export function SkillObservabilityPanel({
             <StatCell
               label="观察组有拉取记录占比"
               value={formatRatio(
-                visibleState.data.job_counts.business_skill_pulled_jobs,
+                visibleState.data.job_counts.observed_group_pulled_jobs,
                 visibleState.data.job_counts.observed_group_jobs,
                 visibleState.data.job_counts.observed_group_pull_rate,
               )}
-              hint="仅表记录占比，非失败率"
+              hint="仅统计观察组内，非失败率"
             />
             <StatCell
               label="归档覆盖（独立分母）"
@@ -255,7 +255,15 @@ export function SkillObservabilityPanel({
               className="grid grid-cols-2 gap-3 border-t pt-3 sm:grid-cols-4"
               style={{ borderColor: "var(--border)" }}
             >
-              <StatCell label="服务端有记录 Job" value={String(visibleState.data.stage_breakdown.server_recorded_jobs)} />
+              <StatCell
+                label="服务端有记录 Job"
+                value={String(visibleState.data.stage_breakdown.server_recorded_jobs)}
+                hint={
+                  visibleState.data.job_counts.business_skill_pulled_jobs !== visibleState.data.job_counts.observed_group_pulled_jobs
+                    ? `组内 ${visibleState.data.job_counts.observed_group_pulled_jobs} / 组外 ${visibleState.data.job_counts.business_skill_pulled_jobs - visibleState.data.job_counts.observed_group_pulled_jobs}`
+                    : undefined
+                }
+              />
               <StatCell
                 label="获授权无使用记录"
                 value={String(visibleState.data.stage_breakdown.authorized_without_usage_jobs)}

@@ -25,6 +25,7 @@ const BASE_SUMMARY: SkillObservabilitySummary = {
     total_jobs: 2067,
     authorized_jobs: 2056,
     observed_group_jobs: 1867,
+    observed_group_pulled_jobs: 1,
     business_skill_pulled_jobs: 1,
     observed_group_pull_rate: 1 / 1867,
     archive_covered_jobs: 2032,
@@ -210,6 +211,49 @@ test("JobSkillObservabilitySection distinguishes unavailable, evidence insuffici
   assert.match(recordedText, /当前实时：未知/u);
 });
 
+test("SkillObservabilityPanel uses observed_group_pulled_jobs as cohort numerator and discloses out-of-cohort jobs", async (context) => {
+  const { dom, root, flush } = await withDom(context);
+  const { SkillObservabilityPanel } = await import("./SkillObservabilityPanel");
+
+  const summaryWithOutOfCohort: SkillObservabilitySummary = {
+    ...BASE_SUMMARY,
+    job_counts: {
+      ...BASE_SUMMARY.job_counts,
+      observed_group_jobs: 1867,
+      observed_group_pulled_jobs: 1,
+      business_skill_pulled_jobs: 3,
+      observed_group_pull_rate: 1 / 1867,
+    },
+    stage_breakdown: {
+      ...BASE_SUMMARY.stage_breakdown,
+      server_recorded_jobs: 3,
+    },
+  };
+
+  await act(async () => {
+    root.render(
+      createElement(SkillObservabilityPanel, {
+        projectId: BASE_SUMMARY.project_id,
+        loadFn: async () => summaryWithOutOfCohort,
+      }),
+    );
+  });
+  await flush();
+
+  const text = dom.window.document.body.textContent ?? "";
+  assert.match(text, /1 \/ 1867（0\.054%）/u);
+  assert.doesNotMatch(text, /3 \/ 1867/u);
+
+  const toggleBtn = [...dom.window.document.querySelectorAll("button")].find((btn) =>
+    (btn.textContent ?? "").includes("查看环节明细"),
+  );
+  assert.ok(toggleBtn);
+  await act(async () => {
+    toggleBtn.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+  });
+  assert.match(dom.window.document.body.textContent ?? "", /组内 1 \/ 组外 2/u);
+});
+
 test("SkillObservabilityPanel hides stale project data on the same frame when switching projects and ignores late responses", async (context) => {
   const { dom, root, flush } = await withDom(context);
   const { SkillObservabilityPanel } = await import("./SkillObservabilityPanel");
@@ -270,7 +314,7 @@ test("SkillObservabilityPanel hides stale project data on the same frame when sw
     resolveB({
       ...BASE_SUMMARY,
       project_id: projectB,
-      job_counts: { ...BASE_SUMMARY.job_counts, observed_group_jobs: 42, business_skill_pulled_jobs: 3, observed_group_pull_rate: 3 / 42 },
+      job_counts: { ...BASE_SUMMARY.job_counts, observed_group_jobs: 42, observed_group_pulled_jobs: 3, business_skill_pulled_jobs: 3, observed_group_pull_rate: 3 / 42 },
     });
   });
   await flush();
