@@ -107,3 +107,48 @@ export function resolveSelectedFindingSliceTotal(
   }
   return null;
 }
+
+export interface VulnologyInterceptSummary {
+  total: number;
+  proved: number;
+  rejected: number;
+  deduction_only: number;
+  unavailable: number;
+  would_block: number;
+  blocking: number;
+  badgeText: string | null;
+  tooltip: string;
+}
+
+export function resolveVulnologyInterceptSummary(
+  ops: DashboardOps | null,
+): VulnologyInterceptSummary | null {
+  const v = ops?.findings.vulnology;
+  if (!v || !Number.isFinite(v.total) || v.total <= 0) return null;
+  const badgeText =
+    v.blocking > 0
+      ? `形式化拦截 ${v.blocking}`
+      : v.would_block > 0
+        ? `观察待拦 ${v.would_block}`
+        : `形式化已证 ${v.proved}`;
+  const tooltip = [
+    `形式化核验 ${v.total}`,
+    `已证 ${v.proved}`,
+    `拒绝 ${v.rejected}`,
+    v.deduction_only > 0 ? `仅推导 ${v.deduction_only}` : null,
+    v.unavailable > 0 ? `不可用 ${v.unavailable}` : null,
+    v.blocking > 0 ? `已拦截 ${v.blocking}` : null,
+    v.would_block > 0 ? `观察待拦 ${v.would_block}` : null,
+  ].filter(Boolean).join(" · ");
+  return {
+    total: v.total,
+    proved: v.proved,
+    rejected: v.rejected,
+    deduction_only: v.deduction_only,
+    unavailable: v.unavailable,
+    would_block: v.would_block,
+    blocking: v.blocking,
+    badgeText,
+    tooltip,
+  };
+}
