@@ -4,11 +4,12 @@
  * 核心原则：
  * - `observed_impact`：本轮实证已观测到的真实影响，是定级（severity_rationale）与确认门（evaluateImpactForConfirm）唯一可采信的影响依据；
  * - `potential_impact`：依赖额外假设或未在当前环境复现的潜在影响，绝不冒充已发生结果或单独过门；
- * - `emit_finding` 候选质量门禁：对 `security.vulnerability` 候选检查实证证据句柄与弱信号，不合规时返回可修正 ControlInputError（映射为 RepairFeedback），单次拒绝绝不中止当前 Job。
+ * - `emit_finding` 候选质量门禁：对安全 profile 候选（`security.vulnerability` / `security.misconfig` / `security.secret`）检查实证证据句柄、弱信号与已实证影响，不合规时返回可修正 ControlInputError（映射为 RepairFeedback），单次拒绝绝不中止当前 Job。
  */
 import type { FindingImpact as SharedFindingImpact } from "@deepsonar/shared-types";
 import { CONTROL_INPUT_ERROR_CODES, ControlInputError } from "./control-input.js";
 import { validateDeterministicPocSpec } from "./deterministic-poc-verifier.js";
+import { countFrozenJobSkillCatalog, type FrozenJobSkillCatalog } from "./job-skill-catalog.js";
 import { profileRequiresEvidencePair, textField } from "./verify-fact-gate.js";
 
 export type FindingImpact = SharedFindingImpact;
@@ -21,6 +22,37 @@ export type ImpactConfirmDecision = {
   potential_only: boolean;
   severity_rationale_grounded: boolean;
 };
+
+export type SkillDiscoveryReferenceHint = {
+  source_count: number;
+  module_count: number;
+  tools: readonly string[];
+};
+
+const SKILL_DISCOVERY_TOOL_ORDER = ["search_skills", "list_available_skills", "pull_skill"] as const;
+
+export function resolveOptionalSkillDiscoveryHint(
+  job: Record<string, unknown>,
+): SkillDiscoveryReferenceHint | undefined {
+  const snapshot = job.agent_snapshot_json;
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return undefined;
+  const record = snapshot as {
+    platform_tools?: unknown;
+    job_skill_catalog?: FrozenJobSkillCatalog | null;
+  };
+  if (!Array.isArray(record.platform_tools)) return undefined;
+  const allowed = new Set(record.platform_tools.filter((tool): tool is string => typeof tool === "string"));
+  const tools = SKILL_DISCOVERY_TOOL_ORDER.filter((tool) => allowed.has(tool));
+  if (tools.length === 0) return undefined;
+  const projectId = typeof job.project_id === "string" ? job.project_id : "";
+  const counts = countFrozenJobSkillCatalog(record.job_skill_catalog, projectId);
+  if (counts.sourceCount <= 0 || counts.moduleCount <= 0) return undefined;
+  return {
+    source_count: counts.sourceCount,
+    module_count: counts.moduleCount,
+    tools,
+  };
+}
 
 export type FindingEvidenceAdmissionInput = {
   profile: string;
@@ -35,6 +67,8 @@ export type FindingEvidenceAdmissionInput = {
   deterministic_poc?: unknown;
   /** 是否已附带经预检通过的确定性复现规范（仅在直接调用方已预检时使用，不跳过 deterministic_poc 校验）。 */
   has_deterministic_poc?: boolean;
+  /** 可选、非阻塞的冻结外部 Skill 纯计数发现指针（零自由文本，不构成准入前提）。 */
+  skill_discovery_hint?: SkillDiscoveryReferenceHint | null;
 };
 
 export type FindingEvidenceAdmissionResult =
@@ -273,11 +307,34 @@ export function extractLocatableEvidenceRefs(refs: readonly string[] | null | un
   return out;
 }
 
+function attachOptionalSkillReference(
+  rejection: Extract<FindingEvidenceAdmissionResult, { ok: false }>,
+  hint: SkillDiscoveryReferenceHint | null | undefined,
+): Extract<FindingEvidenceAdmissionResult, { ok: false }> {
+  if (!hint || hint.module_count <= 0 || hint.source_count <= 0 || hint.tools.length === 0) {
+    return rejection;
+  }
+  const tools = [...hint.tools];
+  return {
+    ...rejection,
+    message: `${rejection.message}（可选参考：本任务冻结目录包含 ${hint.source_count} 个外部技能源、${hint.module_count} 个模块，可按需通过 ${tools.join(" / ")} 查询方法论；此参考非提交前置条件。）`,
+    expected: {
+      ...rejection.expected,
+      optional_skill_reference: {
+        source_count: hint.source_count,
+        module_count: hint.module_count,
+        tools,
+        blocking: false,
+      },
+    },
+  };
+}
+
 /**
- * `emit_finding` 候选质量门禁（仅针对 `security.vulnerability`）：
+ * `emit_finding` 候选质量门禁（覆盖 `security.vulnerability` / `security.misconfig` / `security.secret`）：
  * 1. 要求至少 1 条可定位的实证证据引用（`evidence_refs` 或已关联实证句柄，如 Fact/Artifact/源码锚点/留存 URI/确定性 PoC 规范）；
- * 2. 拒绝仅包含弱信号占位符或未验证 `potential_impact` 冒充已实证影响的提案；
- * 3. 返回结构化可修正错误供 `RepairFeedback` 同会话闭环，不终止当前 Job。
+ * 2. 拒绝仅包含弱信号占位符、缺少已实证影响（含省略 `impact`）或将未验证 `potential_impact` 冒充已实证影响的提案；
+ * 3. 返回结构化可修正错误供 `RepairFeedback` 同会话闭环，不终止当前 Job；可选附带非阻塞纯计数外部 Skill 查询指针。
  */
 export function evaluateFindingCandidateEvidenceGate(
   input: FindingEvidenceAdmissionInput,
@@ -291,31 +348,35 @@ export function evaluateFindingCandidateEvidenceGate(
       subjectRevision: "",
     });
     if (!pocValidation.ok) {
-      return {
-        ok: false,
-        code: "finding_evidence_insufficient",
-        path: "deterministic_poc",
-        message: `deterministic_poc 未通过防伪造与托管安全校验（${pocValidation.error_codes.join(", ")}）：${pocValidation.reasons.join("；")}。请修正复现规范（补齐独立阴性 control_baseline、具体可判定预言机，且不得提交 effect_pending/unknown 或 replay_policy=never）后使用新 Idempotency-Key 重试。`,
-        expected: {
-          kind: "valid_deterministic_poc_spec",
-          error_codes: pocValidation.error_codes,
-          reasons: pocValidation.reasons,
-          required: [
-            "非空且独立于触发命令的 control_baseline",
-            "非恒真 expected_oracle（拒绝 exit 0、.*、过短或与对照重叠的断言）",
-            "effect_state 不得为 effect_pending/unknown，replay_policy 不得为 never",
-          ],
+      return attachOptionalSkillReference(
+        {
+          ok: false,
+          code: "finding_evidence_insufficient",
+          path: "deterministic_poc",
+          message: `deterministic_poc 未通过防伪造与托管安全校验（${pocValidation.error_codes.join(", ")}）：${pocValidation.reasons.join("；")}。请修正复现规范（补齐独立阴性 control_baseline、具体可判定预言机，且不得提交 effect_pending/unknown 或 replay_policy=never）后使用新 Idempotency-Key 重试。`,
+          expected: {
+            kind: "valid_deterministic_poc_spec",
+            error_codes: pocValidation.error_codes,
+            reasons: pocValidation.reasons,
+            required: [
+              "非空且独立于触发命令的 control_baseline",
+              "非恒真 expected_oracle（拒绝 exit 0、.*、过短或与对照重叠的断言）",
+              "effect_state 不得为 effect_pending/unknown，replay_policy 不得为 never",
+            ],
+          },
+          observed_shape: {
+            deterministic_poc_valid: false,
+            error_codes: pocValidation.error_codes,
+          },
         },
-        observed_shape: {
-          deterministic_poc_valid: false,
-          error_codes: pocValidation.error_codes,
-        },
-      };
+        input.skill_discovery_hint,
+      );
     }
     hasValidDeterministicPoc = true;
   }
 
-  if (textField(input.profile) !== "security.vulnerability") {
+  const profile = textField(input.profile);
+  if (!profileRequiresEvidencePair(profile)) {
     return {
       ok: true,
       locatable_evidence_refs: extractLocatableEvidenceRefs(input.evidence_refs),
@@ -333,72 +394,79 @@ export function evaluateFindingCandidateEvidenceGate(
 
   if (!hasLocatableEvidence) {
     const weakOnly = rawRefs.length > 0 && rawRefs.every((ref) => WEAK_SIGNAL_ONLY_REF_RE.test(ref));
-    return {
-      ok: false,
-      code: "finding_evidence_insufficient",
-      path: "evidence_refs",
-      message: weakOnly
-        ? "security.vulnerability 候选不能仅提交弱信号占位符（如 TODO/注释/危险函数名/行号命中占位）；请提供至少 1 条可定位的实证证据引用（如 Fact UUID、留存产物 URI、file:line 源码位置、崩溃/响应摘要或 deterministic_poc）后使用新 Idempotency-Key 重试。"
-        : "security.vulnerability 候选缺少可定位的实证证据引用（evidence_refs 为空且无关联实证句柄）；请补充至少 1 条可定位证据引用（如 Fact UUID、shared:// 或 attempts/... 留存产物 URI、file:line 锚点或 sha256 摘要）后使用新 Idempotency-Key 重试。",
-      expected: {
-        kind: "security_vulnerability_evidence_refs",
-        min_locatable_refs: 1,
-        accepted_examples: [
-          "fact UUID（先 emit_fact 留证后引用）",
-          "留存产物 URI（如 shared://... 或 attempts/<attempt_id>/...）",
-          "源码/二进制定位锚点（如 src/auth/login.ts:42 或 0x4012a0@libfoo.so）",
-          "内容摘要（如 sha256:<64-hex>）或结构化 deterministic_poc",
-        ],
-        rejected_weak_signals: [
-          "todo_or_fixme_comment",
-          "dangerous_function_presence",
-          "line_hit_only",
-          "comment_only",
-        ],
+    return attachOptionalSkillReference(
+      {
+        ok: false,
+        code: "finding_evidence_insufficient",
+        path: "evidence_refs",
+        message: weakOnly
+          ? `${profile} 候选不能仅提交弱信号占位符（如 TODO/注释/危险函数名/行号命中占位）；请提供至少 1 条可定位的实证证据引用（如 Fact UUID、留存产物 URI、file:line 源码位置、崩溃/响应摘要或 deterministic_poc）后使用新 Idempotency-Key 重试。`
+          : `${profile} 候选缺少可定位的实证证据引用（evidence_refs 为空且无关联实证句柄）；请补充至少 1 条可定位证据引用（如 Fact UUID、shared:// 或 attempts/... 留存产物 URI、file:line 锚点或 sha256 摘要）后使用新 Idempotency-Key 重试。`,
+        expected: {
+          kind: "security_vulnerability_evidence_refs",
+          min_locatable_refs: 1,
+          accepted_examples: [
+            "fact UUID（先 emit_fact 留证后引用）",
+            "留存产物 URI（如 shared://... 或 attempts/<attempt_id>/...）",
+            "源码/二进制定位锚点（如 src/auth/login.ts:42 或 0x4012a0@libfoo.so）",
+            "内容摘要（如 sha256:<64-hex>）或结构化 deterministic_poc",
+          ],
+          rejected_weak_signals: [
+            "todo_or_fixme_comment",
+            "dangerous_function_presence",
+            "line_hit_only",
+            "comment_only",
+          ],
+        },
+        observed_shape: {
+          evidence_refs_count: rawRefs.length,
+          locatable_evidence_refs_count: locatableRefs.length,
+          linked_evidence_handles_count: linkedHandles.length,
+          weak_signal_only: weakOnly,
+        },
       },
-      observed_shape: {
-        evidence_refs_count: rawRefs.length,
-        locatable_evidence_refs_count: locatableRefs.length,
-        linked_evidence_handles_count: linkedHandles.length,
-        weak_signal_only: weakOnly,
-      },
-    };
+      input.skill_discovery_hint,
+    );
   }
 
   const prose = `${textField(input.title)} ${textField(input.summary)}`;
   const hasStructuredImpact = Boolean(resolveGroundedObservedImpact(input.impact) || textField(input.impact?.impact_waiver));
   if (WEAK_SIGNAL_PROSE_RE.test(prose) && !hasStructuredImpact && !hasValidDeterministicPoc) {
-    return {
-      ok: false,
-      code: "finding_evidence_insufficient",
-      path: "summary",
-      message:
-        "security.vulnerability 候选仅描述弱信号（注释/危险函数存在/单纯行号命中）且缺少已实证影响；请补充实际可达路径与本轮观测到的 impact.observed_impact 后使用新 Idempotency-Key 重试。",
-      expected: {
-        kind: "security_vulnerability_substantive_signal",
-        required_fields: ["evidence_refs", "impact.observed_impact"],
+    return attachOptionalSkillReference(
+      {
+        ok: false,
+        code: "finding_evidence_insufficient",
+        path: "summary",
+        message: `${profile} 候选仅描述弱信号（注释/危险函数存在/单纯行号命中）且缺少已实证影响；请补充实际可达路径与本轮观测到的 impact.observed_impact 后使用新 Idempotency-Key 重试。`,
+        expected: {
+          kind: "security_vulnerability_substantive_signal",
+          required_fields: ["evidence_refs", "impact.observed_impact"],
+        },
+        observed_shape: {
+          weak_signal_prose: true,
+          has_grounded_impact: false,
+        },
       },
-      observed_shape: {
-        weak_signal_prose: true,
-        has_grounded_impact: false,
-      },
-    };
+      input.skill_discovery_hint,
+    );
   }
 
   const impact = input.impact;
-  if (impact) {
-    const grounded = resolveGroundedObservedImpact(impact);
-    const potential = textField(impact.potential_impact);
-    const waiver = textField(impact.impact_waiver);
-    const rationaleCheck = isSeverityRationaleGrounded(impact);
+  const grounded = resolveGroundedObservedImpact(impact);
+  const potential = textField(impact?.potential_impact);
+  const waiver = textField(impact?.impact_waiver);
+  const rationaleCheck = isSeverityRationaleGrounded(impact);
 
-    if (potential.length > 0 && !grounded && !waiver) {
-      return {
+  if (!grounded && !waiver) {
+    const hasPotential = potential.length > 0;
+    return attachOptionalSkillReference(
+      {
         ok: false,
         code: "finding_impact_ungrounded",
         path: "impact.observed_impact",
-        message:
-          "security.vulnerability 候选仅填写了潜在未验证影响（impact.potential_impact），缺少本轮实证影响（impact.observed_impact 或已实证 impact_flow）；请拆分并补齐本轮实际观测到的影响（不得把未验证假设冒充为已发生结果），修正后使用新 Idempotency-Key 重试。",
+        message: hasPotential
+          ? `${profile} 候选仅填写了潜在未验证影响（impact.potential_impact），缺少本轮实证影响（impact.observed_impact 或已实证 impact_flow）；请拆分并补齐本轮实际观测到的影响（不得把未验证假设冒充为已发生结果），修正后使用新 Idempotency-Key 重试。`
+          : `${profile} 候选缺少本轮已实证影响（impact.observed_impact、已实证 impact_flow 或显式 impact_waiver）；纯信息观测或未验证线索不得直接作为安全发现入库，请先补充本轮实际观测到的安全影响后使用新 Idempotency-Key 重试。`,
         expected: {
           kind: "observed_vs_potential_impact_split",
           required_field: "impact.observed_impact",
@@ -406,15 +474,19 @@ export function evaluateFindingCandidateEvidenceGate(
           rule: "定级与确认门只采信 observed_impact；potential_impact 仅作补充说明",
         },
         observed_shape: {
+          has_impact: Boolean(impact),
           has_observed_impact: false,
-          has_potential_impact: true,
+          has_potential_impact: hasPotential,
           has_impact_waiver: false,
         },
-      };
-    }
+      },
+      input.skill_discovery_hint,
+    );
+  }
 
-    if (!rationaleCheck.ok) {
-      return {
+  if (!rationaleCheck.ok) {
+    return attachOptionalSkillReference(
+      {
         ok: false,
         code: "finding_impact_ungrounded",
         path: "impact.severity_rationale",
@@ -429,14 +501,15 @@ export function evaluateFindingCandidateEvidenceGate(
           has_potential_impact: potential.length > 0,
           has_severity_rationale: true,
         },
-      };
-    }
+      },
+      input.skill_discovery_hint,
+    );
   }
 
   return {
     ok: true,
     locatable_evidence_refs: locatableRefs,
-    grounded_impact: resolveGroundedObservedImpact(input.impact),
+    grounded_impact: grounded,
   };
 }
 
@@ -477,6 +550,7 @@ export function assertNormalizedFindingCandidateGate(
   extra?: {
     outcomeEvidenceRefs?: readonly string[] | null;
     derivedFromIds?: readonly string[] | null;
+    skillDiscoveryHint?: SkillDiscoveryReferenceHint | null;
   },
 ): { locatable_evidence_refs: string[]; grounded_impact: string | null } {
   const linkedHandles = [
@@ -493,5 +567,6 @@ export function assertNormalizedFindingCandidateGate(
     impact: normalized.impact,
     linked_evidence_handles: linkedHandles,
     ...(normalized.deterministic_poc !== undefined ? { deterministic_poc: normalized.deterministic_poc } : {}),
+    ...(extra?.skillDiscoveryHint ? { skill_discovery_hint: extra.skillDiscoveryHint } : {}),
   });
 }

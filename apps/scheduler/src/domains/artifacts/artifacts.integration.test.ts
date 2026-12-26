@@ -233,6 +233,7 @@ if (!testDatabaseUrl) {
         location: "src/auth/reset.ts:88",
         rule_id: "AUTH-RESET-REPLAY",
         evidence_refs: ["src/auth/reset.ts:88"],
+        impact: { observed_impact: "使用已消费的重置令牌仍可再次修改测试账户密码。" },
       };
       await ingestEvent(auditJobId, {
         v: 1,

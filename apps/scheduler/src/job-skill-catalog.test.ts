@@ -304,12 +304,19 @@ test("countFrozenJobSkillCatalog aggregates valid nonempty sources and fails clo
     };
     assert.deepEqual(countFrozenJobSkillCatalog(withObs, PROJECT), { sourceCount: 1, moduleCount: 2 });
 
-    // 跨项目、篡改 hash、缺损 manifest_hash、非法 module_count、非空 extensions 一律 fail closed
+    // 跨项目、篡改 hash、缺损/非法 manifest_hash、非法 module_count、非空 extensions 一律 fail closed
     assert.deepEqual(countFrozenJobSkillCatalog(frozen, OTHER), { sourceCount: 0, moduleCount: 0 });
     assert.deepEqual(countFrozenJobSkillCatalog({ ...frozen, catalog_hash: "0".repeat(64) }, PROJECT), { sourceCount: 0, moduleCount: 0 });
     assert.deepEqual(countFrozenJobSkillCatalog(undefined, PROJECT), { sourceCount: 0, moduleCount: 0 });
     assert.deepEqual(countFrozenJobSkillCatalog(null, PROJECT), { sourceCount: 0, moduleCount: 0 });
     assert.deepEqual(countFrozenJobSkillCatalog({ ...frozen, extensions: [frozen.sources[0]!] }, PROJECT), { sourceCount: 0, moduleCount: 0 });
+    assert.deepEqual(
+      countFrozenJobSkillCatalog({
+        ...frozen,
+        sources: [{ ...frozen.sources[0]!, manifest_hash: "invalid" }],
+      }, PROJECT),
+      { sourceCount: 0, moduleCount: 0 },
+    );
     assert.deepEqual(
       countFrozenJobSkillCatalog({
         ...frozen,

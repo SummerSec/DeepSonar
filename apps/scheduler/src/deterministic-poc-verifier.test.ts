@@ -422,12 +422,15 @@ test("emit_finding 拒绝→RepairFeedback→修正→接受完整同会话闭�
     assert.ok(Array.isArray(expectedObj?.reasons) && expectedObj.reasons.length > 0);
   }
 
-  // 修正为完整合法且含独立阴性对照的 deterministic_poc 后被同会话接受
+  // 修正为完整合法且含独立阴性对照的 deterministic_poc 与实证影响后被同会话接受
   const repairedPocPayload = EmitFindingDirectPayload.parse({
     title: "合法 deterministic_poc 修正后同会话接受",
     profile: "security.vulnerability",
     severity: "medium",
     summary: "通过受控差分复现规范并携带独立阴性对照验证跨租户订单泄露问题，满足托管复现契约。",
+    impact: {
+      observed_impact: "受控差分复现使用租户 A 会话返回 HTTP 200 与租户 B 订单明细，匿名对照返回 HTTP 403。",
+    },
     deterministic_poc: {
       runtime_image_key: "deepsonar-audit",
       subject_revision: SUBJECT_REV,
@@ -449,6 +452,256 @@ test("emit_finding 拒绝→RepairFeedback→修正→接受完整同会话闭�
     eventId: "00000000-0000-4000-8000-000000004415",
   });
   assert.equal(insertedFindings.length, 2);
+});
+
+test("emit_finding 覆盖三类安全 profile、拒绝省略 impact、附带非阻塞纯计数 Skill 指针且停止 CVSS 覆盖显式 severity", async () => {
+  const { freezeJobSkillCatalog, persistSkillSourceManifest } = await import("./job-skill-catalog.js");
+  const { setSharedAssetBlobStoreForTests } = await import("./blob-store/index.js");
+  const { contentHashOf } = await import("./skill-sources.js");
+
+  const blobs = new Map<string, Buffer>();
+  setSharedAssetBlobStoreForTests({
+    async put(uri: string, bytes: Buffer) { blobs.set(uri, Buffer.from(bytes)); },
+    async get(uri: string) {
+      const data = blobs.get(uri);
+      if (!data) throw new Error("missing");
+      return data;
+    },
+    async exists(uri: string) { return blobs.has(uri); },
+    async delete(uri: string) { blobs.delete(uri); },
+  } as never);
+
+  try {
+    const modules = [{
+      id: "skill:secret-internal-module-name",
+      kind: "skill" as const,
+      plugin: "secret-plugin",
+      name: "secret-module-name",
+      description: "secret module free text must never appear in RepairFeedback",
+      files: { "SKILL.md": "# secret skill body" },
+    }];
+    const contentHash = contentHashOf(modules);
+    const catalogDb = (parts: TemplateStringsArray) => {
+      const sqlText = parts.join("?");
+      if (sqlText.includes("INSERT INTO shared_asset_blobs")) return Promise.resolve([]);
+      if (sqlText.includes("FROM skill_sources")) {
+        return Promise.resolve([{
+          id: "00000000-0000-4000-8000-000000008801",
+          source_instance_id: "00000000-0000-4000-8000-000000008802",
+          name: "secret-source-name",
+          enabled: true,
+          trust_status: "trusted",
+          last_commit_sha: "abc1234",
+          last_content_hash: contentHash,
+          module_count: 1,
+          catalog_snapshot_hash: manifestHash,
+          revocation_epoch: "0",
+          project_revocation_epoch: "0",
+          synced_at: new Date().toISOString(),
+          source_update_pending: false,
+        }]);
+      }
+      return Promise.resolve([]);
+    };
+    const manifestHash = await persistSkillSourceManifest(catalogDb as never, {
+      sourceId: "00000000-0000-4000-8000-000000008801",
+      commitSha: "abc1234",
+      catalog: modules,
+    });
+    const frozenCatalog = await freezeJobSkillCatalog(catalogDb as never, PROJECT_ID);
+
+    const insertedFindings: Array<Record<string, unknown>> = [];
+    const jobState: Record<string, unknown> = {
+      id: ORIGIN_JOB_ID,
+      project_id: PROJECT_ID,
+      canvas_id: CANVAS_ID,
+      type: "audit",
+      status: "running",
+      agent_snapshot_json: {
+        name: "audit",
+        role_kind: "role",
+        platform_tools: ["emit_finding", "search_skills", "pull_skill", "mark_job_done"],
+        job_skill_catalog: frozenCatalog,
+      },
+    };
+    const fakeTx = Object.assign(
+      (parts: TemplateStringsArray | Record<string, unknown>, ...values: unknown[]): unknown => {
+        if (!Array.isArray(parts)) return parts;
+        const query = parts.join("?").replace(/\s+/gu, " ").trim();
+        if (query.startsWith("SELECT * FROM jobs WHERE id =")) return Promise.resolve([jobState]);
+        if (query.startsWith("SELECT type FROM events")) return Promise.resolve([]);
+        if (query.startsWith("SELECT target_json FROM canvases")) return Promise.resolve([{ target_json: {} }]);
+        if (query.startsWith("SELECT id, source_digest FROM findings")) return Promise.resolve([]);
+        if (query.startsWith("INSERT INTO artifacts")) return Promise.resolve([{ id: "00000000-0000-4000-8000-000000004599" }]);
+        if (query.startsWith("INSERT INTO findings")) {
+          const row = { id: FINDING_ID, ...(values[0] as Record<string, unknown>) };
+          insertedFindings.push(row);
+          return Promise.resolve([row]);
+        }
+        if (query.startsWith("SELECT id, canvas_id, x, y FROM canvas_nodes")) {
+          return Promise.resolve([{ id: "00000000-0000-4000-8000-000000004598", canvas_id: CANVAS_ID, x: 0, y: 0 }]);
+        }
+        if (query.startsWith("SELECT COUNT(*)::int AS count FROM canvas_nodes")) return Promise.resolve([{ count: 0 }]);
+        if (query.startsWith("INSERT INTO canvas_nodes")) return Promise.resolve([{ id: "00000000-0000-4000-8000-000000004597" }]);
+        return Promise.resolve([]);
+      },
+      { json: (value: unknown) => value },
+    );
+    const sideEffects = createEventIngestionSideEffectApplication({
+      findingVerification: {
+        isSeverityInVerifyScope: () => false,
+        evaluateAnalysisCompleteGate: async () => ({ ok: true, blockers: [], problems: [] }),
+        evaluateFollowup: async () => undefined,
+        attachVerificationEvidence: async () => true,
+        buildVerificationFollowupPayload: () => null,
+      },
+      rulesForProject: async () => ({
+        maxIntentsPerDecision: 4,
+        maxFollowupsPerJob: 4,
+        maxHubRounds: 6,
+        minVerifySeverity: "medium",
+        auditTimeoutSec: 3600,
+      }),
+      rolesForProject: async () => [],
+      resolveAgentSnapshotForJob: async () => jobState.agent_snapshot_json as never,
+      recordJobSharedAssets: async () => undefined,
+      fixedPriorityForJob: () => 0,
+      insertEdgeIfAbsent: async () => undefined,
+      insertEdgesIfAbsentBatch: async () => undefined,
+      findingProtocolForJob: async () => DEFAULT_FINDING_PROTOCOL,
+      finalizeJob: async () => undefined,
+    });
+
+    // 1. 三类安全 profile 均拒绝省略 impact，并返回非阻塞纯计数 Skill 指针（零自由文本）。
+    for (const profile of ["security.vulnerability", "security.misconfig", "security.secret"] as const) {
+      let err: unknown;
+      try {
+        await sideEffects.applySideEffects(
+          fakeTx as never,
+          ORIGIN_JOB_ID,
+          "finding",
+          EmitFindingDirectPayload.parse({
+            title: `${profile} 缺少实证影响`,
+            profile,
+            severity: "medium",
+            location: "src/config/app.ts:12",
+            summary: "该安全发现只提供了文件位置但完全省略 impact，应触发可修正 RepairFeedback。",
+            evidence_refs: ["src/config/app.ts:12"],
+          }),
+          { jobStatusAtLock: "running", eventId: "00000000-0000-4000-8000-000000004501" },
+        );
+      } catch (caught) {
+        err = caught;
+      }
+      assert.ok(err instanceof ControlInputError, `${profile} 省略 impact 必须被拒`);
+      assert.equal(err.code, "finding_impact_ungrounded");
+      assert.equal(err.path, "impact.observed_impact");
+      assert.equal(err.retryable, true);
+      assert.equal(jobState.status, "running");
+      const repair = repairFeedbackFromControlRejection({
+        operation: "emit_finding",
+        code: err.code,
+        message: err.message,
+        retryable: err.retryable,
+        path: err.path,
+        details: err.details,
+      });
+      const expected = repair.expected as Record<string, unknown>;
+      assert.deepEqual(expected.optional_skill_reference, {
+        source_count: 1,
+        module_count: 1,
+        tools: ["search_skills", "pull_skill"],
+        blocking: false,
+      });
+      assert.doesNotMatch(JSON.stringify(repair), /secret-source-name|secret-module-name|secret module free text/);
+    }
+
+    // 2. security.misconfig / security.secret 缺 evidence_refs 同样被拒。
+    for (const profile of ["security.misconfig", "security.secret"] as const) {
+      const result = evaluateFindingCandidateEvidenceGate({
+        profile,
+        title: `${profile} 无证据引用`,
+        summary: "缺少可定位 evidence_refs。",
+        evidence_refs: [],
+        impact: { observed_impact: "已观察到风险行为。" },
+      });
+      assert.equal(result.ok, false);
+      if (!result.ok) assert.equal(result.code, "finding_evidence_insufficient");
+    }
+
+    // 3. 盲审未授权工具、catalog_hash 篡改、跨项目时 fail closed 不附带 optional_skill_reference。
+    const failClosedSnapshots = [
+      { name: "blind", platform_tools: ["emit_finding"], job_skill_catalog: frozenCatalog },
+      { name: "tampered", platform_tools: ["emit_finding", "search_skills"], job_skill_catalog: { ...frozenCatalog, catalog_hash: "0".repeat(64) } },
+      { name: "wrong-project", platform_tools: ["emit_finding", "search_skills"], job_skill_catalog: { ...frozenCatalog, project_id: "00000000-0000-4000-8000-000000009999" } },
+    ];
+    for (const snap of failClosedSnapshots) {
+      jobState.agent_snapshot_json = snap;
+      let err: unknown;
+      try {
+        await sideEffects.applySideEffects(
+          fakeTx as never,
+          ORIGIN_JOB_ID,
+          "finding",
+          EmitFindingDirectPayload.parse({
+            title: "fail-closed 指针校验",
+            profile: "security.misconfig",
+            severity: "low",
+            summary: "缺少已实证 impact 时，未授权工具、哈希篡改或跨项目的外部技能目录均不得输出任何参考指针。",
+            evidence_refs: ["src/config/app.ts:12"],
+          }),
+          { jobStatusAtLock: "running", eventId: "00000000-0000-4000-8000-000000004502" },
+        );
+      } catch (caught) {
+        err = caught;
+      }
+      assert.ok(err instanceof ControlInputError);
+      const expected = err.details?.expected as Record<string, unknown>;
+      assert.equal(expected?.optional_skill_reference, undefined);
+    }
+
+    // 4. side-effects CVSS 解耦闭环：显式 low 不被 CVSS 3.1 5.3 (medium) 抬升；省略时回填 medium。
+    jobState.agent_snapshot_json = { name: "audit", role_kind: "role", platform_tools: ["emit_finding"] };
+    await sideEffects.applySideEffects(
+      fakeTx as never,
+      ORIGIN_JOB_ID,
+      "finding",
+      EmitFindingDirectPayload.parse({
+        title: "显式 low 不被 CVSS 抬升",
+        profile: "security.vulnerability",
+        severity: "low",
+        location: "src/info/banner.ts:1",
+        summary: "低危版本响应头信息暴露，验证显式 low 不会被 CVSS 5.3 覆盖为 medium。",
+        evidence_refs: ["src/info/banner.ts:1"],
+        impact: { observed_impact: "响应头返回服务端软件版本号，未观测到敏感数据泄露。" },
+        scoring: { standard: "CVSS", version: "3.1", vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N" },
+      }),
+      { jobStatusAtLock: "running", eventId: "00000000-0000-4000-8000-000000004503" },
+    );
+    await sideEffects.applySideEffects(
+      fakeTx as never,
+      ORIGIN_JOB_ID,
+      "finding",
+      EmitFindingDirectPayload.parse({
+        title: "省略 severity 时回填 CVSS",
+        profile: "security.vulnerability",
+        location: "src/info/banner.ts:2",
+        summary: "未提供显式 severity 但提供了受支持 CVSS 向量时，应回填系统重算定级。",
+        evidence_refs: ["src/info/banner.ts:2"],
+        impact: { observed_impact: "响应头返回服务端软件版本号，未观测到敏感数据泄露。" },
+        scoring: { standard: "CVSS", version: "3.1", vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N" },
+      }),
+      { jobStatusAtLock: "running", eventId: "00000000-0000-4000-8000-000000004504" },
+    );
+    assert.equal(insertedFindings.length, 2);
+    assert.equal(insertedFindings[0].severity, "low");
+    assert.equal((insertedFindings[0].scoring_json as Record<string, unknown>).base_score, 5.3);
+    assert.equal((insertedFindings[0].scoring_json as Record<string, unknown>).base_severity, "medium");
+    assert.equal((insertedFindings[0].scoring_json as Record<string, unknown>).source, "system_recomputed");
+    assert.equal(insertedFindings[1].severity, "medium");
+  } finally {
+    setSharedAssetBlobStoreForTests(null);
+  }
 });
 
 // ---------------------------------------------------------------------------

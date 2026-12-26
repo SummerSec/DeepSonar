@@ -131,6 +131,7 @@ if (!testDatabaseUrl) {
           profile: "security.vulnerability",
           category: "security.vuln",
           evidence_refs: ["shared://protocol/recomputed-score.log"],
+          impact: { observed_impact: "Observed unauthenticated read/write/availability impact in the protocol fixture." },
           summary: "The finding carries a supported CVSS vector whose score is recomputed by the Scheduler.",
           severity: "low",
           scoring: {
@@ -146,8 +147,9 @@ if (!testDatabaseUrl) {
         WHERE job_id = ${auditJobId} AND title = 'recomputed score'`;
       assert.equal(supported.profile, "security.vulnerability");
       assert.equal(supported.category, "security.vuln");
-      assert.equal(supported.severity, "critical");
+      assert.equal(supported.severity, "low");
       assert.equal((supported.scoring_json as Record<string, unknown>).base_score, 10);
+      assert.equal((supported.scoring_json as Record<string, unknown>).base_severity, "critical");
       assert.equal((supported.scoring_json as Record<string, unknown>).reported_base_score, 0.1);
       assert.equal((supported.scoring_json as Record<string, unknown>).source, "system_recomputed");
 
@@ -156,8 +158,33 @@ if (!testDatabaseUrl) {
         event_id: randomUUID(),
         type: "finding",
         payload: {
+          title: "cvss fallback severity",
+          profile: "security.vulnerability",
+          category: "security.vuln",
+          evidence_refs: ["shared://protocol/cvss-fallback.log"],
+          impact: { observed_impact: "Observed unauthenticated impact in the protocol fixture without explicit severity." },
+          summary: "The finding omits explicit severity so the Scheduler falls back to the recomputed CVSS base severity.",
+          scoring: {
+            standard: "CVSS",
+            version: "4.0",
+            vector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H",
+          },
+        },
+      });
+      const [fallback] = await sql`
+        SELECT severity, scoring_json FROM findings
+        WHERE job_id = ${auditJobId} AND title = 'cvss fallback severity'`;
+      assert.equal(fallback.severity, "critical");
+      assert.equal((fallback.scoring_json as Record<string, unknown>).source, "system_recomputed");
+
+      await ingestEvent(auditJobId, {
+        v: 1,
+        event_id: randomUUID(),
+        type: "finding",
+        payload: {
           title: "future score",
           evidence_refs: ["shared://protocol/future-score.log"],
+          impact: { observed_impact: "Observed impact in the unsupported CVSS version fixture." },
           summary: "The finding carries an unsupported future CVSS version and preserves the reported score.",
           severity: "medium",
           scoring: {
