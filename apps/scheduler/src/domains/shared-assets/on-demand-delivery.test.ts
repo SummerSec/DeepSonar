@@ -33,11 +33,13 @@ import {
   executeRequestSharedAsset,
   extractVerifyEvidenceAssetApprovals,
   freezeVerifySharedAssetSnapshot,
+  reserveInitialSharedAssetDeliveries,
   resolveSnapshotSharedAssetIsolationMode,
   selectInitialDeliveredSharedAssets,
   verifyLiveSharedAssetDeliveryAccess,
   type SharedAssetDeliveryRuntime,
 } from "./on-demand-delivery.js";
+import { alignReportSnapshotInitialDelivery, freezeReportSources } from "../../report-citations.js";
 import type { SharedAssetSelection } from "./application.js";
 import { SHARED_ASSETS_READONLY_ROOT } from "./catalog.js";
 
@@ -1095,4 +1097,274 @@ test("#101：freezeVerifySharedAssetSnapshot 仅查 artifacts.extensions_json �
   );
   assert.equal((frozen.shared_assets ?? []).every((item) => item.initial_delivery === true), true);
   assert.equal(frozen.shared_assets_policy?.can_request_assets, false);
+});
+
+function makeIndexedReportAsset(index: number, overrides: Partial<SharedAssetSelection> = {}): SharedAssetSelection {
+  const hex = index.toString(16).padStart(4, "0");
+  return sampleCandidate({
+    asset_id: `aaaaaaaa-0000-4000-8000-00000000${hex}`,
+    version_id: `bbbbbbbb-0000-4000-8000-00000000${hex}`,
+    key: `evidence/item-${String(index).padStart(3, "0")}.txt`,
+    mount_path: `/workspace/.deepsonar/shared/project/evidence/item-${String(index).padStart(3, "0")}.txt`,
+    sha256: `${hex}${"c".repeat(60)}`,
+    bytes: 1024,
+    initial_delivery: true,
+    delivery_mode: "delivered",
+    ...overrides,
+  });
+}
+
+test("报告共享资产 100 超过 64：发布资产全部保留，补充交付资产按配额裁剪并对齐快照", () => {
+  const published = Array.from({ length: 11 }, (_, i) => makeIndexedReportAsset(i + 1));
+  const supplemental = Array.from({ length: 89 }, (_, i) => makeIndexedReportAsset(i + 12));
+  const allAssets = [...supplemental, ...published]; // 故意乱序验证分层优先级
+
+  const reportInputJson = freezeReportSources({ summary: "ok" }, allAssets, {
+    maxFiles: 64,
+    maxBytes: 256 * 1024 * 1024,
+    maxFileBytes: 64 * 1024 * 1024,
+    publishedVersionIds: new Set(published.map((a) => a.version_id)),
+  });
+  const parsed = JSON.parse(reportInputJson) as {
+    shared_asset_sources: Array<{ version_id: string }>;
+    shared_asset_sources_omitted: number;
+  };
+  assert.equal(parsed.shared_asset_sources.length, 64);
+  assert.equal(parsed.shared_asset_sources_omitted, 36);
+
+  const selectedIds = new Set(parsed.shared_asset_sources.map((s) => s.version_id));
+  for (const item of published) {
+    assert.equal(selectedIds.has(item.version_id), true, `published asset ${item.version_id} must be retained`);
+  }
+  assert.deepEqual(
+    parsed.shared_asset_sources.slice(0, 11).map((s) => s.version_id),
+    published.map((a) => a.version_id),
+  );
+  assert.deepEqual(
+    parsed.shared_asset_sources.slice(11).map((s) => s.version_id),
+    supplemental.slice(0, 53).map((a) => a.version_id),
+  );
+
+  const snapshot = baseSnapshot({
+    name: "report",
+    role_kind: "system",
+    platform_tools: ["list_shared_assets", "mark_job_done"],
+    shared_assets: allAssets,
+    shared_assets_policy: {
+      policy_version: "phase-b.selection-policy/v1",
+      isolation_mode: "report",
+      can_list_catalog: true,
+      can_request_assets: false,
+      allow_initial_delivery: true,
+      expose_prompt_hint: true,
+      initial_delivery_version_ids: allAssets.map((a) => a.version_id),
+      explicitly_associated_version_ids: allAssets.map((a) => a.version_id),
+    },
+  });
+  const aligned = alignReportSnapshotInitialDelivery(snapshot, reportInputJson);
+  const initial = selectInitialDeliveredSharedAssets(aligned, {
+    type: "report",
+    payload_json: { report_input_json: reportInputJson },
+  });
+  assert.equal(initial.length, 64);
+  assert.equal(aligned.shared_assets_policy?.initial_delivery_version_ids.length, 64);
+  assert.equal(
+    (aligned.shared_assets ?? []).filter((a) => a.initial_delivery === false && a.delivery_mode === "candidate").length,
+    36,
+  );
+});
+
+test("报告补充资产超单文件或累计字节上限时跳过超大项，保留其余预算内项", () => {
+  const smallA = makeIndexedReportAsset(1, { bytes: 400 });
+  const tooLargeSingle = makeIndexedReportAsset(2, { bytes: 900 });
+  const overflowsTotal = makeIndexedReportAsset(3, { bytes: 700 });
+  const smallB = makeIndexedReportAsset(4, { bytes: 500 });
+
+  const reportInputJson = freezeReportSources({ summary: "ok" }, [smallA, tooLargeSingle, overflowsTotal, smallB], {
+    maxFiles: 10,
+    maxFileBytes: 800,
+    maxBytes: 1000,
+  });
+  const parsed = JSON.parse(reportInputJson) as {
+    shared_asset_sources: Array<{ version_id: string }>;
+    shared_asset_sources_omitted: number;
+  };
+  assert.deepEqual(
+    parsed.shared_asset_sources.map((s) => s.version_id),
+    [smallA.version_id, smallB.version_id],
+  );
+  assert.equal(parsed.shared_asset_sources_omitted, 2);
+});
+
+test("报告必需来源优先保留，必需数量超上限时拒绝静默截断并 fail closed", async () => {
+  // 场景 A：2 份必需（1 份 requiredVersionIds + 1 份 finding）+ 5 份发布 + 70 份补充
+  const requiredInput = makeIndexedReportAsset(1);
+  const findingAsset = makeIndexedReportAsset(2, {
+    scope: "finding",
+    finding_id: "ffffffff-0000-4000-8000-000000000001",
+    mount_path: "/workspace/.deepsonar/shared/finding/ffffffff-0000-4000-8000-000000000001/evidence/item-002.txt",
+  });
+  const published = Array.from({ length: 5 }, (_, i) => makeIndexedReportAsset(i + 3));
+  const supplemental = Array.from({ length: 70 }, (_, i) => makeIndexedReportAsset(i + 8));
+  const mixedJson = freezeReportSources({ summary: "ok" }, [...supplemental, ...published, findingAsset, requiredInput], {
+    maxFiles: 64,
+    maxBytes: 256 * 1024 * 1024,
+    maxFileBytes: 64 * 1024 * 1024,
+    requiredVersionIds: new Set([requiredInput.version_id]),
+    publishedVersionIds: new Set(published.map((a) => a.version_id)),
+  });
+  const mixedParsed = JSON.parse(mixedJson) as {
+    shared_asset_sources: Array<{ version_id: string }>;
+    shared_asset_sources_omitted: number;
+  };
+  assert.equal(mixedParsed.shared_asset_sources.length, 64);
+  assert.equal(mixedParsed.shared_asset_sources_omitted, 13);
+  assert.deepEqual(
+    mixedParsed.shared_asset_sources.slice(0, 7).map((s) => s.version_id),
+    [findingAsset.version_id, requiredInput.version_id, ...published.map((a) => a.version_id)],
+  );
+
+  // 场景 B：必需来源本身 65 份 > 64，不得静默省略，准备阶段仍抛出 shared_asset_initial_quota_exceeded
+  const requiredOverQuota = Array.from({ length: 65 }, (_, i) => makeIndexedReportAsset(i + 1));
+  const overJson = freezeReportSources({ summary: "ok" }, requiredOverQuota, {
+    maxFiles: 64,
+    maxBytes: 256 * 1024 * 1024,
+    maxFileBytes: 64 * 1024 * 1024,
+    requiredVersionIds: new Set(requiredOverQuota.map((a) => a.version_id)),
+  });
+  const overParsed = JSON.parse(overJson) as {
+    shared_asset_sources: Array<{ version_id: string }>;
+    shared_asset_sources_omitted: number;
+  };
+  assert.equal(overParsed.shared_asset_sources.length, 65);
+  assert.equal(overParsed.shared_asset_sources_omitted, 0);
+
+  await assert.rejects(
+    reserveInitialSharedAssetDeliveries({
+      jobId: "10000000-0000-4000-8000-000000000001",
+      attemptId: "10000000-0000-4000-8000-000000000002",
+      projectId: "10000000-0000-4000-8000-000000000003",
+      volumeGeneration: "10000000-0000-4000-8000-000000000004",
+      assets: requiredOverQuota,
+      quotas: {
+        maxJobDeliveredFiles: 64,
+        maxJobDeliveredBytes: 256 * 1024 * 1024,
+        maxFileBytes: 64 * 1024 * 1024,
+        maxConcurrentDeliveriesPerJob: 4,
+      },
+    }),
+    /shared_asset_initial_quota_exceeded/,
+  );
+});
+
+test("紧凑字符预算下必需来源超限时禁止补充来源挤入并显式标记依据不完整", () => {
+  const requiredLong = makeIndexedReportAsset(1, {
+    mount_path: `/workspace/.deepsonar/shared/docs/${"required-evidence-segment-".repeat(8)}spec.md`,
+  });
+  const supplementalShort = makeIndexedReportAsset(2, {
+    mount_path: "/w/note.md",
+  });
+  const originalLimitations = ["existing_limit"];
+  const input = { summary: "ok", limitations: originalLimitations };
+  const baseWithEmpty = JSON.stringify({
+    ...input,
+    shared_asset_sources: [],
+    shared_asset_sources_omitted: 2,
+    shared_asset_sources_required_omitted: 1,
+    shared_asset_evidence_incomplete: true,
+    limitations: [...originalLimitations, "required_shared_assets_omitted:1"],
+  });
+  // 给足空骨架加缺失标记以及短补充文档的空间，但不足以容纳长路径必需文档
+  const shortSourceLen = JSON.stringify({
+    version_id: supplementalShort.version_id,
+    content_sha256: supplementalShort.sha256,
+    mount_path: supplementalShort.mount_path,
+  }).length;
+  const maxChars = baseWithEmpty.length + shortSourceLen + 10;
+  const json = freezeReportSources(input, [requiredLong, supplementalShort], {
+    maxChars,
+    requiredVersionIds: new Set([requiredLong.version_id]),
+  });
+  assert.ok(json.length <= maxChars, `输出长度 ${json.length} 不得超过 maxChars ${maxChars}`);
+  assert.deepEqual(originalLimitations, ["existing_limit"], "不得原地修改调用方 limitations");
+
+  const parsed = JSON.parse(json) as {
+    shared_asset_sources: Array<{ version_id: string }>;
+    shared_asset_sources_omitted: number;
+    shared_asset_sources_required_omitted: number;
+    shared_asset_evidence_incomplete: boolean;
+    limitations: string[];
+  };
+  assert.deepEqual(parsed.shared_asset_sources, [], "必需来源缺失时禁止补充来源挤入");
+  assert.equal(parsed.shared_asset_sources_omitted, 2);
+  assert.equal(parsed.shared_asset_sources_required_omitted, 1);
+  assert.equal(parsed.shared_asset_evidence_incomplete, true);
+  assert.deepEqual(parsed.limitations, ["existing_limit", "required_shared_assets_omitted:1"]);
+
+  const aligned = alignReportSnapshotInitialDelivery(
+    {
+      shared_assets: [
+        { ...requiredLong, initial_delivery: true, delivery_mode: "delivered" },
+        { ...supplementalShort, initial_delivery: true, delivery_mode: "delivered" },
+      ],
+      shared_assets_policy: {
+        initial_delivery_version_ids: [requiredLong.version_id, supplementalShort.version_id],
+      },
+    } as unknown as AgentRuntimeSnapshot,
+    json,
+  );
+  assert.equal(aligned.shared_assets?.every((item) => item.initial_delivery === false), true);
+  assert.deepEqual(aligned.shared_assets_policy?.initial_delivery_version_ids, []);
+});
+
+test("必需来源部分装入后附加缺失标记超预算时自动回退至严格不超过 maxChars", () => {
+  const requiredA = makeIndexedReportAsset(1, { mount_path: "/docs/req-a.md" });
+  const requiredB = makeIndexedReportAsset(2, { mount_path: "/docs/req-b.md" });
+  const input = { summary: "ok", limitations: [] as string[] };
+  const oneIncludedNoMarker = JSON.stringify({
+    ...input,
+    shared_asset_sources: [
+      {
+        version_id: requiredA.version_id,
+        content_sha256: requiredA.sha256,
+        mount_path: requiredA.mount_path,
+      },
+    ],
+    shared_asset_sources_omitted: 1,
+  });
+  // 恰好能放下 1 份必需文档但放不下“1 份必需文档 + 缺失标记”，必须回退弹出 requiredA
+  const maxChars = oneIncludedNoMarker.length + 10;
+  const json = freezeReportSources(input, [requiredA, requiredB], {
+    maxChars,
+    requiredVersionIds: new Set([requiredA.version_id, requiredB.version_id]),
+  });
+  assert.ok(json.length <= maxChars, `输出长度 ${json.length} 不得超过 maxChars ${maxChars}`);
+  const parsed = JSON.parse(json) as {
+    shared_asset_sources: Array<{ version_id: string }>;
+    shared_asset_sources_omitted: number;
+    shared_asset_sources_required_omitted: number;
+    shared_asset_evidence_incomplete: boolean;
+    limitations: string[];
+  };
+  assert.deepEqual(parsed.shared_asset_sources, []);
+  assert.equal(parsed.shared_asset_sources_omitted, 2);
+  assert.equal(parsed.shared_asset_sources_required_omitted, 2);
+  assert.equal(parsed.shared_asset_evidence_incomplete, true);
+  assert.deepEqual(parsed.limitations, ["required_shared_assets_omitted:2"]);
+});
+
+test("极小字符预算无法容纳必需来源缺失标记时 fail closed，仅可选来源时仍返回 base", () => {
+  const doc = makeIndexedReportAsset(1, { mount_path: "/docs/note.md" });
+  const input = { summary: "ok" };
+  const tinyMaxChars = 30;
+  assert.throws(
+    () =>
+      freezeReportSources(input, [doc], {
+        maxChars: tinyMaxChars,
+        requiredVersionIds: new Set([doc.version_id]),
+      }),
+    /report_required_shared_assets_budget_exceeded/,
+  );
+  const fallback = freezeReportSources(input, [doc], { maxChars: tinyMaxChars });
+  assert.equal(fallback, JSON.stringify(input));
 });

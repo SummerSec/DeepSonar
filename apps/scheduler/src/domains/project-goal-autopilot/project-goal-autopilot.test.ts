@@ -16,6 +16,12 @@ import {
   PutProjectGoalBodySchema,
   allowedPlatformTools,
 } from "@deepsonar/shared-types";
+import {
+  buildBoundedProjectSummary,
+  formatGoalAutopilotFindingsSection,
+  RECENT_CONFIRMED_FINDINGS_LIMIT,
+} from "./evaluator.js";
+import { buildGoalDispatcherPromptParts } from "./runtime-bridge.js";
 import { onGoalDispatcherJobTerminal } from "./terminal.js";
 import {
   createProjectGoalMessage,
@@ -1148,4 +1154,165 @@ test("项目目标补充回复：契约校验、状态指纹刷新、绕过冷�
     createProjectGoalMessage(fakeDb, projectId, { body: "归档项目回复" }, "alice"),
     (err: unknown) => err instanceof GoalAutopilotConflictError && err.statusCode === 409 && err.errorCode === "PROJECT_ARCHIVED",
   );
+});
+
+test("P0-3a formatGoalAutopilotFindingsSection 归一化计数、截断与标题上限", () => {
+  const empty = formatGoalAutopilotFindingsSection(null);
+  assert.deepEqual(empty, {
+    findings_summary: {
+      confirmed_distinct_clusters: 0,
+      confirmed_raw_count: 0,
+      pending_or_verifying_count: 0,
+      needs_human_count: 0,
+      refuted_or_false_positive_count: 0,
+      inconclusive_count: 0,
+      truncated: false,
+    },
+    recent_confirmed_findings: [],
+  });
+
+  const exactLimit = formatGoalAutopilotFindingsSection({
+    counts: JSON.stringify({
+      confirmed_distinct_clusters: RECENT_CONFIRMED_FINDINGS_LIMIT,
+      confirmed_raw_count: 25,
+      pending_or_verifying_count: -3,
+      needs_human_count: "NaN",
+      refuted_or_false_positive_count: 4.9,
+      inconclusive_count: 2,
+    }),
+    items: JSON.stringify([
+      {
+        id: "f-1",
+        title: "x".repeat(200),
+        severity: "high",
+        verify_status: "pending",
+        canvas_id: "c-1",
+        dedupe_cluster_id: "",
+        cluster_confirmed_count: 0,
+      },
+    ]),
+  });
+  assert.deepEqual(exactLimit.findings_summary, {
+    confirmed_distinct_clusters: RECENT_CONFIRMED_FINDINGS_LIMIT,
+    confirmed_raw_count: 25,
+    pending_or_verifying_count: 0,
+    needs_human_count: 0,
+    refuted_or_false_positive_count: 4,
+    inconclusive_count: 2,
+    truncated: false,
+  });
+  assert.equal(exactLimit.recent_confirmed_findings.length, 1);
+  assert.equal(exactLimit.recent_confirmed_findings[0]?.title.length, 140);
+  assert.equal(exactLimit.recent_confirmed_findings[0]?.verify_status, "confirmed");
+  assert.equal(exactLimit.recent_confirmed_findings[0]?.dedupe_cluster_id, null);
+  assert.equal(exactLimit.recent_confirmed_findings[0]?.cluster_confirmed_count, 1);
+
+  const overLimit = formatGoalAutopilotFindingsSection({
+    counts: { confirmed_distinct_clusters: RECENT_CONFIRMED_FINDINGS_LIMIT + 1, confirmed_raw_count: 30 },
+    items: Array.from({ length: RECENT_CONFIRMED_FINDINGS_LIMIT + 5 }, (_, idx) => ({
+      id: `f-${idx}`,
+      title: `Finding ${idx}`,
+      severity: "medium",
+      verify_status: "confirmed",
+      canvas_id: null,
+      dedupe_cluster_id: null,
+      cluster_confirmed_count: 1,
+    })),
+  });
+  assert.equal(overLimit.findings_summary.truncated, true);
+  assert.equal(overLimit.recent_confirmed_findings.length, RECENT_CONFIRMED_FINDINGS_LIMIT);
+});
+
+test("P0-3a buildBoundedProjectSummary 仅查询已确认且按簇去重的发现并移除旧 recent_findings 键", async () => {
+  const captured: Array<{ sqlText: string; values: unknown[] }> = [];
+  const fakeDb = (async (strings: TemplateStringsArray, ...values: unknown[]) => {
+    const sqlText = strings.join("?");
+    captured.push({ sqlText, values });
+    if (sqlText.includes("WITH project_findings AS MATERIALIZED")) {
+      return [
+        {
+          counts: {
+            confirmed_distinct_clusters: 0,
+            confirmed_raw_count: 0,
+            pending_or_verifying_count: 153,
+            needs_human_count: 2,
+            refuted_or_false_positive_count: 7,
+            inconclusive_count: 1,
+          },
+          items: [],
+        },
+      ];
+    }
+    return [];
+  }) as unknown as Parameters<typeof buildBoundedProjectSummary>[0];
+
+  const summary = await buildBoundedProjectSummary(fakeDb, {
+    projectId: "00000000-0000-4000-8000-000000000101",
+    projectName: "Alpha",
+    projectActive: true,
+    currentRound: null,
+    pastRounds: [],
+    decisions: [],
+    currentRoundMessages: [],
+    canvasTitleById: new Map(),
+    slots: {
+      project_limit: 2,
+      occupied_slots: 0,
+      free_slots: 2,
+      running_count: 0,
+      waiting_human_count: 0,
+      paused_count: 0,
+      scheduled_count: 0,
+      completed_count: 0,
+      failed_count: 0,
+      idle_count: 0,
+    },
+    classifiedCanvases: [],
+    inFlightDecisionJobId: null,
+    inFlightDecisionJob: null,
+    latestDecisionJob: null,
+    platformBlocker: { active: false, cause_code: null, cause_label: null, detail: null },
+    waitingHumanTasks: [],
+    waitingHumanJobIds: [],
+    latestHumanReplyAt: null,
+    latestAssetVersionAt: null,
+    stateFingerprint: "fp-1",
+    lastDecisionAtMs: null,
+  });
+
+  const findingsQuery = captured.find((q) => q.sqlText.includes("WITH project_findings AS MATERIALIZED"));
+  assert.ok(findingsQuery, "必须执行单条 CTE 发现汇总查询");
+  assert.match(findingsQuery.sqlText, /pf\.verify_status = 'confirmed'/);
+  assert.match(findingsQuery.sqlText, /pf\.disposition <> 'rejected_fp'/);
+  assert.match(findingsQuery.sqlText, /COALESCE\(pf\.duplicate_target_disposition, ''\) <> 'rejected_fp'/);
+  assert.match(findingsQuery.sqlText, /LEFT JOIN finding_research fr ON fr\.finding_id = f\.id AND fr\.project_id = f\.project_id/);
+  assert.match(findingsQuery.sqlText, /LEFT JOIN findings f_dup ON f_dup\.id = f\.duplicate_of AND f_dup\.project_id = f\.project_id/);
+  assert.match(findingsQuery.sqlText, /ROW_NUMBER\(\) OVER \(\s*PARTITION BY cm\.dedupe_key/);
+  assert.doesNotMatch(findingsQuery.sqlText, /COALESCE\(fr\.is_canonical,\s*true\)\s*=\s*true/);
+  assert.deepEqual(findingsQuery.values, ["00000000-0000-4000-8000-000000000101", RECENT_CONFIRMED_FINDINGS_LIMIT]);
+
+  assert.equal("recent_findings" in summary, false, "不得保留未过滤的旧 recent_findings 键");
+  assert.deepEqual(summary.findings_summary, {
+    confirmed_distinct_clusters: 0,
+    confirmed_raw_count: 0,
+    pending_or_verifying_count: 153,
+    needs_human_count: 2,
+    refuted_or_false_positive_count: 7,
+    inconclusive_count: 1,
+    truncated: false,
+  });
+  assert.deepEqual(summary.recent_confirmed_findings, []);
+
+  const promptParts = buildGoalDispatcherPromptParts({
+    goal_round_number: 1,
+    goal_revision: 1,
+    goal_text: "完成认证模块审计",
+    trigger_signal: "project_idle",
+    allowed_dispatch_count: 1,
+    project_summary: summary,
+  });
+  const staticText = promptParts.staticPrefix.join("\n");
+  assert.match(staticText, /findings_summary\.confirmed_distinct_clusters/);
+  assert.match(staticText, /recent_confirmed_findings/);
+  assert.match(staticText, /pending_or_verifying_count/);
 });

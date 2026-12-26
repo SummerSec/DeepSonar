@@ -852,6 +852,182 @@ if (!testDatabaseUrl) {
       assert.equal(staleDecisions[0]?.outcome, "skipped_no_change");
       assert.equal(staleDecisions[0]?.reason_code, "stale_goal_revision");
 
+      // 8d. P0-3a: goal_dispatcher 摘要仅包含已确认且按簇/duplicate_of 去重的发现，不泄漏未验证、rejected_fp 或跨项目记录
+      const projectFindings = randomUUID();
+      const canvasC = `canvas-p03a-${randomUUID().slice(0, 8)}`;
+      const jobC = randomUUID();
+      const canvasBTemp = `canvas-p03a-b-${randomUUID().slice(0, 8)}`;
+      const jobBTemp = randomUUID();
+      try {
+        await sql`
+          INSERT INTO projects (id, name, config_json)
+          VALUES (${projectFindings}::uuid, 'Project Gamma Confirmed Findings', ${sql.json({ rules: { maxConcurrentJobs: 2 } } as never)})`;
+        await sql`
+          INSERT INTO canvases (id, project_id, title, target_json)
+          VALUES
+            (${canvasC}, ${projectFindings}::uuid, 'Gamma Audit Canvas', ${sql.json({} as never)}),
+            (${canvasBTemp}, ${projectB}::uuid, 'Beta Isolation Canvas', ${sql.json({} as never)})`;
+        await sql`
+          INSERT INTO canvas_nodes (canvas_id, node_type, title, status, body_json)
+          VALUES
+            (${canvasC}, 'root', 'Gamma Audit Canvas', 'succeeded', ${sql.json({} as never)}),
+            (${canvasBTemp}, 'root', 'Beta Isolation Canvas', 'succeeded', ${sql.json({} as never)})`;
+        await sql`
+          INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+          VALUES
+            (${jobC}::uuid, ${projectFindings}::uuid, ${canvasC}, 'audit', 'succeeded', ${sql.json({} as never)}),
+            (${jobBTemp}::uuid, ${projectB}::uuid, ${canvasBTemp}, 'audit', 'succeeded', ${sql.json({} as never)})`;
+
+        const insertFinding = async (params: {
+          projectId: string;
+          jobId: string;
+          title: string;
+          severity: string;
+          verifyStatus: string;
+          disposition?: string;
+          duplicateOf?: string | null;
+          createdAtOffsetSeconds?: number;
+        }): Promise<string> => {
+          const offsetSec = params.createdAtOffsetSeconds ?? 0;
+          const [row] = await sql<{ id: string }[]>`
+            INSERT INTO findings (
+              project_id, job_id, fingerprint, title, severity, verify_status, disposition, duplicate_of, created_at
+            ) VALUES (
+              ${params.projectId}::uuid,
+              ${params.jobId}::uuid,
+              ${`fp-p03a-${randomUUID()}`},
+              ${params.title},
+              ${params.severity},
+              ${params.verifyStatus},
+              ${params.disposition ?? "open"},
+              ${params.duplicateOf ?? null},
+              now() + make_interval(secs => ${offsetSec})
+            )
+            RETURNING id::text AS id`;
+          return row.id;
+        };
+
+        await insertFinding({ projectId: projectFindings, jobId: jobC, title: "Pending Finding", severity: "critical", verifyStatus: "pending", createdAtOffsetSeconds: 10 });
+        await insertFinding({ projectId: projectFindings, jobId: jobC, title: "Verifying Finding", severity: "high", verifyStatus: "verifying", createdAtOffsetSeconds: 11 });
+        await insertFinding({ projectId: projectFindings, jobId: jobC, title: "Needs Human Finding", severity: "high", verifyStatus: "needs_human", createdAtOffsetSeconds: 12 });
+        await insertFinding({ projectId: projectFindings, jobId: jobC, title: "Refuted Finding", severity: "medium", verifyStatus: "refuted", createdAtOffsetSeconds: 13 });
+        await insertFinding({ projectId: projectFindings, jobId: jobC, title: "False Positive Finding", severity: "low", verifyStatus: "false_positive", createdAtOffsetSeconds: 14 });
+        await insertFinding({ projectId: projectFindings, jobId: jobC, title: "Inconclusive Finding", severity: "medium", verifyStatus: "inconclusive", createdAtOffsetSeconds: 15 });
+        const fRejFp = await insertFinding({ projectId: projectFindings, jobId: jobC, title: "Confirmed But Rejected FP", severity: "critical", verifyStatus: "confirmed", disposition: "rejected_fp", createdAtOffsetSeconds: 16 });
+        await insertFinding({ projectId: projectFindings, jobId: jobC, title: "Dup Of Rejected FP", severity: "critical", verifyStatus: "confirmed", disposition: "duplicate", duplicateOf: fRejFp, createdAtOffsetSeconds: 17 });
+
+        // Cluster C1: 2 confirmed findings (canonical + non-canonical) -> collapse to 1 (canonical wins)
+        const fC1Canon = await insertFinding({ projectId: projectFindings, jobId: jobC, title: "Cluster 1 Canonical Confirmed", severity: "medium", verifyStatus: "confirmed", createdAtOffsetSeconds: 20 });
+        const fC1Dup = await insertFinding({ projectId: projectFindings, jobId: jobC, title: "Cluster 1 Member Confirmed", severity: "high", verifyStatus: "confirmed", createdAtOffsetSeconds: 21 });
+        const clusterC1 = randomUUID();
+        await sql`
+          INSERT INTO finding_dedupe_clusters (id, canvas_id, project_id, canonical_finding_id)
+          VALUES (${clusterC1}::uuid, ${canvasC}, ${projectFindings}::uuid, ${fC1Canon}::uuid)`;
+        await sql`
+          INSERT INTO finding_research (finding_id, project_id, canvas_id, dedupe_cluster_id, canonical_finding_id, is_canonical)
+          VALUES
+            (${fC1Canon}::uuid, ${projectFindings}::uuid, ${canvasC}, ${clusterC1}::uuid, ${fC1Canon}::uuid, true),
+            (${fC1Dup}::uuid, ${projectFindings}::uuid, ${canvasC}, ${clusterC1}::uuid, ${fC1Canon}::uuid, false)`;
+
+        // Cluster C2: canonical is pending, non-canonical member is confirmed -> must NOT be dropped
+        const fC2CanonPending = await insertFinding({ projectId: projectFindings, jobId: jobC, title: "Cluster 2 Canonical Pending", severity: "high", verifyStatus: "pending", createdAtOffsetSeconds: 30 });
+        const fC2MemberConfirmed = await insertFinding({ projectId: projectFindings, jobId: jobC, title: "Cluster 2 Member Confirmed", severity: "high", verifyStatus: "confirmed", createdAtOffsetSeconds: 31 });
+        const clusterC2 = randomUUID();
+        await sql`
+          INSERT INTO finding_dedupe_clusters (id, canvas_id, project_id, canonical_finding_id)
+          VALUES (${clusterC2}::uuid, ${canvasC}, ${projectFindings}::uuid, ${fC2CanonPending}::uuid)`;
+        await sql`
+          INSERT INTO finding_research (finding_id, project_id, canvas_id, dedupe_cluster_id, canonical_finding_id, is_canonical)
+          VALUES
+            (${fC2CanonPending}::uuid, ${projectFindings}::uuid, ${canvasC}, ${clusterC2}::uuid, ${fC2CanonPending}::uuid, true),
+            (${fC2MemberConfirmed}::uuid, ${projectFindings}::uuid, ${canvasC}, ${clusterC2}::uuid, ${fC2CanonPending}::uuid, false)`;
+
+        // Human duplicate pair without research row -> collapse to primary confirmed finding
+        const fPrimary = await insertFinding({ projectId: projectFindings, jobId: jobC, title: "Primary Human Pair Confirmed", severity: "low", verifyStatus: "confirmed", createdAtOffsetSeconds: 40 });
+        await insertFinding({ projectId: projectFindings, jobId: jobC, title: "Human Duplicate Confirmed", severity: "critical", verifyStatus: "confirmed", disposition: "duplicate", duplicateOf: fPrimary, createdAtOffsetSeconds: 41 });
+
+        // Cross-project confirmed finding in projectB must not leak into projectFindings summary
+        await insertFinding({ projectId: projectB, jobId: jobBTemp, title: "Cross Project Secret Confirmed", severity: "critical", verifyStatus: "confirmed", createdAtOffsetSeconds: 50 });
+
+        await goalAutopilot.upsertProjectGoal(sql, projectFindings, {
+          goal_text: "验证 P0-3a 已确认与去重发现摘要",
+          max_dispatch_per_wake: 1,
+        }, "operator");
+        const evalC = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectFindings, "manual_recheck", null);
+        assert.equal(evalC.action, "spawned");
+        const [jobCDispatcher] = await sql<{
+          payload_json: {
+            project_summary?: {
+              recent_findings?: unknown;
+              findings_summary?: {
+                confirmed_distinct_clusters: number;
+                confirmed_raw_count: number;
+                pending_or_verifying_count: number;
+                needs_human_count: number;
+                refuted_or_false_positive_count: number;
+                inconclusive_count: number;
+                truncated: boolean;
+              };
+              recent_confirmed_findings?: Array<{
+                id: string;
+                title: string;
+                verify_status: string;
+                canvas_id: string | null;
+                dedupe_cluster_id: string | null;
+                cluster_confirmed_count: number;
+              }>;
+            };
+          };
+        }[]>`SELECT payload_json FROM jobs WHERE id = ${evalC.jobId!}::uuid`;
+
+        const summaryC = jobCDispatcher?.payload_json?.project_summary;
+        assert.ok(summaryC, "goal_dispatcher 必须携带 project_summary");
+        assert.equal("recent_findings" in summaryC, false, "不得保留旧 recent_findings 字段");
+        assert.deepEqual(summaryC.findings_summary, {
+          confirmed_distinct_clusters: 3,
+          confirmed_raw_count: 5,
+          pending_or_verifying_count: 3,
+          needs_human_count: 1,
+          refuted_or_false_positive_count: 4,
+          inconclusive_count: 1,
+          truncated: false,
+        });
+
+        const confirmedItems = summaryC.recent_confirmed_findings ?? [];
+        assert.equal(confirmedItems.length, 3);
+        assert.ok(confirmedItems.every((item) => item.verify_status === "confirmed"));
+        assert.ok(confirmedItems.every((item) => !item.title.includes("Cross Project Secret Confirmed")));
+
+        const byId = new Map(confirmedItems.map((item) => [item.id, item]));
+        assert.deepEqual(
+          {
+            dedupe_cluster_id: byId.get(fC1Canon)?.dedupe_cluster_id,
+            cluster_confirmed_count: byId.get(fC1Canon)?.cluster_confirmed_count,
+          },
+          { dedupe_cluster_id: clusterC1, cluster_confirmed_count: 2 },
+        );
+        assert.deepEqual(
+          {
+            dedupe_cluster_id: byId.get(fC2MemberConfirmed)?.dedupe_cluster_id,
+            cluster_confirmed_count: byId.get(fC2MemberConfirmed)?.cluster_confirmed_count,
+          },
+          { dedupe_cluster_id: clusterC2, cluster_confirmed_count: 1 },
+        );
+        assert.deepEqual(
+          {
+            dedupe_cluster_id: byId.get(fPrimary)?.dedupe_cluster_id,
+            cluster_confirmed_count: byId.get(fPrimary)?.cluster_confirmed_count,
+          },
+          { dedupe_cluster_id: null, cluster_confirmed_count: 2 },
+        );
+      } finally {
+        await sql`DELETE FROM findings WHERE project_id = ${projectFindings}::uuid OR job_id = ${jobBTemp}::uuid`;
+        await sql`DELETE FROM jobs WHERE project_id = ${projectFindings}::uuid OR id = ${jobBTemp}::uuid`;
+        await sql`DELETE FROM canvases WHERE project_id = ${projectFindings}::uuid OR id = ${canvasBTemp}`;
+        const { deleteProjectsLeavingAuditShells } = await import("../../test-project-teardown.js");
+        await deleteProjectsLeavingAuditShells(sql, [projectFindings]);
+      }
+
       // 9. Phase 2 只读交付摘要（绑定验收报告达标 vs 同画布旧报告/错契约/仅挂载材料不达标、零写入不变量、automation_origin 与最小权限隔离）
       const assetA = await sharedAssets.createSharedAsset({
         scope: "project",

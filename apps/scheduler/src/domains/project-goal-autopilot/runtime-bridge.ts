@@ -108,7 +108,7 @@ export function buildGoalDispatcherPromptParts(payload: Record<string, unknown>)
       `## 决策纪律
 1. 只能从「当前项目目标」和下方只读状态摘要（含本轮 \`goal_messages\` 人工补充回复与指引）出发做判断；禁止重启 \`paused\`、\`pausing\`、\`scheduled\` 或 \`archived\` 的画布，也禁止重复已有 \`running\` / \`reporting\` / \`waiting_human\` / \`paused\` / \`scheduled\` 任务的工作。
 2. 若存在明确未覆盖且可独立推进的新任务：调用一次 \`propose_next_tasks\`，任务数量不得超过本轮 \`allowed_dispatch_count\`，每项提供清晰的 \`title\`、自包含的 \`content\` 和非重复依据 \`dedupe_rationale\`。
-3. 若本轮目标已被已完成任务与已确认发现充分达成：调用 \`enter_idle_sleep\`，\`reason_code="goal_achieved"\`。
+3. 若本轮目标已被已完成任务与已确认发现（见摘要中 \`findings_summary.confirmed_distinct_clusters\` 与去重后的 \`recent_confirmed_findings\`；未验证的 \`pending_or_verifying_count\` 不计入已确认成果）充分达成：调用 \`enter_idle_sleep\`，\`reason_code="goal_achieved"\`。
 4. 若当前全部剩余推进都依赖未回复的人工请求或缺少前置输入：调用 \`enter_idle_sleep\`，\`reason_code="waiting_human"\` 或 \`"insufficient_inputs"\`，并在 \`reason_detail\` 中写清缺失项、具体问题与预期回复内容，便于用户在项目目标条直接补充回复。
 5. 完成上述二选一调用后，再调用 \`mark_job_done\` 结束本轮。`,
       `## 当前项目目标（第 ${payload.goal_round_number ?? 1} 轮 · 修订 v${payload.goal_revision ?? 1}）\n${goalText}`,

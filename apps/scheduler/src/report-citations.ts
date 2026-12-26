@@ -1,6 +1,7 @@
 import type { ReportCitations } from "@deepsonar/shared-types";
 import { ControlInputError } from "./control-input.js";
 import type { sql } from "./db.js";
+import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index.js";
 import type { SharedAssetSelection } from "./domains/shared-assets/index.js";
 import { SHARED_ASSET_DELIVER_EFFECT_KIND } from "./domains/shared-assets/on-demand-delivery.js";
 import { readFrozenReportInput } from "./report-input.js";
@@ -12,24 +13,190 @@ export type ReportAssetCitation = {
   version_id: string; content_sha256: string; version: number; scope_type: string; bytes: number; filename: string;
 };
 
-/** 先保留报告原有业务输入。单项报告只把预算内的完整来源列为可申报项。 */
-export function freezeReportSources(input: object, assets: SharedAssetSelection[], maxChars?: number): string {
+export interface FreezeReportSourcesOptions {
+  maxChars?: number;
+  maxFiles?: number;
+  maxBytes?: number;
+  maxFileBytes?: number;
+  requiredVersionIds?: ReadonlySet<string>;
+  publishedVersionIds?: ReadonlySet<string>;
+}
+
+/**
+ * 先保留报告原有业务输入，再按 ADR-0033 §6.1 分层装入冻结共享资产来源：
+ * - Tier 1（必需来源：`scope === "finding"` 或明确 `requiredVersionIds`）优先装入，
+ *   不受交付文件数/字节上限静默裁剪（超限时留待准备阶段 fail closed）。
+ * - Tier 2（画布发布来源）优先于 Tier 3（其余补充关联来源），
+ *   两者均严格受字符预算、文件数、单文件字节与累计字节上限约束。
+ */
+export function freezeReportSources(
+  input: object,
+  assets: SharedAssetSelection[],
+  options: FreezeReportSourcesOptions = {},
+): string {
+  const { maxChars } = options;
   const spacing = maxChars ? undefined : 2;
   const base = JSON.stringify(input, null, spacing);
   if (!assets.length) return base;
-  const sources: Source[] = [];
-  const snapshot = { ...input, shared_asset_sources: sources, shared_asset_sources_omitted: assets.length };
-  let remaining = (maxChars ?? Infinity) - JSON.stringify(snapshot, null, spacing).length;
-  if (remaining < 0) return base;
-  for (const { version_id, sha256, mount_path } of assets) {
-    const source = { version_id, content_sha256: sha256, mount_path };
-    const size = JSON.stringify(source).length + (sources.length ? 1 : 0);
-    if (size > remaining) continue;
-    remaining -= size;
-    sources.push(source);
-    snapshot.shared_asset_sources_omitted--;
+
+  const requiredAssets: SharedAssetSelection[] = [];
+  const publishedAssets: SharedAssetSelection[] = [];
+  const supplementalAssets: SharedAssetSelection[] = [];
+  for (const asset of assets) {
+    if (asset.scope === "finding" || options.requiredVersionIds?.has(asset.version_id)) {
+      requiredAssets.push(asset);
+    } else if (options.publishedVersionIds?.has(asset.version_id)) {
+      publishedAssets.push(asset);
+    } else {
+      supplementalAssets.push(asset);
+    }
   }
+
+  const maxFiles = options.maxFiles ?? Infinity;
+  const maxBytes = options.maxBytes ?? Infinity;
+  const maxFileBytes = options.maxFileBytes ?? Infinity;
+
+  const sources: Source[] = [];
+  const snapshot: Record<string, unknown> = {
+    ...input,
+    shared_asset_sources: sources,
+    shared_asset_sources_omitted: assets.length,
+  };
+  const limit = maxChars ?? Infinity;
+  let remainingChars = limit - JSON.stringify(snapshot, null, spacing).length;
+
+  let usedFiles = 0;
+  let usedBytes = 0;
+  let requiredOmitted = 0;
+
+  if (requiredAssets.length > 0) {
+    if (remainingChars < 0) {
+      requiredOmitted = requiredAssets.length;
+    } else {
+      for (const asset of requiredAssets) {
+        const source: Source = {
+          version_id: asset.version_id,
+          content_sha256: asset.sha256,
+          mount_path: asset.mount_path,
+        };
+        const size = JSON.stringify(source).length + (sources.length ? 1 : 0);
+        if (size > remainingChars) {
+          requiredOmitted += 1;
+          continue;
+        }
+        remainingChars -= size;
+        usedFiles += 1;
+        usedBytes += asset.bytes;
+        sources.push(source);
+        snapshot.shared_asset_sources_omitted = Number(snapshot.shared_asset_sources_omitted) - 1;
+      }
+    }
+
+    if (requiredOmitted > 0) {
+      const rawLimitations = (input as { limitations?: unknown }).limitations;
+      const baseLimitations = Array.isArray(rawLimitations) ? [...rawLimitations] : null;
+      const applyRequiredIncomplete = () => {
+        snapshot.shared_asset_sources_required_omitted = requiredOmitted;
+        snapshot.shared_asset_evidence_incomplete = true;
+        if (baseLimitations) {
+          snapshot.limitations = [...baseLimitations, `required_shared_assets_omitted:${requiredOmitted}`];
+        }
+      };
+      applyRequiredIncomplete();
+      while (
+        maxChars !== undefined &&
+        JSON.stringify(snapshot, null, spacing).length > maxChars &&
+        sources.length > 0
+      ) {
+        sources.pop();
+        snapshot.shared_asset_sources_omitted = Number(snapshot.shared_asset_sources_omitted) + 1;
+        requiredOmitted += 1;
+        applyRequiredIncomplete();
+      }
+      if (maxChars !== undefined && JSON.stringify(snapshot, null, spacing).length > maxChars) {
+        throw new Error(
+          "report_required_shared_assets_budget_exceeded: 字符预算不足以保留必需共享资产及其缺失标记",
+        );
+      }
+      return JSON.stringify(snapshot, null, spacing);
+    }
+    remainingChars = limit - JSON.stringify(snapshot, null, spacing).length;
+  } else if (remainingChars < 0) {
+    return base;
+  }
+
+  const appendOptionalSource = (asset: SharedAssetSelection): void => {
+    if (usedFiles + 1 > maxFiles) return;
+    if (asset.bytes > maxFileBytes) return;
+    if (usedBytes + asset.bytes > maxBytes) return;
+    const source: Source = {
+      version_id: asset.version_id,
+      content_sha256: asset.sha256,
+      mount_path: asset.mount_path,
+    };
+    const size = JSON.stringify(source).length + (sources.length ? 1 : 0);
+    if (size > remainingChars) return;
+    remainingChars -= size;
+    usedFiles += 1;
+    usedBytes += asset.bytes;
+    sources.push(source);
+    snapshot.shared_asset_sources_omitted = Number(snapshot.shared_asset_sources_omitted) - 1;
+  };
+
+  for (const asset of publishedAssets) appendOptionalSource(asset);
+  for (const asset of supplementalAssets) appendOptionalSource(asset);
+
   return JSON.stringify(snapshot, null, spacing);
+}
+
+/**
+ * 将报告快照的初始交付标记与最终冻结的 `report_input_json.shared_asset_sources` 对齐，
+ * 被预算裁剪的补充候选改为 `candidate`，不再冒充初始交付必需原件。
+ */
+export function alignReportSnapshotInitialDelivery(
+  snapshot: AgentRuntimeSnapshot,
+  reportInputJson: string,
+): AgentRuntimeSnapshot {
+  const candidates = Array.isArray(snapshot.shared_assets) ? snapshot.shared_assets : [];
+  if (candidates.length === 0) return snapshot;
+
+  const includedIds = new Set<string>();
+  try {
+    const parsed = JSON.parse(reportInputJson) as { shared_asset_sources?: Array<{ version_id?: unknown }> };
+    if (Array.isArray(parsed.shared_asset_sources)) {
+      for (const item of parsed.shared_asset_sources) {
+        if (typeof item?.version_id === "string" && item.version_id.trim()) {
+          includedIds.add(item.version_id.trim());
+        }
+      }
+    }
+  } catch {
+    return snapshot;
+  }
+
+  const alignedIds: string[] = [];
+  const alignedAssets = candidates.map((asset) => {
+    const included = includedIds.has(asset.version_id);
+    if (included) alignedIds.push(asset.version_id);
+    return {
+      ...asset,
+      initial_delivery: included,
+      delivery_mode: included ? "delivered" as const : "candidate" as const,
+    };
+  });
+
+  return {
+    ...snapshot,
+    shared_assets: alignedAssets,
+    ...(snapshot.shared_assets_policy
+      ? {
+          shared_assets_policy: {
+            ...snapshot.shared_assets_policy,
+            initial_delivery_version_ids: alignedIds,
+          },
+        }
+      : {}),
+  };
 }
 
 function invalid(message: string): never {

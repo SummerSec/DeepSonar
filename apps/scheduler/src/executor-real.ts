@@ -919,7 +919,7 @@ export async function executeReal(
     const seeded = await seedGraphQueryProjectedIds(jobId, graph.projectedReferableIds);
     for (const id of seeded) hubProjectedIds.add(id);
   }
-  const knowledgeReuseHint = projectKnowledgeReuseHint(snapshot, type);
+  const knowledgeReuseHint = projectKnowledgeReuseHint(snapshot, type, String(job.project_id ?? ""));
   let initialInput = "";
   initialInput += `${findingProtocolGuide ? `${findingProtocolGuide}\n\n` : ""}${platformControlPrompt(controlToolNames, contract)}`;
   const commonStaticPrefix = [
