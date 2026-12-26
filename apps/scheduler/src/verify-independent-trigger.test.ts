@@ -339,6 +339,61 @@ test("冻结 task_contract 损坏时：fail closed 置 Canvas 停止且零验证
   });
 });
 
+test("异常退出且无 pending Finding 时：不发外部授权预检且不改写 Canvas convergence", async () => {
+  const { tx } = createFakeTx({
+    canvas: { status: "active", target_json: {} },
+    findings: [],
+  });
+  let preflightCalls = 0;
+  let patchCalls = 0;
+  let createCalls = 0;
+  const res = await triggerIndependentVerificationAfterCreatorExit(
+    tx,
+    {
+      job: {
+        id: "job-no-findings-1",
+        project_id: "proj-1",
+        canvas_id: "canvas-1",
+        type: "audit",
+        agent_snapshot_json: {
+          task_contract: SAMPLE_CONTRACT,
+          allow_egress: true,
+          target_authorization: { principal_id: "actor-1", grant_id: "grant-revoked" },
+        },
+      },
+      terminalStatus: "failed",
+    },
+    {
+      rulesForProject: (async () => ({ allowEgress: true })) as never,
+      taskContractPreflight: (async () => {
+        preflightCalls += 1;
+        return [
+          {
+            code: "target_authorization_grant_invalid",
+            path: "task_contract.identity",
+            message: "grant revoked",
+            suggestion: "re-authorize",
+          },
+        ];
+      }) as never,
+      patchCanvasConvergence: (async () => {
+        patchCalls += 1;
+        return {};
+      }) as never,
+      createVerifyRound: (async () => {
+        createCalls += 1;
+        return null;
+      }) as never,
+    },
+  );
+  assert.equal(res.auth_stopped, false);
+  assert.equal(res.blocked_reason, null);
+  assert.deepEqual(res.triggered, []);
+  assert.equal(preflightCalls, 0);
+  assert.equal(patchCalls, 0);
+  assert.equal(createCalls, 0);
+});
+
 test("硬依赖非授权阻塞原因归一化与终态接线回归", () => {
   assert.equal(
     classifyHardDependencyPauseReason([

@@ -204,6 +204,23 @@ export async function triggerIndependentVerificationAfterCreatorExit(
     return { triggered: [], blocked_reason: decision.reason, auth_stopped: false };
   }
 
+  const pendingFindings = await tx`
+    SELECT f.*
+    FROM findings f
+    WHERE f.project_id = ${job.project_id}
+      AND f.job_id = ${job.id}
+      AND f.verify_status = 'pending'
+      AND NOT EXISTS (
+        SELECT 1 FROM jobs vj
+        WHERE vj.finding_id = f.id
+          AND vj.type = 'verify_finding'
+          AND vj.status = ANY(${ACTIVE_VERIFY_JOB_STATUSES as unknown as string[]})
+      )
+    ORDER BY f.created_at ASC, f.id ASC`;
+  if (pendingFindings.length === 0) {
+    return { triggered: [], blocked_reason: null, auth_stopped: false };
+  }
+
   const snapshot = job.agent_snapshot_json;
   let contract: ReturnType<typeof frozenTaskContract>;
   let contractInvalid = false;
@@ -265,20 +282,6 @@ export async function triggerIndependentVerificationAfterCreatorExit(
       return { triggered: [], blocked_reason: pausedReason, auth_stopped: true };
     }
   }
-
-  const pendingFindings = await tx`
-    SELECT f.*
-    FROM findings f
-    WHERE f.project_id = ${job.project_id}
-      AND f.job_id = ${job.id}
-      AND f.verify_status = 'pending'
-      AND NOT EXISTS (
-        SELECT 1 FROM jobs vj
-        WHERE vj.finding_id = f.id
-          AND vj.type = 'verify_finding'
-          AND vj.status = ANY(${ACTIVE_VERIFY_JOB_STATUSES as unknown as string[]})
-      )
-    ORDER BY f.created_at ASC, f.id ASC`;
 
   const createRound = deps.createVerifyRound ?? createVerifyRound;
   const triggered: IndependentVerifyTriggerResult["triggered"] = [];
