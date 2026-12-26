@@ -1256,3 +1256,115 @@ test("报告必需来源优先保留，必需数量超上限时拒绝静默截�
     /shared_asset_initial_quota_exceeded/,
   );
 });
+
+test("紧凑字符预算下必需来源超限时禁止补充来源挤入并显式标记依据不完整", () => {
+  const requiredLong = makeIndexedReportAsset(1, {
+    mount_path: `/workspace/.deepsonar/shared/docs/${"required-evidence-segment-".repeat(8)}spec.md`,
+  });
+  const supplementalShort = makeIndexedReportAsset(2, {
+    mount_path: "/w/note.md",
+  });
+  const originalLimitations = ["existing_limit"];
+  const input = { summary: "ok", limitations: originalLimitations };
+  const baseWithEmpty = JSON.stringify({
+    ...input,
+    shared_asset_sources: [],
+    shared_asset_sources_omitted: 2,
+    shared_asset_sources_required_omitted: 1,
+    shared_asset_evidence_incomplete: true,
+    limitations: [...originalLimitations, "required_shared_assets_omitted:1"],
+  });
+  // 给足空骨架加缺失标记以及短补充文档的空间，但不足以容纳长路径必需文档
+  const shortSourceLen = JSON.stringify({
+    version_id: supplementalShort.version_id,
+    content_sha256: supplementalShort.sha256,
+    mount_path: supplementalShort.mount_path,
+  }).length;
+  const maxChars = baseWithEmpty.length + shortSourceLen + 10;
+  const json = freezeReportSources(input, [requiredLong, supplementalShort], {
+    maxChars,
+    requiredVersionIds: new Set([requiredLong.version_id]),
+  });
+  assert.ok(json.length <= maxChars, `输出长度 ${json.length} 不得超过 maxChars ${maxChars}`);
+  assert.deepEqual(originalLimitations, ["existing_limit"], "不得原地修改调用方 limitations");
+
+  const parsed = JSON.parse(json) as {
+    shared_asset_sources: Array<{ version_id: string }>;
+    shared_asset_sources_omitted: number;
+    shared_asset_sources_required_omitted: number;
+    shared_asset_evidence_incomplete: boolean;
+    limitations: string[];
+  };
+  assert.deepEqual(parsed.shared_asset_sources, [], "必需来源缺失时禁止补充来源挤入");
+  assert.equal(parsed.shared_asset_sources_omitted, 2);
+  assert.equal(parsed.shared_asset_sources_required_omitted, 1);
+  assert.equal(parsed.shared_asset_evidence_incomplete, true);
+  assert.deepEqual(parsed.limitations, ["existing_limit", "required_shared_assets_omitted:1"]);
+
+  const aligned = alignReportSnapshotInitialDelivery(
+    {
+      shared_assets: [
+        { ...requiredLong, initial_delivery: true, delivery_mode: "delivered" },
+        { ...supplementalShort, initial_delivery: true, delivery_mode: "delivered" },
+      ],
+      shared_assets_policy: {
+        initial_delivery_version_ids: [requiredLong.version_id, supplementalShort.version_id],
+      },
+    } as unknown as AgentRuntimeSnapshot,
+    json,
+  );
+  assert.equal(aligned.shared_assets?.every((item) => item.initial_delivery === false), true);
+  assert.deepEqual(aligned.shared_assets_policy?.initial_delivery_version_ids, []);
+});
+
+test("必需来源部分装入后附加缺失标记超预算时自动回退至严格不超过 maxChars", () => {
+  const requiredA = makeIndexedReportAsset(1, { mount_path: "/docs/req-a.md" });
+  const requiredB = makeIndexedReportAsset(2, { mount_path: "/docs/req-b.md" });
+  const input = { summary: "ok", limitations: [] as string[] };
+  const oneIncludedNoMarker = JSON.stringify({
+    ...input,
+    shared_asset_sources: [
+      {
+        version_id: requiredA.version_id,
+        content_sha256: requiredA.sha256,
+        mount_path: requiredA.mount_path,
+      },
+    ],
+    shared_asset_sources_omitted: 1,
+  });
+  // 恰好能放下 1 份必需文档但放不下“1 份必需文档 + 缺失标记”，必须回退弹出 requiredA
+  const maxChars = oneIncludedNoMarker.length + 10;
+  const json = freezeReportSources(input, [requiredA, requiredB], {
+    maxChars,
+    requiredVersionIds: new Set([requiredA.version_id, requiredB.version_id]),
+  });
+  assert.ok(json.length <= maxChars, `输出长度 ${json.length} 不得超过 maxChars ${maxChars}`);
+  const parsed = JSON.parse(json) as {
+    shared_asset_sources: Array<{ version_id: string }>;
+    shared_asset_sources_omitted: number;
+    shared_asset_sources_required_omitted: number;
+    shared_asset_evidence_incomplete: boolean;
+    limitations: string[];
+  };
+  assert.deepEqual(parsed.shared_asset_sources, []);
+  assert.equal(parsed.shared_asset_sources_omitted, 2);
+  assert.equal(parsed.shared_asset_sources_required_omitted, 2);
+  assert.equal(parsed.shared_asset_evidence_incomplete, true);
+  assert.deepEqual(parsed.limitations, ["required_shared_assets_omitted:2"]);
+});
+
+test("极小字符预算无法容纳必需来源缺失标记时 fail closed，仅可选来源时仍返回 base", () => {
+  const doc = makeIndexedReportAsset(1, { mount_path: "/docs/note.md" });
+  const input = { summary: "ok" };
+  const tinyMaxChars = 30;
+  assert.throws(
+    () =>
+      freezeReportSources(input, [doc], {
+        maxChars: tinyMaxChars,
+        requiredVersionIds: new Set([doc.version_id]),
+      }),
+    /report_required_shared_assets_budget_exceeded/,
+  );
+  const fallback = freezeReportSources(input, [doc], { maxChars: tinyMaxChars });
+  assert.equal(fallback, JSON.stringify(input));
+});

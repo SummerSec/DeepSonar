@@ -57,19 +57,78 @@ export function freezeReportSources(
   const maxFileBytes = options.maxFileBytes ?? Infinity;
 
   const sources: Source[] = [];
-  const snapshot = { ...input, shared_asset_sources: sources, shared_asset_sources_omitted: assets.length };
-  let remainingChars = (maxChars ?? Infinity) - JSON.stringify(snapshot, null, spacing).length;
-  if (remainingChars < 0) return base;
+  const snapshot: Record<string, unknown> = {
+    ...input,
+    shared_asset_sources: sources,
+    shared_asset_sources_omitted: assets.length,
+  };
+  const limit = maxChars ?? Infinity;
+  let remainingChars = limit - JSON.stringify(snapshot, null, spacing).length;
 
   let usedFiles = 0;
   let usedBytes = 0;
+  let requiredOmitted = 0;
 
-  const appendSource = (asset: SharedAssetSelection, enforceDeliveryQuota: boolean): void => {
-    if (enforceDeliveryQuota) {
-      if (usedFiles + 1 > maxFiles) return;
-      if (asset.bytes > maxFileBytes) return;
-      if (usedBytes + asset.bytes > maxBytes) return;
+  if (requiredAssets.length > 0) {
+    if (remainingChars < 0) {
+      requiredOmitted = requiredAssets.length;
+    } else {
+      for (const asset of requiredAssets) {
+        const source: Source = {
+          version_id: asset.version_id,
+          content_sha256: asset.sha256,
+          mount_path: asset.mount_path,
+        };
+        const size = JSON.stringify(source).length + (sources.length ? 1 : 0);
+        if (size > remainingChars) {
+          requiredOmitted += 1;
+          continue;
+        }
+        remainingChars -= size;
+        usedFiles += 1;
+        usedBytes += asset.bytes;
+        sources.push(source);
+        snapshot.shared_asset_sources_omitted = Number(snapshot.shared_asset_sources_omitted) - 1;
+      }
     }
+
+    if (requiredOmitted > 0) {
+      const rawLimitations = (input as { limitations?: unknown }).limitations;
+      const baseLimitations = Array.isArray(rawLimitations) ? [...rawLimitations] : null;
+      const applyRequiredIncomplete = () => {
+        snapshot.shared_asset_sources_required_omitted = requiredOmitted;
+        snapshot.shared_asset_evidence_incomplete = true;
+        if (baseLimitations) {
+          snapshot.limitations = [...baseLimitations, `required_shared_assets_omitted:${requiredOmitted}`];
+        }
+      };
+      applyRequiredIncomplete();
+      while (
+        maxChars !== undefined &&
+        JSON.stringify(snapshot, null, spacing).length > maxChars &&
+        sources.length > 0
+      ) {
+        sources.pop();
+        snapshot.shared_asset_sources_omitted = Number(snapshot.shared_asset_sources_omitted) + 1;
+        requiredOmitted += 1;
+        applyRequiredIncomplete();
+      }
+      if (maxChars !== undefined && JSON.stringify(snapshot, null, spacing).length > maxChars) {
+        throw new Error(
+          "report_required_shared_assets_budget_exceeded: 字符预算不足以保留必需共享资产及其缺失标记",
+        );
+      }
+      return JSON.stringify(snapshot, null, spacing);
+    }
+    remainingChars = limit - JSON.stringify(snapshot, null, spacing).length;
+  } else if (remainingChars < 0) {
+    return base;
+  }
+
+  const appendOptionalSource = (asset: SharedAssetSelection): void => {
+    if (usedFiles + 1 > maxFiles) return;
+    if (asset.bytes > maxFileBytes) return;
+    if (usedBytes + asset.bytes > maxBytes) return;
     const source: Source = {
       version_id: asset.version_id,
       content_sha256: asset.sha256,
@@ -81,12 +140,11 @@ export function freezeReportSources(
     usedFiles += 1;
     usedBytes += asset.bytes;
     sources.push(source);
-    snapshot.shared_asset_sources_omitted -= 1;
+    snapshot.shared_asset_sources_omitted = Number(snapshot.shared_asset_sources_omitted) - 1;
   };
 
-  for (const asset of requiredAssets) appendSource(asset, false);
-  for (const asset of publishedAssets) appendSource(asset, true);
-  for (const asset of supplementalAssets) appendSource(asset, true);
+  for (const asset of publishedAssets) appendOptionalSource(asset);
+  for (const asset of supplementalAssets) appendOptionalSource(asset);
 
   return JSON.stringify(snapshot, null, spacing);
 }
