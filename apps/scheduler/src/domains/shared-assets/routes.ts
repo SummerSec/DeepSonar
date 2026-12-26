@@ -22,6 +22,7 @@ import {
 import { CorrectAssetBody, UpdateAssetBody } from "./management-contract.js";
 import { buildSharedAssetPreview } from "./preview.js";
 import {
+  DEFAULT_SHARED_ASSET_RETENTION_DAYS,
   emptySharedAssetUsageSummary,
   loadSharedAssetUsageProjections,
   readSharedAssetProjectPolicy,
@@ -403,7 +404,9 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
         const before = await readSharedAssetProjectPolicy(tx, projectId);
         const nextPlatformEnabled = body.platform_enabled ?? before.platform_enabled;
         const nextRetentionEnabled = body.retention_enabled ?? before.retention_enabled;
-        const nextRetentionDays = body.retention_days === undefined ? before.retention_days : body.retention_days;
+        const nextRetentionDays = body.retention_days === undefined
+          ? (before.retention_days ?? (nextRetentionEnabled ? DEFAULT_SHARED_ASSET_RETENTION_DAYS : null))
+          : body.retention_days;
         if (nextRetentionEnabled && nextRetentionDays == null) {
           throw new Error("asset_retention_days_required");
         }
