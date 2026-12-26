@@ -130,25 +130,25 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         ${historyFilter}
       ORDER BY c.created_at DESC, c.id DESC`;
     return rows.map((row) => {
-      const projected = projectTaskExecution(row as Record<string, unknown>);
+      const { waiting_human_count, has_unsettled_effect, ...publicRow } = projectTaskExecution(row as Record<string, unknown>);
       return {
-        ...projected,
+        ...publicRow,
         unfinished_diagnostic: deriveUnfinishedTaskDiagnostic({
-          status: projected.status as string | null,
-          execution_state: projected.execution_state,
-          execution_active_count: projected.execution_active_count,
-          active_count: Number(projected.active_count ?? 0),
-          job_count: Number(projected.job_count ?? 0),
-          started_at: projected.started_at as string | Date | null,
-          ended_at: projected.ended_at as string | Date | null,
-          root_status: projected.root_status as string | null,
-          report_status: projected.report_status as string | null,
-          last_terminal_job_id: projected.last_terminal_job_id as string | null,
-          last_terminal_job_status: projected.last_terminal_job_status as string | null,
-          last_job_id: projected.last_job_id as string | null,
-          last_job_status: projected.last_job_status as string | null,
-          waiting_human_count: Number(projected.waiting_human_count ?? 0),
-          has_unsettled_effect: projected.has_unsettled_effect === true,
+          status: publicRow.status as string | null,
+          execution_state: publicRow.execution_state,
+          execution_active_count: publicRow.execution_active_count,
+          active_count: Number(publicRow.active_count ?? 0),
+          job_count: Number(publicRow.job_count ?? 0),
+          started_at: publicRow.started_at as string | Date | null,
+          ended_at: publicRow.ended_at as string | Date | null,
+          root_status: publicRow.root_status as string | null,
+          report_status: publicRow.report_status as string | null,
+          last_terminal_job_id: publicRow.last_terminal_job_id as string | null,
+          last_terminal_job_status: publicRow.last_terminal_job_status as string | null,
+          last_job_id: publicRow.last_job_id as string | null,
+          last_job_status: publicRow.last_job_status as string | null,
+          waiting_human_count: Number(waiting_human_count ?? 0),
+          has_unsettled_effect: has_unsettled_effect === true,
         }),
       };
     });
@@ -215,26 +215,26 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         SELECT id, from_node_id, to_node_id, edge_type
         FROM canvas_edges WHERE canvas_id = ${id} ORDER BY created_at, id`,
     ]);
-    const projectedCanvas = projectTaskExecution(canvas as Record<string, unknown>);
+    const { waiting_human_count, has_unsettled_effect, ...publicCanvas } = projectTaskExecution(canvas as Record<string, unknown>);
     return {
       canvas: {
-        ...projectedCanvas,
+        ...publicCanvas,
         unfinished_diagnostic: deriveUnfinishedTaskDiagnostic({
-          status: projectedCanvas.status as string | null,
-          execution_state: projectedCanvas.execution_state,
-          execution_active_count: projectedCanvas.execution_active_count,
-          active_count: Number(projectedCanvas.active_count ?? 0),
-          job_count: Number(projectedCanvas.job_count ?? 0),
-          started_at: projectedCanvas.started_at as string | Date | null,
-          ended_at: projectedCanvas.ended_at as string | Date | null,
-          root_status: projectedCanvas.root_status as string | null,
-          report_status: projectedCanvas.report_status as string | null,
-          last_terminal_job_id: projectedCanvas.last_terminal_job_id as string | null,
-          last_terminal_job_status: projectedCanvas.last_terminal_job_status as string | null,
-          last_job_id: projectedCanvas.last_job_id as string | null,
-          last_job_status: projectedCanvas.last_job_status as string | null,
-          waiting_human_count: Number(projectedCanvas.waiting_human_count ?? 0),
-          has_unsettled_effect: projectedCanvas.has_unsettled_effect === true,
+          status: publicCanvas.status as string | null,
+          execution_state: publicCanvas.execution_state,
+          execution_active_count: publicCanvas.execution_active_count,
+          active_count: Number(publicCanvas.active_count ?? 0),
+          job_count: Number(publicCanvas.job_count ?? 0),
+          started_at: publicCanvas.started_at as string | Date | null,
+          ended_at: publicCanvas.ended_at as string | Date | null,
+          root_status: publicCanvas.root_status as string | null,
+          report_status: publicCanvas.report_status as string | null,
+          last_terminal_job_id: publicCanvas.last_terminal_job_id as string | null,
+          last_terminal_job_status: publicCanvas.last_terminal_job_status as string | null,
+          last_job_id: publicCanvas.last_job_id as string | null,
+          last_job_status: publicCanvas.last_job_status as string | null,
+          waiting_human_count: Number(waiting_human_count ?? 0),
+          has_unsettled_effect: has_unsettled_effect === true,
         }),
       },
       canvas_id: id,
