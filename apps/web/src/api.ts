@@ -938,6 +938,7 @@ export interface JobDetail {
   device_binding?: import("./DeviceBindingView").DeviceBinding;
   process_diagnostics?: import("./RuntimeProcessEvidence").RuntimeProcessEvidence[];
   gateway_stream_diagnostic?: import("./GatewayStreamDiagnosticView").GatewayStreamFailureDiagnostic | null;
+  skill_observability?: import("./ProjectKnowledgeApi").JobSkillObservabilitySummary | null;
   job: {
     execution_state?: JobExecutionState | null;
     id: string;

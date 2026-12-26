@@ -386,3 +386,14 @@ trial 保留可信的 `deepsonar-control` 与专用执行 Skill，不携带评�
 | 独立试验与证据边界 | 避免人工把模型自述当收益或把来源数当产物数 | 每轮 12 个 trial 加 evaluator/reviewer 的成本，语义可比性仍需审查；注意力和质量收益未测量 |
 
 Barry 的全局 Git Skill 源通过既有 trusted + enabled 同步机制接入，仓库公开性和维护由来源所有者管理；同步现有 Skill 不代表业务任务产生了新沉淀，本版也不自动回写 GitHub。
+
+## 业务 Skill 加载只读观测（#1850）
+
+`GET /projects/:id/skill-observability`（需 `projects:read` 与严格项目 scope，支持可选 `since`、`until`、`version`、`job_type`）与 `GET /jobs/:id` 附带的只读 `skill_observability` 用于解释业务 Skill 目录范围与加载环节证据，**不改 schema、不新增强制读取或重放**：
+
+- **目录范围分列**：分别返回 `project_skill_count`、`project_memory_count`、`external_source_count`、`external_module_count`、`snapshot_at` 与 `live_readable`（`true | false | "unknown"`）。项目 Skill 为 0 且外部来源非空时，`global_catalog_empty` 为 `false`。
+- **双分母与去重口径**：观察组占比（`business_skill_pulled_jobs / observed_group_jobs`）表示有业务 Skill 拉取记录的 Job 占比，不代表失败率或采用率；归档覆盖率（`archive_covered_jobs / total_jobs`）独立分母，缺失归档不等于未读。`business_skill_dedup_records` 按 `(job_id, attempt_id, selector, content_sha256)` 去重；无请求级审计证据时 `business_skill_request_count` 为 `null`（`unknown`），绝不等同去重记录数。
+- **分类隔离与缺失值**：`project-memory:*`（`project_memory_records`）与内置控制说明（`builtin_instruction_reads`）单独分列，不计入业务 Skill。缺反馈时 `feedback_status` 为 `"unknown"`、`adoption_label` 为「未知」，绝不计作未采用；只有授权记录且无使用或失败证据时标「证据不足」。
+- **权限撤销与服务不可用**：无权或权限撤销返回 `403`，前端立即清空旧统计状态；服务不可用返回 `503`（Job 详情回退 `null`），前端明确展示「统计不可用（未知）」，绝不回填 `0`。
+
+代码入口见 [skill-observability.ts](../apps/scheduler/src/domains/project-knowledge/skill-observability.ts)、[SkillObservabilityPanel.tsx](../apps/web/src/components/knowledge/SkillObservabilityPanel.tsx) 与 [shared-types](../packages/shared-types/src/skill-observability.ts)。

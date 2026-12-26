@@ -37,6 +37,7 @@ import { jobProvenance } from "../../import-provenance.js";
 import { readEvidenceManifestOrInflight, readNormalizedStreamPage, readSessionArtifact, SESSION_VIEW_MAX_BYTES } from "../../evidence.js";
 import { releaseDeviceLeasesForJobQuietly } from "../device/index.js";
 import { readDeviceBindingDiagnostics } from "../device/binding-diagnostics.js";
+import { readJobSkillObservability } from "../project-knowledge/skill-observability.js";
 import { readGatewayUpstreamErrors } from "../../gateway-upstream-job-errors.js";
 import { readGatewayStreamFailureDiagnostic } from "../../gateway-stream-job-diagnostics.js";
 import { CursorError, cursorErrorHttpStatus, decodeCursor, encodeCursor, page, pageLimit } from "../../pagination.js";
@@ -759,6 +760,17 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
             : null,
         })),
       }),
+      // #1850：只读业务 Skill 加载观测摘要（失败返回 null，不回填 0）。
+      skill_observability: await readJobSkillObservability(
+        sql,
+        {
+          id: String(job.id),
+          type: String(job.type ?? ""),
+          transcript_uri: typeof job.transcript_uri === "string" ? job.transcript_uri : null,
+          agent_snapshot_json: snapshot,
+        },
+        String(job.project_id),
+      ).catch(() => null),
     };
   });
 

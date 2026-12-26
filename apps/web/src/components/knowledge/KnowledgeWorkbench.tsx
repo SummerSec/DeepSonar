@@ -24,6 +24,7 @@ import { KnowledgeCatalogList, type KnowledgeCatalogItem } from "./KnowledgeCata
 import { KnowledgeDetailPane } from "./KnowledgeDetailPane";
 import { KnowledgeFilterBar } from "./KnowledgeFilterBar";
 import { KnowledgeCreateForm } from "./KnowledgeForms";
+import { SkillObservabilityPanel } from "./SkillObservabilityPanel";
 import { useKnowledgeHumanReviews } from "./useKnowledgeHumanReviews";
 import { useKnowledgeWorkbenchDetail } from "./useKnowledgeWorkbenchDetail";
 
@@ -673,6 +674,10 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
         )}
 
         {createNotice && <p role="status" className="ds-inline-success shrink-0">{createNotice}</p>}
+
+        {scope === "project" && projectId && (
+          <SkillObservabilityPanel projectId={projectId} refreshKey={refresh} />
+        )}
 
         <div className={`kb-stage ${selectedKey ? "has-selection" : ""}`}>
           <SplitPane
