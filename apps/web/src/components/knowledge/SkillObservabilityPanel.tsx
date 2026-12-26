@@ -31,6 +31,39 @@ function formatRatio(numerator: number, denominator: number, rate: number | null
   return `${numerator} / ${denominator}（${(rate * 100).toFixed(3)}%）`;
 }
 
+function isValidNonNegativeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * 观察组占比分子严格 fail-closed 校验：
+ * 缺失/非整数/越界时直接展示「未知」且隐藏组内外拆分，绝不沿用旧 observed_group_pull_rate。
+ */
+function resolveCohortStats(jobCounts: SkillObservabilitySummary["job_counts"]): {
+  ratioText: string;
+  splitHint: string | undefined;
+} {
+  const cohortPulled = jobCounts.observed_group_pulled_jobs;
+  const cohortTotal = jobCounts.observed_group_jobs;
+  const totalPulled = jobCounts.business_skill_pulled_jobs;
+  const validCounts =
+    isValidNonNegativeInt(cohortPulled) &&
+    isValidNonNegativeInt(cohortTotal) &&
+    isValidNonNegativeInt(totalPulled) &&
+    cohortPulled <= totalPulled &&
+    cohortPulled <= cohortTotal;
+  if (!validCounts) {
+    return { ratioText: "未知", splitHint: undefined };
+  }
+  const rate = cohortTotal > 0 ? cohortPulled / cohortTotal : null;
+  return {
+    ratioText: formatRatio(cohortPulled, cohortTotal, rate),
+    splitHint: totalPulled !== cohortPulled
+      ? `组内 ${cohortPulled} / 组外 ${totalPulled - cohortPulled}`
+      : undefined,
+  };
+}
+
 function formatQueryStatus(status: JobSkillObservabilitySummary["query_status"]): string {
   if (status === "matched") return "已匹配";
   if (status === "no_match") return "查询无匹配";
@@ -203,7 +236,9 @@ export function SkillObservabilityPanel({
         </div>
       )}
 
-      {visibleState.kind === "ready" && (
+      {visibleState.kind === "ready" && (() => {
+        const cohortStats = resolveCohortStats(visibleState.data.job_counts);
+        return (
         <div className="mt-3 space-y-3">
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-6">
             <StatCell
@@ -218,11 +253,7 @@ export function SkillObservabilityPanel({
             />
             <StatCell
               label="观察组有拉取记录占比"
-              value={formatRatio(
-                visibleState.data.job_counts.observed_group_pulled_jobs,
-                visibleState.data.job_counts.observed_group_jobs,
-                visibleState.data.job_counts.observed_group_pull_rate,
-              )}
+              value={cohortStats.ratioText}
               hint="仅统计观察组内，非失败率"
             />
             <StatCell
@@ -258,11 +289,7 @@ export function SkillObservabilityPanel({
               <StatCell
                 label="服务端有记录 Job"
                 value={String(visibleState.data.stage_breakdown.server_recorded_jobs)}
-                hint={
-                  visibleState.data.job_counts.business_skill_pulled_jobs !== visibleState.data.job_counts.observed_group_pulled_jobs
-                    ? `组内 ${visibleState.data.job_counts.observed_group_pulled_jobs} / 组外 ${visibleState.data.job_counts.business_skill_pulled_jobs - visibleState.data.job_counts.observed_group_pulled_jobs}`
-                    : undefined
-                }
+                hint={cohortStats.splitHint}
               />
               <StatCell
                 label="获授权无使用记录"
@@ -302,7 +329,8 @@ export function SkillObservabilityPanel({
             </ul>
           )}
         </div>
-      )}
+        );
+      })()}
     </section>
   );
 }
