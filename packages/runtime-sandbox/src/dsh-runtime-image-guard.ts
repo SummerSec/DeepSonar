@@ -4,7 +4,7 @@ import { DSH_PRIVATE_CREDENTIALS_SOURCE } from "./private-credential-reader.js";
 
 // Scheduler-owned pin for the installer output at the canonical image path.
 // The real-install regression must match this pin when the installer changes.
-export const DSH_REQUEST_BUDGET_ARTIFACT_SHA256 = "f290b46a49a8b1aa59a0052ea8fd79e13a0b9ddf6747f83259e5c851d8eb84e4";
+export const DSH_REQUEST_BUDGET_ARTIFACT_SHA256 = "2e7b71fe8a8168d0eafe70f5c7c1b6f76c9987d436bfe64d718682ac94b2d3b0";
 
 /** Check the installed contract before Cordis can swallow a plugin-load error. */
 export const DSH_REQUEST_BUDGET_IMAGE_GUARD_SOURCE = `
