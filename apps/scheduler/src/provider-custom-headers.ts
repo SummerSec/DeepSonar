@@ -27,7 +27,7 @@ function canonicalEndpoint(value: string): string | null {
 
 export type ProviderHeaderPurpose = { purpose: "catalog" } | { purpose: "inference"; model: string; provider?: string };
 
-/** Pi 1.5.2 provider-composer rawModelHeaders: overrides precede model definitions. */
+/** Pi 1.12.0 provider-composer rawModelHeaders: model definitions precede modelOverrides. */
 function profileHeaders(profile: Record<string, unknown>, selection: ProviderHeaderPurpose,
   endpoint?: string): ProviderCustomHeaderResolution {
   const provider = sanitizeProviderCustomHeaders(profile.headers);
@@ -52,8 +52,8 @@ function profileHeaders(profile: Record<string, unknown>, selection: ProviderHea
   if (typeof modelEndpoint === "string" && (!endpoint || canonicalEndpoint(modelEndpoint) !== canonicalEndpoint(endpoint))) {
     return invalid("endpoint_mismatch");
   }
-  const layers = [provider, sanitizeProviderCustomHeaders(asRecord(overrides[model]).headers),
-    sanitizeProviderCustomHeaders(definition.headers)];
+  const layers = [provider, sanitizeProviderCustomHeaders(definition.headers),
+    sanitizeProviderCustomHeaders(asRecord(overrides[model]).headers)];
   const rejected = layers.flatMap((layer) => layer.rejected);
   const result = { headers: Object.assign({}, ...layers.map((layer) => layer.headers)) as ProviderCustomHeaders, rejected };
   return hasInvalidProviderHeaders(result) ? { headers: {}, rejected } : result;
