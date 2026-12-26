@@ -118,6 +118,14 @@ export function openSandboxCreateCircuitAllowsClaim(
   return { allowed: false, canary: false, episode: null };
 }
 
+/**
+ * 返回打开状态熔断器进入半开探测前的剩余冷却毫秒数；非冷却等待状态返回 null。
+ */
+export function openSandboxCreateCircuitRetryDelayMs(): number | null {
+  if (state !== "open" || openedAtMs == null) return null;
+  return Math.max(0, openedAtMs + cooldownMs - clock());
+}
+
 /** Record a dispatcher-observed provision failure; trip once the window threshold is reached. */
 export function recordOpenSandboxProvisionFailure(
   reason: string,

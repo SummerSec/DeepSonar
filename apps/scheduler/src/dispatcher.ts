@@ -175,7 +175,7 @@ import {
   assertChromeRuntimeEgressAllowed,
   requireFrozenSnapshotAllowEgress,
 } from "./domains/role-runtime-snapshot/index.js";
-import { bindScheduleWake, unbindScheduleWake, listenForJobSchedules, noteClaimContentionWake, noteCredentialCapacityWake } from "./schedule-wake.js";
+import { bindScheduleWake, unbindScheduleWake, listenForJobSchedules, noteClaimContentionWake, noteCredentialCapacityWake, noteCreateCircuitCooldownWake } from "./schedule-wake.js";
 import { canvasScheduleBlocksDispatch } from "./task-schedule.js";
 import { canvasExecutionIsPaused } from "./task-execution-control.js";
 import { readPlatformClaimsControl } from "./domains/platform-claims/store.js";
@@ -184,6 +184,7 @@ import { openSandboxAllowsDispatch, refreshOpenSandboxServerStatus } from "./ope
 import {
   OPENSANDBOX_CREATE_CIRCUIT_OPEN,
   openSandboxCreateCircuitAllowsClaim,
+  openSandboxCreateCircuitRetryDelayMs,
   openSandboxCreateCircuitStatus,
   recordOpenSandboxProvisionError, isOpenSandboxTransientProvisionFailure,
   recordOpenSandboxProvisionSuccess,
@@ -337,6 +338,11 @@ import { nextFairProject, finishFairProjectVisit, advanceFairProjectScan, FAIR_P
 import { logClaimSkip, logClaimStarved } from "./dispatch-claim-diagnostics.js";
 type ClaimedJob = { id: string; attemptId: string };
 
+function scheduleCreateCircuitCooldownWake(): void {
+  const retryDelayMs = openSandboxCreateCircuitRetryDelayMs();
+  if (retryDelayMs != null) noteCreateCircuitCooldownWake(retryDelayMs);
+}
+
 export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateCircuitProbe | null })[]> {
   let createProbe: CreateCircuitProbe | null = null; // claim-time half-open probe identity
   if (managesHostDockerRuntime()) {
@@ -377,6 +383,7 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
     const createCircuit = openSandboxCreateCircuitStatus();
     const createAdmission = openSandboxCreateCircuitAllowsClaim(createCircuit);
     if (!createAdmission.allowed) {
+      scheduleCreateCircuitCooldownWake();
       // #1046：原因是固定失败码，该行在熔断处限流，暂停认领的路径不会每轮都打日志。
       if (shouldLogCreateCircuitPause()) {
         console.error(
@@ -430,7 +437,10 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
     );
     if (config.runtime.agentMode === "real" && config.runtime.provider === "opensandbox") {
       const admission = openSandboxCreateCircuitAllowsClaim();
-      if (!admission.allowed) return stop;
+      if (!admission.allowed) {
+        scheduleCreateCircuitCooldownWake();
+        return stop;
+      }
       createProbe = createCircuitProbeFor(admission);
     }
     const slots = Math.min(
@@ -1060,6 +1070,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
           inc("deepsonar_sandbox_provision_failed_total", { provider });
           if (provider === "opensandbox") {
             recordOpenSandboxProvisionError(formatDispatcherFailureMessage(error), provisionDiagnostic, createProbe);
+            scheduleCreateCircuitCooldownWake();
           }
           throw error;
         }
