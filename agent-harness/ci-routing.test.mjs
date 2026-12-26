@@ -214,10 +214,16 @@ test("#972/#992 gate 的五个有界分片：if 一致且 contract/runtime 无�
   assert.equal(jobs["gate-runtime"].services, undefined, "gate-runtime 不声明 services.postgres");
 });
 
+const controlPlane = parse(readFileSync(new URL(".github/workflows/control-plane-image-versions.yml", root), "utf8"));
+
+test("控制面镜像仅取消同一 PR 的旧运行，手动运行各自独立", () => {
+  assert.equal(controlPlane.concurrency.group, "control-plane-image-versions-${{ github.event.pull_request.number || github.run_id }}");
+  assert.equal(controlPlane.concurrency["cancel-in-progress"], "${{ github.event_name == 'pull_request' }}");
+});
+
 test("控制面镜像只在双架构矩阵构建 Scheduler，amd64 复用构建日志取证", () => {
-  const { jobs } = parse(readFileSync(new URL(".github/workflows/control-plane-image-versions.yml", root), "utf8"));
-  const matrix = jobs["scheduler-vulnology-serve-smoke"];
-  const builds = Object.values(jobs).flatMap(job => job.steps)
+  const matrix = controlPlane.jobs["scheduler-vulnology-serve-smoke"];
+  const builds = Object.values(controlPlane.jobs).flatMap(job => job.steps)
     .filter(step => step.run?.includes("deploy/Dockerfile.scheduler"));
   assert.equal(builds.length, 1);
   assert.ok(matrix.steps.includes(builds[0]));
