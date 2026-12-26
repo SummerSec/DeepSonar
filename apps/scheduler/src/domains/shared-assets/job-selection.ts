@@ -676,8 +676,15 @@ export async function resolvePhaseBSharedAssetSelection(
 export async function resolveExplicitReportSourceContext(
   db: typeof sql,
   input: { projectId: string; canvasId: string; findingId?: string | null },
-): Promise<{ findingIds: string[]; explicitlyAssociatedVersionIds: string[] }> {
+): Promise<{
+  findingIds: string[];
+  explicitlyAssociatedVersionIds: string[];
+  requiredVersionIds: string[];
+  publishedVersionIds: string[];
+}> {
   const versionIds = new Set<string>();
+  const requiredVersionIds = new Set<string>();
+  const publishedVersionIds = new Set<string>();
   const findingIds = new Set<string>();
   if (input.findingId) findingIds.add(input.findingId.toLowerCase());
 
@@ -689,7 +696,9 @@ export async function resolveExplicitReportSourceContext(
   if (Array.isArray(rawCanvasInputs)) {
     for (const item of rawCanvasInputs) {
       if (item && typeof item === "object" && typeof (item as { version_id?: unknown }).version_id === "string") {
-        versionIds.add(String((item as { version_id: string }).version_id));
+        const versionId = String((item as { version_id: string }).version_id);
+        versionIds.add(versionId);
+        requiredVersionIds.add(versionId);
       }
     }
   }
@@ -710,7 +719,11 @@ export async function resolveExplicitReportSourceContext(
     WHERE m.canvas_id = ${input.canvasId}
       AND a.version_id IS NOT NULL`;
   for (const row of msgAttachments) {
-    if (row.version_id) versionIds.add(String(row.version_id));
+    if (row.version_id) {
+      const versionId = String(row.version_id);
+      versionIds.add(versionId);
+      requiredVersionIds.add(versionId);
+    }
   }
 
   const publishedRows = input.findingId
@@ -729,7 +742,11 @@ export async function resolveExplicitReportSourceContext(
         FROM shared_asset_versions v
         JOIN jobs j ON j.id = v.created_by_job_id
         WHERE j.project_id = ${input.projectId} AND j.canvas_id = ${input.canvasId}`;
-  for (const row of publishedRows) versionIds.add(String(row.version_id));
+  for (const row of publishedRows) {
+    const versionId = String(row.version_id);
+    versionIds.add(versionId);
+    publishedVersionIds.add(versionId);
+  }
 
   const settledDelivered = await db<Array<{ version_id: string | null }>>`
     SELECT DISTINCT e.resource_identity_json->>'version_id' AS version_id
@@ -767,6 +784,8 @@ export async function resolveExplicitReportSourceContext(
   return {
     findingIds: [...findingIds].sort(),
     explicitlyAssociatedVersionIds: [...versionIds].sort(),
+    requiredVersionIds: [...requiredVersionIds].sort(),
+    publishedVersionIds: [...publishedVersionIds].sort(),
   };
 }
 
