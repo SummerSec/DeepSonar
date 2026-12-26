@@ -401,6 +401,9 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
         { message: "至少指定 platform_enabled、retention_enabled 或 retention_days 之一" },
       ).parse(req.body);
       const updated = await sql.begin(async (tx) => {
+        // 先锁父项目行，串行化无策略行时的并发部分 PATCH，并与归档提交（FOR SHARE）互斥。
+        const [projectRow] = await tx`SELECT id FROM projects WHERE id = ${projectId} FOR NO KEY UPDATE`;
+        if (!projectRow) throw new Error("project_not_found");
         const before = await readSharedAssetProjectPolicy(tx, projectId);
         const nextPlatformEnabled = body.platform_enabled ?? before.platform_enabled;
         const nextRetentionEnabled = body.retention_enabled ?? before.retention_enabled;
@@ -582,7 +585,7 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
         if (collision) throw new Error("asset_restore_key_conflict");
         const [restored] = await tx`
           UPDATE shared_assets
-             SET status = 'active', archived_at = NULL
+             SET status = 'active', archived_at = NULL, restored_at = now()
            WHERE id = ${id}
            RETURNING *`;
         await recordDurableAudit(req, {
@@ -612,6 +615,7 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
         scope_type: row.scope_type as SharedAssetScope,
         project_id: (row.project_id as string | null) ?? null,
         status: row.status as "active" | "archived" | "quarantined",
+        restored_at: (row.restored_at as Date | string | null) ?? null,
       }]);
       const projection = projections.get(String(row.id));
       // 显式选择人用字段。查阅分类、说明和当前版号不读取原件。

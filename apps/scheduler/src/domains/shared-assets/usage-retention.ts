@@ -136,6 +136,7 @@ export function evaluateSharedAssetRetention(input: {
     retention_action?: SharedAssetRetentionAction;
   };
   latestVersionCreatedAt: Date;
+  restoredAt?: Date | null;
   now?: Date;
   assetFacts: {
     deliveredCount: number;
@@ -174,18 +175,24 @@ export function evaluateSharedAssetRetention(input: {
   if (enabled && retentionDays && retentionDays >= 1) {
     const retentionMs = retentionDays * DAY_MS;
     const latestDeadline = new Date(input.latestVersionCreatedAt.getTime() + retentionMs);
+    const restoredDeadline = input.restoredAt
+      ? new Date(input.restoredAt.getTime() + retentionMs)
+      : null;
     const accessDeadline = input.assetFacts.lastOkAccessAt
       ? new Date(input.assetFacts.lastOkAccessAt.getTime() + retentionMs)
       : null;
-    if (now.getTime() < latestDeadline.getTime()) {
+    const windowDeadline = restoredDeadline && restoredDeadline.getTime() > latestDeadline.getTime()
+      ? restoredDeadline
+      : latestDeadline;
+    if (now.getTime() < windowDeadline.getTime()) {
       holds.push("within_retention_window");
     } else if (accessDeadline && now.getTime() < accessDeadline.getTime()) {
       holds.push("recent_access_observed");
     }
     if (!hasPermanentHold) {
-      const effectiveDeadline = accessDeadline && accessDeadline.getTime() > latestDeadline.getTime()
+      const effectiveDeadline = accessDeadline && accessDeadline.getTime() > windowDeadline.getTime()
         ? accessDeadline
-        : latestDeadline;
+        : windowDeadline;
       expiresAt = effectiveDeadline.toISOString();
     }
   }
@@ -378,6 +385,7 @@ function summarizeAssetVersions(
     scopeType: "platform" | "project" | "finding";
     status: "active" | "archived" | "quarantined";
     policy: { retention_enabled: boolean; retention_days: number | null; retention_action: SharedAssetRetentionAction };
+    restoredAt?: Date | null;
     now?: Date;
   },
 ): {
@@ -435,6 +443,7 @@ function summarizeAssetVersions(
     status: meta.status,
     policy: meta.policy,
     latestVersionCreatedAt,
+    restoredAt: meta.restoredAt ?? null,
     now: meta.now,
     assetFacts: {
       deliveredCount,
@@ -486,6 +495,7 @@ export async function loadSharedAssetUsageProjections(
     scope_type: "platform" | "project" | "finding";
     project_id: string | null;
     status: "active" | "archived" | "quarantined";
+    restored_at?: Date | string | null;
   }>,
   now?: Date,
 ): Promise<Map<string, {
@@ -548,6 +558,7 @@ export async function loadSharedAssetUsageProjections(
       scopeType: item.scope_type,
       status: item.status,
       policy,
+      restoredAt: toDate(item.restored_at),
       now,
     });
     result.set(item.id, {
@@ -577,7 +588,7 @@ export async function sweepProjectSharedAssetRetention(input: {
   const policy = await readSharedAssetProjectPolicy(sql, input.projectId);
 
   const assets = await sql`
-    SELECT id, scope_type, project_id, logical_key, status, current_version
+    SELECT id, scope_type, project_id, logical_key, status, current_version, restored_at
       FROM shared_assets
      WHERE scope_type = 'project'
        AND project_id = ${input.projectId}
@@ -602,6 +613,7 @@ export async function sweepProjectSharedAssetRetention(input: {
       scopeType: "project",
       status: "active",
       policy,
+      restoredAt: toDate(asset.restored_at as Date | string | null),
       now,
     });
     if (!summary.retention.eligible) {
@@ -626,8 +638,16 @@ export async function sweepProjectSharedAssetRetention(input: {
     const batch = candidates.slice(0, limit);
     for (const candidate of batch) {
       const archived = await sql.begin(async (tx) => {
+        // 统一锁顺序：projects → shared_assets → shared_asset_project_policies，避免死锁；
+        // FOR SHARE 与 PATCH /policy 的 FOR NO KEY UPDATE 互斥，保证管理员关闭策略确认后不会再提交归档。
+        const [projectRow] = await tx`
+          SELECT id
+            FROM projects
+           WHERE id = ${input.projectId}
+           FOR SHARE`;
+        if (!projectRow) return false;
         const [locked] = await tx`
-          SELECT id, scope_type, project_id, logical_key, status, current_version
+          SELECT id, scope_type, project_id, logical_key, status, current_version, restored_at
             FROM shared_assets
            WHERE id = ${candidate.asset_id}
              AND scope_type = 'project'
@@ -641,6 +661,7 @@ export async function sweepProjectSharedAssetRetention(input: {
           scopeType: "project",
           status: "active",
           policy: freshPolicy,
+          restoredAt: toDate(locked.restored_at as Date | string | null),
           now,
         });
         if (!freshSummary.retention.eligible) return false;

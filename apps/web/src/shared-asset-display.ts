@@ -122,7 +122,7 @@ export function versionResult(previous: number, next: number) {
 export const retentionHoldReasonLabels: Record<SharedAssetRetentionHoldReason, string> = {
   retention_disabled: "项目未开启自动归档",
   policy_not_configured: "未设置保留天数",
-  within_retention_window: "最新版本仍在保留期内",
+  within_retention_window: "最新版本或恢复时间仍在保留期内",
   cited_by_report: "已被定稿报告引用",
   attached_to_message: "已被人工消息附带",
   active_job_candidate: "进行中的任务仍将此资产的某个版本列为候选",

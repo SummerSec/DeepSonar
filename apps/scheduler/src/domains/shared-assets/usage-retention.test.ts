@@ -187,6 +187,33 @@ test("#1807 报告引用、消息附件、活跃作业候选、隔离与近期�
   assert.deepEqual(recentlyAccessed.hold_reasons, ["recent_access_observed"]);
   assert.equal(recentlyAccessed.expires_at, new Date(NOW.getTime() + 25 * DAY).toISOString());
 
+  // 过期资产恢复后按 restoredAt 重新计算保留窗口（不伪造访问记录）：5 天内受保护，超过 90 天再次到期
+  const restoredRecently = evaluateSharedAssetRetention({
+    scopeType: "project",
+    status: "active",
+    policy: { retention_enabled: true, retention_days: 90 },
+    latestVersionCreatedAt: new Date(NOW.getTime() - 120 * DAY),
+    restoredAt: new Date(NOW.getTime() - 5 * DAY),
+    now: NOW,
+    assetFacts: baseFacts,
+  });
+  assert.equal(restoredRecently.eligible, false);
+  assert.deepEqual(restoredRecently.hold_reasons, ["within_retention_window"]);
+  assert.equal(restoredRecently.expires_at, new Date(NOW.getTime() + 85 * DAY).toISOString());
+
+  const restoredExpired = evaluateSharedAssetRetention({
+    scopeType: "project",
+    status: "active",
+    policy: { retention_enabled: true, retention_days: 90 },
+    latestVersionCreatedAt: new Date(NOW.getTime() - 120 * DAY),
+    restoredAt: new Date(NOW.getTime() - 91 * DAY),
+    now: NOW,
+    assetFacts: baseFacts,
+  });
+  assert.equal(restoredExpired.eligible, true);
+  assert.deepEqual(restoredExpired.hold_reasons, []);
+  assert.equal(restoredExpired.expires_at, new Date(NOW.getTime() - 1 * DAY).toISOString());
+
   // 项目显式开启保留期 + 超过 30 天 + 全版本无交付/引用/附件/活跃作业/近期访问 → 可恢复归档
   const eligible = evaluateSharedAssetRetention({
     scopeType: "project",

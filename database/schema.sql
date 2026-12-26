@@ -1098,6 +1098,7 @@ CREATE TABLE shared_assets (
   current_version integer NOT NULL DEFAULT 1,
   created_at timestamptz NOT NULL DEFAULT now(),
   archived_at timestamptz,
+  restored_at timestamptz,
   CONSTRAINT shared_assets_scope_check CHECK (scope_type IN ('platform','project','finding')),
   CONSTRAINT shared_assets_origin_check CHECK (origin IN ('human','agent','system')),
   CONSTRAINT shared_assets_status_check CHECK (status IN ('active','archived','quarantined')),

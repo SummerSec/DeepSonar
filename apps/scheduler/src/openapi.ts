@@ -1293,7 +1293,7 @@ const OPS: Op[] = [
     responses: assetReclassifyResponses,
   },
   { method: "post", path: "/shared-assets/{id}/archive", summary: "归档共享资产（保留历史版本，拒绝隔离资产）", scope: "assets:write", tags: ["Shared Assets"] },
-  { method: "post", path: "/shared-assets/{id}/restore", summary: "恢复已归档的共享资产至活跃目录（拒绝隔离资产或同路径冲突）", scope: "assets:write", tags: ["Shared Assets"] },
+  { method: "post", path: "/shared-assets/{id}/restore", summary: "恢复已归档的共享资产至活跃目录（记录 restored_at 重新计算保留期，拒绝隔离资产或同路径冲突）", scope: "assets:write", tags: ["Shared Assets"] },
   { method: "get", path: "/shared-assets/{id}/content", summary: "下载活跃资产当前版本，校验完整文件后返回", scope: "assets:read", tags: ["Shared Assets"], responses: AssetContentResponses },
   { method: "get", path: "/shared-assets/{id}/preview", summary: "预览活跃资产当前版本，校验完整文件后截断文本（上限 128 KiB）", scope: "assets:read", tags: ["Shared Assets"], responses: AssetReadErrors },
   { method: "get", path: "/shared-assets/{id}", summary: "只读当前文件信息和分类依据，不读取正文", scope: "assets:read", tags: ["Shared Assets"], responses: { "200": assetDetails } },

@@ -573,11 +573,48 @@ if (!testDatabaseUrl) {
         assert.deepEqual(defaultPreview.json().candidates.map((item: { asset_id: string }) => item.asset_id), [asset.id]);
         await assertStatus("active");
 
+        // 无策略行活跃项目由默认开启 90 天后台巡检真实归档；恢复后即使不预览不下载，再跑巡检也不得立刻重新归档。
+        assert.deepEqual(await sharedModule.runSharedAssetRetentionCleanupPass(), { projectsScanned: 2, archivedCount: 1 });
+        await assertStatus("archived");
+        const defaultRestored = await app.inject({ method: "POST", url: `/shared-assets/${asset.id}/restore`, headers: auth });
+        assert.equal(defaultRestored.statusCode, 200, defaultRestored.payload);
+        assert.ok(defaultRestored.json().restored_at, "恢复响应须记录 restored_at");
+        await assertStatus("active");
+        assert.deepEqual(await sharedModule.runSharedAssetRetentionCleanupPass(), { projectsScanned: 2, archivedCount: 0 });
+        await assertStatus("active");
+        const restoredDetail = await app.inject({ method: "GET", url: `/shared-assets/${asset.id}`, headers: auth });
+        assert.equal(restoredDetail.statusCode, 200, restoredDetail.payload);
+        assert.equal(restoredDetail.json().usage.observation_state, "no_recorded_usage");
+        assert.ok(restoredDetail.json().retention.hold_reasons.includes("within_retention_window"));
+        await sql`UPDATE shared_assets SET restored_at = NULL WHERE id = ${asset.id}`;
+        await sql`DELETE FROM audit_logs WHERE resource_id = ${asset.id} AND action IN ('shared_asset.retention.archive','shared_asset.restore')`;
+
+        // 无策略行时并发提交独立部分 PATCH，不得相互覆盖字段（platform_enabled 与 retention_enabled=false 须同时生效）。
+        const [patchPlatform, patchDisable] = await Promise.all([
+          app.inject({ method: "PATCH", url: `${directory}/policy`, headers: auth, payload: { platform_enabled: true } }),
+          app.inject({ method: "PATCH", url: `${directory}/policy`, headers: auth, payload: { retention_enabled: false } }),
+        ]);
+        assert.equal(patchPlatform.statusCode, 200, patchPlatform.payload);
+        assert.equal(patchDisable.statusCode, 200, patchDisable.payload);
+        const mergedPolicy = await app.inject({ method: "GET", url: `${directory}/policy`, headers: auth });
+        assert.equal(mergedPolicy.statusCode, 200, mergedPolicy.payload);
+        assert.equal(mergedPolicy.json().platform_enabled, true);
+        assert.equal(mergedPolicy.json().retention_enabled, false);
+
+        // 已有策略行时并发提交独立部分 PATCH，同样不得相互覆盖。
+        const [patchDays, patchPlatformOff] = await Promise.all([
+          app.inject({ method: "PATCH", url: `${directory}/policy`, headers: auth, payload: { retention_days: 45 } }),
+          app.inject({ method: "PATCH", url: `${directory}/policy`, headers: auth, payload: { platform_enabled: false } }),
+        ]);
+        assert.equal(patchDays.statusCode, 200, patchDays.payload);
+        assert.equal(patchPlatformOff.statusCode, 200, patchPlatformOff.payload);
+        const mergedExisting = await app.inject({ method: "GET", url: `${directory}/policy`, headers: auth });
+        assert.equal(mergedExisting.statusCode, 200, mergedExisting.payload);
+        assert.equal(mergedExisting.json().platform_enabled, false);
+        assert.equal(mergedExisting.json().retention_enabled, false);
+        assert.equal(mergedExisting.json().retention_days, 45);
+
         // 显式关闭保留策略后，后台巡检跳过本项目（只扫描未关闭的 otherProjectId），且非干跑 sweep 返回 409。
-        const disablePolicy = await app.inject({ method: "PATCH", url: `${directory}/policy`, headers: auth,
-          payload: { retention_enabled: false } });
-        assert.equal(disablePolicy.statusCode, 200, disablePolicy.payload);
-        assert.equal(disablePolicy.json().retention_enabled, false);
         assert.deepEqual(await sharedModule.runSharedAssetRetentionCleanupPass(), { projectsScanned: 1, archivedCount: 0 });
         await assertStatus("active");
         const disabled = await sweep(false);
@@ -587,6 +624,38 @@ if (!testDatabaseUrl) {
         const policy = await app.inject({ method: "PATCH", url: `${directory}/policy`, headers: auth,
           payload: { retention_enabled: true, retention_days: 30 } });
         assert.equal(policy.statusCode, 200, policy.payload);
+
+        // 模拟归档提交与关闭策略并发：持有父项目 FOR NO KEY UPDATE 锁期间启动 sweep，
+        // 确认 sweep 进入锁等待后写入 retention_enabled=false 并提交，sweep 醒来后必须重读最新策略并跳过归档。
+        const raceResult = await sql.begin(async (tx) => {
+          await tx`SELECT id FROM projects WHERE id = ${projectId} FOR NO KEY UPDATE`;
+          const sweepPromise = sharedModule.sweepProjectSharedAssetRetention({ projectId, dryRun: false });
+          let waiting = false;
+          for (let attempt = 0; attempt < 100; attempt += 1) {
+            const locks = await sql`
+              SELECT 1 FROM pg_stat_activity
+               WHERE datname = current_database()
+                 AND wait_event_type = 'Lock'
+                 AND query LIKE '%FROM projects%FOR SHARE%'
+               LIMIT 1`;
+            if (locks.length > 0) {
+              waiting = true;
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          assert.equal(waiting, true, "归档提交事务应等待父项目行锁释放");
+          await tx`
+            UPDATE shared_asset_project_policies
+               SET retention_enabled = false, revision = revision + 1, updated_at = now()
+             WHERE project_id = ${projectId}`;
+          return sweepPromise;
+        });
+        assert.equal(raceResult.archived_count, 0);
+        await assertStatus("active");
+        const reenable = await app.inject({ method: "PATCH", url: `${directory}/policy`, headers: auth,
+          payload: { retention_enabled: true, retention_days: 30 } });
+        assert.equal(reenable.statusCode, 200, reenable.payload);
 
         // 即使旧版本只在活跃任务的冻结目录中，整项资产也不能归档。
         const holder = randomUUID();
