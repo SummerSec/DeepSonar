@@ -211,9 +211,42 @@ function sanitizeSkillRequireRef(raw: string): string | null {
   return value;
 }
 
+function stripYamlInlineComment(raw: string): string {
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < raw.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") {
+        if (raw[i + 1] === "'") {
+          i += 1;
+          continue;
+        }
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(raw[i - 1]!))) {
+      return raw.slice(0, i).trim();
+    }
+  }
+  return raw.trim();
+}
+
 /**
  * 解析 `SKILL.md` frontmatter 中的可选同源依赖声明（`requires` / `depends_on`）。
- * 支持 YAML 行内数组、YAML 多行列表、单值与逗号分隔写法；禁止跨源 selector（含 `:`）与路径穿越（`..`）。
+ * 支持 YAML 行内数组、YAML 多行列表、单值与逗号分隔写法；忽略 YAML 注释，禁止跨源 selector（含 `:`）与路径穿越（`..`）。
  */
 export function parseSkillFrontmatterRequires(skillMarkdown: string): string[] {
   const m = skillMarkdown.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
@@ -232,17 +265,21 @@ export function parseSkillFrontmatterRequires(skillMarkdown: string): string[] {
   for (let i = 0; i < lines.length; i += 1) {
     const kv = lines[i].match(/^(requires|depends_on)\s*:\s*(.*)$/);
     if (!kv) continue;
-    const rest = kv[2].trim();
+    const rest = stripYamlInlineComment(kv[2]);
     if (!rest) {
       for (let j = i + 1; j < lines.length; j += 1) {
         const line = lines[j];
-        if (!line.trim()) continue;
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith("#")) {
+          i = j;
+          continue;
+        }
         const item = line.match(/^\s*-\s+(.+)$/);
         if (!item) {
           i = j - 1;
           break;
         }
-        push(item[1]);
+        push(stripYamlInlineComment(item[1]));
         i = j;
       }
       continue;
@@ -254,8 +291,8 @@ export function parseSkillFrontmatterRequires(skillMarkdown: string): string[] {
 }
 
 /**
- * 仅在同一个冻结 `SkillSourceCatalogView` 内解析 `SKILL.md` 声明的可选前置 Skill。
- * 未命中、非 `skill` 模块、自引用与跨源声明一律静默忽略（fail closed），不自动拉取正文。
+ * 仅在同一个冻结 `SkillSourceCatalogView` 内按精确 `id` 或 `name` 解析 `SKILL.md` 声明的可选前置 Skill。
+ * 不按 `plugin`（含 `"(root)"`）展开；未命中、非 `skill` 模块、自引用与跨源声明一律静默忽略（fail closed），不自动拉取正文。
  */
 export function resolveSameSourceSkillDependencies(
   source: SkillSourceCatalogView,
@@ -292,11 +329,6 @@ export function resolveSameSourceSkillDependencies(
     const byName = candidates.filter((item) => item.name === ref);
     if (byName.length > 0) {
       addMatches(byName);
-      continue;
-    }
-    const byPlugin = candidates.filter((item) => item.plugin === ref);
-    if (byPlugin.length > 0) {
-      addMatches(byPlugin);
     }
   }
   return resolved;

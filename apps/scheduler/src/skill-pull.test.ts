@@ -90,6 +90,27 @@ test("parseSkillFrontmatterRequires parses inline arrays, YAML lists, depends_on
     parseSkillFrontmatterRequires("---\nname: a\nrequires: defs, other-uuid:cross-src, ../escape, bad\u0000ref, valid-ref\n---\n"),
     ["defs", "valid-ref"],
   );
+  assert.deepEqual(
+    parseSkillFrontmatterRequires("---\nname: a\nrequires: [defs, \"scoring\"] # core rules\n---\n# body"),
+    ["defs", "scoring"],
+  );
+  assert.deepEqual(
+    parseSkillFrontmatterRequires("---\nname: a\nrequires: [] # none\n---\n# body"),
+    [],
+  );
+  assert.deepEqual(
+    parseSkillFrontmatterRequires([
+      "---",
+      "name: a",
+      "requires: # core deps",
+      "  # comment inside list",
+      "  - core/defs # definitions",
+      "  - scoring",
+      "---",
+      "# body",
+    ].join("\n")),
+    ["core/defs", "scoring"],
+  );
   assert.deepEqual(parseSkillFrontmatterRequires("# no frontmatter\nrequires: [defs]"), []);
 });
 
@@ -111,6 +132,22 @@ test("pull_skill returns bounded same-source required_skills without cross-sourc
     description: "Scoring matrix",
     files: { "SKILL.md": "---\nname: scoring\n---\n# scoring\n" },
   };
+  const rootOnlySkill = {
+    id: "root/helper",
+    kind: "skill" as const,
+    plugin: "(root)",
+    name: "root-helper",
+    description: "Root-level skill must not be expanded via plugin fallback",
+    files: { "SKILL.md": "---\nname: root-helper\n---\n# root\n" },
+  };
+  const pluginOnlySkill = {
+    id: "bundle/other",
+    kind: "skill" as const,
+    plugin: "only-by-plugin",
+    name: "bundle-other",
+    description: "Must not match solely by plugin name",
+    files: { "SKILL.md": "---\nname: bundle-other\n---\n# bundle\n" },
+  };
   const entrySkill = {
     id: "web/check",
     kind: "skill" as const,
@@ -125,6 +162,8 @@ test("pull_skill returns bounded same-source required_skills without cross-sourc
         "  - domain/defs",
         "  - scoring",
         "  - defs-plugin",
+        "  - (root)",
+        "  - only-by-plugin",
         "  - web/check",
         "  - whitebox/command",
         "  - missing-ref",
@@ -150,6 +189,8 @@ test("pull_skill returns bounded same-source required_skills without cross-sourc
         entrySkill,
         defsSkill,
         scoringSkill,
+        rootOnlySkill,
+        pluginOnlySkill,
         { ...defsSkill, id: "whitebox/command", kind: "command", name: "command", files: { "command.md": "run" } },
       ],
     },
