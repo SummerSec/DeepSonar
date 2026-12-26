@@ -6,6 +6,8 @@ import { projectScopeAllows } from "../../project-scope.js";
 import { readKnowledgeBlob } from "./blobs.js";
 import { EMPTY_HUMAN_REVIEW_SUMMARY, readHumanReviewSummaries } from "./human-reviews.js";
 import {
+  DEFAULT_KNOWLEDGE_LIST_ORDER,
+  DEFAULT_KNOWLEDGE_LIST_SORT,
   KnowledgeListOrderSchema,
   KnowledgeListSortSchema,
   knowledgeSortJoinSql,
@@ -35,8 +37,8 @@ const GlobalList = Page.extend({
   kind: z.enum(["memory", "skill"]).optional(),
   status: z.enum(["draft", "active", "stale", "retired", "revoked"]).optional(),
   query: z.string().trim().max(200).optional(),
-  sort: KnowledgeListSortSchema.default("updated"),
-  order: KnowledgeListOrderSchema.default("desc"),
+  sort: KnowledgeListSortSchema.default(DEFAULT_KNOWLEDGE_LIST_SORT),
+  order: KnowledgeListOrderSchema.default(DEFAULT_KNOWLEDGE_LIST_ORDER),
 });
 const TaskList = Page.extend({
   kind: z.enum(["memory", "skill"]).optional(),

@@ -25,6 +25,8 @@ import {
 } from "./human-reviews.js";
 import { registerKnowledgeMultiViewRoutes } from "./multi-view-routes.js";
 import {
+  DEFAULT_KNOWLEDGE_LIST_ORDER,
+  DEFAULT_KNOWLEDGE_LIST_SORT,
   KnowledgeListOrderSchema,
   KnowledgeListSortSchema,
   knowledgeSortJoinSql,
@@ -40,8 +42,8 @@ const List = Page.extend({
   kind: z.enum(["memory", "skill"]).optional(),
   status: z.enum(["draft", "active", "stale", "retired", "revoked"]).optional(),
   query: z.string().trim().max(200).optional(),
-  sort: KnowledgeListSortSchema.default("updated"),
-  order: KnowledgeListOrderSchema.default("desc"),
+  sort: KnowledgeListSortSchema.default(DEFAULT_KNOWLEDGE_LIST_SORT),
+  order: KnowledgeListOrderSchema.default(DEFAULT_KNOWLEDGE_LIST_ORDER),
 });
 const GrantBody = z.object({ grantee_project_id: Id }).strict();
 const RevokeBody = z.object({ reason: z.string().trim().min(1).max(2000) }).strict();

@@ -2,13 +2,13 @@ import { z } from "zod";
 import type { KnowledgeDb } from "./types.js";
 
 export const KNOWLEDGE_LIST_SORTS = [
+  "helpful",
   "updated",
   "human_up",
   "human_down",
   "adoptions",
   "hits",
   "reads",
-  "helpful",
   "inapplicable",
   "failure",
   "unrated",
@@ -18,6 +18,9 @@ export const KNOWLEDGE_LIST_ORDERS = ["desc", "asc"] as const;
 
 export type KnowledgeListSort = (typeof KNOWLEDGE_LIST_SORTS)[number];
 export type KnowledgeListOrder = (typeof KNOWLEDGE_LIST_ORDERS)[number];
+
+export const DEFAULT_KNOWLEDGE_LIST_SORT: KnowledgeListSort = "helpful";
+export const DEFAULT_KNOWLEDGE_LIST_ORDER: KnowledgeListOrder = "desc";
 
 export const KnowledgeListSortSchema = z.enum(KNOWLEDGE_LIST_SORTS);
 export const KnowledgeListOrderSchema = z.enum(KNOWLEDGE_LIST_ORDERS);
@@ -82,7 +85,7 @@ export function knowledgeSortJoinSql(db: KnowledgeDb, sort: KnowledgeListSort) {
 export function knowledgeSortOrderSql(
   db: KnowledgeDb,
   sort: KnowledgeListSort,
-  order: KnowledgeListOrder = "desc",
+  order: KnowledgeListOrder = DEFAULT_KNOWLEDGE_LIST_ORDER,
 ) {
   const asc = order === "asc";
   switch (sort) {
