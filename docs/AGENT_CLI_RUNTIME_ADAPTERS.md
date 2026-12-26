@@ -59,7 +59,7 @@ DSH 还使用独立的 `agent-harness/dsh-runtime/package-lock.json` 依赖闭�
 
 ## 运行镜像内治理代码检查（#979）
 
-Pi 与 DSH 从 Scheduler 注入的 `DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS` 读取总尝试上限（默认 **30 次**，含第一次，合法范围 0–100，`0` 和 `1` 都只发送第一次）。非法值回退默认值并在读取时告警。两者使用同一 Job 绝对截止时间 `DEEPSONAR_JOB_DEADLINE_AT`。剩余时间不足以覆盖下次退避时，立即结束。每次尝试都重新查询 `/_allowance`，Gateway 在发送前核验请求额度、Token 额度和内核冻结的恢复许可。
+Pi 与 DSH 从 Scheduler 注入的 `DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS` 读取总尝试上限（默认 **30 次**，含第一次，合法范围 0–100，`0` 和 `1` 都只发送第一次）。Scheduler 在创建 Job 时将该值冻结为 `runtime_knobs.gateway_model_retries`（默认 `29`，`"0"`/`"1"` 冻结为 `0`，上限 `99`，非法值回退默认），启动沙箱时按冻结值回填 `frozenRetries + 1`（历史缺失字段快照注入 `"1"`，即 0 次重试），确保客户端尝试上限与网关恢复预算一致。非法值回退默认值并在读取时告警。两者使用同一 Job 绝对截止时间 `DEEPSONAR_JOB_DEADLINE_AT`。剩余时间不足以覆盖下次退避时，立即结束。每次尝试都重新查询 `/_allowance`，Gateway 在发送前核验请求额度、Token 额度和内核冻结的恢复许可；当 `main` 恢复预算已耗尽时，`/gateway/_settlement/:id` 返回 `recovery_budget_exhausted` 以停止无效重试并保留原始上游错误。
 
 DSH 只对网络错误、超时和 HTTP 502/503/504 尝试恢复。恢复前必须确认本次请求没有可见输出，且网关按本次请求 ID 证明请求未开始。取消、永久错误、额度拒绝和未知用量均终止请求链。DSH 原生重试和 SDK 内部重试均关闭。回归见 [DSH vendor 产物与 SDK 验收](MODEL_GATEWAY_TRANSPARENCY.md#dsh-vendor-产物与-sdk-验收)（#1476）。
 

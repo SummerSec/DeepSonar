@@ -47,8 +47,42 @@ export interface ResolvedRuntimeKnobs {
   };
 }
 
-/** Kernel-owned recovery grant, frozen for new Jobs; absent history grants no automatic retries. */
-export const GATEWAY_MODEL_RECOVERY_LIMIT = 2;
+/** Kernel-owned maximum recovery grant (100 total attempts = 99 retries, aligned with #1476). */
+export const GATEWAY_MODEL_RECOVERY_LIMIT = 99;
+
+const DEFAULT_MODEL_RETRY_MAX_ATTEMPTS = 30;
+const MODEL_RETRY_MAX_ATTEMPTS_CAP = 100;
+
+/**
+ * Resolve default `gateway_model_retries` from raw env string, aligned with
+ * `packages/runtime-sandbox/src/model-retry-policy.ts`:
+ * integers 0..100; blank/invalid/out-of-range fall back to 30 attempts (29 retries);
+ * "0" and "1" both freeze to 0 retries (never emits NaN or out-of-range values).
+ */
+export function resolveDefaultGatewayModelRetries(
+  raw: string | undefined = config.gateway.modelRetryMaxAttempts,
+): number {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  const parsed = trimmed === "" ? DEFAULT_MODEL_RETRY_MAX_ATTEMPTS : Number(trimmed);
+  const attempts = Number.isInteger(parsed) && parsed >= 0 && parsed <= MODEL_RETRY_MAX_ATTEMPTS_CAP
+    ? parsed
+    : DEFAULT_MODEL_RETRY_MAX_ATTEMPTS;
+  return Math.min(GATEWAY_MODEL_RECOVERY_LIMIT, Math.max(0, attempts - 1));
+}
+
+/** Resolve sandbox `DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS` from frozen snapshot `gateway_model_retries`. */
+export function resolveSandboxModelRetryMaxAttempts(frozenRetries: unknown): string {
+  if (
+    typeof frozenRetries === "number"
+    && Number.isSafeInteger(frozenRetries)
+    && frozenRetries >= 0
+    && frozenRetries <= GATEWAY_MODEL_RECOVERY_LIMIT
+  ) {
+    return String(frozenRetries + 1);
+  }
+  // Historical snapshots missing the grant receive "1" (0 retries), matching Gateway admission.
+  return "1";
+}
 
 /** Frozen onto `agent_snapshot_json.runtime_knobs` so the next Job sees current DB values. */
 export interface FrozenRuntimeKnobs {
@@ -370,7 +404,7 @@ export function resolveRuntimeKnobs(input: {
 
 export function freezeRuntimeKnobs(resolved: ResolvedRuntimeKnobs): FrozenRuntimeKnobs {
   return {
-    gateway_model_retries: GATEWAY_MODEL_RECOVERY_LIMIT,
+    gateway_model_retries: resolveDefaultGatewayModelRetries(),
     stall_sec: resolved.stallSec,
     job_token_max_requests: resolved.jobTokenMaxRequests,
     timeout_sec: resolved.timeoutSec,

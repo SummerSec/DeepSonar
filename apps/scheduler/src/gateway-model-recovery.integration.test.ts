@@ -69,7 +69,7 @@ test("Job-scoped model recovery uses durable no-start proof without replaying th
     const snapshot = { agent_cli: "pi", name: "audit", model: "main-model", pi_provider: "openai", credential_id: credentialId,
       settings_config_json: settings, config_files: [], pi_extensions: [], gateway_provider_binding: binding.freezeGatewayProviderBinding(credential as never),
       runtime_knobs: knobs.freezeRuntimeKnobs(knobs.resolveRuntimeKnobs({ jobType: "audit", job: { jobTokenMaxRequests: 100, timeoutSec: 3600 } })) };
-    const createJob = async (frozenSnapshot = snapshot) => {
+    const createJob = async (frozenSnapshot: Record<string, unknown> = snapshot) => {
       const id = randomUUID();
       await sql`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json,started_at,timeout_sec,lease_expires_at)
         VALUES(${id},${projectId},'audit','running',${sql.json(JSON.parse(JSON.stringify(frozenSnapshot)))},now(),3600,now()+interval '1 hour')`;
@@ -87,7 +87,7 @@ test("Job-scoped model recovery uses durable no-start proof without replaying th
     const payload = { model: "main-model", messages: [], max_tokens: 1 };
     const send = (token: string, id: string, retryOf?: string) => app.inject({ method: "POST", url: "/gateway/v1/chat/completions",
       headers: { authorization: `Bearer ${token}`, "x-deepsonar-request-id": id, ...(retryOf ? { "x-deepsonar-retry-of": retryOf } : {}) }, payload });
-    const run = async (token: string, restore = false) => {
+    const run = async (token: string, restore = false, maxAttemptsEnv = "3", restoreOnAttempt = 1) => {
       const model = { api: "openai-completions", provider: "openai", id: "main-model", baseUrl: base, maxTokens: 16, compat: {} };
       const hooks = new Map<string, (...args: any[]) => void>(); let stream: any;
       const ids: string[] = [];
@@ -95,8 +95,7 @@ test("Job-scoped model recovery uses durable no-start proof without replaying th
       let sdkContext: unknown;
       const privateAuth = privateJobFixture({ gateway: token });
       try {
-      // #1476：重试次数可配置，这个用例验的是「no-start 证据」而不是默认次数，钉成 3 次。
-      extension.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: base, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "3", ...privateAuth.environment },
+      extension.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: base, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: maxAttemptsEnv, ...privateAuth.environment },
         async function* (_model: unknown, ctx: unknown, options: any) {
           assert.deepEqual(ctx, context, "the safe projection preserves non-secret context");
           if (ids.length) assert.equal(ctx, sdkContext, "recovery reuses the same projection without restarting/replaying the session");
@@ -107,8 +106,8 @@ test("Job-scoped model recovery uses durable no-start proof without replaying th
           yield { type: "start", partial: { content: [] } };
           const response = await send(token, id, options.headers["x-deepsonar-retry-of"]);
           if (response.statusCode !== 200) {
-            if (restore && ids.length === 1) await listen(upstream, port);
-            yield { type: "error", reason: "error", error: { role: "assistant", content: [], stopReason: "error", errorMessage: "model request failed" } };
+            if (restore && ids.length === restoreOnAttempt) await listen(upstream, port);
+            yield { type: "error", reason: "error", error: { role: "assistant", content: [], stopReason: "error", errorMessage: `model request failed (${response.statusCode})` } };
           } else yield { type: "done", message: { role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop" } };
         })({ on: (event: string, callback: any) => hooks.set(event, callback), registerProvider: (_name: string, config: any) => { stream = config.streamSimple; } });
       hooks.get("session_start")!({}, { model, modelRegistry: { getAll: () => [] } });
@@ -146,14 +145,83 @@ test("Job-scoped model recovery uses durable no-start proof without replaying th
     assert.equal((await readEffects(job.id)).length, 2);
 
     await stop(upstream);
-    const boundedJob = await createJob(), boundedToken = await issue(boundedJob.id);
-    const exhausted = await run(boundedToken.plaintext);
-    assert.equal(exhausted.ids.length, 3); assert.equal(exhausted.events.filter(e => e.type === "error").length, 1);
+    assert.equal(snapshot.runtime_knobs.gateway_model_retries, 29, "default 30 attempts freezes 29 retries");
+    assert.equal(knobs.resolveSandboxModelRetryMaxAttempts(snapshot.runtime_knobs.gateway_model_retries), "30");
+    // #1846: default frozen budget allows 3+ consecutive never_started recoveries without 403.
+    const multiRecoverJob = await createJob(), multiRecoverToken = await issue(multiRecoverJob.id);
+    const multiRecovered = await run(multiRecoverToken.plaintext, true, knobs.resolveSandboxModelRetryMaxAttempts(snapshot.runtime_knobs.gateway_model_retries), 4);
+    assert.equal(multiRecovered.ids.length, 5);
+    assert.equal(multiRecovered.events.filter(e => e.type === "error").length, 0);
+    assert.equal(multiRecovered.events.filter(e => e.type === "done").length, 1);
+
+    await stop(upstream);
+    const boundedSnapshot = { ...snapshot, runtime_knobs: { ...snapshot.runtime_knobs, gateway_model_retries: 2 } };
+    const boundedJob = await createJob(boundedSnapshot), boundedToken = await issue(boundedJob.id);
+    const exhausted = await run(boundedToken.plaintext, false, "10");
+    assert.equal(exhausted.ids.length, 3, "settlement returns recovery_budget_exhausted so client stops after 3rd attempt (2 retries)");
+    assert.equal(exhausted.events.filter(e => e.type === "error").length, 1);
+    assert.match(String(exhausted.events.find(e => e.type === "error")?.error?.errorMessage ?? ""), /503/);
+    const settledExhaustedProbe = await app.inject({ method: "GET", url: `/gateway/_settlement/${exhausted.ids.at(-1)}`,
+      headers: { authorization: `Bearer ${boundedToken.plaintext}` } });
+    assert.equal(settledExhaustedProbe.statusCode, 200);
+    assert.deepEqual(settledExhaustedProbe.json(), { status: "not_started", reason: "recovery_budget_exhausted" });
+    // noEffect receipt path must also report recovery_budget_exhausted once main budget is spent.
+    const { persistNoEffectReceipt } = await import("./gateway-admission-receipt.js");
+    const noEffectId = randomUUID();
+    await persistNoEffectReceipt(sql, { jobId: boundedJob.id, attemptId: boundedJob.attemptId,
+      tokenId: String(boundedToken.id), workload: "main", requestId: noEffectId, reason: "gateway_transient" });
+    const noEffectExhaustedProbe = await app.inject({ method: "GET", url: `/gateway/_settlement/${noEffectId}`,
+      headers: { authorization: `Bearer ${boundedToken.plaintext}` } });
+    assert.equal(noEffectExhaustedProbe.statusCode, 200);
+    assert.deepEqual(noEffectExhaustedProbe.json(), { status: "not_started", reason: "recovery_budget_exhausted" });
+    // observational_memory must not be affected by main's exhausted gateway_model_retries.
+    const { PI_EXTENSION_REGISTRY } = await import("@deepsonar/shared-types");
+    const { freezePiExtensions } = await import("./pi-extensions.js");
+    const [baseOmExtension] = freezePiExtensions(
+      ["pi-observational-memory"],
+      "pi",
+      "deepsonar-base",
+      { provider: "openai", model: "main-model", thinking: "low" },
+      PI_EXTENSION_REGISTRY["pi-observational-memory"].min_runtime_image_version,
+    );
+    if (!baseOmExtension?.observational_memory) throw new Error("OM extension fixture missing");
+    const omSnapshot = {
+      ...snapshot,
+      credential_provider: "openai",
+      runtime_knobs: { ...snapshot.runtime_knobs, job_token_max_requests: 4, gateway_model_retries: 0 },
+      pi_extensions: [{
+        ...baseOmExtension,
+        observational_memory: {
+          ...baseOmExtension.observational_memory,
+          source_provider: "openai",
+          request_budget: { total_requests: 4, main_requests: 2, background_requests: 2 },
+          background_limits: { max_requests: 2, max_tokens: 20 },
+        },
+      }],
+    };
+    const omJob = await createJob(omSnapshot);
+    const omMainToken = await gateway.mintJobToken({ jobId: omJob.id, projectId, credentialId, workload: "main", maxRequests: 2, ttlSec: 3600 });
+    const omMainNoEffectId = randomUUID();
+    await persistNoEffectReceipt(sql, { jobId: omJob.id, attemptId: omJob.attemptId,
+      tokenId: String(omMainToken.id), workload: "main", requestId: omMainNoEffectId, reason: "gateway_transient" });
+    const omMainProbe = await app.inject({ method: "GET", url: `/gateway/_settlement/${omMainNoEffectId}`,
+      headers: { authorization: `Bearer ${omMainToken.plaintext}` } });
+    assert.equal(omMainProbe.statusCode, 200);
+    assert.deepEqual(omMainProbe.json(), { status: "not_started", reason: "recovery_budget_exhausted" });
+    const omToken = await gateway.mintJobToken({ jobId: omJob.id, projectId, credentialId, workload: "observational_memory", maxRequests: 2, ttlSec: 3600 });
+    const omNoEffectId = randomUUID();
+    await persistNoEffectReceipt(sql, { jobId: omJob.id, attemptId: omJob.attemptId,
+      tokenId: String(omToken.id), workload: "observational_memory", requestId: omNoEffectId, reason: "gateway_transient" });
+    const omProbe = await app.inject({ method: "GET", url: `/gateway/_settlement/${omNoEffectId}`,
+      headers: { authorization: `Bearer ${omToken.plaintext}` } });
+    assert.equal(omProbe.statusCode, 200);
+    assert.deepEqual(omProbe.json(), { status: "not_started", reason: "gateway_transient" });
     const history = await readEffects(boundedJob.id);
-    assert.equal(history.filter(e => e.intent_json.gateway_retry_of).length, knobs.GATEWAY_MODEL_RECOVERY_LIMIT);
+    assert.equal(history.filter(e => e.intent_json.gateway_retry_of).length, 2);
     const nextToken = await issue(boundedJob.id);
     const limit = await send(nextToken.plaintext, randomUUID(), exhausted.ids.at(-1));
     assert.equal(limit.statusCode, 403); assert.equal(limit.json().error.type, "gateway_recovery_budget_exhausted");
+    assert.match(String(limit.json().error.message ?? ""), /2\/2/);
     assert.equal((await readEffects(boundedJob.id)).length, 3, "token generation/key changes cannot reset the Job-wide recovery cap");
 
     await sql.begin(async tx => {
@@ -165,6 +233,7 @@ test("Job-scoped model recovery uses durable no-start proof without replaying th
     const restartedToken = await issue(boundedJob.id);
     const restarted = await send(restartedToken.plaintext, randomUUID(), exhausted.ids.at(-1));
     assert.equal(restarted.statusCode, 403); assert.equal(restarted.json().error.type, "gateway_recovery_budget_exhausted");
+    assert.match(String(restarted.json().error.message ?? ""), /2\/2/);
     assert.equal((await readEffects(boundedJob.id)).length, 3, "a new owner/Attempt cannot reset spent recovery allowance");
 
     for (const refusal of ["cancel", "lease", "deadline", "history", "missing_grant"]) {
@@ -184,6 +253,15 @@ test("Job-scoped model recovery uses durable no-start proof without replaying th
         WHERE job_id=${deniedJob.id}`;
       const rejected = await send(deniedToken.plaintext, randomUUID(), originalId);
       assert.equal(rejected.statusCode, 403, `${refusal}: ${rejected.body}`);
+      if (refusal === "missing_grant") {
+        assert.equal(rejected.json().error.type, "gateway_recovery_budget_missing");
+        assert.equal(knobs.resolveSandboxModelRetryMaxAttempts(undefined), "1");
+        const legacyProbe = await app.inject({ method: "GET", url: `/gateway/_settlement/${originalId}`,
+          headers: { authorization: `Bearer ${deniedToken.plaintext}` } });
+        assert.deepEqual(legacyProbe.json(), { status: "not_started", reason: "recovery_budget_exhausted" });
+      }
+      if (refusal === "history") assert.equal(rejected.json().error.type, "gateway_recovery_history_unproven");
+      if (["cancel", "lease", "deadline"].includes(refusal)) assert.equal(rejected.json().error.type, "gateway_recovery_owner_inactive");
       assert.equal((await readEffects(deniedJob.id)).length, 1, "refusal creates no new effect");
       const [remaining] = await sql`SELECT used_requests FROM job_tokens WHERE id=${deniedToken.id}`;
       assert.equal(remaining!.used_requests, 1, "refusal neither charges nor refunds an admission");

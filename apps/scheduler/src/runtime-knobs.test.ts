@@ -192,15 +192,78 @@ test("shellCommandTimeoutSec follows job > role > project > platform > env, tigh
   );
 });
 
-test("frozen snapshot knobs round-trip and reject partial blobs", () => {
+test("frozen snapshot knobs round-trip and reject partial blobs", async () => {
+  const {
+    GATEWAY_MODEL_RECOVERY_LIMIT,
+    resolveDefaultGatewayModelRetries,
+    resolveSandboxModelRetryMaxAttempts,
+  } = await import("./runtime-knobs.js");
+  const {
+    gatewayRecoveryDenialMessage,
+    resolveGatewayTransientSettlement,
+  } = await import("./gateway-recovery-admission.js");
+
+  assert.equal(GATEWAY_MODEL_RECOVERY_LIMIT, 99);
   const frozen = freezeRuntimeKnobs(resolveRuntimeKnobs({ jobType: "audit", env, role: { stallSec: 600 } }));
-  assert.equal(frozen.gateway_model_retries, 2);
+  assert.equal(frozen.gateway_model_retries, 29);
   assert.deepEqual(frozenRuntimeKnobsFromSnapshot({ runtime_knobs: frozen }), frozen);
   const { gateway_model_retries: _grant, ...historical } = frozen;
   assert.equal(frozenRuntimeKnobsFromSnapshot({ runtime_knobs: historical })?.gateway_model_retries, undefined,
     "immutable history does not acquire the new recovery grant by parsing");
-  assert.equal(frozenRuntimeKnobsFromSnapshot({ runtime_knobs: { ...frozen, gateway_model_retries: 3 } }), null);
+  for (const invalidRetries of [GATEWAY_MODEL_RECOVERY_LIMIT + 1, -1, 1.5, "10"]) {
+    assert.equal(frozenRuntimeKnobsFromSnapshot({ runtime_knobs: { ...frozen, gateway_model_retries: invalidRetries } }), null);
+    assert.deepEqual(
+      missingFrozenKnobFields({ runtime_knobs: { ...frozen, gateway_model_retries: invalidRetries } }),
+      ["agent_snapshot_json.runtime_knobs.gateway_model_retries"],
+    );
+  }
   assert.equal(frozenRuntimeKnobsFromSnapshot({ runtime_knobs: { stall_sec: 900 } }), null);
+
+  // Aligns with packages/runtime-sandbox/src/model-retry-policy.ts (0..100, default 30 -> 29 retries).
+  assert.equal(resolveDefaultGatewayModelRetries(undefined), 29);
+  assert.equal(resolveDefaultGatewayModelRetries(""), 29);
+  assert.equal(resolveDefaultGatewayModelRetries("   "), 29);
+  assert.equal(resolveDefaultGatewayModelRetries("30"), 29);
+  assert.equal(resolveDefaultGatewayModelRetries("0"), 0);
+  assert.equal(resolveDefaultGatewayModelRetries("1"), 0);
+  assert.equal(resolveDefaultGatewayModelRetries(" 7 "), 6);
+  assert.equal(resolveDefaultGatewayModelRetries("100"), 99);
+  for (const badEnv of ["-1", "1.5", "abc", "101", "1e9"]) {
+    assert.equal(resolveDefaultGatewayModelRetries(badEnv), 29, `badEnv=${JSON.stringify(badEnv)}`);
+  }
+
+  assert.equal(resolveSandboxModelRetryMaxAttempts(29), "30");
+  assert.equal(resolveSandboxModelRetryMaxAttempts(0), "1");
+  assert.equal(resolveSandboxModelRetryMaxAttempts(99), "100");
+  for (const missingOrBad of [undefined, null, -1, 100, 1.5, "30"]) {
+    assert.equal(resolveSandboxModelRetryMaxAttempts(missingOrBad), "1");
+  }
+
+  // All 7 recovery denial messages must be distinct, clear, and include spent/limit on exhaustion.
+  const codes = [
+    "gateway_recovery_budget_missing",
+    "gateway_recovery_owner_inactive",
+    "gateway_recovery_history_unproven",
+    "gateway_recovery_budget_exhausted",
+    "gateway_recovery_already_consumed",
+    "gateway_recovery_effect_unresolved",
+    "gateway_recovery_no_start_unproven",
+  ] as const;
+  const messages = codes.map((code) => gatewayRecoveryDenialMessage(code, { spent: 2, limit: 2 }));
+  assert.equal(new Set(messages).size, codes.length);
+  assert.match(gatewayRecoveryDenialMessage("gateway_recovery_budget_exhausted", { spent: 29, limit: 29 }), /29\/29/);
+
+  // observational_memory never gets downgraded by main's gateway_model_retries exhaustion or missing grant.
+  const fakeDb = (() => { throw new Error("unexpected db query"); }) as never;
+  assert.deepEqual(
+    await resolveGatewayTransientSettlement(fakeDb, "job-1", "observational_memory", { runtime_knobs: {} }),
+    { status: "not_started", reason: "gateway_transient" },
+  );
+  assert.deepEqual(
+    await resolveGatewayTransientSettlement(fakeDb, "job-1", "main", { runtime_knobs: {} }),
+    { status: "not_started", reason: "recovery_budget_exhausted" },
+  );
+
   assert.deepEqual(missingFrozenKnobFields({ runtime_knobs: frozen }), []);
   assert.deepEqual(missingFrozenKnobFields({}), ["agent_snapshot_json.runtime_knobs"]);
   assert.deepEqual(missingFrozenKnobFields(null), ["agent_snapshot_json"]);
