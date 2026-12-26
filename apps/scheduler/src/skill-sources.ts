@@ -95,20 +95,24 @@ export interface AvailableSkill {
   commit_sha: string | null;
 }
 
+function toAvailableSkill(source: SkillSourceCatalogView, module: SourceModule): AvailableSkill {
+  return {
+    selector: `${source.id}:${module.id}`,
+    source_id: source.id,
+    module_id: module.id,
+    plugin: module.plugin,
+    name: module.name,
+    description: module.description,
+    content_hash: contentHashOf([module]),
+    commit_sha: source.last_commit_sha ?? null,
+  };
+}
+
 export function availableSkillEntries(sources: readonly SkillSourceCatalogView[]): AvailableSkill[] {
   return sources
     .flatMap((source) => source.catalog
       .filter((module) => module.kind === "skill")
-      .map((module) => ({
-        selector: `${source.id}:${module.id}`,
-        source_id: source.id,
-        module_id: module.id,
-        plugin: module.plugin,
-        name: module.name,
-        description: module.description,
-        content_hash: contentHashOf([module]),
-        commit_sha: source.last_commit_sha ?? null,
-      })))
+      .map((module) => toAvailableSkill(source, module)))
     .sort((left, right) => left.selector.localeCompare(right.selector));
 }
 
@@ -193,8 +197,113 @@ export function listAvailableSkillsFromCatalog(
   };
 }
 
+const MAX_DECLARED_SKILL_REQUIRES = 16;
+const MAX_SKILL_REQUIRE_REF_LENGTH = 160;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+function sanitizeSkillRequireRef(raw: string): string | null {
+  let value = raw.trim();
+  if ((value.startsWith("\"") && value.endsWith("\"")) || (value.startsWith("'") && value.endsWith("'"))) {
+    value = value.slice(1, -1).trim();
+  }
+  if (!value || value.length > MAX_SKILL_REQUIRE_REF_LENGTH) return null;
+  if (CONTROL_CHAR_RE.test(value) || value.includes("..") || value.includes(":")) return null;
+  return value;
+}
+
+/**
+ * 解析 `SKILL.md` frontmatter 中的可选同源依赖声明（`requires` / `depends_on`）。
+ * 支持 YAML 行内数组、YAML 多行列表、单值与逗号分隔写法；禁止跨源 selector（含 `:`）与路径穿越（`..`）。
+ */
+export function parseSkillFrontmatterRequires(skillMarkdown: string): string[] {
+  const m = skillMarkdown.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (!m) return [];
+  const lines = m[1].split(/\r?\n/);
+  const refs: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string): void => {
+    if (refs.length >= MAX_DECLARED_SKILL_REQUIRES) return;
+    const cleaned = sanitizeSkillRequireRef(raw);
+    if (!cleaned || seen.has(cleaned)) return;
+    seen.add(cleaned);
+    refs.push(cleaned);
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const kv = lines[i].match(/^(requires|depends_on)\s*:\s*(.*)$/);
+    if (!kv) continue;
+    const rest = kv[2].trim();
+    if (!rest) {
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const line = lines[j];
+        if (!line.trim()) continue;
+        const item = line.match(/^\s*-\s+(.+)$/);
+        if (!item) {
+          i = j - 1;
+          break;
+        }
+        push(item[1]);
+        i = j;
+      }
+      continue;
+    }
+    const inner = rest.startsWith("[") && rest.endsWith("]") ? rest.slice(1, -1) : rest;
+    for (const part of inner.split(",")) push(part);
+  }
+  return refs;
+}
+
+/**
+ * 仅在同一个冻结 `SkillSourceCatalogView` 内解析 `SKILL.md` 声明的可选前置 Skill。
+ * 未命中、非 `skill` 模块、自引用与跨源声明一律静默忽略（fail closed），不自动拉取正文。
+ */
+export function resolveSameSourceSkillDependencies(
+  source: SkillSourceCatalogView,
+  module: SourceModule,
+): AvailableSkill[] {
+  const skillMarkdown = module.files["SKILL.md"];
+  if (typeof skillMarkdown !== "string") return [];
+  const refs = parseSkillFrontmatterRequires(skillMarkdown);
+  if (refs.length === 0) return [];
+
+  const candidates = source.catalog.filter((item) => item.kind === "skill" && item.id !== module.id);
+  const resolved: AvailableSkill[] = [];
+  const seenSelectors = new Set<string>();
+  const addMatches = (matches: SourceModule[]): void => {
+    const ordered = matches.length > 1
+      ? [...matches].sort((left, right) => `${source.id}:${left.id}`.localeCompare(`${source.id}:${right.id}`))
+      : matches;
+    for (const match of ordered) {
+      if (resolved.length >= MAX_DECLARED_SKILL_REQUIRES) return;
+      const selector = `${source.id}:${match.id}`;
+      if (seenSelectors.has(selector)) continue;
+      seenSelectors.add(selector);
+      resolved.push(toAvailableSkill(source, match));
+    }
+  };
+
+  for (const ref of refs) {
+    if (resolved.length >= MAX_DECLARED_SKILL_REQUIRES) break;
+    const byId = candidates.filter((item) => item.id === ref);
+    if (byId.length > 0) {
+      addMatches(byId);
+      continue;
+    }
+    const byName = candidates.filter((item) => item.name === ref);
+    if (byName.length > 0) {
+      addMatches(byName);
+      continue;
+    }
+    const byPlugin = candidates.filter((item) => item.plugin === ref);
+    if (byPlugin.length > 0) {
+      addMatches(byPlugin);
+    }
+  }
+  return resolved;
+}
+
 export type PullSkillResult =
-  | { ok: true; skill: AvailableSkill & { files: Record<string, string> } }
+  | { ok: true; skill: AvailableSkill & { files: Record<string, string> }; required_skills?: AvailableSkill[] }
   | { ok: false; error_code: "SKILL_NOT_FOUND" | "SKILL_SELECTOR_INVALID" | "SKILL_HASH_MISMATCH"; message: string };
 
 export function pullSkillFromCatalog(
@@ -220,6 +329,7 @@ export function pullSkillFromCatalog(
   if (contentHash.toLowerCase() !== expectedContentHash.toLowerCase()) {
     return { ok: false, error_code: "SKILL_HASH_MISMATCH", message: "Skill 内容已变化，请重新搜索后再拉取。" };
   }
+  const requiredSkills = resolveSameSourceSkillDependencies(source, module);
   return {
     ok: true,
     skill: {
@@ -233,6 +343,7 @@ export function pullSkillFromCatalog(
       commit_sha: source.last_commit_sha ?? null,
       files: module.files,
     },
+    ...(requiredSkills.length > 0 ? { required_skills: requiredSkills } : {}),
   };
 }
 

@@ -18,7 +18,7 @@ const DISCOVERY_BODY = `# 按需发现与使用知识
 记录 select/reject/none 与理由；select/reject 同时提交 selector/expected_content_hash。
 宿主重新检查当前权限和条件，记录的是选择声明，不是拉取、执行或效果证明。
 选择后仍需 pull_skill；撤权/预算变化时重新发现，不从旧建议恢复权限。
-阅读返回的 SKILL.md 与必要的 references，按需组合，保存 usage_ref（已授权 record_knowledge_feedback 时返回体含非阻塞 feedback_hint）。结果只属于当前
+阅读返回的 SKILL.md 与必要的 references，按需组合，保存 usage_ref（已授权 record_knowledge_feedback 时返回体含非阻塞 feedback_hint）。若 pull_skill 返回 required_skills，核对各条目 description 后按需用其 selector 和 content_hash 继续 pull_skill 拉取（平台不自动拉取）。提交或定级安全 Finding 前，先核对目录是否存在适用当前目标域的漏洞定义、准入门禁或定级规范类 Skill，确认适用则拉取对齐后再评定。结果只属于当前
 Job；不能复制给其他项目、猜测 selector、读取来源项目的 Memory/Evidence，或要求新权限。
 
 项目 Skill 默认私有。跨项目内容必须由来源项目管理者明确授权精确版本；

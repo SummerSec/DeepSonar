@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   contentHashOf,
   listAvailableSkillsFromCatalog,
+  parseSkillFrontmatterRequires,
   pullSkillFromCatalog,
   type SkillSourceCatalogView,
 } from "./skill-sources.js";
@@ -74,4 +75,106 @@ test("#1873 listAvailableSkillsFromCatalog supports multi-word CJK+English searc
   assert.equal(multi.skills.some((item) => item.name === "disk-cleanup"), false);
   const exact = listAvailableSkillsFromCatalog(richSources, { query: "web-ssrf" });
   assert.equal(exact.skills[0]?.name, "web-ssrf");
+});
+
+test("parseSkillFrontmatterRequires parses inline arrays, YAML lists, depends_on, and sanitizes unsafe refs", () => {
+  assert.deepEqual(
+    parseSkillFrontmatterRequires("---\nname: a\nrequires: [defs, \"scoring\", 'defs']\n---\n# body"),
+    ["defs", "scoring"],
+  );
+  assert.deepEqual(
+    parseSkillFrontmatterRequires("---\r\nname: a\r\ndepends_on:\r\n  - core/defs\r\n  - scoring\r\ndescription: x\r\n---\r\n"),
+    ["core/defs", "scoring"],
+  );
+  assert.deepEqual(
+    parseSkillFrontmatterRequires("---\nname: a\nrequires: defs, other-uuid:cross-src, ../escape, bad\u0000ref, valid-ref\n---\n"),
+    ["defs", "valid-ref"],
+  );
+  assert.deepEqual(parseSkillFrontmatterRequires("# no frontmatter\nrequires: [defs]"), []);
+});
+
+test("pull_skill returns bounded same-source required_skills without cross-source leakage or hash changes", () => {
+  const otherSourceId = "22222222-2222-4222-8222-222222222222";
+  const defsSkill = {
+    id: "domain/defs",
+    kind: "skill" as const,
+    plugin: "defs-plugin",
+    name: "domain-defs",
+    description: "Domain definitions and severity gates",
+    files: { "SKILL.md": "---\nname: domain-defs\n---\n# defs\n" },
+  };
+  const scoringSkill = {
+    id: "domain/scoring",
+    kind: "skill" as const,
+    plugin: "scoring-plugin",
+    name: "scoring",
+    description: "Scoring matrix",
+    files: { "SKILL.md": "---\nname: scoring\n---\n# scoring\n" },
+  };
+  const entrySkill = {
+    id: "web/check",
+    kind: "skill" as const,
+    plugin: "web",
+    name: "web-check",
+    description: "Web audit checklist",
+    files: {
+      "SKILL.md": [
+        "---",
+        "name: web-check",
+        "requires:",
+        "  - domain/defs",
+        "  - scoring",
+        "  - defs-plugin",
+        "  - web/check",
+        "  - whitebox/command",
+        "  - missing-ref",
+        `  - ${otherSourceId}:foreign/secret`,
+        "---",
+        "# web-check",
+      ].join("\n"),
+    },
+  };
+  const foreignOnlySkill = {
+    id: "foreign/only",
+    kind: "skill" as const,
+    plugin: "foreign",
+    name: "missing-ref",
+    description: "Must never leak across sources",
+    files: { "SKILL.md": "---\nname: missing-ref\n---\n# secret\n" },
+  };
+  const multiSources: SkillSourceCatalogView[] = [
+    {
+      id: sourceId,
+      last_commit_sha: "abc123",
+      catalog: [
+        entrySkill,
+        defsSkill,
+        scoringSkill,
+        { ...defsSkill, id: "whitebox/command", kind: "command", name: "command", files: { "command.md": "run" } },
+      ],
+    },
+    {
+      id: otherSourceId,
+      last_commit_sha: "def456",
+      catalog: [foreignOnlySkill],
+    },
+  ];
+  const hash = contentHashOf([entrySkill]);
+  const pulled = pullSkillFromCatalog(multiSources, `${sourceId}:web/check`, hash);
+  assert.equal(pulled.ok, true);
+  if (pulled.ok) {
+    assert.equal(pulled.skill.content_hash, hash);
+    assert.deepEqual(
+      pulled.required_skills?.map((item) => ({ selector: item.selector, content_hash: item.content_hash })),
+      [
+        { selector: `${sourceId}:domain/defs`, content_hash: contentHashOf([defsSkill]) },
+        { selector: `${sourceId}:domain/scoring`, content_hash: contentHashOf([scoringSkill]) },
+      ],
+    );
+  }
+  const noDeps = pullSkillFromCatalog(multiSources, `${sourceId}:domain/defs`, contentHashOf([defsSkill]));
+  assert.equal(noDeps.ok, true);
+  if (noDeps.ok) {
+    assert.equal("required_skills" in noDeps, false);
+  }
 });
