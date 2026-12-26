@@ -11,8 +11,7 @@ import { analysisCompleteGateExpected, type AnalysisGateEffectReconciliation } f
 import { readCanvasEffectCloseSummary } from "../hub-orchestration/close-gate.js";
 import { allowedVerifyTriggerFindingIds } from "../hub-orchestration/waiting-evidence-batch.js";
 import { createHash } from "node:crypto";
-import { assertNormalizedFindingCandidateGate, type SkillDiscoveryReferenceHint } from "../../finding-impact.js";
-import { countFrozenJobSkillCatalog, type FrozenJobSkillCatalog } from "../../job-skill-catalog.js";
+import { assertNormalizedFindingCandidateGate, resolveOptionalSkillDiscoveryHint } from "../../finding-impact.js";
 import { findingSourceDigest } from "../artifacts/model.js";
 import { admitTaskOutcomeCandidate } from "../../task-outcome-admission.js";
 import {
@@ -317,29 +316,6 @@ async function markJobWaitingHuman(tx: EventIngestionTransaction, jobId: string)
   await tx`
     UPDATE canvas_nodes SET status = 'waiting_human', updated_at = now()
     WHERE job_id = ${jobId} AND node_type IN ('job', 'intent', 'report')`;
-}
-
-const SKILL_DISCOVERY_TOOL_ORDER = ["search_skills", "list_available_skills", "pull_skill"] as const;
-
-function resolveOptionalSkillDiscoveryHint(job: Record<string, unknown>): SkillDiscoveryReferenceHint | undefined {
-  const snapshot = job.agent_snapshot_json;
-  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return undefined;
-  const record = snapshot as {
-    platform_tools?: unknown;
-    job_skill_catalog?: FrozenJobSkillCatalog | null;
-  };
-  if (!Array.isArray(record.platform_tools)) return undefined;
-  const allowed = new Set(record.platform_tools.filter((tool): tool is string => typeof tool === "string"));
-  const tools = SKILL_DISCOVERY_TOOL_ORDER.filter((tool) => allowed.has(tool));
-  if (tools.length === 0) return undefined;
-  const projectId = typeof job.project_id === "string" ? job.project_id : "";
-  const counts = countFrozenJobSkillCatalog(record.job_skill_catalog, projectId);
-  if (counts.sourceCount <= 0 || counts.moduleCount <= 0) return undefined;
-  return {
-    source_count: counts.sourceCount,
-    module_count: counts.moduleCount,
-    tools,
-  };
 }
 
 export function createEventIngestionSideEffectApplication(

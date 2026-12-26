@@ -9,6 +9,7 @@
 import type { FindingImpact as SharedFindingImpact } from "@deepsonar/shared-types";
 import { CONTROL_INPUT_ERROR_CODES, ControlInputError } from "./control-input.js";
 import { validateDeterministicPocSpec } from "./deterministic-poc-verifier.js";
+import { countFrozenJobSkillCatalog, type FrozenJobSkillCatalog } from "./job-skill-catalog.js";
 import { profileRequiresEvidencePair, textField } from "./verify-fact-gate.js";
 
 export type FindingImpact = SharedFindingImpact;
@@ -27,6 +28,31 @@ export type SkillDiscoveryReferenceHint = {
   module_count: number;
   tools: readonly string[];
 };
+
+const SKILL_DISCOVERY_TOOL_ORDER = ["search_skills", "list_available_skills", "pull_skill"] as const;
+
+export function resolveOptionalSkillDiscoveryHint(
+  job: Record<string, unknown>,
+): SkillDiscoveryReferenceHint | undefined {
+  const snapshot = job.agent_snapshot_json;
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return undefined;
+  const record = snapshot as {
+    platform_tools?: unknown;
+    job_skill_catalog?: FrozenJobSkillCatalog | null;
+  };
+  if (!Array.isArray(record.platform_tools)) return undefined;
+  const allowed = new Set(record.platform_tools.filter((tool): tool is string => typeof tool === "string"));
+  const tools = SKILL_DISCOVERY_TOOL_ORDER.filter((tool) => allowed.has(tool));
+  if (tools.length === 0) return undefined;
+  const projectId = typeof job.project_id === "string" ? job.project_id : "";
+  const counts = countFrozenJobSkillCatalog(record.job_skill_catalog, projectId);
+  if (counts.sourceCount <= 0 || counts.moduleCount <= 0) return undefined;
+  return {
+    source_count: counts.sourceCount,
+    module_count: counts.moduleCount,
+    tools,
+  };
+}
 
 export type FindingEvidenceAdmissionInput = {
   profile: string;
