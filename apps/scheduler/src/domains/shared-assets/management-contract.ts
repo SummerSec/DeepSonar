@@ -99,8 +99,8 @@ export const assetPolicyResponses = {
     type: "object", required: ["project_id", "platform_enabled", "revision"],
     properties: {
       project_id: { type: "string", format: "uuid" }, platform_enabled: { type: "boolean" },
-      retention_enabled: { type: "boolean", description: "默认 false；显式开启后才参与自动归档未使用的项目共享资产。" },
-      retention_days: { type: "integer", minimum: 1, maximum: 3650, nullable: true },
+      retention_enabled: { type: "boolean", description: "默认 true；开启后自动归档超过保留天数且未使用的项目共享资产，项目可显式关闭。" },
+      retention_days: { type: "integer", minimum: 1, maximum: 3650, nullable: true, description: "默认 90 天。" },
       retention_action: { type: "string", enum: sharedAssetRetentionActions },
       revision: { type: "integer", minimum: 0, description: "未设置时为 0，首次保存后为 1，每次保存递增。" },
       updated_by: { type: "string", nullable: true }, updated_at: { type: "string", format: "date-time" },

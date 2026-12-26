@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 103);
+INSERT INTO schema_meta (id, version) VALUES ('global', 104);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1098,6 +1098,7 @@ CREATE TABLE shared_assets (
   current_version integer NOT NULL DEFAULT 1,
   created_at timestamptz NOT NULL DEFAULT now(),
   archived_at timestamptz,
+  restored_at timestamptz,
   CONSTRAINT shared_assets_scope_check CHECK (scope_type IN ('platform','project','finding')),
   CONSTRAINT shared_assets_origin_check CHECK (origin IN ('human','agent','system')),
   CONSTRAINT shared_assets_status_check CHECK (status IN ('active','archived','quarantined')),
@@ -1235,9 +1236,9 @@ CREATE TRIGGER shared_asset_agent_publish_guard_trigger
 CREATE TABLE shared_asset_project_policies (
   project_id uuid PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
   platform_enabled boolean NOT NULL DEFAULT false,
-  -- 共享资产保留与过期自动归档策略（#1807）：默认关闭，仅由项目管理员显式开启并指定保留天数，且默认仅可恢复归档。
-  retention_enabled boolean NOT NULL DEFAULT false,
-  retention_days integer CHECK (retention_days IS NULL OR (retention_days >= 1 AND retention_days <= 3650)),
+  -- 共享资产保留与过期自动归档策略（#1807）：默认开启 90 天可恢复归档，项目管理员可调整保留天数或显式关闭。
+  retention_enabled boolean NOT NULL DEFAULT true,
+  retention_days integer DEFAULT 90 CHECK (retention_days IS NULL OR (retention_days >= 1 AND retention_days <= 3650)),
   retention_action text NOT NULL DEFAULT 'archive' CHECK (retention_action IN ('archive')),
   revision bigint NOT NULL DEFAULT 1,
   updated_by text,

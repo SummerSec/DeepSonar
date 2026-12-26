@@ -17,6 +17,11 @@ import { warnSwallowedError } from "../../safe-error-log.js";
 const DAY_MS = 86_400_000;
 const RETENTION_SWEEP_BATCH_LIMIT = 100;
 
+/** 项目共享资产保留与自动归档默认开关（未写入策略行时默认开启）。 */
+export const DEFAULT_SHARED_ASSET_RETENTION_ENABLED = true;
+/** 项目共享资产默认保留天数（90 天无使用记录后可恢复归档）。 */
+export const DEFAULT_SHARED_ASSET_RETENTION_DAYS = 90;
+
 /** 与 database/schema.sql jobs.status 保持一致的 5 种活跃作业状态（被任一活跃作业引用时禁止归档）。 */
 export const ACTIVE_JOB_STATUSES_FOR_RETENTION = [
   "pending",
@@ -131,6 +136,7 @@ export function evaluateSharedAssetRetention(input: {
     retention_action?: SharedAssetRetentionAction;
   };
   latestVersionCreatedAt: Date;
+  restoredAt?: Date | null;
   now?: Date;
   assetFacts: {
     deliveredCount: number;
@@ -169,18 +175,24 @@ export function evaluateSharedAssetRetention(input: {
   if (enabled && retentionDays && retentionDays >= 1) {
     const retentionMs = retentionDays * DAY_MS;
     const latestDeadline = new Date(input.latestVersionCreatedAt.getTime() + retentionMs);
+    const restoredDeadline = input.restoredAt
+      ? new Date(input.restoredAt.getTime() + retentionMs)
+      : null;
     const accessDeadline = input.assetFacts.lastOkAccessAt
       ? new Date(input.assetFacts.lastOkAccessAt.getTime() + retentionMs)
       : null;
-    if (now.getTime() < latestDeadline.getTime()) {
+    const windowDeadline = restoredDeadline && restoredDeadline.getTime() > latestDeadline.getTime()
+      ? restoredDeadline
+      : latestDeadline;
+    if (now.getTime() < windowDeadline.getTime()) {
       holds.push("within_retention_window");
     } else if (accessDeadline && now.getTime() < accessDeadline.getTime()) {
       holds.push("recent_access_observed");
     }
     if (!hasPermanentHold) {
-      const effectiveDeadline = accessDeadline && accessDeadline.getTime() > latestDeadline.getTime()
+      const effectiveDeadline = accessDeadline && accessDeadline.getTime() > windowDeadline.getTime()
         ? accessDeadline
-        : latestDeadline;
+        : windowDeadline;
       expiresAt = effectiveDeadline.toISOString();
     }
   }
@@ -373,6 +385,7 @@ function summarizeAssetVersions(
     scopeType: "platform" | "project" | "finding";
     status: "active" | "archived" | "quarantined";
     policy: { retention_enabled: boolean; retention_days: number | null; retention_action: SharedAssetRetentionAction };
+    restoredAt?: Date | null;
     now?: Date;
   },
 ): {
@@ -430,6 +443,7 @@ function summarizeAssetVersions(
     status: meta.status,
     policy: meta.policy,
     latestVersionCreatedAt,
+    restoredAt: meta.restoredAt ?? null,
     now: meta.now,
     assetFacts: {
       deliveredCount,
@@ -456,8 +470,8 @@ export async function readSharedAssetProjectPolicy(
     return {
       project_id: projectId,
       platform_enabled: false,
-      retention_enabled: false,
-      retention_days: null,
+      retention_enabled: DEFAULT_SHARED_ASSET_RETENTION_ENABLED,
+      retention_days: DEFAULT_SHARED_ASSET_RETENTION_DAYS,
       retention_action: "archive",
       revision: 0,
     };
@@ -481,6 +495,7 @@ export async function loadSharedAssetUsageProjections(
     scope_type: "platform" | "project" | "finding";
     project_id: string | null;
     status: "active" | "archived" | "quarantined";
+    restored_at?: Date | string | null;
   }>,
   now?: Date,
 ): Promise<Map<string, {
@@ -525,16 +540,25 @@ export async function loadSharedAssetUsageProjections(
   }
 
   for (const item of items) {
-    const policy = (item.project_id ? policies.get(item.project_id) : undefined) ?? {
-      retention_enabled: false,
-      retention_days: null,
-      retention_action: "archive" as const,
-    };
+    const policy = (item.scope_type === "project" && item.project_id ? policies.get(item.project_id) : undefined) ?? (
+      item.scope_type === "project"
+        ? {
+            retention_enabled: DEFAULT_SHARED_ASSET_RETENTION_ENABLED,
+            retention_days: DEFAULT_SHARED_ASSET_RETENTION_DAYS,
+            retention_action: "archive" as const,
+          }
+        : {
+            retention_enabled: false,
+            retention_days: null,
+            retention_action: "archive" as const,
+          }
+    );
     const versions = byAsset.get(item.id) ?? [];
     const summary = summarizeAssetVersions(versions, {
       scopeType: item.scope_type,
       status: item.status,
       policy,
+      restoredAt: toDate(item.restored_at),
       now,
     });
     result.set(item.id, {
@@ -548,7 +572,7 @@ export async function loadSharedAssetUsageProjections(
 
 /**
  * 项目级共享资产保留期巡检/归档。
- * 默认 dryRun=true；仅当项目显式开启 retention_enabled 且干跑关闭时，才在资产行锁内二次核验全部保留条件后归档（可恢复，不物理删，不改冻结报告引用）。
+ * 默认 dryRun=true；当项目默认开启或显式开启 retention_enabled 且干跑关闭时，才在资产行锁内二次核验全部保留条件后归档（可恢复，不物理删，不改冻结报告引用）。
  */
 export async function sweepProjectSharedAssetRetention(input: {
   projectId: string;
@@ -564,7 +588,7 @@ export async function sweepProjectSharedAssetRetention(input: {
   const policy = await readSharedAssetProjectPolicy(sql, input.projectId);
 
   const assets = await sql`
-    SELECT id, scope_type, project_id, logical_key, status, current_version
+    SELECT id, scope_type, project_id, logical_key, status, current_version, restored_at
       FROM shared_assets
      WHERE scope_type = 'project'
        AND project_id = ${input.projectId}
@@ -589,6 +613,7 @@ export async function sweepProjectSharedAssetRetention(input: {
       scopeType: "project",
       status: "active",
       policy,
+      restoredAt: toDate(asset.restored_at as Date | string | null),
       now,
     });
     if (!summary.retention.eligible) {
@@ -613,8 +638,16 @@ export async function sweepProjectSharedAssetRetention(input: {
     const batch = candidates.slice(0, limit);
     for (const candidate of batch) {
       const archived = await sql.begin(async (tx) => {
+        // 统一锁顺序：projects → shared_assets → shared_asset_project_policies，避免死锁；
+        // FOR SHARE 与 PATCH /policy 的 FOR NO KEY UPDATE 互斥，保证管理员关闭策略确认后不会再提交归档。
+        const [projectRow] = await tx`
+          SELECT id
+            FROM projects
+           WHERE id = ${input.projectId}
+           FOR SHARE`;
+        if (!projectRow) return false;
         const [locked] = await tx`
-          SELECT id, scope_type, project_id, logical_key, status, current_version
+          SELECT id, scope_type, project_id, logical_key, status, current_version, restored_at
             FROM shared_assets
            WHERE id = ${candidate.asset_id}
              AND scope_type = 'project'
@@ -628,6 +661,7 @@ export async function sweepProjectSharedAssetRetention(input: {
           scopeType: "project",
           status: "active",
           policy: freshPolicy,
+          restoredAt: toDate(locked.restored_at as Date | string | null),
           now,
         });
         if (!freshSummary.retention.eligible) return false;
@@ -676,7 +710,7 @@ export async function sweepProjectSharedAssetRetention(input: {
 
 /**
  * 后台按项目策略巡检共享资产保留期。
- * 仅扫描显式启用 retention_enabled=true 的项目；默认所有项目为关闭状态，不执行任何自动归档，
+ * 扫描未显式关闭的活跃项目（无策略行按默认开启 90 天处理，有策略行须 retention_enabled=true 且 retention_days 非空），
  * 且绝不在此巡检中执行物理 CAS Blob 删除（保护项目知识、技能目录与可恢复归档的共享对象）。
  */
 export async function runSharedAssetRetentionCleanupPass(options: {
@@ -684,12 +718,14 @@ export async function runSharedAssetRetentionCleanupPass(options: {
   now?: Date;
 } = {}): Promise<{ projectsScanned: number; archivedCount: number }> {
   const optedIn = await sql`
-    SELECT p.project_id
-      FROM shared_asset_project_policies p
-      JOIN projects pr ON pr.id = p.project_id
-     WHERE p.retention_enabled = true
-       AND p.retention_days IS NOT NULL
-       AND pr.status = 'active'`;
+    SELECT pr.id AS project_id
+      FROM projects pr
+      LEFT JOIN shared_asset_project_policies p ON p.project_id = pr.id
+     WHERE pr.status = 'active'
+       AND (
+         p.project_id IS NULL
+         OR (p.retention_enabled = true AND p.retention_days IS NOT NULL)
+       )`;
 
   let archivedCount = 0;
   for (const row of optedIn) {

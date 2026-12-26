@@ -431,6 +431,7 @@ export async function listSharedAssets(input: AssetListQuery & {
       scope_type: row.scope_type as SharedAssetScope,
       project_id: (row.project_id as string | null) ?? null,
       status: row.status as "active" | "archived" | "quarantined",
+      restored_at: (row.restored_at as Date | string | null) ?? null,
     })),
   );
   return {
