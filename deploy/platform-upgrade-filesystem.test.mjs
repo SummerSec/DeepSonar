@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm,readFile,symlink,mkdir} from 'node:fs/promises';
+import {mkdtemp,rm,readFile,readdir,symlink,mkdir} from 'node:fs/promises';
+import {createHash,randomBytes} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
-import {durablePrivateWrite,readPrivateJson,durableRename,assertDirectoryDurability,assertPrivateFile,ensurePrivateDirectory} from './platform-upgrade-filesystem.mjs';
+import {durablePrivateWrite,withPrivateWriteStream,WINDOWS_INLINE_WRITE_LIMIT,readPrivateJson,durableRename,assertDirectoryDurability,assertPrivateFile,ensurePrivateDirectory} from './platform-upgrade-filesystem.mjs';
 
 async function fixture(t){const directory=await mkdtemp(join(tmpdir(),'upgrade-private-fs-'));t.after(()=>rm(directory,{recursive:true,force:true,maxRetries:10,retryDelay:100}));return directory;}
 test('private durable JSON replacement and archival preserve contents and reject invalid JSON', {timeout:120000},async t=>{
@@ -52,4 +53,63 @@ test('native Windows unreadable existing journal is an error, never an absent jo
     assert.equal(allow.status,0);
   }
   assert.deepEqual(await readPrivateJson(file),{generation:'existing'});
+});
+
+test('withPrivateWriteStream writes multi-chunk private files atomically and aborts cleanly on failure', {timeout:120000}, async t => {
+  const directory = await fixture(t), file = join(directory, 'backup.dump.gz');
+  const firstChunk = randomBytes(512 * 1024);
+  const secondChunk = randomBytes(768 * 1024);
+  const expected = Buffer.concat([firstChunk, secondChunk]);
+  const expectedHash = createHash('sha256').update(expected).digest('hex');
+
+  const result = await withPrivateWriteStream(file, async sink => {
+    sink.write(firstChunk);
+    sink.write(secondChunk);
+    return {bytes: expected.length};
+  });
+  assert.deepEqual(result, {bytes: expected.length});
+  await assertPrivateFile(file);
+  const written = await readFile(file);
+  assert.equal(createHash('sha256').update(written).digest('hex'), expectedHash);
+
+  // Mid-stream error must leave the committed target intact and remove temporary staging files.
+  await assert.rejects(withPrivateWriteStream(file, async sink => {
+    sink.write(Buffer.from('partial-corrupt-replacement'));
+    throw new Error('simulated producer crash');
+  }), /simulated producer crash/);
+  await assertPrivateFile(file);
+  assert.equal(createHash('sha256').update(await readFile(file)).digest('hex'), expectedHash);
+  const entries = await readdir(directory);
+  assert.deepEqual(entries, ['backup.dump.gz']);
+});
+
+test('native Windows streaming private write enforces private DACL, rejects reparse ancestors, and bypasses Base64 for large buffers', {skip:process.platform!=='win32',timeout:120000}, async t => {
+  const directory = await fixture(t), file = join(directory, 'large-private.bin');
+  const largeBuffer = randomBytes(WINDOWS_INLINE_WRITE_LIMIT + 512 * 1024);
+  const expectedHash = createHash('sha256').update(largeBuffer).digest('hex');
+  await durablePrivateWrite(file, largeBuffer);
+  await assertPrivateFile(file);
+  assert.equal(createHash('sha256').update(await readFile(file)).digest('hex'), expectedHash);
+
+  const grant = spawnSync('icacls.exe', [file, '/grant', '*S-1-1-0:(R)'], {encoding:'utf8', windowsHide:true});
+  assert.equal(grant.status, 0);
+  await assert.rejects(assertPrivateFile(file));
+
+  const replacement = randomBytes(1024 * 1024);
+  const replacementHash = createHash('sha256').update(replacement).digest('hex');
+  await withPrivateWriteStream(file, async sink => {
+    sink.write(replacement.subarray(0, 256 * 1024));
+    sink.write(replacement.subarray(256 * 1024));
+  });
+  await assertPrivateFile(file);
+  assert.equal(createHash('sha256').update(await readFile(file)).digest('hex'), replacementHash);
+
+  const real = join(directory, 'real'), link = join(directory, 'linked');
+  await mkdir(real);
+  await durablePrivateWrite(join(real, 'keep.bin'), Buffer.from('original'));
+  await symlink(real, link, 'junction');
+  await assert.rejects(withPrivateWriteStream(join(link, 'keep.bin'), async sink => {
+    sink.write(Buffer.from('hijacked'));
+  }));
+  assert.equal(await readFile(join(real, 'keep.bin'), 'utf8'), 'original');
 });
