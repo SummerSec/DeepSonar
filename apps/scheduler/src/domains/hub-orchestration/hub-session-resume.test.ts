@@ -97,7 +97,7 @@ test("inspectHubResumeArchiveEligibility enforces Pi version, CLI match, and arc
   const ok = inspectHubResumeArchiveEligibility({
     sourceCli: "pi",
     targetCli: "pi",
-    targetAdapterVersion: "1.10.0",
+    targetAdapterVersion: "1.12.0",
     manifest: validManifest,
     sourceAttemptId: attemptId,
     sourceSessionId: sessionId,
@@ -118,7 +118,7 @@ test("inspectHubResumeArchiveEligibility enforces Pi version, CLI match, and arc
   const mismatch = inspectHubResumeArchiveEligibility({
     sourceCli: "dsh",
     targetCli: "pi",
-    targetAdapterVersion: "1.10.0",
+    targetAdapterVersion: "1.12.0",
     manifest: validManifest,
     sourceAttemptId: attemptId,
     sourceSessionId: sessionId,
@@ -223,7 +223,7 @@ test("prepareHubResumeContext imports clean Pi evidence session natively and deg
         return Promise.resolve([]);
       }) as never;
 
-    const piSnapshot = { agent_cli: "pi", agent_runtime: { adapter_version: "1.10.0" } };
+    const piSnapshot = { agent_cli: "pi", agent_runtime: { adapter_version: "1.12.0" } };
     const preview = await previewHubResumeForTarget(makeFakeDb(sourceHubId, "pi", null), {
       canvasId,
       sourceJobId: sourceHubId,
@@ -372,7 +372,7 @@ test("A-T3: auto Hub session reuse covers regular same-canvas rounds with canvas
       jobId: nextHubId,
       canvasId,
       payloadJson: { trigger: { kind: "graph_progress" } },
-      snapshot: { agent_cli: "pi", model: "claude-sonnet", agent_runtime: { adapter_version: "1.10.0" } },
+      snapshot: { agent_cli: "pi", model: "claude-sonnet", agent_runtime: { adapter_version: "1.12.0" } },
       currentCanvasRevision: "21",
       managedSecrets: [],
     });
@@ -389,7 +389,7 @@ test("A-T3: auto Hub session reuse covers regular same-canvas rounds with canvas
       jobId: nextHubId,
       canvasId,
       payloadJson: { trigger: { kind: "graph_progress" } },
-      snapshot: { agent_cli: "pi", model: "gpt-5", agent_runtime: { adapter_version: "1.10.0" } },
+      snapshot: { agent_cli: "pi", model: "gpt-5", agent_runtime: { adapter_version: "1.12.0" } },
       currentCanvasRevision: "21",
       managedSecrets: [],
     });
@@ -400,7 +400,7 @@ test("A-T3: auto Hub session reuse covers regular same-canvas rounds with canvas
       jobId: nextHubId,
       canvasId,
       payloadJson: { trigger: { kind: "user_task" } },
-      snapshot: { agent_cli: "pi", model: "claude-sonnet", agent_runtime: { adapter_version: "1.10.0" } },
+      snapshot: { agent_cli: "pi", model: "claude-sonnet", agent_runtime: { adapter_version: "1.12.0" } },
       currentCanvasRevision: "1",
       managedSecrets: [],
     });
@@ -586,7 +586,7 @@ test("Pi 1.10.0 真实会话含 CRLF/空行/reasoning/toolCall/敏感赋值与�
       jobId: hubR2,
       canvasId,
       payloadJson: { trigger: { kind: "verify_failed" } },
-      snapshot: { agent_cli: "pi", model: "claude-sonnet", agent_runtime: { adapter_version: "1.10.0" } },
+      snapshot: { agent_cli: "pi", model: "claude-sonnet", agent_runtime: { adapter_version: "1.12.0" } },
       currentCanvasRevision: "14",
       managedSecrets: [managedSecret],
     });
@@ -626,7 +626,7 @@ test("Pi 1.10.0 真实会话含 CRLF/空行/reasoning/toolCall/敏感赋值与�
       jobId: hubR3,
       canvasId,
       payloadJson: { trigger: { kind: "human_message", hub_mode: "auto" } },
-      snapshot: { agent_cli: "pi", model: "claude-sonnet", agent_runtime: { adapter_version: "1.10.0" } },
+      snapshot: { agent_cli: "pi", model: "claude-sonnet", agent_runtime: { adapter_version: "1.12.0" } },
       currentCanvasRevision: "19",
       managedSecrets: [],
     });
@@ -743,7 +743,7 @@ test("Hub 自动续接与显式续接严格阻断未决外部效果、已取消/
     agent_cli: "pi",
     model: "claude-sonnet",
     platform_tools: ["graph_query", "dispatch_task"],
-    agent_runtime: { adapter_version: "1.10.0" },
+    agent_runtime: { adapter_version: "1.12.0" },
   };
 
   // 自动续接遇到 effect_pending/unknown、cancelled、cancel_requested、权限撤回、归档作用域时一律返回 null

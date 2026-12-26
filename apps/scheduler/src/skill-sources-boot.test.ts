@@ -184,3 +184,111 @@ test("#1721 无法表示的限流时间暂停该源，避免溢出为立即重�
   assert.equal(calls, 1);
   assert.equal(windows.get("builtin")?.pausedAutoCheck, true);
 });
+
+test("启动同步重试跳过已完成来源，并在非限流失败耗尽后停止", async () => {
+  const calls: Record<string, number> = { a: 0, b: 0 };
+  const sleepDelays: number[] = [];
+  const windows = new Map<string, SkillSourceRateLimitWindow>();
+  let resolveDone!: () => void;
+  const done = new Promise<void>((resolve) => { resolveDone = resolve; });
+  const stop = startSkillSourceBootSync({
+    enabled: true,
+    timeoutMs: 1_000,
+    retryDelaysMs: [10, 20, 40],
+    maxFailureAttempts: 3,
+    rateLimitWindows: windows,
+    listSources: async () => [
+      { id: "a", name: "Source-A" },
+      { id: "b", name: "Source-B" },
+    ],
+    sync: async (id) => {
+      calls[id] = (calls[id] ?? 0) + 1;
+      if (id === "a") {
+        throw new OfficialCatalogError("official_download_failed", { detail: "http_error", http_status: 403 });
+      }
+      return { modules: 23 };
+    },
+    sleep: async (ms) => {
+      sleepDelays.push(ms);
+    },
+  });
+  try {
+    // 轮询等待异步启动循环结束（最多 100 次微任务/宏任务切换）
+    for (let i = 0; i < 100; i += 1) {
+      if (calls.a === 3 && sleepDelays.length === 2) {
+        resolveDone();
+        break;
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    await done;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(calls.a, 3);
+    assert.equal(calls.b, 1);
+    assert.deepEqual(sleepDelays, [10, 20]);
+  } finally {
+    stop();
+  }
+});
+
+test("非限流 OfficialCatalogError 在 AggregateError 中透出 detail 与 http_status", async () => {
+  await assert.rejects(
+    syncTrustedSkillSourcesOnce({
+      timeoutMs: 1_000,
+      listSources: async () => [{ id: "builtin", name: "DeepSonar-Builtin" }],
+      sync: async () => {
+        throw new OfficialCatalogError("official_download_failed", { detail: "http_error", http_status: 403 });
+      },
+    }),
+    (error: unknown) =>
+      error instanceof AggregateError
+      && /official_download_failed/.test(error.message)
+      && /detail=http_error/.test(error.message)
+      && /http_status=403/.test(error.message),
+  );
+});
+
+test("限流窗口恢复后跳过已完成来源，且限流不消耗非限流失败次数", async () => {
+  let clock = 0;
+  const calls: Record<string, number> = { a: 0, b: 0 };
+  const windows = new Map<string, SkillSourceRateLimitWindow>();
+  const sleepDelays: number[] = [];
+  const stop = startSkillSourceBootSync({
+    enabled: true,
+    timeoutMs: 1_000,
+    retryDelaysMs: [5],
+    maxFailureAttempts: 2,
+    now: () => clock,
+    rateLimitWindows: windows,
+    listSources: async () => [
+      { id: "a", name: "Source-A" },
+      { id: "b", name: "Source-B" },
+    ],
+    sync: async (id) => {
+      calls[id] = (calls[id] ?? 0) + 1;
+      if (id === "a" && calls.a === 1) {
+        throw new OfficialCatalogError("official_rate_limited", { retry_after_ms: 60_000 });
+      }
+      if (id === "a" && calls.a === 2) {
+        throw new OfficialCatalogError("official_download_failed", { detail: "network_error" });
+      }
+      return { modules: 2 };
+    },
+    sleep: async (ms) => {
+      sleepDelays.push(ms);
+      clock += ms;
+    },
+  });
+  try {
+    for (let i = 0; i < 100; i += 1) {
+      if (calls.a === 3) break;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    assert.equal(calls.a, 3);
+    assert.equal(calls.b, 1);
+    assert.deepEqual(sleepDelays, [60_000, 5]);
+    assert.equal(windows.size, 0);
+  } finally {
+    stop();
+  }
+});

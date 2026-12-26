@@ -31,8 +31,8 @@ export async function installDshRequestBudget(installRoot, sourceRoot) {
   if (original.split(register).length !== 2) throw new Error('DSH_BUDGET_VENDOR_REGISTRATION_AMBIGUOUS');
   const piAiRoot = resolve(installRoot, 'node_modules/@earendil-works/pi-ai');
   const sdk = JSON.parse(await readFile(piAiRoot + '/package.json', 'utf8'));
-  // DSH 的 vendor bundle 仍锁 pi-ai 1.5.2；Pi 运行时已升至 1.10.0。列表仅含已核对版本。
-  const SDK_VERSIONS = ['1.5.2', '1.6.0', '1.6.1', '1.10.0'];
+  // DSH 的 vendor bundle 仍锁 pi-ai 1.5.2；Pi 运行时已升至 1.12.0。列表仅含已核对版本。
+  const SDK_VERSIONS = ['1.5.2', '1.6.0', '1.6.1', '1.10.0', '1.12.0'];
   if (sdk.name !== '@earendil-works/pi-ai' || !SDK_VERSIONS.includes(sdk.version)) throw new Error('DSH_BUDGET_SDK_VERSION');
   const verification = `
 import { readFile as readBudgetFile } from 'node:fs/promises';

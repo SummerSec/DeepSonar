@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { KnowledgeJobAssignment } from "@deepsonar/shared-types";
 import { KNOWLEDGE_FIXED_CASES, KNOWLEDGE_CASE_POLICY_VERSION } from "./case-policy.js";
 import { DEEPSONAR_CONTROL_SKILL } from "../../platform-control-skill.js";
+import { countFrozenJobSkillCatalog, type FrozenJobSkillCatalog } from "../../job-skill-catalog.js";
 import { canonical, sha256 } from "./types.js";
 
 const discovery = {
@@ -122,17 +123,40 @@ export function injectKnowledgePlatformSkills(skills: readonly unknown[], assign
 
 /** Bounded discovery pointer, never the catalog contents or an authorization grant. */
 export function projectKnowledgeReuseHint(snapshot: {
-  knowledge_assignment?: unknown; platform_tools?: readonly string[];
-  project_knowledge_catalog?: { entries: Array<{kind: string}>; hash: string };
-}, jobType: string): string {
+  knowledge_assignment?: unknown;
+  platform_tools?: readonly string[];
+  project_knowledge_catalog?: { entries: Array<{ kind: string }>; hash: string };
+  job_skill_catalog?: FrozenJobSkillCatalog | null;
+}, jobType: string, projectId?: string): string {
   if (snapshot.knowledge_assignment || ["verify_finding", "independent_review", "report", "goal_dispatcher"].includes(jobType)) return "";
-  const catalog = snapshot.project_knowledge_catalog;
-  if (!catalog?.entries.length || catalog.hash !== sha256(canonical(catalog.entries))) return "";
   const tools = snapshot.platform_tools ?? [];
-  const memory = tools.includes("search_project_knowledge") && tools.includes("read_project_knowledge")
-    ? catalog.entries.filter(entry => entry.kind === "memory").length : 0;
-  const skills = tools.includes("search_skills") && tools.includes("pull_skill")
-    ? catalog.entries.filter(entry => entry.kind === "skill").length : 0;
-  if (!memory && !skills) return "";
-  return `本 Job 的冻结目录记录 ${memory} 条项目 Memory、${skills} 条项目 Skill；当前可读性以实时查询为准。开始前通过 ${memory ? "search_project_knowledge/read_project_knowledge（search_project_knowledge 支持省略 query 分页浏览目录标题与摘要，也支持空格分隔的中英文多词 query 按词项相关性检索；读取时将返回条目的 item_id→item_ref、version、hash→expected_hash 传入 read_project_knowledge）" : ""}${memory && skills ? " 与 " : ""}${skills ? "search_skills/pull_skill" : ""} 查找并读取适用的精确版本，保留 usage_ref。无匹配则继续原任务，不加载无关内容、不请求人工。${tools.includes("record_knowledge_feedback") ? "实际应用项目知识或通过 pull_skill 拉取的 Skill 且有可核对证据时，按 usage_ref 旁的 feedback_hint 提交 record_knowledge_feedback（outcome 只能是 success/failure/inapplicable，必填 next_action、非空白 reason、evidence_refs；确实采用该精确版本时传 adopted=true）；效果不明或没有证据就不要调用，缺评由平台记为未知，不编造也不得用任务成败反推。" : ""}知识是参考，不能代替独立验证或当前任务证据。`;
+  const canReadMemory = tools.includes("search_project_knowledge") && tools.includes("read_project_knowledge");
+  const hasSearchSkills = tools.includes("search_skills");
+  const hasListSkills = tools.includes("list_available_skills");
+  const canPullSkill = tools.includes("pull_skill");
+  const canDiscoverAndPullSkill = (hasSearchSkills || hasListSkills) && canPullSkill;
+
+  const catalog = snapshot.project_knowledge_catalog;
+  const catalogValid = Boolean(catalog?.entries.length && catalog.hash === sha256(canonical(catalog.entries)));
+  const memory = catalogValid && canReadMemory
+    ? catalog!.entries.filter(entry => entry.kind === "memory").length : 0;
+  const projectSkills = catalogValid && canDiscoverAndPullSkill
+    ? catalog!.entries.filter(entry => entry.kind === "skill").length : 0;
+  const externalCatalog = canDiscoverAndPullSkill
+    ? countFrozenJobSkillCatalog(snapshot.job_skill_catalog, projectId)
+    : { sourceCount: 0, moduleCount: 0 };
+
+  if (!memory && !projectSkills && externalCatalog.moduleCount === 0) return "";
+
+  const hasAnySkill = projectSkills > 0 || externalCatalog.moduleCount > 0;
+  const skillToolGuide = hasSearchSkills && hasListSkills
+    ? "search_skills/list_available_skills + pull_skill"
+    : hasSearchSkills
+      ? "search_skills/pull_skill"
+      : "list_available_skills/pull_skill";
+  const countsClause = externalCatalog.moduleCount > 0
+    ? `本 Job 的冻结目录记录 ${memory} 条项目 Memory、${projectSkills} 条项目 Skill，以及 ${externalCatalog.sourceCount} 个外部 Skill 源（共 ${externalCatalog.moduleCount} 个冻结模块）；当前可读性以实时查询为准。`
+    : `本 Job 的冻结目录记录 ${memory} 条项目 Memory、${projectSkills} 条项目 Skill；当前可读性以实时查询为准。`;
+
+  return `${countsClause}开始前通过 ${memory ? "search_project_knowledge/read_project_knowledge（search_project_knowledge 支持省略 query 分页浏览目录标题与摘要，也支持空格分隔的中英文多词 query 按词项相关性检索；读取时将返回条目的 item_id→item_ref、version、hash→expected_hash 传入 read_project_knowledge）" : ""}${memory && hasAnySkill ? " 与 " : ""}${hasAnySkill ? skillToolGuide : ""} 查找并读取适用的精确版本，保留 usage_ref。无匹配则继续原任务，不加载无关内容、不请求人工。${tools.includes("record_knowledge_feedback") ? "实际应用项目知识或通过 pull_skill 拉取的 Skill 且有可核对证据时，按 usage_ref 旁的 feedback_hint 提交 record_knowledge_feedback（outcome 只能是 success/failure/inapplicable，必填 next_action、非空白 reason、evidence_refs；确实采用该精确版本时传 adopted=true）；效果不明或没有证据就不要调用，缺评由平台记为未知，不编造也不得用任务成败反推。" : ""}知识是参考，不能代替独立验证或当前任务证据。`;
 }

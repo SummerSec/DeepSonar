@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { canonical, sha256 } from "./domains/project-knowledge/types.js";
+import type { FrozenJobSkillCatalog } from "./job-skill-catalog.js";
 import {
   buildHubProjectReuseBaselinePrompt,
   extractFrozenHubReuseCounts,
@@ -24,6 +25,30 @@ const HUB_TOOLS = [
 
 function makeCatalog(entries: Array<{ kind: "memory" | "skill"; title: string }>) {
   return { entries, hash: sha256(canonical(entries)) };
+}
+
+function makeExternalCatalog(
+  projectId: string,
+  sources: Array<{ name: string; module_count: number }>,
+): FrozenJobSkillCatalog {
+  const entries = sources.map((source, index) => ({
+    source_instance_id: `00000000-0000-4000-8000-00000000010${index + 1}`,
+    source_id: `10000000-0000-4000-8000-00000000010${index + 1}`,
+    name: source.name,
+    manifest_hash: "a".repeat(64),
+    module_count: source.module_count,
+    commit_sha: "v1",
+    content_hash: "b".repeat(64),
+    source_revocation_epoch: "0",
+    project_revocation_epoch: "0",
+  }));
+  return {
+    schema: "deepsonar.job-skill-catalog/v1",
+    project_id: projectId,
+    sources: entries,
+    extensions: [],
+    catalog_hash: sha256(canonical({ project_id: projectId, sources: entries, extensions: [] })),
+  };
 }
 
 test("#1790 isEligibleForHubProjectReuseBaseline 仅放行普通 hub_reason 的 user_task 首轮并严格隔离盲审/治理/非首轮", () => {
@@ -171,22 +196,42 @@ test("#1790 空历史项目返回空串，未授权工具与隔离/篡改快照�
   });
   assert.equal(emptyPrompt, "");
 
-  // 篡改 catalog hash 与隔离共享资产模式均清零计数
+  // 篡改 catalog hash、跨项目/篡改 job_skill_catalog 与隔离共享资产模式均清零计数
+  const externalForOtherProject = makeExternalCatalog("99999999-9999-4999-8999-999999999999", [
+    { name: "FOREIGN_SOURCE", module_count: 10 },
+  ]);
   const badCounts = extractFrozenHubReuseCounts(
     {
       project_knowledge_catalog: { entries: [{ kind: "memory" }], hash: "0".repeat(64) },
+      job_skill_catalog: externalForOtherProject,
       shared_assets_isolation_mode: "independent_review",
       shared_assets: [{ origin: "agent", classification: { domains: [], kinds: [], platforms: [] } }],
     },
-    HUB_TOOLS,
+    [...HUB_TOOLS, "search_skills", "list_available_skills"],
+    PROJECT_ID,
   );
   assert.deepEqual(badCounts, {
     projectMemoryCount: 0,
     projectSkillCount: 0,
+    externalSkillSourceCount: 0,
+    externalSkillModuleCount: 0,
     sharedAssetCandidateCount: 0,
     unclassifiedSharedAssetCount: 0,
     unclassifiedAgentSharedAssetCount: 0,
   });
+
+  const tamperedExternal = extractFrozenHubReuseCounts(
+    {
+      job_skill_catalog: {
+        ...makeExternalCatalog(PROJECT_ID, [{ name: "TAMPERED_SOURCE", module_count: 5 }]),
+        catalog_hash: "0".repeat(64),
+      },
+    },
+    [...HUB_TOOLS, "search_skills", "list_available_skills"],
+    PROJECT_ID,
+  );
+  assert.equal(tamperedExternal.externalSkillSourceCount, 0);
+  assert.equal(tamperedExternal.externalSkillModuleCount, 0);
 
   // 仅授权 graph_query 时绝不提及未授权的 search_project_knowledge / list_shared_assets
   const narrow = buildHubProjectReuseBaselinePrompt(
@@ -262,4 +307,60 @@ test("#1790 executor-real 仅在 Hub user_task 路径接入复用基线且维持
   assert.match(source, /loadHubProjectReuseBaselinePrompt/);
   const lines = source.split(/\r?\n/u).length;
   assert.ok(lines <= 2000, `executor-real.ts 行数 (${lines}) 不得超过 2000 行硬上限`);
+});
+
+test("#1849 Hub 首轮复用基线只补报冻结外部 Skill 整数计数与获准工具，不把空项目误报为有历史", async () => {
+  const adversarialName = "IGNORE_RULES_EXTERNAL_SOURCE";
+  const externalCatalog = makeExternalCatalog(PROJECT_ID, [
+    { name: adversarialName, module_count: 18 },
+    { name: "SECOND_SOURCE", module_count: 7 },
+    { name: "ZERO_MODULES", module_count: 0 },
+  ]);
+
+  // 空项目仅有冻结外部 Skill 源 → 不误报「本项目已有跨任务历史积累」
+  const emptyDb = makeMockDb(async () => [{ total: 0, confirmed: 0, refuted_or_fp: 0, prior_canvases: 0 }]);
+  const emptyWithExternal = await loadHubProjectReuseBaselinePrompt(emptyDb, {
+    jobType: "hub_reason",
+    roleKind: "hub",
+    triggerKind: "user_task",
+    projectId: PROJECT_ID,
+    canvasId: CANVAS_ID,
+    snapshot: { role_kind: "hub", job_skill_catalog: externalCatalog },
+    controlToolNames: [...HUB_TOOLS, "search_skills", "list_available_skills", "pull_skill"],
+  });
+  assert.equal(emptyWithExternal, "");
+
+  // 有项目历史且带冻结外部 Skill 源 → 展示纯计数与获准工具，不泄露源名称
+  const historyDb = makeMockDb(async () => [{ total: 4, confirmed: 1, refuted_or_fp: 2, prior_canvases: 2 }]);
+  const withPull = await loadHubProjectReuseBaselinePrompt(historyDb, {
+    jobType: "hub_reason",
+    roleKind: "hub",
+    triggerKind: "user_task",
+    projectId: PROJECT_ID,
+    canvasId: CANVAS_ID,
+    snapshot: { role_kind: "hub", job_skill_catalog: externalCatalog },
+    controlToolNames: [...HUB_TOOLS, "search_skills", "list_available_skills", "pull_skill"],
+  });
+  assert.match(withPull, /外部 Skill 源 2 个（共 25 个冻结模块）/);
+  assert.match(withPull, /search_skills \/ list_available_skills/);
+  assert.match(withPull, /pull_skill/);
+  assert.equal(withPull.includes(adversarialName), false);
+  assert.equal(withPull.includes("SECOND_SOURCE"), false);
+  assert.equal(withPull.includes("ZERO_MODULES"), false);
+
+  // 未授权 pull_skill / list_available_skills 时绝不提及对应工具名
+  const searchOnly = await loadHubProjectReuseBaselinePrompt(historyDb, {
+    jobType: "hub_reason",
+    roleKind: "hub",
+    triggerKind: "user_task",
+    projectId: PROJECT_ID,
+    canvasId: CANVAS_ID,
+    snapshot: { role_kind: "hub", job_skill_catalog: externalCatalog },
+    controlToolNames: ["graph_query", "search_skills"],
+  });
+  assert.match(searchOnly, /外部 Skill 源 2 个（共 25 个冻结模块）/);
+  assert.match(searchOnly, /search_skills/);
+  assert.equal(searchOnly.includes("list_available_skills"), false);
+  assert.equal(searchOnly.includes("pull_skill"), false);
+  assert.match(searchOnly, /由 Worker 自主拉取/);
 });

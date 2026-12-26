@@ -845,7 +845,7 @@ test("#1609 Pi clamp 块异常保留专属宿主码与安全投影，保留 thin
       writeFileSync(cliEntry, "// synthetic cli entry\n");
       writeFileSync(path.join(piAiRoot, "package.json"), JSON.stringify({
         name: "@earendil-works/pi-ai",
-        version: "1.10.0",
+        version: "1.12.0",
         type: "module",
         exports: { "./api/*": { import: "./api/*.js" } },
       }));
