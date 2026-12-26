@@ -393,7 +393,7 @@ export function SkillObservabilityPanel({
               <div className="so-metric">
                 <div className="so-metric-label">平台 API 调用</div>
                 <div className="so-metric-row">
-                  <div className="so-metric-value">{apiTotals.total} 次</div>
+                  <div className="so-metric-value">{apiTotals.total > 0 ? `${apiTotals.total} 次` : "暂无记录"}</div>
                   {apiTotals.total > 0 && (
                     <span className={`so-metric-pct${apiIssues > 0 ? " is-danger" : ""}`}>
                       {formatPercent(apiTotals.ok / apiTotals.total)}
@@ -402,7 +402,7 @@ export function SkillObservabilityPanel({
                 </div>
                 <div className="so-metric-hint">
                   {apiTotals.total > 0
-                    ? `成功 ${apiTotals.ok} · 被拒 ${apiTotals.denied} · 报错 ${apiTotals.error}`
+                    ? `已记录 · 成功 ${apiTotals.ok} · 被拒 ${apiTotals.denied} · 报错 ${apiTotals.error}`
                     : "暂无调用审计记录"}
                 </div>
               </div>

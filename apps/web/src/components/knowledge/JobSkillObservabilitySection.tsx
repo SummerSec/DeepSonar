@@ -92,13 +92,15 @@ export function JobSkillObservabilitySection({
           {searchedOnlyCount > 0 && (
             <span className="so-count-pill is-warn">搜中未用 {searchedOnlyCount} 个</span>
           )}
-          <span className="so-count-pill">API 调用 {totalApiCalls} 次</span>
+          <span className="so-count-pill">
+            {totalApiCalls > 0 ? `已记录 API ${totalApiCalls} 次` : "暂无 API 记录"}
+          </span>
         </div>
       </div>
 
       {nothingHappened ? (
         <p className="text-[12px]" style={{ color: "var(--muted)" }}>
-          本次运行未调用 Skill 或平台 API。
+          暂无 Skill 或平台 API 审计记录。
         </p>
       ) : (
         <div className="space-y-3">

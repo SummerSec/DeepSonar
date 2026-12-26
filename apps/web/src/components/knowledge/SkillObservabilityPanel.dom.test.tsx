@@ -535,6 +535,34 @@ test("SkillObservabilityPanel 展示逐 Skill 优化明细、仅看需优化筛�
   const jobText = dom.window.document.body.textContent ?? "";
   assert.match(jobText, /使用 1 个 Skill/u);
   assert.match(jobText, /搜中未用 1 个/u);
-  assert.match(jobText, /API 调用 2 次/u);
+  assert.match(jobText, /已记录 API 2 次/u);
   assert.match(jobText, /OPERATION_NOT_ALLOWED/u);
+
+  // 无记录时诚实展示「暂无记录」，不得宣称已证实「未调用」
+  const emptyJob: JobSkillObservabilitySummary = {
+    authorized: true,
+    catalog_scope: jobDetail.catalog_scope,
+    query_status: "unknown",
+    pull_status: "unknown",
+    client_read_evidence: "unknown",
+    feedback_status: "unknown",
+    archive_present: true,
+    business_skill_dedup_records: 0,
+    business_skill_request_count: null,
+    business_skill_request_count_status: "unknown",
+    project_memory_records: 0,
+    builtin_instruction_reads: "unknown",
+    evidence_label: "无记录",
+    adoption_label: "未知",
+    skill_records: [],
+    platform_api_summary: [],
+    platform_api_calls: [],
+  };
+  await act(async () => {
+    root.render(createElement(JobSkillObservabilitySection, { summary: emptyJob }));
+  });
+  const emptyText = dom.window.document.body.textContent ?? "";
+  assert.match(emptyText, /暂无 API 记录/u);
+  assert.match(emptyText, /暂无 Skill 或平台 API 审计记录。/u);
+  assert.doesNotMatch(emptyText, /未调用 Skill 或平台 API/u);
 });

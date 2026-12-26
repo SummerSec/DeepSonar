@@ -370,7 +370,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
         project_id: "",
         canvas_id: null,
       },
-      effects: detail.effects,
+      effects: detail.effects, attempts: detail.attempts,
       gatewayDiagnostic: detail.gateway_stream_diagnostic,
     })
     : { actions: [], repair: null };
