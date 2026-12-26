@@ -3,7 +3,7 @@ import test from "node:test";
 import { createHash } from "node:crypto";
 import { setSharedAssetBlobStoreForTests, type BlobStore } from "./blob-store/index.js";
 import { contentHashOf, listAvailableSkillsFromCatalog, pullSkillFromCatalog, type SourceModule } from "./skill-sources.js";
-import { encodeSkillSourceManifest, freezeJobSkillCatalog, jobSkillCatalogStaleNotice, loadJobSkillCatalog, pullFrozenJobSkill, JobSkillCatalogError } from "./job-skill-catalog.js";
+import { countFrozenJobSkillCatalog, encodeSkillSourceManifest, freezeJobSkillCatalog, jobSkillCatalogStaleNotice, loadJobSkillCatalog, pullFrozenJobSkill, JobSkillCatalogError } from "./job-skill-catalog.js";
 import { sharedAssetBlobUri } from "./blob-store/index.js";
 import { listHubSkillSourceCatalog } from "./domains/project-skill-allowlist/catalog.js";
 import { handleCapabilityDiscovery } from "./domains/capability-pack/discovery.js";
@@ -276,5 +276,60 @@ test("#954 快照冻结 Skill 目录新鲜度，陈旧时不阻断但给出 warn
     assert.equal(neverSynced.stale, true);
     assert.equal(neverSynced.sources[0]!.age_seconds, null);
     assert.match(jobSkillCatalogStaleNotice(neverSynced) ?? "", /从未成功同步/);
+  } finally { setSharedAssetBlobStoreForTests(null); }
+});
+
+test("countFrozenJobSkillCatalog aggregates valid nonempty sources and fails closed on invalid snapshots", async () => {
+  const { db, sources } = fixture();
+  try {
+    // 增加一个 0 模块源与一个多模块源，核对只计入非空源并汇总模块数
+    sources[0]!.catalog_json = [skill("alpha-1", "v1"), skill("alpha-2", "v1")];
+    sources[0]!.last_content_hash = contentHashOf(sources[0]!.catalog_json);
+    const bytesA = encodeSkillSourceManifest({ sourceId: sources[0]!.id, commitSha: sources[0]!.last_commit_sha, catalog: sources[0]!.catalog_json });
+    sources[0]!.catalog_snapshot_hash = createHash("sha256").update(bytesA).digest("hex");
+    sources[1]!.catalog_json = [];
+    sources[1]!.last_content_hash = contentHashOf([]);
+    const bytesB = encodeSkillSourceManifest({ sourceId: sources[1]!.id, commitSha: sources[1]!.last_commit_sha, catalog: [] });
+    sources[1]!.catalog_snapshot_hash = createHash("sha256").update(bytesB).digest("hex");
+
+    const frozen = await freezeJobSkillCatalog(db, PROJECT, { staleAfterDays: 7, nowMs: NOW_MS });
+    assert.deepEqual(countFrozenJobSkillCatalog(frozen, PROJECT), { sourceCount: 1, moduleCount: 2 });
+    assert.deepEqual(countFrozenJobSkillCatalog(frozen), { sourceCount: 1, moduleCount: 2 });
+
+    // 观测字段变化不影响计数
+    const withObs = {
+      ...frozen,
+      stale: true,
+      sources: frozen.sources.map((s) => ({ ...s, source_update_pending: true, age_seconds: 9999 })),
+    };
+    assert.deepEqual(countFrozenJobSkillCatalog(withObs, PROJECT), { sourceCount: 1, moduleCount: 2 });
+
+    // 跨项目、篡改 hash、缺损 manifest_hash、非法 module_count、非空 extensions 一律 fail closed
+    assert.deepEqual(countFrozenJobSkillCatalog(frozen, OTHER), { sourceCount: 0, moduleCount: 0 });
+    assert.deepEqual(countFrozenJobSkillCatalog({ ...frozen, catalog_hash: "0".repeat(64) }, PROJECT), { sourceCount: 0, moduleCount: 0 });
+    assert.deepEqual(countFrozenJobSkillCatalog(undefined, PROJECT), { sourceCount: 0, moduleCount: 0 });
+    assert.deepEqual(countFrozenJobSkillCatalog(null, PROJECT), { sourceCount: 0, moduleCount: 0 });
+    assert.deepEqual(countFrozenJobSkillCatalog({ ...frozen, extensions: [frozen.sources[0]!] }, PROJECT), { sourceCount: 0, moduleCount: 0 });
+    assert.deepEqual(
+      countFrozenJobSkillCatalog({
+        ...frozen,
+        sources: [{ ...frozen.sources[0]!, manifest_hash: null }],
+      }, PROJECT),
+      { sourceCount: 0, moduleCount: 0 },
+    );
+    assert.deepEqual(
+      countFrozenJobSkillCatalog({
+        ...frozen,
+        sources: [{ ...frozen.sources[0]!, module_count: -1 }],
+      }, PROJECT),
+      { sourceCount: 0, moduleCount: 0 },
+    );
+    assert.deepEqual(
+      countFrozenJobSkillCatalog({
+        ...frozen,
+        sources: [{ ...frozen.sources[0]!, module_count: 1.5 }],
+      }, PROJECT),
+      { sourceCount: 0, moduleCount: 0 },
+    );
   } finally { setSharedAssetBlobStoreForTests(null); }
 });

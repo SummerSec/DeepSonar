@@ -2,7 +2,7 @@ import { useState } from "react";
 import { api, type FindingDetail } from "./api";
 import { useOptionalAuth } from "./auth";
 import type { ConfirmDialogOptions } from "./components/ConfirmDialog";
-import { projectFindingVulnology, type VulnologyStatus } from "./finding-vulnology";
+import { projectFindingVulnologyPanelState, type VulnologyStatus } from "./finding-vulnology";
 
 const BADGE_CLASS: Record<VulnologyStatus, string> = {
   proved: "bg-emerald-500/15 text-emerald-300 ring-emerald-400/30",
@@ -37,8 +37,32 @@ export function FindingVulnologyPanel({
   const [overrideReason, setOverrideReason] = useState("");
   const [overrideBusy, setOverrideBusy] = useState(false);
   const [overrideError, setOverrideError] = useState<string | null>(null);
-  const view = projectFindingVulnology(detail);
-  if (!view) return null;
+  const panel = projectFindingVulnologyPanelState(detail);
+  if (!panel) return null;
+
+  if (panel.kind === "idle") {
+    return (
+      <section
+        className="theme-surface mt-4 rounded-xl px-4 py-4 ring-1"
+        aria-label="形式化验证结果"
+        data-vulnology-status={panel.status}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-[14px] font-medium text-zinc-200">形式化验证</h2>
+          <span className="inline-flex items-center rounded-full bg-zinc-500/15 px-2.5 py-0.5 font-mono text-[11px] text-zinc-300 ring-1 ring-zinc-400/25">
+            {panel.status_label}
+          </span>
+          <span className="rounded-full bg-white/[.035] px-2.5 py-0.5 font-mono text-[10px] text-zinc-400 ring-1 ring-white/[.07]">
+            {panel.mode_label}
+          </span>
+        </div>
+        <p className="mt-2 text-[13px] leading-5 text-zinc-300">{panel.summary}</p>
+        <p className="mt-2 text-[11px] leading-4 text-zinc-500">{panel.boundary_note}</p>
+      </section>
+    );
+  }
+
+  const view = panel.view;
 
   const effectiveRevision = view.subject_revision ?? detail.verification_control?.subject_revision ?? null;
   const effectiveHandler =

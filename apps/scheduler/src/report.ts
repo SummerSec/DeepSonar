@@ -8,7 +8,7 @@ import path from "node:path";
 import type { TransactionSql } from "postgres";
 import { parseDeclaredQuantities, type QuantityAnchor } from "@deepsonar/shared-types";
 import { config } from "./config.js";
-import { deliveredCitations, freezeReportSources, reportCitationSection, storeReportCitations, type ReportAssetCitation } from "./report-citations.js";
+import { alignReportSnapshotInitialDelivery, deliveredCitations, freezeReportSources, reportCitationSection, storeReportCitations, type ReportAssetCitation } from "./report-citations.js";
 import { readFrozenReportInput } from "./report-input.js";
 import { CLOSEOUT_EVALUATION_PREFIX } from "./domains/project-knowledge/closeout-evaluation-key.js";
 import { isRetryableDatabaseConflict } from "./db-conflict-retry.js";
@@ -21,7 +21,7 @@ import {
   patchCanvasConvergence,
   resolveAgentSnapshotForJob,
 } from "./core.js";
-import { recordSnapshotSharedAssets, resolveExplicitReportSourceContext } from "./domains/shared-assets/index.js";
+import { defaultSharedAssetDeliveryQuotas, recordSnapshotSharedAssets, resolveExplicitReportSourceContext } from "./domains/shared-assets/index.js";
 import { freezeAgentSnapshotNetworkPolicy } from "./domains/role-runtime-snapshot/index.js";
 import { runFindingResearchBestEffort } from "./domains/finding-research/index.js";
 import { careSeverityMeta, evaluateAnalysisCompleteGate, type FindingStatusProblem } from "./verify.js";
@@ -1049,7 +1049,16 @@ export async function maybeDispatchFindingReport(
     // SAFETY: postgres.js transaction handles have the same tagged-template interface.
     tx as unknown as typeof sql, { projectId, type: "report" }, snapshot);
   const input = await buildFindingReportInput(findingId, version, tx as unknown as typeof sql);
-  const inputJson = freezeReportSources(input, runtimeSnapshot.shared_assets ?? [], input.input_budget_chars);
+  const quotas = defaultSharedAssetDeliveryQuotas();
+  const inputJson = freezeReportSources(input, runtimeSnapshot.shared_assets ?? [], {
+    maxChars: input.input_budget_chars,
+    maxFiles: quotas.maxJobDeliveredFiles,
+    maxBytes: quotas.maxJobDeliveredBytes,
+    maxFileBytes: quotas.maxFileBytes,
+    requiredVersionIds: new Set(reportSources.requiredVersionIds),
+    publishedVersionIds: new Set(reportSources.publishedVersionIds),
+  });
+  const finalSnapshot = alignReportSnapshotInitialDelivery(runtimeSnapshot, inputJson);
   const inputSha = sha256(inputJson);
   // Freeze exact bytes with the Job/Report SQL commit; filesystem projection is post-claim.
   const inputUri = path.posix.join("finding-reports", findingId, `v${version}`, "report-input.json");
@@ -1061,7 +1070,7 @@ export async function maybeDispatchFindingReport(
       project_id: projectId,
       canvas_id: canvasId,
       finding_id: findingId,
-      agent_snapshot_json: runtimeSnapshot as never,
+      agent_snapshot_json: finalSnapshot as never,
       type: "report",
       priority: fixedPriorityForJob({ type: "report", purpose: "report" }),
       ingress_key: ingressKey,
@@ -1080,7 +1089,7 @@ export async function maybeDispatchFindingReport(
       followup_depth: 0,
     })}
     RETURNING id`;
-  await recordSnapshotSharedAssets(tx as unknown as typeof sql, job.id as string, runtimeSnapshot);
+  await recordSnapshotSharedAssets(tx as unknown as typeof sql, job.id as string, finalSnapshot);
   if (!job?.id) return { dispatched: false, reason: "insert_failed" };
   await tx`
     INSERT INTO finding_reports ${tx({
@@ -1269,8 +1278,9 @@ export async function maybeDispatchReport(
   // 先冻结并摘要本轮确定性输入。成功版本只在输入摘要未变化时幂等返回；
   // Finding、验证结论或范围变化后追加新版本，绝不覆盖历史产物。
   let resolvedSnapshot: Awaited<ReturnType<typeof resolveAgentSnapshotForJob>>;
+  let reportSources: Awaited<ReturnType<typeof resolveExplicitReportSourceContext>>;
   try {
-    const reportSources = await resolveExplicitReportSourceContext(tx as unknown as typeof sql, { projectId, canvasId });
+    reportSources = await resolveExplicitReportSourceContext(tx as unknown as typeof sql, { projectId, canvasId });
     resolvedSnapshot = await resolveAgentSnapshotForJob(tx as unknown as typeof sql, projectId, "report", reportSources.findingIds, { sharedAssetIsolationMode: "report", explicitlyAssociatedVersionIds: reportSources.explicitlyAssociatedVersionIds });
   } catch (e) {
     if (isRetryableDatabaseConflict(e)) throw e;
@@ -1286,7 +1296,15 @@ export async function maybeDispatchReport(
     // SAFETY: postgres.js transaction handles have the same tagged-template interface.
     tx as unknown as typeof sql, { projectId, type: "report" }, snapshot);
   const reportInput = await buildReportInput(canvasId, tx as unknown as typeof sql);
-  const inputBytes = freezeReportSources(compactTaskReportInputForFreeze(reportInput), runtimeSnapshot.shared_assets ?? []);
+  const quotas = defaultSharedAssetDeliveryQuotas();
+  const inputBytes = freezeReportSources(compactTaskReportInputForFreeze(reportInput), runtimeSnapshot.shared_assets ?? [], {
+    maxFiles: quotas.maxJobDeliveredFiles,
+    maxBytes: quotas.maxJobDeliveredBytes,
+    maxFileBytes: quotas.maxFileBytes,
+    requiredVersionIds: new Set(reportSources.requiredVersionIds),
+    publishedVersionIds: new Set(reportSources.publishedVersionIds),
+  });
+  const finalSnapshot = alignReportSnapshotInitialDelivery(runtimeSnapshot, inputBytes);
   const inputSha = sha256(inputBytes);
   const versionPlan = planTaskReportVersion(
     existing
@@ -1329,7 +1347,7 @@ export async function maybeDispatchReport(
     INSERT INTO jobs ${tx({
       project_id: projectId,
       canvas_id: canvasId,
-      agent_snapshot_json: runtimeSnapshot as never,
+      agent_snapshot_json: finalSnapshot as never,
       type: "report",
       priority: fixedPriorityForJob({ type: "report", purpose: "report" }),
       ingress_key: ingressKey,
@@ -1351,7 +1369,7 @@ export async function maybeDispatchReport(
       followup_depth: 0,
     })}
     RETURNING id`;
-  await recordSnapshotSharedAssets(tx as unknown as typeof sql, job.id as string, runtimeSnapshot);
+  await recordSnapshotSharedAssets(tx as unknown as typeof sql, job.id as string, finalSnapshot);
   const reportJobId = job?.id as string | undefined;
   if (!reportJobId) return { dispatched: false, reason: "insert_failed" };
 

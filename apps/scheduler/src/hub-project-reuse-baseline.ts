@@ -12,6 +12,7 @@
 import type { SqlExecutor } from "./db-types.js";
 import { readNonNegativeInt } from "./json-record.js";
 import { canonical, sha256 } from "./domains/project-knowledge/types.js";
+import { countFrozenJobSkillCatalog, type FrozenJobSkillCatalog } from "./job-skill-catalog.js";
 import { countUnclassifiedSharedAssetEntries } from "./domains/shared-assets/job-selection.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
@@ -39,6 +40,8 @@ export interface HubProjectReuseCounts {
   readonly priorFindingCanvases: number;
   readonly projectMemoryCount: number;
   readonly projectSkillCount: number;
+  readonly externalSkillSourceCount?: number;
+  readonly externalSkillModuleCount?: number;
   readonly sharedAssetCandidateCount: number;
   readonly unclassifiedSharedAssetCount: number;
   readonly unclassifiedAgentSharedAssetCount: number;
@@ -59,6 +62,7 @@ export interface HubProjectReuseSnapshotLike {
     readonly entries?: readonly { readonly kind?: string }[];
     readonly hash?: string;
   } | null;
+  readonly job_skill_catalog?: FrozenJobSkillCatalog | null;
   readonly shared_assets?: readonly { readonly origin?: unknown; readonly classification?: unknown }[];
   readonly shared_assets_isolation_mode?: string | null;
   readonly shared_assets_policy?: {
@@ -89,18 +93,23 @@ export function isEligibleForHubProjectReuseBaseline(input: HubProjectReuseEligi
   return true;
 }
 
-/** 从本 Job 已冻结快照中提取已授权的项目知识与共享资产候选计数（不读取快照外数据）。 */
+/** 从本 Job 已冻结快照中提取已授权的项目知识、外部 Skill 计数与共享资产候选计数（不读取快照外数据）。 */
 export function extractFrozenHubReuseCounts(
   snapshot: HubProjectReuseSnapshotLike,
   controlToolNames: readonly string[],
+  projectId?: string,
 ): Pick<
   HubProjectReuseCounts,
   | "projectMemoryCount"
   | "projectSkillCount"
+  | "externalSkillSourceCount"
+  | "externalSkillModuleCount"
   | "sharedAssetCandidateCount"
   | "unclassifiedSharedAssetCount"
   | "unclassifiedAgentSharedAssetCount"
 > {
+  const hasSkillDiscovery =
+    controlToolNames.includes("search_skills") || controlToolNames.includes("list_available_skills");
   let projectMemoryCount = 0;
   let projectSkillCount = 0;
   const catalog = snapshot.project_knowledge_catalog;
@@ -114,10 +123,14 @@ export function extractFrozenHubReuseCounts(
     if (controlToolNames.includes("search_project_knowledge")) {
       projectMemoryCount = catalog.entries.filter((entry) => entry.kind === "memory").length;
     }
-    if (controlToolNames.includes("search_skills")) {
+    if (hasSkillDiscovery) {
       projectSkillCount = catalog.entries.filter((entry) => entry.kind === "skill").length;
     }
   }
+
+  const externalCatalog = !snapshot.knowledge_assignment && hasSkillDiscovery
+    ? countFrozenJobSkillCatalog(snapshot.job_skill_catalog, projectId)
+    : { sourceCount: 0, moduleCount: 0 };
 
   let sharedAssetCandidateCount = 0;
   let unclassifiedSharedAssetCount = 0;
@@ -143,6 +156,8 @@ export function extractFrozenHubReuseCounts(
   return {
     projectMemoryCount,
     projectSkillCount,
+    externalSkillSourceCount: externalCatalog.sourceCount,
+    externalSkillModuleCount: externalCatalog.moduleCount,
     sharedAssetCandidateCount,
     unclassifiedSharedAssetCount,
     unclassifiedAgentSharedAssetCount,
@@ -158,6 +173,9 @@ export function buildHubProjectReuseBaselinePrompt(
   const hasSearchKnowledge = controlToolNames.includes("search_project_knowledge");
   const hasReadKnowledge = controlToolNames.includes("read_project_knowledge");
   const hasSearchSkills = controlToolNames.includes("search_skills");
+  const hasListSkills = controlToolNames.includes("list_available_skills");
+  const hasSkillDiscovery = hasSearchSkills || hasListSkills;
+  const hasPullSkill = controlToolNames.includes("pull_skill");
   const hasListSharedAssets = controlToolNames.includes("list_shared_assets");
 
   const priorFindingsTotal = hasGraphQuery ? readNonNegativeInt(counts.priorFindingsTotal) : 0;
@@ -165,7 +183,10 @@ export function buildHubProjectReuseBaselinePrompt(
   const priorRefutedOrFpFindings = hasGraphQuery ? Math.min(priorFindingsTotal, readNonNegativeInt(counts.priorRefutedOrFpFindings)) : 0;
   const priorFindingCanvases = hasGraphQuery ? readNonNegativeInt(counts.priorFindingCanvases) : 0;
   const projectMemoryCount = hasSearchKnowledge ? readNonNegativeInt(counts.projectMemoryCount) : 0;
-  const projectSkillCount = hasSearchSkills ? readNonNegativeInt(counts.projectSkillCount) : 0;
+  const projectSkillCount = hasSkillDiscovery ? readNonNegativeInt(counts.projectSkillCount) : 0;
+  const externalSkillSourceCount = hasSkillDiscovery ? readNonNegativeInt(counts.externalSkillSourceCount) : 0;
+  const externalSkillModuleCount = hasSkillDiscovery ? readNonNegativeInt(counts.externalSkillModuleCount) : 0;
+  const hasExternalSkills = externalSkillSourceCount > 0 && externalSkillModuleCount > 0;
   const sharedAssetCandidateCount = hasListSharedAssets ? readNonNegativeInt(counts.sharedAssetCandidateCount) : 0;
   const unclassifiedSharedAssetCount = hasListSharedAssets
     ? Math.min(sharedAssetCandidateCount, readNonNegativeInt(counts.unclassifiedSharedAssetCount))
@@ -191,10 +212,11 @@ export function buildHubProjectReuseBaselinePrompt(
     if (priorRefutedOrFpFindings > 0) detailBits.push(`已排除/误报 ${priorRefutedOrFpFindings} 条`);
     summaryParts.push(`历史 Finding ${priorFindingsTotal} 条${detailBits.length > 0 ? `（${detailBits.join("，")}）` : ""}`);
   }
-  if (projectMemoryCount > 0 || projectSkillCount > 0) {
+  if (projectMemoryCount > 0 || projectSkillCount > 0 || hasExternalSkills) {
     const kBits: string[] = [];
     if (projectMemoryCount > 0) kBits.push(`项目 Memory ${projectMemoryCount} 条`);
     if (projectSkillCount > 0) kBits.push(`项目 Skill ${projectSkillCount} 条`);
+    if (hasExternalSkills) kBits.push(`外部 Skill 源 ${externalSkillSourceCount} 个（共 ${externalSkillModuleCount} 个冻结模块）`);
     summaryParts.push(`当前冻结知识目录含 ${kBits.join("、")}`);
   }
   if (sharedAssetCandidateCount > 0) {
@@ -212,6 +234,16 @@ export function buildHubProjectReuseBaselinePrompt(
     steps.push(
       `先浏览项目知识目录：调用 search_project_knowledge({})（省略 query 可分页浏览全部标题与摘要，或传空格分隔的中英文多词 query 按词项相关性检索）${readClause}。`,
     );
+  }
+  if (projectSkillCount > 0 || hasExternalSkills) {
+    const skillTools = [
+      hasSearchSkills ? "search_skills" : "",
+      hasListSkills ? "list_available_skills" : "",
+    ].filter(Boolean).join(" / ");
+    const pullClause = hasPullSkill
+      ? "，命中后用返回的 selector 与 content_hash 调用 pull_skill 拉取"
+      : "，命中后可将适用方法线索写入 Worker prompt 由 Worker 自主拉取";
+    steps.push(`按需检索可用 Skill 目录：调用 ${skillTools}${pullClause}。`);
   }
   if (priorFindingsTotal > 0) {
     steps.push(
@@ -251,7 +283,7 @@ export async function loadHubProjectReuseBaselinePrompt(
     return "";
   }
 
-  const frozenCounts = extractFrozenHubReuseCounts(input.snapshot, input.controlToolNames);
+  const frozenCounts = extractFrozenHubReuseCounts(input.snapshot, input.controlToolNames, input.projectId);
   let priorFindingsTotal = 0;
   let priorConfirmedFindings = 0;
   let priorRefutedOrFpFindings = 0;
