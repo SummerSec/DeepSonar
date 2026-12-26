@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp, stat, chmod, rm, writeFile, readFile} from 'node:fs/promises';
+import {mkdtemp, stat, chmod, rm, writeFile, readFile, readdir} from 'node:fs/promises';
 import {readFileSync} from 'node:fs';
+import {spawn, spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {gunzipSync} from 'node:zlib';
 import {fileURLToPath} from 'node:url';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -103,5 +106,195 @@ test('host upgrade paths no longer wait on compose health (podman never runs it)
       assert.doesNotMatch(call, /--wait/, `${file} must assert readiness over HTTP, not compose health: ${call}`);
     }
     assert.match(source, /dc\(\['up', '-d', '--no-deps'[^\]]*\]/u, `${file} must still start services`);
+  }
+});
+
+test('streaming dumpArchiveToFile, listArchiveFile, and restoreArchiveFile pipe without buffering and preserve EPIPE/integrity guards', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'maintenance-stream-transport-'));
+  t.after(() => rm(directory, {recursive: true, force: true}));
+
+  const fakeDockerScript = join(directory, 'fake-docker.mjs');
+  const recordFile = join(directory, 'record.json');
+  await writeFile(fakeDockerScript, `
+    import fs from 'node:fs';
+    import crypto from 'node:crypto';
+    const args = process.argv.slice(2);
+    const mode = process.env.FAKE_DOCKER_MODE || 'ok';
+    (async () => {
+      if (args.includes('ps') && args.includes('-q')) {
+        process.stdout.write('a'.repeat(64) + '\\n');
+        process.exit(0);
+      }
+      if (args[0] === 'exec' && args.includes('pg_dump')) {
+        fs.writeFileSync(${JSON.stringify(recordFile)}, JSON.stringify({args, pgpassword: process.env.PGPASSWORD ?? null}));
+        if (mode === 'dump-invalid-magic') {
+          process.stdout.write(Buffer.from('NOTPG-invalid-stream'));
+          process.exit(0);
+        }
+        if (mode === 'dump-partial-fail') {
+          process.stdout.write(Buffer.from('PGDMP-partial-bytes'));
+          process.stderr.write('PGPASSWORD=leak-me fatal dump failure');
+          process.exit(1);
+        }
+        process.stdout.write(Buffer.from('PGDMP'));
+        const chunk = Buffer.alloc(64 * 1024, 0x42);
+        for (let i = 0; i < 64; i++) {
+          if (!process.stdout.write(chunk)) {
+            await new Promise(resolve => process.stdout.once('drain', resolve));
+          }
+        }
+        await new Promise(resolve => process.stdout.end(resolve));
+        process.exitCode = 0;
+        return;
+      }
+      if (args[0] === 'exec' && args.includes('pg_restore') && args.includes('--list')) {
+        if (mode === 'list-fail') {
+          process.stderr.write('restore list boom');
+          process.exit(1);
+        }
+        if (mode === 'list-early-exit') {
+          process.stdin.once('data', () => {
+            process.stdout.write('TABLE DATA public global_settings\\nTABLE DATA public schema_meta\\n');
+            process.exit(0);
+          });
+          process.stdin.resume();
+          return;
+        }
+        const chunks = [];
+        for await (const c of process.stdin) chunks.push(c);
+        process.stdout.write('TABLE DATA public global_settings\\nTABLE DATA public schema_meta\\n');
+        process.exit(0);
+      }
+      if (args[0] === 'exec' && args.includes('pg_restore')) {
+        if (mode === 'restore-fail') {
+          process.stderr.write('password=secret-db-pass restore error');
+          process.exit(1);
+        }
+        const hash = crypto.createHash('sha256');
+        let total = 0;
+        for await (const c of process.stdin) { hash.update(c); total += c.length; }
+        fs.writeFileSync(${JSON.stringify(recordFile)}, JSON.stringify({args, pgpassword: process.env.PGPASSWORD ?? null, total, sha256: hash.digest('hex')}));
+        process.exit(0);
+      }
+      process.exit(2);
+    })().catch(error => {
+      process.stderr.write(String(error?.stack || error));
+      process.exit(3);
+    });
+  `);
+
+  const dockerShim = join(directory, 'docker-shim');
+  if (process.platform !== 'win32') {
+    await writeFile(dockerShim, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeDockerScript)} "$@"\n`, {mode: 0o755});
+  }
+  const transportFor = mode => {
+    const commandEnv = {...process.env, FAKE_DOCKER_MODE: mode};
+    if (process.platform === 'win32') {
+      return createMaintenanceTransport({
+        compose: ['compose', '-p', 'fixture'],
+        commandEnv,
+        run: (args, input, env = commandEnv, allowed = [0]) => {
+          const result = spawnSync(process.execPath, [fakeDockerScript, ...args], {input, env});
+          if (isRunFailure(result, allowed)) throw new Error(runFailureMessage(args, result));
+          return result.stdout;
+        },
+        spawn: (_binary, args, options) => spawn(process.execPath, [fakeDockerScript, ...args], options),
+      });
+    }
+    return createMaintenanceTransport({
+      compose: ['compose', '-p', 'fixture'],
+      commandEnv,
+      dockerBinary: dockerShim,
+    });
+  };
+
+  // 1. Streaming dumpArchiveToFile creates a 0o600 gzipped PGDMP file and passes PGPASSWORD only via env.
+  const backupPath = join(directory, 'maintenance-test.dump.gz');
+  const dumpResult = await transportFor('ok').dumpArchiveToFile({
+    role: 'ds_maint',
+    password: 'super-secret-dump-pass',
+    database: 'deepsonar',
+    filePath: backupPath,
+  });
+  assert.equal(dumpResult.uncompressedBytes, 5 + 64 * 64 * 1024);
+  if (process.platform !== 'win32') assert.equal((await stat(backupPath)).mode & 0o777, 0o600);
+  const dumpRecord = JSON.parse(await readFile(recordFile, 'utf8'));
+  assert.equal(dumpRecord.pgpassword, 'super-secret-dump-pass');
+  assert.equal(JSON.stringify(dumpRecord.args).includes('super-secret-dump-pass'), false);
+  const onDisk = await readFile(backupPath);
+  assert.equal(createHash('sha256').update(onDisk).digest('hex'), dumpResult.sha256);
+  const expectedUncompressedHash = createHash('sha256').update(gunzipSync(onDisk)).digest('hex');
+
+  // 2. Partial dump failure and invalid magic must preserve existing backup and leave no temp files.
+  await assert.rejects(
+    transportFor('dump-partial-fail').dumpArchiveToFile({role: 'ds_maint', password: 'pw', database: 'deepsonar', filePath: backupPath}),
+    error => /docker exec exit 1/.test(error.message) && !error.message.includes('leak-me'),
+  );
+  assert.equal(createHash('sha256').update(await readFile(backupPath)).digest('hex'), dumpResult.sha256);
+  await assert.rejects(
+    transportFor('dump-invalid-magic').dumpArchiveToFile({role: 'ds_maint', password: 'pw', database: 'deepsonar', filePath: join(directory, 'bad.dump.gz')}),
+    /nonempty PostgreSQL custom archive/,
+  );
+  assert.equal((await readdir(directory)).some(name => name.endsWith('.tmp') || name === 'bad.dump.gz'), false);
+
+  // 3. listArchiveFile tolerates early child exit 0 (EPIPE) on valid archive,
+  //    but still rejects wrong checksum or corrupt trailing gzip bytes!
+  const listEarly = await transportFor('list-early-exit').listArchiveFile({filePath: backupPath, expectedHash: dumpResult.sha256});
+  assert.match(listEarly.stdout, /TABLE DATA public global_settings/);
+  await assert.rejects(
+    transportFor('list-early-exit').listArchiveFile({filePath: backupPath, expectedHash: '0'.repeat(64)}),
+    /checksum/,
+  );
+  const corruptTailPath = join(directory, 'corrupt-tail.dump.gz');
+  await durablePrivateWrite(corruptTailPath, Buffer.concat([onDisk, Buffer.from('corrupt-gzip-tail')]));
+  await assert.rejects(
+    transportFor('list-early-exit').listArchiveFile({filePath: corruptTailPath}),
+  );
+  await assert.rejects(
+    transportFor('list-fail').listArchiveFile({filePath: backupPath, expectedHash: dumpResult.sha256}),
+    /docker exec exit 1/,
+  );
+
+  // 4. restoreArchiveFile streams full uncompressed payload and keeps PGPASSWORD off argv.
+  await transportFor('ok').restoreArchiveFile({
+    role: 'ds_maint',
+    password: 'super-secret-restore-pass',
+    database: 'ds_upgrade_candidate',
+    filePath: backupPath,
+    expectedHash: dumpResult.sha256,
+  });
+  const restoreRecord = JSON.parse(await readFile(recordFile, 'utf8'));
+  assert.equal(restoreRecord.pgpassword, 'super-secret-restore-pass');
+  assert.equal(JSON.stringify(restoreRecord.args).includes('super-secret-restore-pass'), false);
+  assert.equal(restoreRecord.total, dumpResult.uncompressedBytes);
+  assert.equal(restoreRecord.sha256, expectedUncompressedHash);
+  await assert.rejects(
+    transportFor('restore-fail').restoreArchiveFile({
+      role: 'ds_maint',
+      password: 'pw',
+      database: 'ds_upgrade_candidate',
+      filePath: backupPath,
+      expectedHash: dumpResult.sha256,
+    }),
+    error => /docker exec exit 1/.test(error.message) && !error.message.includes('secret-db-pass'),
+  );
+  await assert.rejects(
+    transportFor('ok').restoreArchiveFile({
+      role: 'ds_maint',
+      password: 'pw',
+      database: 'ds_upgrade_candidate',
+      filePath: backupPath,
+      expectedHash: '0'.repeat(64),
+    }),
+    /checksum/,
+  );
+
+  // 5. Broadly readable backup file is rejected before streaming on POSIX.
+  if (process.platform !== 'win32') {
+    await chmod(backupPath, 0o644);
+    await assert.rejects(
+      transportFor('ok').listArchiveFile({filePath: backupPath, expectedHash: dumpResult.sha256}),
+      /unsafe permissions/,
+    );
   }
 });

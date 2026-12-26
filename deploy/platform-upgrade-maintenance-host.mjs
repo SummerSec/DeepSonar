@@ -3,9 +3,8 @@ import {durableRename} from './platform-upgrade-filesystem.mjs';
 import {resolve, dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createHash, randomBytes} from 'node:crypto';
-import {gzipSync} from 'node:zlib';
 import {hostAdapter, platformValues} from './platform-upgrade-host.mjs';
-import {assertDrained, forwardVersion, verifyBackup} from './platform-upgrade.mjs';
+import {assertDrained, forwardVersion} from './platform-upgrade.mjs';
 import {createDatabaseFence, databaseIdentity} from './platform-upgrade-database.mjs';
 import {createCandidateManager} from './platform-upgrade-candidate.mjs';
 import {runMaintenanceUpgrade} from './platform-upgrade-maintenance.mjs';
@@ -202,8 +201,13 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
       },
       verifyBackup: backup => adapter.verifyBackup(state, backup),
       runRestore: async ({database, backup}) => {
-        const {dump} = verifyBackup(await readFile(resolve(recovery, backup.file)), backup.sha256);
-        transport.archive({action: 'pg_restore', ...saved.admin, port: saved.source.port, database, input: dump});
+        await transport.restoreArchiveFile({
+          ...saved.admin,
+          port: saved.source.port,
+          database,
+          filePath: resolve(recovery, backup.file),
+          expectedHash: backup.sha256,
+        });
       },
       runTargetCli: input => transport.schema({image: image(state), ...saved.admin, port: saved.source.port, database: input.candidate_database, reset_role_identity: state.plan.reset_role_identity === true, source_schema_sha256: state.plan.source_schema_sha256, ...input}),
     });
@@ -395,8 +399,7 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
       const saved = await secrets(state), file = `maintenance-${state.generation}.dump.gz`, path = resolve(recovery, file);
       if (state.receipts.backup) {await adapter.verifyBackup(state, state.receipts.backup); return state.receipts.backup;}
       await (await fenceFor(state)).verify(); await checkClaims(state);
-      const bytes = gzipSync(transport.archive({action: 'pg_dump', ...saved.admin, port: saved.source.port, database: saved.source.database}));
-      const {hash: sha256} = verifyBackup(bytes); await durablePrivateWrite(path, bytes);
+      const {sha256} = await transport.dumpArchiveToFile({...saved.admin, port: saved.source.port, database: saved.source.database, filePath: path});
       const receipt = {file, sha256, operation_id: state.generation.replaceAll('-', ''), source_database: saved.source.database, fence_epoch: state.generation};
       if (saved.opensandbox?.serverChanged) {
         receipt.opensandbox_backup = await backupOpenSandboxData({dc, run, commandEnv, schedulerImage: image(state), recovery, generation: state.generation, storageMount: saved.opensandbox.storageMount, durablePrivateWrite});
@@ -416,8 +419,10 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
     },
     async verifyBackup(state, backup) {
       if (backup.file !== `maintenance-${state.generation}.dump.gz`) throw new Error('backup binding mismatch');
-      const {dump} = verifyBackup(await readFile(resolve(recovery, backup.file)), backup.sha256);
-      const list = run(['exec', '-i', transport.pgContainer(), 'pg_restore', '--list'], dump).toString();
+      const {stdout: list} = await transport.listArchiveFile({
+        filePath: resolve(recovery, backup.file),
+        expectedHash: backup.sha256,
+      });
       if (!list.includes('TABLE DATA public global_settings') || !list.includes('TABLE DATA public schema_meta')) throw new Error('backup required tables missing');
       const saved = await readPrivateJson(secretPath(state));
       if (saved?.opensandbox?.serverChanged || backup.opensandbox_backup) {
