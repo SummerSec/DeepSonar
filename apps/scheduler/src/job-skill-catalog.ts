@@ -301,6 +301,66 @@ async function sourceStillValid(db: CatalogDb, projectId: string, source: Frozen
     && epoch(current.project_revocation_epoch) === source.project_revocation_epoch);
 }
 
+export interface FrozenJobSkillCatalogCounts {
+  readonly sourceCount: number;
+  readonly moduleCount: number;
+}
+
+/**
+ * 统计经完整性核验的冻结外部 Skill 源数与模块数（零自由文本、零 DB/CAS I/O）。
+ * 任一结构、项目归属、hash 或字段异常一律 fail closed 返回全零。
+ */
+export function countFrozenJobSkillCatalog(
+  frozen: FrozenJobSkillCatalog | null | undefined,
+  expectedProjectId?: string,
+): FrozenJobSkillCatalogCounts {
+  const zero: FrozenJobSkillCatalogCounts = { sourceCount: 0, moduleCount: 0 };
+  if (
+    !frozen
+    || typeof frozen !== "object"
+    || frozen.schema !== SCHEMA
+    || typeof frozen.project_id !== "string"
+    || !frozen.project_id.trim()
+    || !Array.isArray(frozen.sources)
+    || !Array.isArray(frozen.extensions)
+  ) {
+    return zero;
+  }
+  if (expectedProjectId !== undefined && frozen.project_id !== expectedProjectId) {
+    return zero;
+  }
+  if (frozen.extensions.length > 0) {
+    return zero;
+  }
+  try {
+    if (frozen.catalog_hash !== sha256(canonical(frozenCatalogHashInput(frozen, frozen.project_id)))) {
+      return zero;
+    }
+  } catch {
+    return zero;
+  }
+  let sourceCount = 0;
+  let moduleCount = 0;
+  for (const source of frozen.sources) {
+    if (!source || typeof source !== "object" || Array.isArray(source)) {
+      return zero;
+    }
+    if (typeof source.module_count !== "number" || !Number.isSafeInteger(source.module_count) || source.module_count < 0) {
+      return zero;
+    }
+    if (source.module_count === 0) continue;
+    if (typeof source.manifest_hash !== "string" || !HASH_RE.test(source.manifest_hash)) {
+      return zero;
+    }
+    if (!Number.isSafeInteger(moduleCount + source.module_count)) {
+      return zero;
+    }
+    sourceCount += 1;
+    moduleCount += source.module_count;
+  }
+  return { sourceCount, moduleCount };
+}
+
 /** Resolve only frozen bytes, intersected with the current irreversible revocation epochs. */
 export async function loadJobSkillCatalog(
   db: CatalogDb,

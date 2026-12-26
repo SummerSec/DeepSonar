@@ -279,6 +279,24 @@ export function normalizeFindingProposal(
 }
 
 /**
+ * 解析最终落库的 `findings.severity`：
+ * - 显式提交的策略 `severity` 优先，不被 CVSS 重算结果覆盖；
+ * - 仅在未提供 `severity` 时，若 CVSS 为受支持版本则回填 `base_severity`（`none` 记为 `null`）；
+ * - `scoring_json` 始终保留系统重算分数与 `base_severity` 作为可审计参考。
+ */
+export function resolveFindingSeverity(
+  normalized: Pick<NormalizedFindingProposal, "severity" | "scoring">,
+): Severity | null {
+  if (normalized.severity) return normalized.severity;
+  if (normalized.scoring?.status === "supported") {
+    return normalized.scoring.base_severity === "none" || normalized.scoring.base_severity === null
+      ? null
+      : normalized.scoring.base_severity;
+  }
+  return null;
+}
+
+/**
  * Only canvasless `goal_dispatcher` system Jobs without `emit_finding` may omit
  * a Canvas-frozen Finding protocol. Every Canvas-bound or finding-capable Job
  * must still fail closed with `FROZEN_FINDING_PROTOCOL_MISSING`.

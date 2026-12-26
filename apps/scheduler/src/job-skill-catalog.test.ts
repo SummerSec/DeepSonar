@@ -3,7 +3,7 @@ import test from "node:test";
 import { createHash } from "node:crypto";
 import { setSharedAssetBlobStoreForTests, type BlobStore } from "./blob-store/index.js";
 import { contentHashOf, listAvailableSkillsFromCatalog, pullSkillFromCatalog, type SourceModule } from "./skill-sources.js";
-import { encodeSkillSourceManifest, freezeJobSkillCatalog, jobSkillCatalogStaleNotice, loadJobSkillCatalog, pullFrozenJobSkill, JobSkillCatalogError } from "./job-skill-catalog.js";
+import { countFrozenJobSkillCatalog, encodeSkillSourceManifest, freezeJobSkillCatalog, jobSkillCatalogStaleNotice, loadJobSkillCatalog, pullFrozenJobSkill, JobSkillCatalogError } from "./job-skill-catalog.js";
 import { sharedAssetBlobUri } from "./blob-store/index.js";
 import { listHubSkillSourceCatalog } from "./domains/project-skill-allowlist/catalog.js";
 import { handleCapabilityDiscovery } from "./domains/capability-pack/discovery.js";
@@ -276,5 +276,31 @@ test("#954 快照冻结 Skill 目录新鲜度，陈旧时不阻断但给出 warn
     assert.equal(neverSynced.stale, true);
     assert.equal(neverSynced.sources[0]!.age_seconds, null);
     assert.match(jobSkillCatalogStaleNotice(neverSynced) ?? "", /从未成功同步/);
+  } finally { setSharedAssetBlobStoreForTests(null); }
+});
+
+test("countFrozenJobSkillCatalog aggregates valid sources and fails closed on tampering", async () => {
+  const { db, sources } = fixture();
+  try {
+    const frozen = await freezeJobSkillCatalog(db, PROJECT);
+    assert.deepEqual(countFrozenJobSkillCatalog(frozen, PROJECT), { sourceCount: 2, moduleCount: 2 });
+    // 零模块源不计入 sourceCount。
+    sources[1]!.catalog_json = [];
+    sources[1]!.catalog_snapshot_hash = null;
+    const withEmpty = await freezeJobSkillCatalog(db, PROJECT);
+    assert.deepEqual(countFrozenJobSkillCatalog(withEmpty, PROJECT), { sourceCount: 1, moduleCount: 1 });
+    // 缺失、篡改 hash、跨项目、非空 extensions 一律 fail closed 返回全零。
+    assert.deepEqual(countFrozenJobSkillCatalog(undefined, PROJECT), { sourceCount: 0, moduleCount: 0 });
+    assert.deepEqual(countFrozenJobSkillCatalog(null, PROJECT), { sourceCount: 0, moduleCount: 0 });
+    assert.deepEqual(countFrozenJobSkillCatalog(frozen, OTHER), { sourceCount: 0, moduleCount: 0 });
+    assert.deepEqual(countFrozenJobSkillCatalog({ ...frozen, catalog_hash: "0".repeat(64) }, PROJECT), { sourceCount: 0, moduleCount: 0 });
+    assert.deepEqual(countFrozenJobSkillCatalog({ ...frozen, extensions: [frozen.sources[0]!] }, PROJECT), { sourceCount: 0, moduleCount: 0 });
+    assert.deepEqual(
+      countFrozenJobSkillCatalog({
+        ...frozen,
+        sources: [{ ...frozen.sources[0]!, manifest_hash: "invalid" }],
+      }, PROJECT),
+      { sourceCount: 0, moduleCount: 0 },
+    );
   } finally { setSharedAssetBlobStoreForTests(null); }
 });

@@ -11,7 +11,8 @@ import { analysisCompleteGateExpected, type AnalysisGateEffectReconciliation } f
 import { readCanvasEffectCloseSummary } from "../hub-orchestration/close-gate.js";
 import { allowedVerifyTriggerFindingIds } from "../hub-orchestration/waiting-evidence-batch.js";
 import { createHash } from "node:crypto";
-import { assertNormalizedFindingCandidateGate } from "../../finding-impact.js";
+import { assertNormalizedFindingCandidateGate, type SkillDiscoveryReferenceHint } from "../../finding-impact.js";
+import { countFrozenJobSkillCatalog, type FrozenJobSkillCatalog } from "../../job-skill-catalog.js";
 import { findingSourceDigest } from "../artifacts/model.js";
 import { admitTaskOutcomeCandidate } from "../../task-outcome-admission.js";
 import {
@@ -73,7 +74,7 @@ import {
   listHubAgentCliCatalog,
   listHubProviderCatalog,
 } from "../project-agent-allowlist/index.js";
-import { normalizeFindingProposal } from "../../finding-protocol.js";
+import { normalizeFindingProposal, resolveFindingSeverity } from "../../finding-protocol.js";
 import { resolveDerivedFromFindings, sameCanvasDerivedFromTargetNodeIds } from "../../finding-derivation.js";
 import {
   assertComposeFindingInScope,
@@ -316,6 +317,29 @@ async function markJobWaitingHuman(tx: EventIngestionTransaction, jobId: string)
   await tx`
     UPDATE canvas_nodes SET status = 'waiting_human', updated_at = now()
     WHERE job_id = ${jobId} AND node_type IN ('job', 'intent', 'report')`;
+}
+
+const SKILL_DISCOVERY_TOOL_ORDER = ["search_skills", "list_available_skills", "pull_skill"] as const;
+
+function resolveOptionalSkillDiscoveryHint(job: Record<string, unknown>): SkillDiscoveryReferenceHint | undefined {
+  const snapshot = job.agent_snapshot_json;
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return undefined;
+  const record = snapshot as {
+    platform_tools?: unknown;
+    job_skill_catalog?: FrozenJobSkillCatalog | null;
+  };
+  if (!Array.isArray(record.platform_tools)) return undefined;
+  const allowed = new Set(record.platform_tools.filter((tool): tool is string => typeof tool === "string"));
+  const tools = SKILL_DISCOVERY_TOOL_ORDER.filter((tool) => allowed.has(tool));
+  if (tools.length === 0) return undefined;
+  const projectId = typeof job.project_id === "string" ? job.project_id : "";
+  const counts = countFrozenJobSkillCatalog(record.job_skill_catalog, projectId);
+  if (counts.sourceCount <= 0 || counts.moduleCount <= 0) return undefined;
+  return {
+    source_count: counts.sourceCount,
+    module_count: counts.moduleCount,
+    tools,
+  };
 }
 
 export function createEventIngestionSideEffectApplication(
@@ -1594,12 +1618,7 @@ export function createEventIngestionSideEffectApplication(
           f.scoring ? "scoring" : "profile",
         );
       }
-      const severity =
-        normalized.scoring?.status === "supported"
-          ? normalized.scoring.base_severity === "none"
-            ? null
-            : normalized.scoring.base_severity
-          : (normalized.severity ?? null);
+      const severity = resolveFindingSeverity(normalized);
       const canvasId = (job.canvas_id as string | null) ?? null;
       let composeSeedFindingIds: Set<string> | undefined;
       if (canvasId) {
@@ -1641,7 +1660,11 @@ export function createEventIngestionSideEffectApplication(
       const derivedFrom = normalized.derived_from_finding_ids
         ? await resolveDerivedFromFindings(tx, { projectId: job.project_id as string, canvasId, composeSeedFindingIds, rawIds: normalized.derived_from_finding_ids })
         : null;
-      assertNormalizedFindingCandidateGate(normalized, { outcomeEvidenceRefs: outcomeAdmission?.claim?.evidence_refs, derivedFromIds: derivedFrom?.ids });
+      assertNormalizedFindingCandidateGate(normalized, {
+        outcomeEvidenceRefs: outcomeAdmission?.claim?.evidence_refs,
+        derivedFromIds: derivedFrom?.ids,
+        skillDiscoveryHint: resolveOptionalSkillDiscoveryHint(job as Record<string, unknown>),
+      });
 
       const artifact = await persistArtifact(tx, {
         projectId: job.project_id as string,
