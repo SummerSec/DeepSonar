@@ -21,6 +21,9 @@ test("GET /projects/:id/skill-observability separates catalog scopes, denominato
     const foreign = await seedKnowledgeJob(db, undefined, tools);
     const secondAttempt = randomUUID();
 
+    // 遵循 job_attempts_one_active_idx：先结束首次 attempt，再插入第二次活跃 attempt。
+    await db`UPDATE job_attempts SET status = 'failed', phase = 'terminal', finished_at = now()
+      WHERE id = ${pulled.attemptId}`;
     await db`INSERT INTO job_attempts(id, job_id, attempt_no, phase, session_id)
       VALUES(${secondAttempt}, ${pulled.jobId}, 2, 'agent.ready', ${`session-2-${pulled.jobId}`})`;
 
