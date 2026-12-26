@@ -1,5 +1,42 @@
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-26
+
+### 新增
+
+- **项目共享资产默认开启 90 天可恢复归档并简化保留策略文案（#1847，Schema 104）**。
+  - 更新 `database/schema.sql` 与 `apps/scheduler/src/schema-version.ts`（`SCHEMA_VERSION = 104`，2026-12-26 核对），项目共享资产保留策略默认开启 90 天可恢复归档（保护活跃作业/引用/附件且不物理删 Blob），同步精简 Web 管理界面保留策略冗长说明。
+- **项目与全局知识目录默认按 Agent 有用倒序排序（#1848）**。
+  - 将 `GET /knowledge` 与 `GET /projects/:id/knowledge` 默认排序调整为 `sort=helpful`、`order=desc`（同分按 `updated_at DESC, id DESC`），前端列表请求显式透传 `sort`/`order` 防混版漂移，并同步 `docs/PROJECT_KNOWLEDGE.md`、`docs/architecture/09-interface-specs.md`、`skills/deepsonar-management/references/api.md` 与浏览器回归测试。
+- **完成 `#1849` 内核证据准入、零大模型验证与 Skill 渐进披露系列能力（11 个仓库内实现 PR）**：
+  - **确定性 PoC 验证器接入调度器执行主循环（#1862）**：新增 `apps/scheduler/src/verify-deterministic.ts` 并接入 `dispatcher.ts` 执行主循环；对 `replay_forbidden_effect_unknown`、`replay_policy_never`、`target_scope_out_of_bounds`、`authorization_not_verified` 等拒绝/越权/不可重放错误返回 `status: "blocked"`（在 `provision` 前终止为 `DETERMINISTIC_VERIFY_BLOCKED`），严禁回退 LLM 沙箱。
+  - **独立验证触发三分法与硬依赖三层状态边界（#1860）**：区分独立验证触发路径并收敛硬依赖三层状态判定，补齐 `src/verify-independent-trigger.test.ts` 与 `target-authorization.integration.test.ts` 回归。
+  - **DeepSonar-Vulnology 支持 `platform_verifier` 真证据派生与 CAS Blob 摘要权威锚定（#1863）**：`VulnologyEvidenceRequest` 支持 `cas://sha256/<64hex>`（严格拒绝路径穿越），追加限定 `platform_verifier` 实测摘要的权威清单校验，伪造角色/同源 `originJobId`/未冻结摘要均 fail closed，缺权威清单时落 `deduction_only`，补齐 `src/vulnology-cas-anchor.test.ts`。
+  - **收紧三类安全 profile 准入门禁并停止 CVSS 覆盖显式定级（#1857）**：`emit_finding` 严格覆盖 `security.vulnerability` / `security.misconfig` / `security.secret` 的实证引用与影响门禁，显式 `severity` 不再被 CVSS 覆盖。
+  - **发现详情常显形式化验证未执行与关闭状态（#1858）**：`FindingVulnologyPanel` 始终可见并明确区分未执行与已关闭状态，避免用户误判为已通过。
+  - **压缩 `capabilities` compact 视图并新增 Pi Shell 大输出落盘截断（#1861）**：在 `packages/runtime-sandbox/src/pi-shell-output-spill.ts` 落盘前对敏感环境变量值、Bearer/URL userinfo/KV 密钥进行脱敏（目录 `0o700`、文件 `0o600`），仅当前沙箱会话临时目录且在正常结束时尝试清理（单测已覆盖脱敏与清理命令文本，尚未实测真实文件系统删除及异常退出/快照残留）。
+  - **项目级只读共享覆盖面视图与跨画布去重提示（#1864）**：新增 `GET /projects/:id/coverage` 与 `list_coverage_frontier` `scope: "project"`（含 `dedupe_hints`），严格通过 `isBlindCoverageScope` 禁止独立盲审作用域读取跨画布覆盖面，错误消息包含字段路径且同步管理手册 `skills/deepsonar-management/references/api.md` 与 `docs/architecture/09-interface-specs.md`。
+  - **首轮提示补报冻结外部 Skill 整数计数与发现指针（#1855）**：在 `apps/scheduler/src/job-skill-catalog.ts` 新增 `countFrozenJobSkillCatalog`，首轮提示仅注入整数计数与按需发现指针，不展开全量目录。
+
+### 变更
+
+- **将 Pi Coding Agent 升级至 `1.12.0` 并对齐请求头覆盖优先级（#1851）**：同步更新运行时包锁文件、离线工具手册目录与 SDK 回归测试。
+- **同步 `v0.10.2` 随附运行镜像清单与平台镜像摘要（#1845）**：更新 `deploy/runtime-image-registry.json` 与 `deploy/.env.example`。
+- **同步 `v0.11.0` 发版前文档保鲜**：更新 `CHANGELOG.md`、`DESIGN.md`、`docs/README.md`、`docs/architecture/README.md`、`docs/architecture/01-system-specification.md` 与 `docs/architecture/09-interface-specs.md`（补齐 `FR-CANVAS-005` 项目级只读覆盖面与盲审隔离范围，同步 `#1862` 调度器接线现状）。
+
+### 修复
+
+- **升级备份、校验与恢复全链路改为流式读写以解除大库上限（#1852）**：消除大库升级路径的全量内存缓冲瓶颈。
+- **Skill 源启动同步跳过已完成源并收敛非限流重试（#1853）**：减少启动期对已完成源的冗余拉取与非限流失败重试风暴。
+- **报告共享资产按 ADR-0033 分层配额装入并保留必需输入（#1854）**：修复报告生成时共享资产装入配额挤掉必需输入的问题（输入标记已记录遗漏数与不完整状态；合并后复核指出普通报告正文路径尚未强制披露该缺失状态，最终人可读提示完整性待后续核验修复）。
+- **目标自动补位摘要仅输出已确认且按簇去重的发现并补齐分态计数（#1856）**：避免未确认或重复簇发现污染 `goal_dispatcher` 摘要判断。
+
+### 升级注意事项
+
+- **数据库基线由 `v0.10.2`（Schema `103`）升级至 `v0.11.0`（Schema `104`，2026-12-26 核对，常量见 `apps/scheduler/src/schema-version.ts`）**：本版本因 `#1847` 将项目共享资产保留策略默认为 90 天可恢复归档而递增 `SCHEMA_VERSION` 至 `104`；非空旧库无启动期自动增量迁移，升级前必须先备份并验证可恢复，先执行 `pnpm db:rebuild -- --plan` 核对计划，再经受控维护升级路径重建。
+- **未实测边界与开放 Issue 声明**：`#1845`、`#1847`、`#1848`、`#1851`–`#1858`、`#1860`–`#1864` 共 16 项主线改动在各自最终 head SHA 通过 GitHub Actions 隔离 Linux 工程门禁（含契约、运行时、真实 PostgreSQL 集成、镜像与文件体积等适用检查）；本发版准备 PR 须全绿后方可打 `v0.11.0` 标签。**生产宿主机部署、真实模型与在线沙箱下的漏洞发现/收敛率、误报拦截率、Token 节省幅度、在线确定性重放延迟、CAS 卷运行期回收及真实大库流式升级均未实测，保持 `unknown`**。`#1849` 关联的 P2-3 外部独立技能仓库不在本仓提交范围内。仓库当前仍保留开放 Issue：`#1850`、`#1849`、`#1846`、`#1822` 与 `#1693`。
+- **运行时镜像与平台镜像摘要口径**：首次安装、升级与核对同版本不可变平台镜像及运行时镜像 digest 时，必须以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，勿以 tag 快照内的 `deploy/.env.example` 替代。
+
 ## [0.10.2] - 2026-12-25
 
 ### 新增
@@ -2733,3 +2770,4 @@
 [0.10.0]: https://github.com/SummerSec/DeepSonar/compare/v0.9.1...v0.10.0
 [0.10.1]: https://github.com/SummerSec/DeepSonar/compare/v0.10.0...v0.10.1
 [0.10.2]: https://github.com/SummerSec/DeepSonar/compare/v0.10.1...v0.10.2
+[0.11.0]: https://github.com/SummerSec/DeepSonar/compare/v0.10.2...v0.11.0

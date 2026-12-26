@@ -1,7 +1,7 @@
 # DeepSonar 系统架构设计
 
 > 状态：**as-built 与规范索引**。实现、规范和验证证据分别记录。
-> 同步日期：2026-12-25
+> 同步日期：2026-12-26
 
 先读 [DESIGN 摘要](../../DESIGN.md)了解系统如何执行任务。要定位具体规则，按下表选择视图；要判断由谁维护，查[权威归属与迁移表](#2-权威归属与迁移表)。
 
@@ -61,9 +61,9 @@
 | 全局 Git Skill 源 | IR-007 / FR-CAP-003 / FR-KNOW-002；[候选数据](08-data-architecture.md#skill-源已批准目录与候选960)、[审批接口](09-interface-specs.md#全局-skill-源候选审批960) | 官方发行目录自动发布。第三方沿用精确候选审批。旧 Job 保留冻结版本。 |
 | 项目 Memory / Skill | FR-KNOW-001 / FR-KNOW-002；06 / 08 / 09 / 10；[项目知识](../PROJECT_KNOWLEDGE.md) | 显式沉淀（短标签拆分）、中英文分词检索、同项目有界目录摘要（跨项目零 CAS 读隔离）、Hub 首轮复用基线（#1790 / #1793）、人类维护、软件版本过滤、按版本反馈及可恢复下架。旧采集和批量整理退役，`backfill` 只读历史；[ADR 0023](adr/0023-project-knowledge-collection.md)和 [ADR 0024](adr/0024-project-knowledge-batching-admission.md)记录历史批量路径。 |
 | 可信目标与评审 | FR-TASK-006 / FR-TASK-007 / FR-FIND-008；[目标授权](adr/0011-trusted-target-authorization.md)、[任务下发](../TASK_DISPATCH_ACCEPTANCE.md)、[程序资格](../PROGRAM_ELIGIBILITY.md) | 只读 authority、目标 grant、技术 Verify 与提交资格互不替代。 |
-| Plan v2 与覆盖前沿 | FR-CAP-006 / FR-HUB-002 / FR-HUB-003 / FR-HUB-004 / FR-HUB-005 / FR-CANVAS-005；[ADR 0012](adr/0012-plan-v2-execution.md)、[ADR 0029](adr/0029-coverage-frontier-and-convergence-mode.md)、[ADR 0030](adr/0030-plan-v2-autonomous-dag-and-attestation-gate.md)、[Plan 专题](../PLAN_GAP_PROJECTION.md) | 目标 CAS 与内核默认预算自主 DAG、独立 `require_operator_attestation` 签收门、原累计预算、依赖、完成门与 Canvas 级定列覆盖前沿（不替代 Verify 与 goal_review）；旧写入契约仅作历史。 |
+| Plan v2 与覆盖前沿 | FR-CAP-006 / FR-HUB-002 / FR-HUB-003 / FR-HUB-004 / FR-HUB-005 / FR-CANVAS-005；[ADR 0012](adr/0012-plan-v2-execution.md)、[ADR 0029](adr/0029-coverage-frontier-and-convergence-mode.md)、[ADR 0030](adr/0030-plan-v2-autonomous-dag-and-attestation-gate.md)、[Plan 专题](../PLAN_GAP_PROJECTION.md) | 目标 CAS 与内核默认预算自主 DAG、独立 `require_operator_attestation` 签收门、原累计预算、依赖、完成门、Canvas 级定列覆盖前沿及项目级只读共享覆盖面视图（#1864，独立盲审作用域禁止 `scope: "project"` 读取；不替代 Verify 与 goal_review）；旧写入契约仅作历史。 |
 | Finding 去重与强关系 | FR-RSCH-001 / FR-FIND-007 / FR-FIND-009；[研究](../PROJECT_FINDING_RESEARCH.md)、[去重策略](../../apps/scheduler/src/domains/finding-research/policy.ts)、[ADR 0014](adr/0014-operator-finding-identity.md) | 去重按项目，画布只返回本画布成员使用的组；CJK 文本零交集不合并。技术验证、处置及公开强关系质量独立。 |
-| 技术验证、形式化门禁与人工处置 | FR-VERIFY-002 / FR-VERIFY-005 / FR-VERIFY-007 / FR-WEB-003 / FR-FACT-003；[人工确认漏洞](09-interface-specs.md#人工确认漏洞存在1264)、[Vulnology 运行基线](07-deployment-view.md#scheduler-内置-vulnology-运行基线1581)、[证据追踪](../EVIDENCE_TRACE.md) | 人工 `confirmed_vuln` 不改 Verify；Vulnology 默认启用平台自动组装与分级 fail-open（全局维持观察模式，管理员复核备注不绕过门禁，#1809 / #1816）；安全候选实施实证证据与 `observed_impact` 门禁，具备域无关托管确定性复现原语与中/低危 `platform_verifier` 快车道（高/严重维持双证，在线沙箱自动重放调度待接线，#1818）；按权限读取逐次处置和对应证据。 |
+| 技术验证、形式化门禁与人工处置 | FR-VERIFY-002 / FR-VERIFY-005 / FR-VERIFY-007 / FR-WEB-003 / FR-FACT-003；[人工确认漏洞](09-interface-specs.md#人工确认漏洞存在1264)、[Vulnology 运行基线](07-deployment-view.md#scheduler-内置-vulnology-运行基线1581)、[证据追踪](../EVIDENCE_TRACE.md) | 人工 `confirmed_vuln` 不改 Verify；Vulnology 默认启用平台自动组装与分级 fail-open（全局维持观察模式，管理员复核备注不绕过门禁，#1809 / #1816）；支持 `platform_verifier` 真证据派生与 CAS Blob 摘要权威锚定（#1863），发现详情常显形式化验证未执行/关闭状态（#1858）；安全候选实施三类安全 profile 准入门禁与 `observed_impact` 门禁（停止 CVSS 覆盖显式定级，#1857），落地独立验证触发三分法与硬依赖三层状态边界（#1860），并将确定性 PoC 验证器接入 `dispatcher.ts` 执行主循环（非重放/越权/未授权错误返回 `blocked` 不回退 LLM，真实沙箱/模型收益仍为 `unknown`，#1818 / #1862）；按权限读取逐次处置和对应证据。 |
 | 项目列表日期筛选 | FR-WEB-005，[时间口径](09-interface-specs.md#项目列表日期筛选1747) | 任务按创建、报告按生成、风险按首次发现时间查询。 |
 | 任务报告 | FR-RPT-001；08 / 09；[报告读者口径](09-interface-specs.md#任务总报告的读者口径125012512026-11-24) | 报告基于冻结输入（单项 `finding_report` 默认走免 LLM 沙箱确定性直出快速路径，#1796）；可信结果与审计投影全部在不可信正文之前。 |
 | 项目目标自动补位与交付摘要 | FR-TASK-009；08 / 09；[ADR 0034](adr/0034-project-goal-autodispatch.md)、[专题文档](../DELIVERY_AUTOMATION.md) | 零手工规则的单项目目标驱动自动补位（10 态槽位、`goal_dispatcher` 受治理控制面、同错连续熔断自动暂停与人工恢复重置 #1819、目标轮次人工补充回复与立即重评（#1839，schema 103）、项目目标条与无画布运行详情目标回复框及内联任务数量）及 Phase 2 只读基线核对摘要；旧手工规则整套退役。 |
