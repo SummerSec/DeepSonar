@@ -970,17 +970,25 @@ test("A-T1: capabilities projection supports compact index view while preserving
 
   assert.equal(full.view, "full");
   assert.equal(compact.view, "compact");
+  assert.equal(
+    compact.operation_url_template,
+    "/control/v1/jobs/00000000-0000-4000-8000-000000000001/operations/{operation_id}",
+  );
   assert.deepEqual(compact.operation_ids, full.operation_ids);
   assert.equal(compact.operations.length, full.operations.length);
   for (const op of compact.operations) {
     assert.equal("input_schema" in op, false, "compact view must omit inline input_schema");
     assert.equal("description" in op, false, "compact view must omit long description");
+    assert.equal("input_schema_url" in op, false, "compact view must omit per-item input_schema_url");
+    assert.equal("invoke_url" in op, false, "compact view must omit per-item invoke_url");
     assert.ok(Array.isArray(op.required_fields));
-    assert.ok(op.input_schema_url.includes(`/operations/${op.operation_id}`));
-    assert.ok(op.invoke_url.includes(`/operations/${op.operation_id}`));
   }
   const doneCompact = compact.operations.find((op) => op.operation_id === "mark_job_done");
   assert.ok(doneCompact?.required_fields.includes("summary"));
+
+  // full 视图保持完整字段不变
+  assert.ok(full.operations[0]?.input_schema_url.includes(`/operations/${full.operations[0].operation_id}`));
+  assert.ok(full.operations[0]?.invoke_url.includes(`/operations/${full.operations[0].operation_id}`));
 
   // verify 角色的 compact 视图同样反映 verdict 必填字段
   const verifyCompact = buildCapabilitiesProjection({
@@ -1001,7 +1009,65 @@ test("A-T1: capabilities projection supports compact index view while preserving
     compactBytes < fullBytes * 0.4,
     `compact capabilities (${compactBytes}B) should be <40% of full (${fullBytes}B)`,
   );
-  assert.match(compact.note, /input_schema_url/);
+  assert.match(compact.note, /operation_url_template/);
+  assert.doesNotMatch(compact.note, /input_schema_url|invoke_url/);
+
+  // 典型 audit 全量操作集回归：compact 体积远小于 full 且远低于 18,936 字符基线
+  const auditOpIds = [
+    "search_project_knowledge",
+    "read_project_knowledge",
+    "record_knowledge_feedback",
+    "submit_task_knowledge_suggestion",
+    "suggest_project_skills",
+    "record_skill_choice",
+    "list_available_skills",
+    "search_skills",
+    "pull_skill",
+    "list_capabilities",
+    "search_capabilities",
+    "describe_capability",
+    "list_shared_assets",
+    "request_shared_asset",
+    "publish_shared_asset",
+    "list_workspace_snapshots",
+    "publish_workspace_snapshot",
+    "graph_query",
+    "list_coverage_frontier",
+    "upsert_coverage_items",
+    "emit_progress",
+    "emit_fact",
+    "emit_finding",
+    "request_human",
+    "ack_human_message",
+    "mark_job_done",
+  ];
+  const auditFull = buildCapabilitiesProjection({
+    jobId: "00000000-0000-4000-8000-000000000001",
+    jobType: "audit",
+    projectId: "00000000-0000-4000-8000-000000000002",
+    canvasId: "00000000-0000-4000-8000-000000000003",
+    expiresAt: new Date("2030-01-01T00:00:00.000Z"),
+    operationIds: auditOpIds,
+  });
+  const auditCompact = buildCapabilitiesProjection({
+    jobId: "00000000-0000-4000-8000-000000000001",
+    jobType: "audit",
+    projectId: "00000000-0000-4000-8000-000000000002",
+    canvasId: "00000000-0000-4000-8000-000000000003",
+    expiresAt: new Date("2030-01-01T00:00:00.000Z"),
+    operationIds: auditOpIds,
+    view: "compact",
+  });
+  const auditFullChars = JSON.stringify(auditFull).length;
+  const auditCompactChars = JSON.stringify(auditCompact).length;
+  assert.ok(
+    auditCompactChars < 10_000,
+    `audit compact capabilities (${auditCompactChars} chars) should stay well below 18,936 baseline`,
+  );
+  assert.ok(
+    auditCompactChars < auditFullChars * 0.25,
+    `audit compact capabilities (${auditCompactChars} chars) should be <25% of full (${auditFullChars} chars)`,
+  );
 });
 
 test("A-T2: list_workspace_snapshots is registered as a read-only strict Job control operation", () => {

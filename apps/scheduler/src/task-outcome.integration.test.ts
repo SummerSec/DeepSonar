@@ -96,6 +96,7 @@ if (!testDatabaseUrl) {
       const finding = (proposal?: CandidateOutcomeClaim) => ({
         title: "Cross-account fixture response", summary: "The isolated fixture exposes a second test account resource through the observed response; this is a technical candidate only.",
         location: "fixture/api.ts:42", severity: "high" as const, evidence_refs: proposal?.evidence_refs ?? [],
+        impact: { observed_impact: "Observed cross-account resource fields in the isolated fixture response." },
         ...(proposal ? { outcome_claim: proposal } : {}),
       });
       const counts = async (context: Context) => {

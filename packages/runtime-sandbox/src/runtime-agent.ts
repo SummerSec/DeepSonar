@@ -38,6 +38,7 @@ import { createRuntimeStreamCheckpoint } from "./runtime-stream-fairness.js";
 import { MODEL_REQUEST_POLICY_PATH, MODEL_REQUEST_POLICY_SOURCE } from "./model-request-policy.js";
 import { PI_MAIN_REQUEST_BUDGET_PATH, PI_MAIN_REQUEST_BUDGET_SOURCE } from "./pi-main-request-budget.js";
 import { DEFAULT_SHELL_COMMAND_TIMEOUT_SEC, PI_SHELL_COMMAND_TIMEOUT_ENV, PI_SHELL_COMMAND_TIMEOUT_PATH, PI_SHELL_COMMAND_TIMEOUT_SOURCE } from "./pi-shell-timeout.js";
+import { DEFAULT_SHELL_OUTPUT_SPILL_CHARS, PI_SHELL_OUTPUT_SPILL_DIR, PI_SHELL_OUTPUT_SPILL_ENV, PI_SHELL_OUTPUT_SPILL_PATH, PI_SHELL_OUTPUT_SPILL_SOURCE } from "./pi-shell-output-spill.js";
 import { DEEPSONAR_CONTROL_CLI_ENV, DEEPSONAR_CONTROL_CLI_PATH, DEEPSONAR_CONTROL_CLI_SCRIPT_PATH, DEEPSONAR_CONTROL_CLI_SHIM_SOURCE, DEEPSONAR_CONTROL_CLI_SOURCE } from "./control-cli.js";
 import { createRuntimeWarningReporter, type RuntimeWarning } from "./runtime-warnings.js";
 import { classifyCliSessionResumeError, runtimeErrorText } from "./runtime-error-classification.js";
@@ -1139,6 +1140,9 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   const cliEnv: Record<string, string> = {
     ...runtimeCliEnv(spec.env),
     ...(piShellTimeoutEnabled ? { [PI_SHELL_COMMAND_TIMEOUT_ENV]: String(resolvedShellCommandTimeoutSec) } : {}),
+    ...(piShellTimeoutEnabled && !spec.env[PI_SHELL_OUTPUT_SPILL_ENV]
+      ? { [PI_SHELL_OUTPUT_SPILL_ENV]: String(DEFAULT_SHELL_OUTPUT_SPILL_CHARS) }
+      : {}),
   };
   const controlCliEnabled = !spec.readOnlyConversation
     && Boolean(cliEnv.DEEPSONAR_API_BASE_URL && cliEnv.DEEPSONAR_CONTROL_TOKEN_FILE);
@@ -1159,6 +1163,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   }
   if (piShellTimeoutEnabled) {
     runtimeSupportFiles.push([PI_SHELL_COMMAND_TIMEOUT_PATH, PI_SHELL_COMMAND_TIMEOUT_SOURCE]);
+    runtimeSupportFiles.push([PI_SHELL_OUTPUT_SPILL_PATH, PI_SHELL_OUTPUT_SPILL_SOURCE]);
   }
   const mcpConfigPath = `${RUNTIME_DIR}/mcp.json`;
   if (spec.provider !== "pi") {
@@ -1223,7 +1228,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
       piExtensions: [
         ...(spec.piExtensions ?? []),
         ...(piMainBudgetEnabled ? [PI_MAIN_REQUEST_BUDGET_PATH] : []),
-        ...(piShellTimeoutEnabled ? [PI_SHELL_COMMAND_TIMEOUT_PATH] : []),
+        ...(piShellTimeoutEnabled ? [PI_SHELL_COMMAND_TIMEOUT_PATH, PI_SHELL_OUTPUT_SPILL_PATH] : []),
       ],
     } : {}),
   };
@@ -1920,6 +1925,9 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     ? redactRuntimeSecrets(rawSession, secretValues) as SessionBundle
     : undefined;
   await host.run(`rm -rf -- ${shellQuote(RUNTIME_HOME)}`).catch((err) => warnSwallowedError("runtime-agent", "cleanup_runtime_home", err));
+  if (piShellTimeoutEnabled) {
+    await host.run(`rm -rf -- ${shellQuote(PI_SHELL_OUTPUT_SPILL_DIR)}`).catch((err) => warnSwallowedError("runtime-agent", "cleanup_shell_output_spill", err));
+  }
   // 结果已经进入调度器内存后立即从 Worker 工作区删除；即使后续解析失败也不遗留。
   // 每个 Job 随后还会由 dispatcher 销毁独立沙箱，这是显式清理之外的第二道保障。
   const cleanupPaths = [...(spec.resultFiles ?? [])]

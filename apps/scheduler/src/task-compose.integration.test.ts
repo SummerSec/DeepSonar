@@ -268,6 +268,7 @@ if (!testDatabaseUrl) {
           summary: "Additional evidence stays inside the frozen hiview module and supports the selected seed.",
           location: "hiview/services/follow.cpp:4",
           evidence_refs: ["hiview/services/follow.cpp:4"],
+          impact: { observed_impact: "Observed follow-on security impact inside the frozen hiview module." },
           profile: "security.vulnerability",
         },
       });

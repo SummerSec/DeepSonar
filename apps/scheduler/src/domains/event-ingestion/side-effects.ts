@@ -11,7 +11,7 @@ import { analysisCompleteGateExpected, type AnalysisGateEffectReconciliation } f
 import { readCanvasEffectCloseSummary } from "../hub-orchestration/close-gate.js";
 import { allowedVerifyTriggerFindingIds } from "../hub-orchestration/waiting-evidence-batch.js";
 import { createHash } from "node:crypto";
-import { assertNormalizedFindingCandidateGate } from "../../finding-impact.js";
+import { assertNormalizedFindingCandidateGate, resolveOptionalSkillDiscoveryHint } from "../../finding-impact.js";
 import { findingSourceDigest } from "../artifacts/model.js";
 import { admitTaskOutcomeCandidate } from "../../task-outcome-admission.js";
 import {
@@ -73,7 +73,7 @@ import {
   listHubAgentCliCatalog,
   listHubProviderCatalog,
 } from "../project-agent-allowlist/index.js";
-import { normalizeFindingProposal } from "../../finding-protocol.js";
+import { normalizeFindingProposal, resolveFindingSeverity } from "../../finding-protocol.js";
 import { resolveDerivedFromFindings, sameCanvasDerivedFromTargetNodeIds } from "../../finding-derivation.js";
 import {
   assertComposeFindingInScope,
@@ -1594,12 +1594,7 @@ export function createEventIngestionSideEffectApplication(
           f.scoring ? "scoring" : "profile",
         );
       }
-      const severity =
-        normalized.scoring?.status === "supported"
-          ? normalized.scoring.base_severity === "none"
-            ? null
-            : normalized.scoring.base_severity
-          : (normalized.severity ?? null);
+      const severity = resolveFindingSeverity(normalized);
       const canvasId = (job.canvas_id as string | null) ?? null;
       let composeSeedFindingIds: Set<string> | undefined;
       if (canvasId) {
@@ -1641,7 +1636,11 @@ export function createEventIngestionSideEffectApplication(
       const derivedFrom = normalized.derived_from_finding_ids
         ? await resolveDerivedFromFindings(tx, { projectId: job.project_id as string, canvasId, composeSeedFindingIds, rawIds: normalized.derived_from_finding_ids })
         : null;
-      assertNormalizedFindingCandidateGate(normalized, { outcomeEvidenceRefs: outcomeAdmission?.claim?.evidence_refs, derivedFromIds: derivedFrom?.ids });
+      assertNormalizedFindingCandidateGate(normalized, {
+        outcomeEvidenceRefs: outcomeAdmission?.claim?.evidence_refs,
+        derivedFromIds: derivedFrom?.ids,
+        skillDiscoveryHint: resolveOptionalSkillDiscoveryHint(job as Record<string, unknown>),
+      });
 
       const artifact = await persistArtifact(tx, {
         projectId: job.project_id as string,

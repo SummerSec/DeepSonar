@@ -60,6 +60,19 @@ export interface CoverageFrontierItemView {
   updated_at: string;
 }
 
+export const COVERAGE_DEDUPE_HINTS_MAX_LIMIT = 100;
+export const COVERAGE_DEDUPE_HINT_MAX_CANVAS_IDS = 20;
+
+export interface CoverageDedupeHintView {
+  item_key: string;
+  surface_kind: CoverageSurfaceKind;
+  canvas_count: number;
+  canvas_ids: string[];
+  status_counts: CoverageFrontierCounts;
+  already_covered: boolean;
+  latest_updated_at: string;
+}
+
 export interface CoverageCloseGateEvaluation {
   convergence_mode: PlanConvergenceMode;
   budget_exhausted: boolean;
@@ -108,6 +121,49 @@ export function summarizeCoverageStatusRows(
   }
   counts.total = counts.untested + counts.in_progress + counts.tested + counts.blocked + counts.ruled_out;
   return counts;
+}
+
+/** 转义 PostgreSQL LIKE/ILIKE 通配符，配合 `ESCAPE '\\'` 安全执行子串匹配。 */
+export function escapeCoverageLikePattern(raw: string): string {
+  return raw.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
+}
+
+function toIsoString(value: Date | string | null | undefined): string {
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.toISOString() : "";
+  return value ? String(value) : "";
+}
+
+/** 将 SQL 聚合行映射为有界的跨画布去重提示（仅使用真实五态字段）。 */
+export function buildCoverageDedupeHint(row: {
+  item_key: string;
+  surface_kind: string;
+  canvas_count: number | string;
+  canvas_ids: readonly string[] | null | undefined;
+  untested_count?: number | string;
+  in_progress_count?: number | string;
+  tested_count?: number | string;
+  blocked_count?: number | string;
+  ruled_out_count?: number | string;
+  latest_updated_at?: Date | string | null;
+}): CoverageDedupeHintView {
+  const statusCounts = summarizeCoverageStatusRows([
+    { status: "untested", count: Number(row.untested_count ?? 0) },
+    { status: "in_progress", count: Number(row.in_progress_count ?? 0) },
+    { status: "tested", count: Number(row.tested_count ?? 0) },
+    { status: "blocked", count: Number(row.blocked_count ?? 0) },
+    { status: "ruled_out", count: Number(row.ruled_out_count ?? 0) },
+  ]);
+  const rawCanvasIds = Array.isArray(row.canvas_ids) ? row.canvas_ids.map(String) : [];
+  const canvasCount = Math.max(Number(row.canvas_count ?? 0) || 0, rawCanvasIds.length);
+  return {
+    item_key: String(row.item_key),
+    surface_kind: String(row.surface_kind) as CoverageSurfaceKind,
+    canvas_count: canvasCount,
+    canvas_ids: rawCanvasIds.slice(0, COVERAGE_DEDUPE_HINT_MAX_CANVAS_IDS),
+    status_counts: statusCounts,
+    already_covered: statusCounts.tested + statusCounts.ruled_out > 0,
+    latest_updated_at: toIsoString(row.latest_updated_at),
+  };
 }
 
 /** 判断用户授权的 Plan v2 预算是否已经耗尽。 */

@@ -543,10 +543,10 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 ### FR-FIND-006 Finding 协议与系统重算
 
-- **规范要求**：Finding 必须按冻结 protocol 选择 profile/category/severity/evidence/impact；受支持的 CVSS 3.1/4.0 vector 必须由 Scheduler 重算分数和 severity，Agent 提供的分数不得直接成为真相。
-- **决策来源**：Finding 是风险投影，评分策略和允许 profile 必须由平台治理。
+- **规范要求**：Finding 必须按冻结 protocol 选择 profile/category/severity/evidence/impact；受支持的 CVSS 3.1/4.0 vector 必须由 Scheduler 重算 `scoring_json`（`base_score`、`base_severity`、`source="system_recomputed"`），Agent 提供的分数不得直接成为真相；`findings.severity` 优先遵循显式提交的策略 `severity`，仅在未提供 `severity` 时回填系统重算的 `base_severity`（核对日期 2026-12-26）。
+- **决策来源**：Finding 是风险投影，评分策略与允许 profile 必须由平台治理；CVSS 基础分仅作参考分展示，不得静默抬升显式低危/信息策略定级。
 - **实现状态**：as-built；默认 profile 为 `security.vulnerability`，默认不强制评分但可按 protocol 配置。
-- **代码入口**：[Finding protocol](../../apps/scheduler/src/finding-protocol.ts)、[Finding shared types](../../packages/shared-types/src/index.ts)、[协议测试](../../apps/scheduler/src/finding-protocol.test.ts)。
+- **代码入口**：[Finding protocol](../../apps/scheduler/src/finding-protocol.ts)、[Finding shared types](../../packages/shared-types/src/index.ts)、[事件副作用](../../apps/scheduler/src/domains/event-ingestion/side-effects.ts)、[协议测试](../../apps/scheduler/src/finding-protocol.test.ts)。
 - **验证证据**：`pnpm ci:unit:finding-protocol`、`pnpm ci:integration:finding-protocol`。
 
 ### FR-FIND-001 结构化 Fact 进入 Finding

@@ -4,6 +4,7 @@ import test from "node:test";
 import { FindingProtocolConfig } from "@deepsonar/shared-types";
 import {
   CVSS_CALCULATOR,
+  DEFAULT_FINDING_PROTOCOL,
   canOmitFrozenFindingProtocol,
   canonicalizeFindingProtocolMode,
   formatFindingProtocolGuide,
@@ -11,6 +12,7 @@ import {
   normalizeFindingScoring,
   parseFrozenFindingProtocol,
   resolveFindingProtocol,
+  resolveFindingSeverity,
 } from "./finding-protocol.js";
 
 test("finding protocol resolves task over project over global and replaces lists", () => {
@@ -259,4 +261,55 @@ test("Job finding protocol only reads the frozen canvas snapshot", () => {
     formatFindingProtocolGuide(resolveFindingProtocol(undefined, undefined, { mode: "fixed", default_profile: "general", allowed_profiles: ["general"] })),
     /当前生效 Finding 协议（Scheduler 冻结）/,
   );
+});
+
+test("resolveFindingSeverity preserves explicit policy severity and falls back to CVSS only when omitted", () => {
+  const protocol = DEFAULT_FINDING_PROTOCOL;
+  const mediumInfoCvss = {
+    standard: "CVSS" as const,
+    version: "3.1" as const,
+    vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+  };
+  const criticalCvss4 = {
+    standard: "CVSS" as const,
+    version: "4.0" as const,
+    vector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H",
+  };
+  const noneCvss = {
+    standard: "CVSS" as const,
+    version: "3.1" as const,
+    vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N",
+  };
+
+  // 显式 low 不被 CVSS 3.1 5.3 (medium) 抬升，scoring 仍保留系统重算值。
+  const explicitLow = normalizeFindingProposal({ title: "info", severity: "low", scoring: mediumInfoCvss }, protocol);
+  assert.equal(resolveFindingSeverity(explicitLow), "low");
+  assert.equal(explicitLow.scoring?.base_score, 5.3);
+  assert.equal(explicitLow.scoring?.base_severity, "medium");
+  assert.equal(explicitLow.scoring?.source, "system_recomputed");
+
+  // 显式 low 不被 CVSS 4.0 10.0 (critical) 覆盖。
+  const explicitLowCriticalVec = normalizeFindingProposal({ title: "cap", severity: "low", scoring: criticalCvss4 }, protocol);
+  assert.equal(resolveFindingSeverity(explicitLowCriticalVec), "low");
+  assert.equal(explicitLowCriticalVec.scoring?.base_score, 10);
+  assert.equal(explicitLowCriticalVec.scoring?.base_severity, "critical");
+
+  // 省略 severity 时，受支持 CVSS 回填 base_severity；none 回填为 null。
+  const omittedCritical = normalizeFindingProposal({ title: "omitted", scoring: criticalCvss4 }, protocol);
+  assert.equal(resolveFindingSeverity(omittedCritical), "critical");
+  const omittedNone = normalizeFindingProposal({ title: "none", scoring: noneCvss }, protocol);
+  assert.equal(resolveFindingSeverity(omittedNone), null);
+
+  // 不支持的 CVSS 版本保留显式 severity；无 severity 且无 scoring 返回 null。
+  const futureProtocol = resolveFindingProtocol(undefined, undefined, {
+    scoring: { accepted_versions: ["3.1", "4.0", "5.0"] },
+  });
+  const unsupported = normalizeFindingProposal({
+    title: "future",
+    severity: "medium",
+    scoring: { standard: "CVSS", version: "5.0", vector: "CVSS:5.0/AV:N/FUTURE:X", metrics: { FUTURE: "X" }, base_score: 10 },
+  }, futureProtocol);
+  assert.equal(resolveFindingSeverity(unsupported), "medium");
+  const bare = normalizeFindingProposal({ title: "bare" }, protocol);
+  assert.equal(resolveFindingSeverity(bare), null);
 });

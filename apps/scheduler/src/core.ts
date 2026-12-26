@@ -1648,10 +1648,30 @@ export async function finalizeJob(
   // Root 已 analysis_complete 时优先派 Report；否则按 canvas_idle 规则推进非 Hub 终态。
   // 这也覆盖 Hub 已提交 complete、但随后 failed 的窗口，避免 Root 永久卡住。
   if (job?.canvas_id) {
-    await advanceCanvasAfterTerminalJob(tx, job, status, {
-      sourceNodeIds: hubSourceNodeIds,
-      trigger: hubTrigger,
-    });
+    let authStopped = false;
+    if (status === "failed" && job.type !== "verify_finding" && !isVerificationFollowup) {
+      const { triggerIndependentVerificationAfterCreatorExit } = await import("./verify-independent-trigger.js");
+      const trig = await triggerIndependentVerificationAfterCreatorExit(tx, {
+        job: {
+          id: String(job.id),
+          project_id: String(job.project_id),
+          canvas_id: String(job.canvas_id),
+          type: String(job.type),
+          priority: Number(job.priority ?? 0),
+          followup_depth: Number(job.followup_depth ?? 0),
+          payload_json: job.payload_json,
+          agent_snapshot_json: job.agent_snapshot_json,
+        },
+        terminalStatus: "failed",
+      });
+      authStopped = trig.auth_stopped;
+    }
+    if (!authStopped) {
+      await advanceCanvasAfterTerminalJob(tx, job, status, {
+        sourceNodeIds: hubSourceNodeIds,
+        trigger: hubTrigger,
+      });
+    }
     const canvasId = String(job.canvas_id);
     const [canvasState] = await tx`
       SELECT c.target_json,

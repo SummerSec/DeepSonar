@@ -125,8 +125,8 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
     eventType: null,
   },
   list_coverage_frontier: {
-    summary: "List the current Job canvas coverage frontier items",
-    description: "Return paginated coverage frontier items and five-state counts (untested, in_progress, tested, blocked, ruled_out) for this Job's frozen canvas. Supports optional status, surface_kind, limit, and offset filters; canvas_id and project_id are not accepted.",
+    summary: "List the current canvas or project-wide coverage frontier items",
+    description: "Return paginated coverage frontier items and five-state counts (untested, in_progress, tested, blocked, ruled_out). Defaults to scope='canvas' (limit<=100); optional read-only scope='project' (limit<=200, optional q search on item_key/title) returns project-wide items, five-state summary, and cross-canvas dedupe_hints for non-blind jobs. Verify blind scopes are rejected fail-closed; canvas_id and project_id are never accepted.",
     readOnly: true,
     eventType: null,
   },
@@ -369,8 +369,6 @@ export interface PlatformCapabilitiesOperationCompact {
   read_only: boolean;
   event_type: string | null;
   required_fields: string[];
-  input_schema_url: string;
-  invoke_url: string;
 }
 
 export interface PlatformCapabilitiesProjection {
@@ -391,6 +389,7 @@ export interface PlatformCapabilitiesCompactProjection {
   project_id: string;
   canvas_id: string | null;
   expires_at: string;
+  operation_url_template: string;
   operation_ids: string[];
   operations: PlatformCapabilitiesOperationCompact[];
   openapi_url: string;
@@ -425,9 +424,9 @@ function requiredFieldsFromSchema(schema: ControlJsonSchema): string[] {
 
 function buildCompactCapabilitiesNote(operationIds: readonly string[], jobType?: string | null): string {
   const verifyHint = isVerifyJobType(jobType)
-    ? "验证结束调用 mark_job_done 并提交 summary 与 verdict。"
-    : "完成后调用 mark_job_done 提交 summary。";
-  return `当前返回精简索引视图（view=compact，不含完整 input_schema 与长说明）；调用任一 operation 前，先按需 GET 对应 input_schema_url 读取完整参数 Schema，再携带 Idempotency-Key 向 invoke_url 发起 POST。已授权 ${operationIds.length} 项操作；${verifyHint}note 仅作操作指引，不授予新权限。`;
+    ? "结束前调用 mark_job_done（summary+verdict）。"
+    : "结束前调用 mark_job_done（summary）。";
+  return `精简视图（${operationIds.length} 项，按 operation_url_template 展开 URL）：GET 查 Schema，POST 携带 Idempotency-Key 调用。${verifyHint}note 不授新权限。`;
 }
 
 const JOB_PATH = "/control/v1/jobs/{jobId}";
@@ -451,21 +450,35 @@ function errorSchema() {
   };
 }
 
-function operationSummarySchema() {
+function operationFullSchema() {
   return {
     type: "object",
     additionalProperties: false,
-    required: ["operation_id", "summary", "read_only", "input_schema_url", "invoke_url"],
+    required: ["operation_id", "summary", "description", "read_only", "event_type", "input_schema", "input_schema_url", "invoke_url"],
     properties: {
       operation_id: { type: "string" },
       summary: { type: "string" },
       description: { type: "string" },
       read_only: { type: "boolean" },
       event_type: { type: "string", nullable: true },
-      required_fields: { type: "array", items: { type: "string" } },
       input_schema: { type: "object", additionalProperties: true },
       input_schema_url: { type: "string" },
       invoke_url: { type: "string" },
+    },
+  };
+}
+
+function operationCompactSchema() {
+  return {
+    type: "object",
+    additionalProperties: false,
+    required: ["operation_id", "summary", "read_only", "event_type", "required_fields"],
+    properties: {
+      operation_id: { type: "string" },
+      summary: { type: "string" },
+      read_only: { type: "boolean" },
+      event_type: { type: "string", nullable: true },
+      required_fields: { type: "array", items: { type: "string" } },
     },
   };
 }
@@ -504,8 +517,6 @@ export function buildCapabilitiesProjection(
       read_only: definition.readOnly,
       event_type: definition.eventType,
       required_fields: requiredFieldsFromSchema(definition.inputSchema),
-      input_schema_url: `${base}/operations/${encodeURIComponent(definition.operationId)}`,
-      invoke_url: `${base}/operations/${encodeURIComponent(definition.operationId)}`,
     }));
     return {
       view: "compact",
@@ -513,6 +524,7 @@ export function buildCapabilitiesProjection(
       project_id: input.projectId,
       canvas_id: input.canvasId,
       expires_at: new Date(input.expiresAt).toISOString(),
+      operation_url_template: `${base}/operations/{operation_id}`,
       operation_ids: operationIds,
       operations,
       openapi_url: `${base}/openapi.json`,
@@ -566,7 +578,7 @@ export function buildPlatformOpenApiDocument(input: {
             in: "query",
             required: false,
             schema: { type: "string", enum: ["full", "compact"], default: "full" },
-            description: "Projection density: full returns complete input_schema and descriptions; compact returns a lightweight index with required_fields and input_schema_url for on-demand schema fetch via GET /operations/:operationId.",
+            description: "Projection density: full returns complete input_schema, descriptions, and per-operation URLs; compact returns a lightweight index with required_fields and a top-level operation_url_template for on-demand schema fetch via GET /operations/:operationId.",
           },
         ],
         responses: {
@@ -575,19 +587,39 @@ export function buildPlatformOpenApiDocument(input: {
             content: {
               "application/json": {
                 schema: {
-                  type: "object",
-                  required: ["job_id", "project_id", "expires_at", "operation_ids", "operations", "openapi_url", "note"],
-                  properties: {
-                    view: { type: "string", enum: ["full", "compact"] },
-                    job_id: { type: "string", format: "uuid" },
-                    project_id: { type: "string", format: "uuid" },
-                    canvas_id: { type: "string", nullable: true },
-                    expires_at: { type: "string", format: "date-time" },
-                    operation_ids: { type: "array", items: { type: "string" } },
-                    operations: { type: "array", items: operationSummarySchema() },
-                    openapi_url: { type: "string" },
-                    note: { type: "string" },
-                  },
+                  oneOf: [
+                    {
+                      type: "object",
+                      required: ["job_id", "project_id", "expires_at", "operation_ids", "operations", "openapi_url", "note"],
+                      properties: {
+                        view: { type: "string", enum: ["full"] },
+                        job_id: { type: "string", format: "uuid" },
+                        project_id: { type: "string", format: "uuid" },
+                        canvas_id: { type: "string", nullable: true },
+                        expires_at: { type: "string", format: "date-time" },
+                        operation_ids: { type: "array", items: { type: "string" } },
+                        operations: { type: "array", items: operationFullSchema() },
+                        openapi_url: { type: "string" },
+                        note: { type: "string" },
+                      },
+                    },
+                    {
+                      type: "object",
+                      required: ["view", "job_id", "project_id", "expires_at", "operation_url_template", "operation_ids", "operations", "openapi_url", "note"],
+                      properties: {
+                        view: { type: "string", enum: ["compact"] },
+                        job_id: { type: "string", format: "uuid" },
+                        project_id: { type: "string", format: "uuid" },
+                        canvas_id: { type: "string", nullable: true },
+                        expires_at: { type: "string", format: "date-time" },
+                        operation_url_template: { type: "string" },
+                        operation_ids: { type: "array", items: { type: "string" } },
+                        operations: { type: "array", items: operationCompactSchema() },
+                        openapi_url: { type: "string" },
+                        note: { type: "string" },
+                      },
+                    },
+                  ],
                 },
               },
             },

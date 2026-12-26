@@ -146,6 +146,7 @@ const ROUTE_SCOPES: Record<string, string> = {
   "GET /canvases/:id/summary": "tasks:read",
   "GET /canvases/:id/delta": "tasks:read",
   "GET /canvases/:id/coverage": "tasks:read",
+  "GET /projects/:id/coverage": "tasks:read",
   "GET /canvases/:id/nodes/:nodeId": "tasks:read",
   "GET /canvases/:id/facts": "tasks:read",
   "GET /canvases/:id/facts/summary": "tasks:read",
