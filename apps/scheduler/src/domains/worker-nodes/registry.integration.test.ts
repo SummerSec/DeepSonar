@@ -819,6 +819,7 @@ if (!testDatabaseUrl) {
     process.env.DATABASE_URL = testDatabaseUrl;
     process.env.AGENT_MODE = "fake";
 
+    const { default: postgres } = await import("postgres");
     const { migrate, sql } = await import("../../db.js");
     const { deleteProjectsLeavingAuditShells } = await import("../../test-project-teardown.js");
     const {
@@ -839,10 +840,11 @@ if (!testDatabaseUrl) {
     const unleasedJobId = randomUUID();
     const leasedJobId = randomUUID();
     const receivedNotifications: string[] = [];
+    const listenSql = postgres(testDatabaseUrl, { max: 1 });
     let unlisten: (() => Promise<void>) | null = null;
     try {
       clearWorkerApiKeysForTests();
-      const listener = await sql.listen("deepsonar_jobs", (payload) => {
+      const listener = await listenSql.listen("deepsonar_jobs", (payload) => {
         receivedNotifications.push(payload);
       });
       unlisten = () => listener.unlisten();
@@ -886,20 +888,37 @@ if (!testDatabaseUrl) {
       await recordSandboxLease({ sandboxId: `reserve:${prefix}-unleased-job`, workerId: nodeA, jobId: unleasedJobId, attemptId: randomUUID() });
       assert.equal(await countAvailableWorkerPlaneSlots(sql), 0);
 
-      // 释放租约后必须收到 worker_capacity_available 通知
+      // 释放租约后必须收到 worker_capacity_available 通知；但 unleasedJobId 仍为 claimed 且已无租约行，槽位仍为 0
       receivedNotifications.length = 0;
       await releaseSandboxLease(`reserve:${prefix}-unleased-job`);
-      const deadline = Date.now() + 2_000;
-      while (!receivedNotifications.includes("worker_capacity_available") && Date.now() < deadline) {
+      const deadline1 = Date.now() + 2_000;
+      while (!receivedNotifications.includes("worker_capacity_available") && Date.now() < deadline1) {
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
       assert.ok(receivedNotifications.includes("worker_capacity_available"));
+      assert.equal(await countAvailableWorkerPlaneSlots(sql), 0);
+
+      // unleasedJobId 进入终态后，槽位恢复为 1
+      await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${unleasedJobId}`;
       assert.equal(await countAvailableWorkerPlaneSlots(sql), 1);
+
+      // 释放真实租约后必须再次收到 worker_capacity_available 通知，槽位恢复为 2
+      receivedNotifications.length = 0;
+      await releaseSandboxLease(`${prefix}-real-1`);
+      const deadline2 = Date.now() + 2_000;
+      while (!receivedNotifications.includes("worker_capacity_available") && Date.now() < deadline2) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.ok(receivedNotifications.includes("worker_capacity_available"));
+      assert.equal(await countAvailableWorkerPlaneSlots(sql), 2);
     } finally {
       registerWarmPoolLeaseProtectionProvider(() => ({ sandboxIds: [], inflightAttemptIds: [] }));
       if (unlisten) await unlisten().catch(() => {});
+      await listenSql.end({ timeout: 2 }).catch(() => {});
       await sql`DELETE FROM worker_sandbox_leases WHERE worker_id LIKE ${`${prefix}%`}`;
       await sql`DELETE FROM worker_nodes WHERE id LIKE ${`${prefix}%`}`;
+      await sql`DELETE FROM jobs WHERE project_id = ${projectId}`;
+      await sql`DELETE FROM canvases WHERE project_id = ${projectId}`;
       await deleteProjectsLeavingAuditShells(sql, [projectId]).catch(() => {});
       clearWorkerApiKeysForTests();
     }
