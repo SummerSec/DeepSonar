@@ -58,6 +58,8 @@ export interface TaskLifecycleInput {
   /** Jobs that must drain before a pause is fully settled; excludes pending. */
   executionActiveCount?: number | null;
   pendingCount?: number | null;
+  /** 服务端只读未收尾诊断（#1822），用于在 active_count=0 时避免过期阶段标签掩盖未知或中断。 */
+  unfinishedDiagnostic?: CanvasSummary["unfinished_diagnostic"];
   /** Optional clock override for tests / live tick. */
   nowMs?: number;
 }
@@ -118,6 +120,7 @@ export function deriveCanvasLifecycle(canvas: CanvasSummary, nowMs?: number): Ta
     executionState: canvas.execution_state,
     executionActiveCount: canvas.execution_active_count,
     pendingCount: canvas.pending_count,
+    unfinishedDiagnostic: canvas.unfinished_diagnostic,
     nowMs,
   });
 }
@@ -179,8 +182,18 @@ export function deriveTaskLifecycle(input: TaskLifecycleInput): TaskLifecyclePro
   // A root node can be `pending` before its first Job starts; only the report
   // node's pending/generating statuses mean report generation. The root's
   // explicit `reporting` phase is also governed by the Scheduler.
-  const hasReportPhase = rootStatus === "reporting" || isReportGeneration(reportStatus);
-  const hasAnalysisComplete = rootStatus === "analysis_complete";
+  // When the authoritative rollup reports zero active runs AND either the run
+  // lifecycle has ended or the server explicitly flags a stale report/analysis
+  // phase, historical reporting/pending/generating/analysis_complete tags
+  // cannot prove that report generation is still executing (#1822).
+  const rawHasReportPhase = rootStatus === "reporting" || isReportGeneration(reportStatus);
+  const rawHasAnalysisComplete = rootStatus === "analysis_complete";
+  const hasStalePhaseDiagnostic = input.unfinishedDiagnostic?.blocker === "MISSING_COMPLETION_OR_REPORT";
+  const stalePhaseWithoutActiveWork =
+    hasActiveRollup && activeCount === 0 && (hasEnded || hasStalePhaseDiagnostic);
+  const hasReportPhase = !stalePhaseWithoutActiveWork && rawHasReportPhase;
+  const hasAnalysisComplete = !stalePhaseWithoutActiveWork && rawHasAnalysisComplete;
+  const stalePhaseTag = stalePhaseWithoutActiveWork && (rawHasReportPhase || rawHasAnalysisComplete);
   // Completion requires an actual run and a governed success: Jobs existed,
   // at least one entered running (started_at), the rollup is terminal, and
   // the root or report is in a successful terminal state. ended_at alone
@@ -223,14 +236,18 @@ export function deriveTaskLifecycle(input: TaskLifecycleInput): TaskLifecyclePro
     ...TASK_LIFECYCLE_META[status],
     interrupted,
     label: interrupted ? stopped : TASK_LIFECYCLE_META[status].label,
-    reason: interrupted ? `最后结束的${stopped}，当前没有后续工作。` : taskLifecycleReason({
-      status,
-      activeCount,
-      waitingHuman,
-      executionActiveCount: count(input.executionActiveCount),
-      scheduledStartAt: input.scheduledStartAt ?? null,
-      neverStartedTerminal,
-    }),
+    reason: interrupted
+      ? `最后结束的${stopped}，当前没有后续工作。`
+      : status === "idle" && stalePhaseTag
+        ? "历史记录停留在报告/分析阶段，但当前无活动运行，无法确认报告是否仍在生成。"
+        : taskLifecycleReason({
+          status,
+          activeCount,
+          waitingHuman,
+          executionActiveCount: count(input.executionActiveCount),
+          scheduledStartAt: input.scheduledStartAt ?? null,
+          neverStartedTerminal,
+        }),
     // Scheduled tasks still have active work (pending Jobs) so list filters
     // that look at isActive continue to surface them.
     isActive: status === "running" || status === "scheduled" || status === "pausing",

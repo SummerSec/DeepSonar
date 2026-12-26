@@ -87,8 +87,9 @@ export function TaskListCard({
     ),
   );
   const diagnostic = canvas.unfinished_diagnostic;
+  // 只要服务端给出了非 none 诊断或存在阻塞码（含 stalePhaseNote 兜底与归档未结清风险），就必须展示，不能被旧阶段标签或归档状态隐藏。
   const showDiagnosticSummary = Boolean(
-    (lifecycle.interrupted || isUnfinished) && diagnostic && diagnostic.kind !== "none",
+    diagnostic && (diagnostic.kind !== "none" || Boolean(diagnostic.blocker)),
   );
 
   return (

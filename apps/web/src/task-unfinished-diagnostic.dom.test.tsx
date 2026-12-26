@@ -198,3 +198,148 @@ test("#1822 评论 #3 回归：A 先创建后结束成功、B 后创建先失败
   });
   assert.equal(dom.window.document.querySelector('[aria-label="恢复说明"]'), null);
 });
+
+test("#1822 P1 界面回归：无活动运行、过期报告标签、stalePhaseNote 与归档未结清风险均不得被隐藏", async (t) => {
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://127.0.0.1" });
+  const globals = {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    Node: dom.window.Node,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = new Map(Object.keys(globals).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+  for (const [k, v] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true });
+  }
+  t.after(() => {
+    for (const [k, d] of previous) {
+      if (d) Object.defineProperty(globalThis, k, d);
+      else delete (globalThis as Record<string, unknown>)[k];
+    }
+  });
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(dom.window.document.getElementById("root")!);
+  const noop = () => {};
+  const renderCard = async (canvas: CanvasSummary) => {
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <TaskListCard
+            projectId="proj-1"
+            canvas={canvas}
+            index={0}
+            clock={Date.parse("2026-12-20T02:00:00.000Z")}
+            onToggleExecution={noop}
+            onCancelLastJob={noop}
+            onStartNow={noop}
+            onResume={noop}
+            onRetry={noop}
+            onArchive={noop}
+            onUnarchive={noop}
+            onDelete={noop}
+          />
+        </MemoryRouter>,
+      );
+    });
+  };
+
+  // 1) active_count=0 + ended_at 非空 + 旧 report_status='generating' + 最后运行失败
+  const staleFailed = makeCanvas({
+    report_status: "generating",
+    last_terminal_job_id: JOB_A,
+    last_terminal_job_status: "failed",
+    last_job_id: JOB_A,
+    last_job_status: "failed",
+    unfinished_diagnostic: {
+      ...makeCanvas().unfinished_diagnostic!,
+      kind: "interrupted",
+      stop_reason: "最后结束的运行失败，当前没有后续工作。错误文本本身不构成重试授权。",
+      blocker: "EXECUTION_FAILED",
+      owner: "操作员",
+      missing_evidence: "历史标签仍记录为「generating」，但当前无活动运行，不能证明报告仍在生成。",
+      created_vs_finished_diverged: false,
+    },
+  });
+  assert.equal(deriveCanvasLifecycle(staleFailed).interrupted, true);
+  assert.notEqual(deriveCanvasLifecycle(staleFailed).status, "reporting");
+  await renderCard(staleFailed);
+  const staleFailedText = dom.window.document.body.textContent ?? "";
+  assert.doesNotMatch(staleFailedText, /生成报告/);
+  assert.match(staleFailedText, /运行失败/);
+  const staleFailedDiag = dom.window.document.querySelector('[aria-label="只读未收尾诊断"]')?.textContent ?? "";
+  assert.match(staleFailedDiag, /不能证明报告仍在生成/);
+  assert.match(staleFailedDiag, /责任方：操作员/);
+
+  // 2) stalePhaseNote 兜底（kind='none'、blocker='MISSING_COMPLETION_OR_REPORT'、ended_at=null）
+  const staleNoTerminal = makeCanvas({
+    ended_at: null,
+    root_status: "reporting",
+    report_status: "generating",
+    last_terminal_job_id: null,
+    last_terminal_job_status: null,
+    last_job_id: null,
+    last_job_status: null,
+    unfinished_diagnostic: {
+      kind: "none",
+      last_progress_source: "存在运行记录，但缺少可用的运行编号",
+      stop_reason: "历史记录停留在报告/分析阶段，但当前无活动运行，无法确认报告是否仍在生成。",
+      blocker: "MISSING_COMPLETION_OR_REPORT",
+      available_actions: ["查看任务总览与历史运行记录"],
+      owner: "任务负责人",
+      missing_evidence: "历史标签仍记录为「reporting」，但当前无活动运行，不能证明报告仍在生成。缺少有效报告或任务完成记录。",
+      created_vs_finished_diverged: false,
+      last_terminal_job_id: null,
+      last_terminal_job_status: null,
+      last_created_job_id: null,
+      last_created_job_status: null,
+      read_only: true,
+      authorizes_retry: false,
+    },
+  });
+  assert.equal(deriveCanvasLifecycle(staleNoTerminal).status, "idle");
+  await renderCard(staleNoTerminal);
+  const staleNoTerminalText = dom.window.document.body.textContent ?? "";
+  assert.doesNotMatch(staleNoTerminalText, /生成报告/);
+  const staleNoTerminalDiag = dom.window.document.querySelector('[aria-label="只读未收尾诊断"]')?.textContent ?? "";
+  assert.match(staleNoTerminalDiag, /无法确认报告是否仍在生成/);
+  assert.match(staleNoTerminalDiag, /责任方：任务负责人/);
+
+  // 3) archived + has_unsettled_effect=true：保持已归档标签并展示未结清风险
+  const archivedUnsettled = makeCanvas({
+    status: "archived",
+    archived_at: "2026-12-20T01:30:00.000Z",
+    unfinished_diagnostic: {
+      ...makeCanvas().unfinished_diagnostic!,
+      kind: "unsettled_effect",
+      stop_reason: "任务已归档，但仍存在尚未结清或结果未知的外部操作，必须保留原状态；归档不代表已结清。",
+      blocker: "EXTERNAL_EFFECT_UNSETTLED",
+      owner: "平台管理员",
+      missing_evidence: "缺少外部操作的最终结算回执或人工核对结论（待核实网关用量未计入此检查，不代表所有账目已结清）。",
+      created_vs_finished_diverged: false,
+    },
+  });
+  assert.equal(deriveCanvasLifecycle(archivedUnsettled).status, "archived");
+  await renderCard(archivedUnsettled);
+  assert.match(dom.window.document.body.textContent ?? "", /已归档/);
+  const archivedDiag = dom.window.document.querySelector('[aria-label="只读未收尾诊断"]')?.textContent ?? "";
+  assert.match(archivedDiag, /归档不代表已结清/);
+  assert.match(archivedDiag, /责任方：平台管理员/);
+
+  // 4) 普通 archived（kind='none' 且 blocker=null）不渲染多余诊断条
+  const archivedClean = makeCanvas({
+    status: "archived",
+    archived_at: "2026-12-20T01:30:00.000Z",
+    unfinished_diagnostic: {
+      ...makeCanvas().unfinished_diagnostic!,
+      kind: "none",
+      stop_reason: "任务已归档，不再调度新的运行（未发现非用量类未结清外部操作，不代表所有账目已结清）。",
+      blocker: null,
+      owner: "无需处理",
+      missing_evidence: null,
+      created_vs_finished_diverged: false,
+    },
+  });
+  await renderCard(archivedClean);
+  assert.equal(dom.window.document.querySelector('[aria-label="只读未收尾诊断"]'), null);
+});

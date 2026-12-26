@@ -387,13 +387,22 @@ test("#1821 negative cases: empty, paused, active concurrent, cancelled, rerun s
     deriveTaskLifecycle({ ...startedBase, rootStatus: "succeeded", reportStatus: "succeeded", lastTerminalJobStatus: "timeout" }).status,
     "completed",
   );
-  // Reporting and analysis_complete are also preserved.
+  // activeCount=0 且 endedAt 已落账时，历史 reporting/analysis_complete 标签不得掩盖真实中断（#1822）。
+  const staleReporting = deriveTaskLifecycle({ ...startedBase, rootStatus: "reporting", lastTerminalJobStatus: "failed" });
+  assert.equal(staleReporting.status, "failed");
+  assert.equal(staleReporting.interrupted, true);
+  assert.equal(staleReporting.label, "运行失败");
+  const staleAnalysis = deriveTaskLifecycle({ ...startedBase, rootStatus: "analysis_complete", lastTerminalJobStatus: "timeout" });
+  assert.equal(staleAnalysis.status, "failed");
+  assert.equal(staleAnalysis.interrupted, true);
+  assert.equal(staleAnalysis.label, "运行超时");
+  // 未进入终态且无权威零活动汇总时，reporting 与 analysis_complete 阶段仍被保留。
   assert.equal(
-    deriveTaskLifecycle({ ...startedBase, rootStatus: "reporting", lastTerminalJobStatus: "failed" }).status,
+    deriveTaskLifecycle({ ...startedBase, endedAt: null, rootStatus: "reporting", lastTerminalJobStatus: "failed" }).status,
     "reporting",
   );
   assert.equal(
-    deriveTaskLifecycle({ ...startedBase, rootStatus: "analysis_complete", lastTerminalJobStatus: "timeout" }).status,
+    deriveTaskLifecycle({ ...startedBase, endedAt: null, rootStatus: "analysis_complete", lastTerminalJobStatus: "timeout" }).status,
     "analysis_complete",
   );
 });

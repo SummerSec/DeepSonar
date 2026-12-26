@@ -556,6 +556,7 @@ export function TaskCanvasPage() {
     executionState: meta?.execution_state,
     executionActiveCount: meta?.execution_active_count,
     pendingCount: meta?.pending_count,
+    unfinishedDiagnostic: meta?.unfinished_diagnostic,
     nowMs: clock,
   });
   const lifecycleActive = taskLifecycle.isActive;
