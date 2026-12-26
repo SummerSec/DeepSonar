@@ -192,6 +192,8 @@ if (createCircuitMaxCooldownSec < createCircuitCooldownSec) {
   }
 }
 
+const storageBlobDir = path.resolve(process.cwd(), str("BLOB_DIR", "./data/blobs"));
+
 export const config = {
   databaseUrl: str(
     "DATABASE_URL",
@@ -499,7 +501,7 @@ export const config = {
    *   `s3` is any S3-compatible API (AWS S3, MinIO, Garage, SeaweedFS S3 gateway, cloud OSS, …).
    */
   storage: {
-    blobDir: path.resolve(process.cwd(), str("BLOB_DIR", "./data/blobs")),
+    blobDir: storageBlobDir,
     /**
      * Shared-asset backend: `fs` (default, local disk under BLOB_DIR) or `s3`
      * (S3-compatible object store). Only `fs` and `s3` are accepted.
@@ -726,6 +728,10 @@ export const config = {
     bin: str("DEEPSONAR_VULNOLOGY_BIN", ""),
     oleanDir: str("DEEPSONAR_VULNOLOGY_OLEAN_DIR", ""),
     baseDir: str("DEEPSONAR_VULNOLOGY_BASE_DIR", ""),
+    blobDir: (() => {
+      const raw = str("DEEPSONAR_VULNOLOGY_BLOB_DIR", "");
+      return raw ? path.resolve(process.cwd(), raw) : storageBlobDir;
+    })(),
     timeoutMs: boundedInt("DEEPSONAR_VULNOLOGY_TIMEOUT_MS", 5000, 60_000),
     /** 常驻 serve 客户端最大排队长度（超出即背压失败并降级为 unavailable，绝不无限堆积）。 */
     maxPending: boundedInt("DEEPSONAR_VULNOLOGY_MAX_PENDING", 16, 256),

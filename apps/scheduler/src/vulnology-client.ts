@@ -9,12 +9,22 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 
-export type VulnologySourceBinding = {
-  path: string;
-  sha256: string;
-  start_byte?: number;
-  end_byte?: number;
-};
+export type VulnologySourceBinding =
+  | {
+      kind?: "workspace";
+      path: string;
+      sha256: string;
+      start_byte?: number;
+      end_byte?: number;
+    }
+  | {
+      kind: "cas_blob";
+      blob_uri: string;
+      sha256: string;
+      start_byte?: number;
+      end_byte?: number;
+      slice_sha256?: string;
+    };
 
 export type VulnologyRequest = {
   rule?: string;
@@ -25,11 +35,13 @@ export type VulnologyRequest = {
 };
 
 export type VulnologyVerifiedSource = {
+  kind?: "workspace" | "cas_blob";
   path: string;
   sha256: string;
   start_byte: number;
   end_byte: number;
   byte_count: number;
+  slice_sha256?: string;
 };
 
 export type VulnologyResponse = {
@@ -48,6 +60,7 @@ export type VulnologyResponse = {
 export type VulnologyClientOptions = {
   bin?: string;
   baseDir?: string;
+  blobDir?: string;
   oleanDir?: string;
   timeoutMs?: number;
   /** 允许排队等待发送的最大请求数（含正在执行的一条）；超限立即背压拒绝，由调用方降级为 unavailable。 */
@@ -101,6 +114,7 @@ type PendingCall = {
 export class VulnologyServeClient {
   private readonly bin: string;
   private readonly baseDir: string;
+  private readonly blobDir: string;
   private readonly oleanDir: string;
   private readonly timeoutMs: number;
   private readonly maxPending: number;
@@ -115,6 +129,7 @@ export class VulnologyServeClient {
     const resolved = resolveVulnologyBinary(opts.bin ?? "", opts.oleanDir ?? "");
     this.bin = resolved.bin;
     this.baseDir = (opts.baseDir ?? "").trim();
+    this.blobDir = (opts.blobDir ?? "").trim();
     this.oleanDir = resolved.oleanDir;
     this.timeoutMs = opts.timeoutMs ?? 5000;
     this.maxPending = Math.max(1, Math.trunc(opts.maxPending ?? 16));
@@ -136,6 +151,7 @@ export class VulnologyServeClient {
     }
     const args = ["serve"];
     if (this.baseDir) args.push("--base-dir", this.baseDir);
+    if (this.blobDir) args.push("--blob-dir", this.blobDir);
     if (this.oleanDir) args.push("--olean-dir", this.oleanDir);
 
     const elanBin = path.join(os.homedir(), ".elan", "bin");

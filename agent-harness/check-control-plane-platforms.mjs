@@ -4,7 +4,7 @@
  * - web / image-admission / device-broker share one multi-arch node:24-alpine@sha256 pin
  * - scheduler pins multi-arch node:24-bookworm-slim@sha256 matching agent-harness/runtime-images.json (glibc for built-in Lean 4 Vulnology)
  * - none of the pins use the historical amd64-only digest that blocked arm64
- * - scheduler pins TARGETARCH checksums for kubectl, static docker CLI, and Lean 4.19.0 + exact Vulnology commit + LEAN_SYSROOT
+ * - scheduler pins TARGETARCH checksums for kubectl, static docker CLI, and Lean 4.37.1 + exact Vulnology commit + LEAN_SYSROOT
  * - release.yml matrix lists linux/amd64,linux/arm64 for control-plane + republish images
  */
 import assert from "node:assert/strict";

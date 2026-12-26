@@ -1,17 +1,28 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
-import { VulnologyOverrideBody } from "@deepsonar/shared-types";
+import {
+  parseManagedCasBlobUri,
+  VulnologyEvidenceRequest,
+  VulnologyOverrideBody,
+  VulnologySourceBinding,
+} from "@deepsonar/shared-types";
 import { requiredScopeForRoute } from "./auth.js";
 import { config } from "./config.js";
 import { overrideFindingVulnologyGate } from "./domains/finding-verification/operator-verification.js";
 import { renderMetrics } from "./metrics.js";
 import type { FactFirstGateResult, VerificationStrategyDecision } from "./verify-fact-gate.js";
 import { projectVerifyEvidenceForPrompt } from "./verify-evidence-projection.js";
-import { VulnologyServeClient } from "./vulnology-client.js";
+import { resolveVulnologyBinary, VulnologyServeClient } from "./vulnology-client.js";
 import {
   applyPrecomputedVulnologyAuditToConfirm,
   applyVulnologyGateToConfirm,
   buildHostAutoVulnologyCandidate,
+  disposeSharedVulnologyClient,
+  evaluateVulnologyGate,
   preEvaluateVulnologyOutsideTx,
   resolveVulnologyEnforceMode,
   shouldVulnologyStatusBlock,
@@ -822,3 +833,284 @@ test("#1809 audited admin review note (non-bypassing), report/prompt privacy, ou
   assert.match(metricsText, /deepsonar_vulnology_would_block_total\{/);
   assert.match(metricsText, /deepsonar_vulnology_auto_request_total\{/);
 });
+
+test("vulnology cas_blob schema & config.vulnology.blobDir fallback", () => {
+  const sha = "a".repeat(64);
+  const shard = sha.slice(0, 2);
+  const uuid1 = "aaaaaaaa-1111-4111-8111-111111111111";
+  const uuid2 = "22222222-2222-4222-8222-222222222222";
+  const sliceSha = "b".repeat(64);
+
+  const validUris = [
+    `shared-assets/sha256/${shard}/${sha}`,
+    `workspace-snapshots/sha256/${shard}/${sha}`,
+    `traffic-evidence/${uuid1}/${uuid2}/${shard}/${sha}`,
+  ];
+  for (const uri of validUris) {
+    assert.equal(parseManagedCasBlobUri(uri), sha, `expected valid managed URI: ${uri}`);
+    assert.equal(
+      VulnologySourceBinding.safeParse({ kind: "cas_blob", blob_uri: uri, sha256: sha }).success,
+      true,
+    );
+  }
+  assert.equal(
+    VulnologySourceBinding.safeParse({
+      kind: "cas_blob",
+      blob_uri: validUris[0],
+      sha256: sha,
+      start_byte: 0,
+      end_byte: 10,
+      slice_sha256: sliceSha,
+    }).success,
+    true,
+  );
+  // Existing workspace path and cas://sha256/<hex> remain accepted
+  assert.equal(
+    VulnologySourceBinding.safeParse({ path: "src/target.c", sha256: sha }).success,
+    true,
+  );
+  assert.equal(
+    VulnologySourceBinding.safeParse({ kind: "workspace", path: `cas://sha256/${sha}`, sha256: sha }).success,
+    true,
+  );
+
+  // Invalid cas_blob URIs & combinations
+  const badUris = [
+    `shared-assets/sha256/bb/${sha}`,
+    `shared-assets/sha256/${shard}/${sha}.${uuid1}`,
+    `shared-assets/sha256/${shard}/${"A".repeat(64)}`,
+    `../shared-assets/sha256/${shard}/${sha}`,
+    `/shared-assets/sha256/${shard}/${sha}`,
+    `shared-assets\\sha256\\${shard}\\${sha}`,
+    `traffic-evidence/${uuid1.toUpperCase()}/${uuid2}/${shard}/${sha}`,
+    `unknown-prefix/sha256/${shard}/${sha}`,
+  ];
+  for (const uri of badUris) {
+    assert.equal(parseManagedCasBlobUri(uri), null, `expected rejected URI: ${uri}`);
+    assert.equal(
+      VulnologySourceBinding.safeParse({ kind: "cas_blob", blob_uri: uri, sha256: sha }).success,
+      false,
+    );
+  }
+  // Mismatched sha256 vs embedded digest
+  assert.equal(
+    VulnologySourceBinding.safeParse({
+      kind: "cas_blob",
+      blob_uri: validUris[0],
+      sha256: sliceSha,
+    }).success,
+    false,
+  );
+  // Slice requires slice_sha256
+  assert.equal(
+    VulnologySourceBinding.safeParse({
+      kind: "cas_blob",
+      blob_uri: validUris[0],
+      sha256: sha,
+      start_byte: 0,
+      end_byte: 4,
+    }).success,
+    false,
+  );
+  // Mixing path into cas_blob rejected by strict()
+  assert.equal(
+    VulnologyEvidenceRequest.safeParse({
+      rule: "platform.oracle",
+      sources: [{ kind: "cas_blob", blob_uri: validUris[0], path: "src/a.c", sha256: sha }],
+      evidence: { authorization_verified: true },
+    }).success,
+    false,
+  );
+
+  if (!process.env.DEEPSONAR_VULNOLOGY_BLOB_DIR) {
+    assert.equal(config.vulnology.blobDir, config.storage.blobDir);
+  }
+});
+
+const RESOLVED_LIVE_VULNOLOGY = resolveVulnologyBinary(
+  process.env.DEEPSONAR_VULNOLOGY_BIN ?? "",
+  process.env.DEEPSONAR_VULNOLOGY_OLEAN_DIR ?? "",
+);
+const LIVE_VULNOLOGY_CANDIDATE = existsSync(RESOLVED_LIVE_VULNOLOGY.bin)
+  ? RESOLVED_LIVE_VULNOLOGY
+  : null;
+
+test(
+  "vulnology live serve --blob-dir: verifies platform.oracle + cas_blob, spoofed field, symlink and finding.gate",
+  { skip: !LIVE_VULNOLOGY_CANDIDATE },
+  async () => {
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "vulnology-cas-live-"));
+    const blobDir = path.join(tmpRoot, "blobs");
+    const outsideDir = path.join(tmpRoot, "outside");
+    mkdirSync(outsideDir, { recursive: true });
+    try {
+      const attackBytes = Buffer.from('{"cmd":"poc-attack"}', "utf8");
+      const controlBytes = Buffer.from('{"cmd":"poc-control"}', "utf8");
+      const symBytes = Buffer.from('{"cmd":"sym-target"}', "utf8");
+      const attackSha = createHash("sha256").update(attackBytes).digest("hex");
+      const controlSha = createHash("sha256").update(controlBytes).digest("hex");
+      const symSha = createHash("sha256").update(symBytes).digest("hex");
+
+      const attackUri = `shared-assets/sha256/${attackSha.slice(0, 2)}/${attackSha}`;
+      const controlUri = `shared-assets/sha256/${controlSha.slice(0, 2)}/${controlSha}`;
+      const symUri = `shared-assets/sha256/${symSha.slice(0, 2)}/${symSha}`;
+
+      for (const uri of [attackUri, controlUri, symUri]) {
+        mkdirSync(path.dirname(path.join(blobDir, uri)), { recursive: true });
+      }
+      writeFileSync(path.join(blobDir, attackUri), attackBytes);
+      writeFileSync(path.join(blobDir, controlUri), controlBytes);
+      const outsideFile = path.join(outsideDir, "sym.json");
+      writeFileSync(outsideFile, symBytes);
+      symlinkSync(outsideFile, path.join(blobDir, symUri));
+
+      const casSources = [
+        { kind: "cas_blob" as const, blob_uri: attackUri, sha256: attackSha },
+        { kind: "cas_blob" as const, blob_uri: controlUri, sha256: controlSha },
+      ];
+      const oracleEvidence = {
+        authorization_verified: true,
+        replay_policy_allowed: true,
+        control_baseline_present: true,
+        control_command_distinct: true,
+        attack_sha256: attackSha,
+        control_sha256: controlSha,
+        oracle: {
+          kind: "differential_response",
+          expected_attack_status: 200,
+          expected_control_status: 403,
+          attack_status: 200,
+          control_status: 403,
+          marker_non_tautological: true,
+          attack_contains_marker: true,
+          control_contains_marker: false,
+          require_distinct_digest: true,
+        },
+      };
+      const baseOpts = {
+        enabled: true,
+        enforce: true,
+        bin: LIVE_VULNOLOGY_CANDIDATE!.bin,
+        oleanDir: LIVE_VULNOLOGY_CANDIDATE!.oleanDir,
+        baseDir: process.cwd(),
+        blobDir,
+        subjectRevision: "rev-cas-1",
+        originJobId: "job-maker-cas",
+        timeoutMs: 15_000,
+      };
+      const makeFact = (id: string, request: Record<string, unknown>) => ({
+        node_id: id,
+        finding_id: "f-cas-oracle",
+        source_job_id: `job-review-${id}`,
+        job_status: "succeeded",
+        outcome: "supports",
+        subject_revision: "rev-cas-1",
+        vulnology: request,
+      });
+
+      const proved = await evaluateVulnologyGate(
+        { id: "f-cas-oracle", job_id: "job-maker-cas" },
+        [makeFact("fact-ok", { rule: "platform.oracle", sources: casSources, evidence: oracleEvidence })],
+        { ...baseOpts, qualifiedFactIds: ["fact-ok"], authoritativeFrozenDigests: [attackSha, controlSha] },
+      );
+      assert.equal(proved.status, "proved");
+      assert.equal(proved.formal_verified, true);
+      assert.equal(proved.verified_sources.length, 2);
+      assert.ok(proved.verified_sources.every((s) => s.kind === "cas_blob"));
+
+      const spoofed = await evaluateVulnologyGate(
+        { id: "f-cas-oracle", job_id: "job-maker-cas" },
+        [
+          makeFact("fact-spoof", {
+            rule: "platform.oracle",
+            sources: casSources,
+            evidence: { ...oracleEvidence, attack_artifact_anchored: true },
+          }),
+        ],
+        { ...baseOpts, qualifiedFactIds: ["fact-spoof"], authoritativeFrozenDigests: [attackSha, controlSha] },
+      );
+      assert.equal(spoofed.status, "rejected");
+      assert.equal(spoofed.formal_verified, false);
+
+      const symRejected = await evaluateVulnologyGate(
+        { id: "f-cas-oracle", job_id: "job-maker-cas" },
+        [
+          makeFact("fact-sym", {
+            rule: "platform.oracle",
+            sources: [
+              { kind: "cas_blob", blob_uri: symUri, sha256: symSha },
+              { kind: "cas_blob", blob_uri: controlUri, sha256: controlSha },
+            ],
+            evidence: { ...oracleEvidence, attack_sha256: symSha },
+          }),
+        ],
+        { ...baseOpts, qualifiedFactIds: ["fact-sym"], authoritativeFrozenDigests: [symSha, controlSha] },
+      );
+      assert.equal(symRejected.status, "rejected");
+      assert.ok(symRejected.failed_gates.includes("SourceBinding.verification_failed"));
+
+      const combined = await evaluateVulnologyGate(
+        { id: "f-cas-oracle", job_id: "job-maker-cas" },
+        [
+          makeFact("fact-combined", {
+            rule: "finding.gate",
+            sources: casSources,
+            evidence: {
+              claim: {
+                g1: {
+                  attacker_in_threat_model: true,
+                  no_extra_high_privilege: true,
+                  no_non_default_switch: true,
+                  no_unproven_second_bug: true,
+                  present_in_shipping_channel: true,
+                },
+                g2: { attacker_controlled_input: true, every_hop_reachable: true },
+                g3: {
+                  callee_check_ruled_out: true,
+                  platform_mechanism_ruled_out: true,
+                  caller_whitelist_ruled_out: true,
+                  victim_secondary_check_ruled_out: true,
+                  upstream_fix_ruled_out: true,
+                },
+                g4: {
+                  concrete_victim: true,
+                  default_config_hit: true,
+                  real_observed_outcome: true,
+                  weak_signal_only: false,
+                  self_harm_only: false,
+                },
+                g5: {
+                  revision_pinned: true,
+                  source_binding_verified: true,
+                  target_branch_verified: true,
+                },
+              },
+              domain: "web",
+              domain_gate: {
+                valid_threat_role: true,
+                impact_exceeds_existing_capability: true,
+                not_self_harm: true,
+                not_third_party_owned: true,
+                scope: "in_scope",
+                unlisted_justified: false,
+                environment: "prod",
+                has_observable_security_impact: true,
+                not_excluded_category: true,
+              },
+              severity: "high",
+              confidence: "high",
+              report_policy: "ch_only",
+              platform_oracle: oracleEvidence,
+            },
+          }),
+        ],
+        { ...baseOpts, qualifiedFactIds: ["fact-combined"], authoritativeFrozenDigests: [attackSha, controlSha] },
+      );
+      assert.equal(combined.status, "proved");
+      assert.equal(combined.formal_verified, true);
+    } finally {
+      disposeSharedVulnologyClient();
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  },
+);

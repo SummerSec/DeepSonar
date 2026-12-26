@@ -544,7 +544,9 @@ export function assertNormalizedFindingCandidateGate(
     location?: string | null;
     evidence_refs?: readonly string[] | null;
     impact?: FindingImpact | null;
-    vulnology?: { sources?: ReadonlyArray<{ path: string; sha256: string }> } | null;
+    vulnology?: {
+      sources?: ReadonlyArray<{ path: string; sha256: string } | { kind: "cas_blob"; blob_uri: string; sha256: string }>;
+    } | null;
     deterministic_poc?: unknown;
   },
   extra?: {
@@ -555,7 +557,7 @@ export function assertNormalizedFindingCandidateGate(
 ): { locatable_evidence_refs: string[]; grounded_impact: string | null } {
   const linkedHandles = [
     ...(extra?.outcomeEvidenceRefs ?? []),
-    ...(normalized.vulnology?.sources?.map((source) => `${source.path}#${source.sha256}`) ?? []),
+    ...(normalized.vulnology?.sources?.map((source) => `${"path" in source ? source.path : source.blob_uri}#${source.sha256}`) ?? []),
     ...(extra?.derivedFromIds ?? []),
   ];
   return assertFindingCandidateEvidenceGate({
