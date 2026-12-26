@@ -98,6 +98,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | GET | /canvases/:id | tasks:read | 画布节点/边。`canvas` 含任务执行控制投影与 `has_running_job`。列表、详情、摘要和增量均返回最近结束的 `last_terminal_job_id` 与 `last_terminal_job_status`，无记录时均为空。勿用最近创建的 Job 推断中断或授权重试 |
 | GET | /canvases/:id/summary | tasks:read | 画布摘要 |
 | GET | /canvases/:id/delta | tasks:read | `?since=` 增量图数据 |
+| GET | /projects/:id/coverage | tasks:read | 分页查询项目级只读共享覆盖前沿条目、五态汇总统计与跨画布去重提示 `dedupe_hints`（`status`/`surface_kind`/`canvas_id`/`exclude_canvas_id`/`q`/`limit`/`offset`，`limit` 默认 50 上限 200）；强制 `projectScopeAllows` 隔离（跨项目返回 403 `PROJECT_MISMATCH`），仅作只读覆盖视图，不替代 Verify 与 goal_review |
 | GET | /canvases/:id/coverage | tasks:read | 分页查询画布覆盖前沿定列条目与五态统计（`status`/`surface_kind`/`limit`/`offset`）；仅作覆盖视图，不替代 Verify 与 goal_review |
 | GET | /canvases/:id/nodes/:nodeId | tasks:read | 节点详情 |
 | GET | /canvases/:id/facts | tasks:read | Fact keyset 分页；支持 `after/limit`，`verification_status/evidence_kind/finding_id/job_id` 接受逗号分隔多值并按同维度 OR |

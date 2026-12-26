@@ -158,6 +158,7 @@ GET /projects/:id/quality
 GET /projects/:id/quality/replay
 GET /projects/:id/reports
 GET /projects/:id/canvases
+GET /projects/:id/coverage
 GET /projects/:id/canvases/:canvasId/workspace-snapshots
 GET /projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId
 GET /projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId/archive
@@ -476,6 +477,7 @@ GET /platform/shared-assets
 GET /projects
 GET /projects/{id}
 GET /projects/{id}/canvases
+GET /projects/{id}/coverage
 GET /projects/{id}/exports
 GET /projects/{id}/findings/summary
 GET /projects/{id}/quality

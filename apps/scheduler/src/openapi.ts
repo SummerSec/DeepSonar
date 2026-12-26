@@ -1652,6 +1652,30 @@ const OPS: Op[] = [
       "404": { description: "画布不存在" },
     },
   },
+  {
+    method: "get",
+    path: "/projects/{id}/coverage",
+    summary: "只读分页查询项目级共享覆盖面视图与跨画布去重提示（#1849 P2-2）",
+    description:
+      "复用 canvas_coverage_items.project_id 分页读取项目下覆盖条目（支持 status、surface_kind、canvas_id、exclude_canvas_id、q 与 limit<=200），返回全项目五态汇总 summary 与按 item_key 聚合的跨画布去重提示 dedupe_hints。只作规划与去重视图，不替代 Verify 与 goal_review。",
+    scope: "tasks:read",
+    tags: ["Tasks"],
+    query: {
+      status: { type: "string", enum: ["untested", "in_progress", "tested", "blocked", "ruled_out"] },
+      surface_kind: { type: "string", enum: ["endpoint", "module", "boundary", "role_matrix", "asset", "other"] },
+      canvas_id: { type: "string", minLength: 1, maxLength: 128 },
+      exclude_canvas_id: { type: "string", minLength: 1, maxLength: 128 },
+      q: { type: "string", maxLength: 256 },
+      limit: { type: "integer", minimum: 1, maximum: 200 },
+      offset: { type: "integer", minimum: 0, maximum: 10000 },
+    },
+    responses: {
+      "200": { description: "项目级覆盖前沿分页条目、五态统计与跨画布去重提示" },
+      "400": { description: "查询参数非法" },
+      "403": { description: "跨项目越权" },
+      "404": { description: "项目不存在" },
+    },
+  },
   { method: "get", path: "/canvases/{id}/nodes/{nodeId}", summary: "画布节点 L1 详情", scope: "tasks:read", tags: ["Tasks"] },
   {
     method: "get",

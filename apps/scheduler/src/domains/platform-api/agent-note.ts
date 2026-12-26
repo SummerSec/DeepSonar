@@ -201,7 +201,7 @@ export const AGENT_OPERATION_NEXT_ACTION_NOTES: Readonly<Record<string, Operatio
   },
   list_coverage_frontier: (ctx) =>
     hasOp(ctx, "upsert_coverage_items")
-      ? "已获取覆盖前沿状态；优先推进 untested/in_progress 项，取得新证据 Fact 后调用 upsert_coverage_items 更新状态。"
+      ? "已获取覆盖前沿状态（scope='project' 时含跨画布 dedupe_hints）；优先推进 untested/in_progress 项并避开已在其他画布 tested/ruled_out 的重复目标，取得新证据 Fact 后调用 upsert_coverage_items 更新状态。"
       : "已获取覆盖前沿状态；优先推进尚未覆盖的分析范围并收集可核查证据。",
   upsert_coverage_items: (ctx) =>
     `覆盖前沿已更新（不替代独立 Verify 与完成门）；继续推进剩余范围并按需提交 emit_fact / emit_finding，${doneHint(ctx)}`,

@@ -192,10 +192,14 @@ test("P5: 消除 job_shared_asset_versions 盲挂写放大（非消费角色零�
   assert.equal(insertedRowCount, DEFAULT_WORKER_JOB_ASSET_VERSION_BIND_LIMIT);
 });
 
-test("覆盖前沿只接受当前画布的筛选和分页参数，调用者不能更改查询范围", () => {
+test("覆盖前沿默认限定当前画布，仅允许受控 scope=project，禁止覆盖 project_id/canvas_id", () => {
   const page = { status: "untested", surface_kind: "module", limit: 10, offset: 0 };
   assert.deepEqual(ListCoverageFrontierPayload.parse(page), page);
-  for (const extra of [{ scope: "project" }, { scope: "global" }, { project_id: PROJECT_A }, { canvas_id: "other" }]) {
+  assert.deepEqual(
+    ListCoverageFrontierPayload.parse({ ...page, scope: "project", q: "auth" }),
+    { ...page, scope: "project", q: "auth" },
+  );
+  for (const extra of [{ scope: "global" }, { project_id: PROJECT_A }, { canvas_id: "other" }, { q: "auth" }]) {
     assert.equal(ListCoverageFrontierPayload.safeParse({ ...page, ...extra }).success, false);
   }
 });

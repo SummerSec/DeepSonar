@@ -125,8 +125,8 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
     eventType: null,
   },
   list_coverage_frontier: {
-    summary: "List the current Job canvas coverage frontier items",
-    description: "Return paginated coverage frontier items and five-state counts (untested, in_progress, tested, blocked, ruled_out) for this Job's frozen canvas. Supports optional status, surface_kind, limit, and offset filters; canvas_id and project_id are not accepted.",
+    summary: "List the current canvas or project-wide coverage frontier items",
+    description: "Return paginated coverage frontier items and five-state counts (untested, in_progress, tested, blocked, ruled_out). Defaults to scope='canvas' (limit<=100); optional read-only scope='project' (limit<=200, optional q search on item_key/title) returns project-wide items, five-state summary, and cross-canvas dedupe_hints for non-blind jobs. Verify blind scopes are rejected fail-closed; canvas_id and project_id are never accepted.",
     readOnly: true,
     eventType: null,
   },

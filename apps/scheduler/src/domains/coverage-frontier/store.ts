@@ -1,22 +1,28 @@
 /**
  * #1579 Canvas 覆盖前沿持久存储操作（行锁状态迁移、跨画布防越权、分页筛选与收口门查询）。
  */
-import type {
-  CoverageItemStatus,
-  CoverageItemUpsertInput,
-  CoverageSurfaceKind,
+import {
+  COVERAGE_PROJECT_LIST_MAX_LIMIT,
+  type CoverageItemStatus,
+  type CoverageItemUpsertInput,
+  type CoverageSurfaceKind,
 } from "@deepsonar/shared-types";
 import type { SqlExecutor } from "../../db-types.js";
 import { asJsonRecord } from "../../json-record.js";
 import { ControlInputError } from "../../control-input.js";
 import { readPersistedPlanObjective, readPlanExecutionState } from "../plan-protocol/objective.js";
 import {
+  COVERAGE_DEDUPE_HINTS_MAX_LIMIT,
+  COVERAGE_DEDUPE_HINT_MAX_CANVAS_IDS,
   allowedNextCoverageStatuses,
+  buildCoverageDedupeHint,
+  escapeCoverageLikePattern,
   evaluateCoverageCloseGateFromState,
   isValidCoverageStatusTransition,
   normalizeCoverageItemKey,
   summarizeCoverageStatusRows,
   type CoverageCloseGateEvaluation,
+  type CoverageDedupeHintView,
   type CoverageFrontierCounts,
   type CoverageFrontierItemView,
 } from "./model.js";
@@ -255,6 +261,144 @@ export async function listCoverageFrontier(
   return {
     items: rows.map(mapRow),
     summary,
+    filtered_total: filteredTotal,
+    limit,
+    offset,
+    has_more: offset + rows.length < filteredTotal,
+  };
+}
+
+/** 按项目汇总全项目五态计数。 */
+export async function loadProjectCoverageFrontierCounts(
+  db: CoverageDb,
+  projectId: string,
+): Promise<CoverageFrontierCounts> {
+  const rows = await db<Array<{ status: string; count: number | string }>>`
+    SELECT status, COUNT(*)::int AS count
+    FROM canvas_coverage_items
+    WHERE project_id = ${projectId}
+    GROUP BY status`;
+  return summarizeCoverageStatusRows(rows);
+}
+
+export interface ListProjectCoverageFrontierOptions {
+  status?: CoverageItemStatus;
+  surface_kind?: CoverageSurfaceKind;
+  canvas_id?: string;
+  exclude_canvas_id?: string;
+  q?: string;
+  limit?: number;
+  offset?: number;
+  dedupe_hints_limit?: number;
+}
+
+export interface ProjectCoverageFrontierResult {
+  items: CoverageFrontierItemView[];
+  summary: CoverageFrontierCounts;
+  dedupe_hints: CoverageDedupeHintView[];
+  filtered_total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}
+
+/**
+ * 项目级只读共享覆盖面视图（#1849 P2-2）：
+ * - 复用 `canvas_coverage_items.project_id`，零 Schema 变更；
+ * - 支持 status / surface_kind / canvas_id / exclude_canvas_id / q 筛选与有界分页（limit 默认 50 上限 200）；
+ * - 按 `item_key` 聚合跨画布去重提示（列出跨多画布出现或已在其他画布进入 `tested` / `ruled_out` 的条目）。
+ */
+export async function listProjectCoverageFrontier(
+  db: CoverageDb,
+  projectId: string,
+  opts: ListProjectCoverageFrontierOptions = {},
+): Promise<ProjectCoverageFrontierResult> {
+  const limit = Math.min(Math.max(1, Math.trunc(opts.limit ?? 50)), COVERAGE_PROJECT_LIST_MAX_LIMIT);
+  const offset = Math.max(0, Math.trunc(opts.offset ?? 0));
+  const hintsLimit = Math.min(Math.max(1, Math.trunc(opts.dedupe_hints_limit ?? 50)), COVERAGE_DEDUPE_HINTS_MAX_LIMIT);
+  const statusFilter = opts.status ?? null;
+  const kindFilter = opts.surface_kind ?? null;
+  const canvasFilter = opts.canvas_id?.trim() || null;
+  const excludeCanvasFilter = opts.exclude_canvas_id?.trim() || null;
+  const trimmedQ = opts.q?.trim() || "";
+  const likePattern = trimmedQ ? `%${escapeCoverageLikePattern(trimmedQ)}%` : null;
+
+  const [countRow] = await db<Array<{ total: number }>>`
+    SELECT COUNT(*)::int AS total
+    FROM canvas_coverage_items
+    WHERE project_id = ${projectId}
+      AND (${statusFilter}::text IS NULL OR status = ${statusFilter})
+      AND (${kindFilter}::text IS NULL OR surface_kind = ${kindFilter})
+      AND (${canvasFilter}::text IS NULL OR canvas_id = ${canvasFilter})
+      AND (${excludeCanvasFilter}::text IS NULL OR canvas_id <> ${excludeCanvasFilter})
+      AND (${likePattern}::text IS NULL OR item_key ILIKE ${likePattern} ESCAPE '\\' OR title ILIKE ${likePattern} ESCAPE '\\')`;
+
+  const rows = await db<Array<Record<string, unknown>>>`
+    SELECT *
+    FROM canvas_coverage_items
+    WHERE project_id = ${projectId}
+      AND (${statusFilter}::text IS NULL OR status = ${statusFilter})
+      AND (${kindFilter}::text IS NULL OR surface_kind = ${kindFilter})
+      AND (${canvasFilter}::text IS NULL OR canvas_id = ${canvasFilter})
+      AND (${excludeCanvasFilter}::text IS NULL OR canvas_id <> ${excludeCanvasFilter})
+      AND (${likePattern}::text IS NULL OR item_key ILIKE ${likePattern} ESCAPE '\\' OR title ILIKE ${likePattern} ESCAPE '\\')
+    ORDER BY
+      CASE status
+        WHEN 'in_progress' THEN 0
+        WHEN 'untested' THEN 1
+        WHEN 'blocked' THEN 2
+        WHEN 'tested' THEN 3
+        ELSE 4
+      END ASC,
+      updated_at DESC,
+      id ASC
+    LIMIT ${limit}
+    OFFSET ${offset}`;
+
+  // 跨画布去重提示不过滤 status，确保筛选 untested 时仍可看见其他画布已 tested / ruled_out 的记录。
+  const hintRows = await db<Array<{
+    item_key: string;
+    surface_kind: string;
+    canvas_count: number | string;
+    canvas_ids: string[];
+    untested_count: number | string;
+    in_progress_count: number | string;
+    tested_count: number | string;
+    blocked_count: number | string;
+    ruled_out_count: number | string;
+    latest_updated_at: Date | string | null;
+  }>>`
+    SELECT
+      item_key,
+      MIN(surface_kind) AS surface_kind,
+      COUNT(DISTINCT canvas_id)::int AS canvas_count,
+      (ARRAY_AGG(DISTINCT canvas_id ORDER BY canvas_id ASC))[1:${COVERAGE_DEDUPE_HINT_MAX_CANVAS_IDS}::int] AS canvas_ids,
+      COUNT(*) FILTER (WHERE status = 'untested')::int AS untested_count,
+      COUNT(*) FILTER (WHERE status = 'in_progress')::int AS in_progress_count,
+      COUNT(*) FILTER (WHERE status = 'tested')::int AS tested_count,
+      COUNT(*) FILTER (WHERE status = 'blocked')::int AS blocked_count,
+      COUNT(*) FILTER (WHERE status = 'ruled_out')::int AS ruled_out_count,
+      MAX(updated_at) AS latest_updated_at
+    FROM canvas_coverage_items
+    WHERE project_id = ${projectId}
+      AND (${kindFilter}::text IS NULL OR surface_kind = ${kindFilter})
+      AND (${likePattern}::text IS NULL OR item_key ILIKE ${likePattern} ESCAPE '\\' OR title ILIKE ${likePattern} ESCAPE '\\')
+    GROUP BY item_key
+    HAVING COUNT(DISTINCT canvas_id) > 1
+      OR BOOL_OR(status IN ('tested', 'ruled_out') AND (${excludeCanvasFilter}::text IS NULL OR canvas_id <> ${excludeCanvasFilter}))
+    ORDER BY
+      COUNT(DISTINCT canvas_id) DESC,
+      BOOL_OR(status IN ('tested', 'ruled_out')) DESC,
+      MAX(updated_at) DESC,
+      item_key ASC
+    LIMIT ${hintsLimit}`;
+
+  const summary = await loadProjectCoverageFrontierCounts(db, projectId);
+  const filteredTotal = Number(countRow?.total ?? 0);
+  return {
+    items: rows.map(mapRow),
+    summary,
+    dedupe_hints: hintRows.map(buildCoverageDedupeHint),
     filtered_total: filteredTotal,
     limit,
     offset,
