@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-25
+> 同步日期：2026-12-26
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -609,7 +609,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：`security.vulnerability`、`security.misconfig`、`security.secret` 的 confirmed 必须具备至少一个独立 review、一个合格 test、非空已实证影响（`observed_impact` / `impact_flow` 或显式 `impact_waiver`，`potential_impact` 不得单独过门）和空的 required missing；`emit_finding` 对 `security.vulnerability` 候选必须校验可定位实证引用与影响结构并在可修正错误时返回 `RepairFeedback` 同会话闭环；中危/低危具备独立合格 `job_type="platform_verifier"` 确定性复现 Fact（通过授权核验、阴性对照与观测摘要一致性且非原制作者 Job）时可免额外 LLM review 走快车道收口，高危/严重继续强制独立 `review + test` 双证；CTF/general 等未强制 profile 的配对缺口可作为 advisory，不得伪造为空。
 - **决策来源**：安全 profile 需要独立复核与实证证据防弱信号误报，中低危合格平台确定性复现可减少机械复核成本，高危/严重仍严守双证边界，其他场景保留事实契约灵活性。
-- **实现状态**：as-built；pair requirement 按 profile 计算，非安全 profile 保留 advisory；#1818 已落地 `emit_finding` 实证质量门禁、域无关 `deterministic_poc` 契约与四类预言机评估/宿主原语、`evaluateConfirmGate` `platform_verifier` 快车道及 Verify Prompt 白名单隔离（在线 OpenSandbox 自动重放调度接线待后续切片，真实模型收敛收益保持 `unknown`）。
+- **实现状态**：as-built；pair requirement 按 profile 计算，非安全 profile 保留 advisory；#1818 已落地 `emit_finding` 实证质量门禁、域无关 `deterministic_poc` 契约与四类预言机评估/宿主原语、`evaluateConfirmGate` `platform_verifier` 快车道及 Verify Prompt 白名单隔离；#1857 补齐三类安全 profile 准入门禁与停止 CVSS 覆盖显式定级；#1860 落地独立验证触发三分法与硬依赖三层状态边界；#1862 已将确定性 PoC 验证器（[`verify-deterministic.ts`](../../apps/scheduler/src/verify-deterministic.ts)）接入 [`dispatcher.ts`](../../apps/scheduler/src/dispatcher.ts) 执行主循环（非重放/越权/未授权核验错误返回 `blocked` 而不回退 LLM 沙箱）；真实沙箱在线延迟与模型收敛收益保持 `unknown`。
 - **代码入口**：[Verify gate](../../apps/scheduler/src/verify-fact-gate.ts)、[Confirm gate](../../apps/scheduler/src/verify-confirm-gate.ts)、[Finding impact gate](../../apps/scheduler/src/finding-impact.ts)、[Deterministic PoC contract](../../packages/shared-types/src/deterministic-poc.ts)、[Deterministic PoC verifier](../../apps/scheduler/src/deterministic-poc-verifier.ts)、[evidence chain](../../apps/scheduler/src/verify-evidence-chain.ts)、[gate tests](../../apps/scheduler/src/verify-gate-590.test.ts)。
 - **验证证据**：`pnpm ci:unit:verify-eligibility`、`pnpm ci:integration:finding-protocol`。
 
