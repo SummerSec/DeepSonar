@@ -16,6 +16,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { MODEL_REQUEST_POLICY_BASE_URL, contextIdentity, matchesProcessInnerCompletionRefusal, matchesStructuredCompletionRefusal, normalizeRuntimeErrorDetails, requireAgentCliRuntimeAdapter, runRealAgent, type ContextState, type RealAgentResult } from "@deepsonar/runtime-sandbox";
 import { ControlEventEnvelope, EmitFactDirectPayload, EventEnvelope, type EventEnvelopeInput, FindingPayload, HumanPayload, ProgressPayload, AckHumanMessagePayload, allowedPlatformTools, CAPABILITY_DISCOVERY_TOOLS_LIST, type PlatformToolName, type VerifyVerdict, type ReportCitations, isSafeWorkspacePayloadFile, WORKSPACE_PAYLOAD_FILE_MAX_BYTES, TASK_KNOWLEDGE_SUGGESTION_OPERATION, rejectNonCurrentAgentCli } from "@deepsonar/shared-types";
 import { config } from "./config.js";
+import { resolveSandboxModelRetryMaxAttempts } from "./runtime-knobs.js";
 import { compactPromptForContextWindowRetry, readContextWindowCompactRetryMarker } from "./context-window-exceeded.js";
 import { runner, sharedAssetsVolumeManager } from "./runtime.js";
 import {
@@ -820,7 +821,7 @@ export async function executeReal(
       observationalMemoryGatewayToken = omToken.plaintext;
       registerJobEvidenceSecrets(jobId, [observationalMemoryGatewayToken]);
     }
-    env.DEEPSONAR_REQUEST_POLICY_UPSTREAM = config.gateway.sandboxUrl; env.DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS = config.gateway.modelRetryMaxAttempts; // #1476 同一注入路径
+    env.DEEPSONAR_REQUEST_POLICY_UPSTREAM = config.gateway.sandboxUrl; env.DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS = resolveSandboxModelRetryMaxAttempts(frozenKnobs?.gateway_model_retries); // #1476/#1846 按冻结恢复预算收敛
     applyJobDeadlineEnv(job, env);
     if (provider === "pi" && !materializedProviderConfig) {
       const synthesized = materializeProviderSettings({

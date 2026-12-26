@@ -228,6 +228,9 @@ export async function historicalGatewayCases(context: TestContext, sql: typeof d
       const refusedUrl = `http://127.0.0.1:${address.port}`;
       await new Promise<void>(resolve => socket.close(() => resolve()));
       const f = await setup({ baseUrl: refusedUrl, maxRequests: 100, deferHuman: true });
+      // Pin a historical 2-retry snapshot so this test exercises exhaustion across continuations deterministically.
+      await sql`UPDATE jobs SET agent_snapshot_json = jsonb_set(agent_snapshot_json, '{runtime_knobs,gateway_model_retries}', '2'::jsonb)
+        WHERE id=${f.jobId}`;
       const token = await issue(f);
       let previous = randomUUID();
       assert.equal((await send(token.plaintext, previous)).statusCode, 503);

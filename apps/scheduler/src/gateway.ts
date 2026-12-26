@@ -16,7 +16,7 @@ import { ensureGatewayRequestBudget, inspectGatewayRequestBudget, GatewayRequest
 import { finiteRequestCap, readHistoricalRequestBudget, resolveRequestBudget } from "./gateway-request-budget.js";
 import { persistNoEffectReceipt, readNoEffectReceipt, type GatewayNoEffectReason } from "./gateway-admission-receipt.js";
 import { createGatewayResponseGuard } from "./gateway-response-guard.js";
-import { assertGatewayRecoveryAllowed, canAdmitNativeSummaryRequest } from "./gateway-recovery-admission.js";
+import { assertGatewayRecoveryAllowed, canAdmitNativeSummaryRequest, resolveGatewayTransientSettlement } from "./gateway-recovery-admission.js";
 import { assertGatewayProviderBinding, GatewayProviderBindingError } from "./gateway-provider-binding.js";
 import { gatewayEndToEndHeaders, appendGatewayHeaders, requestGatewayHttp } from "./gateway-transparent-http.js";
 import { assertGatewayOutputBudget, assertGatewayUnambiguousPolicyJson, gatewayObservationBytes, transparentGatewayUrl } from "./gateway-transparent-policy.js";
@@ -1438,8 +1438,11 @@ export function registerGateway(app: FastifyInstance): void {
           const noEffect = jt.attempt_id && await readNoEffectReceipt(sql, { jobId: String(jt.job_id),
             attemptId: String(jt.attempt_id), tokenId: String(jt.id), workload: gatewayWorkload(jt.workload), requestId: receiptPath[1]! });
           if (noEffect) {
+            const resolved = noEffect.status === "not_started" && noEffect.reason === "gateway_transient"
+              ? await resolveGatewayTransientSettlement(sql, String(jt.job_id), gatewayWorkload(jt.workload), jt.agent_snapshot_json as Record<string, unknown>)
+              : noEffect;
             inc("deepsonar_gateway_settlement_total", { result: "not_started" });
-            return noEffect;
+            return resolved;
           }
           inc("deepsonar_gateway_settlement_total", { result: "not_found" });
           // not_found 有两种来源：回执确实没落库，或身份（Job/token/request id/workload）
@@ -1453,7 +1456,7 @@ export function registerGateway(app: FastifyInstance): void {
           const ownActiveAttempt = jt.attempt_id !== null && String(receipt.attempt_id) === String(jt.attempt_id);
           if (receipt.source === "gateway_error" && receipt.settlement_json?.external_effect === false && ownActiveAttempt) {
             inc("deepsonar_gateway_settlement_total", { result: "not_started" });
-            return { status: "not_started", reason: "gateway_transient" };
+            return resolveGatewayTransientSettlement(sql, String(jt.job_id), gatewayWorkload(jt.workload), jt.agent_snapshot_json as Record<string, unknown>);
           }
           inc("deepsonar_gateway_settlement_total", { result: "settled" });
           return { status: "settled" };
