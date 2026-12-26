@@ -134,7 +134,6 @@ export function TaskFindingsTab({
           options={FINDING_VERIFY_OPTIONS}
         />
       </FilterBar>
-      <p className="theme-muted mb-3 text-[12px]">筛选覆盖本任务的全部发现。</p>
 
       {canLaunchChain && !loading && !error && visibleFindings.length > 0 && (
         <ComposeChainToolbar

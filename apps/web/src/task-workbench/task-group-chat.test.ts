@@ -520,7 +520,7 @@ test("human message timeline cards show live target Hub stage and jump button wi
   assert.match(html, /等待注入/);
   assert.match(html, /Hub #3 准备沙箱中/);
   assert.match(html, /查看 Hub 实时流/);
-  assert.match(html, /不代表 Agent 已确认/);
+  assert.match(html, /等待 Agent 确认/);
   assert.doesNotMatch(html, /Agent 确认摘要|is-acknowledged/);
 });
 

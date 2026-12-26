@@ -38,7 +38,7 @@ function renderFacts(overrides: Partial<FactSummary> = {}) {
 test("ordinary observations are records with no implied verification backlog", () => {
   const html = renderFacts();
   assert.match(html, /已记录 · 未经人工确认/);
-  assert.match(html, /0.*条需处理/);
+  assert.doesNotMatch(html, /0.*条需处理/);
   assert.match(html, /过程观察/);
   assert.doesNotMatch(html, /待验证|deepsonar-live-dot/);
 });
@@ -251,7 +251,7 @@ test("Finding 待人工区提供强制验证与两类结构化证据 Job", () =>
   assert.match(panel, /派发独立复核/);
   assert.match(panel, /派发运行测试/);
   assert.match(panel, /\{f\.has_waiting_human && \(/);
-  assert.match(panel, /技术 confirmed 只能由 Scheduler Verify/);
+  assert.doesNotMatch(panel, /技术 confirmed 只能由 Scheduler Verify/);
   assert.match(panel, /projectFindingActions/);
   assert.match(panel, /RepairFeedbackPanel/);
   assert.match(panel, /TaskActionCard/);
@@ -301,7 +301,6 @@ test("人工介入只读取 human 节点结构化关联且有界展示", () => {
   assert.match(banner, /aria-expanded/);
   const composer = source("HumanMessageComposer.tsx");
   assert.match(composer, /关联人工请求/);
-  assert.match(composer, /若运行正在等待此回复，平台核验当前权限和恢复条件后/);
   assert.match(composer, /if \(!mountedRef\.current\) return;\s*onSent\(/);
   assert.match(composer, /mountedRef\.current = true;[\s\S]*?mountedRef\.current = false;/);
   assert.match(composer, /isReplyableHumanMessageTarget\(selectedNode, jobs\)/);

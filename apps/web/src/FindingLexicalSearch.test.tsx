@@ -70,13 +70,13 @@ test("lexical search is opt-in, paginates bounded windows and refreshes the firs
     assert.equal(env.requests[0].cursor, null);
     assert.match(env.container.textContent!, /正在读取/);
     await act(async () => env.requests[0].pending.resolve(result("subject-a", "candidate-one", "opaque-next")));
-    assert.match(env.container.textContent!, /仅词法相似，身份待核验/);
+    assert.match(env.container.textContent!, /词法相似/);
     assert.match(env.container.textContent!, /128.*25/);
     assert.match(env.container.textContent!, /不是全项目排名/);
     assert.match(env.container.textContent!, /input-subject-a/);
-    assert.match(env.container.textContent!, /声明文本输入摘要（非证据摘要）/);
+    assert.match(env.container.textContent!, /声明文本输入摘要/);
     assert.match(env.container.textContent!, /声明类别、位置文本、文本词元/);
-    assert.match(env.container.textContent!, /词法分值 0.556（非概率）/);
+    assert.match(env.container.textContent!, /词法分值 0.556/);
     assert.match(env.container.textContent!, /lexical-rule\/v1/);
     assert.equal(env.container.querySelector('a')?.getAttribute("href"), "/projects/project-a/findings?finding=finding-candidate-one");
     assert.ok(env.container.querySelector('a[href="/projects/project-a/tasks/source-task?finding=finding-candidate-one"]'));
@@ -93,7 +93,7 @@ test("lexical search is opt-in, paginates bounded windows and refreshes the firs
     assert.equal(env.requests[2].cursor, null);
     assert.ok(!env.container.textContent!.includes("candidate-two"));
     await act(async () => env.requests[2].pending.resolve(result("subject-a", null)));
-    assert.match(env.container.textContent!, /本窗口无匹配候选；未召回不等于明确不同/);
+    assert.match(env.container.textContent!, /本窗口无匹配候选/);
     assert.ok(!Array.from(env.container.querySelectorAll("button")).some(button => button.textContent === "继续扫描"));
   } finally { await env.cleanup(); }
 });

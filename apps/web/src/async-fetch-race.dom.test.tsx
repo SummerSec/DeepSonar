@@ -478,7 +478,7 @@ test("#1825 切换项目及撤回权限后，账本清除旧明细并忽略迟�
   scopes = ["projects:read"];
   await act(async () => refresh());
   await act(async () => pending.resolve(board("b")));
-  assert.match(document.body.textContent!, /本期未确认 1 笔/);
+  assert.match(document.body.textContent!, /未确认 1 笔/);
   assert.doesNotMatch(document.body.textContent!, /任务-[abc]|任务（主任务）/);
   assert.equal(document.querySelector('a[href*="/tasks/"]'), null);
   const calls = read.mock.callCount();
@@ -488,7 +488,7 @@ test("#1825 切换项目及撤回权限后，账本清除旧明细并忽略迟�
   scopes = [];
   await act(async () => refresh());
   await render("c");
-  assert.doesNotMatch(document.body.textContent!, /本期未确认/);
+  assert.doesNotMatch(document.body.textContent!, /未确认 \d+ 笔/);
   assert.equal(read.mock.callCount(), calls);
 });
 

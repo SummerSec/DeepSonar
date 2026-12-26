@@ -61,7 +61,7 @@ test("task, project, and global views route to scoped endpoints and link back to
 
 test("capture state copy distinguishes zero traffic from not attached, incomplete, and failed", () => {
   assert.notEqual(CAPTURE_STATE_COPY.no_traffic_observed.label, CAPTURE_STATE_COPY.not_attached.label);
-  assert.match(CAPTURE_STATE_COPY.not_attached.hint, /不代表零出站流量/);
+  assert.match(CAPTURE_STATE_COPY.not_attached.hint, /未开启流量审计/);
   assert.equal(CAPTURE_STATE_COPY.failed.tone, "danger");
   assert.equal(CAPTURE_STATE_COPY.incomplete.tone, "warn");
 });
@@ -867,7 +867,7 @@ test("#1609 truncated search discloses incomplete window on empty results and ar
     assert.match(banner.textContent ?? "", /120 条更早记录未扫描/);
     const emptyBox = container.querySelector<HTMLElement>(".traffic-empty");
     assert.ok(emptyBox);
-    assert.match(emptyBox.textContent ?? "", /不代表全库不存在该证据/);
+    assert.match(emptyBox.textContent ?? "", /尚有 120 条更早记录未扫描/);
 
     // 2. Refresh to load table, then trigger sort toggle whose response stays in flight:
     //    aria-sort must stay "descending" until the ascending payload actually resolves.

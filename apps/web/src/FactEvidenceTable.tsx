@@ -11,11 +11,17 @@ export function FactEvidenceTable({ facts, onOpenFact, onOpenFinding, onOpenJob 
 }) {
   const attentionCount = facts.filter((fact) => factUsageAttention(fact.usage) === "action").length;
   const inspectionCount = facts.filter((fact) => factUsageAttention(fact.usage) === "inspection").length;
+  const statusSummary = [
+    attentionCount > 0 ? `${attentionCount} 条需处理` : null,
+    inspectionCount > 0 ? `${inspectionCount} 条待核查` : null,
+  ].filter(Boolean).join(" · ");
   return (
     <>
-      <p className="theme-muted mb-3 text-[12px] leading-6" role="status">
-        {attentionCount} 条需处理，{inspectionCount} 条用途待核查。人工确认与发现的技术验证分别记录。
-      </p>
+      {statusSummary && (
+        <p className="theme-muted mb-3 text-[12px] leading-6" role="status">
+          {statusSummary}
+        </p>
+      )}
       <div className="hidden min-w-0 md:block">
         <DataTable>
           <table className="w-full min-w-[760px]">

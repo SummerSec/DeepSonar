@@ -130,7 +130,7 @@ export const SurfacePathNode = memo(function SurfacePathNode({
     data.fullPath,
     data.host ? `主机：${data.host}` : null,
     data.layer === "traffic_only"
-      ? "仅流量观测（未定列，不计入覆盖分母，不代表未测或安全）"
+      ? "仅流量观测（未定列）"
       : data.subtreeSummary.total > 0
         ? `覆盖前沿：${formatFiveStateBreakdown(data.subtreeSummary)}`
         : null,
@@ -138,7 +138,7 @@ export const SurfacePathNode = memo(function SurfacePathNode({
       ? `流量观测：${data.ownTraffic.observation_count} 次 · ${formatSurfaceTrafficMethods(data.ownTraffic.methods, "/") || "未知方法"}`
       : data.subtreeTrafficObservations > 0
         ? `子树流量观测：${data.subtreeTrafficObservations} 次`
-        : "无流量观测（不代表未测或安全）",
+        : "无流量观测",
     isGroup ? (data.collapsed ? "点击展开子节点" : "点击收起子节点") : "点击高亮关联链路与详情",
   ].filter(Boolean);
 
@@ -351,7 +351,7 @@ export function SurfaceDetailDrawer({
                 </ul>
               ) : data.layer === "traffic_only" ? (
                 <div className="text-[var(--muted)]">
-                  尚未在覆盖前沿中定列；此处仅展示只读流量观测，不计入覆盖分母，也不代表未测或安全。
+                  尚未在覆盖前沿中定列；此处仅展示只读流量观测。
                 </div>
               ) : (
                 <div className="text-[var(--text)]">
@@ -380,7 +380,7 @@ export function SurfaceDetailDrawer({
                 </div>
               ) : (
                 <div className="text-[var(--muted)]">
-                  无目标流量观测记录（无流量观测不代表未测或安全）。
+                  无目标流量观测记录。
                 </div>
               )}
             </div>

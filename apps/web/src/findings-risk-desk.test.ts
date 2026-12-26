@@ -223,7 +223,7 @@ test("research badges stay independent from verify and severity", () => {
   const panel = readFileSync(new URL("./FindingDetailPanel.tsx", import.meta.url), "utf8");
   assert.match(page, /researchPriorityLabel/);
   assert.match(page, /researchDedupeLabel/);
-  assert.match(panel, /研究排序不改写技术验证、严重度或报告门禁/);
+  assert.doesNotMatch(panel, /研究排序不改写技术验证、严重度或报告门禁/);
   assert.match(panel, /aria-label="语义去重与研究优先级"/);
 });
 
@@ -239,7 +239,8 @@ test("finding, job, report and detail layouts stay responsive without inline tab
     assert.match(src, /<div className="grid grid-cols-1 gap-3">/, `${name} mobile cards must enforce single-column width containment`);
     assert.match(src, /surface-shell min-w-0/, `${name} mobile cards must allow shrinking inside grid tracks`);
   }
-  assert.match(reports, /flex flex-col gap-2\.5 px-3\.5 py-3 sm:flex-row sm:items-center sm:gap-3/);
+  assert.match(reports, /rpt-list/);
+  assert.match(reports, /rpt-row-main/);
   assert.match(detail, /grid min-w-0 grid-cols-1 items-center gap-2[^\n]+sm:grid-cols-\[minmax\(0,1fr\)_auto_minmax\(0,1fr\)\]/);
 });
 

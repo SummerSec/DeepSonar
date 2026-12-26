@@ -7,7 +7,7 @@ export function TaskContractFeedbackView({ feedback }: { feedback: TaskContractF
   if (!items.length) return null;
   return (
     <div className="ds-inline-warn" role="status">
-      <p className="m-0 font-medium">任务条件反馈（结构化检查，不代表已验证目标环境）：</p>
+      <p className="m-0 font-medium">任务条件反馈：</p>
       <ul className="m-0 list-disc pl-5">
         {items.map((item, index) => (
           <li key={`${item.code}-${item.path}-${index}`}>

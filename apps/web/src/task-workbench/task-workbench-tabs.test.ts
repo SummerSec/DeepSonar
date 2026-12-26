@@ -163,7 +163,7 @@ test("项目二级导航同步展示在左侧边栏并带图标，且全站关�
   assert.match(filterBarCss, /@container filters \(max-width: 66rem\)/);
   assert.match(images, /grid grid-cols-1 gap-4 xl:grid-cols-2/);
   assert.match(images, /surface-shell min-w-0/);
-  assert.match(settings, /grid grid-cols-1 gap-3 sm:grid-cols-2/);
+  assert.match(settings, /ds-grid-2|grid grid-cols-1 gap-3 sm:grid-cols-2/);
   assert.match(styles, /container-type:\s*inline-size;/);
   assert.match(styles, /@container \(max-width: 820px\)/);
   assert.match(facts, /grid grid-cols-1 gap-3 md:hidden/);

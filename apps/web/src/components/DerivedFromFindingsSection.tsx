@@ -31,15 +31,12 @@ export function DerivedFromFindingsSection({
       <div className="flex flex-wrap items-center gap-2">
         <GitMerge size={15} trigger="none" />
         <h2 className="text-[14px] font-medium text-[var(--text)]">
-          组合来源发现（derived_from）
+          组合来源发现
         </h2>
         <span className="ds-pill font-mono text-[10px] tabular-nums">
           {items.length} 条
         </span>
       </div>
-      <p className="mt-1.5 text-[12px] leading-5 text-[var(--muted)]">
-        独立验证，不改写来源发现状态。本复合发现仅按只读引用溯源以下同项目发现，并独立走 Fact-first 验证门禁。
-      </p>
       <ul className="mt-3 space-y-2">
         {items.map((item) => (
           <li

@@ -1,8 +1,216 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 const read = (name: string) => readFileSync(new URL(name, import.meta.url), "utf8");
+const WEB_SRC_DIR = fileURLToPath(new URL(".", import.meta.url));
+const REPO_ROOT = path.resolve(WEB_SRC_DIR, "../../..");
+
+const BANNED_DEFENSIVE_PATTERNS: ReadonlyArray<{ label: string; pattern: RegExp }> = [
+  { label: "免责辩解词（不代表/不等同/不构成…授权）", pattern: /不代表|不等同|不构成[^\n"']{0,8}授权/u },
+  { label: "反向指标辩解（非失败率/非未读/非未采用/非概率/非证据摘要）", pattern: /非失败率|非未读|非未采用|非概率|非证据摘要/u },
+  { label: "冗长字段前缀（责任方：/缺失证据：/缺证：）", pattern: /责任方：|缺失证据：|缺证：/u },
+  { label: "系统免责套话", pattern: /必须保留原状态|前端按钮不代表|不影响原任务状态|待核实网关用量未计入/u },
+  { label: "配置页冗长规则说教", pattern: /仅作.*软偏好|下一次运行生效.*冻结到快照|只能进一步收紧|始终必需（/u },
+  { label: "Skill 源登记免责套话", pattern: /登记成功不等于已可运行|首次读取将种子化历史引用/u },
+  {
+    label: "发现/任务/报告/账本冗长防御文案",
+    pattern:
+      /筛选覆盖本任务的全部发现|技术 confirmed 只能由|研究排序不改写|本条 profile 已冻结|该 profile 不强制使用|来源 Finding 与证据均保留|人工确认与发现的技术验证分别记录|期前只计笔数|禁止自动重放/u,
+  },
+];
+
+const BANNED_VISIBLE_INTERNAL_FIELDS: ReadonlyArray<{ label: string; pattern: RegExp }> = [
+  { label: "内部状态/时间戳字段名", pattern: /root_status=|report_status=|\bstarted_at\b/u },
+];
+
+/** 剥离 TS/JS 注释（保留字符串内容），避免注释触发文案守卫误报。 */
+function stripComments(source: string): string {
+  let out = "";
+  let i = 0;
+  let quote: string | null = null;
+  while (i < source.length) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (quote) {
+      out += ch;
+      if (ch === "\\" && i + 1 < source.length) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      while (i < source.length && source[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) {
+        if (source[i] === "\n") out += "\n";
+        i += 1;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function collectSourceFiles(dir: string): string[] {
+  const results: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    const full = path.join(dir, entry);
+    const stat = statSync(full);
+    if (stat.isDirectory()) {
+      results.push(...collectSourceFiles(full));
+    } else if (/\.(?:ts|tsx)$/u.test(entry) && !entry.includes(".test.")) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+function extractStringLiterals(source: string): { line: number; text: string }[] {
+  const clean = stripComments(source);
+  const out: { line: number; text: string }[] = [];
+  let i = 0;
+  let line = 1;
+  while (i < clean.length) {
+    const ch = clean[i];
+    if (ch === "\n") {
+      line += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const startLine = line;
+      const quote = ch;
+      let text = "";
+      i += 1;
+      while (i < clean.length && clean[i] !== quote) {
+        if (clean[i] === "\\" && i + 1 < clean.length) {
+          text += clean[i] + clean[i + 1];
+          if (clean[i + 1] === "\n") line += 1;
+          i += 2;
+          continue;
+        }
+        if (clean[i] === "\n") line += 1;
+        text += clean[i];
+        i += 1;
+      }
+      i += 1;
+      if (text.trim()) out.push({ line: startLine, text });
+      continue;
+    }
+    if (ch === "`") {
+      let chunkStartLine = line;
+      let text = "";
+      i += 1;
+      while (i < clean.length && clean[i] !== "`") {
+        if (clean[i] === "\\" && i + 1 < clean.length) {
+          text += clean[i] + clean[i + 1];
+          if (clean[i + 1] === "\n") line += 1;
+          i += 2;
+          continue;
+        }
+        if (clean[i] === "$" && clean[i + 1] === "{") {
+          if (text.trim()) out.push({ line: chunkStartLine, text });
+          text = "";
+          i += 2;
+          let depth = 1;
+          let innerQuote: string | null = null;
+          while (i < clean.length && depth > 0) {
+            const c = clean[i];
+            if (c === "\n") line += 1;
+            if (innerQuote) {
+              if (c === "\\" && i + 1 < clean.length) {
+                if (clean[i + 1] === "\n") line += 1;
+                i += 2;
+                continue;
+              }
+              if (c === innerQuote) innerQuote = null;
+              i += 1;
+              continue;
+            }
+            if (c === '"' || c === "'" || c === "`") {
+              innerQuote = c;
+              i += 1;
+              continue;
+            }
+            if (c === "{") depth += 1;
+            else if (c === "}") depth -= 1;
+            i += 1;
+          }
+          chunkStartLine = line;
+          continue;
+        }
+        if (clean[i] === "\n") line += 1;
+        text += clean[i];
+        i += 1;
+      }
+      i += 1;
+      if (text.trim()) out.push({ line: chunkStartLine, text });
+      continue;
+    }
+    i += 1;
+  }
+  return out;
+}
+
+function extractVisibleJsxText(source: string): { line: number; text: string }[] {
+  const clean = stripComments(source);
+  const out: { line: number; text: string }[] = [];
+  const regex = />([^<>{}]+)</gu;
+  for (const match of clean.matchAll(regex)) {
+    const text = match[1].trim();
+    if (!text) continue;
+    const line = clean.slice(0, match.index ?? 0).split("\n").length;
+    out.push({ line, text });
+  }
+  return out;
+}
+
+test("全站 Web 与任务诊断文案零防御性免责长文与内部字段泄露", () => {
+  const files = [
+    ...collectSourceFiles(WEB_SRC_DIR),
+    path.join(REPO_ROOT, "apps/scheduler/src/domains/canvas/unfinished-diagnostic.ts"),
+  ];
+  const violations: string[] = [];
+  for (const file of files) {
+    const rel = path.relative(REPO_ROOT, file);
+    const content = readFileSync(file, "utf8");
+    const literals = extractStringLiterals(content);
+    const jsxTexts = extractVisibleJsxText(content);
+    for (const entry of [...literals, ...jsxTexts]) {
+      for (const rule of BANNED_DEFENSIVE_PATTERNS) {
+        if (rule.pattern.test(entry.text)) {
+          violations.push(`${rel}:${entry.line} [${rule.label}] ${entry.text.slice(0, 120)}`);
+        }
+      }
+    }
+    // 内部字段名仅在含中文的可读文案或 JSX 文本中拦截，避免误杀 API 参数/对象键名。
+    for (const entry of [...literals, ...jsxTexts]) {
+      if (!/[\u4e00-\u9fff]/u.test(entry.text)) continue;
+      for (const rule of BANNED_VISIBLE_INTERNAL_FIELDS) {
+        if (rule.pattern.test(entry.text)) {
+          violations.push(`${rel}:${entry.line} [${rule.label}] ${entry.text.slice(0, 120)}`);
+        }
+      }
+    }
+  }
+  assert.deepEqual(violations, [], `检测到被禁止的防御性免责文案：\n${violations.join("\n")}`);
+});
 
 const BANNED = [
   { label: "Issue 号", pattern: /#\d{3,4}/u },

@@ -102,7 +102,7 @@ test("ComposeChainToolbar 勾选 <2 条禁用串链按钮，2–8 条启用并�
       onLaunchChain: () => {},
     }),
   );
-  assert.match(oneSelected.text, /还需再选 1 条可代入发现才可发起串链组合任务/);
+  assert.match(oneSelected.text, /至少选 2 条/);
   assert.match(oneSelected.html, /disabled=""[^>]*>.*发起串链组合任务/);
 
   const twoSelected = renderInRouter(
@@ -114,7 +114,8 @@ test("ComposeChainToolbar 勾选 <2 条禁用串链按钮，2–8 条启用并�
       onLaunchChain: () => {},
     }),
   );
-  assert.match(twoSelected.text, /已选 2 条发现，点击后将预填组合任务表单，不会自动执行/);
+  assert.match(twoSelected.text, /全选可串联发现/);
+  assert.match(twoSelected.html, /title="预填组合任务表单，不会自动执行"/);
   assert.doesNotMatch(twoSelected.html, /disabled=""[^>]*>.*发起串链组合任务/);
 });
 
@@ -151,8 +152,8 @@ test("DerivedFromFindingsSection 空列表不渲染，非空渲染独立验证�
   );
 
   const rendered = renderInRouter(createElement(DerivedFromFindingsSection, { projectId: projA, items }));
-  assert.match(rendered.text, /组合来源发现（derived_from）/);
-  assert.match(rendered.text, /独立验证，不改写来源发现状态/);
+  assert.match(rendered.text, /组合来源发现/);
+  assert.doesNotMatch(rendered.text, /derived_from/);
   assert.match(rendered.text, /调试端点泄露签名盐值/);
   assert.match(rendered.text, /管理接口弱签名校验/);
   assert.match(rendered.text, /2 条/);

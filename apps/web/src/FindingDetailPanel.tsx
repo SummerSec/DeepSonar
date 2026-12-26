@@ -79,6 +79,15 @@ const FLOW_NODE_LABEL: Record<string, string> = {
   hub: "Hub",
 };
 
+const FLOW_EDGE_LABEL: Record<string, string> = {
+  produces: "产出",
+  evidences: "佐证",
+  verifies: "验证",
+  triggers: "触发",
+  depends_on: "依赖",
+  derived_from: "衍生",
+};
+
 function TraceRow({
   label,
   title,
@@ -227,7 +236,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
   const setNeedsHuman = async () => {
     if (!await confirm({
       title: "将 Finding 转人工并恢复 Hub？",
-      description: "本次只会写入 needs_human，并重新排队当前等待人工的 Hub。",
+      description: "将此发现转为人工收口并恢复等待中的 Hub。",
       confirmLabel: "转人工并恢复 Hub",
     })) return;
     setVerificationAction("needs_human");
@@ -249,7 +258,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
   const forceVerify = async () => {
     if (!await confirm({
       title: "立即创建 Scheduler Verify？",
-      description: "平台会创建新的技术验证轮次；confirmed 仍只能由 Scheduler 根据独立证据收口。",
+      description: "将创建新的技术验证轮次。",
       confirmLabel: "强制验证",
     })) return;
     setVerificationAction("verify");
@@ -269,7 +278,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
     const label = role === "review" ? "独立复核" : "运行测试";
     if (!await confirm({
       title: `派发${label} Job？`,
-      description: `平台会把 ${label} Job 结构化绑定到当前 Finding；技术 confirmed 仍只能由 Scheduler Verify 产生。`,
+      description: `将派发${label}任务并关联到当前发现。`,
       confirmLabel: `派发${label}`,
     })) return;
     setVerificationAction(role);
@@ -469,9 +478,8 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="break-all rounded-full bg-acc-500/[.08] px-2.5 py-1 font-mono text-[10px] text-acc-300 ring-1 ring-acc-400/20">{f.profile}</span>
                     {f.category && <span className="break-words rounded-full bg-white/[.035] px-2.5 py-1 font-mono text-[10px] text-zinc-400 ring-1 ring-white/[.07]">{f.category}</span>}
-                    <span className="font-mono text-[10px] text-zinc-500">本条 profile 已冻结</span>
                   </div>
-                  {f.scoring_json && Object.keys(f.scoring_json).length > 0 ? (
+                  {f.scoring_json && Object.keys(f.scoring_json).length > 0 && (
                     <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
                       <ProtocolDatum label="标准" value={`${String(f.scoring_json.standard)} ${String(f.scoring_json.version)}`} />
                       <ProtocolDatum label="基础分" value={f.scoring_json.base_score == null ? "不支持" : String(f.scoring_json.base_score)} />
@@ -490,31 +498,28 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                         </div>
                       )}
                     </div>
-                  ) : (
-                    <p className="mt-3 text-[12px] text-zinc-600">未评分。该 profile 不强制使用 CVSS。</p>
                   )}
                 </section>
 
                 <DerivedFromFindingsSection projectId={f.project_id} items={detail.derived_from_findings} />
 
-                {(detail.cluster_members?.length || detail.last_research_run) && (
+                {(detail.cluster_members?.length ?? 0) > 1 && (
                   <section className="theme-surface mt-4 rounded-xl px-4 py-4 ring-1" aria-label="语义去重与研究优先级">
                     <h2 className="text-[14px] font-medium text-zinc-200">语义去重</h2>
-                    <p className="mt-1 text-[12px] leading-5 text-zinc-500">
-                      来源 Finding 与证据均保留。模型 {detail.last_research_run?.model ?? f.priority_model ?? "—"} · prompt {detail.last_research_run?.prompt_revision ?? f.priority_prompt_revision ?? "—"}
-                    </p>
                     <div className="mt-3 space-y-2">
                       {(detail.cluster_members ?? []).map((member) => (
                         <div key={member.finding_id} className="theme-input-surface rounded-lg border px-3 py-2">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="text-[13px] text-zinc-200">{member.title}</span>
-                            <span className="font-mono text-[10px] text-zinc-500">{member.is_canonical ? "canonical" : "duplicate"}</span>
+                            <span
+                              className="font-mono text-[10px] text-zinc-500"
+                              title={member.is_canonical ? "canonical" : "duplicate"}
+                            >
+                              {member.is_canonical ? "主发现" : "重复项"}
+                            </span>
                             <StatusBadge status={member.verify_status} label={FINDING_VERIFY_LABELS[member.verify_status]} />
                             <SeverityBadge severity={member.severity} />
                           </div>
-                          {member.dedupe_reason && (
-                            <p className="mt-1 text-[11px] leading-4 text-zinc-500">{member.dedupe_reason}</p>
-                          )}
                         </div>
                       ))}
                     </div>
@@ -683,9 +688,9 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                                 <span className="block font-mono text-[9px] text-zinc-600">{FLOW_NODE_LABEL[from?.node_type ?? ""] ?? from?.node_type ?? "节点"}</span>
                                 <span className="block break-words text-[11px] text-zinc-300" title={from?.title}>{from?.title || shortId(edge.from_node_id)}</span>
                               </Link>
-                              <span className="flex items-center gap-1 text-zinc-600 sm:flex-col sm:gap-0.5">
+                              <span className="flex items-center gap-1 text-zinc-600 sm:flex-col sm:gap-0.5" title={edge.edge_type}>
                                 <ArrowRight size={13} className="rotate-90 sm:rotate-0" />
-                                <span className="font-mono text-[8px]">{edge.edge_type}</span>
+                                <span className="text-[10px]">{FLOW_EDGE_LABEL[edge.edge_type] ?? edge.edge_type}</span>
                               </span>
                               <Link to={traceUrl(edge.to_node_id)} className="min-w-0 text-left hover:text-acc-300 sm:text-right">
                                 <span className="block font-mono text-[9px] text-zinc-600">{FLOW_NODE_LABEL[to?.node_type ?? ""] ?? to?.node_type ?? "节点"}</span>
@@ -710,7 +715,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                     )}
                   </div>
 
-                  {detail.trace.gaps.length > 0 && (
+                  {detail.trace.gaps.length > 0 && (detail.trace.rounds.length > 0 || f.verify_status !== "pending") && (
                     <div className="mt-4 flex flex-wrap gap-2 border-t border-white/[.06] pt-3">
                       {detail.trace.gaps.map((gap) => (
                         <span key={gap} className="rounded-md bg-amber-400/[.06] px-2 py-1 text-[11px] text-amber-200 ring-1 ring-amber-300/15">
@@ -737,14 +742,14 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
 
                   {isConfirmed && (
                     <p className="mb-3 rounded-lg bg-acc-500/[.06] px-3 py-2 text-[11px] leading-5 text-zinc-500 ring-1 ring-acc-400/15">
-                      已确认 Finding 的评论会写入画布并尝试唤醒 Hub（complete / 新 intent）。
+                      评论将同步至画布并唤醒 Hub
                     </p>
                   )}
 
                   <div className="relative space-y-0">
                     {comments.length === 0 && (
                       <p className="rounded-xl border border-dashed border-white/[.08] px-4 py-6 text-center text-[12px] text-zinc-600">
-                        还没有评论。像 GitHub Issue 一样在下方讨论处置与后续动作。
+                        暂无评论
                       </p>
                     )}
                     {comments.map((c, i) => (
@@ -764,7 +769,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                               {c.author_name || "anonymous"}
                             </span>
                             <span className="font-mono text-[10px] text-zinc-600">
-                              commented {formatTime(c.created_at)}
+                              {formatTime(c.created_at)}
                             </span>
                             <button
                               type="button"
@@ -829,6 +834,21 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                     {detail.source_events.length})
                   </summary>
                   <div className="theme-divider space-y-4 border-t px-4 py-4">
+                    {(detail.last_research_run || f.priority_model || f.priority_prompt_revision || f.dedupe_reason || (detail.cluster_members?.some((m) => m.dedupe_reason))) && (
+                      <div>
+                        <div className="mb-2 font-mono text-[10px] uppercase tracking-[.14em] text-zinc-600">
+                          研究与去重元数据
+                        </div>
+                        <div className="theme-input-surface space-y-1.5 rounded-lg border p-3 font-mono text-[11px] text-zinc-400">
+                          <div>模型：{detail.last_research_run?.model ?? f.priority_model ?? "—"}</div>
+                          <div>Prompt：{detail.last_research_run?.prompt_revision ?? f.priority_prompt_revision ?? "—"}</div>
+                          {f.dedupe_reason && <div className="break-words">判定说明：{f.dedupe_reason}</div>}
+                          {(detail.cluster_members ?? []).filter((m) => m.dedupe_reason && m.dedupe_reason !== f.dedupe_reason).map((m) => (
+                            <div key={m.finding_id} className="break-words">{m.finding_id.slice(0, 8)}：{m.dedupe_reason}</div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                     <div>
                       <div className="mb-2 font-mono text-[10px] uppercase tracking-[.14em] text-zinc-600">
                         验证运行
@@ -884,7 +904,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                     busy={busy} note={note} onNoteChange={setNote} onChange={setDisposition} />
                   {/* #1264：只有 confirmed_vuln 才是「人工确认」，其余处置只是最近一次人工处置；
                       技术验证照旧由 Verify 记录，两者不互相改写。 */}
-                  {f.disposition_by ? (
+                  {f.disposition_by && (
                     <div className="mt-2 space-y-1 text-[11px] leading-4 text-zinc-500">
                       <p>
                         {f.disposition === "confirmed_vuln" ? "人工确认：" : "最近人工处置："}
@@ -892,16 +912,12 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                         {f.disposition_at ? ` 于 ${formatTime(f.disposition_at)}` : ""}
                       </p>
                       {f.disposition === "confirmed_vuln" && (
-                        <p>
-                          关联证据 {f.evidence_refs_json?.length ?? 0} 条（累计，含历史确认；与平台技术验证分开记录）
-                        </p>
+                        <p>关联证据 {f.evidence_refs_json?.length ?? 0} 条</p>
                       )}
                       {f.disposition_note && (
                         <p className="whitespace-pre-wrap text-zinc-600">{f.disposition_note}</p>
                       )}
                     </div>
-                  ) : (
-                    <p className="mt-2 text-[11px] leading-4 text-zinc-600">尚未人工确认，当前为默认待处理</p>
                   )}
                   <FindingDispositionHistory history={detail?.disposition_history} projectId={f.project_id} />
                 </SidebarField>
@@ -909,9 +925,6 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                 <SidebarField label="技术验证">
                   <StatusBadge status={f.verify_status} label={FINDING_VERIFY_LABELS[f.verify_status]} />
                   <FindingVerificationClose key={findingId} findingId={findingId} control={detail.verification_control} onChanged={reload} />
-                  <p className="mt-1.5 text-[11px] leading-4 text-zinc-600">
-                    技术 confirmed 只能由 Scheduler Verify 根据独立证据产生。
-                  </p>
                   {f.verify_status !== "confirmed" && f.verify_status !== "needs_human" && f.verify_status !== "refuted" && f.verify_status !== "inconclusive" && (
                     <div className="mt-3 space-y-2">
                       <textarea
@@ -981,19 +994,15 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                       {f.is_canonical === false
                         ? `语义重复 → ${(f.canonical_finding_id ?? "").slice(0, 8)}`
                         : f.dedupe_cluster_id
-                          ? "canonical Finding"
+                          ? "主发现"
                           : "尚未聚类"}
                     </div>
                     {f.priority_reason && <p className="text-[11px] leading-4 text-zinc-500">{f.priority_reason}</p>}
-                    {f.dedupe_reason && <p className="text-[11px] leading-4 text-zinc-500">{f.dedupe_reason}</p>}
                     {detail.last_research_run?.status === "failed" && (
                       <p className="text-[11px] text-red-300">
                         研究失败：{detail.last_research_run.error || "已保留候选，未自动确认"}
                       </p>
                     )}
-                    <p className="text-[11px] leading-4 text-zinc-600">
-                      研究排序不改写技术验证、严重度或报告门禁。
-                    </p>
                   </div>
                 </SidebarField>
 
@@ -1015,9 +1024,10 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
 
                 <SidebarField label="来源运行">
                   <div className="flex flex-col gap-1.5">
-                    <span className="font-mono text-[11px] text-zinc-400">
-                      {f.source_job_type} · {f.source_job_status}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-[11px] text-zinc-400">{f.source_job_type}</span>
+                      <StatusBadge status={f.source_job_status} compact />
+                    </div>
                     {f.canvas_id && (
                       <Link
                         to={`/projects/${f.project_id}/tasks/${f.canvas_id}?tab=jobs&job=${f.job_id}`}

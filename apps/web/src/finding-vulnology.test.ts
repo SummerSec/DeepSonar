@@ -175,7 +175,7 @@ test("FindingVulnologyPanel renders proved, rejected, skipped_no_request, and un
     const html = await renderPanel(detail);
     assert.match(html, new RegExp(`data-vulnology-status="${item.status}"`));
     assert.match(html, item.expectText);
-    assert.match(html, /条件可靠性边界/);
+    assert.doesNotMatch(html, /条件可靠性边界/);
     assert.equal(detail.finding.verify_status, item.verifyStatus);
   }
 
@@ -270,7 +270,7 @@ test("#1809 FindingVulnologyPanel renders not_applicable, shadow would_block, hu
       },
     }),
   );
-  assert.match(overriddenHtml, /已阻断确认.*已记管理员复核备注.*operator-alice.*人工复核确认真实漏洞.*不绕过自动形式化\/完整性门禁.*formal_verified 仍保持 false/s);
+  assert.match(overriddenHtml, /已阻断确认.*已记管理员复核备注.*operator-alice.*人工复核确认真实漏洞.*仅内部留存，不影响自动门禁/s);
 
   // Interactive admin review note form: hidden when subject_revision missing, preserves input on cancel, submits required revision
   const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>");
@@ -391,9 +391,7 @@ test("FindingVulnologyPanel renders idle states distinctly across source timing 
   const pendingState = projectFindingVulnologyPanelState(pendingDetail);
   assert.equal(pendingState?.kind, "idle");
   const pendingHtml = await renderPanel(pendingDetail);
-  assert.match(pendingHtml, /data-vulnology-status="not_executed"/);
-  assert.match(pendingHtml, /待核验.*无审计记录/s);
-  assert.doesNotMatch(pendingHtml, /记录管理员复核备注/);
+  assert.equal(pendingHtml, "");
   assert.equal(pendingDetail.finding.verify_status, "pending");
 
   const belowDetail = makeDetail(undefined, "pending");
@@ -401,28 +399,24 @@ test("FindingVulnologyPanel renders idle states distinctly across source timing 
     verification_state: { eligibility: "below_min_verify_severity", min_verify_severity: "high" },
   };
   assert.equal(projectFindingVulnology(belowDetail), null);
+  assert.equal(projectFindingVulnologyPanelState(belowDetail)?.kind, "idle");
   const belowHtml = await renderPanel(belowDetail);
-  assert.match(belowHtml, /data-vulnology-status="not_executed"/);
-  assert.match(belowHtml, /豁免自动验证.*无审计记录.*high/s);
-  assert.doesNotMatch(belowHtml, /记录管理员复核备注/);
+  assert.equal(belowHtml, "");
   assert.equal(belowDetail.finding.verify_status, "pending");
 
   const confirmedNoAudit = makeDetail(undefined, "confirmed");
   assert.equal(projectFindingVulnology(confirmedNoAudit), null);
+  assert.equal(projectFindingVulnologyPanelState(confirmedNoAudit)?.kind, "idle");
   const confirmedHtml = await renderPanel(confirmedNoAudit);
-  assert.match(confirmedHtml, /data-vulnology-status="not_executed"/);
-  assert.match(confirmedHtml, /未记录.*无审计记录.*缺失历史审计不等同于从未执行/s);
-  assert.doesNotMatch(confirmedHtml, /记录管理员复核备注/);
+  assert.equal(confirmedHtml, "");
   assert.equal(confirmedNoAudit.finding.verify_status, "confirmed");
 
   for (const status of ["false_positive", "inconclusive", "revoked"]) {
     const detail = makeDetail(undefined, status);
     assert.equal(projectFindingVulnology(detail), null);
+    assert.equal(projectFindingVulnologyPanelState(detail)?.kind, "idle");
     const html = await renderPanel(detail);
-    assert.match(html, /data-vulnology-status="not_executed"/);
-    assert.match(html, /未记录.*无审计记录.*不改变既有验证或人工处置结论/s);
-    assert.doesNotMatch(html, /未进入确认阶段/);
-    assert.doesNotMatch(html, /记录管理员复核备注/);
+    assert.equal(html, "");
     assert.equal(detail.finding.verify_status, status);
   }
 
@@ -433,7 +427,7 @@ test("FindingVulnologyPanel renders idle states distinctly across source timing 
   assert.equal(projectFindingVulnology(currentDisabledDetail), null);
   const currentDisabledHtml = await renderPanel(currentDisabledDetail);
   assert.match(currentDisabledHtml, /data-vulnology-status="disabled"/);
-  assert.match(currentDisabledHtml, /记录时关闭.*未启用核验.*不代表当前环境开关状态/s);
+  assert.match(currentDisabledHtml, /记录时关闭.*未启用核验.*当时未启用|记录时关闭.*未启用核验.*验证时未启用/s);
   assert.doesNotMatch(currentDisabledHtml, /当前环境未启用/);
   assert.doesNotMatch(currentDisabledHtml, /internal-secret-current/);
   assert.doesNotMatch(currentDisabledHtml, /记录管理员复核备注/);
@@ -454,7 +448,7 @@ test("FindingVulnologyPanel renders idle states distinctly across source timing 
   assert.equal(projectFindingVulnology(roundDisabledDetail), null);
   const roundDisabledHtml = await renderPanel(roundDisabledDetail);
   assert.match(roundDisabledHtml, /data-vulnology-status="disabled"/);
-  assert.match(roundDisabledHtml, /历史轮次关闭.*历史记录.*不代表当前环境开关状态/s);
+  assert.match(roundDisabledHtml, /历史轮次关闭.*历史记录.*当时未启用/s);
   assert.doesNotMatch(roundDisabledHtml, /当前环境未启用/);
   assert.doesNotMatch(roundDisabledHtml, /internal-secret-token/);
   assert.doesNotMatch(roundDisabledHtml, /记录管理员复核备注/);

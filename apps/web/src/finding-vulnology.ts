@@ -192,9 +192,9 @@ export function projectFindingVulnologyPanelState(
           status_label: "历史轮次关闭",
           mode_label: "历史记录",
           summary:
-            "历史验证轮次记录当时未启用 DeepSonar-Vulnology 形式化验证，当前无最新记录（不代表当前环境开关状态）。",
+            "历史验证轮次当时未启用 DeepSonar-Vulnology 形式化验证，当前无最新记录。",
           boundary_note:
-            "历史轮次记录仅反映当时状态，不代表当前环境开关，也不影响独立技术验证或人工处置。",
+            "仅记录历史验证状态，不影响独立技术验证或人工处置。",
         };
       }
       return {
@@ -203,9 +203,9 @@ export function projectFindingVulnologyPanelState(
         status_label: "记录时关闭",
         mode_label: "未启用核验",
         summary:
-          "该发现最近一次验证记录时未启用 DeepSonar-Vulnology 形式化验证，未执行 Lean 4 核验（不代表当前环境开关状态）。",
+          "该发现最近一次验证时未启用 DeepSonar-Vulnology 形式化验证，未执行 Lean 4 核验。",
         boundary_note:
-          "该记录仅反映当时验证状态，不代表当前环境开关，也不影响独立技术验证或人工处置。",
+          "仅记录当时验证状态，不影响独立技术验证或人工处置。",
       };
     }
     const view = projectFindingVulnology(detail);
@@ -224,7 +224,7 @@ export function projectFindingVulnologyPanelState(
   let modeLabel = "无审计记录";
   let statusLabel = "未记录";
   let summary =
-    "该发现未包含形式化验证审计记录（缺失历史审计不等同于从未执行，也不改变既有验证或人工处置结论）。";
+    "该发现暂无形式化验证审计记录。";
 
   if (eligibility === "below_min_verify_severity") {
     statusLabel = "豁免自动验证";
@@ -236,7 +236,7 @@ export function projectFindingVulnologyPanelState(
     summary = "当前尚未记录形式化验证审计，形式化验证在独立验证确认阶段触发。";
   } else if (verifyStatus === "confirmed") {
     statusLabel = "未记录";
-    summary = "该确认发现未包含形式化验证审计记录（缺失历史审计不等同于从未执行）。";
+    summary = "该确认发现暂无形式化验证审计记录。";
   }
 
   return {

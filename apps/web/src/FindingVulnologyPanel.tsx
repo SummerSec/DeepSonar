@@ -41,6 +41,7 @@ export function FindingVulnologyPanel({
   if (!panel) return null;
 
   if (panel.kind === "idle") {
+    if (panel.status === "not_executed") return null;
     return (
       <section
         className="theme-surface mt-4 rounded-xl px-4 py-4 ring-1"
@@ -57,7 +58,6 @@ export function FindingVulnologyPanel({
           </span>
         </div>
         <p className="mt-2 text-[13px] leading-5 text-zinc-300">{panel.summary}</p>
-        <p className="mt-2 text-[11px] leading-4 text-zinc-500">{panel.boundary_note}</p>
       </section>
     );
   }
@@ -72,8 +72,7 @@ export function FindingVulnologyPanel({
           if (
             !(await confirm({
               title: "记录形式化验证管理员复核备注？",
-              description:
-                "本次仅写入内部不可变审计与详情复核备注，绝不解除自动形式化/完整性门禁，formal_verified 保持 false，不改写历史验证轮次或 verify_status，且不向导出报告披露内部标识或备注正文。",
+              description: "写入内部复核备注，不影响自动门禁与导出报告。",
               confirmLabel: "确认记录备注",
             }))
           ) {
@@ -188,7 +187,7 @@ export function FindingVulnologyPanel({
             管理员复核备注：记录人 <span className="font-mono">{view.override.actor_id}</span> · 说明：{view.override.reason}
           </div>
           <div className="mt-0.5 text-[11px] text-sky-200/80">
-            备注仅留存内部审计与详情视图，不绕过自动形式化/完整性门禁，formal_verified 仍保持 false，且导出报告不披露内部标识或备注正文。
+            仅内部留存，不影响自动门禁
           </div>
         </div>
       )}
@@ -208,7 +207,7 @@ export function FindingVulnologyPanel({
           ) : (
             <div className="theme-surface rounded-lg p-3 ring-1 ring-amber-400/25">
               <label className="block text-[11px] font-medium text-zinc-300" htmlFor="vulnology-override-reason">
-                管理员复核备注（必填，绑定当前修订版并写入不可变审计，不解除自动门禁、不伪造 formal_verified=true）
+                管理员复核备注（必填，仅内部审计可见）
               </label>
               <textarea
                 id="vulnology-override-reason"
@@ -244,7 +243,6 @@ export function FindingVulnologyPanel({
           )}
         </div>
       )}
-      <p className="mt-2 text-[11px] leading-4 text-zinc-500">{view.boundary_note}</p>
 
       {hasDetails && (
         <details className="theme-divider mt-3 border-t pt-2.5 text-[12px] text-zinc-400">

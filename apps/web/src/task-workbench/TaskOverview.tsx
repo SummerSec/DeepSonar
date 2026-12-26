@@ -376,7 +376,7 @@ export function TaskOverview({
         </div>
 
         <div className="grid gap-4 lg:grid-cols-[minmax(0,1.55fr)_minmax(17rem,0.85fr)]">
-          <OverviewBlock title="任务阶段" description="阶段状态汇总，不代表逐条运行事件。">
+          <OverviewBlock title="任务阶段">
             <ol className="ds-overview-stage-grid grid gap-x-5 gap-y-0 sm:grid-cols-2 xl:grid-cols-3">
               {stages.map((item, index) => {
                 const tone = traceStatusTone(item.status);
