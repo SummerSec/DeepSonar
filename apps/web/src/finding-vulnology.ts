@@ -142,21 +142,27 @@ const STATUS_META: Record<VulnologyStatus, { label: string; summary: string }> =
   },
 };
 
-export function extractRawVulnologyAudit(
+function extractRawVulnologyAuditWithSource(
   detail: Pick<FindingDetail, "finding" | "verification_rounds"> | null | undefined,
-): Record<string, unknown> | null {
+): { raw: Record<string, unknown>; source: "current" | "round" } | null {
   if (!detail) return null;
   const rawJson = asRecord(detail.finding?.raw_json);
   const state = asRecord(rawJson?.verification_state);
   const direct = asRecord(state?.vulnology);
-  if (direct) return direct;
+  if (direct) return { raw: direct, source: "current" };
   const rounds = Array.isArray(detail.verification_rounds) ? detail.verification_rounds : [];
   for (let i = rounds.length - 1; i >= 0; i -= 1) {
     const snap = asRecord((rounds[i] as unknown as Record<string, unknown>)?.evidence_snapshot_json);
     const fromRound = asRecord(snap?.vulnology);
-    if (fromRound) return fromRound;
+    if (fromRound) return { raw: fromRound, source: "round" };
   }
   return null;
+}
+
+export function extractRawVulnologyAudit(
+  detail: Pick<FindingDetail, "finding" | "verification_rounds"> | null | undefined,
+): Record<string, unknown> | null {
+  return extractRawVulnologyAuditWithSource(detail)?.raw ?? null;
 }
 
 export type VulnologyIdleStatus = "not_executed" | "disabled";
@@ -170,24 +176,36 @@ export type VulnologyPanelState =
       mode_label: string;
       summary: string;
       boundary_note: string;
-      reason: string | null;
     };
 
 export function projectFindingVulnologyPanelState(
   detail: Pick<FindingDetail, "finding" | "verification_rounds"> | null | undefined,
 ): VulnologyPanelState | null {
   if (!detail?.finding) return null;
-  const raw = extractRawVulnologyAudit(detail);
-  if (raw) {
-    if (normalizeStatus(raw.status) === "disabled") {
+  const entry = extractRawVulnologyAuditWithSource(detail);
+  if (entry) {
+    if (normalizeStatus(entry.raw.status) === "disabled") {
+      if (entry.source === "round") {
+        return {
+          kind: "idle",
+          status: "disabled",
+          status_label: "历史轮次关闭",
+          mode_label: "历史记录",
+          summary:
+            "历史验证轮次记录当时未启用 DeepSonar-Vulnology 形式化验证，当前无最新记录（不代表当前环境开关状态）。",
+          boundary_note:
+            "历史轮次记录仅反映当时状态，不代表当前环境开关，也不影响独立技术验证或人工处置。",
+        };
+      }
       return {
         kind: "idle",
         status: "disabled",
-        status_label: "已关闭",
-        mode_label: "功能未启用",
-        summary: "当前环境未启用 DeepSonar-Vulnology 形式化验证，未执行 Lean 4 核验。",
-        boundary_note: "形式化验证处于关闭状态，不影响独立技术验证或人工处置。",
-        reason: typeof raw.reason === "string" && raw.reason.trim() ? raw.reason.trim() : null,
+        status_label: "记录时关闭",
+        mode_label: "未启用核验",
+        summary:
+          "该发现最近一次验证记录时未启用 DeepSonar-Vulnology 形式化验证，未执行 Lean 4 核验（不代表当前环境开关状态）。",
+        boundary_note:
+          "该记录仅反映当时验证状态，不代表当前环境开关，也不影响独立技术验证或人工处置。",
       };
     }
     const view = projectFindingVulnology(detail);
@@ -203,22 +221,22 @@ export function projectFindingVulnologyPanelState(
       : null;
   const verifyStatus = detail.finding.verify_status;
 
-  let modeLabel = "未进入确认";
-  let statusLabel = "未执行";
-  let summary = "当前发现未进入确认阶段，未触发形式化验证。";
+  let modeLabel = "无审计记录";
+  let statusLabel = "未记录";
+  let summary =
+    "该发现未包含形式化验证审计记录（缺失历史审计不等同于从未执行，也不改变既有验证或人工处置结论）。";
 
   if (eligibility === "below_min_verify_severity") {
-    modeLabel = "豁免自动验证";
+    statusLabel = "豁免自动验证";
     summary = minSev
-      ? `当前发现低于自动验证级别阈值（${minSev}），豁免自动验证，未触发形式化验证。`
-      : "当前发现低于自动验证级别阈值，豁免自动验证，未触发形式化验证。";
+      ? `当前发现低于自动验证级别阈值（${minSev}），豁免自动验证，当前无形式化验证审计记录。`
+      : "当前发现低于自动验证级别阈值，豁免自动验证，当前无形式化验证审计记录。";
   } else if (verifyStatus === "pending" || verifyStatus === "verifying") {
-    modeLabel = "待验证确认";
-    summary = "形式化验证在独立验证确认阶段触发，当前尚未到达该阶段。";
+    statusLabel = "待核验";
+    summary = "当前尚未记录形式化验证审计，形式化验证在独立验证确认阶段触发。";
   } else if (verifyStatus === "confirmed") {
     statusLabel = "未记录";
-    modeLabel = "无审计记录";
-    summary = "该确认发现未包含形式化验证审计记录。";
+    summary = "该确认发现未包含形式化验证审计记录（缺失历史审计不等同于从未执行）。";
   }
 
   return {
@@ -228,7 +246,6 @@ export function projectFindingVulnologyPanelState(
     mode_label: modeLabel,
     summary,
     boundary_note: "形式化验证仅在独立验证确认阶段作条件可靠性核验，不改写 verify_status 或人工处置。",
-    reason: null,
   };
 }
 

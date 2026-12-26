@@ -385,14 +385,14 @@ test("#1809 FindingVulnologyPanel renders not_applicable, shadow would_block, hu
   }
 });
 
-test("FindingVulnologyPanel renders idle states for pending, below threshold, confirmed without audit, terminal, and disabled without altering projectFindingVulnology", async () => {
+test("FindingVulnologyPanel renders idle states distinctly across source timing without exposing raw reason or altering projectFindingVulnology", async () => {
   const pendingDetail = makeDetail(undefined, "pending");
   assert.equal(projectFindingVulnology(pendingDetail), null);
   const pendingState = projectFindingVulnologyPanelState(pendingDetail);
   assert.equal(pendingState?.kind, "idle");
   const pendingHtml = await renderPanel(pendingDetail);
   assert.match(pendingHtml, /data-vulnology-status="not_executed"/);
-  assert.match(pendingHtml, /未执行.*待验证确认/s);
+  assert.match(pendingHtml, /待核验.*无审计记录/s);
   assert.doesNotMatch(pendingHtml, /记录管理员复核备注/);
   assert.equal(pendingDetail.finding.verify_status, "pending");
 
@@ -403,7 +403,7 @@ test("FindingVulnologyPanel renders idle states for pending, below threshold, co
   assert.equal(projectFindingVulnology(belowDetail), null);
   const belowHtml = await renderPanel(belowDetail);
   assert.match(belowHtml, /data-vulnology-status="not_executed"/);
-  assert.match(belowHtml, /未执行.*豁免自动验证.*high/s);
+  assert.match(belowHtml, /豁免自动验证.*无审计记录.*high/s);
   assert.doesNotMatch(belowHtml, /记录管理员复核备注/);
   assert.equal(belowDetail.finding.verify_status, "pending");
 
@@ -411,25 +411,52 @@ test("FindingVulnologyPanel renders idle states for pending, below threshold, co
   assert.equal(projectFindingVulnology(confirmedNoAudit), null);
   const confirmedHtml = await renderPanel(confirmedNoAudit);
   assert.match(confirmedHtml, /data-vulnology-status="not_executed"/);
-  assert.match(confirmedHtml, /未记录.*无审计记录.*该确认发现未包含形式化验证审计记录/s);
+  assert.match(confirmedHtml, /未记录.*无审计记录.*缺失历史审计不等同于从未执行/s);
   assert.doesNotMatch(confirmedHtml, /记录管理员复核备注/);
   assert.equal(confirmedNoAudit.finding.verify_status, "confirmed");
 
-  for (const terminalStatus of ["false_positive", "inconclusive"]) {
-    const terminalDetail = makeDetail(undefined, terminalStatus);
-    assert.equal(projectFindingVulnology(terminalDetail), null);
-    const terminalHtml = await renderPanel(terminalDetail);
-    assert.match(terminalHtml, /data-vulnology-status="not_executed"/);
-    assert.match(terminalHtml, /未执行.*未进入确认/s);
-    assert.doesNotMatch(terminalHtml, /记录管理员复核备注/);
-    assert.equal(terminalDetail.finding.verify_status, terminalStatus);
+  for (const status of ["false_positive", "inconclusive", "revoked"]) {
+    const detail = makeDetail(undefined, status);
+    assert.equal(projectFindingVulnology(detail), null);
+    const html = await renderPanel(detail);
+    assert.match(html, /data-vulnology-status="not_executed"/);
+    assert.match(html, /未记录.*无审计记录.*不改变既有验证或人工处置结论/s);
+    assert.doesNotMatch(html, /未进入确认阶段/);
+    assert.doesNotMatch(html, /记录管理员复核备注/);
+    assert.equal(detail.finding.verify_status, status);
   }
 
-  const disabledDetail = makeDetail({ status: "disabled", reason: "环境开关关闭" }, "confirmed");
-  assert.equal(projectFindingVulnology(disabledDetail), null);
-  const disabledHtml = await renderPanel(disabledDetail);
-  assert.match(disabledHtml, /data-vulnology-status="disabled"/);
-  assert.match(disabledHtml, /已关闭.*功能未启用.*说明：环境开关关闭/s);
-  assert.doesNotMatch(disabledHtml, /记录管理员复核备注/);
-  assert.equal(disabledDetail.finding.verify_status, "confirmed");
+  const currentDisabledDetail = makeDetail(
+    { status: "disabled", reason: "internal-secret-current" },
+    "confirmed",
+  );
+  assert.equal(projectFindingVulnology(currentDisabledDetail), null);
+  const currentDisabledHtml = await renderPanel(currentDisabledDetail);
+  assert.match(currentDisabledHtml, /data-vulnology-status="disabled"/);
+  assert.match(currentDisabledHtml, /记录时关闭.*未启用核验.*不代表当前环境开关状态/s);
+  assert.doesNotMatch(currentDisabledHtml, /当前环境未启用/);
+  assert.doesNotMatch(currentDisabledHtml, /internal-secret-current/);
+  assert.doesNotMatch(currentDisabledHtml, /记录管理员复核备注/);
+  assert.equal(currentDisabledDetail.finding.verify_status, "confirmed");
+
+  // 合成反例：当前无记录，但历史验证轮次为 disabled 且含内部敏感 reason
+  const roundDisabledDetail = makeDetail(undefined, "confirmed");
+  roundDisabledDetail.verification_rounds = [
+    {
+      id: "r-old-disabled",
+      attempt: 1,
+      status: "succeeded",
+      evidence_snapshot_json: {
+        vulnology: { status: "disabled", reason: "internal-secret-token" },
+      },
+    } as unknown as FindingDetail["verification_rounds"][number],
+  ];
+  assert.equal(projectFindingVulnology(roundDisabledDetail), null);
+  const roundDisabledHtml = await renderPanel(roundDisabledDetail);
+  assert.match(roundDisabledHtml, /data-vulnology-status="disabled"/);
+  assert.match(roundDisabledHtml, /历史轮次关闭.*历史记录.*不代表当前环境开关状态/s);
+  assert.doesNotMatch(roundDisabledHtml, /当前环境未启用/);
+  assert.doesNotMatch(roundDisabledHtml, /internal-secret-token/);
+  assert.doesNotMatch(roundDisabledHtml, /记录管理员复核备注/);
+  assert.equal(roundDisabledDetail.finding.verify_status, "confirmed");
 });

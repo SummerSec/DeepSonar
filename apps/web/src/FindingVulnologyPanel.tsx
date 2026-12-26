@@ -57,9 +57,6 @@ export function FindingVulnologyPanel({
           </span>
         </div>
         <p className="mt-2 text-[13px] leading-5 text-zinc-300">{panel.summary}</p>
-        {panel.reason && (
-          <p className="mt-1.5 break-words text-[12px] leading-5 text-zinc-400">说明：{panel.reason}</p>
-        )}
         <p className="mt-2 text-[11px] leading-4 text-zinc-500">{panel.boundary_note}</p>
       </section>
     );
