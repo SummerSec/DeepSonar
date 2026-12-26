@@ -23,6 +23,7 @@ import { createHumanMessage, HumanInterventionError, ignoreHumanIntervention, li
 import { registerCanvasFactRoutes } from "./facts.js";
 import { registerCanvasCoverageRoutes } from "../coverage-frontier/routes.js";
 import { latestFinishedJobJoin, projectHasRunningJob, projectTaskExecution } from "../../task-execution-control.js";
+import { deriveUnfinishedTaskDiagnostic } from "./unfinished-diagnostic.js";
 
 const ACTIVE_JOB_STATUSES = new Set(["pending", "claimed", "provisioning", "running", "waiting_human"]);
 
@@ -102,6 +103,17 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
          ORDER BY n.updated_at DESC LIMIT 1) AS report_status,
         (SELECT COUNT(*)::int FROM canvas_nodes n WHERE n.canvas_id = c.id AND n.node_type = 'finding') AS finding_count,
         (SELECT COUNT(*)::int FROM canvas_nodes n WHERE n.canvas_id = c.id AND n.node_type = 'finding' AND n.status = 'confirmed') AS confirmed_count,
+        (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
+           AND j.status = 'waiting_human') AS waiting_human_count,
+        EXISTS (
+          SELECT 1 FROM jobs j
+          JOIN job_attempts a ON a.job_id = j.id
+          JOIN job_attempt_effects e ON e.attempt_id = a.id
+          LEFT JOIN job_usage_ledger l
+            ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = j.project_id
+          WHERE j.canvas_id = c.id
+            AND (e.status = 'effect_pending' OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(sql)}))
+        ) AS has_unsettled_effect,
         lj.last_job_id, lj.last_job_status, lj.last_job_priority, lj.last_job_at,
         finished.last_terminal_job_id, finished.last_terminal_job_status
       FROM canvases c
@@ -116,7 +128,29 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         ${range ? sql`AND c.created_at >= ${range.from}::timestamptz AND c.created_at < ${range.before}::timestamptz` : sql``}
         ${historyFilter}
       ORDER BY c.created_at DESC, c.id DESC`;
-    return rows.map((row) => projectTaskExecution(row as Record<string, unknown>));
+    return rows.map((row) => {
+      const projected = projectTaskExecution(row as Record<string, unknown>);
+      return {
+        ...projected,
+        unfinished_diagnostic: deriveUnfinishedTaskDiagnostic({
+          status: projected.status as string | null,
+          execution_state: projected.execution_state,
+          execution_active_count: projected.execution_active_count,
+          active_count: Number(projected.active_count ?? 0),
+          job_count: Number(projected.job_count ?? 0),
+          started_at: projected.started_at as string | Date | null,
+          ended_at: projected.ended_at as string | Date | null,
+          root_status: projected.root_status as string | null,
+          report_status: projected.report_status as string | null,
+          last_terminal_job_id: projected.last_terminal_job_id as string | null,
+          last_terminal_job_status: projected.last_terminal_job_status as string | null,
+          last_job_id: projected.last_job_id as string | null,
+          last_job_status: projected.last_job_status as string | null,
+          waiting_human_count: Number(projected.waiting_human_count ?? 0),
+          has_unsettled_effect: projected.has_unsettled_effect === true,
+        }),
+      };
+    });
   });
 
   // 详情：单任务画布的节点与边
@@ -149,10 +183,27 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         (SELECT n.status FROM canvas_nodes n
          WHERE n.canvas_id = c.id AND n.node_type = 'root'
          ORDER BY n.updated_at DESC LIMIT 1) AS root_status,
+        (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
+           AND j.status = 'waiting_human') AS waiting_human_count,
+        EXISTS (
+          SELECT 1 FROM jobs j
+          JOIN job_attempts a ON a.job_id = j.id
+          JOIN job_attempt_effects e ON e.attempt_id = a.id
+          LEFT JOIN job_usage_ledger l
+            ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = j.project_id
+          WHERE j.canvas_id = c.id
+            AND (e.status = 'effect_pending' OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(sql)}))
+        ) AS has_unsettled_effect,
+        lj.last_job_id, lj.last_job_status,
         (SELECT n.status FROM canvas_nodes n
          WHERE n.canvas_id = c.id AND n.node_type = 'report'
          ORDER BY n.updated_at DESC LIMIT 1) AS report_status
-      FROM canvases c ${latestFinishedJobJoin(sql)} WHERE c.id = ${id}`;
+      FROM canvases c ${latestFinishedJobJoin(sql)}
+      LEFT JOIN LATERAL (
+        SELECT j.id AS last_job_id, j.status AS last_job_status
+        FROM jobs j WHERE j.canvas_id = c.id ORDER BY j.created_at DESC, j.id DESC LIMIT 1
+      ) lj ON true
+      WHERE c.id = ${id}`;
     if (!canvas) return reply.code(404).send({ error: "canvas not found" });
     const [nodes, edges] = await Promise.all([
       sql`
@@ -162,8 +213,28 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         SELECT id, from_node_id, to_node_id, edge_type
         FROM canvas_edges WHERE canvas_id = ${id} ORDER BY created_at, id`,
     ]);
+    const projectedCanvas = projectTaskExecution(canvas as Record<string, unknown>);
     return {
-      canvas: projectTaskExecution(canvas as Record<string, unknown>),
+      canvas: {
+        ...projectedCanvas,
+        unfinished_diagnostic: deriveUnfinishedTaskDiagnostic({
+          status: projectedCanvas.status as string | null,
+          execution_state: projectedCanvas.execution_state,
+          execution_active_count: projectedCanvas.execution_active_count,
+          active_count: Number(projectedCanvas.active_count ?? 0),
+          job_count: Number(projectedCanvas.job_count ?? 0),
+          started_at: projectedCanvas.started_at as string | Date | null,
+          ended_at: projectedCanvas.ended_at as string | Date | null,
+          root_status: projectedCanvas.root_status as string | null,
+          report_status: projectedCanvas.report_status as string | null,
+          last_terminal_job_id: projectedCanvas.last_terminal_job_id as string | null,
+          last_terminal_job_status: projectedCanvas.last_terminal_job_status as string | null,
+          last_job_id: projectedCanvas.last_job_id as string | null,
+          last_job_status: projectedCanvas.last_job_status as string | null,
+          waiting_human_count: Number(projectedCanvas.waiting_human_count ?? 0),
+          has_unsettled_effect: projectedCanvas.has_unsettled_effect === true,
+        }),
+      },
       canvas_id: id,
       nodes,
       edges,

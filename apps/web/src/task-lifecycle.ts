@@ -223,7 +223,7 @@ export function deriveTaskLifecycle(input: TaskLifecycleInput): TaskLifecyclePro
     ...TASK_LIFECYCLE_META[status],
     interrupted,
     label: interrupted ? stopped : TASK_LIFECYCLE_META[status].label,
-    reason: interrupted ? `最近一次${stopped}，当前没有后续工作。` : taskLifecycleReason({
+    reason: interrupted ? `最后结束的${stopped}，当前没有后续工作。` : taskLifecycleReason({
       status,
       activeCount,
       waitingHuman,

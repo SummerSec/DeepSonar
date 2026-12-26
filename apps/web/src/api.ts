@@ -26,6 +26,7 @@ import type {
   TaskExecutionControlResult,
   TaskContract,
   TaskExecutionState,
+  UnfinishedTaskDiagnostic,
   ModelDescriptor as SharedModelDescriptor,
 } from "@deepsonar/shared-types";
 
@@ -762,6 +763,8 @@ export type CanvasSummary = CanvasLifecycleRollup & {
   last_job_status: string | null;
   last_job_priority: number | null;
   last_job_at: string | null;
+  /** 任务级只读未收尾/中断诊断（#1822）；严禁视作重试授权。 */
+  unfinished_diagnostic?: UnfinishedTaskDiagnostic | null;
 };
 
 export interface JobEvent {

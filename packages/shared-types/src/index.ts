@@ -447,6 +447,40 @@ export const CanvasLifecycleRollup = z.object({
 });
 export type CanvasLifecycleRollup = z.infer<typeof CanvasLifecycleRollup>;
 
+/**
+ * 任务级只读未收尾/中断诊断（#1822）。
+ * 严禁把错误字符串或历史成功记录当作自动重试/重放授权。
+ */
+export const UnfinishedTaskDiagnosticKind = z.enum([
+  "interrupted",
+  "succeeded_unreported",
+  "cancelled_unreported",
+  "paused",
+  "waiting_human",
+  "unsettled_effect",
+  "never_started_failed",
+  "none",
+]);
+export type UnfinishedTaskDiagnosticKind = z.infer<typeof UnfinishedTaskDiagnosticKind>;
+
+export const UnfinishedTaskDiagnostic = z.object({
+  kind: UnfinishedTaskDiagnosticKind,
+  last_progress_source: z.string(),
+  stop_reason: z.string(),
+  blocker: z.string().nullable(),
+  available_actions: z.array(z.string()),
+  owner: z.string(),
+  missing_evidence: z.string().nullable(),
+  created_vs_finished_diverged: z.boolean(),
+  last_terminal_job_id: z.string().uuid().nullable(),
+  last_terminal_job_status: z.string().nullable(),
+  last_created_job_id: z.string().uuid().nullable(),
+  last_created_job_status: z.string().nullable(),
+  read_only: z.literal(true),
+  authorizes_retry: z.literal(false),
+});
+export type UnfinishedTaskDiagnostic = z.infer<typeof UnfinishedTaskDiagnostic>;
+
 /** Canvas-level drain pause. Pending Jobs are durable queue entries, not work
  * that still needs to drain, so they are projected separately. */
 export const TaskExecutionState = z.enum(["pausing", "paused", "running"]);

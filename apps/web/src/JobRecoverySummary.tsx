@@ -74,9 +74,18 @@ function progressText(events: JobEvent[], attemptId?: string) {
   return "已加载的事件中未见本次执行的进展记录。";
 }
 
-export function JobRecoverySummary({ detail, events, allowJobRetry }: {
-  detail: JobDetail; events: JobEvent[]; allowJobRetry: boolean;
+export function JobRecoverySummary({ detail, events, allowJobRetry, taskCompletionMissing = false }: {
+  detail: JobDetail; events: JobEvent[]; allowJobRetry: boolean; taskCompletionMissing?: boolean;
 }) {
+  if (detail.job.status === "succeeded" && taskCompletionMissing) {
+    return (
+      <section aria-label="恢复说明" className="space-y-1 text-sm leading-6 text-[var(--text)] [overflow-wrap:anywhere]">
+        <h3 className="font-semibold">本次运行成功，任务整体交付尚无完成记录或有效报告</h3>
+        <p>缺少任务完成记录或有效报告，不构成自动重试授权。请任务负责人核对任务总览、既有结果与后续收尾条件。</p>
+        <p className="text-xs leading-5 text-[var(--muted)]">{progressText(events, detail.attempts[0]?.id)}</p>
+      </section>
+    );
+  }
   const reason = stopReason(detail);
   if (!reason) return null;
   return (
