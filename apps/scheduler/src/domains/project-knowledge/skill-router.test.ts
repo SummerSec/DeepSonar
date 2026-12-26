@@ -508,7 +508,7 @@ test("#1873 / #1850 runtime 过程审计写入无敏感词、返回明确 note�
     assert.equal(audits.at(-1)?.action, SKILL_AUDIT_ACTIONS.pullRequested);
     assert.equal(JSON.parse(audits.at(-1)!.afterJson!).request_count, 1);
 
-    // 4. pull_skill 哈希不匹配 → 记录 pull_failed
+    // 4. pull_skill 哈希不匹配 → 记录 pull_failed，且保留已通过授权校验的规范 selector
     await assert.rejects(
       runtime({
         ...baseCtx,
@@ -519,6 +519,28 @@ test("#1873 / #1850 runtime 过程审计写入无敏感词、返回明确 note�
     );
     assert.equal(audits.at(-1)?.action, SKILL_AUDIT_ACTIONS.pullFailed);
     assert.equal(audits.at(-1)?.errorCode, "SKILL_HASH_MISMATCH");
+    const hashMismatchAfter = JSON.parse(audits.at(-1)!.afterJson!) as Record<string, unknown>;
+    assert.equal(hashMismatchAfter.selector, entry.selector);
+    assert.equal(hashMismatchAfter.selector_authorized, true);
+
+    // 4b. pull_skill 传入未授权/不存在的 selector → 任何审计记录均不得落盘原始输入
+    const unauthSelector = "official:UNAUTH_SECRET_SELECTOR_PROBE";
+    const auditCountBeforeUnauth = audits.length;
+    await assert.rejects(
+      runtime({
+        ...baseCtx,
+        operationId: "pull_skill",
+        input: { selector: unauthSelector, expected_content_hash: entry.content_hash },
+      }),
+      (err) => err instanceof PlatformRuntimeHandlerError,
+    );
+    const unauthAudits = audits.slice(auditCountBeforeUnauth);
+    assert.ok(unauthAudits.length >= 1);
+    assert.equal(
+      unauthAudits.some((a) => a.afterJson?.includes("UNAUTH_SECRET_SELECTOR_PROBE")),
+      false,
+      "未授权或不存在的 selector 绝不得写入审计日志",
+    );
 
     // 5. 源撤销后 pull_skill → 记录 pull_denied
     sourceRevoked = true;

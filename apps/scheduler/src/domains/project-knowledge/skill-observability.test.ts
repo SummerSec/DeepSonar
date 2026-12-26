@@ -659,8 +659,26 @@ test("逐 Skill 优化信号、历史无 returned_selectors 诚实为 null 与�
       {
         job_id: job3.id,
         action: "project_knowledge.skill_pull_failed",
-        after_json: { selector: "official:broken-skill" },
+        after_json: { selector: "official:broken-skill", selector_authorized: true },
         at: "2026-12-26T09:12:00.000Z",
+      },
+      {
+        job_id: job3.id,
+        action: "project_knowledge.skill_pull_denied",
+        after_json: { selector: "official:UNAUTH_DENIED_PROBE" },
+        at: "2026-12-26T09:13:00.000Z",
+      },
+      {
+        job_id: job3.id,
+        action: "project_knowledge.skill_pull_requested",
+        after_json: { selector: "official:FORGED_UNAUTH_REQ", request_count: 1 },
+        at: "2026-12-26T09:14:00.000Z",
+      },
+      {
+        job_id: job3.id,
+        action: "project_knowledge.skill_pull_failed",
+        after_json: { selector: "official:FORGED_UNAUTH_FAIL" },
+        at: "2026-12-26T09:15:00.000Z",
       },
       {
         job_id: job1.id,
@@ -687,6 +705,12 @@ test("逐 Skill 优化信号、历史无 returned_selectors 诚实为 null 与�
     ],
   });
   const parsed = SkillObservabilitySummarySchema.parse(summary);
+  assert.equal(parsed.stage_breakdown.pull_denied_jobs, 1);
+  assert.equal(
+    parsed.skill_items.some((item) => item.selector.includes("UNAUTH") || item.selector.includes("FORGED")),
+    false,
+    "被拒或未授权的原始 selector 不得投影进逐条 Skill 列表",
+  );
   assert.deepEqual(
     parsed.skill_items.map((item) => [item.selector, item.optimization_signal]),
     [
@@ -740,8 +764,25 @@ test("逐 Skill 优化信号、历史无 returned_selectors 诚实为 null 与�
         after_json: { operation: "emit_finding", status_code: 403, duration_ms: 12 },
         at: "2026-12-26T09:00:20.000Z",
       },
+      {
+        job_id: job1.id,
+        action: "project_knowledge.skill_pull_denied",
+        after_json: { selector: "official:UNAUTH_JOB_DENIED" },
+        at: "2026-12-26T09:00:25.000Z",
+      },
+      {
+        job_id: job1.id,
+        action: "project_knowledge.skill_pull_failed",
+        after_json: { selector: "official:UNAUTH_JOB_FAILED" },
+        at: "2026-12-26T09:00:30.000Z",
+      },
     ],
   });
+  assert.equal(
+    jobSummary.skill_records.some((r) => r.selector.includes("UNAUTH")),
+    false,
+    "单 Job 观测明细不得投影被拒或未授权的原始 selector",
+  );
   assert.deepEqual(
     jobSummary.skill_records.map((r) => [r.selector, r.status]),
     [

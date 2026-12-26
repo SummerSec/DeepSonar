@@ -53,6 +53,7 @@ export const SKILL_OBSERVABILITY_DATA_NOTES: readonly string[] = Object.freeze([
   "去重使用记录按 (job_id, attempt_id, selector, content_sha256) 去重；缺少请求级审计证据时请求次数保持未知。",
   "project-memory:* 与内置控制说明与业务 Skill 分开统计。",
   "历史审计缺少 returned_selectors 时，搜索命中与搜中未用保持未知（—）。",
+  "平台 API 统计仅反映已落盘的异步审计记录；0 条表示暂无记录，未证实实际调用次数。",
 ]);
 
 function skillSourceKind(selector: string): "project" | "external" {
@@ -99,11 +100,20 @@ function readReturnedSelectors(after: Record<string, unknown> | null | undefined
     .filter(isBusinessSkillSelector);
 }
 
-function readAuditSelector(after: Record<string, unknown> | null | undefined): string | null {
+function readAuthorizedAuditSelector(
+  after: Record<string, unknown> | null | undefined,
+  knownAuthorizedSelectors: ReadonlySet<string>,
+): string | null {
   if (!after || typeof after !== "object") return null;
   const raw = after.selector;
   if (typeof raw !== "string" || !raw.trim()) return null;
-  return isBusinessSkillSelector(raw) ? raw.trim() : null;
+  const selector = raw.trim();
+  if (!isBusinessSkillSelector(selector)) return null;
+  // 纵深防御：仅投影已通过目录/权限校验的 selector，拒绝任意或伪造输入进入观测列表。
+  if (after.selector_authorized === true || knownAuthorizedSelectors.has(selector)) {
+    return selector;
+  }
+  return null;
 }
 
 function aggregatePlatformApiCalls(
@@ -483,12 +493,14 @@ export function computeProjectSkillObservability(
     return bucket;
   };
   let anySearchSelectorEvidence = false;
+  const knownAuthorizedSelectors = new Set<string>();
   const seenSkillUsageKeys = new Set<string>();
   for (const usage of input.usages) {
     if (!jobIds.has(usage.job_id) || !isBusinessSkillSelector(usage.selector)) continue;
     const dedupKey = `${usage.job_id}\0${usage.attempt_id}\0${usage.selector}\0${usage.content_sha256}`;
     if (seenSkillUsageKeys.has(dedupKey)) continue;
     seenSkillUsageKeys.add(dedupKey);
+    knownAuthorizedSelectors.add(usage.selector);
     const bucket = ensureSkill(usage.selector);
     bucket.dedupUsages += 1;
     bucket.pulledJobs.add(usage.job_id);
@@ -499,34 +511,34 @@ export function computeProjectSkillObservability(
     }
     bucket.lastUsedAt = maxIso(bucket.lastUsedAt, toIsoStringOrNull(usage.created_at));
   }
+  // 先收集 queryMatched 返回的已授权目录标识，再投影审计事件。
   for (const row of auditRows) {
+    if (row.action !== SKILL_AUDIT_ACTIONS.queryMatched) continue;
+    const returned = readReturnedSelectors(row.after_json);
+    if (returned === null) continue;
+    anySearchSelectorEvidence = true;
+    for (const selector of new Set(returned)) {
+      knownAuthorizedSelectors.add(selector);
+      const bucket = ensureSkill(selector);
+      bucket.hasSearchEvidence = true;
+      bucket.searchHits += 1;
+      if (row.job_id) bucket.searchedJobs.add(row.job_id);
+    }
+  }
+  for (const row of auditRows) {
+    if (row.action === SKILL_AUDIT_ACTIONS.queryMatched) continue;
+    if (row.action === SKILL_AUDIT_ACTIONS.pullDenied) continue;
     const n = typeof row.request_count === "number" && Number.isSafeInteger(row.request_count) && row.request_count > 0
       ? row.request_count
       : 1;
     const rowAt = toIsoStringOrNull(row.at);
-    if (row.action === SKILL_AUDIT_ACTIONS.queryMatched) {
-      const returned = readReturnedSelectors(row.after_json);
-      if (returned !== null) {
-        anySearchSelectorEvidence = true;
-        const uniqueInQuery = new Set(returned);
-        for (const selector of uniqueInQuery) {
-          const bucket = ensureSkill(selector);
-          bucket.hasSearchEvidence = true;
-          bucket.searchHits += 1;
-          if (row.job_id) bucket.searchedJobs.add(row.job_id);
-        }
-      }
-      continue;
-    }
-    const selector = readAuditSelector(row.after_json);
+    const selector = readAuthorizedAuditSelector(row.after_json, knownAuthorizedSelectors);
     if (!selector) continue;
     const bucket = ensureSkill(selector);
     if (row.action === SKILL_AUDIT_ACTIONS.pullRequested) {
       bucket.pullRequests += n;
       if (row.job_id) bucket.pullRequestJobs.add(row.job_id);
       bucket.lastUsedAt = maxIso(bucket.lastUsedAt, rowAt);
-    } else if (row.action === SKILL_AUDIT_ACTIONS.pullDenied) {
-      bucket.pullDenied += n;
     } else if (row.action === SKILL_AUDIT_ACTIONS.pullFailed) {
       bucket.pullFailed += n;
     }
@@ -736,12 +748,14 @@ export function computeJobSkillObservability(input: {
     }
     return rec;
   };
+  const knownJobAuthorizedSelectors = new Set<string>();
   const seenJobUsage = new Set<string>();
   for (const usage of input.usages) {
     if (usage.job_id !== input.job.id || !isBusinessSkillSelector(usage.selector)) continue;
     const key = `${usage.job_id}\0${usage.attempt_id}\0${usage.selector}\0${usage.content_sha256}`;
     if (seenJobUsage.has(key)) continue;
     seenJobUsage.add(key);
+    knownJobAuthorizedSelectors.add(usage.selector);
     const rec = ensureJobSkill(usage.selector);
     rec.pulled = true;
     if (usage.feedback_json && typeof usage.feedback_json === "object") {
@@ -753,29 +767,29 @@ export function computeJobSkillObservability(input: {
     rec.lastAt = maxIso(rec.lastAt, toIsoStringOrNull(usage.created_at));
   }
   for (const row of jobAuditRows) {
+    if (row.action !== SKILL_AUDIT_ACTIONS.queryMatched) continue;
+    const returned = readReturnedSelectors(row.after_json);
+    if (!returned) continue;
+    const rowAt = toIsoStringOrNull(row.at);
+    for (const selector of new Set(returned)) {
+      knownJobAuthorizedSelectors.add(selector);
+      const rec = ensureJobSkill(selector);
+      rec.searchHits += 1;
+      rec.lastAt = maxIso(rec.lastAt, rowAt);
+    }
+  }
+  for (const row of jobAuditRows) {
+    if (row.action === SKILL_AUDIT_ACTIONS.queryMatched) continue;
+    if (row.action === SKILL_AUDIT_ACTIONS.pullDenied) continue;
     const n = typeof row.request_count === "number" && Number.isSafeInteger(row.request_count) && row.request_count > 0
       ? row.request_count
       : 1;
     const rowAt = toIsoStringOrNull(row.at);
-    if (row.action === SKILL_AUDIT_ACTIONS.queryMatched) {
-      const returned = readReturnedSelectors(row.after_json);
-      if (returned) {
-        for (const selector of new Set(returned)) {
-          const rec = ensureJobSkill(selector);
-          rec.searchHits += 1;
-          rec.lastAt = maxIso(rec.lastAt, rowAt);
-        }
-      }
-      continue;
-    }
-    const selector = readAuditSelector(row.after_json);
+    const selector = readAuthorizedAuditSelector(row.after_json, knownJobAuthorizedSelectors);
     if (!selector) continue;
     const rec = ensureJobSkill(selector);
     if (row.action === SKILL_AUDIT_ACTIONS.pullRequested) {
       rec.pullRequests += n;
-      rec.lastAt = maxIso(rec.lastAt, rowAt);
-    } else if (row.action === SKILL_AUDIT_ACTIONS.pullDenied) {
-      rec.pullDenied += n;
       rec.lastAt = maxIso(rec.lastAt, rowAt);
     } else if (row.action === SKILL_AUDIT_ACTIONS.pullFailed) {
       rec.pullFailed += n;
