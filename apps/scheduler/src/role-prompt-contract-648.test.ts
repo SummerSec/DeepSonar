@@ -401,6 +401,16 @@ test("builtin role prompts stay aligned with current platform capabilities and d
   for (const name of ["verify", "report", "hub_reason"] as const) {
     assert.equal(seededRole(name).includes("submit_task_knowledge_suggestion"), false, `${name} must not suggest task knowledge`);
   }
+
+  // Audit and hub_reason include stage-based Skill discovery guidance without hardcoding external Skill names.
+  const auditPrompt = seededRole("audit");
+  assert.ok(auditPrompt.includes("漏洞定义、准入门禁或定级规范类 Skill"), "audit prompt missing stage-based grading Skill guidance");
+  assert.ok(auditPrompt.includes("required_skills"), "audit prompt missing required_skills pull guidance");
+  assert.ok(hub.includes("漏洞定义、准入门禁与定级规范类 Skill"), "hub_reason prompt missing stage-based Skill guidance");
+  assert.ok(hub.includes("不得只列举单个漏洞品类 Skill 名称"), "hub_reason prompt missing anti-narrow-example guidance");
+  for (const name of ["audit", "hub_reason"] as const) {
+    assert.doesNotMatch(seededRole(name), /vuln-definitions|bb-secrets|bb-authz|bb-ssrf/, `${name} must not hardcode external Skill names`);
+  }
 });
 
 test("platformToolGuide renders usage docs and valid examples for project knowledge tools only when authorized", () => {

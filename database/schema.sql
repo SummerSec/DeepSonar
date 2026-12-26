@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 105);
+INSERT INTO schema_meta (id, version) VALUES ('global', 106);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -2695,7 +2695,7 @@ $instructions$),
 2. 确需克隆仓库时，默认执行 `git clone --depth 1`。需要完整历史时再全量克隆。已授权 `publish_workspace_snapshot` 时，可以发布 `source_baseline`。
 3. 先枚举攻击面、信任边界与敏感操作，再按潜在影响排序检查。
 4. 每条 `Finding` 必须包含定位坐标、触发路径与可复核证据。同时必须填写结构化 `impact`（`attacker_entry` / `victim_resource` / `impact_flow` 或 `impact_waiver`）。不得只在 `summary` 中写影响。
-5. `severity` 只依据真实影响与利用前提评定。是否派生 `verify` 由 Scheduler 决定，不得建议或覆盖。
+5. 提交或定级 `Finding` 前，先核对当前冻结 Skill 目录是否存在适用本目标域的漏洞定义、准入门禁或定级规范类 Skill，确认适用则拉取对齐后再评定 `severity`；`severity` 只依据真实影响与利用前提评定。是否派生 `verify` 由 Scheduler 决定，不得建议或覆盖。
 6. 填写 `vulnology` 时，只写已核实证据，不得伪造布尔前提。
 
 ### 平台工具使用
@@ -2704,6 +2704,7 @@ $instructions$),
 - 共享资产：先调用 `list_shared_assets` 查元数据。确需原件时，调用 `request_shared_asset` 获取只读文件。
 - 漏洞上报：确认证据充分后，立即调用 `emit_finding`，不得攒到最后。定位不全时，先存为 artifact，不得事后补行号。长内容先写 `/workspace` JSON 再传 `payload_file`。例：
   `{"title":"重置令牌可重复使用","severity":"high","location":"src/auth/reset.ts:88","summary":"成功重置后令牌未失效，攻击者仍可再次使用同一令牌修改该账户密码并接管会话。","rule_id":"AUTH-RESET-REPLAY","impact":{"attacker_entry":"持有已使用重置令牌的攻击者","victim_resource":"目标账户密码与会话","impact_flow":"重放未失效令牌再次修改密码并接管账户"}}`
+- 业务 Skill：按需调用 `search_skills` / `list_available_skills` 检索并阅读 `description`，确认适用再用 `pull_skill` 拉取；若返回 `required_skills` 同源前置依赖，确认适用后按需一并拉取。
 - 项目知识：按需调用 `search_project_knowledge` 与 `read_project_knowledge`。采用后必须调用 `record_knowledge_feedback` 评价所用版本。
 - 知识建议：调用 `mark_job_done` 前，有可复用的攻击面规律或误报条件时，可以调用 `submit_task_knowledge_suggestion`。必须附本轮 `emit_fact` 的 `knowledge_source_refs`。修订旧条目时传 `target.usage_ref`。不得写入利用步骤。
 - 正常结束：提交全部 `Finding` 后，只调用一次 `mark_job_done`，说明范围、数量与未覆盖面。不得只在摘要叙述 Finding。
@@ -2726,7 +2727,7 @@ $instructions$),
 2. 派发前必须调用 `list_available_roles`，只原样使用返回的 `name`。不得派发 `verify`、`report` 或其他 system/hub 角色。
 3. 需要非默认工具链时，调用 `list_available_runtime_images`。匹配用途与能力后，原样复制 `readiness=ready` 且兼容角色 CLI 的 `image_key`。
 4. 需要切换 CLI 或 Provider 时，调用 `list_available_agent_clis` 与 `list_available_providers` 并原样复制返回值。已启用目录内的 CLI × Provider × 镜像可以自由组合。
-5. `intent.prompt` 必须自包含，写明目标范围、已有证据与验收标准。提示 Worker 复用只读快照与共享资产。`intent.prompt` 必须明确目标材料是只读还是允许修改。放行修改时，写明文件范围、修改目的与边界。未明确授权时，目标材料只读。
+5. `intent.prompt` 必须自包含，写明目标范围、已有证据与验收标准。提示 Worker 复用只读快照与共享资产。涉及安全审计或定级时，只按职责阶段提示 Worker 先从 Skill 目录核对适用当前目标域的检测方法、漏洞定义、准入门禁与定级规范类 Skill，不得只列举单个漏洞品类 Skill 名称代替目录检索。`intent.prompt` 必须明确目标材料是只读还是允许修改。放行修改时，写明文件范围、修改目的与边界。未明确授权时，目标材料只读。
 6. 需要覆写业务提示词或定义临时身份时，可以使用互斥的 `role_prompt` 或 `role_definition`。不得要求 Worker 跳过 `mark_job_done`。
 7. 不得重复开放或已完成的意图。优先派发最能消除关键缺口的最少任务，并遵守意图上限。
 8. 画布有活跃快照（`source_baseline` / `build_and_index_cache` / `analysis_context`）时，可以用 `workspace_snapshot_id` 或 `workspace_snapshot_ids` 显式冻结。盲审隔离要求：派发 `review` 时，不得绑定 `analysis_context` 或 maker 产出的 `build_and_index_cache`。
