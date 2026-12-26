@@ -113,19 +113,50 @@ function validateEvidenceValue(
   });
 }
 
+const SHA256_LOWER_HEX_RE = /^[0-9a-f]{64}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/iu;
+const LOWER_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 /**
- * DeepSonar-Vulnology 源码区间锚定（#1553 / #1581）。
+ * 校验受管不可变 CAS Blob URI（严格对齐 `apps/scheduler/src/blob-store/keys.ts` 与 Lean 内核 `parseManagedCasBlobUri`）。
+ * 仅接受三种格式，且拒绝 `..`、反斜杠、前导斜杠、`.<uuid>` 上传暂存后缀、大写十六进制与分片前缀不一致。
+ */
+export function parseManagedCasBlobUri(uri: string): string | null {
+  if (!uri || uri.startsWith("/") || uri.includes("\\")) return null;
+  const parts = uri.split("/");
+  if (parts.some((seg) => seg.length === 0 || seg === "." || seg === "..")) return null;
+  if (parts.length === 4 && (parts[0] === "shared-assets" || parts[0] === "workspace-snapshots") && parts[1] === "sha256") {
+    const [, , shard, digest] = parts;
+    if (!SHA256_LOWER_HEX_RE.test(digest) || shard !== digest.slice(0, 2)) return null;
+    return digest;
+  }
+  if (parts.length === 5 && parts[0] === "traffic-evidence") {
+    const [, projectId, assetId, shard, digest] = parts;
+    if (!LOWER_UUID_RE.test(projectId) || !LOWER_UUID_RE.test(assetId)) return null;
+    if (!SHA256_LOWER_HEX_RE.test(digest) || shard !== digest.slice(0, 2)) return null;
+    return digest;
+  }
+  return null;
+}
+
+export function isManagedCasBlobUri(uri: string): boolean {
+  return parseManagedCasBlobUri(uri) !== null;
+}
+
+/**
+ * DeepSonar-Vulnology 工作区源码区间锚定（#1553 / #1581）。
  * 仅允许安全相对路径与 64 位十六进制 SHA-256，防止绝对路径或目录穿越。
  */
-export const VulnologySourceBinding = z
+export const VulnologyWorkspaceSourceBinding = z
   .object({
+    kind: z.literal("workspace").optional(),
     path: z
       .string()
       .min(1)
       .max(1000)
       .regex(/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\p{Cc}]+$/u, "sources[].path 必须为不含控制字符和路径穿越的相对路径")
       .refine((value) => value.trim().length > 0, "sources[].path 不能为空白"),
-    sha256: z.string().regex(/^[0-9a-f]{64}$/iu, "sources[].sha256 必须为 64 位十六进制 SHA-256"),
+    sha256: z.string().regex(SHA256_HEX_RE, "sources[].sha256 必须为 64 位十六进制 SHA-256"),
     start_byte: z.number().int().min(0).max(1_000_000_000).optional(),
     end_byte: z.number().int().min(0).max(1_000_000_000).optional(),
   })
@@ -143,6 +174,63 @@ export const VulnologySourceBinding = z
       });
     }
   });
+export type VulnologyWorkspaceSourceBinding = z.infer<typeof VulnologyWorkspaceSourceBinding>;
+
+/**
+ * DeepSonar-Vulnology 受管不可变 CAS Blob 证据锚定（#1849）。
+ * 仅接受三种受管不可变 URI，要求内嵌摘要与 `sha256` 严格一致；指定字节切片时必须同步提供 `slice_sha256`。
+ */
+export const VulnologyCasBlobSourceBinding = z
+  .object({
+    kind: z.literal("cas_blob"),
+    blob_uri: z.string().min(1).max(1000),
+    sha256: z.string().regex(SHA256_HEX_RE, "sources[].sha256 必须为 64 位十六进制 SHA-256"),
+    start_byte: z.number().int().min(0).max(1_000_000_000).optional(),
+    end_byte: z.number().int().min(0).max(1_000_000_000).optional(),
+    slice_sha256: z.string().regex(SHA256_HEX_RE, "sources[].slice_sha256 必须为 64 位十六进制 SHA-256").optional(),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    const embedded = parseManagedCasBlobUri(value.blob_uri);
+    if (!embedded) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["blob_uri"],
+        message: "sources[].blob_uri 必须为受管不可变 CAS Blob URI（shared-assets/sha256、workspace-snapshots/sha256 或 traffic-evidence）",
+      });
+    } else if (embedded !== value.sha256.toLowerCase()) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["sha256"],
+        message: "sources[].sha256 必须与 blob_uri 内嵌 SHA-256 严格一致",
+      });
+    }
+    const hasSlice = value.start_byte !== undefined || value.end_byte !== undefined;
+    if (
+      value.start_byte !== undefined &&
+      value.end_byte !== undefined &&
+      value.end_byte < value.start_byte
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["end_byte"],
+        message: "sources[].end_byte 必须大于或等于 start_byte",
+      });
+    }
+    if (hasSlice && !value.slice_sha256) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["slice_sha256"],
+        message: "cas_blob 指定字节切片（start_byte / end_byte）时必须提供 slice_sha256",
+      });
+    }
+  });
+export type VulnologyCasBlobSourceBinding = z.infer<typeof VulnologyCasBlobSourceBinding>;
+
+export const VulnologySourceBinding = z.union([
+  VulnologyWorkspaceSourceBinding,
+  VulnologyCasBlobSourceBinding,
+]);
 export type VulnologySourceBinding = z.infer<typeof VulnologySourceBinding>;
 
 /**

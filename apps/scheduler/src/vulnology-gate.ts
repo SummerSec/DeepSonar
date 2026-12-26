@@ -102,6 +102,7 @@ export type VulnologyGateOptions = {
   }) => Promise<readonly string[]>;
   bin?: string;
   baseDir?: string;
+  blobDir?: string;
   oleanDir?: string;
   timeoutMs?: number;
   maxPending?: number;
@@ -134,13 +135,14 @@ function getSharedClient(opts: VulnologyGateOptions): Pick<VulnologyServeClient,
   if (opts.client) return opts.client;
   const bin = (opts.bin ?? config.vulnology.bin).trim();
   const baseDir = (opts.baseDir ?? config.vulnology.baseDir).trim();
+  const blobDir = (opts.blobDir ?? config.vulnology.blobDir).trim();
   const oleanDir = (opts.oleanDir ?? config.vulnology.oleanDir).trim();
   const timeoutMs = opts.timeoutMs ?? config.vulnology.timeoutMs;
   const maxPending = opts.maxPending ?? config.vulnology.maxPending;
-  const key = `${bin}|${baseDir}|${oleanDir}|${timeoutMs}|${maxPending}`;
+  const key = `${bin}|${baseDir}|${blobDir}|${oleanDir}|${timeoutMs}|${maxPending}`;
   if (!sharedClient || sharedClientKey !== key) {
     sharedClient?.dispose();
-    sharedClient = new VulnologyServeClient({ bin, baseDir, oleanDir, timeoutMs, maxPending });
+    sharedClient = new VulnologyServeClient({ bin, baseDir, blobDir, oleanDir, timeoutMs, maxPending });
     sharedClientKey = key;
   }
   return sharedClient;
