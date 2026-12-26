@@ -147,9 +147,9 @@ export function commandWithEnv(command: string, env?: Record<string, string>): s
 }
 
 
-/** Transient execd/proxy upload failures under rootless hostfwd / ingress churn (#548). */
+/** Transient execd/proxy failures under rootless hostfwd / ingress churn (#548). */
 export const TRANSIENT_UPLOAD_RE =
-  /Upload failed\s*\(\s*status\s*=\s*5\d\d\s*\)|UNEXPECTED_RESPONSE|Server disconnected without sending a response|An internal error occurred in the proxy|websocket proxy failure|ECONNRESET|EPIPE|socket hang up/i;
+  /Upload failed\s*\(\s*status\s*=\s*5\d\d\s*\)|UNEXPECTED_RESPONSE|BACKEND_RESPONSE_FAILED|BACKEND_CONNECTION_FAILED|Server disconnected without sending a response|An internal error occurred in the proxy|websocket proxy failure|ECONNRESET|EPIPE|socket hang up/i;
 
 export type OpenSandboxUploadFaultKind = "none" | "transient" | "persistent_signal";
 
@@ -169,17 +169,21 @@ function openSandboxUploadErrorText(error: unknown): string {
   ].join(" ");
 }
 
-export function isTransientOpenSandboxUploadError(error: unknown): boolean {
+export function isTransientOpenSandboxProxyError(error: unknown): boolean {
   if (error == null) return false;
   if (typeof error !== "object") return TRANSIENT_UPLOAD_RE.test(String(error));
   const value = error as Record<string, unknown>;
   const text = openSandboxUploadErrorText(error);
   if (TRANSIENT_UPLOAD_RE.test(text)) return true;
   const status = Number(value.statusCode ?? value.status ?? 0);
-  // Multipart upload 5xx without a permanent auth/not-found code.
+  // Proxy/execd 5xx without a permanent auth/not-found code.
   if (status === 502 || status === 503 || status === 504) return true;
   if (status === 500 && /Upload failed|UNEXPECTED_RESPONSE|proxy|disconnected/i.test(text)) return true;
   return false;
+}
+
+export function isTransientOpenSandboxUploadError(error: unknown): boolean {
+  return isTransientOpenSandboxProxyError(error);
 }
 
 /**
@@ -219,28 +223,33 @@ export type WriteFilesWithRetryOptions = {
   onTransientRetry?: () => Promise<void>;
 };
 
-export async function writeFilesWithRetry(
-  writeFiles: (files: Array<{ path: string; data: string | Buffer }>) => Promise<unknown>,
-  files: Array<{ path: string; data: string | Buffer }>,
+export async function runCommandWithRetry<T>(
+  runCommand: () => Promise<T>,
   options?: WriteFilesWithRetryOptions,
-): Promise<void> {
+): Promise<T> {
   const attempts = Math.max(1, options?.attempts ?? UPLOAD_RETRY_ATTEMPTS);
   const baseDelayMs = Math.max(0, options?.baseDelayMs ?? UPLOAD_RETRY_BASE_DELAY_MS);
   const sleep = options?.sleep ?? sleepMs;
   let lastError: unknown;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
-      await writeFiles(files);
-      return;
+      return await runCommand();
     } catch (error) {
       lastError = error;
-      if (!isTransientOpenSandboxUploadError(error) || attempt >= attempts) throw error;
-      // Recycle local transport before sleeping so the next attempt uses a fresh dispatcher.
+      if (!isTransientOpenSandboxProxyError(error) || attempt >= attempts) throw error;
       if (options?.onTransientRetry) await options.onTransientRetry();
       await sleep(baseDelayMs * attempt);
     }
   }
   throw lastError;
+}
+
+export async function writeFilesWithRetry(
+  writeFiles: (files: Array<{ path: string; data: string | Buffer }>) => Promise<unknown>,
+  files: Array<{ path: string; data: string | Buffer }>,
+  options?: WriteFilesWithRetryOptions,
+): Promise<void> {
+  await runCommandWithRetry(() => writeFiles(files), options);
 }
 
 /**
@@ -286,12 +295,16 @@ function wrapSandbox(sandbox: Sandbox, connection: OpenSandboxConnection): OpenS
         cmd = `sh -c ${shellQuote(command)} < ${shellQuote(tmp)}`;
       }
       try {
-        const execution = await current.sandbox.commands.run(cmd, {
+        const execute = () => current.sandbox.commands.run(cmd, {
           workingDirectory: options?.cwd,
           timeoutSeconds: options?.timeoutMs != null ? Math.max(1, Math.ceil(options.timeoutMs / 1000)) : undefined,
           envs: options?.env,
           ...(options?.uid != null ? { uid: options.uid, gid: options.gid ?? 0 } : {}),
         });
+        // 仅显式标记 idempotent: true 的只读探测命令允许瞬态代理重试；其余命令 fail closed。
+        const execution = options?.idempotent === true
+          ? await runCommandWithRetry(execute, { onTransientRetry: onTransientUploadRetry })
+          : await execute();
         return {
           exitCode: execution.exitCode ?? (execution.error ? 1 : 0),
           stdout: joinCommandLogText(execution.logs.stdout),
@@ -320,6 +333,8 @@ function wrapSandbox(sandbox: Sandbox, connection: OpenSandboxConnection): OpenS
         diagnosticSecrets: [...(options?.diagnosticSecrets ?? []), ...Object.entries(options?.env ?? {})
           .filter(([key]) => /token|secret|api_?key|password|authorization|cookie|credential/iu.test(key))
           .map(([, value]) => value)],
+        ...(options?.connectTimeoutMs !== undefined ? { connectTimeoutMs: options.connectTimeoutMs } : {}),
+        ...(options?.signal !== undefined ? { signal: options.signal } : {}),
       }, {
         openWebSocket: (url, wsHeaders) => new UndiciWebSocket(url, { headers: wsHeaders }) as unknown as import("./opensandbox-pty.js").WebSocketLike,
       });

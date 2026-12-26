@@ -1940,3 +1940,54 @@ test("OpenSandboxRunner 在 rebindLease 后至 provision 返回前的窗口内�
     await runner.close();
   }
 });
+
+test("OpenSandbox provision marks only read-only probe commands as idempotent", async () => {
+  const { session, markWritable } = sharedAssetsSession({ writableAfterRepair: false });
+  const baseRun = session.run.bind(session);
+  const recorded: Array<{ command: string; idempotent?: boolean }> = [];
+  session.run = async (command, options) => {
+    recorded.push({ command, idempotent: options?.idempotent });
+    if (command.includes("getent hosts")) return { exitCode: 0, stdout: "172.19.0.9\tdeepsonar-gateway-proxy\n", stderr: "" };
+    return baseRun(command, options);
+  };
+  const injected: string[] = [];
+  const runner = new OpenSandboxRunner(fakeClient(session), {
+    bind: async () => ({ hostname: "deepsonar-gateway-proxy", ip: "172.19.0.9" }),
+  }, {
+    inspectSharedAssetsVolume: async () => {},
+    repairSharedAssetsParent: async () => {
+      markWritable();
+      return { method: "docker-exec", exitCode: 0, stdout: "", stderr: "" };
+    },
+    injectGatewayHosts: async ({ bind }) => {
+      injected.push(bind.hostname);
+      return { method: "docker-exec", exitCode: 0, uid: 0, gid: 0, stdout: "", stderr: "" };
+    },
+  });
+  await runner.provision({
+    ...sharedProvisionInput,
+    network: "restricted",
+    gatewayUpstreamUrl: "http://host.docker.internal:3100/gateway",
+    expectedContract: "deepsonar.runtime/v1",
+  });
+  assert.ok(recorded.length >= 6);
+  for (const run of recorded) assert.equal(run.idempotent, true, `read-only probe should set idempotent: ${run.command}`);
+  assert.equal(injected.length, 1);
+
+  const k8sSession = fakeSession("sbx-k8s-no-idempotent");
+  const k8sRunner = new OpenSandboxRunner(fakeClient(k8sSession), {
+    bind: async () => ({ hostname: "deepsonar-gateway-proxy", ip: "172.19.0.9" }),
+  }, { kubernetesResources: true });
+  await k8sRunner.provision({
+    jobId: sharedProvisionInput.jobId,
+    attemptId: sharedProvisionInput.attemptId,
+    image: sharedProvisionInput.image,
+    network: "restricted",
+    gatewayUpstreamUrl: "http://host.docker.internal:3100/gateway",
+    limits,
+    expectedContract: "deepsonar.runtime/v1",
+  });
+  const writeHostsRun = k8sSession.runs.find((r) => r.command.includes(">>") && r.command.includes("/etc/hosts"));
+  assert.ok(writeHostsRun, "kubernetes path must write /etc/hosts via execd");
+  assert.equal(writeHostsRun.options?.idempotent, undefined, "side-effecting /etc/hosts write must not set idempotent");
+});

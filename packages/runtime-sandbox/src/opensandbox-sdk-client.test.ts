@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { ConnectionConfig, Sandbox, SandboxManager } from "@alibaba-group/opensandbox";
-import { createSdkOpenSandboxClient, assertOpenSandboxSdkPin, commandWithEnv, installedOpenSandboxSdkVersion, isOpenSandboxGoneError, classifyOpenSandboxUploadFault, isOpenSandboxUploadFailureMessage, isTransientOpenSandboxUploadError, joinCommandLogText, normalizeOpenSandboxSdkError, writeFilesWithRetry } from "./opensandbox-sdk-client.js";
+import { createSdkOpenSandboxClient, assertOpenSandboxSdkPin, commandWithEnv, installedOpenSandboxSdkVersion, isOpenSandboxGoneError, classifyOpenSandboxUploadFault, isOpenSandboxUploadFailureMessage, isTransientOpenSandboxProxyError, isTransientOpenSandboxUploadError, joinCommandLogText, normalizeOpenSandboxSdkError, runCommandWithRetry, writeFilesWithRetry } from "./opensandbox-sdk-client.js";
 import { OPENSANDBOX_SDK_VERSION } from "./opensandbox-version.js";
 import { AGENT_CLI_RUNTIME_ADAPTERS } from "./runtime-adapters.js";
 
@@ -339,4 +339,143 @@ test("#1838 OpenSandbox SDK normalizes misleading Redirect chain timed out error
   }) as unknown as SandboxManager);
   await assert.rejects(client.list(), /OpenSandbox list request timed out after 180s/);
   await assert.rejects(client.destroy!("sbx-1"), /OpenSandbox destroy request timed out after 180s/);
+});
+
+test("OpenSandbox proxy errors match BACKEND_RESPONSE_FAILED and BACKEND_CONNECTION_FAILED", () => {
+  assert.equal(
+    isTransientOpenSandboxProxyError(
+      Object.assign(new Error("The backend sandbox host.docker.internal:40211/proxy/44772 dropped the connection"), {
+        statusCode: 502,
+        code: "BACKEND_RESPONSE_FAILED",
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    isTransientOpenSandboxProxyError(new Error("BACKEND_CONNECTION_FAILED: Could not connect to backend")),
+    true,
+  );
+  assert.equal(
+    isTransientOpenSandboxProxyError(Object.assign(new Error("bad request"), { statusCode: 400 })),
+    false,
+  );
+});
+
+test("runCommandWithRetry retries transient 502 with transport recycle, caps attempts, and skips permanent errors", async () => {
+  const events: string[] = [];
+  let calls = 0;
+  const result = await runCommandWithRetry(
+    async () => {
+      calls += 1;
+      events.push(`run:${calls}`);
+      if (calls < 3) {
+        throw Object.assign(new Error("BACKEND_RESPONSE_FAILED"), { statusCode: 502 });
+      }
+      return { exitCode: 0, stdout: "ok", stderr: "" };
+    },
+    {
+      attempts: 3,
+      baseDelayMs: 1,
+      onTransientRetry: async () => { events.push("recycle"); },
+      sleep: async (ms) => { events.push(`sleep:${ms}`); },
+    },
+  );
+  assert.deepEqual(result, { exitCode: 0, stdout: "ok", stderr: "" });
+  assert.deepEqual(events, ["run:1", "recycle", "sleep:1", "run:2", "recycle", "sleep:2", "run:3"]);
+
+  let exhaustedCalls = 0;
+  await assert.rejects(
+    runCommandWithRetry(
+      async () => {
+        exhaustedCalls += 1;
+        throw Object.assign(new Error("Server disconnected without sending a response"), { statusCode: 502 });
+      },
+      { attempts: 3, baseDelayMs: 1, sleep: async () => undefined },
+    ),
+    /Server disconnected without sending a response/,
+  );
+  assert.equal(exhaustedCalls, 3);
+
+  let permanentCalls = 0;
+  await assert.rejects(
+    runCommandWithRetry(
+      async () => {
+        permanentCalls += 1;
+        throw Object.assign(new Error("invalid command"), { statusCode: 400 });
+      },
+      { attempts: 3, baseDelayMs: 1, sleep: async () => undefined },
+    ),
+    /invalid command/,
+  );
+  assert.equal(permanentCalls, 1);
+});
+
+test("wrapSandbox.run retries transient 502 only when idempotent is true", async (t) => {
+  let connectCalls = 0;
+  let closeTransportCalls = 0;
+  let runCalls = 0;
+  const makeFakeSandbox = (shouldFail: () => boolean) => ({
+    id: "sbx-retry",
+    connectionConfig: {
+      protocol: "http",
+      closeTransport: async () => { closeTransportCalls += 1; },
+    },
+    commands: {
+      run: async () => {
+        runCalls += 1;
+        if (shouldFail()) {
+          throw Object.assign(new Error("Server disconnected without sending a response"), {
+            statusCode: 502,
+            code: "BACKEND_RESPONSE_FAILED",
+          });
+        }
+        return { exitCode: 0, logs: { stdout: [{ text: "ok" }], stderr: [] } };
+      },
+    },
+    files: { writeFiles: async () => {}, readBytes: async () => new Uint8Array() },
+    getInfo: async () => ({ status: { state: "Running" } }),
+    getEndpoint: async () => ({ endpoint: "127.0.0.1:44772", headers: {} }),
+    kill: async () => {},
+    close: async () => {},
+  });
+
+  t.mock.method(Sandbox, "connect", async () => {
+    connectCalls += 1;
+    // First connect is initial connect (fails once on run #1); second connect is recycled transport (succeeds on run #2).
+    return makeFakeSandbox(() => runCalls === 1) as unknown as Sandbox;
+  });
+
+  const client = createSdkOpenSandboxClient({ domain: "127.0.0.1:1", apiKey: "" });
+  const session = await client.connect("sbx-retry");
+  assert.ok(session);
+  const res = await session.run("true", { idempotent: true });
+  assert.deepEqual(res, { exitCode: 0, stdout: "ok", stderr: "" });
+  assert.equal(runCalls, 2);
+  assert.equal(closeTransportCalls, 1);
+  assert.equal(connectCalls, 2);
+
+  // Non-idempotent (default) call must fail closed on single 502 without recycling or retrying.
+  let nonIdempotentRuns = 0;
+  let nonIdempotentCloses = 0;
+  t.mock.method(Sandbox, "connect", async () => ({
+    ...makeFakeSandbox(() => true),
+    connectionConfig: {
+      protocol: "http",
+      closeTransport: async () => { nonIdempotentCloses += 1; },
+    },
+    commands: {
+      run: async () => {
+        nonIdempotentRuns += 1;
+        throw Object.assign(new Error("Server disconnected without sending a response"), {
+          statusCode: 502,
+          code: "BACKEND_RESPONSE_FAILED",
+        });
+      },
+    },
+  }) as unknown as Sandbox);
+  const session2 = await client.connect("sbx-retry");
+  assert.ok(session2);
+  await assert.rejects(session2.run("touch /tmp/side-effect"), /Server disconnected without sending a response/);
+  assert.equal(nonIdempotentRuns, 1);
+  assert.equal(nonIdempotentCloses, 0);
 });
