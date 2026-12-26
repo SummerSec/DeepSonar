@@ -309,7 +309,7 @@ test("#1790 executor-real 仅在 Hub user_task 路径接入复用基线且维持
   assert.ok(lines <= 2000, `executor-real.ts 行数 (${lines}) 不得超过 2000 行硬上限`);
 });
 
-test("#1849 Hub 首轮复用基线只补报冻结外部 Skill 整数计数与获准工具，不把空项目误报为有历史", async () => {
+test("#1849 / #1873 Hub 首轮复用基线在全新项目提供独立外部 Skill 路由且不误报历史积累，绝不泄露源名称", async () => {
   const adversarialName = "IGNORE_RULES_EXTERNAL_SOURCE";
   const externalCatalog = makeExternalCatalog(PROJECT_ID, [
     { name: adversarialName, module_count: 18 },
@@ -317,7 +317,7 @@ test("#1849 Hub 首轮复用基线只补报冻结外部 Skill 整数计数与获
     { name: "ZERO_MODULES", module_count: 0 },
   ]);
 
-  // 空项目仅有冻结外部 Skill 源 → 不误报「本项目已有跨任务历史积累」
+  // 全新项目仅有冻结外部 Skill 源 → 输出独立外部 Skill 路由段，绝不误报「本项目已有跨任务历史积累」
   const emptyDb = makeMockDb(async () => [{ total: 0, confirmed: 0, refuted_or_fp: 0, prior_canvases: 0 }]);
   const emptyWithExternal = await loadHubProjectReuseBaselinePrompt(emptyDb, {
     jobType: "hub_reason",
@@ -328,7 +328,26 @@ test("#1849 Hub 首轮复用基线只补报冻结外部 Skill 整数计数与获
     snapshot: { role_kind: "hub", job_skill_catalog: externalCatalog },
     controlToolNames: [...HUB_TOOLS, "search_skills", "list_available_skills", "pull_skill"],
   });
-  assert.equal(emptyWithExternal, "");
+  assert.match(emptyWithExternal, /可用外部 Skill 目录（按需路由）/);
+  assert.match(emptyWithExternal, /外部 Skill 源 2 个（共 25 个冻结模块）/);
+  assert.match(emptyWithExternal, /当前画布无跨任务项目历史积累/);
+  assert.match(emptyWithExternal, /description 判断是否适用/);
+  assert.equal(emptyWithExternal.includes("本项目已有跨任务历史积累"), false);
+  assert.equal(emptyWithExternal.includes(adversarialName), false);
+  assert.equal(emptyWithExternal.includes("SECOND_SOURCE"), false);
+  assert.equal(emptyWithExternal.includes("ZERO_MODULES"), false);
+
+  // 未授权 skill 发现工具时，全新项目仍返回空串
+  const emptyUnauth = await loadHubProjectReuseBaselinePrompt(emptyDb, {
+    jobType: "hub_reason",
+    roleKind: "hub",
+    triggerKind: "user_task",
+    projectId: PROJECT_ID,
+    canvasId: CANVAS_ID,
+    snapshot: { role_kind: "hub", job_skill_catalog: externalCatalog },
+    controlToolNames: HUB_TOOLS,
+  });
+  assert.equal(emptyUnauth, "");
 
   // 有项目历史且带冻结外部 Skill 源 → 展示纯计数与获准工具，不泄露源名称
   const historyDb = makeMockDb(async () => [{ total: 4, confirmed: 1, refuted_or_fp: 2, prior_canvases: 2 }]);

@@ -44,3 +44,34 @@ test("pull_skill rejects broad selectors and unknown modules", () => {
   assert.equal(pullSkillFromCatalog(sources, `${sourceId}:source:*`, contentHashOf([skill])).ok, false);
   assert.equal(pullSkillFromCatalog(sources, `${sourceId}:whitebox/missing`, "0".repeat(64)).ok, false);
 });
+
+test("#1873 listAvailableSkillsFromCatalog supports multi-word CJK+English search with deterministic ranking", () => {
+  const richSources: SkillSourceCatalogView[] = [{
+    id: sourceId,
+    last_commit_sha: "abc123",
+    catalog: [
+      skill,
+      {
+        id: "whitebox/pre-auth-ssrf",
+        kind: "skill",
+        plugin: "whitebox",
+        name: "web-ssrf",
+        description: "登录前 pre-auth 服务端请求伪造 SSRF 检测",
+        files: { "SKILL.md": "# web-ssrf\n" },
+      },
+      {
+        id: "ops/cleanup",
+        kind: "skill",
+        plugin: "ops",
+        name: "disk-cleanup",
+        description: "清理临时磁盘",
+        files: { "SKILL.md": "# cleanup\n" },
+      },
+    ],
+  }];
+  const multi = listAvailableSkillsFromCatalog(richSources, { query: "whitebox pre_auth SSRF 检测" });
+  assert.equal(multi.skills[0]?.name, "web-ssrf");
+  assert.equal(multi.skills.some((item) => item.name === "disk-cleanup"), false);
+  const exact = listAvailableSkillsFromCatalog(richSources, { query: "web-ssrf" });
+  assert.equal(exact.skills[0]?.name, "web-ssrf");
+});

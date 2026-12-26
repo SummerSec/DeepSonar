@@ -8,6 +8,7 @@ import { freezeProjectKnowledgeCatalog, projectSkillSelector } from "./catalog-s
 import { persistSkillSourceManifest, freezeJobSkillCatalog } from "../../job-skill-catalog.js";
 import { writeKnowledgeBlob, registerKnowledgeBlob } from "./blobs.js";
 import { createKnowledgeRuntime } from "./runtime.js";
+import { readJobSkillObservability, SKILL_AUDIT_ACTIONS } from "./skill-observability.js";
 import { setSharedAssetBlobStoreForTests, type BlobStore } from "../../blob-store/index.js";
 import { PlatformRuntimeHandlerError } from "../platform-api/registry.js";
 
@@ -36,10 +37,11 @@ test("runtime discovery filters grants, pull creates stable usage, and repeat af
       await db`UPDATE jobs SET agent_snapshot_json=${db.json({ platform_tools: ["search_skills", "pull_skill"], project_knowledge_catalog: catalog, job_skill_catalog: frozen } as never)} WHERE id=${consumer.jobId}`;
       const runtime = createKnowledgeRuntime({ db, governanceHash: blob.hash });
       const context = { jobId: consumer.jobId, projectId: consumer.projectId, canvasId: consumer.canvasId, eventId: randomUUID(), tokenId: randomUUID(), idempotencyKey: randomUUID() };
-      const list = await runtime({ ...context, operationId: "search_skills", input: { query: "authorized" } });
+      const list = await runtime({ ...context, operationId: "search_skills", input: { query: "authorized bounded" } });
       assert.equal(list!.total, 1);
       assert.equal("notice" in list!, false, "已统一改用 note，不再输出冗余 notice 字段");
       assert.equal(typeof list!.note, "string");
+      assert.match(String(list!.note), /description/);
       assert.match(String(list!.note), /pull_skill/);
       const input = { selector: projectSkillSelector(catalog.entries[0]!), expected_content_hash: blob.hash };
       const first = await runtime({ ...context, operationId: "pull_skill", input });
@@ -65,6 +67,30 @@ test("runtime discovery filters grants, pull creates stable usage, and repeat af
       assert.equal((await runtime({ ...context, operationId: "search_skills", input: { query: "authorized" } }))!.total, 0);
       await assert.rejects(runtime({ ...context, operationId: "pull_skill", input }),
         (error) => error instanceof PlatformRuntimeHandlerError && error.rejection?.errorCode === "KNOWLEDGE_REVOKED");
+
+      // #1873 / #1850：真实 PG 校验过程审计落库与只读观测聚合（不含原始 query 文本，不伪造 client_read_confirmed）
+      const auditRows = await db<Array<{ action: string; result: string; error_code: string | null; after_json: Record<string, unknown> | null }>>`
+        SELECT action, result, error_code, after_json FROM audit_logs
+        WHERE project_id=${consumer.projectId} AND resource_type='job' AND resource_id=${consumer.jobId}
+        ORDER BY id ASC`;
+      const actions = auditRows.map((row) => row.action);
+      assert.ok(actions.includes(SKILL_AUDIT_ACTIONS.queryMatched));
+      assert.ok(actions.includes(SKILL_AUDIT_ACTIONS.queryNoMatch));
+      assert.ok(actions.includes(SKILL_AUDIT_ACTIONS.pullRequested));
+      assert.ok(actions.includes(SKILL_AUDIT_ACTIONS.pullDenied));
+      assert.equal(actions.includes(SKILL_AUDIT_ACTIONS.clientReadConfirmed), false);
+      assert.equal(JSON.stringify(auditRows).includes("authorized"), false, "审计日志不得记录原始搜索词");
+
+      const obs = await readJobSkillObservability(
+        db,
+        { id: consumer.jobId, type: "explore", transcript_uri: null, agent_snapshot_json: { platform_tools: ["search_skills", "pull_skill"], project_knowledge_catalog: catalog, job_skill_catalog: frozen } },
+        consumer.projectId,
+      );
+      assert.equal(obs.query_status, "matched");
+      assert.equal(obs.pull_status, "server_returned");
+      assert.equal(obs.business_skill_dedup_records, 1);
+      assert.equal(obs.business_skill_request_count, 4);
+      assert.equal(obs.client_read_evidence, "unknown");
     });
   } finally { setSharedAssetBlobStoreForTests(null); }
 });
