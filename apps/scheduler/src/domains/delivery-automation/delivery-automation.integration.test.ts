@@ -1024,7 +1024,8 @@ if (!testDatabaseUrl) {
         await sql`DELETE FROM findings WHERE project_id = ${projectFindings}::uuid OR job_id = ${jobBTemp}::uuid`;
         await sql`DELETE FROM jobs WHERE project_id = ${projectFindings}::uuid OR id = ${jobBTemp}::uuid`;
         await sql`DELETE FROM canvases WHERE project_id = ${projectFindings}::uuid OR id = ${canvasBTemp}`;
-        await sql`DELETE FROM projects WHERE id = ${projectFindings}::uuid`;
+        const { deleteProjectsLeavingAuditShells } = await import("../../test-project-teardown.js");
+        await deleteProjectsLeavingAuditShells(sql, [projectFindings]);
       }
 
       // 9. Phase 2 只读交付摘要（绑定验收报告达标 vs 同画布旧报告/错契约/仅挂载材料不达标、零写入不变量、automation_origin 与最小权限隔离）
