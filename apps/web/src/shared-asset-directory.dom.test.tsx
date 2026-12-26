@@ -1523,8 +1523,8 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
   let currentPolicy = {
     project_id: "proj-usage",
     platform_enabled: false,
-    retention_enabled: false,
-    retention_days: null as number | null,
+    retention_enabled: true,
+    retention_days: 90 as number | null,
     retention_action: "archive" as const,
     revision: 0,
   };
@@ -1569,7 +1569,9 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
 
   await act(async () => root.render(<MemoryRouter><AuthProvider><SharedAssetsPanel projectId="proj-usage" /></AuthProvider></MemoryRouter>));
   assert.match(document.body.textContent!, /未观察到交付或引用（候选绑定记录 4）/);
-  assert.match(document.body.textContent!, /默认关闭（不自动归档或删除）/);
+  assert.match(document.body.textContent!, /已开启（90 天无使用记录后可恢复归档）/);
+  assert.doesNotMatch(document.body.textContent!, /仅在显式开启后/);
+  assert.doesNotMatch(document.body.textContent!, /已被报告引用或存在已交付新版的资产始终受保护/);
 
   const rowBtn = [...document.querySelectorAll("button")].find((b) => b.textContent?.includes("audit/poc.tar.gz"));
   assert.ok(rowBtn);
@@ -1606,9 +1608,15 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
     el.parentElement?.textContent?.includes("启用自动归档"),
   );
   assert.ok(retentionCheckbox);
+  assert.equal(retentionCheckbox.checked, true);
   await act(async () => { retentionCheckbox.click(); });
   await click("保存保留策略");
-  assert.deepEqual(policyUpdates, [{ retention_enabled: true, retention_days: 90 }]);
+  assert.deepEqual(policyUpdates, [{ retention_enabled: false, retention_days: 90 }]);
+  assert.match(document.body.textContent!, /已关闭（不自动归档）/);
+  await act(async () => { retentionCheckbox.click(); });
+  await click("保存保留策略");
+  assert.deepEqual(policyUpdates.at(-1), { retention_enabled: true, retention_days: 90 });
+  assert.match(document.body.textContent!, /已开启（90 天无使用记录后可恢复归档）/);
 
   const days = document.querySelector<HTMLInputElement>("input[type=number]")!;
   const enterDays = (value: string) => act(async () => {
@@ -1751,4 +1759,28 @@ test("#1806 分类显示词表覆盖全部新增格式与审计证据代码，�
 
   await click("清空筛选");
   assert.equal(queries.at(-1)?.labels, undefined);
+});
+
+test("只读视角展示保留策略摘要且不渲染空白折叠面板或冗余解释", async t => {
+  const { root, document } = await setup(t);
+  const { AuthProvider } = await import("./auth");
+  const { SharedAssetsPanel } = await import("./SharedAssetsPanel");
+  t.mock.method(api, "authStatus", async () => ({ auth_required: true, role: "viewer" }));
+  t.mock.method(api, "sharedAssetPolicy", async () => ({
+    project_id: "proj-viewer",
+    platform_enabled: false,
+    revision: 0,
+    retention_enabled: true,
+    retention_days: 90,
+    retention_action: "archive" as const,
+  }));
+  t.mock.method(api, "projectSharedAssets", async () => ({
+    items: [], offset: 0, limit: 50, result_revision: "e".repeat(64),
+    counts: { exact: 0, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
+  }));
+  await act(async () => root.render(<MemoryRouter><AuthProvider><SharedAssetsPanel projectId="proj-viewer" /></AuthProvider></MemoryRouter>));
+  assert.match(document.body.textContent!, /保留与自动归档策略 · 已开启（90 天无使用记录后可恢复归档）/);
+  assert.equal(document.querySelector("details"), null);
+  assert.doesNotMatch(document.body.textContent!, /仅在显式开启后/);
+  assert.doesNotMatch(document.body.textContent!, /已被报告引用或存在已交付新版的资产始终受保护/);
 });

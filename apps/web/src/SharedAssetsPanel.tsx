@@ -253,7 +253,7 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
   const [policy, setPolicy] = useState<SharedAssetPolicy | null>(null);
   const [policyError, setPolicyError] = useState(false);
   const [retentionDraft, setRetentionDraft] = useState<{ enabled: boolean; days: string } | null>(null);
-  const savedEnabled = Boolean(policy?.retention_enabled);
+  const savedEnabled = policy?.retention_enabled ?? true;
   const savedDays = policy?.retention_days ?? 90;
   const retention = retentionDraft ?? { enabled: savedEnabled, days: String(savedDays) };
   const days = Number(retention.days);
@@ -610,18 +610,23 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
         {policyError && <div role="alert" className="ds-inline-alert">
           暂时无法确认平台共享数据是否启用。<button type="button" className="ds-chip-btn" onClick={refresh}>重新加载</button>
         </div>}
-        {projectId && policy && !policyError && (
-          <details className="mb-3 rounded-xl border border-[var(--line)] bg-[var(--surface-tint)] px-3.5 py-2.5 text-[12px]">
-            <summary className="cursor-pointer select-none font-medium text-[var(--text)]">
-              保留与自动归档策略 · {policy.retention_enabled && policy.retention_days
-                ? `已开启（${policy.retention_days} 天未观察到使用后可恢复归档）`
-                : "默认关闭（不自动归档或删除）"}
-            </summary>
-            <div className="mt-3 space-y-2.5 text-[var(--muted)]">
-              <p>
-                仅在显式开启后，才对超过保留天数且全部版本均未被交付、引用、附带或近期访问的项目资产执行可恢复归档。已被报告引用或存在已交付新版的资产始终受保护。
-              </p>
-              {writable && (
+        {projectId && policy && !policyError && (() => {
+          const retentionSummary = `保留与自动归档策略 · ${savedEnabled
+            ? `已开启（${savedDays} 天无使用记录后可恢复归档）`
+            : "已关闭（不自动归档）"}`;
+          if (!writable) {
+            return (
+              <div className="mb-3 rounded-xl border border-[var(--line)] bg-[var(--surface-tint)] px-3.5 py-2.5 text-[12px] font-medium text-[var(--text)]">
+                {retentionSummary}
+              </div>
+            );
+          }
+          return (
+            <details className="mb-3 rounded-xl border border-[var(--line)] bg-[var(--surface-tint)] px-3.5 py-2.5 text-[12px]">
+              <summary className="cursor-pointer select-none font-medium text-[var(--text)]">
+                {retentionSummary}
+              </summary>
+              <div className="mt-3 space-y-2.5 text-[var(--muted)]">
                 <div className="flex flex-wrap items-center gap-3">
                   <label className="ds-check-label text-[12px] text-[var(--text)]">
                     <input type="checkbox" checked={retention.enabled} disabled={busy || sweepBusy}
@@ -687,25 +692,25 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
                     </button>
                   )}
                 </div>
-              )}
-              {sweepPreview && !sweepBusy && (
-                <div role="status" className="rounded-lg border border-[var(--line)] bg-[var(--surface)] p-2.5 text-[12px] space-y-1">
-                  <p className="text-[var(--text)]">
-                    扫描活跃项目资产 {sweepPreview.scanned} 项，符合可恢复归档条件 {sweepPreview.eligible_count} 项（仅预览，未改动资产）。
-                  </p>
-                  {Object.keys(sweepPreview.protected_counts).length > 0 && (
-                    <p>
-                      受保护原因：
-                      {Object.entries(sweepPreview.protected_counts)
-                        .map(([reason, count]) => `${retentionHoldReasonLabels[reason as keyof typeof retentionHoldReasonLabels] ?? reason} ${count}`)
-                        .join(" · ")}
+                {sweepPreview && !sweepBusy && (
+                  <div role="status" className="rounded-lg border border-[var(--line)] bg-[var(--surface)] p-2.5 text-[12px] space-y-1">
+                    <p className="text-[var(--text)]">
+                      扫描活跃项目资产 {sweepPreview.scanned} 项，符合可恢复归档条件 {sweepPreview.eligible_count} 项（仅预览，未改动资产）。
                     </p>
-                  )}
-                </div>
-              )}
-            </div>
-          </details>
-        )}
+                    {Object.keys(sweepPreview.protected_counts).length > 0 && (
+                      <p>
+                        受保护原因：
+                        {Object.entries(sweepPreview.protected_counts)
+                          .map(([reason, count]) => `${retentionHoldReasonLabels[reason as keyof typeof retentionHoldReasonLabels] ?? reason} ${count}`)
+                          .join(" · ")}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+            </details>
+          );
+        })()}
         {writable && access && <SharedAssetUpload ref={forgetUploadTarget} projectId={projectId} busy={busy} setBusy={setBusy} onSaved={saved}
           onReviewed={refreshFile} onStart={() => { setNotice(null); setError(null); }} />}
         {!errorAt && message}
