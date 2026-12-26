@@ -1,7 +1,7 @@
 # 项目 Memory 与 Skill
 
-> 状态：#752 生命周期与 #1321 按版本评价及自动下架已落地当前代码；项目采集/自动来源登记已于 #1219 第四阶段第 3 步退役。代码、[schema 基线](../database/schema.sql)、OpenAPI 与隔离测试是事实入口；模型效果不能由状态机夹具推定。
-> 同步日期：2026-12-23
+> 状态：#752 生命周期、#1321 按版本评价及自动下架与 #1873 混合 Skill 路由已落地当前代码；项目采集/自动来源登记已于 #1219 第四阶段第 3 步退役。代码、[schema 基线](../database/schema.sql)、OpenAPI 与隔离测试是事实入口；模型效果不能由状态机夹具推定。
+> 同步日期：2026-12-26
 
 项目知识分为 Memory（有来源的简短事实）和 Skill（触发条件、步骤、输入输出、不适用边界）。两者有稳定身份、不可变版本和 active 指针。草稿、候选和评测资料不进入普通 Job 目录。
 
@@ -17,6 +17,14 @@ Job 创建时冻结两类目录：
 - `project_knowledge_catalog`：本项目 active 版本，以及明确授予本项目的 Skill 版本；元数据、版本、hash、grant ID 一同冻结。
 
 读取时与当前有效权限取交集，先过滤再搜索、计数和分页。源/项目禁用 epoch、版本 revoke 和授权 revoke 只收紧。重新启用源或新建授权不会复活旧 Job。普通 retire 保留历史冻结版本可读，安全 revoke 则拒绝读取该版本。CAS 完整性失败必须显式拒绝。
+
+### 混合 Skill 路由（#1873，2026-12-26）
+
+平台采用 L0 → L1 → L2 混合 Skill 路由（源码见 [skill-router.ts](../apps/scheduler/src/domains/project-knowledge/skill-router.ts)、[platform-skills.ts](../apps/scheduler/src/domains/project-knowledge/platform-skills.ts)、[skill-sources.ts](../apps/scheduler/src/skill-sources.ts) 与 [agent-note.ts](../apps/scheduler/src/domains/platform-api/agent-note.ts)），不改数据库 schema，也不向沙箱预物化业务 Skill 文件：
+
+- **L0（受检 slug 白名单）**：向获授权非 `trial` Job 注入 `deepsonar-skill-discovery` 时，frontmatter `description` 携带经严格机器校验的 ASCII kebab-case `slug` 索引（仅接受 `^[a-z0-9]+(?:-[a-z0-9]+)*$`、单 slug 不超过 64 字符、整段 `description` 不超过 1024 UTF-16 码元，超限时按完整 slug 截断并附 `, +N more`，核对日期 2026-12-26，详见 [skill-router.ts](../apps/scheduler/src/domains/project-knowledge/skill-router.ts)），保持 YAML 1.2 plain scalar 安全，绝不注入自由文本描述、标题、正文或未校验字段。官方源与第三方 `trusted && enabled` 源适用同一白名单策略；所有获授权非 `trial` Job（含业务 Worker、Hub、`report`、`verify_finding`、`independent_review` 与 `goal_dispatcher`）统一适用该业务 Skill 路由，而项目 Memory 对独立复核、报告、目标调度与治理 Job 保持严格隔离。目录或 CAS 异常时 fail closed 退化为纯发现指引，不改 `PROJECT_KNOWLEDGE_GOVERNANCE_HASH`。
+- **L1（先读描述再决定是否拉取 + 多词检索 + 统一 `note`）**：`search_skills` 与 `list_available_skills` 复用 [text-search.ts](../apps/scheduler/src/text-search.ts) 跨 `selector`、`name`、`module_id`（含项目 Skill `logical_key`）、`plugin` 与 `description` 做中英文多词检索并确定性排序；同项目冻结 Skill 的 L1 `description` 同时投影有界 `summary` 与关键词，跨项目授权继续省略 `summary`。两接口只返回元数据、不产生使用记录，响应 `note` 明确要求 Agent 先阅读候选 `description` 判断相关性，仅确认相关时再调用 `pull_skill`；无命中时提示改换关键词或跳过，不得猜测 `selector`。新项目零跨任务历史但存在可信外部 Skill 目录时，Hub 提示单列外部 Skill 按需路由指引，不冒充历史沉淀。
+- **L2（服务端 `pull_skill` 与非阻塞过程审计）**：业务 Skill 正文仍只经服务端 `pull_skill` 下发，实时复核撤权、`expected_content_hash`、落盘 `project_knowledge_usages` 并返回 `usage_ref`。运行时在检索与拉取路径尽力写入 `#1850` 过程审计（`project_knowledge.skill_query_matched` / `skill_query_no_match` / `skill_pull_requested` / `skill_pull_denied` / `skill_pull_failed`），不记录原始 query 文本或正文、绝不伪造客户端已读或内置说明已读；审计写入失败仅记录告警，绝不阻塞业务调用。
 
 ### 来源授权（#1286，2026-11-26）
 
@@ -375,7 +383,7 @@ trial 保留可信的 `deepsonar-control` 与专用执行 Skill，不携带评�
 
 反馈引用仍须属于原 Job/Attempt 并满足原项目/版本授权；不得复制跨项目来源正文或扩大原 grant。旧批次中，这些输入计入原 manifest 上限，放不下仍保留，不能另起 work 绕过限额或停发。
 
-修订 maker 继续读取绑定上一 proposal/revision/input_digest 的评测、审查意见和失败原因。普通 Job 启动时只获得有界的冻结知识数量与按需查询指引；不把知识正文或整目录默认注入。独立 Verify/Review、报告和治理 Job 不接收该复用指引。读取、模型反馈与真实质量收益继续分开报告。
+修订 maker 继续读取绑定上一 proposal/revision/input_digest 的评测、审查意见和失败原因。普通 Job 启动时只获得有界的冻结知识数量与按需查询指引（业务 Skill 另经 `deepsonar-skill-discovery` frontmatter 暴露受检 slug 白名单，零自由文本描述）；不把知识正文或整目录默认注入。独立 Verify/Review、报告和治理 Job 对项目 Memory 保持隔离、不接收项目 Memory 复用指引，但获授权非 `trial` Job 统一适用业务 Skill 路由。读取、模型反馈与真实质量收益继续分开报告。
 
 ### 注意力成本
 
@@ -393,7 +401,7 @@ Barry 的全局 Git Skill 源通过既有 trusted + enabled 同步机制接入�
 
 - **目录范围分列**：分别返回 `project_skill_count`、`project_memory_count`、`external_source_count`、`external_module_count`、`snapshot_at` 与 `live_readable`（`true | false | "unknown"`）。项目 Skill 为 0 且外部来源非空时，`global_catalog_empty` 为 `false`。
 - **双分母与去重口径**：观察组占比（`observed_group_pulled_jobs / observed_group_jobs`，其中分子严格限定在观察组交集内，`business_skill_pulled_jobs` 为全项目有业务 Skill 拉取记录的任务总数，含观察组外记录）表示有业务 Skill 拉取记录的 Job 占比，不代表失败率或采用率；归档覆盖率（`archive_covered_jobs / total_jobs`）独立分母，缺失归档不等于未读。`business_skill_dedup_records` 按 `(job_id, attempt_id, selector, content_sha256)` 去重；无请求级审计证据时 `business_skill_request_count` 为 `null`（`unknown`），绝不等同去重记录数。
-- **分类隔离与缺失值**：`project-memory:*`（`project_memory_records`）与内置控制说明（`builtin_instruction_reads`）单独分列，不计入业务 Skill。缺反馈时 `feedback_status` 为 `"unknown"`、`adoption_label` 为「未知」，绝不计作未采用；只有授权记录且无使用或失败证据时标「证据不足」。
+- **分类隔离与缺失值**：`project-memory:*`（`project_memory_records`）与内置控制说明（`builtin_instruction_reads`）单独分列，不计入业务 Skill。缺反馈时 `feedback_status` 为 `"unknown"`、`adoption_label` 为「未知」，绝不计作未采用；只有授权记录且无使用或失败证据时标「证据不足」。#1873 起，运行时在 `search_skills` / `list_available_skills` / `pull_skill` 路径尽力写入无敏感词的过程审计（`query_matched` / `query_no_match` / `pull_requested` / `pull_denied` / `pull_failed`），供上述请求次数与无匹配/拒读/失败统计消费，绝不伪造 `skill_client_read_confirmed` 或 `builtin_instruction_reads`，且审计失败绝不阻塞业务调用。
 - **权限撤销与服务不可用**：无权或权限撤销返回 `403`，前端立即清空旧统计状态；服务不可用返回 `503`（Job 详情回退 `null`），前端明确展示「统计不可用（未知）」，绝不回填 `0`。
 
 代码入口见 [skill-observability.ts](../apps/scheduler/src/domains/project-knowledge/skill-observability.ts)、[SkillObservabilityPanel.tsx](../apps/web/src/components/knowledge/SkillObservabilityPanel.tsx) 与 [shared-types](../packages/shared-types/src/skill-observability.ts)。
