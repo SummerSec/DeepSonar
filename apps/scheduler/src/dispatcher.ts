@@ -1376,18 +1376,39 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
           msg,
         );
       } else if (!nativeStatus && !gatewaySnapshotPreflightRejected && !unauthorizedPtyRecovery && row.type !== "report" && canvasId && locator) {
+        let authStopped = false;
+        if (row.type !== "verify_finding" && locator.project_id) {
+          const { triggerIndependentVerificationAfterCreatorExit } = await import("./verify-independent-trigger.js");
+          const [meta] = await tx`SELECT followup_depth, payload_json, agent_snapshot_json FROM jobs WHERE id = ${locator.id}`;
+          const trig = await triggerIndependentVerificationAfterCreatorExit(tx as unknown as Parameters<typeof triggerIndependentVerificationAfterCreatorExit>[0], {
+            job: {
+              id: String(locator.id),
+              project_id: String(locator.project_id),
+              canvas_id: canvasId,
+              type: String(row.type),
+              priority: Number(locator.priority ?? 0),
+              followup_depth: Number(meta?.followup_depth ?? 0),
+              payload_json: meta?.payload_json,
+              agent_snapshot_json: meta?.agent_snapshot_json,
+            },
+            terminalStatus: "failed",
+          });
+          authStopped = trig.auth_stopped;
+        }
         // 授权拒绝后保留终态，等待显式处置。
-        await advanceCanvasAfterTerminalJob(
-          tx,
-          {
-            id: locator.id,
-            type: row.type,
-            canvas_id: canvasId,
-            project_id: locator.project_id,
-            priority: locator.priority ?? 0,
-          },
-          "failed",
-        );
+        if (!authStopped) {
+          await advanceCanvasAfterTerminalJob(
+            tx,
+            {
+              id: locator.id,
+              type: row.type,
+              canvas_id: canvasId,
+              project_id: locator.project_id,
+              priority: locator.priority ?? 0,
+            },
+            "failed",
+          );
+        }
       }
       return row;
     });

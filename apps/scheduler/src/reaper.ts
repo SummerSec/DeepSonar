@@ -241,8 +241,10 @@ export async function defaultConvergeTerminalJob(
     canvas_id: string | null;
     project_id: string | null;
     priority: number | null;
+    followup_depth: number | null;
     payload_json: unknown;
-  }[]>`SELECT type, error, canvas_id, project_id, priority, payload_json, id FROM jobs WHERE id = ${jobId}`;
+    agent_snapshot_json: unknown;
+  }[]>`SELECT type, error, canvas_id, project_id, priority, followup_depth, payload_json, agent_snapshot_json, id FROM jobs WHERE id = ${jobId}`;
 
   const converged = await sql.begin(async (txRaw) => {
     const tx = txRaw as unknown as typeof sql;
@@ -271,17 +273,38 @@ export async function defaultConvergeTerminalJob(
         error: (meta.error as string) ?? "reaper",
       });
     } else if (!isPlatformStop && meta?.canvas_id && meta.type !== "report") {
-      await advanceCanvasAfterTerminalJob(
-        tx,
-        {
-          id: meta.id,
-          project_id: meta.project_id,
-          canvas_id: meta.canvas_id,
-          type: meta.type,
-          priority: meta.priority ?? 0,
-        },
-        terminalStatus,
-      );
+      let authStopped = false;
+      if (meta.type !== "verify_finding" && meta.project_id) {
+        const { triggerIndependentVerificationAfterCreatorExit } = await import("./verify-independent-trigger.js");
+        const trig = await triggerIndependentVerificationAfterCreatorExit(tx as unknown as Parameters<typeof triggerIndependentVerificationAfterCreatorExit>[0], {
+          job: {
+            id: meta.id,
+            project_id: meta.project_id,
+            canvas_id: meta.canvas_id,
+            type: meta.type,
+            priority: meta.priority ?? 0,
+            followup_depth: meta.followup_depth ?? 0,
+            payload_json: meta.payload_json,
+            agent_snapshot_json: meta.agent_snapshot_json,
+          },
+          terminalStatus,
+          isPlatformStop,
+        });
+        authStopped = trig.auth_stopped;
+      }
+      if (!authStopped) {
+        await advanceCanvasAfterTerminalJob(
+          tx,
+          {
+            id: meta.id,
+            project_id: meta.project_id,
+            canvas_id: meta.canvas_id,
+            type: meta.type,
+            priority: meta.priority ?? 0,
+          },
+          terminalStatus,
+        );
+      }
     }
     if (meta?.type !== "verify_finding") {
       await recordCompletedTerminalCloseout(tx, closeoutRecord);
