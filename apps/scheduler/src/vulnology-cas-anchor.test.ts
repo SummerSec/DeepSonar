@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { PLATFORM_VERIFIER_SOURCE_ROLE, VulnologyEvidenceRequest } from "@deepsonar/shared-types";
 import {
   extractQualifiedPlatformVerifierEvidence,
   isCasBlobSourcePath,
+  mergeVulnologySources,
   splitVulnologySources,
+  validateCasBlobBindingsForProject,
   verifyCasBlobSourcesAgainstAuthoritative,
 } from "./vulnology-cas-anchor.js";
 import type { VulnologyRequest } from "./vulnology-client.js";
@@ -180,7 +185,7 @@ test("黑盒 platform_verifier Fact + cas://sha256/... + 匹配权威清单 -> p
   assert.equal(built.candidate.request?.evidence.attack_sha256, ATTACK_SHA);
   assert.equal(built.candidate.request?.evidence.control_sha256, CONTROL_SHA);
   assert.deepEqual(
-    built.candidate.request?.sources?.map((s) => s.path),
+    built.candidate.request?.sources?.map((s) => ("path" in s ? s.path : s.blob_uri)),
     [`cas://sha256/${ATTACK_SHA}`, `cas://sha256/${CONTROL_SHA}`],
   );
 
@@ -514,3 +519,225 @@ test("resolveAuthoritativeVulnologyDigests 追加严格限定 platform_verifier 
   assert.match(queries[1]!, /jsonb_typeof\(.*observed_content_digests'\) = 'object'/);
   assert.deepEqual(digests, [LOCAL_SHA, ATTACK_SHA]);
 });
+
+test("#1865 cas_blob 隔离：跨项目、未授权/已撤销摘要、非法 URI/暂存后缀与符号链接均在 IPC 前拒绝且不泄漏存在性", async () => {
+  const otherProjectId = "00000000-0000-4000-8000-000000000999";
+  const assetId = "00000000-0000-4000-8000-000000000222";
+  const trafficSameProjectUri = `traffic-evidence/${PROJECT_ID}/${assetId}/${ATTACK_SHA.slice(0, 2)}/${ATTACK_SHA}`;
+  const trafficOtherProjectUri = `traffic-evidence/${otherProjectId}/${assetId}/${ATTACK_SHA.slice(0, 2)}/${ATTACK_SHA}`;
+  const sharedAssetUri = `shared-assets/sha256/${CONTROL_SHA.slice(0, 2)}/${CONTROL_SHA}`;
+
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "ds-cas-isolation-"));
+  const blobDir = path.join(tmpRoot, "blobs");
+  const outsideDir = path.join(tmpRoot, "outside");
+  try {
+    mkdirSync(path.dirname(path.join(blobDir, sharedAssetUri)), { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    const outsideFile = path.join(outsideDir, "secret.bin");
+    writeFileSync(outsideFile, "secret");
+    symlinkSync(outsideFile, path.join(blobDir, sharedAssetUri));
+
+    // splitVulnologySources 与 mergeVulnologySources 兼容 cas_blob（无 .path）
+    const split = splitVulnologySources([
+      { path: "src/app.ts", sha256: LOCAL_SHA },
+      { path: `cas://sha256/${ATTACK_SHA}`, sha256: ATTACK_SHA },
+      { kind: "cas_blob", blob_uri: trafficSameProjectUri, sha256: ATTACK_SHA },
+    ]);
+    assert.equal(split.localSources.length, 1);
+    assert.equal(split.casSources.length, 1);
+    assert.equal(split.casBlobSources.length, 1);
+    const merged = mergeVulnologySources(split.casBlobSources, split.casBlobSources);
+    assert.equal(merged?.length, 1);
+
+    const makeCasBlobRow = (sources: Array<Record<string, unknown>>) => ({
+      node_id: FACT_ID,
+      finding_id: FINDING_ID,
+      job_id: VERIFIER_JOB_ID,
+      job_type: "review",
+      job_status: "succeeded",
+      source_job_id: VERIFIER_JOB_ID,
+      outcome: "supports",
+      subject_revision: REV,
+      vulnology: {
+        rule: "platform.oracle",
+        sources,
+        evidence: { in_scope: true },
+      },
+    });
+
+    const cases: Array<{
+      name: string;
+      projectId: string | null;
+      sources: Array<Record<string, unknown>>;
+      authoritative: string[];
+      expectedGate: string;
+    }> = [
+      {
+        name: "跨项目 traffic-evidence 拒绝",
+        projectId: PROJECT_ID,
+        sources: [{ kind: "cas_blob", blob_uri: trafficOtherProjectUri, sha256: ATTACK_SHA }],
+        authoritative: [ATTACK_SHA],
+        expectedGate: "SourceBinding.verification_failed",
+      },
+      {
+        name: "缺少 projectId 访问 traffic-evidence 拒绝",
+        projectId: null,
+        sources: [{ kind: "cas_blob", blob_uri: trafficSameProjectUri, sha256: ATTACK_SHA }],
+        authoritative: [ATTACK_SHA],
+        expectedGate: "SourceBinding.verification_failed",
+      },
+      {
+        name: "未授权或已撤销摘要（不在权威清单）拒绝",
+        projectId: PROJECT_ID,
+        sources: [{ kind: "cas_blob", blob_uri: trafficSameProjectUri, sha256: ATTACK_SHA }],
+        authoritative: [CONTROL_SHA],
+        expectedGate: "Vulnology.unfrozen_source_digest",
+      },
+      {
+        name: "blobDir 下符号链接拒绝",
+        projectId: PROJECT_ID,
+        sources: [{ kind: "cas_blob", blob_uri: sharedAssetUri, sha256: CONTROL_SHA }],
+        authoritative: [CONTROL_SHA],
+        expectedGate: "SourceBinding.verification_failed",
+      },
+    ];
+
+    // 纵深防御：即使绕过 Zod schema，内核 validateCasBlobBindingsForProject 也必须拒绝路径穿越、反斜杠与暂存后缀
+    for (const badUri of [
+      `shared-assets/sha256/../${ATTACK_SHA}`,
+      `shared-assets\\sha256\\${ATTACK_SHA.slice(0, 2)}\\${ATTACK_SHA}`,
+      `${trafficSameProjectUri}.${ASSET_UUID_STAGING}`,
+    ]) {
+      const rejected = validateCasBlobBindingsForProject(
+        [{ kind: "cas_blob", blob_uri: badUri, sha256: ATTACK_SHA }],
+        { projectId: PROJECT_ID, authoritativeDigests: new Set([ATTACK_SHA]), blobDir },
+      );
+      assert.equal(rejected.status, "security_rejected", badUri);
+      assert.equal(rejected.failed_gate, "SourceBinding.verification_failed", badUri);
+    }
+
+    // 经由 evaluateVulnologyGate（关闭 autoRequest 避免回退到无来源推导）时，非法 URI 被 schema 拒收且 0 次 IPC
+    for (const badUri of [
+      `shared-assets/sha256/../${ATTACK_SHA}`,
+      `${trafficSameProjectUri}.${ASSET_UUID_STAGING}`,
+    ]) {
+      let badIpcCalls = 0;
+      const audit = await evaluateVulnologyGate(
+        { id: FINDING_ID, job_id: ORIGIN_JOB_ID },
+        [makeCasBlobRow([{ kind: "cas_blob", blob_uri: badUri, sha256: ATTACK_SHA }])],
+        {
+          enabled: true,
+          autoRequest: false,
+          enforce: true,
+          projectId: PROJECT_ID,
+          blobDir,
+          subjectRevision: REV,
+          originJobId: ORIGIN_JOB_ID,
+          authoritativeFrozenDigests: [ATTACK_SHA],
+          client: {
+            async verify() {
+              badIpcCalls += 1;
+              return {
+                verdict: "proved",
+                rule: "platform.oracle",
+                lifted_parents: [],
+                failed_gates: [],
+                axioms: ["propext"],
+                verified_sources: [],
+                elapsed_ms: 0.1,
+              };
+            },
+          },
+        },
+      );
+      assert.equal(badIpcCalls, 0, `${badUri}: 不得进入 IPC`);
+      assert.equal(audit.formal_verified, false, badUri);
+      assert.equal(audit.status, "skipped_no_request", badUri);
+    }
+
+    for (const c of cases) {
+      let ipcCalls = 0;
+      const audit = await evaluateVulnologyGate(
+        { id: FINDING_ID, job_id: ORIGIN_JOB_ID },
+        [makeCasBlobRow(c.sources)],
+        {
+          enabled: true,
+          enforce: true,
+          projectId: c.projectId,
+          blobDir,
+          subjectRevision: REV,
+          originJobId: ORIGIN_JOB_ID,
+          authoritativeFrozenDigests: c.authoritative,
+          client: {
+            async verify() {
+              ipcCalls += 1;
+              return {
+                verdict: "proved",
+                rule: "platform.oracle",
+                lifted_parents: [],
+                failed_gates: [],
+                axioms: ["propext"],
+                verified_sources: [],
+                elapsed_ms: 0.1,
+              };
+            },
+          },
+        },
+      );
+      assert.equal(ipcCalls, 0, `${c.name}: 必须在 IPC 前拦截`);
+      assert.equal(audit.status, "rejected", c.name);
+      assert.equal(audit.formal_verified, false, c.name);
+      assert.equal(audit.blocking, true, c.name);
+      assert.ok(audit.failed_gates.includes(c.expectedGate), `${c.name}: 期望 gate=${c.expectedGate}, 实际=${audit.failed_gates.join(",")}`);
+      // 不泄漏跨项目/外部路径或具体存在性
+      assert.doesNotMatch(audit.error ?? "", new RegExp(otherProjectId));
+      assert.doesNotMatch(audit.error ?? "", /ENOENT|exists|secret\.bin/i);
+    }
+
+    // 缺少权威清单时：剥离 cas_blob（不向 Lean 4 透传磁盘路径），并诚实落 deduction_only
+    let seenEmptyAuthReq: VulnologyRequest | null = null;
+    const emptyAuthAudit = await evaluateVulnologyGate(
+      { id: FINDING_ID, job_id: ORIGIN_JOB_ID },
+      [makeCasBlobRow([{ kind: "cas_blob", blob_uri: trafficSameProjectUri, sha256: ATTACK_SHA }])],
+      {
+        enabled: true,
+        enforce: true,
+        projectId: PROJECT_ID,
+        blobDir,
+        subjectRevision: REV,
+        originJobId: ORIGIN_JOB_ID,
+        authoritativeFrozenDigests: [],
+        client: {
+          async verify(req) {
+            seenEmptyAuthReq = req;
+            return {
+              verdict: "proved",
+              rule: "platform.oracle",
+              lifted_parents: [],
+              failed_gates: [],
+              axioms: ["propext"],
+              verified_sources: [],
+              elapsed_ms: 0.2,
+            };
+          },
+        },
+      },
+    );
+    assert.ok(seenEmptyAuthReq);
+    assert.equal("sources" in (seenEmptyAuthReq as Record<string, unknown>), false);
+    assert.equal(emptyAuthAudit.status, "deduction_only");
+    assert.equal(emptyAuthAudit.formal_verified, false);
+    assert.ok(emptyAuthAudit.failed_gates.includes("Vulnology.authoritative_anchor_unavailable"));
+
+    // 独立直接测试 validateCasBlobBindingsForProject 正常同项目命中
+    const ok = validateCasBlobBindingsForProject(
+      [{ kind: "cas_blob", blob_uri: trafficSameProjectUri, sha256: ATTACK_SHA }],
+      { projectId: PROJECT_ID, authoritativeDigests: new Set([ATTACK_SHA]), blobDir },
+    );
+    assert.equal(ok.status, "anchored");
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+const ASSET_UUID_STAGING = "00000000-0000-4000-8000-000000000333";

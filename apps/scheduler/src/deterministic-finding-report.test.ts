@@ -156,6 +156,30 @@ test("A-V1: deterministic finding_report renders full Markdown with verbatim qua
   assert.equal(polished.usedDefault, null);
   assert.equal(polished.numeric.ok, true);
   assert.ok(polished.markdown.includes("数量口径：2 requests"));
+  assert.doesNotMatch(polished.markdown, /证据完整性声明|shared_asset_evidence_incomplete/);
+
+  // #1854：即使非 task_outcome / 非 deterministic（usedDefault === null），必需共享资产缺失也必须强制披露
+  const withOmittedCount = finalizeFindingReportMarkdown(
+    { ...input, shared_asset_sources_required_omitted: 2 },
+    llmText,
+  );
+  assert.equal(withOmittedCount.usedDefault, null);
+  assert.match(withOmittedCount.markdown, /## 证据完整性声明/);
+  assert.match(withOmittedCount.markdown, /2 份必需共享资产未纳入冻结来源/);
+  assert.match(withOmittedCount.markdown, /shared_asset_evidence_incomplete=true/);
+
+  const withIncompleteFlag = finalizeFindingReportMarkdown(
+    { ...input, shared_asset_sources_required_omitted: 0, shared_asset_evidence_incomplete: true },
+    llmText,
+  );
+  assert.equal(withIncompleteFlag.usedDefault, null);
+  assert.match(withIncompleteFlag.markdown, /至少 1 份必需共享资产未纳入冻结来源/);
+
+  const withZeroOmitted = finalizeFindingReportMarkdown(
+    { ...input, shared_asset_sources_required_omitted: 0, shared_asset_evidence_incomplete: false },
+    llmText,
+  );
+  assert.doesNotMatch(withZeroOmitted.markdown, /证据完整性声明|shared_asset_evidence_incomplete/);
 });
 
 test("A-T3: compactTaskReportInputForFreeze removes 2x duplicate findings and hydrateTaskReportInput restores losslessly", () => {

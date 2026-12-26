@@ -6,6 +6,10 @@ import {
   RELATION_IDLE_REFRESH_SECONDS,
   RELATION_PROJECT_SCAN_SIZE,
   RELATION_PRUNE_BATCH_LIMIT,
+  buildNormalizedFindingClusterSignature,
+  normalizeComponentPathClusterKey,
+  normalizeEndpointClusterKey,
+  normalizeWeaknessClassKey,
   processStrongRelationBatch,
   pruneInactiveRelationBatch,
   scanRelationProjects,
@@ -286,4 +290,42 @@ test("pruneInactiveRelationBatch 严格遵守 500 行上限且绝不触碰当前
     const relDelete = queries.find((q) => q.text.startsWith("DELETE FROM project_finding_relations"))!;
     assert.deepEqual(relDelete.values, [projectId, currentGen, null, 500]);
   }
+});
+
+test("领域无关聚类归一化特征函数：端点占位符、组件路径与缺陷类别稳定收敛", () => {
+  assert.equal(
+    normalizeEndpointClusterKey("HTTPS://Example.Test/api/v1/users/12345/orders/00000000-0000-4000-8000-000000000001?foo=1#bar"),
+    "https://example.test/api/v1/users/:num/orders/:id",
+  );
+  assert.equal(
+    normalizeEndpointClusterKey("/items/0123456789abcdef0123456789abcdef/detail/"),
+    "/items/:hash/detail",
+  );
+  assert.equal(normalizeEndpointClusterKey("   "), null);
+
+  assert.equal(normalizeComponentPathClusterKey(".\\apps\\api\\src\\auth.ts:88:12"), "apps/api/src/auth.ts");
+  assert.equal(normalizeComponentPathClusterKey("src//parser/frame.c:42"), "src/parser/frame.c");
+  assert.equal(normalizeComponentPathClusterKey(""), null);
+
+  assert.equal(normalizeWeaknessClassKey("CWE-089"), "cwe-89");
+  assert.equal(normalizeWeaknessClassKey("cwe 89"), "cwe-89");
+  assert.equal(normalizeWeaknessClassKey("A01:2021 Broken Access"), "a01:2021-broken-access");
+
+  const sigA = buildNormalizedFindingClusterSignature({
+    endpoint: "/api/orders/1001/receipt",
+    location: "./services/order.go:54",
+    weakness: "CWE-0639",
+    rootCause: "missing  owner check",
+  });
+  const sigB = buildNormalizedFindingClusterSignature({
+    endpoint: "/api/orders/9999/receipt?debug=1",
+    location: "services\\order.go:99:3",
+    weakness: "cwe 639",
+    rootCause: "Missing Owner Check",
+  });
+  assert.ok(sigA.signature?.startsWith("sha256:"));
+  assert.equal(sigA.signature, sigB.signature);
+
+  const empty = buildNormalizedFindingClusterSignature({});
+  assert.equal(empty.signature, null);
 });

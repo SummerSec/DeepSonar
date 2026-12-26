@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { access, mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -253,6 +253,52 @@ test("Pi shell output spill 落盘前脱敏敏感凭据、收紧权限并在会�
   }
   assert.match(writtenText, /\[REDACTED\]/);
   assert.match(returned, /已脱敏并截断/);
+});
+
+test("Pi shell output spill 真实临时目录写入脱敏、POSIX 0o700/0o600 权限与删除后零残留", async () => {
+  const mod = await loadSpillModule();
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "deepsonar-spill-real-fs-"));
+  const spillDir = path.join(tmpRoot, "spill");
+  const env = { DEEPSONAR_TEST_TOKEN: "synth-real-fs-secret-11111" };
+  try {
+    const onToolResult = registerToolResultHandler(mod, env, {
+      spillDir,
+      nowFn: () => 1700000000123,
+    });
+    const secretBearer = "synth-real-bearer-22222";
+    const secretApiKey = "synth_real_api_key_33333";
+    const raw = [
+      `Authorization: Bearer ${secretBearer}`,
+      `api_key=${secretApiKey}`,
+      `env_leak=${env.DEEPSONAR_TEST_TOKEN}`,
+      "data-line-".repeat(2500),
+    ].join("\n");
+
+    const result = onToolResult({ toolName: "bash", content: [{ type: "text", text: raw }] });
+    assert.ok(result && Array.isArray(result.content));
+    const spillFile = path.join(spillDir, "shell-1-1700000000123.log");
+    const diskText = await readFile(spillFile, "utf8");
+    const returned = result.content[0].text as string;
+
+    for (const secret of [secretBearer, secretApiKey, env.DEEPSONAR_TEST_TOKEN]) {
+      assert.equal(diskText.includes(secret), false, `磁盘文件不得包含明文凭据 ${secret}`);
+      assert.equal(returned.includes(secret), false, `返回文本不得包含明文凭据 ${secret}`);
+    }
+    assert.match(diskText, /\[REDACTED\]/);
+
+    if (process.platform !== "win32") {
+      const dirStat = await stat(spillDir);
+      const fileStat = await stat(spillFile);
+      assert.equal(dirStat.mode & 0o777, 0o700, "spill 目录必须为 POSIX 0o700");
+      assert.equal(fileStat.mode & 0o777, 0o600, "spill 文件必须为 POSIX 0o600");
+    }
+
+    await rm(spillDir, { recursive: true, force: true });
+    await assert.rejects(() => access(spillFile));
+    await assert.rejects(() => access(spillDir));
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true });
+  }
 });
 
 test("runRealAgent 在非只读 Pi 会话上传并挂载 deepsonar-shell-output-spill 扩展", async () => {

@@ -6,6 +6,7 @@ import {
   type DashboardSignalTab,
   type DashboardWindowSummary,
 } from "../../dashboard-overview";
+import { resolveVulnologyInterceptSummary } from "./dashboard-finding-slice";
 
 export type DashboardKpiSelection = DashboardSignalTab | "failed_jobs";
 
@@ -60,12 +61,14 @@ export function DashboardKpiGrid({
   const critTicks = hr.criticalCount > 0
     ? Math.min(hrTicksFill, Math.max(2, Math.round((hr.criticalCount / Math.max(1, hr.count)) * hrTicksFill)))
     : 0;
+  const vulnologySummary = resolveVulnologyInterceptSummary(ops);
   const hrTooltip = [
     `严重 ${hr.criticalCount} · 高危 ${hr.highCount}`,
     `已确认 ${metrics.confirmedFindingCount}/${overview.totals.findings}`,
     ops?.findings.coverage
       ? `覆盖 ${ops.findings.coverage.projects_with_findings}/${ops.findings.coverage.projects} 项目`
       : null,
+    vulnologySummary ? vulnologySummary.tooltip : null,
     hr.windowPartial ? `当前仅统计近 ${metrics.findingsLoaded} 条发现` : null,
   ].filter(Boolean).join(" · ");
 
@@ -145,7 +148,11 @@ export function DashboardKpiGrid({
           />
           <div className="ds-sb-kpi-foot">
             <span>严重 {hr.criticalCount} · 高危 {hr.highCount}</span>
-            <b>已确认 {metrics.confirmedFindingCount}</b>
+            <b>
+              {vulnologySummary && (vulnologySummary.blocking > 0 || vulnologySummary.would_block > 0)
+                ? `已确认 ${metrics.confirmedFindingCount} · ${vulnologySummary.badgeText}`
+                : `已确认 ${metrics.confirmedFindingCount}`}
+            </b>
           </div>
         </div>
       </button>

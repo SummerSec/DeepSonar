@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { TransactionSql } from "postgres";
 import { sql } from "../../db.js";
 import { maintenanceIdentityMatches } from "../../platform-maintenance.js";
@@ -276,4 +277,94 @@ export async function pruneInactiveRelationBatch(
       LIMIT ${remaining}
     ) RETURNING finding_id`;
   return relations.length + sources.length;
+}
+
+const CLUSTER_UUID_SEG_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+const CLUSTER_HEX_HASH_SEG_RE = /^[0-9a-f]{16,}$/iu;
+const CLUSTER_NUMERIC_SEG_RE = /^\d+$/u;
+const CLUSTER_CWE_RE = /^cwe[\s_:-]*0*(\d+)$/iu;
+
+/**
+ * 领域无关的端点/URI 聚类归一化键：移除查询与锚点，将 UUID、纯数字与长哈希段替换为稳定占位符。
+ * 仅用于辅助去重/聚类特征，不替代平台权威身份（`STRONG_IDENTITY_FIELDS`）。
+ */
+export function normalizeEndpointClusterKey(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.normalize("NFKC").trim();
+  if (!trimmed) return null;
+  const withoutQuery = trimmed.split(/[?#]/u, 1)[0]?.trim() ?? "";
+  if (!withoutQuery) return null;
+  let prefix = "";
+  let pathPart = withoutQuery;
+  const absMatch = /^([a-z][a-z0-9+.-]*:\/\/[^/]+)(\/.*)?$/iu.exec(withoutQuery);
+  if (absMatch) {
+    prefix = absMatch[1]!.toLowerCase();
+    pathPart = absMatch[2] ?? "/";
+  }
+  const normalizedSegments = pathPart
+    .replace(/\\+/g, "/")
+    .split("/")
+    .filter((seg) => seg.length > 0 && seg !== ".")
+    .map((seg) => {
+      if (CLUSTER_UUID_SEG_RE.test(seg)) return ":id";
+      if (CLUSTER_NUMERIC_SEG_RE.test(seg)) return ":num";
+      if (CLUSTER_HEX_HASH_SEG_RE.test(seg)) return ":hash";
+      return seg.toLowerCase();
+    });
+  const normalizedPath = normalizedSegments.length > 0 ? `/${normalizedSegments.join("/")}` : "/";
+  return `${prefix}${normalizedPath}`;
+}
+
+/**
+ * 领域无关的组件/文件路径聚类归一化键：统一分隔符、去除前导 `./` 与尾部 `:line[:col]`。
+ */
+export function normalizeComponentPathClusterKey(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  let cleaned = raw.normalize("NFKC").trim().replace(/\\+/g, "/");
+  if (!cleaned) return null;
+  cleaned = cleaned.replace(/:\d+(?::\d+)?$/u, "").replace(/^(?:\.\/)+/u, "").replace(/\/{2,}/g, "/");
+  cleaned = cleaned.replace(/^\/+/u, "").replace(/\/+$/u, "");
+  return cleaned ? cleaned.toLowerCase() : null;
+}
+
+/**
+ * 领域无关的缺陷类别/CWE 聚类归一化键（例如 `CWE-089` / `cwe 89` -> `cwe-89`）。
+ */
+export function normalizeWeaknessClassKey(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.normalize("NFKC").trim();
+  if (!trimmed) return null;
+  const cweMatch = CLUSTER_CWE_RE.exec(trimmed);
+  if (cweMatch) return `cwe-${cweMatch[1]}`;
+  return trimmed.toLowerCase().replace(/\s+/g, "-");
+}
+
+export interface NormalizedFindingClusterSignature {
+  endpoint_key: string | null;
+  component_key: string | null;
+  weakness_key: string | null;
+  root_cause_key: string | null;
+  signature: string | null;
+}
+
+/** 构建用于候选聚类的归一化特征签名；所有键均为空时返回 `signature: null`。 */
+export function buildNormalizedFindingClusterSignature(input: {
+  endpoint?: string | null;
+  location?: string | null;
+  weakness?: string | null;
+  rootCause?: string | null;
+}): NormalizedFindingClusterSignature {
+  const endpoint_key = normalizeEndpointClusterKey(input.endpoint);
+  const component_key = normalizeComponentPathClusterKey(input.location);
+  const weakness_key = normalizeWeaknessClassKey(input.weakness);
+  const root_cause_key =
+    typeof input.rootCause === "string" && input.rootCause.normalize("NFKC").trim()
+      ? input.rootCause.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ")
+      : null;
+  if (!endpoint_key && !component_key && !weakness_key && !root_cause_key) {
+    return { endpoint_key, component_key, weakness_key, root_cause_key, signature: null };
+  }
+  const canonical = JSON.stringify([endpoint_key, component_key, weakness_key, root_cause_key]);
+  const signature = `sha256:${createHash("sha256").update(canonical, "utf8").digest("hex")}`;
+  return { endpoint_key, component_key, weakness_key, root_cause_key, signature };
 }

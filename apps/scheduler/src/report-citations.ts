@@ -23,6 +23,27 @@ export interface FreezeReportSourcesOptions {
 }
 
 /**
+ * #1854：渲染必需共享资产缺失时的强制披露提示，插入报告可信区顶部。
+ */
+export function renderRequiredSharedAssetsIncompleteBanner(input: {
+  shared_asset_sources_required_omitted?: number;
+  shared_asset_evidence_incomplete?: boolean;
+}): string {
+  const rawOmitted = input.shared_asset_sources_required_omitted;
+  const omittedCount =
+    typeof rawOmitted === "number" && Number.isFinite(rawOmitted) && rawOmitted > 0
+      ? Math.trunc(rawOmitted)
+      : 0;
+  if (omittedCount === 0 && input.shared_asset_evidence_incomplete !== true) return "";
+  const countText = omittedCount > 0 ? `${omittedCount} 份` : "至少 1 份";
+  return [
+    "## 证据完整性声明",
+    "",
+    `> **必需材料缺失**：本报告生成时有 ${countText}必需共享资产未纳入冻结来源（\`shared_asset_evidence_incomplete=true\`）。当前报告依据不完整，仅供受限参考，请核对原始冻结材料后再作正式处置。`,
+  ].join("\n");
+}
+
+/**
  * 先保留报告原有业务输入，再按 ADR-0033 §6.1 分层装入冻结共享资产来源：
  * - Tier 1（必需来源：`scope === "finding"` 或明确 `requiredVersionIds`）优先装入，
  *   不受交付文件数/字节上限静默裁剪（超限时留待准备阶段 fail closed）。

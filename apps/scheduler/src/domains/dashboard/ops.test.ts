@@ -126,3 +126,27 @@ test("unlimited global quota has no utilization denominator", () => {
   assert.equal(result.jobs.concurrency.global_cap, null);
   assert.equal(result.jobs.concurrency.utilization, null);
 });
+
+test("vulnology summary passes through read-only counts without altering finding totals", () => {
+  const result = ops({
+    vulnology: {
+      total: 5,
+      proved: 2,
+      rejected: 1,
+      deduction_only: 1,
+      unavailable: 1,
+      would_block: 2,
+      blocking: 1,
+    },
+  });
+  assert.equal(result.totals.findings, 2);
+  assert.deepEqual(result.findings.vulnology, {
+    total: 5,
+    proved: 2,
+    rejected: 1,
+    deduction_only: 1,
+    unavailable: 1,
+    would_block: 2,
+    blocking: 1,
+  });
+});

@@ -7,7 +7,9 @@
  *   派生的结构化观测证据与 `cas://sha256/<hex>` 来源绑定；未通过校验的自报
  *   `deterministic_verification` 一律拒收。
  */
-import { PLATFORM_VERIFIER_SOURCE_ROLE } from "@deepsonar/shared-types";
+import { lstatSync } from "node:fs";
+import path from "node:path";
+import { PLATFORM_VERIFIER_SOURCE_ROLE, parseManagedCasBlobUri } from "@deepsonar/shared-types";
 import { isQualifiedPlatformVerifierFact } from "./deterministic-poc-verifier.js";
 import type { VulnologySourceBinding, VulnologyVerifiedSource } from "./vulnology-client.js";
 
@@ -17,6 +19,16 @@ const CAS_SHA256_PATH_RE = /^cas:\/\/sha256\/([0-9a-f]{64})(?:\/.*)?$/iu;
 const CAS_BLOB_EMBEDDED_SHA_RE = /^cas-blob:\/\/(?:sha256\/)?([0-9a-f]{64})(?:\/.*)?$/iu;
 const PATH_TRAVERSAL_RE = /(?:^|\/)\.\.(?:\/|$)/u;
 const MAX_SOURCES = 32;
+
+export type VulnologyCasBlobBinding = Extract<VulnologySourceBinding, { kind: "cas_blob" }>;
+export type VulnologyWorkspaceBinding = Extract<VulnologySourceBinding, { path: string }>;
+
+/** 判断来源条目是否为 #1865 结构化 `cas_blob` 绑定。 */
+export function isStructuredCasBlobSource(
+  src: VulnologySourceBinding,
+): src is VulnologyCasBlobBinding {
+  return src.kind === "cas_blob" && "blob_uri" in src;
+}
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -39,24 +51,175 @@ export function isCasBlobSourcePath(value: unknown): boolean {
   return Boolean(trimmed) && CAS_SCHEME_RE.test(trimmed);
 }
 
-/** 将 `vulnology.sources` 拆分为本地工作区文件来源与 CAS Blob 来源。 */
+/** 将 `vulnology.sources` 拆分为本地工作区文件来源、旧式 `cas://` 来源与结构化 `cas_blob` 来源。 */
 export function splitVulnologySources(
   sources: readonly VulnologySourceBinding[] | undefined,
 ): {
-  localSources: VulnologySourceBinding[];
+  localSources: VulnologyWorkspaceBinding[];
   casSources: VulnologySourceBinding[];
+  casBlobSources: VulnologyCasBlobBinding[];
 } {
-  const localSources: VulnologySourceBinding[] = [];
+  const localSources: VulnologyWorkspaceBinding[] = [];
   const casSources: VulnologySourceBinding[] = [];
-  if (!Array.isArray(sources)) return { localSources, casSources };
+  const casBlobSources: VulnologyCasBlobBinding[] = [];
+  if (!Array.isArray(sources)) return { localSources, casSources, casBlobSources };
   for (const src of sources) {
-    if (isCasBlobSourcePath(src.path)) {
+    if (isStructuredCasBlobSource(src)) {
+      casBlobSources.push(src);
+    } else if (isCasBlobSourcePath(src.path)) {
       casSources.push(src);
     } else {
       localSources.push(src);
     }
   }
-  return { localSources, casSources };
+  return { localSources, casSources, casBlobSources };
+}
+
+export type CasBlobPrecheckStatus =
+  | "none"
+  | "security_rejected"
+  | "digest_mismatch"
+  | "authoritative_unavailable"
+  | "anchored";
+
+export type CasBlobPrecheckResult = {
+  status: CasBlobPrecheckStatus;
+  failed_gate: string | null;
+  reason: string | null;
+  unmatched_digests: string[];
+};
+
+function hasSymlinkSegmentUnderBase(blobDir: string, relativeUri: string): boolean {
+  const trimmedBase = blobDir.trim();
+  if (!trimmedBase) return false;
+  const baseAbs = path.resolve(trimmedBase);
+  const segments = relativeUri.split("/").filter(Boolean);
+  if (segments.length === 0) return true;
+  const targetAbs = path.resolve(baseAbs, ...segments);
+  const prefix = baseAbs.endsWith(path.sep) ? baseAbs : `${baseAbs}${path.sep}`;
+  if (!targetAbs.startsWith(prefix)) return true;
+  let current = baseAbs;
+  for (const seg of segments) {
+    current = path.join(current, seg);
+    try {
+      if (lstatSync(current).isSymbolicLink()) return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") return false;
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 在调用外部 Lean 4 IPC 之前，对结构化 `cas_blob` 绑定执行内核级前置隔离校验（#1865）：
+ * - URI 必须严格通过 `parseManagedCasBlobUri` 且内嵌摘要与 `sha256` 一致；
+ * - 字节切片须满足 `end_byte >= start_byte` 且附带合法 64 位 `slice_sha256`；
+ * - `traffic-evidence/<projectId>/...` 必须与当前任务 `projectId` 严格一致（缺失或不匹配直接拒收，不泄漏跨项目对象是否存在）；
+ * - 若配置了 `blobDir`，逐段 `lstatSync` 拒绝任何符号链接与目录越界；
+ * - 权威摘要清单为空返回 `authoritative_unavailable`（由调用方剥离 `cas_blob`，不向 Lean 4 暴露未核验磁盘路径）；
+ * - 权威摘要清单非空时，任一摘要不在清单内（含已撤销资产）即在 IPC 前返回 `digest_mismatch` 拒绝。
+ */
+export function validateCasBlobBindingsForProject(
+  casBlobSources: readonly VulnologyCasBlobBinding[],
+  opts: {
+    projectId?: string | null;
+    authoritativeDigests: ReadonlySet<string>;
+    blobDir?: string | null;
+  },
+): CasBlobPrecheckResult {
+  if (!Array.isArray(casBlobSources) || casBlobSources.length === 0) {
+    return { status: "none", failed_gate: null, reason: null, unmatched_digests: [] };
+  }
+
+  const normalizedProjectId = nonEmptyText(opts.projectId).toLowerCase();
+  const blobDir = typeof opts.blobDir === "string" ? opts.blobDir.trim() : "";
+  const validatedDigests: string[] = [];
+
+  for (const src of casBlobSources) {
+    const uri = typeof src.blob_uri === "string" ? src.blob_uri : "";
+    const embedded = parseManagedCasBlobUri(uri);
+    if (!embedded) {
+      return {
+        status: "security_rejected",
+        failed_gate: "SourceBinding.verification_failed",
+        reason: "CAS Blob 引用未通过受管 URI 与隔离校验",
+        unmatched_digests: [],
+      };
+    }
+
+    const declaredSha = normalizeHexSha256(src.sha256);
+    if (!declaredSha || declaredSha !== embedded) {
+      return {
+        status: "digest_mismatch",
+        failed_gate: "Vulnology.unfrozen_source_digest",
+        reason: "CAS Blob 摘要与受管 URI 或平台权威冻结清单不一致",
+        unmatched_digests: declaredSha ? [declaredSha] : [],
+      };
+    }
+
+    const hasSlice = src.start_byte !== undefined || src.end_byte !== undefined;
+    if (hasSlice) {
+      const startOk = typeof src.start_byte === "number" && Number.isInteger(src.start_byte) && src.start_byte >= 0;
+      const endOk =
+        src.end_byte === undefined ||
+        (typeof src.end_byte === "number" && Number.isInteger(src.end_byte) && src.end_byte >= (startOk ? src.start_byte! : 0));
+      const sliceOk = normalizeHexSha256(src.slice_sha256) !== null;
+      if (!startOk || !endOk || !sliceOk) {
+        return {
+          status: "security_rejected",
+          failed_gate: "SourceBinding.verification_failed",
+          reason: "CAS Blob 引用未通过受管 URI 与隔离校验",
+          unmatched_digests: [],
+        };
+      }
+    }
+
+    if (uri.startsWith("traffic-evidence/")) {
+      const uriProjectId = uri.split("/")[1]?.toLowerCase() ?? "";
+      if (!normalizedProjectId || normalizedProjectId !== uriProjectId) {
+        return {
+          status: "security_rejected",
+          failed_gate: "SourceBinding.verification_failed",
+          reason: "CAS Blob 引用未通过受管 URI 与隔离校验",
+          unmatched_digests: [],
+        };
+      }
+    }
+
+    if (blobDir && hasSymlinkSegmentUnderBase(blobDir, uri)) {
+      return {
+        status: "security_rejected",
+        failed_gate: "SourceBinding.verification_failed",
+        reason: "CAS Blob 引用未通过受管 URI 与隔离校验",
+        unmatched_digests: [],
+      };
+    }
+
+    validatedDigests.push(declaredSha);
+  }
+
+  if (opts.authoritativeDigests.size === 0) {
+    return {
+      status: "authoritative_unavailable",
+      failed_gate: "Vulnology.authoritative_anchor_unavailable",
+      reason: "缺少平台权威冻结附件清单，不向外部内核透传未核验 CAS Blob",
+      unmatched_digests: [],
+    };
+  }
+
+  const unmatched = validatedDigests.filter((sha) => !opts.authoritativeDigests.has(sha));
+  if (unmatched.length > 0) {
+    return {
+      status: "digest_mismatch",
+      failed_gate: "Vulnology.unfrozen_source_digest",
+      reason: "CAS Blob 摘要不在当前项目与 Finding 的有效权威冻结清单中",
+      unmatched_digests: Array.from(new Set(unmatched)),
+    };
+  }
+
+  return { status: "anchored", failed_gate: null, reason: null, unmatched_digests: [] };
 }
 
 export type CasBlobAnchorStatus =
@@ -118,13 +281,16 @@ export function verifyCasBlobSourcesAgainstAuthoritative(
   const invalidDigests: string[] = [];
 
   for (const src of casSources) {
+    const rawRef = isStructuredCasBlobSource(src) ? src.blob_uri : src.path;
     const sha256 = normalizeHexSha256(src.sha256);
     if (!sha256) {
-      invalidDigests.push(String(src.sha256 ?? "").trim() || src.path);
+      invalidDigests.push(String(src.sha256 ?? "").trim() || rawRef);
       normalizedEntries.push({ src, sha256: "", pathValid: false });
       continue;
     }
-    const pathValid = validateCasPathSelfConsistency(src.path, sha256);
+    const pathValid = isStructuredCasBlobSource(src)
+      ? parseManagedCasBlobUri(src.blob_uri) === sha256
+      : validateCasPathSelfConsistency(src.path, sha256);
     if (!pathValid) {
       invalidDigests.push(sha256);
     }
@@ -166,12 +332,17 @@ export function verifyCasBlobSourcesAgainstAuthoritative(
       entry.src.end_byte >= startByte
         ? entry.src.end_byte
         : startByte;
+    const verifiedRef = isStructuredCasBlobSource(entry.src) ? entry.src.blob_uri : entry.src.path;
     verifiedSources.push({
-      path: entry.src.path,
+      ...(isStructuredCasBlobSource(entry.src) ? { kind: "cas_blob" as const } : {}),
+      path: verifiedRef,
       sha256: entry.sha256,
       start_byte: startByte,
       end_byte: endByte,
       byte_count: Math.max(0, endByte - startByte),
+      ...(isStructuredCasBlobSource(entry.src) && entry.src.slice_sha256
+        ? { slice_sha256: entry.src.slice_sha256.toLowerCase() }
+        : {}),
     });
   }
 
@@ -340,7 +511,13 @@ export function extractQualifiedPlatformVerifierEvidence(
   };
 }
 
-/** 合并本地来源与 CAS Blob 来源并按 `(path, sha256)` 去重，受 32 条上限约束。 */
+function sourceBindingKey(item: VulnologySourceBinding): string {
+  const ref = isStructuredCasBlobSource(item) ? `cas_blob:${item.blob_uri.trim()}` : `path:${item.path.trim()}`;
+  const slice = isStructuredCasBlobSource(item) ? (item.slice_sha256 ?? "").trim().toLowerCase() : "";
+  return `${ref}|${item.sha256.trim().toLowerCase()}|${item.start_byte ?? ""}|${item.end_byte ?? ""}|${slice}`;
+}
+
+/** 合并本地来源与 CAS Blob 来源并按引用与摘要去重，受 32 条上限约束。 */
 export function mergeVulnologySources(
   primary: readonly VulnologySourceBinding[] | undefined,
   extra: readonly VulnologySourceBinding[] | undefined,
@@ -350,7 +527,7 @@ export function mergeVulnologySources(
   for (const list of [primary, extra]) {
     if (!Array.isArray(list)) continue;
     for (const item of list) {
-      const key = `${item.path.trim()}|${item.sha256.trim().toLowerCase()}|${item.start_byte ?? ""}|${item.end_byte ?? ""}`;
+      const key = sourceBindingKey(item);
       if (seen.has(key)) continue;
       seen.add(key);
       out.push(item);

@@ -37,12 +37,12 @@ Job 创建时冻结两类目录：
 | `read_project_knowledge` | 本项目精确版本及 hash 的 Memory 正文（旧名 `read_project_memory` 仅在迁移窗口内、且只对冻结快照本来就允许旧名的在途 Job 生效；两者执行同一实现与同一项目/版本/撤权检查） |
 | `read_knowledge_input` | 当前 Scheduler 分配的 work/stage/audience 输入 |
 | `propose_project_knowledge` | maker 提出 reuse/revise/create/merge/retire |
-| `submit_knowledge_evaluation` | evaluator 提交独立 trial 的结构化结果 |
+| `submit_knowledge_evaluation` | evaluator 提交独立 trial 的结构化提案治理评估（写入 `project_knowledge_evaluations`，不与运行期反馈混用） |
 | `review_project_knowledge` | 独立 reviewer 审查并原子结算 |
-| `record_knowledge_feedback` | 仅持久反馈，结果为 `{usage_ref,state:"recorded"}`；不返回 work_ref、不创建 work，旧来源登记和项目 collector 已退役 |
+| `record_knowledge_feedback` | 仅持久运行期使用反馈，结果为 `{usage_ref,state:"recorded"}`（缺评记未知、不阻断主任务，不同于提案治理表 `project_knowledge_evaluations`）；不返回 work_ref、不创建 work，旧来源登记和项目 collector 已退役 |
 | `get_knowledge_receipt` | 查询当前 Job 的持久操作回执 |
 
-`record_knowledge_feedback` 仅持久化已接受的 usage 反馈，操作结果为 `{usage_ref,state:"recorded"}`，不返回 `work_ref`，也不入队或启动知识 work。
+`record_knowledge_feedback` 仅持久化运行期已接受的 usage 反馈（缺评不阻断主任务），操作结果为 `{usage_ref,state:"recorded"}`，不返回 `work_ref`，也不入队或启动知识 work；独立提案治理评估由 `submit_knowledge_evaluation` 写入 `project_knowledge_evaluations`，二者口径严格分离、互不替代。
 
 旧流程（已退役）：成功业务 Job 的已接受反馈经普通来源登记进入项目 collector，冻结精确 usage/反馈、target 版本/hash 基线及 evidence refs；同样受 4 来源或等待 24 小时、自动批次间隔 24 小时和连续两批无产出停发约束。
 
