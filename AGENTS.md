@@ -34,6 +34,7 @@
   - 创建、拆分或重新下发 DeepSonar 平台任务：执行 [deepsonar-management](skills/deepsonar-management/SKILL.md)（普通仓库开发不触发）。
   - Web 界面、样式、动效或图标改动：先读 [界面设计规范](docs/UI_DESIGN_SPEC.md) 与 [kubai-icons](.agents/skills/kubai-icons/SKILL.md)，并在隔离环境实测空态、错误、取消/撤销、明暗模式、窄宽屏与开启 `prefers-reduced-motion` 后的真实动效降级（`apps/web/src/kubai-icons-policy.test.ts` 仅为文件级存在性提醒，不替代行为验收）。
 - **数据与清理边界**：改表修改唯一基线 `database/schema.sql` 并同步 `apps/scheduler/src/schema-version.ts`，以 `pnpm db:rebuild -- --plan` / `--apply` 验证；`events` 仅存语义事件，过程流进 evidence 冷存储。大特性收敛、重构与发版前跑 `pnpm audit:dead-code`；L3 产品边界未上线模块不得静默删除，须先列清单确认。
+- **新特性与功能变更时的内置角色提示词复审**：新增或调整特性、控制面工具或安全硬门时，必须复审 [`database/schema.sql`](database/schema.sql) 中全部 10 个内置角色提示词（`role_configs` 种子）是否需要同步优化。无需修改时在交付摘要写明核对理由；确需优化时，按 `/ste-zh`（简化技术中文）与 `/humanizer-zh`（去 AI 味、零冗余）精炼提示词并保留全部契约与硬门，同步在当前基线上递增 `SCHEMA_VERSION`（`database/schema.sql` 与 `apps/scheduler/src/schema-version.ts`，避免 `#1643` `STRUCTURE_VERSION_ALIAS`），更新 `docs/architecture/08-data-architecture.md` 与 `docs/architecture/README.md`，并验证 `pnpm ci:unit:verify-eligibility` / `pnpm ci:unit:migrations` / `pnpm ci:unit:management-skill` / `pnpm ci:unit:docs-freshness`。
 - **OpenSandbox 成组同步升级（#1693）**：后续升级上游 OpenSandbox 版本时，必须按同一官方 BOM 同步升级 SDK、Docker/K8s Server、`execd` 与 `deploy/Dockerfile.opensandbox-egress` 的 `FROM` 基底并重构建 `deepsonar-egress`，不得再单升单个上游组件（仅改 `deepsonar-egress` 自研审计层且不改 `FROM` 基底不受限；门禁由 `packages/runtime-sandbox/src/opensandbox-version.ts` 与 `opensandbox-deploy.test.ts` 强制校验）。
 - **新增与升级依赖/镜像选型**：引入或升级任何第三方依赖库、工具二进制或容器镜像前，必须先实时核查上游最新稳定版本（可运行 `pnpm deps:check-freshness` 或查询官方 registry / Release）并按哈希或不可变 digest 锁定；不得凭记忆沿用旧版本，不得因锁文件覆盖降级基础镜像已预装的更新系统包；确因上游兼容约束锁死旧版本时，须在同位置写明原因与解除条件，并同步维护 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)（由 `agent-harness/repo-policy-guards.test.mjs` 静态守卫）。
 - **凭据与夹具安全**：严禁在代码、测试或文档中写死真实凭据、长期 Token、个人域名或中转地址；可运行 URL 夹具仅用 `127.0.0.1`、RFC1918 或 Docker 内部主机名。Windows 下避免 PowerShell 破坏 `node -e` 模板字符串。
@@ -48,9 +49,10 @@
 
 ## 发布前的文档保鲜（发版硬门）
 
-修改 `CHANGELOG.md`、打 `v*` tag 或创建 Release 前，除必须通过 `pnpm ci:unit:docs-freshness`、`pnpm ci:unit:ci-routing` 与 `pnpm audit:dead-code` 外，以下两项无法机检，**每版必须人工核对**（漂移修在同一 release 分支）：
+修改 `CHANGELOG.md`、打 `v*` tag 或创建 Release 前，除必须通过 `pnpm ci:unit:docs-freshness`、`pnpm ci:unit:ci-routing` 与 `pnpm audit:dead-code` 外，以下三项无法机检，**每版必须人工核对**（漂移修在同一 release 分支）：
 
 1. **as-built 语义与代码一致**：本版触及机制逐条对照 `DESIGN.md`、`docs/architecture/README.md` 归属表与专题文档，文档漂移则回写，实现违约则登记缺陷。
 2. **可变数字二选一（与[工程规范 §5](docs/architecture/11-engineering-specs.md#5-文档需求和发布保鲜)一致）**：env 默认值、阈值、上限、超时与额度只能二选一——正文写出具体数字时，同句必须注明核对基线（`YYYY-MM-DD` 或 `main <sha>`）；否则**不复制数字**，直接链接代码常量或权威专题文档（如 `apps/scheduler/src/config.ts`、`docs/USAGE_LIMITS.md`）。
+3. **内置角色提示词与运行时能力对齐**：核对本版新增或调整的特性、工具与硬门是否需要同步更新 `database/schema.sql` 中的 10 个内置角色提示词；确需修改时按 `/ste-zh` 与 `/humanizer-zh` 精炼并同步递增 `SCHEMA_VERSION`。
 
 已正式发布的 `v*` tag 不可变；未成功发布的失败 tag 恢复须先取得明确授权，按 [failed-release-tag-recovery.md](docs/runbooks/failed-release-tag-recovery.md) 执行。

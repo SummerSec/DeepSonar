@@ -8,6 +8,9 @@ import {
   DONE_SUMMARY_MAX_BYTES,
   EmitFindingDirectPayload,
   DonePayload,
+  ReadProjectKnowledgePayload,
+  RecordKnowledgeFeedbackPayload,
+  SearchProjectKnowledgePayload,
   VERIFY_REPORT_PLATFORM_TOOLS,
   allowedPlatformTools,
   resolvePlatformTools,
@@ -397,5 +400,37 @@ test("builtin role prompts stay aligned with current platform capabilities and d
   }
   for (const name of ["verify", "report", "hub_reason"] as const) {
     assert.equal(seededRole(name).includes("submit_task_knowledge_suggestion"), false, `${name} must not suggest task knowledge`);
+  }
+});
+
+test("platformToolGuide renders usage docs and valid examples for project knowledge tools only when authorized", () => {
+  const withoutKnowledge = platformToolGuide(["mark_job_done"]);
+  for (const op of ["search_project_knowledge", "read_project_knowledge", "record_knowledge_feedback"] as const) {
+    assert.equal(withoutKnowledge.includes(`### \`${op}\``), false, `${op} must not appear when unauthorized`);
+  }
+
+  const withKnowledge = platformToolGuide([
+    "search_project_knowledge",
+    "read_project_knowledge",
+    "record_knowledge_feedback",
+  ]);
+  const sampleUuid = "00000000-0000-4000-8000-000000000001";
+  const sampleHash = "a".repeat(64);
+  for (const [op, schema] of [
+    ["search_project_knowledge", SearchProjectKnowledgePayload],
+    ["read_project_knowledge", ReadProjectKnowledgePayload],
+    ["record_knowledge_feedback", RecordKnowledgeFeedbackPayload],
+  ] as const) {
+    const sectionStart = withKnowledge.indexOf(`### \`${op}\``);
+    assert.ok(sectionStart >= 0, `${op} guide heading missing`);
+    const nextSection = withKnowledge.indexOf("\n### `", sectionStart + 1);
+    const section = nextSection >= 0 ? withKnowledge.slice(sectionStart, nextSection) : withKnowledge.slice(sectionStart);
+    assert.match(section, /注意：/);
+    const example = section.match(/- 示例：`([^`]+)`/);
+    assert.ok(example, `${op} example missing`);
+    const concrete = JSON.parse(
+      example[1]!.replaceAll("<uuid>", sampleUuid).replaceAll("<64-hex-sha256>", sampleHash),
+    );
+    assert.equal(schema.safeParse(concrete).success, true, `${op} example violates Zod schema`);
   }
 });
