@@ -104,7 +104,7 @@ test("#1720 真实历史标签链按升序覆盖 v0.7.5 至 v0.8.11 并捕获 v0
     ),
     new RegExp(`v999\\.0\\.2 vs v999\\.0\\.1.*v${nextVersion}`, "u"),
   );
-  // 当前 v5 目录对完整历史标签链通过校验。
+  // 当前 v6 目录对完整历史标签链通过校验。
   const cli = spawnSync(process.execPath, [GENERATOR, "--check-releases"], { cwd: REPO, encoding: "utf8" });
   assert.equal(cli.status, 0, cli.stderr || cli.stdout);
 });
@@ -138,7 +138,7 @@ test("#1720 --check-releases 命令级回归：临时仓库中拦截相邻标签
     write("skills/deepsonar-hub-orchestration/SKILL.md", "---\nname: deepsonar-hub-orchestration\n---\nbody\n");
     write("skills/deepsonar-report-summary/SKILL.md", "---\nname: deepsonar-report-summary\n---\nbody\n");
     const current = buildCatalog(repo);
-    assert.equal(current.version, 5);
+    assert.equal(current.version, 6);
 
     const history = readReleaseCatalogHistory(REPO);
     for (const tag of ["v0.7.5", "v0.8.9", "v0.8.10", "v0.8.11"]) {
@@ -148,17 +148,17 @@ test("#1720 --check-releases 命令级回归：临时仓库中拦截相邻标签
     const ok = spawnSync(process.execPath, [GENERATOR, "--check-releases", "--root", repo], { encoding: "utf8" });
     assert.equal(ok.status, 0, ok.stderr || ok.stdout);
 
-    // 新增带旧内容的 v5 标签 v0.8.12：当前目录仍是 v5 但内容不同，CLI 必须拒绝。
+    // 新增带旧内容的 v6 标签 v0.8.12：当前目录仍是 v6 但内容不同，CLI 必须拒绝。
     commitTag("v0.8.12", { ...current, content_hash: "0".repeat(64) });
     write("agent-harness/official-skill-catalog.json", `${JSON.stringify(current, null, 2)}\n`);
     const conflict = spawnSync(process.execPath, [GENERATOR, "--check-releases", "--root", repo], { encoding: "utf8" });
     assert.notEqual(conflict.status, 0);
     assert.match(conflict.stderr, /v0\.8\.12.*同版不同内容|同版不同内容.*v0\.8\.12/u);
 
-    // 修正 v0.8.12 为当前 v5 后，再追加回退到 v4 的 v0.8.13：CLI 必须拦截相邻标签版本回退。
+    // 修正 v0.8.12 为当前 v6 后，再追加回退到 v5 的 v0.8.13：CLI 必须拦截相邻标签版本回退。
     git(["tag", "-d", "v0.8.12"]);
     commitTag("v0.8.12", current);
-    commitTag("v0.8.13", { ...current, version: 4 });
+    commitTag("v0.8.13", { ...current, version: 5 });
     write("agent-harness/official-skill-catalog.json", `${JSON.stringify(current, null, 2)}\n`);
     const regression = spawnSync(process.execPath, [GENERATOR, "--check-releases", "--root", repo], { encoding: "utf8" });
     assert.notEqual(regression.status, 0);

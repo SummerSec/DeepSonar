@@ -8,7 +8,7 @@ const REPO_ID = 1242501120;
 const WORKFLOW_ID = 325183280;
 const GITHUB_ACTIONS_ID = 41898282;
 const CATALOG_PATH = "agent-harness/official-skill-catalog.json";
-const BUNDLED_SHA256 = "3a5d5099a346e0240bd156ea8d1acf4974bab3682c13da1de55239cfbcfb2f49";
+const BUNDLED_SHA256 = "e775fbc957a4ce759f8e6ea5b4afcc0278b83bd06a6aa2150d50e78ac96c059c";
 const MAX_BYTES = 2 * 1024 * 1024;
 /** 缺少或收到过期/非时间值时的本地有界默认退避（15 分钟）。 */
 export const OFFICIAL_RATE_LIMIT_DEFAULT_BACKOFF_MS = 15 * 60_000;
