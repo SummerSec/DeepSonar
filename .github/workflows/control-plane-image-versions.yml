@@ -18,6 +18,10 @@ on:
       - 'pnpm-lock.yaml'
   workflow_dispatch:
 
+concurrency:
+  group: control-plane-image-versions-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -27,24 +31,6 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-
-      - name: Scheduler candidate image versions
-        run: |
-          set -o pipefail
-          docker build -f deploy/Dockerfile.scheduler -t deepsonar-scheduler:ci \
-            . 2>&1 | tee scheduler-build.log
-          line=$(grep -o '{"node":"[^}]*}' scheduler-build.log | tail -1)
-          echo "scheduler: $line"
-          echo "$line" | grep -q '"undici_workspace"'
-          echo "$line" | grep -q '"undici_opensandbox"'
-          echo "$line" | grep -q '"undici_bundled"'
-          {
-            echo "### Scheduler candidate image versions"
-            echo
-            echo '```json'
-            echo "$line"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Web candidate image versions
         run: |
@@ -65,10 +51,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: control-plane-image-versions
-          path: |
-            scheduler-build.log
-            web-build.log
+          name: web-image-versions
+          path: web-build.log
           retention-days: 7
 
   # #1581：在原生 linux/amd64 与 linux/arm64 上分别构建最终 Scheduler 镜像，
@@ -89,13 +73,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build final Scheduler image and run offline Vulnology serve client smoke (${{ matrix.arch }})
+      - name: 构建最终 Scheduler 镜像（${{ matrix.arch }}）
+        id: build
         run: |
           set -euo pipefail
-          docker build --platform "${{ matrix.platform }}" \
+          docker build --progress=plain --platform "${{ matrix.platform }}" \
             --build-arg "TARGETARCH=${{ matrix.arch }}" \
             -f deploy/Dockerfile.scheduler \
-            -t "deepsonar-scheduler:ci-${{ matrix.arch }}" .
+            -t "deepsonar-scheduler:ci-${{ matrix.arch }}" . 2>&1 | tee scheduler-build.log
+
+      - name: 验证最终镜像中的离线 Vulnology 客户端（${{ matrix.arch }}）
+        run: |
+          set -euo pipefail
           result=$(docker run --rm --platform "${{ matrix.platform }}" \
             --entrypoint node \
             "deepsonar-scheduler:ci-${{ matrix.arch }}" \
@@ -111,3 +100,27 @@ jobs:
             echo "$result"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Scheduler candidate image versions
+        if: ${{ !cancelled() && matrix.arch == 'amd64' && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          line=$(grep -o '{"node":"[^}]*}' scheduler-build.log | tail -1)
+          echo "scheduler: $line"
+          echo "$line" | grep -q '"undici_workspace"'
+          echo "$line" | grep -q '"undici_opensandbox"'
+          echo "$line" | grep -q '"undici_bundled"'
+          {
+            echo "### Scheduler candidate image versions"
+            echo
+            echo '```json'
+            echo "$line"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.arch == 'amd64'
+        with:
+          name: scheduler-image-versions
+          path: scheduler-build.log
+          retention-days: 7
