@@ -6,7 +6,12 @@ import {
   isKnowledgeListSort,
   knowledgeOrderLabel,
 } from "../../project-knowledge-card.js";
-import type { KnowledgeListOrder, KnowledgeListSort } from "../../ProjectKnowledgeApi";
+import {
+  DEFAULT_KNOWLEDGE_LIST_ORDER,
+  DEFAULT_KNOWLEDGE_LIST_SORT,
+  type KnowledgeListOrder,
+  type KnowledgeListSort,
+} from "../../ProjectKnowledgeApi";
 import { SearchableSelect } from "../../SearchableSelect";
 import { FilterBar } from "../FilterBar";
 
@@ -125,15 +130,15 @@ export function KnowledgeFilterBar({
 
         <div className="filter-control kb-sort-control">
           <span>排序</span>
-          <div className={`kb-sort-segmented ${sort !== "updated" || order !== "desc" ? "is-active" : ""}`}>
+          <div className={`kb-sort-segmented ${sort !== DEFAULT_KNOWLEDGE_LIST_SORT || order !== DEFAULT_KNOWLEDGE_LIST_ORDER ? "is-active" : ""}`}>
             <SearchableSelect
-              className={`kb-sort-select ${sort === "updated" ? "kb-neutral-select" : ""}`}
+              className={`kb-sort-select ${sort === DEFAULT_KNOWLEDGE_LIST_SORT ? "kb-neutral-select" : ""}`}
               ariaLabel="排序方式"
               searchable={false}
               clearable={false}
               value={sort}
-              onChange={(value) => onChangeSort(isKnowledgeListSort(value) ? value : "updated")}
-              placeholder="更新时间"
+              onChange={(value) => onChangeSort(isKnowledgeListSort(value) ? value : DEFAULT_KNOWLEDGE_LIST_SORT)}
+              placeholder="Agent 有用"
               options={KNOWLEDGE_SORT_OPTIONS}
             />
             <button

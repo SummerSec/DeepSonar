@@ -13,6 +13,8 @@ import {
   isKnowledgeListSort,
 } from "../../project-knowledge-card.js";
 import {
+  DEFAULT_KNOWLEDGE_LIST_ORDER,
+  DEFAULT_KNOWLEDGE_LIST_SORT,
   projectKnowledgeApi,
   type KnowledgeHumanReviewSummary,
   type KnowledgeListOrder,
@@ -70,9 +72,9 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
     : selectedItemId;
 
   const rawSort = params.get("sort");
-  const sort: KnowledgeListSort = isKnowledgeListSort(rawSort) ? rawSort : "updated";
+  const sort: KnowledgeListSort = isKnowledgeListSort(rawSort) ? rawSort : DEFAULT_KNOWLEDGE_LIST_SORT;
   const rawOrder = params.get("order");
-  const order: KnowledgeListOrder = isKnowledgeListOrder(rawOrder) ? rawOrder : "desc";
+  const order: KnowledgeListOrder = isKnowledgeListOrder(rawOrder) ? rawOrder : DEFAULT_KNOWLEDGE_LIST_ORDER;
 
   const [isDesktop, setIsDesktop] = useState<boolean>(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return true;
@@ -400,7 +402,7 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
   const setSort = (nextSort: KnowledgeListSort) => {
     setParams((current) => {
       const next = new URLSearchParams(current);
-      if (nextSort === "updated") next.delete("sort");
+      if (nextSort === DEFAULT_KNOWLEDGE_LIST_SORT) next.delete("sort");
       else next.set("sort", nextSort);
       return next;
     });
@@ -410,7 +412,7 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
     const nextOrder: KnowledgeListOrder = order === "desc" ? "asc" : "desc";
     setParams((current) => {
       const next = new URLSearchParams(current);
-      if (nextOrder === "desc") next.delete("order");
+      if (nextOrder === DEFAULT_KNOWLEDGE_LIST_ORDER) next.delete("order");
       else next.set("order", nextOrder);
       return next;
     });
@@ -420,8 +422,8 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
     query.trim()
     || kind
     || status
-    || sort !== "updated"
-    || order !== "desc"
+    || sort !== DEFAULT_KNOWLEDGE_LIST_SORT
+    || order !== DEFAULT_KNOWLEDGE_LIST_ORDER
     || (scope === "global" && !actorProjectId && projectFilter),
   );
 

@@ -2,17 +2,19 @@ import { authFetch } from "./auth-session";
 import { extractJsonErrorDetail, parseValidatedJson, readOptionalJsonRecord } from "./api-response-guard";
 
 export type KnowledgeListSort =
+  | "helpful"
   | "updated"
   | "human_up"
   | "human_down"
   | "adoptions"
   | "hits"
   | "reads"
-  | "helpful"
   | "inapplicable"
   | "failure"
   | "unrated";
 export type KnowledgeListOrder = "desc" | "asc";
+export const DEFAULT_KNOWLEDGE_LIST_SORT: KnowledgeListSort = "helpful";
+export const DEFAULT_KNOWLEDGE_LIST_ORDER: KnowledgeListOrder = "desc";
 export type KnowledgeHumanVote = "up" | "down";
 
 export interface KnowledgeHumanReviewSummary {
@@ -293,8 +295,8 @@ export const projectKnowledgeApi = {
     if (input.kind) params.set("kind", input.kind);
     if (input.status) params.set("status", input.status);
     if (input.query) params.set("query", input.query);
-    if (input.sort && input.sort !== "updated") params.set("sort", input.sort);
-    if (input.order && input.order !== "desc") params.set("order", input.order);
+    if (input.sort && input.sort !== DEFAULT_KNOWLEDGE_LIST_SORT) params.set("sort", input.sort);
+    if (input.order && input.order !== DEFAULT_KNOWLEDGE_LIST_ORDER) params.set("order", input.order);
     params.set("offset", String(input.offset ?? 0));
     params.set("limit", String(input.limit ?? 20));
     return request<Page<GlobalKnowledgeItem>>(`/knowledge?${params}`, "GET", undefined, { signal });
@@ -328,8 +330,8 @@ export const projectKnowledgeApi = {
     if (input.kind) params.set("kind", input.kind);
     if (input.status) params.set("status", input.status);
     if (input.query) params.set("query", input.query);
-    if (input.sort && input.sort !== "updated") params.set("sort", input.sort);
-    if (input.order && input.order !== "desc") params.set("order", input.order);
+    if (input.sort && input.sort !== DEFAULT_KNOWLEDGE_LIST_SORT) params.set("sort", input.sort);
+    if (input.order && input.order !== DEFAULT_KNOWLEDGE_LIST_ORDER) params.set("order", input.order);
     params.set("offset", String(input.offset ?? 0));
     params.set("limit", String(input.limit ?? 20));
     return request<Page<KnowledgeItem>>(`${base(projectId)}?${params}`, "GET", undefined, { signal });
