@@ -110,7 +110,7 @@ function readAuthorizedAuditSelector(
   const selector = raw.trim();
   if (!isBusinessSkillSelector(selector)) return null;
   // 纵深防御：仅投影已通过目录/权限校验的 selector，拒绝任意或伪造输入进入观测列表。
-  if (after.selector_authorized === true || knownAuthorizedSelectors.has(selector)) {
+  if (after.selector_verified === true || knownAuthorizedSelectors.has(selector)) {
     return selector;
   }
   return null;

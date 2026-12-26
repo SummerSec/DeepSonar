@@ -521,7 +521,7 @@ test("#1873 / #1850 runtime 过程审计写入无敏感词、返回明确 note�
     assert.equal(audits.at(-1)?.errorCode, "SKILL_HASH_MISMATCH");
     const hashMismatchAfter = JSON.parse(audits.at(-1)!.afterJson!) as Record<string, unknown>;
     assert.equal(hashMismatchAfter.selector, entry.selector);
-    assert.equal(hashMismatchAfter.selector_authorized, true);
+    assert.equal(hashMismatchAfter.selector_verified, true);
 
     // 4b. pull_skill 传入未授权/不存在的 selector → 任何审计记录均不得落盘原始输入
     const unauthSelector = "official:UNAUTH_SECRET_SELECTOR_PROBE";

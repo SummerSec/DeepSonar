@@ -157,7 +157,7 @@ export function createKnowledgeRuntime(input: {
               request_count: 1,
               selector_kind: selectorKind,
               selector: skill.selector,
-              selector_authorized: true,
+              selector_verified: true,
             },
           });
           const allowedTools = snapshot.platform_tools ?? [];
@@ -177,7 +177,7 @@ export function createKnowledgeRuntime(input: {
           const isDenied = SKILL_PULL_DENIED_CODES.has(errorCode);
           // 拒绝或未授权输入绝不写入原始 selector，防止伪造或越权标识进入审计与观测投影。
           const safeSelectorFields = !isDenied && authorizedSelector
-            ? { selector: authorizedSelector, selector_authorized: true }
+            ? { selector: authorizedSelector, selector_verified: true }
             : {};
           if (parsedRequest) {
             await recordSkillRuntimeAudit(input.db, {

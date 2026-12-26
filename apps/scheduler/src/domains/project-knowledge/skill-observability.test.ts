@@ -659,7 +659,7 @@ test("逐 Skill 优化信号、历史无 returned_selectors 诚实为 null 与�
       {
         job_id: job3.id,
         action: "project_knowledge.skill_pull_failed",
-        after_json: { selector: "official:broken-skill", selector_authorized: true },
+        after_json: { selector: "official:broken-skill", selector_verified: true },
         at: "2026-12-26T09:12:00.000Z",
       },
       {
