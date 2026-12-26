@@ -22,7 +22,7 @@ import {
   type SkillObservabilityReadability,
   type SkillObservabilitySummary,
 } from "@deepsonar/shared-types";
-import { actorHasScope } from "../../auth.js";
+import { actorHasScope, type Actor } from "../../auth.js";
 import { sql } from "../../db.js";
 import { validationHttpError } from "../../http-validation-error.js";
 import { projectScopeAllows } from "../../project-scope.js";
@@ -620,6 +620,40 @@ export async function readJobSkillObservability(
   });
 }
 
+/** 统一项目级与任务详情两个入口的 Skill 观测权限判断（严格要求 projects:read 与项目范围一致）。 */
+export function canReadProjectSkillObservability(
+  actor: Actor | undefined,
+  projectId: string,
+): boolean {
+  return Boolean(
+    actor &&
+    projectScopeAllows(actor.projectId, projectId) &&
+    actorHasScope(actor, "projects:read"),
+  );
+}
+
+/**
+ * 仅在当前请求者具备项目只读权限时加载单 Job 观测摘要：
+ * - 无权限/跨项目/已撤权时返回 undefined 且不触发任何数据库查询（避免泄露项目目录存在性或状态）；
+ * - 有权限但查询失败时返回 null（调用方明确展示未知，绝不回填 0）。
+ */
+export async function readAuthorizedJobSkillObservability(
+  db: KnowledgeDb,
+  actor: Actor | undefined,
+  job: {
+    id: string;
+    type: string;
+    transcript_uri?: string | null;
+    agent_snapshot_json: unknown;
+  },
+  projectId: string,
+): Promise<JobSkillObservabilitySummary | null | undefined> {
+  if (!canReadProjectSkillObservability(actor, projectId)) {
+    return undefined;
+  }
+  return readJobSkillObservability(db, job, projectId).catch(() => null);
+}
+
 /** 注册项目级只读 Skill 观测统计路由（严守权限隔离与不可用返 503）。 */
 export function registerSkillObservabilityRoutes(
   app: FastifyInstance,
@@ -629,11 +663,7 @@ export function registerSkillObservabilityRoutes(
   app.get("/projects/:id/skill-observability", async (req, reply) => {
     try {
       const projectId = ProjectIdSchema.parse((req.params as { id: string }).id);
-      if (
-        !req.actor ||
-        !projectScopeAllows(req.actor.projectId, projectId) ||
-        !actorHasScope(req.actor, "projects:read")
-      ) {
+      if (!canReadProjectSkillObservability(req.actor, projectId)) {
         return reply.code(403).send({
           error_code: "SKILL_OBSERVABILITY_SCOPE_DENIED",
           error: "无权查看项目技能观测统计",

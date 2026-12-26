@@ -4,11 +4,13 @@ import test from "node:test";
 import Fastify from "fastify";
 import type { Actor } from "../../auth.js";
 import {
+  canReadProjectSkillObservability,
   computeJobSkillObservability,
   computeProjectSkillObservability,
   countSnapshotCatalogScope,
   isBusinessSkillSelector,
   isSkillCatalogAuthorized,
+  readAuthorizedJobSkillObservability,
   registerSkillObservabilityRoutes,
   type ObservabilityJobInput,
   type ObservabilityUsageInput,
@@ -424,4 +426,69 @@ test("场景6：路由严格执行权限隔离（403）、参数校验（400）�
   } finally {
     await app.close();
   }
+});
+
+test("任务详情单 Job 观测摘要与项目级入口权限一致：仅 tasks:read 或撤权后零查询且省略字段", async () => {
+  const projectId = randomUUID();
+  const otherProjectId = randomUUID();
+  const job = {
+    id: randomUUID(),
+    type: "explore",
+    transcript_uri: "evidence://job-1",
+    agent_snapshot_json: makeSnapshot({ externalSources: [{ module_count: 2 }] }),
+  };
+
+  let dbCalls = 0;
+  const mockDb = async (strings: TemplateStringsArray) => {
+    dbCalls += 1;
+    const query = strings.join("?");
+    if (query.includes("FROM skill_sources")) return [{ module_count: 2 }];
+    return [];
+  };
+
+  // 仅具备 tasks:read（无 projects:read）-> 返回 undefined 且不得触发任何数据库查询。
+  const tasksOnly: Actor = {
+    type: "api_token",
+    id: "tok-tasks",
+    name: "tasks-reader",
+    projectId,
+    scopes: ["tasks:read"],
+  };
+  assert.equal(canReadProjectSkillObservability(tasksOnly, projectId), false);
+  assert.equal(await readAuthorizedJobSkillObservability(mockDb as never, tasksOnly, job, projectId), undefined);
+  assert.equal(dbCalls, 0);
+
+  // 跨项目 projects:read -> 返回 undefined 且零查询。
+  const crossProject: Actor = {
+    type: "api_token",
+    id: "tok-cross",
+    name: "cross-reader",
+    projectId: otherProjectId,
+    scopes: ["projects:read"],
+  };
+  assert.equal(await readAuthorizedJobSkillObservability(mockDb as never, crossProject, job, projectId), undefined);
+  assert.equal(dbCalls, 0);
+
+  // 撤权（undefined actor）-> 返回 undefined 且零查询。
+  assert.equal(await readAuthorizedJobSkillObservability(mockDb as never, undefined, job, projectId), undefined);
+  assert.equal(dbCalls, 0);
+
+  // 具备匹配项目 projects:read -> 正常查询并返回摘要。
+  const authorized: Actor = {
+    type: "api_token",
+    id: "tok-proj",
+    name: "proj-reader",
+    projectId,
+    scopes: ["tasks:read", "projects:read"],
+  };
+  const summary = await readAuthorizedJobSkillObservability(mockDb as never, authorized, job, projectId);
+  assert.ok(summary && typeof summary === "object");
+  assert.ok(dbCalls > 0);
+  assert.equal(summary.catalog_scope.external_module_count, 2);
+
+  // 有权限但底层 DB 失败 -> 返回 null（调用方明确展示未知，不回填 0）。
+  const failingDb = async () => {
+    throw new Error("db error");
+  };
+  assert.equal(await readAuthorizedJobSkillObservability(failingDb as never, authorized, job, projectId), null);
 });

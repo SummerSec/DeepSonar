@@ -12,9 +12,9 @@ import {
 
 export type SkillObservabilityLoadState =
   | { kind: "idle" | "loading" }
-  | { kind: "ready"; data: SkillObservabilitySummary }
-  | { kind: "forbidden"; message: string }
-  | { kind: "unavailable"; message: string };
+  | { kind: "ready"; requestKey: string; projectId: string; data: SkillObservabilitySummary }
+  | { kind: "forbidden"; requestKey: string; message: string }
+  | { kind: "unavailable"; requestKey: string; message: string };
 
 function formatReadability(value: SkillObservabilityReadability): string {
   if (value === true) return "可读";
@@ -91,32 +91,53 @@ export function SkillObservabilityPanel({
   const until = query?.until;
   const version = query?.version;
   const jobType = query?.job_type;
+  const requestKey = `${projectId}\0${since ?? ""}\0${until ?? ""}\0${version ?? ""}\0${jobType ?? ""}\0${refreshKey}\0${localRefresh}`;
 
   const reload = useCallback(() => {
     setLocalRefresh((value) => value + 1);
   }, []);
 
   useEffect(() => {
+    let active = true;
     const controller = new AbortController();
     setState({ kind: "loading" });
     loadFn(projectId, { since, until, version, job_type: jobType }, controller.signal)
       .then((data) => {
-        if (controller.signal.aborted) return;
-        setState({ kind: "ready", data });
+        if (!active || controller.signal.aborted) return;
+        if (data.project_id !== projectId) {
+          setState({ kind: "unavailable", requestKey, message: "统计不可用（未知），不影响原任务状态" });
+          return;
+        }
+        setState({ kind: "ready", requestKey, projectId, data });
       })
       .catch((error: unknown) => {
-        if (controller.signal.aborted || isAbortError(error)) return;
+        if (!active || controller.signal.aborted || isAbortError(error)) return;
         const status = error instanceof SkillObservabilityHttpError ? error.status : null;
         if (status === 401 || status === 403) {
           // 权限撤销时立即丢弃一切旧数据，严禁继续展示。
-          setState({ kind: "forbidden", message: "无权查看项目技能观测统计（权限已撤销或未授权）" });
+          setState({ kind: "forbidden", requestKey, message: "无权查看项目技能观测统计（权限已撤销或未授权）" });
           return;
         }
         // 服务不可用时显式标未知，绝不回填 0。
-        setState({ kind: "unavailable", message: "统计不可用（未知），不影响原任务状态" });
+        setState({ kind: "unavailable", requestKey, message: "统计不可用（未知），不影响原任务状态" });
       });
-    return () => controller.abort();
-  }, [projectId, since, until, version, jobType, refreshKey, localRefresh, loadFn]);
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [projectId, since, until, version, jobType, refreshKey, localRefresh, requestKey, loadFn]);
+
+  // 渲染当帧即按 projectId + requestKey 门控，防止切换项目或刷新当帧闪现旧项目数据。
+  const visibleState: SkillObservabilityLoadState =
+    state.kind === "ready"
+      ? state.projectId === projectId && state.data.project_id === projectId && state.requestKey === requestKey
+        ? state
+        : { kind: "loading" }
+      : state.kind === "forbidden" || state.kind === "unavailable"
+        ? state.requestKey === requestKey
+          ? state
+          : { kind: "loading" }
+        : state;
 
   return (
     <section
@@ -130,14 +151,14 @@ export function SkillObservabilityPanel({
           <h3 className="text-[13px] font-medium" style={{ color: "var(--text)" }}>
             Skill 目录与加载观测（只读）
           </h3>
-          {state.kind === "ready" && (
+          {visibleState.kind === "ready" && (
             <span className="text-[11px]" style={{ color: "var(--muted)" }}>
-              采样：{state.data.sampling_snapshot_at}
+              采样：{visibleState.data.sampling_snapshot_at}
             </span>
           )}
         </div>
         <div className="flex items-center gap-2">
-          {state.kind === "ready" && (
+          {visibleState.kind === "ready" && (
             <button
               type="button"
               className="kb-btn is-compact"
@@ -154,77 +175,77 @@ export function SkillObservabilityPanel({
         </div>
       </div>
 
-      {state.kind === "loading" && (
+      {visibleState.kind === "loading" && (
         <p className="mt-2 text-[12px]" style={{ color: "var(--muted)" }}>
           正在读取只读统计…
         </p>
       )}
 
-      {state.kind === "forbidden" && (
+      {visibleState.kind === "forbidden" && (
         <div
           role="alert"
           className="mt-2 flex items-center gap-2 text-[12px]"
           style={{ color: "var(--text)" }}
         >
           <Lock size={14} trigger="none" />
-          <span>{state.message}</span>
+          <span>{visibleState.message}</span>
         </div>
       )}
 
-      {state.kind === "unavailable" && (
+      {visibleState.kind === "unavailable" && (
         <div
           role="status"
           className="mt-2 flex items-center gap-2 text-[12px]"
           style={{ color: "var(--muted)" }}
         >
           <TriangleAlert size={14} trigger="none" />
-          <span>{state.message}</span>
+          <span>{visibleState.message}</span>
         </div>
       )}
 
-      {state.kind === "ready" && (
+      {visibleState.kind === "ready" && (
         <div className="mt-3 space-y-3">
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-6">
             <StatCell
               label="项目 Skill"
-              value={String(state.data.catalog_scope.project_skill_count)}
-              hint={`全局目录：${state.data.catalog_scope.global_catalog_empty === false ? "非空" : state.data.catalog_scope.global_catalog_empty === true ? "为空" : "未知"}`}
+              value={String(visibleState.data.catalog_scope.project_skill_count)}
+              hint={`全局目录：${visibleState.data.catalog_scope.global_catalog_empty === false ? "非空" : visibleState.data.catalog_scope.global_catalog_empty === true ? "为空" : "未知"}`}
             />
             <StatCell
               label="外部可信来源"
-              value={`${state.data.catalog_scope.external_source_count} 源 / ${state.data.catalog_scope.external_module_count} 条`}
-              hint={`当前实时：${formatReadability(state.data.catalog_scope.live_readable)}`}
+              value={`${visibleState.data.catalog_scope.external_source_count} 源 / ${visibleState.data.catalog_scope.external_module_count} 条`}
+              hint={`当前实时：${formatReadability(visibleState.data.catalog_scope.live_readable)}`}
             />
             <StatCell
               label="观察组有拉取记录占比"
               value={formatRatio(
-                state.data.job_counts.business_skill_pulled_jobs,
-                state.data.job_counts.observed_group_jobs,
-                state.data.job_counts.observed_group_pull_rate,
+                visibleState.data.job_counts.business_skill_pulled_jobs,
+                visibleState.data.job_counts.observed_group_jobs,
+                visibleState.data.job_counts.observed_group_pull_rate,
               )}
               hint="仅表记录占比，非失败率"
             />
             <StatCell
               label="归档覆盖（独立分母）"
               value={formatRatio(
-                state.data.job_counts.archive_covered_jobs,
-                state.data.job_counts.total_jobs,
-                state.data.job_counts.archive_coverage_rate,
+                visibleState.data.job_counts.archive_covered_jobs,
+                visibleState.data.job_counts.total_jobs,
+                visibleState.data.job_counts.archive_coverage_rate,
               )}
-              hint={`缺失归档：${state.data.job_counts.archive_missing_jobs}（非未读）`}
+              hint={`缺失归档：${visibleState.data.job_counts.archive_missing_jobs}（非未读）`}
             />
             <StatCell
               label="业务 Skill 记录 / 请求"
-              value={`${state.data.usage_counts.business_skill_dedup_records} 条 / ${
-                state.data.usage_counts.business_skill_request_count === null
+              value={`${visibleState.data.usage_counts.business_skill_dedup_records} 条 / ${
+                visibleState.data.usage_counts.business_skill_request_count === null
                   ? "未知"
-                  : `${state.data.usage_counts.business_skill_request_count} 次`
+                  : `${visibleState.data.usage_counts.business_skill_request_count} 次`
               }`}
               hint="去重记录不等同请求次数"
             />
             <StatCell
               label="Memory / 内置说明"
-              value={`${state.data.usage_counts.project_memory_records} / ${formatCountOrUnknown(state.data.usage_counts.builtin_instruction_reads)}`}
+              value={`${visibleState.data.usage_counts.project_memory_records} / ${formatCountOrUnknown(visibleState.data.usage_counts.builtin_instruction_reads)}`}
               hint="与业务 Skill 独立分列"
             />
           </div>
@@ -234,40 +255,40 @@ export function SkillObservabilityPanel({
               className="grid grid-cols-2 gap-3 border-t pt-3 sm:grid-cols-4"
               style={{ borderColor: "var(--border)" }}
             >
-              <StatCell label="服务端有记录 Job" value={String(state.data.stage_breakdown.server_recorded_jobs)} />
+              <StatCell label="服务端有记录 Job" value={String(visibleState.data.stage_breakdown.server_recorded_jobs)} />
               <StatCell
                 label="获授权无使用记录"
-                value={String(state.data.stage_breakdown.authorized_without_usage_jobs)}
-                hint={`证据不足：${state.data.stage_breakdown.evidence_insufficient_jobs}`}
+                value={String(visibleState.data.stage_breakdown.authorized_without_usage_jobs)}
+                hint={`证据不足：${visibleState.data.stage_breakdown.evidence_insufficient_jobs}`}
               />
-              <StatCell label="查询无匹配 Job" value={formatCountOrUnknown(state.data.stage_breakdown.query_no_match_jobs)} />
+              <StatCell label="查询无匹配 Job" value={formatCountOrUnknown(visibleState.data.stage_breakdown.query_no_match_jobs)} />
               <StatCell
                 label="请求被拒 / 传输失败"
-                value={`${formatCountOrUnknown(state.data.stage_breakdown.pull_denied_jobs)} / ${formatCountOrUnknown(state.data.stage_breakdown.pull_failed_jobs)}`}
+                value={`${formatCountOrUnknown(visibleState.data.stage_breakdown.pull_denied_jobs)} / ${formatCountOrUnknown(visibleState.data.stage_breakdown.pull_failed_jobs)}`}
               />
               <StatCell
                 label="客户端读取已确认 / 未知"
-                value={`${formatCountOrUnknown(state.data.stage_breakdown.client_read_confirmed_jobs)} / ${state.data.stage_breakdown.client_read_unknown_jobs}`}
+                value={`${formatCountOrUnknown(visibleState.data.stage_breakdown.client_read_confirmed_jobs)} / ${visibleState.data.stage_breakdown.client_read_unknown_jobs}`}
               />
               <StatCell
                 label="反馈已记录 / 未知"
-                value={`${state.data.usage_counts.business_skill_feedback_recorded} / ${state.data.usage_counts.business_skill_feedback_unknown}`}
+                value={`${visibleState.data.usage_counts.business_skill_feedback_recorded} / ${visibleState.data.usage_counts.business_skill_feedback_unknown}`}
                 hint="缺反馈记为未知，非未采用"
               />
               <StatCell
                 label="显式确认采用"
-                value={String(state.data.usage_counts.business_skill_adopted_confirmed)}
+                value={String(visibleState.data.usage_counts.business_skill_adopted_confirmed)}
               />
               <StatCell
                 label="总 Job / 获授权"
-                value={`${state.data.job_counts.total_jobs} / ${state.data.job_counts.authorized_jobs}`}
+                value={`${visibleState.data.job_counts.total_jobs} / ${visibleState.data.job_counts.authorized_jobs}`}
               />
             </div>
           )}
 
-          {expanded && state.data.data_notes.length > 0 && (
+          {expanded && visibleState.data.data_notes.length > 0 && (
             <ul className="space-y-1 text-[11px]" style={{ color: "var(--muted)" }}>
-              {state.data.data_notes.map((note) => (
+              {visibleState.data.data_notes.map((note) => (
                 <li key={note}>• {note}</li>
               ))}
             </ul>
@@ -278,13 +299,16 @@ export function SkillObservabilityPanel({
   );
 }
 
-/** Job 详情只读业务 Skill 加载环节摘要。 */
+/** Job 详情只读业务 Skill 加载环节摘要（无项目读取权限时字段省略，组件不渲染）。 */
 export function JobSkillObservabilitySection({
   summary,
 }: {
   summary: JobSkillObservabilitySummary | null | undefined;
 }) {
-  if (!summary) {
+  if (summary === undefined) {
+    return null;
+  }
+  if (summary === null) {
     return (
       <section className="theme-surface rounded-2xl p-4 ring-1" aria-label="Skill 加载观测">
         <div className="mb-1 text-[11px] font-medium" style={{ color: "var(--muted)" }}>

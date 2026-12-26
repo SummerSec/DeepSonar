@@ -168,6 +168,11 @@ test("JobSkillObservabilitySection distinguishes unavailable, evidence insuffici
   const { JobSkillObservabilitySection } = await import("./SkillObservabilityPanel");
 
   await act(async () => {
+    root.render(createElement(JobSkillObservabilitySection, { summary: undefined }));
+  });
+  assert.equal(dom.window.document.body.textContent ?? "", "");
+
+  await act(async () => {
     root.render(createElement(JobSkillObservabilitySection, { summary: null }));
   });
   assert.match(dom.window.document.body.textContent ?? "", /统计不可用（未知）/u);
@@ -203,4 +208,83 @@ test("JobSkillObservabilitySection distinguishes unavailable, evidence insuffici
   assert.match(recordedText, /缺少会话归档（非未读）/u);
   assert.match(recordedText, /缺反馈不计作未采用/u);
   assert.match(recordedText, /当前实时：未知/u);
+});
+
+test("SkillObservabilityPanel hides stale project data on the same frame when switching projects and ignores late responses", async (context) => {
+  const { dom, root, flush } = await withDom(context);
+  const { SkillObservabilityPanel } = await import("./SkillObservabilityPanel");
+
+  const projectA = "00000000-0000-4000-8000-00000000000a";
+  const projectB = "00000000-0000-4000-8000-00000000000b";
+
+  let resolveLateA!: (value: SkillObservabilitySummary) => void;
+  let resolveB!: (value: SkillObservabilitySummary) => void;
+  let projectACalls = 0;
+
+  const loadFn = async (projectId: string) => {
+    if (projectId === projectA) {
+      projectACalls += 1;
+      if (projectACalls === 1) {
+        return { ...BASE_SUMMARY, project_id: projectA };
+      }
+      // 模拟忽略 AbortSignal 的迟到响应。
+      return new Promise<SkillObservabilitySummary>((resolve) => {
+        resolveLateA = resolve;
+      });
+    }
+    return new Promise<SkillObservabilitySummary>((resolve) => {
+      resolveB = resolve;
+    });
+  };
+
+  await act(async () => {
+    root.render(createElement(SkillObservabilityPanel, { projectId: projectA, refreshKey: 0, loadFn }));
+  });
+  await flush();
+  assert.match(dom.window.document.body.textContent ?? "", /1867/u);
+
+  // 触发项目 A 的一个挂起请求，随后立即切换到项目 B。
+  await act(async () => {
+    root.render(createElement(SkillObservabilityPanel, { projectId: projectA, refreshKey: 1, loadFn }));
+  });
+  assert.doesNotMatch(dom.window.document.body.textContent ?? "", /1867/u);
+
+  await act(async () => {
+    root.render(createElement(SkillObservabilityPanel, { projectId: projectB, refreshKey: 1, loadFn }));
+  });
+  // 切换当帧与等待期间绝不得闪现项目 A 数据。
+  const switchingText = dom.window.document.body.textContent ?? "";
+  assert.doesNotMatch(switchingText, /1867/u);
+  assert.match(switchingText, /正在读取只读统计/u);
+
+  // 项目 A 迟到返回：必须被丢弃，不得污染项目 B。
+  await act(async () => {
+    resolveLateA({ ...BASE_SUMMARY, project_id: projectA });
+  });
+  await flush();
+  assert.doesNotMatch(dom.window.document.body.textContent ?? "", /1867/u);
+  assert.match(dom.window.document.body.textContent ?? "", /正在读取只读统计/u);
+
+  // 项目 B 正常返回：展示项目 B 的统计。
+  await act(async () => {
+    resolveB({
+      ...BASE_SUMMARY,
+      project_id: projectB,
+      job_counts: { ...BASE_SUMMARY.job_counts, observed_group_jobs: 42, business_skill_pulled_jobs: 3, observed_group_pull_rate: 3 / 42 },
+    });
+  });
+  await flush();
+  assert.match(dom.window.document.body.textContent ?? "", /3 \/ 42/u);
+  assert.doesNotMatch(dom.window.document.body.textContent ?? "", /1867/u);
+
+  // 收到错误 project_id 的响应时，拒绝渲染跨项目数据并降级为未知。
+  await act(async () => {
+    root.render(createElement(SkillObservabilityPanel, { projectId: projectA, refreshKey: 2, loadFn }));
+  });
+  await act(async () => {
+    resolveLateA({ ...BASE_SUMMARY, project_id: projectB });
+  });
+  await flush();
+  assert.match(dom.window.document.body.textContent ?? "", /统计不可用（未知）/u);
+  assert.doesNotMatch(dom.window.document.body.textContent ?? "", /1867/u);
 });

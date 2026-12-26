@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import Fastify from "fastify";
 import type { Actor } from "../../auth.js";
-import { readJobSkillObservability, registerSkillObservabilityRoutes } from "./skill-observability.js";
+import { readAuthorizedJobSkillObservability, readJobSkillObservability, registerSkillObservabilityRoutes } from "./skill-observability.js";
 import { seedKnowledgeJob, withKnowledgeDatabase } from "./test-support.js";
 
 if (!process.env.TEST_DATABASE_URL) {
@@ -127,6 +127,24 @@ test("GET /projects/:id/skill-observability separates catalog scopes, denominato
       assert.equal(noMatchSummary.query_status, "no_match");
       assert.equal(noMatchSummary.evidence_label, "查询无匹配");
       assert.equal(noMatchSummary.archive_present, false);
+
+      // 仅 tasks:read（无 projects:read）时隐藏项目级观测摘要且不泄露项目目录状态。
+      const tasksOnlyActor: Actor = {
+        type: "api_token",
+        id: "tasks-only",
+        name: "tasks-only",
+        projectId: pulled.projectId,
+        scopes: ["tasks:read"],
+      };
+      assert.equal(
+        await readAuthorizedJobSkillObservability(
+          db as never,
+          tasksOnlyActor,
+          { id: pulled.jobId, type: "explore", transcript_uri: "evidence://pulled", agent_snapshot_json: frozenCatalog },
+          pulled.projectId,
+        ),
+        undefined,
+      );
 
       // 跨项目隔离与权限撤销
       assert.equal((await app.inject({ method: "GET", url: `/projects/${foreign.projectId}/skill-observability` })).statusCode, 403);
