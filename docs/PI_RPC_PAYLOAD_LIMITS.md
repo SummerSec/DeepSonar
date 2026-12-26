@@ -1,7 +1,7 @@
 # Pi RPC 大载荷链路（#944 / #990）
 
 > 状态：接收侧已交付；#990 完整归档关联、持久索引与按指针回读已接线。发送侧分片、冻结 knobs 与真实 80 MiB E2E 未交付。
-> 核对基线：2026-11-08（`pi-rpc-chunking.ts`、`pi-jsonl-framer.ts`、`pi-rpc-output.ts`、Scheduler `evidence.ts` / `runtime-evidence.ts`）。
+> 核对基线：2026-12-26（`pi-rpc-chunking.ts`、`pi-jsonl-framer.ts`、`pi-rpc-output.ts`、Scheduler `evidence.ts` / `runtime-evidence.ts`）。
 >
 > 本文出现的阈值（分片大小、单事件上限、硬上限、超时、预览上限、重试次数、有界预览条数）都是代码常量取值；常量变化时**以代码为准**并同步本文，不把这里的数字当作独立事实来源。
 
@@ -54,7 +54,7 @@ Management API `GET /jobs/:id/evidence/runtime` 沿用 `tasks:read` 和现有项
 
 ## 4. 输入确认重传（仅只读命令）
 
-固定的 Pi 1.10.0（#1572，沿用 #1069 核对）对每个 `prompt` 帧仍调用 `session.prompt`，**不按请求 id 去重**，`id` 只用于关联响应。因此重发 `prompt` 可能让同一轮模型调用与工具副作用执行两次。
+固定的 Pi 1.12.0（沿用 #1069 / #1572 核对）对每个 `prompt` 帧仍调用 `session.prompt`，**不按请求 id 去重**，`id` 只用于关联响应。因此重发 `prompt` 可能让同一轮模型调用与工具副作用执行两次。
 
 - 只有 `RETRYABLE_COMMANDS`（当前仅 `get_state`）允许重传：未在 `timeoutMs` 内收到 ACK 时，用**完全相同的字节与 id** 重传，最多 3 次，退避为 `timeoutMs * 2^n`（上限 4 倍）。
 - `prompt` 不重传，首次 ACK/start 超时即终止，报 `PI_RPC_ACK_TIMEOUT: prompt` 或 `PI_RPC_START_TIMEOUT`。这也消除了「先注册的 start 截止时间会先杀掉进程、让承诺的重传一次都跑不到」的冲突。

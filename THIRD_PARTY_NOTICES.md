@@ -1,6 +1,6 @@
 # 第三方开源产品、仓库引用与许可证声明（Third-Party Notices）
 
-> 核对基准日期：2026-12-19
+> 核对基准日期：2026-12-26
 
 DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库的原创源码。DeepSonar 依赖、打包、内嵌（vendored）或调用的所有第三方开源项目、命令行工具、基础容器镜像与其他外部组件，均继续适用各自上游的许可证与版权条款。DeepSonar 的书面授权不授予任何第三方组件的额外权利；分发者与运维方须自行遵守所有适用第三方许可证义务。
 
@@ -126,7 +126,7 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 
 | 组件 / 包名 | 上游仓库或发布页 | 钉选版本 | 在 DeepSonar 中的用途 | 许可证 |
 | --- | --- | --- | --- | --- |
-| **Pi Coding Agent**（`@earendil-works/pi-coding-agent` 及 `@earendil-works/pi-*`） | https://github.com/earendil-works/pi | `1.10.0` | 受治理 Agent CLI 执行器（支持 RPC、Control API 与扩展） | `MIT` |
+| **Pi Coding Agent**（`@earendil-works/pi-coding-agent` 及 `@earendil-works/pi-*`） | https://github.com/earendil-works/pi | `1.12.0` | 受治理 Agent CLI 执行器（支持 RPC、Control API 与扩展） | `MIT` |
 | **DeepSeek Harness (DSH)**（`@deepseek-ai/dsh` 及系列子包） | https://github.com/deepseek-ai/deepseek-harness | `0.2.2-rc.1` | 受治理 Agent CLI 执行器（JSON-RPC、Skill、PTC 与子代理运行时） | `MIT` |
 | **pi-web-access** | https://github.com/nicobailon/pi-web-access | `0.49.0` | Pi 审计/Kali 运行时扩展（网页检索与内容抓取，需显式开启 egress） | `MIT` |
 | **pi-observational-memory** | https://github.com/elpapi42/pi-observational-memory | `3.1.4` | Pi 观测记忆与上下文压缩扩展（经 DeepSonar 受审 wrapper 接入 Gateway） | `MIT` |
