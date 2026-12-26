@@ -295,8 +295,8 @@ export const projectKnowledgeApi = {
     if (input.kind) params.set("kind", input.kind);
     if (input.status) params.set("status", input.status);
     if (input.query) params.set("query", input.query);
-    if (input.sort && input.sort !== DEFAULT_KNOWLEDGE_LIST_SORT) params.set("sort", input.sort);
-    if (input.order && input.order !== DEFAULT_KNOWLEDGE_LIST_ORDER) params.set("order", input.order);
+    if (input.sort) params.set("sort", input.sort);
+    if (input.order) params.set("order", input.order);
     params.set("offset", String(input.offset ?? 0));
     params.set("limit", String(input.limit ?? 20));
     return request<Page<GlobalKnowledgeItem>>(`/knowledge?${params}`, "GET", undefined, { signal });
@@ -330,8 +330,8 @@ export const projectKnowledgeApi = {
     if (input.kind) params.set("kind", input.kind);
     if (input.status) params.set("status", input.status);
     if (input.query) params.set("query", input.query);
-    if (input.sort && input.sort !== DEFAULT_KNOWLEDGE_LIST_SORT) params.set("sort", input.sort);
-    if (input.order && input.order !== DEFAULT_KNOWLEDGE_LIST_ORDER) params.set("order", input.order);
+    if (input.sort) params.set("sort", input.sort);
+    if (input.order) params.set("order", input.order);
     params.set("offset", String(input.offset ?? 0));
     params.set("limit", String(input.limit ?? 20));
     return request<Page<KnowledgeItem>>(`${base(projectId)}?${params}`, "GET", undefined, { signal });
