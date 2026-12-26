@@ -5,6 +5,8 @@ import { buildOpenApiDocument } from "../../openapi.js";
 import {
   ACTIVE_JOB_STATUSES_FOR_RETENTION,
   buildSharedAssetUsageSummary,
+  DEFAULT_SHARED_ASSET_RETENTION_DAYS,
+  DEFAULT_SHARED_ASSET_RETENTION_ENABLED,
   evaluateSharedAssetRetention,
   startSharedAssetRetentionCleanup,
 } from "./usage-retention.js";
@@ -57,7 +59,10 @@ test("#1807 使用统计严格区分候选、服务端访问成功、失败/不�
   assert.equal(deliveredAndCited.last_used_at, "2026-12-23T09:30:00.000Z");
 });
 
-test("#1807 保留策略默认关闭且双版本保护成立：旧版 v1 未使用不会触发整项资产归档", () => {
+test("#1807 保留策略默认开启 90 天且支持显式关闭，双版本保护成立：旧版 v1 未使用不会触发整项资产归档", () => {
+  assert.equal(DEFAULT_SHARED_ASSET_RETENTION_ENABLED, true);
+  assert.equal(DEFAULT_SHARED_ASSET_RETENTION_DAYS, 90);
+
   const emptyFacts = {
     deliveredCount: 0,
     citedCount: 0,
@@ -66,7 +71,38 @@ test("#1807 保留策略默认关闭且双版本保护成立：旧版 v1 未使�
     lastOkAccessAt: null,
   };
 
-  // 默认关闭：即便超过 180 天且无使用记录，绝不自动归档
+  // 默认 90 天策略：89 天未到期受保护，91 天且无使用记录进入可恢复归档
+  const withinDefault = evaluateSharedAssetRetention({
+    scopeType: "project",
+    status: "active",
+    policy: {
+      retention_enabled: DEFAULT_SHARED_ASSET_RETENTION_ENABLED,
+      retention_days: DEFAULT_SHARED_ASSET_RETENTION_DAYS,
+    },
+    latestVersionCreatedAt: new Date(NOW.getTime() - 89 * DAY),
+    now: NOW,
+    assetFacts: emptyFacts,
+  });
+  assert.equal(withinDefault.eligible, false);
+  assert.deepEqual(withinDefault.hold_reasons, ["within_retention_window"]);
+  assert.equal(withinDefault.expires_at, new Date(NOW.getTime() + 1 * DAY).toISOString());
+
+  const expiredDefault = evaluateSharedAssetRetention({
+    scopeType: "project",
+    status: "active",
+    policy: {
+      retention_enabled: DEFAULT_SHARED_ASSET_RETENTION_ENABLED,
+      retention_days: DEFAULT_SHARED_ASSET_RETENTION_DAYS,
+    },
+    latestVersionCreatedAt: new Date(NOW.getTime() - 91 * DAY),
+    now: NOW,
+    assetFacts: emptyFacts,
+  });
+  assert.equal(expiredDefault.eligible, true);
+  assert.equal(expiredDefault.action, "archive");
+  assert.deepEqual(expiredDefault.hold_reasons, []);
+
+  // 显式关闭：即便超过 180 天且无使用记录，绝不自动归档
   const disabled = evaluateSharedAssetRetention({
     scopeType: "project",
     status: "active",

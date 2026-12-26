@@ -102,8 +102,8 @@ if (!testDatabaseUrl) {
         assert.deepEqual(await read(), {
           project_id: projectId,
           platform_enabled: false,
-          retention_enabled: false,
-          retention_days: null,
+          retention_enabled: true,
+          retention_days: 90,
           retention_action: "archive",
           revision: 0,
         });
@@ -518,7 +518,7 @@ if (!testDatabaseUrl) {
           [[1, null, undefined], [2, 1, "openapi"]]);
       });
 
-      await t.test("#1807 关闭策略和预览均不归档，归档恢复保留各版本原件及报告、知识和技能目录引用", async () => {
+      await t.test("#1807 默认开启 90 天保留策略，显式关闭和预览均不归档，归档恢复保留各版本原件及报告、知识和技能目录引用", async () => {
         const auth = { authorization: headers.authorization };
         const directory = `/projects/${projectId}/shared-assets`;
         const original = Buffer.from("共享的第一版\n");
@@ -534,7 +534,7 @@ if (!testDatabaseUrl) {
         const updated = await app.inject({ method: "POST", url: `/shared-assets/${asset.id}/versions`,
           headers: { ...auth, "content-type": "application/octet-stream", "x-expected-version": "1" }, payload: current });
         assert.equal(updated.statusCode, 200, updated.payload);
-        await sql`UPDATE shared_asset_versions SET created_at = now() - interval '90 days' WHERE asset_id IN (${asset.id}, ${cited.id})`;
+        await sql`UPDATE shared_asset_versions SET created_at = now() - interval '91 days' WHERE asset_id IN (${asset.id}, ${cited.id})`;
         const reportId = randomUUID();
         await sql`INSERT INTO task_reports (id, canvas_id, project_id, version, status, input_uri, input_sha256)
           VALUES (${reportId}, ${canvasId}, ${projectId}, 1, 'succeeded', 'retention.json', ${cited.content_sha256})`;
@@ -562,7 +562,24 @@ if (!testDatabaseUrl) {
           for (const row of rows) assert.equal(row.archived_at !== null, row.status === "archived");
         };
         const sweep = (dry_run?: boolean) => app.inject({ method: "POST", url: `${directory}/retention/sweep`, headers: auth, payload: { dry_run } });
-        assert.deepEqual(await sharedModule.runSharedAssetRetentionCleanupPass(), { projectsScanned: 0, archivedCount: 0 });
+        // 未写入策略行时默认开启 90 天策略，预览应命中未引用的到期资产且保护被引用资产。
+        const defaultPreview = await sweep();
+        assert.equal(defaultPreview.statusCode, 200, defaultPreview.payload);
+        assert.equal(defaultPreview.json().retention_enabled, true);
+        assert.equal(defaultPreview.json().retention_days, 90);
+        assert.equal(defaultPreview.json().dry_run, true);
+        assert.equal(defaultPreview.json().archived_count, 0);
+        assert.equal(defaultPreview.json().protected_counts.cited_by_report, 1);
+        assert.deepEqual(defaultPreview.json().candidates.map((item: { asset_id: string }) => item.asset_id), [asset.id]);
+        await assertStatus("active");
+
+        // 显式关闭保留策略后，后台巡检跳过本项目（只扫描未关闭的 otherProjectId），且非干跑 sweep 返回 409。
+        const disablePolicy = await app.inject({ method: "PATCH", url: `${directory}/policy`, headers: auth,
+          payload: { retention_enabled: false } });
+        assert.equal(disablePolicy.statusCode, 200, disablePolicy.payload);
+        assert.equal(disablePolicy.json().retention_enabled, false);
+        assert.deepEqual(await sharedModule.runSharedAssetRetentionCleanupPass(), { projectsScanned: 1, archivedCount: 0 });
+        await assertStatus("active");
         const disabled = await sweep(false);
         assert.equal(disabled.statusCode, 409);
         assert.equal(disabled.json().error, "asset_retention_disabled");
@@ -624,7 +641,7 @@ if (!testDatabaseUrl) {
         const applied = await sweep(false);
         assert.equal(applied.statusCode, 200, applied.payload);
         assert.equal(applied.json().archived_count, 1);
-        assert.deepEqual(await sharedModule.runSharedAssetRetentionCleanupPass(), { projectsScanned: 1, archivedCount: 0 });
+        assert.deepEqual(await sharedModule.runSharedAssetRetentionCleanupPass(), { projectsScanned: 2, archivedCount: 0 });
         await assertStatus("archived");
         const restored = await app.inject({ method: "POST", url: `/shared-assets/${asset.id}/restore`, headers: auth });
         assert.equal(restored.statusCode, 200, restored.payload);

@@ -142,8 +142,8 @@ export function testSharedAssetRebuild(version: number, commit: string) {
         ...history,
         shared_asset_project_policies: {
           ...(history.shared_asset_project_policies as Record<string, unknown>),
-          retention_enabled: false,
-          retention_days: null,
+          retention_enabled: true,
+          retention_days: 90,
           retention_action: "archive",
         },
       };
