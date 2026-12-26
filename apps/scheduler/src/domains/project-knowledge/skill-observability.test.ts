@@ -551,3 +551,207 @@ test("观察组占比分子严格限定在观察组交集内：组外记录不�
     );
   }
 });
+
+test("逐 Skill 优化信号、历史无 returned_selectors 诚实为 null 与平台 API 汇总", () => {
+  const projectId = randomUUID();
+  const job1: ObservabilityJobInput = {
+    id: randomUUID(),
+    type: "explore",
+    transcript_uri: "evidence://1",
+    agent_snapshot_json: makeSnapshot({ externalSources: [{ module_count: 3 }] }),
+  };
+  const job2: ObservabilityJobInput = {
+    id: randomUUID(),
+    type: "explore",
+    transcript_uri: "evidence://2",
+    agent_snapshot_json: makeSnapshot({ externalSources: [{ module_count: 3 }] }),
+  };
+  const job3: ObservabilityJobInput = {
+    id: randomUUID(),
+    type: "verify",
+    transcript_uri: "evidence://3",
+    agent_snapshot_json: makeSnapshot({ externalSources: [{ module_count: 3 }] }),
+  };
+
+  // 1) 无 returned_selectors 的历史审计：search_hit_count 与 searched_not_pulled_count 必须为 null
+  const legacy = computeProjectSkillObservability({
+    projectId,
+    samplingSnapshotAt: SNAPSHOT_AT,
+    filters: {},
+    projectSkillCount: 1,
+    projectMemoryCount: 0,
+    externalSourceCount: 1,
+    externalModuleCount: 3,
+    liveReadable: true,
+    jobs: [job1],
+    usages: [
+      {
+        job_id: job1.id,
+        attempt_id: "att-1",
+        selector: "official:sqli-check",
+        content_sha256: HASH_A,
+        feedback_json: null,
+        created_at: "2026-12-26T08:00:00.000Z",
+      },
+    ],
+    auditEvidence: [{ job_id: job1.id, action: "project_knowledge.skill_query_matched" }],
+  });
+  const legacyParsed = SkillObservabilitySummarySchema.parse(legacy);
+  assert.equal(legacyParsed.skill_items.length, 1);
+  assert.equal(legacyParsed.skill_items[0]!.search_hit_count, null);
+  assert.equal(legacyParsed.skill_items[0]!.searched_not_pulled_count, null);
+  assert.equal(legacyParsed.skill_items[0]!.pull_count_source, "dedup");
+
+  // 2) 含 returned_selectors 与 platform_api 调用的完整聚合与确定性优先级排序
+  const summary = computeProjectSkillObservability({
+    projectId,
+    samplingSnapshotAt: SNAPSHOT_AT,
+    filters: {},
+    projectSkillCount: 1,
+    projectMemoryCount: 0,
+    externalSourceCount: 1,
+    externalModuleCount: 3,
+    liveReadable: true,
+    jobs: [job1, job2, job3],
+    usages: [
+      {
+        job_id: job1.id,
+        attempt_id: "att-1",
+        selector: "project:auth-bypass",
+        content_sha256: HASH_A,
+        feedback_json: { adopted: true, outcome: "helpful" },
+        created_at: "2026-12-26T09:00:00.000Z",
+      },
+      {
+        job_id: job2.id,
+        attempt_id: "att-1",
+        selector: "official:ssrf-guide",
+        content_sha256: HASH_A,
+        feedback_json: { adopted: false, outcome: "unhelpful" },
+        created_at: "2026-12-26T09:05:00.000Z",
+      },
+    ],
+    auditEvidence: [
+      {
+        job_id: job1.id,
+        action: "project_knowledge.skill_query_matched",
+        after_json: { returned_selectors: ["project:auth-bypass", "official:idor-check"] },
+        at: "2026-12-26T08:59:00.000Z",
+      },
+      {
+        job_id: job2.id,
+        action: "project_knowledge.skill_query_matched",
+        after_json: { returned_selectors: ["official:idor-check", "official:ssrf-guide"] },
+        at: "2026-12-26T09:01:00.000Z",
+      },
+      {
+        job_id: job3.id,
+        action: "project_knowledge.skill_query_matched",
+        after_json: { returned_selectors: ["official:idor-check"] },
+        at: "2026-12-26T09:10:00.000Z",
+      },
+      {
+        job_id: job1.id,
+        action: "project_knowledge.skill_pull_requested",
+        after_json: { selector: "project:auth-bypass", request_count: 1 },
+        at: "2026-12-26T09:00:00.000Z",
+      },
+      {
+        job_id: job3.id,
+        action: "project_knowledge.skill_pull_failed",
+        after_json: { selector: "official:broken-skill" },
+        at: "2026-12-26T09:12:00.000Z",
+      },
+      {
+        job_id: job1.id,
+        action: "platform_api.operation_called",
+        result: "ok",
+        after_json: { operation: "emit_progress", status_code: 200, duration_ms: 40 },
+        at: "2026-12-26T09:00:10.000Z",
+      },
+      {
+        job_id: job1.id,
+        action: "platform_api.operation_called",
+        result: "denied",
+        error_code: "OPERATION_NOT_ALLOWED",
+        after_json: { operation: "emit_finding", status_code: 403, duration_ms: 12 },
+        at: "2026-12-26T09:00:20.000Z",
+      },
+      {
+        job_id: job2.id,
+        action: "platform_api.operation_called",
+        result: "ok",
+        after_json: { operation: "emit_progress", status_code: 200, duration_ms: 60 },
+        at: "2026-12-26T09:02:00.000Z",
+      },
+    ],
+  });
+  const parsed = SkillObservabilitySummarySchema.parse(summary);
+  assert.deepEqual(
+    parsed.skill_items.map((item) => [item.selector, item.optimization_signal]),
+    [
+      ["official:broken-skill", "pull_errors"],
+      ["official:ssrf-guide", "unhelpful_feedback"],
+      ["official:idor-check", "high_drop_off"],
+      ["project:auth-bypass", "healthy"],
+    ],
+  );
+  const idor = parsed.skill_items.find((item) => item.selector === "official:idor-check")!;
+  assert.equal(idor.search_hit_count, 3);
+  assert.equal(idor.searched_not_pulled_count, 3);
+  assert.equal(parsed.platform_api_summary.length, 2);
+  assert.equal(parsed.platform_api_summary[0]!.operation, "emit_progress");
+  assert.equal(parsed.platform_api_summary[0]!.total_calls, 2);
+  assert.equal(parsed.platform_api_summary[0]!.avg_duration_ms, 50);
+
+  // 3) 单 Job 明细：同时返回 skill_records（含 searched_only）与 platform_api_calls 时间线
+  const jobSummary = computeJobSkillObservability({
+    job: job1,
+    liveReadable: true,
+    usages: [
+      {
+        job_id: job1.id,
+        attempt_id: "att-1",
+        selector: "project:auth-bypass",
+        content_sha256: HASH_A,
+        feedback_json: { adopted: true, outcome: "helpful" },
+        created_at: "2026-12-26T09:00:00.000Z",
+      },
+    ],
+    auditEvidence: [
+      {
+        job_id: job1.id,
+        action: "project_knowledge.skill_query_matched",
+        after_json: { returned_selectors: ["project:auth-bypass", "official:idor-check"] },
+        at: "2026-12-26T08:59:00.000Z",
+      },
+      {
+        job_id: job1.id,
+        action: "platform_api.operation_called",
+        result: "ok",
+        after_json: { operation: "emit_progress", status_code: 200, duration_ms: 40 },
+        at: "2026-12-26T09:00:10.000Z",
+      },
+      {
+        job_id: job1.id,
+        action: "platform_api.operation_called",
+        result: "denied",
+        error_code: "OPERATION_NOT_ALLOWED",
+        after_json: { operation: "emit_finding", status_code: 403, duration_ms: 12 },
+        at: "2026-12-26T09:00:20.000Z",
+      },
+    ],
+  });
+  assert.deepEqual(
+    jobSummary.skill_records.map((r) => [r.selector, r.status]),
+    [
+      ["project:auth-bypass", "adopted"],
+      ["official:idor-check", "searched_only"],
+    ],
+  );
+  assert.equal(jobSummary.platform_api_calls.length, 2);
+  assert.equal(jobSummary.platform_api_calls[0]!.operation, "emit_finding");
+  assert.equal(jobSummary.platform_api_calls[0]!.status, "denied");
+  assert.equal(jobSummary.platform_api_calls[0]!.error_code, "OPERATION_NOT_ALLOWED");
+  assert.equal(jobSummary.platform_api_summary.length, 2);
+});

@@ -109,15 +109,17 @@ export function createKnowledgeRuntime(input: {
       }
       if (operation === "pull_skill") {
         let selectorKind: "project" | "external" | "unknown" = "unknown";
+        let auditedSelector: string | null = null;
         try {
           const payload = PullSkillPayload.parse(context.input);
+          auditedSelector = payload.selector;
           selectorKind = payload.selector.startsWith("project:") ? "project" : "external";
           await recordSkillRuntimeAudit(input.db, {
             action: SKILL_AUDIT_ACTIONS.pullRequested,
             projectId: context.projectId,
             jobId: context.jobId,
             result: "ok",
-            after: { operation, request_count: 1, selector_kind: selectorKind },
+            after: { operation, request_count: 1, selector_kind: selectorKind, selector: auditedSelector },
           });
           let skill, entry;
           if (payload.selector.startsWith("project:")) {
@@ -155,7 +157,11 @@ export function createKnowledgeRuntime(input: {
             jobId: context.jobId,
             result: isDenied ? "denied" : "error",
             errorCode,
-            after: { operation, selector_kind: selectorKind },
+            after: {
+              operation,
+              selector_kind: selectorKind,
+              ...(auditedSelector ? { selector: auditedSelector } : {}),
+            },
           });
           throw pullError;
         }
@@ -179,6 +185,7 @@ export function createKnowledgeRuntime(input: {
           matched_count: all.length,
           returned_count: page.length,
           has_query: Boolean(query?.trim()),
+          ...(all.length > 0 ? { returned_selectors: page.map((item) => item.selector) } : {}),
         },
       });
       return {

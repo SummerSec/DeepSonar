@@ -105,7 +105,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         (SELECT COUNT(*)::int FROM canvas_nodes n WHERE n.canvas_id = c.id AND n.node_type = 'finding' AND n.status = 'confirmed') AS confirmed_count,
         (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
            AND j.status = 'waiting_human') AS waiting_human_count,
-        -- 仅检测非「待核实网关用量」类的 effect_pending / unknown 外部操作；false 不代表所有账目或用量均已结清。
+        -- 仅检测已离开活跃执行或结果未知（非「待核实网关用量」）的外部操作。
         EXISTS (
           SELECT 1 FROM jobs j
           JOIN job_attempts a ON a.job_id = j.id
@@ -113,7 +113,15 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
           LEFT JOIN job_usage_ledger l
             ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = j.project_id
           WHERE j.canvas_id = c.id
-            AND (e.status = 'effect_pending' OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(sql)}))
+            AND (
+              (e.status = 'effect_pending'
+                AND (
+                  j.status NOT IN ('pending','claimed','provisioning','running','waiting_human')
+                  OR a.status <> 'active'
+                  OR a.finished_at IS NOT NULL
+                ))
+              OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(sql)})
+            )
         ) AS has_unsettled_effect,
         lj.last_job_id, lj.last_job_status, lj.last_job_priority, lj.last_job_at,
         finished.last_terminal_job_id, finished.last_terminal_job_status
@@ -186,7 +194,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
          ORDER BY n.updated_at DESC LIMIT 1) AS root_status,
         (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
            AND j.status = 'waiting_human') AS waiting_human_count,
-        -- 仅检测非「待核实网关用量」类的 effect_pending / unknown 外部操作；false 不代表所有账目或用量均已结清。
+        -- 仅检测已离开活跃执行或结果未知（非「待核实网关用量」）的外部操作。
         EXISTS (
           SELECT 1 FROM jobs j
           JOIN job_attempts a ON a.job_id = j.id
@@ -194,7 +202,15 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
           LEFT JOIN job_usage_ledger l
             ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = j.project_id
           WHERE j.canvas_id = c.id
-            AND (e.status = 'effect_pending' OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(sql)}))
+            AND (
+              (e.status = 'effect_pending'
+                AND (
+                  j.status NOT IN ('pending','claimed','provisioning','running','waiting_human')
+                  OR a.status <> 'active'
+                  OR a.finished_at IS NOT NULL
+                ))
+              OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(sql)})
+            )
         ) AS has_unsettled_effect,
         lj.last_job_id, lj.last_job_status,
         (SELECT n.status FROM canvas_nodes n

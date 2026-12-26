@@ -12,7 +12,10 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import {
   SkillObservabilityFiltersSchema,
+  type JobPlatformApiCall,
   type JobSkillObservabilitySummary,
+  type JobSkillRecord,
+  type PlatformApiOperationSummary,
   type SkillObservabilityClientReadEvidence,
   type SkillObservabilityCountOrUnknown,
   type SkillObservabilityFeedbackStatus,
@@ -20,7 +23,9 @@ import {
   type SkillObservabilityPullStatus,
   type SkillObservabilityQueryStatus,
   type SkillObservabilityReadability,
+  type SkillObservabilitySkillItem,
   type SkillObservabilitySummary,
+  type SkillOptimizationSignal,
 } from "@deepsonar/shared-types";
 import { actorHasScope, type Actor } from "../../auth.js";
 import { sql } from "../../db.js";
@@ -41,12 +46,145 @@ export const SKILL_AUDIT_ACTIONS = {
   builtinRead: "project_knowledge.builtin_instruction_read",
 } as const;
 
+export const PLATFORM_API_CALLED_ACTION = "platform_api.operation_called";
+
 export const SKILL_OBSERVABILITY_DATA_NOTES: readonly string[] = Object.freeze([
-  "观察组占比（业务 Skill 有拉取记录 Job 数 / 获授权且冻结目录非空 Job 数）不代表请求失败率或实际采用率。",
-  "去重使用记录按 (job_id, attempt_id, selector, content_sha256) 去重；缺少请求级审计证据时，请求次数保持未知。",
-  "project-memory:* 与内置控制说明单独分列，不计入业务 Skill 拉取记录。",
-  "缺失会话归档不代表未读，缺失采用反馈不代表未采用；历史授权不证明当时具备实时读取条件。",
+  "统计仅覆盖当前筛选范围与已有审计记录。",
+  "去重使用记录按 (job_id, attempt_id, selector, content_sha256) 去重；缺少请求级审计证据时请求次数保持未知。",
+  "project-memory:* 与内置控制说明与业务 Skill 分开统计。",
+  "历史审计缺少 returned_selectors 时，搜索命中与搜中未用保持未知（—）。",
 ]);
+
+function skillSourceKind(selector: string): "project" | "external" {
+  return selector.startsWith("project:") || selector.startsWith("project-skill:")
+    ? "project"
+    : "external";
+}
+
+function toIsoStringOrNull(value: string | Date | null | undefined): string | null {
+  if (!value) return null;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+function maxIso(a: string | null, b: string | null): string | null {
+  if (!a) return b;
+  if (!b) return a;
+  return b > a ? b : a;
+}
+
+function isUnhelpfulFeedback(feedback: Record<string, unknown> | null): boolean {
+  if (!feedback || typeof feedback !== "object") return false;
+  const outcome = typeof feedback.outcome === "string" ? feedback.outcome.toLowerCase() : "";
+  if (outcome === "unhelpful" || outcome === "harmful" || outcome === "ineffective") return true;
+  if (feedback.helpful === false || feedback.useful === false) return true;
+  return false;
+}
+
+function readFeedbackOutcome(feedback: Record<string, unknown> | null): string | null {
+  if (!feedback || typeof feedback !== "object") return null;
+  if (typeof feedback.outcome === "string" && feedback.outcome.trim()) return feedback.outcome.trim();
+  if (feedback.adopted === true) return "已采用";
+  if (feedback.helpful === true || feedback.useful === true) return "有帮助";
+  if (feedback.helpful === false || feedback.useful === false) return "无帮助";
+  return null;
+}
+
+function readReturnedSelectors(after: Record<string, unknown> | null | undefined): string[] | null {
+  if (!after || typeof after !== "object") return null;
+  const raw = after.returned_selectors;
+  if (!Array.isArray(raw)) return null;
+  return raw
+    .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    .filter(isBusinessSkillSelector);
+}
+
+function readAuditSelector(after: Record<string, unknown> | null | undefined): string | null {
+  if (!after || typeof after !== "object") return null;
+  const raw = after.selector;
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  return isBusinessSkillSelector(raw) ? raw.trim() : null;
+}
+
+function aggregatePlatformApiCalls(
+  auditRows: readonly ObservabilityAuditInput[],
+): { calls: JobPlatformApiCall[]; summary: PlatformApiOperationSummary[] } {
+  const calls: JobPlatformApiCall[] = [];
+  const buckets = new Map<string, {
+    operation: string;
+    total: number;
+    ok: number;
+    denied: number;
+    error: number;
+    durationSum: number;
+    durationCount: number;
+    lastAt: string | null;
+  }>();
+
+  for (const row of auditRows) {
+    if (row.action !== PLATFORM_API_CALLED_ACTION) continue;
+    const after = row.after_json;
+    const operation = after && typeof after.operation === "string" && after.operation.trim()
+      ? after.operation.trim()
+      : null;
+    if (!operation) continue;
+    const rawCode = after && typeof after.status_code === "number" && Number.isFinite(after.status_code)
+      ? Math.round(after.status_code)
+      : null;
+    const statusCode = rawCode !== null && rawCode >= 100 && rawCode <= 599 ? rawCode : null;
+    const status: "ok" | "denied" | "error" =
+      row.result === "ok" || (statusCode !== null && statusCode >= 200 && statusCode < 300)
+        ? "ok"
+        : row.result === "denied" || statusCode === 403
+          ? "denied"
+          : "error";
+    const rawDuration = after && typeof after.duration_ms === "number" && Number.isFinite(after.duration_ms)
+      ? Math.max(0, Math.round(after.duration_ms))
+      : null;
+    const at = toIsoStringOrNull(row.at) ?? new Date(0).toISOString();
+    const errorCode = typeof row.error_code === "string" && row.error_code.trim() ? row.error_code.trim() : null;
+
+    calls.push({ operation, status, status_code: statusCode, error_code: errorCode, duration_ms: rawDuration, at });
+
+    let bucket = buckets.get(operation);
+    if (!bucket) {
+      bucket = { operation, total: 0, ok: 0, denied: 0, error: 0, durationSum: 0, durationCount: 0, lastAt: null };
+      buckets.set(operation, bucket);
+    }
+    bucket.total += 1;
+    if (status === "ok") bucket.ok += 1;
+    else if (status === "denied") bucket.denied += 1;
+    else bucket.error += 1;
+    if (rawDuration !== null) {
+      bucket.durationSum += rawDuration;
+      bucket.durationCount += 1;
+    }
+    bucket.lastAt = maxIso(bucket.lastAt, toIsoStringOrNull(row.at));
+  }
+
+  calls.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+  const summary: PlatformApiOperationSummary[] = [...buckets.values()]
+    .map((b) => ({
+      operation: b.operation,
+      total_calls: b.total,
+      ok_calls: b.ok,
+      denied_calls: b.denied,
+      error_calls: b.error,
+      avg_duration_ms: b.durationCount > 0 ? Math.round(b.durationSum / b.durationCount) : null,
+      last_called_at: b.lastAt,
+    }))
+    .sort((a, b) => b.total_calls - a.total_calls || a.operation.localeCompare(b.operation));
+
+  return { calls: calls.slice(0, 200), summary };
+}
+
+const SIGNAL_PRIORITY: Record<SkillOptimizationSignal, number> = {
+  pull_errors: 0,
+  unhelpful_feedback: 1,
+  high_drop_off: 2,
+  healthy: 3,
+  unused_in_catalog: 4,
+};
 
 export function isBusinessSkillSelector(selector: string): boolean {
   return !selector.startsWith(PROJECT_MEMORY_PREFIX);
@@ -138,12 +276,17 @@ export interface ObservabilityUsageInput {
   selector: string;
   content_sha256: string;
   feedback_json: Record<string, unknown> | null;
+  created_at?: string | Date | null;
 }
 
 export interface ObservabilityAuditInput {
   job_id: string | null;
   action: string;
   request_count?: number | null;
+  after_json?: Record<string, unknown> | null;
+  result?: string | null;
+  error_code?: string | null;
+  at?: string | Date | null;
 }
 
 export interface ProjectSkillObservabilityComputeInput {
@@ -298,6 +441,151 @@ export function computeProjectSkillObservability(
     }
   }
 
+  // 逐 Skill 聚合：使用/搜索命中/搜中未用/反馈/拉取异常与确定性优化信号。
+  interface SkillBucket {
+    selector: string;
+    searchHits: number;
+    hasSearchEvidence: boolean;
+    searchedJobs: Set<string>;
+    pulledJobs: Set<string>;
+    pullRequestJobs: Set<string>;
+    pullRequests: number;
+    dedupUsages: number;
+    pullDenied: number;
+    pullFailed: number;
+    adoptedCount: number;
+    feedbackRecorded: number;
+    feedbackUnhelpful: number;
+    lastUsedAt: string | null;
+  }
+  const skillBuckets = new Map<string, SkillBucket>();
+  const ensureSkill = (selector: string): SkillBucket => {
+    let bucket = skillBuckets.get(selector);
+    if (!bucket) {
+      bucket = {
+        selector,
+        searchHits: 0,
+        hasSearchEvidence: false,
+        searchedJobs: new Set(),
+        pulledJobs: new Set(),
+        pullRequestJobs: new Set(),
+        pullRequests: 0,
+        dedupUsages: 0,
+        pullDenied: 0,
+        pullFailed: 0,
+        adoptedCount: 0,
+        feedbackRecorded: 0,
+        feedbackUnhelpful: 0,
+        lastUsedAt: null,
+      };
+      skillBuckets.set(selector, bucket);
+    }
+    return bucket;
+  };
+  let anySearchSelectorEvidence = false;
+  const seenSkillUsageKeys = new Set<string>();
+  for (const usage of input.usages) {
+    if (!jobIds.has(usage.job_id) || !isBusinessSkillSelector(usage.selector)) continue;
+    const dedupKey = `${usage.job_id}\0${usage.attempt_id}\0${usage.selector}\0${usage.content_sha256}`;
+    if (seenSkillUsageKeys.has(dedupKey)) continue;
+    seenSkillUsageKeys.add(dedupKey);
+    const bucket = ensureSkill(usage.selector);
+    bucket.dedupUsages += 1;
+    bucket.pulledJobs.add(usage.job_id);
+    if (usage.feedback_json && typeof usage.feedback_json === "object") {
+      bucket.feedbackRecorded += 1;
+      if (usage.feedback_json.adopted === true) bucket.adoptedCount += 1;
+      if (isUnhelpfulFeedback(usage.feedback_json)) bucket.feedbackUnhelpful += 1;
+    }
+    bucket.lastUsedAt = maxIso(bucket.lastUsedAt, toIsoStringOrNull(usage.created_at));
+  }
+  for (const row of auditRows) {
+    const n = typeof row.request_count === "number" && Number.isSafeInteger(row.request_count) && row.request_count > 0
+      ? row.request_count
+      : 1;
+    const rowAt = toIsoStringOrNull(row.at);
+    if (row.action === SKILL_AUDIT_ACTIONS.queryMatched) {
+      const returned = readReturnedSelectors(row.after_json);
+      if (returned !== null) {
+        anySearchSelectorEvidence = true;
+        const uniqueInQuery = new Set(returned);
+        for (const selector of uniqueInQuery) {
+          const bucket = ensureSkill(selector);
+          bucket.hasSearchEvidence = true;
+          bucket.searchHits += 1;
+          if (row.job_id) bucket.searchedJobs.add(row.job_id);
+        }
+      }
+      continue;
+    }
+    const selector = readAuditSelector(row.after_json);
+    if (!selector) continue;
+    const bucket = ensureSkill(selector);
+    if (row.action === SKILL_AUDIT_ACTIONS.pullRequested) {
+      bucket.pullRequests += n;
+      if (row.job_id) bucket.pullRequestJobs.add(row.job_id);
+      bucket.lastUsedAt = maxIso(bucket.lastUsedAt, rowAt);
+    } else if (row.action === SKILL_AUDIT_ACTIONS.pullDenied) {
+      bucket.pullDenied += n;
+    } else if (row.action === SKILL_AUDIT_ACTIONS.pullFailed) {
+      bucket.pullFailed += n;
+    }
+  }
+  const skillItems: SkillObservabilitySkillItem[] = [...skillBuckets.values()]
+    .map((b) => {
+      const pullCount = b.pullRequests > 0 ? b.pullRequests : b.dedupUsages;
+      const pullCountSource: "exact" | "dedup" = b.pullRequests > 0 ? "exact" : "dedup";
+      const allPulledJobs = new Set([...b.pulledJobs, ...b.pullRequestJobs]);
+      const searchHitCount = anySearchSelectorEvidence ? b.searchHits : null;
+      let searchedNotPulledCount: number | null = null;
+      if (anySearchSelectorEvidence) {
+        if (b.searchedJobs.size > 0) {
+          let miss = 0;
+          for (const jid of b.searchedJobs) {
+            if (!allPulledJobs.has(jid)) miss += 1;
+          }
+          searchedNotPulledCount = miss;
+        } else {
+          searchedNotPulledCount = 0;
+        }
+      }
+      let signal: SkillOptimizationSignal = "healthy";
+      if (b.pullDenied + b.pullFailed > 0) signal = "pull_errors";
+      else if (b.feedbackUnhelpful > 0) signal = "unhelpful_feedback";
+      else if (
+        searchHitCount !== null &&
+        searchHitCount >= 2 &&
+        (pullCount === 0 || (searchedNotPulledCount ?? 0) / Math.max(1, b.searchedJobs.size || searchHitCount) >= 0.7)
+      ) {
+        signal = "high_drop_off";
+      }
+      return {
+        selector: b.selector,
+        source_kind: skillSourceKind(b.selector),
+        search_hit_count: searchHitCount,
+        pull_count: pullCount,
+        pull_count_source: pullCountSource,
+        pulled_jobs: allPulledJobs.size,
+        searched_not_pulled_count: searchedNotPulledCount,
+        pull_denied_count: b.pullDenied,
+        pull_failed_count: b.pullFailed,
+        adopted_count: b.adoptedCount,
+        feedback_recorded_count: b.feedbackRecorded,
+        feedback_unhelpful_count: b.feedbackUnhelpful,
+        last_used_at: b.lastUsedAt,
+        optimization_signal: signal,
+      };
+    })
+    .sort((a, b) => {
+      const pDiff = SIGNAL_PRIORITY[a.optimization_signal] - SIGNAL_PRIORITY[b.optimization_signal];
+      if (pDiff !== 0) return pDiff;
+      const aVol = (a.search_hit_count ?? 0) + a.pull_count;
+      const bVol = (b.search_hit_count ?? 0) + b.pull_count;
+      return bVol - aVol || a.selector.localeCompare(b.selector);
+    });
+
+  const { summary: platformApiSummary } = aggregatePlatformApiCalls(auditRows);
+
   const totalJobs = input.jobs.length;
   const archiveCovered = archiveCoveredJobIds.size;
   const archiveMissing = Math.max(0, totalJobs - archiveCovered);
@@ -359,6 +647,8 @@ export function computeProjectSkillObservability(
       client_read_confirmed_jobs: countOrUnknown(hasClientReadEvidence, clientReadConfirmedJobs.size),
       client_read_unknown_jobs: clientReadUnknownJobs,
     },
+    skill_items: skillItems,
+    platform_api_summary: platformApiSummary,
     data_notes: [...SKILL_OBSERVABILITY_DATA_NOTES],
   };
 }
@@ -396,13 +686,13 @@ export function computeJobSkillObservability(input: {
     }
   }
 
+  const jobAuditRows = (input.auditEvidence ?? []).filter((row) => row.job_id === input.job.id);
   const actions = new Set<string>();
   let hasRequestCount = false;
   let requestCount = 0;
   let hasBuiltinRead = false;
   let builtinReadCount = 0;
-  for (const row of input.auditEvidence ?? []) {
-    if (row.job_id !== input.job.id) continue;
+  for (const row of jobAuditRows) {
     actions.add(row.action);
     const n = typeof row.request_count === "number" && Number.isSafeInteger(row.request_count) && row.request_count > 0
       ? row.request_count
@@ -415,6 +705,114 @@ export function computeJobSkillObservability(input: {
       builtinReadCount += n;
     }
   }
+
+  // 构建单 Job 逐 Skill 明细与平台 API 调用时间线。
+  const jobSkillMap = new Map<string, {
+    selector: string;
+    searchHits: number;
+    pulled: boolean;
+    pullRequests: number;
+    pullDenied: number;
+    pullFailed: number;
+    adopted: boolean | null;
+    feedbackOutcome: string | null;
+    lastAt: string | null;
+  }>();
+  const ensureJobSkill = (selector: string) => {
+    let rec = jobSkillMap.get(selector);
+    if (!rec) {
+      rec = {
+        selector,
+        searchHits: 0,
+        pulled: false,
+        pullRequests: 0,
+        pullDenied: 0,
+        pullFailed: 0,
+        adopted: null,
+        feedbackOutcome: null,
+        lastAt: null,
+      };
+      jobSkillMap.set(selector, rec);
+    }
+    return rec;
+  };
+  const seenJobUsage = new Set<string>();
+  for (const usage of input.usages) {
+    if (usage.job_id !== input.job.id || !isBusinessSkillSelector(usage.selector)) continue;
+    const key = `${usage.job_id}\0${usage.attempt_id}\0${usage.selector}\0${usage.content_sha256}`;
+    if (seenJobUsage.has(key)) continue;
+    seenJobUsage.add(key);
+    const rec = ensureJobSkill(usage.selector);
+    rec.pulled = true;
+    if (usage.feedback_json && typeof usage.feedback_json === "object") {
+      if (usage.feedback_json.adopted === true) rec.adopted = true;
+      else if (usage.feedback_json.adopted === false && rec.adopted !== true) rec.adopted = false;
+      const outcome = readFeedbackOutcome(usage.feedback_json);
+      if (outcome) rec.feedbackOutcome = outcome;
+    }
+    rec.lastAt = maxIso(rec.lastAt, toIsoStringOrNull(usage.created_at));
+  }
+  for (const row of jobAuditRows) {
+    const n = typeof row.request_count === "number" && Number.isSafeInteger(row.request_count) && row.request_count > 0
+      ? row.request_count
+      : 1;
+    const rowAt = toIsoStringOrNull(row.at);
+    if (row.action === SKILL_AUDIT_ACTIONS.queryMatched) {
+      const returned = readReturnedSelectors(row.after_json);
+      if (returned) {
+        for (const selector of new Set(returned)) {
+          const rec = ensureJobSkill(selector);
+          rec.searchHits += 1;
+          rec.lastAt = maxIso(rec.lastAt, rowAt);
+        }
+      }
+      continue;
+    }
+    const selector = readAuditSelector(row.after_json);
+    if (!selector) continue;
+    const rec = ensureJobSkill(selector);
+    if (row.action === SKILL_AUDIT_ACTIONS.pullRequested) {
+      rec.pullRequests += n;
+      rec.lastAt = maxIso(rec.lastAt, rowAt);
+    } else if (row.action === SKILL_AUDIT_ACTIONS.pullDenied) {
+      rec.pullDenied += n;
+      rec.lastAt = maxIso(rec.lastAt, rowAt);
+    } else if (row.action === SKILL_AUDIT_ACTIONS.pullFailed) {
+      rec.pullFailed += n;
+      rec.lastAt = maxIso(rec.lastAt, rowAt);
+    }
+  }
+  const jobStatusOrder: Record<JobSkillRecord["status"], number> = {
+    adopted: 0,
+    pulled: 1,
+    failed: 2,
+    denied: 3,
+    searched_only: 4,
+  };
+  const skillRecords: JobSkillRecord[] = [...jobSkillMap.values()]
+    .map((r) => {
+      let status: JobSkillRecord["status"] = "searched_only";
+      if (r.adopted === true) status = "adopted";
+      else if (r.pulled || r.pullRequests > 0) status = "pulled";
+      else if (r.pullFailed > 0) status = "failed";
+      else if (r.pullDenied > 0) status = "denied";
+      return {
+        selector: r.selector,
+        source_kind: skillSourceKind(r.selector),
+        search_hits: r.searchHits,
+        pulled: r.pulled || r.pullRequests > 0,
+        pull_requests: r.pullRequests,
+        pull_denied: r.pullDenied,
+        pull_failed: r.pullFailed,
+        adopted: r.adopted,
+        feedback_outcome: r.feedbackOutcome,
+        status,
+        last_at: r.lastAt,
+      };
+    })
+    .sort((a, b) => jobStatusOrder[a.status] - jobStatusOrder[b.status] || a.selector.localeCompare(b.selector));
+
+  const { calls: platformApiCalls, summary: platformApiSummary } = aggregatePlatformApiCalls(jobAuditRows);
 
   const queryStatus: SkillObservabilityQueryStatus =
     seenBusiness.size > 0 || actions.has(SKILL_AUDIT_ACTIONS.queryMatched)
@@ -462,6 +860,9 @@ export function computeJobSkillObservability(input: {
     builtin_instruction_reads: countOrUnknown(hasBuiltinRead, builtinReadCount),
     evidence_label: evidenceLabel,
     adoption_label: adoptedConfirmed ? "已确认采用" : "未知",
+    skill_records: skillRecords,
+    platform_api_calls: platformApiCalls,
+    platform_api_summary: platformApiSummary,
   };
 }
 
@@ -539,20 +940,30 @@ export async function readProjectSkillObservability(
   }
 
   const jobIds = jobs.map((job) => job.id);
+  const auditActions = [...Object.values(SKILL_AUDIT_ACTIONS), PLATFORM_API_CALLED_ACTION];
   const [usages, auditRows] = jobIds.length > 0
     ? await Promise.all([
       db<Array<ObservabilityUsageInput>>`
-        SELECT job_id, attempt_id, selector, content_sha256, feedback_json
+        SELECT job_id, attempt_id, selector, content_sha256, feedback_json, created_at
         FROM project_knowledge_usages
         WHERE project_id = ${projectId}
           AND job_id = ANY(${jobIds}::uuid[])`,
-      db<Array<{ resource_id: string | null; action: string; after_json: Record<string, unknown> | null }>>`
-        SELECT resource_id, action, after_json
+      db<Array<{
+        resource_id: string | null;
+        action: string;
+        after_json: Record<string, unknown> | null;
+        result: string | null;
+        error_code: string | null;
+        at: string | Date | null;
+      }>>`
+        SELECT resource_id, action, after_json, result, error_code, at
         FROM audit_logs
         WHERE project_id = ${projectId}
           AND resource_type = 'job'
           AND resource_id = ANY(${jobIds}::text[])
-          AND action = ANY(${Object.values(SKILL_AUDIT_ACTIONS)}::text[])`,
+          AND action = ANY(${auditActions}::text[])
+        ORDER BY at DESC
+        LIMIT 5000`,
     ])
     : [[], []];
 
@@ -563,6 +974,10 @@ export async function readProjectSkillObservability(
       row.after_json && typeof row.after_json.request_count === "number"
         ? row.after_json.request_count
         : undefined,
+    after_json: row.after_json,
+    result: row.result,
+    error_code: row.error_code,
+    at: row.at,
   }));
 
   return computeProjectSkillObservability({
@@ -591,19 +1006,29 @@ export async function readJobSkillObservability(
   },
   projectId: string,
 ): Promise<JobSkillObservabilitySummary> {
+  const auditActions = [...Object.values(SKILL_AUDIT_ACTIONS), PLATFORM_API_CALLED_ACTION];
   const [externalCatalog, usages, auditRows] = await Promise.all([
     readLiveExternalCatalog(db, projectId),
     db<Array<ObservabilityUsageInput>>`
-      SELECT job_id, attempt_id, selector, content_sha256, feedback_json
+      SELECT job_id, attempt_id, selector, content_sha256, feedback_json, created_at
       FROM project_knowledge_usages
       WHERE project_id = ${projectId} AND job_id = ${job.id}`,
-    db<Array<{ resource_id: string | null; action: string; after_json: Record<string, unknown> | null }>>`
-      SELECT resource_id, action, after_json
+    db<Array<{
+      resource_id: string | null;
+      action: string;
+      after_json: Record<string, unknown> | null;
+      result: string | null;
+      error_code: string | null;
+      at: string | Date | null;
+    }>>`
+      SELECT resource_id, action, after_json, result, error_code, at
       FROM audit_logs
       WHERE project_id = ${projectId}
         AND resource_type = 'job'
         AND resource_id = ${job.id}
-        AND action = ANY(${Object.values(SKILL_AUDIT_ACTIONS)}::text[])`,
+        AND action = ANY(${auditActions}::text[])
+      ORDER BY at DESC
+      LIMIT 400`,
   ]);
 
   return computeJobSkillObservability({
@@ -622,6 +1047,10 @@ export async function readJobSkillObservability(
         row.after_json && typeof row.after_json.request_count === "number"
           ? row.after_json.request_count
           : undefined,
+      after_json: row.after_json,
+      result: row.result,
+      error_code: row.error_code,
+      at: row.at,
     })),
   });
 }

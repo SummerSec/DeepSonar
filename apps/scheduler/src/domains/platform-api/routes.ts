@@ -350,8 +350,64 @@ async function executeInvocation(
   }
 }
 
+const PLATFORM_API_CALLED_ACTION = "platform_api.operation_called";
+
+/** 尽力记录无敏感词的平台 API 调用审计，DB 不可用或异常时静默降级，绝不阻塞主调用。 */
+async function recordPlatformApiCallAudit(entry: {
+  projectId: string;
+  jobId: string;
+  operation: string;
+  readOnly: boolean;
+  statusCode: number;
+  errorCode?: string | null;
+  durationMs: number;
+}): Promise<void> {
+  try {
+    const result = entry.statusCode >= 200 && entry.statusCode < 300
+      ? "ok"
+      : entry.statusCode === 403
+        ? "denied"
+        : "error";
+    const afterJson = JSON.stringify({
+      operation: entry.operation,
+      status_code: entry.statusCode,
+      read_only: entry.readOnly,
+      duration_ms: Math.max(0, Math.round(entry.durationMs)),
+    });
+    await sql`
+      INSERT INTO audit_logs (
+        actor_type, actor_id, action, project_id,
+        resource_type, resource_id, after_json, result, error_code
+      ) VALUES (
+        'system', 'scheduler', ${PLATFORM_API_CALLED_ACTION}, ${entry.projectId},
+        'job', ${entry.jobId}, ${afterJson}::jsonb, ${result}, ${entry.errorCode ?? null}
+      )`;
+  } catch {
+    // 审计写入失败不影响主 API 响应，也不破坏无 DB 的单元测试。
+  }
+}
+
+function extractErrorCode(body: unknown): string | null {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+  const code = (body as { error_code?: unknown }).error_code;
+  return typeof code === "string" && code.length > 0 ? code.slice(0, 128) : null;
+}
+
 async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, principal: CapabilityPrincipal, definition: PlatformOperationDefinition) {
   const jobId = req.params.jobId;
+  const startedAt = Date.now();
+  const auditAndSend = (statusCode: number, body: unknown) => {
+    void recordPlatformApiCallAudit({
+      projectId: principal.projectId,
+      jobId,
+      operation: definition.operationId,
+      readOnly: Boolean(definition.readOnly),
+      statusCode,
+      errorCode: extractErrorCode(body),
+      durationMs: Date.now() - startedAt,
+    });
+    return reply.code(statusCode).send(body);
+  };
   const sendInputError = (statusCode: number, code: string, message: string) => {
     const conflict = code === "IDEMPOTENCY_KEY_CONFLICT";
     const correctable = statusCode === 400 && !conflict;
@@ -372,7 +428,7 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
     });
     body.repair.current_state_ref = `/control/v1/jobs/${jobId}/operations/${definition.operationId}`;
     body.repair.remaining_budget = {};
-    return reply.code(statusCode).send(withOperationNote(definition.operationId, statusCode, body, principal));
+    return auditAndSend(statusCode, withOperationNote(definition.operationId, statusCode, body, principal));
   };
   if (!isAllowed(principal, definition.operationId)) {
     return sendInputError(403, "OPERATION_NOT_ALLOWED", "Operation is not allowed for this Job");
@@ -400,7 +456,7 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
     idempotencyCache.set(idempotencyCacheKey(jobId, key), { operationId: "mark_job_done", inputHash: inputHash(parsed.input),
       result: invocation.then(result => ({ ...result, cacheable: true })) });
     const result = await invocation;
-    return reply.code(result.statusCode).send(withOperationNote("mark_job_done", result.statusCode, result.body, principal));
+    return auditAndSend(result.statusCode, withOperationNote("mark_job_done", result.statusCode, result.body, principal));
   }
   const owned = await readControlReceiptByKey(sql, jobId, key);
   const planRequest = PLAN_RECEIPT_OPERATIONS.includes(definition.operationId as PlanReceiptOperation)
@@ -417,7 +473,7 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
         retryable: true,
         ...(parsed.error.path ? { path: parsed.error.path } : {}),
       };
-      return reply.code(parsed.error.statusCode).send(withOperationNote(definition.operationId, parsed.error.statusCode, errorBody, principal));
+      return auditAndSend(parsed.error.statusCode, withOperationNote(definition.operationId, parsed.error.statusCode, errorBody, principal));
     }
     return sendInputError(parsed.error.statusCode, parsed.error.errorCode, parsed.error.message);
   }
@@ -429,7 +485,7 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
       return sendInputError(409,"IDEMPOTENCY_KEY_CONFLICT","Key belongs to another input or operation");
     }
     const result=await executeInvocation(principal,jobId,definition.operationId,parsed.input,parsed.eventId,key);
-    return reply.code(result.statusCode).send(withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input));
+    return auditAndSend(result.statusCode, withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input));
   }
   if (planRequest) {
     if (parsed.eventId !== key) return sendInputError(400,"PLAN_EVENT_ID_CONFLICT","Plan event id must equal Idempotency-Key");
@@ -437,7 +493,7 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
     // below, before a duplicate can resolve a workspace file or execute a decision.
     if (owned) {
       const result = await executeInvocation(principal, jobId, definition.operationId, parsed.input, parsed.eventId, key);
-      return reply.code(result.statusCode).send(withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input));
+      return auditAndSend(result.statusCode, withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input));
     }
   }
 
@@ -449,7 +505,7 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
     || definition.operationId === REQUEST_SHARED_ASSET_OPERATION
   ) {
     const result = await executeInvocation(principal, jobId, definition.operationId, parsed.input, parsed.eventId, key);
-    return reply.code(result.statusCode).send(withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input));
+    return auditAndSend(result.statusCode, withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input));
   }
   const cacheKey = idempotencyCacheKey(jobId, key);
   const requestHash = inputHash(parsed.input);
@@ -462,14 +518,14 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
       return sendInputError(409, "IDEMPOTENCY_KEY_CONFLICT", "Idempotency-Key was already used with different input");
     }
     const result = await previous.result;
-    return reply.code(result.statusCode).send(withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input));
+    return auditAndSend(result.statusCode, withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input));
   }
   const resultPromise = executeInvocation(principal, jobId, definition.operationId, parsed.input, parsed.eventId, key);
   const stored: StoredInvocation = { operationId: definition.operationId, inputHash: requestHash, result: resultPromise };
   idempotencyCache.set(cacheKey, stored);
   const result = await resultPromise;
   if (!result.cacheable && idempotencyCache.get(cacheKey) === stored) idempotencyCache.delete(cacheKey);
-  return reply.code(result.statusCode).send(withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input));
+  return auditAndSend(result.statusCode, withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input));
 }
 
 export function registerPlatformControlRoutes(
