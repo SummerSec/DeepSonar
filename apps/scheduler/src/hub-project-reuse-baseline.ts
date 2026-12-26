@@ -195,13 +195,25 @@ export function buildHubProjectReuseBaselinePrompt(
     ? Math.min(unclassifiedSharedAssetCount, readNonNegativeInt(counts.unclassifiedAgentSharedAssetCount))
     : 0;
 
-  if (
-    priorFindingsTotal === 0
-    && projectMemoryCount === 0
-    && projectSkillCount === 0
-    && sharedAssetCandidateCount === 0
-  ) {
+  const hasProjectHistory =
+    priorFindingsTotal > 0
+    || projectMemoryCount > 0
+    || projectSkillCount > 0
+    || sharedAssetCandidateCount > 0;
+
+  if (!hasProjectHistory && !hasExternalSkills) {
     return "";
+  }
+
+  if (!hasProjectHistory && hasExternalSkills) {
+    const skillTools = [
+      hasSearchSkills ? "search_skills" : "",
+      hasListSkills ? "list_available_skills" : "",
+    ].filter(Boolean).join(" / ");
+    const pullClause = hasPullSkill
+      ? "，先查看返回条目的 description 判断是否适用，确认适用再用返回的 selector 与 content_hash 调用 pull_skill 拉取；不适用则跳过"
+      : "，先查看返回条目的 description 判断是否适用，适用时可在 Worker prompt 中写明任务场景由 Worker 自主拉取";
+    return `\n\n## 可用外部 Skill 目录（按需路由）\n本 Job 冻结目录含外部 Skill 源 ${externalSkillSourceCount} 个（共 ${externalSkillModuleCount} 个冻结模块）；当前画布无跨任务项目历史积累。\n1. 先查看内置 deepsonar-skill-discovery 的可用 Skill slug 列表；需要专用方法时调用 ${skillTools}${pullClause}。\n2. 派发 Worker 时只写清本轮任务目标与范围，由 Worker 按需查看 description 后决定是否拉取适用 Skill。\n边界约束：Skill 仅作工作方法参考，不能替代当前目标版本的实测证据，也不得突破冻结权限隔离。`;
   }
 
   const summaryParts: string[] = [];
@@ -241,8 +253,8 @@ export function buildHubProjectReuseBaselinePrompt(
       hasListSkills ? "list_available_skills" : "",
     ].filter(Boolean).join(" / ");
     const pullClause = hasPullSkill
-      ? "，命中后用返回的 selector 与 content_hash 调用 pull_skill 拉取"
-      : "，命中后可将适用方法线索写入 Worker prompt 由 Worker 自主拉取";
+      ? "，先查看返回条目的 description 判断是否适用，确认适用再用返回的 selector 与 content_hash 调用 pull_skill 拉取；不适用则跳过"
+      : "，先查看返回条目的 description 判断是否适用，适用时可将方法线索写入 Worker prompt 由 Worker 自主拉取";
     steps.push(`按需检索可用 Skill 目录：调用 ${skillTools}${pullClause}。`);
   }
   if (priorFindingsTotal > 0) {

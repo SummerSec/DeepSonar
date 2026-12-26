@@ -226,9 +226,14 @@ export async function visibleKnowledgeEntries(db: KnowledgeDb, projectId: string
 }
 export const projectSkillSelector = (entry: KnowledgeCatalogEntry): string => `project:${entry.item_id}@${entry.version}`;
 export function projectSkillMetadata(entry: KnowledgeCatalogEntry): AvailableSkill {
+  const keywordsText = entry.keywords.join(" ").trim();
+  const summaryText = entry.summary?.trim() ?? "";
+  const description = summaryText && keywordsText
+    ? `${summaryText} [${keywordsText}]`
+    : summaryText || keywordsText;
   return { selector: projectSkillSelector(entry), source_id: entry.owner_project_id,
     module_id: entry.logical_key, plugin: "project", name: entry.title,
-    description: entry.keywords.join(" "), content_hash: entry.hash, commit_sha: null };
+    description, content_hash: entry.hash, commit_sha: null };
 }
 
 export async function pullProjectSkill(db: KnowledgeDb, projectId: string, catalog: FrozenKnowledgeCatalog | undefined, selector: string, hash: string) {

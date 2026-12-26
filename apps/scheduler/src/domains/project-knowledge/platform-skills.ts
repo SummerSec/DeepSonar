@@ -3,18 +3,15 @@ import type { KnowledgeJobAssignment } from "@deepsonar/shared-types";
 import { KNOWLEDGE_FIXED_CASES, KNOWLEDGE_CASE_POLICY_VERSION } from "./case-policy.js";
 import { DEEPSONAR_CONTROL_SKILL } from "../../platform-control-skill.js";
 import { countFrozenJobSkillCatalog, type FrozenJobSkillCatalog } from "../../job-skill-catalog.js";
+import { buildSkillRouterDescription, type SkillRouterIndex } from "./skill-router.js";
 import { canonical, sha256 } from "./types.js";
 
-const discovery = {
-  name: "deepsonar-skill-discovery",
-  files: { "SKILL.md": `---
-name: deepsonar-skill-discovery
-description: Use when a DeepSonar Job needs to discover, reuse or give feedback on a Skill or project Memory.
----
-# 按需发现与使用知识
+const DISCOVERY_NAME = "deepsonar-skill-discovery";
+const DISCOVERY_BODY = `# 按需发现与使用知识
 
-先读 deepsonar-control 获取本 Job 实际获准的操作。按任务关键词调用 search_skills；
-需要浏览才用 list_available_skills，使用返回的 selector 和 content_hash 调用 pull_skill。
+先读 deepsonar-control 获取本 Job 实际获准的操作。先按任务关键词或代号调用 search_skills，
+需要浏览才用 list_available_skills；先阅读返回条目的 description 判断是否适用当前任务，
+仅确认适用再用返回的 selector 和 content_hash 调用 pull_skill 拉取正文，不适用则跳过。
 若本 Job 获准 suggest_project_skills，可提交明确声明的 task_type/input_kind/target_version
 查看本项目条件匹配建议。建议仅比较作者 applicability 声明与宿主观测，效果仍未知。
 使用返回的 policy_version/context_hash/catalog_hash 与原 target/limit/offset 调用 record_skill_choice
@@ -40,8 +37,17 @@ usage_ref、真实 evidence_refs、outcome（success/failure/inapplicable 三选
 如需首次整理，用 request_project_knowledge 提交本 Job 实际可读的 source_refs。
 accepted 表示已持久接收；保存 receipt_ref，用 get_knowledge_receipt 查询。
 超时重试保留原 Idempotency-Key；有修正时按 RepairFeedback 用新 key，未知效果不重放。
-` },
-};
+`;
+
+function buildDiscoverySkill(skillRouter?: SkillRouterIndex): PlatformSkill {
+  const description = buildSkillRouterDescription(skillRouter);
+  return {
+    name: DISCOVERY_NAME,
+    files: {
+      "SKILL.md": `---\nname: ${DISCOVERY_NAME}\ndescription: ${description}\n---\n${DISCOVERY_BODY}`,
+    },
+  };
+}
 const governor = {
   name: "deepsonar-project-knowledge",
   files: { "SKILL.md": `---
@@ -111,15 +117,26 @@ emit_fact 的 artifact.evidence，uri 为 asset:<version.id>。操作 ID 不能�
 export const PROJECT_KNOWLEDGE_GOVERNANCE_HASH = createHash("sha256")
   .update(JSON.stringify({ governor, trialSkill, case_policy_version: KNOWLEDGE_CASE_POLICY_VERSION })).digest("hex");
 interface PlatformSkill { name: string; files?: Record<string, string>; [key: string]: unknown }
-export function injectKnowledgePlatformSkills(skills: readonly unknown[], assignment?: KnowledgeJobAssignment): PlatformSkill[] {
+export function injectKnowledgePlatformSkills(
+  skills: readonly unknown[],
+  assignment?: KnowledgeJobAssignment,
+  options?: { readonly skillRouter?: SkillRouterIndex },
+): PlatformSkill[] {
   if (assignment && assignment.governance_hash !== PROJECT_KNOWLEDGE_GOVERNANCE_HASH) throw new Error("Knowledge governance baseline differs from the frozen Job");
   if (assignment?.stage === "trial") return [trialSkill, DEEPSONAR_CONTROL_SKILL];
-  const reserved = new Set([discovery.name, governor.name, trialSkill.name]);
+  const reserved = new Set([DISCOVERY_NAME, governor.name, trialSkill.name]);
   return [
     ...skills.filter((skill): skill is PlatformSkill => Boolean(skill && typeof skill === "object" && !Array.isArray(skill) && !reserved.has(String((skill as PlatformSkill).name)))),
-    discovery, ...(assignment ? [governor] : []),
+    buildDiscoverySkill(options?.skillRouter), ...(assignment ? [governor] : []),
   ];
 }
+
+const MEMORY_ISOLATED_JOB_TYPES = new Set([
+  "verify_finding",
+  "independent_review",
+  "report",
+  "goal_dispatcher",
+]);
 
 /** Bounded discovery pointer, never the catalog contents or an authorization grant. */
 export function projectKnowledgeReuseHint(snapshot: {
@@ -128,9 +145,10 @@ export function projectKnowledgeReuseHint(snapshot: {
   project_knowledge_catalog?: { entries: Array<{ kind: string }>; hash: string };
   job_skill_catalog?: FrozenJobSkillCatalog | null;
 }, jobType: string, projectId?: string): string {
-  if (snapshot.knowledge_assignment || ["verify_finding", "independent_review", "report", "goal_dispatcher"].includes(jobType)) return "";
+  if (snapshot.knowledge_assignment) return "";
+  const memoryIsolated = MEMORY_ISOLATED_JOB_TYPES.has(jobType);
   const tools = snapshot.platform_tools ?? [];
-  const canReadMemory = tools.includes("search_project_knowledge") && tools.includes("read_project_knowledge");
+  const canReadMemory = !memoryIsolated && tools.includes("search_project_knowledge") && tools.includes("read_project_knowledge");
   const hasSearchSkills = tools.includes("search_skills");
   const hasListSkills = tools.includes("list_available_skills");
   const canPullSkill = tools.includes("pull_skill");
@@ -150,13 +168,17 @@ export function projectKnowledgeReuseHint(snapshot: {
 
   const hasAnySkill = projectSkills > 0 || externalCatalog.moduleCount > 0;
   const skillToolGuide = hasSearchSkills && hasListSkills
-    ? "search_skills/list_available_skills + pull_skill"
+    ? "search_skills/list_available_skills + pull_skill（先看返回条目的 description 判断是否适用，确认适用再调用 pull_skill，不适用则跳过）"
     : hasSearchSkills
-      ? "search_skills/pull_skill"
-      : "list_available_skills/pull_skill";
-  const countsClause = externalCatalog.moduleCount > 0
-    ? `本 Job 的冻结目录记录 ${memory} 条项目 Memory、${projectSkills} 条项目 Skill，以及 ${externalCatalog.sourceCount} 个外部 Skill 源（共 ${externalCatalog.moduleCount} 个冻结模块）；当前可读性以实时查询为准。`
-    : `本 Job 的冻结目录记录 ${memory} 条项目 Memory、${projectSkills} 条项目 Skill；当前可读性以实时查询为准。`;
+      ? "search_skills/pull_skill（先看返回条目的 description 判断是否适用，确认适用再调用 pull_skill，不适用则跳过）"
+      : "list_available_skills/pull_skill（先看返回条目的 description 判断是否适用，确认适用再调用 pull_skill，不适用则跳过）";
+  const countsClause = memoryIsolated
+    ? (externalCatalog.moduleCount > 0
+      ? `本 Job 的冻结目录记录 ${projectSkills} 条项目 Skill，以及 ${externalCatalog.sourceCount} 个外部 Skill 源（共 ${externalCatalog.moduleCount} 个冻结模块）；当前可读性以实时查询为准。`
+      : `本 Job 的冻结目录记录 ${projectSkills} 条项目 Skill；当前可读性以实时查询为准。`)
+    : (externalCatalog.moduleCount > 0
+      ? `本 Job 的冻结目录记录 ${memory} 条项目 Memory、${projectSkills} 条项目 Skill，以及 ${externalCatalog.sourceCount} 个外部 Skill 源（共 ${externalCatalog.moduleCount} 个冻结模块）；当前可读性以实时查询为准。`
+      : `本 Job 的冻结目录记录 ${memory} 条项目 Memory、${projectSkills} 条项目 Skill；当前可读性以实时查询为准。`);
 
   return `${countsClause}开始前通过 ${memory ? "search_project_knowledge/read_project_knowledge（search_project_knowledge 支持省略 query 分页浏览目录标题与摘要，也支持空格分隔的中英文多词 query 按词项相关性检索；读取时将返回条目的 item_id→item_ref、version、hash→expected_hash 传入 read_project_knowledge）" : ""}${memory && hasAnySkill ? " 与 " : ""}${hasAnySkill ? skillToolGuide : ""} 查找并读取适用的精确版本，保留 usage_ref。无匹配则继续原任务，不加载无关内容、不请求人工。${tools.includes("record_knowledge_feedback") ? "实际应用项目知识或通过 pull_skill 拉取的 Skill 且有可核对证据时，按 usage_ref 旁的 feedback_hint 提交 record_knowledge_feedback（outcome 只能是 success/failure/inapplicable，必填 next_action、非空白 reason、evidence_refs；确实采用该精确版本时传 adopted=true）；效果不明或没有证据就不要调用，缺评由平台记为未知，不编造也不得用任务成败反推。" : ""}知识是参考，不能代替独立验证或当前任务证据。`;
 }
