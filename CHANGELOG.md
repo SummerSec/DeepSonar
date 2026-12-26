@@ -14,7 +14,7 @@
   - **DeepSonar-Vulnology 支持 `platform_verifier` 真证据派生与 CAS Blob 摘要权威锚定（#1863）**：`VulnologyEvidenceRequest` 支持 `cas://sha256/<64hex>`（严格拒绝路径穿越），追加限定 `platform_verifier` 实测摘要的权威清单校验，伪造角色/同源 `originJobId`/未冻结摘要均 fail closed，缺权威清单时落 `deduction_only`，补齐 `src/vulnology-cas-anchor.test.ts`。
   - **收紧三类安全 profile 准入门禁并停止 CVSS 覆盖显式定级（#1857）**：`emit_finding` 严格覆盖 `security.vulnerability` / `security.misconfig` / `security.secret` 的实证引用与影响门禁，显式 `severity` 不再被 CVSS 覆盖。
   - **发现详情常显形式化验证未执行与关闭状态（#1858）**：`FindingVulnologyPanel` 始终可见并明确区分未执行与已关闭状态，避免用户误判为已通过。
-  - **压缩 `capabilities` compact 视图并新增 Pi Shell 大输出落盘截断（#1861）**：在 `packages/runtime-sandbox/src/pi-shell-output-spill.ts` 落盘前对敏感环境变量值、Bearer/URL userinfo/KV 密钥进行脱敏（目录 `0o700`、文件 `0o600`），仅当前沙箱会话临时目录且在正常结束时尝试清理。
+  - **压缩 `capabilities` compact 视图并新增 Pi Shell 大输出落盘截断（#1861）**：在 `packages/runtime-sandbox/src/pi-shell-output-spill.ts` 落盘前对敏感环境变量值、Bearer/URL userinfo/KV 密钥进行脱敏（目录 `0o700`、文件 `0o600`），仅当前沙箱会话临时目录且在正常结束时尝试清理（单测已覆盖脱敏与清理命令文本，尚未实测真实文件系统删除及异常退出/快照残留）。
   - **项目级只读共享覆盖面视图与跨画布去重提示（#1864）**：新增 `GET /projects/:id/coverage` 与 `list_coverage_frontier` `scope: "project"`（含 `dedupe_hints`），严格通过 `isBlindCoverageScope` 禁止独立盲审作用域读取跨画布覆盖面，错误消息包含字段路径且同步管理手册 `skills/deepsonar-management/references/api.md` 与 `docs/architecture/09-interface-specs.md`。
   - **首轮提示补报冻结外部 Skill 整数计数与发现指针（#1855）**：在 `apps/scheduler/src/job-skill-catalog.ts` 新增 `countFrozenJobSkillCatalog`，首轮提示仅注入整数计数与按需发现指针，不展开全量目录。
 
@@ -28,7 +28,7 @@
 
 - **升级备份、校验与恢复全链路改为流式读写以解除大库上限（#1852）**：消除大库升级路径的全量内存缓冲瓶颈。
 - **Skill 源启动同步跳过已完成源并收敛非限流重试（#1853）**：减少启动期对已完成源的冗余拉取与非限流失败重试风暴。
-- **报告共享资产按 ADR-0033 分层配额装入并保留必需输入（#1854）**：修复报告生成时共享资产装入配额挤掉必需输入的问题。
+- **报告共享资产按 ADR-0033 分层配额装入并保留必需输入（#1854）**：修复报告生成时共享资产装入配额挤掉必需输入的问题（输入标记已记录遗漏数与不完整状态；合并后复核指出普通报告正文路径尚未强制披露该缺失状态，最终人可读提示完整性待后续核验修复）。
 - **目标自动补位摘要仅输出已确认且按簇去重的发现并补齐分态计数（#1856）**：避免未确认或重复簇发现污染 `goal_dispatcher` 摘要判断。
 
 ### 升级注意事项
