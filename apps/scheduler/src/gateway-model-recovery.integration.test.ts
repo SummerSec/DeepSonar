@@ -69,7 +69,7 @@ test("Job-scoped model recovery uses durable no-start proof without replaying th
     const snapshot = { agent_cli: "pi", name: "audit", model: "main-model", pi_provider: "openai", credential_id: credentialId,
       settings_config_json: settings, config_files: [], pi_extensions: [], gateway_provider_binding: binding.freezeGatewayProviderBinding(credential as never),
       runtime_knobs: knobs.freezeRuntimeKnobs(knobs.resolveRuntimeKnobs({ jobType: "audit", job: { jobTokenMaxRequests: 100, timeoutSec: 3600 } })) };
-    const createJob = async (frozenSnapshot = snapshot) => {
+    const createJob = async (frozenSnapshot: Record<string, unknown> = snapshot) => {
       const id = randomUUID();
       await sql`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json,started_at,timeout_sec,lease_expires_at)
         VALUES(${id},${projectId},'audit','running',${sql.json(JSON.parse(JSON.stringify(frozenSnapshot)))},now(),3600,now()+interval '1 hour')`;
@@ -175,9 +175,42 @@ test("Job-scoped model recovery uses durable no-start proof without replaying th
     assert.equal(noEffectExhaustedProbe.statusCode, 200);
     assert.deepEqual(noEffectExhaustedProbe.json(), { status: "not_started", reason: "recovery_budget_exhausted" });
     // observational_memory must not be affected by main's exhausted gateway_model_retries.
-    const omToken = await gateway.mintJobToken({ jobId: boundedJob.id, projectId, credentialId, workload: "observational_memory", maxRequests: 100, ttlSec: 3600 });
+    const { PI_EXTENSION_REGISTRY } = await import("@deepsonar/shared-types");
+    const { freezePiExtensions } = await import("./pi-extensions.js");
+    const [baseOmExtension] = freezePiExtensions(
+      ["pi-observational-memory"],
+      "pi",
+      "deepsonar-base",
+      { provider: "openai", model: "main-model", thinking: "low" },
+      PI_EXTENSION_REGISTRY["pi-observational-memory"].min_runtime_image_version,
+    );
+    if (!baseOmExtension?.observational_memory) throw new Error("OM extension fixture missing");
+    const omSnapshot = {
+      ...snapshot,
+      credential_provider: "openai",
+      runtime_knobs: { ...snapshot.runtime_knobs, job_token_max_requests: 4, gateway_model_retries: 0 },
+      pi_extensions: [{
+        ...baseOmExtension,
+        observational_memory: {
+          ...baseOmExtension.observational_memory,
+          source_provider: "openai",
+          request_budget: { total_requests: 4, main_requests: 2, background_requests: 2 },
+          background_limits: { max_requests: 2, max_tokens: 20 },
+        },
+      }],
+    };
+    const omJob = await createJob(omSnapshot);
+    const omMainToken = await gateway.mintJobToken({ jobId: omJob.id, projectId, credentialId, workload: "main", maxRequests: 2, ttlSec: 3600 });
+    const omMainNoEffectId = randomUUID();
+    await persistNoEffectReceipt(sql, { jobId: omJob.id, attemptId: omJob.attemptId,
+      tokenId: String(omMainToken.id), workload: "main", requestId: omMainNoEffectId, reason: "gateway_transient" });
+    const omMainProbe = await app.inject({ method: "GET", url: `/gateway/_settlement/${omMainNoEffectId}`,
+      headers: { authorization: `Bearer ${omMainToken.plaintext}` } });
+    assert.equal(omMainProbe.statusCode, 200);
+    assert.deepEqual(omMainProbe.json(), { status: "not_started", reason: "recovery_budget_exhausted" });
+    const omToken = await gateway.mintJobToken({ jobId: omJob.id, projectId, credentialId, workload: "observational_memory", maxRequests: 2, ttlSec: 3600 });
     const omNoEffectId = randomUUID();
-    await persistNoEffectReceipt(sql, { jobId: boundedJob.id, attemptId: boundedJob.attemptId,
+    await persistNoEffectReceipt(sql, { jobId: omJob.id, attemptId: omJob.attemptId,
       tokenId: String(omToken.id), workload: "observational_memory", requestId: omNoEffectId, reason: "gateway_transient" });
     const omProbe = await app.inject({ method: "GET", url: `/gateway/_settlement/${omNoEffectId}`,
       headers: { authorization: `Bearer ${omToken.plaintext}` } });
