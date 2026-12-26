@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {access, mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
-import {maintenanceHostAdapter} from './platform-upgrade-maintenance-host.mjs';
+import {maintenanceHostAdapter, runHostMaintenance, sameCompletedDeploymentBinding} from './platform-upgrade-maintenance-host.mjs';
 import {durablePrivateWrite} from './platform-upgrade-maintenance-transport.mjs';
 
 test('exported database overrides are rejected before any deployment operation', () => {
@@ -236,4 +236,248 @@ test('#1609 P1-2 startActiveBackup rejects host override that strips --exclude-s
   const io = maintenanceHostAdapter({directory, run});
   await assert.rejects(io.startActiveBackup(state, 'target'), /periodic backup command missing --exclude-schema guard/);
   assert.equal(started, false);
+});
+
+test('sameCompletedDeploymentBinding allows Compose/inventory evolution while pinning immutable deployment identity', () => {
+  const base = {
+    root: '/srv/deepsonar/deploy',
+    projectName: 'deepsonar',
+    postgresStorageHash: '1'.repeat(64),
+    inventoryHash: '2'.repeat(64),
+    composeFiles: ['/srv/deepsonar/deploy/docker-compose.prod.yml'],
+    composeHashes: ['3'.repeat(64)],
+    dockerIdentity: '4'.repeat(64),
+  };
+  assert.equal(sameCompletedDeploymentBinding(base, {
+    ...base,
+    composeHashes: ['9'.repeat(64)],
+    composeFiles: [...base.composeFiles, '/srv/deepsonar/deploy/docker-compose.real.yml'],
+    inventoryHash: '8'.repeat(64),
+  }), true);
+
+  for (const key of ['root', 'projectName', 'postgresStorageHash', 'dockerIdentity']) {
+    assert.equal(sameCompletedDeploymentBinding(base, {...base, [key]: 'changed'}), false, `${key} change must fail closed`);
+    assert.equal(sameCompletedDeploymentBinding({...base, [key]: ''}, {...base, [key]: ''}), false, `empty ${key} must fail closed`);
+    const omitted = {...base};
+    delete omitted[key];
+    assert.equal(sameCompletedDeploymentBinding(omitted, omitted), false, `missing ${key} must fail closed`);
+  }
+  assert.equal(sameCompletedDeploymentBinding(null, base), false);
+  assert.equal(sameCompletedDeploymentBinding(base, []), false);
+});
+
+async function completedArchivalFixture(t, {status, pgVolume = 'deepsonar_pgdata', rollbackComment = true} = {}) {
+  const directory = await mkdtemp(join(tmpdir(), 'maintenance-completed-binding-'));
+  t.after(() => rm(directory, {recursive: true, force: true}));
+  const composeFile = 'docker-compose.prod.yml';
+  await writeFile(join(directory, composeFile), 'services:\n  scheduler:\n    image: old\n');
+  await writeFile(join(directory, '.env'), 'DEEPSONAR_VERSION=1.0.0\n');
+
+  const generation = '22222222-2222-4222-8222-222222222222';
+  const rollbackGeneration = '33333333-3333-4333-8333-333333333333';
+  const serviceIds = {scheduler: '1'.repeat(64), web: '2'.repeat(64), 'image-admission': '3'.repeat(64), postgres: '4'.repeat(64)};
+  const values = {
+    DEEPSONAR_VERSION: '1.0.0',
+    DEEPSONAR_SCHEDULER_IMAGE: `ghcr.io/summersec/deepsonar-scheduler@sha256:${'a'.repeat(64)}`,
+    DEEPSONAR_WEB_IMAGE: `ghcr.io/summersec/deepsonar-web@sha256:${'b'.repeat(64)}`,
+    DEEPSONAR_IMAGE_ADMISSION_IMAGE: `ghcr.io/summersec/deepsonar-image-admission@sha256:${'c'.repeat(64)}`,
+  };
+  const imageById = {
+    [serviceIds.scheduler]: values.DEEPSONAR_SCHEDULER_IMAGE,
+    [serviceIds.web]: values.DEEPSONAR_WEB_IMAGE,
+    [serviceIds['image-admission']]: values.DEEPSONAR_IMAGE_ADMISSION_IMAGE,
+  };
+
+  let currentVolume = pgVolume;
+  let hasRollbackComment = rollbackComment;
+  const calls = [];
+  const run = (args, input) => {
+    calls.push(args);
+    if (args[0] === 'context' && args[1] === 'show') return Buffer.from('default\n');
+    if (args[0] === 'context' && args[1] === 'inspect') return Buffer.from(JSON.stringify('unix:///var/run/docker.sock'));
+    if (args.includes('up')) throw new Error('unexpected compose up during completed journal archival');
+    if (args.includes('config')) {
+      return Buffer.from(JSON.stringify({
+        services: {
+          scheduler: {environment: {DATABASE_URL: 'postgres://ds_rollback_1:rollback-secret@postgres:5432/deepsonar'}},
+          postgres: {},
+        },
+      }));
+    }
+    if (args.includes('ps')) {
+      const service = args.at(-1);
+      return Buffer.from(`${serviceIds[service]}\n`);
+    }
+    if (args[0] === 'inspect') {
+      const format = args[args.indexOf('--format') + 1];
+      const targetId = args.at(-1);
+      if (format === '{{json .Mounts}}') {
+        return Buffer.from(JSON.stringify([{Type: 'volume', Name: currentVolume, Source: `/var/lib/docker/volumes/${currentVolume}/_data`, Destination: '/var/lib/postgresql/data'}]));
+      }
+      if (format === '{{.HostConfig.NetworkMode}}') return Buffer.from('bridge\n');
+      if (format === '{{.Config.Image}}') return Buffer.from(`${imageById[targetId]}\n`);
+      if (format === '{{json .Config.Env}}') {
+        return Buffer.from(JSON.stringify([
+          'DATABASE_URL=postgres://ds_rollback_1:rollback-secret@postgres:5432/deepsonar',
+          `DEEPSONAR_UPGRADE_GENERATION=${rollbackGeneration}`,
+        ]));
+      }
+    }
+    if (args.includes('exec')) {
+      if (args.includes('scheduler')) return Buffer.from(JSON.stringify({ready: true, version: '1.0.0'}));
+      if (args.includes('web')) return Buffer.from('');
+    }
+    if (input) {
+      const {sql} = JSON.parse(input);
+      if (sql.includes('shobj_description')) {
+        const receipt = status === 'rollback_resumed' && hasRollbackComment
+          ? JSON.stringify({schema: 'deepsonar.rollback-activation/v1', active: true, operation_generation: generation, generation: rollbackGeneration, runtime_role: 'ds_rollback_1', version: '1.0.0'})
+          : null;
+        return Buffer.from(JSON.stringify([{value: receipt}]));
+      }
+      if (sql.includes('EXISTS(SELECT 1 FROM pg_database')) return Buffer.from('[{"value":true}]');
+      if (sql.includes('to_regclass')) return Buffer.from('[{"value":true}]');
+      if (sql.includes('SELECT phase,generation,runtime_role,target_version FROM platform_upgrade_state')) {
+        return Buffer.from(JSON.stringify([{phase: 'active', generation, runtime_role: 'ds_runtime_1', target_version: '1.0.0'}]));
+      }
+      if (sql.includes('SELECT p.phase,p.generation,p.runtime_role,p.target_version')) {
+        return Buffer.from(JSON.stringify([{phase: 'active', generation, runtime_role: 'ds_runtime_1', target_version: '1.0.0', schema_version: 100, claims_paused: false}]));
+      }
+      if (sql.includes('old_role_login')) {
+        return Buffer.from(JSON.stringify([{
+          schema_version: 100,
+          claims_paused: false,
+          old_role_login: false,
+          runtime_login: true,
+          runtime_superuser: false,
+          phase: 'active',
+          generation: rollbackGeneration,
+          runtime_role: 'ds_rollback_1',
+          target_version: '1.0.0',
+        }]));
+      }
+    }
+    throw new Error(`unexpected Docker args: ${args.join(' ')}`);
+  };
+
+  const hostLockOption = process.platform === 'linux' || process.platform === 'win32'
+    ? {}
+    : {withLock: (_file, fn) => fn()};
+  const baseOptions = {directory, projectName: 'deepsonar', composeFiles: [composeFile], run, parsePlatformValues: () => values, readyTimeoutMs: 2000, ...hostLockOption};
+  const initialBinding = await maintenanceHostAdapter(baseOptions).deploymentBinding();
+  const state = {
+    schema: 'deepsonar.maintenance-upgrade/v1',
+    generation,
+    requestedTarget: 'v1.0.0',
+    status,
+    binding: initialBinding,
+    target: {version: '1.0.0', schema_version: 100, values},
+    plan: {plan_hash: 'e'.repeat(64), risks: [], blocking_errors: [], source_schema_version: 100},
+    receipts: {},
+  };
+  const saved = {
+    generation,
+    bindingHash: createHash('sha256').update(JSON.stringify(initialBinding)).digest('hex'),
+    admin: {role: 'ds_maintenance_1', password: 'admin-secret'},
+    source: {role: 'deepsonar', password: 'old-secret', database: 'deepsonar', port: 5432, values},
+    candidateDatabase: 'ds_upgrade_candidate',
+    runtime: {role: 'ds_runtime_1', password: 'runtime-secret'},
+    rollbackRuntime: {role: 'ds_rollback_1', password: 'rollback-secret'},
+    rollbackGeneration,
+    inventory: {nodes: []},
+    registeredWorkerIds: [],
+  };
+  await durablePrivateWrite(join(directory, '.upgrade', 'maintenance.json'), JSON.stringify(state));
+  await durablePrivateWrite(join(directory, '.upgrade', `identity-${generation}.json`), JSON.stringify(saved));
+  calls.length = 0;
+
+  return {
+    directory,
+    composePath: join(directory, composeFile),
+    journalPath: join(directory, '.upgrade', 'maintenance.json'),
+    archivedPath: join(directory, '.upgrade', `maintenance-${generation}.completed.json`),
+    state,
+    calls,
+    baseOptions,
+    setVolume: value => {currentVolume = value;},
+    setRollbackComment: value => {hasRollbackComment = value;},
+  };
+}
+
+for (const status of ['complete', 'rollback_resumed']) {
+  test(`apply archives prior ${status} journal after target Compose file updates without running compose up`, async t => {
+    const f = await completedArchivalFixture(t, {status});
+    await writeFile(f.composePath, 'services:\n  scheduler:\n    image: updated\n    environment:\n      DEEPSONAR_SANDBOX_WARM_POOL_SIZE: "2"\n');
+    let discovered = false;
+    await assert.rejects(
+      runHostMaintenance('apply', {
+        ...f.baseOptions,
+        version: 'v2.0.0',
+        releaseProvider: async () => {discovered = true; throw new Error('fixture reached next release discovery');},
+      }),
+      /fixture reached next release discovery/,
+    );
+    assert.equal(discovered, true);
+    await access(f.archivedPath);
+    await assert.rejects(access(f.journalPath));
+    assert.equal(f.calls.some(args => args.includes('up')), false, 'archival must verify read-only without recreating containers');
+  });
+
+  test(`apply rejects archiving prior ${status} journal when PostgreSQL storage or Compose project identity changes`, async t => {
+    const f = await completedArchivalFixture(t, {status});
+    f.setVolume('another_pgdata');
+    await assert.rejects(
+      runHostMaintenance('apply', {...f.baseOptions, version: 'v2.0.0'}),
+      /completed deployment binding mismatch/,
+    );
+    await access(f.journalPath);
+    await assert.rejects(access(f.archivedPath));
+
+    f.setVolume('deepsonar_pgdata');
+    await assert.rejects(
+      runHostMaintenance('apply', {...f.baseOptions, projectName: 'other-project', version: 'v2.0.0'}),
+      /completed deployment binding mismatch/,
+    );
+    await access(f.journalPath);
+    await assert.rejects(access(f.archivedPath));
+  });
+
+  test(`apply rejects archiving prior ${status} journal when prior binding was tampered relative to identity bindingHash`, async t => {
+    const f = await completedArchivalFixture(t, {status});
+    const tampered = {...f.state, binding: {...f.state.binding, composeHashes: ['0'.repeat(64)]}};
+    await durablePrivateWrite(f.journalPath, JSON.stringify(tampered));
+    await assert.rejects(
+      runHostMaintenance('apply', {...f.baseOptions, version: 'v2.0.0'}),
+      /recovery identity missing or binding mismatch/,
+    );
+    await access(f.journalPath);
+    await assert.rejects(access(f.archivedPath));
+  });
+}
+
+test('apply refuses archiving forged rollback_resumed journal without durable DB rollback-activation receipt', async t => {
+  const f = await completedArchivalFixture(t, {status: 'rollback_resumed', rollbackComment: false});
+  await writeFile(f.composePath, 'services:\n  scheduler:\n    image: updated\n');
+  await assert.rejects(
+    runHostMaintenance('apply', {...f.baseOptions, version: 'v2.0.0'}),
+    /rollback source activation missing/,
+  );
+  await access(f.journalPath);
+  await assert.rejects(access(f.archivedPath));
+});
+
+test('in-flight apply and resume-rollback still reject modified Compose files', async t => {
+  const rollbackFixture = await completedArchivalFixture(t, {status: 'rolled_back'});
+  await writeFile(rollbackFixture.composePath, 'services:\n  scheduler:\n    image: updated\n');
+  await assert.rejects(
+    runHostMaintenance('resume-rollback', rollbackFixture.baseOptions),
+    /rollback deployment binding mismatch/,
+  );
+
+  const preparingFixture = await completedArchivalFixture(t, {status: 'preparing'});
+  await writeFile(preparingFixture.composePath, 'services:\n  scheduler:\n    image: updated\n');
+  await assert.rejects(
+    runHostMaintenance('apply', {...preparingFixture.baseOptions, version: 'v1.0.0'}),
+    /MAINTENANCE_RECOVERY_BINDING_MISMATCH/,
+  );
 });
