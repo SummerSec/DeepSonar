@@ -31,7 +31,7 @@ import type { KnowledgeDb } from "./types.js";
 const ProjectIdSchema = z.string().uuid();
 const PROJECT_MEMORY_PREFIX = "project-memory:";
 
-const SKILL_AUDIT_ACTIONS = {
+export const SKILL_AUDIT_ACTIONS = {
   pullRequested: "project_knowledge.skill_pull_requested",
   queryNoMatch: "project_knowledge.skill_query_no_match",
   queryMatched: "project_knowledge.skill_query_matched",

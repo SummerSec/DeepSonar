@@ -1,15 +1,53 @@
 import { KNOWLEDGE_OPERATION_IDS, ListAvailableSkillsPayload, PullSkillPayload, SearchSkillsPayload, TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "@deepsonar/shared-types";
 import type { PlatformRuntimeHandlerContext } from "../platform-api/registry.js";
 import { PlatformRuntimeHandlerError } from "../platform-api/registry.js";
-import { availableSkillEntries } from "../../skill-sources.js";
+import { availableSkillEntries, filterAndRankAvailableSkills } from "../../skill-sources.js";
 import { loadJobSkillCatalog, pullFrozenJobSkill, JobSkillCatalogError, type FrozenJobSkillCatalog } from "../../job-skill-catalog.js";
+import { warnSwallowedError } from "../../safe-error-log.js";
 import { createProjectKnowledgeApplication, recordKnowledgeUsage, KnowledgeOperationError } from "./application.js";
 import { buildKnowledgeFeedbackHint } from "./feedback-hint.js";
 import { buildPullSkillNote, buildSkillCatalogNote } from "../platform-api/agent-note.js";
 import { submitTaskKnowledgeSuggestion } from "./closeout-intake.js";
 import { projectSkillMetadata, pullProjectSkill, visibleKnowledgeEntries, type FrozenKnowledgeCatalog } from "./catalog-snapshot.js";
+import { SKILL_AUDIT_ACTIONS } from "./skill-observability.js";
 import type { KnowledgeDb } from "./types.js";
 import { EventRateLimitError } from "../event-ingestion/rate-limit.js";
+
+const SKILL_PULL_DENIED_CODES = new Set([
+  "KNOWLEDGE_SCOPE_DENIED",
+  "KNOWLEDGE_REVOKED",
+  "JOB_SKILL_SCOPE_MISMATCH",
+]);
+
+/** #1873 / #1850：尽力写入无敏感词的过程审计证据，写入失败仅告警，绝不阻塞业务调用。 */
+async function recordSkillRuntimeAudit(
+  db: KnowledgeDb,
+  entry: {
+    readonly action: string;
+    readonly projectId: string;
+    readonly jobId: string;
+    readonly result: "ok" | "denied" | "error";
+    readonly errorCode?: string | null;
+    readonly after?: Record<string, unknown>;
+  },
+): Promise<void> {
+  try {
+    const afterJson = entry.after === undefined ? null : JSON.stringify(entry.after);
+    await db`
+      INSERT INTO audit_logs (
+        actor_type, actor_id, action, project_id,
+        resource_type, resource_id, after_json, result, error_code
+      ) VALUES (
+        'system', 'scheduler', ${entry.action}, ${entry.projectId},
+        'job', ${entry.jobId}, ${afterJson}::jsonb, ${entry.result}, ${entry.errorCode ?? null}
+      )`;
+  } catch (error) {
+    warnSwallowedError("project-knowledge", `skill_runtime_audit_${entry.action}`, error, {
+      jobId: entry.jobId,
+      projectId: entry.projectId,
+    });
+  }
+}
 
 /** Return only published references from this exact Fact submission and Attempt. */
 export async function readTaskSuggestionFactRefs(db: KnowledgeDb, owner: {
@@ -56,54 +94,102 @@ export function createKnowledgeRuntime(input: {
           AND j.lease_expires_at>now() AND a.status='active' AND NOT a.cancel_requested`;
       if (!job) throw new KnowledgeOperationError("KNOWLEDGE_JOB_INACTIVE", "Job or Attempt is no longer active");
       const snapshot = job.agent_snapshot_json as { platform_tools?: string[]; job_skill_catalog?: FrozenJobSkillCatalog; project_knowledge_catalog?: FrozenKnowledgeCatalog };
-      if (!snapshot.platform_tools?.includes(operation)) throw new KnowledgeOperationError("KNOWLEDGE_SCOPE_DENIED", "Operation is not allowed for this Job");
-      if (operation === "pull_skill") {
-        const payload = PullSkillPayload.parse(context.input);
-        let skill, entry;
-        if (payload.selector.startsWith("project:")) {
-          const result = await pullProjectSkill(input.db, context.projectId, snapshot.project_knowledge_catalog, payload.selector, payload.expected_content_hash);
-          skill = result.skill; entry = result.entry;
-        } else {
-          const sources = await loadJobSkillCatalog(input.db as never, context.projectId, snapshot.job_skill_catalog);
-          const result = pullFrozenJobSkill(snapshot.job_skill_catalog!, sources, payload.selector, payload.expected_content_hash);
-          if (!result.ok) throw new KnowledgeOperationError(result.error_code, result.message);
-          skill = result.skill;
+      if (!snapshot.platform_tools?.includes(operation)) {
+        if (operation === "pull_skill") {
+          await recordSkillRuntimeAudit(input.db, {
+            action: SKILL_AUDIT_ACTIONS.pullDenied,
+            projectId: context.projectId,
+            jobId: context.jobId,
+            result: "denied",
+            errorCode: "KNOWLEDGE_SCOPE_DENIED",
+            after: { operation, request_count: 1 },
+          });
         }
-        const usage_ref = await recordKnowledgeUsage(input.db, {
-          jobId: context.jobId, projectId: context.projectId, attemptId: String(job.attempt_id),
-          selector: skill.selector, contentHash: skill.content_hash,
-          ...(entry ? { ownerProjectId: entry.owner_project_id, versionId: entry.version_id } : {}),
-        });
-        const allowedTools = snapshot.platform_tools ?? [];
-        const feedback_hint = buildKnowledgeFeedbackHint(usage_ref, allowedTools);
-        return {
-          accepted: true,
-          operation,
-          skill,
-          usage_ref,
-          ...(feedback_hint ? { feedback_hint } : {}),
-          note: buildPullSkillNote(allowedTools, true),
-        };
+        throw new KnowledgeOperationError("KNOWLEDGE_SCOPE_DENIED", "Operation is not allowed for this Job");
+      }
+      if (operation === "pull_skill") {
+        let selectorKind: "project" | "external" | "unknown" = "unknown";
+        try {
+          const payload = PullSkillPayload.parse(context.input);
+          selectorKind = payload.selector.startsWith("project:") ? "project" : "external";
+          await recordSkillRuntimeAudit(input.db, {
+            action: SKILL_AUDIT_ACTIONS.pullRequested,
+            projectId: context.projectId,
+            jobId: context.jobId,
+            result: "ok",
+            after: { operation, request_count: 1, selector_kind: selectorKind },
+          });
+          let skill, entry;
+          if (payload.selector.startsWith("project:")) {
+            const result = await pullProjectSkill(input.db, context.projectId, snapshot.project_knowledge_catalog, payload.selector, payload.expected_content_hash);
+            skill = result.skill; entry = result.entry;
+          } else {
+            const sources = await loadJobSkillCatalog(input.db as never, context.projectId, snapshot.job_skill_catalog);
+            const result = pullFrozenJobSkill(snapshot.job_skill_catalog!, sources, payload.selector, payload.expected_content_hash);
+            if (!result.ok) throw new KnowledgeOperationError(result.error_code, result.message);
+            skill = result.skill;
+          }
+          const usage_ref = await recordKnowledgeUsage(input.db, {
+            jobId: context.jobId, projectId: context.projectId, attemptId: String(job.attempt_id),
+            selector: skill.selector, contentHash: skill.content_hash,
+            ...(entry ? { ownerProjectId: entry.owner_project_id, versionId: entry.version_id } : {}),
+          });
+          const allowedTools = snapshot.platform_tools ?? [];
+          const feedback_hint = buildKnowledgeFeedbackHint(usage_ref, allowedTools);
+          return {
+            accepted: true,
+            operation,
+            skill,
+            usage_ref,
+            ...(feedback_hint ? { feedback_hint } : {}),
+            note: buildPullSkillNote(allowedTools, true),
+          };
+        } catch (pullError) {
+          const errorCode = pullError instanceof KnowledgeOperationError || pullError instanceof JobSkillCatalogError
+            ? pullError.error_code
+            : "SKILL_PULL_FAILED";
+          const isDenied = SKILL_PULL_DENIED_CODES.has(errorCode);
+          await recordSkillRuntimeAudit(input.db, {
+            action: isDenied ? SKILL_AUDIT_ACTIONS.pullDenied : SKILL_AUDIT_ACTIONS.pullFailed,
+            projectId: context.projectId,
+            jobId: context.jobId,
+            result: isDenied ? "denied" : "error",
+            errorCode,
+            after: { operation, selector_kind: selectorKind },
+          });
+          throw pullError;
+        }
       }
       const payload = operation === "search_skills" ? SearchSkillsPayload.parse(context.input) : ListAvailableSkillsPayload.parse(context.input);
       const sources = await loadJobSkillCatalog(input.db as never, context.projectId, snapshot.job_skill_catalog);
       const project = (await visibleKnowledgeEntries(input.db, context.projectId, snapshot.project_knowledge_catalog))
         .filter((entry) => entry.kind === "skill").map(projectSkillMetadata);
-      const query = "query" in payload ? payload.query.trim().toLowerCase() : undefined;
-      const all = [...availableSkillEntries(sources), ...project]
-        .filter((skill) => !query || [skill.selector, skill.name, skill.plugin, skill.description].join(" ").toLowerCase().includes(query))
-        .sort((a, b) => a.selector.localeCompare(b.selector));
+      const query = "query" in payload ? payload.query : undefined;
+      const all = filterAndRankAvailableSkills([...availableSkillEntries(sources), ...project], query);
       const offset = "offset" in payload ? payload.offset ?? 0 : 0, limit = payload.limit ?? 20;
+      const page = all.slice(offset, offset + limit);
       const allowedTools = snapshot.platform_tools ?? [];
+      await recordSkillRuntimeAudit(input.db, {
+        action: all.length > 0 ? SKILL_AUDIT_ACTIONS.queryMatched : SKILL_AUDIT_ACTIONS.queryNoMatch,
+        projectId: context.projectId,
+        jobId: context.jobId,
+        result: "ok",
+        after: {
+          operation,
+          matched_count: all.length,
+          returned_count: page.length,
+          has_query: Boolean(query?.trim()),
+        },
+      });
       return {
         accepted: true,
         operation,
-        skills: all.slice(offset, offset + limit),
+        skills: page,
         total: all.length,
         offset,
         limit,
         next_offset: offset + limit < all.length ? offset + limit : null,
-        note: buildSkillCatalogNote(allowedTools),
+        note: buildSkillCatalogNote(allowedTools, { total: all.length }),
       };
     } catch (error) {
       if (operation === TASK_KNOWLEDGE_SUGGESTION_OPERATION && error instanceof EventRateLimitError) {
