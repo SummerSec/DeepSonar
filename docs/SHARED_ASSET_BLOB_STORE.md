@@ -1,12 +1,12 @@
 # Shared Asset BlobStore
 
 > 状态：**as-built（#41/#158/#871/#1039/#1144/#1489/#1512/#1649/#1806/#1807）**；索引见 [`README.md`](README.md)。
-> 同步日期 2026-12-24。FR-ASSET-003 / FR-ASSET-004 覆盖目录分类与更新、审计证据类规则与有界头部采样、业务标签筛选、按版本使用账本与显式保留期归档、阶段 B 作业选择接线与阶段 C 运行中 `request_shared_asset` 及双运行时 `published/` 按需只读子树交付。
+> 同步日期 2026-12-26。FR-ASSET-003 / FR-ASSET-004 覆盖目录分类与更新、审计证据类规则与有界头部采样、业务标签筛选、按版本使用账本与默认开启（90 天）的可恢复保留期归档、阶段 B 作业选择接线与阶段 C 运行中 `request_shared_asset` 及双运行时 `published/` 按需只读子树交付。
 
 共享资产采用**元数据存 PostgreSQL、字节存可插拔 BlobStore** 的分层存储方案：
 
 - **数据库**：`shared_assets`、`shared_asset_versions`、`shared_asset_blobs`（记录 `content_sha256` 与逻辑路径 `blob_uri`）。
-- `shared_asset_version_classifications` 按版本保存结构建议和人工更正。`shared_asset_usages` 按版本记录交付、报告引用与服务端预览/下载事实（区分 `ok` 与 `denied`/`error`/`unpreviewable`）。`shared_asset_uploads` 记录本次写入的预留、字节数和到期时间。`shared_asset_project_policies` 保存平台开关及默认关闭的项目级保留期策略（`retention_enabled=false`、`retention_days`、`retention_action='archive'`）。
+- `shared_asset_version_classifications` 按版本保存结构建议和人工更正。`shared_asset_usages` 按版本记录交付、报告引用与服务端预览/下载事实（区分 `ok` 与 `denied`/`error`/`unpreviewable`）。`shared_asset_uploads` 记录本次写入的预留、字节数和到期时间。`shared_asset_project_policies` 保存平台开关及默认开启的项目级保留期策略（默认 `retention_enabled=true`、`retention_days=90`、`retention_action='archive'`，常量见 [`usage-retention.ts`](../apps/scheduler/src/domains/shared-assets/usage-retention.ts)）。
 - **字节数据**：不写入 Postgres JSONB、Canvas 或 Graph YAML。
 - **逻辑键（与后端无关）**：
 
@@ -167,7 +167,7 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 管理接口见[接口规格](architecture/09-interface-specs.md#共享资产预览编辑删除与发现增强)和[契约](../apps/scheduler/src/domains/shared-assets/management-contract.ts)。复核时分别测试跨项目同名文件、同一版本多领域命中、更正与补算并发、更新后查阅旧版引用、审计失败回滚、只读和平台权限。后续网页交付须另测小屏筛选、输入法、取消、撤销、冲突时保留输入和空结果。
 
-- **使用记录与保留期策略（#1807）**：目录列表与详情接口只读投影每项资产的 `usage`（`observation_state`、`candidate_count`、`delivered_count`、`cited_count`、`preview_ok_count`、`download_ok_count`、`access_failed_count`、`last_used_at`、`last_accessed_at`）与 `retention`（`enabled`、`retention_days`、`action`、`eligible`、`expires_at`、`hold_reasons`），详情另按版本拆分 `versions_usage`。无使用记录如实标示为 `no_recorded_usage`，不得将其等同于无价值或可删除。自动归档默认关闭，仅在项目显式启用 `retention_enabled=true` 与 `retention_days` 后由[保留巡检](../apps/scheduler/src/domains/shared-assets/usage-retention.ts)按整项资产全版本评估：任一版本存在交付、报告引用、人工消息附件、任一活跃作业候选（`pending`/`claimed`/`provisioning`/`running`/`waiting_human`）或保留期内服务端访问时均受保护不归档；到期项仅执行可恢复归档（`status='archived'`，支持 `POST /shared-assets/:id/restore` 恢复），不改写冻结报告引用，且保留巡检不执行任何物理 CAS Blob 删除（保护项目知识与技能目录等共享 Blob 引用）。巡检周期见 [config.ts](../apps/scheduler/src/config.ts) `DEEPSONAR_SHARED_ASSET_RETENTION_INTERVAL_SEC`。
+- **使用记录与保留期策略（#1807）**：目录列表与详情接口只读投影每项资产的 `usage`（`observation_state`、`candidate_count`、`delivered_count`、`cited_count`、`preview_ok_count`、`download_ok_count`、`access_failed_count`、`last_used_at`、`last_accessed_at`）与 `retention`（`enabled`、`retention_days`、`action`、`eligible`、`expires_at`、`hold_reasons`），详情另按版本拆分 `versions_usage`。无使用记录如实标示为 `no_recorded_usage`，不得将其等同于无价值或可删除。项目共享资产自动归档默认开启、保留天数默认为 `90` 天（2026-12-26 核对，常量见 [`usage-retention.ts`](../apps/scheduler/src/domains/shared-assets/usage-retention.ts) `DEFAULT_SHARED_ASSET_RETENTION_ENABLED` / `DEFAULT_SHARED_ASSET_RETENTION_DAYS`）；项目可调整天数或显式关闭（`retention_enabled=false`）。[保留巡检](../apps/scheduler/src/domains/shared-assets/usage-retention.ts)对未显式关闭的活跃项目按整项资产全版本评估：任一版本存在交付、报告引用、人工消息附件、任一活跃作业候选（`pending`/`claimed`/`provisioning`/`running`/`waiting_human`）或保留期内服务端访问时均受保护不归档；到期项仅执行可恢复归档（`status='archived'`，支持 `POST /shared-assets/:id/restore` 恢复），不改写冻结报告引用，且保留巡检不执行任何物理 CAS Blob 删除（保护项目知识与技能目录等共享 Blob 引用）。巡检周期见 [config.ts](../apps/scheduler/src/config.ts) `DEEPSONAR_SHARED_ASSET_RETENTION_INTERVAL_SEC`。
 
 活跃作业的候选保护同时检查版本绑定表和同项目的冻结目录 `agent_snapshot_json.shared_assets`。只要任一版本仍在活跃作业的冻结目录中，即使没有绑定行，也保留整项项目资产。两处引用按作业和版本去重。冻结目录只用于判断保留资格，不增加历史候选次数，也不算实际使用。
 

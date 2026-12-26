@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-25
+> 同步日期：2026-12-26
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -359,7 +359,7 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 
 ### 共享资产预览、编辑、删除与发现增强
 
-- **项目策略与保留期（#1807）**。`GET /projects/:id/shared-assets/policy` 和同路径的 `PATCH` 分别要求 `assets:read` 和 `assets:write`。两者均返回 `project_id`、`platform_enabled`、整数 `revision` 及可选项目保留策略字段 `retention_enabled`（默认 `false`）、`retention_days`、`retention_action`（仅 `archive`）。未设置时修订号为 `0`，首次保存为 `1`，此后每次保存递增。开启 `retention_enabled=true` 时必须提供 `retention_days`；`POST /projects/:id/shared-assets/retention/sweep`（要求 `assets:write`，默认 `dry_run=true`）用于先预览影响再执行可恢复归档，策略未开启时拒绝非干跑执行（`409 asset_retention_disabled`）；`POST /shared-assets/:id/restore`（要求 `assets:write`，平台资产另须管理员）支持将已归档资产恢复至活跃目录（拒绝隔离资产与同路径冲突，并写 durable 审计）。
+- **项目策略与保留期（#1807）**。`GET /projects/:id/shared-assets/policy` 和同路径的 `PATCH` 分别要求 `assets:read` 和 `assets:write`。两者均返回 `project_id`、`platform_enabled`、整数 `revision` 及项目保留策略字段 `retention_enabled`（默认 `true`）、`retention_days`（默认 `90`）、`retention_action`（仅 `archive`）。未设置时修订号为 `0`，首次保存为 `1`，此后每次保存递增。显式传 `retention_enabled=true` 与 `retention_days=null` 时拒绝（须提供 `retention_days`）；`POST /projects/:id/shared-assets/retention/sweep`（要求 `assets:write`，默认 `dry_run=true`）用于先预览影响再执行可恢复归档，项目显式关闭保留策略时拒绝非干跑执行（`409 asset_retention_disabled`）；`POST /shared-assets/:id/restore`（要求 `assets:write`，平台资产另须管理员）支持将已归档资产恢复至活跃目录（拒绝隔离资产与同路径冲突，并写 durable 审计）。
 
 - **目录**。项目、平台和 Finding 的普通目录只列出 `active` 资产，支持按逻辑键和标签搜索，返回 `metadata_etag`。通用 `GET /shared-assets/:id/preview` 和 `/content` 只读活跃资产的当前版本，要求 `assets:read`。
 - **人用筛选（FR-ASSET-004 / #1806）**。三个目录均接受 `domains`、`kinds`、`platforms` 重复枚举参数、指定单个维度的 `unclassified`，以及可选重复业务标签参数 `label=key=value`（仅对已授权作用域内 `labels_json` 精确匹配，与内容分类严格分离，不作为内容真实性或安全类别依据）。同维度取并集、不同维度、业务标签和关键词取交集。未确定和同一维度具体值不能同时传。先按范围筛选，再分页。列表返回 `counts`（含 `exact`、`suggested`、`pending` 与三维度分项）、有效集合、`classification.suggestions` 和修订，当前详情另给依据和人工更正。旧规则待补算期间读路径停用旧建议并保留人工值。历史预览没有这些字段。`POST /platform/shared-assets/reclassify`（仅限具备 `assets:manage` 的管理员，不开放项目级写权限代触全局维护）支持 `{dry_run?}` 只读统计全局待补算数量或显式唤醒全局存量活跃当前版的补算任务，返回 `{scheduled, dry_run, scope: "global", rule_revision, pending}` 并记入全局范围审计，不改写历史版本、已归档资产与人工更正。
