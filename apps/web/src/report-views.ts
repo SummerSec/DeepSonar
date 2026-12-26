@@ -64,7 +64,7 @@ export const DELIVERABLE_STATUS_LABEL: Record<ReportDeliverableStatus, string> =
 
 export const DELIVERABLE_KIND_LABEL: Record<ReportDeliverableKind, string> = {
   task_report: "任务总报告",
-  finding_report: "Finding 报告",
+  finding_report: "漏洞报告",
 };
 
 export const DELIVERABLE_NEXT_ACTION_LABEL: Record<ReportDeliverableNextAction, string> = {
@@ -72,12 +72,12 @@ export const DELIVERABLE_NEXT_ACTION_LABEL: Record<ReportDeliverableNextAction, 
   download: "下载",
   retry: "重试",
   generate: "生成",
-  view_finding: "查看 Finding",
+  view_finding: "查看发现",
 };
 
 export const FINDING_REPORT_LIST_EMPTY = {
-  title: "没有 confirmed Finding",
-  hint: "此任务还没有已确认的 Finding，因此没有独立报告可交付。",
+  title: "暂无已确认漏洞",
+  hint: "漏洞通过技术验证后，将在此生成独立报告。",
 } as const;
 
 export const PROJECT_REPORTS_EMPTY = {
@@ -87,8 +87,8 @@ export const PROJECT_REPORTS_EMPTY = {
     hint: "下达任务并完成验证后，可交付报告会出现在这里。",
   },
   no_confirmed_finding: {
-    title: "没有可交付报告",
-    hint: "已有任务，但没有 confirmed Finding，也还没有任务总报告。",
+    title: "暂无可交付报告",
+    hint: "当前任务尚未生成总报告或已确认漏洞报告。",
   },
 } as const;
 
@@ -211,7 +211,7 @@ function taskContextOf(task: ProjectReportTaskGroup): ReportDeliverableTaskConte
 }
 
 function taskReportSummary(report: TaskReport | null): string | null {
-  if (!report) return "已确认 Finding 后尚未生成任务总报告。";
+  if (!report) return "已确认漏洞后尚未生成任务总报告。";
   const confirmed = report.summary_json?.confirmed_count;
   if (typeof confirmed === "number") return `已确认 ${confirmed} 条`;
   return null;
@@ -261,7 +261,7 @@ export function projectFindingReportDeliverable(
     kind: "finding_report",
     status,
     title: item.title,
-    summary: item.verify_status === "confirmed" ? "已确认 Finding" : item.verify_status,
+    summary: item.verify_status === "confirmed" ? "已确认漏洞" : item.verify_status,
     severity: item.severity,
     task: taskContextOf(task),
     findingId: item.finding_id,

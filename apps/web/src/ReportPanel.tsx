@@ -138,7 +138,7 @@ export function ReportPanel({
   const taskSection = () => {
     if (error && !report && findingReports.length === 0) {
       return (
-        <div className="break-words rounded-[10px] border border-red-900/60 bg-red-950/40 px-4 py-3 text-[14px] text-red-300">
+        <div className="rpt-alert is-danger">
           报告加载失败：{error}
         </div>
       );
@@ -150,42 +150,51 @@ export function ReportPanel({
 
     if (missing || !report) {
       return missing ? (
-        <div className="min-w-0 p-1">
-          <div className="text-[15px] font-medium text-zinc-200">任务报告尚未生成</div>
-          <div className="mt-2 text-[13px] leading-6 text-zinc-400">
-            {taskReportAvailabilityLabel(missing.reason)}
-          </div>
-          {missing.min_verify_severity && (
-            <div className="mt-3 text-[12px] text-zinc-500">
-              当前自动验证阈值：<span className="font-mono text-zinc-300">{missing.min_verify_severity}</span>
-            </div>
-          )}
-          {missing.blocking_findings.length > 0 && (
-            <div className="mt-5">
-              <div className="text-[12px] font-medium uppercase tracking-[0.12em] text-zinc-500">
-                阻塞 Finding
+        <div className="rpt-pending-card">
+          <div className="rpt-pending-head">
+            <span className="rpt-pending-icon">
+              <FileText size={16} trigger="none" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="text-[15px] font-semibold" style={{ color: "var(--text)" }}>任务报告尚未生成</div>
+              <div className="mt-0.5 text-[13px]" style={{ color: "var(--muted)" }}>
+                {taskReportAvailabilityLabel(missing.reason)}
               </div>
-              <ul className="mt-2 divide-y divide-white/[.06] rounded-md border border-white/[.06]">
+            </div>
+            {missing.min_verify_severity && (
+              <span className="rpt-mini-badge">
+                阈值 {missing.min_verify_severity}
+              </span>
+            )}
+          </div>
+          {missing.blocking_findings.length > 0 && (
+            <div className="mt-4">
+              <div className="rpt-sub-label">阻塞 Finding</div>
+              <ul className="rpt-list mt-2">
                 {missing.blocking_findings.map((finding) => (
-                  <li key={finding.finding_id} className="px-3 py-3">
-                    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-[13px] text-zinc-200">
-                      <span
-                        className="font-mono text-[11px] uppercase"
-                        style={{ color: SEVERITY_COLOR[finding.severity ?? ""] ?? "#a1a1aa" }}
-                      >
-                        {finding.severity ?? "未评分"}
-                      </span>
-                      <span className="break-words">{finding.title || finding.finding_id}</span>
-                      <span className="font-mono text-[11px] text-zinc-600">{finding.verify_status}</span>
+                  <li key={finding.finding_id} className="rpt-row">
+                    <div className="rpt-row-main">
+                      <div className="rpt-row-body">
+                        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-[13px]" style={{ color: "var(--text)" }}>
+                          <span
+                            className="font-mono text-[11px] uppercase"
+                            style={{ color: SEVERITY_COLOR[finding.severity ?? ""] ?? "var(--muted)" }}
+                          >
+                            {finding.severity ?? "未评分"}
+                          </span>
+                          <span className="break-words">{finding.title || finding.finding_id}</span>
+                          <span className="font-mono text-[11px]" style={{ color: "var(--muted)" }}>{finding.verify_status}</span>
+                        </div>
+                        <div className="mt-1 break-words text-[12px]" style={{ color: "var(--muted)" }}>{finding.issue}</div>
+                      </div>
                     </div>
-                    <div className="mt-1 break-words text-[12px] leading-5 text-zinc-500">{finding.issue}</div>
                   </li>
                 ))}
               </ul>
             </div>
           )}
           {((missing.blocking_effects?.length ?? 0) > 0 || (missing.usage_awaiting_verification?.length ?? 0) > 0) && (
-            <div className="mt-5">
+            <div className="mt-4">
               <EffectReconciliationView
                 blockingEffects={missing.blocking_effects ?? []}
                 blockingEffectsTruncated={missing.blocking_effects_truncated === true}
@@ -205,24 +214,25 @@ export function ReportPanel({
 
     if (report.status === "pending" || report.status === "generating") {
       return (
-        <div className="flex items-center gap-3 rounded-[10px] border border-ink-700 bg-ink-900/60 px-6 py-4 text-[14px] text-zinc-400">
-          <RotateCw size={16} trigger="none" className="animate-spin text-acc-400" />
-          任务报告 v{report.version} 生成中…（正在汇总已确认漏洞与验证统计）
+        <div className="rpt-pending-card flex items-center gap-3 text-[14px]" style={{ color: "var(--muted)" }}>
+          <RotateCw size={16} trigger="none" className="animate-spin text-[var(--accent)]" />
+          任务报告 v{report.version} 生成中…
         </div>
       );
     }
 
     if (report.status === "failed") {
       return (
-        <div className="max-w-2xl min-w-0 rounded-[10px] border border-red-900/60 bg-red-950/40 px-5 py-4">
-          <div className="flex items-center gap-2 text-[15px] font-medium text-red-300">
+        <div className="rpt-alert is-danger max-w-2xl">
+          <div className="flex items-center gap-2 text-[15px] font-medium">
             <FileText size={16} trigger="none" /> 任务报告 v{report.version} 生成失败
           </div>
           {report.error && (
-            <div className="mt-3 break-words text-red-200/80"><MarkdownView markdown={report.error} scrollable={false} /></div>
+            <div className="mt-3 break-words"><MarkdownView markdown={report.error} scrollable={false} /></div>
           )}
-          <div className="mt-3 flex items-center gap-3">
+          <div className="mt-3 flex flex-wrap items-center gap-3">
             <button
+              type="button"
               onClick={async () => {
                 const expectedCanvas = guard.currentContext;
                 setRetrying(true);
@@ -235,12 +245,12 @@ export function ReportPanel({
                 }
               }}
               disabled={retrying}
-              className="flex items-center gap-1.5 rounded-md bg-acc-500 px-3 py-1.5 text-[14px] font-medium text-ink-950 transition-colors hover:bg-acc-400 disabled:opacity-50"
+              className="rpt-action-btn is-primary"
             >
               <RotateCw size={13} trigger="auto" className={retrying ? "animate-spin" : ""} />
               {retrying ? "重试中…" : "重试生成"}
             </button>
-            <span className="font-mono text-[12px] text-zinc-600">
+            <span className="font-mono text-[12px]" style={{ color: "var(--muted)" }}>
               上次更新 {formatTime(report.updated_at)}
             </span>
           </div>
@@ -252,7 +262,7 @@ export function ReportPanel({
     const bySev = s.confirmed_by_severity ?? {};
     return (
       <div className="flex min-w-0 flex-col gap-4">
-        <div className="flex flex-wrap items-center justify-between gap-3 font-mono text-[12px] text-zinc-500">
+        <div className="flex flex-wrap items-center justify-between gap-3 font-mono text-[12px]" style={{ color: "var(--muted)" }}>
           <span>任务报告 v{report.version} · 输入 {report.input_sha256.slice(0, 12)}</span>
           <div className="flex items-center gap-2">
             <button
@@ -271,53 +281,51 @@ export function ReportPanel({
                   setRefreshing(false);
                 }
               }}
-              className="grid h-8 w-8 shrink-0 place-items-center rounded-md text-zinc-500 transition-colors hover:bg-white/[.05] hover:text-zinc-200 disabled:opacity-50"
+              className="rpt-action-btn"
             >
-              <RotateCw size={15} trigger="auto" className={refreshing ? "animate-spin" : ""} />
+              <RotateCw size={14} trigger="auto" className={refreshing ? "animate-spin" : ""} />
+              检查更新
             </button>
           </div>
         </div>
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <div className="theme-surface rounded-[20px] px-4 py-4 ring-1">
-            <div className="font-mono text-[12px] uppercase tracking-[0.14em] text-zinc-500">已确认漏洞</div>
-            <div className="mt-1.5 text-[24px] font-semibold tabular-nums text-zinc-100">
-              {s.confirmed_count ?? "—"}
-            </div>
+        <div className="rpt-kpi-strip is-static">
+          <div className="rpt-kpi-card is-static">
+            <span className="rpt-kpi-label">已确认漏洞</span>
+            <span className="rpt-kpi-value tabular-nums">{s.confirmed_count ?? "—"}</span>
           </div>
-          <div className="theme-surface rounded-[20px] px-4 py-4 ring-1">
-            <div className="font-mono text-[12px] uppercase tracking-[0.14em] text-zinc-500">按级别</div>
-            <div className="mt-1.5 flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
-              {Object.keys(bySev).length === 0 && <span className="text-[14px] text-zinc-600">—</span>}
+          <div className="rpt-kpi-card is-static">
+            <span className="rpt-kpi-label">按级别</span>
+            <div className="mt-1 flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+              {Object.keys(bySev).length === 0 && <span className="text-[14px]" style={{ color: "var(--muted)" }}>—</span>}
               {Object.entries(bySev).map(([sev, n]) => (
                 <span
                   key={sev}
                   className="font-mono text-[14px] tabular-nums"
-                  style={{ color: SEVERITY_COLOR[sev] ?? "#a1a1aa" }}
+                  style={{ color: SEVERITY_COLOR[sev] ?? "var(--muted)" }}
                 >
                   {sev}×{n}
                 </span>
               ))}
             </div>
           </div>
-          <div className="theme-surface rounded-[20px] px-4 py-4 ring-1">
-            <div className="font-mono text-[12px] uppercase tracking-[0.14em] text-zinc-500">未自动验证</div>
-            <div className="mt-1.5 text-[24px] font-semibold tabular-nums text-zinc-100">
-              {s.excluded_count ?? "—"}
-            </div>
+          <div className="rpt-kpi-card is-static">
+            <span className="rpt-kpi-label">未自动验证</span>
+            <span className="rpt-kpi-value tabular-nums">{s.excluded_count ?? "—"}</span>
           </div>
-          <div className="theme-surface rounded-[20px] px-4 py-4 ring-1">
-            <div className="font-mono text-[12px] uppercase tracking-[0.14em] text-zinc-500">生成时间</div>
-            <div className="mt-1.5 text-[14px] leading-snug text-zinc-300">
+          <div className="rpt-kpi-card is-static">
+            <span className="rpt-kpi-label">生成时间</span>
+            <span className="mt-1 text-[13px] font-medium leading-snug" style={{ color: "var(--text)" }}>
               {s.generated_at ? formatTime(s.generated_at) : "未记录"}
-            </div>
+            </span>
           </div>
         </div>
 
-        <div className="theme-surface flex flex-wrap items-center gap-2 rounded-[20px] px-4 py-3 ring-1">
+        <div className="theme-surface flex flex-wrap items-center gap-2 rounded-2xl px-4 py-3 ring-1">
           <ReportDownloads key={report.id} reportId={report.id} hasSarif={!!report.sarif_uri && !!report.sarif_sha256} />
           {report.markdown_sha256 && (
             <span
-              className="ml-auto truncate font-mono text-[11px] text-zinc-600"
+              className="ml-auto truncate font-mono text-[11px]"
+              style={{ color: "var(--muted)" }}
               title={`Markdown SHA256: ${report.markdown_sha256}${report.sarif_sha256 ? `\nSARIF SHA256: ${report.sarif_sha256}` : ""}`}
             >
               sha256 {report.markdown_sha256.slice(0, 16)}…
@@ -349,21 +357,21 @@ export function ReportPanel({
 
   return (
     <div ref={scrollContainerRef} className="h-full min-h-0 min-w-0 overflow-x-hidden overflow-y-auto overscroll-contain p-5">
-      <div className="mx-auto flex min-w-0 max-w-6xl flex-col gap-8">
+      <div className="mx-auto flex min-w-0 max-w-6xl flex-col gap-6">
         <section className="min-w-0">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-[15px] font-medium text-zinc-200">任务总报告</h2>
+            <h2 className="text-[15px] font-semibold" style={{ color: "var(--text)" }}>任务总报告</h2>
             {versionSwitcher}
           </div>
           {error && report && (
-            <div className="mb-3 break-words rounded-[10px] border border-red-900/60 bg-red-950/40 px-4 py-2 text-[13px] text-red-300">
+            <div className="rpt-alert is-danger mb-3">
               {error}
             </div>
           )}
           {taskSection()}
         </section>
         <section className="min-w-0" aria-label="Finding 独立报告">
-          <h2 className="mb-3 text-[15px] font-medium text-zinc-200">本任务 Finding 独立报告</h2>
+          <h2 className="mb-3 text-[15px] font-semibold" style={{ color: "var(--text)" }}>本任务 Finding 独立报告</h2>
           {loading
             ? <EmptyState title="正在读取 Finding 报告" />
             : <FindingReportList items={findingReports} onOpenFinding={onOpenFinding} />}

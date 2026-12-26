@@ -122,7 +122,7 @@ export function ProjectSkillSourceAllowlistPanel({
           return { ...current, overrides: next, sources: current.sources.map((source) => source.skill_source_id === id ? result : source) };
         });
       }
-      if (isCurrent()) flash("Skill 源启用白名单已保存（仅影响之后创建的 Job）", "ok");
+      if (isCurrent()) flash("Skill 源配置已保存", "ok");
     } catch (error) {
       if (isCurrent()) flash(`保存未完成（已确认 ${confirmed} 项，其余更改仍未保存）：${errorText(error)}`, "error");
     } finally {
@@ -155,7 +155,7 @@ export function ProjectSkillSourceAllowlistPanel({
         : skillSourceRegisteredHint(result), "ok");
     } catch (error) {
       if (!isCurrent()) return;
-      flash(`登记失败：${errorText(error)}（仅支持 https Git 地址，host 需在平台允许列表内；名称冲突不代表仓库相同）`, "error");
+      flash(`登记失败：${errorText(error)}（仅支持允许列表内的 https Git 地址）`, "error");
     } finally {
       if (isCurrent()) {
         await reload();
@@ -172,9 +172,7 @@ export function ProjectSkillSourceAllowlistPanel({
         <h3 className="ds-surface-title">
           <span>Skill 源启用白名单</span>
           <HelpTip>
-            平台只划定项目可启用的 Skill/模块源；Hub 运行时从已启用集合选型（#603）。
-            RoleConfig modules_json 仅为过渡缺省建议，候选必须 ⊆ 本白名单。平台控制能力始终由 Scheduler 强制注入，不受本白名单影响。Job 冻结 selector/digest；创建后 sync 不影响当次执行。首次打开会把历史 RoleConfig 已引用的源自动种子为启用，避免静默丢失。
-            「模块源」里的官方源只是预置项，不限制你登记其它合规仓库；登记、同步、信任沿用平台同一套准入，登记本身不改变其它项目的授权。
+            平台定义项目可启用的 Skill 源范围；Hub 运行时从中按需选用，平台控制能力由 Scheduler 注入。官方源为预置选项，不影响登记其它合规仓库。
           </HelpTip>
         </h3>
         <span className="ds-pill">{configured ? "已配置" : "待初始化"}</span>
@@ -186,7 +184,7 @@ export function ProjectSkillSourceAllowlistPanel({
         {loading && <div role="status" className="ds-field-hint">刷新中…</div>}
         {sources.length === 0 ? (
           <div className="ds-empty-box">
-            平台还没有任何 Skill 源。有平台级 skills:write 权限的账号可在下方登记合规仓库，再同步候选并批准启用。
+            暂无 Skill 源，可在下方登记 HTTPS Git 仓库。
           </div>
         ) : (
           <div className="flex flex-col gap-2">
@@ -227,7 +225,15 @@ export function ProjectSkillSourceAllowlistPanel({
                         <span className={`rounded-full border px-2 py-px font-mono text-[10px] ${TONE_CLASS[readiness.tone]}`}>
                           {readiness.label}
                         </span>
-                        <span className="font-mono text-[10px] text-[var(--muted)]">{source.trust_status}</span>
+                        <span className="font-mono text-[10px] text-[var(--muted)]" title={source.trust_status}>
+                          {source.trust_status === "trusted"
+                            ? "已信任"
+                            : source.trust_status === "quarantined"
+                              ? "待审核"
+                              : source.trust_status === "disabled"
+                                ? "已禁用"
+                                : source.trust_status}
+                        </span>
                         {pending && <span className="text-[11px] text-[var(--badge-warn)]">{pending.enabled ? "启用待保存" : "停用待保存"}</span>}
                       </div>
                       <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--muted)]">
@@ -282,44 +288,50 @@ export function ProjectSkillSourceAllowlistPanel({
           <div className="ds-field-label">
             <span>添加 Skill 源</span>
             <HelpTip>
-              新源默认隔离且未启用；同步候选后，平台批准并启用会使所有未显式停用该源的项目未来新 Job 可见。复用已有源不会改变原有信任或项目启停设置。官方源是预置选项，不是唯一选择。
+              仅支持允许列表内的 HTTPS Git 地址，不可内嵌凭据；新源默认待审核、未启用，同步候选并批准后生效。复用已有源不会改变原有信任或项目启停设置。
             </HelpTip>
           </div>
-          <div className="flex flex-col gap-2 sm:flex-row">
-            <input
-              value={newSource.name}
-              disabled={!canManagePlatform || adding || busy}
-              onChange={(e) => setNewSource({ ...newSource, name: e.target.value })}
-              className="theme-input-surface ds-input min-w-0 flex-1"
-              placeholder="名称（如 team-agent-skills）"
-            />
-            <input
-              value={newSource.repo_url}
-              disabled={!canManagePlatform || adding || busy}
-              onChange={(e) => setNewSource({ ...newSource, repo_url: e.target.value })}
-              className="theme-input-surface ds-input ds-input-mono min-w-0 flex-[2]"
-              placeholder="https://github.com/example/team-agent-skills"
-            />
-            <input
-              value={newSource.branch}
-              disabled={!canManagePlatform || adding || busy}
-              onChange={(e) => setNewSource({ ...newSource, branch: e.target.value })}
-              className="theme-input-surface ds-input ds-input-mono sm:w-28"
-              placeholder="分支 main"
-            />
+          <div className="skill-source-add-grid">
+            <label className="ds-field">
+              <span className="ds-field-label">名称</span>
+              <input
+                value={newSource.name}
+                disabled={!canManagePlatform || adding || busy}
+                onChange={(e) => setNewSource({ ...newSource, name: e.target.value })}
+                className="theme-input-surface ds-input"
+                placeholder="名称（如 team-agent-skills）"
+              />
+            </label>
+            <label className="ds-field">
+              <span className="ds-field-label">仓库地址</span>
+              <input
+                value={newSource.repo_url}
+                disabled={!canManagePlatform || adding || busy}
+                onChange={(e) => setNewSource({ ...newSource, repo_url: e.target.value })}
+                className="theme-input-surface ds-input ds-input-mono"
+                placeholder="https://github.com/example/team-agent-skills"
+              />
+            </label>
+            <label className="ds-field">
+              <span className="ds-field-label">分支</span>
+              <input
+                value={newSource.branch}
+                disabled={!canManagePlatform || adding || busy}
+                onChange={(e) => setNewSource({ ...newSource, branch: e.target.value })}
+                className="theme-input-surface ds-input ds-input-mono"
+                placeholder="分支 main"
+              />
+            </label>
             <button
               type="button"
               disabled={!canManagePlatform || adding || busy}
               onClick={() => void addSource()}
-              className="ds-primary-btn shrink-0"
+              className="ds-primary-btn skill-source-add-submit shrink-0"
             >
               <Plus size={13} weight="bold" />
               {adding ? "登记中…" : "登记"}
             </button>
           </div>
-          <p className="ds-field-hint">
-            仅支持 https Git 地址（不允许内嵌凭据，host 需在平台允许列表内）。登记成功不等于已可运行，也不自动信任。
-          </p>
         </div>
 
         {missingOverrides.map(([id, override]) => (
@@ -337,7 +349,7 @@ export function ProjectSkillSourceAllowlistPanel({
       </div>
       <div className="ds-surface-footer">
         <span className="ds-surface-meta">
-          {configured ? "已配置（fail-closed）" : "首次读取将种子化历史引用"}
+          {configured ? "已按项目白名单生效" : "尚未自定义，沿用默认范围"}
         </span>
         <div className="flex items-center gap-3">
           <button type="button" disabled={busy || !dirty} onClick={() => update((current) => ({ ...current, overrides: {} }))}

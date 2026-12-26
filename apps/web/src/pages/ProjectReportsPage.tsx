@@ -1,4 +1,4 @@
-import { DownloadSimple, FileText } from "@phosphor-icons/react";
+import { ChevronRight, Download, Eye, FileText, Layers, RotateCw, Search } from "kubai-icons-react";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { api, type ProjectReportAggregation, type ListTimeRange } from "../api";
@@ -8,7 +8,6 @@ import { readDates, timeQuery } from "../project-dates";
 import {
   DELIVERABLE_KIND_LABEL,
   DELIVERABLE_NEXT_ACTION_LABEL,
-  DELIVERABLE_STATUS_LABEL,
   PROJECT_REPORTS_EMPTY,
   countReportDeliverables,
   defaultExpandedTaskIds,
@@ -18,46 +17,59 @@ import {
   sortHistoricalReportDeliverables,
   sortReportDeliverables,
   type ReportDeliverable,
+  type ReportDeliverableKind,
   type ReportDeliverableNextAction,
   type ReportDeliverableStatus,
 } from "../report-views";
 import { EmptyState, PageHeader, SeverityBadge, StatusBadge, formatTime } from "../ui";
 
-const SUMMARY_ORDER: ReportDeliverableStatus[] = [
-  "readable",
-  "generating",
-  "failed",
-  "not_yet_generated",
-  "stale",
-];
+type StatusFilter = "all" | "readable" | "failed" | "generating" | "pending_or_stale";
+type KindFilter = "all" | ReportDeliverableKind;
+type ViewMode = "list" | "tasks";
+
+function matchesStatusFilter(status: ReportDeliverableStatus, filter: StatusFilter): boolean {
+  if (filter === "all") return true;
+  if (filter === "pending_or_stale") return status === "not_yet_generated" || status === "stale";
+  return status === filter;
+}
 
 function DeliverableActions({
   row,
   busy,
   onRead,
   reading,
+  isHistory,
   onAction,
 }: {
   row: ReportDeliverable;
   busy: boolean;
   onRead?: () => void;
   reading: boolean;
+  isHistory: boolean;
   onAction: (row: ReportDeliverable, action: ReportDeliverableNextAction) => void;
 }) {
   return (
-    <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+    <div className="rpt-actions">
       {row.nextActions.map((action) => {
-        if (action === "read" && onRead) {
-          return <button type="button" key={action} onClick={onRead} aria-expanded={reading} className="text-[12px] text-[var(--accent)]">{reading ? "收起正文" : "查看此版本"}</button>;
+        if (action === "read" && onRead && row.reportId) {
+          return (
+            <button
+              type="button"
+              key={action}
+              onClick={onRead}
+              aria-expanded={reading}
+              className={`rpt-action-btn ${reading ? "is-active" : ""}`}
+            >
+              <Eye size={13} trigger="auto" />
+              {reading ? "收起正文" : isHistory ? "查看此版本" : "预览正文"}
+            </button>
+          );
         }
         if (action === "read" || action === "view_finding") {
           return (
-            <Link
-              key={action}
-              to={row.href}
-              className="font-mono text-[11px] text-acc-300 hover:text-acc-200"
-            >
-              {DELIVERABLE_NEXT_ACTION_LABEL[action]}
+            <Link key={action} to={row.href} className="rpt-action-btn">
+              {action === "read" ? "打开任务" : DELIVERABLE_NEXT_ACTION_LABEL[action]}
+              <ChevronRight size={13} trigger="auto" />
             </Link>
           );
         }
@@ -67,9 +79,10 @@ function DeliverableActions({
             type="button"
             disabled={busy}
             onClick={() => onAction(row, action)}
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-mono text-[10px] text-acc-300 ring-1 ring-acc-400/20 hover:bg-acc-500/[.07] disabled:opacity-50"
+            className={`rpt-action-btn ${action === "retry" || action === "generate" ? "is-primary" : ""}`}
           >
-            {action === "download" && <DownloadSimple size={12} />}
+            {action === "download" && <Download size={13} trigger="auto" />}
+            {action === "retry" && <RotateCw size={13} trigger="auto" className={busy ? "animate-spin" : ""} />}
             {DELIVERABLE_NEXT_ACTION_LABEL[action]}
           </button>
         );
@@ -85,11 +98,10 @@ export function ProjectReportsPage({ embedded = false }: { embedded?: boolean } 
   const range = useMemo(() => timeQuery(readDates(dateValue)), [dateValue]);
   if (!projectId) return null;
   const body = (
-    <>
-      {!embedded && <PageHeader title="项目报告" eyebrow="交付物" />}
-      <ProjectDateFilter dateKey="report_date" />
+    <div className="rpt-page">
+      {!embedded && <PageHeader title="项目报告" />}
       <ReportResults key={projectId + ":" + dateValue} projectId={projectId} range={range} />
-    </>
+    </div>
   );
   return embedded ? body : <div className="page-scroll">{body}</div>;
 }
@@ -101,6 +113,10 @@ function ReportResults({ projectId, range }: { projectId: string; range?: ListTi
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [kindFilter, setKindFilter] = useState<KindFilter>("all");
+  const [keyword, setKeyword] = useState("");
+  const [viewMode, setViewMode] = useState<ViewMode>("list");
   const expandedTaskIds = defaultExpandedTaskIds(data?.tasks ?? []);
 
   useEffect(() => {
@@ -157,6 +173,22 @@ function ReportResults({ projectId, range }: { projectId: string; range?: ListTi
     return latest;
   }, null);
 
+  const normalizedQuery = keyword.trim().toLowerCase();
+  const visibleDeliverables = useMemo(() => deliverables.filter((row) => {
+    if (!matchesStatusFilter(row.status, statusFilter)) return false;
+    if (kindFilter !== "all" && row.kind !== kindFilter) return false;
+    if (normalizedQuery) {
+      const hay = `${row.title} ${row.task.title} ${row.summary ?? ""}`.toLowerCase();
+      if (!hay.includes(normalizedQuery)) return false;
+    }
+    return true;
+  }), [deliverables, statusFilter, kindFilter, normalizedQuery]);
+
+  const visibleTaskContexts = useMemo(() => {
+    if (!normalizedQuery) return taskContexts;
+    return taskContexts.filter((task) => task.title.toLowerCase().includes(normalizedQuery));
+  }, [taskContexts, normalizedQuery]);
+
   const runAction = async (row: ReportDeliverable, action: ReportDeliverableNextAction) => {
     setActionError(null);
     setBusyId(row.id);
@@ -179,31 +211,109 @@ function ReportResults({ projectId, range }: { projectId: string; range?: ListTi
     }
   };
 
+  const pendingOrStaleCount = counts.not_yet_generated + counts.stale;
+  const kpiCards: Array<{ key: Exclude<StatusFilter, "all">; label: string; value: number; tone: string }> = [
+    { key: "readable", label: "可阅读", value: counts.readable, tone: counts.readable > 0 ? "is-ok" : "" },
+    { key: "failed", label: "失败", value: counts.failed, tone: counts.failed > 0 ? "is-danger" : "" },
+    { key: "generating", label: "生成中", value: counts.generating, tone: counts.generating > 0 ? "is-running" : "" },
+    { key: "pending_or_stale", label: "待生成 / 过时", value: pendingOrStaleCount, tone: pendingOrStaleCount > 0 ? "is-warn" : "" },
+  ];
+
+  const hasFilters = statusFilter !== "all" || kindFilter !== "all" || Boolean(normalizedQuery);
+  const toggleStatus = (key: Exclude<StatusFilter, "all">) => {
+    setStatusFilter((prev) => (prev === key ? "all" : key));
+  };
+
   return (
     <>
+      <div className="rpt-toolbar">
+        <div className="rpt-toolbar-left">
+          <ProjectDateFilter dateKey="report_date" />
+        </div>
+        <div className="rpt-toolbar-right">
+          <div className="ds-segmented" role="group" aria-label="报告类型">
+            {([
+              ["all", "全部"],
+              ["task_report", "任务总报告"],
+              ["finding_report", "漏洞报告"],
+            ] as const).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                className="ds-segmented-btn"
+                aria-pressed={kindFilter === value}
+                onClick={() => setKindFilter(value)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <label className="rpt-search" aria-label="搜索报告">
+            <Search size={14} trigger="none" />
+            <input
+              type="search"
+              value={keyword}
+              onChange={(event) => setKeyword(event.target.value)}
+              placeholder="搜索标题或任务"
+            />
+          </label>
+          <div className="ds-segmented" role="group" aria-label="视图切换">
+            <button
+              type="button"
+              className="ds-segmented-btn"
+              aria-pressed={viewMode === "list"}
+              onClick={() => setViewMode("list")}
+            >
+              交付列表
+            </button>
+            <button
+              type="button"
+              className="ds-segmented-btn"
+              aria-pressed={viewMode === "tasks"}
+              onClick={() => setViewMode("tasks")}
+            >
+              按任务
+            </button>
+          </div>
+        </div>
+      </div>
+
       {data && range && (
-        <p className="mb-4 text-sm text-[var(--muted)]" aria-label="交付物摘要">
-          共 {counts.total} 份报告，每项展示区间内最新生成的版本。缺少生成时间的报告可在「全部时间」查看。
-        </p>
+        <div className="rpt-history-meta" aria-label="交付物摘要">
+          <span>共 <strong className="tabular-nums">{counts.total}</strong> 份报告</span>
+          {latestAt && <span className="rpt-meta-dot">更新 {formatTime(latestAt)}</span>}
+        </div>
       )}
-      {data && !range && <div className="mb-5 flex flex-wrap gap-2" aria-label="交付物摘要">
-        {SUMMARY_ORDER.map((status) => (
-          <span
-            key={status}
-            className="rounded-full bg-white/[.025] px-3 py-2 font-mono text-[9px] text-zinc-600 ring-1 ring-white/[.045]"
-          >
-            <strong className="mr-2 text-zinc-300">{counts[status]}</strong>
-            {DELIVERABLE_STATUS_LABEL[status]}
-          </span>
-        ))}
-        {latestAt && (
-          <span className="rounded-full bg-white/[.025] px-3 py-2 font-mono text-[9px] text-zinc-600 ring-1 ring-white/[.045]">
-            更新 {formatTime(latestAt)}
-          </span>
-        )}
-      </div>}
-      {error && <div className="mb-4 rounded-2xl bg-red-950/20 px-4 py-3 text-[12px] text-red-300 ring-1 ring-red-500/20">{error}</div>}
-      {actionError && <div className="mb-4 rounded-2xl bg-red-950/20 px-4 py-3 text-[12px] text-red-300 ring-1 ring-red-500/20">{actionError}</div>}
+
+      {data && !range && (
+        <div className="rpt-kpi-strip" aria-label="交付物摘要">
+          {kpiCards.map((card) => {
+            const active = statusFilter === card.key;
+            return (
+              <button
+                key={card.key}
+                type="button"
+                aria-pressed={active}
+                onClick={() => toggleStatus(card.key)}
+                className={`rpt-kpi-card ${card.tone} ${active ? "is-active" : ""}`}
+              >
+                <span className="rpt-kpi-label">{card.label}</span>
+                <span className="rpt-kpi-value tabular-nums">{card.value}</span>
+              </button>
+            );
+          })}
+          {latestAt && (
+            <div className="rpt-kpi-updated">
+              <span>最近更新</span>
+              <strong className="tabular-nums">{formatTime(latestAt)}</strong>
+            </div>
+          )}
+        </div>
+      )}
+
+      {error && <div className="rpt-alert is-danger">{error}</div>}
+      {actionError && <div className="rpt-alert is-danger">{actionError}</div>}
+
       {workbench === "loading" ? (
         <EmptyState title={PROJECT_REPORTS_EMPTY.loading.title} />
       ) : range && !error && !deliverables.length ? (
@@ -216,73 +326,148 @@ function ReportResults({ projectId, range }: { projectId: string; range?: ListTi
           hint={PROJECT_REPORTS_EMPTY.no_confirmed_finding.hint}
         />
       ) : workbench === "ready" ? (
-        <div className="flex flex-col gap-6">
-          <section aria-label="交付物队列">
-            <h2 className="mb-2 text-[13px] font-medium text-zinc-300">{range ? "历史报告" : "交付物队列"}</h2>
-            <ul className="divide-y divide-white/[.06] rounded-[16px] border border-white/[.06]">
-              {deliverables.map((row) => (
-                <li key={row.id}>
-                <div className="flex flex-col gap-2.5 px-3.5 py-3 sm:flex-row sm:items-center sm:gap-3">
-                  <div className="flex shrink-0 flex-wrap items-center gap-2">
-                    <FileText size={14} className="shrink-0 text-acc-400" />
-                    <span className="font-mono text-[10px] text-zinc-500">{DELIVERABLE_KIND_LABEL[row.kind]}</span>
-                    {row.severity && <SeverityBadge severity={row.severity} />}
-                    {!range && <span className="ml-auto sm:hidden"><StatusBadge status={row.status} /></span>}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="break-words text-[13px] font-medium text-zinc-200 sm:truncate">{row.title}</div>
-                    <div className="mt-1 break-words font-mono text-[10px] leading-relaxed text-zinc-600">
-                      {row.task.title}
-                      {row.summary ? ` · ${row.summary}` : ""}
-                      {row.version != null ? ` · v${row.version}` : ""}
-                      {range && row.generatedAt ? ` · 生成 ${formatTime(row.generatedAt)}` : ""}
-                      {!range && row.evidenceSnapshotAt ? ` · 证据 ${formatTime(row.evidenceSnapshotAt)}` : ""}
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
-                    {!range && <span className="hidden sm:inline-flex"><StatusBadge status={row.status} /></span>}
-                    <DeliverableActions row={row} busy={busyId === row.id} reading={readingId === row.reportId}
-                      onRead={range ? () => setReadingId(readingId === row.reportId ? null : row.reportId) : undefined}
-                      onAction={(item, action) => void runAction(item, action)} />
-                  </div>
-                </div>
-                {readingId && readingId === row.reportId && (
-                  <div className="min-w-0 overflow-auto px-4 pb-4"><ReportContent reportId={readingId} /></div>
+        <div className="flex flex-col gap-5">
+          {viewMode === "list" && (
+            <section aria-label="交付物队列" className="min-w-0">
+              <div className="rpt-section-head">
+                <h2>{range ? "历史报告" : "交付物队列"}</h2>
+                <span className="rpt-section-count tabular-nums">
+                  {hasFilters ? `${visibleDeliverables.length} / ${deliverables.length}` : deliverables.length}
+                </span>
+                {hasFilters && (
+                  <button
+                    type="button"
+                    className="rpt-clear-btn"
+                    onClick={() => {
+                      setStatusFilter("all");
+                      setKindFilter("all");
+                      setKeyword("");
+                    }}
+                  >
+                    清空筛选
+                  </button>
                 )}
-                </li>
-              ))}
-            </ul>
-          </section>
-          <section aria-label="任务上下文" data-expanded-count={expandedTaskIds.length}>
-            <h2 className="mb-1 text-[13px] font-medium text-zinc-300">任务上下文</h2>
-            <p className="mb-2 font-mono text-[11px] text-zinc-600">
-              默认折叠。点击任务只进入该任务报告页，不在此展开全部正文。
-            </p>
-            <ul className="divide-y divide-white/[.06] rounded-[16px] border border-white/[.06]">
-              {taskContexts.map((task) => (
-                <li key={task.canvasId} className="flex flex-col gap-2 px-3.5 py-3 sm:flex-row sm:items-center sm:gap-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="break-words text-[13px] font-medium text-zinc-200 sm:truncate">{task.title}</div>
-                    <div className="mt-1 break-words font-mono text-[10px] leading-relaxed text-zinc-600">
-                      {task.kind} · {task.taskReportCount} 个总报告版本 · {task.confirmedFindingCount} 条 Finding 报告
-                      {!range && task.pendingCount > 0 ? ` · ${task.pendingCount} 项待处理` : ""}
-                      {!task.hasOutput ? " · 无产出" : ""}
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    {task.archived && (
-                      <span className="rounded-full bg-white/[.04] px-2 py-0.5 font-mono text-[9px] text-zinc-500">已归档</span>
-                    )}
-                    <Link to={task.href} className="font-mono text-[11px] text-acc-300 hover:text-acc-200">
-                      任务报告页
-                    </Link>
-                  </div>
-                </li>
-              ))}
-            </ul>
+              </div>
+              {visibleDeliverables.length === 0 ? (
+                <EmptyState title="没有匹配的报告" hint="调整或清空筛选条件。" />
+              ) : (
+                <ul className="rpt-list">
+                  {visibleDeliverables.map((row) => {
+                    const isReading = Boolean(readingId && readingId === row.reportId);
+                    const metaParts = [
+                      row.kind === "task_report" && row.title === row.task.title ? null : row.task.title,
+                      row.summary,
+                      row.version != null ? `v${row.version}` : null,
+                      range && row.generatedAt ? `生成 ${formatTime(row.generatedAt)}` : null,
+                      !range && row.evidenceSnapshotAt ? `更新 ${formatTime(row.evidenceSnapshotAt)}` : null,
+                    ].filter(Boolean);
+                    return (
+                      <li key={row.id} className={`rpt-row ${isReading ? "is-expanded" : ""}`}>
+                        <div className="rpt-row-main">
+                          <div className="rpt-row-leading">
+                            <span className={`rpt-kind-pill ${row.kind === "finding_report" ? "is-finding" : ""}`}>
+                              <FileText size={13} trigger="none" />
+                              {DELIVERABLE_KIND_LABEL[row.kind]}
+                            </span>
+                            {row.severity && <SeverityBadge severity={row.severity} />}
+                          </div>
+                          <div className="rpt-row-body">
+                            <div className="rpt-row-title">{row.title}</div>
+                            {metaParts.length > 0 && (
+                              <div className="rpt-row-meta">{metaParts.join(" · ")}</div>
+                            )}
+                          </div>
+                          <div className="rpt-row-trailing">
+                            {!range && <StatusBadge status={row.status} />}
+                            <DeliverableActions
+                              row={row}
+                              busy={busyId === row.id}
+                              reading={isReading}
+                              isHistory={Boolean(range)}
+                              onRead={row.reportId ? () => setReadingId(isReading ? null : row.reportId) : undefined}
+                              onAction={(item, action) => void runAction(item, action)}
+                            />
+                          </div>
+                        </div>
+                        {isReading && readingId && (
+                          <div className="rpt-reader">
+                            <ReportContent reportId={readingId} />
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
+          )}
+
+          <section aria-label="任务上下文" data-expanded-count={expandedTaskIds.length} className="min-w-0">
+            {viewMode === "tasks" ? (
+              <>
+                <div className="rpt-section-head">
+                  <h2>按任务汇总</h2>
+                  <span className="rpt-section-count tabular-nums">{visibleTaskContexts.length}</span>
+                </div>
+                <TaskContextList items={visibleTaskContexts} range={range} />
+              </>
+            ) : (
+              <details className="rpt-context-details">
+                <summary>
+                  <Layers size={14} trigger="none" />
+                  <span>任务汇总</span>
+                  <span className="rpt-section-count tabular-nums">{visibleTaskContexts.length}</span>
+                </summary>
+                <div className="mt-3">
+                  <TaskContextList items={visibleTaskContexts} range={range} />
+                </div>
+              </details>
+            )}
           </section>
         </div>
       ) : null}
     </>
+  );
+}
+
+function TaskContextList({
+  items,
+  range,
+}: {
+  items: ReturnType<typeof projectTaskContexts>;
+  range?: ListTimeRange;
+}) {
+  if (items.length === 0) {
+    return <EmptyState title="没有匹配的任务" />;
+  }
+  return (
+    <ul className="rpt-list">
+      {items.map((task) => {
+        const metaParts = [
+          task.kind,
+          `${task.taskReportCount} 个总报告`,
+          `${task.confirmedFindingCount} 条漏洞报告`,
+          !range && task.pendingCount > 0 ? `${task.pendingCount} 项待处理` : null,
+          !task.hasOutput ? "无产出" : null,
+        ].filter(Boolean);
+        return (
+          <li key={task.canvasId} className="rpt-row">
+            <div className="rpt-row-main">
+              <div className="rpt-row-body">
+                <div className="rpt-row-title">{task.title}</div>
+                <div className="rpt-row-meta">{metaParts.join(" · ")}</div>
+              </div>
+              <div className="rpt-row-trailing">
+                {task.archived && <span className="rpt-mini-badge">已归档</span>}
+                <Link to={task.href} className="rpt-action-btn">
+                  打开任务报告
+                  <ChevronRight size={13} trigger="auto" />
+                </Link>
+              </div>
+            </div>
+          </li>
+        );
+      })}
+    </ul>
   );
 }

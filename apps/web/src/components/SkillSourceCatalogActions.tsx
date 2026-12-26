@@ -271,7 +271,7 @@ export function SkillSourceCatalogActions({
                 ? "候选状态未知，请刷新元数据"
                 : effectiveAutoUpdate
                   ? "无待批候选（已开启自动更新）"
-                  : "无待批候选（不代表 live 已健康核验）"}
+                  : "无待批候选"}
             </span>
           )}
           <details className="inline-block text-[11px] text-[var(--muted)]">
