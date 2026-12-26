@@ -56,6 +56,7 @@ export const SkillObservabilitySummarySchema = z.object({
     total_jobs: z.number().int().min(0),
     authorized_jobs: z.number().int().min(0),
     observed_group_jobs: z.number().int().min(0),
+    observed_group_pulled_jobs: z.number().int().min(0),
     business_skill_pulled_jobs: z.number().int().min(0),
     observed_group_pull_rate: z.number().min(0).max(1).nullable(),
     archive_covered_jobs: z.number().int().min(0),

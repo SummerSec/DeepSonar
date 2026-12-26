@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import Fastify from "fastify";
+import { SkillObservabilitySummarySchema } from "@deepsonar/shared-types";
 import type { Actor } from "../../auth.js";
 import {
   canReadProjectSkillObservability,
@@ -332,6 +333,7 @@ test("场景5：合成 2,067 Job / 2,056 授权 / 1,867 观察组 / 269 Memory /
   assert.equal(summary.job_counts.total_jobs, 2067);
   assert.equal(summary.job_counts.authorized_jobs, 2056);
   assert.equal(summary.job_counts.observed_group_jobs, 1867);
+  assert.equal(summary.job_counts.observed_group_pulled_jobs, 1);
   assert.equal(summary.job_counts.business_skill_pulled_jobs, 1);
   assert.equal(summary.job_counts.observed_group_pull_rate, 1 / 1867);
   assert.equal(summary.job_counts.archive_covered_jobs, 2032);
@@ -491,4 +493,61 @@ test("任务详情单 Job 观测摘要与项目级入口权限一致：仅 tasks
     throw new Error("db error");
   };
   assert.equal(await readAuthorizedJobSkillObservability(failingDb as never, authorized, job, projectId), null);
+});
+
+test("观察组占比分子严格限定在观察组交集内：组外记录不计入分子（无→0%、仅A→100%、仅B→0%、A+B→100%）", () => {
+  const projectId = randomUUID();
+  const jobA: ObservabilityJobInput = {
+    id: randomUUID(),
+    type: "explore",
+    transcript_uri: "evidence://a",
+    agent_snapshot_json: makeSnapshot({ externalSources: [{ module_count: 1 }] }),
+  };
+  const jobB: ObservabilityJobInput = {
+    id: randomUUID(),
+    type: "explore",
+    transcript_uri: "evidence://b",
+    // B 获授权但缺少目录快照，不属于观察组。
+    agent_snapshot_json: { platform_tools: ["search_skills", "list_available_skills", "pull_skill"] },
+  };
+  const usageFor = (jobId: string): ObservabilityUsageInput => ({
+    job_id: jobId,
+    attempt_id: "att-1",
+    selector: "official:sqli-check",
+    content_sha256: HASH_A,
+    feedback_json: null,
+  });
+
+  const cases = [
+    { name: "无记录", usages: [], totalPulled: 0, cohortPulled: 0, rate: 0 },
+    { name: "仅组内 A", usages: [usageFor(jobA.id)], totalPulled: 1, cohortPulled: 1, rate: 1 },
+    { name: "仅组外 B", usages: [usageFor(jobB.id)], totalPulled: 1, cohortPulled: 0, rate: 0 },
+    { name: "A 和 B 均有记录", usages: [usageFor(jobA.id), usageFor(jobB.id)], totalPulled: 2, cohortPulled: 1, rate: 1 },
+  ] as const;
+
+  for (const tc of cases) {
+    const summary = computeProjectSkillObservability({
+      projectId,
+      samplingSnapshotAt: SNAPSHOT_AT,
+      filters: {},
+      projectSkillCount: 0,
+      projectMemoryCount: 0,
+      externalSourceCount: 1,
+      externalModuleCount: 1,
+      liveReadable: true,
+      jobs: [jobA, jobB],
+      usages: tc.usages,
+    });
+    const parsed = SkillObservabilitySummarySchema.parse(summary);
+    assert.equal(parsed.job_counts.observed_group_jobs, 1, tc.name);
+    assert.equal(parsed.job_counts.business_skill_pulled_jobs, tc.totalPulled, tc.name);
+    assert.equal(parsed.job_counts.observed_group_pulled_jobs, tc.cohortPulled, tc.name);
+    assert.equal(parsed.job_counts.observed_group_pull_rate, tc.rate, tc.name);
+    assert.ok(
+      parsed.job_counts.observed_group_pull_rate !== null &&
+      parsed.job_counts.observed_group_pull_rate >= 0 &&
+      parsed.job_counts.observed_group_pull_rate <= 1,
+      tc.name,
+    );
+  }
 });

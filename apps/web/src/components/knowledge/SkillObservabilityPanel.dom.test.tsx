@@ -25,6 +25,7 @@ const BASE_SUMMARY: SkillObservabilitySummary = {
     total_jobs: 2067,
     authorized_jobs: 2056,
     observed_group_jobs: 1867,
+    observed_group_pulled_jobs: 1,
     business_skill_pulled_jobs: 1,
     observed_group_pull_rate: 1 / 1867,
     archive_covered_jobs: 2032,
@@ -210,6 +211,92 @@ test("JobSkillObservabilitySection distinguishes unavailable, evidence insuffici
   assert.match(recordedText, /当前实时：未知/u);
 });
 
+test("SkillObservabilityPanel uses observed_group_pulled_jobs as cohort numerator and discloses out-of-cohort jobs", async (context) => {
+  const { dom, root, flush } = await withDom(context);
+  const { SkillObservabilityPanel } = await import("./SkillObservabilityPanel");
+
+  const summaryWithOutOfCohort: SkillObservabilitySummary = {
+    ...BASE_SUMMARY,
+    job_counts: {
+      ...BASE_SUMMARY.job_counts,
+      observed_group_jobs: 1867,
+      observed_group_pulled_jobs: 1,
+      business_skill_pulled_jobs: 3,
+      observed_group_pull_rate: 1 / 1867,
+    },
+    stage_breakdown: {
+      ...BASE_SUMMARY.stage_breakdown,
+      server_recorded_jobs: 3,
+    },
+  };
+
+  await act(async () => {
+    root.render(
+      createElement(SkillObservabilityPanel, {
+        projectId: BASE_SUMMARY.project_id,
+        loadFn: async () => summaryWithOutOfCohort,
+      }),
+    );
+  });
+  await flush();
+
+  const text = dom.window.document.body.textContent ?? "";
+  assert.match(text, /1 \/ 1867（0\.054%）/u);
+  assert.doesNotMatch(text, /3 \/ 1867/u);
+
+  const toggleBtn = [...dom.window.document.querySelectorAll("button")].find((btn) =>
+    (btn.textContent ?? "").includes("查看环节明细"),
+  );
+  assert.ok(toggleBtn);
+  await act(async () => {
+    toggleBtn.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+  });
+  assert.match(dom.window.document.body.textContent ?? "", /组内 1 \/ 组外 2/u);
+});
+
+test("SkillObservabilityPanel fails closed to unknown when observed_group_pulled_jobs is missing or invalid", async (context) => {
+  const { dom, root, flush } = await withDom(context);
+  const { SkillObservabilityPanel } = await import("./SkillObservabilityPanel");
+
+  // 模拟旧版「仅组外 B」响应：缺少 observed_group_pulled_jobs 且仍带着误导性的 observed_group_pull_rate: 1。
+  const legacyJobCounts = {
+    ...BASE_SUMMARY.job_counts,
+    observed_group_jobs: 1,
+    business_skill_pulled_jobs: 1,
+    observed_group_pull_rate: 1,
+  } as Record<string, unknown>;
+  delete legacyJobCounts.observed_group_pulled_jobs;
+
+  const legacySummary = {
+    ...BASE_SUMMARY,
+    job_counts: legacyJobCounts as SkillObservabilitySummary["job_counts"],
+    stage_breakdown: { ...BASE_SUMMARY.stage_breakdown, server_recorded_jobs: 1 },
+  };
+
+  await act(async () => {
+    root.render(
+      createElement(SkillObservabilityPanel, {
+        projectId: BASE_SUMMARY.project_id,
+        loadFn: async () => legacySummary,
+      }),
+    );
+  });
+  await flush();
+
+  const toggleBtn = [...dom.window.document.querySelectorAll("button")].find((btn) =>
+    (btn.textContent ?? "").includes("查看环节明细"),
+  );
+  assert.ok(toggleBtn);
+  await act(async () => {
+    toggleBtn.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+  });
+
+  const text = dom.window.document.body.textContent ?? "";
+  assert.match(text, /观察组有拉取记录占比未知/u);
+  assert.match(text, /服务端有记录 Job1/u);
+  assert.doesNotMatch(text, /100\.000%|100%|undefined|NaN|组内\s|组外/u);
+});
+
 test("SkillObservabilityPanel hides stale project data on the same frame when switching projects and ignores late responses", async (context) => {
   const { dom, root, flush } = await withDom(context);
   const { SkillObservabilityPanel } = await import("./SkillObservabilityPanel");
@@ -270,7 +357,7 @@ test("SkillObservabilityPanel hides stale project data on the same frame when sw
     resolveB({
       ...BASE_SUMMARY,
       project_id: projectB,
-      job_counts: { ...BASE_SUMMARY.job_counts, observed_group_jobs: 42, business_skill_pulled_jobs: 3, observed_group_pull_rate: 3 / 42 },
+      job_counts: { ...BASE_SUMMARY.job_counts, observed_group_jobs: 42, observed_group_pulled_jobs: 3, business_skill_pulled_jobs: 3, observed_group_pull_rate: 3 / 42 },
     });
   });
   await flush();

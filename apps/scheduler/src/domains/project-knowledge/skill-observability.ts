@@ -197,6 +197,7 @@ export function computeProjectSkillObservability(
   const seenBusinessUsage = new Set<string>();
   const seenMemoryUsage = new Set<string>();
   const businessPulledJobIds = new Set<string>();
+  const observedGroupPulledJobIds = new Set<string>();
   let businessFeedbackRecorded = 0;
   let businessFeedbackUnknown = 0;
   let businessAdoptedConfirmed = 0;
@@ -211,6 +212,9 @@ export function computeProjectSkillObservability(
     if (seenBusinessUsage.has(dedupKey)) continue;
     seenBusinessUsage.add(dedupKey);
     businessPulledJobIds.add(usage.job_id);
+    if (observedGroupJobIds.has(usage.job_id)) {
+      observedGroupPulledJobIds.add(usage.job_id);
+    }
     if (usage.feedback_json && typeof usage.feedback_json === "object") {
       businessFeedbackRecorded += 1;
       if (usage.feedback_json.adopted === true) {
@@ -327,8 +331,10 @@ export function computeProjectSkillObservability(
       total_jobs: totalJobs,
       authorized_jobs: authorizedJobIds.size,
       observed_group_jobs: observedGroupJobIds.size,
+      observed_group_pulled_jobs: observedGroupPulledJobIds.size,
       business_skill_pulled_jobs: businessPulledJobIds.size,
-      observed_group_pull_rate: ratioOrNull(businessPulledJobIds.size, observedGroupJobIds.size),
+      // 观察组占比严格取「有记录任务 ∩ 观察组」作分子，绝不混入组外记录（#1850 / PR #1869 评审修复）。
+      observed_group_pull_rate: ratioOrNull(observedGroupPulledJobIds.size, observedGroupJobIds.size),
       archive_covered_jobs: archiveCovered,
       archive_missing_jobs: archiveMissing,
       archive_coverage_rate: ratioOrNull(archiveCovered, totalJobs),
