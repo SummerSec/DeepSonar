@@ -4,9 +4,9 @@ ARG SCHEDULER_NODE_BASE=node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae
 
 FROM ${SCHEDULER_NODE_BASE} AS vulnology-builder
 ARG TARGETARCH
-ARG LEAN_VERSION=4.19.0
+ARG LEAN_VERSION=4.37.1
 ARG VULNOLOGY_REPO=https://github.com/SummerSec/DeepSonar-Vulnology.git
-ARG VULNOLOGY_COMMIT=1f8d68d5a0f16b430812c69db8c63ad00ba630bff50b797305de4fc2c65e2dd4
+ARG VULNOLOGY_COMMIT=9b0b2c7e81c78a8f3e7ca150328d0aeeeceae9ecaeb66be823cf576c51bb458f
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates curl git tar zstd \
@@ -16,10 +16,10 @@ RUN apt-get update \
   && if [ "$arch" != "$native_arch" ]; then echo "arch mismatch: TARGETARCH=$arch vs container=$native_arch" >&2; exit 1; fi \
   && if [ "$arch" = "amd64" ]; then \
        lean_file="lean-${LEAN_VERSION}-linux.tar.zst"; \
-       lean_sha="6fe3ce97a58f44e2b3567d455b994eacec5bfe9ae7774f2a573444480ba813fe"; \
+       lean_sha="dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1"; \
      elif [ "$arch" = "arm64" ]; then \
        lean_file="lean-${LEAN_VERSION}-linux_aarch64.tar.zst"; \
-       lean_sha="f19136d56bc3a5dc9af21edc88e64256c192d3f42c3e872dbeb30e392d7ad206"; \
+       lean_sha="58a922df91f3ffb084639f0cacc2cf370716c520a41d26c2a4da7e22fc31078f"; \
      else echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1; fi \
   && curl -fsSL -o /tmp/lean.tar.zst "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/${lean_file}" \
   && echo "${lean_sha}  /tmp/lean.tar.zst" | sha256sum -c - \
@@ -36,8 +36,8 @@ RUN git clone --filter=blob:none "${VULNOLOGY_REPO}" /src/vulnology \
   && mkdir -p /out/bin /out/lib/lean /out/lib/lean-sysroot/lib/lean/Init \
   && install -m 0755 /src/vulnology/.lake/build/bin/deepsonar-vulnology /out/bin/deepsonar-vulnology \
   && cp -a /src/vulnology/.lake/build/lib/lean/. /out/lib/lean/ \
-  && cp -a /opt/lean/lib/lean/Init.olean /out/lib/lean-sysroot/lib/lean/ \
-  && (cd /opt/lean/lib/lean/Init && find . -name '*.olean' -exec cp --parents {} /out/lib/lean-sysroot/lib/lean/Init/ \;) \
+  && cp -a /opt/lean/lib/lean/Init.olean /opt/lean/lib/lean/Init.olean.server /opt/lean/lib/lean/Init.olean.private /out/lib/lean-sysroot/lib/lean/ \
+  && (cd /opt/lean/lib/lean/Init && find . \( -name '*.olean' -o -name '*.olean.server' -o -name '*.olean.private' \) -exec cp --parents {} /out/lib/lean-sysroot/lib/lean/Init/ \;) \
   && mkdir -p /out/lib/lean-sysroot/lib \
   && for lib in $(ldd /out/bin/deepsonar-vulnology | awk '{print $1}' | grep '\.so' || true); do \
        for dir in /opt/lean/lib/lean /opt/lean/lib; do \

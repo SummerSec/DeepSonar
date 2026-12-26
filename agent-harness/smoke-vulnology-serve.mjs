@@ -10,7 +10,9 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { resolveVulnologyBinary } from "../apps/scheduler/dist/vulnology-client.js";
 import {
   disposeSharedVulnologyClient,
@@ -151,35 +153,150 @@ async function main() {
       `missing expected failed gate: ${JSON.stringify(rejected.failed_gates)}`,
     );
 
-    console.log(
-      JSON.stringify({
-        smoke: "vulnology-serve",
-        arch: process.arch,
-        platform: process.platform,
-        lean_sysroot: process.env.LEAN_SYSROOT ?? "",
-        resolved,
-        proved: {
-          status: proved.status,
-          rule: proved.rule,
-          formal_verified: proved.formal_verified,
-          sources_anchored: proved.sources_anchored,
-          artifact_anchored: proved.artifact_anchored,
-          elapsed_ms: proved.elapsed_ms,
+    const tmpBlobDir = mkdtempSync(path.join(os.tmpdir(), "vulnology-smoke-blob-"));
+    try {
+      const attackBytes = Buffer.from('{"cmd":"poc-attack"}', "utf8");
+      const controlBytes = Buffer.from('{"cmd":"poc-control"}', "utf8");
+      const attackSha = createHash("sha256").update(attackBytes).digest("hex");
+      const controlSha = createHash("sha256").update(controlBytes).digest("hex");
+      const attackUri = `shared-assets/sha256/${attackSha.slice(0, 2)}/${attackSha}`;
+      const controlUri = `shared-assets/sha256/${controlSha.slice(0, 2)}/${controlSha}`;
+      mkdirSync(path.join(tmpBlobDir, "shared-assets/sha256", attackSha.slice(0, 2)), { recursive: true });
+      mkdirSync(path.join(tmpBlobDir, "shared-assets/sha256", controlSha.slice(0, 2)), { recursive: true });
+      writeFileSync(path.join(tmpBlobDir, attackUri), attackBytes);
+      writeFileSync(path.join(tmpBlobDir, controlUri), controlBytes);
+
+      const casSources = [
+        { kind: "cas_blob", blob_uri: attackUri, sha256: attackSha },
+        { kind: "cas_blob", blob_uri: controlUri, sha256: controlSha },
+      ];
+      const oracleEvidence = {
+        authorization_verified: true,
+        replay_policy_allowed: true,
+        control_baseline_present: true,
+        control_command_distinct: true,
+        attack_sha256: attackSha,
+        control_sha256: controlSha,
+        oracle: {
+          kind: "differential_response",
+          expected_attack_status: 200,
+          expected_control_status: 403,
+          attack_status: 200,
+          control_status: 403,
+          marker_non_tautological: true,
+          attack_contains_marker: true,
+          control_contains_marker: false,
+          require_distinct_digest: true,
         },
-        deduction_only: {
-          status: unanchored.status,
-          rule: unanchored.rule,
-          formal_verified: unanchored.formal_verified,
-          elapsed_ms: unanchored.elapsed_ms,
+      };
+
+      const oracleProved = await evaluateVulnologyGate(
+        { id: "smoke-oracle", job_id: "smoke-origin-oracle" },
+        [
+          {
+            node_id: "smoke-fact-oracle-1",
+            finding_id: "smoke-oracle",
+            source_job_id: "smoke-review-oracle-1",
+            job_status: "succeeded",
+            outcome: "supports",
+            subject_revision: "smoke-rev-oracle",
+            vulnology: {
+              rule: "platform.oracle",
+              sources: casSources,
+              evidence: oracleEvidence,
+            },
+          },
+        ],
+        {
+          enabled: true,
+          enforce: true,
+          baseDir: process.cwd(),
+          blobDir: tmpBlobDir,
+          subjectRevision: "smoke-rev-oracle",
+          originJobId: "smoke-origin-oracle",
+          qualifiedFactIds: ["smoke-fact-oracle-1"],
+          authoritativeFrozenDigests: [attackSha, controlSha],
+          timeoutMs: 15_000,
         },
-        rejected: {
-          status: rejected.status,
-          rule: rejected.rule,
-          failed_gates: rejected.failed_gates,
-          elapsed_ms: rejected.elapsed_ms,
+      );
+      assert.equal(oracleProved.status, "proved", `expected oracle proved, got ${JSON.stringify(oracleProved)}`);
+      assert.equal(oracleProved.formal_verified, true);
+      assert.equal(oracleProved.verified_sources.length, 2);
+      assert.ok(oracleProved.verified_sources.every((s) => s.kind === "cas_blob"));
+
+      const oracleSpoofed = await evaluateVulnologyGate(
+        { id: "smoke-oracle", job_id: "smoke-origin-oracle" },
+        [
+          {
+            node_id: "smoke-fact-oracle-2",
+            finding_id: "smoke-oracle",
+            source_job_id: "smoke-review-oracle-2",
+            job_status: "succeeded",
+            outcome: "supports",
+            subject_revision: "smoke-rev-oracle",
+            vulnology: {
+              rule: "platform.oracle",
+              sources: casSources,
+              evidence: { ...oracleEvidence, attack_artifact_anchored: true },
+            },
+          },
+        ],
+        {
+          enabled: true,
+          enforce: true,
+          baseDir: process.cwd(),
+          blobDir: tmpBlobDir,
+          subjectRevision: "smoke-rev-oracle",
+          originJobId: "smoke-origin-oracle",
+          qualifiedFactIds: ["smoke-fact-oracle-2"],
+          authoritativeFrozenDigests: [attackSha, controlSha],
+          timeoutMs: 15_000,
         },
-      }),
-    );
+      );
+      assert.equal(oracleSpoofed.status, "rejected", `expected oracle spoofed rejected, got ${JSON.stringify(oracleSpoofed)}`);
+      assert.equal(oracleSpoofed.formal_verified, false);
+
+      console.log(
+        JSON.stringify({
+          smoke: "vulnology-serve",
+          arch: process.arch,
+          platform: process.platform,
+          lean_sysroot: process.env.LEAN_SYSROOT ?? "",
+          resolved,
+          proved: {
+            status: proved.status,
+            rule: proved.rule,
+            formal_verified: proved.formal_verified,
+            sources_anchored: proved.sources_anchored,
+            artifact_anchored: proved.artifact_anchored,
+            elapsed_ms: proved.elapsed_ms,
+          },
+          deduction_only: {
+            status: unanchored.status,
+            rule: unanchored.rule,
+            formal_verified: unanchored.formal_verified,
+            elapsed_ms: unanchored.elapsed_ms,
+          },
+          rejected: {
+            status: rejected.status,
+            rule: rejected.rule,
+            failed_gates: rejected.failed_gates,
+            elapsed_ms: rejected.elapsed_ms,
+          },
+          platform_oracle_cas: {
+            status: oracleProved.status,
+            rule: oracleProved.rule,
+            formal_verified: oracleProved.formal_verified,
+            verified_source_count: oracleProved.verified_sources.length,
+            spoofed_status: oracleSpoofed.status,
+            elapsed_ms: oracleProved.elapsed_ms,
+          },
+        }),
+      );
+    } finally {
+      disposeSharedVulnologyClient();
+      rmSync(tmpBlobDir, { recursive: true, force: true });
+    }
   } finally {
     disposeSharedVulnologyClient();
   }
