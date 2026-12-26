@@ -11,6 +11,24 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
     "- 仅在业务工作完成后、调用 mark_job_done 前使用。按当前能力发现的 Schema 提交至多两项带本次执行证据的通用结论或方法，或提交 no_new 与空 items。没有可复用的结果可省略此步。",
     "- evidence_refs 复制 emit_fact 成功回执中的 knowledge_source_refs 条目（kind 和 ref），内容哈希由平台绑定。修订时在 target 中填入本次读取 Memory 或拉取 Skill 返回的 usage_ref。只写经过核验且可共享的项目知识。建议登记失败时照常完成业务。",
   ].join("\n"),
+  search_project_knowledge: [
+    "### `search_project_knowledge` — 检索本 Job 冻结的项目知识目录",
+    "- 参数（均可选）：`kind`（`memory|skill`）、`query`（空格分隔的中英文多词，≤200 字符）、`keywords`（最多 10 项）、`cursor`、`limit`（1..20，默认 10）。省略 `query` 分页浏览全部目录。",
+    "- 作用：返回受控标题、摘要、`item_id`、`version` 与 `hash`。仅检索不计为使用，不产生评价义务。",
+    '- 示例：`{"kind":"memory","query":"鉴权 边界","limit":10}`',
+  ].join("\n"),
+  read_project_knowledge: [
+    "### `read_project_knowledge` — 按精确版本与哈希读取单条项目知识正文",
+    "- 参数（均必填）：`item_ref`（复制自搜索结果 `item_id`）、`version`（正整数）、`expected_hash`（64 位小写 hex，复制自 `hash`）。",
+    "- 作用：返回受控知识正文、`usage_ref` 与非阻塞 `feedback_hint`。实际采用后，携带 `usage_ref` 调用 `record_knowledge_feedback`。",
+    '- 示例：`{"item_ref":"<uuid>","version":1,"expected_hash":"<64-hex-sha256>"}`',
+  ].join("\n"),
+  record_knowledge_feedback: [
+    "### `record_knowledge_feedback` — 评价本 Attempt 实际采用的项目知识或 Skill 版本",
+    "- 参数：`usage_ref`（来自本轮 `read_project_knowledge` 或 `pull_skill` 回执）、`outcome`（`success|failure|inapplicable`）、`next_action`（`reuse|reevaluate|revise|merge|retire`）、`reason`（非空）、`evidence_refs`（至少 1 条含 `kind`/`ref`/`content_hash` 的实证引用）；可选 `adopted`（实际采用时传 `true`）。",
+    "- 边界：仅在实际采用且有可核查证据时调用。未采用、效果不明或缺少证据时跳过，平台自动记为未知，评价失败不阻塞完成。",
+    '- 示例：`{"usage_ref":"<uuid>","outcome":"success","next_action":"reuse","adopted":true,"reason":"按条目鉴权前提定位绕过路径","evidence_refs":[{"kind":"fact","ref":"<uuid>","content_hash":"<64-hex-sha256>"}]}`',
+  ].join("\n"),
   list_available_roles: [
     "### `list_available_roles` — 查询 Hub 当前可派发角色",
     "- 参数：无参数，调用时传空对象 `{}`。",
@@ -250,6 +268,9 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
 
 /** 生成本 Job 实际授权的平台工具说明；不会向 Worker 展示未授权工具。 */
 const PLATFORM_TOOL_CAUTIONS: Record<string, string> = {
+  search_project_knowledge: "注意：只返回本 Job 冻结目录元数据，按需复制 item_id、version 与 hash 调用 read_project_knowledge；仅检索不产生评价义务。",
+  read_project_knowledge: "注意：item_ref、version 与 expected_hash 必须来自本轮 search_project_knowledge 结果；保留返回的 usage_ref 供实际采用后评价或修订。",
+  record_knowledge_feedback: "注意：仅在实际采用该精确版本且具备可核查 evidence_refs 时调用；不得提交 unknown 或臆造证据，缺评与失败均不阻塞任务完成。",
   list_available_roles: "注意：Hub 派发前调用，并原样复制返回的角色 name；不得猜测、缩写或使用已禁用及 system 角色。",
   list_available_runtime_images: "注意：按返回的 purpose/capabilities/selection_hints 匹配任务后原样复制 image_key；只提案 readiness=ready；不得猜测 key 或填写 OCI 引用；无专项需求可省略字段走角色缺省。",
   list_available_agent_clis: "注意：Hub 派发前调用，并原样复制返回的 agent_cli；只能提案项目已启用的 CLI。",
