@@ -69,7 +69,7 @@ if (!testDatabaseUrl) {
       const piSnapshot = {
         agent_cli: "pi",
         model: "claude-sonnet",
-        agent_runtime: { adapter_version: "1.10.0" },
+        agent_runtime: { adapter_version: "1.12.0" },
       };
       const dshSnapshot = {
         agent_cli: "dsh",

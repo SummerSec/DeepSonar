@@ -18,12 +18,15 @@ test("human native import keeps conversation identities but excludes old runtime
   const records=result.content!.trim().split("\n").map(line=>JSON.parse(line));
   assert.equal(records[1].parentId,null);
   assert.equal(nativeHumanSessionCapability("dsh","0").status,"unsupported");
-  // #1228 / #1572：1.6.0 与 1.10.0 仍是 version 3 布局，投影规则与 1.5.2 相同；未核验版本保持拒绝。
+  // #1228 / #1572：1.6.0、1.10.0 与 1.12.0 仍是 version 3 布局，投影规则与 1.5.2 相同；未核验版本保持拒绝。
   assert.equal(nativeHumanSessionCapability("pi","1.6.0").status,"supported");
   assert.equal(nativeHumanSessionCapability("pi","1.10.0").status,"supported");
   assert.equal(projectNativeHumanSession("pi","1.10.0",id,source).status,"supported");
+  assert.equal(nativeHumanSessionCapability("pi","1.12.0").status,"supported");
+  assert.equal(projectNativeHumanSession("pi","1.12.0",id,source).status,"supported");
   assert.equal(nativeHumanSessionCapability("pi","1.7.0").status,"unsupported");
   assert.equal(nativeHumanSessionCapability("pi","1.11.0").status,"unsupported");
+  assert.equal(nativeHumanSessionCapability("pi","1.13.0").status,"unsupported");
 
 test("#1228 1.6.0 会话投影保留人类文本、剔除运行元数据并拒绝越界身份", () => {
   const id = "7f1f0a1e-1111-4111-8111-11111111111a";
@@ -76,7 +79,7 @@ test("#1228 1.6.0 会话投影保留人类文本、剔除运行元数据并拒�
       },
     }),
   ].join("\r\n") + "\r\n";
-  const extended = projectNativeHumanSession("pi", "1.10.0", id, extendedSource);
+  const extended = projectNativeHumanSession("pi", "1.12.0", id, extendedSource);
   assert.equal(extended.status, "supported");
   assert.match(extended.content ?? "", /\[Historical tool proposal: bash\]/);
   assert.match(extended.content ?? "", /retained visible output/);
