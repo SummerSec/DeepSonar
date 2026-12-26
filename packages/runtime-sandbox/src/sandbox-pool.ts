@@ -98,10 +98,22 @@ function imageMatchesInvalidationTarget(image: string, target: string, targetDig
   return extractDigest(image) === targetDigest;
 }
 
-/** 识别 Worker 平面容量不足错误（用于冷创建触发空闲预热容器主动让位）。 */
+export const WORKER_PLANE_NO_CAPACITY_CODE = "WORKER_PLANE_NO_CAPACITY";
+
+export class WorkerPlaneNoCapacityError extends Error {
+  readonly code = WORKER_PLANE_NO_CAPACITY_CODE;
+  constructor(message = WORKER_PLANE_NO_CAPACITY_CODE) {
+    super(message);
+    this.name = "WorkerPlaneNoCapacityError";
+  }
+}
+
+/** 识别 Worker 平面容量不足错误（用于冷创建触发空闲预热容器主动让位与延后准入）。 */
 export function isWorkerPlaneNoCapacityError(error: unknown): boolean {
+  if (error instanceof WorkerPlaneNoCapacityError) return true;
+  if ((error as { code?: unknown } | null)?.code === WORKER_PLANE_NO_CAPACITY_CODE) return true;
   const message = error instanceof Error ? error.message : String(error ?? "");
-  return message.includes("WORKER_PLANE_NO_CAPACITY");
+  return message.includes(WORKER_PLANE_NO_CAPACITY_CODE);
 }
 
 /**
