@@ -1,10 +1,11 @@
 ---
 name: kubai-icons
 description: 在 DeepSonar 前端引入、查询和规范使用 Kubai Icons（kubai-icons-react），涵盖选型、名称索引查询、父级悬停动效、深浅主题适配与无匹配回退规则。
+paths: "apps/web/**"
 ---
 
 > 状态：**as-built（仓库开发 Skill）**。仅用于 `apps/web` 前端图标开发与选型，不得注入生产 Job。
-> 同步日期：2026-12-15
+> 同步日期：2026-12-26
 
 # Kubai Icons 选型与动效规范
 
@@ -20,7 +21,7 @@ description: 在 DeepSonar 前端引入、查询和规范使用 Kubai Icons（ku
 
 | 场景 | 含义 | 组件 |
 | --- | --- | --- |
-| 侧栏主导航 | 态势 / 项目 / 流量审计 / Agent / Agent 市场 / 镜像 / 设备 | `Radar`、`Folder`、`ActivitySearch`、`Bot`、`Store`、`Layers`、`Smartphone` |
+| 侧栏主导航 | 态势 / 项目 / 审计 / Agent / 市场 / 镜像 / 设备 | `Radar`、`Folder`、`ActivitySearch`、`Bot`、`Store`、`Layers`、`Smartphone` |
 | 项目分区 | 任务 / 账本 / 风险发现 / 数据与配置 / 知识 / 设置 | `Target`、`Receipt`、`ShieldAlert`、`Database`、`BookOpen`、`Settings` |
 | 平台治理 | 安全与访问 / 凭据 | `ShieldCheck`、`Key` |
 | 任务工作台 | 总览 / 群聊 / 研究地图 / 事实证据 / 任务运行 / 报告 | `LayoutDashboard`、`MessagesSquare`、`Network`、`Clipboard`、`Activity`、`FileText` |
