@@ -163,8 +163,21 @@ if (!testDatabaseUrl) {
         assert.equal((await listOne()).unfinished_diagnostic.kind, "waiting_human");
         await sql`DELETE FROM jobs WHERE id = ${jobC}`;
 
+        // active_count=0 + 最后运行终止 + 报告标签仍 generating：列表与详情均不得声称仍在执行或无需处理
+        await sql`INSERT INTO canvas_nodes (canvas_id, node_type, title, status, body_json)
+          VALUES (${canvasId}, 'report', '陈旧生成中标签', 'generating', '{}')`;
+        await sql`UPDATE jobs SET status = 'failed' WHERE id = ${jobA}`;
+        for (const row of [await listOne(), await detailOne()]) {
+          const d = row.unfinished_diagnostic;
+          assert.equal(d.kind, "interrupted");
+          assert.notEqual(d.owner, "无需处理");
+          assert.doesNotMatch(d.stop_reason, /正在生成报告/);
+          assert.match(d.missing_evidence ?? "", /不能证明报告仍在生成/);
+        }
+
         // 恢复为成功并补入有效报告 -> 收口为 none
         await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${jobA}`;
+        await sql`DELETE FROM canvas_nodes WHERE canvas_id = ${canvasId} AND node_type = 'report'`;
         assert.equal((await listOne()).unfinished_diagnostic.kind, "succeeded_unreported");
         await sql`INSERT INTO canvas_nodes (canvas_id, node_type, title, status, body_json)
           VALUES (${canvasId}, 'report', '报告', 'succeeded', '{}')`;

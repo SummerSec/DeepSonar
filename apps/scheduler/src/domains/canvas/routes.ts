@@ -105,6 +105,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         (SELECT COUNT(*)::int FROM canvas_nodes n WHERE n.canvas_id = c.id AND n.node_type = 'finding' AND n.status = 'confirmed') AS confirmed_count,
         (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
            AND j.status = 'waiting_human') AS waiting_human_count,
+        -- 仅检测非「待核实网关用量」类的 effect_pending / unknown 外部操作；false 不代表所有账目或用量均已结清。
         EXISTS (
           SELECT 1 FROM jobs j
           JOIN job_attempts a ON a.job_id = j.id
@@ -185,6 +186,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
          ORDER BY n.updated_at DESC LIMIT 1) AS root_status,
         (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
            AND j.status = 'waiting_human') AS waiting_human_count,
+        -- 仅检测非「待核实网关用量」类的 effect_pending / unknown 外部操作；false 不代表所有账目或用量均已结清。
         EXISTS (
           SELECT 1 FROM jobs j
           JOIN job_attempts a ON a.job_id = j.id

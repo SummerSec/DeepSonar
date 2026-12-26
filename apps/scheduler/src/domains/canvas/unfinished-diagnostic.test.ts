@@ -148,4 +148,57 @@ test("#1822 只读诊断：覆盖失败/失联/超时/取消/从未开始失败/
     last_job_status: "failed",
   });
   assert.equal(archived.kind, "none");
+  assert.match(archived.stop_reason, /不代表所有账目已结清/);
+
+  // 归档但仍存在未结清外部效果：必须保留风险提示，不得等同于已结清
+  const archivedUnsettled = deriveUnfinishedTaskDiagnostic({
+    ...base,
+    status: "archived",
+    has_unsettled_effect: true,
+    last_terminal_job_status: "succeeded",
+    last_job_status: "succeeded",
+  });
+  assert.equal(archivedUnsettled.kind, "unsettled_effect");
+  assert.equal(archivedUnsettled.owner, "平台管理员");
+  assert.match(archivedUnsettled.stop_reason, /归档不代表已结清/);
+  assert.equal(archivedUnsettled.authorizes_retry, false);
+
+  // active_count=0 时历史 generating / reporting 标签不得再判为「正在生成报告」「无需处理」
+  const staleGeneratingFailed = deriveUnfinishedTaskDiagnostic({
+    ...base,
+    report_status: "generating",
+    last_terminal_job_status: "failed",
+    last_job_status: "failed",
+  });
+  assert.equal(staleGeneratingFailed.kind, "interrupted");
+  assert.notEqual(staleGeneratingFailed.owner, "无需处理");
+  assert.doesNotMatch(staleGeneratingFailed.stop_reason, /正在生成报告/);
+  assert.match(staleGeneratingFailed.missing_evidence ?? "", /generating.*不能证明报告仍在生成/);
+
+  const staleGeneratingSucceeded = deriveUnfinishedTaskDiagnostic({
+    ...base,
+    root_status: "reporting",
+    report_status: "generating",
+    last_terminal_job_status: "succeeded",
+    last_job_status: "succeeded",
+  });
+  assert.equal(staleGeneratingSucceeded.kind, "succeeded_unreported");
+  assert.equal(staleGeneratingSucceeded.owner, "任务负责人");
+  assert.doesNotMatch(staleGeneratingSucceeded.stop_reason, /正在生成报告/);
+  assert.match(staleGeneratingSucceeded.missing_evidence ?? "", /不能证明报告仍在生成/);
+
+  const stalePhaseNoTerminal = deriveUnfinishedTaskDiagnostic({
+    ...base,
+    job_count: 0,
+    started_at: null,
+    ended_at: null,
+    last_terminal_job_id: null,
+    last_terminal_job_status: null,
+    last_job_id: null,
+    last_job_status: null,
+    report_status: "generating",
+  });
+  assert.notEqual(stalePhaseNoTerminal.owner, "无需处理");
+  assert.equal(stalePhaseNoTerminal.blocker, "MISSING_COMPLETION_OR_REPORT");
+  assert.doesNotMatch(stalePhaseNoTerminal.stop_reason, /正在生成报告/);
 });

@@ -118,28 +118,32 @@ export function deriveUnfinishedTaskDiagnostic(
     authorizes_retry: false as const,
   };
 
-  if (canvasStatus === "archived") {
-    return {
-      ...base,
-      kind: "none",
-      stop_reason: "任务已归档，不再调度新的运行。",
-      blocker: null,
-      available_actions: ["查看历史记录"],
-      owner: "无需处理",
-      missing_evidence: null,
-    };
-  }
-
-  // 外部效果未知/待结算始终优先于终态标签，严禁自动重放
+  // 外部效果未知/待结算始终优先于归档与终态标签；归档不代表已结清，严禁自动重放。
+  // 注：has_unsettled_effect 仅覆盖非「待核实网关用量」类的 effect_pending/unknown 操作，false 不代表所有账目已结清。
   if (input.has_unsettled_effect === true) {
     return {
       ...base,
       kind: "unsettled_effect",
-      stop_reason: "存在尚未结清或结果未知的外部操作，必须保留原状态。",
+      stop_reason:
+        canvasStatus === "archived"
+          ? "任务已归档，但仍存在尚未结清或结果未知的外部操作，必须保留原状态；归档不代表已结清。"
+          : "存在尚未结清或结果未知的外部操作，必须保留原状态。",
       blocker: "EXTERNAL_EFFECT_UNSETTLED",
       available_actions: ["核对外部操作执行回执", "查看运行详情"],
       owner: "平台管理员",
-      missing_evidence: "缺少外部操作的最终结算回执或人工核对结论。",
+      missing_evidence: "缺少外部操作的最终结算回执或人工核对结论（待核实网关用量未计入此检查，不代表所有账目已结清）。",
+    };
+  }
+
+  if (canvasStatus === "archived") {
+    return {
+      ...base,
+      kind: "none",
+      stop_reason: "任务已归档，不再调度新的运行（未发现非用量类未结清外部操作，不代表所有账目已结清）。",
+      blocker: null,
+      available_actions: ["查看历史记录"],
+      owner: "无需处理",
+      missing_evidence: null,
     };
   }
 
@@ -183,21 +187,23 @@ export function deriveUnfinishedTaskDiagnostic(
   }
 
   const hasCompletion = hasJobsEndedWithCompletion(jobCount, hasStarted, hasEnded, rootStatus, reportStatus);
-  if (hasCompletion || rootStatus === "reporting" || isReportPhase(reportStatus) || rootStatus === "analysis_complete") {
+  if (hasCompletion) {
     return {
       ...base,
       kind: "none",
-      stop_reason: hasCompletion
-        ? "已有实际执行且根节点或报告已成功收口。"
-        : rootStatus === "analysis_complete"
-          ? "分析已完成，等待报告生成。"
-          : "分析已完成，正在生成报告。",
+      stop_reason: "已有实际执行且根节点或报告已成功收口。",
       blocker: null,
       available_actions: ["查看任务结果或报告"],
       owner: "无需处理",
       missing_evidence: null,
     };
   }
+
+  // active_count === 0 时，历史 reporting/pending/generating/analysis_complete 标签不能证明此刻仍在执行。
+  const stalePhaseNote =
+    rootStatus === "reporting" || isReportPhase(reportStatus) || rootStatus === "analysis_complete"
+      ? `历史标签仍记录为「${rootStatus === "reporting" || rootStatus === "analysis_complete" ? rootStatus : reportStatus}」，但当前无活动运行，不能证明报告仍在生成。`
+      : null;
 
   if (jobCount > 0 && hasEnded && !hasStarted) {
     return {
@@ -207,7 +213,9 @@ export function deriveUnfinishedTaskDiagnostic(
       blocker: "NEVER_STARTED_TERMINAL",
       available_actions: ["查看最后结束的运行详情", "核对授权、预算与环境准入"],
       owner: "平台管理员",
-      missing_evidence: "缺少实际进入运行（started_at）的执行证据。",
+      missing_evidence: stalePhaseNote
+        ? `${stalePhaseNote}缺少实际进入运行（started_at）的执行证据。`
+        : "缺少实际进入运行（started_at）的执行证据。",
     };
   }
 
@@ -225,7 +233,9 @@ export function deriveUnfinishedTaskDiagnostic(
             : "EXECUTION_FAILED",
       available_actions: ["查看中断运行详情", "核对执行回执、权限与预算后再决定是否人工恢复"],
       owner: lastTerminalJobStatus === "orphan" ? "平台管理员" : "操作员",
-      missing_evidence: "仅凭终态无法确认根因或恢复条件；须在运行详情中核对调度器状态、执行回执与权限预算。",
+      missing_evidence: stalePhaseNote
+        ? `${stalePhaseNote}仅凭终态无法确认根因或恢复条件；须在运行详情中核对调度器状态、执行回执与权限预算。`
+        : "仅凭终态无法确认根因或恢复条件；须在运行详情中核对调度器状态、执行回执与权限预算。",
     };
   }
 
@@ -237,7 +247,9 @@ export function deriveUnfinishedTaskDiagnostic(
       blocker: "EXECUTION_CANCELLED",
       available_actions: ["查看运行详情与取消事件"],
       owner: "任务负责人",
-      missing_evidence: "缺少取消后的任务处置决定、完成记录或有效报告。",
+      missing_evidence: stalePhaseNote
+        ? `${stalePhaseNote}缺少取消后的任务处置决定、完成记录或有效报告。`
+        : "缺少取消后的任务处置决定、完成记录或有效报告。",
     };
   }
 
@@ -249,7 +261,21 @@ export function deriveUnfinishedTaskDiagnostic(
       blocker: "MISSING_COMPLETION_OR_REPORT",
       available_actions: ["查看最后结束的运行详情", "核对任务总览与既有结果"],
       owner: "任务负责人",
-      missing_evidence: "缺少任务完成记录（root_status=succeeded）或有效报告（report_status=succeeded）。",
+      missing_evidence: stalePhaseNote
+        ? `${stalePhaseNote}缺少任务完成记录（root_status=succeeded）或有效报告（report_status=succeeded）。`
+        : "缺少任务完成记录（root_status=succeeded）或有效报告（report_status=succeeded）。",
+    };
+  }
+
+  if (stalePhaseNote) {
+    return {
+      ...base,
+      kind: "none",
+      stop_reason: "历史记录停留在报告/分析阶段，但当前无活动运行，无法确认报告是否仍在生成。",
+      blocker: "MISSING_COMPLETION_OR_REPORT",
+      available_actions: ["查看任务总览与历史运行记录"],
+      owner: "任务负责人",
+      missing_evidence: `${stalePhaseNote}缺少有效报告或任务完成记录。`,
     };
   }
 
