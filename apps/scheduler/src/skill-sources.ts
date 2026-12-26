@@ -1057,12 +1057,25 @@ interface BootRateLimitOptions {
   rateLimitWindows?: Map<string, SkillSourceRateLimitWindow>;
 }
 
-/** 返回本轮最早可重试时刻。无法表示的上游窗口只暂停该来源。 */
+const DEFAULT_BOOT_RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 120_000, 300_000] as const;
+
+function formatBootSyncError(error: unknown): string {
+  if (error instanceof OfficialCatalogError) {
+    const details: string[] = [];
+    if (error.detail) details.push(`detail=${error.detail}`);
+    if (error.httpStatus !== undefined) details.push(`http_status=${error.httpStatus}`);
+    return details.length > 0 ? `${error.code} (${details.join(", ")})` : error.code;
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** 返回本轮最早可重试时刻。无法表示的上游窗口只暂停该来源；已在本启动周期完成同步的来源不再重复拉取。 */
 export async function syncTrustedSkillSourcesOnce(deps: BootRateLimitOptions & {
   listSources: () => Promise<Array<{ id: string; name: string }>>;
   sync: (id: string, signal: AbortSignal) => Promise<{ modules: number }>;
   timeoutMs: number;
   signal?: AbortSignal;
+  completedSourceIds?: Set<string>;
 }): Promise<number | null> {
   const now = deps.now ?? Date.now;
   const windows = deps.rateLimitWindows ?? defaultRateLimitWindows;
@@ -1076,6 +1089,7 @@ export async function syncTrustedSkillSourcesOnce(deps: BootRateLimitOptions & {
   const failures: Array<{ source: string; error: unknown }> = [];
   for (const src of sources) {
     if (deps.signal?.aborted) throw abortReason(deps.signal, "skill-source boot sync");
+    if (deps.completedSourceIds?.has(src.id)) continue;
     const window = windows.get(src.id);
     if (window && window.untilMs > now()) {
       retryAt = Math.min(retryAt, window.untilMs);
@@ -1089,6 +1103,7 @@ export async function syncTrustedSkillSourcesOnce(deps: BootRateLimitOptions & {
         `skill-source ${src.name} boot sync`,
         deps.signal,
       );
+      deps.completedSourceIds?.add(src.id);
       console.log(`[boot] 模块源 ${src.name} 同步完成：${result.modules} 个模块`);
     } catch (error) {
       if (deps.signal?.aborted) throw error;
@@ -1100,16 +1115,17 @@ export async function syncTrustedSkillSourcesOnce(deps: BootRateLimitOptions & {
         console.warn(`[boot] 模块源 ${src.name} 触发上游限流（official_rate_limited），${resume}`);
         continue;
       }
+      const formatted = formatBootSyncError(error);
       console.warn(
         `[boot] 模块源 ${src.name} 同步失败（不阻塞启动）:`,
-        error instanceof Error ? error.message : error,
+        formatted,
       );
       failures.push({ source: src.name, error });
     }
   }
   if (failures.length > 0) {
     const detail = failures
-      .map(({ source, error }) => `${source}: ${error instanceof Error ? error.message : String(error)}`)
+      .map(({ source, error }) => `${source}: ${formatBootSyncError(error)}`)
       .join("; ");
     throw new AggregateError(failures.map(({ error }) => error), `模块源启动同步失败: ${detail}`);
   }
@@ -1117,7 +1133,8 @@ export async function syncTrustedSkillSourcesOnce(deps: BootRateLimitOptions & {
 }
 
 /**
- * 启动同步不阻塞 listen。GitHub 不可达时有界超时并后台重试。
+ * 启动同步不阻塞 listen。GitHub 不可达时有界超时并按递增退避有限次后台重试，
+ * 耗尽后交由周期刷新（startSkillSourceRefreshLoop）或手动同步恢复。
  */
 export function startSkillSourceBootSync(deps: BootRateLimitOptions & {
   enabled?: boolean;
@@ -1125,6 +1142,7 @@ export function startSkillSourceBootSync(deps: BootRateLimitOptions & {
   sync?: (id: string, signal: AbortSignal) => Promise<{ modules: number }>;
   timeoutMs?: number;
   retryDelaysMs?: readonly number[];
+  maxFailureAttempts?: number;
   sleep?: (ms: number) => Promise<void>;
 } = {}): () => void {
   const enabled = deps.enabled ?? config.skillSources.bootSync;
@@ -1133,7 +1151,8 @@ export function startSkillSourceBootSync(deps: BootRateLimitOptions & {
     return () => {};
   }
   const timeoutMs = deps.timeoutMs ?? config.skillSources.bootSyncTimeoutSec * 1000;
-  const delays = deps.retryDelaysMs ?? [5_000, 15_000, 30_000];
+  const delays = deps.retryDelaysMs ?? DEFAULT_BOOT_RETRY_DELAYS_MS;
+  const maxFailureAttempts = Math.max(1, deps.maxFailureAttempts ?? Math.max(1, delays.length));
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => {
     const timer = setTimeout(resolve, ms);
     timer.unref();
@@ -1146,26 +1165,43 @@ export function startSkillSourceBootSync(deps: BootRateLimitOptions & {
     return rows.map((row) => ({ id: String(row.id), name: String(row.name) }));
   });
   const sync = deps.sync ?? ((id: string, signal: AbortSignal) => syncSkillSource(id, "boot", signal));
+  const completedSourceIds = new Set<string>();
   let stopped = false;
   let currentController: AbortController | undefined;
   void (async () => {
-    let attempt = 0;
+    let failureAttempts = 0;
     while (!stopped) {
-      attempt += 1;
       const controller = new AbortController();
       currentController = controller;
       try {
-        const retryAt = await syncTrustedSkillSourcesOnce({ listSources, sync, timeoutMs, signal: controller.signal,
-          now: deps.now, rateLimitWindows: deps.rateLimitWindows });
+        const retryAt = await syncTrustedSkillSourcesOnce({
+          listSources,
+          sync,
+          timeoutMs,
+          signal: controller.signal,
+          now: deps.now,
+          rateLimitWindows: deps.rateLimitWindows,
+          completedSourceIds,
+        });
+        failureAttempts = 0;
         if (retryAt === null || stopped) return;
         // Node 定时器超过有符号 32 位上限会立即触发。分段等待，醒来仍按绝对时间核对。
         await sleep(Math.min(2_147_483_647, Math.max(1, retryAt - (deps.now ?? Date.now)())));
       } catch (error) {
         if (stopped || controller.signal.aborted) return;
-        const delay = delays[Math.min(attempt - 1, delays.length - 1)] ?? 30_000;
+        failureAttempts += 1;
+        const message = error instanceof Error ? error.message : String(error);
+        if (failureAttempts >= maxFailureAttempts) {
+          console.warn(
+            `[boot] 模块源启动同步连续失败 ${failureAttempts} 次，停止启动期重试，后续由周期刷新或手动同步恢复:`,
+            message,
+          );
+          return;
+        }
+        const delay = delays[Math.min(failureAttempts - 1, delays.length - 1)] ?? 30_000;
         console.warn(
-          `[boot] 模块源启动同步失败（attempt ${attempt}，${delay}ms 后后台重试）:`,
-          error instanceof Error ? error.message : error,
+          `[boot] 模块源启动同步失败（attempt ${failureAttempts}/${maxFailureAttempts}，${delay}ms 后后台重试）:`,
+          message,
         );
         await sleep(delay);
       } finally {
