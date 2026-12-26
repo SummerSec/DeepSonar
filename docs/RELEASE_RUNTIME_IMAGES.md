@@ -87,6 +87,10 @@ schema 仍为 67（2026-11-06 对照 `apps/scheduler/src/schema-version.ts` 与 
 
 控制面 Dockerfile 基础镜像均为含 `amd64+arm64` 的不可变 OCI index digest：`deepsonar-scheduler` 使用 `node:24-bookworm-slim`（内置 glibc / Lean 4 `vulnology` 二进制，由构建期与 CI 双架构原生 `serve` 冒烟验证，#1581），`deepsonar-web` 与 `deepsonar-image-admission` 使用 `node:24-alpine`；静态门禁见 `pnpm ci:unit:control-plane-platforms`（亦挂入 `pnpm ci:images`）。发布后可用 `docker buildx imagetools inspect` 验收 index 同时含两平台。
 
+同一台构建机同时构建两种架构时，Scheduler 的 TypeScript 和 Web 的静态资源各编译一次。Scheduler 只从编译阶段复制各包的 `dist` 目录。各架构分别安装运行依赖、构建原生工具并执行镜像内验证。Web 的最终镜像使用目标架构的 Node 运行环境。
+
+Scheduler 和 Web 的发布构建只向镜像仓库读写层缓存。[构建指纹](../agent-harness/image-build-fingerprint.mjs)覆盖双架构和各自的构建输入。修改编译输入或目标平台后，首次发布会重建对应镜像。
+
 ## Web 隔离构建回归
 
 Web 生产构建使用 [`tsconfig.build.json`](../apps/web/tsconfig.build.json) 继承完整严格类型配置，仅排除测试入口；`typecheck` 保留完整 `tsconfig.json`，跨包 Plan 报告测试仍由 `ci:unit:plan-protocol` 执行。`ci:images` 同时执行实际 `deploy/Dockerfile.web` 构建与最终静态产物检查，覆盖完整仓库可通过而镜像上下文缺少 Scheduler 源码的情况；不复制 Scheduler 源码到 Web 镜像。2026-10-31 核对 v0.6.1 run `41171008148` 的 Web job `124451427235` 已因 TS2307 失败；原 tag 保留，其他镜像产出不等于正式 Release 完成。该修复已随 v0.6.2 正式发布；每个新候选仍须在最终提交上重新完成适用的发布门禁。

@@ -216,6 +216,20 @@ test("#972/#992 gate 的五个有界分片：if 一致且 contract/runtime 无�
 
 const controlPlane = parse(readFileSync(new URL(".github/workflows/control-plane-image-versions.yml", root), "utf8"));
 
+test("发布矩阵只为 Scheduler 和 Web 关闭重复的 GHA 缓存", () => {
+  const images = parse(readFileSync(new URL(".github/workflows/release.yml", root), "utf8")).jobs.images;
+  const matrix = images.strategy.matrix.include;
+  assert.deepEqual(matrix.filter(row => row.registry_cache_only).map(row => row.name).sort(), ["scheduler", "web"]);
+  const build = images.steps.find(step => step.id === "build").with;
+  for (const direction of ["cache-from", "cache-to"]) {
+    const mode = direction === "cache-to" ? ",mode=max" : "";
+    assert.deepEqual(build[direction].trim().split("\n"), [
+      "type=registry,ref=${{ env.REGISTRY }}/${{ steps.release.outputs.owner }}/deepsonar-${{ matrix.name }}:buildcache" + mode,
+      "${{ !matrix.registry_cache_only && format('type=gha" + mode + ",scope={0}', matrix.name) || '' }}",
+    ]);
+  }
+});
+
 test("控制面镜像仅取消同一 PR 的旧运行，手动运行各自独立", () => {
   assert.equal(controlPlane.concurrency.group, "control-plane-image-versions-${{ github.event.pull_request.number || github.run_id }}");
   assert.equal(controlPlane.concurrency["cancel-in-progress"], "${{ github.event_name == 'pull_request' }}");

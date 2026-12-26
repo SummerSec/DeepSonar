@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { PRESETS } from "./image-build-fingerprint.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (rel) => readFileSync(path.join(root, rel), "utf8");
@@ -20,7 +21,7 @@ const AMD64_ONLY_NODE_DIGEST =
   "sha256:7fddd9ddeae8196abf4a3ef2de34e11f7b1a722119f91f28ddf1e99dcafdf114";
 
 const ALPINE_FROM_RE =
-  /FROM\s+node:24-alpine@(sha256:[a-f0-9]{64})(?:\s+AS\s+\w+)?/g;
+  /FROM\s+(?:--platform=\$BUILDPLATFORM\s+)?node:24-alpine@(sha256:[a-f0-9]{64})(?:\s+AS\s+\w+)?/g;
 
 const alpineControlPlaneDockerfiles = [
   "deploy/Dockerfile.web",
@@ -32,6 +33,7 @@ const alpineDigests = [];
 for (const rel of alpineControlPlaneDockerfiles) {
   const source = read(rel);
   const found = [...source.matchAll(ALPINE_FROM_RE)].map((m) => m[1]);
+  if (rel === "deploy/Dockerfile.web") assert.equal(found.length, 2, "Web 构建和运行阶段必须分别固定基础镜像摘要");
   assert.ok(found.length >= 1, `${rel} must pin node:24-alpine@sha256`);
   for (const d of found) {
     assert.notEqual(
@@ -57,6 +59,33 @@ assert.match(
 );
 
 const scheduler = read("deploy/Dockerfile.scheduler");
+const web = read("deploy/Dockerfile.web");
+for (const [name, dockerfile] of [["scheduler", scheduler], ["web", web]]) {
+  const stages = dockerfile.split(/\n(?=FROM )/);
+  const builds = stages.filter(stage => /^RUN pnpm -r .* build$/m.test(stage));
+  assert.equal(builds.length, 1, `${name} 只保留一个编译阶段`);
+  assert.match(builds[0], /^FROM --platform=\$BUILDPLATFORM /m, `${name} 在构建机上编译`);
+  assert.doesNotMatch(builds[0], /^ARG TARGET(?:ARCH|PLATFORM)\b/m, `${name} 编译阶段必须与目标架构无关`);
+  const runtime = stages.at(-1);
+  assert.doesNotMatch(runtime, /^FROM --platform=/m);
+  if (name === "web") {
+    assert.match(runtime, /^COPY --from=builder \/app\/apps\/web\/dist \/app\/public$/m);
+  } else {
+    assert.match(scheduler, /^FROM \$\{SCHEDULER_NODE_BASE\} AS vulnology-builder$/m);
+    assert.match(runtime, /^RUN pnpm install --frozen-lockfile --filter @deepsonar\/scheduler\.\.\.$/m);
+    const copies = runtime.split("\n").filter(line => line.startsWith("COPY --from=typescript "));
+    const packages = ["apps/scheduler", "packages/shared-types", "packages/runtime-manual-contract", "packages/runtime-sandbox"];
+    assert.deepEqual(copies.sort(), packages.map(pkg => `COPY --from=typescript /app/${pkg}/dist ${pkg}/dist`).sort(),
+      "Scheduler 只跨架构复制编译产物");
+  }
+  const preset = PRESETS[`deepsonar-${name}`];
+  for (const [, sources] of dockerfile.matchAll(/^COPY (?!.*--from=)(?:--chmod=\d+ )?(.+) \S+$/gm)) {
+    for (const source of sources.split(" ")) {
+      assert.ok(preset.paths.some(input => source === input || source.startsWith(input + "/")),
+        `${name} 构建指纹缺少 ${source}`);
+    }
+  }
+}
 const schedulerBaseMatch = scheduler.match(
   /ARG\s+SCHEDULER_NODE_BASE=(node:24-bookworm-slim@sha256:[a-f0-9]{64})/,
 );
@@ -146,6 +175,9 @@ for (const name of requiredMatrix) {
   const m = release.match(re);
   assert.ok(m, `release.yml images matrix missing entry for ${name}`);
   const platforms = m[1].split(",").map((p) => p.trim());
+  if (name === "scheduler" || name === "web") {
+    assert.equal(PRESETS[`deepsonar-${name}`].platforms, m[1], `${name} 缓存指纹必须覆盖发布平台`);
+  }
   assert.ok(
     platforms.includes("linux/amd64") && platforms.includes("linux/arm64"),
     `release.yml ${name} platforms must include linux/amd64 and linux/arm64; got ${m[1]}`,
