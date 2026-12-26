@@ -17,6 +17,7 @@ import { approvedKnowledgeVersion } from "./grant-policy.js";
 import { registerTaskKnowledgeCloseoutRoutes } from "./closeout-routes.js";
 import { registerKnowledgeHistoryRoutes } from "./history-routes.js";
 import { registerKnowledgeActivityRoutes } from "./activity-routes.js";
+import { registerSkillObservabilityRoutes } from "./skill-observability.js";
 import { registerHumanKnowledgeRoutes } from "./human-routes.js";
 import {
   EMPTY_HUMAN_REVIEW_SUMMARY,
@@ -385,6 +386,7 @@ export function registerProjectKnowledgeRoutes(
   registerKnowledgeHistoryRoutes(app, deps);
   registerTaskKnowledgeCloseoutRoutes(app, deps);
   registerKnowledgeActivityRoutes(app, deps);
+  registerSkillObservabilityRoutes(app, deps);
   registerKnowledgeMultiViewRoutes(app, deps);
   const db = deps.db ?? sql;
   const recordAudit = deps.recordAudit ?? audit;

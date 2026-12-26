@@ -595,6 +595,7 @@ AgentPack（`deepsonar.agentpack/v1`）是 Web 本地导入/安装格式；当�
 | DELETE | /projects/:id/knowledge/:itemId/human-review | projects:write | 撤回本人对该条目的人工点赞/踩及评语（幂等，要求非 viewer，写审计） |
 | POST | /projects/:id/knowledge/closeout/:rootId/evaluate | projects:write | 以 candidate_ref 送评单条画布候选，同一候选复用原工作，还需 projects:read 和 tasks:read。评测结果留在原节点 |
 | GET | /projects/:id/knowledge/activity | projects:read | 积累/复用摘要与分页 work：`?limit=10&offset=0`，含来源登记/纳入/跳过、生效 Memory/Skill、usage/模型反馈、阻塞原因；来源正文不返回，反馈不表示质量认证 |
+| GET | /projects/:id/skill-observability | projects:read | 业务 Skill 加载只读观测统计（#1850）：可选 `?since=&until=&version=&job_type=`；分列项目 Skill、可信外部来源目录（快照与当前实时可读性）、project-memory 与内置控制说明，返回观察组分子分母、独立归档覆盖率及环节状态；缺失请求证据与缺失反馈保持未知不回填 0；无权/撤销 `403`，不可用 `503` |
 | GET | /projects/:id/knowledge/:itemId | projects:read | 条目详情（含 active 版本指针）；不存在 `404 KNOWLEDGE_ITEM_NOT_FOUND` |
 | GET | /projects/:id/knowledge/:itemId/versions | projects:read | 版本历史分页（`limit/offset`），含 `content_sha256`、来源、`revoked_at/reason` |
 | GET | /projects/:id/knowledge/:itemId/versions/:versionId/feedback | projects:read | 该版本的评价计数（success/failure/inapplicable/unrated/total）与明细，按时间倒序；`outcome=unrated` 表示读过但没有分类评价；只有所属项目可读 |

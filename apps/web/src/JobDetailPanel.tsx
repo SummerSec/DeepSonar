@@ -35,6 +35,7 @@ import { SeverityBadge, StatusBadge, formatTime } from "./ui";
 import { AuditTimelineList } from "./components/interactions/AuditTimelineList";
 import { ActionButton, MotionDrawerShell, SlidingTabPill } from "./components/interactions/ActionPrimitives";
 import { ContextBudgetPanel } from "./components/interactions/ContextBudgetPanel";
+import { JobSkillObservabilitySection } from "./components/knowledge/SkillObservabilityPanel";
 import { EffectReconciliationView, splitJobUnsettledEffects } from "./components/EffectReconciliationView";
 
 /**
@@ -908,6 +909,8 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
                 </div>
                 <ContextDiagnosticsView diagnostics={detail.context_diagnostics} />
               </section>
+
+              <JobSkillObservabilitySection summary={detail.skill_observability} />
 
               {stream.length > 0 && (
                 <section className="theme-surface overflow-hidden rounded-2xl ring-1">
