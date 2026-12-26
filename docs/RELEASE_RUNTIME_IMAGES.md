@@ -1,7 +1,7 @@
 # 运行时镜像发布
 
 > 状态：**运维契约与历史发布记录**。正式版本和附件以 [GitHub Releases](https://github.com/SummerSec/DeepSonar/releases) 为准。已发布的 tag 与镜像不可变。
-> 同步日期：2026-12-14
+> 同步日期：2026-12-26
 
 | 场景 | 先查什么 |
 | --- | --- |
@@ -164,6 +164,12 @@ ACR 仓库需要设为公开或启用匿名拉取，才能供中国区部署直�
 summary 写 `image build unchanged; version kept`，且不对 ACR/GHCR/Docker Hub 打新的平台 version tag。source-cache / fingerprint 命中本身不能证明任意 catalog 行可复用；不得直接取 `versions[0]`。
 
 缓存 payload 无匹配 catalog 行时仍发布 version tag，并由 `record-runtime-image-digest.mjs` 对已发布通道做真实 inspect 补记一行，不编造 `registry_evidence`。
+
+**Kali 发布失败后重跑**
+
+[`kali-minimal` 发布步骤](../.github/workflows/release.yml)按架构保留镜像仓库的构建缓存。首次构建先在 GHCR 写入并核实 `src-release-<指纹>` 双架构索引，再按该摘要复制到已配置的 ACR 和 Docker Hub，最后写入 GHCR 版本标签。
+
+跨仓库复制共用时间预算。复制命令正常结束或超时返回 124 后，工作流逐一回读目标标签。所有标签都指向预期摘要才能继续。若复制失败，重跑时可复用已保存的索引，仍须通过清单检查和各通道的发布验证。
 
 平台清单同时写出 `platform_version` 与 `min_runtime_image`（默认下限来自 `agent-harness/min-runtime-image.json`）。可选 `platform` 段（#740 P1 第 2 片）携带结构化升级信息：`version` / `commit_sha` / DeepSonar `schema_version`，以及 scheduler / web / image-admission 的 index digest 与 `linux/amd64` / `linux/arm64` child digest（GHCR / ACR / Docker Hub 通道证据与运行镜像 v2 同形）。
 

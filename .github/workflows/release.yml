@@ -1235,12 +1235,8 @@ jobs:
           annotations: ${{ steps.meta.outputs.annotations }}
           provenance: false
           sbom: false
-          cache-from: |
-            type=registry,ref=${{ steps.release.outputs.image_name }}:buildcache-amd64
-            type=gha,scope=kali-minimal-amd64
-          cache-to: |
-            type=registry,ref=${{ steps.release.outputs.image_name }}:buildcache-amd64,mode=max
-            type=gha,mode=max,scope=kali-minimal-amd64
+          cache-from: type=registry,ref=${{ steps.release.outputs.image_name }}:buildcache-amd64
+          cache-to: type=registry,ref=${{ steps.release.outputs.image_name }}:buildcache-amd64,mode=max
       - name: Reclaim disk before arm64
         if: ${{ steps.resolve.outputs.skip != 'true' }}
         run: |
@@ -1262,19 +1258,16 @@ jobs:
           annotations: ${{ steps.meta.outputs.annotations }}
           provenance: false
           sbom: false
-          cache-from: |
-            type=registry,ref=${{ steps.release.outputs.image_name }}:buildcache-arm64
-            type=gha,scope=kali-minimal-arm64
-          cache-to: |
-            type=registry,ref=${{ steps.release.outputs.image_name }}:buildcache-arm64,mode=max
-            type=gha,mode=max,scope=kali-minimal-arm64
-      - name: Create multi-arch tags
+          cache-from: type=registry,ref=${{ steps.release.outputs.image_name }}:buildcache-arm64
+          cache-to: type=registry,ref=${{ steps.release.outputs.image_name }}:buildcache-arm64,mode=max
+      - name: 固定 Kali 双架构摘要并核对各仓库标签
         id: merge
+        timeout-minutes: 35
+        shell: bash
         env:
           IMAGE_NAME: ${{ steps.release.outputs.image_name }}
           SKIP: ${{ steps.resolve.outputs.skip }}
           SOURCE_DIGEST: ${{ steps.resolve.outputs.digest }}
-          FINGERPRINT: ${{ steps.fingerprint.outputs.fingerprint }}
           SRC_TAG: ${{ steps.fingerprint.outputs.release_src_tag }}
           AMD64_DIGEST: ${{ steps.build-amd64.outputs.digest }}
           ARM64_DIGEST: ${{ steps.build-arm64.outputs.digest }}
@@ -1282,141 +1275,101 @@ jobs:
           DOCKERHUB_TAGS: ${{ steps.dockerhub-meta.outputs.tags }}
           ACR_TAGS: ${{ steps.acr-meta.outputs.tags }}
           ACR_CONFIGURED: ${{ steps.acr-config.outputs.configured }}
+          DOCKERHUB_CONFIGURED: ${{ env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
         run: |
           set -euo pipefail
-          retry_imagetools_create() {
-            local attempt=1
-            local max_attempts=4
-            local delay_seconds=5
-            while true; do
-              if GODEBUG=http2client=0 timeout --foreground --signal=TERM --kill-after=1m 20m docker buildx imagetools create "$@"; then
-                return 0
-              fi
-              if (( attempt >= max_attempts )); then
-                echo "imagetools create 在 ${max_attempts} 次尝试后仍失败。" >&2
-                echo 'CHANNEL_PUBLISH_FAILED=true' >> "$GITHUB_ENV"
-                return 1
-              fi
-              echo "imagetools create 第 ${attempt} 次失败，${delay_seconds} 秒后重试。" >&2
-              sleep "$delay_seconds"
-              attempt=$((attempt + 1))
-              delay_seconds=$((delay_seconds * 2))
-            done
-          }
-          publish_from_source() {
-            local source="$1"
-            annotation_args=(
-              --annotation "index:org.opencontainers.image.title=DeepSonar Kali Test"
-              --annotation "index:org.opencontainers.image.description=DeepSonar Test 默认使用的精简 Kali 多语言工具链；不安装 Kali metapackage 或 GUI。"
-              --annotation "index:org.opencontainers.image.source=https://github.com/SummerSec/DeepSonar"
-              --annotation "index:org.opencontainers.image.documentation=https://github.com/SummerSec/DeepSonar/blob/main/docs/RELEASE_RUNTIME_IMAGES.md"
-              --annotation "index:org.opencontainers.image.licenses=LicenseRef-DeepSonar-Proprietary"
-            )
-            if [[ "$ACR_CONFIGURED" == "true" ]]; then
-              acr_tag_args=()
-              while IFS= read -r tag; do
-                [[ -n "$tag" ]] || continue
-                acr_tag_args+=(-t "$tag")
-              done <<< "${ACR_TAGS:-}"
-              [[ ${#acr_tag_args[@]} -gt 0 ]]
-              retry_imagetools_create "${annotation_args[@]}" "${acr_tag_args[@]}" "$source"
+          # 从步骤开始计时，为超时后的核验和 GHCR 版本标签留出 7 分钟。
+          deadline=$((SECONDS + 28 * 60))
+          if bash agent-harness/maybe-skip-runtime-version-tags.sh; then
+            exit 0
+          else
+            status=$?
+            [[ "$status" == 1 ]] || exit "$status"
+          fi
+
+          export GODEBUG=http2client=0
+          trap 'if (( $? != 0 )); then echo CHANNEL_PUBLISH_FAILED=true >> "$GITHUB_ENV"; fi' EXIT
+          verify_tag() {
+            local tag="$1" actual
+            if ! actual="$(timeout -k 5s 30s docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}')"; then
+              echo "::error::无法核实 $tag 的镜像摘要。" >&2
+              return 1
             fi
-            ghcr_tag_args=()
-            while IFS= read -r tag; do
-              [[ -n "$tag" ]] || continue
-              ghcr_tag_args+=(-t "$tag")
-            done <<< "$GHCR_TAGS"
-            [[ ${#ghcr_tag_args[@]} -gt 0 ]]
-            docker buildx imagetools create "${annotation_args[@]}" "${ghcr_tag_args[@]}" "$source"
-            primary="$(printf '%s\n' "$GHCR_TAGS" | sed '/^$/d' | head -n1)"
-            digest="$(docker buildx imagetools inspect "$primary" \
-              | sed -nE 's/^[[:space:]]*Digest:[[:space:]]*(sha256:[0-9a-f]{64}).*/\1/p' \
-              | head -n1)"
-            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-            immutable_primary="${primary}@${digest}"
-            if [[ -n "${DOCKERHUB_TAGS:-}" ]]; then
-              dockerhub_tag_args=()
-              while IFS= read -r tag; do
-                [[ -n "$tag" ]] || continue
-                dockerhub_tag_args+=(-t "$tag")
-              done <<< "$DOCKERHUB_TAGS"
-              [[ ${#dockerhub_tag_args[@]} -gt 0 ]]
-              if ! retry_imagetools_create "${annotation_args[@]}" "${dockerhub_tag_args[@]}" "$immutable_primary"; then
-                echo "::warning::Docker Hub 标签发布失败；记录步骤将把本次 release 标记为失败。"
-                echo "Docker Hub 标签复制重试耗尽；record-runtime-image-digest 将拒绝生成未验证清单。" >> "$GITHUB_STEP_SUMMARY"
-                exit 1
-              fi
+            if [[ "$actual" != "$digest" ]]; then
+              echo "::error::$tag 摘要不一致，预期 ${digest}，实际 ${actual}。" >&2
+              return 1
             fi
-            printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
-            {
-              printf 'primary=%s\n' "$primary"
-              printf 'digest=%s\n' "$digest"
-            } >> "$GITHUB_STEP_SUMMARY"
           }
 
-          if bash agent-harness/maybe-skip-runtime-version-tags.sh; then exit 0; fi
+          # 先把双架构索引固定到发布专用缓存。跨仓库失败后可按同一摘要补发。
           if [[ "$SKIP" == "true" ]]; then
-            source_refs=("${IMAGE_NAME}@${SOURCE_DIGEST}")
+            digest="$SOURCE_DIGEST"
           else
-            source_refs=(
-              "${IMAGE_NAME}@${AMD64_DIGEST}"
-              "${IMAGE_NAME}@${ARM64_DIGEST}"
-            )
+            [[ "$SKIP" == "false" && "$SRC_TAG" == src-release-* ]]
+            [[ "$AMD64_DIGEST" =~ ^sha256:[0-9a-f]{64}$ && "$ARM64_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+            src_ref="${IMAGE_NAME}:${SRC_TAG}"
+            metadata="$RUNNER_TEMP/kali-index.json"
+            timeout -k 10s 2m docker buildx imagetools create --metadata-file "$metadata" -t "$src_ref" \
+              --annotation "index:org.opencontainers.image.title=DeepSonar Kali Test" \
+              --annotation "index:org.opencontainers.image.description=DeepSonar Test 默认使用的精简 Kali 多语言工具链；不安装 Kali metapackage 或 GUI。" \
+              --annotation "index:org.opencontainers.image.source=https://github.com/SummerSec/DeepSonar" \
+              --annotation "index:org.opencontainers.image.documentation=https://github.com/SummerSec/DeepSonar/blob/main/docs/RELEASE_RUNTIME_IMAGES.md" \
+              --annotation "index:org.opencontainers.image.licenses=LicenseRef-DeepSonar-Proprietary" \
+              "${IMAGE_NAME}@${AMD64_DIGEST}" "${IMAGE_NAME}@${ARM64_DIGEST}"
+            digest="$(jq -er '.["containerimage.descriptor"].digest' "$metadata")"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            verify_tag "$src_ref"
           fi
-          annotation_args=(
-            --annotation "index:org.opencontainers.image.title=DeepSonar Kali Test"
-            --annotation "index:org.opencontainers.image.description=DeepSonar Test 默认使用的精简 Kali 多语言工具链；不安装 Kali metapackage 或 GUI。"
-            --annotation "index:org.opencontainers.image.source=https://github.com/SummerSec/DeepSonar"
-            --annotation "index:org.opencontainers.image.documentation=https://github.com/SummerSec/DeepSonar/blob/main/docs/RELEASE_RUNTIME_IMAGES.md"
-            --annotation "index:org.opencontainers.image.licenses=LicenseRef-DeepSonar-Proprietary"
-          )
-          if [[ "$ACR_CONFIGURED" == "true" ]]; then
-            acr_tag_args=()
+          source_ref="${IMAGE_NAME}@${digest}"
+          echo "Kali 发布源 $source_ref" >> "$GITHUB_STEP_SUMMARY"
+
+          publish_tags() {
+            local channel="$1" tag status=0 start=$SECONDS
+            local -a args=() tags=()
             while IFS= read -r tag; do
               [[ -n "$tag" ]] || continue
-              acr_tag_args+=(-t "$tag")
-            done <<< "${ACR_TAGS:-}"
-            [[ ${#acr_tag_args[@]} -gt 0 ]]
-            retry_imagetools_create "${annotation_args[@]}" "${acr_tag_args[@]}" "${source_refs[@]}"
-          fi
-          ghcr_tag_args=()
-          while IFS= read -r tag; do
-            [[ -n "$tag" ]] || continue
-            ghcr_tag_args+=(-t "$tag")
-          done <<< "$GHCR_TAGS"
-          [[ ${#ghcr_tag_args[@]} -gt 0 ]]
-          docker buildx imagetools create "${annotation_args[@]}" "${ghcr_tag_args[@]}" "${source_refs[@]}"
-          # 取 GHCR 首个标签的 multi-arch index digest
-          primary="$(printf '%s\n' "$GHCR_TAGS" | sed '/^$/d' | head -n1)"
-          # Inspect the GHCR destination before copying to another registry.
-          # The Docker Hub source must be immutable; a mutable tag could move
-          # between the GHCR publish and the cross-registry copy.
-          digest="$(docker buildx imagetools inspect "$primary" \
-            | sed -nE 's/^[[:space:]]*Digest:[[:space:]]*(sha256:[0-9a-f]{64}).*/\1/p' \
-            | head -n1)"
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          immutable_primary="${primary}@${digest}"
-          if [[ -n "${DOCKERHUB_TAGS:-}" ]]; then
-            dockerhub_tag_args=()
-            while IFS= read -r tag; do
-              [[ -n "$tag" ]] || continue
-              dockerhub_tag_args+=(-t "$tag")
-            done <<< "$DOCKERHUB_TAGS"
-            [[ ${#dockerhub_tag_args[@]} -gt 0 ]]
-            if ! retry_imagetools_create "${annotation_args[@]}" "${dockerhub_tag_args[@]}" "$immutable_primary"; then
-              echo "::warning::Docker Hub 标签发布失败；记录步骤将把本次 release 标记为失败。"
-              echo "Docker Hub 标签复制重试耗尽；record-runtime-image-digest 将拒绝生成未验证清单。" >> "$GITHUB_STEP_SUMMARY"
-              exit 1
+              tags+=("$tag")
+              args+=(-t "$tag")
+            done <<< "$2"
+            if (( ${#tags[@]} == 0 )); then
+              echo "::error::$channel 已配置但缺少发布标签。" >&2
+              return 1
             fi
+
+            # 两个外部仓库共用时间预算，留出回读及 GHCR 本地打标签的时间。
+            local budget=$((deadline - SECONDS))
+            if [[ "$channel" == GHCR ]]; then
+              budget=120
+            elif (( budget > 25 * 60 )); then
+              budget=$((25 * 60))
+            elif (( budget <= 0 )); then
+              echo "::error::$channel 复制时间预算已耗尽。" >&2
+              return 1
+            fi
+            echo "$channel 开始发布 ${digest}，限时 ${budget} 秒。"
+            timeout -k 30s "${budget}s" docker buildx imagetools create --progress plain \
+              --prefer-index=false "${args[@]}" "$source_ref" || status=$?
+            echo "$channel 写入耗时 $((SECONDS - start)) 秒，退出码 ${status}。" | tee -a "$GITHUB_STEP_SUMMARY"
+            if (( status == 124 )); then
+              echo "::warning::$channel 复制超时，逐一核对目标标签，不重复传输。"
+            elif (( status != 0 )); then
+              echo "::error::$channel 发布失败。" >&2
+              return 1
+            fi
+            for tag in "${tags[@]}"; do
+              verify_tag "$tag"
+            done
+            echo "$channel 全部标签已核实。" >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          if [[ "$ACR_CONFIGURED" == "true" ]]; then
+            publish_tags ACR "$ACR_TAGS"
           fi
-          if [[ "$SKIP" != "true" ]]; then
-            DIGEST="$digest" bash agent-harness/resolve-image-src-cache.sh pin
+          if [[ "$DOCKERHUB_CONFIGURED" == "true" ]]; then
+            publish_tags DockerHub "$DOCKERHUB_TAGS"
           fi
+          publish_tags GHCR "$GHCR_TAGS"
           printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
-          {
-            printf 'primary=%s\n' "$primary"
-            printf 'digest=%s\n' "$digest"
-          } >> "$GITHUB_STEP_SUMMARY"
       - name: 保存运行时 manifest digest
         env:
           IMAGE_KEY: deepsonar-kali-minimal

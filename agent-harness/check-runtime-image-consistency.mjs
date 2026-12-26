@@ -1212,19 +1212,32 @@ const kaliReleaseBlock = releaseWorkflow.slice(
   releaseWorkflow.indexOf("  kali-minimal:"),
   releaseWorkflow.indexOf("  openharmony-test:"),
 );
-const kaliCacheGateIndex = kaliReleaseBlock.indexOf("if bash agent-harness/maybe-skip-runtime-version-tags.sh; then exit 0; fi");
-const kaliPublishIndex = kaliReleaseBlock.indexOf("source_refs=(");
+const kaliCacheGateIndex = kaliReleaseBlock.indexOf("if bash agent-harness/maybe-skip-runtime-version-tags.sh; then");
+const kaliIndexCreate = kaliReleaseBlock.indexOf('imagetools create --metadata-file "$metadata" -t "$src_ref"');
+const kaliIndexVerified = kaliReleaseBlock.indexOf('verify_tag "$src_ref"');
+const kaliPublishIndex = kaliReleaseBlock.indexOf('source_ref="${IMAGE_NAME}@${digest}"');
 expect(
   kaliCacheGateIndex >= 0
-    && kaliPublishIndex > kaliCacheGateIndex
+    && kaliIndexCreate > kaliCacheGateIndex && kaliIndexVerified > kaliIndexCreate
+    && kaliPublishIndex > kaliIndexVerified
     && kaliReleaseBlock.includes("SOURCE_DIGEST: ${{ steps.resolve.outputs.digest }}")
-    && kaliReleaseBlock.includes('source_refs=("${IMAGE_NAME}@${SOURCE_DIGEST}")')
+    && kaliReleaseBlock.includes("SRC_TAG: ${{ steps.fingerprint.outputs.release_src_tag }}")
+    && kaliReleaseBlock.includes('digest="$SOURCE_DIGEST"')
+    && kaliReleaseBlock.includes('src_ref="${IMAGE_NAME}:${SRC_TAG}"')
     && kaliReleaseBlock.includes('"${IMAGE_NAME}@${AMD64_DIGEST}"')
     && kaliReleaseBlock.includes('"${IMAGE_NAME}@${ARM64_DIGEST}"')
-    && kaliReleaseBlock.includes('if [[ "$SKIP" != "true" ]]')
-    && kaliReleaseBlock.includes('DIGEST="$digest" bash agent-harness/resolve-image-src-cache.sh pin')
     && !kaliReleaseBlock.slice(kaliCacheGateIndex).includes('echo "image build unchanged; version kept" >> "$GITHUB_STEP_SUMMARY"'),
-  "Kali cache hits must prove catalog reuse before deciding whether to publish version tags",
+  "Kali 必须先判断清单是否可复用，新建双架构索引时先保存并核实发布专用缓存",
+);
+const kaliPublish = kaliReleaseBlock.slice(kaliPublishIndex);
+expect(
+  kaliPublish.includes('--prefer-index=false "${args[@]}" "$source_ref"')
+    && kaliPublish.includes('publish_tags ACR "$ACR_TAGS"')
+    && kaliPublish.includes('publish_tags DockerHub "$DOCKERHUB_TAGS"')
+    && kaliPublish.includes('publish_tags GHCR "$GHCR_TAGS"')
+    && kaliPublish.includes('verify_tag "$tag"')
+    && !kaliPublish.includes("--annotation"),
+  "Kali 各仓库必须原样复制同一 GHCR 不可变索引并逐个核实目标标签",
 );
 expect(
   writeReleaseDescriptor.includes("reuse-catalog-descriptor.mjs")
@@ -1287,10 +1300,6 @@ expect((releaseWorkflow.match(/CHANNEL_PUBLISH_FAILED=true/g) ?? []).length >= 6
 expect((releaseWorkflow.match(/warning::Docker Hub/g) ?? []).length >= 6 && (releaseWorkflow.match(/exit 1/g) ?? []).length >= 6, "configured Docker Hub failure must fail the release");
 expect(releaseWorkflow.includes("runtime-image-registry-v2.json"), "release must attach the validated v2 catalog asset");
 expect(!openHarmonyRegistry.fallback && !openHarmonyRegistry.error && !openHarmonyRegistry.checked_at, "bundled catalog must not accept Scheduler-owned fallback/error/checked_at metadata");
-const kaliDigestInspectIndex = releaseWorkflow.indexOf('digest="$(docker buildx imagetools inspect "$primary"');
-const kaliImmutableCopyIndex = releaseWorkflow.indexOf('retry_imagetools_create "${annotation_args[@]}" "${dockerhub_tag_args[@]}" "$immutable_primary"');
-expect(kaliDigestInspectIndex >= 0 && kaliImmutableCopyIndex > kaliDigestInspectIndex, "Kali Docker Hub copy must use a GHCR digest inspected before the cross-registry copy");
-expect(!releaseWorkflow.includes('retry_imagetools_create "${annotation_args[@]}" "${dockerhub_tag_args[@]}" "$primary"'), "Kali Docker Hub copy must not use the mutable GHCR tag");
 
 
 if (failures.length) {
