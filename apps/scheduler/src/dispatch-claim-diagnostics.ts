@@ -11,19 +11,21 @@ export function logClaimStarved(input: {
   activeProvisioning: number;
   maxGlobalJobs: number | null;
   maxConcurrentProvisioning: number | null;
+  workerAvailableSlots?: number | null;
   /** 占住槽位的 Job 摘要：`<claimed_at 日期>:<status>:<短id>@<短项目id>:<type>`，用于线上定位积压归属。 */
   holders?: readonly string[];
   now?: number;
 }): void {
-  const signature = `${input.totalActive}/${input.activeProvisioning}`;
+  const signature = `${input.totalActive}/${input.activeProvisioning}/${input.workerAvailableSlots ?? "na"}`;
   const now = input.now ?? Date.now();
   if (signature === lastSignature && now - lastLoggedAt < 60_000) return;
   lastSignature = signature;
   lastLoggedAt = now;
+  const workerSlots = input.workerAvailableSlots != null ? ` workerSlots=${input.workerAvailableSlots}` : "";
   const holders = input.holders?.length ? ` holders=${input.holders.join(",")}` : "";
   console.error(
     `[dispatcher] CLAIM_STARVED active=${input.totalActive}/${input.maxGlobalJobs ?? "unlimited"} ` +
-      `provisioning=${input.activeProvisioning}/${input.maxConcurrentProvisioning ?? "unlimited"}: new claims paused${holders}`,
+      `provisioning=${input.activeProvisioning}/${input.maxConcurrentProvisioning ?? "unlimited"}${workerSlots}: new claims paused${holders}`,
   );
 }
 
