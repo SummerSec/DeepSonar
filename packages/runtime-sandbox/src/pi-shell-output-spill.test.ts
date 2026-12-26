@@ -25,7 +25,7 @@ type SpillExtensionModule = {
       tailChars?: number;
       nowFn?: () => number;
       fs?: {
-        mkdirSync: (dir: string, opts?: { recursive?: boolean }) => void;
+        mkdirSync: (dir: string, opts?: { recursive?: boolean; mode?: number }) => void;
         writeFileSync: (file: string, data: string, opts?: { encoding: string; mode?: number }) => void;
         renameSync: (oldPath: string, newPath: string) => void;
         unlinkSync: (file: string) => void;
@@ -215,12 +215,56 @@ test("Pi shell output spill 自定义小阈值时按比例缩放首尾长度", a
   }
 });
 
+test("Pi shell output spill 落盘前脱敏敏感凭据、收紧权限并在会话结束时清理", async () => {
+  const mod = await loadSpillModule();
+  let seenDirMode: number | undefined;
+  let seenFileMode: number | undefined;
+  let writtenText = "";
+  const env = { DEEPSONAR_TEST_TOKEN: "synth-env-secret-value-99999" };
+  const onToolResult = registerToolResultHandler(mod, env, {
+    spillDir: "/workspace/.deepsonar-tool-output",
+    nowFn: () => 1700000000099,
+    fs: {
+      mkdirSync: (_dir, opts) => { seenDirMode = opts?.mode; },
+      writeFileSync: (_file, data, opts) => { writtenText = data; seenFileMode = opts?.mode; },
+      renameSync: () => {},
+      unlinkSync: () => {},
+    },
+  });
+
+  const secretBearer = "synth-bearer-token-abcdef123";
+  const secretApiKey = "synth_api_key_xyz987";
+  const secretUrlPass = "synth-url-pass-456";
+  const raw = [
+    `Authorization: Bearer ${secretBearer}`,
+    `api_key=${secretApiKey}`,
+    `endpoint=https://demo:${secretUrlPass}@127.0.0.1:8443/v1`,
+    `env_leak=${env.DEEPSONAR_TEST_TOKEN}`,
+    "padding-".repeat(2500),
+  ].join("\n");
+
+  const result = onToolResult({ toolName: "bash", content: [{ type: "text", text: raw }] });
+  const returned = result.content[0].text as string;
+  assert.equal(seenDirMode, 0o700);
+  assert.equal(seenFileMode, 0o600);
+  for (const leak of [secretBearer, secretApiKey, secretUrlPass, env.DEEPSONAR_TEST_TOKEN]) {
+    assert.equal(writtenText.includes(leak), false, `落盘内容不应保留敏感标记 ${leak}`);
+    assert.equal(returned.includes(leak), false, `返回预览不应保留敏感标记 ${leak}`);
+  }
+  assert.match(writtenText, /\[REDACTED\]/);
+  assert.match(returned, /已脱敏并截断/);
+});
+
 test("runRealAgent 在非只读 Pi 会话上传并挂载 deepsonar-shell-output-spill 扩展", async () => {
   const uploaded = new Map<string, string>();
   const commands: string[] = [];
+  const runCommands: string[] = [];
   const envs: Array<Record<string, string> | undefined> = [];
   const host = {
-    run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    run: async (command: string) => {
+      runCommands.push(command);
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
     runAsync: async (command: string, options?: { env?: Record<string, string> }) => {
       commands.push(command);
       envs.push(options?.env);
@@ -246,6 +290,10 @@ test("runRealAgent 在非只读 Pi 会话上传并挂载 deepsonar-shell-output-
   assert.ok(uploaded.has(PI_SHELL_OUTPUT_SPILL_PATH));
   assert.equal(envs[0]?.[PI_SHELL_OUTPUT_SPILL_ENV], String(DEFAULT_SHELL_OUTPUT_SPILL_CHARS));
   assert.match(commands[0] ?? "", new RegExp(`-e '${PI_SHELL_OUTPUT_SPILL_PATH.replaceAll(".", "\\.")}'`));
+  assert.ok(
+    runCommands.some((cmd) => cmd.includes("rm -rf --") && cmd.includes(PI_SHELL_OUTPUT_SPILL_DIR)),
+    "非只读 Pi 会话结束时应清理 shell output spill 目录",
+  );
 
   // 只读会话不上传也不挂载
   uploaded.clear();

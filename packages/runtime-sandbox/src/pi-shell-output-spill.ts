@@ -20,6 +20,33 @@ const DEFAULT_HEAD_CHARS = 6000;
 const DEFAULT_TAIL_CHARS = 4000;
 const DEFAULT_SPILL_DIR = "/workspace/.deepsonar-tool-output";
 const SHELL_TOOLS = new Set(["bash", "powershell"]);
+const SECRET_ENV_NAME_RE = /(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|COOKIE|AUTH)/i;
+const MIN_SECRET_ENV_VALUE_LEN = 6;
+const BEARER_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi;
+const URL_USERINFO_RE = /(https?:\/\/[^/\s:@]+:)[^/\s@]+(@)/gi;
+const KV_SECRET_RE = /\b((?:api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|auth[-_]?token|id[-_]?token|session[-_]?token|secret|token|password|passwd|authorization|cookie)\s*[:=]\s*["']?)[^\s"',;}\]]+/gi;
+
+export function redactPiShellSpillText(rawText, env = process.env) {
+  if (typeof rawText !== "string" || !rawText) return "";
+  let redacted = rawText;
+  if (env && typeof env === "object") {
+    const secrets = [];
+    for (const [key, value] of Object.entries(env)) {
+      if (!SECRET_ENV_NAME_RE.test(key)) continue;
+      if (typeof value !== "string") continue;
+      const trimmed = value.trim();
+      if (trimmed.length >= MIN_SECRET_ENV_VALUE_LEN) secrets.push(trimmed);
+    }
+    secrets.sort((a, b) => b.length - a.length);
+    for (const secret of secrets) {
+      redacted = redacted.split(secret).join("[REDACTED]");
+    }
+  }
+  redacted = redacted.replace(BEARER_RE, "$1[REDACTED]");
+  redacted = redacted.replace(URL_USERINFO_RE, "$1[REDACTED]$2");
+  redacted = redacted.replace(KV_SECRET_RE, "$1[REDACTED]");
+  return redacted;
+}
 
 export function resolvePiShellOutputSpillChars(env = process.env) {
   const raw = env && env.DEEPSONAR_SHELL_OUTPUT_SPILL_CHARS;
@@ -104,15 +131,15 @@ export function createPiShellOutputSpillExtension(env = process.env, options = {
       if (!extracted) return;
 
       const threshold = resolvePiShellOutputSpillChars(env);
-      const rawText = extracted.text;
-      if (rawText.length <= threshold) return;
+      if (extracted.text.length <= threshold) return;
 
+      const safeText = redactPiShellSpillText(extracted.text, env);
       const { headLen, tailLen } = resolveHeadTailLengths(threshold, configuredHead, configuredTail);
-      const head = sliceHeadSafe(rawText, headLen);
-      const tail = sliceTailSafe(rawText, tailLen);
-      const totalChars = rawText.length;
-      const totalBytes = Buffer.byteLength(rawText, "utf8");
-      const totalLines = countLines(rawText);
+      const head = sliceHeadSafe(safeText, headLen);
+      const tail = sliceTailSafe(safeText, tailLen);
+      const totalChars = safeText.length;
+      const totalBytes = Buffer.byteLength(safeText, "utf8");
+      const totalLines = countLines(safeText);
       const omittedChars = Math.max(0, totalChars - head.length - tail.length);
 
       seq += 1;
@@ -120,8 +147,8 @@ export function createPiShellOutputSpillExtension(env = process.env, options = {
       const tmpPath = spillPath + ".tmp-" + process.pid + "-" + seq;
       let saved = false;
       try {
-        fsOps.mkdirSync(spillDir, { recursive: true });
-        fsOps.writeFileSync(tmpPath, rawText, { encoding: "utf8", mode: 0o600 });
+        fsOps.mkdirSync(spillDir, { recursive: true, mode: 0o700 });
+        fsOps.writeFileSync(tmpPath, safeText, { encoding: "utf8", mode: 0o600 });
         fsOps.renameSync(tmpPath, spillPath);
         saved = true;
       } catch {
@@ -134,14 +161,14 @@ export function createPiShellOutputSpillExtension(env = process.env, options = {
       }
 
       const notice = saved
-        ? "\n\n[DeepSonar shell output spill] 输出已截断：总计 "
+        ? "\n\n[DeepSonar shell output spill] 输出已脱敏并截断：总计 "
           + totalChars + " 字符（" + totalBytes + " 字节，" + totalLines + " 行），"
-          + "已省略中间 " + omittedChars + " 字符。完整原始输出已保存至：" + spillPath
-          + "\n请按需查看片段：sed -n '1,200p' '" + spillPath + "' 或 grep -n '<pattern>' '" + spillPath + "'\n\n"
-        : "\n\n[DeepSonar shell output spill] 输出已截断：总计 "
+          + "已省略中间 " + omittedChars + " 字符。脱敏后输出已保存至：" + spillPath
+          + "（仅当前沙箱会话有效，任务结束自动清理）\n请按需查看片段：sed -n '1,200p' '" + spillPath + "' 或 grep -n '<pattern>' '" + spillPath + "'\n\n"
+        : "\n\n[DeepSonar shell output spill] 输出已脱敏并截断：总计 "
           + totalChars + " 字符（" + totalBytes + " 字节，" + totalLines + " 行），"
-          + "已省略中间 " + omittedChars + " 字符。完整输出落盘失败（" + spillDir
-          + "）；请缩小命令输出范围或重定向至文件后分段查看。\n\n";
+          + "已省略中间 " + omittedChars + " 字符。脱敏输出落盘失败（" + spillDir
+          + "）；请缩小命令输出范围或分段查看。\n\n";
 
       const formatted = head + notice + tail;
       if (extracted.isString) {
