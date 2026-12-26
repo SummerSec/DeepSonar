@@ -8,7 +8,7 @@ import path from "node:path";
 import type { TransactionSql } from "postgres";
 import { parseDeclaredQuantities, type QuantityAnchor } from "@deepsonar/shared-types";
 import { config } from "./config.js";
-import { alignReportSnapshotInitialDelivery, deliveredCitations, freezeReportSources, reportCitationSection, storeReportCitations, type ReportAssetCitation } from "./report-citations.js";
+import { alignReportSnapshotInitialDelivery, deliveredCitations, freezeReportSources, renderRequiredSharedAssetsIncompleteBanner, reportCitationSection, storeReportCitations, type ReportAssetCitation } from "./report-citations.js";
 import { readFrozenReportInput } from "./report-input.js";
 import { CLOSEOUT_EVALUATION_PREFIX } from "./domains/project-knowledge/closeout-evaluation-key.js";
 import { isRetryableDatabaseConflict } from "./db-conflict-retry.js";
@@ -196,6 +196,8 @@ export interface ReportInputKnowledgeSummary {
 
 export interface FindingReportInput {
   task_outcome?: TaskOutcomeReport;
+  shared_asset_sources_required_omitted?: number;
+  shared_asset_evidence_incomplete?: boolean;
   scope: "finding";
   report_version: number;
   frozen_at: string;
@@ -939,13 +941,14 @@ export function finalizeFindingReportMarkdown(
   numeric: NumericFidelityResult;
   usedDefault: ReportMarkdownFallback;
 } {
+  const incompleteBanner = renderRequiredSharedAssetsIncompleteBanner(input);
   if (goalReportRequired(input.task_outcome)) {
     const declared = declaredQuantitiesFromPayloads([input.finding]);
     const body = goalReportMarkdown(input.task_outcome!, declared, {
       project: input.project, task: input.task, finding: input.finding,
       verification_rounds: input.verification_rounds, evidence: input.evidence, limitations: input.limitations,
     });
-    const markdown = [body, reportCitationSection(deliveredCitations(citations, "task_outcome"))].filter(Boolean).join("\n\n");
+    const markdown = [incompleteBanner, body, reportCitationSection(deliveredCitations(citations, "task_outcome"))].filter(Boolean).join("\n\n");
     return { markdown, numeric: checkReportNumericFidelity(declared, { markdown: body }), usedDefault: "task_outcome" };
   }
   let markdown = agentText.trim();
@@ -955,7 +958,7 @@ export function finalizeFindingReportMarkdown(
       { id: input.finding.id, verify_status: "confirmed", quantities: input.finding.quantities },
     ]);
     const numeric = checkReportNumericFidelity(declared, { markdown });
-    markdown = [reportCitationSection(deliveredCitations(citations, "deterministic")), markdown].filter(Boolean).join("\n\n");
+    markdown = [incompleteBanner, reportCitationSection(deliveredCitations(citations, "deterministic")), markdown].filter(Boolean).join("\n\n");
     markdown = attachVulnologyToFindingMarkdown(markdown, input.finding.formal_verification);
     return { markdown, numeric, usedDefault: "deterministic" };
   }
@@ -974,7 +977,7 @@ export function finalizeFindingReportMarkdown(
     usedDefault = "numeric";
     numeric = checkReportNumericFidelity(declared, { markdown });
   }
-  markdown = [reportCitationSection(deliveredCitations(citations, usedDefault)), markdown].filter(Boolean).join("\n\n");
+  markdown = [incompleteBanner, reportCitationSection(deliveredCitations(citations, usedDefault)), markdown].filter(Boolean).join("\n\n");
   markdown = attachVulnologyToFindingMarkdown(markdown, input.finding.formal_verification);
   return { markdown, numeric, usedDefault };
 }

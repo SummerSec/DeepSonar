@@ -18,6 +18,7 @@ import {
   extractQualifiedPlatformVerifierEvidence,
   mergeVulnologySources,
   splitVulnologySources,
+  validateCasBlobBindingsForProject,
   verifyCasBlobSourcesAgainstAuthoritative,
 } from "./vulnology-cas-anchor.js";
 import {
@@ -92,6 +93,7 @@ export type VulnologyGateOptions = {
   requireRequest?: boolean;
   requireForProfiles?: readonly string[];
   findingProfile?: string | null;
+  projectId?: string | null;
   subjectRevision?: string | null;
   originJobId?: string | null;
   qualifiedFactIds?: readonly string[];
@@ -1154,20 +1156,72 @@ export async function evaluateVulnologyGate(
 
   const startedAt = Date.now();
   try {
-    const { localSources, casSources } = splitVulnologySources(request.sources);
+    const { localSources, casSources, casBlobSources } = splitVulnologySources(request.sources);
     const hasLocalSources = localSources.length > 0;
     const hasCasSources = casSources.length > 0;
-    // 仅将本地工作区文件来源传给 Lean 4，避免 --base-dir 读取 cas:// 路径；仅含 CAS 来源时省略 sources 键。
-    const clientRequest: VulnologyRequest = hasCasSources
-      ? hasLocalSources
-        ? { ...request, sources: localSources }
-        : {
-            ...(request.rule !== undefined ? { rule: request.rule } : {}),
-            ...(request.cwe !== undefined ? { cwe: request.cwe } : {}),
-            ...(request.expect !== undefined ? { expect: request.expect } : {}),
-            evidence: request.evidence,
-          }
-      : request;
+    const hasCasBlobSources = casBlobSources.length > 0;
+    const effectiveProjectId =
+      nonEmptyText(opts.projectId) || nonEmptyText(finding.project_id) || null;
+    const casBlobPrecheck = validateCasBlobBindingsForProject(casBlobSources, {
+      projectId: effectiveProjectId,
+      authoritativeDigests,
+      blobDir: opts.blobDir ?? config.vulnology.blobDir,
+    });
+    // 在调用外部 Lean 4 IPC 之前 fail closed：拒绝非法 URI、跨项目 traffic-evidence、符号链接与未授权/已撤销摘要。
+    if (
+      casBlobPrecheck.status === "security_rejected" ||
+      casBlobPrecheck.status === "digest_mismatch"
+    ) {
+      const rule = request.rule ?? request.cwe ?? null;
+      const failedGate = casBlobPrecheck.failed_gate ?? "SourceBinding.verification_failed";
+      const failedGates = [failedGate];
+      const errMsg = casBlobPrecheck.reason ?? "CAS Blob 引用未通过隔离校验";
+      const wouldBlock = shouldVulnologyStatusBlock({
+        status: "rejected",
+        failedGates,
+        independentEvidenceBound: candidate.independent_evidence_bound,
+        sourcesAnchored: false,
+        artifactAnchored: false,
+        mustHaveRequest,
+      });
+      return recordVulnologyMetric(
+        emptyAudit(
+          "rejected",
+          enforced,
+          enforced && wouldBlock,
+          errMsg,
+          failedGates,
+          formatVulnologyFailureReason("rejected", failedGates, rule, errMsg),
+          formatVulnologyCorrectionHint("rejected", failedGates, rule, errMsg),
+          {
+            request_source: candidate.request_source,
+            source_fact_id: candidate.source_fact_id,
+            subject_revision: candidate.subject_revision,
+            rule,
+            would_block: wouldBlock,
+            override: humanOverride,
+          },
+        ),
+      );
+    }
+
+    // 仅将本地工作区文件来源及已完成前置核验锚定的结构化 cas_blob 传给 Lean 4；
+    // 旧式 cas:// 路径与缺少权威清单的 cas_blob 一律剥离；无剩余来源时省略 sources 键。
+    const forwardedSources = [
+      ...localSources,
+      ...(casBlobPrecheck.status === "anchored" ? casBlobSources : []),
+    ];
+    const clientRequest: VulnologyRequest =
+      hasCasSources || hasCasBlobSources
+        ? forwardedSources.length > 0
+          ? { ...request, sources: forwardedSources }
+          : {
+              ...(request.rule !== undefined ? { rule: request.rule } : {}),
+              ...(request.cwe !== undefined ? { cwe: request.cwe } : {}),
+              ...(request.expect !== undefined ? { expect: request.expect } : {}),
+              evidence: request.evidence,
+            }
+        : request;
     const client = getSharedClient(opts);
     const resp = await client.verify(clientRequest, opts.timeoutMs ?? config.vulnology.timeoutMs);
     const deductionProved = resp.verdict === "proved";
@@ -1178,7 +1232,15 @@ export async function evaluateVulnologyGate(
     const casResult = verifyCasBlobSourcesAgainstAuthoritative(casSources, authoritativeDigests);
     const casAnchored = casResult.status === "anchored";
     const casMismatch = casResult.status === "digest_mismatch";
-    const casAuthoritativeUnavailable = casResult.status === "authoritative_unavailable";
+    const casBlobAuthoritativeUnavailable = casBlobPrecheck.status === "authoritative_unavailable";
+    const casAuthoritativeUnavailable =
+      casResult.status === "authoritative_unavailable" || casBlobAuthoritativeUnavailable;
+    const casBlobVerifiedByKernel =
+      !hasCasBlobSources ||
+      (casBlobPrecheck.status === "anchored" &&
+        casBlobSources.every((b) =>
+          localVerifiedSources.some((v) => v.sha256.toLowerCase() === b.sha256.toLowerCase()),
+        ));
     const hasLocalMismatch =
       hasAnyVerifiedLocal &&
       hasAuthoritativeList &&
@@ -1187,12 +1249,17 @@ export async function evaluateVulnologyGate(
     const verifiedSources = casAnchored
       ? [...localVerifiedSources, ...casResult.verified_sources]
       : localVerifiedSources;
-    const sourcesAnchored = hasCasSources ? casAnchored && allLocalVerified : hasAnyVerifiedLocal;
+    const sourcesAnchored = hasCasSources
+      ? casAnchored && allLocalVerified && casBlobVerifiedByKernel
+      : hasCasBlobSources
+        ? casBlobVerifiedByKernel && allLocalVerified
+        : hasAnyVerifiedLocal;
     const artifactAnchored =
       sourcesAnchored &&
       hasAuthoritativeList &&
       !hasLocalMismatch &&
-      (!hasCasSources || casAnchored);
+      (!hasCasSources || casAnchored) &&
+      (!hasCasBlobSources || casBlobPrecheck.status === "anchored");
     const formalVerified = deductionProved && independentBound && sourcesAnchored && artifactAnchored;
 
     const rawFailedGates = Array.isArray(resp.failed_gates) ? resp.failed_gates : [];
@@ -1326,6 +1393,7 @@ export async function preEvaluateVulnologyOutsideTx(
 ): Promise<VulnologyGateAudit> {
   return evaluateVulnologyGate(input.finding, input.rows, {
     ...(input.opts ?? {}),
+    projectId: input.projectId ?? input.opts?.projectId,
     subjectRevision: input.subjectRevision ?? input.opts?.subjectRevision,
     originJobId: input.originJobId ?? input.opts?.originJobId,
     qualifiedFactIds: input.qualifiedFactIds ?? input.opts?.qualifiedFactIds,
